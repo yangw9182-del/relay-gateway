@@ -135,6 +135,10 @@ Get-Process gw-cli,relay-gateway -ErrorAction SilentlyContinue | Stop-Process -F
 
 ## 界面
 
+![概览](docs/shots/overview.png)
+
+
+
 Apple HIG 风格：明暗随系统（`prefers-color-scheme`），侧栏不超过两级，表格列头点击
 可排序（`aria-sort` 双向、键盘 Enter/空格也可），所有图标是内联 SVG（无 CDN、无构建步骤，
 `cargo build` 直接内嵌进 exe）。
