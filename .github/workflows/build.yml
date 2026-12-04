@@ -11,6 +11,10 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
+# 默认 GITHUB_TOKEN 是只读的；不显式给 contents:write，tag 打 Release 会 403
+permissions:
+  contents: write
+
 jobs:
   # 先把测试跑完，测试挂了就不用浪费后面的编译时间
   test:
