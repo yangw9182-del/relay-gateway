@@ -1,0 +1,897 @@
+//! 配置注册表：把 `gateway_config.json` 读成内存中的索引，并支持热重载。
+//!
+//! 索引结构是为"一次请求要在 16000 组里挑账号"设计的：
+//! - `path_index`：入口前缀 → 组 id（哈希查找，不做线性扫描）
+//! - `model_index`：归一模型 key → 组的索引集合（用于"这个名字到底有没有货"）
+//! 二者都是只读快照，重建时整体替换，读路径无锁。
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use gw_core::config::{GatewayConfig, Group};
+use gw_core::model::{key_set, model_key};
+use parking_lot::RwLock;
+use serde_json::Value;
+
+/// 一个组的只读快照（一次请求反复读，避免重复解析 JSON）。
+#[derive(Debug)]
+pub struct GroupView {
+    pub id: String,
+    pub cfg: Group,
+    pub enabled: bool,
+    pub path: Option<String>,
+    pub chat_url: String,
+    pub models_url: String,
+    /// 该组认识的模型 key（站方清单 ∪ 账号声明 ∪ 改写目标）
+    pub known_keys: HashSet<String>,
+    /// 该组对外可用的模型名（用于 /v1/models 汇总）
+    pub model_names: Vec<String>,
+    pub rewrite_keys: HashMap<String, String>,
+    /// 站方真实 `/models` 清单：归一 key → 站内真实写法。
+    ///
+    /// 为什么要单独存：配置里的声明会过时（站方改名/加版本尾巴），
+    /// 而 `models_inventory.json` 是拉取那一刻站方自己说的。命中时要把
+    /// **站内真实写法**发上去，否则上游按错名字路由直接 404。
+    pub inv_keys: HashMap<String, String>,
+}
+
+impl GroupView {
+    fn build(id: String, cfg: Group, inv: Option<HashMap<String, String>>) -> Self {
+        let enabled = cfg.is_enabled();
+        let path = cfg.route_path();
+        let chat_url = cfg.chat_url();
+        let models_url = cfg.models_url();
+
+        let mut names: Vec<String> = cfg.upstream_models();
+        for a in &cfg.accounts {
+            names.extend(a.models());
+        }
+        if let Some(rw) = cfg.model_rewrite.as_ref() {
+            names.extend(rw.keys().cloned());
+            for v in rw.values() {
+                if let Some(s) = v.as_str() {
+                    if !s.trim().is_empty() {
+                        names.push(s.trim().to_string());
+                    }
+                }
+            }
+        }
+        names.retain(|n| !n.trim().is_empty());
+        names.sort();
+        names.dedup();
+
+        let mut known_keys = key_set(names.iter().map(|s| s.as_str()));
+
+        let mut rewrite_keys = HashMap::new();
+        if let Some(rw) = cfg.model_rewrite.as_ref() {
+            for (k, v) in rw {
+                if let Some(t) = v.as_str() {
+                    if !t.trim().is_empty() {
+                        rewrite_keys.insert(model_key(k), t.trim().to_string());
+                    }
+                }
+            }
+        }
+
+        let inv_keys = inv.unwrap_or_default();
+        // 站方清单里的名字也算"这组认识它"——配置声明常常滞后于站方
+        for k in inv_keys.keys() {
+            known_keys.insert(k.clone());
+        }
+
+        Self {
+            id,
+            cfg,
+            enabled,
+            path,
+            chat_url,
+            models_url,
+            known_keys,
+            model_names: names,
+            rewrite_keys,
+            inv_keys,
+        }
+    }
+
+    /// 站方 `/models` 清单里这个模型的真实写法（`inv_map`）。
+    pub fn inv_map(&self, model: &str) -> Option<&str> {
+        if self.inv_keys.is_empty() {
+            return None;
+        }
+        let k = model_key(model);
+        if let Some(hit) = self.inv_keys.get(&k) {
+            return Some(hit.as_str());
+        }
+        let vk = gw_core::model::strip_version_tail(&k);
+        let gk = gw_core::model::grade_key(&k);
+        for (ik, iv) in &self.inv_keys {
+            if gw_core::model::strip_version_tail(ik) == vk || gw_core::model::grade_key(ik) == gk {
+                return Some(iv.as_str());
+            }
+        }
+        None
+    }
+
+    pub fn enabled_accounts(&self) -> impl Iterator<Item = (usize, &gw_core::config::Account)> {
+        self.cfg
+            .accounts
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.is_enabled())
+    }
+
+    pub fn n_enabled_accounts(&self) -> usize {
+        self.enabled_accounts().count()
+    }
+
+    /// 该组是否"声明"了这个模型（不做通配判断）。
+    pub fn claims_model(&self, model: &str) -> bool {
+        if self.known_keys.is_empty() {
+            return false;
+        }
+        let k = model_key(model);
+        if self.known_keys.contains(&k) {
+            return true;
+        }
+        if let Some(w) = self.wildcard_rule(model) {
+            let _ = w;
+            return true;
+        }
+        false
+    }
+
+    /// glob 通配命中（受全局 `wildcard_fallback` 与组级开关控制）。
+    pub fn wildcard_rule(&self, model: &str) -> Option<String> {
+        let rules = self.cfg.model_rules.as_ref()?;
+        rules
+            .iter()
+            .find(|r| !r.trim().is_empty() && gw_core::model::glob_match(r.trim(), model))
+            .cloned()
+    }
+
+    /// 解析该组处理这个模型时应发给上游的真实模型名；不支持返回 None。
+    pub fn match_model(&self, model: &str, acct_idx: usize, wildcard_on: bool) -> Option<String> {
+        if model.trim().is_empty() {
+            return Some(String::new());
+        }
+        let k = model_key(model);
+        let acct = self.cfg.accounts.get(acct_idx);
+
+        if let Some(a) = acct {
+            let lst = a.models();
+            if !lst.is_empty() {
+                if lst.iter().any(|m| m == model) {
+                    return Some(model.to_string());
+                }
+                if !k.is_empty() {
+                    if let Some(hit) = lst.iter().find(|m| model_key(m) == k) {
+                        return Some(hit.clone());
+                    }
+                }
+                // 版本尾巴 / 站内后缀 / 档位 三级别名
+                let ks = model_key(&gw_core::model::strip_version_tail(model));
+                if let Some(hit) = lst
+                    .iter()
+                    .find(|m| model_key(&gw_core::model::strip_version_tail(m)) == ks)
+                {
+                    return Some(hit.clone());
+                }
+                let ak = model_key(&gw_core::model::strip_version_tail(
+                    &gw_core::model::strip_relay_junk(model),
+                ));
+                if let Some(hit) = lst.iter().find(|m| {
+                    model_key(&gw_core::model::strip_version_tail(
+                        &gw_core::model::strip_relay_junk(m),
+                    )) == ak
+                }) {
+                    return Some(hit.clone());
+                }
+                let gk = gw_core::model::grade_key(model);
+                if let Some(hit) = lst.iter().find(|m| gw_core::model::grade_key(m) == gk) {
+                    return Some(hit.clone());
+                }
+            }
+        }
+
+        let up = &self.cfg;
+        let up_models = up.upstream_models();
+        if !up_models.is_empty() {
+            if up_models.iter().any(|m| m == model) {
+                return Some(model.to_string());
+            }
+            if !k.is_empty() {
+                if let Some(hit) = up_models.iter().find(|m| model_key(m) == k) {
+                    return Some(hit.clone());
+                }
+            }
+            let ks = model_key(&gw_core::model::strip_version_tail(model));
+            if let Some(hit) = up_models
+                .iter()
+                .find(|m| model_key(&gw_core::model::strip_version_tail(m)) == ks)
+            {
+                return Some(hit.clone());
+            }
+            let ak = model_key(&gw_core::model::strip_version_tail(
+                &gw_core::model::strip_relay_junk(model),
+            ));
+            if let Some(hit) = up_models.iter().find(|m| {
+                model_key(&gw_core::model::strip_version_tail(
+                    &gw_core::model::strip_relay_junk(m),
+                )) == ak
+            }) {
+                return Some(hit.clone());
+            }
+            let gk = gw_core::model::grade_key(model);
+            if let Some(hit) = up_models.iter().find(|m| gw_core::model::grade_key(m) == gk) {
+                return Some(hit.clone());
+            }
+        }
+
+        // 站方真实 /models 清单命中 → 用站内写法转发（比配置里的声明更新）
+        if let Some(real) = self.inv_map(model) {
+            return Some(real.to_string());
+        }
+
+        // 模型改写映射（含版本尾巴通配）
+        if let Some(dst) = self.rewrite_keys.get(&k) {
+            return Some(dst.clone());
+        }
+        let sk = model_key(&gw_core::model::strip_version_tail(model));
+        if !sk.is_empty() {
+            for (src_key, dst) in &self.rewrite_keys {
+                if src_key == &sk {
+                    return Some(dst.clone());
+                }
+            }
+        }
+
+        // glob 通配：命中即原名转发
+        if wildcard_on && self.wildcard_rule(model).is_some() {
+            return Some(model.to_string());
+        }
+
+        // 两边都没有清单 = 视为任意模型都支持（兼容老配置/自建站）
+        if self.known_keys.is_empty() {
+            return Some(model.to_string());
+        }
+        None
+    }
+}
+
+/// 配置快照。
+pub struct Snapshot {
+    pub cfg: GatewayConfig,
+    pub groups: Vec<Arc<GroupView>>,
+    pub path_index: HashMap<String, usize>,
+    model_index: HashMap<String, Vec<usize>>,
+    pub canonical_models: Vec<String>,
+    /// 没有任何模型清单的组（视为"任意模型都支持"，兼容老配置）
+    pub no_manifest: Vec<usize>,
+    /// 带通配规则的组
+    pub wildcard_groups: Vec<usize>,
+    /// 全池"真实出现过"的模型 key（配置声明 ∪ 各站 /models 抓取清单）。
+    ///
+    /// 为什么必须有它：有 14920 个组没有任何模型清单（老配置/自建站），它们对
+    /// "任何模型名"都返回支持。少了这道闸，一个打错的模型名会被这上万家站逐个
+    /// 转发，单请求烧满超时后客户端只看到 `TimeoutError`，完全不知道为什么。
+    pub known_models: HashSet<String>,
+    pub alias_map: Vec<(String, Vec<String>)>,
+    /// 入口组索引（`sensenova` 优先，否则第一个启用组）。别名与"主力优先"都看它。
+    pub entry_gid: Option<usize>,
+    /// 主力组集合：入口组 + 所有 `tier=fast` 的启用组（每日额度/免费额度站）。
+    pub primary_set: HashSet<usize>,
+    /// 主力组的**确定顺序**：入口组在最前，其余按配置顺序。
+    ///
+    /// 不能用 `HashSet` 遍历顺序来排——那是随机的，同一请求两次运行可能
+    /// 先撞 A 站再撞 B 站，排队延迟抖动且不可复现。
+    pub primary_order: Vec<usize>,
+    pub loaded_at: u64,
+    pub file_mtime: u64,
+    pub source: PathBuf,
+}
+
+impl Snapshot {
+    pub fn group(&self, gid: &str) -> Option<&Arc<GroupView>> {
+        self.path_index
+            .get(gid)
+            .or_else(|| self.path_index.get(&format!("/{gid}")))
+            .and_then(|i| self.groups.get(*i))
+    }
+
+    pub fn group_by_idx(&self, idx: usize) -> Option<&Arc<GroupView>> {
+        self.groups.get(idx)
+    }
+
+    /// 入口前缀 → 组。长前缀优先，避免 `/v1` 抢先匹配 `/v1beta`。
+    pub fn resolve_path(&self, path: &str) -> Option<&Arc<GroupView>> {
+        if let Some(i) = self.path_index.get(path) {
+            return self.groups.get(*i);
+        }
+        let mut best: Option<(usize, usize)> = None; // (前缀长度, 索引)
+        for (p, i) in &self.path_index {
+            if p != "/" && path.starts_with(p.as_str()) {
+                let next = path.as_bytes().get(p.len()).copied();
+                if next.is_none() || next == Some(b'/') {
+                    let len = p.len();
+                    if best.is_none_or(|(bl, _)| len > bl) {
+                        best = Some((len, *i));
+                    }
+                }
+            }
+        }
+        best.and_then(|(_, i)| self.groups.get(i))
+    }
+
+    /// 任何组是否声明了这个模型。
+    pub fn any_claims(&self, model: &str) -> bool {
+        let k = model_key(model);
+        if k.is_empty() {
+            return false;
+        }
+        self.model_index.contains_key(&k)
+    }
+
+    /// 用索引做候选组预筛：声明了该模型的组 + 通配组 + 无清单组。
+    pub fn candidate_groups(&self, model: &str) -> Vec<usize> {
+        let k = model_key(model);
+        let mut out: Vec<usize> = self
+            .model_index
+            .get(&k)
+            .cloned()
+            .unwrap_or_default();
+        if out.is_empty() {
+            // 模型归一 key 没直接命中时，退一步用"档位/版本剥离"再查一次
+            let gk = gw_core::model::grade_key(model);
+            if !gk.is_empty() {
+                if let Some(v) = self.model_index.get(&gk) {
+                    out.extend(v.iter().copied());
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    pub fn alias_targets(&self, model: &str) -> Vec<String> {
+        let k = model_key(model);
+        if k.is_empty() {
+            return Vec::new();
+        }
+        for (src, dst) in &self.alias_map {
+            if model_key(src) == k {
+                return dst.clone();
+            }
+        }
+        Vec::new()
+    }
+
+    /// 这个模型名"到底有没有站真的有货"。
+    ///
+    /// 三条认定路径（与生产网关一致）：
+    /// 1. 出现在某站真实 `/models` 清单 / 配置声明里（`known_models`）；
+    /// 2. 被某个**具体**的 `model_rules` 通配规则接住（纯 `*` 不算——那等于什么都接）；
+    /// 3. 配置显式开了 `allow_unknown_model`（兼容自建站）。
+    ///
+    /// 注意这里**不看** `no_manifest`：那些组声称支持一切，正是它们让错名字烧穿墙钟。
+    pub fn model_known(&self, model: &str) -> bool {
+        if self.cfg.allow_unknown_model.unwrap_or(false) {
+            return true;
+        }
+        let k = model_key(model);
+        if k.is_empty() {
+            return false;
+        }
+        if self.known_models.contains(&k) {
+            return true;
+        }
+        // 版本尾巴/档位剥离后再认一次（客户端常带 -2024-11-20 之类的尾巴）
+        let k2 = model_key(&gw_core::model::strip_version_tail(model));
+        if !k2.is_empty() && self.known_models.contains(&k2) {
+            return true;
+        }
+        let k3 = gw_core::model::grade_key(model);
+        if !k3.is_empty() && self.known_models.contains(&k3) {
+            return true;
+        }
+        self.wildcard_anywhere(model)
+    }
+
+    /// 是否有任一启用组用**具体**的 `model_rules` 规则接住这个模型名。
+    pub fn wildcard_anywhere(&self, model: &str) -> bool {
+        let ml = model.to_lowercase();
+        for i in &self.wildcard_groups {
+            let Some(g) = self.groups.get(*i) else {
+                continue;
+            };
+            let Some(rules) = g.cfg.model_rules.as_ref() else {
+                continue;
+            };
+            // 纯 "*" 规则等于"什么都接"，不构成对某个模型名的声明
+            let specific: Vec<&str> = rules
+                .iter()
+                .map(|r| r.trim())
+                .filter(|r| !r.is_empty() && r.trim_matches('*').trim().is_empty() == false)
+                .collect();
+            if specific.is_empty() {
+                continue;
+            }
+            // 组级 `wildcard_fallback` 不是强类型字段，从 extra 里取
+            let wf = g
+                .cfg
+                .extra
+                .get("wildcard_fallback")
+                .and_then(Value::as_bool)
+                .or(self.cfg.wildcard_fallback)
+                .unwrap_or(true);
+            if wf && specific.iter().any(|r| gw_core::model::glob_match(r, &ml)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 该名字是否在对外精选清单 `exposed_models` 里（只看清单，不看是否真有货）。
+    pub fn exposed_listed(&self, model: &str) -> bool {
+        let k = model_key(model);
+        if k.is_empty() {
+            return false;
+        }
+        self.cfg
+            .exposed_models
+            .as_ref()
+            .is_some_and(|lst| lst.iter().any(|m| model_key(m) == k))
+    }
+
+    /// 入口组（主力）。别名改写与溢出白名单都以它为准。
+    pub fn entry(&self) -> Option<&Arc<GroupView>> {
+        self.entry_gid.and_then(|i| self.groups.get(i))
+    }
+
+    pub fn entry_id(&self) -> Option<&str> {
+        self.entry().map(|g| g.id.as_str())
+    }
+
+    /// 该组是否属于"主力"（入口组或 tier=fast）。
+    pub fn is_primary(&self, gi: usize) -> bool {
+        self.primary_set.contains(&gi)
+    }
+
+    /// 主力组对某模型是否还有没冷却的账号（`primary_has_live`）。
+    ///
+    /// 只查入口组：语义是"商汤还有余量就先别走别的站"。判定还要看
+    /// 账号×模型黑名单——站方 `/models` 挂着这个模型但 chat 一直回 404 时，
+    /// 光看清单会让路由误以为主力还行，请求带着死模型名逐个撞 404。
+    pub fn primary_has_live(&self, state: &crate::state::State, model: &str) -> bool {
+        let Some(g) = self.entry() else {
+            return false;
+        };
+        if !g.enabled {
+            return false;
+        }
+        let now = crate::state::now_millis();
+        let mkey = model_key(model);
+        let wildcard_on = self.cfg.wildcard_fallback.unwrap_or(true);
+        for (idx, acct) in g.enabled_accounts() {
+            if g.match_model(model, idx, wildcard_on).is_none() {
+                continue;
+            }
+            match state.acct_existing(&g.id, &acct.name) {
+                Some(st) => {
+                    if st.is_hard_cooled(now) || st.model_blocked(&mkey, now) {
+                        continue;
+                    }
+                    return true;
+                }
+                None => return true,
+            }
+        }
+        false
+    }
+
+    /// 该模型是否被全池任何一方认识（`any_supports`）。
+    ///
+    /// 与 `model_known` 的区别：这里**包含**"无清单组=任意模型都支持"的宽松放行，
+    /// 用于决定拿到不认识的模型名时是"严格过滤"还是"原名转发赌一把"。
+    pub fn any_supports(&self, model: &str) -> bool {
+        if model.trim().is_empty() {
+            return true;
+        }
+        if self.model_known(model) {
+            return true;
+        }
+        // 有启用组完全没写清单 → 它声称支持一切，按宽松语义算"认识"
+        self.no_manifest
+            .iter()
+            .any(|i| self.groups.get(*i).is_some_and(|g| g.enabled))
+    }
+
+    /// 拼写建议（编辑距离 ≤2 的已知模型）。
+    pub fn suggest(&self, model: &str, limit: usize) -> Vec<String> {
+        let k = model_key(model);
+        let mut scored: Vec<(usize, &String)> = self
+            .canonical_models
+            .iter()
+            .filter_map(|m| {
+                let mk = model_key(m);
+                if mk.is_empty() {
+                    return None;
+                }
+                let d = edit_distance(&k, &mk);
+                (d <= 2 || mk.contains(&k) || k.contains(&mk)).then_some((d, m))
+            })
+            .collect();
+        scored.sort_by_key(|(d, m)| (*d, m.len()));
+        scored.into_iter().take(limit).map(|(_, m)| m.clone()).collect()
+    }
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    if a.is_empty() {
+        return b.len();
+    }
+    if b.is_empty() {
+        return a.len();
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0usize; b.len() + 1];
+    for i in 1..=a.len() {
+        cur[0] = i;
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+/// 读取同目录的 `models_inventory.json`（各站真实 `/models` 抓取结果），
+/// 把里面出现过的模型名归一成 key 集合。
+///
+/// 结构：`{"at": "...", "groups": {"<gid>": {"models": ["a","b"] | [{"id":"a"}]}}}`
+/// 文件不存在/损坏都返回 None——它只是"认知边界"的加强，不是必需品。
+fn load_inventory(source: &Path) -> Option<HashMap<String, HashMap<String, String>>> {
+    let dir = source.parent()?;
+    let path = dir.join("models_inventory.json");
+    let raw = std::fs::read(&path).ok()?;
+    let raw = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+    let v: Value = serde_json::from_slice(raw).ok()?;
+    let groups = v.get("groups")?.as_object()?;
+    let mut out: HashMap<String, HashMap<String, String>> = HashMap::with_capacity(groups.len());
+    let mut total = 0usize;
+    for (gid, rec) in groups {
+        let Some(arr) = rec.get("models").and_then(Value::as_array) else {
+            continue;
+        };
+        if arr.is_empty() {
+            continue;
+        }
+        let mut m: HashMap<String, String> = HashMap::with_capacity(arr.len());
+        for item in arr {
+            let name = match item {
+                Value::String(s) => s.as_str(),
+                Value::Object(o) => o.get("id").and_then(Value::as_str).unwrap_or(""),
+                _ => "",
+            };
+            let k = model_key(name);
+            if k.is_empty() {
+                continue;
+            }
+            m.insert(k, name.to_string());
+        }
+        total += m.len();
+        if !m.is_empty() {
+            out.insert(gid.clone(), m);
+        }
+    }
+    tracing::info!(
+        groups = out.len(),
+        entries = total,
+        path = %path.display(),
+        "已载入站方模型清单"
+    );
+    Some(out)
+}
+
+fn file_mtime(path: &Path) -> u64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn build_snapshot(cfg: GatewayConfig, source: PathBuf, mtime: u64) -> Snapshot {
+    // 先载入站方真实清单：组的 `match_model` 要用它把客户端模型名
+    // 映射成站内真实写法（带版本尾巴/前缀的那种）。
+    let inventory = load_inventory(&source);
+    let mut groups = Vec::with_capacity(cfg.groups.len());
+    let mut path_index = HashMap::with_capacity(cfg.groups.len());
+    for (id, raw) in &cfg.groups {
+        let parsed: Group = match serde_json::from_value(raw.clone()) {
+            Ok(g) => g,
+            Err(e) => {
+                tracing::warn!(group = %id, error = %e, "组配置解析失败，跳过");
+                continue;
+            }
+        };
+        let inv = inventory.as_ref().and_then(|m| m.get(id)).cloned();
+        let view = Arc::new(GroupView::build(id.clone(), parsed, inv));
+        let idx = groups.len();
+        if let Some(p) = view.path.clone() {
+            path_index.entry(p).or_insert(idx);
+        }
+        path_index.entry(id.clone()).or_insert(idx);
+        groups.push(view);
+    }
+
+    // 模型索引：声明了模型的组
+    let mut model_index: HashMap<String, Vec<usize>> = HashMap::with_capacity(groups.len() * 4);
+    for (i, g) in groups.iter().enumerate() {
+        if !g.enabled {
+            continue;
+        }
+        for k in &g.known_keys {
+            model_index.entry(k.clone()).or_default().push(i);
+        }
+        for k in g.rewrite_keys.keys() {
+            if !k.is_empty() {
+                model_index.entry(k.clone()).or_default().push(i);
+            }
+        }
+        // 通配组的规则也进索引（`glm-*` 之类无法枚举，但能让"有货"判断命中）
+    }
+    for v in model_index.values_mut() {
+        v.sort_unstable();
+        v.dedup();
+    }
+
+    // 对外展示的规范模型名
+    let mut canonical: Vec<String> = groups
+        .iter()
+        .filter(|g| g.enabled)
+        .flat_map(|g| g.model_names.clone())
+        .collect();
+    canonical.retain(|m| !gw_core::model::is_pseudo_model(m));
+    canonical.sort();
+    canonical.dedup();
+
+    let mut alias_map: Vec<(String, Vec<String>)> = Vec::new();
+    if let Some(al) = cfg.model_aliases.as_ref() {
+        for (src, v) in al {
+            let list: Vec<String> = match v {
+                Value::Array(a) => a
+                    .iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect(),
+                Value::String(s) => s.split(',').map(str::to_string).collect(),
+                _ => Vec::new(),
+            };
+            let cleaned: Vec<String> = list
+                .into_iter()
+                .map(|x| x.split('#').next().unwrap_or("").trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect();
+            if !cleaned.is_empty() {
+                alias_map.push((src.clone(), cleaned));
+            }
+        }
+    }
+
+    let no_manifest: Vec<usize> = groups
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| g.enabled && g.known_keys.is_empty() && g.cfg.accounts.iter().any(|a| a.is_enabled()))
+        .map(|(i, _)| i)
+        .collect();
+    let wildcard_groups: Vec<usize> = groups
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| {
+            g.enabled
+                && g.cfg
+                    .model_rules
+                    .as_ref()
+                    .is_some_and(|r| r.iter().any(|x| !x.trim().is_empty()))
+        })
+        .map(|(i, _)| i)
+        .collect();
+
+    // known_models：配置声明 + 站方真实清单（已并进 known_keys）
+    let mut known_models: HashSet<String> = HashSet::with_capacity(16384);
+    for g in groups.iter().filter(|g| g.enabled) {
+        for k in &g.known_keys {
+            known_models.insert(k.clone());
+        }
+        for k in g.rewrite_keys.keys() {
+            if !k.is_empty() {
+                known_models.insert(k.clone());
+            }
+        }
+    }
+    if let Some(lst) = cfg.exposed_models.as_ref() {
+        for m in lst {
+            let k = model_key(m);
+            if !k.is_empty() {
+                known_models.insert(k);
+            }
+        }
+    }
+    // 站方清单已经并进各组的 known_keys，这里不必重复读整份 inventory
+
+    // 入口组：`sensenova` 优先（生产主力），否则第一个启用组。
+    // 别名改写、溢出白名单、评分加权都依赖"哪个是主力"。
+    let entry_gid = groups
+        .iter()
+        .position(|g| g.id == "sensenova" && g.enabled)
+        .or_else(|| groups.iter().position(|g| g.enabled));
+    // 主力组集合 = 入口组 + 所有 tier=fast 的启用组
+    let primary_set: HashSet<usize> = groups
+        .iter()
+        .enumerate()
+        .filter(|(i, g)| g.enabled && (*i == entry_gid.unwrap_or(usize::MAX) || g.cfg.is_primary_tier()))
+        .map(|(i, _)| i)
+        .collect();
+    // 入口组排最前，其余按配置顺序（确定性，便于复现与观察）
+    let mut primary_order: Vec<usize> = primary_set.iter().copied().collect();
+    primary_order.sort_by_key(|i| {
+        let is_entry = Some(*i) == entry_gid;
+        (!is_entry, *i)
+    });
+
+    Snapshot {
+        cfg,
+        groups,
+        path_index,
+        model_index,
+        no_manifest,
+        wildcard_groups,
+        known_models,
+        canonical_models: canonical,
+        alias_map,
+        entry_gid,
+        primary_set,
+        primary_order,
+        loaded_at: gw_core::model::now_secs(),
+        file_mtime: mtime,
+        source,
+    }
+}
+
+impl Snapshot {
+    pub fn load(path: impl AsRef<Path>) -> anyhow::Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let raw = std::fs::read(&path)?;
+        // 兼容 BOM
+        let raw = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+        let cfg: GatewayConfig = serde_json::from_slice(raw)?;
+        let mtime = file_mtime(&path);
+        Ok(build_snapshot(cfg, path, mtime))
+    }
+
+    pub fn mtime(&self) -> u64 {
+        self.file_mtime
+    }
+}
+
+/// 注册表：原子替换配置快照 + 写回。
+pub struct Registry {
+    current: RwLock<Arc<Snapshot>>,
+}
+
+impl Registry {
+    pub fn new(path: impl AsRef<Path>) -> anyhow::Result<Self> {
+        let snap = Snapshot::load(path)?;
+        Ok(Self {
+            current: RwLock::new(Arc::new(snap)),
+        })
+    }
+
+    pub fn snapshot(&self) -> Arc<Snapshot> {
+        self.current.read().clone()
+    }
+
+    pub fn path(&self) -> PathBuf {
+        self.current.read().source.clone()
+    }
+
+    /// 文件 mtime 变了就重载；返回是否真的重载了。
+    pub fn reload_if_changed(&self) -> bool {
+        let cur = self.snapshot();
+        let disk = file_mtime(&cur.source);
+        if disk == 0 || disk == cur.file_mtime {
+            return false;
+        }
+        match Snapshot::load(&cur.source) {
+            Ok(s) => {
+                *self.current.write() = Arc::new(s);
+                tracing::info!(path = %cur.source.display(), "配置已热重载");
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "配置热重载失败，继续使用旧快照");
+                false
+            }
+        }
+    }
+
+    /// 用新的配置对象替换并落盘。
+    ///
+    /// 这个文件是和生产 Python 网关**共用**的，写坏了等于整个代理全挂：
+    /// - 没实际变化就不写盘（避免为了一次开关重排 10MB 文件）
+    /// - 组数掉得太多直接拒写（被读成半个文件时前端会看见"只有几百组"）
+    /// - 写之前留一份带时间戳的备份，出事能立刻回滚
+    pub fn replace(&self, cfg: GatewayConfig) -> anyhow::Result<()> {
+        let cur = self.snapshot();
+        let text = serde_json::to_vec_pretty(&cfg)?;
+
+        if let Ok(old) = std::fs::read(&cur.source) {
+            if old == text {
+                return Ok(());
+            }
+        }
+
+        let new_n = cfg.groups.len();
+        let old_n = cur.cfg.groups.len();
+        if old_n >= 200 && new_n * 100 < old_n * 98 {
+            anyhow::bail!(
+                "拒绝写入配置：组数从 {old_n} 掉到 {new_n}，疑似配置被读残"
+            );
+        }
+        if serde_json::from_slice::<serde_json::Value>(&text).is_err() {
+            anyhow::bail!("拒绝写入配置：序列化结果不是合法 JSON");
+        }
+
+        if let Ok(old) = std::fs::read(&cur.source) {
+            let bak = cur.source.with_extension(format!(
+                "json.bak_rust_{}",
+                chrono::Local::now().format("%Y%m%d_%H%M%S")
+            ));
+            if std::fs::write(&bak, &old).is_ok() {
+                tracing::info!(path = %bak.display(), "写配置前已备份");
+            }
+        }
+
+        atomic_write(&cur.source, &text)?;
+        let mtime = file_mtime(&cur.source);
+        let snap = Snapshot::load(&cur.source).unwrap_or_else(|_| {
+            let mut s = build_snapshot(cfg, cur.source.clone(), mtime);
+            s.file_mtime = mtime;
+            s
+        });
+        *self.current.write() = Arc::new(snap);
+        Ok(())
+    }
+
+    /// 就地改配置：读当前 → 改 → 写回。闭包拿到可变配置。
+    pub fn mutate<F>(&self, f: F) -> anyhow::Result<()>
+    where
+        F: FnOnce(&mut GatewayConfig),
+    {
+        let mut cfg = self.snapshot().cfg.clone();
+        f(&mut cfg);
+        self.replace(cfg)
+    }
+}
+
+/// 原子写：先写临时文件再 rename，避免 Python 侧读到半截 JSON。
+pub fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!(
+        "tmp{}",
+        std::process::id()
+    ));
+    std::fs::write(&tmp, data)?;
+    // Windows 上 rename 到已存在文件需要先删；用 replace 语义
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let _ = std::fs::remove_file(path);
+            std::fs::rename(&tmp, path)
+        }
+    }
+}

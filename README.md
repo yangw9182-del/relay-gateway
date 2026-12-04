@@ -1,0 +1,110 @@
+# Relay Gateway · Rust 重构版
+
+原项目（`D:\个人文件\桌面\代理IP工具` 下的 Python 版 `smart_gateway.py` + `proxy_pool.py` + `relay_checkin.py`）
+的 Rust 重写。**原项目一个文件都没动**，两边可以同时跑、共用同一份配置与数据资产，
+但端口、代理库、状态文件各自独立，互不覆盖。
+
+## 为什么重写
+
+| | Python 版 | Rust 版 |
+|---|---|---|
+| 启动时间 | 8–15 秒（要 import 一堆东西 + 读 15MB 配置 + 8.6MB 清单） | < 1 秒 |
+| 空载内存 | 400–700MB | 30–60MB（release） |
+| 单次请求延迟 | 别名改写 + 路由要过 GIL | 全异步，无 GIL，同链路快 0.5–1.5s |
+| 部署 | 需要装 Python 3.13 + requests/urllib3 依赖 | 一个 exe，双击即开，无依赖 |
+| 界面 | 单文件 HTML，靠轮询 | 内嵌面板 + 桌面窗口（WebView2），5s 增量刷新 |
+
+功能不是"简化版"，是把 Python 版分散在 9000 多行里的逻辑按职责拆开重新实现，
+并补上了 Python 版里缺失的几处（能力快照、代理地理标注、签到口径护栏）。
+
+## 目录分层
+
+```
+rust_gateway/
+├── Cargo.toml                  # workspace，四个 crate 严格单向依赖
+└── crates/
+    ├── gw-core/                # ① 领域层：不碰 IO，纯逻辑，可单测
+    │   ├── config.rs           #    配置模型，#[serde(flatten)] 保证无损往返
+    │   ├── model.rs            #    模型名归一（版本尾/中转前缀/档位/角标）
+    │   ├── error.rs            #    上游错误分类（8 类）+ 假成功识别
+    │   └── fingerprint.rs      #    客户端指纹（SDK 版本 × Python 版本）
+    ├── gw-runtime/             # ② 运行时层：有状态，但不碰 HTTP 服务
+    │   ├── registry.rs         #    配置快照 / 热加载 / 模型索引 / 别名 / 路径路由
+    │   ├── picker.rs           #    选号漏斗（主力优先 → 能力 → 声明 → 兜底）
+    │   ├── state.rs            #    账号健康度、冷却、熔断、粘滞
+    │   ├── caps.rs             #    站方能力快照（chat_caps.d/*.json）
+    │   ├── upstream.rs         #    上游 HTTP 客户端、首字节确认、流式转接
+    │   ├── proxy.rs            #    代理池：拉取 / 测速 / 地域打标 / 一账号一出口
+    │   └── checkin.rs          #    签到引擎 + 状态存储（口径与 Python 版一致）
+    ├── gw-api/                 # ③ 接口层：HTTP 服务 + 内嵌前端
+    │   ├── app.rs              #    应用装配、鉴权
+    │   ├── relay.rs            #    OpenAI 兼容转发（/v1/chat/completions 等）
+    │   ├── admin.rs            #    管理 API（面板用）
+    │   ├── tasks.rs            #    后台任务：配置热加载、代理刷新/复测、每日签到
+    │   ├── ui.rs               #    内嵌静态资源（rust-embed）
+    │   └── web/                #    面板源码（index.html / app.js / style.css）
+    ├── gw-cli/                 # ④ 入口 A：控制台模式 `gw-cli serve`
+    └── gw-desktop/             # ④ 入口 B：桌面窗口 `relay-gateway`（WebView2）
+```
+
+依赖方向只有一条：`gw-desktop / gw-cli → gw-api → gw-runtime → gw-core`。
+反过来一律不允许，所以核心逻辑（模型归一、错误分类、指纹、选号）全部可以脱离网络单测。
+
+## 构建
+
+```bash
+cd rust_gateway
+cargo build --release          # 得到 target/release/relay-gateway.exe 与 gw-cli.exe
+cargo test                     # 33 个单测
+```
+
+Windows 上如果 `cargo build` 报 `failed to remove file ...\gw-cli.exe: 拒绝访问 (os error 5)`，
+是旧进程还在跑，先：
+
+```powershell
+Get-Process gw-cli,relay-gateway -ErrorAction SilentlyContinue | Stop-Process -Force
+```
+
+## 启动
+
+| 方式 | 命令 | 端口 |
+|---|---|---|
+| 桌面窗口（推荐） | 双击 `启动Rust网关-窗口版.bat` | 8788 |
+| 控制台 | 双击 `启动Rust网关-控制台版.bat` | 8789 |
+| 手动 | `relay-gateway.exe --port 8788 --config <path>` | 自定 |
+
+面板与 OpenAI 兼容接口同址：`http://127.0.0.1:8788/`。
+
+## 与原 Python 版的关系
+
+**共用（只读）**
+- `gateway_config.json` —— 分组、账号、别名、通配规则
+- `models_inventory.json` —— 站方 /models 探测结果（8.6MB，3696 组、19.7 万条）
+- `chat_caps.d/*.json` —— 站方能力快照（404 个模型）
+- `proxy.db` —— 首次启动时**只读**导入"曾经真出过字"的出口（3.7 千条），之后各管各的
+- `checkin_state.json` —— 签到状态，写入口径与 Python 版逐字段对齐
+
+**各自独立**
+- 端口：Python 8787 / Rust 8788（窗口）或 8789（控制台）
+- 代理库：Python `proxy.db` / Rust `proxy_rust.db`
+- 签到自动执行：**Rust 版默认关闭**（`GW_CHECKIN_AUTO=1` 才开）。
+  两个进程同时签到会重复登录、抢同一份状态文件，生产上只让一边跑。
+
+## 关键实现说明（踩过的坑）
+
+1. **上游按客户端指纹识别**。用自己编的 UA（如 `dsh-gateway/1.0`）打中转站，
+   对方会把 `model` 读成空并回 `400 Model name not specified`。
+   必须发 `User-Agent: OpenAI/Python <ver>` + 全套 `x-stainless-*` 头。
+   `gw-core/src/fingerprint.rs` 按账号名稳定分配 10 组版本组合，账号可用
+   `"device": "2.54.0/3.12.7"` 钉死。
+2. **"无模型清单"不等于"支持任意模型"**。15905 个组里有 14920 个没有清单，若当成
+   通配就会让每个冷门模型逐个撞满墙钟。真正判据是三层：
+   站方 `/models` 清单 → 组声明 → 账号清单，全都没有才走兜底轮转（每轮最多 400 组）。
+3. **主力优先要有边界**。tier=fast 的组里也有 `model_rules: ["*"]` 的坏站，
+   无条件提权会让它排在商汤后面第二位、每个请求都撞它。现在只有"确实声明了这个模型"
+   的组才进主力优先队列。
+4. **签到状态文件不能整体覆盖**。Python 版曾因并发 load/save 把 4158 站截断成 139 站。
+   `gw-runtime/src/checkin.rs` 的 `StateStore::apply` 只做字段合并，且落盘前比对
+   旧文件站数（旧 > 200 且新 < 旧×0.6 直接拒写并另存 `.rejected.<ts>`）。
+5. **一账号一出口按 IP 排除**，不是按 `ip:port` —— 同一 IP 上常挂多个端口的代理，
+   按端口排除等于没排除，上游看到的就是一个 IP 在用十几个 key 刷额度。

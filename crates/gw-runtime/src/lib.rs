@@ -1,0 +1,15 @@
+//! gw-runtime：有 IO 的一层。
+//!
+//! 负责把 `gw-core` 的纯逻辑接到真实世界上：读配置、挑账号、发 HTTP、
+//! 管代理、跑签到。所有副作用都收敛在这里，`gw-api` 只做协议适配。
+
+pub mod caps;
+pub mod checkin;
+pub mod picker;
+pub mod proxy;
+pub mod registry;
+pub mod state;
+pub mod upstream;
+
+pub use registry::{Registry, Snapshot};
+pub use state::State;

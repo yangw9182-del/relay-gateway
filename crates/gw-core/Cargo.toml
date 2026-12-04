@@ -1,0 +1,12 @@
+[package]
+name = "gw-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "纯逻辑层：配置模型、模型名归一化、错误分类（无 IO、无网络）"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+regex = { workspace = true }

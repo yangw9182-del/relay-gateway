@@ -1,0 +1,184 @@
+//! 后台常驻任务：配置热重载、代理池维护、每日自动签到。
+//!
+//! 与 Python 版 `smart_gateway.py` 的后台线程一一对应，但全部跑在同一个 tokio
+//! runtime 里，不需要额外进程：
+//!
+//! | 任务 | Python 对应 | 周期 |
+//! |------|-------------|------|
+//! | 配置热重载 | `maybe_reload` | 5s（mtime 变化才真读） |
+//! | 代理池刷新 | `proxy_pool.refresh_loop` | 30min |
+//! | 代理复测 | `proxy_pool.revalidate_loop` | 10min（scope=off 时跳过） |
+//! | 每日签到 | `_daily_checkin` | 每天一次，错过则启动后补跑 |
+//!
+//! 设计约束：
+//! - **签到一轮只跑一次**：用一个 `AtomicBool` 互斥，HTTP 手动触发和定时触发共用，
+//!   避免两边同时跑把上游打爆、把状态文件写乱。
+//! - **落盘串行**：`run_checkin` 内已保证（并发只用于发请求）。
+//! - 所有任务出错只记日志，绝不让 tokio task panic 拖垮网关。
+
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use crate::app::Ctx;
+
+/// 每日签到触发的本地小时（24 小时制）。可用 `GW_CHECKIN_HOUR` 覆盖。
+fn checkin_hour() -> u32 {
+    std::env::var("GW_CHECKIN_HOUR")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|h| *h < 24)
+        .unwrap_or(8)
+}
+
+/// 是否启用自动签到轮。**默认关**：生产环境的签到由 Python 版负责，
+/// 两个进程同时跑会对同一批站重复登录、抢状态文件。要交给 Rust 管时显式
+/// 设 `GW_CHECKIN_AUTO=1`（并先停掉 Python 侧的签到线程）。
+fn checkin_auto_on() -> bool {
+    matches!(
+        std::env::var("GW_CHECKIN_AUTO").as_deref(),
+        Ok("1") | Ok("true") | Ok("on")
+    )
+}
+
+/// 起全部后台任务。返回的句柄不用管，随 runtime 一起结束。
+pub fn spawn_all(ctx: Ctx) {
+    spawn_reload(ctx.clone());
+    spawn_proxy(ctx.clone());
+    if checkin_auto_on() {
+        spawn_checkin(ctx);
+    }
+}
+
+/// 配置热重载：Python 侧改配置（或面板写回）后 5 秒内生效，不用重启。
+fn spawn_reload(ctx: Ctx) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            // 读盘 + 解析放到 blocking 线程池，别占住 async worker
+            let c = ctx.clone();
+            let _ = tokio::task::spawn_blocking(move || c.registry.reload_if_changed()).await;
+        }
+    });
+}
+
+/// 代理池维护：定期拉源 + 复测。scope=off（用户明确不用代理）时只刷新不测速。
+fn spawn_proxy(ctx: Ctx) {
+    tokio::spawn(async move {
+        // 启动后先等 20 秒，别和首次请求抢带宽
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let mut refresh_tick = tokio::time::interval(Duration::from_secs(30 * 60));
+        refresh_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut verify_tick = tokio::time::interval(Duration::from_secs(10 * 60));
+        verify_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // 两个 interval 第一次都会立刻返回，这里先消费掉一个，让首轮从 30/10 分钟后开始
+        refresh_tick.tick().await;
+        verify_tick.tick().await;
+
+        loop {
+            tokio::select! {
+                _ = refresh_tick.tick() => {
+                    let client = ctx.http.client(None);
+                    match ctx.pool.refresh(&client).await {
+                        Ok(n) => tracing::info!(count = n, "代理池已刷新"),
+                        Err(e) => tracing::warn!(error = %e, "代理池刷新失败"),
+                    }
+                }
+                _ = verify_tick.tick() => {
+                    let scope = ctx.pool.scope();
+                    if scope == "off" {
+                        continue;
+                    }
+                    let (probe_url, key) = probe_target(&ctx);
+                    let alive = ctx
+                        .pool
+                        .verify_all(ctx.http.clone(), &probe_url, &key, 120, 24)
+                        .await;
+                    tracing::info!(alive, "代理复测完成");
+                }
+            }
+        }
+    });
+}
+
+/// 选一个真实可达的探测目标：优先主力组的 `/models`。
+/// 用 example.com 探活会"假活"—— 代理能连外网但连不上目标站，等于没用。
+fn probe_target(ctx: &Ctx) -> (String, String) {
+    let snap = ctx.registry.snapshot();
+    let mut best: Option<(usize, String, String)> = None;
+    for g in snap.groups.iter() {
+        if !g.enabled {
+            continue;
+        }
+        let Some((_, acct)) = g.enabled_accounts().next() else { continue };
+        let score = g.n_enabled_accounts();
+        let url = g.models_url.clone();
+        if url.is_empty() {
+            continue;
+        }
+        if best.as_ref().map(|b| score > b.0).unwrap_or(true) {
+            best = Some((score, url, acct.key.clone()));
+        }
+    }
+    best.map(|(_, u, k)| (u, k))
+        .unwrap_or_else(|| ("https://api.openai.com/v1/models".to_string(), String::new()))
+}
+
+/// 每日自动签到：每天 `checkin_hour()` 点后跑一轮；启动时若今天还没跑过也补一轮。
+fn spawn_checkin(ctx: Ctx) {
+    tokio::spawn(async move {
+        // 启动后 60 秒再跑，等配置和网络就绪（Python 版也是延迟启动）
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let marker = ctx
+            .checkin
+            .config_path
+            .parent()
+            .map(|p| p.join("checkin_rust_last.txt"));
+        loop {
+            let today = gw_runtime::checkin::today_str();
+            let ran_today = marker
+                .as_ref()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .map(|s| s.trim() == today)
+                .unwrap_or(false);
+            let hour = chrono::Local::now().hour();
+            let due = !ran_today && hour >= checkin_hour();
+            if due {
+                // 与手动触发共用互斥：抢占失败说明已有轮次在跑，跳过
+                if !ctx.checkin.running.swap(true, Ordering::SeqCst) {
+                    tracing::info!("开始每日自动签到轮");
+                    let out = crate::admin::run_checkin(&ctx, false, false, &[], 16).await;
+                    ctx.checkin.running.store(false, Ordering::SeqCst);
+                    match out {
+                        Ok(v) => {
+                            tracing::info!(
+                                attempted = v["attempted"].as_u64().unwrap_or(0),
+                                success = v["success"].as_u64().unwrap_or(0),
+                                "每日签到轮完成"
+                            );
+                            if let Some(p) = &marker {
+                                let _ = std::fs::write(p, &today);
+                            }
+                        }
+                        Err(e) => tracing::warn!(error = %e, "每日签到轮失败"),
+                    }
+                }
+            }
+            // 每 10 分钟检查一次"今天是否到点还没跑"
+            tokio::time::sleep(Duration::from_secs(10 * 60)).await;
+        }
+    });
+}
+
+/// `chrono::Timelike::hour` 的小包装，避免到处 use。
+trait HourOfDay {
+    fn hour(&self) -> u32;
+}
+
+impl HourOfDay for chrono::DateTime<chrono::Local> {
+    fn hour(&self) -> u32 {
+        use chrono::Timelike;
+        Timelike::hour(self)
+    }
+}

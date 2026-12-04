@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Relay Gateway</title>
+<link rel="stylesheet" href="/ui/style.css" />
+</head>
+<body>
+<div class="app">
+
+  <!-- ============ 侧栏 ============ -->
+  <aside class="sidebar">
+    <div class="sb-top">
+      <span class="mark">
+        <svg viewBox="0 0 24 24"><path d="M4 12h4l2.5-6 3 12 2.5-6h4"/></svg>
+      </span>
+      <span class="sb-name">
+        <b>Relay Gateway</b>
+        <span>代理 IP 网关</span>
+      </span>
+    </div>
+
+    <nav class="sb-nav">
+      <div class="sb-group">
+        <span class="sb-title">运行</span>
+        <button class="sb-item is-on" data-view="overview">
+          <svg viewBox="0 0 24 24"><rect x="3" y="3" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="2"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="2"/></svg>
+          <span>概览</span><em id="navUptime"></em>
+        </button>
+        <button class="sb-item" data-view="groups">
+          <svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h10"/></svg>
+          <span>站点</span><em id="navGroups"></em>
+        </button>
+        <button class="sb-item" data-view="models">
+          <svg viewBox="0 0 24 24"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>
+          <span>模型</span><em id="navModels"></em>
+        </button>
+        <button class="sb-item" data-view="logs">
+          <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h11M4 18h7"/></svg>
+          <span>调用记录</span><em id="navCalls"></em>
+        </button>
+      </div>
+
+      <div class="sb-group">
+        <span class="sb-title">资源</span>
+        <button class="sb-item" data-view="pool">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.6 2.4 4 5.4 4 8.5s-1.4 6.1-4 8.5c-2.6-2.4-4-5.4-4-8.5s1.4-6.1 4-8.5z"/></svg>
+          <span>代理池</span><em id="navPool"></em>
+        </button>
+        <button class="sb-item" data-view="checkin">
+          <svg viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="15" rx="2.5"/><path d="M8 3v4M16 3v4M3.5 10h17M9 15l2 2 4-4"/></svg>
+          <span>签到</span><em id="navCheckin"></em>
+        </button>
+      </div>
+
+      <div class="sb-group">
+        <span class="sb-title">系统</span>
+        <button class="sb-item" data-view="settings">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 00.3 1.9l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.9-.3 1.7 1.7 0 00-1 1.5V21a2 2 0 11-4 0v-.1a1.7 1.7 0 00-1.1-1.5 1.7 1.7 0 00-1.9.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.3-1.9 1.7 1.7 0 00-1.5-1H3a2 2 0 110-4h.1a1.7 1.7 0 001.5-1.1 1.7 1.7 0 00-.3-1.9l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.9.3H9a1.7 1.7 0 001-1.5V3a2 2 0 114 0v.1a1.7 1.7 0 001 1.5 1.7 1.7 0 001.9-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.3 1.9V9a1.7 1.7 0 001.5 1H21a2 2 0 110 4h-.1a1.7 1.7 0 00-1.5 1z"/></svg>
+          <span>设置与自检</span>
+        </button>
+      </div>
+    </nav>
+
+    <div class="sb-foot">
+      <div class="sb-kv"><span>监听</span><b id="sbListen">—</b></div>
+      <div class="sb-kv"><span>运行时长</span><b id="sbUptime">—</b></div>
+      <div class="sb-kv"><span>引擎</span><b>Rust · gw 0.1.0</b></div>
+    </div>
+  </aside>
+
+  <!-- ============ 主区 ============ -->
+  <main class="main">
+    <header class="toolbar">
+      <div class="tb-head">
+        <h1 id="tbTitle">概览</h1>
+        <p id="tbSub">—</p>
+      </div>
+      <div class="tb-gap"></div>
+      <div class="tb-tools">
+        <label class="searchfield">
+          <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
+          <input id="q" type="search" placeholder="搜索站点或模型" autocomplete="off" />
+          <kbd>⌘K</kbd>
+        </label>
+        <button class="iconbtn" id="btnPalette" title="命令面板 (Ctrl K)">
+          <svg viewBox="0 0 24 24"><path d="M9 6l-4 6 4 6M15 6l4 6-4 6"/></svg>
+        </button>
+        <button class="iconbtn" id="btnReload" title="重新加载配置">
+          <svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 10-2.4 5.7"/><path d="M20 4.5V11h-6.5"/></svg>
+        </button>
+        <button class="iconbtn" id="btnKey" title="入口密钥">
+          <svg viewBox="0 0 24 24"><circle cx="8" cy="12" r="4"/><path d="M12 12h9M18 12v3.5M15.5 12v2.5"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="content" id="content">
+
+      <!-- ---------- 概览 ---------- -->
+      <section class="view is-on" id="view-overview">
+        <div class="metrics" id="ovMetrics"></div>
+
+        <div class="grid grid-2">
+          <div class="card">
+            <div class="card-h">
+              <h3>请求量</h3>
+              <span class="hint" id="ovSeriesHint">近 30 分钟</span>
+              <div class="grow"></div>
+              <div class="seg" id="ovSeriesSeg">
+                <button data-min="15">15 分</button>
+                <button class="is-on" data-min="30">30 分</button>
+                <button data-min="60">60 分</button>
+              </div>
+            </div>
+            <div class="card-b" id="ovChart"><div class="empty"><b>暂无采样</b><span>请求进来后会每分钟记录一次</span></div></div>
+          </div>
+
+          <div class="card">
+            <div class="card-h"><h3>成功率</h3></div>
+            <div class="card-b" id="ovRing"></div>
+          </div>
+        </div>
+
+        <div class="grid grid-2 mt16">
+          <div class="card">
+            <div class="card-h">
+              <h3>最近调用</h3>
+              <div class="grow"></div>
+              <label class="chk"><input type="checkbox" id="ovOnlyFail" /><i></i>只看失败</label>
+            </div>
+            <div class="card-b flush"><div class="tablewrap" id="ovCalls"></div></div>
+          </div>
+
+          <div class="card">
+            <div class="card-h"><h3>热门模型</h3></div>
+            <div class="card-b" id="ovHot"></div>
+          </div>
+        </div>
+
+        <div class="grid grid-ms mt16">
+          <div class="card">
+            <div class="card-h"><h3>运行状态</h3><div class="grow"></div><span class="hint">每 5 秒刷新</span></div>
+            <div class="card-b" id="ovSys"></div>
+          </div>
+          <div class="card">
+            <div class="card-h"><h3>快捷操作</h3></div>
+            <div class="card-b" id="ovActions"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ---------- 站点 ---------- -->
+      <section class="view" id="view-groups">
+        <div class="view-head">
+          <h2>接入站点</h2>
+          <p id="gCount">—</p>
+          <div class="grow"></div>
+          <div class="seg" id="gTier">
+            <button class="is-on" data-tier="">全部</button>
+            <button data-tier="fast">快速</button>
+            <button data-tier="normal">普通</button>
+            <button data-tier="slow">慢速</button>
+            <button data-tier="none">未分级</button>
+          </div>
+          <label class="chk"><input type="checkbox" id="gAlive" checked /><i></i>仅可用</label>
+          <label class="chk"><input type="checkbox" id="gEnabled" /><i></i>仅启用</label>
+        </div>
+        <div class="card">
+          <div class="card-b flush"><div class="tablewrap" id="gBody"></div></div>
+          <div class="pager">
+            <span id="gRange">—</span>
+            <div class="grow"></div>
+            <button class="btn btn-sm" id="gPrev">上一页</button>
+            <button class="btn btn-sm" id="gNext">下一页</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- ---------- 模型 ---------- -->
+      <section class="view" id="view-models">
+        <div class="view-head">
+          <h2>可用模型</h2>
+          <p id="mCount">—</p>
+          <div class="grow"></div>
+          <label class="searchfield" style="width:200px">
+            <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
+            <input id="mQ" type="search" placeholder="过滤模型名" autocomplete="off" />
+          </label>
+          <label class="chk"><input type="checkbox" id="mOnlyLive" /><i></i>仅有活号</label>
+        </div>
+        <div class="card">
+          <div class="card-b flush"><div class="tablewrap" id="mBody"></div></div>
+        </div>
+      </section>
+
+      <!-- ---------- 代理池 ---------- -->
+      <section class="view" id="view-pool">
+        <div class="metrics" id="pMetrics"></div>
+
+        <div class="card">
+          <div class="card-h">
+            <h3>出口国家</h3>
+            <span class="hint" id="pGeoHint">按可用出口统计</span>
+            <div class="grow"></div>
+            <div class="seg" id="pScope">
+              <button data-scope="cn">仅国内</button>
+              <button data-scope="foreign">仅海外</button>
+              <button data-scope="all">全部</button>
+              <button data-scope="off">不使用</button>
+            </div>
+          </div>
+          <div class="card-b" id="pCountries"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-h">
+            <h3>样本</h3>
+            <span class="hint" id="pMeta">—</span>
+            <div class="grow"></div>
+            <button class="btn btn-sm" id="pRefresh">拉取新出口</button>
+            <button class="btn btn-sm" id="pVerify">测速 300 个</button>
+          </div>
+          <div class="card-b flush"><div class="tablewrap" id="pBody"></div></div>
+        </div>
+      </section>
+
+      <!-- ---------- 签到 ---------- -->
+      <section class="view" id="view-checkin">
+        <div class="metrics" id="cMetrics"></div>
+
+        <div class="card">
+          <div class="card-h">
+            <h3>签到记录</h3>
+            <span class="hint" id="cHint">—</span>
+            <div class="grow"></div>
+            <label class="chk"><input type="checkbox" id="cOnlyFail" /><i></i>只看失败</label>
+            <label class="chk"><input type="checkbox" id="cDry" /><i></i>演练</label>
+            <button class="btn btn-sm btn-primary" id="cRun">立即签到</button>
+          </div>
+          <div class="card-b flush"><div class="tablewrap" id="cBody"></div></div>
+        </div>
+      </section>
+
+      <!-- ---------- 调用记录 ---------- -->
+      <section class="view" id="view-logs">
+        <div class="view-head">
+          <h2>调用记录</h2>
+          <p id="lHint">—</p>
+          <div class="grow"></div>
+          <div class="seg" id="lFilter">
+            <button class="is-on" data-f="">全部</button>
+            <button data-f="ok">成功</button>
+            <button data-f="fail">失败</button>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-b flush"><div class="tablewrap" id="lBody"></div></div>
+        </div>
+      </section>
+
+      <!-- ---------- 设置 ---------- -->
+      <section class="view" id="view-settings">
+        <div class="grid grid-2">
+          <div>
+            <div class="card">
+              <div class="card-h"><h3>路由</h3></div>
+              <div class="card-b">
+                <div class="formgroup">
+                  <div class="formrow">
+                    <div class="fl"><b>账号池范围</b><span>决定调度时参与挑选的账号规模</span></div>
+                    <div class="fr">
+                      <div class="seg" id="sPool">
+                        <button data-pool="all">全部</button>
+                        <button data-pool="fast">仅快速</button>
+                        <button data-pool="slow">仅慢速</button>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="formrow">
+                    <div class="fl"><b>通配兜底</b><span>站点模型清单缺失时，允许把任意模型名转给它</span></div>
+                    <div class="fr"><button class="switch" id="sWildcard"></button></div>
+                  </div>
+                  <div class="formrow">
+                    <div class="fl"><b>入口密钥</b><span>客户端调用时需要携带的 Bearer</span></div>
+                    <div class="fr" style="max-width:260px;width:100%">
+                      <input class="input mono" id="sKey" style="flex:1" />
+                      <button class="btn btn-sm" id="sKeyShow">显示</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-h"><h3>接口</h3><span class="hint">OpenAI 兼容</span></div>
+              <div class="card-b" id="sEndpoints"></div>
+            </div>
+          </div>
+
+          <div>
+            <div class="card">
+              <div class="card-h"><h3>连通性自检</h3></div>
+              <div class="card-b">
+                <div class="field">
+                  <label>模型名</label>
+                  <input class="input mono" id="tModel" value="glm-flash" />
+                </div>
+                <div class="btnrow mt8">
+                  <button class="btn btn-primary" id="tRun">发送测试请求</button>
+                  <span class="hint small dim" id="tMeta"></span>
+                </div>
+                <pre id="tOut" class="mono small" style="margin:10px 0 0;max-height:240px;overflow:auto;white-space:pre-wrap;word-break:break-all;color:var(--label-2)"></pre>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-h"><h3>内核</h3></div>
+              <div class="card-b" id="sKernel"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+    </div>
+
+    <footer class="statusbar">
+      <span><i class="dot" id="sbDot"></i><b id="sbState">连接中</b></span>
+      <span id="sbReq">—</span>
+      <span id="sbPool">—</span>
+      <span class="grow"></span>
+      <span id="sbSync">—</span>
+    </footer>
+  </main>
+</div>
+
+<!-- 检查器 -->
+<div class="scrim" id="scrim"></div>
+<aside class="inspector" id="inspector">
+  <div class="insp-h">
+    <div>
+      <h3 id="inspTitle">站点</h3>
+      <p id="inspSub">—</p>
+    </div>
+    <div class="grow"></div>
+    <button class="iconbtn" id="inspClose" title="关闭">
+      <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+    </button>
+  </div>
+  <div class="insp-b" id="inspBody"></div>
+</aside>
+
+<!-- 命令面板 -->
+<div class="palette" id="palette">
+  <div class="pal-in">
+    <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
+    <input id="palInput" placeholder="跳转、执行命令，或搜索站点" autocomplete="off" />
+  </div>
+  <div class="pal-list" id="palList"></div>
+</div>
+
+<div class="toasts" id="toasts"></div>
+<script src="/ui/app.js"></script>
+</body>
+</html>

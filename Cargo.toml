@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/gw-desktop","crates/gw-core", "crates/gw-runtime", "crates/gw-api", "crates/gw-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["relay gateway"]
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+regex = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "fs", "io-util"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query", "form"] }
+tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "trace", "cors"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "gzip", "brotli", "socks", "rustls-tls", "http2", "charset"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+futures-util = "0.3"
+bytes = "1"
+rand = "0.8"
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+parking_lot = "0.12"
+url = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+rust-embed = "8"
+mime_guess = "2"
+tower = "0.5"
+http-body-util = "0.1"
+serde_urlencoded = "0.7"
+
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

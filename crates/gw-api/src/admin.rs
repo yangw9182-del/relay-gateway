@@ -1,0 +1,1086 @@
+//! 管理 API：控制台面板与脚本共用。
+//!
+//! 约定：
+//! - **读接口免鉴权**（只暴露统计与结构，不含密钥明文），面板刷新不会被鉴权卡住
+//! - **写接口要鉴权**（改配置/跑签到/换代理范围），密钥同入口密钥
+//! - 字段名保持稳定，老脚本不用改
+
+use std::collections::HashMap;
+
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use bytes::Bytes;
+use gw_core::model::model_key;
+use gw_runtime::picker;
+use gw_runtime::state::now_millis;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::app::Ctx;
+use crate::relay::{api_error, bearer};
+
+fn need_auth(ctx: &Ctx, headers: &HeaderMap) -> Option<Response> {
+    if ctx.authorize(&bearer(headers)) {
+        None
+    } else {
+        Some(api_error(StatusCode::UNAUTHORIZED, "auth", "invalid api key"))
+    }
+}
+
+/// `GET /api/session` —— 只给本机控制台自己发入口密钥。
+///
+/// 桌面版双击打开时 localStorage 是空的，用户不该为了点一个"发送测试请求"
+/// 先去配置文件里翻密钥。这里只放行**回环地址 + 同源（或无 Origin）**的请求：
+/// - `Host` 必须是 127.0.0.1 / localhost / [::1]，否则说明是从外部打的；
+/// - `Origin` 若存在，必须与 `Host` 同源——否则任何网页都能 fetch 走密钥。
+/// 非浏览器进程本就能读到 gateway_config.json，因此这不降低实际安全边界。
+pub async fn session(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let host_name = host
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(host)
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if !matches!(host_name, "127.0.0.1" | "localhost" | "::1") {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "auth",
+            "只允许本机回环地址读取控制台密钥",
+        );
+    }
+    if let Some(origin) = headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    {
+        let ok = origin
+            .split_once("://")
+            .map(|(_, rest)| rest.trim_end_matches('/') == host)
+            .unwrap_or(false);
+        if !ok {
+            return api_error(StatusCode::FORBIDDEN, "auth", "跨源请求不允许读取控制台密钥");
+        }
+    }
+    let snap = ctx.registry.snapshot();
+    Json(json!({
+        "key": snap.cfg.entry_key.clone().unwrap_or_default(),
+        "engine": "rust",
+    }))
+    .into_response()
+}
+
+fn key_tail(key: &str) -> String {
+    let chars: Vec<char> = key.chars().collect();
+    let start = chars.len().saturating_sub(4);
+    chars[start..].iter().collect()
+}
+
+// ---------------- 读 ----------------
+
+/// `GET /api/series?minutes=30` — 分钟级请求时序（面板折线图）。
+pub async fn series(
+    State(ctx): State<Ctx>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let minutes: u64 = q
+        .get("minutes")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30)
+        .clamp(5, 180);
+    let pts: Vec<Value> = ctx
+        .state
+        .series(minutes)
+        .into_iter()
+        .map(|s| json!({"ts": s.ts, "ok": s.ok, "fail": s.fail}))
+        .collect();
+    Json(json!({
+        "minutes": minutes,
+        "bucket_secs": 60,
+        "count": pts.len(),
+        "series": pts,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct TestBody {
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub gid: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+}
+
+/// `POST /api/test` — 用一条极小请求打通全链路（鉴权/选号/代理/上游/首字节）。
+pub async fn test_chat(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(b): Json<TestBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let model = if b.model.trim().is_empty() {
+        "glm-flash".to_string()
+    } else {
+        b.model.trim().to_string()
+    };
+    let prompt = b.prompt.unwrap_or_else(|| "ping".to_string());
+    let payload = json!({
+        "model": model,
+        "max_tokens": 16,
+        "messages": [{"role": "user", "content": prompt}],
+    });
+    let raw = match serde_json::to_vec(&payload) {
+        Ok(v) => v,
+        Err(e) => {
+            return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("{e}"))
+        }
+    };
+    // 走内部入口：把入口密钥塞进头里，复用完整的转发链（不重复实现一遍）
+    let mut h = HeaderMap::new();
+    if let Some(k) = ctx
+        .registry
+        .snapshot()
+        .cfg
+        .entry_key
+        .clone()
+        .filter(|k| !k.trim().is_empty())
+    {
+        if let Ok(v) = format!("Bearer {k}").parse() {
+            h.insert(axum::http::header::AUTHORIZATION, v);
+        }
+    }
+    let t = now_millis();
+    let resp = crate::relay::chat_completions(&ctx, b.gid.as_deref(), &h, Bytes::from(raw)).await;
+    let status = resp.status();
+    let gid = resp
+        .headers()
+        .get("x-gateway-group")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let acct = resp
+        .headers()
+        .get("x-gateway-account")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let body = axum::body::to_bytes(resp.into_body(), 512 * 1024)
+        .await
+        .unwrap_or_default();
+    let text = String::from_utf8_lossy(&body).to_string();
+    let ms = now_millis().saturating_sub(t);
+    let reply = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|v| {
+            v.pointer("/choices/0/message/content")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| {
+                    v.pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+        })
+        .unwrap_or_else(|| text.chars().take(400).collect());
+    if status.is_success() {
+        Json(json!({
+            "ok": true, "status": status.as_u16(), "ms": ms,
+            "model": model, "gid": gid, "account": acct, "reply": reply,
+        }))
+        .into_response()
+    } else {
+        Json(json!({
+            "ok": false, "status": status.as_u16(), "ms": ms,
+            "model": model, "gid": gid, "account": acct, "reply": reply,
+        }))
+        .into_response()
+    }
+}
+
+/// `GET /api/health`（免鉴权心跳，看门狗用）。
+pub async fn health(State(ctx): State<Ctx>) -> Response {
+    Json(json!({
+        "ok": true,
+        "engine": "rust",
+        "version": env!("CARGO_PKG_VERSION"),
+        "uptime_ms": now_millis().saturating_sub(ctx.started_at),
+        "boot_ts": ctx.state.boot_ts,
+    }))
+    .into_response()
+}
+
+/// `GET /api/stats` — 面板主数据源。`lite=1` 省掉逐组明细。
+pub async fn stats(
+    State(ctx): State<Ctx>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    Json(stats_body(&ctx, q.get("lite").is_some_and(|v| v == "1" || v == "true"), None))
+        .into_response()
+}
+
+/// 组内统计（`/<gid>/stats`）。
+pub async fn stats_for_group(ctx: &Ctx, gid: &str) -> Response {
+    Json(stats_body(ctx, false, Some(gid.to_string()))).into_response()
+}
+
+fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
+    let snap = ctx.registry.snapshot();
+    let now = now_millis();
+    // 签到汇总带 5 秒缓存，概览 5 秒轮询不会反复扫描 2.8 万站
+    let ck_sum = ctx.checkin_state.summary();
+
+    let groups: Vec<&std::sync::Arc<gw_runtime::registry::GroupView>> = snap
+        .groups
+        .iter()
+        .filter(|g| only_gid.as_deref().is_none_or(|x| g.id == x))
+        .collect();
+
+    let total_acc: usize = groups.iter().map(|g| g.n_enabled_accounts()).sum();
+    let enabled_groups = groups.iter().filter(|g| g.enabled).count();
+    let alive_groups = groups
+        .iter()
+        .filter(|g| g.enabled && picker::alive_accounts(&snap, &ctx.state, &g.id, "") > 0)
+        .count();
+
+    let mut routes: Vec<Value> = {
+        let r = ctx.state.routes.lock();
+        r.iter()
+            .map(|(m, s)| {
+                json!({
+                    "model": m,
+                    "attempts": s.attempts,
+                    "ok": s.ok,
+                    "last_gid": s.last_gid,
+                    "last_ts": s.last_ts,
+                })
+            })
+            .collect()
+    };
+    routes.sort_by(|a, b| b["attempts"].as_u64().cmp(&a["attempts"].as_u64()));
+    routes.truncate(if lite { 12 } else { 200 });
+
+    let calls: Vec<Value> = {
+        let q = ctx.state.calls.lock();
+        q.iter()
+            .rev()
+            .take(if lite { 12 } else { 60 })
+            .map(|c| {
+                json!({
+                    "ts": c.ts, "gid": c.gid, "model": c.model, "account": c.account,
+                    "stream": c.stream, "ms": c.ms, "ok": c.ok, "note": c.note,
+                })
+            })
+            .collect()
+    };
+
+    let mut body = json!({
+        "ts": now,
+        "boot_ts": ctx.state.boot_ts,
+        "uptime_ms": now.saturating_sub(ctx.started_at),
+        "engine": "rust",
+        "req": {
+            "ok": ctx.state.req_ok.load(std::sync::atomic::Ordering::Relaxed),
+            "fail": ctx.state.req_fail.load(std::sync::atomic::Ordering::Relaxed),
+            "last_client_ts": ctx.state.last_client_ts.load(std::sync::atomic::Ordering::Relaxed),
+        },
+        "totals": {
+            "groups": groups.len(),
+            "groups_enabled": enabled_groups,
+            "groups_alive": alive_groups,
+            "accounts": total_acc,
+            "models": snap.canonical_models.len(),
+        },
+        "settings": {
+            "balance_pool": snap.cfg.balance_pool.clone().unwrap_or_else(|| "all".into()),
+            "proxy_scope": ctx.pool.scope(),
+            "wildcard_fallback": snap.cfg.wildcard_fallback.unwrap_or(true),
+            "entry_key_set": snap.cfg.entry_key.as_deref().is_some_and(|k| !k.trim().is_empty()),
+            "listen": ctx.listen,
+        },
+        "pool": ctx.pool.stats(),
+        "checkin": {
+            "sites": ctx.checkin_state.count(),
+            "running": ctx.checkin.running.load(std::sync::atomic::Ordering::Relaxed),
+            "degraded": ctx.checkin_state.degraded.load(std::sync::atomic::Ordering::Relaxed),
+            "ok_today": ck_sum.ok_today,
+            "failing": ck_sum.failing,
+            "today_in": ck_sum.today_in,
+            "ran_today": ck_sum.ran_today,
+        },
+        "routes": routes,
+        "calls": calls,
+    });
+
+    if !lite {
+        let mut out: Vec<Value> = Vec::with_capacity(groups.len());
+        for g in groups {
+            let gs = ctx.state.group(&g.id);
+            let wildcard_on = snap.cfg.wildcard_fallback.unwrap_or(true);
+            let default_model = g.cfg.default_model().unwrap_or_default();
+            let live = g
+                .enabled_accounts()
+                .filter(|(idx, a)| {
+                    let blocked = match ctx.state.acct_existing(&g.id, &a.name) {
+                        None => false,
+                        Some(st) => {
+                            st.is_hard_cooled(now)
+                                || st.model_blocked(&model_key(&default_model), now)
+                        }
+                    };
+                    !blocked && g.match_model(&default_model, *idx, wildcard_on).is_some()
+                })
+                .count();
+            let mut accts = Vec::new();
+            for (idx, a) in g.cfg.accounts.iter().enumerate() {
+                let st = ctx.state.acct_existing(&g.id, &a.name);
+                accts.push(json!({
+                    "idx": idx,
+                    "name": a.name,
+                    "enabled": a.is_enabled(),
+                    "direct": a.direct.unwrap_or(false),
+                    "models": a.models().len(),
+                    "key_tail": key_tail(&a.key),
+                    "inflight": st.as_ref().map(|s| s.inflight.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
+                    "ok": st.as_ref().map(|s| s.ok.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
+                    "fail": st.as_ref().map(|s| s.fail.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
+                    "health": st.as_ref().map(|s| (s.health() * 100.0).round() / 100.0).unwrap_or(0.6),
+                    "cool_left_s": st.as_ref().map(|s| s.cool_until.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(now) / 1000).unwrap_or(0),
+                    "models_blocked": st.as_ref().map(|s| s.model_bad.lock().len()).unwrap_or(0),
+                }));
+            }
+            out.push(json!({
+                "id": g.id,
+                "name": g.cfg.name.clone().unwrap_or_else(|| g.id.clone()),
+                "path": g.path,
+                "chat_url": g.chat_url,
+                "enabled": g.enabled,
+                "tier": g.cfg.tier,
+                "weight": g.cfg.weight,
+                "speed": g.cfg.speed,
+                "use_proxy": g.cfg.use_proxy.unwrap_or(true),
+                "default": g.cfg.default_model(),
+                "accounts": g.cfg.accounts.len(),
+                "accounts_enabled": g.n_enabled_accounts(),
+                "accounts_alive": live,
+                "models": g.model_names.len(),
+                "inflight": gs.inflight.load(std::sync::atomic::Ordering::Relaxed),
+                "ok": gs.ok.load(std::sync::atomic::Ordering::Relaxed),
+                "fail": gs.fail.load(std::sync::atomic::Ordering::Relaxed),
+                "rate_120s": gs.rate_hits_120s(),
+                "note": g.cfg.note,
+                "accts": accts,
+            }));
+        }
+        out.sort_by(|a, b| {
+            b["accounts_alive"]
+                .as_u64()
+                .cmp(&a["accounts_alive"].as_u64())
+                .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
+        });
+        body["groups"] = json!(out);
+    }
+    body
+}
+
+/// `GET /api/models` — 全池模型（每个模型有多少可用账号）。
+pub async fn models(State(ctx): State<Ctx>) -> Response {
+    Json(models_body(&ctx, None)).into_response()
+}
+
+/// 组内模型清单（`/<gid>/models`），字段与 OpenAI `/v1/models` 兼容。
+pub async fn models_for_group(ctx: &Ctx, gid: &str) -> Response {
+    let snap = ctx.registry.snapshot();
+    let Some(g) = snap.group(gid) else {
+        return api_error(StatusCode::NOT_FOUND, "not_found", format!("组 {gid} 不存在"));
+    };
+    let data: Vec<Value> = g
+        .model_names
+        .iter()
+        .filter(|m| !gw_core::model::is_pseudo_model(m))
+        .map(|m| json!({"id": m, "object": "model", "owned_by": gid}))
+        .collect();
+    Json(json!({"object": "list", "data": data})).into_response()
+}
+
+fn models_body(ctx: &Ctx, only_gid: Option<&str>) -> Value {
+    let snap = ctx.registry.snapshot();
+    let mut map: HashMap<String, (Vec<String>, usize)> = HashMap::new();
+    for g in &snap.groups {
+        if !g.enabled {
+            continue;
+        }
+        if only_gid.is_some_and(|x| g.id != x) {
+            continue;
+        }
+        let alive = picker::alive_accounts(&snap, &ctx.state, &g.id, "");
+        if alive == 0 {
+            continue;
+        }
+        for m in &g.model_names {
+            if gw_core::model::is_pseudo_model(m) {
+                continue;
+            }
+            let k = model_key(m);
+            if k.is_empty() {
+                continue;
+            }
+            let e = map.entry(k).or_insert_with(|| (Vec::new(), 0));
+            e.0.push(m.clone());
+            e.1 += alive;
+        }
+    }
+    let mut out: Vec<Value> = map
+        .into_iter()
+        .map(|(k, (mut names, alive))| {
+            let best = names
+                .iter()
+                .min_by_key(|n| (n.len(), (*n).clone()))
+                .cloned()
+                .unwrap_or_else(|| k.clone());
+            // 去重后按长度排序，最多给出 8 个写法，供前端展示"别名与变体"
+            names.sort_by_key(|n| (n.len(), n.clone()));
+            names.dedup();
+            let spellings: Vec<&String> = names.iter().filter(|n| **n != best).take(8).collect();
+            json!({
+                "key": k,
+                "model": best,
+                "spellings": spellings,
+                "spellings_count": names.len(),
+                "accounts_alive": alive,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b["accounts_alive"]
+            .as_u64()
+            .cmp(&a["accounts_alive"].as_u64())
+            .then_with(|| a["model"].as_str().cmp(&b["model"].as_str()))
+    });
+    json!({"count": out.len(), "data": out})
+}
+
+/// `GET /api/groups` — 组清单（面板左侧导航）。
+///
+/// 只回轻量字段：15905 个组若带账号明细会有几十 MB，面板每几秒轮询受不了。
+/// 账号明细走 `/api/groups/:gid` 按需取。
+pub async fn groups(
+    State(ctx): State<Ctx>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let snap = ctx.registry.snapshot();
+    let now = now_millis();
+    let needle = q.get("q").map(|s| s.trim().to_lowercase()).unwrap_or_default();
+    let only_alive = q.get("alive").is_some_and(|v| v == "1" || v == "true");
+    let only_on = q.get("enabled").is_some_and(|v| v == "1" || v == "true");
+    let tier_eq = q.get("tier").map(|s| s.trim().to_string()).unwrap_or_default();
+    let offset: usize = q.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let limit: usize = q
+        .get("limit")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(200)
+        .min(2000);
+
+    let mut all: Vec<Value> = Vec::new();
+    for g in snap.groups.iter() {
+        if only_on && !g.enabled {
+            continue;
+        }
+        if !tier_eq.is_empty() && g.cfg.tier.as_deref().unwrap_or("none") != tier_eq {
+            continue;
+        }
+        if !needle.is_empty() {
+            let hay = format!(
+                "{}\n{}\n{}",
+                g.id,
+                g.path.clone().unwrap_or_default(),
+                g.cfg.note.clone().unwrap_or_default()
+            )
+            .to_lowercase();
+            if !hay.contains(&needle) {
+                continue;
+            }
+        }
+        let gs = ctx.state.group(&g.id);
+        let enabled_acc = g.n_enabled_accounts();
+        let mut alive = 0usize;
+        let mut cooled = 0usize;
+        for a in &g.cfg.accounts {
+            if !a.is_enabled() {
+                continue;
+            }
+            match ctx.state.acct_existing(&g.id, &a.name) {
+                Some(st) if st.is_hard_cooled(now) => cooled += 1,
+                _ => alive += 1,
+            }
+        }
+        if only_alive && alive == 0 {
+            continue;
+        }
+        all.push(json!({
+            "id": g.id,
+            "name": g.cfg.name.clone().unwrap_or_else(|| g.id.clone()),
+            "path": g.path,
+            "enabled": g.enabled,
+            "tier": g.cfg.tier,
+            "use_proxy": g.cfg.use_proxy.unwrap_or(true),
+            "accounts": enabled_acc,
+            "alive": alive,
+            "cooled": cooled,
+            "models": g.model_names.len(),
+            "inflight": gs.inflight.load(std::sync::atomic::Ordering::Relaxed),
+            "ok": gs.ok.load(std::sync::atomic::Ordering::Relaxed),
+            "fail": gs.fail.load(std::sync::atomic::Ordering::Relaxed),
+            "note": g.cfg.note,
+        }));
+    }
+    let total = all.len();
+    all.sort_by(|a, b| {
+        b["alive"]
+            .as_u64()
+            .cmp(&a["alive"].as_u64())
+            .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
+    });
+    let page: Vec<Value> = all.into_iter().skip(offset).take(limit).collect();
+    Json(json!({"total": total, "offset": offset, "limit": limit, "data": page})).into_response()
+}
+
+
+/// `GET /api/groups/:gid` — 单组详情。
+pub async fn group_detail(State(ctx): State<Ctx>, Path(gid): Path<String>) -> Response {
+    let snap = ctx.registry.snapshot();
+    let Some(g) = snap.group(&gid) else {
+        return api_error(StatusCode::NOT_FOUND, "not_found", format!("组 {gid} 不存在"));
+    };
+    let now = now_millis();
+    let accts: Vec<Value> = g
+        .cfg
+        .accounts
+        .iter()
+        .enumerate()
+        .map(|(idx, a)| {
+            let st = ctx.state.acct_existing(&g.id, &a.name);
+            json!({
+                "idx": idx,
+                "name": a.name,
+                "enabled": a.is_enabled(),
+                "direct": a.direct.unwrap_or(false),
+                "models": a.models(),
+                "key_tail": key_tail(&a.key),
+                "inflight": st.as_ref().map(|s| s.inflight.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
+                "ok": st.as_ref().map(|s| s.ok.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
+                "fail": st.as_ref().map(|s| s.fail.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
+                "health": st.as_ref().map(|s| (s.health() * 100.0).round() / 100.0).unwrap_or(0.6),
+                "cool_left_s": st.as_ref().map(|s| s.cool_until.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(now) / 1000).unwrap_or(0),
+            })
+        })
+        .collect();
+    Json(json!({
+        "id": g.id,
+        "name": g.cfg.name,
+        "path": g.path,
+        "chat_url": g.chat_url,
+        "models_url": g.models_url,
+        "enabled": g.enabled,
+        "tier": g.cfg.tier,
+        "weight": g.cfg.weight,
+        "speed": g.cfg.speed,
+        "use_proxy": g.cfg.use_proxy.unwrap_or(true),
+        "default": g.cfg.default_model(),
+        "note": g.cfg.note,
+        "model_rules": g.cfg.model_rules,
+        "models": g.model_names,
+        "rewrite": g.cfg.model_rewrite,
+        "accounts": accts,
+    }))
+    .into_response()
+}
+
+/// 组内健康（`/<gid>/health`）。
+pub async fn health_for_group(ctx: &Ctx, gid: &str) -> Response {
+    let snap = ctx.registry.snapshot();
+    let Some(g) = snap.group(gid) else {
+        return api_error(StatusCode::NOT_FOUND, "not_found", format!("组 {gid} 不存在"));
+    };
+    let now = now_millis();
+    let mut alive = 0usize;
+    let mut cooled = 0usize;
+    let mut disabled = 0usize;
+    for a in &g.cfg.accounts {
+        if !a.is_enabled() {
+            disabled += 1;
+            continue;
+        }
+        match ctx.state.acct_existing(&g.id, &a.name) {
+            Some(st) if st.is_hard_cooled(now) => cooled += 1,
+            _ => alive += 1,
+        }
+    }
+    Json(json!({
+        "ok": alive > 0,
+        "gid": g.id,
+        "enabled": g.enabled,
+        "accounts": g.cfg.accounts.len(),
+        "alive": alive,
+        "cooled": cooled,
+        "disabled": disabled,
+        "chat_url": g.chat_url,
+    }))
+    .into_response()
+}
+
+/// 签到状态（组内入口复用）。
+pub async fn checkin_status_for(ctx: &Ctx) -> Response {
+    checkin_status_body(ctx).into_response()
+}
+
+/// `GET /api/checkin/status`
+pub async fn checkin_status(State(ctx): State<Ctx>) -> Response {
+    checkin_status_body(&ctx).into_response()
+}
+
+fn checkin_status_body(ctx: &Ctx) -> Json<Value> {
+    let cfg = ctx.checkin.load_config().ok();
+    let sites = cfg.as_ref().map(|c| c.sites.len()).unwrap_or(0);
+    let state = ctx.checkin_state.all();
+    let today = gw_runtime::checkin::today_str();
+    let now_s = now_millis() / 1000;
+    let sum = ctx.checkin_state.summary();
+    let mut recent: Vec<Value> = Vec::new();
+    for (name, v) in &state.sites {
+        let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let day = v.get("day").and_then(|d| d.as_str()).unwrap_or("");
+        // `last_run` 是本地时间字符串；只有近期跑过的才进"最近记录"
+        let ts = parse_local_secs(v.get("last_run").and_then(|s| s.as_str()).unwrap_or(""))
+            .unwrap_or(0);
+        let _ = day;
+        if ts > 0 && now_s.saturating_sub(ts) < 7 * 86_400 {
+            recent.push(json!({
+                "name": name,
+                "ok": ok,
+                "message": v.get("msg"),
+                "ts": ts,
+                "today_in": v.get("today_in"),
+            }));
+        }
+    }
+    recent.sort_by(|a, b| b["ts"].as_u64().cmp(&a["ts"].as_u64()));
+    recent.truncate(300);
+    let _ = today;
+    Json(json!({
+        "sites": sites,
+        "state_sites": state.sites.len(),
+        "ok_today": sum.ok_today,
+        "failing": sum.failing,
+        "today_in": sum.today_in,
+        "ran_today": sum.ran_today,
+        "running": ctx.checkin.running.load(std::sync::atomic::Ordering::Relaxed),
+        "degraded": ctx.checkin_state.degraded.load(std::sync::atomic::Ordering::Relaxed),
+        "recent": recent,
+    }))
+}
+
+/// 解析 Python 写的 `"%Y-%m-%d %H:%M:%S"` 本地时间戳。
+fn parse_local_secs(s: &str) -> Option<u64> {
+    if s.is_empty() {
+        return None;
+    }
+    chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
+        .ok()
+        .map(|d| d.and_utc().timestamp().max(0) as u64)
+}
+
+/// `GET /api/proxy` — 代理池状态。
+pub async fn proxy_state(State(ctx): State<Ctx>) -> Response {
+    Json(json!({
+        "stats": ctx.pool.stats(),
+        "scope": ctx.pool.scope(),
+        "samples": ctx.pool.snapshot(50),
+    }))
+    .into_response()
+}
+
+// ---------------- 写（需鉴权） ----------------
+
+#[derive(Deserialize)]
+pub struct PoolBody {
+    pub pool: String,
+}
+
+/// `POST /api/settings/pool` — all / fast / slow。
+pub async fn set_pool(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(b): Json<PoolBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let pool = b.pool.trim().to_ascii_lowercase();
+    if !matches!(pool.as_str(), "all" | "fast" | "slow") {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "pool 只能是 all / fast / slow",
+        );
+    }
+    let p2 = pool.clone();
+    match ctx.registry.mutate(move |c| {
+        c.balance_pool = Some(p2);
+    }) {
+        Ok(()) => Json(json!({"ok": true, "pool": pool})).into_response(),
+        Err(e) => write_failed(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ScopeBody {
+    pub scope: String,
+}
+
+/// `POST /api/proxy/scope` — cn / foreign / all / off。
+pub async fn set_scope(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(b): Json<ScopeBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let scope = b.scope.trim().to_ascii_lowercase();
+    if !matches!(scope.as_str(), "cn" | "foreign" | "all" | "off") {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "scope 只能是 cn / foreign / all / off",
+        );
+    }
+    ctx.pool.set_scope(&scope);
+    let s2 = scope.clone();
+    match ctx.registry.mutate(move |c| {
+        c.proxy_scope = Some(s2);
+    }) {
+        Ok(()) => Json(json!({"ok": true, "scope": scope})).into_response(),
+        Err(e) => write_failed(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct WildcardBody {
+    pub on: bool,
+}
+
+/// `POST /api/settings/wildcard`
+pub async fn set_wildcard(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(b): Json<WildcardBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let on = b.on;
+    match ctx.registry.mutate(move |c| {
+        c.wildcard_fallback = Some(on);
+    }) {
+        Ok(()) => Json(json!({"ok": true, "wildcard_fallback": on})).into_response(),
+        Err(e) => write_failed(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct GroupToggleBody {
+    pub enabled: Option<bool>,
+    pub use_proxy: Option<bool>,
+}
+
+/// `POST /api/groups/:gid` — 开关组 / 改代理开关。
+pub async fn patch_group(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Path(gid): Path<String>,
+    Json(b): Json<GroupToggleBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let (enabled, use_proxy) = (b.enabled, b.use_proxy);
+    let g2 = gid.clone();
+    let res = ctx.registry.mutate(move |c| {
+        let Some(g) = c.groups.get_mut(&g2) else { return };
+        let Some(o) = g.as_object_mut() else { return };
+        if let Some(e) = enabled {
+            o.insert("enabled".into(), Value::Bool(e));
+        }
+        if let Some(p) = use_proxy {
+            o.insert("use_proxy".into(), Value::Bool(p));
+        }
+    });
+    match res {
+        Ok(()) => Json(json!({"ok": true, "gid": gid})).into_response(),
+        Err(e) => write_failed(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct AccountPatchBody {
+    pub name: String,
+    pub enabled: Option<bool>,
+    pub model: Option<String>,
+    pub model_enabled: Option<bool>,
+}
+
+/// `POST /api/groups/:gid/account` — 开关账号，或单独摘/放某模型。
+pub async fn patch_account(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Path(gid): Path<String>,
+    Json(b): Json<AccountPatchBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let (name, enabled, model, model_enabled) =
+        (b.name, b.enabled, b.model, b.model_enabled);
+    let (g2, n2) = (gid.clone(), name.clone());
+    let res = ctx.registry.mutate(move |c| {
+        let Some(g) = c.groups.get_mut(&g2) else { return };
+        let Some(o) = g.as_object_mut() else { return };
+        let Some(accounts) = o.get_mut("accounts").and_then(Value::as_array_mut) else {
+            return;
+        };
+        for a in accounts.iter_mut() {
+            if a.get("name").and_then(Value::as_str) != Some(n2.as_str()) {
+                continue;
+            }
+            if let Some(e) = enabled {
+                if let Some(o) = a.as_object_mut() {
+                    o.insert("enabled".into(), Value::Bool(e));
+                    if e {
+                        o.remove("_disabled_reason");
+                        o.remove("disabled_reason");
+                    }
+                }
+            }
+            if let (Some(m), Some(me)) = (model.as_ref(), model_enabled) {
+                if let Some(o) = a.as_object_mut() {
+                    let arr = o.entry("models").or_insert_with(|| Value::Array(Vec::new()));
+                    if let Some(arr) = arr.as_array_mut() {
+                        if me {
+                            arr.retain(|x| x.as_str() != Some(m.as_str()));
+                        } else if !arr.iter().any(|x| x.as_str() == Some(m.as_str())) {
+                            arr.push(Value::String(m.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    });
+    match res {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => write_failed(e),
+    }
+}
+
+/// `POST /api/reload` — 强制重读配置（写完配置后不用重启）。
+pub async fn reload(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match gw_runtime::registry::Snapshot::load(ctx.registry.path()) {
+        Ok(snap) => {
+            let n = snap.groups.len();
+            let _ = ctx.registry.replace(snap.cfg.clone());
+            Json(json!({"ok": true, "groups": n})).into_response()
+        }
+        Err(e) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "reload_failed",
+            format!("配置解析失败：{e}"),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ProxyRefreshBody {
+    #[serde(default)]
+    pub verify: bool,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+}
+
+fn default_limit() -> usize {
+    200
+}
+
+/// `POST /api/proxy/refresh` — 拉取新代理，可选顺便用真实站测速。
+pub async fn proxy_refresh(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(b): Json<ProxyRefreshBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let fetched = match ctx.pool.refresh(&ctx.http.client(None)).await {
+        Ok(n) => n,
+        Err(e) => {
+            return api_error(
+                StatusCode::BAD_GATEWAY,
+                "fetch_failed",
+                format!("拉取代理失败：{e}"),
+            )
+        }
+    };
+    let mut verified = 0;
+    if b.verify {
+        let snap = ctx.registry.snapshot();
+        if let Some(g) = snap
+            .groups
+            .iter()
+            .find(|g| g.enabled && g.n_enabled_accounts() > 0)
+        {
+            let key = g
+                .cfg
+                .accounts
+                .iter()
+                .find(|a| a.is_enabled())
+                .map(|a| a.key.clone())
+                .unwrap_or_default();
+            let url = g.models_url.clone();
+            verified = ctx
+                .pool
+                .verify_all(ctx.http.clone(), &url, &key, b.limit.clamp(10, 3000), 24)
+                .await;
+        }
+    }
+    Json(json!({"ok": true, "fetched": fetched, "verified": verified, "stats": ctx.pool.stats()}))
+        .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct CheckinRunBody {
+    #[serde(default)]
+    pub dry: bool,
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default)]
+    pub only_names: Vec<String>,
+    #[serde(default = "default_concurrency")]
+    pub concurrency: usize,
+}
+
+fn default_concurrency() -> usize {
+    8
+}
+
+/// `POST /api/checkin/run` — 手动跑一轮签到。
+pub async fn checkin_run(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(b): Json<CheckinRunBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    if ctx
+        .checkin
+        .running
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return api_error(
+            StatusCode::CONFLICT,
+            "busy",
+            "已有一轮签到在跑，等它结束再试",
+        );
+    }
+    let out = run_checkin(&ctx, b.dry, b.force, &b.only_names, b.concurrency).await;
+    ctx.checkin
+        .running
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    match out {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "checkin_failed",
+            format!("签到失败：{e}"),
+        ),
+    }
+}
+
+/// 实际执行一轮：并发发请求，串行落状态。
+pub async fn run_checkin(
+    ctx: &Ctx,
+    dry: bool,
+    force: bool,
+    only: &[String],
+    concurrency: usize,
+) -> anyhow::Result<Value> {
+    let cfg = ctx.checkin.load_config()?;
+    let now_s = now_millis() / 1000;
+    let today = gw_runtime::checkin::today_str();
+    let mut targets = Vec::new();
+    let mut skipped = 0usize;
+    for site in &cfg.sites {
+        if site.base_url.trim().is_empty() {
+            continue;
+        }
+        if site.checkin_enabled == Some(false) {
+            continue;
+        }
+        if !only.is_empty() && !only.iter().any(|n| n == &site.name) {
+            continue;
+        }
+        // 逐站跳过判定（与 Python 的 run_all 同口径）：
+        // 冷却中 / 今日已成功 / 连续 3 天登录失败 / 今日失败 3 次 / 站本身不支持签到。
+        // force 只解除"今日已成功"这一条，其余仍然跳过。
+        if !force && ctx.checkin_state.should_skip(&site.name, now_s, &today) {
+            skipped += 1;
+            continue;
+        }
+        if force {
+            if let Some(v) = ctx.checkin_state.get(&site.name) {
+                let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                let day = v.get("day").and_then(|d| d.as_str()).unwrap_or("");
+                if ok && day == today && !only.iter().any(|n| n == &site.name) {
+                    skipped += 1;
+                    continue;
+                }
+            }
+        }
+        targets.push(site.clone());
+    }
+    let total = targets.len();
+    let results = ctx.checkin.run(&targets, dry, concurrency).await;
+    let ok = results.iter().filter(|(_, r)| r.ok).count();
+    let save_err = ctx
+        .checkin_state
+        .apply(&results)
+        .err()
+        .map(|e| format!("{e}"));
+    Ok(json!({
+        "ok": true,
+        "attempted": total,
+        "skipped": skipped,
+        "success": ok,
+        "failed": total.saturating_sub(ok),
+        "dry": dry,
+        "state_error": save_err,
+        "results": results.into_iter().map(|(n, r)| json!({
+            "name": n, "ok": r.ok, "message": r.message, "kind": r.kind, "ms": r.ms
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+fn write_failed(e: anyhow::Error) -> Response {
+    api_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "write_failed",
+        format!("配置写入失败：{e}"),
+    )
+}

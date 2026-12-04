@@ -1,0 +1,577 @@
+//! 账号调度器：在"这个请求该用哪个账号"上做决策。
+//!
+//! 评分公式（与生产网关一致，可调）：
+//!
+//! ```text
+//! score = cap(weight × speed × quota)      // 站点能力：这个站值不值钱
+//!       × cong(1 / (1 + inflight))         // 最小连接数：别把并发送到同一账号
+//!       × health(近 10 分钟成功率)          // 健康度：坏站自动沉底
+//!       × fair(1 / (1 + 近 60 秒被选次数))  // 公平：不让权重高的站吃满
+//! ```
+//!
+//! 排序优先级（先于分数）：
+//! 1. 主力组（`tier=fast`）优先，先在本组内部换号，冷却中但未冷透的账号以垫底权重
+//!    保留在候选池（`FUNNEL_SOFT`），避免突发 429 时立刻溢出到签到站拉高首字延迟。
+//! 2. 组×模型熔断、账号×模型黑名单、硬冷却、限速冷却中的账号直接排除。
+//! 3. 刚被 429 的账号不排除，只排到队尾（10 秒静默期内重撞成功率极低）。
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use gw_core::model::model_key;
+use crate::state::now_millis;
+
+use crate::caps::Caps;
+use crate::registry::{GroupView, Snapshot};
+use crate::state::ttl;
+use crate::state::State;
+
+/// 一次选中的结果。
+#[derive(Debug, Clone)]
+pub struct Pick {
+    pub gid: String,
+    pub acct_idx: usize,
+    pub acct_name: String,
+    pub real_model: String,
+    /// 是否垫底项（冷却中仍被选中，调用方据此放宽重试语义）
+    pub soft: bool,
+}
+
+/// 选号失败的原因，直接回给客户端，不让人面对无解释的 502。
+#[derive(Debug, Clone)]
+pub struct PickError {
+    pub message: String,
+    /// true = 全池都在冷却/限速，值得让客户端稍后重试
+    pub retry_later: bool,
+}
+
+impl PickError {
+    fn new(msg: impl Into<String>, retry_later: bool) -> Self {
+        Self {
+            message: msg.into(),
+            retry_later,
+        }
+    }
+}
+
+/// 选号上下文：一次请求内共享的排除集与失败计数。
+pub struct PickCtx {
+    pub model: String,
+    pub mkey: String,
+    /// 本次请求已试过的 (gid, acct_idx)
+    pub tried: HashSet<(String, usize)>,
+    /// 本次请求内各账号失败次数（防同一死站被反复选中白烧时间）
+    pub acc_fails: std::collections::HashMap<(String, usize), u32>,
+    /// 仅允许这些 tier 参与（`fast` / `slow` / None=全部）
+    pub pool: Option<String>,
+    /// 粘滞会话键
+    pub sticky_key: String,
+    /// 主力组优先窗口（本次请求开始时刻 + ENTRY_BURST_SEC）
+    pub prefer_primary_until: u64,
+    /// 只在这一个组里选（客户端按入口前缀进组时）
+    pub restrict_gid: Option<String>,
+    /// 该模型的站方能力探测快照（`chat_caps.d`）：只在这些组里优先挑。
+    pub caps: Option<Arc<Caps>>,
+}
+
+impl PickCtx {
+    pub fn new(model: impl Into<String>, sticky_key: impl Into<String>) -> Self {
+        let model = model.into();
+        let mkey = model_key(&model);
+        Self {
+            model,
+            mkey,
+            tried: HashSet::new(),
+            acc_fails: Default::default(),
+            pool: None,
+            sticky_key: sticky_key.into(),
+            prefer_primary_until: now_millis() + 6000,
+            restrict_gid: None,
+            caps: None,
+        }
+    }
+
+    fn note_fail(&mut self, gid: &str, idx: usize) {
+        *self
+            .acc_fails
+            .entry((gid.to_string(), idx))
+            .or_insert(0) += 1;
+        self.tried.insert((gid.to_string(), idx));
+    }
+}
+
+/// 无清单兜底最多纳入多少个组。
+const NO_MANIFEST_CAP: usize = 400;
+/// 一次选号最多收集多少候选（收集够就先排序取优，不再继续扫）。
+const CAND_CAP: usize = 512;
+
+struct Cand {
+    score: f64,
+    gid: String,
+    idx: usize,
+    name: String,
+    real_model: String,
+    primary: bool,
+    soft: bool,
+    /// 该站"确实声明了"这个模型（无清单/通配这类宽松放行不算）
+    declares: bool,
+    /// 429 静默期内（排序垫后）
+    rate_quiet: bool,
+    /// 上次被选中的时刻（轮询公平：最久没用的优先）
+    last_pick: u64,
+    /// 是否允许承接主力溢出（入口组 / 实测出过字 / 清单里有该模型）
+    spill: bool,
+    /// 站方能力快照实测 ok（选池时最优先，延迟最短的先撞）
+    caps_ok: bool,
+}
+
+/// 挑一个账号。返回 None 表示没有可用账号，错误里带原因。
+///
+/// 选池顺序（与生产网关同构，逐级放宽）：
+/// 1. 主力集还有活号 → 只用主力集（先在本组内换号，别急着溢出到签到站）
+/// 2. 否则只用"确实声明了该模型"的站
+/// 3. 否则用全部可用站
+/// 最后再优先收窄到入口组，且溢出站必须是白名单（入口组/出过字/清单有）。
+pub fn pick(
+    snap: &Snapshot,
+    state: &State,
+    ctx: &mut PickCtx,
+) -> Result<Option<Pick>, PickError> {
+    let now = now_millis();
+    let wildcard_on = snap.cfg.wildcard_fallback.unwrap_or(true);
+
+    // 组顺序（从"最可能有货"到"最可能白撞"）：
+    //
+    // 1. 实测快照里 ok 的组（延迟升序）——这是最硬的依据，站方那一刻真的出过字
+    // 2. 配置/清单里**声明了**这个模型的组
+    // 3. 主力组集合里的（ent 组 + tier=fast），但仅当它至少不是"纯通配无清单"
+    // 4. 通配组（`model_rules` 有具体规则）
+    // 5. 无清单组（上万个，时间片轮转取一段兜底）
+    //
+    // 曾经把主力集无条件提到最前，结果 `e_www_diyiapi_com`（tier=fast、model_rules=["*"]、
+    // 账号 models=["*"]）排到了声明该模型的 1000 多个真站前面，每个全局请求第二站就撞它
+    // 拿 400 "未指定模型名称"，白烧几十秒。主力优先只对"主力确实认识这个模型"成立。
+    let mut group_ids: Vec<usize> = Vec::new();
+    let push = |i: usize, group_ids: &mut Vec<usize>| {
+        if !group_ids.contains(&i) {
+            group_ids.push(i);
+        }
+    };
+    if let Some(restrict) = ctx.restrict_gid.as_ref() {
+        if let Some(g) = snap.group(restrict) {
+            if let Some(i) = snap.path_index.get(&g.id) {
+                group_ids.push(*i);
+            }
+        }
+    } else {
+        // 1) 实测 ok 的组
+        let mut caps_ok = 0usize;
+        if let Some(caps) = ctx.caps.as_ref() {
+            for gid in &caps.ok_sorted {
+                if let Some(i) = snap.path_index.get(gid) {
+                    push(*i, &mut group_ids);
+                    caps_ok += 1;
+                }
+            }
+        }
+        // 2) 声明了该模型的组
+        for i in snap.candidate_groups(&ctx.model) {
+            push(i, &mut group_ids);
+        }
+        let declarers = group_ids.len();
+        // 3) 主力组里"确实认识这个模型"的（入口组永远保留在最前一段）
+        for i in &snap.primary_order {
+            let Some(g) = snap.group_by_idx(*i) else {
+                continue;
+            };
+            let knows = !g.known_keys.is_empty() || g.inv_map(&ctx.model).is_some();
+            if knows || Some(*i) == snap.entry_gid {
+                push(*i, &mut group_ids);
+            }
+        }
+        // 4) 其它主力组 + 通配组
+        for i in &snap.primary_order {
+            push(*i, &mut group_ids);
+        }
+        for i in &snap.wildcard_groups {
+            push(*i, &mut group_ids);
+        }
+        // 5) 无清单组兜底（时间片轮转，不轮转会永远只用前几百个站）
+        if !snap.no_manifest.is_empty() {
+            let n = snap.no_manifest.len();
+            let take = n.min(NO_MANIFEST_CAP);
+            let start = (gw_core::model::now_secs() as usize / 3) % n;
+            for k in 0..take {
+                push(snap.no_manifest[(start + k) % n], &mut group_ids);
+            }
+        }
+        // 至少保证入口组在列
+        if let Some(e) = snap.entry_gid {
+            if !group_ids.contains(&e) {
+                group_ids.insert(0, e);
+            }
+        }
+        tracing::debug!(
+            model = %ctx.model,
+            caps_total = ctx.caps.as_ref().map(|c| c.total()).unwrap_or(0),
+            caps_ok = ctx.caps.as_ref().map(|c| c.ok_count()).unwrap_or(0),
+            caps_ok_pushed = caps_ok,
+            declarers,
+            groups = group_ids.len(),
+            head = ?group_ids.iter().take(5).filter_map(|i| snap.group_by_idx(*i).map(|g| g.id.clone())).collect::<Vec<_>>(),
+            caps_head = ?ctx.caps.as_ref().map(|c| c.ok_sorted.iter().take(5).cloned().collect::<Vec<_>>()).unwrap_or_default(),
+            caps_idx = ?ctx.caps.as_ref().map(|c| c.ok_sorted.iter().take(5).map(|g| (g.clone(), snap.path_index.get(g).copied())).collect::<Vec<_>>()).unwrap_or_default(),
+            "候选组顺序"
+        );
+    }
+
+    let mut cands: Vec<Cand> = Vec::with_capacity(64);
+    let mut seen_groups = 0usize;
+    let mut rate_cooled = 0usize;
+    let pri_cnt = group_ids
+        .iter()
+        .filter(|i| snap.is_primary(**i))
+        .count();
+
+    'grp: for (pos, gi) in group_ids.iter().enumerate() {
+        let gi = *gi;
+        // 主力集扫完且已有候选 → 收工，不再扫上万个签到站
+        if pos > 0 && pos == pri_cnt && cands.iter().any(|c| c.primary) {
+            break;
+        }
+        let Some(g) = snap.group_by_idx(gi) else {
+            continue;
+        };
+        if !g.enabled {
+            continue;
+        }
+        if let Some(pool) = ctx.pool.as_deref() {
+            let tier = g.cfg.tier.as_deref().unwrap_or("");
+            let slow = g.cfg.slow.unwrap_or(false) || tier.eq_ignore_ascii_case("slow");
+            match pool {
+                "fast" if slow || !tier.eq_ignore_ascii_case("fast") => continue,
+                "slow" if !slow => continue,
+                _ => {}
+            }
+        }
+        let gs = state.group(&g.id);
+        if gs.is_gm_dead(&ctx.mkey) {
+            continue;
+        }
+        let primary_group = snap.is_primary(gi);
+        // 溢出白名单：入口组 / 实测出过字 / 站方清单里有该模型
+        let group_ok = gs.ok.load(std::sync::atomic::Ordering::Relaxed) > 0;
+        let spill = primary_group || group_ok || g.inv_map(&ctx.model).is_some();
+        let inv_hit = g.inv_map(&ctx.model).is_some();
+        let mut group_has_alive = false;
+        for (idx, acct) in g.enabled_accounts() {
+            let key = (g.id.clone(), idx);
+            if ctx.tried.contains(&key) {
+                continue;
+            }
+            let real = match g.match_model(&ctx.model, idx, wildcard_on) {
+                Some(m) => m,
+                None => continue,
+            };
+            // "声明"= 站方清单命中，或账号/组清单里有该模型。
+            // 无清单组的宽松放行不算声明——否则上万家什么都不写的站都被当成本事。
+            let declares = inv_hit
+                || g
+                    .match_model(&ctx.model, idx, false)
+                    .is_some_and(|_| !g.known_keys.is_empty());
+            let st = state.acct_existing(&g.id, &acct.name);
+            let mut soft = false;
+            if let Some(st) = st.as_ref() {
+                if st.is_hard_cooled(now) {
+                    // 主力组的"垫底接棒"：冷却没冷透就留着，以极低权重排队
+                    let hard_until = st.cool_until.load(std::sync::atomic::Ordering::Relaxed);
+                    if primary_group && hard_until.saturating_sub(now) <= ttl::FUNNEL_SOFT * 1000
+                    {
+                        soft = true;
+                    } else {
+                        continue;
+                    }
+                }
+                if st.model_blocked(&ctx.mkey, now) {
+                    continue;
+                }
+                if st.is_rate_cooled(now) {
+                    rate_cooled += 1;
+                    // 刚 429 的账号不排除，只排到队尾
+                    soft = true;
+                }
+            }
+            group_has_alive = true;
+
+            let st_ref = st.as_ref();
+            let inflight = st_ref
+                .map(|s| s.inflight.load(std::sync::atomic::Ordering::Relaxed))
+                .unwrap_or(0);
+            let health = st_ref.map(|s| s.health_factor()).unwrap_or(0.75);
+            let spd = st_ref.map(|s| s.speed_factor()).unwrap_or(1.0);
+            let last_pick = st_ref
+                .map(|s| s.last_pick.load(std::sync::atomic::Ordering::Relaxed))
+                .unwrap_or(0);
+            let rate_quiet = st_ref.map(|s| s.in_rate_quiet(now)).unwrap_or(false);
+
+            let weight = g.cfg.weight.unwrap_or(1.0).clamp(0.05, 5.0);
+            let speed = g.cfg.speed.unwrap_or(1.0).clamp(0.05, 5.0);
+            let cap = weight * speed;
+            let cong = 1.0 / (1.0 + inflight as f64);
+            let tier_f = if g.cfg.is_primary_tier() { 1.0 } else { 0.4 };
+            let entry_f = if Some(gi) == snap.entry_gid { 2.0 } else { 1.0 };
+            let mut score = cap * cong * health * spd * tier_f * entry_f;
+            let fails = ctx.acc_fails.get(&key).copied().unwrap_or(0) as f64;
+            score /= 1.0 + fails * 2.0;
+            // 站方能力快照：欠费只降权(0.55)，明确没这个模型/没权限重罚(0.40)，
+            // 实测 ok 的组追加 1.6 倍优先（它是这一刻唯一有硬证据的站）。
+            let mut caps_ok = false;
+            if let Some(caps) = ctx.caps.as_ref() {
+                if let Some(k) = caps.kind(&g.id) {
+                    score *= k.penalty();
+                    caps_ok = k.is_ok();
+                    if caps_ok {
+                        score *= 1.6;
+                    }
+                }
+            }
+            if soft {
+                score *= 0.02;
+            }
+            cands.push(Cand {
+                score,
+                gid: g.id.clone(),
+                idx,
+                name: acct.name.clone(),
+                real_model: real,
+                primary: primary_group,
+                soft,
+                declares,
+                rate_quiet,
+                last_pick,
+                spill,
+                caps_ok,
+            });
+            if cands.len() >= CAND_CAP {
+                break 'grp;
+            }
+        }
+        if group_has_alive {
+            seen_groups += 1;
+        }
+    }
+
+    if cands.is_empty() {
+        let msg = if rate_cooled > 0 {
+            format!(
+                "已试遍可用账号：{} 个账号处于限速冷却，暂无可试账号",
+                rate_cooled
+            )
+        } else if seen_groups == 0 {
+            format!(
+                "模型 {} 在全池没有任何可用账号（未部署/全部冷却/全部被摘除）",
+                ctx.model
+            )
+        } else {
+            "全池账号均限速/冷却中，暂无可试账号".to_string()
+        };
+        return Err(PickError::new(msg, true));
+    }
+
+    // 粘滞：同 prompt_cache_key 尽量落回上次的账号，省掉上游重建缓存。
+    // 但主力还有活号时丢弃粘滞回主力——否则一次粘到慢站就长期绕过商汤。
+    if !ctx.sticky_key.is_empty() {
+        let primary_live = cands.iter().any(|c| c.primary && !c.soft);
+        if !primary_live {
+            for g in group_ids.iter().filter_map(|i| snap.group_by_idx(*i)) {
+                if let Some(name) = state.group(&g.id).sticky_get(&ctx.sticky_key) {
+                    if let Some(c) = cands
+                        .iter()
+                        .find(|c| c.gid == g.id && c.name == name && !c.soft)
+                    {
+                        return Ok(Some(take(c, state, ctx)));
+                    }
+                }
+            }
+        }
+    }
+
+    // 逐级放宽选池
+    let mut idxs: Vec<usize> = (0..cands.len()).collect();
+    // 入口组（商汤）还有活号就只在它里面挑——这是生产口径：
+    // 主力没打满之前不要碰其它站，否则一次 429 就会把请求甩到慢站上，
+    // 首字延迟从 1s 变 40s，而商汤那边其实还有 20 多个号闲着。
+    if let Some(e) = snap.entry_gid {
+        let entry_live: Vec<usize> = idxs
+            .iter()
+            .copied()
+            .filter(|i| {
+                let c = &cands[*i];
+                !c.soft && c.gid == snap.groups[e].id
+            })
+            .collect();
+        if !entry_live.is_empty() {
+            idxs = entry_live;
+        }
+    }
+    if idxs.len() == cands.len() {
+        // 实测 ok 的组：站方那一刻真的出过字，比任何"配置声明"都硬。
+        // 冷门模型（gpt-5.6-terra 之类）有 1000+ 站声明支持、实测只有几十家能出字，
+        // 不先走这条，请求会从上万个站里一个个撞到墙钟耗尽。
+        let caps_live: Vec<usize> = idxs
+            .iter()
+            .copied()
+            .filter(|i| cands[*i].caps_ok && !cands[*i].soft)
+            .collect();
+        let pri_alive: Vec<usize> = idxs
+            .iter()
+            .copied()
+            .filter(|i| cands[*i].primary && cands[*i].spill)
+            .collect();
+        if !caps_live.is_empty() {
+            idxs = caps_live;
+        } else if !pri_alive.is_empty() {
+            idxs = pri_alive;
+        } else {
+            let decl: Vec<usize> = idxs.iter().copied().filter(|i| cands[*i].declares).collect();
+            if !decl.is_empty() {
+                idxs = decl;
+            }
+        }
+    }
+    // 排序里把"实测 ok"提前一位：同为轮询候选时先选有硬证据的站
+    idxs.sort_by(|a, b| {
+        let (ca, cb) = (&cands[*a], &cands[*b]);
+        cb.caps_ok
+            .cmp(&ca.caps_ok)
+            .then(ca.rate_quiet.cmp(&cb.rate_quiet))
+            .then(ca.last_pick.cmp(&cb.last_pick))
+            .then(
+                cb.score
+                    .partial_cmp(&ca.score)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+    });
+    let chosen = &cands[idxs[0]];
+    Ok(Some(take(chosen, state, ctx)))
+}
+
+fn take(c: &Cand, state: &State, ctx: &mut PickCtx) -> Pick {
+    let st = state.acct(&c.gid, &c.name);
+    st.inflight
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    st.picks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    st.last_pick
+        .store(now_millis(), std::sync::atomic::Ordering::Relaxed);
+    let gs = state.group(&c.gid);
+    gs.inflight
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if !ctx.sticky_key.is_empty() {
+        gs.sticky_set(&ctx.sticky_key, &c.name);
+    }
+    Pick {
+        gid: c.gid.clone(),
+        acct_idx: c.idx,
+        acct_name: c.name.clone(),
+        real_model: c.real_model.clone(),
+        soft: c.soft,
+    }
+}
+
+/// 释放一次占用（无论成功失败都要调，否则 inflight 永远涨）。
+pub fn release(state: &State, gid: &str, acct_name: &str) {
+    let st = state.acct(gid, acct_name);
+    st.inflight
+        .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    state
+        .group(gid)
+        .inflight
+        .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 记录一次失败并施加冷却。
+pub fn report_fail(state: &State, ctx: &mut PickCtx, pick: &Pick, kind: gw_core::ErrKind) {
+    let st = state.acct(&pick.gid, &pick.acct_name);
+    st.record_fail();
+    st.apply_penalty(kind);
+    if matches!(kind, gw_core::ErrKind::Model) {
+        st.mark_model_bad(&ctx.model);
+    }
+    if matches!(kind, gw_core::ErrKind::Rate) {
+        state.group(&pick.gid).note_rate();
+    }
+    ctx.note_fail(&pick.gid, pick.acct_idx);
+    let gs = state.group(&pick.gid);
+    gs.fail.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 记录一次成功。成功后清掉组×模型熔断，让该模型重新进池。
+pub fn report_ok(state: &State, ctx: &PickCtx, pick: &Pick, ms: u64) {
+    let st = state.acct(&pick.gid, &pick.acct_name);
+    st.record_ok_ms(ms);
+    let gs = state.group(&pick.gid);
+    gs.ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    gs.clear_gm_dead(&ctx.model);
+    state.record_route(&ctx.model, &pick.gid, true);
+    state.push_call(crate::state::CallRecord {
+        ts: now_millis(),
+        gid: pick.gid.clone(),
+        model: ctx.model.clone(),
+        account: pick.acct_name.clone(),
+        stream: false,
+        ms,
+        ok: true,
+        note: String::new(),
+    });
+}
+
+/// 统计一个组当前的可用账号数（面板用）。
+pub fn alive_accounts(snap: &Snapshot, state: &State, gid: &str, model: &str) -> usize {
+    let Some(g) = snap.group(gid) else { return 0 };
+    let wildcard_on = snap.cfg.wildcard_fallback.unwrap_or(true);
+    let now = now_millis();
+    let mkey = model_key(model);
+    g.enabled_accounts()
+        .filter(|(idx, acct)| {
+            if g.match_model(model, *idx, wildcard_on).is_none() {
+                return false;
+            }
+            match state.acct_existing(gid, &acct.name) {
+                Some(st) => !st.is_hard_cooled(now) && !st.model_blocked(&mkey, now),
+                None => true,
+            }
+        })
+        .count()
+}
+
+/// 合并同模型多写法：把声明了同一归一 key 的组归并（供 /v1/models 友好输出）。
+pub fn canonical_of(snap: &Snapshot, model: &str) -> String {
+    let k = model_key(model);
+    if k.is_empty() {
+        return model.to_string();
+    }
+    for g in &snap.groups {
+        if !g.enabled {
+            continue;
+        }
+        if g.known_keys.contains(&k) {
+            if let Some(name) = g
+                .model_names
+                .iter()
+                .find(|m| model_key(m) == k && !gw_core::model::is_pseudo_model(m))
+            {
+                return name.clone();
+            }
+        }
+    }
+    model.to_string()
+}
+
+/// 供后台探测使用的组列表（启用且有账号）。
+pub fn active_groups(snap: &Snapshot) -> Vec<Arc<GroupView>> {
+    snap.groups
+        .iter()
+        .filter(|g| g.enabled && g.n_enabled_accounts() > 0)
+        .cloned()
+        .collect()
+}
