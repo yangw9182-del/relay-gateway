@@ -46,6 +46,7 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/proxy/scope", post(admin::set_scope))
         .route("/proxy/refresh", post(admin::proxy_refresh))
         .route("/checkin/status", get(admin::checkin_status))
+        .route("/checkin/sites", get(admin::checkin_sites))
         .route("/checkin/run", post(admin::checkin_run))
         .route("/caps", get(admin::caps_state))
         .route("/caps/probe", post(admin::caps_probe))

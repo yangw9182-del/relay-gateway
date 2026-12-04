@@ -248,14 +248,22 @@
             <h3>站点清单</h3>
             <span class="hint" id="csHint">—</span>
             <div class="grow"></div>
+            <div class="search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg><input id="csQ" placeholder="搜站点名或域名" /></div>
             <div class="seg" id="csFilter">
-              <button class="is-on" data-f="">全部</button>
-              <button data-f="today">今日未跑</button>
+              <button class="is-on" data-f="all">全部</button>
+              <button data-f="todo">今日未跑</button>
               <button data-f="skip">已跳过</button>
               <button data-f="fail">失败</button>
+              <button data-f="gateway">转发组</button>
             </div>
           </div>
           <div class="card-b flush"><div class="tablewrap tall" id="csBody"></div></div>
+          <div class="pager">
+            <span class="hint" id="csRange">—</span>
+            <div class="grow"></div>
+            <button class="btn btn-sm" id="csPrev">上一页</button>
+            <button class="btn btn-sm" id="csNext">下一页</button>
+          </div>
         </div>
       </section>
 

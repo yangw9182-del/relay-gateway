@@ -651,32 +651,6 @@ fn checkin_status_body(ctx: &Ctx) -> Json<Value> {
     let today = gw_runtime::checkin::today_str();
     let now_s = now_millis() / 1000;
     let sum = ctx.checkin_state.summary();
-    // 站点清单（签到配置里的人话），给面板做「今天哪些站要跑」的核对。
-    // 只暴露名字/启用/是否已跳过，不含账号密码。
-    let mut sites_list: Vec<Value> = Vec::new();
-    if let Some(c) = cfg.as_ref() {
-        for s in c.sites.iter().take(400) {
-            let st = state.sites.get(&s.name);
-            let skip = ctx.checkin_state.should_skip(&s.name, now_s, &today);
-            sites_list.push(json!({
-                "name": s.name,
-                "base_url": s.base_url,
-                "type": if s.r#type.is_empty() { "newapi" } else { s.r#type.as_str() },
-                "enabled": s.checkin_enabled.unwrap_or(true),
-                "accounts": s.accounts.len(),
-                "gateway_skip": s.gateway_skip,
-                "skip": skip,
-                "ok": st.and_then(|v| v.get("ok")).and_then(Value::as_bool),
-                "msg": st.and_then(|v| v.get("msg")),
-                "cool_left_s": st
-                    .and_then(|v| v.get("cooldown_until"))
-                    .and_then(Value::as_u64)
-                    .map(|t| t.saturating_sub(now_s))
-                    .unwrap_or(0),
-            }));
-        }
-    }
-
     let mut recent: Vec<Value> = Vec::new();
     for (name, v) in &state.sites {
         let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(false);
@@ -710,8 +684,97 @@ fn checkin_status_body(ctx: &Ctx) -> Json<Value> {
         "running": ctx.checkin.running.load(std::sync::atomic::Ordering::Relaxed),
         "degraded": ctx.checkin_state.degraded.load(std::sync::atomic::Ordering::Relaxed),
         "recent": recent,
-        "list": sites_list,
     }))
+}
+
+/// `GET /api/checkin/sites?q=&filter=&offset=&limit=` — 签到站点清单（分页）。
+///
+/// 2.9 万个站一次全塞给浏览器不现实，所以单独走分页 + 服务端过滤。
+/// `filter` 取值：`all`（默认）/`skip`（今天会跳过）/`todo`（今天还没跑）/
+/// `fail`（上次失败）/`gateway`（同时是转发组）。
+pub async fn checkin_sites(
+    State(ctx): State<Ctx>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let Ok(cfg) = ctx.checkin.load_config() else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "checkin_config",
+            "读不到签到配置（checkin_config.json）",
+        );
+    };
+    let state = ctx.checkin_state.all();
+    let today = gw_runtime::checkin::today_str();
+    let now_s = now_millis() / 1000;
+    let needle = q.get("q").map(|s| s.to_lowercase()).unwrap_or_default();
+    let filter = q.get("filter").cloned().unwrap_or_else(|| "all".into());
+    let offset = q.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0usize);
+    let limit = q
+        .get("limit")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(120usize)
+        .clamp(1, 500);
+
+    let mut matched: Vec<Value> = Vec::new();
+    for s in cfg.sites.iter() {
+        let st = state.sites.get(&s.name);
+        let skip = ctx.checkin_state.should_skip(&s.name, now_s, &today);
+        let ok = st.and_then(|v| v.get("ok")).and_then(Value::as_bool);
+        let done_today = ok == Some(true)
+            && st
+                .and_then(|v| v.get("day"))
+                .and_then(|d| d.as_str())
+                .map(|d| d == today)
+                .unwrap_or(false);
+        let keep = match filter.as_str() {
+            "skip" => skip,
+            "todo" => !skip && !done_today,
+            "fail" => ok == Some(false) && !skip,
+            "gateway" => s.gateway_skip,
+            _ => true,
+        };
+        if !keep {
+            continue;
+        }
+        if !needle.is_empty()
+            && !s.name.to_lowercase().contains(&needle)
+            && !s.base_url.to_lowercase().contains(&needle)
+        {
+            continue;
+        }
+        matched.push(json!({
+            "name": s.name,
+            "base_url": s.base_url,
+            "type": if s.r#type.is_empty() { "newapi" } else { s.r#type.as_str() },
+            "enabled": s.checkin_enabled.unwrap_or(true),
+            "accounts": s.accounts.len(),
+            "gateway_skip": s.gateway_skip,
+            "skip": skip,
+            "done_today": done_today,
+            "ok": ok,
+            "msg": st.and_then(|v| v.get("msg")),
+            "today_in": st.and_then(|v| v.get("today_in")),
+            "cool_left_s": st
+                .and_then(|v| v.get("cooldown_until"))
+                .and_then(Value::as_u64)
+                .map(|t| t.saturating_sub(now_s))
+                .unwrap_or(0),
+        }));
+        // 只看第一页时没必要把 2.9 万站全扫一遍：多留一条用来判断"还有更多"
+        if filter == "all" && needle.is_empty() && matched.len() >= offset + limit + 1 {
+            break;
+        }
+    }
+    let page: Vec<Value> = matched.into_iter().skip(offset).take(limit).collect();
+    Json(json!({
+        "total": cfg.sites.len(),
+        "offset": offset,
+        "limit": limit,
+        "returned": page.len(),
+        "filter": filter,
+        "data": page,
+    }))
+    .into_response()
 }
 
 /// 解析 Python 写的 `"%Y-%m-%d %H:%M:%S"` 本地时间戳。
