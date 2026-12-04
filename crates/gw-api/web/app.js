@@ -593,6 +593,34 @@ async function loadCheckinSites() {
   </tr></thead><tbody>${body}</tbody></table>`;
 }
 
+/* ---------- 需人工过码 ---------- */
+async function loadManual() {
+  const card = $('cManualCard');
+  card.hidden = false;
+  const q = ($('cmQ').value || '').trim().toLowerCase();
+  let d;
+  try { d = await api('/api/checkin/manual'); } catch (e) {
+    $('cmBody').innerHTML = `<div class="empty"><b>读取失败</b><span>${esc(e.message)}</span></div>`;
+    return;
+  }
+  const rows = (d.list || []).filter((x) =>
+    !q || (x.name || '').toLowerCase().includes(q) || (x.base_url || '').toLowerCase().includes(q));
+  $('cmHint').textContent = `${rows.length} / ${d.count} 个站今天还没签上`;
+  if (!rows.length) {
+    $('cmBody').innerHTML = `<div class="empty"><b>没有要手动处理的站</b><span>今天该签的都签完了</span></div>`;
+    return;
+  }
+  $('cmBody').innerHTML = `<table class="tbl"><thead><tr>
+    <th>站点</th><th>账号</th><th>密码</th><th>原因</th><th></th>
+  </tr></thead><tbody>${rows.map((x) => `<tr>
+    <td class="clip"><span class="strong">${esc(x.name)}</span><div class="dim small mono">${esc(x.login_page || '')}</div></td>
+    <td class="clip mono small">${esc(x.username || '')}</td>
+    <td class="clip mono small dim">${esc(x.password || '')}</td>
+    <td class="clip dim small">${esc(x.reason || '')}</td>
+    <td class="nowrap"><a class="btn btn-sm" href="${esc(x.login_page || '#')}" target="_blank" rel="noreferrer">打开登录页</a></td>
+  </tr>`).join('')}</tbody></table>`;
+}
+
 /* ---------- 设置 ---------- */
 async function loadSettings() {
   let s;
@@ -1030,6 +1058,19 @@ function bind() {
     loadCheckinSites();
   });
   $('cRun').addEventListener('click', () => doCheckin($('cDry').checked));
+  $('ckSave').addEventListener('click', async () => {
+    const cookie = $('ckCookie').value.trim();
+    if (!cookie) { toast('先粘贴 cookie', 'warn'); return; }
+    if (!st.key) { askKey(); if (!st.key) return; }
+    try {
+      const r = await post('/api/checkin/cookie', { cookie });
+      toast(r.msg || 'cookie 已更新');
+      $('ckCookie').value = '';
+    } catch (e) { toast(e.message || '保存失败', 'bad'); }
+  });
+  $('cManual').addEventListener('click', loadManual);
+  $('cmClose').addEventListener('click', () => { $('cManualCard').hidden = true; });
+  $('cmQ').addEventListener('input', debounce(loadManual, 240));
 
   $('lFilter').querySelectorAll('button').forEach((b) => {
     b.addEventListener('click', () => {

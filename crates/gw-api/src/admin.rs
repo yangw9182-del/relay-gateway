@@ -687,6 +687,164 @@ fn checkin_status_body(ctx: &Ctx) -> Json<Value> {
     }))
 }
 
+/// `GET /api/checkin/manual` — 今天还没签到、且卡在验证码上的站点。
+///
+/// 面板拿这份清单给真人过码：带上登录页与账号密码，省得再去翻
+/// `checkin_config.json`。只读，不含网关密钥。
+pub async fn checkin_manual(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let Ok(cfg) = ctx.checkin.load_config() else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "checkin_config",
+            "读不到签到配置（checkin_config.json）",
+        );
+    };
+    let state = ctx.checkin_state.all();
+    let today = gw_runtime::checkin::today_str();
+    let mut out: Vec<Value> = Vec::new();
+    for s in cfg.sites.iter() {
+        // 只收"参与签到"的站：`gateway_skip` 的站额度与网关同源，不需要单独登录
+        if s.gateway_skip || s.checkin_enabled == Some(false) {
+            continue;
+        }
+        let ts_checkin = s
+            .extra
+            .get("ts_checkin")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !ts_checkin {
+            continue;
+        }
+        let st = state.sites.get(&s.name);
+        let done = st
+            .and_then(|v| v.get("ok"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            && st
+                .and_then(|v| v.get("day"))
+                .and_then(Value::as_str)
+                .map(|d| d == today)
+                .unwrap_or(false);
+        if done {
+            continue;
+        }
+        let acc0 = s.accounts.first();
+        let msg = st
+            .and_then(|v| v.get("msg"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        out.push(json!({
+            "name": s.name,
+            "base_url": s.base_url,
+            "login_page": s
+                .extra
+                .get("login_page")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{}/sign-in", s.base_url.trim_end_matches('/'))),
+            "username": acc0.map(|a| a.username.clone()).unwrap_or_else(|| s.account.clone()),
+            "password": acc0.map(|a| a.password.clone()).unwrap_or_default(),
+            "reason": if gw_runtime::checkin::is_captcha(msg) { "打码失败" } else { "会话过期，需重新登录" },
+            "msg": msg,
+        }));
+        if out.len() >= 200 {
+            break;
+        }
+    }
+    Json(json!({"ok": true, "count": out.len(), "list": out})).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct CookieBody {
+    pub cookie: String,
+}
+
+/// `POST /api/checkin/cookie` — 更新 tokenfaucet 那类"整串 cookie 当密码"的站。
+///
+/// 历史坑（Python 侧踩过）：别把签到配置写进 `gateway_config.json`，
+/// 两者结构不同，一旦覆盖就是 1.6 万个转发组全没。
+pub async fn checkin_cookie(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(b): Json<CookieBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let cookie = b.cookie.trim().to_string();
+    if cookie.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "bad_request", "cookie 不能为空");
+    }
+    let path = ctx.checkin.config_path.clone();
+    let raw = match std::fs::read(&path) {
+        Ok(r) => r,
+        Err(e) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "read_failed",
+                format!("签到配置读取失败：{e}"),
+            )
+        }
+    };
+    let raw = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+    let mut cfg: Value = match serde_json::from_slice(raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "bad_config",
+                format!("签到配置不是合法 JSON：{e}"),
+            )
+        }
+    };
+    let mut hit = false;
+    if let Some(arr) = cfg.get_mut("sites").and_then(Value::as_array_mut) {
+        for s in arr.iter_mut() {
+            if s.get("name").and_then(Value::as_str) == Some("tokenfaucet") {
+                if let Some(o) = s.as_object_mut() {
+                    o.insert("password".into(), Value::String(cookie.clone()));
+                    hit = true;
+                }
+                break;
+            }
+        }
+    }
+    if !hit {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "签到配置里没有 tokenfaucet 站点",
+        );
+    }
+    let text = match serde_json::to_vec_pretty(&cfg) {
+        Ok(t) => t,
+        Err(e) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "encode_failed",
+                format!("序列化失败：{e}"),
+            )
+        }
+    };
+    // 写前留档：签到配置 2.9 万站，写坏了等于全站重登
+    let bak = path.with_extension(format!(
+        "json.bak_rust_{}",
+        chrono::Local::now().format("%Y%m%d_%H%M%S")
+    ));
+    let _ = std::fs::copy(&path, &bak);
+    if let Err(e) = gw_runtime::registry::atomic_write(&path, &text) {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "write_failed",
+            format!("写入失败：{e}"),
+        );
+    }
+    Json(json!({"ok": true, "msg": "tokenfaucet cookie 已更新"})).into_response()
+}
+
 /// `GET /api/checkin/sites?q=&filter=&offset=&limit=` — 签到站点清单（分页）。
 ///
 /// 2.9 万个站一次全塞给浏览器不现实，所以单独走分页 + 服务端过滤。

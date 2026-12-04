@@ -238,9 +238,39 @@
             <div class="grow"></div>
             <label class="chk"><input type="checkbox" id="cOnlyFail" /><i></i>只看失败</label>
             <label class="chk"><input type="checkbox" id="cDry" /><i></i>演练</label>
+            <button class="btn btn-sm" id="cManual">需人工过码</button>
             <button class="btn btn-sm btn-primary" id="cRun">立即签到</button>
           </div>
           <div class="card-b flush"><div class="tablewrap tall" id="cBody"></div></div>
+        </div>
+
+        <div class="card">
+          <div class="card-h">
+            <h3>站点凭据</h3>
+            <span class="hint">tokenfaucet 这类「整串 cookie 当密码」的站</span>
+            <div class="grow"></div>
+            <button class="btn btn-sm btn-primary" id="ckSave">保存 cookie</button>
+          </div>
+          <div class="card-b">
+            <div class="field">
+              <label>Cookie</label>
+              <textarea class="input mono" id="ckCookie" rows="3" placeholder="UID=…; SECRET=…"></textarea>
+            </div>
+            <p class="hint small dim" style="margin:8px 0 0">
+              保存会写回 <span class="mono">checkin_config.json</span>，写前自动备份；不会碰 gateway_config.json。
+            </p>
+          </div>
+        </div>
+
+        <div class="card" id="cManualCard" hidden>
+          <div class="card-h">
+            <h3>需人工过码</h3>
+            <span class="hint" id="cmHint">—</span>
+            <div class="grow"></div>
+            <div class="search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg><input id="cmQ" placeholder="搜站点" /></div>
+            <button class="btn btn-sm" id="cmClose">收起</button>
+          </div>
+          <div class="card-b flush"><div class="tablewrap tall" id="cmBody"></div></div>
         </div>
 
         <div class="card">
