@@ -4,6 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Relay Gateway</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Crect width=%2732%27 height=%2732%27 rx=%278%27 fill=%27%230066d6%27/%3E%3Cpath d=%27M8 21l5-7 4 4 7-9%27 stroke=%27white%27 stroke-width=%272.6%27 fill=%27none%27 stroke-linecap=%27round%27 stroke-linejoin=%27round%27/%3E%3C/svg%3E" />
 <link rel="stylesheet" href="/ui/style.css" />
 </head>
 <body>
@@ -327,6 +328,48 @@
                   换出口：免费代理跑久了容易被上游盯上，换一批比反复重试有效。<br />
                   重置：站点补过额度或上游刚恢复时用，旧黑名单不该继续挡着。
                 </p>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-h"><h3>新增站点</h3><span class="hint">补一个上游供应商</span></div>
+              <div class="card-b">
+                <div class="formgroup">
+                  <div class="formrow">
+                    <div class="fl"><b>组 id</b><span>配置里的键名，字母数字下划线</span></div>
+                    <div class="fr"><input class="input mono" id="nId" placeholder="my_site_com" /></div>
+                  </div>
+                  <div class="formrow">
+                    <div class="fl"><b>入口路径</b><span>留空自动用 /组id</span></div>
+                    <div class="fr"><input class="input mono" id="nPath" placeholder="/my-site" /></div>
+                  </div>
+                  <div class="formrow">
+                    <div class="fl"><b>Base URL</b><span>如 https://api.example.com/v1</span></div>
+                    <div class="fr"><input class="input mono" id="nBase" placeholder="https://api.example.com/v1" /></div>
+                  </div>
+                  <div class="formrow">
+                    <div class="fl"><b>层级</b><span>快速站会被优先挑</span></div>
+                    <div class="fr">
+                      <div class="seg" id="nTier">
+                        <button data-tier="fast">快速</button>
+                        <button data-tier="normal">普通</button>
+                        <button data-tier="slow">慢速</button>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="formrow">
+                    <div class="fl"><b>首个账号</b><span>留空稍后再补也行</span></div>
+                    <div class="fr"><input class="input mono" id="nAcct" placeholder="main" /></div>
+                  </div>
+                  <div class="formrow">
+                    <div class="fl"><b>密钥</b><span>sk-…</span></div>
+                    <div class="fr"><input class="input mono" id="nKey" placeholder="sk-..." /></div>
+                  </div>
+                </div>
+                <div class="btnrow mt8">
+                  <button class="btn btn-primary" id="nAdd">添加站点</button>
+                  <span class="hint small dim" id="nHint">写入前会自动备份配置</span>
+                </div>
               </div>
             </div>
 

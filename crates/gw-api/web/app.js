@@ -675,6 +675,9 @@ async function openInspector(gid) {
 
     <div class="insp-sec">
       <h4>账号 · ${(d.accounts || []).length}</h4>
+      <div class="btnrow mb8">
+        <button class="btn btn-sm" data-addacct="1">添加账号</button>
+      </div>
       <div id="inspAccts"></div>
     </div>`;
 
@@ -698,11 +701,44 @@ async function openInspector(gid) {
           ${cool}
           <span class="chip" title="健康度 ${h.toFixed(0)}%"><i style="width:${Math.max(3, h / 3).toFixed(0)}px;background:${tone}"></i></span>
           <span class="dim small mono">${fmtInt(a.ok)}/${fmtInt(a.fail)}</span>
+          <button class="btn btn-sm" data-rekey="${esc(a.name)}" title="换这个账号的密钥">换 key</button>
           <button class="switch ${a.enabled ? 'is-on' : ''}" data-toggle="acct"></button>
         </span>
       </div>`;
     }).join('');
   }
+
+  const addBtn = $('inspBody').querySelector('[data-addacct]');
+  if (addBtn) {
+    addBtn.addEventListener('click', async () => {
+      const name = prompt('新账号名（如 acct-02）：', '');
+      if (!name || !name.trim()) return;
+      const key = prompt(`账号 ${name.trim()} 的密钥：`, '');
+      if (!key || !key.trim()) return;
+      try {
+        await post('/api/groups/' + encodeURIComponent(gid) + '/new-account', {
+          name: name.trim(), key: key.trim(),
+        });
+        toast('账号已添加');
+        openInspector(gid);
+      } catch (e) { toast(e.message || '添加失败', 'bad'); }
+    });
+  }
+
+  $('inspBody').querySelectorAll('[data-rekey]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const name = btn.dataset.rekey;
+      const k = prompt(`账号 ${name} 的新密钥（留空取消）：`, '');
+      if (k == null || !k.trim()) return;
+      try {
+        await post('/api/groups/' + encodeURIComponent(gid) + '/account', {
+          name, key: k.trim(),
+        });
+        toast(`账号 ${name} 的密钥已更新`);
+        openInspector(gid);
+      } catch (e) { toast(e.message || '换 key 失败', 'bad'); }
+    });
+  });
 
   $('inspBody').querySelectorAll('[data-toggle]').forEach((btn) => {
     btn.addEventListener('click', async () => {
@@ -943,6 +979,35 @@ function bind() {
       catch (e) { toast(e.message, 'bad'); }
     });
   });
+  let nTierPick = 'normal';
+  document.querySelectorAll('#nTier button').forEach((b) => {
+    b.classList.toggle('is-on', b.dataset.tier === nTierPick);
+    b.addEventListener('click', () => {
+      nTierPick = b.dataset.tier;
+      document.querySelectorAll('#nTier button').forEach((x) => x.classList.toggle('is-on', x === b));
+    });
+  });
+  $('nAdd').addEventListener('click', async () => {
+    const id = $('nId').value.trim();
+    const base = $('nBase').value.trim();
+    if (!id) { toast('先填组 id', 'warn'); return; }
+    if (!base) { toast('先填 Base URL', 'warn'); return; }
+    if (!st.key) { askKey(); if (!st.key) return; }
+    $('nHint').textContent = '正在写入…';
+    try {
+      await post('/api/groups/new', {
+        id, base_url: base, tier: nTierPick,
+        path: $('nPath').value.trim() || undefined,
+        account: $('nAcct').value.trim() || undefined,
+        key: $('nKey').value.trim() || undefined,
+      });
+      $('nHint').textContent = '已添加 ' + id;
+      toast('站点已添加');
+      ['nId', 'nPath', 'nBase', 'nAcct', 'nKey'].forEach((k) => { $(k).value = ''; });
+      loadSettings();
+    } catch (e) { $('nHint').textContent = e.message || '写入失败'; toast(e.message || '写入失败', 'bad'); }
+  });
+
   $('sWildcard').addEventListener('click', async () => {
     const on = !$('sWildcard').classList.contains('is-on');
     try { await post('/api/settings/wildcard', { on }); toast(on ? '已开启通配兜底' : '已关闭通配兜底'); loadSettings(); }

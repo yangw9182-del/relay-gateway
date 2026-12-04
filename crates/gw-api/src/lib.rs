@@ -36,7 +36,10 @@ pub fn router(ctx: Ctx) -> Router {
             "/groups/{gid}",
             get(admin::group_detail).post(admin::patch_group),
         )
+        .route("/groups/new", post(admin::create_group))
         .route("/groups/{gid}/account", post(admin::patch_account))
+        .route("/groups/{gid}/new-account", post(admin::add_account))
+        .route("/groups/{gid}/drop-account", post(admin::drop_account))
         .route("/settings/pool", post(admin::set_pool))
         .route("/settings/wildcard", post(admin::set_wildcard))
         .route("/proxy", get(admin::proxy_state))

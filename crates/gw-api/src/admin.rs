@@ -973,11 +973,188 @@ pub async fn patch_group(
 }
 
 #[derive(Deserialize)]
+pub struct NewGroupBody {
+    /// 组 id（同时也是配置里的键名，如 `my_site_com`）
+    pub id: String,
+    /// 入口路径前缀，如 `/my-site`；留空则取 `/` + id
+    pub path: Option<String>,
+    pub base_url: String,
+    pub request_url: Option<String>,
+    pub tier: Option<String>,
+    pub use_proxy: Option<bool>,
+    pub name: Option<String>,
+    /// 首个账号：名称与密钥（可留空，之后单独补）
+    pub account: Option<String>,
+    pub key: Option<String>,
+}
+
+/// `POST /api/groups/new` — 新增一个上游站点。
+///
+/// 现场 1.6 万个组是历史脚本堆出来的，手工加"供应商"过去只能改 10MB 的
+/// JSON。这里给出最小必要字段，其余交给 `#[serde(flatten)] extra` 之外的
+/// 默认行为（无清单＝视为支持任意模型，与 Python 口径一致）。
+pub async fn create_group(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(b): Json<NewGroupBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let id = b.id.trim().to_string();
+    if id.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "bad_request", "组 id 不能为空");
+    }
+    let base = b.base_url.trim().trim_end_matches('/').to_string();
+    if !base.starts_with("http") {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "base_url 必须是 http(s) 绝对地址",
+        );
+    }
+    let path = b
+        .path
+        .as_deref()
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .map(|p| if p.starts_with('/') { p.to_string() } else { format!("/{p}") })
+        .unwrap_or_else(|| format!("/{id}"));
+
+    let mut g = serde_json::Map::new();
+    g.insert("name".into(), Value::String(b.name.unwrap_or_else(|| id.clone())));
+    g.insert("path".into(), Value::String(path));
+    g.insert("base_url".into(), Value::String(base.clone()));
+    g.insert(
+        "request_url".into(),
+        Value::String(
+            b.request_url
+                .unwrap_or_else(|| format!("{base}/chat/completions")),
+        ),
+    );
+    g.insert("tier".into(), Value::String(b.tier.unwrap_or_else(|| "normal".into())));
+    g.insert("enabled".into(), Value::Bool(true));
+    g.insert("use_proxy".into(), Value::Bool(b.use_proxy.unwrap_or(true)));
+
+    if let Some(k) = b.key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+        let name = b.account.unwrap_or_else(|| "main".into());
+        g.insert(
+            "accounts".into(),
+            Value::Array(vec![json!({"name": name, "key": k})]),
+        );
+    } else {
+        g.insert("accounts".into(), Value::Array(Vec::new()));
+    }
+
+    let gid = id.clone();
+    let res = ctx.registry.mutate(move |c| {
+        c.groups.insert(gid, Value::Object(g));
+    });
+    match res {
+        Ok(()) => Json(json!({"ok": true, "id": id})).into_response(),
+        Err(e) => write_failed(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct NewAccountBody {
+    pub name: String,
+    pub key: String,
+    /// 该账号能用的模型；留空表示"本站声明的都能用"
+    pub models: Option<Vec<String>>,
+    pub direct: Option<bool>,
+}
+
+/// `POST /api/groups/:gid/new-account` — 给站点补一个账号。
+pub async fn add_account(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Path(gid): Path<String>,
+    Json(b): Json<NewAccountBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let name = b.name.trim().to_string();
+    let key = b.key.trim().to_string();
+    if name.is_empty() || key.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "bad_request", "账号名与密钥都不能为空");
+    }
+    let models = b.models.unwrap_or_default();
+    let direct = b.direct;
+    let (g2, n2) = (gid.clone(), name.clone());
+    let res = ctx.registry.mutate(move |c| {
+        let Some(g) = c.groups.get_mut(&g2) else { return };
+        let Some(o) = g.as_object_mut() else { return };
+        let arr = o
+            .entry("accounts")
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(arr) = arr.as_array_mut() {
+            // 同名账号视为"覆盖密钥"，不是再加一条——否则会重复参与调度
+            arr.retain(|a| a.get("name").and_then(Value::as_str) != Some(n2.as_str()));
+            let mut a = serde_json::Map::new();
+            a.insert("name".into(), Value::String(n2.clone()));
+            a.insert("key".into(), Value::String(key.clone()));
+            if !models.is_empty() {
+                a.insert(
+                    "models".into(),
+                    Value::Array(models.iter().map(|m| Value::String(m.clone())).collect()),
+                );
+            }
+            if let Some(d) = direct {
+                a.insert("direct".into(), Value::Bool(d));
+            }
+            arr.push(Value::Object(a));
+        }
+    });
+    match res {
+        Ok(()) => Json(json!({"ok": true, "name": name})).into_response(),
+        Err(e) => write_failed(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct DropAccountBody {
+    pub name: String,
+}
+
+/// `POST /api/groups/:gid/drop-account` — 删掉站点下的一个账号。
+pub async fn drop_account(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Path(gid): Path<String>,
+    Json(b): Json<DropAccountBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let (g2, n2) = (gid.clone(), b.name.trim().to_string());
+    let res = ctx.registry.mutate(move |c| {
+        let Some(g) = c.groups.get_mut(&g2) else { return };
+        let Some(arr) = g
+            .as_object_mut()
+            .and_then(|o| o.get_mut("accounts"))
+            .and_then(Value::as_array_mut)
+        else {
+            return;
+        };
+        arr.retain(|a| a.get("name").and_then(Value::as_str) != Some(n2.as_str()));
+    });
+    match res {
+        Ok(()) => Json(json!({"ok": true, "gid": gid})).into_response(),
+        Err(e) => write_failed(e),
+    }
+}
+
+#[derive(Deserialize)]
 pub struct AccountPatchBody {
     pub name: String,
     pub enabled: Option<bool>,
     pub model: Option<String>,
     pub model_enabled: Option<bool>,
+    /// 换 key（站方补额度/换号时用）。写的就是配置文件本身，
+    /// 所以会走 Registry::replace 的备份与掉残护栏。
+    pub key: Option<String>,
 }
 
 /// `POST /api/groups/:gid/account` — 开关账号，或单独摘/放某模型。
@@ -990,8 +1167,8 @@ pub async fn patch_account(
     if let Some(r) = need_auth(&ctx, &headers) {
         return r;
     }
-    let (name, enabled, model, model_enabled) =
-        (b.name, b.enabled, b.model, b.model_enabled);
+    let (name, enabled, model, model_enabled, key) =
+        (b.name, b.enabled, b.model, b.model_enabled, b.key);
     let (g2, n2) = (gid.clone(), name.clone());
     let res = ctx.registry.mutate(move |c| {
         let Some(g) = c.groups.get_mut(&g2) else { return };
@@ -1009,6 +1186,18 @@ pub async fn patch_account(
                     if e {
                         o.remove("_disabled_reason");
                         o.remove("disabled_reason");
+                    }
+                }
+            }
+            if let Some(k) = key.as_ref() {
+                let k = k.trim();
+                if !k.is_empty() {
+                    if let Some(o) = a.as_object_mut() {
+                        o.insert("key".into(), Value::String(k.to_string()));
+                        // 换 key 后旧的失效标记不该留着，否则新 key 一上来就被跳过
+                        o.remove("_disabled_reason");
+                        o.remove("disabled_reason");
+                        o.remove("_dead");
                     }
                 }
             }

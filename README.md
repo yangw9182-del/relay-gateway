@@ -109,6 +109,25 @@ Get-Process gw-cli,relay-gateway -ErrorAction SilentlyContinue | Stop-Process -F
 - 签到自动执行：**Rust 版默认关闭**（`GW_CHECKIN_AUTO=1` 才开）。
   两个进程同时签到会重复登录、抢同一份状态文件，生产上只让一边跑。
 
+## 控制台能做什么
+
+面板 / 也能调用的写接口（都要 `Authorization: Bearer <entry_key>`，只有 `GET /api/session`
+免鉴权且仅限本机回环——桌面版靠它自动填密钥）：
+
+| 场景 | 接口 |
+|---|---|
+| 新增上游站点（供应商） | `POST /api/groups/new {id, base_url, path?, tier?, account?, key?}` |
+| 给站点补账号 | `POST /api/groups/{gid}/new-account {name, key, models?, direct?}` |
+| 删账号 / 换 key / 开关账号 | `POST /api/groups/{gid}/drop-account`、`/account {name, key?}`、`/account {name, enabled}` |
+| 开关站点、改直连 | `POST /api/groups/{gid} {enabled?, use_proxy?}` |
+| 全部换新出口 / 单账号换 | `POST /api/proxy/rebind {account?}` |
+| 重置冷却与黑名单 | `POST /api/recheck` |
+| 补测某模型真实可用性 | `POST /api/caps/probe {model, limit?, all?, concurrency?}` |
+| 发一条真实测试请求 | `POST /api/test {model, prompt?}` |
+
+所有写盘都走 `Registry::replace`：内容没变化就不重写 10MB 文件；组数掉超 2% 直接拒写；
+写前自动留 `gateway_config.json.bak_rust_<ts>`。
+
 ## 关键实现说明（踩过的坑）
 
 1. **上游按客户端指纹识别**。用自己编的 UA（如 `dsh-gateway/1.0`）打中转站，

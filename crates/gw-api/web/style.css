@@ -410,6 +410,7 @@ table { border-collapse: collapse; width: 100%; }
 }
 
 .mt16 { margin-top: var(--s4); }
+.mb8 { margin-bottom: var(--s2); }
 
 /* ---------- 度量条 ---------- */
 .metrics {
