@@ -53,6 +53,7 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/caps", get(admin::caps_state))
         .route("/caps/probe", post(admin::caps_probe))
         .route("/proxy/rebind", post(admin::proxy_rebind))
+        .route("/proxy/blacklist", post(admin::proxy_blacklist))
         .route("/recheck", post(admin::recheck))
         .route("/reload", post(admin::reload));
 

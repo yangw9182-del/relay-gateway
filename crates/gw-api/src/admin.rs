@@ -951,6 +951,7 @@ pub async fn proxy_state(State(ctx): State<Ctx>) -> Response {
         "stats": ctx.pool.stats(),
         "scope": ctx.pool.scope(),
         "samples": ctx.pool.snapshot(50),
+        "blocked": ctx.pool.blocked(24),
         "bindings": ctx.pool.bindings().iter().map(|(a, u, left)| json!({
             "account": a, "proxy": u, "left_s": left,
         })).collect::<Vec<_>>(),
@@ -988,6 +989,46 @@ pub async fn proxy_rebind(
         }
     }
     .into_response()
+}
+
+/// `POST /api/proxy/blacklist` — 手动拉黑/解除一个出口。
+///
+/// `hours=0` 解除；`hours` 缺省 6 小时。为什么要有手动开关：自动拉黑只看
+/// 「这次请求失败了」，但有些出口能连上、能返回 200、内容却是废话，
+/// 只有人看出来才治得了。
+#[derive(Deserialize)]
+pub struct BlacklistBody {
+    pub url: String,
+    /// 0 = 解除拉黑
+    #[serde(default = "default_black_hours")]
+    pub hours: u64,
+}
+
+fn default_black_hours() -> u64 {
+    6
+}
+
+pub async fn proxy_blacklist(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(b): Json<BlacklistBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let url = b.url.trim();
+    if url.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "bad_request", "url 不能为空");
+    }
+    if !ctx.pool.blacklist(url, b.hours.min(24 * 30)) {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            &format!("池子里没有这个出口：{url}"),
+        );
+    }
+    Json(json!({"ok": true, "url": url, "hours": b.hours}))
+        .into_response()
 }
 
 /// `POST /api/recheck` — 清掉所有冷却与黑名单，让全池重新参与调度。

@@ -486,6 +486,21 @@ async function loadPool() {
   }
 
   $('pMeta').textContent = `末次测速 ${s.last_verify ? fmtClock(s.last_verify * 1000) : '—'}`;
+
+  const blk = d.blocked || [];
+  $('pBlockedCard').hidden = !blk.length;
+  if (blk.length) {
+    $('pBlockedHint').textContent = `${fmtInt(blk.length)} 个出口在冷却`;
+    $('pBlocked').innerHTML = `<table class="tbl"><thead><tr>
+      <th>出口</th><th>国家</th><th class="num">失败</th><th>解除时间</th><th></th>
+    </tr></thead><tbody>` + blk.map((r) => `<tr>
+      <td class="mono clip">${esc(r.url)}</td>
+      <td class="nowrap">${r.country ? `<span class="pill info">${esc(r.country)}</span>` : '<span class="dim">—</span>'}</td>
+      <td class="num">${fmtInt(r.fail_streak)}</td>
+      <td class="nowrap dim">${fmtClock(r.bad_until * 1000)}</td>
+      <td class="num"><button class="btn btn-sm btn-ghost" data-unblk="${esc(r.url)}">解除</button></td>
+    </tr>`).join('') + `</tbody></table>`;
+  }
   const rows = d.samples || [];
   if (!rows.length) {
     $('pBody').innerHTML = `<div class="empty"><b>池子里还没有出口</b><span>点「拉取新出口」抓一批回来</span></div>`;
@@ -501,11 +516,46 @@ async function loadPool() {
       <td class="num">${fmtMs(r.latency_ms)}</td>
       <td class="num ${r.fail_streak > 2 ? 'strong' : 'dim'}">${fmtInt(r.fail_streak)}</td>
       <td class="dim clip">${esc(r.source || '')}</td>
+      <td class="num"><button class="btn btn-sm btn-ghost" data-blk="${esc(r.url)}">拉黑</button></td>
     </tr>`;
   }).join('');
   $('pBody').innerHTML = `<table class="tbl"><thead><tr>
-    <th>出口</th><th>协议</th><th>国家</th><th>地域</th><th class="num">延迟</th><th class="num">失败</th><th>来源</th>
+    <th>出口</th><th>协议</th><th>国家</th><th>地域</th><th class="num">延迟</th><th class="num">失败</th><th>来源</th><th></th>
   </tr></thead><tbody>${body}</tbody></table>`;
+  bindPool();
+}
+
+// 样本行的"拉黑"按钮：这次能出字、下次不一定，人工判断比自动规则靠谱。
+function bindPool() {
+  $('pBody').querySelectorAll('[data-blk]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      if (!st.key) { askKey(); if (!st.key) return; }
+      const url = btn.dataset.blk;
+      try {
+        await api('/api/proxy/blacklist', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ url, hours: 6 }),
+        });
+        toast('已拉黑 6 小时');
+        loadPool();
+      } catch (e) { toast(e.message, 'bad'); }
+    });
+  });
+  $('pBlocked').querySelectorAll('[data-unblk]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      if (!st.key) { askKey(); if (!st.key) return; }
+      try {
+        await api('/api/proxy/blacklist', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ url: btn.dataset.unblk, hours: 0 }),
+        });
+        toast('已解除拉黑');
+        loadPool();
+      } catch (e) { toast(e.message, 'bad'); }
+    });
+  });
 }
 
 /* ---------- 签到 ---------- */
@@ -1047,6 +1097,24 @@ function bind() {
       $('csFilter').querySelectorAll('button').forEach((x) => x.classList.toggle('is-on', x === b));
       loadCheckinSites();
     });
+  $('pUnblockAll').addEventListener('click', async () => {
+    if (!st.key) { askKey(); if (!st.key) return; }
+    const urls = ((st.pool && st.pool.blocked) || []).map((r) => r.url);
+    if (!urls.length) { toast('没有要解除的出口', 'warn'); return; }
+    let n = 0;
+    for (const url of urls) {
+      try {
+        await api('/api/proxy/blacklist', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ url, hours: 0 }),
+        });
+        n += 1;
+      } catch (e) { /* 单个失败不影响其余 */ }
+    }
+    toast(`已解除 ${n} 个出口`);
+    loadPool();
+  });
   });
   $('csQ').addEventListener('input', debounce(() => { st.csOffset = 0; loadCheckinSites(); }, 260));
   $('csPrev').addEventListener('click', () => {

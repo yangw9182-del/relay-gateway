@@ -530,6 +530,42 @@ impl ProxyPool {
         }
     }
 
+    /// 当前被拉黑的出口（面板里要能看到自己拉黑了谁、什么时候放出来）。
+    pub fn blocked(&self, limit: usize) -> Vec<ProxyEntry> {
+        let now = now_secs();
+        let g = self.entries.read();
+        let mut v: Vec<ProxyEntry> = g
+            .values()
+            .filter(|e| e.bad_until > now)
+            .cloned()
+            .collect();
+        v.sort_by_key(|e| std::cmp::Reverse(e.bad_until));
+        v.truncate(limit);
+        v
+    }
+
+    /// 手动拉黑一个出口（面板里点一下就行）。
+    ///
+    /// `hours=0` 表示解除拉黑。为什么需要手动：自动拉黑只认"最近一次请求失败"，
+    /// 但有些出口是"能连、能出字、就是回的内容不对"，只有人眼看得出来。
+    pub fn blacklist(&self, url: &str, hours: u64) -> bool {
+        let now = now_secs();
+        let mut g = self.entries.write();
+        match g.get_mut(url) {
+            None => false,
+            Some(e) => {
+                if hours == 0 {
+                    e.bad_until = 0;
+                    e.fail_streak = 0;
+                } else {
+                    e.bad_until = now + hours * 3600;
+                    e.fail_streak = e.fail_streak.max(5);
+                }
+                true
+            }
+        }
+    }
+
     /// 全池测速：并发验证，只保留能真出字的。
     /// `probe_url` 要传目标站地址（连 example.com 的测试对中转站毫无意义）。
     pub async fn verify_all(
