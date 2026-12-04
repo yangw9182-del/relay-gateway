@@ -121,12 +121,28 @@ Get-Process gw-cli,relay-gateway -ErrorAction SilentlyContinue | Stop-Process -F
 | 删账号 / 换 key / 开关账号 | `POST /api/groups/{gid}/drop-account`、`/account {name, key?}`、`/account {name, enabled}` |
 | 开关站点、改直连 | `POST /api/groups/{gid} {enabled?, use_proxy?}` |
 | 全部换新出口 / 单账号换 | `POST /api/proxy/rebind {account?}` |
+| 手动拉黑 / 解除某出口 | `POST /api/proxy/blacklist {url, hours=6}`（`hours=0` 解除） |
 | 重置冷却与黑名单 | `POST /api/recheck` |
 | 补测某模型真实可用性 | `POST /api/caps/probe {model, limit?, all?, concurrency?}` |
 | 发一条真实测试请求 | `POST /api/test {model, prompt?}` |
+| 签到站点清单（2.9 万站分页） | `GET /api/checkin/sites?filter=todo&offset=0&limit=120&q=` |
+| 需人工过码的站（带账号密码） | `GET /api/checkin/manual` |
+| 更新 tokenfaucet 这类 cookie | `POST /api/checkin/cookie {cookie}`（写前备份 `checkin_config.json`） |
+| 趋势采样（概览折线） | `GET /api/series?minutes=30` |
 
 所有写盘都走 `Registry::replace`：内容没变化就不重写 10MB 文件；组数掉超 2% 直接拒写；
 写前自动留 `gateway_config.json.bak_rust_<ts>`。
+
+## 界面
+
+Apple HIG 风格：明暗随系统（`prefers-color-scheme`），侧栏不超过两级，表格列头点击
+可排序（`aria-sort` 双向、键盘 Enter/空格也可），所有图标是内联 SVG（无 CDN、无构建步骤，
+`cargo build` 直接内嵌进 exe）。
+
+七个视图：概览（趋势折线 / 成功率环 / 热门模型 / 最近调用 / 一键操作）、接入站点
+（搜索 + 分页 + 右侧检查器，账号级开关与换 key）、可用模型（按可用账号排序）、调用记录、
+代理池（国家分布 / 样本 / 拉黑中）、签到（本轮记录 / 站点凭据 / 需人工过码 / 2.9 万站清单）、
+设置与自检（路由、新增站点、能力快照、维护、入口密钥）。
 
 ## 关键实现说明（踩过的坑）
 
