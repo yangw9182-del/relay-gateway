@@ -477,6 +477,51 @@ impl State {
         self.accounts.lock().get(&acct_key(gid, name)).cloned()
     }
 
+    /// 遍历所有已建状态的账号：`(gid, 账号名, 状态)`。
+    ///
+    /// 「重新探测密钥」要把所有冷却/拉黑一次性清掉，需要全量遍历。
+    /// 用已建状态的集合而不是配置里的账号，是因为没被请求过的账号本来就没冷却。
+    pub fn all_accounts(&self) -> Vec<(String, String, Arc<AcctState>)> {
+        let mut out = Vec::new();
+        for (k, st) in self.accounts.lock().iter() {
+            let (gid, name) = match k.split_once('\u{1}') {
+                Some((g, n)) => (g.to_string(), n.to_string()),
+                None => (String::new(), st.name.clone()),
+            };
+            out.push((gid, name, st.clone()));
+        }
+        out
+    }
+
+    /// 清掉所有账号的冷却、限速与账号×模型黑名单。
+    ///
+    /// 对应 Python 面板的「重新探测密钥 / recheck」。使用场景：一批账号的
+    /// key 被站方补过额度、或者上游刚恢复，旧的黑名单会把它们继续挡在外面。
+    /// 返回被清过惩罚的账号数。
+    pub fn clear_penalties(&self) -> usize {
+        let mut n = 0usize;
+        for (_, _, st) in self.all_accounts() {
+            let was = st.cool_until.load(Ordering::Relaxed) != 0
+                || st.rate_until.load(Ordering::Relaxed) != 0
+                || !st.model_bad.lock().is_empty()
+                || st.consec_fail.load(Ordering::Relaxed) > 0;
+            st.cool_until.store(0, Ordering::Relaxed);
+            st.rate_until.store(0, Ordering::Relaxed);
+            st.last_429.store(0, Ordering::Relaxed);
+            st.consec_fail.store(0, Ordering::Relaxed);
+            st.model_bad.lock().clear();
+            if was {
+                n += 1;
+            }
+        }
+        // 组级熔断（组×模型）也要一起开闸，否则账号虽解禁、组仍被挡
+        for g in self.groups.lock().values() {
+            g.gm_dead.lock().clear();
+            g.rate_win.lock().clear();
+        }
+        n
+    }
+
     pub fn group(&self, gid: &str) -> Arc<GroupState> {
         let mut m = self.groups.lock();
         m.entry(gid.to_string())

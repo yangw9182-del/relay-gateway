@@ -701,6 +701,60 @@ pub async fn proxy_state(State(ctx): State<Ctx>) -> Response {
         "stats": ctx.pool.stats(),
         "scope": ctx.pool.scope(),
         "samples": ctx.pool.snapshot(50),
+        "bindings": ctx.pool.bindings().iter().map(|(a, u, left)| json!({
+            "account": a, "proxy": u, "left_s": left,
+        })).collect::<Vec<_>>(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct RebindBody {
+    /// 留空 = 全部账号换新 IP
+    #[serde(default)]
+    pub account: Option<String>,
+}
+
+/// `POST /api/proxy/rebind` — 换出口 IP。
+///
+/// 对应 Python 面板的「全部换新IP / 100milionseek IP」。免费代理跑久了
+/// 出口可能已被上游风控盯上，换一批比拉黑重试更有效。
+pub async fn proxy_rebind(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(b): Json<RebindBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match b.account.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(acct) => {
+            let hit = ctx.pool.rebind(acct);
+            Json(json!({"ok": true, "cleared": hit as u32, "account": acct}))
+        }
+        None => {
+            let n = ctx.pool.rebind_all();
+            Json(json!({"ok": true, "cleared": n, "account": serde_json::Value::Null}))
+        }
+    }
+    .into_response()
+}
+
+/// `POST /api/recheck` — 清掉所有冷却与黑名单，让全池重新参与调度。
+///
+/// 对应 Python 面板的「重新探测密钥」。用于：站点补了额度、上游刚恢复、
+/// 或运维改过 key 之后，旧的黑名单不该再把账号挡在外面。
+pub async fn recheck(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let cleared = ctx.state.clear_penalties();
+    let pool = ctx.pool.rebind_all();
+    tracing::info!(账号 = cleared, 出口 = pool, "已重置冷却与黑名单");
+    Json(json!({
+        "ok": true,
+        "accounts_cleared": cleared,
+        "bindings_cleared": pool,
     }))
     .into_response()
 }

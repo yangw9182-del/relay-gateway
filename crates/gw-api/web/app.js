@@ -339,6 +339,8 @@ function paintActions() {
     ['测速 300 个', '按延迟排序验证出口可用性', 'act-verify'],
     ['跳转签到', '查看签到状态并发起签到', 'act-checkin'],
     ['连通性自检', '真实发一次请求验证链路', 'act-test'],
+    ['全部换新出口', '解绑所有账号，重挑代理 IP', 'act-rebind'],
+    ['重置冷却与黑名单', '让被摘除的账号重新参与调度', 'act-recheck'],
   ];
   $('ovActions').innerHTML = `<div class="btnrow" style="flex-direction:column;align-items:stretch;gap:6px">` +
     acts.map(([t, s, a]) => `<button class="btn" data-act="${a}" style="justify-content:flex-start;height:auto;padding:7px 10px">
@@ -807,6 +809,25 @@ async function doCheckin(dry) {
   finally { btn.disabled = false; }
 }
 
+async function doRebind() {
+  if (!st.key) { askKey(); if (!st.key) return; }
+  try {
+    const r = await post('/api/proxy/rebind', {});
+    toast(r.cleared > 0 ? `已解绑 ${r.cleared} 个账号的出口` : '当前没有被绑定的出口');
+    if (st.view === 'pool') loadPool();
+    else loadOverview();
+  } catch (e) { toast(e.message || '换出口失败', 'bad'); }
+}
+
+async function doRecheck() {
+  if (!st.key) { askKey(); if (!st.key) return; }
+  try {
+    const r = await post('/api/recheck', {});
+    toast(`已重置 ${r.accounts_cleared} 个账号的冷却，解绑 ${r.bindings_cleared} 个出口`);
+    refresh();
+  } catch (e) { toast(e.message || '重置失败', 'bad'); }
+}
+
 async function doTest() {
   const model = ($('tModel').value || '').trim();
   if (!model) return;
@@ -941,7 +962,23 @@ function bind() {
     $('sKeyShow').textContent = i.type === 'password' ? '显示' : '隐藏';
   });
   $('tRun').addEventListener('click', doTest);
+  document.querySelectorAll('[data-act]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const a = b.dataset.act;
+      if (a === 'act-reload') doReload();
+      else if (a === 'act-fetch') doFetch(false);
+      else if (a === 'act-verify') doFetch(true);
+      else if (a === 'act-checkin') setView('checkin');
+      else if (a === 'act-test') setView('settings');
+      else if (a === 'act-rebind') doRebind();
+      else if (a === 'act-recheck') doRecheck();
+    });
+  });
+
   $('kRun').addEventListener('click', doCaps);
+  $('mRebind').addEventListener('click', doRebind);
+  $('mRecheck').addEventListener('click', doRecheck);
+  $('mReload').addEventListener('click', doReload);
   $('tModel').addEventListener('keydown', (e) => { if (e.key === 'Enter') doTest(); });
 
   $('inspClose').addEventListener('click', () => showInspector(false));

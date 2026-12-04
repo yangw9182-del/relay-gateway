@@ -46,6 +46,8 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/checkin/run", post(admin::checkin_run))
         .route("/caps", get(admin::caps_state))
         .route("/caps/probe", post(admin::caps_probe))
+        .route("/proxy/rebind", post(admin::proxy_rebind))
+        .route("/recheck", post(admin::recheck))
         .route("/reload", post(admin::reload));
 
     let openai = Router::new()

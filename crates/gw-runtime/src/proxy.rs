@@ -221,6 +221,34 @@ impl ProxyPool {
         *self.scope.write() = s.to_string();
     }
 
+    /// 清掉所有账号的出口绑定，下一轮请求重新挑 IP。
+    ///
+    /// 对应 Python 面板的「全部换新IP」。为什么需要：免费代理跑一段时间后
+    /// 那个出口可能已经被上游风控盯上，换一批 IP 比拉黑重试更有效。
+    /// 返回被解绑的账号数。
+    pub fn rebind_all(&self) -> usize {
+        let mut b = self.binds.lock();
+        let n = b.len();
+        b.clear();
+        n
+    }
+
+    /// 清掉指定账号的绑定（单账号换 IP）。
+    pub fn rebind(&self, account: &str) -> bool {
+        self.binds.lock().remove(account).is_some()
+    }
+
+    /// 当前已被占用的出口，供面板展示"谁在用哪个 IP"。
+    pub fn bindings(&self) -> Vec<(String, String, u64)> {
+        let now = now_secs();
+        self.binds
+            .lock()
+            .iter()
+            .filter(|(_, v)| v.1 > now)
+            .map(|(a, v)| (a.clone(), v.0.clone(), v.1 - now))
+            .collect()
+    }
+
     pub fn stats(&self) -> serde_json::Value {
         let now = now_secs();
         let g = self.entries.read();

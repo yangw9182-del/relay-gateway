@@ -316,6 +316,21 @@
             </div>
 
             <div class="card">
+              <div class="card-h"><h3>维护</h3><span class="hint">出问题时先点这两个</span></div>
+              <div class="card-b">
+                <div class="btnrow">
+                  <button class="btn" id="mRebind" title="解绑所有账号当前的出口 IP，下次请求重新挑选">全部换新出口</button>
+                  <button class="btn" id="mRecheck" title="清掉所有账号的冷却、限速与模型黑名单">重置冷却与黑名单</button>
+                  <button class="btn" id="mReload" title="重新读取 gateway_config.json">重载配置</button>
+                </div>
+                <p class="hint small dim" style="margin:10px 0 0">
+                  换出口：免费代理跑久了容易被上游盯上，换一批比反复重试有效。<br />
+                  重置：站点补过额度或上游刚恢复时用，旧黑名单不该继续挡着。
+                </p>
+              </div>
+            </div>
+
+            <div class="card">
               <div class="card-h"><h3>能力快照</h3><span class="hint">实测哪家真能出字</span></div>
               <div class="card-b">
                 <div class="kvlist" id="sCaps"></div>
