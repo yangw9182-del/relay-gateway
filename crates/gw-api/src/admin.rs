@@ -651,6 +651,32 @@ fn checkin_status_body(ctx: &Ctx) -> Json<Value> {
     let today = gw_runtime::checkin::today_str();
     let now_s = now_millis() / 1000;
     let sum = ctx.checkin_state.summary();
+    // 站点清单（签到配置里的人话），给面板做「今天哪些站要跑」的核对。
+    // 只暴露名字/启用/是否已跳过，不含账号密码。
+    let mut sites_list: Vec<Value> = Vec::new();
+    if let Some(c) = cfg.as_ref() {
+        for s in c.sites.iter().take(400) {
+            let st = state.sites.get(&s.name);
+            let skip = ctx.checkin_state.should_skip(&s.name, now_s, &today);
+            sites_list.push(json!({
+                "name": s.name,
+                "base_url": s.base_url,
+                "type": if s.r#type.is_empty() { "newapi" } else { s.r#type.as_str() },
+                "enabled": s.checkin_enabled.unwrap_or(true),
+                "accounts": s.accounts.len(),
+                "gateway_skip": s.gateway_skip,
+                "skip": skip,
+                "ok": st.and_then(|v| v.get("ok")).and_then(Value::as_bool),
+                "msg": st.and_then(|v| v.get("msg")),
+                "cool_left_s": st
+                    .and_then(|v| v.get("cooldown_until"))
+                    .and_then(Value::as_u64)
+                    .map(|t| t.saturating_sub(now_s))
+                    .unwrap_or(0),
+            }));
+        }
+    }
+
     let mut recent: Vec<Value> = Vec::new();
     for (name, v) in &state.sites {
         let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(false);
@@ -658,20 +684,22 @@ fn checkin_status_body(ctx: &Ctx) -> Json<Value> {
         // `last_run` 是本地时间字符串；只有近期跑过的才进"最近记录"
         let ts = parse_local_secs(v.get("last_run").and_then(|s| s.as_str()).unwrap_or(""))
             .unwrap_or(0);
-        let _ = day;
         if ts > 0 && now_s.saturating_sub(ts) < 7 * 86_400 {
+            // 面板要按「今天」标记，得把 day 一起给出去，否则跨零点后
+            // 昨天成功的记录会被当成本轮结果。
             recent.push(json!({
                 "name": name,
                 "ok": ok,
                 "message": v.get("msg"),
                 "ts": ts,
+                "day": day,
+                "today": !day.is_empty() && day == today,
                 "today_in": v.get("today_in"),
             }));
         }
     }
     recent.sort_by(|a, b| b["ts"].as_u64().cmp(&a["ts"].as_u64()));
     recent.truncate(300);
-    let _ = today;
     Json(json!({
         "sites": sites,
         "state_sites": state.sites.len(),
@@ -682,6 +710,7 @@ fn checkin_status_body(ctx: &Ctx) -> Json<Value> {
         "running": ctx.checkin.running.load(std::sync::atomic::Ordering::Relaxed),
         "degraded": ctx.checkin_state.degraded.load(std::sync::atomic::Ordering::Relaxed),
         "recent": recent,
+        "list": sites_list,
     }))
 }
 

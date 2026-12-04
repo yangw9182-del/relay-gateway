@@ -233,14 +233,29 @@
 
         <div class="card">
           <div class="card-h">
-            <h3>签到记录</h3>
+            <h3>本轮记录</h3>
             <span class="hint" id="cHint">—</span>
             <div class="grow"></div>
             <label class="chk"><input type="checkbox" id="cOnlyFail" /><i></i>只看失败</label>
             <label class="chk"><input type="checkbox" id="cDry" /><i></i>演练</label>
             <button class="btn btn-sm btn-primary" id="cRun">立即签到</button>
           </div>
-          <div class="card-b flush"><div class="tablewrap" id="cBody"></div></div>
+          <div class="card-b flush"><div class="tablewrap tall" id="cBody"></div></div>
+        </div>
+
+        <div class="card">
+          <div class="card-h">
+            <h3>站点清单</h3>
+            <span class="hint" id="csHint">—</span>
+            <div class="grow"></div>
+            <div class="seg" id="csFilter">
+              <button class="is-on" data-f="">全部</button>
+              <button data-f="today">今日未跑</button>
+              <button data-f="skip">已跳过</button>
+              <button data-f="fail">失败</button>
+            </div>
+          </div>
+          <div class="card-b flush"><div class="tablewrap tall" id="csBody"></div></div>
         </div>
       </section>
 

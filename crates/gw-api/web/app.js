@@ -542,6 +542,43 @@ async function loadCheckin() {
   $('cBody').innerHTML = `<table class="tbl"><thead><tr>
     <th>站点</th><th>结果</th><th>消息</th><th class="num">入账</th><th>时间</th>
   </tr></thead><tbody>${body}</tbody></table>`;
+
+  // 站点清单：签到配置里的人话视图，用来核对「今天哪些站还没跑 / 为什么跳过」
+  const list = d.list || [];
+  const f = st.csFilter || '';
+  const shown = list.filter((x) => {
+    if (f === 'today') return !x.skip && !(x.ok && x.today !== false);
+    if (f === 'skip') return !!x.skip;
+    if (f === 'fail') return x.ok === false && !x.skip;
+    return true;
+  });
+  $('csHint').textContent =
+    `${fmtInt(list.length)} 个站${list.length > 400 ? '（列表最多显示 400）' : ''}，` +
+    `其中 ${fmtInt(list.filter((x) => x.skip).length)} 个今天会跳过`;
+  if (!shown.length) {
+    $('csBody').innerHTML = `<div class="empty"><b>没有匹配的站点</b><span>换个筛选条件试试</span></div>`;
+  } else {
+         const rows2 = shown.slice(0, 300).map((x) => {
+      const state = x.skip
+        ? '<span class="pill">跳过</span>'
+        : x.ok === true
+          ? '<span class="pill ok">今日已签</span>'
+          : x.ok === false
+            ? '<span class="pill bad">失败</span>'
+            : '<span class="pill warn">待跑</span>';
+      return `<tr>
+        <td class="clip"><span class="strong">${esc(x.name)}</span></td>
+        <td class="nowrap"><span class="mono small dim">${esc(x.type)}</span></td>
+        <td class="num">${x.accounts}</td>
+        <td class="nowrap">${state}</td>
+        <td class="clip dim">${esc(x.msg || '')}</td>
+        <td class="num dim">${x.cool_left_s > 0 ? Math.round(x.cool_left_s / 60) + ' 分' : '—'}</td>
+      </tr>`;
+    }).join('');
+    $('csBody').innerHTML = `<table class="tbl"><thead><tr>
+      <th>站点</th><th>类型</th><th class="num">账号</th><th>状态</th><th>上次消息</th><th class="num">冷却</th>
+    </tr></thead><tbody>${rows2}</tbody></table>`;
+  }
 }
 
 /* ---------- 设置 ---------- */
@@ -963,6 +1000,13 @@ function bind() {
   $('pVerify').addEventListener('click', () => doFetch(true));
 
   $('cOnlyFail').addEventListener('change', loadCheckin);
+  $('csFilter').querySelectorAll('button').forEach((b) => {
+    b.addEventListener('click', () => {
+      st.csFilter = b.dataset.f;
+      $('csFilter').querySelectorAll('button').forEach((x) => x.classList.toggle('is-on', x === b));
+      loadCheckin();
+    });
+  });
   $('cRun').addEventListener('click', () => doCheckin($('cDry').checked));
 
   $('lFilter').querySelectorAll('button').forEach((b) => {
