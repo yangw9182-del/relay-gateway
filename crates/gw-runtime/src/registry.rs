@@ -304,6 +304,11 @@ impl Snapshot {
     }
 
     /// 入口前缀 → 组。长前缀优先，避免 `/v1` 抢先匹配 `/v1beta`。
+    /// 组 id → 组下标（探测/后台任务按 id 回查用）。
+    pub fn index_of(&self, gid: &str) -> Option<usize> {
+        self.path_index.get(gid).copied()
+    }
+
     pub fn resolve_path(&self, path: &str) -> Option<&Arc<GroupView>> {
         if let Some(i) = self.path_index.get(path) {
             return self.groups.get(*i);

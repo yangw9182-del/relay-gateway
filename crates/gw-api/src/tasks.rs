@@ -44,9 +44,81 @@ fn checkin_auto_on() -> bool {
 pub fn spawn_all(ctx: Ctx) {
     spawn_reload(ctx.clone());
     spawn_proxy(ctx.clone());
+    spawn_caps(ctx.clone());
     if checkin_auto_on() {
         spawn_checkin(ctx);
     }
+}
+
+/// 能力快照补测：给"真的被请求过、但快照缺失/过期"的模型重跑一次逐模型探测。
+///
+/// 为什么必须有：`chat_caps.d` 是选号最重要的依据（实测哪家能出字）。快照不刷新，
+/// 12 小时后整体过期 → 选号退化成全池遍历 → 单个请求烧满墙钟，越慢客户端越重试。
+///
+/// 节流三条（与 Python 版 `caps_refresh_loop` 同思路）：
+/// - 每轮只补**一个**模型，避免同时压垮上游额度
+/// - 有客户端流量时让路（快照整体还没过期就不抢带宽）
+/// - 签到轮在跑时也跳过（签到本身就在打上游）
+fn spawn_caps(ctx: Ctx) {
+    tokio::spawn(async move {
+        // 启动后先等 45 秒：让配置热载、代理池导入先跑完
+        tokio::time::sleep(Duration::from_secs(45)).await;
+        let dir = ctx.caps.dir().to_path_buf();
+        let ttl = gw_runtime::caps::CAPS_TTL;
+        loop {
+            // 签到在跑就先歇着
+            if ctx.checkin.running.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                continue;
+            }
+            let snap = ctx.registry.snapshot();
+            let now = gw_core::model::now_secs();
+            // 挑一个过期/缺失的热模型
+            let mut pick: Option<(u64, String)> = None;
+            {
+                let hot = ctx.state.hot_models.lock();
+                for (m, ts) in hot.iter() {
+                    if !gw_runtime::probe::needs_probe(&dir, m, ttl) {
+                        continue;
+                    }
+                    // 越近被用过的越优先；同刻按名字定序，避免抖动
+                    let score = *ts;
+                    let better = match &pick {
+                        None => true,
+                        Some((s, pm)) => (score, m) > (*s, pm),
+                    };
+                    if better {
+                        pick = Some((score, m.clone()));
+                    }
+                }
+            }
+            if let Some((_, model)) = pick {
+                // 有客户端流量且已有快照可用时让路（别抢主力额度）
+                let last = ctx.state.last_client_ts.load(Ordering::Relaxed);
+                let fresh_any = gw_runtime::probe::count_snapshots(&dir) > 0;
+                let recent = now.saturating_sub(last) < 180;
+                if recent && fresh_any && last != 0 {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    continue;
+                }
+                tracing::info!(model = %model, "开始补测模型真实可用性");
+                let opts = gw_runtime::probe::ProbeOpts {
+                    concurrency: 24,
+                    ..Default::default()
+                };
+                let rep = gw_runtime::probe::probe_model(&snap, &ctx.http, &model, &opts, &dir).await;
+                tracing::info!(
+                    model = %rep.model,
+                    probed = rep.probed,
+                    ok = rep.ok,
+                    ms = rep.ms,
+                    path = %rep.path,
+                    "补测完成"
+                );
+            }
+            tokio::time::sleep(Duration::from_secs(5 * 60)).await;
+        }
+    });
 }
 
 /// 配置热重载：Python 侧改配置（或面板写回）后 5 秒内生效，不用重启。

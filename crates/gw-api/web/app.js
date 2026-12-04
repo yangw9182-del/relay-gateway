@@ -571,6 +571,57 @@ async function loadSettings() {
     ${kv('监听', `<span class="mono">${esc(set.listen || '—')}</span>`)}
     ${kv('入口密钥', set.entry_key_set ? '<span class="pill ok">已设置</span>' : '<span class="pill warn">未设置</span>')}
   </div>`;
+
+  loadCaps();
+}
+
+/* ---------- 能力快照 ---------- */
+async function loadCaps() {
+  let d;
+  try { d = await api('/api/caps'); } catch (e) { return; }
+  const ttlH = Math.round((d.ttl_secs || 0) / 3600);
+  const need = (d.hot || []).filter((x) => x.needs_probe).length;
+  $('sCaps').innerHTML = `
+    ${kv('快照目录', `<span class="mono small">${esc(d.dir || '—')}</span>`)}
+    ${kv('已测模型', `<span>${fmtInt(d.snapshots || 0)}</span>`)}
+    ${kv('有效期', `<span>${ttlH} 小时</span>`)}
+    ${kv('热模型待补测', need ? `<span class="pill warn">${need} 个</span>` : '<span class="pill ok">都已覆盖</span>')}`;
+  $('kHot').innerHTML = (d.hot || [])
+    .slice(0, 30)
+    .map((x) => `<option value="${esc(x.model)}"></option>`)
+    .join('');
+  const top = (d.hot || [])[0];
+  $('kHint').textContent = d.exists
+    ? `目录里已有 ${fmtInt(d.snapshots || 0)} 份快照；补测会真实请求上游，只对冷门模型按需执行。`
+    : '目录里还没有快照，冷门模型只能靠站方清单猜，容易撞到假支持。';
+  if (!$('kModel').value && top) $('kModel').value = top.needs_probe ? top.model : '';
+}
+
+async function doCaps() {
+  const model = ($('kModel').value || '').trim();
+  if (!model) { toast('先填模型名', 'warn'); return; }
+  if (!st.key) { askKey(); if (!st.key) return; }
+  const b = $('kRun');
+  b.disabled = true;
+  const old = b.textContent;
+  b.textContent = '探测中…';
+  $('kHint').textContent = `正在对 ${model} 跑探测，站点多时可能要一两分钟…`;
+  const t0 = Date.now();
+  try {
+    const r = await post('/api/caps/probe', { model, concurrency: 24 });
+    const sec = ((Date.now() - t0) / 1000).toFixed(1);
+    $('kHint').textContent =
+      `测得 ${fmtInt(r.probed || 0)} 家，真实可用 ${fmtInt(r.available || 0)} 家，` +
+      `${sec}s，快照 ${r.path ? '已更新' : '未落盘'}。`;
+    toast(r.available > 0 ? `${model}：${r.available} 家可用` : `${model}：全池不可用`, r.available > 0 ? '' : 'bad');
+    loadCaps();
+  } catch (e) {
+    $('kHint').textContent = '探测失败：' + (e.message || e);
+    toast('探测失败', 'bad');
+  } finally {
+    b.disabled = false;
+    b.textContent = old;
+  }
 }
 
 /* ---------- 检查器 ---------- */
@@ -890,6 +941,7 @@ function bind() {
     $('sKeyShow').textContent = i.type === 'password' ? '显示' : '隐藏';
   });
   $('tRun').addEventListener('click', doTest);
+  $('kRun').addEventListener('click', doCaps);
   $('tModel').addEventListener('keydown', (e) => { if (e.key === 'Enter') doTest(); });
 
   $('inspClose').addEventListener('click', () => showInspector(false));

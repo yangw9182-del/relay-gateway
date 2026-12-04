@@ -316,6 +316,22 @@
             </div>
 
             <div class="card">
+              <div class="card-h"><h3>能力快照</h3><span class="hint">实测哪家真能出字</span></div>
+              <div class="card-b">
+                <div class="kvlist" id="sCaps"></div>
+                <div class="formrow">
+                  <div class="fl"><b>补测模型</b><span>真实打一轮上游，几百到上千次</span></div>
+                  <div class="fr" style="max-width:240px;width:100%">
+                    <input class="input mono" id="kModel" list="kHot" placeholder="gpt-5.6-terra" />
+                    <datalist id="kHot"></datalist>
+                    <button class="btn btn-sm" id="kRun" title="对这个模型跑一轮探测">补测</button>
+                  </div>
+                </div>
+                <div id="kHint" class="hint small dim mt8">—</div>
+              </div>
+            </div>
+
+            <div class="card">
               <div class="card-h"><h3>内核</h3></div>
               <div class="card-b" id="sKernel"></div>
             </div>

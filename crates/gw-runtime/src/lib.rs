@@ -6,6 +6,7 @@
 pub mod caps;
 pub mod checkin;
 pub mod picker;
+pub mod probe;
 pub mod proxy;
 pub mod registry;
 pub mod state;

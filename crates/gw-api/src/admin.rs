@@ -705,6 +705,97 @@ pub async fn proxy_state(State(ctx): State<Ctx>) -> Response {
     .into_response()
 }
 
+/// `GET /api/caps` — 能力快照总览：目录、已有快照数、热模型有没有证据。
+pub async fn caps_state(State(ctx): State<Ctx>) -> Response {
+    let dir = ctx.caps.dir().to_path_buf();
+    let ttl = gw_runtime::caps::CAPS_TTL;
+    let now = gw_core::model::now_secs();
+    let mut hot: Vec<(String, bool, u64)> = Vec::new();
+    {
+        let m = ctx.state.hot_models.lock();
+        for (model, ts) in m.iter() {
+            let missing = gw_runtime::probe::needs_probe(&dir, model, ttl);
+            hot.push((model.clone(), missing, *ts));
+        }
+    }
+    // 最近用过的排前面，最多给 40 条
+    hot.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    hot.truncate(40);
+    let rows: Vec<Value> = hot
+        .into_iter()
+        .map(|(model, need, ts)| {
+            json!({
+                "model": model,
+                "needs_probe": need,
+                "last_used_s": now.saturating_sub(ts / 1000),
+            })
+        })
+        .collect();
+    Json(json!({
+        "dir": dir.to_string_lossy(),
+        "exists": ctx.caps.exists(),
+        "snapshots": gw_runtime::probe::count_snapshots(&dir),
+        "ttl_secs": ttl,
+        "hot": rows,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct CapsProbeBody {
+    pub model: String,
+    #[serde(default)]
+    pub limit: usize,
+    #[serde(default)]
+    pub all: bool,
+    #[serde(default = "default_probe_conc")]
+    pub concurrency: usize,
+}
+
+fn default_probe_conc() -> usize {
+    24
+}
+
+/// `POST /api/caps/probe` — 对一个模型跑一轮真实探测并写快照。
+///
+/// 只在需要时手动触发：一轮探测会真实打几百到上千个站，烧上游额度。
+pub async fn caps_probe(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(b): Json<CapsProbeBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let model = b.model.trim();
+    if model.is_empty() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "model 不能为空",
+        );
+    }
+    let snap = ctx.registry.snapshot();
+    let opts = gw_runtime::probe::ProbeOpts {
+        limit: b.limit,
+        concurrency: b.concurrency.clamp(1, 64),
+        all: b.all,
+        ..Default::default()
+    };
+    let dir = ctx.caps.dir().to_path_buf();
+    let rep = gw_runtime::probe::probe_model(&snap, &ctx.http, model, &opts, &dir).await;
+    Json(json!({
+        "ok": rep.ok > 0,
+        "model": rep.model,
+        "model_key": rep.model_key,
+        "probed": rep.probed,
+        "available": rep.ok,
+        "ms": rep.ms,
+        "path": rep.path,
+    }))
+    .into_response()
+}
+
 // ---------------- 写（需鉴权） ----------------
 
 #[derive(Deserialize)]

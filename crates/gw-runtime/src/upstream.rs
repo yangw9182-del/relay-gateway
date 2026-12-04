@@ -456,7 +456,16 @@ fn empty_content_reason(v: &serde_json::Value) -> Option<String> {
         .and_then(|m| m.get("reasoning_content"))
         .and_then(|c| c.as_str())
         .unwrap_or("");
-    if !content.trim().is_empty() || !reasoning.trim().is_empty() {
+    // 商汤等站把思考写进 `reasoning`（不是 `reasoning_content`），
+    // 漏了它会把"正在思考、还没吐正文"的 200 回包误判为空壳。
+    let thinking = msg
+        .and_then(|m| m.get("reasoning"))
+        .and_then(|c| c.as_str())
+        .unwrap_or("");
+    if !content.trim().is_empty()
+        || !reasoning.trim().is_empty()
+        || !thinking.trim().is_empty()
+    {
         return None;
     }
     // 思考型模型短 max_tokens 时会把正文全吃进 reasoning，这种情况 reasoning 非空，已放过

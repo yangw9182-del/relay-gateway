@@ -9,7 +9,7 @@
 | | Python 版 | Rust 版 |
 |---|---|---|
 | 启动时间 | 8–15 秒（要 import 一堆东西 + 读 15MB 配置 + 8.6MB 清单） | < 1 秒 |
-| 空载内存 | 400–700MB | 30–60MB（release） |
+| 内存（实测） | 305MB（pid 1520，`smart_gateway.py`） | **184MB**（release，同功能；只留 200 组时 41MB） |
 | 单次请求延迟 | 别名改写 + 路由要过 GIL | 全异步，无 GIL，同链路快 0.5–1.5s |
 | 部署 | 需要装 Python 3.13 + requests/urllib3 依赖 | 一个 exe，双击即开，无依赖 |
 | 界面 | 单文件 HTML，靠轮询 | 内嵌面板 + 桌面窗口（WebView2），5s 增量刷新 |
@@ -32,7 +32,8 @@ rust_gateway/
     │   ├── registry.rs         #    配置快照 / 热加载 / 模型索引 / 别名 / 路径路由
     │   ├── picker.rs           #    选号漏斗（主力优先 → 能力 → 声明 → 兜底）
     │   ├── state.rs            #    账号健康度、冷却、熔断、粘滞
-    │   ├── caps.rs             #    站方能力快照（chat_caps.d/*.json）
+    │   ├── caps.rs             #    站方能力快照读取（chat_caps.d/*.json）
+    │   ├── probe.rs            #    能力补测：真打一轮上游，产出快照
     │   ├── upstream.rs         #    上游 HTTP 客户端、首字节确认、流式转接
     │   ├── proxy.rs            #    代理池：拉取 / 测速 / 地域打标 / 一账号一出口
     │   └── checkin.rs          #    签到引擎 + 状态存储（口径与 Python 版一致）
@@ -96,7 +97,9 @@ Get-Process gw-cli,relay-gateway -ErrorAction SilentlyContinue | Stop-Process -F
 **共用（只读）**
 - `gateway_config.json` —— 分组、账号、别名、通配规则
 - `models_inventory.json` —— 站方 /models 探测结果（8.6MB，3696 组、19.7 万条）
-- `chat_caps.d/*.json` —— 站方能力快照（404 个模型）
+- `chat_caps.d/*.json` —— 站方能力快照（404 个模型）。Rust 版自己也能**产出**：
+  网关会挑用得最多、又缺证据的模型，每 5 分钟按需补测一轮（手动入口：
+  设置页「能力快照」卡片，或 `POST /api/caps/probe {"model":"..."}`）。
 - `proxy.db` —— 首次启动时**只读**导入"曾经真出过字"的出口（3.7 千条），之后各管各的
 - `checkin_state.json` —— 签到状态，写入口径与 Python 版逐字段对齐
 
