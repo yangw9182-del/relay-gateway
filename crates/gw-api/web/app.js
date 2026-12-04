@@ -109,6 +109,67 @@ async function post(path, body) {
 }
 
 /* ---------- 提示 ---------- */
+// 表格点击表头排序（HIG：桌面端多列表格应能按列排序，再点反向）。
+// 数字列按数值排，其余按本地化字符串；空的排最后，不论升降序。
+const SORTABLE_SKIP = new Set(['', '操作']);
+function cellKey(td) {
+  const raw = (td.dataset.v !== undefined ? td.dataset.v : td.textContent) || '';
+  const t = raw.replace(/[\s,]/g, '').replace(/[^0-9.\-+eE]/g, '');
+  if (t && /^-?\d+(\.\d+)?([eE][-+]?\d+)?$/.test(t)) return { n: parseFloat(t), s: '' };
+  return { n: null, s: raw.trim().toLowerCase() };
+}
+function sortTable(tbl, th) {
+  const head = th.parentElement;
+  const idx = Array.from(head.children).indexOf(th);
+  const label = (th.textContent || '').trim();
+  if (SORTABLE_SKIP.has(label)) return;
+  const dir = th.getAttribute('aria-sort') === 'ascending' ? -1 : 1;
+  Array.from(head.children).forEach((h) => h.removeAttribute('aria-sort'));
+  th.setAttribute('aria-sort', dir === 1 ? 'ascending' : 'descending');
+  const tb = tbl.tBodies[0];
+  if (!tb) return;
+  const rows = Array.from(tb.rows);
+  rows.sort((a, b) => {
+    const ka = cellKey(a.cells[idx] || a.cells[a.cells.length - 1]);
+    const kb = cellKey(b.cells[idx] || b.cells[b.cells.length - 1]);
+    const ea = ka.n === null && !ka.s;
+    const eb = kb.n === null && !kb.s;
+    if (ea !== eb) return ea ? 1 : -1;
+    if (ka.n !== null && kb.n !== null) return (ka.n - kb.n) * dir;
+    return ka.s.localeCompare(kb.s, 'zh-Hans-CN') * dir;
+  });
+  rows.forEach((r) => tb.appendChild(r));
+}
+
+// 表头可聚焦：表格重绘后用 MutationObserver 补 tabindex，保证键盘能排序。
+new MutationObserver((list) => {
+  for (const m of list) {
+    for (const n of m.addedNodes) {
+      if (n.nodeType !== 1) continue;
+      const ths = n.matches && n.matches('.tbl thead th') ? [n] : (n.querySelectorAll ? n.querySelectorAll('.tbl thead th') : []);
+      ths.forEach((th) => {
+        if (!th.hasAttribute('tabindex')) th.setAttribute('tabindex', '0');
+      });
+    }
+  }
+}).observe(document.body, { childList: true, subtree: true });
+
+// 不逐个表头绑定：表格是整块重绘的，用事件委托一次管住所有表。
+document.addEventListener('click', (ev) => {
+  const th = ev.target.closest && ev.target.closest('.tbl thead th');
+  if (!th) return;
+  const tbl = th.closest('table');
+  if (tbl) sortTable(tbl, th);
+});
+document.addEventListener('keydown', (ev) => {
+  if (ev.key !== 'Enter' && ev.key !== ' ') return;
+  const th = ev.target.closest && ev.target.closest('.tbl thead th');
+  if (!th) return;
+  ev.preventDefault();
+  const tbl = th.closest('table');
+  if (tbl) sortTable(tbl, th);
+});
+
 function toast(msg, kind) {
   const n = el('div', 'toast' + (kind ? ' is-' + kind : ''));
   n.innerHTML = `<i class="dot ${kind === 'bad' ? 'bad' : kind === 'warn' ? 'warn' : 'ok'}"></i><span>${esc(msg)}</span>`;
