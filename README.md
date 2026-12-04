@@ -52,6 +52,22 @@ rust_gateway/
 
 ## 构建
 
+**推荐走 GitHub 云编译**，不用本地 `cargo build --release`（本地一次 4–5 分钟且吃满 CPU）：
+
+```bash
+git push                       # 推 main 即触发 .github/workflows/build.yml
+```
+
+流水线：`cargo test` 当门禁 → `cargo build --release` → 打包 `relay-gateway-<ver>-windows-x64.zip`
+（含 `relay-gateway.exe`、`gw-cli.exe`、两个启动脚本、README）→ 上传 artifact。
+打 tag 会自动挂到 Release 页：
+
+```bash
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+本地构建（离线/急着看效果时）：
+
 ```bash
 cd rust_gateway
 cargo build --release          # 得到 target/release/relay-gateway.exe 与 gw-cli.exe
