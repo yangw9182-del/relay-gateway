@@ -4,7 +4,7 @@ members = [
     "crates/gw-desktop","crates/gw-core", "crates/gw-runtime", "crates/gw-api", "crates/gw-cli"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 authors = ["relay gateway"]
 license = "MIT"
