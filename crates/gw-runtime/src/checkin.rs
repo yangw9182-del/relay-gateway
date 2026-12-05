@@ -803,22 +803,29 @@ impl Checkiner {
                 })
                 .collect();
         }
-        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency.clamp(1, 32)));
-        let mut tasks = Vec::with_capacity(sites.len());
-        for site in sites {
-            let sem = sem.clone();
-            let http = self.http.clone();
-            let site = site.clone();
-            tasks.push(tokio::spawn(async move {
-                let _permit = sem.acquire().await.ok();
-                let r = do_checkin(&http, &site).await;
-                (site.name.clone(), r)
-            }));
-        }
-        let mut out = Vec::with_capacity(tasks.len());
-        for t in tasks {
-            if let Ok(v) = t.await {
-                out.push(v);
+        // 分批跑，而不是"一次 spawn 全部再等"。
+        //
+        // 早先的实现给 2800 个站每个都 spawn 一个 task，被信号量挡住的那些
+        // 仍然各持一份站点副本和一块 task 栈；加上同时在飞的 16 路 HTTPS
+        // 连接池，桌面版实测签到轮一开就把内核从 114MB 抬到 197MB 并挂满
+        // 整整一轮（约 5 分钟）。改成每批 `concurrency` 个：只有真正在跑的
+        // 站存在，批与批之间内存平滑复用。
+        let width = concurrency.clamp(1, 32);
+        let mut out: Vec<(String, CheckinResult)> = Vec::with_capacity(sites.len());
+        for chunk in sites.chunks(width.max(1)) {
+            let mut batch = Vec::with_capacity(chunk.len());
+            for site in chunk {
+                let http = self.http.clone();
+                let site = site.clone();
+                batch.push(tokio::spawn(async move {
+                    let r = do_checkin(&http, &site).await;
+                    (site.name.clone(), r)
+                }));
+            }
+            for t in batch {
+                if let Ok(v) = t.await {
+                    out.push(v);
+                }
             }
         }
         out
