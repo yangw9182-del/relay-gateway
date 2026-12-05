@@ -831,9 +831,13 @@ pub async fn do_checkin(
         return result;
     }
 
+    let mut login_uid: Option<String> = None;
     let token = match kind {
         "newapi-jwt" => match login_jwt(http, site, base).await {
-            Ok(t) => t,
+            Ok((t, uid)) => {
+                login_uid = uid;
+                t
+            }
             Err(e) => {
                 result.message = e;
                 result.ms = t0.elapsed().as_millis() as u64;
@@ -864,11 +868,23 @@ pub async fn do_checkin(
     if !token.is_empty() {
         req = req.header("authorization", format!("Bearer {token}"));
     }
-    if let Some(Value::Object(h)) = site.accounts.first().and_then(|a| a.header.as_deref()) {
-        for (k, v) in h {
-            if let Some(s) = v.as_str() {
-                req = req.header(k, s);
-            }
+    // 鉴权头：New API 系站点的 `header` 字段存的是**头名**（如 `"New-Api-User"`），
+    // 值在 `user_id` 里，不是 `{头名: 值}` 这种映射。
+    //
+    // 实测配置：26840 个账号的 `header` 是纯字符串，只有 54 个是 dict。
+    // 早先只认 dict 形式，等于给 2.7 万个站一个头都不带 —— 站方直接 401
+    // `New-Api-User header not provided`，整站记成「登录失败」白跑一天
+    // （Python 侧 r645 踩过同一个坑）。这里按 Python 的 `_hdr_name` 归一化。
+    if let Some(a) = site.accounts.first() {
+        // 同一个头只设一次，否则 reqwest 会发两个同名头，站方按第一个取。
+        // 优先级：登录刚拿到的 uid > 映射里写死的值 > 配置里的 user_id
+        let name = header_name(a.header.as_deref());
+        let value = login_uid
+            .clone()
+            .or_else(|| header_literal(a.header.as_deref()))
+            .or_else(|| account_uid(a.user_id.as_deref()));
+        if let Some(v) = value {
+            req = req.header(name, v);
         }
     }
 
@@ -915,7 +931,7 @@ async fn login_jwt(
     http: &crate::upstream::HttpPool,
     site: &CheckinSite,
     base: &str,
-) -> Result<String, String> {
+) -> Result<(String, Option<String>), String> {
     let acct = site.accounts.first().ok_or("该站未配置账号")?;
     if acct.username.trim().is_empty() || acct.password.is_empty() {
         return Err("该站账号或密码为空".into());
@@ -946,7 +962,70 @@ async fn login_jwt(
             v.to_string().chars().take(160).collect::<String>()
         ));
     }
-    Ok(tok.to_string())
+    // 登录响应里的 `id` 才是站方认定的 uid：配置里的 `user_id` 往往是空的，
+    // 而 New API 的 cookie/令牌会话不带 `New-Api-User` 恒 401。
+    let uid = v
+        .get("data")
+        .and_then(|d| d.get("id"))
+        .map(|n| match n {
+            Value::Number(x) => x.to_string(),
+            Value::String(x) => x.trim().to_string(),
+            other => other.to_string(),
+        })
+        .filter(|s| !s.is_empty());
+    Ok((tok.to_string(), uid))
+}
+
+/// 鉴权头的名字。
+///
+/// 配置里 `header` 有三种写法：`"New-Api-User"`（大多数）、`{"New-Api-User": ""}`
+/// （历史上误存成映射的 54 个站）、空串。统一收成头名，认不出来就退回缺省值。
+fn header_name(v: Option<&Value>) -> &str {
+    const DEFAULT: &str = "New-Api-User";
+    match v {
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                DEFAULT
+            } else {
+                t
+            }
+        }
+        Some(Value::Object(m)) => m
+            .keys()
+            .map(|k| k.trim())
+            .find(|k| !k.is_empty())
+            .unwrap_or(DEFAULT),
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .find(|k| !k.is_empty())
+            .unwrap_or(DEFAULT),
+        _ => DEFAULT,
+    }
+}
+
+/// `header` 里写死的头值（只有 3 个站这么写，其余都是纯头名）。
+fn header_literal(v: Option<&Value>) -> Option<String> {
+    match v? {
+        Value::Object(m) => m
+            .values()
+            .find_map(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        _ => None,
+    }
+}
+
+/// 账号的站点内 uid（`New-Api-User` 的值）。配置里字符串和整数都有。
+fn account_uid(v: Option<&Value>) -> Option<String> {
+    match v? {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
 }
 
 /// 文件修改时刻（秒）。拿不到就当 0，让缓存每次都失效。
@@ -1141,6 +1220,38 @@ mod tests {
         let back: CheckinState = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
         assert_eq!(back.total(), 300);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 鉴权头按python口径归一() {
+        // 最常见：header 存头名、user_id 存值
+        let h = Value::String("New-Api-User".into());
+        assert_eq!(header_name(Some(&h)), "New-Api-User");
+        let uid = Value::String(" 293 ".into());
+        assert_eq!(account_uid(Some(&uid)).as_deref(), Some("293"));
+        // 整数 uid（配置里有 1783 个）
+        let uid = Value::Number(293.into());
+        assert_eq!(account_uid(Some(&uid)).as_deref(), Some("293"));
+        // 历史误存成映射的 54 个站：头名取自键
+        let h: Value = serde_json::json!({"New-Api-User": ""});
+        assert_eq!(header_name(Some(&h)), "New-Api-User");
+        // 空串 / 缺失 / 空对象 → 缺省头名
+        let h = Value::String("".into());
+        assert_eq!(header_name(Some(&h)), "New-Api-User");
+        assert_eq!(header_name(None), "New-Api-User");
+        let h: Value = serde_json::json!({});
+        assert_eq!(header_name(Some(&h)), "New-Api-User");
+        // 没有 uid 就不要带这个头（带了空值同样 401）
+        assert_eq!(account_uid(None), None);
+        let uid = Value::String("   ".into());
+        assert_eq!(account_uid(Some(&uid)), None);
+        // 映射里写死了值的 3 个站：取那个值，而不是空串
+        let h: Value = serde_json::json!({"New-Api-User": "633"});
+        assert_eq!(header_literal(Some(&h)).as_deref(), Some("633"));
+        let h: Value = serde_json::json!({"New-Api-User": ""});
+        assert_eq!(header_literal(Some(&h)), None);
+        let h = Value::String("New-Api-User".into());
+        assert_eq!(header_literal(Some(&h)), None);
     }
 
     #[test]
