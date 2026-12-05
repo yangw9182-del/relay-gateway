@@ -492,7 +492,7 @@ dependencies = [
 
 [[package]]
 name = "gw-api"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -515,7 +515,7 @@ dependencies = [
 
 [[package]]
 name = "gw-cli"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -531,7 +531,7 @@ dependencies = [
 
 [[package]]
 name = "gw-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "regex",
  "serde",
@@ -541,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "gw-desktop"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -555,8 +555,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "gw-protocol"
+version = "0.2.2"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "serde_json",
+]
+
+[[package]]
 name = "gw-runtime"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "bytes",

@@ -1,7 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/gw-desktop","crates/gw-core", "crates/gw-runtime", "crates/gw-api", "crates/gw-cli"]
+    "crates/gw-desktop","crates/gw-core", "crates/gw-runtime", "crates/gw-api", "crates/gw-cli",
+    "crates/gw-protocol"]
 
 [workspace.package]
 version = "0.2.2"

@@ -1,0 +1,15 @@
+[package]
+name = "gw-protocol"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "协议层：Anthropic Messages / Gemini / legacy completions 与 OpenAI Chat 之间的纯逻辑转换"
+
+[dependencies]
+serde_json.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
