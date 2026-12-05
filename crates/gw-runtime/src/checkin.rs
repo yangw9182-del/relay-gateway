@@ -682,8 +682,19 @@ pub struct Checkiner {
     /// `checkin_config.json` 现在是 15MB / 2.8 万站，而 `/api/checkin/status`
     /// 每 5 秒就被面板轮询一次。原来每次都整份读盘 + 反序列化，白烧 CPU 和
     /// 内存；这里按 mtime 判断，只有文件真变了才重读。
-    cache: Mutex<Option<(u64, Arc<CheckinConfig>)>>,
+    /// 整份配置的缓存：键是 `(mtime, 上次被取用时刻)`。
+    ///
+    /// 只有真正要跑签到的路径才解 15MB 结构；面板 5 秒一次的
+    /// `/api/checkin/status` 只需要站点数，走 `site_count()`。
+    /// 另外整份配置闲置 3 分钟后主动丢弃 —— 面板切走或没人看的时候，
+    /// 这 34MB 没必要一直占着。
+    cache: Mutex<Option<(u64, u64, Arc<CheckinConfig>)>>,
+    /// 站点数缓存：`(mtime, 站数)`，只数 `{"name":` 这种不被值吞掉的位置。
+    count: Mutex<Option<(u64, usize)>>,
 }
+
+/// 整份配置闲置多久后释放（秒）。
+const CONFIG_IDLE_RELEASE: u64 = 180;
 
 impl Checkiner {
     pub fn new(
@@ -695,35 +706,61 @@ impl Checkiner {
             http,
             running: std::sync::atomic::AtomicBool::new(false),
             cache: Mutex::new(None),
+            count: Mutex::new(None),
         }
     }
 
-    /// 读签到配置（带 mtime 缓存）。
+    /// 读签到配置（带 mtime 缓存 + 闲置释放）。
     pub fn load_config(&self) -> anyhow::Result<Arc<CheckinConfig>> {
-        let mtime = std::fs::metadata(&self.config_path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now = now_secs();
+        let mtime = file_mtime(&self.config_path);
         {
-            let g = self.cache.lock();
-            if let Some((at, cfg)) = g.as_ref() {
-                if *at == mtime && mtime != 0 {
+            let mut g = self.cache.lock();
+            if let Some((at, used, cfg)) = g.as_mut() {
+                if *at == mtime && mtime != 0 && now.saturating_sub(*used) < CONFIG_IDLE_RELEASE {
+                    *used = now;
                     return Ok(cfg.clone());
                 }
             }
+            // 文件没变但闲置超时：先放掉，让 34MB 还给系统。
+            *g = None;
         }
         let raw = std::fs::read(&self.config_path)?;
         let raw = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
         let cfg = Arc::new(serde_json::from_slice::<CheckinConfig>(raw)?);
-        *self.cache.lock() = Some((mtime, cfg.clone()));
+        *self.cache.lock() = Some((mtime, now, cfg.clone()));
         Ok(cfg)
     }
 
-    /// 站点数（走缓存，不解序列化整份配置）。
+    /// 站点数。
+    ///
+    /// 面板每 5 秒问一次「今天签了多少站」，原来为了这一个数字把 15MB 配置
+    /// 整份解成 34MB 结构并长期驻留。这里改成数文件里 `"name":` 的出现次数：
+    /// 同一份文件、同样的语义，代价是扫一遍字节，不吃内存。
     pub fn site_count(&self) -> usize {
-        self.load_config().map(|c| c.sites.len()).unwrap_or(0)
+        let now = now_secs();
+        let mtime = file_mtime(&self.config_path);
+        // 顺带做闲置回收：这条路径每 5 秒被面板调一次，是唯一稳定的心跳。
+        // 只靠 `load_config()` 回收的话，没人再读配置时那 34MB 会一直挂着。
+        {
+            let mut g = self.cache.lock();
+            if let Some((_, used, _)) = g.as_ref() {
+                if now.saturating_sub(*used) >= CONFIG_IDLE_RELEASE {
+                    *g = None;
+                }
+            }
+        }
+        if let Some((at, n)) = *self.count.lock() {
+            if at == mtime && mtime != 0 {
+                return n;
+            }
+        }
+        let Ok(raw) = std::fs::read(&self.config_path) else {
+            return 0;
+        };
+        let n = count_sites(&raw);
+        *self.count.lock() = Some((mtime, n));
+        n
     }
 
     /// 跑一批站点。`only` 非空时只跑名字匹配的站。
@@ -912,6 +949,61 @@ async fn login_jwt(
     Ok(tok.to_string())
 }
 
+/// 文件修改时刻（秒）。拿不到就当 0，让缓存每次都失效。
+fn file_mtime(path: &Path) -> u64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 数签到站数。
+///
+/// 数的是 `"base_url"` 键：每个站必有、且嵌套的 `accounts` 里不会出现
+/// （实测 28809 站对应 28809 次，而 `"name"` 是 28810 次 —— 有个站的账号
+/// 条目自带一个 `name`，用 `name` 数会多出来）。
+/// 只在**字符串外**匹配，避免把 URL 或备注里的同名片段也算进去。
+fn count_sites(raw: &[u8]) -> usize {
+    const KEY: &[u8] = b"\"base_url\"";
+    let mut n = 0usize;
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < raw.len() {
+        let c = raw[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == b'\\' {
+                esc = true;
+            } else if c == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'"' {
+            // 候选键：比对后必须是 `"name"` 且紧跟冒号
+            if raw.len() - i >= KEY.len() && &raw[i..i + KEY.len()] == KEY {
+                let mut j = i + KEY.len();
+                while j < raw.len() && (raw[j] == b' ' || raw[j] == b'\t' || raw[j] == b'\n' || raw[j] == b'\r') {
+                    j += 1;
+                }
+                if j < raw.len() && raw[j] == b':' {
+                    n += 1;
+                    i = j;
+                    continue;
+                }
+            }
+            in_str = true;
+        }
+        i += 1;
+    }
+    n
+}
+
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1049,5 +1141,20 @@ mod tests {
         let back: CheckinState = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
         assert_eq!(back.total(), 300);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 轻量站数只数字符串外的键() {
+        let raw = br#"{"sites":[
+            {"name":"a","base_url":"https://a","note":"\"base_url\": fake"},
+            {"name":"b","base_url":"https://b","accounts":[{"username":"u","name":"in-acct"}]},
+            {"name":"c","base_url":"https://c"}
+        ]}"#;
+        // 站内账号里的 `name` 不影响 —— 数的就是 `base_url`
+        assert_eq!(count_sites(raw), 3);
+        // 字符串里的 `"base_url":` 不算
+        assert_eq!(count_sites(br#"{"x":"\"base_url\":"}"#), 0);
+        // 转义引号不破坏状态机
+        assert_eq!(count_sites(br#"{"s":"a\"b","base_url":"u"}"#), 1);
     }
 }

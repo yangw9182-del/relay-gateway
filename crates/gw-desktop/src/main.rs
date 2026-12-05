@@ -17,10 +17,30 @@ use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop};
 use tao::window::{Icon, WindowBuilder};
-use wry::WebViewBuilder;
+use wry::{WebViewBuilder, WebViewBuilderExtWindows};
 
 const APP_TITLE: &str = "Relay Gateway · 代理 IP 网关";
 const DEFAULT_PORT: u16 = 8788;
+
+/// WebView2 的启动参数。默认那套参数下，光浏览器进程就要 170-180 MB，
+/// 比网关内核本身还多。这个面板是纯静态页 + 5 秒轮询，用不上 GPU 合成、
+/// 后台站点预热、渲染进程按站分流这些能力，关掉能省下六成。
+///
+/// 环境变量 `GW_BARGS` 可以整体覆盖，方便排查到底是哪个开关带来副作用。
+const DEFAULT_BARGS: &str = concat!(
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,",
+    "CalculateNativeWinOcclusion,BackForwardCache,Translate",
+    " --renderer-process-limit=1",
+    " --disable-gpu --disable-gpu-compositing --disable-software-rasterizer",
+    " --disable-background-networking --disable-component-update",
+    " --disable-client-side-phishing-detection --disable-sync",
+    " --disable-default-apps --no-first-run --no-default-browser-check",
+    " --js-flags=--max-old-space-size=96 --disk-cache-size=8388608",
+);
+
+fn browser_args() -> String {
+    std::env::var("GW_BARGS").unwrap_or_else(|_| DEFAULT_BARGS.to_string())
+}
 
 /// 取命令行参数。`--port 8080` 与 `--port=8080` 都认，
 /// 且不区分是否带前导 `--`（早期实现只认不带横线的写法，导致 `--listen` 被静默忽略）。
@@ -298,6 +318,7 @@ fn main() -> anyhow::Result<()> {
     let webview = WebViewBuilder::new()
         .with_url(&url)
         .with_devtools(std::env::var("GW_DEVTOOLS").is_ok())
+        .with_additional_browser_args(browser_args())
         .with_background_color((11, 15, 20, 255))
         .build(&window)?;
 

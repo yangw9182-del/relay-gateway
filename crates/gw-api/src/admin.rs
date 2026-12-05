@@ -646,8 +646,9 @@ pub async fn checkin_status(State(ctx): State<Ctx>) -> Response {
 }
 
 fn checkin_status_body(ctx: &Ctx) -> Json<Value> {
-    let cfg = ctx.checkin.load_config().ok();
-    let sites = cfg.as_ref().map(|c| c.sites.len()).unwrap_or(0);
+    // 只取站点数：这条接口每 5 秒被面板轮询一次，绝不能顺手把 15MB
+    // 的签到配置整份解析成 34MB 结构并常驻下来。
+    let sites = ctx.checkin.site_count();
     let state = ctx.checkin_state.all();
     let today = gw_runtime::checkin::today_str();
     let now_s = now_millis() / 1000;
