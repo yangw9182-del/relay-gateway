@@ -737,6 +737,20 @@ impl Checkiner {
     /// 面板每 5 秒问一次「今天签了多少站」，原来为了这一个数字把 15MB 配置
     /// 整份解成 34MB 结构并长期驻留。这里改成数文件里 `"name":` 的出现次数：
     /// 同一份文件、同样的语义，代价是扫一遍字节，不吃内存。
+    /// 闲置回收的心跳：面板每 5 秒轮询一次 `/api/stats`，由它来喊。
+    ///
+    /// 只看签到页才会碰 `load_config()`，所以只把回收挂在签到接口上的话，
+    /// 用户切走之后那份 34MB 会一直挂着（实测停在做完签到页后 121MB 不降）。
+    pub fn tick_idle(&self) {
+        let now = now_secs();
+        let mut g = self.cache.lock();
+        if let Some((_, used, _)) = g.as_ref() {
+            if now.saturating_sub(*used) >= CONFIG_IDLE_RELEASE {
+                *g = None;
+            }
+        }
+    }
+
     pub fn site_count(&self) -> usize {
         let now = now_secs();
         let mtime = file_mtime(&self.config_path);

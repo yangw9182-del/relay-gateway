@@ -232,6 +232,8 @@ pub async fn stats_for_group(ctx: &Ctx, gid: &str) -> Response {
 fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
     let snap = ctx.registry.snapshot();
     let now = now_millis();
+    // 面板 5 秒一次的心跳顺带让签到配置过期回收（没人看签到页时也要降下去）
+    ctx.checkin.tick_idle();
     // 签到汇总带 5 秒缓存，概览 5 秒轮询不会反复扫描 2.8 万站
     let ck_sum = ctx.checkin_state.summary();
 
@@ -487,8 +489,13 @@ pub async fn groups(
         .unwrap_or(200)
         .min(2000);
 
-    let mut all: Vec<Value> = Vec::new();
-    for g in snap.groups.iter() {
+    // 先只算"筛选 + 排序键"，页内才建 JSON。
+    //
+    // 早先的实现把 1.5 万个组每轮都建成 `Value` 对象再取 200 条丢掉 ——
+    // 面板 5 秒轮询一次，分配器水位被反复抬高且永不回落（实测点一下
+    // `/api/groups` 就 +12MB）。这里改成只留 (alive, 组下标) 的元组。
+    let mut hits: Vec<(u64, usize)> = Vec::new();
+    for (idx, g) in snap.groups.iter().enumerate() {
         if only_on && !g.enabled {
             continue;
         }
@@ -499,55 +506,70 @@ pub async fn groups(
             let hay = format!(
                 "{}\n{}\n{}",
                 g.id,
-                g.path.clone().unwrap_or_default(),
-                g.cfg.note.clone().unwrap_or_default()
+                g.path.as_deref().unwrap_or(""),
+                g.cfg.note.as_deref().unwrap_or("")
             )
             .to_lowercase();
             if !hay.contains(&needle) {
                 continue;
             }
         }
-        let gs = ctx.state.group(&g.id);
-        let enabled_acc = g.n_enabled_accounts();
-        let mut alive = 0usize;
-        let mut cooled = 0usize;
+        let mut alive = 0u64;
         for a in &g.cfg.accounts {
             if !a.is_enabled() {
                 continue;
             }
             match ctx.state.acct_existing(&g.id, &a.name) {
-                Some(st) if st.is_hard_cooled(now) => cooled += 1,
+                Some(st) if st.is_hard_cooled(now) => {}
                 _ => alive += 1,
             }
         }
         if only_alive && alive == 0 {
             continue;
         }
-        all.push(json!({
-            "id": g.id,
-            "name": g.cfg.name.clone().unwrap_or_else(|| g.id.clone()),
-            "path": g.path,
-            "enabled": g.enabled,
-            "tier": g.cfg.tier,
-            "use_proxy": g.cfg.use_proxy.unwrap_or(true),
-            "accounts": enabled_acc,
-            "alive": alive,
-            "cooled": cooled,
-            "models": g.models.model_names.len(),
-            "inflight": gs.inflight.load(std::sync::atomic::Ordering::Relaxed),
-            "ok": gs.ok.load(std::sync::atomic::Ordering::Relaxed),
-            "fail": gs.fail.load(std::sync::atomic::Ordering::Relaxed),
-            "note": g.cfg.note,
-        }));
+        hits.push((alive, idx));
     }
-    let total = all.len();
-    all.sort_by(|a, b| {
-        b["alive"]
-            .as_u64()
-            .cmp(&a["alive"].as_u64())
-            .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
+    let total = hits.len();
+    hits.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| snap.groups[a.1].id.as_str().cmp(snap.groups[b.1].id.as_str()))
     });
-    let page: Vec<Value> = all.into_iter().skip(offset).take(limit).collect();
+    let page: Vec<Value> = hits
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|(_, idx)| {
+            let g = &snap.groups[idx];
+            let gs = ctx.state.group(&g.id);
+            let mut alive = 0usize;
+            let mut cooled = 0usize;
+            for a in &g.cfg.accounts {
+                if !a.is_enabled() {
+                    continue;
+                }
+                match ctx.state.acct_existing(&g.id, &a.name) {
+                    Some(st) if st.is_hard_cooled(now) => cooled += 1,
+                    _ => alive += 1,
+                }
+            }
+            json!({
+                "id": g.id,
+                "name": g.cfg.name.clone().unwrap_or_else(|| g.id.clone()),
+                "path": g.path,
+                "enabled": g.enabled,
+                "tier": g.cfg.tier,
+                "use_proxy": g.cfg.use_proxy.unwrap_or(true),
+                "accounts": g.n_enabled_accounts(),
+                "alive": alive,
+                "cooled": cooled,
+                "models": g.models.model_names.len(),
+                "inflight": gs.inflight.load(std::sync::atomic::Ordering::Relaxed),
+                "ok": gs.ok.load(std::sync::atomic::Ordering::Relaxed),
+                "fail": gs.fail.load(std::sync::atomic::Ordering::Relaxed),
+                "note": g.cfg.note,
+            })
+        })
+        .collect();
     Json(json!({"total": total, "offset": offset, "limit": limit, "data": page})).into_response()
 }
 
