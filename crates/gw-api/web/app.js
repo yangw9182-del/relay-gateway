@@ -184,7 +184,7 @@ function toast(msg, kind) {
 function setView(v, push) {
   if (!VIEW_META[v]) v = 'overview';
   st.view = v;
-  document.querySelectorAll('.sb-item').forEach((b) => b.classList.toggle('is-on', b.dataset.view === v));
+  document.querySelectorAll('.rg-nav-item').forEach((b) => b.classList.toggle('is-on', b.dataset.view === v));
   document.querySelectorAll('.view').forEach((s) => s.classList.toggle('is-on', s.id === 'view-' + v));
   const [t, sub] = VIEW_META[v];
   $('tbTitle').textContent = t;
@@ -247,8 +247,9 @@ async function loadOverview() {
     ['请求成功', fmtCompact(okN), okN + failN > 0 ? `成功率 ${pct(okN, okN + failN).toFixed(1)}%` : '尚无请求', okN > 0 ? 'ok' : ''],
     ['请求失败', fmtCompact(failN), '含上游错误与超时', failN > 0 ? 'bad' : ''],
   ];
-  $('ovMetrics').innerHTML = met.map(([k, v, sub]) =>
-    `<div class="metric"><k>${k}</k><b>${v}</b><s>${esc(sub)}</s></div>`).join('');
+  $('ovMetrics').innerHTML = met.map(([k, v, sub, tone]) =>
+    `<div class="metric${tone ? ' is-' + tone : ''}"><k>${k}</k>` +
+    `<b class="${tone || ''}">${v}</b><s>${esc(sub)}</s></div>`).join('');
 
   paintCalls(s.calls || []);
   paintHot(s.routes || []);
@@ -756,7 +757,7 @@ async function loadSettings() {
 
   $('sKernel').innerHTML = `<div class="kvlist">
     ${kv('引擎', '<span>Rust · axum + reqwest</span>')}
-    ${kv('版本', '<span class="mono">0.1.0</span>')}
+    ${kv('版本', '<span class="mono">0.2.2</span>')}
     ${kv('运行时长', `<span>${fmtDur(s.uptime_ms)}</span>`)}
     ${kv('监听', `<span class="mono">${esc(set.listen || '—')}</span>`)}
     ${kv('入口密钥', set.entry_key_set ? '<span class="pill ok">已设置</span>' : '<span class="pill warn">未设置</span>')}
@@ -1086,7 +1087,7 @@ function askKey() {
 
 /* ---------- 事件 ---------- */
 function bind() {
-  document.querySelectorAll('.sb-item').forEach((b) => {
+  document.querySelectorAll('.rg-nav-item').forEach((b) => {
     b.addEventListener('click', () => setView(b.dataset.view));
   });
 
@@ -1101,6 +1102,7 @@ function bind() {
 
   $('btnPalette').addEventListener('click', openPalette);
   $('btnReload').addEventListener('click', doReload);
+  $('btnTheme').addEventListener('click', toggleTheme);
   $('btnKey').addEventListener('click', askKey);
 
   $('ovSeriesSeg').querySelectorAll('button').forEach((b) => {
@@ -1301,12 +1303,40 @@ function bind() {
       if ($('palette').classList.contains('is-on')) closePalette();
       else if ($('inspector').classList.contains('is-on')) showInspector(false);
     } else if (mod && e.key.toLowerCase() === 'r' && e.shiftKey) { e.preventDefault(); doReload(); }
+    else if (e.altKey && e.key.toLowerCase() === 't') { e.preventDefault(); toggleTheme(); }
   });
 
   window.addEventListener('hashchange', () => {
     const v = location.hash.replace('#', '');
     if (v && v !== st.view) setView(v, false);
   });
+}
+
+/* ---------------- 明暗主题 ---------------- */
+function applyTheme(mode) {
+  const dark = mode === 'dark';
+  document.documentElement.dataset.bsTheme = dark ? 'dark' : 'light';
+  const btn = $('btnTheme');
+  if (btn) {
+    const use = btn.querySelector('use');
+    if (use) use.setAttribute('href', dark ? '#i-sun' : '#i-moon');
+    btn.setAttribute('aria-label', dark ? '切换到浅色' : '切换到深色');
+  }
+  const m = document.querySelector('meta[name="theme-color"]');
+  if (m) m.setAttribute('content', dark ? '#141719' : '#f6f7f9');
+}
+
+function initTheme() {
+  const saved = localStorage.getItem('rg.theme');
+  const mode = saved || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+  applyTheme(mode);
+}
+
+function toggleTheme() {
+  const now = document.documentElement.dataset.bsTheme === 'dark' ? 'dark' : 'light';
+  const next = now === 'dark' ? 'light' : 'dark';
+  localStorage.setItem('rg.theme', next);
+  applyTheme(next);
 }
 
 function debounce(fn, ms) {
@@ -1358,6 +1388,7 @@ async function bootstrapKey() {
 
 function boot() {
   const v = (location.hash || '').replace('#', '') || localStorage.getItem('rg.view') || 'overview';
+  initTheme();
   bind();
   setView(v, false);
   bootstrapKey();

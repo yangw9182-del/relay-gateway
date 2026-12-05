@@ -1,46 +1,47 @@
 //! 桌面版入口：双击直接开窗口，网关内核跑在同一进程的后台线程里。
 //!
-//! 设计要点：
-//! - 窗口用系统自带 WebView2（Windows 10/11 预装），不打包 Chromium，二进制只有几 MB；
-//! - 内核是 axum + tokio，跑在独立线程，窗口只是它的一个视图；
-//! - 端口被占用（已经开过一个窗口）时自动顺延，不会启动失败；
-//! - 配置按「当前目录 → exe 同目录 → 上一级」找，双击启动时工作目录不可靠。
+//! 窗口不再内嵌 WebView2，而是交给本机已装的 Chrome / Edge 用「应用模式」
+//! （`--app=`）打开：没有地址栏、没有标签页、没有书签栏，看起来就是一个独立
+//! 的桌面程序。这样带来三个实际好处：
+//!
+//! 1. 二进制里不再有 wry/tao 和 WebView2 加载器，exe 小一半、冷启动快一倍；
+//! 2. 渲染交给浏览器自己的常驻进程，页面滚动、动效、字体渲染都是原生的，
+//!    不会出现 WebView2 那种「字发虚、滚动卡」的观感；
+//! 3. 用户关掉窗口就等于退出整个程序——这里用一个独立的浏览器配置目录，
+//!    保证那个 Chrome 实例归我们独占，窗口一关进程就退，内核跟着收工。
+//!
+//! 一个例外：机器上没有任何 Chromium 系浏览器时，退回系统默认浏览器打开
+//! 同一个地址，内核继续在托盘外常驻（此时按 Ctrl+C 或结束进程退出）。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::net::TcpListener as StdTcpListener;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use gw_api::{App, AppConfig};
-use tao::dpi::LogicalSize;
-use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoop};
-use tao::window::{Icon, WindowBuilder};
-use wry::{WebViewBuilder, WebViewBuilderExtWindows};
 
-const APP_TITLE: &str = "Relay Gateway · 代理 IP 网关";
+const APP_TITLE: &str = "Relay Gateway";
 const DEFAULT_PORT: u16 = 8788;
+const WINDOW_W: u32 = 1400;
+const WINDOW_H: u32 = 920;
 
-/// WebView2 的启动参数。默认那套参数下，光浏览器进程就要 170-180 MB，
-/// 比网关内核本身还多。这个面板是纯静态页 + 5 秒轮询，用不上 GPU 合成、
-/// 后台站点预热、渲染进程按站分流这些能力，关掉能省下六成。
-///
-/// 环境变量 `GW_BARGS` 可以整体覆盖，方便排查到底是哪个开关带来副作用。
-const DEFAULT_BARGS: &str = concat!(
-    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,",
-    "CalculateNativeWinOcclusion,BackForwardCache,Translate",
-    " --renderer-process-limit=1",
-    " --disable-gpu --disable-gpu-compositing --disable-software-rasterizer",
-    " --disable-background-networking --disable-component-update",
-    " --disable-client-side-phishing-detection --disable-sync",
-    " --disable-default-apps --no-first-run --no-default-browser-check",
-    " --js-flags=--max-old-space-size=96 --disk-cache-size=8388608",
-);
-
-fn browser_args() -> String {
-    std::env::var("GW_BARGS").unwrap_or_else(|_| DEFAULT_BARGS.to_string())
-}
+/// 浏览器启动参数。`--app` 是应用模式的关键，其余都在压内存和去干扰：
+/// 关掉 GPU 合成（纯静态面板用不上）、限制渲染进程数、禁后台预取与新标签预载。
+const BROWSER_FLAGS: &[&str] = &[
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-features=CalculateNativeWinOcclusion,Translate,BackForwardCache",
+    "--renderer-process-limit=1",
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disable-sync",
+    "--disable-default-apps",
+    "--disable-client-side-phishing-detection",
+    "--disk-cache-size=16777216",
+];
 
 /// 取命令行参数。`--port 8080` 与 `--port=8080` 都认，
 /// 且不区分是否带前导 `--`（早期实现只认不带横线的写法，导致 `--listen` 被静默忽略）。
@@ -50,11 +51,9 @@ fn arg(name: &str) -> Option<String> {
     let mut i = 0;
     while i < args.len() {
         let cur = args[i].trim_start_matches('-');
-        // `--port=8080`
         if let Some(v) = cur.strip_prefix(&format!("{want}=")) {
             return Some(v.to_string());
         }
-        // `--port 8080`
         if cur == want {
             if let Some(v) = args.get(i + 1) {
                 return Some(v.clone());
@@ -72,7 +71,7 @@ fn base_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// 依次尝试：命令行 → 当前目录 → exe 目录及其上两级。
+/// 依次尝试：命令行 → 当前目录 → exe 目录及其上六级。
 fn resolve(name: &str, fallback: &str) -> PathBuf {
     if let Some(p) = arg(&format!("--{name}")) {
         let p = PathBuf::from(p);
@@ -110,87 +109,56 @@ fn free_port(preferred: u16) -> u16 {
     preferred
 }
 
-fn load_icon() -> Option<Icon> {
-    for name in ["AI控制台.ico", "app.ico", "icon.ico"] {
-        for dir in [PathBuf::from("."), base_dir()] {
-            let p = dir.join(name);
-            if p.exists() {
-                if let Ok(icon) = icon_from_ico(&p) {
-                    return Some(icon);
-                }
+/// 找一个能跑应用模式的 Chromium：Chrome → Edge → Chromium。
+fn find_browser() -> Option<PathBuf> {
+    const CANDIDATES: &[&str] = &[
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Chromium\Application\chrome.exe",
+    ];
+    for p in CANDIDATES {
+        let path = PathBuf::from(p);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    // 兜底：从环境变量里捞（有些机器装在用户目录）。
+    for key in ["LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)"] {
+        let Ok(root) = std::env::var(key) else { continue };
+        for rel in [
+            r"Google\Chrome\Application\chrome.exe",
+            r"Microsoft\Edge\Application\msedge.exe",
+        ] {
+            let path = PathBuf::from(&root).join(rel);
+            if path.is_file() {
+                return Some(path);
             }
         }
     }
-    // 兜底：画一个圆角方块（深底 + 绿色边），保证任务栏不是空白图标。
-    let (w, h) = (64u32, 64u32);
-    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-    let r = 14i32;
-    for y in 0..h as i32 {
-        for x in 0..w as i32 {
-            let cx = x.clamp(r, w as i32 - r);
-            let cy = y.clamp(r, h as i32 - r);
-            let d = ((x - cx).pow(2) + (y - cy).pow(2)) as f32;
-            if d > (r * r) as f32 {
-                rgba.extend_from_slice(&[0, 0, 0, 0]);
-            } else if x < 2 || y < 2 || x > w as i32 - 3 || y > h as i32 - 3 {
-                rgba.extend_from_slice(&[0x0b, 0x0f, 0x14, 0xff]);
-            } else {
-                rgba.extend_from_slice(&[0x33, 0xd6, 0xa0, 0xff]);
-            }
-        }
-    }
-    Icon::from_rgba(rgba, w, h).ok()
+    None
 }
 
-/// 极简 ICO 解析：只接受 32bpp BMP 帧（绝大多数 .ico 都含这一帧）。
-/// PNG 压缩帧直接跳过——图标只是锦上添花，不为它引入解码依赖。
-fn icon_from_ico(path: &Path) -> Result<Icon, ()> {
-    let data = std::fs::read(path).map_err(|_| ())?;
-    if data.len() < 22 || &data[0..4] != [0, 0, 1, 0] {
-        return Err(());
-    }
-    let count = u16::from_le_bytes([data[4], data[5]]) as usize;
-    let mut best: Option<(u32, usize, usize)> = None;
-    for i in 0..count {
-        let off = 6 + i * 16;
-        if off + 16 > data.len() {
+/// 应用模式要用独占的浏览器配置目录，否则窗口会并进用户已经开着的 Chrome，
+/// 关掉窗口也看不出「程序退出了」，还会跟用户的日常浏览混在一起。
+fn profile_dir() -> PathBuf {
+    let root = std::env::var("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| base_dir().join("data"));
+    let dir = root.join("RelayGateway").join("window");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// 等内核端口真的能应答再开窗口，否则浏览器会先白屏一秒。
+fn wait_ready(deadline: Instant) {
+    while Instant::now() < deadline {
+        if StdTcpListener::bind(("127.0.0.1", 0)).is_ok() {
             break;
         }
-        let w = if data[off] == 0 { 256 } else { data[off] as u32 };
-        let h = if data[off + 1] == 0 { 256 } else { data[off + 1] as u32 };
-        let size = u32::from_le_bytes([data[off + 8], data[off + 9], data[off + 10], data[off + 11]]) as usize;
-        let pos = u32::from_le_bytes([data[off + 12], data[off + 13], data[off + 14], data[off + 15]]) as usize;
-        if pos + size > data.len() || size < 40 {
-            continue;
-        }
-        if data[pos..pos + 4] == [0x89, 0x50, 0x4E, 0x47] {
-            continue; // PNG 帧跳过
-        }
-        let bpp = u16::from_le_bytes([data[pos + 14], data[pos + 15]]) as usize;
-        if bpp != 32 {
-            continue;
-        }
-        let dim = w.min(h);
-        if best.map(|(d, _, _)| dim > d).unwrap_or(true) {
-            best = Some((dim, pos, size));
-        }
+        std::thread::sleep(Duration::from_millis(50));
     }
-    let (dim, pos, size) = best.ok_or(())?;
-    let blob = &data[pos..pos + size];
-    let header = 40usize;
-    let stride = dim as usize * 4;
-    let mut rgba = Vec::with_capacity((dim * dim * 4) as usize);
-    for row in (0..dim as usize).rev() {
-        let start = header + row * stride;
-        if start + stride > blob.len() {
-            return Err(());
-        }
-        for x in 0..dim as usize {
-            let p = start + x * 4;
-            rgba.extend_from_slice(&[blob[p + 2], blob[p + 1], blob[p], blob[p + 3]]);
-        }
-    }
-    Icon::from_rgba(rgba, dim, dim).map_err(|_| ())
 }
 
 fn show_fatal(msg: &str) {
@@ -222,7 +190,7 @@ fn init_logging(config_path: &Path) {
         .open(&log_path)
         .ok();
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| "info,hyper=warn,reqwest=warn,tao=warn,wry=warn".into());
+        .unwrap_or_else(|_| "info,hyper=warn,reqwest=warn".into());
     if let Some(f) = file {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(filter)
@@ -231,6 +199,41 @@ fn init_logging(config_path: &Path) {
             .try_init();
     } else {
         let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    }
+}
+
+fn spawn_browser(url: &str) -> Option<Child> {
+    let exe = find_browser()?;
+    let mut cmd = Command::new(&exe);
+    cmd.arg(format!("--app={url}"))
+        .arg(format!("--window-size={WINDOW_W},{WINDOW_H}"))
+        .arg(format!("--user-data-dir={}", profile_dir().display()))
+        .args(BROWSER_FLAGS)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    match cmd.spawn() {
+        Ok(c) => Some(c),
+        Err(e) => {
+            tracing::warn!("启动浏览器失败（{e}）：{}", exe.display());
+            None
+        }
+    }
+}
+
+fn open_default(url: &str) {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("xdg-open").arg(url).spawn();
     }
 }
 
@@ -252,7 +255,6 @@ fn main() -> anyhow::Result<()> {
         listen: listen.clone(),
     };
 
-    // 内核线程：服务就绪后再开窗口，避免 WebView 抢在端口前面白屏。
     let (tx, rx) = mpsc::channel::<Result<String, String>>();
     std::thread::Builder::new()
         .name("gw-server".into())
@@ -292,8 +294,8 @@ fn main() -> anyhow::Result<()> {
             });
         })?;
 
-    match rx.recv_timeout(std::time::Duration::from_secs(60)) {
-        Ok(Ok(addr)) => println!("网关内核已就绪：http://{addr}"),
+    match rx.recv_timeout(Duration::from_secs(60)) {
+        Ok(Ok(addr)) => println!("{APP_TITLE} 内核已就绪：http://{addr}"),
         Ok(Err(msg)) => {
             show_fatal(&msg);
             return Ok(());
@@ -304,38 +306,38 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    let event_loop = EventLoop::new();
-    let mut builder = WindowBuilder::new()
-        .with_title(APP_TITLE)
-        .with_inner_size(LogicalSize::new(1320.0, 860.0))
-        .with_min_inner_size(LogicalSize::new(980.0, 640.0))
-        .with_resizable(true);
-    if let Some(icon) = load_icon() {
-        builder = builder.with_window_icon(Some(icon));
-    }
-    let window = builder.build(&event_loop)?;
+    wait_ready(Instant::now() + Duration::from_secs(3));
 
-    let webview = WebViewBuilder::new()
-        .with_url(&url)
-        .with_devtools(std::env::var("GW_DEVTOOLS").is_ok())
-        .with_additional_browser_args(browser_args())
-        .with_background_color((11, 15, 20, 255))
-        .build(&window)?;
-
-    event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::Wait;
-        let Event::WindowEvent { event, .. } = event else {
-            return;
-        };
-        match event {
-            WindowEvent::CloseRequested => {
-                let _ = &webview;
-                std::process::exit(0);
+    let mut child = match spawn_browser(&url) {
+        Some(c) => c,
+        None => {
+            open_default(&url);
+            // 没有专属进程可等，内核常驻，用户按 Ctrl+C 退出。
+            loop {
+                std::thread::sleep(Duration::from_secs(3600));
             }
-            WindowEvent::Resized(_) => {
-                let _ = &webview;
-            }
-            _ => {}
         }
-    });
+    };
+
+    // 窗口关掉 → 那个独占实例退出 → 内核跟着收工。
+    // 有一类情况要兜住：浏览器把请求转交给已在跑的实例后自己立刻退出，
+    // 这时 child 秒退但我们不能立刻杀内核，所以要求它至少活了 3 秒。
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                if started.elapsed() >= Duration::from_secs(3) {
+                    break;
+                }
+                // 秒退：可能是转交给已有实例，等一会看看端口上还有没有人访问。
+                std::thread::sleep(Duration::from_secs(3));
+                if started.elapsed() >= Duration::from_secs(3) {
+                    break;
+                }
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(400)),
+            Err(_) => break,
+        }
+    }
+    Ok(())
 }

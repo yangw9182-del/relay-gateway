@@ -1,103 +1,80 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-bs-theme="light">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Relay Gateway</title>
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Crect width=%2732%27 height=%2732%27 rx=%278%27 fill=%27%230066d6%27/%3E%3Cpath d=%27M8 21l5-7 4 4 7-9%27 stroke=%27white%27 stroke-width=%272.6%27 fill=%27none%27 stroke-linecap=%27round%27 stroke-linejoin=%27round%27/%3E%3C/svg%3E" />
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Crect width=%2732%27 height=%2732%27 rx=%278%27 fill=%27%232065d7%27/%3E%3Cpath d=%27M8 21l5-7 4 4 7-9%27 stroke=%27white%27 stroke-width=%272.6%27 fill=%27none%27 stroke-linecap=%27round%27 stroke-linejoin=%27round%27/%3E%3C/svg%3E" />
+<meta name="theme-color" content="#f6f7f9" />
+<script>
+try {
+  var s = localStorage.getItem('rg.theme');
+  var d = s ? s === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
+  document.documentElement.dataset.bsTheme = d ? 'dark' : 'light';
+  var m = document.querySelector('meta[name="theme-color"]');
+  if (m) m.setAttribute('content', d ? '#141719' : '#f6f7f9');
+} catch (e) {}
+</script>
+<link rel="stylesheet" href="/ui/tabler.min.css" />
 <link rel="stylesheet" href="/ui/style.css" />
 </head>
-<body>
-<div class="app">
+<body class="layout-fluid rg-body">
+<svg xmlns="http://www.w3.org/2000/svg" style="display:none"><symbol id="i-activity" viewBox="0 0 24 24"><path d="M3 12h4l3 8l4 -16l3 8h4" /></symbol><symbol id="i-adjustments" viewBox="0 0 24 24"><path d="M4 10a2 2 0 1 0 4 0a2 2 0 0 0 -4 0" /><path d="M6 4v4" /><path d="M6 12v8" /><path d="M10 16a2 2 0 1 0 4 0a2 2 0 0 0 -4 0" /><path d="M12 4v10" /><path d="M12 18v2" /><path d="M16 7a2 2 0 1 0 4 0a2 2 0 0 0 -4 0" /><path d="M18 4v1" /><path d="M18 9v11" /></symbol><symbol id="i-alert-triangle" viewBox="0 0 24 24"><path d="M12 9v4" /><path d="M10.363 3.591l-8.106 13.534a1.914 1.914 0 0 0 1.636 2.871h16.214a1.914 1.914 0 0 0 1.636 -2.87l-8.106 -13.536a1.914 1.914 0 0 0 -3.274 0z" /><path d="M12 16h.01" /></symbol><symbol id="i-arrow-up-right" viewBox="0 0 24 24"><path d="M17 7l-10 10" /><path d="M8 7l9 0l0 9" /></symbol><symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 3l0 7l6 0l-8 11l0 -7l-6 0l8 -11" /></symbol><symbol id="i-calendar-check" viewBox="0 0 24 24"><path d="M11.5 21h-5.5a2 2 0 0 1 -2 -2v-12a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v6" /><path d="M16 3v4" /><path d="M8 3v4" /><path d="M4 11h16" /><path d="M15 19l2 2l4 -4" /></symbol><symbol id="i-chart-line" viewBox="0 0 24 24"><path d="M4 19l16 0" /><path d="M4 15l4 -6l4 2l4 -5l4 4" /></symbol><symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="M6 9l6 6l6 -6" /></symbol><symbol id="i-chevron-left" viewBox="0 0 24 24"><path d="M15 6l-6 6l6 6" /></symbol><symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="M9 6l6 6l-6 6" /></symbol><symbol id="i-circle-check" viewBox="0 0 24 24"><path d="M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0" /><path d="M9 12l2 2l4 -4" /></symbol><symbol id="i-circle-dot" viewBox="0 0 24 24"><path d="M12 12m-1 0a1 1 0 1 0 2 0a1 1 0 1 0 -2 0" /><path d="M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0" /></symbol><symbol id="i-circle-plus" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0" /><path d="M9 12h6" /><path d="M12 9v6" /></symbol><symbol id="i-circle-x" viewBox="0 0 24 24"><path d="M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0" /><path d="M10 10l4 4m0 -4l-4 4" /></symbol><symbol id="i-clock" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0" /><path d="M12 7v5l3 3" /></symbol><symbol id="i-coin" viewBox="0 0 24 24"><path d="M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0" /><path d="M14.8 9a2 2 0 0 0 -1.8 -1h-2a2 2 0 1 0 0 4h2a2 2 0 1 1 0 4h-2a2 2 0 0 1 -1.8 -1" /><path d="M12 7v10" /></symbol><symbol id="i-command" viewBox="0 0 24 24"><path d="M7 9a2 2 0 1 1 2 -2v10a2 2 0 1 1 -2 -2h10a2 2 0 1 1 -2 2v-10a2 2 0 1 1 2 2h-10" /></symbol><symbol id="i-connected" viewBox="0 0 24 24"></symbol><symbol id="i-copy" viewBox="0 0 24 24"><path d="M7 7m0 2.667a2.667 2.667 0 0 1 2.667 -2.667h8.666a2.667 2.667 0 0 1 2.667 2.667v8.666a2.667 2.667 0 0 1 -2.667 2.667h-8.666a2.667 2.667 0 0 1 -2.667 -2.667z" /><path d="M4.012 16.737a2.005 2.005 0 0 1 -1.012 -1.737v-10c0 -1.1 .9 -2 2 -2h10c.75 0 1.158 .385 1.5 1" /></symbol><symbol id="i-cpu" viewBox="0 0 24 24"><path d="M5 5m0 1a1 1 0 0 1 1 -1h12a1 1 0 0 1 1 1v12a1 1 0 0 1 -1 1h-12a1 1 0 0 1 -1 -1z" /><path d="M9 9h6v6h-6z" /><path d="M3 10h2" /><path d="M3 14h2" /><path d="M10 3v2" /><path d="M14 3v2" /><path d="M21 10h-2" /><path d="M21 14h-2" /><path d="M14 21v-2" /><path d="M10 21v-2" /></symbol><symbol id="i-database" viewBox="0 0 24 24"><path d="M12 6m-8 0a8 3 0 1 0 16 0a8 3 0 1 0 -16 0" /><path d="M4 6v6a8 3 0 0 0 16 0v-6" /><path d="M4 12v6a8 3 0 0 0 16 0v-6" /></symbol><symbol id="i-eye" viewBox="0 0 24 24"><path d="M10 12a2 2 0 1 0 4 0a2 2 0 0 0 -4 0" /><path d="M21 12c-2.4 4 -5.4 6 -9 6c-3.6 0 -6.6 -2 -9 -6c2.4 -4 5.4 -6 9 -6c3.6 0 6.6 2 9 6" /></symbol><symbol id="i-filter" viewBox="0 0 24 24"><path d="M4 4h16v2.172a2 2 0 0 1 -.586 1.414l-4.414 4.414v7l-6 2v-8.5l-4.48 -4.928a2 2 0 0 1 -.52 -1.345v-2.227z" /></symbol><symbol id="i-moon" viewBox="0 0 24 24"><path d="M12 3c.132 0 .263 0 .393 0a7.5 7.5 0 0 0 7.92 12.446a9 9 0 1 1 -8.313 -12.454z" /></symbol><symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 12m-4 0a4 4 0 1 0 8 0a4 4 0 1 0 -8 0" /><path d="M3 12h1m8 -9v1m8 8h1m-9 8v1m-6.4 -15.4l.7 .7m12.1 -.7l-.7 .7m0 11.4l.7 .7m-12.1 -.7l-.7 .7" /></symbol><symbol id="i-key" viewBox="0 0 24 24"><path d="M16.555 3.843l3.602 3.602a2.877 2.877 0 0 1 0 4.069l-2.643 2.643a2.877 2.877 0 0 1 -4.069 0l-.301 -.301l-6.558 6.558a2 2 0 0 1 -1.239 .578l-.175 .008h-1.172a1 1 0 0 1 -.993 -.883l-.007 -.117v-1.172a2 2 0 0 1 .467 -1.284l.119 -.13l.414 -.414h2v-2h2v-2l2.144 -2.144l-.301 -.301a2.877 2.877 0 0 1 0 -4.069l2.643 -2.643a2.877 2.877 0 0 1 4.069 0z" /><path d="M15 9h.01" /></symbol><symbol id="i-layout-dashboard" viewBox="0 0 24 24"><path d="M5 4h4a1 1 0 0 1 1 1v6a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1v-6a1 1 0 0 1 1 -1" /><path d="M5 16h4a1 1 0 0 1 1 1v2a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1v-2a1 1 0 0 1 1 -1" /><path d="M15 12h4a1 1 0 0 1 1 1v6a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1v-6a1 1 0 0 1 1 -1" /><path d="M15 4h4a1 1 0 0 1 1 1v2a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1v-2a1 1 0 0 1 1 -1" /></symbol><symbol id="i-link" viewBox="0 0 24 24"><path d="M9 15l6 -6" /><path d="M11 6l.463 -.536a5 5 0 0 1 7.071 7.072l-.534 .464" /><path d="M13 18l-.397 .534a5.068 5.068 0 0 1 -7.127 0a4.972 4.972 0 0 1 0 -7.071l.524 -.463" /></symbol><symbol id="i-list-details" viewBox="0 0 24 24"><path d="M13 5h8" /><path d="M13 9h5" /><path d="M13 15h8" /><path d="M13 19h5" /><path d="M3 4m0 1a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v4a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1z" /><path d="M3 14m0 1a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v4a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1z" /></symbol><symbol id="i-loader" viewBox="0 0 24 24"><path d="M12 6l0 -3" /><path d="M16.25 7.75l2.15 -2.15" /><path d="M18 12l3 0" /><path d="M16.25 16.25l2.15 2.15" /><path d="M12 18l0 3" /><path d="M7.75 16.25l-2.15 2.15" /><path d="M6 12l-3 0" /><path d="M7.75 7.75l-2.15 -2.15" /></symbol><symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12l14 0" /></symbol><symbol id="i-network" viewBox="0 0 24 24"><path d="M6 9a6 6 0 1 0 12 0a6 6 0 0 0 -12 0" /><path d="M12 3c1.333 .333 2 2.333 2 6s-.667 5.667 -2 6" /><path d="M12 3c-1.333 .333 -2 2.333 -2 6s.667 5.667 2 6" /><path d="M6 9h12" /><path d="M3 20h7" /><path d="M14 20h7" /><path d="M10 20a2 2 0 1 0 4 0a2 2 0 0 0 -4 0" /><path d="M12 15v3" /></symbol><symbol id="i-pencil" viewBox="0 0 24 24"><path d="M4 20h4l10.5 -10.5a2.828 2.828 0 1 0 -4 -4l-10.5 10.5v4" /><path d="M13.5 6.5l4 4" /></symbol><symbol id="i-plug" viewBox="0 0 24 24"><path d="M9.785 6l8.215 8.215l-2.054 2.054a5.81 5.81 0 1 1 -8.215 -8.215l2.054 -2.054z" /><path d="M4 20l3.5 -3.5" /><path d="M15 4l-3.5 3.5" /><path d="M20 9l-3.5 3.5" /></symbol><symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5l0 14" /><path d="M5 12l14 0" /></symbol><symbol id="i-power" viewBox="0 0 24 24"><path d="M7 6a7.75 7.75 0 1 0 10 0" /><path d="M12 4l0 8" /></symbol><symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8.1 8.1 0 0 0 -15.5 -2m-.5 -4v4h4" /><path d="M4 13a8.1 8.1 0 0 0 15.5 2m.5 4v-4h-4" /></symbol><symbol id="i-search" viewBox="0 0 24 24"><path d="M10 10m-7 0a7 7 0 1 0 14 0a7 7 0 1 0 -14 0" /><path d="M21 21l-6 -6" /></symbol><symbol id="i-server" viewBox="0 0 24 24"><path d="M3 4m0 3a3 3 0 0 1 3 -3h12a3 3 0 0 1 3 3v2a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3z" /><path d="M3 12m0 3a3 3 0 0 1 3 -3h12a3 3 0 0 1 3 3v2a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3z" /><path d="M7 8l0 .01" /><path d="M7 16l0 .01" /></symbol><symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3a12 12 0 0 0 8.5 3a12 12 0 0 1 -8.5 15a12 12 0 0 1 -8.5 -15a12 12 0 0 0 8.5 -3" /></symbol><symbol id="i-terminal" viewBox="0 0 24 24"><path d="M5 7l5 5l-5 5" /><path d="M12 19l7 0" /></symbol><symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7l16 0" /><path d="M10 11l0 6" /><path d="M14 11l0 6" /><path d="M5 7l1 12a2 2 0 0 0 2 2h8a2 2 0 0 0 2 -2l1 -12" /><path d="M9 7v-3a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v3" /></symbol><symbol id="i-world" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0" /><path d="M3.6 9h16.8" /><path d="M3.6 15h16.8" /><path d="M11.5 3a17 17 0 0 0 0 18" /><path d="M12.5 3a17 17 0 0 1 0 18" /></symbol><symbol id="i-wifi" viewBox="0 0 24 24"><path d="M12 18l.01 0" /><path d="M9.172 15.172a4 4 0 0 1 5.656 0" /><path d="M6.343 12.343a8 8 0 0 1 11.314 0" /><path d="M3.515 9.515c4.686 -4.687 12.284 -4.687 17 0" /></symbol><symbol id="i-wifi-off" viewBox="0 0 24 24"><path d="M12 18l.01 0" /><path d="M9.172 15.172a4 4 0 0 1 5.656 0" /><path d="M6.343 12.343a7.963 7.963 0 0 1 3.864 -2.14m4.163 .155a7.965 7.965 0 0 1 3.287 2" /><path d="M3.515 9.515a12 12 0 0 1 3.544 -2.455m3.101 -.92a12 12 0 0 1 10.325 3.374" /><path d="M3 3l18 18" /></symbol><symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6l-12 12" /><path d="M6 6l12 12" /></symbol></svg>
+<div class="rg-shell">
 
-  <!-- ============ 侧栏 ============ -->
-  <aside class="sidebar">
-    <div class="sb-top">
-      <span class="mark">
-        <svg viewBox="0 0 24 24"><path d="M4 12h4l2.5-6 3 12 2.5-6h4"/></svg>
-      </span>
-      <span class="sb-name">
-        <b>Relay Gateway</b>
-        <span>代理 IP 网关</span>
-      </span>
+  <!-- ================= 侧栏 ================= -->
+  <aside class="rg-side">
+    <div class="rg-brand">
+      <span class="rg-mark"><svg viewBox="0 0 24 24"><path d="M4 12h4l2.5-6 3 12 2.5-6h4"/></svg></span>
+      <span class="rg-brand-txt"><b>Relay Gateway</b><span>代理 IP 网关</span></span>
     </div>
 
-    <nav class="sb-nav">
-      <div class="sb-group">
-        <span class="sb-title">运行</span>
-        <button class="sb-item is-on" data-view="overview">
-          <svg viewBox="0 0 24 24"><rect x="3" y="3" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="2"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="2"/></svg>
-          <span>概览</span><em id="navUptime"></em>
-        </button>
-        <button class="sb-item" data-view="groups">
-          <svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h10"/></svg>
-          <span>站点</span><em id="navGroups"></em>
-        </button>
-        <button class="sb-item" data-view="models">
-          <svg viewBox="0 0 24 24"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>
-          <span>模型</span><em id="navModels"></em>
-        </button>
-        <button class="sb-item" data-view="logs">
-          <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h11M4 18h7"/></svg>
-          <span>调用记录</span><em id="navCalls"></em>
-        </button>
+    <nav class="rg-nav">
+      <div class="rg-nav-grp">
+        <span class="rg-nav-title">运行</span>
+        <button class="rg-nav-item is-on" data-view="overview"><svg class="icon"><use href="#i-layout-dashboard"/></svg><span>概览</span><em id="navUptime"></em></button>
+        <button class="rg-nav-item" data-view="groups"><svg class="icon"><use href="#i-server"/></svg><span>接入站点</span><em id="navGroups"></em></button>
+        <button class="rg-nav-item" data-view="models"><svg class="icon"><use href="#i-cpu"/></svg><span>可用模型</span><em id="navModels"></em></button>
+        <button class="rg-nav-item" data-view="logs"><svg class="icon"><use href="#i-list-details"/></svg><span>调用记录</span><em id="navCalls"></em></button>
       </div>
-
-      <div class="sb-group">
-        <span class="sb-title">资源</span>
-        <button class="sb-item" data-view="pool">
-          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.6 2.4 4 5.4 4 8.5s-1.4 6.1-4 8.5c-2.6-2.4-4-5.4-4-8.5s1.4-6.1 4-8.5z"/></svg>
-          <span>代理池</span><em id="navPool"></em>
-        </button>
-        <button class="sb-item" data-view="checkin">
-          <svg viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="15" rx="2.5"/><path d="M8 3v4M16 3v4M3.5 10h17M9 15l2 2 4-4"/></svg>
-          <span>签到</span><em id="navCheckin"></em>
-        </button>
+      <div class="rg-nav-grp">
+        <span class="rg-nav-title">资源</span>
+        <button class="rg-nav-item" data-view="pool"><svg class="icon"><use href="#i-world"/></svg><span>代理池</span><em id="navPool"></em></button>
+        <button class="rg-nav-item" data-view="checkin"><svg class="icon"><use href="#i-calendar-check"/></svg><span>签到</span><em id="navCheckin"></em></button>
       </div>
-
-      <div class="sb-group">
-        <span class="sb-title">系统</span>
-        <button class="sb-item" data-view="settings">
-          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 00.3 1.9l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.9-.3 1.7 1.7 0 00-1 1.5V21a2 2 0 11-4 0v-.1a1.7 1.7 0 00-1.1-1.5 1.7 1.7 0 00-1.9.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.3-1.9 1.7 1.7 0 00-1.5-1H3a2 2 0 110-4h.1a1.7 1.7 0 001.5-1.1 1.7 1.7 0 00-.3-1.9l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.9.3H9a1.7 1.7 0 001-1.5V3a2 2 0 114 0v.1a1.7 1.7 0 001 1.5 1.7 1.7 0 001.9-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.3 1.9V9a1.7 1.7 0 001.5 1H21a2 2 0 110 4h-.1a1.7 1.7 0 00-1.5 1z"/></svg>
-          <span>设置与自检</span>
-        </button>
+      <div class="rg-nav-grp">
+        <span class="rg-nav-title">系统</span>
+        <button class="rg-nav-item" data-view="settings"><svg class="icon"><use href="#i-adjustments"/></svg><span>设置与自检</span></button>
       </div>
     </nav>
 
-    <div class="sb-foot">
-      <div class="sb-kv"><span>监听</span><b id="sbListen">—</b></div>
-      <div class="sb-kv"><span>运行时长</span><b id="sbUptime">—</b></div>
-      <div class="sb-kv"><span>引擎</span><b>Rust · gw 0.1.0</b></div>
+    <div class="rg-side-foot">
+      <div class="rg-kv"><span>监听</span><b id="sbListen">—</b></div>
+      <div class="rg-kv"><span>运行时长</span><b id="sbUptime">—</b></div>
+      <div class="rg-kv"><span>引擎</span><b>Rust · gw 0.2.2</b></div>
     </div>
   </aside>
 
-  <!-- ============ 主区 ============ -->
-  <main class="main">
-    <header class="toolbar">
-      <div class="tb-head">
+  <!-- ================= 主区 ================= -->
+  <main class="rg-main">
+    <header class="rg-head">
+      <div class="rg-head-txt">
         <h1 id="tbTitle">概览</h1>
         <p id="tbSub">—</p>
       </div>
-      <div class="tb-gap"></div>
-      <div class="tb-tools">
-        <label class="searchfield">
-          <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
-          <input id="q" type="search" placeholder="搜索站点或模型" autocomplete="off" />
-          <kbd>⌘K</kbd>
-        </label>
-        <button class="iconbtn" id="btnPalette" title="命令面板 (Ctrl K)">
-          <svg viewBox="0 0 24 24"><path d="M9 6l-4 6 4 6M15 6l4 6-4 6"/></svg>
-        </button>
-        <button class="iconbtn" id="btnReload" title="重新加载配置">
-          <svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 10-2.4 5.7"/><path d="M20 4.5V11h-6.5"/></svg>
-        </button>
-        <button class="iconbtn" id="btnKey" title="入口密钥">
-          <svg viewBox="0 0 24 24"><circle cx="8" cy="12" r="4"/><path d="M12 12h9M18 12v3.5M15.5 12v2.5"/></svg>
-        </button>
-      </div>
+      <div class="rg-head-gap"></div>
+      <label class="rg-search">
+        <svg class="icon"><use href="#i-search"/></svg>
+        <input id="q" type="search" placeholder="搜索站点或模型" autocomplete="off" />
+        <kbd>⌘K</kbd>
+      </label>
+      <button class="rg-iconbtn" id="btnPalette" title="命令面板 (Ctrl K)"><svg class="icon"><use href="#i-command"/></svg></button>
+      <button class="rg-iconbtn" id="btnReload" title="重新加载配置"><svg class="icon"><use href="#i-refresh"/></svg></button>
+      <button class="rg-iconbtn" id="btnTheme" title="明暗主题 (Alt T)"><svg class="icon"><use href="#i-moon"/></svg></button>
+      <button class="rg-iconbtn" id="btnKey" title="入口密钥"><svg class="icon"><use href="#i-key"/></svg></button>
     </header>
 
-    <div class="content" id="content">
+    <div class="rg-content" id="content">
 
       <!-- ---------- 概览 ---------- -->
       <section class="view is-on" id="view-overview">
@@ -105,9 +82,9 @@
 
         <div class="grid grid-2">
           <div class="card">
-            <div class="card-h">
-              <h3>请求量</h3>
-              <span class="hint" id="ovSeriesHint">近 30 分钟</span>
+            <div class="card-header">
+              <h3 class="card-title">请求量</h3>
+              <span class="rg-hint" id="ovSeriesHint">近 30 分钟</span>
               <div class="grow"></div>
               <div class="seg" id="ovSeriesSeg">
                 <button data-min="15">15 分</button>
@@ -115,39 +92,39 @@
                 <button data-min="60">60 分</button>
               </div>
             </div>
-            <div class="card-b" id="ovChart"><div class="empty"><b>暂无采样</b><span>请求进来后会每分钟记录一次</span></div></div>
+            <div class="card-body" id="ovChart"></div>
           </div>
 
           <div class="card">
-            <div class="card-h"><h3>成功率</h3></div>
-            <div class="card-b" id="ovRing"></div>
+            <div class="card-header"><h3 class="card-title">成功率</h3></div>
+            <div class="card-body" id="ovRing"></div>
           </div>
         </div>
 
-        <div class="grid grid-2 mt16">
+        <div class="grid grid-2">
           <div class="card">
-            <div class="card-h">
-              <h3>最近调用</h3>
+            <div class="card-header">
+              <h3 class="card-title">最近调用</h3>
               <div class="grow"></div>
               <label class="chk"><input type="checkbox" id="ovOnlyFail" /><i></i>只看失败</label>
             </div>
-            <div class="card-b flush"><div class="tablewrap" id="ovCalls"></div></div>
+            <div class="tablewrap" id="ovCalls"></div>
           </div>
 
           <div class="card">
-            <div class="card-h"><h3>热门模型</h3></div>
-            <div class="card-b" id="ovHot"></div>
+            <div class="card-header"><h3 class="card-title">热门模型</h3></div>
+            <div class="card-body" id="ovHot"></div>
           </div>
         </div>
 
-        <div class="grid grid-ms mt16">
+        <div class="grid grid-ms">
           <div class="card">
-            <div class="card-h"><h3>运行状态</h3><div class="grow"></div><span class="hint">每 5 秒刷新</span></div>
-            <div class="card-b" id="ovSys"></div>
+            <div class="card-header"><h3 class="card-title">运行状态</h3><div class="grow"></div><span class="rg-hint">每 5 秒刷新</span></div>
+            <div class="card-body" id="ovSys"></div>
           </div>
           <div class="card">
-            <div class="card-h"><h3>快捷操作</h3></div>
-            <div class="card-b" id="ovActions"></div>
+            <div class="card-header"><h3 class="card-title">快捷操作</h3></div>
+            <div class="card-body" id="ovActions"></div>
           </div>
         </div>
       </section>
@@ -169,12 +146,12 @@
           <label class="chk"><input type="checkbox" id="gEnabled" /><i></i>仅启用</label>
         </div>
         <div class="card">
-          <div class="card-b flush"><div class="tablewrap" id="gBody"></div></div>
+          <div class="tablewrap" id="gBody"></div>
           <div class="pager">
             <span id="gRange">—</span>
             <div class="grow"></div>
-            <button class="btn btn-sm" id="gPrev">上一页</button>
-            <button class="btn btn-sm" id="gNext">下一页</button>
+            <button class="btn btn-sm btn-outline-secondary" id="gPrev">上一页</button>
+            <button class="btn btn-sm btn-outline-secondary" id="gNext">下一页</button>
           </div>
         </div>
       </section>
@@ -185,14 +162,14 @@
           <h2>可用模型</h2>
           <p id="mCount">—</p>
           <div class="grow"></div>
-          <label class="searchfield" style="width:200px">
-            <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
+          <label class="rg-search rg-search-sm">
+            <svg class="icon"><use href="#i-search"/></svg>
             <input id="mQ" type="search" placeholder="过滤模型名" autocomplete="off" />
           </label>
           <label class="chk"><input type="checkbox" id="mOnlyLive" /><i></i>仅有活号</label>
         </div>
         <div class="card">
-          <div class="card-b flush"><div class="tablewrap" id="mBody"></div></div>
+          <div class="tablewrap" id="mBody"></div>
         </div>
       </section>
 
@@ -201,39 +178,41 @@
         <div class="metrics" id="pMetrics"></div>
 
         <div class="card">
-          <div class="card-h">
-            <h3>出口国家</h3>
-            <span class="hint" id="pGeoHint">按可用出口统计</span>
+          <div class="card-header">
+            <h3 class="card-title">出口范围</h3>
+            <span class="rg-hint" id="pGeoHint">只走指定地区的出口，避免上游按出口国判风险</span>
             <div class="grow"></div>
             <div class="seg" id="pScope">
-              <button data-scope="cn">仅国内</button>
-              <button data-scope="foreign">仅海外</button>
+              <button data-scope="cn">国内</button>
+              <button data-scope="foreign">海外</button>
               <button data-scope="all">全部</button>
-              <button data-scope="off">不使用</button>
+              <button data-scope="off">不用代理</button>
             </div>
           </div>
-          <div class="card-b" id="pCountries"></div>
+          <div class="card-body">
+            <div id="pCountries"></div>
+          </div>
         </div>
 
         <div class="card" id="pBlockedCard" hidden>
-          <div class="card-h">
-            <h3>拉黑中</h3>
-            <span class="hint" id="pBlockedHint">—</span>
+          <div class="card-header">
+            <h3 class="card-title">冷却中的出口</h3>
+            <span class="rg-hint" id="pBlockedHint">—</span>
             <div class="grow"></div>
-            <button class="btn btn-sm" id="pUnblockAll">全部解除</button>
+            <button class="btn btn-sm btn-outline-secondary" id="pUnblockAll">全部解除</button>
           </div>
-          <div class="card-b flush"><div class="tablewrap" id="pBlocked"></div></div>
+          <div class="tablewrap" id="pBlocked"></div>
         </div>
 
         <div class="card">
-          <div class="card-h">
-            <h3>样本</h3>
-            <span class="hint" id="pMeta">—</span>
+          <div class="card-header">
+            <h3 class="card-title">出口样本</h3>
+            <span class="rg-hint" id="pMeta">—</span>
             <div class="grow"></div>
-            <button class="btn btn-sm" id="pRefresh">拉取新出口</button>
-            <button class="btn btn-sm" id="pVerify">测速 300 个</button>
+            <button class="btn btn-sm btn-outline-secondary" id="pRefresh">拉取新出口</button>
+            <button class="btn btn-sm btn-primary" id="pVerify">测速</button>
           </div>
-          <div class="card-b flush"><div class="tablewrap" id="pBody"></div></div>
+          <div class="tablewrap" id="pBody"></div>
         </div>
       </section>
 
@@ -241,54 +220,46 @@
       <section class="view" id="view-checkin">
         <div class="metrics" id="cMetrics"></div>
 
-        <div class="card">
-          <div class="card-h">
-            <h3>本轮记录</h3>
-            <span class="hint" id="cHint">—</span>
-            <div class="grow"></div>
-            <label class="chk"><input type="checkbox" id="cOnlyFail" /><i></i>只看失败</label>
-            <label class="chk"><input type="checkbox" id="cDry" /><i></i>演练</label>
-            <button class="btn btn-sm" id="cManual">需人工过码</button>
-            <button class="btn btn-sm btn-primary" id="cRun">立即签到</button>
-          </div>
-          <div class="card-b flush"><div class="tablewrap tall" id="cBody"></div></div>
-        </div>
-
-        <div class="card">
-          <div class="card-h">
-            <h3>站点凭据</h3>
-            <span class="hint">tokenfaucet 这类「整串 cookie 当密码」的站</span>
-            <div class="grow"></div>
-            <button class="btn btn-sm btn-primary" id="ckSave">保存 cookie</button>
-          </div>
-          <div class="card-b">
-            <div class="field">
-              <label>Cookie</label>
-              <textarea class="input mono" id="ckCookie" rows="3" placeholder="UID=…; SECRET=…"></textarea>
+        <div class="grid grid-2">
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">签到记录</h3>
+              <span class="rg-hint" id="cHint">—</span>
+              <div class="grow"></div>
+              <label class="chk"><input type="checkbox" id="cOnlyFail" /><i></i>只看失败</label>
+              <label class="chk"><input type="checkbox" id="cDry" /><i></i>演练</label>
+              <button class="btn btn-sm btn-outline-secondary" id="cManual">需人工</button>
+              <button class="btn btn-sm btn-primary" id="cRun">立即签到</button>
             </div>
-            <p class="hint small dim" style="margin:8px 0 0">
-              保存会写回 <span class="mono">checkin_config.json</span>，写前自动备份；不会碰 gateway_config.json。
-            </p>
+            <div class="tablewrap" id="cBody"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header"><h3 class="card-title">粘贴 Cookie</h3></div>
+            <div class="card-body">
+              <p class="rg-hint">有的站登录态只能靠浏览器 cookie，粘进来会写进签到配置（自动备份）。</p>
+              <textarea class="rg-ta" id="ckCookie" rows="4" placeholder="new_api_refresh=...; new_api_has_session=1"></textarea>
+              <div class="btnrow"><button class="btn btn-primary btn-sm" id="ckSave">保存 Cookie</button></div>
+            </div>
           </div>
         </div>
 
         <div class="card" id="cManualCard" hidden>
-          <div class="card-h">
-            <h3>需人工过码</h3>
-            <span class="hint" id="cmHint">—</span>
+          <div class="card-header">
+            <h3 class="card-title">需人工过码</h3>
+            <span class="rg-hint" id="cmHint">—</span>
             <div class="grow"></div>
-            <div class="search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg><input id="cmQ" placeholder="搜站点" /></div>
-            <button class="btn btn-sm" id="cmClose">收起</button>
+            <label class="rg-search rg-search-sm"><svg class="icon"><use href="#i-search"/></svg><input id="cmQ" type="search" placeholder="过滤站点" /></label>
+            <button class="btn btn-sm btn-outline-secondary" id="cmClose">收起</button>
           </div>
-          <div class="card-b flush"><div class="tablewrap tall" id="cmBody"></div></div>
+          <div class="tablewrap" id="cmBody"></div>
         </div>
 
         <div class="card">
-          <div class="card-h">
-            <h3>站点清单</h3>
-            <span class="hint" id="csHint">—</span>
+          <div class="card-header">
+            <h3 class="card-title">站点清单</h3>
+            <span class="rg-hint" id="csHint">—</span>
             <div class="grow"></div>
-            <div class="search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg><input id="csQ" placeholder="搜站点名或域名" /></div>
             <div class="seg" id="csFilter">
               <button class="is-on" data-f="all">全部</button>
               <button data-f="todo">今日未跑</button>
@@ -296,13 +267,14 @@
               <button data-f="fail">失败</button>
               <button data-f="gateway">转发组</button>
             </div>
+            <label class="rg-search rg-search-sm"><svg class="icon"><use href="#i-search"/></svg><input id="csQ" type="search" placeholder="站点名" /></label>
           </div>
-          <div class="card-b flush"><div class="tablewrap tall" id="csBody"></div></div>
+          <div class="tablewrap" id="csBody"></div>
           <div class="pager">
-            <span class="hint" id="csRange">—</span>
+            <span id="csRange">—</span>
             <div class="grow"></div>
-            <button class="btn btn-sm" id="csPrev">上一页</button>
-            <button class="btn btn-sm" id="csNext">下一页</button>
+            <button class="btn btn-sm btn-outline-secondary" id="csPrev">上一页</button>
+            <button class="btn btn-sm btn-outline-secondary" id="csNext">下一页</button>
           </div>
         </div>
       </section>
@@ -320,141 +292,113 @@
           </div>
         </div>
         <div class="card">
-          <div class="card-b flush"><div class="tablewrap" id="lBody"></div></div>
+          <div class="tablewrap" id="lBody"></div>
         </div>
       </section>
 
       <!-- ---------- 设置 ---------- -->
       <section class="view" id="view-settings">
         <div class="grid grid-2">
+
           <div>
             <div class="card">
-              <div class="card-h"><h3>路由</h3></div>
-              <div class="card-b">
-                <div class="formgroup">
-                  <div class="formrow">
-                    <div class="fl"><b>账号池范围</b><span>决定调度时参与挑选的账号规模</span></div>
-                    <div class="fr">
-                      <div class="seg" id="sPool">
-                        <button data-pool="all">全部</button>
-                        <button data-pool="fast">仅快速</button>
-                        <button data-pool="slow">仅慢速</button>
-                      </div>
-                    </div>
-                  </div>
-                  <div class="formrow">
-                    <div class="fl"><b>通配兜底</b><span>站点模型清单缺失时，允许把任意模型名转给它</span></div>
-                    <div class="fr"><button class="switch" id="sWildcard"></button></div>
-                  </div>
-                  <div class="formrow">
-                    <div class="fl"><b>入口密钥</b><span>客户端调用时需要携带的 Bearer</span></div>
-                    <div class="fr" style="max-width:260px;width:100%">
-                      <input class="input mono" id="sKey" style="flex:1" />
-                      <button class="btn btn-sm" id="sKeyShow">显示</button>
-                    </div>
+              <div class="card-header"><h3 class="card-title">调度</h3></div>
+              <div class="card-body">
+                <div class="formrow">
+                  <div class="fl"><b>账号池</b><span>fast 只打快速站，slow 才用慢速站</span></div>
+                  <div class="fr"><div class="seg" id="sPool">
+                    <button data-pool="all">全部</button>
+                    <button data-pool="fast">快速</button>
+                    <button data-pool="slow">慢速</button>
+                  </div></div>
+                </div>
+                <div class="formrow">
+                  <div class="fl"><b>通配兜底</b><span>清单里没有的模型也试着往下游发</span></div>
+                  <div class="fr"><button class="switch is-on" id="sWildcard" title="开 / 关"></button></div>
+                </div>
+                <div class="formrow">
+                  <div class="fl"><b>入口密钥</b><span>客户端请求要带的 Bearer</span></div>
+                  <div class="fr rg-inline">
+                    <input class="input" id="sKey" type="password" placeholder="留空表示不校验" />
+                    <button class="btn btn-sm btn-outline-secondary" id="sKeyShow">显示</button>
                   </div>
                 </div>
               </div>
             </div>
 
             <div class="card">
-              <div class="card-h"><h3>接口</h3><span class="hint">OpenAI 兼容</span></div>
-              <div class="card-b" id="sEndpoints"></div>
+              <div class="card-header"><h3 class="card-title">接口</h3><span class="rg-hint">OpenAI 兼容</span></div>
+              <div class="card-body" id="sEndpoints"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header"><h3 class="card-title">内核</h3></div>
+              <div class="card-body" id="sKernel"></div>
             </div>
           </div>
 
           <div>
             <div class="card">
-              <div class="card-h"><h3>连通性自检</h3></div>
-              <div class="card-b">
-                <div class="field">
-                  <label>模型名</label>
-                  <input class="input mono" id="tModel" value="glm-flash" />
+              <div class="card-header"><h3 class="card-title">连通性自检</h3></div>
+              <div class="card-body">
+                <div class="formrow">
+                  <div class="fl"><b>模型名</b><span>真实发一次请求，看到底谁接住了</span></div>
+                  <div class="fr"><input class="input mono" id="tModel" value="glm-flash" /></div>
                 </div>
-                <div class="btnrow mt8">
-                  <button class="btn btn-primary" id="tRun">发送测试请求</button>
-                  <span class="hint small dim" id="tMeta"></span>
-                </div>
-                <pre id="tOut" class="mono small" style="margin:10px 0 0;max-height:240px;overflow:auto;white-space:pre-wrap;word-break:break-all;color:var(--label-2)"></pre>
-              </div>
-            </div>
-
-            <div class="card">
-              <div class="card-h"><h3>维护</h3><span class="hint">出问题时先点这两个</span></div>
-              <div class="card-b">
                 <div class="btnrow">
-                  <button class="btn" id="mRebind" title="解绑所有账号当前的出口 IP，下次请求重新挑选">全部换新出口</button>
-                  <button class="btn" id="mRecheck" title="清掉所有账号的冷却、限速与模型黑名单">重置冷却与黑名单</button>
-                  <button class="btn" id="mReload" title="重新读取 gateway_config.json">重载配置</button>
+                  <button class="btn btn-primary" id="tRun">发送测试请求</button>
+                  <span class="rg-hint" id="tMeta"></span>
                 </div>
-                <p class="hint small dim" style="margin:10px 0 0">
-                  换出口：免费代理跑久了容易被上游盯上，换一批比反复重试有效。<br />
-                  重置：站点补过额度或上游刚恢复时用，旧黑名单不该继续挡着。
-                </p>
+                <pre id="tOut" class="mono small"></pre>
               </div>
             </div>
 
             <div class="card">
-              <div class="card-h"><h3>新增站点</h3><span class="hint">补一个上游供应商</span></div>
-              <div class="card-b">
+              <div class="card-header"><h3 class="card-title">维护</h3><span class="rg-hint">出问题时先点这三个</span></div>
+              <div class="card-body">
+                <div class="btnrow">
+                  <button class="btn btn-outline-secondary" id="mRebind" title="解绑所有账号当前的出口 IP，下次请求重新挑选">全部换新出口</button>
+                  <button class="btn btn-outline-secondary" id="mRecheck" title="清掉所有账号的冷却、限速与模型黑名单">重置冷却与黑名单</button>
+                  <button class="btn btn-outline-secondary" id="mReload" title="重新读取 gateway_config.json">重载配置</button>
+                </div>
+                <p class="rg-hint">换出口：免费代理跑久了容易被上游盯上，换一批比反复重试有效。<br />重置：站点补过额度或上游刚恢复时用，旧黑名单不该继续挡着。</p>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header"><h3 class="card-title">新增站点</h3><span class="rg-hint">补一个上游供应商</span></div>
+              <div class="card-body">
                 <div class="formgroup">
-                  <div class="formrow">
-                    <div class="fl"><b>组 id</b><span>配置里的键名，字母数字下划线</span></div>
-                    <div class="fr"><input class="input mono" id="nId" placeholder="my_site_com" /></div>
-                  </div>
-                  <div class="formrow">
-                    <div class="fl"><b>入口路径</b><span>留空自动用 /组id</span></div>
-                    <div class="fr"><input class="input mono" id="nPath" placeholder="/my-site" /></div>
-                  </div>
-                  <div class="formrow">
-                    <div class="fl"><b>Base URL</b><span>如 https://api.example.com/v1</span></div>
-                    <div class="fr"><input class="input mono" id="nBase" placeholder="https://api.example.com/v1" /></div>
-                  </div>
-                  <div class="formrow">
-                    <div class="fl"><b>层级</b><span>快速站会被优先挑</span></div>
-                    <div class="fr">
-                      <div class="seg" id="nTier">
-                        <button data-tier="fast">快速</button>
-                        <button data-tier="normal">普通</button>
-                        <button data-tier="slow">慢速</button>
-                      </div>
-                    </div>
-                  </div>
-                  <div class="formrow">
-                    <div class="fl"><b>首个账号</b><span>留空稍后再补也行</span></div>
-                    <div class="fr"><input class="input mono" id="nAcct" placeholder="main" /></div>
-                  </div>
-                  <div class="formrow">
-                    <div class="fl"><b>密钥</b><span>sk-…</span></div>
-                    <div class="fr"><input class="input mono" id="nKey" placeholder="sk-..." /></div>
-                  </div>
+                  <div class="formrow"><div class="fl"><b>组 id</b><span>配置里的键名</span></div><div class="fr"><input class="input mono" id="nId" placeholder="my_site_com" /></div></div>
+                  <div class="formrow"><div class="fl"><b>入口路径</b><span>留空自动用 /组id</span></div><div class="fr"><input class="input mono" id="nPath" placeholder="/my-site" /></div></div>
+                  <div class="formrow"><div class="fl"><b>Base URL</b><span>如 https://api.example.com/v1</span></div><div class="fr"><input class="input mono" id="nBase" placeholder="https://api.example.com/v1" /></div></div>
+                  <div class="formrow"><div class="fl"><b>层级</b><span>快速站会被优先挑</span></div><div class="fr"><div class="seg" id="nTier">
+                    <button data-tier="fast">快速</button><button data-tier="normal" class="is-on">普通</button><button data-tier="slow">慢速</button>
+                  </div></div></div>
+                  <div class="formrow"><div class="fl"><b>首个账号</b><span>留空稍后再补也行</span></div><div class="fr"><input class="input mono" id="nAcct" placeholder="main" /></div></div>
+                  <div class="formrow"><div class="fl"><b>密钥</b><span>sk-…</span></div><div class="fr"><input class="input mono" id="nKey" placeholder="sk-..." /></div></div>
                 </div>
-                <div class="btnrow mt8">
+                <div class="btnrow">
                   <button class="btn btn-primary" id="nAdd">添加站点</button>
-                  <span class="hint small dim" id="nHint">写入前会自动备份配置</span>
+                  <span class="rg-hint" id="nHint">写入前会自动备份配置</span>
                 </div>
               </div>
             </div>
 
             <div class="card">
-              <div class="card-h"><h3>能力快照</h3><span class="hint">实测哪家真能出字</span></div>
-              <div class="card-b">
+              <div class="card-header"><h3 class="card-title">能力快照</h3><span class="rg-hint">实测哪家真能出字</span></div>
+              <div class="card-body">
                 <div class="kvlist" id="sCaps"></div>
                 <div class="formrow">
-                  <div class="fl"><b>补测模型</b><span>真实打一轮上游，几百到上千次</span></div>
-                  <div class="fr" style="max-width:240px;width:100%">
+                  <div class="fl"><b>补测模型</b><span>真实打一轮上游</span></div>
+                  <div class="fr rg-inline">
                     <input class="input mono" id="kModel" list="kHot" placeholder="gpt-5.6-terra" />
                     <datalist id="kHot"></datalist>
-                    <button class="btn btn-sm" id="kRun" title="对这个模型跑一轮探测">补测</button>
+                    <button class="btn btn-sm btn-outline-secondary" id="kRun">补测</button>
                   </div>
                 </div>
-                <div id="kHint" class="hint small dim mt8">—</div>
+                <div id="kHint" class="rg-hint mt8">—</div>
               </div>
-            </div>
-
-            <div class="card">
-              <div class="card-h"><h3>内核</h3></div>
-              <div class="card-b" id="sKernel"></div>
             </div>
           </div>
         </div>
@@ -462,7 +406,7 @@
 
     </div>
 
-    <footer class="statusbar">
+    <footer class="rg-status">
       <span><i class="dot" id="sbDot"></i><b id="sbState">连接中</b></span>
       <span id="sbReq">—</span>
       <span id="sbPool">—</span>
@@ -472,28 +416,18 @@
   </main>
 </div>
 
-<!-- 检查器 -->
 <div class="scrim" id="scrim"></div>
 <aside class="inspector" id="inspector">
   <div class="insp-h">
-    <div>
-      <h3 id="inspTitle">站点</h3>
-      <p id="inspSub">—</p>
-    </div>
+    <div><h3 id="inspTitle">站点</h3><p id="inspSub">—</p></div>
     <div class="grow"></div>
-    <button class="iconbtn" id="inspClose" title="关闭">
-      <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
-    </button>
+    <button class="rg-iconbtn" id="inspClose" title="关闭"><svg class="icon"><use href="#i-x"/></svg></button>
   </div>
   <div class="insp-b" id="inspBody"></div>
 </aside>
 
-<!-- 命令面板 -->
 <div class="palette" id="palette">
-  <div class="pal-in">
-    <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
-    <input id="palInput" placeholder="跳转、执行命令，或搜索站点" autocomplete="off" />
-  </div>
+  <div class="pal-in"><svg class="icon"><use href="#i-search"/></svg><input id="palInput" placeholder="跳转、执行命令，或搜索站点" autocomplete="off" /></div>
   <div class="pal-list" id="palList"></div>
 </div>
 
