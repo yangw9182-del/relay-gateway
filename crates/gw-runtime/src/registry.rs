@@ -261,8 +261,18 @@ impl GroupView {
 
 /// 配置快照。
 pub struct Snapshot {
+    /// 顶层标量字段（entry_key / balance_pool / …）。
+    ///
+    /// **`cfg.groups` 在这里是空的**：组的原始 `Value` 树只保留解析失败的残条
+    /// （见 `raw_parsed`），成功解析的组只以 `GroupView` 形式存在一份。
+    /// 1.5 万组时，"Value 树 + 解析结构"两份并存要多吃几十 MB，而写盘时可以
+    /// 由 `GroupView::cfg` 无损序列化回去（`roundtrip` 子命令逐字段校验过）。
     pub cfg: GatewayConfig,
     pub groups: Vec<Arc<GroupView>>,
+    /// 配置文件里"组"的总条数（含解析失败被跳过的），写入护栏用它判掉残。
+    pub raw_groups: usize,
+    /// 解析失败被跳过的组原始值（正常配置下为空；留着是为了写盘时不丢数据）。
+    pub unparsed: Vec<(String, Value)>,
     pub path_index: HashMap<String, usize>,
     model_index: HashMap<String, Vec<usize>>,
     pub canonical_models: Vec<String>,
@@ -292,6 +302,29 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// 把内存里的组视图拼回完整配置（写盘 / 交给 Python 侧用）。
+    ///
+    /// 解析成功的组按原顺序由 `GroupView::cfg` 序列化回去（`extra` 收了所有
+    /// 未识别字段，因此是无损的）；解析失败的组用原始 `Value` 原样补回，
+    /// 宁可让它继续坏着，也不能因为"Rust 看不懂"就把用户的配置删掉。
+    pub fn to_config(&self) -> GatewayConfig {
+        let mut cfg = self.cfg.clone();
+        let mut map: serde_json::Map<String, Value> = serde_json::Map::with_capacity(self.groups.len());
+        for g in &self.groups {
+            match serde_json::to_value(&g.cfg) {
+                Ok(v) => {
+                    map.insert(g.id.clone(), v);
+                }
+                Err(e) => tracing::warn!(group = %g.id, error = %e, "组序列化失败，写盘时跳过"),
+            }
+        }
+        for (id, raw) in &self.unparsed {
+            map.insert(id.clone(), raw.clone());
+        }
+        cfg.groups = map;
+        cfg
+    }
+
     pub fn group(&self, gid: &str) -> Option<&Arc<GroupView>> {
         self.path_index
             .get(gid)
@@ -611,21 +644,27 @@ fn file_mtime(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-fn build_snapshot(cfg: GatewayConfig, source: PathBuf, mtime: u64) -> Snapshot {
+fn build_snapshot(mut cfg: GatewayConfig, source: PathBuf, mtime: u64) -> Snapshot {
     // 先载入站方真实清单：组的 `match_model` 要用它把客户端模型名
     // 映射成站内真实写法（带版本尾巴/前缀的那种）。
     let inventory = load_inventory(&source);
-    let mut groups = Vec::with_capacity(cfg.groups.len());
-    let mut path_index = HashMap::with_capacity(cfg.groups.len());
-    for (id, raw) in &cfg.groups {
+    let raw_groups = cfg.groups.len();
+    // 把组的 Value 树整体搬出来（不是 clone），解析完就丢弃：
+    // 同一份组配置只留 `GroupView` 一份，内存直接省下几十 MB。
+    let raws = std::mem::take(&mut cfg.groups);
+    let mut groups = Vec::with_capacity(raws.len());
+    let mut path_index = HashMap::with_capacity(raws.len() * 2);
+    let mut unparsed: Vec<(String, Value)> = Vec::new();
+    for (id, raw) in raws {
         let parsed: Group = match serde_json::from_value(raw.clone()) {
             Ok(g) => g,
             Err(e) => {
                 tracing::warn!(group = %id, error = %e, "组配置解析失败，跳过");
+                unparsed.push((id, raw));
                 continue;
             }
         };
-        let inv = inventory.as_ref().and_then(|m| m.get(id)).cloned();
+        let inv = inventory.as_ref().and_then(|m| m.get(&id)).cloned();
         let view = Arc::new(GroupView::build(id.clone(), parsed, inv));
         let idx = groups.len();
         if let Some(p) = view.path.clone() {
@@ -634,6 +673,7 @@ fn build_snapshot(cfg: GatewayConfig, source: PathBuf, mtime: u64) -> Snapshot {
         path_index.entry(id.clone()).or_insert(idx);
         groups.push(view);
     }
+    drop(inventory);
 
     // 模型索引：声明了模型的组
     let mut model_index: HashMap<String, Vec<usize>> = HashMap::with_capacity(groups.len() * 4);
@@ -752,6 +792,8 @@ fn build_snapshot(cfg: GatewayConfig, source: PathBuf, mtime: u64) -> Snapshot {
     Snapshot {
         cfg,
         groups,
+        raw_groups,
+        unparsed,
         path_index,
         model_index,
         no_manifest,
@@ -842,7 +884,8 @@ impl Registry {
         }
 
         let new_n = cfg.groups.len();
-        let old_n = cur.cfg.groups.len();
+        // 旧快照的组 Value 树已丢弃，只能数一下视图 + 解析失败残条
+        let old_n = cur.raw_groups;
         if old_n >= 200 && new_n * 100 < old_n * 98 {
             anyhow::bail!(
                 "拒绝写入配置：组数从 {old_n} 掉到 {new_n}，疑似配置被读残"
@@ -878,7 +921,7 @@ impl Registry {
     where
         F: FnOnce(&mut GatewayConfig),
     {
-        let mut cfg = self.snapshot().cfg.clone();
+        let mut cfg = self.snapshot().to_config();
         f(&mut cfg);
         self.replace(cfg)
     }

@@ -1520,7 +1520,7 @@ pub async fn reload(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
     match gw_runtime::registry::Snapshot::load(ctx.registry.path()) {
         Ok(snap) => {
             let n = snap.groups.len();
-            let _ = ctx.registry.replace(snap.cfg.clone());
+            let _ = ctx.registry.replace(snap.to_config());
             Json(json!({"ok": true, "groups": n})).into_response()
         }
         Err(e) => api_error(

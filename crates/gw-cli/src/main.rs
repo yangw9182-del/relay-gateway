@@ -82,7 +82,7 @@ fn main() -> anyhow::Result<()> {
         let raw = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
         let orig: serde_json::Value = serde_json::from_slice(raw)?;
         let snap = gw_runtime::registry::Snapshot::load(&cfg.config_path)?;
-        let back = serde_json::to_value(&snap.cfg)?;
+        let back = serde_json::to_value(snap.to_config())?;
         let mut diffs = Vec::new();
         diff_value(&orig, &back, "", &mut diffs);
         println!("往返差异 {} 处", diffs.len());
