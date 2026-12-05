@@ -368,7 +368,7 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
                 "accounts": g.cfg.accounts.len(),
                 "accounts_enabled": g.n_enabled_accounts(),
                 "accounts_alive": live,
-                "models": g.model_names.len(),
+                "models": g.models.model_names.len(),
                 "inflight": gs.inflight.load(std::sync::atomic::Ordering::Relaxed),
                 "ok": gs.ok.load(std::sync::atomic::Ordering::Relaxed),
                 "fail": gs.fail.load(std::sync::atomic::Ordering::Relaxed),
@@ -400,6 +400,7 @@ pub async fn models_for_group(ctx: &Ctx, gid: &str) -> Response {
         return api_error(StatusCode::NOT_FOUND, "not_found", format!("组 {gid} 不存在"));
     };
     let data: Vec<Value> = g
+        .models
         .model_names
         .iter()
         .filter(|m| !gw_core::model::is_pseudo_model(m))
@@ -422,7 +423,7 @@ fn models_body(ctx: &Ctx, only_gid: Option<&str>) -> Value {
         if alive == 0 {
             continue;
         }
-        for m in &g.model_names {
+        for m in &g.models.model_names {
             if gw_core::model::is_pseudo_model(m) {
                 continue;
             }
@@ -532,7 +533,7 @@ pub async fn groups(
             "accounts": enabled_acc,
             "alive": alive,
             "cooled": cooled,
-            "models": g.model_names.len(),
+            "models": g.models.model_names.len(),
             "inflight": gs.inflight.load(std::sync::atomic::Ordering::Relaxed),
             "ok": gs.ok.load(std::sync::atomic::Ordering::Relaxed),
             "fail": gs.fail.load(std::sync::atomic::Ordering::Relaxed),
@@ -594,7 +595,7 @@ pub async fn group_detail(State(ctx): State<Ctx>, Path(gid): Path<String>) -> Re
         "default": g.cfg.default_model(),
         "note": g.cfg.note,
         "model_rules": g.cfg.model_rules,
-        "models": g.model_names,
+        "models": g.models.model_names,
         "rewrite": g.cfg.model_rewrite,
         "accounts": accts,
     }))
@@ -653,22 +654,20 @@ fn checkin_status_body(ctx: &Ctx) -> Json<Value> {
     let sum = ctx.checkin_state.summary();
     let mut recent: Vec<Value> = Vec::new();
     for (name, v) in &state.sites {
-        let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(false);
-        let day = v.get("day").and_then(|d| d.as_str()).unwrap_or("");
         // `last_run` 是本地时间字符串；只有近期跑过的才进"最近记录"
-        let ts = parse_local_secs(v.get("last_run").and_then(|s| s.as_str()).unwrap_or(""))
-            .unwrap_or(0);
+        let ts = parse_local_secs(v.last_run.as_str()).unwrap_or(0);
         if ts > 0 && now_s.saturating_sub(ts) < 7 * 86_400 {
             // 面板要按「今天」标记，得把 day 一起给出去，否则跨零点后
             // 昨天成功的记录会被当成本轮结果。
+            let day = v.day.as_str();
             recent.push(json!({
                 "name": name,
-                "ok": ok,
-                "message": v.get("msg"),
+                "ok": v.ok,
+                "message": v.msg,
                 "ts": ts,
                 "day": day,
                 "today": !day.is_empty() && day == today,
-                "today_in": v.get("today_in"),
+                "today_in": v.today_in,
             }));
         }
     }
@@ -676,7 +675,7 @@ fn checkin_status_body(ctx: &Ctx) -> Json<Value> {
     recent.truncate(300);
     Json(json!({
         "sites": sites,
-        "state_sites": state.sites.len(),
+        "state_sites": state.total(),
         "ok_today": sum.ok_today,
         "failing": sum.failing,
         "today_in": sum.today_in,
@@ -710,40 +709,22 @@ pub async fn checkin_manual(State(ctx): State<Ctx>, headers: HeaderMap) -> Respo
         if s.gateway_skip || s.checkin_enabled == Some(false) {
             continue;
         }
-        let ts_checkin = s
-            .extra
-            .get("ts_checkin")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let ts_checkin = s.ts_checkin;
         if !ts_checkin {
             continue;
         }
         let st = state.sites.get(&s.name);
-        let done = st
-            .and_then(|v| v.get("ok"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-            && st
-                .and_then(|v| v.get("day"))
-                .and_then(Value::as_str)
-                .map(|d| d == today)
-                .unwrap_or(false);
-        if done {
+        if st.is_some_and(|v| v.done_on(&today)) {
             continue;
         }
         let acc0 = s.accounts.first();
-        let msg = st
-            .and_then(|v| v.get("msg"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let msg = st.map(|v| v.msg.as_str()).unwrap_or("");
         out.push(json!({
             "name": s.name,
             "base_url": s.base_url,
             "login_page": s
-                .extra
-                .get("login_page")
-                .and_then(Value::as_str)
-                .map(str::to_string)
+                .login_page
+                .clone()
                 .unwrap_or_else(|| format!("{}/sign-in", s.base_url.trim_end_matches('/'))),
             "username": acc0.map(|a| a.username.clone()).unwrap_or_else(|| s.account.clone()),
             "password": acc0.map(|a| a.password.clone()).unwrap_or_default(),
@@ -876,14 +857,10 @@ pub async fn checkin_sites(
     let mut matched: Vec<Value> = Vec::new();
     for s in cfg.sites.iter() {
         let st = state.sites.get(&s.name);
-        let skip = ctx.checkin_state.should_skip(&s.name, now_s, &today);
-        let ok = st.and_then(|v| v.get("ok")).and_then(Value::as_bool);
-        let done_today = ok == Some(true)
-            && st
-                .and_then(|v| v.get("day"))
-                .and_then(|d| d.as_str())
-                .map(|d| d == today)
-                .unwrap_or(false);
+        // 快照在手，直接判，不必每站回状态仓库抢一次锁
+        let skip = gw_runtime::checkin::should_skip_site(&state, &s.name, now_s, &today);
+        let ok = st.map(|v| v.ok);
+        let done_today = st.is_some_and(|v| v.done_on(&today));
         let keep = match filter.as_str() {
             "skip" => skip,
             "todo" => !skip && !done_today,
@@ -910,13 +887,9 @@ pub async fn checkin_sites(
             "skip": skip,
             "done_today": done_today,
             "ok": ok,
-            "msg": st.and_then(|v| v.get("msg")),
-            "today_in": st.and_then(|v| v.get("today_in")),
-            "cool_left_s": st
-                .and_then(|v| v.get("cooldown_until"))
-                .and_then(Value::as_u64)
-                .map(|t| t.saturating_sub(now_s))
-                .unwrap_or(0),
+            "msg": st.map(|v| v.msg.as_str()).unwrap_or(""),
+            "today_in": st.map(|v| v.today_in).unwrap_or(0.0),
+            "cool_left_s": st.map(|v| v.cool_left(now_s)).unwrap_or(0),
         }));
         // 只看第一页时没必要把 2.9 万站全扫一遍：多留一条用来判断"还有更多"
         if filter == "all" && needle.is_empty() && matched.len() >= offset + limit + 1 {
@@ -1670,9 +1643,7 @@ pub async fn run_checkin(
         }
         if force {
             if let Some(v) = ctx.checkin_state.get(&site.name) {
-                let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(false);
-                let day = v.get("day").and_then(|d| d.as_str()).unwrap_or("");
-                if ok && day == today && !only.iter().any(|n| n == &site.name) {
+                if v.done_on(&today) && !only.iter().any(|n| n == &site.name) {
                     skipped += 1;
                     continue;
                 }

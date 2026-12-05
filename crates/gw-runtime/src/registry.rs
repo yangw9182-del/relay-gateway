@@ -12,17 +12,16 @@ use std::sync::Arc;
 use gw_core::config::{GatewayConfig, Group};
 use gw_core::model::{key_set, model_key};
 use parking_lot::RwLock;
+use serde::Deserialize;
 use serde_json::Value;
 
-/// 一个组的只读快照（一次请求反复读，避免重复解析 JSON）。
-#[derive(Debug)]
-pub struct GroupView {
-    pub id: String,
-    pub cfg: Group,
-    pub enabled: bool,
-    pub path: Option<String>,
-    pub chat_url: String,
-    pub models_url: String,
+/// 一个组的模型清单。
+///
+/// 单独打包成一层是为了**跨组共享**：1.5 万组里只有约 1200 种"模型清单签名"，
+/// 其中 1.16 万组连一条模型声明都没有。逐组各存一份 `HashSet`/`Vec`/`HashMap`
+/// 要吃掉十几 MB 的哈希桶和重复字符串；按内容去重后同一份只留一个实例。
+#[derive(Debug, Default)]
+pub struct GroupModels {
     /// 该组认识的模型 key（站方清单 ∪ 账号声明 ∪ 改写目标）
     pub known_keys: HashSet<String>,
     /// 该组对外可用的模型名（用于 /v1/models 汇总）
@@ -36,8 +35,70 @@ pub struct GroupView {
     pub inv_keys: HashMap<String, String>,
 }
 
+/// 按内容去重模型清单的池子（只在构建快照时使用，构建完即可丢弃）。
+#[derive(Default)]
+pub struct ModelsDedup {
+    table: HashMap<u64, Vec<Arc<GroupModels>>>,
+}
+
+impl ModelsDedup {
+    /// 内容相同返回同一个 `Arc`；哈希只用来分桶，命中后仍做全字段比对，
+    /// 所以不存在"哈希碰撞把两份不同清单合成一份"的风险。
+    pub fn intern(&mut self, m: GroupModels) -> Arc<GroupModels> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut ks: Vec<&String> = m.known_keys.iter().collect();
+        ks.sort();
+        ks.hash(&mut h);
+        m.model_names.hash(&mut h);
+        let mut rk: Vec<(&String, &String)> = m.rewrite_keys.iter().collect();
+        rk.sort();
+        rk.hash(&mut h);
+        let mut ik: Vec<(&String, &String)> = m.inv_keys.iter().collect();
+        ik.sort();
+        ik.hash(&mut h);
+        let h = h.finish();
+        if let Some(cands) = self.table.get(&h) {
+            for c in cands {
+                if c.known_keys == m.known_keys
+                    && c.model_names == m.model_names
+                    && c.rewrite_keys == m.rewrite_keys
+                    && c.inv_keys == m.inv_keys
+                {
+                    return c.clone();
+                }
+            }
+        }
+        let arc = Arc::new(m);
+        self.table.entry(h).or_default().push(arc.clone());
+        arc
+    }
+
+    pub fn distinct(&self) -> usize {
+        self.table.values().map(|v| v.len()).sum()
+    }
+}
+
+/// 一个组的只读快照（一次请求反复读，避免重复解析 JSON）。
+#[derive(Debug)]
+pub struct GroupView {
+    pub id: String,
+    pub cfg: Group,
+    pub enabled: bool,
+    pub path: Option<String>,
+    pub chat_url: String,
+    pub models_url: String,
+    /// 模型清单（与内容相同的其它组共享同一个实例）
+    pub models: Arc<GroupModels>,
+}
+
 impl GroupView {
-    fn build(id: String, cfg: Group, inv: Option<HashMap<String, String>>) -> Self {
+    fn build(
+        id: String,
+        cfg: Group,
+        inv: Option<HashMap<String, String>>,
+        dedup: &mut ModelsDedup,
+    ) -> Self {
         let enabled = cfg.is_enabled();
         let path = cfg.route_path();
         let chat_url = cfg.chat_url();
@@ -80,6 +141,13 @@ impl GroupView {
             known_keys.insert(k.clone());
         }
 
+        let models = dedup.intern(GroupModels {
+            known_keys,
+            model_names: names,
+            rewrite_keys,
+            inv_keys,
+        });
+
         Self {
             id,
             cfg,
@@ -87,25 +155,23 @@ impl GroupView {
             path,
             chat_url,
             models_url,
-            known_keys,
-            model_names: names,
-            rewrite_keys,
-            inv_keys,
+            models,
         }
     }
 
     /// 站方 `/models` 清单里这个模型的真实写法（`inv_map`）。
     pub fn inv_map(&self, model: &str) -> Option<&str> {
-        if self.inv_keys.is_empty() {
+        let inv_keys = &self.models.inv_keys;
+        if inv_keys.is_empty() {
             return None;
         }
         let k = model_key(model);
-        if let Some(hit) = self.inv_keys.get(&k) {
+        if let Some(hit) = inv_keys.get(&k) {
             return Some(hit.as_str());
         }
         let vk = gw_core::model::strip_version_tail(&k);
         let gk = gw_core::model::grade_key(&k);
-        for (ik, iv) in &self.inv_keys {
+        for (ik, iv) in inv_keys {
             if gw_core::model::strip_version_tail(ik) == vk || gw_core::model::grade_key(ik) == gk {
                 return Some(iv.as_str());
             }
@@ -127,11 +193,12 @@ impl GroupView {
 
     /// 该组是否"声明"了这个模型（不做通配判断）。
     pub fn claims_model(&self, model: &str) -> bool {
-        if self.known_keys.is_empty() {
+        let known = &self.models.known_keys;
+        if known.is_empty() {
             return false;
         }
         let k = model_key(model);
-        if self.known_keys.contains(&k) {
+        if known.contains(&k) {
             return true;
         }
         if let Some(w) = self.wildcard_rule(model) {
@@ -234,12 +301,12 @@ impl GroupView {
         }
 
         // 模型改写映射（含版本尾巴通配）
-        if let Some(dst) = self.rewrite_keys.get(&k) {
+        if let Some(dst) = self.models.rewrite_keys.get(&k) {
             return Some(dst.clone());
         }
         let sk = model_key(&gw_core::model::strip_version_tail(model));
         if !sk.is_empty() {
-            for (src_key, dst) in &self.rewrite_keys {
+            for (src_key, dst) in &self.models.rewrite_keys {
                 if src_key == &sk {
                     return Some(dst.clone());
                 }
@@ -252,7 +319,7 @@ impl GroupView {
         }
 
         // 两边都没有清单 = 视为任意模型都支持（兼容老配置/自建站）
-        if self.known_keys.is_empty() {
+        if self.models.known_keys.is_empty() {
             return Some(model.to_string());
         }
         None
@@ -323,6 +390,15 @@ impl Snapshot {
         }
         cfg.groups = map;
         cfg
+    }
+
+    /// 诊断用：`model_index` 的键数与条目总数。
+    pub fn model_index_len(&self) -> usize {
+        self.model_index.len()
+    }
+
+    pub fn model_index_capacity(&self) -> usize {
+        self.model_index.values().map(|v| v.len()).sum()
     }
 
     pub fn group(&self, gid: &str) -> Option<&Arc<GroupView>> {
@@ -597,23 +673,44 @@ fn load_inventory(source: &Path) -> Option<HashMap<String, HashMap<String, Strin
     let path = dir.join("models_inventory.json");
     let raw = std::fs::read(&path).ok()?;
     let raw = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
-    let v: Value = serde_json::from_slice(raw).ok()?;
-    let groups = v.get("groups")?.as_object()?;
+    // 只反序列化 `models` 一个字段：整份 7 MB 的 Value 树在 1.8 万组时要多吃
+    // 八十多 MB，而构建峰值正是最容易触发 OOM 的时刻。`code`/`err`/`hdr`/`at`
+    // 这些字段这里根本不用，交给 serde 直接跳过。
+    #[derive(Deserialize)]
+    struct InvFile {
+        #[serde(default)]
+        groups: HashMap<String, InvRec>,
+    }
+    #[derive(Deserialize)]
+    struct InvRec {
+        #[serde(default)]
+        models: Vec<InvItem>,
+    }
+    /// 清单元素两种写法：纯字符串或 `{"id": "..."}`。
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum InvItem {
+        Str(String),
+        Obj(InvObj),
+    }
+    #[derive(Deserialize)]
+    struct InvObj {
+        #[serde(default)]
+        id: String,
+    }
+    let mut file: InvFile = serde_json::from_slice(raw).ok()?;
+    let mut groups = std::mem::take(&mut file.groups);
     let mut out: HashMap<String, HashMap<String, String>> = HashMap::with_capacity(groups.len());
     let mut total = 0usize;
-    for (gid, rec) in groups {
-        let Some(arr) = rec.get("models").and_then(Value::as_array) else {
-            continue;
-        };
-        if arr.is_empty() {
+    for (gid, rec) in groups.drain() {
+        if rec.models.is_empty() {
             continue;
         }
-        let mut m: HashMap<String, String> = HashMap::with_capacity(arr.len());
-        for item in arr {
+        let mut m: HashMap<String, String> = HashMap::with_capacity(rec.models.len());
+        for item in &rec.models {
             let name = match item {
-                Value::String(s) => s.as_str(),
-                Value::Object(o) => o.get("id").and_then(Value::as_str).unwrap_or(""),
-                _ => "",
+                InvItem::Str(s) => s.as_str(),
+                InvItem::Obj(o) => o.id.as_str(),
             };
             let k = model_key(name);
             if k.is_empty() {
@@ -623,7 +720,7 @@ fn load_inventory(source: &Path) -> Option<HashMap<String, HashMap<String, Strin
         }
         total += m.len();
         if !m.is_empty() {
-            out.insert(gid.clone(), m);
+            out.insert(gid, m);
         }
     }
     tracing::info!(
@@ -647,7 +744,11 @@ fn file_mtime(path: &Path) -> u64 {
 fn build_snapshot(mut cfg: GatewayConfig, source: PathBuf, mtime: u64) -> Snapshot {
     // 先载入站方真实清单：组的 `match_model` 要用它把客户端模型名
     // 映射成站内真实写法（带版本尾巴/前缀的那种）。
-    let inventory = load_inventory(&source);
+    #[cfg(feature = "memprof")]
+    crate::memprof::mark("进入 build_snapshot");
+    let mut inventory = load_inventory(&source);
+    #[cfg(feature = "memprof")]
+    crate::memprof::mark("读完 inventory");
     let raw_groups = cfg.groups.len();
     // 把组的 Value 树整体搬出来（不是 clone），解析完就丢弃：
     // 同一份组配置只留 `GroupView` 一份，内存直接省下几十 MB。
@@ -655,8 +756,12 @@ fn build_snapshot(mut cfg: GatewayConfig, source: PathBuf, mtime: u64) -> Snapsh
     let mut groups = Vec::with_capacity(raws.len());
     let mut path_index = HashMap::with_capacity(raws.len() * 2);
     let mut unparsed: Vec<(String, Value)> = Vec::new();
+    let mut dedup = ModelsDedup::default();
     for (id, raw) in raws {
-        let parsed: Group = match serde_json::from_value(raw.clone()) {
+        // 用 `&Value` 反序列化而不是 `raw.clone()`：15483 组时逐组克隆 Value 树
+        // 会让构建峰值多出几十 MB，而克隆的唯一用途只是解析失败时把原值留下。
+        let parsed: Result<Group, _> = Group::deserialize(&raw);
+        let parsed: Group = match parsed {
             Ok(g) => g,
             Err(e) => {
                 tracing::warn!(group = %id, error = %e, "组配置解析失败，跳过");
@@ -664,8 +769,10 @@ fn build_snapshot(mut cfg: GatewayConfig, source: PathBuf, mtime: u64) -> Snapsh
                 continue;
             }
         };
-        let inv = inventory.as_ref().and_then(|m| m.get(&id)).cloned();
-        let view = Arc::new(GroupView::build(id.clone(), parsed, inv));
+        // 用 remove 而不是 cloned：逐组克隆一份 `HashMap` 会把清单整份复制，
+        // 1.5 万组时构建峰值要多出几十 MB，而这份清单解析完就没人要了。
+        let inv = inventory.as_mut().and_then(|m| m.remove(&id));
+        let view = Arc::new(GroupView::build(id.clone(), parsed, inv, &mut dedup));
         let idx = groups.len();
         if let Some(p) = view.path.clone() {
             path_index.entry(p).or_insert(idx);
@@ -674,6 +781,8 @@ fn build_snapshot(mut cfg: GatewayConfig, source: PathBuf, mtime: u64) -> Snapsh
         groups.push(view);
     }
     drop(inventory);
+    #[cfg(feature = "memprof")]
+    crate::memprof::mark("建完 GroupView");
 
     // 模型索引：声明了模型的组
     let mut model_index: HashMap<String, Vec<usize>> = HashMap::with_capacity(groups.len() * 4);
@@ -681,10 +790,10 @@ fn build_snapshot(mut cfg: GatewayConfig, source: PathBuf, mtime: u64) -> Snapsh
         if !g.enabled {
             continue;
         }
-        for k in &g.known_keys {
+        for k in &g.models.known_keys {
             model_index.entry(k.clone()).or_default().push(i);
         }
-        for k in g.rewrite_keys.keys() {
+        for k in g.models.rewrite_keys.keys() {
             if !k.is_empty() {
                 model_index.entry(k.clone()).or_default().push(i);
             }
@@ -695,17 +804,21 @@ fn build_snapshot(mut cfg: GatewayConfig, source: PathBuf, mtime: u64) -> Snapsh
         v.sort_unstable();
         v.dedup();
     }
+    #[cfg(feature = "memprof")]
+    crate::memprof::mark("建完 model_index");
 
     // 对外展示的规范模型名
     let mut canonical: Vec<String> = groups
         .iter()
         .filter(|g| g.enabled)
-        .flat_map(|g| g.model_names.clone())
+        .flat_map(|g| g.models.model_names.clone())
         .collect();
     canonical.retain(|m| !gw_core::model::is_pseudo_model(m));
     canonical.sort();
     canonical.dedup();
 
+    #[cfg(feature = "memprof")]
+    crate::memprof::mark("建完 canonical");
     let mut alias_map: Vec<(String, Vec<String>)> = Vec::new();
     if let Some(al) = cfg.model_aliases.as_ref() {
         for (src, v) in al {
@@ -731,7 +844,7 @@ fn build_snapshot(mut cfg: GatewayConfig, source: PathBuf, mtime: u64) -> Snapsh
     let no_manifest: Vec<usize> = groups
         .iter()
         .enumerate()
-        .filter(|(_, g)| g.enabled && g.known_keys.is_empty() && g.cfg.accounts.iter().any(|a| a.is_enabled()))
+        .filter(|(_, g)| g.enabled && g.models.known_keys.is_empty() && g.cfg.accounts.iter().any(|a| a.is_enabled()))
         .map(|(i, _)| i)
         .collect();
     let wildcard_groups: Vec<usize> = groups
@@ -750,10 +863,10 @@ fn build_snapshot(mut cfg: GatewayConfig, source: PathBuf, mtime: u64) -> Snapsh
     // known_models：配置声明 + 站方真实清单（已并进 known_keys）
     let mut known_models: HashSet<String> = HashSet::with_capacity(16384);
     for g in groups.iter().filter(|g| g.enabled) {
-        for k in &g.known_keys {
+        for k in &g.models.known_keys {
             known_models.insert(k.clone());
         }
-        for k in g.rewrite_keys.keys() {
+        for k in g.models.rewrite_keys.keys() {
             if !k.is_empty() {
                 known_models.insert(k.clone());
             }

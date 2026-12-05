@@ -205,8 +205,8 @@ pub async fn chat_completions(
     // 等于任何错名字都算"有货"，请求会逐个撞遍上游直到超时。
     let any_available = if let Some(g) = group {
         g.match_model(&model, usize::MAX, true).is_some()
-            || g.known_keys.is_empty()
-            || g.known_keys.contains(&model_key(&model))
+            || g.models.known_keys.is_empty()
+            || g.models.known_keys.contains(&model_key(&model))
             || candidates.iter().any(|m| snap.model_known(m))
     } else {
         candidates.iter().any(|m| snap.model_known(m))
@@ -362,7 +362,7 @@ pub async fn chat_completions(
             .cfg
             .browser_headers
             .as_ref()
-            .and_then(serde_json::Value::as_bool)
+            .and_then(|v| v.as_bool())
             .unwrap_or(false);
         ureq.sdk_version = gw_core::fingerprint::account_profile(&g.cfg.accounts, &picked.acct_name);
         ureq.first_byte_timeout = Duration::from_secs(if stream { 20 } else { timeout });
@@ -647,7 +647,7 @@ pub async fn models(State(ctx): State<Ctx>) -> Response {
         if !g.enabled {
             continue;
         }
-        for name in &g.model_names {
+        for name in &g.models.model_names {
             if gw_core::model::is_pseudo_model(name) {
                 continue;
             }

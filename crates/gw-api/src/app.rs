@@ -49,11 +49,7 @@ impl App {
                 Err(e) => tracing::warn!(error = %e, "导入既有代理池失败（不影响启动）"),
             }
         }
-        let checkin = Arc::new(Checkiner {
-            config_path: cfg.checkin_config,
-            http: http.clone(),
-            running: std::sync::atomic::AtomicBool::new(false),
-        });
+        let checkin = Arc::new(Checkiner::new(cfg.checkin_config, http.clone()));
         let checkin_state = Arc::new(StateStore::open(&cfg.checkin_state));
         let caps = Arc::new(CapsDb::new(&cfg.caps_dir));
         if caps.exists() {

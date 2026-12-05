@@ -123,10 +123,10 @@ pub struct Group {
     /// 探测地址（/models）。历史配置里有布尔值（`probe: true` 表示"该组参与探测"），
     /// 因此按 `Value` 收，读的时候再解释。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub probe: Option<Value>,
+    pub probe: Option<Box<Value>>,
     /// 客户端未指定模型时使用的默认模型。同样容忍历史配置里的布尔值。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default: Option<Value>,
+    pub default: Option<Box<Value>>,
     #[serde(default)]
     pub accounts: Vec<Account>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -145,15 +145,15 @@ pub struct Group {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tags: Option<Value>,
+    pub tags: Option<Box<Value>>,
     /// 站方真实模型清单（同步脚本抓来的）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub upstream_models: Option<Value>,
+    pub upstream_models: Option<Box<Value>>,
     /// 组级模型声明（历史字段）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub models: Option<Value>,
+    pub models: Option<Box<Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_list: Option<Value>,
+    pub model_list: Option<Box<Value>>,
     /// glob 通配规则，命中即原名转发。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_rules: Option<Vec<String>>,
@@ -162,22 +162,22 @@ pub struct Group {
     pub model_rewrite: Option<Map<String, Value>>,
     /// 组级请求体补丁。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub extra_body: Option<Map<String, Value>>,
+    pub extra_body: Option<Box<Map<String, Value>>>,
     /// 逐模型请求体补丁（优先于组级）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub extra_body_by_model: Option<Map<String, Value>>,
+    pub extra_body_by_model: Option<Box<Map<String, Value>>>,
     /// 跨组兜底时的短超时（秒）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_timeout: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub daily_tokens: Option<Value>,
+    pub daily_tokens: Option<Box<Value>>,
     /// 浏览器伪装请求头。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub browser_headers: Option<Value>,
+    pub browser_headers: Option<Box<Value>>,
     /// 遗留字段：平铺的密钥列表。实际取值有两种形状：
     /// `["sk-..."]` 与 `[{"key":"...","label":"..."}]`，所以按 `Value` 收。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub keys: Option<Value>,
+    pub keys: Option<Box<Value>>,
     /// 其它未识别字段原样保留。
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -194,7 +194,7 @@ pub struct Account {
     pub enabled: Option<bool>,
     /// 该账号可用的模型清单。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub models: Option<Value>,
+    pub models: Option<Box<Value>>,
     /// 强制直连（不走代理）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct: Option<bool>,
@@ -205,7 +205,7 @@ pub struct Account {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub uid: Option<Value>,
+    pub uid: Option<Box<Value>>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -215,7 +215,7 @@ impl Account {
         self.enabled.unwrap_or(true) && !self.key.trim().is_empty()
     }
     pub fn models(&self) -> Vec<String> {
-        crate::model::as_model_list(self.models.as_ref())
+        crate::model::as_model_list(self.models.as_deref())
     }
 }
 
@@ -226,7 +226,7 @@ impl Group {
 
     /// 默认模型（容忍布尔/数字写法）。
     pub fn default_model(&self) -> Option<String> {
-        as_text(self.default.as_ref())
+        as_text(self.default.as_deref())
     }
 
     /// 入口前缀，统一成 `/xxx` 形式。
@@ -248,9 +248,9 @@ impl Group {
     }
 
     pub fn upstream_models(&self) -> Vec<String> {
-        let mut out = crate::model::as_model_list(self.upstream_models.as_ref());
-        out.extend(crate::model::as_model_list(self.models.as_ref()));
-        out.extend(crate::model::as_model_list(self.model_list.as_ref()));
+        let mut out = crate::model::as_model_list(self.upstream_models.as_deref());
+        out.extend(crate::model::as_model_list(self.models.as_deref()));
+        out.extend(crate::model::as_model_list(self.model_list.as_deref()));
         out.sort();
         out.dedup();
         out
@@ -280,7 +280,7 @@ impl Group {
 
     /// 探测地址：从对话地址推导，避免 base 不带 /v1 时打到 SPA 首页。
     pub fn models_url(&self) -> String {
-        if let Some(p) = as_text(self.probe.as_ref()) {
+        if let Some(p) = as_text(self.probe.as_deref()) {
             if p.to_lowercase().starts_with("http") {
                 return p;
             }
@@ -315,7 +315,7 @@ impl Group {
                 }
             }
         };
-        push(self.extra_body.as_ref());
+        push(self.extra_body.as_deref());
         if let Some(by) = self.extra_body_by_model.as_ref() {
             if let Some(Value::Object(m)) = by.get(real_model) {
                 push(Some(m));

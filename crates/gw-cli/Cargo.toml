@@ -17,3 +17,10 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 axum = { workspace = true }
+
+[dev-dependencies]
+serde = { workspace = true }
+
+[features]
+# 仅诊断用：装一个计数分配器，`gw-cli mem` 才能分阶段报内存
+memprof = ["gw-runtime/memprof"]

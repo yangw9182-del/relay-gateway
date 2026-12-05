@@ -1178,6 +1178,7 @@ dependencies = [
  "gw-api",
  "gw-core",
  "gw-runtime",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",

@@ -23,5 +23,9 @@ rusqlite = { workspace = true }
 regex = { workspace = true }
 chrono = { workspace = true }
 
+[features]
+# 仅诊断用：分阶段内存打点（gw-cli --features memprof 会开）
+memprof = []
+
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }

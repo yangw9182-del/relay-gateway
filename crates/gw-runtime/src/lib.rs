@@ -5,6 +5,7 @@
 
 pub mod caps;
 pub mod checkin;
+pub mod memprof;
 pub mod picker;
 pub mod probe;
 pub mod proxy;

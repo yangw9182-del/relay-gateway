@@ -432,7 +432,7 @@ pub async fn probe_model(
             g.cfg
                 .browser_headers
                 .as_ref()
-                .and_then(Value::as_bool)
+                .and_then(|v| v.as_bool())
                 .unwrap_or(false),
             real,
         ));
@@ -441,7 +441,7 @@ pub async fn probe_model(
     // 2) 上一轮 ok 的组复核（清单可能漏了它，但实测出过字）
     let prev_ok: Vec<String> = prev
         .iter()
-        .filter(|(_, v)| v.get("ok").and_then(Value::as_bool) == Some(true))
+        .filter(|(_, v)| v.get("ok").and_then(|v| v.as_bool()) == Some(true))
         .map(|(k, _)| k.clone())
         .collect();
     for gid in prev_ok {
@@ -472,7 +472,7 @@ pub async fn probe_model(
             g.cfg
                 .browser_headers
                 .as_ref()
-                .and_then(Value::as_bool)
+                .and_then(|v| v.as_bool())
                 .unwrap_or(false),
             real,
         ));
@@ -502,7 +502,7 @@ pub async fn probe_model(
                 g.cfg
                     .browser_headers
                     .as_ref()
-                    .and_then(Value::as_bool)
+                    .and_then(|v| v.as_bool())
                     .unwrap_or(false),
                 real,
             ));

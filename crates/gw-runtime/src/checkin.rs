@@ -11,14 +11,15 @@
 //! 2. **并发只用来跑请求，落盘必须串行**：每个 worker 只把结果塞队列，
 //!    主线程独占写盘。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::Value;
 
 /// 站点类型。
 pub fn site_kind(t: &str) -> &'static str {
@@ -29,13 +30,11 @@ pub fn site_kind(t: &str) -> &'static str {
     }
 }
 
-/// 签到配置（保留未知字段，便于与 Python 侧共存）。
+/// 签到配置（只读；Rust 侧从不回写本文件，改动一律走原始 `Value`）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CheckinConfig {
     #[serde(default)]
     pub sites: Vec<CheckinSite>,
-    #[serde(flatten)]
-    pub extra: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -50,16 +49,23 @@ pub struct CheckinSite {
     #[serde(default)]
     pub account: String,
     #[serde(default)]
-    pub note: String,
-    #[serde(default)]
     pub accounts: Vec<SiteAccount>,
     /// 该站同时是转发组时，签到额度和网关同源
     #[serde(default)]
     pub gateway_skip: bool,
     #[serde(default)]
     pub checkin_enabled: Option<bool>,
-    #[serde(flatten)]
-    pub extra: Map<String, Value>,
+    /// 站级单账号（`accounts` 为空时退化用它）
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    /// 需要打码签到的站（面板「待人工签到」清单的来源）
+    #[serde(default, rename = "ts_checkin")]
+    pub ts_checkin: bool,
+    /// 站方登录页，缺省按 `{base_url}/sign-in` 推
+    #[serde(default)]
+    pub login_page: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -68,12 +74,11 @@ pub struct SiteAccount {
     pub username: String,
     #[serde(default)]
     pub password: String,
+    /// 装箱：`Value` 本身 72 字节，乘 3.2 万个账号就是 4.6MB 纯结构开销。
     #[serde(default)]
-    pub user_id: Option<Value>,
+    pub user_id: Option<Box<Value>>,
     #[serde(default)]
-    pub header: Option<Value>,
-    #[serde(flatten)]
-    pub extra: Map<String, Value>,
+    pub header: Option<Box<Value>>,
 }
 
 /// 单站签到结果。
@@ -87,17 +92,369 @@ pub struct CheckinResult {
     pub ms: u64,
 }
 
-/// 签到状态：`{"sites": {name: {...}}}`，字段与 Python 版一致。
+/// 日期/时间字段。
+///
+/// Python 侧一律写 `"%Y-%m-%d %H:%M:%S"` 字符串，但历史文件里混进了 17 个
+/// epoch 浮点（`1795615137.365967`）。这里统一收成字符串：数字按本地时间格式化，
+/// 免得这些站的 `last_run` 因为格式不认识被当成"从没跑过"。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Text(pub Option<String>);
+
+impl Text {
+    pub fn as_str(&self) -> &str {
+        self.0.as_deref().unwrap_or("")
+    }
+    fn set(&mut self, s: &str) {
+        self.0 = Some(s.to_string());
+    }
+    fn is_none(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
+/// epoch 秒（可带小数）→ 本地时间字符串。
+fn epoch_text(v: f64) -> String {
+    let secs = v.floor() as i64;
+    chrono::DateTime::from_timestamp(secs, 0)
+        .map(|t| {
+            t.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+impl Serialize for Text {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match &self.0 {
+            Some(v) => s.serialize_str(v),
+            None => s.serialize_none(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Text {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Text;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("字符串或数字时间戳")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Text, E> {
+                Ok(Text(Some(v.to_string())))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Text, E> {
+                Ok(Text(Some(v)))
+            }
+            fn visit_none<E>(self) -> Result<Text, E> {
+                Ok(Text(None))
+            }
+            fn visit_unit<E>(self) -> Result<Text, E> {
+                Ok(Text(None))
+            }
+            fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<Text, D::Error> {
+                d.deserialize_any(V)
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Text, E> {
+                Ok(Text(Some(epoch_text(v as f64))))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Text, E> {
+                Ok(Text(Some(epoch_text(v as f64))))
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Text, E> {
+                Ok(Text(Some(epoch_text(v))))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+/// 单站状态。
+///
+/// 原来是 `Value` 树：2.77 万个站解析后要 **22MB** 堆（其中 2 万个还是空对象
+/// `{}`），面板每 5 秒轮询一次就要遍历它。改成强类型后每个有内容的站只要
+/// 几百字节，空壳站只留名字。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SiteState {
+    #[serde(skip_serializing_if = "Text::is_none")]
+    pub last_run: Text,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub msg: String,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub ms: u64,
+    #[serde(skip_serializing_if = "Text::is_none")]
+    pub day: Text,
+    #[serde(skip_serializing_if = "Text::is_none")]
+    pub fail_day: Text,
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub fail_n: u32,
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    pub today_in: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bal_base: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub balance: Option<f64>,
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    pub cooldown_until: f64,
+    #[serde(skip_serializing_if = "Text::is_none")]
+    pub cred_day: Text,
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub cred_n: u32,
+    #[serde(skip_serializing_if = "Text::is_none")]
+    pub trans_day: Text,
+    #[serde(skip_serializing_if = "Text::is_none")]
+    pub hum_day: Text,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_mode: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<AccState>,
+    /// 载入时判出的空壳（`{}`），只在装载阶段用，不落盘也不参与比较。
+    #[serde(skip)]
+    empty: bool,
+}
+
+impl SiteState {
+    /// 今天是否已签到成功。
+    pub fn done_on(&self, today: &str) -> bool {
+        self.ok && self.day.as_str() == today
+    }
+    /// 冷却还剩多少秒。
+    pub fn cool_left(&self, now: u64) -> u64 {
+        let until = if self.cooldown_until > 0.0 {
+            self.cooldown_until as u64
+        } else {
+            0
+        };
+        until.saturating_sub(now)
+    }
+}
+
+impl<'de> Deserialize<'de> for SiteState {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = SiteState;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("单站签到状态对象")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut m: A,
+            ) -> Result<SiteState, A::Error> {
+                let mut st = SiteState::default();
+                // 一个键都没有 → 这是 `{}` 空壳，只留名字，不占结构体
+                st.empty = true;
+                while let Some(k) = m.next_key::<String>()? {
+                    // 有任何键就不是空壳
+                    st.empty = false;
+                    match k.as_str() {
+                        "last_run" => st.last_run = m.next_value()?,
+                        "ok" => st.ok = m.next_value()?,
+                        "msg" => st.msg = m.next_value()?,
+                        "ms" => st.ms = m.next_value()?,
+                        "day" => st.day = m.next_value()?,
+                        "fail_day" => st.fail_day = m.next_value()?,
+                        "fail_n" => st.fail_n = m.next_value()?,
+                        "today_in" => st.today_in = m.next_value()?,
+                        "bal_base" => st.bal_base = m.next_value()?,
+                        "balance" => st.balance = m.next_value()?,
+                        "cooldown_until" => st.cooldown_until = m.next_value()?,
+                        "cred_day" => st.cred_day = m.next_value()?,
+                        "cred_n" => st.cred_n = m.next_value()?,
+                        "trans_day" => st.trans_day = m.next_value()?,
+                        "hum_day" => st.hum_day = m.next_value()?,
+                        "session_mode" => st.session_mode = m.next_value()?,
+                        "accounts" => st.accounts = m.next_value()?,
+                        _ => {
+                            let _: serde::de::IgnoredAny = m.next_value()?;
+                        }
+                    }
+                }
+                Ok(st)
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+/// 单账号状态（多账号站才有）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct CheckinState {
+pub struct AccState {
     #[serde(default)]
-    pub sites: BTreeMap<String, Value>,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idx: Option<i64>,
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub day: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub msg: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_mode: Option<String>,
+}
+
+/// 签到状态：`{"sites": {name: {...}}}`，字段与 Python 版一致。
+#[derive(Debug, Clone, Default)]
+pub struct CheckinState {
+    /// 有内容的站
+    pub sites: BTreeMap<String, SiteState>,
+    /// 空壳站的名字（历史文件里 2 万多个 `{}`）。只存名字，写回时仍按 `{}` 输出，
+    /// 这样站点计数、落盘形状和 Python 版完全一致，不为空壳付结构体开销。
+    pub empty: BTreeSet<String>,
+}
+
+impl CheckinState {
+    pub fn total(&self) -> usize {
+        self.sites.len() + self.empty.len()
+    }
+}
+
+impl Serialize for CheckinState {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut root = s.serialize_map(Some(1))?;
+        root.serialize_entry("sites", &SitesView {
+            sites: &self.sites,
+            empty: &self.empty,
+        })?;
+        root.end()
+    }
+}
+
+struct SitesView<'a> {
+    sites: &'a BTreeMap<String, SiteState>,
+    empty: &'a BTreeSet<String>,
+}
+
+struct EmptyObject;
+
+impl Serialize for EmptyObject {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        s.serialize_map(Some(0))?.end()
+    }
+}
+
+impl Serialize for SitesView<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut m = s.serialize_map(Some(self.sites.len() + self.empty.len()))?;
+        for (k, v) in self.sites {
+            m.serialize_entry(k, v)?;
+        }
+        for k in self.empty {
+            m.serialize_entry(k, &EmptyObject)?;
+        }
+        m.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for CheckinState {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Sites {
+            sites: BTreeMap<String, SiteState>,
+            empty: BTreeSet<String>,
+        }
+        impl Default for Sites {
+            fn default() -> Self {
+                Self {
+                    sites: BTreeMap::new(),
+                    empty: BTreeSet::new(),
+                }
+            }
+        }
+        impl<'de> Deserialize<'de> for Sites {
+            fn deserialize<D2: serde::Deserializer<'de>>(d: D2) -> Result<Self, D2::Error> {
+                struct V;
+                impl<'de> serde::de::Visitor<'de> for V {
+                    type Value = Sites;
+                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        f.write_str("站点状态映射")
+                    }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(
+                        self,
+                        mut m: A,
+                    ) -> Result<Sites, A::Error> {
+                        let mut out = Sites::default();
+                        while let Some(k) = m.next_key::<String>()? {
+                            let st: SiteState = m.next_value()?;
+                            if st.empty {
+                                out.empty.insert(k);
+                            } else {
+                                out.sites.insert(k, st);
+                            }
+                        }
+                        Ok(out)
+                    }
+                }
+                d.deserialize_map(V)
+            }
+        }
+        #[derive(Deserialize)]
+        struct Raw {
+            #[serde(default)]
+            sites: Sites,
+        }
+        let raw = Raw::deserialize(d)?;
+        Ok(CheckinState {
+            sites: raw.sites.sites,
+            empty: raw.sites.empty,
+        })
+    }
+}
+
+/// 是否应在自动轮里跳过该站（与 Python 版 `run_all` 的 skip 判定同口径）。
+///
+/// 做成自由函数是为了让只读路径（面板扫描 2.9 万站）拿着快照直接判，
+/// 不必每站去锁一次状态仓库。
+pub fn should_skip_site(state: &CheckinState, name: &str, now: u64, today: &str) -> bool {
+    let Some(v) = state.sites.get(name) else {
+        return false;
+    };
+    if v.cool_left(now) > 0 {
+        return true;
+    }
+    if v.done_on(today) {
+        return true;
+    }
+    // 凭据/域名已死：连续 3 天登录失败
+    if v.cred_n >= 3 && v.msg.contains("登录失败") {
+        return true;
+    }
+    // 今天已失败 3 次：当天不再打扰上游
+    let last_day = &v.last_run.as_str()[..v.last_run.as_str().len().min(10)];
+    if last_day == today && v.fail_n >= 3 {
+        return true;
+    }
+    // 站本身不支持签到 / 已停服：自动轮长期跳过（手动 force 仍可重试）
+    is_hopeless(&v.msg)
 }
 
 /// 状态仓库：读失败不覆盖，写入前做体积护栏。
 pub struct StateStore {
     path: PathBuf,
-    state: Mutex<CheckinState>,
+    /// 写时复制快照。
+    ///
+    /// 面板每 5 秒轮询一次，两个只读接口都要整份状态。原来 `state: Mutex<CheckinState>`
+    /// 加 `all()` 返回克隆，等于每 5 秒复制 2.8 万站的 Value 树（约 17MB），
+    /// 分配器水位被抬高后不会回落 —— 实测 RSS 从 106MB 一路涨到 112MB 并停在那里。
+    /// 改成 `Arc` 快照后只读接口零拷贝，只有真正要改（`apply`）时才复制一份。
+    state: Mutex<Arc<CheckinState>>,
     /// 读失败时是否已经报警
     pub degraded: AtomicU64,
     /// 概览统计缓存：`(缓存时刻, 汇总)`。2.8 万站每次 5 秒轮询都重算太浪费。
@@ -134,7 +491,7 @@ impl StateStore {
         };
         Self {
             path,
-            state: Mutex::new(state),
+            state: Mutex::new(Arc::new(state)),
             degraded: AtomicU64::new(0),
             summary: Mutex::new(None),
         }
@@ -155,19 +512,15 @@ impl StateStore {
         let st = self.state.lock();
         let mut out = TodaySummary::default();
         for v in st.sites.values() {
-            let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(false);
-            let day = v.get("day").and_then(|d| d.as_str()).unwrap_or("");
-            if day == today {
+            if v.day.as_str() == today {
                 out.ran_today += 1;
-                out.today_in += v.get("today_in").and_then(Value::as_f64).unwrap_or(0.0);
-                if ok {
+                out.today_in += v.today_in;
+                if v.ok {
                     out.ok_today += 1;
                 }
             }
             // 今天失败 3 次以上才算"反复失败"，瞬时冷却不算
-            let fail_day = v.get("fail_day").and_then(|d| d.as_str()).unwrap_or("");
-            let fail_n = v.get("fail_n").and_then(Value::as_u64).unwrap_or(0);
-            if !ok && fail_day == today && fail_n >= 3 {
+            if !v.ok && v.fail_day.as_str() == today && v.fail_n >= 3 {
                 out.failing += 1;
             }
         }
@@ -182,16 +535,26 @@ impl StateStore {
         *self.summary.lock() = None;
     }
 
-    pub fn get(&self, name: &str) -> Option<Value> {
+    pub fn get(&self, name: &str) -> Option<SiteState> {
         self.state.lock().sites.get(name).cloned()
     }
 
+    /// 站点总数（有内容的 + 空壳），与 Python 的 `len(_state["sites"])` 同义。
     pub fn count(&self) -> usize {
-        self.state.lock().sites.len()
+        self.state.lock().total()
     }
 
-    pub fn all(&self) -> CheckinState {
+    /// 只读快照：与正在进行的写入共享同一份数据，零拷贝。
+    ///
+    /// 调用方拿到 `Arc` 后可以在锁外慢慢遍历（2.8 万站的页面扫描、逐站
+    /// `should_skip` 判定），不会再阻塞 `apply()` 的写锁，也不会复制 Value 树。
+    pub fn snapshot(&self) -> Arc<CheckinState> {
         self.state.lock().clone()
+    }
+
+    /// 兼容旧名：返回写时复制快照而不是深拷贝。
+    pub fn all(&self) -> Arc<CheckinState> {
+        self.snapshot()
     }
 
     /// 应用一批结果并落盘。落盘带护栏：新站点数 < 旧数 60% 且旧数 > 200 时拒绝。
@@ -202,70 +565,68 @@ impl StateStore {
     /// `day` 是 `"%Y-%m-%d"`、失败要写 `fail_n/fail_day/cred_n/cred_day/cooldown_until`。
     pub fn apply(&self, results: &[(String, CheckinResult)]) -> anyhow::Result<()> {
         {
-            let mut s = self.state.lock();
+            let mut guard = self.state.lock();
+            // 写时复制：没有读者持有快照时原地改，有读者（面板正在遍历）时
+            // 才复制一份，读者拿到的旧快照继续可用，不会被写一半的状态干扰。
+            let s = Arc::make_mut(&mut guard);
             let cur = now_secs();
             let day = today_str();
             let stamp = now_text();
             for (name, r) in results {
-                let entry = s
-                    .sites
-                    .entry(name.clone())
-                    .or_insert_with(|| Value::Object(Map::new()));
-                let Some(obj) = entry.as_object_mut() else { continue };
-                obj.insert("last_run".into(), Value::String(stamp.clone()));
-                obj.insert("ok".into(), Value::Bool(r.ok));
-                obj.insert("msg".into(), Value::String(r.message.clone()));
-                obj.insert("ms".into(), Value::from(r.ms));
+                s.empty.remove(name);
+                let st = s.sites.entry(name.clone()).or_default();
+                st.last_run = Text(Some(stamp.clone()));
+                st.ok = r.ok;
+                st.msg = r.message.clone();
+                st.ms = r.ms;
                 if r.ok {
-                    obj.insert("day".into(), Value::String(day.clone()));
-                    obj.insert("fail_day".into(), Value::String(day.clone()));
-                    obj.insert("fail_n".into(), Value::from(0));
-                    obj.insert("cred_day".into(), Value::String(day.clone()));
-                    obj.insert("cred_n".into(), Value::from(0));
-                    obj.insert("cooldown_until".into(), Value::from(0));
+                    st.fail_day.set(&day);
+                    st.fail_n = 0;
+                    st.cred_day.set(&day);
+                    st.cred_n = 0;
+                    st.cooldown_until = 0.0;
                     // 成功后必须清掉验证码标记，否则会继续被 7 天窗口挡在门外
-                    obj.remove("hum_day");
-                    // 当日入账：与 Python 同口径 —— 只认 msg 里的「入账+N」，单调取大
-                    let gain = parse_reward(&r.message);
-                    let prev = obj.get("today_in").and_then(Value::as_f64).unwrap_or(0.0);
-                    if gain > prev {
-                        obj.insert("today_in".into(), json!(gain));
-                    } else if !obj.contains_key("today_in") {
-                        obj.insert("today_in".into(), json!(0));
-                    }
+                    st.hum_day = Text(None);
                 } else {
-                    let msg = r.message.clone();
-                    let same_day = obj.get("fail_day").and_then(|v| v.as_str()) == Some(day.as_str());
-                    let n = if same_day {
-                        obj.get("fail_n").and_then(Value::as_u64).unwrap_or(0) + 1
+                    let msg = &r.message;
+                    if st.fail_day.as_str() == day {
+                        st.fail_n += 1;
                     } else {
-                        1
-                    };
-                    obj.insert("fail_day".into(), Value::String(day.clone()));
-                    obj.insert("fail_n".into(), Value::from(n));
-                    if is_captcha(&msg) {
+                        st.fail_day.set(&day);
+                        st.fail_n = 1;
+                    }
+                    if is_captcha(msg) {
                         // 站方要人机验证：只打标记（7 天窗口跳过），不累加凭据失败
-                        obj.insert("hum_day".into(), Value::String(day.clone()));
-                        obj.insert("cred_n".into(), Value::from(0));
-                    } else if msg.contains("登录失败") && !is_transient(&msg) {
+                        st.hum_day.set(&day);
+                        st.cred_n = 0;
+                    } else if msg.contains("登录失败") && !is_transient(msg) {
                         // 凭据级失败按"不同日期"累计：连续 3 天仍登录失败 → 判定不可恢复
-                        let cred_day =
-                            obj.get("cred_day").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        if cred_day != day {
-                            let cn = obj.get("cred_n").and_then(Value::as_u64).unwrap_or(0) + 1;
-                            obj.insert("cred_day".into(), Value::String(day.clone()));
-                            obj.insert("cred_n".into(), Value::from(cn));
+                        if st.cred_day.as_str() != day {
+                            st.cred_day.set(&day);
+                            st.cred_n += 1;
                         }
-                    } else if is_transient(&msg) {
+                    } else if is_transient(msg) {
                         // 瞬时类：不累计也不清零，只记今天见过
-                        obj.insert("trans_day".into(), Value::String(day.clone()));
+                        st.trans_day.set(&day);
                     } else {
-                        obj.insert("cred_day".into(), Value::String(day.clone()));
+                        st.cred_day.set(&day);
                     }
                     // 冷却口径（r638 定稿）：瞬态一律 30 分钟，只有真·永久失败才 6 小时。
                     // 旧的"一律 6h"实测把 1000+ 个可跑站锁死在一天之外。
-                    let cool = if is_transient(&msg) { 30 * 60 } else { 6 * 3600 };
-                    obj.insert("cooldown_until".into(), Value::from(cur + cool));
+                    let cool = if is_transient(msg) { 30 * 60 } else { 6 * 3600 };
+                    st.cooldown_until = (cur + cool) as f64;
+                }
+                // 跨日重置（Python：`if st.get("day") != _day`）：当日入账归零，
+                // 当日基线取昨天的收尾余额。少了这一步昨天的入账会一直算到今天头上。
+                if st.day.as_str() != day {
+                    st.today_in = 0.0;
+                    st.day = Text(Some(day.clone()));
+                    st.bal_base = st.balance;
+                }
+                // 当日入账：与 Python 同口径 —— 只认 msg 里的「入账+N」，单调取大
+                let gain = parse_reward(&r.message);
+                if gain > st.today_in {
+                    st.today_in = gain;
                 }
             }
         }
@@ -273,48 +634,21 @@ impl StateStore {
         self.save()
     }
 
-    /// 是否应在自动轮里跳过该站（与 Python 版 `run_all` 的 skip 判定同口径）。
+    /// 是否应在自动轮里跳过该站（内部拿一次锁）。
     pub fn should_skip(&self, name: &str, now: u64, today: &str) -> bool {
-        let Some(v) = self.get(name) else { return false };
-        let cool = v.get("cooldown_until").and_then(Value::as_u64).unwrap_or(0);
-        if cool > now {
-            return true;
-        }
-        let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(false);
-        if ok && v.get("day").and_then(|d| d.as_str()) == Some(today) {
-            return true;
-        }
-        let msg = v.get("msg").and_then(|m| m.as_str()).unwrap_or("");
-        // 凭据/域名已死：连续 3 天登录失败
-        if v.get("cred_n").and_then(Value::as_u64).unwrap_or(0) >= 3 && msg.contains("登录失败") {
-            return true;
-        }
-        // 今天已失败 3 次：当天不再打扰上游
-        let last_day = v
-            .get("last_run")
-            .and_then(|s| s.as_str())
-            .map(|s| &s[..s.len().min(10)])
-            .unwrap_or("");
-        if last_day == today && v.get("fail_n").and_then(Value::as_u64).unwrap_or(0) >= 3 {
-            return true;
-        }
-        // 站本身不支持签到 / 已停服：自动轮长期跳过（手动 force 仍可重试）
-        if is_hopeless(msg) {
-            return true;
-        }
-        false
+        should_skip_site(&self.state.lock(), name, now, today)
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
-        let snapshot = self.all();
-        let new_count = snapshot.sites.len();
+        let snapshot = self.snapshot();
+        let new_count = snapshot.total();
         // 护栏：旧文件很大而新状态骤减 → 拒绝写（宁可不写，也不能把历史战绩抹掉）
         if let Ok(meta) = std::fs::metadata(&self.path) {
             // 小文件（几百字节）里不可能是几百个站，读它没意义；其余都要比对。
             if meta.len() > 1024 {
                 if let Ok(raw) = std::fs::read(&self.path) {
                     let old: CheckinState = serde_json::from_slice(&raw).unwrap_or_default();
-                    let old_count = old.sites.len();
+                    let old_count = old.total();
                     if old_count > 200 && new_count * 10 < old_count * 6 {
                         let reject = self
                             .path
@@ -322,7 +656,7 @@ impl StateStore {
                         let _ = std::fs::write(&reject, &raw);
                         let _ = std::fs::write(
                             self.path.with_extension(format!("new.{}", now_secs())),
-                            serde_json::to_vec_pretty(&snapshot)?,
+                            serde_json::to_vec_pretty(&*snapshot)?,
                         );
                         self.degraded.store(now_secs(), Ordering::Relaxed);
                         anyhow::bail!(
@@ -332,7 +666,7 @@ impl StateStore {
                 }
             }
         }
-        let text = serde_json::to_vec_pretty(&snapshot)?;
+        let text = serde_json::to_vec_pretty(&*snapshot)?;
         crate::registry::atomic_write(&self.path, &text)?;
         Ok(())
     }
@@ -343,13 +677,53 @@ pub struct Checkiner {
     pub config_path: PathBuf,
     pub http: std::sync::Arc<crate::upstream::HttpPool>,
     pub running: std::sync::atomic::AtomicBool,
+    /// 配置缓存：`(文件 mtime, 解析结果)`。
+    ///
+    /// `checkin_config.json` 现在是 15MB / 2.8 万站，而 `/api/checkin/status`
+    /// 每 5 秒就被面板轮询一次。原来每次都整份读盘 + 反序列化，白烧 CPU 和
+    /// 内存；这里按 mtime 判断，只有文件真变了才重读。
+    cache: Mutex<Option<(u64, Arc<CheckinConfig>)>>,
 }
 
 impl Checkiner {
-    pub fn load_config(&self) -> anyhow::Result<CheckinConfig> {
+    pub fn new(
+        config_path: PathBuf,
+        http: Arc<crate::upstream::HttpPool>,
+    ) -> Self {
+        Self {
+            config_path,
+            http,
+            running: std::sync::atomic::AtomicBool::new(false),
+            cache: Mutex::new(None),
+        }
+    }
+
+    /// 读签到配置（带 mtime 缓存）。
+    pub fn load_config(&self) -> anyhow::Result<Arc<CheckinConfig>> {
+        let mtime = std::fs::metadata(&self.config_path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        {
+            let g = self.cache.lock();
+            if let Some((at, cfg)) = g.as_ref() {
+                if *at == mtime && mtime != 0 {
+                    return Ok(cfg.clone());
+                }
+            }
+        }
         let raw = std::fs::read(&self.config_path)?;
         let raw = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
-        Ok(serde_json::from_slice(raw)?)
+        let cfg = Arc::new(serde_json::from_slice::<CheckinConfig>(raw)?);
+        *self.cache.lock() = Some((mtime, cfg.clone()));
+        Ok(cfg)
+    }
+
+    /// 站点数（走缓存，不解序列化整份配置）。
+    pub fn site_count(&self) -> usize {
+        self.load_config().map(|c| c.sites.len()).unwrap_or(0)
     }
 
     /// 跑一批站点。`only` 非空时只跑名字匹配的站。
@@ -453,7 +827,7 @@ pub async fn do_checkin(
     if !token.is_empty() {
         req = req.header("authorization", format!("Bearer {token}"));
     }
-    if let Some(Value::Object(h)) = site.accounts.first().and_then(|a| a.header.clone()) {
+    if let Some(Value::Object(h)) = site.accounts.first().and_then(|a| a.header.as_deref()) {
         for (k, v) in h {
             if let Some(s) = v.as_str() {
                 req = req.header(k, s);
@@ -659,26 +1033,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gwck{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("state.json");
-        let mut sites = BTreeMap::new();
+        let mut s0 = CheckinState::default();
         for i in 0..300 {
-            sites.insert(format!("site{i}"), Value::Object(Map::new()));
+            s0.empty.insert(format!("site{i}"));
         }
-        std::fs::write(
-            &p,
-            serde_json::to_vec(&CheckinState { sites }).unwrap(),
-        )
-        .unwrap();
+        std::fs::write(&p, serde_json::to_vec(&s0).unwrap()).unwrap();
         let store = StateStore::open(&p);
         assert_eq!(store.count(), 300);
-        // 只剩 3 站 → 必须拒绝
+        // 只剩 1 站 → 必须拒绝
         let mut tiny = CheckinState::default();
-        tiny.sites.insert("only".into(), Value::Object(Map::new()));
-        *store.state.lock() = tiny;
+        tiny.empty.insert("only".into());
+        *store.state.lock() = std::sync::Arc::new(tiny);
         assert!(store.save().is_err(), "骤减必须被拒绝");
         // 原文件仍在
-        let back: CheckinState =
-            serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
-        assert_eq!(back.sites.len(), 300);
+        let back: CheckinState = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        assert_eq!(back.total(), 300);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

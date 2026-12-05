@@ -184,7 +184,7 @@ pub fn pick(
             let Some(g) = snap.group_by_idx(*i) else {
                 continue;
             };
-            let knows = !g.known_keys.is_empty() || g.inv_map(&ctx.model).is_some();
+            let knows = !g.models.known_keys.is_empty() || g.inv_map(&ctx.model).is_some();
             if knows || Some(*i) == snap.entry_gid {
                 push(*i, &mut group_ids);
             }
@@ -278,7 +278,7 @@ pub fn pick(
             let declares = inv_hit
                 || g
                     .match_model(&ctx.model, idx, false)
-                    .is_some_and(|_| !g.known_keys.is_empty());
+                    .is_some_and(|_| !g.models.known_keys.is_empty());
             let st = state.acct_existing(&g.id, &acct.name);
             let mut soft = false;
             if let Some(st) = st.as_ref() {
@@ -554,8 +554,9 @@ pub fn canonical_of(snap: &Snapshot, model: &str) -> String {
         if !g.enabled {
             continue;
         }
-        if g.known_keys.contains(&k) {
+        if g.models.known_keys.contains(&k) {
             if let Some(name) = g
+                .models
                 .model_names
                 .iter()
                 .find(|m| model_key(m) == k && !gw_core::model::is_pseudo_model(m))
