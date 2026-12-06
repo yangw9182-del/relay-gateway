@@ -55,9 +55,32 @@ pub struct App {
     pub rescue_job: Mutex<BgJobState>,
     /// 最近一次自检连通性结果
     pub last_selftest: Mutex<Option<Value>>,
+    /// 高频面板接口微缓存（降低 1.6 万组 / 2.8 万站重复扫描带来的 CPU 与堆抖动）
+    pub stats_totals_cache: Mutex<Option<(u64, u64, usize, usize, usize)>>,
+    pub models_cache: Mutex<Option<(u64, u64, Value)>>,
+    pub checkin_status_cache: Mutex<Option<(u64, bool, Value)>>,
     /// 服务端口与绑定地址（面板展示用）
     pub listen: String,
     pub started_at: u64,
+}
+
+/// 通知操作系统修剪已释放的空闲工作集页面，回落启动或大批量重载后的常驻内存水位。
+pub fn trim_working_set() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn SetProcessWorkingSetSize(
+                hProcess: isize,
+                dwMinimumWorkingSetSize: usize,
+                dwMaximumWorkingSetSize: usize,
+            ) -> i32;
+        }
+        unsafe {
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    }
 }
 
 pub type Ctx = Arc<App>;
@@ -99,7 +122,7 @@ impl App {
         } else {
             tracing::warn!(dir = %cfg.caps_dir.display(), "未找到 chat_caps.d，冷门模型将缺少实测依据");
         }
-        Ok(Arc::new(Self {
+        let app = Arc::new(Self {
             registry,
             state: Arc::new(State::new()),
             http,
@@ -111,9 +134,20 @@ impl App {
             failover_job: Mutex::new(BgJobState::default()),
             rescue_job: Mutex::new(BgJobState::default()),
             last_selftest: Mutex::new(None),
+            stats_totals_cache: Mutex::new(None),
+            models_cache: Mutex::new(None),
+            checkin_status_cache: Mutex::new(None),
             listen: cfg.listen,
             started_at: gw_runtime::state::now_millis(),
-        }))
+        });
+        trim_working_set();
+        Ok(app)
+    }
+
+    pub fn invalidate_admin_caches(&self) {
+        *self.stats_totals_cache.lock() = None;
+        *self.models_cache.lock() = None;
+        *self.checkin_status_cache.lock() = None;
     }
 
     pub fn config_dir(&self) -> PathBuf {

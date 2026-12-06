@@ -123,14 +123,14 @@ export default function App() {
   useEffect(() => {
     if (!ready) return;
     void loadStats();
-    if (view === 'overview') void loadSeries(seriesWin);
+    if (view === 'overview' && !miniMode) void loadSeries(seriesWin);
     const id = setInterval(() => {
       if (document.hidden) return;
       void loadStats();
-      if (view === 'overview') void loadSeries(seriesWin);
+      if (view === 'overview' && !miniMode) void loadSeries(seriesWin);
     }, 5000);
     return () => clearInterval(id);
-  }, [ready, view, seriesWin, loadStats, loadSeries]);
+  }, [ready, view, miniMode, seriesWin, loadStats, loadSeries]);
 
   const askKey = useCallback(() => {
     setSheet({

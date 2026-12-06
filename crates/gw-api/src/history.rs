@@ -6,11 +6,11 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use serde::Serialize;
-use serde_json::Value;
 
 const MAX_HIST_HOURS: u64 = 30 * 24;
 const MAX_TOK_HOURS: u64 = 120 * 24;
@@ -34,14 +34,23 @@ pub struct RouteMetric {
 
 #[derive(Default)]
 struct Inner {
-    /// `(gid, model, hour) -> (ok, fail)`
-    hist: HashMap<(String, String, u64), (u64, u64)>,
-    /// `(gid, model, hour) -> (tokens, reqs)`
-    tok: HashMap<(String, String, u64), (u64, u64)>,
+    /// `(gid, model, hour) -> (ok, fail)`，按字符串池共享 `Arc<str>` 节省内存
+    hist: HashMap<(Arc<str>, Arc<str>, u64), (u64, u64)>,
+    /// `hour -> (tokens, reqs)`，趋势图只按小时汇总，避免每小时都存冗余 gid/model 键
+    tok: HashMap<u64, (u64, u64)>,
     /// `(utc_day, gid) -> tokens`
-    day_gid_tokens: HashMap<(String, String), u64>,
+    day_gid_tokens: HashMap<(Box<str>, Arc<str>), u64>,
     /// `model -> RouteMetric` (本次启动主力/其它路由统计与首字均值)
     routes: HashMap<String, RouteMetric>,
+}
+
+fn intern_str(pool: &mut HashMap<String, Arc<str>>, s: &str) -> Arc<str> {
+    if let Some(existing) = pool.get(s) {
+        return existing.clone();
+    }
+    let arc: Arc<str> = Arc::from(s);
+    pool.insert(s.to_string(), arc.clone());
+    arc
 }
 
 fn utc_day_str() -> String {
@@ -83,41 +92,38 @@ impl HistStore {
         let mut inner = Inner::default();
         if let Ok(raw) = std::fs::read(path) {
             let cur_h = now_hour();
-            if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&raw) {
-                for (k, v) in map {
-                    let Some(arr) = v.as_array() else { continue };
-                    let a = arr.first().and_then(Value::as_u64).unwrap_or(0);
-                    let b = arr.get(1).and_then(Value::as_u64).unwrap_or(0);
+            // 直接反序列化成定长数组，避免构建整棵 serde_json::Value 树造成的启动堆峰值
+            if let Ok(map) = serde_json::from_slice::<HashMap<String, [u64; 2]>>(&raw) {
+                let mut pool: HashMap<String, Arc<str>> = HashMap::new();
+                for (k, [a, b]) in map {
                     if let Some(rest) = k.strip_prefix("T|") {
-                        let parts: Vec<&str> = rest.rsplitn(2, '|').collect();
-                        if parts.len() != 2 {
+                        let Some((_, h_str)) = rest.rsplit_once('|') else {
                             continue;
-                        }
-                        let Ok(h) = parts[0].parse::<u64>() else { continue };
+                        };
+                        let Ok(h) = h_str.parse::<u64>() else { continue };
                         if cur_h.saturating_sub(h) > MAX_TOK_HOURS {
                             continue;
                         }
-                        if let Some((gid, model)) = parts[1].split_once('|') {
-                            inner
-                                .tok
-                                .insert((gid.to_string(), model.to_string(), h), (a, b));
-                        }
+                        let e = inner.tok.entry(h).or_insert((0, 0));
+                        e.0 += a;
+                        e.1 += b;
                     } else {
-                        let parts: Vec<&str> = k.rsplitn(2, '|').collect();
-                        if parts.len() != 2 {
+                        let Some((gm, h_str)) = k.rsplit_once('|') else {
                             continue;
-                        }
-                        let Ok(h) = parts[0].parse::<u64>() else { continue };
+                        };
+                        let Ok(h) = h_str.parse::<u64>() else { continue };
                         if cur_h.saturating_sub(h) > MAX_HIST_HOURS {
                             continue;
                         }
-                        if let Some((gid, model)) = parts[1].split_once('|') {
-                            inner
-                                .hist
-                                .insert((gid.to_string(), model.to_string(), h), (a, b));
+                        if let Some((gid, model)) = gm.split_once('|') {
+                            let ga = intern_str(&mut pool, gid);
+                            let ma = intern_str(&mut pool, model);
+                            inner.hist.insert((ga, ma, h), (a, b));
                         }
                     }
                 }
+                inner.hist.shrink_to_fit();
+                inner.tok.shrink_to_fit();
             }
         }
         Self {
@@ -133,7 +139,7 @@ impl HistStore {
         let mut g = self.inner.lock();
         let e = g
             .hist
-            .entry((gid.to_string(), model.to_string(), h))
+            .entry((Arc::from(gid), Arc::from(model), h))
             .or_insert((0, 0));
         if ok {
             e.0 += 1;
@@ -142,29 +148,26 @@ impl HistStore {
         }
     }
 
-    pub fn record_tokens(&self, gid: &str, model: &str, tokens: u64) {
+    pub fn record_tokens(&self, gid: &str, _model: &str, tokens: u64) {
         if gid.is_empty() {
             return;
         }
         let h = now_hour();
-        let day = utc_day_str();
+        let day: Box<str> = utc_day_str().into_boxed_str();
         let mut g = self.inner.lock();
-        let e = g
-            .tok
-            .entry((gid.to_string(), model.to_string(), h))
-            .or_insert((0, 0));
+        let e = g.tok.entry(h).or_insert((0, 0));
         e.0 += tokens;
         e.1 += 1;
         *g.day_gid_tokens
-            .entry((day, gid.to_string()))
+            .entry((day, Arc::from(gid)))
             .or_insert(0) += tokens;
     }
 
     pub fn day_used(&self, gid: &str) -> u64 {
-        let day = utc_day_str();
+        let day: Box<str> = utc_day_str().into_boxed_str();
         let g = self.inner.lock();
         g.day_gid_tokens
-            .get(&(day, gid.to_string()))
+            .get(&(day, Arc::from(gid)))
             .copied()
             .unwrap_or(0)
     }
@@ -199,7 +202,7 @@ impl HistStore {
 
     pub fn matrix(&self, win_secs: u64) -> Vec<MatrixRow> {
         let min_h = now_hour().saturating_sub(win_secs.max(3600) / 3600);
-        let mut agg: HashMap<(String, String), (u64, u64)> = HashMap::new();
+        let mut agg: HashMap<(Arc<str>, Arc<str>), (u64, u64)> = HashMap::new();
         {
             let g = self.inner.lock();
             for ((gid, model, h), (ok, fail)) in &g.hist {
@@ -218,8 +221,8 @@ impl HistStore {
                 let tot = ok + fail;
                 let rate = ((ok as f64) * 100.0 / (tot as f64) * 10.0).round() / 10.0;
                 MatrixRow {
-                    gid,
-                    model,
+                    gid: gid.to_string(),
+                    model: model.to_string(),
                     ok,
                     fail,
                     rate,
@@ -234,29 +237,20 @@ impl HistStore {
         let cur_h = now_hour();
         let span_h = (win_secs.max(3600) / 3600).clamp(1, MAX_TOK_HOURS);
         let min_h = cur_h.saturating_sub(span_h);
-        let mut by_h: HashMap<u64, (u64, u64)> = HashMap::new();
-        {
+        let mut series: Vec<TrendPoint> = {
             let g = self.inner.lock();
-            for ((_, _, h), (tk, rq)) in &g.tok {
-                if *h < min_h {
-                    continue;
-                }
-                let e = by_h.entry(*h).or_insert((0, 0));
-                e.0 += *tk;
-                e.1 += *rq;
-            }
-        }
-        let mut series: Vec<TrendPoint> = (min_h..=cur_h)
-            .map(|h| {
-                let (tokens, reqs) = by_h.get(&h).copied().unwrap_or((0, 0));
-                TrendPoint {
-                    hour: h,
-                    ts: h * 3600 * 1000,
-                    tokens,
-                    reqs,
-                }
-            })
-            .collect();
+            (min_h..=cur_h)
+                .map(|h| {
+                    let (tokens, reqs) = g.tok.get(&h).copied().unwrap_or((0, 0));
+                    TrendPoint {
+                        hour: h,
+                        ts: h * 3600 * 1000,
+                        tokens,
+                        reqs,
+                    }
+                })
+                .collect()
+        };
         if let Some(p) = pts {
             if p > 0 && series.len() > p {
                 let step = (series.len() as f64 / p as f64).ceil() as usize;

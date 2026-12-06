@@ -165,6 +165,7 @@ fn hide_main_window(app: &tauri::AppHandle) {
             st.maximized_before_hide.store(max, Ordering::Relaxed);
         }
         let _ = window.hide();
+        gw_api::app::trim_working_set();
     }
 }
 
@@ -281,6 +282,13 @@ fn open_config_dir(state: tauri::State<'_, DesktopState>) -> Result<(), String> 
 }
 
 fn main() -> anyhow::Result<()> {
+    // 限制 WebView2 V8 堆上限与非必要后台特性，降低桌面端常驻内存与后台 CPU
+    if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
+        std::env::set_var(
+            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+            "--js-flags=--max-old-space-size=96 --disable-features=msSmartScreenProtection,Translate,CalculateNativeWinOcclusion",
+        );
+    }
     let config_path = resolve("config", "gateway_config.json");
     init_logging(&config_path);
 
@@ -305,7 +313,7 @@ fn main() -> anyhow::Result<()> {
         .name("gw-server".into())
         .spawn(move || {
             let rt = match tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(4)
+                .worker_threads(3)
                 .enable_all()
                 .build()
             {

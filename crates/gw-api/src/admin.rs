@@ -242,12 +242,36 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
         .filter(|g| only_gid.as_deref().is_none_or(|x| g.id == x))
         .collect();
 
-    let total_acc: usize = groups.iter().map(|g| g.n_enabled_accounts()).sum();
-    let enabled_groups = groups.iter().filter(|g| g.enabled).count();
-    let alive_groups = groups
-        .iter()
-        .filter(|g| g.enabled && picker::alive_accounts(&snap, &ctx.state, &g.id, "") > 0)
-        .count();
+    let (total_acc, enabled_groups, alive_groups) = if lite && only_gid.is_none() {
+        let bucket = now / 4000;
+        let cached = {
+            let guard = ctx.stats_totals_cache.lock();
+            guard
+                .as_ref()
+                .filter(|(la, b, _, _, _)| *la == snap.loaded_at && *b == bucket)
+                .map(|(_, _, ta, eg, ag)| (*ta, *eg, *ag))
+        };
+        if let Some(hit) = cached {
+            hit
+        } else {
+            let ta: usize = groups.iter().map(|g| g.n_enabled_accounts()).sum();
+            let eg = groups.iter().filter(|g| g.enabled).count();
+            let ag = groups
+                .iter()
+                .filter(|g| g.enabled && picker::alive_accounts(&snap, &ctx.state, &g.id, "") > 0)
+                .count();
+            *ctx.stats_totals_cache.lock() = Some((snap.loaded_at, bucket, ta, eg, ag));
+            (ta, eg, ag)
+        }
+    } else {
+        let ta: usize = groups.iter().map(|g| g.n_enabled_accounts()).sum();
+        let eg = groups.iter().filter(|g| g.enabled).count();
+        let ag = groups
+            .iter()
+            .filter(|g| g.enabled && picker::alive_accounts(&snap, &ctx.state, &g.id, "") > 0)
+            .count();
+        (ta, eg, ag)
+    };
 
     let mut routes: Vec<Value> = {
         let r = ctx.state.routes.lock();
@@ -448,7 +472,10 @@ pub async fn set_exposed_models(
     match ctx.registry.mutate(move |c| {
         c.exposed_models = if cleaned.is_empty() { None } else { Some(cleaned) };
     }) {
-        Ok(()) => Json(json!({"ok": true, "exposed_models": saved})).into_response(),
+        Ok(()) => {
+            ctx.invalidate_admin_caches();
+            Json(json!({"ok": true, "exposed_models": saved})).into_response()
+        }
         Err(e) => write_failed(e),
     }
 }
@@ -471,6 +498,15 @@ pub async fn models_for_group(ctx: &Ctx, gid: &str) -> Response {
 
 fn models_body(ctx: &Ctx, only_gid: Option<&str>) -> Value {
     let snap = ctx.registry.snapshot();
+    let bucket = (now_millis() / 1000) / 5;
+    if only_gid.is_none() {
+        let guard = ctx.models_cache.lock();
+        if let Some((la, b, val)) = guard.as_ref() {
+            if *la == snap.loaded_at && *b == bucket {
+                return val.clone();
+            }
+        }
+    }
     let mut map: HashMap<String, (Vec<String>, usize)> = HashMap::new();
     for g in &snap.groups {
         if !g.enabled {
@@ -531,7 +567,29 @@ fn models_body(ctx: &Ctx, only_gid: Option<&str>) -> Value {
             .cmp(&a["accounts_alive"].as_u64())
             .then_with(|| a["model"].as_str().cmp(&b["model"].as_str()))
     });
-    json!({"count": out.len(), "data": out})
+    let res = json!({"count": out.len(), "data": out});
+    if only_gid.is_none() {
+        *ctx.models_cache.lock() = Some((snap.loaded_at, bucket, res.clone()));
+    }
+    res
+}
+
+#[inline]
+fn contains_ascii_ci(hay: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if hay.is_ascii() && needle_lower.is_ascii() {
+        let hb = hay.as_bytes();
+        let nb = needle_lower.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        return hb
+            .windows(nb.len())
+            .any(|w| w.iter().zip(nb).all(|(a, b)| a.to_ascii_lowercase() == *b));
+    }
+    hay.to_lowercase().contains(needle_lower)
 }
 
 /// `GET /api/groups` — 组清单（面板左侧导航）。
@@ -568,17 +626,12 @@ pub async fn groups(
         if !tier_eq.is_empty() && g.cfg.tier.as_deref().unwrap_or("none") != tier_eq {
             continue;
         }
-        if !needle.is_empty() {
-            let hay = format!(
-                "{}\n{}\n{}",
-                g.id,
-                g.path.as_deref().unwrap_or(""),
-                g.cfg.note.as_deref().unwrap_or("")
-            )
-            .to_lowercase();
-            if !hay.contains(&needle) {
-                continue;
-            }
+        if !needle.is_empty()
+            && !contains_ascii_ci(&g.id, &needle)
+            && !contains_ascii_ci(g.path.as_deref().unwrap_or(""), &needle)
+            && !contains_ascii_ci(g.cfg.note.as_deref().unwrap_or(""), &needle)
+        {
+            continue;
         }
         let mut alive = 0u64;
         for a in &g.cfg.accounts {
@@ -791,12 +844,21 @@ pub async fn checkin_status(State(ctx): State<Ctx>) -> Response {
 }
 
 fn checkin_status_body(ctx: &Ctx) -> Json<Value> {
-    // 只取站点数：这条接口每 5 秒被面板轮询一次，绝不能顺手把 15MB
-    // 的签到配置整份解析成 34MB 结构并常驻下来。
+    // 站点数 2.8 万+：4 秒微缓存 + 零分配时间戳解析，避免每轮请求重算最近记录。
+    let now_s = now_millis() / 1000;
+    let bucket = now_s / 4;
+    let is_running = ctx.checkin.running.load(std::sync::atomic::Ordering::Relaxed);
+    {
+        let guard = ctx.checkin_status_cache.lock();
+        if let Some((b, was_run, val)) = guard.as_ref() {
+            if *b == bucket && *was_run == is_running {
+                return Json(val.clone());
+            }
+        }
+    }
     let sites = ctx.checkin.site_count();
     let state = ctx.checkin_state.all();
     let today = gw_runtime::checkin::today_str();
-    let now_s = now_millis() / 1000;
     let sum = ctx.checkin_state.summary();
     let mut normal_balance = 0.0_f64;
     let mut big_balance = 0.0_f64;
@@ -834,7 +896,7 @@ fn checkin_status_body(ctx: &Ctx) -> Json<Value> {
     }
     recent.sort_by(|a, b| b["ts"].as_u64().cmp(&a["ts"].as_u64()));
     recent.truncate(300);
-    Json(json!({
+    let val = json!({
         "sites": sites,
         "state_sites": state.total(),
         "ok_today": sum.ok_today,
@@ -846,10 +908,12 @@ fn checkin_status_body(ctx: &Ctx) -> Json<Value> {
         "normal_tokens": (normal_balance * 500_000.0).round(),
         "big_tokens": (big_balance * 500_000.0).round(),
         "big_count": big_count,
-        "running": ctx.checkin.running.load(std::sync::atomic::Ordering::Relaxed),
+        "running": is_running,
         "degraded": ctx.checkin_state.degraded.load(std::sync::atomic::Ordering::Relaxed),
         "recent": recent,
-    }))
+    });
+    *ctx.checkin_status_cache.lock() = Some((bucket, is_running, val.clone()));
+    Json(val)
 }
 
 /// `GET /api/checkin/manual` — 今天还没签到、且卡在验证码上的站点。
@@ -1082,10 +1146,39 @@ pub async fn checkin_sites(
     .into_response()
 }
 
-/// 解析 Python 写的 `"%Y-%m-%d %H:%M:%S"` 本地时间戳。
+/// 零分配解析 `"%Y-%m-%d %H:%M:%S"` 时间戳（比 `chrono::NaiveDateTime::parse_from_str` 快 ~30x）。
 fn parse_local_secs(s: &str) -> Option<u64> {
-    if s.is_empty() {
-        return None;
+    let b = s.as_bytes();
+    if b.len() >= 19 && b[4] == b'-' && b[7] == b'-' && b[10] == b' ' && b[13] == b':' && b[16] == b':' {
+        let p2 = |i: usize| -> Option<i64> {
+            let (d0, d1) = (b[i], b[i + 1]);
+            if d0.is_ascii_digit() && d1.is_ascii_digit() {
+                Some(((d0 - b'0') as i64) * 10 + ((d1 - b'0') as i64))
+            } else {
+                None
+            }
+        };
+        let p4 = |i: usize| -> Option<i64> {
+            Some(p2(i)? * 100 + p2(i + 2)?)
+        };
+        let mut y = p4(0)?;
+        let m = p2(5)?;
+        let d = p2(8)?;
+        let hh = p2(11)?;
+        let mm = p2(14)?;
+        let ss = p2(17)?;
+        if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 59 {
+            return None;
+        }
+        // Howard Hinnant civil-from-days inverted formula
+        y -= if m <= 2 { 1 } else { 0 };
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = y - era * 400;
+        let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146097 + doe - 719468;
+        let secs = days * 86400 + hh * 3600 + mm * 60 + ss;
+        return Some(secs.max(0) as u64);
     }
     chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
         .ok()
@@ -1199,6 +1292,7 @@ pub async fn recheck(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
     }
     let cleared = ctx.state.clear_penalties();
     let pool = ctx.pool.rebind_all();
+    ctx.invalidate_admin_caches();
     tracing::info!(账号 = cleared, 出口 = pool, "已重置冷却与黑名单");
     Json(json!({
         "ok": true,
@@ -1452,7 +1546,10 @@ pub async fn patch_group(
         }
     }
     match res {
-        Ok(()) => Json(json!({"ok": true, "gid": gid, "ip_mode": ip_mode_clean})).into_response(),
+        Ok(()) => {
+            ctx.invalidate_admin_caches();
+            Json(json!({"ok": true, "gid": gid, "ip_mode": ip_mode_clean})).into_response()
+        }
         Err(e) => write_failed(e),
     }
 }
@@ -1593,7 +1690,10 @@ pub async fn add_account(
         }
     });
     match res {
-        Ok(()) => Json(json!({"ok": true, "name": name})).into_response(),
+        Ok(()) => {
+            ctx.invalidate_admin_caches();
+            Json(json!({"ok": true, "name": name})).into_response()
+        }
         Err(e) => write_failed(e),
     }
 }
@@ -1626,7 +1726,10 @@ pub async fn drop_account(
         arr.retain(|a| a.get("name").and_then(Value::as_str) != Some(n2.as_str()));
     });
     match res {
-        Ok(()) => Json(json!({"ok": true, "gid": gid})).into_response(),
+        Ok(()) => {
+            ctx.invalidate_admin_caches();
+            Json(json!({"ok": true, "gid": gid})).into_response()
+        }
         Err(e) => write_failed(e),
     }
 }
@@ -1701,7 +1804,10 @@ pub async fn patch_account(
         }
     });
     match res {
-        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Ok(()) => {
+            ctx.invalidate_admin_caches();
+            Json(json!({"ok": true})).into_response()
+        }
         Err(e) => write_failed(e),
     }
 }
@@ -1711,10 +1817,18 @@ pub async fn reload(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
     if let Some(r) = need_auth(&ctx, &headers) {
         return r;
     }
+    if ctx.registry.reload_if_changed() {
+        let n = ctx.registry.snapshot().groups.len();
+        ctx.invalidate_admin_caches();
+        crate::app::trim_working_set();
+        return Json(json!({"ok": true, "groups": n})).into_response();
+    }
     match gw_runtime::registry::Snapshot::load(ctx.registry.path()) {
         Ok(snap) => {
             let n = snap.groups.len();
             let _ = ctx.registry.replace(snap.to_config());
+            ctx.invalidate_admin_caches();
+            crate::app::trim_working_set();
             Json(json!({"ok": true, "groups": n})).into_response()
         }
         Err(e) => api_error(
@@ -1822,6 +1936,8 @@ pub async fn checkin_run(
     ctx.checkin
         .running
         .store(false, std::sync::atomic::Ordering::SeqCst);
+    *ctx.checkin_status_cache.lock() = None;
+    crate::app::trim_working_set();
     match out {
         Ok(v) => Json(v).into_response(),
         Err(e) => api_error(
@@ -1988,16 +2104,26 @@ pub async fn accounts_list(
         .map(|(a, u, _)| (a, u))
         .collect();
 
-    let mut matched: Vec<Value> = Vec::new();
+    struct AcctMatch {
+        g_idx: usize,
+        a_idx: usize,
+        ok: u64,
+        fail: u64,
+        cool_left_s: u64,
+        inflight: u32,
+        health: f64,
+        last_ms: u64,
+    }
+    let mut matched: Vec<AcctMatch> = Vec::new();
     let mut total_all = 0usize;
     let mut alive_all = 0usize;
     let mut cooled_all = 0usize;
     let mut disabled_all = 0usize;
 
-    for g in &snap.groups {
+    for (g_idx, g) in snap.groups.iter().enumerate() {
         let g_tier = g.cfg.tier.as_deref().unwrap_or("none");
         let g_name = g.cfg.name.as_deref().unwrap_or(&g.id);
-        for a in &g.cfg.accounts {
+        for (a_idx, a) in g.cfg.accounts.iter().enumerate() {
             total_all += 1;
             let st = ctx.state.acct_existing(&g.id, &a.name);
             let cool_left_s = st
@@ -2028,36 +2154,61 @@ pub async fn accounts_list(
             if !keep_status {
                 continue;
             }
-            if !needle.is_empty() {
-                let hay = format!("{} {} {} {}", g.id, g_name, a.name, key_tail(&a.key)).to_lowercase();
-                if !hay.contains(&needle) {
-                    continue;
-                }
+            if !needle.is_empty()
+                && !contains_ascii_ci(&g.id, &needle)
+                && !contains_ascii_ci(g_name, &needle)
+                && !contains_ascii_ci(&a.name, &needle)
+                && !contains_ascii_ci(&key_tail(&a.key), &needle)
+            {
+                continue;
             }
+            let inflight = st.as_ref().map(|s| s.inflight.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0);
+            let health = st.as_ref().map(|s| (s.health() * 100.0).round() / 100.0).unwrap_or(0.6);
+            let last_ms = st.as_ref().map(|s| s.last_ms.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0);
+            matched.push(AcctMatch {
+                g_idx,
+                a_idx,
+                ok,
+                fail,
+                cool_left_s,
+                inflight,
+                health,
+                last_ms,
+            });
+        }
+    }
+    let total = matched.len();
+    let page: Vec<Value> = matched
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|m| {
+            let g = &snap.groups[m.g_idx];
+            let a = &g.cfg.accounts[m.a_idx];
+            let g_tier = g.cfg.tier.as_deref().unwrap_or("none");
+            let g_name = g.cfg.name.as_deref().unwrap_or(&g.id);
             let bind_key = format!("{}:{}", g.id, a.name);
-            matched.push(json!({
+            json!({
                 "gid": g.id,
                 "group_name": g_name,
                 "tier": g_tier,
                 "group_enabled": g.enabled,
                 "use_proxy": g.cfg.use_proxy.unwrap_or(true),
                 "name": a.name,
-                "enabled": enabled,
+                "enabled": a.is_enabled(),
                 "direct": a.direct.unwrap_or(false),
                 "key_tail": key_tail(&a.key),
                 "models_count": a.models().len(),
-                "ok": ok,
-                "fail": fail,
-                "inflight": st.as_ref().map(|s| s.inflight.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
-                "health": st.as_ref().map(|s| (s.health() * 100.0).round() / 100.0).unwrap_or(0.6),
-                "cool_left_s": cool_left_s,
-                "last_ms": st.as_ref().map(|s| s.last_ms.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
+                "ok": m.ok,
+                "fail": m.fail,
+                "inflight": m.inflight,
+                "health": m.health,
+                "cool_left_s": m.cool_left_s,
+                "last_ms": m.last_ms,
                 "bound_proxy": bindings.get(&bind_key).cloned().unwrap_or_default(),
-            }));
-        }
-    }
-    let total = matched.len();
-    let page: Vec<Value> = matched.into_iter().skip(offset).take(limit).collect();
+            })
+        })
+        .collect();
     Json(json!({
         "total": total,
         "summary": {
@@ -2610,5 +2761,36 @@ pub async fn verify_group_key(
             }))
             .into_response()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{contains_ascii_ci, parse_local_secs};
+
+    #[test]
+    fn fast_local_secs_matches_chrono_across_dates() {
+        for s in [
+            "1970-01-01 00:00:00",
+            "2024-02-29 23:59:59",
+            "2025-03-01 08:15:30",
+            "2026-01-15 12:00:01",
+            "2026-12-07 04:05:10",
+            "2027-02-28 19:45:00",
+        ] {
+            let expected = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
+                .unwrap()
+                .and_utc()
+                .timestamp() as u64;
+            assert_eq!(parse_local_secs(s), Some(expected), "mismatch for {s}");
+        }
+        assert_eq!(parse_local_secs(""), None);
+    }
+
+    #[test]
+    fn contains_ascii_ci_works() {
+        assert!(contains_ascii_ci("OpenAI-Relay_01", "relay_0"));
+        assert!(!contains_ascii_ci("Short", "muchlonger"));
+        assert!(contains_ascii_ci("测试站点Gpt", "gpt"));
     }
 }

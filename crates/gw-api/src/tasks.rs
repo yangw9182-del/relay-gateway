@@ -130,7 +130,11 @@ fn spawn_reload(ctx: Ctx) {
             tick.tick().await;
             // 读盘 + 解析放到 blocking 线程池，别占住 async worker
             let c = ctx.clone();
-            let _ = tokio::task::spawn_blocking(move || c.registry.reload_if_changed()).await;
+            let c2 = ctx.clone();
+            if let Ok(true) = tokio::task::spawn_blocking(move || c.registry.reload_if_changed()).await {
+                c2.invalidate_admin_caches();
+                crate::app::trim_working_set();
+            }
         }
     });
 }

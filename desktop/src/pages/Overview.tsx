@@ -116,13 +116,20 @@ export function OverviewPage({
 
   useEffect(() => {
     if (!ready) return;
-    void api<{ data: GroupRow[] }>('/api/groups?limit=300')
-      .then((d) => setGroups(d.data || []))
-      .catch(() => {});
-    void api<CheckinStatusResponse>('/api/checkin/status')
-      .then((d) => setCkExtra(d))
-      .catch(() => {});
-  }, [ready, stats?.totals?.groups_alive, stats?.checkin?.ok_today]);
+    const pull = () => {
+      void api<{ data: GroupRow[] }>('/api/groups?limit=300')
+        .then((d) => setGroups(d.data || []))
+        .catch(() => {});
+      void api<CheckinStatusResponse>('/api/checkin/status')
+        .then((d) => setCkExtra(d))
+        .catch(() => {});
+    };
+    pull();
+    const id = setInterval(() => {
+      if (!document.hidden) pull();
+    }, 30000);
+    return () => clearInterval(id);
+  }, [ready]);
 
   const t = stats?.totals;
   const p = stats?.pool;
