@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Plus, Trash2, X } from 'lucide-react';
+import { Plus, Trash2, Unlock, X } from 'lucide-react';
 import { api, getEntryKey, post } from '../lib/api';
-import { fmtInt } from '../lib/format';
+import { fmtCompact, fmtInt, fmtMs } from '../lib/format';
 import type { GroupDetail } from '../types';
-import { AppleSwitch, EmptyState, KvRow, Pill } from './Controls';
+import { AppleSwitch, EmptyState, KvRow, Pill, SegmentedControl } from './Controls';
 import type { SheetConfig } from './SheetModal';
 
 export function InspectorDrawer({
@@ -24,6 +24,7 @@ export function InspectorDrawer({
   const [detail, setDetail] = useState<GroupDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState('');
+  const [dailyInput, setDailyInput] = useState('0');
 
   const load = useCallback(async () => {
     if (!gid) return;
@@ -32,6 +33,7 @@ export function InspectorDrawer({
     try {
       const d = await api<GroupDetail>('/api/groups/' + encodeURIComponent(gid));
       setDetail(d);
+      setDailyInput(String(d.daily_tokens || 0));
     } catch (e: any) {
       setErr(e?.message || '读取失败');
     } finally {
@@ -55,7 +57,13 @@ export function InspectorDrawer({
     return true;
   };
 
-  const toggleGroup = async (patch: { enabled?: boolean; use_proxy?: boolean }) => {
+  const patchGroup = async (patch: {
+    enabled?: boolean;
+    use_proxy?: boolean;
+    ip_mode?: string;
+    daily_tokens?: number;
+    tier?: string;
+  }) => {
     if (!requireKey()) return;
     try {
       await post('/api/groups/' + encodeURIComponent(gid), patch);
@@ -74,6 +82,21 @@ export function InspectorDrawer({
       onToast(`账号 ${name} ${enabled ? '已启用' : '已停用'}`);
       await load();
       onChanged();
+    } catch (e: any) {
+      onToast(e?.message || '操作失败', 'bad');
+    }
+  };
+
+  const unblockAcctModel = async (name: string, model: string) => {
+    if (!requireKey()) return;
+    try {
+      await post('/api/groups/' + encodeURIComponent(gid) + '/account', {
+        name,
+        model,
+        model_enabled: true,
+      });
+      onToast(`已恢复 ${name} 对模型 ${model} 的路由`);
+      await load();
     } catch (e: any) {
       onToast(e?.message || '操作失败', 'bad');
     }
@@ -156,19 +179,17 @@ export function InspectorDrawer({
 
   return (
     <div
-      className="fixed inset-0 z-[65] flex justify-end bg-black/25 p-3 backdrop-blur-[2px]"
+      className="fixed inset-0 z-[65] flex justify-end bg-black/30 p-3 backdrop-blur-[2px]"
       onClick={onClose}
     >
       <aside
-        className="apple-glass flex h-full w-[min(520px,100%)] flex-col overflow-hidden rounded-[18px]"
+        className="apple-glass flex h-full w-[min(540px,100%)] flex-col overflow-hidden rounded-[18px]"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between gap-3 border-b border-black/[0.08] px-4 py-3.5 dark:border-white/[0.09]">
+        <div className="flex items-center justify-between gap-3 border-b border-hairline/75 px-4 py-3.5">
           <div className="min-w-0">
-            <h3 className="truncate text-[15px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
-              {detail?.name || gid}
-            </h3>
-            <p className="truncate font-mono text-[11.5px] text-[#86868B]">
+            <h3 className="truncate text-[15px] font-semibold text-ink">{detail?.name || gid}</h3>
+            <p className="truncate font-mono text-[11.5px] text-muted">
               {detail?.path || (loading ? '读取中…' : '')}
             </p>
           </div>
@@ -182,29 +203,66 @@ export function InspectorDrawer({
             <EmptyState title="无法读取该站点" desc={err} />
           ) : !detail ? (
             <div className="space-y-2.5 p-2">
-              <div className="h-4 w-2/3 animate-pulse rounded-md bg-black/10 dark:bg-white/10" />
-              <div className="h-4 w-1/2 animate-pulse rounded-md bg-black/10 dark:bg-white/10" />
+              <div className="h-4 w-2/3 animate-pulse rounded-md bg-elevated" />
+              <div className="h-4 w-1/2 animate-pulse rounded-md bg-elevated" />
             </div>
           ) : (
             <>
-              <section>
-                <h4 className="mb-1.5 text-[11.5px] font-semibold text-[#86868B]">基础属性</h4>
-                <div className="rounded-xl border border-black/[0.06] bg-white/70 px-3.5 py-1 dark:border-white/[0.07] dark:bg-white/[0.04]">
+              <section className="space-y-3">
+                <h4 className="text-[11.5px] font-semibold text-muted">基础属性与策略</h4>
+                <div className="rounded-xl border border-hairline/75 bg-elevated/55 px-3.5 py-1">
                   <KvRow
                     label="运行状态"
                     value={detail.enabled ? <Pill tone="ok">启用中</Pill> : <Pill>已停用</Pill>}
                   />
-                  <KvRow label="站点层级" value={detail.tier || '未分级'} />
                   <KvRow
-                    label="出口策略"
-                    value={detail.use_proxy ? <Pill tone="info">走代理池</Pill> : <Pill>直连</Pill>}
+                    label="站点层级"
+                    value={
+                      <SegmentedControl
+                        value={detail.tier || 'none'}
+                        onChange={(v) => void patchGroup({ tier: v })}
+                        options={[
+                          { value: 'fast', label: '快速' },
+                          { value: 'normal', label: '普通' },
+                          { value: 'slow', label: '慢速' },
+                          { value: 'none', label: '未分级' },
+                        ]}
+                      />
+                    }
                   />
                   <KvRow
-                    label="权重 / 速度"
+                    label="独立 IP 模式"
                     value={
-                      <span className="font-mono">
-                        {detail.weight ?? 1} / {detail.speed ?? 1}
-                      </span>
+                      <SegmentedControl
+                        value={detail.ip_mode || (detail.use_proxy ? 'proxy' : 'direct')}
+                        onChange={(v) => void patchGroup({ ip_mode: v })}
+                        options={[
+                          { value: 'direct', label: '直连' },
+                          { value: 'proxy', label: '代理' },
+                          { value: 'auto', label: '自动' },
+                        ]}
+                      />
+                    }
+                  />
+                  <KvRow
+                    label="每日 Token 限额"
+                    value={
+                      <div className="flex items-center justify-end gap-1.5">
+                        <input
+                          type="number"
+                          min={0}
+                          value={dailyInput}
+                          onChange={(e) => setDailyInput(e.target.value)}
+                          className="h-7 w-28 rounded-md border border-hairline bg-surface px-2 text-right font-mono text-[12px] text-ink outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void patchGroup({ daily_tokens: Math.max(0, parseInt(dailyInput, 10) || 0) })}
+                          className="btn-apple-secondary px-2 py-0.5 text-[11px]"
+                        >
+                          保存
+                        </button>
+                      </div>
                     }
                   />
                   <KvRow
@@ -214,32 +272,35 @@ export function InspectorDrawer({
                   <KvRow
                     label="对话端点"
                     value={
-                      <span className="block max-w-[280px] truncate font-mono text-[11.5px]" title={detail.chat_url}>
+                      <span className="block max-w-[290px] truncate font-mono text-[11.5px]" title={detail.chat_url}>
                         {detail.chat_url || '—'}
                       </span>
                     }
                   />
                 </div>
-                <div className="mt-2.5 flex gap-2">
+                <div className="flex gap-2">
                   <button
                     type="button"
                     className="btn-apple-secondary text-[12px]"
-                    onClick={() => void toggleGroup({ enabled: !detail.enabled })}
+                    onClick={() => void patchGroup({ enabled: !detail.enabled })}
                   >
                     {detail.enabled ? '停用站点' : '启用站点'}
                   </button>
                   <button
                     type="button"
                     className="btn-apple-secondary text-[12px]"
-                    onClick={() => void toggleGroup({ use_proxy: !detail.use_proxy })}
+                    onClick={() => void patchGroup({ use_proxy: !detail.use_proxy })}
                   >
-                    {detail.use_proxy ? '改为直连' : '改为代理'}
+                    {detail.use_proxy ? '切换为直连' : '切换为代理'}
                   </button>
+                  {(detail.daily_tokens || 0) > 0 && (
+                    <Pill tone="info">限额 {fmtCompact(detail.daily_tokens)}</Pill>
+                  )}
                 </div>
               </section>
 
               <section>
-                <h4 className="mb-2 text-[11.5px] font-semibold text-[#86868B]">
+                <h4 className="mb-2 text-[11.5px] font-semibold text-muted">
                   声明模型 · {detail.models.length}
                 </h4>
                 {detail.models.length ? (
@@ -247,27 +308,27 @@ export function InspectorDrawer({
                     {detail.models.slice(0, 60).map((m) => (
                       <span
                         key={m}
-                        className="rounded-md bg-black/[0.055] px-2 py-0.5 font-mono text-[11px] text-[#515154] dark:bg-white/[0.08] dark:text-[#AEAEB2]"
+                        className="rounded-md bg-elevated px-2 py-0.5 font-mono text-[11px] text-muted"
                       >
                         {m}
                       </span>
                     ))}
                   </div>
                 ) : (
-                  <p className="text-[12px] text-[#86868B]">未声明模型清单（支持通配或调度回退）</p>
+                  <p className="text-[12px] text-muted">未声明模型清单（支持通配或调度回退）</p>
                 )}
               </section>
 
               {rwEntries.length > 0 && (
                 <section>
-                  <h4 className="mb-2 text-[11.5px] font-semibold text-[#86868B]">
+                  <h4 className="mb-2 text-[11.5px] font-semibold text-muted">
                     模型改写规则 · {rwEntries.length}
                   </h4>
                   <div className="flex flex-wrap gap-1.5">
                     {rwEntries.slice(0, 40).map(([k, v]) => (
                       <span
                         key={k}
-                        className="rounded-md bg-black/[0.055] px-2 py-0.5 font-mono text-[11px] text-[#515154] dark:bg-white/[0.08] dark:text-[#AEAEB2]"
+                        className="rounded-md bg-elevated px-2 py-0.5 font-mono text-[11px] text-muted"
                       >
                         {k} → {v}
                       </span>
@@ -278,7 +339,7 @@ export function InspectorDrawer({
 
               <section>
                 <div className="mb-2 flex items-center justify-between">
-                  <h4 className="text-[11.5px] font-semibold text-[#86868B]">
+                  <h4 className="text-[11.5px] font-semibold text-muted">
                     绑定账号 · {detail.accounts.length}
                   </h4>
                   <button type="button" className="btn-apple-primary px-2.5 py-1 text-[11.5px]" onClick={openAddAccount}>
@@ -292,68 +353,86 @@ export function InspectorDrawer({
                     {detail.accounts.map((a) => {
                       const hp = Math.max(0, Math.min(100, (a.health || 0) * 100));
                       const barColor =
-                        hp > 80 ? 'bg-[#34C759]' : hp > 45 ? 'bg-[#FF9500]' : 'bg-[#FF3B30]';
+                        hp > 80 ? 'bg-emerald-500' : hp > 45 ? 'bg-amber-500' : 'bg-rose-500';
+                      const blockedModels = a.models_blocked || [];
                       return (
                         <div
                           key={a.name}
-                          className={`flex items-center gap-2.5 rounded-xl border border-black/[0.06] bg-white px-3 py-2.5 dark:border-white/[0.07] dark:bg-[#242426] ${
-                            a.enabled ? '' : 'opacity-55'
+                          className={`rounded-xl border border-hairline/75 bg-surface px-3 py-2.5 ${
+                            a.enabled ? '' : 'opacity-60'
                           }`}
                         >
-                          <span
-                            className={`h-2 w-2 shrink-0 rounded-full ${
-                              !a.enabled
-                                ? 'bg-[#86868B]'
-                                : a.cool_left_s > 0
-                                  ? 'bg-[#FF9500]'
-                                  : 'bg-[#34C759]'
-                            }`}
-                          />
-                          <div className="min-w-0 flex-1">
-                            <div className="truncate text-[12.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
-                              {a.name}
-                            </div>
-                            <div className="truncate font-mono text-[11px] text-[#86868B]">
-                              {a.key_tail}
-                              {a.models.length ? ` · ${a.models.length} 模型` : ''}
-                              {a.direct ? ' · 直连' : ''}
-                            </div>
-                          </div>
-                          <div className="flex shrink-0 items-center gap-2">
-                            {a.cool_left_s > 0 && <Pill tone="warn">冷却 {a.cool_left_s}s</Pill>}
+                          <div className="flex items-center gap-2.5">
                             <span
-                              title={`健康度 ${hp.toFixed(0)}%`}
-                              className="h-1.5 w-8 overflow-hidden rounded-full bg-black/[0.08] dark:bg-white/[0.12]"
-                            >
-                              <span
-                                className={`block h-full rounded-full ${barColor}`}
-                                style={{ width: `${Math.max(12, hp)}%` }}
-                              />
-                            </span>
-                            <span className="font-mono text-[11px] text-[#86868B] tabular-nums">
-                              {fmtInt(a.ok)}/{fmtInt(a.fail)}
-                            </span>
-                            <button
-                              type="button"
-                              className="btn-apple-secondary px-2 py-1 text-[11px]"
-                              onClick={() => openRekey(a.name)}
-                            >
-                              换 Key
-                            </button>
-                            <button
-                              type="button"
-                              className="btn-apple-ghost p-1"
-                              onClick={() => openDrop(a.name)}
-                              title="删除账号"
-                            >
-                              <Trash2 size={13} />
-                            </button>
-                            <AppleSwitch
-                              checked={a.enabled}
-                              label={`开关账号 ${a.name}`}
-                              onChange={(next) => void toggleAcct(a.name, next)}
+                              className={`h-2 w-2 shrink-0 rounded-full ${
+                                !a.enabled
+                                  ? 'bg-zinc-400'
+                                  : a.cool_left_s > 0
+                                    ? 'bg-amber-500'
+                                    : 'bg-emerald-500'
+                              }`}
                             />
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate text-[12.5px] font-semibold text-ink">{a.name}</div>
+                              <div className="truncate font-mono text-[11px] text-muted">
+                                {a.key_tail}
+                                {a.models.length ? ` · ${a.models.length} 模型` : ''}
+                                {a.direct ? ' · 直连' : a.bound_proxy ? ` · ${a.bound_proxy}` : ''}
+                                {a.last_ms ? ` · ${fmtMs(a.last_ms)}` : ''}
+                              </div>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-2">
+                              {a.cool_left_s > 0 && <Pill tone="warn">冷却 {a.cool_left_s}s</Pill>}
+                              <span
+                                title={`健康度 ${hp.toFixed(0)}%`}
+                                className="h-1.5 w-8 overflow-hidden rounded-full bg-elevated"
+                              >
+                                <span
+                                  className={`block h-full rounded-full ${barColor}`}
+                                  style={{ width: `${Math.max(12, hp)}%` }}
+                                />
+                              </span>
+                              <span className="font-mono text-[11px] tabular-nums text-muted">
+                                {fmtInt(a.ok)}/{fmtInt(a.fail)}
+                              </span>
+                              <button
+                                type="button"
+                                className="btn-apple-secondary px-2 py-1 text-[11px]"
+                                onClick={() => openRekey(a.name)}
+                              >
+                                换 Key
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-apple-ghost p-1"
+                                onClick={() => openDrop(a.name)}
+                                title="删除账号"
+                              >
+                                <Trash2 size={13} />
+                              </button>
+                              <AppleSwitch
+                                checked={a.enabled}
+                                label={`开关账号 ${a.name}`}
+                                onChange={(next) => void toggleAcct(a.name, next)}
+                              />
+                            </div>
                           </div>
+                          {blockedModels.length > 0 && (
+                            <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-hairline/45 pt-2 text-[11px]">
+                              <span className="text-muted">模型级黑名单：</span>
+                              {blockedModels.map((m) => (
+                                <button
+                                  key={m}
+                                  type="button"
+                                  onClick={() => void unblockAcctModel(a.name, m)}
+                                  title="点击解除该账号对本模型的拉黑"
+                                  className="inline-flex items-center gap-1 rounded-md bg-rose-500/10 px-1.5 py-0.5 font-mono text-rose-500 hover:bg-rose-500/20"
+                                >
+                                  <Unlock size={10} /> {m}
+                                </button>
+                              ))}
+                            </div>
+                          )}
                         </div>
                       );
                     })}

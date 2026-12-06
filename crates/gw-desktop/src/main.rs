@@ -225,6 +225,30 @@ fn update_tray_tooltip(state: tauri::State<'_, DesktopState>, text: String) {
     }
 }
 
+#[tauri::command]
+fn open_config_dir(state: tauri::State<'_, DesktopState>) -> Result<(), String> {
+    let dir = state
+        .config_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     let config_path = resolve("config", "gateway_config.json");
     init_logging(&config_path);
@@ -319,6 +343,7 @@ fn main() -> anyhow::Result<()> {
             minimize_to_tray,
             quit_app,
             open_external,
+            open_config_dir,
             update_tray_tooltip,
         ])
         .setup(|app| {

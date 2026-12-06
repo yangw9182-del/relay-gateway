@@ -1,0 +1,431 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Activity,
+  CheckCircle2,
+  ChevronRight,
+  Clock,
+  KeyRound,
+  Network,
+  Power,
+  PowerOff,
+  Search,
+  Shield,
+  Users,
+} from 'lucide-react';
+import { api, getEntryKey, post } from '../lib/api';
+import { fmtCompact, fmtInt, fmtMs } from '../lib/format';
+import type { AccountPoolRow } from '../types';
+import { AppleCheckbox, AppleSwitch, EmptyState, Pill, SegmentedControl, StatCard } from '../components/Controls';
+import type { SheetConfig } from '../components/SheetModal';
+
+export function AccountsPage({
+  onInspect,
+  onToast,
+  onAskKey,
+  onOpenSheet,
+  onAction,
+}: {
+  onInspect: (gid: string) => void;
+  onToast: (msg: string, kind?: 'ok' | 'warn' | 'bad') => void;
+  onAskKey: () => void;
+  onOpenSheet: (cfg: SheetConfig) => void;
+  onAction: (act: 'rebind' | 'recheck') => void;
+}) {
+  const [rows, setRows] = useState<AccountPoolRow[]>([]);
+  const [total, setTotal] = useState(0);
+  const [summary, setSummary] = useState({ all: 0, alive: 0, cooled: 0, disabled: 0 });
+  const [q, setQ] = useState('');
+  const [tier, setTier] = useState('');
+  const [status, setStatus] = useState('all');
+  const [offset, setOffset] = useState(0);
+  const [selected, setSelected] = useState<Record<string, boolean>>({});
+  const [busyBatch, setBusyBatch] = useState(false);
+  const limit = 100;
+
+  const load = useCallback(async () => {
+    const qs = new URLSearchParams();
+    qs.set('offset', String(offset));
+    qs.set('limit', String(limit));
+    qs.set('status', status);
+    if (tier) qs.set('tier', tier);
+    if (q.trim()) qs.set('q', q.trim());
+    try {
+      const d = await api<{
+        total: number;
+        summary: { all: number; alive: number; cooled: number; disabled: number };
+        data: AccountPoolRow[];
+      }>('/api/accounts?' + qs.toString());
+      setTotal(d.total || 0);
+      if (d.summary) setSummary(d.summary);
+      setRows(d.data || []);
+      setSelected({});
+    } catch {
+      /* ignore */
+    }
+  }, [offset, status, tier, q]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const requireKey = () => {
+    if (!getEntryKey()) {
+      onToast('请先设置网关入口密钥', 'warn');
+      onAskKey();
+      return false;
+    }
+    return true;
+  };
+
+  const rowKey = (r: AccountPoolRow) => `${r.gid}\0${r.name}`;
+  const selectedItems = useMemo(
+    () =>
+      rows
+        .filter((r) => selected[rowKey(r)])
+        .map((r) => ({ gid: r.gid, name: r.name })),
+    [rows, selected]
+  );
+
+  const allChecked = rows.length > 0 && selectedItems.length === rows.length;
+
+  const toggleAll = (next: boolean) => {
+    const map: Record<string, boolean> = {};
+    if (next) {
+      for (const r of rows) map[rowKey(r)] = true;
+    }
+    setSelected(map);
+  };
+
+  const toggleOne = async (r: AccountPoolRow, enabled: boolean) => {
+    if (!requireKey()) return;
+    try {
+      await post('/api/groups/' + encodeURIComponent(r.gid) + '/account', {
+        name: r.name,
+        enabled,
+      });
+      onToast(`账号 ${r.name} ${enabled ? '已启用' : '已停用'}`);
+      await load();
+    } catch (e: any) {
+      onToast(e?.message || '操作失败', 'bad');
+    }
+  };
+
+  const runBatch = async (enabled: boolean) => {
+    if (!requireKey()) return;
+    const targets = selectedItems.length
+      ? selectedItems
+      : rows.map((r) => ({ gid: r.gid, name: r.name }));
+    if (!targets.length) return;
+    setBusyBatch(true);
+    try {
+      const res = await post<{ updated?: number }>('/api/accounts/batch', {
+        items: targets,
+        enabled,
+      });
+      onToast(`已${enabled ? '启用' : '停用'} ${fmtInt(res.updated || targets.length)} 个账号`);
+      await load();
+    } catch (e: any) {
+      onToast(e?.message || '批量操作失败', 'bad');
+    } finally {
+      setBusyBatch(false);
+    }
+  };
+
+  const openRekey = (r: AccountPoolRow) => {
+    if (!requireKey()) return;
+    onOpenSheet({
+      title: '更换账号密钥',
+      desc: `替换「${r.group_name} / ${r.name}」的 API 密钥并清除失效标记`,
+      fields: [{ id: 'key', label: '新 API 密钥', placeholder: 'sk-...' }],
+      okText: '更新密钥',
+      onConfirm: async (vals) => {
+        if (!vals.key?.trim()) return;
+        try {
+          await post('/api/groups/' + encodeURIComponent(r.gid) + '/account', {
+            name: r.name,
+            key: vals.key.trim(),
+          });
+          onToast(`已更新 ${r.name} 密钥`);
+          await load();
+        } catch (e: any) {
+          onToast(e?.message || '更新失败', 'bad');
+        }
+      },
+    });
+  };
+
+  const from = total ? offset + 1 : 0;
+  const to = Math.min(offset + limit, total);
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-[20px] font-bold tracking-tight text-ink">账号运维</h1>
+          <p className="text-[12px] text-muted">
+            跨站点密钥全览 · 启停、换 Key、出口绑定与健康度诊断
+          </p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            className="btn-apple-secondary"
+            onClick={() => onAction('rebind')}
+          >
+            <Network size={13.5} /> 全部换新 IP
+          </button>
+          <button
+            type="button"
+            className="btn-apple-secondary"
+            onClick={() => onAction('recheck')}
+          >
+            <Shield size={13.5} /> 清除所有冷却
+          </button>
+          <button
+            type="button"
+            disabled={busyBatch || !rows.length}
+            onClick={() => void runBatch(true)}
+            className="btn-apple-primary"
+          >
+            <Power size={13.5} />
+            {selectedItems.length ? `批量启用 (${selectedItems.length})` : '启用当前页'}
+          </button>
+          <button
+            type="button"
+            disabled={busyBatch || !rows.length}
+            onClick={() => void runBatch(false)}
+            className="btn-apple-danger"
+          >
+            <PowerOff size={13.5} />
+            {selectedItems.length ? `批量停用 (${selectedItems.length})` : '停用当前页'}
+          </button>
+        </div>
+      </div>
+
+      {/* Summary KPIs */}
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <StatCard
+          label="全池账号总数"
+          value={fmtCompact(summary.all)}
+          hint="跨全部网关接入站点"
+          tone="blue"
+          icon={Users}
+          onClick={() => {
+            setStatus('all');
+            setOffset(0);
+          }}
+        />
+        <StatCard
+          label="健康在线"
+          value={fmtCompact(summary.alive)}
+          hint="可随时参与转发"
+          tone="green"
+          icon={CheckCircle2}
+          onClick={() => {
+            setStatus('alive');
+            setOffset(0);
+          }}
+        />
+        <StatCard
+          label="冷却暂避"
+          value={fmtCompact(summary.cooled)}
+          hint="429 / 临时失败冷却中"
+          tone="amber"
+          icon={Clock}
+          onClick={() => {
+            setStatus('cooled');
+            setOffset(0);
+          }}
+        />
+        <StatCard
+          label="已停用密钥"
+          value={fmtCompact(summary.disabled)}
+          hint="人工停用或空密钥"
+          tone="red"
+          icon={Activity}
+          onClick={() => {
+            setStatus('disabled');
+            setOffset(0);
+          }}
+        />
+      </div>
+
+      {/* Filter Bar + Table */}
+      <div className="apple-card overflow-hidden">
+        <div className="flex flex-wrap items-center gap-2.5 border-b border-hairline/70 px-4 py-3">
+          <SegmentedControl
+            value={status}
+            onChange={(v) => {
+              setStatus(v);
+              setOffset(0);
+            }}
+            options={[
+              { value: 'all', label: '全部' },
+              { value: 'alive', label: '在线' },
+              { value: 'cooled', label: '冷却中' },
+              { value: 'failing', label: '异常' },
+              { value: 'disabled', label: '已停用' },
+            ]}
+          />
+          <SegmentedControl
+            value={tier}
+            onChange={(v) => {
+              setTier(v);
+              setOffset(0);
+            }}
+            options={[
+              { value: '', label: '全部层级' },
+              { value: 'fast', label: '快池' },
+              { value: 'normal', label: '普通' },
+              { value: 'slow', label: '慢池' },
+            ]}
+          />
+          <div className="flex-1" />
+          <label className="flex h-[30px] w-48 items-center gap-1.5 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 text-muted focus-within:border-sky-500">
+            <Search size={13} />
+            <input
+              type="search"
+              value={q}
+              onChange={(e) => {
+                setQ(e.target.value);
+                setOffset(0);
+              }}
+              placeholder="搜站点、账号或尾号…"
+              className="min-w-0 flex-1 bg-transparent text-[12px] text-ink outline-none"
+            />
+          </label>
+        </div>
+
+        <div className="max-h-[calc(100vh-355px)] overflow-auto">
+          {!rows.length ? (
+            <EmptyState title="没有匹配的账号" desc="放宽筛选或更换关键词试试" />
+          ) : (
+            <table className="w-full border-collapse text-[12.5px]">
+              <thead>
+                <tr className="border-b border-hairline/75 text-left text-[11px] font-semibold text-muted">
+                  <th className="sticky top-0 w-9 bg-surface px-3 py-2.5">
+                    <AppleCheckbox checked={allChecked} onChange={toggleAll} label="" />
+                  </th>
+                  <th className="sticky top-0 bg-surface px-2.5 py-2.5">启用</th>
+                  <th className="sticky top-0 bg-surface px-3 py-2.5">站点 / 账号</th>
+                  <th className="sticky top-0 bg-surface px-3 py-2.5">层级</th>
+                  <th className="sticky top-0 bg-surface px-3 py-2.5 text-right">成/败</th>
+                  <th className="sticky top-0 bg-surface px-3 py-2.5 text-right">延迟</th>
+                  <th className="sticky top-0 bg-surface px-3 py-2.5">健康度</th>
+                  <th className="sticky top-0 bg-surface px-3 py-2.5">绑定出口</th>
+                  <th className="sticky top-0 bg-surface px-3.5 py-2.5 text-right">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((r) => {
+                  const k = rowKey(r);
+                  const hp = Math.max(0, Math.min(100, (r.health || 0) * 100));
+                  const barCls = hp > 80 ? 'bg-emerald-500' : hp > 45 ? 'bg-amber-500' : 'bg-rose-500';
+                  return (
+                    <tr
+                      key={k}
+                      className={`border-b border-hairline/45 transition last:border-b-0 hover:bg-elevated/55 ${
+                        r.enabled ? '' : 'opacity-65'
+                      }`}
+                    >
+                      <td className="px-3 py-2">
+                        <AppleCheckbox
+                          checked={!!selected[k]}
+                          onChange={(next) => setSelected((prev) => ({ ...prev, [k]: next }))}
+                          label=""
+                        />
+                      </td>
+                      <td className="px-2.5 py-2">
+                        <AppleSwitch
+                          checked={r.enabled}
+                          label={`开关 ${r.name}`}
+                          onChange={(next) => void toggleOne(r, next)}
+                        />
+                      </td>
+                      <td className="px-3 py-2">
+                        <button
+                          type="button"
+                          onClick={() => onInspect(r.gid)}
+                          className="group flex items-center gap-1 text-left"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 font-semibold text-ink group-hover:text-sky-500">
+                              <span className="truncate max-w-[160px]">{r.group_name}</span>
+                              <span className="text-muted/60">/</span>
+                              <span className="font-mono text-[12px]">{r.name}</span>
+                            </div>
+                            <div className="font-mono text-[11px] text-muted">
+                              尾号 {r.key_tail || '—'} ·{' '}
+                              {r.models_count ? `${r.models_count} 模型` : '通配模型'}
+                              {r.cool_left_s > 0 && ` · 冷却 ${r.cool_left_s}s`}
+                            </div>
+                          </div>
+                          <ChevronRight size={13} className="shrink-0 opacity-0 transition group-hover:opacity-70" />
+                        </button>
+                      </td>
+                      <td className="px-3 py-2">
+                        <Pill tone={r.tier === 'fast' ? 'ok' : r.tier === 'slow' ? 'warn' : 'neutral'}>
+                          {r.tier === 'fast' ? '快池' : r.tier === 'normal' ? '普通' : r.tier === 'slow' ? '慢池' : '未分级'}
+                        </Pill>
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono tabular-nums text-ink">
+                        {fmtInt(r.ok)} / <span className="text-muted">{fmtInt(r.fail)}</span>
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono tabular-nums text-muted">
+                        {r.last_ms > 0 ? fmtMs(r.last_ms) : '—'}
+                      </td>
+                      <td className="px-3 py-2">
+                        <div className="flex w-20 items-center gap-1.5">
+                          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-elevated">
+                            <div className={`h-full rounded-full ${barCls}`} style={{ width: `${Math.max(10, hp)}%` }} />
+                          </div>
+                          <span className="font-mono text-[11px] text-muted">{hp.toFixed(0)}%</span>
+                        </div>
+                      </td>
+                      <td className="max-w-[145px] truncate px-3 py-2 font-mono text-[11px] text-muted">
+                        {r.direct || !r.use_proxy ? '直连' : r.bound_proxy || '自动分配'}
+                      </td>
+                      <td className="px-3.5 py-2 text-right">
+                        <button
+                          type="button"
+                          onClick={() => openRekey(r)}
+                          className="btn-apple-ghost px-2 py-1 text-[11.5px] text-sky-500"
+                        >
+                          <KeyRound size={12} /> 换 Key
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+        </div>
+
+        <div className="flex items-center justify-between border-t border-hairline/70 px-4 py-2.5 text-[12px] text-muted tabular-nums">
+          <span>
+            第 {fmtInt(from)}–{fmtInt(to)} 条 · 共 {fmtInt(total)} 个账号
+          </span>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              className="btn-apple-secondary px-3 py-1 text-[11.5px]"
+              disabled={offset <= 0}
+              onClick={() => setOffset((o) => Math.max(0, o - limit))}
+            >
+              上一页
+            </button>
+            <button
+              type="button"
+              className="btn-apple-secondary px-3 py-1 text-[11.5px]"
+              disabled={offset + limit >= total}
+              onClick={() => setOffset((o) => o + limit)}
+            >
+              下一页
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

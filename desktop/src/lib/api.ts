@@ -91,6 +91,10 @@ export async function openExternalUrl(url: string): Promise<void> {
   else window.open(url, '_blank', 'noreferrer');
 }
 
+export async function openConfigDir(): Promise<void> {
+  if (isTauri()) await invoke('open_config_dir');
+}
+
 export async function syncTrayTooltip(summary: string): Promise<void> {
   if (isTauri()) {
     try {

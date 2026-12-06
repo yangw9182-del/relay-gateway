@@ -1,5 +1,6 @@
 //! 应用状态与服务装配。
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gw_runtime::caps::CapsDb;
@@ -8,6 +9,33 @@ use gw_runtime::proxy::ProxyPool;
 use gw_runtime::registry::Registry;
 use gw_runtime::state::State;
 use gw_runtime::upstream::HttpPool;
+use parking_lot::Mutex;
+use serde::Serialize;
+
+use crate::history::HistStore;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BgJobState {
+    pub state: String,
+    pub target: Option<String>,
+    pub started: u64,
+    pub finished: u64,
+    pub ok: Option<bool>,
+    pub output: String,
+}
+
+impl Default for BgJobState {
+    fn default() -> Self {
+        Self {
+            state: "idle".into(),
+            target: None,
+            started: 0,
+            finished: 0,
+            ok: None,
+            output: String::new(),
+        }
+    }
+}
 
 /// 运行期共享上下文（`Arc` 克隆进每个 handler）。
 pub struct App {
@@ -19,6 +47,11 @@ pub struct App {
     pub checkin_state: Arc<StateStore>,
     /// 站方能力探测快照（`chat_caps.d/`），没这个目录就整体退化为"无依据"
     pub caps: Arc<CapsDb>,
+    /// 站点×模型 30 天成功率与小时级 token 统计
+    pub hist: Arc<HistStore>,
+    /// 后台自动抢救 / 浏览器接管任务状态
+    pub failover_job: Mutex<BgJobState>,
+    pub rescue_job: Mutex<BgJobState>,
     /// 服务端口与绑定地址（面板展示用）
     pub listen: String,
     pub started_at: u64,
@@ -52,6 +85,12 @@ impl App {
         let checkin = Arc::new(Checkiner::new(cfg.checkin_config, http.clone()));
         let checkin_state = Arc::new(StateStore::open(&cfg.checkin_state));
         let caps = Arc::new(CapsDb::new(&cfg.caps_dir));
+        let hist_path = cfg
+            .config_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("stats_history.json");
+        let hist = Arc::new(HistStore::open(&hist_path));
         if caps.exists() {
             tracing::info!(dir = %cfg.caps_dir.display(), "已挂载站方能力探测快照目录");
         } else {
@@ -65,9 +104,20 @@ impl App {
             checkin,
             checkin_state,
             caps,
+            hist,
+            failover_job: Mutex::new(BgJobState::default()),
+            rescue_job: Mutex::new(BgJobState::default()),
             listen: cfg.listen,
             started_at: gw_runtime::state::now_millis(),
         }))
+    }
+
+    pub fn config_dir(&self) -> PathBuf {
+        self.registry
+            .path()
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
     }
 
     /// 入口密钥校验：空则不校验；等于入口密钥或任一账号密钥都算过。

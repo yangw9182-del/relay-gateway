@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Bot,
   CalendarCheck,
   CheckCircle2,
   Coins,
   Cookie,
   ExternalLink,
+  Flame,
   KeyRound,
   Play,
   RefreshCw,
@@ -13,13 +15,27 @@ import {
   Search,
   Server,
   ShieldAlert,
+  Sparkles,
   X,
 } from 'lucide-react';
 import { Bar, BarChart, CartesianGrid, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { api, getEntryKey, openExternalUrl, post } from '../lib/api';
 import { fmtClock, fmtCompact, fmtInt, pct } from '../lib/format';
-import type { CheckinSiteRow, CheckinStatusResponse, ManualCheckinRow } from '../types';
-import { AppleCheckbox, EmptyState, Pill, SegmentedControl, StatCard } from '../components/Controls';
+import type {
+  BgJobState,
+  CheckinAutoConfig,
+  CheckinSiteRow,
+  CheckinStatusResponse,
+  ManualCheckinRow,
+} from '../types';
+import {
+  AppleCheckbox,
+  AppleSwitch,
+  EmptyState,
+  Pill,
+  SegmentedControl,
+  StatCard,
+} from '../components/Controls';
 
 export function CheckinPage({
   onToast,
@@ -36,6 +52,20 @@ export function CheckinPage({
 
   const [showCookieModal, setShowCookieModal] = useState(false);
   const [cookieTxt, setCookieTxt] = useState('');
+
+  const [showAutoPanel, setShowAutoPanel] = useState(false);
+  const [autoCfg, setAutoCfg] = useState<CheckinAutoConfig>({
+    rescue: true,
+    register: false,
+    register_per_day: 20,
+    renew_keys: false,
+    renew_per_day: 10,
+  });
+  const [regCapInput, setRegCapInput] = useState('20');
+  const [cmKey, setCmKey] = useState('');
+  const [cmInfo, setCmInfo] = useState<{ configured: boolean; balance: number | null } | null>(null);
+  const [rescueJob, setRescueJob] = useState<BgJobState | null>(null);
+  const [failoverJob, setFailoverJob] = useState<BgJobState | null>(null);
 
   const [showManual, setShowManual] = useState(false);
   const [manualList, setManualList] = useState<ManualCheckinRow[]>([]);
@@ -69,8 +99,31 @@ export function CheckinPage({
     }
   }, [siteFilter, siteOffset, siteQ]);
 
+  const loadAutoExtras = useCallback(async () => {
+    try {
+      const [rc, rj, fj] = await Promise.all([
+        api<{ checkin_auto: CheckinAutoConfig }>('/api/checkin/rescue/config'),
+        api<{ job: BgJobState }>('/api/checkin/rescue').catch(() => null),
+        api<{ job: BgJobState }>('/api/checkin/failover').catch(() => null),
+      ]);
+      if (rc?.checkin_auto) {
+        setAutoCfg(rc.checkin_auto);
+        setRegCapInput(String(rc.checkin_auto.register_per_day || 20));
+      }
+      if (rj?.job) setRescueJob(rj.job);
+      if (fj?.job) setFailoverJob(fj.job);
+      if (getEntryKey()) {
+        const cm = await api<{ configured: boolean; balance: number | null }>('/api/checkin/capmonster').catch(() => null);
+        if (cm) setCmInfo(cm);
+      }
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
   const loadManual = useCallback(
     async (openPanel = true) => {
+      if (!openPanel && !getEntryKey()) return;
       if (openPanel) setShowManual(true);
       try {
         const d = await api<{ count: number; list: ManualCheckinRow[] }>('/api/checkin/manual');
@@ -86,7 +139,8 @@ export function CheckinPage({
   useEffect(() => {
     void loadStatus();
     void loadManual(false);
-  }, [loadStatus, loadManual]);
+    void loadAutoExtras();
+  }, [loadStatus, loadManual, loadAutoExtras]);
 
   useEffect(() => {
     void loadSites();
@@ -101,21 +155,31 @@ export function CheckinPage({
     return true;
   };
 
-  const runCheckin = async (onlyNames: string[] = []) => {
+  const runCheckin = async (onlyNames: string[] = [], force = false) => {
     if (!requireKey()) return;
     if (onlyNames.length === 1) setRunningSite(onlyNames[0]);
     else setRunningManual(true);
     try {
-      const r = await post<{ ok?: number; fail?: number; skipped?: number }>('/api/checkin/run', {
+      const r = await post<{
+        attempted?: number;
+        success?: number;
+        failed?: number;
+        skipped?: number;
+      }>('/api/checkin/run', {
         dry,
-        force: onlyNames.length > 0,
+        force: force || onlyNames.length > 0,
         only_names: onlyNames,
         concurrency: 16,
       });
+      const okN = r.success ?? 0;
+      const failN = r.failed ?? 0;
+      const skipN = r.skipped ?? 0;
       onToast(
         onlyNames.length === 1
-          ? `${onlyNames[0]}：成功 ${r.ok || 0} · 失败 ${r.fail || 0}`
-          : `全站签到完成：成功 ${r.ok || 0} · 失败 ${r.fail || 0} · 跳过 ${r.skipped || 0}`
+          ? `${onlyNames[0]}：成功 ${okN} · 失败 ${failN}`
+          : dry
+            ? `演练模式完成：可登录 ${okN} · 失败 ${failN} · 跳过 ${skipN}`
+            : `签到完成：成功 ${okN} · 失败 ${failN} · 跳过 ${skipN}`
       );
       await loadStatus();
       await loadSites();
@@ -141,6 +205,83 @@ export function CheckinPage({
       setShowCookieModal(false);
     } catch (e: any) {
       onToast(e?.message || '保存失败', 'bad');
+    }
+  };
+
+  const patchAuto = async (patch: Partial<CheckinAutoConfig>) => {
+    if (!requireKey()) return;
+    try {
+      const r = await post<{ checkin_auto: CheckinAutoConfig }>('/api/checkin/rescue/config', patch);
+      setAutoCfg(r.checkin_auto);
+      onToast('自动化抢救策略已更新');
+    } catch (e: any) {
+      onToast(e?.message || '更新失败', 'bad');
+    }
+  };
+
+  const triggerRescue = async () => {
+    if (!requireKey()) return;
+    try {
+      const r = await post<{ msg?: string }>('/api/checkin/rescue', {});
+      onToast(r.msg || '自动抢救已在后台启动');
+      void loadAutoExtras();
+    } catch (e: any) {
+      onToast(e?.message || '触发抢救失败', 'bad');
+    }
+  };
+
+  const triggerFailover = async (site?: string) => {
+    if (!requireKey()) return;
+    try {
+      const r = await post<{ msg?: string }>('/api/checkin/failover', { site });
+      onToast(r.msg || '浏览器自动接管已在后台启动');
+      void loadAutoExtras();
+    } catch (e: any) {
+      onToast(e?.message || '启动接管失败', 'bad');
+    }
+  };
+
+  const saveCapmonster = async () => {
+    if (!requireKey()) return;
+    try {
+      await post('/api/checkin/capmonster', { key: cmKey.trim() });
+      onToast(cmKey.trim() ? 'CapMonster Key 已保存' : 'CapMonster Key 已清空');
+      setCmKey('');
+      void loadAutoExtras();
+    } catch (e: any) {
+      onToast(e?.message || '保存失败', 'bad');
+    }
+  };
+
+  const manualOpenAll = async () => {
+    if (!filteredManual.length) {
+      onToast('今日暂无需要人工过码的站点');
+      return;
+    }
+    const batch = filteredManual.slice(0, 5);
+    for (const item of batch) {
+      const url = item.login_page || (item.base_url ? `${item.base_url.replace(/\/$/, '')}/sign-in` : '');
+      if (url) await openExternalUrl(url);
+    }
+    const first = batch[0];
+    if (first && (first.username || first.password)) {
+      void navigator.clipboard
+        .writeText(`${first.username || ''}\n${first.password || ''}`)
+        .catch(() => {});
+    }
+    onToast(
+      `已打开前 ${batch.length} 个登录页（共 ${filteredManual.length} 个），并复制首组账号密码到剪贴板`
+    );
+  };
+
+  const openSingleManual = async (x: ManualCheckinRow) => {
+    const url = x.login_page || (x.base_url ? `${x.base_url.replace(/\/$/, '')}/sign-in` : '');
+    if (url) await openExternalUrl(url);
+    if (x.username || x.password) {
+      void navigator.clipboard
+        .writeText(`${x.username || ''}\n${x.password || ''}`)
+        .then(() => onToast(`已打开 ${x.name} 并复制账密`))
+        .catch(() => {});
     }
   };
 
@@ -192,8 +333,11 @@ export function CheckinPage({
                   今日完成 {completionPct.toFixed(0)}%
                 </Pill>
               )}
-              {manualCount > 0 && (
-                <Pill tone="warn">需人工过码 {fmtInt(manualCount)} 站</Pill>
+              {manualCount > 0 && <Pill tone="warn">需人工过码 {fmtInt(manualCount)} 站</Pill>}
+              {cmInfo?.configured && (
+                <Pill tone="purple">
+                  CapMonster{cmInfo.balance != null ? ` $${cmInfo.balance.toFixed(2)}` : ' 已配置'}
+                </Pill>
               )}
             </div>
             <div className="flex items-center gap-3">
@@ -210,7 +354,15 @@ export function CheckinPage({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <AppleCheckbox checked={dry} onChange={setDry} label="演练模式" />
+            <AppleCheckbox checked={dry} onChange={setDry} label="确认模式(只登录)" />
+            <button
+              type="button"
+              className="btn-apple-secondary"
+              onClick={() => setShowAutoPanel((v) => !v)}
+            >
+              <Sparkles size={14} className="text-sky-500" />
+              抢救与打码
+            </button>
             <button
               type="button"
               className="btn-apple-secondary"
@@ -229,9 +381,19 @@ export function CheckinPage({
             </button>
             <button
               type="button"
+              className="btn-apple-secondary"
+              disabled={!!status?.running || runningManual}
+              title="忽略今日已签冷却，全部重新校验一遍"
+              onClick={() => void runCheckin([], true)}
+            >
+              <Flame size={13.5} className="text-amber-500" />
+              强制重签
+            </button>
+            <button
+              type="button"
               className="btn-apple-primary"
               disabled={!!status?.running || runningManual}
-              onClick={() => void runCheckin([])}
+              onClick={() => void runCheckin([], false)}
             >
               <Play size={13.5} />
               {status?.running || runningManual ? '执行中…' : '立即全站签到'}
@@ -239,6 +401,111 @@ export function CheckinPage({
           </div>
         </div>
       </div>
+
+      {/* Collapsible Automation, Rescue & CapMonster Deck (Matches Python checkin page) */}
+      {showAutoPanel && (
+        <div className="apple-card overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline/70 px-4 py-3">
+            <div>
+              <h3 className="text-[14px] font-semibold text-ink">自动抢救 · 自动注册 · CapMonster 打码</h3>
+              <p className="text-[11.5px] text-muted">与 gateway_config.json / checkin_config.json 共享自动化参数</p>
+            </div>
+            <div className="flex gap-2">
+              <button type="button" className="btn-apple-secondary text-[12px]" onClick={() => void triggerFailover()}>
+                <Bot size={13.5} /> 浏览器自动过码(CDP)
+              </button>
+              <button type="button" className="btn-apple-primary text-[12px]" onClick={() => void triggerRescue()}>
+                <Sparkles size={13.5} /> 立即抢救一轮
+              </button>
+            </div>
+          </div>
+          <div className="grid grid-cols-1 gap-4 p-4 lg:grid-cols-2">
+            <div className="space-y-3">
+              <div className="flex items-center justify-between rounded-xl border border-hairline/65 bg-elevated/55 px-3.5 py-2.5">
+                <div>
+                  <div className="text-[12.5px] font-semibold text-ink">自动抢救失败站</div>
+                  <div className="text-[11px] text-muted">失败站自动重试与浏览器救活</div>
+                </div>
+                <AppleSwitch checked={autoCfg.rescue} onChange={(v) => void patchAuto({ rescue: v })} />
+              </div>
+              <div className="flex items-center justify-between rounded-xl border border-hairline/65 bg-elevated/55 px-3.5 py-2.5">
+                <div>
+                  <div className="text-[12.5px] font-semibold text-ink">自动注册新站账号</div>
+                  <div className="text-[11px] text-muted">新站自动注册并入池（默认关闭）</div>
+                </div>
+                <AppleSwitch checked={autoCfg.register} onChange={(v) => void patchAuto({ register: v })} />
+              </div>
+              <div className="flex items-center justify-between rounded-xl border border-hairline/65 bg-elevated/55 px-3.5 py-2.5">
+                <div>
+                  <div className="text-[12.5px] font-semibold text-ink">失效密钥自愈 (Renew Keys)</div>
+                  <div className="text-[11px] text-muted">检测到 401/403 自动重登刷新令牌</div>
+                </div>
+                <AppleSwitch checked={autoCfg.renew_keys} onChange={(v) => void patchAuto({ renew_keys: v })} />
+              </div>
+            </div>
+
+            <div className="space-y-3">
+              <div className="rounded-xl border border-hairline/65 bg-elevated/55 p-3.5">
+                <div className="text-[12.5px] font-semibold text-ink">每日自动注册上限</div>
+                <div className="mt-2 flex items-center gap-2">
+                  <input
+                    type="number"
+                    min={1}
+                    max={500}
+                    value={regCapInput}
+                    onChange={(e) => setRegCapInput(e.target.value)}
+                    className="h-8 w-24 rounded-lg border border-hairline bg-surface px-2.5 font-mono text-[12px] text-ink outline-none"
+                  />
+                  <button
+                    type="button"
+                    className="btn-apple-secondary text-[12px]"
+                    onClick={() =>
+                      void patchAuto({
+                        register_per_day: Math.max(1, parseInt(regCapInput, 10) || 20),
+                      })
+                    }
+                  >
+                    保存上限
+                  </button>
+                  <span className="text-[11.5px] text-muted">当前 {autoCfg.register_per_day}/日</span>
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-hairline/65 bg-elevated/55 p-3.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[12.5px] font-semibold text-ink">CapMonster 自动过码 Key</span>
+                  <span className="text-[11.5px] text-muted">
+                    {cmInfo?.configured
+                      ? `已配置${cmInfo.balance != null ? ` · 余额 $${cmInfo.balance.toFixed(2)}` : ''}`
+                      : '未配置'}
+                  </span>
+                </div>
+                <div className="mt-2 flex items-center gap-2">
+                  <input
+                    type="password"
+                    value={cmKey}
+                    onChange={(e) => setCmKey(e.target.value)}
+                    placeholder="输入新 CapMonster API Key…"
+                    className="h-8 min-w-0 flex-1 rounded-lg border border-hairline bg-surface px-2.5 font-mono text-[12px] text-ink outline-none"
+                  />
+                  <button type="button" className="btn-apple-primary text-[12px]" onClick={() => void saveCapmonster()}>
+                    保存 Key
+                  </button>
+                </div>
+              </div>
+
+              {(rescueJob?.output || failoverJob?.output) && (
+                <div className="rounded-xl border border-hairline/65 bg-surface p-2.5 font-mono text-[11px] text-muted">
+                  {rescueJob?.state === 'running' && <div>[自动抢救] 正在运行…</div>}
+                  {failoverJob?.state === 'running' && <div>[浏览器接管] 正在运行…</div>}
+                  {rescueJob?.output && <div className="line-clamp-2">{rescueJob.output}</div>}
+                  {failoverJob?.output && <div className="line-clamp-2">{failoverJob.output}</div>}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* 4 Bento KPI Cards */}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
@@ -344,7 +611,7 @@ export function CheckinPage({
                   <button
                     type="button"
                     className="btn-apple-secondary text-[11.5px]"
-                    onClick={() => void runCheckin([])}
+                    onClick={() => void runCheckin([], false)}
                   >
                     <Play size={12} /> 立即试跑一轮
                   </button>
@@ -398,7 +665,7 @@ export function CheckinPage({
               </p>
             </div>
             <div className="flex-1" />
-            <label className="flex h-[30px] w-48 items-center gap-1.5 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 text-muted">
+            <label className="flex h-[30px] w-44 items-center gap-1.5 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 text-muted">
               <Search size={13} />
               <input
                 type="search"
@@ -408,7 +675,21 @@ export function CheckinPage({
                 className="min-w-0 flex-1 bg-transparent text-[12px] text-ink outline-none"
               />
             </label>
-            <button type="button" className="btn-apple-secondary text-[11.5px]" onClick={() => setShowManual(false)}>
+            <button
+              type="button"
+              className="btn-apple-primary text-[11.5px]"
+              onClick={() => void manualOpenAll()}
+            >
+              一键全部打开并复制账密
+            </button>
+            <button
+              type="button"
+              className="btn-apple-secondary text-[11.5px]"
+              onClick={() => void triggerFailover()}
+            >
+              CDP 自动填表
+            </button>
+            <button type="button" className="btn-apple-ghost text-[11.5px]" onClick={() => setShowManual(false)}>
               收起
             </button>
           </div>
@@ -437,13 +718,22 @@ export function CheckinPage({
                       <td className="px-3 py-2 font-mono text-[12px] text-muted">{x.password || ''}</td>
                       <td className="max-w-[200px] truncate px-3 py-2 text-muted">{x.reason || ''}</td>
                       <td className="px-4 py-2 text-right">
-                        <button
-                          type="button"
-                          className="btn-apple-secondary text-[11.5px]"
-                          onClick={() => void openExternalUrl(x.login_page || '')}
-                        >
-                          <ExternalLink size={12} /> 打开登录页
-                        </button>
+                        <div className="inline-flex gap-1.5">
+                          <button
+                            type="button"
+                            className="btn-apple-secondary text-[11.5px]"
+                            onClick={() => void openSingleManual(x)}
+                          >
+                            <ExternalLink size={12} /> 打开并复制
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-apple-ghost text-[11.5px]"
+                            onClick={() => void triggerFailover(x.name)}
+                          >
+                            CDP
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -541,7 +831,7 @@ export function CheckinPage({
                       <button
                         type="button"
                         disabled={runningSite === x.name || !!status?.running}
-                        onClick={() => void runCheckin([x.name])}
+                        onClick={() => void runCheckin([x.name], true)}
                         className="btn-apple-ghost px-2 py-1 text-[11.5px] text-sky-500 hover:text-sky-600"
                       >
                         <RotateCw size={12} className={runningSite === x.name ? 'animate-spin' : ''} />
@@ -604,7 +894,7 @@ export function CheckinPage({
               </button>
             </div>
             <p className="mt-1.5 text-[12px] leading-relaxed text-muted">
-              部分站点使用浏览器会话或过盾 Cookie 鉴权。粘贴后自动备份并写入 <code>checkin_config.json</code>。
+              部分站点（如 tokenfaucet）使用浏览器会话 Cookie 鉴权。粘贴后自动备份并写入 <code>checkin_config.json</code>。
             </p>
             <textarea
               value={cookieTxt}

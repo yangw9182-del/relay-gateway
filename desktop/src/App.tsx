@@ -20,6 +20,7 @@ import { InspectorDrawer } from './components/InspectorDrawer';
 import { Toaster, type ToastItem } from './components/Toaster';
 import { OverviewPage } from './pages/Overview';
 import { GroupsPage } from './pages/Groups';
+import { AccountsPage } from './pages/Accounts';
 import { ModelsPage } from './pages/Models';
 import { LogsPage } from './pages/Logs';
 import { PoolPage } from './pages/Pool';
@@ -253,8 +254,9 @@ export default function App() {
     () => [
       { title: '运行概览', tag: 'View', run: () => selectView('overview') },
       { title: '接入站点', tag: 'View', run: () => selectView('groups') },
+      { title: '账号运维', tag: 'View', run: () => selectView('accounts') },
       { title: '可用模型', tag: 'View', run: () => selectView('models') },
-      { title: '调用流水', tag: 'View', run: () => selectView('logs') },
+      { title: '监控与流水', tag: 'View', run: () => selectView('logs') },
       { title: '签到中心', tag: 'View', run: () => selectView('checkin') },
       { title: '代理出口池', tag: 'View', run: () => selectView('pool') },
       { title: '设置与调试', tag: 'View', run: () => selectView('settings') },
@@ -323,9 +325,25 @@ export default function App() {
               {view === 'groups' && (
                 <GroupsPage query={globalQuery} onInspect={(gid) => setInspGid(gid)} />
               )}
+              {view === 'accounts' && (
+                <AccountsPage
+                  onInspect={(gid) => setInspGid(gid)}
+                  onToast={toast}
+                  onAskKey={askKey}
+                  onOpenSheet={setSheet}
+                  onAction={(a) => void runAction(a)}
+                />
+              )}
               {view === 'models' && <ModelsPage onToast={toast} />}
               {view === 'logs' && <LogsPage calls={stats?.calls || []} />}
-              {view === 'pool' && <PoolPage onToast={toast} onAskKey={askKey} />}
+              {view === 'pool' && (
+                <PoolPage
+                  hmsIpMode={stats?.settings?.hms_ip_mode}
+                  onReloadStats={() => void loadStats()}
+                  onToast={toast}
+                  onAskKey={askKey}
+                />
+              )}
               {view === 'checkin' && <CheckinPage onToast={toast} onAskKey={askKey} />}
               {view === 'settings' && (
                 <SettingsPage

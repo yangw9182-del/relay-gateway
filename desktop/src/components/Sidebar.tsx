@@ -2,14 +2,16 @@ import {
   CalendarCheck,
   Cpu,
   ExternalLink,
+  FolderOpen,
   Globe,
   LayoutDashboard,
   ListOrdered,
   Palette,
   Server,
   SlidersHorizontal,
+  Users,
 } from 'lucide-react';
-import { openExternalUrl } from '../lib/api';
+import { isTauri, openConfigDir, openExternalUrl } from '../lib/api';
 import { fmtCompact, fmtDur } from '../lib/format';
 import { resolveTheme, type ThemeId } from '../lib/themes';
 import type { StatsResponse, ViewKey } from '../types';
@@ -32,10 +34,11 @@ const GROUPS: {
     items: [
       { key: 'overview', label: '运行概览', icon: LayoutDashboard },
       { key: 'groups', label: '接入站点', icon: Server, badge: (s) => fmtCompact(s.totals?.groups_alive || 0) },
+      { key: 'accounts', label: '账号运维', icon: Users, badge: (s) => fmtCompact(s.totals?.accounts || 0) },
       { key: 'models', label: '可用模型', icon: Cpu, badge: (s) => fmtCompact(s.totals?.models || 0) },
       {
         key: 'logs',
-        label: '调用流水',
+        label: '监控与流水',
         icon: ListOrdered,
         badge: (s) => fmtCompact((s.req?.ok || 0) + (s.req?.fail || 0)),
       },
@@ -153,12 +156,16 @@ export function Sidebar({ view, onSelect, stats, listen, themeId, onCycleTheme }
           </button>
           <button
             type="button"
-            onClick={() => void openExternalUrl(`http://${effectiveListen}`)}
-            title="在默认浏览器打开网页台"
+            onClick={() =>
+              isTauri()
+                ? void openConfigDir()
+                : void openExternalUrl(`http://${effectiveListen}`)
+            }
+            title={isTauri() ? '打开配置所在目录' : '在默认浏览器打开网页台'}
             className="flex items-center justify-center gap-1.5 rounded-lg border border-hairline/75 bg-surface px-2 py-1.5 text-[11.5px] font-medium text-muted transition-transform duration-150 hover:bg-elevated hover:text-ink active:scale-[0.97]"
           >
-            <ExternalLink size={12.5} />
-            <span>网页端</span>
+            {isTauri() ? <FolderOpen size={12.5} /> : <ExternalLink size={12.5} />}
+            <span>{isTauri() ? '配置目录' : '网页端'}</span>
           </button>
         </div>
       </div>

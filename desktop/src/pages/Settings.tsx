@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Check, Copy, Palette } from 'lucide-react';
-import { api, getEntryKey, post, setEntryKey } from '../lib/api';
+import { Check, Copy, FolderOpen, Palette } from 'lucide-react';
+import { api, getEntryKey, isTauri, openConfigDir, post, setEntryKey } from '../lib/api';
 import { fmtDur, fmtInt, fmtMs } from '../lib/format';
 import { THEMES, type ThemeId } from '../lib/themes';
 import type { CapsStateResponse, StatsResponse } from '../types';
@@ -92,6 +92,17 @@ export function SettingsPage({
     try {
       await post('/api/settings/pool', { pool });
       onToast('账号池范围已更新');
+      onReloadStats();
+    } catch (e: any) {
+      onToast(e?.message || '切换失败', 'bad');
+    }
+  };
+
+  const setBalanceMode = async (mode: string) => {
+    if (!requireKey()) return;
+    try {
+      await post('/api/settings/balance', { mode });
+      onToast(mode === 'global' ? '已切换为「不分模型均衡」' : '已切换为「同模型均衡」');
       onReloadStats();
     } catch (e: any) {
       onToast(e?.message || '切换失败', 'bad');
@@ -268,6 +279,20 @@ export function SettingsPage({
             <div className="divide-y divide-hairline/55 px-4">
               <div className="flex items-center justify-between gap-3 py-3">
                 <div>
+                  <div className="text-[13px] font-medium text-ink">均衡方式</div>
+                  <div className="text-[11.5px] text-muted">同模型均衡按模型统计路由 · 不分模型均衡全池均摊</div>
+                </div>
+                <SegmentedControl
+                  value={s?.balance_mode || 'model'}
+                  onChange={(v) => void setBalanceMode(v)}
+                  options={[
+                    { value: 'model', label: '同模型均衡' },
+                    { value: 'global', label: '不分模型' },
+                  ]}
+                />
+              </div>
+              <div className="flex items-center justify-between gap-3 py-3">
+                <div>
                   <div className="text-[13px] font-medium text-ink">账号池范围</div>
                   <div className="text-[11.5px] text-muted">快速模式优先快速站，慢速才回退慢速站</div>
                 </div>
@@ -438,6 +463,15 @@ export function SettingsPage({
                 <button type="button" className="btn-apple-secondary" onClick={() => onAction('reload')}>
                   重载配置
                 </button>
+                {isTauri() && (
+                  <button
+                    type="button"
+                    className="btn-apple-secondary"
+                    onClick={() => void openConfigDir().catch((e) => onToast(String(e), 'bad'))}
+                  >
+                    <FolderOpen size={13.5} /> 打开配置目录
+                  </button>
+                )}
               </div>
               <p className="mt-2.5 text-[11.5px] leading-relaxed text-muted">
                 换出口：长连后若被上游限流，重绑出口往往比重试更有效。重置：站点补额或恢复服务后，清理遗留冷却与黑名单标记。

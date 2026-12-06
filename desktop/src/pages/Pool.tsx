@@ -7,20 +7,29 @@ import type { ProxyStateResponse } from '../types';
 import { EmptyState, Pill, SegmentedControl, StatCard } from '../components/Controls';
 
 export function PoolPage({
+  hmsIpMode,
+  onReloadStats,
   onToast,
   onAskKey,
 }: {
+  hmsIpMode?: string | null;
+  onReloadStats: () => void;
   onToast: (msg: string, kind?: 'ok' | 'warn' | 'bad') => void;
   onAskKey: () => void;
 }) {
   const [data, setData] = useState<ProxyStateResponse | null>(null);
+  const [target, setTarget] = useState('20');
   const [busyFetch, setBusyFetch] = useState(false);
   const [busyVerify, setBusyVerify] = useState(false);
 
   const load = useCallback(async () => {
     try {
-      const d = await api<ProxyStateResponse>('/api/proxy');
+      const [d, t] = await Promise.all([
+        api<ProxyStateResponse>('/api/proxy'),
+        api<{ pool_cn_target?: number }>('/api/proxy/target').catch(() => ({ pool_cn_target: 20 })),
+      ]);
       setData(d);
+      if (t?.pool_cn_target != null) setTarget(String(t.pool_cn_target));
     } catch {
       /* ignore */
     }
@@ -44,6 +53,34 @@ export function PoolPage({
     try {
       await post('/api/proxy/scope', { scope });
       onToast('出口区域作用域已更新');
+      await load();
+    } catch (e: any) {
+      onToast(e?.message || '切换失败', 'bad');
+    }
+  };
+
+  const saveTarget = async () => {
+    if (!requireKey()) return;
+    const n = Math.max(1, parseInt(target, 10) || 20);
+    try {
+      const r = await post<{ pool_cn_target: number }>('/api/proxy/target', { pool_cn_target: n });
+      setTarget(String(r.pool_cn_target));
+      onToast(`已设置国内采集达标阈值：${r.pool_cn_target} 个`);
+    } catch (e: any) {
+      onToast(e?.message || '保存失败', 'bad');
+    }
+  };
+
+  const setHmsMode = async (ip_mode: string) => {
+    if (!requireKey()) return;
+    try {
+      await post('/api/groups/hms_100milionseek', { ip_mode });
+      onToast(
+        `100milionseek 出口策略：${
+          ip_mode === 'direct' ? '本机直连' : ip_mode === 'proxy' ? '每 key 换 IP' : '自动'
+        }`
+      );
+      onReloadStats();
       await load();
     } catch (e: any) {
       onToast(e?.message || '切换失败', 'bad');
@@ -114,9 +151,23 @@ export function PoolPage({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-[20px] font-bold tracking-tight text-ink">代理出口池</h1>
-          <p className="text-[12px] text-muted">节点库存、国家分布与延迟测速管理</p>
+          <p className="text-[12px] text-muted">HTTP/SOCKS 自动适配 · 地区分布与延迟测速管理</p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1.5 rounded-[10px] border border-hairline bg-surface px-2.5 py-1 text-[12px]">
+            <span className="text-muted">国内目标</span>
+            <input
+              type="number"
+              min={1}
+              max={5000}
+              value={target}
+              onChange={(e) => setTarget(e.target.value)}
+              className="w-12 bg-transparent text-center font-mono font-semibold text-ink outline-none"
+            />
+            <button type="button" onClick={() => void saveTarget()} className="font-semibold text-sky-500 hover:underline">
+              保存
+            </button>
+          </div>
           <button
             type="button"
             className="btn-apple-secondary"
@@ -142,7 +193,7 @@ export function PoolPage({
         <StatCard
           label="可用出口"
           value={fmtCompact(s?.alive)}
-          hint="已通过延迟校验"
+          hint={`HTTP ${fmtCompact(data?.schemes?.http || 0)} · SOCKS ${fmtCompact(data?.schemes?.socks || 0)}`}
           tone={(s?.alive || 0) > 0 ? 'green' : 'amber'}
           icon={CircleCheck}
         />
@@ -156,6 +207,32 @@ export function PoolPage({
           icon={Shield}
         />
       </div>
+
+      {/* 100milionseek Dedicated IP Mode Card (matches Python proxy_app.py) */}
+      {hmsIpMode != null && (
+        <div className="apple-card flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+          <div>
+            <div className="flex items-center gap-2">
+              <h3 className="text-[13.5px] font-semibold text-ink">100milionseek 专属出口开关</h3>
+              <Pill tone={hmsIpMode === 'direct' ? 'neutral' : 'info'}>
+                {hmsIpMode === 'direct' ? '本机直连' : hmsIpMode === 'proxy' ? '每 key 换 IP' : '自动'}
+              </Pill>
+            </div>
+            <p className="mt-0.5 text-[11.5px] text-muted">
+              该组风控较严，单独控制本机直连 / 每 key 独立出口，不影响全局其它站点
+            </p>
+          </div>
+          <SegmentedControl
+            value={hmsIpMode || 'direct'}
+            onChange={(v) => void setHmsMode(v)}
+            options={[
+              { value: 'direct', label: '本机直连' },
+              { value: 'proxy', label: '每 key 换 IP' },
+              { value: 'auto', label: '自动' },
+            ]}
+          />
+        </div>
+      )}
 
       <div className="apple-card overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline/70 px-4 py-3">
@@ -195,7 +272,7 @@ export function PoolPage({
                     }}
                     formatter={(v: any) => [fmtInt(Number(v)) + ' 节点', '数量']}
                   />
-                  <Bar dataKey="n" radius={[5, 5, 0, 0]} maxBarSize={36}>
+                  <Bar dataKey="n" radius={[5, 5, 0, 0]} maxBarSize={36} isAnimationActive={false}>
                     {topCountries.map((_, idx) => (
                       <Cell key={idx} fill={idx === 0 ? '#10b981' : '#0ea5e9'} fillOpacity={0.85} />
                     ))}

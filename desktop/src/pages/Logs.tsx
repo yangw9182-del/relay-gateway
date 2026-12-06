@@ -1,42 +1,320 @@
-import { useMemo, useState } from 'react';
-import { fmtInt } from '../lib/format';
-import type { CallItem } from '../types';
-import { SegmentedControl } from '../components/Controls';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Activity, BarChart3, CheckCircle2, Coins, ListOrdered, Search, XCircle } from 'lucide-react';
+import {
+  Area,
+  AreaChart,
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Cell,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import { api } from '../lib/api';
+import { fmtCompact, fmtHm, fmtInt, pct } from '../lib/format';
+import type { CallItem, MatrixRow, TokenTrendResponse } from '../types';
+import { EmptyState, Pill, SegmentedControl, StatCard } from '../components/Controls';
 import { CallsTable } from './Overview';
 
 export function LogsPage({ calls }: { calls: CallItem[] }) {
-  const [filter, setFilter] = useState<'all' | 'ok' | 'fail'>('all');
+  const [tab, setTab] = useState<'matrix' | 'tokens' | 'calls'>('matrix');
+  const [win, setWin] = useState<'1h' | '3h' | '1d' | '3d' | '7d' | '30d'>('1d');
+  const [matrix, setMatrix] = useState<MatrixRow[]>([]);
+  const [matrixQ, setMatrixQ] = useState('');
+  const [trend, setTrend] = useState<TokenTrendResponse | null>(null);
+  const [callFilter, setCallFilter] = useState<'all' | 'ok' | 'fail'>('all');
 
-  const rows = useMemo(() => {
-    if (filter === 'ok') return calls.filter((c) => c.ok);
-    if (filter === 'fail') return calls.filter((c) => !c.ok);
+  const loadMatrix = useCallback(async () => {
+    try {
+      const d = await api<{ rows: MatrixRow[] }>('/api/stats/matrix?win=' + win);
+      setMatrix(d.rows || []);
+    } catch {
+      /* ignore */
+    }
+  }, [win]);
+
+  const loadTrend = useCallback(async () => {
+    const winSecs =
+      win === '1h'
+        ? 3600
+        : win === '3h'
+          ? 10800
+          : win === '3d'
+            ? 259200
+            : win === '7d'
+              ? 604800
+              : win === '30d'
+                ? 2592000
+                : 86400;
+    try {
+      const d = await api<TokenTrendResponse>(`/api/stats/tokentrend?win=${winSecs}&pts=48`);
+      setTrend(d);
+    } catch {
+      /* ignore */
+    }
+  }, [win]);
+
+  useEffect(() => {
+    if (tab === 'matrix') void loadMatrix();
+    else if (tab === 'tokens') void loadTrend();
+  }, [tab, loadMatrix, loadTrend]);
+
+  const filteredMatrix = useMemo(() => {
+    const k = matrixQ.trim().toLowerCase();
+    return matrix.filter(
+      (r) => !k || r.site.toLowerCase().includes(k) || r.model.toLowerCase().includes(k)
+    );
+  }, [matrix, matrixQ]);
+
+  const siteBars = useMemo(() => {
+    const agg = new Map<string, { site: string; ok: number; fail: number; rate: number }>();
+    for (const r of filteredMatrix) {
+      const cur = agg.get(r.site) ?? { site: r.site, ok: 0, fail: 0, rate: 0 };
+      cur.ok += r.ok;
+      cur.fail += r.fail;
+      const tot = cur.ok + cur.fail;
+      cur.rate = tot ? Math.round((cur.ok * 100) / tot) : 0;
+      agg.set(r.site, cur);
+    }
+    return [...agg.values()]
+      .sort((a, b) => b.ok + b.fail - (a.ok + a.fail))
+      .slice(0, 12);
+  }, [filteredMatrix]);
+
+  const totalReq = useMemo(
+    () => filteredMatrix.reduce((s, r) => s + r.ok + r.fail, 0),
+    [filteredMatrix]
+  );
+  const totalOk = useMemo(() => filteredMatrix.reduce((s, r) => s + r.ok, 0), [filteredMatrix]);
+  const totalFail = totalReq - totalOk;
+  const totalRate = pct(totalOk, totalReq);
+
+  const filteredCalls = useMemo(() => {
+    if (callFilter === 'ok') return calls.filter((c) => c.ok);
+    if (callFilter === 'fail') return calls.filter((c) => !c.ok);
     return calls;
-  }, [calls, filter]);
+  }, [calls, callFilter]);
+
+  const trendData = (trend?.series || []).map((p) => ({
+    label: fmtHm(p.ts),
+    tokens: p.tokens,
+    reqs: p.reqs,
+  }));
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-[20px] font-bold tracking-tight text-ink">调用流水</h1>
-          <p className="text-[12px] text-muted">当前筛选 {fmtInt(rows.length)} 条实时请求追踪</p>
+          <h1 className="text-[20px] font-bold tracking-tight text-ink">监控与流水</h1>
+          <p className="text-[12px] text-muted">
+            站点×模型 30 天成功率矩阵、小时级 Token 消耗趋势与实时请求流水
+          </p>
         </div>
-        <div className="flex-1" />
-        <SegmentedControl
-          value={filter}
-          onChange={setFilter}
-          options={[
-            { value: 'all', label: '全部' },
-            { value: 'ok', label: '成功' },
-            { value: 'fail', label: '失败' },
-          ]}
-        />
+        <div className="flex flex-wrap items-center gap-2">
+          {tab !== 'calls' && (
+            <SegmentedControl
+              value={win}
+              onChange={setWin}
+              options={[
+                { value: '1h', label: '1h' },
+                { value: '3h', label: '3h' },
+                { value: '1d', label: '1 天' },
+                { value: '3d', label: '3 天' },
+                { value: '7d', label: '7 天' },
+                { value: '30d', label: '30 天' },
+              ]}
+            />
+          )}
+          <SegmentedControl
+            value={tab}
+            onChange={setTab}
+            options={[
+              { value: 'matrix', label: '站点×模型矩阵' },
+              { value: 'tokens', label: 'Token 趋势' },
+              { value: 'calls', label: '实时调用流水' },
+            ]}
+          />
+        </div>
       </div>
 
-      <div className="apple-card overflow-hidden">
-        <div className="max-h-[calc(100vh-205px)] overflow-auto">
-          <CallsTable rows={rows} />
+      {tab === 'matrix' && (
+        <>
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+            <StatCard label="窗口请求" value={fmtCompact(totalReq)} hint={`时间窗 ${win}`} tone="blue" icon={Activity} />
+            <StatCard label="成功次数" value={fmtCompact(totalOk)} hint="返回有效正文" tone="green" icon={CheckCircle2} />
+            <StatCard label="失败次数" value={fmtCompact(totalFail)} hint="含超时、限流与上游报错" tone={totalFail > 0 ? 'red' : 'slate'} icon={XCircle} />
+            <StatCard label="窗口成功率" value={`${totalRate.toFixed(1)}%`} hint={`覆盖 ${fmtInt(siteBars.length)} 个活跃站`} tone={totalRate >= 70 ? 'green' : 'amber'} icon={BarChart3} />
+          </div>
+
+          <div className="apple-card overflow-hidden">
+            <div className="flex items-center justify-between border-b border-hairline/70 px-4 py-3">
+              <div>
+                <h3 className="text-[14px] font-semibold text-ink">站点成功率排行 (Top 12)</h3>
+                <p className="text-[11.5px] text-muted">绿 ≥70% · 琥珀 ≥40% · 红 &lt;40%</p>
+              </div>
+            </div>
+            <div className="h-[195px] p-4">
+              {!siteBars.length ? (
+                <EmptyState title="当前窗口暂无站点统计" desc="切换到更大时间窗（如 7 天 / 30 天）或发起一次测试对话" />
+              ) : (
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={siteBars} margin={{ top: 6, right: 12, left: -16, bottom: 0 }} barCategoryGap="24%">
+                    <CartesianGrid strokeDasharray="3 3" stroke="rgba(128,128,145,0.16)" vertical={false} />
+                    <XAxis dataKey="site" tick={{ fontSize: 10.5, fill: 'rgb(var(--c-muted))' }} tickFormatter={(s: string) => s.slice(0, 10)} axisLine={false} tickLine={false} />
+                    <YAxis domain={[0, 100]} tick={{ fontSize: 11, fill: 'rgb(var(--c-muted))' }} axisLine={false} tickLine={false} />
+                    <Tooltip
+                      cursor={{ fill: 'rgba(128,128,145,0.08)' }}
+                      contentStyle={{
+                        borderRadius: 12,
+                        border: '1px solid rgb(var(--c-border))',
+                        backgroundColor: 'rgb(var(--c-surface))',
+                        color: 'rgb(var(--c-ink))',
+                        fontSize: 12,
+                      }}
+                      formatter={(val: any, _n: any, item: any) => [
+                        `${val}%（成 ${item.payload.ok} / 败 ${item.payload.fail}）`,
+                        '成功率',
+                      ]}
+                    />
+                    <Bar dataKey="rate" radius={[5, 5, 0, 0]} maxBarSize={36} isAnimationActive={false}>
+                      {siteBars.map((b) => (
+                        <Cell
+                          key={b.site}
+                          fill={b.rate >= 70 ? '#10b981' : b.rate >= 40 ? '#f59e0b' : '#f43f5e'}
+                          fillOpacity={0.9}
+                        />
+                      ))}
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
+              )}
+            </div>
+          </div>
+
+          <div className="apple-card overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline/70 px-4 py-3">
+              <div>
+                <h3 className="text-[14px] font-semibold text-ink">站点 × 模型成功率明细</h3>
+                <p className="text-[11.5px] text-muted">共 {fmtInt(filteredMatrix.length)} 组调度记录</p>
+              </div>
+              <label className="flex h-[30px] w-48 items-center gap-1.5 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 text-muted">
+                <Search size={13} />
+                <input
+                  type="search"
+                  value={matrixQ}
+                  onChange={(e) => setMatrixQ(e.target.value)}
+                  placeholder="过滤站点或模型…"
+                  className="min-w-0 flex-1 bg-transparent text-[12px] text-ink outline-none"
+                />
+              </label>
+            </div>
+            <div className="max-h-[360px] overflow-auto">
+              {!filteredMatrix.length ? (
+                <EmptyState title="暂无矩阵明细" desc="尝试切换 7 天或 30 天时间窗" />
+              ) : (
+                <table className="w-full border-collapse text-[12.5px]">
+                  <thead>
+                    <tr className="border-b border-hairline/75 text-left text-[11px] font-semibold text-muted">
+                      <th className="sticky top-0 bg-surface px-4 py-2.5">站点</th>
+                      <th className="sticky top-0 bg-surface px-3.5 py-2.5">模型</th>
+                      <th className="sticky top-0 bg-surface px-3.5 py-2.5 text-right">成功</th>
+                      <th className="sticky top-0 bg-surface px-3.5 py-2.5 text-right">失败</th>
+                      <th className="sticky top-0 bg-surface px-4 py-2.5 text-right">成功率</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredMatrix.slice(0, 300).map((r, idx) => (
+                      <tr key={`${r.gid}-${r.model}-${idx}`} className="border-b border-hairline/45 last:border-b-0 hover:bg-elevated/55">
+                        <td className="max-w-[180px] truncate px-4 py-2 font-semibold text-ink">{r.site}</td>
+                        <td className="max-w-[200px] truncate px-3.5 py-2 font-mono text-ink">{r.model}</td>
+                        <td className="px-3.5 py-2 text-right font-mono tabular-nums text-emerald-600 dark:text-emerald-400">{fmtInt(r.ok)}</td>
+                        <td className="px-3.5 py-2 text-right font-mono tabular-nums text-rose-500">{fmtInt(r.fail)}</td>
+                        <td className="px-4 py-2 text-right">
+                          <Pill tone={r.rate >= 70 ? 'ok' : r.rate >= 40 ? 'warn' : 'bad'}>
+                            {r.rate.toFixed(1)}%
+                          </Pill>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </div>
+        </>
+      )}
+
+      {tab === 'tokens' && (
+        <>
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+            <StatCard label="累计 Token" value={fmtCompact(trend?.total_tokens || 0)} hint={`时间窗 ${win}`} tone="violet" icon={Coins} />
+            <StatCard label="统计请求数" value={fmtCompact(trend?.total_reqs || 0)} hint="含历史合并桶" tone="blue" icon={ListOrdered} />
+            <StatCard label="单桶峰值 Token" value={fmtCompact(trend?.max_tokens || 0)} hint="小时/时段最高" tone="green" icon={BarChart3} />
+            <StatCard label="窗口均速 TPS" value={String(trend?.avg_tps ?? 0)} hint="Token / 秒" tone="amber" icon={Activity} />
+          </div>
+
+          <div className="apple-card overflow-hidden">
+            <div className="border-b border-hairline/70 px-4 py-3">
+              <h3 className="text-[14px] font-semibold text-ink">Token 消耗时间序列</h3>
+              <p className="text-[11.5px] text-muted">自动继承历史 stats_history.json 与本次运行增量</p>
+            </div>
+            <div className="h-[300px] p-4">
+              {!trendData.length ? (
+                <EmptyState title="暂无 Token 消耗趋势" desc="切换 7 天或 30 天查看历史趋势" />
+              ) : (
+                <ResponsiveContainer width="100%" height="100%">
+                  <AreaChart data={trendData} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
+                    <defs>
+                      <linearGradient id="rgTokArea" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="0%" stopColor="#8b5cf6" stopOpacity={0.35} />
+                        <stop offset="100%" stopColor="#8b5cf6" stopOpacity={0} />
+                      </linearGradient>
+                    </defs>
+                    <CartesianGrid strokeDasharray="3 3" stroke="rgba(128,128,145,0.16)" vertical={false} />
+                    <XAxis dataKey="label" tick={{ fontSize: 10.5, fill: 'rgb(var(--c-muted))' }} axisLine={false} tickLine={false} />
+                    <YAxis tick={{ fontSize: 10.5, fill: 'rgb(var(--c-muted))' }} tickFormatter={(v: number) => fmtCompact(v)} axisLine={false} tickLine={false} />
+                    <Tooltip
+                      contentStyle={{
+                        borderRadius: 12,
+                        border: '1px solid rgb(var(--c-border))',
+                        backgroundColor: 'rgb(var(--c-surface))',
+                        color: 'rgb(var(--c-ink))',
+                        fontSize: 12,
+                      }}
+                    />
+                    <Area type="monotone" dataKey="tokens" name="Token" stroke="#8b5cf6" strokeWidth={2} fill="url(#rgTokArea)" isAnimationActive={false} />
+                  </AreaChart>
+                </ResponsiveContainer>
+              )}
+            </div>
+          </div>
+        </>
+      )}
+
+      {tab === 'calls' && (
+        <div className="apple-card overflow-hidden">
+          <div className="flex items-center justify-between border-b border-hairline/70 px-4 py-3">
+            <div>
+              <h3 className="text-[14px] font-semibold text-ink">本次启动调用流水</h3>
+              <p className="text-[11.5px] text-muted">当前筛选 {fmtInt(filteredCalls.length)} 条实时尝试</p>
+            </div>
+            <SegmentedControl
+              value={callFilter}
+              onChange={setCallFilter}
+              options={[
+                { value: 'all', label: '全部' },
+                { value: 'ok', label: '成功' },
+                { value: 'fail', label: '失败' },
+              ]}
+            />
+          </div>
+          <div className="max-h-[calc(100vh-265px)] overflow-auto">
+            <CallsTable rows={filteredCalls} />
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }

@@ -387,6 +387,7 @@ pub async fn chat_completions(
                     model = %picked.real_model, "上游尝试失败"
                 );
                 picker::report_fail(&ctx.state, &mut ctxp, &picked, kind);
+                ctx.hist.record(&picked.gid, &ctxp.model, false);
                 picker::release(&ctx.state, &picked.gid, &picked.acct_name);
                 // 网络类失败高度可疑是代理本身死了（免费代理十几分钟就废），
                 // 立刻拉黑这条出口，否则同一个账号会抱着死代理反复超时。
@@ -415,6 +416,14 @@ pub async fn chat_completions(
                 ..
             } => {
                 picker::report_ok(&ctx.state, &ctxp, &picked, ms);
+                ctx.hist.record(&picked.gid, &ctxp.model, true);
+                if let Ok(parsed) = serde_json::from_slice::<Value>(&body) {
+                    let tk = parsed
+                        .pointer("/usage/total_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    ctx.hist.record_tokens(&picked.gid, &ctxp.model, tk);
+                }
                 picker::release(&ctx.state, &picked.gid, &picked.acct_name);
                 ctx.state.req_ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 ctx.state.bump_series(true);
@@ -452,6 +461,8 @@ pub async fn chat_completions(
                 ms,
             } => {
                 picker::report_ok(&ctx.state, &ctxp, &picked, ms);
+                ctx.hist.record(&picked.gid, &ctxp.model, true);
+                ctx.hist.record_tokens(&picked.gid, &ctxp.model, 0);
                 ctx.state.req_ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 ctx.state.bump_series(true);
                 ctx.state.push_call(gw_runtime::state::CallRecord {

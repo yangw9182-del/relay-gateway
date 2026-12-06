@@ -2,6 +2,7 @@
 
 pub mod admin;
 pub mod app;
+pub mod history;
 pub mod relay;
 pub mod tasks;
 pub mod ui;
@@ -28,9 +29,13 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/health", get(admin::health))
         .route("/session", get(admin::session))
         .route("/stats", get(admin::stats))
+        .route("/stats/matrix", get(admin::stats_matrix))
+        .route("/stats/tokentrend", get(admin::stats_tokentrend))
         .route("/series", get(admin::series))
         .route("/test", post(admin::test_chat))
         .route("/models", get(admin::models))
+        .route("/accounts", get(admin::accounts_list))
+        .route("/accounts/batch", post(admin::accounts_batch))
         .route("/groups", get(admin::groups))
         .route(
             "/groups/{gid}",
@@ -41,15 +46,21 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/groups/{gid}/new-account", post(admin::add_account))
         .route("/groups/{gid}/drop-account", post(admin::drop_account))
         .route("/settings/pool", post(admin::set_pool))
+        .route("/settings/balance", post(admin::set_balance))
         .route("/settings/wildcard", post(admin::set_wildcard))
         .route("/proxy", get(admin::proxy_state))
         .route("/proxy/scope", post(admin::set_scope))
+        .route("/proxy/target", get(admin::proxy_target).post(admin::set_proxy_target))
         .route("/proxy/refresh", post(admin::proxy_refresh))
         .route("/checkin/status", get(admin::checkin_status))
         .route("/checkin/sites", get(admin::checkin_sites))
         .route("/checkin/manual", get(admin::checkin_manual))
         .route("/checkin/cookie", post(admin::checkin_cookie))
         .route("/checkin/run", post(admin::checkin_run))
+        .route("/checkin/capmonster", get(admin::checkin_capmonster).post(admin::set_checkin_capmonster))
+        .route("/checkin/rescue/config", get(admin::rescue_config).post(admin::set_rescue_config))
+        .route("/checkin/rescue", get(admin::rescue_status).post(admin::run_rescue))
+        .route("/checkin/failover", get(admin::failover_status).post(admin::run_failover))
         .route("/caps", get(admin::caps_state))
         .route("/caps/probe", post(admin::caps_probe))
         .route("/proxy/rebind", post(admin::proxy_rebind))

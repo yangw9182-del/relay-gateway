@@ -300,10 +300,24 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
         },
         "settings": {
             "balance_pool": snap.cfg.balance_pool.clone().unwrap_or_else(|| "all".into()),
+            "balance_mode": snap.groups.first()
+                .and_then(|g| g.cfg.extra.get("balance_mode").and_then(Value::as_str))
+                .unwrap_or("model"),
             "proxy_scope": ctx.pool.scope(),
+            "pool_cn_target": snap.cfg.pool_cn_target.unwrap_or(20),
             "wildcard_fallback": snap.cfg.wildcard_fallback.unwrap_or(true),
             "entry_key_set": snap.cfg.entry_key.as_deref().is_some_and(|k| !k.trim().is_empty()),
             "listen": ctx.listen,
+            "hms_ip_mode": snap.group("hms_100milionseek").map(|g| {
+                g.cfg.extra.get("ip_mode").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| {
+                    if g.cfg.use_proxy.unwrap_or(false) { "proxy".into() } else { "direct".into() }
+                })
+            }),
+        },
+        "rescue": {
+            "checkin_auto": snap.cfg.checkin_auto.clone().unwrap_or_else(|| json!({
+                "rescue": true, "register": false, "register_per_day": 20, "renew_keys": false, "renew_per_day": 10
+            })),
         },
         "pool": ctx.pool.stats(),
         "checkin": {
@@ -581,6 +595,12 @@ pub async fn group_detail(State(ctx): State<Ctx>, Path(gid): Path<String>) -> Re
         return api_error(StatusCode::NOT_FOUND, "not_found", format!("组 {gid} 不存在"));
     };
     let now = now_millis();
+    let bindings: HashMap<String, String> = ctx
+        .pool
+        .bindings()
+        .into_iter()
+        .map(|(a, u, _)| (a, u))
+        .collect();
     let accts: Vec<Value> = g
         .cfg
         .accounts
@@ -588,6 +608,17 @@ pub async fn group_detail(State(ctx): State<Ctx>, Path(gid): Path<String>) -> Re
         .enumerate()
         .map(|(idx, a)| {
             let st = ctx.state.acct_existing(&g.id, &a.name);
+            let bind_key = format!("{}:{}", g.id, a.name);
+            let models_blocked: Vec<String> = st
+                .as_ref()
+                .map(|s| {
+                    let mb = s.model_bad.lock();
+                    mb.iter()
+                        .filter(|(_, (until, _))| *until > now)
+                        .map(|(k, _)| k.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
             json!({
                 "idx": idx,
                 "name": a.name,
@@ -600,9 +631,25 @@ pub async fn group_detail(State(ctx): State<Ctx>, Path(gid): Path<String>) -> Re
                 "fail": st.as_ref().map(|s| s.fail.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
                 "health": st.as_ref().map(|s| (s.health() * 100.0).round() / 100.0).unwrap_or(0.6),
                 "cool_left_s": st.as_ref().map(|s| s.cool_until.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(now) / 1000).unwrap_or(0),
+                "last_ms": st.as_ref().map(|s| s.last_ms.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
+                "bound_proxy": bindings.get(&bind_key).cloned().unwrap_or_default(),
+                "models_blocked": models_blocked,
             })
         })
         .collect();
+    let ip_mode = g
+        .cfg
+        .extra
+        .get("ip_mode")
+        .and_then(Value::as_str)
+        .unwrap_or(if g.cfg.use_proxy.unwrap_or(true) { "proxy" } else { "direct" });
+    let daily_tokens = gw_core::config::as_u64(g.cfg.daily_tokens.as_deref()).unwrap_or(0);
+    let balance_mode = g
+        .cfg
+        .extra
+        .get("balance_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("model");
     Json(json!({
         "id": g.id,
         "name": g.cfg.name,
@@ -614,6 +661,9 @@ pub async fn group_detail(State(ctx): State<Ctx>, Path(gid): Path<String>) -> Re
         "weight": g.cfg.weight,
         "speed": g.cfg.speed,
         "use_proxy": g.cfg.use_proxy.unwrap_or(true),
+        "ip_mode": ip_mode,
+        "daily_tokens": daily_tokens,
+        "balance_mode": balance_mode,
         "default": g.cfg.default_model(),
         "note": g.cfg.note,
         "model_rules": g.cfg.model_rules,
@@ -943,10 +993,21 @@ fn parse_local_secs(s: &str) -> Option<u64> {
 
 /// `GET /api/proxy` — 代理池状态。
 pub async fn proxy_state(State(ctx): State<Ctx>) -> Response {
+    let all_alive = ctx.pool.snapshot(5000);
+    let mut http_n = 0usize;
+    let mut socks_n = 0usize;
+    for p in &all_alive {
+        if p.scheme.to_ascii_lowercase().starts_with("socks") {
+            socks_n += 1;
+        } else {
+            http_n += 1;
+        }
+    }
     Json(json!({
         "stats": ctx.pool.stats(),
         "scope": ctx.pool.scope(),
-        "samples": ctx.pool.snapshot(50),
+        "schemes": { "http": http_n, "socks": socks_n },
+        "samples": all_alive.into_iter().take(60).collect::<Vec<_>>(),
         "blocked": ctx.pool.blocked(24),
         "bindings": ctx.pool.bindings().iter().map(|(a, u, left)| json!({
             "account": a, "proxy": u, "left_s": left,
@@ -1229,9 +1290,12 @@ pub async fn set_wildcard(
 pub struct GroupToggleBody {
     pub enabled: Option<bool>,
     pub use_proxy: Option<bool>,
+    pub ip_mode: Option<String>,
+    pub daily_tokens: Option<u64>,
+    pub tier: Option<String>,
 }
 
-/// `POST /api/groups/:gid` — 开关组 / 改代理开关。
+/// `POST /api/groups/:gid` — 开关组 / 改代理开关 / ip_mode / daily_tokens / tier。
 pub async fn patch_group(
     State(ctx): State<Ctx>,
     headers: HeaderMap,
@@ -1241,20 +1305,53 @@ pub async fn patch_group(
     if let Some(r) = need_auth(&ctx, &headers) {
         return r;
     }
-    let (enabled, use_proxy) = (b.enabled, b.use_proxy);
+    let (enabled, use_proxy, ip_mode, daily_tokens, tier) = (
+        b.enabled,
+        b.use_proxy,
+        b.ip_mode.as_deref().map(|s| s.trim().to_ascii_lowercase()),
+        b.daily_tokens,
+        b.tier.clone(),
+    );
     let g2 = gid.clone();
+    let ip_mode_clean = ip_mode.as_deref().and_then(|m| match m {
+        "direct" | "off" | "none" => Some("direct"),
+        "proxy" | "on" | "rotate" => Some("proxy"),
+        "auto" => Some("auto"),
+        _ => None,
+    });
     let res = ctx.registry.mutate(move |c| {
         let Some(g) = c.groups.get_mut(&g2) else { return };
         let Some(o) = g.as_object_mut() else { return };
         if let Some(e) = enabled {
             o.insert("enabled".into(), Value::Bool(e));
         }
-        if let Some(p) = use_proxy {
+        if let Some(m) = ip_mode_clean {
+            o.insert("ip_mode".into(), Value::String(m.to_string()));
+            o.insert("use_proxy".into(), Value::Bool(m == "proxy"));
+        } else if let Some(p) = use_proxy {
             o.insert("use_proxy".into(), Value::Bool(p));
         }
+        if let Some(dt) = daily_tokens {
+            o.insert("daily_tokens".into(), json!(dt));
+        }
+        if let Some(t) = tier.as_ref() {
+            if matches!(t.as_str(), "fast" | "normal" | "slow") {
+                o.insert("tier".into(), Value::String(t.clone()));
+            } else if t == "none" {
+                o.remove("tier");
+            }
+        }
     });
+    if ip_mode_clean.is_some() || use_proxy == Some(false) {
+        let snap = ctx.registry.snapshot();
+        if let Some(g) = snap.group(&gid) {
+            for a in &g.cfg.accounts {
+                ctx.pool.rebind(&format!("{}:{}", gid, a.name));
+            }
+        }
+    }
     match res {
-        Ok(()) => Json(json!({"ok": true, "gid": gid})).into_response(),
+        Ok(()) => Json(json!({"ok": true, "gid": gid, "ip_mode": ip_mode_clean})).into_response(),
         Err(e) => write_failed(e),
     }
 }
@@ -1702,4 +1799,568 @@ fn write_failed(e: anyhow::Error) -> Response {
         "write_failed",
         format!("配置写入失败：{e}"),
     )
+}
+
+// ---------------- Python 版对等增强端点 ----------------
+
+/// `GET /api/stats/matrix?win=1h|3h|1d|3d|7d|30d` — 站点×模型 30 天成功率矩阵。
+pub async fn stats_matrix(
+    State(ctx): State<Ctx>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let win_s = match q.get("win").map(String::as_str).unwrap_or("1d") {
+        "1h" => 3600,
+        "3h" => 10_800,
+        "3d" => 259_200,
+        "7d" => 604_800,
+        "30d" => 2_592_000,
+        _ => 86_400,
+    };
+    let snap = ctx.registry.snapshot();
+    let rows: Vec<Value> = ctx
+        .hist
+        .matrix(win_s)
+        .into_iter()
+        .take(500)
+        .map(|r| {
+            let site = snap
+                .group(&r.gid)
+                .and_then(|g| g.cfg.name.clone())
+                .unwrap_or_else(|| r.gid.clone());
+            json!({
+                "gid": r.gid,
+                "site": site,
+                "model": r.model,
+                "ok": r.ok,
+                "fail": r.fail,
+                "rate": r.rate,
+            })
+        })
+        .collect();
+    Json(json!({"ok": true, "win": win_s, "rows": rows})).into_response()
+}
+
+/// `GET /api/stats/tokentrend?win=86400&pts=48` — 小时级 Token 用量趋势。
+pub async fn stats_tokentrend(
+    State(ctx): State<Ctx>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let win_s: u64 = q
+        .get("win")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(86_400)
+        .clamp(3600, 90 * 86_400);
+    let pts: Option<usize> = q.get("pts").and_then(|v| v.parse().ok());
+    let s = ctx.hist.tokentrend(win_s, pts);
+    Json(json!({
+        "ok": true,
+        "win": win_s,
+        "series": s.series,
+        "total_tokens": s.total_tokens,
+        "total_reqs": s.total_reqs,
+        "max_tokens": s.max_tokens,
+        "avg_tps": s.avg_tps,
+    }))
+    .into_response()
+}
+
+/// `GET /api/accounts?q=&tier=&status=&offset=&limit=` — 跨组账号运维明细。
+pub async fn accounts_list(
+    State(ctx): State<Ctx>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let snap = ctx.registry.snapshot();
+    let now = now_millis();
+    let needle = q.get("q").map(|s| s.trim().to_lowercase()).unwrap_or_default();
+    let tier_eq = q.get("tier").map(|s| s.trim().to_string()).unwrap_or_default();
+    let status = q.get("status").map(String::as_str).unwrap_or("all");
+    let offset: usize = q.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let limit: usize = q
+        .get("limit")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(120)
+        .clamp(1, 500);
+    let bindings: HashMap<String, String> = ctx
+        .pool
+        .bindings()
+        .into_iter()
+        .map(|(a, u, _)| (a, u))
+        .collect();
+
+    let mut matched: Vec<Value> = Vec::new();
+    let mut total_all = 0usize;
+    let mut alive_all = 0usize;
+    let mut cooled_all = 0usize;
+    let mut disabled_all = 0usize;
+
+    for g in &snap.groups {
+        let g_tier = g.cfg.tier.as_deref().unwrap_or("none");
+        let g_name = g.cfg.name.as_deref().unwrap_or(&g.id);
+        for a in &g.cfg.accounts {
+            total_all += 1;
+            let st = ctx.state.acct_existing(&g.id, &a.name);
+            let cool_left_s = st
+                .as_ref()
+                .map(|s| s.cool_until.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(now) / 1000)
+                .unwrap_or(0);
+            let ok = st.as_ref().map(|s| s.ok.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0);
+            let fail = st.as_ref().map(|s| s.fail.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0);
+            let consec = st.as_ref().map(|s| s.consec_fail.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0);
+            let enabled = a.is_enabled();
+            if !enabled {
+                disabled_all += 1;
+            } else if cool_left_s > 0 {
+                cooled_all += 1;
+            } else {
+                alive_all += 1;
+            }
+            if !tier_eq.is_empty() && g_tier != tier_eq {
+                continue;
+            }
+            let keep_status = match status {
+                "alive" => enabled && cool_left_s == 0,
+                "cooled" => enabled && cool_left_s > 0,
+                "disabled" => !enabled,
+                "failing" => consec > 0 || fail > ok,
+                _ => true,
+            };
+            if !keep_status {
+                continue;
+            }
+            if !needle.is_empty() {
+                let hay = format!("{} {} {} {}", g.id, g_name, a.name, key_tail(&a.key)).to_lowercase();
+                if !hay.contains(&needle) {
+                    continue;
+                }
+            }
+            let bind_key = format!("{}:{}", g.id, a.name);
+            matched.push(json!({
+                "gid": g.id,
+                "group_name": g_name,
+                "tier": g_tier,
+                "group_enabled": g.enabled,
+                "use_proxy": g.cfg.use_proxy.unwrap_or(true),
+                "name": a.name,
+                "enabled": enabled,
+                "direct": a.direct.unwrap_or(false),
+                "key_tail": key_tail(&a.key),
+                "models_count": a.models().len(),
+                "ok": ok,
+                "fail": fail,
+                "inflight": st.as_ref().map(|s| s.inflight.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
+                "health": st.as_ref().map(|s| (s.health() * 100.0).round() / 100.0).unwrap_or(0.6),
+                "cool_left_s": cool_left_s,
+                "last_ms": st.as_ref().map(|s| s.last_ms.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
+                "bound_proxy": bindings.get(&bind_key).cloned().unwrap_or_default(),
+            }));
+        }
+    }
+    let total = matched.len();
+    let page: Vec<Value> = matched.into_iter().skip(offset).take(limit).collect();
+    Json(json!({
+        "total": total,
+        "summary": {
+            "all": total_all,
+            "alive": alive_all,
+            "cooled": cooled_all,
+            "disabled": disabled_all,
+        },
+        "offset": offset,
+        "limit": limit,
+        "data": page,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct BatchItem {
+    pub gid: String,
+    pub name: String,
+}
+
+#[derive(Deserialize)]
+pub struct BatchAccountBody {
+    pub items: Vec<BatchItem>,
+    pub enabled: bool,
+}
+
+/// `POST /api/accounts/batch` — 批量启用/停用跨组账号。
+pub async fn accounts_batch(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(b): Json<BatchAccountBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    if b.items.is_empty() {
+        return Json(json!({"ok": true, "updated": 0})).into_response();
+    }
+    let enabled = b.enabled;
+    let mut by_gid: HashMap<String, Vec<String>> = HashMap::new();
+    for it in b.items {
+        by_gid.entry(it.gid).or_default().push(it.name);
+    }
+    let updated = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let u2 = updated.clone();
+    let res = ctx.registry.mutate(move |c| {
+        for (gid, names) in &by_gid {
+            let Some(g) = c.groups.get_mut(gid) else { continue };
+            let Some(arr) = g.as_object_mut().and_then(|o| o.get_mut("accounts")).and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for a in arr.iter_mut() {
+                let Some(nm) = a.get("name").and_then(Value::as_str).map(str::to_string) else { continue };
+                if names.iter().any(|x| x == &nm) {
+                    if let Some(o) = a.as_object_mut() {
+                        o.insert("enabled".into(), Value::Bool(enabled));
+                        if enabled {
+                            o.remove("_disabled_reason");
+                            o.remove("disabled_reason");
+                        }
+                        u2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    });
+    match res {
+        Ok(()) => Json(json!({"ok": true, "updated": updated.load(std::sync::atomic::Ordering::Relaxed)})).into_response(),
+        Err(e) => write_failed(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct BalanceModeBody {
+    pub mode: String,
+}
+
+/// `POST /api/settings/balance` — 切换同模型均衡 (`model`) / 不分模型均衡 (`global`)。
+pub async fn set_balance(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(b): Json<BalanceModeBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let mode = match b.mode.trim().to_ascii_lowercase().as_str() {
+        "global" | "all" => "global",
+        _ => "model",
+    };
+    let res = ctx.registry.mutate(move |c| {
+        for g in c.groups.values_mut() {
+            if let Some(o) = g.as_object_mut() {
+                o.insert("balance_mode".into(), Value::String(mode.to_string()));
+            }
+        }
+    });
+    match res {
+        Ok(()) => Json(json!({"ok": true, "balance_mode": mode})).into_response(),
+        Err(e) => write_failed(e),
+    }
+}
+
+/// `GET /api/proxy/target`
+pub async fn proxy_target(State(ctx): State<Ctx>) -> Response {
+    let snap = ctx.registry.snapshot();
+    Json(json!({"ok": true, "pool_cn_target": snap.cfg.pool_cn_target.unwrap_or(20)})).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct ProxyTargetBody {
+    pub pool_cn_target: i64,
+}
+
+/// `POST /api/proxy/target` — 设置找到多少个国内可用出口即停采集。
+pub async fn set_proxy_target(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(b): Json<ProxyTargetBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let target = b.pool_cn_target.clamp(1, 5000);
+    match ctx.registry.mutate(move |c| {
+        c.pool_cn_target = Some(target);
+    }) {
+        Ok(()) => Json(json!({"ok": true, "pool_cn_target": target})).into_response(),
+        Err(e) => write_failed(e),
+    }
+}
+
+/// `GET /api/checkin/capmonster` — 查看 capmonster_key 配置与余额。
+pub async fn checkin_capmonster(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let key = std::fs::read(&ctx.checkin.config_path)
+        .ok()
+        .and_then(|raw| {
+            let s = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+            serde_json::from_slice::<Value>(s).ok()
+        })
+        .and_then(|v| v.get("capmonster_key").and_then(Value::as_str).map(str::trim).map(str::to_string))
+        .unwrap_or_default();
+    let configured = !key.is_empty();
+    let balance = if configured {
+        let client = ctx.http.client(None);
+        match client
+            .post("https://api.capmonster.cloud/getBalance")
+            .json(&json!({"clientKey": key}))
+            .timeout(std::time::Duration::from_secs(8))
+            .send()
+            .await
+        {
+            Ok(r) => r
+                .json::<Value>()
+                .await
+                .ok()
+                .and_then(|v| v.get("balance").and_then(Value::as_f64)),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    Json(json!({"ok": true, "configured": configured, "balance": balance})).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct CapmonsterBody {
+    pub key: String,
+}
+
+/// `POST /api/checkin/capmonster` — 写入 capmonster_key 到 `checkin_config.json`。
+pub async fn set_checkin_capmonster(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(b): Json<CapmonsterBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let key = b.key.trim().to_string();
+    let path = ctx.checkin.config_path.clone();
+    let raw = match std::fs::read(&path) {
+        Ok(r) => r,
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "read_failed", format!("签到配置读取失败：{e}")),
+    };
+    let raw = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+    let mut cfg: Value = match serde_json::from_slice(raw) {
+        Ok(v) => v,
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "bad_config", format!("签到配置解析失败：{e}")),
+    };
+    if let Some(o) = cfg.as_object_mut() {
+        o.insert("capmonster_key".into(), Value::String(key.clone()));
+    }
+    let text = match serde_json::to_vec_pretty(&cfg) {
+        Ok(t) => t,
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "encode_failed", format!("序列化失败：{e}")),
+    };
+    let bak = path.with_extension(format!(
+        "json.bak_rust_{}",
+        chrono::Local::now().format("%Y%m%d_%H%M%S")
+    ));
+    let _ = std::fs::copy(&path, &bak);
+    if let Err(e) = gw_runtime::registry::atomic_write(&path, &text) {
+        return write_failed(e.into());
+    }
+    Json(json!({"ok": true, "configured": !key.is_empty()})).into_response()
+}
+
+fn default_checkin_auto(v: Option<&Value>) -> Value {
+    let mut obj = serde_json::Map::new();
+    let m = v.and_then(Value::as_object);
+    obj.insert("rescue".into(), Value::Bool(m.and_then(|x| x.get("rescue")).and_then(Value::as_bool).unwrap_or(true)));
+    obj.insert("register".into(), Value::Bool(m.and_then(|x| x.get("register")).and_then(Value::as_bool).unwrap_or(false)));
+    obj.insert("register_per_day".into(), json!(m.and_then(|x| x.get("register_per_day")).and_then(Value::as_u64).unwrap_or(20)));
+    obj.insert("renew_keys".into(), Value::Bool(m.and_then(|x| x.get("renew_keys")).and_then(Value::as_bool).unwrap_or(false)));
+    obj.insert("renew_per_day".into(), json!(m.and_then(|x| x.get("renew_per_day")).and_then(Value::as_u64).unwrap_or(10)));
+    Value::Object(obj)
+}
+
+/// `GET /api/checkin/rescue/config`
+pub async fn rescue_config(State(ctx): State<Ctx>) -> Response {
+    let snap = ctx.registry.snapshot();
+    Json(json!({"ok": true, "checkin_auto": default_checkin_auto(snap.cfg.checkin_auto.as_ref())})).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct RescueCfgBody {
+    pub rescue: Option<bool>,
+    pub register: Option<bool>,
+    pub register_per_day: Option<u64>,
+    pub renew_keys: Option<bool>,
+    pub renew_per_day: Option<u64>,
+}
+
+/// `POST /api/checkin/rescue/config`
+pub async fn set_rescue_config(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(b): Json<RescueCfgBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let out = std::sync::Arc::new(parking_lot::Mutex::new(Value::Null));
+    let out2 = out.clone();
+    let res = ctx.registry.mutate(move |c| {
+        let mut cur = default_checkin_auto(c.checkin_auto.as_ref());
+        if let Some(o) = cur.as_object_mut() {
+            if let Some(v) = b.rescue { o.insert("rescue".into(), Value::Bool(v)); }
+            if let Some(v) = b.register { o.insert("register".into(), Value::Bool(v)); }
+            if let Some(v) = b.register_per_day { o.insert("register_per_day".into(), json!(v.clamp(1, 500))); }
+            if let Some(v) = b.renew_keys { o.insert("renew_keys".into(), Value::Bool(v)); }
+            if let Some(v) = b.renew_per_day { o.insert("renew_per_day".into(), json!(v.clamp(1, 500))); }
+        }
+        *out2.lock() = cur.clone();
+        c.checkin_auto = Some(cur);
+    });
+    match res {
+        Ok(()) => Json(json!({"ok": true, "checkin_auto": out.lock().clone()})).into_response(),
+        Err(e) => write_failed(e),
+    }
+}
+
+/// `GET /api/checkin/rescue`
+pub async fn rescue_status(State(ctx): State<Ctx>) -> Response {
+    let job = ctx.rescue_job.lock().clone();
+    Json(json!({"ok": true, "job": job})).into_response()
+}
+
+/// `POST /api/checkin/rescue` — 立即触发一轮自动抢救（若同目录有 `auto_rescue.py` 则异步执行）。
+pub async fn run_rescue(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let script = ctx.config_dir().join("auto_rescue.py");
+    if !script.exists() {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "missing_script",
+            format!("未在配置目录找到 auto_rescue.py：{}", script.display()),
+        );
+    }
+    {
+        let mut j = ctx.rescue_job.lock();
+        if j.state == "running" {
+            return api_error(StatusCode::CONFLICT, "busy", "自动抢救正在执行中");
+        }
+        *j = crate::app::BgJobState {
+            state: "running".into(),
+            target: Some("auto_rescue.py".into()),
+            started: now_millis() / 1000,
+            finished: 0,
+            ok: None,
+            output: String::new(),
+        };
+    }
+    let ctx2 = ctx.clone();
+    let dir = ctx.config_dir();
+    std::thread::spawn(move || {
+        let out = std::process::Command::new("python")
+            .arg("-X")
+            .arg("utf8")
+            .arg(&script)
+            .current_dir(&dir)
+            .output();
+        let mut j = ctx2.rescue_job.lock();
+        j.state = "done".into();
+        j.finished = now_millis() / 1000;
+        match out {
+            Ok(o) => {
+                j.ok = Some(o.status.success());
+                let txt = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                );
+                j.output = txt.chars().rev().take(1500).collect::<String>().chars().rev().collect();
+            }
+            Err(e) => {
+                j.ok = Some(false);
+                j.output = format!("启动 python 失败：{e}");
+            }
+        }
+    });
+    Json(json!({"ok": true, "started": true, "msg": "自动抢救已在后台启动"})).into_response()
+}
+
+/// `GET /api/checkin/failover`
+pub async fn failover_status(State(ctx): State<Ctx>) -> Response {
+    let job = ctx.failover_job.lock().clone();
+    Json(json!({"ok": true, "job": job})).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct FailoverBody {
+    #[serde(default)]
+    pub site: Option<String>,
+}
+
+/// `POST /api/checkin/failover` — 调用 `browser_checkin_cdp.py` 接管今日签到失败站点。
+pub async fn run_failover(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(b): Json<FailoverBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let script = ctx.config_dir().join("browser_checkin_cdp.py");
+    if !script.exists() {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "missing_script",
+            format!("未在配置目录找到 browser_checkin_cdp.py：{}", script.display()),
+        );
+    }
+    let site = b.site.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    {
+        let mut j = ctx.failover_job.lock();
+        if j.state == "running" {
+            return api_error(StatusCode::CONFLICT, "busy", "浏览器接管任务正在运行中");
+        }
+        *j = crate::app::BgJobState {
+            state: "running".into(),
+            target: site.clone(),
+            started: now_millis() / 1000,
+            finished: 0,
+            ok: None,
+            output: String::new(),
+        };
+    }
+    let ctx2 = ctx.clone();
+    let dir = ctx.config_dir();
+    std::thread::spawn(move || {
+        let mut cmd = std::process::Command::new("python");
+        cmd.arg("-X").arg("utf8").arg(&script).current_dir(&dir);
+        if let Some(s) = &site {
+            cmd.arg("--login").arg(s);
+        } else {
+            cmd.args(["--auto", "--visible", "--limit", "3"]);
+        }
+        let out = cmd.output();
+        let mut j = ctx2.failover_job.lock();
+        j.state = "done".into();
+        j.finished = now_millis() / 1000;
+        match out {
+            Ok(o) => {
+                j.ok = Some(o.status.success());
+                let txt = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                );
+                j.output = txt.chars().rev().take(1500).collect::<String>().chars().rev().collect();
+            }
+            Err(e) => {
+                j.ok = Some(false);
+                j.output = format!("启动 python 失败：{e}");
+            }
+        }
+    });
+    Json(json!({"ok": true, "started": true, "msg": "浏览器自动过码接管已在后台启动"})).into_response()
 }

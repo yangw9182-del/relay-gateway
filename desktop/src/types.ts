@@ -1,6 +1,7 @@
 export type ViewKey =
   | 'overview'
   | 'groups'
+  | 'accounts'
   | 'models'
   | 'logs'
   | 'pool'
@@ -53,10 +54,16 @@ export interface StatsResponse {
   };
   settings: {
     balance_pool: string;
+    balance_mode?: 'model' | 'global' | string;
     proxy_scope: string;
+    pool_cn_target?: number;
     wildcard_fallback: boolean;
     entry_key_set: boolean;
     listen: string;
+    hms_ip_mode?: string | null;
+  };
+  rescue?: {
+    checkin_auto?: CheckinAutoConfig;
   };
   pool: {
     total: number;
@@ -113,6 +120,9 @@ export interface AccountDetail {
   fail: number;
   health: number;
   cool_left_s: number;
+  last_ms?: number;
+  bound_proxy?: string;
+  models_blocked?: string[];
 }
 
 export interface GroupDetail {
@@ -126,6 +136,9 @@ export interface GroupDetail {
   weight?: number;
   speed?: number;
   use_proxy: boolean;
+  ip_mode?: string;
+  daily_tokens?: number;
+  balance_mode?: string;
   default?: string;
   note?: string;
   models: string[];
@@ -159,9 +172,73 @@ export interface ProxyBlocked {
 
 export interface ProxyStateResponse {
   scope: string;
+  schemes?: { http: number; socks: number };
   stats: StatsResponse['pool'];
   blocked: ProxyBlocked[];
   samples: ProxySample[];
+}
+
+export interface AccountPoolRow {
+  gid: string;
+  group_name: string;
+  tier: string;
+  group_enabled: boolean;
+  use_proxy: boolean;
+  name: string;
+  enabled: boolean;
+  direct: boolean;
+  key_tail: string;
+  models_count: number;
+  ok: number;
+  fail: number;
+  inflight: number;
+  health: number;
+  cool_left_s: number;
+  last_ms: number;
+  bound_proxy: string;
+}
+
+export interface MatrixRow {
+  gid: string;
+  site: string;
+  model: string;
+  ok: number;
+  fail: number;
+  rate: number;
+}
+
+export interface TrendPoint {
+  hour: number;
+  ts: number;
+  tokens: number;
+  reqs: number;
+}
+
+export interface TokenTrendResponse {
+  ok: boolean;
+  win: number;
+  series: TrendPoint[];
+  total_tokens: number;
+  total_reqs: number;
+  max_tokens: number;
+  avg_tps: number;
+}
+
+export interface CheckinAutoConfig {
+  rescue: boolean;
+  register: boolean;
+  register_per_day: number;
+  renew_keys: boolean;
+  renew_per_day: number;
+}
+
+export interface BgJobState {
+  state: 'idle' | 'running' | 'done' | string;
+  target?: string | null;
+  started: number;
+  finished: number;
+  ok?: boolean | null;
+  output: string;
 }
 
 export interface CheckinRecord {
