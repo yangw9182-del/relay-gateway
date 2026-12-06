@@ -9,12 +9,14 @@ import {
   Copy,
   Cpu,
   Globe,
+  KeyRound,
   Network,
   RefreshCw,
   Server,
   Shield,
   Terminal,
   Users,
+  Zap,
 } from 'lucide-react';
 import {
   Area,
@@ -28,9 +30,9 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { api } from '../lib/api';
+import { api, getEntryKey } from '../lib/api';
 import { fmtClock, fmtCompact, fmtHm, fmtInt, fmtMs, pct } from '../lib/format';
-import type { CallItem, GroupRow, SeriesBucket, StatsResponse, ViewKey } from '../types';
+import type { CallItem, CheckinStatusResponse, GroupRow, SeriesBucket, StatsResponse, ViewKey } from '../types';
 import { AppleCheckbox, EmptyState, KvRow, Pill, SegmentedControl, StatCard } from '../components/Controls';
 
 export function CallsTable({ rows }: { rows: CallItem[] }) {
@@ -107,6 +109,7 @@ export function OverviewPage({
   onToast: (msg: string, kind?: 'ok' | 'warn' | 'bad') => void;
 }) {
   const [groups, setGroups] = useState<GroupRow[]>([]);
+  const [ckExtra, setCkExtra] = useState<CheckinStatusResponse | null>(null);
   const [chartMode, setChartMode] = useState<'auto' | 'tiers' | 'traffic'>('auto');
   const [onlyFail, setOnlyFail] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -116,7 +119,10 @@ export function OverviewPage({
     void api<{ data: GroupRow[] }>('/api/groups?limit=300')
       .then((d) => setGroups(d.data || []))
       .catch(() => {});
-  }, [ready, stats?.totals?.groups_alive]);
+    void api<CheckinStatusResponse>('/api/checkin/status')
+      .then((d) => setCkExtra(d))
+      .catch(() => {});
+  }, [ready, stats?.totals?.groups_alive, stats?.checkin?.ok_today]);
 
   const t = stats?.totals;
   const p = stats?.pool;
@@ -188,7 +194,14 @@ export function OverviewPage({
   const maxHot = Math.max(1, ...hotRoutes.map((r) => r.attempts || 0));
 
   const baseEndpoint = `http://${listen || '127.0.0.1:8788'}/v1`;
-  const curlSnippet = `curl ${baseEndpoint}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"glm-flash","messages":[{"role":"user","content":"hi"}]}'`;
+  const entryKey = getEntryKey();
+  const maskedEntryKey = entryKey
+    ? entryKey.length > 10
+      ? `${entryKey.slice(0, 6)}••${entryKey.slice(-4)}`
+      : `${entryKey.slice(0, 3)}•••`
+    : '';
+  const curlSnippet = `curl ${baseEndpoint}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  ${entryKey ? `-H "Authorization: Bearer ${entryKey}" \\\n  ` : ''}-d '{"model":"glm-flash","messages":[{"role":"user","content":"hi"}]}'`;
+  const stRes = stats?.selftest;
 
   const copyItem = (id: string, text: string, label: string) => {
     void navigator.clipboard.writeText(text).then(
@@ -226,10 +239,14 @@ export function OverviewPage({
                 {stats ? '服务运行中' : '等待连接'}
               </Pill>
               <Pill tone="info">{stats?.settings?.balance_pool || 'round-robin'}</Pill>
+              {stRes && (
+                <Pill tone={stRes.ok ? 'ok' : 'bad'}>
+                  {stRes.ok ? `自检正常 · ${fmtMs(stRes.ms)}` : `自检异常 HTTP ${stRes.status}`}
+                </Pill>
+              )}
             </div>
             <div className="flex flex-wrap items-center gap-2 text-[12px] text-muted">
-              <span>OpenAI 兼容本地网关</span>
-              <span className="opacity-40">•</span>
+              <span>接入 URL</span>
               <button
                 type="button"
                 onClick={() => copyItem('endpoint', baseEndpoint, '接口地址')}
@@ -242,10 +259,41 @@ export function OverviewPage({
                   <Copy size={11} className="text-muted" />
                 )}
               </button>
+              <span className="opacity-40">•</span>
+              <span>入口 KEY</span>
+              {entryKey ? (
+                <button
+                  type="button"
+                  onClick={() => copyItem('entrykey', entryKey, '入口密钥 KEY')}
+                  title="点击复制完整入口密钥"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-hairline/80 bg-elevated/80 px-2 py-0.5 font-mono text-[11.5px] text-ink transition hover:border-sky-400/60"
+                >
+                  <KeyRound size={11} className="text-sky-500" />
+                  {maskedEntryKey}
+                  {copiedKey === 'entrykey' ? (
+                    <Check size={11.5} className="text-emerald-500" />
+                  ) : (
+                    <Copy size={11} className="text-muted" />
+                  )}
+                </button>
+              ) : (
+                <span className="rounded-md border border-hairline/60 bg-elevated/50 px-2 py-0.5 text-[11px] text-muted">
+                  无密码直连（免 Bearer）
+                </span>
+              )}
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onAction('test')}
+              className="btn-apple-secondary"
+              title="发送一发测试请求验证当前路由与上游连通性"
+            >
+              <Zap size={14} className="text-sky-500" />
+              快速自检
+            </button>
             <button
               type="button"
               onClick={() => onAction('verify')}
@@ -324,7 +372,9 @@ export function OverviewPage({
           hint={
             ck?.running
               ? '正在后台分批执行签到…'
-              : `今日入账 ${fmtCompact(ck?.today_in)} · 异常 ${fmtInt(ck?.failing || 0)}`
+              : ckExtra && (ckExtra.normal_tokens || 0) > 0
+                ? `普通约 ${fmtCompact(ckExtra.normal_tokens)} tok · 今日 +${fmtCompact(ck?.today_in)}`
+                : `今日入账 ${fmtCompact(ck?.today_in)} · 异常 ${fmtInt(ck?.failing || 0)}`
           }
           tone={(ck?.failing || 0) > 0 ? 'amber' : 'violet'}
           icon={CalendarCheck}
@@ -563,12 +613,19 @@ export function OverviewPage({
               <div className="space-y-2.5 p-1">
                 {hotRoutes.map((r) => {
                   const okr = r.attempts > 0 ? pct(r.ok || 0, r.attempts) : 0;
+                  const pa = r.primary_attempts || 0;
+                  const oa = r.other_attempts || 0;
+                  const pRate = pa > 0 ? pct(r.primary_ok || 0, pa).toFixed(0) + '%' : '—';
+                  const oRate = oa > 0 ? pct(r.other_ok || 0, oa).toFixed(0) + '%' : '—';
+                  const ttft = r.ttft_avg_ms && r.ttft_avg_ms > 0 ? `首字 ${fmtMs(r.ttft_avg_ms)}` : '';
                   return (
                     <div key={r.model} className="space-y-1">
                       <div className="flex items-baseline justify-between gap-2 text-[12px]">
                         <span className="truncate font-mono font-semibold text-ink">{r.model}</span>
-                        <span className="shrink-0 tabular-nums text-muted">
-                          {fmtInt(r.attempts)} 次 · {okr.toFixed(0)}%
+                        <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted">
+                          {fmtInt(r.attempts)}次 · 总{okr.toFixed(0)}%
+                          {(pa > 0 || oa > 0) && ` · 主${pRate}/其${oRate}`}
+                          {ttft && ` · ${ttft}`}
                         </span>
                       </div>
                       <div className="h-1.5 overflow-hidden rounded-full bg-elevated">

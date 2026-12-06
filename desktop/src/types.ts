@@ -33,6 +33,22 @@ export interface RouteItem {
   ok: number;
   last_gid?: string;
   last_ts?: number;
+  primary_attempts?: number;
+  primary_ok?: number;
+  other_attempts?: number;
+  other_ok?: number;
+  ttft_avg_ms?: number;
+}
+
+export interface SelftestResult {
+  ok: boolean;
+  status: number;
+  ms: number;
+  ts?: number;
+  model: string;
+  gid?: string | null;
+  account?: string | null;
+  reply?: string;
 }
 
 export interface StatsResponse {
@@ -86,6 +102,7 @@ export interface StatsResponse {
   };
   routes: RouteItem[];
   calls: CallItem[];
+  selftest?: SelftestResult | null;
 }
 
 export interface SeriesBucket {
@@ -138,6 +155,7 @@ export interface GroupDetail {
   use_proxy: boolean;
   ip_mode?: string;
   daily_tokens?: number;
+  daily_used?: number;
   balance_mode?: string;
   default?: string;
   note?: string;
@@ -151,6 +169,7 @@ export interface ModelRow {
   model: string;
   accounts_alive: number;
   spellings?: string[];
+  exposed?: boolean;
 }
 
 export interface ProxySample {
@@ -247,6 +266,10 @@ export interface CheckinRecord {
   message?: string;
   today_in: number;
   ts: number;
+  last_run?: string;
+  balance?: number | null;
+  est_tokens?: number;
+  need_manual?: boolean;
 }
 
 export interface CheckinStatusResponse {
@@ -256,6 +279,11 @@ export interface CheckinStatusResponse {
   today_in: number;
   failing: number;
   running: boolean;
+  normal_balance?: number;
+  big_balance?: number;
+  normal_tokens?: number;
+  big_tokens?: number;
+  big_count?: number;
   recent: CheckinRecord[];
 }
 
@@ -268,6 +296,11 @@ export interface CheckinSiteRow {
   done_today: boolean;
   ok?: boolean;
   msg?: string;
+  today_in?: number;
+  balance?: number | null;
+  est_tokens?: number;
+  last_run?: string;
+  need_manual?: boolean;
   cool_left_s: number;
 }
 

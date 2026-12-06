@@ -8,6 +8,7 @@ import {
   KeyRound,
   Minus,
   Palette,
+  PictureInPicture2,
   RefreshCw,
   Search,
   Square,
@@ -26,6 +27,7 @@ interface TitleBarProps {
   onReload: () => void;
   onCycleTheme: () => void;
   onAskKey: () => void;
+  onEnterMini?: () => void;
   onToast: (msg: string) => void;
 }
 
@@ -39,6 +41,7 @@ export function TitleBar({
   onReload,
   onCycleTheme,
   onAskKey,
+  onEnterMini,
   onToast,
 }: TitleBarProps) {
   const [maximized, setMaximized] = useState(false);
@@ -151,6 +154,16 @@ export function TitleBar({
           >
             <KeyRound size={14} />
           </button>
+          {onEnterMini && (
+            <button
+              type="button"
+              onClick={onEnterMini}
+              title="切换精简悬浮窗（置顶小窗）"
+              className="grid h-[29px] w-[29px] place-items-center rounded-[8px] text-muted transition hover:bg-elevated hover:text-sky-500 active:scale-95"
+            >
+              <PictureInPicture2 size={14} />
+            </button>
+          )}
         </div>
 
         {/* Native Frameless Window Controls */}

@@ -138,6 +138,16 @@ export function AccountsPage({
       desc: `替换「${r.group_name} / ${r.name}」的 API 密钥并清除失效标记`,
       fields: [{ id: 'key', label: '新 API 密钥', placeholder: 'sk-...' }],
       okText: '更新密钥',
+      verifyText: '先在线验证 Key',
+      onVerify: async (vals) => {
+        const k = (vals.key || '').trim();
+        if (!k) return { ok: false, msg: '请先输入 API Key 再验证' };
+        const res = await post<{ ok: boolean; msg?: string; ms?: number }>(
+          '/api/groups/' + encodeURIComponent(r.gid) + '/verify-key',
+          { key: k }
+        );
+        return { ok: !!res.ok, msg: `${res.msg || (res.ok ? '验证有效' : '验证失败')}${res.ms ? ` (${res.ms}ms)` : ''}` };
+      },
       onConfirm: async (vals) => {
         if (!vals.key?.trim()) return;
         try {

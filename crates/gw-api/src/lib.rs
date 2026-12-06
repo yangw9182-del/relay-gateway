@@ -34,6 +34,10 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/series", get(admin::series))
         .route("/test", post(admin::test_chat))
         .route("/models", get(admin::models))
+        .route(
+            "/models/exposed",
+            get(admin::exposed_models).post(admin::set_exposed_models),
+        )
         .route("/accounts", get(admin::accounts_list))
         .route("/accounts/batch", post(admin::accounts_batch))
         .route("/groups", get(admin::groups))
@@ -45,6 +49,7 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/groups/{gid}/account", post(admin::patch_account))
         .route("/groups/{gid}/new-account", post(admin::add_account))
         .route("/groups/{gid}/drop-account", post(admin::drop_account))
+        .route("/groups/{gid}/verify-key", post(admin::verify_group_key))
         .route("/settings/pool", post(admin::set_pool))
         .route("/settings/balance", post(admin::set_balance))
         .route("/settings/wildcard", post(admin::set_wildcard))
@@ -141,9 +146,10 @@ async fn entry_fallback(State(ctx): State<Ctx>, req: Request) -> Response {
 
     if method == Method::GET {
         return match rest.as_str() {
-            "" | "stats" => admin::stats_for_group(&ctx, &gid).await,
-            "health" => admin::health_for_group(&ctx, &gid).await,
-            "models" => admin::models_for_group(&ctx, &gid).await,
+            "" | "stats" | "v1/stats" => admin::stats_for_group(&ctx, &gid).await,
+            "health" | "v1/health" => admin::health_for_group(&ctx, &gid).await,
+            "models" | "v1/models" => admin::models_for_group(&ctx, &gid).await,
+            "daily" | "v1/daily" => admin::daily_for_group(&ctx, &gid).await,
             "checkin/status" => admin::checkin_status_for(&ctx).await,
             _ => api_error(
                 StatusCode::NOT_FOUND,
@@ -171,11 +177,15 @@ async fn entry_fallback(State(ctx): State<Ctx>, req: Request) -> Response {
         }
     };
 
+    if rest == "responses" || rest.ends_with("/responses") {
+        return relay::responses_for_group(&ctx, Some(&gid), &headers, body).await;
+    }
+
     // 组根路径 POST = 客户端把 base_url 当聊天地址；/v1/chat/completions 也走这里
     let is_chat = rest.is_empty()
         || rest.ends_with("/chat/completions")
         || rest.ends_with("/completions")
-        || rest.ends_with("/responses");
+        || rest.ends_with("/images/generations");
     if !is_chat {
         return api_error(
             StatusCode::NOT_FOUND,

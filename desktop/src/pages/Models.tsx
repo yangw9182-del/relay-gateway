@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Check, Copy, Search } from 'lucide-react';
-import { api } from '../lib/api';
-import { fmtInt } from '../lib/format';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Check, Copy, Play, Search, Star } from 'lucide-react';
+import { api, getEntryKey, post } from '../lib/api';
+import { fmtInt, fmtMs } from '../lib/format';
 import type { ModelRow } from '../types';
 import { AppleCheckbox, EmptyState, Pill, SegmentedControl } from '../components/Controls';
 
@@ -15,29 +15,51 @@ const FAMILIES = [
   { value: 'glm', label: 'GLM' },
 ];
 
-export function ModelsPage({ onToast }: { onToast: (msg: string) => void }) {
+export function ModelsPage({
+  onToast,
+  onAskKey,
+}: {
+  onToast: (msg: string, kind?: 'ok' | 'warn' | 'bad') => void;
+  onAskKey?: () => void;
+}) {
   const [rows, setRows] = useState<ModelRow[]>([]);
+  const [exposedList, setExposedList] = useState<string[]>([]);
   const [q, setQ] = useState('');
   const [family, setFamily] = useState('');
   const [onlyLive, setOnlyLive] = useState(false);
+  const [onlyExposed, setOnlyExposed] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [testingId, setTestingId] = useState<string | null>(null);
+  const [testResults, setTestResults] = useState<Record<string, { ok: boolean; ms: number; msg: string }>>({});
+
+  const loadModels = useCallback(async () => {
+    try {
+      const [mRes, eRes] = await Promise.all([
+        api<{ data: ModelRow[] }>('/api/models'),
+        api<{ exposed_models: string[] }>('/api/models/exposed').catch(() => ({ exposed_models: [] })),
+      ]);
+      setRows(mRes.data || []);
+      setExposedList(eRes.exposed_models || []);
+    } catch {
+      /* ignore */
+    }
+  }, []);
 
   useEffect(() => {
-    void api<{ data: ModelRow[] }>('/api/models')
-      .then((d) => setRows(d.data || []))
-      .catch(() => {});
-  }, []);
+    void loadModels();
+  }, [loadModels]);
 
   const filtered = useMemo(() => {
     const k = q.trim().toLowerCase();
     return rows.filter((r) => {
       if (onlyLive && !(r.accounts_alive > 0)) return false;
+      if (onlyExposed && !r.exposed) return false;
       const name = (r.model || r.key || '').toLowerCase();
       if (family && !name.includes(family)) return false;
       if (!k) return true;
       return name.includes(k) || (r.key || '').toLowerCase().includes(k);
     });
-  }, [rows, q, family, onlyLive]);
+  }, [rows, q, family, onlyLive, onlyExposed]);
 
   const max = Math.max(1, ...filtered.map((r) => r.accounts_alive || 0));
 
@@ -49,13 +71,68 @@ export function ModelsPage({ onToast }: { onToast: (msg: string) => void }) {
     });
   };
 
+  const toggleExposed = async (modelId: string, currentlyExposed: boolean) => {
+    if (!getEntryKey()) {
+      onToast('修改精选白名单需要先设置入口密钥', 'warn');
+      onAskKey?.();
+      return;
+    }
+    const next = currentlyExposed
+      ? exposedList.filter((m) => m.toLowerCase() !== modelId.toLowerCase())
+      : [...exposedList, modelId];
+    try {
+      const r = await post<{ exposed_models: string[] }>('/api/models/exposed', { models: next });
+      setExposedList(r.exposed_models || next);
+      onToast(
+        currentlyExposed
+          ? `已从对外精选清单移出 ${modelId}`
+          : `已加入对外精选清单：${modelId}`
+      );
+      await loadModels();
+    } catch (e: any) {
+      onToast(e?.message || '保存精选白名单失败', 'bad');
+    }
+  };
+
+  const testModel = async (modelId: string) => {
+    if (!getEntryKey()) {
+      onToast('在线试调需要先设置入口密钥', 'warn');
+      onAskKey?.();
+      return;
+    }
+    setTestingId(modelId);
+    try {
+      const r = await post<{ ok: boolean; ms: number; status: number; reply?: string }>('/api/test', {
+        model: modelId,
+        prompt: 'Reply with a single word: OK',
+      });
+      setTestResults((prev) => ({
+        ...prev,
+        [modelId]: {
+          ok: !!r.ok,
+          ms: r.ms || 0,
+          msg: r.ok ? `${fmtMs(r.ms)} · ${r.reply?.slice(0, 28) || 'OK'}` : `HTTP ${r.status}`,
+        },
+      }));
+      onToast(
+        r.ok ? `${modelId} 实测成功 (${fmtMs(r.ms)})` : `${modelId} 测试失败 (HTTP ${r.status})`,
+        r.ok ? 'ok' : 'bad'
+      );
+    } catch (e: any) {
+      onToast(e?.message || '测试失败', 'bad');
+    } finally {
+      setTestingId(null);
+    }
+  };
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-3">
         <div>
           <h1 className="text-[20px] font-bold tracking-tight text-ink">可用模型</h1>
           <p className="text-[12px] text-muted">
-            {fmtInt(filtered.length)} / {fmtInt(rows.length)} 个全池去重模型 · 点击模型名一键复制
+            {fmtInt(filtered.length)} / {fmtInt(rows.length)} 个去重模型
+            {exposedList.length > 0 ? ` · 精选白名单 ${exposedList.length} 个（/v1/models 仅暴露精选）` : ' · 点击模型名复制，星标设精选，支持在线实测'}
           </p>
         </div>
         <div className="flex-1" />
@@ -71,12 +148,13 @@ export function ModelsPage({ onToast }: { onToast: (msg: string) => void }) {
           />
         </label>
         <AppleCheckbox checked={onlyLive} onChange={setOnlyLive} label="仅有活号" />
+        <AppleCheckbox checked={onlyExposed} onChange={setOnlyExposed} label="仅看精选" />
       </div>
 
       <div className="apple-card overflow-hidden">
         <div className="max-h-[calc(100vh-205px)] overflow-auto">
           {!filtered.length ? (
-            <EmptyState title="没有匹配的模型" desc="换个关键词或取消「仅有活号」过滤" />
+            <EmptyState title="没有匹配的模型" desc="换个关键词或调整过滤条件" />
           ) : (
             <table className="w-full border-collapse text-[12.5px]">
               <thead>
@@ -84,7 +162,8 @@ export function ModelsPage({ onToast }: { onToast: (msg: string) => void }) {
                   <th className="sticky top-0 bg-surface px-4 py-2.5">模型标识</th>
                   <th className="sticky top-0 bg-surface px-3.5 py-2.5">别名与变体</th>
                   <th className="sticky top-0 bg-surface px-3.5 py-2.5 text-right">可用账号</th>
-                  <th className="sticky top-0 w-44 bg-surface px-4 py-2.5">冗余容量</th>
+                  <th className="sticky top-0 w-36 bg-surface px-3.5 py-2.5">冗余容量</th>
+                  <th className="sticky top-0 bg-surface px-4 py-2.5 text-right">精选 / 实测</th>
                 </tr>
               </thead>
               <tbody>
@@ -92,24 +171,29 @@ export function ModelsPage({ onToast }: { onToast: (msg: string) => void }) {
                   const id = r.model || r.key;
                   const al = r.accounts_alive || 0;
                   const sp = (r.spellings || []).filter((x) => x !== r.model);
+                  const tr = testResults[id];
+                  const isExposed = !!r.exposed;
                   return (
                     <tr
                       key={r.key || r.model}
                       className="border-b border-hairline/45 transition last:border-b-0 hover:bg-elevated/55"
                     >
                       <td className="px-4 py-2.5">
-                        <button
-                          type="button"
-                          onClick={() => copyModel(id)}
-                          className="group inline-flex items-center gap-1.5 font-mono font-semibold text-ink hover:text-sky-500"
-                        >
-                          <span>{id}</span>
-                          {copiedId === id ? (
-                            <Check size={12} className="text-emerald-500" />
-                          ) : (
-                            <Copy size={11.5} className="opacity-0 transition group-hover:opacity-70" />
-                          )}
-                        </button>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => copyModel(id)}
+                            className="group inline-flex items-center gap-1.5 font-mono font-semibold text-ink hover:text-sky-500"
+                          >
+                            <span>{id}</span>
+                            {copiedId === id ? (
+                              <Check size={12} className="text-emerald-500" />
+                            ) : (
+                              <Copy size={11.5} className="opacity-0 transition group-hover:opacity-70" />
+                            )}
+                          </button>
+                          {isExposed && <Pill tone="purple">精选</Pill>}
+                        </div>
                       </td>
                       <td className="px-3.5 py-2.5">
                         <div className="flex flex-wrap gap-1.5">
@@ -137,12 +221,43 @@ export function ModelsPage({ onToast }: { onToast: (msg: string) => void }) {
                       <td className="px-3.5 py-2.5 text-right">
                         <Pill tone={al > 0 ? 'ok' : 'neutral'}>{fmtInt(al)}</Pill>
                       </td>
-                      <td className="px-4 py-2.5">
+                      <td className="px-3.5 py-2.5">
                         <div className="h-1.5 overflow-hidden rounded-full bg-elevated">
                           <div
                             className="h-full rounded-full bg-gradient-to-r from-sky-500 to-emerald-500"
                             style={{ width: `${(al / max) * 100}%` }}
                           />
+                        </div>
+                      </td>
+                      <td className="px-4 py-2 text-right">
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          {tr && (
+                            <span
+                              className={`max-w-[140px] truncate rounded px-1.5 py-0.5 font-mono text-[10.5px] ${
+                                tr.ok ? 'bg-emerald-500/12 text-emerald-500' : 'bg-rose-500/12 text-rose-500'
+                              }`}
+                              title={tr.msg}
+                            >
+                              {tr.msg}
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void toggleExposed(id, isExposed)}
+                            title={isExposed ? '从对外精选白名单移出' : '加入对外精选白名单'}
+                            className={`btn-apple-ghost p-1.5 ${isExposed ? 'text-amber-500' : 'text-muted hover:text-amber-500'}`}
+                          >
+                            <Star size={13} fill={isExposed ? 'currentColor' : 'none'} />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={testingId === id}
+                            onClick={() => void testModel(id)}
+                            className="btn-apple-ghost px-2 py-1 text-[11.5px] text-sky-500"
+                          >
+                            <Play size={11} className={testingId === id ? 'animate-pulse' : ''} />
+                            {testingId === id ? '测试中' : '测试'}
+                          </button>
                         </div>
                       </td>
                     </tr>

@@ -7,6 +7,7 @@ import {
   isTauri,
   post,
   setEntryKey,
+  setMiniMode as setNativeMiniMode,
   syncTrayTooltip,
 } from './lib/api';
 import { fmtClock, fmtCompact } from './lib/format';
@@ -14,6 +15,7 @@ import { applyTheme, cycleNextTheme, getSavedTheme, type ThemeId } from './lib/t
 import type { SeriesBucket, StatsResponse, ViewKey } from './types';
 import { TitleBar } from './components/TitleBar';
 import { Sidebar } from './components/Sidebar';
+import { MiniHud } from './components/MiniHud';
 import { SheetModal, type SheetConfig } from './components/SheetModal';
 import { CommandPalette, type PaletteCommand } from './components/CommandPalette';
 import { InspectorDrawer } from './components/InspectorDrawer';
@@ -48,6 +50,7 @@ export default function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [sheet, setSheet] = useState<SheetConfig | null>(null);
   const [reloading, setReloading] = useState(false);
+  const [miniMode, setMiniMode] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [ready, setReady] = useState(false);
 
@@ -250,6 +253,19 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [cycleTheme, inspGid, paletteOpen, runAction, sheet]);
 
+  const switchMiniMode = useCallback(
+    async (mini: boolean) => {
+      setMiniMode(mini);
+      try {
+        await setNativeMiniMode(mini);
+      } catch {
+        /* 浏览器预览模式保留内联微缩模拟 */
+      }
+      toast(mini ? '已切换到置顶悬浮窗模式' : '已还原为主界面');
+    },
+    [toast]
+  );
+
   const paletteCommands: PaletteCommand[] = useMemo(
     () => [
       { title: '运行概览', tag: 'View', run: () => selectView('overview') },
@@ -260,6 +276,7 @@ export default function App() {
       { title: '签到中心', tag: 'View', run: () => selectView('checkin') },
       { title: '代理出口池', tag: 'View', run: () => selectView('pool') },
       { title: '设置与调试', tag: 'View', run: () => selectView('settings') },
+      { title: miniMode ? '还原主界面窗口' : '进入置顶悬浮窗模式', tag: 'Window', run: () => void switchMiniMode(!miniMode) },
       { title: '重新加载配置', tag: 'Run', run: () => void runAction('reload') },
       { title: '拉取新出口 IP', tag: 'Run', run: () => void runAction('fetch') },
       { title: '测速 300 个出口', tag: 'Run', run: () => void runAction('verify') },
@@ -268,11 +285,29 @@ export default function App() {
       { title: '轮换外观主题', tag: 'Theme', run: cycleTheme },
       { title: '设置入口密钥', tag: 'Auth', run: askKey },
     ],
-    [askKey, cycleTheme, runAction, selectView]
+    [askKey, cycleTheme, miniMode, runAction, selectView, switchMiniMode]
   );
 
   const reqOk = stats?.req?.ok || 0;
   const reqFail = stats?.req?.fail || 0;
+
+  if (miniMode) {
+    return (
+      <>
+        <MiniHud
+          stats={stats}
+          listen={stats?.settings?.listen || listenAddr}
+          onRestore={() => void switchMiniMode(false)}
+          onReloadStats={() => void loadStats()}
+          onToast={toast}
+          onAskKey={askKey}
+          onOpenView={(v) => selectView(v)}
+        />
+        <SheetModal config={sheet} onClose={() => setSheet(null)} />
+        <Toaster items={toasts} />
+      </>
+    );
+  }
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-canvas text-ink">
@@ -289,6 +324,7 @@ export default function App() {
         onReload={() => void runAction('reload')}
         onCycleTheme={cycleTheme}
         onAskKey={askKey}
+        onEnterMini={() => void switchMiniMode(true)}
         onToast={(m) => toast(m)}
       />
 
@@ -334,7 +370,7 @@ export default function App() {
                   onAction={(a) => void runAction(a)}
                 />
               )}
-              {view === 'models' && <ModelsPage onToast={toast} />}
+              {view === 'models' && <ModelsPage onToast={toast} onAskKey={askKey} />}
               {view === 'logs' && <LogsPage calls={stats?.calls || []} />}
               {view === 'pool' && (
                 <PoolPage

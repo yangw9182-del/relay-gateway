@@ -14,6 +14,8 @@ export interface SheetConfig {
   fields?: SheetField[];
   okText?: string;
   danger?: boolean;
+  verifyText?: string;
+  onVerify?: (values: Record<string, string>) => Promise<{ ok: boolean; msg: string }>;
   onConfirm: (values: Record<string, string>) => void | Promise<void>;
 }
 
@@ -26,6 +28,8 @@ export function SheetModal({
 }) {
   const [vals, setVals] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
+  const [verifying, setVerifying] = useState(false);
+  const [verifyMsg, setVerifyMsg] = useState<{ ok: boolean; msg: string } | null>(null);
 
   useEffect(() => {
     if (!config) return;
@@ -35,6 +39,8 @@ export function SheetModal({
     }
     setVals(init);
     setBusy(false);
+    setVerifying(false);
+    setVerifyMsg(null);
   }, [config]);
 
   useEffect(() => {
@@ -58,13 +64,27 @@ export function SheetModal({
     }
   };
 
+  const runVerify = async () => {
+    if (!config.onVerify) return;
+    setVerifying(true);
+    setVerifyMsg(null);
+    try {
+      const res = await config.onVerify(vals);
+      setVerifyMsg(res);
+    } catch (e: any) {
+      setVerifyMsg({ ok: false, msg: e?.message || '验证请求失败' });
+    } finally {
+      setVerifying(false);
+    }
+  };
+
   return (
     <div
       className="fixed inset-0 z-[80] grid place-items-center bg-black/35 p-4 backdrop-blur-sm"
       onClick={onClose}
     >
       <div
-        className="apple-glass w-full max-w-[400px] rounded-2xl p-5"
+        className="apple-glass w-full max-w-[420px] rounded-2xl p-5"
         onClick={(e) => e.stopPropagation()}
       >
         <h3 className="text-[15.5px] font-semibold text-ink">
@@ -86,7 +106,10 @@ export function SheetModal({
                 autoFocus={idx === 0}
                 type={f.type || 'text'}
                 value={vals[f.id] ?? ''}
-                onChange={(e) => setVals((prev) => ({ ...prev, [f.id]: e.target.value }))}
+                onChange={(e) => {
+                  setVals((prev) => ({ ...prev, [f.id]: e.target.value }));
+                  if (verifyMsg) setVerifyMsg(null);
+                }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
                     e.preventDefault();
@@ -100,7 +123,29 @@ export function SheetModal({
           ))}
         </div>
 
-        <div className="mt-5 flex justify-end gap-2">
+        {verifyMsg && (
+          <div
+            className={`mt-3 rounded-lg border px-2.5 py-1.5 text-[11.5px] ${
+              verifyMsg.ok
+                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                : 'border-rose-500/30 bg-rose-500/10 text-rose-500'
+            }`}
+          >
+            {verifyMsg.msg}
+          </div>
+        )}
+
+        <div className="mt-5 flex items-center justify-end gap-2">
+          {config.onVerify && (
+            <button
+              type="button"
+              className="btn-apple-secondary mr-auto"
+              onClick={() => void runVerify()}
+              disabled={verifying || busy}
+            >
+              {verifying ? '验证中…' : config.verifyText || '验证有效性'}
+            </button>
+          )}
           <button type="button" className="btn-apple-secondary" onClick={onClose} disabled={busy}>
             取消
           </button>

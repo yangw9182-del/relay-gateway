@@ -102,6 +102,16 @@ export function InspectorDrawer({
     }
   };
 
+  const verifyKey = async (rawKey: string) => {
+    const k = rawKey.trim();
+    if (!k) return { ok: false, msg: '请先输入 API Key 再验证' };
+    const r = await post<{ ok: boolean; msg?: string; ms?: number }>('/api/groups/' + encodeURIComponent(gid) + '/verify-key', {
+      key: k,
+      model: detail?.default || undefined,
+    });
+    return { ok: !!r.ok, msg: `${r.msg || (r.ok ? '验证有效' : '验证失败')}${r.ms ? ` (${r.ms}ms)` : ''}` };
+  };
+
   const openAddAccount = () => {
     if (!requireKey()) return;
     onOpenSheet({
@@ -112,6 +122,8 @@ export function InspectorDrawer({
         { id: 'key', label: 'API 密钥', placeholder: 'sk-...' },
       ],
       okText: '保存账号',
+      verifyText: '先在线验证 Key',
+      onVerify: (vals) => verifyKey(vals.key || ''),
       onConfirm: async (vals) => {
         if (!vals.name?.trim() || !vals.key?.trim()) {
           onToast('账号名称和密钥不能为空', 'warn');
@@ -139,6 +151,8 @@ export function InspectorDrawer({
       desc: `替换账号「${name}」的 API Key 并清除失效标记`,
       fields: [{ id: 'key', label: '新 API 密钥', placeholder: 'sk-...' }],
       okText: '更新密钥',
+      verifyText: '先在线验证 Key',
+      onVerify: (vals) => verifyKey(vals.key || ''),
       onConfirm: async (vals) => {
         if (!vals.key?.trim()) return;
         try {
@@ -294,7 +308,12 @@ export function InspectorDrawer({
                     {detail.use_proxy ? '切换为直连' : '切换为代理'}
                   </button>
                   {(detail.daily_tokens || 0) > 0 && (
-                    <Pill tone="info">限额 {fmtCompact(detail.daily_tokens)}</Pill>
+                    <Pill tone="info">
+                      今日已用 {fmtCompact(detail.daily_used || 0)} / 限额 {fmtCompact(detail.daily_tokens)}
+                    </Pill>
+                  )}
+                  {(detail.daily_tokens || 0) === 0 && (detail.daily_used || 0) > 0 && (
+                    <Pill tone="neutral">今日已用 {fmtCompact(detail.daily_used || 0)} tok</Pill>
                   )}
                 </div>
               </section>

@@ -11,6 +11,7 @@ use gw_runtime::state::State;
 use gw_runtime::upstream::HttpPool;
 use parking_lot::Mutex;
 use serde::Serialize;
+use serde_json::Value;
 
 use crate::history::HistStore;
 
@@ -52,6 +53,8 @@ pub struct App {
     /// 后台自动抢救 / 浏览器接管任务状态
     pub failover_job: Mutex<BgJobState>,
     pub rescue_job: Mutex<BgJobState>,
+    /// 最近一次自检连通性结果
+    pub last_selftest: Mutex<Option<Value>>,
     /// 服务端口与绑定地址（面板展示用）
     pub listen: String,
     pub started_at: u64,
@@ -107,6 +110,7 @@ impl App {
             hist,
             failover_job: Mutex::new(BgJobState::default()),
             rescue_job: Mutex::new(BgJobState::default()),
+            last_selftest: Mutex::new(None),
             listen: cfg.listen,
             started_at: gw_runtime::state::now_millis(),
         }))

@@ -334,6 +334,14 @@ export function CheckinPage({
                 </Pill>
               )}
               {manualCount > 0 && <Pill tone="warn">需人工过码 {fmtInt(manualCount)} 站</Pill>}
+              {(status?.normal_tokens || 0) > 0 && (
+                <Pill tone="ok">常规池约 {fmtCompact(status?.normal_tokens)} Token</Pill>
+              )}
+              {(status?.big_count || 0) > 0 && (
+                <Pill tone="purple">
+                  公益大额 {fmtInt(status?.big_count)} 站（约 {fmtCompact(status?.big_tokens)}）
+                </Pill>
+              )}
               {cmInfo?.configured && (
                 <Pill tone="purple">
                   CapMonster{cmInfo.balance != null ? ` $${cmInfo.balance.toFixed(2)}` : ' 已配置'}
@@ -526,7 +534,11 @@ export function CheckinPage({
         <StatCard
           label="今日折算入账"
           value={fmtCompact(status?.today_in)}
-          hint="按各站汇率折算合计额度"
+          hint={
+            (status?.normal_balance || 0) > 0
+              ? `常规余额 $${fmtCompact(status?.normal_balance)} · 约 ${fmtCompact(status?.normal_tokens)} Token`
+              : '按各站汇率折算合计额度'
+          }
           tone="violet"
           icon={Coins}
         />
@@ -764,6 +776,7 @@ export function CheckinPage({
               { value: 'skip', label: '已跳过' },
               { value: 'fail', label: '失败' },
               { value: 'gateway', label: '转发组' },
+              { value: 'big', label: '公益大额' },
             ]}
           />
           <label className="flex h-[30px] w-44 items-center gap-1.5 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 text-muted">
@@ -792,29 +805,60 @@ export function CheckinPage({
                   <th className="sticky top-0 bg-surface px-3 py-2.5">域名</th>
                   <th className="sticky top-0 bg-surface px-3 py-2.5">类型</th>
                   <th className="sticky top-0 bg-surface px-3 py-2.5 text-right">账号</th>
+                  <th className="sticky top-0 bg-surface px-3 py-2.5 text-right">余额 / 约 Token</th>
                   <th className="sticky top-0 bg-surface px-3 py-2.5">今日状态</th>
-                  <th className="sticky top-0 bg-surface px-3 py-2.5">上次消息</th>
+                  <th className="sticky top-0 bg-surface px-3 py-2.5">上次消息 · 时间</th>
                   <th className="sticky top-0 bg-surface px-3 py-2.5 text-right">冷却</th>
                   <th className="sticky top-0 bg-surface px-4 py-2.5 text-right">单站操作</th>
                 </tr>
               </thead>
               <tbody>
-                {sites.map((x) => (
+                {sites.map((x) => {
+                  const isBig = (x.balance || 0) > 500000;
+                  return (
                   <tr
                     key={x.name}
                     className="border-b border-hairline/45 transition last:border-b-0 hover:bg-elevated/55"
                   >
-                    <td className="max-w-[170px] truncate px-4 py-2.5 font-semibold text-ink">{x.name}</td>
-                    <td className="max-w-[170px] truncate px-3 py-2.5 font-mono text-[11.5px] text-muted">
+                    <td className="max-w-[170px] truncate px-4 py-2.5 font-semibold text-ink">
+                      {x.name}
+                      {isBig && (
+                        <span className="ml-1.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
+                          大额
+                        </span>
+                      )}
+                    </td>
+                    <td className="max-w-[160px] truncate px-3 py-2.5 font-mono text-[11.5px] text-muted">
                       {(x.base_url || '').replace(/^https?:\/\//, '')}
                     </td>
                     <td className="px-3 py-2.5">
                       <Pill>{x.type || 'new-api'}</Pill>
                     </td>
                     <td className="px-3 py-2.5 text-right font-mono tabular-nums text-ink">{x.accounts}</td>
+                    <td className="px-3 py-2.5 text-right font-mono tabular-nums">
+                      {x.balance != null && x.balance > 0 ? (
+                        <div>
+                          <div className={`text-[12px] font-semibold ${isBig ? 'text-amber-500' : 'text-ink'}`}>
+                            {isBig ? fmtCompact(x.balance) : `$${x.balance >= 100 ? x.balance.toFixed(0) : x.balance.toFixed(2)}`}
+                          </div>
+                          <div className="text-[10.5px] text-muted">
+                            约 {fmtCompact(x.est_tokens || 0)}
+                            {(x.today_in || 0) > 0 && (
+                              <span className="ml-1 text-emerald-500">+{fmtCompact(x.today_in)}</span>
+                            )}
+                          </div>
+                        </div>
+                      ) : (x.today_in || 0) > 0 ? (
+                        <span className="text-[11.5px] text-emerald-500">+{fmtCompact(x.today_in)}</span>
+                      ) : (
+                        <span className="text-muted">—</span>
+                      )}
+                    </td>
                     <td className="px-3 py-2.5">
                       {x.skip ? (
                         <Pill>今日跳过</Pill>
+                      ) : x.need_manual ? (
+                        <Pill tone="warn">需人工过码</Pill>
                       ) : x.done_today ? (
                         <Pill tone="ok">已签到</Pill>
                       ) : x.ok === false ? (
@@ -823,7 +867,10 @@ export function CheckinPage({
                         <Pill tone="warn">待跑</Pill>
                       )}
                     </td>
-                    <td className="max-w-[210px] truncate px-3 py-2.5 text-muted">{x.msg || '—'}</td>
+                    <td className="max-w-[210px] truncate px-3 py-2.5 text-muted">
+                      <div className="truncate">{x.msg || '—'}</div>
+                      {x.last_run && <div className="font-mono text-[10px] opacity-70">{x.last_run}</div>}
+                    </td>
                     <td className="px-3 py-2.5 text-right font-mono tabular-nums text-muted">
                       {x.cool_left_s > 0 ? `${Math.round(x.cool_left_s / 60)}m` : '—'}
                     </td>
@@ -839,7 +886,8 @@ export function CheckinPage({
                       </button>
                     </td>
                   </tr>
-                ))}
+                );
+                })}
               </tbody>
             </table>
           )}

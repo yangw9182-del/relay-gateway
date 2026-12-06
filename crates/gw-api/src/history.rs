@@ -22,12 +22,30 @@ fn now_hour() -> u64 {
         .unwrap_or(0)
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RouteMetric {
+    pub primary_attempts: u64,
+    pub primary_ok: u64,
+    pub other_attempts: u64,
+    pub other_ok: u64,
+    pub ttft_sum_ms: u64,
+    pub ttft_n: u64,
+}
+
 #[derive(Default)]
 struct Inner {
     /// `(gid, model, hour) -> (ok, fail)`
     hist: HashMap<(String, String, u64), (u64, u64)>,
     /// `(gid, model, hour) -> (tokens, reqs)`
     tok: HashMap<(String, String, u64), (u64, u64)>,
+    /// `(utc_day, gid) -> tokens`
+    day_gid_tokens: HashMap<(String, String), u64>,
+    /// `model -> RouteMetric` (本次启动主力/其它路由统计与首字均值)
+    routes: HashMap<String, RouteMetric>,
+}
+
+fn utc_day_str() -> String {
+    chrono::Utc::now().format("%Y-%m-%d").to_string()
 }
 
 pub struct HistStore {
@@ -129,6 +147,7 @@ impl HistStore {
             return;
         }
         let h = now_hour();
+        let day = utc_day_str();
         let mut g = self.inner.lock();
         let e = g
             .tok
@@ -136,6 +155,46 @@ impl HistStore {
             .or_insert((0, 0));
         e.0 += tokens;
         e.1 += 1;
+        *g.day_gid_tokens
+            .entry((day, gid.to_string()))
+            .or_insert(0) += tokens;
+    }
+
+    pub fn day_used(&self, gid: &str) -> u64 {
+        let day = utc_day_str();
+        let g = self.inner.lock();
+        g.day_gid_tokens
+            .get(&(day, gid.to_string()))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn record_route(&self, model: &str, is_primary: bool, ok: bool, ms: u64) {
+        if model.is_empty() {
+            return;
+        }
+        let mut g = self.inner.lock();
+        let rm = g.routes.entry(model.to_string()).or_default();
+        if is_primary {
+            rm.primary_attempts += 1;
+            if ok {
+                rm.primary_ok += 1;
+            }
+        } else {
+            rm.other_attempts += 1;
+            if ok {
+                rm.other_ok += 1;
+            }
+        }
+        if ok && ms > 0 {
+            rm.ttft_sum_ms += ms;
+            rm.ttft_n += 1;
+        }
+    }
+
+    pub fn route_detail(&self, model: &str) -> Option<RouteMetric> {
+        let g = self.inner.lock();
+        g.routes.get(model).cloned()
     }
 
     pub fn matrix(&self, win_secs: u64) -> Vec<MatrixRow> {

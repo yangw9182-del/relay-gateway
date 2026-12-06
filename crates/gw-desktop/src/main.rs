@@ -226,6 +226,37 @@ fn update_tray_tooltip(state: tauri::State<'_, DesktopState>, text: String) {
 }
 
 #[tauri::command]
+fn set_mini_mode(app: tauri::AppHandle, mini: bool) -> Result<(), String> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "主窗口不存在".to_string())?;
+    if mini {
+        if window.is_maximized().unwrap_or(false) {
+            let _ = window.unmaximize();
+        }
+        window
+            .set_min_size(Some(tauri::LogicalSize::new(300.0, 140.0)))
+            .map_err(|e| e.to_string())?;
+        window
+            .set_size(tauri::LogicalSize::new(350.0, 186.0))
+            .map_err(|e| e.to_string())?;
+        window.set_always_on_top(true).map_err(|e| e.to_string())?;
+        window.set_resizable(false).map_err(|e| e.to_string())?;
+    } else {
+        window.set_always_on_top(false).map_err(|e| e.to_string())?;
+        window.set_resizable(true).map_err(|e| e.to_string())?;
+        window
+            .set_min_size(Some(tauri::LogicalSize::new(960.0, 620.0)))
+            .map_err(|e| e.to_string())?;
+        window
+            .set_size(tauri::LogicalSize::new(1340.0, 860.0))
+            .map_err(|e| e.to_string())?;
+        let _ = window.center();
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn open_config_dir(state: tauri::State<'_, DesktopState>) -> Result<(), String> {
     let dir = state
         .config_path
@@ -344,6 +375,7 @@ fn main() -> anyhow::Result<()> {
             quit_app,
             open_external,
             open_config_dir,
+            set_mini_mode,
             update_tray_tooltip,
         ])
         .setup(|app| {

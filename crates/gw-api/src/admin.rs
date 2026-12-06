@@ -188,19 +188,18 @@ pub async fn test_chat(
                 })
         })
         .unwrap_or_else(|| text.chars().take(400).collect());
-    if status.is_success() {
-        Json(json!({
-            "ok": true, "status": status.as_u16(), "ms": ms,
-            "model": model, "gid": gid, "account": acct, "reply": reply,
-        }))
-        .into_response()
-    } else {
-        Json(json!({
-            "ok": false, "status": status.as_u16(), "ms": ms,
-            "model": model, "gid": gid, "account": acct, "reply": reply,
-        }))
-        .into_response()
-    }
+    let res = json!({
+        "ok": status.is_success(),
+        "status": status.as_u16(),
+        "ms": ms,
+        "ts": now_millis(),
+        "model": model,
+        "gid": gid,
+        "account": acct,
+        "reply": reply,
+    });
+    *ctx.last_selftest.lock() = Some(res.clone());
+    Json(res).into_response()
 }
 
 /// `GET /api/health`（免鉴权心跳，看门狗用）。
@@ -254,12 +253,19 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
         let r = ctx.state.routes.lock();
         r.iter()
             .map(|(m, s)| {
+                let rm = ctx.hist.route_detail(m).unwrap_or_default();
+                let ttft_avg_ms = if rm.ttft_n > 0 { rm.ttft_sum_ms / rm.ttft_n } else { 0 };
                 json!({
                     "model": m,
                     "attempts": s.attempts,
                     "ok": s.ok,
                     "last_gid": s.last_gid,
                     "last_ts": s.last_ts,
+                    "primary_attempts": rm.primary_attempts,
+                    "primary_ok": rm.primary_ok,
+                    "other_attempts": rm.other_attempts,
+                    "other_ok": rm.other_ok,
+                    "ttft_avg_ms": ttft_avg_ms,
                 })
             })
             .collect()
@@ -331,6 +337,7 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
         },
         "routes": routes,
         "calls": calls,
+        "selftest": ctx.last_selftest.lock().clone(),
     });
 
     if !lite {
@@ -409,6 +416,43 @@ pub async fn models(State(ctx): State<Ctx>) -> Response {
     Json(models_body(&ctx, None)).into_response()
 }
 
+/// `GET /api/models/exposed` — 获取全局对外精选模型白名单。
+pub async fn exposed_models(State(ctx): State<Ctx>) -> Response {
+    let snap = ctx.registry.snapshot();
+    let list = snap.cfg.exposed_models.clone().unwrap_or_default();
+    Json(json!({"exposed_models": list})).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct ExposedModelsBody {
+    pub models: Vec<String>,
+}
+
+/// `POST /api/models/exposed` — 设置全局对外精选模型白名单（空列表表示不过滤）。
+pub async fn set_exposed_models(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(b): Json<ExposedModelsBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let mut cleaned: Vec<String> = Vec::new();
+    for m in b.models {
+        let t = m.trim().to_string();
+        if !t.is_empty() && !cleaned.iter().any(|x| x.eq_ignore_ascii_case(&t)) {
+            cleaned.push(t);
+        }
+    }
+    let saved = cleaned.clone();
+    match ctx.registry.mutate(move |c| {
+        c.exposed_models = if cleaned.is_empty() { None } else { Some(cleaned) };
+    }) {
+        Ok(()) => Json(json!({"ok": true, "exposed_models": saved})).into_response(),
+        Err(e) => write_failed(e),
+    }
+}
+
 /// 组内模型清单（`/<gid>/models`），字段与 OpenAI `/v1/models` 兼容。
 pub async fn models_for_group(ctx: &Ctx, gid: &str) -> Response {
     let snap = ctx.registry.snapshot();
@@ -452,6 +496,12 @@ fn models_body(ctx: &Ctx, only_gid: Option<&str>) -> Value {
             e.1 += alive;
         }
     }
+    let exposed_set: std::collections::HashSet<String> = snap
+        .cfg
+        .exposed_models
+        .as_ref()
+        .map(|v| v.iter().map(|m| model_key(m)).filter(|k| !k.is_empty()).collect())
+        .unwrap_or_default();
     let mut out: Vec<Value> = map
         .into_iter()
         .map(|(k, (mut names, alive))| {
@@ -464,12 +514,14 @@ fn models_body(ctx: &Ctx, only_gid: Option<&str>) -> Value {
             names.sort_by_key(|n| (n.len(), n.clone()));
             names.dedup();
             let spellings: Vec<&String> = names.iter().filter(|n| **n != best).take(8).collect();
+            let exposed = exposed_set.contains(&k);
             json!({
                 "key": k,
                 "model": best,
                 "spellings": spellings,
                 "spellings_count": names.len(),
                 "accounts_alive": alive,
+                "exposed": exposed,
             })
         })
         .collect();
@@ -644,6 +696,7 @@ pub async fn group_detail(State(ctx): State<Ctx>, Path(gid): Path<String>) -> Re
         .and_then(Value::as_str)
         .unwrap_or(if g.cfg.use_proxy.unwrap_or(true) { "proxy" } else { "direct" });
     let daily_tokens = gw_core::config::as_u64(g.cfg.daily_tokens.as_deref()).unwrap_or(0);
+    let daily_used = ctx.hist.day_used(&g.id);
     let balance_mode = g
         .cfg
         .extra
@@ -663,6 +716,7 @@ pub async fn group_detail(State(ctx): State<Ctx>, Path(gid): Path<String>) -> Re
         "use_proxy": g.cfg.use_proxy.unwrap_or(true),
         "ip_mode": ip_mode,
         "daily_tokens": daily_tokens,
+        "daily_used": daily_used,
         "balance_mode": balance_mode,
         "default": g.cfg.default_model(),
         "note": g.cfg.note,
@@ -707,6 +761,25 @@ pub async fn health_for_group(ctx: &Ctx, gid: &str) -> Response {
     .into_response()
 }
 
+/// 组内日配额（`/<gid>/daily`）。
+pub async fn daily_for_group(ctx: &Ctx, gid: &str) -> Response {
+    let snap = ctx.registry.snapshot();
+    let Some(g) = snap.group(gid) else {
+        return api_error(StatusCode::NOT_FOUND, "not_found", format!("组 {gid} 不存在"));
+    };
+    let limit = gw_core::config::as_u64(g.cfg.daily_tokens.as_deref()).unwrap_or(0);
+    let used = ctx.hist.day_used(&g.id);
+    let remaining = if limit == 0 { None } else { Some(limit.saturating_sub(used)) };
+    Json(json!({
+        "gid": g.id,
+        "daily_tokens": limit,
+        "daily_used": used,
+        "remaining": remaining,
+        "ok": limit == 0 || used < limit,
+    }))
+    .into_response()
+}
+
 /// 签到状态（组内入口复用）。
 pub async fn checkin_status_for(ctx: &Ctx) -> Response {
     checkin_status_body(ctx).into_response()
@@ -725,22 +798,37 @@ fn checkin_status_body(ctx: &Ctx) -> Json<Value> {
     let today = gw_runtime::checkin::today_str();
     let now_s = now_millis() / 1000;
     let sum = ctx.checkin_state.summary();
+    let mut normal_balance = 0.0_f64;
+    let mut big_balance = 0.0_f64;
+    let mut big_count = 0usize;
     let mut recent: Vec<Value> = Vec::new();
     for (name, v) in &state.sites {
+        let bal = v.balance.unwrap_or(0.0);
+        if bal > 500_000.0 {
+            big_balance += bal;
+            big_count += 1;
+        } else if bal > 0.0 {
+            normal_balance += bal;
+        }
         // `last_run` 是本地时间字符串；只有近期跑过的才进"最近记录"
         let ts = parse_local_secs(v.last_run.as_str()).unwrap_or(0);
         if ts > 0 && now_s.saturating_sub(ts) < 7 * 86_400 {
             // 面板要按「今天」标记，得把 day 一起给出去，否则跨零点后
             // 昨天成功的记录会被当成本轮结果。
             let day = v.day.as_str();
+            let est_tokens = (bal * 500_000.0).round();
             recent.push(json!({
                 "name": name,
                 "ok": v.ok,
                 "message": v.msg,
                 "ts": ts,
+                "last_run": v.last_run.as_str(),
                 "day": day,
                 "today": !day.is_empty() && day == today,
                 "today_in": v.today_in,
+                "balance": v.balance,
+                "est_tokens": est_tokens,
+                "need_manual": gw_runtime::checkin::is_captcha(&v.msg),
             }));
         }
     }
@@ -753,6 +841,11 @@ fn checkin_status_body(ctx: &Ctx) -> Json<Value> {
         "failing": sum.failing,
         "today_in": sum.today_in,
         "ran_today": sum.ran_today,
+        "normal_balance": (normal_balance * 100.0).round() / 100.0,
+        "big_balance": (big_balance * 100.0).round() / 100.0,
+        "normal_tokens": (normal_balance * 500_000.0).round(),
+        "big_tokens": (big_balance * 500_000.0).round(),
+        "big_count": big_count,
         "running": ctx.checkin.running.load(std::sync::atomic::Ordering::Relaxed),
         "degraded": ctx.checkin_state.degraded.load(std::sync::atomic::Ordering::Relaxed),
         "recent": recent,
@@ -934,11 +1027,14 @@ pub async fn checkin_sites(
         let skip = gw_runtime::checkin::should_skip_site(&state, &s.name, now_s, &today);
         let ok = st.map(|v| v.ok);
         let done_today = st.is_some_and(|v| v.done_on(&today));
+        let bal = st.and_then(|v| v.balance).unwrap_or(0.0);
+        let is_big = bal > 500_000.0;
         let keep = match filter.as_str() {
             "skip" => skip,
             "todo" => !skip && !done_today,
             "fail" => ok == Some(false) && !skip,
             "gateway" => s.gateway_skip,
+            "big" => is_big,
             _ => true,
         };
         if !keep {
@@ -950,6 +1046,7 @@ pub async fn checkin_sites(
         {
             continue;
         }
+        let msg = st.map(|v| v.msg.as_str()).unwrap_or("");
         matched.push(json!({
             "name": s.name,
             "base_url": s.base_url,
@@ -960,8 +1057,12 @@ pub async fn checkin_sites(
             "skip": skip,
             "done_today": done_today,
             "ok": ok,
-            "msg": st.map(|v| v.msg.as_str()).unwrap_or(""),
+            "msg": msg,
             "today_in": st.map(|v| v.today_in).unwrap_or(0.0),
+            "balance": st.and_then(|v| v.balance),
+            "est_tokens": (bal * 500_000.0).round(),
+            "last_run": st.map(|v| v.last_run.as_str()).unwrap_or(""),
+            "need_manual": gw_runtime::checkin::is_captcha(msg),
             "cool_left_s": st.map(|v| v.cool_left(now_s)).unwrap_or(0),
         }));
         // 只看第一页时没必要把 2.9 万站全扫一遍：多留一条用来判断"还有更多"
@@ -2363,4 +2464,151 @@ pub async fn run_failover(
         }
     });
     Json(json!({"ok": true, "started": true, "msg": "浏览器自动过码接管已在后台启动"})).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct VerifyKeyBody {
+    pub key: String,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+/// `POST /api/groups/{gid}/verify-key` — 上游真实验证 API Key 有效性。
+///
+/// 先尝试 `GET models_url`，若返回 401/403 则视为失效；若 404/其它状态或明确指定了模型，
+/// 再补打一发 `max_tokens=1` 的 `/chat/completions` 验证。
+pub async fn verify_group_key(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Path(gid): Path<String>,
+    Json(b): Json<VerifyKeyBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let key = b.key.trim().to_string();
+    if key.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "empty_key", "Key 不能为空");
+    }
+    let snap = ctx.registry.snapshot();
+    let Some(g) = snap.group(&gid) else {
+        return api_error(StatusCode::NOT_FOUND, "not_found", format!("组 {gid} 不存在"));
+    };
+    let models_url = g.models_url.clone();
+    let chat_url = g.chat_url.clone();
+    let probe_model = b
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| g.cfg.default_model())
+        .or_else(|| g.models.model_names.first().cloned())
+        .unwrap_or_else(|| "gpt-4o-mini".into());
+
+    let client = ctx.http.client(None);
+    let t0 = now_millis();
+
+    if !models_url.is_empty() {
+        match client
+            .get(&models_url)
+            .bearer_auth(&key)
+            .timeout(std::time::Duration::from_secs(12))
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                let ms = now_millis().saturating_sub(t0);
+                if resp.status().is_success() {
+                    let count = resp
+                        .json::<Value>()
+                        .await
+                        .ok()
+                        .and_then(|v| v.get("data").and_then(Value::as_array).map(|a| a.len()))
+                        .unwrap_or(0);
+                    return Json(json!({
+                        "ok": true,
+                        "status": code,
+                        "ms": ms,
+                        "via": "models",
+                        "models_count": count,
+                        "msg": if count > 0 { format!("验证通过（可用模型 {count} 个）") } else { "验证通过".into() },
+                    }))
+                    .into_response();
+                }
+                if code == 401 || code == 403 {
+                    return Json(json!({
+                        "ok": false,
+                        "status": code,
+                        "ms": ms,
+                        "via": "models",
+                        "msg": format!("Key 无效或已失效（HTTP {code}）"),
+                    }))
+                    .into_response();
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    if chat_url.is_empty() {
+        let ms = now_millis().saturating_sub(t0);
+        return Json(json!({
+            "ok": false,
+            "status": 0,
+            "ms": ms,
+            "via": "none",
+            "msg": "未配置上游 chat_url / models_url，无法在线验证",
+        }))
+        .into_response();
+    }
+
+    let payload = json!({
+        "model": probe_model,
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 1,
+        "stream": false,
+    });
+    match client
+        .post(&chat_url)
+        .bearer_auth(&key)
+        .json(&payload)
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            let ms = now_millis().saturating_sub(t0);
+            let ok = resp.status().is_success();
+            let err_txt = if ok {
+                format!("Chat 实测通过（HTTP {code}）")
+            } else {
+                let raw = resp.text().await.unwrap_or_default();
+                let short: String = raw.chars().take(120).collect();
+                format!("HTTP {code}：{short}")
+            };
+            Json(json!({
+                "ok": ok,
+                "status": code,
+                "ms": ms,
+                "via": "chat",
+                "model": probe_model,
+                "msg": err_txt,
+            }))
+            .into_response()
+        }
+        Err(e) => {
+            let ms = now_millis().saturating_sub(t0);
+            Json(json!({
+                "ok": false,
+                "status": 0,
+                "ms": ms,
+                "via": "chat",
+                "msg": format!("网络请求失败：{e}"),
+            }))
+            .into_response()
+        }
+    }
 }

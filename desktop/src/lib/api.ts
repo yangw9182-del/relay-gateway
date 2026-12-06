@@ -95,6 +95,10 @@ export async function openConfigDir(): Promise<void> {
   if (isTauri()) await invoke('open_config_dir');
 }
 
+export async function setMiniMode(mini: boolean): Promise<void> {
+  if (isTauri()) await invoke('set_mini_mode', { mini });
+}
+
 export async function syncTrayTooltip(summary: string): Promise<void> {
   if (isTauri()) {
     try {

@@ -373,6 +373,10 @@ pub async fn chat_completions(
         }
         let out = gw_runtime::upstream::call(&ctx.http, &ureq).await;
 
+        let is_primary = snap
+            .group(&picked.gid)
+            .and_then(|g| g.cfg.tier.as_deref())
+            == Some("fast");
         match out {
             gw_runtime::upstream::UpstreamOutcome::Fail {
                 kind,
@@ -388,6 +392,7 @@ pub async fn chat_completions(
                 );
                 picker::report_fail(&ctx.state, &mut ctxp, &picked, kind);
                 ctx.hist.record(&picked.gid, &ctxp.model, false);
+                ctx.hist.record_route(&ctxp.model, is_primary, false, ms);
                 picker::release(&ctx.state, &picked.gid, &picked.acct_name);
                 // 网络类失败高度可疑是代理本身死了（免费代理十几分钟就废），
                 // 立刻拉黑这条出口，否则同一个账号会抱着死代理反复超时。
@@ -417,6 +422,7 @@ pub async fn chat_completions(
             } => {
                 picker::report_ok(&ctx.state, &ctxp, &picked, ms);
                 ctx.hist.record(&picked.gid, &ctxp.model, true);
+                ctx.hist.record_route(&ctxp.model, is_primary, true, ms);
                 if let Ok(parsed) = serde_json::from_slice::<Value>(&body) {
                     let tk = parsed
                         .pointer("/usage/total_tokens")
@@ -462,6 +468,7 @@ pub async fn chat_completions(
             } => {
                 picker::report_ok(&ctx.state, &ctxp, &picked, ms);
                 ctx.hist.record(&picked.gid, &ctxp.model, true);
+                ctx.hist.record_route(&ctxp.model, is_primary, true, ms);
                 ctx.hist.record_tokens(&picked.gid, &ctxp.model, 0);
                 ctx.state.req_ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 ctx.state.bump_series(true);
@@ -548,12 +555,250 @@ pub async fn global_chat(State(ctx): State<Ctx>, headers: HeaderMap, body: Bytes
     chat_completions(&ctx, None, &headers, body).await
 }
 
-/// `POST /v1/responses`：把 Responses API 请求改写成 chat/completions。
-///
-/// 只做形状转换（input→messages、instructions→system），上游仍走 chat 接口，
-/// 这样"不支持 /v1/responses 的中转站"也能被这个客户端用上。
+fn content_parts_to_chat(c: &Value) -> Value {
+    match c {
+        Value::Null => Value::String(String::new()),
+        Value::String(s) => Value::String(s.clone()),
+        Value::Array(arr) => {
+            let mut has_image = false;
+            let mut chat_parts = Vec::new();
+            let mut text_buf = String::new();
+            for p in arr {
+                let Some(obj) = p.as_object() else { continue };
+                let pt = obj.get("type").and_then(Value::as_str).unwrap_or("");
+                if pt == "input_image" || pt == "image_url" {
+                    has_image = true;
+                    let url_val = obj
+                        .get("image_url")
+                        .cloned()
+                        .or_else(|| obj.get("url").cloned())
+                        .unwrap_or(Value::Null);
+                    let img_obj = if url_val.is_string() {
+                        json!({"url": url_val})
+                    } else {
+                        url_val
+                    };
+                    chat_parts.push(json!({"type": "image_url", "image_url": img_obj}));
+                } else if let Some(txt) = obj.get("text").and_then(Value::as_str) {
+                    text_buf.push_str(txt);
+                    chat_parts.push(json!({"type": "text", "text": txt}));
+                }
+            }
+            if has_image {
+                Value::Array(chat_parts)
+            } else if !text_buf.is_empty() {
+                Value::String(text_buf)
+            } else if !arr.is_empty() {
+                Value::String("[non-text content]".into())
+            } else {
+                Value::String(String::new())
+            }
+        }
+        other => Value::String(other.to_string()),
+    }
+}
+
+/// 把 OpenAI Responses API 请求体转换为 Chat Completions 请求体（对齐 Python `responses_compat.py`）。
+pub fn responses_to_chat(v: &Value) -> Result<(Value, bool), String> {
+    let Some(src) = v.as_object() else {
+        return Err("请求体必须是 JSON 对象".into());
+    };
+    let mut out = Map::new();
+    if let Some(m) = src.get("model") {
+        out.insert("model".into(), m.clone());
+    }
+
+    let mut messages: Vec<Value> = Vec::new();
+    if let Some(instr) = src.get("instructions") {
+        if let Some(s) = instr.as_str() {
+            if !s.trim().is_empty() {
+                messages.push(json!({"role": "system", "content": s}));
+            }
+        } else if !instr.is_null() {
+            messages.push(json!({"role": "system", "content": instr.to_string()}));
+        }
+    }
+
+    match src.get("input") {
+        Some(Value::String(s)) => messages.push(json!({"role": "user", "content": s})),
+        Some(Value::Array(items)) => {
+            for it in items {
+                if let Some(s) = it.as_str() {
+                    messages.push(json!({"role": "user", "content": s}));
+                    continue;
+                }
+                let Some(obj) = it.as_object() else { continue };
+                let kind = obj.get("type").and_then(Value::as_str);
+                match kind {
+                    Some("function_call") => {
+                        let name = obj.get("name").and_then(Value::as_str).unwrap_or("");
+                        let cid = obj
+                            .get("call_id")
+                            .or_else(|| obj.get("id"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("call_1");
+                        let args = match obj.get("arguments") {
+                            Some(Value::String(s)) => s.clone(),
+                            Some(other) => other.to_string(),
+                            None => "{}".into(),
+                        };
+                        messages.push(json!({
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{
+                                "id": cid,
+                                "type": "function",
+                                "function": { "name": name, "arguments": args }
+                            }]
+                        }));
+                    }
+                    Some("function_call_output") => {
+                        let cid = obj.get("call_id").and_then(Value::as_str).unwrap_or("");
+                        let content = match obj.get("output") {
+                            Some(Value::String(s)) => s.clone(),
+                            Some(other) => other.to_string(),
+                            None => String::new(),
+                        };
+                        messages.push(json!({
+                            "role": "tool",
+                            "tool_call_id": cid,
+                            "content": content,
+                        }));
+                    }
+                    _ => {
+                        if kind == Some("message")
+                            || (kind.is_none()
+                                && (obj.contains_key("role") || obj.contains_key("content")))
+                        {
+                            let mut role = obj.get("role").and_then(Value::as_str).unwrap_or("user");
+                            if role == "developer" {
+                                role = "system";
+                            }
+                            let content = obj
+                                .get("content")
+                                .map(content_parts_to_chat)
+                                .unwrap_or_else(|| Value::String(String::new()));
+                            if role == "assistant" && content == json!("") {
+                                continue;
+                            }
+                            messages.push(json!({"role": role, "content": content}));
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    out.insert("messages".into(), Value::Array(messages));
+    if let Some(Value::Array(tools)) = src.get("tools") {
+        let mut ct = Vec::new();
+        for tl in tools {
+            if tl.get("type").and_then(Value::as_str) == Some("function") {
+                let mut fn_obj = Map::new();
+                if let Some(n) = tl.get("name") {
+                    fn_obj.insert("name".into(), n.clone());
+                }
+                fn_obj.insert(
+                    "parameters".into(),
+                    tl.get("parameters")
+                        .cloned()
+                        .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+                );
+                if let Some(d) = tl.get("description") {
+                    fn_obj.insert("description".into(), d.clone());
+                }
+                if let Some(s) = tl.get("strict") {
+                    fn_obj.insert("strict".into(), s.clone());
+                }
+                ct.push(json!({"type": "function", "function": Value::Object(fn_obj)}));
+            }
+        }
+        if !ct.is_empty() {
+            out.insert("tools".into(), Value::Array(ct));
+        }
+    }
+    for k in [
+        "tool_choice",
+        "prompt_cache_key",
+        "temperature",
+        "top_p",
+        "presence_penalty",
+        "frequency_penalty",
+        "seed",
+        "user",
+        "stop",
+    ] {
+        if let Some(val) = src.get(k) {
+            out.insert(k.into(), val.clone());
+        }
+    }
+    if let Some(mot) = src.get("max_output_tokens").or_else(|| src.get("max_tokens")) {
+        out.insert("max_tokens".into(), mot.clone());
+    }
+    let is_stream = src.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    out.insert("stream".into(), Value::Bool(is_stream));
+    Ok((Value::Object(out), is_stream))
+}
+
+/// 把 Chat Completions JSON 响应转换为 Responses API 结构（含文本与 `tool_calls`）。
+pub fn chat_to_responses_json(val: &Value) -> Option<Value> {
+    let choice = val
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|c| c.first())?;
+    let msg = choice.get("message")?;
+    let mut output: Vec<Value> = Vec::new();
+    let text = msg.get("content").and_then(Value::as_str).unwrap_or("");
+    if !text.is_empty() || msg.get("tool_calls").is_none() {
+        output.push(json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": text}]
+        }));
+    }
+    if let Some(Value::Array(tcs)) = msg.get("tool_calls") {
+        for tc in tcs {
+            let cid = tc.get("id").and_then(Value::as_str).unwrap_or("call_1");
+            let fn_obj = tc.get("function");
+            let name = fn_obj.and_then(|f| f.get("name")).and_then(Value::as_str).unwrap_or("");
+            let args = fn_obj
+                .and_then(|f| f.get("arguments"))
+                .and_then(Value::as_str)
+                .unwrap_or("{}");
+            output.push(json!({
+                "type": "function_call",
+                "id": cid,
+                "call_id": cid,
+                "name": name,
+                "arguments": args,
+                "status": "completed",
+            }));
+        }
+    }
+    Some(json!({
+        "id": val.get("id").cloned().unwrap_or(json!("resp")),
+        "object": "response",
+        "created_at": val.get("created").cloned().unwrap_or(json!(0)),
+        "model": val.get("model").cloned().unwrap_or(json!("")),
+        "status": "completed",
+        "output": output,
+        "usage": val.get("usage").cloned().unwrap_or(json!({})),
+    }))
+}
+
+/// `POST /v1/responses` 与 `/<gid>/v1/responses`：把 Responses API 请求改写成 chat/completions。
 pub async fn responses(State(ctx): State<Ctx>, headers: HeaderMap, body: Bytes) -> Response {
-    let mut v: Value = match serde_json::from_slice(&body) {
+    responses_for_group(&ctx, None, &headers, body).await
+}
+
+pub async fn responses_for_group(
+    ctx: &Ctx,
+    gid: Option<&str>,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Response {
+    let v: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
             return api_error(
@@ -563,40 +808,11 @@ pub async fn responses(State(ctx): State<Ctx>, headers: HeaderMap, body: Bytes) 
             )
         }
     };
-    let Some(obj) = v.as_object_mut() else {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "请求体必须是 JSON 对象",
-        );
+    let (chat_val, is_stream) = match responses_to_chat(&v) {
+        Ok(x) => x,
+        Err(msg) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
     };
-    let mut messages: Vec<Value> = Vec::new();
-    if let Some(instr) = obj.get("instructions").and_then(Value::as_str) {
-        if !instr.trim().is_empty() {
-            messages.push(json!({"role": "system", "content": instr}));
-        }
-    }
-    match obj.get("input") {
-        Some(Value::String(s)) => messages.push(json!({"role": "user", "content": s})),
-        Some(Value::Array(items)) => {
-            for it in items {
-                if let Some(s) = it.as_str() {
-                    messages.push(json!({"role": "user", "content": s}));
-                    continue;
-                }
-                let role = it.get("role").and_then(Value::as_str).unwrap_or("user");
-                let content = it.get("content").cloned().unwrap_or(Value::String(String::new()));
-                messages.push(json!({"role": role, "content": content}));
-            }
-        }
-        _ => {}
-    }
-    obj.insert("messages".into(), Value::Array(messages));
-    obj.remove("input");
-    obj.remove("instructions");
-
-    let is_stream = obj.get("stream").and_then(Value::as_bool).unwrap_or(false);
-    let body = match serde_json::to_vec(&v) {
+    let body = match serde_json::to_vec(&chat_val) {
         Ok(b) => Bytes::from(b),
         Err(e) => {
             return api_error(
@@ -606,9 +822,7 @@ pub async fn responses(State(ctx): State<Ctx>, headers: HeaderMap, body: Bytes) 
             )
         }
     };
-    let resp = chat_completions(&ctx, None, &headers, body).await;
-
-    // 客户端要的是 responses 形态；流式就原样透传（SSE 事件本身兼容）
+    let resp = chat_completions(ctx, gid, headers, body).await;
     if is_stream {
         return resp;
     }
@@ -619,30 +833,7 @@ pub async fn responses(State(ctx): State<Ctx>, headers: HeaderMap, body: Bytes) 
     };
     let val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     if parts.status.is_success() {
-        if let Some(choice) = val
-            .get("choices")
-            .and_then(|c| c.as_array())
-            .and_then(|c| c.first())
-        {
-            let text = choice
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let out = json!({
-                "id": val.get("id").cloned().unwrap_or(json!("resp")),
-                "object": "response",
-                "created_at": val.get("created").cloned().unwrap_or(json!(0)),
-                "model": val.get("model").cloned().unwrap_or(json!("")),
-                "status": "completed",
-                "output": [{
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": text}]
-                }],
-                "usage": val.get("usage").cloned().unwrap_or(json!({})),
-            });
+        if let Some(out) = chat_to_responses_json(&val) {
             return (parts.status, axum::Json(out)).into_response();
         }
     }
@@ -700,3 +891,86 @@ pub async fn models(State(ctx): State<Ctx>) -> Response {
 
 /// 把 `Arc<App>` 转成 axum 需要的 State 类型别名（避免每处都写 Arc<App>）。
 pub type SharedApp = Arc<App>;
+
+#[cfg(test)]
+mod tests {
+    use super::{chat_to_responses_json, responses_to_chat};
+    use serde_json::json;
+
+    #[test]
+    fn responses_to_chat_handles_tools_and_function_calls() {
+        let req = json!({
+            "model": "gpt-5",
+            "instructions": "Be brief",
+            "max_output_tokens": 512,
+            "prompt_cache_key": "pc-1",
+            "tool_choice": "auto",
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "get_weather",
+                    "description": "weather lookup",
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+                }
+            ],
+            "input": [
+                {"type": "message", "role": "developer", "content": "Dev rule"},
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "Look:"},
+                    {"type": "input_image", "image_url": "https://example.com/a.png"}
+                ]},
+                {"type": "function_call", "call_id": "call_9", "name": "get_weather", "arguments": "{\"city\":\"SH\"}"},
+                {"type": "function_call_output", "call_id": "call_9", "output": {"temp": 22}}
+            ]
+        });
+
+        let (chat, is_stream) = responses_to_chat(&req).expect("valid responses payload");
+        assert!(!is_stream);
+        assert_eq!(chat["max_tokens"], 512);
+        assert_eq!(chat["prompt_cache_key"], "pc-1");
+        assert_eq!(chat["tool_choice"], "auto");
+        assert_eq!(chat["tools"][0]["function"]["name"], "get_weather");
+
+        let msgs = chat["messages"].as_array().expect("messages array");
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[0]["content"], "Be brief");
+        assert_eq!(msgs[1]["role"], "system");
+        assert_eq!(msgs[1]["content"], "Dev rule");
+        assert_eq!(msgs[2]["role"], "user");
+        assert_eq!(msgs[2]["content"][0]["type"], "text");
+        assert_eq!(msgs[2]["content"][1]["type"], "image_url");
+        assert_eq!(msgs[3]["role"], "assistant");
+        assert_eq!(msgs[3]["tool_calls"][0]["id"], "call_9");
+        assert_eq!(msgs[4]["role"], "tool");
+        assert_eq!(msgs[4]["tool_call_id"], "call_9");
+    }
+
+    #[test]
+    fn chat_to_responses_json_preserves_text_and_tool_calls() {
+        let chat_resp = json!({
+            "id": "chatcmpl_1",
+            "created": 123,
+            "model": "gpt-5",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "Checking...",
+                    "tool_calls": [{
+                        "id": "call_abc",
+                        "type": "function",
+                        "function": {"name": "search", "arguments": "{\"q\":\"hi\"}"}
+                    }]
+                }
+            }],
+            "usage": {"total_tokens": 42}
+        });
+        let out = chat_to_responses_json(&chat_resp).expect("converted");
+        assert_eq!(out["object"], "response");
+        assert_eq!(out["output"][0]["type"], "message");
+        assert_eq!(out["output"][0]["content"][0]["text"], "Checking...");
+        assert_eq!(out["output"][1]["type"], "function_call");
+        assert_eq!(out["output"][1]["call_id"], "call_abc");
+        assert_eq!(out["output"][1]["name"], "search");
+    }
+}
