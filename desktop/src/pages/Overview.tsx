@@ -1,12 +1,12 @@
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
-  AlertTriangle,
   Bolt,
   CalendarCheck,
-  CheckCircle2,
+  Check,
   ChevronRight,
   Coins,
+  Copy,
   Cpu,
   Globe,
   Network,
@@ -19,111 +19,56 @@ import {
 import {
   Area,
   AreaChart,
+  Bar,
+  BarChart,
   CartesianGrid,
+  Cell,
   ResponsiveContainer,
   Tooltip,
   XAxis,
   YAxis,
 } from 'recharts';
+import { api } from '../lib/api';
 import { fmtClock, fmtCompact, fmtHm, fmtInt, fmtMs, pct } from '../lib/format';
-import type { CallItem, SeriesBucket, StatsResponse, ViewKey } from '../types';
-import { AppleCheckbox, EmptyState, KvRow, Pill, SegmentedControl } from '../components/Controls';
-
-function MetricTile({
-  label,
-  value,
-  sub,
-  tone,
-  icon: Icon,
-}: {
-  label: string;
-  value: string;
-  sub: string;
-  tone?: 'ok' | 'info' | 'warn' | 'bad' | 'purple';
-  icon: typeof Activity;
-}) {
-  const icoCls =
-    tone === 'ok'
-      ? 'bg-[#34C759]/[0.14] text-[#1F9D3A] dark:bg-[#30D158]/[0.18] dark:text-[#30D158]'
-      : tone === 'info'
-        ? 'bg-[#007AFF]/[0.12] text-[#007AFF] dark:bg-[#0A84FF]/20 dark:text-[#0A84FF]'
-        : tone === 'warn'
-          ? 'bg-[#FF9500]/[0.14] text-[#C77700] dark:bg-[#FF9F0A]/[0.18] dark:text-[#FF9F0A]'
-          : tone === 'bad'
-            ? 'bg-[#FF3B30]/[0.12] text-[#D92D20] dark:bg-[#FF453A]/[0.18] dark:text-[#FF453A]'
-            : tone === 'purple'
-              ? 'bg-[#AF52DE]/[0.12] text-[#6E40C9] dark:bg-[#BF5AF2]/[0.18] dark:text-[#BF5AF2]'
-              : 'bg-black/[0.06] text-[#515154] dark:bg-white/[0.09] dark:text-[#AEAEB2]';
-
-  const valCls =
-    tone === 'ok'
-      ? 'text-[#1F9D3A] dark:text-[#30D158]'
-      : tone === 'warn'
-        ? 'text-[#C77700] dark:text-[#FF9F0A]'
-        : tone === 'bad'
-          ? 'text-[#D92D20] dark:text-[#FF453A]'
-          : tone === 'purple'
-            ? 'text-[#6E40C9] dark:text-[#BF5AF2]'
-            : 'text-[#1D1D1F] dark:text-[#F5F5F7]';
-
-  return (
-    <div className="apple-card flex flex-col gap-2 px-4 py-3.5 transition-transform duration-150 hover:-translate-y-0.5">
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-[12px] font-medium text-[#86868B]">{label}</span>
-        <span className={`grid h-7 w-7 place-items-center rounded-lg ${icoCls}`}>
-          <Icon size={14.5} strokeWidth={1.9} />
-        </span>
-      </div>
-      <div className={`text-[24px] font-bold leading-tight tracking-tight tabular-nums ${valCls}`}>
-        {value}
-      </div>
-      <div className="truncate text-[11.5px] text-[#86868B]">{sub}</div>
-    </div>
-  );
-}
+import type { CallItem, GroupRow, SeriesBucket, StatsResponse, ViewKey } from '../types';
+import { AppleCheckbox, EmptyState, KvRow, Pill, SegmentedControl, StatCard } from '../components/Controls';
 
 export function CallsTable({ rows }: { rows: CallItem[] }) {
   if (!rows.length) {
-    return <EmptyState title="还没有调用记录" desc="客户端首次请求后会实时显示在这里" />;
+    return <EmptyState title="还没有调用记录" desc="向本地网关发起任意对话请求后会实时展示在这里" />;
   }
   return (
     <table className="w-full border-collapse text-[12.5px]">
       <thead>
-        <tr className="border-b border-black/[0.07] text-left text-[11px] font-semibold text-[#86868B] dark:border-white/[0.08]">
-          <th className="sticky top-0 bg-white px-3.5 py-2.5 dark:bg-[#1C1C1E]">时间</th>
-          <th className="sticky top-0 bg-white px-3.5 py-2.5 dark:bg-[#1C1C1E]">模型</th>
-          <th className="sticky top-0 bg-white px-3.5 py-2.5 dark:bg-[#1C1C1E]">站点</th>
-          <th className="sticky top-0 bg-white px-3.5 py-2.5 dark:bg-[#1C1C1E]">账号</th>
-          <th className="sticky top-0 bg-white px-3.5 py-2.5 text-right dark:bg-[#1C1C1E]">耗时</th>
-          <th className="sticky top-0 bg-white px-3.5 py-2.5 dark:bg-[#1C1C1E]">结果</th>
-          <th className="sticky top-0 bg-white px-3.5 py-2.5 dark:bg-[#1C1C1E]">备注</th>
+        <tr className="border-b border-hairline/75 text-left text-[11px] font-semibold text-muted">
+          <th className="sticky top-0 bg-surface px-3.5 py-2.5">时间</th>
+          <th className="sticky top-0 bg-surface px-3.5 py-2.5">模型</th>
+          <th className="sticky top-0 bg-surface px-3.5 py-2.5">站点</th>
+          <th className="sticky top-0 bg-surface px-3.5 py-2.5">账号</th>
+          <th className="sticky top-0 bg-surface px-3.5 py-2.5 text-right">耗时</th>
+          <th className="sticky top-0 bg-surface px-3.5 py-2.5">结果</th>
+          <th className="sticky top-0 bg-surface px-3.5 py-2.5">备注</th>
         </tr>
       </thead>
       <tbody>
         {rows.map((c, idx) => (
           <tr
             key={`${c.ts}-${idx}`}
-            className="border-b border-black/[0.05] transition hover:bg-black/[0.03] last:border-b-0 dark:border-white/[0.05] dark:hover:bg-white/[0.04]"
+            className="border-b border-hairline/45 transition last:border-b-0 hover:bg-elevated/60"
           >
-            <td className="whitespace-nowrap px-3.5 py-2 font-mono text-[#6E6E73] dark:text-[#AEAEB2]">
-              {fmtClock(c.ts)}
-            </td>
-            <td className="max-w-[160px] truncate px-3.5 py-2 font-mono font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
+            <td className="whitespace-nowrap px-3.5 py-2 font-mono text-muted">{fmtClock(c.ts)}</td>
+            <td className="max-w-[160px] truncate px-3.5 py-2 font-mono font-semibold text-ink">
               {c.model || '—'}
             </td>
-            <td className="max-w-[120px] truncate px-3.5 py-2 text-[#6E6E73] dark:text-[#AEAEB2]">
-              {c.gid || '—'}
-            </td>
-            <td className="max-w-[120px] truncate px-3.5 py-2 text-[#6E6E73] dark:text-[#AEAEB2]">
-              {c.account || '—'}
-            </td>
-            <td className="whitespace-nowrap px-3.5 py-2 text-right font-mono tabular-nums">
+            <td className="max-w-[120px] truncate px-3.5 py-2 text-muted">{c.gid || '—'}</td>
+            <td className="max-w-[120px] truncate px-3.5 py-2 text-muted">{c.account || '—'}</td>
+            <td className="whitespace-nowrap px-3.5 py-2 text-right font-mono tabular-nums text-ink">
               {fmtMs(c.ms)}
             </td>
             <td className="whitespace-nowrap px-3.5 py-2">
               <Pill tone={c.ok ? 'ok' : 'bad'}>{c.ok ? '成功' : '失败'}</Pill>
             </td>
-            <td className="max-w-[180px] truncate px-3.5 py-2 text-[#86868B]">{c.note || ''}</td>
+            <td className="max-w-[180px] truncate px-3.5 py-2 text-muted">{c.note || ''}</td>
           </tr>
         ))}
       </tbody>
@@ -131,22 +76,47 @@ export function CallsTable({ rows }: { rows: CallItem[] }) {
   );
 }
 
+const TIER_META: Record<string, { label: string; color: string }> = {
+  fast: { label: '快速 Fast', color: '#10b981' },
+  normal: { label: '普通 Normal', color: '#0ea5e9' },
+  slow: { label: '慢速 Slow', color: '#f59e0b' },
+  none: { label: '未分级', color: '#71717a' },
+};
+
 export function OverviewPage({
   stats,
+  ready,
+  listen,
   series,
   seriesWin,
   onChangeSeriesWin,
   onNavigate,
+  onInspect,
   onAction,
+  onToast,
 }: {
   stats: StatsResponse | null;
+  ready: boolean;
+  listen: string;
   series: SeriesBucket[];
   seriesWin: '15' | '30' | '60';
   onChangeSeriesWin: (w: '15' | '30' | '60') => void;
   onNavigate: (v: ViewKey) => void;
-  onAction: (act: 'reload' | 'fetch' | 'verify' | 'test' | 'rebind' | 'recheck') => void;
+  onInspect: (gid: string) => void;
+  onAction: (act: 'reload' | 'fetch' | 'verify' | 'test' | 'rebind' | 'recheck' | 'checkin') => void;
+  onToast: (msg: string, kind?: 'ok' | 'warn' | 'bad') => void;
 }) {
+  const [groups, setGroups] = useState<GroupRow[]>([]);
+  const [chartMode, setChartMode] = useState<'auto' | 'tiers' | 'traffic'>('auto');
   const [onlyFail, setOnlyFail] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!ready) return;
+    void api<{ data: GroupRow[] }>('/api/groups?limit=300')
+      .then((d) => setGroups(d.data || []))
+      .catch(() => {});
+  }, [ready, stats?.totals?.groups_alive]);
 
   const t = stats?.totals;
   const p = stats?.pool;
@@ -157,261 +127,453 @@ export function OverviewPage({
   const totalReq = okN + failN;
   const rate = pct(okN, totalReq);
 
-  const chartData = series.map((b) => ({
+  const activeChartTab =
+    chartMode === 'auto' ? (series.length > 0 && totalReq > 0 ? 'traffic' : 'tiers') : chartMode;
+
+  const tierChartData = useMemo(() => {
+    const acc = new Map<string, { tier: string; name: string; sites: number; aliveAccounts: number; color: string }>();
+    for (const k of ['fast', 'normal', 'slow', 'none']) {
+      acc.set(k, {
+        tier: k,
+        name: TIER_META[k].label,
+        sites: 0,
+        aliveAccounts: 0,
+        color: TIER_META[k].color,
+      });
+    }
+    for (const g of groups) {
+      const k = g.tier && TIER_META[g.tier] ? g.tier : 'none';
+      const row = acc.get(k)!;
+      row.sites += 1;
+      row.aliveAccounts += g.alive || 0;
+    }
+    return [...acc.values()];
+  }, [groups]);
+
+  const topFastSites = useMemo(
+    () =>
+      [...groups]
+        .filter((g) => g.enabled && g.alive > 0)
+        .sort((a, b) => {
+          const score = (x: GroupRow) => (x.tier === 'fast' ? 3 : x.tier === 'normal' ? 2 : 1);
+          const sd = score(b) - score(a);
+          if (sd !== 0) return sd;
+          return (b.alive || 0) - (a.alive || 0);
+        })
+        .slice(0, 6),
+    [groups]
+  );
+
+  const trafficData = series.map((b) => ({
     time: fmtHm(b.ts),
     total: (b.ok || 0) + (b.fail || 0),
     ok: b.ok || 0,
     fail: b.fail || 0,
   }));
 
-  const R = 42;
-  const C = 2 * Math.PI * R;
-  const dashOffset = totalReq > 0 ? C * (1 - rate / 100) : C;
-  const ringStroke =
-    totalReq === 0 ? '#007AFF' : rate >= 95 ? '#34C759' : rate >= 70 ? '#FF9500' : '#FF3B30';
+  const countries = useMemo(() => (p?.countries || []).slice(0, 5), [p?.countries]);
+  const maxCountry = Math.max(1, ...countries.map((c) => c.n || 0));
 
-  const calls = (stats?.calls || []).filter((c) => !onlyFail || !c.ok).slice(0, 24);
+  const R = 36;
+  const C = 2 * Math.PI * R;
+  const healthScore = totalReq > 0 ? rate : pct(t?.groups_alive || 0, Math.max(1, t?.groups || 1));
+  const dashOffset = C * (1 - Math.min(100, healthScore) / 100);
+  const ringStroke =
+    healthScore >= 85 ? '#10b981' : healthScore >= 55 ? '#f59e0b' : '#ef4444';
+
+  const calls = (stats?.calls || []).filter((c) => !onlyFail || !c.ok).slice(0, 20);
   const hotRoutes = [...(stats?.routes || [])]
     .sort((a, b) => (b.attempts || 0) - (a.attempts || 0))
-    .slice(0, 8);
+    .slice(0, 6);
   const maxHot = Math.max(1, ...hotRoutes.map((r) => r.attempts || 0));
 
-  const actions: { title: string; desc: string; icon: typeof Activity; run: () => void }[] = [
-    { title: '重新加载配置', desc: '热重载 gateway_config.json', icon: RefreshCw, run: () => onAction('reload') },
-    { title: '拉取新出口', desc: '从公开源补充代理节点', icon: Globe, run: () => onAction('fetch') },
-    { title: '测速 300 节点', desc: '按延迟排序验证可用性', icon: Bolt, run: () => onAction('verify') },
-    { title: '自动签到面板', desc: '查看入账并触发本轮签到', icon: CalendarCheck, run: () => onNavigate('checkin') },
-    { title: '连通性自检', desc: '真实打一发请求查落点', icon: Terminal, run: () => onAction('test') },
-    { title: '全部换新出口', desc: '解绑全部账号当前出口 IP', icon: Network, run: () => onAction('rebind') },
-    { title: '重置冷却黑名单', desc: '清理失效与限流冷却状态', icon: Shield, run: () => onAction('recheck') },
-    { title: '浏览可用模型', desc: '按活号数检索全池模型', icon: Cpu, run: () => onNavigate('models') },
+  const baseEndpoint = `http://${listen || '127.0.0.1:8788'}/v1`;
+  const curlSnippet = `curl ${baseEndpoint}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"glm-flash","messages":[{"role":"user","content":"hi"}]}'`;
+
+  const copyItem = (id: string, text: string, label: string) => {
+    void navigator.clipboard.writeText(text).then(
+      () => {
+        setCopiedKey(id);
+        onToast(`${label}已复制`);
+        setTimeout(() => setCopiedKey(null), 1600);
+      },
+      () => onToast('复制失败', 'bad')
+    );
+  };
+
+  const quickOps: { title: string; desc: string; icon: typeof Activity; run: () => void }[] = [
+    { title: '一键签到', desc: '查看入账并立即触发签到', icon: CalendarCheck, run: () => onNavigate('checkin') },
+    { title: '测速出口', desc: '对 300 个代理节点测速', icon: Bolt, run: () => onAction('verify') },
+    { title: '热重载配置', desc: '刷新 gateway_config.json', icon: RefreshCw, run: () => onAction('reload') },
+    { title: '在线试调', desc: '发送测试消息检查路由', icon: Terminal, run: () => onAction('test') },
+    { title: '拉取新出口', desc: '从节点源同步新代理 IP', icon: Globe, run: () => onAction('fetch') },
+    { title: '全部换绑', desc: '清空账号当前绑定出口', icon: Network, run: () => onAction('rebind') },
   ];
+
+  const siteRatio = pct(t?.groups_alive || 0, Math.max(1, t?.groups || 1));
 
   return (
     <div className="space-y-4">
-      <div>
-        <h1 className="text-[20px] font-bold tracking-tight text-[#1D1D1F] dark:text-[#F5F5F7]">
-          运行概览
-        </h1>
-        <p className="text-[12px] text-[#86868B]">实时吞吐、健康度与多账号调度摘要</p>
+      {/* Hero Gateway Control Deck */}
+      <div className="apple-card relative overflow-hidden p-4 sm:p-5">
+        <div className="pointer-events-none absolute -right-14 -top-14 h-44 w-44 rounded-full bg-sky-500/10 blur-2xl" />
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="min-w-0 space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="text-[20px] font-bold tracking-tight text-ink">控制总览</h1>
+              <Pill tone={stats ? 'ok' : 'warn'}>
+                <span className={`h-1.5 w-1.5 rounded-full ${stats ? 'bg-emerald-500' : 'bg-amber-500 animate-pulse'}`} />
+                {stats ? '服务运行中' : '等待连接'}
+              </Pill>
+              <Pill tone="info">{stats?.settings?.balance_pool || 'round-robin'}</Pill>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-[12px] text-muted">
+              <span>OpenAI 兼容本地网关</span>
+              <span className="opacity-40">•</span>
+              <button
+                type="button"
+                onClick={() => copyItem('endpoint', baseEndpoint, '接口地址')}
+                className="inline-flex items-center gap-1.5 rounded-md border border-hairline/80 bg-elevated/80 px-2 py-0.5 font-mono text-[11.5px] text-ink transition hover:border-sky-400/60"
+              >
+                {baseEndpoint}
+                {copiedKey === 'endpoint' ? (
+                  <Check size={11.5} className="text-emerald-500" />
+                ) : (
+                  <Copy size={11} className="text-muted" />
+                )}
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onAction('verify')}
+              className="btn-apple-secondary"
+            >
+              <Bolt size={14} className="text-amber-500" />
+              测速出口池
+            </button>
+            <button
+              type="button"
+              onClick={() => onAction('reload')}
+              className="btn-apple-secondary"
+            >
+              <RefreshCw size={14} />
+              热重载
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('checkin')}
+              className="btn-apple-primary"
+            >
+              <CalendarCheck size={14} />
+              打开签到中心
+            </button>
+          </div>
+        </div>
       </div>
 
-      {/* 4x2 Apple Bento KPI Grid */}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        <MetricTile
+      {/* 5-Column Bento KPI Strip (TraeWorkAssistant StatCard Aesthetic) */}
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+        <StatCard
           label="活跃站点"
-          value={fmtCompact(t?.groups_alive)}
-          sub={`共 ${fmtCompact(t?.groups)} 站 · 已启用 ${fmtCompact(t?.groups_enabled)}`}
-          tone="ok"
+          value={
+            <>
+              {fmtCompact(t?.groups_alive)}
+              <span className="ml-1 text-[13px] font-medium text-muted">/ {fmtCompact(t?.groups)}</span>
+            </>
+          }
+          hint={`启用 ${fmtCompact(t?.groups_enabled)} 站 · 存活率 ${siteRatio.toFixed(0)}%`}
+          tone="green"
           icon={Server}
+          onClick={() => onNavigate('groups')}
         />
-        <MetricTile
+        <StatCard
           label="托管账号"
           value={fmtCompact(t?.accounts)}
-          sub="跨全部上游站点"
-          tone="info"
+          hint="跨全部分组池自动轮换"
+          tone="blue"
           icon={Users}
+          onClick={() => onNavigate('groups')}
         />
-        <MetricTile
-          label="可用模型"
+        <StatCard
+          label="去重可用模型"
           value={fmtCompact(t?.models)}
-          sub="全池自动去重"
-          tone="info"
+          hint="支持多站点模糊别名路由"
+          tone="violet"
           icon={Cpu}
+          onClick={() => onNavigate('models')}
         />
-        <MetricTile
-          label="可用出口 IP"
+        <StatCard
+          label="可用代理出口"
           value={fmtCompact(p?.alive)}
-          sub={`库存 ${fmtCompact(p?.total)} · 国内 ${fmtCompact(p?.cn)}`}
-          tone={(p?.alive || 0) > 0 ? 'ok' : 'warn'}
+          hint={`库存 ${fmtCompact(p?.total)} · 国内 ${fmtCompact(p?.cn)} 节点`}
+          tone={(p?.alive || 0) > 0 ? 'green' : 'amber'}
           icon={Globe}
+          onClick={() => onNavigate('pool')}
         />
-        <MetricTile
-          label="今日签到"
-          value={fmtCompact(ck?.ok_today)}
-          sub={ck?.running ? '正在分批执行…' : `覆盖 ${fmtCompact(ck?.sites)} 站`}
-          tone="purple"
+        <StatCard
+          label="今日自动签到"
+          value={
+            <>
+              {fmtCompact(ck?.ok_today)}
+              <span className="ml-1 text-[13px] font-medium text-muted">/ {fmtCompact(ck?.sites)}</span>
+            </>
+          }
+          hint={
+            ck?.running
+              ? '正在后台分批执行签到…'
+              : `今日入账 ${fmtCompact(ck?.today_in)} · 异常 ${fmtInt(ck?.failing || 0)}`
+          }
+          tone={(ck?.failing || 0) > 0 ? 'amber' : 'violet'}
           icon={CalendarCheck}
-        />
-        <MetricTile
-          label="今日入账"
-          value={fmtCompact(ck?.today_in)}
-          sub="按各站倍率折算"
-          tone="purple"
-          icon={Coins}
-        />
-        <MetricTile
-          label="请求成功"
-          value={fmtCompact(okN)}
-          sub={totalReq > 0 ? `成功率 ${rate.toFixed(1)}%` : '尚无调用'}
-          tone={okN > 0 ? 'ok' : undefined}
-          icon={CheckCircle2}
-        />
-        <MetricTile
-          label="请求失败"
-          value={fmtCompact(failN)}
-          sub="含上游错误与超时"
-          tone={failN > 0 ? 'bad' : undefined}
-          icon={AlertTriangle}
+          onClick={() => onNavigate('checkin')}
         />
       </div>
 
-      {/* Charts Row */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1.62fr_1fr]">
+      {/* Middle Bento Visualization Row — Always Richly Populated */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1.45fr_1fr]">
         <div className="apple-card overflow-hidden">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-black/[0.06] px-4 py-3 dark:border-white/[0.07]">
-            <div className="flex items-baseline gap-2">
-              <h3 className="text-[14px] font-semibold">请求吞吐量</h3>
-              <span className="text-[11.5px] text-[#86868B]">近 {seriesWin} 分钟</span>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline/70 px-4 py-3">
+            <div>
+              <h3 className="text-[14px] font-semibold text-ink">
+                {activeChartTab === 'tiers' ? '站点分级与活号分布' : `请求吞吐趋势 · 近 ${seriesWin} 分钟`}
+              </h3>
+              <p className="text-[11.5px] text-muted">
+                {activeChartTab === 'tiers'
+                  ? `已采样 ${fmtInt(groups.length)} 个配置站点 · 按响应等级汇总`
+                  : `累计成功 ${fmtInt(okN)} · 失败 ${fmtInt(failN)}`}
+              </p>
             </div>
-            <SegmentedControl
-              value={seriesWin}
-              onChange={onChangeSeriesWin}
-              options={[
-                { value: '15', label: '15 分' },
-                { value: '30', label: '30 分' },
-                { value: '60', label: '60 分' },
-              ]}
-            />
+            <div className="flex items-center gap-2">
+              {activeChartTab === 'traffic' && (
+                <SegmentedControl
+                  value={seriesWin}
+                  onChange={onChangeSeriesWin}
+                  options={[
+                    { value: '15', label: '15m' },
+                    { value: '30', label: '30m' },
+                    { value: '60', label: '60m' },
+                  ]}
+                />
+              )}
+              <SegmentedControl
+                value={activeChartTab}
+                onChange={(v) => setChartMode(v)}
+                options={[
+                  { value: 'tiers', label: '站点分布' },
+                  { value: 'traffic', label: '流量趋势' },
+                ]}
+              />
+            </div>
           </div>
-          <div className="h-[188px] p-4">
-            {!chartData.length ? (
-              <EmptyState title="暂无流量采样" desc="收到客户端请求后每分钟记录一个时间桶" />
+
+          <div className="h-[220px] p-4">
+            {activeChartTab === 'tiers' ? (
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={tierChartData} margin={{ top: 8, right: 12, left: -12, bottom: 0 }} barCategoryGap="28%">
+                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(128,128,145,0.16)" vertical={false} />
+                  <XAxis dataKey="name" tick={{ fontSize: 11.5, fill: 'rgb(var(--c-muted))' }} axisLine={false} tickLine={false} />
+                  <YAxis tick={{ fontSize: 11, fill: 'rgb(var(--c-muted))' }} axisLine={false} tickLine={false} allowDecimals={false} />
+                  <Tooltip
+                    cursor={{ fill: 'rgba(128,128,145,0.08)' }}
+                    contentStyle={{
+                      borderRadius: 12,
+                      border: '1px solid rgb(var(--c-border))',
+                      backgroundColor: 'rgb(var(--c-surface))',
+                      color: 'rgb(var(--c-ink))',
+                      fontSize: 12,
+                      boxShadow: '0 8px 24px rgba(0,0,0,0.12)',
+                    }}
+                    formatter={(val: any, name: any) => [
+                      fmtInt(Number(val)),
+                      name === 'sites' ? '配置站点数' : '活跃账号数',
+                    ]}
+                  />
+                  <Bar dataKey="sites" name="sites" radius={[6, 6, 0, 0]} maxBarSize={42} isAnimationActive={false}>
+                    {tierChartData.map((entry) => (
+                      <Cell key={entry.tier} fill={entry.color} fillOpacity={0.9} />
+                    ))}
+                  </Bar>
+                  <Bar dataKey="aliveAccounts" name="aliveAccounts" radius={[6, 6, 0, 0]} maxBarSize={42} fill="#6366f1" fillOpacity={0.45} isAnimationActive={false} />
+                </BarChart>
+              </ResponsiveContainer>
+            ) : !trafficData.length ? (
+              <EmptyState
+                title="当前窗口尚无流量记录"
+                desc="发起首次聊天补全请求后，这里会按分钟绘制成功/失败曲线"
+                action={
+                  <button
+                    type="button"
+                    className="btn-apple-secondary text-[11.5px]"
+                    onClick={() => setChartMode('tiers')}
+                  >
+                    查看站点分级图
+                  </button>
+                }
+              />
             ) : (
               <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={chartData} margin={{ top: 6, right: 8, left: -18, bottom: 0 }}>
+                <AreaChart data={trafficData} margin={{ top: 6, right: 8, left: -18, bottom: 0 }}>
                   <defs>
                     <linearGradient id="rgDesktopArea" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor="#007AFF" stopOpacity={0.28} />
-                      <stop offset="100%" stopColor="#007AFF" stopOpacity={0} />
+                      <stop offset="0%" stopColor="#0ea5e9" stopOpacity={0.32} />
+                      <stop offset="100%" stopColor="#0ea5e9" stopOpacity={0} />
                     </linearGradient>
                   </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(128,128,136,0.16)" vertical={false} />
-                  <XAxis dataKey="time" tick={{ fontSize: 10, fill: '#86868B' }} axisLine={false} tickLine={false} />
-                  <YAxis tick={{ fontSize: 10, fill: '#86868B' }} axisLine={false} tickLine={false} allowDecimals={false} />
+                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(128,128,145,0.16)" vertical={false} />
+                  <XAxis dataKey="time" tick={{ fontSize: 10.5, fill: 'rgb(var(--c-muted))' }} axisLine={false} tickLine={false} />
+                  <YAxis tick={{ fontSize: 10.5, fill: 'rgb(var(--c-muted))' }} axisLine={false} tickLine={false} allowDecimals={false} />
                   <Tooltip
                     contentStyle={{
-                      borderRadius: 10,
-                      border: '1px solid rgba(128,128,136,0.2)',
-                      backgroundColor: 'rgba(28,28,30,0.9)',
-                      color: '#fff',
+                      borderRadius: 12,
+                      border: '1px solid rgb(var(--c-border))',
+                      backgroundColor: 'rgb(var(--c-surface))',
+                      color: 'rgb(var(--c-ink))',
                       fontSize: 12,
                     }}
                   />
-                  <Area
-                    type="monotone"
-                    dataKey="total"
-                    name="总请求"
-                    stroke="#007AFF"
-                    strokeWidth={2.2}
-                    fill="url(#rgDesktopArea)"
-                  />
+                  <Area type="monotone" dataKey="ok" name="成功" stroke="#10b981" strokeWidth={2} fill="url(#rgDesktopArea)" isAnimationActive={false} />
+                  <Area type="monotone" dataKey="fail" name="失败" stroke="#f43f5e" strokeWidth={1.8} fillOpacity={0} isAnimationActive={false} />
                 </AreaChart>
               </ResponsiveContainer>
             )}
           </div>
         </div>
 
+        {/* Right: Pool Region Distribution + Gateway Health Ring */}
         <div className="apple-card flex flex-col overflow-hidden">
-          <div className="flex items-baseline gap-2 border-b border-black/[0.06] px-4 py-3 dark:border-white/[0.07]">
-            <h3 className="text-[14px] font-semibold">转发健康度</h3>
-            <span className="text-[11.5px] text-[#86868B]">累计成功占比</span>
+          <div className="flex items-center justify-between border-b border-hairline/70 px-4 py-3">
+            <div>
+              <h3 className="text-[14px] font-semibold text-ink">健康度与出口分布</h3>
+              <p className="text-[11.5px] text-muted">
+                {totalReq > 0 ? '基于实时调用成功率' : '基于站池存活与出口地域'}
+              </p>
+            </div>
+            <Pill tone={healthScore >= 85 ? 'ok' : healthScore >= 55 ? 'warn' : 'bad'}>
+              {totalReq > 0 ? `成功 ${rate.toFixed(1)}%` : `站点 ${siteRatio.toFixed(0)}%`}
+            </Pill>
           </div>
-          <div className="flex flex-1 items-center gap-5 px-5 py-4">
-            <div className="relative h-28 w-28 shrink-0">
-              <svg viewBox="0 0 104 104" className="h-full w-full">
-                <circle
-                  cx="52"
-                  cy="52"
-                  r={R}
-                  fill="none"
-                  stroke="rgba(120,120,128,0.16)"
-                  strokeWidth="10"
-                />
-                <circle
-                  cx="52"
-                  cy="52"
-                  r={R}
-                  fill="none"
-                  stroke={ringStroke}
-                  strokeWidth="10"
-                  strokeLinecap="round"
-                  strokeDasharray={C.toFixed(1)}
-                  strokeDashoffset={dashOffset.toFixed(1)}
-                  transform="rotate(-90 52 52)"
-                  className="transition-all duration-500"
-                />
-              </svg>
-              <div className="absolute inset-0 grid place-items-center text-[18px] font-bold tracking-tight tabular-nums">
-                {totalReq > 0 ? `${rate.toFixed(1)}%` : '—'}
+
+          <div className="flex flex-1 flex-col justify-between gap-4 p-4">
+            <div className="flex items-center gap-4">
+              <div className="relative h-20 w-20 shrink-0">
+                <svg viewBox="0 0 90 90" className="h-full w-full -rotate-90">
+                  <circle cx="45" cy="45" r={R} fill="none" stroke="rgba(128,128,145,0.16)" strokeWidth="7.5" />
+                  <circle
+                    cx="45"
+                    cy="45"
+                    r={R}
+                    fill="none"
+                    stroke={ringStroke}
+                    strokeWidth="7.5"
+                    strokeLinecap="round"
+                    strokeDasharray={C}
+                    strokeDashoffset={dashOffset}
+                  />
+                </svg>
+                <div className="absolute inset-0 flex flex-col items-center justify-center">
+                  <b className="text-[16px] font-bold tracking-tight tabular-nums text-ink">
+                    {healthScore.toFixed(0)}%
+                  </b>
+                  <span className="text-[10px] text-muted">{totalReq > 0 ? '成功率' : '活站率'}</span>
+                </div>
+              </div>
+
+              <div className="min-w-0 flex-1 space-y-1.5 text-[12px]">
+                <div className="flex items-center justify-between">
+                  <span className="text-muted">通配模型兜底</span>
+                  <span className="font-medium text-ink">
+                    {stats?.settings?.wildcard_fallback ? '已启用' : '已关闭'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-muted">代理作用域</span>
+                  <span className="font-mono font-medium text-ink">{stats?.settings?.proxy_scope || 'all'}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-muted">异常签到站点</span>
+                  <span className={`font-semibold tabular-nums ${(ck?.failing || 0) > 0 ? 'text-rose-500' : 'text-emerald-500'}`}>
+                    {(ck?.failing || 0) > 0 ? `${ck?.failing} 站` : '无异常'}
+                  </span>
+                </div>
               </div>
             </div>
-            <div className="min-w-0 flex-1 space-y-2">
-              <div className="flex items-center justify-between rounded-lg bg-black/[0.035] px-3 py-1.5 text-[12px] dark:bg-white/[0.05]">
-                <span className="text-[#86868B]">成功响应</span>
-                <b className="font-semibold text-[#1F9D3A] tabular-nums dark:text-[#30D158]">
-                  {fmtCompact(okN)}
-                </b>
-              </div>
-              <div className="flex items-center justify-between rounded-lg bg-black/[0.035] px-3 py-1.5 text-[12px] dark:bg-white/[0.05]">
-                <span className="text-[#86868B]">上游失败</span>
-                <b
-                  className={`font-semibold tabular-nums ${
-                    failN > 0 ? 'text-[#D92D20] dark:text-[#FF453A]' : ''
-                  }`}
+
+            <div className="space-y-2 border-t border-hairline/60 pt-3">
+              <div className="flex items-center justify-between text-[11px] font-semibold text-muted">
+                <span>活跃代理地区 Top 5</span>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('pool')}
+                  className="text-sky-500 hover:underline"
                 >
-                  {fmtCompact(failN)}
-                </b>
+                  管理出口 →
+                </button>
               </div>
-              <div className="flex items-center justify-between rounded-lg bg-black/[0.035] px-3 py-1.5 text-[12px] dark:bg-white/[0.05]">
-                <span className="text-[#86868B]">最近请求</span>
-                <b className="font-mono text-[11px] font-medium">
-                  {req?.last_client_ts ? fmtClock(req.last_client_ts) : '尚无'}
-                </b>
-              </div>
+              {countries.length === 0 ? (
+                <div className="py-2 text-[11.5px] text-muted">
+                  当前共 {fmtCompact(p?.alive)} 个可用节点（国内 {fmtCompact(p?.cn)} · 海外 {fmtCompact(p?.foreign)}）
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  {countries.map((c) => (
+                    <div key={c.code} className="flex items-center gap-2 text-[11.5px]">
+                      <span className="w-8 font-mono font-semibold text-ink">{c.code || '??'}</span>
+                      <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-elevated">
+                        <div
+                          className="h-full rounded-full bg-gradient-to-r from-sky-500 to-indigo-500"
+                          style={{ width: `${Math.max(4, ((c.n || 0) / maxCountry) * 100)}%` }}
+                        />
+                      </div>
+                      <span className="w-11 text-right font-mono tabular-nums text-muted">{fmtCompact(c.n)}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         </div>
       </div>
 
-      {/* Calls & Hot Models */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1.62fr_1fr]">
+      {/* Bottom Bento: Top Fast Sites (or Hot Models) + Quick Connect & Ops */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1.25fr_1fr]">
         <div className="apple-card overflow-hidden">
-          <div className="flex items-center justify-between border-b border-black/[0.06] px-4 py-3 dark:border-white/[0.07]">
-            <div className="flex items-baseline gap-2">
-              <h3 className="text-[14px] font-semibold">最近调用</h3>
-              <span className="text-[11.5px] text-[#86868B]">实时滚动采样</span>
+          <div className="flex items-center justify-between border-b border-hairline/70 px-4 py-3">
+            <div>
+              <h3 className="text-[14px] font-semibold text-ink">
+                {hotRoutes.length > 0 ? '热门调度模型 Top 6' : '高速主力站点 Top 6'}
+              </h3>
+              <p className="text-[11.5px] text-muted">
+                {hotRoutes.length > 0 ? '按实际尝试路由次数排序' : '点击任意站点可打开右侧详情抽屉'}
+              </p>
             </div>
-            <AppleCheckbox checked={onlyFail} onChange={setOnlyFail} label="只看失败" />
+            <button
+              type="button"
+              onClick={() => onNavigate(hotRoutes.length > 0 ? 'models' : 'groups')}
+              className="btn-apple-ghost text-[11.5px]"
+            >
+              查看全部 <ChevronRight size={13} />
+            </button>
           </div>
-          <div className="max-h-[320px] overflow-auto">
-            <CallsTable rows={calls} />
-          </div>
-        </div>
 
-        <div className="apple-card overflow-hidden">
-          <div className="flex items-baseline gap-2 border-b border-black/[0.06] px-4 py-3 dark:border-white/[0.07]">
-            <h3 className="text-[14px] font-semibold">热门模型</h3>
-            <span className="text-[11.5px] text-[#86868B]">按尝试次数排序</span>
-          </div>
-          <div className="p-4">
-            {!hotRoutes.length ? (
-              <EmptyState title="还没有模型调用" desc="发起对话请求后会统计热门模型分布" />
-            ) : (
-              <div className="space-y-3">
+          <div className="p-3">
+            {hotRoutes.length > 0 ? (
+              <div className="space-y-2.5 p-1">
                 {hotRoutes.map((r) => {
                   const okr = r.attempts > 0 ? pct(r.ok || 0, r.attempts) : 0;
                   return (
                     <div key={r.model} className="space-y-1">
                       <div className="flex items-baseline justify-between gap-2 text-[12px]">
-                        <span className="truncate font-mono font-medium">{r.model}</span>
-                        <span className="shrink-0 text-[#86868B] tabular-nums">
+                        <span className="truncate font-mono font-semibold text-ink">{r.model}</span>
+                        <span className="shrink-0 tabular-nums text-muted">
                           {fmtInt(r.attempts)} 次 · {okr.toFixed(0)}%
                         </span>
                       </div>
-                      <div className="h-1.5 overflow-hidden rounded-full bg-black/[0.07] dark:bg-white/[0.09]">
+                      <div className="h-1.5 overflow-hidden rounded-full bg-elevated">
                         <div
-                          className="h-full rounded-full bg-gradient-to-r from-[#3294FF] to-[#007AFF]"
+                          className="h-full rounded-full bg-gradient-to-r from-sky-500 to-emerald-500"
                           style={{ width: `${((r.attempts || 0) / maxHot) * 100}%` }}
                         />
                       </div>
@@ -419,73 +581,138 @@ export function OverviewPage({
                   );
                 })}
               </div>
+            ) : !topFastSites.length ? (
+              <EmptyState title="尚未加载站点列表" desc="请先确认配置文件 gateway_config.json 已加载" />
+            ) : (
+              <div className="divide-y divide-hairline/45">
+                {topFastSites.map((g) => {
+                  const ratio = pct(g.alive || 0, Math.max(1, g.accounts || 1));
+                  return (
+                    <button
+                      key={g.id}
+                      type="button"
+                      onClick={() => onInspect(g.id)}
+                      className="flex w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left transition hover:bg-elevated/70"
+                    >
+                      <span
+                        className={`h-2 w-2 shrink-0 rounded-full ${
+                          g.tier === 'fast' ? 'bg-emerald-500' : 'bg-sky-500'
+                        }`}
+                      />
+                      <span className="min-w-0 flex-1">
+                        <b className="block truncate text-[12.5px] font-semibold text-ink">
+                          {g.name || g.id}
+                        </b>
+                        <span className="block truncate font-mono text-[11px] text-muted">
+                          {g.id}
+                        </span>
+                      </span>
+                      <Pill tone={g.tier === 'fast' ? 'ok' : 'info'}>
+                        {g.tier === 'fast' ? '快速' : g.tier === 'normal' ? '普通' : '可用'}
+                      </Pill>
+                      <div className="w-20 text-right">
+                        <div className="font-mono text-[11.5px] font-semibold tabular-nums text-ink">
+                          {g.alive} / {g.accounts}
+                        </div>
+                        <div className="mt-1 h-1 overflow-hidden rounded-full bg-elevated">
+                          <div
+                            className="h-full rounded-full bg-emerald-500"
+                            style={{ width: `${ratio}%` }}
+                          />
+                        </div>
+                      </div>
+                      <ChevronRight size={14} className="shrink-0 text-muted/60" />
+                    </button>
+                  );
+                })}
+              </div>
             )}
           </div>
         </div>
-      </div>
 
-      {/* System Status & Quick Actions */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <div className="apple-card overflow-hidden">
-          <div className="flex items-baseline justify-between border-b border-black/[0.06] px-4 py-3 dark:border-white/[0.07]">
-            <h3 className="text-[14px] font-semibold">运行状态</h3>
-            <span className="text-[11.5px] text-[#86868B]">每 5 秒自动同步</span>
-          </div>
-          <div className="px-4 py-2">
-            <KvRow label="转发内核" value={<span className="font-semibold">Rust · axum + reqwest</span>} />
-            <KvRow label="启动时间" value={<span className="font-mono">{fmtClock(stats?.boot_ts)}</span>} />
-            <KvRow label="监听地址" value={<span className="font-mono">{stats?.settings?.listen || '—'}</span>} />
-            <KvRow label="账号池模式" value={<Pill tone="info">{stats?.settings?.balance_pool || '—'}</Pill>} />
-            <KvRow
-              label="通配兜底"
-              value={stats?.settings?.wildcard_fallback ? <Pill tone="ok">已开启</Pill> : <Pill>已关闭</Pill>}
-            />
-            <KvRow label="代理范围" value={stats?.settings?.proxy_scope || '—'} />
-            <KvRow
-              label="签到覆盖"
-              value={`${fmtInt(ck?.sites)} 站 · 状态 ${fmtInt(ck?.state_sites)} 条`}
-            />
-            <KvRow
-              label="反复失败站"
-              value={
-                (ck?.failing || 0) > 0 ? (
-                  <Pill tone="bad">{fmtInt(ck?.failing)}</Pill>
-                ) : (
-                  <Pill tone="ok">无异常</Pill>
-                )
-              }
-            />
-          </div>
-        </div>
-
-        <div className="apple-card overflow-hidden">
-          <div className="flex items-baseline gap-2 border-b border-black/[0.06] px-4 py-3 dark:border-white/[0.07]">
-            <h3 className="text-[14px] font-semibold">快捷操作</h3>
-            <span className="text-[11.5px] text-[#86868B]">常用运维与自检入口</span>
-          </div>
-          <div className="grid grid-cols-1 gap-2 p-4 sm:grid-cols-2">
-            {actions.map((a) => {
-              const Icon = a.icon;
-              return (
+        {/* Right: Quick Client Connect + Ops Grid */}
+        <div className="flex flex-col gap-4">
+          {calls.length > 0 ? (
+            <div className="apple-card flex-1 overflow-hidden">
+              <div className="flex items-center justify-between border-b border-hairline/70 px-4 py-3">
+                <h3 className="text-[14px] font-semibold text-ink">最近调用流水</h3>
+                <AppleCheckbox checked={onlyFail} onChange={setOnlyFail} label="只看失败" />
+              </div>
+              <div className="max-h-[260px] overflow-auto">
+                <CallsTable rows={calls} />
+              </div>
+            </div>
+          ) : (
+            <div className="apple-card overflow-hidden">
+              <div className="flex items-center justify-between border-b border-hairline/70 px-4 py-3">
+                <div>
+                  <h3 className="text-[14px] font-semibold text-ink">客户端接入凭证</h3>
+                  <p className="text-[11.5px] text-muted">适用于 Cherry Studio / Cursor / OpenAI SDK</p>
+                </div>
                 <button
-                  key={a.title}
                   type="button"
-                  onClick={a.run}
-                  className="flex items-center gap-2.5 rounded-xl border border-black/[0.06] bg-black/[0.025] px-3 py-2.5 text-left transition hover:bg-black/[0.055] active:scale-[0.985] dark:border-white/[0.07] dark:bg-white/[0.04] dark:hover:bg-white/[0.08]"
+                  onClick={() => copyItem('curl', curlSnippet, 'cURL 示例')}
+                  className="btn-apple-secondary px-2.5 py-1 text-[11.5px]"
                 >
-                  <span className="grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-[#007AFF]/[0.12] text-[#007AFF] dark:bg-[#0A84FF]/20 dark:text-[#0A84FF]">
-                    <Icon size={14} />
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <b className="block truncate text-[12.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
-                      {a.title}
-                    </b>
-                    <span className="block truncate text-[11px] text-[#86868B]">{a.desc}</span>
-                  </span>
-                  <ChevronRight size={14} className="shrink-0 text-[#86868B]/60" />
+                  {copiedKey === 'curl' ? <Check size={12} className="text-emerald-500" /> : <Copy size={12} />}
+                  复制 cURL
                 </button>
-              );
-            })}
+              </div>
+              <div className="p-4 pt-2">
+                <KvRow
+                  label="API Base URL"
+                  value={<code className="font-mono text-[12px] font-semibold">{baseEndpoint}</code>}
+                />
+                <KvRow
+                  label="内核架构"
+                  value={<span className="font-medium">Rust · axum + reqwest</span>}
+                />
+                <KvRow
+                  label="启动时间"
+                  value={<span className="font-mono">{fmtClock(stats?.boot_ts)}</span>}
+                />
+                <KvRow
+                  label="快捷维护"
+                  value={
+                    <button
+                      type="button"
+                      onClick={() => onAction('recheck')}
+                      className="inline-flex items-center gap-1 text-[12px] font-medium text-sky-500 hover:underline"
+                    >
+                      <Shield size={12} /> 重置冷却状态
+                    </button>
+                  }
+                />
+              </div>
+            </div>
+          )}
+
+          <div className="apple-card overflow-hidden">
+            <div className="flex items-center justify-between border-b border-hairline/70 px-4 py-2.5">
+              <h3 className="text-[13.5px] font-semibold text-ink">常用运维</h3>
+              <span className="text-[11px] text-muted">⌘K 打开完整命令板</span>
+            </div>
+            <div className="grid grid-cols-2 gap-2 p-3">
+              {quickOps.map((a) => {
+                const Icon = a.icon;
+                return (
+                  <button
+                    key={a.title}
+                    type="button"
+                    onClick={a.run}
+                    className="flex items-center gap-2.5 rounded-xl border border-hairline/65 bg-elevated/60 px-2.5 py-2 text-left transition hover:border-sky-400/40 hover:bg-elevated active:scale-[0.98]"
+                  >
+                    <span className="grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-surface text-sky-500 shadow-sm ring-1 ring-hairline/70">
+                      <Icon size={14} />
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <b className="block truncate text-[12px] font-semibold text-ink">{a.title}</b>
+                      <span className="block truncate text-[10.5px] text-muted">{a.desc}</span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </div>
       </div>

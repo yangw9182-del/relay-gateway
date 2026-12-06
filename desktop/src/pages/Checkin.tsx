@@ -1,9 +1,25 @@
-import { useCallback, useEffect, useState } from 'react';
-import { AlertTriangle, CalendarCheck, CircleCheck, Coins, Play, Search, Server } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  CalendarCheck,
+  CheckCircle2,
+  Coins,
+  Cookie,
+  ExternalLink,
+  KeyRound,
+  Play,
+  RefreshCw,
+  RotateCw,
+  Search,
+  Server,
+  ShieldAlert,
+  X,
+} from 'lucide-react';
+import { Bar, BarChart, CartesianGrid, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { api, getEntryKey, openExternalUrl, post } from '../lib/api';
-import { fmtClock, fmtCompact, fmtInt } from '../lib/format';
+import { fmtClock, fmtCompact, fmtInt, pct } from '../lib/format';
 import type { CheckinSiteRow, CheckinStatusResponse, ManualCheckinRow } from '../types';
-import { AppleCheckbox, EmptyState, Pill, SegmentedControl } from '../components/Controls';
+import { AppleCheckbox, EmptyState, Pill, SegmentedControl, StatCard } from '../components/Controls';
 
 export function CheckinPage({
   onToast,
@@ -16,6 +32,9 @@ export function CheckinPage({
   const [onlyFail, setOnlyFail] = useState(false);
   const [dry, setDry] = useState(false);
   const [runningManual, setRunningManual] = useState(false);
+  const [runningSite, setRunningSite] = useState<string | null>(null);
+
+  const [showCookieModal, setShowCookieModal] = useState(false);
   const [cookieTxt, setCookieTxt] = useState('');
 
   const [showManual, setShowManual] = useState(false);
@@ -50,20 +69,24 @@ export function CheckinPage({
     }
   }, [siteFilter, siteOffset, siteQ]);
 
-  const loadManual = useCallback(async () => {
-    setShowManual(true);
-    try {
-      const d = await api<{ count: number; list: ManualCheckinRow[] }>('/api/checkin/manual');
-      setManualCount(d.count || 0);
-      setManualList(d.list || []);
-    } catch (e: any) {
-      onToast(e?.message || '读取失败', 'bad');
-    }
-  }, [onToast]);
+  const loadManual = useCallback(
+    async (openPanel = true) => {
+      if (openPanel) setShowManual(true);
+      try {
+        const d = await api<{ count: number; list: ManualCheckinRow[] }>('/api/checkin/manual');
+        setManualCount(d.count || 0);
+        setManualList(d.list || []);
+      } catch (e: any) {
+        if (openPanel) onToast(e?.message || '读取需人工过码列表失败', 'bad');
+      }
+    },
+    [onToast]
+  );
 
   useEffect(() => {
     void loadStatus();
-  }, [loadStatus]);
+    void loadManual(false);
+  }, [loadStatus, loadManual]);
 
   useEffect(() => {
     void loadSites();
@@ -71,44 +94,51 @@ export function CheckinPage({
 
   const requireKey = () => {
     if (!getEntryKey()) {
-      onToast('请先设置入口密钥', 'warn');
+      onToast('请先设置网关入口密钥', 'warn');
       onAskKey();
       return false;
     }
     return true;
   };
 
-  const runCheckin = async () => {
+  const runCheckin = async (onlyNames: string[] = []) => {
     if (!requireKey()) return;
-    setRunningManual(true);
+    if (onlyNames.length === 1) setRunningSite(onlyNames[0]);
+    else setRunningManual(true);
     try {
       const r = await post<{ ok?: number; fail?: number; skipped?: number }>('/api/checkin/run', {
         dry,
-        force: false,
-        only_names: [],
+        force: onlyNames.length > 0,
+        only_names: onlyNames,
         concurrency: 16,
       });
-      onToast(`签到完成：成功 ${r.ok || 0} · 失败 ${r.fail || 0} · 跳过 ${r.skipped || 0}`);
+      onToast(
+        onlyNames.length === 1
+          ? `${onlyNames[0]}：成功 ${r.ok || 0} · 失败 ${r.fail || 0}`
+          : `全站签到完成：成功 ${r.ok || 0} · 失败 ${r.fail || 0} · 跳过 ${r.skipped || 0}`
+      );
       await loadStatus();
       await loadSites();
     } catch (e: any) {
       onToast(e?.message || '签到执行失败', 'bad');
     } finally {
       setRunningManual(false);
+      setRunningSite(null);
     }
   };
 
   const saveCookie = async () => {
     const cookie = cookieTxt.trim();
     if (!cookie) {
-      onToast('请先粘贴 Cookie', 'warn');
+      onToast('请先粘贴 Cookie 字符串', 'warn');
       return;
     }
     if (!requireKey()) return;
     try {
       const r = await post<{ msg?: string }>('/api/checkin/cookie', { cookie });
-      onToast(r.msg || 'Cookie 已更新');
+      onToast(r.msg || 'Cookie 凭据已更新');
       setCookieTxt('');
+      setShowCookieModal(false);
     } catch (e: any) {
       onToast(e?.message || '保存失败', 'bad');
     }
@@ -120,129 +150,232 @@ export function CheckinPage({
     return !q || (x.name || '').toLowerCase().includes(q) || (x.base_url || '').toLowerCase().includes(q);
   });
 
+  const totalSites = status?.sites || 0;
+  const doneSites = status?.ok_today || 0;
+  const completionPct = totalSites > 0 ? Math.min(100, pct(doneSites, totalSites)) : 0;
+
+  const distributionData = useMemo(() => {
+    let done = 0;
+    let skip = 0;
+    let fail = 0;
+    let todo = 0;
+    for (const s of sites) {
+      if (s.skip) skip += 1;
+      else if (s.done_today) done += 1;
+      else if (s.ok === false) fail += 1;
+      else todo += 1;
+    }
+    return [
+      { key: 'all', name: '今日已签', count: done, color: '#10b981' },
+      { key: 'todo', name: '今日待跑', count: todo, color: '#f59e0b' },
+      { key: 'skip', name: '今日跳过', count: skip, color: '#64748b' },
+      { key: 'fail', name: '上次失败', count: fail, color: '#f43f5e' },
+    ];
+  }, [sites]);
+
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-[20px] font-bold tracking-tight">自动签到</h1>
-          <p className="text-[12px] text-[#86868B]">站点每日签到进度与今日入账统计</p>
-        </div>
-        <div className="flex items-center gap-2.5">
-          <AppleCheckbox checked={dry} onChange={setDry} label="演练模式" />
-          <button type="button" className="btn-apple-secondary" onClick={() => void loadManual()}>
-            需人工过码
-          </button>
-          <button
-            type="button"
-            className="btn-apple-primary"
-            disabled={!!status?.running || runningManual}
-            onClick={() => void runCheckin()}
-          >
-            <Play size={13} />
-            {status?.running || runningManual ? '签到执行中…' : '立即签到'}
-          </button>
-        </div>
-      </div>
-
-      {/* 4 KPI Strip */}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        <div className="apple-card flex flex-col gap-1.5 px-4 py-3.5">
-          <div className="flex items-center justify-between">
-            <span className="text-[12px] font-medium text-[#86868B]">配置站点</span>
-            <Server size={15} className="text-[#007AFF]" />
-          </div>
-          <div className="text-[24px] font-bold tabular-nums">{fmtCompact(status?.sites)}</div>
-          <div className="text-[11.5px] text-[#86868B]">
-            状态记录 {fmtCompact(status?.state_sites)} 条
-          </div>
-        </div>
-
-        <div className="apple-card flex flex-col gap-1.5 px-4 py-3.5">
-          <div className="flex items-center justify-between">
-            <span className="text-[12px] font-medium text-[#86868B]">今日成功</span>
-            <CircleCheck size={15} className="text-[#34C759]" />
-          </div>
-          <div className="text-[24px] font-bold text-[#1F9D3A] tabular-nums dark:text-[#30D158]">
-            {fmtCompact(status?.ok_today)}
-          </div>
-          <div className="text-[11.5px] text-[#86868B]">
-            {status?.running ? '正在分批执行…' : '本轮已完成'}
-          </div>
-        </div>
-
-        <div className="apple-card flex flex-col gap-1.5 px-4 py-3.5">
-          <div className="flex items-center justify-between">
-            <span className="text-[12px] font-medium text-[#86868B]">今日入账</span>
-            <Coins size={15} className="text-[#AF52DE]" />
-          </div>
-          <div className="text-[24px] font-bold text-[#6E40C9] tabular-nums dark:text-[#BF5AF2]">
-            {fmtCompact(status?.today_in)}
-          </div>
-          <div className="text-[11.5px] text-[#86868B]">按各站折算后额度</div>
-        </div>
-
-        <div className="apple-card flex flex-col gap-1.5 px-4 py-3.5">
-          <div className="flex items-center justify-between">
-            <span className="text-[12px] font-medium text-[#86868B]">反复失败</span>
-            <AlertTriangle
-              size={15}
-              className={(status?.failing || 0) > 0 ? 'text-[#FF3B30]' : 'text-[#34C759]'}
-            />
-          </div>
-          <div
-            className={`text-[24px] font-bold tabular-nums ${
-              (status?.failing || 0) > 0 ? 'text-[#D92D20] dark:text-[#FF453A]' : ''
-            }`}
-          >
-            {fmtCompact(status?.failing)}
-          </div>
-          <div className="text-[11.5px] text-[#86868B]">
-            {(status?.failing || 0) > 0 ? '连续失败三次以上' : '运行正常'}
-          </div>
-        </div>
-      </div>
-
-      {/* Recent Runs + Cookie Import */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1.6fr_1fr]">
-        <div className="apple-card overflow-hidden">
-          <div className="flex items-center justify-between border-b border-black/[0.06] px-4 py-3 dark:border-white/[0.07]">
-            <div className="flex items-baseline gap-2">
-              <h3 className="text-[14px] font-semibold">本轮签到记录</h3>
-              <span className="text-[11.5px] text-[#86868B]">
-                {status?.running ? '签到进行中…' : `最近 ${fmtInt((status?.recent || []).length)} 条`}
+      {/* Hero Checkin Console Banner */}
+      <div className="apple-card relative overflow-hidden p-4 sm:p-5">
+        <div className="pointer-events-none absolute -right-12 -top-12 h-40 w-40 rounded-full bg-violet-500/10 blur-2xl" />
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="min-w-0 space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="text-[20px] font-bold tracking-tight text-ink">签到中心</h1>
+              {status?.running || runningManual ? (
+                <Pill tone="info">
+                  <RefreshCw size={11} className="animate-spin" />
+                  正在分批签到…
+                </Pill>
+              ) : (
+                <Pill tone={doneSites > 0 ? 'ok' : 'neutral'}>
+                  今日完成 {completionPct.toFixed(0)}%
+                </Pill>
+              )}
+              {manualCount > 0 && (
+                <Pill tone="warn">需人工过码 {fmtInt(manualCount)} 站</Pill>
+              )}
+            </div>
+            <div className="flex items-center gap-3">
+              <div className="h-2 w-48 overflow-hidden rounded-full bg-elevated sm:w-64">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-teal-400 transition-all duration-300"
+                  style={{ width: `${completionPct}%` }}
+                />
+              </div>
+              <span className="text-[12px] tabular-nums text-muted">
+                {fmtInt(doneSites)} / {fmtInt(totalSites)} 站今日已达标
               </span>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <AppleCheckbox checked={dry} onChange={setDry} label="演练模式" />
+            <button
+              type="button"
+              className="btn-apple-secondary"
+              onClick={() => setShowCookieModal(true)}
+            >
+              <Cookie size={14} className="text-amber-500" />
+              导入 Cookie
+            </button>
+            <button
+              type="button"
+              className="btn-apple-secondary"
+              onClick={() => void loadManual(true)}
+            >
+              <ShieldAlert size={14} className="text-rose-500" />
+              人工过码{manualCount > 0 ? ` (${manualCount})` : ''}
+            </button>
+            <button
+              type="button"
+              className="btn-apple-primary"
+              disabled={!!status?.running || runningManual}
+              onClick={() => void runCheckin([])}
+            >
+              <Play size={13.5} />
+              {status?.running || runningManual ? '执行中…' : '立即全站签到'}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* 4 Bento KPI Cards */}
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <StatCard
+          label="配置站点总数"
+          value={fmtCompact(status?.sites)}
+          hint={`状态追踪记录 ${fmtCompact(status?.state_sites)} 条`}
+          tone="blue"
+          icon={Server}
+        />
+        <StatCard
+          label="今日签到成功"
+          value={fmtCompact(status?.ok_today)}
+          hint={status?.running ? '分批任务运行中…' : `状态记录 ${fmtCompact(status?.state_sites)} 条`}
+          tone="green"
+          icon={CheckCircle2}
+        />
+        <StatCard
+          label="今日折算入账"
+          value={fmtCompact(status?.today_in)}
+          hint="按各站汇率折算合计额度"
+          tone="violet"
+          icon={Coins}
+        />
+        <StatCard
+          label="连续异常站点"
+          value={fmtCompact(status?.failing)}
+          hint={(status?.failing || 0) > 0 ? '连续失败 ≥3 次需排查凭据' : '全部站点运行健康'}
+          tone={(status?.failing || 0) > 0 ? 'red' : 'green'}
+          icon={AlertTriangle}
+        />
+      </div>
+
+      {/* Middle Row: Status Distribution Chart + Live Run Stream */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1fr_1.45fr]">
+        <div className="apple-card flex flex-col overflow-hidden">
+          <div className="flex items-center justify-between border-b border-hairline/70 px-4 py-3">
+            <div>
+              <h3 className="text-[14px] font-semibold text-ink">当前清单状态分布</h3>
+              <p className="text-[11.5px] text-muted">基于当前页 {fmtInt(sites.length)} 个站点状态统计</p>
+            </div>
+            <CalendarCheck size={16} className="text-violet-500" />
+          </div>
+          <div className="h-[220px] p-4">
+            {!sites.length ? (
+              <EmptyState title="暂无站点状态数据" desc="加载 checkin_config.json 后展示分布" />
+            ) : (
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={distributionData} margin={{ top: 8, right: 10, left: -18, bottom: 0 }} barCategoryGap="28%">
+                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(128,128,145,0.16)" vertical={false} />
+                  <XAxis dataKey="name" tick={{ fontSize: 11.5, fill: 'rgb(var(--c-muted))' }} axisLine={false} tickLine={false} />
+                  <YAxis tick={{ fontSize: 11, fill: 'rgb(var(--c-muted))' }} axisLine={false} tickLine={false} allowDecimals={false} />
+                  <Tooltip
+                    cursor={{ fill: 'rgba(128,128,145,0.08)' }}
+                    contentStyle={{
+                      borderRadius: 12,
+                      border: '1px solid rgb(var(--c-border))',
+                      backgroundColor: 'rgb(var(--c-surface))',
+                      color: 'rgb(var(--c-ink))',
+                      fontSize: 12,
+                    }}
+                    formatter={(v: any) => [fmtInt(Number(v)) + ' 站', '数量']}
+                  />
+                  <Bar
+                    dataKey="count"
+                    radius={[6, 6, 0, 0]}
+                    maxBarSize={42}
+                    isAnimationActive={false}
+                    onClick={(d: any) => {
+                      if (d?.key) {
+                        setSiteFilter(d.key);
+                        setSiteOffset(0);
+                      }
+                    }}
+                    className="cursor-pointer"
+                  >
+                    {distributionData.map((entry) => (
+                      <Cell key={entry.name} fill={entry.color} fillOpacity={0.9} />
+                    ))}
+                  </Bar>
+                </BarChart>
+              </ResponsiveContainer>
+            )}
+          </div>
+        </div>
+
+        <div className="apple-card flex flex-col overflow-hidden">
+          <div className="flex items-center justify-between border-b border-hairline/70 px-4 py-3">
+            <div>
+              <h3 className="text-[14px] font-semibold text-ink">本轮签到流水</h3>
+              <p className="text-[11.5px] text-muted">
+                {status?.running ? '正在实时写入结果…' : `最近 ${fmtInt((status?.recent || []).length)} 条执行结果`}
+              </p>
             </div>
             <AppleCheckbox checked={onlyFail} onChange={setOnlyFail} label="只看失败" />
           </div>
-          <div className="max-h-[260px] overflow-auto">
+          <div className="max-h-[220px] flex-1 overflow-auto">
             {!recentRows.length ? (
-              <EmptyState title="没有符合条件的签到记录" desc="点击右上角「立即签到」运行一轮" />
+              <EmptyState
+                title="暂无本轮执行记录"
+                desc="点击右上角「立即全站签到」即可实时查看各站返奖与状态"
+                action={
+                  <button
+                    type="button"
+                    className="btn-apple-secondary text-[11.5px]"
+                    onClick={() => void runCheckin([])}
+                  >
+                    <Play size={12} /> 立即试跑一轮
+                  </button>
+                }
+              />
             ) : (
               <table className="w-full border-collapse text-[12px]">
                 <thead>
-                  <tr className="border-b border-black/[0.07] text-left text-[11px] font-semibold text-[#86868B] dark:border-white/[0.08]">
-                    <th className="sticky top-0 bg-white px-3 py-2 dark:bg-[#1C1C1E]">站点</th>
-                    <th className="sticky top-0 bg-white px-2.5 py-2 dark:bg-[#1C1C1E]">结果</th>
-                    <th className="sticky top-0 bg-white px-2.5 py-2 dark:bg-[#1C1C1E]">消息</th>
-                    <th className="sticky top-0 bg-white px-2.5 py-2 text-right dark:bg-[#1C1C1E]">入账</th>
-                    <th className="sticky top-0 bg-white px-3 py-2 dark:bg-[#1C1C1E]">时间</th>
+                  <tr className="border-b border-hairline/75 text-left text-[11px] font-semibold text-muted">
+                    <th className="sticky top-0 bg-surface px-3.5 py-2">站点</th>
+                    <th className="sticky top-0 bg-surface px-2.5 py-2">结果</th>
+                    <th className="sticky top-0 bg-surface px-2.5 py-2">详情</th>
+                    <th className="sticky top-0 bg-surface px-2.5 py-2 text-right">入账</th>
+                    <th className="sticky top-0 bg-surface px-3.5 py-2">时间</th>
                   </tr>
                 </thead>
                 <tbody>
                   {recentRows.map((r, i) => (
                     <tr
                       key={`${r.name}-${i}`}
-                      className="border-b border-black/[0.05] last:border-b-0 dark:border-white/[0.05]"
+                      className="border-b border-hairline/45 transition last:border-b-0 hover:bg-elevated/55"
                     >
-                      <td className="max-w-[140px] truncate px-3 py-2 font-semibold">{r.name}</td>
+                      <td className="max-w-[140px] truncate px-3.5 py-2 font-semibold text-ink">{r.name}</td>
                       <td className="px-2.5 py-2">
                         <Pill tone={r.ok ? 'ok' : 'bad'}>{r.ok ? '成功' : '失败'}</Pill>
                       </td>
-                      <td className="max-w-[160px] truncate px-2.5 py-2 text-[#86868B]">{r.message || ''}</td>
-                      <td className="px-2.5 py-2 text-right font-semibold tabular-nums">
-                        {r.today_in > 0 ? fmtCompact(r.today_in) : '—'}
+                      <td className="max-w-[180px] truncate px-2.5 py-2 text-muted">{r.message || ''}</td>
+                      <td className="px-2.5 py-2 text-right font-mono font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+                        {r.today_in > 0 ? `+${fmtCompact(r.today_in)}` : '—'}
                       </td>
-                      <td className="whitespace-nowrap px-3 py-2 font-mono text-[11.5px] text-[#86868B]">
+                      <td className="whitespace-nowrap px-3.5 py-2 font-mono text-[11.5px] text-muted">
                         {fmtClock(r.ts)}
                       </td>
                     </tr>
@@ -252,91 +385,64 @@ export function CheckinPage({
             )}
           </div>
         </div>
-
-        <div className="apple-card flex flex-col overflow-hidden">
-          <div className="flex items-baseline gap-2 border-b border-black/[0.06] px-4 py-3 dark:border-white/[0.07]">
-            <h3 className="text-[14px] font-semibold">站点 Cookie 凭据</h3>
-            <span className="text-[11.5px] text-[#86868B]">浏览器登录态快捷导入</span>
-          </div>
-          <div className="flex flex-1 flex-col p-4">
-            <p className="mb-2.5 text-[12px] leading-relaxed text-[#86868B]">
-              部分站点需浏览器整串 Cookie 鉴权。粘贴后自动备份并写入 <code>checkin_config.json</code>。
-            </p>
-            <textarea
-              value={cookieTxt}
-              onChange={(e) => setCookieTxt(e.target.value)}
-              rows={5}
-              placeholder="new_api_refresh=...; new_api_has_session=1"
-              className="w-full flex-1 resize-y rounded-xl border border-black/[0.09] bg-black/[0.03] p-2.5 font-mono text-[12px] outline-none focus:border-[#007AFF] focus:bg-white focus:ring-2 focus:ring-[#007AFF]/20 dark:border-white/[0.11] dark:bg-white/[0.05] dark:focus:bg-[#2C2C2E]"
-            />
-            <div className="mt-3 flex justify-end">
-              <button type="button" className="btn-apple-primary" onClick={() => void saveCookie()}>
-                保存 Cookie
-              </button>
-            </div>
-          </div>
-        </div>
       </div>
 
-      {/* Manual Captcha Panel */}
+      {/* Collapsible Manual Captcha Panel */}
       {showManual && (
         <div className="apple-card overflow-hidden">
-          <div className="flex flex-wrap items-center gap-2 border-b border-black/[0.06] px-4 py-3 dark:border-white/[0.07]">
-            <div className="flex items-baseline gap-2">
-              <h3 className="text-[14px] font-semibold">需人工过码站点</h3>
-              <span className="text-[11.5px] text-[#86868B]">
-                {filteredManual.length} / {manualCount} 个站需手动处理
-              </span>
+          <div className="flex flex-wrap items-center gap-2 border-b border-hairline/70 px-4 py-3">
+            <div>
+              <h3 className="text-[14px] font-semibold text-ink">需人工过码站点</h3>
+              <p className="text-[11.5px] text-muted">
+                {filteredManual.length} / {manualCount} 个站点需要浏览器验证码或手动登录
+              </p>
             </div>
             <div className="flex-1" />
-            <label className="flex h-[29px] w-44 items-center gap-1.5 rounded-[8px] border border-black/[0.08] bg-white px-2.5 text-[#86868B] dark:border-white/[0.1] dark:bg-[#2C2C2E]">
+            <label className="flex h-[30px] w-48 items-center gap-1.5 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 text-muted">
               <Search size={13} />
               <input
                 type="search"
                 value={manualQ}
                 onChange={(e) => setManualQ(e.target.value)}
                 placeholder="过滤站点"
-                className="min-w-0 flex-1 bg-transparent text-[12px] text-[#1D1D1F] outline-none dark:text-[#F5F5F7]"
+                className="min-w-0 flex-1 bg-transparent text-[12px] text-ink outline-none"
               />
             </label>
             <button type="button" className="btn-apple-secondary text-[11.5px]" onClick={() => setShowManual(false)}>
               收起
             </button>
           </div>
-          <div className="max-h-[320px] overflow-auto">
+          <div className="max-h-[300px] overflow-auto">
             {!filteredManual.length ? (
-              <EmptyState title="没有需要人工过码的站点" desc="今天该签的都已完成" />
+              <EmptyState title="没有需要人工过码的站点" desc="今天需手工验证的站点已清空" />
             ) : (
               <table className="w-full border-collapse text-[12.5px]">
                 <thead>
-                  <tr className="border-b border-black/[0.07] text-left text-[11px] font-semibold text-[#86868B] dark:border-white/[0.08]">
-                    <th className="sticky top-0 bg-white px-4 py-2 dark:bg-[#1C1C1E]">站点</th>
-                    <th className="sticky top-0 bg-white px-3 py-2 dark:bg-[#1C1C1E]">账号</th>
-                    <th className="sticky top-0 bg-white px-3 py-2 dark:bg-[#1C1C1E]">密码</th>
-                    <th className="sticky top-0 bg-white px-3 py-2 dark:bg-[#1C1C1E]">原因</th>
-                    <th className="sticky top-0 bg-white px-4 py-2 text-right dark:bg-[#1C1C1E]"></th>
+                  <tr className="border-b border-hairline/75 text-left text-[11px] font-semibold text-muted">
+                    <th className="sticky top-0 bg-surface px-4 py-2">站点与登录入口</th>
+                    <th className="sticky top-0 bg-surface px-3 py-2">账号</th>
+                    <th className="sticky top-0 bg-surface px-3 py-2">密码</th>
+                    <th className="sticky top-0 bg-surface px-3 py-2">拦截原因</th>
+                    <th className="sticky top-0 bg-surface px-4 py-2 text-right">操作</th>
                   </tr>
                 </thead>
                 <tbody>
                   {filteredManual.map((x) => (
-                    <tr
-                      key={x.name}
-                      className="border-b border-black/[0.05] last:border-b-0 dark:border-white/[0.05]"
-                    >
+                    <tr key={x.name} className="border-b border-hairline/45 last:border-b-0 hover:bg-elevated/55">
                       <td className="px-4 py-2">
-                        <div className="font-semibold">{x.name}</div>
-                        <div className="font-mono text-[11px] text-[#86868B]">{x.login_page || ''}</div>
+                        <div className="font-semibold text-ink">{x.name}</div>
+                        <div className="font-mono text-[11px] text-muted">{x.login_page || ''}</div>
                       </td>
-                      <td className="px-3 py-2 font-mono text-[12px]">{x.username || ''}</td>
-                      <td className="px-3 py-2 font-mono text-[12px] text-[#86868B]">{x.password || ''}</td>
-                      <td className="max-w-[200px] truncate px-3 py-2 text-[#86868B]">{x.reason || ''}</td>
+                      <td className="px-3 py-2 font-mono text-[12px] text-ink">{x.username || ''}</td>
+                      <td className="px-3 py-2 font-mono text-[12px] text-muted">{x.password || ''}</td>
+                      <td className="max-w-[200px] truncate px-3 py-2 text-muted">{x.reason || ''}</td>
                       <td className="px-4 py-2 text-right">
                         <button
                           type="button"
                           className="btn-apple-secondary text-[11.5px]"
                           onClick={() => void openExternalUrl(x.login_page || '')}
                         >
-                          打开登录页
+                          <ExternalLink size={12} /> 打开登录页
                         </button>
                       </td>
                     </tr>
@@ -350,10 +456,10 @@ export function CheckinPage({
 
       {/* Paginated Site Inventory */}
       <div className="apple-card overflow-hidden">
-        <div className="flex flex-wrap items-center gap-2 border-b border-black/[0.06] px-4 py-3 dark:border-white/[0.07]">
-          <div className="flex items-baseline gap-2">
-            <h3 className="text-[14px] font-semibold">签到站点清单</h3>
-            <span className="text-[11.5px] text-[#86868B]">{fmtInt(siteTotal)} 个站</span>
+        <div className="flex flex-wrap items-center gap-2.5 border-b border-hairline/70 px-4 py-3">
+          <div>
+            <h3 className="text-[14px] font-semibold text-ink">签到站点清单</h3>
+            <p className="text-[11.5px] text-muted">共 {fmtInt(siteTotal)} 个匹配站点 · 支持单站立即补签</p>
           </div>
           <div className="flex-1" />
           <SegmentedControl
@@ -370,7 +476,7 @@ export function CheckinPage({
               { value: 'gateway', label: '转发组' },
             ]}
           />
-          <label className="flex h-[29px] w-44 items-center gap-1.5 rounded-[8px] border border-black/[0.08] bg-white px-2.5 text-[#86868B] dark:border-white/[0.1] dark:bg-[#2C2C2E]">
+          <label className="flex h-[30px] w-44 items-center gap-1.5 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 text-muted">
             <Search size={13} />
             <input
               type="search"
@@ -380,40 +486,43 @@ export function CheckinPage({
                 setSiteOffset(0);
               }}
               placeholder="搜索站点名"
-              className="min-w-0 flex-1 bg-transparent text-[12px] text-[#1D1D1F] outline-none dark:text-[#F5F5F7]"
+              className="min-w-0 flex-1 bg-transparent text-[12px] text-ink outline-none"
             />
           </label>
         </div>
 
-        <div className="max-h-[420px] overflow-auto">
+        <div className="max-h-[430px] overflow-auto">
           {!sites.length ? (
-            <EmptyState title="没有匹配的签到站点" desc="换个筛选标签或关键词试试" />
+            <EmptyState title="没有匹配的签到站点" desc="尝试切换筛选条件或清除搜索关键词" />
           ) : (
             <table className="w-full border-collapse text-[12.5px]">
               <thead>
-                <tr className="border-b border-black/[0.07] text-left text-[11px] font-semibold text-[#86868B] dark:border-white/[0.08]">
-                  <th className="sticky top-0 bg-white px-4 py-2.5 dark:bg-[#1C1C1E]">站点</th>
-                  <th className="sticky top-0 bg-white px-3 py-2.5 dark:bg-[#1C1C1E]">域名</th>
-                  <th className="sticky top-0 bg-white px-3 py-2.5 dark:bg-[#1C1C1E]">类型</th>
-                  <th className="sticky top-0 bg-white px-3 py-2.5 text-right dark:bg-[#1C1C1E]">账号</th>
-                  <th className="sticky top-0 bg-white px-3 py-2.5 dark:bg-[#1C1C1E]">状态</th>
-                  <th className="sticky top-0 bg-white px-3 py-2.5 dark:bg-[#1C1C1E]">上次消息</th>
-                  <th className="sticky top-0 bg-white px-4 py-2.5 text-right dark:bg-[#1C1C1E]">冷却</th>
+                <tr className="border-b border-hairline/75 text-left text-[11px] font-semibold text-muted">
+                  <th className="sticky top-0 bg-surface px-4 py-2.5">站点</th>
+                  <th className="sticky top-0 bg-surface px-3 py-2.5">域名</th>
+                  <th className="sticky top-0 bg-surface px-3 py-2.5">类型</th>
+                  <th className="sticky top-0 bg-surface px-3 py-2.5 text-right">账号</th>
+                  <th className="sticky top-0 bg-surface px-3 py-2.5">今日状态</th>
+                  <th className="sticky top-0 bg-surface px-3 py-2.5">上次消息</th>
+                  <th className="sticky top-0 bg-surface px-3 py-2.5 text-right">冷却</th>
+                  <th className="sticky top-0 bg-surface px-4 py-2.5 text-right">单站操作</th>
                 </tr>
               </thead>
               <tbody>
                 {sites.map((x) => (
                   <tr
                     key={x.name}
-                    className="border-b border-black/[0.05] transition hover:bg-black/[0.03] last:border-b-0 dark:border-white/[0.05] dark:hover:bg-white/[0.04]"
+                    className="border-b border-hairline/45 transition last:border-b-0 hover:bg-elevated/55"
                   >
-                    <td className="max-w-[180px] truncate px-4 py-2 font-semibold">{x.name}</td>
-                    <td className="max-w-[180px] truncate px-3 py-2 font-mono text-[11.5px] text-[#86868B]">
+                    <td className="max-w-[170px] truncate px-4 py-2.5 font-semibold text-ink">{x.name}</td>
+                    <td className="max-w-[170px] truncate px-3 py-2.5 font-mono text-[11.5px] text-muted">
                       {(x.base_url || '').replace(/^https?:\/\//, '')}
                     </td>
-                    <td className="px-3 py-2 text-[#86868B]">{x.type}</td>
-                    <td className="px-3 py-2 text-right tabular-nums">{x.accounts}</td>
-                    <td className="px-3 py-2">
+                    <td className="px-3 py-2.5">
+                      <Pill>{x.type || 'new-api'}</Pill>
+                    </td>
+                    <td className="px-3 py-2.5 text-right font-mono tabular-nums text-ink">{x.accounts}</td>
+                    <td className="px-3 py-2.5">
                       {x.skip ? (
                         <Pill>今日跳过</Pill>
                       ) : x.done_today ? (
@@ -424,9 +533,20 @@ export function CheckinPage({
                         <Pill tone="warn">待跑</Pill>
                       )}
                     </td>
-                    <td className="max-w-[220px] truncate px-3 py-2 text-[#86868B]">{x.msg || ''}</td>
-                    <td className="px-4 py-2 text-right text-[#86868B] tabular-nums">
-                      {x.cool_left_s > 0 ? `${Math.round(x.cool_left_s / 60)} 分` : '—'}
+                    <td className="max-w-[210px] truncate px-3 py-2.5 text-muted">{x.msg || '—'}</td>
+                    <td className="px-3 py-2.5 text-right font-mono tabular-nums text-muted">
+                      {x.cool_left_s > 0 ? `${Math.round(x.cool_left_s / 60)}m` : '—'}
+                    </td>
+                    <td className="px-4 py-2.5 text-right">
+                      <button
+                        type="button"
+                        disabled={runningSite === x.name || !!status?.running}
+                        onClick={() => void runCheckin([x.name])}
+                        className="btn-apple-ghost px-2 py-1 text-[11.5px] text-sky-500 hover:text-sky-600"
+                      >
+                        <RotateCw size={12} className={runningSite === x.name ? 'animate-spin' : ''} />
+                        {runningSite === x.name ? '执行中' : '重签'}
+                      </button>
                     </td>
                   </tr>
                 ))}
@@ -435,9 +555,9 @@ export function CheckinPage({
           )}
         </div>
 
-        <div className="flex items-center justify-between border-t border-black/[0.06] px-4 py-2.5 text-[12px] text-[#86868B] tabular-nums dark:border-white/[0.07]">
+        <div className="flex items-center justify-between border-t border-hairline/70 px-4 py-2.5 text-[12px] text-muted tabular-nums">
           <span>
-            {sites.length ? `第 ${siteOffset + 1}–${siteOffset + sites.length} 条` : '0 条'}
+            {sites.length ? `第 ${siteOffset + 1}–${siteOffset + sites.length} 条 · 共 ${fmtInt(siteTotal)} 站` : '0 条'}
           </span>
           <div className="flex gap-2">
             <button
@@ -459,6 +579,52 @@ export function CheckinPage({
           </div>
         </div>
       </div>
+
+      {/* Cookie Import Modal */}
+      {showCookieModal && (
+        <div
+          className="fixed inset-0 z-[75] grid place-items-center bg-black/40 p-4 backdrop-blur-sm"
+          onClick={() => setShowCookieModal(false)}
+        >
+          <div
+            className="apple-glass w-full max-w-[480px] rounded-2xl p-5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <KeyRound size={16} className="text-amber-500" />
+                <h3 className="text-[15px] font-semibold text-ink">导入站点 Cookie 凭据</h3>
+              </div>
+              <button
+                type="button"
+                className="btn-apple-ghost p-1"
+                onClick={() => setShowCookieModal(false)}
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <p className="mt-1.5 text-[12px] leading-relaxed text-muted">
+              部分站点使用浏览器会话或过盾 Cookie 鉴权。粘贴后自动备份并写入 <code>checkin_config.json</code>。
+            </p>
+            <textarea
+              value={cookieTxt}
+              onChange={(e) => setCookieTxt(e.target.value)}
+              rows={5}
+              autoFocus
+              placeholder="new_api_refresh=...; new_api_has_session=1"
+              className="mt-3 w-full resize-y rounded-xl border border-hairline bg-elevated/80 p-3 font-mono text-[12px] text-ink outline-none focus:border-sky-500 focus:bg-surface focus:ring-2 focus:ring-sky-500/20"
+            />
+            <div className="mt-4 flex justify-end gap-2">
+              <button type="button" className="btn-apple-ghost" onClick={() => setShowCookieModal(false)}>
+                取消
+              </button>
+              <button type="button" className="btn-apple-primary" onClick={() => void saveCookie()}>
+                保存并写入
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

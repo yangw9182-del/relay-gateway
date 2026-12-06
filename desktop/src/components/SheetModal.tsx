@@ -67,11 +67,11 @@ export function SheetModal({
         className="apple-glass w-full max-w-[400px] rounded-2xl p-5"
         onClick={(e) => e.stopPropagation()}
       >
-        <h3 className="text-[15.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
+        <h3 className="text-[15.5px] font-semibold text-ink">
           {config.title}
         </h3>
         {config.desc && (
-          <p className="mt-1.5 text-[12.5px] leading-relaxed text-[#515154] dark:text-[#AEAEB2]">
+          <p className="mt-1.5 text-[12.5px] leading-relaxed text-muted">
             {config.desc}
           </p>
         )}
@@ -94,7 +94,7 @@ export function SheetModal({
                   }
                 }}
                 placeholder={f.placeholder || ''}
-                className="h-8 w-full rounded-[9px] border border-black/[0.1] bg-black/[0.03] px-3 font-mono text-[12.5px] text-[#1D1D1F] outline-none focus:border-[#007AFF] focus:bg-white focus:ring-2 focus:ring-[#007AFF]/20 dark:border-white/[0.12] dark:bg-white/[0.06] dark:text-[#F5F5F7] dark:focus:border-[#0A84FF] dark:focus:bg-[#2C2C2E]"
+                className="h-8 w-full rounded-[9px] border border-hairline bg-elevated/80 px-3 font-mono text-[12.5px] text-ink outline-none focus:border-sky-500 focus:bg-surface focus:ring-2 focus:ring-sky-500/20"
               />
             </div>
           ))}

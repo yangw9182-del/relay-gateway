@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import { CircleCheck, Globe, Network, RefreshCw, Shield } from 'lucide-react';
+import { Bar, BarChart, CartesianGrid, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { api, getEntryKey, post } from '../lib/api';
 import { fmtClock, fmtCompact, fmtInt, fmtMs } from '../lib/format';
 import type { ProxyStateResponse } from '../types';
-import { EmptyState, Pill, SegmentedControl } from '../components/Controls';
+import { EmptyState, Pill, SegmentedControl, StatCard } from '../components/Controls';
 
 export function PoolPage({
   onToast,
@@ -31,7 +32,7 @@ export function PoolPage({
 
   const requireKey = () => {
     if (!getEntryKey()) {
-      onToast('请先设置入口密钥', 'warn');
+      onToast('请先设置网关入口密钥', 'warn');
       onAskKey();
       return false;
     }
@@ -42,7 +43,7 @@ export function PoolPage({
     if (!requireKey()) return;
     try {
       await post('/api/proxy/scope', { scope });
-      onToast('出口范围已切换');
+      onToast('出口区域作用域已更新');
       await load();
     } catch (e: any) {
       onToast(e?.message || '切换失败', 'bad');
@@ -103,63 +104,64 @@ export function PoolPage({
   const s = data?.stats;
   const badN = Math.max(0, (s?.total || 0) - (s?.alive || 0));
   const countries = s?.countries || [];
-  const maxC = Math.max(1, ...countries.map((c) => c.n || 0));
-
-  const cards = [
-    { label: '代理库存', val: fmtCompact(s?.total), sub: '含待验证节点', icon: Globe },
-    {
-      label: '可用出口',
-      val: fmtCompact(s?.alive),
-      sub: '已通过延迟验证',
-      icon: CircleCheck,
-      ok: (s?.alive || 0) > 0,
-    },
-    { label: '国内出口', val: fmtCompact(s?.cn), sub: 'CN 地区节点', icon: Network },
-    { label: '海外出口', val: fmtCompact(s?.foreign), sub: '非 CN 地区节点', icon: Globe },
-    { label: '拉黑 / 冷却', val: fmtCompact(badN), sub: '暂不参与挑选', icon: Shield },
-    {
-      label: '末次拉取',
-      val: s?.last_refresh ? fmtClock(s.last_refresh * 1000) : '—',
-      sub: '每 30 分钟自动同步',
-      icon: RefreshCw,
-      small: true,
-    },
-  ];
+  const topCountries = countries.slice(0, 10).map((c) => ({
+    code: c.code || '未知',
+    n: c.n,
+  }));
 
   return (
     <div className="space-y-4">
-      <div>
-        <h1 className="text-[20px] font-bold tracking-tight">代理池</h1>
-        <p className="text-[12px] text-[#86868B]">出口库存、地区分布与节点测速</p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-[20px] font-bold tracking-tight text-ink">代理出口池</h1>
+          <p className="text-[12px] text-muted">节点库存、国家分布与延迟测速管理</p>
+        </div>
+        <div className="flex gap-2">
+          <button
+            type="button"
+            className="btn-apple-secondary"
+            disabled={busyFetch}
+            onClick={() => void runFetch(false)}
+          >
+            <RefreshCw size={13.5} className={busyFetch ? 'animate-spin' : ''} />
+            {busyFetch ? '拉取中…' : '拉取新出口'}
+          </button>
+          <button
+            type="button"
+            className="btn-apple-primary"
+            disabled={busyVerify}
+            onClick={() => void runFetch(true)}
+          >
+            {busyVerify ? '测速中…' : '测速验证'}
+          </button>
+        </div>
       </div>
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-        {cards.map((c) => {
-          const Icon = c.icon;
-          return (
-            <div key={c.label} className="apple-card flex flex-col gap-1.5 px-4 py-3.5">
-              <div className="flex items-center justify-between">
-                <span className="text-[12px] font-medium text-[#86868B]">{c.label}</span>
-                <Icon size={15} className={c.ok ? 'text-[#34C759]' : 'text-[#86868B]'} />
-              </div>
-              <div
-                className={`${c.small ? 'font-mono text-[17px]' : 'text-[23px]'} font-bold tabular-nums ${
-                  c.ok ? 'text-[#1F9D3A] dark:text-[#30D158]' : ''
-                }`}
-              >
-                {c.val}
-              </div>
-              <div className="text-[11.5px] text-[#86868B]">{c.sub}</div>
-            </div>
-          );
-        })}
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+        <StatCard label="代理库存" value={fmtCompact(s?.total)} hint="含待验证节点" tone="slate" icon={Globe} />
+        <StatCard
+          label="可用出口"
+          value={fmtCompact(s?.alive)}
+          hint="已通过延迟校验"
+          tone={(s?.alive || 0) > 0 ? 'green' : 'amber'}
+          icon={CircleCheck}
+        />
+        <StatCard label="国内出口 (CN)" value={fmtCompact(s?.cn)} hint="国内节点总数" tone="blue" icon={Network} />
+        <StatCard label="海外出口" value={fmtCompact(s?.foreign)} hint="非 CN 地域节点" tone="violet" icon={Globe} />
+        <StatCard
+          label="冷却 / 待测"
+          value={fmtCompact(badN)}
+          hint={s?.last_refresh ? `同步于 ${fmtClock(s.last_refresh * 1000)}` : '每 30 分钟同步'}
+          tone="amber"
+          icon={Shield}
+        />
       </div>
 
       <div className="apple-card overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-black/[0.06] px-4 py-3 dark:border-white/[0.07]">
-          <div className="flex items-baseline gap-2">
-            <h3 className="text-[14px] font-semibold">出口区域与国家分布</h3>
-            <span className="text-[11.5px] text-[#86868B]">仅使用所选地区的出口节点，降低上游风控拦截</span>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline/70 px-4 py-3">
+          <div>
+            <h3 className="text-[14px] font-semibold text-ink">出口地域与国家 Top 10</h3>
+            <p className="text-[11.5px] text-muted">仅调度所选作用域出口，减少上游异常风控</p>
           </div>
           <SegmentedControl
             value={data?.scope || 'cn'}
@@ -173,23 +175,33 @@ export function PoolPage({
           />
         </div>
         <div className="p-4">
-          {!countries.length ? (
-            <EmptyState title="暂无地区分布数据" desc="点击下方「测速验证」后会自动识别出口国家" />
+          {!topCountries.length ? (
+            <EmptyState title="暂无地区分布数据" desc="点击右上角「测速验证」后自动识别节点所在地区" />
           ) : (
-            <div className="flex flex-wrap gap-2">
-              {countries.map((c) => (
-                <span
-                  key={c.code || 'unknown'}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-black/[0.05] px-2.5 py-1 text-[11.5px] dark:bg-white/[0.08]"
-                >
-                  <b className="font-semibold">{c.code === '' ? '未知' : c.code}</b>
-                  <span className="text-[#86868B] tabular-nums">{fmtInt(c.n)}</span>
-                  <span
-                    className="block h-1 rounded-full bg-[#007AFF]/70"
-                    style={{ width: `${Math.max(4, (c.n / maxC) * 34)}px` }}
+            <div className="h-[190px]">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={topCountries} margin={{ top: 6, right: 12, left: -14, bottom: 0 }} barCategoryGap="24%">
+                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(128,128,145,0.16)" vertical={false} />
+                  <XAxis dataKey="code" tick={{ fontSize: 11, fill: 'rgb(var(--c-muted))' }} axisLine={false} tickLine={false} />
+                  <YAxis tick={{ fontSize: 11, fill: 'rgb(var(--c-muted))' }} axisLine={false} tickLine={false} allowDecimals={false} />
+                  <Tooltip
+                    cursor={{ fill: 'rgba(128,128,145,0.08)' }}
+                    contentStyle={{
+                      borderRadius: 12,
+                      border: '1px solid rgb(var(--c-border))',
+                      backgroundColor: 'rgb(var(--c-surface))',
+                      color: 'rgb(var(--c-ink))',
+                      fontSize: 12,
+                    }}
+                    formatter={(v: any) => [fmtInt(Number(v)) + ' 节点', '数量']}
                   />
-                </span>
-              ))}
+                  <Bar dataKey="n" radius={[5, 5, 0, 0]} maxBarSize={36}>
+                    {topCountries.map((_, idx) => (
+                      <Cell key={idx} fill={idx === 0 ? '#10b981' : '#0ea5e9'} fillOpacity={0.85} />
+                    ))}
+                  </Bar>
+                </BarChart>
+              </ResponsiveContainer>
             </div>
           )}
         </div>
@@ -197,38 +209,33 @@ export function PoolPage({
 
       {(data?.blocked || []).length > 0 && (
         <div className="apple-card overflow-hidden">
-          <div className="flex items-center justify-between border-b border-black/[0.06] px-4 py-3 dark:border-white/[0.07]">
-            <div className="flex items-baseline gap-2">
-              <h3 className="text-[14px] font-semibold">冷却中的出口</h3>
-              <span className="text-[11.5px] text-[#86868B]">
-                {fmtInt(data?.blocked.length)} 个出口处于冷却期
-              </span>
+          <div className="flex items-center justify-between border-b border-hairline/70 px-4 py-3">
+            <div>
+              <h3 className="text-[14px] font-semibold text-ink">冷却中出口</h3>
+              <p className="text-[11.5px] text-muted">{fmtInt(data?.blocked.length)} 个节点暂不参与选择</p>
             </div>
             <button type="button" className="btn-apple-secondary text-[11.5px]" onClick={() => void unblockAll()}>
               全部解除
             </button>
           </div>
-          <div className="max-h-[260px] overflow-auto">
+          <div className="max-h-[240px] overflow-auto">
             <table className="w-full border-collapse text-[12.5px]">
               <thead>
-                <tr className="border-b border-black/[0.07] text-left text-[11px] font-semibold text-[#86868B] dark:border-white/[0.08]">
-                  <th className="sticky top-0 bg-white px-4 py-2 dark:bg-[#1C1C1E]">出口地址</th>
-                  <th className="sticky top-0 bg-white px-3 py-2 dark:bg-[#1C1C1E]">国家</th>
-                  <th className="sticky top-0 bg-white px-3 py-2 text-right dark:bg-[#1C1C1E]">连续失败</th>
-                  <th className="sticky top-0 bg-white px-3 py-2 dark:bg-[#1C1C1E]">解除时间</th>
-                  <th className="sticky top-0 bg-white px-4 py-2 text-right dark:bg-[#1C1C1E]"></th>
+                <tr className="border-b border-hairline/75 text-left text-[11px] font-semibold text-muted">
+                  <th className="sticky top-0 bg-surface px-4 py-2">出口地址</th>
+                  <th className="sticky top-0 bg-surface px-3 py-2">国家</th>
+                  <th className="sticky top-0 bg-surface px-3 py-2 text-right">连续失败</th>
+                  <th className="sticky top-0 bg-surface px-3 py-2">解除时间</th>
+                  <th className="sticky top-0 bg-surface px-4 py-2 text-right"></th>
                 </tr>
               </thead>
               <tbody>
                 {data?.blocked.map((r) => (
-                  <tr
-                    key={r.url}
-                    className="border-b border-black/[0.05] last:border-b-0 dark:border-white/[0.05]"
-                  >
-                    <td className="max-w-[260px] truncate px-4 py-2 font-mono">{r.url}</td>
+                  <tr key={r.url} className="border-b border-hairline/45 last:border-b-0">
+                    <td className="max-w-[260px] truncate px-4 py-2 font-mono text-ink">{r.url}</td>
                     <td className="px-3 py-2">{r.country ? <Pill tone="info">{r.country}</Pill> : '—'}</td>
-                    <td className="px-3 py-2 text-right tabular-nums">{fmtInt(r.fail_streak)}</td>
-                    <td className="px-3 py-2 font-mono text-[#86868B]">{fmtClock(r.bad_until * 1000)}</td>
+                    <td className="px-3 py-2 text-right tabular-nums text-ink">{fmtInt(r.fail_streak)}</td>
+                    <td className="px-3 py-2 font-mono text-muted">{fmtClock(r.bad_until * 1000)}</td>
                     <td className="px-4 py-2 text-right">
                       <button
                         type="button"
@@ -247,80 +254,57 @@ export function PoolPage({
       )}
 
       <div className="apple-card overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-black/[0.06] px-4 py-3 dark:border-white/[0.07]">
-          <div className="flex items-baseline gap-2">
-            <h3 className="text-[14px] font-semibold">出口节点样本</h3>
-            <span className="text-[11.5px] text-[#86868B]">
-              末次测速 {s?.last_verify ? fmtClock(s.last_verify * 1000) : '—'}
-            </span>
-          </div>
-          <div className="flex gap-2">
-            <button
-              type="button"
-              className="btn-apple-secondary text-[12px]"
-              disabled={busyFetch}
-              onClick={() => void runFetch(false)}
-            >
-              {busyFetch ? '拉取中…' : '拉取新出口'}
-            </button>
-            <button
-              type="button"
-              className="btn-apple-primary text-[12px]"
-              disabled={busyVerify}
-              onClick={() => void runFetch(true)}
-            >
-              {busyVerify ? '测速中…' : '测速验证'}
-            </button>
-          </div>
+        <div className="flex items-center justify-between border-b border-hairline/70 px-4 py-3">
+          <h3 className="text-[14px] font-semibold text-ink">活跃出口节点样本</h3>
+          <span className="text-[11.5px] text-muted">
+            末次测速 {s?.last_verify ? fmtClock(s.last_verify * 1000) : '—'}
+          </span>
         </div>
-        <div className="max-h-[400px] overflow-auto">
+        <div className="max-h-[380px] overflow-auto">
           {!(data?.samples || []).length ? (
-            <EmptyState title="代理池中暂无样本" desc="点击「拉取新出口」从公开源抓取节点" />
+            <EmptyState title="代理池暂无可用样本" desc="点击右上角「拉取新出口」后测速入库" />
           ) : (
             <table className="w-full border-collapse text-[12.5px]">
               <thead>
-                <tr className="border-b border-black/[0.07] text-left text-[11px] font-semibold text-[#86868B] dark:border-white/[0.08]">
-                  <th className="sticky top-0 bg-white px-4 py-2.5 dark:bg-[#1C1C1E]">出口地址</th>
-                  <th className="sticky top-0 bg-white px-3 py-2.5 dark:bg-[#1C1C1E]">协议</th>
-                  <th className="sticky top-0 bg-white px-3 py-2.5 dark:bg-[#1C1C1E]">国家</th>
-                  <th className="sticky top-0 bg-white px-3 py-2.5 dark:bg-[#1C1C1E]">地域</th>
-                  <th className="sticky top-0 bg-white px-3 py-2.5 text-right dark:bg-[#1C1C1E]">延迟</th>
-                  <th className="sticky top-0 bg-white px-3 py-2.5 text-right dark:bg-[#1C1C1E]">失败</th>
-                  <th className="sticky top-0 bg-white px-3 py-2.5 dark:bg-[#1C1C1E]">来源</th>
-                  <th className="sticky top-0 bg-white px-4 py-2.5 text-right dark:bg-[#1C1C1E]"></th>
+                <tr className="border-b border-hairline/75 text-left text-[11px] font-semibold text-muted">
+                  <th className="sticky top-0 bg-surface px-4 py-2.5">出口地址</th>
+                  <th className="sticky top-0 bg-surface px-3 py-2.5">协议</th>
+                  <th className="sticky top-0 bg-surface px-3 py-2.5">国家</th>
+                  <th className="sticky top-0 bg-surface px-3 py-2.5">地域</th>
+                  <th className="sticky top-0 bg-surface px-3 py-2.5 text-right">延迟</th>
+                  <th className="sticky top-0 bg-surface px-3 py-2.5 text-right">失败</th>
+                  <th className="sticky top-0 bg-surface px-3 py-2.5">来源</th>
+                  <th className="sticky top-0 bg-surface px-4 py-2.5 text-right"></th>
                 </tr>
               </thead>
               <tbody>
                 {data?.samples.map((r) => {
-                  const reg =
-                    r.region === 'cn' ? '国内' : r.region === 'foreign' ? '海外' : '未知';
+                  const reg = r.region === 'cn' ? '国内' : r.region === 'foreign' ? '海外' : '未知';
                   const ms = r.latency_ms || 0;
                   const msCls =
                     ms > 0 && ms < 350
-                      ? 'text-[#1F9D3A] dark:text-[#30D158]'
+                      ? 'text-emerald-600 dark:text-emerald-400'
                       : ms < 1000
-                        ? 'text-[#C77700] dark:text-[#FF9F0A]'
-                        : 'text-[#86868B]';
+                        ? 'text-amber-600 dark:text-amber-400'
+                        : 'text-muted';
                   return (
                     <tr
                       key={r.url}
-                      className="border-b border-black/[0.05] transition hover:bg-black/[0.03] last:border-b-0 dark:border-white/[0.05] dark:hover:bg-white/[0.04]"
+                      className="border-b border-hairline/45 transition last:border-b-0 hover:bg-elevated/55"
                     >
-                      <td className="max-w-[260px] truncate px-4 py-2 font-mono">{r.url}</td>
+                      <td className="max-w-[260px] truncate px-4 py-2 font-mono text-ink">{r.url}</td>
                       <td className="px-3 py-2">
                         <Pill>{(r.scheme || 'http').toUpperCase()}</Pill>
                       </td>
                       <td className="px-3 py-2">
-                        {r.country ? <Pill tone="info">{r.country}</Pill> : <span className="text-[#86868B]">—</span>}
+                        {r.country ? <Pill tone="info">{r.country}</Pill> : <span className="text-muted">—</span>}
                       </td>
-                      <td className="px-3 py-2 text-[#86868B]">{reg}</td>
+                      <td className="px-3 py-2 text-muted">{reg}</td>
                       <td className={`px-3 py-2 text-right font-mono tabular-nums ${msCls}`}>
                         {fmtMs(r.latency_ms)}
                       </td>
-                      <td className="px-3 py-2 text-right tabular-nums text-[#86868B]">
-                        {fmtInt(r.fail_streak)}
-                      </td>
-                      <td className="max-w-[140px] truncate px-3 py-2 text-[#86868B]">{r.source || ''}</td>
+                      <td className="px-3 py-2 text-right tabular-nums text-muted">{fmtInt(r.fail_streak)}</td>
+                      <td className="max-w-[140px] truncate px-3 py-2 text-muted">{r.source || ''}</td>
                       <td className="px-4 py-2 text-right">
                         <button
                           type="button"

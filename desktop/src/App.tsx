@@ -10,6 +10,7 @@ import {
   syncTrayTooltip,
 } from './lib/api';
 import { fmtClock, fmtCompact } from './lib/format';
+import { applyTheme, cycleNextTheme, getSavedTheme, type ThemeId } from './lib/themes';
 import type { SeriesBucket, StatsResponse, ViewKey } from './types';
 import { TitleBar } from './components/TitleBar';
 import { Sidebar } from './components/Sidebar';
@@ -30,9 +31,11 @@ export default function App() {
     const saved = localStorage.getItem('rg.view') as ViewKey | null;
     return saved || 'overview';
   });
-  const [dark, setDark] = useState<boolean>(() =>
-    document.documentElement.classList.contains('dark')
-  );
+  const [themeId, setThemeId] = useState<ThemeId>(() => {
+    const initial = getSavedTheme();
+    applyTheme(initial);
+    return initial;
+  });
   const [listenAddr, setListenAddr] = useState('127.0.0.1:8788');
   const [stats, setStats] = useState<StatsResponse | null>(null);
   const [series, setSeries] = useState<SeriesBucket[]>([]);
@@ -57,14 +60,22 @@ export default function App() {
     );
   }, []);
 
-  const toggleTheme = useCallback(() => {
-    setDark((prev) => {
-      const next = !prev;
-      document.documentElement.classList.toggle('dark', next);
-      localStorage.setItem('rg.theme', next ? 'dark' : 'light');
-      return next;
+  const selectTheme = useCallback(
+    (id: ThemeId) => {
+      const def = applyTheme(id);
+      setThemeId(def.id);
+      toast(`外观已切换为「${def.name}」`);
+    },
+    [toast]
+  );
+
+  const cycleTheme = useCallback(() => {
+    setThemeId((prev) => {
+      const def = cycleNextTheme(prev);
+      toast(`外观已切换为「${def.name}」`);
+      return def.id;
     });
-  }, []);
+  }, [toast]);
 
   const selectView = useCallback((v: ViewKey) => {
     setView(v);
@@ -119,8 +130,8 @@ export default function App() {
 
   const askKey = useCallback(() => {
     setSheet({
-      title: '设置入口密钥',
-      desc: '写操作与受保护接口将使用此 Bearer Token；留空确认则清除本地保存的密钥。',
+      title: '设置网关入口密钥',
+      desc: '写操作与受保护管理接口将携带此 Bearer Token；清空确认则清除本地保存的密钥。',
       fields: [
         {
           id: 'key',
@@ -140,9 +151,13 @@ export default function App() {
   }, [toast, loadStats]);
 
   const runAction = useCallback(
-    async (act: 'reload' | 'fetch' | 'verify' | 'test' | 'rebind' | 'recheck') => {
+    async (act: 'reload' | 'fetch' | 'verify' | 'test' | 'rebind' | 'recheck' | 'checkin') => {
       if (act === 'test') {
         selectView('settings');
+        return;
+      }
+      if (act === 'checkin') {
+        selectView('checkin');
         return;
       }
       if (!getEntryKey()) {
@@ -223,7 +238,7 @@ export default function App() {
         void runAction('reload');
       } else if (e.altKey && e.key.toLowerCase() === 't') {
         e.preventDefault();
-        toggleTheme();
+        cycleTheme();
       } else if (e.key === 'Escape') {
         if (sheet) setSheet(null);
         else if (paletteOpen) setPaletteOpen(false);
@@ -232,36 +247,36 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [inspGid, paletteOpen, runAction, sheet, toggleTheme]);
+  }, [cycleTheme, inspGid, paletteOpen, runAction, sheet]);
 
   const paletteCommands: PaletteCommand[] = useMemo(
     () => [
-      { title: '概览视图', tag: 'View', run: () => selectView('overview') },
+      { title: '运行概览', tag: 'View', run: () => selectView('overview') },
       { title: '接入站点', tag: 'View', run: () => selectView('groups') },
       { title: '可用模型', tag: 'View', run: () => selectView('models') },
-      { title: '调用记录', tag: 'View', run: () => selectView('logs') },
-      { title: '代理池管理', tag: 'View', run: () => selectView('pool') },
-      { title: '自动签到', tag: 'View', run: () => selectView('checkin') },
-      { title: '设置与自检', tag: 'View', run: () => selectView('settings') },
+      { title: '调用流水', tag: 'View', run: () => selectView('logs') },
+      { title: '签到中心', tag: 'View', run: () => selectView('checkin') },
+      { title: '代理出口池', tag: 'View', run: () => selectView('pool') },
+      { title: '设置与调试', tag: 'View', run: () => selectView('settings') },
       { title: '重新加载配置', tag: 'Run', run: () => void runAction('reload') },
       { title: '拉取新出口 IP', tag: 'Run', run: () => void runAction('fetch') },
       { title: '测速 300 个出口', tag: 'Run', run: () => void runAction('verify') },
       { title: '全部换新出口', tag: 'Run', run: () => void runAction('rebind') },
       { title: '重置冷却与黑名单', tag: 'Run', run: () => void runAction('recheck') },
-      { title: '切换明暗外观', tag: 'Theme', run: toggleTheme },
+      { title: '轮换外观主题', tag: 'Theme', run: cycleTheme },
       { title: '设置入口密钥', tag: 'Auth', run: askKey },
     ],
-    [askKey, runAction, selectView, toggleTheme]
+    [askKey, cycleTheme, runAction, selectView]
   );
 
   const reqOk = stats?.req?.ok || 0;
   const reqFail = stats?.req?.fail || 0;
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#F5F5F7] text-[#1D1D1F] dark:bg-[#0B0B0D] dark:text-[#F5F5F7]">
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-canvas text-ink">
       <TitleBar
         listen={stats?.settings?.listen || listenAddr}
-        dark={dark}
+        themeId={themeId}
         reloading={reloading}
         globalQuery={globalQuery}
         onGlobalQuery={(q) => {
@@ -270,19 +285,29 @@ export default function App() {
         }}
         onOpenPalette={() => setPaletteOpen(true)}
         onReload={() => void runAction('reload')}
-        onToggleTheme={toggleTheme}
+        onCycleTheme={cycleTheme}
         onAskKey={askKey}
+        onToast={(m) => toast(m)}
       />
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        <Sidebar view={view} onSelect={selectView} stats={stats} listen={listenAddr} />
+        <Sidebar
+          view={view}
+          onSelect={selectView}
+          stats={stats}
+          listen={listenAddr}
+          themeId={themeId}
+          onCycleTheme={cycleTheme}
+        />
 
-        <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
           <div className="flex-1 overflow-y-auto px-6 py-5">
-            <div className="mx-auto max-w-[1440px]">
+            <div key={view} className="animate-fade-in mx-auto max-w-[1460px]">
               {view === 'overview' && (
                 <OverviewPage
                   stats={stats}
+                  ready={ready}
+                  listen={stats?.settings?.listen || listenAddr}
                   series={series}
                   seriesWin={seriesWin}
                   onChangeSeriesWin={(w) => {
@@ -290,19 +315,23 @@ export default function App() {
                     void loadSeries(w);
                   }}
                   onNavigate={selectView}
+                  onInspect={(gid) => setInspGid(gid)}
                   onAction={(a) => void runAction(a)}
+                  onToast={toast}
                 />
               )}
               {view === 'groups' && (
                 <GroupsPage query={globalQuery} onInspect={(gid) => setInspGid(gid)} />
               )}
-              {view === 'models' && <ModelsPage />}
+              {view === 'models' && <ModelsPage onToast={toast} />}
               {view === 'logs' && <LogsPage calls={stats?.calls || []} />}
               {view === 'pool' && <PoolPage onToast={toast} onAskKey={askKey} />}
               {view === 'checkin' && <CheckinPage onToast={toast} onAskKey={askKey} />}
               {view === 'settings' && (
                 <SettingsPage
                   stats={stats}
+                  themeId={themeId}
+                  onSelectTheme={selectTheme}
                   onReloadStats={() => void loadStats()}
                   onToast={toast}
                   onAskKey={askKey}
@@ -312,27 +341,24 @@ export default function App() {
             </div>
           </div>
 
-          <footer className="flex h-7 shrink-0 items-center gap-3 border-t border-black/[0.07] bg-[#F2F2F7]/75 px-5 text-[11px] text-[#86868B] dark:border-white/[0.08] dark:bg-[#1C1C1E]/85">
-            <span className="inline-flex items-center gap-1.5 font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
+          <footer className="flex h-7 shrink-0 items-center gap-3 border-t border-hairline/75 bg-sidebar/90 px-5 text-[11px] text-muted">
+            <span className="inline-flex items-center gap-1.5 font-medium text-ink">
               <span
                 className={`h-1.5 w-1.5 rounded-full ${
-                  reqFail > 0 && reqOk === 0 ? 'bg-[#FF3B30]' : 'bg-[#34C759]'
+                  stats ? 'bg-emerald-500' : 'bg-amber-500'
                 }`}
               />
-              运行中
+              {stats ? '本地转发内核已连接' : '连接内核中…'}
             </span>
-            <span className="h-2.5 w-px bg-black/10 dark:bg-white/10" />
-            <span className="tabular-nums">
-              请求 {fmtCompact(reqOk + reqFail)} · 成功 {fmtCompact(reqOk)} · 失败{' '}
-              {fmtCompact(reqFail)}
+            <span className="hidden font-mono sm:inline">
+              {stats?.settings?.listen || listenAddr}
             </span>
-            <span className="h-2.5 w-px bg-black/10 dark:bg-white/10" />
-            <span className="tabular-nums">
-              出口 {fmtCompact(stats?.pool?.alive || 0)} / {fmtCompact(stats?.pool?.total || 0)}
+            <span className="hidden md:inline">
+              • 累计请求 {fmtCompact(reqOk + reqFail)}（成功 {fmtCompact(reqOk)}）
             </span>
             <div className="flex-1" />
             <span className="tabular-nums">
-              {syncTs ? `同步于 ${fmtClock(syncTs)}` : '连接内核中…'}
+              {syncTs ? `同步于 ${fmtClock(syncTs)}` : '等待首帧'}
             </span>
           </footer>
         </main>

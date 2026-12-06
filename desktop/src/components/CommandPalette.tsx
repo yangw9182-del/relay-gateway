@@ -56,8 +56,8 @@ export function CommandPalette({
         className="apple-glass w-[min(580px,92vw)] overflow-hidden rounded-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex h-12 items-center gap-2.5 border-b border-black/[0.08] px-4 dark:border-white/[0.09]">
-          <Search size={16} className="shrink-0 text-[#86868B]" />
+        <div className="flex h-12 items-center gap-2.5 border-b border-hairline/80 px-4">
+          <Search size={16} className="shrink-0 text-muted" />
           <input
             autoFocus
             value={q}
@@ -83,9 +83,9 @@ export function CommandPalette({
               }
             }}
             placeholder="搜索视图、执行操作，或直达站点…"
-            className="flex-1 bg-transparent text-[14.5px] text-[#1D1D1F] outline-none placeholder:text-[#86868B] dark:text-[#F5F5F7]"
+            className="flex-1 bg-transparent text-[14.5px] text-ink outline-none placeholder:text-muted"
           />
-          <kbd className="rounded bg-black/[0.07] px-1.5 py-0.5 font-mono text-[10px] text-[#86868B] dark:bg-white/[0.1]">
+          <kbd className="rounded border border-hairline bg-elevated px-1.5 py-0.5 font-mono text-[10px] text-muted">
             ESC
           </kbd>
         </div>
@@ -107,16 +107,16 @@ export function CommandPalette({
                   }}
                   className={`flex w-full items-center justify-between gap-3 rounded-[10px] px-3 py-2 text-left text-[13px] font-medium transition ${
                     active
-                      ? 'bg-[#007AFF] text-white dark:bg-[#0A84FF]'
-                      : 'text-[#1D1D1F] hover:bg-black/[0.04] dark:text-[#F5F5F7] dark:hover:bg-white/[0.06]'
+                      ? 'bg-zinc-900 text-white dark:bg-sky-500/20 dark:text-sky-200 dark:ring-1 dark:ring-sky-400/30'
+                      : 'text-ink hover:bg-elevated/70'
                   }`}
                 >
                   <span>{it.title}</span>
                   <span
                     className={`rounded-md px-2 py-0.5 font-mono text-[10.5px] ${
                       active
-                        ? 'bg-white/[0.22] text-white'
-                        : 'bg-black/[0.06] text-[#86868B] dark:bg-white/[0.08]'
+                        ? 'bg-white/[0.18] text-white dark:bg-sky-400/20 dark:text-sky-200'
+                        : 'bg-elevated text-muted'
                     }`}
                   >
                     {it.tag}

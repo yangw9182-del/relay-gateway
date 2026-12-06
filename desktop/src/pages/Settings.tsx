@@ -1,18 +1,23 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Copy } from 'lucide-react';
+import { Check, Copy, Palette } from 'lucide-react';
 import { api, getEntryKey, post, setEntryKey } from '../lib/api';
 import { fmtDur, fmtInt, fmtMs } from '../lib/format';
+import { THEMES, type ThemeId } from '../lib/themes';
 import type { CapsStateResponse, StatsResponse } from '../types';
 import { AppleSwitch, KvRow, Pill, SegmentedControl } from '../components/Controls';
 
 export function SettingsPage({
   stats,
+  themeId,
+  onSelectTheme,
   onReloadStats,
   onToast,
   onAskKey,
   onAction,
 }: {
   stats: StatsResponse | null;
+  themeId: ThemeId;
+  onSelectTheme: (id: ThemeId) => void;
   onReloadStats: () => void;
   onToast: (msg: string, kind?: 'ok' | 'warn' | 'bad') => void;
   onAskKey: () => void;
@@ -22,7 +27,13 @@ export function SettingsPage({
   const [showKey, setShowKey] = useState(false);
 
   const [testModel, setTestModel] = useState('glm-flash');
-  const [testMeta, setTestMeta] = useState<{ ok: boolean; status: string | number; ms?: number; gid?: string; account?: string } | null>(null);
+  const [testMeta, setTestMeta] = useState<{
+    ok: boolean;
+    status: string | number;
+    ms?: number;
+    gid?: string;
+    account?: string;
+  } | null>(null);
   const [testOut, setTestOut] = useState('');
   const [testing, setTesting] = useState(false);
 
@@ -61,7 +72,7 @@ export function SettingsPage({
 
   const requireKey = () => {
     if (!getEntryKey()) {
-      onToast('请先设置入口密钥', 'warn');
+      onToast('请先设置网关入口密钥', 'warn');
       onAskKey();
       return false;
     }
@@ -105,7 +116,13 @@ export function SettingsPage({
     setTestOut('');
     try {
       const r = await post<any>('/api/test', { model, prompt: 'ping' });
-      setTestMeta({ ok: !!r.ok, status: r.status || (r.ok ? 200 : '失败'), ms: r.ms, gid: r.gid, account: r.account });
+      setTestMeta({
+        ok: !!r.ok,
+        status: r.status || (r.ok ? 200 : '失败'),
+        ms: r.ms,
+        gid: r.gid,
+        account: r.account,
+      });
       setTestOut(r.reply || JSON.stringify(r, null, 2));
     } catch (e: any) {
       setTestMeta({ ok: false, status: '失败' });
@@ -159,7 +176,10 @@ export function SettingsPage({
       setKHint(
         `实测 ${fmtInt(r.probed || 0)} 家，真实可用 ${fmtInt(r.available || 0)} 家，耗时 ${sec}s，快照${r.path ? '已更新' : '未落盘'}。`
       );
-      onToast((r.available || 0) > 0 ? `${model}：${r.available} 家可用` : `${model}：全池不可用`, (r.available || 0) > 0 ? 'ok' : 'bad');
+      onToast(
+        (r.available || 0) > 0 ? `${model}：${r.available} 家可用` : `${model}：全池不可用`,
+        (r.available || 0) > 0 ? 'ok' : 'bad'
+      );
       await loadCaps();
     } catch (e: any) {
       setKHint('探测失败：' + (e?.message || e));
@@ -181,23 +201,75 @@ export function SettingsPage({
   return (
     <div className="space-y-4">
       <div>
-        <h1 className="text-[20px] font-bold tracking-tight">设置与自检</h1>
-        <p className="text-[12px] text-[#86868B]">路由策略、接口清单与真实连通性测试</p>
+        <h1 className="text-[20px] font-bold tracking-tight text-ink">设置与调试</h1>
+        <p className="text-[12px] text-muted">外观主题、调度策略、接口清单与连通性测试</p>
+      </div>
+
+      {/* Appearance Theme Selector */}
+      <div className="apple-card overflow-hidden">
+        <div className="flex items-center justify-between border-b border-hairline/70 px-4 py-3">
+          <div className="flex items-center gap-2">
+            <Palette size={15} className="text-sky-500" />
+            <h3 className="text-[14px] font-semibold text-ink">界面主题</h3>
+            <span className="text-[11.5px] text-muted">快捷键 ⌥T 也可随时轮换</span>
+          </div>
+        </div>
+        <div className="grid grid-cols-2 gap-2.5 p-4 sm:grid-cols-3 lg:grid-cols-5">
+          {THEMES.map((t) => {
+            const active = t.id === themeId;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => onSelectTheme(t.id)}
+                className={`group flex flex-col gap-2 rounded-xl border p-2.5 text-left transition-transform duration-150 active:scale-[0.98] ${
+                  active
+                    ? 'border-sky-500 bg-sky-500/[0.06] ring-2 ring-sky-500/20'
+                    : 'border-hairline/80 bg-elevated/60 hover:border-sky-400/50 hover:bg-elevated'
+                }`}
+              >
+                <div
+                  className="relative flex h-12 w-full overflow-hidden rounded-lg border border-black/10"
+                  style={{ backgroundColor: t.preview.canvas }}
+                >
+                  <div className="w-1/3 border-r border-black/10 p-1.5" style={{ backgroundColor: t.preview.sidebar }}>
+                    <div className="h-1.5 w-8 rounded-full opacity-75" style={{ backgroundColor: t.preview.accent }} />
+                    <div className="mt-1 h-1 w-6 rounded-full bg-current opacity-20" />
+                  </div>
+                  <div className="flex-1 p-1.5">
+                    <div className="h-full w-full rounded border border-black/5 p-1" style={{ backgroundColor: t.preview.card }}>
+                      <div className="h-1.5 w-10 rounded-full" style={{ backgroundColor: t.preview.accent }} />
+                    </div>
+                  </div>
+                  {active && (
+                    <span className="absolute right-1.5 top-1.5 grid h-4 w-4 place-items-center rounded-full bg-sky-500 text-white shadow">
+                      <Check size={10} strokeWidth={3} />
+                    </span>
+                  )}
+                </div>
+                <div>
+                  <div className="text-[12.5px] font-semibold text-ink">{t.name}</div>
+                  <div className="text-[10.5px] text-muted">{t.desc}</div>
+                </div>
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-2">
         {/* Left Column */}
         <div className="space-y-4">
           <div className="apple-card overflow-hidden">
-            <div className="flex items-baseline gap-2 border-b border-black/[0.06] px-4 py-3 dark:border-white/[0.07]">
-              <h3 className="text-[14px] font-semibold">路由与鉴权</h3>
-              <span className="text-[11.5px] text-[#86868B]">全局调度策略与入口密钥</span>
+            <div className="flex items-baseline gap-2 border-b border-hairline/70 px-4 py-3">
+              <h3 className="text-[14px] font-semibold text-ink">路由与鉴权</h3>
+              <span className="text-[11.5px] text-muted">全局调度策略与入口密钥</span>
             </div>
-            <div className="divide-y divide-black/[0.05] px-4 dark:divide-white/[0.06]">
+            <div className="divide-y divide-hairline/55 px-4">
               <div className="flex items-center justify-between gap-3 py-3">
                 <div>
-                  <div className="text-[13px] font-medium">账号池范围</div>
-                  <div className="text-[11.5px] text-[#86868B]">快速模式仅选快速站，慢速才回退慢速站</div>
+                  <div className="text-[13px] font-medium text-ink">账号池范围</div>
+                  <div className="text-[11.5px] text-muted">快速模式优先快速站，慢速才回退慢速站</div>
                 </div>
                 <SegmentedControl
                   value={s?.balance_pool || 'all'}
@@ -211,15 +283,15 @@ export function SettingsPage({
               </div>
               <div className="flex items-center justify-between gap-3 py-3">
                 <div>
-                  <div className="text-[13px] font-medium">通配兜底</div>
-                  <div className="text-[11.5px] text-[#86868B]">未声明在站点清单中的模型也尝试透传下游</div>
+                  <div className="text-[13px] font-medium text-ink">通配兜底</div>
+                  <div className="text-[11.5px] text-muted">未在清单中声明的模型也尝试透传下游</div>
                 </div>
                 <AppleSwitch checked={!!s?.wildcard_fallback} onChange={(v) => void toggleWildcard(v)} />
               </div>
               <div className="flex items-center justify-between gap-3 py-3">
                 <div className="shrink-0">
-                  <div className="text-[13px] font-medium">入口密钥</div>
-                  <div className="text-[11.5px] text-[#86868B]">客户端请求需携带的 Bearer Token</div>
+                  <div className="text-[13px] font-medium text-ink">入口密钥</div>
+                  <div className="text-[11.5px] text-muted">客户端需携带的 Bearer Token</div>
                 </div>
                 <div className="flex min-w-0 flex-1 items-center justify-end gap-1.5">
                   <input
@@ -230,18 +302,18 @@ export function SettingsPage({
                       setEntryKey(e.target.value);
                     }}
                     placeholder="留空表示不校验"
-                    className="h-8 w-full max-w-[200px] rounded-[8px] border border-black/[0.1] bg-black/[0.03] px-2.5 font-mono text-[12px] outline-none focus:border-[#007AFF] dark:border-white/[0.12] dark:bg-white/[0.06]"
+                    className="h-8 min-w-[110px] flex-1 max-w-[190px] rounded-[9px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
                   />
                   <button
                     type="button"
-                    className="btn-apple-secondary px-2.5 py-1 text-[11.5px]"
+                    className="btn-apple-secondary shrink-0 whitespace-nowrap px-2.5 py-1 text-[11.5px]"
                     onClick={() => setShowKey((v) => !v)}
                   >
                     {showKey ? '隐藏' : '显示'}
                   </button>
                   <button
                     type="button"
-                    className="btn-apple-secondary px-2.5 py-1 text-[11.5px]"
+                    className="btn-apple-secondary shrink-0 whitespace-nowrap px-2.5 py-1 text-[11.5px]"
                     onClick={() => copyTxt(keyInput.trim(), '入口密钥')}
                   >
                     复制
@@ -252,24 +324,24 @@ export function SettingsPage({
           </div>
 
           <div className="apple-card overflow-hidden">
-            <div className="flex items-baseline gap-2 border-b border-black/[0.06] px-4 py-3 dark:border-white/[0.07]">
-              <h3 className="text-[14px] font-semibold">接口清单</h3>
-              <span className="text-[11.5px] text-[#86868B]">OpenAI 协议兼容端点</span>
+            <div className="flex items-baseline gap-2 border-b border-hairline/70 px-4 py-3">
+              <h3 className="text-[14px] font-semibold text-ink">接口清单</h3>
+              <span className="text-[11.5px] text-muted">OpenAI 协议兼容端点</span>
             </div>
-            <div className="divide-y divide-black/[0.05] px-4 dark:divide-white/[0.06]">
+            <div className="divide-y divide-hairline/55 px-4">
               {endpoints.map((ep) => (
                 <div key={ep.p} className="flex items-center gap-2.5 py-2.5 text-[12.5px]">
                   <span
                     className={`w-11 shrink-0 rounded-md py-0.5 text-center text-[10.5px] font-bold ${
                       ep.m === 'POST'
-                        ? 'bg-[#007AFF]/[0.12] text-[#007AFF] dark:bg-[#0A84FF]/20 dark:text-[#0A84FF]'
-                        : 'bg-black/[0.06] text-[#515154] dark:bg-white/[0.1] dark:text-[#AEAEB2]'
+                        ? 'bg-sky-500/[0.12] text-sky-600 dark:bg-sky-500/20 dark:text-sky-300'
+                        : 'bg-elevated text-muted'
                     }`}
                   >
                     {ep.m}
                   </span>
-                  <code className="min-w-0 flex-1 truncate font-mono text-[12px]">{ep.p}</code>
-                  <span className="shrink-0 text-[11.5px] text-[#86868B]">{ep.h}</span>
+                  <code className="min-w-0 flex-1 truncate font-mono text-[12px] text-ink">{ep.p}</code>
+                  <span className="shrink-0 text-[11.5px] text-muted">{ep.h}</span>
                   <button
                     type="button"
                     className="btn-apple-ghost p-1"
@@ -284,9 +356,9 @@ export function SettingsPage({
           </div>
 
           <div className="apple-card overflow-hidden">
-            <div className="flex items-baseline gap-2 border-b border-black/[0.06] px-4 py-3 dark:border-white/[0.07]">
-              <h3 className="text-[14px] font-semibold">内核信息</h3>
-              <span className="text-[11.5px] text-[#86868B]">运行环境与进程指标</span>
+            <div className="flex items-baseline gap-2 border-b border-hairline/70 px-4 py-3">
+              <h3 className="text-[14px] font-semibold text-ink">内核信息</h3>
+              <span className="text-[11.5px] text-muted">运行环境与进程指标</span>
             </div>
             <div className="px-4 py-1.5">
               <KvRow label="引擎" value="Rust · Tauri 2 + axum + reqwest" />
@@ -304,21 +376,21 @@ export function SettingsPage({
         {/* Right Column */}
         <div className="space-y-4">
           <div className="apple-card overflow-hidden">
-            <div className="flex items-baseline gap-2 border-b border-black/[0.06] px-4 py-3 dark:border-white/[0.07]">
-              <h3 className="text-[14px] font-semibold">连通性自检</h3>
-              <span className="text-[11.5px] text-[#86868B]">发起真实对话请求，观测实际落点账号</span>
+            <div className="flex items-baseline gap-2 border-b border-hairline/70 px-4 py-3">
+              <h3 className="text-[14px] font-semibold text-ink">连通性自检</h3>
+              <span className="text-[11.5px] text-muted">发起真实请求，观测实际落点账号</span>
             </div>
             <div className="p-4">
               <div className="flex items-center justify-between gap-3">
                 <div>
-                  <div className="text-[13px] font-medium">测试模型名</div>
-                  <div className="text-[11.5px] text-[#86868B]">经由调度核心真实转发</div>
+                  <div className="text-[13px] font-medium text-ink">测试模型名</div>
+                  <div className="text-[11.5px] text-muted">经由调度核心真实转发</div>
                 </div>
                 <input
                   value={testModel}
                   onChange={(e) => setTestModel(e.target.value)}
                   onKeyDown={(e) => e.key === 'Enter' && void runTest()}
-                  className="h-8 w-52 rounded-[8px] border border-black/[0.1] bg-black/[0.03] px-2.5 font-mono text-[12.5px] outline-none focus:border-[#007AFF] dark:border-white/[0.12] dark:bg-white/[0.06]"
+                  className="h-8 w-52 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12.5px] text-ink outline-none focus:border-sky-500"
                 />
               </div>
               <div className="mt-3 flex flex-wrap items-center gap-2.5">
@@ -331,7 +403,7 @@ export function SettingsPage({
                   {testing ? '请求中…' : '发送测试请求'}
                 </button>
                 {testMeta && (
-                  <span className="flex items-center gap-1.5 text-[12px] text-[#86868B]">
+                  <span className="flex items-center gap-1.5 text-[12px] text-muted">
                     <Pill tone={testMeta.ok ? 'ok' : 'bad'}>{testMeta.status}</Pill>
                     {testMeta.ms != null && <span className="font-mono">{fmtMs(testMeta.ms)}</span>}
                     {testMeta.gid && (
@@ -343,7 +415,7 @@ export function SettingsPage({
                 )}
               </div>
               {testOut && (
-                <pre className="mt-3 max-h-[220px] overflow-auto whitespace-pre-wrap break-all rounded-xl border border-black/[0.07] bg-black/[0.03] p-3 font-mono text-[11.5px] dark:border-white/[0.08] dark:bg-white/[0.04]">
+                <pre className="mt-3 max-h-[220px] overflow-auto whitespace-pre-wrap break-all rounded-xl border border-hairline bg-elevated/75 p-3 font-mono text-[11.5px] text-ink">
                   {testOut}
                 </pre>
               )}
@@ -351,9 +423,9 @@ export function SettingsPage({
           </div>
 
           <div className="apple-card overflow-hidden">
-            <div className="flex items-baseline gap-2 border-b border-black/[0.06] px-4 py-3 dark:border-white/[0.07]">
-              <h3 className="text-[14px] font-semibold">系统维护</h3>
-              <span className="text-[11.5px] text-[#86868B]">上游恢复或代理波动时使用</span>
+            <div className="flex items-baseline gap-2 border-b border-hairline/70 px-4 py-3">
+              <h3 className="text-[14px] font-semibold text-ink">系统维护</h3>
+              <span className="text-[11.5px] text-muted">上游恢复或代理波动时使用</span>
             </div>
             <div className="p-4">
               <div className="flex flex-wrap gap-2">
@@ -367,18 +439,18 @@ export function SettingsPage({
                   重载配置
                 </button>
               </div>
-              <p className="mt-2.5 text-[11.5px] leading-relaxed text-[#86868B]">
+              <p className="mt-2.5 text-[11.5px] leading-relaxed text-muted">
                 换出口：长连后若被上游限流，重绑出口往往比重试更有效。重置：站点补额或恢复服务后，清理遗留冷却与黑名单标记。
               </p>
             </div>
           </div>
 
           <div className="apple-card overflow-hidden">
-            <div className="flex items-baseline gap-2 border-b border-black/[0.06] px-4 py-3 dark:border-white/[0.07]">
-              <h3 className="text-[14px] font-semibold">新增上游站点</h3>
-              <span className="text-[11.5px] text-[#86868B]">自动备份后热写入配置</span>
+            <div className="flex items-baseline gap-2 border-b border-hairline/70 px-4 py-3">
+              <h3 className="text-[14px] font-semibold text-ink">新增上游站点</h3>
+              <span className="text-[11.5px] text-muted">自动备份后热写入配置</span>
             </div>
-            <div className="divide-y divide-black/[0.05] px-4 dark:divide-white/[0.06]">
+            <div className="divide-y divide-hairline/55 px-4">
               {[
                 { label: '组 ID', sub: '配置中的唯一键名', val: nId, set: setNId, ph: 'my_site_com' },
                 { label: '入口路径', sub: '留空自动取 /组ID', val: nPath, set: setNPath, ph: '/my-site' },
@@ -386,21 +458,21 @@ export function SettingsPage({
               ].map((f) => (
                 <div key={f.label} className="flex items-center justify-between gap-3 py-2.5">
                   <div>
-                    <div className="text-[12.5px] font-medium">{f.label}</div>
-                    <div className="text-[11px] text-[#86868B]">{f.sub}</div>
+                    <div className="text-[12.5px] font-medium text-ink">{f.label}</div>
+                    <div className="text-[11px] text-muted">{f.sub}</div>
                   </div>
                   <input
                     value={f.val}
                     onChange={(e) => f.set(e.target.value)}
                     placeholder={f.ph}
-                    className="h-8 w-52 rounded-[8px] border border-black/[0.1] bg-black/[0.03] px-2.5 font-mono text-[12px] outline-none focus:border-[#007AFF] dark:border-white/[0.12] dark:bg-white/[0.06]"
+                    className="h-8 w-52 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
                   />
                 </div>
               ))}
               <div className="flex items-center justify-between gap-3 py-2.5">
                 <div>
-                  <div className="text-[12.5px] font-medium">站点层级</div>
-                  <div className="text-[11px] text-[#86868B]">快速站享有最高调度权重</div>
+                  <div className="text-[12.5px] font-medium text-ink">站点层级</div>
+                  <div className="text-[11px] text-muted">快速站享有最高调度权重</div>
                 </div>
                 <SegmentedControl
                   value={nTier}
@@ -418,30 +490,30 @@ export function SettingsPage({
               ].map((f) => (
                 <div key={f.label} className="flex items-center justify-between gap-3 py-2.5">
                   <div>
-                    <div className="text-[12.5px] font-medium">{f.label}</div>
-                    <div className="text-[11px] text-[#86868B]">{f.sub}</div>
+                    <div className="text-[12.5px] font-medium text-ink">{f.label}</div>
+                    <div className="text-[11px] text-muted">{f.sub}</div>
                   </div>
                   <input
                     value={f.val}
                     onChange={(e) => f.set(e.target.value)}
                     placeholder={f.ph}
-                    className="h-8 w-52 rounded-[8px] border border-black/[0.1] bg-black/[0.03] px-2.5 font-mono text-[12px] outline-none focus:border-[#007AFF] dark:border-white/[0.12] dark:bg-white/[0.06]"
+                    className="h-8 w-52 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
                   />
                 </div>
               ))}
             </div>
-            <div className="flex items-center gap-3 border-t border-black/[0.05] px-4 py-3 dark:border-white/[0.06]">
+            <div className="flex items-center gap-3 border-t border-hairline/55 px-4 py-3">
               <button type="button" className="btn-apple-primary" onClick={() => void addGroup()}>
                 添加站点
               </button>
-              <span className="text-[11.5px] text-[#86868B]">{nHint}</span>
+              <span className="text-[11.5px] text-muted">{nHint}</span>
             </div>
           </div>
 
           <div className="apple-card overflow-hidden">
-            <div className="flex items-baseline gap-2 border-b border-black/[0.06] px-4 py-3 dark:border-white/[0.07]">
-              <h3 className="text-[14px] font-semibold">能力快照</h3>
-              <span className="text-[11.5px] text-[#86868B]">实测验证各站真实出字模型</span>
+            <div className="flex items-baseline gap-2 border-b border-hairline/70 px-4 py-3">
+              <h3 className="text-[14px] font-semibold text-ink">能力快照</h3>
+              <span className="text-[11.5px] text-muted">实测验证各站真实出字模型</span>
             </div>
             <div className="p-4">
               <KvRow
@@ -458,18 +530,16 @@ export function SettingsPage({
                 label="热模型待补测"
                 value={
                   (caps?.hot || []).filter((x) => x.needs_probe).length ? (
-                    <Pill tone="warn">
-                      {(caps?.hot || []).filter((x) => x.needs_probe).length} 个
-                    </Pill>
+                    <Pill tone="warn">{(caps?.hot || []).filter((x) => x.needs_probe).length} 个</Pill>
                   ) : (
                     <Pill tone="ok">全部已覆盖</Pill>
                   )
                 }
               />
-              <div className="mt-3 flex items-center justify-between gap-2 border-t border-black/[0.05] pt-3 dark:border-white/[0.06]">
+              <div className="mt-3 flex items-center justify-between gap-2 border-t border-hairline/55 pt-3">
                 <div>
-                  <div className="text-[12.5px] font-medium">按需补测</div>
-                  <div className="text-[11px] text-[#86868B]">向支持站点发起真实探测</div>
+                  <div className="text-[12.5px] font-medium text-ink">按需补测</div>
+                  <div className="text-[11px] text-muted">向支持站点发起真实探测</div>
                 </div>
                 <div className="flex items-center gap-1.5">
                   <input
@@ -477,7 +547,7 @@ export function SettingsPage({
                     onChange={(e) => setKModel(e.target.value)}
                     list="rgHotModels"
                     placeholder="gpt-5.6-terra"
-                    className="h-8 w-44 rounded-[8px] border border-black/[0.1] bg-black/[0.03] px-2.5 font-mono text-[12px] outline-none focus:border-[#007AFF] dark:border-white/[0.12] dark:bg-white/[0.06]"
+                    className="h-8 w-44 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
                   />
                   <datalist id="rgHotModels">
                     {(caps?.hot || []).slice(0, 30).map((x) => (
@@ -494,7 +564,7 @@ export function SettingsPage({
                   </button>
                 </div>
               </div>
-              <p className="mt-2 text-[11.5px] text-[#86868B]">{kHint}</p>
+              <p className="mt-2 text-[11.5px] text-muted">{kHint}</p>
             </div>
           </div>
         </div>

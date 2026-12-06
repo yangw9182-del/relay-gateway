@@ -2,44 +2,50 @@ import { useEffect, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
   Activity,
+  Check,
   Command,
   Copy,
   KeyRound,
   Minus,
-  Moon,
+  Palette,
   RefreshCw,
   Search,
   Square,
-  Sun,
   X,
 } from 'lucide-react';
 import { isTauri, minimizeToTray, quitApp } from '../lib/api';
+import { resolveTheme, type ThemeId } from '../lib/themes';
 
 interface TitleBarProps {
   listen: string;
-  dark: boolean;
+  themeId: ThemeId;
   reloading: boolean;
   globalQuery: string;
   onGlobalQuery: (q: string) => void;
   onOpenPalette: () => void;
   onReload: () => void;
-  onToggleTheme: () => void;
+  onCycleTheme: () => void;
   onAskKey: () => void;
+  onToast: (msg: string) => void;
 }
 
 export function TitleBar({
   listen,
-  dark,
+  themeId,
   reloading,
   globalQuery,
   onGlobalQuery,
   onOpenPalette,
   onReload,
-  onToggleTheme,
+  onCycleTheme,
   onAskKey,
+  onToast,
 }: TitleBarProps) {
   const [maximized, setMaximized] = useState(false);
   const [showClose, setShowClose] = useState(false);
+  const [copiedUrl, setCopiedUrl] = useState(false);
+  const themeDef = resolveTheme(themeId);
+  const endpoint = `http://${listen || '127.0.0.1:8788'}/v1`;
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -61,38 +67,53 @@ export function TitleBar({
     else await win.maximize();
   };
 
+  const copyEndpoint = () => {
+    void navigator.clipboard.writeText(endpoint).then(() => {
+      setCopiedUrl(true);
+      onToast(`已复制接口地址 ${endpoint}`);
+      setTimeout(() => setCopiedUrl(false), 1600);
+    });
+  };
+
   return (
     <>
-      <header className="flex h-11 shrink-0 items-center justify-between border-b border-black/[0.08] bg-[#F2F2F7]/85 pl-3.5 pr-1.5 backdrop-blur-xl dark:border-white/[0.08] dark:bg-[#1C1C1E]/90">
-        {/* Draggable Brand + Status Pill */}
+      <header className="flex h-[44px] shrink-0 items-center justify-between border-b border-hairline/80 bg-sidebar/95 pl-3.5 pr-1.5 backdrop-blur-xl">
+        {/* Draggable Brand + Copyable Endpoint Pill */}
         <div data-tauri-drag-region className="flex min-w-0 flex-1 items-center gap-2.5">
-          <span className="pointer-events-none grid h-6 w-6 shrink-0 place-items-center rounded-[7px] bg-gradient-to-br from-[#0A84FF] to-[#0051D5] text-white shadow-[0_2px_6px_rgba(0,122,255,0.3)]">
-            <Activity size={13.5} strokeWidth={2.3} />
+          <span className="pointer-events-none grid h-6 w-6 shrink-0 place-items-center rounded-[8px] bg-gradient-to-br from-zinc-900 to-zinc-700 text-white shadow-sm dark:from-sky-500 dark:to-indigo-600">
+            <Activity size={13.5} strokeWidth={2.4} />
           </span>
-          <span className="pointer-events-none text-[13px] font-semibold tracking-tight text-[#1D1D1F] dark:text-[#F5F5F7]">
+          <span className="pointer-events-none text-[13.5px] font-bold tracking-tight text-ink">
             Relay Gateway
           </span>
-          <span className="pointer-events-none hidden items-center gap-1.5 rounded-full border border-black/[0.06] bg-white/70 px-2.5 py-0.5 text-[11px] font-medium text-[#515154] sm:inline-flex dark:border-white/[0.08] dark:bg-white/[0.06] dark:text-[#AEAEB2]">
-            <span className="h-1.5 w-1.5 rounded-full bg-[#34C759] shadow-[0_0_0_2.5px_rgba(52,199,89,0.22)]" />
+          <button
+            type="button"
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={copyEndpoint}
+            title="点击复制 OpenAI 兼容接口地址"
+            className="hidden items-center gap-1.5 rounded-full border border-hairline/80 bg-elevated/80 px-2.5 py-0.5 text-[11px] font-medium text-muted transition hover:border-sky-400/50 hover:text-ink sm:inline-flex"
+          >
+            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500 shadow-[0_0_0_2px_rgba(16,185,129,0.25)]" />
             <span className="font-mono tabular-nums">{listen || '127.0.0.1:8788'}</span>
-          </span>
+            {copiedUrl ? <Check size={11} className="text-emerald-500" /> : <Copy size={10.5} className="opacity-60" />}
+          </button>
         </div>
 
-        {/* Center/Right Spotlight Search + Quick Toolbar */}
+        {/* Center/Right Spotlight Search + Quick Actions */}
         <div
           onMouseDown={(e) => e.stopPropagation()}
-          className="flex items-center gap-1.5 pr-1"
+          className="flex items-center gap-1 pr-1"
         >
-          <label className="flex h-[29px] w-52 items-center gap-1.5 rounded-[8px] border border-black/[0.07] bg-black/[0.045] px-2.5 text-[#86868B] transition-all focus-within:w-64 focus-within:border-[#007AFF] focus-within:bg-white focus-within:ring-2 focus-within:ring-[#007AFF]/20 dark:border-white/[0.08] dark:bg-white/[0.07] dark:focus-within:border-[#0A84FF] dark:focus-within:bg-[#2C2C2E] dark:focus-within:ring-[#0A84FF]/25">
+          <label className="flex h-[29px] w-52 items-center gap-1.5 rounded-[9px] border border-hairline/80 bg-elevated/75 px-2.5 text-muted transition-all focus-within:w-64 focus-within:border-sky-500/70 focus-within:bg-surface focus-within:ring-2 focus-within:ring-sky-500/15">
             <Search size={13} />
             <input
               type="search"
               value={globalQuery}
               onChange={(e) => onGlobalQuery(e.target.value)}
-              placeholder="搜索站点或模型"
-              className="min-w-0 flex-1 bg-transparent text-[12px] text-[#1D1D1F] outline-none placeholder:text-[#86868B] dark:text-[#F5F5F7]"
+              placeholder="快速定位站点 / 模型…"
+              className="min-w-0 flex-1 bg-transparent text-[12px] text-ink outline-none placeholder:text-muted/80"
             />
-            <kbd className="rounded bg-white/80 px-1.5 py-0.5 font-mono text-[10px] text-[#86868B] shadow-sm dark:bg-black/30">
+            <kbd className="rounded border border-hairline/70 bg-surface px-1.5 py-0.5 font-mono text-[10px] text-muted">
               ⌘K
             </kbd>
           </label>
@@ -101,31 +122,32 @@ export function TitleBar({
             type="button"
             onClick={onOpenPalette}
             title="命令面板 (⌘K)"
-            className="grid h-[29px] w-[29px] place-items-center rounded-[8px] text-[#515154] transition hover:bg-black/[0.06] hover:text-[#1D1D1F] active:scale-95 dark:text-[#AEAEB2] dark:hover:bg-white/[0.09] dark:hover:text-white"
+            className="grid h-[29px] w-[29px] place-items-center rounded-[8px] text-muted transition hover:bg-elevated hover:text-ink active:scale-95"
           >
             <Command size={14} />
           </button>
           <button
             type="button"
             onClick={onReload}
-            title="重新加载配置 (⇧⌘R)"
-            className="grid h-[29px] w-[29px] place-items-center rounded-[8px] text-[#515154] transition hover:bg-black/[0.06] hover:text-[#1D1D1F] active:scale-95 dark:text-[#AEAEB2] dark:hover:bg-white/[0.09] dark:hover:text-white"
+            title="热重载配置 (⇧⌘R)"
+            className="grid h-[29px] w-[29px] place-items-center rounded-[8px] text-muted transition hover:bg-elevated hover:text-ink active:scale-95"
           >
-            <RefreshCw size={14} className={reloading ? 'animate-spin text-[#007AFF]' : ''} />
+            <RefreshCw size={14} className={reloading ? 'animate-spin text-sky-500' : ''} />
           </button>
           <button
             type="button"
-            onClick={onToggleTheme}
-            title="切换明暗外观 (⌥T)"
-            className="grid h-[29px] w-[29px] place-items-center rounded-[8px] text-[#515154] transition hover:bg-black/[0.06] hover:text-[#1D1D1F] active:scale-95 dark:text-[#AEAEB2] dark:hover:bg-white/[0.09] dark:hover:text-white"
+            onClick={onCycleTheme}
+            title={`切换外观主题：当前「${themeDef.name}」(⌥T)`}
+            className="flex h-[29px] items-center gap-1.5 rounded-[8px] px-2 text-[11.5px] font-medium text-muted transition hover:bg-elevated hover:text-ink active:scale-95"
           >
-            {dark ? <Sun size={14} /> : <Moon size={14} />}
+            <Palette size={13.5} />
+            <span className="hidden md:inline">{themeDef.name}</span>
           </button>
           <button
             type="button"
             onClick={onAskKey}
-            title="设置入口密钥"
-            className="grid h-[29px] w-[29px] place-items-center rounded-[8px] text-[#515154] transition hover:bg-black/[0.06] hover:text-[#1D1D1F] active:scale-95 dark:text-[#AEAEB2] dark:hover:bg-white/[0.09] dark:hover:text-white"
+            title="设置网关入口密钥"
+            className="grid h-[29px] w-[29px] place-items-center rounded-[8px] text-muted transition hover:bg-elevated hover:text-ink active:scale-95"
           >
             <KeyRound size={14} />
           </button>
@@ -134,14 +156,14 @@ export function TitleBar({
         {/* Native Frameless Window Controls */}
         <div
           onMouseDown={(e) => e.stopPropagation()}
-          className="ml-1 flex items-center border-l border-black/[0.07] pl-1 dark:border-white/[0.08]"
+          className="ml-1 flex items-center border-l border-hairline/75 pl-1"
         >
           <button
             type="button"
             onClick={() => void minimizeToTray()}
             title="最小化到托盘"
             aria-label="最小化到托盘"
-            className="grid h-8 w-9 place-items-center rounded-[7px] text-[#515154] transition hover:bg-black/[0.07] active:scale-90 dark:text-[#AEAEB2] dark:hover:bg-white/[0.09]"
+            className="grid h-8 w-9 place-items-center rounded-[7px] text-muted transition hover:bg-elevated hover:text-ink active:scale-90"
           >
             <Minus size={14} />
           </button>
@@ -150,16 +172,16 @@ export function TitleBar({
             onClick={() => void handleToggleMax()}
             title={maximized ? '向下还原' : '最大化'}
             aria-label={maximized ? '向下还原' : '最大化'}
-            className="grid h-8 w-9 place-items-center rounded-[7px] text-[#515154] transition hover:bg-black/[0.07] active:scale-90 dark:text-[#AEAEB2] dark:hover:bg-white/[0.09]"
+            className="grid h-8 w-9 place-items-center rounded-[7px] text-muted transition hover:bg-elevated hover:text-ink active:scale-90"
           >
-            {maximized ? <Copy size={12} /> : <Square size={12} />}
+            <Square size={12} />
           </button>
           <button
             type="button"
             onClick={() => setShowClose(true)}
             title="关闭窗口"
             aria-label="关闭窗口"
-            className="grid h-8 w-9 place-items-center rounded-[7px] text-[#515154] transition hover:bg-[#FF3B30] hover:text-white active:scale-90 dark:text-[#AEAEB2]"
+            className="grid h-8 w-9 place-items-center rounded-[7px] text-muted transition hover:bg-rose-500 hover:text-white active:scale-90"
           >
             <X size={14} />
           </button>
@@ -169,25 +191,19 @@ export function TitleBar({
       {/* Close Confirmation Sheet */}
       {showClose && (
         <div
-          className="fixed inset-0 z-[80] grid place-items-center bg-black/35 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-[80] grid place-items-center bg-black/40 p-4 backdrop-blur-sm"
           onClick={() => setShowClose(false)}
         >
           <div
             className="apple-glass w-full max-w-[380px] rounded-2xl p-5"
             onClick={(e) => e.stopPropagation()}
           >
-            <h3 className="text-[15.5px] font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
-              关闭 Relay Gateway
-            </h3>
-            <p className="mt-1.5 text-[12.5px] leading-relaxed text-[#515154] dark:text-[#AEAEB2]">
-              最小化到系统托盘后，本地网关代理与自动签到仍会在后台继续运行。
+            <h3 className="text-[15.5px] font-semibold text-ink">关闭 Relay Gateway</h3>
+            <p className="mt-1.5 text-[12.5px] leading-relaxed text-muted">
+              最小化到系统托盘后，本地网关转发服务与自动签到任务将继续在后台稳定运行。
             </p>
             <div className="mt-4 flex items-center justify-end gap-2">
-              <button
-                type="button"
-                className="btn-apple-ghost"
-                onClick={() => setShowClose(false)}
-              >
+              <button type="button" className="btn-apple-ghost" onClick={() => setShowClose(false)}>
                 取消
               </button>
               <button
@@ -200,11 +216,7 @@ export function TitleBar({
               >
                 最小化到托盘
               </button>
-              <button
-                type="button"
-                className="btn-apple-danger"
-                onClick={() => void quitApp()}
-              >
+              <button type="button" className="btn-apple-danger" onClick={() => void quitApp()}>
                 退出程序
               </button>
             </div>

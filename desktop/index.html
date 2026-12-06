@@ -7,12 +7,15 @@
     <script>
       try {
         var s = localStorage.getItem('rg.theme');
-        var d = s ? s === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
-        document.documentElement.classList.toggle('dark', d);
+        var darkIds = { obsidian: 1, midnight: 1, forest: 1, dark: 1 };
+        var id = s === 'dark' ? 'obsidian' : s === 'light' ? 'porcelain' : s;
+        if (!id) id = 'porcelain';
+        document.documentElement.dataset.theme = id;
+        document.documentElement.classList.toggle('dark', !!darkIds[id]);
       } catch (e) {}
     </script>
   </head>
-  <body class="bg-[#F5F5F7] text-[#1D1D1F] dark:bg-[#0B0B0D] dark:text-[#F5F5F7] antialiased selection:bg-blue-500/20">
+  <body class="bg-canvas text-ink antialiased selection:bg-sky-500/20">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

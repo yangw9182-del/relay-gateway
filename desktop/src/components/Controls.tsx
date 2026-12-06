@@ -1,4 +1,5 @@
 import React from 'react';
+import type { LucideIcon } from 'lucide-react';
 
 export function SegmentedControl<T extends string>({
   options,
@@ -10,7 +11,7 @@ export function SegmentedControl<T extends string>({
   onChange: (v: T) => void;
 }) {
   return (
-    <div className="inline-flex rounded-[9px] bg-black/[0.06] p-[2.5px] dark:bg-white/[0.09]">
+    <div className="inline-flex rounded-[10px] border border-hairline/60 bg-elevated/90 p-[3px]">
       {options.map((opt) => {
         const active = opt.value === value;
         return (
@@ -20,8 +21,8 @@ export function SegmentedControl<T extends string>({
             onClick={() => onChange(opt.value)}
             className={`h-[26px] whitespace-nowrap rounded-[7px] px-2.5 text-[12px] transition ${
               active
-                ? 'bg-white font-semibold text-[#1D1D1F] shadow-[0_1px_3px_rgba(0,0,0,0.12)] dark:bg-[#3A3A3C] dark:text-white'
-                : 'font-medium text-[#6E6E73] hover:text-[#1D1D1F] dark:text-[#AEAEB2] dark:hover:text-white'
+                ? 'bg-surface font-semibold text-ink shadow-sm ring-1 ring-black/[0.05] dark:ring-white/[0.08]'
+                : 'font-medium text-muted hover:text-ink'
             }`}
           >
             {opt.label}
@@ -48,12 +49,12 @@ export function AppleSwitch({
       aria-checked={checked}
       aria-label={label || 'toggle'}
       onClick={() => onChange(!checked)}
-      className={`relative h-[24px] w-[42px] shrink-0 rounded-full transition-colors duration-200 ${
-        checked ? 'bg-[#34C759] dark:bg-[#30D158]' : 'bg-black/[0.16] dark:bg-white/[0.22]'
+      className={`relative h-[23px] w-[41px] shrink-0 rounded-full transition-colors duration-200 ${
+        checked ? 'bg-emerald-500' : 'bg-black/[0.15] dark:bg-white/[0.18]'
       }`}
     >
       <span
-        className={`absolute left-[2px] top-[2px] h-[20px] w-[20px] rounded-full bg-white shadow-[0_2px_5px_rgba(0,0,0,0.22)] transition-transform duration-200 ${
+        className={`absolute left-[2px] top-[2px] h-[19px] w-[19px] rounded-full bg-white shadow-[0_2px_5px_rgba(0,0,0,0.22)] transition-transform duration-200 ${
           checked ? 'translate-x-[18px]' : 'translate-x-0'
         }`}
       />
@@ -71,7 +72,7 @@ export function AppleCheckbox({
   label: string;
 }) {
   return (
-    <label className="inline-flex cursor-pointer select-none items-center gap-1.5 whitespace-nowrap text-[12px] font-medium text-[#515154] dark:text-[#AEAEB2]">
+    <label className="inline-flex cursor-pointer select-none items-center gap-1.5 whitespace-nowrap text-[12px] font-medium text-muted hover:text-ink">
       <input
         type="checkbox"
         checked={checked}
@@ -81,8 +82,8 @@ export function AppleCheckbox({
       <span
         className={`grid h-4 w-4 place-items-center rounded-[5px] border transition ${
           checked
-            ? 'border-[#007AFF] bg-[#007AFF] text-white dark:border-[#0A84FF] dark:bg-[#0A84FF]'
-            : 'border-black/20 bg-white dark:border-white/20 dark:bg-[#2C2C2E]'
+            ? 'border-zinc-900 bg-zinc-900 text-white dark:border-sky-400 dark:bg-sky-400 dark:text-zinc-950'
+            : 'border-hairline bg-surface'
         }`}
       >
         {checked && (
@@ -96,44 +97,119 @@ export function AppleCheckbox({
   );
 }
 
+export type PillTone = 'neutral' | 'ok' | 'warn' | 'bad' | 'info' | 'purple';
+
 export function Pill({
   tone = 'neutral',
   children,
 }: {
-  tone?: 'neutral' | 'ok' | 'warn' | 'bad' | 'info' | 'purple';
+  tone?: PillTone;
   children: React.ReactNode;
 }) {
-  const styles: Record<string, string> = {
-    neutral: 'bg-black/[0.06] text-[#515154] dark:bg-white/[0.1] dark:text-[#AEAEB2]',
-    ok: 'bg-[#34C759]/[0.14] text-[#1F9D3A] dark:bg-[#30D158]/[0.18] dark:text-[#30D158]',
-    warn: 'bg-[#FF9500]/[0.14] text-[#C77700] dark:bg-[#FF9F0A]/[0.18] dark:text-[#FF9F0A]',
-    bad: 'bg-[#FF3B30]/[0.12] text-[#D92D20] dark:bg-[#FF453A]/[0.18] dark:text-[#FF453A]',
-    info: 'bg-[#007AFF]/[0.12] text-[#007AFF] dark:bg-[#0A84FF]/20 dark:text-[#0A84FF]',
-    purple: 'bg-[#AF52DE]/[0.12] text-[#6E40C9] dark:bg-[#BF5AF2]/[0.18] dark:text-[#BF5AF2]',
+  const styles: Record<PillTone, string> = {
+    neutral: 'bg-black/[0.055] text-muted dark:bg-white/[0.08] dark:text-muted',
+    ok: 'bg-emerald-500/[0.12] text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300',
+    warn: 'bg-amber-500/[0.14] text-amber-700 dark:bg-amber-500/20 dark:text-amber-300',
+    bad: 'bg-rose-500/[0.12] text-rose-700 dark:bg-rose-500/20 dark:text-rose-300',
+    info: 'bg-sky-500/[0.12] text-sky-700 dark:bg-sky-500/20 dark:text-sky-300',
+    purple: 'bg-violet-500/[0.12] text-violet-700 dark:bg-violet-500/20 dark:text-violet-300',
   };
   return (
     <span
-      className={`inline-flex h-[21px] items-center gap-1 whitespace-nowrap rounded-full px-2.5 text-[11.5px] font-medium ${styles[tone]}`}
+      className={`inline-flex h-[21px] items-center gap-1 whitespace-nowrap rounded-full px-2.5 text-[11px] font-semibold ${styles[tone]}`}
     >
       {children}
     </span>
   );
 }
 
-export function EmptyState({ title, desc }: { title: string; desc: string }) {
+export function StatCard({
+  label,
+  value,
+  hint,
+  tone = 'slate',
+  icon: Icon,
+  onClick,
+}: {
+  label: string;
+  value: React.ReactNode;
+  hint?: React.ReactNode;
+  tone?: 'slate' | 'green' | 'amber' | 'red' | 'blue' | 'violet';
+  icon?: LucideIcon;
+  onClick?: () => void;
+}) {
+  const barCls: Record<string, string> = {
+    slate: 'bg-zinc-400 dark:bg-zinc-500',
+    green: 'bg-emerald-500',
+    amber: 'bg-amber-500',
+    red: 'bg-rose-500',
+    blue: 'bg-sky-500',
+    violet: 'bg-violet-500',
+  };
+  const iconCls: Record<string, string> = {
+    slate: 'bg-elevated text-muted',
+    green: 'bg-emerald-500/[0.12] text-emerald-600 dark:bg-emerald-500/[0.18] dark:text-emerald-300',
+    amber: 'bg-amber-500/[0.12] text-amber-600 dark:bg-amber-500/[0.18] dark:text-amber-300',
+    red: 'bg-rose-500/[0.12] text-rose-600 dark:bg-rose-500/[0.18] dark:text-rose-300',
+    blue: 'bg-sky-500/[0.12] text-sky-600 dark:bg-sky-500/[0.18] dark:text-sky-300',
+    violet: 'bg-violet-500/[0.12] text-violet-600 dark:bg-violet-500/[0.18] dark:text-violet-300',
+  };
+  const valCls: Record<string, string> = {
+    slate: 'text-ink',
+    green: 'text-emerald-600 dark:text-emerald-400',
+    amber: 'text-amber-600 dark:text-amber-400',
+    red: 'text-rose-600 dark:text-rose-400',
+    blue: 'text-sky-600 dark:text-sky-400',
+    violet: 'text-violet-600 dark:text-violet-400',
+  };
+
   return (
-    <div className="flex flex-col items-center justify-center gap-1 px-4 py-10 text-center">
-      <b className="text-[13px] font-semibold text-[#515154] dark:text-[#AEAEB2]">{title}</b>
-      <span className="text-[12px] text-[#86868B]">{desc}</span>
+    <div
+      onClick={onClick}
+      className={`apple-card relative overflow-hidden px-4 py-3.5 ${
+        onClick ? 'cursor-pointer hover:-translate-y-0.5 hover:shadow-soft-lg' : ''
+      }`}
+    >
+      <div className={`absolute left-0 top-3 bottom-3 w-[3px] rounded-r-full ${barCls[tone]}`} />
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[11.5px] font-medium text-muted">{label}</span>
+        {Icon && (
+          <span className={`grid h-7 w-7 place-items-center rounded-lg ${iconCls[tone]}`}>
+            <Icon size={14} strokeWidth={2} />
+          </span>
+        )}
+      </div>
+      <div className={`mt-1.5 text-[23px] font-bold leading-none tracking-tight tabular-nums ${valCls[tone]}`}>
+        {value}
+      </div>
+      {hint && <div className="mt-2 truncate text-[11.5px] text-muted">{hint}</div>}
+    </div>
+  );
+}
+
+export function EmptyState({
+  title,
+  desc,
+  action,
+}: {
+  title: string;
+  desc: string;
+  action?: React.ReactNode;
+}) {
+  return (
+    <div className="flex flex-col items-center justify-center gap-1.5 px-4 py-10 text-center">
+      <b className="text-[13px] font-semibold text-ink/80">{title}</b>
+      <span className="max-w-xs text-[12px] text-muted">{desc}</span>
+      {action && <div className="mt-2">{action}</div>}
     </div>
   );
 }
 
 export function KvRow({ label, value }: { label: string; value: React.ReactNode }) {
   return (
-    <div className="flex items-center justify-between gap-3 border-b border-black/[0.055] py-2 text-[12.5px] last:border-b-0 dark:border-white/[0.06]">
-      <span className="shrink-0 text-[#86868B]">{label}</span>
-      <span className="min-w-0 text-right text-[#1D1D1F] dark:text-[#F5F5F7]">{value}</span>
+    <div className="flex items-center justify-between gap-3 border-b border-hairline/55 py-2.5 text-[12.5px] last:border-b-0">
+      <span className="shrink-0 text-muted">{label}</span>
+      <span className="min-w-0 text-right text-ink">{value}</span>
     </div>
   );
 }

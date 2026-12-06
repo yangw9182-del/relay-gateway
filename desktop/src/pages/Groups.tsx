@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
+import { ChevronRight } from 'lucide-react';
 import { api } from '../lib/api';
-import { fmtInt } from '../lib/format';
+import { fmtInt, pct } from '../lib/format';
 import type { GroupRow } from '../types';
 import { AppleCheckbox, EmptyState, Pill, SegmentedControl } from '../components/Controls';
 
@@ -48,11 +49,13 @@ export function GroupsPage({
   const to = Math.min(offset + limit, total);
 
   return (
-    <div className="space-y-3.5">
+    <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-3">
         <div>
-          <h1 className="text-[20px] font-bold tracking-tight">接入站点</h1>
-          <p className="text-[12px] text-[#86868B]">共 {fmtInt(total)} 个匹配站点</p>
+          <h1 className="text-[20px] font-bold tracking-tight text-ink">接入站点</h1>
+          <p className="text-[12px] text-muted">
+            共 {fmtInt(total)} 个匹配站点 · 点击任意行打开右侧详情与实时测通面板
+          </p>
         </div>
         <div className="flex-1" />
         <SegmentedControl
@@ -73,20 +76,19 @@ export function GroupsPage({
       <div className="apple-card overflow-hidden">
         <div className="max-h-[calc(100vh-225px)] overflow-auto">
           {!rows.length ? (
-            <EmptyState title="没有匹配的站点" desc="尝试放宽层级或「仅可用」筛选条件" />
+            <EmptyState title="没有匹配的站点" desc="尝试放宽层级或取消「仅可用」筛选条件" />
           ) : (
             <table className="w-full border-collapse text-[12.5px]">
               <thead>
-                <tr className="border-b border-black/[0.07] text-left text-[11px] font-semibold text-[#86868B] dark:border-white/[0.08]">
-                  <th className="sticky top-0 bg-white px-4 py-2.5 dark:bg-[#1C1C1E]">站点</th>
-                  <th className="sticky top-0 bg-white px-3.5 py-2.5 dark:bg-[#1C1C1E]">层级</th>
-                  <th className="sticky top-0 bg-white px-3.5 py-2.5 text-right dark:bg-[#1C1C1E]">账号</th>
-                  <th className="sticky top-0 bg-white px-3.5 py-2.5 text-right dark:bg-[#1C1C1E]">活号</th>
-                  <th className="sticky top-0 bg-white px-3.5 py-2.5 text-right dark:bg-[#1C1C1E]">冷却</th>
-                  <th className="sticky top-0 bg-white px-3.5 py-2.5 text-right dark:bg-[#1C1C1E]">成功</th>
-                  <th className="sticky top-0 bg-white px-3.5 py-2.5 text-right dark:bg-[#1C1C1E]">失败</th>
-                  <th className="sticky top-0 bg-white px-3.5 py-2.5 dark:bg-[#1C1C1E]">出口</th>
-                  <th className="sticky top-0 bg-white px-4 py-2.5 dark:bg-[#1C1C1E]">状态</th>
+                <tr className="border-b border-hairline/75 text-left text-[11px] font-semibold text-muted">
+                  <th className="sticky top-0 bg-surface px-4 py-2.5">站点</th>
+                  <th className="sticky top-0 bg-surface px-3.5 py-2.5">层级</th>
+                  <th className="sticky top-0 bg-surface px-3.5 py-2.5">活号占比</th>
+                  <th className="sticky top-0 bg-surface px-3.5 py-2.5 text-right">成功</th>
+                  <th className="sticky top-0 bg-surface px-3.5 py-2.5 text-right">失败</th>
+                  <th className="sticky top-0 bg-surface px-3.5 py-2.5">出口</th>
+                  <th className="sticky top-0 bg-surface px-4 py-2.5">状态</th>
+                  <th className="sticky top-0 w-8 bg-surface px-3 py-2.5"></th>
                 </tr>
               </thead>
               <tbody>
@@ -99,7 +101,8 @@ export function GroupsPage({
                         : r.tier === 'slow'
                           ? '慢速'
                           : '未分级';
-                  const tierTone = r.tier === 'fast' ? 'ok' : r.tier === 'slow' ? 'warn' : 'neutral';
+                  const tierTone = r.tier === 'fast' ? 'ok' : r.tier === 'normal' ? 'info' : r.tier === 'slow' ? 'warn' : 'neutral';
+                  const ratio = pct(r.alive || 0, Math.max(1, r.accounts || 1));
                   const statusEl = !r.enabled ? (
                     <Pill>已停用</Pill>
                   ) : r.alive > 0 ? (
@@ -113,34 +116,37 @@ export function GroupsPage({
                     <tr
                       key={r.id}
                       onClick={() => onInspect(r.id)}
-                      className="cursor-pointer border-b border-black/[0.05] transition hover:bg-black/[0.035] last:border-b-0 dark:border-white/[0.05] dark:hover:bg-white/[0.05]"
+                      className="cursor-pointer border-b border-hairline/45 transition last:border-b-0 hover:bg-elevated/60"
                     >
                       <td className="px-4 py-2.5">
-                        <div className="font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
-                          {r.name || r.id}
-                        </div>
-                        <div className="font-mono text-[11px] text-[#86868B]">{r.path || ''}</div>
+                        <div className="font-semibold text-ink">{r.name || r.id}</div>
+                        <div className="font-mono text-[11px] text-muted">{r.path || r.id}</div>
                       </td>
                       <td className="px-3.5 py-2.5">
                         <Pill tone={tierTone}>{tierName}</Pill>
                       </td>
-                      <td className="px-3.5 py-2.5 text-right tabular-nums">{fmtInt(r.accounts)}</td>
-                      <td className="px-3.5 py-2.5 text-right font-semibold tabular-nums">
-                        {fmtInt(r.alive)}
+                      <td className="px-3.5 py-2.5">
+                        <div className="flex w-28 items-center gap-2">
+                          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-elevated">
+                            <div
+                              className={`h-full rounded-full ${r.alive > 0 ? 'bg-emerald-500' : 'bg-zinc-400'}`}
+                              style={{ width: `${ratio}%` }}
+                            />
+                          </div>
+                          <span className="font-mono text-[11.5px] tabular-nums text-muted">
+                            {r.alive}/{r.accounts}
+                          </span>
+                        </div>
                       </td>
-                      <td className="px-3.5 py-2.5 text-right text-[#86868B] tabular-nums">
-                        {fmtInt(Math.max(0, r.accounts - r.alive))}
-                      </td>
-                      <td className="px-3.5 py-2.5 text-right text-[#86868B] tabular-nums">
-                        {fmtInt(r.ok)}
-                      </td>
-                      <td className="px-3.5 py-2.5 text-right text-[#86868B] tabular-nums">
-                        {fmtInt(r.fail)}
-                      </td>
+                      <td className="px-3.5 py-2.5 text-right font-mono tabular-nums text-ink">{fmtInt(r.ok)}</td>
+                      <td className="px-3.5 py-2.5 text-right font-mono tabular-nums text-muted">{fmtInt(r.fail)}</td>
                       <td className="px-3.5 py-2.5">
                         {r.use_proxy ? <Pill tone="info">代理</Pill> : <Pill>直连</Pill>}
                       </td>
                       <td className="px-4 py-2.5">{statusEl}</td>
+                      <td className="px-3 py-2.5 text-muted/60">
+                        <ChevronRight size={14} />
+                      </td>
                     </tr>
                   );
                 })}
@@ -148,9 +154,9 @@ export function GroupsPage({
             </table>
           )}
         </div>
-        <div className="flex items-center justify-between border-t border-black/[0.06] px-4 py-2.5 text-[12px] text-[#86868B] tabular-nums dark:border-white/[0.07]">
+        <div className="flex items-center justify-between border-t border-hairline/70 px-4 py-2.5 text-[12px] text-muted tabular-nums">
           <span>
-            第 {fmtInt(from)}–{fmtInt(to)} 条 · 共 {fmtInt(total)}
+            第 {fmtInt(from)}–{fmtInt(to)} 条 · 共 {fmtInt(total)} 站
           </span>
           <div className="flex gap-2">
             <button
