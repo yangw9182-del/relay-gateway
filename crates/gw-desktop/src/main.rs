@@ -1,50 +1,46 @@
-//! 桌面版入口：双击直接开窗口，网关内核跑在同一进程的后台线程里。
+//! 桌面端正式入口（Tauri 2 原生窗口 + 系统托盘 + 进程内网关内核）。
 //!
-//! 窗口不再内嵌 WebView2，而是交给本机已装的 Chrome / Edge 用「应用模式」
-//! （`--app=`）打开：没有地址栏、没有标签页、没有书签栏，看起来就是一个独立
-//! 的桌面程序。这样带来三个实际好处：
-//!
-//! 1. 二进制里不再有 wry/tao 和 WebView2 加载器，exe 小一半、冷启动快一倍；
-//! 2. 渲染交给浏览器自己的常驻进程，页面滚动、动效、字体渲染都是原生的，
-//!    不会出现 WebView2 那种「字发虚、滚动卡」的观感；
-//! 3. 用户关掉窗口就等于退出整个程序——这里用一个独立的浏览器配置目录，
-//!    保证那个 Chrome 实例归我们独占，窗口一关进程就退，内核跟着收工。
-//!
-//! 一个例外：机器上没有任何 Chromium 系浏览器时，退回系统默认浏览器打开
-//! 同一个地址，内核继续在托盘外常驻（此时按 Ctrl+C 或结束进程退出）。
+//! 双击 `relay-gateway.exe` 直接启动独立桌面应用：
+//! - 无边框自绘 Apple 风格标题栏（可拖拽、最小化到托盘、最大化/还原、关闭确认）；
+//! - Windows 系统托盘常驻与右键菜单（打开面板、一键签到、全部换新出口、退出）；
+//! - 单实例防多开：重复双击直接唤醒已有主窗口；
+//! - 网关核心（`gw-api` + `gw-runtime`）运行在同进程后台 Tokio 运行时中。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::net::TcpListener as StdTcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Mutex};
+use std::time::Duration;
 
-use gw_api::{App, AppConfig};
+use gw_api::{App, AppConfig, Ctx};
+use serde::Serialize;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tauri::{Emitter, Manager};
 
 const APP_TITLE: &str = "Relay Gateway";
 const DEFAULT_PORT: u16 = 8788;
-const WINDOW_W: u32 = 1400;
-const WINDOW_H: u32 = 920;
 
-/// 浏览器启动参数。`--app` 是应用模式的关键，其余都在压内存和去干扰：
-/// 关掉 GPU 合成（纯静态面板用不上）、限制渲染进程数、禁后台预取与新标签预载。
-const BROWSER_FLAGS: &[&str] = &[
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--disable-features=CalculateNativeWinOcclusion,Translate,BackForwardCache",
-    "--renderer-process-limit=1",
-    "--disable-background-networking",
-    "--disable-component-update",
-    "--disable-sync",
-    "--disable-default-apps",
-    "--disable-client-side-phishing-detection",
-    "--disk-cache-size=16777216",
-];
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GatewayInfo {
+    base_url: String,
+    entry_key: String,
+    version: String,
+    listen: String,
+    config_path: String,
+}
 
-/// 取命令行参数。`--port 8080` 与 `--port=8080` 都认，
-/// 且不区分是否带前导 `--`（早期实现只认不带横线的写法，导致 `--listen` 被静默忽略）。
+struct DesktopState {
+    ctx: Ctx,
+    listen: String,
+    config_path: PathBuf,
+    tray: Mutex<Option<TrayIcon>>,
+    maximized_before_hide: AtomicBool,
+}
+
 fn arg(name: &str) -> Option<String> {
     let want = name.trim_start_matches('-');
     let args: Vec<String> = std::env::args().collect();
@@ -71,7 +67,6 @@ fn base_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// 依次尝试：命令行 → 当前目录 → exe 目录及其上六级。
 fn resolve(name: &str, fallback: &str) -> PathBuf {
     if let Some(p) = arg(&format!("--{name}")) {
         let p = PathBuf::from(p);
@@ -98,7 +93,6 @@ fn resolve(name: &str, fallback: &str) -> PathBuf {
     cwd
 }
 
-/// 端口被占用就顺延，最多试 20 个。
 fn free_port(preferred: u16) -> u16 {
     for offset in 0..20u16 {
         let port = preferred.saturating_add(offset);
@@ -107,58 +101,6 @@ fn free_port(preferred: u16) -> u16 {
         }
     }
     preferred
-}
-
-/// 找一个能跑应用模式的 Chromium：Chrome → Edge → Chromium。
-fn find_browser() -> Option<PathBuf> {
-    const CANDIDATES: &[&str] = &[
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Chromium\Application\chrome.exe",
-    ];
-    for p in CANDIDATES {
-        let path = PathBuf::from(p);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    // 兜底：从环境变量里捞（有些机器装在用户目录）。
-    for key in ["LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)"] {
-        let Ok(root) = std::env::var(key) else { continue };
-        for rel in [
-            r"Google\Chrome\Application\chrome.exe",
-            r"Microsoft\Edge\Application\msedge.exe",
-        ] {
-            let path = PathBuf::from(&root).join(rel);
-            if path.is_file() {
-                return Some(path);
-            }
-        }
-    }
-    None
-}
-
-/// 应用模式要用独占的浏览器配置目录，否则窗口会并进用户已经开着的 Chrome，
-/// 关掉窗口也看不出「程序退出了」，还会跟用户的日常浏览混在一起。
-fn profile_dir() -> PathBuf {
-    let root = std::env::var("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| base_dir().join("data"));
-    let dir = root.join("RelayGateway").join("window");
-    let _ = std::fs::create_dir_all(&dir);
-    dir
-}
-
-/// 等内核端口真的能应答再开窗口，否则浏览器会先白屏一秒。
-fn wait_ready(deadline: Instant) {
-    while Instant::now() < deadline {
-        if StdTcpListener::bind(("127.0.0.1", 0)).is_ok() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
 }
 
 fn show_fatal(msg: &str) {
@@ -202,38 +144,84 @@ fn init_logging(config_path: &Path) {
     }
 }
 
-fn spawn_browser(url: &str) -> Option<Child> {
-    let exe = find_browser()?;
-    let mut cmd = Command::new(&exe);
-    cmd.arg(format!("--app={url}"))
-        .arg(format!("--window-size={WINDOW_W},{WINDOW_H}"))
-        .arg(format!("--user-data-dir={}", profile_dir().display()))
-        .args(BROWSER_FLAGS)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    match cmd.spawn() {
-        Ok(c) => Some(c),
-        Err(e) => {
-            tracing::warn!("启动浏览器失败（{e}）：{}", exe.display());
-            None
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        if let Some(st) = app.try_state::<DesktopState>() {
+            if st.maximized_before_hide.swap(false, Ordering::Relaxed) {
+                let _ = window.unmaximize();
+                let _ = window.maximize();
+            }
         }
+        let _ = window.set_focus();
     }
 }
 
-fn open_default(url: &str) {
+fn hide_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let max = window.is_maximized().unwrap_or(false);
+        if let Some(st) = app.try_state::<DesktopState>() {
+            st.maximized_before_hide.store(max, Ordering::Relaxed);
+        }
+        let _ = window.hide();
+    }
+}
+
+#[tauri::command]
+fn get_gateway_info(state: tauri::State<'_, DesktopState>) -> GatewayInfo {
+    let snap = state.ctx.registry.snapshot();
+    GatewayInfo {
+        base_url: format!("http://{}", state.listen),
+        entry_key: snap.cfg.entry_key.clone().unwrap_or_default(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        listen: state.listen.clone(),
+        config_path: state.config_path.display().to_string(),
+    }
+}
+
+#[tauri::command]
+fn minimize_to_tray(app: tauri::AppHandle) {
+    hide_main_window(&app);
+}
+
+#[tauri::command]
+fn quit_app(app: tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.hide();
+    }
+    app.exit(0);
+}
+
+#[tauri::command]
+fn open_external(url: String) -> Result<(), String> {
+    let u = url.trim();
+    if !(u.starts_with("http://") || u.starts_with("https://")) {
+        return Err("仅支持 http/https 链接".into());
+    }
     #[cfg(windows)]
     {
-        let _ = Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", u])
+            .spawn()
+            .map_err(|e| e.to_string())?;
     }
     #[cfg(not(windows))]
     {
-        let _ = Command::new("xdg-open").arg(url).spawn();
+        std::process::Command::new("xdg-open")
+            .arg(u)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn update_tray_tooltip(state: tauri::State<'_, DesktopState>, text: String) {
+    if let Ok(guard) = state.tray.lock() {
+        if let Some(tray) = guard.as_ref() {
+            let _ = tray.set_tooltip(Some(&text));
+        }
     }
 }
 
@@ -241,13 +229,14 @@ fn main() -> anyhow::Result<()> {
     let config_path = resolve("config", "gateway_config.json");
     init_logging(&config_path);
 
-    let port = arg("port").and_then(|p| p.parse::<u16>().ok()).unwrap_or(DEFAULT_PORT);
+    let port = arg("port")
+        .and_then(|p| p.parse::<u16>().ok())
+        .unwrap_or(DEFAULT_PORT);
     let port = free_port(port);
-    let url = format!("http://127.0.0.1:{port}/");
     let listen = format!("127.0.0.1:{port}");
 
     let cfg = AppConfig {
-        config_path,
+        config_path: config_path.clone(),
         checkin_config: resolve("checkin-config", "checkin_config.json"),
         checkin_state: resolve("checkin-state", "checkin_state.json"),
         proxy_db: resolve("proxy-db", "proxy_rust.db"),
@@ -255,7 +244,8 @@ fn main() -> anyhow::Result<()> {
         listen: listen.clone(),
     };
 
-    let (tx, rx) = mpsc::channel::<Result<String, String>>();
+    let (tx, rx) = mpsc::channel::<Result<Ctx, String>>();
+    let listen_srv = listen.clone();
     std::thread::Builder::new()
         .name("gw-server".into())
         .spawn(move || {
@@ -279,23 +269,26 @@ fn main() -> anyhow::Result<()> {
                     }
                 };
                 let app = gw_api::router(ctx.clone());
-                gw_api::tasks::spawn_all(ctx);
-                match tokio::net::TcpListener::bind(&listen).await {
+                gw_api::tasks::spawn_all(ctx.clone());
+                match tokio::net::TcpListener::bind(&listen_srv).await {
                     Ok(l) => {
-                        let _ = tx.send(Ok(listen.clone()));
+                        let _ = tx.send(Ok(ctx));
                         if let Err(e) = axum::serve(l, app).await {
-                            eprintln!("服务退出：{e}");
+                            tracing::error!("网关服务退出：{e}");
                         }
                     }
                     Err(e) => {
-                        let _ = tx.send(Err(format!("端口 {listen} 绑定失败：{e}")));
+                        let _ = tx.send(Err(format!("端口 {listen_srv} 绑定失败：{e}")));
                     }
                 }
             });
         })?;
 
-    match rx.recv_timeout(Duration::from_secs(60)) {
-        Ok(Ok(addr)) => println!("{APP_TITLE} 内核已就绪：http://{addr}"),
+    let ctx = match rx.recv_timeout(Duration::from_secs(60)) {
+        Ok(Ok(ctx)) => {
+            tracing::info!("{APP_TITLE} 内核已就绪：http://{listen}");
+            ctx
+        }
         Ok(Err(msg)) => {
             show_fatal(&msg);
             return Ok(());
@@ -304,40 +297,120 @@ fn main() -> anyhow::Result<()> {
             show_fatal("启动超时（60 秒内内核没能就绪）");
             return Ok(());
         }
-    }
-
-    wait_ready(Instant::now() + Duration::from_secs(3));
-
-    let mut child = match spawn_browser(&url) {
-        Some(c) => c,
-        None => {
-            open_default(&url);
-            // 没有专属进程可等，内核常驻，用户按 Ctrl+C 退出。
-            loop {
-                std::thread::sleep(Duration::from_secs(3600));
-            }
-        }
     };
 
-    // 窗口关掉 → 那个独占实例退出 → 内核跟着收工。
-    // 有一类情况要兜住：浏览器把请求转交给已在跑的实例后自己立刻退出，
-    // 这时 child 秒退但我们不能立刻杀内核，所以要求它至少活了 3 秒。
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                if started.elapsed() >= Duration::from_secs(3) {
-                    break;
-                }
-                // 秒退：可能是转交给已有实例，等一会看看端口上还有没有人访问。
-                std::thread::sleep(Duration::from_secs(3));
-                if started.elapsed() >= Duration::from_secs(3) {
-                    break;
+    let desktop_state = DesktopState {
+        ctx,
+        listen,
+        config_path,
+        tray: Mutex::new(None),
+        maximized_before_hide: AtomicBool::new(false),
+    };
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main_window(app);
+        }))
+        .manage(desktop_state)
+        .invoke_handler(tauri::generate_handler![
+            get_gateway_info,
+            minimize_to_tray,
+            quit_app,
+            open_external,
+            update_tray_tooltip,
+        ])
+        .setup(|app| {
+            let toggle_item = MenuItem::with_id(app, "toggle", "显示 / 隐藏窗口", true, None::<&str>)?;
+            let checkin_item = MenuItem::with_id(app, "checkin", "打开签到面板", true, None::<&str>)?;
+            let rebind_item = MenuItem::with_id(app, "rebind", "全部换新出口", true, None::<&str>)?;
+            let reload_item = MenuItem::with_id(app, "reload", "重载配置", true, None::<&str>)?;
+            let sep = PredefinedMenuItem::separator(app)?;
+            let quit_item = MenuItem::with_id(app, "quit", "退出 Relay Gateway", true, None::<&str>)?;
+
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &toggle_item,
+                    &sep,
+                    &checkin_item,
+                    &rebind_item,
+                    &reload_item,
+                    &sep,
+                    &quit_item,
+                ],
+            )?;
+
+            if let Some(icon) = app.default_window_icon().cloned() {
+                if let Ok(tray) = TrayIconBuilder::new()
+                    .icon(icon)
+                    .tooltip(APP_TITLE)
+                    .menu(&menu)
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            let app = tray.app_handle();
+                            if let Some(w) = app.get_webview_window("main") {
+                                if w.is_visible().unwrap_or(false) {
+                                    hide_main_window(app);
+                                } else {
+                                    show_main_window(app);
+                                }
+                            }
+                        }
+                    })
+                    .on_menu_event(|app, event| match event.id.as_ref() {
+                        "toggle" => {
+                            if let Some(w) = app.get_webview_window("main") {
+                                if w.is_visible().unwrap_or(false) {
+                                    hide_main_window(app);
+                                } else {
+                                    show_main_window(app);
+                                }
+                            }
+                        }
+                        "checkin" => {
+                            show_main_window(app);
+                            let _ = app.emit("tray-nav", "checkin");
+                        }
+                        "rebind" => {
+                            let _ = app.emit("tray-action", "rebind");
+                        }
+                        "reload" => {
+                            let _ = app.emit("tray-action", "reload");
+                        }
+                        "quit" => {
+                            if let Some(w) = app.get_webview_window("main") {
+                                let _ = w.hide();
+                            }
+                            app.exit(0);
+                        }
+                        _ => {}
+                    })
+                    .build(app)
+                {
+                    if let Some(st) = app.try_state::<DesktopState>() {
+                        if let Ok(mut g) = st.tray.lock() {
+                            *g = Some(tray);
+                        }
+                    }
                 }
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(400)),
-            Err(_) => break,
-        }
-    }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                // 默认关闭按钮收进托盘，不直接杀死网关进程（用户可通过弹窗或托盘退出）
+                api.prevent_close();
+                hide_main_window(window.app_handle());
+            }
+        })
+        .run(tauri::generate_context!())?;
+
     Ok(())
 }

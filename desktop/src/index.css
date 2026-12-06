@@ -1,0 +1,70 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    overflow: hidden;
+    user-select: none;
+  }
+
+  input,
+  textarea,
+  pre,
+  code,
+  .selectable {
+    user-select: text;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Apple-style cards & elevated panels */
+.apple-card {
+  @apply rounded-2xl border border-black/[0.06] bg-white shadow-[0_1px_2px_rgba(0,0,0,0.03),0_6px_20px_rgba(0,0,0,0.035)] dark:border-white/[0.08] dark:bg-[#1C1C1E] dark:shadow-[0_2px_10px_rgba(0,0,0,0.32)];
+}
+
+.apple-glass {
+  @apply border border-black/[0.08] bg-white/85 backdrop-blur-2xl backdrop-saturate-150 shadow-[0_24px_60px_rgba(0,0,0,0.16)] dark:border-white/[0.1] dark:bg-[#222226]/90 dark:shadow-[0_28px_70px_rgba(0,0,0,0.65)];
+}
+
+/* Apple-style buttons */
+.btn-apple-primary {
+  @apply inline-flex items-center justify-center gap-1.5 rounded-[9px] bg-[#007AFF] px-3.5 py-1.5 text-[12.5px] font-medium text-white shadow-[0_1px_3px_rgba(0,122,255,0.28),inset_0_1px_0_rgba(255,255,255,0.2)] transition hover:bg-[#0066D6] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 dark:bg-[#0A84FF] dark:hover:bg-[#3B9EFF];
+}
+
+.btn-apple-secondary {
+  @apply inline-flex items-center justify-center gap-1.5 rounded-[9px] border border-black/[0.09] bg-white px-3 py-1.5 text-[12.5px] font-medium text-[#1D1D1F] shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition hover:bg-black/[0.04] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 dark:border-white/[0.1] dark:bg-[#2C2C2E] dark:text-[#F5F5F7] dark:hover:bg-white/[0.08];
+}
+
+.btn-apple-ghost {
+  @apply inline-flex items-center justify-center gap-1.5 rounded-[8px] px-2.5 py-1 text-[12px] font-medium text-[#6E6E73] transition hover:bg-black/[0.06] hover:text-[#1D1D1F] active:scale-[0.97] disabled:opacity-40 dark:text-[#AEAEB2] dark:hover:bg-white/[0.08] dark:hover:text-[#F5F5F7];
+}
+
+.btn-apple-danger {
+  @apply inline-flex items-center justify-center gap-1.5 rounded-[9px] bg-[#FF3B30]/[0.12] px-3 py-1.5 text-[12.5px] font-medium text-[#D92D20] transition hover:bg-[#FF3B30]/20 active:scale-[0.97] dark:bg-[#FF453A]/[0.18] dark:text-[#FF453A];
+}
+
+/* Refined macOS Scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(120, 120, 128, 0.28);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(120, 120, 128, 0.48);
+  background-clip: content-box;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
