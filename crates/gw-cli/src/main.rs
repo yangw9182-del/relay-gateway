@@ -33,6 +33,13 @@ fn main() -> anyhow::Result<()> {
         )
         .try_init();
 
+    if cmd == "upstream-check" {
+        return run_upstream_check();
+    }
+    if cmd == "watchdog" {
+        return run_watchdog();
+    }
+
     let exe_dir = base_dir();
     let config_path = discover_config_path(arg("config"), &exe_dir);
     if config_path.is_file() {
@@ -280,4 +287,180 @@ fn same_number(a: &serde_json::Value, b: &serde_json::Value) -> bool {
         (Some(x), Some(y)) => x == y,
         _ => false,
     }
+}
+
+/// 上游漂移检查：`gw-cli upstream-check [--dir <upstream_dir>] [--pins <PINS.json>] [--fetch]`
+fn run_upstream_check() -> anyhow::Result<()> {
+    let exe_dir = base_dir();
+    let pins_path = [
+        arg("pins").map(PathBuf::from),
+        Some(PathBuf::from("upstream/PINS.json")),
+        Some(PathBuf::from("rust_gateway/upstream/PINS.json")),
+        Some(exe_dir.join("upstream/PINS.json")),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|p| p.is_file())
+    .ok_or_else(|| anyhow::anyhow!("未找到 upstream/PINS.json（可用 --pins 指定路径）"))?;
+
+    let raw = std::fs::read_to_string(&pins_path)?;
+    let v: serde_json::Value = serde_json::from_str(&raw)?;
+    let up_dir = PathBuf::from(arg("dir").unwrap_or_else(|| "D:\\tmp\\upstream_inspect".into()));
+    let do_fetch = std::env::args().any(|a| a == "--fetch");
+
+    let map = v
+        .get("upstreams")
+        .and_then(|x| x.as_object())
+        .ok_or_else(|| anyhow::anyhow!("PINS.json 缺少 upstreams 对象"))?;
+
+    println!("上游基线文件: {} (updated_at: {})", pins_path.display(), v["updated_at"].as_str().unwrap_or("-"));
+    println!("上游克隆目录: {}", up_dir.display());
+    println!();
+
+    for (name, info) in map {
+        let local_name = if name == "trae_work_assistant" { "TraeWorkAssistant" } else { name.as_str() };
+        let repo_dir = up_dir.join(local_name);
+        let pin = info["commit"].as_str().unwrap_or("").trim();
+        let branch = info["branch"].as_str().unwrap_or("main");
+        let watch: Vec<&str> = info["watch_paths"]
+            .as_array()
+            .map(|arr| arr.iter().filter_map(|s| s.as_str()).collect())
+            .unwrap_or_default();
+
+        println!("== {name} (pin={pin}, branch={branch}) ==");
+        if !repo_dir.join(".git").exists() {
+            println!("  [未克隆] 可执行: git clone --depth=20 {} \"{}\"", info["repo"].as_str().unwrap_or(""), repo_dir.display());
+            continue;
+        }
+        if do_fetch {
+            let _ = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo_dir)
+                .args(["fetch", "origin", branch, "--depth=20"])
+                .status();
+        }
+        let head = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["rev-parse", "--short", "HEAD"])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        println!("  HEAD={head}");
+
+        if pin.is_empty() || head.is_empty() {
+            continue;
+        }
+        let range = if do_fetch {
+            format!("{pin}..origin/{branch}")
+        } else {
+            format!("{pin}..HEAD")
+        };
+        let log_out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["log", "--oneline", "-n", "20", &range])
+            .output()?;
+        let log_txt = String::from_utf8_lossy(&log_out.stdout);
+        let commits: Vec<&str> = log_txt.lines().filter(|l| !l.trim().is_empty()).collect();
+        if commits.is_empty() {
+            println!("  无新增上游提交。");
+            continue;
+        }
+        println!("  新提交 ({} 条):", commits.len());
+        for c in &commits {
+            println!("    {c}");
+        }
+        if !watch.is_empty() {
+            let mut cmd = std::process::Command::new("git");
+            cmd.arg("-C").arg(&repo_dir).args(["diff", "--stat", &range, "--"]);
+            for w in &watch {
+                cmd.arg(w);
+            }
+            let diff_out = cmd.output()?;
+            let diff_txt = String::from_utf8_lossy(&diff_out.stdout);
+            if diff_txt.trim().is_empty() {
+                println!("  watch_paths 无变更（可安心更新 PINS commit）。");
+            } else {
+                println!("  watch_paths 命中变更:");
+                for l in diff_txt.lines() {
+                    println!("    {l}");
+                }
+            }
+        }
+        println!();
+    }
+    Ok(())
+}
+
+/// 轻量自愈看门狗：`gw-cli watchdog [--listen 127.0.0.1:8788] [--interval 30] [--max-fails 3] [--restart-cmd <path>]`
+fn run_watchdog() -> anyhow::Result<()> {
+    let listen = arg("listen").unwrap_or_else(|| "127.0.0.1:8788".into());
+    let interval_s: u64 = arg("interval").and_then(|s| s.parse().ok()).unwrap_or(30).max(5);
+    let max_fails: u32 = arg("max-fails").and_then(|s| s.parse().ok()).unwrap_or(3).max(1);
+    let restart_cmd = arg("restart-cmd");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::time::{sleep, timeout, Duration};
+
+        println!("轻量 Watchdog 启动: target=http://{listen}/api/health interval={interval_s}s max_fails={max_fails}");
+        let mut fails: u32 = 0;
+        loop {
+            sleep(Duration::from_secs(interval_s)).await;
+            let probe = timeout(Duration::from_secs(5), async {
+                let mut stream = tokio::net::TcpStream::connect(&listen).await?;
+                stream
+                    .write_all(
+                        format!("GET /api/health HTTP/1.1\r\nHost: {listen}\r\nConnection: close\r\n\r\n")
+                            .as_bytes(),
+                    )
+                    .await?;
+                let mut buf = [0u8; 256];
+                let n = stream.read(&mut buf).await?;
+                let head = String::from_utf8_lossy(&buf[..n]);
+                Ok::<bool, std::io::Error>(head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200"))
+            })
+            .await;
+
+            match probe {
+                Ok(Ok(true)) => {
+                    if fails > 0 {
+                        println!("[watchdog] 网关恢复健康 (此前连续异常 {fails} 次)");
+                    }
+                    fails = 0;
+                }
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    fails += 1;
+                    println!("[watchdog] 端口未就绪 ({fails}/{max_fails}): {e}");
+                    if restart_cmd.is_none() && fails >= max_fails {
+                        println!("[watchdog] 网关已停止监听且未配置 --restart-cmd，随网关优雅退出");
+                        break;
+                    }
+                }
+                other => {
+                    fails += 1;
+                    println!("[watchdog] 健康探测异常 ({fails}/{max_fails}): {other:?}");
+                }
+            }
+
+            if fails >= max_fails {
+                if let Some(ref exe) = restart_cmd {
+                    println!("[watchdog] 达到阈值，拉起恢复命令: {exe}");
+                    let mut child = std::process::Command::new(exe);
+                    child.args(["serve", "--listen", &listen]);
+                    if let Err(e) = child.spawn() {
+                        eprintln!("[watchdog] 拉起失败: {e}");
+                    }
+                    fails = 0;
+                }
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    })
 }

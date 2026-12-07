@@ -1,6 +1,7 @@
 //! 应用状态与服务装配。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use gw_runtime::caps::CapsDb;
@@ -14,6 +15,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::history::HistStore;
+use crate::keys::{KeyStore, SubKeyAuth};
+use crate::mask::MaskStats;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BgJobState {
@@ -50,6 +53,10 @@ pub struct App {
     pub caps: Arc<CapsDb>,
     /// 站点×模型 30 天成功率与小时级 token 统计
     pub hist: Arc<HistStore>,
+    /// 分级子 Key (`ck_xxx`) 与内存态隐私脱敏开关/统计
+    pub subkeys: Arc<KeyStore>,
+    pub privacy_masking: AtomicBool,
+    pub mask_stats: Arc<MaskStats>,
     /// 后台自动抢救 / 浏览器接管任务状态
     pub failover_job: Mutex<BgJobState>,
     pub rescue_job: Mutex<BgJobState>,
@@ -122,6 +129,18 @@ impl App {
         } else {
             tracing::warn!(dir = %cfg.caps_dir.display(), "未找到 chat_caps.d，冷门模型将缺少实测依据");
         }
+        let cfg_dir = cfg
+            .config_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."));
+        let subkeys = Arc::new(KeyStore::open(cfg_dir));
+        let masking_on = registry
+            .snapshot()
+            .cfg
+            .extra
+            .get("privacy_masking")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let app = Arc::new(Self {
             registry,
             state: Arc::new(State::new()),
@@ -131,6 +150,9 @@ impl App {
             checkin_state,
             caps,
             hist,
+            subkeys,
+            privacy_masking: AtomicBool::new(masking_on),
+            mask_stats: Arc::new(MaskStats::default()),
             failover_job: Mutex::new(BgJobState::default()),
             rescue_job: Mutex::new(BgJobState::default()),
             last_selftest: Mutex::new(None),
@@ -158,8 +180,31 @@ impl App {
             .to_path_buf()
     }
 
-    /// 入口密钥校验：空则不校验；等于入口密钥或任一账号密钥都算过。
+    /// 入口密钥校验：空则不校验；等于入口密钥或任一账号密钥或合法子 Key (`ck_xxx`) 都算过（不扣减配额）。
     pub fn authorize(&self, bearer: &str) -> bool {
+        !matches!(
+            self.authorize_readonly(bearer),
+            SubKeyAuth::Invalid | SubKeyAuth::Expired | SubKeyAuth::QuotaExceeded { .. }
+        )
+    }
+
+    pub fn authorize_readonly(&self, bearer: &str) -> SubKeyAuth {
+        let b = bearer.trim();
+        if b.starts_with("ck_") {
+            return self.subkeys.verify_only(b);
+        }
+        self.authorize_root_only(b)
+    }
+
+    pub fn authorize_scoped(&self, bearer: &str) -> SubKeyAuth {
+        let b = bearer.trim();
+        if b.starts_with("ck_") {
+            return self.subkeys.authenticate(b);
+        }
+        self.authorize_root_only(b)
+    }
+
+    fn authorize_root_only(&self, b: &str) -> SubKeyAuth {
         let snap = self.registry.snapshot();
         let key = match snap
             .cfg
@@ -168,21 +213,24 @@ impl App {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            None => return true,
+            None => return SubKeyAuth::Root,
             Some(k) => k,
         };
-        let b = bearer.trim();
         if b == key {
-            return true;
+            return SubKeyAuth::Root;
         }
         if snap.groups.iter().any(|g| {
             g.cfg.accounts
                 .iter()
                 .any(|a| a.key.trim() == b && !b.is_empty())
         }) {
-            return true;
+            return SubKeyAuth::Root;
         }
-        false
+        SubKeyAuth::Invalid
+    }
+
+    pub fn masking_enabled(&self) -> bool {
+        self.privacy_masking.load(Ordering::Relaxed)
     }
 }
 

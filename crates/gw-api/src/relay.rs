@@ -1,63 +1,197 @@
-//! OpenAI 兼容转发：`/v1/chat/completions`、`/v1/responses`、`/v1/images/generations`。
+//! 统一多协议转发内核：Chat / Completions / Responses / Anthropic Messages / Gemini + Embeddings / Rerank。
 //!
-//! 这里是"可靠性"真正落地的地方，处理链与生产网关一致：
-//!
-//! 1. 鉴权 → 解析 → 模型别名改写 → 未知模型快速 404（带拼写建议）
-//! 2. 选号（含粘滞/主力优先/冷却垫底）
-//! 3. 逐账号尝试：改请求体 → 选代理 → 发请求 → **首字节确认** → 假成功拦截
-//! 4. 全部失败才返回错误，并且错误体里带"试过几个账号、各自为什么失败"
+//! 职责边界：
+//! - 入口统一由 `gw-protocol` 把五种线协议归一到 OpenAI Chat，再共享同一套选号/代理/重试内核；
+//! - 发送首字节前允许换号重试；首字节（或流）已建立后绝不中途切换账号；
+//! - 兼容可选内存态隐私脱敏 (`MaskMap`)、分级子 Key (`ck_xxx`) 与零常驻 `codearts-cli` 驱动。
 
+use std::collections::VecDeque;
+use std::pin::Pin;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use gw_core::error::ErrKind;
 use gw_core::model::model_key;
+use gw_protocol::sse::{frame, SseBuffer, SseEvent};
+use gw_protocol::{anthropic, completions, gemini, responses, StreamEncoder, Wire};
 use gw_runtime::picker::{self, PickCtx};
 use serde_json::{json, Map, Value};
 
 use crate::app::{App, Ctx};
+use crate::bridge;
+use crate::keys::{KeyStore, SubKeyAuth};
+use crate::mask::MaskMap;
 
 /// 单次请求的尝试上限（与 Python 版 `max(n_acc+2, min(total_acc, 80))` 同构）。
 fn max_attempts(n_acc: usize, total_acc: usize) -> usize {
     n_acc.saturating_add(2).max(total_acc.min(80)).min(80).max(4)
 }
 
-/// 从请求头取 Bearer。
+/// 从请求头取 Bearer（同时兼容 Anthropic `x-api-key` 与 Gemini `x-goog-api-key`）。
 pub fn bearer(headers: &HeaderMap) -> String {
-    headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .trim()
-        .trim_start_matches("Bearer ")
-        .trim_start_matches("bearer ")
-        .trim()
-        .to_string()
-}
-
-/// 错误响应体（OpenAI 兼容错误结构）。
-pub fn api_error(status: StatusCode, kind: &str, message: impl Into<String>) -> Response {
-    let body = json!({
-        "error": {
-            "message": message.into(),
-            "type": kind,
-            "code": kind,
+    if let Some(auth) = headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        let trimmed = auth
+            .trim()
+            .trim_start_matches("Bearer ")
+            .trim_start_matches("bearer ")
+            .trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
         }
-    });
-    (status, axum::Json(body)).into_response()
+    }
+    for hname in ["x-api-key", "x-goog-api-key"] {
+        if let Some(v) = headers.get(hname).and_then(|v| v.to_str().ok()) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
+    }
+    String::new()
 }
 
-/// 该模型此刻是否真有站能出字（别名改写用的"实测可用"判据）。
-///
-/// 只看**声明了**这个模型的组（`candidate_groups` 不含无清单兜底），
-/// 并且要至少有一个没冷却、没被模型黑名单摘掉的账号。用来替代 Python 版
-/// 的 `_caps_for(...) -> _okset`：先挑真的有货的别名目标，而不是无脑取第一个。
+/// 错误响应体（按目标线协议构造 SDK 兼容错误结构）。
+pub fn wire_error(wire: Wire, status: StatusCode, kind: &str, message: impl Into<String>) -> Response {
+    let msg = message.into();
+    (status, axum::Json(wire.error_body(&msg, kind))).into_response()
+}
+
+/// 默认 OpenAI 错误响应体。
+pub fn api_error(status: StatusCode, kind: &str, message: impl Into<String>) -> Response {
+    wire_error(Wire::Chat, status, kind, message)
+}
+
+fn wire_for_group_hint(wire: Wire) -> &'static str {
+    wire.as_str()
+}
+
+/// Drop 守卫：哪怕客户端中途断开连接，也确保立即释放 `inflight`。
+struct InflightDropGuard {
+    state: Arc<gw_runtime::State>,
+    gid: String,
+    acct: String,
+}
+
+impl Drop for InflightDropGuard {
+    fn drop(&mut self) {
+        picker::release(&self.state, &self.gid, &self.acct);
+    }
+}
+
+/// Chat 直通流（仅带 Drop 守卫与可选流内解敏）。
+struct ChatUnmaskEncoder {
+    mask: MaskMap,
+    done: bool,
+}
+
+impl StreamEncoder for ChatUnmaskEncoder {
+    fn on_event(&mut self, ev: SseEvent) -> Vec<Bytes> {
+        if self.done {
+            return Vec::new();
+        }
+        if ev.is_done() {
+            self.done = true;
+            return vec![frame(None, "[DONE]")];
+        }
+        let unmasked = self.mask.unmask_str(&ev.data);
+        let ev_name = if ev.event.is_empty() {
+            None
+        } else {
+            Some(ev.event.as_str())
+        };
+        vec![frame(ev_name, &unmasked)]
+    }
+
+    fn finish(&mut self) -> Vec<Bytes> {
+        Vec::new()
+    }
+}
+
+struct StreamAdapterState {
+    head: Option<Bytes>,
+    rest: Pin<Box<dyn Stream<Item = Result<Bytes, String>> + Send>>,
+    sse: SseBuffer,
+    encoder: Box<dyn StreamEncoder>,
+    mask: Option<MaskMap>,
+    pending: VecDeque<Bytes>,
+    upstream_done: bool,
+    _guard: InflightDropGuard,
+}
+
+fn wrap_encoded_stream(
+    head: Bytes,
+    rest: Pin<Box<dyn Stream<Item = Result<Bytes, String>> + Send>>,
+    encoder: Box<dyn StreamEncoder>,
+    mask: Option<MaskMap>,
+    guard: InflightDropGuard,
+) -> Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>> {
+    let st = StreamAdapterState {
+        head: Some(head),
+        rest,
+        sse: SseBuffer::new(),
+        encoder,
+        mask,
+        pending: VecDeque::new(),
+        upstream_done: false,
+        _guard: guard,
+    };
+
+    Box::pin(futures_util::stream::unfold(st, |mut s| async move {
+        loop {
+            if let Some(chunk) = s.pending.pop_front() {
+                return Some((Ok(chunk), s));
+            }
+            if s.upstream_done {
+                return None;
+            }
+            let next_bytes = if let Some(h) = s.head.take() {
+                Some(Ok(h))
+            } else {
+                s.rest.next().await
+            };
+            match next_bytes {
+                Some(Ok(bytes)) => {
+                    if !bytes.is_empty() {
+                        s.sse.push(&bytes);
+                        while let Some(mut ev) = s.sse.next_event() {
+                            if let Some(m) = s.mask.as_ref() {
+                                ev.data = m.unmask_str(&ev.data);
+                            }
+                            for b in s.encoder.on_event(ev) {
+                                s.pending.push_back(b);
+                            }
+                        }
+                        if s.sse.overflowed() {
+                            let _ = s.sse.take_rest();
+                        }
+                    }
+                }
+                Some(Err(_)) | None => {
+                    s.upstream_done = true;
+                    if let Some(mut ev) = s.sse.take_rest() {
+                        if let Some(m) = s.mask.as_ref() {
+                            ev.data = m.unmask_str(&ev.data);
+                        }
+                        for b in s.encoder.on_event(ev) {
+                            s.pending.push_back(b);
+                        }
+                    }
+                    for b in s.encoder.finish() {
+                        s.pending.push_back(b);
+                    }
+                }
+            }
+        }
+    }))
+}
+
 fn has_live(
     snap: &gw_runtime::registry::Snapshot,
     state: &gw_runtime::State,
@@ -85,41 +219,145 @@ fn has_live(
     false
 }
 
-/// 主转发入口。`gid` 为 None 表示走全局（按模型搜全池）。
-pub async fn chat_completions(
+fn model_locked(headers: &HeaderMap, payload: &Value) -> bool {
+    if let Some(v) = headers.get("x-aiwork-model-lock").and_then(|x| x.to_str().ok()) {
+        let t = v.trim();
+        if t == "1" || t.eq_ignore_ascii_case("true") {
+            return true;
+        }
+    }
+    payload
+        .get("aiwork_model_lock")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn normalize_wire_payload(
+    wire: Wire,
+    raw_val: &Value,
+    model_hint: Option<&str>,
+    force_stream: Option<bool>,
+) -> Result<Value, String> {
+    match wire {
+        Wire::Chat => {
+            if !raw_val.is_object() {
+                return Err("请求体必须是 JSON 对象".into());
+            }
+            Ok(raw_val.clone())
+        }
+        Wire::Completions => completions::request_to_chat(raw_val),
+        Wire::Responses => {
+            let (mut chat, _) = responses::request_to_chat(raw_val)?;
+            if let Some(m) = model_hint.filter(|s| !s.is_empty()) {
+                chat["model"] = json!(m);
+            }
+            Ok(chat)
+        }
+        Wire::Anthropic => anthropic::request_to_chat(raw_val),
+        Wire::Gemini => {
+            let m = model_hint
+                .filter(|s| !s.is_empty())
+                .or_else(|| raw_val.get("model").and_then(Value::as_str))
+                .unwrap_or("");
+            gemini::request_to_chat(raw_val, m, force_stream.unwrap_or(false))
+        }
+    }
+}
+
+fn encode_nonstream_response(wire: Wire, chat_json: &Value, req_model: &str) -> Value {
+    match wire {
+        Wire::Chat => chat_json.clone(),
+        Wire::Completions => completions::response_from_chat(chat_json, req_model),
+        Wire::Anthropic => anthropic::response_from_chat(chat_json, req_model),
+        Wire::Gemini => gemini::response_from_chat(chat_json, req_model),
+        Wire::Responses => responses::response_from_chat(chat_json).unwrap_or_else(|| chat_json.clone()),
+    }
+}
+
+fn make_encoder(wire: Wire, model: &str, mask: Option<MaskMap>) -> Option<(Box<dyn StreamEncoder>, Option<MaskMap>)> {
+    match wire {
+        Wire::Chat => mask.map(|m| (Box::new(ChatUnmaskEncoder { mask: m, done: false }) as Box<dyn StreamEncoder>, None)),
+        Wire::Completions => Some((Box::new(completions::CompletionsStreamEncoder::new(model)), mask)),
+        Wire::Anthropic => Some((Box::new(anthropic::AnthropicStreamEncoder::new(model)), mask)),
+        Wire::Gemini => Some((Box::new(gemini::GeminiStreamEncoder::new(model)), mask)),
+        Wire::Responses => Some((Box::new(responses::ResponsesStreamEncoder::new(model)), mask)),
+    }
+}
+
+/// 通用协议无关转发核心：一份选号与重试逻辑，服务五种客户端协议。
+pub async fn relay_any(
     ctx: &Ctx,
     gid: Option<&str>,
     headers: &HeaderMap,
     raw: Bytes,
+    wire: Wire,
+    model_hint: Option<&str>,
+    force_stream: Option<bool>,
 ) -> Response {
     let t_req = Instant::now();
     let key = bearer(headers);
-    if !ctx.authorize(&key) {
-        return api_error(StatusCode::UNAUTHORIZED, "auth", "invalid api key");
+    let auth = ctx.authorize_readonly(&key);
+    let (scoped_id, scoped_groups, scoped_models) = match auth {
+        SubKeyAuth::Root => (None, Vec::new(), Vec::new()),
+        SubKeyAuth::Scoped {
+            id,
+            allowed_groups,
+            allowed_models,
+        } => (Some(id), allowed_groups, allowed_models),
+        SubKeyAuth::QuotaExceeded { limit } => {
+            return wire_error(
+                wire,
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate",
+                format!("子密钥当日配额已用尽（上限 {limit} 次）"),
+            );
+        }
+        SubKeyAuth::Expired => {
+            return wire_error(wire, StatusCode::UNAUTHORIZED, "auth", "子密钥已过期");
+        }
+        SubKeyAuth::Invalid => {
+            return wire_error(wire, StatusCode::UNAUTHORIZED, "auth", "invalid api key");
+        }
+    };
+
+    if let (Some(req_gid), false) = (gid, scoped_groups.is_empty()) {
+        if !scoped_groups.iter().any(|g| g == req_gid) {
+            return wire_error(
+                wire,
+                StatusCode::FORBIDDEN,
+                "auth",
+                format!("当前子密钥未授权访问组 {req_gid}"),
+            );
+        }
     }
+
     ctx.state
         .last_client_ts
-        .store(gw_runtime::state::now_millis(), std::sync::atomic::Ordering::Relaxed);
+        .store(gw_runtime::state::now_millis(), Ordering::Relaxed);
 
-    let mut payload: Value = match serde_json::from_slice(&raw) {
+    let raw_val: Value = match serde_json::from_slice(&raw) {
         Ok(v) => v,
         Err(e) => {
-            return api_error(
+            return wire_error(
+                wire,
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
                 format!("请求体不是合法 JSON：{e}"),
             )
         }
     };
-    let Some(obj) = payload.as_object_mut() else {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "请求体必须是 JSON 对象",
-        );
-    };
 
-    let stream = obj.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let locked_model = model_locked(headers, &raw_val);
+    let mut payload = match normalize_wire_payload(wire, &raw_val, model_hint, force_stream) {
+        Ok(v) => v,
+        Err(msg) => return wire_error(wire, StatusCode::BAD_REQUEST, "invalid_request_error", msg),
+    };
+    let Some(obj) = payload.as_object_mut() else {
+        return wire_error(wire, StatusCode::BAD_REQUEST, "invalid_request_error", "请求体必须是 JSON 对象");
+    };
+    obj.remove("aiwork_model_lock");
+
+    let stream = force_stream.unwrap_or_else(|| obj.get("stream").and_then(Value::as_bool).unwrap_or(false));
     let client_model = obj
         .get("model")
         .and_then(Value::as_str)
@@ -133,76 +371,100 @@ pub async fn chat_completions(
         .to_string();
 
     let snap = ctx.registry.snapshot();
-
-    // 组内请求：模型为空则用组默认模型
-    let group = gid.and_then(|g| snap.group(g));
+    let effective_gid = gid.or_else(|| (scoped_groups.len() == 1).then(|| scoped_groups[0].as_str()));
+    let group = effective_gid.and_then(|g| snap.group(g));
     let model = if client_model.is_empty() {
-        group
-            .and_then(|g| g.cfg.default_model())
-            .unwrap_or_default()
+        group.and_then(|g| g.cfg.default_model()).unwrap_or_default()
     } else {
         client_model.clone()
     };
     if model.is_empty() {
-        return api_error(
+        return wire_error(
+            wire,
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
             "缺少 model 字段，且该入口没有配置默认模型",
         );
     }
 
-    // 别名改写：客户端模型名 → 候选真实模型
-    //
-    // 与生产网关同语义：主力组还有活号就**保持原名**（让路由先撞主力），
-    // 否则从别名候选里挑第一个"真的有站能提供"的名字——不是无脑取第一个，
-    // 否则 `glm-chat` 这类只在某组 `model_rewrite` 里出现过的名字会被硬塞给
-    // 声称支持 `glm-*` 通配的站，最后撞一串 404/超时。
+    if !KeyStore::model_allowed(&scoped_models, &model) {
+        return wire_error(
+            wire,
+            StatusCode::FORBIDDEN,
+            "model",
+            format!("当前子密钥不允许访问模型 {model}"),
+        );
+    }
+
+    if let Some(ref sk_id) = scoped_id {
+        if let Err(limit) = ctx.subkeys.consume(sk_id) {
+            return wire_error(
+                wire,
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate",
+                format!("子密钥当日配额已用尽（上限 {limit} 次）"),
+            );
+        }
+    }
+
+    // 内存态可选隐私脱敏
+    let mut mask_map: Option<MaskMap> = if ctx.masking_enabled() {
+        let mut mm = MaskMap::default();
+        if let Some(msgs) = obj.get_mut("messages") {
+            mm.mask_value(msgs);
+        }
+        if mm.hits > 0 {
+            ctx.mask_stats.masked_requests.fetch_add(1, Ordering::Relaxed);
+            ctx.mask_stats.masked_items.fetch_add(mm.hits as u64, Ordering::Relaxed);
+            Some(mm)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // 别名改写（携带 X-Aiwork-Model-Lock 时跳过改写）
     let mut candidates = vec![model.clone()];
-    let aliases = snap.alias_targets(&model);
-    let mut alias_choice: Option<String> = None;
-    if !aliases.is_empty() && !aliases.iter().any(|a| a == &model) {
-        if !snap.primary_has_live(&ctx.state, &model) {
-            // 先看候选里哪个目标此刻真有号能出字（对应 `_caps_for` 的 ok 集），
-            // 其次退化成"有没有站声称支持它"。
-            for a in &aliases {
-                if has_live(&snap, &ctx.state, a, ctx.caps.for_model(a).as_deref()) {
-                    alias_choice = Some(a.clone());
-                    break;
-                }
-            }
-            if alias_choice.is_none() {
+    if !locked_model {
+        let aliases = snap.alias_targets(&model);
+        let mut alias_choice: Option<String> = None;
+        if !aliases.is_empty() && !aliases.iter().any(|a| a == &model) {
+            if !snap.primary_has_live(&ctx.state, &model) {
                 for a in &aliases {
-                    if snap.any_claims(a) {
+                    if has_live(&snap, &ctx.state, a, ctx.caps.for_model(a).as_deref()) {
                         alias_choice = Some(a.clone());
                         break;
                     }
                 }
+                if alias_choice.is_none() {
+                    for a in &aliases {
+                        if snap.any_claims(a) {
+                            alias_choice = Some(a.clone());
+                            break;
+                        }
+                    }
+                }
+                if alias_choice.is_none() {
+                    alias_choice = aliases.first().cloned();
+                }
             }
-            if alias_choice.is_none() {
-                alias_choice = aliases.first().cloned();
+            for a in aliases {
+                if !candidates.contains(&a) {
+                    candidates.push(a);
+                }
             }
-        }
-        for a in aliases {
-            if !candidates.contains(&a) {
-                candidates.push(a);
-            }
-        }
-        if let Some(chosen) = alias_choice {
-            if chosen != model {
-                tracing::info!(from = %model, to = %chosen, "模型别名改写");
-                candidates.retain(|c| c == &chosen || c == &model);
-                candidates.insert(0, chosen);
-                candidates.dedup();
+            if let Some(chosen) = alias_choice {
+                if chosen != model {
+                    tracing::info!(from = %model, to = %chosen, wire = wire_for_group_hint(wire), "模型别名改写");
+                    candidates.retain(|c| c == &chosen || c == &model);
+                    candidates.insert(0, chosen);
+                    candidates.dedup();
+                }
             }
         }
     }
 
-    // 有货判断：这个模型名到底有没有站真的认。
-    //
-    // 组内请求看本组是否认它；全局请求看全池"真实出现过"的模型集合
-    // （`known_models` = 配置声明 ∪ 各站 /models 清单 ∪ 具体通配规则）。
-    // 千万不能拿"存在无清单的组"当依据——一万四千多个组都无清单，
-    // 等于任何错名字都算"有货"，请求会逐个撞遍上游直到超时。
     let any_available = if let Some(g) = group {
         g.match_model(&model, usize::MAX, true).is_some()
             || g.models.known_keys.is_empty()
@@ -213,36 +475,24 @@ pub async fn chat_completions(
     };
     if !any_available {
         let suggestions = snap.suggest(&model, 6);
-        let mut body = json!({
-            "error": {
-                "message": format!(
-                    "模型 {model} 在全池没有任何可用账号（未部署 / 全部冷却 / 全部被摘除）"
-                ),
-                "type": "model_not_found",
-                "code": "model_not_found",
-                "model": model,
-            }
-        });
-        if !suggestions.is_empty() {
+        let mut body = wire.error_body(
+            &format!("模型 {model} 在全池没有任何可用账号（未部署 / 全部冷却 / 全部被摘除）"),
+            "model_not_found",
+        );
+        if !suggestions.is_empty() && wire == Wire::Chat {
             body["error"]["suggestions"] = json!(suggestions);
         }
-        ctx.state.req_fail.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ctx.state.req_fail.fetch_add(1, Ordering::Relaxed);
         ctx.state.bump_series(false);
         return (StatusCode::NOT_FOUND, axum::Json(body)).into_response();
     }
 
-    // 实测快照：这个模型是不是"全池没有一个站能真出字"。
-    //
-    // 为什么要在选号前判：快照里 0 个可用时如果退回全池加权，就会一家家撞
-    // model_not_found/503，单请求烧满墙钟才超时，客户端只看到 502，拿不到
-    // "这个模型全池没有"这个关键信息。这里直接 503 带样本数。
     let caps = ctx.caps.for_model(&model);
     if let Some(c) = caps.as_ref() {
         if c.all_down() {
-            ctx.state
-                .req_fail
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return api_error(
+            ctx.state.req_fail.fetch_add(1, Ordering::Relaxed);
+            return wire_error(
+                wire,
                 StatusCode::SERVICE_UNAVAILABLE,
                 "model_unavailable",
                 format!(
@@ -256,11 +506,10 @@ pub async fn chat_completions(
 
     ctx.state.note_hot_model(&model);
 
-    // 逐账号尝试
     let model_for_try = candidates.first().cloned().unwrap_or_else(|| model.clone());
     let mut ctxp = PickCtx::new(model_for_try, sticky_key);
     ctxp.caps = caps.clone();
-    ctxp.restrict_gid = gid.map(str::to_string);
+    ctxp.restrict_gid = effective_gid.map(str::to_string);
     if let Some(pool) = snap.cfg.balance_pool.as_deref() {
         if matches!(pool, "fast" | "slow") {
             ctxp.pool = Some(pool.to_string());
@@ -276,8 +525,6 @@ pub async fn chat_completions(
     let mut last_kind = ErrKind::Upstream;
     let mut tried_alias = 0usize;
 
-    // 墙钟止损：客户端（尤其 IDE 插件）早就断开了，再逐个撞下去只是在白烧上游额度。
-    // 生产网关口径：Trae（UA 含 hertz）给 135s，其余 90s。
     let is_trae = headers
         .get(axum::http::header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
@@ -290,7 +537,6 @@ pub async fn chat_completions(
             attempts.push(format!("墙钟 {}s 到期，停止重试", wall.as_secs()));
             break;
         }
-        // 候选模型在多别名场景下轮换：同一个号换别名也算新尝试
         if attempt > 0 && attempt % 2 == 0 && candidates.len() > 1 {
             tried_alias = (tried_alias + 1) % candidates.len();
             ctxp.model = candidates[tried_alias].clone();
@@ -311,10 +557,64 @@ pub async fn chat_completions(
             }
         };
 
+        if !scoped_groups.is_empty() && !scoped_groups.iter().any(|g| g == &picked.gid) {
+            picker::release(&ctx.state, &picked.gid, &picked.acct_name);
+            continue;
+        }
+
         let Some(g) = snap.group(&picked.gid) else {
             picker::release(&ctx.state, &picked.gid, &picked.acct_name);
             break;
         };
+
+        // 华为云 CodeArts CLI 原生按需桥接（零常驻 Node 进程）
+        let is_codearts_cli = g
+            .cfg
+            .extra
+            .get("driver")
+            .and_then(Value::as_str)
+            .is_some_and(|d| d == "codearts-cli")
+            || g.id == "codearts_cli";
+        if is_codearts_cli {
+            let msgs = obj
+                .get("messages")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let prompt = bridge::messages_to_prompt(&msgs);
+            let target_m = picked.real_model.clone();
+            let cli_res = tokio::task::spawn_blocking(move || bridge::call_codearts_sync(&target_m, &prompt, 90))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r);
+            match cli_res {
+                Ok(txt) => {
+                    let mut chat_json = bridge::chat_response_json(&model, &txt);
+                    if let Some(m) = mask_map.as_ref() {
+                        m.unmask_value(&mut chat_json);
+                    }
+                    picker::report_ok(&ctx.state, &ctxp, &picked, t_req.elapsed().as_millis() as u64);
+                    picker::release(&ctx.state, &picked.gid, &picked.acct_name);
+                    ctx.state.req_ok.fetch_add(1, Ordering::Relaxed);
+                    ctx.state.bump_series(true);
+                    let encoded = encode_nonstream_response(wire, &chat_json, &model);
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .header("x-gateway-group", &picked.gid)
+                        .header("x-gateway-account", &picked.acct_name)
+                        .body(Body::from(encoded.to_string()))
+                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                }
+                Err(err) => {
+                    picker::report_fail(&ctx.state, &mut ctxp, &picked, ErrKind::Upstream);
+                    picker::release(&ctx.state, &picked.gid, &picked.acct_name);
+                    attempts.push(format!("codearts-cli: {err}"));
+                    continue;
+                }
+            }
+        }
+
         let acct = match g.cfg.accounts.get(picked.acct_idx) {
             Some(a) => a.clone(),
             None => {
@@ -323,7 +623,6 @@ pub async fn chat_completions(
             }
         };
 
-        // 请求体改写
         let mut body_obj: Map<String, Value> = obj.clone();
         body_obj.insert("model".into(), Value::String(picked.real_model.clone()));
         for (k, v) in g.cfg.extra_body_for(&picked.real_model) {
@@ -333,7 +632,8 @@ pub async fn chat_completions(
             Ok(b) => Bytes::from(b),
             Err(e) => {
                 picker::release(&ctx.state, &picked.gid, &picked.acct_name);
-                return api_error(
+                return wire_error(
+                    wire,
                     StatusCode::BAD_REQUEST,
                     "invalid_request_error",
                     format!("请求体无法重新序列化：{e}"),
@@ -341,7 +641,6 @@ pub async fn chat_completions(
             }
         };
 
-        // 代理：账号强制直连则不走
         let proxy = if acct.direct.unwrap_or(false) || g.cfg.use_proxy == Some(false) {
             None
         } else if g.cfg.use_proxy.unwrap_or(true) {
@@ -368,15 +667,12 @@ pub async fn chat_completions(
         ureq.first_byte_timeout = Duration::from_secs(if stream { 20 } else { timeout });
         ureq.total_timeout = Duration::from_secs(timeout);
 
-        if std::env::var("GW_DEBUG_BODY").is_ok() {
-            tracing::info!(url = %ureq.url, body = %String::from_utf8_lossy(&ureq.body), "DEBUG 发往上游");
-        }
         let out = gw_runtime::upstream::call(&ctx.http, &ureq).await;
-
         let is_primary = snap
             .group(&picked.gid)
             .and_then(|g| g.cfg.tier.as_deref())
             == Some("fast");
+
         match out {
             gw_runtime::upstream::UpstreamOutcome::Fail {
                 kind,
@@ -388,15 +684,12 @@ pub async fn chat_completions(
                 let note = format!("{}#{}: {detail}", picked.gid, picked.acct_name);
                 tracing::warn!(
                     gid = %picked.gid, acct = %picked.acct_name, status, kind = kind.as_str(),
-                    model = %picked.real_model, "上游尝试失败"
+                    model = %picked.real_model, wire = wire.as_str(), "上游尝试失败"
                 );
                 picker::report_fail(&ctx.state, &mut ctxp, &picked, kind);
                 ctx.hist.record(&picked.gid, &ctxp.model, false);
                 ctx.hist.record_route(&ctxp.model, is_primary, false, ms);
                 picker::release(&ctx.state, &picked.gid, &picked.acct_name);
-                // 网络类失败高度可疑是代理本身死了（免费代理十几分钟就废），
-                // 立刻拉黑这条出口，否则同一个账号会抱着死代理反复超时。
-                // 上游明确的 4xx 不动代理：那是站方的问题，换 IP 也解决不了。
                 if kind == ErrKind::Net {
                     if let Some(p) = proxy.as_deref() {
                         ctx.pool.mark_bad(p);
@@ -414,16 +707,12 @@ pub async fn chat_completions(
                 });
                 attempts.push(note);
             }
-            gw_runtime::upstream::UpstreamOutcome::Json {
-                body,
-                status,
-                ms,
-                ..
-            } => {
+            gw_runtime::upstream::UpstreamOutcome::Json { body, status, ms, .. } => {
                 picker::report_ok(&ctx.state, &ctxp, &picked, ms);
                 ctx.hist.record(&picked.gid, &ctxp.model, true);
                 ctx.hist.record_route(&ctxp.model, is_primary, true, ms);
-                if let Ok(parsed) = serde_json::from_slice::<Value>(&body) {
+                let parsed_opt = serde_json::from_slice::<Value>(&body).ok();
+                if let Some(parsed) = parsed_opt.as_ref() {
                     let tk = parsed
                         .pointer("/usage/total_tokens")
                         .and_then(Value::as_u64)
@@ -431,7 +720,7 @@ pub async fn chat_completions(
                     ctx.hist.record_tokens(&picked.gid, &ctxp.model, tk);
                 }
                 picker::release(&ctx.state, &picked.gid, &picked.acct_name);
-                ctx.state.req_ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ctx.state.req_ok.fetch_add(1, Ordering::Relaxed);
                 ctx.state.bump_series(true);
                 ctx.state.push_call(gw_runtime::state::CallRecord {
                     ts: gw_runtime::state::now_millis(),
@@ -443,34 +732,33 @@ pub async fn chat_completions(
                     ok: true,
                     note: String::new(),
                 });
-                tracing::info!(
-                    gid = %picked.gid, acct = %picked.acct_name, model = %picked.real_model,
-                    ms, total_ms = t_req.elapsed().as_millis() as u64, "转发成功"
-                );
-                let ct = if body.is_empty() {
-                    "application/json"
+
+                let final_bytes = if wire == Wire::Chat && mask_map.is_none() {
+                    body
+                } else if let Some(mut chat_val) = parsed_opt {
+                    if let Some(m) = mask_map.as_ref() {
+                        m.unmask_value(&mut chat_val);
+                    }
+                    let encoded = encode_nonstream_response(wire, &chat_val, &model);
+                    Bytes::from(encoded.to_string())
                 } else {
-                    "application/json"
+                    body
                 };
+
                 return Response::builder()
                     .status(status)
-                    .header("content-type", ct)
+                    .header("content-type", "application/json")
                     .header("x-gateway-group", &picked.gid)
                     .header("x-gateway-account", &picked.acct_name)
-                    .body(Body::from(body))
+                    .body(Body::from(final_bytes))
                     .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
             }
-            gw_runtime::upstream::UpstreamOutcome::Stream {
-                head,
-                rest,
-                content_type,
-                ms,
-            } => {
+            gw_runtime::upstream::UpstreamOutcome::Stream { head, rest, ms, .. } => {
                 picker::report_ok(&ctx.state, &ctxp, &picked, ms);
                 ctx.hist.record(&picked.gid, &ctxp.model, true);
                 ctx.hist.record_route(&ctxp.model, is_primary, true, ms);
                 ctx.hist.record_tokens(&picked.gid, &ctxp.model, 0);
-                ctx.state.req_ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ctx.state.req_ok.fetch_add(1, Ordering::Relaxed);
                 ctx.state.bump_series(true);
                 ctx.state.push_call(gw_runtime::state::CallRecord {
                     ts: gw_runtime::state::now_millis(),
@@ -482,64 +770,56 @@ pub async fn chat_completions(
                     ok: true,
                     note: String::new(),
                 });
-                tracing::info!(
-                    gid = %picked.gid, acct = %picked.acct_name, model = %picked.real_model,
-                    first_byte_ms = ms, "流式转发已确认首字节"
-                );
-                // 释放占用要在流结束后做，否则 inflight 会一直占着导致调度失真
-                let state = ctx.state.clone();
-                let gid2 = picked.gid.clone();
-                let name2 = picked.acct_name.clone();
-                let stream_body = futures_util::stream::once(async move {
-                    Ok::<Bytes, std::io::Error>(head)
-                })
-                .chain(rest.map(|r| r.map_err(std::io::Error::other)))
-                .chain(futures_util::stream::once(async move {
-                    picker::release(&state, &gid2, &name2);
-                    Ok(Bytes::new())
-                }));
-                let ct = if content_type.contains("event-stream") {
-                    "text/event-stream"
-                } else if content_type.is_empty() {
-                    "text/event-stream"
-                } else {
-                    "text/event-stream"
+
+                let guard = InflightDropGuard {
+                    state: ctx.state.clone(),
+                    gid: picked.gid.clone(),
+                    acct: picked.acct_name.clone(),
                 };
+                let body_stream: Body = if let Some((enc, rem_mask)) =
+                    make_encoder(wire, &model, mask_map.take())
+                {
+                    Body::from_stream(wrap_encoded_stream(head, rest, enc, rem_mask, guard))
+                } else {
+                    // Wire::Chat + 无脱敏：保持原始零拷贝透传 + Drop 守卫
+                    let wrapped = futures_util::stream::once(async move {
+                        Ok::<Bytes, std::io::Error>(head)
+                    })
+                    .chain(rest.map(|r| r.map_err(std::io::Error::other)))
+                    .inspect(move |_| {
+                        let _keep = &guard;
+                    });
+                    Body::from_stream(wrapped)
+                };
+
                 return Response::builder()
                     .status(StatusCode::OK)
-                    .header("content-type", ct)
+                    .header("content-type", "text/event-stream")
                     .header("cache-control", "no-cache")
                     .header("x-accel-buffering", "no")
                     .header("x-gateway-group", &picked.gid)
                     .header("x-gateway-account", &picked.acct_name)
-                    .body(Body::from_stream(stream_body))
+                    .body(body_stream)
                     .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
             }
         }
 
-        // 非重试类错误（客户端问题）直接回，别浪费尝试次数
         if !last_kind.retryable() {
             break;
         }
     }
 
-    // 全部失败
     let status = match last_kind {
         ErrKind::Rate => StatusCode::TOO_MANY_REQUESTS,
         ErrKind::Auth => StatusCode::UNAUTHORIZED,
         ErrKind::NoBalance => StatusCode::PAYMENT_REQUIRED,
-        ErrKind::Net => StatusCode::BAD_GATEWAY,
         _ => StatusCode::BAD_GATEWAY,
     };
-    ctx.state.req_fail.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ctx.state.req_fail.fetch_add(1, Ordering::Relaxed);
     ctx.state.bump_series(false);
-    let detail = attempts
-        .iter()
-        .take(6)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(" | ");
-    api_error(
+    let detail = attempts.iter().take(6).cloned().collect::<Vec<_>>().join(" | ");
+    wire_error(
+        wire,
         status,
         last_kind.as_str(),
         format!(
@@ -550,246 +830,21 @@ pub async fn chat_completions(
     )
 }
 
-/// `POST /v1/chat/completions`（全局，按模型搜全池）。
+pub async fn chat_completions(
+    ctx: &Ctx,
+    gid: Option<&str>,
+    headers: &HeaderMap,
+    raw: Bytes,
+) -> Response {
+    relay_any(ctx, gid, headers, raw, Wire::Chat, None, None).await
+}
+
 pub async fn global_chat(State(ctx): State<Ctx>, headers: HeaderMap, body: Bytes) -> Response {
-    chat_completions(&ctx, None, &headers, body).await
+    relay_any(&ctx, None, &headers, body, Wire::Chat, None, None).await
 }
 
-fn content_parts_to_chat(c: &Value) -> Value {
-    match c {
-        Value::Null => Value::String(String::new()),
-        Value::String(s) => Value::String(s.clone()),
-        Value::Array(arr) => {
-            let mut has_image = false;
-            let mut chat_parts = Vec::new();
-            let mut text_buf = String::new();
-            for p in arr {
-                let Some(obj) = p.as_object() else { continue };
-                let pt = obj.get("type").and_then(Value::as_str).unwrap_or("");
-                if pt == "input_image" || pt == "image_url" {
-                    has_image = true;
-                    let url_val = obj
-                        .get("image_url")
-                        .cloned()
-                        .or_else(|| obj.get("url").cloned())
-                        .unwrap_or(Value::Null);
-                    let img_obj = if url_val.is_string() {
-                        json!({"url": url_val})
-                    } else {
-                        url_val
-                    };
-                    chat_parts.push(json!({"type": "image_url", "image_url": img_obj}));
-                } else if let Some(txt) = obj.get("text").and_then(Value::as_str) {
-                    text_buf.push_str(txt);
-                    chat_parts.push(json!({"type": "text", "text": txt}));
-                }
-            }
-            if has_image {
-                Value::Array(chat_parts)
-            } else if !text_buf.is_empty() {
-                Value::String(text_buf)
-            } else if !arr.is_empty() {
-                Value::String("[non-text content]".into())
-            } else {
-                Value::String(String::new())
-            }
-        }
-        other => Value::String(other.to_string()),
-    }
-}
-
-/// 把 OpenAI Responses API 请求体转换为 Chat Completions 请求体（对齐 Python `responses_compat.py`）。
-pub fn responses_to_chat(v: &Value) -> Result<(Value, bool), String> {
-    let Some(src) = v.as_object() else {
-        return Err("请求体必须是 JSON 对象".into());
-    };
-    let mut out = Map::new();
-    if let Some(m) = src.get("model") {
-        out.insert("model".into(), m.clone());
-    }
-
-    let mut messages: Vec<Value> = Vec::new();
-    if let Some(instr) = src.get("instructions") {
-        if let Some(s) = instr.as_str() {
-            if !s.trim().is_empty() {
-                messages.push(json!({"role": "system", "content": s}));
-            }
-        } else if !instr.is_null() {
-            messages.push(json!({"role": "system", "content": instr.to_string()}));
-        }
-    }
-
-    match src.get("input") {
-        Some(Value::String(s)) => messages.push(json!({"role": "user", "content": s})),
-        Some(Value::Array(items)) => {
-            for it in items {
-                if let Some(s) = it.as_str() {
-                    messages.push(json!({"role": "user", "content": s}));
-                    continue;
-                }
-                let Some(obj) = it.as_object() else { continue };
-                let kind = obj.get("type").and_then(Value::as_str);
-                match kind {
-                    Some("function_call") => {
-                        let name = obj.get("name").and_then(Value::as_str).unwrap_or("");
-                        let cid = obj
-                            .get("call_id")
-                            .or_else(|| obj.get("id"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("call_1");
-                        let args = match obj.get("arguments") {
-                            Some(Value::String(s)) => s.clone(),
-                            Some(other) => other.to_string(),
-                            None => "{}".into(),
-                        };
-                        messages.push(json!({
-                            "role": "assistant",
-                            "content": "",
-                            "tool_calls": [{
-                                "id": cid,
-                                "type": "function",
-                                "function": { "name": name, "arguments": args }
-                            }]
-                        }));
-                    }
-                    Some("function_call_output") => {
-                        let cid = obj.get("call_id").and_then(Value::as_str).unwrap_or("");
-                        let content = match obj.get("output") {
-                            Some(Value::String(s)) => s.clone(),
-                            Some(other) => other.to_string(),
-                            None => String::new(),
-                        };
-                        messages.push(json!({
-                            "role": "tool",
-                            "tool_call_id": cid,
-                            "content": content,
-                        }));
-                    }
-                    _ => {
-                        if kind == Some("message")
-                            || (kind.is_none()
-                                && (obj.contains_key("role") || obj.contains_key("content")))
-                        {
-                            let mut role = obj.get("role").and_then(Value::as_str).unwrap_or("user");
-                            if role == "developer" {
-                                role = "system";
-                            }
-                            let content = obj
-                                .get("content")
-                                .map(content_parts_to_chat)
-                                .unwrap_or_else(|| Value::String(String::new()));
-                            if role == "assistant" && content == json!("") {
-                                continue;
-                            }
-                            messages.push(json!({"role": role, "content": content}));
-                        }
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-
-    out.insert("messages".into(), Value::Array(messages));
-    if let Some(Value::Array(tools)) = src.get("tools") {
-        let mut ct = Vec::new();
-        for tl in tools {
-            if tl.get("type").and_then(Value::as_str) == Some("function") {
-                let mut fn_obj = Map::new();
-                if let Some(n) = tl.get("name") {
-                    fn_obj.insert("name".into(), n.clone());
-                }
-                fn_obj.insert(
-                    "parameters".into(),
-                    tl.get("parameters")
-                        .cloned()
-                        .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
-                );
-                if let Some(d) = tl.get("description") {
-                    fn_obj.insert("description".into(), d.clone());
-                }
-                if let Some(s) = tl.get("strict") {
-                    fn_obj.insert("strict".into(), s.clone());
-                }
-                ct.push(json!({"type": "function", "function": Value::Object(fn_obj)}));
-            }
-        }
-        if !ct.is_empty() {
-            out.insert("tools".into(), Value::Array(ct));
-        }
-    }
-    for k in [
-        "tool_choice",
-        "prompt_cache_key",
-        "temperature",
-        "top_p",
-        "presence_penalty",
-        "frequency_penalty",
-        "seed",
-        "user",
-        "stop",
-    ] {
-        if let Some(val) = src.get(k) {
-            out.insert(k.into(), val.clone());
-        }
-    }
-    if let Some(mot) = src.get("max_output_tokens").or_else(|| src.get("max_tokens")) {
-        out.insert("max_tokens".into(), mot.clone());
-    }
-    let is_stream = src.get("stream").and_then(Value::as_bool).unwrap_or(false);
-    out.insert("stream".into(), Value::Bool(is_stream));
-    Ok((Value::Object(out), is_stream))
-}
-
-/// 把 Chat Completions JSON 响应转换为 Responses API 结构（含文本与 `tool_calls`）。
-pub fn chat_to_responses_json(val: &Value) -> Option<Value> {
-    let choice = val
-        .get("choices")
-        .and_then(|c| c.as_array())
-        .and_then(|c| c.first())?;
-    let msg = choice.get("message")?;
-    let mut output: Vec<Value> = Vec::new();
-    let text = msg.get("content").and_then(Value::as_str).unwrap_or("");
-    if !text.is_empty() || msg.get("tool_calls").is_none() {
-        output.push(json!({
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "output_text", "text": text}]
-        }));
-    }
-    if let Some(Value::Array(tcs)) = msg.get("tool_calls") {
-        for tc in tcs {
-            let cid = tc.get("id").and_then(Value::as_str).unwrap_or("call_1");
-            let fn_obj = tc.get("function");
-            let name = fn_obj.and_then(|f| f.get("name")).and_then(Value::as_str).unwrap_or("");
-            let args = fn_obj
-                .and_then(|f| f.get("arguments"))
-                .and_then(Value::as_str)
-                .unwrap_or("{}");
-            output.push(json!({
-                "type": "function_call",
-                "id": cid,
-                "call_id": cid,
-                "name": name,
-                "arguments": args,
-                "status": "completed",
-            }));
-        }
-    }
-    Some(json!({
-        "id": val.get("id").cloned().unwrap_or(json!("resp")),
-        "object": "response",
-        "created_at": val.get("created").cloned().unwrap_or(json!(0)),
-        "model": val.get("model").cloned().unwrap_or(json!("")),
-        "status": "completed",
-        "output": output,
-        "usage": val.get("usage").cloned().unwrap_or(json!({})),
-    }))
-}
-
-/// `POST /v1/responses` 与 `/<gid>/v1/responses`：把 Responses API 请求改写成 chat/completions。
 pub async fn responses(State(ctx): State<Ctx>, headers: HeaderMap, body: Bytes) -> Response {
-    responses_for_group(&ctx, None, &headers, body).await
+    relay_any(&ctx, None, &headers, body, Wire::Responses, None, None).await
 }
 
 pub async fn responses_for_group(
@@ -798,47 +853,168 @@ pub async fn responses_for_group(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Response {
-    let v: Value = match serde_json::from_slice(&body) {
+    relay_any(ctx, gid, headers, body, Wire::Responses, None, None).await
+}
+
+pub async fn messages(State(ctx): State<Ctx>, headers: HeaderMap, body: Bytes) -> Response {
+    relay_any(&ctx, None, &headers, body, Wire::Anthropic, None, None).await
+}
+
+pub async fn count_tokens(State(ctx): State<Ctx>, headers: HeaderMap, body: Bytes) -> Response {
+    if !ctx.authorize(&bearer(&headers)) {
+        return wire_error(Wire::Anthropic, StatusCode::UNAUTHORIZED, "auth", "invalid api key");
+    }
+    let val: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
-            return api_error(
+            return wire_error(
+                Wire::Anthropic,
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
-                format!("请求体不是合法 JSON：{e}"),
+                format!("JSON 解析失败：{e}"),
             )
         }
     };
-    let (chat_val, is_stream) = match responses_to_chat(&v) {
-        Ok(x) => x,
-        Err(msg) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
-    };
-    let body = match serde_json::to_vec(&chat_val) {
-        Ok(b) => Bytes::from(b),
-        Err(e) => {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                e.to_string(),
-            )
-        }
-    };
-    let resp = chat_completions(ctx, gid, headers, body).await;
-    if is_stream {
-        return resp;
-    }
-    let (parts, body) = resp.into_parts();
-    let bytes = match axum::body::to_bytes(body, 64 * 1024 * 1024).await {
-        Ok(b) => b,
-        Err(_) => Bytes::new(),
-    };
-    let val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    if parts.status.is_success() {
-        if let Some(out) = chat_to_responses_json(&val) {
-            return (parts.status, axum::Json(out)).into_response();
-        }
-    }
-    (parts.status, axum::Json(val)).into_response()
+    let n = anthropic::count_tokens_estimate(&val);
+    axum::Json(json!({"input_tokens": n})).into_response()
 }
+
+pub async fn legacy_completions(State(ctx): State<Ctx>, headers: HeaderMap, body: Bytes) -> Response {
+    relay_any(&ctx, None, &headers, body, Wire::Completions, None, None).await
+}
+
+pub async fn gemini(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Path(model_action): Path<String>,
+    body: Bytes,
+) -> Response {
+    gemini_for_group(&ctx, None, &headers, &model_action, body).await
+}
+
+pub async fn gemini_for_group(
+    ctx: &Ctx,
+    gid: Option<&str>,
+    headers: &HeaderMap,
+    model_action: &str,
+    body: Bytes,
+) -> Response {
+    let cleaned = model_action.trim_start_matches("models/");
+    let (model, action) = match cleaned.rsplit_once(':') {
+        Some((m, a)) => (m.trim(), a.trim()),
+        None => (cleaned.trim(), "generateContent"),
+    };
+    if action == "countTokens" {
+        if !ctx.authorize(&bearer(headers)) {
+            return wire_error(Wire::Gemini, StatusCode::UNAUTHORIZED, "auth", "invalid api key");
+        }
+        let val: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let n = gemini_count_tokens(&val);
+        return axum::Json(json!({"totalTokens": n})).into_response();
+    }
+    let is_stream = action.eq_ignore_ascii_case("streamGenerateContent");
+    relay_any(ctx, gid, headers, body, Wire::Gemini, Some(model), Some(is_stream)).await
+}
+
+fn gemini_count_tokens(val: &Value) -> u64 {
+    let chars = val.to_string().chars().count();
+    ((chars / 4).max(1)) as u64
+}
+
+/// 透传型端点共用转发：`/v1/embeddings` 与 `/v1/rerank`。
+/// 上游明确返回 404/405/501 时严格回 `501 Not Implemented`（绝不返回假向量）。
+async fn relay_passthrough(ctx: &Ctx, headers: &HeaderMap, raw: Bytes, suffix: &str) -> Response {
+    if !ctx.authorize(&bearer(headers)) {
+        return api_error(StatusCode::UNAUTHORIZED, "auth", "invalid api key");
+    }
+    let val: Value = match serde_json::from_slice(&raw) {
+        Ok(v) => v,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("JSON 解析失败：{e}")),
+    };
+    let model = val
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if model.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", "缺少 model 字段");
+    }
+
+    let snap = ctx.registry.snapshot();
+    let mut ctxp = PickCtx::new(model.clone(), String::new());
+    let mut unsupported_hits = 0usize;
+    for _ in 0..8 {
+        let Ok(Some(picked)) = picker::pick(&snap, &ctx.state, &mut ctxp) else {
+            break;
+        };
+        let Some(g) = snap.group(&picked.gid) else {
+            picker::release(&ctx.state, &picked.gid, &picked.acct_name);
+            break;
+        };
+        let Some(acct) = g.cfg.accounts.get(picked.acct_idx) else {
+            picker::release(&ctx.state, &picked.gid, &picked.acct_name);
+            continue;
+        };
+        let target_url = if let Some(base) = g.chat_url.strip_suffix("/chat/completions") {
+            format!("{base}/{suffix}")
+        } else {
+            format!("{}/{suffix}", g.chat_url.trim_end_matches('/'))
+        };
+        let proxy = if acct.direct.unwrap_or(false) || g.cfg.use_proxy == Some(false) {
+            None
+        } else {
+            ctx.pool.bind_for(&format!("{}:{}", picked.gid, picked.acct_name), None)
+        };
+        let client = ctx.http.client(proxy.as_deref());
+        let resp = client
+            .post(&target_url)
+            .bearer_auth(&acct.key)
+            .header("content-type", "application/json")
+            .body(raw.clone())
+            .timeout(Duration::from_secs(60))
+            .send()
+            .await;
+        picker::release(&ctx.state, &picked.gid, &picked.acct_name);
+        match resp {
+            Ok(r) => {
+                let st = r.status();
+                if st.is_success() {
+                    let body = r.bytes().await.unwrap_or_default();
+                    return Response::builder()
+                        .status(st)
+                        .header("content-type", "application/json")
+                        .header("x-gateway-group", &picked.gid)
+                        .body(Body::from(body))
+                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                }
+                if matches!(st.as_u16(), 404 | 405 | 501) {
+                    unsupported_hits += 1;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    if unsupported_hits > 0 {
+        return api_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "not_supported",
+            format!("所选上游不支持 /{suffix} 端点"),
+        );
+    }
+    api_error(StatusCode::BAD_GATEWAY, "upstream", format!("转发 /{suffix} 失败"))
+}
+
+pub async fn embeddings(State(ctx): State<Ctx>, headers: HeaderMap, body: Bytes) -> Response {
+    relay_passthrough(&ctx, &headers, body, "embeddings").await
+}
+
+pub async fn rerank(State(ctx): State<Ctx>, headers: HeaderMap, body: Bytes) -> Response {
+    relay_passthrough(&ctx, &headers, body, "rerank").await
+}
+
+/// 保持兼容的重导出（供旧调用点/测试引用）。
+pub use gw_protocol::responses::{request_to_chat as responses_to_chat, response_from_chat as chat_to_responses_json};
 
 /// `POST /v1/models` 之外还兼容 GET；这里给面板用。
 pub async fn models(State(ctx): State<Ctx>) -> Response {
@@ -875,7 +1051,6 @@ pub async fn models(State(ctx): State<Ctx>) -> Response {
     let data = if exposed.is_empty() {
         data
     } else {
-        // 有精选清单时只暴露清单里的（并保留顺序）
         let mut out = Vec::new();
         for want in &exposed {
             if let Some(hit) = data.iter().find(|d| d["id"] == json!(want)) {
@@ -889,7 +1064,7 @@ pub async fn models(State(ctx): State<Ctx>) -> Response {
     axum::Json(json!({"object": "list", "data": data})).into_response()
 }
 
-/// 把 `Arc<App>` 转成 axum 需要的 State 类型别名（避免每处都写 Arc<App>）。
+/// 把 `Arc<App>` 转成 axum 需要的 State 类型别名。
 pub type SharedApp = Arc<App>;
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Check, Copy, FolderOpen, Palette } from 'lucide-react';
-import { api, getEntryKey, isTauri, openConfigDir, post, setEntryKey } from '../lib/api';
+import { Check, Copy, FolderOpen, KeyRound, Palette, ShieldAlert, Trash2 } from 'lucide-react';
+import { api, del, getEntryKey, isTauri, openConfigDir, post, setEntryKey } from '../lib/api';
 import { fmtDur, fmtInt, fmtMs } from '../lib/format';
 import { THEMES, type ThemeId } from '../lib/themes';
 import type { CapsStateResponse, StatsResponse } from '../types';
@@ -49,6 +49,39 @@ export function SettingsPage({
   const [kModel, setKModel] = useState('');
   const [kHint, setKHint] = useState('—');
   const [probing, setProbing] = useState(false);
+
+  const [subKeys, setSubKeys] = useState<
+    Array<{
+      id: string;
+      name: string;
+      masked: string;
+      enabled: boolean;
+      allowed_groups: string[];
+      allowed_models: string[];
+      daily_limit: number;
+      used_today: number;
+      expired: boolean;
+    }>
+  >([]);
+  const [skName, setSkName] = useState('');
+  const [skLimit, setSkLimit] = useState('500');
+  const [skGroups, setSkGroups] = useState('');
+  const [skModels, setSkModels] = useState('');
+  const [skTtl, setSkTtl] = useState('0');
+  const [newToken, setNewToken] = useState('');
+
+  const loadKeys = useCallback(async () => {
+    try {
+      const r = await api<{ data?: typeof subKeys }>('/api/keys');
+      setSubKeys(r.data || []);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadKeys();
+  }, [loadKeys]);
 
   const loadCaps = useCallback(async () => {
     try {
@@ -117,6 +150,64 @@ export function SettingsPage({
       onReloadStats();
     } catch (e: any) {
       onToast(e?.message || '切换失败', 'bad');
+    }
+  };
+
+  const toggleMasking = async (on: boolean) => {
+    if (stats?.settings?.entry_key_set && !requireKey()) return;
+    try {
+      await post('/api/settings/masking', { on });
+      onToast(on ? '已开启内存态隐私脱敏（规则层）' : '已关闭内存态隐私脱敏');
+      onReloadStats();
+    } catch (e: any) {
+      onToast(e?.message || '切换失败', 'bad');
+    }
+  };
+
+  const createSubKey = async () => {
+    const name = skName.trim();
+    if (!name) return onToast('请填写子 Key 名称', 'warn');
+    if (stats?.settings?.entry_key_set && !requireKey()) return;
+    try {
+      const splitList = (v: string) =>
+        v
+          .split(',')
+          .map((x) => x.trim())
+          .filter(Boolean);
+      const r = await post<{ token?: string }>('/api/keys/new', {
+        name,
+        daily_limit: Math.max(0, parseInt(skLimit, 10) || 0),
+        allowed_groups: splitList(skGroups),
+        allowed_models: splitList(skModels),
+        ttl_hours: Math.max(0, parseInt(skTtl, 10) || 0) || undefined,
+      });
+      if (r.token) setNewToken(r.token);
+      setSkName('');
+      onToast('分级子 Key 已生成（明文仅展示一次，请妥善保存）');
+      await loadKeys();
+    } catch (e: any) {
+      onToast(e?.message || '生成失败', 'bad');
+    }
+  };
+
+  const toggleSubKey = async (id: string, enabled: boolean) => {
+    if (stats?.settings?.entry_key_set && !requireKey()) return;
+    try {
+      await post(`/api/keys/${encodeURIComponent(id)}/toggle`, { enabled });
+      await loadKeys();
+    } catch (e: any) {
+      onToast(e?.message || '操作失败', 'bad');
+    }
+  };
+
+  const removeSubKey = async (id: string) => {
+    if (stats?.settings?.entry_key_set && !requireKey()) return;
+    try {
+      await del(`/api/keys/${encodeURIComponent(id)}`);
+      onToast('子 Key 已删除');
+      await loadKeys();
+    } catch (e: any) {
+      onToast(e?.message || '删除失败', 'bad');
     }
   };
 
@@ -202,11 +293,15 @@ export function SettingsPage({
 
   const s = stats?.settings;
   const endpoints = [
-    { m: 'POST', p: '/v1/chat/completions', h: '全局对话' },
-    { m: 'POST', p: '/v1/responses', h: 'Responses API' },
+    { m: 'POST', p: '/v1/chat/completions', h: 'OpenAI 对话（含 X-Aiwork-Model-Lock / codearts-cli）' },
+    { m: 'POST', p: '/v1/responses', h: 'OpenAI Responses 8-event SSE' },
+    { m: 'POST', p: '/v1/messages', h: 'Anthropic Claude SDK（同步兼容 /messages & count_tokens）' },
+    { m: 'POST', p: '/v1beta/models/:model:generateContent', h: 'Gemini SDK（含 streamGenerateContent）' },
+    { m: 'POST', p: '/v1/completions', h: 'Legacy Completions' },
+    { m: 'POST', p: '/v1/embeddings', h: 'Embeddings 向量透传' },
+    { m: 'POST', p: '/v1/rerank', h: 'Rerank 重排透传' },
     { m: 'GET', p: '/v1/models', h: '模型清单' },
     { m: 'POST', p: '/<站点路径>/v1/chat/completions', h: '定点站点' },
-    { m: 'GET', p: '/api/stats', h: '控制台数据' },
   ];
 
   return (
@@ -314,6 +409,22 @@ export function SettingsPage({
                 <AppleSwitch checked={!!s?.wildcard_fallback} onChange={(v) => void toggleWildcard(v)} />
               </div>
               <div className="flex items-center justify-between gap-3 py-3">
+                <div>
+                  <div className="flex items-center gap-1.5">
+                    <ShieldAlert size={13.5} className="text-amber-500" />
+                    <span className="text-[13px] font-medium text-ink">内存态隐私脱敏（零本地大模型）</span>
+                  </div>
+                  <div className="text-[11.5px] text-muted">
+                    请求外发前替身替换 API Key / Token / 私钥 / 邮箱，回传时还原；已脱敏{' '}
+                    {fmtInt(stats?.masking?.masked_requests || 0)} 次 / {fmtInt(stats?.masking?.masked_items || 0)} 项
+                  </div>
+                </div>
+                <AppleSwitch
+                  checked={!!(stats?.masking?.enabled ?? s?.privacy_masking)}
+                  onChange={(v) => void toggleMasking(v)}
+                />
+              </div>
+              <div className="flex items-center justify-between gap-3 py-3">
                 <div className="shrink-0">
                   <div className="text-[13px] font-medium text-ink">入口密钥</div>
                   <div className="text-[11.5px] text-muted">客户端需携带的 Bearer Token</div>
@@ -349,9 +460,125 @@ export function SettingsPage({
           </div>
 
           <div className="apple-card overflow-hidden">
+            <div className="flex items-center justify-between gap-2 border-b border-hairline/70 px-4 py-3">
+              <div className="flex items-center gap-2">
+                <KeyRound size={14.5} className="text-sky-500" />
+                <h3 className="text-[14px] font-semibold text-ink">分级子 Key (`ck_xxx`)</h3>
+              </div>
+              <span className="text-[11.5px] text-muted">按组 / 模型 / 日限额与有效期隔离分发</span>
+            </div>
+            <div className="space-y-2.5 p-4">
+              {newToken && (
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-[12px]">
+                  <span className="truncate font-mono text-emerald-700 dark:text-emerald-300">{newToken}</span>
+                  <button
+                    type="button"
+                    className="btn-apple-secondary shrink-0 px-2 py-0.5 text-[11px]"
+                    onClick={() => copyTxt(newToken, '新子 Key')}
+                  >
+                    复制明文（仅显示一次）
+                  </button>
+                </div>
+              )}
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                <input
+                  value={skName}
+                  onChange={(e) => setSkName(e.target.value)}
+                  placeholder="名称（如 cursor-work）"
+                  className="h-8 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 text-[12px] text-ink outline-none focus:border-sky-500"
+                />
+                <input
+                  type="number"
+                  min={0}
+                  value={skLimit}
+                  onChange={(e) => setSkLimit(e.target.value)}
+                  placeholder="日限额（0=不限）"
+                  className="h-8 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
+                />
+                <input
+                  type="number"
+                  min={0}
+                  value={skTtl}
+                  onChange={(e) => setSkTtl(e.target.value)}
+                  placeholder="有效小时（0=永久）"
+                  className="h-8 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
+                />
+                <input
+                  value={skGroups}
+                  onChange={(e) => setSkGroups(e.target.value)}
+                  placeholder="允许组（逗号分隔，空=全部）"
+                  className="col-span-2 h-8 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500 sm:col-span-1"
+                />
+                <input
+                  value={skModels}
+                  onChange={(e) => setSkModels(e.target.value)}
+                  placeholder="允许模型通配（如 gpt-*,claude-*）"
+                  className="col-span-2 h-8 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
+                />
+              </div>
+              <div className="flex justify-end">
+                <button type="button" className="btn-apple-primary" onClick={() => void createSubKey()}>
+                  签发子 Key
+                </button>
+              </div>
+              {subKeys.length > 0 && (
+                <div className="max-h-[200px] overflow-auto rounded-lg border border-hairline/70">
+                  <table className="w-full border-collapse text-[11.5px]">
+                    <thead>
+                      <tr className="border-b border-hairline/75 text-left text-[10.5px] text-muted">
+                        <th className="bg-surface px-2.5 py-1.5">名称 / 摘要</th>
+                        <th className="bg-surface px-2 py-1.5">今日/限额</th>
+                        <th className="bg-surface px-2 py-1.5">状态</th>
+                        <th className="bg-surface px-2 py-1.5 text-right">操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {subKeys.map((k) => (
+                        <tr key={k.id} className="border-b border-hairline/40 last:border-b-0">
+                          <td className="px-2.5 py-1.5">
+                            <div className="font-medium text-ink">{k.name}</div>
+                            <div className="font-mono text-[10.5px] text-muted">{k.masked}</div>
+                          </td>
+                          <td className="px-2 py-1.5 font-mono text-muted">
+                            {k.used_today} / {k.daily_limit || '∞'}
+                          </td>
+                          <td className="px-2 py-1.5">
+                            <Pill tone={k.expired ? 'bad' : k.enabled ? 'ok' : 'neutral'}>
+                              {k.expired ? '已过期' : k.enabled ? '启用' : '停用'}
+                            </Pill>
+                          </td>
+                          <td className="px-2 py-1.5 text-right">
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                className="btn-apple-ghost px-1.5 py-0.5 text-[11px]"
+                                onClick={() => void toggleSubKey(k.id, !k.enabled)}
+                              >
+                                {k.enabled ? '停用' : '启用'}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-apple-ghost px-1 py-0.5 text-rose-500"
+                                title="删除"
+                                onClick={() => void removeSubKey(k.id)}
+                              >
+                                <Trash2 size={12} />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="apple-card overflow-hidden">
             <div className="flex items-baseline gap-2 border-b border-hairline/70 px-4 py-3">
               <h3 className="text-[14px] font-semibold text-ink">接口清单</h3>
-              <span className="text-[11.5px] text-muted">OpenAI 协议兼容端点</span>
+              <span className="text-[11.5px] text-muted">五协议融合兼容端点</span>
             </div>
             <div className="divide-y divide-hairline/55 px-4">
               {endpoints.map((ep) => (

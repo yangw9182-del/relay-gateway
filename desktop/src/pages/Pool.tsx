@@ -22,6 +22,24 @@ export function PoolPage({
   const [busyFetch, setBusyFetch] = useState(false);
   const [busyVerify, setBusyVerify] = useState(false);
 
+  const [probeUrl, setProbeUrl] = useState('https://www.cloudflare.com/cdn-cgi/trace');
+  const [probeRegion, setProbeRegion] = useState('');
+  const [probeCount, setProbeCount] = useState(3);
+  const [probingEgress, setProbingEgress] = useState(false);
+  const [probeRows, setProbeRows] = useState<
+    Array<{
+      ok: boolean;
+      proxy: string;
+      status: number;
+      ms: number;
+      ip?: string;
+      country?: string;
+      colo?: string;
+      preview?: string;
+      error?: string;
+    }>
+  >([]);
+
   const load = useCallback(async () => {
     try {
       const [d, t] = await Promise.all([
@@ -136,6 +154,25 @@ export function PoolPage({
     }
     onToast(`已解除 ${ok} 个出口冷却`);
     await load();
+  };
+
+  const runEgressTest = async () => {
+    setProbingEgress(true);
+    try {
+      const r = await post<{ results?: typeof probeRows }>('/api/proxy/test', {
+        url: probeUrl.trim() || 'https://www.cloudflare.com/cdn-cgi/trace',
+        region: probeRegion || undefined,
+        count: probeCount,
+      });
+      const rows = r.results || [];
+      setProbeRows(rows);
+      const okN = rows.filter((x) => x.ok).length;
+      onToast(`出口实测完成：${okN}/${rows.length} 成功`, okN > 0 ? 'ok' : 'warn');
+    } catch (e: any) {
+      onToast(e?.message || '实测失败（请检查入口密钥）', 'bad');
+    } finally {
+      setProbingEgress(false);
+    }
   };
 
   const s = data?.stats;
@@ -329,6 +366,104 @@ export function PoolPage({
           </div>
         </div>
       )}
+
+      <div className="apple-card overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline/70 px-4 py-3">
+          <div>
+            <h3 className="text-[14px] font-semibold text-ink">出口穿透 / URL 实测</h3>
+            <p className="text-[11.5px] text-muted">
+              验证代理出口真实 IP、Cloudflare Trace、国家归属及任意目标站连通性
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {[
+              { label: 'CF Trace', url: 'https://www.cloudflare.com/cdn-cgi/trace' },
+              { label: 'IP-API', url: 'http://ip-api.com/json/?fields=status,country,countryCode,query,isp' },
+            ].map((p) => (
+              <button
+                key={p.label}
+                type="button"
+                className="btn-apple-ghost text-[11px]"
+                onClick={() => setProbeUrl(p.url)}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="space-y-3 p-4">
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              value={probeUrl}
+              onChange={(e) => setProbeUrl(e.target.value)}
+              placeholder="https://www.cloudflare.com/cdn-cgi/trace"
+              className="h-8 min-w-[240px] flex-1 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
+            />
+            <select
+              value={probeRegion}
+              onChange={(e) => setProbeRegion(e.target.value)}
+              className="h-8 rounded-[9px] border border-hairline bg-elevated/75 px-2 text-[12px] text-ink outline-none"
+            >
+              <option value="">跟随当前作用域</option>
+              <option value="cn">仅国内 (CN)</option>
+              <option value="foreign">仅海外</option>
+              <option value="all">全池轮换</option>
+              <option value="direct">本机直连</option>
+            </select>
+            <select
+              value={probeCount}
+              onChange={(e) => setProbeCount(Number(e.target.value))}
+              className="h-8 rounded-[9px] border border-hairline bg-elevated/75 px-2 text-[12px] text-ink outline-none"
+            >
+              {[1, 3, 5, 10].map((n) => (
+                <option key={n} value={n}>
+                  测 {n} 个节点
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className="btn-apple-primary"
+              disabled={probingEgress}
+              onClick={() => void runEgressTest()}
+            >
+              {probingEgress ? '探测中…' : '立即实测'}
+            </button>
+          </div>
+          {probeRows.length > 0 && (
+            <div className="max-h-[210px] overflow-auto rounded-lg border border-hairline/70">
+              <table className="w-full border-collapse text-[12px]">
+                <thead>
+                  <tr className="border-b border-hairline/75 text-left text-[11px] font-semibold text-muted">
+                    <th className="bg-surface px-3 py-1.5">代理节点</th>
+                    <th className="bg-surface px-2 py-1.5">状态</th>
+                    <th className="bg-surface px-2 py-1.5 text-right">耗时</th>
+                    <th className="bg-surface px-2 py-1.5">出口 IP / 国家</th>
+                    <th className="bg-surface px-3 py-1.5">信息 / 错误</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {probeRows.map((r, i) => (
+                    <tr key={i} className="border-b border-hairline/40 last:border-b-0">
+                      <td className="max-w-[200px] truncate px-3 py-1.5 font-mono text-ink">{r.proxy}</td>
+                      <td className="px-2 py-1.5">
+                        <Pill tone={r.ok ? 'ok' : 'bad'}>{r.status || 'ERR'}</Pill>
+                      </td>
+                      <td className="px-2 py-1.5 text-right font-mono tabular-nums text-muted">{fmtMs(r.ms)}</td>
+                      <td className="px-2 py-1.5 font-mono text-ink">
+                        {r.ip ? `${r.ip}${r.country ? ` (${r.country})` : ''}` : '—'}
+                      </td>
+                      <td className="max-w-[260px] truncate px-3 py-1.5 text-muted">
+                        {r.error || r.colo || r.preview || 'OK'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </div>
 
       <div className="apple-card overflow-hidden">
         <div className="flex items-center justify-between border-b border-hairline/70 px-4 py-3">

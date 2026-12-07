@@ -128,6 +128,7 @@ fn spawn_reload(ctx: Ctx) {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
+            ctx.subkeys.flush_if_dirty();
             // 读盘 + 解析放到 blocking 线程池，别占住 async worker
             let c = ctx.clone();
             let c2 = ctx.clone();

@@ -74,9 +74,15 @@ export interface StatsResponse {
     proxy_scope: string;
     pool_cn_target?: number;
     wildcard_fallback: boolean;
+    privacy_masking?: boolean;
     entry_key_set: boolean;
     listen: string;
     hms_ip_mode?: string | null;
+  };
+  masking?: {
+    enabled: boolean;
+    masked_requests: number;
+    masked_items: number;
   };
   rescue?: {
     checkin_auto?: CheckinAutoConfig;

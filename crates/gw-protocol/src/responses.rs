@@ -1,0 +1,584 @@
+//! OpenAI Responses API ↔ OpenAI Chat（含工具链与真 8 事件 SSE 编码器，无 `[DONE]`）。
+
+use std::collections::BTreeMap;
+
+use bytes::Bytes;
+use serde_json::{json, Map, Value};
+
+use crate::chat::{first_choice, make_id, text_of};
+use crate::sse::{frame, SseEvent};
+use crate::StreamEncoder;
+
+fn content_parts_to_chat(v: &Value) -> Value {
+    let Some(arr) = v.as_array() else {
+        return v.clone();
+    };
+    let mut parts: Vec<Value> = Vec::new();
+    for item in arr {
+        match item {
+            Value::String(s) => parts.push(json!({"type": "text", "text": s})),
+            Value::Object(obj) => {
+                let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+                match kind {
+                    "input_text" | "output_text" | "text" => {
+                        let t = obj.get("text").and_then(Value::as_str).unwrap_or("");
+                        parts.push(json!({"type": "text", "text": t}));
+                    }
+                    "input_image" => {
+                        if let Some(url) = obj
+                            .get("image_url")
+                            .and_then(|u| u.as_str().or_else(|| u.get("url").and_then(Value::as_str)))
+                        {
+                            parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
+                        }
+                    }
+                    _ => parts.push(item.clone()),
+                }
+            }
+            _ => {}
+        }
+    }
+    if parts.is_empty() {
+        json!("")
+    } else if parts
+        .iter()
+        .all(|p| p.get("type").and_then(Value::as_str) == Some("text"))
+    {
+        let joined: String = parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("");
+        Value::String(joined)
+    } else {
+        Value::Array(parts)
+    }
+}
+
+/// Responses API 请求体 → OpenAI Chat Completions 请求体 + 是否流式。
+pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
+    let Some(src) = v.as_object() else {
+        return Err("请求体必须是 JSON 对象".into());
+    };
+    let mut out = Map::new();
+    if let Some(m) = src.get("model") {
+        out.insert("model".into(), m.clone());
+    }
+
+    let mut messages: Vec<Value> = Vec::new();
+    if let Some(inst) = src.get("instructions").and_then(Value::as_str) {
+        if !inst.trim().is_empty() {
+            messages.push(json!({"role": "system", "content": inst}));
+        }
+    }
+
+    match src.get("input") {
+        Some(Value::String(s)) => {
+            messages.push(json!({"role": "user", "content": s}));
+        }
+        Some(Value::Array(items)) => {
+            for item in items {
+                let Some(obj) = item.as_object() else {
+                    if let Some(s) = item.as_str() {
+                        messages.push(json!({"role": "user", "content": s}));
+                    }
+                    continue;
+                };
+                let kind = obj.get("type").and_then(Value::as_str);
+                match kind {
+                    Some("function_call") => {
+                        let cid = obj
+                            .get("call_id")
+                            .or_else(|| obj.get("id"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("call_1");
+                        let name = obj.get("name").and_then(Value::as_str).unwrap_or("");
+                        let args = obj
+                            .get("arguments")
+                            .and_then(Value::as_str)
+                            .unwrap_or("{}");
+                        messages.push(json!({
+                            "role": "assistant",
+                            "content": Value::Null,
+                            "tool_calls": [{
+                                "id": cid,
+                                "type": "function",
+                                "function": {"name": name, "arguments": args}
+                            }]
+                        }));
+                    }
+                    Some("function_call_output") => {
+                        let cid = obj.get("call_id").and_then(Value::as_str).unwrap_or("");
+                        let content = match obj.get("output") {
+                            Some(Value::String(s)) => s.clone(),
+                            Some(other) => other.to_string(),
+                            None => String::new(),
+                        };
+                        messages.push(json!({
+                            "role": "tool",
+                            "tool_call_id": cid,
+                            "content": content,
+                        }));
+                    }
+                    _ => {
+                        if kind == Some("message")
+                            || (kind.is_none()
+                                && (obj.contains_key("role") || obj.contains_key("content")))
+                        {
+                            let mut role = obj.get("role").and_then(Value::as_str).unwrap_or("user");
+                            if role == "developer" {
+                                role = "system";
+                            }
+                            let content = obj
+                                .get("content")
+                                .map(content_parts_to_chat)
+                                .unwrap_or_else(|| Value::String(String::new()));
+                            if role == "assistant" && content == json!("") {
+                                continue;
+                            }
+                            messages.push(json!({"role": role, "content": content}));
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    out.insert("messages".into(), Value::Array(messages));
+    if let Some(Value::Array(tools)) = src.get("tools") {
+        let mut ct = Vec::new();
+        for tl in tools {
+            if tl.get("type").and_then(Value::as_str) == Some("function") {
+                let mut fn_obj = Map::new();
+                if let Some(n) = tl.get("name") {
+                    fn_obj.insert("name".into(), n.clone());
+                }
+                fn_obj.insert(
+                    "parameters".into(),
+                    tl.get("parameters")
+                        .cloned()
+                        .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+                );
+                if let Some(d) = tl.get("description") {
+                    fn_obj.insert("description".into(), d.clone());
+                }
+                if let Some(s) = tl.get("strict") {
+                    fn_obj.insert("strict".into(), s.clone());
+                }
+                ct.push(json!({"type": "function", "function": Value::Object(fn_obj)}));
+            }
+        }
+        if !ct.is_empty() {
+            out.insert("tools".into(), Value::Array(ct));
+        }
+    }
+    for k in [
+        "tool_choice",
+        "prompt_cache_key",
+        "temperature",
+        "top_p",
+        "presence_penalty",
+        "frequency_penalty",
+        "seed",
+        "user",
+        "stop",
+    ] {
+        if let Some(val) = src.get(k) {
+            out.insert(k.into(), val.clone());
+        }
+    }
+    if let Some(mot) = src.get("max_output_tokens").or_else(|| src.get("max_tokens")) {
+        out.insert("max_tokens".into(), mot.clone());
+    }
+    let is_stream = src.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    out.insert("stream".into(), Value::Bool(is_stream));
+    Ok((Value::Object(out), is_stream))
+}
+
+/// Chat Completions JSON 响应 → Responses API JSON（含文本与 `tool_calls`）。
+pub fn response_from_chat(val: &Value) -> Option<Value> {
+    let choice = first_choice(val)?;
+    let msg = choice.get("message")?;
+    let mut output: Vec<Value> = Vec::new();
+    let text = msg.get("content").map(text_of).unwrap_or_default();
+    if !text.is_empty() || msg.get("tool_calls").is_none() {
+        output.push(json!({
+            "type": "message",
+            "id": make_id("msg", "resp"),
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": text}]
+        }));
+    }
+    if let Some(Value::Array(tcs)) = msg.get("tool_calls") {
+        for tc in tcs {
+            let cid = tc.get("id").and_then(Value::as_str).unwrap_or("call_1");
+            let fn_obj = tc.get("function");
+            let name = fn_obj
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let args = fn_obj
+                .and_then(|f| f.get("arguments"))
+                .and_then(Value::as_str)
+                .unwrap_or("{}");
+            output.push(json!({
+                "type": "function_call",
+                "id": cid,
+                "call_id": cid,
+                "name": name,
+                "arguments": args,
+                "status": "completed",
+            }));
+        }
+    }
+    Some(json!({
+        "id": val.get("id").cloned().unwrap_or_else(|| json!(make_id("resp", "r"))),
+        "object": "response",
+        "created_at": val.get("created").cloned().unwrap_or(json!(0)),
+        "model": val.get("model").cloned().unwrap_or(json!("")),
+        "status": "completed",
+        "output": output,
+        "usage": val.get("usage").cloned().unwrap_or(json!({})),
+    }))
+}
+
+#[derive(Default)]
+struct RspToolAcc {
+    output_index: usize,
+    item_id: String,
+    call_id: String,
+    name: String,
+    args: String,
+    added: bool,
+    closed: bool,
+}
+
+/// Responses API 真 8 事件流式编码器（不发 `data: [DONE]`）。
+pub struct ResponsesStreamEncoder {
+    resp_id: String,
+    model: String,
+    msg_item_id: String,
+    created_sent: bool,
+    next_output_index: usize,
+    msg_output_idx: Option<usize>,
+    text_acc: String,
+    msg_closed: bool,
+    tools: BTreeMap<usize, RspToolAcc>,
+    usage: Value,
+    completed: bool,
+}
+
+impl ResponsesStreamEncoder {
+    pub fn new(model: &str) -> Self {
+        Self {
+            resp_id: make_id("resp", model),
+            model: model.to_string(),
+            msg_item_id: make_id("msg", model),
+            created_sent: false,
+            next_output_index: 0,
+            msg_output_idx: None,
+            text_acc: String::new(),
+            msg_closed: false,
+            tools: BTreeMap::new(),
+            usage: json!({}),
+            completed: false,
+        }
+    }
+
+    fn ensure_created(&mut self, out: &mut Vec<Bytes>) {
+        if self.created_sent {
+            return;
+        }
+        self.created_sent = true;
+        let p = json!({
+            "type": "response.created",
+            "response": {
+                "id": self.resp_id,
+                "object": "response",
+                "model": self.model,
+                "status": "in_progress",
+                "output": [],
+            }
+        });
+        out.push(frame(Some("response.created"), &p.to_string()));
+    }
+
+    fn ensure_msg_started(&mut self, out: &mut Vec<Bytes>) -> usize {
+        if let Some(i) = self.msg_output_idx {
+            return i;
+        }
+        let oi = self.next_output_index;
+        self.next_output_index += 1;
+        self.msg_output_idx = Some(oi);
+        let item_added = json!({
+            "type": "response.output_item.added",
+            "output_index": oi,
+            "item": {
+                "type": "message",
+                "id": self.msg_item_id,
+                "role": "assistant",
+                "status": "in_progress",
+                "content": []
+            }
+        });
+        out.push(frame(Some("response.output_item.added"), &item_added.to_string()));
+        let part_added = json!({
+            "type": "response.content_part.added",
+            "item_id": self.msg_item_id,
+            "output_index": oi,
+            "content_index": 0,
+            "part": {"type": "output_text", "text": ""}
+        });
+        out.push(frame(Some("response.content_part.added"), &part_added.to_string()));
+        oi
+    }
+
+    fn close_msg_if_open(&mut self, out: &mut Vec<Bytes>) {
+        if let Some(oi) = self.msg_output_idx {
+            if self.msg_closed {
+                return;
+            }
+            self.msg_closed = true;
+            let text_done = json!({
+                "type": "response.output_text.done",
+                "item_id": self.msg_item_id,
+                "output_index": oi,
+                "content_index": 0,
+                "text": self.text_acc,
+            });
+            out.push(frame(Some("response.output_text.done"), &text_done.to_string()));
+            let part_done = json!({
+                "type": "response.content_part.done",
+                "item_id": self.msg_item_id,
+                "output_index": oi,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": self.text_acc},
+            });
+            out.push(frame(Some("response.content_part.done"), &part_done.to_string()));
+            let item_done = json!({
+                "type": "response.output_item.done",
+                "output_index": oi,
+                "item": {
+                    "type": "message",
+                    "id": self.msg_item_id,
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": self.text_acc}],
+                }
+            });
+            out.push(frame(Some("response.output_item.done"), &item_done.to_string()));
+        }
+    }
+
+    fn emit_completed(&mut self, out: &mut Vec<Bytes>) {
+        if self.completed {
+            return;
+        }
+        self.completed = true;
+        self.ensure_created(out);
+        self.close_msg_if_open(out);
+
+        let mut final_output = Vec::new();
+        if self.msg_output_idx.is_some() {
+            final_output.push(json!({
+                "type": "message",
+                "id": self.msg_item_id,
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": self.text_acc}],
+            }));
+        }
+        for t in self.tools.values_mut() {
+            if t.added && !t.closed {
+                t.closed = true;
+                let ad = json!({
+                    "type": "response.function_call_arguments.done",
+                    "item_id": t.item_id,
+                    "output_index": t.output_index,
+                    "arguments": t.args,
+                });
+                out.push(frame(Some("response.function_call_arguments.done"), &ad.to_string()));
+                let item = json!({
+                    "type": "function_call",
+                    "id": t.item_id,
+                    "call_id": t.call_id,
+                    "name": t.name,
+                    "arguments": t.args,
+                    "status": "completed",
+                });
+                let idn = json!({
+                    "type": "response.output_item.done",
+                    "output_index": t.output_index,
+                    "item": item,
+                });
+                out.push(frame(Some("response.output_item.done"), &idn.to_string()));
+                final_output.push(item);
+            }
+        }
+        let comp = json!({
+            "type": "response.completed",
+            "response": {
+                "id": self.resp_id,
+                "object": "response",
+                "model": self.model,
+                "status": "completed",
+                "output": final_output,
+                "usage": self.usage,
+            }
+        });
+        out.push(frame(Some("response.completed"), &comp.to_string()));
+    }
+}
+
+impl StreamEncoder for ResponsesStreamEncoder {
+    fn on_event(&mut self, ev: SseEvent) -> Vec<Bytes> {
+        let mut out = Vec::new();
+        if self.completed {
+            return out;
+        }
+        if ev.is_done() {
+            self.emit_completed(&mut out);
+            return out;
+        }
+        let Some(v) = ev.json() else {
+            return out;
+        };
+        if let Some(u) = v.get("usage") {
+            self.usage = u.clone();
+        }
+        let Some(c0) = first_choice(&v) else {
+            return out;
+        };
+        let delta = c0.get("delta").unwrap_or(&Value::Null);
+        if let Some(txt) = delta.get("content").and_then(Value::as_str) {
+            if !txt.is_empty() {
+                self.ensure_created(&mut out);
+                let oi = self.ensure_msg_started(&mut out);
+                self.text_acc.push_str(txt);
+                let td = json!({
+                    "type": "response.output_text.delta",
+                    "item_id": self.msg_item_id,
+                    "output_index": oi,
+                    "content_index": 0,
+                    "delta": txt,
+                });
+                out.push(frame(Some("response.output_text.delta"), &td.to_string()));
+            }
+        }
+        if let Some(Value::Array(tcs)) = delta.get("tool_calls") {
+            self.ensure_created(&mut out);
+            self.close_msg_if_open(&mut out);
+            for tc in tcs {
+                let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let id_opt = tc.get("id").and_then(Value::as_str);
+                let name_opt = tc.pointer("/function/name").and_then(Value::as_str);
+                let args_opt = tc.pointer("/function/arguments").and_then(Value::as_str);
+                if !self.tools.contains_key(&idx) {
+                    let oi = self.next_output_index;
+                    self.next_output_index += 1;
+                    let cid = id_opt
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| make_id("call", &format!("fc{idx}")));
+                    self.tools.insert(
+                        idx,
+                        RspToolAcc {
+                            output_index: oi,
+                            item_id: make_id("fc", &cid),
+                            call_id: cid,
+                            name: name_opt.unwrap_or("").to_string(),
+                            args: String::new(),
+                            added: false,
+                            closed: false,
+                        },
+                    );
+                }
+                let t = self.tools.get_mut(&idx).expect("inserted");
+                if let Some(id) = id_opt.filter(|s| !s.is_empty()) {
+                    t.call_id = id.to_string();
+                }
+                if let Some(nm) = name_opt.filter(|s| !s.is_empty()) {
+                    t.name = nm.to_string();
+                }
+                if !t.added {
+                    t.added = true;
+                    let ia = json!({
+                        "type": "response.output_item.added",
+                        "output_index": t.output_index,
+                        "item": {
+                            "type": "function_call",
+                            "id": t.item_id,
+                            "call_id": t.call_id,
+                            "name": t.name,
+                            "arguments": "",
+                            "status": "in_progress"
+                        }
+                    });
+                    out.push(frame(Some("response.output_item.added"), &ia.to_string()));
+                }
+                if let Some(part) = args_opt {
+                    if !part.is_empty() {
+                        t.args.push_str(part);
+                        let fd = json!({
+                            "type": "response.function_call_arguments.delta",
+                            "item_id": t.item_id,
+                            "output_index": t.output_index,
+                            "delta": part,
+                        });
+                        out.push(frame(Some("response.function_call_arguments.delta"), &fd.to_string()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn finish(&mut self) -> Vec<Bytes> {
+        let mut out = Vec::new();
+        if !self.completed && self.created_sent {
+            self.emit_completed(&mut out);
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sse::SseBuffer;
+
+    #[test]
+    fn stream_encoder_emits_eight_responses_events_without_done() {
+        let mut enc = ResponsesStreamEncoder::new("gpt-5");
+        let mut buf = SseBuffer::new();
+        buf.push(
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"total_tokens\":5}}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .as_bytes(),
+        );
+        let mut all = String::new();
+        while let Some(ev) = buf.next_event() {
+            for b in enc.on_event(ev) {
+                all.push_str(&String::from_utf8_lossy(&b));
+            }
+        }
+        for ev_name in [
+            "response.created",
+            "response.output_item.added",
+            "response.content_part.added",
+            "response.output_text.delta",
+            "response.output_text.done",
+            "response.content_part.done",
+            "response.output_item.done",
+            "response.completed",
+        ] {
+            assert!(all.contains(ev_name), "missing {ev_name}");
+        }
+        assert!(!all.contains("data: [DONE]"));
+    }
+}

@@ -1,10 +1,477 @@
-//! Google Gemini generateContent ↔ OpenAI Chat（P1 待实现）。
-//!
-//! 规格见 `docs/handoff-p1-antigravity.md` §3.2。三条与别家不同：
-//! 1. 流式由 URL 后缀 `:streamGenerateContent` 决定，**不看 body 的 stream 字段**。
-//! 2. SSE 的 `data` 是完整 `GenerateContentResponse`，**没有 `[DONE]` 哨兵**。
-//! 3. `functionResponse` 不带 id，要按 name 顺序与上一次 `functionCall` 配对。
+//! Google Gemini generateContent ↔ OpenAI Chat（纯逻辑，无 IO）。
 
-// TODO(P1): request_to_chat
-// TODO(P1): response_from_chat
-// TODO(P1): GeminiStreamEncoder（工具增量攒到 finish 时一次性发完整 functionCall）
+use std::collections::{BTreeMap, VecDeque};
+
+use bytes::Bytes;
+use serde_json::{json, Map, Value};
+
+use crate::chat::{args_object, first_choice, gemini_finish, make_id, text_of, tool_calls_of, usage_num};
+use crate::sse::{frame, SseEvent};
+use crate::StreamEncoder;
+
+fn extract_gemini_system(v: &Value) -> Option<String> {
+    let parts = v.get("parts").and_then(Value::as_array)?;
+    let texts: Vec<&str> = parts
+        .iter()
+        .filter_map(|p| p.get("text").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .collect();
+    (!texts.is_empty()).then(|| texts.join("\n\n"))
+}
+
+/// Gemini `generateContent` 请求体 → OpenAI Chat 请求体。
+pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value, String> {
+    let Some(src) = body.as_object() else {
+        return Err("请求体必须是 JSON 对象".into());
+    };
+    if let Some(gc) = src.get("generationConfig") {
+        if let Some(n) = gc.get("candidateCount").and_then(Value::as_u64) {
+            if n > 1 {
+                return Err("candidateCount > 1 暂不支持多候选转发".into());
+            }
+        }
+    }
+
+    let mut out = Map::new();
+    out.insert("model".into(), json!(model));
+    out.insert("stream".into(), Value::Bool(stream));
+
+    let mut messages: Vec<Value> = Vec::new();
+    if let Some(sys) = src
+        .get("systemInstruction")
+        .or_else(|| src.get("system_instruction"))
+        .and_then(extract_gemini_system)
+    {
+        messages.push(json!({"role": "system", "content": sys}));
+    }
+
+    // 记录未配对 functionCall 的 id，供后续 functionResponse 按 name 顺序配对
+    let mut pending_calls: BTreeMap<String, VecDeque<String>> = BTreeMap::new();
+
+    if let Some(Value::Array(contents)) = src.get("contents") {
+        for item in contents {
+            let role_raw = item.get("role").and_then(Value::as_str).unwrap_or("user");
+            let role = if role_raw == "model" { "assistant" } else { "user" };
+            let Some(parts) = item.get("parts").and_then(Value::as_array) else {
+                continue;
+            };
+
+            let mut content_parts: Vec<Value> = Vec::new();
+            let mut tool_calls: Vec<Value> = Vec::new();
+            let mut tool_responses: Vec<Value> = Vec::new();
+
+            for p in parts {
+                if let Some(t) = p.get("text").and_then(Value::as_str) {
+                    content_parts.push(json!({"type": "text", "text": t}));
+                } else if let Some(inl) = p.get("inlineData").or_else(|| p.get("inline_data")) {
+                    let mt = inl
+                        .get("mimeType")
+                        .or_else(|| inl.get("mime_type"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("image/png");
+                    let data = inl.get("data").and_then(Value::as_str).unwrap_or("");
+                    content_parts.push(json!({
+                        "type": "image_url",
+                        "image_url": {"url": format!("data:{mt};base64,{data}")}
+                    }));
+                } else if let Some(fc) = p.get("functionCall").or_else(|| p.get("function_call")) {
+                    let name = fc.get("name").and_then(Value::as_str).unwrap_or("");
+                    let cid = make_id("call", name);
+                    pending_calls
+                        .entry(name.to_string())
+                        .or_default()
+                        .push_back(cid.clone());
+                    let args = fc
+                        .get("args")
+                        .map(|a| a.to_string())
+                        .unwrap_or_else(|| "{}".into());
+                    tool_calls.push(json!({
+                        "id": cid,
+                        "type": "function",
+                        "function": {"name": name, "arguments": args},
+                    }));
+                } else if let Some(fr) = p.get("functionResponse").or_else(|| p.get("function_response")) {
+                    let name = fr.get("name").and_then(Value::as_str).unwrap_or("");
+                    let cid = pending_calls
+                        .get_mut(name)
+                        .and_then(|q| q.pop_front())
+                        .unwrap_or_else(|| make_id("call", name));
+                    let resp_str = fr
+                        .get("response")
+                        .map(|r| match r {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        })
+                        .unwrap_or_default();
+                    tool_responses.push(json!({
+                        "role": "tool",
+                        "tool_call_id": cid,
+                        "content": resp_str,
+                    }));
+                }
+            }
+
+            if !tool_responses.is_empty() {
+                messages.extend(tool_responses);
+            }
+            if role == "assistant" {
+                if !tool_calls.is_empty() || !content_parts.is_empty() {
+                    let mut m = Map::new();
+                    m.insert("role".into(), json!("assistant"));
+                    if content_parts.is_empty() {
+                        m.insert("content".into(), Value::Null);
+                    } else if content_parts
+                        .iter()
+                        .all(|x| x.get("type").and_then(Value::as_str) == Some("text"))
+                    {
+                        let joined: String = content_parts
+                            .iter()
+                            .filter_map(|x| x.get("text").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join("");
+                        m.insert("content".into(), Value::String(joined));
+                    } else {
+                        m.insert("content".into(), Value::Array(content_parts));
+                    }
+                    if !tool_calls.is_empty() {
+                        m.insert("tool_calls".into(), Value::Array(tool_calls));
+                    }
+                    messages.push(Value::Object(m));
+                }
+            } else if !content_parts.is_empty() {
+                if content_parts
+                    .iter()
+                    .all(|x| x.get("type").and_then(Value::as_str) == Some("text"))
+                {
+                    let joined: String = content_parts
+                        .iter()
+                        .filter_map(|x| x.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("");
+                    messages.push(json!({"role": role, "content": joined}));
+                } else {
+                    messages.push(json!({"role": role, "content": content_parts}));
+                }
+            }
+        }
+    }
+    out.insert("messages".into(), Value::Array(messages));
+
+    if let Some(gc) = src.get("generationConfig") {
+        if let Some(t) = gc.get("temperature") {
+            out.insert("temperature".into(), t.clone());
+        }
+        if let Some(tp) = gc.get("topP") {
+            out.insert("top_p".into(), tp.clone());
+        }
+        if let Some(mt) = gc.get("maxOutputTokens") {
+            out.insert("max_tokens".into(), mt.clone());
+        }
+        if let Some(st) = gc.get("stopSequences") {
+            out.insert("stop".into(), st.clone());
+        }
+        if gc.get("responseMimeType").and_then(Value::as_str) == Some("application/json") {
+            out.insert("response_format".into(), json!({"type": "json_object"}));
+        }
+    }
+
+    if let Some(Value::Array(tools)) = src.get("tools") {
+        let mut ct = Vec::new();
+        for t in tools {
+            if let Some(Value::Array(decls)) = t.get("functionDeclarations") {
+                for d in decls {
+                    let Some(name) = d.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let mut f = Map::new();
+                    f.insert("name".into(), json!(name));
+                    if let Some(desc) = d.get("description") {
+                        f.insert("description".into(), desc.clone());
+                    }
+                    f.insert(
+                        "parameters".into(),
+                        d.get("parameters")
+                            .cloned()
+                            .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+                    );
+                    ct.push(json!({"type": "function", "function": Value::Object(f)}));
+                }
+            }
+        }
+        if !ct.is_empty() {
+            out.insert("tools".into(), Value::Array(ct));
+        }
+    }
+
+    if let Some(mode) = body
+        .pointer("/toolConfig/functionCallingConfig/mode")
+        .and_then(Value::as_str)
+    {
+        match mode.to_ascii_uppercase().as_str() {
+            "AUTO" => {
+                out.insert("tool_choice".into(), json!("auto"));
+            }
+            "ANY" => {
+                out.insert("tool_choice".into(), json!("required"));
+            }
+            "NONE" => {
+                out.insert("tool_choice".into(), json!("none"));
+            }
+            _ => {}
+        }
+    }
+
+    Ok(Value::Object(out))
+}
+
+/// OpenAI Chat JSON 响应 → Gemini `GenerateContentResponse`。
+pub fn response_from_chat(chat: &Value, req_model: &str) -> Value {
+    let model = chat
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or(req_model);
+    let choice = first_choice(chat);
+    let msg = choice.and_then(|c| c.get("message")).unwrap_or(&Value::Null);
+    let finish = choice
+        .and_then(|c| c.get("finish_reason"))
+        .and_then(Value::as_str);
+
+    let text = msg.get("content").map(text_of).unwrap_or_default();
+    let calls = tool_calls_of(msg);
+
+    let mut parts: Vec<Value> = Vec::new();
+    if !text.is_empty() || calls.is_empty() {
+        parts.push(json!({"text": text}));
+    }
+    for c in &calls {
+        parts.push(json!({
+            "functionCall": {
+                "name": c.name,
+                "args": args_object(&c.arguments),
+            }
+        }));
+    }
+
+    let usage = chat.get("usage").unwrap_or(&Value::Null);
+    let pt = usage_num(usage, &["prompt_tokens"]).unwrap_or(0);
+    let ct = usage_num(usage, &["completion_tokens"]).unwrap_or(0);
+    let tt = usage_num(usage, &["total_tokens"]).unwrap_or(pt + ct);
+
+    json!({
+        "candidates": [{
+            "content": {"role": "model", "parts": parts},
+            "finishReason": gemini_finish(finish, !calls.is_empty()),
+            "index": 0
+        }],
+        "usageMetadata": {
+            "promptTokenCount": pt,
+            "candidatesTokenCount": ct,
+            "totalTokenCount": tt
+        },
+        "modelVersion": model,
+    })
+}
+
+#[derive(Default)]
+struct GToolAcc {
+    name: String,
+    args: String,
+}
+
+/// Gemini 流式编码器：每条增量发独立 `GenerateContentResponse`，工具增量攒至 finishReason 一次性吐出，无 `[DONE]`。
+pub struct GeminiStreamEncoder {
+    model: String,
+    tools: BTreeMap<usize, GToolAcc>,
+    finish_reason: Option<String>,
+    pt: u64,
+    ct: u64,
+    tt: u64,
+    finished: bool,
+}
+
+impl GeminiStreamEncoder {
+    pub fn new(model: &str) -> Self {
+        Self {
+            model: model.to_string(),
+            tools: BTreeMap::new(),
+            finish_reason: None,
+            pt: 0,
+            ct: 0,
+            tt: 0,
+            finished: false,
+        }
+    }
+
+    fn flush_final(&mut self, out: &mut Vec<Bytes>) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let has_tools = !self.tools.is_empty();
+        let mut parts: Vec<Value> = Vec::new();
+        for t in self.tools.values() {
+            parts.push(json!({
+                "functionCall": {
+                    "name": t.name,
+                    "args": args_object(&t.args),
+                }
+            }));
+        }
+        let payload = json!({
+            "candidates": [{
+                "content": {"role": "model", "parts": parts},
+                "finishReason": gemini_finish(self.finish_reason.as_deref(), has_tools),
+                "index": 0
+            }],
+            "usageMetadata": {
+                "promptTokenCount": self.pt,
+                "candidatesTokenCount": self.ct,
+                "totalTokenCount": self.tt.max(self.pt + self.ct)
+            },
+            "modelVersion": self.model,
+        });
+        out.push(frame(None, &payload.to_string()));
+    }
+}
+
+impl StreamEncoder for GeminiStreamEncoder {
+    fn on_event(&mut self, ev: SseEvent) -> Vec<Bytes> {
+        let mut out = Vec::new();
+        if self.finished {
+            return out;
+        }
+        if ev.is_done() {
+            self.flush_final(&mut out);
+            return out;
+        }
+        let Some(v) = ev.json() else {
+            return out;
+        };
+        if let Some(u) = v.get("usage") {
+            if let Some(n) = usage_num(u, &["prompt_tokens"]) {
+                self.pt = n;
+            }
+            if let Some(n) = usage_num(u, &["completion_tokens"]) {
+                self.ct = n;
+            }
+            if let Some(n) = usage_num(u, &["total_tokens"]) {
+                self.tt = n;
+            }
+        }
+        let Some(c0) = first_choice(&v) else {
+            return out;
+        };
+        let delta = c0.get("delta").unwrap_or(&Value::Null);
+        if let Some(txt) = delta.get("content").and_then(Value::as_str) {
+            if !txt.is_empty() {
+                let payload = json!({
+                    "candidates": [{
+                        "content": {"role": "model", "parts": [{"text": txt}]},
+                        "index": 0
+                    }],
+                    "modelVersion": self.model,
+                });
+                out.push(frame(None, &payload.to_string()));
+            }
+        }
+        if let Some(Value::Array(tcs)) = delta.get("tool_calls") {
+            for tc in tcs {
+                let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let e = self.tools.entry(idx).or_default();
+                if let Some(nm) = tc.pointer("/function/name").and_then(Value::as_str) {
+                    if !nm.is_empty() {
+                        e.name = nm.to_string();
+                    }
+                }
+                if let Some(arg) = tc.pointer("/function/arguments").and_then(Value::as_str) {
+                    e.args.push_str(arg);
+                }
+            }
+        }
+        if let Some(fr) = c0.get("finish_reason").and_then(Value::as_str) {
+            if !fr.is_empty() {
+                self.finish_reason = Some(fr.to_string());
+                self.flush_final(&mut out);
+            }
+        }
+        out
+    }
+
+    fn finish(&mut self) -> Vec<Bytes> {
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sse::SseBuffer;
+
+    #[test]
+    fn request_maps_model_inline_image_and_response_format() {
+        let req = json!({
+            "systemInstruction": {"parts": [{"text": "sys"}]},
+            "contents": [{
+                "role": "model",
+                "parts": [{"text": "prev"}]
+            }, {
+                "role": "user",
+                "parts": [
+                    {"text": "pic"},
+                    {"inlineData": {"mimeType": "image/jpeg", "data": "AA=="}}
+                ]
+            }],
+            "generationConfig": {"responseMimeType": "application/json", "responseSchema": {"type": "object"}},
+            "toolConfig": {"functionCallingConfig": {"mode": "ANY"}}
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["messages"][0]["role"], "system");
+        assert_eq!(chat["messages"][1]["role"], "assistant");
+        assert_eq!(chat["messages"][2]["content"][1]["image_url"]["url"], "data:image/jpeg;base64,AA==");
+        assert_eq!(chat["response_format"]["type"], "json_object");
+        assert_eq!(chat["tool_choice"], "required");
+    }
+
+    #[test]
+    fn request_pairs_function_response_with_prior_call_id() {
+        let req = json!({
+            "contents": [
+                {"role": "model", "parts": [{"functionCall": {"name": "search", "args": {"q": "rust"}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "search", "response": {"ok": true}}}]}
+            ]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        let call_id = chat["messages"][0]["tool_calls"][0]["id"].as_str().unwrap();
+        assert_eq!(chat["messages"][1]["role"], "tool");
+        assert_eq!(chat["messages"][1]["tool_call_id"], call_id);
+    }
+
+    #[test]
+    fn stream_encoder_emits_text_and_final_finish_without_done() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let mut buf = SseBuffer::new();
+        buf.push(
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .as_bytes(),
+        );
+        let mut all = String::new();
+        while let Some(ev) = buf.next_event() {
+            for b in enc.on_event(ev) {
+                all.push_str(&String::from_utf8_lossy(&b));
+            }
+        }
+        assert!(all.contains("Hello"));
+        assert!(all.contains("\"finishReason\":\"STOP\""));
+        assert!(!all.contains("[DONE]"));
+    }
+
+    #[test]
+    fn rejects_multiple_candidates() {
+        let req = json!({"contents": [], "generationConfig": {"candidateCount": 2}});
+        assert!(request_to_chat(&req, "gemini", false).is_err());
+    }
+}

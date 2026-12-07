@@ -1,0 +1,58 @@
+{
+  "updated_at": "2026-12-07",
+  "strategy": "contract-and-constant-porting",
+  "upstreams": {
+    "trae_work_assistant": {
+      "repo": "https://github.com/smart-open/TraeWorkAssistant",
+      "branch": "main",
+      "version": "3.9.11",
+      "commit": "3d5e423",
+      "license": "MIT",
+      "watch_paths": [
+        "CHANGELOG.md",
+        "src-tauri/src/api_server/routes.rs",
+        "src-tauri/src/api_server/retry.rs",
+        "src-tauri/src/api_server/pool.rs",
+        "src-tauri/src/api_server/efforts.rs",
+        "src-tauri/src/api_server/api_keys.rs",
+        "src-tauri/src/api_server/cross_pool.rs",
+        "src-tauri/src/api_server/wb_responses.rs",
+        "src-tauri/src/device_proxy/ca.rs",
+        "src-tauri/src/switcher/machine.rs",
+        "src-tauri/src/tasks/random_checkin.rs"
+      ],
+      "ignore_paths": [
+        "src/",
+        "src-tauri/src/commands/",
+        "docs/"
+      ]
+    },
+    "magpie": {
+      "repo": "https://github.com/yetone/magpie",
+      "branch": "main",
+      "commit": "7eb2342",
+      "commit_date": "2026-12-07 20:58:23 +0800",
+      "license": "MIT",
+      "watch_paths": [
+        "docs/subsystems/gateway-routing.md",
+        "docs/subsystems/gateway-middleware.md",
+        "docs/subsystems/gateway-sessions.md",
+        "docs/subsystems/providers-accounts.md",
+        "internal/gateway/ir.go",
+        "internal/gateway/routing.go",
+        "internal/gateway/rest_store.go",
+        "internal/gateway/affinity.go",
+        "internal/gateway/fallback.go",
+        "internal/gateway/cors.go",
+        "internal/catalog/bundled/api.json.gz",
+        "internal/masking/masking.go"
+      ],
+      "ignore_paths": [
+        "internal/gui/",
+        "internal/agent/",
+        "site/",
+        "third_party/"
+      ]
+    }
+  }
+}

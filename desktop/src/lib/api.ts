@@ -77,6 +77,10 @@ export async function post<T = unknown>(path: string, body?: unknown): Promise<T
   });
 }
 
+export async function del<T = unknown>(path: string): Promise<T> {
+  return api<T>(path, { method: 'DELETE' });
+}
+
 export async function minimizeToTray(): Promise<void> {
   if (isTauri()) await invoke('minimize_to_tray');
 }

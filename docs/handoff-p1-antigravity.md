@@ -381,7 +381,7 @@ curl -sN -X POST http://127.0.0.1:8792/v1/responses -H 'content-type: applicatio
 ```bash
 cd "/d/个人文件/桌面/代理IP工具/rust_gateway"
 git add -A && git commit -m "feat(protocol): P1 协议层——Anthropic/Gemini/completions/embeddings/rerank + 真 Responses SSE"
-git push -q "https://yangw9182-del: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@github.com/yangw9182-del/relay-gateway.git" main
+git push -q "https://yangw9182-del:<GITHUB_PAT>@github.com/yangw9182-del/relay-gateway.git" main
 ```
 
 **CI 铁律**：`.github/workflows/build.yml` 必须有 `permissions: contents: write`，否则 `softprops/action-gh-release` 在最后一步 403（而前面 `cargo build` 全绿，极具迷惑性）。
@@ -391,7 +391,7 @@ git push -q "https://yangw9182-del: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@gith
 查 CI：
 ```bash
 curl -s "https://api.github.com/repos/yangw9182-del/relay-gateway/actions/runs?per_page=3" \
-  -H "Authorization: Bearer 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"
+  -H "Authorization: Bearer <GITHUB_PAT>"
 ```
 下载资产要两步（先 `curl -w '%{redirect_url}'` 拿 Azure 签名直链，再下载），**zip 套 zip 是 artifact，Release 资产不是**。
 

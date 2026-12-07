@@ -22,10 +22,13 @@ use crate::app::Ctx;
 use crate::relay::{api_error, bearer};
 
 fn need_auth(ctx: &Ctx, headers: &HeaderMap) -> Option<Response> {
-    if ctx.authorize(&bearer(headers)) {
+    if matches!(
+        ctx.authorize_readonly(&bearer(headers)),
+        crate::keys::SubKeyAuth::Root
+    ) {
         None
     } else {
-        Some(api_error(StatusCode::UNAUTHORIZED, "auth", "invalid api key"))
+        Some(api_error(StatusCode::UNAUTHORIZED, "auth", "invalid root api key"))
     }
 }
 
@@ -336,6 +339,7 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
             "proxy_scope": ctx.pool.scope(),
             "pool_cn_target": snap.cfg.pool_cn_target.unwrap_or(20),
             "wildcard_fallback": snap.cfg.wildcard_fallback.unwrap_or(true),
+            "privacy_masking": ctx.masking_enabled(),
             "entry_key_set": snap.cfg.entry_key.as_deref().is_some_and(|k| !k.trim().is_empty()),
             "listen": ctx.listen,
             "hms_ip_mode": snap.group("hms_100milionseek").map(|g| {
@@ -362,6 +366,11 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
         "routes": routes,
         "calls": calls,
         "selftest": ctx.last_selftest.lock().clone(),
+        "masking": {
+            "enabled": ctx.masking_enabled(),
+            "masked_requests": ctx.mask_stats.masked_requests.load(std::sync::atomic::Ordering::Relaxed),
+            "masked_items": ctx.mask_stats.masked_items.load(std::sync::atomic::Ordering::Relaxed),
+        },
     });
 
     if !lite {
@@ -2762,6 +2771,295 @@ pub async fn verify_group_key(
             .into_response()
         }
     }
+}
+
+#[derive(Deserialize)]
+pub struct CreateKeyBody {
+    pub name: String,
+    #[serde(default)]
+    pub allowed_groups: Vec<String>,
+    #[serde(default)]
+    pub allowed_models: Vec<String>,
+    #[serde(default)]
+    pub daily_limit: u64,
+    #[serde(default)]
+    pub ttl_hours: Option<u64>,
+}
+
+/// `GET /api/keys` — 列出所有分级子 Key（仅展示脱敏前后缀与额度，绝不出明文）。
+pub async fn keys_list(State(ctx): State<Ctx>) -> Response {
+    Json(json!({
+        "ok": true,
+        "data": ctx.subkeys.list_redacted(),
+    }))
+    .into_response()
+}
+
+/// `POST /api/keys/new` — 创建分级子 Key（返回仅此一次的明文 `ck_xxx`）。
+pub async fn create_key(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(b): Json<CreateKeyBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let name = b.name.trim().to_string();
+    if name.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "bad_request", "名称不能为空");
+    }
+    match ctx.subkeys.create(
+        name,
+        b.allowed_groups,
+        b.allowed_models,
+        b.daily_limit,
+        b.ttl_hours,
+    ) {
+        Ok((rec, token)) => Json(json!({
+            "ok": true,
+            "token": token,
+            "key": {
+                "id": rec.id,
+                "name": rec.name,
+                "masked": format!("{}•••{}", rec.prefix, rec.tail),
+                "enabled": rec.enabled,
+                "allowed_groups": rec.allowed_groups,
+                "allowed_models": rec.allowed_models,
+                "daily_limit": rec.daily_limit,
+                "expires_at": rec.expires_at,
+            }
+        }))
+        .into_response(),
+        Err(e) => write_failed(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ToggleKeyBody {
+    pub enabled: bool,
+}
+
+/// `POST /api/keys/{id}/toggle` — 启停子 Key。
+pub async fn toggle_key(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(b): Json<ToggleKeyBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match ctx.subkeys.toggle(&id, b.enabled) {
+        Ok(true) => Json(json!({"ok": true, "id": id, "enabled": b.enabled})).into_response(),
+        Ok(false) => api_error(StatusCode::NOT_FOUND, "not_found", "未找到该子 Key"),
+        Err(e) => write_failed(e),
+    }
+}
+
+/// `DELETE /api/keys/{id}` — 删除子 Key。
+pub async fn delete_key(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match ctx.subkeys.delete(&id) {
+        Ok(true) => Json(json!({"ok": true, "id": id})).into_response(),
+        Ok(false) => api_error(StatusCode::NOT_FOUND, "not_found", "未找到该子 Key"),
+        Err(e) => write_failed(e),
+    }
+}
+
+/// `GET /api/settings/masking` — 内存态隐私脱敏状态与累计拦截计数。
+pub async fn get_masking(State(ctx): State<Ctx>) -> Response {
+    Json(json!({
+        "ok": true,
+        "enabled": ctx.masking_enabled(),
+        "masked_requests": ctx.mask_stats.masked_requests.load(std::sync::atomic::Ordering::Relaxed),
+        "masked_items": ctx.mask_stats.masked_items.load(std::sync::atomic::Ordering::Relaxed),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct MaskingBody {
+    pub on: bool,
+}
+
+/// `POST /api/settings/masking` — 启停请求侧/响应侧内存态隐私脱敏，并写入配置持久化。
+pub async fn set_masking(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(b): Json<MaskingBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let on = b.on;
+    ctx.privacy_masking
+        .store(on, std::sync::atomic::Ordering::Relaxed);
+    match ctx.registry.mutate(move |c| {
+        if on {
+            c.extra.insert("privacy_masking".into(), Value::Bool(true));
+        } else {
+            c.extra.remove("privacy_masking");
+        }
+    }) {
+        Ok(()) => Json(json!({
+            "ok": true,
+            "enabled": on,
+            "masked_requests": ctx.mask_stats.masked_requests.load(std::sync::atomic::Ordering::Relaxed),
+            "masked_items": ctx.mask_stats.masked_items.load(std::sync::atomic::Ordering::Relaxed),
+        }))
+        .into_response(),
+        Err(e) => write_failed(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ProxyTestBody {
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub proxy: Option<String>,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub count: Option<usize>,
+}
+
+fn parse_trace_fields(text: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let mut ip = None;
+    let mut loc = None;
+    let mut colo = None;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("ip=") {
+            ip = Some(v.trim().to_string());
+        } else if let Some(v) = line.strip_prefix("loc=") {
+            loc = Some(v.trim().to_string());
+        } else if let Some(v) = line.strip_prefix("colo=") {
+            colo = Some(v.trim().to_string());
+        }
+    }
+    (ip, loc, colo)
+}
+
+/// `POST /api/proxy/test` — 代理出口穿透 / URL 实测（融合 proxy_pool_gui.py URL 测试 + magpie egress）。
+pub async fn proxy_test(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(b): Json<ProxyTestBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let target = b
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://www.cloudflare.com/cdn-cgi/trace")
+        .to_string();
+    if !(target.starts_with("http://") || target.starts_with("https://")) {
+        return api_error(StatusCode::BAD_REQUEST, "bad_request", "目标 URL 必须以 http:// 或 https:// 开头");
+    }
+
+    let count = b.count.unwrap_or(1).clamp(1, 10);
+    let region = b
+        .region
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| ctx.pool.scope());
+
+    let mut proxy_list: Vec<Option<String>> = Vec::with_capacity(count);
+    if let Some(explicit) = b.proxy.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        for _ in 0..count {
+            proxy_list.push(Some(explicit.to_string()));
+        }
+    } else if region == "direct" || region == "off" {
+        for _ in 0..count {
+            proxy_list.push(None);
+        }
+    } else {
+        let mut candidates: Vec<String> = ctx
+            .pool
+            .snapshot(120)
+            .into_iter()
+            .filter(|p| region == "all" || p.region == region)
+            .map(|p| p.url)
+            .collect();
+        if candidates.is_empty() {
+            if let Some(p) = ctx.pool.pick(&region) {
+                candidates.push(p);
+            }
+        }
+        if candidates.is_empty() {
+            proxy_list.push(None);
+        } else {
+            for p in candidates.into_iter().take(count) {
+                proxy_list.push(Some(p));
+            }
+        }
+    }
+
+    let mut results = Vec::with_capacity(proxy_list.len());
+    for proxy_url in proxy_list {
+        let client = ctx.http.client(proxy_url.as_deref());
+        let t0 = now_millis();
+        let resp = client
+            .get(&target)
+            .header("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) RelayGateway/1.0")
+            .timeout(std::time::Duration::from_secs(12))
+            .send()
+            .await;
+        let ms = now_millis().saturating_sub(t0);
+        match resp {
+            Ok(r) => {
+                let status = r.status().as_u16();
+                let text = r.text().await.unwrap_or_default();
+                let (mut ip, mut loc, mut colo) = parse_trace_fields(&text);
+                if ip.is_none() {
+                    if let Ok(j) = serde_json::from_str::<Value>(&text) {
+                        ip = j.get("query").or_else(|| j.get("ip")).and_then(Value::as_str).map(str::to_string);
+                        loc = j.get("countryCode").or_else(|| j.get("country")).and_then(Value::as_str).map(str::to_string);
+                        colo = j.get("isp").and_then(Value::as_str).map(str::to_string);
+                    }
+                }
+                let preview: String = text.trim().chars().take(160).collect();
+                results.push(json!({
+                    "ok": (200..400).contains(&status),
+                    "proxy": proxy_url.clone().unwrap_or_else(|| "direct".into()),
+                    "status": status,
+                    "ms": ms,
+                    "ip": ip,
+                    "country": loc,
+                    "colo": colo,
+                    "preview": preview,
+                }));
+            }
+            Err(e) => {
+                results.push(json!({
+                    "ok": false,
+                    "proxy": proxy_url.clone().unwrap_or_else(|| "direct".into()),
+                    "status": 0,
+                    "ms": ms,
+                    "error": e.to_string(),
+                }));
+            }
+        }
+    }
+
+    Json(json!({
+        "ok": results.iter().any(|r| r["ok"].as_bool() == Some(true)),
+        "target": target,
+        "region": region,
+        "results": results,
+    }))
+    .into_response()
 }
 
 #[cfg(test)]
