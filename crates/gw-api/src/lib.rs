@@ -232,11 +232,11 @@ async fn entry_fallback(State(ctx): State<Ctx>, req: Request) -> Response {
         )
         .await;
     }
-    if rest == "embeddings" || rest == "v1/embeddings" {
-        return relay::embeddings(State(ctx), headers, body).await;
+    if rest == "embeddings" || rest.ends_with("/embeddings") {
+        return relay::passthrough_for_group(&ctx, Some(&gid), &headers, body, "embeddings").await;
     }
-    if rest == "rerank" || rest == "v1/rerank" {
-        return relay::rerank(State(ctx), headers, body).await;
+    if rest == "rerank" || rest.ends_with("/rerank") {
+        return relay::passthrough_for_group(&ctx, Some(&gid), &headers, body, "rerank").await;
     }
 
     // 组根路径 POST = 客户端把 base_url 当聊天地址；/v1/chat/completions 也走这里

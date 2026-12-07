@@ -118,9 +118,12 @@ pub struct TestBody {
     pub gid: Option<String>,
     #[serde(default)]
     pub prompt: Option<String>,
+    /// 可选测试协议：`chat`（默认）| `responses` | `anthropic` | `gemini` | `completions`
+    #[serde(default)]
+    pub wire: Option<String>,
 }
 
-/// `POST /api/test` — 用一条极小请求打通全链路（鉴权/选号/代理/上游/首字节）。
+/// `POST /api/test` — 五协议合一全链路自检（鉴权/转换/选号/代理/上游/响应还原）。
 pub async fn test_chat(
     State(ctx): State<Ctx>,
     headers: HeaderMap,
@@ -135,18 +138,60 @@ pub async fn test_chat(
         b.model.trim().to_string()
     };
     let prompt = b.prompt.unwrap_or_else(|| "ping".to_string());
-    let payload = json!({
-        "model": model,
-        "max_tokens": 16,
-        "messages": [{"role": "user", "content": prompt}],
-    });
+    let wire_tag = b
+        .wire
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("chat")
+        .to_ascii_lowercase();
+    let (wire, payload) = match wire_tag.as_str() {
+        "anthropic" | "messages" => (
+            gw_protocol::Wire::Anthropic,
+            json!({
+                "model": model,
+                "max_tokens": 32,
+                "messages": [{"role": "user", "content": prompt}],
+            }),
+        ),
+        "gemini" => (
+            gw_protocol::Wire::Gemini,
+            json!({
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": {"maxOutputTokens": 32},
+            }),
+        ),
+        "responses" => (
+            gw_protocol::Wire::Responses,
+            json!({
+                "model": model,
+                "input": prompt,
+                "max_output_tokens": 32,
+            }),
+        ),
+        "completions" => (
+            gw_protocol::Wire::Completions,
+            json!({
+                "model": model,
+                "prompt": prompt,
+                "max_tokens": 32,
+            }),
+        ),
+        _ => (
+            gw_protocol::Wire::Chat,
+            json!({
+                "model": model,
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": prompt}],
+            }),
+        ),
+    };
     let raw = match serde_json::to_vec(&payload) {
         Ok(v) => v,
         Err(e) => {
             return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("{e}"))
         }
     };
-    // 走内部入口：把入口密钥塞进头里，复用完整的转发链（不重复实现一遍）
+    // 走内部入口：把入口密钥塞进头里，复用完整的五协议转发链
     let mut h = HeaderMap::new();
     if let Some(k) = ctx
         .registry
@@ -161,7 +206,16 @@ pub async fn test_chat(
         }
     }
     let t = now_millis();
-    let resp = crate::relay::chat_completions(&ctx, b.gid.as_deref(), &h, Bytes::from(raw)).await;
+    let resp = crate::relay::relay_any(
+        &ctx,
+        b.gid.as_deref(),
+        &h,
+        Bytes::from(raw),
+        wire,
+        matches!(wire, gw_protocol::Wire::Gemini).then_some(model.as_str()),
+        Some(false),
+    )
+    .await;
     let status = resp.status();
     let gid = resp
         .headers()
@@ -182,6 +236,10 @@ pub async fn test_chat(
         .ok()
         .and_then(|v| {
             v.pointer("/choices/0/message/content")
+                .or_else(|| v.pointer("/choices/0/text"))
+                .or_else(|| v.pointer("/content/0/text"))
+                .or_else(|| v.pointer("/output/0/content/0/text"))
+                .or_else(|| v.pointer("/candidates/0/content/parts/0/text"))
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .or_else(|| {
@@ -194,6 +252,7 @@ pub async fn test_chat(
     let res = json!({
         "ok": status.is_success(),
         "status": status.as_u16(),
+        "wire": wire.as_str(),
         "ms": ms,
         "ts": now_millis(),
         "model": model,

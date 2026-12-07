@@ -121,13 +121,16 @@ fn spawn_caps(ctx: Ctx) {
     });
 }
 
-/// 配置热重载：Python 侧改配置（或面板写回）后 5 秒内生效，不用重启。
+/// 配置热重载 + 轻量内置自愈/内存回收看门狗（5 秒查变更 + 60 秒空闲回收，零额外线程）。
 fn spawn_reload(ctx: Ctx) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(5));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut n_ticks: u64 = 0;
+        let mut last_req_total: u64 = 0;
         loop {
             tick.tick().await;
+            n_ticks = n_ticks.wrapping_add(1);
             ctx.subkeys.flush_if_dirty();
             // 读盘 + 解析放到 blocking 线程池，别占住 async worker
             let c = ctx.clone();
@@ -135,6 +138,17 @@ fn spawn_reload(ctx: Ctx) {
             if let Ok(true) = tokio::task::spawn_blocking(move || c.registry.reload_if_changed()).await {
                 c2.invalidate_admin_caches();
                 crate::app::trim_working_set();
+            }
+            // 每 ~60s 做一次空闲物理内存回收（替代外部常驻 watchdog 的内存自检）
+            if n_ticks % 12 == 0 {
+                let total = ctx.state.req_ok.load(Ordering::Relaxed)
+                    + ctx.state.req_fail.load(Ordering::Relaxed);
+                let now_ms = gw_runtime::state::now_millis();
+                let last_client = ctx.state.last_client_ts.load(Ordering::Relaxed);
+                if total != last_req_total && now_ms.saturating_sub(last_client) > 25_000 {
+                    last_req_total = total;
+                    crate::app::trim_working_set();
+                }
             }
         }
     });

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ChevronRight } from 'lucide-react';
-import { api } from '../lib/api';
+import { ChevronRight, Plus } from 'lucide-react';
+import { api, getEntryKey, post } from '../lib/api';
 import { fmtInt, pct } from '../lib/format';
 import type { GroupRow } from '../types';
 import { AppleCheckbox, EmptyState, Pill, SegmentedControl } from '../components/Controls';
@@ -8,9 +8,15 @@ import { AppleCheckbox, EmptyState, Pill, SegmentedControl } from '../components
 export function GroupsPage({
   query,
   onInspect,
+  onReloadStats,
+  onToast,
+  onAskKey,
 }: {
   query: string;
   onInspect: (gid: string) => void;
+  onReloadStats: () => void;
+  onToast: (msg: string, kind?: 'ok' | 'warn' | 'bad') => void;
+  onAskKey: () => void;
 }) {
   const [tier, setTier] = useState('');
   const [alive, setAlive] = useState(true);
@@ -18,6 +24,13 @@ export function GroupsPage({
   const [offset, setOffset] = useState(0);
   const [total, setTotal] = useState(0);
   const [rows, setRows] = useState<GroupRow[]>([]);
+  const [showAdd, setShowAdd] = useState(false);
+  const [nId, setNId] = useState('');
+  const [nPath, setNPath] = useState('');
+  const [nBase, setNBase] = useState('');
+  const [nTier, setNTier] = useState<'fast' | 'normal' | 'slow'>('normal');
+  const [nAcct, setNAcct] = useState('');
+  const [nKey, setNKey] = useState('');
   const limit = 50;
 
   useEffect(() => {
@@ -45,6 +58,37 @@ export function GroupsPage({
     void load();
   }, [load]);
 
+  const addGroup = async () => {
+    if (!nId.trim()) return onToast('请填写组 ID', 'warn');
+    if (!nBase.trim()) return onToast('请填写 Base URL', 'warn');
+    if (!getEntryKey()) {
+      onToast('请先设置网关入口密钥', 'warn');
+      onAskKey();
+      return;
+    }
+    try {
+      await post('/api/groups/new', {
+        id: nId.trim(),
+        base_url: nBase.trim(),
+        tier: nTier,
+        path: nPath.trim() || undefined,
+        account: nAcct.trim() || undefined,
+        key: nKey.trim() || undefined,
+      });
+      onToast(`已添加站点 ${nId.trim()}（写入前已自动备份）`);
+      setNId('');
+      setNPath('');
+      setNBase('');
+      setNAcct('');
+      setNKey('');
+      setShowAdd(false);
+      onReloadStats();
+      await load();
+    } catch (e: any) {
+      onToast(e?.message || '写入失败', 'bad');
+    }
+  };
+
   const from = total ? offset + 1 : 0;
   const to = Math.min(offset + limit, total);
 
@@ -71,7 +115,76 @@ export function GroupsPage({
         />
         <AppleCheckbox checked={alive} onChange={setAlive} label="仅可用" />
         <AppleCheckbox checked={enabled} onChange={setEnabled} label="仅启用" />
+        <button
+          type="button"
+          className={showAdd ? 'btn-apple-primary' : 'btn-apple-secondary'}
+          onClick={() => setShowAdd((v) => !v)}
+        >
+          <Plus size={13.5} /> 新增站点
+        </button>
       </div>
+
+      {showAdd && (
+        <div className="apple-card space-y-3 p-4">
+          <div className="flex items-center justify-between border-b border-hairline/65 pb-2.5">
+            <div>
+              <h3 className="text-[13.5px] font-semibold text-ink">新增上游站点</h3>
+              <p className="text-[11px] text-muted">自动创建配置备份后热写入，无需重启网关</p>
+            </div>
+            <SegmentedControl
+              value={nTier}
+              onChange={setNTier}
+              options={[
+                { value: 'fast', label: '快速' },
+                { value: 'normal', label: '普通' },
+                { value: 'slow', label: '慢速' },
+              ]}
+            />
+          </div>
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
+            <input
+              value={nId}
+              onChange={(e) => setNId(e.target.value)}
+              placeholder="组 ID（如 my_site）"
+              className="h-8 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
+            />
+            <input
+              value={nPath}
+              onChange={(e) => setNPath(e.target.value)}
+              placeholder="入口路径（留空取 /组ID）"
+              className="h-8 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
+            />
+            <input
+              value={nBase}
+              onChange={(e) => setNBase(e.target.value)}
+              placeholder="Base URL（https://.../v1）"
+              className="h-8 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500 lg:col-span-2"
+            />
+            <div className="flex gap-1.5">
+              <input
+                value={nAcct}
+                onChange={(e) => setNAcct(e.target.value)}
+                placeholder="账号名 (main)"
+                className="h-8 w-24 rounded-[9px] border border-hairline bg-elevated/75 px-2 text-[12px] text-ink outline-none focus:border-sky-500"
+              />
+              <input
+                value={nKey}
+                onChange={(e) => setNKey(e.target.value)}
+                placeholder="sk-..."
+                className="h-8 min-w-0 flex-1 rounded-[9px] border border-hairline bg-elevated/75 px-2 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
+              />
+            </div>
+          </div>
+          <div className="flex justify-end gap-2">
+            <button type="button" className="btn-apple-ghost text-[12px]" onClick={() => setShowAdd(false)}>
+              取消
+            </button>
+            <button type="button" className="btn-apple-primary" onClick={() => void addGroup()}>
+              确认写入配置
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="apple-card overflow-hidden">
         <div className="max-h-[calc(100vh-225px)] overflow-auto">

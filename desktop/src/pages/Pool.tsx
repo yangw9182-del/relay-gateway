@@ -156,13 +156,14 @@ export function PoolPage({
     await load();
   };
 
-  const runEgressTest = async () => {
+  const runEgressTest = async (explicitProxy?: string) => {
     setProbingEgress(true);
     try {
       const r = await post<{ results?: typeof probeRows }>('/api/proxy/test', {
         url: probeUrl.trim() || 'https://www.cloudflare.com/cdn-cgi/trace',
-        region: probeRegion || undefined,
-        count: probeCount,
+        proxy: explicitProxy || undefined,
+        region: explicitProxy ? undefined : probeRegion || undefined,
+        count: explicitProxy ? 1 : probeCount,
       });
       const rows = r.results || [];
       setProbeRows(rows);
@@ -370,12 +371,12 @@ export function PoolPage({
       <div className="apple-card overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline/70 px-4 py-3">
           <div>
-            <h3 className="text-[14px] font-semibold text-ink">出口穿透 / URL 实测</h3>
+            <h3 className="text-[14px] font-semibold text-ink">活跃出口节点与 URL 穿透实测</h3>
             <p className="text-[11.5px] text-muted">
-              验证代理出口真实 IP、Cloudflare Trace、国家归属及任意目标站连通性
+              支持 Cloudflare Trace / 任意目标 URL 实测，或点击样本行直接单条验通
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex items-center gap-2">
             {[
               { label: 'CF Trace', url: 'https://www.cloudflare.com/cdn-cgi/trace' },
               { label: 'IP-API', url: 'http://ip-api.com/json/?fields=status,country,countryCode,query,isp' },
@@ -389,9 +390,12 @@ export function PoolPage({
                 {p.label}
               </button>
             ))}
+            <span className="text-[11.5px] text-muted">
+              末次测速 {s?.last_verify ? fmtClock(s.last_verify * 1000) : '—'}
+            </span>
           </div>
         </div>
-        <div className="space-y-3 p-4">
+        <div className="space-y-3 border-b border-hairline/70 bg-elevated/35 p-3.5">
           <div className="flex flex-wrap items-center gap-2">
             <input
               value={probeUrl}
@@ -417,7 +421,7 @@ export function PoolPage({
             >
               {[1, 3, 5, 10].map((n) => (
                 <option key={n} value={n}>
-                  测 {n} 个节点
+                  抽测 {n} 个节点
                 </option>
               ))}
             </select>
@@ -427,19 +431,19 @@ export function PoolPage({
               disabled={probingEgress}
               onClick={() => void runEgressTest()}
             >
-              {probingEgress ? '探测中…' : '立即实测'}
+              {probingEgress ? '探测中…' : '批量实测'}
             </button>
           </div>
           {probeRows.length > 0 && (
-            <div className="max-h-[210px] overflow-auto rounded-lg border border-hairline/70">
+            <div className="max-h-[180px] overflow-auto rounded-lg border border-hairline/70 bg-surface">
               <table className="w-full border-collapse text-[12px]">
                 <thead>
                   <tr className="border-b border-hairline/75 text-left text-[11px] font-semibold text-muted">
-                    <th className="bg-surface px-3 py-1.5">代理节点</th>
-                    <th className="bg-surface px-2 py-1.5">状态</th>
-                    <th className="bg-surface px-2 py-1.5 text-right">耗时</th>
-                    <th className="bg-surface px-2 py-1.5">出口 IP / 国家</th>
-                    <th className="bg-surface px-3 py-1.5">信息 / 错误</th>
+                    <th className="px-3 py-1.5">代理节点</th>
+                    <th className="px-2 py-1.5">状态</th>
+                    <th className="px-2 py-1.5 text-right">耗时</th>
+                    <th className="px-2 py-1.5">出口 IP / 国家</th>
+                    <th className="px-3 py-1.5">信息 / 错误</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -462,15 +466,6 @@ export function PoolPage({
               </table>
             </div>
           )}
-        </div>
-      </div>
-
-      <div className="apple-card overflow-hidden">
-        <div className="flex items-center justify-between border-b border-hairline/70 px-4 py-3">
-          <h3 className="text-[14px] font-semibold text-ink">活跃出口节点样本</h3>
-          <span className="text-[11.5px] text-muted">
-            末次测速 {s?.last_verify ? fmtClock(s.last_verify * 1000) : '—'}
-          </span>
         </div>
         <div className="max-h-[380px] overflow-auto">
           {!(data?.samples || []).length ? (
@@ -517,7 +512,15 @@ export function PoolPage({
                       </td>
                       <td className="px-3 py-2 text-right tabular-nums text-muted">{fmtInt(r.fail_streak)}</td>
                       <td className="max-w-[140px] truncate px-3 py-2 text-muted">{r.source || ''}</td>
-                      <td className="px-4 py-2 text-right">
+                      <td className="px-4 py-2 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          className="btn-apple-ghost mr-1 text-[11.5px] text-sky-500"
+                          disabled={probingEgress}
+                          onClick={() => void runEgressTest(r.url)}
+                        >
+                          实测
+                        </button>
                         <button
                           type="button"
                           className="btn-apple-ghost text-[11.5px]"

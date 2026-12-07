@@ -359,7 +359,13 @@ export default function App() {
                 />
               )}
               {view === 'groups' && (
-                <GroupsPage query={globalQuery} onInspect={(gid) => setInspGid(gid)} />
+                <GroupsPage
+                  query={globalQuery}
+                  onInspect={(gid) => setInspGid(gid)}
+                  onReloadStats={() => void loadStats()}
+                  onToast={toast}
+                  onAskKey={askKey}
+                />
               )}
               {view === 'accounts' && (
                 <AccountsPage

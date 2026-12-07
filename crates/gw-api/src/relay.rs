@@ -285,16 +285,18 @@ fn make_encoder(wire: Wire, model: &str, mask: Option<MaskMap>) -> Option<(Box<d
 }
 
 /// 通用协议无关转发核心：一份选号与重试逻辑，服务五种客户端协议。
-pub async fn relay_any(
+struct ScopedGate {
+    scoped_id: Option<String>,
+    scoped_groups: Vec<String>,
+    scoped_models: Vec<String>,
+}
+
+fn gate_request(
     ctx: &Ctx,
     gid: Option<&str>,
     headers: &HeaderMap,
-    raw: Bytes,
     wire: Wire,
-    model_hint: Option<&str>,
-    force_stream: Option<bool>,
-) -> Response {
-    let t_req = Instant::now();
+) -> Result<ScopedGate, Response> {
     let key = bearer(headers);
     let auth = ctx.authorize_readonly(&key);
     let (scoped_id, scoped_groups, scoped_models) = match auth {
@@ -305,31 +307,79 @@ pub async fn relay_any(
             allowed_models,
         } => (Some(id), allowed_groups, allowed_models),
         SubKeyAuth::QuotaExceeded { limit } => {
-            return wire_error(
+            return Err(wire_error(
                 wire,
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate",
                 format!("子密钥当日配额已用尽（上限 {limit} 次）"),
-            );
+            ));
         }
         SubKeyAuth::Expired => {
-            return wire_error(wire, StatusCode::UNAUTHORIZED, "auth", "子密钥已过期");
+            return Err(wire_error(wire, StatusCode::UNAUTHORIZED, "auth", "子密钥已过期"));
         }
         SubKeyAuth::Invalid => {
-            return wire_error(wire, StatusCode::UNAUTHORIZED, "auth", "invalid api key");
+            return Err(wire_error(wire, StatusCode::UNAUTHORIZED, "auth", "invalid api key"));
         }
     };
-
     if let (Some(req_gid), false) = (gid, scoped_groups.is_empty()) {
         if !scoped_groups.iter().any(|g| g == req_gid) {
-            return wire_error(
+            return Err(wire_error(
                 wire,
                 StatusCode::FORBIDDEN,
                 "auth",
                 format!("当前子密钥未授权访问组 {req_gid}"),
-            );
+            ));
         }
     }
+    Ok(ScopedGate {
+        scoped_id,
+        scoped_groups,
+        scoped_models,
+    })
+}
+
+fn check_model_and_consume(
+    ctx: &Ctx,
+    gate: &ScopedGate,
+    model: &str,
+    wire: Wire,
+) -> Result<(), Response> {
+    if !KeyStore::model_allowed(&gate.scoped_models, model) {
+        return Err(wire_error(
+            wire,
+            StatusCode::FORBIDDEN,
+            "model",
+            format!("当前子密钥不允许访问模型 {model}"),
+        ));
+    }
+    if let Some(ref sk_id) = gate.scoped_id {
+        if let Err(limit) = ctx.subkeys.consume(sk_id) {
+            return Err(wire_error(
+                wire,
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate",
+                format!("子密钥当日配额已用尽（上限 {limit} 次）"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub async fn relay_any(
+    ctx: &Ctx,
+    gid: Option<&str>,
+    headers: &HeaderMap,
+    raw: Bytes,
+    wire: Wire,
+    model_hint: Option<&str>,
+    force_stream: Option<bool>,
+) -> Response {
+    let t_req = Instant::now();
+    let gate = match gate_request(ctx, gid, headers, wire) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let scoped_groups = &gate.scoped_groups;
 
     ctx.state
         .last_client_ts
@@ -387,24 +437,8 @@ pub async fn relay_any(
         );
     }
 
-    if !KeyStore::model_allowed(&scoped_models, &model) {
-        return wire_error(
-            wire,
-            StatusCode::FORBIDDEN,
-            "model",
-            format!("当前子密钥不允许访问模型 {model}"),
-        );
-    }
-
-    if let Some(ref sk_id) = scoped_id {
-        if let Err(limit) = ctx.subkeys.consume(sk_id) {
-            return wire_error(
-                wire,
-                StatusCode::TOO_MANY_REQUESTS,
-                "rate",
-                format!("子密钥当日配额已用尽（上限 {limit} 次）"),
-            );
-        }
+    if let Err(resp) = check_model_and_consume(ctx, &gate, &model, wire) {
+        return resp;
     }
 
     // 内存态可选隐私脱敏
@@ -923,10 +957,11 @@ fn gemini_count_tokens(val: &Value) -> u64 {
 
 /// 透传型端点共用转发：`/v1/embeddings` 与 `/v1/rerank`。
 /// 上游明确返回 404/405/501 时严格回 `501 Not Implemented`（绝不返回假向量）。
-async fn relay_passthrough(ctx: &Ctx, headers: &HeaderMap, raw: Bytes, suffix: &str) -> Response {
-    if !ctx.authorize(&bearer(headers)) {
-        return api_error(StatusCode::UNAUTHORIZED, "auth", "invalid api key");
-    }
+async fn relay_passthrough(ctx: &Ctx, gid: Option<&str>, headers: &HeaderMap, raw: Bytes, suffix: &str) -> Response {
+    let gate = match gate_request(ctx, gid, headers, Wire::Chat) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
     let val: Value = match serde_json::from_slice(&raw) {
         Ok(v) => v,
         Err(e) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("JSON 解析失败：{e}")),
@@ -940,9 +975,14 @@ async fn relay_passthrough(ctx: &Ctx, headers: &HeaderMap, raw: Bytes, suffix: &
     if model.is_empty() {
         return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", "缺少 model 字段");
     }
+    if let Err(resp) = check_model_and_consume(ctx, &gate, &model, Wire::Chat) {
+        return resp;
+    }
 
     let snap = ctx.registry.snapshot();
+    let effective_gid = gid.or_else(|| (gate.scoped_groups.len() == 1).then(|| gate.scoped_groups[0].as_str()));
     let mut ctxp = PickCtx::new(model.clone(), String::new());
+    ctxp.restrict_gid = effective_gid.map(str::to_string);
     let mut unsupported_hits = 0usize;
     for _ in 0..8 {
         let Ok(Some(picked)) = picker::pick(&snap, &ctx.state, &mut ctxp) else {
@@ -1006,11 +1046,21 @@ async fn relay_passthrough(ctx: &Ctx, headers: &HeaderMap, raw: Bytes, suffix: &
 }
 
 pub async fn embeddings(State(ctx): State<Ctx>, headers: HeaderMap, body: Bytes) -> Response {
-    relay_passthrough(&ctx, &headers, body, "embeddings").await
+    relay_passthrough(&ctx, None, &headers, body, "embeddings").await
 }
 
 pub async fn rerank(State(ctx): State<Ctx>, headers: HeaderMap, body: Bytes) -> Response {
-    relay_passthrough(&ctx, &headers, body, "rerank").await
+    relay_passthrough(&ctx, None, &headers, body, "rerank").await
+}
+
+pub async fn passthrough_for_group(
+    ctx: &Ctx,
+    gid: Option<&str>,
+    headers: &HeaderMap,
+    body: Bytes,
+    suffix: &str,
+) -> Response {
+    relay_passthrough(ctx, gid, headers, body, suffix).await
 }
 
 /// 保持兼容的重导出（供旧调用点/测试引用）。
