@@ -14,6 +14,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 
+use gw_api::app::{
+    cli_arg as arg, discover_config_path, remember_config_path, resolve_sibling,
+};
 use gw_api::{App, AppConfig, Ctx};
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -41,25 +44,6 @@ struct DesktopState {
     maximized_before_hide: AtomicBool,
 }
 
-fn arg(name: &str) -> Option<String> {
-    let want = name.trim_start_matches('-');
-    let args: Vec<String> = std::env::args().collect();
-    let mut i = 0;
-    while i < args.len() {
-        let cur = args[i].trim_start_matches('-');
-        if let Some(v) = cur.strip_prefix(&format!("{want}=")) {
-            return Some(v.to_string());
-        }
-        if cur == want {
-            if let Some(v) = args.get(i + 1) {
-                return Some(v.clone());
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
 fn base_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
@@ -67,30 +51,79 @@ fn base_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn resolve(name: &str, fallback: &str) -> PathBuf {
-    if let Some(p) = arg(&format!("--{name}")) {
-        let p = PathBuf::from(p);
-        if p.exists() {
-            return p;
+/// 当所有自动发现路径都找不到 `gateway_config.json` 时，弹窗让用户挑选一次并记忆路径。
+fn pick_config_file_dialog() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct OpenFileNameW {
+            l_struct_size: u32,
+            hwnd_owner: isize,
+            h_instance: isize,
+            lpstr_filter: *const u16,
+            lpstr_custom_filter: *mut u16,
+            n_max_custom_filter: u32,
+            n_filter_index: u32,
+            lpstr_file: *mut u16,
+            n_max_file: u32,
+            lpstr_file_title: *mut u16,
+            n_max_file_title: u32,
+            lpstr_initial_dir: *const u16,
+            lpstr_title: *const u16,
+            flags: u32,
+            n_file_offset: u16,
+            n_file_extension: u16,
+            lpstr_def_ext: *const u16,
+            l_cust_data: isize,
+            lpfn_hook: isize,
+            lp_template_name: *const u16,
+            pv_reserved: isize,
+            dw_reserved: u32,
+            flags_ex: u32,
         }
-        let alt = base_dir().join(&p);
-        return if alt.exists() { alt } else { p };
-    }
-    let cwd = PathBuf::from(fallback);
-    if cwd.exists() {
-        return cwd;
-    }
-    let mut dir = base_dir();
-    for _ in 0..6 {
-        let p = dir.join(fallback);
-        if p.exists() {
-            return p;
+        #[link(name = "comdlg32")]
+        extern "system" {
+            fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
         }
-        if !dir.pop() {
-            break;
+        let filter: Vec<u16> = "Relay Gateway Config (gateway_config.json)\0gateway_config.json;*.json\0All Files (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+        let title: Vec<u16> = "请选择 gateway_config.json 配置文件\0".encode_utf16().collect();
+        let mut file_buf = vec![0u16; 1024];
+        let mut ofn = OpenFileNameW {
+            l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+            hwnd_owner: 0,
+            h_instance: 0,
+            lpstr_filter: filter.as_ptr(),
+            lpstr_custom_filter: std::ptr::null_mut(),
+            n_max_custom_filter: 0,
+            n_filter_index: 1,
+            lpstr_file: file_buf.as_mut_ptr(),
+            n_max_file: file_buf.len() as u32,
+            lpstr_file_title: std::ptr::null_mut(),
+            n_max_file_title: 0,
+            lpstr_initial_dir: std::ptr::null(),
+            lpstr_title: title.as_ptr(),
+            flags: 0x0008_1800, // OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: std::ptr::null(),
+            l_cust_data: 0,
+            lpfn_hook: 0,
+            lp_template_name: std::ptr::null(),
+            pv_reserved: 0,
+            dw_reserved: 0,
+            flags_ex: 0,
+        };
+        let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+        if ok != 0 {
+            let len = file_buf.iter().position(|&c| c == 0).unwrap_or(0);
+            if len > 0 {
+                return Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..len])));
+            }
         }
     }
-    cwd
+    None
 }
 
 fn free_port(preferred: u16) -> u16 {
@@ -289,7 +322,22 @@ fn main() -> anyhow::Result<()> {
             "--js-flags=--max-old-space-size=96 --disable-features=msSmartScreenProtection,Translate,CalculateNativeWinOcclusion",
         );
     }
-    let config_path = resolve("config", "gateway_config.json");
+    let exe_dir = base_dir();
+    let mut config_path = discover_config_path(arg("config"), &exe_dir);
+    if !config_path.is_file() {
+        if let Some(picked) = pick_config_file_dialog() {
+            config_path = picked;
+        }
+    }
+    if config_path.is_file() {
+        remember_config_path(&config_path);
+    } else {
+        show_fatal(&format!(
+            "未找到 gateway_config.json（已查找当前目录、启动目录及桌面文件夹）。\n\n可通过命令行指定：relay-gateway.exe --config <你的配置路径>。\n当前尝试路径：{}",
+            config_path.display()
+        ));
+        return Ok(());
+    }
     init_logging(&config_path);
 
     let port = arg("port")
@@ -299,11 +347,11 @@ fn main() -> anyhow::Result<()> {
     let listen = format!("127.0.0.1:{port}");
 
     let cfg = AppConfig {
+        checkin_config: resolve_sibling(&config_path, &exe_dir, arg("checkin-config"), "checkin_config.json", false),
+        checkin_state: resolve_sibling(&config_path, &exe_dir, arg("checkin-state"), "checkin_state.json", false),
+        proxy_db: resolve_sibling(&config_path, &exe_dir, arg("proxy-db"), "proxy_rust.db", true),
+        caps_dir: resolve_sibling(&config_path, &exe_dir, arg("caps-dir"), "chat_caps.d", false),
         config_path: config_path.clone(),
-        checkin_config: resolve("checkin-config", "checkin_config.json"),
-        checkin_state: resolve("checkin-state", "checkin_state.json"),
-        proxy_db: resolve("proxy-db", "proxy_rust.db"),
-        caps_dir: resolve("caps-dir", "chat_caps.d"),
         listen: listen.clone(),
     };
 

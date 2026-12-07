@@ -196,3 +196,245 @@ pub struct AppConfig {
     pub caps_dir: std::path::PathBuf,
     pub listen: String,
 }
+
+/// 解析命令行参数（支持 `--name val` 与 `--name=val`）。
+pub fn cli_arg(name: &str) -> Option<String> {
+    let want = name.trim_start_matches('-');
+    let args: Vec<String> = std::env::args().collect();
+    let mut i = 0;
+    while i < args.len() {
+        let cur = args[i].trim_start_matches('-');
+        if let Some(v) = cur.strip_prefix(&format!("{want}=")) {
+            return Some(v.to_string());
+        }
+        if cur == want {
+            if let Some(v) = args.get(i + 1) {
+                return Some(v.clone());
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn last_config_marker() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            return Some(PathBuf::from(local).join("RelayGateway").join("last_config_path.txt"));
+        }
+    }
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".relay_gateway_last_config"))
+}
+
+/// 记录最近成功使用的配置文件路径，便于下次从任意目录双击 exe 直接启动。
+pub fn remember_config_path(path: &Path) {
+    if !path.is_file() {
+        return;
+    }
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    // Windows canonicalize 会有 `\\?\` 前缀，去掉以免写入脚本/UI 难看
+    let text = abs.to_string_lossy();
+    let clean = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    if let Some(marker) = last_config_marker() {
+        if let Some(parent) = marker.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(marker, clean.as_bytes());
+    }
+}
+
+#[cfg(windows)]
+fn windows_desktop_dir() -> Option<PathBuf> {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetFolderPathW(
+            hwnd: isize,
+            csidl: i32,
+            h_token: isize,
+            dw_flags: u32,
+            psz_path: *mut u16,
+        ) -> i32;
+    }
+    const CSIDL_DESKTOPDIRECTORY: i32 = 0x0010;
+    let mut buf = [0u16; 260];
+    let hr = unsafe { SHGetFolderPathW(0, CSIDL_DESKTOPDIRECTORY, 0, 0, buf.as_mut_ptr()) };
+    if hr == 0 {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        if len > 0 {
+            return Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
+        }
+    }
+    std::env::var_os("USERPROFILE").map(|u| PathBuf::from(u).join("Desktop"))
+}
+
+#[cfg(not(windows))]
+fn windows_desktop_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Desktop"))
+}
+
+fn is_backup_dir_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    name.contains("备份") || lower.contains("backup") || lower.contains(".bak")
+}
+
+/// 在一组目录（含各自 1 层子目录）中挑出最佳 `gateway_config.json`（优先非备份目录，再按修改时间/文件大小）。
+pub fn pick_best_config_in_roots(roots: &[PathBuf]) -> Option<PathBuf> {
+    let mut primary: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    let mut fallback: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+
+    let push_cand = |p: PathBuf, is_backup: bool, prim: &mut Vec<_>, fall: &mut Vec<_>| {
+        if let Ok(meta) = std::fs::metadata(&p) {
+            if meta.is_file() {
+                let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                let sz = meta.len();
+                if is_backup {
+                    fall.push((mtime, sz, p));
+                } else {
+                    prim.push((mtime, sz, p));
+                }
+            }
+        }
+    };
+
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        push_cand(root.join("gateway_config.json"), false, &mut primary, &mut fallback);
+        if let Ok(rd) = std::fs::read_dir(root) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                let fname = ent.file_name();
+                let dname = fname.to_string_lossy();
+                let bak = is_backup_dir_name(&dname);
+                push_cand(p.join("gateway_config.json"), bak, &mut primary, &mut fallback);
+            }
+        }
+    }
+
+    let mut chosen = if !primary.is_empty() { primary } else { fallback };
+    chosen.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    chosen.into_iter().next().map(|x| x.2)
+}
+
+/// 自动发现 `gateway_config.json`：CLI `--config` > 环境变量 > CWD > exe 向上 6 层 > 上次记忆路径 > 桌面/文档子目录。
+pub fn discover_config_path(explicit: Option<String>, exe_dir: &Path) -> PathBuf {
+    if let Some(p) = explicit {
+        let pb = PathBuf::from(&p);
+        if pb.exists() {
+            return pb;
+        }
+        let alt = exe_dir.join(&pb);
+        return if alt.exists() { alt } else { pb };
+    }
+    if let Ok(env_p) = std::env::var("RELAY_GATEWAY_CONFIG") {
+        let pb = PathBuf::from(env_p.trim());
+        if pb.is_file() {
+            return pb;
+        }
+    }
+    let cwd = PathBuf::from("gateway_config.json");
+    if cwd.is_file() {
+        return cwd;
+    }
+    let mut dir = exe_dir.to_path_buf();
+    for _ in 0..6 {
+        let p = dir.join("gateway_config.json");
+        if p.is_file() {
+            return p;
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+    if let Some(marker) = last_config_marker() {
+        if let Ok(raw) = std::fs::read_to_string(marker) {
+            let pb = PathBuf::from(raw.trim());
+            if pb.is_file() {
+                return pb;
+            }
+        }
+    }
+    let mut roots = Vec::new();
+    if let Some(d) = windows_desktop_dir() {
+        roots.push(d);
+    }
+    if let Some(up) = std::env::var_os("USERPROFILE") {
+        let up = PathBuf::from(up);
+        roots.push(up.join("Desktop"));
+        roots.push(up.join("Documents"));
+    }
+    if let Some(found) = pick_best_config_in_roots(&roots) {
+        return found;
+    }
+    cwd
+}
+
+/// 解析与 `gateway_config.json` 同目录的附属配置/状态文件路径。
+pub fn resolve_sibling(
+    config_path: &Path,
+    exe_dir: &Path,
+    explicit: Option<String>,
+    name: &str,
+    prefer_config_dir_even_if_missing: bool,
+) -> PathBuf {
+    if let Some(p) = explicit {
+        let pb = PathBuf::from(&p);
+        if pb.exists() {
+            return pb;
+        }
+        let alt = exe_dir.join(&pb);
+        return if alt.exists() { alt } else { pb };
+    }
+    if let Some(cfg_dir) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let sib = cfg_dir.join(name);
+        if sib.exists() || prefer_config_dir_even_if_missing {
+            return sib;
+        }
+    }
+    let cwd = PathBuf::from(name);
+    if cwd.exists() {
+        return cwd;
+    }
+    let mut dir = exe_dir.to_path_buf();
+    for _ in 0..6 {
+        let p = dir.join(name);
+        if p.exists() {
+            return p;
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+    cwd
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{pick_best_config_in_roots, resolve_sibling};
+    use std::path::Path;
+
+    #[test]
+    fn prefers_non_backup_dir_on_discovery() {
+        let base = std::env::temp_dir().join(format!("rg_disc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let bak = base.join("代理IP工具_备份_20260904");
+        let main = base.join("代理IP工具");
+        std::fs::create_dir_all(&bak).unwrap();
+        std::fs::create_dir_all(&main).unwrap();
+        std::fs::write(bak.join("gateway_config.json"), b"{}").unwrap();
+        std::fs::write(main.join("gateway_config.json"), b"{\"groups\":{}}").unwrap();
+
+        let picked = pick_best_config_in_roots(&[base.clone()]).expect("found config");
+        assert_eq!(picked, main.join("gateway_config.json"));
+
+        let sib = resolve_sibling(&picked, Path::new("."), None, "proxy_rust.db", true);
+        assert_eq!(sib, main.join("proxy_rust.db"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

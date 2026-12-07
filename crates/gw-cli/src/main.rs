@@ -4,6 +4,9 @@ use std::path::PathBuf;
 #[cfg(feature = "memprof")]
 use std::sync::Arc;
 
+use gw_api::app::{
+    cli_arg as arg, discover_config_path, remember_config_path, resolve_sibling,
+};
 use gw_api::{App, AppConfig};
 
 #[cfg(feature = "memprof")]
@@ -13,57 +16,12 @@ use gw_runtime::memprof;
 #[global_allocator]
 static ALLOC: memprof::Count = memprof::Count;
 
-/// 取命令行参数。`--port 8080` 与 `--port=8080` 都认，
-/// 且不区分是否带前导 `--`（早期实现只认不带横线的写法，导致 `--listen` 被静默忽略）。
-fn arg(name: &str) -> Option<String> {
-    let want = name.trim_start_matches('-');
-    let args: Vec<String> = std::env::args().collect();
-    let mut i = 0;
-    while i < args.len() {
-        let cur = args[i].trim_start_matches('-');
-        // `--port=8080`
-        if let Some(v) = cur.strip_prefix(&format!("{want}=")) {
-            return Some(v.to_string());
-        }
-        // `--port 8080`
-        if cur == want {
-            if let Some(v) = args.get(i + 1) {
-                return Some(v.clone());
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
 /// 默认在自身目录找配置：exe 双击启动时工作目录不可靠。
 fn base_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|p| p.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."))
-}
-
-fn resolve(name: &str, fallback: &str) -> PathBuf {
-    if let Some(p) = arg(&format!("--{name}")) {
-        return PathBuf::from(p);
-    }
-    let cwd = PathBuf::from(fallback);
-    if cwd.exists() {
-        return cwd;
-    }
-    // exe 同目录、再上一层（target/release 或打包目录）
-    let mut dir = base_dir();
-    for _ in 0..6 {
-        let p = dir.join(fallback);
-        if p.exists() {
-            return p;
-        }
-        if !dir.pop() {
-            break;
-        }
-    }
-    cwd
 }
 
 fn main() -> anyhow::Result<()> {
@@ -75,12 +33,18 @@ fn main() -> anyhow::Result<()> {
         )
         .try_init();
 
+    let exe_dir = base_dir();
+    let config_path = discover_config_path(arg("config"), &exe_dir);
+    if config_path.is_file() {
+        remember_config_path(&config_path);
+    }
+
     let cfg = AppConfig {
-        config_path: resolve("config", "gateway_config.json"),
-        checkin_config: resolve("checkin-config", "checkin_config.json"),
-        checkin_state: resolve("checkin-state", "checkin_state.json"),
-        proxy_db: resolve("proxy-db", "proxy_rust.db"),
-        caps_dir: resolve("caps-dir", "chat_caps.d"),
+        checkin_config: resolve_sibling(&config_path, &exe_dir, arg("checkin-config"), "checkin_config.json", false),
+        checkin_state: resolve_sibling(&config_path, &exe_dir, arg("checkin-state"), "checkin_state.json", false),
+        proxy_db: resolve_sibling(&config_path, &exe_dir, arg("proxy-db"), "proxy_rust.db", true),
+        caps_dir: resolve_sibling(&config_path, &exe_dir, arg("caps-dir"), "chat_caps.d", false),
+        config_path,
         listen: arg("listen").unwrap_or_else(|| "127.0.0.1:8788".into()),
     };
 
