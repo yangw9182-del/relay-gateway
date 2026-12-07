@@ -244,6 +244,30 @@ pub fn request_to_chat(body: &Value) -> Result<Value, String> {
     if let Some(v) = src.get("stop_sequences") {
         out.insert("stop".into(), v.clone());
     }
+    if let Some(uid) = src
+        .get("metadata")
+        .and_then(|m| m.get("user_id"))
+        .and_then(Value::as_str)
+    {
+        if !uid.trim().is_empty() {
+            out.insert("user".into(), json!(uid.trim()));
+        }
+    }
+    if let Some(th) = src.get("thinking") {
+        if th.get("type").and_then(Value::as_str) == Some("enabled") {
+            let budget = th.get("budget_tokens").and_then(Value::as_u64).unwrap_or(8192);
+            let effort = if budget >= 16_000 {
+                "high"
+            } else if budget >= 4_000 {
+                "medium"
+            } else {
+                "low"
+            };
+            out.insert("reasoning_effort".into(), json!(effort));
+        } else if th.get("type").and_then(Value::as_str) == Some("adaptive") {
+            out.insert("reasoning_effort".into(), json!("high"));
+        }
+    }
     out.insert(
         "stream".into(),
         Value::Bool(src.get("stream").and_then(Value::as_bool).unwrap_or(false)),
@@ -542,7 +566,7 @@ impl StreamEncoder for AnthropicStreamEncoder {
                 if let Some(nm) = name_opt.filter(|s| !s.is_empty()) {
                     blk.name = nm.to_string();
                 }
-                if !blk.started {
+                if !blk.started && (!blk.name.is_empty() || args_opt.is_some()) {
                     blk.started = true;
                     let sb = json!({
                         "type": "content_block_start",

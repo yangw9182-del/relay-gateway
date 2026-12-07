@@ -33,6 +33,13 @@ fn re_bearer() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| Regex::new(r"(?i)Bearer\s+([A-Za-z0-9._-]{24,})").expect("bearer regex"))
 }
+fn re_jwt() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        Regex::new(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
+            .expect("jwt regex")
+    })
+}
 fn re_email() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
@@ -102,6 +109,11 @@ impl MaskMap {
         s = re_secret()
             .replace_all(&s, |caps: &regex::Captures| self.intern("SECRET", &caps[0]))
             .into_owned();
+        if s.contains("eyJ") {
+            s = re_jwt()
+                .replace_all(&s, |caps: &regex::Captures| self.intern("JWT", &caps[0]))
+                .into_owned();
+        }
         if s.contains('@') {
             s = re_email()
                 .replace_all(&s, |caps: &regex::Captures| {
@@ -192,6 +204,53 @@ impl MaskMap {
     }
 }
 
+/// 跨分片 SSE 解敏器：当上游按 token 流式吐字把 `{{SECRET_xxxxxxxx}}` 拆成多个 chunk 时，
+/// 缓存尾部未闭合的 `{{...` 前缀（最多 32 字节），拼齐闭合 `}}` 后再解敏下发。
+#[derive(Default)]
+pub struct SseDeltaUnmasker {
+    carry: String,
+}
+
+impl SseDeltaUnmasker {
+    pub fn process_chunk(&mut self, map: &MaskMap, data_json: &str) -> String {
+        if map.reverse.is_empty() && self.carry.is_empty() {
+            return data_json.to_string();
+        }
+        let Ok(mut val) = serde_json::from_str::<Value>(data_json) else {
+            return map.unmask_str(data_json);
+        };
+        let Some(content_slot) = val.pointer_mut("/choices/0/delta/content") else {
+            map.unmask_value(&mut val);
+            return val.to_string();
+        };
+        if let Some(chunk) = content_slot.as_str() {
+            let mut combined = String::with_capacity(self.carry.len() + chunk.len());
+            combined.push_str(&self.carry);
+            combined.push_str(chunk);
+            self.carry.clear();
+
+            if let Some(pos) = combined.rfind("{{") {
+                let tail = &combined[pos..];
+                if !tail.contains("}}") && tail.len() <= 32 {
+                    self.carry = tail.to_string();
+                    combined.truncate(pos);
+                }
+            }
+            *content_slot = Value::String(map.unmask_str(&combined));
+        }
+        map.unmask_value(&mut val);
+        val.to_string()
+    }
+
+    pub fn flush(&mut self, map: &MaskMap) -> Option<String> {
+        if self.carry.is_empty() {
+            return None;
+        }
+        let rest = std::mem::take(&mut self.carry);
+        Some(map.unmask_str(&rest))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,5 +278,34 @@ mod tests {
             restored,
             "use sk-live1234567890abcdef123 and alice@corp.io not bob@example.com"
         );
+    }
+
+    #[test]
+    fn sse_delta_unmasker_handles_split_tag_across_chunks() {
+        let mut m = MaskMap::default();
+        let masked = m.mask_str("secret sk-live1234567890abcdef123!");
+        let tag_start = masked.find("{{").unwrap();
+        let tag_end = masked.find("}}").unwrap() + 2;
+        let tag = &masked[tag_start..tag_end];
+        let p1 = &tag[..5];
+        let p2 = &tag[5..];
+
+        let mut u = SseDeltaUnmasker::default();
+        let out1 = u.process_chunk(
+            &m,
+            &json!({"choices":[{"delta":{"content": format!("ok {p1}")}}]}).to_string(),
+        );
+        let out2 = u.process_chunk(
+            &m,
+            &json!({"choices":[{"delta":{"content": format!("{p2}!")}}]}).to_string(),
+        );
+        let v1: Value = serde_json::from_str(&out1).unwrap();
+        let v2: Value = serde_json::from_str(&out2).unwrap();
+        let merged = format!(
+            "{}{}",
+            v1["choices"][0]["delta"]["content"].as_str().unwrap(),
+            v2["choices"][0]["delta"]["content"].as_str().unwrap()
+        );
+        assert_eq!(merged, "ok sk-live1234567890abcdef123!");
     }
 }

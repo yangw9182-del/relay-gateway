@@ -27,7 +27,7 @@ use serde_json::{json, Map, Value};
 use crate::app::{App, Ctx};
 use crate::bridge;
 use crate::keys::{KeyStore, SubKeyAuth};
-use crate::mask::MaskMap;
+use crate::mask::{MaskMap, SseDeltaUnmasker};
 
 /// 单次请求的尝试上限（与 Python 版 `max(n_acc+2, min(total_acc, 80))` 同构）。
 fn max_attempts(n_acc: usize, total_acc: usize) -> usize {
@@ -85,9 +85,10 @@ impl Drop for InflightDropGuard {
     }
 }
 
-/// Chat 直通流（仅带 Drop 守卫与可选流内解敏）。
+/// Chat 直通流（带 Drop 守卫与跨分片流内解敏）。
 struct ChatUnmaskEncoder {
     mask: MaskMap,
+    delta_unmask: SseDeltaUnmasker,
     done: bool,
 }
 
@@ -98,9 +99,19 @@ impl StreamEncoder for ChatUnmaskEncoder {
         }
         if ev.is_done() {
             self.done = true;
-            return vec![frame(None, "[DONE]")];
+            let mut out = Vec::new();
+            if let Some(rest) = self.delta_unmask.flush(&self.mask) {
+                if !rest.is_empty() {
+                    let tail_ev = json!({
+                        "choices": [{"index": 0, "delta": {"content": rest}, "finish_reason": Value::Null}]
+                    });
+                    out.push(frame(None, &tail_ev.to_string()));
+                }
+            }
+            out.push(frame(None, "[DONE]"));
+            return out;
         }
-        let unmasked = self.mask.unmask_str(&ev.data);
+        let unmasked = self.delta_unmask.process_chunk(&self.mask, &ev.data);
         let ev_name = if ev.event.is_empty() {
             None
         } else {
@@ -110,7 +121,20 @@ impl StreamEncoder for ChatUnmaskEncoder {
     }
 
     fn finish(&mut self) -> Vec<Bytes> {
-        Vec::new()
+        let mut out = Vec::new();
+        if !self.done {
+            if let Some(rest) = self.delta_unmask.flush(&self.mask) {
+                if !rest.is_empty() {
+                    let tail_ev = json!({
+                        "choices": [{"index": 0, "delta": {"content": rest}, "finish_reason": Value::Null}]
+                    });
+                    out.push(frame(None, &tail_ev.to_string()));
+                }
+            }
+            out.push(frame(None, "[DONE]"));
+            self.done = true;
+        }
+        out
     }
 }
 
@@ -120,6 +144,7 @@ struct StreamAdapterState {
     sse: SseBuffer,
     encoder: Box<dyn StreamEncoder>,
     mask: Option<MaskMap>,
+    delta_unmask: SseDeltaUnmasker,
     pending: VecDeque<Bytes>,
     upstream_done: bool,
     _guard: InflightDropGuard,
@@ -138,6 +163,7 @@ fn wrap_encoded_stream(
         sse: SseBuffer::new(),
         encoder,
         mask,
+        delta_unmask: SseDeltaUnmasker::default(),
         pending: VecDeque::new(),
         upstream_done: false,
         _guard: guard,
@@ -162,7 +188,23 @@ fn wrap_encoded_stream(
                         s.sse.push(&bytes);
                         while let Some(mut ev) = s.sse.next_event() {
                             if let Some(m) = s.mask.as_ref() {
-                                ev.data = m.unmask_str(&ev.data);
+                                if ev.is_done() {
+                                    if let Some(tail) = s.delta_unmask.flush(m) {
+                                        if !tail.is_empty() {
+                                            let flush_json = json!({
+                                                "choices": [{"index": 0, "delta": {"content": tail}, "finish_reason": Value::Null}]
+                                            });
+                                            for b in s.encoder.on_event(SseEvent {
+                                                event: String::new(),
+                                                data: flush_json.to_string(),
+                                            }) {
+                                                s.pending.push_back(b);
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    ev.data = s.delta_unmask.process_chunk(m, &ev.data);
+                                }
                             }
                             for b in s.encoder.on_event(ev) {
                                 s.pending.push_back(b);
@@ -177,10 +219,25 @@ fn wrap_encoded_stream(
                     s.upstream_done = true;
                     if let Some(mut ev) = s.sse.take_rest() {
                         if let Some(m) = s.mask.as_ref() {
-                            ev.data = m.unmask_str(&ev.data);
+                            ev.data = s.delta_unmask.process_chunk(m, &ev.data);
                         }
                         for b in s.encoder.on_event(ev) {
                             s.pending.push_back(b);
+                        }
+                    }
+                    if let Some(m) = s.mask.as_ref() {
+                        if let Some(tail) = s.delta_unmask.flush(m) {
+                            if !tail.is_empty() {
+                                let flush_json = json!({
+                                    "choices": [{"index": 0, "delta": {"content": tail}, "finish_reason": Value::Null}]
+                                });
+                                for b in s.encoder.on_event(SseEvent {
+                                    event: String::new(),
+                                    data: flush_json.to_string(),
+                                }) {
+                                    s.pending.push_back(b);
+                                }
+                            }
                         }
                     }
                     for b in s.encoder.finish() {
@@ -276,7 +333,16 @@ fn encode_nonstream_response(wire: Wire, chat_json: &Value, req_model: &str) -> 
 
 fn make_encoder(wire: Wire, model: &str, mask: Option<MaskMap>) -> Option<(Box<dyn StreamEncoder>, Option<MaskMap>)> {
     match wire {
-        Wire::Chat => mask.map(|m| (Box::new(ChatUnmaskEncoder { mask: m, done: false }) as Box<dyn StreamEncoder>, None)),
+        Wire::Chat => mask.map(|m| {
+            (
+                Box::new(ChatUnmaskEncoder {
+                    mask: m,
+                    delta_unmask: SseDeltaUnmasker::default(),
+                    done: false,
+                }) as Box<dyn StreamEncoder>,
+                None,
+            )
+        }),
         Wire::Completions => Some((Box::new(completions::CompletionsStreamEncoder::new(model)), mask)),
         Wire::Anthropic => Some((Box::new(anthropic::AnthropicStreamEncoder::new(model)), mask)),
         Wire::Gemini => Some((Box::new(gemini::GeminiStreamEncoder::new(model)), mask)),
@@ -617,6 +683,7 @@ pub async fn relay_any(
                 .unwrap_or_default();
             let prompt = bridge::messages_to_prompt(&msgs);
             let target_m = picked.real_model.clone();
+            let _slot = bridge::acquire_slot().await;
             let cli_res = tokio::task::spawn_blocking(move || bridge::call_codearts_sync(&target_m, &prompt, 90))
                 .await
                 .map_err(|e| e.to_string())
@@ -631,6 +698,56 @@ pub async fn relay_any(
                     picker::release(&ctx.state, &picked.gid, &picked.acct_name);
                     ctx.state.req_ok.fetch_add(1, Ordering::Relaxed);
                     ctx.state.bump_series(true);
+                    if stream {
+                        let out_txt = chat_json
+                            .pointer("/choices/0/message/content")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let ch1 = json!({
+                            "id": chat_json["id"],
+                            "object": "chat.completion.chunk",
+                            "model": &model,
+                            "choices": [{"index": 0, "delta": {"role": "assistant", "content": out_txt}, "finish_reason": Value::Null}]
+                        });
+                        let ch2 = json!({
+                            "id": chat_json["id"],
+                            "object": "chat.completion.chunk",
+                            "model": &model,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                            "usage": chat_json["usage"]
+                        });
+                        let bytes = if let Some((mut enc, _)) = make_encoder(wire, &model, None) {
+                            let mut buf = Vec::new();
+                            for b in enc.on_event(SseEvent { event: String::new(), data: ch1.to_string() }) {
+                                buf.extend_from_slice(&b);
+                            }
+                            for b in enc.on_event(SseEvent { event: String::new(), data: ch2.to_string() }) {
+                                buf.extend_from_slice(&b);
+                            }
+                            for b in enc.on_event(SseEvent { event: String::new(), data: "[DONE]".into() }) {
+                                buf.extend_from_slice(&b);
+                            }
+                            for b in enc.finish() {
+                                buf.extend_from_slice(&b);
+                            }
+                            buf
+                        } else {
+                            let mut buf = Vec::new();
+                            buf.extend_from_slice(&frame(None, &ch1.to_string()));
+                            buf.extend_from_slice(&frame(None, &ch2.to_string()));
+                            buf.extend_from_slice(&frame(None, "[DONE]"));
+                            buf
+                        };
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/event-stream")
+                            .header("cache-control", "no-cache")
+                            .header("x-gateway-group", &picked.gid)
+                            .header("x-gateway-account", &picked.acct_name)
+                            .body(Body::from(bytes))
+                            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                    }
                     let encoded = encode_nonstream_response(wire, &chat_json, &model);
                     return Response::builder()
                         .status(StatusCode::OK)

@@ -451,6 +451,26 @@ fn run_watchdog() -> anyhow::Result<()> {
 
             if fails >= max_fails {
                 if let Some(ref exe) = restart_cmd {
+                    // 精确复用 gateway_watchdog.py 语义：先杀占用监听端口的假死进程再拉新实例，防 10048
+                    if let Some(port) = listen.rsplit(':').next() {
+                        if let Ok(out) = std::process::Command::new("netstat").args(["-ano"]).output() {
+                            let needle = format!(":{port}");
+                            let self_pid = std::process::id().to_string();
+                            let mut killed = std::collections::HashSet::new();
+                            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                                if line.contains(&needle) && line.contains("LISTENING") {
+                                    if let Some(pid) = line.split_whitespace().last() {
+                                        if pid != self_pid && pid != "0" && killed.insert(pid.to_string()) {
+                                            println!("[watchdog] 清理端口 {port} 假死占用 PID={pid}");
+                                            let _ = std::process::Command::new("taskkill")
+                                                .args(["/F", "/PID", pid])
+                                                .output();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     println!("[watchdog] 达到阈值，拉起恢复命令: {exe}");
                     let mut child = std::process::Command::new(exe);
                     child.args(["serve", "--listen", &listen]);

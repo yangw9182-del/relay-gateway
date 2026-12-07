@@ -1,6 +1,6 @@
 //! OpenAI Responses API ↔ OpenAI Chat（含工具链与真 8 事件 SSE 编码器，无 `[DONE]`）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use bytes::Bytes;
 use serde_json::{json, Map, Value};
@@ -53,6 +53,64 @@ fn content_parts_to_chat(v: &Value) -> Value {
     } else {
         Value::Array(parts)
     }
+}
+
+fn namespace_encoded(tools: &[Value]) -> Vec<(String, Value)> {
+    let mut pairs = Vec::new();
+    for t in tools {
+        if t.get("type").and_then(Value::as_str) != Some("namespace") {
+            continue;
+        }
+        let Some(ns) = t.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if let Some(inner) = t.get("tools").and_then(Value::as_array) {
+            for it in inner {
+                if let Some(name) = it.get("name").and_then(Value::as_str) {
+                    pairs.push((format!("{ns}__{name}"), it.clone()));
+                }
+            }
+        }
+    }
+    pairs
+}
+
+/// 收集 Responses 请求里从 `namespace` 分组展平为 `<ns>__<inner>` 的编码工具名集合。
+pub fn encoded_tool_names(body: &Value) -> HashSet<String> {
+    body.get("tools")
+        .and_then(Value::as_array)
+        .map(|tools| namespace_encoded(tools).into_iter().map(|(n, _)| n).collect())
+        .unwrap_or_default()
+}
+
+/// 拆分编码名 `<ns>__<inner>`（按最后一个 `__` 切分，避免拆坏自身带 `__` 的 namespace）。
+pub fn split_namespaced(name: &str) -> Option<(String, String)> {
+    let idx = name.rfind("__")?;
+    let (ns, rest) = name.split_at(idx);
+    let inner = rest.strip_prefix("__").unwrap_or("");
+    if ns.is_empty() || inner.is_empty() {
+        None
+    } else {
+        Some((ns.to_string(), inner.to_string()))
+    }
+}
+
+fn chat_function_from_responses(name: &str, tl: &Value) -> Value {
+    let mut fn_obj = Map::new();
+    fn_obj.insert("name".into(), json!(name));
+    fn_obj.insert(
+        "parameters".into(),
+        tl.get("parameters")
+            .cloned()
+            .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+    );
+    if let Some(d) = tl.get("description") {
+        fn_obj.insert("description".into(), d.clone());
+    }
+    if let Some(s) = tl.get("strict") {
+        fn_obj.insert("strict".into(), s.clone());
+    }
+    json!({"type": "function", "function": Value::Object(fn_obj)})
 }
 
 /// Responses API 请求体 → OpenAI Chat Completions 请求体 + 是否流式。
@@ -150,31 +208,48 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
         let mut ct = Vec::new();
         for tl in tools {
             if tl.get("type").and_then(Value::as_str) == Some("function") {
-                let mut fn_obj = Map::new();
-                if let Some(n) = tl.get("name") {
-                    fn_obj.insert("name".into(), n.clone());
+                if let Some(name) = tl.get("name").and_then(Value::as_str) {
+                    ct.push(chat_function_from_responses(name, tl));
                 }
-                fn_obj.insert(
-                    "parameters".into(),
-                    tl.get("parameters")
-                        .cloned()
-                        .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
-                );
-                if let Some(d) = tl.get("description") {
-                    fn_obj.insert("description".into(), d.clone());
-                }
-                if let Some(s) = tl.get("strict") {
-                    fn_obj.insert("strict".into(), s.clone());
-                }
-                ct.push(json!({"type": "function", "function": Value::Object(fn_obj)}));
             }
+        }
+        for (enc_name, inner) in namespace_encoded(tools) {
+            ct.push(chat_function_from_responses(&enc_name, &inner));
         }
         if !ct.is_empty() {
             out.insert("tools".into(), Value::Array(ct));
         }
     }
+    if let Some(tc) = src.get("tool_choice") {
+        match tc {
+            Value::String(s) => {
+                out.insert("tool_choice".into(), Value::String(s.clone()));
+            }
+            Value::Object(o) => {
+                if o.get("type").and_then(Value::as_str) == Some("function") {
+                    if let Some(name) = o
+                        .get("name")
+                        .or_else(|| o.get("function").and_then(|f| f.get("name")))
+                        .and_then(Value::as_str)
+                    {
+                        out.insert(
+                            "tool_choice".into(),
+                            json!({"type": "function", "function": {"name": name}}),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(effort) = src.get("reasoning").and_then(|r| r.get("effort")).and_then(Value::as_str) {
+        let e = effort.trim();
+        if !e.is_empty() {
+            out.insert("reasoning_effort".into(), json!(e));
+        }
+    }
     for k in [
-        "tool_choice",
+        "parallel_tool_calls",
         "prompt_cache_key",
         "temperature",
         "top_p",
@@ -502,7 +577,7 @@ impl StreamEncoder for ResponsesStreamEncoder {
                 if let Some(nm) = name_opt.filter(|s| !s.is_empty()) {
                     t.name = nm.to_string();
                 }
-                if !t.added {
+                if !t.added && (!t.name.is_empty() || args_opt.is_some()) {
                     t.added = true;
                     let ia = json!({
                         "type": "response.output_item.added",
@@ -580,5 +655,28 @@ mod tests {
             assert!(all.contains(ev_name), "missing {ev_name}");
         }
         assert!(!all.contains("data: [DONE]"));
+    }
+
+    #[test]
+    fn maps_flat_tool_choice_reasoning_and_namespace_tools() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": "run tool",
+            "reasoning": {"effort": "high"},
+            "tool_choice": {"type": "function", "name": "mcp__repl__js"},
+            "tools": [
+                {"type": "namespace", "name": "mcp__repl", "tools": [{"name": "js", "parameters": {"type": "object"}}]}
+            ]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        assert_eq!(chat["reasoning_effort"], "high");
+        assert_eq!(chat["tool_choice"]["function"]["name"], "mcp__repl__js");
+        assert_eq!(chat["tools"][0]["function"]["name"], "mcp__repl__js");
+        let enc = encoded_tool_names(&req);
+        assert!(enc.contains("mcp__repl__js"));
+        assert_eq!(
+            split_namespaced("mcp__repl__js"),
+            Some(("mcp__repl".into(), "js".into()))
+        );
     }
 }

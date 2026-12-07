@@ -6,9 +6,54 @@
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use serde_json::{json, Value};
+
+static CODEARTS_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+
+/// 最多允许 3 个并发 CodeArts CLI 子进程（防 Node 峰值爆炸）。
+pub async fn acquire_slot() -> tokio::sync::SemaphorePermit<'static> {
+    CODEARTS_SEM
+        .acquire()
+        .await
+        .expect("static codearts semaphore never closes")
+}
+
+fn user_env_creds() -> &'static Vec<(String, String)> {
+    static CREDS: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    CREDS.get_or_init(|| {
+        let mut out = Vec::new();
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            for name in ["CODEARTS_CLI_AK", "CODEARTS_CLI_SK"] {
+                if std::env::var_os(name).is_some() {
+                    continue;
+                }
+                if let Ok(res) = Command::new("reg")
+                    .args(["query", r"HKCU\Environment", "/v", name])
+                    .creation_flags(0x0800_0000)
+                    .output()
+                {
+                    let txt = String::from_utf8_lossy(&res.stdout);
+                    for line in txt.lines() {
+                        if line.contains(name) {
+                            if let Some(val) = line.split_whitespace().last() {
+                                if !val.is_empty() {
+                                    out.push((name.to_string(), val.to_string()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    })
+}
 
 const MODELS: &[&str] = &[
     "huaweicloud-maas/GLM-5.2",
@@ -55,8 +100,18 @@ pub fn cli_path() -> PathBuf {
 }
 
 pub fn messages_to_prompt(messages: &[Value]) -> String {
+    let turns: Vec<&Value> = messages
+        .iter()
+        .filter(|m| {
+            matches!(
+                m.get("role").and_then(Value::as_str),
+                Some("user") | Some("assistant") | Some("system")
+            )
+        })
+        .collect();
+    let tail_start = turns.len().saturating_sub(4);
     let mut parts = Vec::new();
-    for m in messages {
+    for m in &turns[tail_start..] {
         let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
         let txt = match m.get("content") {
             Some(Value::String(s)) => s.clone(),
@@ -68,14 +123,21 @@ pub fn messages_to_prompt(messages: &[Value]) -> String {
             _ => String::new(),
         };
         if !txt.trim().is_empty() {
-            if role == "user" && messages.len() == 1 {
-                parts.push(txt);
-            } else {
-                parts.push(format!("[{role}]\n{txt}"));
-            }
+            parts.push(format!("[{role}] {txt}"));
         }
     }
-    parts.join("\n\n")
+    let body = if parts.is_empty() {
+        "你好".to_string()
+    } else {
+        parts.join("\n")
+    };
+    let full = format!("请直接回答用户的问题, 不用自我介绍, 不用询问用户想做什么, 直接给出完整答案。\n{body}");
+    let total_chars = full.chars().count();
+    if total_chars > 12_000 {
+        full.chars().skip(total_chars - 12_000).collect()
+    } else {
+        full
+    }
 }
 
 fn kill_tree(pid: u32) {
@@ -92,7 +154,7 @@ fn kill_tree(pid: u32) {
     let _ = pid;
 }
 
-/// 阻塞式按需执行一次 `codearts run`，在 `spawn_blocking` 中调用。
+/// 阻塞式按需执行一次 `codearts run`，在 `spawn_blocking` 中调用（带后台硬超时杀树线程防挂死）。
 pub fn call_codearts_sync(model: &str, prompt: &str, timeout_secs: u64) -> Result<String, String> {
     let target_model = resolve_codearts_model(model)
         .ok_or_else(|| format!("CodeArts CLI 暂不支持模型 {model}"))?;
@@ -105,6 +167,9 @@ pub fn call_codearts_sync(model: &str, prompt: &str, timeout_secs: u64) -> Resul
     cmd.args(["run", "--format", "json", "-m", target_model, prompt])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (k, v) in user_env_creds() {
+        cmd.env(k, v);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -115,20 +180,41 @@ pub fn call_codearts_sync(model: &str, prompt: &str, timeout_secs: u64) -> Resul
         .spawn()
         .map_err(|e| format!("拉起 codearts CLI 失败：{e}"))?;
     let pid = child.id();
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(10));
+    let timeout = Duration::from_secs(timeout_secs.max(10));
+    let done = Arc::new(AtomicBool::new(false));
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let done_w = done.clone();
+    let to_w = timed_out.clone();
+    // 异步看门狗线程：即使 stdout 彻底无输出阻塞 read()，到期也立即强杀整棵进程树唤醒
+    std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while start.elapsed() < timeout {
+            if done_w.load(Ordering::Acquire) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        if !done_w.load(Ordering::Acquire) {
+            to_w.store(true, Ordering::Release);
+            kill_tree(pid);
+        }
+    });
 
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| "无法读取 codearts stdout".to_string())?;
+        .ok_or_else(|| {
+            done.store(true, Ordering::Release);
+            kill_tree(pid);
+            "无法读取 codearts stdout".to_string()
+        })?;
     let reader = BufReader::new(stdout);
     let mut chunks = Vec::new();
     let mut errors = Vec::new();
 
     for line in reader.lines().map_while(Result::ok) {
-        if Instant::now() > deadline {
-            kill_tree(pid);
-            return Err(format!("codearts 执行超时（>{timeout_secs}s）已清理进程树"));
+        if timed_out.load(Ordering::Acquire) {
+            break;
         }
         let t = line.trim();
         if !t.starts_with('{') {
@@ -143,12 +229,18 @@ pub fn call_codearts_sync(model: &str, prompt: &str, timeout_secs: u64) -> Resul
                         }
                     }
                 }
-                Some("error") => {
+                Some("error") | Some("error_warning") => {
                     errors.push(ev.to_string());
                 }
                 _ => {}
             }
         }
+    }
+
+    done.store(true, Ordering::Release);
+    if timed_out.load(Ordering::Acquire) {
+        let _ = child.wait();
+        return Err(format!("codearts 执行超时（>{timeout_secs}s）已清理进程树"));
     }
 
     let status = child.wait().map_err(|e| e.to_string())?;
