@@ -489,6 +489,9 @@ pub async fn relay_any(
         Ok(v) => v,
         Err(msg) => return wire_error(wire, StatusCode::BAD_REQUEST, "invalid_request_error", msg),
     };
+    if ctx.bun_host.is_enabled() {
+        payload = ctx.bun_host.invoke_hook("onRequest", &payload);
+    }
     let Some(obj) = payload.as_object_mut() else {
         return wire_error(wire, StatusCode::BAD_REQUEST, "invalid_request_error", "请求体必须是 JSON 对象");
     };
@@ -528,9 +531,9 @@ pub async fn relay_any(
         return resp;
     }
 
-    // 内存态可选隐私脱敏
+    // 内存态可选隐私脱敏（HMAC 稳定盐值 + Shape 同态伪真实密钥 + 签名/元字段严格豁免，防风控）
     let mut mask_map: Option<MaskMap> = if ctx.masking_enabled() {
-        let mut mm = MaskMap::default();
+        let mut mm = MaskMap::from_config_salt(&ctx.config_dir(), true);
         if let Some(msgs) = obj.get_mut("messages") {
             mm.mask_value(msgs);
         }
@@ -669,11 +672,33 @@ pub async fn relay_any(
         .is_some_and(|ua| ua.to_ascii_lowercase().contains("hertz"));
     let wall = Duration::from_secs(if is_trae { 135 } else { 90 });
 
+    let rp = ctx.routing_policy.has_custom().then(|| ctx.routing_policy.get());
+    let mut use_pseudo_stream = stream && rp.as_ref().is_some_and(|p| p.pseudo_stream);
+    let ttft_fallback_secs = rp.as_ref().map(|p| p.ttft_fallback_secs).unwrap_or(10);
+    let node_chain = if effective_gid.is_none() {
+        ctx.routing_policy.chain_for_model(&model)
+    } else {
+        Vec::new()
+    };
+    let node_order = if node_chain.is_empty() {
+        Vec::new()
+    } else {
+        let avail: Vec<String> = snap
+            .candidate_groups(&model)
+            .into_iter()
+            .filter_map(|gi| snap.groups.get(gi).map(|g| g.id.clone()))
+            .collect();
+        crate::routing_policy::expand_node_order(&node_chain, &avail)
+    };
+
     for attempt in 0..limit {
         if t_req.elapsed() > wall {
             tracing::warn!(attempt, elapsed_ms = t_req.elapsed().as_millis() as u64, "墙钟到期，停止重试");
             attempts.push(format!("墙钟 {}s 到期，停止重试", wall.as_secs()));
             break;
+        }
+        if !node_order.is_empty() {
+            ctxp.restrict_gid = node_order.get(attempt % node_order.len()).cloned();
         }
         if attempt > 0 && attempt % 2 == 0 && candidates.len() > 1 {
             tried_alias = (tried_alias + 1) % candidates.len();
@@ -838,12 +863,13 @@ pub async fn relay_any(
             None
         };
 
-        let timeout = g.cfg.fallback_timeout.unwrap_or(if stream { 120 } else { 150 });
+        let upstream_stream = stream && !use_pseudo_stream;
+        let timeout = g.cfg.fallback_timeout.unwrap_or(if upstream_stream { 120 } else { 150 });
         let mut ureq = gw_runtime::upstream::UpstreamRequest::new(
             &g.chat_url,
             &acct.key,
             body_bytes,
-            stream,
+            upstream_stream,
         );
         ureq.proxy = proxy.clone();
         ureq.browser_headers = g
@@ -853,10 +879,19 @@ pub async fn relay_any(
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         ureq.sdk_version = gw_core::fingerprint::account_profile(&g.cfg.accounts, &picked.acct_name);
-        ureq.first_byte_timeout = Duration::from_secs(if stream { 20 } else { timeout });
+        ureq.first_byte_timeout = Duration::from_secs(if upstream_stream {
+            if ttft_fallback_secs > 0 { ttft_fallback_secs.min(20) } else { 20 }
+        } else {
+            timeout
+        });
         ureq.total_timeout = Duration::from_secs(timeout);
 
         let out = gw_runtime::upstream::call(&ctx.http, &ureq).await;
+        if let gw_runtime::upstream::UpstreamOutcome::Fail { kind: ErrKind::Net, .. } = out {
+            if stream && ttft_fallback_secs > 0 && !use_pseudo_stream {
+                use_pseudo_stream = true;
+            }
+        }
         let is_primary = snap
             .group(&picked.gid)
             .and_then(|g| g.cfg.tier.as_deref())
@@ -922,9 +957,77 @@ pub async fn relay_any(
                     note: String::new(),
                 });
 
-                let final_bytes = if wire == Wire::Chat && mask_map.is_none() {
+                let mut normalized_opt = parsed_opt;
+                let mut rescued_antml = false;
+                if let Some(ref mut chat_val) = normalized_opt {
+                    rescued_antml = crate::routing_policy::rescue_antml_text_tool_calls(chat_val);
+                }
+
+                if stream {
+                    let chat_val = normalized_opt.unwrap_or_else(|| json!({}));
+                    let out_txt = chat_val
+                        .pointer("/choices/0/message/content")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let tcs = chat_val.pointer("/choices/0/message/tool_calls").cloned();
+                    let mut delta1 = Map::new();
+                    delta1.insert("role".into(), json!("assistant"));
+                    if !out_txt.is_empty() {
+                        delta1.insert("content".into(), json!(out_txt));
+                    }
+                    if let Some(Value::Array(arr)) = tcs {
+                        if !arr.is_empty() {
+                            delta1.insert("tool_calls".into(), Value::Array(arr));
+                        }
+                    }
+                    let fr = chat_val
+                        .pointer("/choices/0/finish_reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("stop");
+                    let ch1 = json!({
+                        "id": chat_val.get("id").cloned().unwrap_or_else(|| json!("chatcmpl-ps")),
+                        "object": "chat.completion.chunk",
+                        "model": &model,
+                        "choices": [{"index": 0, "delta": Value::Object(delta1), "finish_reason": Value::Null}]
+                    });
+                    let ch2 = json!({
+                        "id": chat_val.get("id").cloned().unwrap_or_else(|| json!("chatcmpl-ps")),
+                        "object": "chat.completion.chunk",
+                        "model": &model,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": fr}],
+                        "usage": chat_val.get("usage").cloned().unwrap_or(Value::Null)
+                    });
+                    let bytes = if let Some((mut enc, rem_mask)) = make_encoder(wire, &model, mask_map.take()) {
+                        let d1 = rem_mask.as_ref().map(|m| m.unmask_str(&ch1.to_string())).unwrap_or_else(|| ch1.to_string());
+                        let d2 = rem_mask.as_ref().map(|m| m.unmask_str(&ch2.to_string())).unwrap_or_else(|| ch2.to_string());
+                        let mut buf = Vec::new();
+                        for b in enc.on_event(SseEvent { event: String::new(), data: d1 }) { buf.extend_from_slice(&b); }
+                        for b in enc.on_event(SseEvent { event: String::new(), data: d2 }) { buf.extend_from_slice(&b); }
+                        for b in enc.on_event(SseEvent { event: String::new(), data: "[DONE]".into() }) { buf.extend_from_slice(&b); }
+                        for b in enc.finish() { buf.extend_from_slice(&b); }
+                        buf
+                    } else {
+                        let mut buf = Vec::new();
+                        buf.extend_from_slice(&frame(None, &ch1.to_string()));
+                        buf.extend_from_slice(&frame(None, &ch2.to_string()));
+                        buf.extend_from_slice(&frame(None, "[DONE]"));
+                        buf
+                    };
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/event-stream")
+                        .header("cache-control", "no-cache")
+                        .header("x-gateway-group", &picked.gid)
+                        .header("x-gateway-account", &picked.acct_name)
+                        .header("x-gateway-pseudo-stream", "1")
+                        .body(Body::from(bytes))
+                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                }
+
+                let final_bytes = if wire == Wire::Chat && mask_map.is_none() && !rescued_antml {
                     body
-                } else if let Some(mut chat_val) = parsed_opt {
+                } else if let Some(mut chat_val) = normalized_opt {
                     if let Some(m) = mask_map.as_ref() {
                         m.unmask_value(&mut chat_val);
                     }

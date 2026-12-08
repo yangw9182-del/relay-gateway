@@ -3311,6 +3311,7 @@ pub async fn subs_import_token(
         fail_count: 0,
         cooldown_until: 0,
         last_error: None,
+        tags: Vec::new(),
     };
     match ctx.subs.upsert_account(&provider, acct, true) {
         Ok(saved) => Json(json!({"ok": true, "id": saved.id, "label": saved.label})).into_response(),
@@ -3422,6 +3423,1084 @@ pub async fn client_disconnect(
         Ok(client) => Json(json!({"ok": true, "client": client})).into_response(),
         Err(e) => api_error(StatusCode::BAD_REQUEST, "client_wiring", e),
     }
+}
+
+// ---------------- 弹性路由策略 (`M2`) & 11128 风控归因探针 (`B6`) ----------------
+
+pub async fn get_routing_policy(State(ctx): State<Ctx>) -> Response {
+    Json(ctx.routing_policy.get()).into_response()
+}
+
+pub async fn set_routing_policy(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(cfg): Json<crate::routing_policy::RoutingPolicyConfig>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match ctx.routing_policy.save(cfg.clone()) {
+        Ok(()) => Json(json!({"ok": true, "policy": cfg, "has_custom": ctx.routing_policy.has_custom()}))
+            .into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "routing_policy", e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct Probe11128Body {
+    #[serde(default)]
+    pub model: String,
+}
+
+pub async fn subs_probe_11128(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Path(provider): Path<String>,
+    body: Option<Json<Probe11128Body>>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let model = body
+        .map(|b| b.0.model)
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| "glm-4.7".into());
+    match crate::sub_relay::probe_11128(&ctx, &provider, &model).await {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "probe_11128", e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct TagsBody {
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+pub async fn subs_set_tags(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Path((provider, id)): Path<(String, String)>,
+    Json(body): Json<TagsBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match ctx.subs.set_account_tags(&provider, &id, body.tags) {
+        Ok(true) => Json(json!({"ok": true})).into_response(),
+        Ok(false) => api_error(StatusCode::NOT_FOUND, "subs", "未找到该账号"),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "subs", e),
+    }
+}
+
+pub async fn subs_export(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    Json(ctx.subs.export_snapshot()).into_response()
+}
+
+pub async fn subs_import_batch(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(file): Json<gw_runtime::subscriptions::SubStoreFile>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match ctx.subs.import_batch(file, true) {
+        Ok(imported) => Json(json!({"ok": true, "imported": imported})).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "subs_import_batch", e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct JwtDecodeBody {
+    pub token: String,
+}
+
+pub async fn subs_decode_jwt(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(body): Json<JwtDecodeBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match gw_runtime::extra_providers::decode_jwt_claims(&body.token) {
+        Ok(res) => Json(json!({"ok": true, "jwt": res})).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "decode_jwt", e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct DoubaoCookieBody {
+    pub cookie: String,
+}
+
+pub async fn subs_doubao_action(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Path(action): Path<String>,
+    Json(body): Json<DoubaoCookieBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let client = ctx.http.client(None);
+    let res = match action.as_str() {
+        "quota" => gw_runtime::extra_providers::doubao_query_quota(&client, &body.cookie).await,
+        "checkin" => gw_runtime::extra_providers::doubao_run_checkin(&client, &body.cookie).await,
+        _ => return api_error(StatusCode::BAD_REQUEST, "doubao", "未知动作，仅支持 quota|checkin"),
+    };
+    match res {
+        Ok(v) => Json(json!({"ok": true, "data": v})).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "doubao", e),
+    }
+}
+
+pub async fn checkin_random_status(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let cfg = ctx.random_checkin.get();
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let snap = ctx.subs.export_snapshot();
+    let mut plans = serde_json::Map::new();
+    for pid in ["trae", "workbuddy", "workbuddy_intl", "qoder", "codearts", "doubao"] {
+        if let Some(p) = snap.providers.get(pid) {
+            let uids: Vec<String> = p.accounts.iter().map(|a| a.id.clone()).collect();
+            if !uids.is_empty() {
+                plans.insert(
+                    pid.into(),
+                    json!(gw_runtime::random_checkin::plan_today_map(pid, &uids, &today)),
+                );
+            }
+        }
+    }
+    Json(json!({
+        "ok": true,
+        "date": today,
+        "enabled": cfg.enabled,
+        "skip_on_risk_control": cfg.skip_on_risk_control,
+        "apply_to_relay_sites": cfg.apply_to_relay_sites,
+        "plans": plans,
+        "records": cfg.records.get(&today).cloned().unwrap_or_default(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct RandomCheckinActionBody {
+    #[serde(default)]
+    pub action: String, // "save" | "run_due"
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub skip_on_risk_control: Option<bool>,
+    #[serde(default)]
+    pub apply_to_relay_sites: Option<bool>,
+}
+
+pub async fn checkin_random_save_or_run(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(body): Json<RandomCheckinActionBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    if body.action != "run_due" {
+        let mut cfg = ctx.random_checkin.get();
+        if let Some(v) = body.enabled {
+            cfg.enabled = v;
+        }
+        if let Some(v) = body.skip_on_risk_control {
+            cfg.skip_on_risk_control = v;
+        }
+        if let Some(v) = body.apply_to_relay_sites {
+            cfg.apply_to_relay_sites = v;
+        }
+        return match ctx.random_checkin.save(cfg.clone()) {
+            Ok(()) => Json(json!({"ok": true, "enabled": cfg.enabled})).into_response(),
+            Err(e) => api_error(StatusCode::BAD_REQUEST, "random_checkin", e),
+        };
+    }
+    let snap = ctx.subs.export_snapshot();
+    let client = ctx.http.client(None);
+    let mut results = Vec::new();
+    for (pid, p) in snap.providers {
+        let uids: Vec<String> = p.accounts.iter().map(|a| a.id.clone()).collect();
+        for a in p.accounts {
+            if let Some(reason) = ctx.random_checkin.should_skip_now(&pid, &a.id, &uids, false) {
+                results.push(json!({"provider": pid, "account": a.label, "skipped": reason}));
+                continue;
+            }
+            if pid == "doubao" {
+                match gw_runtime::extra_providers::doubao_run_checkin(&client, &a.access_token).await {
+                    Ok(v) => {
+                        ctx.random_checkin.record_outcome(&pid, &a.id, true, &v.to_string());
+                        results.push(json!({"provider": pid, "account": a.label, "ok": true, "res": v}));
+                    }
+                    Err(e) => {
+                        ctx.random_checkin.record_outcome(&pid, &a.id, false, &e);
+                        results.push(json!({"provider": pid, "account": a.label, "ok": false, "error": e}));
+                    }
+                }
+            } else {
+                results.push(json!({"provider": pid, "account": a.label, "ok": true, "note": "scheduled_ready"}));
+            }
+        }
+    }
+    Json(json!({"ok": true, "results": results})).into_response()
+}
+
+pub async fn proxy_forward_status(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    Json(ctx.local_forward.status()).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct ProxyForwardToggleBody {
+    pub enabled: bool,
+    #[serde(default)]
+    pub bind: Option<String>,
+    #[serde(default)]
+    pub allow_direct_fallback: Option<bool>,
+}
+
+pub async fn proxy_forward_toggle(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(body): Json<ProxyForwardToggleBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    if !body.enabled {
+        ctx.local_forward.stop();
+        crate::app::trim_working_set();
+        return Json(json!({"ok": true, "status": ctx.local_forward.status()})).into_response();
+    }
+    let bind = body
+        .bind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("127.0.0.1:8890");
+    let allow_direct = body.allow_direct_fallback.unwrap_or(true);
+    match ctx.local_forward.start(bind, allow_direct, ctx.pool.clone()).await {
+        Ok(st) => Json(json!({"ok": true, "status": st})).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "proxy_forward", e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ProxyLaunchBody {
+    pub exe_path: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+pub async fn proxy_launch_app(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(body): Json<ProxyLaunchBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let st = ctx.local_forward.status();
+    let proxy_url = format!("http://{}", st.bind);
+    match gw_runtime::local_proxy::launch_with_proxy(&body.exe_path, &body.args, &proxy_url) {
+        Ok(pid) => Json(json!({"ok": true, "pid": pid, "proxy": proxy_url})).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "proxy_launch", e),
+    }
+}
+
+pub async fn switcher_ides(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    Json(json!({"ok": true, "ides": crate::switcher::list_ide_statuses()})).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct SwitchIdeBody {
+    pub ide: String,
+    pub provider: String,
+    pub account_id: String,
+}
+
+pub async fn switcher_switch(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(body): Json<SwitchIdeBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match crate::switcher::switch_ide_account(&ctx, &body.ide, &body.provider, &body.account_id) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "switcher", e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ResetDeviceBody {
+    pub ide: String,
+    #[serde(default)]
+    pub include_registry: bool,
+}
+
+pub async fn switcher_reset_device(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(body): Json<ResetDeviceBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match crate::switcher::reset_ide_device(&body.ide, body.include_registry) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "switcher_reset", e),
+    }
+}
+
+pub async fn switcher_export_ccswitch(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    Json(json!({"ok": true, "uri": crate::switcher::export_ccswitch_uri(&ctx, None)})).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct CcSwitchUriBody {
+    pub uri: String,
+}
+
+pub async fn switcher_parse_ccswitch(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(body): Json<CcSwitchUriBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match crate::switcher::parse_ccswitch_uri(&body.uri) {
+        Ok(v) => Json(json!({"ok": true, "payload": v})).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "ccswitch", e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct RescuePythonBody {
+    #[serde(default = "default_rescue_script")]
+    pub script: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+fn default_rescue_script() -> String {
+    "auto_rescue.py".into()
+}
+
+pub async fn rescue_python_run(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(body): Json<RescuePythonBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let res = tokio::task::spawn_blocking(move || {
+        crate::switcher::run_python_rescue_script(&body.script, &body.args)
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => api_error(StatusCode::BAD_REQUEST, "rescue_python", e),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "rescue_python", e.to_string()),
+    }
+}
+
+pub async fn group_sync_models(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Path(gid): Path<String>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match crate::switcher::sync_group_models(&ctx, &gid).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "sync_models", e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct BulkImportBody {
+    pub text: String,
+    #[serde(default)]
+    pub gid: Option<String>,
+}
+
+pub async fn groups_import_bulk(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(body): Json<BulkImportBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let items = crate::switcher::parse_bulk_clipboard_text(&body.text);
+    if items.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "import_bulk", "未在文本中识别到有效 API Key");
+    }
+    let mut added = 0usize;
+    if let Some(gid) = body.gid.filter(|s| !s.trim().is_empty()) {
+        let count = items.len();
+        let keys_to_add: Vec<(Option<String>, String)> = items
+            .iter()
+            .map(|i| (i.label.clone(), i.key.clone()))
+            .collect();
+        if ctx
+            .registry
+            .mutate(move |c| {
+                let Some(g) = c.groups.get_mut(&gid) else { return };
+                let Some(o) = g.as_object_mut() else { return };
+                let arr = o.entry("accounts").or_insert_with(|| Value::Array(Vec::new()));
+                if let Some(arr) = arr.as_array_mut() {
+                    let base_idx = arr.len();
+                    for (idx, (lbl, key)) in keys_to_add.into_iter().enumerate() {
+                        let name = lbl.unwrap_or_else(|| format!("bulk-{}", base_idx + idx + 1));
+                        let mut a = serde_json::Map::new();
+                        a.insert("name".into(), Value::String(name));
+                        a.insert("key".into(), Value::String(key));
+                        arr.push(Value::Object(a));
+                    }
+                }
+            })
+            .is_ok()
+        {
+            added = count;
+            ctx.invalidate_admin_caches();
+        }
+    }
+    Json(json!({
+        "ok": true,
+        "parsed": items.len(),
+        "added": added,
+        "items": items.into_iter().map(|i| json!({"url": i.url, "key_tail": i.key.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>()})).collect::<Vec<_>>(),
+    }))
+    .into_response()
+}
+
+pub async fn ledger_analytics(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match ctx.ledger.query_analytics() {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "ledger", e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct LedgerToggleBody {
+    pub enabled: bool,
+    #[serde(default)]
+    pub usd_cny_rate: Option<f64>,
+}
+
+pub async fn ledger_toggle(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(body): Json<LedgerToggleBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match ctx.ledger.set_enabled(body.enabled, body.usd_cny_rate) {
+        Ok(()) => {
+            if !body.enabled {
+                crate::app::trim_working_set();
+            }
+            Json(json!({"ok": true, "enabled": ctx.ledger.is_enabled(), "config": ctx.ledger.config()}))
+                .into_response()
+        }
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "ledger", e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct BackupPassBody {
+    pub passphrase: String,
+    #[serde(default)]
+    pub bundle: Option<String>,
+}
+
+pub async fn backup_export(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(body): Json<BackupPassBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match crate::backup_sync::export_encrypted_bundle(&ctx.config_dir(), &body.passphrase) {
+        Ok(bundle) => Json(json!({"ok": true, "bundle": bundle})).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "backup_export", e),
+    }
+}
+
+pub async fn backup_import(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(body): Json<BackupPassBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let Some(bundle) = body.bundle.as_deref() else {
+        return api_error(StatusCode::BAD_REQUEST, "backup_import", "缺少 bundle 内容");
+    };
+    match crate::backup_sync::import_encrypted_bundle(&ctx.config_dir(), bundle, &body.passphrase) {
+        Ok(restored) => Json(json!({"ok": true, "restored": restored})).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "backup_import", e),
+    }
+}
+
+pub async fn backup_sync(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(body): Json<crate::backup_sync::CloudSyncTarget>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let client = ctx.http.client(None);
+    match crate::backup_sync::sync_cloud(&ctx.config_dir(), &client, &body).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "backup_sync", e),
+    }
+}
+
+pub async fn https_status(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let _ = ctx.https_mitm.ensure_ca();
+    Json(json!({
+        "ok": true,
+        "status": ctx.https_mitm.status(),
+        "trust": ctx.https_mitm.trust_command_hint(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct HttpsToggleBody {
+    pub enabled: bool,
+    #[serde(default)]
+    pub bind: Option<String>,
+}
+
+pub async fn https_toggle(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(body): Json<HttpsToggleBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    if !body.enabled {
+        ctx.https_mitm.stop();
+        crate::app::trim_working_set();
+        return Json(json!({"ok": true, "status": ctx.https_mitm.status()})).into_response();
+    }
+    let bind = body
+        .bind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("127.0.0.1:8443");
+    match ctx.https_mitm.start_https_gateway(bind, ctx.listen.clone()).await {
+        Ok(st) => Json(json!({"ok": true, "status": st, "trust": ctx.https_mitm.trust_command_hint()})).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "https_mitm", e),
+    }
+}
+
+pub async fn https_captures(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    Json(json!({
+        "ok": true,
+        "capture_enabled": ctx.https_mitm.status().capture_enabled,
+        "captures": ctx.https_mitm.list_captures(),
+    }))
+    .into_response()
+}
+
+pub async fn https_set_capture(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(body): Json<ToggleBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    ctx.https_mitm.set_capture(body.enabled);
+    if !body.enabled {
+        crate::app::trim_working_set();
+    }
+    Json(json!({"ok": true, "capture_enabled": body.enabled})).into_response()
+}
+
+pub async fn sys_status(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    Json(json!({
+        "ok": true,
+        "autostart": crate::sys_utils::get_autostart_status(),
+        "awake": crate::sys_utils::is_awake_guard_enabled(),
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+    .into_response()
+}
+
+pub async fn sys_autostart(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(body): Json<ToggleBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match crate::sys_utils::set_autostart(body.enabled) {
+        Ok(on) => Json(json!({"ok": true, "autostart": on})).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "sys_autostart", e),
+    }
+}
+
+pub async fn sys_awake(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(body): Json<ToggleBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match crate::sys_utils::set_awake_guard(body.enabled) {
+        Ok(on) => Json(json!({"ok": true, "awake": on})).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "sys_awake", e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct WslSyncBody {
+    #[serde(default)]
+    pub gateway_url: String,
+    #[serde(default)]
+    pub api_key: String,
+}
+
+pub async fn sys_wsl_sync(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(body): Json<WslSyncBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let url = if body.gateway_url.trim().is_empty() {
+        format!("http://{}", ctx.listen)
+    } else {
+        body.gateway_url
+    };
+    let key = if body.api_key.trim().is_empty() {
+        ctx.registry.snapshot().cfg.entry_key.clone().unwrap_or_default()
+    } else {
+        body.api_key
+    };
+    match crate::sys_utils::sync_wiring_to_wsl2(&url, &key) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "wsl_sync", e),
+    }
+}
+
+pub async fn sys_upstreams(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let client = ctx.http.client(None);
+    Json(json!({
+        "ok": true,
+        "upstreams": crate::sys_utils::probe_upstream_statuses(&client).await,
+    }))
+    .into_response()
+}
+
+pub async fn sys_check_update(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let client = ctx.http.client(None);
+    match crate::sys_utils::check_github_update(&client).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, "check_update", e),
+    }
+}
+
+pub async fn mcp_rpc_endpoint(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(req): Json<Value>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    Json(crate::ecosystem::handle_mcp_rpc(&ctx, req).await).into_response()
+}
+
+pub async fn eco_library_list(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match ctx.ecosystem.list_library() {
+        Ok(items) => Json(json!({"ok": true, "items": items})).into_response(),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "library", e),
+    }
+}
+
+pub async fn eco_library_upsert(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(item): Json<crate::ecosystem::LibraryEntry>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match ctx.ecosystem.upsert_library(&item) {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "library", e),
+    }
+}
+
+pub async fn eco_library_delete(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match ctx.ecosystem.delete_library(&id) {
+        Ok(removed) => Json(json!({"ok": removed})).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "library", e),
+    }
+}
+
+pub async fn eco_library_sync(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match ctx.ecosystem.sync_library_to_agents() {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "library_sync", e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct MemoryQuery {
+    #[serde(default)]
+    pub q: String,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+pub async fn eco_memory_search(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<MemoryQuery>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match ctx.ecosystem.search_memory(&q.q, q.limit.unwrap_or(30)) {
+        Ok(items) => Json(json!({"ok": true, "items": items})).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "memory", e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct AddMemoryBody {
+    #[serde(default = "default_scope")]
+    pub scope: String,
+    #[serde(default = "default_agent")]
+    pub agent: String,
+    #[serde(default)]
+    pub tags: String,
+    pub content: String,
+}
+fn default_scope() -> String { "global".into() }
+fn default_agent() -> String { "user".into() }
+
+pub async fn eco_memory_add(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(body): Json<AddMemoryBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match ctx.ecosystem.add_memory(&body.scope, &body.agent, &body.tags, &body.content) {
+        Ok(id) => Json(json!({"ok": true, "id": id})).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "memory", e),
+    }
+}
+
+pub async fn eco_memory_delete(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match ctx.ecosystem.delete_memory(id) {
+        Ok(ok) => Json(json!({"ok": ok})).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "memory", e),
+    }
+}
+
+pub async fn eco_memory_tidy(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match ctx.ecosystem.tidy_duplicate_memories() {
+        Ok(removed) => Json(json!({"ok": true, "removed": removed})).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "memory_tidy", e),
+    }
+}
+
+pub async fn eco_artifacts_list(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match ctx.ecosystem.list_artifacts() {
+        Ok(items) => Json(json!({"ok": true, "items": items})).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "artifacts", e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct CreateArtifactBody {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub kind: String,
+    pub content: String,
+}
+
+pub async fn eco_artifact_create(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(body): Json<CreateArtifactBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match ctx.ecosystem.save_artifact(&body.title, &body.kind, &body.content) {
+        Ok(a) => Json(json!({"ok": true, "artifact": a, "url": format!("/artifacts/{}", a.id)})).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "artifacts", e),
+    }
+}
+
+pub async fn eco_artifact_preview(State(ctx): State<Ctx>, Path(id): Path<String>) -> Response {
+    let Ok(Some(art)) = ctx.ecosystem.get_artifact(&id) else {
+        return (StatusCode::NOT_FOUND, "Artifact not found").into_response();
+    };
+    let html = if art.kind == "html" {
+        art.content
+    } else {
+        format!("<!doctype html><html><body style='font-family:sans-serif;padding:20px'><h2>{}</h2><pre>{}</pre></body></html>", art.title, art.content)
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/html; charset=utf-8")
+        .header("content-security-policy", "sandbox allow-scripts; default-src 'self' 'unsafe-inline' data:")
+        .body(axum::body::Body::from(html))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+pub async fn ops_alerts_get(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    Json(json!({"ok": true, "config": ctx.ops_ext.config()})).into_response()
+}
+
+pub async fn ops_alerts_save(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(cfg): Json<crate::ops_ext::OpsNotifyConfig>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match ctx.ops_ext.save(cfg) {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "ops_alerts", e),
+    }
+}
+
+pub async fn ops_alerts_test(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let client = ctx.http.client(None);
+    match ctx.ops_ext.send_alert(&client, "RelayGateway 测试告警", "这是一条来自 RelayGateway 的多通道连通性测试通知。").await {
+        Ok(res) => Json(json!({"ok": true, "results": res})).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "ops_alerts", e),
+    }
+}
+
+pub async fn ops_sessions(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    Json(json!({"ok": true, "sessions": crate::ops_ext::scan_local_sessions(60)})).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct OidcExchangeBody {
+    pub id_token: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+pub async fn ops_oidc_exchange(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(body): Json<OidcExchangeBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let req_iss = ctx.ops_ext.config().oidc_trusted_issuer;
+    match crate::ops_ext::validate_oidc_claims(&body.id_token, &req_iss) {
+        Ok(claims) => {
+            let sub = claims.get("sub").and_then(Value::as_str).unwrap_or("ci-runner");
+            let label = if body.name.trim().is_empty() { format!("oidc:{sub}") } else { body.name };
+            match ctx.subkeys.create(label, Vec::new(), Vec::new(), 1_000_000, Some(120)) {
+                Ok((rec, raw_key)) => Json(json!({"ok": true, "key": raw_key, "id": rec.id, "claims": claims})).into_response(),
+                Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "oidc", e.to_string()),
+            }
+        }
+        Err(e) => api_error(StatusCode::FORBIDDEN, "oidc", e),
+    }
+}
+
+pub async fn cli_status(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    Json(json!({
+        "ok": true,
+        "enabled": ctx.cli_bridge.is_enabled(),
+        "sessions": ctx.cli_bridge.list_sessions(),
+    }))
+    .into_response()
+}
+
+pub async fn cli_toggle(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(body): Json<ToggleBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    ctx.cli_bridge.set_enabled(body.enabled);
+    if !body.enabled {
+        crate::app::trim_working_set();
+    }
+    Json(json!({"ok": true, "enabled": ctx.cli_bridge.is_enabled()})).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct CliRunBody {
+    #[serde(default = "default_cli_tool")]
+    pub tool: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub workdir: Option<String>,
+}
+fn default_cli_tool() -> String { "claude".into() }
+
+pub async fn cli_run(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(body): Json<CliRunBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let mgr = ctx.cli_bridge.clone();
+    let gw_url = format!("http://{}", ctx.listen);
+    let gw_key = ctx.registry.snapshot().cfg.entry_key.clone().unwrap_or_default();
+    let res = tokio::task::spawn_blocking(move || {
+        mgr.run_prompt_blocking(&body.tool, &body.prompt, body.workdir.as_deref(), &gw_url, &gw_key)
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => api_error(StatusCode::BAD_REQUEST, "cli_bridge", e),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "cli_bridge", e.to_string()),
+    }
+}
+
+pub async fn bun_status(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    Json(ctx.bun_host.status()).into_response()
+}
+
+pub async fn bun_save(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(cfg): Json<gw_runtime::bun_host::BunHostConfig>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match ctx.bun_host.save_config(cfg) {
+        Ok(()) => {
+            if !ctx.bun_host.is_enabled() {
+                crate::app::trim_working_set();
+            }
+            Json(json!({"ok": true, "status": ctx.bun_host.status()})).into_response()
+        }
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "bun_host", e),
+    }
+}
+
+pub async fn bun_test(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(sample): Json<Value>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let out = ctx.bun_host.invoke_hook("onRequest", &sample);
+    Json(json!({"ok": true, "output": out, "status": ctx.bun_host.status()})).into_response()
 }
 
 #[cfg(test)]

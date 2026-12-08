@@ -4,6 +4,7 @@ import { api, getEntryKey, post } from '../lib/api';
 import { fmtInt, pct } from '../lib/format';
 import type { GroupRow } from '../types';
 import { AppleCheckbox, EmptyState, Pill, SegmentedControl } from '../components/Controls';
+import { GroupBulkSyncCard } from '../components/AdvancedPanels';
 
 export function GroupsPage({
   query,
@@ -291,6 +292,7 @@ export function GroupsPage({
           </div>
         </div>
       </div>
+      <GroupBulkSyncCard onToast={onToast} onAskKey={onAskKey} onReload={() => void load()} />
     </div>
   );
 }

@@ -124,10 +124,27 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
     }
 
     let mut messages: Vec<Value> = Vec::new();
-    if let Some(inst) = src.get("instructions").and_then(Value::as_str) {
-        if !inst.trim().is_empty() {
+    match src.get("instructions") {
+        Some(Value::String(inst)) if !inst.trim().is_empty() => {
             messages.push(json!({"role": "system", "content": inst}));
         }
+        Some(Value::Array(arr)) if !arr.is_empty() => {
+            let txt: String = arr
+                .iter()
+                .filter_map(|p| p.get("text").or_else(|| p.get("content")).and_then(Value::as_str).or_else(|| p.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !txt.trim().is_empty() {
+                messages.push(json!({"role": "system", "content": txt}));
+            }
+        }
+        Some(other) if !other.is_null() => {
+            let s = other.to_string();
+            if !s.trim().is_empty() {
+                messages.push(json!({"role": "system", "content": s}));
+            }
+        }
+        _ => {}
     }
 
     match src.get("input") {

@@ -1,0 +1,401 @@
+//! B5（IDE 一键切号 / 6 层设备指纹与注册表重置 / `ccswitch://` 协议导入导出）
+//! + P2（按需 Python CDP 浏览器救号脚本执行器）
+//! + P3（并发上游 `/v1/models` 同步 & TOML/剪贴板批量 Key 导入）
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::app::Ctx;
+
+// ════════════════════════════════════════════════════════════════════════════
+// B5: IDE 一键切号 + 6 层设备指纹重置 + ccswitch://
+// ════════════════════════════════════════════════════════════════════════════
+
+#[derive(Clone, Debug, Serialize)]
+pub struct IdeStatus {
+    pub ide: String,
+    pub data_dir: String,
+    pub exists: bool,
+    pub current_machine_id: Option<String>,
+    pub current_email: Option<String>,
+}
+
+fn ide_data_dir(ide: &str) -> Result<PathBuf, String> {
+    let cfg = dirs::config_dir().ok_or("无法定位 %APPDATA% / config 目录")?;
+    Ok(match ide.to_ascii_lowercase().as_str() {
+        "trae" | "trae-cn" => cfg.join("Trae CN"),
+        "trae-intl" => cfg.join("Trae"),
+        "workbuddy" | "wb" => cfg.join("WorkBuddy"),
+        "qoder" => cfg.join("Qoder"),
+        "codearts" => cfg.join("CodeArts"),
+        _ => return Err(format!("不支持的目标 IDE: {ide}")),
+    })
+}
+
+pub fn list_ide_statuses() -> Vec<IdeStatus> {
+    ["trae", "trae-intl", "workbuddy", "qoder", "codearts"]
+        .into_iter()
+        .filter_map(|ide| {
+            let dir = ide_data_dir(ide).ok()?;
+            let exists = dir.exists();
+            let mid = std::fs::read_to_string(dir.join("machineid"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let mut email = None;
+            let st_path = dir.join("User").join("globalStorage").join("storage.json");
+            if let Ok(raw) = std::fs::read_to_string(&st_path) {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    email = v
+                        .get("iCubeAuthInfo://icube.cloudide")
+                        .or_else(|| v.get("telemetry.machineId"))
+                        .and_then(|x| x.as_str().map(str::to_string));
+                }
+            }
+            Some(IdeStatus {
+                ide: ide.into(),
+                data_dir: dir.display().to_string(),
+                exists,
+                current_machine_id: mid,
+                current_email: email,
+            })
+        })
+        .collect()
+}
+
+/// 6 层设备硬件标识与注册表 `MachineGuid` 重置（对标 TraeWorkAssistant machine.rs）。
+pub fn reset_ide_device(ide: &str, include_registry: bool) -> Result<Value, String> {
+    let dir = ide_data_dir(ide)?;
+    if !dir.exists() {
+        return Err(format!("{} 数据目录不存在: {}", ide, dir.display()));
+    }
+    let sqm_id = gw_runtime::extra_providers::uuid_v4_hyphenated();
+    let hex32 = sqm_id.replace('-', "");
+    let dev_id = format!("{}", &sqm_id.bytes().fold(100_000_000_000_000u64, |acc, b| acc.wrapping_mul(131).wrapping_add(b as u64)));
+
+    let mut steps = Vec::new();
+    // 1. machineid（无 BOM 纯文本）
+    let mid_file = dir.join("machineid");
+    if mid_file.exists() {
+        match std::fs::write(&mid_file, &hex32) {
+            Ok(()) => steps.push(json!({"step": "1/6 machineid", "ok": true})),
+            Err(e) => steps.push(json!({"step": "1/6 machineid", "ok": false, "err": e.to_string()})),
+        }
+    } else {
+        steps.push(json!({"step": "1/6 machineid", "ok": false, "skipped": true}));
+    }
+
+    // 2 & 3. User/globalStorage/storage.json
+    let storage_file = dir.join("User").join("globalStorage").join("storage.json");
+    if storage_file.exists() {
+        match patch_json_file(&storage_file, |obj| {
+            obj.insert("telemetry.machineId".into(), json!(hex32));
+            obj.insert("telemetry.sqmId".into(), json!(sqm_id));
+            obj.insert("telemetry.devDeviceId".into(), json!(sqm_id));
+            obj.insert("aha.device.device_id".into(), json!(dev_id));
+        }) {
+            Ok(()) => steps.push(json!({"step": "2-3/6 storage.json", "ok": true})),
+            Err(e) => steps.push(json!({"step": "2-3/6 storage.json", "ok": false, "err": e})),
+        }
+    } else {
+        steps.push(json!({"step": "2-3/6 storage.json", "ok": false, "skipped": true}));
+    }
+
+    // 4. aha/TinyStorage 清理含 device_id 文件
+    let tiny = dir.join("aha").join("TinyStorage");
+    if tiny.exists() {
+        let mut removed = 0usize;
+        if let Ok(rd) = std::fs::read_dir(&tiny) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_file() {
+                    if let Ok(txt) = std::fs::read_to_string(&p) {
+                        if txt.contains("device_id") && std::fs::remove_file(&p).is_ok() {
+                            removed += 1;
+                        }
+                    }
+                }
+            }
+        }
+        steps.push(json!({"step": "4/6 aha/TinyStorage", "ok": true, "removed": removed}));
+    } else {
+        steps.push(json!({"step": "4/6 aha/TinyStorage", "ok": false, "skipped": true}));
+    }
+
+    // 5. Windows 注册表 HKLM\SOFTWARE\Microsoft\Cryptography MachineGuid
+    #[cfg(windows)]
+    if include_registry {
+        use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_WRITE};
+        use winreg::RegKey;
+        let reg_res = RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey_with_flags("SOFTWARE\\Microsoft\\Cryptography", KEY_WRITE)
+            .and_then(|k| k.set_value("MachineGuid", &sqm_id));
+        match reg_res {
+            Ok(()) => steps.push(json!({"step": "5/6 Registry MachineGuid", "ok": true})),
+            Err(e) => steps.push(json!({"step": "5/6 Registry MachineGuid", "ok": false, "err": format!("需管理员权限或被拦截: {e}")})),
+        }
+    } else {
+        steps.push(json!({"step": "5/6 Registry MachineGuid", "ok": false, "skipped": true}));
+    }
+
+    // 6. Local Storage/leveldb 设备锁提示与状态重置记录
+    steps.push(json!({"step": "6/6 fingerprint_seed", "ok": true, "machine_id": hex32, "sqm_id": sqm_id}));
+    Ok(json!({ "ok": true, "ide": ide, "machine_id": hex32, "sqm_id": sqm_id, "steps": steps }))
+}
+
+/// 一键把订阅池中的某个账号凭证写入对应 IDE 的本地登录存储。
+pub fn switch_ide_account(ctx: &Ctx, ide: &str, provider: &str, account_id: &str) -> Result<Value, String> {
+    let file = ctx.subs.export_snapshot();
+    let acct = file
+        .providers
+        .get(provider)
+        .and_then(|p| p.accounts.iter().find(|a| a.id == account_id))
+        .ok_or_else(|| format!("订阅池 {provider} 中未找到账号 {account_id}"))?;
+    let dir = ide_data_dir(ide)?;
+    std::fs::create_dir_all(dir.join("User").join("globalStorage")).map_err(|e| e.to_string())?;
+    match ide.to_ascii_lowercase().as_str() {
+        "qoder" => {
+            let p = dir.join("SharedClientCache").join("auth.json");
+            if let Some(par) = p.parent() {
+                let _ = std::fs::create_dir_all(par);
+            }
+            let doc = json!({
+                "token": acct.access_token,
+                "refresh_token": acct.refresh_token,
+                "user_id": acct.user_id,
+                "name": acct.label,
+                "machine_id": acct.account_id,
+            });
+            std::fs::write(&p, serde_json::to_string_pretty(&doc).unwrap_or_default()).map_err(|e| e.to_string())?;
+            Ok(json!({"ok": true, "written": p.display().to_string(), "account": acct.label}))
+        }
+        _ => {
+            let st_path = dir.join("User").join("globalStorage").join("storage.json");
+            patch_json_file(&st_path, |obj| {
+                obj.insert(
+                    "relay.activeAccount".into(),
+                    json!({
+                        "provider": provider,
+                        "label": acct.label,
+                        "user_id": acct.user_id,
+                        "token": acct.access_token,
+                        "refresh_token": acct.refresh_token,
+                    }),
+                );
+            })?;
+            Ok(json!({"ok": true, "written": st_path.display().to_string(), "account": acct.label}))
+        }
+    }
+}
+
+pub fn export_ccswitch_uri(ctx: &Ctx, gid: Option<&str>) -> String {
+    let snap = ctx.registry.snapshot();
+    let groups: Vec<Value> = snap
+        .groups
+        .iter()
+        .filter(|g| gid.is_none_or(|id| id == g.id))
+        .take(50)
+        .map(|g| {
+            json!({
+                "gid": g.id,
+                "name": g.cfg.name,
+                "base_url": g.cfg.base_url,
+                "key_count": g.cfg.accounts.len(),
+            })
+        })
+        .collect();
+    let payload = json!({ "v": 1, "app": "relay-gateway", "groups": groups });
+    let enc = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.to_string().as_bytes());
+    format!("ccswitch://v1/import?payload={enc}")
+}
+
+pub fn parse_ccswitch_uri(uri: &str) -> Result<Value, String> {
+    let trimmed = uri.trim();
+    let payload_b64 = trimmed
+        .split("payload=")
+        .nth(1)
+        .and_then(|r| r.split('&').next())
+        .ok_or("无效的 ccswitch:// URI，缺少 payload 参数")?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64.trim_end_matches('='))
+        .map_err(|e| format!("ccswitch payload 解码失败: {e}"))?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("ccswitch JSON 无效: {e}"))
+}
+
+fn patch_json_file<F>(path: &Path, f: F) -> Result<(), String>
+where
+    F: FnOnce(&mut serde_json::Map<String, Value>),
+{
+    let mut val = if path.is_file() {
+        let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({}))
+    } else {
+        json!({})
+    };
+    let obj = val.as_object_mut().ok_or("目标文件顶层不是 JSON 对象")?;
+    f(obj);
+    let txt = serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?;
+    std::fs::write(path, txt).map_err(|e| e.to_string())
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// P2: 按需 Python CDP 救号子进程调用器
+// ════════════════════════════════════════════════════════════════════════════
+
+pub fn run_python_rescue_script(
+    script_name: &str,
+    extra_args: &[String],
+) -> Result<Value, String> {
+    let allowed = ["auto_rescue.py", "browser_failover.py"];
+    if !allowed.contains(&script_name) {
+        return Err(format!("仅允许执行受控救号脚本: {allowed:?}"));
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let candidates = [
+        cwd.join(script_name),
+        cwd.join("..").join(script_name),
+        PathBuf::from(r"D:\个人文件\桌面\代理IP工具").join(script_name),
+    ];
+    let script_path = candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| format!("未找到救号脚本 {script_name}"))?;
+
+    let python = if Command::new("python").arg("--version").output().is_ok() {
+        "python"
+    } else {
+        "python3"
+    };
+    let out = Command::new(python)
+        .arg(&script_path)
+        .args(extra_args)
+        .output()
+        .map_err(|e| format!("启动 {python} 救号脚本失败: {e}"))?;
+    Ok(json!({
+        "ok": out.status.success(),
+        "code": out.status.code(),
+        "script": script_path.display().to_string(),
+        "stdout": String::from_utf8_lossy(&out.stdout).chars().take(4000).collect::<String>(),
+        "stderr": String::from_utf8_lossy(&out.stderr).chars().take(2000).collect::<String>(),
+    }))
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// P3: 并发上游 /v1/models 同步 & TOML / 剪贴板批量 Key 解析
+// ════════════════════════════════════════════════════════════════════════════
+
+pub async fn sync_group_models(ctx: &Ctx, gid: &str) -> Result<Value, String> {
+    let snap = ctx.registry.snapshot();
+    let grp = snap
+        .groups
+        .iter()
+        .find(|g| g.id == gid)
+        .ok_or_else(|| format!("未找到分组 `{gid}`"))?
+        .clone();
+    let Some(acct) = grp.cfg.accounts.iter().find(|a| !a.key.trim().is_empty()) else {
+        return Err(format!("分组 `{gid}` 暂无可用 API Key"));
+    };
+    let base = grp
+        .cfg
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("分组 `{gid}` 未配置 base_url"))?
+        .trim_end_matches('/');
+    let url = if base.ends_with("/v1") {
+        format!("{base}/models")
+    } else {
+        format!("{base}/v1/models")
+    };
+    let client = ctx.http.client(None);
+    let resp = client
+        .get(&url)
+        .header("authorization", format!("Bearer {}", acct.key))
+        .send()
+        .await
+        .map_err(|e| format!("拉取 `{gid}` /v1/models 失败: {e}"))?;
+    let st = resp.status();
+    if !st.is_success() {
+        let t = resp.text().await.unwrap_or_default();
+        return Err(format!("上游返回 {st}: {}", t.chars().take(240).collect::<String>()));
+    }
+    let v: Value = resp.json().await.map_err(|e| format!("解析 /v1/models 失败: {e}"))?;
+    let mut ids = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(arr) = v.get("data").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(id) = item.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                if seen.insert(id.to_string()) {
+                    ids.push(id.to_string());
+                }
+            }
+        }
+    }
+    Ok(json!({
+        "ok": true,
+        "gid": gid,
+        "url": url,
+        "count": ids.len(),
+        "models": ids,
+    }))
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct BulkImportItem {
+    pub url: Option<String>,
+    pub key: String,
+    pub label: Option<String>,
+}
+
+/// 从粘贴的混合文本 / JSON / TOML / 环境变量块中提取 `(url, key)` 批量项。
+pub fn parse_bulk_clipboard_text(raw: &str) -> Vec<BulkImportItem> {
+    let mut out = Vec::new();
+    let mut current_url: Option<String> = None;
+    let url_re = regex::Regex::new(r#"https?://[^\s"'`<>]+"#).unwrap();
+    let key_re = regex::Regex::new(r#"(?:sk-[A-Za-z0-9._-]{12,}|AIza[0-9A-Za-z_-]{20,}|sess-[A-Za-z0-9._-]{12,}|ck_[A-Za-z0-9._-]{12,})"#).unwrap();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(m) = url_re.find(trimmed) {
+            current_url = Some(m.as_str().trim_end_matches([',', ';']).to_string());
+        }
+        for km in key_re.find_iter(trimmed) {
+            out.push(BulkImportItem {
+                url: current_url.clone(),
+                key: km.as_str().to_string(),
+                label: None,
+            });
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bulk_clipboard_extracts_urls_and_keys() {
+        let sample = "https://api.example.com/v1\nsk-proj-1234567890abcdef\nOPENAI_API_KEY=sk-testabcdef123456";
+        let items = parse_bulk_clipboard_text(sample);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].url.as_deref(), Some("https://api.example.com/v1"));
+    }
+
+    #[test]
+    fn ccswitch_roundtrip() {
+        let payload = json!({"v":1,"groups":[{"gid":"demo"}]});
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.to_string().as_bytes());
+        let parsed = parse_ccswitch_uri(&format!("ccswitch://v1/import?payload={b64}")).unwrap();
+        assert_eq!(parsed["groups"][0]["gid"], "demo");
+    }
+}

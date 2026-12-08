@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { api, del, openExternalUrl, post } from '../lib/api';
 import { AppleSwitch, Pill } from '../components/Controls';
+import { SubscriptionsExtrasPanel } from '../components/AdvancedPanels';
 import type { LoginFlowStatus, SubProviderView, SubsListResponse } from '../types';
 
 export function SubscriptionsPage({
@@ -522,6 +523,14 @@ export function SubscriptionsPage({
             </div>
           </div>
         </div>
+      )}
+      {data && (
+        <SubscriptionsExtrasPanel
+          providers={data.providers}
+          onToast={onToast}
+          onAskKey={onAskKey}
+          onRefresh={() => void load()}
+        />
       )}
     </div>
   );

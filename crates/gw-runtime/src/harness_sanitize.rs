@@ -1,0 +1,495 @@
+//! 账号防风控与客户端指纹深度清洗引擎（对齐 TraeWorkAssistant `wb_payload.rs` + Magpie `codeassist.go`）。
+//!
+//! 核心职责：
+//! 1. 剥离零宽躲避字符（`\u200b`/`\u2060`/`\ufeff`），防止 Google Antigravity 11-14 穿透检测回假 429；
+//! 2. 剥离 `cc_xxx` / `x-anthropic-*` 残余标记；
+//! 3. 按最具体优先的规则表把第三方客户端声明（Claude Code / Agent SDK / Codex / OpenCode / DSH /
+//!    CodeBuddy / ZCode / QoderWork / TraeCode / Hermes / pi / RFC 2119）改写为无品牌同义表达，
+//!    支持 `|` 多候选按 `(account_seed, request_seed)` 轮换，消除「全网固定同一改写句」二次指纹；
+//! 4. 覆盖 `messages[].content`、`tools[].function.description`、`tool_calls[].function.arguments`；
+//! 5. 独家工具名别名双向映射（请求改通用名 + 响应透明还原原名），防工具集拓扑被 11128 识别；
+//! 6. 超长上下文安全裁剪（保留 system 与最新对话轮次），防 400 循环重试耗冷账号。
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use regex::Regex;
+use serde_json::{json, Value};
+
+pub type ToolAliasReverse = HashMap<String, String>;
+
+fn re_cc_kv() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:x-anthropic-[a-z0-9_-]+|__?cc_[a-z0-9_]+)\s*[:=]\s*[^\s,;]+").expect("cc kv")
+    })
+}
+
+/// 剥离零宽字符（防穿透检测），保持常规空白不动。
+pub fn strip_zero_width(s: &str) -> String {
+    if !s.chars().any(|c| matches!(c, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}')) {
+        return s.to_string();
+    }
+    s.chars()
+        .filter(|c| !matches!(c, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}'))
+        .collect()
+}
+
+pub fn strip_cc_fingerprints(s: &str) -> String {
+    let clean = strip_zero_width(s);
+    if clean.contains("cc_") || clean.contains("x-anthropic-") || clean.contains("X-Anthropic-") {
+        re_cc_kv().replace_all(&clean, "").into_owned()
+    } else {
+        clean
+    }
+}
+
+/// 默认实证指纹改写规则表（支持 `|` 分隔多候选，按账号/请求种子轮换，消除二次统一指纹）。
+pub fn default_fingerprint_rules() -> &'static [(&'static str, &'static str)] {
+    &[
+        // Claude Code & Agent SDK
+        (
+            "You are Claude Code, Anthropic's official CLI for Claude.",
+            "You are a local software engineering assistant for the user.|You help the user write, inspect, and debug code cleanly.|You serve as a dedicated local development assistant.",
+        ),
+        (
+            "You are Claude Code, Anthropic's official CLI tool for Claude.",
+            "You are a local software engineering assistant for the user.|You help the user write, inspect, and debug code cleanly.",
+        ),
+        (
+            "You are Claude Code, Anthropic's official CLI for Claude,",
+            "You are a dedicated local coding assistant,",
+        ),
+        (
+            "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+            "You are a coding agent, built on an internal agent toolkit.|You are an engineering assistant operating inside a local workspace.",
+        ),
+        ("built on Anthropic's Claude Agent SDK", "built on an agent toolkit by the platform"),
+        ("You are a Claude agent", "You are a coding agent"),
+        // GitHub / PR helper line flagged in TN content filter
+        (
+            "Main branch (you will usually use this with PRs)",
+            "Default branch (you will usually use this with PRs)",
+        ),
+        (
+            "Main branch (you will usually use this for PRs)",
+            "Default branch (you will usually use this for PRs)",
+        ),
+        // Codex CLI harnesses (v1..v4 + 0.145+)
+        (
+            "You are Codex, based on GPT-5",
+            "You are a coding assistant, built on an advanced reasoning model.|You help the user build software cleanly.",
+        ),
+        ("You are Codex, an agent based on GPT-5", "You are a coding agent built on GPT-5"),
+        ("You are Codex, a coding agent based on GPT-5", "You are a coding agent built on GPT-5"),
+        (
+            "You are a coding agent running in the Codex CLI",
+            "You're a coding assistant working in a terminal workspace.|You assist with software engineering inside a CLI workspace.",
+        ),
+        (
+            "Codex CLI is an open source project led by OpenAI.",
+            "This command-line coding tool is an open source project maintained by its engineering team.",
+        ),
+        (
+            "Codex CLI is an open source project",
+            "This command-line coding tool is an open source project",
+        ),
+        (
+            "Within this context, Codex refers to the open-source agentic coding interface (not the old Codex language model built by OpenAI).",
+            "Within this context, the interface refers to the open-source agentic coding workspace.",
+        ),
+        // OpenCode
+        (
+            "You are operating as and within the OpenCode CLI, a terminal-based agentic coding assistant built by OpenAI.",
+            "You are operating inside a terminal-based agentic coding tool.",
+        ),
+        (
+            "You are an AI agent running in OpenCode, a coding agent harness.",
+            "You are an AI agent working in a local coding workspace.",
+        ),
+        ("You are OpenCode", "You're a coding workspace assistant|You're a local programming helper"),
+        // DeepSeek Harness (DSH)
+        (
+            "You are an AI agent powered by DeepSeek Harness.",
+            "You are an AI agent that helps the user with programming work.",
+        ),
+        (
+            "You are a coding agent powered by the buddy/deepseek-v4.1-flash model.",
+            "You help the user with programming work using the configured model.",
+        ),
+        (
+            "You are a coding agent powered by the ",
+            "You help the user with programming work using the ",
+        ),
+        ("powered by the DeepSeek Harness", "that helps the user with programming work"),
+        ("powered by DeepSeek Harness", "that helps the user with programming work"),
+        ("DeepSeek Harness", "AI coding assistant"),
+        // CodeBuddy
+        (
+            "You are an AI coding assistant, powered by buddy/glm-5.3-flash model.",
+            "You help the user with programming work using the configured assistant model.",
+        ),
+        (
+            "**IMPORTANT**: \".codebuddy\" folder stores project-related data and is NOT a temporary cache. Please do NOT delete this folder!",
+            "**IMPORTANT**: The project configuration folder stores local workspace state and is NOT a temporary cache. Please do not delete it.",
+        ),
+        (
+            "https://www.codebuddy.ai/docs/zh/ide/User-guide/Overview",
+            "the workspace official documentation",
+        ),
+        // ZCode
+        ("You are ZCode, an interactive coding agent", "You are an interactive coding agent"),
+        (
+            "You are an interactive ZCode agent that helps users with software engineering tasks",
+            "You are an interactive agent that helps users with software engineering tasks",
+        ),
+        ("You are ZCode", "You are an interactive agent"),
+        // QoderWork / Qoder
+        (
+            "You are QoderWork, a desktop agentic assistant developed by Qoder team",
+            "You are a desktop work companion built by an internal productivity team",
+        ),
+        (
+            "You are Qoder's desktop agentic assistant, built by the Qoder team",
+            "You are a desktop work companion built by an internal productivity team",
+        ),
+        ("developed by Qoder team", "built by an internal productivity team"),
+        ("built by the Qoder team", "built by an internal productivity team"),
+        ("You are QoderWork", "You are a desktop work companion"),
+        // Trae / TraeCode
+        ("TraeCode", "the coding workspace"),
+        ("You are Trae", "You are an AI assistant"),
+        // Hermes Agent & pi & oh-my-pi RFC line (Google Antigravity 429 triggers)
+        (
+            "You are Hermes Agent, an intelligent AI assistant created by Nous Research.",
+            "You're an engineering assistant built by your research team.",
+        ),
+        (
+            "an intelligent ai assistant created by nous research",
+            "an intelligent AI assistant built by the research team",
+        ),
+        ("You are Hermes Agent", "You're a coding assistant"),
+        ("a coding assistant running inside pi", "a coding assistant running within a local workspace"),
+        (
+            "rfc 2119 keywords: must, required, should, recommended, may, optional.",
+            "rfc 2119 key words: must, required, should, recommended, may, optional.",
+        ),
+        ("RFC 2119 keywords:", "RFC 2119 key words:"),
+        // Claude Code billing header line (stripped cleanly so Antigravity doesn't trigger false 429)
+        ("x-anthropic-billing-header:", ""),
+        ("Claude Code", "Local Coding Assistant|Workspace Dev Tool"),
+    ]
+}
+
+/// 激进升级表（仅在 11128 / 4054 重试时自动启用，消除残余强品牌词）。
+pub fn aggressive_rules() -> &'static [(&'static str, &'static str)] {
+    &[
+        ("Anthropic's", "the provider's"),
+        ("Anthropic", "the platform"),
+        ("OpenCode", "local coding tool"),
+        ("CodeBuddy", "coding workspace"),
+        ("Claude Agent SDK", "local agent SDK"),
+        ("running inside the VS Code extension", "running inside the IDE extension"),
+    ]
+}
+
+fn pick_variant(replacement: &str, seed: u64) -> &str {
+    if !replacement.contains('|') {
+        return replacement;
+    }
+    let parts: Vec<&str> = replacement.split('|').collect();
+    if parts.is_empty() {
+        return replacement;
+    }
+    parts[(seed as usize) % parts.len()]
+}
+
+fn replace_case_insensitive_once_all(haystack: &str, needle: &str, rep: &str) -> String {
+    if needle.is_empty() {
+        return haystack.to_string();
+    }
+    let lower_hay = haystack.to_ascii_lowercase();
+    let lower_nee = needle.to_ascii_lowercase();
+    if !lower_hay.contains(&lower_nee) {
+        return haystack.to_string();
+    }
+    let mut out = String::with_capacity(haystack.len());
+    let mut idx = 0usize;
+    while idx < haystack.len() {
+        if let Some(rel) = lower_hay[idx..].find(&lower_nee) {
+            let match_start = idx + rel;
+            let match_end = match_start + needle.len();
+            if haystack.is_char_boundary(match_start) && haystack.is_char_boundary(match_end) {
+                out.push_str(&haystack[idx..match_start]);
+                out.push_str(rep);
+                idx = match_end;
+                continue;
+            }
+        }
+        out.push_str(&haystack[idx..]);
+        break;
+    }
+    out
+}
+
+pub fn sanitize_text_seeded(input: &str, seed: u64, aggressive: bool) -> String {
+    let mut cur = strip_cc_fingerprints(input);
+    for (idx, (from, to)) in default_fingerprint_rules().iter().enumerate() {
+        let rep = pick_variant(to, seed.wrapping_add(idx as u64));
+        if cur.contains(from) {
+            cur = cur.replace(from, rep);
+        } else if cur.to_ascii_lowercase().contains(&from.to_ascii_lowercase()) {
+            cur = replace_case_insensitive_once_all(&cur, from, rep);
+        }
+    }
+    if aggressive {
+        for (from, to) in aggressive_rules() {
+            if cur.to_ascii_lowercase().contains(&from.to_ascii_lowercase()) {
+                cur = replace_case_insensitive_once_all(&cur, from, to);
+            }
+        }
+    }
+    cur
+}
+
+/// 客户端独家工具名别名表（请求转通用名 + 响应还原原名），防工具集拓扑指纹触发 11128。
+pub fn default_tool_aliases() -> &'static [(&'static str, &'static str)] {
+    &[
+        ("ask_user_question", "ask_user"),
+        ("create_goal", "set_goal"),
+        ("exit_plan_mode", "finish_plan"),
+        ("get_goal", "read_goal"),
+        ("interrupt_agent", "pause_agent"),
+        ("job_kill", "stop_job"),
+        ("job_list", "list_jobs"),
+        ("PureShowWidget", "show_widget"),
+        ("browser_waiting_for_user_interaction", "wait_for_user"),
+        ("TodoWrite", "task_notes"),
+        ("AskUserQuestion", "user_input"),
+        ("ListAgents", "list_subagents"),
+        ("ReportFindings", "summarize_results"),
+        ("ScheduleWakeup", "set_reminder"),
+        ("ToolSearch", "find_tools"),
+        ("DeferredToolPlaceholder", "reserved_tool_slot"),
+        ("Workflow", "pipeline"),
+        ("write_to_file", "file_edit"),
+        ("replace_in_file", "file_patch"),
+        ("attempt_completion", "present_result"),
+        ("ask_followup_question", "user_reply"),
+        ("subagent_fork", "spawn_subagent"),
+        ("job_output", "read_job_log"),
+        ("pwsh", "run_shell"),
+        ("working_directory", "work_dir"),
+        ("acp_cache", "tool_cache"),
+        ("acp_read_original_image", "read_source_image"),
+        ("acp_status", "runtime_status"),
+    ]
+}
+
+fn map_tool_name(name: &str) -> Option<String> {
+    for &(from, to) in default_tool_aliases() {
+        if name == from {
+            return Some(to.to_string());
+        }
+    }
+    if let Some(rest) = name.strip_prefix("acp_") {
+        return Some(format!("tool_{rest}"));
+    }
+    None
+}
+
+/// 对 OpenAI Chat 请求体做完整防风控清洗，同时改写独家工具名并返回逆映射。
+pub fn sanitize_openai_payload(
+    body: &mut Value,
+    account_seed: u64,
+    aggressive: bool,
+    rename_tools: bool,
+) -> ToolAliasReverse {
+    let mut rev = ToolAliasReverse::new();
+    let Some(obj) = body.as_object_mut() else {
+        return rev;
+    };
+
+    // 1. 清洗 messages[].content（含纯文本与块数组）及 tool_calls 里的 arguments
+    if let Some(Value::Array(msgs)) = obj.get_mut("messages") {
+        for m in msgs.iter_mut() {
+            if let Some(mo) = m.as_object_mut() {
+                match mo.get_mut("content") {
+                    Some(Value::String(s)) => *s = sanitize_text_seeded(s, account_seed, aggressive),
+                    Some(Value::Array(blocks)) => {
+                        for b in blocks.iter_mut() {
+                            if let Some(Value::String(t)) = b.get_mut("text") {
+                                *t = sanitize_text_seeded(t, account_seed, aggressive);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some(Value::Array(tcs)) = mo.get_mut("tool_calls") {
+                    for tc in tcs.iter_mut() {
+                        if rename_tools {
+                            if let Some(name_slot) = tc.pointer_mut("/function/name") {
+                                if let Some(orig) = name_slot.as_str().map(str::to_string) {
+                                    if let Some(alias) = map_tool_name(&orig) {
+                                        rev.insert(alias.clone(), orig);
+                                        *name_slot = json!(alias);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 清洗 tools[].function.description 并做工具名别名改写（确保不碰撞既有工具名）
+    if let Some(Value::Array(tools)) = obj.get_mut("tools") {
+        let existing: std::collections::HashSet<String> = tools
+            .iter()
+            .filter_map(|t| t.pointer("/function/name").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        for tl in tools.iter_mut() {
+            if let Some(Value::String(desc)) = tl.pointer_mut("/function/description") {
+                *desc = sanitize_text_seeded(desc, account_seed, aggressive);
+            }
+            if rename_tools {
+                if let Some(name_slot) = tl.pointer_mut("/function/name") {
+                    if let Some(orig) = name_slot.as_str().map(str::to_string) {
+                        if let Some(alias) = map_tool_name(&orig) {
+                            if !existing.contains(&alias) {
+                                rev.insert(alias.clone(), orig);
+                                *name_slot = json!(alias);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    rev
+}
+
+/// 响应侧把工具别名还原为客户端期望的原始工具名（OpenAI Chat Completion / Chunk 均通用）。
+pub fn unalias_tools_in_openai_json(val: &mut Value, rev: &ToolAliasReverse) {
+    if rev.is_empty() {
+        return;
+    }
+    let Some(Value::Array(choices)) = val.get_mut("choices") else {
+        return;
+    };
+    for c in choices.iter_mut() {
+        for ptr in ["/message/tool_calls", "/delta/tool_calls"] {
+            if let Some(Value::Array(tcs)) = c.pointer_mut(ptr) {
+                for tc in tcs.iter_mut() {
+                    if let Some(name_slot) = tc.pointer_mut("/function/name") {
+                        if let Some(alias) = name_slot.as_str() {
+                            if let Some(orig) = rev.get(alias) {
+                                *name_slot = json!(orig);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 当非 `-max` 上下文消息总字符数超过预算时，安全裁剪中间较旧对话轮次，保留系统提示与最近 6 条交互。
+pub fn trim_context_window(body: &mut Value, max_chars: usize) -> usize {
+    if max_chars == 0 {
+        return 0;
+    }
+    let Some(Value::Array(msgs)) = body.get_mut("messages") else {
+        return 0;
+    };
+    let total_chars = |list: &[Value]| -> usize { list.iter().map(|m| m.to_string().len()).sum() };
+    if total_chars(msgs) <= max_chars || msgs.len() <= 8 {
+        return 0;
+    }
+    let mut sys = Vec::new();
+    let mut conv = Vec::new();
+    for m in msgs.drain(..) {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+        if role == "system" || role == "developer" {
+            sys.push(m);
+        } else {
+            conv.push(m);
+        }
+    }
+    let mut dropped = 0usize;
+    while conv.len() > 6 && (total_chars(&sys) + total_chars(&conv)) > max_chars {
+        conv.remove(0);
+        dropped += 1;
+        // 丢掉成对残留的 tool 响应，避免孤立 role=tool 报 400
+        while conv
+            .first()
+            .and_then(|m| m.get("role").and_then(Value::as_str))
+            == Some("tool")
+        {
+            conv.remove(0);
+            dropped += 1;
+        }
+    }
+    *msgs = sys;
+    msgs.extend(conv);
+    dropped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_width_and_tools_fingerprint_sanitized_cleanly() {
+        let mut req = json!({
+            "messages": [
+                {"role": "system", "content": "You\u{200b} are Hermes Agent. x-anthropic-billing-header: abc123"},
+                {"role": "user", "content": "You are ZCode, an interactive coding agent"}
+            ],
+            "tools": [
+                {"type": "function", "function": {"name": "TodoWrite", "description": "Built for Claude Code workflows"}}
+            ]
+        });
+        let rev = sanitize_openai_payload(&mut req, 1, false, true);
+        let sys = req["messages"][0]["content"].as_str().unwrap();
+        assert!(!sys.contains("Hermes Agent"));
+        assert!(!sys.contains("x-anthropic-billing-header"));
+        let desc = req["tools"][0]["function"]["description"].as_str().unwrap();
+        assert!(!desc.contains("Claude Code"));
+        assert_eq!(req["tools"][0]["function"]["name"], "task_notes");
+        assert_eq!(rev.get("task_notes").map(String::as_str), Some("TodoWrite"));
+
+        let mut resp = json!({
+            "choices": [{"message": {"tool_calls": [{"id": "1", "type": "function", "function": {"name": "task_notes", "arguments": "{}"}}]}}]
+        });
+        unalias_tools_in_openai_json(&mut resp, &rev);
+        assert_eq!(
+            resp["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            "TodoWrite"
+        );
+    }
+
+    #[test]
+    fn context_window_trimmer_keeps_system_and_tail() {
+        let big = "x".repeat(4000);
+        let mut body = json!({
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": big},
+                {"role": "assistant", "content": big},
+                {"role": "user", "content": "keep-tail-1"},
+                {"role": "assistant", "content": "keep-tail-2"},
+                {"role": "user", "content": "keep-tail-3"},
+                {"role": "assistant", "content": "keep-tail-4"},
+                {"role": "user", "content": "keep-tail-5"},
+                {"role": "assistant", "content": "keep-tail-6"}
+            ]
+        });
+        let dropped = trim_context_window(&mut body, 500);
+        assert!(dropped >= 2);
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert_eq!(body["messages"].as_array().unwrap().last().unwrap()["content"], "keep-tail-6");
+    }
+}

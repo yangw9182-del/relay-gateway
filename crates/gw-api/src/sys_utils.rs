@@ -1,0 +1,194 @@
+//! C10 (WSL2 双端接管同步 / Windows 开机自启 / 系统防休眠 / 上游状态页探测) + B8 (GitHub Release 版本更新检查)。
+//!
+//! 全部按需执行，不启用防休眠时不改动任何系统电源状态或后台轮询。
+
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use reqwest::Client;
+use serde_json::{json, Value};
+
+static AWAKE_GUARD: AtomicBool = AtomicBool::new(false);
+
+pub fn is_awake_guard_enabled() -> bool {
+    AWAKE_GUARD.load(Ordering::Relaxed)
+}
+
+pub fn set_awake_guard(on: bool) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetThreadExecutionState(esFlags: u32) -> u32;
+        }
+        const ES_CONTINUOUS: u32 = 0x8000_0000;
+        const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+        let flags = if on {
+            ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+        } else {
+            ES_CONTINUOUS
+        };
+        let prev = unsafe { SetThreadExecutionState(flags) };
+        if prev == 0 {
+            return Err("设置 Windows 防休眠执行状态失败".into());
+        }
+    }
+    AWAKE_GUARD.store(on, Ordering::Release);
+    Ok(on)
+}
+
+pub fn get_autostart_status() -> bool {
+    #[cfg(windows)]
+    {
+        use winreg::enums::HKEY_CURRENT_USER;
+        use winreg::RegKey;
+        return RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run")
+            .and_then(|k| k.get_value::<String, _>("RelayGateway"))
+            .is_ok();
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+pub fn set_autostart(on: bool) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        use winreg::enums::{HKEY_CURRENT_USER, KEY_WRITE};
+        use winreg::RegKey;
+        let rk = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey_with_flags("Software\\Microsoft\\Windows\\CurrentVersion\\Run", KEY_WRITE)
+            .map_err(|e| format!("打开注册表 Run 键失败: {e}"))?;
+        if on {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let cmd = format!("\"{}\" serve", exe.display());
+            rk.set_value("RelayGateway", &cmd).map_err(|e| e.to_string())?;
+        } else {
+            let _ = rk.delete_value("RelayGateway");
+        }
+        return Ok(on);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = on;
+        Err("开机自启目前仅支持 Windows 注册表写入".into())
+    }
+}
+
+/// 将主机侧 Codex/Claude 接线配置双端同步到 WSL2 发行版 `~`。
+pub fn sync_wiring_to_wsl2(gateway_url: &str, api_key: &str) -> Result<Value, String> {
+    let list_out = Command::new("wsl.exe")
+        .args(["-l", "-q"])
+        .output()
+        .map_err(|e| format!("未检测到 WSL2 (`wsl.exe`): {e}"))?;
+    if !list_out.status.success() {
+        return Err("未检测到已安装的 WSL2 发行版".into());
+    }
+    let raw = String::from_utf16_lossy(
+        &list_out
+            .stdout
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect::<Vec<_>>(),
+    );
+    let distros: Vec<String> = raw
+        .lines()
+        .map(|s| s.trim_matches('\0').trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if distros.is_empty() {
+        return Err("WSL2 发行版列表为空".into());
+    }
+
+    let script = format!(
+        "mkdir -p ~/.claude ~/.codex && \
+         printf '{{\"env\":{{\"ANTHROPIC_BASE_URL\":\"{url}\",\"ANTHROPIC_AUTH_TOKEN\":\"{key}\"}}}}\n' > ~/.claude/settings.relay.json && \
+         printf 'model_provider = \"relay_gateway\"\n[model_providers.relay_gateway]\nname = \"RelayGateway\"\nbase_url = \"{url}/v1\"\nwire_api = \"responses\"\n' > ~/.codex/config.relay.toml",
+        url = gateway_url.trim_end_matches('/'),
+        key = api_key,
+    );
+
+    let mut results = Vec::new();
+    for d in &distros {
+        let res = Command::new("wsl.exe")
+            .args(["-d", d, "--", "sh", "-c", &script])
+            .output();
+        match res {
+            Ok(o) => results.push(json!({"distro": d, "ok": o.status.success()})),
+            Err(e) => results.push(json!({"distro": d, "ok": false, "err": e.to_string()})),
+        }
+    }
+    Ok(json!({ "ok": true, "distros": results }))
+}
+
+/// 并发探测各上游公共服务可达性与响应延时。
+pub async fn probe_upstream_statuses(client: &Client) -> Vec<Value> {
+    let targets = [
+        ("OpenAI Status", "https://status.openai.com/api/v2/status.json"),
+        ("Anthropic Status", "https://status.anthropic.com/api/v2/status.json"),
+        ("WorkBuddy CN", "https://www.codebuddy.cn"),
+        ("Qoder Gateway", "https://gateway.qoder.com.cn"),
+        ("CodeArts Huawei", "https://snap-access.cn-north-4.myhuaweicloud.com"),
+    ];
+    let futs = targets.into_iter().map(|(name, url)| {
+        let c = client.clone();
+        async move {
+            let t0 = std::time::Instant::now();
+            match tokio::time::timeout(std::time::Duration::from_secs(6), c.get(url).send()).await {
+                Ok(Ok(r)) => json!({
+                    "name": name,
+                    "url": url,
+                    "ok": r.status().as_u16() < 500,
+                    "status": r.status().as_u16(),
+                    "ms": t0.elapsed().as_millis() as u64,
+                }),
+                Ok(Err(e)) => json!({
+                    "name": name,
+                    "url": url,
+                    "ok": false,
+                    "error": e.to_string(),
+                    "ms": t0.elapsed().as_millis() as u64,
+                }),
+                Err(_) => json!({
+                    "name": name,
+                    "url": url,
+                    "ok": false,
+                    "error": "timeout (6s)",
+                    "ms": 6000,
+                }),
+            }
+        }
+    });
+    futures_util::future::join_all(futs).await
+}
+
+/// B8: 检查 GitHub Release 最新版本（`yangw9182-del/relay-gateway`）。
+pub async fn check_github_update(client: &Client) -> Result<Value, String> {
+    let current = env!("CARGO_PKG_VERSION");
+    let resp = client
+        .get("https://api.github.com/repos/yangw9182-del/relay-gateway/releases/latest")
+        .header("user-agent", "RelayGateway-Updater")
+        .send()
+        .await
+        .map_err(|e| format!("检查 GitHub Release 失败: {e}"))?;
+    let st = resp.status();
+    let v: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析 Release 响应失败 ({st}): {e}"))?;
+    let latest_tag = v
+        .get("tag_name")
+        .and_then(Value::as_str)
+        .unwrap_or(current)
+        .to_string();
+    let clean_latest = latest_tag.trim_start_matches('v');
+    let has_update = clean_latest != current && !clean_latest.is_empty();
+    Ok(json!({
+        "ok": true,
+        "current_version": current,
+        "latest_tag": latest_tag,
+        "has_update": has_update,
+        "html_url": v.get("html_url").cloned().unwrap_or(Value::Null),
+        "body": v.get("body").and_then(Value::as_str).unwrap_or("").chars().take(1200).collect::<String>(),
+    }))
+}

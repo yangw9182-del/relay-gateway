@@ -29,6 +29,7 @@ import { ModelsPage } from './pages/Models';
 import { LogsPage } from './pages/Logs';
 import { PoolPage } from './pages/Pool';
 import { CheckinPage } from './pages/Checkin';
+import { EcosystemPage } from './pages/Ecosystem';
 import { SettingsPage } from './pages/Settings';
 
 export default function App() {
@@ -393,6 +394,7 @@ export default function App() {
                 />
               )}
               {view === 'checkin' && <CheckinPage onToast={toast} onAskKey={askKey} />}
+              {view === 'ecosystem' && <EcosystemPage onToast={toast} onAskKey={askKey} />}
               {view === 'settings' && (
                 <SettingsPage
                   stats={stats}

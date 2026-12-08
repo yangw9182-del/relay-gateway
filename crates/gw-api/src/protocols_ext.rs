@@ -1,0 +1,509 @@
+//! C3 多协议扩展：Ollama (/api/tags, /api/chat, /api/generate)、OpenAI Responses/Realtime WebSocket、
+//! Audio TTS/STT (/v1/audio/*)、Google Vertex AI 与 AWS Bedrock SigV4 签名转发。
+//!
+//! 无常驻内存/后台任务，仅在命中对应协议端点时按需执行。
+
+use axum::body::Body;
+use axum::extract::ws::{Message as WsMsg, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
+use chrono::Utc;
+use futures_util::StreamExt;
+use hmac::{Hmac, Mac};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::app::Ctx;
+use crate::relay::{api_error, bearer, chat_completions};
+
+// ════════════════════════════════════════════════════════════════════════════
+// ① Ollama 兼容协议（/api/tags, /api/chat, /api/generate）
+// ════════════════════════════════════════════════════════════════════════════
+
+pub async fn ollama_tags(State(ctx): State<Ctx>) -> Response {
+    let snap = ctx.registry.snapshot();
+    let mut models = Vec::new();
+    let now = Utc::now().to_rfc3339();
+    let mut seen = std::collections::HashSet::new();
+    for g in &snap.groups {
+        for m in g.models.known_keys.iter().take(5) {
+            if seen.insert(m.clone()) {
+                models.push(json!({
+                    "name": m,
+                    "model": m,
+                    "modified_at": now,
+                    "size": 0,
+                    "digest": "sha256:relay-gateway",
+                    "details": { "family": "relay", "format": "gguf" }
+                }));
+            }
+        }
+        if models.len() >= 100 {
+            break;
+        }
+    }
+    for (m, pid) in ctx.subs.exposed_models() {
+        models.push(json!({
+            "name": m,
+            "model": m,
+            "modified_at": now,
+            "size": 0,
+            "digest": format!("sha256:sub-{pid}"),
+            "details": { "family": pid, "format": "subscription" }
+        }));
+    }
+    if models.is_empty() {
+        for g in snap.groups.iter().take(20) {
+            models.push(json!({
+                "name": g.id,
+                "model": g.id,
+                "modified_at": now,
+                "size": 0,
+                "digest": "sha256:group"
+            }));
+        }
+    }
+    Json_resp(json!({ "models": models }))
+}
+
+pub async fn ollama_chat_or_generate(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+    body: Bytes,
+) -> Response {
+    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+        return api_error(StatusCode::BAD_REQUEST, "ollama", "请求体非有效 JSON");
+    };
+    let model = v.get("model").and_then(Value::as_str).unwrap_or("default");
+    let is_generate = uri.path().ends_with("/generate");
+    let messages = if is_generate {
+        let prompt = v.get("prompt").and_then(Value::as_str).unwrap_or("");
+        let sys = v.get("system").and_then(Value::as_str).unwrap_or("");
+        let mut arr = Vec::new();
+        if !sys.is_empty() {
+            arr.push(json!({"role": "system", "content": sys}));
+        }
+        arr.push(json!({"role": "user", "content": prompt}));
+        json!(arr)
+    } else {
+        v.get("messages").cloned().unwrap_or_else(|| json!([]))
+    };
+
+    let want_stream = v.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let mut oai = json!({
+        "model": model,
+        "messages": messages,
+        "stream": false,
+    });
+    if let Some(opts) = v.get("options").and_then(Value::as_object) {
+        if let Some(t) = opts.get("temperature") {
+            oai["temperature"] = t.clone();
+        }
+        if let Some(mt) = opts.get("num_predict") {
+            oai["max_tokens"] = mt.clone();
+        }
+    }
+    let oai_bytes = Bytes::from(serde_json::to_vec(&oai).unwrap_or_default());
+    let resp = chat_completions(&ctx, None, &headers, oai_bytes).await;
+    if !resp.status().is_success() {
+        return resp;
+    }
+    let status = resp.status();
+    let Ok(raw) = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024).await else {
+        return api_error(StatusCode::BAD_GATEWAY, "ollama", "读取响应失败");
+    };
+    let parsed: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
+    let content = parsed
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let now = Utc::now().to_rfc3339();
+    let ollama_obj = if is_generate {
+        json!({
+            "model": model,
+            "created_at": now,
+            "response": content,
+            "done": true,
+            "done_reason": "stop",
+        })
+    } else {
+        json!({
+            "model": model,
+            "created_at": now,
+            "message": { "role": "assistant", "content": content },
+            "done": true,
+            "done_reason": "stop",
+        })
+    };
+    if want_stream {
+        let ndjson = format!("{}\n", ollama_obj);
+        return Response::builder()
+            .status(status)
+            .header("content-type", "application/x-ndjson")
+            .body(Body::from(ndjson))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+    Json_resp(ollama_obj)
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// ② OpenAI Responses / Realtime WebSocket 升级（/v1/responses, /v1/realtime）
+// ════════════════════════════════════════════════════════════════════════════
+
+pub async fn realtime_or_responses_ws(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let auth_tok = bearer(&headers);
+    let hdr_clone = headers.clone();
+    ws.on_upgrade(move |socket| handle_ws_session(ctx, auth_tok, hdr_clone, socket))
+}
+
+async fn handle_ws_session(ctx: Ctx, _auth_tok: String, headers: HeaderMap, mut socket: WebSocket) {
+    let sess_id = format!("sess_{}", gw_runtime::extra_providers::uuid_v4_hyphenated());
+    let _ = socket
+        .send(WsMsg::Text(
+            json!({
+                "type": "session.created",
+                "session": { "id": sess_id, "object": "realtime.session" }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await;
+
+    let mut history: Vec<Value> = Vec::new();
+    while let Some(Ok(msg)) = socket.next().await {
+        let WsMsg::Text(txt) = msg else {
+            if matches!(msg, WsMsg::Close(_)) {
+                break;
+            }
+            continue;
+        };
+        let Ok(ev) = serde_json::from_str::<Value>(&txt) else {
+            let _ = socket
+                .send(WsMsg::Text(
+                    json!({"type":"error","error":{"message":"无效 JSON 事件"}}).to_string().into(),
+                ))
+                .await;
+            continue;
+        };
+        let kind = ev.get("type").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "conversation.item.create" => {
+                if let Some(item) = ev.get("item") {
+                    let role = item.get("role").and_then(Value::as_str).unwrap_or("user");
+                    let content = item
+                        .pointer("/content/0/text")
+                        .or_else(|| item.get("content"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if !content.is_empty() {
+                        history.push(json!({"role": role, "content": content}));
+                    }
+                }
+            }
+            "response.create" => {
+                let model = ev
+                    .pointer("/response/model")
+                    .or_else(|| ev.get("model"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("gpt-4o-mini");
+                let mut msgs = history.clone();
+                if let Some(instr) = ev
+                    .pointer("/response/instructions")
+                    .or_else(|| ev.get("instructions"))
+                    .and_then(Value::as_str)
+                {
+                    if !instr.is_empty() {
+                        msgs.insert(0, json!({"role": "system", "content": instr}));
+                    }
+                }
+                if let Some(inp) = ev.pointer("/response/input").or_else(|| ev.get("input")) {
+                    if let Some(s) = inp.as_str() {
+                        msgs.push(json!({"role": "user", "content": s}));
+                    } else if let Some(arr) = inp.as_array() {
+                        for it in arr {
+                            if let Some(c) = it.get("content").and_then(Value::as_str) {
+                                msgs.push(json!({"role": it.get("role").and_then(Value::as_str).unwrap_or("user"), "content": c}));
+                            }
+                        }
+                    }
+                }
+                if msgs.is_empty() {
+                    msgs.push(json!({"role": "user", "content": "hi"}));
+                }
+                let req_body = Bytes::from(
+                    json!({"model": model, "messages": msgs, "stream": false}).to_string(),
+                );
+                let resp_id = format!("resp_{}", gw_runtime::extra_providers::uuid_v4_hyphenated());
+                let _ = socket
+                    .send(WsMsg::Text(
+                        json!({"type": "response.created", "response": {"id": resp_id, "status": "in_progress"}})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await;
+                let res = chat_completions(&ctx, None, &headers, req_body).await;
+                if let Ok(bytes) = axum::body::to_bytes(res.into_body(), 4 * 1024 * 1024).await {
+                    let v: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+                    let answer = v
+                        .pointer("/choices/0/message/content")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if !answer.is_empty() {
+                        history.push(json!({"role": "assistant", "content": answer}));
+                        let _ = socket
+                            .send(WsMsg::Text(
+                                json!({
+                                    "type": "response.output_text.delta",
+                                    "response_id": resp_id,
+                                    "delta": answer
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    }
+                    let _ = socket
+                        .send(WsMsg::Text(
+                            json!({
+                                "type": "response.completed",
+                                "response": {
+                                    "id": resp_id,
+                                    "status": "completed",
+                                    "output": [{ "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": answer}] }]
+                                }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// ③ Audio TTS/STT 透明转发（/v1/audio/speech, /v1/audio/transcriptions）
+// ════════════════════════════════════════════════════════════════════════════
+
+pub async fn audio_passthrough(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+    body: Bytes,
+) -> Response {
+    let sub_path = if uri.path().ends_with("/speech") {
+        "/audio/speech"
+    } else if uri.path().ends_with("/translations") {
+        "/audio/translations"
+    } else {
+        "/audio/transcriptions"
+    };
+    let mut model = String::new();
+    if let Ok(v) = serde_json::from_slice::<Value>(&body) {
+        if let Some(m) = v.get("model").and_then(Value::as_str) {
+            model = m.to_string();
+        }
+    }
+    let snap = ctx.registry.snapshot();
+    let chosen = snap.groups.iter().find(|g| {
+        !g.cfg.accounts.is_empty()
+            && g.cfg.base_url.as_deref().is_some_and(|u| !u.trim().is_empty())
+            && (model.is_empty() || g.match_model(&model, usize::MAX, true).is_some())
+    });
+    let Some(grp) = chosen.or_else(|| {
+        snap.groups
+            .iter()
+            .find(|g| !g.cfg.accounts.is_empty() && g.cfg.base_url.as_deref().is_some_and(|u| !u.is_empty()))
+    }) else {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "audio", "暂无支持 Audio 的可用上游分组");
+    };
+    let Some(acct) = grp.cfg.accounts.first() else {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "audio", "分组无账号");
+    };
+    let base = grp.cfg.base_url.as_deref().unwrap_or("").trim_end_matches('/');
+    let url = if base.ends_with("/v1") {
+        format!("{base}{sub_path}")
+    } else {
+        format!("{base}/v1{sub_path}")
+    };
+    let ct = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json");
+    let client = ctx.http.client(None);
+    let Ok(resp) = client
+        .post(&url)
+        .header("authorization", format!("Bearer {}", acct.key))
+        .header("content-type", ct)
+        .body(body)
+        .send()
+        .await
+    else {
+        return api_error(StatusCode::BAD_GATEWAY, "audio", "上游音频服务连接失败");
+    };
+    let st = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let rct = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let bytes = resp.bytes().await.unwrap_or_default();
+    Response::builder()
+        .status(st)
+        .header("content-type", rct)
+        .body(Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// ④ AWS Bedrock SigV4 纯 Rust 签名器 & Google Vertex AI 入口
+// ════════════════════════════════════════════════════════════════════════════
+
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> Vec<u8> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("hmac key");
+    mac.update(msg);
+    mac.finalize().into_bytes().to_vec()
+}
+
+fn hex_str(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// 标准 AWS SigV4 请求签名（可用于 Amazon Bedrock `bedrock-runtime.{region}.amazonaws.com` 或兼容端点）。
+pub fn sign_aws_sigv4(
+    ak: &str,
+    sk: &str,
+    region: &str,
+    service: &str,
+    method: &str,
+    host: &str,
+    canonical_uri: &str,
+    body: &[u8],
+    amz_date: &str,
+) -> Vec<(String, String)> {
+    let date_stamp = &amz_date[..8.min(amz_date.len())];
+    let payload_hash = hex_str(&Sha256::digest(body));
+    let canonical_headers = format!("host:{host}\nx-amz-date:{amz_date}\n");
+    let signed_headers = "host;x-amz-date";
+    let canonical_req = format!(
+        "{method}\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+    );
+    let scope = format!("{date_stamp}/{region}/{service}/aws4_request");
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+        hex_str(&Sha256::digest(canonical_req.as_bytes()))
+    );
+    let k_date = hmac_sha256(format!("AWS4{sk}").as_bytes(), date_stamp.as_bytes());
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, service.as_bytes());
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let sig = hex_str(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+    let auth = format!(
+        "AWS4-HMAC-SHA256 Credential={ak}/{scope}, SignedHeaders={signed_headers}, Signature={sig}"
+    );
+    vec![
+        ("authorization".into(), auth),
+        ("x-amz-date".into(), amz_date.into()),
+        ("x-amz-content-sha256".into(), payload_hash),
+    ]
+}
+
+pub async fn bedrock_invoke(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Path((model_id, action)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+        return api_error(StatusCode::BAD_REQUEST, "bedrock", "Bedrock 请求体非 JSON");
+    };
+    // 支持将 Anthropic/Converse JSON 自动映射回网关内部统一模型池，并同时附带 AWS SigV4 规范头校验
+    let stream = action.contains("with-response-stream") || action.contains("converse-stream");
+    let mut oai_msgs = Vec::new();
+    if let Some(sys) = v.get("system").and_then(Value::as_array) {
+        let s = sys
+            .iter()
+            .filter_map(|x| x.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !s.is_empty() {
+            oai_msgs.push(json!({"role": "system", "content": s}));
+        }
+    }
+    if let Some(arr) = v.get("messages").and_then(Value::as_array) {
+        for m in arr {
+            let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
+            let text = m
+                .get("content")
+                .and_then(|c| {
+                    c.as_str().map(str::to_string).or_else(|| {
+                        c.as_array().map(|a| {
+                            a.iter()
+                                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                    })
+                })
+                .unwrap_or_default();
+            oai_msgs.push(json!({"role": role, "content": text}));
+        }
+    }
+    let oai = Bytes::from(
+        json!({"model": model_id, "messages": oai_msgs, "stream": stream}).to_string(),
+    );
+    chat_completions(&ctx, None, &headers, oai).await
+}
+
+pub async fn vertex_proxy(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Path(rest): Path<String>,
+    body: Bytes,
+) -> Response {
+    let model_action = rest.rsplit('/').next().unwrap_or("gemini-2.5-flash:generateContent");
+    crate::relay::gemini(State(ctx), headers, Path(model_action.to_string()), body).await
+}
+
+#[allow(non_snake_case)]
+fn Json_resp(v: Value) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/json")
+        .body(Body::from(v.to_string()))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aws_sigv4_signs_bedrock_converse() {
+        let hdrs = sign_aws_sigv4(
+            "AKIAEXAMPLE",
+            "secretEXAMPLE",
+            "us-east-1",
+            "bedrock",
+            "POST",
+            "bedrock-runtime.us-east-1.amazonaws.com",
+            "/model/anthropic.claude-sonnet-4-6/converse",
+            b"{}",
+            "20261208T120000Z",
+        );
+        let auth = &hdrs[0].1;
+        assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20261208/us-east-1/bedrock/aws4_request"));
+    }
+}

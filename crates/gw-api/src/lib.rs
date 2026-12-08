@@ -2,12 +2,21 @@
 
 pub mod admin;
 pub mod app;
+pub mod backup_sync;
 pub mod bridge;
+pub mod ecosystem;
 pub mod history;
+pub mod https_mitm;
 pub mod keys;
+pub mod ledger;
 pub mod mask;
+pub mod ops_ext;
+pub mod protocols_ext;
 pub mod relay;
+pub mod routing_policy;
 pub mod sub_relay;
+pub mod switcher;
+pub mod sys_utils;
 pub mod tasks;
 pub mod ui;
 pub mod wiring;
@@ -56,10 +65,13 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/groups/{gid}/new-account", post(admin::add_account))
         .route("/groups/{gid}/drop-account", post(admin::drop_account))
         .route("/groups/{gid}/verify-key", post(admin::verify_group_key))
+        .route("/groups/{gid}/sync-models", post(admin::group_sync_models))
+        .route("/groups/import-bulk", post(admin::groups_import_bulk))
         .route("/settings/pool", post(admin::set_pool))
         .route("/settings/balance", post(admin::set_balance))
         .route("/settings/wildcard", post(admin::set_wildcard))
         .route("/settings/masking", get(admin::get_masking).post(admin::set_masking))
+        .route("/settings/routing", get(admin::get_routing_policy).post(admin::set_routing_policy))
         .route("/keys", get(admin::keys_list))
         .route("/keys/new", post(admin::create_key))
         .route("/keys/{id}/toggle", post(admin::toggle_key))
@@ -82,6 +94,14 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/caps/probe", post(admin::caps_probe))
         .route("/proxy/rebind", post(admin::proxy_rebind))
         .route("/proxy/blacklist", post(admin::proxy_blacklist))
+        .route("/proxy/forward", get(admin::proxy_forward_status).post(admin::proxy_forward_toggle))
+        .route("/proxy/launch", post(admin::proxy_launch_app))
+        .route("/checkin/random", get(admin::checkin_random_status).post(admin::checkin_random_save_or_run))
+        .route("/switcher/ides", get(admin::switcher_ides))
+        .route("/switcher/switch", post(admin::switcher_switch))
+        .route("/switcher/reset-device", post(admin::switcher_reset_device))
+        .route("/switcher/ccswitch", get(admin::switcher_export_ccswitch).post(admin::switcher_parse_ccswitch))
+        .route("/rescue/python", post(admin::rescue_python_run))
         .route("/recheck", post(admin::recheck))
         .route("/reload", post(admin::reload))
         .route("/subs", get(admin::subs_list))
@@ -92,20 +112,63 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/subs/{provider}/import-local", post(admin::subs_import_local))
         .route("/subs/{provider}/import-token", post(admin::subs_import_token))
         .route("/subs/{provider}/accounts/{id}", delete(admin::subs_delete_account).post(admin::subs_toggle_account))
+        .route("/subs/{provider}/accounts/{id}/tags", post(admin::subs_set_tags))
         .route("/subs/{provider}/accounts/{id}/refresh", post(admin::subs_refresh_account))
+        .route("/subs/{provider}/probe-11128", post(admin::subs_probe_11128))
+        .route("/subs/export", get(admin::subs_export))
+        .route("/subs/import-batch", post(admin::subs_import_batch))
+        .route("/subs/decode-jwt", post(admin::subs_decode_jwt))
+        .route("/subs/doubao/{action}", post(admin::subs_doubao_action))
         .route("/clients", get(admin::clients_list))
         .route("/clients/{id}/connect", post(admin::client_connect))
-        .route("/clients/{id}/disconnect", post(admin::client_disconnect));
+        .route("/clients/{id}/disconnect", post(admin::client_disconnect))
+        // M1 用量账本 + M3 加密备份云同步 + M4 HTTPS/MITM + C10/B8 系统辅助
+        .route("/usage/ledger", get(admin::ledger_analytics).post(admin::ledger_toggle))
+        .route("/backup/export", post(admin::backup_export))
+        .route("/backup/import", post(admin::backup_import))
+        .route("/backup/sync", post(admin::backup_sync))
+        .route("/https", get(admin::https_status).post(admin::https_toggle))
+        .route("/https/captures", get(admin::https_captures).post(admin::https_set_capture))
+        .route("/sys/status", get(admin::sys_status))
+        .route("/sys/autostart", post(admin::sys_autostart))
+        .route("/sys/awake", post(admin::sys_awake))
+        .route("/sys/wsl-sync", post(admin::sys_wsl_sync))
+        .route("/sys/upstreams", get(admin::sys_upstreams))
+        .route("/sys/check-update", get(admin::sys_check_update))
+        // C5-C8 生态 / MCP / Memory / Artifacts / C9 运维会话 / C4 CLI Bridge / C2 Bun JS 宿主
+        .route("/ecosystem/library", get(admin::eco_library_list).post(admin::eco_library_upsert))
+        .route("/ecosystem/library/{id}", delete(admin::eco_library_delete))
+        .route("/ecosystem/library/sync", post(admin::eco_library_sync))
+        .route("/ecosystem/memory", get(admin::eco_memory_search).post(admin::eco_memory_add))
+        .route("/ecosystem/memory/{id}", delete(admin::eco_memory_delete))
+        .route("/ecosystem/memory/tidy", post(admin::eco_memory_tidy))
+        .route("/ecosystem/artifacts", get(admin::eco_artifacts_list).post(admin::eco_artifact_create))
+        .route("/ops/alerts", get(admin::ops_alerts_get).post(admin::ops_alerts_save))
+        .route("/ops/alerts/test", post(admin::ops_alerts_test))
+        .route("/ops/sessions", get(admin::ops_sessions))
+        .route("/ops/oidc/exchange", post(admin::ops_oidc_exchange))
+        .route("/cli/status", get(admin::cli_status).post(admin::cli_toggle))
+        .route("/cli/run", post(admin::cli_run))
+        .route("/plugins/bun", get(admin::bun_status).post(admin::bun_save))
+        .route("/plugins/bun/test", post(admin::bun_test))
+        // C3 Ollama 本地兼容协议
+        .route("/tags", get(protocols_ext::ollama_tags))
+        .route("/chat", post(protocols_ext::ollama_chat_or_generate))
+        .route("/generate", post(protocols_ext::ollama_chat_or_generate));
 
     let openai = Router::new()
         .route("/models", get(relay::models))
         .route("/chat/completions", post(global_chat))
         .route("/completions", post(relay::legacy_completions))
-        .route("/responses", post(relay::responses))
+        .route("/responses", post(relay::responses).get(protocols_ext::realtime_or_responses_ws))
+        .route("/realtime", get(protocols_ext::realtime_or_responses_ws))
         .route("/messages", post(relay::messages))
         .route("/messages/count_tokens", post(relay::count_tokens))
         .route("/embeddings", post(relay::embeddings))
         .route("/rerank", post(relay::rerank))
+        .route("/audio/speech", post(protocols_ext::audio_passthrough))
+        .route("/audio/transcriptions", post(protocols_ext::audio_passthrough))
+        .route("/audio/translations", post(protocols_ext::audio_passthrough))
         .route("/images/generations", post(global_chat))
         .fallback(openai_fallback);
 
@@ -117,6 +180,10 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/messages", post(relay::messages))
         .route("/messages/count_tokens", post(relay::count_tokens))
         .route("/v1beta/models/{*model_action}", post(relay::gemini))
+        .route("/bedrock/model/{model_id}/{action}", post(protocols_ext::bedrock_invoke))
+        .route("/vertex/{*rest}", post(protocols_ext::vertex_proxy))
+        .route("/mcp", post(admin::mcp_rpc_endpoint))
+        .route("/artifacts/{id}", get(admin::eco_artifact_preview))
         .nest("/api", api)
         .nest("/v1", openai)
         // 组前缀入口：/sensenova/v1/chat/completions、/sensenova（把 base_url 当聊天地址）

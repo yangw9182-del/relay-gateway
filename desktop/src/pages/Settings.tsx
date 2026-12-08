@@ -5,6 +5,7 @@ import { fmtDur, fmtInt, fmtMs } from '../lib/format';
 import { THEMES, type ThemeId } from '../lib/themes';
 import type { CapsStateResponse, StatsResponse } from '../types';
 import { AppleSwitch, KvRow, Pill, SegmentedControl } from '../components/Controls';
+import { SystemAdvancedSettingsCard } from '../components/AdvancedPanels';
 
 export function SettingsPage({
   stats,
@@ -726,6 +727,7 @@ export function SettingsPage({
           </div>
         </div>
       </div>
+      <SystemAdvancedSettingsCard onToast={onToast} onAskKey={onAskKey} />
     </div>
   );
 }

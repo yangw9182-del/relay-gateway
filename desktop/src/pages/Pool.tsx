@@ -5,6 +5,7 @@ import { api, getEntryKey, post } from '../lib/api';
 import { fmtClock, fmtCompact, fmtInt, fmtMs } from '../lib/format';
 import type { ProxyStateResponse } from '../types';
 import { EmptyState, Pill, SegmentedControl, StatCard } from '../components/Controls';
+import { LocalProxyForwardCard } from '../components/AdvancedPanels';
 
 export function PoolPage({
   hmsIpMode,
@@ -537,6 +538,7 @@ export function PoolPage({
           )}
         </div>
       </div>
+      <LocalProxyForwardCard onToast={onToast} onAskKey={onAskKey} />
     </div>
   );
 }

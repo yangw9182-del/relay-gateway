@@ -27,8 +27,16 @@ sha2 = { workspace = true }
 aes = { workspace = true }
 cbc = { workspace = true }
 p256 = { workspace = true }
+hmac = { workspace = true }
+md-5 = { workspace = true }
+num-bigint = { workspace = true }
+aes-gcm = { workspace = true }
+flate2 = { workspace = true }
 serde_urlencoded = { workspace = true }
 dirs = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+winreg = { workspace = true }
 
 [features]
 # 仅诊断用：分阶段内存打点（gw-cli --features memprof 会开）

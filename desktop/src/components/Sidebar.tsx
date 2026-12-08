@@ -5,6 +5,7 @@ import {
   FolderOpen,
   Globe,
   KeyRound,
+  Layers,
   LayoutDashboard,
   ListOrdered,
   Palette,
@@ -58,6 +59,7 @@ const GROUPS: {
         badge: (s) => (s.checkin?.running ? '执行中' : fmtCompact(s.checkin?.ok_today || 0)),
       },
       { key: 'pool', label: '代理出口池', icon: Globe, badge: (s) => fmtCompact(s.pool?.alive || 0) },
+      { key: 'ecosystem', label: '生态与账本', icon: Layers },
     ],
   },
   {

@@ -39,6 +39,9 @@ fn main() -> anyhow::Result<()> {
     if cmd == "watchdog" {
         return run_watchdog();
     }
+    if cmd == "statusline" {
+        return run_statusline();
+    }
 
     let exe_dir = base_dir();
     let config_path = discover_config_path(arg("config"), &exe_dir);
@@ -517,4 +520,42 @@ fn run_watchdog() -> anyhow::Result<()> {
         }
         Ok::<(), anyhow::Error>(())
     })
+}
+
+/// 终端提示栏单行状态探针 (`gw-cli statusline --listen 127.0.0.1:8788`)。
+fn run_statusline() -> anyhow::Result<()> {
+    let listen = arg("listen").unwrap_or_else(|| "127.0.0.1:8788".into());
+    let json_mode = std::env::args().any(|a| a == "--json");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (ok, body) = rt.block_on(async {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Ok(mut stream) = tokio::net::TcpStream::connect(&listen).await else {
+            return (false, String::new());
+        };
+        let req = format!("GET /api/health HTTP/1.1\r\nHost: {listen}\r\nConnection: close\r\n\r\n");
+        if stream.write_all(req.as_bytes()).await.is_err() {
+            return (false, String::new());
+        }
+        let mut buf = Vec::with_capacity(1024);
+        let _ = stream.read_to_end(&mut buf).await;
+        let text = String::from_utf8_lossy(&buf).to_string();
+        let json_part = text.split("\r\n\r\n").nth(1).unwrap_or("").trim().to_string();
+        (text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200"), json_part)
+    });
+    if json_mode {
+        if ok && !body.is_empty() {
+            println!("{body}");
+        } else {
+            println!("{{\"ok\":false,\"listen\":\"{listen}\"}}");
+        }
+    } else if ok {
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        let ver = v.get("version").and_then(|x| x.as_str()).unwrap_or(env!("CARGO_PKG_VERSION"));
+        println!("● RG v{ver} [{listen}] OK");
+    } else {
+        println!("○ RG [{listen}] OFFLINE");
+    }
+    Ok(())
 }

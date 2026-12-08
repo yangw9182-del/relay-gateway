@@ -57,6 +57,19 @@ pub struct App {
     pub subkeys: Arc<KeyStore>,
     /// 订阅账号池（WorkBuddy / Trae / Codex / Copilot / Gemini / Claude），关闭时零内存
     pub subs: Arc<gw_runtime::subscriptions::SubStore>,
+    /// 弹性路由策略（Node 链 / 6 模式 / 伪流式 / 竞速对冲），默认全走原生 picker
+    pub routing_policy: Arc<crate::routing_policy::RoutingPolicyStore>,
+    /// 随机错峰防风控签到调度与本地统一转发代理口（均按需开启，关闭零内存）
+    pub random_checkin: Arc<gw_runtime::random_checkin::RandomCheckinStore>,
+    pub local_forward: Arc<gw_runtime::local_proxy::LocalForwardProxy>,
+    /// 统一 SQLite 用量账本与自签名 HTTPS/MITM 管理器（关闭零连接/零监听）
+    pub ledger: Arc<crate::ledger::LedgerStore>,
+    pub https_mitm: Arc<crate::https_mitm::HttpsMitmManager>,
+    /// 共享 Agent 生态（Library/FTS5 记忆/Artifacts/MCP Router）与运维/CLI 桥接/Bun JS 宿主
+    pub ecosystem: Arc<crate::ecosystem::EcosystemStore>,
+    pub ops_ext: Arc<crate::ops_ext::OpsExtStore>,
+    pub cli_bridge: Arc<gw_runtime::cli_bridge::CliBridgeManager>,
+    pub bun_host: Arc<gw_runtime::bun_host::BunPluginHost>,
     pub privacy_masking: AtomicBool,
     pub mask_stats: Arc<MaskStats>,
     /// 后台自动抢救 / 浏览器接管任务状态
@@ -137,6 +150,15 @@ impl App {
             .unwrap_or_else(|| Path::new("."));
         let subkeys = Arc::new(KeyStore::open(cfg_dir));
         let subs = Arc::new(gw_runtime::subscriptions::SubStore::open_lazy(cfg_dir));
+        let routing_policy = Arc::new(crate::routing_policy::RoutingPolicyStore::open_lazy(cfg_dir));
+        let random_checkin = Arc::new(gw_runtime::random_checkin::RandomCheckinStore::open_lazy(cfg_dir));
+        let local_forward = Arc::new(gw_runtime::local_proxy::LocalForwardProxy::new_stopped());
+        let ledger = crate::ledger::LedgerStore::open_lazy(cfg_dir);
+        let https_mitm = crate::https_mitm::HttpsMitmManager::new_stopped(cfg_dir);
+        let ecosystem = crate::ecosystem::EcosystemStore::open_lazy(cfg_dir);
+        let ops_ext = crate::ops_ext::OpsExtStore::open_lazy(cfg_dir);
+        let cli_bridge = gw_runtime::cli_bridge::CliBridgeManager::new_disabled();
+        let bun_host = gw_runtime::bun_host::BunPluginHost::open_lazy(cfg_dir);
         let masking_on = registry
             .snapshot()
             .cfg
@@ -155,6 +177,15 @@ impl App {
             hist,
             subkeys,
             subs,
+            routing_policy,
+            random_checkin,
+            local_forward,
+            ledger,
+            https_mitm,
+            ecosystem,
+            ops_ext,
+            cli_bridge,
+            bun_host,
             privacy_masking: AtomicBool::new(masking_on),
             mask_stats: Arc::new(MaskStats::default()),
             failover_job: Mutex::new(BgJobState::default()),

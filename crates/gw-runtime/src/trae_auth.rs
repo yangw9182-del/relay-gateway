@@ -740,13 +740,16 @@ fn uuid_v4_like() -> String {
     )
 }
 
-/// 构造发往 Trae SOLO `llm_utils_chat` 的请求头与请求体。
-pub fn prepare_trae_chat_request(
+/// 构造发往 Trae SOLO `llm_utils_chat` 的请求头、请求体与工具别名逆映射（含防风控全量清洗与上下文裁剪）。
+pub fn prepare_trae_chat_request_ext(
     openai_body: &Value,
     jwt_token: &str,
     user_id: &str,
     cred: &DeviceCredential,
-) -> (Vec<(&'static str, String)>, Value) {
+    account_seed: u64,
+    aggressive: bool,
+    rename_tools: bool,
+) -> (Vec<(&'static str, String)>, Value, crate::harness_sanitize::ToolAliasReverse) {
     let model_raw = openai_body
         .get("model")
         .and_then(|v| v.as_str())
@@ -756,18 +759,16 @@ pub fn prepare_trae_chat_request(
     let (config_name, model_name, function) = trae_model_config(model_raw);
 
     let mut out = openai_body.clone();
+    let rev = crate::harness_sanitize::sanitize_openai_payload(&mut out, account_seed, aggressive, rename_tools);
+    if !is_max {
+        crate::harness_sanitize::trim_context_window(&mut out, 480_000);
+    }
     let obj = out.as_object_mut().expect("object");
     if let Some(Value::Array(msgs)) = obj.get_mut("messages") {
         for m in msgs.iter_mut() {
             if let Some(mo) = m.as_object_mut() {
                 if let Some(Value::String(s)) = mo.get("content").cloned().as_ref() {
-                    mo.insert("content".into(), json!([{ "type": "text", "text": crate::workbuddy::sanitize_harness_text(s) }]));
-                } else if let Some(Value::Array(blocks)) = mo.get_mut("content") {
-                    for b in blocks.iter_mut() {
-                        if let Some(Value::String(t)) = b.get_mut("text") {
-                            *t = crate::workbuddy::sanitize_harness_text(t);
-                        }
-                    }
+                    mo.insert("content".into(), json!([{ "type": "text", "text": s }]));
                 }
                 if let Some(Value::Array(tcs)) = mo.get_mut("tool_calls") {
                     for tc in tcs.iter_mut() {
@@ -833,7 +834,17 @@ pub fn prepare_trae_chat_request(
         ("x-ss-dp", "787976".to_string()),
         ("referer", format!("{TRAE_AGENT_HOST}/")),
     ];
-    (headers, out)
+    (headers, out, rev)
+}
+
+pub fn prepare_trae_chat_request(
+    openai_body: &Value,
+    jwt_token: &str,
+    user_id: &str,
+    cred: &DeviceCredential,
+) -> (Vec<(&'static str, String)>, Value) {
+    let (h, b, _) = prepare_trae_chat_request_ext(openai_body, jwt_token, user_id, cred, 0, false, false);
+    (h, b)
 }
 
 /// 将 Trae SOLO SSE 事件流（`event:output` / `thought` / `token_usage` / `done` / `error`）转换为标准 OpenAI SSE 分片及聚合 JSON。

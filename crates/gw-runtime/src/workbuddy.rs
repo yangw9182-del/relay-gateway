@@ -312,35 +312,25 @@ pub fn build_wb_chat_headers(
 
 /// 客户端 harness 指纹脱敏（用于 WorkBuddy / Trae / Antigravity），防止上游拒收第三方客户端身份特征。
 pub fn sanitize_harness_text(s: &str) -> String {
-    if !(s.contains("Claude Code")
-        || s.contains("Claude Agent SDK")
-        || s.contains("OpenCode")
-        || s.contains("Codex")
-        || s.contains("Hermes Agent")
-        || s.contains("Anthropic"))
-    {
-        return s.to_string();
-    }
-    let mut out = s.to_string();
-    for (pat, rep) in [
-        ("built on Anthropic's Claude Agent SDK", "built on an agent SDK framework"),
-        ("Claude Code", "Local Coding Assistant"),
-        ("OpenCode", "Local Dev Agent"),
-        ("You are Codex, an agent based on GPT-5", "You are a coding assistant built on GPT-5"),
-        ("You are Codex, a coding agent based on GPT-5", "You are a coding assistant built on GPT-5"),
-        ("You are a coding agent running in the Codex CLI", "You're a coding assistant running in a terminal"),
-        ("You are Hermes Agent", "You're a coding assistant"),
-    ] {
-        if out.contains(pat) {
-            out = out.replace(pat, rep);
-        }
-    }
-    out
+    crate::harness_sanitize::sanitize_text_seeded(s, 0, false)
 }
 
-/// 构造 WorkBuddy 上游请求体：强制 `stream: true`、字符串化对象态 `tool_choice`、清洗客户端指纹。
-pub fn prepare_wb_chat_body(openai_body: &Value) -> Value {
+/// 构造 WorkBuddy 上游请求体（带防风控全量清洗、工具别名与上下文裁剪）。
+pub fn prepare_wb_chat_body_ext(
+    openai_body: &Value,
+    account_seed: u64,
+    aggressive: bool,
+    rename_tools: bool,
+) -> (Value, crate::harness_sanitize::ToolAliasReverse) {
     let mut out = openai_body.clone();
+    let rev = crate::harness_sanitize::sanitize_openai_payload(&mut out, account_seed, aggressive, rename_tools);
+    let is_max = out
+        .get("model")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.trim().ends_with("-max"));
+    if !is_max {
+        crate::harness_sanitize::trim_context_window(&mut out, 480_000);
+    }
     if let Some(obj) = out.as_object_mut() {
         if let Some(m) = obj.get("model").and_then(|v| v.as_str()).map(str::to_string) {
             let clean = m
@@ -363,21 +353,13 @@ pub fn prepare_wb_chat_body(openai_body: &Value) -> Value {
                 obj.insert("tool_choice".into(), json!(name));
             }
         }
-        if let Some(Value::Array(msgs)) = obj.get_mut("messages") {
-            for m in msgs.iter_mut() {
-                if let Some(Value::String(s)) = m.get_mut("content") {
-                    *s = sanitize_harness_text(s);
-                } else if let Some(Value::Array(blocks)) = m.get_mut("content") {
-                    for b in blocks.iter_mut() {
-                        if let Some(Value::String(t)) = b.get_mut("text") {
-                            *t = sanitize_harness_text(t);
-                        }
-                    }
-                }
-            }
-        }
     }
-    out
+    (out, rev)
+}
+
+/// 构造 WorkBuddy 上游请求体：强制 `stream: true`、字符串化对象态 `tool_choice`、清洗客户端指纹。
+pub fn prepare_wb_chat_body(openai_body: &Value) -> Value {
+    prepare_wb_chat_body_ext(openai_body, 0, false, false).0
 }
 
 /// 将标准 OpenAI SSE 响应聚合为单个非流式 `chat.completion` JSON（供 WorkBuddy/Copilot 等强制 SSE 上游服务非流式客户端）。

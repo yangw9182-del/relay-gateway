@@ -1,0 +1,770 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  Archive,
+  BookOpen,
+  Brain,
+  Code2,
+  Coins,
+  FolderSync,
+  RefreshCw,
+  Search,
+  Sparkles,
+  Terminal,
+  Trash2,
+} from 'lucide-react';
+import { api, del, post } from '../lib/api';
+import { fmtClock, fmtInt } from '../lib/format';
+import { AppleSwitch, Pill, SegmentedControl, StatCard } from '../components/Controls';
+
+type EcoTab = 'library' | 'memory' | 'artifacts' | 'sessions' | 'ledger' | 'backup';
+
+export function EcosystemPage({
+  onToast,
+  onAskKey,
+}: {
+  onToast: (msg: string, kind?: 'ok' | 'warn' | 'bad') => void;
+  onAskKey: () => void;
+}) {
+  const [tab, setTab] = useState<EcoTab>('library');
+
+  // Library & MCP
+  const [libItems, setLibItems] = useState<any[]>([]);
+  const [libId, setLibId] = useState('');
+  const [libKind, setLibKind] = useState<'instruction' | 'skill' | 'mcp'>('instruction');
+  const [libName, setLibName] = useState('');
+  const [libContent, setLibContent] = useState('');
+  const [mcpTools, setMcpTools] = useState<any[]>([]);
+
+  // Memory FTS5
+  const [memQ, setMemQ] = useState('');
+  const [memItems, setMemItems] = useState<any[]>([]);
+  const [memScope, setMemScope] = useState('global');
+  const [memTags, setMemTags] = useState('');
+  const [memText, setMemText] = useState('');
+
+  // Artifacts
+  const [artItems, setArtItems] = useState<any[]>([]);
+  const [artTitle, setArtTitle] = useState('');
+  const [artKind, setArtKind] = useState('html');
+  const [artContent, setArtContent] = useState('<h1>Hello RelayGateway Artifact</h1>');
+
+  // Sessions & CLI Bridge
+  const [cliEnabled, setCliEnabled] = useState(false);
+  const [cliTool, setCliTool] = useState<'claude' | 'codex'>('claude');
+  const [cliPrompt, setCliPrompt] = useState('');
+  const [cliOut, setCliOut] = useState('');
+  const [cliBusy, setCliBusy] = useState(false);
+  const [sessions, setSessions] = useState<any[]>([]);
+
+  // Ledger
+  const [ledger, setLedger] = useState<any>(null);
+  const [fxInput, setFxInput] = useState('7.25');
+
+  // Backup
+  const [bakPass, setBakPass] = useState('');
+  const [bakBundle, setBakBundle] = useState('');
+  const [syncKind, setSyncKind] = useState<'webdav' | 's3' | 'github_gist'>('webdav');
+  const [syncUrl, setSyncUrl] = useState('');
+  const [syncUser, setSyncUser] = useState('');
+  const [syncSecret, setSyncSecret] = useState('');
+  const [syncRegion, setSyncRegion] = useState('us-east-1');
+  const [syncS3Sk, setSyncS3Sk] = useState('');
+
+  const handleErr = useCallback(
+    (e: any, fallback: string) => {
+      const msg = String(e?.message || fallback);
+      if (msg.includes('401')) onAskKey();
+      onToast(msg, 'bad');
+    },
+    [onAskKey, onToast]
+  );
+
+  const loadLibrary = useCallback(async () => {
+    try {
+      const [r, m] = await Promise.all([
+        api<{ items: any[] }>('/api/ecosystem/library'),
+        post<{ result?: { tools?: any[] } }>('/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }).catch(
+          () => ({ result: { tools: [] } })
+        ),
+      ]);
+      setLibItems(r.items || []);
+      setMcpTools(m.result?.tools || []);
+    } catch (e) {
+      handleErr(e, '加载 Library 失败');
+    }
+  }, [handleErr]);
+
+  const loadMemory = useCallback(
+    async (q = memQ) => {
+      try {
+        const r = await api<{ items: any[] }>(`/api/ecosystem/memory?q=${encodeURIComponent(q)}`);
+        setMemItems(r.items || []);
+      } catch (e) {
+        handleErr(e, '加载记忆失败');
+      }
+    },
+    [handleErr, memQ]
+  );
+
+  const loadArtifacts = useCallback(async () => {
+    try {
+      const r = await api<{ items: any[] }>('/api/ecosystem/artifacts');
+      setArtItems(r.items || []);
+    } catch (e) {
+      handleErr(e, '加载 Artifacts 失败');
+    }
+  }, [handleErr]);
+
+  const loadSessions = useCallback(async () => {
+    try {
+      const [s, c] = await Promise.all([
+        api<{ sessions: any[] }>('/api/ops/sessions'),
+        api<{ enabled: boolean }>('/api/cli/status'),
+      ]);
+      setSessions(s.sessions || []);
+      setCliEnabled(!!c.enabled);
+    } catch (e) {
+      handleErr(e, '加载会话失败');
+    }
+  }, [handleErr]);
+
+  const loadLedger = useCallback(async () => {
+    try {
+      const r = await api<any>('/api/usage/ledger');
+      setLedger(r);
+      if (r.usd_cny_rate) setFxInput(String(r.usd_cny_rate));
+    } catch (e) {
+      handleErr(e, '加载用量账本失败');
+    }
+  }, [handleErr]);
+
+  useEffect(() => {
+    if (tab === 'library') void loadLibrary();
+    if (tab === 'memory') void loadMemory();
+    if (tab === 'artifacts') void loadArtifacts();
+    if (tab === 'sessions') void loadSessions();
+    if (tab === 'ledger') void loadLedger();
+  }, [tab, loadLibrary, loadMemory, loadArtifacts, loadSessions, loadLedger]);
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-[20px] font-bold tracking-tight text-ink">共享生态 · 记忆 · 账本 · 云同步</h1>
+          <p className="text-[12.5px] text-muted">
+            统一 /mcp 聚合路由 · FTS5 跨 Agent 记忆（零向量模型）· Artifacts 沙盒 · SQLite 计费账本 · AES-256-GCM 备份
+          </p>
+        </div>
+        <SegmentedControl
+          value={tab}
+          onChange={(v) => setTab(v as EcoTab)}
+          options={[
+            { value: 'library', label: 'Library & MCP' },
+            { value: 'memory', label: 'FTS5 记忆' },
+            { value: 'artifacts', label: 'Artifacts' },
+            { value: 'sessions', label: '会话 & CLI' },
+            { value: 'ledger', label: '用量账本' },
+            { value: 'backup', label: '加密备份' },
+          ]}
+        />
+      </div>
+
+      {tab === 'library' && (
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <div className="apple-card space-y-3 p-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 font-semibold text-ink">
+                <BookOpen size={15} className="text-sky-500" />
+                <span>共享 Library 条目 ({libItems.length})</span>
+              </div>
+              <button
+                type="button"
+                className="btn-apple-secondary inline-flex items-center gap-1 px-2.5 py-1 text-[11.5px]"
+                onClick={async () => {
+                  try {
+                    const r = await post<{ synced_files: string[] }>('/api/ecosystem/library/sync', {});
+                    onToast(`已同步到 ${(r.synced_files || []).length} 个 Agent 配置文件`);
+                  } catch (e) {
+                    handleErr(e, '同步失败');
+                  }
+                }}
+              >
+                <FolderSync size={13} />
+                推送到 Claude/Codex/Gemini
+              </button>
+            </div>
+            <div className="grid grid-cols-3 gap-2 text-[12px]">
+              <select
+                value={libKind}
+                onChange={(e) => setLibKind(e.target.value as any)}
+                className="h-8 rounded-lg border border-hairline bg-elevated px-2 text-ink"
+              >
+                <option value="instruction">Instruction</option>
+                <option value="skill">Skill</option>
+                <option value="mcp">MCP</option>
+              </select>
+              <input
+                value={libId}
+                onChange={(e) => setLibId(e.target.value)}
+                placeholder="唯一 ID（如 rust-rules）"
+                className="h-8 rounded-lg border border-hairline bg-elevated px-2.5 text-ink outline-none"
+              />
+              <input
+                value={libName}
+                onChange={(e) => setLibName(e.target.value)}
+                placeholder="显示名称"
+                className="h-8 rounded-lg border border-hairline bg-elevated px-2.5 text-ink outline-none"
+              />
+            </div>
+            <textarea
+              rows={3}
+              value={libContent}
+              onChange={(e) => setLibContent(e.target.value)}
+              placeholder="Markdown 提示词规则 / Skill 文档 / MCP JSON 描述"
+              className="w-full rounded-lg border border-hairline bg-elevated p-2.5 font-mono text-[12px] text-ink outline-none"
+            />
+            <button
+              type="button"
+              className="btn-apple-primary px-3 py-1.5 text-[12px]"
+              onClick={async () => {
+                if (!libId.trim() || !libName.trim()) return onToast('请填写 ID 和名称', 'warn');
+                try {
+                  await post('/api/ecosystem/library', {
+                    id: libId.trim(),
+                    kind: libKind,
+                    name: libName.trim(),
+                    content: libContent,
+                    enabled: true,
+                  });
+                  setLibId('');
+                  setLibName('');
+                  setLibContent('');
+                  onToast('已写入共享 Library');
+                  void loadLibrary();
+                } catch (e) {
+                  handleErr(e, '保存失败');
+                }
+              }}
+            >
+              保存条目
+            </button>
+            <div className="max-h-[280px] space-y-2 overflow-auto pt-1">
+              {libItems.map((it) => (
+                <div key={it.id} className="flex items-start justify-between gap-2 rounded-xl border border-hairline/70 p-2.5">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <Pill tone="info">{it.kind}</Pill>
+                      <span className="font-semibold text-[12.5px] text-ink">{it.name}</span>
+                      <span className="font-mono text-[11px] text-muted">{it.id}</span>
+                    </div>
+                    <p className="mt-1 line-clamp-2 font-mono text-[11px] text-muted">{it.content}</p>
+                  </div>
+                  <button
+                    type="button"
+                    className="text-rose-500 hover:opacity-80"
+                    onClick={async () => {
+                      await del(`/api/ecosystem/library/${encodeURIComponent(it.id)}`);
+                      void loadLibrary();
+                    }}
+                  >
+                    <Trash2 size={13.5} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="apple-card space-y-3 p-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 font-semibold text-ink">
+                <Code2 size={15} className="text-emerald-500" />
+                <span>聚合 `/mcp` Router 内置工具 ({mcpTools.length})</span>
+              </div>
+              <Pill tone="ok">POST /mcp JSON-RPC 2.0</Pill>
+            </div>
+            <div className="space-y-2">
+              {mcpTools.map((t) => (
+                <div key={t.name} className="rounded-xl border border-hairline/70 px-3 py-2">
+                  <div className="font-mono text-[12.5px] font-semibold text-ink">{t.name}</div>
+                  <div className="text-[11.5px] text-muted">{t.description}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {tab === 'memory' && (
+        <div className="apple-card space-y-3 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-semibold text-ink">
+              <Brain size={15} className="text-violet-500" />
+              <span>跨 Agent FTS5 共享记忆（0 向量模型 · 秒级检索）</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                value={memQ}
+                onChange={(e) => setMemQ(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && void loadMemory(memQ)}
+                placeholder="输入关键词 FTS5 搜索…"
+                className="h-8 w-52 rounded-lg border border-hairline bg-elevated px-2.5 text-[12px] text-ink outline-none"
+              />
+              <button
+                type="button"
+                className="btn-apple-secondary inline-flex items-center gap-1 px-2.5 py-1 text-[11.5px]"
+                onClick={() => void loadMemory(memQ)}
+              >
+                <Search size={13} /> 搜索
+              </button>
+              <button
+                type="button"
+                className="btn-apple-secondary px-2.5 py-1 text-[11.5px]"
+                onClick={async () => {
+                  const r = await post<{ removed: number }>('/api/ecosystem/memory/tidy', {});
+                  onToast(`已清理重复记忆 ${r.removed} 条`);
+                  void loadMemory(memQ);
+                }}
+              >
+                去重整理
+              </button>
+            </div>
+          </div>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
+            <input
+              value={memScope}
+              onChange={(e) => setMemScope(e.target.value)}
+              placeholder="作用域 global/project"
+              className="h-8 rounded-lg border border-hairline bg-elevated px-2.5 text-[12px] text-ink outline-none"
+            />
+            <input
+              value={memTags}
+              onChange={(e) => setMemTags(e.target.value)}
+              placeholder="标签（逗号分隔）"
+              className="h-8 rounded-lg border border-hairline bg-elevated px-2.5 text-[12px] text-ink outline-none"
+            />
+            <input
+              value={memText}
+              onChange={(e) => setMemText(e.target.value)}
+              placeholder="记住重要上下文 / 约束 / 经验…"
+              className="h-8 sm:col-span-2 rounded-lg border border-hairline bg-elevated px-2.5 text-[12px] text-ink outline-none"
+            />
+          </div>
+          <button
+            type="button"
+            className="btn-apple-primary px-3 py-1 text-[12px]"
+            onClick={async () => {
+              if (!memText.trim()) return;
+              await post('/api/ecosystem/memory', { scope: memScope, tags: memTags, content: memText });
+              setMemText('');
+              onToast('记忆已写入 SQLite FTS5');
+              void loadMemory(memQ);
+            }}
+          >
+            写入共享记忆
+          </button>
+          <div className="max-h-[340px] space-y-2 overflow-auto">
+            {memItems.map((m) => (
+              <div key={m.id} className="flex items-start justify-between gap-2 rounded-xl border border-hairline/65 p-2.5 text-[12px]">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2 text-[11px] text-muted">
+                    <Pill tone="info">{m.scope}</Pill>
+                    <span>{m.agent}</span>
+                    {m.tags && <span className="font-mono">#{m.tags}</span>}
+                    <span>{fmtClock(m.created_at * 1000)}</span>
+                  </div>
+                  <div className="mt-1 text-ink">{m.content}</div>
+                </div>
+                <button
+                  type="button"
+                  className="text-rose-500"
+                  onClick={async () => {
+                    await del(`/api/ecosystem/memory/${m.id}`);
+                    void loadMemory(memQ);
+                  }}
+                >
+                  <Trash2 size={13.5} />
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {tab === 'artifacts' && (
+        <div className="apple-card space-y-3 p-4">
+          <div className="flex items-center gap-2 font-semibold text-ink">
+            <Sparkles size={15} className="text-amber-500" />
+            <span>Artifacts 沙盒预览宿主 (`/artifacts/{'{id}'}`)</span>
+          </div>
+          <div className="grid grid-cols-3 gap-2">
+            <input
+              value={artTitle}
+              onChange={(e) => setArtTitle(e.target.value)}
+              placeholder="标题"
+              className="h-8 rounded-lg border border-hairline bg-elevated px-2.5 text-[12px] text-ink outline-none"
+            />
+            <select
+              value={artKind}
+              onChange={(e) => setArtKind(e.target.value)}
+              className="h-8 rounded-lg border border-hairline bg-elevated px-2 text-[12px] text-ink"
+            >
+              <option value="html">HTML Sandbox</option>
+              <option value="svg">SVG / Diagram</option>
+              <option value="markdown">Markdown</option>
+            </select>
+            <button
+              type="button"
+              className="btn-apple-primary h-8 text-[12px]"
+              onClick={async () => {
+                const r = await post<{ url: string }>('/api/ecosystem/artifacts', {
+                  title: artTitle || 'Preview',
+                  kind: artKind,
+                  content: artContent,
+                });
+                onToast(`已生成沙盒预览: ${r.url}`);
+                void loadArtifacts();
+              }}
+            >
+              保存并生成预览地址
+            </button>
+          </div>
+          <textarea
+            rows={4}
+            value={artContent}
+            onChange={(e) => setArtContent(e.target.value)}
+            className="w-full rounded-lg border border-hairline bg-elevated p-2.5 font-mono text-[12px] text-ink outline-none"
+          />
+          <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+            {artItems.map((a) => (
+              <div key={a.id} className="flex items-center justify-between rounded-xl border border-hairline/70 px-3 py-2 text-[12px]">
+                <div>
+                  <div className="font-semibold text-ink">{a.title}</div>
+                  <div className="font-mono text-[11px] text-muted">/artifacts/{a.id}</div>
+                </div>
+                <a
+                  href={`/artifacts/${a.id}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="btn-apple-secondary px-2.5 py-1 text-[11px]"
+                >
+                  打开沙盒
+                </a>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {tab === 'sessions' && (
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <div className="apple-card space-y-3 p-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 font-semibold text-ink">
+                <Terminal size={15} className="text-sky-500" />
+                <span>CLI Bridge / TuiDrive 按需调度</span>
+              </div>
+              <AppleSwitch
+                checked={cliEnabled}
+                onChange={async (v) => {
+                  await post('/api/cli/status', { enabled: v });
+                  setCliEnabled(v);
+                  onToast(v ? 'CLI Bridge 已启用' : 'CLI Bridge 已关闭（零内存）');
+                }}
+              />
+            </div>
+            <div className="flex gap-2">
+              <select
+                value={cliTool}
+                onChange={(e) => setCliTool(e.target.value as any)}
+                className="h-8 rounded-lg border border-hairline bg-elevated px-2 text-[12px] text-ink"
+              >
+                <option value="claude">claude -p</option>
+                <option value="codex">codex exec</option>
+              </select>
+              <input
+                value={cliPrompt}
+                onChange={(e) => setCliPrompt(e.target.value)}
+                placeholder="输入指令交由本机 CLI 执行…"
+                className="h-8 flex-1 rounded-lg border border-hairline bg-elevated px-2.5 text-[12px] text-ink outline-none"
+              />
+              <button
+                type="button"
+                disabled={cliBusy || !cliEnabled}
+                className="btn-apple-primary px-3 py-1 text-[12px]"
+                onClick={async () => {
+                  setCliBusy(true);
+                  try {
+                    const r = await post<any>('/api/cli/run', { tool: cliTool, prompt: cliPrompt });
+                    setCliOut(r.stdout || r.stderr || JSON.stringify(r));
+                  } catch (e) {
+                    handleErr(e, 'CLI 运行失败');
+                  } finally {
+                    setCliBusy(false);
+                  }
+                }}
+              >
+                {cliBusy ? '运行中…' : '执行'}
+              </button>
+            </div>
+            {cliOut && (
+              <pre className="max-h-[240px] overflow-auto rounded-xl border border-hairline bg-elevated p-2.5 font-mono text-[11.5px] text-ink">
+                {cliOut}
+              </pre>
+            )}
+          </div>
+
+          <div className="apple-card space-y-2 p-4">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-ink">统一本机会话查看器 ({sessions.length})</span>
+              <button type="button" className="btn-apple-secondary px-2 py-1 text-[11px]" onClick={() => void loadSessions()}>
+                <RefreshCw size={12} />
+              </button>
+            </div>
+            <div className="max-h-[300px] space-y-1.5 overflow-auto text-[12px]">
+              {sessions.map((s) => (
+                <div key={s.path} className="flex items-center justify-between rounded-lg border border-hairline/60 px-2.5 py-1.5">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <Pill tone="info">{s.agent}</Pill>
+                      <span className="truncate font-mono text-ink">{s.name}</span>
+                    </div>
+                    <div className="truncate text-[10.5px] text-muted">{s.path}</div>
+                  </div>
+                  <span className="ml-2 font-mono text-[11px] text-muted">{Math.round((s.size_bytes || 0) / 1024)} KB</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {tab === 'ledger' && (
+        <div className="space-y-4">
+          <div className="apple-card flex flex-wrap items-center justify-between gap-3 p-4">
+            <div className="flex items-center gap-2">
+              <Coins size={16} className="text-amber-500" />
+              <div>
+                <div className="font-semibold text-ink">SQLite 异步用量与成本账本（M1）</div>
+                <div className="text-[11.5px] text-muted">关闭时不建库不常驻写协程；开启后按 models.dev 定价估算 USD/CNY</div>
+              </div>
+            </div>
+            <div className="flex items-center gap-3">
+              <input
+                value={fxInput}
+                onChange={(e) => setFxInput(e.target.value)}
+                className="h-8 w-20 rounded-lg border border-hairline bg-elevated px-2 font-mono text-[12px] text-ink"
+                title="USD/CNY 汇率"
+              />
+              <AppleSwitch
+                checked={!!ledger?.enabled}
+                onChange={async (v) => {
+                  await post('/api/usage/ledger', { enabled: v, usd_cny_rate: parseFloat(fxInput) || 7.25 });
+                  onToast(v ? '用量账本已开启' : '用量账本已关闭并释放内存');
+                  void loadLedger();
+                }}
+              />
+            </div>
+          </div>
+          {ledger?.overview && (
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <StatCard label="记账请求数" value={fmtInt(ledger.overview.requests || 0)} />
+              <StatCard label="总输入 Token" value={fmtInt(ledger.overview.prompt_tokens || 0)} />
+              <StatCard label="总输出 Token" value={fmtInt(ledger.overview.completion_tokens || 0)} />
+              <StatCard
+                label="估算费用"
+                value={`$${(ledger.overview.cost_usd || 0).toFixed(4)}`}
+                hint={`≈ ¥${(ledger.overview.cost_cny || 0).toFixed(2)}`}
+              />
+            </div>
+          )}
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            <div className="apple-card p-4">
+              <h3 className="mb-2 text-[13px] font-semibold text-ink">按模型成本分布</h3>
+              <div className="max-h-[240px] space-y-1.5 overflow-auto text-[12px]">
+                {(ledger?.by_model || []).map((m: any) => (
+                  <div key={m.model} className="flex items-center justify-between border-b border-hairline/40 py-1">
+                    <span className="font-mono text-ink">{m.model}</span>
+                    <span className="font-mono text-muted">
+                      {m.requests} 次 · ${(m.cost_usd || 0).toFixed(4)} (¥{(m.cost_cny || 0).toFixed(2)})
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+            <div className="apple-card p-4">
+              <h3 className="mb-2 text-[13px] font-semibold text-ink">按订阅池/上游统计</h3>
+              <div className="max-h-[240px] space-y-1.5 overflow-auto text-[12px]">
+                {(ledger?.by_provider || []).map((p: any) => (
+                  <div key={p.provider} className="flex items-center justify-between border-b border-hairline/40 py-1">
+                    <span className="font-semibold text-ink">{p.provider}</span>
+                    <span className="font-mono text-muted">
+                      {p.requests} 次 · 均耗 {p.avg_ms} ms · ${(p.cost_usd || 0).toFixed(4)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {tab === 'backup' && (
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <div className="apple-card space-y-3 p-4">
+            <div className="flex items-center gap-2 font-semibold text-ink">
+              <Archive size={15} className="text-sky-500" />
+              <span>AES-256-GCM 本地口令备份与恢复（M3）</span>
+            </div>
+            <input
+              type="password"
+              value={bakPass}
+              onChange={(e) => setBakPass(e.target.value)}
+              placeholder="加密/解密口令（至少 4 位）"
+              className="h-8 w-full rounded-lg border border-hairline bg-elevated px-2.5 text-[12px] text-ink outline-none"
+            />
+            <div className="flex gap-2">
+              <button
+                type="button"
+                className="btn-apple-primary px-3 py-1 text-[12px]"
+                onClick={async () => {
+                  try {
+                    const r = await post<{ bundle: string }>('/api/backup/export', { passphrase: bakPass });
+                    setBakBundle(r.bundle);
+                    onToast('已生成加密备份信封');
+                  } catch (e) {
+                    handleErr(e, '导出失败');
+                  }
+                }}
+              >
+                生成加密备份
+              </button>
+              <button
+                type="button"
+                className="btn-apple-secondary px-3 py-1 text-[12px]"
+                onClick={async () => {
+                  try {
+                    const r = await post<{ restored: string[] }>('/api/backup/import', {
+                      passphrase: bakPass,
+                      bundle: bakBundle,
+                    });
+                    onToast(`已解密恢复 ${(r.restored || []).length} 个配置文件`);
+                  } catch (e) {
+                    handleErr(e, '恢复失败');
+                  }
+                }}
+              >
+                解密并恢复配置
+              </button>
+            </div>
+            <textarea
+              rows={6}
+              value={bakBundle}
+              onChange={(e) => setBakBundle(e.target.value)}
+              placeholder="此处显示导出的 RGWBAK1 加密 JSON 信封，或粘贴待恢复内容…"
+              className="w-full rounded-lg border border-hairline bg-elevated p-2 font-mono text-[11px] text-ink outline-none"
+            />
+          </div>
+
+          <div className="apple-card space-y-3 p-4">
+            <div className="font-semibold text-ink">云端同步（WebDAV / S3 / GitHub Gist）</div>
+            <div className="grid grid-cols-2 gap-2 text-[12px]">
+              <select
+                value={syncKind}
+                onChange={(e) => setSyncKind(e.target.value as any)}
+                className="h-8 rounded-lg border border-hairline bg-elevated px-2 text-ink"
+              >
+                <option value="webdav">WebDAV (坚果云/Nextcloud)</option>
+                <option value="s3">S3 Compatible (SigV4)</option>
+                <option value="github_gist">GitHub Gist</option>
+              </select>
+              <input
+                value={syncUrl}
+                onChange={(e) => setSyncUrl(e.target.value)}
+                placeholder="目标 URL / Gist API URL"
+                className="h-8 rounded-lg border border-hairline bg-elevated px-2.5 text-ink outline-none"
+              />
+              <input
+                value={syncUser}
+                onChange={(e) => setSyncUser(e.target.value)}
+                placeholder="用户名 / S3 AK"
+                className="h-8 rounded-lg border border-hairline bg-elevated px-2.5 text-ink outline-none"
+              />
+              <input
+                type="password"
+                value={syncSecret}
+                onChange={(e) => setSyncSecret(e.target.value)}
+                placeholder="密码 / GitHub Token"
+                className="h-8 rounded-lg border border-hairline bg-elevated px-2.5 text-ink outline-none"
+              />
+              {syncKind === 's3' && (
+                <>
+                  <input
+                    value={syncRegion}
+                    onChange={(e) => setSyncRegion(e.target.value)}
+                    placeholder="S3 Region"
+                    className="h-8 rounded-lg border border-hairline bg-elevated px-2.5 text-ink outline-none"
+                  />
+                  <input
+                    type="password"
+                    value={syncS3Sk}
+                    onChange={(e) => setSyncS3Sk(e.target.value)}
+                    placeholder="S3 Secret Key"
+                    className="h-8 rounded-lg border border-hairline bg-elevated px-2.5 text-ink outline-none"
+                  />
+                </>
+              )}
+            </div>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                className="btn-apple-primary px-3 py-1.5 text-[12px]"
+                onClick={async () => {
+                  try {
+                    await post('/api/backup/sync', {
+                      kind: syncKind,
+                      direction: 'push',
+                      url: syncUrl,
+                      username: syncUser,
+                      password_or_token: syncSecret,
+                      s3_region: syncRegion,
+                      s3_secret_key: syncS3Sk,
+                      passphrase: bakPass,
+                    });
+                    onToast('加密配置包已推送至云端');
+                  } catch (e) {
+                    handleErr(e, '云推送失败');
+                  }
+                }}
+              >
+                加密上传至云端
+              </button>
+              <button
+                type="button"
+                className="btn-apple-secondary px-3 py-1.5 text-[12px]"
+                onClick={async () => {
+                  try {
+                    const r = await post<{ restored: string[] }>('/api/backup/sync', {
+                      kind: syncKind,
+                      direction: 'pull',
+                      url: syncUrl,
+                      username: syncUser,
+                      password_or_token: syncSecret,
+                      s3_region: syncRegion,
+                      s3_secret_key: syncS3Sk,
+                      passphrase: bakPass,
+                    });
+                    onToast(`已从云端拉取并恢复 ${(r.restored || []).length} 个文件`);
+                  } catch (e) {
+                    handleErr(e, '云拉取失败');
+                  }
+                }}
+              >
+                从云端解密恢复
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

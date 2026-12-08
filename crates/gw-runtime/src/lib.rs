@@ -3,12 +3,18 @@
 //! 负责把 `gw-core` 的纯逻辑接到真实世界上：读配置、挑账号、发 HTTP、
 //! 管代理、跑签到。所有副作用都收敛在这里，`gw-api` 只做协议适配。
 
+pub mod bun_host;
 pub mod caps;
 pub mod checkin;
+pub mod cli_bridge;
+pub mod extra_providers;
+pub mod harness_sanitize;
+pub mod local_proxy;
 pub mod memprof;
 pub mod picker;
 pub mod probe;
 pub mod proxy;
+pub mod random_checkin;
 pub mod registry;
 pub mod state;
 pub mod subscriptions;

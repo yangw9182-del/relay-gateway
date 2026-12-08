@@ -22,6 +22,9 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::extra_providers::{
+    self, CODEARTS_BUILTIN_MODELS, DOUBAO_BUILTIN_MODELS, QODER_BUILTIN_MODELS,
+};
 use crate::trae_auth::{
     self, build_pkce_challenge, parse_query_params, random_hex, url_encode, DeviceCredential,
     TRAE_IDE_VERSION,
@@ -52,7 +55,7 @@ pub const GEMINI_CLIENT_SECRET: &str = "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";
 
 pub const CLAUDE_BASE_URL: &str = "https://api.anthropic.com";
 
-pub const ALL_PROVIDERS: [&str; 7] = [
+pub const ALL_PROVIDERS: [&str; 10] = [
     "workbuddy",
     "workbuddy_intl",
     "trae",
@@ -60,6 +63,9 @@ pub const ALL_PROVIDERS: [&str; 7] = [
     "copilot",
     "gemini",
     "claude",
+    "qoder",
+    "codearts",
+    "doubao",
 ];
 
 #[derive(Clone, Debug, Serialize)]
@@ -151,6 +157,36 @@ pub fn provider_meta(id: &str) -> Option<ProviderMeta> {
                 "claude-sonnet-4-20250514",
             ],
         },
+        "qoder" => ProviderMeta {
+            id: "qoder",
+            name: "Qoder（COSY 加密网关）",
+            prefix: "qoder/",
+            description: "支持 COSY 19头 RSA+AES 签名、Encode=1 三段置换、PKCE 设备流与 PAT（pt-）",
+            supports_browser_oauth: true,
+            supports_device_code: true,
+            supports_local_import: true,
+            models: QODER_BUILTIN_MODELS,
+        },
+        "codearts" => ProviderMeta {
+            id: "codearts",
+            name: "华为云码道 CodeArts",
+            prefix: "codearts/",
+            description: "支持 SDK-HMAC-SHA256、OAuth DPoP ES256 STS 临时票据与并发会话心跳管理",
+            supports_browser_oauth: true,
+            supports_device_code: false,
+            supports_local_import: true,
+            models: CODEARTS_BUILTIN_MODELS,
+        },
+        "doubao" => ProviderMeta {
+            id: "doubao",
+            name: "豆包 Doubao（Cookie / 签到）",
+            prefix: "doubao/",
+            description: "支持本地桌面端 sessionid 检测、Cookie 导入、额度查账与每日自动签到",
+            supports_browser_oauth: false,
+            supports_device_code: false,
+            supports_local_import: true,
+            models: DOUBAO_BUILTIN_MODELS,
+        },
         _ => return None,
     })
 }
@@ -197,6 +233,34 @@ pub struct SubAccount {
     pub cooldown_until: u64,
     #[serde(default)]
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+impl Default for SubAccount {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            label: String::new(),
+            enabled: true,
+            access_token: String::new(),
+            refresh_token: None,
+            expires_at: None,
+            user_id: None,
+            account_id: None,
+            enterprise_id: None,
+            domain: None,
+            project_id: None,
+            device: None,
+            proxy: None,
+            base_url_override: None,
+            ok_count: 0,
+            fail_count: 0,
+            cooldown_until: 0,
+            last_error: None,
+            tags: Vec::new(),
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -233,6 +297,8 @@ pub struct SubAccountView {
     pub cooldown_until: u64,
     pub last_error: Option<String>,
     pub token_tail: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -291,6 +357,16 @@ enum PendingFlowKind {
     GooglePkce {
         verifier: String,
         redirect_uri: String,
+    },
+    QoderDevice {
+        nonce: String,
+        verifier: String,
+        machine_id: String,
+    },
+    CodeartsOAuth {
+        verifier: String,
+        dpop_key_pem: String,
+        port: u16,
     },
 }
 
@@ -428,6 +504,7 @@ impl SubStore {
                         cooldown_until: a.cooldown_until,
                         last_error: a.last_error.clone(),
                         token_tail: token_tail(&a.access_token),
+                        tags: a.tags.clone(),
                     })
                     .collect();
                 SubProviderView {
@@ -525,6 +602,44 @@ impl SubStore {
         Ok(true)
     }
 
+    pub fn set_account_tags(&self, provider: &str, id: &str, tags: Vec<String>) -> Result<bool, String> {
+        let mut data = self.load_or_read();
+        let Some(entry) = data.providers.get_mut(provider) else {
+            return Ok(false);
+        };
+        let Some(acc) = entry.accounts.iter_mut().find(|a| a.id == id) else {
+            return Ok(false);
+        };
+        acc.tags = tags
+            .into_iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+        self.save_and_sync(data)?;
+        Ok(true)
+    }
+
+    pub fn export_snapshot(&self) -> SubStoreFile {
+        self.load_or_read()
+    }
+
+    pub fn import_batch(&self, incoming: SubStoreFile, auto_enable: bool) -> Result<usize, String> {
+        let mut count = 0usize;
+        for (pid, pcfg) in incoming.providers {
+            if provider_meta(&pid).is_none() {
+                continue;
+            }
+            for acc in pcfg.accounts {
+                if acc.access_token.trim().is_empty() {
+                    continue;
+                }
+                self.upsert_account(&pid, acc, auto_enable || pcfg.enabled)?;
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
     pub fn record_outcome(&self, provider: &str, id: &str, ok: bool, err: Option<String>) {
         if !self.any_enabled() {
             return;
@@ -601,6 +716,9 @@ impl SubStore {
             ("antigravity/", "gemini"),
             ("gemini/", "gemini"),
             ("claude/", "claude"),
+            ("qoder/", "qoder"),
+            ("codearts/", "codearts"),
+            ("doubao/", "doubao"),
         ] {
             if let Some(rest) = trimmed.strip_prefix(pfx).or_else(|| {
                 if lower.starts_with(pfx) {
@@ -695,7 +813,7 @@ impl SubStore {
                         ok_count: 0,
                         fail_count: 0,
                         cooldown_until: 0,
-                        last_error: None,
+                        last_error: None, tags: Vec::new(),
                     },
                     true,
                 )?;
@@ -724,7 +842,7 @@ impl SubStore {
                             ok_count: 0,
                             fail_count: 0,
                             cooldown_until: 0,
-                            last_error: None,
+                            last_error: None, tags: Vec::new(),
                         },
                         true,
                     )?;
@@ -773,7 +891,7 @@ impl SubStore {
                         ok_count: 0,
                         fail_count: 0,
                         cooldown_until: 0,
-                        last_error: None,
+                        last_error: None, tags: Vec::new(),
                     },
                     true,
                 )?;
@@ -829,7 +947,7 @@ impl SubStore {
                                 ok_count: 0,
                                 fail_count: 0,
                                 cooldown_until: 0,
-                                last_error: None,
+                                last_error: None, tags: Vec::new(),
                             },
                             true,
                         )?;
@@ -873,7 +991,7 @@ impl SubStore {
                         ok_count: 0,
                         fail_count: 0,
                         cooldown_until: 0,
-                        last_error: None,
+                        last_error: None, tags: Vec::new(),
                     },
                     true,
                 )?;
@@ -919,7 +1037,56 @@ impl SubStore {
                         ok_count: 0,
                         fail_count: 0,
                         cooldown_until: 0,
-                        last_error: None,
+                        last_error: None, tags: Vec::new(),
+                    },
+                    true,
+                )?;
+                imported.push(acct);
+            }
+            "qoder" => {
+                let loc = extra_providers::qoder_import_local()?;
+                let acct = self.upsert_account(
+                    "qoder",
+                    SubAccount {
+                        label: loc.label,
+                        access_token: loc.access_token,
+                        refresh_token: loc.refresh_token,
+                        expires_at: loc.expires_at,
+                        user_id: loc.user_id,
+                        account_id: loc.account_id,
+                        ..Default::default()
+                    },
+                    true,
+                )?;
+                imported.push(acct);
+            }
+            "codearts" => {
+                let loc = extra_providers::codearts_import_local()?;
+                let acct = self.upsert_account(
+                    "codearts",
+                    SubAccount {
+                        label: loc.label,
+                        access_token: loc.access_token,
+                        refresh_token: loc.refresh_token,
+                        expires_at: loc.expires_at,
+                        user_id: loc.user_id,
+                        account_id: loc.account_id,
+                        ..Default::default()
+                    },
+                    true,
+                )?;
+                imported.push(acct);
+            }
+            "doubao" => {
+                let loc = extra_providers::doubao_import_local()?;
+                let acct = self.upsert_account(
+                    "doubao",
+                    SubAccount {
+                        label: loc.label,
+                        access_token: loc.access_token,
+                        user_id: loc.user_id,
+                        domain: loc.domain,
+                        ..Default::default()
                     },
                     true,
                 )?;
@@ -1163,6 +1330,61 @@ impl SubStore {
                 self.spawn_loopback_waiter(http.clone(), flow_id, listener);
                 Ok(status)
             }
+            ("qoder", _) => {
+                let q = extra_providers::qoder_start_device_flow();
+                let status = LoginFlowStatus {
+                    flow_id: flow_id.clone(),
+                    provider: "qoder".into(),
+                    mode: "browser".into(),
+                    status: "pending".into(),
+                    auth_url: Some(q.auth_url),
+                    user_code: None,
+                    verification_uri: None,
+                    error: None,
+                    account_label: None,
+                };
+                self.flows.lock().insert(
+                    flow_id.clone(),
+                    PendingFlow {
+                        status: status.clone(),
+                        kind: PendingFlowKind::QoderDevice {
+                            nonce: q.nonce,
+                            verifier: q.verifier,
+                            machine_id: q.machine_id,
+                        },
+                    },
+                );
+                self.spawn_qoder_poller(http.clone(), flow_id);
+                Ok(status)
+            }
+            ("codearts", _) => {
+                let (listener, port) = bind_loopback_with_preferred(0).await?;
+                let c = extra_providers::codearts_start_oauth(port)?;
+                let status = LoginFlowStatus {
+                    flow_id: flow_id.clone(),
+                    provider: "codearts".into(),
+                    mode: "browser".into(),
+                    status: "pending".into(),
+                    auth_url: Some(c.auth_url),
+                    user_code: None,
+                    verification_uri: None,
+                    error: None,
+                    account_label: None,
+                };
+                self.flows.lock().insert(
+                    flow_id.clone(),
+                    PendingFlow {
+                        status: status.clone(),
+                        kind: PendingFlowKind::CodeartsOAuth {
+                            verifier: c.verifier,
+                            dpop_key_pem: c.dpop_key_pem,
+                            port,
+                        },
+                    },
+                );
+                self.spawn_loopback_waiter(http.clone(), flow_id, listener);
+                Ok(status)
+            }
             _ => Err(format!("提供商 {provider} 请使用「本机一键导入」或「粘贴 Token 导入」")),
         }
     }
@@ -1210,7 +1432,7 @@ impl SubStore {
                         ok_count: 0,
                         fail_count: 0,
                         cooldown_until: 0,
-                        last_error: None,
+                        last_error: None, tags: Vec::new(),
                     },
                     true,
                 )?
@@ -1279,7 +1501,7 @@ impl SubStore {
                         ok_count: 0,
                         fail_count: 0,
                         cooldown_until: 0,
-                        last_error: None,
+                        last_error: None, tags: Vec::new(),
                     },
                     true,
                 )?
@@ -1333,7 +1555,37 @@ impl SubStore {
                         ok_count: 0,
                         fail_count: 0,
                         cooldown_until: 0,
-                        last_error: None,
+                        last_error: None, tags: Vec::new(),
+                    },
+                    true,
+                )?
+            }
+            PendingFlowKind::CodeartsOAuth {
+                verifier,
+                dpop_key_pem,
+                port,
+            } => {
+                let params = parse_query_params(callback_url);
+                let code = params
+                    .get("code")
+                    .filter(|s| !s.is_empty())
+                    .ok_or("CodeArts 回调 URL 中缺少 code 参数")?;
+                let (tok, rt, exp, label) = extra_providers::codearts_exchange_code(
+                    &client,
+                    code,
+                    &verifier,
+                    &dpop_key_pem,
+                    port,
+                )
+                .await?;
+                self.upsert_account(
+                    "codearts",
+                    SubAccount {
+                        label,
+                        access_token: tok,
+                        refresh_token: rt,
+                        expires_at: exp,
+                        ..Default::default()
                     },
                     true,
                 )?
@@ -1364,6 +1616,59 @@ impl SubStore {
             f.status.status = "error".into();
             f.status.error = Some(err);
         }
+    }
+
+    fn spawn_qoder_poller(self: &Arc<Self>, http: Arc<HttpPool>, flow_id: String) {
+        let store = self.clone();
+        tokio::spawn(async move {
+            let Some((nonce, verifier, machine_id)) = ({
+                let g = store.flows.lock();
+                g.get(&flow_id).and_then(|f| match &f.kind {
+                    PendingFlowKind::QoderDevice {
+                        nonce,
+                        verifier,
+                        machine_id,
+                    } => Some((nonce.clone(), verifier.clone(), machine_id.clone())),
+                    _ => None,
+                })
+            }) else {
+                return;
+            };
+            let client = http.client(None);
+            for _ in 0..120 {
+                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                if store.flow_status(&flow_id).is_some_and(|s| s.status != "pending") {
+                    return;
+                }
+                match extra_providers::qoder_poll_device_flow(&client, &nonce, &verifier, &machine_id).await {
+                    Ok(Some((tok, rt, exp, uid, label))) => {
+                        match store.upsert_account(
+                            "qoder",
+                            SubAccount {
+                                label,
+                                access_token: tok,
+                                refresh_token: rt,
+                                expires_at: exp,
+                                user_id: uid,
+                                account_id: Some(machine_id.clone()),
+                                ..Default::default()
+                            },
+                            true,
+                        ) {
+                            Ok(a) => store.mark_flow_done(&flow_id, a.label),
+                            Err(e) => store.mark_flow_err(&flow_id, e),
+                        }
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        store.mark_flow_err(&flow_id, e);
+                        return;
+                    }
+                }
+            }
+            store.mark_flow_err(&flow_id, "Qoder 设备流授权超时".into());
+        });
     }
 
     fn spawn_wb_poller(self: &Arc<Self>, http: Arc<HttpPool>, flow_id: String) {
@@ -1411,7 +1716,7 @@ impl SubStore {
                                 ok_count: 0,
                                 fail_count: 0,
                                 cooldown_until: 0,
-                                last_error: None,
+                                last_error: None, tags: Vec::new(),
                             },
                             true,
                         ) {
@@ -1483,7 +1788,7 @@ impl SubStore {
                             ok_count: 0,
                             fail_count: 0,
                             cooldown_until: 0,
-                            last_error: None,
+                            last_error: None, tags: Vec::new(),
                         },
                         true,
                     ) {
@@ -1602,7 +1907,7 @@ impl SubStore {
                         ok_count: 0,
                         fail_count: 0,
                         cooldown_until: 0,
-                        last_error: None,
+                        last_error: None, tags: Vec::new(),
                     },
                     true,
                 ) {
@@ -1808,6 +2113,17 @@ impl SubStore {
                     acct.project_id = fetch_codeassist_project(&client, &acct.access_token).await;
                 }
             }
+            "qoder" => {
+                let mid = acct.account_id.clone().unwrap_or_else(extra_providers::uuid_v4_hyphenated);
+                let (at, new_rt, exp) = extra_providers::qoder_refresh_with_rt(&client, &rt, &mid).await?;
+                acct.access_token = at;
+                if let Some(r) = new_rt {
+                    acct.refresh_token = Some(r);
+                }
+                if let Some(e) = exp {
+                    acct.expires_at = Some(e);
+                }
+            }
             _ => {}
         }
 
@@ -1980,11 +2296,11 @@ pub fn build_codeassist_envelope(openai_body: &Value, model: &str, project_id: &
         for m in msgs {
             let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
             let text = match m.get("content") {
-                Some(Value::String(s)) => workbuddy::sanitize_harness_text(s),
+                Some(Value::String(s)) => crate::harness_sanitize::sanitize_text_seeded(s, 0, false),
                 Some(Value::Array(arr)) => arr
                     .iter()
                     .filter_map(|b| b.get("text").and_then(Value::as_str))
-                    .map(workbuddy::sanitize_harness_text)
+                    .map(|s| crate::harness_sanitize::sanitize_text_seeded(s, 0, false))
                     .collect::<Vec<_>>()
                     .join("\n"),
                 _ => String::new(),
@@ -2049,7 +2365,7 @@ mod tests {
                     ok_count: 0,
                     fail_count: 0,
                     cooldown_until: 0,
-                    last_error: None,
+                    last_error: None, tags: Vec::new(),
                 },
                 true,
             )

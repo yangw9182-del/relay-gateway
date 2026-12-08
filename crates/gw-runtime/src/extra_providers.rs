@@ -1,0 +1,1185 @@
+//! Qoder（COSY + 三段体置换）、CodeArts（华为云码道 SDK-HMAC-SHA256 + DPoP OAuth）、
+//! 豆包（Chromium Cookies/LevelDB 本地状态检测 + 额度查询 + 签到）与 JWT 解析工具。
+//!
+//! 本模块保持按需执行、零后台常驻开销。
+
+use std::path::PathBuf;
+
+use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
+use base64::Engine as _;
+use chrono::Utc;
+use hmac::{Hmac, Mac};
+use md5::Md5;
+use num_bigint::BigUint;
+use p256::ecdsa::signature::Signer as _;
+use p256::ecdsa::{Signature, SigningKey};
+use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::harness_sanitize::{sanitize_openai_payload, trim_context_window, ToolAliasReverse};
+
+// ════════════════════════════════════════════════════════════════════════════
+// ① Qoder（COSY 签名 + Encode=1 三段置换 + SSE 信封拆包 + PKCE 设备流）
+// ════════════════════════════════════════════════════════════════════════════
+
+pub const QODER_CN_BASE: &str = "https://gateway.qoder.com.cn";
+pub const QODER_GLOBAL_BASE: &str = "https://api3.qoder.sh";
+pub const QODER_OPENAPI_BASE: &str = "https://openapi.qoder.com.cn";
+pub const QODER_WEB_BASE: &str = "https://qoder.cn";
+pub const QODER_CHAT_PATH: &str = "/algo/api/v2/service/pro/sse/agent_chat_generation?FetchKeys=llm_model_result&AgentId=agent_common&Encode=1";
+pub const QODER_COSY_VERSION: &str = "1.1.38";
+pub const QODER_CLIENT_COSY_VERSION: &str = "0.4.3";
+pub const QODER_CLIENT_TYPE_GW: &str = "5";
+pub const QODER_CLIENT_TYPE_API: &str = "10";
+pub const QODER_DEVICE_AUTH_CLIENT_ID: &str = "732aef47-9cf2-46a2-95fe-4cebb5d0d1fa";
+pub const QODER_MAX_OUTPUT_TOKENS: i64 = 32_768;
+
+const QODER_RSA_MODULUS_HEX: &str = "c0f22307e5cd362e296bb04470f6de8fbf935ce24e8fcf511a0e2701329769c4a76e499bb938036a52af1eaf818cf79a2600620e3ce87e371d2ca6d85803606a1b3fa5e874643c9ed2db7e85673ef7227fca56e2e7c08f0927609bb896a9f24be1782099a66016a5bfdc3f1ff756bfc9e88d7b5dc5be30bf45a0223a00ebcecf";
+const QODER_RSA_EXPONENT: u32 = 65537;
+const QODER_CUSTOM_ALPHABET: &[u8] = b"_doRTgHZBKcGVjlvpC,@aFSx#DPuNJme&i*MzLOEn)sUrthbf%Y^w.(kIQyXqWA!";
+const QODER_STD_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub const QODER_BUILTIN_MODELS: &[&str] = &[
+    "Qwen4-Max",
+    "Qwen3.8-Max",
+    "Qwen3.8-Flash",
+    "DeepSeek-V4-Pro",
+    "DeepSeek-Flash",
+    "Kimi-K3.1-Pro",
+    "GLM-5.4",
+    "Step-5-Preview",
+    "MiniMax-M3.1-Flash",
+    "HungerG",
+];
+
+pub fn resolve_qoder_model_key(model: &str) -> (String, String, bool) {
+    let norm: String = model
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect::<String>()
+        .to_ascii_lowercase();
+    match norm.as_str() {
+        "qwen4max" | "qmodellatest" => ("Qwen4-Max".into(), "qmodel_latest".into(), true),
+        "qwen3.8max" | "qmodel38max" => ("Qwen3.8-Max".into(), "qmodel_38max".into(), true),
+        "qwen3.8flash" | "qfmodel" => ("Qwen3.8-Flash".into(), "qfmodel".into(), true),
+        "deepseekv4pro" | "dmodel" => ("DeepSeek-V4-Pro".into(), "dmodel".into(), true),
+        "deepseekflash" | "deepseek4.1flash" | "dfmodel" => ("DeepSeek-Flash".into(), "dfmodel".into(), false),
+        "kimik3.1pro" | "kimik3" | "kmodellate" | "kmodelfull" | "kmodelflash" | "kmodellatest" => {
+            ("Kimi-K3.1-Pro".into(), "kmodel_latest".into(), false)
+        }
+        "glm5.4" | "glm5.3" | "gmodellatest" | "gmodel" => ("GLM-5.4".into(), "gmodel_latest".into(), true),
+        "step5preview" | "jmodel" => ("Step-5-Preview".into(), "jmodel".into(), true),
+        "minimaxm3.1flash" | "minimaxm2.7" | "mmodel" => ("MiniMax-M3.1-Flash".into(), "mmodel".into(), true),
+        "hungerg" | "hmodel" => ("HungerG".into(), "hmodel".into(), true),
+        _ => (model.to_string(), model.to_string(), false),
+    }
+}
+
+/// 三段轮转 + 自定义字母替换（`Encode=1` 请求体编码）。
+pub fn encode_qoder_body(payload: &[u8]) -> Vec<u8> {
+    let standard = base64::engine::general_purpose::STANDARD.encode(payload);
+    let bytes = standard.as_bytes();
+    let length = bytes.len();
+    if length == 0 {
+        return Vec::new();
+    }
+    let third = length / 3;
+    let mut table = [0u8; 256];
+    for (i, slot) in table.iter_mut().enumerate() {
+        *slot = i as u8;
+    }
+    for (i, ch) in QODER_STD_ALPHABET.iter().enumerate() {
+        table[*ch as usize] = QODER_CUSTOM_ALPHABET[i];
+    }
+    table[b'=' as usize] = b'$';
+
+    let mut out = Vec::with_capacity(length);
+    for i in (length - third)..length {
+        out.push(table[bytes[i] as usize]);
+    }
+    for i in third..(length - third) {
+        out.push(table[bytes[i] as usize]);
+    }
+    for i in 0..third {
+        out.push(table[bytes[i] as usize]);
+    }
+    out
+}
+
+pub fn qoder_signature_path(request_url: &str) -> Result<String, String> {
+    let parsed = url::Url::parse(request_url).map_err(|_| "Qoder 请求地址无效".to_string())?;
+    let path = parsed.path();
+    Ok(path
+        .strip_prefix("/algo")
+        .map(str::to_string)
+        .unwrap_or_else(|| path.to_string()))
+}
+
+fn qoder_machine_os() -> String {
+    let arch = if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" };
+    let platform = if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        "linux"
+    };
+    format!("{arch}_{platform}")
+}
+
+fn random_hex(bytes_len: usize) -> String {
+    let mut out = String::with_capacity(bytes_len * 2);
+    while out.len() < bytes_len * 2 {
+        out.push_str(&uuid_v4_simple());
+    }
+    out.truncate(bytes_len * 2);
+    out
+}
+
+fn uuid_v4_simple() -> String {
+    let a: u64 = rand::random();
+    let b: u64 = rand::random();
+    let b1 = ((a & 0xFFFF_FFFF_FFFF_0FFF) | 0x0000_0000_0000_4000).to_be_bytes();
+    let b2 = ((b & 0x3FFF_FFFF_FFFF_FFFF) | 0x8000_0000_0000_0000).to_be_bytes();
+    let mut all = [0u8; 16];
+    all[..8].copy_from_slice(&b1);
+    all[8..].copy_from_slice(&b2);
+    all.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+pub fn uuid_v4_hyphenated() -> String {
+    let s = uuid_v4_simple();
+    format!("{}-{}-{}-{}-{}", &s[0..8], &s[8..12], &s[12..16], &s[16..20], &s[20..32])
+}
+
+fn aes128_cbc_base64(key16: &str, plaintext: &[u8]) -> Result<String, String> {
+    if key16.len() != 16 {
+        return Err("Qoder AES 密钥长度必须为 16 字节".into());
+    }
+    let key = key16.as_bytes();
+    let ciphertext = cbc::Encryptor::<aes::Aes128>::new_from_slices(key, key)
+        .map_err(|e| format!("AES 初始化失败: {e}"))?
+        .encrypt_padded_vec_mut::<Pkcs7>(plaintext);
+    Ok(base64::engine::general_purpose::STANDARD.encode(&ciphertext))
+}
+
+fn rsa_encrypt_base64(plaintext: &str) -> Result<String, String> {
+    let modulus = BigUint::parse_bytes(QODER_RSA_MODULUS_HEX.as_bytes(), 16)
+        .ok_or_else(|| "Qoder RSA 公钥解析失败".to_string())?;
+    let key_len = ((modulus.bits() + 7) / 8) as usize;
+    let message = plaintext.as_bytes();
+    if message.len() + 11 > key_len {
+        return Err("Qoder RSA 明文超长".into());
+    }
+    let ps_len = key_len - 3 - message.len();
+    let mut ps = vec![0u8; ps_len];
+    for b in ps.iter_mut() {
+        let mut r: u8 = rand::random();
+        if r == 0 {
+            r = 1;
+        }
+        *b = r;
+    }
+    let mut encoded = Vec::with_capacity(key_len);
+    encoded.push(0x00);
+    encoded.push(0x02);
+    encoded.extend_from_slice(&ps);
+    encoded.push(0x00);
+    encoded.extend_from_slice(message);
+
+    let cipher = BigUint::from_bytes_be(&encoded).modpow(&BigUint::from(QODER_RSA_EXPONENT), &modulus);
+    let raw = cipher.to_bytes_be();
+    let mut out = vec![0u8; key_len];
+    let offset = key_len.saturating_sub(raw.len());
+    let take = raw.len().min(key_len);
+    out[offset..].copy_from_slice(&raw[raw.len() - take..]);
+    Ok(base64::engine::general_purpose::STANDARD.encode(&out))
+}
+
+/// 构造 Qoder 推理网关 19 条 COSY 签名头。
+pub fn build_qoder_cosy_headers(
+    encoded_body: Option<&[u8]>,
+    request_url: &str,
+    uid: &str,
+    auth_token: &str,
+    machine_id: &str,
+    name: &str,
+    email: &str,
+) -> Result<Vec<(String, String)>, String> {
+    if auth_token.trim().is_empty() {
+        return Err("Qoder 账号缺少访问令牌".into());
+    }
+    let eff_uid = if uid.trim().is_empty() { "0" } else { uid.trim() };
+    let eff_mid = if machine_id.trim().is_empty() {
+        "00000000-0000-4000-8000-000000000000"
+    } else {
+        machine_id.trim()
+    };
+    let aes_key = random_hex(8); // 16 ASCII hex chars
+    let j = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
+    let user_info = format!(
+        "{{\"uid\":{},\"security_oauth_token\":{},\"name\":{},\"aid\":\"\",\"email\":{}}}",
+        j(eff_uid),
+        j(auth_token.trim()),
+        j(name),
+        j(email),
+    );
+    let info = aes128_cbc_base64(&aes_key, user_info.as_bytes())?;
+    let cosy_key = rsa_encrypt_base64(&aes_key)?;
+    let request_id = uuid_v4_hyphenated();
+    let ts = Utc::now().timestamp().to_string();
+    let payload_src = format!(
+        "{{\"version\":\"v1\",\"requestId\":\"{request_id}\",\"info\":\"{info}\",\"cosyVersion\":\"{QODER_COSY_VERSION}\",\"ideVersion\":\"\"}}"
+    );
+    let payload = base64::engine::general_purpose::STANDARD.encode(payload_src.as_bytes());
+    let sig_path = qoder_signature_path(request_url)?;
+    let body_bytes = encoded_body.unwrap_or(&[]);
+
+    let mut md5 = Md5::new();
+    md5.update(payload.as_bytes());
+    md5.update(b"\n");
+    md5.update(cosy_key.as_bytes());
+    md5.update(b"\n");
+    md5.update(ts.as_bytes());
+    md5.update(b"\n");
+    md5.update(body_bytes);
+    md5.update(b"\n");
+    md5.update(sig_path.as_bytes());
+    let sig = format!("{:x}", md5.finalize());
+
+    let mut b_md5 = Md5::new();
+    b_md5.update(body_bytes);
+    let body_hash = format!("{:x}", b_md5.finalize());
+
+    Ok(vec![
+        ("Authorization".into(), format!("Bearer COSY.{payload}.{sig}")),
+        ("Cosy-Key".into(), cosy_key),
+        ("Cosy-User".into(), eff_uid.into()),
+        ("Cosy-Date".into(), ts),
+        ("Cosy-Version".into(), QODER_COSY_VERSION.into()),
+        ("Cosy-Machineid".into(), eff_mid.into()),
+        ("Cosy-Machinetoken".into(), eff_mid.into()),
+        ("Cosy-Machinetype".into(), QODER_CLIENT_TYPE_GW.into()),
+        ("Cosy-Machineos".into(), qoder_machine_os()),
+        ("Cosy-Clienttype".into(), QODER_CLIENT_TYPE_GW.into()),
+        ("Cosy-Clientip".into(), "127.0.0.1".into()),
+        ("Cosy-Bodyhash".into(), body_hash),
+        ("Cosy-Bodylength".into(), body_bytes.len().to_string()),
+        ("Cosy-Sigpath".into(), sig_path),
+        ("Cosy-Data-Policy".into(), "disagree".into()),
+        ("Cosy-Organization-Id".into(), String::new()),
+        ("Cosy-Organization-Tags".into(), String::new()),
+        ("Login-Version".into(), "v2".into()),
+        ("X-Request-Id".into(), request_id),
+    ])
+}
+
+/// 组装 Qoder 对话请求体并做防风控清洗 + `Encode=1` 编码。
+pub fn prepare_qoder_chat_body(
+    openai_body: &Value,
+    model: &str,
+    user_id: &str,
+    seed: u64,
+    aggressive: bool,
+) -> (Vec<u8>, ToolAliasReverse) {
+    let mut clean = openai_body.clone();
+    let rev = sanitize_openai_payload(&mut clean, seed, aggressive, true);
+    let _ = trim_context_window(&mut clean, 128_000);
+
+    let (_disp, upstream_key, is_reasoning) = resolve_qoder_model_key(model);
+    let messages = clean
+        .get("messages")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let tools = clean.get("tools").and_then(Value::as_array).cloned().unwrap_or_default();
+    let max_tokens = clean
+        .get("max_tokens")
+        .or_else(|| clean.get("max_completion_tokens"))
+        .and_then(Value::as_i64)
+        .filter(|v| *v > 0)
+        .map(|v| v.min(QODER_MAX_OUTPUT_TOKENS))
+        .unwrap_or(QODER_MAX_OUTPUT_TOKENS);
+
+    let last_user_text = messages
+        .iter()
+        .rev()
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let mut params = serde_json::Map::new();
+    params.insert("max_tokens".into(), json!(max_tokens));
+    if let Some(effort) = clean
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        params.insert("enable_thinking".into(), json!(true));
+        params.insert("reasoning_effort".into(), json!(effort));
+    }
+
+    let mut rec_h = Sha256::new();
+    rec_h.update(upstream_key.as_bytes());
+    rec_h.update(last_user_text.as_bytes());
+    let rec_id: String = format!("{:x}", rec_h.finalize()).chars().take(16).collect();
+    let sess_id = format!("{}-{}", rec_id, uuid_v4_hyphenated());
+
+    let raw_env = json!({
+        "request_id": uuid_v4_hyphenated(),
+        "request_set_id": rec_id,
+        "chat_record_id": rec_id,
+        "session_id": sess_id,
+        "stream": true,
+        "chat_task": "common",
+        "is_reply": true,
+        "is_retry": false,
+        "source": 1,
+        "version": "3",
+        "session_type": "common",
+        "agent_id": "agent_common",
+        "task_id": "common",
+        "code_language": "",
+        "chat_prompt": "",
+        "image_urls": Value::Null,
+        "aliyun_user_type": "",
+        "system": "",
+        "messages": messages,
+        "tools": tools,
+        "parameters": params,
+        "chat_context": {
+            "chatPrompt": "",
+            "imageUrls": Value::Null,
+            "extra": {
+                "context": [],
+                "modelConfig": { "key": upstream_key, "is_reasoning": is_reasoning },
+                "originalContent": last_user_text,
+            },
+            "features": [],
+            "text": last_user_text,
+        },
+        "model_config": {
+            "key": upstream_key,
+            "is_reasoning": is_reasoning,
+            "is_vl": true,
+            "source": "system",
+            "format": "openai"
+        },
+        "business": {
+            "product": "cli",
+            "version": "1.0.0",
+            "type": "agent",
+            "stage": "start",
+            "id": uuid_v4_hyphenated(),
+            "name": last_user_text.chars().take(30).collect::<String>(),
+            "begin_at": Utc::now().timestamp_millis(),
+        },
+        "uid": user_id,
+    });
+    let raw_bytes = serde_json::to_vec(&raw_env).unwrap_or_default();
+    (encode_qoder_body(&raw_bytes), rev)
+}
+
+pub enum QoderSseUnwrapped {
+    Skip,
+    Done,
+    Chunk(Value),
+    Err(u16, String),
+}
+
+/// 拆解 Qoder `{statusCodeValue, body}` 外层信封。
+pub fn qoder_unwrap_sse_data(data: &str) -> QoderSseUnwrapped {
+    let trimmed = data.trim();
+    if trimmed.is_empty() {
+        return QoderSseUnwrapped::Skip;
+    }
+    if trimmed == "[DONE]" {
+        return QoderSseUnwrapped::Done;
+    }
+    let Ok(env) = serde_json::from_str::<Value>(trimmed) else {
+        return QoderSseUnwrapped::Skip;
+    };
+    if let Some(st) = env.get("statusCodeValue").and_then(Value::as_i64) {
+        if st != 200 {
+            let msg = env
+                .get("body")
+                .map(|b| b.as_str().map(str::to_string).unwrap_or_else(|| b.to_string()))
+                .unwrap_or_default();
+            let code = if (100..=599).contains(&st) { st as u16 } else { 502 };
+            return QoderSseUnwrapped::Err(code, msg);
+        }
+    }
+    let Some(inner) = env.get("body") else {
+        return QoderSseUnwrapped::Skip;
+    };
+    if inner.as_str() == Some("[DONE]") {
+        return QoderSseUnwrapped::Done;
+    }
+    if inner.is_null() {
+        return QoderSseUnwrapped::Skip;
+    }
+    match inner {
+        Value::String(s) => match serde_json::from_str::<Value>(s) {
+            Ok(v) => QoderSseUnwrapped::Chunk(v),
+            Err(_) => QoderSseUnwrapped::Skip,
+        },
+        other => QoderSseUnwrapped::Chunk(other.clone()),
+    }
+}
+
+pub struct QoderDeviceFlowInfo {
+    pub nonce: String,
+    pub verifier: String,
+    pub machine_id: String,
+    pub auth_url: String,
+}
+
+pub fn qoder_start_device_flow() -> QoderDeviceFlowInfo {
+    let verifier = random_hex(32);
+    let nonce = uuid_v4_hyphenated();
+    let machine_id = uuid_v4_hyphenated();
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(Sha256::digest(verifier.as_bytes()));
+    let device_url = format!(
+        "{QODER_WEB_BASE}/device/selectAccounts?challenge={challenge}&challenge_method=S256&nonce={nonce}&machine_id={machine_id}&directLogin=true&client_id={QODER_DEVICE_AUTH_CLIENT_ID}"
+    );
+    let cb_enc = crate::trae_auth::url_encode(&device_url);
+    let auth_url = format!("{QODER_WEB_BASE}/sso/login/aliyun?oauth_callback={cb_enc}");
+    QoderDeviceFlowInfo {
+        nonce,
+        verifier,
+        machine_id,
+        auth_url,
+    }
+}
+
+pub async fn qoder_poll_device_flow(
+    client: &Client,
+    nonce: &str,
+    verifier: &str,
+    machine_id: &str,
+) -> Result<Option<(String, Option<String>, Option<u64>, Option<String>, String)>, String> {
+    let url = format!(
+        "{QODER_OPENAPI_BASE}/api/v1/deviceToken/poll?nonce={}&verifier={}&challenge_method=S256",
+        crate::trae_auth::url_encode(nonce),
+        crate::trae_auth::url_encode(verifier)
+    );
+    let resp = client
+        .get(&url)
+        .header("User-Agent", "Qoder")
+        .header("Cosy-ClientType", QODER_CLIENT_TYPE_API)
+        .header("Cosy-Version", QODER_CLIENT_COSY_VERSION)
+        .header("Cosy-MachineId", machine_id)
+        .send()
+        .await
+        .map_err(|e| format!("Qoder 轮询失败: {e}"))?;
+    if resp.status().as_u16() == 404 {
+        return Ok(None);
+    }
+    if !resp.status().is_success() {
+        let s = resp.status();
+        let t = resp.text().await.unwrap_or_default();
+        return Err(format!("Qoder 授权失败 ({s}): {t}"));
+    }
+    let v: Value = resp.json().await.map_err(|e| format!("Qoder 响应解析失败: {e}"))?;
+    let tok = v
+        .get("token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("Qoder 响应缺少 token: {v}"))?
+        .to_string();
+    let rt = v.get("refresh_token").and_then(Value::as_str).map(str::to_string);
+    let exp = v
+        .get("expires_in")
+        .and_then(Value::as_u64)
+        .map(|v| {
+            let secs = if v > 10_000_000 { v / 1000 } else { v };
+            Utc::now().timestamp() as u64 + secs
+        });
+    let uid = v.get("user_id").and_then(Value::as_str).map(str::to_string);
+    let label = v
+        .get("name")
+        .or_else(|| v.get("email"))
+        .and_then(Value::as_str)
+        .unwrap_or("Qoder Account")
+        .to_string();
+    Ok(Some((tok, rt, exp, uid, label)))
+}
+
+pub async fn qoder_refresh_with_rt(
+    client: &Client,
+    refresh_or_pat: &str,
+    machine_id: &str,
+) -> Result<(String, Option<String>, Option<u64>), String> {
+    if refresh_or_pat.trim().starts_with("pt-") {
+        let url = format!("{QODER_OPENAPI_BASE}/api/v1/deviceToken/exchange");
+        let resp = client
+            .post(&url)
+            .header("Authorization", format!("Bearer {}", refresh_or_pat.trim()))
+            .header("Cosy-ClientType", QODER_CLIENT_TYPE_API)
+            .header("Cosy-MachineId", machine_id)
+            .send()
+            .await
+            .map_err(|e| format!("Qoder PAT 换取令牌失败: {e}"))?;
+        let st = resp.status();
+        let v: Value = resp.json().await.map_err(|e| format!("Qoder PAT 解析失败 ({st}): {e}"))?;
+        let tok = v
+            .get("token")
+            .or_else(|| v.get("access_token"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("Qoder PAT 换票失败 ({st}): {v}"))?
+            .to_string();
+        return Ok((tok, Some(refresh_or_pat.to_string()), Some(Utc::now().timestamp() as u64 + 86_000)));
+    }
+    let url = format!("{QODER_OPENAPI_BASE}/api/v1/deviceToken/refresh");
+    let resp = client
+        .post(&url)
+        .header("Cosy-ClientType", QODER_CLIENT_TYPE_API)
+        .header("Cosy-MachineId", machine_id)
+        .json(&json!({ "refresh_token": refresh_or_pat }))
+        .send()
+        .await
+        .map_err(|e| format!("Qoder 刷新失败: {e}"))?;
+    let st = resp.status();
+    let v: Value = resp.json().await.map_err(|e| format!("Qoder 刷新解析失败 ({st}): {e}"))?;
+    let tok = v
+        .get("token")
+        .or_else(|| v.get("access_token"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("Qoder 刷新失败 ({st}): {v}"))?
+        .to_string();
+    let rt = v.get("refresh_token").and_then(Value::as_str).map(str::to_string);
+    let exp = v.get("expires_in").and_then(Value::as_u64).map(|x| {
+        let s = if x > 10_000_000 { x / 1000 } else { x };
+        Utc::now().timestamp() as u64 + s
+    });
+    Ok((tok, rt, exp))
+}
+
+#[derive(Clone, Debug)]
+pub struct LocalImportedToken {
+    pub label: String,
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub expires_at: Option<u64>,
+    pub user_id: Option<String>,
+    pub account_id: Option<String>,
+    pub domain: Option<String>,
+}
+
+/// 扫描本机 Qoder 登录凭证（`~/.qoder` / `%APPDATA%/Qoder`）。
+pub fn qoder_import_local() -> Result<LocalImportedToken, String> {
+    let mut dirs_to_try: Vec<PathBuf> = Vec::new();
+    if let Some(cfg) = dirs::config_dir() {
+        dirs_to_try.push(cfg.join("Qoder"));
+    }
+    if let Some(home) = dirs::home_dir() {
+        dirs_to_try.push(home.join(".qoder"));
+        dirs_to_try.push(home.join(".config").join("Qoder"));
+    }
+    for root in dirs_to_try {
+        for rel in [
+            "SharedClientCache/auth.json",
+            "User/globalStorage/storage.json",
+            "auth.json",
+        ] {
+            let p = root.join(rel);
+            let Ok(raw) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            if let Some(tok) = find_first_str(&v, &["token", "access_token", "accessToken", "security_oauth_token"]) {
+                let uid = find_first_str(&v, &["user_id", "uid", "userId"]);
+                let label = find_first_str(&v, &["email", "name", "nickname"])
+                    .unwrap_or_else(|| "Qoder Local".into());
+                let rt = find_first_str(&v, &["refresh_token", "refreshToken", "pat"]);
+                return Ok(LocalImportedToken {
+                    label,
+                    access_token: tok,
+                    refresh_token: rt,
+                    expires_at: None,
+                    user_id: uid,
+                    account_id: find_first_str(&v, &["machine_id", "machineId"]),
+                    domain: None,
+                });
+            }
+        }
+    }
+    Err("未在本机 Qoder 目录找到登录凭据，请使用设备流登录或手动导入 PAT（pt-）".into())
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// ② CodeArts 华为云码道（SDK-HMAC-SHA256 + STS/DPoP ES256 + 心跳名额管理）
+// ════════════════════════════════════════════════════════════════════════════
+
+pub const CODEARTS_SNAP_HOST: &str = "snap-access.cn-north-4.myhuaweicloud.com";
+pub const CODEARTS_CHAT_PATH: &str = "/api/v2/chat/completions";
+pub const CODEARTS_HEARTBEAT_PATH: &str = "/snap-manager/v1/chat-session/heartbeat";
+pub const CODEARTS_MODEL_BUILTIN_PATH: &str = "/v1/model/builtin";
+pub const CODEARTS_OPS_DELIVERY_PATH: &str = "/v1/ops/delivery";
+pub const CODEARTS_OPS_CLAIM_PATH: &str = "/v1/ops/claim";
+pub const CODEARTS_OPS_CONFIRM_PATH: &str = "/v1/ops/confirm";
+pub const CODEARTS_CLIENT_ID: &str = "codearts-agent";
+pub const CODEARTS_PORTAL_AUTHORIZE: &str = "https://codearts.huaweicloud.com/portal/authorize";
+pub const CODEARTS_STS_TOKEN_ENDPOINT: &str = "https://sts.cn-north-4.myhuaweicloud.com/v1/oauth2/tokens";
+
+pub const CODEARTS_BUILTIN_MODELS: &[&str] = &[
+    "claude-sonnet-4-6",
+    "claude-sonnet-4-5",
+    "deepseek-v3.2",
+    "deepseek-r1",
+    "qwen3-coder-480b",
+    "glm-4.7",
+];
+
+#[derive(Clone, Debug)]
+pub struct CodeartsFingerprint {
+    pub seed: String,
+    pub user_agent: String,
+}
+
+impl CodeartsFingerprint {
+    pub fn derive(account_seed: &str) -> Self {
+        let digest = Sha256::digest(account_seed.as_bytes());
+        let seed: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+        let user_agent = format!(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+             (KHTML, like Gecko) CodeArts Agent/1.109.5 Chrome/126.0.6478.234 \
+             Electron/31.7.7 Safari/537.36 device/{seed}"
+        );
+        Self { seed, user_agent }
+    }
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn rfc3986_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn canonical_query_str(parsed: &url::Url) -> String {
+    let mut pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| (rfc3986_encode(&k), rfc3986_encode(&v)))
+        .collect();
+    pairs.sort();
+    pairs
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// CodeArts / Huawei APIG `SDK-HMAC-SHA256` 签名器（同时支持长期 AK/SK 与 OAuth STS 临时凭据）。
+pub fn sign_codearts_request(
+    ak: &str,
+    sk: &str,
+    security_token: Option<&str>,
+    account_id: &str,
+    method: &str,
+    url: &str,
+    body: &[u8],
+    extra_headers: &[(&str, &str)],
+    sdk_date_override: Option<&str>,
+) -> Result<Vec<(String, String)>, String> {
+    if ak.trim().is_empty() || sk.trim().is_empty() {
+        return Err("CodeArts 凭据缺少 AK 或 SK".into());
+    }
+    let parsed = url::Url::parse(url).map_err(|e| format!("CodeArts URL 无效: {e}"))?;
+    let host = parsed.host_str().ok_or("CodeArts URL 缺少 host")?;
+    let host_hdr = match parsed.port() {
+        Some(p) => format!("{host}:{p}"),
+        None => host.to_string(),
+    };
+    let sdk_date = sdk_date_override
+        .map(str::to_string)
+        .unwrap_or_else(|| Utc::now().format("%Y%m%dT%H%M%SZ").to_string());
+
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for (k, v) in extra_headers {
+        let lk = k.trim().to_ascii_lowercase();
+        if lk.is_empty() || lk == "authorization" {
+            continue;
+        }
+        headers.push((lk, v.trim().to_string()));
+    }
+    headers.push(("host".into(), host_hdr));
+    if !headers.iter().any(|(k, _)| k == "content-type") {
+        headers.push(("content-type".into(), "application/json".into()));
+    }
+    headers.retain(|(k, _)| k != "x-sdk-date");
+    headers.push(("x-sdk-date".into(), sdk_date.clone()));
+
+    let st = security_token.map(str::trim).filter(|s| !s.is_empty());
+    let payload_hash = hex_lower(&Sha256::digest(body));
+    if let Some(tok) = st {
+        headers.retain(|(k, _)| k != "x-security-token" && k != "x-sdk-content-sha256");
+        headers.push(("x-security-token".into(), tok.to_string()));
+        headers.push(("x-sdk-content-sha256".into(), payload_hash.clone()));
+    }
+    headers.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let signed_headers = headers
+        .iter()
+        .map(|(k, _)| k.as_str())
+        .collect::<Vec<_>>()
+        .join(";");
+    let canonical_headers: String = headers.iter().map(|(k, v)| format!("{k}:{v}\n")).collect();
+    let mut canonical_uri = parsed.path().to_string();
+    if !canonical_uri.ends_with('/') {
+        canonical_uri.push('/');
+    }
+    let canonical_query = canonical_query_str(&parsed);
+    let canonical_req = format!(
+        "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+    );
+    let string_to_sign = format!(
+        "SDK-HMAC-SHA256\n{sdk_date}\n{}",
+        hex_lower(&Sha256::digest(canonical_req.as_bytes()))
+    );
+    let mut mac = Hmac::<Sha256>::new_from_slice(sk.trim().as_bytes())
+        .map_err(|_| "CodeArts HMAC 初始化失败".to_string())?;
+    mac.update(string_to_sign.as_bytes());
+    let sig = hex_lower(&mac.finalize().into_bytes());
+    let auth = format!("SDK-HMAC-SHA256 Access={}, SignedHeaders={signed_headers}, Signature={sig}", ak.trim());
+
+    let fp = CodeartsFingerprint::derive(account_id);
+    let mut out = Vec::with_capacity(headers.len() + 7);
+    out.push(("authorization".into(), auth));
+    for (k, v) in headers {
+        if k != "host" {
+            out.push((k, v));
+        }
+    }
+    out.push(("ide-name".into(), "CodeArts Agent".into()));
+    out.push(("ide-version".into(), "1.109.5".into()));
+    out.push(("plugin-name".into(), "snap_vscode".into()));
+    out.push(("plugin-version".into(), "26.11.200".into()));
+    out.push(("user-agent".into(), fp.user_agent));
+    out.push(("x-snap-traceid".into(), uuid_v4_simple()));
+    Ok(out)
+}
+
+pub fn codearts_parse_creds(raw_token: &str) -> Result<(String, String, Option<String>), String> {
+    let trimmed = raw_token.trim();
+    if trimmed.starts_with('{') {
+        let v: Value = serde_json::from_str(trimmed).map_err(|e| format!("CodeArts JSON 凭证无效: {e}"))?;
+        let ak = find_first_str(&v, &["ak", "access_key", "accessKey", "access_key_id"])
+            .ok_or("CodeArts JSON 缺少 ak")?;
+        let sk = find_first_str(&v, &["sk", "secret_key", "secretKey", "secret_access_key"])
+            .ok_or("CodeArts JSON 缺少 sk")?;
+        let st = find_first_str(&v, &["security_token", "securityToken"]);
+        return Ok((ak, sk, st));
+    }
+    if let Some((ak, sk)) = trimmed.split_once(':') {
+        let (a, s) = (ak.trim(), sk.trim());
+        if !a.is_empty() && !s.is_empty() {
+            return Ok((a.into(), s.into(), None));
+        }
+    }
+    Err("CodeArts 凭证支持 `AK:SK` 或 JSON 对象 `{ak, sk, security_token?}`".into())
+}
+
+pub struct CodeartsOAuthStart {
+    pub verifier: String,
+    pub dpop_key_pem: String,
+    pub ticket_id: String,
+    pub auth_url: String,
+}
+
+pub fn codearts_start_oauth(port: u16) -> Result<CodeartsOAuthStart, String> {
+    let verifier = random_hex(32);
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(Sha256::digest(verifier.as_bytes()));
+    let ticket_id = random_hex(16);
+    let mut seed = [0u8; 32];
+    for b in seed.iter_mut() {
+        *b = rand::random();
+    }
+    let signing = SigningKey::from_bytes((&seed).into()).map_err(|e| e.to_string())?;
+    let pem = signing
+        .to_pkcs8_pem(p256::pkcs8::LineEnding::LF)
+        .map_err(|e| e.to_string())?
+        .to_string();
+    let auth_url = format!(
+        "{CODEARTS_PORTAL_AUTHORIZE}?theme=2&locale=zh-cn&uri_scheme={CODEARTS_CLIENT_ID}&client_id={CODEARTS_CLIENT_ID}&port={port}&code_challenge={challenge}&code_challenge_method=SHA-256&ticket_id={ticket_id}&plugin-name=snap_AIIDE&plugin-version=5.2.0"
+    );
+    Ok(CodeartsOAuthStart {
+        verifier,
+        dpop_key_pem: pem,
+        ticket_id,
+        auth_url,
+    })
+}
+
+fn sign_dpop_es256(pem: &str, htm: &str, htu: &str) -> Result<String, String> {
+    let signing = SigningKey::from_pkcs8_pem(pem).map_err(|e| format!("DPoP 密钥无效: {e}"))?;
+    let point = signing.verifying_key().to_encoded_point(false);
+    let b = point.as_bytes();
+    let x = b.get(1..33).unwrap_or(&[]);
+    let y = b.get(33..65).unwrap_or(&[]);
+    let b64 = |d: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(d);
+    let hdr = json!({"alg":"ES256","typ":"dpop+jwt","jwk":{"kty":"EC","crv":"P-256","x":b64(x),"y":b64(y)}});
+    let pay = json!({"htm":htm,"htu":htu,"iat":Utc::now().timestamp(),"jti":random_hex(16)});
+    let input = format!("{}.{}", b64(hdr.to_string().as_bytes()), b64(pay.to_string().as_bytes()));
+    let sig: Signature = signing.sign(input.as_bytes());
+    Ok(format!("{input}.{}", b64(&sig.to_bytes())))
+}
+
+pub async fn codearts_exchange_code(
+    client: &Client,
+    code: &str,
+    verifier: &str,
+    dpop_pem: &str,
+    port: u16,
+) -> Result<(String, Option<String>, Option<u64>, String), String> {
+    let dpop = sign_dpop_es256(dpop_pem, "POST", CODEARTS_STS_TOKEN_ENDPOINT)?;
+    let redirect = format!("http://127.0.0.1:{port}/oauth/callback");
+    let resp = client
+        .post(CODEARTS_STS_TOKEN_ENDPOINT)
+        .header("DPoP", dpop)
+        .form(&[
+            ("client_id", CODEARTS_CLIENT_ID),
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", redirect.as_str()),
+            ("code_verifier", verifier),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("CodeArts STS 交换失败: {e}"))?;
+    let st = resp.status();
+    let v: Value = resp.json().await.map_err(|e| format!("CodeArts STS 解析失败 ({st}): {e}"))?;
+    let ak = find_first_str(&v, &["access_key_id", "ak", "accessKeyId"])
+        .ok_or_else(|| format!("CodeArts STS 未返回 AK ({st}): {v}"))?;
+    let sk = find_first_str(&v, &["secret_access_key", "sk", "secretAccessKey"])
+        .ok_or_else(|| format!("CodeArts STS 未返回 SK ({st}): {v}"))?;
+    let sec = find_first_str(&v, &["security_token", "securityToken"]);
+    let rt = find_first_str(&v, &["refresh_token"]);
+    let exp = v.get("expires_in").and_then(Value::as_u64).map(|s| Utc::now().timestamp() as u64 + s);
+    let packed_tok = json!({"ak": ak, "sk": sk, "security_token": sec.unwrap_or_default()}).to_string();
+    let label = find_first_str(&v, &["user_name", "user_id"]).unwrap_or_else(|| "CodeArts OAuth".into());
+    Ok((packed_tok, rt, exp, label))
+}
+
+pub async fn codearts_heartbeat(
+    client: &Client,
+    ak: &str,
+    sk: &str,
+    security_token: Option<&str>,
+    account_id: &str,
+    session_id: &str,
+    status: &str,
+) {
+    let url = format!("https://{CODEARTS_SNAP_HOST}{CODEARTS_HEARTBEAT_PATH}?status={status}");
+    let Ok(hdrs) = sign_codearts_request(
+        ak,
+        sk,
+        security_token,
+        account_id,
+        "PUT",
+        &url,
+        b"",
+        &[("user-session-id", session_id)],
+        None,
+    ) else {
+        return;
+    };
+    let mut req = client.put(&url);
+    for (k, v) in hdrs {
+        req = req.header(&k, v);
+    }
+    let _ = req.send().await;
+}
+
+pub fn codearts_import_local() -> Result<LocalImportedToken, String> {
+    let mut dirs_to_try = Vec::new();
+    if let Some(h) = dirs::home_dir() {
+        dirs_to_try.push(h.join(".codearts"));
+    }
+    if let Some(cfg) = dirs::config_dir() {
+        dirs_to_try.push(cfg.join("CodeArts"));
+        dirs_to_try.push(cfg.join("Code"));
+    }
+    for root in dirs_to_try {
+        for rel in ["credentials.json", "auth.json", "User/globalStorage/storage.json"] {
+            let p = root.join(rel);
+            let Ok(raw) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            if let (Some(ak), Some(sk)) = (
+                find_first_str(&v, &["ak", "access_key", "accessKey", "access_key_id"]),
+                find_first_str(&v, &["sk", "secret_key", "secretKey", "secret_access_key"]),
+            ) {
+                let st = find_first_str(&v, &["security_token", "securityToken"]);
+                let tok = json!({"ak": ak, "sk": sk, "security_token": st.unwrap_or_default()}).to_string();
+                return Ok(LocalImportedToken {
+                    label: find_first_str(&v, &["name", "user_name", "user_id"]).unwrap_or_else(|| "CodeArts Local".into()),
+                    access_token: tok,
+                    refresh_token: find_first_str(&v, &["refresh_token"]),
+                    expires_at: None,
+                    user_id: find_first_str(&v, &["user_id", "uid"]),
+                    account_id: Some(format!("ca-{}", &hex_lower(&Sha256::digest(ak.as_bytes()))[..12])),
+                    domain: None,
+                });
+            }
+        }
+    }
+    Err("未在本机找到 CodeArts AK/SK 或 OAuth 凭据，请手动输入 `AK:SK` 或通过 OAuth 绑定".into())
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// ③ 豆包 Doubao（Cookies 状态检测 + Quota/Checkin/Web 会话导入）
+// ════════════════════════════════════════════════════════════════════════════
+
+pub const DOUBAO_BUILTIN_MODELS: &[&str] = &[
+    "doubao-seed-1.6",
+    "doubao-pro-256k",
+    "doubao-1.5-pro",
+];
+
+const DOUBAO_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 SamanthaDoubao/2.27.12";
+const DOUBAO_QUOTA_URL: &str = "https://www.doubao.com/alice/commerce/sale/subscription/quota/summary/";
+const DOUBAO_CHECKIN_URL: &str = "https://www.doubao.com/alice/ug/campaign/landing/checkin?version_code=20800&language=zh&device_platform=web&aid=497858&real_aid=497858&pc_version=2.33.5&samantha_web=1&web_platform=desktop&use-olympus-account=1";
+
+/// 扫描本机 Doubao Desktop `Cookies` SQLite 表检验 `sessionid` 状态或导入 Cookie。
+pub fn doubao_import_local() -> Result<LocalImportedToken, String> {
+    let Some(local) = dirs::data_local_dir() else {
+        return Err("无法定位 LocalAppData 目录".into());
+    };
+    let ud = local.join("Doubao").join("User Data");
+    if !ud.exists() {
+        return Err("未安装或未登录豆包桌面端（缺少 LocalAppData/Doubao/User Data）".into());
+    }
+    let mut profile = "Default".to_string();
+    if let Ok(raw) = std::fs::read_to_string(ud.join("Local State")) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if let Some(p) = v.pointer("/profile/last_used").and_then(Value::as_str) {
+                profile = p.to_string();
+            }
+            if let Some(uid) = find_first_str(&v, &["user_id", "uid"]) {
+                if let Some(tok) = v.pointer("/profile/info_cache").and_then(|_| find_first_str(&v, &["sessionid"])) {
+                    return Ok(LocalImportedToken {
+                        label: format!("Doubao {uid}"),
+                        access_token: format!("sessionid={tok}"),
+                        refresh_token: None,
+                        expires_at: None,
+                        user_id: Some(uid),
+                        account_id: None,
+                        domain: Some("www.doubao.com".into()),
+                    });
+                }
+            }
+        }
+    }
+    let cookie_db = ud.join(&profile).join("Network").join("Cookies");
+    if cookie_db.exists() {
+        let tmp = std::env::temp_dir().join(format!("rg_doubao_cookies_{}.db", random_hex(4)));
+        if std::fs::copy(&cookie_db, &tmp).is_ok() {
+            let conn = rusqlite::Connection::open_with_flags(
+                &tmp,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            );
+            let count: i64 = conn
+                .ok()
+                .and_then(|c| {
+                    c.query_row(
+                        "SELECT count(*) FROM cookies WHERE host_key LIKE '%doubao.com' AND name='sessionid'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .ok()
+                })
+                .unwrap_or(0);
+            let _ = std::fs::remove_file(&tmp);
+            if count > 0 {
+                return Err("检测到豆包 Chromium 存在加密 sessionid，请用「手动导入」粘贴浏览器 Cookie (`sessionid=...; sid_guard=...`) 或通过内置 MITM 代理自动抓取".into());
+            }
+        }
+    }
+    Err("未在豆包桌面端检测到已登录的 sessionid，请先登录后导入 Cookie".into())
+}
+
+pub async fn doubao_query_quota(client: &Client, cookie_str: &str) -> Result<Value, String> {
+    let cookie = if cookie_str.contains('=') {
+        cookie_str.trim().to_string()
+    } else {
+        format!("sessionid={}", cookie_str.trim())
+    };
+    let resp = client
+        .post(DOUBAO_QUOTA_URL)
+        .header("Cookie", cookie)
+        .header("User-Agent", DOUBAO_UA)
+        .header("Referer", "https://www.doubao.com/")
+        .json(&json!({"product_line": "membership"}))
+        .send()
+        .await
+        .map_err(|e| format!("豆包额度请求失败: {e}"))?;
+    let st = resp.status();
+    let v: Value = resp.json().await.map_err(|e| format!("豆包额度响应解析失败 ({st}): {e}"))?;
+    Ok(v)
+}
+
+pub async fn doubao_run_checkin(client: &Client, cookie_str: &str) -> Result<Value, String> {
+    let cookie = if cookie_str.contains('=') {
+        cookie_str.trim().to_string()
+    } else {
+        format!("sessionid={}", cookie_str.trim())
+    };
+    let resp = client
+        .post(DOUBAO_CHECKIN_URL)
+        .header("Cookie", cookie)
+        .header("User-Agent", DOUBAO_UA)
+        .header("Origin", "https://www.doubao.com")
+        .header("Referer", "https://www.doubao.com/pc/agent-explore")
+        .json(&json!({}))
+        .send()
+        .await
+        .map_err(|e| format!("豆包签到请求失败: {e}"))?;
+    let st = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    let body = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({"raw": text}));
+    Ok(json!({ "status": st.as_u16(), "body": body }))
+}
+
+/// CodeArts 账密/OAuth 凭证与 Qoder 免费/OpenAI-compat 转发助手共用小工具。
+fn find_first_str(v: &Value, keys: &[&str]) -> Option<String> {
+    match v {
+        Value::Object(map) => {
+            for k in keys {
+                if let Some(s) = map.get(*k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                    return Some(s.to_string());
+                }
+            }
+            for val in map.values() {
+                if let Some(hit) = find_first_str(val, keys) {
+                    return Some(hit);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => arr.iter().find_map(|item| find_first_str(item, keys)),
+        _ => None,
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// ④ JWT Claims 无依赖解码检视器（B7）
+// ════════════════════════════════════════════════════════════════════════════
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JwtInspectResult {
+    pub valid_format: bool,
+    pub header: Value,
+    pub payload: Value,
+    pub subject: Option<String>,
+    pub email: Option<String>,
+    pub issuer: Option<String>,
+    pub exp: Option<u64>,
+    pub iat: Option<u64>,
+    pub expired: bool,
+    pub ttl_secs: Option<i64>,
+}
+
+pub fn decode_jwt_claims(token: &str) -> Result<JwtInspectResult, String> {
+    let raw = token.trim().strip_prefix("Bearer ").unwrap_or(token.trim()).trim();
+    let parts: Vec<&str> = raw.split('.').collect();
+    if parts.len() < 2 {
+        return Err("不是标准 JWT 三段格式 (header.payload.sig)".into());
+    }
+    let decode_seg = |s: &str| -> Result<Value, String> {
+        let cleaned = s.trim_end_matches('=');
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(cleaned)
+            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(cleaned))
+            .map_err(|e| format!("JWT Base64 解码失败: {e}"))?;
+        serde_json::from_slice(&bytes).map_err(|e| format!("JWT JSON 解析失败: {e}"))
+    };
+    let header = decode_seg(parts[0])?;
+    let payload = decode_seg(parts[1])?;
+    let now = Utc::now().timestamp();
+    let exp = payload.get("exp").and_then(Value::as_u64);
+    let iat = payload.get("iat").and_then(Value::as_u64);
+    let ttl_secs = exp.map(|e| e as i64 - now);
+    Ok(JwtInspectResult {
+        valid_format: parts.len() == 3,
+        header,
+        subject: payload.get("sub").and_then(Value::as_str).map(str::to_string),
+        email: payload
+            .get("email")
+            .or_else(|| payload.pointer("/https://api.openai.com/profile/email"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        issuer: payload.get("iss").and_then(Value::as_str).map(str::to_string),
+        exp,
+        iat,
+        expired: ttl_secs.is_some_and(|t| t <= 0),
+        ttl_secs,
+        payload,
+    })
+}
+
+pub fn default_user_config_dir() -> Option<PathBuf> {
+    dirs::config_dir()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_qoder_body_matches_reference_vector() {
+        assert_eq!(encode_qoder_body(b"hi"), b"$HzP");
+        assert!(encode_qoder_body(b"").is_empty());
+    }
+
+    #[test]
+    fn codearts_hmac_sha256_produces_valid_signature() {
+        let hdrs = sign_codearts_request(
+            "test-ak",
+            "test-sk",
+            None,
+            "ca-test-123",
+            "POST",
+            "https://snap-access.cn-north-4.myhuaweicloud.com/api/v2/chat/completions",
+            br#"{"model":"claude-sonnet-4-6"}"#,
+            &[],
+            Some("20261208T120000Z"),
+        )
+        .unwrap();
+        let auth = hdrs.iter().find(|(k, _)| k == "authorization").unwrap().1.clone();
+        assert!(auth.starts_with("SDK-HMAC-SHA256 Access=test-ak, SignedHeaders="));
+        assert!(hdrs.iter().any(|(k, v)| k == "ide-name" && v == "CodeArts Agent"));
+    }
+
+    #[test]
+    fn jwt_decoder_extracts_claims() {
+        let hdr = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256"}"#);
+        let pay = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(br#"{"sub":"u123","email":"a@b.c","exp":4102444800}"#);
+        let res = decode_jwt_claims(&format!("{hdr}.{pay}.sig")).unwrap();
+        assert_eq!(res.subject.as_deref(), Some("u123"));
+        assert_eq!(res.email.as_deref(), Some("a@b.c"));
+        assert!(!res.expired);
+    }
+}

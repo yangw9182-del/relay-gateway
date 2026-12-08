@@ -36,6 +36,7 @@ import {
   SegmentedControl,
   StatCard,
 } from '../components/Controls';
+import { RandomCheckinAndPythonRescueCard } from '../components/AdvancedPanels';
 
 export function CheckinPage({
   onToast,
@@ -963,6 +964,7 @@ export function CheckinPage({
           </div>
         </div>
       )}
+      <RandomCheckinAndPythonRescueCard onToast={onToast} onAskKey={onAskKey} />
     </div>
   );
 }

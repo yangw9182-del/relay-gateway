@@ -1,17 +1,19 @@
-//! 内存态确定性隐私脱敏（对齐 magpie internal/masking 的规则层，零外部大模型开销）。
+//! 内存态确定性隐私脱敏（对齐 Magpie `internal/redact` 的 HMAC 稳定性与 `Shape` 同态伪密钥替换）。
 //!
-//! 开启后，请求发往上游前把提示词里的 API Key / Token / 私钥 / 真实邮箱
-//! 替换为固定格式占位符（如 `{{SECRET_a1b2c3d4}}`），在响应与流式分片回写前原样换回；
-//! 原始明文仅存在于单次请求的内存 `MaskMap` 中，绝不落盘。
+//! 防风控安全设计：
+//! 1. **Shape 同态替换（默认开启）**：把 `sk-...`、`ghp_...`、`AKIA...` 等密钥替换成相同前缀与格式长度的
+//!    假密钥（如 `sk-Ab3k...`），上游完全看不到 `{{SECRET_...}}` 注入括号，避免触发腾讯 11128 / 安全审核风控；
+//! 2. **HMAC-SHA256 跨重启稳定盐值**：同一密文跨多轮/跨进程映射始终一致，保护前缀 Prompt Cache；
+//! 3. **签名与协议元数据严格豁免**：跳过 `signature`、`thinking`、`redacted_thinking`、`cache_control`、`encrypted_content` 等字段，
+//!    防止 Anthropic / Gemini 思考签名检验失败导致 400 降权。
 
-use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::sync::atomic::AtomicU64;
 use std::sync::OnceLock;
 
 use regex::Regex;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 fn re_pem() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
@@ -24,7 +26,7 @@ fn re_secret() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
         Regex::new(
-            r"\b(?:sk-[A-Za-z0-9_-]{18,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[0-9A-Za-z-]{16,})\b",
+            r"\b(?:sk-[A-Za-z0-9_-]{18,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[0-9A-Za-z-]{16,})\b",
         )
         .expect("secret regex")
     })
@@ -62,19 +64,145 @@ impl Default for MaskStats {
     }
 }
 
-#[derive(Default)]
 pub struct MaskMap {
+    salt: [u8; 32],
+    pub shape_mode: bool,
     forward: HashMap<String, String>,
     reverse: HashMap<String, String>,
+    max_tag_len: usize,
     pub hits: usize,
 }
 
-fn short_tag(kind: &str, raw: &str) -> String {
-    let mut h = DefaultHasher::new();
-    kind.hash(&mut h);
-    raw.hash(&mut h);
-    let digest = h.finish() & 0xffff_ffff;
-    format!("{{{{{kind}_{digest:08x}}}}}")
+impl Default for MaskMap {
+    fn default() -> Self {
+        Self::new([0x52u8; 32], false)
+    }
+}
+
+impl MaskMap {
+    pub fn new(salt: [u8; 32], shape_mode: bool) -> Self {
+        Self {
+            salt,
+            shape_mode,
+            forward: HashMap::new(),
+            reverse: HashMap::new(),
+            max_tag_len: 0,
+            hits: 0,
+        }
+    }
+
+    pub fn from_config_salt(cfg_dir: &std::path::Path, shape_mode: bool) -> Self {
+        let mut salt = [0x47u8; 32];
+        let mut h = Sha256::new();
+        h.update(b"rg-mask-salt-v1:");
+        h.update(cfg_dir.to_string_lossy().as_bytes());
+        let dig = h.finalize();
+        salt.copy_from_slice(&dig[..32]);
+        Self::new(salt, shape_mode)
+    }
+}
+
+fn hmac_sha256(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..32 {
+        ipad[i] ^= key[i];
+        opad[i] ^= key[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner_dig = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_dig);
+    outer.finalize().into()
+}
+
+fn short_tag(salt: &[u8; 32], kind: &str, raw: &str) -> String {
+    let mut msg = Vec::with_capacity(kind.len() + 1 + raw.len());
+    msg.extend_from_slice(kind.as_bytes());
+    msg.push(0);
+    msg.extend_from_slice(raw.as_bytes());
+    let dig = hmac_sha256(salt, &msg);
+    let hex_tag = u32::from_be_bytes([dig[0], dig[1], dig[2], dig[3]]);
+    format!("{{{{{kind}_{hex_tag:08x}}}}}")
+}
+
+const KEY_PREFIXES: &[&str] = &[
+    "sk-ant-api03-",
+    "sk-ant-oat01-",
+    "sk-ant-admin01-",
+    "sk-proj-",
+    "sk-svcacct-",
+    "sk-or-v1-",
+    "github_pat_",
+    "AKIA",
+    "ASIA",
+];
+
+fn key_head(raw: &str) -> &str {
+    for &p in KEY_PREFIXES {
+        if raw.starts_with(p) {
+            return p;
+        }
+    }
+    for (i, ch) in raw.char_indices() {
+        if i > 5 {
+            break;
+        }
+        if (ch == '-' || ch == '_') && i > 0 {
+            return &raw[..i + 1];
+        }
+        if !ch.is_ascii_alphabetic() {
+            break;
+        }
+    }
+    ""
+}
+
+fn shape_secret(salt: &[u8; 32], raw: &str) -> Option<String> {
+    let head = key_head(raw);
+    let tail = &raw[head.len()..];
+    if tail.len() < 8 {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len());
+    out.push_str(head);
+
+    let mut stream = hmac_sha256(salt, raw.as_bytes());
+    let mut pos = 0usize;
+    let mut block_idx = 1u32;
+
+    for ch in tail.chars() {
+        if !ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            continue;
+        }
+        if pos >= stream.len() {
+            let mut next_msg = Vec::with_capacity(raw.len() + 4);
+            next_msg.extend_from_slice(raw.as_bytes());
+            next_msg.extend_from_slice(&block_idx.to_le_bytes());
+            stream = hmac_sha256(salt, &next_msg);
+            pos = 0;
+            block_idx = block_idx.wrapping_add(1);
+        }
+        let b = stream[pos];
+        pos += 1;
+        let rep = if ch.is_ascii_lowercase() {
+            (b'a' + (b % 26)) as char
+        } else if ch.is_ascii_uppercase() {
+            (b'A' + (b % 26)) as char
+        } else {
+            (b'0' + (b % 10)) as char
+        };
+        out.push(rep);
+    }
+    if out == raw {
+        return None;
+    }
+    Some(out)
 }
 
 fn is_example_email(email: &str) -> bool {
@@ -94,7 +222,7 @@ impl MaskMap {
         if s.contains("PRIVATE KEY-----") {
             s = re_pem()
                 .replace_all(&s, |caps: &regex::Captures| {
-                    self.intern("KEY_PEM", &caps[0])
+                    self.intern("KEY_PEM", &caps[0], false)
                 })
                 .into_owned();
         }
@@ -102,16 +230,20 @@ impl MaskMap {
             s = re_bearer()
                 .replace_all(&s, |caps: &regex::Captures| {
                     let tok = &caps[1];
-                    format!("Bearer {}", self.intern("TOKEN", tok))
+                    format!("Bearer {}", self.intern("TOKEN", tok, self.shape_mode))
                 })
                 .into_owned();
         }
         s = re_secret()
-            .replace_all(&s, |caps: &regex::Captures| self.intern("SECRET", &caps[0]))
+            .replace_all(&s, |caps: &regex::Captures| {
+                self.intern("SECRET", &caps[0], self.shape_mode)
+            })
             .into_owned();
         if s.contains("eyJ") {
             s = re_jwt()
-                .replace_all(&s, |caps: &regex::Captures| self.intern("JWT", &caps[0]))
+                .replace_all(&s, |caps: &regex::Captures| {
+                    self.intern("JWT", &caps[0], false)
+                })
                 .into_owned();
         }
         if s.contains('@') {
@@ -121,7 +253,7 @@ impl MaskMap {
                     if is_example_email(em) {
                         em.to_string()
                     } else {
-                        self.intern("EMAIL", em)
+                        self.intern("EMAIL", em, false)
                     }
                 })
                 .into_owned();
@@ -129,11 +261,16 @@ impl MaskMap {
         s
     }
 
-    fn intern(&mut self, kind: &str, raw: &str) -> String {
+    fn intern(&mut self, kind: &str, raw: &str, allow_shape: bool) -> String {
         if let Some(tag) = self.forward.get(raw) {
             return tag.clone();
         }
-        let tag = short_tag(kind, raw);
+        let tag = if allow_shape {
+            shape_secret(&self.salt, raw).unwrap_or_else(|| short_tag(&self.salt, kind, raw))
+        } else {
+            short_tag(&self.salt, kind, raw)
+        };
+        self.max_tag_len = self.max_tag_len.max(tag.len());
         self.forward.insert(raw.to_string(), tag.clone());
         self.reverse.insert(tag.clone(), raw.to_string());
         self.hits += 1;
@@ -141,7 +278,7 @@ impl MaskMap {
     }
 
     pub fn unmask_str(&self, input: &str) -> String {
-        if self.reverse.is_empty() || !input.contains("{{") {
+        if self.reverse.is_empty() {
             return input.to_string();
         }
         let mut out = input.to_string();
@@ -168,7 +305,20 @@ impl MaskMap {
             }
             Value::Object(obj) => {
                 for (k, val) in obj.iter_mut() {
-                    if k == "model" || k == "role" || k == "type" || k == "id" || k == "tool_call_id" {
+                    if matches!(
+                        k.as_str(),
+                        "model"
+                            | "role"
+                            | "type"
+                            | "id"
+                            | "tool_call_id"
+                            | "call_id"
+                            | "signature"
+                            | "thinking"
+                            | "redacted_thinking"
+                            | "encrypted_content"
+                            | "cache_control"
+                    ) {
                         continue;
                     }
                     self.mask_value(val);
@@ -204,8 +354,7 @@ impl MaskMap {
     }
 }
 
-/// 跨分片 SSE 解敏器：当上游按 token 流式吐字把 `{{SECRET_xxxxxxxx}}` 拆成多个 chunk 时，
-/// 缓存尾部未闭合的 `{{...` 前缀（最多 32 字节），拼齐闭合 `}}` 后再解敏下发。
+/// 跨分片 SSE 解敏器：同时支持 `{{...}}` 占位符以及同态 `Shape` 伪密钥的跨 chunk 截断还原。
 #[derive(Default)]
 pub struct SseDeltaUnmasker {
     carry: String,
@@ -234,6 +383,21 @@ impl SseDeltaUnmasker {
                 if !tail.contains("}}") && tail.len() <= 32 {
                     self.carry = tail.to_string();
                     combined.truncate(pos);
+                }
+            } else if map.max_tag_len > 0 {
+                // 若尾部恰好是某个已替换同态伪密钥的非空真前缀，暂存至下一片拼齐再还原
+                let max_check = combined.len().min(map.max_tag_len);
+                'prefix_hold: for len in (2..max_check).rev() {
+                    let start = combined.len() - len;
+                    if !combined.is_char_boundary(start) {
+                        continue;
+                    }
+                    let suffix = &combined[start..];
+                    if map.reverse.keys().any(|k| k.len() > suffix.len() && k.starts_with(suffix)) {
+                        self.carry = suffix.to_string();
+                        combined.truncate(start);
+                        break 'prefix_hold;
+                    }
                 }
             }
             *content_slot = Value::String(map.unmask_str(&combined));
@@ -278,6 +442,33 @@ mod tests {
             restored,
             "use sk-live1234567890abcdef123 and alice@corp.io not bob@example.com"
         );
+    }
+
+    #[test]
+    fn shape_mode_uses_homomorphic_fake_key_and_preserves_signature() {
+        let mut m1 = MaskMap::new([7u8; 32], true);
+        let mut m2 = MaskMap::new([7u8; 32], true);
+        let mut req = json!({
+            "messages": [
+                {
+                    "role": "assistant",
+                    "signature": "sig_must_not_touch_sk-live1234567890abcdef123",
+                    "content": "token is sk-proj-abcdEFGH1234567890"
+                }
+            ]
+        });
+        m1.mask_value(&mut req);
+        let masked = req["messages"][0]["content"].as_str().unwrap().to_string();
+        assert!(masked.contains("sk-proj-"));
+        assert!(!masked.contains("{{SECRET"));
+        assert!(!masked.contains("abcdEFGH1234567890"));
+        assert_eq!(
+            req["messages"][0]["signature"].as_str().unwrap(),
+            "sig_must_not_touch_sk-live1234567890abcdef123"
+        );
+        // 跨实例确定性一致（保护 Prompt Cache）
+        assert_eq!(m2.mask_str("token is sk-proj-abcdEFGH1234567890"), masked);
+        assert_eq!(m1.unmask_str(&masked), "token is sk-proj-abcdEFGH1234567890");
     }
 
     #[test]

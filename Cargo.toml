@@ -15,7 +15,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 regex = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "fs", "io-util"] }
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query", "form"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query", "form", "ws"] }
 tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "trace", "cors"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "gzip", "brotli", "socks", "rustls-tls", "http2", "charset"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
@@ -41,6 +41,14 @@ dirs = "7"
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
 p256 = { version = "0.13", features = ["ecdsa", "pem", "pkcs8"] }
+hmac = "0.12"
+md-5 = "0.10"
+num-bigint = "0.4"
+aes-gcm = "0.10"
+flate2 = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12", "ring"] }
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
+winreg = "0.55"
 
 
 [profile.release]

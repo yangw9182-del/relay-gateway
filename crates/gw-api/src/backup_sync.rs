@@ -1,0 +1,302 @@
+//! M3: AES-256-GCM 口令加密配置备份包 + WebDAV / S3 / GitHub Gist 云端同步（按需执行，零常驻开销）。
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::path::Path;
+
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
+use base64::Engine as _;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::protocols_ext::sign_aws_sigv4;
+
+const BACKUP_MAGIC: &str = "RGWBAK1";
+
+const BACKUP_FILES: &[&str] = &[
+    "config.toml",
+    "subscriptions.json",
+    "routing_policy.json",
+    "random_checkin.json",
+    "subkeys.json",
+    "ledger_config.json",
+];
+
+fn derive_key32(passphrase: &str, salt: &[u8; 16]) -> [u8; 32] {
+    let mut state = [0u8; 32];
+    let mut h = Sha256::new();
+    h.update(salt);
+    h.update(passphrase.as_bytes());
+    state.copy_from_slice(&h.finalize());
+    // 10,000 轮迭代强化密钥拉伸，纯 Rust 零外部依赖且防彩虹表
+    for i in 0u32..10_000 {
+        let mut iter_h = Sha256::new();
+        iter_h.update(state);
+        iter_h.update(salt);
+        iter_h.update(i.to_le_bytes());
+        state.copy_from_slice(&iter_h.finalize());
+    }
+    state
+}
+
+#[derive(Serialize, Deserialize)]
+struct EncryptedEnvelope {
+    magic: String,
+    salt_b64: String,
+    nonce_b64: String,
+    ciphertext_b64: String,
+}
+
+/// 将核心配置文件打包 + Gzip 压缩 + AES-256-GCM 加密成可携带的 Base64 JSON 信封。
+pub fn export_encrypted_bundle(cfg_dir: &Path, passphrase: &str) -> Result<String, String> {
+    if passphrase.trim().len() < 4 {
+        return Err("备份口令长度至少 4 个字符".into());
+    }
+    let mut files = BTreeMap::new();
+    for name in BACKUP_FILES {
+        let p = cfg_dir.join(name);
+        if p.is_file() {
+            if let Ok(content) = std::fs::read_to_string(&p) {
+                files.insert((*name).to_string(), content);
+            }
+        }
+    }
+    let plain_json = serde_json::to_vec(&json!({
+        "version": 1,
+        "exported_at": chrono::Utc::now().to_rfc3339(),
+        "files": files,
+    }))
+    .map_err(|e| e.to_string())?;
+
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&plain_json).map_err(|e| e.to_string())?;
+    let gz = enc.finish().map_err(|e| e.to_string())?;
+
+    let uuid1 = gw_runtime::extra_providers::uuid_v4_hyphenated().replace('-', "");
+    let uuid2 = gw_runtime::extra_providers::uuid_v4_hyphenated().replace('-', "");
+    let mut salt = [0u8; 16];
+    let mut nonce_bytes = [0u8; 12];
+    salt.copy_from_slice(&uuid1.as_bytes()[..16]);
+    nonce_bytes.copy_from_slice(&uuid2.as_bytes()[..12]);
+
+    let key = derive_key32(passphrase, &salt);
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
+    let ciphertext = cipher
+        .encrypt(Nonce::from_slice(&nonce_bytes), gz.as_slice())
+        .map_err(|e| format!("AES-GCM 加密失败: {e}"))?;
+
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let env = EncryptedEnvelope {
+        magic: BACKUP_MAGIC.into(),
+        salt_b64: b64(&salt),
+        nonce_b64: b64(&nonce_bytes),
+        ciphertext_b64: b64(&ciphertext),
+    };
+    serde_json::to_string_pretty(&env).map_err(|e| e.to_string())
+}
+
+pub fn import_encrypted_bundle(
+    cfg_dir: &Path,
+    bundle_json: &str,
+    passphrase: &str,
+) -> Result<Vec<String>, String> {
+    let env: EncryptedEnvelope =
+        serde_json::from_str(bundle_json).map_err(|e| format!("备份格式解析失败: {e}"))?;
+    if env.magic != BACKUP_MAGIC {
+        return Err("无效的 RelayGateway 加密备份头".into());
+    }
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let salt_vec = b64.decode(&env.salt_b64).map_err(|e| e.to_string())?;
+    let nonce_vec = b64.decode(&env.nonce_b64).map_err(|e| e.to_string())?;
+    let ct = b64.decode(&env.ciphertext_b64).map_err(|e| e.to_string())?;
+    if salt_vec.len() != 16 || nonce_vec.len() != 12 {
+        return Err("盐值或随机数长度异常".into());
+    }
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&salt_vec);
+    let key = derive_key32(passphrase, &salt);
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
+    let gz = cipher
+        .decrypt(Nonce::from_slice(&nonce_vec), ct.as_slice())
+        .map_err(|_| "备份口令错误或数据已损坏".to_string())?;
+
+    let mut dec = GzDecoder::new(gz.as_slice());
+    let mut plain = String::new();
+    dec.read_to_string(&mut plain)
+        .map_err(|e| format!("解压备份内容失败: {e}"))?;
+    let doc: Value = serde_json::from_str(&plain).map_err(|e| e.to_string())?;
+    let files = doc
+        .get("files")
+        .and_then(Value::as_object)
+        .ok_or("备份缺少 files 字段")?;
+
+    std::fs::create_dir_all(cfg_dir).map_err(|e| e.to_string())?;
+    let mut restored = Vec::new();
+    for (name, val) in files {
+        if !BACKUP_FILES.contains(&name.as_str()) {
+            continue;
+        }
+        if let Some(txt) = val.as_str() {
+            std::fs::write(cfg_dir.join(name), txt).map_err(|e| e.to_string())?;
+            restored.push(name.clone());
+        }
+    }
+    Ok(restored)
+}
+
+#[derive(Deserialize)]
+pub struct CloudSyncTarget {
+    pub kind: String, // "webdav" | "s3" | "github_gist"
+    pub direction: String, // "push" | "pull"
+    pub url: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password_or_token: String,
+    #[serde(default)]
+    pub s3_region: String,
+    #[serde(default)]
+    pub s3_secret_key: String,
+    pub passphrase: String,
+}
+
+pub async fn sync_cloud(cfg_dir: &Path, client: &Client, req: &CloudSyncTarget) -> Result<Value, String> {
+    match (req.kind.as_str(), req.direction.as_str()) {
+        ("webdav", "push") => {
+            let bundle = export_encrypted_bundle(cfg_dir, &req.passphrase)?;
+            let mut r = client.put(&req.url).body(bundle);
+            if !req.username.is_empty() || !req.password_or_token.is_empty() {
+                r = r.basic_auth(&req.username, Some(&req.password_or_token));
+            }
+            let resp = r.send().await.map_err(|e| format!("WebDAV 上传失败: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("WebDAV 返回 {}", resp.status()));
+            }
+            Ok(json!({"ok": true, "target": "webdav", "direction": "push"}))
+        }
+        ("webdav", "pull") => {
+            let mut r = client.get(&req.url);
+            if !req.username.is_empty() || !req.password_or_token.is_empty() {
+                r = r.basic_auth(&req.username, Some(&req.password_or_token));
+            }
+            let resp = r.send().await.map_err(|e| format!("WebDAV 下载失败: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("WebDAV 返回 {}", resp.status()));
+            }
+            let txt = resp.text().await.map_err(|e| e.to_string())?;
+            let restored = import_encrypted_bundle(cfg_dir, &txt, &req.passphrase)?;
+            Ok(json!({"ok": true, "target": "webdav", "restored": restored}))
+        }
+        ("s3", dir @ ("push" | "pull")) => {
+            let parsed = url::Url::parse(&req.url).map_err(|e| e.to_string())?;
+            let host = parsed.host_str().ok_or("S3 URL 缺少 host")?;
+            let region = if req.s3_region.is_empty() { "us-east-1" } else { &req.s3_region };
+            let amz_date = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+            let method = if dir == "push" { "PUT" } else { "GET" };
+            let body_bytes = if dir == "push" {
+                export_encrypted_bundle(cfg_dir, &req.passphrase)?.into_bytes()
+            } else {
+                Vec::new()
+            };
+            let sig_hdrs = sign_aws_sigv4(
+                &req.username,
+                &req.s3_secret_key,
+                region,
+                "s3",
+                method,
+                host,
+                parsed.path(),
+                &body_bytes,
+                &amz_date,
+            );
+            let mut builder = if dir == "push" {
+                client.put(&req.url).body(body_bytes)
+            } else {
+                client.get(&req.url)
+            };
+            for (k, v) in sig_hdrs {
+                builder = builder.header(&k, v);
+            }
+            let resp = builder.send().await.map_err(|e| format!("S3 同步失败: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("S3 返回 {}", resp.status()));
+            }
+            if dir == "pull" {
+                let txt = resp.text().await.map_err(|e| e.to_string())?;
+                let restored = import_encrypted_bundle(cfg_dir, &txt, &req.passphrase)?;
+                return Ok(json!({"ok": true, "target": "s3", "restored": restored}));
+            }
+            Ok(json!({"ok": true, "target": "s3", "direction": "push"}))
+        }
+        ("github_gist", "push") => {
+            let bundle = export_encrypted_bundle(cfg_dir, &req.passphrase)?;
+            let api_url = if req.url.contains("api.github.com/gists") {
+                req.url.clone()
+            } else {
+                "https://api.github.com/gists".into()
+            };
+            let payload = json!({
+                "description": "RelayGateway Encrypted Backup",
+                "public": false,
+                "files": { "relay-gateway-backup.json": { "content": bundle } }
+            });
+            let builder = if api_url.ends_with("/gists") {
+                client.post(&api_url)
+            } else {
+                client.patch(&api_url)
+            };
+            let resp = builder
+                .header("authorization", format!("Bearer {}", req.password_or_token))
+                .header("user-agent", "RelayGateway/1.0")
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| format!("Gist 上传失败: {e}"))?;
+            let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+            Ok(json!({"ok": true, "target": "github_gist", "gist_url": v.get("html_url"), "id": v.get("id")}))
+        }
+        ("github_gist", "pull") => {
+            let resp = client
+                .get(&req.url)
+                .header("authorization", format!("Bearer {}", req.password_or_token))
+                .header("user-agent", "RelayGateway/1.0")
+                .send()
+                .await
+                .map_err(|e| format!("Gist 拉取失败: {e}"))?;
+            let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+            let content = v
+                .pointer("/files/relay-gateway-backup.json/content")
+                .and_then(Value::as_str)
+                .ok_or("Gist 中未找到 relay-gateway-backup.json")?;
+            let restored = import_encrypted_bundle(cfg_dir, content, &req.passphrase)?;
+            Ok(json!({"ok": true, "target": "github_gist", "restored": restored}))
+        }
+        _ => Err("不支持的云同步方式".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aes_gcm_backup_roundtrip_and_wrong_passphrase_rejected() {
+        let dir = std::env::temp_dir().join("gw_bak_test");
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("routing_policy.json"), "{\"strategy\":\"smart\"}").unwrap();
+        let bundle = export_encrypted_bundle(&dir, "secret-1234").unwrap();
+        assert!(import_encrypted_bundle(&dir, &bundle, "wrong-pass").is_err());
+
+        let out_dir = std::env::temp_dir().join("gw_bak_test_out");
+        let restored = import_encrypted_bundle(&out_dir, &bundle, "secret-1234").unwrap();
+        assert!(restored.contains(&"routing_policy.json".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+}
