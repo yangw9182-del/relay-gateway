@@ -3121,6 +3121,309 @@ pub async fn proxy_test(
     .into_response()
 }
 
+// ---------------- 订阅账号反代（WorkBuddy / Trae / Codex / Copilot / Gemini / Claude） ----------------
+
+pub async fn subs_list(State(ctx): State<Ctx>) -> Response {
+    let providers = ctx.subs.list_views();
+    let active_pools = providers.iter().filter(|p| p.enabled && p.active_count > 0).count();
+    let total_accounts: usize = providers.iter().map(|p| p.account_count).sum();
+    Json(json!({
+        "any_enabled": ctx.subs.any_enabled(),
+        "active_pools": active_pools,
+        "total_accounts": total_accounts,
+        "providers": providers,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct ToggleBody {
+    pub enabled: bool,
+}
+
+pub async fn subs_toggle(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Path(provider): Path<String>,
+    Json(body): Json<ToggleBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match ctx.subs.toggle_provider(&provider, body.enabled) {
+        Ok(()) => {
+            crate::app::trim_working_set();
+            Json(json!({"ok": true, "provider": provider, "enabled": body.enabled, "any_enabled": ctx.subs.any_enabled()}))
+                .into_response()
+        }
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "subs", e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct BaseUrlBody {
+    #[serde(default)]
+    pub base_url: String,
+}
+
+pub async fn subs_set_base(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Path(provider): Path<String>,
+    Json(body): Json<BaseUrlBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let url = (!body.base_url.trim().is_empty()).then_some(body.base_url);
+    match ctx.subs.set_base_url_override(&provider, url) {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "subs", e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct StartLoginBody {
+    #[serde(default)]
+    pub mode: String,
+}
+
+pub async fn subs_start_login(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Path(provider): Path<String>,
+    body: Option<Json<StartLoginBody>>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let mode = body.map(|b| b.0.mode).unwrap_or_default();
+    match ctx.subs.start_login_flow(&ctx.http, &provider, &mode).await {
+        Ok(flow) => Json(json!({"ok": true, "flow": flow})).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "subs_login", e),
+    }
+}
+
+pub async fn subs_flow_status(
+    State(ctx): State<Ctx>,
+    Path(flow_id): Path<String>,
+) -> Response {
+    match ctx.subs.flow_status(&flow_id) {
+        Some(flow) => Json(json!({"ok": true, "flow": flow})).into_response(),
+        None => api_error(StatusCode::NOT_FOUND, "subs_login", "登录会话不存在或已过期"),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct CallbackBody {
+    pub callback_url: String,
+}
+
+pub async fn subs_submit_callback(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Path(flow_id): Path<String>,
+    Json(body): Json<CallbackBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match ctx
+        .subs
+        .submit_callback_url(&ctx.http, &flow_id, &body.callback_url)
+        .await
+    {
+        Ok(flow) => Json(json!({"ok": true, "flow": flow})).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "subs_login", e),
+    }
+}
+
+pub async fn subs_import_local(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Path(provider): Path<String>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match ctx.subs.import_local(&provider) {
+        Ok(list) => Json(json!({
+            "ok": true,
+            "imported": list.len(),
+            "accounts": list.iter().map(|a| a.label.clone()).collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "subs_import", e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ImportTokenBody {
+    pub access_token: String,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub user_id: Option<String>,
+    #[serde(default)]
+    pub enterprise_id: Option<String>,
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub base_url_override: Option<String>,
+}
+
+pub async fn subs_import_token(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Path(provider): Path<String>,
+    Json(body): Json<ImportTokenBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let tok = body.access_token.trim().to_string();
+    if tok.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "subs_import", "access_token 不能为空");
+    }
+    let acct = gw_runtime::subscriptions::SubAccount {
+        id: String::new(),
+        label: body
+            .label
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("{provider} manual")),
+        enabled: true,
+        access_token: tok,
+        refresh_token: body.refresh_token.filter(|s| !s.trim().is_empty()),
+        expires_at: None,
+        user_id: body.user_id.filter(|s| !s.trim().is_empty()),
+        account_id: None,
+        enterprise_id: body.enterprise_id.filter(|s| !s.trim().is_empty()),
+        domain: body.domain.filter(|s| !s.trim().is_empty()),
+        project_id: body.project_id.filter(|s| !s.trim().is_empty()),
+        device: None,
+        proxy: None,
+        base_url_override: body.base_url_override.filter(|s| !s.trim().is_empty()),
+        ok_count: 0,
+        fail_count: 0,
+        cooldown_until: 0,
+        last_error: None,
+    };
+    match ctx.subs.upsert_account(&provider, acct, true) {
+        Ok(saved) => Json(json!({"ok": true, "id": saved.id, "label": saved.label})).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "subs_import", e),
+    }
+}
+
+pub async fn subs_delete_account(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Path((provider, id)): Path<(String, String)>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match ctx.subs.delete_account(&provider, &id) {
+        Ok(true) => {
+            crate::app::trim_working_set();
+            Json(json!({"ok": true})).into_response()
+        }
+        Ok(false) => api_error(StatusCode::NOT_FOUND, "subs", "未找到该账号"),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "subs", e),
+    }
+}
+
+pub async fn subs_toggle_account(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Path((provider, id)): Path<(String, String)>,
+    Json(body): Json<ToggleBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match ctx.subs.toggle_account(&provider, &id, body.enabled) {
+        Ok(true) => Json(json!({"ok": true})).into_response(),
+        Ok(false) => api_error(StatusCode::NOT_FOUND, "subs", "未找到该账号"),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "subs", e),
+    }
+}
+
+pub async fn subs_refresh_account(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Path((provider, id)): Path<(String, String)>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let views = ctx.subs.list_views();
+    let exists = views
+        .iter()
+        .find(|p| p.id == provider)
+        .and_then(|p| p.accounts.iter().find(|a| a.id == id))
+        .is_some();
+    if !exists {
+        return api_error(StatusCode::NOT_FOUND, "subs", "未找到该账号");
+    }
+    // 从 pick/存储取出完整记录执行一次强刷
+    let data_views = ctx.subs.pick_account(&provider);
+    if let Some((mut acct, _)) = data_views {
+        if acct.id == id {
+            if let Err(e) = ctx.subs.ensure_valid_token(&ctx.http, &provider, &mut acct, true).await {
+                return api_error(StatusCode::BAD_REQUEST, "subs_refresh", e);
+            }
+            return Json(json!({"ok": true, "expires_at": acct.expires_at})).into_response();
+        }
+    }
+    ctx.subs.refresh_due_accounts(&ctx.http).await;
+    Json(json!({"ok": true})).into_response()
+}
+
+// ---------------- 接入客户端（Client Wiring） ----------------
+
+pub async fn clients_list(State(ctx): State<Ctx>) -> Response {
+    let clients = crate::wiring::scan_clients(&ctx);
+    let connected = clients.iter().filter(|c| c.status == "connected").count();
+    Json(json!({
+        "gateway_base": crate::wiring::gateway_http_base(&ctx.listen),
+        "connected": connected,
+        "clients": clients,
+    }))
+    .into_response()
+}
+
+pub async fn client_connect(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match crate::wiring::connect_client(&ctx, &id) {
+        Ok(client) => Json(json!({"ok": true, "client": client})).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "client_wiring", e),
+    }
+}
+
+pub async fn client_disconnect(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match crate::wiring::disconnect_client(&ctx, &id) {
+        Ok(client) => Json(json!({"ok": true, "client": client})).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "client_wiring", e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{contains_ascii_ci, parse_local_secs};

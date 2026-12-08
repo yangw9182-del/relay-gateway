@@ -1,0 +1,2065 @@
+//! 订阅账号池与 OAuth 反代统一存储（纯 Rust，开启功能才占内存，关闭时零开销）。
+//!
+//! 覆盖 7 个订阅反代池：
+//! - `workbuddy` / `workbuddy_intl`（腾讯 WorkBuddy CN / 海外版）
+//! - `trae`（字节 Trae CN / SOLO `llm_utils_chat`）
+//! - `codex`（OpenAI ChatGPT / Codex OAuth + Device Code）
+//! - `copilot`（GitHub Copilot Device Code / `~/.config/github-copilot/`）
+//! - `gemini`（Google Gemini CLI / Antigravity `cloudcode-pa`）
+//! - `claude`（Claude Code `~/.claude/.credentials.json` / OAuth Setup Token）
+//!
+//! ## 内存占用控制
+//! - 关闭状态下，`SubStore::state` 保持 `None`，`any_enabled` 为 `false`。
+//! - 所有热路径（`relay.rs` 模型分发、`/v1/models` 汇总、后台刷新轮询）先读一次
+//!   `AtomicBool::load(Relaxed)`：全关闭时零锁、零文件读取、零堆分配、零后台网络请求。
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::trae_auth::{
+    self, build_pkce_challenge, parse_query_params, random_hex, url_encode, DeviceCredential,
+    TRAE_IDE_VERSION,
+};
+use crate::upstream::HttpPool;
+use crate::workbuddy::{self, WorkBuddyRegion};
+
+pub const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+pub const CODEX_AUTHORIZE_URL: &str = "https://auth.openai.com/oauth/authorize";
+pub const CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
+pub const CODEX_DEVICE_USERCODE_URL: &str = "https://auth.openai.com/api/accounts/deviceauth/usercode";
+pub const CODEX_DEVICE_TOKEN_URL: &str = "https://auth.openai.com/api/accounts/deviceauth/token";
+pub const CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
+pub const CODEX_SCOPES: &str = "openid profile email offline_access api.connectors.read api.connectors.invoke";
+
+pub const COPILOT_CLIENT_ID: &str = "Iv1.b507a08c87ecfe98";
+pub const COPILOT_DEVICE_CODE_URL: &str = "https://github.com/login/device/code";
+pub const COPILOT_ACCESS_TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
+pub const COPILOT_SESSION_URL: &str = "https://api.github.com/copilot_internal/v2/token";
+pub const COPILOT_BASE_URL: &str = "https://api.githubcopilot.com";
+
+pub const GOOGLE_AUTHORIZE_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+pub const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+pub const GOOGLE_USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo?alt=json";
+pub const CODEASSIST_PROD: &str = "https://cloudcode-pa.googleapis.com";
+pub const GEMINI_CLIENT_ID: &str = "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com";
+pub const GEMINI_CLIENT_SECRET: &str = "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";
+
+pub const CLAUDE_BASE_URL: &str = "https://api.anthropic.com";
+
+pub const ALL_PROVIDERS: [&str; 7] = [
+    "workbuddy",
+    "workbuddy_intl",
+    "trae",
+    "codex",
+    "copilot",
+    "gemini",
+    "claude",
+];
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ProviderMeta {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub prefix: &'static str,
+    pub description: &'static str,
+    pub supports_browser_oauth: bool,
+    pub supports_device_code: bool,
+    pub supports_local_import: bool,
+    pub models: &'static [&'static str],
+}
+
+pub fn provider_meta(id: &str) -> Option<ProviderMeta> {
+    Some(match id {
+        "workbuddy" => ProviderMeta {
+            id: "workbuddy",
+            name: "WorkBuddy CN（腾讯 CodeBuddy）",
+            prefix: "wb/",
+            description: "支持桌面凭证导入、浏览器扫码登录、3 铁律请求头及强 SSE 聚合",
+            supports_browser_oauth: true,
+            supports_device_code: false,
+            supports_local_import: true,
+            models: workbuddy::workbuddy_builtin_models(),
+        },
+        "workbuddy_intl" => ProviderMeta {
+            id: "workbuddy_intl",
+            name: "WorkBuddy Intl（海外版）",
+            prefix: "wb-intl/",
+            description: "WorkBuddy 海外节点反代（workbuddy.ai），支持 OAuth 登录与本地导入",
+            supports_browser_oauth: true,
+            supports_device_code: false,
+            supports_local_import: true,
+            models: workbuddy::workbuddy_builtin_models(),
+        },
+        "trae" => ProviderMeta {
+            id: "trae",
+            name: "Trae CN / SOLO",
+            prefix: "trae/",
+            description: "支持本地 storage.json tc 信封解密、P-256 DeviceProof 续期、OAuth 登录与 SOLO 对话",
+            supports_browser_oauth: true,
+            supports_device_code: false,
+            supports_local_import: true,
+            models: trae_auth::trae_builtin_models(),
+        },
+        "codex" => ProviderMeta {
+            id: "codex",
+            name: "ChatGPT / Codex OAuth",
+            prefix: "codex/",
+            description: "支持 PKCE 浏览器登录、Device Code 设备码与 ~/.codex/auth.json 导入",
+            supports_browser_oauth: true,
+            supports_device_code: true,
+            supports_local_import: true,
+            models: &["gpt-5.4", "gpt-5.3-codex", "gpt-5.2-codex", "gpt-5.1-codex-mini", "gpt-5"],
+        },
+        "copilot" => ProviderMeta {
+            id: "copilot",
+            name: "GitHub Copilot",
+            prefix: "copilot/",
+            description: "支持 GitHub Device Code 授权与本地 VS Code / Copilot CLI 凭证导入",
+            supports_browser_oauth: false,
+            supports_device_code: true,
+            supports_local_import: true,
+            models: &["claude-sonnet-4", "gpt-4.1", "gpt-5", "gemini-2.5-pro", "o4-mini"],
+        },
+        "gemini" => ProviderMeta {
+            id: "gemini",
+            name: "Google Gemini CLI / Antigravity",
+            prefix: "gemini/",
+            description: "支持 Google OAuth / ~/.gemini/oauth_creds.json 导入与 Code Assist envelope 转发",
+            supports_browser_oauth: true,
+            supports_device_code: false,
+            supports_local_import: true,
+            models: &["gemini-2.5-pro", "gemini-2.5-flash", "gemini-3-flash", "claude-sonnet-4-6"],
+        },
+        "claude" => ProviderMeta {
+            id: "claude",
+            name: "Claude Code Subscription",
+            prefix: "claude/",
+            description: "支持导入 ~/.claude/.credentials.json 或 Setup/OAuth Token（sk-ant-oat*）",
+            supports_browser_oauth: false,
+            supports_device_code: false,
+            supports_local_import: true,
+            models: &[
+                "claude-sonnet-4-6",
+                "claude-opus-4-6",
+                "claude-haiku-4-5-20251001",
+                "claude-sonnet-4-20250514",
+            ],
+        },
+        _ => return None,
+    })
+}
+
+fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubAccount {
+    pub id: String,
+    pub label: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub access_token: String,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<u64>,
+    #[serde(default)]
+    pub user_id: Option<String>,
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub enterprise_id: Option<String>,
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub device: Option<DeviceCredential>,
+    #[serde(default)]
+    pub proxy: Option<String>,
+    #[serde(default)]
+    pub base_url_override: Option<String>,
+    #[serde(default)]
+    pub ok_count: u64,
+    #[serde(default)]
+    pub fail_count: u64,
+    #[serde(default)]
+    pub cooldown_until: u64,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SubProviderConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub base_url_override: Option<String>,
+    #[serde(default)]
+    pub accounts: Vec<SubAccount>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SubStoreFile {
+    #[serde(default)]
+    pub providers: HashMap<String, SubProviderConfig>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SubAccountView {
+    pub id: String,
+    pub label: String,
+    pub enabled: bool,
+    pub user_id: Option<String>,
+    pub project_id: Option<String>,
+    pub has_refresh: bool,
+    pub expires_at: Option<u64>,
+    pub ok_count: u64,
+    pub fail_count: u64,
+    pub cooldown_until: u64,
+    pub last_error: Option<String>,
+    pub token_tail: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SubProviderView {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub prefix: &'static str,
+    pub description: &'static str,
+    pub enabled: bool,
+    pub account_count: usize,
+    pub active_count: usize,
+    pub base_url_override: Option<String>,
+    pub supports_browser_oauth: bool,
+    pub supports_device_code: bool,
+    pub supports_local_import: bool,
+    pub models: Vec<String>,
+    pub accounts: Vec<SubAccountView>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct LoginFlowStatus {
+    pub flow_id: String,
+    pub provider: String,
+    pub mode: String,
+    pub status: String, // "pending" | "done" | "error"
+    pub auth_url: Option<String>,
+    pub user_code: Option<String>,
+    pub verification_uri: Option<String>,
+    pub error: Option<String>,
+    pub account_label: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+enum PendingFlowKind {
+    WorkBuddy {
+        region: WorkBuddyRegion,
+        wb_state: String,
+    },
+    TraeOAuth {
+        verifier: String,
+        device: DeviceCredential,
+    },
+    CodexPkce {
+        verifier: String,
+        redirect_uri: String,
+        oauth_state: String,
+    },
+    CodexDevice {
+        device_auth_id: String,
+        user_code: String,
+    },
+    CopilotDevice {
+        device_code: String,
+        host: String,
+    },
+    GooglePkce {
+        verifier: String,
+        redirect_uri: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct PendingFlow {
+    status: LoginFlowStatus,
+    kind: PendingFlowKind,
+}
+
+pub struct SubStore {
+    path: PathBuf,
+    any_enabled: AtomicBool,
+    state: RwLock<Option<SubStoreFile>>,
+    rr: Mutex<HashMap<String, usize>>,
+    flows: Mutex<HashMap<String, PendingFlow>>,
+    copilot_sessions: Mutex<HashMap<String, (String, u64, String)>>, // gh_token -> (session_tok, exp, api_base)
+}
+
+fn token_tail(tok: &str) -> String {
+    let chars: Vec<char> = tok.chars().collect();
+    if chars.len() <= 6 {
+        return "***".into();
+    }
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("...{tail}")
+}
+
+fn compute_any_enabled(file: &SubStoreFile) -> bool {
+    file.providers
+        .values()
+        .any(|p| p.enabled && p.accounts.iter().any(|a| a.enabled && !a.access_token.is_empty()))
+}
+
+impl SubStore {
+    /// 懒打开：若 `subscriptions.json` 不存在或全部池均未启用，**不保留任何反代状态在内存中**。
+    pub fn open_lazy(cfg_dir: &Path) -> Self {
+        let path = cfg_dir.join("subscriptions.json");
+        let mut initial_state = None;
+        let mut any = false;
+        if path.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(parsed) = serde_json::from_str::<SubStoreFile>(&raw) {
+                    any = compute_any_enabled(&parsed);
+                    if any {
+                        initial_state = Some(parsed);
+                    }
+                }
+            }
+        }
+        Self {
+            path,
+            any_enabled: AtomicBool::new(any),
+            state: RwLock::new(initial_state),
+            rr: Mutex::new(HashMap::new()),
+            flows: Mutex::new(HashMap::new()),
+            copilot_sessions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// 热路径零锁判断：有任何已启用且含有效账号的订阅池吗？
+    #[inline]
+    pub fn any_enabled(&self) -> bool {
+        self.any_enabled.load(Ordering::Relaxed)
+    }
+
+    fn load_or_read(&self) -> SubStoreFile {
+        if let Some(s) = self.state.read().as_ref() {
+            return s.clone();
+        }
+        if self.path.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&self.path) {
+                if let Ok(parsed) = serde_json::from_str::<SubStoreFile>(&raw) {
+                    return parsed;
+                }
+            }
+        }
+        SubStoreFile::default()
+    }
+
+    fn save_and_sync(&self, data: SubStoreFile) -> Result<(), String> {
+        let any = compute_any_enabled(&data);
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
+        }
+        let has_anything = data
+            .providers
+            .values()
+            .any(|p| p.enabled || !p.accounts.is_empty() || p.base_url_override.is_some());
+        if has_anything {
+            let text = serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?;
+            let tmp = self.path.with_extension("json.tmp");
+            std::fs::write(&tmp, text).map_err(|e| format!("写入 subscriptions.json.tmp 失败: {e}"))?;
+            std::fs::rename(&tmp, &self.path).map_err(|e| format!("提交 subscriptions.json 失败: {e}"))?;
+        } else if self.path.exists() {
+            let _ = std::fs::remove_file(&self.path);
+        }
+        self.any_enabled.store(any, Ordering::Release);
+        let mut guard = self.state.write();
+        // 关闭时主动释放内存状态（"开启功能才占内存，不开不占"）
+        *guard = if any { Some(data) } else { None };
+        Ok(())
+    }
+
+    pub fn list_views(&self) -> Vec<SubProviderView> {
+        let data = self.load_or_read();
+        let now = now_epoch_secs();
+        ALL_PROVIDERS
+            .iter()
+            .filter_map(|&id| provider_meta(id))
+            .map(|meta| {
+                let pcfg = data.providers.get(meta.id);
+                let enabled = pcfg.map(|p| p.enabled).unwrap_or(false);
+                let base_url_override = pcfg.and_then(|p| p.base_url_override.clone());
+                let accs = pcfg.map(|p| p.accounts.as_slice()).unwrap_or(&[]);
+                let active_count = accs
+                    .iter()
+                    .filter(|a| a.enabled && a.cooldown_until <= now && !a.access_token.is_empty())
+                    .count();
+                let accounts = accs
+                    .iter()
+                    .map(|a| SubAccountView {
+                        id: a.id.clone(),
+                        label: a.label.clone(),
+                        enabled: a.enabled,
+                        user_id: a.user_id.clone(),
+                        project_id: a.project_id.clone(),
+                        has_refresh: a.refresh_token.as_ref().is_some_and(|s| !s.is_empty()),
+                        expires_at: a.expires_at,
+                        ok_count: a.ok_count,
+                        fail_count: a.fail_count,
+                        cooldown_until: a.cooldown_until,
+                        last_error: a.last_error.clone(),
+                        token_tail: token_tail(&a.access_token),
+                    })
+                    .collect();
+                SubProviderView {
+                    id: meta.id,
+                    name: meta.name,
+                    prefix: meta.prefix,
+                    description: meta.description,
+                    enabled,
+                    account_count: accs.len(),
+                    active_count,
+                    base_url_override,
+                    supports_browser_oauth: meta.supports_browser_oauth,
+                    supports_device_code: meta.supports_device_code,
+                    supports_local_import: meta.supports_local_import,
+                    models: meta.models.iter().map(|s| format!("{}{s}", meta.prefix)).collect(),
+                    accounts,
+                }
+            })
+            .collect()
+    }
+
+    pub fn toggle_provider(&self, provider: &str, enabled: bool) -> Result<(), String> {
+        if provider_meta(provider).is_none() {
+            return Err(format!("未知订阅反代池: {provider}"));
+        }
+        let mut data = self.load_or_read();
+        data.providers.entry(provider.to_string()).or_default().enabled = enabled;
+        self.save_and_sync(data)
+    }
+
+    pub fn set_base_url_override(&self, provider: &str, url: Option<String>) -> Result<(), String> {
+        if provider_meta(provider).is_none() {
+            return Err(format!("未知订阅反代池: {provider}"));
+        }
+        let mut data = self.load_or_read();
+        data.providers
+            .entry(provider.to_string())
+            .or_default()
+            .base_url_override = url.map(|s| s.trim().trim_end_matches('/').to_string()).filter(|s| !s.is_empty());
+        self.save_and_sync(data)
+    }
+
+    pub fn upsert_account(&self, provider: &str, mut acct: SubAccount, auto_enable: bool) -> Result<SubAccount, String> {
+        if provider_meta(provider).is_none() {
+            return Err(format!("未知订阅反代池: {provider}"));
+        }
+        if acct.id.trim().is_empty() {
+            acct.id = format!("{provider}_{}", &random_hex(10));
+        }
+        let mut data = self.load_or_read();
+        let entry = data.providers.entry(provider.to_string()).or_default();
+        if auto_enable {
+            entry.enabled = true;
+        }
+        if let Some(existing) = entry
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == acct.id || (!acct.user_id.is_none() && a.user_id == acct.user_id) || a.label == acct.label)
+        {
+            acct.id = existing.id.clone();
+            acct.ok_count = existing.ok_count;
+            acct.fail_count = existing.fail_count;
+            *existing = acct.clone();
+        } else {
+            entry.accounts.push(acct.clone());
+        }
+        self.save_and_sync(data)?;
+        Ok(acct)
+    }
+
+    pub fn delete_account(&self, provider: &str, id: &str) -> Result<bool, String> {
+        let mut data = self.load_or_read();
+        let Some(entry) = data.providers.get_mut(provider) else {
+            return Ok(false);
+        };
+        let before = entry.accounts.len();
+        entry.accounts.retain(|a| a.id != id);
+        let removed = entry.accounts.len() != before;
+        if removed {
+            self.save_and_sync(data)?;
+        }
+        Ok(removed)
+    }
+
+    pub fn toggle_account(&self, provider: &str, id: &str, enabled: bool) -> Result<bool, String> {
+        let mut data = self.load_or_read();
+        let Some(entry) = data.providers.get_mut(provider) else {
+            return Ok(false);
+        };
+        let Some(acc) = entry.accounts.iter_mut().find(|a| a.id == id) else {
+            return Ok(false);
+        };
+        acc.enabled = enabled;
+        self.save_and_sync(data)?;
+        Ok(true)
+    }
+
+    pub fn record_outcome(&self, provider: &str, id: &str, ok: bool, err: Option<String>) {
+        if !self.any_enabled() {
+            return;
+        }
+        let mut guard = self.state.write();
+        let Some(data) = guard.as_mut() else {
+            return;
+        };
+        let Some(entry) = data.providers.get_mut(provider) else {
+            return;
+        };
+        let Some(acc) = entry.accounts.iter_mut().find(|a| a.id == id) else {
+            return;
+        };
+        if ok {
+            acc.ok_count = acc.ok_count.saturating_add(1);
+            acc.cooldown_until = 0;
+            acc.last_error = None;
+        } else {
+            acc.fail_count = acc.fail_count.saturating_add(1);
+            acc.cooldown_until = now_epoch_secs().saturating_add(45);
+            acc.last_error = err;
+        }
+        if let Ok(text) = serde_json::to_string_pretty(data) {
+            let _ = std::fs::write(&self.path, text);
+        }
+    }
+
+    /// 如果 `any_enabled() == true`，列出所有已启用池的模型 ID（供 `/v1/models` 合并暴露）。
+    pub fn exposed_models(&self) -> Vec<(String, &'static str)> {
+        if !self.any_enabled() {
+            return Vec::new();
+        }
+        let guard = self.state.read();
+        let Some(data) = guard.as_ref() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for &pid in &ALL_PROVIDERS {
+            let Some(p) = data.providers.get(pid) else {
+                continue;
+            };
+            if !p.enabled || !p.accounts.iter().any(|a| a.enabled && !a.access_token.is_empty()) {
+                continue;
+            }
+            let Some(meta) = provider_meta(pid) else {
+                continue;
+            };
+            for &m in meta.models {
+                out.push((format!("{}{m}", meta.prefix), meta.id));
+                out.push((m.to_string(), meta.id));
+            }
+        }
+        out
+    }
+
+    /// 匹配请求模型是否命中某个已启用且有可用账号的订阅反代池。
+    pub fn resolve_provider_for_model(&self, model: &str) -> Option<(&'static str, String)> {
+        if !self.any_enabled() {
+            return None;
+        }
+        let guard = self.state.read();
+        let data = guard.as_ref()?;
+        let trimmed = model.trim();
+        let lower = trimmed.to_ascii_lowercase();
+
+        // 1. 显式前缀优先（wb/, wb-intl/, trae/, codex/, copilot/, gemini/, antigravity/, claude/）
+        for (pfx, pid) in [
+            ("wb-intl/", "workbuddy_intl"),
+            ("wb/", "workbuddy"),
+            ("trae/", "trae"),
+            ("codex/", "codex"),
+            ("copilot/", "copilot"),
+            ("antigravity/", "gemini"),
+            ("gemini/", "gemini"),
+            ("claude/", "claude"),
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(pfx).or_else(|| {
+                if lower.starts_with(pfx) {
+                    Some(&trimmed[pfx.len()..])
+                } else {
+                    None
+                }
+            }) {
+                let p = data.providers.get(pid)?;
+                if p.enabled && p.accounts.iter().any(|a| a.enabled && !a.access_token.is_empty()) {
+                    return Some((pid, rest.to_string()));
+                }
+                return None;
+            }
+        }
+
+        // 2. 仅在对应订阅池已启用且有活跃账号时匹配无前缀模型名
+        for &pid in &ALL_PROVIDERS {
+            let Some(p) = data.providers.get(pid) else {
+                continue;
+            };
+            if !p.enabled || !p.accounts.iter().any(|a| a.enabled && !a.access_token.is_empty()) {
+                continue;
+            }
+            let Some(meta) = provider_meta(pid) else {
+                continue;
+            };
+            if meta.models.iter().any(|m| m.eq_ignore_ascii_case(trimmed)) {
+                return Some((meta.id, trimmed.to_string()));
+            }
+        }
+        None
+    }
+
+    pub fn pick_account(&self, provider: &str) -> Option<(SubAccount, Option<String>)> {
+        if !self.any_enabled() {
+            return None;
+        }
+        let guard = self.state.read();
+        let data = guard.as_ref()?;
+        let p = data.providers.get(provider)?;
+        if !p.enabled {
+            return None;
+        }
+        let now = now_epoch_secs();
+        let eligible: Vec<&SubAccount> = p
+            .accounts
+            .iter()
+            .filter(|a| a.enabled && !a.access_token.is_empty() && a.cooldown_until <= now)
+            .collect();
+        let pool = if eligible.is_empty() {
+            p.accounts
+                .iter()
+                .filter(|a| a.enabled && !a.access_token.is_empty())
+                .collect::<Vec<_>>()
+        } else {
+            eligible
+        };
+        if pool.is_empty() {
+            return None;
+        }
+        let mut rr = self.rr.lock();
+        let idx = rr.entry(provider.to_string()).or_insert(0);
+        let picked = pool[*idx % pool.len()].clone();
+        *idx = idx.wrapping_add(1);
+        Some((picked, p.base_url_override.clone()))
+    }
+
+    /// 1 键扫描导入本机已安装的 IDE / CLI 登录凭证。
+    pub fn import_local(&self, provider: &str) -> Result<Vec<SubAccount>, String> {
+        let mut imported = Vec::new();
+        match provider {
+            "workbuddy" | "workbuddy_intl" => {
+                let auth = workbuddy::import_local_workbuddy()?;
+                let acct = self.upsert_account(
+                    provider,
+                    SubAccount {
+                        id: String::new(),
+                        label: auth.label,
+                        enabled: true,
+                        access_token: auth.access_token,
+                        refresh_token: auth.refresh_token,
+                        expires_at: None,
+                        user_id: auth.user_id,
+                        account_id: None,
+                        enterprise_id: auth.enterprise_id,
+                        domain: auth.domain,
+                        project_id: None,
+                        device: None,
+                        proxy: None,
+                        base_url_override: None,
+                        ok_count: 0,
+                        fail_count: 0,
+                        cooldown_until: 0,
+                        last_error: None,
+                    },
+                    true,
+                )?;
+                imported.push(acct);
+            }
+            "trae" => {
+                let sessions = trae_auth::scan_local_trae_sessions()?;
+                for s in sessions {
+                    let acct = self.upsert_account(
+                        "trae",
+                        SubAccount {
+                            id: String::new(),
+                            label: s.label,
+                            enabled: true,
+                            access_token: s.access_token,
+                            refresh_token: s.refresh_token,
+                            expires_at: None,
+                            user_id: s.user_id,
+                            account_id: None,
+                            enterprise_id: None,
+                            domain: None,
+                            project_id: None,
+                            device: Some(s.device),
+                            proxy: None,
+                            base_url_override: None,
+                            ok_count: 0,
+                            fail_count: 0,
+                            cooldown_until: 0,
+                            last_error: None,
+                        },
+                        true,
+                    )?;
+                    imported.push(acct);
+                }
+            }
+            "codex" => {
+                let home = dirs::home_dir().ok_or("无法解析用户主目录")?;
+                let p = std::env::var("CODEX_HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|_| home.join(".codex"))
+                    .join("auth.json");
+                let raw = std::fs::read_to_string(&p)
+                    .map_err(|_| format!("未找到本机 Codex 凭证 ({})", p.display()))?;
+                let v: Value = serde_json::from_str(&raw).map_err(|e| format!("解析 auth.json 失败: {e}"))?;
+                let at = v
+                    .pointer("/tokens/access_token")
+                    .or_else(|| v.get("OPENAI_API_KEY"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("Codex auth.json 中无 access_token")?
+                    .to_string();
+                let rt = v.pointer("/tokens/refresh_token").and_then(Value::as_str).map(str::to_string);
+                let aid = v.pointer("/tokens/account_id").and_then(Value::as_str).map(str::to_string);
+                let label = aid
+                    .clone()
+                    .map(|a| format!("Codex ({a})"))
+                    .unwrap_or_else(|| "Codex Local".into());
+                let acct = self.upsert_account(
+                    "codex",
+                    SubAccount {
+                        id: String::new(),
+                        label,
+                        enabled: true,
+                        access_token: at,
+                        refresh_token: rt,
+                        expires_at: None,
+                        user_id: None,
+                        account_id: aid,
+                        enterprise_id: None,
+                        domain: None,
+                        project_id: None,
+                        device: None,
+                        proxy: None,
+                        base_url_override: None,
+                        ok_count: 0,
+                        fail_count: 0,
+                        cooldown_until: 0,
+                        last_error: None,
+                    },
+                    true,
+                )?;
+                imported.push(acct);
+            }
+            "copilot" => {
+                let mut candidates = Vec::new();
+                if let Some(cfg) = dirs::config_dir() {
+                    candidates.push(cfg.join("github-copilot").join("apps.json"));
+                    candidates.push(cfg.join("github-copilot").join("hosts.json"));
+                }
+                if let Some(home) = dirs::home_dir() {
+                    candidates.push(home.join(".config").join("github-copilot").join("apps.json"));
+                    candidates.push(home.join(".config").join("github-copilot").join("hosts.json"));
+                }
+                for p in candidates {
+                    if !p.is_file() {
+                        continue;
+                    }
+                    let Ok(raw) = std::fs::read_to_string(&p) else {
+                        continue;
+                    };
+                    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else {
+                        continue;
+                    };
+                    for (host_key, item) in map {
+                        let Some(tok) = item.get("oauth_token").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                            continue;
+                        };
+                        let user = item
+                            .get("user")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Copilot User")
+                            .to_string();
+                        let host = host_key.split(':').next().unwrap_or("github.com").to_string();
+                        let acct = self.upsert_account(
+                            "copilot",
+                            SubAccount {
+                                id: String::new(),
+                                label: user.clone(),
+                                enabled: true,
+                                access_token: tok.to_string(),
+                                refresh_token: None,
+                                expires_at: None,
+                                user_id: Some(user),
+                                account_id: None,
+                                enterprise_id: None,
+                                domain: (host != "github.com").then_some(host),
+                                project_id: None,
+                                device: None,
+                                proxy: None,
+                                base_url_override: None,
+                                ok_count: 0,
+                                fail_count: 0,
+                                cooldown_until: 0,
+                                last_error: None,
+                            },
+                            true,
+                        )?;
+                        imported.push(acct);
+                    }
+                }
+                if imported.is_empty() {
+                    return Err("本机未找到 ~/.config/github-copilot/{apps,hosts}.json 凭证".into());
+                }
+            }
+            "gemini" => {
+                let home = dirs::home_dir().ok_or("无法解析用户主目录")?;
+                let p = home.join(".gemini").join("oauth_creds.json");
+                let raw = std::fs::read_to_string(&p)
+                    .map_err(|_| format!("未找到本机 Gemini CLI 凭证 ({})", p.display()))?;
+                let v: Value = serde_json::from_str(&raw).map_err(|e| format!("解析 oauth_creds.json 失败: {e}"))?;
+                let at = v
+                    .get("access_token")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("oauth_creds.json 中无 access_token")?
+                    .to_string();
+                let rt = v.get("refresh_token").and_then(Value::as_str).map(str::to_string);
+                let acct = self.upsert_account(
+                    "gemini",
+                    SubAccount {
+                        id: String::new(),
+                        label: "Gemini CLI Local".into(),
+                        enabled: true,
+                        access_token: at,
+                        refresh_token: rt,
+                        expires_at: v.get("expiry_date").and_then(Value::as_u64).map(|ms| ms / 1000),
+                        user_id: None,
+                        account_id: None,
+                        enterprise_id: None,
+                        domain: None,
+                        project_id: v.get("project_id").and_then(Value::as_str).map(str::to_string),
+                        device: None,
+                        proxy: None,
+                        base_url_override: None,
+                        ok_count: 0,
+                        fail_count: 0,
+                        cooldown_until: 0,
+                        last_error: None,
+                    },
+                    true,
+                )?;
+                imported.push(acct);
+            }
+            "claude" => {
+                let home = dirs::home_dir().ok_or("无法解析用户主目录")?;
+                let p = home.join(".claude").join(".credentials.json");
+                let raw = std::fs::read_to_string(&p)
+                    .map_err(|_| format!("未找到本机 Claude Code 凭证 ({})", p.display()))?;
+                let v: Value = serde_json::from_str(&raw).map_err(|e| format!("解析 .credentials.json 失败: {e}"))?;
+                let oauth = v.get("claudeAiOauth").unwrap_or(&v);
+                let at = oauth
+                    .get("accessToken")
+                    .or_else(|| oauth.get("access_token"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("Claude .credentials.json 中无 accessToken")?
+                    .to_string();
+                let rt = oauth
+                    .get("refreshToken")
+                    .or_else(|| oauth.get("refresh_token"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let exp = oauth.get("expiresAt").and_then(Value::as_u64).map(|ms| ms / 1000);
+                let acct = self.upsert_account(
+                    "claude",
+                    SubAccount {
+                        id: String::new(),
+                        label: "Claude Code Local".into(),
+                        enabled: true,
+                        access_token: at,
+                        refresh_token: rt,
+                        expires_at: exp,
+                        user_id: None,
+                        account_id: None,
+                        enterprise_id: None,
+                        domain: None,
+                        project_id: None,
+                        device: None,
+                        proxy: None,
+                        base_url_override: None,
+                        ok_count: 0,
+                        fail_count: 0,
+                        cooldown_until: 0,
+                        last_error: None,
+                    },
+                    true,
+                )?;
+                imported.push(acct);
+            }
+            _ => return Err(format!("不支持从本机导入的提供商: {provider}")),
+        }
+        Ok(imported)
+    }
+
+    /// 发起浏览器 OAuth / Device Code 登录流，并立即返回给前端展示（URL / 验证码）。
+    pub async fn start_login_flow(
+        self: &Arc<Self>,
+        http: &Arc<HttpPool>,
+        provider: &str,
+        mode: &str,
+    ) -> Result<LoginFlowStatus, String> {
+        let client = http.client(None);
+        let flow_id = format!("flow_{}", &random_hex(12));
+        match (provider, mode) {
+            ("workbuddy", _) | ("workbuddy_intl", _) => {
+                let region = if provider == "workbuddy_intl" {
+                    WorkBuddyRegion::Intl
+                } else {
+                    WorkBuddyRegion::Cn
+                };
+                let (wb_state, auth_url) = workbuddy::start_workbuddy_oauth(&client, region).await?;
+                let status = LoginFlowStatus {
+                    flow_id: flow_id.clone(),
+                    provider: provider.to_string(),
+                    mode: "browser".into(),
+                    status: "pending".into(),
+                    auth_url: Some(auth_url),
+                    user_code: None,
+                    verification_uri: None,
+                    error: None,
+                    account_label: None,
+                };
+                self.flows.lock().insert(
+                    flow_id.clone(),
+                    PendingFlow {
+                        status: status.clone(),
+                        kind: PendingFlowKind::WorkBuddy { region, wb_state },
+                    },
+                );
+                self.spawn_wb_poller(http.clone(), flow_id);
+                Ok(status)
+            }
+            ("trae", _) => {
+                let dev = trae_auth::generate_synthetic_device_credential(TRAE_IDE_VERSION)?;
+                let (listener, port) = bind_loopback_with_preferred(trae_auth::TRAE_OAUTH_LOOPBACK_PORT).await?;
+                let (url, _state, verifier, _) = trae_auth::build_trae_oauth_url(&dev, port);
+                let status = LoginFlowStatus {
+                    flow_id: flow_id.clone(),
+                    provider: "trae".into(),
+                    mode: "browser".into(),
+                    status: "pending".into(),
+                    auth_url: Some(url),
+                    user_code: None,
+                    verification_uri: None,
+                    error: None,
+                    account_label: None,
+                };
+                self.flows.lock().insert(
+                    flow_id.clone(),
+                    PendingFlow {
+                        status: status.clone(),
+                        kind: PendingFlowKind::TraeOAuth {
+                            verifier: verifier.clone(),
+                            device: dev.clone(),
+                        },
+                    },
+                );
+                self.spawn_loopback_waiter(http.clone(), flow_id, listener);
+                Ok(status)
+            }
+            ("codex", "device") => {
+                let resp = client
+                    .post(CODEX_DEVICE_USERCODE_URL)
+                    .header("originator", "codex_cli_rs")
+                    .json(&json!({ "client_id": CODEX_CLIENT_ID }))
+                    .send()
+                    .await
+                    .map_err(|e| format!("Codex Device Code 请求失败: {e}"))?;
+                let v: Value = resp.json().await.map_err(|e| format!("解析 Codex Device 响应失败: {e}"))?;
+                let user_code = v
+                    .get("user_code")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("缺少 user_code: {v}"))?
+                    .to_string();
+                let device_auth_id = v
+                    .get("device_auth_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("缺少 device_auth_id: {v}"))?
+                    .to_string();
+                let ver_uri = "https://auth.openai.com/codex/device".to_string();
+                let status = LoginFlowStatus {
+                    flow_id: flow_id.clone(),
+                    provider: "codex".into(),
+                    mode: "device".into(),
+                    status: "pending".into(),
+                    auth_url: Some(ver_uri.clone()),
+                    user_code: Some(user_code.clone()),
+                    verification_uri: Some(ver_uri),
+                    error: None,
+                    account_label: None,
+                };
+                self.flows.lock().insert(
+                    flow_id.clone(),
+                    PendingFlow {
+                        status: status.clone(),
+                        kind: PendingFlowKind::CodexDevice {
+                            device_auth_id,
+                            user_code,
+                        },
+                    },
+                );
+                self.spawn_codex_device_poller(http.clone(), flow_id);
+                Ok(status)
+            }
+            ("codex", _) => {
+                let (listener, port) = bind_loopback_with_preferred(1455).await?;
+                let redirect_uri = format!("http://localhost:{port}/auth/callback");
+                let verifier = random_hex(64);
+                let challenge = build_pkce_challenge(&verifier);
+                let state = random_hex(32);
+                let url = format!(
+                    "{CODEX_AUTHORIZE_URL}?response_type=code&client_id={CODEX_CLIENT_ID}&redirect_uri={redir}\
+                    &scope={scope}&code_challenge={challenge}&code_challenge_method=S256\
+                    &id_token_add_organizations=true&codex_cli_simplified_flow=true&state={state}&originator=codex_cli_rs",
+                    redir = url_encode(&redirect_uri),
+                    scope = url_encode(CODEX_SCOPES),
+                );
+                let status = LoginFlowStatus {
+                    flow_id: flow_id.clone(),
+                    provider: "codex".into(),
+                    mode: "browser".into(),
+                    status: "pending".into(),
+                    auth_url: Some(url),
+                    user_code: None,
+                    verification_uri: None,
+                    error: None,
+                    account_label: None,
+                };
+                self.flows.lock().insert(
+                    flow_id.clone(),
+                    PendingFlow {
+                        status: status.clone(),
+                        kind: PendingFlowKind::CodexPkce {
+                            verifier,
+                            redirect_uri,
+                            oauth_state: state,
+                        },
+                    },
+                );
+                self.spawn_loopback_waiter(http.clone(), flow_id, listener);
+                Ok(status)
+            }
+            ("copilot", _) => {
+                let resp = client
+                    .post(COPILOT_DEVICE_CODE_URL)
+                    .header("accept", "application/json")
+                    .form(&[("client_id", COPILOT_CLIENT_ID), ("scope", "read:user")])
+                    .send()
+                    .await
+                    .map_err(|e| format!("GitHub Device Code 请求失败: {e}"))?;
+                let v: Value = resp.json().await.map_err(|e| format!("解析 GitHub 响应失败: {e}"))?;
+                let device_code = v
+                    .get("device_code")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("缺少 device_code: {v}"))?
+                    .to_string();
+                let user_code = v
+                    .get("user_code")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("缺少 user_code: {v}"))?
+                    .to_string();
+                let ver_uri = v
+                    .get("verification_uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("https://github.com/login/device")
+                    .to_string();
+                let status = LoginFlowStatus {
+                    flow_id: flow_id.clone(),
+                    provider: "copilot".into(),
+                    mode: "device".into(),
+                    status: "pending".into(),
+                    auth_url: Some(ver_uri.clone()),
+                    user_code: Some(user_code),
+                    verification_uri: Some(ver_uri),
+                    error: None,
+                    account_label: None,
+                };
+                self.flows.lock().insert(
+                    flow_id.clone(),
+                    PendingFlow {
+                        status: status.clone(),
+                        kind: PendingFlowKind::CopilotDevice {
+                            device_code,
+                            host: "github.com".into(),
+                        },
+                    },
+                );
+                self.spawn_copilot_poller(http.clone(), flow_id);
+                Ok(status)
+            }
+            ("gemini", _) => {
+                let (listener, port) = bind_loopback_with_preferred(0).await?;
+                let redirect_uri = format!("http://127.0.0.1:{port}/oauth2callback");
+                let verifier = random_hex(64);
+                let challenge = build_pkce_challenge(&verifier);
+                let state = random_hex(24);
+                let scopes = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile";
+                let url = format!(
+                    "{GOOGLE_AUTHORIZE_URL}?response_type=code&client_id={GEMINI_CLIENT_ID}&redirect_uri={redir}\
+                    &scope={scopes}&code_challenge={challenge}&code_challenge_method=S256&access_type=offline&prompt=consent&state={state}",
+                    redir = url_encode(&redirect_uri),
+                    scopes = url_encode(scopes),
+                );
+                let status = LoginFlowStatus {
+                    flow_id: flow_id.clone(),
+                    provider: "gemini".into(),
+                    mode: "browser".into(),
+                    status: "pending".into(),
+                    auth_url: Some(url),
+                    user_code: None,
+                    verification_uri: None,
+                    error: None,
+                    account_label: None,
+                };
+                self.flows.lock().insert(
+                    flow_id.clone(),
+                    PendingFlow {
+                        status: status.clone(),
+                        kind: PendingFlowKind::GooglePkce {
+                            verifier,
+                            redirect_uri,
+                        },
+                    },
+                );
+                self.spawn_loopback_waiter(http.clone(), flow_id, listener);
+                Ok(status)
+            }
+            _ => Err(format!("提供商 {provider} 请使用「本机一键导入」或「粘贴 Token 导入」")),
+        }
+    }
+
+    pub fn flow_status(&self, flow_id: &str) -> Option<LoginFlowStatus> {
+        self.flows.lock().get(flow_id).map(|f| f.status.clone())
+    }
+
+    /// 供前端粘贴回调 URL（`http://localhost:.../callback?code=...`）手动完成 PKCE 登录。
+    pub async fn submit_callback_url(
+        &self,
+        http: &Arc<HttpPool>,
+        flow_id: &str,
+        callback_url: &str,
+    ) -> Result<LoginFlowStatus, String> {
+        let kind = {
+            let guard = self.flows.lock();
+            guard
+                .get(flow_id)
+                .map(|f| f.kind.clone())
+                .ok_or_else(|| "登录会话不存在或已过期".to_string())?
+        };
+        let client = http.client(None);
+        let acct = match kind {
+            PendingFlowKind::TraeOAuth { verifier, device } => {
+                let (tok, rt, uid, label) =
+                    trae_auth::complete_trae_oauth_callback(&client, callback_url, &verifier, &device).await?;
+                self.upsert_account(
+                    "trae",
+                    SubAccount {
+                        id: String::new(),
+                        label,
+                        enabled: true,
+                        access_token: tok,
+                        refresh_token: rt,
+                        expires_at: None,
+                        user_id: uid,
+                        account_id: None,
+                        enterprise_id: None,
+                        domain: None,
+                        project_id: None,
+                        device: Some(device),
+                        proxy: None,
+                        base_url_override: None,
+                        ok_count: 0,
+                        fail_count: 0,
+                        cooldown_until: 0,
+                        last_error: None,
+                    },
+                    true,
+                )?
+            }
+            PendingFlowKind::CodexPkce {
+                verifier,
+                redirect_uri,
+                oauth_state,
+            } => {
+                let params = parse_query_params(callback_url);
+                if let Some(st) = params.get("state").filter(|s| !s.is_empty()) {
+                    if st != &oauth_state {
+                        return Err("Codex OAuth state 不匹配，已拒绝回调".into());
+                    }
+                }
+                let code = params
+                    .get("code")
+                    .filter(|s| !s.is_empty())
+                    .ok_or("回调 URL 中缺少 code 参数")?;
+                let resp = client
+                    .post(CODEX_TOKEN_URL)
+                    .header("originator", "codex_cli_rs")
+                    .form(&[
+                        ("grant_type", "authorization_code"),
+                        ("code", code.as_str()),
+                        ("redirect_uri", redirect_uri.as_str()),
+                        ("client_id", CODEX_CLIENT_ID),
+                        ("code_verifier", verifier.as_str()),
+                    ])
+                    .send()
+                    .await
+                    .map_err(|e| format!("Codex OAuth 交换失败: {e}"))?;
+                let v: Value = resp.json().await.map_err(|e| format!("解析 Codex token 失败: {e}"))?;
+                let at = v
+                    .get("access_token")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("Codex 未返回 access_token: {v}"))?
+                    .to_string();
+                let rt = v.get("refresh_token").and_then(Value::as_str).map(str::to_string);
+                let aid = v
+                    .get("id_token")
+                    .and_then(Value::as_str)
+                    .and_then(extract_chatgpt_account_id_from_jwt);
+                let email = v
+                    .get("id_token")
+                    .and_then(Value::as_str)
+                    .and_then(extract_email_from_jwt)
+                    .unwrap_or_else(|| "ChatGPT OAuth".into());
+                self.upsert_account(
+                    "codex",
+                    SubAccount {
+                        id: String::new(),
+                        label: email,
+                        enabled: true,
+                        access_token: at,
+                        refresh_token: rt,
+                        expires_at: v.get("expires_in").and_then(Value::as_u64).map(|s| now_epoch_secs() + s),
+                        user_id: None,
+                        account_id: aid,
+                        enterprise_id: None,
+                        domain: None,
+                        project_id: None,
+                        device: None,
+                        proxy: None,
+                        base_url_override: None,
+                        ok_count: 0,
+                        fail_count: 0,
+                        cooldown_until: 0,
+                        last_error: None,
+                    },
+                    true,
+                )?
+            }
+            PendingFlowKind::GooglePkce { verifier, redirect_uri } => {
+                let params = parse_query_params(callback_url);
+                let code = params
+                    .get("code")
+                    .filter(|s| !s.is_empty())
+                    .ok_or("回调 URL 中缺少 code 参数")?;
+                let resp = client
+                    .post(GOOGLE_TOKEN_URL)
+                    .form(&[
+                        ("grant_type", "authorization_code"),
+                        ("code", code.as_str()),
+                        ("redirect_uri", redirect_uri.as_str()),
+                        ("client_id", GEMINI_CLIENT_ID),
+                        ("client_secret", GEMINI_CLIENT_SECRET),
+                        ("code_verifier", verifier.as_str()),
+                    ])
+                    .send()
+                    .await
+                    .map_err(|e| format!("Google OAuth 交换失败: {e}"))?;
+                let v: Value = resp.json().await.map_err(|e| format!("解析 Google token 失败: {e}"))?;
+                let at = v
+                    .get("access_token")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("Google 未返回 access_token: {v}"))?
+                    .to_string();
+                let rt = v.get("refresh_token").and_then(Value::as_str).map(str::to_string);
+                let exp = v.get("expires_in").and_then(Value::as_u64).map(|s| now_epoch_secs() + s);
+                let email = fetch_google_email(&client, &at).await.unwrap_or_else(|| "Google OAuth".into());
+                let project = fetch_codeassist_project(&client, &at).await;
+                self.upsert_account(
+                    "gemini",
+                    SubAccount {
+                        id: String::new(),
+                        label: email,
+                        enabled: true,
+                        access_token: at,
+                        refresh_token: rt,
+                        expires_at: exp,
+                        user_id: None,
+                        account_id: None,
+                        enterprise_id: None,
+                        domain: None,
+                        project_id: project,
+                        device: None,
+                        proxy: None,
+                        base_url_override: None,
+                        ok_count: 0,
+                        fail_count: 0,
+                        cooldown_until: 0,
+                        last_error: None,
+                    },
+                    true,
+                )?
+            }
+            _ => return Err("当前登录模式为后台自动轮询，无需粘贴回调 URL".into()),
+        };
+
+        let mut guard = self.flows.lock();
+        if let Some(f) = guard.get_mut(flow_id) {
+            f.status.status = "done".into();
+            f.status.account_label = Some(acct.label.clone());
+            return Ok(f.status.clone());
+        }
+        Err("登录会话已清理".into())
+    }
+
+    fn mark_flow_done(&self, flow_id: &str, label: String) {
+        let mut guard = self.flows.lock();
+        if let Some(f) = guard.get_mut(flow_id) {
+            f.status.status = "done".into();
+            f.status.account_label = Some(label);
+        }
+    }
+
+    fn mark_flow_err(&self, flow_id: &str, err: String) {
+        let mut guard = self.flows.lock();
+        if let Some(f) = guard.get_mut(flow_id) {
+            f.status.status = "error".into();
+            f.status.error = Some(err);
+        }
+    }
+
+    fn spawn_wb_poller(self: &Arc<Self>, http: Arc<HttpPool>, flow_id: String) {
+        let store = self.clone();
+        tokio::spawn(async move {
+            let Some((region, wb_state)) = ({
+                let g = store.flows.lock();
+                g.get(&flow_id).and_then(|f| match &f.kind {
+                    PendingFlowKind::WorkBuddy { region, wb_state } => Some((*region, wb_state.clone())),
+                    _ => None,
+                })
+            }) else {
+                return;
+            };
+            let client = http.client(None);
+            let provider = if region == WorkBuddyRegion::Intl {
+                "workbuddy_intl"
+            } else {
+                "workbuddy"
+            };
+            for _ in 0..90 {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                if store.flow_status(&flow_id).is_some_and(|s| s.status != "pending") {
+                    return;
+                }
+                match workbuddy::poll_workbuddy_oauth_once(&client, region, &wb_state).await {
+                    Ok(Some(auth)) => {
+                        match store.upsert_account(
+                            provider,
+                            SubAccount {
+                                id: String::new(),
+                                label: auth.label.clone(),
+                                enabled: true,
+                                access_token: auth.access_token,
+                                refresh_token: auth.refresh_token,
+                                expires_at: None,
+                                user_id: auth.user_id,
+                                account_id: None,
+                                enterprise_id: auth.enterprise_id,
+                                domain: auth.domain,
+                                project_id: None,
+                                device: None,
+                                proxy: None,
+                                base_url_override: None,
+                                ok_count: 0,
+                                fail_count: 0,
+                                cooldown_until: 0,
+                                last_error: None,
+                            },
+                            true,
+                        ) {
+                            Ok(a) => store.mark_flow_done(&flow_id, a.label),
+                            Err(e) => store.mark_flow_err(&flow_id, e),
+                        }
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(_) => {}
+                }
+            }
+            store.mark_flow_err(&flow_id, "WorkBuddy 登录超时（3 分钟内未完成扫码授权）".into());
+        });
+    }
+
+    fn spawn_copilot_poller(self: &Arc<Self>, http: Arc<HttpPool>, flow_id: String) {
+        let store = self.clone();
+        tokio::spawn(async move {
+            let Some((device_code, _host)) = ({
+                let g = store.flows.lock();
+                g.get(&flow_id).and_then(|f| match &f.kind {
+                    PendingFlowKind::CopilotDevice { device_code, host } => {
+                        Some((device_code.clone(), host.clone()))
+                    }
+                    _ => None,
+                })
+            }) else {
+                return;
+            };
+            let client = http.client(None);
+            for _ in 0..60 {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let Ok(resp) = client
+                    .post(COPILOT_ACCESS_TOKEN_URL)
+                    .header("accept", "application/json")
+                    .form(&[
+                        ("client_id", COPILOT_CLIENT_ID),
+                        ("device_code", device_code.as_str()),
+                        ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                    ])
+                    .send()
+                    .await
+                else {
+                    continue;
+                };
+                let Ok(v) = resp.json::<Value>().await else {
+                    continue;
+                };
+                if let Some(tok) = v.get("access_token").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    let login = fetch_github_login(&client, tok).await.unwrap_or_else(|| "GitHub Copilot".into());
+                    match store.upsert_account(
+                        "copilot",
+                        SubAccount {
+                            id: String::new(),
+                            label: login.clone(),
+                            enabled: true,
+                            access_token: tok.to_string(),
+                            refresh_token: None,
+                            expires_at: None,
+                            user_id: Some(login),
+                            account_id: None,
+                            enterprise_id: None,
+                            domain: None,
+                            project_id: None,
+                            device: None,
+                            proxy: None,
+                            base_url_override: None,
+                            ok_count: 0,
+                            fail_count: 0,
+                            cooldown_until: 0,
+                            last_error: None,
+                        },
+                        true,
+                    ) {
+                        Ok(a) => store.mark_flow_done(&flow_id, a.label),
+                        Err(e) => store.mark_flow_err(&flow_id, e),
+                    }
+                    return;
+                }
+                let err = v.get("error").and_then(Value::as_str).unwrap_or("");
+                if err == "access_denied" || err == "expired_token" {
+                    store.mark_flow_err(&flow_id, format!("GitHub Device 授权结束: {err}"));
+                    return;
+                }
+            }
+            store.mark_flow_err(&flow_id, "GitHub Copilot 授权超时".into());
+        });
+    }
+
+    fn spawn_codex_device_poller(self: &Arc<Self>, http: Arc<HttpPool>, flow_id: String) {
+        let store = self.clone();
+        tokio::spawn(async move {
+            let Some((device_auth_id, user_code)) = ({
+                let g = store.flows.lock();
+                g.get(&flow_id).and_then(|f| match &f.kind {
+                    PendingFlowKind::CodexDevice {
+                        device_auth_id,
+                        user_code,
+                    } => Some((device_auth_id.clone(), user_code.clone())),
+                    _ => None,
+                })
+            }) else {
+                return;
+            };
+            let client = http.client(None);
+            for _ in 0..60 {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let Ok(resp) = client
+                    .post(CODEX_DEVICE_TOKEN_URL)
+                    .header("originator", "codex_cli_rs")
+                    .json(&json!({
+                        "device_auth_id": device_auth_id,
+                        "user_code": user_code,
+                    }))
+                    .send()
+                    .await
+                else {
+                    continue;
+                };
+                if !resp.status().is_success() {
+                    continue;
+                }
+                let Ok(v) = resp.json::<Value>().await else {
+                    continue;
+                };
+                let Some(auth_code) = v.get("authorization_code").and_then(Value::as_str) else {
+                    continue;
+                };
+                let verifier = v.get("code_verifier").and_then(Value::as_str).unwrap_or("");
+                let resp2 = match client
+                    .post(CODEX_TOKEN_URL)
+                    .header("originator", "codex_cli_rs")
+                    .form(&[
+                        ("grant_type", "authorization_code"),
+                        ("code", auth_code),
+                        ("redirect_uri", "https://auth.openai.com/deviceauth/callback"),
+                        ("client_id", CODEX_CLIENT_ID),
+                        ("code_verifier", verifier),
+                    ])
+                    .send()
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        store.mark_flow_err(&flow_id, format!("Codex Device 交换失败: {e}"));
+                        return;
+                    }
+                };
+                let Ok(tok) = resp2.json::<Value>().await else {
+                    store.mark_flow_err(&flow_id, "Codex Device token 响应非 JSON".into());
+                    return;
+                };
+                let Some(at) = tok.get("access_token").and_then(Value::as_str) else {
+                    store.mark_flow_err(&flow_id, format!("Codex Device 缺少 access_token: {tok}"));
+                    return;
+                };
+                let rt = tok.get("refresh_token").and_then(Value::as_str).map(str::to_string);
+                let aid = tok
+                    .get("id_token")
+                    .and_then(Value::as_str)
+                    .and_then(extract_chatgpt_account_id_from_jwt);
+                let email = tok
+                    .get("id_token")
+                    .and_then(Value::as_str)
+                    .and_then(extract_email_from_jwt)
+                    .unwrap_or_else(|| "ChatGPT Device".into());
+                match store.upsert_account(
+                    "codex",
+                    SubAccount {
+                        id: String::new(),
+                        label: email,
+                        enabled: true,
+                        access_token: at.to_string(),
+                        refresh_token: rt,
+                        expires_at: tok
+                            .get("expires_in")
+                            .and_then(Value::as_u64)
+                            .map(|s| now_epoch_secs() + s),
+                        user_id: None,
+                        account_id: aid,
+                        enterprise_id: None,
+                        domain: None,
+                        project_id: None,
+                        device: None,
+                        proxy: None,
+                        base_url_override: None,
+                        ok_count: 0,
+                        fail_count: 0,
+                        cooldown_until: 0,
+                        last_error: None,
+                    },
+                    true,
+                ) {
+                    Ok(a) => store.mark_flow_done(&flow_id, a.label),
+                    Err(e) => store.mark_flow_err(&flow_id, e),
+                }
+                return;
+            }
+            store.mark_flow_err(&flow_id, "Codex Device 授权超时".into());
+        });
+    }
+
+    fn spawn_loopback_waiter(self: &Arc<Self>, http: Arc<HttpPool>, flow_id: String, listener: tokio::net::TcpListener) {
+        let store = self.clone();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let accept_res = tokio::time::timeout(std::time::Duration::from_secs(180), listener.accept()).await;
+            let Ok(Ok((mut stream, _))) = accept_res else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let req_line = std::str::from_utf8(&buf[..n]).unwrap_or("").lines().next().unwrap_or("");
+            let path_and_query = req_line.split_whitespace().nth(1).unwrap_or("/");
+            let res = store.submit_callback_url(&http, &flow_id, path_and_query).await;
+            let html = match &res {
+                Ok(st) => format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n\
+                    <html><body style='font-family:sans-serif;padding:32px'><h2>登录成功</h2>\
+                    <p>账号 {} 已绑定到网关订阅池，可关闭此标签页返回控制台。</p></body></html>",
+                    st.account_label.as_deref().unwrap_or("OAuth")
+                ),
+                Err(e) => {
+                    store.mark_flow_err(&flow_id, e.clone());
+                    format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n\
+                        <html><body style='font-family:sans-serif;padding:32px'><h2>登录处理失败</h2><p>{e}</p></body></html>"
+                    )
+                }
+            };
+            let _ = stream.write_all(html.as_bytes()).await;
+        });
+    }
+
+    /// 刷新某账号（或兑换 GitHub Copilot Session Token），仅在该池已启用时按需调用。
+    pub async fn ensure_valid_token(
+        &self,
+        http: &HttpPool,
+        provider: &str,
+        acct: &mut SubAccount,
+        force: bool,
+    ) -> Result<(), String> {
+        let client = http.client(acct.proxy.as_deref());
+        let now = now_epoch_secs();
+        let near_exp = acct.expires_at.is_some_and(|exp| exp <= now.saturating_add(120));
+
+        if provider == "copilot" {
+            if let Some((sess_tok, exp, base)) = self.copilot_sessions.lock().get(&acct.access_token).cloned() {
+                if !force && exp > now.saturating_add(60) {
+                    acct.account_id = Some(sess_tok);
+                    if acct.domain.is_none() && !base.is_empty() {
+                        acct.domain = Some(base);
+                    }
+                    return Ok(());
+                }
+            }
+            let session_url = acct
+                .domain
+                .as_deref()
+                .filter(|d| !d.is_empty() && !d.contains("api.githubcopilot.com") && !d.starts_with("http"))
+                .map(|host| format!("https://api.{host}/copilot_internal/v2/token"))
+                .unwrap_or_else(|| COPILOT_SESSION_URL.to_string());
+            let resp = client
+                .get(&session_url)
+                .header("authorization", format!("token {}", acct.access_token))
+                .header("user-agent", "GitHubCopilotChat/0.68.0")
+                .header("accept", "application/json")
+                .send()
+                .await
+                .map_err(|e| format!("兑换 Copilot 会话令牌失败: {e}"))?;
+            let status = resp.status();
+            let v: Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("解析 Copilot 会话响应失败 ({status}): {e}"))?;
+            let tok = v
+                .get("token")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("Copilot 未返回 session token ({status}): {v}"))?
+                .to_string();
+            let exp = v.get("expires_at").and_then(Value::as_u64).unwrap_or(now + 1200);
+            let api_base = v
+                .pointer("/endpoints/api")
+                .and_then(Value::as_str)
+                .unwrap_or(COPILOT_BASE_URL)
+                .to_string();
+            self.copilot_sessions
+                .lock()
+                .insert(acct.access_token.clone(), (tok.clone(), exp, api_base.clone()));
+            acct.account_id = Some(tok);
+            acct.domain = Some(api_base);
+            return Ok(());
+        }
+
+        if !force && !near_exp {
+            if provider == "gemini" && acct.project_id.is_none() {
+                if let Some(proj) = fetch_codeassist_project(&client, &acct.access_token).await {
+                    acct.project_id = Some(proj.clone());
+                    let _ = self.upsert_account(provider, acct.clone(), false);
+                }
+            }
+            return Ok(());
+        }
+
+        let Some(rt) = acct.refresh_token.clone().filter(|s| !s.is_empty()) else {
+            return if force {
+                Err("该账号未携带 refresh_token，请重新登录或导入".into())
+            } else {
+                Ok(())
+            };
+        };
+
+        match provider {
+            "workbuddy" | "workbuddy_intl" => {
+                let region = if provider == "workbuddy_intl" {
+                    WorkBuddyRegion::Intl
+                } else {
+                    WorkBuddyRegion::Cn
+                };
+                let (at, new_rt) = workbuddy::refresh_workbuddy_token(&client, region, &rt).await?;
+                acct.access_token = at;
+                if let Some(r) = new_rt {
+                    acct.refresh_token = Some(r);
+                }
+                acct.expires_at = Some(now + 3600);
+            }
+            "trae" => {
+                let dev = acct
+                    .device
+                    .clone()
+                    .unwrap_or_else(|| trae_auth::generate_synthetic_device_credential(TRAE_IDE_VERSION).expect("dev"));
+                let (at, new_rt, uid) = trae_auth::refresh_trae_token(&client, &rt, &dev).await?;
+                acct.access_token = at;
+                if let Some(r) = new_rt {
+                    acct.refresh_token = Some(r);
+                }
+                if uid.is_some() {
+                    acct.user_id = uid;
+                }
+                acct.device = Some(dev);
+                acct.expires_at = Some(now + 6 * 3600);
+            }
+            "codex" => {
+                let resp = client
+                    .post(CODEX_TOKEN_URL)
+                    .header("originator", "codex_cli_rs")
+                    .json(&json!({
+                        "client_id": CODEX_CLIENT_ID,
+                        "grant_type": "refresh_token",
+                        "refresh_token": rt,
+                        "scope": "openid profile email",
+                    }))
+                    .send()
+                    .await
+                    .map_err(|e| format!("Codex refresh 失败: {e}"))?;
+                let v: Value = resp.json().await.map_err(|e| format!("Codex refresh 非 JSON: {e}"))?;
+                acct.access_token = v
+                    .get("access_token")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("Codex refresh 未返回 access_token: {v}"))?
+                    .to_string();
+                if let Some(nr) = v.get("refresh_token").and_then(Value::as_str) {
+                    acct.refresh_token = Some(nr.to_string());
+                }
+                acct.expires_at = Some(now + v.get("expires_in").and_then(Value::as_u64).unwrap_or(3600));
+            }
+            "gemini" => {
+                let resp = client
+                    .post(GOOGLE_TOKEN_URL)
+                    .form(&[
+                        ("client_id", GEMINI_CLIENT_ID),
+                        ("client_secret", GEMINI_CLIENT_SECRET),
+                        ("grant_type", "refresh_token"),
+                        ("refresh_token", rt.as_str()),
+                    ])
+                    .send()
+                    .await
+                    .map_err(|e| format!("Google refresh 失败: {e}"))?;
+                let v: Value = resp.json().await.map_err(|e| format!("Google refresh 非 JSON: {e}"))?;
+                acct.access_token = v
+                    .get("access_token")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("Google refresh 未返回 access_token: {v}"))?
+                    .to_string();
+                acct.expires_at = Some(now + v.get("expires_in").and_then(Value::as_u64).unwrap_or(3600));
+                if acct.project_id.is_none() {
+                    acct.project_id = fetch_codeassist_project(&client, &acct.access_token).await;
+                }
+            }
+            _ => {}
+        }
+
+        acct.last_error = None;
+        acct.cooldown_until = 0;
+        let _ = self.upsert_account(provider, acct.clone(), false);
+        Ok(())
+    }
+
+    /// 后台维护仅在 `any_enabled() == true` 时刷新临期 token，关闭状态零成本跳过。
+    pub async fn refresh_due_accounts(&self, http: &HttpPool) {
+        if !self.any_enabled() {
+            return;
+        }
+        let targets: Vec<(String, SubAccount)> = {
+            let guard = self.state.read();
+            let Some(data) = guard.as_ref() else {
+                return;
+            };
+            let now = now_epoch_secs();
+            let mut out = Vec::new();
+            for (pid, p) in &data.providers {
+                if !p.enabled {
+                    continue;
+                }
+                for a in &p.accounts {
+                    if a.enabled && a.expires_at.is_some_and(|exp| exp <= now + 300) {
+                        out.push((pid.clone(), a.clone()));
+                    }
+                }
+            }
+            out
+        };
+        for (pid, mut acct) in targets {
+            let _ = self.ensure_valid_token(http, &pid, &mut acct, false).await;
+        }
+    }
+}
+
+async fn bind_loopback_with_preferred(preferred: u16) -> Result<(tokio::net::TcpListener, u16), String> {
+    if preferred != 0 {
+        if let Ok(l) = tokio::net::TcpListener::bind(("127.0.0.1", preferred)).await {
+            if let Ok(addr) = l.local_addr() {
+                return Ok((l, addr.port()));
+            }
+        }
+    }
+    let l = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .map_err(|e| format!("绑定本地回调端口失败: {e}"))?;
+    let port = l.local_addr().map_err(|e| e.to_string())?.port();
+    Ok((l, port))
+}
+
+async fn fetch_github_login(client: &reqwest::Client, tok: &str) -> Option<String> {
+    let resp = client
+        .get("https://api.github.com/user")
+        .header("authorization", format!("token {tok}"))
+        .header("user-agent", "RelayGateway/1.0")
+        .send()
+        .await
+        .ok()?;
+    let v: Value = resp.json().await.ok()?;
+    v.get("login").and_then(Value::as_str).map(str::to_string)
+}
+
+async fn fetch_google_email(client: &reqwest::Client, tok: &str) -> Option<String> {
+    let resp = client
+        .get(GOOGLE_USERINFO_URL)
+        .header("authorization", format!("Bearer {tok}"))
+        .send()
+        .await
+        .ok()?;
+    let v: Value = resp.json().await.ok()?;
+    v.get("email").and_then(Value::as_str).map(str::to_string)
+}
+
+pub async fn fetch_codeassist_project(client: &reqwest::Client, tok: &str) -> Option<String> {
+    let resp = client
+        .post(format!("{CODEASSIST_PROD}/v1internal:loadCodeAssist"))
+        .header("authorization", format!("Bearer {tok}"))
+        .header("user-agent", "GeminiCLI/0.19.0 google-api-nodejs-client/10.3.0")
+        .json(&json!({
+            "metadata": {
+                "ideType": "IDE_UNSPECIFIED",
+                "platform": "PLATFORM_UNSPECIFIED",
+                "pluginType": "GEMINI"
+            }
+        }))
+        .send()
+        .await
+        .ok()?;
+    let v: Value = resp.json().await.ok()?;
+    v.get("cloudaicompanionProject")
+        .and_then(Value::as_str)
+        .or_else(|| v.pointer("/cloudaicompanionProject/id").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn decode_jwt_claims(jwt: &str) -> Option<Value> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+    let seg = jwt.split('.').nth(1)?;
+    let bytes = URL_SAFE_NO_PAD
+        .decode(seg)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(seg))
+        .ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn extract_chatgpt_account_id_from_jwt(jwt: &str) -> Option<String> {
+    let c = decode_jwt_claims(jwt)?;
+    c.pointer("/https:~1~1api.openai.com~1auth/chatgpt_account_id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+fn extract_email_from_jwt(jwt: &str) -> Option<String> {
+    let c = decode_jwt_claims(jwt)?;
+    c.get("email")
+        .or_else(|| c.get("name"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+/// 将 Codex ChatGPT `/backend-api/codex/responses` 所需的 Chat -> Responses 请求转换出来。
+pub fn build_codex_responses_body(openai_body: &Value, model: &str) -> Value {
+    let mut input = Vec::new();
+    let mut instructions = String::new();
+    if let Some(Value::Array(msgs)) = openai_body.get("messages") {
+        for m in msgs {
+            let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
+            let text = match m.get("content") {
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|b| b.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                _ => String::new(),
+            };
+            if role == "system" || role == "developer" {
+                if !instructions.is_empty() {
+                    instructions.push('\n');
+                }
+                instructions.push_str(&text);
+            } else {
+                input.push(json!({
+                    "role": role,
+                    "content": [{ "type": if role == "assistant" { "output_text" } else { "input_text" }, "text": text }]
+                }));
+            }
+        }
+    }
+    json!({
+        "model": model,
+        "instructions": if instructions.is_empty() { "You are a helpful coding assistant.".to_string() } else { instructions },
+        "input": input,
+        "stream": true,
+        "store": false,
+    })
+}
+
+/// 将 Gemini / Code Assist request 打包为 `{model, project, request}` 信封。
+pub fn build_codeassist_envelope(openai_body: &Value, model: &str, project_id: &str) -> Value {
+    let mut system_parts = Vec::new();
+    let mut contents = Vec::new();
+    if let Some(Value::Array(msgs)) = openai_body.get("messages") {
+        for m in msgs {
+            let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
+            let text = match m.get("content") {
+                Some(Value::String(s)) => workbuddy::sanitize_harness_text(s),
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|b| b.get("text").and_then(Value::as_str))
+                    .map(workbuddy::sanitize_harness_text)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                _ => String::new(),
+            };
+            if role == "system" || role == "developer" {
+                system_parts.push(json!({ "text": text }));
+            } else {
+                let g_role = if role == "assistant" { "model" } else { "user" };
+                contents.push(json!({
+                    "role": g_role,
+                    "parts": [{ "text": text }]
+                }));
+            }
+        }
+    }
+    let mut req = json!({ "contents": contents });
+    if !system_parts.is_empty() {
+        req["systemInstruction"] = json!({ "role": "user", "parts": system_parts });
+    }
+    if let Some(max_tok) = openai_body.get("max_tokens").and_then(Value::as_u64) {
+        req["generationConfig"] = json!({ "maxOutputTokens": max_tok });
+    }
+    json!({
+        "model": model,
+        "project": project_id,
+        "request": req,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lazy_store_zero_memory_when_disabled() {
+        let dir = std::env::temp_dir().join(format!("gw_sub_test_{}", random_hex(8)));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = SubStore::open_lazy(&dir);
+        assert!(!store.any_enabled());
+        assert!(store.state.read().is_none());
+        assert!(store.exposed_models().is_empty());
+        assert!(store.resolve_provider_for_model("wb/glm-4.7").is_none());
+
+        store
+            .upsert_account(
+                "workbuddy",
+                SubAccount {
+                    id: String::new(),
+                    label: "wb_test".into(),
+                    enabled: true,
+                    access_token: "tok_1234567890".into(),
+                    refresh_token: None,
+                    expires_at: None,
+                    user_id: None,
+                    account_id: None,
+                    enterprise_id: None,
+                    domain: None,
+                    project_id: None,
+                    device: None,
+                    proxy: None,
+                    base_url_override: None,
+                    ok_count: 0,
+                    fail_count: 0,
+                    cooldown_until: 0,
+                    last_error: None,
+                },
+                true,
+            )
+            .unwrap();
+        assert!(store.any_enabled());
+        assert!(store.state.read().is_some());
+        assert_eq!(
+            store.resolve_provider_for_model("wb/glm-4.7"),
+            Some(("workbuddy", "glm-4.7".into()))
+        );
+
+        // 关掉后内存立即释放回 None
+        store.toggle_provider("workbuddy", false).unwrap();
+        assert!(!store.any_enabled());
+        assert!(store.state.read().is_none());
+        assert!(store.resolve_provider_for_model("wb/glm-4.7").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

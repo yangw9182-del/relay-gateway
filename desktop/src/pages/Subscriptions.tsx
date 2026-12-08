@@ -1,0 +1,528 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  CheckCircle2,
+  Copy,
+  ExternalLink,
+  FolderInput,
+  KeyRound,
+  LogIn,
+  RefreshCw,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { api, del, openExternalUrl, post } from '../lib/api';
+import { AppleSwitch, Pill } from '../components/Controls';
+import type { LoginFlowStatus, SubProviderView, SubsListResponse } from '../types';
+
+export function SubscriptionsPage({
+  onToast,
+  onAskKey,
+}: {
+  onToast: (msg: string, kind?: 'ok' | 'warn' | 'bad') => void;
+  onAskKey: () => void;
+}) {
+  const [data, setData] = useState<SubsListResponse | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  const [loginFlow, setLoginFlow] = useState<LoginFlowStatus | null>(null);
+  const [callbackInput, setCallbackInput] = useState('');
+
+  const [tokenModal, setTokenModal] = useState<{
+    provider: SubProviderView;
+    access_token: string;
+    refresh_token: string;
+    label: string;
+    user_id: string;
+    enterprise_id: string;
+    domain: string;
+    project_id: string;
+  } | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      const r = await api<SubsListResponse>('/api/subs');
+      setData(r);
+    } catch (e: any) {
+      onToast(e?.message || '加载订阅池失败', 'bad');
+    }
+  }, [onToast]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  // 自动轮询进行中的浏览器 OAuth / Device Code 会话
+  useEffect(() => {
+    if (!loginFlow || loginFlow.status !== 'pending') return;
+    const timer = setInterval(async () => {
+      try {
+        const r = await api<{ ok: boolean; flow: LoginFlowStatus }>(
+          `/api/subs/login/${encodeURIComponent(loginFlow.flow_id)}`
+        );
+        setLoginFlow(r.flow);
+        if (r.flow.status === 'done') {
+          onToast(`已登录并启用：${r.flow.account_label || r.flow.provider}`);
+          void load();
+        } else if (r.flow.status === 'error') {
+          onToast(r.flow.error || '登录失败', 'bad');
+        }
+      } catch {
+        /* 忽略短暂轮询抖动 */
+      }
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [loginFlow, load, onToast]);
+
+  const handleToggleProvider = async (p: SubProviderView, next: boolean) => {
+    setBusyId(p.id);
+    try {
+      await post(`/api/subs/${p.id}/toggle`, { enabled: next });
+      onToast(`${p.name} 已${next ? '开启（按需加载）' : '关闭（已释放内存）'}`);
+      await load();
+    } catch (e: any) {
+      if (String(e?.message).includes('401') || String(e?.message).includes('invalid')) onAskKey();
+      else onToast(e?.message || '切换失败', 'bad');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleImportLocal = async (p: SubProviderView) => {
+    setBusyId(p.id);
+    try {
+      const r = await post<{ imported: number; accounts: string[] }>(`/api/subs/${p.id}/import-local`, {});
+      onToast(`从本机导入 ${r.imported} 个 ${p.id} 账号并自动启用`);
+      await load();
+    } catch (e: any) {
+      onToast(e?.message || '本机未检测到可用凭证', 'warn');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleStartLogin = async (p: SubProviderView, mode = '') => {
+    setBusyId(p.id);
+    try {
+      const r = await post<{ ok: boolean; flow: LoginFlowStatus }>(`/api/subs/${p.id}/login`, { mode });
+      setLoginFlow(r.flow);
+      setCallbackInput('');
+      if (r.flow.auth_url) {
+        void openExternalUrl(r.flow.auth_url);
+      }
+    } catch (e: any) {
+      onToast(e?.message || '发起登录失败', 'bad');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleSubmitCallback = async () => {
+    if (!loginFlow || !callbackInput.trim()) return;
+    try {
+      const r = await post<{ ok: boolean; flow: LoginFlowStatus }>(
+        `/api/subs/login/${encodeURIComponent(loginFlow.flow_id)}`,
+        { callback_url: callbackInput.trim() }
+      );
+      setLoginFlow(r.flow);
+      onToast(`授权完成：${r.flow.account_label || r.flow.provider}`);
+      await load();
+    } catch (e: any) {
+      onToast(e?.message || '回调提交失败', 'bad');
+    }
+  };
+
+  const handleManualSave = async () => {
+    if (!tokenModal || !tokenModal.access_token.trim()) return;
+    setBusyId(tokenModal.provider.id);
+    try {
+      await post(`/api/subs/${tokenModal.provider.id}/import-token`, {
+        access_token: tokenModal.access_token.trim(),
+        refresh_token: tokenModal.refresh_token.trim() || undefined,
+        label: tokenModal.label.trim() || undefined,
+        user_id: tokenModal.user_id.trim() || undefined,
+        enterprise_id: tokenModal.enterprise_id.trim() || undefined,
+        domain: tokenModal.domain.trim() || undefined,
+        project_id: tokenModal.project_id.trim() || undefined,
+      });
+      onToast(`已导入 ${tokenModal.provider.name} 账号`);
+      setTokenModal(null);
+      await load();
+    } catch (e: any) {
+      onToast(e?.message || '导入失败', 'bad');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDeleteAccount = async (providerId: string, acctId: string) => {
+    try {
+      await del(`/api/subs/${providerId}/accounts/${encodeURIComponent(acctId)}`);
+      onToast('已删除账号');
+      await load();
+    } catch (e: any) {
+      onToast(e?.message || '删除失败', 'bad');
+    }
+  };
+
+  const handleToggleAccount = async (providerId: string, acctId: string, next: boolean) => {
+    try {
+      await post(`/api/subs/${providerId}/accounts/${encodeURIComponent(acctId)}`, { enabled: next });
+      await load();
+    } catch (e: any) {
+      onToast(e?.message || '操作失败', 'bad');
+    }
+  };
+
+  const handleRefreshAccount = async (providerId: string, acctId: string) => {
+    try {
+      await post(`/api/subs/${providerId}/accounts/${encodeURIComponent(acctId)}/refresh`, {});
+      onToast('令牌已刷新');
+      await load();
+    } catch (e: any) {
+      onToast(e?.message || '刷新失败', 'warn');
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="glass flex flex-wrap items-center justify-between gap-3 rounded-2xl p-4">
+        <div className="space-y-1">
+          <div className="flex items-center gap-2">
+            <Sparkles className="h-4 w-4 text-sky-500" />
+            <h1 className="text-[15px] font-semibold text-ink">
+              订阅登录反代池（WorkBuddy / Trae SOLO / 鹊 Built-in OAuth）
+            </h1>
+            <Pill tone={data?.any_enabled ? 'ok' : 'neutral'}>
+              {data?.any_enabled ? `已激活 ${data.active_pools} 个反代池` : '全部关闭（零内存占用）'}
+            </Pill>
+          </div>
+          <p className="text-[12px] text-muted">
+            严格按需懒加载：所有池默认关闭，关闭状态下热路径零锁、零后台轮询、零模型注入；开启后可混插 Chat / Messages / Responses / Gemini 五线协议与隐私脱敏。
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => void load()}
+          className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-hairline px-3 text-[12px] font-medium text-ink hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+        >
+          <RefreshCw className="h-3.5 w-3.5" />
+          刷新状态
+        </button>
+      </div>
+
+      <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+        {(data?.providers || []).map((p) => (
+          <section key={p.id} className="glass flex flex-col gap-3 rounded-2xl p-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="text-[14px] font-semibold text-ink">{p.name}</span>
+                  <span className="rounded bg-black/[0.06] px-1.5 py-0.5 font-mono text-[11px] text-muted dark:bg-white/[0.08]">
+                    {p.prefix}*
+                  </span>
+                  <Pill tone={p.enabled && p.active_count > 0 ? 'ok' : p.enabled ? 'warn' : 'neutral'}>
+                    {p.enabled ? `已启用 · ${p.active_count}/${p.account_count} 可用` : '未启用（零开销）'}
+                  </Pill>
+                </div>
+                <p className="mt-1 text-[11.5px] text-muted">{p.description}</p>
+              </div>
+              <AppleSwitch
+                checked={p.enabled}
+                onChange={(v) => {
+                  if (busyId !== p.id) void handleToggleProvider(p, v);
+                }}
+              />
+            </div>
+
+            <div className="flex flex-wrap gap-1">
+              {p.models.slice(0, 6).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  title="点击复制模型名"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(m);
+                    onToast(`已复制模型名 ${m}`);
+                  }}
+                  className="rounded-md border border-hairline/70 px-1.5 py-0.5 font-mono text-[10.5px] text-muted hover:text-ink"
+                >
+                  {m}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 border-t border-hairline/60 pt-2.5">
+              {p.supports_local_import && (
+                <button
+                  type="button"
+                  disabled={busyId === p.id}
+                  onClick={() => void handleImportLocal(p)}
+                  className="inline-flex h-7 items-center gap-1 rounded-lg bg-sky-500/15 px-2.5 text-[11.5px] font-medium text-sky-600 hover:bg-sky-500/25 dark:text-sky-400"
+                >
+                  <FolderInput className="h-3.5 w-3.5" />
+                  一键本机导入
+                </button>
+              )}
+              {p.supports_browser_oauth && (
+                <button
+                  type="button"
+                  disabled={busyId === p.id}
+                  onClick={() => void handleStartLogin(p, 'browser')}
+                  className="inline-flex h-7 items-center gap-1 rounded-lg bg-emerald-500/15 px-2.5 text-[11.5px] font-medium text-emerald-600 hover:bg-emerald-500/25 dark:text-emerald-400"
+                >
+                  <LogIn className="h-3.5 w-3.5" />
+                  浏览器 OAuth 登录
+                </button>
+              )}
+              {p.supports_device_code && (
+                <button
+                  type="button"
+                  disabled={busyId === p.id}
+                  onClick={() => void handleStartLogin(p, 'device')}
+                  className="inline-flex h-7 items-center gap-1 rounded-lg bg-violet-500/15 px-2.5 text-[11.5px] font-medium text-violet-600 hover:bg-violet-500/25 dark:text-violet-400"
+                >
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  Device Code 授权
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() =>
+                  setTokenModal({
+                    provider: p,
+                    access_token: '',
+                    refresh_token: '',
+                    label: '',
+                    user_id: '',
+                    enterprise_id: '',
+                    domain: '',
+                    project_id: '',
+                  })
+                }
+                className="inline-flex h-7 items-center gap-1 rounded-lg border border-hairline px-2.5 text-[11.5px] font-medium text-muted hover:text-ink"
+              >
+                <KeyRound className="h-3.5 w-3.5" />
+                手动导入 Token
+              </button>
+            </div>
+
+            {p.accounts.length > 0 && (
+              <div className="space-y-1.5 rounded-xl bg-black/[0.025] p-2 dark:bg-white/[0.03]">
+                {p.accounts.map((a) => (
+                  <div
+                    key={a.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg px-2 py-1 text-[11.5px] hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <span className="truncate font-medium text-ink">{a.label}</span>
+                        <span className="font-mono text-[10.5px] text-muted">{a.token_tail}</span>
+                        <span className="text-[10.5px] text-emerald-600 dark:text-emerald-400">
+                          成功 {a.ok_count}
+                        </span>
+                        {a.fail_count > 0 && (
+                          <span className="text-[10.5px] text-rose-500">失败 {a.fail_count}</span>
+                        )}
+                      </div>
+                      {a.last_error && (
+                        <div className="truncate text-[10.5px] text-rose-500">{a.last_error}</div>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <AppleSwitch
+                        checked={a.enabled}
+                        onChange={(v) => void handleToggleAccount(p.id, a.id, v)}
+                      />
+                      {a.has_refresh && (
+                        <button
+                          type="button"
+                          title="立即刷新 Token"
+                          onClick={() => void handleRefreshAccount(p.id, a.id)}
+                          className="rounded p-1 text-muted hover:text-ink"
+                        >
+                          <RefreshCw className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        title="删除账号"
+                        onClick={() => void handleDeleteAccount(p.id, a.id)}
+                        className="rounded p-1 text-muted hover:text-rose-500"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        ))}
+      </div>
+
+      {/* OAuth / Device Code Modal */}
+      {loginFlow && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm">
+          <div className="glass w-full max-w-lg rounded-2xl p-5 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <h2 className="text-[15px] font-semibold text-ink">
+                授权登录：{loginFlow.provider} ({loginFlow.mode})
+              </h2>
+              <button
+                type="button"
+                onClick={() => setLoginFlow(null)}
+                className="rounded-lg p-1 text-muted hover:text-ink"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="mt-3 space-y-3 text-[12.5px]">
+              {loginFlow.status === 'done' ? (
+                <div className="flex items-center gap-2 rounded-xl bg-emerald-500/15 p-3 text-emerald-600 dark:text-emerald-400">
+                  <CheckCircle2 className="h-4 w-4 shrink-0" />
+                  <span>登录成功：{loginFlow.account_label || '已写入订阅池'}</span>
+                </div>
+              ) : (
+                <>
+                  {loginFlow.user_code && (
+                    <div className="rounded-xl bg-violet-500/10 p-3 text-center">
+                      <div className="text-[11px] text-muted">在打开的网页中输入以下一次性授权码：</div>
+                      <div className="mt-1 flex items-center justify-center gap-2 font-mono text-lg font-bold tracking-widest text-ink">
+                        {loginFlow.user_code}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(loginFlow.user_code || '');
+                            onToast('已复制授权码');
+                          }}
+                          className="rounded border border-hairline p-1 text-[11px] font-normal text-muted hover:text-ink"
+                        >
+                          <Copy className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  {loginFlow.auth_url && (
+                    <div className="flex items-center gap-2 rounded-xl border border-hairline p-2.5">
+                      <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted">
+                        {loginFlow.auth_url}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void openExternalUrl(loginFlow.auth_url!)}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-zinc-900 px-2.5 py-1 text-[11.5px] font-medium text-white dark:bg-white dark:text-zinc-900"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                        打开浏览器
+                      </button>
+                    </div>
+                  )}
+                  {loginFlow.mode === 'browser' && (
+                    <div className="space-y-1.5 border-t border-hairline/60 pt-3">
+                      <div className="text-[11.5px] text-muted">
+                        等待浏览器本地回环回调中… 若浏览器跳回无法访问的端口，可将地址栏完整 URL 粘贴到此处手动完成：
+                      </div>
+                      <div className="flex gap-2">
+                        <input
+                          value={callbackInput}
+                          onChange={(e) => setCallbackInput(e.target.value)}
+                          placeholder="http://127.0.0.1:.../authorize?code=..."
+                          className="h-8 flex-1 rounded-lg border border-hairline bg-transparent px-2.5 font-mono text-[11.5px] text-ink outline-none focus:border-sky-500"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void handleSubmitCallback()}
+                          className="h-8 rounded-lg bg-sky-600 px-3 text-[12px] font-medium text-white hover:bg-sky-500"
+                        >
+                          提交回调
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  {loginFlow.error && (
+                    <div className="rounded-lg bg-rose-500/15 p-2 text-[12px] text-rose-500">
+                      {loginFlow.error}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Manual Token Import Modal */}
+      {tokenModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm">
+          <div className="glass w-full max-w-md rounded-2xl p-5 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <h2 className="text-[15px] font-semibold text-ink">
+                导入 {tokenModal.provider.name} 凭证
+              </h2>
+              <button
+                type="button"
+                onClick={() => setTokenModal(null)}
+                className="rounded-lg p-1 text-muted hover:text-ink"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="mt-3 space-y-2.5 text-[12px]">
+              <input
+                value={tokenModal.label}
+                onChange={(e) => setTokenModal({ ...tokenModal, label: e.target.value })}
+                placeholder="账号备注名（如 主号 / 团队号）"
+                className="h-8 w-full rounded-lg border border-hairline bg-transparent px-2.5 text-ink outline-none"
+              />
+              <textarea
+                rows={3}
+                value={tokenModal.access_token}
+                onChange={(e) => setTokenModal({ ...tokenModal, access_token: e.target.value })}
+                placeholder="access_token / Cloud-IDE-JWT / sk-ant-oat..."
+                className="w-full rounded-lg border border-hairline bg-transparent p-2.5 font-mono text-[11.5px] text-ink outline-none"
+              />
+              <input
+                value={tokenModal.refresh_token}
+                onChange={(e) => setTokenModal({ ...tokenModal, refresh_token: e.target.value })}
+                placeholder="refresh_token（可选）"
+                className="h-8 w-full rounded-lg border border-hairline bg-transparent px-2.5 font-mono text-[11.5px] text-ink outline-none"
+              />
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  value={tokenModal.user_id}
+                  onChange={(e) => setTokenModal({ ...tokenModal, user_id: e.target.value })}
+                  placeholder="user_id（可选）"
+                  className="h-8 rounded-lg border border-hairline bg-transparent px-2.5 text-ink outline-none"
+                />
+                <input
+                  value={tokenModal.enterprise_id}
+                  onChange={(e) => setTokenModal({ ...tokenModal, enterprise_id: e.target.value })}
+                  placeholder="enterprise_id / project_id（可选）"
+                  className="h-8 rounded-lg border border-hairline bg-transparent px-2.5 text-ink outline-none"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setTokenModal(null)}
+                  className="h-8 rounded-lg border border-hairline px-3 text-muted hover:text-ink"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleManualSave()}
+                  className="h-8 rounded-lg bg-zinc-900 px-3.5 font-medium text-white dark:bg-white dark:text-zinc-900"
+                >
+                  保存并启用
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

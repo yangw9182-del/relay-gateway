@@ -55,6 +55,8 @@ pub struct App {
     pub hist: Arc<HistStore>,
     /// 分级子 Key (`ck_xxx`) 与内存态隐私脱敏开关/统计
     pub subkeys: Arc<KeyStore>,
+    /// 订阅账号池（WorkBuddy / Trae / Codex / Copilot / Gemini / Claude），关闭时零内存
+    pub subs: Arc<gw_runtime::subscriptions::SubStore>,
     pub privacy_masking: AtomicBool,
     pub mask_stats: Arc<MaskStats>,
     /// 后台自动抢救 / 浏览器接管任务状态
@@ -134,6 +136,7 @@ impl App {
             .parent()
             .unwrap_or_else(|| Path::new("."));
         let subkeys = Arc::new(KeyStore::open(cfg_dir));
+        let subs = Arc::new(gw_runtime::subscriptions::SubStore::open_lazy(cfg_dir));
         let masking_on = registry
             .snapshot()
             .cfg
@@ -151,6 +154,7 @@ impl App {
             caps,
             hist,
             subkeys,
+            subs,
             privacy_masking: AtomicBool::new(masking_on),
             mask_stats: Arc::new(MaskStats::default()),
             failover_job: Mutex::new(BgJobState::default()),

@@ -147,7 +147,7 @@ struct StreamAdapterState {
     delta_unmask: SseDeltaUnmasker,
     pending: VecDeque<Bytes>,
     upstream_done: bool,
-    _guard: InflightDropGuard,
+    _guard: Option<InflightDropGuard>,
 }
 
 fn wrap_encoded_stream(
@@ -156,6 +156,25 @@ fn wrap_encoded_stream(
     encoder: Box<dyn StreamEncoder>,
     mask: Option<MaskMap>,
     guard: InflightDropGuard,
+) -> Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>> {
+    wrap_encoded_stream_inner(head, rest, encoder, mask, Some(guard))
+}
+
+pub(crate) fn wrap_encoded_stream_detached(
+    head: Bytes,
+    rest: Pin<Box<dyn Stream<Item = Result<Bytes, String>> + Send>>,
+    encoder: Box<dyn StreamEncoder>,
+    mask: Option<MaskMap>,
+) -> Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>> {
+    wrap_encoded_stream_inner(head, rest, encoder, mask, None)
+}
+
+fn wrap_encoded_stream_inner(
+    head: Bytes,
+    rest: Pin<Box<dyn Stream<Item = Result<Bytes, String>> + Send>>,
+    encoder: Box<dyn StreamEncoder>,
+    mask: Option<MaskMap>,
+    guard: Option<InflightDropGuard>,
 ) -> Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>> {
     let st = StreamAdapterState {
         head: Some(head),
@@ -321,7 +340,7 @@ fn normalize_wire_payload(
     }
 }
 
-fn encode_nonstream_response(wire: Wire, chat_json: &Value, req_model: &str) -> Value {
+pub(crate) fn encode_nonstream_response(wire: Wire, chat_json: &Value, req_model: &str) -> Value {
     match wire {
         Wire::Chat => chat_json.clone(),
         Wire::Completions => completions::response_from_chat(chat_json, req_model),
@@ -331,7 +350,7 @@ fn encode_nonstream_response(wire: Wire, chat_json: &Value, req_model: &str) -> 
     }
 }
 
-fn make_encoder(wire: Wire, model: &str, mask: Option<MaskMap>) -> Option<(Box<dyn StreamEncoder>, Option<MaskMap>)> {
+pub(crate) fn make_encoder(wire: Wire, model: &str, mask: Option<MaskMap>) -> Option<(Box<dyn StreamEncoder>, Option<MaskMap>)> {
     match wire {
         Wire::Chat => mask.map(|m| {
             (
@@ -351,11 +370,13 @@ fn make_encoder(wire: Wire, model: &str, mask: Option<MaskMap>) -> Option<(Box<d
 }
 
 /// 通用协议无关转发核心：一份选号与重试逻辑，服务五种客户端协议。
-struct ScopedGate {
-    scoped_id: Option<String>,
-    scoped_groups: Vec<String>,
-    scoped_models: Vec<String>,
+pub(crate) struct ScopedGate {
+    pub scoped_id: Option<String>,
+    pub scoped_groups: Vec<String>,
+    pub scoped_models: Vec<String>,
 }
+
+pub(crate) type GateCtx = ScopedGate;
 
 fn gate_request(
     ctx: &Ctx,
@@ -523,6 +544,23 @@ pub async fn relay_any(
     } else {
         None
     };
+
+    // 订阅反向代理池直通（WorkBuddy / Trae / Codex / Copilot / Gemini / Claude）：
+    // 关闭时 any_enabled() 为 false，仅一次 AtomicBool 读即跳过，零锁零分配。
+    if gid.is_none() && ctx.subs.resolve_provider_for_model(&model).is_some() {
+        if let Some(sub_resp) =
+            crate::sub_relay::try_dispatch_subscription(ctx, &gate, headers, obj, &model, stream, wire, mask_map)
+                .await
+        {
+            return sub_resp;
+        }
+        return wire_error(
+            wire,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "subscription_unavailable",
+            format!("订阅模型 {model} 暂无可用账号"),
+        );
+    }
 
     // 别名改写（携带 X-Aiwork-Model-Lock 时跳过改写）
     let mut candidates = vec![model.clone()];
@@ -1205,6 +1243,20 @@ pub async fn models(State(ctx): State<Ctx>) -> Response {
                 "object": "model",
                 "created": snap.loaded_at,
                 "owned_by": g.id,
+            }));
+        }
+    }
+    if ctx.subs.any_enabled() {
+        for (sub_m, pid) in ctx.subs.exposed_models() {
+            let k = model_key(&sub_m);
+            if k.is_empty() || !seen.insert(k) {
+                continue;
+            }
+            data.push(json!({
+                "id": sub_m,
+                "object": "model",
+                "created": snap.loaded_at,
+                "owned_by": pid,
             }));
         }
     }

@@ -57,10 +57,20 @@
 | **6 应用养号 + 随机防风控时刻 + 5 渠道通知** | ◐ (`28,809` 站中转签到) | ● (`3.9.11` 随机时刻 + 6 应用) | ◐ | P5/P6 规划：签到插件 trait + 随机时刻调度 + 通知渠道 |
 | **自建 MITM 抓包 + 6 层设备指纹** | ◐ (`fingerprint.rs`) | ● (`device_proxy/` + `machine.rs`) | ○ | P5 规划：按需开关 Feature，默认关闭保持零常驻内存 |
 
-## 5. 上游同步与持续合入机制
+## 5. 内置订阅登录反代与接入客户端（源自 B + C · 关闭零内存）
+
+| 能力 | 本地底座(A) | TraeWorkAssistant(B) | magpie(C) | 差距与融合落点 |
+|---|---|---|---|---|
+| **WorkBuddy CN / Intl 登录反代** | ● (`workbuddy.rs` + `sub_relay.rs`) | ● (`wb_upstream.rs` + `oauth.rs`) | ○ | 已完整融合：OAuth 轮询、桌面端导入、3 铁律头、强 SSE 聚合 |
+| **Trae CN / SOLO 登录反代** | ● (`trae_auth.rs` + `sub_relay.rs`) | ● (`icube_auth.rs` + `llm_utils_chat`) | ○ | 已完整融合：`tc` AES-128-CBC 解密、P-256 `DeviceProof`、OAuth、`is_max_mode` |
+| **Codex / Copilot / Gemini / Claude 订阅反代** | ● (`subscriptions.rs` + `sub_relay.rs`) | ○ | ● (`provider/*.go`) | 已纯 Rust 融合（无 Bun）：PKCE/DeviceCode/本地导入、Code Assist envelope |
+| **接入客户端 (`Client Wiring`) + 无损还原** | ● (`wiring.rs` + `gw-cli wire` + `Clients.tsx`) | ○ | ● (`internal/agent/`) | 已融合：Claude/Codex(`toml_edit`)/Gemini/OpenCode/Qwen/Cline 自动写配置与 stash 退回 |
+| **关闭零内存保障 (`Lazy SubStore`)** | ● (`AtomicBool` + `RwLock<Option<SubStoreFile>>`) | ○ | ○ | 已落地：关闭池不进热路径、释放堆状态并触发 `trim_working_set()` |
+
+## 6. 上游同步与持续合入机制
 
 | 能力 | 状态 | 落点 |
 |---|---|---|
 | 上游版本钉扎 `upstream/PINS.json` | ● 已建立并实测 | 记录 B(`3d5e423`) 与 C(`7eb2342`) 监视文件清单 |
 | 自动化变更巡检 `gw-cli upstream-check` | ● 已建立并实测 | 对比浅克隆目录 `git diff` 提示常量/文档/协议变更 |
-| 协议层纯逻辑 Golden 对拍测试 | ● 已建立并实测 | `crates/gw-protocol` 22 项 + 全工作区 68 项单测 |
+| 协议层纯逻辑 Golden 对拍测试 | ● 已建立并实测 | `crates/gw-protocol` 与工作区全量单测 |

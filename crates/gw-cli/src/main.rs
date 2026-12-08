@@ -215,6 +215,40 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if cmd == "wire" {
+        let sub = std::env::args().nth(2).unwrap_or_else(|| "list".into());
+        let ctx = App::new(cfg)?;
+        match sub.as_str() {
+            "connect" => {
+                let id = std::env::args()
+                    .nth(3)
+                    .ok_or_else(|| anyhow::anyhow!("用法: gw-cli wire connect <claude|codex|gemini|opencode|qwen|cline>"))?;
+                let c = gw_api::wiring::connect_client(&ctx, &id).map_err(|e| anyhow::anyhow!(e))?;
+                println!("已接入 {} ({}) -> {}", c.name, c.status, c.config_path);
+            }
+            "disconnect" => {
+                let id = std::env::args()
+                    .nth(3)
+                    .ok_or_else(|| anyhow::anyhow!("用法: gw-cli wire disconnect <id>"))?;
+                let c = gw_api::wiring::disconnect_client(&ctx, &id).map_err(|e| anyhow::anyhow!(e))?;
+                println!("已断开并无损还原 {} ({})", c.name, c.config_path);
+            }
+            _ => {
+                for c in gw_api::wiring::scan_clients(&ctx) {
+                    println!(
+                        "{:<10} {:<22} [{:<13}] {} ({})",
+                        c.id,
+                        c.name,
+                        c.status,
+                        c.base_url,
+                        if c.installed { "installed" } else { "missing" }
+                    );
+                }
+            }
+        }
+        return Ok(());
+    }
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()

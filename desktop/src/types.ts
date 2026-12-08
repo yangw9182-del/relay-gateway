@@ -2,6 +2,8 @@ export type ViewKey =
   | 'overview'
   | 'groups'
   | 'accounts'
+  | 'subscriptions'
+  | 'clients'
   | 'models'
   | 'logs'
   | 'pool'
@@ -325,4 +327,73 @@ export interface CapsStateResponse {
   snapshots: number;
   ttl_secs: number;
   hot: { model: string; needs_probe?: boolean }[];
+}
+
+export interface SubAccountView {
+  id: string;
+  label: string;
+  enabled: boolean;
+  user_id?: string | null;
+  project_id?: string | null;
+  has_refresh: boolean;
+  expires_at?: number | null;
+  ok_count: number;
+  fail_count: number;
+  cooldown_until: number;
+  last_error?: string | null;
+  token_tail: string;
+}
+
+export interface SubProviderView {
+  id: string;
+  name: string;
+  prefix: string;
+  description: string;
+  enabled: boolean;
+  account_count: number;
+  active_count: number;
+  base_url_override?: string | null;
+  supports_browser_oauth: boolean;
+  supports_device_code: boolean;
+  supports_local_import: boolean;
+  models: string[];
+  accounts: SubAccountView[];
+}
+
+export interface SubsListResponse {
+  any_enabled: boolean;
+  active_pools: number;
+  total_accounts: number;
+  providers: SubProviderView[];
+}
+
+export interface LoginFlowStatus {
+  flow_id: string;
+  provider: string;
+  mode: string;
+  status: string;
+  auth_url?: string | null;
+  user_code?: string | null;
+  verification_uri?: string | null;
+  error?: string | null;
+  account_label?: string | null;
+}
+
+export interface ClientInfo {
+  id: string;
+  name: string;
+  protocol: string;
+  config_path: string;
+  installed: boolean;
+  status: 'connected' | 'disconnected' | 'drift' | 'not_installed';
+  can_auto_wire: boolean;
+  subkey_tail?: string | null;
+  base_url: string;
+  note: string;
+}
+
+export interface ClientsListResponse {
+  gateway_base: string;
+  connected: number;
+  clients: ClientInfo[];
 }

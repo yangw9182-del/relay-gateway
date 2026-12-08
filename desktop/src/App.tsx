@@ -23,6 +23,8 @@ import { Toaster, type ToastItem } from './components/Toaster';
 import { OverviewPage } from './pages/Overview';
 import { GroupsPage } from './pages/Groups';
 import { AccountsPage } from './pages/Accounts';
+import { SubscriptionsPage } from './pages/Subscriptions';
+import { ClientsPage } from './pages/Clients';
 import { ModelsPage } from './pages/Models';
 import { LogsPage } from './pages/Logs';
 import { PoolPage } from './pages/Pool';
@@ -271,6 +273,8 @@ export default function App() {
       { title: '运行概览', tag: 'View', run: () => selectView('overview') },
       { title: '接入站点', tag: 'View', run: () => selectView('groups') },
       { title: '账号运维', tag: 'View', run: () => selectView('accounts') },
+      { title: '登录反代（WorkBuddy / Trae / 鹊）', tag: 'View', run: () => selectView('subscriptions') },
+      { title: '接入客户端', tag: 'View', run: () => selectView('clients') },
       { title: '可用模型', tag: 'View', run: () => selectView('models') },
       { title: '监控与流水', tag: 'View', run: () => selectView('logs') },
       { title: '签到中心', tag: 'View', run: () => selectView('checkin') },
@@ -376,6 +380,8 @@ export default function App() {
                   onAction={(a) => void runAction(a)}
                 />
               )}
+              {view === 'subscriptions' && <SubscriptionsPage onToast={toast} onAskKey={askKey} />}
+              {view === 'clients' && <ClientsPage onToast={toast} onAskKey={askKey} />}
               {view === 'models' && <ModelsPage onToast={toast} onAskKey={askKey} />}
               {view === 'logs' && <LogsPage calls={stats?.calls || []} />}
               {view === 'pool' && (

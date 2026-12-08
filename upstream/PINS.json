@@ -17,6 +17,13 @@
         "src-tauri/src/api_server/api_keys.rs",
         "src-tauri/src/api_server/cross_pool.rs",
         "src-tauri/src/api_server/wb_responses.rs",
+        "src-tauri/src/api_server/wb_upstream.rs",
+        "src-tauri/src/api_server/wb_payload.rs",
+        "src-tauri/src/api_server/payload.rs",
+        "src-tauri/src/api_server/sse.rs",
+        "src-tauri/src/icube_auth.rs",
+        "src-tauri/src/commands/oauth.rs",
+        "src-tauri/src/commands/workbuddy/",
         "src-tauri/src/device_proxy/ca.rs",
         "src-tauri/src/switcher/machine.rs",
         "src-tauri/src/tasks/random_checkin.rs"
@@ -38,6 +45,12 @@
         "docs/subsystems/gateway-middleware.md",
         "docs/subsystems/gateway-sessions.md",
         "docs/subsystems/providers-accounts.md",
+        "docs/subsystems/agent-wiring.md",
+        "internal/agent/",
+        "internal/provider/signin.go",
+        "internal/provider/google.go",
+        "internal/provider/codex_device_signin.go",
+        "internal/gateway/codeassist.go",
         "internal/gateway/ir.go",
         "internal/gateway/routing.go",
         "internal/gateway/rest_store.go",
@@ -49,7 +62,6 @@
       ],
       "ignore_paths": [
         "internal/gui/",
-        "internal/agent/",
         "site/",
         "third_party/"
       ]

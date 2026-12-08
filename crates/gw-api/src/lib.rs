@@ -7,8 +7,10 @@ pub mod history;
 pub mod keys;
 pub mod mask;
 pub mod relay;
+pub mod sub_relay;
 pub mod tasks;
 pub mod ui;
+pub mod wiring;
 
 pub use app::{App, AppConfig, Ctx};
 
@@ -81,7 +83,19 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/proxy/rebind", post(admin::proxy_rebind))
         .route("/proxy/blacklist", post(admin::proxy_blacklist))
         .route("/recheck", post(admin::recheck))
-        .route("/reload", post(admin::reload));
+        .route("/reload", post(admin::reload))
+        .route("/subs", get(admin::subs_list))
+        .route("/subs/{provider}/toggle", post(admin::subs_toggle))
+        .route("/subs/{provider}/base", post(admin::subs_set_base))
+        .route("/subs/{provider}/login", post(admin::subs_start_login))
+        .route("/subs/login/{flow_id}", get(admin::subs_flow_status).post(admin::subs_submit_callback))
+        .route("/subs/{provider}/import-local", post(admin::subs_import_local))
+        .route("/subs/{provider}/import-token", post(admin::subs_import_token))
+        .route("/subs/{provider}/accounts/{id}", delete(admin::subs_delete_account).post(admin::subs_toggle_account))
+        .route("/subs/{provider}/accounts/{id}/refresh", post(admin::subs_refresh_account))
+        .route("/clients", get(admin::clients_list))
+        .route("/clients/{id}/connect", post(admin::client_connect))
+        .route("/clients/{id}/disconnect", post(admin::client_disconnect));
 
     let openai = Router::new()
         .route("/models", get(relay::models))

@@ -1,0 +1,188 @@
+import { useCallback, useEffect, useState } from 'react';
+import { Copy, Plug, RefreshCw, Terminal, Unplug } from 'lucide-react';
+import { api, post } from '../lib/api';
+import { Pill } from '../components/Controls';
+import type { ClientInfo, ClientsListResponse } from '../types';
+
+export function ClientsPage({
+  onToast,
+  onAskKey,
+}: {
+  onToast: (msg: string, kind?: 'ok' | 'warn' | 'bad') => void;
+  onAskKey: () => void;
+}) {
+  const [data, setData] = useState<ClientsListResponse | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      const r = await api<ClientsListResponse>('/api/clients');
+      setData(r);
+    } catch (e: any) {
+      onToast(e?.message || '扫描本机客户端失败', 'bad');
+    }
+  }, [onToast]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const handleConnect = async (c: ClientInfo) => {
+    setBusyId(c.id);
+    try {
+      await post(`/api/clients/${c.id}/connect`, {});
+      onToast(`${c.name} 已一键接入并备份原配置`);
+      await load();
+    } catch (e: any) {
+      if (String(e?.message).includes('401') || String(e?.message).includes('invalid')) onAskKey();
+      else onToast(e?.message || '接入失败', 'bad');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDisconnect = async (c: ClientInfo) => {
+    setBusyId(c.id);
+    try {
+      await post(`/api/clients/${c.id}/disconnect`, {});
+      onToast(`${c.name} 已断开并无损还原原配置`);
+      await load();
+    } catch (e: any) {
+      onToast(e?.message || '还原失败', 'bad');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const statusPill = (s: ClientInfo['status']) => {
+    switch (s) {
+      case 'connected':
+        return <Pill tone="ok">已接入</Pill>;
+      case 'drift':
+        return <Pill tone="warn">配置漂移</Pill>;
+      case 'disconnected':
+        return <Pill tone="neutral">未接入（已安装）</Pill>;
+      default:
+        return <Pill tone="neutral">未检测到</Pill>;
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="glass flex flex-wrap items-center justify-between gap-3 rounded-2xl p-4">
+        <div className="space-y-1">
+          <div className="flex items-center gap-2">
+            <Terminal className="h-4 w-4 text-emerald-500" />
+            <h1 className="text-[15px] font-semibold text-ink">
+              接入客户端（Claude Code / Codex / Gemini CLI / OpenCode / Qwen / Cline）
+            </h1>
+            <Pill tone={(data?.connected || 0) > 0 ? 'ok' : 'neutral'}>
+              已接入 {data?.connected || 0} 个客户端
+            </Pill>
+          </div>
+          <p className="text-[12px] text-muted">
+            纯事件驱动零后台内存占用：接入时自动备份原始配置文件并签发专属 `ck_*` 子密钥，断开时按字节无损还原并吊销临时密钥。
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => void load()}
+          className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-hairline px-3 text-[12px] font-medium text-ink hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+        >
+          <RefreshCw className="h-3.5 w-3.5" />
+          重新扫描
+        </button>
+      </div>
+
+      <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
+        {(data?.clients || []).map((c) => (
+          <div key={c.id} className="glass flex flex-col justify-between gap-3 rounded-2xl p-4">
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="text-[14px] font-semibold text-ink">{c.name}</span>
+                  <span className="rounded bg-black/[0.06] px-1.5 py-0.5 font-mono text-[10.5px] uppercase text-muted dark:bg-white/[0.08]">
+                    {c.protocol}
+                  </span>
+                </div>
+                {statusPill(c.status)}
+              </div>
+              <p className="text-[11.5px] text-muted">{c.note}</p>
+              <div className="space-y-1 rounded-xl bg-black/[0.025] p-2.5 text-[11px] dark:bg-white/[0.03]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-muted">配置路径：</span>
+                  <span className="truncate font-mono text-ink" title={c.config_path}>
+                    {c.config_path}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-muted">端点地址：</span>
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-mono text-ink">{c.base_url}</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(c.base_url);
+                        onToast(`已复制 ${c.base_url}`);
+                      }}
+                      className="rounded p-0.5 text-muted hover:text-ink"
+                    >
+                      <Copy className="h-3 w-3" />
+                    </button>
+                  </div>
+                </div>
+                {c.subkey_tail && (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-muted">绑定子密钥：</span>
+                    <span className="font-mono text-emerald-600 dark:text-emerald-400">
+                      {c.subkey_tail}
+                    </span>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 border-t border-hairline/60 pt-2.5">
+              {c.can_auto_wire ? (
+                <>
+                  {(c.status === 'connected' || c.status === 'drift') && (
+                    <button
+                      type="button"
+                      disabled={busyId === c.id}
+                      onClick={() => void handleDisconnect(c)}
+                      className="inline-flex h-7 items-center gap-1 rounded-lg border border-hairline px-2.5 text-[11.5px] font-medium text-rose-500 hover:bg-rose-500/10"
+                    >
+                      <Unplug className="h-3.5 w-3.5" />
+                      断开还原
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={busyId === c.id}
+                    onClick={() => void handleConnect(c)}
+                    className="inline-flex h-7 items-center gap-1 rounded-lg bg-zinc-900 px-3 text-[11.5px] font-medium text-white hover:opacity-90 dark:bg-white dark:text-zinc-900"
+                  >
+                    <Plug className="h-3.5 w-3.5" />
+                    {c.status === 'connected' ? '重新写入配置' : '一键接入网关'}
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(c.base_url);
+                    onToast(`已复制 ${c.base_url}`);
+                  }}
+                  className="inline-flex h-7 items-center gap-1 rounded-lg border border-hairline px-2.5 text-[11.5px] text-muted hover:text-ink"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  复制端点地址
+                </button>
+              )}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}

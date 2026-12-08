@@ -45,9 +45,25 @@ pub fn spawn_all(ctx: Ctx) {
     spawn_reload(ctx.clone());
     spawn_proxy(ctx.clone());
     spawn_caps(ctx.clone());
+    spawn_sub_refresh(ctx.clone());
     if checkin_auto_on() {
         spawn_checkin(ctx);
     }
+}
+
+/// 订阅池令牌后台续期：仅在 `ctx.subs.any_enabled()` 为 `true` 时触发，关闭状态零成本跳过。
+fn spawn_sub_refresh(ctx: Ctx) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(180));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            if ctx.subs.any_enabled() {
+                ctx.subs.refresh_due_accounts(&ctx.http).await;
+            }
+        }
+    });
 }
 
 /// 能力快照补测：给"真的被请求过、但快照缺失/过期"的模型重跑一次逐模型探测。

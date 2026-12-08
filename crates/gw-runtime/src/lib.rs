@@ -11,7 +11,10 @@ pub mod probe;
 pub mod proxy;
 pub mod registry;
 pub mod state;
+pub mod subscriptions;
+pub mod trae_auth;
 pub mod upstream;
+pub mod workbuddy;
 
 pub use registry::{Registry, Snapshot};
 pub use state::State;

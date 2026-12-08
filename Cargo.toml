@@ -34,6 +34,13 @@ mime_guess = "2"
 tower = "0.5"
 http-body-util = "0.1"
 serde_urlencoded = "0.7"
+base64 = "0.22"
+sha2 = "0.10"
+toml_edit = "0.25"
+dirs = "7"
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+p256 = { version = "0.13", features = ["ecdsa", "pem", "pkcs8"] }
 
 
 [profile.release]

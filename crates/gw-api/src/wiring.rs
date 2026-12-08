@@ -1,0 +1,571 @@
+//! 接入客户端 / Client Wiring（对齐 Magpie `internal/agent/` 与 `agent-wiring` 规范）。
+//!
+//! 零常驻线程、零常驻内存：仅在扫描、接入（Connect）或还原（Disconnect）时按需读写
+//! 本地 CLI / IDE 原生配置，并把修改前原始内容保存到 `{cfg_dir}/client_stash.json` 以便无损退回。
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::app::Ctx;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClientInfo {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub protocol: &'static str,
+    pub config_path: String,
+    pub installed: bool,
+    pub status: String, // "connected" | "disconnected" | "drift" | "not_installed"
+    pub can_auto_wire: bool,
+    pub subkey_tail: Option<String>,
+    pub base_url: String,
+    pub note: &'static str,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct StashedFile {
+    existed: bool,
+    original_content: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct ClientStashEntry {
+    connected_at: u64,
+    subkey_id: Option<String>,
+    subkey_token: Option<String>,
+    gateway_base: String,
+    files: HashMap<String, StashedFile>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct ClientStashFile {
+    clients: HashMap<String, ClientStashEntry>,
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn stash_path(cfg_dir: &Path) -> PathBuf {
+    cfg_dir.join("client_stash.json")
+}
+
+fn load_stash(cfg_dir: &Path) -> ClientStashFile {
+    let p = stash_path(cfg_dir);
+    std::fs::read_to_string(p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_stash(cfg_dir: &Path, stash: &ClientStashFile) -> Result<(), String> {
+    let p = stash_path(cfg_dir);
+    if stash.clients.is_empty() {
+        if p.exists() {
+            let _ = std::fs::remove_file(p);
+        }
+        return Ok(());
+    }
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let text = serde_json::to_string_pretty(stash).map_err(|e| e.to_string())?;
+    std::fs::write(&p, text).map_err(|e| format!("保存 client_stash.json 失败: {e}"))
+}
+
+fn home_dir_resolved() -> PathBuf {
+    std::env::var("GW_WIRING_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn appdata_dir_resolved(home: &Path) -> PathBuf {
+    std::env::var("GW_WIRING_APPDATA")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::config_dir)
+        .unwrap_or_else(|| home.join(".config"))
+}
+
+fn agent_paths(id: &str, home: &Path, appdata: &Path) -> Vec<PathBuf> {
+    match id {
+        "claude" => vec![home.join(".claude").join("settings.json")],
+        "codex" => {
+            let dir = home.join(".codex");
+            vec![dir.join("config.toml"), dir.join("auth.json")]
+        }
+        "gemini" => {
+            let dir = home.join(".gemini");
+            vec![dir.join(".env"), dir.join("settings.json")]
+        }
+        "opencode" => vec![home.join(".config").join("opencode").join("opencode.json")],
+        "qwen" => vec![home.join(".qwen").join("settings.json")],
+        "cline" => vec![home
+            .join(".cline")
+            .join("data")
+            .join("settings")
+            .join("providers.json")],
+        "trae" => vec![appdata.join("Trae CN").join("User").join("settings.json")],
+        "cursor" => vec![appdata.join("Cursor").join("User").join("settings.json")],
+        _ => Vec::new(),
+    }
+}
+
+fn detect_installed(id: &str, home: &Path, appdata: &Path) -> bool {
+    let paths = agent_paths(id, home, appdata);
+    if paths.iter().any(|p| p.exists() || p.parent().is_some_and(|d| d.exists())) {
+        return true;
+    }
+    let bin = match id {
+        "claude" => "claude",
+        "codex" => "codex",
+        "gemini" => "gemini",
+        "opencode" => "opencode",
+        "qwen" => "qwen",
+        "cline" => "cline",
+        _ => return false,
+    };
+    in_path(bin)
+}
+
+fn in_path(bin: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        if dir.join(bin).is_file() || dir.join(format!("{bin}.exe")).is_file() || dir.join(format!("{bin}.cmd")).is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn gateway_http_base(listen: &str) -> String {
+    let trimmed = listen.trim();
+    let host_port = if let Some(port) = trimmed.strip_prefix("0.0.0.0:") {
+        format!("127.0.0.1:{port}")
+    } else if trimmed.starts_with("[::]:") {
+        format!("127.0.0.1:{}", trimmed.trim_start_matches("[::]:"))
+    } else {
+        trimmed.to_string()
+    };
+    if host_port.starts_with("http://") || host_port.starts_with("https://") {
+        host_port
+    } else {
+        format!("http://{host_port}")
+    }
+}
+
+pub fn scan_clients(ctx: &Ctx) -> Vec<ClientInfo> {
+    let home = home_dir_resolved();
+    let appdata = appdata_dir_resolved(&home);
+    let stash = load_stash(&ctx.config_dir());
+    let base = gateway_http_base(&ctx.listen);
+
+    let defs = [
+        ("claude", "Claude Code", "anthropic", true, "自动注入 ANTHROPIC_BASE_URL 与专属 ck_ 子密钥"),
+        ("codex", "Codex CLI / Desktop", "responses", true, "无损写入 config.toml (toml_edit) 与 auth.json"),
+        ("gemini", "Gemini CLI", "gemini", true, "写入 ~/.gemini/.env 与 settings.json，退出可还原"),
+        ("opencode", "OpenCode", "openai", true, "写入 ~/.config/opencode/opencode.json 中转 provider"),
+        ("qwen", "Qwen Code CLI", "openai", true, "写入 ~/.qwen/settings.json 的 OPENAI 兼容配置"),
+        ("cline", "Cline CLI / VS Code", "openai", true, "切换 ~/.cline/data/settings/providers.json 至网关"),
+        ("trae", "Trae IDE（手动填接入）", "openai", false, "在 Trae 自定义模型里填入下方 Base URL 与 API Key"),
+        ("cursor", "Cursor（手动填接入）", "openai", false, "在 Cursor Models -> Override OpenAI Base URL 填入"),
+    ];
+
+    defs.into_iter()
+        .map(|(id, name, proto, can_auto, note)| {
+            let paths = agent_paths(id, &home, &appdata);
+            let installed = detect_installed(id, &home, &appdata);
+            let primary_path = paths
+                .first()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            let entry = stash.clients.get(id);
+            let status = if let Some(st) = entry {
+                if config_matches_gateway(id, &paths, &base) {
+                    "connected".to_string()
+                } else {
+                    let _ = st;
+                    "drift".to_string()
+                }
+            } else if config_matches_gateway(id, &paths, &base) {
+                "connected".to_string()
+            } else if installed {
+                "disconnected".to_string()
+            } else {
+                "not_installed".to_string()
+            };
+            let subkey_tail = entry
+                .and_then(|e| e.subkey_token.as_deref())
+                .map(|t| {
+                    let n = t.chars().count();
+                    let tail: String = t.chars().skip(n.saturating_sub(4)).collect();
+                    format!("...{tail}")
+                });
+            let url = if proto == "anthropic" || proto == "gemini" {
+                base.clone()
+            } else {
+                format!("{base}/v1")
+            };
+            ClientInfo {
+                id,
+                name,
+                protocol: proto,
+                config_path: primary_path,
+                installed,
+                status,
+                can_auto_wire: can_auto,
+                subkey_tail,
+                base_url: url,
+                note,
+            }
+        })
+        .collect()
+}
+
+fn config_matches_gateway(id: &str, paths: &[PathBuf], base: &str) -> bool {
+    let Some(p) = paths.first() else {
+        return false;
+    };
+    let Ok(raw) = std::fs::read_to_string(p) else {
+        return false;
+    };
+    raw.contains(base) || (id == "codex" && raw.contains("model_provider = \"relay\""))
+}
+
+/// 一键接入客户端：自动备份原始文件、签发专属 `ck_<agent>` 子密钥、改写本地原生配置。
+pub fn connect_client(ctx: &Ctx, id: &str) -> Result<ClientInfo, String> {
+    let home = home_dir_resolved();
+    let appdata = appdata_dir_resolved(&home);
+    let paths = agent_paths(id, &home, &appdata);
+    if paths.is_empty() {
+        return Err(format!("不支持自动接入的客户端: {id}"));
+    }
+    if matches!(id, "trae" | "cursor") {
+        return Err(format!("{id} 请在 IDE 模型设置中手动填入网关 Base URL 与密钥"));
+    }
+
+    let cfg_dir = ctx.config_dir();
+    let mut stash = load_stash(&cfg_dir);
+    let base = gateway_http_base(&ctx.listen);
+
+    // 若尚未备份，先记录每个目标文件的修改前状态
+    let entry = stash.clients.entry(id.to_string()).or_default();
+    if entry.files.is_empty() {
+        for p in &paths {
+            let key = p.display().to_string();
+            if p.is_file() {
+                let raw = std::fs::read_to_string(p).map_err(|e| format!("读取 {} 失败: {e}", p.display()))?;
+                entry.files.insert(
+                    key,
+                    StashedFile {
+                        existed: true,
+                        original_content: raw,
+                    },
+                );
+            } else {
+                entry.files.insert(
+                    key,
+                    StashedFile {
+                        existed: false,
+                        original_content: String::new(),
+                    },
+                );
+            }
+        }
+    }
+
+    // 复用或签发专属分级子密钥（若网关启用子密钥机制）
+    let token = if let Some(tok) = entry.subkey_token.clone().filter(|t| !t.is_empty()) {
+        tok
+    } else {
+        let (rec, tok) = ctx
+            .subkeys
+            .create(format!("client:{id}"), Vec::new(), Vec::new(), 0, None)
+            .map_err(|e| format!("签发专属子密钥失败: {e}"))?;
+        entry.subkey_id = Some(rec.id);
+        entry.subkey_token = Some(tok.clone());
+        tok
+    };
+    entry.connected_at = now_secs();
+    entry.gateway_base = base.clone();
+
+    match id {
+        "claude" => patch_claude_settings(&paths[0], &base, &token)?,
+        "codex" => patch_codex_files(&paths[0], &paths[1], &base, &token)?,
+        "gemini" => patch_gemini_files(&paths[0], &paths[1], &base, &token)?,
+        "opencode" => patch_opencode_json(&paths[0], &base, &token)?,
+        "qwen" => patch_qwen_json(&paths[0], &base, &token)?,
+        "cline" => patch_cline_json(&paths[0], &base, &token)?,
+        _ => return Err(format!("未知客户端: {id}")),
+    }
+
+    save_stash(&cfg_dir, &stash)?;
+    scan_clients(ctx)
+        .into_iter()
+        .find(|c| c.id == id)
+        .ok_or_else(|| "接入后状态读取失败".into())
+}
+
+/// 一键断开客户端：把备份的修改前文件无损恢复（若原文件本不存在则删除），并吊销临时子密钥。
+pub fn disconnect_client(ctx: &Ctx, id: &str) -> Result<ClientInfo, String> {
+    let cfg_dir = ctx.config_dir();
+    let mut stash = load_stash(&cfg_dir);
+    let Some(entry) = stash.clients.remove(id) else {
+        return Err(format!("客户端 {id} 尚未记录备份，无需断开"));
+    };
+    for (path_str, bak) in entry.files {
+        let p = PathBuf::from(&path_str);
+        if bak.existed {
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(&p, bak.original_content)
+                .map_err(|e| format!("还原 {} 失败: {e}", p.display()))?;
+        } else if p.exists() {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    if let Some(sk_id) = entry.subkey_id {
+        let _ = ctx.subkeys.delete(&sk_id);
+    }
+    save_stash(&cfg_dir, &stash)?;
+    scan_clients(ctx)
+        .into_iter()
+        .find(|c| c.id == id)
+        .ok_or_else(|| "还原后状态读取失败".into())
+}
+
+fn read_json_obj(path: &Path) -> Result<serde_json::Map<String, Value>, String> {
+    if !path.is_file() {
+        return Ok(serde_json::Map::new());
+    }
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
+    if raw.trim().is_empty() {
+        return Ok(serde_json::Map::new());
+    }
+    match serde_json::from_str::<Value>(&raw) {
+        Ok(Value::Object(m)) => Ok(m),
+        Ok(_) => Err(format!("{} 根元素必须是 JSON 对象", path.display())),
+        Err(e) => Err(format!("解析 {} 失败: {e}", path.display())),
+    }
+}
+
+fn write_json_obj(path: &Path, obj: &serde_json::Map<String, Value>) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+    }
+    let text = serde_json::to_string_pretty(&Value::Object(obj.clone())).map_err(|e| e.to_string())?;
+    std::fs::write(path, text).map_err(|e| format!("写入 {} 失败: {e}", path.display()))
+}
+
+fn patch_claude_settings(path: &Path, base: &str, token: &str) -> Result<(), String> {
+    let mut root = read_json_obj(path)?;
+    let env_val = root.entry("env").or_insert_with(|| json!({}));
+    if !env_val.is_object() {
+        *env_val = json!({});
+    }
+    if let Some(env) = env_val.as_object_mut() {
+        env.insert("ANTHROPIC_BASE_URL".into(), json!(base));
+        env.insert("ANTHROPIC_AUTH_TOKEN".into(), json!(token));
+        env.insert("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(), json!("1"));
+    }
+    write_json_obj(path, &root)
+}
+
+fn patch_codex_files(config_toml: &Path, auth_json: &Path, base: &str, token: &str) -> Result<(), String> {
+    if let Some(parent) = config_toml.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let raw_toml = std::fs::read_to_string(config_toml).unwrap_or_default();
+    let mut doc: toml_edit::DocumentMut = raw_toml
+        .parse()
+        .unwrap_or_else(|_| toml_edit::DocumentMut::new());
+    doc["model_provider"] = toml_edit::value("relay");
+    if doc.get("model_providers").and_then(|v| v.as_table()).is_none() {
+        doc["model_providers"] = toml_edit::Item::Table(toml_edit::Table::new());
+    }
+    let mut tbl = toml_edit::Table::new();
+    tbl["name"] = toml_edit::value("Relay Gateway");
+    tbl["base_url"] = toml_edit::value(format!("{base}/v1"));
+    tbl["wire_api"] = toml_edit::value("responses");
+    tbl["env_key"] = toml_edit::value("OPENAI_API_KEY");
+    doc["model_providers"]["relay"] = toml_edit::Item::Table(tbl);
+    std::fs::write(config_toml, doc.to_string()).map_err(|e| format!("写入 config.toml 失败: {e}"))?;
+
+    let mut auth = read_json_obj(auth_json)?;
+    auth.insert("OPENAI_API_KEY".into(), json!(token));
+    write_json_obj(auth_json, &auth)
+}
+
+fn patch_gemini_files(env_path: &Path, settings_path: &Path, base: &str, token: &str) -> Result<(), String> {
+    if let Some(parent) = env_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let existing = std::fs::read_to_string(env_path).unwrap_or_default();
+    let mut lines: Vec<String> = existing
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            !t.starts_with("GOOGLE_GEMINI_BASE_URL=") && !t.starts_with("GEMINI_API_KEY=")
+        })
+        .map(str::to_string)
+        .collect();
+    lines.push(format!("GOOGLE_GEMINI_BASE_URL={base}"));
+    lines.push(format!("GEMINI_API_KEY={token}"));
+    std::fs::write(env_path, lines.join("\n") + "\n").map_err(|e| format!("写入 .env 失败: {e}"))?;
+
+    let mut st = read_json_obj(settings_path)?;
+    let sec = st.entry("security").or_insert_with(|| json!({}));
+    if let Some(so) = sec.as_object_mut() {
+        let auth = so.entry("auth").or_insert_with(|| json!({}));
+        if let Some(ao) = auth.as_object_mut() {
+            ao.insert("selectedType".into(), json!("gemini-api-key"));
+        }
+    }
+    write_json_obj(settings_path, &st)
+}
+
+fn patch_opencode_json(path: &Path, base: &str, token: &str) -> Result<(), String> {
+    let mut root = read_json_obj(path)?;
+    let prov = root.entry("provider").or_insert_with(|| json!({}));
+    if let Some(pm) = prov.as_object_mut() {
+        pm.insert(
+            "relay".into(),
+            json!({
+                "npm": "@ai-sdk/openai-compatible",
+                "name": "Relay Gateway",
+                "options": {
+                    "baseURL": format!("{base}/v1"),
+                    "apiKey": token,
+                }
+            }),
+        );
+    }
+    write_json_obj(path, &root)
+}
+
+fn patch_qwen_json(path: &Path, base: &str, token: &str) -> Result<(), String> {
+    let mut root = read_json_obj(path)?;
+    let env = root.entry("env").or_insert_with(|| json!({}));
+    if let Some(em) = env.as_object_mut() {
+        em.insert("OPENAI_BASE_URL".into(), json!(format!("{base}/v1")));
+        em.insert("OPENAI_API_KEY".into(), json!(token));
+    }
+    let sec = root.entry("security").or_insert_with(|| json!({}));
+    if let Some(so) = sec.as_object_mut() {
+        let auth = so.entry("auth").or_insert_with(|| json!({}));
+        if let Some(ao) = auth.as_object_mut() {
+            ao.insert("selectedType".into(), json!("openai"));
+        }
+    }
+    write_json_obj(path, &root)
+}
+
+fn patch_cline_json(path: &Path, base: &str, token: &str) -> Result<(), String> {
+    let mut root = read_json_obj(path)?;
+    root.insert("lastUsedProvider".into(), json!("openai-compatible"));
+    let provs = root.entry("providers").or_insert_with(|| json!({}));
+    if let Some(pm) = provs.as_object_mut() {
+        pm.insert(
+            "openai-compatible".into(),
+            json!({
+                "settings": {
+                    "provider": "openai-compatible",
+                    "baseUrl": format!("{base}/v1"),
+                    "apiKey": token,
+                    "model": "claude-sonnet-4-6"
+                },
+                "tokenSource": "manual"
+            }),
+        );
+    }
+    write_json_obj(path, &root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn claude_and_codex_wiring_stash_and_restore_roundtrip() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "gw_wire_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let home = tmp.join("home");
+        let cfg_dir = tmp.join("cfg");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+
+        let orig_claude = "{\n  \"theme\": \"dark\",\n  \"env\": {\n    \"FOO\": \"bar\"\n  }\n}";
+        let orig_codex_toml = "# keep comment\nmodel = \"gpt-5\"\n";
+        std::fs::write(home.join(".claude/settings.json"), orig_claude).unwrap();
+        std::fs::write(home.join(".codex/config.toml"), orig_codex_toml).unwrap();
+
+        let cfg_file = cfg_dir.join("gateway_config.json");
+        std::fs::write(&cfg_file, "{\"listen\":\"127.0.0.1:8788\",\"groups\":{}}").unwrap();
+
+        std::env::set_var("GW_WIRING_HOME", &home);
+        let ctx = crate::app::App::new(crate::app::AppConfig {
+            config_path: cfg_file,
+            checkin_config: cfg_dir.join("checkin_config.json"),
+            checkin_state: cfg_dir.join("checkin_state.json"),
+            proxy_db: cfg_dir.join("proxy.db"),
+            caps_dir: cfg_dir.join("caps"),
+            listen: "127.0.0.1:8788".into(),
+        })
+        .unwrap();
+
+        let c1 = connect_client(&ctx, "claude").unwrap();
+        assert_eq!(c1.status, "connected");
+        let patched_claude = std::fs::read_to_string(home.join(".claude/settings.json")).unwrap();
+        assert!(patched_claude.contains("http://127.0.0.1:8788"));
+        assert!(patched_claude.contains("ck_"));
+        assert!(patched_claude.contains("\"FOO\": \"bar\""));
+
+        let c2 = connect_client(&ctx, "codex").unwrap();
+        assert_eq!(c2.status, "connected");
+        let patched_toml = std::fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+        assert!(patched_toml.contains("# keep comment"));
+        assert!(patched_toml.contains("model_provider = \"relay\""));
+        assert!(patched_toml.contains("http://127.0.0.1:8788/v1"));
+
+        let d1 = disconnect_client(&ctx, "claude").unwrap();
+        assert_eq!(d1.status, "disconnected");
+        assert_eq!(
+            std::fs::read_to_string(home.join(".claude/settings.json")).unwrap(),
+            orig_claude
+        );
+
+        let d2 = disconnect_client(&ctx, "codex").unwrap();
+        assert_eq!(d2.status, "disconnected");
+        assert_eq!(
+            std::fs::read_to_string(home.join(".codex/config.toml")).unwrap(),
+            orig_codex_toml
+        );
+        assert!(!home.join(".codex/auth.json").exists());
+
+        std::env::remove_var("GW_WIRING_HOME");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
