@@ -1670,10 +1670,16 @@ impl SubStore {
                 }
             }
             let session_url = acct
-                .domain
+                .base_url_override
                 .as_deref()
-                .filter(|d| !d.is_empty() && !d.contains("api.githubcopilot.com") && !d.starts_with("http"))
-                .map(|host| format!("https://api.{host}/copilot_internal/v2/token"))
+                .filter(|b| !b.trim().is_empty())
+                .map(|b| format!("{}/copilot_internal/v2/token", b.trim_end_matches('/')))
+                .or_else(|| {
+                    acct.domain
+                        .as_deref()
+                        .filter(|d| !d.is_empty() && !d.contains("api.githubcopilot.com") && !d.starts_with("http"))
+                        .map(|host| format!("https://api.{host}/copilot_internal/v2/token"))
+                })
                 .unwrap_or_else(|| COPILOT_SESSION_URL.to_string());
             let resp = client
                 .get(&session_url)
