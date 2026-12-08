@@ -26,6 +26,7 @@ export function SubscriptionsPage({
 }) {
   const [data, setData] = useState<SubsListResponse | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [checkinRes, setCheckinRes] = useState<Record<string, any[]>>({});
 
   const [loginFlow, setLoginFlow] = useState<LoginFlowStatus | null>(null);
   const [callbackInput, setCallbackInput] = useState('');
@@ -202,6 +203,25 @@ export function SubscriptionsPage({
     }
   };
 
+  const handleCheckinProvider = async (providerId: string) => {
+    setBusyId(`ck:${providerId}`);
+    try {
+      const r = await post<any>(`/api/subs/${encodeURIComponent(providerId)}/checkin`, {});
+      const list = r.results || [];
+      setCheckinRes((prev) => ({ ...prev, [providerId]: list }));
+      const s = r.summary || {};
+      onToast(
+        `${providerId} 签到/活动完成：成功 ${s.success || 0} / 已领 ${s.already || 0} / 失败 ${s.fail || 0}`,
+        (s.fail || 0) > 0 ? 'warn' : 'ok'
+      );
+      await load();
+    } catch (e: any) {
+      onToast(e?.message || '签到执行失败', 'bad');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   return (
     <div className="space-y-4">
       <div className="glass flex flex-wrap items-center justify-between gap-3 rounded-2xl p-4">
@@ -323,7 +343,55 @@ export function SubscriptionsPage({
                 <KeyRound className="h-3.5 w-3.5" />
                 手动导入 Token
               </button>
+              {['workbuddy', 'workbuddy_intl', 'trae', 'qoder', 'codearts', 'doubao'].includes(p.id) &&
+                p.accounts.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={busyId === `ck:${p.id}`}
+                    onClick={() => void handleCheckinProvider(p.id)}
+                    className="inline-flex h-7 items-center gap-1 rounded-lg bg-amber-500/15 px-2.5 text-[11.5px] font-medium text-amber-600 hover:bg-amber-500/25 dark:text-amber-400"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    {busyId === `ck:${p.id}` ? '执行中…' : '签到 & 领活动'}
+                  </button>
+                )}
             </div>
+
+            {checkinRes[p.id] && checkinRes[p.id].length > 0 && (
+              <div className="space-y-1 rounded-lg border border-hairline/60 bg-elevated/50 p-2 text-[11px]">
+                {checkinRes[p.id].map((r: any) => (
+                  <div key={r.account_id} className="space-y-0.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium text-ink">{r.account}</span>
+                      <Pill
+                        tone={
+                          r.status === 'success'
+                            ? 'ok'
+                            : r.status === 'already' || r.status === 'skip'
+                              ? 'neutral'
+                              : 'bad'
+                        }
+                      >
+                        {r.status}
+                      </Pill>
+                    </div>
+                    <div className="text-muted">{r.message}</div>
+                    {Array.isArray(r.activities) && r.activities.length > 0 && (
+                      <div className="flex flex-wrap gap-1 pt-0.5">
+                        {r.activities.map((act: any, idx: number) => (
+                          <span
+                            key={idx}
+                            className="rounded border border-hairline/60 px-1.5 py-0.5 font-mono text-[10px] text-muted"
+                          >
+                            {act.kind}: {act.message}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
 
             {p.accounts.length > 0 && (
               <div className="space-y-1.5 rounded-xl bg-black/[0.025] p-2 dark:bg-white/[0.03]">

@@ -28,7 +28,11 @@ pub struct RandomCheckinDayRecord {
     pub hhmm: String,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RandomCheckinConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -36,9 +40,32 @@ pub struct RandomCheckinConfig {
     pub skip_on_risk_control: bool,
     #[serde(default)]
     pub apply_to_relay_sites: bool,
+    #[serde(default = "default_true")]
+    pub wb_travel: bool,
+    #[serde(default = "default_true")]
+    pub wb_lottery: bool,
+    #[serde(default = "default_true")]
+    pub wb_tasks: bool,
+    #[serde(default = "default_true")]
+    pub include_activities: bool,
     /// `YYYY-MM-DD -> platform:id -> record`
     #[serde(default)]
     pub records: HashMap<String, HashMap<String, RandomCheckinDayRecord>>,
+}
+
+impl Default for RandomCheckinConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            skip_on_risk_control: false,
+            apply_to_relay_sites: false,
+            wb_travel: true,
+            wb_lottery: true,
+            wb_tasks: true,
+            include_activities: true,
+            records: HashMap::new(),
+        }
+    }
 }
 
 pub struct RandomCheckinStore {
@@ -112,8 +139,11 @@ pub fn looks_like_risk_control(msg: &str) -> bool {
     msg.contains("风控")
         || msg.contains("验证")
         || msg.contains("异常")
+        || msg.contains("绑定的账户数量已达上限")
         || lower.contains("risk")
         || lower.contains("captcha")
+        || lower.contains("blocked")
+        || lower.contains("not able to authenticate")
         || lower.contains("403")
         || lower.contains("11128")
         || lower.contains("cf_")

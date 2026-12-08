@@ -497,7 +497,7 @@ export function RandomCheckinAndPythonRescueCard({
             </div>
           </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <AppleSwitch
             checked={!!rc?.enabled}
             onChange={async (v) => {
@@ -520,15 +520,32 @@ export function RandomCheckinAndPythonRescueCard({
             className="btn-apple-secondary px-2.5 py-1 text-[11.5px]"
             onClick={async () => {
               try {
-                const r = await post<any>('/api/checkin/random', { action: 'run_due' });
+                const r = await post<any>('/api/checkin/random', { action: 'run_due', force_now: false });
                 setPyOut(JSON.stringify(r.results, null, 2));
-                onToast('已按防风控排期执行到期签到');
+                onToast('已按防风控排期执行到期签到与活动');
+                void load();
               } catch (e: any) {
                 onToast(e?.message || '执行失败', 'bad');
               }
             }}
           >
-            执行到期订阅签到
+            执行到期签到与活动
+          </button>
+          <button
+            type="button"
+            className="btn-apple-primary px-2.5 py-1 text-[11.5px]"
+            onClick={async () => {
+              try {
+                const r = await post<any>('/api/checkin/random', { action: 'run_due', force_now: true });
+                setPyOut(JSON.stringify(r.results, null, 2));
+                onToast(`全员签到与活动完成（${(r.results || []).length} 个账号）`);
+                void load();
+              } catch (e: any) {
+                onToast(e?.message || '执行失败', 'bad');
+              }
+            }}
+          >
+            立即全部签到 & 领活动
           </button>
           <button
             type="button"
@@ -546,6 +563,31 @@ export function RandomCheckinAndPythonRescueCard({
             运行 Python CDP 救号 (auto_rescue)
           </button>
         </div>
+      </div>
+      <div className="flex flex-wrap items-center gap-4 text-[11.5px] text-muted">
+        {[
+          ['include_activities', '全平台活动扫描 (Qoder/CodeArts/WB)'],
+          ['wb_travel', 'WorkBuddy 巡游 (Travel)'],
+          ['wb_lottery', 'WorkBuddy 盲盒抽奖'],
+          ['wb_tasks', 'WorkBuddy 成长任务'],
+        ].map(([key, label]) => (
+          <label key={key} className="inline-flex cursor-pointer items-center gap-1.5">
+            <input
+              type="checkbox"
+              checked={rc ? rc[key] !== false : true}
+              onChange={async (e) => {
+                try {
+                  await post('/api/checkin/random', { action: 'save', [key]: e.target.checked });
+                  void load();
+                } catch (err: any) {
+                  if (String(err?.message).includes('401')) onAskKey();
+                  onToast(err?.message || '保存设置失败', 'bad');
+                }
+              }}
+            />
+            <span className="text-ink">{label}</span>
+          </label>
+        ))}
       </div>
       {rc?.plans && Object.keys(rc.plans).length > 0 && (
         <div className="rounded-lg border border-hairline/60 bg-elevated/50 p-2 text-[11px]">

@@ -115,6 +115,7 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/subs/{provider}/accounts/{id}/tags", post(admin::subs_set_tags))
         .route("/subs/{provider}/accounts/{id}/refresh", post(admin::subs_refresh_account))
         .route("/subs/{provider}/probe-11128", post(admin::subs_probe_11128))
+        .route("/subs/{provider}/checkin", post(admin::subs_run_checkin))
         .route("/subs/export", get(admin::subs_export))
         .route("/subs/import-batch", post(admin::subs_import_batch))
         .route("/subs/decode-jwt", post(admin::subs_decode_jwt))

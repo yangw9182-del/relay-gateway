@@ -1,0 +1,1429 @@
+//! 订阅反代池原生自动签到与活动领取引擎（WorkBuddy 签到+成长中心三活动、Trae 签到、Qoder Campaigns 全活动、CodeArts Ops、Doubao）。
+//!
+//! 设计原则：
+//! - 严格按需无状态：不驻留后台线程与内存缓存，仅在手动触发或随机错峰调度到达窗口时调用一次。
+//! - 防风控合规：
+//!   1. WorkBuddy (CN / Intl)：带版本 UA (`WorkBuddy/5.8.4`) + 账号级稳定 `X-Machine-ID`/`X-Session-ID`，严禁带 `X-Refresh-Token`；
+//!   2. Trae (CN / SOLO)：持久化同账号设备指纹 (`x-device-id`/`x-market-user-id`/`vscode-sessionid`)，先 `status` 预检再 `claim`；
+//!   3. Qoder：严格使用最小鉴权四件套请求头（不带 `Cosy-Machine*` 指纹头族），多活动间随机 0.9–1.8s 抖动，遇 `BLOCKED` 立即停手不重撞。
+
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::extra_providers::{
+    codearts_parse_creds, decode_jwt_claims, doubao_run_checkin, sign_codearts_request,
+    CODEARTS_OPS_CLAIM_PATH, CODEARTS_OPS_CONFIRM_PATH, CODEARTS_OPS_DELIVERY_PATH,
+    CODEARTS_SNAP_HOST,
+};
+use crate::subscriptions::SubAccount;
+use crate::trae_auth::{random_hex, DeviceCredential};
+
+const WB_BASE_CN: &str = "https://www.codebuddy.cn";
+const WB_BASE_INTL: &str = "https://www.workbuddy.ai";
+const WB_DESKTOP_UA: &str = "WorkBuddy/5.8.4";
+const WB_LOTTERY_MAX_DRAWS: usize = 20;
+
+const TRAE_STATUS_URL: &str = "https://api.trae.cn/trae/api/v2/ug/checkin_credits/status";
+const TRAE_CLAIM_URL: &str = "https://api.trae.cn/trae/api/v2/ug/checkin_credits/claim";
+
+const QODER_OPEN_API_BASE: &str = "https://openapi.qoder.com.cn";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CheckinActivitiesConfig {
+    pub wb_travel: bool,
+    pub wb_lottery: bool,
+    pub wb_tasks: bool,
+    pub include_activities: bool,
+}
+
+impl Default for CheckinActivitiesConfig {
+    fn default() -> Self {
+        Self {
+            wb_travel: true,
+            wb_lottery: true,
+            wb_tasks: true,
+            include_activities: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ActivityItemResult {
+    pub kind: String,
+    pub status: String, // "success" | "already" | "skip" | "fail"
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reward: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AccountCheckinResult {
+    pub provider: String,
+    pub account_id: String,
+    pub account: String,
+    pub status: String, // "success" | "already" | "skip" | "fail"
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reward: Option<f64>,
+    #[serde(default)]
+    pub activities: Vec<ActivityItemResult>,
+    pub risk_control: bool,
+    #[serde(skip_serializing)]
+    pub needs_refresh: bool,
+}
+
+fn dig<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    if let Some(obj) = v.as_object() {
+        for &k in keys {
+            if let Some(val) = obj.get(k) {
+                return Some(val);
+            }
+        }
+        if let Some(data) = obj.get("data") {
+            return dig(data, keys);
+        }
+    }
+    None
+}
+
+fn val_str(v: Option<&Value>) -> String {
+    v.and_then(Value::as_str).unwrap_or("").trim().to_string()
+}
+
+fn val_num(v: Option<&Value>) -> Option<f64> {
+    let v = v?;
+    match v {
+        Value::Bool(_) => None,
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+fn val_truthy(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
+        Some(Value::String(s)) => {
+            let l = s.trim().to_ascii_lowercase();
+            matches!(l.as_str(), "1" | "true" | "yes" | "ok")
+        }
+        _ => false,
+    }
+}
+
+fn deep_find<'a>(v: &'a Value, keys: &[&str], depth: usize) -> Option<&'a Value> {
+    if depth > 6 {
+        return None;
+    }
+    match v {
+        Value::Object(map) => {
+            for &k in keys {
+                if let Some(val) = map.get(k) {
+                    return Some(val);
+                }
+            }
+            map.values().find_map(|child| deep_find(child, keys, depth + 1))
+        }
+        Value::Array(arr) => arr.iter().find_map(|child| deep_find(child, keys, depth + 1)),
+        _ => None,
+    }
+}
+
+fn sha256_hex_16(input: &str) -> String {
+    let digest = Sha256::digest(input.as_bytes());
+    digest[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+async fn polite_jitter_ms(min_ms: u64, span_ms: u64) {
+    let entropy = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(17);
+    let delay = min_ms + (entropy % span_ms.max(1));
+    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// ① WorkBuddy (CN & Intl)：每日签到 + 成长中心（巡游 Travel / 盲盒 Lottery / 任务 Tasks）
+// ════════════════════════════════════════════════════════════════════════════
+
+pub fn wb_billing_headers(acct: &SubAccount) -> Vec<(&'static str, String)> {
+    let mut h = vec![
+        ("authorization", format!("Bearer {}", acct.access_token)),
+        ("user-agent", WB_DESKTOP_UA.to_string()),
+        ("content-type", "application/json".to_string()),
+    ];
+    let uid = acct.user_id.as_deref().unwrap_or("").trim();
+    if uid.is_empty() {
+        h.push(("x-no-user-id", "1".to_string()));
+    } else {
+        h.push(("x-user-id", uid.to_string()));
+        h.push(("x-machine-id", sha256_hex_16(&format!("wb-fingerprint:machine:{uid}"))));
+        h.push(("x-session-id", sha256_hex_16(&format!("wb-fingerprint:session:{uid}"))));
+    }
+    if let Some(dom) = acct.domain.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        h.push(("x-domain", dom.to_string()));
+    }
+    h
+}
+
+async fn wb_http_json(
+    client: &Client,
+    method: &str,
+    url: &str,
+    headers: &[(&'static str, String)],
+    body: Option<&Value>,
+) -> (u16, Option<Value>, String) {
+    let mut req = if method == "GET" {
+        client.get(url)
+    } else {
+        client.post(url)
+    };
+    for (k, v) in headers {
+        req = req.header(*k, v);
+    }
+    if let Some(b) = body {
+        req = req.json(b);
+    } else if method != "GET" {
+        req = req.body("{}");
+    }
+    match req.send().await {
+        Ok(resp) => {
+            let st = resp.status().as_u16();
+            let raw = resp.text().await.unwrap_or_default();
+            let parsed = serde_json::from_str::<Value>(&raw).ok();
+            (st, parsed, raw)
+        }
+        Err(e) => (0, None, e.to_string()),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WbTravelState {
+    Idle,
+    InTransit,
+    Arrived,
+}
+
+pub fn classify_wb_travel(b: &Value) -> WbTravelState {
+    if val_truthy(deep_find(b, &["arrived", "is_arrived", "has_arrived"], 0)) {
+        return WbTravelState::Arrived;
+    }
+    let has_record = deep_find(b, &["record_id", "recordId"], 0).is_some_and(|v| !v.is_null());
+    let has_dest = deep_find(b, &["destination"], 0).is_some_and(|v| !v.is_null());
+    let travel_status = deep_find(b, &["trip_status", "travel_status"], 0)
+        .map(|v| val_str(Some(v)).to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let status_low = travel_status
+        .clone()
+        .or_else(|| {
+            deep_find(b, &["status"], 0)
+                .map(|v| val_str(Some(v)).to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
+    let idle_override = travel_status
+        .as_deref()
+        .is_some_and(|s| matches!(s, "idle" | "none" | "finished" | "completed" | "ended"));
+    let traveling = !idle_override
+        && (has_record
+            || has_dest
+            || matches!(status_low.as_str(), "traveling" | "in_transit" | "running" | "ongoing"));
+    if traveling {
+        WbTravelState::InTransit
+    } else {
+        WbTravelState::Idle
+    }
+}
+
+async fn wb_growth_travel(
+    client: &Client,
+    base: &str,
+    headers: &[(&'static str, String)],
+) -> ActivityItemResult {
+    let g = format!("{base}/v2/activity/growth/buddy/travel");
+    let (st, body, raw) = wb_http_json(client, "GET", &format!("{g}/status"), headers, None).await;
+    if st == 401 {
+        return ActivityItemResult {
+            kind: "travel".into(),
+            status: "fail".into(),
+            message: "登录态失效 (401)".into(),
+            reward: None,
+        };
+    }
+    let Some(b) = body.filter(|v| v.is_object() && (200..300).contains(&st)) else {
+        return ActivityItemResult {
+            kind: "travel".into(),
+            status: "fail".into(),
+            message: format!("travel/status HTTP {st}: {}", truncate_str(&raw, 80)),
+            reward: None,
+        };
+    };
+
+    let record_id = deep_find(&b, &["record_id", "recordId"], 0)
+        .filter(|v| !v.is_null())
+        .cloned();
+    let mut claim_reward = None;
+    let mut claim_msg = String::new();
+
+    match classify_wb_travel(&b) {
+        WbTravelState::InTransit => {
+            let dest = val_str(deep_find(&b, &["destination", "name", "target"], 0));
+            return ActivityItemResult {
+                kind: "travel".into(),
+                status: "skip".into(),
+                message: if dest.is_empty() {
+                    "旅行在途".into()
+                } else {
+                    format!("旅行在途（{dest}）")
+                },
+                reward: None,
+            };
+        }
+        WbTravelState::Idle => {}
+        WbTravelState::Arrived => {
+            let claim_body = match &record_id {
+                Some(r) => json!({ "record_id": r }),
+                None => json!({}),
+            };
+            let (st1, b1, _r1) =
+                wb_http_json(client, "POST", &format!("{g}/claim"), headers, Some(&claim_body)).await;
+            if (200..=201).contains(&st1) {
+                claim_reward = b1.as_ref().and_then(|v| {
+                    val_num(dig(
+                        v,
+                        &["reward", "credits", "credit", "points", "amount", "energy"],
+                    ))
+                });
+                claim_msg = match claim_reward {
+                    Some(rw) => format!("领奖+{rw}"),
+                    None => "已领奖".into(),
+                };
+            } else {
+                claim_msg = format!("claim HTTP {st1}");
+            }
+        }
+    }
+
+    // 出发（先读 config 取默认目的地，不阻塞 depart）
+    let (_, cfg_b, _) = wb_http_json(client, "GET", &format!("{g}/config"), headers, None).await;
+    let dest = cfg_b
+        .as_ref()
+        .and_then(|v| dig(v, &["destination", "destinations", "name", "target"]).cloned())
+        .map(|v| match v {
+            Value::Array(a) => a.into_iter().next().unwrap_or(Value::Null),
+            other => other,
+        });
+    let depart_body = match &dest {
+        Some(d) if !d.is_null() => json!({ "destination": d }),
+        _ => json!({}),
+    };
+    let (st3, _, _) =
+        wb_http_json(client, "POST", &format!("{g}/depart"), headers, Some(&depart_body)).await;
+    let ok = (200..=201).contains(&st3);
+    let dest_s = dest.as_ref().map(|d| val_str(Some(d))).unwrap_or_default();
+    let msg = match (claim_msg.is_empty(), ok) {
+        (true, true) => {
+            if dest_s.is_empty() {
+                "已出发".into()
+            } else {
+                format!("已出发（{dest_s}）")
+            }
+        }
+        (true, false) => format!("出发失败 (HTTP {st3})"),
+        (false, true) => {
+            if dest_s.is_empty() {
+                format!("{claim_msg}，已再次出发")
+            } else {
+                format!("{claim_msg}，已出发（{dest_s}）")
+            }
+        }
+        (false, false) => format!("{claim_msg}；出发失败 (HTTP {st3})"),
+    };
+    ActivityItemResult {
+        kind: "travel".into(),
+        status: if ok || claim_reward.is_some() {
+            "success".into()
+        } else {
+            "fail".into()
+        },
+        message: msg,
+        reward: claim_reward,
+    }
+}
+
+async fn wb_growth_lottery(
+    client: &Client,
+    base: &str,
+    headers: &[(&'static str, String)],
+) -> ActivityItemResult {
+    let g = format!("{base}/v2/activity/growth/lottery");
+    let (st, body, raw) = wb_http_json(client, "GET", &format!("{g}/chances"), headers, None).await;
+    let Some(b) = body.filter(|v| v.is_object() && (200..300).contains(&st)) else {
+        return ActivityItemResult {
+            kind: "lottery".into(),
+            status: "fail".into(),
+            message: format!("lottery/chances HTTP {st}: {}", truncate_str(&raw, 80)),
+            reward: None,
+        };
+    };
+    let balance = dig(&b, &["balance", "chances", "count", "remain"]).and_then(|v| match v {
+        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f.round() as i64)),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    });
+    let Some(mut rem) = balance.filter(|&n| n > 0) else {
+        return ActivityItemResult {
+            kind: "lottery".into(),
+            status: "skip".into(),
+            message: "无可用盲盒抽奖次数".into(),
+            reward: None,
+        };
+    };
+    let mut draws = 0usize;
+    let mut total_reward = 0.0;
+    let mut has_num_reward = false;
+    while rem > 0 && draws < WB_LOTTERY_MAX_DRAWS {
+        if draws > 0 {
+            polite_jitter_ms(220, 200).await;
+        }
+        let (st_d, b_d, _) = wb_http_json(client, "POST", &format!("{g}/draw"), headers, None).await;
+        if !(200..=201).contains(&st_d) {
+            break;
+        }
+        draws += 1;
+        if let Some(rw) = b_d
+            .as_ref()
+            .and_then(|v| val_num(dig(v, &["reward", "credits", "points", "amount"])))
+        {
+            total_reward += rw;
+            has_num_reward = true;
+        }
+        rem -= 1;
+    }
+    if draws == 0 {
+        return ActivityItemResult {
+            kind: "lottery".into(),
+            status: "fail".into(),
+            message: "lottery/draw 调用失败".into(),
+            reward: None,
+        };
+    }
+    ActivityItemResult {
+        kind: "lottery".into(),
+        status: "success".into(),
+        message: if has_num_reward {
+            format!("抽取 {draws} 次（共获 +{total_reward}）")
+        } else {
+            format!("抽取 {draws} 次")
+        },
+        reward: has_num_reward.then_some(total_reward),
+    }
+}
+
+async fn wb_growth_tasks(
+    client: &Client,
+    base: &str,
+    headers: &[(&'static str, String)],
+) -> ActivityItemResult {
+    let g = format!("{base}/v2/activity/growth/tasks");
+    let (st, body, raw) = wb_http_json(client, "GET", &g, headers, None).await;
+    let Some(b) = body.filter(|v| v.is_object() && (200..300).contains(&st)) else {
+        return ActivityItemResult {
+            kind: "tasks".into(),
+            status: "fail".into(),
+            message: format!("tasks HTTP {st}: {}", truncate_str(&raw, 80)),
+            reward: None,
+        };
+    };
+    let tasks = dig(&b, &["tasks", "list", "records", "items", "task_list", "taskList"])
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut claimed = 0usize;
+    let mut skipped = 0usize;
+    for t in tasks {
+        let Some(obj) = t.as_object() else {
+            continue;
+        };
+        if !val_truthy(obj.get("has_reward").or_else(|| obj.get("hasReward"))) {
+            continue;
+        }
+        let accept_status = obj
+            .get("accept_status")
+            .filter(|v| !v.is_null())
+            .or_else(|| obj.get("acceptStatus"))
+            .or_else(|| obj.get("status"))
+            .map(|v| match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .unwrap_or_default();
+        if matches!(
+            accept_status.trim(),
+            "1" | "2" | "claimed" | "accepted" | "已领取" | "true" | "True"
+        ) {
+            skipped += 1;
+            continue;
+        }
+        let code = obj
+            .get("task_code")
+            .or_else(|| obj.get("taskCode"))
+            .or_else(|| obj.get("code"))
+            .filter(|v| !v.is_null())
+            .cloned();
+        let req_body = match code {
+            Some(c) => json!({ "task_code": c }),
+            None => json!({}),
+        };
+        let (st_a, _, _) =
+            wb_http_json(client, "POST", &format!("{g}/accept"), headers, Some(&req_body)).await;
+        if (200..=201).contains(&st_a) {
+            claimed += 1;
+        }
+    }
+    if claimed == 0 {
+        return ActivityItemResult {
+            kind: "tasks".into(),
+            status: "skip".into(),
+            message: format!("无待领任务奖励（已领 {skipped} 项）"),
+            reward: None,
+        };
+    }
+    ActivityItemResult {
+        kind: "tasks".into(),
+        status: "success".into(),
+        message: format!("领取 {claimed} 项成长任务奖励"),
+        reward: None,
+    }
+}
+
+async fn run_workbuddy(
+    client: &Client,
+    provider: &str,
+    acct: &SubAccount,
+    cfg: &CheckinActivitiesConfig,
+) -> AccountCheckinResult {
+    let is_intl = provider == "workbuddy_intl";
+    let (primary_base, alt_base) = if is_intl {
+        (WB_BASE_INTL, WB_BASE_CN)
+    } else {
+        (WB_BASE_CN, WB_BASE_INTL)
+    };
+    let headers = wb_billing_headers(acct);
+
+    // ① 预检是否已签到
+    let mut active_base = primary_base;
+    let (st_pre, b_pre, _) = wb_http_json(
+        client,
+        "GET",
+        &format!("{primary_base}/v2/billing/meter/checkin-activity-status"),
+        &headers,
+        None,
+    )
+    .await;
+    let (st_pre, b_pre) = if st_pre == 404 {
+        wb_http_json(
+            client,
+            "GET",
+            &format!("{primary_base}/v2/billing/meter/checkin-status"),
+            &headers,
+            None,
+        )
+        .await
+        .into_01()
+    } else {
+        (st_pre, b_pre)
+    };
+    if st_pre == 401 {
+        return AccountCheckinResult {
+            provider: provider.to_string(),
+            account_id: acct.id.clone(),
+            account: acct.label.clone(),
+            status: "fail".into(),
+            message: "登录态失效 (401)".into(),
+            reward: None,
+            activities: Vec::new(),
+            risk_control: false,
+            needs_refresh: true,
+        };
+    }
+    let already_pre = b_pre.as_ref().is_some_and(|b| {
+        val_truthy(dig(
+            b,
+            &["checked_in", "checkedIn", "today_checked_in", "todayCheckedIn", "signed"],
+        )) || val_str(dig(b, &["status"])).eq_ignore_ascii_case("already")
+    });
+
+    let (mut status, mut message, mut reward, needs_refresh) = if already_pre {
+        ("already".to_string(), "今日已签到".to_string(), None, false)
+    } else {
+        let (mut st_do, mut b_do, mut raw_do) = wb_http_json(
+            client,
+            "POST",
+            &format!("{primary_base}/v2/billing/meter/daily-checkin"),
+            &headers,
+            None,
+        )
+        .await;
+        if st_do == 0 {
+            let r = wb_http_json(
+                client,
+                "POST",
+                &format!("{alt_base}/v2/billing/meter/daily-checkin"),
+                &headers,
+                None,
+            )
+            .await;
+            if r.0 != 0 {
+                active_base = alt_base;
+            }
+            st_do = r.0;
+            b_do = r.1;
+            raw_do = r.2;
+        }
+        if st_do == 401 {
+            ("fail".into(), "登录态失效 (401)".into(), None, true)
+        } else if st_do == 0 {
+            (
+                "fail".into(),
+                format!("网络不可达: {}", truncate_str(&raw_do, 100)),
+                None,
+                false,
+            )
+        } else {
+            let code = b_do.as_ref().and_then(|b| dig(b, &["code"])).and_then(Value::as_i64);
+            let msg = b_do.as_ref().map(|b| val_str(dig(b, &["message", "msg"]))).unwrap_or_default();
+            let msg_low = msg.to_ascii_lowercase();
+            if code == Some(10001)
+                || msg.contains("已签到")
+                || msg_low.contains("repeat")
+                || msg_low.contains("already")
+            {
+                ("already".into(), "今日已签到".into(), None, false)
+            } else if (200..=201).contains(&st_do) || matches!(code, Some(0) | Some(200)) {
+                let rw = b_do.as_ref().and_then(|b| {
+                    val_num(dig(
+                        b,
+                        &[
+                            "reward",
+                            "credits",
+                            "credit",
+                            "points",
+                            "amount",
+                            "integral",
+                            "score",
+                            "bonus",
+                            "reward_amount",
+                            "addCredits",
+                            "earned",
+                        ],
+                    ))
+                });
+                (
+                    "success".into(),
+                    if let Some(r) = rw {
+                        format!("签到成功（+{r}）")
+                    } else {
+                        "签到成功".into()
+                    },
+                    rw,
+                    false,
+                )
+            } else {
+                let err_txt = if msg.is_empty() {
+                    format!("HTTP {st_do}: {}", truncate_str(&raw_do, 100))
+                } else {
+                    msg
+                };
+                ("fail".into(), err_txt, None, false)
+            }
+        }
+    };
+
+    let mut activities = Vec::new();
+    if cfg.include_activities && !needs_refresh && status != "fail" {
+        if cfg.wb_travel {
+            activities.push(wb_growth_travel(client, active_base, &headers).await);
+        }
+        if cfg.wb_lottery {
+            activities.push(wb_growth_lottery(client, active_base, &headers).await);
+        }
+        if cfg.wb_tasks {
+            activities.push(wb_growth_tasks(client, active_base, &headers).await);
+        }
+        let extra_rw: f64 = activities.iter().filter_map(|a| a.reward).sum();
+        if extra_rw > 0.0 {
+            reward = Some(reward.unwrap_or(0.0) + extra_rw);
+        }
+        if status == "already" && activities.iter().any(|a| a.status == "success") {
+            status = "success".into();
+            let summary: Vec<String> = activities
+                .iter()
+                .filter(|a| a.status == "success")
+                .map(|a| format!("{}:{}", a.kind, a.message))
+                .collect();
+            message = format!("今日已签到 + 成长活动: {}", summary.join(" | "));
+        }
+    }
+
+    AccountCheckinResult {
+        provider: provider.to_string(),
+        account_id: acct.id.clone(),
+        account: acct.label.clone(),
+        risk_control: crate::random_checkin::looks_like_risk_control(&message),
+        status,
+        message,
+        reward,
+        activities,
+        needs_refresh,
+    }
+}
+
+trait IntoStatusBody {
+    fn into_01(self) -> (u16, Option<Value>);
+}
+impl IntoStatusBody for (u16, Option<Value>, String) {
+    fn into_01(self) -> (u16, Option<Value>) {
+        (self.0, self.1)
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// ② Trae (CN / SOLO)：status 预检 + claim + 同账号持久化设备指纹
+// ════════════════════════════════════════════════════════════════════════════
+
+pub fn trae_checkin_headers(
+    jwt: &str,
+    uid: &str,
+    dev: &DeviceCredential,
+) -> Vec<(&'static str, String)> {
+    let auth = if jwt.trim().starts_with("Cloud-IDE-JWT ") {
+        jwt.trim().to_string()
+    } else {
+        format!("Cloud-IDE-JWT {}", jwt.trim())
+    };
+    let market_uid = sha256_hex_16(&format!("trae-market:{uid}"));
+    let sess_id = if dev.machine_id.is_empty() {
+        sha256_hex_16(&format!("trae-sess:{uid}"))
+    } else {
+        dev.machine_id.clone()
+    };
+    vec![
+        ("accept", "*/*".to_string()),
+        ("accept-language", "zh-CN".to_string()),
+        ("authorization", auth),
+        ("content-type", "application/json".to_string()),
+        ("user-agent", "VSCode 1.107.1 (TRAE SOLO CN)".to_string()),
+        ("x-market-client-id", "VSCode 1.107.1".to_string()),
+        ("x-market-user-id", market_uid),
+        ("x-user-region", "CN".to_string()),
+        ("x-device-id", dev.device_id.clone()),
+        ("x-lgw-req-sdk-type", "3".to_string()),
+        ("package-type", "stable_cn".to_string()),
+        ("x-request-id", random_hex(32)),
+        ("x-lscbd-aid", "787976".to_string()),
+        ("x-lscbd-platform", "windows".to_string()),
+        ("app-version", "0.1.45".to_string()),
+        ("x-tt-trace-id", format!("00-{}-01", random_hex(16))),
+        ("vscode-sessionid", sess_id),
+    ]
+}
+
+async fn run_trae(client: &Client, acct: &SubAccount, dev: &DeviceCredential) -> AccountCheckinResult {
+    let uid = acct
+        .user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            decode_jwt_claims(&acct.access_token)
+                .ok()
+                .and_then(|c| c.subject)
+        })
+        .unwrap_or_else(|| acct.id.clone());
+    let headers = trae_checkin_headers(&acct.access_token, &uid, dev);
+
+    // 1. Precheck status
+    let (st_pre, b_pre, _) = wb_http_json(client, "POST", TRAE_STATUS_URL, &headers, None).await;
+    if st_pre == 401 {
+        return AccountCheckinResult {
+            provider: "trae".into(),
+            account_id: acct.id.clone(),
+            account: acct.label.clone(),
+            status: "fail".into(),
+            message: "Trae 会话已过期 (401)".into(),
+            reward: None,
+            activities: Vec::new(),
+            risk_control: false,
+            needs_refresh: true,
+        };
+    }
+    if let Some(ref b) = b_pre {
+        if val_truthy(dig(b, &["checked_in", "checkedIn"])) {
+            let cur_credits = val_num(dig(b, &["credits"]));
+            return AccountCheckinResult {
+                provider: "trae".into(),
+                account_id: acct.id.clone(),
+                account: acct.label.clone(),
+                status: "already".into(),
+                message: match cur_credits {
+                    Some(c) => format!("今日已签到（当前余额 {c}）"),
+                    None => "今日已签到".into(),
+                },
+                reward: None,
+                activities: Vec::new(),
+                risk_control: false,
+                needs_refresh: false,
+            };
+        }
+    }
+
+    // 2. Claim
+    let (st_do, b_do, raw_do) = wb_http_json(client, "POST", TRAE_CLAIM_URL, &headers, None).await;
+    if st_do == 401 {
+        return AccountCheckinResult {
+            provider: "trae".into(),
+            account_id: acct.id.clone(),
+            account: acct.label.clone(),
+            status: "fail".into(),
+            message: "Trae 会话已过期 (401)".into(),
+            reward: None,
+            activities: Vec::new(),
+            risk_control: false,
+            needs_refresh: true,
+        };
+    }
+    let Some(b) = b_do else {
+        return AccountCheckinResult {
+            provider: "trae".into(),
+            account_id: acct.id.clone(),
+            account: acct.label.clone(),
+            status: "fail".into(),
+            message: format!("Trae 签到请求失败 (HTTP {st_do}): {}", truncate_str(&raw_do, 100)),
+            reward: None,
+            activities: Vec::new(),
+            risk_control: false,
+            needs_refresh: false,
+        };
+    };
+    let code = b.get("code").and_then(Value::as_i64);
+    let msg = b.get("message").and_then(Value::as_str).unwrap_or("").to_string();
+    if code == Some(0) {
+        let rw = val_num(dig(
+            &b,
+            &[
+                "reward",
+                "reward_credits",
+                "claim_credits",
+                "checkin_credits",
+                "delta",
+                "increase",
+                "obtain",
+                "gained",
+                "credits",
+                "amount",
+            ],
+        ));
+        return AccountCheckinResult {
+            provider: "trae".into(),
+            account_id: acct.id.clone(),
+            account: acct.label.clone(),
+            status: "success".into(),
+            message: match rw {
+                Some(r) => format!("Trae 签到成功（+{r}）"),
+                None => "Trae 签到成功".into(),
+            },
+            reward: rw,
+            activities: Vec::new(),
+            risk_control: false,
+            needs_refresh: false,
+        };
+    }
+    let low = msg.to_ascii_lowercase();
+    if msg.contains("今日已经签到") || msg.contains("设备已签到") || low.contains("already checked in") {
+        return AccountCheckinResult {
+            provider: "trae".into(),
+            account_id: acct.id.clone(),
+            account: acct.label.clone(),
+            status: "already".into(),
+            message: "设备今日已签到（已按防风控规则跳过，不再重撞）".into(),
+            reward: None,
+            activities: Vec::new(),
+            risk_control: false,
+            needs_refresh: false,
+        };
+    }
+    let risk = low.contains("not able to authenticate you")
+        || msg.contains("绑定的账户数量已达上限")
+        || low.contains("device limit")
+        || crate::random_checkin::looks_like_risk_control(&msg);
+    AccountCheckinResult {
+        provider: "trae".into(),
+        account_id: acct.id.clone(),
+        account: acct.label.clone(),
+        status: "fail".into(),
+        message: if msg.is_empty() {
+            format!("Trae 签到失败 (HTTP {st_do}, code={code:?})")
+        } else {
+            msg
+        },
+        reward: None,
+        activities: Vec::new(),
+        risk_control: risk,
+        needs_refresh: false,
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// ③ Qoder：最小鉴权四件套 + Campaigns 全部活动（0 点签到 + 10 点登录奖励等）
+// ════════════════════════════════════════════════════════════════════════════
+
+pub fn qoder_minimal_headers(access_token: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("authorization", format!("Bearer {}", access_token.trim())),
+        ("cosy-clienttype", "10".to_string()),
+        ("user-agent", "Qoder".to_string()),
+        ("content-type", "application/json".to_string()),
+    ]
+}
+
+pub fn is_safe_campaign_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+async fn run_qoder(
+    client: &Client,
+    acct: &SubAccount,
+    cfg: &CheckinActivitiesConfig,
+) -> AccountCheckinResult {
+    let hdrs = qoder_minimal_headers(&acct.access_token);
+    let list_url = format!("{QODER_OPEN_API_BASE}/sash/api/v1/me/campaigns");
+    let mut req = client.get(&list_url);
+    for (k, v) in &hdrs {
+        req = req.header(*k, v);
+    }
+    let (st_list, b_list, raw_list) = match req.send().await {
+        Ok(resp) => {
+            let st = resp.status().as_u16();
+            let raw = resp.text().await.unwrap_or_default();
+            let parsed = serde_json::from_str::<Value>(&raw).ok();
+            (st, parsed, raw)
+        }
+        Err(e) => (0, None, e.to_string()),
+    };
+    if st_list == 401 {
+        return AccountCheckinResult {
+            provider: "qoder".into(),
+            account_id: acct.id.clone(),
+            account: acct.label.clone(),
+            status: "fail".into(),
+            message: "Qoder 登录态失效 (401)".into(),
+            reward: None,
+            activities: Vec::new(),
+            risk_control: false,
+            needs_refresh: true,
+        };
+    }
+    let Some(b) = b_list.filter(|v| v.is_object() && (200..=201).contains(&st_list)) else {
+        return AccountCheckinResult {
+            provider: "qoder".into(),
+            account_id: acct.id.clone(),
+            account: acct.label.clone(),
+            status: "fail".into(),
+            message: format!("Qoder campaigns 不可用 (HTTP {st_list}): {}", truncate_str(&raw_list, 100)),
+            reward: None,
+            activities: Vec::new(),
+            risk_control: false,
+            needs_refresh: false,
+        };
+    };
+
+    let campaigns = dig(&b, &["campaigns", "list", "items"])
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if campaigns.is_empty() {
+        return AccountCheckinResult {
+            provider: "qoder".into(),
+            account_id: acct.id.clone(),
+            account: acct.label.clone(),
+            status: "skip".into(),
+            message: "当前无可用活动（empty_campaigns，未满足投放或活动未开启）".into(),
+            reward: None,
+            activities: Vec::new(),
+            risk_control: false,
+            needs_refresh: false,
+        };
+    }
+
+    let mut activities = Vec::new();
+    let mut total_reward = 0.0;
+    let mut has_reward = false;
+    let mut any_success = false;
+    let mut any_already = false;
+    let mut any_fail = false;
+    let mut risk_hit = false;
+
+    for (idx, c) in campaigns.iter().enumerate() {
+        let cid = val_str(dig(c, &["campaignId", "campaign_id", "id"]));
+        if !is_safe_campaign_id(&cid) {
+            continue;
+        }
+        let cname = {
+            let n = val_str(dig(c, &["name", "title", "campaignKey", "campaign_key"]));
+            if n.is_empty() { cid.clone() } else { n }
+        };
+        let cstat = val_str(dig(c, &["claimStatus", "claim_status"])).to_ascii_uppercase();
+        if cstat == "CLAIMED" {
+            any_already = true;
+            activities.push(ActivityItemResult {
+                kind: cname,
+                status: "already".into(),
+                message: "已领取".into(),
+                reward: None,
+            });
+            continue;
+        }
+        if !cfg.include_activities && idx > 0 {
+            continue;
+        }
+        if cstat != "CLAIMABLE" && !cstat.is_empty() {
+            continue;
+        }
+
+        polite_jitter_ms(950, 900).await;
+        let claim_url = format!("{QODER_OPEN_API_BASE}/sash/api/v1/me/campaigns/{cid}/claim");
+        let mut creq = client.post(&claim_url).header("content-length", "0");
+        for (k, v) in &hdrs {
+            creq = creq.header(*k, v);
+        }
+        let (cst, cb, craw) = match creq.send().await {
+            Ok(resp) => {
+                let st = resp.status().as_u16();
+                let raw = resp.text().await.unwrap_or_default();
+                let parsed = serde_json::from_str::<Value>(&raw).ok();
+                (st, parsed, raw)
+            }
+            Err(e) => (0, None, e.to_string()),
+        };
+        let resp_status = cb
+            .as_ref()
+            .and_then(|v| dig(v, &["status"]))
+            .map(|v| val_str(Some(v)).to_ascii_uppercase())
+            .unwrap_or_default();
+        if resp_status == "BLOCKED" {
+            risk_hit = true;
+            any_fail = true;
+            activities.push(ActivityItemResult {
+                kind: cname,
+                status: "fail".into(),
+                message: "触发风控前置拦截 (BLOCKED)，已停手".into(),
+                reward: None,
+            });
+            break;
+        }
+        let replayed = cb
+            .as_ref()
+            .and_then(|v| dig(v, &["replayed"]))
+            .is_some_and(|v| v.as_bool().unwrap_or(false));
+        let rw = cb
+            .as_ref()
+            .and_then(|v| v.pointer("/benefit/amount"))
+            .and_then(|v| val_num(Some(v)))
+            .or_else(|| c.pointer("/benefit/amount").and_then(|v| val_num(Some(v))));
+        if (200..=201).contains(&cst) {
+            if replayed {
+                any_already = true;
+                activities.push(ActivityItemResult {
+                    kind: cname,
+                    status: "already".into(),
+                    message: "今日已领取（幂等回放）".into(),
+                    reward: rw,
+                });
+            } else {
+                any_success = true;
+                if let Some(r) = rw {
+                    total_reward += r;
+                    has_reward = true;
+                }
+                activities.push(ActivityItemResult {
+                    kind: cname,
+                    status: "success".into(),
+                    message: match rw {
+                        Some(r) => format!("领取成功 (+{r})"),
+                        None => "领取成功".into(),
+                    },
+                    reward: rw,
+                });
+            }
+        } else {
+            any_fail = true;
+            activities.push(ActivityItemResult {
+                kind: cname,
+                status: "fail".into(),
+                message: format!("HTTP {cst}: {}", truncate_str(&craw, 80)),
+                reward: None,
+            });
+        }
+    }
+
+    let (status, message) = if any_success {
+        (
+            "success".into(),
+            if has_reward {
+                format!("Qoder 签到与活动共领取 +{total_reward}")
+            } else {
+                "Qoder 签到与活动领取成功".into()
+            },
+        )
+    } else if any_fail {
+        (
+            "fail".into(),
+            activities
+                .iter()
+                .find(|a| a.status == "fail")
+                .map(|a| a.message.clone())
+                .unwrap_or_else(|| "Qoder 领取失败".into()),
+        )
+    } else if any_already {
+        ("already".into(), format!("今日活动均已领取 ({} 项)", activities.len()))
+    } else {
+        ("skip".into(), "当前无 CLAIMABLE 待领活动".into())
+    };
+
+    AccountCheckinResult {
+        provider: "qoder".into(),
+        account_id: acct.id.clone(),
+        account: acct.label.clone(),
+        status,
+        message,
+        reward: has_reward.then_some(total_reward),
+        activities,
+        risk_control: risk_hit,
+        needs_refresh: false,
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// ④ CodeArts (华为云码道) & ⑤ Doubao (豆包)
+// ════════════════════════════════════════════════════════════════════════════
+
+async fn run_codearts(
+    client: &Client,
+    acct: &SubAccount,
+    cfg: &CheckinActivitiesConfig,
+) -> AccountCheckinResult {
+    let (ak, sk, sec_tok) = match codearts_parse_creds(&acct.access_token) {
+        Ok(v) => v,
+        Err(e) => {
+            return AccountCheckinResult {
+                provider: "codearts".into(),
+                account_id: acct.id.clone(),
+                account: acct.label.clone(),
+                status: "fail".into(),
+                message: e,
+                reward: None,
+                activities: Vec::new(),
+                risk_control: false,
+                needs_refresh: false,
+            };
+        }
+    };
+    let delivery_url = format!("https://{CODEARTS_SNAP_HOST}{CODEARTS_OPS_DELIVERY_PATH}?channel=IDE");
+    let extra = [("agent-type", "PromptCenter")];
+    let hdrs = match sign_codearts_request(
+        &ak,
+        &sk,
+        sec_tok.as_deref(),
+        &acct.id,
+        "GET",
+        &delivery_url,
+        b"",
+        &extra,
+        None,
+    ) {
+        Ok(h) => h,
+        Err(e) => {
+            return AccountCheckinResult {
+                provider: "codearts".into(),
+                account_id: acct.id.clone(),
+                account: acct.label.clone(),
+                status: "fail".into(),
+                message: e,
+                reward: None,
+                activities: Vec::new(),
+                risk_control: false,
+                needs_refresh: false,
+            };
+        }
+    };
+    let mut req = client.get(&delivery_url);
+    for (k, v) in hdrs {
+        req = req.header(&k, v);
+    }
+    let (st, b_opt, raw) = match req.send().await {
+        Ok(resp) => {
+            let st = resp.status().as_u16();
+            let raw = resp.text().await.unwrap_or_default();
+            (st, serde_json::from_str::<Value>(&raw).ok(), raw)
+        }
+        Err(e) => (0, None, e.to_string()),
+    };
+    if st == 401 || st == 403 {
+        return AccountCheckinResult {
+            provider: "codearts".into(),
+            account_id: acct.id.clone(),
+            account: acct.label.clone(),
+            status: "fail".into(),
+            message: format!("AK/SK 鉴权失败 (HTTP {st})"),
+            reward: None,
+            activities: Vec::new(),
+            risk_control: false,
+            needs_refresh: acct.refresh_token.is_some(),
+        };
+    }
+    let Some(b) = b_opt.filter(|v| v.is_object() && st == 200) else {
+        return AccountCheckinResult {
+            provider: "codearts".into(),
+            account_id: acct.id.clone(),
+            account: acct.label.clone(),
+            status: "fail".into(),
+            message: format!("CodeArts delivery HTTP {st}: {}", truncate_str(&raw, 100)),
+            reward: None,
+            activities: Vec::new(),
+            risk_control: st == 429,
+            needs_refresh: false,
+        };
+    };
+
+    let data = b.get("data").unwrap_or(&b);
+    let campaigns = if let Some(arr) = data.as_array() {
+        arr.clone()
+    } else {
+        ["list", "campaigns", "items", "records"]
+            .iter()
+            .find_map(|k| data.get(*k).and_then(Value::as_array))
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    let mut total_rw = 0.0;
+    let mut has_rw = false;
+    let mut did_success = false;
+    let mut did_already = false;
+    let mut activities = Vec::new();
+
+    for c in &campaigns {
+        let typ = val_str(dig(c, &["type", "campaignType"])).to_ascii_uppercase();
+        if typ == "INVITE_USER" || typ == "STUDENT_CERTIFIED" {
+            continue;
+        }
+        let cid = dig(c, &["campaignId", "campaign_id", "id"]).cloned().unwrap_or(Value::Null);
+        let is_daily = typ == "USER_LOGIN" || cid.as_i64() == Some(1);
+        let claimable = val_truthy(dig(c, &["claimable"]));
+        let cstat = val_str(dig(c, &["status"])).to_ascii_uppercase();
+        if cstat.is_empty() || !(is_daily || (cfg.include_activities && claimable && cstat == "ELIGIBLE")) {
+            continue;
+        }
+        if matches!(cstat.as_str(), "CLAIMED" | "CONFIRMED" | "CONSUMED") {
+            did_already = true;
+            if cstat == "CLAIMED" {
+                let conf_body = serde_json::to_vec(&json!({ "campaignId": cid })).unwrap_or_default();
+                let conf_url = format!("https://{CODEARTS_SNAP_HOST}{CODEARTS_OPS_CONFIRM_PATH}");
+                if let Ok(ch) = sign_codearts_request(&ak, &sk, sec_tok.as_deref(), &acct.id, "POST", &conf_url, &conf_body, &extra, None) {
+                    let mut r = client.post(&conf_url);
+                    for (k, v) in ch { r = r.header(&k, v); }
+                    let _ = r.body(conf_body).send().await;
+                }
+            }
+            continue;
+        }
+        if cstat == "ELIGIBLE" {
+            let ms = chrono::Utc::now().timestamp_millis();
+            let payload = serde_json::to_vec(&json!({
+                "campaignId": cid,
+                "channel": "IDE",
+                "idempotentKey": format!("claim_{}_{ms}", acct.id),
+            }))
+            .unwrap_or_default();
+            let claim_url = format!("https://{CODEARTS_SNAP_HOST}{CODEARTS_OPS_CLAIM_PATH}");
+            if let Ok(ch) = sign_codearts_request(&ak, &sk, sec_tok.as_deref(), &acct.id, "POST", &claim_url, &payload, &extra, None) {
+                let mut r = client.post(&claim_url);
+                for (k, v) in ch { r = r.header(&k, v); }
+                if let Ok(resp) = r.body(payload).send().await {
+                    let cst = resp.status().as_u16();
+                    let cb: Value = resp.json().await.unwrap_or(Value::Null);
+                    let cc = cb.get("code").and_then(Value::as_i64).unwrap_or(-1);
+                    if (200..300).contains(&cst) && cc == 0 {
+                        did_success = true;
+                        if let Some(rw) = val_num(dig(&cb, &["benefitAmount", "benefit_amount", "reward"])) {
+                            total_rw += rw;
+                            has_rw = true;
+                        }
+                        activities.push(ActivityItemResult {
+                            kind: if is_daily { "daily".into() } else { format!("ops_{cid}") },
+                            status: "success".into(),
+                            message: "领取成功".into(),
+                            reward: None,
+                        });
+                        let conf_body = serde_json::to_vec(&json!({ "campaignId": cid })).unwrap_or_default();
+                        let conf_url = format!("https://{CODEARTS_SNAP_HOST}{CODEARTS_OPS_CONFIRM_PATH}");
+                        if let Ok(ch2) = sign_codearts_request(&ak, &sk, sec_tok.as_deref(), &acct.id, "POST", &conf_url, &conf_body, &extra, None) {
+                            let mut r2 = client.post(&conf_url);
+                            for (k, v) in ch2 { r2 = r2.header(&k, v); }
+                            let _ = r2.body(conf_body).send().await;
+                        }
+                    } else if cc == 40001 {
+                        did_already = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let (status, message) = if did_success {
+        ("success".into(), if has_rw { format!("CodeArts 领取成功 (+{total_rw})") } else { "CodeArts 签到成功".into() })
+    } else if did_already {
+        ("already".into(), "CodeArts 今日已签到".into())
+    } else {
+        ("skip".into(), "CodeArts 当前无待领活动".into())
+    };
+    AccountCheckinResult {
+        provider: "codearts".into(),
+        account_id: acct.id.clone(),
+        account: acct.label.clone(),
+        status,
+        message,
+        reward: has_rw.then_some(total_rw),
+        activities,
+        risk_control: false,
+        needs_refresh: false,
+    }
+}
+
+pub async fn run_account_checkin_and_activities(
+    client: &Client,
+    provider: &str,
+    acct: &SubAccount,
+    trae_dev: Option<&DeviceCredential>,
+    cfg: &CheckinActivitiesConfig,
+) -> AccountCheckinResult {
+    match provider {
+        "workbuddy" | "workbuddy_intl" => run_workbuddy(client, provider, acct, cfg).await,
+        "trae" => {
+            let fallback = DeviceCredential {
+                device_id: "700000000000001".into(),
+                private_key_pem: String::new(),
+                machine_id: sha256_hex_16(&format!("trae-fallback:{}", acct.id)),
+                app_version: "0.1.45".into(),
+                source_app: "fallback".into(),
+            };
+            run_trae(client, acct, trae_dev.unwrap_or(&fallback)).await
+        }
+        "qoder" => run_qoder(client, acct, cfg).await,
+        "codearts" => run_codearts(client, acct, cfg).await,
+        "doubao" => match doubao_run_checkin(client, &acct.access_token).await {
+            Ok(v) => {
+                let msg = v.to_string();
+                let risk = crate::random_checkin::looks_like_risk_control(&msg);
+                AccountCheckinResult {
+                    provider: "doubao".into(),
+                    account_id: acct.id.clone(),
+                    account: acct.label.clone(),
+                    status: "success".into(),
+                    message: msg,
+                    reward: None,
+                    activities: Vec::new(),
+                    risk_control: risk,
+                    needs_refresh: false,
+                }
+            }
+            Err(e) => AccountCheckinResult {
+                provider: "doubao".into(),
+                account_id: acct.id.clone(),
+                account: acct.label.clone(),
+                risk_control: crate::random_checkin::looks_like_risk_control(&e),
+                status: "fail".into(),
+                message: e,
+                reward: None,
+                activities: Vec::new(),
+                needs_refresh: false,
+            },
+        },
+        _ => AccountCheckinResult {
+            provider: provider.to_string(),
+            account_id: acct.id.clone(),
+            account: acct.label.clone(),
+            status: "skip".into(),
+            message: format!("订阅池 {provider} 无官方每日签到/活动接口"),
+            reward: None,
+            activities: Vec::new(),
+            risk_control: false,
+            needs_refresh: false,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wb_headers_omit_refresh_and_derive_device() {
+        let acct = SubAccount {
+            id: "wb1".into(),
+            label: "W1".into(),
+            access_token: "tok_abc".into(),
+            refresh_token: Some("rt_secret".into()),
+            user_id: Some("u-100".into()),
+            domain: Some("workbuddy.cn".into()),
+            ..Default::default()
+        };
+        let hdrs = wb_billing_headers(&acct);
+        assert!(hdrs.iter().any(|(k, v)| *k == "user-agent" && v == WB_DESKTOP_UA));
+        assert!(hdrs.iter().any(|(k, _)| *k == "x-machine-id"));
+        assert!(hdrs.iter().any(|(k, _)| *k == "x-session-id"));
+        assert!(!hdrs.iter().any(|(k, _)| k.contains("refresh")));
+    }
+
+    #[test]
+    fn qoder_headers_are_strictly_minimal_four() {
+        let hdrs = qoder_minimal_headers("pt-secret");
+        assert_eq!(hdrs.len(), 4);
+        assert!(hdrs.iter().any(|(k, _)| *k == "authorization"));
+        assert!(hdrs.iter().any(|(k, v)| *k == "cosy-clienttype" && v == "10"));
+        assert!(hdrs.iter().any(|(k, v)| *k == "user-agent" && v == "Qoder"));
+        assert!(!hdrs.iter().any(|(k, _)| k.contains("machine")));
+    }
+
+    #[test]
+    fn safe_campaign_id_blocks_path_traversal() {
+        assert!(is_safe_campaign_id("01a130ea-7c31-71b3-a22b-cbe019571350"));
+        assert!(!is_safe_campaign_id("../admin"));
+        assert!(!is_safe_campaign_id("id?x=1"));
+        assert!(!is_safe_campaign_id(""));
+    }
+
+    #[test]
+    fn classify_wb_travel_covers_three_states() {
+        assert_eq!(classify_wb_travel(&json!({"data": {"arrived": true}})), WbTravelState::Arrived);
+        assert_eq!(
+            classify_wb_travel(&json!({"data": {"record_id": "rec-1", "trip_status": "traveling"}})),
+            WbTravelState::InTransit
+        );
+        assert_eq!(
+            classify_wb_travel(&json!({"data": {"record_id": null, "trip_status": "idle"}})),
+            WbTravelState::Idle
+        );
+    }
+}

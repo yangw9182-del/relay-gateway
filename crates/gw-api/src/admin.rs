@@ -3584,6 +3584,10 @@ pub async fn checkin_random_status(State(ctx): State<Ctx>, headers: HeaderMap) -
         "enabled": cfg.enabled,
         "skip_on_risk_control": cfg.skip_on_risk_control,
         "apply_to_relay_sites": cfg.apply_to_relay_sites,
+        "wb_travel": cfg.wb_travel,
+        "wb_lottery": cfg.wb_lottery,
+        "wb_tasks": cfg.wb_tasks,
+        "include_activities": cfg.include_activities,
         "plans": plans,
         "records": cfg.records.get(&today).cloned().unwrap_or_default(),
     }))
@@ -3600,6 +3604,55 @@ pub struct RandomCheckinActionBody {
     pub skip_on_risk_control: Option<bool>,
     #[serde(default)]
     pub apply_to_relay_sites: Option<bool>,
+    #[serde(default)]
+    pub wb_travel: Option<bool>,
+    #[serde(default)]
+    pub wb_lottery: Option<bool>,
+    #[serde(default)]
+    pub wb_tasks: Option<bool>,
+    #[serde(default)]
+    pub include_activities: Option<bool>,
+    #[serde(default)]
+    pub force_now: Option<bool>,
+}
+
+async fn execute_sub_checkin_one(
+    ctx: &Ctx,
+    pid: &str,
+    acct: &mut gw_runtime::subscriptions::SubAccount,
+    act_cfg: &gw_runtime::sub_checkin::CheckinActivitiesConfig,
+) -> gw_runtime::sub_checkin::AccountCheckinResult {
+    if pid == "trae" && acct.device.is_none() {
+        if let Ok(gen_dev) =
+            gw_runtime::trae_auth::generate_synthetic_device_credential(gw_runtime::trae_auth::TRAE_IDE_VERSION)
+        {
+            acct.device = Some(gen_dev);
+            let _ = ctx.subs.upsert_account("trae", acct.clone(), false);
+        }
+    }
+    let _ = ctx.subs.ensure_valid_token(&ctx.http, pid, acct, false).await;
+    let client = ctx.http.client(acct.proxy.as_deref());
+    let mut res = gw_runtime::sub_checkin::run_account_checkin_and_activities(
+        &client,
+        pid,
+        acct,
+        acct.device.as_ref(),
+        act_cfg,
+    )
+    .await;
+    if res.needs_refresh && ctx.subs.ensure_valid_token(&ctx.http, pid, acct, true).await.is_ok() {
+        res = gw_runtime::sub_checkin::run_account_checkin_and_activities(
+            &client,
+            pid,
+            acct,
+            acct.device.as_ref(),
+            act_cfg,
+        )
+        .await;
+    }
+    let ok_flag = res.status != "fail" && !res.risk_control;
+    ctx.random_checkin.record_outcome(pid, &acct.id, ok_flag, &res.message);
+    res
 }
 
 pub async fn checkin_random_save_or_run(
@@ -3621,38 +3674,148 @@ pub async fn checkin_random_save_or_run(
         if let Some(v) = body.apply_to_relay_sites {
             cfg.apply_to_relay_sites = v;
         }
+        if let Some(v) = body.wb_travel {
+            cfg.wb_travel = v;
+        }
+        if let Some(v) = body.wb_lottery {
+            cfg.wb_lottery = v;
+        }
+        if let Some(v) = body.wb_tasks {
+            cfg.wb_tasks = v;
+        }
+        if let Some(v) = body.include_activities {
+            cfg.include_activities = v;
+        }
         return match ctx.random_checkin.save(cfg.clone()) {
             Ok(()) => Json(json!({"ok": true, "enabled": cfg.enabled})).into_response(),
             Err(e) => api_error(StatusCode::BAD_REQUEST, "random_checkin", e),
         };
     }
+
+    let cfg = ctx.random_checkin.get();
+    let act_cfg = gw_runtime::sub_checkin::CheckinActivitiesConfig {
+        wb_travel: body.wb_travel.unwrap_or(cfg.wb_travel),
+        wb_lottery: body.wb_lottery.unwrap_or(cfg.wb_lottery),
+        wb_tasks: body.wb_tasks.unwrap_or(cfg.wb_tasks),
+        include_activities: body.include_activities.unwrap_or(cfg.include_activities),
+    };
+    let force_now = body.force_now.unwrap_or(false);
     let snap = ctx.subs.export_snapshot();
-    let client = ctx.http.client(None);
     let mut results = Vec::new();
-    for (pid, p) in snap.providers {
+    for pid in ["trae", "workbuddy", "workbuddy_intl", "qoder", "codearts", "doubao"] {
+        let Some(p) = snap.providers.get(pid) else {
+            continue;
+        };
         let uids: Vec<String> = p.accounts.iter().map(|a| a.id.clone()).collect();
-        for a in p.accounts {
-            if let Some(reason) = ctx.random_checkin.should_skip_now(&pid, &a.id, &uids, false) {
-                results.push(json!({"provider": pid, "account": a.label, "skipped": reason}));
+        let mut first = true;
+        for mut a in p.accounts.clone() {
+            if !a.enabled || a.access_token.trim().is_empty() {
                 continue;
             }
-            if pid == "doubao" {
-                match gw_runtime::extra_providers::doubao_run_checkin(&client, &a.access_token).await {
-                    Ok(v) => {
-                        ctx.random_checkin.record_outcome(&pid, &a.id, true, &v.to_string());
-                        results.push(json!({"provider": pid, "account": a.label, "ok": true, "res": v}));
-                    }
-                    Err(e) => {
-                        ctx.random_checkin.record_outcome(&pid, &a.id, false, &e);
-                        results.push(json!({"provider": pid, "account": a.label, "ok": false, "error": e}));
-                    }
+            if !force_now {
+                if let Some(reason) = ctx.random_checkin.should_skip_now(pid, &a.id, &uids, false) {
+                    results.push(json!({
+                        "provider": pid,
+                        "account_id": a.id,
+                        "account": a.label,
+                        "status": "skip",
+                        "skipped": reason,
+                        "message": reason,
+                    }));
+                    continue;
                 }
-            } else {
-                results.push(json!({"provider": pid, "account": a.label, "ok": true, "note": "scheduled_ready"}));
             }
+            if !first {
+                tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+            }
+            first = false;
+            let res = execute_sub_checkin_one(&ctx, pid, &mut a, &act_cfg).await;
+            results.push(serde_json::to_value(res).unwrap_or_default());
         }
     }
     Json(json!({"ok": true, "results": results})).into_response()
+}
+
+#[derive(Deserialize, Default)]
+pub struct SubCheckinBody {
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub wb_travel: Option<bool>,
+    #[serde(default)]
+    pub wb_lottery: Option<bool>,
+    #[serde(default)]
+    pub wb_tasks: Option<bool>,
+    #[serde(default)]
+    pub include_activities: Option<bool>,
+}
+
+pub async fn subs_run_checkin(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Path(provider): Path<String>,
+    body_opt: Option<Json<SubCheckinBody>>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let body = body_opt.map(|b| b.0).unwrap_or_default();
+    let cfg = ctx.random_checkin.get();
+    let act_cfg = gw_runtime::sub_checkin::CheckinActivitiesConfig {
+        wb_travel: body.wb_travel.unwrap_or(cfg.wb_travel),
+        wb_lottery: body.wb_lottery.unwrap_or(cfg.wb_lottery),
+        wb_tasks: body.wb_tasks.unwrap_or(cfg.wb_tasks),
+        include_activities: body.include_activities.unwrap_or(cfg.include_activities),
+    };
+    let snap = ctx.subs.export_snapshot();
+    let Some(p) = snap.providers.get(&provider) else {
+        return Json(json!({
+            "ok": true,
+            "provider": provider,
+            "results": [],
+            "summary": { "success": 0, "already": 0, "skip": 0, "fail": 0 }
+        }))
+        .into_response();
+    };
+    let mut results = Vec::new();
+    let (mut ok_n, mut already_n, mut skip_n, mut fail_n) = (0usize, 0usize, 0usize, 0usize);
+    let mut first = true;
+    for mut a in p.accounts.clone() {
+        if let Some(ref target_id) = body.account_id {
+            if &a.id != target_id {
+                continue;
+            }
+        } else if !a.enabled {
+            continue;
+        }
+        if a.access_token.trim().is_empty() {
+            continue;
+        }
+        if !first {
+            tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+        }
+        first = false;
+        let res = execute_sub_checkin_one(&ctx, &provider, &mut a, &act_cfg).await;
+        match res.status.as_str() {
+            "success" => ok_n += 1,
+            "already" => already_n += 1,
+            "skip" => skip_n += 1,
+            _ => fail_n += 1,
+        }
+        results.push(res);
+    }
+    Json(json!({
+        "ok": true,
+        "provider": provider,
+        "results": results,
+        "summary": {
+            "success": ok_n,
+            "already": already_n,
+            "skip": skip_n,
+            "fail": fail_n
+        }
+    }))
+    .into_response()
 }
 
 pub async fn proxy_forward_status(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {

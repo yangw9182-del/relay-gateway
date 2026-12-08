@@ -17,6 +17,7 @@ pub mod proxy;
 pub mod random_checkin;
 pub mod registry;
 pub mod state;
+pub mod sub_checkin;
 pub mod subscriptions;
 pub mod trae_auth;
 pub mod upstream;
