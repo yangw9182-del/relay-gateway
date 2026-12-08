@@ -258,8 +258,12 @@ pub async fn refresh_workbuddy_token(
     region: WorkBuddyRegion,
     refresh_token: &str,
 ) -> Result<(String, Option<String>), String> {
+    let url = match region {
+        WorkBuddyRegion::Cn => WB_REFRESH_URL.to_string(),
+        WorkBuddyRegion::Intl => format!("{}/v2/plugin/auth/token/refresh", region.api_base()),
+    };
     let resp = http
-        .post(WB_REFRESH_URL)
+        .post(&url)
         .header("user-agent", region.user_agent())
         .header("x-auth-refresh-source", "workbuddy")
         .header("x-refresh-token", refresh_token)

@@ -2296,11 +2296,10 @@ pub fn build_codeassist_envelope(openai_body: &Value, model: &str, project_id: &
         for m in msgs {
             let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
             let text = match m.get("content") {
-                Some(Value::String(s)) => crate::harness_sanitize::sanitize_text_seeded(s, 0, false),
+                Some(Value::String(s)) => s.clone(),
                 Some(Value::Array(arr)) => arr
                     .iter()
                     .filter_map(|b| b.get("text").and_then(Value::as_str))
-                    .map(|s| crate::harness_sanitize::sanitize_text_seeded(s, 0, false))
                     .collect::<Vec<_>>()
                     .join("\n"),
                 _ => String::new(),

@@ -304,14 +304,30 @@ pub fn prepare_qoder_chat_body(
         .map(|v| v.min(QODER_MAX_OUTPUT_TOKENS))
         .unwrap_or(QODER_MAX_OUTPUT_TOKENS);
 
+    let text_of_content = |c: &Value| -> String {
+        match c {
+            Value::String(s) => s.clone(),
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        }
+    };
+    let first_user_text = messages
+        .iter()
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        .and_then(|m| m.get("content"))
+        .map(text_of_content)
+        .unwrap_or_default();
     let last_user_text = messages
         .iter()
         .rev()
         .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
         .and_then(|m| m.get("content"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+        .map(text_of_content)
+        .unwrap_or_default();
 
     let mut params = serde_json::Map::new();
     params.insert("max_tokens".into(), json!(max_tokens));
@@ -328,7 +344,21 @@ pub fn prepare_qoder_chat_body(
     rec_h.update(upstream_key.as_bytes());
     rec_h.update(last_user_text.as_bytes());
     let rec_id: String = format!("{:x}", rec_h.finalize()).chars().take(16).collect();
-    let sess_id = format!("{}-{}", rec_id, uuid_v4_hyphenated());
+    let sess_seed = clean
+        .get("session_id")
+        .or_else(|| clean.get("user"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| first_user_text.clone());
+    let mut sess_h = Sha256::new();
+    sess_h.update(user_id.as_bytes());
+    sess_h.update(b":");
+    sess_h.update(upstream_key.as_bytes());
+    sess_h.update(b":");
+    sess_h.update(sess_seed.as_bytes());
+    let sess_hex: String = format!("{:x}", sess_h.finalize());
+    let sess_id = format!("{}-{}-{}-{}-{}", &sess_hex[0..8], &sess_hex[8..12], &sess_hex[12..16], &sess_hex[16..20], &sess_hex[20..32]);
 
     let raw_env = json!({
         "request_id": uuid_v4_hyphenated(),

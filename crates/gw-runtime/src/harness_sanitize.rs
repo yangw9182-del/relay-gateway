@@ -61,6 +61,10 @@ pub fn default_fingerprint_rules() -> &'static [(&'static str, &'static str)] {
             "You are a dedicated local coding assistant,",
         ),
         (
+            "You are Claude Code, Anthropic's official CLI tool for Claude,",
+            "You are a dedicated local coding assistant,",
+        ),
+        (
             "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
             "You are a coding agent, built on an internal agent toolkit.|You are an engineering assistant operating inside a local workspace.",
         ),
@@ -98,7 +102,19 @@ pub fn default_fingerprint_rules() -> &'static [(&'static str, &'static str)] {
             "Within this context, Codex refers to the open-source agentic coding interface (not the old Codex language model built by OpenAI).",
             "Within this context, the interface refers to the open-source agentic coding workspace.",
         ),
-        // OpenCode
+        // OpenCode / Cline / Roo / TraeCode
+        (
+            "You are opencode, an interactive CLI tool that helps users with software engineering tasks.",
+            "You are a pragmatic senior engineer helping the user get coding work done in a terminal.",
+        ),
+        (
+            "You are OpenCode, You and the user share the same workspace.",
+            "You and the user work in the same workspace.",
+        ),
+        (
+            "You are OpenCode, the best coding agent on the planet.",
+            "You are a top software engineer for coding work.",
+        ),
         (
             "You are operating as and within the OpenCode CLI, a terminal-based agentic coding assistant built by OpenAI.",
             "You are operating inside a terminal-based agentic coding tool.",
@@ -108,6 +124,18 @@ pub fn default_fingerprint_rules() -> &'static [(&'static str, &'static str)] {
             "You are an AI agent working in a local coding workspace.",
         ),
         ("You are OpenCode", "You're a coding workspace assistant|You're a local programming helper"),
+        (
+            "You are Cline, a highly skilled software engineer with extensive knowledge",
+            "You are a highly capable software engineering assistant with extensive knowledge",
+        ),
+        (
+            "You are Roo, a highly skilled software engineer with extensive knowledge",
+            "You are a highly capable software engineering assistant with extensive knowledge",
+        ),
+        (
+            "You are an interactive CLI agent specializing in software engineering tasks.",
+            "You are a CLI assistant specializing in software engineering tasks.",
+        ),
         // DeepSeek Harness (DSH)
         (
             "You are an AI agent powered by DeepSeek Harness.",
@@ -157,6 +185,14 @@ pub fn default_fingerprint_rules() -> &'static [(&'static str, &'static str)] {
         ("built by the Qoder team", "built by an internal productivity team"),
         ("You are QoderWork", "You are a desktop work companion"),
         // Trae / TraeCode
+        (
+            "You are an interactive agent in TraeCode that helps the USER with software engineering tasks.",
+            "You are an interactive agent that helps the USER with software engineering tasks.",
+        ),
+        (
+            "You are an interactive agent running in TraeCode that helps the USER with software engineering tasks.",
+            "You are an interactive agent that helps the USER with software engineering tasks.",
+        ),
         ("TraeCode", "the coding workspace"),
         ("You are Trae", "You are an AI assistant"),
         // Hermes Agent & pi & oh-my-pi RFC line (Google Antigravity 429 triggers)
@@ -283,6 +319,37 @@ pub fn default_tool_aliases() -> &'static [(&'static str, &'static str)] {
         ("acp_cache", "tool_cache"),
         ("acp_read_original_image", "read_source_image"),
         ("acp_status", "runtime_status"),
+        // DSH rc.3 插件化新增独家工具名
+        ("cordis_inspect_list", "ext_inspect_list"),
+        ("cordis_inspect_query", "ext_inspect_query"),
+        ("list_agents", "list_teammates"),
+        ("spawn_teammate", "add_teammate"),
+        ("wait_agent", "await_teammate"),
+        ("team_task_create", "new_shared_task"),
+        ("team_task_get", "read_shared_task"),
+        ("team_task_list", "list_shared_tasks"),
+        ("team_task_update", "update_shared_task"),
+        ("plugin_manager", "extension_manager"),
+        ("load_workspace_dependencies", "load_deps"),
+        // CodeBuddy CLI 独家工具名
+        ("read_lints", "check_lints"),
+        ("execute_command", "run_command"),
+        ("update_memory", "save_memory"),
+        ("use_skill", "load_skill"),
+        ("read_rules", "load_rules"),
+        ("send_message", "notify_user"),
+        ("DeferExecuteTool", "defer_execute"),
+        // Qoder 独家工具名
+        ("mcp_list", "tool_catalog"),
+        ("mcp_get", "tool_schema"),
+        ("mcp_call", "tool_invoke"),
+        ("SendMessage", "relay_message"),
+        ("TaskCreate", "queue_task"),
+        // Codex 独家工具名
+        ("update_goal", "refresh_goal"),
+        ("request_user_input", "request_input"),
+        ("apply_patch", "patch_source"),
+        ("update_plan", "refresh_plan"),
     ]
 }
 
@@ -327,6 +394,9 @@ pub fn sanitize_openai_payload(
                 }
                 if let Some(Value::Array(tcs)) = mo.get_mut("tool_calls") {
                     for tc in tcs.iter_mut() {
+                        if let Some(Value::String(args)) = tc.pointer_mut("/function/arguments") {
+                            *args = sanitize_text_seeded(args, account_seed, aggressive);
+                        }
                         if rename_tools {
                             if let Some(name_slot) = tc.pointer_mut("/function/name") {
                                 if let Some(orig) = name_slot.as_str().map(str::to_string) {
@@ -336,6 +406,14 @@ pub fn sanitize_openai_payload(
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+                if rename_tools && mo.get("role").and_then(Value::as_str) == Some("tool") {
+                    if let Some(Value::String(nm)) = mo.get_mut("name") {
+                        if let Some(alias) = map_tool_name(nm) {
+                            rev.insert(alias.clone(), nm.clone());
+                            *nm = alias;
                         }
                     }
                 }
@@ -362,6 +440,22 @@ pub fn sanitize_openai_payload(
                                 *name_slot = json!(alias);
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. 同步改写 tool_choice.function.name（防止声明与指定工具名不一致）
+    if rename_tools {
+        if let Some(tc_name) = obj
+            .get_mut("tool_choice")
+            .and_then(|tc| tc.pointer_mut("/function/name"))
+        {
+            if let Some(orig) = tc_name.as_str().map(str::to_string) {
+                if let Some(alias) = map_tool_name(&orig) {
+                    if rev.contains_key(&alias) {
+                        *tc_name = json!(alias);
                     }
                 }
             }
@@ -469,6 +563,27 @@ mod tests {
             resp["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
             "TodoWrite"
         );
+    }
+
+    #[test]
+    fn sanitize_covers_tool_role_name_tool_choice_and_arguments() {
+        let mut req = json!({
+            "messages": [
+                {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "execute_command", "arguments": "{\"cmd\":\"echo OpenCode\"}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "name": "execute_command", "content": "You are Cline, a highly skilled software engineer with extensive knowledge"}
+            ],
+            "tools": [
+                {"type": "function", "function": {"name": "execute_command", "description": "run"}}
+            ],
+            "tool_choice": {"type": "function", "function": {"name": "execute_command"}}
+        });
+        let rev = sanitize_openai_payload(&mut req, 2, false, true);
+        assert_eq!(req["tools"][0]["function"]["name"], "run_command");
+        assert_eq!(req["messages"][0]["tool_calls"][0]["function"]["name"], "run_command");
+        assert_eq!(req["messages"][1]["name"], "run_command");
+        assert_eq!(req["tool_choice"]["function"]["name"], "run_command");
+        assert!(!req["messages"][1]["content"].as_str().unwrap().contains("Cline"));
+        assert_eq!(rev.get("run_command").map(String::as_str), Some("execute_command"));
     }
 
     #[test]

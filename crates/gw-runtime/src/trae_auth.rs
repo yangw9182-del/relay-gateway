@@ -728,18 +728,6 @@ pub fn trae_builtin_models() -> &'static [&'static str] {
     ]
 }
 
-fn uuid_v4_like() -> String {
-    let hex = random_hex(32);
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[0..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..32]
-    )
-}
-
 /// 构造发往 Trae SOLO `llm_utils_chat` 的请求头、请求体与工具别名逆映射（含防风控全量清洗与上下文裁剪）。
 pub fn prepare_trae_chat_request_ext(
     openai_body: &Value,
@@ -790,18 +778,44 @@ pub fn prepare_trae_chat_request_ext(
         .filter(|&n| n > 0)
         .unwrap_or(4096);
 
+    let first_user = obj
+        .get("messages")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.iter().find(|m| m.get("role").and_then(Value::as_str) == Some("user")))
+        .map(|m| m.to_string())
+        .unwrap_or_default();
+    let stable_uuid = |tag: &str| -> String {
+        let mut h = Sha256::new();
+        h.update(tag.as_bytes());
+        h.update(b":");
+        h.update(user_id.as_bytes());
+        h.update(b":");
+        h.update(cred.device_id.as_bytes());
+        h.update(b":");
+        h.update(first_user.as_bytes());
+        let hx = format!("{:x}", h.finalize());
+        format!("{}-{}-{}-{}-{}", &hx[0..8], &hx[8..12], &hx[12..16], &hx[16..20], &hx[20..32])
+    };
+    let conv_id = obj
+        .get("session_id")
+        .or_else(|| obj.get("user"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| stable_uuid("trae-conv"));
+
     obj.insert("model".into(), json!(stripped));
     obj.insert("config_name".into(), json!(config_name));
     obj.insert("model_name".into(), json!(model_name));
     obj.insert("function".into(), json!(function));
     obj.insert("stream".into(), json!(true));
     obj.insert("max_tokens".into(), json!(max_tokens));
-    obj.insert("conversation_id".into(), json!(uuid_v4_like()));
+    obj.insert("conversation_id".into(), json!(conv_id));
     obj.insert("user_id".into(), json!(user_id));
-    obj.insert("session_id".into(), json!(uuid_v4_like()));
+    obj.insert("session_id".into(), json!(stable_uuid("trae-sess")));
     obj.insert("device_id".into(), json!(cred.device_id));
     obj.insert("machine_id".into(), json!(cred.machine_id));
-    obj.insert("project_id".into(), json!(uuid_v4_like()));
+    obj.insert("project_id".into(), json!(stable_uuid("trae-proj")));
     obj.insert("workspace_id".into(), json!("e04cdd"));
     obj.insert("prompt_max_tokens".into(), json!(168_000));
     obj.insert("mode".into(), json!("FunctionCall"));

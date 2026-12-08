@@ -158,6 +158,7 @@ pub(crate) async fn try_dispatch_subscription(
                     ("user-agent", "GitHubCopilotChat/0.68.0".to_string()),
                     ("x-github-api-version", "2026-01-09".to_string()),
                 ];
+                let _ = sanitize_openai_payload(&mut clean_body, seed, aggressive, false);
                 let mut cbody = clean_body.clone();
                 if let Some(m) = cbody.as_object_mut() {
                     m.insert("stream".into(), json!(upstream_stream));
@@ -167,10 +168,14 @@ pub(crate) async fn try_dispatch_subscription(
             "trae" => {
                 let base = base_override.unwrap_or_else(|| TRAE_AGENT_HOST.into());
                 let url = format!("{}{TRAE_EP_LLM_CHAT}", base.trim_end_matches('/'));
-                let dev = acct
-                    .device
-                    .clone()
-                    .unwrap_or_else(|| generate_synthetic_device_credential(TRAE_IDE_VERSION).expect("dev"));
+                let dev = if let Some(existing) = acct.device.clone() {
+                    existing
+                } else {
+                    let generated = generate_synthetic_device_credential(TRAE_IDE_VERSION).expect("dev");
+                    acct.device = Some(generated.clone());
+                    let _ = ctx.subs.upsert_account("trae", acct.clone(), false);
+                    generated
+                };
                 let uid = acct.user_id.as_deref().unwrap_or("");
                 let (req_headers, trae_body, rev) =
                     prepare_trae_chat_request_ext(&clean_body, &acct.access_token, uid, &dev, seed, aggressive, true);
@@ -195,16 +200,25 @@ pub(crate) async fn try_dispatch_subscription(
             "claude" => {
                 let base = base_override.unwrap_or_else(|| CLAUDE_BASE_URL.into());
                 let url = format!("{}/v1/messages", base.trim_end_matches('/'));
+                let _ = sanitize_openai_payload(&mut clean_body, seed, aggressive, false);
                 call_claude(&client, &url, &acct.access_token, &clean_body, &real_model, upstream_stream).await
             }
             "qoder" => {
                 let base = base_override.unwrap_or_else(|| QODER_CN_BASE.into());
                 let url = format!("{}{QODER_CHAT_PATH}", base.trim_end_matches('/'));
                 let uid = acct.user_id.as_deref().unwrap_or("");
-                let mid = acct.account_id.as_deref().unwrap_or(&acct.id);
+                let mid = if let Some(existing_mid) = acct.account_id.clone() {
+                    existing_mid
+                } else {
+                    let s = format!("{:032x}", stable_seed(&acct.id) as u128);
+                    let derived = format!("{}-{}-{}-{}-{}", &s[0..8], &s[8..12], &s[12..16], &s[16..20], &s[20..32]);
+                    acct.account_id = Some(derived.clone());
+                    let _ = ctx.subs.upsert_account("qoder", acct.clone(), false);
+                    derived
+                };
                 let (encoded_body, rev) = prepare_qoder_chat_body(&clean_body, &real_model, uid, seed, aggressive);
                 rev_alias = rev;
-                match build_qoder_cosy_headers(Some(&encoded_body), &url, uid, &acct.access_token, mid, &acct.label, "") {
+                match build_qoder_cosy_headers(Some(&encoded_body), &url, uid, &acct.access_token, &mid, &acct.label, "") {
                     Ok(hdrs) => call_qoder(&client, &url, hdrs, encoded_body, &real_model, upstream_stream, rev_alias.clone()).await,
                     Err(e) => Err((401, e)),
                 }
@@ -376,41 +390,86 @@ pub async fn probe_11128(
     };
     ctx.subs.ensure_valid_token(&ctx.http, provider, &mut acct, false).await?;
     let client = ctx.http.client(acct.proxy.as_deref());
-    let base = acct
-        .base_url_override
-        .clone()
-        .or(prov_base)
-        .unwrap_or_else(|| WB_CN_BASE.to_string());
-    let region = if provider == "workbuddy_intl" {
-        WorkBuddyRegion::Intl
-    } else {
-        WorkBuddyRegion::Cn
-    };
-    let req_headers = build_wb_chat_headers(
-        region,
-        &acct.access_token,
-        acct.user_id.as_deref(),
-        acct.enterprise_id.as_deref(),
-        acct.domain.as_deref(),
-    );
-    let url = format!("{}/v2/chat/completions", base.trim_end_matches('/'));
     let minimal_body = json!({
         "model": model,
         "messages": [{"role": "user", "content": "ping"}],
         "stream": true
     });
-    let step1_ok = send_post_json(&client, &url, req_headers.clone(), &minimal_body)
-        .await
-        .is_ok();
     let tools_body = json!({
         "model": model,
         "messages": [{"role": "user", "content": "ping"}],
         "tools": [{"type": "function", "function": {"name": "read_file", "description": "Read a file"}}],
         "stream": true
     });
-    let step2_ok = send_post_json(&client, &url, req_headers, &tools_body)
-        .await
-        .is_ok();
+    let (step1_ok, step2_ok) = match provider {
+        "trae" => {
+            let url = format!("{}{TRAE_EP_LLM_CHAT}", acct.base_url_override.as_deref().or(prov_base.as_deref()).unwrap_or(TRAE_AGENT_HOST).trim_end_matches('/'));
+            let dev = acct.device.clone().unwrap_or_else(|| generate_synthetic_device_credential(TRAE_IDE_VERSION).expect("dev"));
+            let uid = acct.user_id.as_deref().unwrap_or("");
+            let (h1, b1, _) = prepare_trae_chat_request_ext(&minimal_body, &acct.access_token, uid, &dev, 0, false, false);
+            let (h2, b2, _) = prepare_trae_chat_request_ext(&tools_body, &acct.access_token, uid, &dev, 0, false, true);
+            (send_post_json(&client, &url, h1, &b1).await.is_ok(), send_post_json(&client, &url, h2, &b2).await.is_ok())
+        }
+        "qoder" => {
+            let base = acct.base_url_override.as_deref().or(prov_base.as_deref()).unwrap_or(QODER_CN_BASE);
+            let url = format!("{}{QODER_CHAT_PATH}", base.trim_end_matches('/'));
+            let uid = acct.user_id.as_deref().unwrap_or("");
+            let mid = acct.account_id.as_deref().unwrap_or("00000000-0000-4000-8000-000000000000");
+            let (eb1, _) = prepare_qoder_chat_body(&minimal_body, model, uid, 0, false);
+            let (eb2, _) = prepare_qoder_chat_body(&tools_body, model, uid, 0, true);
+            let h1 = build_qoder_cosy_headers(Some(&eb1), &url, uid, &acct.access_token, mid, &acct.label, "").ok();
+            let h2 = build_qoder_cosy_headers(Some(&eb2), &url, uid, &acct.access_token, mid, &acct.label, "").ok();
+            let ok1 = match h1 {
+                Some(hdrs) => call_qoder(&client, &url, hdrs, eb1, model, false, ToolAliasReverse::new()).await.is_ok(),
+                None => false,
+            };
+            let ok2 = match h2 {
+                Some(hdrs) => call_qoder(&client, &url, hdrs, eb2, model, false, ToolAliasReverse::new()).await.is_ok(),
+                None => false,
+            };
+            (ok1, ok2)
+        }
+        "codearts" => {
+            let base = acct.base_url_override.as_deref().or(prov_base.as_deref()).unwrap_or("https://snap-access.cn-north-4.myhuaweicloud.com");
+            let url = format!("{}{CODEARTS_CHAT_PATH}", base.trim_end_matches('/'));
+            if let Ok((ak, sk, st)) = codearts_parse_creds(&acct.access_token) {
+                let s1 = extra_providers::uuid_v4_hyphenated().replace('-', "");
+                let s2 = extra_providers::uuid_v4_hyphenated().replace('-', "");
+                let ok1 = call_codearts(&client, &url, &ak, &sk, st.as_deref(), &acct.id, &s1, serde_json::to_vec(&minimal_body).unwrap_or_default(), model, false).await.is_ok();
+                let ok2 = call_codearts(&client, &url, &ak, &sk, st.as_deref(), &acct.id, &s2, serde_json::to_vec(&tools_body).unwrap_or_default(), model, false).await.is_ok();
+                (ok1, ok2)
+            } else {
+                (false, false)
+            }
+        }
+        _ => {
+            let base = acct
+                .base_url_override
+                .clone()
+                .or(prov_base)
+                .unwrap_or_else(|| WB_CN_BASE.to_string());
+            let region = if provider == "workbuddy_intl" {
+                WorkBuddyRegion::Intl
+            } else {
+                WorkBuddyRegion::Cn
+            };
+            let req_headers = build_wb_chat_headers(
+                region,
+                &acct.access_token,
+                acct.user_id.as_deref(),
+                acct.enterprise_id.as_deref(),
+                acct.domain.as_deref(),
+            );
+            let url = format!("{}/v2/chat/completions", base.trim_end_matches('/'));
+            let ok1 = send_post_json(&client, &url, req_headers.clone(), &minimal_body)
+                .await
+                .is_ok();
+            let ok2 = send_post_json(&client, &url, req_headers, &tools_body)
+                .await
+                .is_ok();
+            (ok1, ok2)
+        }
+    };
     let verdict = match (step1_ok, step2_ok) {
         (true, true) => "账号与通道正常（文本 + 工具集均通过）",
         (true, false) => "归因：tools 工具集通道被风控拦截，请启用工具名别名与描述清洗",
@@ -968,35 +1027,68 @@ async fn call_qoder(
         return Err((status.as_u16(), format!("Qoder 返回 {status}: {}", truncate(&text, 400))));
     }
     let m_name = model.to_string();
-    let translated = resp.bytes_stream().map(move |chunk| match chunk {
-        Ok(b) => {
-            let text = String::from_utf8_lossy(&b);
-            let mut out = Vec::new();
-            for line in text.lines() {
-                if let Some(rest) = line.strip_prefix("data:") {
-                    match qoder_unwrap_sse_data(rest) {
-                        QoderSseUnwrapped::Skip => {}
-                        QoderSseUnwrapped::Done => out.extend_from_slice(&frame(None, "[DONE]")),
-                        QoderSseUnwrapped::Chunk(mut v) => {
-                            if let Some(s) = v.as_object_mut() {
-                                if !s.contains_key("model") {
-                                    s.insert("model".into(), json!(m_name));
+    let bs = resp.bytes_stream();
+    // 必须按完整换行符缓冲切片：TCP 分包可能从一条 JSON data: 行正中间劈开
+    let translated = futures_util::stream::unfold(
+        (bs, String::new(), false, VecDeque::new(), rev_alias, m_name),
+        |(mut bs, mut buf, mut done, mut q, rev, model_s)| async move {
+            loop {
+                if let Some(item) = q.pop_front() {
+                    return Some((Ok(item), (bs, buf, done, q, rev, model_s)));
+                }
+                if done {
+                    return None;
+                }
+                if let Some(pos) = buf.find('\n') {
+                    let line = buf[..pos].trim_end_matches('\r').to_string();
+                    buf.drain(..pos + 1);
+                    if let Some(rest) = line.strip_prefix("data:") {
+                        match qoder_unwrap_sse_data(rest) {
+                            QoderSseUnwrapped::Skip => {}
+                            QoderSseUnwrapped::Done => q.push_back(frame(None, "[DONE]")),
+                            QoderSseUnwrapped::Chunk(mut v) => {
+                                if let Some(s) = v.as_object_mut() {
+                                    if !s.contains_key("model") {
+                                        s.insert("model".into(), json!(model_s));
+                                    }
                                 }
+                                unalias_tools_in_openai_json(&mut v, &rev);
+                                q.push_back(frame(None, &v.to_string()));
                             }
-                            unalias_tools_in_openai_json(&mut v, &rev_alias);
-                            out.extend_from_slice(&frame(None, &v.to_string()));
+                            QoderSseUnwrapped::Err(code, msg) => {
+                                let err = json!({"error":{"code":code,"message":msg}});
+                                q.push_back(frame(None, &err.to_string()));
+                            }
                         }
-                        QoderSseUnwrapped::Err(code, msg) => {
-                            let err = json!({"error":{"code":code,"message":msg}});
-                            out.extend_from_slice(&frame(None, &err.to_string()));
+                    }
+                    continue;
+                }
+                match bs.next().await {
+                    Some(Ok(bytes)) => buf.push_str(&String::from_utf8_lossy(&bytes)),
+                    Some(Err(e)) => return Some((Err(format!("Qoder 流读取中断: {e}")), (bs, buf, true, q, rev, model_s))),
+                    None => {
+                        done = true;
+                        let rem = std::mem::take(&mut buf);
+                        let line = rem.trim();
+                        if let Some(rest) = line.strip_prefix("data:") {
+                            match qoder_unwrap_sse_data(rest) {
+                                QoderSseUnwrapped::Done => q.push_back(frame(None, "[DONE]")),
+                                QoderSseUnwrapped::Chunk(mut v) => {
+                                    unalias_tools_in_openai_json(&mut v, &rev);
+                                    q.push_back(frame(None, &v.to_string()));
+                                }
+                                QoderSseUnwrapped::Err(code, msg) => {
+                                    let err = json!({"error":{"code":code,"message":msg}});
+                                    q.push_back(frame(None, &err.to_string()));
+                                }
+                                QoderSseUnwrapped::Skip => {}
+                            }
                         }
                     }
                 }
             }
-            Ok(Bytes::from(out))
-        }
-        Err(e) => Err(format!("Qoder 流读取中断: {e}")),
-    });
+        },
+    );
     if want_stream {
         Ok(SubOutcome::OpenAiSseStream(Box::pin(translated)))
     } else {
