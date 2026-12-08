@@ -76,7 +76,12 @@ pub fn reset_ide_device(ide: &str, include_registry: bool) -> Result<Value, Stri
     }
     let sqm_id = gw_runtime::extra_providers::uuid_v4_hyphenated();
     let hex32 = sqm_id.replace('-', "");
-    let dev_id = format!("{}", &sqm_id.bytes().fold(100_000_000_000_000u64, |acc, b| acc.wrapping_mul(131).wrapping_add(b as u64)));
+    let dev_id = format!(
+        "{}",
+        sqm_id
+            .bytes()
+            .fold(100_000_000_000_000u64, |acc, b| acc.wrapping_mul(131).wrapping_add(b as u64))
+    );
 
     let mut steps = Vec::new();
     // 1. machineid（无 BOM 纯文本）

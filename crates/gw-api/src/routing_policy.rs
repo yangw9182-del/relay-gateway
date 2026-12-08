@@ -13,9 +13,10 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RouteStrategy {
+    #[default]
     Smart,
     Order,
     Rotate,
@@ -23,12 +24,6 @@ pub enum RouteStrategy {
     Pace,
     Fair,
     SpeedFirst,
-}
-
-impl Default for RouteStrategy {
-    fn default() -> Self {
-        Self::Smart
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

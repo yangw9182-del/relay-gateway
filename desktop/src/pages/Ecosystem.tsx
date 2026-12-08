@@ -54,6 +54,9 @@ export function EcosystemPage({
   const [cliPrompt, setCliPrompt] = useState('');
   const [cliOut, setCliOut] = useState('');
   const [cliBusy, setCliBusy] = useState(false);
+  const [oidcTok, setOidcTok] = useState('');
+  const [oidcName, setOidcName] = useState('ci-runner');
+  const [oidcKeyOut, setOidcKeyOut] = useState('');
   const [sessions, setSessions] = useState<any[]>([]);
 
   // Ledger
@@ -534,6 +537,52 @@ export function EcosystemPage({
                 </div>
               ))}
             </div>
+          </div>
+
+          <div className="apple-card space-y-2.5 p-4 lg:col-span-2">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-ink">CI/CD OIDC JWT 换取短效 `ck_` 子密钥（120 分钟 TTL）</span>
+              <Pill tone="neutral">POST /api/ops/oidc/exchange</Pill>
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
+              <input
+                value={oidcName}
+                onChange={(e) => setOidcName(e.target.value)}
+                placeholder="子密钥名称 (ci-runner)"
+                className="h-8 rounded-lg border border-hairline bg-elevated px-2.5 text-[12px] text-ink outline-none"
+              />
+              <input
+                value={oidcTok}
+                onChange={(e) => setOidcTok(e.target.value)}
+                placeholder="粘贴 GitHub Actions / GitLab OIDC ID Token (JWT)"
+                className="h-8 rounded-lg border border-hairline bg-elevated px-2.5 font-mono text-[12px] text-ink outline-none sm:col-span-2"
+              />
+              <button
+                type="button"
+                className="btn-apple-primary px-3 py-1 text-[12px]"
+                onClick={async () => {
+                  try {
+                    const r = await post<{ key: string; id: string }>('/api/ops/oidc/exchange', {
+                      id_token: oidcTok,
+                      name: oidcName,
+                    });
+                    setOidcKeyOut(r.key);
+                    onToast(`已签发临时子密钥 ${r.id}`);
+                  } catch (e) {
+                    handleErr(e, 'OIDC 换取失败');
+                  }
+                }}
+              >
+                换取 ck_ 子密钥
+              </button>
+            </div>
+            {oidcKeyOut && (
+              <input
+                readOnly
+                value={oidcKeyOut}
+                className="h-8 w-full rounded-lg border border-hairline bg-elevated px-2.5 font-mono text-[11.5px] text-emerald-500"
+              />
+            )}
           </div>
         </div>
       )}

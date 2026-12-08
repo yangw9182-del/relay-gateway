@@ -16,7 +16,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::app::Ctx;
-use crate::relay::{api_error, bearer, chat_completions};
+use crate::relay::{api_error, bearer, chat_completions, gate_request};
+use gw_protocol::Wire;
 
 // ════════════════════════════════════════════════════════════════════════════
 // ① Ollama 兼容协议（/api/tags, /api/chat, /api/generate）
@@ -159,6 +160,9 @@ pub async fn realtime_or_responses_ws(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
+    if let Err(resp) = gate_request(&ctx, None, &headers, Wire::Chat) {
+        return resp;
+    }
     let auth_tok = bearer(&headers);
     let hdr_clone = headers.clone();
     ws.on_upgrade(move |socket| handle_ws_session(ctx, auth_tok, hdr_clone, socket))
@@ -302,6 +306,10 @@ pub async fn audio_passthrough(
     uri: axum::http::Uri,
     body: Bytes,
 ) -> Response {
+    let gate = match gate_request(&ctx, None, &headers, Wire::Chat) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
     let sub_path = if uri.path().ends_with("/speech") {
         "/audio/speech"
     } else if uri.path().ends_with("/translations") {
@@ -316,15 +324,19 @@ pub async fn audio_passthrough(
         }
     }
     let snap = ctx.registry.snapshot();
+    let group_allowed = |gid: &str| gate.scoped_groups.is_empty() || gate.scoped_groups.iter().any(|sg| sg == gid);
     let chosen = snap.groups.iter().find(|g| {
-        !g.cfg.accounts.is_empty()
+        group_allowed(&g.id)
+            && !g.cfg.accounts.is_empty()
             && g.cfg.base_url.as_deref().is_some_and(|u| !u.trim().is_empty())
             && (model.is_empty() || g.match_model(&model, usize::MAX, true).is_some())
     });
     let Some(grp) = chosen.or_else(|| {
-        snap.groups
-            .iter()
-            .find(|g| !g.cfg.accounts.is_empty() && g.cfg.base_url.as_deref().is_some_and(|u| !u.is_empty()))
+        snap.groups.iter().find(|g| {
+            group_allowed(&g.id)
+                && !g.cfg.accounts.is_empty()
+                && g.cfg.base_url.as_deref().is_some_and(|u| !u.is_empty())
+        })
     }) else {
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "audio", "暂无支持 Audio 的可用上游分组");
     };
@@ -382,6 +394,7 @@ fn hex_str(b: &[u8]) -> String {
 }
 
 /// 标准 AWS SigV4 请求签名（可用于 Amazon Bedrock `bedrock-runtime.{region}.amazonaws.com` 或兼容端点）。
+#[allow(clippy::too_many_arguments)]
 pub fn sign_aws_sigv4(
     ak: &str,
     sk: &str,

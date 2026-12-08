@@ -378,7 +378,7 @@ pub(crate) struct ScopedGate {
 
 pub(crate) type GateCtx = ScopedGate;
 
-fn gate_request(
+pub(crate) fn gate_request(
     ctx: &Ctx,
     gid: Option<&str>,
     headers: &HeaderMap,
@@ -490,7 +490,11 @@ pub async fn relay_any(
         Err(msg) => return wire_error(wire, StatusCode::BAD_REQUEST, "invalid_request_error", msg),
     };
     if ctx.bun_host.is_enabled() {
-        payload = ctx.bun_host.invoke_hook("onRequest", &payload);
+        let host = ctx.bun_host.clone();
+        let req_val = payload.clone();
+        payload = tokio::task::spawn_blocking(move || host.invoke_hook("onRequest", &req_val))
+            .await
+            .unwrap_or(payload);
     }
     let Some(obj) = payload.as_object_mut() else {
         return wire_error(wire, StatusCode::BAD_REQUEST, "invalid_request_error", "请求体必须是 JSON 对象");
@@ -680,15 +684,57 @@ pub async fn relay_any(
     } else {
         Vec::new()
     };
-    let node_order = if node_chain.is_empty() {
-        Vec::new()
-    } else {
+    let node_order = if !node_chain.is_empty() {
         let avail: Vec<String> = snap
             .candidate_groups(&model)
             .into_iter()
             .filter_map(|gi| snap.groups.get(gi).map(|g| g.id.clone()))
             .collect();
         crate::routing_policy::expand_node_order(&node_chain, &avail)
+    } else if effective_gid.is_none() {
+        use crate::routing_policy::RouteStrategy;
+        let strategy = rp.as_ref().map(|p| p.strategy.clone()).unwrap_or_default();
+        let mut avail: Vec<String> = if matches!(
+            strategy,
+            RouteStrategy::Order | RouteStrategy::Rotate | RouteStrategy::SpeedFirst | RouteStrategy::Usage
+        ) {
+            snap.candidate_groups(&model)
+                .into_iter()
+                .filter_map(|gi| snap.groups.get(gi).map(|g| g.id.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        match strategy {
+            RouteStrategy::Order => avail,
+            RouteStrategy::Rotate if !avail.is_empty() => {
+                static ROUTE_ROTATE_SEQ: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                let shift = ROUTE_ROTATE_SEQ.fetch_add(1, Ordering::Relaxed) % avail.len();
+                avail.rotate_left(shift);
+                avail
+            }
+            RouteStrategy::SpeedFirst => {
+                avail.sort_by(|a, b| {
+                    let la = caps.as_ref().map(|c| c.latency(a)).filter(|&v| v > 0.0).unwrap_or(f64::MAX);
+                    let lb = caps.as_ref().map(|c| c.latency(b)).filter(|&v| v > 0.0).unwrap_or(f64::MAX);
+                    la.total_cmp(&lb).then_with(|| a.cmp(b))
+                });
+                avail
+            }
+            RouteStrategy::Usage => {
+                avail.sort_by(|a, b| {
+                    ctx.hist
+                        .day_used(a)
+                        .cmp(&ctx.hist.day_used(b))
+                        .then_with(|| a.cmp(b))
+                });
+                avail
+            }
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
     };
 
     for attempt in 0..limit {
@@ -757,10 +803,25 @@ pub async fn relay_any(
                     if let Some(m) = mask_map.as_ref() {
                         m.unmask_value(&mut chat_json);
                     }
-                    picker::report_ok(&ctx.state, &ctxp, &picked, t_req.elapsed().as_millis() as u64);
+                    let cli_ms = t_req.elapsed().as_millis() as u64;
+                    picker::report_ok(&ctx.state, &ctxp, &picked, cli_ms);
                     picker::release(&ctx.state, &picked.gid, &picked.acct_name);
                     ctx.state.req_ok.fetch_add(1, Ordering::Relaxed);
                     ctx.state.bump_series(true);
+                    ctx.ledger.record(crate::ledger::UsageEntry {
+                        ts: 0,
+                        provider: picked.gid.clone(),
+                        account: picked.acct_name.clone(),
+                        model: ctxp.model.clone(),
+                        protocol: wire.as_str().into(),
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        cached_tokens: 0,
+                        ttft_ms: cli_ms,
+                        total_ms: cli_ms,
+                        ok: true,
+                        cost_usd: 0.0,
+                    });
                     if stream {
                         let out_txt = chat_json
                             .pointer("/choices/0/message/content")
@@ -936,13 +997,37 @@ pub async fn relay_any(
                 ctx.hist.record(&picked.gid, &ctxp.model, true);
                 ctx.hist.record_route(&ctxp.model, is_primary, true, ms);
                 let parsed_opt = serde_json::from_slice::<Value>(&body).ok();
-                if let Some(parsed) = parsed_opt.as_ref() {
+                let (pt, ct, cached_t) = if let Some(parsed) = parsed_opt.as_ref() {
+                    let pt = parsed.pointer("/usage/prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let ct = parsed.pointer("/usage/completion_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let cached = parsed
+                        .pointer("/usage/prompt_tokens_details/cached_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
                     let tk = parsed
                         .pointer("/usage/total_tokens")
                         .and_then(Value::as_u64)
-                        .unwrap_or(0);
+                        .unwrap_or_else(|| pt.saturating_add(ct));
                     ctx.hist.record_tokens(&picked.gid, &ctxp.model, tk);
-                }
+                    (pt, ct, cached)
+                } else {
+                    (0, 0, 0)
+                };
+                let total_ms = t_req.elapsed().as_millis() as u64;
+                ctx.ledger.record(crate::ledger::UsageEntry {
+                    ts: 0,
+                    provider: picked.gid.clone(),
+                    account: picked.acct_name.clone(),
+                    model: ctxp.model.clone(),
+                    protocol: wire.as_str().into(),
+                    prompt_tokens: pt,
+                    completion_tokens: ct,
+                    cached_tokens: cached_t,
+                    ttft_ms: ms,
+                    total_ms,
+                    ok: true,
+                    cost_usd: 0.0,
+                });
                 picker::release(&ctx.state, &picked.gid, &picked.acct_name);
                 ctx.state.req_ok.fetch_add(1, Ordering::Relaxed);
                 ctx.state.bump_series(true);
@@ -952,7 +1037,7 @@ pub async fn relay_any(
                     model: ctxp.model.clone(),
                     account: picked.acct_name.clone(),
                     stream: false,
-                    ms: t_req.elapsed().as_millis() as u64,
+                    ms: total_ms,
                     ok: true,
                     note: String::new(),
                 });
@@ -961,6 +1046,18 @@ pub async fn relay_any(
                 let mut rescued_antml = false;
                 if let Some(ref mut chat_val) = normalized_opt {
                     rescued_antml = crate::routing_policy::rescue_antml_text_tool_calls(chat_val);
+                }
+                let mut bun_modified = false;
+                if ctx.bun_host.is_enabled() {
+                    if let Some(chat_val) = normalized_opt.take() {
+                        let host = ctx.bun_host.clone();
+                        let resp_val = chat_val.clone();
+                        let next_val = tokio::task::spawn_blocking(move || host.invoke_hook("onResponse", &resp_val))
+                            .await
+                            .unwrap_or(chat_val);
+                        normalized_opt = Some(next_val);
+                        bun_modified = true;
+                    }
                 }
 
                 if stream {
@@ -1025,7 +1122,7 @@ pub async fn relay_any(
                         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
                 }
 
-                let final_bytes = if wire == Wire::Chat && mask_map.is_none() && !rescued_antml {
+                let final_bytes = if wire == Wire::Chat && mask_map.is_none() && !rescued_antml && !bun_modified {
                     body
                 } else if let Some(mut chat_val) = normalized_opt {
                     if let Some(m) = mask_map.as_ref() {
@@ -1050,6 +1147,20 @@ pub async fn relay_any(
                 ctx.hist.record(&picked.gid, &ctxp.model, true);
                 ctx.hist.record_route(&ctxp.model, is_primary, true, ms);
                 ctx.hist.record_tokens(&picked.gid, &ctxp.model, 0);
+                ctx.ledger.record(crate::ledger::UsageEntry {
+                    ts: 0,
+                    provider: picked.gid.clone(),
+                    account: picked.acct_name.clone(),
+                    model: ctxp.model.clone(),
+                    protocol: wire.as_str().into(),
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    cached_tokens: 0,
+                    ttft_ms: ms,
+                    total_ms: ms,
+                    ok: true,
+                    cost_usd: 0.0,
+                });
                 ctx.state.req_ok.fetch_add(1, Ordering::Relaxed);
                 ctx.state.bump_series(true);
                 ctx.state.push_call(gw_runtime::state::CallRecord {

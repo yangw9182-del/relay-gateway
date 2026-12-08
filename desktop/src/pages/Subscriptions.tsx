@@ -186,6 +186,22 @@ export function SubscriptionsPage({
     }
   };
 
+  const handleEditTags = async (providerId: string, acctId: string, curTags?: string[]) => {
+    const raw = window.prompt('输入账号标签（英文逗号分隔）:', (curTags || []).join(', '));
+    if (raw === null) return;
+    const tags = raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    try {
+      await post(`/api/subs/${providerId}/accounts/${encodeURIComponent(acctId)}/tags`, { tags });
+      onToast('账号标签已更新');
+      await load();
+    } catch (e: any) {
+      onToast(e?.message || '更新标签失败', 'bad');
+    }
+  };
+
   return (
     <div className="space-y-4">
       <div className="glass flex flex-wrap items-center justify-between gap-3 rounded-2xl p-4">
@@ -317,7 +333,7 @@ export function SubscriptionsPage({
                     className="flex flex-wrap items-center justify-between gap-2 rounded-lg px-2 py-1 text-[11.5px] hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
                   >
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <span className="truncate font-medium text-ink">{a.label}</span>
                         <span className="font-mono text-[10.5px] text-muted">{a.token_tail}</span>
                         <span className="text-[10.5px] text-emerald-600 dark:text-emerald-400">
@@ -326,12 +342,25 @@ export function SubscriptionsPage({
                         {a.fail_count > 0 && (
                           <span className="text-[10.5px] text-rose-500">失败 {a.fail_count}</span>
                         )}
+                        {(a.tags || []).map((t) => (
+                          <Pill key={t} tone="neutral">
+                            {t}
+                          </Pill>
+                        ))}
                       </div>
                       {a.last_error && (
                         <div className="truncate text-[10.5px] text-rose-500">{a.last_error}</div>
                       )}
                     </div>
                     <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        title="编辑账号标签"
+                        onClick={() => void handleEditTags(p.id, a.id, a.tags)}
+                        className="rounded px-1.5 py-0.5 text-[10.5px] text-muted hover:bg-black/[0.04] hover:text-ink dark:hover:bg-white/[0.06]"
+                      >
+                        标签
+                      </button>
                       <AppleSwitch
                         checked={a.enabled}
                         onChange={(v) => void handleToggleAccount(p.id, a.id, v)}

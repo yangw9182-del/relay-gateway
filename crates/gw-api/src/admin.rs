@@ -4321,19 +4321,44 @@ pub async fn eco_artifact_create(
     }
 }
 
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 pub async fn eco_artifact_preview(State(ctx): State<Ctx>, Path(id): Path<String>) -> Response {
     let Ok(Some(art)) = ctx.ecosystem.get_artifact(&id) else {
         return (StatusCode::NOT_FOUND, "Artifact not found").into_response();
     };
-    let html = if art.kind == "html" {
-        art.content
+    let (html, csp) = if art.kind == "html" {
+        (
+            art.content,
+            "sandbox allow-scripts; default-src 'self' 'unsafe-inline' data:",
+        )
     } else {
-        format!("<!doctype html><html><body style='font-family:sans-serif;padding:20px'><h2>{}</h2><pre>{}</pre></body></html>", art.title, art.content)
+        (
+            format!(
+                "<!doctype html><html><body style='font-family:sans-serif;padding:20px'><h2>{}</h2><pre>{}</pre></body></html>",
+                escape_html(&art.title),
+                escape_html(&art.content)
+            ),
+            "sandbox; default-src 'none'; style-src 'unsafe-inline'",
+        )
     };
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "text/html; charset=utf-8")
-        .header("content-security-policy", "sandbox allow-scripts; default-src 'self' 'unsafe-inline' data:")
+        .header("content-security-policy", csp)
         .body(axum::body::Body::from(html))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
@@ -4499,7 +4524,10 @@ pub async fn bun_test(
     if let Some(r) = need_auth(&ctx, &headers) {
         return r;
     }
-    let out = ctx.bun_host.invoke_hook("onRequest", &sample);
+    let host = ctx.bun_host.clone();
+    let out = tokio::task::spawn_blocking(move || host.invoke_hook("onRequest", &sample))
+        .await
+        .unwrap_or_else(|_| json!({"error": "bun_host_join_error"}));
     Json(json!({"ok": true, "output": out, "status": ctx.bun_host.status()})).into_response()
 }
 

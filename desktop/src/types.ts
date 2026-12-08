@@ -343,6 +343,7 @@ export interface SubAccountView {
   cooldown_until: number;
   last_error?: string | null;
   token_tail: string;
+  tags?: string[];
 }
 
 export interface SubProviderView {

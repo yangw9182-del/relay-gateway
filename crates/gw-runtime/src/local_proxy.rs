@@ -194,49 +194,104 @@ async fn connect_target_via(
     allow_direct: bool,
 ) -> Result<TcpStream, String> {
     if let Some(u) = upstream {
-        if let Some(rest) = u.strip_prefix("http://") {
-            let hp = rest.trim_end_matches('/');
-            if let Ok(mut s) = TcpStream::connect(hp).await {
-                let req = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\nProxy-Connection: keep-alive\r\n\r\n");
-                if s.write_all(req.as_bytes()).await.is_ok() {
-                    let mut buf = [0u8; 512];
-                    if let Ok(n) = s.read(&mut buf).await {
-                        let line = String::from_utf8_lossy(&buf[..n]);
-                        if line.contains(" 200 ") {
-                            return Ok(s);
-                        }
-                    }
-                }
-            }
-        } else if let Some(rest) = u.strip_prefix("socks5://") {
-            let hp = rest.trim_end_matches('/');
-            if let Ok(mut s) = TcpStream::connect(hp).await {
-                if s.write_all(&[0x05, 0x01, 0x00]).await.is_ok() {
-                    let mut rep = [0u8; 2];
-                    if s.read_exact(&mut rep).await.is_ok() && rep == [0x05, 0x00] {
-                        let mut req = vec![0x05, 0x01, 0x00, 0x03, host.len() as u8];
-                        req.extend_from_slice(host.as_bytes());
-                        req.extend_from_slice(&port.to_be_bytes());
-                        if s.write_all(&req).await.is_ok() {
-                            let mut h = [0u8; 4];
-                            if s.read_exact(&mut h).await.is_ok() && h[1] == 0x00 {
-                                let skip = match h[3] {
-                                    0x01 => 6,
-                                    0x04 => 18,
-                                    0x03 => {
-                                        let mut l = [0u8; 1];
-                                        let _ = s.read_exact(&mut l).await;
-                                        l[0] as usize + 2
+        if let Ok(parsed) = url::Url::parse(u) {
+            if let (Some(uhost), Some(uport)) = (parsed.host_str(), parsed.port_or_known_default()) {
+                let raw_host = uhost.trim_start_matches('[').trim_end_matches(']');
+                match parsed.scheme() {
+                    "http" | "https" => {
+                        if let Ok(mut s) = TcpStream::connect((raw_host, uport)).await {
+                            let target_hp = if host.contains(':') {
+                                format!("[{host}]:{port}")
+                            } else {
+                                format!("{host}:{port}")
+                            };
+                            let mut req = format!(
+                                "CONNECT {target_hp} HTTP/1.1\r\nHost: {target_hp}\r\nProxy-Connection: keep-alive\r\n"
+                            );
+                            if !parsed.username().is_empty() || parsed.password().is_some() {
+                                use base64::Engine as _;
+                                let cred = format!(
+                                    "{}:{}",
+                                    parsed.username(),
+                                    parsed.password().unwrap_or("")
+                                );
+                                let enc = base64::engine::general_purpose::STANDARD.encode(cred.as_bytes());
+                                req.push_str(&format!("Proxy-Authorization: Basic {enc}\r\n"));
+                            }
+                            req.push_str("\r\n");
+                            if s.write_all(req.as_bytes()).await.is_ok() {
+                                let mut buf = [0u8; 512];
+                                if let Ok(n) = s.read(&mut buf).await {
+                                    let head = String::from_utf8_lossy(&buf[..n]);
+                                    if head.lines().next().is_some_and(|l| l.contains(" 200 ")) {
+                                        return Ok(s);
                                     }
-                                    _ => 0,
-                                };
-                                let mut dummy = vec![0u8; skip];
-                                if s.read_exact(&mut dummy).await.is_ok() {
-                                    return Ok(s);
                                 }
                             }
                         }
                     }
+                    "socks5" | "socks5h" if host.len() <= 255 => {
+                        if let Ok(mut s) = TcpStream::connect((raw_host, uport)).await {
+                            let has_auth = !parsed.username().is_empty() || parsed.password().is_some();
+                            let greet: &[u8] = if has_auth {
+                                &[0x05, 0x02, 0x00, 0x02]
+                            } else {
+                                &[0x05, 0x01, 0x00]
+                            };
+                            if s.write_all(greet).await.is_ok() {
+                                let mut rep = [0u8; 2];
+                                if s.read_exact(&mut rep).await.is_ok() && rep[0] == 0x05 {
+                                    let auth_ok = match rep[1] {
+                                        0x00 => true,
+                                        0x02 if has_auth => {
+                                            let ub = parsed.username().as_bytes();
+                                            let pb = parsed.password().unwrap_or("").as_bytes();
+                                            if ub.len() <= 255 && pb.len() <= 255 {
+                                                let mut pkt = Vec::with_capacity(3 + ub.len() + pb.len());
+                                                pkt.push(0x01);
+                                                pkt.push(ub.len() as u8);
+                                                pkt.extend_from_slice(ub);
+                                                pkt.push(pb.len() as u8);
+                                                pkt.extend_from_slice(pb);
+                                                let mut auth_rep = [0u8; 2];
+                                                s.write_all(&pkt).await.is_ok()
+                                                    && s.read_exact(&mut auth_rep).await.is_ok()
+                                                    && auth_rep[1] == 0x00
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                        _ => false,
+                                    };
+                                    if auth_ok {
+                                        let mut req = vec![0x05, 0x01, 0x00, 0x03, host.len() as u8];
+                                        req.extend_from_slice(host.as_bytes());
+                                        req.extend_from_slice(&port.to_be_bytes());
+                                        if s.write_all(&req).await.is_ok() {
+                                            let mut h = [0u8; 4];
+                                            if s.read_exact(&mut h).await.is_ok() && h[1] == 0x00 {
+                                                let skip = match h[3] {
+                                                    0x01 => 6,
+                                                    0x04 => 18,
+                                                    0x03 => {
+                                                        let mut l = [0u8; 1];
+                                                        let _ = s.read_exact(&mut l).await;
+                                                        l[0] as usize + 2
+                                                    }
+                                                    _ => 0,
+                                                };
+                                                let mut dummy = vec![0u8; skip];
+                                                if s.read_exact(&mut dummy).await.is_ok() {
+                                                    return Ok(s);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }

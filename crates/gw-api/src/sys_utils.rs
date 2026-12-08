@@ -48,7 +48,9 @@ pub fn get_autostart_status() -> bool {
             .is_ok();
     }
     #[cfg(not(windows))]
-    false
+    {
+        false
+    }
 }
 
 pub fn set_autostart(on: bool) -> Result<bool, String> {
@@ -66,7 +68,7 @@ pub fn set_autostart(on: bool) -> Result<bool, String> {
         } else {
             let _ = rk.delete_value("RelayGateway");
         }
-        return Ok(on);
+        Ok(on)
     }
     #[cfg(not(windows))]
     {
@@ -87,8 +89,10 @@ pub fn sync_wiring_to_wsl2(gateway_url: &str, api_key: &str) -> Result<Value, St
     let raw = String::from_utf16_lossy(
         &list_out
             .stdout
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect::<Vec<_>>(),
     );
     let distros: Vec<String> = raw

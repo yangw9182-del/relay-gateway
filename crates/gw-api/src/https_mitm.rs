@@ -122,7 +122,7 @@ impl HttpsMitmManager {
         let cert = leaf_params.self_signed(&kp).map_err(|e| e.to_string())?;
 
         let cert_der = CertificateDer::from(cert.der().to_vec());
-        let key_der = PrivateKeyDer::try_from(kp.serialize_der()).map_err(|e| format!("{e}"))?;
+        let key_der = PrivateKeyDer::try_from(kp.serialize_der()).map_err(|e| e.to_string())?;
         let tls_cfg = ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert_der], key_der)

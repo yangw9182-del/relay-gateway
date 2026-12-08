@@ -169,7 +169,7 @@ fn aes128_cbc_base64(key16: &str, plaintext: &[u8]) -> Result<String, String> {
 fn rsa_encrypt_base64(plaintext: &str) -> Result<String, String> {
     let modulus = BigUint::parse_bytes(QODER_RSA_MODULUS_HEX.as_bytes(), 16)
         .ok_or_else(|| "Qoder RSA 公钥解析失败".to_string())?;
-    let key_len = ((modulus.bits() + 7) / 8) as usize;
+    let key_len = modulus.bits().div_ceil(8) as usize;
     let message = plaintext.as_bytes();
     if message.len() + 11 > key_len {
         return Err("Qoder RSA 明文超长".into());
@@ -718,6 +718,7 @@ fn canonical_query_str(parsed: &url::Url) -> String {
 }
 
 /// CodeArts / Huawei APIG `SDK-HMAC-SHA256` 签名器（同时支持长期 AK/SK 与 OAuth STS 临时凭据）。
+#[allow(clippy::too_many_arguments)]
 pub fn sign_codearts_request(
     ak: &str,
     sk: &str,

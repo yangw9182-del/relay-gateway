@@ -35,6 +35,12 @@ export function SubscriptionsExtrasPanel({
   const [jwtRes, setJwtRes] = useState('');
   const [ccUri, setCcUri] = useState('');
   const [doubaoCookie, setDoubaoCookie] = useState('');
+  const [swIde, setSwIde] = useState('trae');
+  const [swProv, setSwProv] = useState('trae');
+  const [swAcct, setSwAcct] = useState('');
+  const [ccParseTxt, setCcParseTxt] = useState('');
+  const [batchTxt, setBatchTxt] = useState('');
+  const [showBatch, setShowBatch] = useState(false);
 
   const loadIdes = useCallback(async () => {
     try {
@@ -100,7 +106,62 @@ export function SubscriptionsExtrasPanel({
             </div>
           ))}
         </div>
+        <div className="grid grid-cols-3 gap-1.5 pt-1 text-[11.5px]">
+          <select
+            value={swIde}
+            onChange={(e) => setSwIde(e.target.value)}
+            className="h-7 rounded-lg border border-hairline bg-elevated px-2 text-ink"
+          >
+            {['trae', 'cursor', 'kiro', 'windsurf', 'antigravity'].map((k) => (
+              <option key={k} value={k}>
+                IDE: {k}
+              </option>
+            ))}
+          </select>
+          <select
+            value={swProv}
+            onChange={(e) => {
+              setSwProv(e.target.value);
+              setSwAcct('');
+            }}
+            className="h-7 rounded-lg border border-hairline bg-elevated px-2 text-ink"
+          >
+            {providers.map((p) => (
+              <option key={p.id} value={p.id}>
+                池: {p.id}
+              </option>
+            ))}
+          </select>
+          <select
+            value={swAcct}
+            onChange={(e) => setSwAcct(e.target.value)}
+            className="h-7 rounded-lg border border-hairline bg-elevated px-2 text-ink"
+          >
+            <option value="">选号切换…</option>
+            {(providers.find((p) => p.id === swProv)?.accounts || []).map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.label}
+              </option>
+            ))}
+          </select>
+        </div>
         <div className="flex flex-wrap gap-2 pt-1 text-[11.5px]">
+          <button
+            type="button"
+            disabled={!swAcct}
+            className="btn-apple-primary px-2.5 py-1"
+            onClick={async () => {
+              try {
+                await post('/api/switcher/switch', { ide: swIde, provider: swProv, account_id: swAcct });
+                onToast(`已将 ${swIde} 切号并刷新凭证`);
+                void loadIdes();
+              } catch (e) {
+                errToast(e);
+              }
+            }}
+          >
+            一键注入切号
+          </button>
           <button
             type="button"
             className="btn-apple-secondary px-2.5 py-1"
@@ -131,6 +192,13 @@ export function SubscriptionsExtrasPanel({
           >
             导出订阅快照 (B7)
           </button>
+          <button
+            type="button"
+            className="btn-apple-secondary px-2.5 py-1"
+            onClick={() => setShowBatch((v) => !v)}
+          >
+            {showBatch ? '收起导入' : '导入 ccswitch:// / 快照'}
+          </button>
         </div>
         {ccUri && (
           <input
@@ -138,6 +206,59 @@ export function SubscriptionsExtrasPanel({
             value={ccUri}
             className="h-7 w-full rounded-lg border border-hairline bg-elevated px-2 font-mono text-[10.5px] text-muted"
           />
+        )}
+        {showBatch && (
+          <div className="space-y-1.5 rounded-lg border border-hairline/60 p-2 text-[11.5px]">
+            <div className="flex gap-1.5">
+              <input
+                value={ccParseTxt}
+                onChange={(e) => setCcParseTxt(e.target.value)}
+                placeholder="粘贴 ccswitch:// 深链解析…"
+                className="h-7 flex-1 rounded-lg border border-hairline bg-elevated px-2 font-mono text-ink"
+              />
+              <button
+                type="button"
+                className="btn-apple-secondary px-2"
+                onClick={async () => {
+                  try {
+                    const r = await post<any>('/api/switcher/ccswitch', { uri: ccParseTxt });
+                    setProbeOut(JSON.stringify(r.payload, null, 2));
+                    onToast('ccswitch:// 解析成功');
+                  } catch (e) {
+                    errToast(e);
+                  }
+                }}
+              >
+                解析深链
+              </button>
+            </div>
+            <div className="flex gap-1.5">
+              <textarea
+                rows={2}
+                value={batchTxt}
+                onChange={(e) => setBatchTxt(e.target.value)}
+                placeholder="粘贴 /api/subs/export 导出的 SubStoreFile JSON 批量导入…"
+                className="flex-1 rounded-lg border border-hairline bg-elevated p-1.5 font-mono text-[10.5px] text-ink"
+              />
+              <button
+                type="button"
+                className="btn-apple-secondary px-2"
+                onClick={async () => {
+                  try {
+                    const payload = JSON.parse(batchTxt);
+                    const r = await post<{ imported: number }>('/api/subs/import-batch', payload);
+                    onToast(`已批量导入 ${r.imported || 0} 个订阅账号`);
+                    setBatchTxt('');
+                    onRefresh();
+                  } catch (e) {
+                    errToast(e);
+                  }
+                }}
+              >
+                批量导入
+              </button>
+            </div>
+          </div>
         )}
       </div>
 
@@ -426,6 +547,20 @@ export function RandomCheckinAndPythonRescueCard({
           </button>
         </div>
       </div>
+      {rc?.plans && Object.keys(rc.plans).length > 0 && (
+        <div className="rounded-lg border border-hairline/60 bg-elevated/50 p-2 text-[11px]">
+          <div className="mb-1 font-medium text-muted">今日 ({rc.date}) 确定性错峰排期：</div>
+          <div className="flex flex-wrap gap-1.5 font-mono">
+            {Object.entries(rc.plans).flatMap(([pid, m]: [string, any]) =>
+              Object.entries(m || {}).map(([aid, slot]: [string, any]) => (
+                <Pill key={`${pid}:${aid}`} tone="neutral">
+                  {pid}:{aid.slice(-6)} → {String(slot)}
+                </Pill>
+              ))
+            )}
+          </div>
+        </div>
+      )}
       {pyOut && (
         <pre className="max-h-28 overflow-auto rounded-lg bg-elevated p-2 font-mono text-[11px] text-ink">{pyOut}</pre>
       )}
@@ -509,12 +644,13 @@ export function GroupBulkSyncCard({
 }
 
 export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: ToastFn; onAskKey: () => void }) {
-  const [routing, setRouting] = useState<any>({ strategy: 'smart', pseudo_stream: false, ttft_fallback_secs: 0, nodes: [] });
+  const [routing, setRouting] = useState<any>({ strategy: 'smart', pseudo_stream: false, ttft_fallback_secs: 10, nodes: [] });
   const [bunStatus, setBunStatus] = useState<any>(null);
   const [pluginCode, setPluginCode] = useState(
     'exports.onRequest = (payload) => {\n  return payload;\n};'
   );
   const [httpsSt, setHttpsSt] = useState<any>(null);
+  const [mitmCaptures, setMitmCaptures] = useState<any[]>([]);
   const [sysSt, setSysSt] = useState<any>(null);
   const [alertsCfg, setAlertsCfg] = useState<any>({ enabled: false, bark_url: '', feishu_webhook: '', dingtalk_webhook: '', wecom_webhook: '' });
   const [upstreams, setUpstreams] = useState<any[]>([]);
@@ -522,10 +658,11 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
 
   const loadAll = useCallback(async () => {
     try {
-      const [r, b, h, s, a] = await Promise.all([
+      const [r, b, h, cap, s, a] = await Promise.all([
         api<any>('/api/settings/routing'),
         api<any>('/api/plugins/bun'),
         api<any>('/api/https'),
+        api<any>('/api/https/captures'),
         api<any>('/api/sys/status'),
         api<any>('/api/ops/alerts'),
       ]);
@@ -533,6 +670,7 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
       setBunStatus(b);
       if (b?.config?.plugins?.[0]?.code) setPluginCode(b.config.plugins[0].code);
       setHttpsSt(h);
+      setMitmCaptures(cap?.captures || []);
       setSysSt(s);
       if (a?.config) setAlertsCfg(a.config);
     } catch {
@@ -575,7 +713,7 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
             <input
               type="number"
               min={0}
-              value={routing.ttft_fallback_secs || 0}
+              value={routing.ttft_fallback_secs ?? 10}
               onChange={(e) => setRouting({ ...routing, ttft_fallback_secs: Number(e.target.value) || 0 })}
               placeholder="首字对冲超时秒 (如 10)"
               className="h-8 rounded-lg border border-hairline bg-elevated px-2 font-mono text-ink"
@@ -689,6 +827,22 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
               value={httpsSt.trust.windows_cmd}
               className="h-7 w-full rounded-lg border border-hairline bg-elevated px-2 font-mono text-[10.5px] text-muted"
             />
+          )}
+          {(httpsSt?.status?.capture_enabled || mitmCaptures.length > 0) && (
+            <div className="max-h-24 space-y-1 overflow-auto rounded-lg border border-hairline/60 bg-elevated/40 p-2 font-mono text-[10.5px]">
+              <div className="flex items-center justify-between text-muted">
+                <span>MITM 嗅探记录 ({mitmCaptures.length})</span>
+                <button type="button" className="hover:text-ink" onClick={() => void loadAll()}>
+                  刷新
+                </button>
+              </div>
+              {mitmCaptures.slice(0, 10).map((c, idx) => (
+                <div key={idx} className="truncate text-ink">
+                  {c.host}
+                  {c.path} — <span className="text-muted">{c.hint}</span>
+                </div>
+              ))}
+            </div>
           )}
           <div className="flex items-center justify-between border-t border-hairline/50 pt-2 text-[12px]">
             <span>Windows 开机自启</span>

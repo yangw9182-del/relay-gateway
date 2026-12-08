@@ -879,7 +879,7 @@ pub struct TraeSseDecoder {
 impl TraeSseDecoder {
     pub fn new(model: &str) -> Self {
         Self {
-            chat_id: format!("chatcmpl-trae-{}", &random_hex(16)),
+            chat_id: format!("chatcmpl-trae-{}", random_hex(16)),
             model: model.to_string(),
             ..Default::default()
         }

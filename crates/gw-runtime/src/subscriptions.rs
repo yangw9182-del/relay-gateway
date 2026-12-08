@@ -552,7 +552,7 @@ impl SubStore {
             return Err(format!("未知订阅反代池: {provider}"));
         }
         if acct.id.trim().is_empty() {
-            acct.id = format!("{provider}_{}", &random_hex(10));
+            acct.id = format!("{provider}_{}", random_hex(10));
         }
         let mut data = self.load_or_read();
         let entry = data.providers.entry(provider.to_string()).or_default();
@@ -1105,7 +1105,7 @@ impl SubStore {
         mode: &str,
     ) -> Result<LoginFlowStatus, String> {
         let client = http.client(None);
-        let flow_id = format!("flow_{}", &random_hex(12));
+        let flow_id = format!("flow_{}", random_hex(12));
         match (provider, mode) {
             ("workbuddy", _) | ("workbuddy_intl", _) => {
                 let region = if provider == "workbuddy_intl" {

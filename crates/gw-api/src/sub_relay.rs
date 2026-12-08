@@ -56,6 +56,7 @@ fn stable_seed(s: &str) -> u64 {
     h
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn try_dispatch_subscription(
     ctx: &Ctx,
     gate: &GateCtx,
@@ -329,6 +330,20 @@ pub(crate) async fn try_dispatch_subscription(
                     ok: true,
                     note: "subscription".into(),
                 });
+                ctx.ledger.record(crate::ledger::UsageEntry {
+                    ts: 0,
+                    provider: provider.to_string(),
+                    account: acct.label.clone(),
+                    model: model.to_string(),
+                    protocol: wire.as_str().into(),
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    cached_tokens: 0,
+                    ttft_ms: ms,
+                    total_ms: ms,
+                    ok: true,
+                    cost_usd: 0.0,
+                });
                 let body = if let Some((enc, rem_mask)) = make_encoder(wire, model, mask_map.take()) {
                     Body::from_stream(wrap_encoded_stream_detached(Bytes::new(), s, enc, rem_mask))
                 } else {
@@ -513,6 +528,7 @@ async fn send_post_json(
     Ok(resp)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn call_wb_or_copilot(
     client: &reqwest::Client,
     url: &str,
