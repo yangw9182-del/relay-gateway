@@ -36,10 +36,15 @@ import type { CallItem, CheckinStatusResponse, GroupRow, SeriesBucket, StatsResp
 import { AppleCheckbox, EmptyState, KvRow, Pill, SegmentedControl, StatCard } from '../components/Controls';
 
 const PROTO_LABELS: Record<string, string> = {
+  'openai-chat': 'Chat',
   chat: 'Chat',
+  'openai-responses': 'Resp',
   responses: 'Resp',
+  'anthropic-messages': 'Claude',
   anthropic: 'Claude',
+  'google-gemini': 'Gemini',
   gemini: 'Gemini',
+  'openai-completions': 'Comp',
   completions: 'Comp',
 };
 

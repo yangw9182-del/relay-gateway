@@ -124,7 +124,7 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
     return base.filter((c) => {
       if (callFilter === 'ok' && !c.ok) return false;
       if (callFilter === 'fail' && c.ok) return false;
-      if (callProto !== 'all' && (c.protocol || '').toLowerCase() !== callProto) return false;
+      if (callProto !== 'all' && !(c.protocol || '').toLowerCase().includes(callProto)) return false;
       if (!needle) return true;
       return [c.gid, c.model, c.req_model, c.real_model, c.account, c.note, c.proxy, c.err_kind]
         .some((v) => (v || '').toLowerCase().includes(needle));
@@ -409,11 +409,11 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
                   className="h-8 rounded-lg border border-hairline bg-elevated px-2 text-[12px] text-ink"
                 >
                   <option value="all">全部协议</option>
-                  <option value="chat">OpenAI Chat</option>
-                  <option value="responses">Responses</option>
-                  <option value="anthropic">Claude</option>
-                  <option value="gemini">Gemini</option>
-                  <option value="completions">Completions</option>
+                  <option value="openai-chat">OpenAI Chat</option>
+                  <option value="openai-responses">Responses</option>
+                  <option value="anthropic-messages">Claude</option>
+                  <option value="google-gemini">Gemini</option>
+                  <option value="openai-completions">Completions</option>
                 </select>
                 <SegmentedControl
                   value={callFilter}

@@ -332,7 +332,7 @@ pub async fn calls_list(
         if only_fail && c.ok {
             continue;
         }
-        if !proto.is_empty() && proto != "all" && c.protocol.to_ascii_lowercase() != proto {
+        if !proto.is_empty() && proto != "all" && !contains_ascii_ci(&c.protocol, &proto) {
             continue;
         }
         if !needle.is_empty()
