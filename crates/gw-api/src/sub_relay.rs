@@ -95,14 +95,37 @@ pub(crate) async fn try_dispatch_subscription(
     // 最多 3 次账号轮换；若首轮遭遇 11128（内容/指纹审查）或 4054，自动升级激进短规则重发
     let mut aggressive = false;
     let mut last_err: (u16, String) = (503, format!("订阅池 {provider} 暂无可用账号或全部冷却中"));
+    let mut any_picked = false;
+    let client_key_label = gate.scoped_id.clone().unwrap_or_else(|| "root".into());
     let t0 = Instant::now();
 
     for attempt in 0..3 {
         let Some((mut acct, prov_base)) = ctx.subs.pick_account(provider) else {
             break;
         };
+        any_picked = true;
         if let Err(e) = ctx.subs.ensure_valid_token(&ctx.http, provider, &mut acct, false).await {
             ctx.subs.record_outcome(provider, &acct.id, false, Some(e.clone()));
+            ctx.state.push_call(gw_runtime::state::CallRecord {
+                ts: gw_runtime::state::now_millis(),
+                gid: provider.to_string(),
+                model: model.to_string(),
+                account: acct.label.clone(),
+                stream,
+                ms: t0.elapsed().as_millis() as u64,
+                ok: false,
+                note: e.chars().take(160).collect(),
+                protocol: wire.as_str().into(),
+                req_model: model.to_string(),
+                real_model: real_model.clone(),
+                status: 401,
+                ttft_ms: t0.elapsed().as_millis() as u64,
+                client_key: client_key_label.clone(),
+                proxy: gw_runtime::state::mask_proxy_label(acct.proxy.as_deref()),
+                attempt: (attempt + 1) as u8,
+                err_kind: "auth".into(),
+                ..Default::default()
+            });
             last_err = (502, e);
             continue;
         }
@@ -259,6 +282,12 @@ pub(crate) async fn try_dispatch_subscription(
                 ctx.subs.record_outcome(provider, &acct.id, true, None);
                 ctx.state.req_ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 ctx.state.bump_series(true);
+                let pt = chat_val.pointer("/usage/prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let ct = chat_val.pointer("/usage/completion_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let cached_t = chat_val
+                    .pointer("/usage/prompt_tokens_details/cached_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
                 ctx.state.push_call(gw_runtime::state::CallRecord {
                     ts: gw_runtime::state::now_millis(),
                     gid: provider.to_string(),
@@ -268,6 +297,18 @@ pub(crate) async fn try_dispatch_subscription(
                     ms,
                     ok: true,
                     note: if use_pseudo_stream { "sub(pseudo)".into() } else { "subscription".into() },
+                    protocol: wire.as_str().into(),
+                    req_model: model.to_string(),
+                    real_model: real_model.clone(),
+                    status: 200,
+                    ttft_ms: ms,
+                    prompt_tokens: pt,
+                    completion_tokens: ct,
+                    cached_tokens: cached_t,
+                    client_key: client_key_label.clone(),
+                    proxy: gw_runtime::state::mask_proxy_label(acct.proxy.as_deref()),
+                    attempt: (attempt + 1) as u8,
+                    ..Default::default()
                 });
                 ctx.ledger.record(crate::ledger::UsageEntry {
                     ts: 0,
@@ -275,9 +316,9 @@ pub(crate) async fn try_dispatch_subscription(
                     account: acct.label.clone(),
                     model: model.to_string(),
                     protocol: wire.as_str().into(),
-                    prompt_tokens: chat_val.pointer("/usage/prompt_tokens").and_then(Value::as_u64).unwrap_or(0),
-                    completion_tokens: chat_val.pointer("/usage/completion_tokens").and_then(Value::as_u64).unwrap_or(0),
-                    cached_tokens: 0,
+                    prompt_tokens: pt,
+                    completion_tokens: ct,
+                    cached_tokens: cached_t,
                     ttft_ms: ms,
                     total_ms: ms,
                     ok: true,
@@ -329,6 +370,15 @@ pub(crate) async fn try_dispatch_subscription(
                     ms,
                     ok: true,
                     note: "subscription".into(),
+                    protocol: wire.as_str().into(),
+                    req_model: model.to_string(),
+                    real_model: real_model.clone(),
+                    status: 200,
+                    ttft_ms: ms,
+                    client_key: client_key_label.clone(),
+                    proxy: gw_runtime::state::mask_proxy_label(acct.proxy.as_deref()),
+                    attempt: (attempt + 1) as u8,
+                    ..Default::default()
                 });
                 ctx.ledger.record(crate::ledger::UsageEntry {
                     ts: 0,
@@ -363,6 +413,35 @@ pub(crate) async fn try_dispatch_subscription(
             }
             Err((status, detail)) => {
                 ctx.subs.record_outcome(provider, &acct.id, false, Some(detail.clone()));
+                let ek = if detail.contains("11128") || detail.contains("BLOCKED") {
+                    "risk"
+                } else if status == 429 {
+                    "rate"
+                } else if status == 401 || status == 403 {
+                    "auth"
+                } else {
+                    "upstream"
+                };
+                ctx.state.push_call(gw_runtime::state::CallRecord {
+                    ts: gw_runtime::state::now_millis(),
+                    gid: provider.to_string(),
+                    model: model.to_string(),
+                    account: acct.label.clone(),
+                    stream,
+                    ms,
+                    ok: false,
+                    note: detail.chars().take(160).collect(),
+                    protocol: wire.as_str().into(),
+                    req_model: model.to_string(),
+                    real_model: real_model.clone(),
+                    status,
+                    ttft_ms: ms,
+                    client_key: client_key_label.clone(),
+                    proxy: gw_runtime::state::mask_proxy_label(acct.proxy.as_deref()),
+                    attempt: (attempt + 1) as u8,
+                    err_kind: ek.into(),
+                    ..Default::default()
+                });
                 last_err = (status, detail.clone());
                 let is_fingerprint_or_transient = detail.contains("11128")
                     || detail.contains("4054")
@@ -380,16 +459,28 @@ pub(crate) async fn try_dispatch_subscription(
     let ms = t0.elapsed().as_millis() as u64;
     ctx.state.req_fail.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     ctx.state.bump_series(false);
-    ctx.state.push_call(gw_runtime::state::CallRecord {
-        ts: gw_runtime::state::now_millis(),
-        gid: provider.to_string(),
-        model: model.to_string(),
-        account: String::new(),
-        stream,
-        ms,
-        ok: false,
-        note: last_err.1.clone(),
-    });
+    if !any_picked {
+        ctx.state.push_call(gw_runtime::state::CallRecord {
+            ts: gw_runtime::state::now_millis(),
+            gid: provider.to_string(),
+            model: model.to_string(),
+            account: String::new(),
+            stream,
+            ms,
+            ok: false,
+            note: last_err.1.chars().take(160).collect(),
+            protocol: wire.as_str().into(),
+            req_model: model.to_string(),
+            real_model,
+            status: last_err.0,
+            ttft_ms: ms,
+            client_key: client_key_label,
+            proxy: String::new(),
+            attempt: 1,
+            err_kind: "unavailable".into(),
+            ..Default::default()
+        });
+    }
     let code = StatusCode::from_u16(last_err.0).unwrap_or(StatusCode::BAD_GATEWAY);
     Some(wire_error(wire, code, "subscription_upstream", last_err.1))
 }

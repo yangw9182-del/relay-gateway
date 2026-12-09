@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   Bolt,
@@ -35,44 +35,229 @@ import { fmtClock, fmtCompact, fmtHm, fmtInt, fmtMs, pct } from '../lib/format';
 import type { CallItem, CheckinStatusResponse, GroupRow, SeriesBucket, StatsResponse, ViewKey } from '../types';
 import { AppleCheckbox, EmptyState, KvRow, Pill, SegmentedControl, StatCard } from '../components/Controls';
 
-export function CallsTable({ rows }: { rows: CallItem[] }) {
+const PROTO_LABELS: Record<string, string> = {
+  chat: 'Chat',
+  responses: 'Resp',
+  anthropic: 'Claude',
+  gemini: 'Gemini',
+  completions: 'Comp',
+};
+
+const ERR_KIND_LABELS: Record<string, string> = {
+  rate: '限流',
+  auth: '鉴权',
+  balance: '无额度',
+  no_balance: '无额度',
+  net: '网络',
+  upstream: '上游',
+  risk: '风控',
+  unavailable: '无可用号',
+};
+
+function fmtProxyShort(proxy?: string) {
+  if (!proxy) return '';
+  if (proxy === 'direct') return '直连';
+  if (proxy === 'cli') return 'CLI';
+  return proxy.replace(/^https?:\/\//i, '').replace(/^socks5h?:\/\//i, 's5:');
+}
+
+export function CallsTable({
+  rows,
+  compact = false,
+  onInspectSite,
+}: {
+  rows: CallItem[];
+  compact?: boolean;
+  onInspectSite?: (gid: string) => void;
+}) {
+  const [expandedKey, setExpandedKey] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
   if (!rows.length) {
     return <EmptyState title="还没有调用记录" desc="向本地网关发起任意对话请求后会实时展示在这里" />;
   }
+
   return (
-    <table className="w-full border-collapse text-[12.5px]">
+    <table className="w-full border-collapse text-[12px]">
       <thead>
         <tr className="border-b border-hairline/75 text-left text-[11px] font-semibold text-muted">
-          <th className="sticky top-0 bg-surface px-3.5 py-2.5">时间</th>
-          <th className="sticky top-0 bg-surface px-3.5 py-2.5">模型</th>
-          <th className="sticky top-0 bg-surface px-3.5 py-2.5">站点</th>
-          <th className="sticky top-0 bg-surface px-3.5 py-2.5">账号</th>
-          <th className="sticky top-0 bg-surface px-3.5 py-2.5 text-right">耗时</th>
-          <th className="sticky top-0 bg-surface px-3.5 py-2.5">结果</th>
-          <th className="sticky top-0 bg-surface px-3.5 py-2.5">备注</th>
+          <th className="sticky top-0 z-10 bg-surface px-3 py-2">时间 / 通道</th>
+          <th className="sticky top-0 z-10 bg-surface px-3 py-2">模型</th>
+          <th className="sticky top-0 z-10 bg-surface px-3 py-2">站点 / 账号 / 出口</th>
+          <th className="sticky top-0 z-10 bg-surface px-3 py-2 text-right">耗时 / Token</th>
+          <th className="sticky top-0 z-10 bg-surface px-3 py-2">结果 / 诊断</th>
         </tr>
       </thead>
       <tbody>
-        {rows.map((c, idx) => (
-          <tr
-            key={`${c.ts}-${idx}`}
-            className="border-b border-hairline/45 transition last:border-b-0 hover:bg-elevated/60"
-          >
-            <td className="whitespace-nowrap px-3.5 py-2 font-mono text-muted">{fmtClock(c.ts)}</td>
-            <td className="max-w-[160px] truncate px-3.5 py-2 font-mono font-semibold text-ink">
-              {c.model || '—'}
-            </td>
-            <td className="max-w-[120px] truncate px-3.5 py-2 text-muted">{c.gid || '—'}</td>
-            <td className="max-w-[120px] truncate px-3.5 py-2 text-muted">{c.account || '—'}</td>
-            <td className="whitespace-nowrap px-3.5 py-2 text-right font-mono tabular-nums text-ink">
-              {fmtMs(c.ms)}
-            </td>
-            <td className="whitespace-nowrap px-3.5 py-2">
-              <Pill tone={c.ok ? 'ok' : 'bad'}>{c.ok ? '成功' : '失败'}</Pill>
-            </td>
-            <td className="max-w-[180px] truncate px-3.5 py-2 text-muted">{c.note || ''}</td>
-          </tr>
-        ))}
+        {rows.map((c, idx) => {
+          const rowKey = `${c.ts}-${c.gid}-${c.account}-${idx}`;
+          const expanded = expandedKey === rowKey;
+          const proto = c.protocol ? PROTO_LABELS[c.protocol] || c.protocol : '';
+          const reqM = c.req_model || c.model || '—';
+          const mappedDiff = c.real_model && c.real_model !== reqM;
+          const pt = c.prompt_tokens || 0;
+          const ct = c.completion_tokens || 0;
+          const cached = c.cached_tokens || 0;
+          const hasTokens = pt > 0 || ct > 0;
+          const statusCode = c.status || (c.ok ? 200 : 0);
+          const ek = c.err_kind ? ERR_KIND_LABELS[c.err_kind] || c.err_kind : '';
+          const isPseudo = c.note?.includes('pseudo');
+          const pShort = fmtProxyShort(c.proxy);
+
+          return (
+            <Fragment key={rowKey}>
+              <tr
+                onClick={() => setExpandedKey(expanded ? null : rowKey)}
+                className={`cursor-pointer border-b border-hairline/45 transition last:border-b-0 hover:bg-elevated/70 ${
+                  expanded ? 'bg-elevated/60' : ''
+                }`}
+              >
+                <td className="whitespace-nowrap px-3 py-2 align-top">
+                  <div className="font-mono text-[11.5px] text-ink">{fmtClock(c.ts)}</div>
+                  <div className="mt-0.5 flex items-center gap-1">
+                    {proto && (
+                      <span className="rounded bg-sky-500/12 px-1 py-0.2 font-mono text-[10px] font-semibold text-sky-600 dark:text-sky-400">
+                        {proto}
+                      </span>
+                    )}
+                    <span
+                      className={`rounded px-1 py-0.2 font-mono text-[10px] ${
+                        isPseudo
+                          ? 'bg-violet-500/12 text-violet-600 dark:text-violet-400'
+                          : c.stream
+                            ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
+                            : 'bg-black/[0.05] text-muted dark:bg-white/[0.06]'
+                      }`}
+                    >
+                      {isPseudo ? '伪流' : c.stream ? 'SSE' : 'JSON'}
+                    </span>
+                  </div>
+                </td>
+
+                <td className="max-w-[175px] px-3 py-2 align-top">
+                  <div className="truncate font-mono text-[12px] font-semibold text-ink" title={reqM}>
+                    {reqM}
+                  </div>
+                  {mappedDiff && (
+                    <div className="truncate font-mono text-[10.5px] text-muted" title={`上游真实模型: ${c.real_model}`}>
+                      ↳ {c.real_model}
+                    </div>
+                  )}
+                </td>
+
+                <td className="max-w-[190px] px-3 py-2 align-top">
+                  <div className="flex items-center gap-1">
+                    {onInspectSite && c.gid && !['auto'].includes(c.gid) ? (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onInspectSite(c.gid);
+                        }}
+                        className="truncate font-medium text-sky-600 hover:underline dark:text-sky-400"
+                        title={`查看站 ${c.gid}`}
+                      >
+                        {c.gid}
+                      </button>
+                    ) : (
+                      <span className="truncate font-medium text-ink">{c.gid || '—'}</span>
+                    )}
+                    {(c.attempt || 1) > 1 && (
+                      <span className="shrink-0 rounded bg-amber-500/15 px-1 font-mono text-[10px] text-amber-600 dark:text-amber-400">
+                        #{c.attempt}
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-0.5 flex items-center gap-1.5 text-[10.5px] text-muted">
+                    <span className="truncate">{c.account || '—'}</span>
+                    {pShort && (
+                      <span className="shrink-0 rounded border border-hairline/70 px-1 font-mono text-[9.5px]">
+                        {pShort}
+                      </span>
+                    )}
+                  </div>
+                </td>
+
+                <td className="whitespace-nowrap px-3 py-2 text-right align-top font-mono tabular-nums">
+                  <div className="text-[12px] font-semibold text-ink">{fmtMs(c.ms)}</div>
+                  {c.stream && (c.ttft_ms || 0) > 0 && c.ttft_ms !== c.ms ? (
+                    <div className="text-[10px] text-sky-500">TTFT {fmtMs(c.ttft_ms)}</div>
+                  ) : hasTokens ? (
+                    <div className="text-[10px] text-muted">
+                      ↑{fmtCompact(pt)} ↓{fmtCompact(ct)}
+                      {cached > 0 ? ` ⚡${fmtCompact(cached)}` : ''}
+                    </div>
+                  ) : null}
+                </td>
+
+                <td className={`${compact ? 'max-w-[165px]' : 'max-w-[260px]'} px-3 py-2 align-top`}>
+                  <div className="flex items-center gap-1">
+                    <Pill tone={c.ok ? 'ok' : 'bad'}>
+                      {statusCode > 0 ? `${statusCode} ` : ''}
+                      {c.ok ? '成功' : ek || '失败'}
+                    </Pill>
+                    {c.client_key && c.client_key !== 'root' && !compact && (
+                      <span className="truncate rounded border border-hairline/70 px-1 font-mono text-[10px] text-muted">
+                        {c.client_key}
+                      </span>
+                    )}
+                  </div>
+                  {c.note && (
+                    <div className="mt-0.5 truncate text-[10.5px] text-muted" title={c.note}>
+                      {c.note}
+                    </div>
+                  )}
+                </td>
+              </tr>
+              {expanded && (
+                <tr className="border-b border-hairline/60 bg-elevated/85">
+                  <td colSpan={5} className="px-3.5 py-2.5 text-[11.5px]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] text-muted">
+                        <span>
+                          密钥: <b className="text-ink">{c.client_key || 'root'}</b>
+                        </span>
+                        <span>
+                          路由: <b className="text-ink">{reqM}</b>
+                          {c.real_model ? ` → ${c.real_model}` : ''}
+                        </span>
+                        <span>
+                          出口: <b className="text-ink">{c.proxy || '—'}</b>
+                        </span>
+                        <span>
+                          耗时: <b className="text-ink">{fmtMs(c.ms)}</b>
+                          {(c.ttft_ms || 0) > 0 ? ` (TTFT ${fmtMs(c.ttft_ms)})` : ''}
+                        </span>
+                        <span>
+                          Token: <b className="text-ink">{pt}</b> in / <b className="text-ink">{ct}</b> out
+                          {cached > 0 ? ` / ${cached} cached` : ''}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void navigator.clipboard?.writeText(JSON.stringify(c, null, 2));
+                          setCopiedKey(rowKey);
+                          setTimeout(() => setCopiedKey(null), 1500);
+                        }}
+                        className="btn-apple-secondary px-2 py-0.5 text-[10.5px]"
+                      >
+                        {copiedKey === rowKey ? <Check size={11} className="text-emerald-500" /> : <Copy size={11} />}
+                        {copiedKey === rowKey ? '已复制' : '复制诊断 JSON'}
+                      </button>
+                    </div>
+                    {c.note && (
+                      <div className="mt-1.5 rounded-lg border border-hairline/60 bg-surface px-2.5 py-1.5 font-mono text-[11px] text-ink">
+                        {c.note}
+                      </div>
+                    )}
+                  </td>
+                </tr>
+              )}
+            </Fragment>
+          );
+        })}
       </tbody>
     </table>
   );
@@ -194,7 +379,13 @@ export function OverviewPage({
   const ringStroke =
     healthScore >= 85 ? '#10b981' : healthScore >= 55 ? '#f59e0b' : '#ef4444';
 
-  const calls = (stats?.calls || []).filter((c) => !onlyFail || !c.ok).slice(0, 20);
+  const allCalls = stats?.calls || [];
+  const calls = allCalls.filter((c) => !onlyFail || !c.ok).slice(0, 20);
+  const recentOk = allCalls.filter((c) => c.ok).length;
+  const recentFail = allCalls.length - recentOk;
+  const recentAvgMs = allCalls.length
+    ? Math.round(allCalls.reduce((acc, c) => acc + (c.ms || 0), 0) / allCalls.length)
+    : 0;
   const hotRoutes = [...(stats?.routes || [])]
     .sort((a, b) => (b.attempts || 0) - (a.attempts || 0))
     .slice(0, 6);
@@ -694,62 +885,78 @@ export function OverviewPage({
           </div>
         </div>
 
-        {/* Right: Quick Client Connect + Ops Grid */}
+        {/* Right: Recent Calls (Always Visible, Exceeds 8787) + Client Connect + Ops Grid */}
         <div className="flex flex-col gap-4">
-          {calls.length > 0 ? (
-            <div className="apple-card flex-1 overflow-hidden">
-              <div className="flex items-center justify-between border-b border-hairline/70 px-4 py-3">
-                <h3 className="text-[14px] font-semibold text-ink">最近调用流水</h3>
+          <div className="apple-card flex-1 overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline/70 px-4 py-3">
+              <div className="flex items-center gap-2">
+                <h3 className="text-[14px] font-semibold text-ink">最近调用</h3>
+                {allCalls.length > 0 && (
+                  <div className="flex items-center gap-1 font-mono text-[10.5px]">
+                    <Pill tone="ok">✓{recentOk}</Pill>
+                    {recentFail > 0 && <Pill tone="bad">✗{recentFail}</Pill>}
+                    <span className="text-muted">均{fmtMs(recentAvgMs)}</span>
+                  </div>
+                )}
+              </div>
+              <div className="flex items-center gap-2.5">
                 <AppleCheckbox checked={onlyFail} onChange={setOnlyFail} label="只看失败" />
-              </div>
-              <div className="max-h-[260px] overflow-auto">
-                <CallsTable rows={calls} />
-              </div>
-            </div>
-          ) : (
-            <div className="apple-card overflow-hidden">
-              <div className="flex items-center justify-between border-b border-hairline/70 px-4 py-3">
-                <div>
-                  <h3 className="text-[14px] font-semibold text-ink">客户端接入凭证</h3>
-                  <p className="text-[11.5px] text-muted">适用于 Cherry Studio / Cursor / OpenAI SDK</p>
-                </div>
                 <button
                   type="button"
-                  onClick={() => copyItem('curl', curlSnippet, 'cURL 示例')}
-                  className="btn-apple-secondary px-2.5 py-1 text-[11.5px]"
+                  onClick={() => onNavigate('logs')}
+                  className="inline-flex items-center gap-0.5 text-[11.5px] font-medium text-sky-500 hover:underline"
                 >
-                  {copiedKey === 'curl' ? <Check size={12} className="text-emerald-500" /> : <Copy size={12} />}
-                  复制 cURL
+                  全部流水 <ChevronRight size={13} />
                 </button>
               </div>
-              <div className="p-4 pt-2">
-                <KvRow
-                  label="API Base URL"
-                  value={<code className="font-mono text-[12px] font-semibold">{baseEndpoint}</code>}
-                />
-                <KvRow
-                  label="内核架构"
-                  value={<span className="font-medium">Rust · axum + reqwest</span>}
-                />
-                <KvRow
-                  label="启动时间"
-                  value={<span className="font-mono">{fmtClock(stats?.boot_ts)}</span>}
-                />
-                <KvRow
-                  label="快捷维护"
-                  value={
-                    <button
-                      type="button"
-                      onClick={() => onAction('recheck')}
-                      className="inline-flex items-center gap-1 text-[12px] font-medium text-sky-500 hover:underline"
-                    >
-                      <Shield size={12} /> 重置冷却状态
-                    </button>
-                  }
-                />
-              </div>
             </div>
-          )}
+            <div className="max-h-[290px] overflow-auto">
+              <CallsTable rows={calls} compact onInspectSite={onInspect} />
+            </div>
+          </div>
+
+          <div className="apple-card overflow-hidden">
+            <div className="flex items-center justify-between border-b border-hairline/70 px-4 py-3">
+              <div>
+                <h3 className="text-[14px] font-semibold text-ink">客户端接入凭证</h3>
+                <p className="text-[11.5px] text-muted">适用于 Cherry Studio / Cursor / OpenAI SDK</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => copyItem('curl', curlSnippet, 'cURL 示例')}
+                className="btn-apple-secondary px-2.5 py-1 text-[11.5px]"
+              >
+                {copiedKey === 'curl' ? <Check size={12} className="text-emerald-500" /> : <Copy size={12} />}
+                复制 cURL
+              </button>
+            </div>
+            <div className="p-4 pt-2">
+              <KvRow
+                label="API Base URL"
+                value={<code className="font-mono text-[12px] font-semibold">{baseEndpoint}</code>}
+              />
+              <KvRow
+                label="内核架构"
+                value={<span className="font-medium">Rust · axum + reqwest</span>}
+              />
+              <KvRow
+                label="启动时间"
+                value={<span className="font-mono">{fmtClock(stats?.boot_ts)}</span>}
+              />
+              <KvRow
+                label="快捷维护"
+                value={
+                  <button
+                    type="button"
+                    onClick={() => onAction('recheck')}
+                    className="inline-flex items-center gap-1 text-[12px] font-medium text-sky-500 hover:underline"
+                  >
+                    <Shield size={12} /> 重置冷却状态
+                  </button>
+                }
+              />
+            </div>
+          </div>
 
           <div className="apple-card overflow-hidden">
             <div className="flex items-center justify-between border-b border-hairline/70 px-4 py-2.5">

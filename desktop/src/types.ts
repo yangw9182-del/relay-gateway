@@ -28,6 +28,18 @@ export interface CallItem {
   ms: number;
   ok: boolean;
   note: string;
+  protocol?: string;
+  req_model?: string;
+  real_model?: string;
+  status?: number;
+  ttft_ms?: number;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  cached_tokens?: number;
+  client_key?: string;
+  proxy?: string;
+  attempt?: number;
+  err_kind?: string;
 }
 
 export interface RouteItem {

@@ -513,16 +513,6 @@ pub fn report_ok(state: &State, ctx: &PickCtx, pick: &Pick, ms: u64) {
     gs.ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     gs.clear_gm_dead(&ctx.model);
     state.record_route(&ctx.model, &pick.gid, true);
-    state.push_call(crate::state::CallRecord {
-        ts: now_millis(),
-        gid: pick.gid.clone(),
-        model: ctx.model.clone(),
-        account: pick.acct_name.clone(),
-        stream: false,
-        ms,
-        ok: true,
-        note: String::new(),
-    });
 }
 
 /// 统计一个组当前的可用账号数（面板用）。

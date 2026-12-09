@@ -12,8 +12,8 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { api } from '../lib/api';
-import { fmtCompact, fmtHm, fmtInt, pct } from '../lib/format';
+import { api, post } from '../lib/api';
+import { fmtCompact, fmtHm, fmtInt, fmtMs, pct } from '../lib/format';
 import type { CallItem, MatrixRow, TokenTrendResponse } from '../types';
 import { EmptyState, Pill, SegmentedControl, StatCard } from '../components/Controls';
 import { CallsTable } from './Overview';
@@ -25,6 +25,25 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
   const [matrixQ, setMatrixQ] = useState('');
   const [trend, setTrend] = useState<TokenTrendResponse | null>(null);
   const [callFilter, setCallFilter] = useState<'all' | 'ok' | 'fail'>('all');
+  const [callProto, setCallProto] = useState<string>('all');
+  const [callQ, setCallQ] = useState('');
+  const [liveCalls, setLiveCalls] = useState<CallItem[] | null>(null);
+  const [liveSummary, setLiveSummary] = useState<any>(null);
+  const [paused, setPaused] = useState(false);
+
+  const loadCalls = useCallback(async () => {
+    try {
+      const qs = new URLSearchParams({ limit: '200' });
+      if (callFilter === 'fail') qs.set('only_fail', '1');
+      if (callProto !== 'all') qs.set('protocol', callProto);
+      if (callQ.trim()) qs.set('q', callQ.trim());
+      const d = await api<{ calls: CallItem[]; summary?: any }>(`/api/calls?${qs.toString()}`);
+      setLiveCalls(d.calls || []);
+      setLiveSummary(d.summary || null);
+    } catch {
+      /* fallback to props.calls */
+    }
+  }, [callFilter, callProto, callQ]);
 
   const loadMatrix = useCallback(async () => {
     try {
@@ -59,7 +78,15 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
   useEffect(() => {
     if (tab === 'matrix') void loadMatrix();
     else if (tab === 'tokens') void loadTrend();
-  }, [tab, loadMatrix, loadTrend]);
+    else if (tab === 'calls') {
+      void loadCalls();
+      if (paused) return;
+      const id = setInterval(() => {
+        if (!document.hidden) void loadCalls();
+      }, 3000);
+      return () => clearInterval(id);
+    }
+  }, [tab, loadMatrix, loadTrend, loadCalls, paused]);
 
   const filteredMatrix = useMemo(() => {
     const k = matrixQ.trim().toLowerCase();
@@ -92,10 +119,40 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
   const totalRate = pct(totalOk, totalReq);
 
   const filteredCalls = useMemo(() => {
-    if (callFilter === 'ok') return calls.filter((c) => c.ok);
-    if (callFilter === 'fail') return calls.filter((c) => !c.ok);
-    return calls;
-  }, [calls, callFilter]);
+    const base = liveCalls ?? calls;
+    const needle = callQ.trim().toLowerCase();
+    return base.filter((c) => {
+      if (callFilter === 'ok' && !c.ok) return false;
+      if (callFilter === 'fail' && c.ok) return false;
+      if (callProto !== 'all' && (c.protocol || '').toLowerCase() !== callProto) return false;
+      if (!needle) return true;
+      return [c.gid, c.model, c.req_model, c.real_model, c.account, c.note, c.proxy, c.err_kind]
+        .some((v) => (v || '').toLowerCase().includes(needle));
+    });
+  }, [liveCalls, calls, callFilter, callProto, callQ]);
+
+  const callsSummary = useMemo(() => {
+    if (liveSummary && callFilter !== 'ok') return liveSummary;
+    const total = filteredCalls.length;
+    const ok = filteredCalls.filter((c) => c.ok).length;
+    const avgMs = total ? Math.round(filteredCalls.reduce((s, c) => s + (c.ms || 0), 0) / total) : 0;
+    const ttftAvgMs = total
+      ? Math.round(filteredCalls.reduce((s, c) => s + (c.ttft_ms || c.ms || 0), 0) / total)
+      : 0;
+    const promptTokens = filteredCalls.reduce((s, c) => s + (c.prompt_tokens || 0), 0);
+    const completionTokens = filteredCalls.reduce((s, c) => s + (c.completion_tokens || 0), 0);
+    const cachedTokens = filteredCalls.reduce((s, c) => s + (c.cached_tokens || 0), 0);
+    return {
+      total,
+      ok,
+      fail: total - ok,
+      avg_ms: avgMs,
+      ttft_avg_ms: ttftAvgMs,
+      prompt_tokens: promptTokens,
+      completion_tokens: completionTokens,
+      cached_tokens: cachedTokens,
+    };
+  }, [liveSummary, callFilter, filteredCalls]);
 
   const trendData = (trend?.series || []).map((p) => ({
     label: fmtHm(p.ts),
@@ -294,24 +351,106 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
       )}
 
       {tab === 'calls' && (
-        <div className="apple-card overflow-hidden">
-          <div className="flex items-center justify-between border-b border-hairline/70 px-4 py-3">
-            <div>
-              <h3 className="text-[14px] font-semibold text-ink">本次启动调用流水</h3>
-              <p className="text-[11.5px] text-muted">当前筛选 {fmtInt(filteredCalls.length)} 条实时尝试</p>
-            </div>
-            <SegmentedControl
-              value={callFilter}
-              onChange={setCallFilter}
-              options={[
-                { value: 'all', label: '全部' },
-                { value: 'ok', label: '成功' },
-                { value: 'fail', label: '失败' },
-              ]}
+        <div className="space-y-3">
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+            <StatCard
+              label="最近流水样本"
+              value={fmtInt(callsSummary.total || 0)}
+              hint={`成功 ${callsSummary.ok || 0} · 失败 ${callsSummary.fail || 0}`}
+              tone="blue"
+              icon={Activity}
+            />
+            <StatCard
+              label="样本成功率"
+              value={`${pct(callsSummary.ok || 0, Math.max(1, callsSummary.total || 0)).toFixed(1)}%`}
+              hint="实时保留最近 200 次尝试"
+              tone="green"
+              icon={CheckCircle2}
+            />
+            <StatCard
+              label="平均耗时 / TTFT"
+              value={fmtMs(callsSummary.avg_ms || 0)}
+              hint={`首字均耗 ${fmtMs(callsSummary.ttft_avg_ms || 0)}`}
+              tone="amber"
+              icon={BarChart3}
+            />
+            <StatCard
+              label="样本 Token 合计"
+              value={fmtCompact((callsSummary.prompt_tokens || 0) + (callsSummary.completion_tokens || 0))}
+              hint={`↑${fmtCompact(callsSummary.prompt_tokens || 0)} ↓${fmtCompact(callsSummary.completion_tokens || 0)}${
+                (callsSummary.cached_tokens || 0) > 0 ? ` ⚡${fmtCompact(callsSummary.cached_tokens)}` : ''
+              }`}
+              tone="violet"
+              icon={Coins}
             />
           </div>
-          <div className="max-h-[calc(100vh-265px)] overflow-auto">
-            <CallsTable rows={filteredCalls} />
+
+          <div className="apple-card overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline/70 px-4 py-3">
+              <div>
+                <h3 className="text-[14px] font-semibold text-ink">实时调用流水（点击行展开诊断详情）</h3>
+                <p className="text-[11.5px] text-muted">
+                  涵盖协议通道、模型映射、代理出口、首字耗时 TTFT、Token/缓存与状态码 · 当前匹配 {fmtInt(filteredCalls.length)} 条
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search size={13} className="pointer-events-none absolute left-2.5 top-2.5 text-muted" />
+                  <input
+                    value={callQ}
+                    onChange={(e) => setCallQ(e.target.value)}
+                    placeholder="搜站名 / 模型 / 账号 / 出口 / 报错…"
+                    className="h-8 w-52 rounded-lg border border-hairline bg-elevated pl-8 pr-2.5 text-[12px] text-ink outline-none"
+                  />
+                </div>
+                <select
+                  value={callProto}
+                  onChange={(e) => setCallProto(e.target.value)}
+                  className="h-8 rounded-lg border border-hairline bg-elevated px-2 text-[12px] text-ink"
+                >
+                  <option value="all">全部协议</option>
+                  <option value="chat">OpenAI Chat</option>
+                  <option value="responses">Responses</option>
+                  <option value="anthropic">Claude</option>
+                  <option value="gemini">Gemini</option>
+                  <option value="completions">Completions</option>
+                </select>
+                <SegmentedControl
+                  value={callFilter}
+                  onChange={setCallFilter}
+                  options={[
+                    { value: 'all', label: '全部' },
+                    { value: 'ok', label: '成功' },
+                    { value: 'fail', label: '失败' },
+                  ]}
+                />
+                <button
+                  type="button"
+                  onClick={() => setPaused((v) => !v)}
+                  className="btn-apple-secondary h-8 px-2.5 text-[11.5px]"
+                >
+                  {paused ? '继续刷新' : '暂停'}
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      await post('/api/calls/clear', {});
+                      setLiveCalls([]);
+                      setLiveSummary(null);
+                    } catch {
+                      /* ignore */
+                    }
+                  }}
+                  className="btn-apple-secondary h-8 px-2.5 text-[11.5px] text-rose-500"
+                >
+                  清空
+                </button>
+              </div>
+            </div>
+            <div className="max-h-[calc(100vh-340px)] overflow-auto">
+              <CallsTable rows={filteredCalls} />
+            </div>
           </div>
         </div>
       )}

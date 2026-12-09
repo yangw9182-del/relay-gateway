@@ -92,6 +92,8 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/checkin/failover", get(admin::failover_status).post(admin::run_failover))
         .route("/caps", get(admin::caps_state))
         .route("/caps/probe", post(admin::caps_probe))
+        .route("/calls", get(admin::calls_list))
+        .route("/calls/clear", post(admin::calls_clear))
         .route("/proxy/rebind", post(admin::proxy_rebind))
         .route("/proxy/blacklist", post(admin::proxy_blacklist))
         .route("/proxy/forward", get(admin::proxy_forward_status).post(admin::proxy_forward_toggle))

@@ -669,6 +669,8 @@ pub async fn relay_any(
     let mut attempts: Vec<String> = Vec::new();
     let mut last_kind = ErrKind::Upstream;
     let mut tried_alias = 0usize;
+    let mut pushed_call = false;
+    let client_key_label = gate.scoped_id.clone().unwrap_or_else(|| "root".into());
 
     let is_trae = headers
         .get(axum::http::header::USER_AGENT)
@@ -808,6 +810,25 @@ pub async fn relay_any(
                     picker::release(&ctx.state, &picked.gid, &picked.acct_name);
                     ctx.state.req_ok.fetch_add(1, Ordering::Relaxed);
                     ctx.state.bump_series(true);
+                    ctx.state.push_call(gw_runtime::state::CallRecord {
+                        ts: gw_runtime::state::now_millis(),
+                        gid: picked.gid.clone(),
+                        model: ctxp.model.clone(),
+                        account: picked.acct_name.clone(),
+                        stream,
+                        ms: cli_ms,
+                        ok: true,
+                        note: "codearts-cli".into(),
+                        protocol: wire.as_str().into(),
+                        req_model: model.clone(),
+                        real_model: picked.real_model.clone(),
+                        status: 200,
+                        ttft_ms: cli_ms,
+                        client_key: client_key_label.clone(),
+                        proxy: "cli".into(),
+                        attempt: (attempt + 1) as u8,
+                        ..Default::default()
+                    });
                     ctx.ledger.record(crate::ledger::UsageEntry {
                         ts: 0,
                         provider: picked.gid.clone(),
@@ -882,8 +903,30 @@ pub async fn relay_any(
                         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
                 }
                 Err(err) => {
+                    let cli_ms = t_req.elapsed().as_millis() as u64;
                     picker::report_fail(&ctx.state, &mut ctxp, &picked, ErrKind::Upstream);
                     picker::release(&ctx.state, &picked.gid, &picked.acct_name);
+                    pushed_call = true;
+                    ctx.state.push_call(gw_runtime::state::CallRecord {
+                        ts: gw_runtime::state::now_millis(),
+                        gid: picked.gid.clone(),
+                        model: ctxp.model.clone(),
+                        account: picked.acct_name.clone(),
+                        stream,
+                        ms: cli_ms,
+                        ok: false,
+                        note: err.chars().take(120).collect(),
+                        protocol: wire.as_str().into(),
+                        req_model: model.clone(),
+                        real_model: picked.real_model.clone(),
+                        status: 502,
+                        ttft_ms: cli_ms,
+                        client_key: client_key_label.clone(),
+                        proxy: "cli".into(),
+                        attempt: (attempt + 1) as u8,
+                        err_kind: "upstream".into(),
+                        ..Default::default()
+                    });
                     attempts.push(format!("codearts-cli: {err}"));
                     continue;
                 }
@@ -980,6 +1023,7 @@ pub async fn relay_any(
                         ctx.pool.mark_bad(p);
                     }
                 }
+                pushed_call = true;
                 ctx.state.push_call(gw_runtime::state::CallRecord {
                     ts: gw_runtime::state::now_millis(),
                     gid: picked.gid.clone(),
@@ -989,6 +1033,16 @@ pub async fn relay_any(
                     ms,
                     ok: false,
                     note: detail,
+                    protocol: wire.as_str().into(),
+                    req_model: model.clone(),
+                    real_model: picked.real_model.clone(),
+                    status,
+                    ttft_ms: ms,
+                    client_key: client_key_label.clone(),
+                    proxy: gw_runtime::state::mask_proxy_label(proxy.as_deref()),
+                    attempt: (attempt + 1) as u8,
+                    err_kind: kind.as_str().into(),
+                    ..Default::default()
                 });
                 attempts.push(note);
             }
@@ -1036,10 +1090,28 @@ pub async fn relay_any(
                     gid: picked.gid.clone(),
                     model: ctxp.model.clone(),
                     account: picked.acct_name.clone(),
-                    stream: false,
+                    stream,
                     ms: total_ms,
                     ok: true,
-                    note: String::new(),
+                    note: if stream {
+                        "pseudo-stream".into()
+                    } else if mask_map.is_some() {
+                        "masked".into()
+                    } else {
+                        String::new()
+                    },
+                    protocol: wire.as_str().into(),
+                    req_model: model.clone(),
+                    real_model: picked.real_model.clone(),
+                    status,
+                    ttft_ms: ms,
+                    prompt_tokens: pt,
+                    completion_tokens: ct,
+                    cached_tokens: cached_t,
+                    client_key: client_key_label.clone(),
+                    proxy: gw_runtime::state::mask_proxy_label(proxy.as_deref()),
+                    attempt: (attempt + 1) as u8,
+                    ..Default::default()
                 });
 
                 let mut normalized_opt = parsed_opt;
@@ -1171,7 +1243,16 @@ pub async fn relay_any(
                     stream: true,
                     ms,
                     ok: true,
-                    note: String::new(),
+                    note: if mask_map.is_some() { "masked".into() } else { String::new() },
+                    protocol: wire.as_str().into(),
+                    req_model: model.clone(),
+                    real_model: picked.real_model.clone(),
+                    status: 200,
+                    ttft_ms: ms,
+                    client_key: client_key_label.clone(),
+                    proxy: gw_runtime::state::mask_proxy_label(proxy.as_deref()),
+                    attempt: (attempt + 1) as u8,
+                    ..Default::default()
                 });
 
                 let guard = InflightDropGuard {
@@ -1221,6 +1302,29 @@ pub async fn relay_any(
     ctx.state.req_fail.fetch_add(1, Ordering::Relaxed);
     ctx.state.bump_series(false);
     let detail = attempts.iter().take(6).cloned().collect::<Vec<_>>().join(" | ");
+    if !pushed_call {
+        let total_ms = t_req.elapsed().as_millis() as u64;
+        ctx.state.push_call(gw_runtime::state::CallRecord {
+            ts: gw_runtime::state::now_millis(),
+            gid: effective_gid.unwrap_or("auto").to_string(),
+            model: model.clone(),
+            account: String::new(),
+            stream,
+            ms: total_ms,
+            ok: false,
+            note: if detail.is_empty() { "无可用账号".into() } else { detail.chars().take(160).collect() },
+            protocol: wire.as_str().into(),
+            req_model: model.clone(),
+            real_model: String::new(),
+            status: status.as_u16(),
+            ttft_ms: total_ms,
+            client_key: client_key_label,
+            proxy: String::new(),
+            attempt: attempts.len().max(1) as u8,
+            err_kind: last_kind.as_str().into(),
+            ..Default::default()
+        });
+    }
     wire_error(
         wire,
         status,

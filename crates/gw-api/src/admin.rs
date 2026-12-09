@@ -276,6 +276,121 @@ pub async fn health(State(ctx): State<Ctx>) -> Response {
     .into_response()
 }
 
+fn call_to_json(c: &gw_runtime::state::CallRecord) -> Value {
+    json!({
+        "ts": c.ts,
+        "gid": c.gid,
+        "model": c.model,
+        "account": c.account,
+        "stream": c.stream,
+        "ms": c.ms,
+        "ok": c.ok,
+        "note": c.note,
+        "protocol": c.protocol,
+        "req_model": c.req_model,
+        "real_model": c.real_model,
+        "status": c.status,
+        "ttft_ms": c.ttft_ms,
+        "prompt_tokens": c.prompt_tokens,
+        "completion_tokens": c.completion_tokens,
+        "cached_tokens": c.cached_tokens,
+        "client_key": c.client_key,
+        "proxy": c.proxy,
+        "attempt": c.attempt,
+        "err_kind": c.err_kind,
+    })
+}
+
+pub async fn calls_list(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let only_fail = q.get("only_fail").is_some_and(|v| v == "1" || v == "true");
+    let proto = q.get("protocol").map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
+    let needle = q.get("q").map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
+    let limit = q
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(200)
+        .clamp(1, 200);
+
+    let guard = ctx.state.calls.lock();
+    let mut rows = Vec::new();
+    let mut total = 0usize;
+    let mut ok_n = 0usize;
+    let mut sum_ms = 0u64;
+    let mut sum_ttft = 0u64;
+    let mut sum_pt = 0u64;
+    let mut sum_ct = 0u64;
+    let mut sum_cached = 0u64;
+
+    for c in guard.iter().rev() {
+        if only_fail && c.ok {
+            continue;
+        }
+        if !proto.is_empty() && proto != "all" && c.protocol.to_ascii_lowercase() != proto {
+            continue;
+        }
+        if !needle.is_empty()
+            && ![
+                c.gid.as_str(),
+                c.model.as_str(),
+                c.req_model.as_str(),
+                c.real_model.as_str(),
+                c.account.as_str(),
+                c.note.as_str(),
+                c.proxy.as_str(),
+                c.err_kind.as_str(),
+            ]
+            .iter()
+            .any(|f| contains_ascii_ci(f, &needle))
+        {
+            continue;
+        }
+        total += 1;
+        if c.ok {
+            ok_n += 1;
+        }
+        sum_ms = sum_ms.saturating_add(c.ms);
+        sum_ttft = sum_ttft.saturating_add(if c.ttft_ms > 0 { c.ttft_ms } else { c.ms });
+        sum_pt = sum_pt.saturating_add(c.prompt_tokens);
+        sum_ct = sum_ct.saturating_add(c.completion_tokens);
+        sum_cached = sum_cached.saturating_add(c.cached_tokens);
+        if rows.len() < limit {
+            rows.push(call_to_json(c));
+        }
+    }
+    let avg_ms = if total > 0 { sum_ms / total as u64 } else { 0 };
+    let ttft_avg_ms = if total > 0 { sum_ttft / total as u64 } else { 0 };
+    Json(json!({
+        "ok": true,
+        "calls": rows,
+        "summary": {
+            "total": total,
+            "ok": ok_n,
+            "fail": total.saturating_sub(ok_n),
+            "avg_ms": avg_ms,
+            "ttft_avg_ms": ttft_avg_ms,
+            "prompt_tokens": sum_pt,
+            "completion_tokens": sum_ct,
+            "cached_tokens": sum_cached,
+        }
+    }))
+    .into_response()
+}
+
+pub async fn calls_clear(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    ctx.state.clear_calls();
+    Json(json!({"ok": true})).into_response()
+}
+
 /// `GET /api/stats` — 面板主数据源。`lite=1` 省掉逐组明细。
 pub async fn stats(
     State(ctx): State<Ctx>,
@@ -363,13 +478,8 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
         let q = ctx.state.calls.lock();
         q.iter()
             .rev()
-            .take(if lite { 12 } else { 60 })
-            .map(|c| {
-                json!({
-                    "ts": c.ts, "gid": c.gid, "model": c.model, "account": c.account,
-                    "stream": c.stream, "ms": c.ms, "ok": c.ok, "note": c.note,
-                })
-            })
+            .take(if lite { 20 } else { 80 })
+            .map(call_to_json)
             .collect()
     };
 

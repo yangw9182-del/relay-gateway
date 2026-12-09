@@ -393,8 +393,24 @@ pub struct RouteStat {
     pub last_gid: String,
 }
 
-/// 最近调用记录，供面板展示实时流量。
-#[derive(Clone)]
+/// 脱敏代理标签（去除账号密码，空值归一为 `direct`）。
+pub fn mask_proxy_label(proxy: Option<&str>) -> String {
+    let Some(raw) = proxy.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "direct".into();
+    };
+    if let Ok(u) = url::Url::parse(raw) {
+        if let Some(h) = u.host_str() {
+            return match u.port() {
+                Some(p) => format!("{}://{h}:{p}", u.scheme()),
+                None => format!("{}://{h}", u.scheme()),
+            };
+        }
+    }
+    raw.rsplit('@').next().unwrap_or(raw).chars().take(48).collect()
+}
+
+/// 最近调用记录，供面板展示实时流量与全链路诊断。
+#[derive(Clone, Default)]
 pub struct CallRecord {
     pub ts: u64,
     pub gid: String,
@@ -404,6 +420,18 @@ pub struct CallRecord {
     pub ms: u64,
     pub ok: bool,
     pub note: String,
+    pub protocol: String,
+    pub req_model: String,
+    pub real_model: String,
+    pub status: u16,
+    pub ttft_ms: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cached_tokens: u64,
+    pub client_key: String,
+    pub proxy: String,
+    pub attempt: u8,
+    pub err_kind: String,
 }
 
 /// 一分钟粒度的时序采样点（面板折线图用）。
@@ -549,6 +577,10 @@ impl State {
         while q.len() > 200 {
             q.pop_front();
         }
+    }
+
+    pub fn clear_calls(&self) {
+        self.calls.lock().clear();
     }
 
     /// 记一次结果进分钟桶（跨分钟自动封存，最多保留 3 小时）。
