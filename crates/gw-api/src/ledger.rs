@@ -334,6 +334,15 @@ impl LedgerStore {
         Ok(())
     }
 
+    /// 当前生效的定价条目数（未启用时返回内置目录条数，仅用于面板展示）。
+    pub fn pricing_count(&self) -> usize {
+        self.pricing
+            .read()
+            .as_ref()
+            .map(|m| m.len())
+            .unwrap_or_else(|| builtin_pricing_catalog().len())
+    }
+
     fn ensure_writer(&self) {
         let mut guard = self.tx.lock();
         if guard.is_some() {
@@ -560,7 +569,7 @@ impl LedgerStore {
             .collect();
 
         let mut stmt_r = conn
-            .prepare("SELECT ts,provider,account,model,protocol,prompt_tokens,completion_tokens,ttft_ms,total_ms,ok,cost_usd,extra FROM usage_ledger ORDER BY id DESC LIMIT 50")
+            .prepare("SELECT ts,provider,account,model,protocol,prompt_tokens,completion_tokens,ttft_ms,total_ms,ok,cost_usd,extra,cached_tokens FROM usage_ledger ORDER BY id DESC LIMIT 50")
             .map_err(|e| e.to_string())?;
         let recent: Vec<Value> = stmt_r
             .query_map([], |r| {
@@ -577,6 +586,7 @@ impl LedgerStore {
                     "total_ms": r.get::<_, i64>(8)?,
                     "ok": r.get::<_, i64>(9)? != 0,
                     "cost_usd": r.get::<_, f64>(10)?,
+                    "cached_tokens": r.get::<_, i64>(12).unwrap_or(0),
                     "extra": extra.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
                 }))
             })

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Check, Copy, FolderOpen, KeyRound, Palette, ShieldAlert, Trash2 } from 'lucide-react';
+import { Check, Copy, FolderOpen, KeyRound, LockKeyhole, Palette, ShieldAlert, Trash2 } from 'lucide-react';
 import { api, del, getEntryKey, isTauri, openConfigDir, post, setEntryKey } from '../lib/api';
 import { fmtDur, fmtInt, fmtMs } from '../lib/format';
 import { THEMES, type ThemeId } from '../lib/themes';
@@ -64,6 +64,35 @@ export function SettingsPage({
   const [skModels, setSkModels] = useState('');
   const [skTtl, setSkTtl] = useState('0');
   const [newToken, setNewToken] = useState('');
+
+  const [vault, setVault] = useState<{
+    enabled: boolean;
+    backend: string;
+    count: number;
+    names: string[];
+    path: string;
+    cached: boolean;
+  } | null>(null);
+  const [vaultNames, setVaultNames] = useState<Array<{ name: string; desc: string }>>([]);
+  const [vName, setVName] = useState('sub_refresh_token');
+  const [vValue, setVValue] = useState('');
+  const [vBusy, setVBusy] = useState(false);
+
+  const loadVault = useCallback(async () => {
+    try {
+      const r = await api<{ vault: typeof vault; known_names?: Array<{ name: string; desc: string }> }>(
+        '/api/vault'
+      );
+      setVault(r.vault || null);
+      if (r.known_names) setVaultNames(r.known_names);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadVault();
+  }, [loadVault]);
 
   const loadKeys = useCallback(async () => {
     try {
@@ -158,6 +187,68 @@ export function SettingsPage({
       onToast(e?.message || '切换失败', 'bad');
     }
   };
+
+  const saveVault = async () => {
+    if (!requireKey()) return;
+    const name = vName.trim();
+    if (!name) {
+      onToast('请填写条目名', 'warn');
+      return;
+    }
+    if (!vValue) {
+      onToast('请填写要加密保存的值', 'warn');
+      return;
+    }
+    setVBusy(true);
+    try {
+      const r = await post<{ vault: typeof vault }>('/api/vault', { name, value: vValue });
+      setVault(r.vault || null);
+      setVValue('');
+      onToast(`已加密写入「${name}」（不回显明文）`);
+    } catch (e: any) {
+      onToast(e?.message || '写入失败', 'bad');
+    } finally {
+      setVBusy(false);
+    }
+  };
+
+  const removeVault = async (name: string) => {
+    if (!requireKey()) return;
+    setVBusy(true);
+    try {
+      const r = await post<{ vault: typeof vault }>('/api/vault', { name, delete: true });
+      setVault(r.vault || null);
+      onToast(`已删除「${name}」`);
+    } catch (e: any) {
+      onToast(e?.message || '删除失败', 'bad');
+    } finally {
+      setVBusy(false);
+    }
+  };
+
+  const lockVault = async () => {
+    if (!requireKey()) return;
+    try {
+      const r = await post<{ vault: typeof vault }>('/api/vault/lock', {});
+      setVault(r.vault || null);
+      onToast('已清空内存中的明文副本');
+    } catch (e: any) {
+      onToast(e?.message || '锁定失败', 'bad');
+    }
+  };
+
+  const vaultBackendLabel = (() => {
+    switch (vault?.backend) {
+      case 'dpapi':
+        return 'DPAPI（当前 Windows 用户）';
+      case 'aes-gcm':
+        return 'AES-256-GCM（MachineGuid 派生密钥）';
+      case 'unknown':
+        return '未知后端';
+      default:
+        return '未启用（无 vault.bin）';
+    }
+  })();
 
   const createSubKey = async () => {
     const name = skName.trim();
@@ -500,6 +591,108 @@ export function SettingsPage({
                     </table>
                   </div>
                 )}
+              </div>
+            </div>
+          </div>
+
+          <div className="apple-card overflow-hidden">
+            <div className="flex items-center justify-between gap-2 border-b border-hairline/70 px-4 py-3">
+              <div className="flex items-center gap-2">
+                <LockKeyhole size={14.5} className="text-emerald-500" />
+                <h3 className="text-[14px] font-semibold text-ink">本地凭证保险库</h3>
+              </div>
+              <span className="text-[11.5px] text-muted">独立 vault.bin · 不写入共享配置</span>
+            </div>
+            <div className="divide-y divide-hairline/55 px-4">
+              <div className="grid grid-cols-2 gap-x-4 py-3">
+                <KvRow label="状态" value={<Pill tone={vault?.enabled ? 'ok' : 'neutral'}>{vault?.enabled ? '已启用' : '未启用'}</Pill>} />
+                <KvRow label="条目数" value={fmtInt(vault?.count || 0)} />
+                <KvRow label="加密后端" value={<span className="text-[11.5px]">{vaultBackendLabel}</span>} />
+                <KvRow label="内存明文" value={vault?.cached ? <Pill tone="warn">已缓存</Pill> : <Pill tone="ok">未缓存</Pill>} />
+              </div>
+              <div className="space-y-2.5 py-3.5">
+                <div className="flex items-baseline justify-between">
+                  <span className="text-[13px] font-medium text-ink">写入加密条目</span>
+                  <span className="text-[11px] text-muted">值只进密文，永不回显</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    value={vName}
+                    onChange={(e) => setVName(e.target.value)}
+                    list="rgVaultNames"
+                    placeholder="条目名"
+                    className="h-8 w-40 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
+                  />
+                  <datalist id="rgVaultNames">
+                    {vaultNames.map((n) => (
+                      <option key={n.name} value={n.name}>
+                        {n.desc}
+                      </option>
+                    ))}
+                  </datalist>
+                  <input
+                    type="password"
+                    value={vValue}
+                    onChange={(e) => setVValue(e.target.value)}
+                    placeholder="待加密的值"
+                    className="h-8 min-w-[120px] flex-1 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
+                  />
+                  <button
+                    type="button"
+                    className="btn-apple-primary shrink-0"
+                    disabled={vBusy}
+                    onClick={() => void saveVault()}
+                  >
+                    加密保存
+                  </button>
+                </div>
+                {vaultNames.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 pt-0.5">
+                    {vaultNames.map((n) => (
+                      <button
+                        key={n.name}
+                        type="button"
+                        title={n.desc}
+                        className="btn-apple-ghost px-1.5 py-0.5 font-mono text-[10.5px] text-muted"
+                        onClick={() => setVName(n.name)}
+                      >
+                        {n.name}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {vault && vault.names.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                    {vault.names.map((n) => (
+                      <span
+                        key={n}
+                        className="inline-flex items-center gap-1 rounded-md border border-hairline/70 bg-elevated/60 px-1.5 py-0.5 font-mono text-[10.5px] text-ink"
+                      >
+                        {n}
+                        <button
+                          type="button"
+                          className="text-rose-500"
+                          title="删除该条目"
+                          onClick={() => void removeVault(n)}
+                        >
+                          <Trash2 size={10.5} />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+                <div className="flex items-center justify-between gap-2 pt-0.5">
+                  <span className="block max-w-[280px] truncate font-mono text-[10.5px] text-muted" title={vault?.path}>
+                    {vault?.path || 'vault.bin'}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn-apple-secondary shrink-0 whitespace-nowrap px-2.5 py-1 text-[11.5px]"
+                    onClick={() => void lockVault()}
+                  >
+                    清空内存明文
+                  </button>
+                </div>
               </div>
             </div>
           </div>

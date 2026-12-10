@@ -4,7 +4,19 @@ on:
   push:
     branches: [main]
     tags: ['v*']
+    # 纯文档改动不必消耗一次完整云端编译。
+    # 注意：GitHub 对 tag 推送不评估 path 过滤，打 tag 发版照常构建。
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'upstream/**'
+      - '.gitignore'
+      - '.gitattributes'
   pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'upstream/**'
   workflow_dispatch:
 
 env:

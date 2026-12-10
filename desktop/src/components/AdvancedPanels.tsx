@@ -470,12 +470,19 @@ export function RandomCheckinAndPythonRescueCard({
   onAskKey: () => void;
 }) {
   const [rc, setRc] = useState<any>(null);
+  const [plugins, setPlugins] = useState<any[]>([]);
   const [pyOut, setPyOut] = useState('');
 
   const load = useCallback(async () => {
     try {
       const r = await api<any>('/api/checkin/random');
       setRc(r);
+    } catch {
+      /* ignore */
+    }
+    try {
+      const p = await api<any>('/api/checkin/plugins');
+      setPlugins(p?.plugins || []);
     } catch {
       /* ignore */
     }
@@ -589,6 +596,38 @@ export function RandomCheckinAndPythonRescueCard({
           </label>
         ))}
       </div>
+      {plugins.length > 0 && (
+        <div className="rounded-lg border border-hairline/60 bg-elevated/50 p-2 text-[11px]">
+          <div className="mb-1.5 flex items-center justify-between">
+            <span className="font-medium text-muted">签到插件清单（{plugins.length} 个）</span>
+            <span className="text-muted">
+              {plugins.filter((p: any) => p.plugin_ready).length} 个已配账号
+            </span>
+          </div>
+          <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
+            {plugins.map((p: any) => (
+              <div
+                key={p.id}
+                className="flex items-start justify-between gap-2 rounded-md border border-hairline/50 bg-surface/60 px-2 py-1.5"
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <span className="truncate font-medium text-ink">{p.label}</span>
+                    {p.supports_activities && <Pill tone="info">活动</Pill>}
+                    {p.needs_device && <Pill tone="warn">需设备</Pill>}
+                  </div>
+                  <div className="mt-0.5 truncate text-[10.5px] text-muted" title={p.note}>
+                    {p.id} · {p.note}
+                  </div>
+                </div>
+                <Pill tone={p.plugin_ready ? 'ok' : 'neutral'}>
+                  {p.accounts > 0 ? `${p.accounts} 号` : '未配置'}
+                </Pill>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
       {rc?.plans && Object.keys(rc.plans).length > 0 && (
         <div className="rounded-lg border border-hairline/60 bg-elevated/50 p-2 text-[11px]">
           <div className="mb-1 font-medium text-muted">今日 ({rc.date}) 确定性错峰排期：</div>

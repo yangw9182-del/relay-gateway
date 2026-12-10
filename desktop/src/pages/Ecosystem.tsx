@@ -13,7 +13,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { api, del, post } from '../lib/api';
-import { fmtClock, fmtInt } from '../lib/format';
+import { fmtClock, fmtInt, fmtMs } from '../lib/format';
 import { AppleSwitch, Pill, SegmentedControl, StatCard } from '../components/Controls';
 
 type EcoTab = 'library' | 'memory' | 'artifacts' | 'sessions' | 'ledger' | 'backup';
@@ -598,11 +598,34 @@ export function EcosystemPage({
               </div>
             </div>
             <div className="flex items-center gap-3">
+              <button
+                type="button"
+                className="btn-apple-secondary px-2.5 py-1 text-[11.5px]"
+                title="按 cfg_dir 下的 models_dev_api.json[.gz] 与自定义价格重建定价表"
+                onClick={async () => {
+                  try {
+                    await post('/api/usage/ledger', { reload_catalog: true });
+                    onToast('定价目录已重载');
+                    void loadLedger();
+                  } catch (e) {
+                    handleErr(e, '重载定价失败');
+                  }
+                }}
+              >
+                重载定价目录
+              </button>
               <input
                 value={fxInput}
                 onChange={(e) => setFxInput(e.target.value)}
+                onBlur={async () => {
+                  try {
+                    await post('/api/usage/ledger', { usd_cny_rate: parseFloat(fxInput) || 7.25 });
+                  } catch {
+                    /* 汇率保存失败不阻塞界面 */
+                  }
+                }}
                 className="h-8 w-20 rounded-lg border border-hairline bg-elevated px-2 font-mono text-[12px] text-ink"
-                title="USD/CNY 汇率"
+                title="USD/CNY 汇率（失焦即保存）"
               />
               <AppleSwitch
                 checked={!!ledger?.enabled}
@@ -614,6 +637,17 @@ export function EcosystemPage({
               />
             </div>
           </div>
+          {ledger && (
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 px-1 text-[11.5px] text-muted">
+              <span>定价条目数：{fmtInt((ledger?.pricing || []).length)}</span>
+              {ledger?.enabled && (
+                <span>
+                  累计估算费用：${((ledger?.overview?.cost_usd) || 0).toFixed(4)}
+                  <span className="ml-1 text-[10.5px]">（月预算达阈值时自动推送到已启用通道）</span>
+                </span>
+              )}
+            </div>
+          )}
           {ledger?.overview && (
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
               <StatCard label="记账请求数" value={fmtInt(ledger.overview.requests || 0)} />
@@ -653,6 +687,61 @@ export function EcosystemPage({
                 ))}
               </div>
             </div>
+          </div>
+          <div className="apple-card p-4">
+            <h3 className="mb-2 text-[13px] font-semibold text-ink">最近 50 条明细（含请求上下文）</h3>
+            {(ledger?.recent || []).length === 0 ? (
+              <div className="py-2 text-[12px] text-muted">暂无记录（开启账本后有请求才会写入）</div>
+            ) : (
+              <div className="max-h-[320px] overflow-auto">
+                <table className="w-full border-collapse text-[11.5px]">
+                  <thead>
+                    <tr className="sticky top-0 border-b border-hairline/75 bg-surface text-left text-[10.5px] text-muted">
+                      <th className="px-2 py-1.5">时间</th>
+                      <th className="px-2 py-1.5">模型 / 实际</th>
+                      <th className="px-2 py-1.5">站点 / 账号</th>
+                      <th className="px-2 py-1.5">Token（入/出/缓存）</th>
+                      <th className="px-2 py-1.5">耗时</th>
+                      <th className="px-2 py-1.5 text-right">费用</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(ledger.recent as any[]).map((r: any, i: number) => (
+                      <tr key={i} className="border-b border-hairline/40 last:border-b-0">
+                        <td className="whitespace-nowrap px-2 py-1.5 font-mono text-muted">{fmtClock(r.ts)}</td>
+                        <td className="px-2 py-1.5">
+                          <div className="font-mono text-ink">{r.model || '—'}</div>
+                          {r.extra?.real_model && r.extra.real_model !== r.model && (
+                            <div className="font-mono text-[10.5px] text-muted">→ {r.extra.real_model}</div>
+                          )}
+                        </td>
+                        <td className="px-2 py-1.5 text-muted">
+                          <div>{r.provider || '—'}</div>
+                          {r.extra?.attempt > 1 && (
+                            <div className="text-[10.5px] text-amber-500">第 {r.extra.attempt} 次</div>
+                          )}
+                        </td>
+                        <td className="whitespace-nowrap px-2 py-1.5 font-mono text-muted">
+                          {fmtInt(r.prompt_tokens)} / {fmtInt(r.completion_tokens)} / {fmtInt(r.cached_tokens || 0)}
+                        </td>
+                        <td className="whitespace-nowrap px-2 py-1.5 font-mono text-muted">
+                          {fmtMs(r.ttft_ms)} · {fmtMs(r.total_ms)}
+                        </td>
+                        <td className="whitespace-nowrap px-2 py-1.5 text-right font-mono">
+                          <div className={r.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-500'}>
+                            ${(r.cost_usd || 0).toFixed(6)}
+                          </div>
+                          {r.extra?.hedge && <div className="text-[10px] text-sky-500">对冲胜出</div>}
+                          {r.extra?.status && !r.ok && (
+                            <div className="text-[10px] text-muted">HTTP {r.extra.status}</div>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         </div>
       )}

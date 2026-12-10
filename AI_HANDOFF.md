@@ -186,6 +186,22 @@ $exe = "C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe"
 - **内嵌控制台复验**：`serve` 后 `GET /` 返回新控制台（`/assets/index-CJN_UjcY.js` 823,444 B、`/assets/index-CDtx8g6O.css` 50,271 B 均 200），`/ui` 200，旧 `web/` 已不再参与编译。
 - **新接口冒烟（带 entry_key）**：`/api/checkin/plugins` 200（6 个插件元数据）、`/api/vault` 200（`enabled:false, backend:"none", count:0`）、`/api/settings/routing` 200（含 `hedge_max_bytes`/`hedge_delay_ms`）、`/api/usage/ledger` 200、`/api/ops/alerts` 200（含 `generic_webhook`/`telegram_bot`/`notify_checkin`）。未带密钥时 `/api/checkin/plugins` 正确返回 401。
 
+### 4.3 本地待发布：控制台接入 P3–P6 新能力（未提交）
+
+上一版后端能力已上线，但 **React 控制台仍缺三块可操作界面**；本轮补齐（仅前端 + 一个后端小扩展）：
+
+1. **`desktop/src/pages/Settings.tsx` 新增「本地凭证保险库」卡片**：显示后端（DPAPI / AES-GCM）、条目数、是否已缓存明文；可写入/删除任意条目（`POST /api/vault`，`delete:true` 删除）、一键「清空内存明文」（`POST /api/vault/lock`）；条目名 datalist 来自 `known_names`，删除入口列在已存条目名上；值输入框为 password 且成功后清空——明文永不回显。
+2. **`desktop/src/pages/Ecosystem.tsx` 用量账本页增强**：新增「重载定价目录」按钮（`POST /api/usage/ledger {reload_catalog:true}`）、汇率输入失焦即保存（`{usd_cny_rate}`，不再必须切换开关）、「定价条目数」与「累计估算费用 + 月预算告警」提示行；新增 **最近 50 条明细表**（时间 / 模型→实际模型 / 站点+第 N 次重试 / 入·出·缓存 token / TTFT·总耗时 / 费用 + HTTP 状态 + 对冲胜出标记）。
+3. **`desktop/src/components/AdvancedPanels.tsx` 随机签到卡新增插件清单**：`GET /api/checkin/plugins` 渲染 6 个插件（label、id、note、活动/需设备标签、已配账号数或「未配置」），顶部汇总已配账号插件数。
+4. **后端 `admin.rs::ledger_toggle` 扩展**：`LedgerToggleBody.enabled` 改为 `Option<bool>`（缺省时仅调汇率/重载目录，不误开关账本），新增 `reload_catalog: bool`，响应补 `pricing_count`；`ledger.rs` 新增 `pricing_count()`（未启用回退内置目录条数）。响应仍保持向后兼容（旧客户端只传 `enabled` 时行为不变）。
+
+**本地验证（2026-12-11）**：
+- `cargo check -p gw-api --all-targets` 通过；`cargo test --workspace --all-targets` 全绿（gw-core 26 / gw-api 26 / gw-protocol 22 / gw-runtime 36，共 110）。
+- `cd desktop && npm run build` 通过，`index-DBWJ0USs.js` 817.37 kB / `index-g1mBlawZ.css` 50.49 kB。
+- 调试版 `gw-cli.exe check` → 配置 OK；`roundtrip` → 往返差异 0 处；内嵌新控制台 `index-DBWJ0USs.js` 200 / 832,907 B、`index-g1mBlawZ.css` 200 / 50,494 B。
+- 保险库实测（debug 服务，非法值直接打接口）：写入后 `vault.bin` 267 B、magic `GWV1`、backend `1`（DPAPI）、**密文中不含明文**；lock 后 `cached` 仍为 true（缓存由后续读取重建，属预期）；删除后 `vault.bin` 消失、`enabled:false`。
+- 账本接口实测：`{usd_cny_rate:7.31}` 与 `{reload_catalog:true}` 均 200 且**未把 enabled 误置**，`pricing_count:15`；测试后已手工删除临时 `ledger_config.json` 与 `vault.bin`，父目录生产文件未残留。
+
 ---
 
 ## 5. 给下一个 AI 的开局提示词（可直接复制）

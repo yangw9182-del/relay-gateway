@@ -4197,9 +4197,14 @@ pub async fn ledger_analytics(State(ctx): State<Ctx>, headers: HeaderMap) -> Res
 
 #[derive(Deserialize)]
 pub struct LedgerToggleBody {
-    pub enabled: bool,
+    /// 缺省时仅做「重载定价目录」，不改开关状态。
+    #[serde(default)]
+    pub enabled: Option<bool>,
     #[serde(default)]
     pub usd_cny_rate: Option<f64>,
+    /// `true` 时按当前配置与离线目录文件重建定价表。
+    #[serde(default)]
+    pub reload_catalog: bool,
 }
 
 pub async fn ledger_toggle(
@@ -4210,16 +4215,32 @@ pub async fn ledger_toggle(
     if let Some(r) = need_auth(&ctx, &headers) {
         return r;
     }
-    match ctx.ledger.set_enabled(body.enabled, body.usd_cny_rate) {
-        Ok(()) => {
-            if !body.enabled {
-                crate::app::trim_working_set();
-            }
-            Json(json!({"ok": true, "enabled": ctx.ledger.is_enabled(), "config": ctx.ledger.config()}))
-                .into_response()
+    if let Some(on) = body.enabled {
+        if let Err(e) = ctx.ledger.set_enabled(on, body.usd_cny_rate) {
+            return api_error(StatusCode::BAD_REQUEST, "ledger", e);
         }
-        Err(e) => api_error(StatusCode::BAD_REQUEST, "ledger", e),
+        if !on {
+            crate::app::trim_working_set();
+        }
+    } else if let Some(rate) = body.usd_cny_rate.filter(|r| *r > 0.0) {
+        // 只改汇率：保持开关状态不变
+        let enabled = ctx.ledger.is_enabled();
+        if let Err(e) = ctx.ledger.set_enabled(enabled, Some(rate)) {
+            return api_error(StatusCode::BAD_REQUEST, "ledger", e);
+        }
     }
+    if body.reload_catalog {
+        if let Err(e) = ctx.ledger.reload_catalog() {
+            return api_error(StatusCode::BAD_REQUEST, "ledger", e);
+        }
+    }
+    Json(json!({
+        "ok": true,
+        "enabled": ctx.ledger.is_enabled(),
+        "config": ctx.ledger.config(),
+        "pricing_count": ctx.ledger.pricing_count(),
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize)]
