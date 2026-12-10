@@ -2,12 +2,12 @@
 
 > 适用对象：接手本仓库继续开发、调试、部署或 UI 完善的后续 AI 助手。
 > 仓库路径：`D:\个人文件\桌面\代理IP工具\rust_gateway`
-> 当前基线：`main` @ `84237de`（已通过 GitHub Actions Run `48605107921` 云端编译并同步部署；该提交相对 `8d97264` 仅多一处文档改动，二进制完全等价）
+> 当前基线：`main` @ `c5bbaa6`（GitHub Actions Run `48614651790` 云端编译成功并已部署，见 §4.3）；其后的提交仅文档/GAP 矩阵改动，按 `paths-ignore` 不触发 CI
 > **`8d97264` 已包含 P3 路由补完（`pace`/`fair`/首字竞速对冲）+ P4 账本目录与微批写 + P5 凭证保险库与浏览器指纹 + P6 签到插件化与 6 通道通知 + `web/` 旧控制台替换为 `desktop/dist`**，详见 §4.2。
 > 默认部署运行目录：`C:\Users\Administrator\AppData\Local\RelayGateway\`
 > 主要可执行文件：
-> - 桌面版（内嵌完整 Web 控制台）：`C:\Users\Administrator\AppData\Local\RelayGateway\relay-gateway.exe`（18,530,816 字节）
-> - 命令行内核版：`C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe`（14,035,968 字节）
+> - 桌面版（内嵌完整 Web 控制台）：`C:\Users\Administrator\AppData\Local\RelayGateway\relay-gateway.exe`（18,541,056 字节）
+> - 命令行内核版：`C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe`（14,050,304 字节）
 > - 共用生产配置：`D:\个人文件\桌面\代理IP工具\gateway_config.json`（含 `16,532` 组、`3,230` 个模型名）；实际路径由 `%LOCALAPPDATA%\RelayGateway\last_config_path.txt` 记录（早期文档里写的 `config.json` 是笔误）
 
 ---
@@ -144,8 +144,10 @@ $exe = "C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe"
 ### 4.1 上一版已部署基线 `3a8fa82`
 
 - **近期主线提交**：
-  - `84237de`：`docs(handoff): record 8d97264 cloud build, deployment and post-deploy verification`（**当前 HEAD**）
-  - `8d97264`：`feat(p3-p6): hedge racing, pace/fair strategies, ledger catalog, vault, checkin plugins, embedded desktop UI`（**当前部署二进制**）
+  - `c5bbaa6`：`feat(ui): vault panel, ledger detail table and checkin plugin list`（**当前 HEAD / 当前部署二进制**）
+  - `8a115c0`：`docs(handoff): record 84237de CI run and SHA-verified deployment`
+  - `84237de`：`docs(handoff): record 8d97264 cloud build, deployment and post-deploy verification`
+  - `8d97264`：`feat(p3-p6): hedge racing, pace/fair strategies, ledger catalog, vault, checkin plugins, embedded desktop UI`
   - `3a8fa82`：`fix(calls): match Wire::as_str protocol names in /api/calls filter and UI labels`
   - `655cf1b`：`feat(calls): rich recent calls telemetry, dedup & Overview/Logs live diagnostic UI`
   - `9130197`：`feat(checkin): native check-in & activity claiming for WorkBuddy, Trae, Qoder, CodeArts & Doubao`
@@ -186,7 +188,7 @@ $exe = "C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe"
 - **内嵌控制台复验**：`serve` 后 `GET /` 返回新控制台（`/assets/index-CJN_UjcY.js` 823,444 B、`/assets/index-CDtx8g6O.css` 50,271 B 均 200），`/ui` 200，旧 `web/` 已不再参与编译。
 - **新接口冒烟（带 entry_key）**：`/api/checkin/plugins` 200（6 个插件元数据）、`/api/vault` 200（`enabled:false, backend:"none", count:0`）、`/api/settings/routing` 200（含 `hedge_max_bytes`/`hedge_delay_ms`）、`/api/usage/ledger` 200、`/api/ops/alerts` 200（含 `generic_webhook`/`telegram_bot`/`notify_checkin`）。未带密钥时 `/api/checkin/plugins` 正确返回 401。
 
-### 4.3 本地待发布：控制台接入 P3–P6 新能力（未提交）
+### 4.3 控制台接入 P3–P6 新能力（`c5bbaa6`，已云端编译并部署）
 
 上一版后端能力已上线，但 **React 控制台仍缺三块可操作界面**；本轮补齐（仅前端 + 一个后端小扩展）：
 
@@ -201,6 +203,14 @@ $exe = "C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe"
 - 调试版 `gw-cli.exe check` → 配置 OK；`roundtrip` → 往返差异 0 处；内嵌新控制台 `index-DBWJ0USs.js` 200 / 832,907 B、`index-g1mBlawZ.css` 200 / 50,494 B。
 - 保险库实测（debug 服务，非法值直接打接口）：写入后 `vault.bin` 267 B、magic `GWV1`、backend `1`（DPAPI）、**密文中不含明文**；lock 后 `cached` 仍为 true（缓存由后续读取重建，属预期）；删除后 `vault.bin` 消失、`enabled:false`。
 - 账本接口实测：`{usd_cny_rate:7.31}` 与 `{reload_catalog:true}` 均 200 且**未把 enabled 误置**，`pricing_count:15`；测试后已手工删除临时 `ledger_config.json` 与 `vault.bin`，父目录生产文件未残留。
+
+**云端编译与部署（2026-12-11）**：
+- GitHub Actions Run `48614651790`（`c5bbaa6`）18:18→18:29 全部步骤成功（`cargo test` / `cargo build --release` / 上传产物 均 success）。
+- artifact `relay-gateway-dev-c5bbaa6-windows-x64`（id `16439845081`，14,595,650 B）→ 双层 zip 两段解压，内含 `gw-cli.exe` 14,050,304 B、`relay-gateway.exe` 18,541,056 B。
+- 已覆盖部署到 `target\release\` 与 `AppData\Local\RelayGateway\`，两处 SHA256 一致（gw-cli `4E1B26F8…`，relay-gateway `2D49DBA0…`）。
+- 部署版复验：`check` → `配置 OK：16532 组，3230 个模型名，入口密钥 已设置`；`roundtrip` → `往返差异 0 处`；空载 `WorkingSet64 = 4,939,776`（4.71 MB，**低于 5.83 MB 基线**）且 4 秒后不增长。
+- 部署版控制台复验：`GET /` 引用 `/assets/index-DBWJ0USs.js`（200 / 832,907 B）与 `/assets/index-g1mBlawZ.css`（200 / 50,494 B），`/ui` 200，无密钥访问 `/api/checkin/plugins` 401。
+- 部署版新接口冒烟（带 entry_key）全 200：`/api/vault`（`enabled:false, backend:"none", count:0` + 4 个 `known_names`）、`/api/settings/routing`（含 `hedge_max_bytes`/`hedge_delay_ms`）、`/api/usage/ledger`、`/api/ops/alerts`（含 `generic_webhook`/`telegram_bot`/`telegram_chat_id`/`notify_checkin`/`budget_alert_cooldown_secs`）、`/api/checkin/plugins`（6 插件）、`/api/calls`。
 
 ---
 
