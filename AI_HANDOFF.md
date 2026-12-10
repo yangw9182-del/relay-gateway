@@ -2,12 +2,12 @@
 
 > 适用对象：接手本仓库继续开发、调试、部署或 UI 完善的后续 AI 助手。
 > 仓库路径：`D:\个人文件\桌面\代理IP工具\rust_gateway`
-> 当前基线：`main` @ `3a8fa82`（已通过 GitHub Actions Run `48264538855` 云端编译并同步部署）
-> **本地已叠加未发布改动：P3 路由补完（`pace`/`fair`/首字竞速对冲）+ P4 账本目录与微批写 + P5 凭证保险库与浏览器指纹 + P6 签到插件化与 6 通道通知 + `web/` 旧控制台替换为 `desktop/dist`**，详见 §4.2。
+> 当前基线：`main` @ `8d97264`（已通过 GitHub Actions Run `48599721363` 云端编译并同步部署）
+> **该提交已包含 P3 路由补完（`pace`/`fair`/首字竞速对冲）+ P4 账本目录与微批写 + P5 凭证保险库与浏览器指纹 + P6 签到插件化与 6 通道通知 + `web/` 旧控制台替换为 `desktop/dist`**，详见 §4.2。
 > 默认部署运行目录：`C:\Users\Administrator\AppData\Local\RelayGateway\`
 > 主要可执行文件：
-> - 桌面版（内嵌完整 Web 控制台）：`C:\Users\Administrator\AppData\Local\RelayGateway\relay-gateway.exe`（17,671,680 字节）
-> - 命令行内核版：`C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe`（13,179,904 字节）
+> - 桌面版（内嵌完整 Web 控制台）：`C:\Users\Administrator\AppData\Local\RelayGateway\relay-gateway.exe`（18,530,816 字节）
+> - 命令行内核版：`C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe`（14,035,968 字节）
 > - 共用生产配置：`D:\个人文件\桌面\代理IP工具\gateway_config.json`（含 `16,532` 组、`3,230` 个模型名）；实际路径由 `%LOCALAPPDATA%\RelayGateway\last_config_path.txt` 记录（早期文档里写的 `config.json` 是笔误）
 
 ---
@@ -141,9 +141,10 @@ $exe = "C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe"
 
 ## 4. 最近提交演进 & 当前已验证结果快照
 
-### 4.1 已部署基线 `3a8fa82`
+### 4.1 上一版已部署基线 `3a8fa82`
 
 - **近期主线提交**：
+  - `8d97264`：`feat(p3-p6): hedge racing, pace/fair strategies, ledger catalog, vault, checkin plugins, embedded desktop UI`（**当前部署版本**）
   - `3a8fa82`：`fix(calls): match Wire::as_str protocol names in /api/calls filter and UI labels`
   - `655cf1b`：`feat(calls): rich recent calls telemetry, dedup & Overview/Logs live diagnostic UI`
   - `9130197`：`feat(checkin): native check-in & activity claiming for WorkBuddy, Trae, Qoder, CodeArts & Doubao`
@@ -155,9 +156,9 @@ $exe = "C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe"
   - 端到端回归 `e2e_verify.py`：`e2e_all_passed = true`、`providers_count = 10`
   - 空载物理工作集：`WorkingSet64 = 6,115,328` bytes（**`5.83 MB`**）
 
-### 4.2 本地叠加改动（P3–P6 + 控制台替换，尚未推送云编译）
+### 4.2 云端已编译并部署（`8d97264`）
 
-本轮在 `3a8fa82` 基础上完成以下五块工作，**本地全绿**，等待 `git push` 触发 GitHub Actions：
+本轮在 `3a8fa82` 基础上完成以下五块工作，**本地全绿 → 已推送 → 云端编译成功 → 已部署到本机**：
 
 1. **P3 路由补完（`relay.rs` / `routing_policy.rs` / `AdvancedPanels.tsx`）**
    - `pace`（配额均速：按 `hist.day_used/n_enabled` 升序）与 `fair`（按 `GroupState.inflight` 升序、成功率降序）两个此前空实现的策略补齐。
@@ -176,7 +177,12 @@ $exe = "C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe"
 - `gw-cli.exe roundtrip`：`往返差异 0 处`。
 - 空载 `WorkingSet64`：约 4.76 MB → 约 5.76 MB（均低于 5.83 MB 基线，无回归）。
 
-> 注意：以上为**本地构建产物**实测；`target\release\` 与 `AppData\Local\RelayGateway\` 中的二进制需在云端编译完成后按 §3.2 覆盖更新。
+**云端编译与部署（2026-12-11 完成）**：
+- GitHub Actions Run `48599721363`（`8d97264`）全部步骤成功：`cargo test` 通过、`cargo build --release` 通过、artifact `relay-gateway-dev-8d97264-windows-x64` 上传成功。
+- 已下载双层 zip 并两段解压，把 `gw-cli.exe`（14,035,968 B）/ `relay-gateway.exe`（18,530,816 B）覆盖到 `target\release\` 与 `AppData\Local\RelayGateway\`。
+- **部署版二进制复验**：`gw-cli.exe check` → `配置 OK：16532 组，3230 个模型名，入口密钥 已设置`；`gw-cli.exe roundtrip` → `往返差异 0 处`；空载 `WorkingSet64 = 4,812,800`（4.59 MB，低于 5.83 MB 基线）。
+- **内嵌控制台复验**：`serve` 后 `GET /` 返回新控制台（`/assets/index-CJN_UjcY.js` 823,444 B、`/assets/index-CDtx8g6O.css` 50,271 B 均 200），`/ui` 200，旧 `web/` 已不再参与编译。
+- **新接口冒烟（带 entry_key）**：`/api/checkin/plugins` 200（6 个插件元数据）、`/api/vault` 200（`enabled:false, backend:"none", count:0`）、`/api/settings/routing` 200（含 `hedge_max_bytes`/`hedge_delay_ms`）、`/api/usage/ledger` 200、`/api/ops/alerts` 200（含 `generic_webhook`/`telegram_bot`/`notify_checkin`）。未带密钥时 `/api/checkin/plugins` 正确返回 401。
 
 ---
 
