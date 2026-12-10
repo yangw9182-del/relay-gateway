@@ -185,9 +185,17 @@ fn build_headers(req: &UpstreamRequest<'_>) -> HeaderMap {
         },
     );
     if req.browser_headers {
-        put(&mut h, "user-agent", BROWSER_UA);
+        // 每个账号一个稳定的 Chrome 大版本：UA / Sec-CH-UA / accept-language 三者自洽，
+        // 多个账号在站方看来是"不同版本的 Chrome"，而不是同一台机器换 key 刷额度。
+        let seed = format!("{}/{}", req.sdk_version.0, req.sdk_version.1);
+        let ua = gw_core::fingerprint::browser_user_agent(&seed);
+        let hint = gw_core::fingerprint::sec_ch_ua(&seed);
+        put(&mut h, "user-agent", &ua);
         put(&mut h, "accept", "application/json, text/plain, */*");
         put(&mut h, "accept-language", "zh-CN,zh;q=0.9,en;q=0.8");
+        put(&mut h, "sec-ch-ua", &hint);
+        put(&mut h, "sec-ch-ua-mobile", "?0");
+        put(&mut h, "sec-ch-ua-platform", "\"Windows\"");
     } else {
         let (ver, pyver) = (&req.sdk_version.0, &req.sdk_version.1);
         put(&mut h, "user-agent", &format!("OpenAI/Python {ver}"));

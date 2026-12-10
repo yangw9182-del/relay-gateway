@@ -22,17 +22,34 @@ pub struct OpsNotifyConfig {
     pub dingtalk_webhook: String,
     #[serde(default)]
     pub wecom_webhook: String,
+    /// 通用 Webhook（POST `{"title":..,"text":..}`，可接 PushPlus / n8n / 自建机器人）
+    #[serde(default)]
+    pub generic_webhook: String,
+    /// Telegram Bot：`bot<token>` 或完整 `https://api.telegram.org/bot<token>`
+    #[serde(default)]
+    pub telegram_bot: String,
+    /// Telegram 目标 chat_id
+    #[serde(default)]
+    pub telegram_chat_id: String,
     #[serde(default)]
     pub monthly_budget_usd: f64,
     #[serde(default)]
     pub otlp_endpoint: String,
     #[serde(default)]
     pub oidc_trusted_issuer: String,
+    /// 签到结果是否推送（成功概览 + 失败/风控明细）
+    #[serde(default)]
+    pub notify_checkin: bool,
+    /// 预算告警冷却秒数（同一自然月内只推一次为 0）
+    #[serde(default)]
+    pub budget_alert_cooldown_secs: u64,
 }
 
 pub struct OpsExtStore {
     path: PathBuf,
     cfg: RwLock<OpsNotifyConfig>,
+    /// 预算告警上次推送时间（用来做冷却，避免每笔扣费都轰炸一次）
+    last_budget_alert: RwLock<Option<u64>>,
 }
 
 impl OpsExtStore {
@@ -47,6 +64,7 @@ impl OpsExtStore {
         Arc::new(Self {
             path,
             cfg: RwLock::new(cfg),
+            last_budget_alert: RwLock::new(None),
         })
     }
 
@@ -60,6 +78,9 @@ impl OpsExtStore {
             && cfg.feishu_webhook.is_empty()
             && cfg.dingtalk_webhook.is_empty()
             && cfg.wecom_webhook.is_empty()
+            && cfg.generic_webhook.is_empty()
+            && cfg.telegram_bot.is_empty()
+            && cfg.telegram_chat_id.is_empty()
             && cfg.otlp_endpoint.is_empty()
             && cfg.monthly_budget_usd <= 0.0;
         if is_empty {
@@ -118,7 +139,103 @@ impl OpsExtStore {
                 .is_ok_and(|r| r.status().is_success());
             results.push(json!({"channel": "wecom", "ok": ok}));
         }
+        if !cfg.generic_webhook.trim().is_empty() {
+            let ok = client
+                .post(cfg.generic_webhook.trim())
+                .json(&json!({"title": title, "text": body, "body": body, "content": body}))
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success());
+            results.push(json!({"channel": "webhook", "ok": ok}));
+        }
+        if !cfg.telegram_bot.trim().is_empty() && !cfg.telegram_chat_id.trim().is_empty() {
+            let base = cfg.telegram_bot.trim();
+            let url = if base.starts_with("http") {
+                format!("{}/sendMessage", base.trim_end_matches('/'))
+            } else {
+                format!("https://api.telegram.org/bot{}/sendMessage", base.trim_start_matches("bot"))
+            };
+            let ok = client
+                .post(&url)
+                .json(&json!({
+                    "chat_id": cfg.telegram_chat_id.trim(),
+                    "text": format!("[{title}]\n{body}"),
+                    "disable_web_page_preview": true,
+                }))
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success());
+            results.push(json!({"channel": "telegram", "ok": ok}));
+        }
         Ok(results)
+    }
+
+    /// 预算阈值检查：当月账本花费超过 `monthly_budget_usd` 时推送一次（带冷却）。
+    ///
+    /// `spent_usd` 由调用方传入（来自 `LedgerStore::month_spend_usd()`），
+    /// 这样本模块不依赖账本，单测不需要数据库。
+    pub async fn maybe_alert_budget(
+        &self,
+        client: &Client,
+        spent_usd: f64,
+        now: u64,
+    ) -> Option<Vec<Value>> {
+        let cfg = self.config();
+        if !cfg.enabled || cfg.monthly_budget_usd <= 0.0 {
+            return None;
+        }
+        if spent_usd < cfg.monthly_budget_usd {
+            return None;
+        }
+        // 冷却：默认 0 表示"当月只报一次"，用 now/2_592_000（≈30 天）分桶判断
+        let window = if cfg.budget_alert_cooldown_secs == 0 {
+            2_592_000
+        } else {
+            cfg.budget_alert_cooldown_secs
+        };
+        {
+            let last = self.last_budget_alert.read();
+            if let Some(prev) = *last {
+                if now.saturating_sub(prev) < window {
+                    return None;
+                }
+            }
+        }
+        *self.last_budget_alert.write() = Some(now);
+        let body = format!(
+            "当月用量花费 ${:.4} 已超过预算 ${:.2}（汇率换算见账本面板）。",
+            spent_usd, cfg.monthly_budget_usd
+        );
+        self.send_alert(client, "RelayGateway 预算告警", &body).await.ok()
+    }
+
+    /// 签到结果概览推送（仅在 `notify_checkin` 打开时）。
+    pub async fn notify_checkin_summary(
+        &self,
+        client: &Client,
+        provider: &str,
+        success: usize,
+        already: usize,
+        skip: usize,
+        fail: usize,
+        failures: &[String],
+    ) -> Option<Vec<Value>> {
+        let cfg = self.config();
+        if !cfg.enabled || !cfg.notify_checkin {
+            return None;
+        }
+        let mut body = format!(
+            "[{provider}] 成功 {success}，已签 {already}，跳过 {skip}，失败 {fail}"
+        );
+        if !failures.is_empty() {
+            body.push_str("\n失败明细：\n");
+            for f in failures.iter().take(10) {
+                body.push_str("· ");
+                body.push_str(f);
+                body.push('\n');
+            }
+        }
+        self.send_alert(client, "RelayGateway 签到结果", &body).await.ok()
     }
 }
 

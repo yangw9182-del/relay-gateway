@@ -64,7 +64,9 @@ impl RoutingPolicyConfig {
             || !self.nodes.is_empty()
             || !self.per_model.is_empty()
             || self.pseudo_stream
+            || self.ttft_fallback_secs != 10
             || self.hedge_max_bytes > 0
+            || self.hedge_delay_ms != 800
     }
 }
 

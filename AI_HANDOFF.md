@@ -2,8 +2,13 @@
 
 > 适用对象：接手本仓库继续开发、调试、部署或 UI 完善的后续 AI 助手。
 > 仓库路径：`D:\个人文件\桌面\代理IP工具\rust_gateway`
-> 当前基线：`main` 分支最新提交（详见 `git rev-parse HEAD`，在 `c5e3ede` 基础上已完成 Trae/Qoder/全池防风控与 SSE 分片缓冲加固）
+> 当前基线：`main` @ `3a8fa82`（已通过 GitHub Actions Run `48264538855` 云端编译并同步部署）
+> **本地已叠加未发布改动：P3 路由补完（`pace`/`fair`/首字竞速对冲）+ P4 账本目录与微批写 + P5 凭证保险库与浏览器指纹 + P6 签到插件化与 6 通道通知 + `web/` 旧控制台替换为 `desktop/dist`**，详见 §4.2。
 > 默认部署运行目录：`C:\Users\Administrator\AppData\Local\RelayGateway\`
+> 主要可执行文件：
+> - 桌面版（内嵌完整 Web 控制台）：`C:\Users\Administrator\AppData\Local\RelayGateway\relay-gateway.exe`（17,671,680 字节）
+> - 命令行内核版：`C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe`（13,179,904 字节）
+> - 共用生产配置：`D:\个人文件\桌面\代理IP工具\gateway_config.json`（含 `16,532` 组、`3,230` 个模型名）；实际路径由 `%LOCALAPPDATA%\RelayGateway\last_config_path.txt` 记录（早期文档里写的 `config.json` 是笔误）
 
 ---
 
@@ -15,9 +20,9 @@
 2. **极低内存与「按需零开销（Lazy Zero-Overhead）」架构底线**
    - 网关主配置含 `16,532` 个站点组、`3,230` 个模型名、`4,773` 组/`222,477` 条 `models_inventory.json`。
    - **所有重型增强功能在未开启时必须维持「零锁、零文件/数据库连接、零后台轮询、零常驻子进程」**。热路径仅做 1 次 `AtomicBool::load(Ordering::Relaxed)` 检查；状态容器使用 `Option<...>`，并在关闭时主动置 `None` + 调用 `crate::app::trim_working_set()`。
-   - **当前实测空闲基线**：`16,532` 组配置下，`gw-cli.exe serve` 启动就绪后 `WorkingSet64 = 6,074,368` bytes（**`5.79 MB`**）。后续修改绝不可把空闲内存拉高。
+   - **当前实测空闲基线**：`16,532` 组配置下，`gw-cli.exe serve` 启动就绪后 `WorkingSet64 = 6,115,328` bytes（**`5.83 MB`**）。后续修改绝不可把空闲内存拉高。
 3. **核心稳态区与配置无损红线**
-   - 核心高敏配置是 Python 与 Rust 共用的 `config.json`（上级目录 `D:\个人文件\桌面\代理IP工具\`）。任何改动后必须验证 `gw-cli.exe check` 通过，且 `gw-cli.exe roundtrip` 输出 **`往返差异 0 处`**。
+   - 核心高敏配置是 Python 与 Rust 共用的 `gateway_config.json`（上级目录 `D:\个人文件\桌面\代理IP工具\`）。任何改动后必须验证 `gw-cli.exe check` 通过，且 `gw-cli.exe roundtrip` 输出 **`往返差异 0 处`**。
    - 不要擅自修改已稳定的核心文件：`crates/gw-runtime/src/{picker.rs, state.rs, checkin.rs}`、`gw-core/src/config.rs::to_config()`，以及上级目录原始 `*.py` 脚本。
 4. **明确被用户否决的路线（禁止擅自引入）**
    - **禁止引入 `C1`（1.6GB 本地 GGUF 小模型 PII 神经脱敏 / llama.cpp）** —— 用户已明确选择**防封号 / 防风控 + 按需零内存架构**，绝不在包内集成大模型。
@@ -26,6 +31,8 @@
    - **本地请求代理劫持**：本机 Windows 系统代理会劫持 `127.0.0.1` 流量，测试本地端口时：
      - `curl.exe` 务必带 `-x ""`；
      - Python `urllib.request` 务必使用 `urllib.request.build_opener(urllib.request.ProxyHandler({}))`。
+   - **GitHub API `hosts` 指向问题**：系统 `C:\Windows\System32\drivers\etc\hosts` 若将 `api.github.com` 指向了主站 IP `20.205.243.166`，直接调用 `api.github.com` 会收到 `HTTP 301` 跳转。查 Actions/下产物前请先用 DoH 解析真实 IP（通常为 `20.205.243.168`）并给 `curl.exe` 传 `--resolve`。
+   - **GitHub Actions 双层 Zip**：`upload-artifact@v4` 下载的压缩包内还包了一层 `relay-gateway-dev-<sha>-windows-x64.zip`，解压部署需**二段解压**。
    - **Windows `git push` 无阻塞推法**：直接 `git push origin main` 可能卡在 GCM 交互提示；请使用：
      ```powershell
      $env:GCM_INTERACTIVE='never'
@@ -40,22 +47,24 @@
 ### `crates/gw-core`（零 IO 纯逻辑层）
 - `src/config.rs`：TOML/JSON 配置解析与无损往返结构体。
 - `src/error.rs`：统一错误分级（假成功、限速、余额、网络层分类）。
-- `src/fingerprint.rs`：设备指纹 profile 派生。
+- `src/fingerprint.rs`：设备指纹 profile 派生；**新增** `chrome_major()` / `browser_user_agent()` / `sec_ch_ua()`（FNV-1a 定序稳定映射），用于 `browser_headers` 模式下生成自洽的 Chrome UA + `Sec-CH-UA` 三元组。
 - `src/model.rs`：模型名归一化、族 key、档位剥离与 glob 匹配。
 
 ### `crates/gw-protocol`（5 线协议纯转换层）
 - `src/{chat.rs, completions.rs, anthropic.rs, gemini.rs, responses.rs, sse.rs, lib.rs}`：OpenAI Chat / Completions / Anthropic Messages / Gemini / OpenAI Responses 双向互转与 SSE 流式编码器；`responses.rs` 支持非字符串数组/对象型 `instructions`。
 
 ### `crates/gw-runtime`（运行时 IO / 调度 / 订阅 / 插件层）
-- **配置与调度核心**：`registry.rs`、`picker.rs`、`state.rs`、`upstream.rs`、`probe.rs`、`caps.rs`、`checkin.rs`、`proxy.rs`、`memprof.rs`。
+- **配置与调度核心**：`registry.rs`、`picker.rs`、`state.rs`（含 20 字段全链路 `CallRecord` 与脱敏代理标签 `mask_proxy_label`）、`upstream.rs`、`probe.rs`、`caps.rs`、`checkin.rs`、`proxy.rs`、`memprof.rs`。
 - **防风控防封号链路**：
   - `src/harness_sanitize.rs`：零宽字符剥离、`cc_`/`x-anthropic-` 遥测头清理、35+ 品牌指纹改写与按账号确定性多候选轮换（`Tier 2` 支持激进短规则）、`tools[].description` 清洗、独家工具名双向别名映射（`ToolAliasReverse` / `unalias_tools_in_openai_json`）与 `trim_context_window`。
   - `src/workbuddy.rs` & `src/trae_auth.rs`：WorkBuddy CN/Intl 与 Trae CN/SOLO 登录、OAuth、3 铁律头、`tc` 密文解析与请求体清洗集成。
-- **扩展订阅池 & 随机签到 & 统一代理**：
+- **扩展订阅池 & 原生签到活动 & 统一代理**：
   - `src/subscriptions.rs`：统一管理 **10 个订阅反代池**（`workbuddy`, `workbuddy_intl`, `trae`, `codex`, `copilot`, `gemini`, `claude`, `qoder`, `codearts`, `doubao`），含 `tags` 与批量导入导出（全关闭时 `SubStore::state == None`）。
+  - `src/sub_checkin.rs`：按需原生签到与活动引擎，覆盖 **WorkBuddy（CN/Intl 签到 + 成长中心巡游 Travel / 盲盒 Lottery / 任务 Tasks）**、**Trae（status 预检 + claim + 同号设备指纹）**、**Qoder（最小鉴权四件套 + Campaigns 全活动领奖 + BLOCKED 防重撞）**、**CodeArts（Ops 签到/活动）** 与 **Doubao**。
   - `src/extra_providers.rs`：Qoder（COSY 19 头 RSA+AES 签名、`encode_qoder_body` 三段置换、`{statusCodeValue, body}` 拆包、PKCE 设备流、PAT 换票）、CodeArts（`SDK-HMAC-SHA256` + OAuth ES256 DPoP STS + `heartbeat?status=busy|idle` 并发名额管理）、Doubao（桌面 Cookie 检测 / 额度 / 签到）与 JWT Claims 解析。
-  - `src/random_checkin.rs`：基于 FNV-1a 的每日 `[08:30, 18:00)` + 晚间档随机错峰签到，自动跳过同日已签或风控失败账号。
-  - `src/local_proxy.rs`：按需启停的本地统一混合代理端口（HTTP CONNECT + SOCKS5，默认 `127.0.0.1:8890`）与带代理环境变量拉起外部应用。
+  - `src/random_checkin.rs`：基于 FNV-1a 的每日 `[08:30, 18:00)` + 晚间档随机错峰签到与活动开关配置，自动跳过同日已签或风控失败账号。
+  - `src/sub_checkin.rs` 新增 `CheckinPlugin` 元数据表 `CHECKIN_PLUGINS`（workbuddy / workbuddy_intl / trae / qoder / codearts / doubao，含中文 label、是否需要设备指纹、能力备注）与 `plugin_for()` / `plugin_ids()`，供 `GET /api/checkin/plugins` 与随机签到调度共用同一份插件清单。
+  - `src/local_proxy.rs`：按需启停的本地统一混合代理端口（HTTP CONNECT + SOCKS5，含 `http/https/socks5` 上游鉴权与 IPv6 支持，默认 `127.0.0.1:8890`）与带代理环境变量拉起外部应用。
 - **按需 CLI 桥 & Bun/JS 运行宿主**：
   - `src/cli_bridge.rs`：按需调起 `claude -p` / `codex exec` 子进程（默认关闭，0 进程）。
   - `src/bun_host.rs`：按需惰性拉起 `bun` / `node` 进程执行 `onRequest` / `onResponse` JS 中间件，关闭立即 `kill` 并清零状态。
@@ -67,12 +76,13 @@
 - `src/routing_policy.rs`：`nodes` 链与 `smart|order|rotate|usage|pace|fair|speed_first` 策略、`pseudo_stream` 伪流式、TTFT 首字对冲、`rescue_antml_text_tool_calls` 与 `probe_11128` 两步探测。
 - `src/protocols_ext.rs`：Ollama（`/api/tags`, `/api/chat`, `/api/generate`）、WebSocket（`/v1/responses`, `/v1/realtime`）、Audio（`/v1/audio/*`）、AWS Bedrock（纯 Rust `SigV4`）与 Google Vertex AI。
 - `src/switcher.rs`：IDE（Trae / WorkBuddy / Qoder / CodeArts）切号、6 层设备硬件与注册表 `MachineGuid` 重置、`ccswitch://` 深链、按需调起 `auto_rescue.py` / `browser_failover.py`、并发 `/v1/models` 同步及剪贴板/TOML Key 批量导入。
-- `src/ledger.rs`：按需异步 SQLite 用量账本（`usage_ledger.db`）+ `models.dev` 定价库与 USD/CNY 汇率。
+- `src/ledger.rs`：按需异步 SQLite 用量账本（`usage_ledger.db`）+ 三级定价叠加（内置 15 条 → `models_dev_api.json[.gz]` 离线目录 → `custom_prices`）+ USD/CNY 汇率；写入为 64 行/200ms 微批事务；`month_spend_usd()` 供预算告警使用。
+- `src/vault.rs`：**新增**。本地凭证保险库（独立文件 `vault.bin`，`GWV1` 头），优先 Windows DPAPI（`CryptProtectData` 手写 FFI），不可用时退化为 AES-256-GCM + `MachineGuid` 派生密钥；`open_lazy` 只做一次 `is_file()`，未启用零开销；`status()` 永不回显明文值。**不碰 `gateway_config.json`**。
 - `src/backup_sync.rs`：AES-256-GCM 口令加密配置备份（`RGWBAK1`）与 WebDAV / S3 / GitHub Gist 云同步。
 - `src/https_mitm.rs`：`rcgen` 纯 Rust 自签名 Root CA 与按需本地 HTTPS TLS / MITM 捕获。
 - `src/sys_utils.rs`：Windows HKCU 开机自启、`SetThreadExecutionState` 防休眠、WSL2 双端接线同步、上游可用性探测与 GitHub Release 更新检查。
-- `src/ecosystem.rs` & `src/ops_ext.rs`：统一 `/mcp` JSON-RPC 2.0 聚合路由、SQLite FTS5 跨 Agent 记忆（无向量模型）、Artifacts `/artifacts/{id}` 沙盒托管、Bark/飞书/钉钉/企微告警、本机 CLI 会话扫描（`~/.claude`, `~/.codex`, `~/.opencode`）与 CI OIDC 短时 `ck_` 签发。
-- `src/admin.rs`、`src/keys.rs`、`src/wiring.rs`、`src/bridge.rs`、`src/history.rs`、`src/tasks.rs`、`src/ui.rs`。
+- `src/ecosystem.rs` & `src/ops_ext.rs`：统一 `/mcp` JSON-RPC 2.0 聚合路由、SQLite FTS5 跨 Agent 记忆（无向量模型）、Artifacts `/artifacts/{id}` 沙盒托管、**6 通道告警（Bark / 飞书 / 钉钉 / 企微 / 通用 Webhook / Telegram）** 且预算超限与签到结果可自动推送、本机 CLI 会话扫描（`~/.claude`, `~/.codex`, `~/.opencode`）与 CI OIDC 短时 `ck_` 签发。
+- `src/admin.rs`、`src/keys.rs`、`src/wiring.rs`、`src/bridge.rs`、`src/history.rs`、`src/tasks.rs`、`src/ui.rs`（`admin.rs` 新增 `GET /api/calls` 筛选汇总、`POST /api/calls/clear`、`POST /api/subs/{provider}/checkin`、**`GET /api/checkin/plugins`**、**`/api/vault`(GET/POST) 与 `/api/vault/lock`**、`eco_artifact_preview` XSS 转义）。`ui.rs` 现通过 `rust-embed` 内嵌 `desktop/dist`（旧的 `crates/gw-api/web/` 手写控制台已删除），并新增 `/assets/{*path}` 路由与 `build.rs` 占位兜底。
 
 ### `crates/gw-cli` & `crates/gw-desktop`
 - `crates/gw-cli/src/main.rs`：命令行入口，支持 `serve`、`check`、`roundtrip`、`upstream-check`、`watchdog`、`statusline` 等子命令。
@@ -80,7 +90,7 @@
 
 ### `desktop/src`（React + TypeScript + Vite 前端控制台）
 - 入口与布局：`App.tsx`、`types.ts`、`components/Sidebar.tsx`、`lib/api.ts`。
-- 核心页面：`Overview.tsx`、`Groups.tsx`、`Accounts.tsx`、`Subscriptions.tsx`、`Clients.tsx`、`Models.tsx`、`Logs.tsx`、`Pool.tsx`、`Checkin.tsx`、`Ecosystem.tsx`、`Settings.tsx`。
+- 核心页面：`Overview.tsx`（含常驻「最近调用」实时诊断表及展开详情抽屉）、`Groups.tsx`、`Accounts.tsx`、`Subscriptions.tsx`（含「签到 & 领活动」、标签编辑）、`Clients.tsx`、`Models.tsx`、`Logs.tsx`（含实时调用流水 4 KPI + 协议/状态/搜索过滤）、`Pool.tsx`、`Checkin.tsx`、`Ecosystem.tsx`（含 CI OIDC 换短时密钥）、`Settings.tsx`。
 - 扩展功能集成卡片：`components/AdvancedPanels.tsx`。
 
 ---
@@ -107,13 +117,15 @@ git commit -m "<your message>"
 $env:GCM_INTERACTIVE='never'; $env:GIT_TERMINAL_PROMPT='0'
 git push https://x-access-token@github.com/yangw9182-del/relay-gateway.git main
 ```
-通过 Git Credential 获取 Token 查询 Actions 构建与拉取 Artifact：
+通过 Git Credential 获取 Token，并先经 DoH 解析 `api.github.com` 真实 IP 查询 Actions 构建与二段解压拉取 Artifact：
 ```powershell
+$doh = (curl.exe -s "https://dns.alidns.com/resolve?name=api.github.com&type=A" | ConvertFrom-Json)
+$ip = ($doh.Answer | Where-Object { $_.type -eq 1 } | Select-Object -First 1).data
 $cred = "protocol=https`nhost=github.com`nusername=x-access-token`n" | git credential fill
 $pw = ($cred | Select-String '^password=').ToString().Substring(9)
-curl.exe -s -H "Authorization: Bearer $pw" -H "User-Agent: rg-ci" "https://api.github.com/repos/yangw9182-del/relay-gateway/actions/runs?per_page=3"
+curl.exe -sS --resolve "api.github.com:443:$ip" -H "Authorization: Bearer $pw" -H "User-Agent: rg-ci" "https://api.github.com/repos/yangw9182-del/relay-gateway/actions/runs?per_page=3"
 ```
-产物上传完成后（`relay-gateway-dev-<sha>-windows-x64.zip`），下载解压并同步覆盖到：
+产物上传完成后（`relay-gateway-dev-<sha>-windows-x64.zip`，外层 ZIP 内再套一层 ZIP 需解压两次），同步覆盖到：
 - `D:\个人文件\桌面\代理IP工具\rust_gateway\target\release\gw-cli.exe` 与 `relay-gateway.exe`
 - `C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe` 与 `relay-gateway.exe`
 
@@ -123,15 +135,48 @@ $exe = "C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe"
 & $exe check
 & $exe roundtrip
 ```
-确保 `check` 正常、`roundtrip` 差异为 `0 处`，再按需在隔离端口测试目标路由，并实测 `WorkingSet64` 无显著回升。
+确保 `check` 正常、`roundtrip` 差异为 `0 处`，再按需运行端到端回归脚本（如 `e2e_verify.py`）并实测 `WorkingSet64` 无显著回升。
 
 ---
 
-## 4. 当前已验证结果快照
+## 4. 最近提交演进 & 当前已验证结果快照
 
-- `npm run build`：通过（`2196` modules）。
-- `cargo test --workspace --all-targets`：**97 passed; 0 failed**（`gw-api` 19、`gw-core` 24、`gw-protocol` 22、`gw-runtime` 32）。
-- 生产配置校验：`16532` 组、`3230` 个模型名、`往返差异 0 处`；空载物理工作集保持约 `5.7–6.0 MB` 量级。
+### 4.1 已部署基线 `3a8fa82`
+
+- **近期主线提交**：
+  - `3a8fa82`：`fix(calls): match Wire::as_str protocol names in /api/calls filter and UI labels`
+  - `655cf1b`：`feat(calls): rich recent calls telemetry, dedup & Overview/Logs live diagnostic UI`
+  - `9130197`：`feat(checkin): native check-in & activity claiming for WorkBuddy, Trae, Qoder, CodeArts & Doubao`
+  - `21fe641`：`fix(audit): gate audio/ws auth, wire ledger/routing/bun hooks, harden proxy auth & UI parity`
+  - `714b437`：Trae/Qoder/全池防风控与 SSE 分片缓冲加固
+- **已部署 `3a8fa82` 二进制生产实测**：
+  - `gw-cli.exe check`：`配置 OK：16532 组，3230 个模型名，入口密钥 已设置`
+  - `gw-cli.exe roundtrip`：`往返差异 0 处`
+  - 端到端回归 `e2e_verify.py`：`e2e_all_passed = true`、`providers_count = 10`
+  - 空载物理工作集：`WorkingSet64 = 6,115,328` bytes（**`5.83 MB`**）
+
+### 4.2 本地叠加改动（P3–P6 + 控制台替换，尚未推送云编译）
+
+本轮在 `3a8fa82` 基础上完成以下五块工作，**本地全绿**，等待 `git push` 触发 GitHub Actions：
+
+1. **P3 路由补完（`relay.rs` / `routing_policy.rs` / `AdvancedPanels.tsx`）**
+   - `pace`（配额均速：按 `hist.day_used/n_enabled` 升序）与 `fair`（按 `GroupState.inflight` 升序、成功率降序）两个此前空实现的策略补齐。
+   - **首字竞速对冲**落地：`hedge_max_bytes > 0 && 流式 && 单路` 时，延迟 `hedge_delay_ms` 并发第二路（备选号），`tokio::select!` 抢先出首字者胜，负方 `picker::release`；大包自动跳过；默认 `hedge_max_bytes=0` 时零额外开销。新增纯函数 `hedge_eligible()` 与单测。
+   - `is_non_default()` 现纳入 `ttft_fallback_secs != 10` 与 `hedge_delay_ms != 800`，修正"只改 TTFT 不落盘"的旧 bug。
+   - 前端：strategy 下拉补 `pace (配额均速)`，修正 TTFT 输入框错误标注，新增对冲上限（KiB）与延迟（ms）输入及中文说明。
+2. **P4 成本账本（`ledger.rs`）**：三级定价叠加（内置 15 条 → 离线 `models_dev_api.json[.gz]` → `custom_prices`）、`UsageEntry.extra` 12→13 列自愈 `ALTER TABLE`、64 行/200ms 微批事务写入、`month_spend_usd()` 只读查询；`sub_relay.rs` 同步补 `extra`。
+3. **P5 凭证保险库与指纹（`vault.rs` / `fingerprint.rs` / `upstream.rs`）**：新增独立 `vault.bin`（DPAPI 优先，AES-256-GCM + `MachineGuid` 兜底），默认零开销、永不回显明文、**绝不写入 `gateway_config.json`**；浏览器模式 UA/`Sec-CH-UA` 改由账号种子确定性派生并保证自洽。
+4. **P6 签到插件化与通知（`sub_checkin.rs` / `ops_ext.rs` / `admin.rs`）**：`CHECKIN_PLUGINS` 元数据表 + `GET /api/checkin/plugins`；告警扩至 6 通道（新增通用 Webhook、Telegram）；预算超限（`month_spend_usd` vs `monthly_budget_usd`，带冷却）与签到结果可自动推送。
+5. **过期控制台替换（`ui.rs` / `lib.rs` / `build.rs`）**：`rust-embed` 改为内嵌 `desktop/dist`，删除旧 `crates/gw-api/web/`，新增 `/assets/{*path}` 路由与 `build.rs` 占位兜底。
+
+**本地验证结果（2026-12-10）**：
+- `cargo test --workspace --all-targets`：**全绿** —— `gw-core` 26 / `gw-api` 26 / `gw-protocol` 22 / `gw-runtime` 36，合计 110 项 0 失败。
+- `cd desktop && npm run build`：通过，`2196` modules（`index-CJN_UjcY.js` 808.54 kB）。
+- `gw-cli.exe check`：`配置 OK：16532 组，3230 个模型名，入口密钥 已设置`。
+- `gw-cli.exe roundtrip`：`往返差异 0 处`。
+- 空载 `WorkingSet64`：约 4.76 MB → 约 5.76 MB（均低于 5.83 MB 基线，无回归）。
+
+> 注意：以上为**本地构建产物**实测；`target\release\` 与 `AppData\Local\RelayGateway\` 中的二进制需在云端编译完成后按 §3.2 覆盖更新。
 
 ---
 

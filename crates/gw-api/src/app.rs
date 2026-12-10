@@ -65,6 +65,8 @@ pub struct App {
     /// 统一 SQLite 用量账本与自签名 HTTPS/MITM 管理器（关闭零连接/零监听）
     pub ledger: Arc<crate::ledger::LedgerStore>,
     pub https_mitm: Arc<crate::https_mitm::HttpsMitmManager>,
+    /// 本地凭证保险库（DPAPI/AES-GCM，独立 `vault.bin`，绝不碰配置文件）
+    pub vault: Arc<crate::vault::VaultStore>,
     /// 共享 Agent 生态（Library/FTS5 记忆/Artifacts/MCP Router）与运维/CLI 桥接/Bun JS 宿主
     pub ecosystem: Arc<crate::ecosystem::EcosystemStore>,
     pub ops_ext: Arc<crate::ops_ext::OpsExtStore>,
@@ -155,6 +157,7 @@ impl App {
         let local_forward = Arc::new(gw_runtime::local_proxy::LocalForwardProxy::new_stopped());
         let ledger = crate::ledger::LedgerStore::open_lazy(cfg_dir);
         let https_mitm = crate::https_mitm::HttpsMitmManager::new_stopped(cfg_dir);
+        let vault = crate::vault::VaultStore::open_lazy(cfg_dir);
         let ecosystem = crate::ecosystem::EcosystemStore::open_lazy(cfg_dir);
         let ops_ext = crate::ops_ext::OpsExtStore::open_lazy(cfg_dir);
         let cli_bridge = gw_runtime::cli_bridge::CliBridgeManager::new_disabled();
@@ -182,6 +185,7 @@ impl App {
             local_forward,
             ledger,
             https_mitm,
+            vault,
             ecosystem,
             ops_ext,
             cli_bridge,

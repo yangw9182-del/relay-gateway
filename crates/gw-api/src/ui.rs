@@ -1,4 +1,4 @@
-//! 内嵌控制台：静态资源编进二进制，双击 exe 就有界面，不需要额外目录。
+//! 内嵌控制台前端静态资源（构建时把 `desktop/dist` 打进二进制，双击 exe 直接可用，不需要额外目录）。
 
 use axum::extract::Path;
 use axum::http::{header, StatusCode};
@@ -6,17 +6,22 @@ use axum::response::{IntoResponse, Response};
 use rust_embed::RustEmbed;
 
 #[derive(RustEmbed)]
-#[folder = "web/"]
+#[folder = "../../desktop/dist/"]
 struct Assets;
 
-/// `GET /` — 控制台首页。
+/// `GET /` → 控制台首页。
 pub async fn index() -> Response {
     serve("index.html")
 }
 
-/// `GET /ui/<path>` — 静态资源。
+/// `GET /ui/<path>` → 静态资源。
 pub async fn asset(Path(path): Path<String>) -> Response {
     serve(&path)
+}
+
+/// `GET /assets/<path>` → Vite 产物目录（`dist/assets/*`）。
+pub async fn asset_root(Path(path): Path<String>) -> Response {
+    serve(&format!("assets/{}", path.trim_start_matches('/')))
 }
 
 fn serve(path: &str) -> Response {
@@ -24,8 +29,7 @@ fn serve(path: &str) -> Response {
     let path = if path.is_empty() { "index.html" } else { path };
     match Assets::get(path) {
         Some(f) => {
-            // 必须显式带 charset：中文 Windows 上 Chrome 对无 charset 的 text/*
-            // 会按系统默认页（GBK）解码，静态文案会整片乱码。
+            // 显式声明 charset：Windows 上 Chrome 对 text/* 缺省按系统默认页（GBK）解码，会把中文资源弄乱。
             let ct = content_type(path);
             (
                 StatusCode::OK,
@@ -37,7 +41,7 @@ fn serve(path: &str) -> Response {
             )
                 .into_response()
         }
-        // 单页应用：未知路径回落首页，避免刷新分组路由时 404
+        // 单页应用：未知路径（无扩展名）回落到首页，支持前端路由刷新
         None if !path.contains('.') => match Assets::get("index.html") {
             Some(f) => (
                 StatusCode::OK,

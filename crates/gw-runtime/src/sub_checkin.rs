@@ -1311,6 +1311,80 @@ async fn run_codearts(
     }
 }
 
+/// 签到插件元信息（P6）——每个可签到应用一条"插件描述"。
+///
+/// 这里只放**元数据**：真正的签到逻辑仍是下面那几个 `run_*` 实现，按 `id` 分发。
+/// 这样做的好处是面板、调度器、通知器都能通过 `plugin_for()` 拿到统一描述，
+/// 新增一个应用只需要加一行插件描述 + 一个 `run_*` 分支，不再散落 if/else。
+pub struct CheckinPlugin {
+    /// 与订阅账号池的 provider id 一致
+    pub id: &'static str,
+    /// 面板显示名
+    pub label: &'static str,
+    /// 是否支持"活动"（旅行/抽奖/任务）这类附加签到
+    pub supports_activities: bool,
+    /// 是否需要设备凭证（如 Trae 的机器指纹）
+    pub needs_device: bool,
+    /// 备注：签到入口/注意点
+    pub note: &'static str,
+}
+
+/// 已接入的签到插件清单（顺序即面板展示顺序）。
+pub const CHECKIN_PLUGINS: &[CheckinPlugin] = &[
+    CheckinPlugin {
+        id: "workbuddy",
+        label: "WorkBuddy",
+        supports_activities: true,
+        needs_device: false,
+        note: "国内版 WorkBuddy，支持旅行/抽奖/任务活动",
+    },
+    CheckinPlugin {
+        id: "workbuddy_intl",
+        label: "WorkBuddy 国际版",
+        supports_activities: true,
+        needs_device: false,
+        note: "国际版接口，与国内版共用活动开关",
+    },
+    CheckinPlugin {
+        id: "trae",
+        label: "Trae",
+        supports_activities: false,
+        needs_device: true,
+        note: "需要设备凭证；缺失时自动生成合成凭证",
+    },
+    CheckinPlugin {
+        id: "qoder",
+        label: "Qoder",
+        supports_activities: true,
+        needs_device: false,
+        note: "UA 固定为 Qoder",
+    },
+    CheckinPlugin {
+        id: "codearts",
+        label: "CodeArts",
+        supports_activities: true,
+        needs_device: false,
+        note: "华为云码道，支持活动奖励",
+    },
+    CheckinPlugin {
+        id: "doubao",
+        label: "豆包",
+        supports_activities: false,
+        needs_device: false,
+        note: "仅签到，结果按风控关键词判定",
+    },
+];
+
+/// 按 provider id 取插件描述。
+pub fn plugin_for(provider: &str) -> Option<&'static CheckinPlugin> {
+    CHECKIN_PLUGINS.iter().find(|p| p.id == provider)
+}
+
+/// 所有已接入插件 id（调度器遍历用）。
+pub fn plugin_ids() -> Vec<&'static str> {
+    CHECKIN_PLUGINS.iter().map(|p| p.id).collect()
+}
+
 pub async fn run_account_checkin_and_activities(
     client: &Client,
     provider: &str,

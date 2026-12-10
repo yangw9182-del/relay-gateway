@@ -34,6 +34,41 @@ fn max_attempts(n_acc: usize, total_acc: usize) -> usize {
     n_acc.saturating_add(2).max(total_acc.min(80)).min(80).max(4)
 }
 
+/// 首字竞速对冲资格（P3）：`max_bytes == 0` 视为关闭；请求体超过上限直接放弃对冲（大包不打双份）。
+fn hedge_eligible(max_bytes: usize, body_len: usize) -> bool {
+    max_bytes > 0 && body_len <= max_bytes
+}
+
+/// 请求级账本扩展字段（P4）：落进 `usage_ledger.extra` 的 JSON。
+#[allow(clippy::too_many_arguments)]
+fn ledger_extra(
+    req_model: &str,
+    real_model: &str,
+    client_key: &str,
+    proxy: Option<&str>,
+    attempt: usize,
+    err_kind: &str,
+    stream: bool,
+    is_primary: bool,
+    status: u16,
+    hedge_winner: bool,
+    finish_reason: &str,
+) -> Value {
+    serde_json::json!({
+        "req_model": req_model,
+        "real_model": real_model,
+        "client_key": client_key,
+        "proxy": gw_runtime::state::mask_proxy_label(proxy),
+        "attempt": attempt + 1,
+        "err_kind": err_kind,
+        "stream": stream,
+        "primary": is_primary,
+        "status": status,
+        "hedge": hedge_winner,
+        "finish_reason": finish_reason,
+    })
+}
+
 /// 从请求头取 Bearer（同时兼容 Anthropic `x-api-key` 与 Gemini `x-goog-api-key`）。
 pub fn bearer(headers: &HeaderMap) -> String {
     if let Some(auth) = headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
@@ -698,7 +733,12 @@ pub async fn relay_any(
         let strategy = rp.as_ref().map(|p| p.strategy.clone()).unwrap_or_default();
         let mut avail: Vec<String> = if matches!(
             strategy,
-            RouteStrategy::Order | RouteStrategy::Rotate | RouteStrategy::SpeedFirst | RouteStrategy::Usage
+            RouteStrategy::Order
+                | RouteStrategy::Rotate
+                | RouteStrategy::SpeedFirst
+                | RouteStrategy::Usage
+                | RouteStrategy::Pace
+                | RouteStrategy::Fair
         ) {
             snap.candidate_groups(&model)
                 .into_iter()
@@ -733,6 +773,45 @@ pub async fn relay_any(
                 });
                 avail
             }
+            RouteStrategy::Pace => {
+                // 配额均速：按“每账号日均消耗”升序，让大容量站承担更多流量
+                let per_acct = |gid: &str| -> f64 {
+                    let n = snap
+                        .group(gid)
+                        .map(|g| g.n_enabled_accounts())
+                        .filter(|&n| n > 0)
+                        .unwrap_or(1) as f64;
+                    ctx.hist.day_used(gid) as f64 / n
+                };
+                avail.sort_by(|a, b| {
+                    per_acct(a)
+                        .total_cmp(&per_acct(b))
+                        .then_with(|| ctx.hist.day_used(a).cmp(&ctx.hist.day_used(b)))
+                        .then_with(|| a.cmp(b))
+                });
+                avail
+            }
+            RouteStrategy::Fair => {
+                // 公平分摊：在途最少优先，其次健康度（成功率），再按名字稳定排序
+                let ok_rate = |gid: &str| -> f64 {
+                    let g = ctx.state.group(gid);
+                    let ok = g.ok.load(Ordering::Relaxed) as f64;
+                    let fail = g.fail.load(Ordering::Relaxed) as f64;
+                    if ok + fail <= 0.0 {
+                        0.5
+                    } else {
+                        ok / (ok + fail)
+                    }
+                };
+                avail.sort_by(|a, b| {
+                    let ia = ctx.state.group(a).inflight.load(Ordering::Relaxed);
+                    let ib = ctx.state.group(b).inflight.load(Ordering::Relaxed);
+                    ia.cmp(&ib)
+                        .then_with(|| ok_rate(b).total_cmp(&ok_rate(a)))
+                        .then_with(|| a.cmp(b))
+                });
+                avail
+            }
             _ => Vec::new(),
         }
     } else {
@@ -755,7 +834,7 @@ pub async fn relay_any(
             ctxp.tried.clear();
         }
 
-        let picked = match picker::pick(&snap, &ctx.state, &mut ctxp) {
+        let mut picked = match picker::pick(&snap, &ctx.state, &mut ctxp) {
             Ok(Some(p)) => p,
             Ok(None) => break,
             Err(e) => {
@@ -773,10 +852,11 @@ pub async fn relay_any(
             continue;
         }
 
-        let Some(g) = snap.group(&picked.gid) else {
+        let Some(g_snap) = snap.group(&picked.gid) else {
             picker::release(&ctx.state, &picked.gid, &picked.acct_name);
             break;
         };
+        let mut g: Arc<gw_runtime::registry::GroupView> = g_snap.clone();
 
         // 华为云 CodeArts CLI 原生按需桥接（零常驻 Node 进程）
         let is_codearts_cli = g
@@ -842,6 +922,19 @@ pub async fn relay_any(
                         total_ms: cli_ms,
                         ok: true,
                         cost_usd: 0.0,
+                        extra: Some(ledger_extra(
+                            &model,
+                            &picked.real_model,
+                            &client_key_label,
+                            Some("cli"),
+                            attempt,
+                            "",
+                            stream,
+                            false,
+                            200,
+                            false,
+                            "",
+                        )),
                     });
                     if stream {
                         let out_txt = chat_json
@@ -933,7 +1026,7 @@ pub async fn relay_any(
             }
         }
 
-        let acct = match g.cfg.accounts.get(picked.acct_idx) {
+        let mut acct = match g.cfg.accounts.get(picked.acct_idx) {
             Some(a) => a.clone(),
             None => {
                 picker::release(&ctx.state, &picked.gid, &picked.acct_name);
@@ -959,7 +1052,7 @@ pub async fn relay_any(
             }
         };
 
-        let proxy = if acct.direct.unwrap_or(false) || g.cfg.use_proxy == Some(false) {
+        let mut proxy = if acct.direct.unwrap_or(false) || g.cfg.use_proxy == Some(false) {
             None
         } else if g.cfg.use_proxy.unwrap_or(true) {
             ctx.pool.bind_for(&format!("{}:{}", picked.gid, picked.acct_name), None)
@@ -969,6 +1062,22 @@ pub async fn relay_any(
 
         let upstream_stream = stream && !use_pseudo_stream;
         let timeout = g.cfg.fallback_timeout.unwrap_or(if upstream_stream { 120 } else { 150 });
+        // ---- 首字竞速对冲（P3）：仅首个尝试、纯流式、小包、且能拿到换号备选时生效 ----
+        let hedge_max_bytes = rp.as_ref().map(|p| p.hedge_max_bytes).unwrap_or(0);
+        let hedge_delay_ms = rp
+            .as_ref()
+            .map(|p| p.hedge_delay_ms)
+            .unwrap_or(800)
+            .max(50);
+        let hedge_plan =
+            attempt == 0 && upstream_stream && hedge_eligible(hedge_max_bytes, body_bytes.len());
+        let body_for_alt = hedge_plan.then(|| body_bytes.clone());
+        let mut hedge_winner: Option<(
+            gw_runtime::picker::Pick,
+            Arc<gw_runtime::registry::GroupView>,
+            Option<String>,
+        )> = None;
+
         let mut ureq = gw_runtime::upstream::UpstreamRequest::new(
             &g.chat_url,
             &acct.key,
@@ -990,11 +1099,116 @@ pub async fn relay_any(
         });
         ureq.total_timeout = Duration::from_secs(timeout);
 
-        let out = gw_runtime::upstream::call(&ctx.http, &ureq).await;
-        if let gw_runtime::upstream::UpstreamOutcome::Fail { kind: ErrKind::Net, .. } = out {
-            if stream && ttft_fallback_secs > 0 && !use_pseudo_stream {
-                use_pseudo_stream = true;
+        let out = if let Some(body_alt) = body_for_alt {
+            // 借 ctxp 临时选出另一路的号（换站/换账号），选完立刻还原排除集
+            let saved_tried = std::mem::take(&mut ctxp.tried);
+            let saved_restrict = ctxp.restrict_gid.clone();
+            if node_order.len() > 1 {
+                ctxp.restrict_gid = node_order.get((attempt + 1) % node_order.len()).cloned();
             }
+            let mut alt = picker::pick(&snap, &ctx.state, &mut ctxp).ok().flatten();
+            ctxp.tried = saved_tried;
+            ctxp.restrict_gid = saved_restrict;
+            if let Some(a) = alt.as_ref() {
+                if a.gid == picked.gid && a.acct_idx == picked.acct_idx {
+                    picker::release(&ctx.state, &a.gid, &a.acct_name);
+                    alt = None;
+                }
+            }
+            match alt {
+                Some(alt) => {
+                    let alt_g = snap.group(&alt.gid).cloned();
+                    let alt_acct = alt_g
+                        .as_ref()
+                        .and_then(|g2| g2.cfg.accounts.get(alt.acct_idx))
+                        .cloned();
+                    match (alt_g, alt_acct) {
+                        (Some(g2), Some(a2)) => {
+                            let alt_proxy =
+                                if a2.direct.unwrap_or(false) || g2.cfg.use_proxy == Some(false) {
+                                    None
+                                } else if g2.cfg.use_proxy.unwrap_or(true) {
+                                    ctx.pool
+                                        .bind_for(&format!("{}:{}", alt.gid, alt.acct_name), None)
+                                } else {
+                                    None
+                                };
+                            let mut u2 = gw_runtime::upstream::UpstreamRequest::new(
+                                &g2.chat_url,
+                                &a2.key,
+                                body_alt,
+                                upstream_stream,
+                            );
+                            u2.proxy = alt_proxy.clone();
+                            u2.browser_headers = g2
+                                .cfg
+                                .browser_headers
+                                .as_ref()
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            u2.sdk_version = gw_core::fingerprint::account_profile(
+                                &g2.cfg.accounts,
+                                &alt.acct_name,
+                            );
+                            u2.first_byte_timeout = ureq.first_byte_timeout;
+                            u2.total_timeout = ureq.total_timeout;
+
+                            let main_fut = gw_runtime::upstream::call(&ctx.http, &ureq);
+                            let alt_fut = async move {
+                                tokio::time::sleep(Duration::from_millis(hedge_delay_ms)).await;
+                                gw_runtime::upstream::call(&ctx.http, &u2).await
+                            };
+                            tokio::pin!(main_fut);
+                            tokio::pin!(alt_fut);
+                            let (main_won, o) = tokio::select! {
+                                o = &mut main_fut => (true, o),
+                                o = &mut alt_fut => (false, o),
+                            };
+                            drop(main_fut);
+                            drop(alt_fut);
+                            if main_won {
+                                picker::release(&ctx.state, &alt.gid, &alt.acct_name);
+                            } else {
+                                picker::release(&ctx.state, &picked.gid, &picked.acct_name);
+                                tracing::info!(
+                                    gid = %alt.gid, acct = %alt.acct_name, model = %alt.real_model,
+                                    "首字竞速对冲：备选号胜出"
+                                );
+                                hedge_winner = Some((alt, g2.clone(), alt_proxy));
+                            }
+                            o
+                        }
+                        _ => {
+                            picker::release(&ctx.state, &alt.gid, &alt.acct_name);
+                            gw_runtime::upstream::call(&ctx.http, &ureq).await
+                        }
+                    }
+                }
+                None => gw_runtime::upstream::call(&ctx.http, &ureq).await,
+            }
+        } else {
+            gw_runtime::upstream::call(&ctx.http, &ureq).await
+        };
+        let hedge_used = hedge_winner.is_some();
+        if let Some((alt, g2, alt_proxy)) = hedge_winner {
+            if let Some(a2) = g2.cfg.accounts.get(alt.acct_idx).cloned() {
+                picked = alt;
+                acct = a2;
+                proxy = alt_proxy;
+                g = g2;
+            }
+        }
+        if matches!(
+            &out,
+            gw_runtime::upstream::UpstreamOutcome::Fail {
+                kind: ErrKind::Net,
+                ..
+            }
+        ) && stream
+            && ttft_fallback_secs > 0
+            && !use_pseudo_stream
+        {
+            use_pseudo_stream = true;
         }
         let is_primary = snap
             .group(&picked.gid)
@@ -1068,6 +1282,10 @@ pub async fn relay_any(
                     (0, 0, 0)
                 };
                 let total_ms = t_req.elapsed().as_millis() as u64;
+                let finish_reason = parsed_opt
+                    .as_ref()
+                    .and_then(|v| v.pointer("/choices/0/finish_reason").and_then(Value::as_str))
+                    .unwrap_or("");
                 ctx.ledger.record(crate::ledger::UsageEntry {
                     ts: 0,
                     provider: picked.gid.clone(),
@@ -1081,6 +1299,19 @@ pub async fn relay_any(
                     total_ms,
                     ok: true,
                     cost_usd: 0.0,
+                    extra: Some(ledger_extra(
+                        &model,
+                        &picked.real_model,
+                        &client_key_label,
+                        proxy.as_deref(),
+                        attempt,
+                        "",
+                        stream,
+                        is_primary,
+                        status,
+                        hedge_used,
+                        finish_reason,
+                    )),
                 });
                 picker::release(&ctx.state, &picked.gid, &picked.acct_name);
                 ctx.state.req_ok.fetch_add(1, Ordering::Relaxed);
@@ -1232,6 +1463,19 @@ pub async fn relay_any(
                     total_ms: ms,
                     ok: true,
                     cost_usd: 0.0,
+                    extra: Some(ledger_extra(
+                        &model,
+                        &picked.real_model,
+                        &client_key_label,
+                        proxy.as_deref(),
+                        attempt,
+                        "",
+                        true,
+                        is_primary,
+                        200,
+                        hedge_used,
+                        "",
+                    )),
                 });
                 ctx.state.req_ok.fetch_add(1, Ordering::Relaxed);
                 ctx.state.bump_series(true);
@@ -1606,8 +1850,29 @@ pub type SharedApp = Arc<App>;
 
 #[cfg(test)]
 mod tests {
-    use super::{chat_to_responses_json, responses_to_chat};
+    use super::{chat_to_responses_json, hedge_eligible, max_attempts, responses_to_chat};
     use serde_json::json;
+
+    #[test]
+    fn hedge_eligible_respects_max_bytes_and_body_size() {
+        // 未配置上限 = 关闭，即便请求体很小也不对冲
+        assert!(!hedge_eligible(0, 0));
+        assert!(!hedge_eligible(0, 1024));
+        // 小包放行（含恰好等于上限）
+        assert!(hedge_eligible(262_144, 0));
+        assert!(hedge_eligible(262_144, 1024));
+        assert!(hedge_eligible(262_144, 262_144));
+        // 大包跳过，避免双份上行带宽
+        assert!(!hedge_eligible(262_144, 262_145));
+        assert!(!hedge_eligible(1024, 1_048_576));
+    }
+
+    #[test]
+    fn max_attempts_keeps_python_equivalent_bounds() {
+        assert_eq!(max_attempts(1, 1), 4);
+        assert_eq!(max_attempts(6, 20), 20);
+        assert_eq!(max_attempts(10, 1000), 80);
+    }
 
     #[test]
     fn responses_to_chat_handles_tools_and_function_calls() {

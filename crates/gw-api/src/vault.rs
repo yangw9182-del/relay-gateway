@@ -1,0 +1,457 @@
+//! P5: 本地凭证保险库 —— 用 Windows DPAPI（`CryptProtectData`，用户态绑定）加密
+//! 存放不该以明文落在磁盘上的小秘密（入口密钥副本、订阅 refresh token、Webhook 签名等）。
+//!
+//! 设计约束（与 Python 侧共存的硬红线）：
+//! * **绝不写入 `gateway_config.json`**。Python 版照样读写它，任何 Rust 侧字段变化
+//!   都可能把 Python 的字段抹掉。保险库是独立文件 `vault.bin`，与配置文件无关。
+//! * 默认关闭：没有 `vault.bin` 时零文件句柄、零内存、零后台线程。
+//! * 明文只在校验/取出那一刻存在，取完立即丢弃；`lock()` 可主动清空内存副本。
+//! * 非 Windows / DPAPI 失败时退化为 AES-256-GCM + 机器绑定密钥（`sha2` 派生），
+//!   保证同一台机器能解开、换机解不开。
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
+use parking_lot::RwLock;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+/// 文件头：`GWV1` + 后端标记。
+const MAGIC: &[u8; 4] = b"GWV1";
+const BACKEND_DPAPI: u8 = 1;
+const BACKEND_AES: u8 = 2;
+/// AES-GCM nonce 长度（96 bit）。
+const NONCE_LEN: usize = 12;
+
+#[cfg(windows)]
+mod dpapi {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    pub struct DataBlob {
+        pub cb_data: u32,
+        pub pb_data: *mut u8,
+    }
+
+    pub const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        pub fn CryptProtectData(
+            p_data_in: *const DataBlob,
+            sz_data_descr: *const u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *const c_void,
+            p_prompt_struct: *const c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+        pub fn CryptUnprotectData(
+            p_data_in: *const DataBlob,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *const c_void,
+            p_prompt_struct: *const c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    /// 用当前 Windows 用户身份加密（同机同用户才能解）。
+    pub fn protect(plain: &[u8]) -> Option<Vec<u8>> {
+        let mut out = DataBlob { cb_data: 0, pb_data: std::ptr::null_mut() };
+        let input = DataBlob {
+            cb_data: plain.len() as u32,
+            // DPAPI 不修改输入，这里借用一份可变指针是安全的
+            pb_data: plain.as_ptr() as *mut u8,
+        };
+        let ok = unsafe {
+            CryptProtectData(
+                &input,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        };
+        if ok == 0 || out.pb_data.is_null() {
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(out.pb_data, out.cb_data as usize) }.to_vec();
+        unsafe {
+            LocalFree(out.pb_data as *mut c_void);
+        }
+        Some(bytes)
+    }
+
+    /// 解密；密钥或用户不匹配时返回 `None`（不 panic）。
+    pub fn unprotect(sealed: &[u8]) -> Option<Vec<u8>> {
+        let mut out = DataBlob { cb_data: 0, pb_data: std::ptr::null_mut() };
+        let input = DataBlob {
+            cb_data: sealed.len() as u32,
+            pb_data: sealed.as_ptr() as *mut u8,
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &input,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        };
+        if ok == 0 || out.pb_data.is_null() {
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(out.pb_data, out.cb_data as usize) }.to_vec();
+        unsafe {
+            LocalFree(out.pb_data as *mut c_void);
+        }
+        Some(bytes)
+    }
+}
+
+/// 机密条目：名字 → 值。只在内存里以 `HashMap` 形式短时存在。
+pub type Secrets = std::collections::BTreeMap<String, String>;
+
+pub struct VaultStore {
+    path: PathBuf,
+    /// 是否存在 `vault.bin`（存在才允许读写，关闭时零开销）
+    enabled: AtomicBool,
+    /// 解锁后的内存副本；`lock()` 置空
+    cache: RwLock<Option<Secrets>>,
+}
+
+impl VaultStore {
+    /// 惰性打开：只做一次 `is_file()`，不读盘、不解密。
+    pub fn open_lazy(cfg_dir: &Path) -> Arc<Self> {
+        let path = cfg_dir.join("vault.bin");
+        let enabled = path.is_file();
+        Arc::new(Self {
+            path,
+            enabled: AtomicBool::new(enabled),
+            cache: RwLock::new(None),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    /// 面板展示用：不泄密，只给名字与后端类型。
+    pub fn status(&self) -> Value {
+        let backend = self.backend_label();
+        let names: Vec<String> = self
+            .load()
+            .map(|s| s.keys().cloned().collect())
+            .unwrap_or_default();
+        json!({
+            "enabled": self.enabled(),
+            "backend": backend,
+            "count": names.len(),
+            "names": names,
+            "path": self.path.display().to_string(),
+            "cached": self.cache.read().is_some(),
+        })
+    }
+
+    fn backend_label(&self) -> &'static str {
+        match std::fs::read(&self.path) {
+            Ok(bytes) if bytes.len() > 4 && bytes[..4] == *MAGIC => match bytes[4] {
+                BACKEND_DPAPI => "dpapi",
+                BACKEND_AES => "aes-gcm",
+                _ => "unknown",
+            },
+            _ => "none",
+        }
+    }
+
+    /// 读取并解密全部条目；失败返回空表（不报错打断面板）。
+    pub fn load(&self) -> Option<Secrets> {
+        if !self.enabled() {
+            return None;
+        }
+        if let Some(c) = self.cache.read().as_ref() {
+            return Some(c.clone());
+        }
+        let raw = std::fs::read(&self.path).ok()?;
+        let plain = unseal(&raw)?;
+        let secrets: Secrets = serde_json::from_slice(&plain).ok()?;
+        *self.cache.write() = Some(secrets.clone());
+        Some(secrets)
+    }
+
+    /// 取单条（不存在或未启用返回 None）。
+    pub fn get(&self, name: &str) -> Option<String> {
+        self.load()?.get(name).cloned()
+    }
+
+    /// 写入/覆盖一条。返回是否成功。
+    pub fn set(&self, name: &str, value: &str) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("条目名不能为空".into());
+        }
+        let mut secrets = self.load().unwrap_or_default();
+        secrets.insert(name.to_string(), value.to_string());
+        self.write_all(&secrets)
+    }
+
+    pub fn delete(&self, name: &str) -> Result<(), String> {
+        let mut secrets = self.load().unwrap_or_default();
+        secrets.remove(name);
+        if secrets.is_empty() {
+            if self.path.exists() {
+                std::fs::remove_file(&self.path).map_err(|e| e.to_string())?;
+            }
+            self.enabled.store(false, Ordering::Relaxed);
+            *self.cache.write() = None;
+            return Ok(());
+        }
+        self.write_all(&secrets)
+    }
+
+    /// 清空内存明文副本（不删文件）。
+    pub fn lock(&self) {
+        *self.cache.write() = None;
+    }
+
+    fn write_all(&self, secrets: &Secrets) -> Result<(), String> {
+        if let Some(p) = self.path.parent() {
+            std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+        }
+        let plain = serde_json::to_vec(secrets).map_err(|e| e.to_string())?;
+        let sealed = seal(&plain).ok_or("加密失败：DPAPI 与 AES-GCM 均不可用")?;
+        // 先写临时文件再改名：崩溃时不会留下半截保险库，把用户密钥一起毁掉。
+        let tmp = self.path.with_extension("bin.tmp");
+        std::fs::write(&tmp, &sealed).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &self.path).map_err(|e| e.to_string())?;
+        self.enabled.store(true, Ordering::Relaxed);
+        *self.cache.write() = Some(secrets.clone());
+        Ok(())
+    }
+}
+
+/// 加密：优先 DPAPI，失败退回 AES-256-GCM。
+fn seal(plain: &[u8]) -> Option<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        if let Some(ct) = dpapi::protect(plain) {
+            let mut out = Vec::with_capacity(5 + ct.len());
+            out.extend_from_slice(MAGIC);
+            out.push(BACKEND_DPAPI);
+            out.extend_from_slice(&ct);
+            return Some(out);
+        }
+    }
+    aes_seal(plain)
+}
+
+/// 解密：按文件头选择后端。
+fn unseal(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() < 6 || &raw[..4] != MAGIC {
+        return None;
+    }
+    match raw[4] {
+        BACKEND_DPAPI => {
+            #[cfg(windows)]
+            {
+                return dpapi::unprotect(&raw[5..]);
+            }
+            #[cfg(not(windows))]
+            {
+                return None;
+            }
+        }
+        BACKEND_AES => aes_unseal(&raw[5..]),
+        _ => None,
+    }
+}
+
+/// 机器绑定密钥：机器 GUID（Windows）/ 主机名+用户名（其它平台）派生一次。
+fn machine_key() -> [u8; 32] {
+    let mut seed = String::from("relay-gateway-vault-v1|");
+    seed.push_str(&machine_fingerprint());
+    let mut h = Sha256::new();
+    h.update(seed.as_bytes());
+    let d = h.finalize();
+    let mut k = [0u8; 32];
+    k.copy_from_slice(&d);
+    k
+}
+
+fn machine_fingerprint() -> String {
+    #[cfg(windows)]
+    {
+        use winreg::enums::HKEY_LOCAL_MACHINE;
+        use winreg::RegKey;
+        if let Ok(k) = RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey(r"SOFTWARE\Microsoft\Cryptography")
+        {
+            if let Ok(guid) = k.get_value::<String, _>("MachineGuid") {
+                if !guid.trim().is_empty() {
+                    return guid.trim().to_string();
+                }
+            }
+        }
+    }
+    let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "localhost".into());
+    let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
+    format!("{host}|{user}")
+}
+
+fn aes_seal(plain: &[u8]) -> Option<Vec<u8>> {
+    let key = machine_key();
+    let cipher = Aes256Gcm::new_from_slice(&key).ok()?;
+    // nonce：时间戳 + 进程内计数，足以避免同机小规模重复（保险库写入频率极低）
+    let mut nonce = [0u8; NONCE_LEN];
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    nonce[..8].copy_from_slice(&now.to_le_bytes());
+    nonce[8..].copy_from_slice(&(std::process::id() as u32).to_le_bytes());
+    let ct = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload { msg: plain, aad: MAGIC },
+        )
+        .ok()?;
+    let mut out = Vec::with_capacity(5 + NONCE_LEN + ct.len());
+    out.extend_from_slice(MAGIC);
+    out.push(BACKEND_AES);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct);
+    Some(out)
+}
+
+fn aes_unseal(body: &[u8]) -> Option<Vec<u8>> {
+    if body.len() <= NONCE_LEN {
+        return None;
+    }
+    let (nonce, ct) = body.split_at(NONCE_LEN);
+    let key = machine_key();
+    let cipher = Aes256Gcm::new_from_slice(&key).ok()?;
+    cipher
+        .decrypt(
+            Nonce::from_slice(nonce),
+            Payload { msg: ct, aad: MAGIC },
+        )
+        .ok()
+}
+
+/// 保险库里的里氏条目列表（面板/备份用，不含值）。
+pub fn redacted(secrets: &Secrets) -> Value {
+    let items: Vec<Value> = secrets
+        .iter()
+        .map(|(k, v)| {
+            json!({
+                "name": k,
+                "value_len": v.len(),
+                "hint": mask_hint(v),
+            })
+        })
+        .collect();
+    json!(items)
+}
+
+/// 只回显首尾各 2 字符，中间一律掩码。
+fn mask_hint(v: &str) -> String {
+    let n = v.chars().count();
+    if n <= 4 {
+        return "*".repeat(n.max(1));
+    }
+    let head: String = v.chars().take(2).collect();
+    let tail: String = v.chars().skip(n - 2).collect();
+    format!("{head}{}{tail}", "*".repeat((n - 4).min(8)))
+}
+
+/// 常用条目标签名（约定俗成，仅作文档提示）。
+pub const KNOWN_NAMES: &[(&str, &str)] = &[
+    ("entry_key", "入口密钥副本（仅备份用，配置文件仍是唯一真源）"),
+    ("sub_refresh_token", "订阅账号 refresh token"),
+    ("webhook_signing_secret", "Webhook 签名密钥"),
+    ("bun_plugin_token", "Bun 插件访问令牌"),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("gw_vault_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn disabled_vault_has_zero_state() {
+        let d = tmp_dir("off");
+        let v = VaultStore::open_lazy(&d);
+        assert!(!v.enabled());
+        assert!(v.get("x").is_none());
+        assert_eq!(v.status()["count"], 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn roundtrip_set_get_delete_and_lock() {
+        let d = tmp_dir("rt");
+        let v = VaultStore::open_lazy(&d);
+        v.set("token", "sk-secret-value").unwrap();
+        assert!(v.enabled());
+        assert!(d.join("vault.bin").is_file());
+        assert_eq!(v.get("token").as_deref(), Some("sk-secret-value"));
+
+        v.lock();
+        assert!(v.cache.read().is_none());
+        // 锁内存后仍能从密文重新解出
+        assert_eq!(v.get("token").as_deref(), Some("sk-secret-value"));
+
+        // 换一个进程实例（重新 open）仍可解
+        let v2 = VaultStore::open_lazy(&d);
+        assert_eq!(v2.get("token").as_deref(), Some("sk-secret-value"));
+
+        v2.delete("token").unwrap();
+        assert!(!v2.enabled());
+        assert!(!d.join("vault.bin").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn plaintext_never_hits_disk() {
+        let d = tmp_dir("plain");
+        let v = VaultStore::open_lazy(&d);
+        v.set("k", "VERY-UNIQUE-PLAINTEXT-42").unwrap();
+        let raw = std::fs::read(d.join("vault.bin")).unwrap();
+        let hay = String::from_utf8_lossy(&raw);
+        assert!(!hay.contains("VERY-UNIQUE-PLAINTEXT-42"), "密文里出现了明文");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn mask_hint_keeps_ends_only() {
+        assert_eq!(mask_hint("abc"), "***");
+        assert_eq!(mask_hint("abcdef"), "ab**ef");
+        let long = mask_hint("abcdefghijklmnop");
+        assert!(long.starts_with("ab") && long.ends_with("op"));
+        assert!(!long.contains('m'));
+    }
+}

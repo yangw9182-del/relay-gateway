@@ -19,6 +19,7 @@ pub mod switcher;
 pub mod sys_utils;
 pub mod tasks;
 pub mod ui;
+pub mod vault;
 pub mod wiring;
 
 pub use app::{App, AppConfig, Ctx};
@@ -99,6 +100,7 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/proxy/forward", get(admin::proxy_forward_status).post(admin::proxy_forward_toggle))
         .route("/proxy/launch", post(admin::proxy_launch_app))
         .route("/checkin/random", get(admin::checkin_random_status).post(admin::checkin_random_save_or_run))
+        .route("/checkin/plugins", get(admin::checkin_plugins))
         .route("/switcher/ides", get(admin::switcher_ides))
         .route("/switcher/switch", post(admin::switcher_switch))
         .route("/switcher/reset-device", post(admin::switcher_reset_device))
@@ -149,6 +151,8 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/ops/alerts", get(admin::ops_alerts_get).post(admin::ops_alerts_save))
         .route("/ops/alerts/test", post(admin::ops_alerts_test))
         .route("/ops/sessions", get(admin::ops_sessions))
+        .route("/vault", get(admin::vault_status).post(admin::vault_set))
+        .route("/vault/lock", post(admin::vault_lock))
         .route("/ops/oidc/exchange", post(admin::ops_oidc_exchange))
         .route("/cli/status", get(admin::cli_status).post(admin::cli_toggle))
         .route("/cli/run", post(admin::cli_run))
@@ -179,6 +183,7 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/", get(ui::index))
         .route("/ui", get(ui::index))
         .route("/ui/{*path}", get(ui::asset))
+        .route("/assets/{*path}", get(ui::asset_root))
         .route("/healthz", get(admin::health))
         .route("/messages", post(relay::messages))
         .route("/messages/count_tokens", post(relay::count_tokens))

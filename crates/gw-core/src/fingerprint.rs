@@ -55,6 +55,43 @@ pub fn account_profile(accounts: &[Account], name: &str) -> (String, String) {
 pub const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
      (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+/// 真实 Chrome 大版本池。用于浏览器头模式下按账号稳定分配"不同版本的浏览器"，
+/// 避免几十个账号共用同一个 `Chrome/131` 形状被风控归并成一台机器。
+pub const CHROME_MAJORS: &[&str] = &[
+    "131", "130", "132", "129", "133", "128", "134", "127", "126", "135",
+];
+
+/// 由任意稳定种子（如账号的 CPython 版本号）取一个 Chrome 大版本。
+///
+/// 纯函数、零分配，同一个种子永远得到同一个大版本；不依赖随机数，
+/// 因此重启进程、重载配置都不会让同一账号的浏览器版本漂移。
+pub fn chrome_major(seed: &str) -> &'static str {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in seed.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    CHROME_MAJORS[(h % CHROME_MAJORS.len() as u64) as usize]
+}
+
+/// 与 `chrome_major` 匹配的浏览器 UA（大版本、平台、WebKit 版本三者自洽）。
+pub fn browser_user_agent(seed: &str) -> String {
+    format!(
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+         (KHTML, like Gecko) Chrome/{}.0.0.0 Safari/537.36",
+        chrome_major(seed)
+    )
+}
+
+/// 与 UA 匹配的 `Sec-CH-UA` 客户端提示。
+///
+/// 只给"浏览器头"模式用：SDK 指纹（`OpenAI/Python x.y.z`）本身不带
+/// `Sec-CH-UA`，硬塞上去反而是一个明显的自相矛盾特征。
+pub fn sec_ch_ua(seed: &str) -> String {
+    let major = chrome_major(seed);
+    format!("\"Chromium\";v=\"{major}\", \"Google Chrome\";v=\"{major}\", \"Not_A Brand\";v=\"24\"")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,5 +123,30 @@ mod tests {
     fn unknown_name_falls_back() {
         let list = vec![acct("a", None)];
         assert_eq!(account_profile(&list, "zzz").0, CLIENT_PROFILES[0].0);
+    }
+
+    #[test]
+    fn chrome_major_is_stable_and_coherent() {
+        // 同一 seed 永远同一大版本，且必在池内
+        let a = chrome_major("3.12.7");
+        assert_eq!(a, chrome_major("3.12.7"));
+        assert!(CHROME_MAJORS.contains(&a));
+        // 不同 seed 有概率分到不同大版本（只断言"可分布"，不赌具体值）
+        let mut seen = std::collections::BTreeSet::new();
+        for seed in CLIENT_PROFILES.iter().map(|(v, p)| format!("{v}/{p}")) {
+            seen.insert(chrome_major(&seed));
+        }
+        assert!(seen.len() >= 2, "Chrome 大版本分布过于集中: {seen:?}");
+    }
+
+    #[test]
+    fn browser_headers_are_self_consistent() {
+        let ua = browser_user_agent("3.12.7");
+        let major = chrome_major("3.12.7");
+        assert!(ua.contains(&format!("Chrome/{major}.0.0.0")), "UA 与 chrome_major 不一致: {ua}");
+        assert!(ua.contains("Windows NT 10.0"));
+        let hint = sec_ch_ua("3.12.7");
+        assert!(hint.contains(&format!("Chrome\";v=\"{major}\"")));
+        assert!(hint.contains("Not_A Brand"));
     }
 }

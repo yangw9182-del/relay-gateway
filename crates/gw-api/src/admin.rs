@@ -3812,7 +3812,7 @@ pub async fn checkin_random_save_or_run(
     let force_now = body.force_now.unwrap_or(false);
     let snap = ctx.subs.export_snapshot();
     let mut results = Vec::new();
-    for pid in ["trae", "workbuddy", "workbuddy_intl", "qoder", "codearts", "doubao"] {
+    for pid in gw_runtime::sub_checkin::plugin_ids() {
         let Some(p) = snap.providers.get(pid) else {
             continue;
         };
@@ -3889,6 +3889,7 @@ pub async fn subs_run_checkin(
     };
     let mut results = Vec::new();
     let (mut ok_n, mut already_n, mut skip_n, mut fail_n) = (0usize, 0usize, 0usize, 0usize);
+    let mut failures: Vec<String> = Vec::new();
     let mut first = true;
     for mut a in p.accounts.clone() {
         if let Some(ref target_id) = body.account_id {
@@ -3910,10 +3911,22 @@ pub async fn subs_run_checkin(
             "success" => ok_n += 1,
             "already" => already_n += 1,
             "skip" => skip_n += 1,
-            _ => fail_n += 1,
+            _ => {
+                fail_n += 1;
+                if failures.len() < 10 {
+                    let label = a.label.clone();
+                    failures.push(format!("{label}: {}", res.message));
+                }
+            }
         }
         results.push(res);
     }
+    // 签到结果通知（仅在配置打开 notify_checkin 时推送；失败即静默，不影响签到返回）
+    let notifier = ctx.http.client(None);
+    let sent = ctx
+        .ops_ext
+        .notify_checkin_summary(&notifier, &provider, ok_n, already_n, skip_n, fail_n, &failures)
+        .await;
     Json(json!({
         "ok": true,
         "provider": provider,
@@ -3923,7 +3936,8 @@ pub async fn subs_run_checkin(
             "already": already_n,
             "skip": skip_n,
             "fail": fail_n
-        }
+        },
+        "notified": sent
     }))
     .into_response()
 }
@@ -4662,10 +4676,19 @@ pub async fn ops_alerts_test(State(ctx): State<Ctx>, headers: HeaderMap) -> Resp
         return r;
     }
     let client = ctx.http.client(None);
-    match ctx.ops_ext.send_alert(&client, "RelayGateway 测试告警", "这是一条来自 RelayGateway 的多通道连通性测试通知。").await {
-        Ok(res) => Json(json!({"ok": true, "results": res})).into_response(),
-        Err(e) => api_error(StatusCode::BAD_REQUEST, "ops_alerts", e),
-    }
+    let res = ctx
+        .ops_ext
+        .send_alert(
+            &client,
+            "RelayGateway 测试告警",
+            "这是一条来自 RelayGateway 的多通道连通性测试通知。",
+        )
+        .await
+        .unwrap_or_else(|e| vec![json!({"channel": "all", "ok": false, "error": e})]);
+    let spent = ctx.ledger.month_spend_usd();
+    let now = chrono::Utc::now().timestamp() as u64;
+    let budget = ctx.ops_ext.maybe_alert_budget(&client, spent, now).await;
+    Json(json!({"ok": true, "results": res, "month_spend_usd": spent, "budget_alert": budget})).into_response()
 }
 
 pub async fn ops_sessions(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
@@ -4673,6 +4696,105 @@ pub async fn ops_sessions(State(ctx): State<Ctx>, headers: HeaderMap) -> Respons
         return r;
     }
     Json(json!({"ok": true, "sessions": crate::ops_ext::scan_local_sessions(60)})).into_response()
+}
+
+/// `GET /api/checkin/plugins` — 已接入的签到插件清单与开关状态。
+pub async fn checkin_plugins(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let cfg = ctx.random_checkin.get();
+    let snap = ctx.subs.export_snapshot();
+    let items: Vec<Value> = gw_runtime::sub_checkin::CHECKIN_PLUGINS
+        .iter()
+        .map(|p| {
+            let (accounts, enabled) = snap
+                .providers
+                .get(p.id)
+                .map(|v| (v.accounts.len(), v.enabled))
+                .unwrap_or((0, false));
+            json!({
+                "id": p.id,
+                "label": p.label,
+                "supports_activities": p.supports_activities,
+                "needs_device": p.needs_device,
+                "note": p.note,
+                "accounts": accounts,
+                "provider_enabled": enabled,
+                "plugin_ready": accounts > 0,
+            })
+        })
+        .collect();
+    Json(json!({
+        "ok": true,
+        "plugins": items,
+        "random_enabled": cfg.enabled,
+        "skip_on_risk_control": cfg.skip_on_risk_control,
+    }))
+    .into_response()
+}
+
+/// `GET /api/vault` — 保险库状态（只回显条目名，永不返回值）。
+pub async fn vault_status(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    Json(json!({
+        "ok": true,
+        "vault": ctx.vault.status(),
+        "known_names": crate::vault::KNOWN_NAMES
+            .iter()
+            .map(|(n, d)| json!({"name": n, "desc": d}))
+            .collect::<Vec<_>>(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct VaultSetBody {
+    pub name: String,
+    #[serde(default)]
+    pub value: String,
+    /// `true` 时执行 `delete` 而非写入
+    #[serde(default)]
+    pub delete: bool,
+}
+
+/// `POST /api/vault` — 写入/删除一条机密。值只进密文文件，不回显。
+pub async fn vault_set(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(b): Json<VaultSetBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let name = b.name.trim().to_string();
+    if name.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "vault", "条目名不能为空");
+    }
+    let res = if b.delete {
+        ctx.vault.delete(&name)
+    } else {
+        if b.value.is_empty() {
+            return api_error(StatusCode::BAD_REQUEST, "vault", "值不能为空（删除请传 delete=true）");
+        }
+        ctx.vault.set(&name, &b.value)
+    };
+    match res {
+        Ok(()) => Json(json!({"ok": true, "vault": ctx.vault.status()})).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "vault", e),
+    }
+}
+
+/// `POST /api/vault/lock` — 清空内存明文副本（文件保留）。
+pub async fn vault_lock(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    ctx.vault.lock();
+    crate::app::trim_working_set();
+    Json(json!({"ok": true, "vault": ctx.vault.status()})).into_response()
 }
 
 #[derive(Deserialize)]

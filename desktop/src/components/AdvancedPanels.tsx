@@ -686,7 +686,7 @@ export function GroupBulkSyncCard({
 }
 
 export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: ToastFn; onAskKey: () => void }) {
-  const [routing, setRouting] = useState<any>({ strategy: 'smart', pseudo_stream: false, ttft_fallback_secs: 10, nodes: [] });
+  const [routing, setRouting] = useState<any>({ strategy: 'smart', pseudo_stream: false, ttft_fallback_secs: 10, hedge_max_bytes: 0, hedge_delay_ms: 800, nodes: [] });
   const [bunStatus, setBunStatus] = useState<any>(null);
   const [pluginCode, setPluginCode] = useState(
     'exports.onRequest = (payload) => {\n  return payload;\n};'
@@ -748,6 +748,7 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
               <option value="smart">smart (默认智能加权)</option>
               <option value="order">order (顺位优先)</option>
               <option value="rotate">rotate (轮转均衡)</option>
+              <option value="pace">pace (配额均速)</option>
               <option value="speed_first">speed_first (极速优先)</option>
               <option value="usage">usage (低占用优先)</option>
               <option value="fair">fair (公平配额)</option>
@@ -757,9 +758,30 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
               min={0}
               value={routing.ttft_fallback_secs ?? 10}
               onChange={(e) => setRouting({ ...routing, ttft_fallback_secs: Number(e.target.value) || 0 })}
-              placeholder="首字对冲超时秒 (如 10)"
+              placeholder="首字超时降级秒 (0=关闭)"
               className="h-8 rounded-lg border border-hairline bg-elevated px-2 font-mono text-ink"
             />
+          </div>
+          <div className="grid grid-cols-2 gap-2 text-[12px]">
+            <input
+              type="number"
+              min={0}
+              value={Math.round((routing.hedge_max_bytes ?? 0) / 1024)}
+              onChange={(e) => setRouting({ ...routing, hedge_max_bytes: Math.max(0, Number(e.target.value) || 0) * 1024 })}
+              placeholder="首字对冲上限 (KiB, 0=关闭)"
+              className="h-8 rounded-lg border border-hairline bg-elevated px-2 font-mono text-ink"
+            />
+            <input
+              type="number"
+              min={50}
+              value={routing.hedge_delay_ms ?? 800}
+              onChange={(e) => setRouting({ ...routing, hedge_delay_ms: Math.max(50, Number(e.target.value) || 800) })}
+              placeholder="对冲延迟 (毫秒, 默认 800)"
+              className="h-8 rounded-lg border border-hairline bg-elevated px-2 font-mono text-ink"
+            />
+          </div>
+          <div className="text-[11px] leading-relaxed text-muted">
+            首字对冲：小包流式请求在延迟后并行第二路，谁先出首字用谁（建议上限 256KiB，大包自动跳过）。
           </div>
           <div className="flex items-center justify-between text-[12px]">
             <span className="text-ink">开启伪流式（订阅内聚合后吐 SSE，防半途断流）</span>
@@ -971,7 +993,7 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
         <div className="apple-card space-y-2.5 p-4">
           <div className="flex items-center gap-2 font-semibold text-ink">
             <Bell size={15} className="text-rose-500" />
-            <span>多通道通知告警（Bark / 飞书 / 钉钉 / 企业微信 · C9）</span>
+            <span>多通道通知告警（Bark / 飞书 / 钉钉 / 企微 / Webhook / Telegram · C9）</span>
           </div>
           <div className="space-y-2 text-[12px]">
             <input
@@ -998,6 +1020,49 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
               placeholder="企业微信机器人 Webhook URL"
               className="h-8 w-full rounded-lg border border-hairline bg-elevated px-2.5 font-mono text-ink"
             />
+            <input
+              value={alertsCfg.generic_webhook || ''}
+              onChange={(e) => setAlertsCfg({ ...alertsCfg, generic_webhook: e.target.value })}
+              placeholder="通用 Webhook（POST JSON，可接 PushPlus / n8n / 自建机器人）"
+              className="h-8 w-full rounded-lg border border-hairline bg-elevated px-2.5 font-mono text-ink"
+            />
+            <div className="flex gap-2">
+              <input
+                value={alertsCfg.telegram_bot || ''}
+                onChange={(e) => setAlertsCfg({ ...alertsCfg, telegram_bot: e.target.value })}
+                placeholder="Telegram Bot Token（可省 bot 前缀）"
+                className="h-8 min-w-0 flex-1 rounded-lg border border-hairline bg-elevated px-2.5 font-mono text-ink"
+              />
+              <input
+                value={alertsCfg.telegram_chat_id || ''}
+                onChange={(e) => setAlertsCfg({ ...alertsCfg, telegram_chat_id: e.target.value })}
+                placeholder="chat_id"
+                className="h-8 w-36 rounded-lg border border-hairline bg-elevated px-2.5 font-mono text-ink"
+              />
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                type="number"
+                min={0}
+                step={1}
+                value={alertsCfg.monthly_budget_usd ?? 0}
+                onChange={(e) => setAlertsCfg({ ...alertsCfg, monthly_budget_usd: parseFloat(e.target.value) || 0 })}
+                placeholder="月度预算 (USD, 0=不告警)"
+                className="h-8 w-52 rounded-lg border border-hairline bg-elevated px-2.5 text-ink"
+              />
+              <label className="flex cursor-pointer items-center gap-1.5 text-[12px] text-muted">
+                <input
+                  type="checkbox"
+                  checked={!!alertsCfg.notify_checkin}
+                  onChange={(e) => setAlertsCfg({ ...alertsCfg, notify_checkin: e.target.checked })}
+                />
+                签到结果也推送
+              </label>
+            </div>
+            <div className="text-[11px] leading-relaxed text-muted">
+              月度预算按用量账本（需在「生态」页开启用量账本）的当月花费判断，超预算自动推送一次；
+              签到推送只包含成功/失败概览与失败明细。
+            </div>
           </div>
           <div className="flex gap-2">
             <button

@@ -323,6 +323,14 @@ pub(crate) async fn try_dispatch_subscription(
                     total_ms: ms,
                     ok: true,
                     cost_usd: 0.0,
+                    extra: Some(serde_json::json!({
+                        "req_model": model,
+                        "real_model": real_model,
+                        "client_key": client_key_label,
+                        "attempt": attempt + 1,
+                        "stream": use_pseudo_stream,
+                        "source": "subscription",
+                    })),
                 });
                 if let Some(m) = mask_map.as_ref() {
                     m.unmask_value(&mut chat_val);
@@ -393,6 +401,14 @@ pub(crate) async fn try_dispatch_subscription(
                     total_ms: ms,
                     ok: true,
                     cost_usd: 0.0,
+                    extra: Some(serde_json::json!({
+                        "req_model": model,
+                        "real_model": real_model,
+                        "client_key": client_key_label,
+                        "attempt": attempt + 1,
+                        "stream": true,
+                        "source": "subscription",
+                    })),
                 });
                 let body = if let Some((enc, rem_mask)) = make_encoder(wire, model, mask_map.take()) {
                     Body::from_stream(wrap_encoded_stream_detached(Bytes::new(), s, enc, rem_mask))
