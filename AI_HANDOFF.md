@@ -2,8 +2,8 @@
 
 > 适用对象：接手本仓库继续开发、调试、部署或 UI 完善的后续 AI 助手。
 > 仓库路径：`D:\个人文件\桌面\代理IP工具\rust_gateway`
-> 当前基线：`main` @ `8d97264`（已通过 GitHub Actions Run `48599721363` 云端编译并同步部署）
-> **该提交已包含 P3 路由补完（`pace`/`fair`/首字竞速对冲）+ P4 账本目录与微批写 + P5 凭证保险库与浏览器指纹 + P6 签到插件化与 6 通道通知 + `web/` 旧控制台替换为 `desktop/dist`**，详见 §4.2。
+> 当前基线：`main` @ `84237de`（已通过 GitHub Actions Run `48605107921` 云端编译并同步部署；该提交相对 `8d97264` 仅多一处文档改动，二进制完全等价）
+> **`8d97264` 已包含 P3 路由补完（`pace`/`fair`/首字竞速对冲）+ P4 账本目录与微批写 + P5 凭证保险库与浏览器指纹 + P6 签到插件化与 6 通道通知 + `web/` 旧控制台替换为 `desktop/dist`**，详见 §4.2。
 > 默认部署运行目录：`C:\Users\Administrator\AppData\Local\RelayGateway\`
 > 主要可执行文件：
 > - 桌面版（内嵌完整 Web 控制台）：`C:\Users\Administrator\AppData\Local\RelayGateway\relay-gateway.exe`（18,530,816 字节）
@@ -144,7 +144,8 @@ $exe = "C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe"
 ### 4.1 上一版已部署基线 `3a8fa82`
 
 - **近期主线提交**：
-  - `8d97264`：`feat(p3-p6): hedge racing, pace/fair strategies, ledger catalog, vault, checkin plugins, embedded desktop UI`（**当前部署版本**）
+  - `84237de`：`docs(handoff): record 8d97264 cloud build, deployment and post-deploy verification`（**当前 HEAD**）
+  - `8d97264`：`feat(p3-p6): hedge racing, pace/fair strategies, ledger catalog, vault, checkin plugins, embedded desktop UI`（**当前部署二进制**）
   - `3a8fa82`：`fix(calls): match Wire::as_str protocol names in /api/calls filter and UI labels`
   - `655cf1b`：`feat(calls): rich recent calls telemetry, dedup & Overview/Logs live diagnostic UI`
   - `9130197`：`feat(checkin): native check-in & activity claiming for WorkBuddy, Trae, Qoder, CodeArts & Doubao`
@@ -179,8 +180,9 @@ $exe = "C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe"
 
 **云端编译与部署（2026-12-11 完成）**：
 - GitHub Actions Run `48599721363`（`8d97264`）全部步骤成功：`cargo test` 通过、`cargo build --release` 通过、artifact `relay-gateway-dev-8d97264-windows-x64` 上传成功。
-- 已下载双层 zip 并两段解压，把 `gw-cli.exe`（14,035,968 B）/ `relay-gateway.exe`（18,530,816 B）覆盖到 `target\release\` 与 `AppData\Local\RelayGateway\`。
-- **部署版二进制复验**：`gw-cli.exe check` → `配置 OK：16532 组，3230 个模型名，入口密钥 已设置`；`gw-cli.exe roundtrip` → `往返差异 0 处`；空载 `WorkingSet64 = 4,812,800`（4.59 MB，低于 5.83 MB 基线）。
+- 文档提交后另跑一次 Run `48605107921`（`84237de`），17:31→17:45 全部步骤成功，artifact `relay-gateway-dev-84237de-windows-x64`（14,587,232 B），该二进制与 `8d97264` 功能等价（仅文档差异）。
+- 已下载双层 zip 并两段解压，把 `gw-cli.exe`（14,035,968 B）/ `relay-gateway.exe`（18,530,816 B）覆盖到 `target\release\` 与 `AppData\Local\RelayGateway\`；两处 SHA256 校验一致（`946669A9…8D78B8`）。
+- **部署版二进制复验**：`gw-cli.exe check` → `配置 OK：16532 组，3230 个模型名，入口密钥 已设置`；`gw-cli.exe roundtrip` → `往返差异 0 处`；空载 `WorkingSet64 = 4,812,800`（4.59 MB，低于 5.83 MB 基线）；重测 `4,993,024`（4.76 MB）稳定不增长。
 - **内嵌控制台复验**：`serve` 后 `GET /` 返回新控制台（`/assets/index-CJN_UjcY.js` 823,444 B、`/assets/index-CDtx8g6O.css` 50,271 B 均 200），`/ui` 200，旧 `web/` 已不再参与编译。
 - **新接口冒烟（带 entry_key）**：`/api/checkin/plugins` 200（6 个插件元数据）、`/api/vault` 200（`enabled:false, backend:"none", count:0`）、`/api/settings/routing` 200（含 `hedge_max_bytes`/`hedge_delay_ms`）、`/api/usage/ledger` 200、`/api/ops/alerts` 200（含 `generic_webhook`/`telegram_bot`/`notify_checkin`）。未带密钥时 `/api/checkin/plugins` 正确返回 401。
 
