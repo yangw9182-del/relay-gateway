@@ -20,8 +20,8 @@
 | Legacy `/v1/completions` | ● (`gw-protocol::completions`) | ● | ● | 已补齐 |
 | `/v1/embeddings` 与 `/v1/rerank` | ● (受子 Key 门禁管控；上游不支持严格 501) | ○ (明确 501) | ● | 已补齐 |
 | `/v1/images/generations` | ● (组路由复用) | ● | ● | 已接入，保留 |
-| `/v1/audio/*` (STT/TTS) & Ollama `/api/*` | ○ | ○ | ● | P4+ 后续扩展（按需透传） |
-| Responses / Realtime WebSocket | ○ | ○ | ● | P4+ 后续扩展 |
+| `/v1/audio/*` (STT/TTS) & Ollama `/api/*` | ● (`protocols_ext::audio_passthrough` + `/api/tags|chat|generate`) | ○ | ● | 已补齐：按需透传，组路由复用 |
+| Responses / Realtime WebSocket | ◐ (`protocols_ext::realtime_or_responses_ws`：事件式会话 + 转非流式补全) | ○ | ● | 已具备基础会话回放；真·流式音频 WS 未做 |
 
 ## 2. 本地代理工具全功能融合
 
@@ -42,7 +42,7 @@
 | **分级子 Key (`ck_xxx`) + 组/模型白名单 + 日限额 + 过期时间** | ● (`keys.rs`：防拒单误扣额 + 防写放大 + 控制台签发) | ● (`api_keys.rs` `ck_`) | ● (`access` + 短命 key) | 已补齐（另：系统 Vault 加密属 P5 规划） |
 | **浏览器 DNS-Rebinding & Origin/CORS 防护** | ● (`lib.rs` `security_guard`) | ● (非环回无 key 拒启) | ● (`corsGuard` + `rebound`) | 已补齐（非回环 Host / 跨站无明确密钥直接 403） |
 | **内存态确定性隐私脱敏** | ● (`mask.rs` + 跨分片 SSE 状态机) | ○ | ● (`masking.go` + 1.6GB GGUF) | 已补齐零外部大模型规则脱敏（跳过 1.6GB GGUF 以保持低内存） |
-| **系统凭据加密库 (Stronghold/DPAPI)** | ○ (明文 JSON；子 Key 落盘只存不可逆摘要) | ● (`vault.rs`) | ● (读系统钥匙串) | 后续 P5：对本地秘钥配置迁移加密存储 |
+| **系统凭据加密库 (Stronghold/DPAPI)** | ● (`vault.rs`：DPAPI 优先，退化 AES-256-GCM + MachineGuid；独立 `vault.bin`，不动 `gateway_config.json`) | ● (`vault.rs`) | ● (读系统钥匙串) | 已补齐（默认关闭，零内存；`/api/vault` 只回显状态不回显值） |
 
 ## 4. 调度、目录、账单与养号生态（源自 B + C）
 
@@ -50,12 +50,12 @@
 |---|---|---|---|---|
 | 12 冷却常量 + 7 因子评分调度 | ● (`picker.rs` / `state.rs`) | ● | ● | **严守 §6 禁区不改语义** |
 | **已发首字节不再重试**（防流中截断混乱） | ● (`head` 门禁 + `InflightDropGuard`) | ● | ● (`fallback.go`) | 已补齐 |
-| **多策略路由节点链 (`smart/order/rotate/usage/pace/fair`)** | ◐ (`balance_pool` + `balance_mode`) | ● (`3.9.9` 节点链) | ● (`strategies.go`) | P3 规划：作为 `picker` 之上的可选策略层，不动核心评分 |
-| **首字超时竞速对冲 (Hedge ≤ 256KiB)** | ○ | ● (`3.9.7` 对冲+大包跳过) | ● (`burstSpread`) | P3 规划：可选低占用开关 |
-| **思考档位 (`efforts`) + 模型降级逃生口** | ● (`X-Aiwork-Model-Lock` + `thinking`/`reasoning.effort` 映射) | ● (`ModelLock` + `EffortRank`) | ● (`EffortRank` 8 档) | 显式入参映射与锁定逃生口已补齐；Trae 专有 `is_max_mode` 属 P3 |
-| **`models.dev` 离线目录 + 30 字段请求级成本账单** | ◐ (`models_inventory.json` + 分钟/路由历史) | ● (6 桶日聚合) | ● (`api.json.gz` 692KB + `Record`) | P4 规划：按需解析压缩目录 + SQLite 异步微批写账单 |
-| **6 应用养号 + 随机防风控时刻 + 5 渠道通知** | ◐ (`28,809` 站中转签到) | ● (`3.9.11` 随机时刻 + 6 应用) | ◐ | P5/P6 规划：签到插件 trait + 随机时刻调度 + 通知渠道 |
-| **自建 MITM 抓包 + 6 层设备指纹** | ◐ (`fingerprint.rs`) | ● (`device_proxy/` + `machine.rs`) | ○ | P5 规划：按需开关 Feature，默认关闭保持零常驻内存 |
+| **多策略路由节点链 (`smart/order/rotate/usage/pace/fair`)** | ● (`routing_policy.rs` + `relay.rs`，7 策略全实现，未定制时零开销) | ● (`3.9.9` 节点链) | ● (`strategies.go`) | 已补齐：可选策略层，不动核心评分 |
+| **首字超时竞速对冲 (Hedge ≤ 256KiB)** | ● (`hedge_eligible` + `tokio::select!` 双路竞速，默认 0=关闭) | ● (`3.9.7` 对冲+大包跳过) | ● (`burstSpread`) | 已补齐：小包才启用，大包自动跳过 |
+| **思考档位 (`efforts`) + 模型降级逃生口** | ● (`X-Aiwork-Model-Lock` + `thinking`/`reasoning.effort` 映射 + Trae `is_max_mode`) | ● (`ModelLock` + `EffortRank`) | ● (`EffortRank` 8 档) | 已补齐：显式入参映射、锁定逃生口、Trae 专有 `is_max_mode` |
+| **`models.dev` 离线目录 + 30 字段请求级成本账单** | ● (`ledger.rs`：内置 15 → `models_dev_api.json[.gz]` → custom_prices；`extra` 请求级字段；64 行/200ms 微批事务) | ● (6 桶日聚合) | ● (`api.json.gz` 692KB + `Record`) | 已补齐：按需解析压缩目录 + SQLite 异步微批写账单 |
+| **6 应用养号 + 随机防风控时刻 + 5 渠道通知** | ● (`CHECKIN_PLUGINS` 6 条 + `random_checkin.rs` 随机时刻 + 6 通道告警) | ● (`3.9.11` 随机时刻 + 6 应用) | ◐ | 已补齐：签到插件清单 + 随机时刻 + 飞书/钉钉/企微/Bark/Webhook/Telegram 六通道 |
+| **自建 MITM 抓包 + 6 层设备指纹** | ● (`https_mitm.rs` 本机 HTTPS 终结 + `fingerprint.rs` UA/CPython/Chrome 大版本/Sec-CH-UA 自洽) | ● (`device_proxy/` + `machine.rs`) | ○ | 已补齐：按需开关，默认关闭保持零常驻内存 |
 
 ## 5. 内置订阅登录反代与接入客户端（源自 B + C · 关闭零内存）
 
