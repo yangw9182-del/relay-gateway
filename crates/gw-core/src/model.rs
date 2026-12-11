@@ -150,7 +150,7 @@ static MODEL_KEY_CACHE: OnceLock<std::sync::RwLock<std::collections::HashMap<Str
 /// 归一主函数（带一层有界记忆化）：纯函数，命中时直接克隆结果，省掉约 7 次正则。
 ///
 /// 返回空串表示"这不是一个真实模型"：通配 `*`、拼接 `|`、空串。
-fn model_key_uncached(m: &str) -> String {
+pub fn model_key(m: &str) -> String {
     let cache = MODEL_KEY_CACHE
         .get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
     if let Some(hit) = cache
@@ -171,10 +171,10 @@ fn model_key_uncached(m: &str) -> String {
     v
 }
 
-/// 归一主函数：把任意站点的模型写法压成可比较的 key（只保留小写字母数字）。
+/// 归一实现（无缓存）：把任意站点的模型写法压成可比较的 key（只保留小写字母数字）。
 ///
 /// 返回空串表示"这不是一个真实模型"：通配 `*`、拼接 `|`、空串。
-pub fn model_key(m: &str) -> String {
+fn model_key_uncached(m: &str) -> String {
     let mut s = lower_trim(m);
     if s.is_empty() {
         return String::new();

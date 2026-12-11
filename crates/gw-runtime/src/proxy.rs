@@ -259,7 +259,11 @@ impl ProxyPool {
         let mut cn = 0usize;
         let mut foreign = 0usize;
         // 国家分布：面板上要看出"cn 的货到底靠不靠得住"，只有总数没法判断。
-        let mut by_country: HashMap<String, usize> = HashMap::new();
+        //
+        // 借用 `e.country` 的 `&str` 做键：出口池上万条时，原先每个出口都要
+        // `to_string()` / `clone()` 一次（纯为了一次计数就分配）。这里只在
+        // 最后 `top` 的 12 条上分配 String。
+        let mut by_country: HashMap<&str, usize> = HashMap::new();
         for e in g.values() {
             if !e.usable(now) || e.latency_ms == 0 {
                 continue;
@@ -270,13 +274,14 @@ impl ProxyPool {
                 "foreign" => foreign += 1,
                 _ => {}
             }
-            if e.country.is_empty() {
-                *by_country.entry("??".to_string()).or_insert(0) += 1;
+            let key = if e.country.is_empty() {
+                "??"
             } else {
-                *by_country.entry(e.country.clone()).or_insert(0) += 1;
-            }
+                e.country.as_str()
+            };
+            *by_country.entry(key).or_insert(0) += 1;
         }
-        let mut top: Vec<(String, usize)> = by_country.into_iter().collect();
+        let mut top: Vec<(&str, usize)> = by_country.into_iter().collect();
         top.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         top.truncate(12);
         serde_json::json!({
