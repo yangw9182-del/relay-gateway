@@ -158,6 +158,28 @@ fn pick_config_file_dialog() -> Option<PathBuf> {
     None
 }
 
+/// 发行版装到 `%LOCALAPPDATA%\Relay Gateway`（安装目录随时会被升级覆盖、卸载删除），
+/// 所以用户数据一律落在旁边的 `%LOCALAPPDATA%\RelayGateway`，升级/重装都不丢。
+fn default_data_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(base_dir)
+        .join("RelayGateway")
+}
+
+/// 全新安装、且自动发现不到任何配置时，生成一份最小可用配置。
+///
+/// 只写 `{"groups":{}}`：`entry_key` 为空即不校验，面板能直接进，
+/// 站点/账号由用户自己在面板里加。绝不能写死任何密钥——这是要发给别人的包。
+fn create_first_run_config(dir: &Path) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join("gateway_config.json");
+    if !path.is_file() {
+        std::fs::write(&path, b"{\n  \"groups\": {}\n}\n")?;
+    }
+    Ok(path)
+}
+
 fn free_port(preferred: u16) -> u16 {
     for offset in 0..20u16 {
         let port = preferred.saturating_add(offset);
@@ -356,17 +378,46 @@ fn main() -> anyhow::Result<()> {
         );
     }
     let exe_dir = base_dir();
+    let data_dir = default_data_dir();
+    // 顺序：命令行 --config → 自动发现（exe 同级 / 记忆路径 / 桌面）→ 数据目录 → 老用户弹窗手选 → 全新安装自动生成
     let mut config_path = discover_config_path(arg("config"), &exe_dir);
     if !config_path.is_file() {
-        if let Some(picked) = pick_config_file_dialog() {
-            config_path = picked;
+        let candidate = data_dir.join("gateway_config.json");
+        if candidate.is_file() {
+            config_path = candidate;
+        }
+    }
+    if !config_path.is_file() {
+        // 只有「以前用过、配置被挪走」的老用户才值得弹一次选文件框；
+        // 全新安装没有 marker，直接自动生成，别拿系统对话框拦人。
+        let returning_user = data_dir.join("last_config_path.txt").is_file();
+        if returning_user {
+            if let Some(picked) = pick_config_file_dialog() {
+                config_path = picked;
+            }
+        }
+    }
+    if !config_path.is_file() {
+        // 装完第一次打开：自动建一份空配置进数据目录，双击即用，不再弹「文件不存在」。
+        match create_first_run_config(&data_dir) {
+            Ok(p) => {
+                tracing::info!(path = %p.display(), "首次启动：已生成空配置");
+                config_path = p;
+            }
+            Err(e) => {
+                show_fatal(&format!(
+                    "无法创建配置目录 {}：{e}\n\n可用命令行指定：relay-gateway.exe --config <你的配置路径>。",
+                    data_dir.display()
+                ));
+                return Ok(());
+            }
         }
     }
     if config_path.is_file() {
         remember_config_path(&config_path);
     } else {
         show_fatal(&format!(
-            "未找到 gateway_config.json（已查找当前目录、启动目录及桌面文件夹）。\n\n可通过命令行指定：relay-gateway.exe --config <你的配置路径>。\n当前尝试路径：{}",
+            "未找到 gateway_config.json（已查找当前目录、启动目录、数据目录及桌面文件夹）。\n\n可通过命令行指定：relay-gateway.exe --config <你的配置路径>。\n当前尝试路径：{}",
             config_path.display()
         ));
         return Ok(());

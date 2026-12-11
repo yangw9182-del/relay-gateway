@@ -425,10 +425,48 @@ export function FreeQuotaModule({ ctx }: { ctx: OverviewCtx }) {
 export function CostModule({ ctx }: { ctx: OverviewCtx }) {
   const { onHide, onNavigate } = ctx;
   const { data } = useLedger(true);
+  const [mode, setMode] = useViewMode('cost');
   const ov = data?.overview;
   const rate = data?.usd_cny_rate || 7.2;
   const costUsd = ov?.cost_usd || 0;
   const costCny = ov?.cost_cny || costUsd * rate;
+  // 按模型拆分成本，让「钱花在哪」可以直观看出来（明细/条形/柱状/环形/折线）
+  const costSlices = useMemo(
+    () =>
+      [...(data?.by_model || [])]
+        .filter((m) => m.cost_cny > 0)
+        .sort((a, b) => b.cost_cny - a.cost_cny)
+        .slice(0, mode === 'detail' ? 6 : 6)
+        .map((m) => ({ label: m.model, value: m.cost_cny })),
+    [data?.by_model, mode]
+  );
+  const costTotal = costSlices.reduce((a, s) => a + s.value, 0);
+
+  const views = (
+    <>
+      {mode === 'bar' && <BarView rows={costSlices} fmt={(v) => fmtCny(v)} palette={['#f59e0b', '#0ea5e9']} />}
+      {mode === 'column' && (
+        <ColumnView
+          rows={costSlices.map((s) => ({
+            ...s,
+            label: s.label.length > 10 ? s.label.slice(0, 9) + '…' : s.label,
+          }))}
+          fmt={(v) => fmtCny(v)}
+          palette={['#f59e0b', '#f97316', '#ef4444', '#a855f7', '#0ea5e9', '#10b981']}
+        />
+      )}
+      {mode === 'donut' && (
+        <DonutView
+          rows={costSlices}
+          fmt={(v) => fmtCny(v)}
+          centerLabel="合计成本"
+          centerValue={fmtCny(costTotal)}
+          palette={['#f59e0b', '#f97316', '#ef4444', '#a855f7', '#0ea5e9', '#10b981']}
+        />
+      )}
+      {mode === 'line' && <LineView rows={costSlices} fmt={(v) => fmtCny(v)} palette={['#f59e0b']} />}
+    </>
+  );
 
   return (
     <ModuleShell
@@ -437,11 +475,17 @@ export function CostModule({ ctx }: { ctx: OverviewCtx }) {
       bodyClass="p-4"
       onHide={() => onHide('cost')}
       actions={
-        <button type="button" onClick={() => onNavigate('ecosystem')} className="btn-apple-ghost text-[11px]">
-          账本详情 <ChevronRight size={12} />
-        </button>
+        <>
+          <ViewModeSwitch mode={mode} onChange={setMode} />
+          <button type="button" onClick={() => onNavigate('ecosystem')} className="btn-apple-ghost text-[11px]">
+            账本详情 <ChevronRight size={12} />
+          </button>
+        </>
       }
     >
+      {mode !== 'detail' && costSlices.length > 0 ? (
+        views
+      ) : (
       <div className="space-y-3">
         <div>
           <div className="text-[22px] font-bold leading-none tracking-tight tabular-nums text-ink">
@@ -478,6 +522,7 @@ export function CostModule({ ctx }: { ctx: OverviewCtx }) {
           <span>均首字 {fmtMs(ov?.avg_ttft_ms)}</span>
         </div>
       </div>
+      )}
     </ModuleShell>
   );
 }

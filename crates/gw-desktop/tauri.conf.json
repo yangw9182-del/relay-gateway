@@ -28,13 +28,32 @@
     }
   },
   "bundle": {
-    "active": false,
+    "active": true,
+    "targets": ["nsis"],
+    "publisher": "Relay Gateway",
+    "copyright": "MIT License",
+    "category": "Utility",
+    "shortDescription": "本地 AI 网关：反代聚合、签到、代理池、面板",
+    "longDescription": "Relay Gateway 是一个纯本地运行的 AI 中转网关：把多站账号聚合成一个 OpenAI 兼容入口，内置签到、代理池、能力探测与可视化面板。所有数据只保存在本机，不联网上报。",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.ico",
       "icons/icon.png"
-    ]
+    ],
+    "resources": {
+      "../../target/release/gw-cli.exe": "gw-cli.exe"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico",
+        "languages": ["SimpChinese", "English"],
+        "displayLanguageSelector": false,
+        "startMenuFolder": "Relay Gateway",
+        "compression": "lzma"
+      }
+    }
   }
 }

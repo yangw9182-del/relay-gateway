@@ -94,9 +94,16 @@ Get-Process gw-cli,relay-gateway -ErrorAction SilentlyContinue | Stop-Process -F
 
 ## 发布包与敏感信息
 
-发布出来的 `relay-gateway-<ver>-windows-x64.zip` 里**只有四个文件**：
+> 桌面端推荐装**安装包**：`RelayGateway-<ver>-Setup.exe`，双击安装、自动建开始菜单与桌面快捷方式、带卸载器。
+> 安装目录是 `%LOCALAPPDATA%\Programs\Relay Gateway`（随升级覆盖、卸载删除），
+> **用户数据一律落在 `%LOCALAPPDATA%\RelayGateway`**，升级和重装都不会丢。
+> 装完第一次打开如果没有配置，程序会**自动在该数据目录生成一份空配置**（只含 `"groups": {}`，
+> 没有入口密钥 = 不校验），面板直接可用，站点/账号在面板里自己加。
+
+压缩包 `relay-gateway-<ver>-windows-x64.zip` 里是免安装版，解压即用：
 
 ```
+RelayGateway-<ver>-Setup.exe   正式安装包（可选，装了就用不着下面的）
 relay-gateway.exe            主程序（前端已内嵌，单文件即可跑）
 gw-cli.exe                   命令行：check / roundtrip / serve / pick / explain
 启动Rust网关-窗口版.bat       双击开桌面窗口
@@ -118,9 +125,9 @@ README.md
 | `proxy_rust.db` / `proxy.db` | 同上 | 出口池；`proxy.db` 首次启动只读导入，之后各管各的 |
 | `chat_caps.d/*.json` | 同上 | 站方能力快照，缺了就按站点清单估算 |
 
-首启行为：没有任何配置文件时**不写盘**，直接可用（`entry_key` 为空表示不校验），
-临时入口密钥只在 `GET /api/session`（仅回环）返回，面板打开后自动填入本地存储。
-所以**把自己的机器目录整个拷给别人会连密钥一起带走**——只发 zip，不要发目录。
+首启行为：找不到配置时**自动在数据目录生成空配置**（`{"groups":{}}`，不是含密钥的模板），
+`entry_key` 为空表示不校验，临时入口密钥只在 `GET /api/session`（仅回环）返回，面板打开后自动填入本地存储。
+所以**把自己的机器目录整个拷给别人会连密钥一起带走**——只发安装包或 zip，不要发目录。
 
 自己换机器/迁移时保留以上五个文件即可，格式向后兼容（新增字段一律
 `#[serde(default, skip_serializing_if = "Option::is_none")]`，`gw-cli roundtrip`
