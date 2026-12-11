@@ -701,6 +701,37 @@ Model 类错误摘 30 分钟，账号被隔离（无余额 / 连续 5·8 次失�
 
 ---
 
+### 4.15 v0.2.4 发布验收 + 仓库转公开（让「检查更新」真正可用）
+
+**一、CI 与 Release**
+- `66a62d9` 触发两个 run：`48812711161`（main，success）、`48812787984`（tag `v0.2.4`，success）。
+- Release `v0.2.4` 发布成功（2026-12-11T15:38:35Z），资产两项：
+  - `relay-gateway-v0.2.4-windows-x64.zip` **30,770,269 B**
+  - `RelayGateway-v0.2.4-Setup.exe` **14,307,874 B**（比 0.2.3 的 12,418,938 B 大约 1.89 MB，正是 `embedBootstrapper` 内嵌 WebView2 引导器的增量，符合预期）
+- 部署产物 SHA256 前 16 位：`gw-cli.exe` = `A5610AC48C8C8210`（15,289,344 B）、`relay-gateway.exe` = `12836DA5762CAE7F`（19,791,360 B）；`target\release\` 与 `%LOCALAPPDATA%\RelayGateway\` 两处一致。
+
+**二、CLI 门槛复核（release 版）**
+- `gw-cli check` → `配置 OK：16532 组，3230 个模型名，入口密钥 已设置`
+- `gw-cli roundtrip` → `往返差异 0 处`
+- 空载 WorkingSet（18 次采样 / 每 5 秒，端口 8799）：5s 时 3,264,512 B（启动峰值），之后稳定在 **401,408 ~ 516,096 B（约 0.4 MB）**，远低于 6,115,328 B 门槛。冷启动 trim 逻辑生效，曲线是平的。
+
+**三、接口冒烟（同一次进程内）**
+- `lite` 冷 `[33.1, 24.3, 8.6, 14.4, 36.7]ms` / 热 `[0.8, 25.6, 21.0, 1.4, 0.9]ms`；totals `groups=16532 enabled=16467 alive=7747 accounts=8342 models=3230`
+- `/api/stats` 全量 409.6ms / 9,131,689 B；`/api/groups?limit=300` 28.1ms；`/api/models` 冷 30.7ms / 热 18.4ms，count=1283
+- `/api/series`、`/api/stats/matrix`、`/api/stats/tokentrend`、`/api/routing/explain`、`/api/calls/history`、`/api/health`、`/ui` 全部 200
+
+**四、发现并修掉的真实问题：更新检查一直谎报「已是最新版」**
+- 现象：0.2.3 时代面板永远显示已是最新，`assets` 恒为 0、`setup_url` 恒为 null。
+- 根因：**仓库是私有的**。匿名请求 `https://api.github.com/repos/yangw9182-del/relay-gateway/releases/latest` 返回 **404**（私有仓库对匿名一律 404，不是 403），而 `check_github_update` 用 `unwrap_or(current)` 把 `None` 兜成当前版本，于是 `has_update` 永远 false —— 不报错、不提示，静默失效。
+- 处置（按用户选择）：把仓库改成 **public**（`PATCH /repos/{owner}/{repo}` `{"private":false}` → `visibility: public`），而不是内置 token。桌面端要发给别人，任何内置 token 都会被反编译提取。
+- 改完实测（未带任何凭据的匿名请求）：`/releases/latest` 直接返回 `tag_name=v0.2.4` + 2 个资产；`gw-cli` 的 `/api/sys/check-update` 冷 2,524ms / 热 367~640ms，`assets=2`、`setup_url` 指向 `RelayGateway-v0.2.4-Setup.exe` 直链，「一键下载安装包」按钮从此可用。
+- 公开前做过泄露扫描（153 个受控文件 + 全部 git 历史 1,013 个对象）：**不含任何配置文件**（`gateway_config/checkin_config/checkin_state/routing_policy/last_config_path` 从未入库，历史里唯一命中 `*_config*` 的是源码 `crates/gw-api/src/routing_policy.rs`）；`sk-`/`ghp_` 命中全是 `mask.rs`、`switcher.rs` 里的脱敏单测假数据；文档里的 `x-access-token@github.com` 只是凭据取值方式说明，不含 token 值。
+
+**五、桌面端窗口几何**
+- `%LOCALAPPDATA%\RelayGateway\window.json` 实测写入了 `{"w":1340.0,"h":860.0,"x":26.0,"y":0.0,"max":false}`，重启后按该尺寸恢复。
+
+---
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
