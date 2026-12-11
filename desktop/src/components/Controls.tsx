@@ -133,6 +133,7 @@ export function StatCard({
   tone = 'slate',
   icon: Icon,
   onClick,
+  compact = false,
 }: {
   label: string;
   value: React.ReactNode;
@@ -140,6 +141,8 @@ export function StatCard({
   tone?: 'slate' | 'green' | 'amber' | 'red' | 'blue' | 'violet';
   icon?: LucideIcon;
   onClick?: () => void;
+  /** 紧凑排版：模块被拖窄、一行要塞多张卡时用（标题/数值都不会折行）。 */
+  compact?: boolean;
 }) {
   const barCls: Record<string, string> = {
     slate: 'bg-zinc-400 dark:bg-zinc-500',
@@ -169,23 +172,32 @@ export function StatCard({
   return (
     <div
       onClick={onClick}
-      className={`apple-card relative overflow-hidden px-4 py-3.5 ${
-        onClick ? 'cursor-pointer hover:-translate-y-0.5 hover:shadow-soft-lg' : ''
-      }`}
+      className={`apple-card relative flex min-w-0 flex-col overflow-hidden px-4 py-3.5 ${
+        compact ? 'px-3 py-2.5' : ''
+      } ${onClick ? 'cursor-pointer hover:-translate-y-0.5 hover:shadow-soft-lg' : ''}`}
     >
       <div className={`absolute left-0 top-3 bottom-3 w-[3px] rounded-r-full ${barCls[tone]}`} />
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-[11.5px] font-medium text-muted">{label}</span>
+      <div className="flex min-w-0 items-center justify-between gap-2">
+        <span className="truncate text-[11.5px] font-medium text-muted">{label}</span>
         {Icon && (
-          <span className={`grid h-7 w-7 place-items-center rounded-lg ${iconCls[tone]}`}>
-            <Icon size={14} strokeWidth={2} />
+          <span
+            className={`grid shrink-0 place-items-center rounded-lg ${iconCls[tone]} ${
+              compact ? 'h-6 w-6' : 'h-7 w-7'
+            }`}
+          >
+            <Icon size={compact ? 12.5 : 14} strokeWidth={2} />
           </span>
         )}
       </div>
-      <div className={`mt-1.5 text-[23px] font-bold leading-none tracking-tight tabular-nums ${valCls[tone]}`}>
+      {/* 数值行不换行：卡片被拖窄时宁可整体缩小字号，也不要把 "/ 1.7 万" 折到第二行 */}
+      <div
+        className={`mt-1.5 whitespace-nowrap font-bold leading-none tracking-tight tabular-nums ${valCls[tone]} ${
+          compact ? 'text-[19px]' : 'text-[23px]'
+        }`}
+      >
         {value}
       </div>
-      {hint && <div className="mt-2 truncate text-[11.5px] text-muted">{hint}</div>}
+      {hint && <div className="mt-1.5 line-clamp-2 text-[11px] leading-snug text-muted">{hint}</div>}
     </div>
   );
 }

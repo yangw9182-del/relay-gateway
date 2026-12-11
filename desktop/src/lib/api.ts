@@ -1,7 +1,27 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { GatewayInfo } from '../types';
 
-let gatewayBase = '';
+/**
+ * 同步推导网关地址（不能等到 `initGatewayBridge()` 里再定）。
+ *
+ * React 的 effect 是**子组件先跑、父组件后跑**，所以各页面首次 `api()`
+ * 一定早于 `App` 里的 `initGatewayBridge()`。早期 `gatewayBase` 初始为空、
+ * `getGatewayBase()` 回落到写死的 `127.0.0.1:8788`，于是打开 `/ui?gw=8799`
+ * 时首屏所有请求都打到没人监听的 8788：列表全空、卡片全是 0/—，
+ * 而侧栏徽标（走 App 自己的 stats）却是正常数字。
+ */
+function detectGatewayBase(): string {
+  if (typeof window === 'undefined') return 'http://127.0.0.1:8788';
+  // Tauri 内嵌窗口的 origin 是 tauri:// 之类，不能用；等 initGatewayBridge 从后端取。
+  if ('__TAURI_INTERNALS__' in window) return 'http://127.0.0.1:8788';
+  const q = new URLSearchParams(window.location.search).get('gw');
+  if (q) return q.replace(/\/$/, '');
+  const origin = window.location && window.location.origin;
+  if (origin && origin !== 'null' && !origin.startsWith('file:')) return origin;
+  return 'http://127.0.0.1:8788';
+}
+
+let gatewayBase = detectGatewayBase();
 let gatewayKey = localStorage.getItem('rg.key') || '';
 
 export function isTauri(): boolean {
@@ -22,7 +42,24 @@ export async function initGatewayBridge(): Promise<GatewayInfo> {
     typeof window !== 'undefined'
       ? new URLSearchParams(window.location.search).get('gw')
       : null;
-  gatewayBase = (qGw || 'http://127.0.0.1:8788').replace(/\/$/, '');
+  gatewayBase = (qGw || detectGatewayBase()).replace(/\/$/, '');
+  // 浏览器模式下没有 Tauri 注入的 entryKey，而控制台多数接口都要鉴权
+  // （例如调用历史会直接回 401「invalid root api key」）。入口密钥就摆在
+  // `/api/session` 上且本地回环无需鉴权，所以首次打开时自动取一次；
+  // 用户手动清空过密钥（rg.nokey）就尊重其选择，不再覆盖。
+  if (!gatewayKey && !localStorage.getItem('rg.nokey')) {
+    try {
+      const r = await fetch(gatewayBase + '/api/session', {
+        headers: { accept: 'application/json' },
+      });
+      if (r.ok) {
+        const j = (await r.json()) as { key?: string };
+        if (j && typeof j.key === 'string' && j.key) setEntryKey(j.key);
+      }
+    } catch {
+      // 取不到就保持空，各页面会自己提示未鉴权
+    }
+  }
   return {
     baseUrl: gatewayBase,
     entryKey: gatewayKey,
@@ -44,7 +81,7 @@ export function setEntryKey(k: string): void {
 }
 
 export function getGatewayBase(): string {
-  return gatewayBase || 'http://127.0.0.1:8788';
+  return gatewayBase || detectGatewayBase();
 }
 
 export async function api<T = unknown>(path: string, opts: RequestInit = {}): Promise<T> {

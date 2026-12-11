@@ -22,7 +22,7 @@ export interface TimeSeriesSpec {
 export function TimeChart({
   timestamps,
   series,
-  height = 188,
+  height,
   maxPoints = 600,
   yUnit = '',
   className,
@@ -30,11 +30,17 @@ export function TimeChart({
   /** 秒级时间戳（x 轴） */
   timestamps: number[];
   series: { spec: TimeSeriesSpec; values: number[] }[];
+  /**
+   * 固定像素高度。**不传**时图表跟随父容器高度（配合 `className="h-full w-full"`
+   * 使用），父容器变了就重绘——面板模块能任意缩放的必要条件。
+   */
   height?: number;
   maxPoints?: number;
   yUnit?: string;
   className?: string;
 }) {
+  // 0 表示"跟随容器"；uPlot 只接受具体像素，所以每次 resize 都要重新量一次。
+  const fixedH = typeof height === 'number' && height > 0 ? height : 0;
   const hostRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<uPlot | null>(null);
   const roRef = useRef<ResizeObserver | null>(null);
@@ -76,9 +82,14 @@ export function TimeChart({
     const muted = cssVar('--c-muted');
     const border = cssVarAlpha('--c-border', 0.75);
 
+    const measureH = () => {
+      if (fixedH > 0) return fixedH;
+      return Math.max(80, host.clientHeight || 160);
+    };
+
     const opts: uPlot.Options = {
       width: host.clientWidth || 600,
-      height,
+      height: measureH(),
       padding: [8, 6, 0, 0],
       cursor: {
         y: false,
@@ -126,9 +137,12 @@ export function TimeChart({
     chartRef.current = u;
 
     const ro = new ResizeObserver(() => {
-      if (!hostRef.current) return;
+      if (!hostRef.current || !chartRef.current) return;
       const w = hostRef.current.clientWidth;
-      if (w > 0 && chartRef.current) chartRef.current.setSize({ width: w, height });
+      const h = fixedH > 0 ? fixedH : Math.max(80, hostRef.current.clientHeight || 160);
+      if (w > 0 && (w !== chartRef.current.width || h !== chartRef.current.height)) {
+        chartRef.current.setSize({ width: w, height: h });
+      }
     });
     ro.observe(host);
     roRef.current = ro;
@@ -141,7 +155,7 @@ export function TimeChart({
     };
     // series 描述是稳定配置，数据变化走下面单独的 setData 分支
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [height, yUnit, series.map((s) => s.spec.label + s.spec.color).join('|')]);
+  }, [fixedH, yUnit, series.map((s) => s.spec.label + s.spec.color).join('|')]);
 
   useEffect(() => {
     const u = chartRef.current;
@@ -153,12 +167,12 @@ export function TimeChart({
     return (
       <div
         className={`grid place-items-center text-[12px] text-muted ${className || ''}`}
-        style={{ height }}
+        style={height ? { height } : undefined}
       >
         暂无数据
       </div>
     );
   }
 
-  return <div ref={hostRef} className={className} style={{ height }} />;
+  return <div ref={hostRef} className={className} style={height ? { height } : undefined} />;
 }

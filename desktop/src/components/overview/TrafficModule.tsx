@@ -50,7 +50,9 @@ export function TrafficModule({ ctx }: { ctx: OverviewCtx }) {
           desc="发起首次聊天补全请求后，这里会按分钟绘制成功/失败曲线"
         />
       ) : (
-        <TimeChart timestamps={ts} series={chartSeries} height={196} maxPoints={600} className="w-full" />
+        <div className="min-h-[120px] w-full flex-1">
+          <TimeChart timestamps={ts} series={chartSeries} maxPoints={600} className="h-full w-full" />
+        </div>
       )}
       {hasData && (
         <div className="mt-1 flex shrink-0 items-center justify-between px-1 font-mono text-[10.5px] text-muted">

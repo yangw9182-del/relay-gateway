@@ -27,7 +27,9 @@ export function OpsModule({ ctx }: { ctx: OverviewCtx }) {
       bodyClass="p-3"
       onHide={() => onHide('ops')}
     >
-      <div className="grid grid-cols-2 gap-2">
+      {/* 阈值 140px：模块 6 列宽（约 353px）时排成 2 列，按钮文字完整不截断；
+          被拖到 4 列宽（232px）时自动退化成 1 列，靠 body 滚动兜底。 */}
+      <div className="grid grid-cols-[repeat(auto-fit,minmax(140px,1fr))] gap-2">
         {quickOps.map((a) => {
           const Icon = a.icon;
           return (

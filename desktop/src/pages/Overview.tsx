@@ -52,11 +52,68 @@ function useGridStyles() {
   border-radius: 14px;
   opacity: 1;
 }
-.react-grid-item > .react-resizable-handle::after {
+/* RGL 默认 handle 是 20x20 透明块，只在 hover 时露出右下角小三角。
+   四边四角都能缩放后，光靠三角看不见，这里补成"边缘一条细亮线 + 四角小三角"。 */
+.rg-dash .react-grid-item > .react-resizable-handle {
+  position: absolute;
+  width: 22px;
+  height: 22px;
+  opacity: 0;
+  transition: opacity 140ms ease;
+  z-index: 5;
+}
+.rg-dash .react-grid-item:hover > .react-resizable-handle,
+.rg-dash .react-grid-item.react-resizable-resizing > .react-resizable-handle {
+  opacity: 1;
+}
+.rg-dash .react-grid-item > .react-resizable-handle::after {
   border-right-color: rgb(var(--c-muted) / 0.55);
   border-bottom-color: rgb(var(--c-muted) / 0.55);
 }
-.react-grid-item.react-draggable-dragging { z-index: 30; }
+/* 四边中点的 handle 改成短亮条，避免四个角全是三角 */
+.rg-dash .react-grid-item > .react-resizable-handle-n,
+.rg-dash .react-grid-item > .react-resizable-handle-s,
+.rg-dash .react-grid-item > .react-resizable-handle-e,
+.rg-dash .react-grid-item > .react-resizable-handle-w {
+  background-image: none;
+}
+.rg-dash .react-grid-item > .react-resizable-handle-n::after,
+.rg-dash .react-grid-item > .react-resizable-handle-s::after,
+.rg-dash .react-grid-item > .react-resizable-handle-e::after,
+.rg-dash .react-grid-item > .react-resizable-handle-w::after {
+  content: '';
+  position: absolute;
+  border: 0;
+  border-radius: 999px;
+  background: rgb(var(--c-accent) / 0.75);
+}
+.rg-dash .react-grid-item > .react-resizable-handle-n::after,
+.rg-dash .react-grid-item > .react-resizable-handle-s::after {
+  left: 50%;
+  width: 26px;
+  height: 3px;
+  margin-left: -13px;
+}
+.rg-dash .react-grid-item > .react-resizable-handle-n::after { top: 3px; }
+.rg-dash .react-grid-item > .react-resizable-handle-s::after { bottom: 3px; }
+.rg-dash .react-grid-item > .react-resizable-handle-e::after,
+.rg-dash .react-grid-item > .react-resizable-handle-w::after {
+  top: 50%;
+  width: 3px;
+  height: 26px;
+  margin-top: -13px;
+}
+.rg-dash .react-grid-item > .react-resizable-handle-e::after { right: 3px; }
+.rg-dash .react-grid-item > .react-resizable-handle-w::after { left: 3px; }
+/* 拖动/缩放时给出"窗口正在被操作"的强反馈 */
+.rg-dash .react-grid-item.react-draggable-dragging,
+.rg-dash .react-grid-item.react-resizable-resizing {
+  z-index: 30;
+  box-shadow: 0 12px 32px rgb(0 0 0 / 0.18);
+  outline: 1px solid rgb(var(--c-accent) / 0.4);
+  outline-offset: -1px;
+}
+.rg-dash .react-grid-item.react-draggable-dragging { z-index: 31; }
 .rg-dash .react-grid-item { transition: none; }
 `;
     document.head.appendChild(style);
@@ -291,7 +348,7 @@ export function OverviewPage({
               </span>
             )}
           </button>
-          <span className="text-[11px] text-muted">拖拽标题栏可重排 · 右下角可缩放</span>
+          <span className="text-[11px] text-muted">拖拽标题栏可重排 · 四边与四角均可缩放</span>
         </div>
         <div className="flex items-center gap-1.5">
           {PRESETS.map((p) => (
@@ -366,7 +423,7 @@ export function OverviewPage({
             margin={GRID_MARGIN}
             containerPadding={[0, 0]}
             dragConfig={{ handle: '.drag-handle', cancel: '.no-drag' }}
-            resizeConfig={{ handles: ['se'] }}
+            resizeConfig={{ handles: ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'] }}
             onLayoutChange={onLayoutChange}
           >
             {visibleModules.map((m) => (

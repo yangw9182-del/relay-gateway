@@ -172,7 +172,7 @@ export function FailRankModule({ ctx }: { ctx: OverviewCtx }) {
         <div className="space-y-2">
           {rows.map(([k, n]) => (
             <div key={k} className="flex items-center gap-2 text-[12px]">
-              <span className="w-20 shrink-0 truncate font-mono text-[11px] text-ink" title={k}>
+              <span className="w-14 shrink-0 truncate font-mono text-[11px] text-ink sm:w-20" title={k}>
                 {k}
               </span>
               <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-elevated">
@@ -229,7 +229,7 @@ export function CheckinCalModule({ ctx }: { ctx: OverviewCtx }) {
             style={{ width: `${Math.min(100, rate)}%` }}
           />
         </div>
-        <div className="grid grid-cols-2 gap-2 text-[11.5px]">
+        <div className="grid grid-cols-[repeat(auto-fit,minmax(104px,1fr))] gap-2 text-[11.5px]">
           <div className="rounded-lg border border-hairline/60 bg-elevated/50 px-2.5 py-1.5">
             <div className="text-muted">今日入账</div>
             <div className="font-mono font-semibold tabular-nums text-ink">{fmtCompact(ck?.today_in)}</div>
@@ -331,7 +331,7 @@ export function CostModule({ ctx }: { ctx: OverviewCtx }) {
             ≈ ${costUsd.toFixed(4)} · 汇率 {rate}
           </div>
         </div>
-        <div className="grid grid-cols-2 gap-2 text-[11.5px]">
+        <div className="grid grid-cols-[repeat(auto-fit,minmax(104px,1fr))] gap-2 text-[11.5px]">
           <div className="rounded-lg border border-hairline/60 bg-elevated/50 px-2.5 py-1.5">
             <div className="text-muted">请求数</div>
             <div className="font-mono font-semibold tabular-nums text-ink">{fmtCompact(ov?.requests)}</div>
