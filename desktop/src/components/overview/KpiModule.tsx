@@ -1,12 +1,16 @@
 import { CalendarCheck, Cpu, Globe, Server, Users } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { fmtCompact, fmtInt, pct } from '../../lib/format';
+import { useViewMode } from '../../lib/view-mode';
 import { StatCard } from '../Controls';
+import { ModuleShell } from './ModuleShell';
+import { BarView, ColumnView, DonutView, ViewModeSwitch } from './ModuleViews';
 import type { OverviewCtx } from './shared';
 
 /** ② 核心指标：站点 / 账号 / 模型 / 出口 / 签到 */
 export function KpiModule({ ctx }: { ctx: OverviewCtx }) {
-  const { stats, ckExtra, onNavigate } = ctx;
+  const { stats, ckExtra, onNavigate, onHide } = ctx;
+  const [view, setView] = useViewMode('kpi', 'detail');
   const t = stats?.totals;
   const p = stats?.pool;
   const ck = stats?.checkin;
@@ -25,18 +29,51 @@ export function KpiModule({ ctx }: { ctx: OverviewCtx }) {
     return () => ro.disconnect();
   }, []);
 
+  const slices = useMemo(
+    () => [
+      { label: '活站点', value: t?.groups_alive || 0, color: '#10b981' },
+      { label: '账号', value: t?.accounts || 0, color: '#0ea5e9' },
+      { label: '模型', value: t?.models || 0, color: '#8b5cf6' },
+      { label: '出口', value: p?.alive || 0, color: '#06b6d4' },
+      { label: '今日签到', value: ck?.ok_today || 0, color: '#f59e0b' },
+    ],
+    [t?.groups_alive, t?.accounts, t?.models, p?.alive, ck?.ok_today]
+  );
+
+  if (view !== 'detail') {
+    return (
+      <ModuleShell
+        title="核心指标"
+        sub="五项关键计数对比"
+        bodyClass="p-3"
+        onHide={() => onHide('kpi')}
+        actions={<ViewModeSwitch mode={view} onChange={setView} modes={['detail', 'bar', 'column', 'donut']} />}
+      >
+        {view === 'bar' ? (
+          <BarView rows={slices} fmt={fmtInt} />
+        ) : view === 'column' ? (
+          <ColumnView rows={slices} fmt={fmtInt} />
+        ) : (
+          <DonutView rows={slices} fmt={fmtInt} centerLabel="计数合计" centerValue={fmtCompact(slices.reduce((a, s) => a + s.value, 0))} />
+        )}
+      </ModuleShell>
+    );
+  }
+
   return (
-    // auto-fit 让卡片按容器实际宽度决定列数：132px 一档能保证 719px 容器放得下 5 张
-    // （5×132 + 4×12 = 708），更宽的窗口自动变 5~6 列，被拖窄时逐级降为 4/3/2/1 列，
-    // 永远不会把数值挤出卡片。overflow-auto 兜底极端窄的情况。
-    <div
-      ref={hostRef}
-      className={`grid h-full auto-rows-min content-start overflow-auto ${
-        compact
-          ? 'gap-2 grid-cols-[repeat(auto-fit,minmax(104px,1fr))]'
-          : 'gap-3 grid-cols-[repeat(auto-fit,minmax(132px,1fr))]'
-      }`}
-    >
+    <div className="group/kpi relative h-full">
+      {/* 形态切换器：明细态不占空间，鼠标移入才浮出 */}
+      <div className="absolute right-1 top-1 z-10 opacity-0 transition group-hover/kpi:opacity-100">
+        <ViewModeSwitch mode={view} onChange={setView} modes={['detail', 'bar', 'column', 'donut']} />
+      </div>
+      <div
+        ref={hostRef}
+        className={`grid h-full auto-rows-min content-start overflow-auto ${
+          compact
+            ? 'gap-2 grid-cols-[repeat(auto-fit,minmax(104px,1fr))]'
+            : 'gap-3 grid-cols-[repeat(auto-fit,minmax(132px,1fr))]'
+        }`}
+      >
       <StatCard
         compact={compact}
         label="活跃站点"
@@ -98,6 +135,7 @@ export function KpiModule({ ctx }: { ctx: OverviewCtx }) {
         icon={CalendarCheck}
         onClick={() => onNavigate('checkin')}
       />
+      </div>
     </div>
   );
 }

@@ -2,8 +2,10 @@ import { useEffect, useMemo, useState } from 'react';
 import { ChevronRight } from 'lucide-react';
 import { api } from '../../lib/api';
 import { fmtCompact, fmtCny, fmtInt, fmtMs, pct } from '../../lib/format';
+import { useViewMode } from '../../lib/view-mode';
 import { EmptyState, Pill } from '../Controls';
 import { ModuleShell } from './ModuleShell';
+import { BarView, ColumnView, DonutView, LineView, ViewModeSwitch } from './ModuleViews';
 import type { OverviewCtx } from './shared';
 
 /* ──────────────────────────────────────────────────────────────
@@ -93,27 +95,41 @@ function useModels(on: boolean) {
 export function ModelRankModule({ ctx }: { ctx: OverviewCtx }) {
   const { onHide, onNavigate } = ctx;
   const { data } = useLedger(true);
-  const rows = useMemo(
-    () => [...(data?.by_model || [])].sort((a, b) => b.requests - a.requests).slice(0, 8),
+  const [mode, setMode] = useViewMode('modelRank');
+  const all = useMemo(
+    () => [...(data?.by_model || [])].sort((a, b) => b.requests - a.requests),
     [data?.by_model]
   );
+  const rows = useMemo(() => all.slice(0, mode === 'detail' ? 8 : 6), [all, mode]);
   const maxReq = Math.max(1, ...rows.map((r) => r.requests));
+  const slices = useMemo(
+    () => rows.map((r) => ({ label: r.model, value: r.requests })),
+    [rows]
+  );
 
-  return (
-    <ModuleShell
-      title="模型热度"
-      sub={rows.length ? '按账本调用量排序' : '启用用量账本后可见'}
-      bodyClass="p-3"
-      onHide={() => onHide('modelRank')}
-      actions={
-        <button type="button" onClick={() => onNavigate('models')} className="btn-apple-ghost text-[11px]">
-          全部模型 <ChevronRight size={12} />
-        </button>
-      }
-    >
-      {rows.length === 0 ? (
-        <EmptyState title="暂无账本数据" desc="在「生态与账本」里启用量账本后会开始累计" />
-      ) : (
+  const views = (
+    <>
+      {mode === 'bar' && <BarView rows={slices} fmt={fmtCompact} palette={['#8b5cf6', '#0ea5e9']} />}
+      {mode === 'column' && (
+        <ColumnView
+          rows={slices.slice(0, 5).map((s) => ({ ...s, label: s.label.length > 10 ? s.label.slice(0, 9) + '…' : s.label }))}
+          fmt={fmtCompact}
+          palette={['#8b5cf6', '#6366f1', '#0ea5e9', '#06b6d4', '#10b981']}
+        />
+      )}
+      {mode === 'donut' && (
+        <DonutView
+          rows={slices.slice(0, 5)}
+          fmt={fmtCompact}
+          centerLabel="调用次数"
+          centerValue={fmtCompact(rows.reduce((a, r) => a + r.requests, 0))}
+          palette={['#8b5cf6', '#6366f1', '#0ea5e9', '#06b6d4', '#10b981']}
+        />
+      )}
+      {mode === 'line' && (
+        <LineView rows={slices} fmt={fmtCompact} palette={['#8b5cf6']} />
+      )}
+      {mode === 'detail' && (
         <div className="space-y-2">
           {rows.map((r) => (
             <div key={r.model} className="space-y-1">
@@ -135,6 +151,29 @@ export function ModelRankModule({ ctx }: { ctx: OverviewCtx }) {
           ))}
         </div>
       )}
+    </>
+  );
+
+  return (
+    <ModuleShell
+      title="模型热度"
+      sub={rows.length ? '按账本调用量排序' : '启用用量账本后可见'}
+      bodyClass="p-3"
+      onHide={() => onHide('modelRank')}
+      actions={
+        <>
+          <ViewModeSwitch mode={mode} onChange={setMode} />
+          <button type="button" onClick={() => onNavigate('models')} className="btn-apple-ghost text-[11px]">
+            全部模型 <ChevronRight size={12} />
+          </button>
+        </>
+      }
+    >
+      {rows.length === 0 ? (
+        <EmptyState title="暂无账本数据" desc="在「生态与账本」里启用量账本后会开始累计" />
+      ) : (
+        views
+      )}
     </ModuleShell>
   );
 }
@@ -142,6 +181,7 @@ export function ModelRankModule({ ctx }: { ctx: OverviewCtx }) {
 /** ⑪ 失败诊断：最近调用的失败原因分布 */
 export function FailRankModule({ ctx }: { ctx: OverviewCtx }) {
   const { stats, onHide, onNavigate } = ctx;
+  const [mode, setMode] = useViewMode('failRank');
   const rows = useMemo(() => {
     const acc = new Map<string, number>();
     for (const c of stats?.calls || []) {
@@ -153,22 +193,23 @@ export function FailRankModule({ ctx }: { ctx: OverviewCtx }) {
   }, [stats?.calls]);
   const total = rows.reduce((a, r) => a + r[1], 0);
   const max = Math.max(1, ...rows.map((r) => r[1]));
+  const slices = useMemo(() => rows.map(([k, n]) => ({ label: k, value: n })), [rows]);
+  const palette = ['#f43f5e', '#fb7185', '#f59e0b', '#fbbf24', '#a3a3a3', '#71717a'];
 
-  return (
-    <ModuleShell
-      title="失败诊断"
-      sub={total > 0 ? `最近窗口共 ${fmtInt(total)} 次失败` : '最近窗口无失败请求'}
-      bodyClass="p-3"
-      onHide={() => onHide('failRank')}
-      actions={
-        <button type="button" onClick={() => onNavigate('callhistory')} className="btn-apple-ghost text-[11px]">
-          调用历史 <ChevronRight size={12} />
-        </button>
-      }
-    >
-      {rows.length === 0 ? (
-        <EmptyState title="没有失败记录" desc="所有请求均成功，或尚未产生流量" />
-      ) : (
+  const views = (
+    <>
+      {mode === 'bar' && <BarView rows={slices} palette={palette} />}
+      {mode === 'column' && (
+        <ColumnView
+          rows={slices.slice(0, 4).map((s) => ({ ...s, label: s.label.length > 8 ? s.label.slice(0, 7) + '…' : s.label }))}
+          palette={palette}
+        />
+      )}
+      {mode === 'donut' && (
+        <DonutView rows={slices.slice(0, 5)} centerLabel="失败次数" centerValue={fmtInt(total)} palette={palette} />
+      )}
+      {mode === 'line' && <LineView rows={slices} palette={['#f43f5e']} />}
+      {mode === 'detail' && (
         <div className="space-y-2">
           {rows.map(([k, n]) => (
             <div key={k} className="flex items-center gap-2 text-[12px]">
@@ -186,6 +227,29 @@ export function FailRankModule({ ctx }: { ctx: OverviewCtx }) {
           ))}
         </div>
       )}
+    </>
+  );
+
+  return (
+    <ModuleShell
+      title="失败诊断"
+      sub={total > 0 ? `最近窗口共 ${fmtInt(total)} 次失败` : '最近窗口无失败请求'}
+      bodyClass="p-3"
+      onHide={() => onHide('failRank')}
+      actions={
+        <>
+          <ViewModeSwitch mode={mode} onChange={setMode} />
+          <button type="button" onClick={() => onNavigate('callhistory')} className="btn-apple-ghost text-[11px]">
+            调用历史 <ChevronRight size={12} />
+          </button>
+        </>
+      }
+    >
+      {rows.length === 0 ? (
+        <EmptyState title="没有失败记录" desc="所有请求均成功，或尚未产生流量" />
+      ) : (
+        views
+      )}
     </ModuleShell>
   );
 }
@@ -193,10 +257,19 @@ export function FailRankModule({ ctx }: { ctx: OverviewCtx }) {
 /** ⑫ 签到概览：今日入账 / 异常站点 */
 export function CheckinCalModule({ ctx }: { ctx: OverviewCtx }) {
   const { stats, ckExtra, onHide, onNavigate } = ctx;
+  const [mode, setMode] = useViewMode('checkinCal');
   const ck = stats?.checkin;
   const okN = ck?.ok_today || 0;
   const sites = ck?.sites || 0;
   const rate = pct(okN, Math.max(1, sites));
+  const failN = Math.max(0, sites - okN);
+  const slices = useMemo(
+    () => [
+      { label: '已签到', value: okN, color: '#10b981' },
+      { label: '未签到', value: failN, color: '#a1a1aa' },
+    ],
+    [okN, failN]
+  );
 
   return (
     <ModuleShell
@@ -205,30 +278,47 @@ export function CheckinCalModule({ ctx }: { ctx: OverviewCtx }) {
       bodyClass="p-4"
       onHide={() => onHide('checkinCal')}
       actions={
-        <button type="button" onClick={() => onNavigate('checkin')} className="btn-apple-ghost text-[11px]">
-          签到中心 <ChevronRight size={12} />
-        </button>
+        <>
+          <ViewModeSwitch mode={mode} onChange={setMode} modes={['detail', 'donut', 'bar']} />
+          <button type="button" onClick={() => onNavigate('checkin')} className="btn-apple-ghost text-[11px]">
+            签到中心 <ChevronRight size={12} />
+          </button>
+        </>
       }
     >
       <div className="space-y-3">
-        <div className="flex items-end justify-between">
-          <div>
-            <div className="text-[22px] font-bold leading-none tracking-tight tabular-nums text-ink">
-              {fmtInt(okN)}
-              <span className="ml-1 text-[13px] font-medium text-muted">/ {fmtInt(sites)}</span>
-            </div>
-            <div className="mt-1 text-[11px] text-muted">已签到站点 / 总站点</div>
-          </div>
-          <Pill tone={(ck?.failing || 0) > 0 ? 'warn' : 'ok'}>
-            {(ck?.failing || 0) > 0 ? `异常 ${ck?.failing}` : '全部正常'}
-          </Pill>
-        </div>
-        <div className="h-1.5 overflow-hidden rounded-full bg-elevated">
-          <div
-            className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-sky-500 transition-all"
-            style={{ width: `${Math.min(100, rate)}%` }}
+        {mode === 'donut' ? (
+          <DonutView
+            rows={slices}
+            fmt={fmtInt}
+            centerLabel="已签 / 总数"
+            centerValue={`${fmtCompact(okN)}`}
+            palette={['#10b981', '#a1a1aa']}
           />
-        </div>
+        ) : mode === 'bar' ? (
+          <BarView rows={slices} fmt={fmtInt} palette={['#10b981', '#a1a1aa']} />
+        ) : (
+          <>
+            <div className="flex items-end justify-between">
+              <div>
+                <div className="text-[22px] font-bold leading-none tracking-tight tabular-nums text-ink">
+                  {fmtInt(okN)}
+                  <span className="ml-1 text-[13px] font-medium text-muted">/ {fmtInt(sites)}</span>
+                </div>
+                <div className="mt-1 text-[11px] text-muted">已签到站点 / 总站点</div>
+              </div>
+              <Pill tone={(ck?.failing || 0) > 0 ? 'warn' : 'ok'}>
+                {(ck?.failing || 0) > 0 ? `异常 ${ck?.failing}` : '全部正常'}
+              </Pill>
+            </div>
+            <div className="h-1.5 overflow-hidden rounded-full bg-elevated">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-sky-500 transition-all"
+                style={{ width: `${Math.min(100, rate)}%` }}
+              />
+            </div>
+          </>
+        )}
         <div className="grid grid-cols-[repeat(auto-fit,minmax(104px,1fr))] gap-2 text-[11.5px]">
           <div className="rounded-lg border border-hairline/60 bg-elevated/50 px-2.5 py-1.5">
             <div className="text-muted">今日入账</div>
@@ -250,32 +340,36 @@ export function CheckinCalModule({ ctx }: { ctx: OverviewCtx }) {
 export function FreeQuotaModule({ ctx }: { ctx: OverviewCtx }) {
   const { onHide, onNavigate } = ctx;
   const rows = useModels(true);
+  const [mode, setMode] = useViewMode('freeQuota');
   const freeRows = useMemo(() => rows.filter((r) => r.free), [rows]);
   const totalAlive = useMemo(() => freeRows.reduce((a, r) => a + (r.accounts_alive || 0), 0), [freeRows]);
-  const top = useMemo(
-    () => [...freeRows].sort((a, b) => (b.accounts_alive || 0) - (a.accounts_alive || 0)).slice(0, 6),
+  const sorted = useMemo(
+    () => [...freeRows].sort((a, b) => (b.accounts_alive || 0) - (a.accounts_alive || 0)),
     [freeRows]
   );
+  const top = useMemo(() => sorted.slice(0, mode === 'detail' ? 6 : 5), [sorted, mode]);
   const maxAlive = Math.max(1, ...top.map((r) => r.accounts_alive || 0));
+  const slices = useMemo(
+    () => top.map((r) => ({ label: r.model, value: r.accounts_alive || 0 })),
+    [top]
+  );
+  const palette = ['#10b981', '#14b8a6', '#06b6d4', '#0ea5e9', '#84cc16'];
 
-  return (
-    <ModuleShell
-      title="免费模型"
-      sub={`${fmtInt(freeRows.length)} 个免费模型 · ${fmtInt(totalAlive)} 个活号可用`}
-      bodyClass="p-3"
-      onHide={() => onHide('freeQuota')}
-      actions={
-        <button type="button" onClick={() => onNavigate('models')} className="btn-apple-ghost text-[11px]">
-          全部模型 <ChevronRight size={12} />
-        </button>
-      }
-    >
-      {top.length === 0 ? (
-        <EmptyState
-          title="没有声明免费模型"
-          desc="站点配置里以 :free / -free 结尾的模型会出现在这里"
+  const views = (
+    <>
+      {mode === 'bar' && <BarView rows={slices} fmt={fmtInt} palette={palette} />}
+      {mode === 'column' && (
+        <ColumnView
+          rows={slices.map((s) => ({ ...s, label: s.label.length > 10 ? s.label.slice(0, 9) + '…' : s.label }))}
+          fmt={fmtInt}
+          palette={palette}
         />
-      ) : (
+      )}
+      {mode === 'donut' && (
+        <DonutView rows={slices} fmt={fmtInt} centerLabel="活号合计" centerValue={fmtInt(totalAlive)} palette={palette} />
+      )}
+      {mode === 'line' && <LineView rows={slices} fmt={fmtInt} palette={['#10b981']} />}
+      {mode === 'detail' && (
         <div className="space-y-2">
           {top.map((r) => (
             <div key={r.key} className="space-y-1">
@@ -296,6 +390,32 @@ export function FreeQuotaModule({ ctx }: { ctx: OverviewCtx }) {
             </div>
           ))}
         </div>
+      )}
+    </>
+  );
+
+  return (
+    <ModuleShell
+      title="免费模型"
+      sub={`${fmtInt(freeRows.length)} 个免费模型 · ${fmtInt(totalAlive)} 个活号可用`}
+      bodyClass="p-3"
+      onHide={() => onHide('freeQuota')}
+      actions={
+        <>
+          <ViewModeSwitch mode={mode} onChange={setMode} />
+          <button type="button" onClick={() => onNavigate('models')} className="btn-apple-ghost text-[11px]">
+            全部模型 <ChevronRight size={12} />
+          </button>
+        </>
+      }
+    >
+      {top.length === 0 ? (
+        <EmptyState
+          title="没有声明免费模型"
+          desc="站点配置里以 :free / -free 结尾的模型会出现在这里"
+        />
+      ) : (
+        views
       )}
     </ModuleShell>
   );

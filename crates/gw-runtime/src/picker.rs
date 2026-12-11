@@ -320,7 +320,17 @@ pub fn pick(
             let weight = g.cfg.weight.unwrap_or(1.0).clamp(0.05, 5.0);
             let speed = g.cfg.speed.unwrap_or(1.0).clamp(0.05, 5.0);
             let cap = weight * speed;
-            let cong = 1.0 / (1.0 + inflight as f64);
+            // 账号级拥塞 × 组级拥塞。
+            // 只按账号算会出现"账号看着空闲、站点其实已经被打满"的情况：
+            // 同一站点有 12 个账号、同时在飞 30 个请求，每个账号 inflight 都很低，
+            // 于是选择器继续往这一站堆量，最后一个 429 把整站账号一起带走。
+            // 这里按站点总 inflight 再做一次整体降权（6 路为半衰点），
+            // 站点越挤越倾向换别家。
+            let g_inflight = gs
+                .inflight
+                .load(std::sync::atomic::Ordering::Relaxed) as f64;
+            let cong =
+                (1.0 / (1.0 + inflight as f64)) * (1.0 / (1.0 + g_inflight / 6.0));
             let tier_f = if g.cfg.is_primary_tier() { 1.0 } else { 0.4 };
             let entry_f = if Some(gi) == snap.entry_gid { 2.0 } else { 1.0 };
             let mut score = cap * cong * health * spd * tier_f * entry_f;
@@ -502,16 +512,27 @@ pub fn release(state: &State, gid: &str, acct_name: &str) {
 pub fn report_fail(state: &State, ctx: &mut PickCtx, pick: &Pick, kind: gw_core::ErrKind) {
     let st = state.acct(&pick.gid, &pick.acct_name);
     st.record_fail();
-    st.apply_penalty(kind);
+    let quarantined = st.apply_penalty(kind);
     if matches!(kind, gw_core::ErrKind::Model) {
         st.mark_model_bad(&ctx.model);
     }
     if matches!(kind, gw_core::ErrKind::Rate) {
         state.group(&pick.gid).note_rate();
     }
-    ctx.note_fail(&pick.gid, pick.acct_idx);
     let gs = state.group(&pick.gid);
     gs.fail.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // 组 × 模型熔断：账号被隔离（连续失败 5/8 次）或明确"没有该模型"时，
+    // 把这个 (组, 模型) 组合整体摘掉一段时间，避免其余账号继续逐个撞墙。
+    // 成功路径 report_ok 里的 clear_gm_dead 负责提前解除。
+    if quarantined || matches!(kind, gw_core::ErrKind::Model) {
+        let ttl = if matches!(kind, gw_core::ErrKind::Model) {
+            ttl::MODEL_BAD
+        } else {
+            ttl::QUARANTINE_MID
+        };
+        gs.mark_gm_dead(&ctx.model, ttl);
+    }
+    ctx.note_fail(&pick.gid, pick.acct_idx);
 }
 
 /// 记录一次成功。成功后清掉组×模型熔断，让该模型重新进池。
@@ -714,7 +735,17 @@ pub fn explain(
             let weight = g.cfg.weight.unwrap_or(1.0).clamp(0.05, 5.0);
             let speed = g.cfg.speed.unwrap_or(1.0).clamp(0.05, 5.0);
             let cap = weight * speed;
-            let cong = 1.0 / (1.0 + inflight as f64);
+            // 账号级拥塞 × 组级拥塞。
+            // 只按账号算会出现"账号看着空闲、站点其实已经被打满"的情况：
+            // 同一站点有 12 个账号、同时在飞 30 个请求，每个账号 inflight 都很低，
+            // 于是选择器继续往这一站堆量，最后一个 429 把整站账号一起带走。
+            // 这里按站点总 inflight 再做一次整体降权（6 路为半衰点），
+            // 站点越挤越倾向换别家。
+            let g_inflight = gs
+                .inflight
+                .load(std::sync::atomic::Ordering::Relaxed) as f64;
+            let cong =
+                (1.0 / (1.0 + inflight as f64)) * (1.0 / (1.0 + g_inflight / 6.0));
             let tier_f = if g.cfg.is_primary_tier() { 1.0 } else { 0.4 };
             let entry_f = if Some(gi) == snap.entry_gid { 2.0 } else { 1.0 };
             let mut factors: Vec<(&'static str, f64)> = vec![
@@ -761,6 +792,17 @@ pub fn explain(
             }
             if declares {
                 notes.push("站方清单声明支持该模型".into());
+            }
+            {
+                let g_in = gs
+                    .inflight
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                if g_in > 0 {
+                    notes.push(format!(
+                        "该站点当前在飞 {g_in} 路，站点级拥塞系数 {:.2}",
+                        1.0 / (1.0 + g_in as f64 / 6.0)
+                    ));
+                }
             }
             rows.push(ExplainRow {
                 gid: g.id.clone(),

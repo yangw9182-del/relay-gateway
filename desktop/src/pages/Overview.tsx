@@ -20,6 +20,7 @@ import {
   type ModuleId,
   type PresetId,
 } from '../lib/dashboard';
+import { resetViewModes } from '../lib/view-mode';
 import type { CheckinStatusResponse, GroupRow, SeriesBucket, StatsResponse, ViewKey } from '../types';
 import { HeroModule } from '../components/overview/HeroModule';
 import { KpiModule } from '../components/overview/KpiModule';
@@ -229,6 +230,7 @@ export function OverviewPage({
 
   const doReset = useCallback(() => {
     setDash(resetDashboard());
+    resetViewModes();
     setManageOpen(false);
   }, []);
 

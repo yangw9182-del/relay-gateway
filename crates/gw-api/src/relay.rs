@@ -1560,6 +1560,16 @@ pub async fn relay_any(
         if !last_kind.retryable() {
             break;
         }
+        // 重试间隔：失败后立刻换号重打，同一站点会在几十毫秒内收到第二个
+        // 请求，很容易在上游眼里变成突发流量。这里做一段带抖动的退避
+        // （基数 80ms 逐次翻倍，120ms 内随机抖动，封顶 600ms）：
+        // 对用户体感几乎无影响，但把重试脉冲摊平，减少同站 429。
+        {
+            let base = 80u64.saturating_mul(1u64 << attempt.min(3) as u32);
+            let jitter = gw_runtime::state::now_millis() % 120;
+            let wait = (base + jitter).min(600);
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+        }
     }
 
     let status = match last_kind {

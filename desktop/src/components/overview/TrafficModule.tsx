@@ -1,14 +1,17 @@
 import { useMemo } from 'react';
 import { fmtInt, fmtHm, pct } from '../../lib/format';
+import { useViewMode } from '../../lib/view-mode';
 import { EmptyState, SegmentedControl } from '../Controls';
 import { TimeChart } from '../TimeChart';
 import { CHART_COLORS } from '../../lib/chart-theme';
 import { ModuleShell } from './ModuleShell';
+import { ColumnView, DonutView, StackedColumnView, ViewModeSwitch } from './ModuleViews';
 import type { OverviewCtx, SeriesWin } from './shared';
 
 /** ③ 请求吞吐趋势：uPlot 画时序（LTTB 降采样），窗口可切 */
 export function TrafficModule({ ctx }: { ctx: OverviewCtx }) {
   const { stats, series, seriesWin, onChangeSeriesWin, onHide } = ctx;
+  const [mode, setMode] = useViewMode('traffic', 'line');
   const okN = stats?.req?.ok || 0;
   const failN = stats?.req?.fail || 0;
 
@@ -25,6 +28,26 @@ export function TrafficModule({ ctx }: { ctx: OverviewCtx }) {
   );
 
   const hasData = series.length > 0;
+  /** 柱状/环形用最近 40 个桶（约 40 分钟），太多了柱子会细到看不见 */
+  const recent = useMemo(() => series.slice(-40), [series]);
+  const stackRows = useMemo(
+    () =>
+      recent.map((b) => ({
+        label: fmtHm(b.ts),
+        parts: [
+          { label: '成功', value: b.ok || 0, color: CHART_COLORS.ok },
+          { label: '失败', value: b.fail || 0, color: CHART_COLORS.fail },
+        ],
+      })),
+    [recent]
+  );
+  const donutSlices = useMemo(
+    () => [
+      { label: '成功', value: okN, color: CHART_COLORS.ok },
+      { label: '失败', value: failN, color: CHART_COLORS.fail },
+    ],
+    [okN, failN]
+  );
 
   return (
     <ModuleShell
@@ -33,15 +56,18 @@ export function TrafficModule({ ctx }: { ctx: OverviewCtx }) {
       bodyClass="flex h-full flex-col p-3"
       onHide={() => onHide('traffic')}
       actions={
-        <SegmentedControl<SeriesWin>
-          options={[
-            { value: '15', label: '15m' },
-            { value: '30', label: '30m' },
-            { value: '60', label: '60m' },
-          ]}
-          value={seriesWin}
-          onChange={onChangeSeriesWin}
-        />
+        <>
+          <ViewModeSwitch mode={mode} onChange={setMode} modes={['line', 'column', 'donut']} />
+          <SegmentedControl<SeriesWin>
+            options={[
+              { value: '15', label: '15m' },
+              { value: '30', label: '30m' },
+              { value: '60', label: '60m' },
+            ]}
+            value={seriesWin}
+            onChange={onChangeSeriesWin}
+          />
+        </>
       }
     >
       {!hasData ? (
@@ -49,6 +75,20 @@ export function TrafficModule({ ctx }: { ctx: OverviewCtx }) {
           title="当前窗口尚无流量记录"
           desc="发起首次聊天补全请求后，这里会按分钟绘制成功/失败曲线"
         />
+      ) : mode === 'column' ? (
+        <div className="min-h-[120px] w-full flex-1 pt-1">
+          <StackedColumnView rows={stackRows} fmt={fmtInt} className="h-full" />
+        </div>
+      ) : mode === 'donut' ? (
+        <div className="grid min-h-[120px] flex-1 place-items-center">
+          <DonutView
+            rows={donutSlices}
+            fmt={fmtInt}
+            centerLabel="请求总数"
+            centerValue={fmtInt(okN + failN)}
+            palette={[CHART_COLORS.ok, CHART_COLORS.fail]}
+          />
+        </div>
       ) : (
         <div className="min-h-[120px] w-full flex-1">
           <TimeChart timestamps={ts} series={chartSeries} maxPoints={600} className="h-full w-full" />
@@ -69,6 +109,7 @@ export function TrafficModule({ ctx }: { ctx: OverviewCtx }) {
 /** ④ 站点分级：recharts 柱状（性能已按 chart-theme 调优） */
 export function TiersModule({ ctx }: { ctx: OverviewCtx }) {
   const { stats, groups, onHide, onNavigate } = ctx;
+  const [mode, setMode] = useViewMode('tiers', 'bar');
   const okN = stats?.req?.ok || 0;
   const failN = stats?.req?.fail || 0;
 
@@ -87,6 +128,10 @@ export function TiersModule({ ctx }: { ctx: OverviewCtx }) {
   }, [groups]);
 
   const maxSites = Math.max(1, ...data.map((d) => d.sites));
+  const siteSlices = useMemo(() => data.map((d) => ({ label: d.name, value: d.sites, color: d.color })), [data]);
+  const aliveSlices = useMemo(() => data.map((d) => ({ label: d.name, value: d.alive, color: d.color })), [data]);
+  const totalSites = data.reduce((a, d) => a + d.sites, 0);
+  const totalAlive = data.reduce((a, d) => a + d.alive, 0);
 
   return (
     <ModuleShell
@@ -95,29 +140,44 @@ export function TiersModule({ ctx }: { ctx: OverviewCtx }) {
       bodyClass="p-3"
       onHide={() => onHide('tiers')}
       actions={
-        <button type="button" onClick={() => onNavigate('groups')} className="btn-apple-ghost text-[11px]">
-          查看站点
-        </button>
+        <>
+          <ViewModeSwitch mode={mode} onChange={setMode} modes={['bar', 'column', 'donut']} />
+          <button type="button" onClick={() => onNavigate('groups')} className="btn-apple-ghost text-[11px]">
+            查看站点
+          </button>
+        </>
       }
     >
-      <div className="space-y-2.5">
-        {data.map((d) => (
-          <div key={d.name} className="space-y-1">
-            <div className="flex items-baseline justify-between text-[12px]">
-              <span className="font-medium text-ink">{d.name}</span>
-              <span className="font-mono text-[11px] tabular-nums text-muted">
-                {fmtInt(d.sites)} 站 · {fmtInt(d.alive)} 活号
-              </span>
-            </div>
-            <div className="flex h-2 gap-1 overflow-hidden rounded-full bg-elevated">
-              <div
-                className="h-full rounded-full"
-                style={{ width: `${(d.sites / maxSites) * 100}%`, background: d.color, opacity: 0.9 }}
-              />
-            </div>
+      {mode === 'donut' ? (
+        <DonutView rows={siteSlices} fmt={fmtInt} centerLabel="站点总数" centerValue={fmtInt(totalSites)} />
+      ) : mode === 'column' ? (
+        <div className="space-y-2">
+          <ColumnView rows={siteSlices} fmt={fmtInt} />
+          <div className="flex flex-wrap items-center justify-between gap-1 border-t border-hairline/50 pt-1 text-[9.5px] text-muted">
+            <span>柱高 = 站点数</span>
+            <span className="font-mono tabular-nums">活号合计 {fmtInt(totalAlive)}</span>
           </div>
-        ))}
-      </div>
+        </div>
+      ) : (
+        <div className="space-y-2.5">
+          {data.map((d) => (
+            <div key={d.name} className="space-y-1">
+              <div className="flex items-baseline justify-between text-[12px]">
+                <span className="font-medium text-ink">{d.name}</span>
+                <span className="font-mono text-[11px] tabular-nums text-muted">
+                  {fmtInt(d.sites)} 站 · {fmtInt(d.alive)} 活号
+                </span>
+              </div>
+              <div className="flex h-2 gap-1 overflow-hidden rounded-full bg-elevated">
+                <div
+                  className="h-full rounded-full"
+                  style={{ width: `${(d.sites / maxSites) * 100}%`, background: d.color, opacity: 0.9 }}
+                />
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
       <div className="mt-3 flex items-center gap-3 border-t border-hairline/60 pt-2 text-[10.5px] text-muted">
         <span>累计成功 {fmtInt(okN)}</span>
         <span>失败 {fmtInt(failN)}</span>

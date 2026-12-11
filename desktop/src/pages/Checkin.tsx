@@ -24,6 +24,8 @@ import { fmtClock, fmtCompact, fmtInt, pct } from '../lib/format';
 import type {
   BgJobState,
   CheckinAutoConfig,
+  CheckinDist,
+  CheckinSitesResponse,
   CheckinSiteRow,
   CheckinStatusResponse,
   ManualCheckinRow,
@@ -36,6 +38,7 @@ import {
   SegmentedControl,
   StatCard,
 } from '../components/Controls';
+import { BarView, ColumnView, DonutView, ViewModeSwitch } from '../components/overview/ModuleViews';
 import { RandomCheckinAndPythonRescueCard } from '../components/AdvancedPanels';
 
 export function CheckinPage({
@@ -78,6 +81,10 @@ export function CheckinPage({
   const [siteQ, setSiteQ] = useState('');
   const [siteTotal, setSiteTotal] = useState(0);
   const [sites, setSites] = useState<CheckinSiteRow[]>([]);
+  /** 后端给出的全量站点分布（只在 offset==0 时返回），用于画图表 */
+  const [siteDist, setSiteDist] = useState<CheckinDist | null>(null);
+  /** 分布图展示形态 */
+  const [distView, setDistView] = useState<'bar' | 'column' | 'donut'>('bar');
 
   const loadStatus = useCallback(async () => {
     try {
@@ -90,11 +97,13 @@ export function CheckinPage({
 
   const loadSites = useCallback(async () => {
     try {
-      const d = await api<{ total: number; data: CheckinSiteRow[] }>(
+      const d = await api<CheckinSitesResponse>(
         `/api/checkin/sites?filter=${encodeURIComponent(siteFilter)}&offset=${siteOffset}&limit=120&q=${encodeURIComponent(siteQ.trim())}`
       );
       setSiteTotal(d.total || 0);
       setSites(d.data || []);
+      // dist 只在首屏给出；翻页时不要把它清空，图表继续显示全量分布
+      if (d.dist) setSiteDist(d.dist);
     } catch {
       /* ignore */
     }
@@ -297,6 +306,15 @@ export function CheckinPage({
   const completionPct = totalSites > 0 ? Math.min(100, pct(doneSites, totalSites)) : 0;
 
   const distributionData = useMemo(() => {
+    // 优先用后端给的全量分布（28,809 站），拿不到时才退回当前分页统计
+    if (siteDist) {
+      return [
+        { key: 'all', name: '今日已签', count: siteDist.done, color: '#10b981' },
+        { key: 'todo', name: '今日待跑', count: siteDist.todo, color: '#f59e0b' },
+        { key: 'skip', name: '今日跳过', count: siteDist.skip, color: '#64748b' },
+        { key: 'fail', name: '上次失败', count: siteDist.fail, color: '#f43f5e' },
+      ];
+    }
     let done = 0;
     let skip = 0;
     let fail = 0;
@@ -313,7 +331,14 @@ export function CheckinPage({
       { key: 'skip', name: '今日跳过', count: skip, color: '#64748b' },
       { key: 'fail', name: '上次失败', count: fail, color: '#f43f5e' },
     ];
-  }, [sites]);
+  }, [siteDist, sites]);
+
+  /** 通用图形视图用的切片 */
+  const distSlices = useMemo(
+    () => distributionData.map((d) => ({ label: d.name, value: d.count, color: d.color })),
+    [distributionData]
+  );
+  const distTotal = useMemo(() => distSlices.reduce((a, s) => a + s.value, 0), [distSlices]);
 
   return (
     <div className="space-y-4">
@@ -555,16 +580,40 @@ export function CheckinPage({
       {/* Middle Row: Status Distribution Chart + Live Run Stream */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1fr_1.45fr]">
         <div className="apple-card flex flex-col overflow-hidden">
-          <div className="flex items-center justify-between border-b border-hairline/70 px-4 py-3">
-            <div>
+          <div className="flex items-center justify-between gap-2 border-b border-hairline/70 px-4 py-3">
+            <div className="min-w-0">
               <h3 className="text-[14px] font-semibold text-ink">当前清单状态分布</h3>
-              <p className="text-[11.5px] text-muted">基于当前页 {fmtInt(sites.length)} 个站点状态统计</p>
+              <p className="truncate text-[11.5px] text-muted">
+                {siteDist
+                  ? `全部 ${fmtInt(siteTotal)} 个站点状态统计`
+                  : `基于当前页 ${fmtInt(sites.length)} 个站点状态统计`}
+              </p>
             </div>
-            <CalendarCheck size={16} className="text-violet-500" />
+            <div className="flex shrink-0 items-center gap-2">
+              <SegmentedControl<'bar' | 'column' | 'donut'>
+                options={[
+                  { value: 'bar', label: '柱状' },
+                  { value: 'column', label: '竖排' },
+                  { value: 'donut', label: '环形' },
+                ]}
+                value={distView}
+                onChange={setDistView}
+              />
+              <CalendarCheck size={16} className="text-violet-500" />
+            </div>
           </div>
           <div className="h-[220px] p-4">
-            {!sites.length ? (
+            {!distributionData.some((d) => d.count > 0) ? (
               <EmptyState title="暂无站点状态数据" desc="加载 checkin_config.json 后展示分布" />
+            ) : distView === 'donut' ? (
+              <DonutView
+                rows={distSlices}
+                fmt={fmtInt}
+                centerLabel="站点总数"
+                centerValue={fmtInt(distTotal)}
+              />
+            ) : distView === 'column' ? (
+              <ColumnView rows={distSlices} fmt={fmtInt} />
             ) : (
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart data={distributionData} margin={{ top: 8, right: 10, left: -18, bottom: 0 }} barCategoryGap="28%">

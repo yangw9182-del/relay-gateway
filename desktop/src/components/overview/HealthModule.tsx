@@ -1,12 +1,15 @@
 import { useMemo } from 'react';
 import { fmtCompact, pct } from '../../lib/format';
+import { useViewMode } from '../../lib/view-mode';
 import { Pill } from '../Controls';
 import { ModuleShell } from './ModuleShell';
+import { BarView, ColumnView, DonutView, ViewModeSwitch } from './ModuleViews';
 import type { OverviewCtx } from './shared';
 
 /** ⑤ 健康度与出口分布：成功率环形 + 地区 Top 5 */
 export function HealthModule({ ctx }: { ctx: OverviewCtx }) {
   const { stats, onHide, onNavigate } = ctx;
+  const [mode, setMode] = useViewMode('health', 'bar');
   const t = stats?.totals;
   const p = stats?.pool;
   const ck = stats?.checkin;
@@ -25,6 +28,11 @@ export function HealthModule({ ctx }: { ctx: OverviewCtx }) {
 
   const countries = useMemo(() => (p?.countries || []).slice(0, 5), [p?.countries]);
   const maxCountry = Math.max(1, ...countries.map((c) => c.n || 0));
+  const countrySlices = useMemo(
+    () => countries.map((c) => ({ label: c.code || '??', value: c.n || 0 })),
+    [countries]
+  );
+  const regionPalette = ['#0ea5e9', '#6366f1', '#8b5cf6', '#06b6d4', '#10b981'];
 
   return (
     <ModuleShell
@@ -33,9 +41,12 @@ export function HealthModule({ ctx }: { ctx: OverviewCtx }) {
       bodyClass="flex h-full flex-col justify-between gap-3 p-4"
       onHide={() => onHide('health')}
       actions={
-        <Pill tone={healthScore >= 85 ? 'ok' : healthScore >= 55 ? 'warn' : 'bad'}>
-          {totalReq > 0 ? `成功 ${rate.toFixed(1)}%` : `站点 ${siteRatio.toFixed(0)}%`}
-        </Pill>
+        <>
+          <ViewModeSwitch mode={mode} onChange={setMode} modes={['bar', 'column', 'donut']} />
+          <Pill tone={healthScore >= 85 ? 'ok' : healthScore >= 55 ? 'warn' : 'bad'}>
+            {totalReq > 0 ? `成功 ${rate.toFixed(1)}%` : `站点 ${siteRatio.toFixed(0)}%`}
+          </Pill>
+        </>
       }
     >
       <div className="flex flex-wrap items-center gap-x-4 gap-y-3">
@@ -102,6 +113,16 @@ export function HealthModule({ ctx }: { ctx: OverviewCtx }) {
             当前共 {fmtCompact(p?.alive)} 个可用节点（国内 {fmtCompact(p?.cn)} · 海外{' '}
             {fmtCompact(p?.foreign)}）
           </p>
+        ) : mode === 'donut' ? (
+          <DonutView
+            rows={countrySlices}
+            fmt={fmtCompact}
+            centerLabel="可用节点"
+            centerValue={fmtCompact(p?.alive)}
+            palette={regionPalette}
+          />
+        ) : mode === 'column' ? (
+          <ColumnView rows={countrySlices} fmt={fmtCompact} palette={regionPalette} />
         ) : (
           countries.map((c) => (
             <div key={c.code || 'unknown'} className="flex items-center gap-2 text-[11.5px]">

@@ -83,6 +83,15 @@ fn build_client(proxy: Option<&str>) -> anyhow::Result<reqwest::Client> {
         .pool_idle_timeout(Duration::from_secs(45))
         .pool_max_idle_per_host(8)
         .tcp_keepalive(Duration::from_secs(60))
+        // ── HTTP/2 指纹对齐（不更换 TLS 栈时能做到的部分）──
+        // Chrome 用 6MB 初始流窗口 + 自适应流控，h2 默认只有 64KB。这个差异
+        // 会被部分 WAF 当作"非浏览器客户端"信号；而且 64KB 窗口在长上下文
+        // 大响应时会反复等窗口，吞吐也更差。两边都受益。
+        .http2_adaptive_window(true)
+        .http2_initial_stream_window_size(6 * 1024 * 1024)
+        .http2_initial_connection_window_size(15 * 1024 * 1024)
+        // HTTP/1.1 头名保持小写（与 Chrome 一致）——这是 hyper 默认行为，
+        // 不要调 `.http1_title_case_headers()`（那个会把头名变成 Title-Case）。
         // 不继承系统代理：走不走代理由配置逐组决定
         .no_proxy();
     if let Some(p) = proxy {
@@ -90,6 +99,24 @@ fn build_client(proxy: Option<&str>) -> anyhow::Result<reqwest::Client> {
     }
     Ok(b.build()?)
 }
+
+/// 指纹能力清单：给 `/api/settings/masking` 与文档用的自述。
+///
+/// 说明一件容易被误解的事：**TLS 握手指纹（JA3/JA4）本进程无法伪造**。
+/// reqwest 走 rustls，ClientHello 的扩展顺序、曲线偏好、ALPS 等都是编译期固定的，
+/// 改不了。所以"浏览器模式"能做到的是 HTTP 层自洽（UA / Sec-CH-UA / Sec-Fetch /
+/// Accept-Encoding / 头顺序 / HTTP2 窗口），让站点在应用层看起来像 Chrome；
+/// 若某站直接校验 JA3，只有换 BoringSSL 级客户端（rquest/impit）才能绕过，
+/// 那是替换整个 HTTP 栈的量级，不在本进程范围内。
+pub const FINGERPRINT_CAPS: &[(&str, &str)] = &[
+    ("ua_pool", "按账号稳定分配 Chrome 大版本，UA/sec-ch-ua 自洽"),
+    ("client_hints", "sec-ch-ua / sec-ch-ua-mobile / sec-ch-ua-platform"),
+    ("fetch_metadata", "sec-fetch-site / sec-fetch-mode / sec-fetch-dest / priority"),
+    ("encoding", "accept-encoding 只声明本端可解：gzip, deflate, br"),
+    ("http2", "自适应流控 + 6MB 流窗口 + 15MB 连接窗口（对齐 Chrome）"),
+    ("sdk_mode", "非浏览器模式带全套 x-stainless-*（lang/os/arch/runtime/timeout/retry-count）"),
+    ("tls_ja3", "不支持：rustls 指纹固定，需要 BoringSSL 级客户端"),
+];
 
 /// 一次上游调用的请求参数。
 pub struct UpstreamRequest<'a> {
@@ -214,6 +241,15 @@ fn build_headers(req: &UpstreamRequest<'_>) -> HeaderMap {
         put(&mut h, "sec-ch-ua", &hint);
         put(&mut h, "sec-ch-ua-mobile", "?0");
         put(&mut h, "sec-ch-ua-platform", "\"Windows\"");
+        // 补全 fetch 元数据组与压缩编码声明。Chrome 对普通 fetch/XHR 一律带 sec-fetch-* 三件套，
+        // 缺了反而比多带更显眼：新版 WAF 会拿 sec-fetch-* 做"是不是真浏览器"的判定。
+        // accept-encoding 只声明本端真能解的 gzip/deflate/br，不谎报 zstd —— 谎报会让上游回
+        // zstd 而本端解不开，整条链路直接报错。
+        put(&mut h, "accept-encoding", "gzip, deflate, br");
+        put(&mut h, "sec-fetch-site", "same-origin");
+        put(&mut h, "sec-fetch-mode", "cors");
+        put(&mut h, "sec-fetch-dest", "empty");
+        put(&mut h, "priority", "u=1, i");
     } else {
         let (ver, pyver) = (&req.sdk_version.0, &req.sdk_version.1);
         put(&mut h, "user-agent", &format!("OpenAI/Python {ver}"));

@@ -313,6 +313,24 @@ export interface CheckinStatusResponse {
   recent: CheckinRecord[];
 }
 
+export interface CheckinDist {
+  done: number;
+  todo: number;
+  skip: number;
+  fail: number;
+}
+
+/** `/api/checkin/sites` 响应；`dist` 只在 offset==0 时给出（全量 2.8 万站分布） */
+export interface CheckinSitesResponse {
+  total: number;
+  offset: number;
+  limit: number;
+  returned: number;
+  filter: string;
+  dist?: CheckinDist | null;
+  data: CheckinSiteRow[];
+}
+
 export interface CheckinSiteRow {
   name: string;
   base_url?: string;

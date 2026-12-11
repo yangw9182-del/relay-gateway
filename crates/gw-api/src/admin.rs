@@ -1462,12 +1462,27 @@ pub async fn checkin_sites(
         .clamp(1, 500);
 
     let mut matched: Vec<Value> = Vec::new();
+    // 全量状态分布：只在首屏（offset==0）算一次，与 filter 无关。
+    // 这样前端画的是全部 2.8 万站的分布，而不是当前分页那 120 条。
+    let want_dist = offset == 0;
+    let (mut d_done, mut d_todo, mut d_skip, mut d_fail) = (0usize, 0usize, 0usize, 0usize);
     for s in cfg.sites.iter() {
         let st = state.sites.get(&s.name);
         // 快照在手，直接判，不必每站回状态仓库抢一次锁
         let skip = gw_runtime::checkin::should_skip_site(&state, &s.name, now_s, &today);
         let ok = st.map(|v| v.ok);
         let done_today = st.is_some_and(|v| v.done_on(&today));
+        if want_dist {
+            if skip {
+                d_skip += 1;
+            } else if done_today {
+                d_done += 1;
+            } else if ok == Some(false) {
+                d_fail += 1;
+            } else {
+                d_todo += 1;
+            }
+        }
         let bal = st.and_then(|v| v.balance).unwrap_or(0.0);
         let is_big = bal > 500_000.0;
         let keep = match filter.as_str() {
@@ -1512,12 +1527,18 @@ pub async fn checkin_sites(
         }
     }
     let page: Vec<Value> = matched.into_iter().skip(offset).take(limit).collect();
+    let dist = if want_dist {
+        json!({ "done": d_done, "todo": d_todo, "skip": d_skip, "fail": d_fail })
+    } else {
+        Value::Null
+    };
     Json(json!({
         "total": cfg.sites.len(),
         "offset": offset,
         "limit": limit,
         "returned": page.len(),
         "filter": filter,
+        "dist": dist,
         "data": page,
     }))
     .into_response()
@@ -2366,7 +2387,65 @@ pub async fn run_checkin(
         targets.push(site.clone());
     }
     let total = targets.len();
-    let results = ctx.checkin.run(&targets, dry, concurrency).await;
+    let mut results = ctx.checkin.run(&targets, dry, concurrency).await;
+    // 单站点失败重试（带退避）。
+    //
+    // 之前一次 20s 超时就记失败，直接吃 30min 冷却：网络抖一下、站点慢一拍
+    // 就等于当天白签一次，误杀率很高。这里只对"瞬态失败"补两次重试：
+    // - 验证码失败 / 永久拒绝（is_captcha / is_hopeless）不重试，重打只会
+    //   让站点更不高兴；
+    // - 其余瞬态（超时、连接重置、5xx、429）退避 1.2s / 3s 后重试；
+    // - 重试并发砍到 min(4, concurrency)，避免补刀阶段又形成一波突发；
+    // - 每站最多 3 次机会，且只在 dry=false 时进行。
+    let mut retried = 0usize;
+    if !dry {
+        for round in 0..2usize {
+            let retry_names: Vec<String> = results
+                .iter()
+                .filter(|(_, r)| !r.ok)
+                .filter(|(_, r)| {
+                    !gw_runtime::checkin::is_captcha(&r.message)
+                        && !gw_runtime::checkin::is_hopeless(&r.message)
+                        // 凭据类失败（密码错/账号失效）重试无意义，
+                        // 重打反而会把 cred_n 推到 3 次死标记
+                        && !r.message.contains("登录失败")
+                        && gw_runtime::checkin::is_transient(&r.message)
+                })
+                .map(|(n, _)| n.clone())
+                .collect();
+            if retry_names.is_empty() {
+                break;
+            }
+            let retry_sites: Vec<_> = targets
+                .iter()
+                .filter(|s| retry_names.iter().any(|n| n == &s.name))
+                .cloned()
+                .collect();
+            if retry_sites.is_empty() {
+                break;
+            }
+            retried += retry_sites.len();
+            tokio::time::sleep(std::time::Duration::from_millis(if round == 0 {
+                1200
+            } else {
+                3000
+            }))
+            .await;
+            let again = ctx
+                .checkin
+                .run(&retry_sites, false, concurrency.min(4).max(1))
+                .await;
+            // 用重试结果覆盖原结果（成功了就翻成 ok，仍然失败保留最新原因）
+            for (name, r) in again {
+                if let Some(slot) = results.iter_mut().find(|(n, _)| *n == name) {
+                    slot.1 = r;
+                }
+            }
+            if results.iter().all(|(_, r)| r.ok) {
+                break;
+            }
+        }
+    }
     let ok = results.iter().filter(|(_, r)| r.ok).count();
     let save_err = ctx
         .checkin_state
@@ -2379,6 +2458,7 @@ pub async fn run_checkin(
         "skipped": skipped,
         "success": ok,
         "failed": total.saturating_sub(ok),
+        "retried": retried,
         "dry": dry,
         "state_error": save_err,
         "results": results.into_iter().map(|(n, r)| json!({
@@ -3247,6 +3327,12 @@ pub async fn get_masking(State(ctx): State<Ctx>) -> Response {
         "enabled": ctx.masking_enabled(),
         "masked_requests": ctx.mask_stats.masked_requests.load(std::sync::atomic::Ordering::Relaxed),
         "masked_items": ctx.mask_stats.masked_items.load(std::sync::atomic::Ordering::Relaxed),
+        // 防风控能力自述：前端「设置 · 隐私与伪装」直接渲染这张表，
+        // 让用户清楚哪几层是真的在伪装、哪一层（JA3）做不到。
+        "fingerprint": gw_runtime::upstream::FINGERPRINT_CAPS
+            .iter()
+            .map(|(k, v)| json!({ "key": k, "desc": v }))
+            .collect::<Vec<_>>(),
     }))
     .into_response()
 }
