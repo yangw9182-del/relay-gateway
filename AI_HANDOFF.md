@@ -789,6 +789,43 @@ Model 类错误摘 30 分钟，账号被隔离（无余额 / 连续 5·8 次失�
 
 ---
 
+### 4.17 v0.2.5 发布验收（Release 已产出、本机已复验）
+
+**版本链路**：本地 `b412b18`（功能 30 文件）→ 远端 `8b911a2`；本地 `5ffc66a`（`chore(release): v0.2.5`，5 文件）→ 远端 `96dab62`。远端 main HEAD = `96dab62`，父 `8b911a2`，父 `e4f0ff1`。本地 SHA 与远端不同、内容一致（远端提交由 REST API 创建，见 §3）。
+
+**CI**：打 tag `v0.2.5`（`POST /git/refs`，sha `96dab62`）后 run **`48856760074`**（event `push` / head_branch `v0.2.5`）**completed/success**，13 步全绿含「打包 NSIS 安装程序」「附到 Release」。同 sha 的 main run `48856034480`、上一提交 `8b911a2` 的 `48855344694` 也都 success。
+
+**Release**（id `478736651`，name `v0.2.5`）资产：
+- `relay-gateway-v0.2.5-windows-x64.zip` — **31,160,102 B**
+- `RelayGateway-v0.2.5-Setup.exe` — **14,466,329 B**
+
+解压后：`gw-cli.exe` 15,557,632 B / `relay-gateway.exe` 20,060,160 B（FileVersion+ProductVersion = 0.2.5）/ Setup.exe 14,466,329 B（0.2.5）/ README.md 16,521 B。`gw-cli.exe` 无版本资源属正常。
+
+**下载踩坑（重要）**：GitHub API asset 下载（`Accept: application/octet-stream`）拿到的 zip **被截断**（27,964,928 B ≠ 31,160,102 B）。改用浏览器直链 `https://github.com/yangw9182-del/relay-gateway/releases/download/v0.2.5/relay-gateway-v0.2.5-windows-x64.zip` + `curl.exe -sL --max-time 900 --retry 3 --retry-all-errors` 一次成功。Setup.exe 走 API 下载正常。
+
+**验收（全绿）**：
+| 项 | 结果 |
+|---|---|
+| `check`（解压版 + 部署位各一次） | `配置 OK：16532 组，3230 个模型名，入口密钥 已设置` |
+| `roundtrip`（解压版 + 部署位各一次） | `往返差异 0 处` |
+| 空载 WorkingSet（8799，新二进制） | 12 次采样 5s 间隔 = 0.29~0.48 MB（门槛 6,115,328 B）；`PrivateMemorySize64` 179,666,944 → 179,576,832 稳定不增 |
+| `/api/health` | `{"ok":true,"engine":"rust","version":"0.2.5"}` |
+| `/api/groups?q=sensenova` | `pace_acct:true / pool_shared:true / free:false`（外层键 `total/offset/limit/data`，行主键 `id`） |
+| `/api/groups/sensenova` | 含 `max_inflight` / `max_group_inflight`（None = 未设上限） |
+| `/api/sys/storage` | caps 2 文件 700,633 B；inventory 7,297,121 B；backups 94 文件 393,176,893 B `purgeable_files:0`（上轮 1.64 GB 瘦身成果保持） |
+| `/api/checkin/status` | `sites=28809 ok_today=1979`，`meta:null`（自动循环未开，正常） |
+| `/api/models` | count = 1283 |
+| 代理链路 | `claude-4.6-opus` 200；`glm-5.3` 6 并发全 200（wall 3.6s，0.79~3.49s，节流/发车槽不阻塞）；`gpt-4o-mini` 走 openrouter 上游全网络失败（环境网络问题，非网关 bug） |
+
+**部署覆盖状态**：
+- `target\release\{gw-cli.exe, relay-gateway.exe}` = v0.2.5（已覆盖）。
+- `%LOCALAPPDATA%\RelayGateway\gw-cli.exe` = 15,557,632 B（已覆盖，复验 check/roundtrip 全绿）。
+- `%LOCALAPPDATA%\RelayGateway\relay-gateway.exe` **仍为 v0.2.4**（19,791,360 B）：被运行中的桌面端 **pid 16056**（监听 8788，StartTime 2026/12/12 0:09:50）独占，`Copy-Item -Force` 报 `being used by another process`。升级需先停该进程（用户在用 8788，须征得同意）。
+
+**运行态**：8787 = 生产 Python `smart_gateway.py` pid **9916**（绝不能动；checkpoint 里记的 10108 已过期，以实时探测为准）；8788 = 桌面版 v0.2.4 pid 16056；8799 调试已关。
+
+---
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
