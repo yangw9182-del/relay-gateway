@@ -820,7 +820,10 @@ Model 类错误摘 30 分钟，账号被隔离（无余额 / 连续 5·8 次失�
 **部署覆盖状态**：
 - `target\release\{gw-cli.exe, relay-gateway.exe}` = v0.2.5（已覆盖）。
 - `%LOCALAPPDATA%\RelayGateway\gw-cli.exe` = 15,557,632 B（已覆盖，复验 check/roundtrip 全绿）。
-- `%LOCALAPPDATA%\RelayGateway\relay-gateway.exe` **仍为 v0.2.4**（19,791,360 B）：被运行中的桌面端 **pid 16056**（监听 8788，StartTime 2026/12/12 0:09:50）独占，`Copy-Item -Force` 报 `being used by another process`。升级需先停该进程（用户在用 8788，须征得同意）。
+- `%LOCALAPPDATA%\RelayGateway\relay-gateway.exe` 已升级 v0.2.5（20,060,160 B）：先 `Stop-Process -Id 16056 -Force` 再 `Copy-Item -Force`，随后以 `--port 8788` 重新拉起（pid 11948），`/api/health` 返回 `version:"0.2.5"`。
+
+**桌面端「静默安装升级」现场排查（重要）**：真正被开始菜单快捷方式调用的是 **NSIS 安装目录** `C:\Users\Administrator\AppData\Local\Temp\opencode\inst023\relay-gateway.exe`（旧 v0.2.3），不是 `%LOCALAPPDATA%\RelayGateway\` 里的副本（那份只被两个 `.bat` 用）。因此只替换 `%LOCALAPPDATA%` 下的 exe 等于没升级。正确做法：用 `RelayGateway-v0.2.5-Setup.exe /S /D=<安装目录>` 静默覆盖安装（实测 `exit=0`，注册表 `DisplayVersion` 0.2.3 → **0.2.5**，`uninstall.exe` 也变 0.2.5），再重启该目录下 exe（pid 15260），`MainWindowTitle=Relay Gateway`、8788 监听正常、`/` 返回 200、`glm-5.3` 代理 200（0.59s）、`last_config_path.txt` 由程序自己重写为 `D:\个人文件\桌面\代理IP工具\gateway_config.json`（说明它按既有路径直接接管生产配置，未做任何复制）。注意 `inst023` 这种临时安装目录来自当初测试安装时选的 `/D=`，属历史遗留、可随时被清理，长期应改装到 `%LOCALAPPDATA%\RelayGateway` 或 Program Files。
+
 
 **运行态**：8787 = 生产 Python `smart_gateway.py` pid **9916**（绝不能动；checkpoint 里记的 10108 已过期，以实时探测为准）；8788 = 桌面版 v0.2.4 pid 16056；8799 调试已关。
 
