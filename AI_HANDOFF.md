@@ -2,8 +2,8 @@
 
 > 适用对象：接手本仓库继续开发、调试、部署或 UI 完善的后续 AI 助手。
 > 仓库路径：`D:\个人文件\桌面\代理IP工具\rust_gateway`
-> 当前基线：`main` @ `21a1da6`（GitHub Actions Run `48745568395` 云端编译成功并已部署，见 §4.6）
-> **`88b1537` 在 `c5bbaa6` 基础上补完了 GAP_MATRIX 最后两项：真·流式 Realtime WebSocket 与内嵌 `models.dev` 定价目录（可一键更新）**；`e4f0f81` 修掉了账本在「无 db 文件」时定价计数丢失的 bug 并补测试，详见 §4.4。**`83eb872`（§4.5）是八大块 42 项大改：CPU 热路径优化、调用历史、免费优先、模块化首页/多图表、`images/edits`、`/api/show`、路由解释、OTLP、mimalloc。**`affbbb3` + `21a1da6`（§4.6）是第二轮 CPU/RAM 深化：字节级 stats/models 缓存、`picker::alive_counts_bulk`、有界代理客户端、mimalloc 常驻调优。**
+> 当前基线：`main` @ `534f4ac`（前端首页模块八向缩放 + 内容自适应，见 §4.7；**尚未云端编译/部署**，本轮推送时 GitHub 443 全部超时，待网络恢复后补 CI）
+> **`88b1537` 在 `c5bbaa6` 基础上补完了 GAP_MATRIX 最后两项：真·流式 Realtime WebSocket 与内嵌 `models.dev` 定价目录（可一键更新）**；`e4f0f81` 修掉了账本在「无 db 文件」时定价计数丢失的 bug 并补测试，详见 §4.4。**`83eb872`（§4.5）是八大块 42 项大改：CPU 热路径优化、调用历史、免费优先、模块化首页/多图表、`images/edits`、`/api/show`、路由解释、OTLP、mimalloc。**`affbbb3` + `21a1da6`（§4.6）是第二轮 CPU/RAM 深化：字节级 stats/models 缓存、`picker::alive_counts_bulk`、有界代理客户端、mimalloc 常驻调优。**`534f4ac`（§4.7）是首页 14 个模块的八向自由缩放 + 内部内容自适应重排。**
 > 默认部署运行目录：`C:\Users\Administrator\AppData\Local\RelayGateway\`
 > 主要可执行文件：
 > - 桌面版（内嵌完整 Web 控制台）：`C:\Users\Administrator\AppData\Local\RelayGateway\relay-gateway.exe`（19,720,704 字节）
@@ -358,6 +358,58 @@ $exe = "C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe"
   - `proxy/forward`：200 / 2.0ms，`running=false, bind=127.0.0.1:8890`。
   - 存量接口全 200：`series 1.3ms`、`stats/matrix 3.0ms`、`tokentrend 25.0ms`、`routing/explain 4.2ms`、`calls/history 11.7ms`、`health 3.8ms`、`ui 1.4ms`。
 - 备注：冒烟结束时报 `WS after smoke=275,484,672`，这是**一次性压测全部 1.6 万组明细 + 大量 Value 树**留下的 mimalloc 已归还页未及时反映到 WorkingSet 的瞬时值（进程随即被 kill），非稳态占用；稳态仍以空载 5 次采样为准。
+
+---
+
+### 4.7 首页模块八向缩放 + 内容自适应重排（`534f4ac`，纯前端）
+
+用户原话诉求：**“首页的那些模块，要做成大小可自由调，就像 Windows 视窗一样，然后里面的内容，会根据这个大小自动排版。”**
+本轮只动 `desktop/src/**`，Rust 业务逻辑零改动；11 个文件 268 增 / 69 删。
+
+**1. 八向缩放（`pages/Overview.tsx`）**
+- `resizeConfig={{ handles: ['se'] }}` → `['n','s','e','w','ne','nw','se','sw']`（RGL 2.4.0 新 API），实测每个 `.react-grid-item` 都有 8 个 handle。
+- 工具条文案改为「拖拽标题栏可重排 · 四边与四角均可缩放」。
+- `useGridStyles()` 注入的 `#rg-grid-tweaks` 重写：handle 默认 `opacity:0`，`:hover` / `.react-resizable-resizing` 才 `opacity:1`；四边中点 handle 关掉默认三角、改成 accent 色圆角亮条（n/s 26×3px，e/w 3×26px）；拖动/缩放时 `z-index:30` + `box-shadow:0 12px 32px rgb(0 0 0/.18)` + `outline:1px solid accent/.4`。
+
+**2. 全部断点统一 12 栅格（`lib/dashboard.ts`）**
+- 根因：RGL 断点判的是**栅格容器宽度**而非视口。真实桌面窗口 1340px 扣侧栏后容器约 1090px，直接落到 md（原 8 列）；调试浏览器 1000px 时容器 719px 落 sm（原 4 列）——同一模块只剩 171px，环形图被挤成竖排单字、KPI 卡裁数值。
+- `COLS: {12,8,4,2}` → **`{lg:12, md:12, sm:12, xs:12}`**；`defaultLayouts()` 改为 `const clone = () => lg.map(it => ({...it})); return { lg, md: clone(), sm: clone(), xs: clone() }`（不再做降列换算）。
+- `refit()` 函数体保留但**已无调用方**（注释说明：将来给手机等超窄屏单独降列时，仍要用「货架式重排行」而不是「等比缩 x/w」，后者会产生横向冲突导致 RGL 把模块整体下推、表现为视觉交叉错位）。
+- `LS_KEY` → **`'rg.dashboard.v3'`**，让 v2 里被写坏的错误布局整体作废。
+
+**3. 默认布局重排（`MODULES`）**
+- 硬约束一：**RGL 不允许行间留空洞**——同列模块的 `y`/`h` 必须严格首尾相接，否则下一行会被整体下推，表现成「签到概览 / 免费模型 / 成本估算」交叉错位。
+- 硬约束二：**模块实际宽度 < ~230px（<4 栅格）时内部内容必然溢出**——所有 `minW` 抬到 ≥4，`ops` 抬到 6。
+- 最终 14 个模块坐标：`hero (0,0,12,5)` · `kpi (0,5,12,5)` · `traffic (0,10,7,10)` · `health (7,10,5,10)` · `tiers (0,20,6,11)` · `hot (6,20,6,11)` · `calls (0,31,7,8)` · `connect (7,31,5,8)` · `checkinCal (0,39,4,9)` · `modelRank (4,39,4,9)` · `failRank (8,39,4,9)` · `ops (0,48,12,6)` · `freeQuota (0,54,6,8)` · `cost (6,54,6,8)`；`minH` 一律按「最小宽度下内容的自然高度」定。
+- 流量趋势给 7 栅格、健康度给 5 栅格（而非 8/4）：1000px 视口下 4/12 只有 232px，健康度标题「健康度与出口分布」会被截断，5/12 ≈ 293px 才完整。
+- 常用运维铺满整行（12 栅格）：内部是 auto-fit 多列按钮，窄到 5 栅格（293px）时按钮折三行要 400px+；铺满后可 5~6 列并排、两排即收。
+
+**4. 内容自适应**
+- `KpiModule.tsx`：`ResizeObserver` 监听容器 `clientWidth < 620` 切紧凑档；根节点 `grid h-full auto-rows-min content-start overflow-auto` + `grid-cols-[repeat(auto-fit,minmax(132px,1fr))]`（紧凑档 `104px`、`gap-2`）。132px 一档保证 719px 容器正好放下 5 张（5×132+4×12=708）。文案缩短为「活跃站点 / 托管账号 / 可用模型 / 代理出口 / 今日签到」，托管账号跳转修正为 `onNavigate('accounts')`。
+- `Controls.tsx::StatCard` 新增 `compact?: boolean`：根改 `relative flex min-w-0 flex-col overflow-hidden`（紧凑 `px-3 py-2.5`）；标题 `truncate`、图标 `shrink-0`（紧凑 `h-6 w-6` / 12.5px）；数值 `whitespace-nowrap`（紧凑 19px / 常规 23px），保证「7747 / 1.7 万」不折行；hint 改 `mt-1.5 line-clamp-2 text-[11px] leading-snug`。
+- `HealthModule.tsx`：外层 `flex items-center gap-4` → `flex flex-wrap items-center gap-x-4 gap-y-3`；右栏 `min-w-0 flex-1` → `min-w-[132px] flex-1`，三行 `justify-between` 加 `gap-2`、标签 `truncate`、值 `shrink-0 whitespace-nowrap`；地区行 `w-8`/`w-11` → `min-w-[2rem]`/`min-w-[2.5rem] shrink-0`（解决竖排单字）。
+- `OpsModule.tsx`：`grid grid-cols-2` → `grid-cols-[repeat(auto-fit,minmax(140px,1fr))]`。
+- `ExtraModules.tsx`：签到概览 / 成本估算的两个 `grid grid-cols-2` → `grid-cols-[repeat(auto-fit,minmax(104px,1fr))]`；失败诊断行首 `w-20 shrink-0` → `w-14 shrink-0 sm:w-20`。
+- `HotModule.tsx`：站点行右侧数值块 `w-20 shrink-0` → `w-14 shrink-0 sm:w-20`。
+
+**5. 流量趋势图随模块高度伸缩**
+- `TimeChart.tsx`：`height` 由必填改**可选**（不传 = 跟随父容器）；新增 `fixedH`（0 表示跟随容器）、`measureH()`；`ResizeObserver` 回调改为**同时**比较宽和高，只有宽高都变化才 `setSize({width, height})`；两处 `style={{height}}` → `style={height ? { height } : undefined}`。
+- `TrafficModule.tsx`：写死 `height={196}` → `<div className="min-h-[120px] w-full flex-1"><TimeChart className="h-full w-full" /></div>`。
+
+**6. 顺带修掉的前端致命 bug（`lib/api.ts`）**
+- 子组件 `useEffect` 早于 `initGatewayBridge` 执行时 `base` 还是空串，所有请求打到 8788 端口 → 全站无数据。新增 `detectGatewayBase()` 同步推导 base（取 `window.location.origin`，本地调试时回落到 8799），并自动 `GET /api/session` 取入口密钥 → `setEntryKey`（尊重 `rg.nokey` 开关）。
+
+**本轮验证（2026-12-11，debug 8799，视口 1000×700，产物 `index-Dov_Zbin.js`）**
+- 默认布局：14 个模块、`overlaps: []`、**0 处溢出**、每模块 `handles: 8`、`docH = 2344px`、console 0 error。
+- 实测尺寸：hero 719×178@248,104 · kpi 719×178@248,294 · 流量 414×368@248,484 · 健康度 293×368@674,484 · 站点分级 354×406@248,864 · 热门 353×406@614,864 · 最近调用 414×292@248,1282 · 客户端接入 293×292@674,1282 · 签到概览 232×330@248,1586 · 模型热度 231×330@492,1586 · 失败诊断 232×330@735,1586 · 常用运维 719×216@248,1928 · 免费模型 354×292@248,2156 · 成本估算 353×292@614,2156。
+- 八向缩放实测：拖 `-w` → 流量模块 x 248→370 / w 414→292；拖 `-s` → h 368→482；拖 `-se` 把 KPI 缩到 475px → 自动降为 4 列（110.55px/卡）并切紧凑档（卡片高 115px）。三个预设（运维 / 成本 / 极简）切换后均 0 处溢出。
+- `npm run build`（tsc + vite）通过；`cargo build -p gw-cli`（debug）通过，Rust 侧无改动。
+
+**踩坑记录（后续接手必看）**
+- `browser.navigate` **没有** `ignoreCache` 参数（只有 `browser.reload` 有）；刷新要靠 `?t=<Date.now()>` 破缓存。
+- **绝不要**用 `(Get-Content -Raw) -replace ... | Set-Content` 改含中文的 tsx，会把中文写坏；改中文文案只能用编辑工具或 Python UTF-8 脚本。
+- 改 `dashboard.ts` 布局后必须 `localStorage.removeItem('rg.dashboard.v3')` 再看，否则读的是旧布局。
+- 重建 `gw-cli` 前必须先 kill 在跑的进程，否则链接报 `拒绝访问 (os error 5)`。
 
 
 ---
