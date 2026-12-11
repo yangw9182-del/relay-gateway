@@ -1,5 +1,6 @@
 //! 协议层：对外暴露 axum 路由（OpenAI 兼容转发 + 管理 API + 内嵌控制台）。
 
+pub mod callhist;
 pub mod admin;
 pub mod app;
 pub mod backup_sync;
@@ -73,6 +74,7 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/settings/wildcard", post(admin::set_wildcard))
         .route("/settings/masking", get(admin::get_masking).post(admin::set_masking))
         .route("/settings/routing", get(admin::get_routing_policy).post(admin::set_routing_policy))
+        .route("/routing/explain", get(admin::routing_explain))
         .route("/keys", get(admin::keys_list))
         .route("/keys/new", post(admin::create_key))
         .route("/keys/{id}/toggle", post(admin::toggle_key))
@@ -95,6 +97,9 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/caps/probe", post(admin::caps_probe))
         .route("/calls", get(admin::calls_list))
         .route("/calls/clear", post(admin::calls_clear))
+        .route("/calls/history", get(admin::calls_history).delete(admin::calls_history_clear))
+        .route("/calls/history/config", post(admin::calls_history_config))
+        .route("/calls/export", get(admin::calls_export))
         .route("/proxy/rebind", post(admin::proxy_rebind))
         .route("/proxy/blacklist", post(admin::proxy_blacklist))
         .route("/proxy/forward", get(admin::proxy_forward_status).post(admin::proxy_forward_toggle))
@@ -161,7 +166,8 @@ pub fn router(ctx: Ctx) -> Router {
         // C3 Ollama 本地兼容协议
         .route("/tags", get(protocols_ext::ollama_tags))
         .route("/chat", post(protocols_ext::ollama_chat_or_generate))
-        .route("/generate", post(protocols_ext::ollama_chat_or_generate));
+        .route("/generate", post(protocols_ext::ollama_chat_or_generate))
+        .route("/show", post(protocols_ext::ollama_show));
 
     let openai = Router::new()
         .route("/models", get(relay::models))
@@ -177,6 +183,7 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/audio/transcriptions", post(protocols_ext::audio_passthrough))
         .route("/audio/translations", post(protocols_ext::audio_passthrough))
         .route("/images/generations", post(global_chat))
+        .route("/images/edits", post(global_images_edits))
         .fallback(openai_fallback);
 
     Router::new()
@@ -218,13 +225,35 @@ async fn global_chat(State(ctx): State<Ctx>, headers: HeaderMap, body: Bytes) ->
     relay::chat_completions(&ctx, None, &headers, body).await
 }
 
+/// `POST /v1/images/edits`：带图片文件的编辑端点。
+/// 客户端几乎都用 `multipart/form-data`，此时按原始字节透传（不重编码图片）；
+/// 少数客户端用 JSON（图片为 URL）时退回普通 JSON 转发。
+async fn global_images_edits(State(ctx): State<Ctx>, headers: HeaderMap, body: Bytes) -> Response {
+    if body.len() > MAX_PAYLOAD {
+        return api_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "invalid_request_error",
+            format!("请求体 {} 字节，超过上限 {MAX_PAYLOAD}", body.len()),
+        );
+    }
+    let is_multipart = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.starts_with("multipart/"));
+    if is_multipart {
+        relay::relay_multipart_passthrough(&ctx, None, &headers, body, "images/edits").await
+    } else {
+        relay::chat_completions(&ctx, None, &headers, body).await
+    }
+}
+
 /// `/v1/*` 未命中：给出明确 404，别让站点首页 HTML 混进 JSON 客户端。
 async fn openai_fallback(uri: Uri) -> Response {
     api_error(
         StatusCode::NOT_FOUND,
         "not_found",
         format!(
-            "{} 未实现；本网关支持 /v1/chat/completions、/v1/responses、/v1/messages、/v1/completions、/v1/embeddings、/v1/rerank、/v1/models",
+            "{} 未实现；本网关支持 /v1/chat/completions、/v1/responses、/v1/messages、/v1/completions、/v1/embeddings、/v1/rerank、/v1/models、/v1/images/generations、/v1/images/edits",
             uri.path()
         ),
     )
@@ -326,6 +355,17 @@ async fn entry_fallback(State(ctx): State<Ctx>, req: Request) -> Response {
     }
     if rest == "rerank" || rest.ends_with("/rerank") {
         return relay::passthrough_for_group(&ctx, Some(&gid), &headers, body, "rerank").await;
+    }
+    if rest == "images/edits" || rest.ends_with("/images/edits") {
+        let is_multipart = headers
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.starts_with("multipart/"));
+        if is_multipart {
+            return relay::relay_multipart_passthrough(&ctx, Some(&gid), &headers, body, "images/edits")
+                .await;
+        }
+        return relay::chat_completions(&ctx, Some(&gid), &headers, body).await;
     }
 
     // 组根路径 POST = 客户端把 base_url 当聊天地址；/v1/chat/completions 也走这里

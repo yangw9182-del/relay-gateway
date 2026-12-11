@@ -42,6 +42,8 @@ pub struct RoutingPolicyConfig {
     pub hedge_max_bytes: usize,
     /// 竞速对冲延迟（毫秒）
     pub hedge_delay_ms: u64,
+    /// 免费优先：含免费模型声明的组在同等条件下获得 3 倍权重
+    pub free_first: bool,
 }
 
 impl Default for RoutingPolicyConfig {
@@ -54,6 +56,7 @@ impl Default for RoutingPolicyConfig {
             ttft_fallback_secs: 10,
             hedge_max_bytes: 0,
             hedge_delay_ms: 800,
+            free_first: false,
         }
     }
 }
@@ -67,6 +70,7 @@ impl RoutingPolicyConfig {
             || self.ttft_fallback_secs != 10
             || self.hedge_max_bytes > 0
             || self.hedge_delay_ms != 800
+            || self.free_first
     }
 }
 

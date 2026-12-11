@@ -26,6 +26,19 @@ use tauri::{Emitter, Manager};
 const APP_TITLE: &str = "Relay Gateway";
 const DEFAULT_PORT: u16 = 8788;
 
+/// 桌面端同样用 mimalloc：Tauri 前端 + 后台内核同进程，堆更省更稳。
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// 工作线程数：`RELAY_GATEWAY_WORKERS` 覆盖，限制 1..=64，默认 `fallback`。
+fn worker_threads(fallback: usize) -> usize {
+    std::env::var("RELAY_GATEWAY_WORKERS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|n| (1..=64).contains(n))
+        .unwrap_or(fallback)
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct GatewayInfo {
@@ -361,7 +374,7 @@ fn main() -> anyhow::Result<()> {
         .name("gw-server".into())
         .spawn(move || {
             let rt = match tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(3)
+                .worker_threads(worker_threads(3))
                 .enable_all()
                 .build()
             {

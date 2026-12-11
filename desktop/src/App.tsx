@@ -27,6 +27,7 @@ import { SubscriptionsPage } from './pages/Subscriptions';
 import { ClientsPage } from './pages/Clients';
 import { ModelsPage } from './pages/Models';
 import { LogsPage } from './pages/Logs';
+import { CallHistoryPage } from './pages/CallHistory';
 import { PoolPage } from './pages/Pool';
 import { CheckinPage } from './pages/Checkin';
 import { EcosystemPage } from './pages/Ecosystem';
@@ -56,6 +57,15 @@ export default function App() {
   const [miniMode, setMiniMode] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [ready, setReady] = useState(false);
+  /** 轮询间隔（毫秒），可配 3/5/10/30s；localStorage 持久化 */
+  const [pollMs, setPollMs] = useState<number>(() => {
+    const n = Number(localStorage.getItem('rg.poll') || 0);
+    return [3000, 5000, 10000, 30000].includes(n) ? n : 5000;
+  });
+  const changePoll = useCallback((ms: number) => {
+    setPollMs(ms);
+    localStorage.setItem('rg.poll', String(ms));
+  }, []);
 
   const toastSeq = useRef(1);
   const toast = useCallback((msg: string, kind: 'ok' | 'warn' | 'bad' = 'ok') => {
@@ -131,9 +141,9 @@ export default function App() {
       if (document.hidden) return;
       void loadStats();
       if (view === 'overview' && !miniMode) void loadSeries(seriesWin);
-    }, 5000);
+    }, pollMs);
     return () => clearInterval(id);
-  }, [ready, view, miniMode, seriesWin, loadStats, loadSeries]);
+  }, [ready, view, miniMode, seriesWin, pollMs, loadStats, loadSeries]);
 
   const askKey = useCallback(() => {
     setSheet({
@@ -385,6 +395,7 @@ export default function App() {
               {view === 'clients' && <ClientsPage onToast={toast} onAskKey={askKey} />}
               {view === 'models' && <ModelsPage onToast={toast} onAskKey={askKey} />}
               {view === 'logs' && <LogsPage calls={stats?.calls || []} />}
+              {view === 'callhistory' && <CallHistoryPage onToast={toast} />}
               {view === 'pool' && (
                 <PoolPage
                   hmsIpMode={stats?.settings?.hms_ip_mode}
@@ -428,6 +439,17 @@ export default function App() {
             <span className="tabular-nums">
               {syncTs ? `同步于 ${fmtClock(syncTs)}` : '等待首帧'}
             </span>
+            <select
+              value={pollMs}
+              onChange={(e) => changePoll(Number(e.target.value))}
+              title="刷新频率"
+              className="h-5 rounded border border-hairline/70 bg-transparent px-1 font-mono text-[10.5px] text-muted outline-none hover:text-ink"
+            >
+              <option value={3000}>3s</option>
+              <option value={5000}>5s</option>
+              <option value={10000}>10s</option>
+              <option value={30000}>30s</option>
+            </select>
           </footer>
         </main>
       </div>

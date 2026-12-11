@@ -90,6 +90,9 @@ pub struct GroupView {
     pub models_url: String,
     /// 模型清单（与内容相同的其它组共享同一个实例）
     pub models: Arc<GroupModels>,
+    /// 该组是否声明了免费模型（`:free` / `-free` / `_free` 尾巴）。
+    /// 供「同一模型免费额度优先」加权使用；不参与 `to_config()`，不影响配置文件。
+    pub has_free_models: bool,
 }
 
 impl GroupView {
@@ -121,6 +124,13 @@ impl GroupView {
         names.retain(|n| !n.trim().is_empty());
         names.sort();
         names.dedup();
+        let has_free_models = names
+            .iter()
+            .any(|n| gw_core::model::is_free_model(n))
+            || inv
+                .as_ref()
+                .map(|m| m.keys().any(|k| gw_core::model::is_free_model(k)))
+                .unwrap_or(false);
 
         let mut known_keys = key_set(names.iter().map(|s| s.as_str()));
 
@@ -156,6 +166,7 @@ impl GroupView {
             chat_url,
             models_url,
             models,
+            has_free_models,
         }
     }
 

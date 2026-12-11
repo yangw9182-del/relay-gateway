@@ -291,6 +291,15 @@ pub fn is_pseudo_model(m: &str) -> bool {
     s.contains('*') || s.contains('|') || s.starts_with('~')
 }
 
+/// 该模型写法是否命中「免费额度」标记：`:free` / `-free` / `_free` 结尾。
+///
+/// 注意 `model_key()` 会把这个尾巴剥掉，所以同一模型的 `xxx` 与 `xxx:free`
+/// 归一后是同一个 key —— 这正是「同一模型（忽略别名）共享免费额度」的基础。
+pub fn is_free_model(m: &str) -> bool {
+    let s = m.trim().to_ascii_lowercase();
+    s.ends_with(":free") || s.ends_with("-free") || s.ends_with("_free")
+}
+
 /// `models` 字段健壮化：历史数据里出现过把整数写进该字段的情况。
 pub fn as_model_list(v: Option<&serde_json::Value>) -> Vec<String> {
     match v {
@@ -354,6 +363,18 @@ mod tests {
         assert_eq!(model_key("~z-ai/glm-latest"), "glmlatest");
         assert_eq!(model_key("glm-4.6:free"), "glm46");
         assert_eq!(model_key("glm-4.6-free"), "glm46");
+    }
+
+    #[test]
+    fn 免费标记识别与归一化归并() {
+        assert!(is_free_model("glm-4.6:free"));
+        assert!(is_free_model("deepseek-v4.1-flash-free"));
+        assert!(is_free_model("vendor/model:FREE"));
+        assert!(!is_free_model("gpt-4o"));
+        assert!(!is_free_model("free-tier-model"));
+        // 关键性质：同模型带/不带 free 尾巴归一后是同一个 key
+        assert_eq!(model_key("glm-4.6:free"), model_key("glm-4.6"));
+        assert_eq!(model_key("deepseek-v4.1-flash-free"), model_key("deepseek-v4.1-flash"));
     }
 
     #[test]

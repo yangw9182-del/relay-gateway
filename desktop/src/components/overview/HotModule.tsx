@@ -1,0 +1,124 @@
+import { useMemo } from 'react';
+import { ChevronRight } from 'lucide-react';
+import { fmtInt, fmtMs, pct } from '../../lib/format';
+import { EmptyState, Pill } from '../Controls';
+import { ModuleShell } from './ModuleShell';
+import type { OverviewCtx } from './shared';
+
+/** ⑥ 热门调度模型 Top 6 / 高速主力站点 Top 6 */
+export function HotModule({ ctx, mode }: { ctx: OverviewCtx; mode?: 'hot' | 'sites' }) {
+  const { stats, groups, onHide, onNavigate, onInspect } = ctx;
+
+  const hotRoutes = useMemo(
+    () => [...(stats?.routes || [])].sort((a, b) => (b.attempts || 0) - (a.attempts || 0)).slice(0, 6),
+    [stats?.routes]
+  );
+  const maxHot = Math.max(1, ...hotRoutes.map((r) => r.attempts || 0));
+
+  const topFastSites = useMemo(
+    () =>
+      [...groups]
+        .filter((g) => g.enabled && g.alive > 0)
+        .sort((a, b) => {
+          const score = (x: typeof a) => (x.tier === 'fast' ? 3 : x.tier === 'normal' ? 2 : 1);
+          return score(b) - score(a) || (b.alive || 0) - (a.alive || 0);
+        })
+        .slice(0, 6),
+    [groups]
+  );
+
+  const showHot = mode ? mode === 'hot' : hotRoutes.length > 0;
+
+  return (
+    <ModuleShell
+      title={showHot ? '热门调度模型 Top 6' : '高速主力站点 Top 6'}
+      sub={showHot ? '按实际尝试路由次数排序' : '点击任意站点可打开详情抽屉'}
+      bodyClass="p-2.5"
+      onHide={() => onHide('hot')}
+      actions={
+        <button
+          type="button"
+          onClick={() => onNavigate(showHot ? 'models' : 'groups')}
+          className="btn-apple-ghost text-[11.5px]"
+        >
+          查看全部 <ChevronRight size={13} />
+        </button>
+      }
+    >
+      {showHot ? (
+        hotRoutes.length === 0 ? (
+          <EmptyState title="还没有路由记录" desc="发起请求后这里会显示最常被调度的模型" />
+        ) : (
+          <div className="space-y-2.5 p-1">
+            {hotRoutes.map((r) => {
+              const okr = pct(r.ok || 0, r.attempts || 1);
+              const pa = r.primary_attempts || 0;
+              const oa = r.other_attempts || 0;
+              const pRate = pa > 0 ? `${pct(r.primary_ok || 0, pa).toFixed(0)}%` : '—';
+              const oRate = oa > 0 ? `${pct(r.other_ok || 0, oa).toFixed(0)}%` : '—';
+              const ttft = (r.ttft_avg_ms || 0) > 0 ? `首字 ${fmtMs(r.ttft_avg_ms)}` : '';
+              return (
+                <div key={r.model} className="space-y-1">
+                  <div className="flex items-baseline justify-between gap-2 text-[12px]">
+                    <span className="truncate font-mono font-semibold text-ink" title={r.model}>
+                      {r.model}
+                    </span>
+                    <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted">
+                      {fmtInt(r.attempts)}次 · 总{okr.toFixed(0)}%
+                      {(pa > 0 || oa > 0) && ` · 主${pRate}/其${oRate}`}
+                      {ttft && ` · ${ttft}`}
+                    </span>
+                  </div>
+                  <div className="h-1.5 overflow-hidden rounded-full bg-elevated">
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-sky-500 to-emerald-500"
+                      style={{ width: `${((r.attempts || 0) / maxHot) * 100}%` }}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )
+      ) : topFastSites.length === 0 ? (
+        <EmptyState title="尚未加载站点列表" desc="请先确认配置文件 gateway_config.json 已加载" />
+      ) : (
+        <div className="divide-y divide-hairline/45">
+          {topFastSites.map((g) => {
+            const ratio = pct(g.alive || 0, Math.max(1, g.accounts || 1));
+            return (
+              <button
+                key={g.id}
+                type="button"
+                onClick={() => onInspect(g.id)}
+                className="flex w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left transition hover:bg-elevated/70"
+              >
+                <span
+                  className={`h-2 w-2 shrink-0 rounded-full ${
+                    g.tier === 'fast' ? 'bg-emerald-500' : 'bg-sky-500'
+                  }`}
+                />
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-[12.5px] font-semibold text-ink">{g.name || g.id}</div>
+                  <div className="truncate font-mono text-[11px] text-muted">{g.id}</div>
+                </div>
+                <Pill tone={g.tier === 'fast' ? 'ok' : 'info'}>
+                  {g.tier === 'fast' ? '快速' : g.tier === 'normal' ? '普通' : '可用'}
+                </Pill>
+                <div className="w-20 shrink-0 text-right">
+                  <div className="font-mono text-[11.5px] font-semibold tabular-nums text-ink">
+                    {g.alive} / {g.accounts}
+                  </div>
+                  <div className="mt-0.5 h-1 overflow-hidden rounded-full bg-elevated">
+                    <div className="h-full rounded-full bg-emerald-500" style={{ width: `${ratio}%` }} />
+                  </div>
+                </div>
+                <ChevronRight size={14} className="shrink-0 text-muted/60" />
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </ModuleShell>
+  );
+}

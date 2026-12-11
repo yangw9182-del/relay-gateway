@@ -1,4 +1,12 @@
-export type ThemeId = 'porcelain' | 'graphite' | 'obsidian' | 'midnight' | 'forest';
+export type ThemeId =
+  | 'porcelain'
+  | 'graphite'
+  | 'obsidian'
+  | 'midnight'
+  | 'forest'
+  | 'sakura'
+  | 'sand'
+  | 'nord';
 
 export interface ThemeDef {
   id: ThemeId;
@@ -74,6 +82,42 @@ export const THEMES: ThemeDef[] = [
       accent: '#34D399',
     },
   },
+  {
+    id: 'sakura',
+    name: '樱雾晨光',
+    desc: '浅粉暖调 · 柔和高级',
+    dark: false,
+    preview: {
+      canvas: '#FBF3F5',
+      sidebar: '#FFF7F9',
+      card: '#FFFFFF',
+      accent: '#DB2777',
+    },
+  },
+  {
+    id: 'sand',
+    name: '戈壁暖沙',
+    desc: '米杏纸感 · 长时阅读',
+    dark: false,
+    preview: {
+      canvas: '#F6F1E7',
+      sidebar: '#FBF7EF',
+      card: '#FFFDF8',
+      accent: '#B45309',
+    },
+  },
+  {
+    id: 'nord',
+    name: '北境冷杉',
+    desc: 'Nord 冷蓝 · 极简克制',
+    dark: true,
+    preview: {
+      canvas: '#2E3440',
+      sidebar: '#333A47',
+      card: '#3B4252',
+      accent: '#88C0D0',
+    },
+  },
 ];
 
 const THEME_MAP = new Map(THEMES.map((t) => [t.id, t]));
@@ -92,6 +136,57 @@ export function applyTheme(id: ThemeId): ThemeDef {
   root.classList.toggle('dark', def.dark);
   localStorage.setItem('rg.theme', def.id);
   return def;
+}
+
+/* ── 可访问性偏好：色盲友好色板 / 减少动效 ─────────────────────────── */
+
+export function getColorBlind(): boolean {
+  try {
+    return localStorage.getItem('rg.colorblind') === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function setColorBlind(on: boolean): void {
+  try {
+    localStorage.setItem('rg.colorblind', on ? '1' : '0');
+  } catch {
+    /* ignore */
+  }
+  document.documentElement.dataset.colorblind = on ? '1' : '0';
+}
+
+export function getReduceMotion(): boolean {
+  try {
+    const saved = localStorage.getItem('rg.reducemotion');
+    if (saved !== null) return saved === '1';
+    // 未显式设置时跟随系统偏好
+    return (
+      typeof window !== 'undefined' &&
+      !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function setReduceMotion(on: boolean): void {
+  try {
+    localStorage.setItem('rg.reducemotion', on ? '1' : '0');
+  } catch {
+    /* ignore */
+  }
+  document.documentElement.dataset.reduceMotion = on ? '1' : '0';
+}
+
+/** 启动时一次性应用所有外观与可访问性偏好 */
+export function initAppearance(): ThemeId {
+  const id = getSavedTheme();
+  applyTheme(id);
+  setColorBlind(getColorBlind());
+  setReduceMotion(getReduceMotion());
+  return id;
 }
 
 export function getSavedTheme(): ThemeId {

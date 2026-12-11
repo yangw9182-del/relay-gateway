@@ -72,6 +72,8 @@ pub struct PickCtx {
     pub restrict_gid: Option<String>,
     /// 该模型的站方能力探测快照（`chat_caps.d`）：只在这些组里优先挑。
     pub caps: Option<Arc<Caps>>,
+    /// 免费优先：声明了 `:free`/`-free` 模型的组加权（同模型共享免费额度）。
+    pub free_first: bool,
 }
 
 impl PickCtx {
@@ -88,6 +90,7 @@ impl PickCtx {
             prefer_primary_until: now_millis() + 6000,
             restrict_gid: None,
             caps: None,
+            free_first: false,
         }
     }
 
@@ -338,6 +341,12 @@ pub fn pick(
             if soft {
                 score *= 0.02;
             }
+            // 免费优先：该组声明了 `:free`/`-free` 模型时显著加权。
+            // `model_key` 会剥掉 free 尾巴，因此同模型的免费/付费写法天然归并，
+            // 这里的加权即「同一模型优先用免费额度」。
+            if ctx.free_first && g.has_free_models {
+                score *= 3.0;
+            }
             cands.push(Cand {
                 score,
                 gid: g.id.clone(),
@@ -532,6 +541,206 @@ pub fn alive_accounts(snap: &Snapshot, state: &State, gid: &str, model: &str) ->
             }
         })
         .count()
+}
+
+/// 统计一个组当前的可用账号数（面板用，**不指定模型**的快路径）。
+///
+/// 与 `alive_accounts(.., "")` 语义等价，但完全跳过 `match_model` 的多级正则匹配，
+/// 只做「硬冷却 / 模型黑名单」两项判断。面板每 4 秒对 1.6 万组各算一次时，
+/// 这是 `stats_body` 最大的一块 CPU 开销来源。
+pub fn alive_count_fast(snap: &Snapshot, state: &State, gid: &str) -> usize {
+    let Some(g) = snap.group(gid) else { return 0 };
+    let now = now_millis();
+    g.enabled_accounts()
+        .filter(|(_, acct)| match state.acct_existing(gid, &acct.name) {
+            Some(st) => !st.is_hard_cooled(now),
+            None => true,
+        })
+        .count()
+}
+
+/// `/api/routing/explain` 的单条打分解释。
+///
+/// 只读：不写 `inflight`/`picks`/粘滞，不改变任何调度状态，可以随便点。
+#[derive(Debug, Clone, Default)]
+pub struct ExplainRow {
+    pub gid: String,
+    pub acct: String,
+    pub real_model: String,
+    pub score: f64,
+    pub primary: bool,
+    pub soft: bool,
+    pub declares: bool,
+    pub caps_ok: bool,
+    /// 各因子乘数，按相乘顺序排列，便于前端展开"为什么是它"
+    pub factors: Vec<(&'static str, f64)>,
+    /// 人话说明（命中/排除原因）
+    pub notes: Vec<String>,
+}
+
+/// 解释一次选号：复用 `pick` 的评分公式，但不占用账号，只回前 `limit` 名。
+///
+/// 组顺序取"实测 ok → 声明该模型 → 主力 → 入口"，与 `pick` 的前半段一致；
+/// 之后的排序/收窄由调用方自己看 `score`，因为那是"最后一次决定"，不适合解释。
+pub fn explain(
+    snap: &Snapshot,
+    state: &State,
+    ctx: &mut PickCtx,
+    limit: usize,
+) -> Vec<ExplainRow> {
+    let now = now_millis();
+    let wildcard_on = snap.cfg.wildcard_fallback.unwrap_or(true);
+
+    let mut order: Vec<usize> = Vec::new();
+    let push = |i: usize, order: &mut Vec<usize>| {
+        if !order.contains(&i) {
+            order.push(i);
+        }
+    };
+    if let Some(caps) = ctx.caps.as_ref() {
+        for gid in &caps.ok_sorted {
+            if let Some(i) = snap.path_index.get(gid) {
+                push(*i, &mut order);
+            }
+        }
+    }
+    for i in snap.candidate_groups(&ctx.model) {
+        push(i, &mut order);
+    }
+    for i in &snap.primary_order {
+        push(*i, &mut order);
+    }
+    if let Some(e) = snap.entry_gid {
+        push(e, &mut order);
+    }
+
+    let mut rows: Vec<ExplainRow> = Vec::new();
+    for gi in order {
+        let Some(g) = snap.group_by_idx(gi) else {
+            continue;
+        };
+        if !g.enabled {
+            continue;
+        }
+        let gs = state.group(&g.id);
+        if gs.is_gm_dead(&ctx.mkey) {
+            continue;
+        }
+        let primary_group = snap.is_primary(gi);
+        let inv_hit = g.inv_map(&ctx.model).is_some();
+        for (idx, acct) in g.enabled_accounts() {
+            if ctx.tried.contains(&(g.id.clone(), idx)) {
+                continue;
+            }
+            let Some(real) = g.match_model(&ctx.model, idx, wildcard_on) else {
+                continue;
+            };
+            let declares = inv_hit
+                || g.match_model(&ctx.model, idx, false)
+                    .is_some_and(|_| !g.models.known_keys.is_empty());
+            let st = state.acct_existing(&g.id, &acct.name);
+            let mut notes: Vec<String> = Vec::new();
+            let mut soft = false;
+            if let Some(st) = st.as_ref() {
+                if st.is_hard_cooled(now) {
+                    let hard_until = st.cool_until.load(std::sync::atomic::Ordering::Relaxed);
+                    if primary_group && hard_until.saturating_sub(now) <= ttl::FUNNEL_SOFT * 1000 {
+                        soft = true;
+                        notes.push("硬冷却未冷透，主力垫底接棒".into());
+                    } else {
+                        continue;
+                    }
+                }
+                if st.model_blocked(&ctx.mkey, now) {
+                    continue;
+                }
+                if st.is_rate_cooled(now) {
+                    soft = true;
+                    notes.push("刚被限速，排到队尾".into());
+                }
+            }
+            let st_ref = st.as_ref();
+            let inflight = st_ref
+                .map(|s| s.inflight.load(std::sync::atomic::Ordering::Relaxed))
+                .unwrap_or(0);
+            let health = st_ref.map(|s| s.health_factor()).unwrap_or(0.75);
+            let spd = st_ref.map(|s| s.speed_factor()).unwrap_or(1.0);
+
+            let weight = g.cfg.weight.unwrap_or(1.0).clamp(0.05, 5.0);
+            let speed = g.cfg.speed.unwrap_or(1.0).clamp(0.05, 5.0);
+            let cap = weight * speed;
+            let cong = 1.0 / (1.0 + inflight as f64);
+            let tier_f = if g.cfg.is_primary_tier() { 1.0 } else { 0.4 };
+            let entry_f = if Some(gi) == snap.entry_gid { 2.0 } else { 1.0 };
+            let mut factors: Vec<(&'static str, f64)> = vec![
+                ("cap", cap),
+                ("cong", cong),
+                ("health", health),
+                ("spd", spd),
+                ("tier", tier_f),
+                ("entry", entry_f),
+            ];
+            let mut score = cap * cong * health * spd * tier_f * entry_f;
+            let fails = ctx
+                .acc_fails
+                .get(&(g.id.clone(), idx))
+                .copied()
+                .unwrap_or(0) as f64;
+            if fails > 0.0 {
+                let d = 1.0 + fails * 2.0;
+                score /= d;
+                factors.push(("fails", 1.0 / d));
+                notes.push(format!("本次请求内已失败 {fails} 次"));
+            }
+            let mut caps_ok = false;
+            if let Some(caps) = ctx.caps.as_ref() {
+                if let Some(k) = caps.kind(&g.id) {
+                    let p = k.penalty();
+                    score *= p;
+                    caps_ok = k.is_ok();
+                    factors.push(("caps", p));
+                    if caps_ok {
+                        score *= 1.6;
+                        factors.push(("caps_ok", 1.6));
+                    }
+                }
+            }
+            if soft {
+                score *= 0.02;
+                factors.push(("soft", 0.02));
+            }
+            if ctx.free_first && g.has_free_models {
+                score *= 3.0;
+                factors.push(("free", 3.0));
+                notes.push("该组声明了免费模型，同模型优先白嫖".into());
+            }
+            if declares {
+                notes.push("站方清单声明支持该模型".into());
+            }
+            rows.push(ExplainRow {
+                gid: g.id.clone(),
+                acct: acct.name.clone(),
+                real_model: real,
+                score,
+                primary: primary_group,
+                soft,
+                declares,
+                caps_ok,
+                factors,
+                notes,
+            });
+        }
+        if rows.len() >= limit * 8 {
+            break;
+        }
+    }
+    rows.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    rows.truncate(limit);
+    rows
 }
 
 /// 合并同模型多写法：把声明了同一归一 key 的组归并（供 /v1/models 友好输出）。

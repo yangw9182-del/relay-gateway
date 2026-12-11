@@ -391,6 +391,114 @@ pub async fn calls_clear(State(ctx): State<Ctx>, headers: HeaderMap) -> Response
     Json(json!({"ok": true})).into_response()
 }
 
+/// `GET /api/calls/history` — 持久化调用历史（分页 + 筛选 + 汇总 + 商家列表）。
+pub async fn calls_history(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let cfg = ctx.callhist.config();
+    let mut p = crate::callhist::CallHistQuery {
+        limit: q
+            .get("limit")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(100),
+        offset: q.get("offset").and_then(|s| s.parse().ok()).unwrap_or(0),
+        only_fail: q.get("only_fail").is_some_and(|v| v == "1" || v == "true"),
+        ..Default::default()
+    };
+    p.from = q.get("from").and_then(|s| s.parse().ok());
+    p.to = q.get("to").and_then(|s| s.parse().ok());
+    p.provider = q.get("provider").cloned().filter(|s| !s.trim().is_empty());
+    p.account = q.get("account").cloned().filter(|s| !s.trim().is_empty());
+    p.model = q.get("model").cloned().filter(|s| !s.trim().is_empty());
+    p.status = q.get("status").and_then(|s| s.parse().ok());
+    p.q = q.get("q").cloned().filter(|s| !s.trim().is_empty());
+
+    let mut body = ctx.callhist.query(&p);
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("config".into(), json!({"max_rows": cfg.max_rows}));
+        obj.insert("rows_stored".into(), json!(ctx.callhist.row_count()));
+        obj.insert("ledger_enabled".into(), json!(ctx.ledger.is_enabled()));
+    }
+    Json(body).into_response()
+}
+
+/// `POST /api/calls/history/config` — 开关持久化与保留行数。
+pub async fn calls_history_config(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let enabled = body.get("enabled").and_then(Value::as_bool);
+    let max_rows = body.get("max_rows").and_then(Value::as_u64);
+    if enabled.is_none() && max_rows.is_none() {
+        return Json(json!({"ok": false, "error": "需要 enabled 或 max_rows"})).into_response();
+    }
+    let cur = ctx.callhist.config();
+    let target = enabled.unwrap_or(cur.enabled);
+    if let Err(e) = ctx.callhist.set_enabled(target, max_rows) {
+        return Json(json!({"ok": false, "error": e})).into_response();
+    }
+    if !target {
+        crate::app::trim_working_set();
+    }
+    let cfg = ctx.callhist.config();
+    Json(json!({
+        "ok": true,
+        "enabled": ctx.callhist.is_enabled(),
+        "max_rows": cfg.max_rows,
+        "rows_stored": ctx.callhist.row_count(),
+    }))
+    .into_response()
+}
+
+/// `GET /api/calls/export` — 导出 CSV。
+pub async fn calls_export(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let mut p = crate::callhist::CallHistQuery {
+        limit: q.get("limit").and_then(|s| s.parse().ok()).unwrap_or(50_000),
+        only_fail: q.get("only_fail").is_some_and(|v| v == "1" || v == "true"),
+        ..Default::default()
+    };
+    p.from = q.get("from").and_then(|s| s.parse().ok());
+    p.to = q.get("to").and_then(|s| s.parse().ok());
+    p.provider = q.get("provider").cloned().filter(|s| !s.trim().is_empty());
+    p.account = q.get("account").cloned().filter(|s| !s.trim().is_empty());
+    p.model = q.get("model").cloned().filter(|s| !s.trim().is_empty());
+    p.q = q.get("q").cloned().filter(|s| !s.trim().is_empty());
+    let csv = ctx.callhist.export_csv(&p);
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8")],
+        csv,
+    )
+        .into_response()
+}
+
+/// `DELETE /api/calls/history` — 清空持久化历史。
+pub async fn calls_history_clear(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match ctx.callhist.clear() {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => Json(json!({"ok": false, "error": e})).into_response(),
+    }
+}
+
 /// `GET /api/stats` — 面板主数据源。`lite=1` 省掉逐组明细。
 pub async fn stats(
     State(ctx): State<Ctx>,
@@ -419,14 +527,18 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
         .filter(|g| only_gid.as_deref().is_none_or(|x| g.id == x))
         .collect();
 
-    let (total_acc, enabled_groups, alive_groups) = if lite && only_gid.is_none() {
+    let (total_acc, enabled_groups, alive_groups) = {
+        // 缓存键：配置代次 + 4 秒桶 + 作用域（全部 or 单个 gid）。
+        // 原先只对 `lite && only_gid.is_none()` 生效，导致 /api/stats 的组页与非 lite
+        // 请求每次都全量遍历 1.6 万组 × 每账号一把全局锁，是「调用时 CPU 尖峰」的最大来源。
         let bucket = now / 4000;
+        let scope = only_gid.clone().unwrap_or_default();
         let cached = {
             let guard = ctx.stats_totals_cache.lock();
             guard
                 .as_ref()
-                .filter(|(la, b, _, _, _)| *la == snap.loaded_at && *b == bucket)
-                .map(|(_, _, ta, eg, ag)| (*ta, *eg, *ag))
+                .filter(|(la, b, sc, _, _, _)| *la == snap.loaded_at && *b == bucket && *sc == scope)
+                .map(|(_, _, _, ta, eg, ag)| (*ta, *eg, *ag))
         };
         if let Some(hit) = cached {
             hit
@@ -435,19 +547,11 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
             let eg = groups.iter().filter(|g| g.enabled).count();
             let ag = groups
                 .iter()
-                .filter(|g| g.enabled && picker::alive_accounts(&snap, &ctx.state, &g.id, "") > 0)
+                .filter(|g| g.enabled && picker::alive_count_fast(&snap, &ctx.state, &g.id) > 0)
                 .count();
-            *ctx.stats_totals_cache.lock() = Some((snap.loaded_at, bucket, ta, eg, ag));
+            *ctx.stats_totals_cache.lock() = Some((snap.loaded_at, bucket, scope, ta, eg, ag));
             (ta, eg, ag)
         }
-    } else {
-        let ta: usize = groups.iter().map(|g| g.n_enabled_accounts()).sum();
-        let eg = groups.iter().filter(|g| g.enabled).count();
-        let ag = groups
-            .iter()
-            .filter(|g| g.enabled && picker::alive_accounts(&snap, &ctx.state, &g.id, "") > 0)
-            .count();
-        (ta, eg, ag)
     };
 
     let mut routes: Vec<Value> = {
@@ -693,7 +797,8 @@ fn models_body(ctx: &Ctx, only_gid: Option<&str>) -> Value {
         if only_gid.is_some_and(|x| g.id != x) {
             continue;
         }
-        let alive = picker::alive_accounts(&snap, &ctx.state, &g.id, "");
+        // 模型为空串时 match_model 恒命中，用快路径避免逐账号加锁（等价语义）
+        let alive = picker::alive_count_fast(&snap, &ctx.state, &g.id);
         if alive == 0 {
             continue;
         }
@@ -729,6 +834,8 @@ fn models_body(ctx: &Ctx, only_gid: Option<&str>) -> Value {
             names.dedup();
             let spellings: Vec<&String> = names.iter().filter(|n| **n != best).take(8).collect();
             let exposed = exposed_set.contains(&k);
+            // 免费标记：任一拼写带 :free/-free 即视为免费模型（同 model_key 已归并）
+            let is_free = names.iter().any(|n| gw_core::model::is_free_model(n));
             json!({
                 "key": k,
                 "model": best,
@@ -736,6 +843,7 @@ fn models_body(ctx: &Ctx, only_gid: Option<&str>) -> Value {
                 "spellings_count": names.len(),
                 "accounts_alive": alive,
                 "exposed": exposed,
+                "free": is_free,
             })
         })
         .collect();
@@ -3554,6 +3662,86 @@ pub async fn set_routing_policy(
             .into_response(),
         Err(e) => api_error(StatusCode::BAD_REQUEST, "routing_policy", e),
     }
+}
+
+/// `GET /api/routing/explain?model=xxx&limit=10` — 只读地解释"这个模型会被派给谁"。
+///
+/// 复用 `picker::explain` 的评分公式，但不占号、不写调度状态，面板可以随时点。
+/// 默认关闭全部新特性（`free_first` 只在策略里显式开启时才加权），与生产路由一致。
+pub async fn routing_explain(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let model = q
+        .get("model")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if model.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "routing_explain", "缺少 model 参数");
+    }
+    let limit = q
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(10)
+        .clamp(1, 50);
+
+    let snap = ctx.registry.snapshot();
+    if !snap.any_claims(&model) {
+        return Json(json!({
+            "model": model,
+            "known": false,
+            "rows": [],
+            "note": "全池没有任何组声明支持该模型",
+        }))
+        .into_response();
+    }
+
+    let mut ctxp = picker::PickCtx::new(model.clone(), String::new());
+    ctxp.caps = ctx.caps.for_model(&model);
+    ctxp.restrict_gid = q
+        .get("gid")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(pool) = q.get("pool").map(|s| s.trim().to_lowercase()) {
+        if matches!(pool.as_str(), "fast" | "slow") {
+            ctxp.pool = Some(pool);
+        }
+    }
+    let policy = ctx.routing_policy.get();
+    ctxp.free_first = policy.free_first;
+
+    let rows = picker::explain(&snap, &ctx.state, &mut ctxp, limit);
+    let out: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            json!({
+                "gid": r.gid,
+                "acct": r.acct,
+                "real_model": r.real_model,
+                "score": (r.score * 1000.0).round() / 1000.0,
+                "primary": r.primary,
+                "soft": r.soft,
+                "declares": r.declares,
+                "caps_ok": r.caps_ok,
+                "factors": r.factors.iter().map(|(k, v)| json!({
+                    "name": k,
+                    "mul": (v * 1000.0).round() / 1000.0,
+                })).collect::<Vec<_>>(),
+                "notes": r.notes,
+            })
+        })
+        .collect();
+    Json(json!({
+        "model": model,
+        "known": true,
+        "free_first": policy.free_first,
+        "rows": out,
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize, Default)]

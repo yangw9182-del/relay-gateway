@@ -716,6 +716,10 @@ pub async fn relay_any(
     let rp = ctx.routing_policy.has_custom().then(|| ctx.routing_policy.get());
     let mut use_pseudo_stream = stream && rp.as_ref().is_some_and(|p| p.pseudo_stream);
     let ttft_fallback_secs = rp.as_ref().map(|p| p.ttft_fallback_secs).unwrap_or(10);
+    // 免费优先：仅在用户显式开启时生效（默认 false = 零影响）
+    if rp.as_ref().is_some_and(|p| p.free_first) {
+        ctxp.free_first = true;
+    }
     let node_chain = if effective_gid.is_none() {
         ctx.routing_policy.chain_for_model(&model)
     } else {
@@ -890,7 +894,7 @@ pub async fn relay_any(
                     picker::release(&ctx.state, &picked.gid, &picked.acct_name);
                     ctx.state.req_ok.fetch_add(1, Ordering::Relaxed);
                     ctx.state.bump_series(true);
-                    ctx.state.push_call(gw_runtime::state::CallRecord {
+                    crate::callhist::push(ctx, gw_runtime::state::CallRecord {
                         ts: gw_runtime::state::now_millis(),
                         gid: picked.gid.clone(),
                         model: ctxp.model.clone(),
@@ -1000,7 +1004,7 @@ pub async fn relay_any(
                     picker::report_fail(&ctx.state, &mut ctxp, &picked, ErrKind::Upstream);
                     picker::release(&ctx.state, &picked.gid, &picked.acct_name);
                     pushed_call = true;
-                    ctx.state.push_call(gw_runtime::state::CallRecord {
+                    crate::callhist::push(ctx, gw_runtime::state::CallRecord {
                         ts: gw_runtime::state::now_millis(),
                         gid: picked.gid.clone(),
                         model: ctxp.model.clone(),
@@ -1221,14 +1225,35 @@ pub async fn relay_any(
                 status,
                 detail,
                 ms,
+                retry_after,
             } => {
                 last_kind = kind;
-                let note = format!("{}#{}: {detail}", picked.gid, picked.acct_name);
+                let note = match retry_after {
+                    Some(secs) => format!("{}#{}: {detail}（Retry-After {secs}s）", picked.gid, picked.acct_name),
+                    None => format!("{}#{}: {detail}", picked.gid, picked.acct_name),
+                };
                 tracing::warn!(
                     gid = %picked.gid, acct = %picked.acct_name, status, kind = kind.as_str(),
-                    model = %picked.real_model, wire = wire.as_str(), "上游尝试失败"
+                    model = %picked.real_model, wire = wire.as_str(), retry_after,
+                    "上游尝试失败"
                 );
                 picker::report_fail(&ctx.state, &mut ctxp, &picked, kind);
+                // 上游显式给了 Retry-After：以它为准延长冷却（上限 1 小时），
+                // 避免按固定 RATE_COOL(15s) 提前再打一次，白烧配额与 CPU。
+                if let Some(secs) = retry_after {
+                    if matches!(
+                        kind,
+                        ErrKind::Rate | ErrKind::NoBalance | ErrKind::Upstream | ErrKind::Net
+                    ) {
+                        let st = ctx.state.acct(&picked.gid, &picked.acct_name);
+                        let until =
+                            gw_runtime::state::now_millis() + secs.min(3600) * 1000;
+                        let cur = st.cool_until.load(Ordering::Relaxed);
+                        if until > cur {
+                            st.cool_until.store(until, Ordering::Relaxed);
+                        }
+                    }
+                }
                 ctx.hist.record(&picked.gid, &ctxp.model, false);
                 ctx.hist.record_route(&ctxp.model, is_primary, false, ms);
                 picker::release(&ctx.state, &picked.gid, &picked.acct_name);
@@ -1238,7 +1263,7 @@ pub async fn relay_any(
                     }
                 }
                 pushed_call = true;
-                ctx.state.push_call(gw_runtime::state::CallRecord {
+                crate::callhist::push(ctx, gw_runtime::state::CallRecord {
                     ts: gw_runtime::state::now_millis(),
                     gid: picked.gid.clone(),
                     model: ctxp.model.clone(),
@@ -1316,7 +1341,7 @@ pub async fn relay_any(
                 picker::release(&ctx.state, &picked.gid, &picked.acct_name);
                 ctx.state.req_ok.fetch_add(1, Ordering::Relaxed);
                 ctx.state.bump_series(true);
-                ctx.state.push_call(gw_runtime::state::CallRecord {
+                crate::callhist::push(ctx, gw_runtime::state::CallRecord {
                     ts: gw_runtime::state::now_millis(),
                     gid: picked.gid.clone(),
                     model: ctxp.model.clone(),
@@ -1479,7 +1504,7 @@ pub async fn relay_any(
                 });
                 ctx.state.req_ok.fetch_add(1, Ordering::Relaxed);
                 ctx.state.bump_series(true);
-                ctx.state.push_call(gw_runtime::state::CallRecord {
+                crate::callhist::push(ctx, gw_runtime::state::CallRecord {
                     ts: gw_runtime::state::now_millis(),
                     gid: picked.gid.clone(),
                     model: ctxp.model.clone(),
@@ -1548,7 +1573,7 @@ pub async fn relay_any(
     let detail = attempts.iter().take(6).cloned().collect::<Vec<_>>().join(" | ");
     if !pushed_call {
         let total_ms = t_req.elapsed().as_millis() as u64;
-        ctx.state.push_call(gw_runtime::state::CallRecord {
+        crate::callhist::push(ctx, gw_runtime::state::CallRecord {
             ts: gw_runtime::state::now_millis(),
             gid: effective_gid.unwrap_or("auto").to_string(),
             model: model.clone(),
@@ -1692,9 +1717,88 @@ async fn relay_passthrough(ctx: &Ctx, gid: Option<&str>, headers: &HeaderMap, ra
     if model.is_empty() {
         return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", "缺少 model 字段");
     }
-    if let Err(resp) = check_model_and_consume(ctx, &gate, &model, Wire::Chat) {
+    relay_passthrough_core(ctx, &gate, gid, raw, suffix, "application/json", &model).await
+}
+
+/// multipart/form-data 透传（`/v1/images/edits` 这类带图片文件的端点）。
+///
+/// 只从请求体里挑出 `model` 字段用于选号与鉴权，其余字节（含图片）原样转发，
+/// 避免把二进制图片重新编码成 JSON 造成体积膨胀与精度损失。
+pub async fn relay_multipart_passthrough(
+    ctx: &Ctx,
+    gid: Option<&str>,
+    headers: &HeaderMap,
+    raw: Bytes,
+    suffix: &str,
+) -> Response {
+    let gate = match gate_request(ctx, gid, headers, Wire::Chat) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let content_type = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    if !content_type.starts_with("multipart/") {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            format!("/{suffix} 需要 multipart/form-data 请求体"),
+        );
+    }
+    let model = match multipart_field(&raw, "model") {
+        Some(m) if !m.trim().is_empty() => m.trim().to_string(),
+        _ => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "缺少 model 字段",
+            )
+        }
+    };
+    relay_passthrough_core(ctx, &gate, gid, raw, suffix, &content_type, &model).await
+}
+
+/// 从 multipart 原始字节里取出某个文本字段的值。
+///
+/// 只做定点扫描（`name="field"` → 头结束空行 → 下一个分隔符），不构建完整
+/// multipart 树：图片字段可能几 MB，解析成 `Vec<Part>` 会多一份拷贝。
+fn multipart_field(raw: &[u8], field: &str) -> Option<String> {
+    let needle = format!("name=\"{field}\"");
+    let hay = raw;
+    let pos = find_sub(hay, needle.as_bytes())?;
+    let after = &hay[pos + needle.len()..];
+    // 头部以 \r\n\r\n 结束（兼容裸 \n\n）
+    let sep = find_sub(after, b"\r\n\r\n").map(|p| (p, 4)).or_else(|| find_sub(after, b"\n\n").map(|p| (p, 2)))?;
+    let body = &after[sep.0 + sep.1..];
+    let end = find_sub(body, b"\r\n--")
+        .or_else(|| find_sub(body, b"\n--"))
+        .unwrap_or(body.len());
+    Some(String::from_utf8_lossy(&body[..end]).to_string())
+}
+
+fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn relay_passthrough_core(
+    ctx: &Ctx,
+    gate: &ScopedGate,
+    gid: Option<&str>,
+    raw: Bytes,
+    suffix: &str,
+    content_type: &str,
+    model: &str,
+) -> Response {
+    if let Err(resp) = check_model_and_consume(ctx, gate, model, Wire::Chat) {
         return resp;
     }
+    let model = model.to_string();
 
     let snap = ctx.registry.snapshot();
     let effective_gid = gid.or_else(|| (gate.scoped_groups.len() == 1).then(|| gate.scoped_groups[0].as_str()));
@@ -1727,9 +1831,9 @@ async fn relay_passthrough(ctx: &Ctx, gid: Option<&str>, headers: &HeaderMap, ra
         let resp = client
             .post(&target_url)
             .bearer_auth(&acct.key)
-            .header("content-type", "application/json")
+            .header("content-type", content_type)
             .body(raw.clone())
-            .timeout(Duration::from_secs(60))
+            .timeout(Duration::from_secs(120))
             .send()
             .await;
         picker::release(&ctx.state, &picked.gid, &picked.acct_name);
@@ -1737,10 +1841,16 @@ async fn relay_passthrough(ctx: &Ctx, gid: Option<&str>, headers: &HeaderMap, ra
             Ok(r) => {
                 let st = r.status();
                 if st.is_success() {
+                    let ctype = r
+                        .headers()
+                        .get(axum::http::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("application/json")
+                        .to_string();
                     let body = r.bytes().await.unwrap_or_default();
                     return Response::builder()
                         .status(st)
-                        .header("content-type", "application/json")
+                        .header("content-type", ctype)
                         .header("x-gateway-group", &picked.gid)
                         .body(Body::from(body))
                         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());

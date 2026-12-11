@@ -16,7 +16,7 @@ import { api, post } from '../lib/api';
 import { fmtCompact, fmtHm, fmtInt, fmtMs, pct } from '../lib/format';
 import type { CallItem, MatrixRow, TokenTrendResponse } from '../types';
 import { EmptyState, Pill, SegmentedControl, StatCard } from '../components/Controls';
-import { CallsTable } from './Overview';
+import { CallsTable } from '../components/CallsTable';
 
 export function LogsPage({ calls }: { calls: CallItem[] }) {
   const [tab, setTab] = useState<'matrix' | 'tokens' | 'calls'>('matrix');

@@ -724,6 +724,123 @@ export function GroupBulkSyncCard({
   );
 }
 
+export function RoutingExplainCard({
+  onToast,
+  onAskKey,
+  freeFirst,
+}: {
+  onToast: ToastFn;
+  onAskKey: () => void;
+  freeFirst: boolean;
+}) {
+  const [model, setModel] = useState('gpt-4o-mini');
+  const [pool, setPool] = useState('');
+  const [data, setData] = useState<any>(null);
+  const [busy, setBusy] = useState(false);
+
+  const run = useCallback(async () => {
+    const m = model.trim();
+    if (!m) return;
+    setBusy(true);
+    try {
+      const qs = new URLSearchParams({ model: m, limit: '8' });
+      if (pool) qs.set('pool', pool);
+      setData(await api<any>('/api/routing/explain?' + qs.toString()));
+    } catch (e: any) {
+      const msg = String(e?.message || '查询失败');
+      if (msg.includes('401')) onAskKey();
+      onToast(msg, 'bad');
+    } finally {
+      setBusy(false);
+    }
+  }, [model, pool, onToast, onAskKey]);
+
+  const rows: any[] = data?.rows || [];
+  return (
+    <div className="apple-card space-y-2.5 p-4">
+      <div className="flex items-center gap-2 font-semibold text-ink">
+        <Activity size={15} className="text-violet-500" />
+        <span>路由解释（这个模型会先发给谁）</span>
+      </div>
+      <div className="flex gap-2 text-[12px]">
+        <input
+          value={model}
+          onChange={(e) => setModel(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') void run();
+          }}
+          placeholder="模型名，如 gpt-4o-mini"
+          className="h-8 flex-1 rounded-lg border border-hairline bg-elevated px-2 font-mono text-ink outline-none"
+        />
+        <select
+          value={pool}
+          onChange={(e) => setPool(e.target.value)}
+          className="h-8 rounded-lg border border-hairline bg-elevated px-2 text-ink"
+        >
+          <option value="">全部池</option>
+          <option value="fast">fast 主力</option>
+          <option value="slow">slow 慢池</option>
+        </select>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => void run()}
+          className="btn-apple-primary px-3 py-1 text-[12px] disabled:opacity-50"
+        >
+          {busy ? '计算中' : '解释'}
+        </button>
+      </div>
+      <div className="text-[11px] text-muted">
+        只读预览：按当前调度公式给候选账号打分，不占用任何账号。免费优先当前
+        <span className="mx-1 font-mono">{freeFirst ? '开' : '关'}</span>
+        （与保存后的策略一致）。
+      </div>
+      {data && !data.known && (
+        <div className="rounded-lg border border-hairline bg-elevated p-2 text-[11px] text-muted">
+          全池没有组声明支持该模型。
+        </div>
+      )}
+      {rows.length > 0 && (
+        <div className="overflow-hidden rounded-lg border border-hairline">
+          <table className="w-full text-[11px]">
+            <thead className="bg-elevated text-muted">
+              <tr>
+                <th className="px-2 py-1 text-left font-medium">组 / 账号</th>
+                <th className="px-2 py-1 text-right font-medium">分数</th>
+                <th className="px-2 py-1 text-left font-medium">乘数</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r, i) => (
+                <tr key={i} className="border-t border-hairline align-top">
+                  <td className="px-2 py-1 font-mono text-ink">
+                    <div className="truncate">{r.gid}</div>
+                    <div className="truncate text-muted">{r.acct}</div>
+                    <div className="mt-0.5 flex flex-wrap gap-1">
+                      {r.primary && <span className="rounded bg-sky-500/15 px-1 text-sky-600">主力</span>}
+                      {r.caps_ok && <span className="rounded bg-emerald-500/15 px-1 text-emerald-600">实测OK</span>}
+                      {r.soft && <span className="rounded bg-amber-500/15 px-1 text-amber-600">垫底</span>}
+                      {r.declares && <span className="rounded bg-violet-500/15 px-1 text-violet-600">声明</span>}
+                    </div>
+                  </td>
+                  <td className="px-2 py-1 text-right font-mono text-ink">{r.score}</td>
+                  <td className="px-2 py-1 font-mono text-[10px] text-muted">
+                    {(r.factors || []).map((f: any) => (
+                      <span key={f.name} className="mr-1 whitespace-nowrap">
+                        {f.name}×{f.mul}
+                      </span>
+                    ))}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: ToastFn; onAskKey: () => void }) {
   const [routing, setRouting] = useState<any>({ strategy: 'smart', pseudo_stream: false, ttft_fallback_secs: 10, hedge_max_bytes: 0, hedge_delay_ms: 800, nodes: [] });
   const [bunStatus, setBunStatus] = useState<any>(null);
@@ -829,6 +946,16 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
               onChange={(v) => setRouting({ ...routing, pseudo_stream: v })}
             />
           </div>
+          <div className="flex items-center justify-between text-[12px]">
+            <span className="text-ink">
+              同模型免费优先
+              <span className="ml-1 text-[11px] text-muted">（`:free` 站点加权 3×，默认关）</span>
+            </span>
+            <AppleSwitch
+              checked={!!routing.free_first}
+              onChange={(v) => setRouting({ ...routing, free_first: v })}
+            />
+          </div>
           <button
             type="button"
             className="btn-apple-primary px-3 py-1 text-[12px]"
@@ -844,6 +971,8 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
             保存路由策略
           </button>
         </div>
+
+        <RoutingExplainCard onToast={onToast} onAskKey={onAskKey} freeFirst={!!routing.free_first} />
 
         {/* C2 按需 Bun/JS 插件宿主 */}
         <div className="apple-card space-y-2.5 p-4">

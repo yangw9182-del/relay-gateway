@@ -1,0 +1,363 @@
+import { useEffect, useMemo, useState } from 'react';
+import { ChevronRight } from 'lucide-react';
+import { api } from '../../lib/api';
+import { fmtCompact, fmtCny, fmtInt, fmtMs, pct } from '../../lib/format';
+import { EmptyState, Pill } from '../Controls';
+import { ModuleShell } from './ModuleShell';
+import type { OverviewCtx } from './shared';
+
+/* ──────────────────────────────────────────────────────────────
+ * 懒加载数据源：只在模块被渲染（=用户可见）时才请求，且带 30s 缓存，
+ * 避免模块化首页在多块之间重复打后端。
+ * ────────────────────────────────────────────────────────────── */
+
+interface LedgerAnalytics {
+  enabled: boolean;
+  usd_cny_rate: number;
+  overview: {
+    requests: number;
+    ok_rate: number;
+    prompt_tokens: number;
+    completion_tokens: number;
+    cost_usd: number;
+    cost_cny: number;
+    avg_ttft_ms: number;
+  };
+  by_model: Array<{
+    model: string;
+    requests: number;
+    prompt_tokens: number;
+    completion_tokens: number;
+    cost_usd: number;
+    cost_cny: number;
+    avg_ms: number;
+  }>;
+  by_provider?: Array<{ provider: string; requests: number; ok_count: number; cost_usd: number; cost_cny: number }>;
+  pricing_total?: number;
+}
+
+interface ModelRow {
+  key: string;
+  model: string;
+  spellings?: string[];
+  spellings_count?: number;
+  accounts_alive: number;
+  exposed: boolean;
+  free?: boolean;
+}
+
+let ledgerCache: { at: number; data: LedgerAnalytics | null } = { at: 0, data: null };
+let modelsCache: { at: number; data: ModelRow[] } = { at: 0, data: [] };
+const TTL = 30_000;
+
+function useLedger(on: boolean) {
+  const [data, setData] = useState<LedgerAnalytics | null>(ledgerCache.data);
+  const [loading, setLoading] = useState(false);
+  useEffect(() => {
+    if (!on) return;
+    if (Date.now() - ledgerCache.at < TTL && ledgerCache.data) {
+      setData(ledgerCache.data);
+      return;
+    }
+    setLoading(true);
+    void api<LedgerAnalytics>('/api/usage/ledger')
+      .then((d) => {
+        ledgerCache = { at: Date.now(), data: d };
+        setData(d);
+      })
+      .catch(() => setData(null))
+      .finally(() => setLoading(false));
+  }, [on]);
+  return { data, loading };
+}
+
+function useModels(on: boolean) {
+  const [rows, setRows] = useState<ModelRow[]>(modelsCache.data);
+  useEffect(() => {
+    if (!on) return;
+    if (Date.now() - modelsCache.at < TTL && modelsCache.data.length) {
+      setRows(modelsCache.data);
+      return;
+    }
+    void api<{ count: number; data: ModelRow[] }>('/api/models')
+      .then((d) => {
+        modelsCache = { at: Date.now(), data: d.data || [] };
+        setRows(d.data || []);
+      })
+      .catch(() => setRows([]));
+  }, [on]);
+  return rows;
+}
+
+/** ⑩ 模型热度：按调用量排序（账本） */
+export function ModelRankModule({ ctx }: { ctx: OverviewCtx }) {
+  const { onHide, onNavigate } = ctx;
+  const { data } = useLedger(true);
+  const rows = useMemo(
+    () => [...(data?.by_model || [])].sort((a, b) => b.requests - a.requests).slice(0, 8),
+    [data?.by_model]
+  );
+  const maxReq = Math.max(1, ...rows.map((r) => r.requests));
+
+  return (
+    <ModuleShell
+      title="模型热度"
+      sub={rows.length ? '按账本调用量排序' : '启用用量账本后可见'}
+      bodyClass="p-3"
+      onHide={() => onHide('modelRank')}
+      actions={
+        <button type="button" onClick={() => onNavigate('models')} className="btn-apple-ghost text-[11px]">
+          全部模型 <ChevronRight size={12} />
+        </button>
+      }
+    >
+      {rows.length === 0 ? (
+        <EmptyState title="暂无账本数据" desc="在「生态与账本」里启用量账本后会开始累计" />
+      ) : (
+        <div className="space-y-2">
+          {rows.map((r) => (
+            <div key={r.model} className="space-y-1">
+              <div className="flex items-baseline justify-between gap-2 text-[12px]">
+                <span className="truncate font-mono font-semibold text-ink" title={r.model}>
+                  {r.model}
+                </span>
+                <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-muted">
+                  {fmtCompact(r.requests)} 次 · {fmtMs(r.avg_ms)}
+                </span>
+              </div>
+              <div className="h-1 overflow-hidden rounded-full bg-elevated">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-violet-500 to-sky-500"
+                  style={{ width: `${(r.requests / maxReq) * 100}%` }}
+                />
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </ModuleShell>
+  );
+}
+
+/** ⑪ 失败诊断：最近调用的失败原因分布 */
+export function FailRankModule({ ctx }: { ctx: OverviewCtx }) {
+  const { stats, onHide, onNavigate } = ctx;
+  const rows = useMemo(() => {
+    const acc = new Map<string, number>();
+    for (const c of stats?.calls || []) {
+      if (c.ok) continue;
+      const k = c.err_kind || (c.status ? `HTTP ${c.status}` : '未知');
+      acc.set(k, (acc.get(k) || 0) + 1);
+    }
+    return [...acc.entries()].sort((a, b) => b[1] - a[1]).slice(0, 6);
+  }, [stats?.calls]);
+  const total = rows.reduce((a, r) => a + r[1], 0);
+  const max = Math.max(1, ...rows.map((r) => r[1]));
+
+  return (
+    <ModuleShell
+      title="失败诊断"
+      sub={total > 0 ? `最近窗口共 ${fmtInt(total)} 次失败` : '最近窗口无失败请求'}
+      bodyClass="p-3"
+      onHide={() => onHide('failRank')}
+      actions={
+        <button type="button" onClick={() => onNavigate('callhistory')} className="btn-apple-ghost text-[11px]">
+          调用历史 <ChevronRight size={12} />
+        </button>
+      }
+    >
+      {rows.length === 0 ? (
+        <EmptyState title="没有失败记录" desc="所有请求均成功，或尚未产生流量" />
+      ) : (
+        <div className="space-y-2">
+          {rows.map(([k, n]) => (
+            <div key={k} className="flex items-center gap-2 text-[12px]">
+              <span className="w-20 shrink-0 truncate font-mono text-[11px] text-ink" title={k}>
+                {k}
+              </span>
+              <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-elevated">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-rose-500 to-amber-500"
+                  style={{ width: `${(n / max) * 100}%` }}
+                />
+              </div>
+              <span className="w-9 shrink-0 text-right font-mono tabular-nums text-muted">{n}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </ModuleShell>
+  );
+}
+
+/** ⑫ 签到概览：今日入账 / 异常站点 */
+export function CheckinCalModule({ ctx }: { ctx: OverviewCtx }) {
+  const { stats, ckExtra, onHide, onNavigate } = ctx;
+  const ck = stats?.checkin;
+  const okN = ck?.ok_today || 0;
+  const sites = ck?.sites || 0;
+  const rate = pct(okN, Math.max(1, sites));
+
+  return (
+    <ModuleShell
+      title="签到概览"
+      sub={ck?.running ? '正在后台分批执行…' : '今日自动签到进度'}
+      bodyClass="p-4"
+      onHide={() => onHide('checkinCal')}
+      actions={
+        <button type="button" onClick={() => onNavigate('checkin')} className="btn-apple-ghost text-[11px]">
+          签到中心 <ChevronRight size={12} />
+        </button>
+      }
+    >
+      <div className="space-y-3">
+        <div className="flex items-end justify-between">
+          <div>
+            <div className="text-[22px] font-bold leading-none tracking-tight tabular-nums text-ink">
+              {fmtInt(okN)}
+              <span className="ml-1 text-[13px] font-medium text-muted">/ {fmtInt(sites)}</span>
+            </div>
+            <div className="mt-1 text-[11px] text-muted">已签到站点 / 总站点</div>
+          </div>
+          <Pill tone={(ck?.failing || 0) > 0 ? 'warn' : 'ok'}>
+            {(ck?.failing || 0) > 0 ? `异常 ${ck?.failing}` : '全部正常'}
+          </Pill>
+        </div>
+        <div className="h-1.5 overflow-hidden rounded-full bg-elevated">
+          <div
+            className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-sky-500 transition-all"
+            style={{ width: `${Math.min(100, rate)}%` }}
+          />
+        </div>
+        <div className="grid grid-cols-2 gap-2 text-[11.5px]">
+          <div className="rounded-lg border border-hairline/60 bg-elevated/50 px-2.5 py-1.5">
+            <div className="text-muted">今日入账</div>
+            <div className="font-mono font-semibold tabular-nums text-ink">{fmtCompact(ck?.today_in)}</div>
+          </div>
+          <div className="rounded-lg border border-hairline/60 bg-elevated/50 px-2.5 py-1.5">
+            <div className="text-muted">普通余额</div>
+            <div className="font-mono font-semibold tabular-nums text-ink">
+              {fmtCompact(ckExtra?.normal_tokens ?? ckExtra?.normal_balance)}
+            </div>
+          </div>
+        </div>
+      </div>
+    </ModuleShell>
+  );
+}
+
+/** ⑬ 免费模型：数量与站点覆盖 */
+export function FreeQuotaModule({ ctx }: { ctx: OverviewCtx }) {
+  const { onHide, onNavigate } = ctx;
+  const rows = useModels(true);
+  const freeRows = useMemo(() => rows.filter((r) => r.free), [rows]);
+  const totalAlive = useMemo(() => freeRows.reduce((a, r) => a + (r.accounts_alive || 0), 0), [freeRows]);
+  const top = useMemo(
+    () => [...freeRows].sort((a, b) => (b.accounts_alive || 0) - (a.accounts_alive || 0)).slice(0, 6),
+    [freeRows]
+  );
+  const maxAlive = Math.max(1, ...top.map((r) => r.accounts_alive || 0));
+
+  return (
+    <ModuleShell
+      title="免费模型"
+      sub={`${fmtInt(freeRows.length)} 个免费模型 · ${fmtInt(totalAlive)} 个活号可用`}
+      bodyClass="p-3"
+      onHide={() => onHide('freeQuota')}
+      actions={
+        <button type="button" onClick={() => onNavigate('models')} className="btn-apple-ghost text-[11px]">
+          全部模型 <ChevronRight size={12} />
+        </button>
+      }
+    >
+      {top.length === 0 ? (
+        <EmptyState
+          title="没有声明免费模型"
+          desc="站点配置里以 :free / -free 结尾的模型会出现在这里"
+        />
+      ) : (
+        <div className="space-y-2">
+          {top.map((r) => (
+            <div key={r.key} className="space-y-1">
+              <div className="flex items-baseline justify-between gap-2 text-[12px]">
+                <span className="truncate font-mono font-semibold text-ink" title={r.model}>
+                  {r.model}
+                </span>
+                <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-emerald-600 dark:text-emerald-400">
+                  {fmtInt(r.accounts_alive)} 活号
+                </span>
+              </div>
+              <div className="h-1 overflow-hidden rounded-full bg-elevated">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-teal-400"
+                  style={{ width: `${((r.accounts_alive || 0) / maxAlive) * 100}%` }}
+                />
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </ModuleShell>
+  );
+}
+
+/** ⑭ 成本估算：账本汇总 */
+export function CostModule({ ctx }: { ctx: OverviewCtx }) {
+  const { onHide, onNavigate } = ctx;
+  const { data } = useLedger(true);
+  const ov = data?.overview;
+  const rate = data?.usd_cny_rate || 7.2;
+  const costUsd = ov?.cost_usd || 0;
+  const costCny = ov?.cost_cny || costUsd * rate;
+
+  return (
+    <ModuleShell
+      title="成本估算"
+      sub={data?.enabled ? '基于用量账本与内置价目表' : '账本未启用，仅为估算'}
+      bodyClass="p-4"
+      onHide={() => onHide('cost')}
+      actions={
+        <button type="button" onClick={() => onNavigate('ecosystem')} className="btn-apple-ghost text-[11px]">
+          账本详情 <ChevronRight size={12} />
+        </button>
+      }
+    >
+      <div className="space-y-3">
+        <div>
+          <div className="text-[22px] font-bold leading-none tracking-tight tabular-nums text-ink">
+            {fmtCny(costCny)}
+          </div>
+          <div className="mt-1 font-mono text-[11px] text-muted">
+            ≈ ${costUsd.toFixed(4)} · 汇率 {rate}
+          </div>
+        </div>
+        <div className="grid grid-cols-2 gap-2 text-[11.5px]">
+          <div className="rounded-lg border border-hairline/60 bg-elevated/50 px-2.5 py-1.5">
+            <div className="text-muted">请求数</div>
+            <div className="font-mono font-semibold tabular-nums text-ink">{fmtCompact(ov?.requests)}</div>
+          </div>
+          <div className="rounded-lg border border-hairline/60 bg-elevated/50 px-2.5 py-1.5">
+            <div className="text-muted">成功率</div>
+            <div className="font-mono font-semibold tabular-nums text-ink">
+              {(ov?.ok_rate || 0).toFixed(1)}%
+            </div>
+          </div>
+          <div className="rounded-lg border border-hairline/60 bg-elevated/50 px-2.5 py-1.5">
+            <div className="text-muted">输入 Token</div>
+            <div className="font-mono font-semibold tabular-nums text-ink">{fmtCompact(ov?.prompt_tokens)}</div>
+          </div>
+          <div className="rounded-lg border border-hairline/60 bg-elevated/50 px-2.5 py-1.5">
+            <div className="text-muted">输出 Token</div>
+            <div className="font-mono font-semibold tabular-nums text-ink">
+              {fmtCompact(ov?.completion_tokens)}
+            </div>
+          </div>
+        </div>
+        <div className="flex items-center justify-between border-t border-hairline/60 pt-2 text-[11px] text-muted">
+          <span>价目表 {fmtInt(data?.pricing_total)} 条</span>
+          <span>均首字 {fmtMs(ov?.avg_ttft_ms)}</span>
+        </div>
+      </div>
+    </ModuleShell>
+  );
+}

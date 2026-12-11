@@ -51,3 +51,14 @@ export function fmtHm(ts?: number | null): string {
 export function pct(a: number, b: number): number {
   return b > 0 ? (a / b) * 100 : 0;
 }
+
+/** 人民币金额（自适应精度：小额保留 4 位，大额 2 位） */
+export function fmtCny(n?: number | null): string {
+  if (n == null || Number.isNaN(n)) return '—';
+  const a = Math.abs(n);
+  if (a === 0) return '¥0';
+  if (a < 0.01) return `¥${n.toFixed(4)}`;
+  if (a < 1) return `¥${n.toFixed(3)}`;
+  if (a < 1000) return `¥${n.toFixed(2)}`;
+  return `¥${fmtCompact(n)}`;
+}

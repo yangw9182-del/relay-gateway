@@ -1,0 +1,122 @@
+import { useMemo } from 'react';
+import { fmtCompact, pct } from '../../lib/format';
+import { Pill } from '../Controls';
+import { ModuleShell } from './ModuleShell';
+import type { OverviewCtx } from './shared';
+
+/** ⑤ 健康度与出口分布：成功率环形 + 地区 Top 5 */
+export function HealthModule({ ctx }: { ctx: OverviewCtx }) {
+  const { stats, onHide, onNavigate } = ctx;
+  const t = stats?.totals;
+  const p = stats?.pool;
+  const ck = stats?.checkin;
+  const req = stats?.req;
+  const okN = req?.ok || 0;
+  const failN = req?.fail || 0;
+  const totalReq = okN + failN;
+  const rate = pct(okN, totalReq);
+  const siteRatio = pct(t?.groups_alive || 0, Math.max(1, t?.groups || 1));
+
+  const R = 36;
+  const C = 2 * Math.PI * R;
+  const healthScore = totalReq > 0 ? rate : siteRatio;
+  const dashOffset = C * (1 - Math.min(100, healthScore) / 100);
+  const ringStroke = healthScore >= 85 ? '#10b981' : healthScore >= 55 ? '#f59e0b' : '#ef4444';
+
+  const countries = useMemo(() => (p?.countries || []).slice(0, 5), [p?.countries]);
+  const maxCountry = Math.max(1, ...countries.map((c) => c.n || 0));
+
+  return (
+    <ModuleShell
+      title="健康度与出口分布"
+      sub={totalReq > 0 ? '基于实时调用成功率' : '基于站池存活与出口地域'}
+      bodyClass="flex h-full flex-col justify-between gap-3 p-4"
+      onHide={() => onHide('health')}
+      actions={
+        <Pill tone={healthScore >= 85 ? 'ok' : healthScore >= 55 ? 'warn' : 'bad'}>
+          {totalReq > 0 ? `成功 ${rate.toFixed(1)}%` : `站点 ${siteRatio.toFixed(0)}%`}
+        </Pill>
+      }
+    >
+      <div className="flex items-center gap-4">
+        <div className="relative h-20 w-20 shrink-0">
+          <svg viewBox="0 0 90 90" className="h-full w-full -rotate-90">
+            <circle cx={45} cy={45} r={R} fill="none" stroke="rgba(128,128,145,0.16)" strokeWidth={7.5} />
+            <circle
+              cx={45}
+              cy={45}
+              r={R}
+              fill="none"
+              stroke={ringStroke}
+              strokeWidth={7.5}
+              strokeLinecap="round"
+              strokeDasharray={C}
+              strokeDashoffset={dashOffset}
+            />
+          </svg>
+          <div className="absolute inset-0 flex flex-col items-center justify-center">
+            <b className="text-[16px] font-bold tracking-tight tabular-nums text-ink">
+              {healthScore.toFixed(0)}%
+            </b>
+            <span className="text-[10px] text-muted">{totalReq > 0 ? '成功率' : '活站率'}</span>
+          </div>
+        </div>
+
+        <div className="min-w-0 flex-1 space-y-1.5 text-[12px]">
+          <div className="flex items-center justify-between">
+            <span className="text-muted">通配模型兜底</span>
+            <span className="font-medium text-ink">
+              {stats?.settings?.wildcard_fallback ? '已启用' : '已关闭'}
+            </span>
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="text-muted">代理作用域</span>
+            <span className="font-mono font-medium text-ink">{stats?.settings?.proxy_scope || 'all'}</span>
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="text-muted">异常签到站点</span>
+            <span
+              className={`font-semibold tabular-nums ${
+                (ck?.failing || 0) > 0 ? 'text-rose-500' : 'text-emerald-500'
+              }`}
+            >
+              {(ck?.failing || 0) > 0 ? `${ck?.failing} 站` : '无异常'}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <div className="space-y-2 border-t border-hairline/60 pt-3">
+        <div className="flex items-center justify-between text-[11px] font-semibold text-muted">
+          <span>活跃代理地区 Top 5</span>
+          <button
+            type="button"
+            onClick={() => onNavigate('pool')}
+            className="text-sky-500 hover:underline"
+          >
+            管理出口 →
+          </button>
+        </div>
+        {countries.length === 0 ? (
+          <p className="text-[11.5px] text-muted">
+            当前共 {fmtCompact(p?.alive)} 个可用节点（国内 {fmtCompact(p?.cn)} · 海外{' '}
+            {fmtCompact(p?.foreign)}）
+          </p>
+        ) : (
+          countries.map((c) => (
+            <div key={c.code || 'unknown'} className="flex items-center gap-2 text-[11.5px]">
+              <span className="w-8 font-mono font-semibold text-ink">{c.code || '??'}</span>
+              <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-elevated">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-sky-500 to-indigo-500"
+                  style={{ width: `${Math.max(4, ((c.n || 0) / maxCountry) * 100)}%` }}
+                />
+              </div>
+              <span className="w-11 text-right font-mono tabular-nums text-muted">{fmtCompact(c.n)}</span>
+            </div>
+          ))
+        )}
+      </div>
+    </ModuleShell>
+  );
+}

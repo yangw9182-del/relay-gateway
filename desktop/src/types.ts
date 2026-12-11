@@ -6,6 +6,7 @@ export type ViewKey =
   | 'clients'
   | 'models'
   | 'logs'
+  | 'callhistory'
   | 'pool'
   | 'checkin'
   | 'ecosystem'
@@ -40,6 +41,10 @@ export interface CallItem {
   proxy?: string;
   attempt?: number;
   err_kind?: string;
+  /** 商家（由 base_url 主机名派生） */
+  provider?: string;
+  /** 单次估算成本（USD） */
+  cost_usd?: number;
 }
 
 export interface RouteItem {

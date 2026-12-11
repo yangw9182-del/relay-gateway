@@ -144,6 +144,8 @@ pub enum UpstreamOutcome {
         status: u16,
         detail: String,
         ms: u64,
+        /// 上游 `Retry-After` 头解析出的秒数（429/503 时用于决定冷却时长）。
+        retry_after: Option<u64>,
     },
 }
 
@@ -254,6 +256,7 @@ pub async fn call(pool: &HttpPool, req: &UpstreamRequest<'_>) -> UpstreamOutcome
                 status: 0,
                 detail: "密钥含非法字符，无法放进请求头".into(),
                 ms: t0.elapsed().as_millis() as u64,
+                retry_after: None,
             }
         }
     }
@@ -271,6 +274,7 @@ pub async fn call(pool: &HttpPool, req: &UpstreamRequest<'_>) -> UpstreamOutcome
                 status: 0,
                 detail: format!("上游 {} 秒内无响应（首字节超时）", req.first_byte_timeout.as_secs()),
                 ms: t0.elapsed().as_millis() as u64,
+                retry_after: None,
             }
         }
         Ok(Err(e)) => {
@@ -279,6 +283,7 @@ pub async fn call(pool: &HttpPool, req: &UpstreamRequest<'_>) -> UpstreamOutcome
                 status: 0,
                 detail: format!("连接上游失败：{e}"),
                 ms: t0.elapsed().as_millis() as u64,
+                retry_after: None,
             }
         }
         Ok(Ok(r)) => r,
@@ -294,6 +299,12 @@ pub async fn call(pool: &HttpPool, req: &UpstreamRequest<'_>) -> UpstreamOutcome
 
     // 非 2xx：读完（限长）正文做错误分类
     if !(200..300).contains(&status) {
+        // Retry-After 必须在移动 resp 前取出（read_limited 会消费掉它）。
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_retry_after);
         let body = read_limited(resp, 64 * 1024).await;
         let text = String::from_utf8_lossy(&body);
         let kind = classify(status, &text);
@@ -306,6 +317,7 @@ pub async fn call(pool: &HttpPool, req: &UpstreamRequest<'_>) -> UpstreamOutcome
             status,
             detail,
             ms: t0.elapsed().as_millis() as u64,
+            retry_after,
         };
     }
 
@@ -332,6 +344,7 @@ pub async fn call(pool: &HttpPool, req: &UpstreamRequest<'_>) -> UpstreamOutcome
                 status,
                 detail: "上游返回空流（200 但没有任何 SSE 事件）".into(),
                 ms,
+                retry_after: None,
             };
         }
         if let Some(reason) = detect_bad_upstream(&content_type, &head, true) {
@@ -340,6 +353,7 @@ pub async fn call(pool: &HttpPool, req: &UpstreamRequest<'_>) -> UpstreamOutcome
                 status,
                 detail: format!("假成功：{reason}"),
                 ms,
+                retry_after: None,
             };
         }
         let head_text = String::from_utf8_lossy(&head).into_owned();
@@ -349,6 +363,7 @@ pub async fn call(pool: &HttpPool, req: &UpstreamRequest<'_>) -> UpstreamOutcome
                 status,
                 detail: format!("上游在流中返回错误：{}", truncate_chars(head_text.trim(), 300)),
                 ms,
+                retry_after: None,
             };
         }
         UpstreamOutcome::Stream {
@@ -367,6 +382,7 @@ pub async fn call(pool: &HttpPool, req: &UpstreamRequest<'_>) -> UpstreamOutcome
                 status,
                 detail: format!("假成功：{reason}"),
                 ms,
+                retry_after: None,
             };
         }
         let text = String::from_utf8_lossy(&body);
@@ -380,7 +396,8 @@ pub async fn call(pool: &HttpPool, req: &UpstreamRequest<'_>) -> UpstreamOutcome
                         truncate_chars(text.trim(), 200)
                     ),
                     ms,
-                }
+                    retry_after: None,
+                };
             }
             Ok(v) => {
                 if let Some(kind) = json_error_kind(&v) {
@@ -392,6 +409,7 @@ pub async fn call(pool: &HttpPool, req: &UpstreamRequest<'_>) -> UpstreamOutcome
                             truncate_chars(text.trim(), 300)
                         ),
                         ms,
+                        retry_after: None,
                     };
                 }
                 // 空壳正文：结构合法但正文只是站点话术
@@ -401,6 +419,7 @@ pub async fn call(pool: &HttpPool, req: &UpstreamRequest<'_>) -> UpstreamOutcome
                         status,
                         detail: reason,
                         ms,
+                        retry_after: None,
                     };
                 }
             }
@@ -411,6 +430,31 @@ pub async fn call(pool: &HttpPool, req: &UpstreamRequest<'_>) -> UpstreamOutcome
             status,
             ms,
         }
+    }
+}
+
+/// 解析 `Retry-After` 头：支持「秒数」与「HTTP-date」两种形式。
+///
+/// 站方大量使用 `Retry-After: 60` 这种秒数；少数用 RFC 7231 日期。
+/// 解析失败或为过去时间一律返回 `None`（让调用方退回默认冷却）。
+fn parse_retry_after(raw: &str) -> Option<u64> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(secs);
+    }
+    // HTTP-date 形如 `Wed, 21 Oct 2015 07:28:00 GMT`
+    let dt = chrono::DateTime::parse_from_rfc2822(raw)
+        .or_else(|_| chrono::DateTime::parse_from_rfc3339(raw))
+        .ok()?;
+    let now = chrono::Utc::now();
+    let secs = (dt.with_timezone(&chrono::Utc) - now).num_seconds();
+    if secs > 0 {
+        Some(secs as u64)
+    } else {
+        None
     }
 }
 
@@ -537,5 +581,19 @@ mod tests {
         let v: serde_json::Value =
             serde_json::from_str(r#"{"success":false,"message":"生成失败"}"#).unwrap();
         assert!(json_error_kind(&v).is_some());
+    }
+
+    #[test]
+    fn retry_after_支持秒数与日期两种形式() {
+        assert_eq!(parse_retry_after("60"), Some(60));
+        assert_eq!(parse_retry_after(" 120 "), Some(120));
+        // 过去的时间视为无效，交给默认冷却
+        assert_eq!(parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT"), None);
+        assert_eq!(parse_retry_after(""), None);
+        assert_eq!(parse_retry_after("not-a-number"), None);
+        // 未来 10 分钟（用 rfc3339 构造，避免本地时区差异导致的边界抖动）
+        let future = (chrono::Utc::now() + chrono::Duration::seconds(600)).to_rfc3339();
+        let got = parse_retry_after(&future).unwrap();
+        assert!((590..=600).contains(&got), "got {got}");
     }
 }

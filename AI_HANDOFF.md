@@ -3,7 +3,7 @@
 > 适用对象：接手本仓库继续开发、调试、部署或 UI 完善的后续 AI 助手。
 > 仓库路径：`D:\个人文件\桌面\代理IP工具\rust_gateway`
 > 当前基线：`main` @ `e4f0f81`（GitHub Actions Run `48700466407` 云端编译成功并已部署，见 §4.4）
-> **`88b1537` 在 `c5bbaa6` 基础上补完了 GAP_MATRIX 最后两项：真·流式 Realtime WebSocket 与内嵌 `models.dev` 定价目录（可一键更新）**；`e4f0f81` 修掉了账本在「无 db 文件」时定价计数丢失的 bug 并补测试，详见 §4.4。
+> **`88b1537` 在 `c5bbaa6` 基础上补完了 GAP_MATRIX 最后两项：真·流式 Realtime WebSocket 与内嵌 `models.dev` 定价目录（可一键更新）**；`e4f0f81` 修掉了账本在「无 db 文件」时定价计数丢失的 bug 并补测试，详见 §4.4。**本轮（§4.5）是八大块 42 项大改：CPU 热路径优化、调用历史、免费优先、模块化首页/多图表、`images/edits`、`/api/show`、路由解释、OTLP、mimalloc。**
 > 默认部署运行目录：`C:\Users\Administrator\AppData\Local\RelayGateway\`
 > 主要可执行文件：
 > - 桌面版（内嵌完整 Web 控制台）：`C:\Users\Administrator\AppData\Local\RelayGateway\relay-gateway.exe`（19,330,048 字节）
@@ -235,6 +235,50 @@ $exe = "C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe"
 - 部署版复验：`check` / `roundtrip` 正常；内嵌控制台 `/assets/index-CXUNZTcW.js` 200 / 833,437 B、`index-g1mBlawZ.css` 200 / 50,494 B；`/ui` 200；无密钥 `/api/checkin/plugins` 401；带 entry_key 冒烟 `/api/health`、`/api/vault`、`/api/settings/routing`、`/api/usage/ledger`、`/api/ops/alerts`、`/api/checkin/plugins`、`/api/calls` 全 200。
 
 > **注意**：`%LOCALAPPDATA%\RelayGateway\last_config_path.txt` 曾一度被测试脚本写成 `...\Temp\opencode\ws_cfg.json`，导致 `check` 显示「1 组，1 个模型名」。已改回生产路径 `D:\个人文件\桌面\代理IP工具\gateway_config.json`。以后跑 E2E 一律用 `--config <绝对路径>` 参数，**不要**改这个 marker 文件。
+
+### 4.5 八大块 42 项收敛（本轮，待云端编译）
+
+本轮一次性落地上线前点名的全部需求，全部新功能**默认关闭**，保持「未开启 0 内存 / 0 后台轮询」底线。
+
+1. **CPU / 热路径优化**
+   - `picker::alive_count_fast`：`pick` 只数「还有活口」而不再逐个建候选向量。
+   - `admin::stats_body` 的 `stats_totals_cache` 增加 String 作用域键，避免 `scope` 变化时全量重算。
+   - `admin::models_body` 走快路径枚举，不再为每次请求复制整个模型表。
+2. **调用历史（新页 + SQLite）**
+   - 新文件 `crates/gw-api/src/callhist.rs`（23 列 + 3 索引、64 行/200ms 微批事务、每 512 行环形修剪、CSV 导出、3 个单测）。
+   - `App.callhist` 紧跟 `ledger` 构造；11 处 `push_call` 统一改为 `callhist::push`（先 `state.push_call` 再按需落盘）。
+   - 商家名不在 `CallRecord` 里（`state.rs` 禁区不改），由 `chat_url` 主机名推导（`provider_of`）。
+   - 路由：`GET /api/calls/history`（分页/筛选/summary/providers）、`GET /api/calls/history/export.csv`、`POST /api/calls/history/config`（开关、`max_rows`）。
+   - 前端新页 `CallHistory.tsx` + 复用组件 `CallsTable.tsx`；`Sidebar` 加入口；`types.ts` 补 `CallItem.provider / cost_usd`。
+3. **同模型免费优先**
+   - `gw_core::model::is_free_model`；`model_key()` 本来就把 `:free` 尾巴剥掉，因此同模型天然归并，只需判定候选是否免费。
+   - `GroupView.has_free_models` + `PickCtx.free_first`，`picker` 评分里免费候选 ×3.0；`RoutingPolicyConfig.free_first`（默认 `false`）；`relay.rs` 接线；`/api/models` 输出 `free` 标记。
+   - 前端：「高级设置」新增「同模型免费优先」开关。
+4. **首页模块化**
+   - `react-grid-layout@2.4.0` + `useContainerWidth`；`lib/dashboard.ts` 定义 14 个模块、拖拽/缩放布局与 `PRESETS`，持久化到 `localStorage['rg.dashboard.v2']`。
+   - `components/overview/*` 拆出 `ModuleShell/shared/Hero/Kpi/Traffic/Health/Hot/Calls/Connect/Ops/Extra`；`Overview.tsx` 由 997 行降到约 380 行，并带模块管理面板与预设切换。
+5. **多图表形式**
+   - 新增 `uplot@1.6.32` 时序图（`components/TimeChart.tsx`，带 LTTB 降采样）省 CPU/RAM；占比/柱状继续用既有 `recharts@2.13.3`。
+   - `lib/chart-theme.ts` 统一取色；`themes.ts` 扩到 8 套主题并加色盲 / 减少动效开关；`index.css` 补 `sakura/sand/nord/colorblind/reduce-motion`。
+   - `vite.config.ts` 加 `manualChunks`（css 58.8 kB / icons 36.4 / grid 211.7 / index 283.6 / charts 449.1）。
+6. **协议面补齐**
+   - `POST /v1/images/edits`：multipart 用 `relay::relay_multipart_passthrough` **原字节透传**（不重编码图片），只在字节流里定点扫描 `model` 字段用于路由，不构建 multipart 树；非 multipart 客户端退回普通 chat 转发。
+   - Ollama `POST /api/show`（`protocols_ext::ollama_show`，返回 license/modelfile/parameters/template/details）。
+   - `Rate/NoBalance/Upstream/Net` 四类失败都尊重上游 `Retry-After`（秒 / RFC2822 / RFC3339，上限 3600s）。
+7. **可观测与可解释**
+   - `/api/routing/explain?model=..&limit=..[&gid=..][&pool=fast|slow]`：`picker::explain` 只读重放评分，输出每行 `gid/acct/real_model/score/primary/soft/declares/caps_ok/factors[{name,mul}]/notes`；不写 sticky、不占用账号。前端「路由解释」卡片可交互查询。
+   - OTLP（`crates/gw-cli/src/otlp.rs`）：仅当设置 `OTEL_EXPORTER_OTLP_ENDPOINT` 或 `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` 才启用；可选 `OTEL_SERVICE_NAME`（默认 `relay-gateway`）、`OTEL_EXPORTER_OTLP_HEADERS`（`k=v,k2=v2`）、`RELAY_GATEWAY_OTLP_LEVEL`（默认 INFO）。手写 OTLP/HTTP JSON，独立线程 + 4096 有界队列（满即丢弃），200 条/2s 批量，默认零线程。
+8. **运行时与框架**
+   - `mimalloc` 作为 `gw-cli` / `gw-desktop` 的 `#[global_allocator]`（长期运行碎片更少）。
+   - 工作线程可配：`RELAY_GATEWAY_WORKERS`（1..=64，越界自动 clamp），默认仍按 CPU 核数。
+   - 框架调研结论：`react-grid-layout` + `uplot` 组合最省内存，明确不引入 Tremor / shadcn（会把首屏 JS 推高数百 KB）。
+
+**本轮验证（2026-12-11，本机）**：
+- `cargo test --workspace --all-targets`：gw-api 33 / gw-runtime 37 / gw-core 27 / gw-protocol 22 全通过。
+- `cd desktop && npm run build` 通过（无警告）。
+- 调试版真实配置：`check` → `配置 OK：16532 组，3230 个模型名，入口密钥 已设置`；`roundtrip` → `往返差异 0 处`。
+- 冒烟（`--listen 127.0.0.1:8792 --config <生产配置绝对路径>`）：`/api/routing/explain`（命中 / 未知模型 `known:false` / 缺参 400）、`/api/calls/history`、`POST /api/calls/history/config`、`POST /api/show`、`/api/tags`、`/api/settings/routing`（含 `free_first:false`）、`/v1/images/edits`（JSON 与 multipart 两条路径均进入转发）全部符合预期。
+- 说明：`cargo fmt --all --check` 不过属**既有基线**（HEAD 本身不干净），CI 只跑 `npm run build` → `cargo test` → `cargo build --release`，不检查 fmt/clippy。
 
 ---
 

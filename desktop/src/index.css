@@ -64,6 +64,68 @@ html.dark[data-theme='forest'] {
   --c-accent: 52 211 153;
 }
 
+html[data-theme='sakura'] {
+  color-scheme: light;
+  --c-canvas: 251 243 245;
+  --c-sidebar: 255 247 249;
+  --c-surface: 255 255 255;
+  --c-elevated: 253 244 246;
+  --c-ink: 39 26 32;
+  --c-muted: 138 110 120;
+  --c-border: 240 222 228;
+  --c-accent: 219 39 119;
+}
+
+html[data-theme='sand'] {
+  color-scheme: light;
+  --c-canvas: 246 241 231;
+  --c-sidebar: 251 247 239;
+  --c-surface: 255 253 248;
+  --c-elevated: 249 244 235;
+  --c-ink: 40 33 24;
+  --c-muted: 133 118 100;
+  --c-border: 232 222 205;
+  --c-accent: 180 83 9;
+}
+
+html.dark[data-theme='nord'] {
+  color-scheme: dark;
+  --c-canvas: 46 52 64;
+  --c-sidebar: 51 58 71;
+  --c-surface: 59 66 82;
+  --c-elevated: 67 76 94;
+  --c-ink: 236 239 244;
+  --c-muted: 150 161 179;
+  --c-border: 76 86 106;
+  --c-accent: 136 192 208;
+}
+
+/* 色盲友好模式：用可区分的蓝/橙/紫替代红绿对比 */
+html[data-colorblind='1'] {
+  --c-accent: 0 114 178;
+}
+
+html[data-colorblind='1'][data-theme='porcelain'],
+html[data-colorblind='1'][data-theme='graphite'],
+html[data-colorblind='1'][data-theme='sakura'],
+html[data-colorblind='1'][data-theme='sand'] {
+  --c-accent: 0 114 178;
+}
+
+html.dark[data-colorblind='1'] {
+  --c-accent: 86 180 233;
+}
+
+/* 减少动效：关闭所有过渡/动画，降低 GPU 与合成开销 */
+html[data-reduce-motion='1'] *,
+html[data-reduce-motion='1'] *::before,
+html[data-reduce-motion='1'] *::after {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+  scroll-behavior: auto !important;
+}
+
 @layer base {
   html,
   body,

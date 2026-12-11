@@ -1,0 +1,746 @@
+//! 持久化调用历史（商家 / 账号 / 模型 / 成本 / 失败原因 / 明细）。
+//!
+//! 设计目标与 `ledger.rs` 一致：**默认关闭时零连接、零内存、零后台协程**。
+//! 开启后由一个常驻 tokio 任务以「微批事务」写入 `call_history.db`，
+//! 内存侧只保留一个有界 channel（1024），写不动就丢弃，绝不阻塞转发热路径。
+//!
+//! 与账本的分工：
+//! - 账本记「用量 / 成本」聚合指标；
+//! - 本模块记「每一次调用」的完整明细，并补上账本没有的「商家名」。
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use parking_lot::{Mutex, RwLock};
+use rusqlite::{params, Connection, ToSql};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+
+use gw_runtime::state::{now_millis, CallRecord};
+
+/// 落盘配置（`callhist_config.json`）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CallHistConfig {
+    /// 是否开启持久化（默认关闭）。
+    #[serde(default)]
+    pub enabled: bool,
+    /// 最多保留的行数（默认 5 万；0 表示不修剪）。
+    #[serde(default = "default_max_rows")]
+    pub max_rows: u64,
+}
+
+fn default_max_rows() -> u64 {
+    50_000
+}
+
+impl Default for CallHistConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_rows: default_max_rows(),
+        }
+    }
+}
+
+/// 一条待落盘的调用记录（含派生出的商家名与成本）。
+#[derive(Clone)]
+struct HistRow {
+    rec: CallRecord,
+    provider: String,
+    cost_usd: f64,
+}
+
+pub struct CallHistStore {
+    cfg_dir: PathBuf,
+    enabled: AtomicBool,
+    cfg: RwLock<CallHistConfig>,
+    tx: Mutex<Option<mpsc::Sender<HistRow>>>,
+}
+
+impl CallHistStore {
+    pub fn open_lazy(cfg_dir: &Path) -> Arc<Self> {
+        let cfg_path = cfg_dir.join("callhist_config.json");
+        let cfg: CallHistConfig = cfg_path
+            .is_file()
+            .then(|| std::fs::read_to_string(&cfg_path).ok())
+            .flatten()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let on = cfg.enabled;
+        let store = Arc::new(Self {
+            cfg_dir: cfg_dir.to_path_buf(),
+            enabled: AtomicBool::new(on),
+            cfg: RwLock::new(cfg),
+            tx: Mutex::new(None),
+        });
+        if on {
+            store.ensure_writer();
+        }
+        store
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn config(&self) -> CallHistConfig {
+        self.cfg.read().clone()
+    }
+
+    pub fn set_enabled(&self, on: bool, max_rows: Option<u64>) -> Result<(), String> {
+        {
+            let mut c = self.cfg.write();
+            c.enabled = on;
+            if let Some(n) = max_rows {
+                c.max_rows = n;
+            }
+            let p = self.cfg_dir.join("callhist_config.json");
+            if !on && c.max_rows == default_max_rows() {
+                let _ = std::fs::remove_file(&p);
+            } else {
+                let _ = std::fs::write(&p, serde_json::to_string_pretty(&*c).unwrap_or_default());
+            }
+        }
+        self.enabled.store(on, Ordering::Release);
+        if on {
+            self.ensure_writer();
+        } else {
+            *self.tx.lock() = None;
+        }
+        Ok(())
+    }
+
+    /// 热路径：把一次调用推入有界通道。未启用时立刻返回（零开销）。
+    pub fn record(&self, rec: CallRecord, provider: String, cost_usd: f64) {
+        if !self.is_enabled() {
+            return;
+        }
+        if let Some(tx) = self.tx.lock().as_ref() {
+            let _ = tx.try_send(HistRow {
+                rec,
+                provider,
+                cost_usd,
+            });
+        }
+    }
+
+    fn ensure_writer(&self) {
+        let mut guard = self.tx.lock();
+        if guard.is_some() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (tx, mut rx) = mpsc::channel::<HistRow>(1024);
+        let db_path = self.cfg_dir.join("call_history.db");
+        let max_rows = self.cfg.read().max_rows;
+        *guard = Some(tx);
+        handle.spawn(async move {
+            let mut conn_opt: Option<Connection> = None;
+            const BATCH: usize = 64;
+            const FLUSH: Duration = Duration::from_millis(200);
+            let mut buf: Vec<HistRow> = Vec::with_capacity(BATCH);
+            let mut written: u64 = 0;
+            loop {
+                let Some(first) = rx.recv().await else { break };
+                buf.push(first);
+                let deadline = tokio::time::Instant::now() + FLUSH;
+                while buf.len() < BATCH {
+                    match tokio::time::timeout_at(deadline, rx.recv()).await {
+                        Ok(Some(row)) => buf.push(row),
+                        Ok(None) => break,
+                        Err(_) => break,
+                    }
+                }
+                if conn_opt.is_none() {
+                    conn_opt = init_db(&db_path).ok();
+                }
+                let Some(c) = conn_opt.as_ref() else {
+                    buf.clear();
+                    continue;
+                };
+                let _ = c.execute_batch("BEGIN IMMEDIATE");
+                {
+                    let mut stmt = match c.prepare_cached(
+                        "INSERT INTO call_history (ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+                    ) {
+                        Ok(s) => s,
+                        Err(_) => {
+                            let _ = c.execute_batch("ROLLBACK");
+                            buf.clear();
+                            continue;
+                        }
+                    };
+                    for row in buf.drain(..) {
+                        let r = &row.rec;
+                        let _ = stmt.execute(params![
+                            r.ts as i64,
+                            r.gid,
+                            row.provider,
+                            r.model,
+                            r.account,
+                            if r.stream { 1 } else { 0 },
+                            r.ms as i64,
+                            if r.ok { 1 } else { 0 },
+                            r.note,
+                            r.protocol,
+                            r.req_model,
+                            r.real_model,
+                            r.status as i64,
+                            r.ttft_ms as i64,
+                            r.prompt_tokens as i64,
+                            r.completion_tokens as i64,
+                            r.cached_tokens as i64,
+                            r.client_key,
+                            r.proxy,
+                            r.attempt as i64,
+                            r.err_kind,
+                            row.cost_usd,
+                        ]);
+                        written += 1;
+                    }
+                }
+                // 每写满约 512 行修剪一次，避免逐批查 MAX(id)
+                if max_rows > 0 && written % 512 == 0 {
+                    let _ = c.execute(
+                        "DELETE FROM call_history WHERE id <= (SELECT MAX(id) FROM call_history) - ?1",
+                        params![max_rows as i64],
+                    );
+                }
+                let _ = c.execute_batch("COMMIT");
+            }
+        });
+    }
+
+    fn db_path(&self) -> PathBuf {
+        self.cfg_dir.join("call_history.db")
+    }
+
+    /// 分页查询（含汇总）。未启用时返回空集。
+    pub fn query(&self, p: &CallHistQuery) -> Value {
+        if !self.is_enabled() {
+            return empty_page(false);
+        }
+        let db_path = self.db_path();
+        if !db_path.is_file() {
+            return empty_page(true);
+        }
+        let Ok(conn) = open_ro(&db_path) else {
+            return json!({"ok": false, "error": "打开 call_history.db 失败"});
+        };
+        let (where_sql, binds) = build_where(p);
+        let args = bind_refs(&binds);
+
+        let total: i64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM call_history {where_sql}"),
+                args.as_slice(),
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        let summary = {
+            let sql = format!(
+                "SELECT COUNT(*), COALESCE(SUM(ok),0), COALESCE(SUM(CASE WHEN ok=0 THEN 1 ELSE 0 END),0),
+                        COALESCE(AVG(ms),0), COALESCE(AVG(CASE WHEN ttft_ms>0 THEN ttft_ms END),0),
+                        COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0),
+                        COALESCE(SUM(cached_tokens),0), COALESCE(SUM(cost_usd),0.0)
+                 FROM call_history {where_sql}"
+            );
+            conn.query_row(&sql, args.as_slice(), |r| {
+                Ok(json!({
+                    "total": r.get::<_, i64>(0)?,
+                    "ok": r.get::<_, i64>(1)?,
+                    "fail": r.get::<_, i64>(2)?,
+                    "avg_ms": r.get::<_, f64>(3)?,
+                    "ttft_avg_ms": r.get::<_, f64>(4)?,
+                    "prompt_tokens": r.get::<_, i64>(5)?,
+                    "completion_tokens": r.get::<_, i64>(6)?,
+                    "cached_tokens": r.get::<_, i64>(7)?,
+                    "cost_usd": r.get::<_, f64>(8)?,
+                }))
+            })
+            .unwrap_or_else(|_| empty_summary())
+        };
+
+        let limit = p.limit.clamp(1, 500) as i64;
+        let offset = p.offset as i64;
+        let rows: Vec<Value> = {
+            let sql = format!(
+                "SELECT ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd
+                 FROM call_history {where_sql} ORDER BY id DESC LIMIT {limit} OFFSET {offset}"
+            );
+            match conn.prepare(&sql) {
+                Ok(mut stmt) => {
+                    let iter = stmt.query_map(args.as_slice(), row_to_json);
+                    match iter {
+                        Ok(it) => it.flatten().collect(),
+                        Err(_) => Vec::new(),
+                    }
+                }
+                Err(_) => Vec::new(),
+            }
+        };
+
+        let providers = distinct_providers(&conn);
+
+        json!({
+            "ok": true,
+            "enabled": true,
+            "total": total,
+            "summary": summary,
+            "rows": rows,
+            "providers": providers,
+        })
+    }
+
+    /// 导出 CSV（受 `limit` 限制，默认最多 5 万行）。
+    pub fn export_csv(&self, p: &CallHistQuery) -> String {
+        let mut out = String::from(
+            "ts,time,gid,provider,model,account,stream,ms,ok,status,protocol,req_model,real_model,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd,note\n",
+        );
+        if !self.is_enabled() {
+            return out;
+        }
+        let db_path = self.db_path();
+        if !db_path.is_file() {
+            return out;
+        }
+        let Ok(conn) = open_ro(&db_path) else {
+            return out;
+        };
+        let (where_sql, binds) = build_where(p);
+        let args = bind_refs(&binds);
+        let limit = p.limit.clamp(1, 50_000) as i64;
+        let sql = format!(
+            "SELECT ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd
+             FROM call_history {where_sql} ORDER BY id DESC LIMIT {limit}"
+        );
+        if let Ok(mut stmt) = conn.prepare(&sql) {
+            if let Ok(iter) = stmt.query_map(args.as_slice(), row_to_json) {
+                for r in iter.flatten() {
+                    out.push_str(&csv_line(&r));
+                    out.push('\n');
+                }
+            }
+        }
+        out
+    }
+
+    /// 清空全部历史。
+    pub fn clear(&self) -> Result<(), String> {
+        let db_path = self.db_path();
+        if !db_path.is_file() {
+            return Ok(());
+        }
+        let conn =
+            Connection::open(&db_path).map_err(|e| format!("打开 call_history.db 失败: {e}"))?;
+        conn.execute("DELETE FROM call_history", [])
+            .map_err(|e| format!("清空失败: {e}"))?;
+        Ok(())
+    }
+
+    /// 当前已存行数（面板展示用）。
+    pub fn row_count(&self) -> u64 {
+        if !self.is_enabled() {
+            return 0;
+        }
+        let db_path = self.db_path();
+        if !db_path.is_file() {
+            return 0;
+        }
+        open_ro(&db_path)
+            .ok()
+            .and_then(|c| {
+                c.query_row("SELECT COUNT(*) FROM call_history", [], |r| r.get::<_, i64>(0))
+                    .ok()
+            })
+            .unwrap_or(0) as u64
+    }
+}
+
+fn row_to_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "ts": r.get::<_, i64>(0)?,
+        "gid": r.get::<_, String>(1)?,
+        "provider": r.get::<_, String>(2)?,
+        "model": r.get::<_, String>(3)?,
+        "account": r.get::<_, String>(4)?,
+        "stream": r.get::<_, i64>(5)? != 0,
+        "ms": r.get::<_, i64>(6)?,
+        "ok": r.get::<_, i64>(7)? != 0,
+        "note": r.get::<_, String>(8)?,
+        "protocol": r.get::<_, String>(9)?,
+        "req_model": r.get::<_, String>(10)?,
+        "real_model": r.get::<_, String>(11)?,
+        "status": r.get::<_, i64>(12)?,
+        "ttft_ms": r.get::<_, i64>(13)?,
+        "prompt_tokens": r.get::<_, i64>(14)?,
+        "completion_tokens": r.get::<_, i64>(15)?,
+        "cached_tokens": r.get::<_, i64>(16)?,
+        "client_key": r.get::<_, String>(17)?,
+        "proxy": r.get::<_, String>(18)?,
+        "attempt": r.get::<_, i64>(19)?,
+        "err_kind": r.get::<_, String>(20)?,
+        "cost_usd": r.get::<_, f64>(21)?,
+    }))
+}
+
+fn build_where(p: &CallHistQuery) -> (String, Vec<rusqlite::types::Value>) {
+    use rusqlite::types::Value as Sql;
+    let mut wheres: Vec<String> = Vec::new();
+    let mut binds: Vec<Sql> = Vec::new();
+    let arg = |wheres: &mut Vec<String>, binds: &mut Vec<Sql>, sql: String, v: Sql| {
+        wheres.push(sql);
+        binds.push(v);
+    };
+    if let Some(v) = p.from {
+        let n = binds.len() + 1;
+        arg(&mut wheres, &mut binds, format!("ts >= ?{n}"), Sql::Integer(v as i64));
+    }
+    if let Some(v) = p.to {
+        let n = binds.len() + 1;
+        arg(&mut wheres, &mut binds, format!("ts <= ?{n}"), Sql::Integer(v as i64));
+    }
+    if let Some(v) = p.provider.clone().filter(|s| !s.is_empty()) {
+        let n = binds.len() + 1;
+        arg(&mut wheres, &mut binds, format!("provider = ?{n}"), Sql::Text(v));
+    }
+    if let Some(v) = p.account.clone().filter(|s| !s.is_empty()) {
+        let n = binds.len() + 1;
+        arg(
+            &mut wheres,
+            &mut binds,
+            format!("account LIKE ?{n}"),
+            Sql::Text(format!("%{v}%")),
+        );
+    }
+    if let Some(v) = p.model.clone().filter(|s| !s.is_empty()) {
+        let n = binds.len() + 1;
+        arg(
+            &mut wheres,
+            &mut binds,
+            format!("(model LIKE ?{n} OR req_model LIKE ?{n} OR real_model LIKE ?{n})"),
+            Sql::Text(format!("%{v}%")),
+        );
+    }
+    if let Some(v) = p.status {
+        let n = binds.len() + 1;
+        arg(&mut wheres, &mut binds, format!("status = ?{n}"), Sql::Integer(v as i64));
+    }
+    if p.only_fail {
+        wheres.push("ok = 0".to_string());
+    }
+    if let Some(v) = p.q.clone().filter(|s| !s.trim().is_empty()) {
+        let n = binds.len() + 1;
+        arg(
+            &mut wheres,
+            &mut binds,
+            format!(
+                "(model LIKE ?{n} OR req_model LIKE ?{n} OR real_model LIKE ?{n} OR account LIKE ?{n} OR provider LIKE ?{n} OR note LIKE ?{n} OR gid LIKE ?{n})"
+            ),
+            Sql::Text(format!("%{v}%")),
+        );
+    }
+    let sql = if wheres.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", wheres.join(" AND "))
+    };
+    (sql, binds)
+}
+
+fn bind_refs(binds: &[rusqlite::types::Value]) -> Vec<&dyn ToSql> {
+    binds.iter().map(|v| v as &dyn ToSql).collect()
+}
+
+fn distinct_providers(conn: &Connection) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT provider FROM call_history GROUP BY provider ORDER BY COUNT(*) DESC LIMIT 200",
+    ) {
+        if let Ok(it) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            out = it.flatten().collect();
+        }
+    }
+    out
+}
+
+fn open_ro(db_path: &Path) -> Result<Connection, String> {
+    Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .map_err(|e| format!("打开 call_history.db 失败: {e}"))
+}
+
+fn empty_summary() -> Value {
+    json!({
+        "total": 0, "ok": 0, "fail": 0, "avg_ms": 0.0, "ttft_avg_ms": 0.0,
+        "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "cost_usd": 0.0
+    })
+}
+
+fn empty_page(enabled: bool) -> Value {
+    json!({
+        "ok": true, "enabled": enabled, "rows": [], "total": 0,
+        "summary": empty_summary(), "providers": []
+    })
+}
+
+fn csv_escape(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+fn csv_line(r: &Value) -> String {
+    let g = |k: &str| -> String {
+        r.get(k)
+            .map(|v| match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .unwrap_or_default()
+    };
+    let ts = r.get("ts").and_then(Value::as_i64).unwrap_or(0);
+    let time = chrono::DateTime::from_timestamp(ts, 0)
+        .map(|d| {
+            d.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_default();
+    let b = |k: &str| r.get(k).and_then(Value::as_bool).unwrap_or(false);
+    let n = |k: &str| r.get(k).and_then(Value::as_i64).unwrap_or(0).to_string();
+    [
+        ts.to_string(),
+        time,
+        g("gid"),
+        g("provider"),
+        g("model"),
+        g("account"),
+        b("stream").to_string(),
+        n("ms"),
+        b("ok").to_string(),
+        n("status"),
+        g("protocol"),
+        g("req_model"),
+        g("real_model"),
+        n("ttft_ms"),
+        n("prompt_tokens"),
+        n("completion_tokens"),
+        n("cached_tokens"),
+        g("client_key"),
+        g("proxy"),
+        n("attempt"),
+        g("err_kind"),
+        format!("{:.6}", r.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0)),
+        g("note"),
+    ]
+    .into_iter()
+    .map(|s| csv_escape(&s))
+    .collect::<Vec<_>>()
+    .join(",")
+}
+
+/// 查询参数。
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct CallHistQuery {
+    #[serde(default)]
+    pub from: Option<u64>,
+    #[serde(default)]
+    pub to: Option<u64>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub status: Option<u16>,
+    #[serde(default)]
+    pub only_fail: bool,
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+    #[serde(default)]
+    pub offset: usize,
+}
+
+fn default_limit() -> usize {
+    100
+}
+
+fn init_db(db_path: &Path) -> Result<Connection, String> {
+    let conn = Connection::open(db_path).map_err(|e| format!("打开 call_history.db 失败: {e}"))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=NORMAL;
+         CREATE TABLE IF NOT EXISTS call_history (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             ts INTEGER NOT NULL,
+             gid TEXT NOT NULL,
+             provider TEXT NOT NULL,
+             model TEXT NOT NULL,
+             account TEXT NOT NULL,
+             stream INTEGER NOT NULL,
+             ms INTEGER NOT NULL,
+             ok INTEGER NOT NULL,
+             note TEXT NOT NULL,
+             protocol TEXT NOT NULL,
+             req_model TEXT NOT NULL,
+             real_model TEXT NOT NULL,
+             status INTEGER NOT NULL,
+             ttft_ms INTEGER NOT NULL,
+             prompt_tokens INTEGER NOT NULL,
+             completion_tokens INTEGER NOT NULL,
+             cached_tokens INTEGER NOT NULL,
+             client_key TEXT NOT NULL,
+             proxy TEXT NOT NULL,
+             attempt INTEGER NOT NULL,
+             err_kind TEXT NOT NULL,
+             cost_usd REAL NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_callhist_ts ON call_history(ts DESC);
+         CREATE INDEX IF NOT EXISTS idx_callhist_provider ON call_history(provider);
+         CREATE INDEX IF NOT EXISTS idx_callhist_model ON call_history(model);",
+    )
+    .map_err(|e| format!("初始化 call_history 表失败: {e}"))?;
+    Ok(conn)
+}
+
+/// 由组 id 推导商家名：优先 `chat_url` 主机名，其次 gid。
+pub fn provider_of(chat_url: Option<&str>, gid: &str) -> String {
+    if let Some(u) = chat_url {
+        if let Ok(parsed) = url::Url::parse(u) {
+            if let Some(h) = parsed.host_str() {
+                return h.trim_start_matches("www.").to_string();
+            }
+        }
+    }
+    gid.to_string()
+}
+
+/// 统一入口：写入内存热环（200 条）+ 可选持久化历史。
+///
+/// 所有 relay/sub_relay 的 `push_call` 都走这里，保证两条通道一致。
+pub fn push(ctx: &crate::app::Ctx, rec: CallRecord) {
+    ctx.state.push_call(rec.clone());
+    if !ctx.callhist.is_enabled() {
+        return;
+    }
+    let provider = if gw_runtime::subscriptions::ALL_PROVIDERS.contains(&rec.gid.as_str()) {
+        rec.gid.clone()
+    } else if let Some(g) = ctx.registry.snapshot().group(&rec.gid) {
+        provider_of(Some(&g.chat_url), &rec.gid)
+    } else {
+        rec.gid.clone()
+    };
+    record_call(&ctx.callhist, &ctx.ledger, rec, provider);
+}
+
+/// 写入一次调用：补商家名、按真实模型名估算成本，再推入通道。
+/// 未启用时立刻返回，调用方无需判断。
+pub fn record_call(
+    store: &Arc<CallHistStore>,
+    ledger: &Arc<crate::ledger::LedgerStore>,
+    mut rec: CallRecord,
+    provider: String,
+) {
+    if !store.is_enabled() {
+        return;
+    }
+    if rec.ts == 0 {
+        rec.ts = now_millis();
+    }
+    let priced_model = if rec.real_model.is_empty() {
+        rec.model.clone()
+    } else {
+        rec.real_model.clone()
+    };
+    let cost = ledger.estimate_cost_usd(
+        &priced_model,
+        rec.prompt_tokens,
+        rec.completion_tokens,
+        rec.cached_tokens,
+    );
+    store.record(rec, provider, cost);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_derives_from_host_then_gid() {
+        assert_eq!(
+            provider_of(Some("https://api.openai.com/v1/chat/completions"), "g1"),
+            "api.openai.com"
+        );
+        assert_eq!(
+            provider_of(Some("https://www.example.com/v1"), "g1"),
+            "example.com"
+        );
+        assert_eq!(provider_of(None, "g1"), "g1");
+        assert_eq!(provider_of(Some("not a url"), "g1"), "g1");
+    }
+
+    #[test]
+    fn disabled_store_has_zero_state() {
+        let dir = std::env::temp_dir().join(format!("gwcallhist_a_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = CallHistStore::open_lazy(&dir);
+        assert!(!store.is_enabled());
+        store.record(CallRecord::default(), "x".into(), 0.0);
+        let v = store.query(&CallHistQuery::default());
+        assert_eq!(v["enabled"], false);
+        assert_eq!(v["total"], 0);
+        assert_eq!(store.row_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enabled_store_writes_and_queries() {
+        let dir = std::env::temp_dir().join(format!("gwcallhist_b_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = CallHistStore::open_lazy(&dir);
+        store.set_enabled(true, Some(1000)).unwrap();
+        let db = dir.join("call_history.db");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            store.ensure_writer();
+            let mut rec = CallRecord::default();
+            rec.ts = 1_700_000_000_000;
+            rec.gid = "g1".into();
+            rec.model = "gpt-4o".into();
+            rec.account = "acct1".into();
+            rec.ok = true;
+            rec.status = 200;
+            store.record(rec, "api.openai.com".into(), 0.5);
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        });
+        assert!(db.is_file(), "db 应已创建");
+        let v = store.query(&CallHistQuery::default());
+        assert_eq!(v["total"], 1, "应有 1 条记录: {v}");
+        assert_eq!(v["rows"][0]["provider"], "api.openai.com");
+        assert_eq!(v["rows"][0]["model"], "gpt-4o");
+        // CSV 导出含表头与数据行
+        let csv = store.export_csv(&CallHistQuery::default());
+        assert!(csv.starts_with("ts,time,"));
+        assert!(csv.contains("gpt-4o"));
+        store.clear().unwrap();
+        store.set_enabled(false, None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

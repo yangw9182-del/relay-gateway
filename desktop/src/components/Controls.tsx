@@ -37,10 +37,12 @@ export function AppleSwitch({
   checked,
   onChange,
   label,
+  disabled,
 }: {
   checked: boolean;
   onChange: (next: boolean) => void;
   label?: string;
+  disabled?: boolean;
 }) {
   return (
     <button
@@ -48,10 +50,11 @@ export function AppleSwitch({
       role="switch"
       aria-checked={checked}
       aria-label={label || 'toggle'}
+      disabled={disabled}
       onClick={() => onChange(!checked)}
       className={`relative h-[23px] w-[41px] shrink-0 rounded-full transition-colors duration-200 ${
         checked ? 'bg-emerald-500' : 'bg-black/[0.15] dark:bg-white/[0.18]'
-      }`}
+      } ${disabled ? 'cursor-not-allowed opacity-50' : ''}`}
     >
       <span
         className={`absolute left-[2px] top-[2px] h-[19px] w-[19px] rounded-full bg-white shadow-[0_2px_5px_rgba(0,0,0,0.22)] transition-transform duration-200 ${

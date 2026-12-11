@@ -64,6 +64,8 @@ pub struct App {
     pub local_forward: Arc<gw_runtime::local_proxy::LocalForwardProxy>,
     /// 统一 SQLite 用量账本与自签名 HTTPS/MITM 管理器（关闭零连接/零监听）
     pub ledger: Arc<crate::ledger::LedgerStore>,
+    /// 调用历史持久化（默认关闭，零连接零内存）
+    pub callhist: Arc<crate::callhist::CallHistStore>,
     pub https_mitm: Arc<crate::https_mitm::HttpsMitmManager>,
     /// 本地凭证保险库（DPAPI/AES-GCM，独立 `vault.bin`，绝不碰配置文件）
     pub vault: Arc<crate::vault::VaultStore>,
@@ -80,7 +82,8 @@ pub struct App {
     /// 最近一次自检连通性结果
     pub last_selftest: Mutex<Option<Value>>,
     /// 高频面板接口微缓存（降低 1.6 万组 / 2.8 万站重复扫描带来的 CPU 与堆抖动）
-    pub stats_totals_cache: Mutex<Option<(u64, u64, usize, usize, usize)>>,
+    /// 元组：`(loaded_at, 4 秒桶, 作用域 gid（空=全部）, 账号总数, 启用组数, 存活组数)`
+    pub stats_totals_cache: Mutex<Option<(u64, u64, String, usize, usize, usize)>>,
     pub models_cache: Mutex<Option<(u64, u64, Value)>>,
     pub checkin_status_cache: Mutex<Option<(u64, bool, Value)>>,
     /// 服务端口与绑定地址（面板展示用）
@@ -156,6 +159,7 @@ impl App {
         let random_checkin = Arc::new(gw_runtime::random_checkin::RandomCheckinStore::open_lazy(cfg_dir));
         let local_forward = Arc::new(gw_runtime::local_proxy::LocalForwardProxy::new_stopped());
         let ledger = crate::ledger::LedgerStore::open_lazy(cfg_dir);
+        let callhist = crate::callhist::CallHistStore::open_lazy(cfg_dir);
         let https_mitm = crate::https_mitm::HttpsMitmManager::new_stopped(cfg_dir);
         let vault = crate::vault::VaultStore::open_lazy(cfg_dir);
         let ecosystem = crate::ecosystem::EcosystemStore::open_lazy(cfg_dir);
@@ -184,6 +188,7 @@ impl App {
             random_checkin,
             local_forward,
             ledger,
+            callhist,
             https_mitm,
             vault,
             ecosystem,

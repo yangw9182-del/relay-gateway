@@ -106,7 +106,7 @@ pub(crate) async fn try_dispatch_subscription(
         any_picked = true;
         if let Err(e) = ctx.subs.ensure_valid_token(&ctx.http, provider, &mut acct, false).await {
             ctx.subs.record_outcome(provider, &acct.id, false, Some(e.clone()));
-            ctx.state.push_call(gw_runtime::state::CallRecord {
+            crate::callhist::push(ctx, gw_runtime::state::CallRecord {
                 ts: gw_runtime::state::now_millis(),
                 gid: provider.to_string(),
                 model: model.to_string(),
@@ -288,7 +288,7 @@ pub(crate) async fn try_dispatch_subscription(
                     .pointer("/usage/prompt_tokens_details/cached_tokens")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
-                ctx.state.push_call(gw_runtime::state::CallRecord {
+                crate::callhist::push(ctx, gw_runtime::state::CallRecord {
                     ts: gw_runtime::state::now_millis(),
                     gid: provider.to_string(),
                     model: model.to_string(),
@@ -369,7 +369,7 @@ pub(crate) async fn try_dispatch_subscription(
                 ctx.subs.record_outcome(provider, &acct.id, true, None);
                 ctx.state.req_ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 ctx.state.bump_series(true);
-                ctx.state.push_call(gw_runtime::state::CallRecord {
+                crate::callhist::push(ctx, gw_runtime::state::CallRecord {
                     ts: gw_runtime::state::now_millis(),
                     gid: provider.to_string(),
                     model: model.to_string(),
@@ -438,7 +438,7 @@ pub(crate) async fn try_dispatch_subscription(
                 } else {
                     "upstream"
                 };
-                ctx.state.push_call(gw_runtime::state::CallRecord {
+                crate::callhist::push(ctx, gw_runtime::state::CallRecord {
                     ts: gw_runtime::state::now_millis(),
                     gid: provider.to_string(),
                     model: model.to_string(),
@@ -476,7 +476,7 @@ pub(crate) async fn try_dispatch_subscription(
     ctx.state.req_fail.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     ctx.state.bump_series(false);
     if !any_picked {
-        ctx.state.push_call(gw_runtime::state::CallRecord {
+        crate::callhist::push(ctx, gw_runtime::state::CallRecord {
             ts: gw_runtime::state::now_millis(),
             gid: provider.to_string(),
             model: model.to_string(),

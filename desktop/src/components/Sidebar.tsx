@@ -4,6 +4,7 @@ import {
   ExternalLink,
   FolderOpen,
   Globe,
+  History,
   KeyRound,
   Layers,
   LayoutDashboard,
@@ -47,6 +48,7 @@ const GROUPS: {
         icon: ListOrdered,
         badge: (s) => fmtCompact((s.req?.ok || 0) + (s.req?.fail || 0)),
       },
+      { key: 'callhistory', label: '调用历史', icon: History },
     ],
   },
   {

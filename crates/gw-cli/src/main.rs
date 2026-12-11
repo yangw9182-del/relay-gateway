@@ -16,6 +16,21 @@ use gw_runtime::memprof;
 #[global_allocator]
 static ALLOC: memprof::Count = memprof::Count;
 
+/// 未启用内存剖析时，用 mimalloc 替代系统分配器：
+/// 高并发（大量短命连接/JSON 缓冲）下碎片更少、尾延迟更稳。
+#[cfg(not(feature = "memprof"))]
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// 工作线程数：`RELAY_GATEWAY_WORKERS` 覆盖，限制 1..=64，默认 `fallback`。
+fn worker_threads(fallback: usize) -> usize {
+    std::env::var("RELAY_GATEWAY_WORKERS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|n| (1..=64).contains(n))
+        .unwrap_or(fallback)
+}
+
 /// 默认在自身目录找配置：exe 双击启动时工作目录不可靠。
 fn base_dir() -> PathBuf {
     std::env::current_exe()
@@ -24,14 +39,35 @@ fn base_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+mod otlp;
+
+/// 初始化日志：默认只输出到 stderr（与旧行为完全一致）；
+/// 设了 `OTEL_EXPORTER_OTLP_ENDPOINT` 才额外挂 OTLP 导出层。
+fn init_tracing() {
+    use tracing_subscriber::prelude::*;
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "info,hyper=warn,reqwest=warn".into());
+    let fmt_layer = tracing_subscriber::fmt::layer();
+    match otlp::layer_from_env() {
+        Some(layer) => {
+            let _ = tracing_subscriber::registry()
+                .with(filter)
+                .with(fmt_layer)
+                .with(layer)
+                .try_init();
+        }
+        None => {
+            let _ = tracing_subscriber::registry()
+                .with(filter)
+                .with(fmt_layer)
+                .try_init();
+        }
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let cmd = std::env::args().nth(1).unwrap_or_else(|| "serve".into());
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,hyper=warn,reqwest=warn".into()),
-        )
-        .try_init();
+    init_tracing();
 
     if cmd == "upstream-check" {
         return run_upstream_check();
@@ -253,7 +289,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
+        .worker_threads(worker_threads(4))
         .enable_all()
         .build()?;
     rt.block_on(async move {
