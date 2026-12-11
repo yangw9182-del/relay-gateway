@@ -5,6 +5,7 @@ import {
   Bot,
   Cpu,
   Globe,
+  HardDrive,
   KeyRound,
   RefreshCw,
   ShieldCheck,
@@ -12,6 +13,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { api, openExternalUrl, post } from '../lib/api';
+import { fmtCompact } from '../lib/format';
 import { APP_VERSION } from '../lib/version';
 import { AppleSwitch, Pill } from './Controls';
 
@@ -843,7 +845,7 @@ export function RoutingExplainCard({
 }
 
 export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: ToastFn; onAskKey: () => void }) {
-  const [routing, setRouting] = useState<any>({ strategy: 'smart', pseudo_stream: false, ttft_fallback_secs: 10, hedge_max_bytes: 0, hedge_delay_ms: 800, nodes: [] });
+  const [routing, setRouting] = useState<any>({ strategy: 'smart', pseudo_stream: false, ttft_fallback_secs: 10, hedge_max_bytes: 128 * 1024, hedge_delay_ms: 800, free_first: true, nodes: [] });
   const [bunStatus, setBunStatus] = useState<any>(null);
   const [pluginCode, setPluginCode] = useState(
     'exports.onRequest = (payload) => {\n  return payload;\n};'
@@ -854,6 +856,8 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
   const [alertsCfg, setAlertsCfg] = useState<any>({ enabled: false, bark_url: '', feishu_webhook: '', dingtalk_webhook: '', wecom_webhook: '' });
   const [upstreams, setUpstreams] = useState<any[]>([]);
   const [updateInfo, setUpdateInfo] = useState<any>(null);
+  const [storage, setStorage] = useState<any>(null);
+  const [storageBusy, setStorageBusy] = useState(false);
 
   const loadAll = useCallback(async () => {
     try {
@@ -880,6 +884,32 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  const loadStorage = useCallback(async () => {
+    try {
+      setStorage(await api<any>('/api/sys/storage'));
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadStorage();
+  }, [loadStorage]);
+
+  const purgeStorage = async (target: 'caps' | 'backups') => {
+    if (storageBusy) return;
+    setStorageBusy(true);
+    try {
+      const r = await post<any>('/api/sys/storage', { target });
+      if (r?.after) setStorage(r.after);
+      onToast(`已释放 ${fmtCompact(r?.freed_bytes || 0)}，${target === 'caps' ? '探测快照' : '历史备份'}已瘦身`);
+    } catch (e) {
+      errToast(e);
+    } finally {
+      setStorageBusy(false);
+    }
+  };
 
   const errToast = (e: any) => {
     const msg = String(e?.message || '操作失败');
@@ -938,7 +968,8 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
             />
           </div>
           <div className="text-[11px] leading-relaxed text-muted">
-            首字对冲：小包流式请求在延迟后并行第二路，谁先出首字用谁（建议上限 256KiB，大包自动跳过）。
+            首字对冲：小包流式请求在延迟后并行第二路，谁先出首字用谁。默认 128 KiB（填 0 关闭）；
+            只对小于上限的请求生效，大包自动跳过；带账号节流/共享池的组不参与对冲，避免自己撞自己。
           </div>
           <div className="flex items-center justify-between text-[12px]">
             <span className="text-ink">开启伪流式（订阅内聚合后吐 SSE，防半途断流）</span>
@@ -950,7 +981,7 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
           <div className="flex items-center justify-between text-[12px]">
             <span className="text-ink">
               同模型免费优先
-              <span className="ml-1 text-[11px] text-muted">（`:free` 站点加权 3×，默认关）</span>
+              <span className="ml-1 text-[11px] text-muted">（`:free` 站点加权 3×，默认开）</span>
             </span>
             <AppleSwitch
               checked={!!routing.free_first}
@@ -1197,6 +1228,99 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
                   </span>
                 </div>
               )}
+            </div>
+          )}
+        </div>
+
+        <div className="apple-card space-y-2.5 p-4">
+          <div className="flex items-center gap-2 font-semibold text-ink">
+            <HardDrive size={15} className="text-emerald-600" />
+            <span>存储占用与安全瘦身（快照 / 备份 / 数据库）</span>
+          </div>
+          {!storage ? (
+            <div className="space-y-1.5">
+              <div className="h-3.5 w-2/3 animate-pulse rounded bg-elevated" />
+              <div className="h-3.5 w-1/2 animate-pulse rounded bg-elevated" />
+            </div>
+          ) : (
+            <div className="space-y-2 text-[11.5px]">
+              <div className="flex items-start justify-between gap-2 rounded-[10px] border border-hairline bg-elevated/55 p-2.5">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="font-semibold text-ink">
+                    能力探测快照 · {fmtCompact(storage.caps?.bytes || 0)}
+                  </div>
+                  <div className="text-muted">
+                    {fmtCompact(storage.caps?.files || 0)} 个模型 · 超过 {storage.caps?.ttl_hours ?? 12}h 的{' '}
+                    <span className="text-ink">{fmtCompact(storage.caps?.stale_files || 0)} 个 / {fmtCompact(storage.caps?.stale_bytes || 0)}</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn-apple-secondary shrink-0 px-2.5 py-1"
+                  disabled={storageBusy || !(storage.caps?.stale_files > 0)}
+                  onClick={() => void purgeStorage('caps')}
+                >
+                  清陈旧快照{storage.caps?.stale_files ? `（释放 ${fmtCompact(storage.caps.stale_bytes || 0)}）` : ''}
+                </button>
+              </div>
+              <div className="flex items-start justify-between gap-2 rounded-[10px] border border-hairline bg-elevated/55 p-2.5">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="font-semibold text-ink">
+                    历史备份 · {fmtCompact(storage.backups?.bytes || 0)}
+                  </div>
+                  <div className="text-muted">
+                    {fmtCompact(storage.backups?.files || 0)} 份 / {storage.backups?.groups?.length ?? 0} 组 · 每组保留最新一份；
+                    现在清理会删{' '}
+                    <span className="text-ink">
+                      {fmtCompact(storage.backups?.purgeable_files || 0)} 份 / 释放 {fmtCompact(storage.backups?.purgeable_bytes || 0)}
+                    </span>
+                  </div>
+                  {(storage.backups?.groups || []).length > 0 && (
+                    <div className="text-[11px] text-muted">
+                      {(storage.backups?.groups || []).slice(0, 3).map((g: any) => (
+                        <span key={g.prefix || g.name} className="mr-1.5 font-mono">
+                          {g.prefix || '(无名)'}×{g.files}
+                        </span>
+                      ))}
+                      {(storage.backups?.groups || []).length > 3 && (
+                        <span className="text-muted">等 {(storage.backups?.groups || []).length} 组</span>
+                      )}
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="btn-apple-secondary shrink-0 px-2.5 py-1"
+                  disabled={storageBusy || !(storage.backups?.purgeable_files > 0)}
+                  onClick={() => void purgeStorage('backups')}
+                >
+                  清历史备份{storage.backups?.purgeable_files ? `（释放 ${fmtCompact(storage.backups.purgeable_bytes || 0)}）` : ''}
+                </button>
+              </div>
+              <div className="rounded-[10px] border border-hairline bg-elevated/55 p-2.5">
+                <div className="font-semibold text-ink">
+                  站方模型清单 · {fmtCompact(storage.inventory?.bytes || 0)}
+                </div>
+                <div className="text-muted">{storage.inventory?.note}</div>
+              </div>
+              {(storage.dbs || []).length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {(storage.dbs || []).map((d: any) => (
+                    <Pill key={d.name}>{d.name} {fmtCompact(d.bytes)}</Pill>
+                  ))}
+                </div>
+              )}
+              <div className="text-[11px] leading-relaxed text-muted">
+                只删两类可再生文件：过期探测快照（会自动按需重测）与历史备份（每组留最新一份）。
+                正式配置、签到状态、数据库不在清理范围内。
+              </div>
+              <button
+                type="button"
+                className="btn-apple-ghost px-1 py-0.5 text-[11.5px]"
+                onClick={() => void loadStorage()}
+              >
+                重新盘点
+              </button>
             </div>
           )}
         </div>

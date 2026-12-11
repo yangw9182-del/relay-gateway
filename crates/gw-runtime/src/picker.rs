@@ -22,6 +22,7 @@ use gw_core::model::model_key;
 use crate::state::now_millis;
 
 use crate::caps::Caps;
+use crate::pace;
 use crate::registry::{GroupView, Snapshot};
 use crate::state::ttl;
 use crate::state::State;
@@ -35,6 +36,12 @@ pub struct Pick {
     pub real_model: String,
     /// 是否垫底项（冷却中仍被选中，调用方据此放宽重试语义）
     pub soft: bool,
+    /// 该组启用了账号级节流（`pace_acct`），成败都要回写节流状态
+    pub pace: bool,
+    /// 该组是共享池（`pool_shared`），成功后要让出发车槽
+    pub pool_shared: bool,
+    /// 共享池发车槽：发请求前需要先睡这么久（毫秒，0 = 直接发）
+    pub gate_wait_ms: u64,
 }
 
 /// 选号失败的原因，直接回给客户端，不让人面对无解释的 502。
@@ -43,6 +50,9 @@ pub struct PickError {
     pub message: String,
     /// true = 全池都在冷却/限速，值得让客户端稍后重试
     pub retry_later: bool,
+    /// 建议等待多久再试（毫秒，0 = 立刻）。账号级节流时下层据此原地等，
+    /// 而不是去把整池好号刷一遍（那会把每家的分钟桶一起打穿）。
+    pub wait_ms: u64,
 }
 
 impl PickError {
@@ -50,7 +60,13 @@ impl PickError {
         Self {
             message: msg.into(),
             retry_later,
+            wait_ms: 0,
         }
+    }
+
+    fn wait(mut self, ms: u64) -> Self {
+        self.wait_ms = ms;
+        self
     }
 }
 
@@ -74,6 +90,18 @@ pub struct PickCtx {
     pub caps: Option<Arc<Caps>>,
     /// 免费优先：声明了 `:free`/`-free` 模型的组加权（同模型共享免费额度）。
     pub free_first: bool,
+    /// 账号级节流开关（组配置 `pace_acct`）：开启后同账号两次发车至少隔 3 秒。
+    /// 商汤这类"每账号独立分钟级 tpm 桶"的站必须开，否则一个请求会把整池号
+    /// 的桶一起打穿。
+    pub pace_acct: bool,
+    /// 共享池开关（组配置 `pool_shared`）：整组共用一个上游资源池，
+    /// 换号/换 IP 都不能扩容，只能用发车槽错峰。
+    pub pool_shared: bool,
+    /// 本请求内各节流组已撞过的不同账号数（超过 `PACE_TRY_CAP` 就改为原地等）。
+    pub pace_tries: std::collections::HashMap<String, u32>,
+    /// 本次选号见到的最短"回血"时间（毫秒，0 = 没有节流账号）。
+    /// 上层据此原地等一小会儿再重选，而不是去别的站乱撞。
+    pub pace_wait_ms: u64,
 }
 
 impl PickCtx {
@@ -91,6 +119,13 @@ impl PickCtx {
             restrict_gid: None,
             caps: None,
             free_first: false,
+            // 节流与共享池默认"可生效"，但真正开关在**组配置**里
+            // （`pace_acct` / `pool_shared`）。一万多个签到站没有这两个键，
+            // 因此行为与改动前完全一致，只有显式开启的组（目前只有商汤）走新逻辑。
+            pace_acct: true,
+            pool_shared: true,
+            pace_tries: Default::default(),
+            pace_wait_ms: 0,
         }
     }
 
@@ -107,6 +142,10 @@ impl PickCtx {
 const NO_MANIFEST_CAP: usize = 400;
 /// 一次选号最多收集多少候选（收集够就先排序取优，不再继续扫）。
 const CAND_CAP: usize = 512;
+/// 单请求内对一个节流组最多撞这么多个不同账号，之后转为原地等回血。
+pub const PACE_TRY_CAP: u32 = 5;
+/// 共享池组：用掉一半账号才转"原地等回血"（实测撞满一圈要 10s+ 纯墙钟）。
+pub const PACE_TRY_CAP_SHARED: u32 = 8;
 
 struct Cand {
     score: f64,
@@ -126,6 +165,10 @@ struct Cand {
     spill: bool,
     /// 站方能力快照实测 ok（选池时最优先，延迟最短的先撞）
     caps_ok: bool,
+    /// 该组启用了账号级节流
+    pace: bool,
+    /// 该组是共享池
+    pool_shared: bool,
 }
 
 /// 挑一个账号。返回 None 表示没有可用账号，错误里带原因。
@@ -261,6 +304,23 @@ pub fn pick(
         if gs.is_gm_dead(&ctx.mkey) {
             continue;
         }
+        // 组级硬并发闸（组配置 `max_group_inflight`）：整站同时在飞超上限就不再往上堆。
+        // 与"拥塞降权"不同，这是硬闸——降权只会让分更低，遇到全池只剩这一站时仍然会撞上去。
+        let (acct_cap, group_cap) = pace::inflight_caps(&g.cfg.extra);
+        if group_cap > 0 {
+            let live = gs.inflight.load(std::sync::atomic::Ordering::Relaxed);
+            if live >= group_cap {
+                continue;
+            }
+        }
+        // 账号级节流 / 共享池：只在组显式开启时生效，其余一万多组行为完全不变。
+        let pace_on = ctx.pace_acct && pace::flag(&g.cfg.extra, "pace_acct");
+        let pool_shared = ctx.pool_shared && pace::flag(&g.cfg.extra, "pool_shared");
+        let pace_cap = if pool_shared {
+            PACE_TRY_CAP_SHARED
+        } else {
+            PACE_TRY_CAP
+        };
         let primary_group = snap.is_primary(gi);
         // 溢出白名单：入口组 / 实测出过字 / 站方清单里有该模型
         let group_ok = gs.ok.load(std::sync::atomic::Ordering::Relaxed) > 0;
@@ -284,7 +344,38 @@ pub fn pick(
                     .is_some_and(|_| !g.models.known_keys.is_empty());
             let st = state.acct_existing(&g.id, &acct.name);
             let mut soft = false;
+            // 账号级节流（`pace_acct`）：这个号还是好的，只是刚发过车。
+            // 这里**不排除**它，而是记下"最早多久回血"后跳过——真正等到点再发车
+            // 的工作交给上层（一次请求内反复撞同一批号会把每家的分钟桶一起打穿，
+            // 实测旧逻辑下主力成功率只有 6%）。
+            if pace_on {
+                let w = pace::acct_wait(&g.id, &acct.name, now);
+                if w > 0 {
+                    // 单请求对同一个节流组最多撞 `pace_cap` 个不同账号：
+                    // 再多就是在把整组号自己的分钟桶全刷一遍，而实测命中率并不会
+                    // 因此提高。撞够之后改为"原地等最早回血的那个"。
+                    let n = ctx.pace_tries.entry(g.id.clone()).or_insert(0);
+                    if *n >= pace_cap {
+                        // 撞够上限：本组不再逐个试，交给上层"原地等最短回血"。
+                        // group_has_alive 保持 false，这样不会把本组算进"有活号"。
+                        break;
+                    }
+                    *n += 1;
+                    ctx.pace_wait_ms = if ctx.pace_wait_ms == 0 {
+                        w
+                    } else {
+                        ctx.pace_wait_ms.min(w)
+                    };
+                    continue;
+                }
+            }
             if let Some(st) = st.as_ref() {
+                // 账号级硬并发闸（组配置 `max_inflight`）：这个号手上已经压满，跳过。
+                if acct_cap > 0
+                    && st.inflight.load(std::sync::atomic::Ordering::Relaxed) >= acct_cap
+                {
+                    continue;
+                }
                 if st.is_hard_cooled(now) {
                     // 主力组的"垫底接棒"：冷却没冷透就留着，以极低权重排队
                     let hard_until = st.cool_until.load(std::sync::atomic::Ordering::Relaxed);
@@ -370,6 +461,8 @@ pub fn pick(
                 last_pick,
                 spill,
                 caps_ok,
+                pace: pace_on,
+                pool_shared,
             });
             if cands.len() >= CAND_CAP {
                 break 'grp;
@@ -381,7 +474,15 @@ pub fn pick(
     }
 
     if cands.is_empty() {
-        let msg = if rate_cooled > 0 {
+        let wait_ms = ctx.pace_wait_ms;
+        let msg = if wait_ms > 0 {
+            // 节流场景：不是"没有号"，是"号都在喘气"。
+            // 这里明确告诉上层要等多久，避免它把整池号再刷一遍。
+            format!(
+                "主力账号均在节流窗口内，最早 {}ms 后可重试（不换号，原地等更快）",
+                wait_ms
+            )
+        } else if rate_cooled > 0 {
             format!(
                 "已试遍可用账号：{} 个账号处于限速冷却，暂无可试账号",
                 rate_cooled
@@ -394,7 +495,7 @@ pub fn pick(
         } else {
             "全池账号均限速/冷却中，暂无可试账号".to_string()
         };
-        return Err(PickError::new(msg, true));
+        return Err(PickError::new(msg, true).wait(wait_ms));
     }
 
     // 粘滞：同 prompt_cache_key 尽量落回上次的账号，省掉上游重建缓存。
@@ -485,6 +586,19 @@ fn take(c: &Cand, state: &State, ctx: &mut PickCtx) -> Pick {
     let gs = state.group(&c.gid);
     gs.inflight
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // 节流登记必须在**发请求之前**：流式请求可能跑几十秒，
+    // 等 report_ok 回来再登记，这个窗口里同一号已经被别的请求复用了。
+    if c.pace {
+        pace::note_pick(&c.gid, &c.name, now_millis());
+    }
+    // 共享池：整组共用一个上游资源池，换号/换 IP 都不能扩容（实测 16 号并发
+    // 1/16 命中、换 6 个出口 IP 0/8）。唯一有效的办法是把发车错开——
+    // 每笔请求只排一次队，拿到自己那一格再打。
+    let gate_wait_ms = if c.pool_shared {
+        pace::reserve(&c.gid, now_millis())
+    } else {
+        0
+    };
     if !ctx.sticky_key.is_empty() {
         gs.sticky_set(&ctx.sticky_key, &c.name);
     }
@@ -494,6 +608,9 @@ fn take(c: &Cand, state: &State, ctx: &mut PickCtx) -> Pick {
         acct_name: c.name.clone(),
         real_model: c.real_model.clone(),
         soft: c.soft,
+        pace: c.pace,
+        pool_shared: c.pool_shared,
+        gate_wait_ms,
     }
 }
 
@@ -518,6 +635,17 @@ pub fn report_fail(state: &State, ctx: &mut PickCtx, pick: &Pick, kind: gw_core:
     }
     if matches!(kind, gw_core::ErrKind::Rate) {
         state.group(&pick.gid).note_rate();
+        // 节流状态与冷却语义分开记：429 之后这个号的问题不是"坏了"，
+        // 而是"这一分钟的桶被打穿了"，需要 15~30 秒才回血。
+        // 共享池的 429 是"整组一个池子被打穿"，换号救不了，按 0.4 秒档记。
+        if pick.pace {
+            pace::note_rate(
+                &pick.gid,
+                &pick.acct_name,
+                crate::state::now_ms(),
+                pick.pool_shared,
+            );
+        }
     }
     let gs = state.group(&pick.gid);
     gs.fail.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -542,7 +670,25 @@ pub fn report_ok(state: &State, ctx: &PickCtx, pick: &Pick, ms: u64) {
     let gs = state.group(&pick.gid);
     gs.ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     gs.clear_gm_dead(&ctx.model);
+    if pick.pace {
+        pace::note_ok(&pick.gid, &pick.acct_name, crate::state::now_ms());
+    }
+    if pick.pool_shared {
+        // 共享池成功后**不清零**，只让出一个位置并把闸门至少再哑 250ms：
+        // 实测池子的空档是秒级抖动出来的，一次性放开会让下一波并发全撞回去。
+        pace::gate_ok(&pick.gid, crate::state::now_ms());
+    }
     state.record_route(&ctx.model, &pick.gid, true);
+}
+
+/// 打分组级拥塞：这里额外暴露"这个组现在还要不要排队/要不要等回血"。
+pub fn group_gate_wait(gid: &str) -> u64 {
+    pace::gate_wait(gid, crate::state::now_ms())
+}
+
+/// 当前还有多少毫秒才能再对某个账号发车（0 = 立即可发）。
+pub fn acct_pace_wait(gid: &str, acct: &str) -> u64 {
+    pace::acct_wait(gid, acct, crate::state::now_ms())
 }
 
 /// 统计一个组当前的可用账号数（面板用）。
@@ -694,6 +840,7 @@ pub fn explain(
         }
         let primary_group = snap.is_primary(gi);
         let inv_hit = g.inv_map(&ctx.model).is_some();
+        let (acct_cap, group_cap) = pace::inflight_caps(&g.cfg.extra);
         for (idx, acct) in g.enabled_accounts() {
             if ctx.tried.contains(&(g.id.clone(), idx)) {
                 continue;
@@ -707,6 +854,18 @@ pub fn explain(
             let st = state.acct_existing(&g.id, &acct.name);
             let mut notes: Vec<String> = Vec::new();
             let mut soft = false;
+            // 账号级节流：这个号是好的，只是刚发过车。选号时会被跳过，
+            // 面板必须给出同样解释，否则用户会以为"这个号不见了"。
+            let pace_on = ctx.pace_acct && pace::flag(&g.cfg.extra, "pace_acct");
+            if pace_on {
+                let w = pace::acct_wait(&g.id, &acct.name, now);
+                if w > 0 {
+                    notes.push(format!(
+                        "账号级节流中，还需 ~{:.1}s 才可发车（不换号，原地等更快）",
+                        w as f64 / 1000.0
+                    ));
+                }
+            }
             if let Some(st) = st.as_ref() {
                 if st.is_hard_cooled(now) {
                     let hard_until = st.cool_until.load(std::sync::atomic::Ordering::Relaxed);
@@ -789,6 +948,24 @@ pub fn explain(
                 score *= 3.0;
                 factors.push(("free", 3.0));
                 notes.push("该组声明了免费模型，同模型优先白嫖".into());
+            }
+            if pace_on {
+                let gw = pace::gate_wait(&g.id, now);
+                if gw > 0 {
+                    notes.push(format!(
+                        "共享池发车槽，还需 ~{:.0}ms 才轮到本笔",
+                        gw
+                    ));
+                }
+                if group_cap > 0 {
+                    let live = gs.inflight.load(std::sync::atomic::Ordering::Relaxed);
+                    if live >= group_cap {
+                        notes.push(format!("组级硬并发闸已满（{live}/{group_cap}）"));
+                    }
+                }
+            }
+            if acct_cap > 0 && inflight >= acct_cap {
+                notes.push(format!("账号级硬并发闸已满（{inflight}/{acct_cap}）"));
             }
             if declares {
                 notes.push("站方清单声明支持该模型".into());

@@ -1063,6 +1063,10 @@ pub async fn groups(
                 "ok": gs.ok.load(std::sync::atomic::Ordering::Relaxed),
                 "fail": gs.fail.load(std::sync::atomic::Ordering::Relaxed),
                 "note": g.cfg.note,
+                // 调度特性：节流/共享池/免费额度（只读，面板用来打标）
+                "pace_acct": g.cfg.extra.get("pace_acct").and_then(Value::as_bool).unwrap_or(false),
+                "pool_shared": g.cfg.extra.get("pool_shared").and_then(Value::as_bool).unwrap_or(false),
+                "free": g.has_free_models,
             })
         })
         .collect();
@@ -1153,6 +1157,12 @@ pub async fn group_detail(State(ctx): State<Ctx>, Path(gid): Path<String>) -> Re
         "model_rules": g.cfg.model_rules,
         "models": g.models.model_names,
         "rewrite": g.cfg.model_rewrite,
+        // 调度特性（只读）：节流/共享池/免费额度
+        "pace_acct": g.cfg.extra.get("pace_acct").and_then(Value::as_bool).unwrap_or(false),
+        "pool_shared": g.cfg.extra.get("pool_shared").and_then(Value::as_bool).unwrap_or(false),
+        "max_inflight": g.cfg.extra.get("max_inflight").and_then(Value::as_u64),
+        "max_group_inflight": g.cfg.extra.get("max_group_inflight").and_then(Value::as_u64),
+        "free": g.has_free_models,
         "accounts": accts,
     }))
     .into_response()
@@ -2986,24 +2996,21 @@ pub async fn set_rescue_config(
     }
 }
 
-/// `GET /api/checkin/rescue`
+/// `GET /api/checkin/rescue` — 抢救任务状态 + 上一轮摘要。
 pub async fn rescue_status(State(ctx): State<Ctx>) -> Response {
     let job = ctx.rescue_job.lock().clone();
-    Json(json!({"ok": true, "job": job})).into_response()
+    let dir = ctx.config_dir();
+    let meta = crate::rescue::read_meta(&dir);
+    Json(json!({"ok": true, "job": job, "meta": meta})).into_response()
 }
 
-/// `POST /api/checkin/rescue` — 立即触发一轮自动抢救（若同目录有 `auto_rescue.py` 则异步执行）。
+/// `POST /api/checkin/rescue` — 立即触发一轮自动抢救。
+///
+/// 原生实现（`crate::rescue`），不再依赖 `auto_rescue.py`：
+/// 阶段 0 强制重试 → 阶段 1 浏览器（脚本在才跑）→ 阶段 R 原生注册 → key 续期。
 pub async fn run_rescue(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
     if let Some(r) = need_auth(&ctx, &headers) {
         return r;
-    }
-    let script = ctx.config_dir().join("auto_rescue.py");
-    if !script.exists() {
-        return api_error(
-            StatusCode::NOT_FOUND,
-            "missing_script",
-            format!("未在配置目录找到 auto_rescue.py：{}", script.display()),
-        );
     }
     {
         let mut j = ctx.rescue_job.lock();
@@ -3012,7 +3019,7 @@ pub async fn run_rescue(State(ctx): State<Ctx>, headers: HeaderMap) -> Response 
         }
         *j = crate::app::BgJobState {
             state: "running".into(),
-            target: Some("auto_rescue.py".into()),
+            target: Some("rescue-native".into()),
             started: now_millis() / 1000,
             finished: 0,
             ok: None,
@@ -3020,32 +3027,31 @@ pub async fn run_rescue(State(ctx): State<Ctx>, headers: HeaderMap) -> Response 
         };
     }
     let ctx2 = ctx.clone();
-    let dir = ctx.config_dir();
-    std::thread::spawn(move || {
-        let out = std::process::Command::new("python")
-            .arg("-X")
-            .arg("utf8")
-            .arg(&script)
-            .current_dir(&dir)
-            .output();
+    tokio::spawn(async move {
+        // manual = true：即使 checkin_auto.rescue 关着，手动点也必须真跑。
+        let out = crate::rescue::rescue_once(&ctx2, true).await;
+        let txt = match out.get("log").and_then(|v| v.as_array()) {
+            Some(lines) => lines
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            None => out.to_string(),
+        };
+        let summary = match out.get("skip").and_then(|v| v.as_str()) {
+            Some(s) => format!("跳过：{s}"),
+            None => out.to_string(),
+        };
         let mut j = ctx2.rescue_job.lock();
         j.state = "done".into();
         j.finished = now_millis() / 1000;
-        match out {
-            Ok(o) => {
-                j.ok = Some(o.status.success());
-                let txt = format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&o.stdout),
-                    String::from_utf8_lossy(&o.stderr)
-                );
-                j.output = txt.chars().rev().take(1500).collect::<String>().chars().rev().collect();
-            }
-            Err(e) => {
-                j.ok = Some(false);
-                j.output = format!("启动 python 失败：{e}");
-            }
-        }
+        j.ok = Some(out.get("skip").is_none());
+        let body = if txt.is_empty() {
+            summary
+        } else {
+            format!("{summary}\n{txt}")
+        };
+        j.output = body.chars().rev().take(1500).collect::<String>().chars().rev().collect();
     });
     Json(json!({"ok": true, "started": true, "msg": "自动抢救已在后台启动"})).into_response()
 }
@@ -3943,6 +3949,8 @@ pub async fn routing_explain(
     }
     let policy = ctx.routing_policy.get();
     ctxp.free_first = policy.free_first;
+    // 节流/共享池在 `PickCtx::new` 里默认放行，真正开关是组配置，
+    // 所以 explain 无需额外设置就能在 notes 里看到"等回血/排队槽"的原因。
 
     let rows = picker::explain(&snap, &ctx.state, &mut ctxp, limit);
     let out: Vec<Value> = rows
@@ -4896,6 +4904,81 @@ pub async fn sys_check_update(State(ctx): State<Ctx>, headers: HeaderMap) -> Res
         Ok(v) => Json(v).into_response(),
         Err(e) => api_error(StatusCode::BAD_GATEWAY, "check_update", e),
     }
+}
+
+/// `GET /api/sys/storage` — 磁盘占用盘点（只读）。
+///
+/// 面板只看三块：能力探测快照、站方清单、历史备份与数据库体积。
+/// 全部走只读 `stat`，不打开大文件，1.6 万组场景下毫秒级返回。
+pub async fn sys_storage(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let dir = ctx.config_dir();
+    let caps_dir = ctx.caps.dir().to_path_buf();
+    let ttl = gw_runtime::caps::CAPS_TTL / 3600;
+    Json(crate::storage::report(&dir, &caps_dir, ttl)).into_response()
+}
+
+#[derive(Deserialize, Default)]
+pub struct StoragePurgeBody {
+    /// `caps` = 清陈旧探测快照；`backups` = 清历史备份；`all` = 两者都做。
+    #[serde(default)]
+    pub target: String,
+    /// 能力快照保留天数：0 = 按 `CAPS_TTL`（12h）判定。
+    #[serde(default)]
+    pub older_days: u64,
+    /// 每种备份前缀保留最新几份（默认 1）。
+    #[serde(default)]
+    pub keep_latest: usize,
+}
+
+/// `POST /api/sys/storage` — 安全瘦身（要鉴权）。
+///
+/// 只删两类可再生文件；正式配置/状态/数据库在 `storage::PROTECTED` 名单里，
+/// 任何 `target` 都不会碰它们。
+pub async fn sys_storage_purge(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(body): Json<StoragePurgeBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let target = body.target.trim().to_ascii_lowercase();
+    let dir = ctx.config_dir();
+    let caps_dir = ctx.caps.dir().to_path_buf();
+    let ttl = gw_runtime::caps::CAPS_TTL / 3600;
+    let mut done: Vec<Value> = Vec::new();
+    if target.is_empty() || target == "all" || target == "caps" {
+        done.push(crate::storage::purge_caps(&caps_dir, body.older_days, ttl));
+    }
+    if target.is_empty() || target == "all" || target == "backups" {
+        let keep = if body.keep_latest == 0 {
+            1
+        } else {
+            body.keep_latest
+        };
+        done.push(crate::storage::purge_backups(&dir, keep));
+    }
+    if done.is_empty() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "sys_storage",
+            "target 只支持 caps / backups / all",
+        );
+    }
+    let freed: u64 = done
+        .iter()
+        .map(|v| v["freed_bytes"].as_u64().unwrap_or(0))
+        .sum();
+    Json(json!({
+        "ok": true,
+        "freed_bytes": freed,
+        "actions": done,
+        "after": crate::storage::report(&dir, &caps_dir, ttl),
+    }))
+    .into_response()
 }
 
 pub async fn mcp_rpc_endpoint(

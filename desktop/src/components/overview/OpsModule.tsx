@@ -4,7 +4,7 @@ import type { OverviewCtx } from './shared';
 
 /** ⑨ 常用运维：6 个一键动作 */
 export function OpsModule({ ctx }: { ctx: OverviewCtx }) {
-  const { onHide, onNavigate, onAction } = ctx;
+  const { onNavigate, onAction } = ctx;
 
   const quickOps = [
     {
@@ -25,7 +25,6 @@ export function OpsModule({ ctx }: { ctx: OverviewCtx }) {
       title="常用运维"
       sub="⌘K 打开完整命令板"
       bodyClass="p-3"
-      onHide={() => onHide('ops')}
     >
       {/* 阈值 140px：模块 6 列宽（约 353px）时排成 2 列，按钮文字完整不截断；
           被拖到 4 列宽（232px）时自动退化成 1 列，靠 body 滚动兜底。 */}

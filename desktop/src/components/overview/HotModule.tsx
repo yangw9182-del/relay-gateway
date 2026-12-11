@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import { ChevronRight } from 'lucide-react';
 import { fmtInt, fmtMs, pct } from '../../lib/format';
-import { useViewMode } from '../../lib/view-mode';
+import { useModuleViewMode } from './InstanceContext';
 import { EmptyState, Pill } from '../Controls';
 import { ModuleShell } from './ModuleShell';
 import { BarView, ColumnView, DonutView, LineView, ViewModeSwitch } from './ModuleViews';
@@ -9,8 +9,8 @@ import type { OverviewCtx } from './shared';
 
 /** ⑥ 热门调度模型 Top 6 / 高速主力站点 Top 6 */
 export function HotModule({ ctx, mode }: { ctx: OverviewCtx; mode?: 'hot' | 'sites' }) {
-  const { stats, groups, onHide, onNavigate, onInspect } = ctx;
-  const [view, setView] = useViewMode('hot');
+  const { stats, groups, onNavigate, onInspect } = ctx;
+  const [view, setView] = useModuleViewMode('hot');
 
   const hotRoutes = useMemo(
     () => [...(stats?.routes || [])].sort((a, b) => (b.attempts || 0) - (a.attempts || 0)).slice(0, 6),
@@ -156,7 +156,6 @@ export function HotModule({ ctx, mode }: { ctx: OverviewCtx; mode?: 'hot' | 'sit
       title={showHot ? '热门调度模型 Top 6' : '高速主力站点 Top 6'}
       sub={showHot ? '按实际尝试路由次数排序' : '点击任意站点可打开详情抽屉'}
       bodyClass="p-2.5"
-      onHide={() => onHide('hot')}
       actions={
         <>
           <ViewModeSwitch mode={view} onChange={setView} />

@@ -47,8 +47,22 @@ pub fn spawn_all(ctx: Ctx) {
     spawn_caps(ctx.clone());
     spawn_sub_refresh(ctx.clone());
     if checkin_auto_on() {
-        spawn_checkin(ctx);
+        spawn_checkin(ctx.clone());
     }
+    // 自动抢救循环：默认关（`GW_RESCUE_AUTO=1` 才开）。
+    // 生产环境的 Python 网关仍在同目录跑 `auto_rescue.py`，两边同时跑会互相
+    // 抢 `rescue_state.json` / 站方配额，所以默认让 Python 那侧负责，Rust 侧
+    // 只在明确接管后用这个开关打开。
+    if rescue_auto_on() {
+        crate::rescue::spawn_loop(ctx);
+    }
+}
+
+fn rescue_auto_on() -> bool {
+    matches!(
+        std::env::var("GW_RESCUE_AUTO").ok().as_deref(),
+        Some("1") | Some("true") | Some("on")
+    )
 }
 
 /// 订阅池令牌后台续期：仅在 `ctx.subs.any_enabled()` 为 `true` 时触发，关闭状态零成本跳过。

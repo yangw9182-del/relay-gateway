@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { ChevronRight } from 'lucide-react';
 import { api } from '../../lib/api';
 import { fmtCompact, fmtCny, fmtInt, fmtMs, pct } from '../../lib/format';
-import { useViewMode } from '../../lib/view-mode';
+import { useModuleViewMode } from './InstanceContext';
 import { EmptyState, Pill } from '../Controls';
 import { ModuleShell } from './ModuleShell';
 import { BarView, ColumnView, DonutView, LineView, ViewModeSwitch } from './ModuleViews';
@@ -93,9 +93,9 @@ function useModels(on: boolean) {
 
 /** ⑩ 模型热度：按调用量排序（账本） */
 export function ModelRankModule({ ctx }: { ctx: OverviewCtx }) {
-  const { onHide, onNavigate } = ctx;
+  const { onNavigate } = ctx;
   const { data } = useLedger(true);
-  const [mode, setMode] = useViewMode('modelRank');
+  const [mode, setMode] = useModuleViewMode('modelRank');
   const all = useMemo(
     () => [...(data?.by_model || [])].sort((a, b) => b.requests - a.requests),
     [data?.by_model]
@@ -159,7 +159,6 @@ export function ModelRankModule({ ctx }: { ctx: OverviewCtx }) {
       title="模型热度"
       sub={rows.length ? '按账本调用量排序' : '启用用量账本后可见'}
       bodyClass="p-3"
-      onHide={() => onHide('modelRank')}
       actions={
         <>
           <ViewModeSwitch mode={mode} onChange={setMode} />
@@ -180,8 +179,8 @@ export function ModelRankModule({ ctx }: { ctx: OverviewCtx }) {
 
 /** ⑪ 失败诊断：最近调用的失败原因分布 */
 export function FailRankModule({ ctx }: { ctx: OverviewCtx }) {
-  const { stats, onHide, onNavigate } = ctx;
-  const [mode, setMode] = useViewMode('failRank');
+  const { stats, onNavigate } = ctx;
+  const [mode, setMode] = useModuleViewMode('failRank');
   const rows = useMemo(() => {
     const acc = new Map<string, number>();
     for (const c of stats?.calls || []) {
@@ -235,7 +234,6 @@ export function FailRankModule({ ctx }: { ctx: OverviewCtx }) {
       title="失败诊断"
       sub={total > 0 ? `最近窗口共 ${fmtInt(total)} 次失败` : '最近窗口无失败请求'}
       bodyClass="p-3"
-      onHide={() => onHide('failRank')}
       actions={
         <>
           <ViewModeSwitch mode={mode} onChange={setMode} />
@@ -256,8 +254,8 @@ export function FailRankModule({ ctx }: { ctx: OverviewCtx }) {
 
 /** ⑫ 签到概览：今日入账 / 异常站点 */
 export function CheckinCalModule({ ctx }: { ctx: OverviewCtx }) {
-  const { stats, ckExtra, onHide, onNavigate } = ctx;
-  const [mode, setMode] = useViewMode('checkinCal');
+  const { stats, ckExtra, onNavigate } = ctx;
+  const [mode, setMode] = useModuleViewMode('checkinCal');
   const ck = stats?.checkin;
   const okN = ck?.ok_today || 0;
   const sites = ck?.sites || 0;
@@ -276,7 +274,6 @@ export function CheckinCalModule({ ctx }: { ctx: OverviewCtx }) {
       title="签到概览"
       sub={ck?.running ? '正在后台分批执行…' : '今日自动签到进度'}
       bodyClass="p-4"
-      onHide={() => onHide('checkinCal')}
       actions={
         <>
           <ViewModeSwitch mode={mode} onChange={setMode} modes={['detail', 'donut', 'bar']} />
@@ -338,9 +335,9 @@ export function CheckinCalModule({ ctx }: { ctx: OverviewCtx }) {
 
 /** ⑬ 免费模型：数量与站点覆盖 */
 export function FreeQuotaModule({ ctx }: { ctx: OverviewCtx }) {
-  const { onHide, onNavigate } = ctx;
+  const { onNavigate } = ctx;
   const rows = useModels(true);
-  const [mode, setMode] = useViewMode('freeQuota');
+  const [mode, setMode] = useModuleViewMode('freeQuota');
   const freeRows = useMemo(() => rows.filter((r) => r.free), [rows]);
   const totalAlive = useMemo(() => freeRows.reduce((a, r) => a + (r.accounts_alive || 0), 0), [freeRows]);
   const sorted = useMemo(
@@ -399,7 +396,6 @@ export function FreeQuotaModule({ ctx }: { ctx: OverviewCtx }) {
       title="免费模型"
       sub={`${fmtInt(freeRows.length)} 个免费模型 · ${fmtInt(totalAlive)} 个活号可用`}
       bodyClass="p-3"
-      onHide={() => onHide('freeQuota')}
       actions={
         <>
           <ViewModeSwitch mode={mode} onChange={setMode} />
@@ -423,9 +419,9 @@ export function FreeQuotaModule({ ctx }: { ctx: OverviewCtx }) {
 
 /** ⑭ 成本估算：账本汇总 */
 export function CostModule({ ctx }: { ctx: OverviewCtx }) {
-  const { onHide, onNavigate } = ctx;
+  const { onNavigate } = ctx;
   const { data } = useLedger(true);
-  const [mode, setMode] = useViewMode('cost');
+  const [mode, setMode] = useModuleViewMode('cost');
   const ov = data?.overview;
   const rate = data?.usd_cny_rate || 7.2;
   const costUsd = ov?.cost_usd || 0;
@@ -473,7 +469,6 @@ export function CostModule({ ctx }: { ctx: OverviewCtx }) {
       title="成本估算"
       sub={data?.enabled ? '基于用量账本与内置价目表' : '账本未启用，仅为估算'}
       bodyClass="p-4"
-      onHide={() => onHide('cost')}
       actions={
         <>
           <ViewModeSwitch mode={mode} onChange={setMode} />

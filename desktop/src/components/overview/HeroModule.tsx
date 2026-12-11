@@ -1,13 +1,15 @@
-import { Bolt, CalendarCheck, KeyRound, RefreshCw, Zap } from 'lucide-react';
+import { Bolt, CalendarCheck, CopyPlus, GripVertical, KeyRound, RefreshCw, X, Zap } from 'lucide-react';
 import { fmtMs } from '../../lib/format';
 import { getEntryKey } from '../../lib/api';
 import { Pill } from '../Controls';
 import { CopyChip } from './ModuleShell';
+import { useInstanceScope } from './InstanceContext';
 import type { OverviewCtx } from './shared';
 
 /** ① 控制总览：入口地址 / 密钥 / 快捷动作 */
 export function HeroModule({ ctx }: { ctx: OverviewCtx }) {
   const { stats, listen, onAction, onNavigate, copiedKey, copyItem } = ctx;
+  const scope = useInstanceScope();
   const entryKey = getEntryKey();
   const baseEndpoint = `http://${listen || '127.0.0.1:8788'}/v1`;
   const maskedEntryKey = entryKey
@@ -18,9 +20,34 @@ export function HeroModule({ ctx }: { ctx: OverviewCtx }) {
   const stRes = stats?.selftest;
 
   return (
-    <div className="apple-card relative flex h-full flex-col justify-center overflow-hidden p-4 sm:p-5">
+    <div className="apple-card group relative flex h-full flex-col overflow-hidden">
+      <div className="drag-handle flex shrink-0 cursor-grab items-center justify-between gap-2 px-3 py-1.5 active:cursor-grabbing">
+        <GripVertical size={13} className="shrink-0 text-muted/25 transition group-hover:text-muted/70" />
+        <div className="no-drag ml-auto flex shrink-0 items-center gap-1">
+          {scope && (
+            <button
+              type="button"
+              onClick={scope.duplicate}
+              title="复制这一块（形态一起带走）"
+              className="grid h-6 w-6 place-items-center rounded-md text-muted/50 opacity-0 transition hover:bg-elevated hover:text-ink group-hover:opacity-100"
+            >
+              <CopyPlus size={13} />
+            </button>
+          )}
+          {scope && (
+            <button
+              type="button"
+              onClick={scope.remove}
+              title="移除这一块（可从「模块管理」加回来）"
+              className="grid h-6 w-6 place-items-center rounded-md text-muted/50 transition hover:bg-elevated hover:text-ink"
+            >
+              <X size={13} />
+            </button>
+          )}
+        </div>
+      </div>
       <div className="pointer-events-none absolute -right-14 -top-14 h-44 w-44 rounded-full bg-sky-500/10 blur-2xl" />
-      <div className="relative flex flex-wrap items-start justify-between gap-3">
+      <div className="relative flex min-h-0 flex-1 flex-wrap items-start justify-between gap-3 p-4 sm:p-5 sm:pt-3">
         <div className="min-w-0 space-y-2">
           <h1 className="text-[20px] font-bold tracking-tight text-ink">控制总览</h1>
           <div className="flex flex-wrap items-center gap-2">

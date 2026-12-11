@@ -732,6 +732,63 @@ Model 类错误摘 30 分钟，账号被隔离（无余额 / 连续 5·8 次失�
 
 ---
 
+### 4.16 账号调度（节流/共享池/硬闸）+ 存储瘦身 + 签到抢救原生化 + 首页积木化
+
+本轮全部为**本地未发布的累积改动**，`check` 仍为 `配置 OK：16532 组，3230 个模型名，入口密钥 已设置`，`roundtrip` 仍为 `往返差异 0 处`。
+
+#### 一、账号节流与共享池发车槽（新增 `crates/gw-runtime/src/pace.rs`）
+- 依据实测：商汤系（sensenova）每账号独立分钟级 tpm 桶，429 后 3~4s 重撞成功率 41~45%，≤0.3s 仅 4.2%；换号/换 IP 不能扩容。所以**唯一有效手段是拉开发车间隔**。
+- 常量：`ACCT_PACE_GAP_MS=3000`（正常间隔）、`ACCT_PACE_429_MS=15000`、`ACCT_PACE_MAX_MS=30000`、`POOL_SLOT_MIN_MS=80` / `POOL_SLOT_MAX_MS=300`（共享池发车槽自适应区间）、`POOL_OK_GAP_MS=250`、`POOL_IDLE_RESET_MS=8000`、`MAX_WAIT_MS=8000`。
+- API：`acct_wait` / `note_pick` / `note_rate` / `note_ok` / `gate_wait` / `reserve` / `gate_ok` / `flag` / `inflight_caps`；5 个单测通过。
+- **开关在组配置顶层字段**（`pace_acct` / `pool_shared` / `pace_note` / `spill_same_model_only`），经 `Group` 的 `#[serde(flatten)] extra` 读到，**不改 schema、不影响 roundtrip**。`PickCtx::new` 里 `pace_acct/pool_shared` 默认 true（表示「允许生效」），真正是否生效看组配置。
+
+#### 二、picker / relay 接入
+- `picker.rs`（最小 diff）：`PickError.wait_ms` + `.wait()`；`PickCtx` 增 `pace_acct/pool_shared/pace_tries/pace_wait_ms`；`PACE_TRY_CAP=5`、`PACE_TRY_CAP_SHARED=8`；`Cand.pace/pool_shared`；`Pick.pace/pool_shared/gate_wait_ms`；**组级 + 账号级双硬闸**（同一账号并发不超上限，`inflight_caps`）；`take()` 内 `note_pick`+`reserve`；`report_fail(Rate)` 走 `note_rate`；`report_ok` 写 `note_ok`/`gate_ok`；`explain()` 输出节流/发车槽/硬闸 notes。
+- `relay.rs`：选号返回 `wait_ms>0` 时**原地等到点再重选**；共享池排队睡 `gate_wait_ms`；`rp` 改为**无条件** `Some(ctx.routing_policy.get())`（旧代码 `has_custom().then(...)` 导致 `free_first`/`hedge` 在小策略下失效）；节流组/共享池组**不参与 hedge 双发**。
+- 实测（8799）：`/api/groups?q=sensenova` → `pace_acct:true / pool_shared:true`；日志出现 `共享池排队等发车槽 wait_ms=79/158/237/297/300`；8 并发全 ok，wall 1.66s。
+
+#### 三、路由默认值调整（`routing_policy.rs`）
+- `RoutingPolicyConfig::default()`：`hedge_max_bytes=128*1024`（原 0）、`free_first=true`（原 false）。
+- `is_non_default()` 改为**逐字段比对**，避免「只改一项不落盘」。前端 `AdvancedPanels.tsx` 的初值同步为 `hedge_max_bytes:128*1024, free_first:true`，文案更新。
+
+#### 四、只读接口与前端徽标
+- `/api/groups` 列表行加 `pace_acct` / `pool_shared` / `free`；`/api/groups/:gid` 详情加 `pace_acct` / `pool_shared` / `max_inflight` / `max_group_inflight` / `free`。
+- 前端：`types.ts` 补字段；`Groups.tsx` 站点列加「节流 / 共享池 / 免费」Pill；`InspectorDrawer.tsx` 新增「调度特性」KvRow。
+
+#### 五、存储占用盘点与安全瘦身（新增 `crates/gw-api/src/storage.rs`）
+- 接口：`GET /api/sys/storage`（只读盘点）、`POST /api/sys/storage`（body `{target:"caps"|"backups"|"all", older_days?, keep_latest?}`）。
+- 安全边界：`PROTECTED` 24 项白名单（正式配置 / 状态 / 数据库）**永不删除**；只处理两类可再生文件 —— **过期探测快照**（`caps` 超过 TTL，默认 12h）与**历史备份**（`*.bak*`，排除 `.log` / `.log.resp`）。备份按「每组保留最新 1 份」。
+- **实盘执行**（8799，已验收）：`caps` 删 404 文件 / 释放 **34,522,256 B**（`chat_caps.d` 剩 2 个 json / 700,633 B）；`backups` `keep_latest:1` 删 348 文件 / 释放 **1,609,148,178 B（约 1.5 GiB）**，剩 94 份 / 393,176,893 B、`purgeable=0`。合计约 **1.64 GB**。清理后 `roundtrip` 仍 **0 处差异**，正式文件字节数不变。
+- **踩坑修复**：`backup_prefix` 原实现对 183 个 `.bak_*` 前缀式文件返回空串，会把互不相干的备份归成一组一次删光。已改成两级判定 + `strip_stamp_tail`（兼容 `_YYYYMMDD_HHMM` 与 `_HHMMSS`），拿到非空前缀才成组，认不出原名则整名成组（等于不删，保守优先），并补 3 条断言。
+- 前端：`AdvancedPanels.tsx` 新增「存储占用与安全瘦身」卡片（快照 / 备份 / 清单 / 数据库 + 两个带预计释放量的清理按钮 + 重新盘点）。
+- 操作提示：`POST` 必须用 Python `urllib` 发 JSON，PowerShell 的 `curl.exe -d '{\"target\":\"caps\"}'` 会被破坏成非法 JSON；`GET` 首次遍历 1.7 万文件目录约 38s，需放宽超时。
+
+#### 六、签到自动抢救 / 自动注册 / key 续期：原生化（新增 `crates/gw-api/src/rescue.rs`）
+- 不再依赖 `auto_rescue.py` / Python 运行时，复刻其语义：`CYCLE_SECS=30*60`、`STARTUP_DELAY_SECS=15*60`、`STAGE0_MAX=20`、`STAGE1_MAX=40`、`NEW_SITES_MAX=10`。
+- 状态：`rescue_state.json`（`SiteRescue{day,att,next,stage,bt,rt,revived}` 与 `_meta`）、`_register_day.json`（`{day,n}` 日预算，先预扣执行）、`_reg_turnstile_skip.json`（30 天 turnstile 跳过表；填了 `capmonster_key` 即清空）。
+- 三段：阶段0 复用 `crate::admin::run_checkin(ctx,false,true,only,2)` 强制重试（退避 30/60/120 分钟，`att>=3` 转阶段1）；阶段1 保留 `browser_checkin_cdp.py` 子进程（每站 180s 硬超时、`creation_flags(0x0800_0000)` 无窗口，脚本不在就跳过）；阶段R 原生注册（`/api/user/register` → `/api/user/login`（带 `turnstile:"test"`）→ `/api/user/checkin` → `/api/token/` → `/api/token/{id}/key`）。
+- 注册回写：`upsert_group` 走 `ctx.registry.mutate`（保留组数骤降护栏），同组同账号名覆盖 key、其它账号只追加、无组则建 `e_<host>` 组；`write_checkin_cred` 只改命中站的 `username/password`，备份 `json.bak_rust_<ts>` 后 `registry::atomic_write`。
+- 续期：`renew_keys` / `renew_per_day`（每轮 ≤8）对「启用、有 username/password 但 key 为空」的组重跑 登录→建 key→upsert。**注意：Python 侧 `renew_per_day` 默认 5 且从未实现，Rust 侧默认 10 并已实现，两边不一致是有意的。**
+- `POST /api/checkin/rescue` 改为原生（`target:"rescue-native"`，`tokio::spawn` → `rescue_once(ctx, manual=true)`，输出截尾 1500 字符）；`GET` 新增 `meta`（上轮摘要）。`auto_rescue.py` 不再被调用。
+- **后台开关 `GW_RESCUE_AUTO`（默认关）**：生产 Python 网关仍跑 `auto_rescue.py`，两边同跑会互抢状态文件与站方配额，所以 Rust 侧自动循环必须显式开启。
+- 单测 5 个：用户名规则截断 / 永久死因收敛 / 预算跨天重置 / 状态往返保字段 / 回写只动命中站。
+
+#### 七、首页积木化 v4（`desktop/src/lib/dashboard.ts` + `view-mode.ts` + `components/overview/*`）
+- 存储：`rg.dashboard.v4` = `{instances:[{key,id}], layouts}`（旧 v3 仅首次迁移）；`rg.viewmode.v2` 键从模板 id 换成**实例 key**（`rg.viewmode.v1` 一次性迁移）。
+- 同一模板可放多块（`kpi` / `kpi-2`），每块独立记忆展示形态（明细/条形/柱状/环形/折线）；`addInstance` / `removeInstance` / `duplicateInstance` / `applyPreset`（ops / cost / minimal / full）。
+- 模块组件几乎不改：新增 `components/overview/InstanceContext.tsx`（`InstanceScope` + `useInstanceScope` + `useModuleViewMode`），Overview 用 Provider 包住每块积木，模块内写的仍是模板 id，自动解析成实例 key。
+- `ModuleShell` 头部新增「复制这一块」（`CopyPlus`，hover 露出）与移除按钮；`HeroModule` 补了 `drag-handle` 顶栏（原来无法拖动/复制/移除）；9 个模块的 `useViewMode` 统一换成 `useModuleViewMode`，`onHide` 传参全部移除改为作用域提供。
+- 「模块管理」面板改为两区：**已放置**（逐块列出，可复制/移除）+ **积木库**（每个模板显示已放数量，点一下再加一块）；工具条显示「N 块 / M 未放置」。
+- 构建产物：`index-CVfJ8k4I.js` 314.70 kB / `grid-rvptrhQk.js` 211.66 kB / `charts-Bpf9G13H.js` 449.09 kB / `index-CZA26dwp.css` 61.03 kB。
+
+#### 八、本轮验收
+- `cargo test --workspace`：全绿（`gw-api` 42 passed, 0 failed）。
+- `cargo clippy -p gw-api -p gw-runtime`：43 warning / 0 error（全部存量噪音，新增文件仅风格提示）。
+- `cargo fmt --check`：全仓 685 处存量 diff（57 个文件），**不作为门禁，也不要跑 `cargo fmt`**（会破坏最小 diff）。
+- `cd desktop && npm run build`：通过。
+
+---
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

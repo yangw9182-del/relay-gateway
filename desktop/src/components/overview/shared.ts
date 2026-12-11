@@ -1,4 +1,5 @@
 import type { CheckinStatusResponse, GroupRow, SeriesBucket, StatsResponse, ViewKey } from '../../types';
+import type { ModuleId } from '../../lib/dashboard';
 
 /** 首页可触发的运维动作（与 App.tsx 的 runAction 一致） */
 export type ActionKind = 'reload' | 'fetch' | 'verify' | 'test' | 'rebind' | 'recheck' | 'checkin';
@@ -22,8 +23,10 @@ export interface OverviewCtx {
   /** 复制按钮的 1.6s 成功态 key */
   copiedKey: string | null;
   copyItem: (id: string, text: string, label: string) => void;
-  /** 隐藏模块 */
+  /** 隐藏模块（参数是**模板 id**：移除该模板的第一块积木） */
   onHide: (id: string) => void;
+  /** 添加一块积木（同模板可多块） */
+  onAdd: (id: ModuleId) => void;
 }
 
 export type SeriesWin = '15' | '30' | '60';

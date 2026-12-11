@@ -1,0 +1,44 @@
+import { createContext, useContext } from 'react';
+import type { ModuleId } from '../../lib/dashboard';
+import { useViewMode, type ViewMode } from '../../lib/view-mode';
+
+/**
+ * 积木实例作用域。
+ *
+ * 首页一个模板可以摆多块（`kpi` / `kpi-2`），每块要记住自己的展示形态、
+ * 要能单独复制和移除。但 14 个模块组件里写的都是模板 id（`useViewMode('kpi')`、
+ * `onHide('kpi')`）——如果给每个组件都加 `instanceKey` 参数，等于把 14 个文件
+ * 全改一遍，容易漏也容易把已有布局改坏。
+ *
+ * 这里改用一个作用域：Overview 渲染每一块时用 `<InstanceScope.Provider>` 包住，
+ * 模块内部的 `useModuleViewMode()` 会自动把模板 id 解析成当前实例 key，
+ * `ModuleShell` 也直接从这里拿「复制 / 移除」回调。组件本身几乎没有改动。
+ */
+export interface InstanceScopeValue {
+  /** 实例 key（`kpi`、`kpi-2`） */
+  key: string;
+  /** 模板 id（`kpi`） */
+  id: ModuleId;
+  /** 移除这一块 */
+  remove: () => void;
+  /** 复制这一块（形态一起带走） */
+  duplicate: () => void;
+}
+
+export const InstanceScope = createContext<InstanceScopeValue | null>(null);
+
+/** 当前积木实例；不在首页栅格里（比如单测/预览）时为 null */
+export function useInstanceScope(): InstanceScopeValue | null {
+  return useContext(InstanceScope);
+}
+
+/**
+ * 模块级展示形态。
+ *
+ * 第一个参数仍是模板 id（保持各模块调用点不变），实际存储键会自动换成
+ * 当前实例 key —— 于是同模板的两块积木可以一块看明细、一块看环形。
+ */
+export function useModuleViewMode(id: ModuleId, fallback: ViewMode = 'detail') {
+  const scope = useInstanceScope();
+  return useViewMode(scope?.key ?? id, fallback);
+}

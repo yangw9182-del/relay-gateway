@@ -1,12 +1,14 @@
 import type { ReactNode } from 'react';
-import { Check, Copy, GripVertical, X } from 'lucide-react';
+import { Check, Copy, CopyPlus, GripVertical, X } from 'lucide-react';
+import { useInstanceScope } from './InstanceContext';
 
 /**
  * 首页模块外壳。
  *
  * - 头部即拖拽把手（`.drag-handle`，react-grid-layout 的 dragConfig.handle 指向它）；
  * - 头部按钮区带 `.no-drag`，避免点按钮时误触发拖拽；
- * - `onHide` 存在时显示隐藏按钮（模块进「已隐藏」列表，可从工具栏恢复）。
+ * - `onHide` 缺省时从积木作用域取「移除这一块」，所以每个模块不用自己传回调；
+ * - 作用域存在时额外给一个「复制这一块」按钮（同模板多块 = 一个模块多种玩法）。
  */
 export function ModuleShell({
   title,
@@ -23,6 +25,8 @@ export function ModuleShell({
   children: ReactNode;
   bodyClass?: string;
 }) {
+  const scope = useInstanceScope();
+  const hide = onHide ?? scope?.remove;
   return (
     <section className="apple-card group relative flex h-full flex-col overflow-hidden">
       <header className="drag-handle flex shrink-0 cursor-grab items-center justify-between gap-2 border-b border-hairline/70 px-3.5 py-2 active:cursor-grabbing">
@@ -38,11 +42,21 @@ export function ModuleShell({
         </div>
         <div className="no-drag flex shrink-0 items-center gap-1.5">
           {actions}
-          {onHide && (
+          {scope && (
             <button
               type="button"
-              onClick={onHide}
-              title="隐藏该模块"
+              onClick={scope.duplicate}
+              title="复制这一块（形态一起带走）"
+              className="grid h-6 w-6 place-items-center rounded-md text-muted/50 opacity-0 transition hover:bg-elevated hover:text-ink group-hover:opacity-100"
+            >
+              <CopyPlus size={13} />
+            </button>
+          )}
+          {hide && (
+            <button
+              type="button"
+              onClick={hide}
+              title="移除这一块（可从「模块管理」加回来）"
               className="grid h-6 w-6 place-items-center rounded-md text-muted/50 transition hover:bg-elevated hover:text-ink"
             >
               <X size={13} />

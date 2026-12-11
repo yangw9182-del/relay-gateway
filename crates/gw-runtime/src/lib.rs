@@ -11,6 +11,7 @@ pub mod extra_providers;
 pub mod harness_sanitize;
 pub mod local_proxy;
 pub mod memprof;
+pub mod pace;
 pub mod picker;
 pub mod probe;
 pub mod proxy;

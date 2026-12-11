@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { LayoutGrid, RotateCcw } from 'lucide-react';
+import { Copy, LayoutGrid, Plus, RotateCcw, X } from 'lucide-react';
 import 'react-grid-layout/css/styles.css';
 import 'react-resizable/css/styles.css';
 import { ResponsiveGridLayout, useContainerWidth, type Layout } from 'react-grid-layout';
@@ -9,18 +9,23 @@ import {
   COLS,
   GRID_MARGIN,
   MODULES,
+  MODULE_MAP,
   PRESETS,
   ROW_HEIGHT,
+  addInstance,
   applyPreset,
+  duplicateInstance,
   loadDashboard,
+  removeInstance,
   resetDashboard,
   saveDashboard,
   type DashboardState,
   type Layouts,
   type ModuleId,
+  type ModuleInstance,
   type PresetId,
 } from '../lib/dashboard';
-import { resetViewModes } from '../lib/view-mode';
+import { copyViewMode, dropViewMode, resetViewModes } from '../lib/view-mode';
 import type { CheckinStatusResponse, GroupRow, SeriesBucket, StatsResponse, ViewKey } from '../types';
 import { HeroModule } from '../components/overview/HeroModule';
 import { KpiModule } from '../components/overview/KpiModule';
@@ -37,6 +42,7 @@ import {
   FreeQuotaModule,
   ModelRankModule,
 } from '../components/overview/ExtraModules';
+import { InstanceScope } from '../components/overview/InstanceContext';
 import type { ActionKind, OverviewCtx, SeriesWin } from '../components/overview/shared';
 
 /** 注入 RGL 自身样式已在模块顶层 import；这里只补几个本项目需要的微调 */
@@ -188,29 +194,55 @@ export function OverviewPage({
     [onToast]
   );
 
-  const onHide = useCallback((id: string) => {
+  /** 所有积木变更都走这里：改状态 + 落盘 */
+  const commit = useCallback((fn: (prev: DashboardState) => DashboardState) => {
     setDash((prev) => {
-      const next: DashboardState = {
-        ...prev,
-        visible: prev.visible.filter((x) => x !== id),
-        hidden: Array.from(new Set([...prev.hidden, id as ModuleId])),
-      };
-      saveDashboard(next);
+      const next = fn(prev);
+      if (next !== prev) saveDashboard(next);
       return next;
     });
   }, []);
 
-  const onShow = useCallback((id: ModuleId) => {
-    setDash((prev) => {
-      const next: DashboardState = {
-        ...prev,
-        visible: prev.visible.includes(id) ? prev.visible : [...prev.visible, id],
-        hidden: prev.hidden.filter((x) => x !== id),
-      };
+  /** 添加一块积木（同模板可多块；新块默认落在底部） */
+  const onAdd = useCallback(
+    (id: ModuleId) => {
+      commit((prev) => addInstance(prev, id));
+      onToast(`已添加「${MODULE_MAP.get(id)?.title ?? id}」`, 'ok');
+    },
+    [commit, onToast]
+  );
+
+  /** 移除某块积木（连同它的形态偏好一起清掉） */
+  const onRemove = useCallback(
+    (key: string) => {
+      dropViewMode(key);
+      commit((prev) => removeInstance(prev, key));
+    },
+    [commit]
+  );
+
+  /** 复制某块积木：位置与形态一起带走 */
+  const onDuplicate = useCallback(
+    (key: string) => {
+      const next = duplicateInstance(dash, key);
+      if (next === dash) return;
+      const added = next.instances[next.instances.length - 1];
+      if (!added || added.key === key) return;
+      copyViewMode(key, added.key);
+      setDash(next);
       saveDashboard(next);
-      return next;
-    });
-  }, []);
+    },
+    [dash]
+  );
+
+  /** 模板 id 维度的移除：删掉该模板的第一块（兼容老的 onHide 语义） */
+  const onHide = useCallback(
+    (id: string) => {
+      const hit = dash.instances.find((i) => i.id === id || i.key === id);
+      if (hit) onRemove(hit.key);
+    },
+    [dash.instances, onRemove]
+  );
 
   const onLayoutChange = useCallback(
     (_layout: unknown, layouts: Partial<Record<string, Layout>>) => {
@@ -251,6 +283,7 @@ export function OverviewPage({
       copiedKey,
       copyItem,
       onHide,
+      onAdd,
     }),
     [
       stats,
@@ -268,6 +301,7 @@ export function OverviewPage({
       copiedKey,
       copyItem,
       onHide,
+      onAdd,
     ]
   );
 
@@ -306,27 +340,37 @@ export function OverviewPage({
     }
   };
 
-  const visibleModules = MODULES.filter((m) => dash.visible.includes(m.id));
-  const hiddenModules = MODULES.filter((m) => !dash.visible.includes(m.id));
+  /** 每块积木：作用域里带上自己的 key，模块内部据此记住形态、提供复制/移除 */
+  const renderInstance = (inst: ModuleInstance) => (
+    <InstanceScope.Provider
+      value={{
+        key: inst.key,
+        id: inst.id,
+        remove: () => onRemove(inst.key),
+        duplicate: () => onDuplicate(inst.key),
+      }}
+    >
+      {renderModule(inst.id)}
+    </InstanceScope.Provider>
+  );
+
+  const placedCount = useMemo(() => {
+    const m = new Map<ModuleId, number>();
+    for (const i of dash.instances) m.set(i.id, (m.get(i.id) ?? 0) + 1);
+    return m;
+  }, [dash.instances]);
+
+  const idleTemplates = MODULES.filter((m) => !placedCount.has(m.id));
+
+  /** 只保留当前实例的布局，防止删块后留下空位 */
   const layouts = useMemo(() => {
+    const keys = new Set(dash.instances.map((i) => i.key));
     const base: Layouts = {};
     for (const [bp, list] of Object.entries(dash.layouts)) {
-      // 只保留当前可见模块，防止隐藏后布局里留下空位
-      base[bp] = list.filter((it) => dash.visible.includes(it.i as ModuleId));
-    }
-    if (!base.lg || !base.lg.length) {
-      base.lg = MODULES.filter((m) => dash.visible.includes(m.id)).map((m) => ({
-        i: m.id,
-        x: m.lg.x,
-        y: m.lg.y,
-        w: m.lg.w,
-        h: m.lg.h,
-        minW: m.minW,
-        minH: m.minH,
-      }));
+      base[bp] = list.filter((it) => keys.has(it.i));
     }
     return base;
-  }, [dash.layouts, dash.visible]);
+  }, [dash.layouts, dash.instances]);
 
   return (
     <div className="space-y-3">
@@ -392,13 +436,18 @@ export function OverviewPage({
           >
             <LayoutGrid size={13} />
             模块管理
-            {hiddenModules.length > 0 && (
+            <span className="rounded-full bg-elevated px-1.5 text-[10px] font-semibold text-muted">
+              {dash.instances.length} 块
+            </span>
+            {idleTemplates.length > 0 && (
               <span className="rounded-full bg-amber-500/20 px-1.5 text-[10px] font-semibold text-amber-600 dark:text-amber-400">
-                {hiddenModules.length} 隐藏
+                {idleTemplates.length} 未放置
               </span>
             )}
           </button>
-          <span className="text-[11px] text-muted">拖拽标题栏可重排 · 四边与四角均可缩放</span>
+          <span className="text-[11px] text-muted">
+            拖拽标题栏重排 · 四边四角缩放 · 同一模块可摆多块，各自记住形态
+          </span>
         </div>
         <div className="flex items-center gap-1.5">
           {PRESETS.map((p) => (
@@ -424,39 +473,88 @@ export function OverviewPage({
       </div>
 
       {manageOpen && (
-        <div className="apple-card space-y-2.5 p-3.5">
-          <div className="flex items-center justify-between">
-            <h3 className="text-[13px] font-semibold text-ink">模块管理</h3>
-            <span className="text-[11px] text-muted">
-              共 {MODULES.length} 个模块 · 已显示 {visibleModules.length} 个
-            </span>
-          </div>
-          <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3 lg:grid-cols-4">
-            {MODULES.map((m) => {
-              const on = dash.visible.includes(m.id);
-              return (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={() => (on ? onHide(m.id) : onShow(m.id))}
-                  className={`flex items-start gap-2 rounded-xl border px-2.5 py-1.5 text-left transition ${
-                    on
-                      ? 'border-sky-400/50 bg-sky-500/8'
-                      : 'border-hairline/60 bg-elevated/50 opacity-60 hover:opacity-100'
-                  }`}
-                >
+        <div className="apple-card space-y-3 p-3.5">
+          {/* 已放置的积木：逐块列出，可单独移除或复制 */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <h3 className="text-[13px] font-semibold text-ink">已放置 {dash.instances.length} 块</h3>
+              <span className="text-[11px] text-muted">同一模板放多块时，每块可以看不同的样子</span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {dash.instances.map((inst) => {
+                const def = MODULE_MAP.get(inst.id);
+                return (
                   <span
-                    className={`mt-1 h-2 w-2 shrink-0 rounded-full ${
-                      on ? 'bg-emerald-500' : 'bg-muted/40'
-                    }`}
-                  />
-                  <span className="min-w-0">
-                    <span className="block truncate text-[12px] font-semibold text-ink">{m.title}</span>
-                    <span className="block truncate text-[10.5px] text-muted">{m.desc}</span>
+                    key={inst.key}
+                    className="inline-flex items-center gap-1 rounded-lg border border-sky-400/40 bg-sky-500/8 py-1 pl-2 pr-1 text-[11.5px] text-ink"
+                  >
+                    <span className="font-medium">{def?.title ?? inst.id}</span>
+                    {inst.key !== inst.id && (
+                      <span className="font-mono text-[10px] text-muted">#{inst.key.split('-').slice(1).join('-')}</span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onDuplicate(inst.key)}
+                      title="复制这一块（形态一起带走）"
+                      className="grid h-5 w-5 place-items-center rounded text-muted transition hover:bg-elevated hover:text-ink"
+                    >
+                      <Copy size={11} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onRemove(inst.key)}
+                      title="移除这一块"
+                      className="grid h-5 w-5 place-items-center rounded text-muted transition hover:bg-elevated hover:text-ink"
+                    >
+                      <X size={11} />
+                    </button>
                   </span>
-                </button>
-              );
-            })}
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="h-px bg-hairline/60" />
+
+          {/* 可添加的模板：每个模板显示已放数量，点一下就再放一块 */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <h3 className="text-[13px] font-semibold text-ink">积木库</h3>
+              <span className="text-[11px] text-muted">共 {MODULES.length} 个模板 · 点一下再加一块</span>
+            </div>
+            <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3 lg:grid-cols-4">
+              {MODULES.map((m) => {
+                const n = placedCount.get(m.id) ?? 0;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => onAdd(m.id)}
+                    className={`group/card flex items-start gap-2 rounded-xl border px-2.5 py-1.5 text-left transition ${
+                      n > 0
+                        ? 'border-hairline/60 bg-elevated/50 hover:border-sky-400/50'
+                        : 'border-hairline/50 bg-elevated/30 hover:border-sky-400/50 hover:bg-elevated/60'
+                    }`}
+                  >
+                    <span
+                      className={`mt-1 grid h-4 w-4 shrink-0 place-items-center rounded-full ${
+                        n > 0 ? 'bg-sky-500/15 text-sky-500' : 'bg-elevated text-muted/60'
+                      }`}
+                    >
+                      {n > 0 ? (
+                        <span className="text-[9px] font-bold leading-none">{n}</span>
+                      ) : (
+                        <Plus size={10} />
+                      )}
+                    </span>
+                    <span className="min-w-0">
+                      <span className="block truncate text-[12px] font-semibold text-ink">{m.title}</span>
+                      <span className="block truncate text-[10.5px] text-muted">{m.desc}</span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </div>
       )}
@@ -476,9 +574,9 @@ export function OverviewPage({
             resizeConfig={{ handles: ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'] }}
             onLayoutChange={onLayoutChange}
           >
-            {visibleModules.map((m) => (
-              <div key={m.id} className="overflow-hidden">
-                {renderModule(m.id)}
+            {dash.instances.map((inst) => (
+              <div key={inst.key} className="overflow-hidden">
+                {renderInstance(inst)}
               </div>
             ))}
           </ResponsiveGridLayout>

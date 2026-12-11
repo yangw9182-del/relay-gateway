@@ -150,6 +150,12 @@ export interface GroupRow {
   cooled: number;
   ok: number;
   fail: number;
+  /** 账号级节流（组配置 extra.pace_acct） */
+  pace_acct?: boolean;
+  /** 共享池发车槽（组配置 extra.pool_shared） */
+  pool_shared?: boolean;
+  /** 该组声明了免费模型（`:free` 尾巴） */
+  free?: boolean;
 }
 
 export interface AccountDetail {
@@ -188,6 +194,12 @@ export interface GroupDetail {
   note?: string;
   models: string[];
   rewrite: Record<string, string>;
+  /** 调度特性（只读） */
+  pace_acct?: boolean;
+  pool_shared?: boolean;
+  max_inflight?: number;
+  max_group_inflight?: number;
+  free?: boolean;
   accounts: AccountDetail[];
 }
 

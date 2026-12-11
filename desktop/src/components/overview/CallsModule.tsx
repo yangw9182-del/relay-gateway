@@ -15,7 +15,7 @@ export function CallsModule({
   onlyFail: boolean;
   onToggleOnlyFail: (v: boolean) => void;
 }) {
-  const { stats, onHide, onNavigate, onInspect } = ctx;
+  const { stats, onNavigate, onInspect } = ctx;
   const allCalls = stats?.calls || [];
   const calls = allCalls.filter((c) => !onlyFail || !c.ok).slice(0, 20);
   const recentOk = allCalls.filter((c) => c.ok).length;
@@ -28,7 +28,6 @@ export function CallsModule({
     <ModuleShell
       title="最近调用"
       bodyClass="p-0"
-      onHide={() => onHide('calls')}
       actions={
         <>
           {allCalls.length > 0 && (

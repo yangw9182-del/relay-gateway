@@ -26,6 +26,14 @@ pub enum RouteStrategy {
     SpeedFirst,
 }
 
+/// 默认对冲上限：只对冲 128 KiB 以内的小包。
+/// 默认对冲上限：只对冲 128 KiB 以内的小包。
+pub const DEFAULT_HEDGE_MAX_BYTES: usize = 128 * 1024;
+/// 默认首字降级阈值（秒）。
+pub const DEFAULT_TTFT_FALLBACK_SECS: u64 = 10;
+/// 默认对冲延迟（毫秒）。
+pub const DEFAULT_HEDGE_DELAY_MS: u64 = 800;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RoutingPolicyConfig {
@@ -38,11 +46,19 @@ pub struct RoutingPolicyConfig {
     pub pseudo_stream: bool,
     /// 流式首字降级阈值（秒；0 = 关闭）
     pub ttft_fallback_secs: u64,
-    /// 竞速对冲上限（字节；0 = 关闭；建议 262144 = 256KiB）
+    /// 竞速对冲上限（字节；0 = 关闭；默认 128 KiB 只对冲小包）。
+    ///
+    /// 小包的首字延迟几乎全是"选站+建连"的成本，双发一路能显著降低 p90；
+    /// 大包双发会白烧上游额度，所以只在 128 KiB 以内启用。
+    /// 账号级节流与共享池组**不参与对冲**（见 `relay.rs`）：它们的额度是紧的，
+    /// 双发等于自己撞自己。
     pub hedge_max_bytes: usize,
     /// 竞速对冲延迟（毫秒）
     pub hedge_delay_ms: u64,
-    /// 免费优先：含免费模型声明的组在同等条件下获得 3 倍权重
+    /// 免费优先：含免费模型声明的组在同等条件下获得 3 倍权重。
+    ///
+    /// 默认开启：厂商给的免费额度会过期，不优先用等于白扔。
+    /// 只看"组里确实声明了 `:free`/`-free` 模型"的组，付费组不受影响。
     pub free_first: bool,
 }
 
@@ -54,23 +70,29 @@ impl Default for RoutingPolicyConfig {
             per_model: HashMap::new(),
             pseudo_stream: false,
             ttft_fallback_secs: 10,
-            hedge_max_bytes: 0,
+            hedge_max_bytes: 128 * 1024,
             hedge_delay_ms: 800,
-            free_first: false,
+            free_first: true,
         }
     }
 }
 
 impl RoutingPolicyConfig {
+    /// 是否与出厂默认不同（决定要不要落盘 `routing_policy.json`）。
+    ///
+    /// 这里逐字段与 `Default` 比较，而不是写死字面量——默认值本身会调整
+    /// （例如把 `free_first` 打开、把对冲上限从 0 改成 128 KiB），
+    /// 写死字面量会让"用户什么都没改"被误判成"用户自定义过"。
     pub fn is_non_default(&self) -> bool {
-        self.strategy != RouteStrategy::Smart
-            || !self.nodes.is_empty()
-            || !self.per_model.is_empty()
-            || self.pseudo_stream
-            || self.ttft_fallback_secs != 10
-            || self.hedge_max_bytes > 0
-            || self.hedge_delay_ms != 800
-            || self.free_first
+        let d = Self::default();
+        self.strategy != d.strategy
+            || self.nodes != d.nodes
+            || self.per_model != d.per_model
+            || self.pseudo_stream != d.pseudo_stream
+            || self.ttft_fallback_secs != d.ttft_fallback_secs
+            || self.hedge_max_bytes != d.hedge_max_bytes
+            || self.hedge_delay_ms != d.hedge_delay_ms
+            || self.free_first != d.free_first
     }
 }
 

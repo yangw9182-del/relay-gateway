@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 import { fmtCompact, pct } from '../../lib/format';
-import { useViewMode } from '../../lib/view-mode';
+import { useModuleViewMode } from './InstanceContext';
 import { Pill } from '../Controls';
 import { ModuleShell } from './ModuleShell';
 import { BarView, ColumnView, DonutView, ViewModeSwitch } from './ModuleViews';
@@ -8,8 +8,8 @@ import type { OverviewCtx } from './shared';
 
 /** ⑤ 健康度与出口分布：成功率环形 + 地区 Top 5 */
 export function HealthModule({ ctx }: { ctx: OverviewCtx }) {
-  const { stats, onHide, onNavigate } = ctx;
-  const [mode, setMode] = useViewMode('health', 'bar');
+  const { stats, onNavigate } = ctx;
+  const [mode, setMode] = useModuleViewMode('health', 'bar');
   const t = stats?.totals;
   const p = stats?.pool;
   const ck = stats?.checkin;
@@ -39,7 +39,6 @@ export function HealthModule({ ctx }: { ctx: OverviewCtx }) {
       title="健康度与出口分布"
       sub={totalReq > 0 ? '基于实时调用成功率' : '基于站池存活与出口地域'}
       bodyClass="flex h-full flex-col justify-between gap-3 p-4"
-      onHide={() => onHide('health')}
       actions={
         <>
           <ViewModeSwitch mode={mode} onChange={setMode} modes={['bar', 'column', 'donut']} />

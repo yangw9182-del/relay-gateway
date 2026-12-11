@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 import { fmtInt, fmtHm, pct } from '../../lib/format';
-import { useViewMode } from '../../lib/view-mode';
+import { useModuleViewMode } from './InstanceContext';
 import { EmptyState, SegmentedControl } from '../Controls';
 import { TimeChart } from '../TimeChart';
 import { CHART_COLORS } from '../../lib/chart-theme';
@@ -10,8 +10,8 @@ import type { OverviewCtx, SeriesWin } from './shared';
 
 /** ③ 请求吞吐趋势：uPlot 画时序（LTTB 降采样），窗口可切 */
 export function TrafficModule({ ctx }: { ctx: OverviewCtx }) {
-  const { stats, series, seriesWin, onChangeSeriesWin, onHide } = ctx;
-  const [mode, setMode] = useViewMode('traffic', 'line');
+  const { stats, series, seriesWin, onChangeSeriesWin } = ctx;
+  const [mode, setMode] = useModuleViewMode('traffic', 'line');
   const okN = stats?.req?.ok || 0;
   const failN = stats?.req?.fail || 0;
 
@@ -54,7 +54,6 @@ export function TrafficModule({ ctx }: { ctx: OverviewCtx }) {
       title="请求吞吐趋势"
       sub={hasData ? `累计成功 ${fmtInt(okN)} · 失败 ${fmtInt(failN)}` : '按分钟统计成功 / 失败请求数'}
       bodyClass="flex h-full flex-col p-3"
-      onHide={() => onHide('traffic')}
       actions={
         <>
           <ViewModeSwitch mode={mode} onChange={setMode} modes={['line', 'column', 'donut']} />
@@ -108,8 +107,8 @@ export function TrafficModule({ ctx }: { ctx: OverviewCtx }) {
 
 /** ④ 站点分级：recharts 柱状（性能已按 chart-theme 调优） */
 export function TiersModule({ ctx }: { ctx: OverviewCtx }) {
-  const { stats, groups, onHide, onNavigate } = ctx;
-  const [mode, setMode] = useViewMode('tiers', 'bar');
+  const { stats, groups, onNavigate } = ctx;
+  const [mode, setMode] = useModuleViewMode('tiers', 'bar');
   const okN = stats?.req?.ok || 0;
   const failN = stats?.req?.fail || 0;
 
@@ -138,7 +137,6 @@ export function TiersModule({ ctx }: { ctx: OverviewCtx }) {
       title="站点分级与活号分布"
       sub={`已采样 ${fmtInt(groups.length)} 个配置站点 · 按响应等级汇总`}
       bodyClass="p-3"
-      onHide={() => onHide('tiers')}
       actions={
         <>
           <ViewModeSwitch mode={mode} onChange={setMode} modes={['bar', 'column', 'donut']} />

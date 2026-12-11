@@ -14,10 +14,12 @@ pub mod mask;
 pub mod ops_ext;
 pub mod protocols_ext;
 pub mod relay;
+pub mod rescue;
 pub mod routing_policy;
 pub mod sub_relay;
 pub mod switcher;
 pub mod sys_utils;
+pub mod storage;
 pub mod tasks;
 pub mod ui;
 pub mod vault;
@@ -145,6 +147,10 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/sys/wsl-sync", post(admin::sys_wsl_sync))
         .route("/sys/upstreams", get(admin::sys_upstreams))
         .route("/sys/check-update", get(admin::sys_check_update))
+        .route(
+            "/sys/storage",
+            get(admin::sys_storage).post(admin::sys_storage_purge),
+        )
         // C5-C8 生态 / MCP / Memory / Artifacts / C9 运维会话 / C4 CLI Bridge / C2 Bun JS 宿主
         .route("/ecosystem/library", get(admin::eco_library_list).post(admin::eco_library_upsert))
         .route("/ecosystem/library/{id}", delete(admin::eco_library_delete))

@@ -1,0 +1,447 @@
+//! 存储占用盘点与安全瘦身（`GET/POST /api/sys/storage`）。
+//!
+//! 只做两类**可完全再生**的清理：
+//! 1. `chat_caps.d/` 里超过 TTL 的陈旧探测快照 —— 删掉只会让该模型退化为
+//!    「没有实测依据」，`tasks::spawn_caps` 会按需重探（`probe::needs_probe` 只看 mtime）。
+//! 2. `*.bak_*` / `*.bak` 这类**历史备份**，默认每组前缀保留最新一份；
+//!    正式文件（配置/状态/数据库）永远在 `PROTECTED` 名单里，绝不参与删除。
+//!
+//! `models_inventory.json` 只统计不裁剪：`registry::load_inventory` 已经只反序列化
+//! `models` 字段，重新 compact 只能省 5% 左右，不值得为它改读取路径。
+
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+
+/// 正式文件：任何清理动作都不允许删它们（即便名字里带 `.bak`）。
+const PROTECTED: &[&str] = &[
+    "gateway_config.json",
+    "models_inventory.json",
+    "checkin_config.json",
+    "checkin_state.json",
+    "reg_progress.json",
+    "stats_history.json",
+    "subkeys.json",
+    "subscriptions.json",
+    "routing_policy.json",
+    "random_checkin.json",
+    "ledger_config.json",
+    "ops_ext.json",
+    "callhist_config.json",
+    "bun_plugins.json",
+    "vault.bin",
+    "window.json",
+    "last_config_path.txt",
+    "pending_config.txt",
+    "proxy.db",
+    "proxy_rust.db",
+    "call_history.db",
+    "usage_ledger.db",
+    "ecosystem.db",
+];
+
+fn mtime_secs(p: &Path) -> u64 {
+    std::fs::metadata(p)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 历史备份判定：`gateway_config.json.bak_pace_20261210_024603`、
+/// `stats_history.json.bak` 这种。日志与正式文件不算。
+fn is_backup_name(name: &str) -> bool {
+    if PROTECTED.contains(&name) {
+        return false;
+    }
+    let l = name.to_ascii_lowercase();
+    if l.ends_with(".log") || l.ends_with(".log.resp") {
+        return false;
+    }
+    l.contains(".bak.") || l.contains(".bak_") || l.ends_with(".bak") || l.contains(".backup.")
+}
+
+/// 备份的前缀分组，用于「每组保留最新 N 份」。
+///
+/// 两种命名习惯都要认：
+/// 1. `gateway_config.json.bak_pace_20261210_024603` → `gateway_config.json`
+///    （第一个 `.bak` 之前的部分就是原文件名）
+/// 2. `.bak_r496_20261012_0441_reg_progress.json` → `reg_progress.json`
+///    （脚本轮转把原名放在时间戳后面，不能一律归到空前缀，否则会把
+///    互不相干的 183 份备份当成同一组，一键清理就删掉一堆不同原文件）
+fn backup_prefix(name: &str) -> String {
+    let l = name.to_ascii_lowercase();
+    if let Some(i) = l.find(".bak") {
+        if i > 0 {
+            return name[..i].to_string();
+        }
+    }
+    // 前缀式：去掉时间戳 `_YYYYMMDD_HHMMSS` 之后剩下的就是原文件名。
+    if let Some(rest) = strip_stamp_tail(name) {
+        let rest = rest.strip_prefix('_').unwrap_or(rest.as_str());
+        if !rest.trim_matches('_').is_empty() {
+            return rest.to_string();
+        }
+    }
+    // 认不出原名就整名成组，等于永不删除，宁可不动。
+    name.to_string()
+}
+
+/// 找到 `_YYYYMMDD_HHMM(SS)` 时间戳并返回其后的剩余部分。
+///
+/// 时间部分可能 4 位（`_20261012_0441_reg_progress.json`）也可能 6 位
+/// （`_20261210_024603`），两种都要认。
+fn strip_stamp_tail(name: &str) -> Option<String> {
+    let b = name.as_bytes();
+    for i in 1..b.len() {
+        if b[i - 1] != b'_' {
+            continue;
+        }
+        // `_` + 8 位数字 + `_` + 4~6 位数字
+        if i + 13 > b.len() {
+            continue;
+        }
+        if !b[i..i + 8].iter().all(u8::is_ascii_digit) || b[i + 8] != b'_' {
+            continue;
+        }
+        let mut j = i + 9;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        let digits = j - (i + 9);
+        if !(4..=6).contains(&digits) {
+            continue;
+        }
+        let tail = &name[j..];
+        if !tail.is_empty() {
+            return Some(tail.to_string());
+        }
+    }
+    None
+}
+
+struct Entry {
+    path: PathBuf,
+    name: String,
+    bytes: u64,
+    mtime: u64,
+}
+
+fn list_files(dir: &Path) -> Vec<Entry> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for e in rd.flatten() {
+        let path = e.path();
+        let Ok(md) = e.metadata() else { continue };
+        if !md.is_file() {
+            continue;
+        }
+        out.push(Entry {
+            name: e.file_name().to_string_lossy().to_string(),
+            bytes: md.len(),
+            mtime: mtime_secs(&path),
+            path,
+        });
+    }
+    out
+}
+
+/// 按前缀分组后，选出会被删除的那些（每组保留最新 `keep` 份）。
+fn backup_victims<'a>(files: &'a [Entry], keep: usize) -> Vec<&'a Entry> {
+    let keep = keep.max(1);
+    let mut by_prefix: std::collections::BTreeMap<String, Vec<&Entry>> = Default::default();
+    for e in files.iter().filter(|e| is_backup_name(&e.name)) {
+        by_prefix
+            .entry(backup_prefix(&e.name))
+            .or_default()
+            .push(e);
+    }
+    let mut victims: Vec<&Entry> = Vec::new();
+    for (_, mut list) in by_prefix {
+        // 新的在前：mtime 降序，同 mtime 用名字兜底，保证「保留最新」可复现。
+        list.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| b.name.cmp(&a.name)));
+        victims.extend(list.into_iter().skip(keep));
+    }
+    victims
+}
+
+/// 盘点一份占用报告（只读）。
+pub fn report(config_dir: &Path, caps_dir: &Path, ttl_hours: u64) -> Value {
+    let now = now_secs();
+    let stale_before = now.saturating_sub(ttl_hours.saturating_mul(3600));
+
+    // 1. 能力探测快照
+    let caps = {
+        let files: Vec<Entry> = list_files(caps_dir)
+            .into_iter()
+            .filter(|e| e.name.ends_with(".json"))
+            .collect();
+        let bytes: u64 = files.iter().map(|e| e.bytes).sum();
+        let stale: Vec<&Entry> = files
+            .iter()
+            .filter(|e| e.mtime > 0 && e.mtime <= stale_before)
+            .collect();
+        json!({
+            "dir": caps_dir.display().to_string(),
+            "files": files.len(),
+            "bytes": bytes,
+            "stale_files": stale.len(),
+            "stale_bytes": stale.iter().map(|e| e.bytes).sum::<u64>(),
+            "ttl_hours": ttl_hours,
+        })
+    };
+
+    // 2. 站方清单（只统计）
+    let inv_path = config_dir.join("models_inventory.json");
+    let inventory = json!({
+        "path": inv_path.display().to_string(),
+        "bytes": std::fs::metadata(&inv_path).map(|m| m.len()).unwrap_or(0),
+        "note": "读取时只反序列化 models 字段，重新 compact 仅省约 5%，不自动裁剪",
+    });
+
+    // 3. 历史备份 + 数据库体积
+    let files = list_files(config_dir);
+    let mut backups: Vec<&Entry> = files.iter().filter(|e| is_backup_name(&e.name)).collect();
+    backups.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    let mut groups: std::collections::BTreeMap<String, (u64, u64)> = Default::default();
+    for e in &backups {
+        let g = groups.entry(backup_prefix(&e.name)).or_insert((0, 0));
+        g.0 += 1;
+        g.1 += e.bytes;
+    }
+    let group_rows: Vec<Value> = groups
+        .iter()
+        .map(|(k, (n, b))| json!({"prefix": k, "files": n, "bytes": b}))
+        .collect();
+
+    let mut dbs: Vec<Value> = files
+        .iter()
+        .filter(|e| e.name.ends_with(".db") || e.name.ends_with(".sqlite"))
+        .map(|e| json!({"name": e.name, "bytes": e.bytes}))
+        .collect();
+    dbs.sort_by(|a, b| {
+        b["bytes"]
+            .as_u64()
+            .cmp(&a["bytes"].as_u64())
+            .then_with(|| a["name"].as_str().cmp(&b["name"].as_str()))
+    });
+
+    // 「每组保留最新 1 份」现在会删掉多少：面板直接显示，用户点之前就知道结果。
+    let victims = backup_victims(&files, 1);
+
+    json!({
+        "ok": true,
+        "config_dir": config_dir.display().to_string(),
+        "caps": caps,
+        "inventory": inventory,
+        "backups": {
+            "files": backups.len(),
+            "bytes": backups.iter().map(|e| e.bytes).sum::<u64>(),
+            "purgeable_files": victims.len(),
+            "purgeable_bytes": victims.iter().map(|e| e.bytes).sum::<u64>(),
+            "groups": group_rows,
+            "top": backups.iter().take(10).map(|e| json!({"name": e.name, "bytes": e.bytes})).collect::<Vec<_>>(),
+        },
+        "dbs": dbs,
+    })
+}
+
+fn remove_files(list: &[&Entry]) -> (u64, u64) {
+    let mut n = 0u64;
+    let mut bytes = 0u64;
+    for e in list {
+        if std::fs::remove_file(&e.path).is_ok() {
+            n += 1;
+            bytes += e.bytes;
+        }
+    }
+    (n, bytes)
+}
+
+/// 删除超过 TTL 的能力探测快照；`older_days = 0` 表示「按 TTL 判定」（12h）。
+pub fn purge_caps(caps_dir: &Path, older_days: u64, ttl_hours: u64) -> Value {
+    let now = now_secs();
+    let hours = if older_days > 0 {
+        older_days.saturating_mul(24)
+    } else {
+        ttl_hours
+    };
+    let before = now.saturating_sub(hours.saturating_mul(3600));
+    let files: Vec<Entry> = list_files(caps_dir)
+        .into_iter()
+        .filter(|e| e.name.ends_with(".json"))
+        .filter(|e| e.mtime > 0 && e.mtime <= before)
+        .collect();
+    let refs: Vec<&Entry> = files.iter().collect();
+    let (n, bytes) = remove_files(&refs);
+    json!({
+        "ok": true,
+        "action": "purge_caps",
+        "removed_files": n,
+        "freed_bytes": bytes,
+        "cutoff_hours": hours,
+        "note": "已删除的模型会在下一轮能力探测里按需重新实测",
+    })
+}
+
+/// 删除历史备份，每个前缀保留最新 `keep_latest` 份。
+pub fn purge_backups(config_dir: &Path, keep_latest: usize) -> Value {
+    let files = list_files(config_dir);
+    let keep = keep_latest.max(1);
+    let victims = backup_victims(&files, keep);
+    let (n, bytes) = remove_files(&victims);
+    json!({
+        "ok": true,
+        "action": "purge_backups",
+        "removed_files": n,
+        "freed_bytes": bytes,
+        "kept_per_prefix": keep,
+        "note": "正式配置/状态/数据库文件不在清理范围内，每组备份保留了最新一份",
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn touch(dir: &Path, name: &str, bytes: usize) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, vec![b'x'; bytes]).unwrap();
+        p
+    }
+
+    fn set_mtime_days_ago(p: &Path, days: u64) {
+        let t = SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
+        let ft = filetime(t);
+        std::fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(ft)
+            .unwrap();
+    }
+
+    fn filetime(t: SystemTime) -> SystemTime {
+        t
+    }
+
+    #[test]
+    fn backup_name_detection_keeps_official_files() {
+        assert!(is_backup_name("gateway_config.json.bak_pace_20261210_024603"));
+        assert!(is_backup_name("stats_history.json.bak"));
+        assert!(is_backup_name("checkin_state.json.bak_r920"));
+        assert!(!is_backup_name("gateway_config.json"));
+        assert!(!is_backup_name("gateway_config.json"), "正式文件必须排除");
+        assert!(!is_backup_name("proxy_rust.db"));
+        assert!(!is_backup_name("rust_gateway.log"));
+        assert!(!is_backup_name("responses_debug.log.resp"));
+    }
+
+    #[test]
+    fn backup_prefix_groups_by_official_name() {
+        assert_eq!(
+            backup_prefix("gateway_config.json.bak_pace_20261210_024603"),
+            "gateway_config.json"
+        );
+        assert_eq!(backup_prefix("stats_history.json.bak"), "stats_history.json");
+        assert_eq!(backup_prefix("plain.txt"), "plain.txt");
+        // 前缀式（脚本轮转）：原名在时间戳后面，必须能剥出 `reg_progress.json`，
+        // 否则几十份不同原文件的备份会被当成同一组一次性删光。
+        assert_eq!(
+            backup_prefix(".bak_r496_20261012_0441_reg_progress.json"),
+            "reg_progress.json"
+        );
+        assert_eq!(
+            backup_prefix(".bak_r497_20261012_0507_checkin_config.json"),
+            "checkin_config.json"
+        );
+        // 认不出原名时整名成组（等于永不删除），保守优先。
+        assert_eq!(backup_prefix(".bak_final_r501_20261012_090602"), ".bak_final_r501_20261012_090602");
+    }
+
+    #[test]
+    fn purge_caps_only_removes_stale_json() {
+        let dir = std::env::temp_dir().join(format!("rg-caps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = touch(&dir, "old-model.json", 100);
+        let fresh = touch(&dir, "fresh-model.json", 200);
+        let other = touch(&dir, "notes.txt", 50);
+        set_mtime_days_ago(&old, 5);
+
+        let out = purge_caps(&dir, 0, 12);
+        assert_eq!(out["removed_files"], 1);
+        assert_eq!(out["freed_bytes"], 100);
+        assert!(!old.exists(), "过期快照应被删除");
+        assert!(fresh.exists(), "新快照必须保留");
+        assert!(other.exists(), "非 json 文件必须保留");
+
+        // older_days 显式给 30 天时，5 天前的文件不该被删。
+        let old2 = touch(&dir, "old-model2.json", 100);
+        set_mtime_days_ago(&old2, 5);
+        let out2 = purge_caps(&dir, 30, 12);
+        assert_eq!(out2["removed_files"], 0);
+        assert!(old2.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn purge_backups_keeps_latest_per_prefix_and_protects_official() {
+        let dir = std::env::temp_dir().join(format!("rg-bak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let official = touch(&dir, "gateway_config.json", 10);
+        let b1 = touch(&dir, "gateway_config.json.bak_a", 10);
+        let b2 = touch(&dir, "gateway_config.json.bak_b", 20);
+        let c1 = touch(&dir, "reg_progress.json.bak_x", 30);
+        set_mtime_days_ago(&b1, 9);
+        set_mtime_days_ago(&b2, 3);
+        set_mtime_days_ago(&c1, 7);
+
+        let out = purge_backups(&dir, 1);
+        assert_eq!(out["removed_files"], 1);
+        assert_eq!(out["freed_bytes"], 10);
+        assert!(official.exists(), "正式配置文件绝不能被删");
+        assert!(!b1.exists(), "同前缀旧备份应被删除");
+        assert!(b2.exists(), "同前缀最新一份必须保留");
+        assert!(c1.exists(), "每个前缀都保留一份");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn report_counts_without_deleting() {
+        let dir = std::env::temp_dir().join(format!("rg-rep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        touch(&dir, "gateway_config.json", 40);
+        let b1 = touch(&dir, "gateway_config.json.bak_1", 25);
+        let b2 = touch(&dir, "gateway_config.json.bak_2", 35);
+        set_mtime_days_ago(&b1, 5);
+        touch(&dir, "proxy_rust.db", 15);
+        let _ = b2;
+
+        let v = report(&dir, &dir, 12);
+        assert_eq!(v["backups"]["files"], 2);
+        assert_eq!(v["backups"]["bytes"], 60);
+        // 保留最新 1 份 → 待清理的就是那份旧的 25 B
+        assert_eq!(v["backups"]["purgeable_files"], 1);
+        assert_eq!(v["backups"]["purgeable_bytes"], 25);
+        assert_eq!(v["dbs"][0]["name"], "proxy_rust.db");
+        assert!(dir.join("gateway_config.json.bak_1").exists(), "盘点不得删除文件");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

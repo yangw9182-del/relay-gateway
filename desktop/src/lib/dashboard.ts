@@ -1,11 +1,16 @@
 /**
- * 首页模块注册表。
+ * 首页模块注册表 · 积木化（v4）。
  *
  * 设计要点：
- * - 模块是纯数据+组件，布局（x/y/w/h）与可见性由用户控制，保存在 localStorage。
- * - 默认布局按「信息密度」排布：先 KPI 与健康，再趋势，再明细。
+ * - `MODULES` 是"模板"，`instances` 是用户真正摆上去的"积木"。
+ *   同一个模板可以放多块（kpi / kpi-2 / kpi-3），每块用自己的 key 记住形态，
+ *   于是「一个模块多种玩法」= 同时摆一块看明细、一块看环形、一块看折线。
+ * - 布局（x/y/w/h）按实例 key 存，与可见性天然合一：删掉积木就没有空位。
  * - `minW/minH` 防止用户把图表压成一条线导致重绘异常。
- * - 提供三套预设（运维 / 成本 / 极简），一键切换不必手动拖。
+ * - 预设（运维 / 成本 / 极简 / 全部）一键把某组模板各摆一块。
+ *
+ * 存储版本：v4（实例化）。旧的 v3（`visible: ModuleId[]`）会在首次加载时自动迁移，
+ * 用户已经调好的位置不会丢。
  */
 import type { Layout, LayoutItem } from 'react-grid-layout';
 
@@ -85,17 +90,23 @@ export const GRID_MARGIN: [number, number] = [12, 12];
 
 export type Layouts = Record<string, LayoutItem[]>;
 
-export interface DashboardState {
-  visible: ModuleId[];
-  layouts: Layouts;
-  hidden: ModuleId[];
+/** 一块积木：`key` 是实例 key（`kpi`、`kpi-2`），`id` 是模板 */
+export interface ModuleInstance {
+  key: string;
+  id: ModuleId;
 }
 
-// v3：旧版 md/sm 布局是「只按比例缩 x/w、不重排行」算出来的，窄屏下会互相顶到
-// 下一行（签到概览/免费模型/成本估算交叉错位），且错误结果被写进 localStorage。
-// 换 key 让旧布局整体作废，重新按 v3 的打包算法生成。
-const LS_KEY = 'rg.dashboard.v3';
+export interface DashboardState {
+  instances: ModuleInstance[];
+  layouts: Layouts;
+}
 
+// v4：模板 → 实例。旧版 md/sm/sm 布局是「只按比例缩 x/w、不重排行」算出来的，
+// 且 `visible` 无法表达"同一模块放多块"。换 key 让旧结构走迁移分支而不是被误读。
+const LS_KEY = 'rg.dashboard.v4';
+const LS_KEY_V3 = 'rg.dashboard.v3';
+
+/** 所有断点均为 12 栅格：lg 布局直接克隆，不做任何降列换算。 */
 export function defaultLayouts(): Layouts {
   const lg = MODULES.map((m) => ({
     i: m.id,
@@ -106,65 +117,158 @@ export function defaultLayouts(): Layouts {
     minW: m.minW,
     minH: m.minH,
   })) as LayoutItem[];
-  // 所有断点同为 12 栅格：直接复用 lg 布局，不做任何降列换算。
   const clone = () => lg.map((it) => ({ ...it }));
   return { lg, md: clone(), sm: clone(), xs: clone() };
 }
 
-/**
- * 把 12 栅格布局压到更少列：按原始视觉顺序（先 y 后 x）做「货架式」重排。
- *
- * 现在所有断点都是 12 栅格，这个函数暂时没有调用方；保留是因为将来若要为
- * 手机等超窄屏单独降列，仍需要「重排行」而不是「等比缩 x/w」的算法——
- * 早期只缩 x/w 不重排的做法会让同一行的模块被压窄后横向冲突，
- * react-grid-layout 只能把其中一个整体推到下一行，产生交叉错位。
- */
-function refit(lg: Layout, from: number, to: number): LayoutItem[] {
-  const order = [...lg].sort((a, b) => a.y - b.y || a.x - b.x);
-  const out: LayoutItem[] = [];
-  let x = 0;
-  let y = 0;
-  let rowH = 0;
-  for (const it of order) {
-    const w = Math.max(1, Math.min(to, Math.round((it.w * to) / from)));
-    if (x + w > to) {
-      y += rowH;
-      x = 0;
-      rowH = 0;
-    }
-    out.push({ ...it, x, y, w, minW: Math.min(w, it.minW ?? 1) });
-    x += w;
-    rowH = Math.max(rowH, it.h);
+/** 每个模板各摆一块（默认面板）。 */
+export function defaultState(): DashboardState {
+  return {
+    instances: MODULES.map((m) => ({ key: m.id, id: m.id })),
+    layouts: defaultLayouts(),
+  };
+}
+
+/** 从实例 key 反推模板 id（模块 id 都是驼峰，不含 `-`）。 */
+export function idOfKey(key: string): ModuleId {
+  return key.split('-')[0] as ModuleId;
+}
+
+/** 为模板生成不冲突的实例 key：`kpi` 已占用则 `kpi-2`、`kpi-3`… */
+export function uniqueKey(id: ModuleId, instances: ModuleInstance[]): string {
+  const used = new Set(instances.map((i) => i.key));
+  if (!used.has(id)) return id;
+  let n = 2;
+  while (used.has(`${id}-${n}`)) n += 1;
+  return `${id}-${n}`;
+}
+
+function instanceItem(key: string, def: ModuleDef, y: number): LayoutItem {
+  return { i: key, x: 0, y, w: def.lg.w, h: def.lg.h, minW: def.minW, minH: def.minH };
+}
+
+/** 再放一块同模板的积木（落到底部，用户随后可以拖到任何位置）。 */
+export function addInstance(state: DashboardState, id: ModuleId): DashboardState {
+  const def = MODULE_MAP.get(id);
+  if (!def) return state;
+  const key = uniqueKey(id, state.instances);
+  const layouts: Layouts = {};
+  for (const [bp, list] of Object.entries(state.layouts)) {
+    layouts[bp] = [...list, instanceItem(key, def, 10_000)];
   }
-  return out;
+  // 保险：某个断点缺失时也补上
+  for (const bp of Object.keys(BREAKPOINTS)) {
+    if (!layouts[bp]) layouts[bp] = [instanceItem(key, def, 10_000)];
+  }
+  return { instances: [...state.instances, { key, id }], layouts };
+}
+
+/** 移除一块积木（最后一个同名实例移除后，模板回到"未放置"）。 */
+export function removeInstance(state: DashboardState, key: string): DashboardState {
+  const layouts: Layouts = {};
+  for (const [bp, list] of Object.entries(state.layouts)) {
+    layouts[bp] = list.filter((it) => it.i !== key);
+  }
+  return { instances: state.instances.filter((i) => i.key !== key), layouts };
+}
+
+/** 复制一块积木（形态在调用方按 view-mode 一起复制）。 */
+export function duplicateInstance(state: DashboardState, key: string): DashboardState {
+  const src = state.instances.find((i) => i.key === key);
+  if (!src) return state;
+  const def = MODULE_MAP.get(src.id);
+  if (!def) return state;
+  const nextKey = uniqueKey(src.id, state.instances);
+  const layouts: Layouts = {};
+  for (const [bp, list] of Object.entries(state.layouts)) {
+    const cur = list.find((it) => it.i === key);
+    layouts[bp] = [
+      ...list,
+      cur
+        ? { ...cur, i: nextKey }
+        : instanceItem(nextKey, def, 10_000),
+    ];
+  }
+  return {
+    instances: [...state.instances, { key: nextKey, id: src.id }],
+    layouts,
+  };
+}
+
+/** 把任意来源的数据洗成合法结构：过滤未知模板、去重 key、补齐缺失布局。 */
+function sanitize(raw: Partial<DashboardState> | null | undefined): DashboardState {
+  if (!raw || !Array.isArray(raw.instances)) return defaultState();
+  const known = new Set(MODULES.map((m) => m.id));
+  const instances: ModuleInstance[] = [];
+  const seen = new Set<string>();
+  for (const item of raw.instances) {
+    const id = item?.id as ModuleId;
+    if (!known.has(id)) continue;
+    let key = typeof item?.key === 'string' && item.key ? item.key : id;
+    if (seen.has(key)) key = uniqueKey(id, instances);
+    seen.add(key);
+    instances.push({ key, id });
+  }
+  if (!instances.length) return defaultState();
+
+  const keys = new Set(instances.map((i) => i.key));
+  const layouts: Layouts = {};
+  for (const [bp, list] of Object.entries(raw.layouts || {})) {
+    if (!Array.isArray(list)) continue;
+    layouts[bp] = (list as LayoutItem[])
+      .filter((it) => keys.has(it.i))
+      .map((it) => ({ ...it }));
+  }
+  for (const bp of Object.keys(BREAKPOINTS)) {
+    const list = layouts[bp] || (layouts[bp] = []);
+    for (const inst of instances) {
+      if (list.some((it) => it.i === inst.key)) continue;
+      const def = MODULE_MAP.get(inst.id)!;
+      list.push(instanceItem(inst.key, def, 10_000));
+    }
+  }
+  return { instances, layouts };
+}
+
+/** v3（可见模块列表）→ v4（实例列表）。位置原样保留。 */
+function migrateV3(raw: unknown): DashboardState | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const o = raw as { visible?: unknown; layouts?: unknown };
+  if (!Array.isArray(o.visible)) return null;
+  const known = new Set(MODULES.map((m) => m.id));
+  const instances = (o.visible as unknown[])
+    .filter((id): id is ModuleId => typeof id === 'string' && known.has(id as ModuleId))
+    .map((id) => ({ key: id, id }));
+  if (!instances.length) return null;
+  return sanitize({ instances, layouts: o.layouts as Layouts });
 }
 
 export function loadDashboard(): DashboardState {
-  const fallback: DashboardState = {
-    visible: MODULES.map((m) => m.id),
-    layouts: defaultLayouts(),
-    hidden: [],
-  };
   try {
-    const raw = localStorage.getItem(LS_KEY);
-    if (!raw) return fallback;
-    const parsed = JSON.parse(raw) as Partial<DashboardState>;
-    if (!parsed || !Array.isArray(parsed.visible) || !parsed.layouts) return fallback;
-    const known = new Set(MODULES.map((m) => m.id));
-    const visible = parsed.visible.filter((id): id is ModuleId => known.has(id as ModuleId));
-    // 新版本新增的模块默认补到末尾
-    for (const m of MODULES) if (!visible.includes(m.id)) visible.push(m.id);
-    const layouts: Layouts = {};
-    for (const [bp, list] of Object.entries(parsed.layouts)) {
-      if (Array.isArray(list)) {
-        layouts[bp] = (list as LayoutItem[]).filter((it) => known.has(it.i as ModuleId));
+    const v4 = localStorage.getItem(LS_KEY);
+    if (v4) {
+      try {
+        return sanitize(JSON.parse(v4) as Partial<DashboardState>);
+      } catch {
+        return defaultState();
       }
     }
-    if (!layouts.lg || !layouts.lg.length) layouts.lg = defaultLayouts().lg;
-    return { visible, layouts, hidden: parsed.hidden || [] };
+    const v3 = localStorage.getItem(LS_KEY_V3);
+    if (v3) {
+      try {
+        const migrated = migrateV3(JSON.parse(v3) as unknown);
+        if (migrated) {
+          saveDashboard(migrated);
+          return migrated;
+        }
+      } catch {
+        /* 迁移失败就走默认 */
+      }
+    }
   } catch {
-    return fallback;
+    /* 隐私模式 */
   }
+  return defaultState();
 }
 
 export function saveDashboard(state: DashboardState): void {
@@ -176,7 +280,7 @@ export function saveDashboard(state: DashboardState): void {
 }
 
 export function resetDashboard(): DashboardState {
-  const s: DashboardState = { visible: MODULES.map((m) => m.id), layouts: defaultLayouts(), hidden: [] };
+  const s = defaultState();
   saveDashboard(s);
   return s;
 }
@@ -213,12 +317,13 @@ export const PRESETS: { id: PresetId; name: string; desc: string; modules: Modul
 export function applyPreset(preset: PresetId): DashboardState {
   const p = PRESETS.find((x) => x.id === preset) || PRESETS[3];
   const keep = new Set(p.modules);
-  const base = defaultLayouts();
+  const base = defaultState();
+  const instances = base.instances.filter((i) => keep.has(i.id));
   const layouts: Layouts = {};
-  for (const [bp, list] of Object.entries(base)) {
+  for (const [bp, list] of Object.entries(base.layouts)) {
     layouts[bp] = list.filter((it) => keep.has(it.i as ModuleId));
   }
-  const s: DashboardState = { visible: p.modules.slice(), layouts, hidden: [] };
+  const s: DashboardState = { instances, layouts };
   saveDashboard(s);
   return s;
 }

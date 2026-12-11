@@ -7,7 +7,7 @@ import type { OverviewCtx } from './shared';
 
 /** ⑧ 客户端接入凭证 */
 export function ConnectModule({ ctx }: { ctx: OverviewCtx }) {
-  const { stats, listen, onAction, onHide, copiedKey, copyItem } = ctx;
+  const { stats, listen, onAction, copiedKey, copyItem } = ctx;
   const baseEndpoint = `http://${listen || '127.0.0.1:8788'}/v1`;
   const entryKey = getEntryKey();
   const curlSnippet = `curl ${baseEndpoint}/chat/completions \\
@@ -19,7 +19,6 @@ export function ConnectModule({ ctx }: { ctx: OverviewCtx }) {
       title="客户端接入凭证"
       sub="适用于 Cherry Studio / Cursor / OpenAI SDK"
       bodyClass="p-4 pt-2"
-      onHide={() => onHide('connect')}
       actions={
         <CopyChip
           text={curlSnippet}

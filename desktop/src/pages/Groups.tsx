@@ -234,7 +234,24 @@ export function GroupsPage({
                     >
                       <td className="px-4 py-2.5">
                         <div className="font-semibold text-ink">{r.name || r.id}</div>
-                        <div className="font-mono text-[11px] text-muted">{r.path || r.id}</div>
+                        <div className="mt-0.5 flex items-center gap-1">
+                          <span className="font-mono text-[11px] text-muted">{r.path || r.id}</span>
+                          {r.pace_acct && (
+                            <span title="账号级节流：同账号成功后 3s 内不重复发车，429 后退避">
+                              <Pill tone="info">节流</Pill>
+                            </span>
+                          )}
+                          {r.pool_shared && (
+                            <span title="共享池：按发车槽匀速放行，避免同刻多号并发撞限速">
+                              <Pill tone="info">共享池</Pill>
+                            </span>
+                          )}
+                          {r.free && (
+                            <span title="声明了免费模型，同模型优先白嫖">
+                              <Pill tone="ok">免费</Pill>
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="px-3.5 py-2.5">
                         <Pill tone={tierTone}>{tierName}</Pill>

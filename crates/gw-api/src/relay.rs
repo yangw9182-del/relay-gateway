@@ -713,10 +713,11 @@ pub async fn relay_any(
         .is_some_and(|ua| ua.to_ascii_lowercase().contains("hertz"));
     let wall = Duration::from_secs(if is_trae { 135 } else { 90 });
 
-    let rp = ctx.routing_policy.has_custom().then(|| ctx.routing_policy.get());
+    // 策略默认值本身就是"可用的默认行为"（免费优先、128 KiB 小包对冲），
+    // 不再要求用户先写一份 `routing_policy.json` 才生效——那样等于默认全关。
+    let rp = Some(ctx.routing_policy.get());
     let mut use_pseudo_stream = stream && rp.as_ref().is_some_and(|p| p.pseudo_stream);
     let ttft_fallback_secs = rp.as_ref().map(|p| p.ttft_fallback_secs).unwrap_or(10);
-    // 免费优先：仅在用户显式开启时生效（默认 false = 零影响）
     if rp.as_ref().is_some_and(|p| p.free_first) {
         ctxp.free_first = true;
     }
@@ -843,6 +844,21 @@ pub async fn relay_any(
             Ok(None) => break,
             Err(e) => {
                 attempts.push(e.message.clone());
+                // 账号级节流：号是好的，只是在"喘气"（商汤每账号独立分钟桶）。
+                // 这时正确做法是原地等到点再选，而不是换站——实测原地等 3~4 秒
+                // 的重撞成功率 41~45%，而把整池号刷一遍只有 6%。
+                if e.wait_ms > 0 {
+                    let wait = e.wait_ms.min(gw_runtime::pace::MAX_WAIT_MS);
+                    if t_req.elapsed() + Duration::from_millis(wait) < wall {
+                        tracing::info!(wait_ms = wait, "选号节流：原地等回血后重试");
+                        tokio::time::sleep(Duration::from_millis(wait)).await;
+                        // 等过一轮之后重开预算：上一轮"撞够 5 个号"的计数是
+                        // 按分钟桶算的，睡过 3 秒后这些号早已回血，不清零会自锁。
+                        ctxp.pace_tries.clear();
+                        ctxp.pace_wait_ms = 0;
+                        continue;
+                    }
+                }
                 if attempts.len() >= 3 {
                     break;
                 }
@@ -850,6 +866,14 @@ pub async fn relay_any(
                 continue;
             }
         };
+        // 共享池发车槽：换号/换 IP 都不能扩容，只能错峰发车。
+        if picked.gate_wait_ms > 0 {
+            let wait = picked.gate_wait_ms.min(gw_runtime::pace::MAX_WAIT_MS);
+            if t_req.elapsed() + Duration::from_millis(wait) < wall {
+                tracing::debug!(gid = %picked.gid, wait_ms = wait, "共享池排队等发车槽");
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+            }
+        }
 
         if !scoped_groups.is_empty() && !scoped_groups.iter().any(|g| g == &picked.gid) {
             picker::release(&ctx.state, &picked.gid, &picked.acct_name);
@@ -1073,8 +1097,11 @@ pub async fn relay_any(
             .map(|p| p.hedge_delay_ms)
             .unwrap_or(800)
             .max(50);
-        let hedge_plan =
-            attempt == 0 && upstream_stream && hedge_eligible(hedge_max_bytes, body_bytes.len());
+        let hedge_plan = attempt == 0
+            && upstream_stream
+            && !g.cfg.extra.get("pace_acct").and_then(Value::as_bool).unwrap_or(false)
+            && !g.cfg.extra.get("pool_shared").and_then(Value::as_bool).unwrap_or(false)
+            && hedge_eligible(hedge_max_bytes, body_bytes.len());
         let body_for_alt = hedge_plan.then(|| body_bytes.clone());
         let mut hedge_winner: Option<(
             gw_runtime::picker::Pick,

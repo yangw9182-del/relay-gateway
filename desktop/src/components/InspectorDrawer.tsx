@@ -284,6 +284,18 @@ export function InspectorDrawer({
                     value={<span className="font-mono">{detail.default || '—'}</span>}
                   />
                   <KvRow
+                    label="调度特性"
+                    value={
+                      <div className="flex flex-wrap items-center justify-end gap-1">
+                        {detail.free ? <Pill tone="ok">免费额度</Pill> : <Pill>付费</Pill>}
+                        {detail.pace_acct ? <Pill tone="info">账号节流</Pill> : null}
+                        {detail.pool_shared ? <Pill tone="info">共享池</Pill> : null}
+                        {detail.max_inflight ? <Pill>单号 ≤{detail.max_inflight}</Pill> : null}
+                        {detail.max_group_inflight ? <Pill>组 ≤{detail.max_group_inflight}</Pill> : null}
+                      </div>
+                    }
+                  />
+                  <KvRow
                     label="对话端点"
                     value={
                       <span className="block max-w-[290px] truncate font-mono text-[11.5px]" title={detail.chat_url}>

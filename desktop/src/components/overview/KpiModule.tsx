@@ -1,7 +1,7 @@
 import { CalendarCheck, Cpu, Globe, Server, Users } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { fmtCompact, fmtInt, pct } from '../../lib/format';
-import { useViewMode } from '../../lib/view-mode';
+import { useModuleViewMode } from './InstanceContext';
 import { StatCard } from '../Controls';
 import { ModuleShell } from './ModuleShell';
 import { BarView, ColumnView, DonutView, ViewModeSwitch } from './ModuleViews';
@@ -9,8 +9,8 @@ import type { OverviewCtx } from './shared';
 
 /** ② 核心指标：站点 / 账号 / 模型 / 出口 / 签到 */
 export function KpiModule({ ctx }: { ctx: OverviewCtx }) {
-  const { stats, ckExtra, onNavigate, onHide } = ctx;
-  const [view, setView] = useViewMode('kpi', 'detail');
+  const { stats, ckExtra, onNavigate } = ctx;
+  const [view, setView] = useModuleViewMode('kpi', 'detail');
   const t = stats?.totals;
   const p = stats?.pool;
   const ck = stats?.checkin;
@@ -46,7 +46,6 @@ export function KpiModule({ ctx }: { ctx: OverviewCtx }) {
         title="核心指标"
         sub="五项关键计数对比"
         bodyClass="p-3"
-        onHide={() => onHide('kpi')}
         actions={<ViewModeSwitch mode={view} onChange={setView} modes={['detail', 'bar', 'column', 'donut']} />}
       >
         {view === 'bar' ? (
