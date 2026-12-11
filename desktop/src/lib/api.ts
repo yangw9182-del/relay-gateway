@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { GatewayInfo } from '../types';
+import { APP_VERSION } from './version';
 
 /**
  * 同步推导网关地址（不能等到 `initGatewayBridge()` 里再定）。
@@ -66,7 +67,7 @@ export async function initGatewayBridge(): Promise<GatewayInfo> {
   return {
     baseUrl: gatewayBase,
     entryKey: gatewayKey,
-    version: '0.2.2',
+    version: APP_VERSION,
     listen: gatewayBase.replace(/^https?:\/\//, ''),
     configPath: '',
   };

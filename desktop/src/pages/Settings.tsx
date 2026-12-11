@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Check, Copy, Fingerprint, FolderOpen, KeyRound, LockKeyhole, Palette, ShieldAlert, Trash2 } from 'lucide-react';
 import { api, del, getConfigPath, getEntryKey, isTauri, openConfigDir, post, setEntryKey, switchConfigFile } from '../lib/api';
 import { fmtDur, fmtInt, fmtMs } from '../lib/format';
+import { APP_VERSION_LABEL } from '../lib/version';
 import { THEMES, type ThemeId } from '../lib/themes';
 import type { CapsStateResponse, StatsResponse } from '../types';
 import { AppleSwitch, KvRow, Pill, SegmentedControl } from '../components/Controls';
@@ -856,7 +857,7 @@ export function SettingsPage({
                   )}
                 </div>
                 <div className="grid grid-cols-2 gap-x-4 pt-1 text-[12px]">
-                  <KvRow label="引擎 / 版本" value={<span className="font-mono">Rust v0.2.2</span>} />
+                  <KvRow label="引擎 / 版本" value={<span className="font-mono">Rust {APP_VERSION_LABEL}</span>} />
                   <KvRow label="运行时长" value={fmtDur(stats?.uptime_ms)} />
                   <KvRow label="监听地址" value={<span className="font-mono">{s?.listen || '—'}</span>} />
                   <KvRow

@@ -18,6 +18,7 @@ import {
 import { isTauri, openConfigDir, openExternalUrl } from '../lib/api';
 import { fmtCompact, fmtDur } from '../lib/format';
 import { resolveTheme, type ThemeId } from '../lib/themes';
+import { APP_VERSION_LABEL } from '../lib/version';
 import type { StatsResponse, ViewKey } from '../types';
 
 interface SidebarProps {
@@ -140,7 +141,7 @@ export function Sidebar({ view, onSelect, stats, listen, themeId, onCycleTheme }
               />
               {stats ? 'Rust 引擎在线' : '连接内核中…'}
             </span>
-            <span className="font-mono text-[10.5px] text-muted">v0.2.2</span>
+            <span className="font-mono text-[10.5px] text-muted">{APP_VERSION_LABEL}</span>
           </div>
           <div className="flex items-center justify-between py-0.5 text-muted">
             <span>监听地址</span>

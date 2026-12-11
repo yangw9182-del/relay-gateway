@@ -12,6 +12,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { api, openExternalUrl, post } from '../lib/api';
+import { APP_VERSION } from '../lib/version';
 import { AppleSwitch, Pill } from './Controls';
 
 type ToastFn = (msg: string, kind?: 'ok' | 'warn' | 'bad') => void;
@@ -1139,7 +1140,7 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
                 onToast(r.has_update ? `发现新版本 ${r.latest_tag}` : `已是最新版 v${r.current_version}`);
               }}
             >
-              检查 GitHub 更新 (v{sysSt?.version || '0.2.2'})
+              检查 GitHub 更新 (v{sysSt?.version || APP_VERSION})
             </button>
           </div>
           {upstreams.length > 0 && (

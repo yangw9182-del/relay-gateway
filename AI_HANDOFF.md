@@ -2,17 +2,22 @@
 
 > 适用对象：接手本仓库继续开发、调试、部署或 UI 完善的后续 AI 助手。
 > 仓库路径：`D:\个人文件\桌面\代理IP工具\rust_gateway`
-> 当前基线：`main` @ `cde19d2`（桌面端支持「导入现有配置」+ 空配置引导；CI run 见 Actions）。
-> 版本号已升到 **0.2.3**（`Cargo.toml` / `tauri.conf.json` / `package.json` / `package-lock.json` 四处同步）。
-> **§4.13** v0.2.3 发布验收：Release 产出、CLI 门槛复核（空载 WS 311,296 B）、桌面端双进程内存实测（约 153 MB，其中 WebView2 约 110 MB）
-> **§4.12** 桌面端体验补强：记忆窗口大小/位置（`%LOCALAPPDATA%\RelayGateway\window.json`，拔外接屏不跑丢）、更新检测返回 `setup_url` 可直接一键下载安装包、版本比较改 `version_gt()`（修掉 `0.2.2` vs `0.2.10` 判反的 bug）。
-> **§4.9** 修 dist 只统计前 121 站 + 冷启动空载内存回收（`2194cb2`）。**§4.10** exe 桌面端正式安装包（NSIS `RelayGateway-<ver>-Setup.exe`）+ 首启零配置可用（`876cb9f`）——`bundle.active=true`、`gw-cli.exe` 作为资源打包、数据目录 `%LOCALAPPDATA%\RelayGateway`、新装用户不再被文件选择框拦。**§4.11** CI 打包踩坑（resources 必须用 `-c` 合并）+ 开机自启按 exe 分流 `--hidden` + 桌面端「导入现有配置」（`d1e21cc` 及后续）。§4.8 是签到 / 防风控 / 模型负载 + 前端形态可切换（`371351a` + `887a2d9` + `65d9a37`）。
-> **`88b1537` 在 `c5bbaa6` 基础上补完了 GAP_MATRIX 最后两项：真·流式 Realtime WebSocket 与内嵌 `models.dev` 定价目录（可一键更新）**；`e4f0f81` 修掉了账本在「无 db 文件」时定价计数丢失的 bug 并补测试，详见 §4.4。**`83eb872`（§4.5）是八大块 42 项大改：CPU 热路径优化、调用历史、免费优先、模块化首页/多图表、`images/edits`、`/api/show`、路由解释、OTLP、mimalloc。**`affbbb3` + `21a1da6`（§4.6）是第二轮 CPU/RAM 深化：字节级 stats/models 缓存、`picker::alive_counts_bulk`、有界代理客户端、mimalloc 常驻调优。**`534f4ac`（§4.7）是首页 14 个模块的八向自由缩放 + 内部内容自适应重排。**
-> 默认部署运行目录：`C:\Users\Administrator\AppData\Local\RelayGateway\`
-> 主要可执行文件：
-> - 桌面版（内嵌完整 Web 控制台）：`C:\Users\Administrator\AppData\Local\RelayGateway\relay-gateway.exe`（19,728,896 字节，SHA256 前缀 `71E81DBC537DB6EC`）
-> - 命令行内核版：`C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe`（15,246,848 字节，SHA256 前缀 `31FFAACCCC622ABF`）
-> - 共用生产配置：`D:\个人文件\桌面\代理IP工具\gateway_config.json`（含 `16,532` 组、`3,230` 个模型名）；实际路径由 `%LOCALAPPDATA%\RelayGateway\last_config_path.txt` 记录（早期文档里写的 `config.json` 是笔误）
+> 当前基线：`main` @ `7ef56f1`（v0.2.3 已发布，tag `v0.2.3`；本轮待发布 0.2.4）
+> 版本号已收敛到单一来源：`desktop/package.json` 的 `version` 由 `vite.config.ts` 的 `define` 注入
+> `__APP_VERSION__`，前端经 `src/lib/version.ts` 的 `APP_VERSION` / `APP_VERSION_LABEL` 使用；
+> 面板侧边栏、设置页、检查更新按钮不再硬编码版本字符串（本轮修掉 0.2.2 残留）
+> **§4.13** v0.2.3 发布验收：Release 产物、CLI 门槛复核、release WS 311,296 B、桌面端双进程内存实测（约 153 MB，其中 WebView2 约 110 MB）
+> **§4.12** 桌面端体验补强：记忆窗口大小/位置（`%LOCALAPPDATA%\RelayGateway\window.json`）、更新检测返回 `setup_url` 可一键下载安装包、版本比较用 `version_gt()`（修掉 `0.2.2` vs `0.2.10` 判反 bug）
+> **§4.11** CI 打包踩坑：resources 必须用 `-c` 合并；+ 桌面端开机自启改 `--hidden`；+ 「导入现有配置」
+> **§4.10** exe 桌面端做成正式安装包（NSIS `RelayGateway-<ver>-Setup.exe`）+ 首启零配置可用
+> **§4.9** 修 dist 只统计前 121 站 + 冷启动空载内存回收（`2194cb2`）
+> **§4.8** 签到 / 防风控 / 模型负载 + 前端形态切换（`371351a` + `887a2d9` + `65d9a37`）
+> **§4.4~§4.7**：GAP_MATRIX 收口、`models.dev` 目录、db 丢写修复、CPU/RAM 两轮优化、首页 14 模块
+> 默认侧边栏目录：`C:\Users\Administrator\AppData\Local\RelayGateway\`
+> 两个可执行文件：
+> - 桌面端（内嵌整个 Web 控制台）：`relay-gateway.exe`，19,792,896 字节，SHA256 前缀 `CF98A1BB2E795BC5`
+> - 控制台内核版：`gw-cli.exe`，15,289,344 字节，SHA256 前缀 `5CE761D2DBB0CCB4`
+> - 生产配置：`D:\个人文件\桌面\代理IP工具\gateway_config.json`（`16,532` 组、`3,230` 个模型名），实际路径由 `%LOCALAPPDATA%\RelayGateway\last_config_path.txt` 记录，面板里可「导入现有配置」改指
 
 ---
 
@@ -672,6 +677,27 @@ Model 类错误摘 30 分钟，账号被隔离（无余额 / 连续 5·8 次失�
 - `%LOCALAPPDATA%\RelayGateway\` 内已有 `window.json`（`{"w":1340.0,"h":860.0,"x":26.0,"y":0.0,"max":false}`）、`last_config_path.txt`（57 B，指向 `D:\个人文件\桌面\代理IP工具\gateway_config.json`）。
 - 另有 `window\` 目录：这是 **WebView2 的用户数据目录**（Local Storage / Cache / GPUCache / Crashpad / ShaderCache 等），Tauri 以窗口 label 命名，不是我们的 `window.json`。属于正常缓存，删了会自动重建，但会丢面板里的 localStorage（比如形态切换偏好、模块显隐）。
 
+
+### 4.14 版本号收敛到单一来源 + 安装包内置 WebView2 引导器
+
+**问题**：面板里版本号硬编码了三处（`lib/api.ts` 回落值 `0.2.2`、`Sidebar` 底部 `v0.2.2`、`Settings` 的「引擎 / 版本」`Rust v0.2.2`、`AdvancedPanels` 检查更新按钮的 `|| '0.2.2'`）。0.2.3 发布后安装版面板仍显示 `v0.2.2`，用户会怀疑装错了。
+
+**修法（前端，零新增依赖）**
+- `desktop/vite.config.ts`：`import pkg from './package.json'`，加 `define: { __APP_VERSION__: JSON.stringify(pkg.version) }`。
+- 新增 `desktop/src/vite-env.d.ts`：`/// <reference types="vite/client" />` + `declare const __APP_VERSION__: string;`（原本没有这个文件，`vite/client` 类型声明缺位）。
+- 新增 `desktop/src/lib/version.ts`：导出 `APP_VERSION`（缺失时回落 `0.0.0`）与 `APP_VERSION_LABEL`（`v` 前缀）。
+- 替换四处硬编码：`lib/api.ts` 的 `version: APP_VERSION`、`Sidebar.tsx` 的 `{APP_VERSION_LABEL}`、`Settings.tsx` 的 `Rust {APP_VERSION_LABEL}`、`AdvancedPanels.tsx` 的 `|| APP_VERSION`。
+- 现在版本号只认 `desktop/package.json` 一处，升级时不必再搜硬编码。
+- 构建验证：`npm run build` 成功，产物 `index-CmYQtjQ4.js` 305.74 kB；在该文件里 `0.2.4` 出现 1 次、`0.2.2` 出现 0 次（说明注入生效）。
+
+**修法（安装包，`crates/gw-desktop/tauri.conf.json`）**
+- `bundle.windows` 新增 `webviewInstallMode: { "type": "embedBootstrapper", "silent": true }`。
+- 原来是默认 `downloadBootstrapper`：目标机器没有 WebView2 时才去联网下引导器，网络差或被墙就直接装不上。内嵌引导器多约 1.8 MB，但装的时候不依赖外网（引导器仍需联网下载运行时，Win10/11 一般已自带 Edge）。
+- 未选 `offlineInstaller`（+127 MB）与 `fixedRuntime`（+180 MB）：对单机 12 MB 的安装包来说不值得。
+
+**版本号**：0.2.3 → 0.2.4，四处同步（`Cargo.toml` workspace / `tauri.conf.json` / `desktop/package.json` / `package-lock.json` 两处），脚本 `bump_024.py`。
+
+**验证**：`cargo check --workspace --quiet` exit 0；`npm run build` 通过；`desktop/dist` 下产物齐全（css 60.81 kB / index 305.74 kB / grid 211.66 / charts 449.09 / icons 38.46 / react 0.06）。
 
 ---
 
