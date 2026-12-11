@@ -1491,6 +1491,24 @@ pub async fn checkin_sites(
             "fail" => ok == Some(false) && !skip,
             "gateway" => s.gateway_skip,
             "big" => is_big,
+            // 人机验证窗（与 should_skip_site 里的 7 天语义对齐）：
+            // 打过验证码标记后 7 天内不再自动重打，但「今日已成功」优先显示为已完成。
+            // 判定放在 admin 侧，不改 checkin.rs（禁改区）。
+            "human" => {
+                st.is_some_and(|v| {
+                    if v.done_on(&today) {
+                        return false;
+                    }
+                    let hd = v.hum_day.as_str();
+                    if hd.is_empty() {
+                        return false;
+                    }
+                    match parse_local_secs(&format!("{hd} 00:00:00")) {
+                        Some(hs) => (now_s.saturating_sub(hs) / 86_400) <= 7,
+                        None => true,
+                    }
+                })
+            }
             _ => true,
         };
         if !keep {
@@ -1519,6 +1537,17 @@ pub async fn checkin_sites(
             "est_tokens": (bal * 500_000.0).round(),
             "last_run": st.map(|v| v.last_run.as_str()).unwrap_or(""),
             "need_manual": gw_runtime::checkin::is_captcha(msg),
+            // 人机验证窗截止日（hum_day + 7 天），空串表示没有该标记
+            "human_until": st
+                .map(|v| v.hum_day.as_str())
+                .filter(|h| !h.is_empty())
+                .and_then(|h| parse_local_secs(&format!("{h} 00:00:00")))
+                .map(|hs| {
+                    chrono::DateTime::from_timestamp((hs + 7 * 86_400) as i64, 0)
+                        .map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string())
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default(),
             "cool_left_s": st.map(|v| v.cool_left(now_s)).unwrap_or(0),
         }));
         // 只看第一页时没必要把 2.9 万站全扫一遍：多留一条用来判断"还有更多"
@@ -2375,6 +2404,29 @@ pub async fn run_checkin(
         if !force && ctx.checkin_state.should_skip(&site.name, now_s, &today) {
             skipped += 1;
             continue;
+        }
+        // 人机验证 7 天窗口。
+        //
+        // checkin.rs 的 should_skip_site 并不读 hum_day（属禁改区），所以之前
+        // 打过验证码的站点每天都会被重新打一遍，等于白送给站方一次风控样本。
+        // 这里在调用侧补判：hum_day 起 7 天内自动跳过，force 可强制穿透
+        // （人工过码之后想立刻验证是否恢复时用）。
+        if !force {
+            if let Some(v) = ctx.checkin_state.get(&site.name) {
+                if !v.done_on(&today) {
+                    let hd = v.hum_day.as_str();
+                    if !hd.is_empty() {
+                        let in_win = match parse_local_secs(&format!("{hd} 00:00:00")) {
+                            Some(hs) => (now_s.saturating_sub(hs) / 86_400) <= 7,
+                            None => true,
+                        };
+                        if in_win {
+                            skipped += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
         }
         if force {
             if let Some(v) = ctx.checkin_state.get(&site.name) {

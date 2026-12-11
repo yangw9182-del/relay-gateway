@@ -825,6 +825,7 @@ export function CheckinPage({
               { value: 'todo', label: '今日未跑' },
               { value: 'skip', label: '已跳过' },
               { value: 'fail', label: '失败' },
+              { value: 'human', label: '人机窗' },
               { value: 'gateway', label: '转发组' },
               { value: 'big', label: '公益大额' },
             ]}
@@ -905,7 +906,11 @@ export function CheckinPage({
                       )}
                     </td>
                     <td className="px-3 py-2.5">
-                      {x.skip ? (
+                      {x.human_until ? (
+                        <span title={`人机验证窗口至 ${x.human_until}，期间不自动签到`}>
+                          <Pill tone="warn">人机窗 · {x.human_until.slice(5)}</Pill>
+                        </span>
+                      ) : x.skip ? (
                         <Pill>今日跳过</Pill>
                       ) : x.need_manual ? (
                         <Pill tone="warn">需人工过码</Pill>

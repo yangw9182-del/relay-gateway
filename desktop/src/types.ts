@@ -346,6 +346,8 @@ export interface CheckinSiteRow {
   est_tokens?: number;
   last_run?: string;
   need_manual?: boolean;
+  /** 人机验证窗口结束日（YYYY-MM-DD），空串表示不在窗口内 */
+  human_until?: string;
   cool_left_s: number;
 }
 

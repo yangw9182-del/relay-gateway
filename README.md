@@ -92,6 +92,40 @@ Get-Process gw-cli,relay-gateway -ErrorAction SilentlyContinue | Stop-Process -F
 
 面板与 OpenAI 兼容接口同址：`http://127.0.0.1:8788/`。
 
+## 发布包与敏感信息
+
+发布出来的 `relay-gateway-<ver>-windows-x64.zip` 里**只有四个文件**：
+
+```
+relay-gateway.exe            主程序（前端已内嵌，单文件即可跑）
+gw-cli.exe                   命令行：check / roundtrip / serve / pick / explain
+启动Rust网关-窗口版.bat       双击开桌面窗口
+启动Rust网关-控制台版.bat     双击开控制台
+README.md
+```
+
+包里**不含任何配置、密钥、签到数据、代理库**——打包脚本只 `Copy-Item` 这几个文件，
+`git ls-files` 里也没有 `gateway_config.json` / `checkin_config.json` / `checkin_state.json`
+/ `proxy*.db` / `chat_caps.d/`（都在 `.gitignore` 里）。
+
+别人的数据全在他自己机器上：
+
+| 文件 | 位置 | 说明 |
+|---|---|---|
+| `gateway_config.json` | 启动目录 | 分组、账号、key、别名。**缺失时不创建**，全放行，可先跑起来再进面板配 |
+| `checkin_config.json` | 同上 | 签到站点与账号（生产环境与 Python 版共用同一份，只写不改格式） |
+| `checkin_state.json` | 同上 | 签到状态，写入口径与 Python 版逐字段对齐 |
+| `proxy_rust.db` / `proxy.db` | 同上 | 出口池；`proxy.db` 首次启动只读导入，之后各管各的 |
+| `chat_caps.d/*.json` | 同上 | 站方能力快照，缺了就按站点清单估算 |
+
+首启行为：没有任何配置文件时**不写盘**，直接可用（`entry_key` 为空表示不校验），
+临时入口密钥只在 `GET /api/session`（仅回环）返回，面板打开后自动填入本地存储。
+所以**把自己的机器目录整个拷给别人会连密钥一起带走**——只发 zip，不要发目录。
+
+自己换机器/迁移时保留以上五个文件即可，格式向后兼容（新增字段一律
+`#[serde(default, skip_serializing_if = "Option::is_none")]`，`gw-cli roundtrip`
+可验证「读入 → 写出」零差异）。
+
 ## 与原 Python 版的关系
 
 **共用（只读）**
@@ -132,6 +166,33 @@ Get-Process gw-cli,relay-gateway -ErrorAction SilentlyContinue | Stop-Process -F
 
 所有写盘都走 `Registry::replace`：内容没变化就不重写 10MB 文件；组数掉超 2% 直接拒写；
 写前自动留 `gateway_config.json.bak_rust_<ts>`。
+
+### 签到接口的两个细节
+
+- `GET /api/checkin/sites` 的 `total` 恒为站点总数（约 2.9 万），**不是过滤后的条数**；
+  `returned` 才是本页实际条数。`dist` 字段只在 `offset=0` 时返回
+  （`{done,todo,skip,fail}`，对**全部**站点统计，不是当前页），前端据此画状态分布图。
+- `POST /api/checkin/run` 对瞬时性失败（超时、网络、5xx、会话过期）的单站最多再重试 2 轮
+  （退避 1.2s / 3s，重试并发 ≤ 4），响应里的 `retried` 是重试过的站数。
+  验证码、永久性失败（站点已死）、以及「登录失败」**不重试**——凭据错重试只会把账号推向死标记。
+
+## 反代防风控做了什么
+
+上游中转站大多按客户端特征识别，所以出站请求尽量对齐真实浏览器：
+
+| 层 | 做法 |
+|---|---|
+| UA / `sec-ch-ua` / `sec-ch-ua-platform` | 按站点配置选 UA 池，Client Hints 与 UA 版本一致 |
+| Fetch 元数据 | `sec-fetch-site/mode/dest`、`priority: u=1, i` 与导航类请求一致 |
+| 压缩协商 | 只声明本端真能解的 `gzip, deflate, br`（不谎报 zstd） |
+| HTTP/2 | 自适应窗口 + 6MB 流窗口 / 15MB 连接窗口，避免小窗口被判定为非浏览器 |
+| 分组/并发 | 选号打分含账号级 × 站点级双拥塞因子，不把一个站点的账号同时打满 |
+| 熔断 | 连续失败 5/8 次或明确「无此模型」时整组摘除该模型，成功后立即解除 |
+| 重试 | 抖动退避（80ms 起翻倍 + 随机抖动，封顶 600ms），避免重试风暴 |
+
+边界说明：`GET /api/settings/masking` 的 `fingerprint` 字段由后端 `FINGERPRINT_CAPS`
+自述，面板「设置 · 隐私与伪装」直接渲染。**TLS/JA3 指纹不做**——Rust `rustls`
+的 ClientHello 在编译期固定，要改得像 Chrome 需要 BoringSSL 级客户端，收益与风险不划算。
 
 ## 界面
 
