@@ -2,12 +2,12 @@
 
 > 适用对象：接手本仓库继续开发、调试、部署或 UI 完善的后续 AI 助手。
 > 仓库路径：`D:\个人文件\桌面\代理IP工具\rust_gateway`
-> 当前基线：`main` @ `e4f0f81`（GitHub Actions Run `48700466407` 云端编译成功并已部署，见 §4.4）
-> **`88b1537` 在 `c5bbaa6` 基础上补完了 GAP_MATRIX 最后两项：真·流式 Realtime WebSocket 与内嵌 `models.dev` 定价目录（可一键更新）**；`e4f0f81` 修掉了账本在「无 db 文件」时定价计数丢失的 bug 并补测试，详见 §4.4。**本轮（§4.5）是八大块 42 项大改：CPU 热路径优化、调用历史、免费优先、模块化首页/多图表、`images/edits`、`/api/show`、路由解释、OTLP、mimalloc。**
+> 当前基线：`main` @ `83eb872`（GitHub Actions Run `48724416434` 云端编译成功并已部署，见 §4.5）
+> **`88b1537` 在 `c5bbaa6` 基础上补完了 GAP_MATRIX 最后两项：真·流式 Realtime WebSocket 与内嵌 `models.dev` 定价目录（可一键更新）**；`e4f0f81` 修掉了账本在「无 db 文件」时定价计数丢失的 bug 并补测试，详见 §4.4。**`83eb872`（§4.5）是八大块 42 项大改：CPU 热路径优化、调用历史、免费优先、模块化首页/多图表、`images/edits`、`/api/show`、路由解释、OTLP、mimalloc。**
 > 默认部署运行目录：`C:\Users\Administrator\AppData\Local\RelayGateway\`
 > 主要可执行文件：
-> - 桌面版（内嵌完整 Web 控制台）：`C:\Users\Administrator\AppData\Local\RelayGateway\relay-gateway.exe`（19,330,048 字节）
-> - 命令行内核版：`C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe`（14,834,176 字节）
+> - 桌面版（内嵌完整 Web 控制台）：`C:\Users\Administrator\AppData\Local\RelayGateway\relay-gateway.exe`（19,694,592 字节）
+> - 命令行内核版：`C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe`（15,216,640 字节）
 > - 共用生产配置：`D:\个人文件\桌面\代理IP工具\gateway_config.json`（含 `16,532` 组、`3,230` 个模型名）；实际路径由 `%LOCALAPPDATA%\RelayGateway\last_config_path.txt` 记录（早期文档里写的 `config.json` 是笔误）
 
 ---
@@ -279,6 +279,15 @@ $exe = "C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe"
 - 调试版真实配置：`check` → `配置 OK：16532 组，3230 个模型名，入口密钥 已设置`；`roundtrip` → `往返差异 0 处`。
 - 冒烟（`--listen 127.0.0.1:8792 --config <生产配置绝对路径>`）：`/api/routing/explain`（命中 / 未知模型 `known:false` / 缺参 400）、`/api/calls/history`、`POST /api/calls/history/config`、`POST /api/show`、`/api/tags`、`/api/settings/routing`（含 `free_first:false`）、`/v1/images/edits`（JSON 与 multipart 两条路径均进入转发）全部符合预期。
 - 说明：`cargo fmt --all --check` 不过属**既有基线**（HEAD 本身不干净），CI 只跑 `npm run build` → `cargo test` → `cargo build --release`，不检查 fmt/clippy。
+
+**云端编译与部署（已完成）**：
+- GitHub Actions Run `48724416434`（`83eb872`）全部步骤 success；artifact `relay-gateway-dev-83eb872-windows-x64`（id `16492696327`，16,389,770 B）。
+- 双层解压后：`gw-cli.exe` **15,216,640 B**、`relay-gateway.exe` **19,694,592 B**、README + 两个 `.bat`。
+- 已覆盖部署到 `target\release\` 与 `AppData\Local\RelayGateway\`，两处 SHA256 完全一致（gw-cli `318D936D6B1001CF…`、relay-gateway `0C619A7E78044B3B…`）。
+- 部署版复验：`check` → `配置 OK：16532 组，3230 个模型名，入口密钥 已设置`（groups=4673 / entries=178003）；`roundtrip` → `往返差异 0 处`。
+- **空载 WorkingSet（release）**：`4,382,720 → 4,399,104 → 4,427,776`（4.22 MB，稳定不增长，**远低于 6,115,328 B 门槛**）。首次加载控制台后升至 5,984,256（5.71 MB，一次性静态资源解压开销，仍低于门槛）。
+- 部署版接口冒烟（带 key 全 200）：`/api/routing/explain?model=gpt-4o-mini&limit=2`（返回 2 行完整 factors，`caps_ok` ×1.6 生效）、`/api/calls/history`（`enabled:false, rows_stored:0` 关闭态零落盘）、`POST /api/show`（含 `relay.available:32` / `relay.sites` 32 站 / `capabilities:["completion","tools","vision"]`）、`/api/settings/routing`（含 `free_first:false`）、`/ui` 200、无密钥 `/api/checkin/plugins` 401。
+- 内嵌控制台：`/assets/index-COF31xjc.js` 200 / 301,246 B、`/assets/index-77m3Fans.css` 200 / 58,782 B（分包后主包显著变小）。
 
 ---
 
