@@ -2,12 +2,12 @@
 
 > 适用对象：接手本仓库继续开发、调试、部署或 UI 完善的后续 AI 助手。
 > 仓库路径：`D:\个人文件\桌面\代理IP工具\rust_gateway`
-> 当前基线：`main` @ `88b1537`（GitHub Actions Run `48695531207` 云端编译成功并已部署，见 §4.4）
-> **`88b1537` 在 `c5bbaa6` 基础上补完了 GAP_MATRIX 最后两项：真·流式 Realtime WebSocket 与内嵌 `models.dev` 定价目录（可一键更新）**，详见 §4.4。
+> 当前基线：`main` @ `e4f0f81`（GitHub Actions Run `48700466407` 云端编译成功并已部署，见 §4.4）
+> **`88b1537` 在 `c5bbaa6` 基础上补完了 GAP_MATRIX 最后两项：真·流式 Realtime WebSocket 与内嵌 `models.dev` 定价目录（可一键更新）**；`e4f0f81` 修掉了账本在「无 db 文件」时定价计数丢失的 bug 并补测试，详见 §4.4。
 > 默认部署运行目录：`C:\Users\Administrator\AppData\Local\RelayGateway\`
 > 主要可执行文件：
-> - 桌面版（内嵌完整 Web 控制台）：`C:\Users\Administrator\AppData\Local\RelayGateway\relay-gateway.exe`（19,329,024 字节）
-> - 命令行内核版：`C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe`（14,833,664 字节）
+> - 桌面版（内嵌完整 Web 控制台）：`C:\Users\Administrator\AppData\Local\RelayGateway\relay-gateway.exe`（19,330,048 字节）
+> - 命令行内核版：`C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe`（14,834,176 字节）
 > - 共用生产配置：`D:\个人文件\桌面\代理IP工具\gateway_config.json`（含 `16,532` 组、`3,230` 个模型名）；实际路径由 `%LOCALAPPDATA%\RelayGateway\last_config_path.txt` 记录（早期文档里写的 `config.json` 是笔误）
 
 ---
@@ -144,7 +144,8 @@ $exe = "C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe"
 ### 4.1 上一版已部署基线 `3a8fa82`
 
 - **近期主线提交**：
-  - `88b1537`：`feat(realtime+ledger): true streaming Realtime WS, embedded models.dev catalog with one-click refresh`（**当前 HEAD / 当前部署二进制**）
+  - `e4f0f81`：`fix(ledger): analytics pricing_total without db file, longest-key cost match, tests; docs`（**当前 HEAD / 当前部署二进制**）
+  - `88b1537`：`feat(realtime+ledger): true streaming Realtime WS, embedded models.dev catalog with one-click refresh`
   - `f3b476f`：`docs(handoff): record c5bbaa6 CI run 48614651790, deployment, WS 4.94MB and console verification`
   - `3556411`：`docs(gap-matrix): mark P3-P6 capabilities done`
   - `c5bbaa6`：`feat(ui): vault panel, ledger detail table and checkin plugin list`
@@ -215,7 +216,7 @@ $exe = "C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe"
 - 部署版控制台复验：`GET /` 引用 `/assets/index-DBWJ0USs.js`（200 / 832,907 B）与 `/assets/index-g1mBlawZ.css`（200 / 50,494 B），`/ui` 200，无密钥访问 `/api/checkin/plugins` 401。
 - 部署版新接口冒烟（带 entry_key）全 200：`/api/vault`（`enabled:false, backend:"none", count:0` + 4 个 `known_names`）、`/api/settings/routing`（含 `hedge_max_bytes`/`hedge_delay_ms`）、`/api/usage/ledger`、`/api/ops/alerts`（含 `generic_webhook`/`telegram_bot`/`telegram_chat_id`/`notify_checkin`/`budget_alert_cooldown_secs`）、`/api/checkin/plugins`（6 插件）、`/api/calls`。
 
-### 4.4 真流式 Realtime WS + 内嵌 models.dev 目录（`88b1537`，已云端编译并部署）
+### 4.4 真流式 Realtime WS + 内嵌 models.dev 目录（`88b1537` + `e4f0f81`，已云端编译并部署）
 
 补完 `upstream/GAP_MATRIX.md` 里最后两个 ◐/○ 项：
 
@@ -225,8 +226,13 @@ $exe = "C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe"
 4. **`ledger_toggle`**：`LedgerToggleBody` 新增 `update_catalog`，响应补 `catalog_update`；`enabled` 仍是 `Option<bool>`，只改汇率/重载不会误开关。
 
 **验证（2026-12-11）**：`cargo test --workspace --all-targets` 全绿（gw-core 26 / gw-api 30 / gw-protocol 22 / gw-runtime 36 = 114）；`npm run build` 通过；真实配置 `check` → 16532 组 / 3230 模型名，`roundtrip` → 0 差异；空载 `WorkingSet64 = 4,841,472`（4.62 MB，低于 5.83 MB 基线）；账本开启后 `pricing_count = 3538`。E2E WebSocket 实测（假上游分片吐字）事件序列完整：`session.created → response.created → output_item.added → content_part.added → 5×output_text.delta → output_text.done → output_item.done → response.completed`，`deltas=5`。
-- GitHub Actions Run `48695531207`（`88b1537`）success；artifact `relay-gateway-dev-88b1537-windows-x64`（16,069,424 B）双层解压后 `gw-cli.exe` 14,833,664 B / `relay-gateway.exe` 19,329,024 B，已覆盖部署两处目录，SHA256 一致（gw-cli `A90633F0…`，relay-gateway `85A9F888…`）。
-- 部署版复验：`check` / `roundtrip` 正常；空载 `WorkingSet64 = 4,841,472` → 4,845,568 稳定；内嵌控制台 `/assets/index-CXUNZTcW.js` 200 / 833,437 B、`index-g1mBlawZ.css` 200 / 50,494 B；`/ui` 200；无密钥 `/api/checkin/plugins` 401；带 entry_key 冒烟 `/api/health`、`/api/vault`、`/api/settings/routing`、`/api/usage/ledger`、`/api/ops/alerts`、`/api/checkin/plugins`、`/api/calls` 全 200。
+- GitHub Actions Run `48695531207`（`88b1537`）success；artifact `relay-gateway-dev-88b1537-windows-x64`（16,069,424 B）双层解压后 `gw-cli.exe` 14,833,664 B / `relay-gateway.exe` 19,329,024 B，已覆盖部署两处目录。
+- **`e4f0f81` 复验与重新部署（2026-12-11）**：Run `48700466407` success；artifact `relay-gateway-dev-e4f0f81-windows-x64`（16,070,705 B）双层解压后 `gw-cli.exe` **14,834,176 B** / `relay-gateway.exe` **19,330,048 B**，两处部署目录 SHA256 一致（gw-cli `563F7E67A18869B7…`，relay `C0EDC64ACBFFB660…`）。
+  - `check` → `配置 OK：16532 组，3230 个模型名，入口密钥 已设置`（groups=4673 entries=178003）；`roundtrip` → `往返差异 0 处`。
+  - 空载 WorkingSet：5s/10s/15s/20s 均为 `4,775,936 → 4,780,032`（4.56 MB，远低于 6,115,328 B 基线）。首次 `GET /api/health` 后升至 5.74 MB、拉取 JS 后 6.83 MB、再拉一次 6.95 MB，10 秒内不回落——这是控制台静态资源首次解压/缓存的一次性开销，**空载基线本身无回归**。
+  - 控制台：`/assets/index-CXUNZTcW.js` 200 / 833,437 B、`index-g1mBlawZ.css` 200 / 50,494 B、`/ui` 200 / 886 B；无密钥 `/api/checkin/plugins` 401。
+  - 账本接口实测（`smoke9.py`）：关闭态 `enabled:false, pricing_total:15`；开启 `pricing_count:3538`；**无 db 文件时 `GET` 返回 `pricing_total:3538`、明细 200 条、`overview.requests:0`**（这正是 `e4f0f81` 修的 bug）；`{usd_cny_rate:7.31}` 不误改 enabled；`{update_catalog:true}` → `{ok:true,entries:3538}`；关闭后 `enabled:false`。测试产生的 `ledger_config.json` / `usage_ledger.db*` 已全部清理，父目录与仓库无残留。
+- 部署版复验：`check` / `roundtrip` 正常；内嵌控制台 `/assets/index-CXUNZTcW.js` 200 / 833,437 B、`index-g1mBlawZ.css` 200 / 50,494 B；`/ui` 200；无密钥 `/api/checkin/plugins` 401；带 entry_key 冒烟 `/api/health`、`/api/vault`、`/api/settings/routing`、`/api/usage/ledger`、`/api/ops/alerts`、`/api/checkin/plugins`、`/api/calls` 全 200。
 
 > **注意**：`%LOCALAPPDATA%\RelayGateway\last_config_path.txt` 曾一度被测试脚本写成 `...\Temp\opencode\ws_cfg.json`，导致 `check` 显示「1 组，1 个模型名」。已改回生产路径 `D:\个人文件\桌面\代理IP工具\gateway_config.json`。以后跑 E2E 一律用 `--config <绝对路径>` 参数，**不要**改这个 marker 文件。
 
