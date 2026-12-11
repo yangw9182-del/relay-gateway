@@ -2,7 +2,9 @@
 
 > 适用对象：接手本仓库继续开发、调试、部署或 UI 完善的后续 AI 助手。
 > 仓库路径：`D:\个人文件\桌面\代理IP工具\rust_gateway`
-> 当前基线：`main` @ `d1e21cc`（CI run `48798473746` success）。
+> 当前基线：`main` @ `cde19d2`（桌面端支持「导入现有配置」+ 空配置引导；CI run 见 Actions）。
+> 版本号已升到 **0.2.3**（`Cargo.toml` / `tauri.conf.json` / `package.json` / `package-lock.json` 四处同步）。
+> **§4.12** 桌面端体验补强：记忆窗口大小/位置（`%LOCALAPPDATA%\RelayGateway\window.json`，拔外接屏不跑丢）、更新检测返回 `setup_url` 可直接一键下载安装包、版本比较改 `version_gt()`（修掉 `0.2.2` vs `0.2.10` 判反的 bug）。
 > **§4.9** 修 dist 只统计前 121 站 + 冷启动空载内存回收（`2194cb2`）。**§4.10** exe 桌面端正式安装包（NSIS `RelayGateway-<ver>-Setup.exe`）+ 首启零配置可用（`876cb9f`）——`bundle.active=true`、`gw-cli.exe` 作为资源打包、数据目录 `%LOCALAPPDATA%\RelayGateway`、新装用户不再被文件选择框拦。**§4.11** CI 打包踩坑（resources 必须用 `-c` 合并）+ 开机自启按 exe 分流 `--hidden` + 桌面端「导入现有配置」（`d1e21cc` 及后续）。§4.8 是签到 / 防风控 / 模型负载 + 前端形态可切换（`371351a` + `887a2d9` + `65d9a37`）。
 > **`88b1537` 在 `c5bbaa6` 基础上补完了 GAP_MATRIX 最后两项：真·流式 Realtime WebSocket 与内嵌 `models.dev` 定价目录（可一键更新）**；`e4f0f81` 修掉了账本在「无 db 文件」时定价计数丢失的 bug 并补测试，详见 §4.4。**`83eb872`（§4.5）是八大块 42 项大改：CPU 热路径优化、调用历史、免费优先、模块化首页/多图表、`images/edits`、`/api/show`、路由解释、OTLP、mimalloc。**`affbbb3` + `21a1da6`（§4.6）是第二轮 CPU/RAM 深化：字节级 stats/models 缓存、`picker::alive_counts_bulk`、有界代理客户端、mimalloc 常驻调优。**`534f4ac`（§4.7）是首页 14 个模块的八向自由缩放 + 内部内容自适应重排。**
 > 默认部署运行目录：`C:\Users\Administrator\AppData\Local\RelayGateway\`
@@ -602,6 +604,33 @@ Model 类错误摘 30 分钟，账号被隔离（无余额 / 连续 5·8 次失�
 - 本地 `tauri bundle -b nsis -c tauri.bundle.conf.json` 产出安装包 12,401,313 B；静默安装 `/S /D=<dir>` 得 `relay-gateway.exe` + `gw-cli.exe` + `uninstall.exe`；`uninstall.exe /S` 目录清空且注册表无残留。
 - 空配置（`{"groups":{}}`）下 `/healthz` 200、`/api/stats?lite=1` 892 B、UI 12 个模块正常渲染只有零数据 —— 所以补了引导卡。
 
+
+### 4.12 桌面端体验补强：记忆窗口位置、更新检测可一键下载安装包、版本升 0.2.3
+
+**1. 记忆窗口大小/位置/最大化**
+- 之前每次启动都是 1340×860 居中；`decorations:false` 的无边框窗口被用户拖到副屏或放大后，重启就回到默认值，装成正式产品后这点很扎眼。
+- `crates/gw-desktop/src/main.rs` 新增 `geom_path() = %LOCALAPPDATA%\RelayGateway\window.json`、`save_window_geom()`、`restore_window_geom()`。
+- 只在**隐藏 / 关闭 / 托盘退出**时落一次盘（`hide_main_window`、`quit_app`、托盘 `quit` 分支），拖动窗口过程中不写盘。
+- 恢复时做两道保护：尺寸下限钳到 960×620（`minWidth/minHeight`）；位置必须落在**当前实际存在的显示器**范围内（`available_monitors()` 逐屏判断），否则只恢复尺寸——拔掉外接屏后旧坐标不会把窗口丢到屏幕外。
+- 坐标统一按 `scale_factor()` 换算成逻辑像素再存，换显示器缩放比也能对上。
+
+**2. 更新检测补齐「能装」这一环**
+- 原来 `sys_utils::check_github_update` 只返回 `latest_tag/has_update/html_url`，前端只能弹一句「发现新版本」——用户还得自己去网页翻 Release 找安装包。
+- 后端 `check_github_update` 增强：
+  - 解析 `assets[]`，返回 `[{name,size,url}]`；并挑出名字以 `setup.exe` 结尾的，单独给 `setup_url`（CI 产物名 `RelayGateway-<ver>-Setup.exe`）。
+  - 版本比较从「字符串不等就算有更新」改成 `version_gt()`：按 `.`/`-`/`+` 切段逐段比，纯数字段比数值、其余比字符串。**这修掉了一个真实 bug：`0.2.2` 与 `0.2.10` 之前会被判成「有更新」，方向反了，而且永远降不回去。**
+- 前端 `components/AdvancedPanels.tsx`（`SystemAdvancedSettingsCard`）：
+  - import 增 `openExternalUrl`；
+  - `updateInfo` 区块从一行纯文本改成小卡片：`当前 vX` + `Pill`（有更新=warn「可升级到 X」/无更新=ok「已是最新版」）；
+  - 有更新时出现「下载安装包（tag）」主按钮（`openExternalUrl(setup_url)`）与「查看更新说明」（`html_url`），并提示「装完启动会沿用本机数据，不会被覆盖」。
+
+**3. 版本号 0.2.2 → 0.2.3**
+- 同步四处：`Cargo.toml` 的 `[workspace.package] version`、`crates/gw-desktop/tauri.conf.json`、`desktop/package.json`、`desktop/package-lock.json`（两处）。
+- 不升版本的话，装过 0.2.2 的机器点「下载安装包」会拿到同名同版本的包，无法判断是否真的更新了。
+
+**4. 验证**
+- `cargo check --workspace --quiet` exit 0；`cargo check -p gw-desktop` 无 warning。
+- `desktop && npm run build` 成功：`index-BA2jadyo.js` 305.72 kB / `index-BQxh7p1N.css` 60.81 kB / grid 211.66 kB / charts 449.09 kB / icons 38.46 kB / react 0.06 kB。
 
 ---
 

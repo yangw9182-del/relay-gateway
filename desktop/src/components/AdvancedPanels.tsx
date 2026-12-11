@@ -11,7 +11,7 @@ import {
   Terminal,
   Zap,
 } from 'lucide-react';
-import { api, post } from '../lib/api';
+import { api, openExternalUrl, post } from '../lib/api';
 import { AppleSwitch, Pill } from './Controls';
 
 type ToastFn = (msg: string, kind?: 'ok' | 'warn' | 'bad') => void;
@@ -1152,8 +1152,50 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
             </div>
           )}
           {updateInfo && (
-            <div className="text-[11px] text-muted">
-              当前 v{updateInfo.current_version} · 最新 {updateInfo.latest_tag}
+            <div className="space-y-1.5 rounded-[10px] border border-hairline bg-elevated/55 p-2.5 text-[11.5px]">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-muted">当前</span>
+                <span className="font-mono text-ink">v{updateInfo.current_version}</span>
+                <span className="text-muted">·</span>
+                {updateInfo.has_update ? (
+                  <Pill tone="warn">可升级到 {updateInfo.latest_tag}</Pill>
+                ) : (
+                  <Pill tone="ok">已是最新版</Pill>
+                )}
+              </div>
+              {updateInfo.has_update && (
+                <div className="flex flex-wrap gap-1.5 pt-0.5">
+                  {updateInfo.setup_url && (
+                    <button
+                      type="button"
+                      className="btn-apple-primary px-2.5 py-1"
+                      onClick={() => {
+                        void openExternalUrl(updateInfo.setup_url).catch((e) =>
+                          onToast(String(e), 'bad'),
+                        );
+                      }}
+                    >
+                      下载安装包（{updateInfo.latest_tag}）
+                    </button>
+                  )}
+                  {updateInfo.html_url && (
+                    <button
+                      type="button"
+                      className="btn-apple-secondary px-2.5 py-1"
+                      onClick={() => {
+                        void openExternalUrl(updateInfo.html_url).catch((e) =>
+                          onToast(String(e), 'bad'),
+                        );
+                      }}
+                    >
+                      查看更新说明
+                    </button>
+                  )}
+                  <span className="self-center text-[11px] text-muted">
+                    装完启动会沿用本机数据，不会被覆盖
+                  </span>
+                </div>
+              )}
             </div>
           )}
         </div>

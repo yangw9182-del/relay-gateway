@@ -138,6 +138,16 @@ README.md
 `#[serde(default, skip_serializing_if = "Option::is_none")]`，`gw-cli roundtrip`
 可验证「读入 → 写出」零差异）。
 
+## 升级与更新
+
+- 面板「设置 · 系统与高级」里有 **检查 GitHub 更新**。查到新版本后会直接给出 **下载安装包** 按钮（指向 Release 里
+  `RelayGateway-<ver>-Setup.exe`）和 **查看更新说明**，不用自己去网页里翻。
+- 版本比较走语义版本（`0.2.10` 比 `0.2.2` 新），不会出现「明明更新了却提示已是最新」。
+- 装新版直接覆盖安装即可：程序本体在 `%LOCALAPPDATA%\Programs\Relay Gateway`，
+  你的配置/签到/代理库都在 `%LOCALAPPDATA%\RelayGateway`，**升级、重装、卸载都不会动它们**。
+- 桌面端会记住上次的窗口大小、位置和是否最大化（存在数据目录的 `window.json`）。
+  换了显示器或拔掉外接屏导致旧坐标落在屏幕外时，只恢复尺寸，不会把窗口丢到看不见的地方。
+
 ## 与原 Python 版的关系
 
 **共用（只读）**

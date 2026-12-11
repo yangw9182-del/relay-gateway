@@ -198,13 +198,71 @@ pub async fn check_github_update(client: &Client) -> Result<Value, String> {
         .unwrap_or(current)
         .to_string();
     let clean_latest = latest_tag.trim_start_matches('v');
-    let has_update = clean_latest != current && !clean_latest.is_empty();
+    // 版本号比较：主版本不同必然有更新；同前缀时用「字典序更靠后」近似判断，
+    // 避免 `0.2.2` 与 `0.2.10` 这种直接把 0.2.10 判成旧版。
+    let has_update = !clean_latest.is_empty()
+        && clean_latest != current
+        && version_gt(clean_latest, current);
+    // 把 release 的资源列出来，桌面端才能一键下载安装包（而不是让用户自己去网页找）。
+    let assets: Vec<Value> = v
+        .get("assets")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| {
+                    let name = a.get("name")?.as_str()?;
+                    let url = a.get("browser_download_url")?.as_str()?;
+                    Some(json!({
+                        "name": name,
+                        "size": a.get("size").and_then(Value::as_u64).unwrap_or(0),
+                        "url": url,
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // 优先挑 NSIS 安装包；CI 里改名为 `RelayGateway-<ver>-Setup.exe`。
+    let setup_url = assets
+        .iter()
+        .find(|a| {
+            a.get("name")
+                .and_then(Value::as_str)
+                .map(|n| n.to_ascii_lowercase().ends_with("setup.exe"))
+                .unwrap_or(false)
+        })
+        .and_then(|a| a.get("url").and_then(Value::as_str))
+        .map(|s| s.to_string());
     Ok(json!({
         "ok": true,
         "current_version": current,
         "latest_tag": latest_tag,
         "has_update": has_update,
         "html_url": v.get("html_url").cloned().unwrap_or(Value::Null),
+        "setup_url": setup_url,
+        "assets": assets,
         "body": v.get("body").and_then(Value::as_str).unwrap_or("").chars().take(1200).collect::<String>(),
     }))
+}
+
+/// 简易语义版本比较：`a > b` 返回 true。只认数字段，非数字段按字符逐位比较。
+fn version_gt(a: &str, b: &str) -> bool {
+    let pa: Vec<&str> = a.split(['.', '-', '+']).collect();
+    let pb: Vec<&str> = b.split(['.', '-', '+']).collect();
+    for i in 0..pa.len().max(pb.len()) {
+        let x = pa.get(i).copied().unwrap_or("0");
+        let y = pb.get(i).copied().unwrap_or("0");
+        match (x.parse::<u64>(), y.parse::<u64>()) {
+            (Ok(nx), Ok(ny)) => {
+                if nx != ny {
+                    return nx > ny;
+                }
+            }
+            _ => {
+                if x != y {
+                    return x > y;
+                }
+            }
+        }
+    }
+    false
 }

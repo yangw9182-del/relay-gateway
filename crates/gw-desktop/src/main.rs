@@ -182,6 +182,70 @@ fn create_first_run_config(dir: &Path) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
+fn geom_path() -> PathBuf {
+    default_data_dir().join("window.json")
+}
+
+/// 记住窗口大小/位置/最大化状态，下次启动原样恢复。
+///
+/// 不做太频繁的落盘：只在隐藏、关闭、退出时写一次，避免拖动窗口时反复写盘。
+fn save_window_geom(app: &tauri::AppHandle) {
+    let Some(w) = app.get_webview_window("main") else { return };
+    let maximized = w.is_maximized().unwrap_or(false);
+    let scale = w.scale_factor().unwrap_or(1.0);
+    let (sw, sh) = w
+        .inner_size()
+        .map(|s| (s.width as f64 / scale, s.height as f64 / scale))
+        .unwrap_or((1340.0, 860.0));
+    let pos = w
+        .outer_position()
+        .ok()
+        .map(|p| (p.x as f64 / scale, p.y as f64 / scale));
+    let v = serde_json::json!({
+        "w": sw.round(),
+        "h": sh.round(),
+        "x": pos.map(|p| p.0.round()),
+        "y": pos.map(|p| p.1.round()),
+        "max": maximized,
+    });
+    if std::fs::create_dir_all(default_data_dir()).is_ok() {
+        let _ = std::fs::write(geom_path(), v.to_string());
+    }
+}
+
+/// 恢复上次的窗口几何。位置落在任何显示器之外（换了显示器/拔了外接屏）就只恢复大小。
+fn restore_window_geom(app: &tauri::AppHandle) {
+    let Ok(raw) = std::fs::read_to_string(geom_path()) else { return };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else { return };
+    let Some(w) = app.get_webview_window("main") else { return };
+    let width = v.get("w").and_then(|x| x.as_f64()).unwrap_or(1340.0).max(960.0);
+    let height = v.get("h").and_then(|x| x.as_f64()).unwrap_or(860.0).max(620.0);
+    let _ = w.set_size(tauri::LogicalSize::new(width, height));
+    if let (Some(x), Some(y)) = (
+        v.get("x").and_then(|x| x.as_f64()),
+        v.get("y").and_then(|x| x.as_f64()),
+    ) {
+        // 只认「落在一块真实屏幕内」的坐标，双屏拔掉后旧坐标会跑到看不见的地方。
+        let on_screen = w
+            .available_monitors()
+            .map(|ms| {
+                ms.iter().any(|m| {
+                    let p = m.position();
+                    let s = m.size();
+                    let (sx, sy) = (s.width as f64 / m.scale_factor(), s.height as f64 / m.scale_factor());
+                    x >= p.x as f64 && y >= p.y as f64 && x < p.x as f64 + sx && y < p.y as f64 + sy
+                })
+            })
+            .unwrap_or(false);
+        if on_screen {
+            let _ = w.set_position(tauri::LogicalPosition::new(x, y));
+        }
+    }
+    if v.get("max").and_then(|x| x.as_bool()).unwrap_or(false) {
+        let _ = w.maximize();
+    }
+}
+
 fn free_port(preferred: u16) -> u16 {
     for offset in 0..20u16 {
         let port = preferred.saturating_add(offset);
@@ -248,6 +312,7 @@ fn show_main_window(app: &tauri::AppHandle) {
 }
 
 fn hide_main_window(app: &tauri::AppHandle) {
+    save_window_geom(app);
     if let Some(window) = app.get_webview_window("main") {
         let max = window.is_maximized().unwrap_or(false);
         if let Some(st) = app.try_state::<DesktopState>() {
@@ -312,6 +377,7 @@ fn minimize_to_tray(app: tauri::AppHandle) {
 
 #[tauri::command]
 fn quit_app(app: tauri::AppHandle) {
+    save_window_geom(&app);
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.hide();
     }
@@ -632,6 +698,7 @@ fn main() -> anyhow::Result<()> {
                             let _ = app.emit("tray-action", "reload");
                         }
                         "quit" => {
+                            save_window_geom(app);
                             if let Some(w) = app.get_webview_window("main") {
                                 let _ = w.hide();
                             }
@@ -648,6 +715,8 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
             }
+            // 恢复上次的窗口大小/位置；全新安装时文件不存在，什么都不做。
+            restore_window_geom(app.handle());
             // 开机自启（--hidden）时直接藏进托盘，避免每次开机弹面板。
             let hidden = app
                 .try_state::<DesktopState>()
