@@ -3,7 +3,7 @@ import { LayoutGrid, RotateCcw } from 'lucide-react';
 import 'react-grid-layout/css/styles.css';
 import 'react-resizable/css/styles.css';
 import { ResponsiveGridLayout, useContainerWidth, type Layout } from 'react-grid-layout';
-import { api } from '../lib/api';
+import { api, isTauri, switchConfigFile } from '../lib/api';
 import {
   BREAKPOINTS,
   COLS,
@@ -330,6 +330,54 @@ export function OverviewPage({
 
   return (
     <div className="space-y-3">
+      {/* 首次启动引导：没有任何分组时给出下一步，而不是让用户面对一屏 0 */}
+      {(stats?.totals?.groups || 0) === 0 && (
+        <div className="apple-card space-y-2 border-amber-400/40 bg-amber-500/5 p-3.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-[13.5px] font-semibold text-ink">还没有接入任何站点</h3>
+            <span className="text-[11.5px] text-muted">当前是一份全新的空配置，只在本机运行，不含任何密钥</span>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {isTauri() && (
+              <button
+                type="button"
+                className="btn-apple-secondary"
+                onClick={() => {
+                  void (async () => {
+                    try {
+                      const ok = await switchConfigFile();
+                      if (ok) onToast('正在切换到所选配置，应用即将重启…');
+                    } catch (e: any) {
+                      onToast(e?.message || String(e), 'bad');
+                    }
+                  })();
+                }}
+              >
+                导入现有配置
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn-apple-secondary"
+              onClick={() => onNavigate('groups')}
+            >
+              手动添加站点
+            </button>
+            <button
+              type="button"
+              className="btn-apple-secondary"
+              onClick={() => onNavigate('subscriptions')}
+            >
+              用登录态反代接入
+            </button>
+          </div>
+          <p className="text-[11.5px] leading-relaxed text-muted">
+            已有旧配置（gateway_config.json）时点「导入现有配置」，选择后应用自动重启并沿用那份数据，
+            不会复制、不会覆盖你原来的文件。
+          </p>
+        </div>
+      )}
+
       {/* 模块管理工具条 */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">

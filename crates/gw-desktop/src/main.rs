@@ -258,6 +258,41 @@ fn hide_main_window(app: &tauri::AppHandle) {
     }
 }
 
+/// 弹出系统文件选择框，返回用户挑中的配置文件路径（取消则 `None`）。
+#[tauri::command]
+fn pick_config_file() -> Option<String> {
+    pick_config_file_dialog().map(|p| p.display().to_string())
+}
+
+/// 把桌面端切到「用户已有的那份 gateway_config.json」。
+///
+/// 不复制文件：配置动辄几 MB 且会持续被面板写回，复制一份立刻产生两份互相打架的数据。
+/// 做法是写一条一次性「待生效路径」再重启进程——重启后新配置路径优先于
+/// `--config` 与自动发现，读完即删除，避免以后手动换配置被陈旧记录劫持。
+#[tauri::command]
+fn attach_config(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    let p = PathBuf::from(path.trim());
+    if !p.is_file() {
+        return Err("配置文件不存在".into());
+    }
+    let data = std::fs::read(&p).map_err(|e| format!("读取失败：{e}"))?;
+    let v: serde_json::Value = serde_json::from_slice(&data)
+        .map_err(|e| format!("不是合法 JSON，可能选错了文件：{e}"))?;
+    if v.get("groups").is_none() {
+        return Err("文件里没有 groups 字段，看起来不是 gateway_config.json".into());
+    }
+    let dir = default_data_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建数据目录：{e}"))?;
+    std::fs::write(
+        dir.join("pending_config.txt"),
+        p.display().to_string().as_bytes(),
+    )
+    .map_err(|e| format!("写入待生效路径失败：{e}"))?;
+    remember_config_path(&p);
+    // 重启走 Tauri 自带流程：退出当前事件循环后原地拉起同目录 exe。
+    app.restart();
+}
+
 #[tauri::command]
 fn get_gateway_info(state: tauri::State<'_, DesktopState>) -> GatewayInfo {
     let snap = state.ctx.registry.snapshot();
@@ -381,8 +416,17 @@ fn main() -> anyhow::Result<()> {
     }
     let exe_dir = base_dir();
     let data_dir = default_data_dir();
-    // 顺序：命令行 --config → 自动发现（exe 同级 / 记忆路径 / 桌面）→ 数据目录 → 老用户弹窗手选 → 全新安装自动生成
-    let mut config_path = discover_config_path(arg("config"), &exe_dir);
+    // 顺序：一次性待生效路径 → 命令行 --config → 自动发现（exe 同级 / 记忆路径 / 桌面）→ 数据目录 → 老用户弹窗手选 → 全新安装自动生成
+    // 「待生效路径」只在用户在面板里换了配置来源后出现一次，读完即删，
+    // 防止以后在命令行指定别的配置时被这条陈旧记录劫持。
+    let pending_path = data_dir.join("pending_config.txt");
+    let mut config_path = match std::fs::read_to_string(&pending_path) {
+        Ok(s) if !s.trim().is_empty() => {
+            let _ = std::fs::remove_file(&pending_path);
+            PathBuf::from(s.trim())
+        }
+        _ => discover_config_path(arg("config"), &exe_dir),
+    };
     if !config_path.is_file() {
         let candidate = data_dir.join("gateway_config.json");
         if candidate.is_file() {
@@ -521,6 +565,8 @@ fn main() -> anyhow::Result<()> {
             open_config_dir,
             set_mini_mode,
             update_tray_tooltip,
+            pick_config_file,
+            attach_config,
         ])
         .setup(|app| {
             let toggle_item = MenuItem::with_id(app, "toggle", "显示 / 隐藏窗口", true, None::<&str>)?;

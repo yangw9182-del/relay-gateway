@@ -2,7 +2,8 @@
 
 > 适用对象：接手本仓库继续开发、调试、部署或 UI 完善的后续 AI 助手。
 > 仓库路径：`D:\个人文件\桌面\代理IP工具\rust_gateway`
-> 当前基线：`main` @ `411239f`（前端首页模块八向缩放 + 内容自适应，见 §4.7；**已云端编译并部署**，CI run `48766271782` success，artifact `16514076146`）
+> 当前基线：`main` @ `d1e21cc`（CI run `48798473746` success）。
+> **§4.9** 修 dist 只统计前 121 站 + 冷启动空载内存回收（`2194cb2`）。**§4.10** exe 桌面端正式安装包（NSIS `RelayGateway-<ver>-Setup.exe`）+ 首启零配置可用（`876cb9f`）——`bundle.active=true`、`gw-cli.exe` 作为资源打包、数据目录 `%LOCALAPPDATA%\RelayGateway`、新装用户不再被文件选择框拦。**§4.11** CI 打包踩坑（resources 必须用 `-c` 合并）+ 开机自启按 exe 分流 `--hidden` + 桌面端「导入现有配置」（`d1e21cc` 及后续）。§4.8 是签到 / 防风控 / 模型负载 + 前端形态可切换（`371351a` + `887a2d9` + `65d9a37`）。
 > **`88b1537` 在 `c5bbaa6` 基础上补完了 GAP_MATRIX 最后两项：真·流式 Realtime WebSocket 与内嵌 `models.dev` 定价目录（可一键更新）**；`e4f0f81` 修掉了账本在「无 db 文件」时定价计数丢失的 bug 并补测试，详见 §4.4。**`83eb872`（§4.5）是八大块 42 项大改：CPU 热路径优化、调用历史、免费优先、模块化首页/多图表、`images/edits`、`/api/show`、路由解释、OTLP、mimalloc。**`affbbb3` + `21a1da6`（§4.6）是第二轮 CPU/RAM 深化：字节级 stats/models 缓存、`picker::alive_counts_bulk`、有界代理客户端、mimalloc 常驻调优。**`534f4ac`（§4.7）是首页 14 个模块的八向自由缩放 + 内部内容自适应重排。**
 > 默认部署运行目录：`C:\Users\Administrator\AppData\Local\RelayGateway\`
 > 主要可执行文件：
@@ -421,6 +422,185 @@ $exe = "C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe"
 - `gw-cli roundtrip` → **`往返差异 0 处`**。
 - 空载 WorkingSet 5 次采样：`4,526,080 / 4,534,272 / 4,534,272 / 4,534,272 / 4,534,272` B（**约 4.32 MB**，远低于 6,115,328 B 上限），Private 182,456,320 B。加载 `/assets/index-Dov_Zbin.js`(304,890 B) + `index-ChXuGhEm.css`(59,512 B) 后 `6,156,288` B（上轮同口径 6,074,368 B，持平）。
 - 全接口冒烟（`smoke_rel.py`）：`/api/session` 200（key_len 30）；`/api/stats?lite=1` 冷 `16.6/21.7/17.4/4.0/6.6ms`、热 `0.8/1.6/1.4/0.7/1.7ms`，totals `groups=16532 enabled=16467 alive=7747 accounts=8342 models=3230`；`/api/stats` 全量 469.1ms / 9,131,689 B / `sum(acc_enabled)==totals.accounts: True` / `sorted=True`；`/api/groups?limit=300` 14.3ms total=16532；`/api/models` 冷 13.5ms count=1283、热 13.9ms；`/api/proxy/forward` 200；`series/matrix/tokentrend/routing-explain/calls-history/health/ui` 全 200。冒烟后 WS 276,217,856 B（全量 stats 解码峰值，进程随即退出）。
+
+
+### 4.8 补齐签到 / 防风控 / 模型负载 / 前端形态可切换（`371351a` + `887a2d9` + `65d9a37`，2026-12-11）
+
+**目标（用户原话）**：继续对比功能补不足，重点是签到、各站反代、反代防风控、模型负载；前端面板要能自主定义形态（明细 / 条形 / 柱状 / 环形 / 折线），美观实用且资源占用低；全部打包成 exe 可分发、不带敏感信息、本地数据不丢，格式 / 速度 / 存储规范化。
+
+**1. 前端「同一份数据可切五种形态」（`371351a`，9 个首页模块 + 签到页）**
+- 新增 `desktop/src/lib/view-mode.ts`：`ViewMode = 'detail' | 'bar' | 'column' | 'donut' | 'line'`、`VIEW_MODE_META`、`LS_KEY='rg.viewmode.v1'`、`useViewMode(id, fallback='detail')`（监听 `storage` 事件做跨标签页同步）、`resetViewModes()`。**偏好只存 localStorage，不占后端字节；切形态不重新拉数据**。
+- 新增 `desktop/src/components/overview/ModuleViews.tsx`：纯 SVG/CSS 零新依赖——`BarView` / `ColumnView` / `DonutView`（viewBox 100×100、R=38、strokeWidth=12）/ `LineView`（`preserveAspectRatio="none"` + `vectorEffect="non-scaling-stroke"`）/ `StackedColumnView` / `ViewModeSwitch`（`Table2/Rows3/BarChart3/PieChart/LineChart` 图标，外层 `.no-drag` 防拖动冲突）、`DEFAULT_PALETTE` 8 色。**零 ResizeObserver、零动画**，因此 `charts-*.js` 仍只被 `pages/{Checkin,Logs,Pool}.tsx` 引用（首页不加载 recharts）。
+- 接入 9 个模块：`ExtraModules.tsx`（模型热度 / 失败诊断 / 签到概览 `modes=['detail','donut','bar']` / 免费模型）、`HealthModule.tsx`（默认 bar）、`TrafficModule.tsx`（流量默认 line、站点分级默认 bar）、`HotModule.tsx`（state 名用 `view` 避开 props `mode`）、`KpiModule.tsx`（明细态不渲染 ModuleShell，切换器 `.group/kpi` hover 浮出）。
+- `pages/Overview.tsx` 的「恢复默认布局」追加 `resetViewModes()`。
+- 签到页：状态分布改为**后端全量 28,809 站**统计（不再用当前分页 120 条凑图），卡片头三形态切换（柱状 / 竖排 / 环形）。
+
+**2. 签到状态分布改全量（后端 `admin.rs::checkin_sites`）**
+- 新增 `let want_dist = offset == 0;` 与四桶 `d_done / d_todo / d_skip / d_fail`，桶顺序 **skip → done_today → ok==Some(false) → todo**，累加在 filter 之前（与 filter 无关）。
+- 响应新增 `"dist": {done,todo,skip,fail}`，非首屏为 `Value::Null`。前端 `CheckinSitesResponse.dist`，翻页不清空已有分布。
+
+**3. 组 × 模型熔断接线（`picker.rs::report_fail`，把原本的死代码 `mark_gm_dead` 生效）**
+```rust
+let quarantined = st.apply_penalty(kind);
+...
+if quarantined || matches!(kind, gw_core::ErrKind::Model) {
+    let ttl = if matches!(kind, gw_core::ErrKind::Model) { ttl::MODEL_BAD } else { ttl::QUARANTINE_MID };
+    gs.mark_gm_dead(&ctx.model, ttl);
+}
+```
+Model 类错误摘 30 分钟，账号被隔离（无余额 / 连续 5·8 次失败）摘 2 小时；`report_ok` 既有 `clear_gm_dead` 提前解除。
+
+**4. 选号新增站点级拥塞降权（`picker.rs` 打分 + `explain`）**
+- `cong` 由账号级单因子改为双因子：`(1/(1+account_inflight)) * (1/(1+group_inflight/6.0))` —— 同一站点已打到 6 路就开始明显降权，避免同站账号被打满触发风控。
+- `/api/routing/explain` 的 `notes` 增加「该站点当前在飞 N 路，站点级拥塞系数 X」。
+
+**5. 重试抖动退避（`relay.rs` 主循环）**
+- `base = 80 * 2^min(attempt,3)`，`jitter = now_millis() % 120`，`wait = (base + jitter).min(600)` —— 原来固定 200ms 会让重试风暴对齐，加抖动后同一时间点打上游的并发被摊平。
+
+**6. 签到单站重试（`admin.rs::run_checkin`）**
+- 首次 `checkin.run` 后最多再打 2 轮，只挑 `!r.ok && !is_captcha && !is_hopeless && !message.contains("登录失败") && is_transient` 的站；退避 1200ms / 3000ms；重试并发 `concurrency.min(4).max(1)`；结果按站名覆盖回原数组；响应新增 `"retried"`。
+- ⚠️ 必须额外排除「登录失败」：`checkin.rs` 的 `TRANSIENT` 关键词表里含这个词，直接按 `is_transient` 判会把凭据错误也重试，进而推到 `cred_n>=3` 变成永久死标记。
+
+**7. HTTP 层防风控（`upstream.rs`）**
+- `build_client`：`http2_adaptive_window(true)`、`http2_initial_stream_window_size(6MB)`、`http2_initial_connection_window_size(15MB)`（对齐 Chrome 的窗口初始化，减少 multiplexing 的 RST）。
+- `build_headers` 浏览器模式补 `accept-encoding: gzip, deflate, br`、`sec-fetch-site/mode/dest`、`priority: u=1, i`。**只声明本端真能解的编码，不谎报 zstd**（否则上游回 zstd 而本端解不开，整链报错）。
+- 新增 `pub const FINGERPRINT_CAPS: &[(&str,&str)]`（7 条能力自述），`admin.rs::get_masking` 把它映射成 `fingerprint: [{key, desc}]` 返回；前端「设置 · 隐私与伪装」渲染成能力表（`/不支持|固定/` 命中显示 amber，其余 emerald）。
+- 边界明确写进 README：**TLS/JA3 不做**（rustls 编译期固定指纹，要真 JA3 得换 BoringSSL 级客户端，收益与风险不划算）。
+
+**8. 文档（`README.md` 三节，`65d9a37`）**
+- `## 发布包与敏感信息`：zip 只含两个 exe + 两个 .bat + README；`git ls-files` 无任何配置/密钥；首启无配置**不写盘**、`entry_key` 空=不校验、临时 key 只在回环 `GET /api/session` 返回；「只发 zip 不要发目录，否则密钥一起带走」；迁移保留 5 类文件 + `roundtrip` 验零差异。
+- `### 签到接口的两个细节`：`total` 恒为站点总数而非过滤条数、`returned` 才是本页条数；`dist` 仅 `offset=0`；`retried` 语义与不重试的三类。
+- `## 反代防风控做了什么`：七项措施表格 + TLS/JA3 边界。
+
+**9. 签到「人机验证 7 天窗口」（`65d9a37`，不改 `checkin.rs` 禁改区，全在 `admin.rs` 调用侧）**
+- 背景 bug：`checkin.rs::apply()` 命中验证码时会写 `hum_day`，但 `should_skip_site()` **不读 `hum_day`**，导致打过码的站每天都被自动重打 = 白送风控样本。因 `checkin.rs` 属禁改区，判定下沉到 `admin.rs`。
+- `checkin_sites` 新增 `"human"` filter 分支与每站 `"human_until"` 字段（`hum_day` + 7 天，本地时区 `%Y-%m-%d`，空串表示不在窗口）。
+- `run_checkin` 在 `should_skip` 之后、`if force {` 之前跳过窗口内站点（`skipped += 1`）；**`force=true` 可穿透**（人工过码后立即验证用）。
+- 前端：过滤器加「人机窗」，站点表「今日状态」列把 `human_until` 判最优先 → `Pill tone="warn"`「人机窗 · MM-DD」+ tooltip。
+
+**10. 验证**
+- `cargo check --workspace --quiet` exit 0；`cargo test --workspace` → **37 passed / 0 failed**。
+- `cd desktop && npm run build` 通过；最终产物 `index-CqMwmMLM.js` 302.40 kB、`charts-CLgSQe2a.js` 449.09 kB、`index-DrVUbv-o.css` 60.61 kB。
+- 浏览器实测（debug 8799）：12 section / 45 个形态按钮 / 19 次切换 / console 0 error。
+- CI：`371351a` → run `48780322980` success；`887a2d9` → run `48780801552` success；`65d9a37` → run `48783180603`（每次确认都还 in_progress，CI 全流程约 25 分钟属正常）。
+
+**11. 性能实测（本轮未优化，留给下一轮）**
+- `GET /api/stats`（非 lite）：未压缩 9,131,709 B；`--compressed` 601,935 B，但 **ttfb 6.5–6.9s / total 7.4–7.8s**（3 次一致）。根因：`lib.rs:207` 的全局 `CompressionLayer` 对 9MB JSON 做同步 gzip，序列化 + 压缩都在请求线程。
+- `GET /api/stats?lite=1`：0.029s / 630 B（2s 桶缓存）。其余：`/api/groups?limit=300` 0.093s；`/api/checkin/status` 0.365s；`/api/pool` 0.003s；`/api/models` 0.243s；**`/api/checkin/sites?offset=0&limit=120` 0.898s**（首屏要全量扫 2.8 万站算 dist）。
+- release 门槛不变：空载 WS ≤ 6,115,328 B；`check` = `配置 OK：16532 组，3230 个模型名，入口密钥 已设置`；`roundtrip` = `往返差异 0 处`。
+
+**12. 下一轮建议（风险收益排序）**
+1. `/api/checkin/sites` 首屏 0.9s：dist 与 filter 现在是同一趟循环里做的，可考虑把 dist 结果按 `(snapshot_version, today)` 缓存，翻页复用。
+2. ~~`/api/stats` 非 lite 9MB / 7.5s~~ → **已排除**：§4.9 实测 release 版同一接口只要 0.5s，7.5s 是 debug 未优化产物，无需优化。
+3. `hedge_max_bytes` 默认 0 = 关闭，慢而不报错时 TTFT 兜底无效（`routing_policy.json` 可安全改，不参与 roundtrip 红线）。
+4. `register_per_day` / `renew_keys` 目前只有开关无 Rust 实现；错峰只覆盖订阅池 6 站，2.8 万中转站仍整批打。
+5. per-account / per-group **硬**并发闸（当前只有软降权）。
+
+**踩坑记录**
+- `reqwest 0.12.28` 的 `http1_title_case_headers` 是**零参**方法（语义是把头名变大写，与 Chrome 相反），传 `false` 编译失败；hyper 默认小写头名，不加即可。
+- commit message 含中文时要写到 UTF-8 文件再 `git commit -F`（`execute` 运行时没有 `node:fs`，也不能 `import`，只能用 write 工具写文件）。
+- GitHub 443 间歇黑洞：`git push` / `curl` 全 20s 超时 `000`、`Test-NetConnection` 各 IP 全 False、本机无代理，但 baidu/google/npm 全正常 → **隔几分钟重跑 `push_only.ps1` 即自愈**，不要反复换 IP 死磕（已三次验证）。
+- `.github/workflows/build.yml` 的 `paths-ignore` 含 `**.md`：**只改 README / AI_HANDOFF 不会触发 CI**。
+
+### 4.9 修 dist 只统计首屏 121 站 + 冷启动空载内存回收（`2194cb2`，2026-12-11）
+
+**1. `dist` 全量统计被早退截断（`crates/gw-api/src/admin.rs::checkin_sites`）**
+- 现象：release 实测 `GET /api/checkin/sites?offset=0&limit=120` 返回的 `dist` 四桶合计只有 121，不是 28,809。
+- 根因：循环末尾的重排早退 `if filter == "all" && needle.is_empty() && matched.len() >= offset + limit + 1 { break; }` 在首屏也会命中，导致 `want_dist` 的桶累加只覆盖前 `limit+1` 个站点就退出。
+- 修法：早退条件加 `!want_dist` 前置（`if !want_dist && filter == "all" && ...`），首屏必须扫完全部站点才能算全量分布，并加注释说明。
+- 验证（debug 8799）：`total 28809 / returned 120 / dist {'done': 0, 'todo': 21311, 'skip': 6760, 'fail': 738}`，合计恰为 28,809。
+
+**2. 冷启动空载工作集一路上涨不回（`crates/gw-api/src/tasks.rs::spawn_reload`）**
+- 现象：release 启动瞬间 trim 后 WS=4.8 MB（达标），但随后涨到 43–45 MB 并每 30 秒尖到 74 MB，不再回落。
+- 根因：`app.rs:219` 只在 `App::new` 末尾 trim 一次；之后唯一的 trim 触发条件是「有过流量且转为空闲 25 秒以上」（`total != last_req_total && idle > 25s`，每 60 秒判一次）。**冷启动时 `req_ok + req_fail` 恒为 0，该分支永不成立**，配置载入 + 索引构建撑起来的工作集没有任何回落路径。
+- 修法：在 5 秒 tick 的 `spawn_reload` 里加冷启动窗口——`total == 0 && n_ticks <= 24`（约前 2 分钟）每个 tick 调一次 `crate::app::trim_working_set()`；之后再走原有「有流量→空闲」逻辑。`trim_working_set()` 是 `SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX)`，只置回收标志，CPU 开销可忽略。
+- 备注：debug 版内存与耗时**均不可作为验收依据**（debug 稳定 43.2–43.5 MB、每 30 秒尖到 72–78 MB；同一段代码 release 是 4.8 MB → 需用 release exe 复测）。
+- 未完成项：该改动尚未用新 release exe 复测空载 WS 是否稳定 ≤ 6,115,328 B。
+
+**3. release 与 debug 的性能对照（重要结论）**
+| 接口 | debug | release |
+|---|---|---|
+| `/api/stats`（identity 9.13 MB） | ttfb 6.6s | **ttfb 0.557s / total 0.585s** |
+| `/api/stats`（gzip 601 KB） | ttfb 6.8s / total 7.72s | **ttfb 0.512s / total 0.633s** |
+| `/api/groups?limit=300` | 0.093s | 0.025s |
+| `/api/checkin/sites?offset=0` | 0.898s | 0.085s |
+| `/api/stats?lite=1` | 0.029s | 0.016s |
+
+→ **§4.8 第 11 条记录的「`/api/stats` 7 秒」是 debug 未优化产物，release 只要 0.5 秒，不需要再优化。**
+
+**4. 存储清理（D 盘曾只剩 2.7 GB）**
+- 元凶：`D:\个人文件\桌面\代理IP工具\` 下 `reg_progress.json.bak_r*` 共 **3,790 个 / 130.2 GB**（单个约 37.8 MB，2026-12 生成 3,682 个）。来源是 Python 脚本 `_r969_apply.py:53` 与 `_r968_merge.py:79` 写死的 `bak = 'reg_progress.json.bak_r969_%s' % time.strftime(...)`，**每跑一次就复制一份 35 MB 全量进度文件**。Rust 侧备份（`registry.rs::replace` → `json.bak_rust_<ts>`、`admin.rs` 写 tokenfaucet cookie 前 copy）全盘只有 1 个，无问题。
+- 清理：保留最新 8 个，删 3,782 个 = 129.9 GB → D 盘剩余 2.7 GB → 132.56 GB；第二遍按「家族名」分组每族保留最新 3 个，再删 75 个 / 372.6 MB。
+- **已修（本轮）**：`_r969_apply.py` / `_r968_merge.py` 写完备份后追加 `glob` 清理，只保留最近 3 份，注释记录「曾堆到 3,790 个 / 130 GB」；两个脚本 `py_compile` 校验通过。
+
+**5. 本轮其余状态**
+- `cargo check --workspace --quiet` exit 0；`cargo test --workspace` → 37 passed / 0 failed。
+- `2194cb2` 已推送 `main`；CI run 见 GitHub Actions。
+
+### 4.10 exe 桌面端做成正式安装包（NSIS）+ 首启零配置可用
+
+**1. 为什么之前没有安装包**
+- `crates/gw-desktop/tauri.conf.json` 里 `bundle.active = false`，CI 只 `cargo build --release` 后拷 exe 进 zip，所以外面拿到的是「解压+双击 bat」的免安装形态，没有开始菜单图标、没有卸载器。
+- 已改为 `bundle.active = true` + `targets: ["nsis"]`，并补齐 `publisher` / `copyright` / `category` / `shortDescription` / `longDescription` / `resources`（把 `gw-cli.exe` 作为资源打进安装目录）/ `windows.nsis`（`installMode: currentUser` 免管理员、`installerIcon: icons/icon.ico`、`languages: [SimpChinese, English]`、`startMenuFolder: "Relay Gateway"`、`compression: lzma`）。
+
+**2. 首启不再被「找不到配置」拦住（`crates/gw-desktop/src/main.rs`）**
+- 新增 `default_data_dir()` → `%LOCALAPPDATA%\RelayGateway`（安装目录会被升级覆盖/卸载删除，用户数据必须独立）；非 Windows 回落 exe 所在目录。
+- 新增 `create_first_run_config(dir)` → 写 `{"groups": {}}`，**不写任何密钥**（`entry_key` 缺省 = 不校验，面板直接可用，站点/账号由用户自己加）。
+- 启动路径改为：`--config` → `discover_config_path` → 数据目录 → **仅当存在 `last_config_path.txt`（老用户）才弹文件选择框** → 自动生成空配置。此前是无条件弹 `GetOpenFileNameW`，全新安装的用户第一眼就是系统对话框，体验与「双击即用」相悖。
+- `cargo check -p gw-desktop` exit 0；`cargo check --workspace --quiet` exit 0；`cargo test --workspace` 37 passed。
+
+**3. 本地实测（用 `tauri bundle`，不是 `cargo build --release --workspace`）**
+- 命令：`cd crates/gw-desktop && ..\..\desktop\node_modules\.bin\tauri.cmd bundle -b nsis`（必须在 `crates/gw-desktop` 下运行；在 `desktop/` 下会报 `Couldn't recognize the current folder as a Tauri project`）。
+- 首次会下载 NSIS 3.13 与 `nsis_tauri_utils` 到 `%LOCALAPPDATA%\tauri`，之后离线可复用。
+- 产物：`target/release/bundle/nsis/Relay Gateway_0.2.2_x64-setup.exe`（6.59 MiB，不含 resources 时）→ 加入 `gw-cli.exe` resource 后 **11.83 MiB / 12,406,636 B**。
+- **静默安装验证通过**：`setup.exe /S /D=<dir>` → 目录内正好 3 个文件 `relay-gateway.exe` (19,764,736) / `gw-cli.exe` (15,279,104) / `uninstall.exe` (85,194)。
+- **首启验证**：把 `LOCALAPPDATA` 指向临时空目录后启动，18 秒内 `GET /healthz` = 200，数据目录自动生成 `last_config_path.txt`；因本机 marker 仍指向真实配置，走了「老用户」分支（符合设计）。
+- **卸载验证**：`uninstall.exe /S` 后安装目录被完整删除，`HKCU\...\Uninstall` 下无残留 `Relay*` 项。
+
+**4. CI 改动（`.github/workflows/build.yml`）**
+- `cargo build --release --workspace` 之后新增一步「打包 NSIS 安装程序」：`Set-Location crates/gw-desktop` → `& ..\..\desktop\node_modules\.bin\tauri.cmd bundle -b nsis` → 非零退出 `throw` → 回仓库根列出产物。
+- 收集产物阶段额外把 NSIS 安装包复制成 `dist/RelayGateway-<ver>-Setup.exe`（去掉空格，方便命令行分发），一并进 zip。
+- `upload-artifact` 只保留 zip（zip 内已含 Setup.exe）——避免 artifacts 里出现重复的两份 12 MB 安装包。
+
+**5. 打包用依赖**
+- `desktop/package.json` 新增 devDependency `@tauri-apps/cli@^2.13.0`（`npm install -D`，与 `@tauri-apps/api ~2.11.1` 并存，无冲突）。CI 的 `npm ci` 会自动装它，因此云端不需要额外 `cargo install tauri-cli`。
+
+**6. 文档**
+- `README.md`「发布包与敏感信息」重写开头：推荐装 `RelayGateway-<ver>-Setup.exe`，安装目录 `%LOCALAPPDATA%\Programs\Relay Gateway`（随升级覆盖），**用户数据在 `%LOCALAPPDATA%\RelayGateway`**，升级重装都不丢；首启自动生成空配置（只含 `groups`），不是含密钥模板。
+- 首启行为段落从「不写盘」改为「自动生成空配置」，并强调「只发安装包或 zip，不要发目录」。
+
+
+### 4.11 桌面端可发布化：CI 打包踩坑、开机自启分流、导入现有配置（`d1e21cc` 及后续）
+
+**1. CI 打包失败的根因（踩坑记录）**
+- 第一次加 NSIS 后 run `48796613753` / `876cb9f` 直接 failure，且失败点是 `cargo test` 而不是打包步骤。
+- 日志：`failed to run custom build command for 'gw-desktop'` → `resource path ..\..\target\release\gw-cli.exe doesn't exist`。
+- 原因：把 `bundle.resources` 写进 `tauri.conf.json`，而 `tauri_build::build()`（`build.rs`）在 `cargo test --workspace --all-targets` 阶段就会校验资源是否存在，那一刻还没有 release 产物。
+- 修法：`tauri.conf.json` 不再声明 resources；新增 `crates/gw-desktop/tauri.bundle.conf.json` 只放 resources；CI 打包时用 `tauri.cmd bundle -b nsis -c tauri.bundle.conf.json` 合并生效。`-c` 只影响打包，测试阶段不受牵连。
+- 修完后 run `48798473746` / `d1e21cc` **completed success**，artifact 内已含 `RelayGateway-dev-d1e21cc-Setup.exe`。
+
+**2. 开机自启写错启动参数**
+- `sys_utils::set_autostart` 原来一律写 `"<exe>" serve`。`gw-cli.exe` 有这个子命令，桌面端 `relay-gateway.exe` 没有 → 自启后进程起来就退，等于自启失效。
+- 改成按文件名分流：`gw-cli.exe` 保留 `serve`，桌面端写 `--hidden`。
+- `gw-desktop` 新增 `DesktopState.start_hidden`，`setup` 末尾若为真则隐藏主窗口并 `trim_working_set()` —— 开机自启静默进托盘，不弹窗。
+
+**3. 「导入现有配置」（本轮新增，桌面端专属）**
+- 痛点：Registry 是单路径设计且配置会被面板持续写回，**不能复制配置文件**（立刻产生两份互相打架的数据），也不能热切换。
+- 做法：新增 Tauri 命令 `pick_config_file`（系统选文件框）与 `attach_config(path)`：
+  1. 校验文件是合法 JSON 且有 `groups` 字段（防止选错文件）；
+  2. 把路径写进 `%LOCALAPPDATA%\RelayGateway\pending_config.txt`；
+  3. `remember_config_path()` 记为最近使用；
+  4. `app.restart()` —— Tauri 自带重启流程，退出当前事件循环后原地拉起同目录 exe。
+- `main()` 启动顺序最前面读 `pending_config.txt`：**读到即删除**（一次性），再走 `--config` → 自动发现 → 数据目录 → 老用户弹窗 → 自动生成空配置。读后即删，避免以后手动换配置被陈旧记录劫持。
+- 前端：`lib/api.ts` 新增 `switchConfigFile()`（返回 `false` 表示用户取消）与 `getConfigPath()`（`initGatewayBridge` 不再丢弃 `configPath`）。
+  - 设置页「系统」卡片新增「导入现有配置」按钮，并在 KvRow 下方显示当前生效的配置文件路径。
+  - 首页在 `stats.totals.groups === 0` 时渲染一块引导卡：「还没有接入任何站点」+ 三个入口（导入现有配置 / 手动添加站点 / 用登录态反代接入），说明不会复制覆盖原文件。
+
+**4. 验证**
+- `cargo check --workspace --quiet` exit 0；`cargo check -p gw-desktop` exit 0。
+- `desktop && npm run build` 成功，产物 `index-E8tYi4lT.js` 304.82 kB / `index-BeM9tRSO.css` 60.77 kB（charts 449.09 kB 仍只被三个页面引用）。
+- 本地 `tauri bundle -b nsis -c tauri.bundle.conf.json` 产出安装包 12,401,313 B；静默安装 `/S /D=<dir>` 得 `relay-gateway.exe` + `gw-cli.exe` + `uninstall.exe`；`uninstall.exe /S` 目录清空且注册表无残留。
+- 空配置（`{"groups":{}}`）下 `/healthz` 200、`/api/stats?lite=1` 892 B、UI 12 个模块正常渲染只有零数据 —— 所以补了引导卡。
 
 
 ---

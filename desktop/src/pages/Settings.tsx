@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Check, Copy, Fingerprint, FolderOpen, KeyRound, LockKeyhole, Palette, ShieldAlert, Trash2 } from 'lucide-react';
-import { api, del, getEntryKey, isTauri, openConfigDir, post, setEntryKey } from '../lib/api';
+import { api, del, getConfigPath, getEntryKey, isTauri, openConfigDir, post, setEntryKey, switchConfigFile } from '../lib/api';
 import { fmtDur, fmtInt, fmtMs } from '../lib/format';
 import { THEMES, type ThemeId } from '../lib/themes';
 import type { CapsStateResponse, StatsResponse } from '../types';
@@ -26,6 +26,7 @@ export function SettingsPage({
 }) {
   const [keyInput, setKeyInput] = useState(getEntryKey());
   const [showKey, setShowKey] = useState(false);
+  const [cfgPath, setCfgPath] = useState(getConfigPath());
 
   const [testModel, setTestModel] = useState('glm-flash');
   const [testWire, setTestWire] = useState<'chat' | 'responses' | 'anthropic' | 'gemini' | 'completions'>('chat');
@@ -835,6 +836,24 @@ export function SettingsPage({
                       <FolderOpen size={13.5} /> 打开配置目录
                     </button>
                   )}
+                  {isTauri() && (
+                    <button
+                      type="button"
+                      className="btn-apple-secondary"
+                      onClick={() => {
+                        void (async () => {
+                          try {
+                            const ok = await switchConfigFile();
+                            if (ok) onToast('正在切换到所选配置，应用即将重启…');
+                          } catch (e: any) {
+                            onToast(e?.message || String(e), 'bad');
+                          }
+                        })();
+                      }}
+                    >
+                      <FolderOpen size={13.5} /> 导入现有配置
+                    </button>
+                  )}
                 </div>
                 <div className="grid grid-cols-2 gap-x-4 pt-1 text-[12px]">
                   <KvRow label="引擎 / 版本" value={<span className="font-mono">Rust v0.2.2</span>} />
@@ -845,6 +864,12 @@ export function SettingsPage({
                     value={s?.entry_key_set ? <Pill tone="ok">已启用</Pill> : <Pill tone="warn">未设置</Pill>}
                   />
                 </div>
+                {cfgPath && (
+                  <div className="pt-1 text-[11.5px] text-muted">
+                    <span className="mr-1.5">配置文件</span>
+                    <span className="break-all font-mono text-ink/85">{cfgPath}</span>
+                  </div>
+                )}
               </div>
             </div>
           </div>

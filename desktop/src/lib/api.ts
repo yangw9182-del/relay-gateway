@@ -23,6 +23,8 @@ function detectGatewayBase(): string {
 
 let gatewayBase = detectGatewayBase();
 let gatewayKey = localStorage.getItem('rg.key') || '';
+/** 桌面端由 `get_gateway_info` 带回来的配置文件绝对路径，浏览器模式为空。 */
+let gatewayConfigPath = '';
 
 export function isTauri(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -32,6 +34,7 @@ export async function initGatewayBridge(): Promise<GatewayInfo> {
   if (isTauri()) {
     const info = await invoke<GatewayInfo>('get_gateway_info');
     gatewayBase = info.baseUrl.replace(/\/$/, '');
+    gatewayConfigPath = info.configPath || '';
     if (!localStorage.getItem('rg.nokey') && info.entryKey) {
       gatewayKey = info.entryKey;
       localStorage.setItem('rg.key', info.entryKey);
@@ -84,6 +87,11 @@ export function getGatewayBase(): string {
   return gatewayBase || detectGatewayBase();
 }
 
+/** 当前生效的配置文件路径（浏览器模式为空串）。 */
+export function getConfigPath(): string {
+  return gatewayConfigPath;
+}
+
 export async function api<T = unknown>(path: string, opts: RequestInit = {}): Promise<T> {
   const base = getGatewayBase();
   const headers: Record<string, string> = {
@@ -134,6 +142,20 @@ export async function openExternalUrl(url: string): Promise<void> {
 
 export async function openConfigDir(): Promise<void> {
   if (isTauri()) await invoke('open_config_dir');
+}
+
+/**
+ * 让用户挑一份已有配置并切过去（桌面端专用）。
+ *
+ * 返回 `true` 表示已写入待生效路径并触发重启，调用方不要再刷新界面——
+ * 进程马上会退出重开；`false` 表示用户取消了选择框。
+ */
+export async function switchConfigFile(): Promise<boolean> {
+  if (!isTauri()) return false;
+  const picked = await invoke<string | null>('pick_config_file');
+  if (!picked) return false;
+  await invoke('attach_config', { path: picked });
+  return true;
 }
 
 export async function setMiniMode(mini: boolean): Promise<void> {
