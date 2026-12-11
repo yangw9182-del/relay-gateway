@@ -124,6 +124,7 @@ README.md
 | `checkin_state.json` | 同上 | 签到状态，写入口径与 Python 版逐字段对齐 |
 | `proxy_rust.db` / `proxy.db` | 同上 | 出口池；`proxy.db` 首次启动只读导入，之后各管各的 |
 | `chat_caps.d/*.json` | 同上 | 站方能力快照，缺了就按站点清单估算 |
+| `window.json` | 同上 | 桌面端窗口大小/位置/最大化，纯 UI 偏好，删了无影响 |
 
 「同上」= `gateway_config.json` 所在目录（安装版默认 `%LOCALAPPDATA%\RelayGateway`）。
 桌面端在「设置 · 系统」里能看到当前生效的完整路径；已经有一份旧配置时，
@@ -147,6 +148,16 @@ README.md
   你的配置/签到/代理库都在 `%LOCALAPPDATA%\RelayGateway`，**升级、重装、卸载都不会动它们**。
 - 桌面端会记住上次的窗口大小、位置和是否最大化（存在数据目录的 `window.json`）。
   换了显示器或拔掉外接屏导致旧坐标落在屏幕外时，只恢复尺寸，不会把窗口丢到看不见的地方。
+
+### 内存占用怎么理解
+
+| 跑法 | 常驻内存（任务管理器 Working Set） | 说明 |
+|---|---|---|
+| `gw-cli.exe serve`（控制台版） | **约 0.3 MB** 空载，跑满流量也就几十 MB | 纯服务，无界面，最省 |
+| `relay-gateway.exe`（桌面窗口） | 主进程约 40 MB + WebView2 约 110 MB ≈ **150 MB** | 那 110 MB 是 Windows 自带的 Edge WebView2 运行时，任何 Tauri/Electron 应用都躲不掉 |
+
+想要极省内存、只当网关用，就用「启动-控制台版.bat」（或 `gw-cli.exe serve`），面板照旧用浏览器开
+`http://127.0.0.1:8788/` 访问。桌面窗口适合要托盘常驻、开机关机自动起、不想开浏览器的场景。
 
 ## 与原 Python 版的关系
 

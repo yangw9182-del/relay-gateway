@@ -4,6 +4,7 @@
 > 仓库路径：`D:\个人文件\桌面\代理IP工具\rust_gateway`
 > 当前基线：`main` @ `cde19d2`（桌面端支持「导入现有配置」+ 空配置引导；CI run 见 Actions）。
 > 版本号已升到 **0.2.3**（`Cargo.toml` / `tauri.conf.json` / `package.json` / `package-lock.json` 四处同步）。
+> **§4.13** v0.2.3 发布验收：Release 产出、CLI 门槛复核（空载 WS 311,296 B）、桌面端双进程内存实测（约 153 MB，其中 WebView2 约 110 MB）
 > **§4.12** 桌面端体验补强：记忆窗口大小/位置（`%LOCALAPPDATA%\RelayGateway\window.json`，拔外接屏不跑丢）、更新检测返回 `setup_url` 可直接一键下载安装包、版本比较改 `version_gt()`（修掉 `0.2.2` vs `0.2.10` 判反的 bug）。
 > **§4.9** 修 dist 只统计前 121 站 + 冷启动空载内存回收（`2194cb2`）。**§4.10** exe 桌面端正式安装包（NSIS `RelayGateway-<ver>-Setup.exe`）+ 首启零配置可用（`876cb9f`）——`bundle.active=true`、`gw-cli.exe` 作为资源打包、数据目录 `%LOCALAPPDATA%\RelayGateway`、新装用户不再被文件选择框拦。**§4.11** CI 打包踩坑（resources 必须用 `-c` 合并）+ 开机自启按 exe 分流 `--hidden` + 桌面端「导入现有配置」（`d1e21cc` 及后续）。§4.8 是签到 / 防风控 / 模型负载 + 前端形态可切换（`371351a` + `887a2d9` + `65d9a37`）。
 > **`88b1537` 在 `c5bbaa6` 基础上补完了 GAP_MATRIX 最后两项：真·流式 Realtime WebSocket 与内嵌 `models.dev` 定价目录（可一键更新）**；`e4f0f81` 修掉了账本在「无 db 文件」时定价计数丢失的 bug 并补测试，详见 §4.4。**`83eb872`（§4.5）是八大块 42 项大改：CPU 热路径优化、调用历史、免费优先、模块化首页/多图表、`images/edits`、`/api/show`、路由解释、OTLP、mimalloc。**`affbbb3` + `21a1da6`（§4.6）是第二轮 CPU/RAM 深化：字节级 stats/models 缓存、`picker::alive_counts_bulk`、有界代理客户端、mimalloc 常驻调优。**`534f4ac`（§4.7）是首页 14 个模块的八向自由缩放 + 内部内容自适应重排。**
@@ -631,6 +632,46 @@ Model 类错误摘 30 分钟，账号被隔离（无余额 / 连续 5·8 次失�
 **4. 验证**
 - `cargo check --workspace --quiet` exit 0；`cargo check -p gw-desktop` 无 warning。
 - `desktop && npm run build` 成功：`index-BA2jadyo.js` 305.72 kB / `index-BQxh7p1N.css` 60.81 kB / grid 211.66 kB / charts 449.09 kB / icons 38.46 kB / react 0.06 kB。
+
+### 4.13 v0.2.3 发布验收：Release 产出、CLI 门槛复核、桌面端常驻内存实测
+
+**一、CI 与 Release 产出（`b6e851c` + tag `v0.2.3`）**
+- push 触发 run `48804503616` → **completed success**；tag 触发 run `48804559176` → **completed success**。
+- GitHub Release `v0.2.3` 已生成，两个附件：
+  - `relay-gateway-v0.2.3-windows-x64.zip` 28,882,317 B
+  - `RelayGateway-v0.2.3-Setup.exe` 12,418,938 B
+- 这意味着应用内「检查更新」现在能查到新版并直接给下载按钮（之前 4 个 tag 都停在 `v0.2.2`，Release 页一直是旧的）。
+
+**二、部署与 CLI 门槛（全部达标）**
+- 部署目录：`target\release\` 与 `C:\Users\Administrator\AppData\Local\RelayGateway\`，两处 SHA256 一致：
+  - `gw-cli.exe` 15,289,344 B / `5CE761D2DBB0CCB4`
+  - `relay-gateway.exe` 19,792,896 B / `CF98A1BB2E795BC5`
+- `gw-cli check` → `配置 OK：16532 组，3230 个模型名，入口密钥 已设置`
+- `gw-cli roundtrip` → `往返差异 0 处`
+- 安装包试装（`/S /D=...\inst023`）出三个文件：`gw-cli.exe` 15,289,344 / `relay-gateway.exe` 19,792,896 / `uninstall.exe` 85,194，版本信息 `FileVersion/ProductVersion = 0.2.3`。
+
+**三、release gw-cli 空载 WorkingSet（门槛 ≤ 6,115,328 B）**
+- `ws_cpu.ps1`：`idle1 WS=421,888` → `idle2 405,504` → `idle3 405,504` → `idle4 311,296` → `idle5 311,296`；`private=183,721,984`；加载前端资源后 `ws after assets=430,080`。
+- **结论：CLI 空载远低于门槛**（约 0.3 MB vs 6.1 MB）。冷启动 trim（`tasks.rs` 前 24 tick 每 5 秒一次）与 `MIMALLOC_PURGE_DELAY=0` 共同作用，工作集能持续落回 300–430 KB。
+
+**四、冒烟（`run_smoke_rel.ps1` + `smoke_rel.py`）**
+- `/api/session` 200，`key_len=30`（入口密钥生效）。
+- `/api/stats?lite=1`：冷 9.6–33.5 ms / 热 0.9–1.3 ms，`totals groups=16532 enabled=16467 alive=7747 accounts=8342 models=3230`。
+- `/api/stats`（全量）486.8 ms / 9,131,689 B，`sum(alive)=7281`、`sum(acc_enabled)=8342` 与 totals 自洽。
+- `/api/groups?limit=300` 14.3 ms / 65,035 B；`/api/models` 冷 15.7 ms / 199,182 B / count=1283；`/api/proxy/forward` 200；`/api/series`、`/api/stats/matrix`、`/api/stats/tokentrend`、`/api/routing/explain`、`/api/calls/history`、`/api/health`、`/ui` 全 200。
+- 冒烟后 WS=269,660,160 B（一次性打进 9 MB stats 与 1283 个模型，随后回落，不算常驻）。
+
+**五、桌面端常驻内存实测（重要：不能拿 CLI 门槛套桌面端）**
+- `relay-gateway.exe --hidden` 启动，`/healthz`/`/api/health` 200，前端 `index-BA2jadyo.js`。
+- 主进程单独看：`WS=3,309,568`、`private=201,318,400`、`threads=24`。
+- **但桌面端是双进程**：主进程 + `msedgewebview2`。合计稳定在 **153 MB 左右**（15s 153,751,552 / 30s 153,071,616 / 45s 153,325,568 / 60s 153,305,088 / 75s 154,144,768 / 90s 111,190,016 / 105s 111,218,688 / 120s 154,849,280）。
+- 拆解：WebView2 渲染进程约 110 MB，`relay-gateway` 主进程约 43 MB。90s 那次掉到 111 MB 是 WebView2 空闲回收，随后回升。
+- **结论与口径**：`6,115,328 B` 这条门槛只适用于 **gw-cli 无界面服务**；桌面端含 Chromium 内核（WebView2），物理上不可能做到 6 MB。要给用户一个诚实的数字：**装完挂着不操作，任务管理器里两个进程合计约 150 MB，其中 110 MB 是系统自带的 WebView2 运行时**。想极省内存就用 `启动-控制台版.bat` / `gw-cli.exe serve`，那才是 0.3 MB 档。
+
+**六、数据目录现状（顺带确认）**
+- `%LOCALAPPDATA%\RelayGateway\` 内已有 `window.json`（`{"w":1340.0,"h":860.0,"x":26.0,"y":0.0,"max":false}`）、`last_config_path.txt`（57 B，指向 `D:\个人文件\桌面\代理IP工具\gateway_config.json`）。
+- 另有 `window\` 目录：这是 **WebView2 的用户数据目录**（Local Storage / Cache / GPUCache / Crashpad / ShaderCache 等），Tauri 以窗口 label 命名，不是我们的 `window.json`。属于正常缓存，删了会自动重建，但会丢面板里的 localStorage（比如形态切换偏好、模块显隐）。
+
 
 ---
 
