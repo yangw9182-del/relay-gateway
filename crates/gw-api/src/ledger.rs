@@ -562,6 +562,15 @@ impl LedgerStore {
         let db_path = self.cfg_dir.join("usage_ledger.db");
         let fx = self.cfg.read().usd_cny_rate;
         if !db_path.is_file() {
+            let mut pricing: Vec<ModelPriceEntry> = self
+                .pricing
+                .read()
+                .as_ref()
+                .map(|m| m.values().cloned().collect::<Vec<_>>())
+                .unwrap_or_else(|| builtin_pricing_catalog().into_values().collect());
+            pricing.sort_by(|a, b| a.id.cmp(&b.id));
+            let pricing_total = pricing.len();
+            pricing.truncate(200);
             return Ok(json!({
                 "enabled": self.is_enabled(),
                 "usd_cny_rate": fx,
@@ -569,7 +578,8 @@ impl LedgerStore {
                 "by_model": [],
                 "by_provider": [],
                 "recent": [],
-                "pricing": builtin_pricing_catalog().into_values().collect::<Vec<_>>(),
+                "pricing": pricing,
+                "pricing_total": pricing_total,
             }));
         }
         let conn = init_db(&db_path)?;
@@ -764,6 +774,38 @@ mod tests {
         assert!(map.len() > 2000, "内嵌目录应参与装配");
         let c = map.get("custom-model").expect("自定义价格应覆盖");
         assert!((c.output_per_1m - 2.0).abs() < 1e-9);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn analytics_pricing_total_even_without_db_file() {
+        let dir = std::env::temp_dir().join(format!("gw_an_{}", Utc::now().timestamp_nanos_opt().unwrap_or(0)));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = LedgerStore::open_lazy(&dir);
+        store.set_enabled(true, None).unwrap();
+        // 未产生任何请求，不存在 usage_ledger.db，但定价目录仍应完整回传计数
+        let v = store.query_analytics().expect("analytics");
+        let total = v["pricing_total"].as_u64().unwrap_or(0);
+        assert!(total > 2000, "pricing_total 应为内嵌目录条目数，实际 {total}");
+        let shown = v["pricing"].as_array().map(|a| a.len()).unwrap_or(0);
+        assert!(shown <= 200, "pricing 明细应截断到 200 条，实际 {shown}");
+        assert_eq!(v["overview"]["requests"], 0);
+        store.set_enabled(false, None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cost_matches_longest_key_not_random_hashmap_order() {
+        let dir = std::env::temp_dir().join(format!("gw_cost_{}", Utc::now().timestamp_nanos_opt().unwrap_or(0)));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = LedgerStore::open_lazy(&dir);
+        store.set_enabled(true, None).unwrap();
+        // `gpt-4o` 与 `gpt-4o-mini` 都在目录里；mini 必须匹配自己的（更长）键。
+        let big = store.estimate_cost_usd("gpt-4o", 1_000_000, 0, 0);
+        let small = store.estimate_cost_usd("gpt-4o-mini", 1_000_000, 0, 0);
+        assert!(big > 0.0 && small > 0.0, "两者都应有价：{big} / {small}");
+        assert!(small < big, "gpt-4o-mini 单价应严格低于 gpt-4o：{small} vs {big}");
+        store.set_enabled(false, None).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
