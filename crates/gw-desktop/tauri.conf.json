@@ -42,9 +42,6 @@
       "icons/icon.ico",
       "icons/icon.png"
     ],
-    "resources": {
-      "../../target/release/gw-cli.exe": "gw-cli.exe"
-    },
     "windows": {
       "nsis": {
         "installMode": "currentUser",

@@ -74,6 +74,8 @@ struct DesktopState {
     config_path: PathBuf,
     tray: Mutex<Option<TrayIcon>>,
     maximized_before_hide: AtomicBool,
+    /// 由 `--hidden` 指定：开机自启时静默进托盘，不弹主窗口。
+    start_hidden: bool,
 }
 
 fn base_dir() -> PathBuf {
@@ -494,12 +496,14 @@ fn main() -> anyhow::Result<()> {
         }
     };
 
+    let start_hidden = std::env::args().any(|a| a.eq_ignore_ascii_case("--hidden"));
     let desktop_state = DesktopState {
         ctx,
         listen,
         config_path,
         tray: Mutex::new(None),
         maximized_before_hide: AtomicBool::new(false),
+        start_hidden,
     };
 
     tauri::Builder::default()
@@ -596,6 +600,17 @@ fn main() -> anyhow::Result<()> {
                             *g = Some(tray);
                         }
                     }
+                }
+            }
+            // 开机自启（--hidden）时直接藏进托盘，避免每次开机弹面板。
+            let hidden = app
+                .try_state::<DesktopState>()
+                .map(|s| s.start_hidden)
+                .unwrap_or(false);
+            if hidden {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.hide();
+                    gw_api::app::trim_working_set();
                 }
             }
             Ok(())

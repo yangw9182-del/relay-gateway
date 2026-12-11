@@ -62,8 +62,11 @@ jobs:
       - name: 打包 NSIS 安装程序
         shell: pwsh
         run: |
+          # gw-cli.exe 走独立配置 tauri.bundle.conf.json（-c 合并）作为安装包资源：
+          # 它不能在 tauri.conf.json 里常驻，否则 cargo test 触发 build.rs 时
+          # release 产物还不存在，会直接报 resource path doesn't exist。
           Set-Location crates/gw-desktop
-          & ..\..\desktop\node_modules\.bin\tauri.cmd bundle -b nsis
+          & ..\..\desktop\node_modules\.bin\tauri.cmd bundle -b nsis -c tauri.bundle.conf.json
           if ($LASTEXITCODE -ne 0) { throw "tauri bundle 失败" }
           Set-Location ../..
           Get-ChildItem target/release/bundle/nsis | Select-Object Name,Length

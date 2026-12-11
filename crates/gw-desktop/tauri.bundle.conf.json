@@ -1,0 +1,7 @@
+{
+  "bundle": {
+    "resources": {
+      "../../target/release/gw-cli.exe": "gw-cli.exe"
+    }
+  }
+}

@@ -63,7 +63,19 @@ pub fn set_autostart(on: bool) -> Result<bool, String> {
             .map_err(|e| format!("打开注册表 Run 键失败: {e}"))?;
         if on {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let cmd = format!("\"{}\" serve", exe.display());
+            // 桌面端（relay-gateway.exe）没有 `serve` 子命令，多传会被忽略；
+            // 这里按可执行文件名给出各自的正确启动方式：
+            // - gw-cli.exe：控制台版，必须带 `serve`
+            // - relay-gateway.exe：桌面端，带 `--hidden` 静默进托盘，避免开机弹窗口
+            let is_cli = exe
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("gw-cli.exe"));
+            let cmd = if is_cli {
+                format!("\"{}\" serve", exe.display())
+            } else {
+                format!("\"{}\" --hidden", exe.display())
+            };
             rk.set_value("RelayGateway", &cmd).map_err(|e| e.to_string())?;
         } else {
             let _ = rk.delete_value("RelayGateway");
