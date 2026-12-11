@@ -822,10 +822,24 @@ Model 类错误摘 30 分钟，账号被隔离（无余额 / 连续 5·8 次失�
 - `%LOCALAPPDATA%\RelayGateway\gw-cli.exe` = 15,557,632 B（已覆盖，复验 check/roundtrip 全绿）。
 - `%LOCALAPPDATA%\RelayGateway\relay-gateway.exe` 已升级 v0.2.5（20,060,160 B）：先 `Stop-Process -Id 16056 -Force` 再 `Copy-Item -Force`，随后以 `--port 8788` 重新拉起（pid 11948），`/api/health` 返回 `version:"0.2.5"`。
 
-**桌面端「静默安装升级」现场排查（重要）**：真正被开始菜单快捷方式调用的是 **NSIS 安装目录** `C:\Users\Administrator\AppData\Local\Temp\opencode\inst023\relay-gateway.exe`（旧 v0.2.3），不是 `%LOCALAPPDATA%\RelayGateway\` 里的副本（那份只被两个 `.bat` 用）。因此只替换 `%LOCALAPPDATA%` 下的 exe 等于没升级。正确做法：用 `RelayGateway-v0.2.5-Setup.exe /S /D=<安装目录>` 静默覆盖安装（实测 `exit=0`，注册表 `DisplayVersion` 0.2.3 → **0.2.5**，`uninstall.exe` 也变 0.2.5），再重启该目录下 exe（pid 15260），`MainWindowTitle=Relay Gateway`、8788 监听正常、`/` 返回 200、`glm-5.3` 代理 200（0.59s）、`last_config_path.txt` 由程序自己重写为 `D:\个人文件\桌面\代理IP工具\gateway_config.json`（说明它按既有路径直接接管生产配置，未做任何复制）。注意 `inst023` 这种临时安装目录来自当初测试安装时选的 `/D=`，属历史遗留、可随时被清理，长期应改装到 `%LOCALAPPDATA%\RelayGateway` 或 Program Files。
+**桌面端「静默安装升级」现场排查（重要）**：真正被开始菜单快捷方式调用的是 **NSIS 安装目录** `C:\Users\Administrator\AppData\Local\Temp\opencode\inst023\relay-gateway.exe`（旧 v0.2.3），不是 `%LOCALAPPDATA%\RelayGateway\` 里的副本（那份只被两个 `.bat` 用）。因此只替换 `%LOCALAPPDATA%` 下的 exe 等于没升级。正确做法：用 `RelayGateway-v0.2.5-Setup.exe /S /D=<安装目录>` 静默覆盖安装（实测 `exit=0`，注册表 `DisplayVersion` 0.2.3 → **0.2.5**，`uninstall.exe` 也变 0.2.5），再重启该目录下 exe（pid 15260），`MainWindowTitle=Relay Gateway`、8788 监听正常、`/` 返回 200、`glm-5.3` 代理 200（0.59s）、`last_config_path.txt` 由程序自己重写为 `D:\个人文件\桌面\代理IP工具\gateway_config.json`（说明它按既有路径直接接管生产配置，未做任何复制）。
+
+注意 `inst023` 这种临时目录来自当初测试安装时选的 `/D=`，属历史遗留、随时可被清理，长期应落在稳定目录——这一点已在 v0.2.5 后续操作中彻底解决：
+
+#### 安装位置已彻底迁出临时目录（v0.2.5 重新落地）
+
+上一次的 `inst023` 属临时目录（`%TEMP%\opencode\`），随时可能被系统清理。本次已重新以
+`RelayGateway-v0.2.5-Setup.exe /S /D=C:\Users\Administrator\AppData\Local\Programs\RelayGateway`
+静默安装到**用户级 Programs 目录**（无需管理员），`exit=0`：
+- 新目录三件套：`relay-gateway.exe` 20,060,160 B（FileVersion **0.2.5**）、`gw-cli.exe` 15,557,632 B、`uninstall.exe` 85,194 B。
+- 注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Relay Gateway`：`DisplayVersion=0.2.5`、`InstallLocation="C:\Users\Administrator\AppData\Local\Programs\RelayGateway"`。
+- 开始菜单快捷方式 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Relay Gateway\Relay Gateway.lnk` 的 TargetPath **已自动指向新目录**的 `relay-gateway.exe`（NSIS 自己改写，无需手工修）。
+- 旧目录 `%TEMP%\opencode\inst023`（35,702,986 B，无进程占用）已 `Remove-Item -Recurse -Force` 删除，避免留下第二个安装源。
+- 数据目录仍未迁移：程序按既有指针读 `%LOCALAPPDATA%\RelayGateway\last_config_path.txt` → `D:\个人文件\桌面\代理IP工具\gateway_config.json`，**不复制任何配置**；`%LOCALAPPDATA%\RelayGateway\` 继续放那两个 `.bat`（窗口版 8788 / 控制台版 8789）与 `window.json` 等。
+- 升级后复验（8788，entry_key 鉴权）：`/api/health` → `version:"0.2.5"`；`/api/groups?q=sensenova&limit=1` → `pace_acct:true / pool_shared:true / free:false`；`/api/sys/storage` → `caps 2 文件 700,633 B / inventory 7,358,559 B / backups 94 文件 393,176,893 B / purgeable 0`（瘦身成果保持）；`glm-5.3` 代理 **200**（1.15s，`max_tokens=16` 导致 `finish_reason=length`、`content` 为空属正常）。
 
 
-**运行态**：8787 = 生产 Python `smart_gateway.py` pid **9916**（绝不能动；checkpoint 里记的 10108 已过期，以实时探测为准）；8788 = 桌面版 v0.2.4 pid 16056；8799 调试已关。
+**运行态**：8787 = 生产 Python `smart_gateway.py` pid **9916**（绝不能动；checkpoint 里记的 10108 已过期，以实时探测为准）；8788 = 桌面版 **v0.2.5** pid **14188**（从新目录 `%LOCALAPPDATA%\Programs\RelayGateway` 启动，`MainWindowTitle=Relay Gateway`）；8799 调试已关。
 
 ---
 
