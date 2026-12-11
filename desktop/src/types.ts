@@ -103,6 +103,7 @@ export interface StatsResponse {
     enabled: boolean;
     masked_requests: number;
     masked_items: number;
+    fingerprint?: { key: string; desc: string }[];
   };
   rescue?: {
     checkin_auto?: CheckinAutoConfig;

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Check, Copy, FolderOpen, KeyRound, LockKeyhole, Palette, ShieldAlert, Trash2 } from 'lucide-react';
+import { Check, Copy, Fingerprint, FolderOpen, KeyRound, LockKeyhole, Palette, ShieldAlert, Trash2 } from 'lucide-react';
 import { api, del, getEntryKey, isTauri, openConfigDir, post, setEntryKey } from '../lib/api';
 import { fmtDur, fmtInt, fmtMs } from '../lib/format';
 import { THEMES, type ThemeId } from '../lib/themes';
@@ -41,6 +41,7 @@ export function SettingsPage({
   const [testing, setTesting] = useState(false);
 
   const [caps, setCaps] = useState<CapsStateResponse | null>(null);
+  const [fpCaps, setFpCaps] = useState<{ key: string; desc: string }[]>([]);
   const [kModel, setKModel] = useState('');
   const [kHint, setKHint] = useState('—');
   const [probing, setProbing] = useState(false);
@@ -187,6 +188,13 @@ export function SettingsPage({
       onToast(e?.message || '切换失败', 'bad');
     }
   };
+
+  // 指纹能力表（后端 FINGERPRINT_CAPS 自述）：只读，随设置页加载一次
+  useEffect(() => {
+    void api<{ fingerprint?: { key: string; desc: string }[] }>('/api/settings/masking')
+      .then((d) => setFpCaps(Array.isArray(d.fingerprint) ? d.fingerprint : []))
+      .catch(() => setFpCaps([]));
+  }, []);
 
   const saveVault = async () => {
     if (!requireKey()) return;
@@ -482,6 +490,39 @@ export function SettingsPage({
                   onChange={(v) => void toggleMasking(v)}
                 />
               </div>
+              {fpCaps.length > 0 && (
+                <div className="space-y-2 py-3.5">
+                  <div className="flex items-baseline justify-between">
+                    <span className="flex items-center gap-1.5 text-[13px] font-medium text-ink">
+                      <Fingerprint size={13.5} className="text-sky-500" />
+                      浏览器指纹对齐能力（反代防风控）
+                    </span>
+                    <span className="text-[11px] text-muted">仅 HTTP 层；TLS/JA3 由底层固定</span>
+                  </div>
+                  <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                    {fpCaps.map((f) => {
+                      const off = /不支持|固定/.test(f.desc);
+                      return (
+                        <div
+                          key={f.key}
+                          className="flex items-start gap-2 rounded-[9px] border border-hairline bg-elevated/55 px-2.5 py-1.5"
+                        >
+                          <span
+                            className={
+                              'mt-1 h-1.5 w-1.5 shrink-0 rounded-full ' +
+                              (off ? 'bg-amber-500' : 'bg-emerald-500')
+                            }
+                          />
+                          <div className="min-w-0">
+                            <div className="font-mono text-[11.5px] text-ink">{f.key}</div>
+                            <div className="text-[11px] leading-snug text-muted">{f.desc}</div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
               <div className="space-y-2.5 py-3.5">
                 <div className="flex items-baseline justify-between">
                   <span className="text-[13px] font-medium text-ink">签发分级子 Key (`ck_xxx`)</span>
