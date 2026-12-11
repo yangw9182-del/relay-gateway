@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::app::Ctx;
 use crate::relay::{api_error, bearer, chat_completions, gate_request};
+use gw_protocol::sse::SseBuffer;
 use gw_protocol::Wire;
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -242,10 +243,13 @@ async fn handle_ws_session(ctx: Ctx, _auth_tok: String, headers: HeaderMap, mut 
                 if msgs.is_empty() {
                     msgs.push(json!({"role": "user", "content": "hi"}));
                 }
+                // 真·流式：向内部 chat 通道要 SSE，再逐块翻译成 Realtime 事件，
+                // 避免「等整段补全完再一次性吐出」的假流式。
                 let req_body = Bytes::from(
-                    json!({"model": model, "messages": msgs, "stream": false}).to_string(),
+                    json!({"model": model, "messages": msgs, "stream": true}).to_string(),
                 );
                 let resp_id = format!("resp_{}", gw_runtime::extra_providers::uuid_v4_hyphenated());
+                let item_id = format!("item_{}", gw_runtime::extra_providers::uuid_v4_hyphenated());
                 let _ = socket
                     .send(WsMsg::Text(
                         json!({"type": "response.created", "response": {"id": resp_id, "status": "in_progress"}})
@@ -253,36 +257,193 @@ async fn handle_ws_session(ctx: Ctx, _auth_tok: String, headers: HeaderMap, mut 
                             .into(),
                     ))
                     .await;
+
                 let res = chat_completions(&ctx, None, &headers, req_body).await;
-                if let Ok(bytes) = axum::body::to_bytes(res.into_body(), 4 * 1024 * 1024).await {
+                if !res.status().is_success() {
+                    let st = res.status().as_u16();
+                    let _ = socket
+                        .send(WsMsg::Text(
+                            json!({"type": "error", "error": {"message": format!("上游返回 {st}")}})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+                    continue;
+                }
+
+                let is_sse = res
+                    .headers()
+                    .get(axum::http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ct| ct.contains("event-stream"));
+
+                let mut answer = String::new();
+                let mut tool_calls: Vec<Value> = Vec::new();
+                let mut finish_reason = String::new();
+                let mut item_open = false;
+
+                // 增量吐一个文本片，并负责按需补发 output_item.added / content_part.added。
+                macro_rules! emit_delta {
+                    ($sock:expr, $txt:expr) => {{
+                        let txt: &str = $txt;
+                        if !txt.is_empty() {
+                            if !item_open {
+                                item_open = true;
+                                let _ = $sock
+                                    .send(WsMsg::Text(
+                                        json!({
+                                            "type": "response.output_item.added",
+                                            "response_id": resp_id,
+                                            "output_index": 0,
+                                            "item": {"id": item_id, "type": "message", "role": "assistant", "status": "in_progress", "content": []}
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await;
+                                let _ = $sock
+                                    .send(WsMsg::Text(
+                                        json!({
+                                            "type": "response.content_part.added",
+                                            "response_id": resp_id,
+                                            "item_id": item_id,
+                                            "output_index": 0,
+                                            "content_index": 0,
+                                            "part": {"type": "output_text", "text": ""}
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await;
+                            }
+                            answer.push_str(txt);
+                            let _ = $sock
+                                .send(WsMsg::Text(
+                                    json!({
+                                        "type": "response.output_text.delta",
+                                        "response_id": resp_id,
+                                        "item_id": item_id,
+                                        "output_index": 0,
+                                        "content_index": 0,
+                                        "delta": txt
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ))
+                                .await;
+                        }
+                    }};
+                }
+
+                if is_sse {
+                    let mut buf = SseBuffer::new();
+                    let mut body = res.into_body().into_data_stream();
+                    let mut upstream_done = false;
+                    while let Some(chunk) = body.next().await {
+                        if upstream_done {
+                            break;
+                        }
+                        let Ok(chunk) = chunk else { break };
+                        buf.push(&chunk);
+                        while let Some(ev) = buf.next_event() {
+                            if ev.is_done() {
+                                upstream_done = true;
+                                break;
+                            }
+                            let Some(v) = ev.json() else { continue };
+                            if let Some(txt) = v.pointer("/choices/0/delta/content").and_then(Value::as_str) {
+                                emit_delta!(socket, txt);
+                            }
+                            if let Some(tcs) = v.pointer("/choices/0/delta/tool_calls").and_then(Value::as_array) {
+                                for tc in tcs {
+                                    if let Some(idx) = tc.get("index").and_then(Value::as_u64) {
+                                        let i = idx as usize;
+                                        if tool_calls.len() <= i {
+                                            tool_calls.resize(i + 1, Value::Null);
+                                        }
+                                        let slot = &mut tool_calls[i];
+                                        if slot.is_null() {
+                                            *slot = json!({"id": "", "type": "function", "function": {"name": "", "arguments": ""}});
+                                        }
+                                        if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                                            slot["id"] = json!(id);
+                                        }
+                                        if let Some(n) = tc.pointer("/function/name").and_then(Value::as_str) {
+                                            slot["function"]["name"] = json!(n);
+                                        }
+                                        if let Some(a) = tc.pointer("/function/arguments").and_then(Value::as_str) {
+                                            let cur = slot["function"]["arguments"].as_str().unwrap_or("").to_string();
+                                            slot["function"]["arguments"] = json!(format!("{cur}{a}"));
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(fr) = v.pointer("/choices/0/finish_reason").and_then(Value::as_str) {
+                                if !fr.is_empty() {
+                                    finish_reason = fr.to_string();
+                                }
+                            }
+                        }
+                    }
+                    // 少数站最后一个事件不带空行（未收到 [DONE] 时才需要兜底）
+                    if !upstream_done {
+                        if let Some(ev) = buf.take_rest() {
+                            if let Some(v) = ev.json() {
+                                if let Some(txt) = v.pointer("/choices/0/delta/content").and_then(Value::as_str) {
+                                    emit_delta!(socket, txt);
+                                }
+                                if let Some(fr) = v.pointer("/choices/0/finish_reason").and_then(Value::as_str) {
+                                    if !fr.is_empty() {
+                                        finish_reason = fr.to_string();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if let Ok(bytes) = axum::body::to_bytes(res.into_body(), 4 * 1024 * 1024).await {
                     let v: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
-                    let answer = v
+                    let txt = v
                         .pointer("/choices/0/message/content")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    emit_delta!(socket, txt);
+                    if let Some(tcs) = v.pointer("/choices/0/message/tool_calls").and_then(Value::as_array) {
+                        tool_calls = tcs.clone();
+                    }
+                    finish_reason = v
+                        .pointer("/choices/0/finish_reason")
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string();
-                    if !answer.is_empty() {
-                        history.push(json!({"role": "assistant", "content": answer}));
-                        let _ = socket
-                            .send(WsMsg::Text(
-                                json!({
-                                    "type": "response.output_text.delta",
-                                    "response_id": resp_id,
-                                    "delta": answer
-                                })
-                                .to_string()
-                                .into(),
-                            ))
-                            .await;
-                    }
+                }
+
+                if !answer.is_empty() {
+                    history.push(json!({"role": "assistant", "content": answer.clone()}));
+                }
+                if item_open {
                     let _ = socket
                         .send(WsMsg::Text(
                             json!({
-                                "type": "response.completed",
-                                "response": {
-                                    "id": resp_id,
-                                    "status": "completed",
-                                    "output": [{ "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": answer}] }]
+                                "type": "response.output_text.done",
+                                "response_id": resp_id,
+                                "item_id": item_id,
+                                "output_index": 0,
+                                "content_index": 0,
+                                "text": answer
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await;
+                    let _ = socket
+                        .send(WsMsg::Text(
+                            json!({
+                                "type": "response.output_item.done",
+                                "response_id": resp_id,
+                                "output_index": 0,
+                                "item": {
+                                    "id": item_id, "type": "message", "role": "assistant", "status": "completed",
+                                    "content": [{"type": "output_text", "text": answer}]
                                 }
                             })
                             .to_string()
@@ -290,6 +451,43 @@ async fn handle_ws_session(ctx: Ctx, _auth_tok: String, headers: HeaderMap, mut 
                         ))
                         .await;
                 }
+                let mut output = Vec::new();
+                if item_open {
+                    output.push(json!({
+                        "type": "message", "id": item_id, "role": "assistant",
+                        "content": [{"type": "output_text", "text": answer}]
+                    }));
+                }
+                for (i, tc) in tool_calls.iter().enumerate() {
+                    if tc.is_null() {
+                        continue;
+                    }
+                    output.push(json!({
+                        "type": "function_call",
+                        "id": if tc["id"].as_str().unwrap_or("").is_empty() {
+                            format!("fc_{i}")
+                        } else {
+                            tc["id"].as_str().unwrap_or("").to_string()
+                        },
+                        "name": tc.pointer("/function/name").and_then(Value::as_str).unwrap_or(""),
+                        "arguments": tc.pointer("/function/arguments").and_then(Value::as_str).unwrap_or(""),
+                    }));
+                }
+                let _ = socket
+                    .send(WsMsg::Text(
+                        json!({
+                            "type": "response.completed",
+                            "response": {
+                                "id": resp_id,
+                                "status": "completed",
+                                "output": output,
+                                "finish_reason": if finish_reason.is_empty() { "stop".to_string() } else { finish_reason.clone() }
+                            }
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await;
             }
             _ => {}
         }

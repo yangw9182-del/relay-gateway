@@ -210,6 +210,17 @@ fn parse_models_dev_catalog(raw: &str) -> HashMap<String, ModelPriceEntry> {
     out
 }
 
+/// 内置的 `models.dev` 离线快照（gzip，约 700KB），随二进制编译进来，
+/// 保证开箱即有上万条定价；用户放在配置目录的同名文件会覆盖它。
+static EMBEDDED_CATALOG_GZ: &[u8] = include_bytes!("../../../models_dev_api.json.gz");
+
+fn gunzip_to_string(bytes: &[u8]) -> Option<String> {
+    use std::io::Read;
+    let mut d = flate2::read::GzDecoder::new(bytes);
+    let mut s = String::new();
+    d.read_to_string(&mut s).ok().map(|_| s)
+}
+
 /// 读离线目录文件（支持 `.gz` 与明文 `.json`），失败返回空表（回退内置目录）。
 fn read_catalog_file(path: &Path) -> HashMap<String, ModelPriceEntry> {
     let Ok(bytes) = std::fs::read(path) else {
@@ -222,12 +233,9 @@ fn read_catalog_file(path: &Path) -> HashMap<String, ModelPriceEntry> {
         .unwrap_or(false)
         || bytes.starts_with(&[0x1f, 0x8b]);
     let raw = if is_gz {
-        use std::io::Read;
-        let mut d = flate2::read::GzDecoder::new(&bytes[..]);
-        let mut s = String::new();
-        match d.read_to_string(&mut s) {
-            Ok(_) => s,
-            Err(_) => return HashMap::new(),
+        match gunzip_to_string(&bytes) {
+            Some(s) => s,
+            None => return HashMap::new(),
         }
     } else {
         match String::from_utf8(bytes) {
@@ -241,6 +249,12 @@ fn read_catalog_file(path: &Path) -> HashMap<String, ModelPriceEntry> {
 /// 定价目录装配：内置 → 离线 `models.dev` 快照 → 用户自定义（后者覆盖前者）。
 fn build_catalog(cfg_dir: &Path, cfg: &LedgerConfig) -> HashMap<String, ModelPriceEntry> {
     let mut map = builtin_pricing_catalog();
+    // 第二层：编译期内嵌的 models.dev 快照（gzip），无需用户准备任何文件
+    if let Some(raw) = gunzip_to_string(EMBEDDED_CATALOG_GZ) {
+        for (k, v) in parse_models_dev_catalog(&raw) {
+            map.insert(k, v);
+        }
+    }
     let file = cfg
         .catalog_file
         .clone()
@@ -334,13 +348,62 @@ impl LedgerStore {
         Ok(())
     }
 
-    /// 当前生效的定价条目数（未启用时返回内置目录条数，仅用于面板展示）。
+    /// 从 `models.dev` 拉取最新 `api.json`，压缩存为 `<配置目录>/models_dev_api.json.gz`。
+    /// 只有用户显式点「更新目录」时才会联网，平时零网络零常驻。
+    pub async fn update_catalog_from_network(&self) -> Result<usize, String> {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(60))
+            .build()
+            .map_err(|e| format!("构建 HTTP 客户端失败: {e}"))?;
+        let resp = client
+            .get("https://models.dev/api.json")
+            .header("user-agent", "relay-gateway-catalog/1.0")
+            .send()
+            .await
+            .map_err(|e| format!("拉取 models.dev 失败: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("models.dev 返回 {}", resp.status().as_u16()));
+        }
+        let raw = resp
+            .text()
+            .await
+            .map_err(|e| format!("读取 models.dev 响应失败: {e}"))?;
+        let parsed = parse_models_dev_catalog(&raw);
+        if parsed.is_empty() {
+            return Err("models.dev 文档中没有可用定价条目".to_string());
+        }
+        // 压缩落盘，原子替换
+        let target = self.cfg_dir.join("models_dev_api.json.gz");
+        let tmp = self.cfg_dir.join("models_dev_api.json.gz.tmp");
+        {
+            use flate2::write::GzEncoder;
+            use std::io::Write;
+            let file = std::fs::File::create(&tmp).map_err(|e| format!("写入临时文件失败: {e}"))?;
+            let mut enc = GzEncoder::new(file, flate2::Compression::best());
+            enc.write_all(raw.as_bytes())
+                .map_err(|e| format!("压缩写入失败: {e}"))?;
+            enc.finish().map_err(|e| format!("压缩收尾失败: {e}"))?;
+        }
+        std::fs::rename(&tmp, &target).map_err(|e| format!("替换目录文件失败: {e}"))?;
+        if self.is_enabled() {
+            let snapshot = self.cfg.read().clone();
+            *self.pricing.write() = Some(build_catalog(&self.cfg_dir, &snapshot));
+        }
+        Ok(parsed.len())
+    }
+
+    /// 当前生效的定价条目数（未启用时返回内嵌目录的条目数，仅用于面板展示）
     pub fn pricing_count(&self) -> usize {
-        self.pricing
-            .read()
-            .as_ref()
-            .map(|m| m.len())
-            .unwrap_or_else(|| builtin_pricing_catalog().len())
+        if let Some(m) = self.pricing.read().as_ref() {
+            return m.len();
+        }
+        static EMBEDDED_COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *EMBEDDED_COUNT.get_or_init(|| {
+            gunzip_to_string(EMBEDDED_CATALOG_GZ)
+                .map(|raw| builtin_pricing_catalog().len().max(parse_models_dev_catalog(&raw).len()))
+                .unwrap_or_else(|| builtin_pricing_catalog().len())
+        })
     }
 
     fn ensure_writer(&self) {
@@ -428,10 +491,15 @@ impl LedgerStore {
         }
         let guard = self.pricing.read();
         if let Some(map) = guard.as_ref() {
-            if let Some(p) = map
-                .get(&lower)
-                .or_else(|| map.iter().find(|(k, _)| lower.contains(k.as_str())).map(|(_, v)| v))
-            {
+            // 先精确匹配；再退化为「最长键包含」，避免 HashMap 迭代顺序随机导致
+            // `gpt-4o-mini` 抽到 `gpt-4o` 的价格。
+            let hit = map.get(&lower).or_else(|| {
+                map.iter()
+                    .filter(|(k, _)| lower.contains(k.as_str()))
+                    .max_by_key(|(k, _)| k.len())
+                    .map(|(_, v)| v)
+            });
+            if let Some(p) = hit {
                 return (prompt as f64 * p.input_per_1m
                     + comp as f64 * p.output_per_1m
                     + cached as f64 * p.cache_read_per_1m)
@@ -594,6 +662,18 @@ impl LedgerStore {
             .flatten()
             .collect();
 
+        // 内嵌目录有数千条，全量回传会让面板响应膨胀到几百 KB；这里只给前 200 条做展示，
+        // 真实条目数由 `pricing_count` 单独返回。
+        let mut pricing: Vec<ModelPriceEntry> = self
+            .pricing
+            .read()
+            .as_ref()
+            .map(|m| m.values().cloned().collect::<Vec<_>>())
+            .unwrap_or_else(|| builtin_pricing_catalog().into_values().collect());
+        pricing.sort_by(|a, b| a.id.cmp(&b.id));
+        let pricing_total = pricing.len();
+        pricing.truncate(200);
+
         Ok(json!({
             "enabled": self.is_enabled(),
             "usd_cny_rate": fx,
@@ -601,7 +681,8 @@ impl LedgerStore {
             "by_model": by_model,
             "by_provider": by_provider,
             "recent": recent,
-            "pricing": self.pricing.read().as_ref().map(|m| m.values().cloned().collect::<Vec<_>>()).unwrap_or_else(|| builtin_pricing_catalog().into_values().collect()),
+            "pricing": pricing,
+            "pricing_total": pricing_total,
         }))
     }
 }
@@ -650,5 +731,39 @@ mod tests {
         let a = map.get("a-1").expect("a-1");
         assert!((a.cache_read_per_1m).abs() < 1e-9);
         assert_eq!(a.context_window, 0);
+    }
+
+    #[test]
+    fn embedded_catalog_is_bundled_and_parsable() {
+        let raw = gunzip_to_string(EMBEDDED_CATALOG_GZ).expect("内嵌目录应可解压");
+        let map = parse_models_dev_catalog(&raw);
+        assert!(map.len() > 2000, "内嵌目录应覆盖数千个模型，实际 {}", map.len());
+        // 典型旗舰模型必须有定价
+        for probe in ["gpt-4o", "claude-sonnet-4-5", "gemini-2.5-pro", "deepseek-chat"] {
+            assert!(map.contains_key(probe), "缺少定价：{probe}");
+        }
+    }
+
+    #[test]
+    fn build_catalog_layers_embedded_and_custom() {
+        let dir = std::env::temp_dir().join(format!("gw_catalog_{}", Utc::now().timestamp_nanos_opt().unwrap_or(0)));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut cfg = LedgerConfig::default();
+        cfg.custom_prices.insert(
+            "custom-model".into(),
+            ModelPriceEntry {
+                id: "custom-model".into(),
+                provider: "local".into(),
+                context_window: 4096,
+                input_per_1m: 1.0,
+                output_per_1m: 2.0,
+                cache_read_per_1m: 0.0,
+            },
+        );
+        let map = build_catalog(&dir, &cfg);
+        assert!(map.len() > 2000, "内嵌目录应参与装配");
+        let c = map.get("custom-model").expect("自定义价格应覆盖");
+        assert!((c.output_per_1m - 2.0).abs() < 1e-9);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

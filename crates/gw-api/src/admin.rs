@@ -4205,6 +4205,10 @@ pub struct LedgerToggleBody {
     /// `true` 时按当前配置与离线目录文件重建定价表。
     #[serde(default)]
     pub reload_catalog: bool,
+    /// `true` 时从 `models.dev` 拉取最新 `api.json` 并落盘为配置目录下的
+    /// `models_dev_api.json.gz`，随后热重载定价表。仅在明确要求时联网。
+    #[serde(default)]
+    pub update_catalog: bool,
 }
 
 pub async fn ledger_toggle(
@@ -4234,11 +4238,23 @@ pub async fn ledger_toggle(
             return api_error(StatusCode::BAD_REQUEST, "ledger", e);
         }
     }
+    let mut catalog_update: Option<Value> = None;
+    if body.update_catalog {
+        match ctx.ledger.update_catalog_from_network().await {
+            Ok(n) => {
+                catalog_update = Some(json!({"ok": true, "entries": n}));
+            }
+            Err(e) => {
+                catalog_update = Some(json!({"ok": false, "error": e}));
+            }
+        }
+    }
     Json(json!({
         "ok": true,
         "enabled": ctx.ledger.is_enabled(),
         "config": ctx.ledger.config(),
         "pricing_count": ctx.ledger.pricing_count(),
+        "catalog_update": catalog_update,
     }))
     .into_response()
 }

@@ -594,10 +594,28 @@ export function EcosystemPage({
               <Coins size={16} className="text-amber-500" />
               <div>
                 <div className="font-semibold text-ink">SQLite 异步用量与成本账本（M1）</div>
-                <div className="text-[11.5px] text-muted">关闭时不建库不常驻写协程；开启后按 models.dev 定价估算 USD/CNY</div>
+                <div className="text-[11.5px] text-muted">关闭时不建库不常驻写协程；开启后按内嵌 models.dev 快照（可一键更新）估算 USD/CNY</div>
               </div>
             </div>
             <div className="flex items-center gap-3">
+              <button
+                type="button"
+                className="btn-apple-secondary px-2.5 py-1 text-[11.5px]"
+                title="从 models.dev 拉取最新 api.json 并落盘为配置目录下的 models_dev_api.json.gz"
+                onClick={async () => {
+                  try {
+                    const r: any = await post('/api/usage/ledger', { update_catalog: true });
+                    const u = r?.catalog_update;
+                    if (u && u.ok === false) throw new Error(u.error || '更新失败');
+                    onToast(`定价目录已更新（${fmtInt(u?.entries || 0)} 条）`);
+                    void loadLedger();
+                  } catch (e) {
+                    handleErr(e, '更新定价目录失败');
+                  }
+                }}
+              >
+                更新定价目录
+              </button>
               <button
                 type="button"
                 className="btn-apple-secondary px-2.5 py-1 text-[11.5px]"
@@ -639,7 +657,7 @@ export function EcosystemPage({
           </div>
           {ledger && (
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 px-1 text-[11.5px] text-muted">
-              <span>定价条目数：{fmtInt((ledger?.pricing || []).length)}</span>
+              <span>定价条目数：{fmtInt(ledger?.pricing_total ?? (ledger?.pricing || []).length)}</span>
               {ledger?.enabled && (
                 <span>
                   累计估算费用：${((ledger?.overview?.cost_usd) || 0).toFixed(4)}
