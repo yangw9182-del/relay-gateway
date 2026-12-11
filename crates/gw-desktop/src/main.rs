@@ -39,6 +39,25 @@ fn worker_threads(fallback: usize) -> usize {
         .unwrap_or(fallback)
 }
 
+/// mimalloc 常驻内存调优（必须在首次分配之前设置，C 库在初始化时读取）。
+///
+/// 桌面端与内核同进程，Tauri 的 WebView 也会占一大块，堆水位更要压住：
+/// - `PURGE_DELAY=0`：空闲页立即归还操作系统，隐藏到托盘后常驻更快回落
+/// - `ARENA_EAGER_COMMIT=0`：arena 按需提交，避免一次性占满物理页
+///
+/// 只在本进程内设置，且不覆盖用户已显式指定的值（`var_os` 已存在则跳过）。
+fn tune_mimalloc() {
+    for (k, v) in [
+        ("MIMALLOC_PURGE_DELAY", "0"),
+        ("MIMALLOC_ARENA_EAGER_COMMIT", "0"),
+    ] {
+        if std::env::var_os(k).is_none() {
+            // edition 2021 下 `set_var` 是安全函数；此处仍在单线程、尚未有任何分配。
+            std::env::set_var(k, v);
+        }
+    }
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct GatewayInfo {
@@ -328,6 +347,7 @@ fn open_config_dir(state: tauri::State<'_, DesktopState>) -> Result<(), String> 
 }
 
 fn main() -> anyhow::Result<()> {
+    tune_mimalloc();
     // 限制 WebView2 V8 堆上限与非必要后台特性，降低桌面端常驻内存与后台 CPU
     if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
         std::env::set_var(

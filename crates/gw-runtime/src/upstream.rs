@@ -25,6 +25,13 @@ pub const BROWSER_UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) \
      Chrome/131.0.0.0 Safari/537.36";
 
+/// 按代理缓存的客户端条目上限。
+///
+/// 每个客户端自带连接池与 TLS 会话缓存（常驻约几十 KB 起，连接多时上 MB）。
+/// 代理池几百上千个出口时，逐个建客户端会一路吃内存且永不释放；这里给个硬上限，
+/// 超过就整体清空重建——被清掉的下次请求会重建，只是多一次握手，不会出错。
+const PROXY_CLIENT_MAX: usize = 128;
+
 /// 客户端池：直连一个，每个代理一个。
 ///
 /// reqwest 的代理是客户端级配置，换代理只能换客户端；这里按代理地址缓存，
@@ -54,7 +61,14 @@ impl HttpPool {
                     tracing::warn!(proxy = %p, error = %e, "代理客户端构建失败，回退直连");
                     build_client(None).expect("直连客户端必然可建")
                 }));
-                self.by_proxy.write().insert(p.to_string(), c.clone());
+                {
+                    let mut w = self.by_proxy.write();
+                    // 有界：条目满则整体清空（无淘汰链表，代价只是一次重新握手）。
+                    if w.len() >= PROXY_CLIENT_MAX {
+                        w.clear();
+                    }
+                    w.insert(p.to_string(), c.clone());
+                }
                 c
             }
         }
@@ -64,7 +78,9 @@ impl HttpPool {
 fn build_client(proxy: Option<&str>) -> anyhow::Result<reqwest::Client> {
     let mut b = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
-        .pool_idle_timeout(Duration::from_secs(90))
+        // 空闲连接 45s 就回收：原 90s 下每个代理客户端最多攒 8 条空闲连接，
+        // 128 个代理客户端叠加起来是常驻几十 MB 的隐患，而 45s 对复用小流量请求仍够用。
+        .pool_idle_timeout(Duration::from_secs(45))
         .pool_max_idle_per_host(8)
         .tcp_keepalive(Duration::from_secs(60))
         // 不继承系统代理：走不走代理由配置逐组决定

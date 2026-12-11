@@ -38,7 +38,7 @@
 | 公开代理抓取 / 测速 / 一账号一 IP | ● (`proxy_pool.py`) | ● (`gw-runtime::proxy`) | 已融合（且超越：SQLite + 地域标签） |
 | **指定目标 URL 代理穿透实测** | ● (`proxy_pool_gui.py on_req`) | ● (`POST /api/proxy/test` + Pool 行内实测) | 已完整融合，支持样本行一键单测或抽测 N 节点 |
 | **真实出口 IP / Cloudflare trace 金丝雀** | ● (`proxy_pool_gui.py on_get / on_loop`) | ● (`CF Trace` / `IP-API` 预设 + 连续抽测) | 已融合 C 的 `cdn-cgi/trace` 与本地连续测速 |
-| **本地统一代理端口 / 进程隔离启动** | ● (`proxy_pool_gui.py on_launch_app`) | ○ (网关原生直连 AI SDK，不做通用 MITM 代理端口) | CLI / SDK 直接配置网关地址 + 子 Key 即可 |
+| **本地统一代理端口 / 进程隔离启动** | ● (`proxy_pool_gui.py on_launch_app`) | ● (`local_proxy.rs`：HTTP CONNECT + SOCKS5 双协议本地代理口（默认 `127.0.0.1:8890`，可配 bind），按池 `pick_for("local-forward","all")` 挑出口，直连兜底开关；`POST /api/proxy/forward` 启停、`proxy_launch_app` 注入 6 个代理环境变量拉起子进程) | 已补齐：默认关闭零监听零内存，启动时才 `TcpListener::bind` |
 | **Huawei CodeArts CLI 零常驻桥接** | ● (`codearts_bridge.py` 8789) | ● (`bridge.rs`：独立超时杀树 + `Semaphore(3)` + `stream: true`) | 已融合（零常驻 400MB Node，超时杀进程树） |
 | **轻量独立看门狗 (`gateway_watchdog.py`)** | ● (`gateway_watchdog.py` ~10MB py) | ● (`spawn_reload` 内置 60s 回收 + `gw-cli watchdog` 端口清理拉起) | 已双态融合 |
 | 桌面置顶悬浮小窗 (`proxy_float.py`) | ● | ● (`MiniHud`) | 已原生融合 |

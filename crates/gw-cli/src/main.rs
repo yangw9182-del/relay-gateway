@@ -65,7 +65,28 @@ fn init_tracing() {
     }
 }
 
+/// mimalloc 常驻内存调优（必须在首次分配之前设置，C 库在初始化时读取）。
+///
+/// 默认 mimalloc 为追求吞吐会延迟归还页面、并倾向预留整块 arena：
+/// - `PURGE_DELAY=0`：空闲页立即归还操作系统，常驻水位更快回落（本项目要求 ≤ 5.8MB）
+/// - `ARENA_EAGER_COMMIT=0`：arena 按需提交，不再一次性占满虚拟地址对应的物理页
+///
+/// 只在本进程内设置，且不覆盖用户已显式指定的值（`var_os` 已存在则跳过），
+/// 因此用户仍可用环境变量自行调参。
+fn tune_mimalloc() {
+    for (k, v) in [
+        ("MIMALLOC_PURGE_DELAY", "0"),
+        ("MIMALLOC_ARENA_EAGER_COMMIT", "0"),
+    ] {
+        if std::env::var_os(k).is_none() {
+            // edition 2021 下 `set_var` 是安全函数；此处仍在单线程、尚未有任何分配。
+            std::env::set_var(k, v);
+        }
+    }
+}
+
 fn main() -> anyhow::Result<()> {
+    tune_mimalloc();
     let cmd = std::env::args().nth(1).unwrap_or_else(|| "serve".into());
     init_tracing();
 

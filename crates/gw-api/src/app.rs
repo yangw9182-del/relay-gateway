@@ -84,7 +84,16 @@ pub struct App {
     /// 高频面板接口微缓存（降低 1.6 万组 / 2.8 万站重复扫描带来的 CPU 与堆抖动）
     /// 元组：`(loaded_at, 4 秒桶, 作用域 gid（空=全部）, 账号总数, 启用组数, 存活组数)`
     pub stats_totals_cache: Mutex<Option<(u64, u64, String, usize, usize, usize)>>,
-    pub models_cache: Mutex<Option<(u64, u64, Value)>>,
+    /// `/api/stats?lite=1` 的成品字节缓存（控制台 3~5 秒心跳）。
+    ///
+    /// 元组：`(配置代次, 2 秒桶, 序列化好的 JSON)`。命中时直接回 `Bytes`，
+    /// 省掉每次重建 `Value` 树 + 序列化这两份最贵的开销；未命中才走 `stats_body`。
+    pub stats_lite_cache: Mutex<Option<(u64, u64, Vec<u8>)>>,
+    /// `/api/models` 的成品字节缓存（`(配置代次, 5 秒桶, 序列化好的 JSON)`）。
+    ///
+    /// 旧实现缓存 `Value` 并在命中时深拷贝 —— 1283 条模型、约 200KB JSON，
+    /// 每次命中都要重建一棵字符串树再序列化一遍。改成字节缓存后命中路径只剩一次拷贝。
+    pub models_cache: Mutex<Option<(u64, u64, Vec<u8>)>>,
     pub checkin_status_cache: Mutex<Option<(u64, bool, Value)>>,
     /// 服务端口与绑定地址（面板展示用）
     pub listen: String,
@@ -201,6 +210,7 @@ impl App {
             rescue_job: Mutex::new(BgJobState::default()),
             last_selftest: Mutex::new(None),
             stats_totals_cache: Mutex::new(None),
+            stats_lite_cache: Mutex::new(None),
             models_cache: Mutex::new(None),
             checkin_status_cache: Mutex::new(None),
             listen: cfg.listen,
@@ -212,6 +222,7 @@ impl App {
 
     pub fn invalidate_admin_caches(&self) {
         *self.stats_totals_cache.lock() = None;
+        *self.stats_lite_cache.lock() = None;
         *self.models_cache.lock() = None;
         *self.checkin_status_cache.lock() = None;
     }

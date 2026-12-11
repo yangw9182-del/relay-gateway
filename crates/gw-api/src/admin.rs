@@ -504,8 +504,38 @@ pub async fn stats(
     State(ctx): State<Ctx>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    Json(stats_body(&ctx, q.get("lite").is_some_and(|v| v == "1" || v == "true"), None))
-        .into_response()
+    let lite = q.get("lite").is_some_and(|v| v == "1" || v == "true");
+    if lite {
+        // 控制台心跳：2 秒桶内直接回上次序列化好的字节。
+        // 这是 3~5 秒一次的常驻请求，命中时省掉「建 Value 树 + serde 序列化」两份开销。
+        let snap = ctx.registry.snapshot();
+        let bucket = now_millis() / 2000;
+        if let Some(bytes) = {
+            let guard = ctx.stats_lite_cache.lock();
+            guard
+                .as_ref()
+                .filter(|(la, b, _)| *la == snap.loaded_at && *b == bucket)
+                .map(|(_, _, v)| v.clone())
+        } {
+            drop(snap);
+            return (
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                bytes,
+            )
+                .into_response();
+        }
+        drop(snap);
+        let body = stats_body(&ctx, true, None);
+        let bytes = serde_json::to_vec(&body).unwrap_or_default();
+        *ctx.stats_lite_cache.lock() =
+            Some((ctx.registry.snapshot().loaded_at, bucket, bytes.clone()));
+        return (
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            bytes,
+        )
+            .into_response();
+    }
+    Json(stats_body(&ctx, false, None)).into_response()
 }
 
 /// 组内统计（`/<gid>/stats`）。
@@ -521,11 +551,18 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
     // 签到汇总带 5 秒缓存，概览 5 秒轮询不会反复扫描 2.8 万站
     let ck_sum = ctx.checkin_state.summary();
 
-    let groups: Vec<&std::sync::Arc<gw_runtime::registry::GroupView>> = snap
-        .groups
-        .iter()
-        .filter(|g| only_gid.as_deref().is_none_or(|x| g.id == x))
-        .collect();
+    // 作用域过滤只用一个闭包表达，避免为 lite 请求白收集 1.6 万个 `&Arc<GroupView>`
+    // （每次心跳 128KB 分配 + 1.6 万次指针拷贝，而 lite 只需要个数）。
+    let only = only_gid.as_deref();
+    let in_scope = |g: &gw_runtime::registry::GroupView| only.is_none_or(|x| g.id == x);
+    let group_count = snap.groups.iter().filter(|g| in_scope(g)).count();
+
+    // 存活账号数统一走一次批量计算：一次加锁 + 一遍组扫描，
+    // 取代过去「每组各拼一次 gid\u{1}name 再抢全局锁」的 40 万次调用。
+    // 结果与 `snap.groups` 下标一一对应；用 `OnceCell` 惰性求值——
+    // lite 心跳绝大多数情况下命中 totals 缓存，根本不需要这份数据。
+    let alive_cell: std::cell::OnceCell<Vec<usize>> = std::cell::OnceCell::new();
+    let alive_vec = || alive_cell.get_or_init(|| picker::alive_counts_bulk(&snap, &ctx.state));
 
     let (total_acc, enabled_groups, alive_groups) = {
         // 缓存键：配置代次 + 4 秒桶 + 作用域（全部 or 单个 gid）。
@@ -543,29 +580,57 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
         if let Some(hit) = cached {
             hit
         } else {
-            let ta: usize = groups.iter().map(|g| g.n_enabled_accounts()).sum();
-            let eg = groups.iter().filter(|g| g.enabled).count();
-            let ag = groups
-                .iter()
-                .filter(|g| g.enabled && picker::alive_count_fast(&snap, &ctx.state, &g.id) > 0)
-                .count();
+            let mut ta = 0usize;
+            let mut eg = 0usize;
+            let mut ag = 0usize;
+            for (idx, g) in snap.groups.iter().enumerate() {
+                if !in_scope(g) {
+                    continue;
+                }
+                ta += g.n_enabled_accounts();
+                if g.enabled {
+                    eg += 1;
+                    if alive_vec().get(idx).copied().unwrap_or(0) > 0 {
+                        ag += 1;
+                    }
+                }
+            }
             *ctx.stats_totals_cache.lock() = Some((snap.loaded_at, bucket, scope, ta, eg, ag));
             (ta, eg, ag)
         }
     };
 
+    // 先在锁内只取"便宜"的计数字段，排完序截断后再对留下的几条查历史明细。
+    // 旧写法对**每个模型**都查一次 `hist.route_detail`（含扩容/哈希查找），
+    // 而 lite 只要前 12 条 —— 上万个模型白查 99.9%，是 5 秒心跳的主要 CPU 来源。
     let mut routes: Vec<Value> = {
         let r = ctx.state.routes.lock();
-        r.iter()
+        let mut top: Vec<(u64, u64, u64, String, String)> = r
+            .iter()
             .map(|(m, s)| {
-                let rm = ctx.hist.route_detail(m).unwrap_or_default();
+                (
+                    s.attempts,
+                    s.ok,
+                    s.last_ts,
+                    s.last_gid.clone(),
+                    m.clone(),
+                )
+            })
+            .collect();
+        drop(r);
+        let keep = if lite { 12 } else { 200 };
+        top.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        top.truncate(keep);
+        top.into_iter()
+            .map(|(attempts, ok, last_ts, last_gid, m)| {
+                let rm = ctx.hist.route_detail(&m).unwrap_or_default();
                 let ttft_avg_ms = if rm.ttft_n > 0 { rm.ttft_sum_ms / rm.ttft_n } else { 0 };
                 json!({
                     "model": m,
-                    "attempts": s.attempts,
-                    "ok": s.ok,
-                    "last_gid": s.last_gid,
-                    "last_ts": s.last_ts,
+                    "attempts": attempts,
+                    "ok": ok,
+                    "last_gid": last_gid,
+                    "last_ts": last_ts,
                     "primary_attempts": rm.primary_attempts,
                     "primary_ok": rm.primary_ok,
                     "other_attempts": rm.other_attempts,
@@ -598,7 +663,7 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
             "last_client_ts": ctx.state.last_client_ts.load(std::sync::atomic::Ordering::Relaxed),
         },
         "totals": {
-            "groups": groups.len(),
+            "groups": group_count,
             "groups_enabled": enabled_groups,
             "groups_alive": alive_groups,
             "accounts": total_acc,
@@ -647,27 +712,50 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
     });
 
     if !lite {
-        let mut out: Vec<Value> = Vec::with_capacity(groups.len());
-        for g in groups {
+        // 组页一次请求要摸 1.6 万组 × 全部账号的运行时状态。
+        // 旧写法每个账号 `acct_existing` 两次（一次算 live、一次填明细），
+        // 每次都要拼 `gid\u{1}name` 并抢一次全局锁。这里先一次性摊平账号表
+        // （只克隆 `Arc`，不复制状态），再建 `gid -> name` 两级借用索引，
+        // 后续查询变成纯哈希查找，且**不长时间持有全局锁**（否则会卡住转发主路径）。
+        let acc_owned: Vec<(String, String, std::sync::Arc<gw_runtime::state::AcctState>)> = {
+            let guard = ctx.state.accounts.lock();
+            guard
+                .iter()
+                .filter_map(|(k, st)| {
+                    k.split_once('\u{1}')
+                        .map(|(gid, name)| (gid.to_string(), name.to_string(), st.clone()))
+                })
+                .collect()
+        };
+        let mut acc_idx: HashMap<&str, HashMap<&str, &std::sync::Arc<gw_runtime::state::AcctState>>> =
+            HashMap::new();
+        for (gid, name, st) in &acc_owned {
+            acc_idx.entry(gid.as_str()).or_default().insert(name.as_str(), st);
+        }
+        let find = |gid: &str, name: &str| -> Option<&std::sync::Arc<gw_runtime::state::AcctState>> {
+            acc_idx.get(gid).and_then(|m| m.get(name)).copied()
+        };
+
+        let mut out: Vec<Value> = Vec::with_capacity(group_count);
+        for g in snap.groups.iter().filter(|g| in_scope(g)) {
             let gs = ctx.state.group(&g.id);
             let wildcard_on = snap.cfg.wildcard_fallback.unwrap_or(true);
             let default_model = g.cfg.default_model().unwrap_or_default();
+            // 这一步要看「模型临时禁用 + match_model」，语义上不等价于批量存活数。
+            let mkey = model_key(&default_model);
             let live = g
                 .enabled_accounts()
                 .filter(|(idx, a)| {
-                    let blocked = match ctx.state.acct_existing(&g.id, &a.name) {
+                    let blocked = match find(&g.id, &a.name) {
                         None => false,
-                        Some(st) => {
-                            st.is_hard_cooled(now)
-                                || st.model_blocked(&model_key(&default_model), now)
-                        }
+                        Some(st) => st.is_hard_cooled(now) || st.model_blocked(&mkey, now),
                     };
                     !blocked && g.match_model(&default_model, *idx, wildcard_on).is_some()
                 })
                 .count();
-            let mut accts = Vec::new();
+            let mut accts = Vec::with_capacity(g.cfg.accounts.len());
             for (idx, a) in g.cfg.accounts.iter().enumerate() {
-                let st = ctx.state.acct_existing(&g.id, &a.name);
+                let st = find(&g.id, &a.name);
                 accts.push(json!({
                     "idx": idx,
                     "name": a.name,
@@ -675,12 +763,12 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
                     "direct": a.direct.unwrap_or(false),
                     "models": a.models().len(),
                     "key_tail": key_tail(&a.key),
-                    "inflight": st.as_ref().map(|s| s.inflight.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
-                    "ok": st.as_ref().map(|s| s.ok.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
-                    "fail": st.as_ref().map(|s| s.fail.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
-                    "health": st.as_ref().map(|s| (s.health() * 100.0).round() / 100.0).unwrap_or(0.6),
-                    "cool_left_s": st.as_ref().map(|s| s.cool_until.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(now) / 1000).unwrap_or(0),
-                    "models_blocked": st.as_ref().map(|s| s.model_bad.lock().len()).unwrap_or(0),
+                    "inflight": st.map(|s| s.inflight.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
+                    "ok": st.map(|s| s.ok.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
+                    "fail": st.map(|s| s.fail.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
+                    "health": st.map(|s| (s.health() * 100.0).round() / 100.0).unwrap_or(0.6),
+                    "cool_left_s": st.map(|s| s.cool_until.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(now) / 1000).unwrap_or(0),
+                    "models_blocked": st.map(|s| s.model_bad.lock().len()).unwrap_or(0),
                 }));
             }
             out.push(json!({
@@ -718,8 +806,35 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
 }
 
 /// `GET /api/models` — 全池模型（每个模型有多少可用账号）。
+///
+/// 走「成品字节缓存」：5 秒桶内直接回上次序列化好的 JSON，命中路径只剩一次
+/// `Vec<u8>` 拷贝；冷路径才重跑 1.6 万组 × 每模型名的 `model_key` 归一化。
 pub async fn models(State(ctx): State<Ctx>) -> Response {
-    Json(models_body(&ctx, None)).into_response()
+    let snap = ctx.registry.snapshot();
+    let bucket = (now_millis() / 1000) / 5;
+    if let Some(bytes) = {
+        let guard = ctx.models_cache.lock();
+        guard
+            .as_ref()
+            .filter(|(la, b, _)| *la == snap.loaded_at && *b == bucket)
+            .map(|(_, _, v)| v.clone())
+    } {
+        drop(snap);
+        return (
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            bytes,
+        )
+            .into_response();
+    }
+    drop(snap);
+    let body = models_body(&ctx, None);
+    let bytes = serde_json::to_vec(&body).unwrap_or_default();
+    *ctx.models_cache.lock() = Some((ctx.registry.snapshot().loaded_at, bucket, bytes.clone()));
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        bytes,
+    )
+        .into_response()
 }
 
 /// `GET /api/models/exposed` — 获取全局对外精选模型白名单。
@@ -780,25 +895,19 @@ pub async fn models_for_group(ctx: &Ctx, gid: &str) -> Response {
 
 fn models_body(ctx: &Ctx, only_gid: Option<&str>) -> Value {
     let snap = ctx.registry.snapshot();
-    let bucket = (now_millis() / 1000) / 5;
-    if only_gid.is_none() {
-        let guard = ctx.models_cache.lock();
-        if let Some((la, b, val)) = guard.as_ref() {
-            if *la == snap.loaded_at && *b == bucket {
-                return val.clone();
-            }
-        }
-    }
+    // 缓存由调用方 `models()` 以**字节**形式持有（见 `App.models_cache`），
+    // 这里只负责冷路径计算，避免同时维护两套缓存。
+    let alive_vec = picker::alive_counts_bulk(&snap, &ctx.state);
     let mut map: HashMap<String, (Vec<String>, usize)> = HashMap::new();
-    for g in &snap.groups {
+    for (idx, g) in snap.groups.iter().enumerate() {
         if !g.enabled {
             continue;
         }
         if only_gid.is_some_and(|x| g.id != x) {
             continue;
         }
-        // 模型为空串时 match_model 恒命中，用快路径避免逐账号加锁（等价语义）
-        let alive = picker::alive_count_fast(&snap, &ctx.state, &g.id);
+        // 存活账号来自批量结果，语义与 `alive_count_fast` 等价（模型为空串时恒命中）
+        let alive = alive_vec.get(idx).copied().unwrap_or(0);
         if alive == 0 {
             continue;
         }
@@ -853,11 +962,7 @@ fn models_body(ctx: &Ctx, only_gid: Option<&str>) -> Value {
             .cmp(&a["accounts_alive"].as_u64())
             .then_with(|| a["model"].as_str().cmp(&b["model"].as_str()))
     });
-    let res = json!({"count": out.len(), "data": out});
-    if only_gid.is_none() {
-        *ctx.models_cache.lock() = Some((snap.loaded_at, bucket, res.clone()));
-    }
-    res
+    json!({"count": out.len(), "data": out})
 }
 
 #[inline]
@@ -887,7 +992,6 @@ pub async fn groups(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let snap = ctx.registry.snapshot();
-    let now = now_millis();
     let needle = q.get("q").map(|s| s.trim().to_lowercase()).unwrap_or_default();
     let only_alive = q.get("alive").is_some_and(|v| v == "1" || v == "true");
     let only_on = q.get("enabled").is_some_and(|v| v == "1" || v == "true");
@@ -904,6 +1008,12 @@ pub async fn groups(
     // 早先的实现把 1.5 万个组每轮都建成 `Value` 对象再取 200 条丢掉 ——
     // 面板 5 秒轮询一次，分配器水位被反复抬高且永不回落（实测点一下
     // `/api/groups` 就 +12MB）。这里改成只留 (alive, 组下标) 的元组。
+    //
+    // `alive` 同时兼职两个用途：排序键 + 页内输出，页内不再重算一遍
+    // （旧实现同一组的账号要扫两次，1.6 万组 × 全账号 = 双倍 CPU）。
+    // 存活账号数一次批量算出（一次加锁 + 一遍组扫描），
+    // 取代过去「1.6 万组 × 每账号拼 key + 抢全局锁」的 40 万次调用。
+    let alive_vec = picker::alive_counts_bulk(&snap, &ctx.state);
     let mut hits: Vec<(u64, usize)> = Vec::new();
     for (idx, g) in snap.groups.iter().enumerate() {
         if only_on && !g.enabled {
@@ -919,16 +1029,7 @@ pub async fn groups(
         {
             continue;
         }
-        let mut alive = 0u64;
-        for a in &g.cfg.accounts {
-            if !a.is_enabled() {
-                continue;
-            }
-            match ctx.state.acct_existing(&g.id, &a.name) {
-                Some(st) if st.is_hard_cooled(now) => {}
-                _ => alive += 1,
-            }
-        }
+        let alive = alive_vec.get(idx).copied().unwrap_or(0) as u64;
         if only_alive && alive == 0 {
             continue;
         }
@@ -943,20 +1044,10 @@ pub async fn groups(
         .into_iter()
         .skip(offset)
         .take(limit)
-        .map(|(_, idx)| {
+        .map(|(alive, idx)| {
             let g = &snap.groups[idx];
             let gs = ctx.state.group(&g.id);
-            let mut alive = 0usize;
-            let mut cooled = 0usize;
-            for a in &g.cfg.accounts {
-                if !a.is_enabled() {
-                    continue;
-                }
-                match ctx.state.acct_existing(&g.id, &a.name) {
-                    Some(st) if st.is_hard_cooled(now) => cooled += 1,
-                    _ => alive += 1,
-                }
-            }
+            let enabled_acc = g.n_enabled_accounts() as u64;
             json!({
                 "id": g.id,
                 "name": g.cfg.name.clone().unwrap_or_else(|| g.id.clone()),
@@ -964,9 +1055,9 @@ pub async fn groups(
                 "enabled": g.enabled,
                 "tier": g.cfg.tier,
                 "use_proxy": g.cfg.use_proxy.unwrap_or(true),
-                "accounts": g.n_enabled_accounts(),
+                "accounts": enabled_acc,
                 "alive": alive,
-                "cooled": cooled,
+                "cooled": enabled_acc.saturating_sub(alive),
                 "models": g.models.model_names.len(),
                 "inflight": gs.inflight.load(std::sync::atomic::Ordering::Relaxed),
                 "ok": gs.ok.load(std::sync::atomic::Ordering::Relaxed),

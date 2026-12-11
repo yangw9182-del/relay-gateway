@@ -289,6 +289,57 @@ $exe = "C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe"
 - 部署版接口冒烟（带 key 全 200）：`/api/routing/explain?model=gpt-4o-mini&limit=2`（返回 2 行完整 factors，`caps_ok` ×1.6 生效）、`/api/calls/history`（`enabled:false, rows_stored:0` 关闭态零落盘）、`POST /api/show`（含 `relay.available:32` / `relay.sites` 32 站 / `capabilities:["completion","tools","vision"]`）、`/api/settings/routing`（含 `free_first:false`）、`/ui` 200、无密钥 `/api/checkin/plugins` 401。
 - 内嵌控制台：`/assets/index-COF31xjc.js` 200 / 301,246 B、`/assets/index-77m3Fans.css` 200 / 58,782 B（分包后主包显著变小）。
 
+### 4.6 第二轮 CPU / RAM 深化（本轮，已云端编译并部署）
+
+在 §4.5 的 42 项之上，针对「控制台 3~5 秒心跳 + 1.6 万组统计」这条热路径做了 9 处优化，全部**不改变对外语义**、默认零额外开销。
+
+1. **`/api/stats?lite=1` 成品字节缓存**（`gw-api/src/app.rs` + `admin.rs::stats`）
+   - `App` 新增 `stats_lite_cache: Mutex<Option<(u64 配置代次, u64 2 秒桶, Vec<u8>)>>`，`invalidate_admin_caches()` 一并清空。
+   - 命中直接回 `Bytes`，省掉「重建 `Value` 树 + serde 序列化」两份最贵开销。实测冷 23.6ms / 热 3.1ms（中位）。
+2. **`/api/models` 也走字节缓存**（`models_cache` 类型 `Value` → `Vec<u8>`）
+   - 冷 239ms / 热 33ms，199,182 B / count=1283。
+3. **`stats_body` 的 `routes` 先排序截断再查明细**
+   - 旧写法对**每个**模型都 `hist.route_detail(m)`（上万个模型白查 99.9%）；改为只取 `(attempts, ok, last_ts, last_gid, model)` 轻字段 → 排序 → `truncate(lite ? 12 : 200)` → 只对留下的查 detail。
+4. **`stats_body` 去掉 `Vec<&Arc<GroupView>>` 收集**
+   - 改 `in_scope` 闭包 + `group_count`，totals 三轮 `map` 合并成单趟 `for`。省每次心跳 1.6 万指针拷贝（约 128 KB 分配）。
+5. **`admin::groups` 消除同组二次扫描**
+   - 旧实现排序键扫一遍账号、页内又重扫算 alive/cooled（双倍 CPU）；改 `hits: Vec<(u64 alive, usize idx)>` 直接带 alive。
+6. **新增 `picker::alive_counts_bulk(snap, state) -> Vec<usize>`**（`gw-runtime/src/picker.rs`）
+   - 语义与逐组 `alive_count_fast` 完全一致，但**一次加锁 + 一遍组扫描**：先在锁内只收集「已硬冷却」的 `gid → name` 集合（冷却账号占比极小），放锁后按 `snap.groups` 顺序逐组数存活，返回下标对齐的 `Vec<usize>`。
+   - 取代过去「1.6 万组 × 每账号拼 `gid\u{1}name` + 抢全局 `accounts` 锁」的约 40 万次调用，是 `stats_body` / `models_body` / `groups` 三处 CPU 尖峰的主因。
+   - `stats_body` 里用 `std::cell::OnceCell` 惰性求值：lite 心跳多数命中 totals 缓存，根本不做这批统计。
+7. **`stats_body` 非 lite 分支：摊平账号表 + 两级借用索引**
+   - 一次加锁把 `accounts` 克隆成 `Vec<(gid, name, Arc<AcctState>)>`（只克隆 Arc，不复制状态），再建 `gid -> name -> &Arc` 的借用索引；后续每账号查询变成纯哈希查找，且**不长时间持锁**。
+   - 顺带把 `model_key(default_model)` 提到组级只算一次（原来在闭包里每账号算一次），`state.group(&g.id)` 调用从 40 万降到 1.6 万。
+8. **`proxy::ProxyPool::stats()` 5 次遍历合并为 1 趟**（`gw-runtime/src/proxy.rs`）
+   - 原本 `g.values()` 遍历 5 次（alive / cn / foreign + 独立国家分布），每次对每个出口重跑 `usable(now)`；现在一趟算完。实测 pool `total=54142 alive=3640 cn=53 foreign=3348 unknown=239`，`unknown == alive-cn-foreign` 断言通过。
+9. **`model_key` 进程内记忆化**（`gw-core/src/model.rs`）
+   - `OnceLock<RwLock<HashMap<String, String>>>`，上限 `MODEL_KEY_CACHE_MAX = 4096`（超限整体 `clear()`，无淘汰链表）。原实现拆为 `model_key_uncached`。
+   - 省掉 `/api/models` 对 1.6 万组 × 每模型名约 7 次正则归一化；14 个既有归一化断言全部仍通过（空串不写缓存）。
+10. **mimalloc 常驻调优**（`gw-cli/src/main.rs` + `gw-desktop/src/main.rs`）
+    - `fn tune_mimalloc()` 在 `main()` **首行**、任何分配之前设置（edition 2021 → `set_var` 是安全函数；已存在的用户 env 不覆盖）：
+      - `MIMALLOC_PURGE_DELAY=0`：空闲页立即归还 OS，常驻水位更快回落
+      - `MIMALLOC_ARENA_EAGER_COMMIT=0`：arena 按需提交，不预先占满物理页
+11. **`HttpPool::by_proxy` 有界化 + 空闲连接缩短**（`gw-runtime/src/upstream.rs`）
+    - 新增 `const PROXY_CLIENT_MAX: usize = 128`；写入前若 `len() >= 128` 则整体 `clear()`（被清的下次请求只是多一次握手）。
+    - 原先无上限：代理池几百上千出口时，每个代理都建一个 `reqwest::Client`（各自连接池 + TLS 会话），是真实 RAM 增长点。
+    - `pool_idle_timeout` 90s → **45s**（`pool_max_idle_per_host(8)` 不动，避免影响延迟）。
+
+**无界集合审计结论**（已逐个确认，除上面第 11 条外均安全）：`state.rs` 的 `calls`(200) / `series`(180) / `routes`(4096 + 30 天 retain) / `rate_win` / `model_bad` / `gm_dead` / `sticky` / `HealthWindow`(10 桶) 全有界；`random_checkin.records` 只留 7 天；`proxy.binds` 30 分钟 TTL；`copilot_sessions` 带 exp。唯一无自动清理的是 `subscriptions.rs::flows`（登录流程会话，含 PEM 私钥，每次手动登录才插一条），因登录频率极低且改动涉及非本次目标链路，**评估后决定不改**。
+
+**本轮验证（2026-12-11，本机）**：
+- `cargo check`：`gw-core` / `gw-runtime` / `gw-api` / `gw-cli` 零错误零警告；`gw-desktop`（tauri 依赖）零错误。
+- `cargo test --workspace --all-targets`：gw-api 33 + 4 / gw-core 27 / gw-protocol 22 / gw-runtime 37 **全 passed，0 failed**。
+- `git diff --stat`（本轮开始时）：9 文件 334 增 / 96 删。
+- debug 冒烟（`--listen 127.0.0.1:8792 --config <生产配置>`，`smoke_i.py`）：
+  - **核心正确性**：`totals` = `groups=16532, groups_enabled=16467, groups_alive=7747, accounts=8342`；`sum(groups[].accounts_enabled) == 8342` **PASS**；`groups[].accounts_alive` 降序 **PASS**。
+  - `groups?limit=300`：total=16532 / page=300 / 首条 `sensenova alive=16`，alive 降序 **PASS**。
+  - `models`：cold 239.5ms / hot 32.8ms，count=1283，首条 `claude-4.6-opus accounts_alive=116`。
+  - `pool`：`unknown_region == alive - cn - foreign` **PASS**，`cn+foreign <= alive` **PASS**。
+  - 存量接口 `/api/series`、`/api/stats/matrix`、`/api/stats/tokentrend`、`/api/routing/explain`、`/api/calls/history`、`/api/health` 全 200。
+  - `stats?lite=1` 冷/热（2 秒桶）：cold med 23.6ms / max 40.1ms，hot med 3.1ms / max 14.4ms。
+  - 说明：非 lite `/api/stats` 全量 1.6 万组 × 全账号约 7.5s（设计如此，前端只用 lite）；`sum(accounts)` 与 `totals.accounts` 不等是**语义差异**（前者含已禁用账号，后者只数启用账号），非缺陷。
+
 ---
 
 ## 5. 给下一个 AI 的开局提示词（可直接复制）

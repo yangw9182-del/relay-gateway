@@ -253,27 +253,28 @@ impl ProxyPool {
         let now = now_secs();
         let g = self.entries.read();
         let total = g.len();
-        let alive = g.values().filter(|e| e.usable(now) && e.latency_ms > 0).count();
-        let cn = g
-            .values()
-            .filter(|e| e.usable(now) && e.latency_ms > 0 && e.region == "cn")
-            .count();
-        let foreign = g
-            .values()
-            .filter(|e| e.usable(now) && e.latency_ms > 0 && e.region == "foreign")
-            .count();
+        // 单趟遍历出全部计数：原先 5 次 `g.values()`（alive/cn/foreign + 国家分布），
+        // 每次都要对每个出口重跑 `usable()`；合并后只跑一次。
+        let mut alive = 0usize;
+        let mut cn = 0usize;
+        let mut foreign = 0usize;
         // 国家分布：面板上要看出"cn 的货到底靠不靠得住"，只有总数没法判断。
         let mut by_country: HashMap<String, usize> = HashMap::new();
         for e in g.values() {
             if !e.usable(now) || e.latency_ms == 0 {
                 continue;
             }
-            let k = if e.country.is_empty() {
-                "??".to_string()
+            alive += 1;
+            match e.region.as_str() {
+                "cn" => cn += 1,
+                "foreign" => foreign += 1,
+                _ => {}
+            }
+            if e.country.is_empty() {
+                *by_country.entry("??".to_string()).or_insert(0) += 1;
             } else {
-                e.country.clone()
-            };
-            *by_country.entry(k).or_insert(0) += 1;
+                *by_country.entry(e.country.clone()).or_insert(0) += 1;
+            }
         }
         let mut top: Vec<(String, usize)> = by_country.into_iter().collect();
         top.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));

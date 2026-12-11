@@ -137,6 +137,40 @@ fn lower_trim(m: &str) -> String {
     m.trim().to_lowercase()
 }
 
+/// `model_key` 的进程内记忆化缓存上限（条）。
+///
+/// 模型名写法高度重复：控制台每 5 秒会把 1.6 万组里出现过的全部写法归一化一遍，
+/// 每次约 7 个正则，是 `/api/models` 最大的 CPU 项。缓存条目数远小于站点数，
+/// 4096 条约 240 KB 上限，超限直接整体清空（无淘汰链表、无额外开销）。
+const MODEL_KEY_CACHE_MAX: usize = 4096;
+
+static MODEL_KEY_CACHE: OnceLock<std::sync::RwLock<std::collections::HashMap<String, String>>> =
+    OnceLock::new();
+
+/// 归一主函数（带一层有界记忆化）：纯函数，命中时直接克隆结果，省掉约 7 次正则。
+///
+/// 返回空串表示"这不是一个真实模型"：通配 `*`、拼接 `|`、空串。
+fn model_key_uncached(m: &str) -> String {
+    let cache = MODEL_KEY_CACHE
+        .get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+    if let Some(hit) = cache
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(m)
+    {
+        return hit.clone();
+    }
+    let v = model_key_uncached(m);
+    if !m.is_empty() {
+        let mut w = cache.write().unwrap_or_else(|e| e.into_inner());
+        if w.len() >= MODEL_KEY_CACHE_MAX {
+            w.clear();
+        }
+        w.insert(m.to_string(), v.clone());
+    }
+    v
+}
+
 /// 归一主函数：把任意站点的模型写法压成可比较的 key（只保留小写字母数字）。
 ///
 /// 返回空串表示"这不是一个真实模型"：通配 `*`、拼接 `|`、空串。

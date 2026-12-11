@@ -562,6 +562,51 @@ pub fn alive_count_fast(snap: &Snapshot, state: &State, gid: &str) -> usize {
 /// `/api/routing/explain` 的单条打分解释。
 ///
 /// 只读：不写 `inflight`/`picks`/粘滞，不改变任何调度状态，可以随便点。
+/// 一次性算出**每个组**的存活账号数（结果按 `snap.groups` 下标对齐）。
+///
+/// 与逐组调用 `alive_count_fast` 语义完全一致（硬冷却即不算存活，无状态记录视为存活），
+/// 但对全局账号表**只加一次锁**、且不为每次查询拼 `gid\u{1}name` 字符串：
+/// 先把「已硬冷却」的 `(gid, name)` 收成两级索引（键借用原字符串，零分配），
+/// 再扫一遍组的启用账号表查这个集合。
+///
+/// 控制台每 5 秒会打 `/api/stats?lite=1`，`/api/groups` 与 `/api/models` 也都要
+/// 这个数；旧写法对 1.6 万组 × 26 账号 = 40 万次 `acct_existing`（每次拼 key + 抢锁），
+/// 是全站 CPU 尖峰最大的来源。
+pub fn alive_counts_bulk(snap: &Snapshot, state: &State) -> Vec<usize> {
+    let now = now_millis();
+    // 只在读账号表这段时间持锁，且只复制「已硬冷却」的组名/账号名——
+    // 冷却中的账号通常只占极小比例，不会成为分配热点；随后立刻放锁，
+    // 避免转发主路径被统计查询长时间阻塞。
+    let mut cooled: std::collections::HashMap<String, std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
+    {
+        let guard = state.accounts.lock();
+        for (k, st) in guard.iter() {
+            if !st.is_hard_cooled(now) {
+                continue;
+            }
+            if let Some((gid, name)) = k.split_once('\u{1}') {
+                cooled
+                    .entry(gid.to_string())
+                    .or_default()
+                    .insert(name.to_string());
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(snap.groups.len());
+    for g in &snap.groups {
+        let cold = cooled.get(g.id.as_str());
+        let mut alive = 0usize;
+        for (_, a) in g.enabled_accounts() {
+            if cold.is_none_or(|c| !c.contains(a.name.as_str())) {
+                alive += 1;
+            }
+        }
+        out.push(alive);
+    }
+    out
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ExplainRow {
     pub gid: String,
