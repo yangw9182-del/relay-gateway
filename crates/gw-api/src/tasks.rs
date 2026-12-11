@@ -155,10 +155,19 @@ fn spawn_reload(ctx: Ctx) {
                 c2.invalidate_admin_caches();
                 crate::app::trim_working_set();
             }
-            // 每 ~60s 做一次空闲物理内存回收（替代外部常驻 watchdog 的内存自检）
-            if n_ticks % 12 == 0 {
-                let total = ctx.state.req_ok.load(Ordering::Relaxed)
-                    + ctx.state.req_fail.load(Ordering::Relaxed);
+            // 空闲物理内存回收（替代外部常驻 watchdog 的内存自检）。
+            //  1. 冷启动窗口（前 ~2 分钟，无转发流量）：配置载入 + 索引构建会把
+            //     工作集撑到几十 MB，而转发计数器恒为 0，"流量停滞"分支永远不触发。
+            //     此时每 5 秒标记一次可回收页面（`SetProcessWorkingSetSize` 只置标志，
+            //     几乎不耗 CPU），把空载水位压回 5 MB 量级。
+            //  2. 之后维持原逻辑：有过流量并转为空闲 25 秒以上，每 ~60s 回收一次。
+            let total = ctx.state.req_ok.load(Ordering::Relaxed)
+                + ctx.state.req_fail.load(Ordering::Relaxed);
+            if total == 0 {
+                if n_ticks <= 24 {
+                    crate::app::trim_working_set();
+                }
+            } else if n_ticks % 12 == 0 {
                 let now_ms = gw_runtime::state::now_millis();
                 let last_client = ctx.state.last_client_ts.load(Ordering::Relaxed);
                 if total != last_req_total && now_ms.saturating_sub(last_client) > 25_000 {

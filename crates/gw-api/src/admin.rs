@@ -1550,8 +1550,9 @@ pub async fn checkin_sites(
                 .unwrap_or_default(),
             "cool_left_s": st.map(|v| v.cool_left(now_s)).unwrap_or(0),
         }));
-        // 只看第一页时没必要把 2.9 万站全扫一遍：多留一条用来判断"还有更多"
-        if filter == "all" && needle.is_empty() && matched.len() >= offset + limit + 1 {
+        // 只看第一页时没必要把 2.9 万站全扫一遍：多留一条用来判断"还有更多"。
+        // 但首屏要算全量 dist，必须扫完全部站点，否则分布只覆盖前 limit+1 个站。
+        if !want_dist && filter == "all" && needle.is_empty() && matched.len() >= offset + limit + 1 {
             break;
         }
     }
