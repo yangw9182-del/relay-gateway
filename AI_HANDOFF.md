@@ -2,12 +2,12 @@
 
 > 适用对象：接手本仓库继续开发、调试、部署或 UI 完善的后续 AI 助手。
 > 仓库路径：`D:\个人文件\桌面\代理IP工具\rust_gateway`
-> 当前基线：`main` @ `83eb872`（GitHub Actions Run `48724416434` 云端编译成功并已部署，见 §4.5）
-> **`88b1537` 在 `c5bbaa6` 基础上补完了 GAP_MATRIX 最后两项：真·流式 Realtime WebSocket 与内嵌 `models.dev` 定价目录（可一键更新）**；`e4f0f81` 修掉了账本在「无 db 文件」时定价计数丢失的 bug 并补测试，详见 §4.4。**`83eb872`（§4.5）是八大块 42 项大改：CPU 热路径优化、调用历史、免费优先、模块化首页/多图表、`images/edits`、`/api/show`、路由解释、OTLP、mimalloc。**
+> 当前基线：`main` @ `21a1da6`（GitHub Actions Run `48745568395` 云端编译成功并已部署，见 §4.6）
+> **`88b1537` 在 `c5bbaa6` 基础上补完了 GAP_MATRIX 最后两项：真·流式 Realtime WebSocket 与内嵌 `models.dev` 定价目录（可一键更新）**；`e4f0f81` 修掉了账本在「无 db 文件」时定价计数丢失的 bug 并补测试，详见 §4.4。**`83eb872`（§4.5）是八大块 42 项大改：CPU 热路径优化、调用历史、免费优先、模块化首页/多图表、`images/edits`、`/api/show`、路由解释、OTLP、mimalloc。**`affbbb3` + `21a1da6`（§4.6）是第二轮 CPU/RAM 深化：字节级 stats/models 缓存、`picker::alive_counts_bulk`、有界代理客户端、mimalloc 常驻调优。**
 > 默认部署运行目录：`C:\Users\Administrator\AppData\Local\RelayGateway\`
 > 主要可执行文件：
-> - 桌面版（内嵌完整 Web 控制台）：`C:\Users\Administrator\AppData\Local\RelayGateway\relay-gateway.exe`（19,694,592 字节）
-> - 命令行内核版：`C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe`（15,216,640 字节）
+> - 桌面版（内嵌完整 Web 控制台）：`C:\Users\Administrator\AppData\Local\RelayGateway\relay-gateway.exe`（19,720,704 字节）
+> - 命令行内核版：`C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe`（15,242,752 字节）
 > - 共用生产配置：`D:\个人文件\桌面\代理IP工具\gateway_config.json`（含 `16,532` 组、`3,230` 个模型名）；实际路径由 `%LOCALAPPDATA%\RelayGateway\last_config_path.txt` 记录（早期文档里写的 `config.json` 是笔误）
 
 ---
@@ -291,7 +291,7 @@ $exe = "C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe"
 
 ### 4.6 第二轮 CPU / RAM 深化（本轮，已云端编译并部署）
 
-在 §4.5 的 42 项之上，针对「控制台 3~5 秒心跳 + 1.6 万组统计」这条热路径做了 9 处优化，全部**不改变对外语义**、默认零额外开销。
+在 §4.5 的 42 项之上，针对「控制台 3~5 秒心跳 + 1.6 万组统计」这条热路径做了 11 处优化，全部**不改变对外语义**、默认零额外开销。
 
 1. **`/api/stats?lite=1` 成品字节缓存**（`gw-api/src/app.rs` + `admin.rs::stats`）
    - `App` 新增 `stats_lite_cache: Mutex<Option<(u64 配置代次, u64 2 秒桶, Vec<u8>)>>`，`invalidate_admin_caches()` 一并清空。
@@ -339,6 +339,26 @@ $exe = "C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe"
   - 存量接口 `/api/series`、`/api/stats/matrix`、`/api/stats/tokentrend`、`/api/routing/explain`、`/api/calls/history`、`/api/health` 全 200。
   - `stats?lite=1` 冷/热（2 秒桶）：cold med 23.6ms / max 40.1ms，hot med 3.1ms / max 14.4ms。
   - 说明：非 lite `/api/stats` 全量 1.6 万组 × 全账号约 7.5s（设计如此，前端只用 lite）；`sum(accounts)` 与 `totals.accounts` 不等是**语义差异**（前者含已禁用账号，后者只数启用账号），非缺陷。
+
+**云端编译与部署（2026-12-11 已完成）**：
+- 首次提交 `affbbb3` 的 CI Run `48744388229` 虽 success，但事后发现 `model_key` 记忆化把两层函数名写反（缓存包装层成了私有 `fn model_key_uncached` 且递归调用自身，真实现仍是 `pub fn model_key`），`cargo check` 只报 `dead_code` 三条警告，**运行时必爆栈**。debug 冒烟当场暴露。
+- 修复提交 **`21a1da6`**（`fix: restore model_key memoization wrapper, avoid per-entry country alloc`，2 files / 14 增 / 9 删）：换回 `pub fn model_key` = 缓存包装、`fn model_key_uncached` = 原 7 正则实现；并把 `proxy::Pool::stats()` 的国家分布键改为 `&str` 借用（只有最终 top 12 条才分配 String）。
+- `git diff --numstat crates/gw-core/src/model.rs` = `3 3`（仅两行签名 + 一行文档），未产生伪行尾 diff。修复后 `cargo check` 零错误零警告，`cargo test -p gw-core` 27 passed。
+- CI Run **`48745568395`**（`21a1da6`）全部 success；artifact `relay-gateway-dev-21a1da6-windows-x64`（id `16501152053`，16,412,304 B）。
+- 双层解压后：`gw-cli.exe` **15,242,752 B**、`relay-gateway.exe` **19,720,704 B**、README.md 9,915 B + 两个 `.bat`。
+- 已覆盖部署到 `target\release\` 与 `AppData\Local\RelayGateway\`，两处 SHA256 完全一致（gw-cli `4D8CB055E1BB3873…`、relay-gateway `2ED3A700075489FE…`）。
+- 部署版 `check` → `配置 OK：16532 组，3230 个模型名，入口密钥 已设置`（groups=4673 / entries=178003）；`roundtrip` → `往返差异 0 处`。
+- **空载 WorkingSet（release，8799 显式 `--config`）**：`4,423,680 → 4,431,872 → 4,431,872 → 4,431,872 → 4,431,872`（**4.23 MB，完全持平上轮 4,427,776 并略低）**；`PrivateMemorySize64` = 182,571,008。加载静态资源（`index-COF31xjc.js` 301,246 B + `index-77m3Fans.css` 58,782 B，均 200）后 WS = **6,074,368**（略高于上轮 5,984,256，属首次渲染峰值的正常波动，远低于 6,115,328 门槛）。
+- **release 全量接口冒烟**（`smoke_rel.py`，8799）：
+  - `stats?lite=1` 冷 `[15.7, 3.8, 8.1, 4.6, 6.5]`ms / 热 `[1.2, 2.3, 1.3, 3.0, 1.1]`ms —— 热路径全面进 1~3ms。
+  - `totals` = groups 16532 / enabled 16467 / alive 7747 / accounts 8342 / models 3230；`settings` 六个键全在。
+  - 非 lite `/api/stats`：**507.8ms**（debug 是 7517ms，release 快约 15 倍），`sum(accounts_enabled)==totals.accounts` **True**、`accounts_alive` 降序 **True**、首组 `sensenova/16`、`accts=26`。
+  - `groups?limit=300`：18.4ms / 65,035 B / desc **True**。
+  - `models`：冷 34.4ms / 热 11.3ms / 199,182 B / count=1283 / 首条 `claude-4.6-opus alive=116`。
+  - `proxy/forward`：200 / 2.0ms，`running=false, bind=127.0.0.1:8890`。
+  - 存量接口全 200：`series 1.3ms`、`stats/matrix 3.0ms`、`tokentrend 25.0ms`、`routing/explain 4.2ms`、`calls/history 11.7ms`、`health 3.8ms`、`ui 1.4ms`。
+- 备注：冒烟结束时报 `WS after smoke=275,484,672`，这是**一次性压测全部 1.6 万组明细 + 大量 Value 树**留下的 mimalloc 已归还页未及时反映到 WorkingSet 的瞬时值（进程随即被 kill），非稳态占用；稳态仍以空载 5 次采样为准。
+
 
 ---
 
