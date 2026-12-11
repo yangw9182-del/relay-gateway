@@ -2,12 +2,12 @@
 
 > 适用对象：接手本仓库继续开发、调试、部署或 UI 完善的后续 AI 助手。
 > 仓库路径：`D:\个人文件\桌面\代理IP工具\rust_gateway`
-> 当前基线：`main` @ `534f4ac`（前端首页模块八向缩放 + 内容自适应，见 §4.7；**尚未云端编译/部署**，本轮推送时 GitHub 443 全部超时，待网络恢复后补 CI）
+> 当前基线：`main` @ `411239f`（前端首页模块八向缩放 + 内容自适应，见 §4.7；**已云端编译并部署**，CI run `48766271782` success，artifact `16514076146`）
 > **`88b1537` 在 `c5bbaa6` 基础上补完了 GAP_MATRIX 最后两项：真·流式 Realtime WebSocket 与内嵌 `models.dev` 定价目录（可一键更新）**；`e4f0f81` 修掉了账本在「无 db 文件」时定价计数丢失的 bug 并补测试，详见 §4.4。**`83eb872`（§4.5）是八大块 42 项大改：CPU 热路径优化、调用历史、免费优先、模块化首页/多图表、`images/edits`、`/api/show`、路由解释、OTLP、mimalloc。**`affbbb3` + `21a1da6`（§4.6）是第二轮 CPU/RAM 深化：字节级 stats/models 缓存、`picker::alive_counts_bulk`、有界代理客户端、mimalloc 常驻调优。**`534f4ac`（§4.7）是首页 14 个模块的八向自由缩放 + 内部内容自适应重排。**
 > 默认部署运行目录：`C:\Users\Administrator\AppData\Local\RelayGateway\`
 > 主要可执行文件：
-> - 桌面版（内嵌完整 Web 控制台）：`C:\Users\Administrator\AppData\Local\RelayGateway\relay-gateway.exe`（19,720,704 字节）
-> - 命令行内核版：`C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe`（15,242,752 字节）
+> - 桌面版（内嵌完整 Web 控制台）：`C:\Users\Administrator\AppData\Local\RelayGateway\relay-gateway.exe`（19,728,896 字节，SHA256 前缀 `71E81DBC537DB6EC`）
+> - 命令行内核版：`C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe`（15,246,848 字节，SHA256 前缀 `31FFAACCCC622ABF`）
 > - 共用生产配置：`D:\个人文件\桌面\代理IP工具\gateway_config.json`（含 `16,532` 组、`3,230` 个模型名）；实际路径由 `%LOCALAPPDATA%\RelayGateway\last_config_path.txt` 记录（早期文档里写的 `config.json` 是笔误）
 
 ---
@@ -410,6 +410,17 @@ $exe = "C:\Users\Administrator\AppData\Local\RelayGateway\gw-cli.exe"
 - **绝不要**用 `(Get-Content -Raw) -replace ... | Set-Content` 改含中文的 tsx，会把中文写坏；改中文文案只能用编辑工具或 Python UTF-8 脚本。
 - 改 `dashboard.ts` 布局后必须 `localStorage.removeItem('rg.dashboard.v3')` 再看，否则读的是旧布局。
 - 重建 `gw-cli` 前必须先 kill 在跑的进程，否则链接报 `拒绝访问 (os error 5)`。
+
+**云端编译与部署（2026-12-11，`411239f`）**
+- CI run `48766271782`（`411239f`）`completed success`；artifact `16514076146` `relay-gateway-dev-411239f-windows-x64`（16,416,693 B，解压后内层 zip 16,436,004 B）。产物：`gw-cli.exe` 15,246,848 B、`relay-gateway.exe` 19,728,896 B。
+- 已同步至 `target\release\` 与 `C:\Users\Administrator\AppData\Local\RelayGateway\`（两处 SHA256 一致：`31FFAACCCC622ABF` / `71E81DBC537DB6EC`）。
+- 推送排障：首次 `git push` 报 `Failed to connect to github.com:443 after 21077ms`，`curl https://github.com` / `api.github.com` / `gitlab.com` / `crates.io` 全超时，但 `baidu.com` / `bing.com` / `microsoft.com` / `objects.githubusercontent.com` 均 200 —— **境外 443 间歇性劣化，不是本机代理配置问题**（`git config http.proxy` 空、`HTTP(S)_PROXY` 空、7890/7897/1080/10809 等常见端口全不存活）。有效解法：用 DNS-over-HTTPS 取另一种解析结果再 `--resolve` 绑 IP —— `curl --resolve github.com:443:20.205.243.166` 直接 200/0.57s（系统 DNS 当时给的是 `140.82.121.4`）。CI 轮询脚本同样先用 `https://dns.alidns.com/resolve?name=api.github.com&type=A` 拿 IP 再 `--resolve`。
+
+**release 验收（`411239f` 部署后实测）**
+- `gw-cli check` → **`配置 OK：16532 组，3230 个模型名，入口密钥 已设置`**。
+- `gw-cli roundtrip` → **`往返差异 0 处`**。
+- 空载 WorkingSet 5 次采样：`4,526,080 / 4,534,272 / 4,534,272 / 4,534,272 / 4,534,272` B（**约 4.32 MB**，远低于 6,115,328 B 上限），Private 182,456,320 B。加载 `/assets/index-Dov_Zbin.js`(304,890 B) + `index-ChXuGhEm.css`(59,512 B) 后 `6,156,288` B（上轮同口径 6,074,368 B，持平）。
+- 全接口冒烟（`smoke_rel.py`）：`/api/session` 200（key_len 30）；`/api/stats?lite=1` 冷 `16.6/21.7/17.4/4.0/6.6ms`、热 `0.8/1.6/1.4/0.7/1.7ms`，totals `groups=16532 enabled=16467 alive=7747 accounts=8342 models=3230`；`/api/stats` 全量 469.1ms / 9,131,689 B / `sum(acc_enabled)==totals.accounts: True` / `sorted=True`；`/api/groups?limit=300` 14.3ms total=16532；`/api/models` 冷 13.5ms count=1283、热 13.9ms；`/api/proxy/forward` 200；`series/matrix/tokentrend/routing-explain/calls-history/health/ui` 全 200。冒烟后 WS 276,217,856 B（全量 stats 解码峰值，进程随即退出）。
 
 
 ---
