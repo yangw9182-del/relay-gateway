@@ -68,6 +68,11 @@ export function FxCard({
   const hasTilt = fx.includes('tilt');
   const hasMag = fx.includes('magnetic');
   const hasParallax = fx.includes('parallax');
+  // 需要装饰裁切容器的效果：边框流光、流光扫过、聚光灯、视差底纹。
+  // 这些效果的图层都比卡片大（240% 宽的移动高光、inset:-20% 之类的底纹），
+  // 必须有个 overflow:hidden 的圆角容器把它们剪回卡片形状；又不能把
+  // overflow 加在 .fx-layer 上（会裁掉 hoverLift 的 4px 位移和阴影）。
+  const hasDeco = hasSpot || hasParallax || fx.includes('borderBeam') || fx.includes('shimmer');
   const off = usePointerFxOff();
 
   useEffect(() => {
@@ -213,9 +218,15 @@ export function FxCard({
 
   return (
     <div ref={root} className={cls}>
-      {hasParallax && <div className="fx-bg" />}
-      {hasSpot && <div className="fx-spot" />}
       <div className="fx-body relative z-[1]">
+        {/* 装饰层放在 .fx-body 内部：hoverLift 抬起卡片时，光效跟着一起动，
+            不会出现「卡片上移 4px、光还留在原地」的错位。 */}
+        {hasDeco && (
+          <div className="fx-deco">
+            {hasParallax && <div className="fx-bg" />}
+            {hasSpot && <div className="fx-spot" />}
+          </div>
+        )}
         <div ref={inner} className="fx-tilt h-full w-full">
           {children}
         </div>

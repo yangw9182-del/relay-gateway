@@ -253,6 +253,12 @@ html[data-reduce-motion='1'] [class*='[animation:drawerIn'] {
   position: relative;
   height: 100%;
   width: 100%;
+  /* 装饰层（borderBeam 的 ::before、shimmer 的 ::after、spot / bg）都写的是
+     `border-radius: inherit`，继承的正是这一层的圆角。以前这里没有圆角（0px），
+     于是「边框流光」和「流光扫过」全被画成直角方块，压在 16px 圆角卡片上时
+     四角会露出来 —— 看着像贴了一张方纸片，而不是「光沿着卡片边缘走」。
+     取 1rem，与 .apple-card 的 rounded-2xl 保持一致。 */
+  border-radius: 1rem;
   --fx-x: 50%;
   --fx-y: 50%;
   --fx-py: 0;
@@ -262,6 +268,10 @@ html[data-reduce-motion='1'] [class*='[animation:drawerIn'] {
 .fx-body {
   height: 100%;
   width: 100%;
+  /* 圆角要在这里续一层：装饰层 .fx-deco 用的是 `border-radius: inherit`，
+     它现在挂在 .fx-body 下，若 .fx-body 圆角为 0，光效又会被画成直角方块。
+     这里只声明不裁切（没有 overflow），不影响 hoverLift 的位移与阴影。 */
+  border-radius: inherit;
   transform: translate3d(0, 0, 0);
   transition:
     transform 160ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -273,6 +283,22 @@ html[data-reduce-motion='1'] [class*='[animation:drawerIn'] {
   height: 100%;
   width: 100%;
   transform-style: preserve-3d;
+}
+
+/* 装饰层裁切容器。
+ * borderBeam（::before）和 shimmer（::after）都是「一块比卡片大的移动高光」：
+ * 它们挂在 .fx-layer 上，而 .fx-layer 不能加 overflow:hidden —— 那会把 hoverLift
+ * 抬起 4px 的卡片连同阴影一起切掉（§4.41 已经踩过一次）。所以单独给装饰层一个
+ * 裁切容器：绝对定位铺满卡片、圆角从 .fx-layer 继承、overflow:hidden 只裁高光。
+ * 层级放在 .fx-body（z-index 1）之上，因为卡片本体是不透明的，光效必须盖在上面才看得见。
+ * pointer-events:none，不挡按钮、拖拽和文字选择。 */
+.fx-deco {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 2;
 }
 
 .fx-spot,
@@ -328,7 +354,14 @@ html[data-reduce-motion='1'] [class*='[animation:drawerIn'] {
   }
 }
 
-/* 3. Border Beam：光线沿边框跑一圈（1px 环，开销可忽略） */
+/* 3. Border Beam：光线沿边框跑一圈（1px 环，开销可忽略）
+   挂在 .fx-deco 上（不是 .fx-layer）：高光是一条 240% 宽的移动渐变，必须被
+   圆角裁切容器剪掉左右两端，否则会在卡片外面绕一圈、把整块区域涂亮。
+
+   注意渐变色写法：`--c-accent` 是空格分隔的三元组（`14 165 233`），
+   不能喂给 `color-mix(in srgb, var(--c-accent) ...)` —— 那会把整串当成
+   一个非法颜色，`background` 整条声明作废（计算值变成 none），
+   于是「边缘流光」从头到尾没显示过。必须用 `rgb(var(--c-accent) / α)`。 */
 @keyframes fxBeam {
   from {
     background-position: 220% 0;
@@ -338,7 +371,7 @@ html[data-reduce-motion='1'] [class*='[animation:drawerIn'] {
   }
 }
 
-.fx-borderBeam::before {
+.fx-borderBeam .fx-deco::before {
   content: '';
   position: absolute;
   inset: -1px;
@@ -348,7 +381,7 @@ html[data-reduce-motion='1'] [class*='[animation:drawerIn'] {
   background: linear-gradient(
     115deg,
     transparent 32%,
-    color-mix(in srgb, var(--c-accent, #0ea5e9) 90%, white) 50%,
+    rgb(var(--c-accent) / 0.95) 50%,
     transparent 68%
   );
   background-size: 240% 100%;
@@ -395,7 +428,9 @@ html[data-power-save='1'] .fx-scrolltelling header,
 html[data-hidden='1'] .fx-scrolltelling header,
 html[data-reduce-motion='1'] .fx-scrolltelling header {
   backdrop-filter: none;
-  background-color: var(--c-surface);
+  /* `--c-surface` 是空格三元组，必须走 rgb()；直接写 var() 是非法颜色，
+     声明整条作废 → 吸顶标题变透明，内容从标题后面透出来。 */
+  background-color: rgb(var(--c-surface));
 }
 
 /* 6. 3D Tilt：由 TiltCard 直接写 transform，这里只给回正曲线 */
@@ -439,7 +474,7 @@ html[data-reduce-motion='1'] .fx-scrolltelling header {
   }
 }
 
-.fx-shimmer::after {
+.fx-shimmer .fx-deco::after {
   content: '';
   position: absolute;
   top: 0;
@@ -528,14 +563,14 @@ html[data-power-save='1'] .fx-stagger {
 }
 
 /* 全局关停：动效关闭 / 省电 / 减少动效 三种情况都不跑循环动画 */
-html[data-fx='off'] .fx-layer::before,
-html[data-fx='off'] .fx-layer::after {
+html[data-fx='off'] .fx-deco::before,
+html[data-fx='off'] .fx-deco::after {
   animation: none;
   opacity: 0;
 }
 
-html[data-power-save='1'] .fx-borderBeam::before,
-html[data-power-save='1'] .fx-shimmer::after,
+html[data-power-save='1'] .fx-borderBeam .fx-deco::before,
+html[data-power-save='1'] .fx-shimmer .fx-deco::after,
 html[data-power-save='1'] .fx-marquee .fx-track {
   animation: none;
 }
@@ -548,9 +583,12 @@ html[data-power-save='1'] .fx-parallax .fx-bg {
   transform: none;
 }
 
-/* 玻璃拟态：吃掉 GPU 预算，所以默认关、只在用户显式开启时生效 */
+/* 玻璃拟态：吃掉 GPU 预算，所以默认关、只在用户显式开启时生效。
+   同样不能用 color-mix 包 `var(--c-surface)`：那是空格三元组（`255 255 255`），
+   不是合法颜色，声明会在计算值阶段整条作废 —— 卡片背景直接变全透明，
+   玻璃模式下卡片只剩一团模糊、没有底色。用 rgb() 的斜杠语法。 */
 html[data-glass='1'] .apple-card {
-  background: color-mix(in srgb, var(--c-surface) 76%, transparent);
+  background: rgb(var(--c-surface) / 0.76);
   backdrop-filter: blur(14px) saturate(150%);
 }
 
@@ -694,8 +732,8 @@ html[data-reduce-motion='1'] .fx-bg {
 
 /* 窗口不可见（最小化、切到别的应用）时暂停常驻循环动画：
    合成线程会继续跑这些 keyframes，白白烧电，暂停是最省的做法 */
-html[data-hidden='1'] .fx-borderBeam::before,
-html[data-hidden='1'] .fx-shimmer::after,
+html[data-hidden='1'] .fx-borderBeam .fx-deco::before,
+html[data-hidden='1'] .fx-shimmer .fx-deco::after,
 html[data-hidden='1'] .fx-marquee .fx-track {
   animation-play-state: paused;
 }

@@ -3219,6 +3219,160 @@ hero（天然内容高，已可滚）、ops（`minH` 已被默认 h=12 封顶）
 
 只量 `scrollHeight` 会同时骗过第 1、2 条（aurora 装饰层），只量元素 box 会漏掉第 2 条。
 
+## 4.43 三种动效「从上线起就没显示过」：color-mix 吃不下三元组变量 + 装饰层没圆角裁切（优先级 2）
+
+用户说「后面让你加的那些动效，根本没有体现出来呀」。之前几轮一直在查开关
+（`data-reduce-motion` / `data-fx` / `data-power-save` / `prefers-reduced-motion`），
+测出来三源都正常、`hoverLift` 也确实位移了 4px。但**还有三类效果是真的没画出来**，
+不是幅度小，是**渲染结果为空**。这轮把它们挖干净了。
+
+### 4.43.1 根因 A：`color-mix()` 吃不下空格三元组变量 → 整条 background 作废
+
+`index.css` 的主题变量是**空格分隔的 RGB 三元组**，专供 `rgb(var(--c-accent) / α)` 使用：
+
+```css
+--c-accent: 14 165 233;   /* 不是 #0ea5e9，也不是 rgb(...) */
+--c-surface: 255 255 255;
+```
+
+问题代码（L379 与 L581）：
+
+```css
+/* 错 */
+background: linear-gradient(115deg, transparent 32%,
+  color-mix(in srgb, var(--c-accent, #0ea5e9) 90%, white) 50%, transparent 68%);
+background: color-mix(in srgb, var(--c-surface) 76%, transparent);
+```
+
+`color-mix()` 的入参必须是**完整颜色**。`14 165 233` 是三个裸数字，不是颜色，
+于是 `color-mix(...)` 解析失败 → 整个 `background` / `background-color`
+声明**在计算值阶段作废**。注意这不是「回退到 fallback」——`var(--c-accent, #0ea5e9)`
+里的 `#0ea5e9` 只在**变量不存在**时才用，这里变量存在（只是值不合法），fallback 不生效。
+
+浏览器实测（`getComputedStyle(el, '::before').backgroundImage`）：
+
+| 写法 | 计算结果 |
+| --- | --- |
+| `color-mix(in srgb, var(--c-accent, #0ea5e9) 90%, white)` | **`none`**（整条作废） |
+| `rgb(var(--c-accent) / 0.9)` | `rgba(14, 165, 233, 0.9)` ✅ |
+
+后果：
+1. **Border Beam（边缘流光）** 的渐变是空的。`animation: fxBeam 4.5s linear infinite`
+   一直在跑，但画的是空白 → 这个效果**从加进来那天起一次都没显示过**。
+2. **玻璃拟态**（`html[data-glass='1'] .apple-card`）的底色是空的 →
+   打开玻璃模式后卡片 `backgroundColor` 实测 `rgba(0, 0, 0, 0)`，
+   只剩 `backdrop-filter: blur(14px)`，卡片变成一块没有底色的毛玻璃，字压在你背后的内容上。
+3. 同批还查出 **`.fx-scrolltelling header`**（L431）在省电/隐藏/减少动效三种情况下
+   `background-color: var(--c-surface)` —— 同一个错误，吸顶标题会变**全透明**，
+   正文从标题后面透出来。
+
+修法（全部改成斜杠语法）：
+
+```css
+/* borderBeam 渐变 */
+rgb(var(--c-accent) / 0.95) 50%,
+/* 玻璃底色 */
+background: rgb(var(--c-surface) / 0.76);
+/* 吸顶标题兜底底色 */
+background-color: rgb(var(--c-surface));
+```
+
+改完全仓 `grep color-mix` 只剩注释里的两处**反面教材**，没有真实使用。
+全仓 `var(--c-*)` 直接当颜色用的也只此一处，已一并修掉。
+
+### 4.43.2 根因 B：装饰层挂在 `.fx-layer` 上、而 `.fx-layer` 圆角是 0 且不裁切
+
+动效装饰层（`.fx-spot` 聚光、`.fx-bg` 视差底纹、`::before` 边框流光、`::after` 流光扫过）
+的 CSS 都写着 `border-radius: inherit`，期望继承一个圆角。但：
+
+- `.fx-layer` 旧代码**完全没声明 `border-radius`** → 0px；
+- 继承到 0px 之后，`::before`（`inset:-1px` 的一圈 1px 环）和 `.fx-spot`
+  （`radial-gradient(240px, ...)`，是一个**半径 240px 的圆**）都按直角方块绘制；
+- shimmer 的 `::after` 是一条 `width:55%` 的白色渐变条，`translate3d(-130%→130%)`，
+  **没人裁** → 它会滑到卡片外面去，在网格间距上留下一道白痕。
+
+实测证据：注入「红色 shimmer + 蓝色 beam」后截图，第 4 块卡片被**一整块红色矩形完全盖住**，
+四角明显露在 16px 圆角外面（`.apple-card` 是 `rounded-2xl` = 16px，装饰层是 0px）。
+
+**为什么不能直接给 `.fx-layer` 加 `overflow:hidden`**：§4.41 已经踩过一次 ——
+hoverLift 把 `.fx-body` 上移 4px 并投 18px 阴影，`.fx-layer` 一裁，位移变成
+「被切掉一条头」、阴影整块消失。`.fx-layer` 必须保持 `overflow: visible`。
+
+所以改成**三层各司其职**：
+
+```
+.fx-layer      border-radius: 1rem;  overflow: visible   ← 只负责圆角与定位
+  .fx-body      border-radius: inherit; overflow: visible ← hoverLift 在这里移动
+    .fx-deco    absolute inset-0; border-radius: inherit; overflow: hidden ← 只裁装饰层
+    .fx-tilt    （卡片本体）
+```
+
+`.fx-deco` 的要点：
+- `position: absolute; inset: 0` 铺满卡片，`border-radius: inherit` 拿到 16px 圆角，
+  `overflow: hidden` 把 beam / shimmer / spot 全部剪回卡片形状；
+- `z-index: 2` 在 `.fx-body`（`z-1`）之上 —— 卡片本体是**不透明的**（`bg-surface`），
+  光效必须盖在上面才看得见；
+- `pointer-events: none`，不挡按钮、拖拽与文字选择（实测卡片标题栏按钮的
+  `elementFromPoint` 命中不变）。
+
+**为什么 `.fx-deco` 要挂在 `.fx-body` 内部而不是 `.fx-layer` 下**：hoverLift 改的是
+`.fx-body` 的 `transform`。装饰层若挂在 `.fx-body` 外面，hover 时「卡片上移 4px、
+光留在原地」，会看到高光与卡片边缘错位。放进去之后光跟着卡片一起动。
+
+### 4.43.3 FxCard 只在需要时才创建裁切容器
+
+```tsx
+const hasDeco = hasSpot || hasParallax || fx.includes('borderBeam') || fx.includes('shimmer');
+...
+<div className="fx-body relative z-[1]">
+  {hasDeco && (
+    <div className="fx-deco">
+      {hasParallax && <div className="fx-bg" />}
+      {hasSpot && <div className="fx-spot" />}
+    </div>
+  )}
+  <div ref={inner} className="fx-tilt h-full w-full">{children}</div>
+</div>
+```
+
+默认动效集合 `['hoverLift','easing','countUp']` 一个都不需要裁切容器，
+所以**默认布局下 `.fx-deco` 数量 = 0**（实测），不产生任何额外 DOM 与合成层。
+这是「未开启功能 0 内存/0 后台任务」的延续。
+
+### 4.43.4 验收
+
+| 项 | 结果 |
+| --- | --- |
+| `npx tsc --noEmit` | exit 0 |
+| `npm run build` | 2252 modules；`index-CaR5lgkd.js` **357.69 kB / gzip 102.62 kB**（§4.42 357.59/102.58）；css `index-BnFs2x6V.css` 71.88 kB（+0.15 kB） |
+| beam 渐变计算值 | `linear-gradient(115deg, rgba(0,0,0,0) 32%, rgba(14,165,233,0.95) 50%, …)`（不再是 `none`） |
+| beam mask | `-webkit-mask-composite: exclude, exclude`（1px 环成立） |
+| shimmer 动画 | `fxShimmer`，`::after` 宽 227.7px（卡宽 41%），被 `.fx-deco` 裁住 |
+| `.fx-layer` / `.fx-body` / `.fx-deco` 圆角 | 16 / 16 / 16 px |
+| `.fx-deco` overflow / z-index | hidden / 2 |
+| 玻璃模式卡片底色 | `rgba(255, 255, 255, 0.76)`（修复前 `rgba(0, 0, 0, 0)`） |
+| 三源开关 | `data-fx=off` → gridItem `animation: none`；`data-power-save=1` → `none`；`data-reduce-motion=1` → `none` |
+| spotlight hover | `.fx-spot` opacity 0 → **1**（400ms 后），`.fx-body` transform = `matrix(1.004, 0, 0, 1.004, 0, -4)`，`.fx-deco` 与 `.fx-body` 的 `getBoundingClientRect()` 完全重合（不再错位） |
+| 默认布局回归 | 14 块、`dashH 2346`、14 块溢出全 **-1px**、`main` 横向滚动 0、纵向溢出 0、`.fx-deco` 数量 **0** |
+| `elementFromPoint` 遮挡检查 | 卡片标题栏按钮命中 `svg`（挂 `.fx-deco` 前后一致） |
+
+### 4.43.5 方法论：动效「看不见」的三种物理原因，按排查顺序
+
+1. **开关被杀**（`data-fx=off`、`data-reduce-motion=1`、`data-power-save=1`、系统 mq）。
+   → 查 `document.documentElement.dataset` 与 `getComputedStyle` 的 `animation-name`。
+2. **元素不存在**（JS 没挂类、组件没渲染）。
+   → 查 `element.classList` 里有没有 `fx-*`，`querySelector('.fx-spot')` 是否为 null。
+3. **画出来了但是空的 / 被裁掉 / 被盖住**。
+   → 这一步最容易被跳过，也是最常见的真实原因：
+   - **空的**：`getComputedStyle(el,'::before').backgroundImage === 'none'`。
+     颜色变量是三元组就不能进 `color-mix()`，这是本项目的高频坑。
+   - **被裁**：逐层向上看 `overflow`，任何一层 `hidden` 都会吃掉位移与阴影（§4.41）。
+   - **被盖**：卡片本体 `bg-surface` 不透明，装饰层 `z-index` 必须更高。
+   - **错位**：装饰层与动效变换层不是同一个元素（§4.43.2）。
+
+**验证动效必须有截图或几何测量，不能只看「类名挂上了」。** 这轮就是靠
+「注入红蓝高对比色 + 截图」一眼看出装饰层是直角、且盖满整块卡片。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
