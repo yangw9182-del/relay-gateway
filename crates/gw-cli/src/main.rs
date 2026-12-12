@@ -383,7 +383,110 @@ fn same_number(a: &serde_json::Value, b: &serde_json::Value) -> bool {
     }
 }
 
-/// 上游漂移检查：`gw-cli upstream-check [--dir <upstream_dir>] [--pins <PINS.json>] [--fetch]`
+/// 在 `dir` 里跑一条 git 命令，成功才返回 stdout。
+fn git(dir: &PathBuf, args: &[&str]) -> Option<String> {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+}
+
+/// 把 watch_paths 命中的文件粗分四类，决定「要不要移植」。
+/// contract = 协议/接口实现，必须移植；constant = 常量与清单，核对即可；
+/// docs = 文档，只作参考；test = 测试，一般不移植。
+fn classify_path(path: &str) -> &'static str {
+    let p = path.to_ascii_lowercase();
+    if p.ends_with(".md") || p.starts_with("docs/") || p.starts_with("changelog") {
+        return "docs";
+    }
+    let base = p.rsplit('/').next().unwrap_or(&p);
+    if base.contains("_test.") || base.starts_with("test_") || p.contains("/tests/") || p.contains("/testdata/") {
+        return "test";
+    }
+    if p.contains("/efforts") || p.contains("limits") || p.contains("pricing") || p.contains("catalog/") || p.contains("masking") {
+        return "constant";
+    }
+    "contract"
+}
+
+/// 一条上游的漂移体检结果，`--md` 时也用它渲染报告。
+#[derive(Default)]
+struct Drift {
+    name: String,
+    repo: String,
+    pin: String,
+    head: String,
+    tag: String,
+    ahead: usize,
+    log_lines: Vec<String>,
+    /// (分类, 新增, 删除, 路径)
+    files: Vec<(&'static str, u64, u64, String)>,
+}
+
+impl Drift {
+    fn count(&self, kind: &str) -> usize {
+        self.files.iter().filter(|f| f.0 == kind).count()
+    }
+
+    /// 移植结论：命中的协议文件是真要动手的地方。
+    fn verdict(&self) -> &'static str {
+        if self.files.is_empty() {
+            "无需移植"
+        } else if self.count("contract") > 0 {
+            "建议移植"
+        } else if self.count("constant") > 0 {
+            "常量核查"
+        } else {
+            "仅文档参考"
+        }
+    }
+
+    fn render(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("\n## {}（{}）\n\n", self.name, self.verdict()));
+        out.push_str(&format!("- 仓库：{}\n", self.repo));
+        out.push_str(&format!("- 基线 pin：`{}` → HEAD：`{}`", self.pin, self.head));
+        if !self.tag.is_empty() {
+            out.push_str(&format!("（最新 tag `{}`）", self.tag));
+        }
+        out.push('\n');
+        out.push_str(&format!("- 新增提交：{} 条\n", self.ahead));
+        out.push_str(&format!(
+            "- 命中 watch：协议 {} / 常量 {} / 文档 {} / 测试 {}\n",
+            self.count("contract"),
+            self.count("constant"),
+            self.count("docs"),
+            self.count("test")
+        ));
+        if !self.log_lines.is_empty() {
+            out.push_str("\n<details><summary>提交列表</summary>\n\n```\n");
+            for l in &self.log_lines {
+                out.push_str(l);
+                out.push('\n');
+            }
+            out.push_str("```\n\n</details>\n");
+        }
+        if !self.files.is_empty() {
+            out.push_str("\n| 分类 | 文件 | 增删 |\n| --- | --- | --- |\n");
+            for (kind, add, del, path) in &self.files {
+                out.push_str(&format!("| {} | `{}` | +{} / -{} |\n", kind, path, add, del));
+            }
+        }
+        out
+    }
+}
+
+/// 上游漂移检查：`gw-cli upstream-check [--dir <dir>] [--pins <PINS.json>] [--fetch] [--md <path>]`
+///
+/// 输出按「协议 / 常量 / 文档 / 测试」分类，并给出结论：
+/// - **建议移植**：命中 contract 类文件，需要按契约改动我们的实现；
+/// - **常量核查**：只有常量/清单变化，对表即可；
+/// - **仅文档参考**：只剩文档与测试，可以先不动；
+/// - **无需移植**：watch_paths 完全没有变化，直接更新 PINS 的 commit 即可。
 fn run_upstream_check() -> anyhow::Result<()> {
     let exe_dir = base_dir();
     let pins_path = [
@@ -401,6 +504,7 @@ fn run_upstream_check() -> anyhow::Result<()> {
     let v: serde_json::Value = serde_json::from_str(&raw)?;
     let up_dir = PathBuf::from(arg("dir").unwrap_or_else(|| "D:\\tmp\\upstream_inspect".into()));
     let do_fetch = std::env::args().any(|a| a == "--fetch");
+    let want_md = std::env::args().any(|a| a == "--md");
 
     let map = v
         .get("upstreams")
@@ -411,10 +515,14 @@ fn run_upstream_check() -> anyhow::Result<()> {
     println!("上游克隆目录: {}", up_dir.display());
     println!();
 
+    let mut drifts: Vec<Drift> = Vec::new();
+    let mut missing: Vec<(String, String)> = Vec::new();
+
     for (name, info) in map {
         let local_name = if name == "trae_work_assistant" { "TraeWorkAssistant" } else { name.as_str() };
         let repo_dir = up_dir.join(local_name);
-        let pin = info["commit"].as_str().unwrap_or("").trim();
+        let repo = info["repo"].as_str().unwrap_or("").to_string();
+        let pin = info["commit"].as_str().unwrap_or("").trim().to_string();
         let branch = info["branch"].as_str().unwrap_or("main");
         let watch: Vec<&str> = info["watch_paths"]
             .as_array()
@@ -423,70 +531,194 @@ fn run_upstream_check() -> anyhow::Result<()> {
 
         println!("== {name} (pin={pin}, branch={branch}) ==");
         if !repo_dir.join(".git").exists() {
-            println!("  [未克隆] 可执行: git clone --depth=20 {} \"{}\"", info["repo"].as_str().unwrap_or(""), repo_dir.display());
+            println!("  [未克隆] 可执行: git clone --depth=50 {repo} \"{}\"", repo_dir.display());
+            missing.push((name.clone(), repo.clone()));
             continue;
         }
         if do_fetch {
-            let _ = std::process::Command::new("git")
-                .arg("-C")
-                .arg(&repo_dir)
-                .args(["fetch", "origin", branch, "--depth=20"])
-                .status();
+            let _ = git(&repo_dir, &["fetch", "--quiet", "origin", branch, "--depth=100"]);
         }
-        let head = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&repo_dir)
-            .args(["rev-parse", "--short", "HEAD"])
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
+        // `--fetch` 时以远端分支为准，否则本地 HEAD 会永远等于 pin（浅克隆不跟手），
+        // 报告里写「pin → HEAD」就会误导成「没有漂移」。
+        let refname = if do_fetch { format!("origin/{branch}") } else { "HEAD".to_string() };
+        let head = git(&repo_dir, &["rev-parse", "--short", &refname]).unwrap_or_default();
+        let head = head.trim().to_string();
+        println!("  HEAD={head}");
+        if head.is_empty() {
+            continue;
+        }
+
+        let mut d = Drift {
+            name: name.clone(),
+            repo: repo.clone(),
+            pin: pin.clone(),
+            head: head.clone(),
+            ..Default::default()
+        };
+        d.tag = git(&repo_dir, &["describe", "--tags", "--abbrev=0", &refname])
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
-        println!("  HEAD={head}");
 
-        if pin.is_empty() || head.is_empty() {
+        if pin.is_empty() || git(&repo_dir, &["rev-parse", "--verify", &format!("{pin}^{{commit}}")]).is_none() {
+            println!("  ⚠ 基线 commit `{pin}` 不在本地仓库（浅克隆？），跳过 diff；可 `--fetch --dir` 重跑或手加 depth。");
+            drifts.push(d);
             continue;
         }
-        let range = if do_fetch {
-            format!("{pin}..origin/{branch}")
-        } else {
-            format!("{pin}..HEAD")
-        };
-        let log_out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&repo_dir)
-            .args(["log", "--oneline", "-n", "20", &range])
-            .output()?;
-        let log_txt = String::from_utf8_lossy(&log_out.stdout);
-        let commits: Vec<&str> = log_txt.lines().filter(|l| !l.trim().is_empty()).collect();
-        if commits.is_empty() {
+
+        let range = if do_fetch { format!("{pin}..origin/{branch}") } else { format!("{pin}..HEAD") };
+        let ahead = git(&repo_dir, &["rev-list", "--count", &range])
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        d.ahead = ahead;
+        d.log_lines = git(&repo_dir, &["log", "--oneline", "-n", "20", &range])
+            .map(|s| s.lines().filter(|l| !l.trim().is_empty()).map(|l| l.to_string()).collect())
+            .unwrap_or_default();
+
+        if ahead == 0 {
             println!("  无新增上游提交。");
+            drifts.push(d);
             continue;
         }
-        println!("  新提交 ({} 条):", commits.len());
-        for c in &commits {
+        println!("  新提交 {ahead} 条：");
+        for c in d.log_lines.iter().take(8) {
             println!("    {c}");
         }
+        if d.log_lines.len() > 8 {
+            println!("    …… 余下见 --md 报告");
+        }
+
         if !watch.is_empty() {
             let mut cmd = std::process::Command::new("git");
-            cmd.arg("-C").arg(&repo_dir).args(["diff", "--stat", &range, "--"]);
+            cmd.arg("-C").arg(&repo_dir).args(["diff", "--numstat", &range, "--"]);
             for w in &watch {
                 cmd.arg(w);
             }
-            let diff_out = cmd.output()?;
-            let diff_txt = String::from_utf8_lossy(&diff_out.stdout);
-            if diff_txt.trim().is_empty() {
-                println!("  watch_paths 无变更（可安心更新 PINS commit）。");
+            let out = cmd.output()?;
+            let txt = String::from_utf8_lossy(&out.stdout);
+            for line in txt.lines() {
+                let mut it = line.splitn(3, '\t');
+                let (a, b, path) = match (it.next(), it.next(), it.next()) {
+                    (Some(a), Some(b), Some(p)) => (a, b, p),
+                    _ => continue,
+                };
+                let add = a.parse::<u64>().unwrap_or(0);
+                let del = b.parse::<u64>().unwrap_or(0);
+                d.files.push((classify_path(path), add, del, path.to_string()));
+            }
+            d.files.sort_by(|x, y| {
+                let rank = |k: &str| match k {
+                    "contract" => 0,
+                    "constant" => 1,
+                    "docs" => 2,
+                    _ => 3,
+                };
+                rank(x.0)
+                    .cmp(&rank(y.0))
+                    .then_with(|| (y.1 + y.2).cmp(&(x.1 + x.2)))
+                    .then_with(|| x.3.cmp(&y.3))
+            });
+            if d.files.is_empty() {
+                println!("  watch_paths 无变更 → 无需移植，直接更新 PINS 的 commit 即可。");
             } else {
-                println!("  watch_paths 命中变更:");
-                for l in diff_txt.lines() {
-                    println!("    {l}");
+                println!(
+                    "  命中：协议 {} / 常量 {} / 文档 {} / 测试 {} → **{}**",
+                    d.count("contract"),
+                    d.count("constant"),
+                    d.count("docs"),
+                    d.count("test"),
+                    d.verdict()
+                );
+                for (kind, add, del, path) in d.files.iter().take(12) {
+                    println!("    [{kind}] {path} +{add}/-{del}");
+                }
+                if d.files.len() > 12 {
+                    println!("    …… 余下 {} 个文件见 --md 报告", d.files.len() - 12);
                 }
             }
         }
         println!();
+        drifts.push(d);
+    }
+
+    println!("=== 汇总 ===");
+    for d in &drifts {
+        println!("  {:<22} {}  (ahead {})", d.name, d.verdict(), d.ahead);
+    }
+    for (n, r) in &missing {
+        println!("  {n:<22} 未克隆：git clone --depth=50 {r}");
+    }
+
+    if want_md {
+        // `--md 路径` 才算自定义输出；单独 `--md`（后面紧跟别的选项）走默认文件名
+        let md_path = arg("md")
+            .filter(|s| !s.starts_with('-'))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let day = chrono_like_now().chars().take(10).collect::<String>();
+                PathBuf::from("upstream/notes").join(format!("drift-{day}.md"))
+            });
+        if let Some(parent) = md_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut md = String::new();
+        md.push_str(&format!(
+            "# 上游漂移报告\n\n- 生成时间：{}\n- 基线文件：`{}`（updated_at {}）\n- 受检仓库：{} 个\n\n> 由 `gw-cli upstream-check --md` 生成。**建议移植**=命中协议实现，需按契约改我们的代码；**常量核查**=只需对表；**仅文档参考**=可以先不动；**无需移植**=watch 无变化，直接前进 PINS 的 commit。\n",
+            chrono_like_now(),
+            pins_path.display(),
+            v["updated_at"].as_str().unwrap_or("-"),
+            drifts.len()
+        ));
+        for d in &drifts {
+            md.push_str(&d.render());
+        }
+        for (n, r) in &missing {
+            md.push_str(&format!("\n## {n}\n\n未克隆，可执行 `git clone --depth=50 {r}` 后重跑。\n"));
+        }
+        std::fs::write(&md_path, md)?;
+        println!("\n报告已写入: {}", md_path.display());
     }
     Ok(())
+}
+
+/// 不引入 chrono 依赖：用系统时间粗略格式化成本地日期时间字符串。
+fn chrono_like_now() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // UTC 时间，够用；报告只需要一个可读时间戳
+    let days = secs / 86_400;
+    let rem = secs % 86_400;
+    let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    // 1970-01-01 起算的民用历换算
+    let mut y = 1970i64;
+    let mut d_left = days as i64;
+    loop {
+        let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+        let yd = if leap { 366 } else { 365 };
+        if d_left < yd {
+            break;
+        }
+        d_left -= yd;
+        y += 1;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let months = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let mut m = 0usize;
+    while m < 12 && d_left >= months[m] as i64 {
+        d_left -= months[m] as i64;
+        m += 1;
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+        y,
+        m + 1,
+        d_left + 1,
+        h,
+        mi,
+        s
+    )
 }
 
 /// 轻量自愈看门狗：`gw-cli watchdog [--listen 127.0.0.1:8788] [--interval 30] [--max-fails 3] [--restart-cmd <path>]`

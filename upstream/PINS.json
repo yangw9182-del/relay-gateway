@@ -1,6 +1,11 @@
 {
-  "updated_at": "2026-12-07",
+  "updated_at": "2026-12-12",
   "strategy": "contract-and-constant-porting",
+  "semantics": {
+    "updated_at": "最近一次上游体检的日期（不代表已移植）",
+    "commit": "已移植到本仓库的基线提交；由人工移植完成后才前进",
+    "latest_seen": "最近一次体检看到的上游 HEAD，只作记录，工具不读它"
+  },
   "upstreams": {
     "trae_work_assistant": {
       "repo": "https://github.com/smart-open/TraeWorkAssistant",
@@ -8,6 +13,14 @@
       "version": "3.9.11",
       "commit": "3d5e423",
       "license": "MIT",
+      "latest_seen": {
+        "commit": "7352287",
+        "date": "2026-12-10",
+        "ahead": 6,
+        "verdict": "建议移植",
+        "hit": { "contract": 5, "constant": 0, "docs": 1, "test": 0 },
+        "release": "v3.9.10"
+      },
       "watch_paths": [
         "CHANGELOG.md",
         "src-tauri/src/api_server/routes.rs",
@@ -40,6 +53,14 @@
       "commit": "7eb2342",
       "commit_date": "2026-12-07 20:58:23 +0800",
       "license": "MIT",
+      "latest_seen": {
+        "commit": "6d429830",
+        "date": "2026-12-12",
+        "ahead": 100,
+        "verdict": "建议移植",
+        "hit": { "contract": 97, "constant": 1, "docs": 5, "test": 74 },
+        "release": "v0.1.6312"
+      },
       "watch_paths": [
         "docs/subsystems/gateway-routing.md",
         "docs/subsystems/gateway-middleware.md",

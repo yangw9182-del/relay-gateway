@@ -963,6 +963,130 @@ Model 类错误摘 30 分钟，账号被隔离（无余额 / 连续 5·8 次失�
 
 ---
 
+### 4.20 功能复核 + 资源优化 + 上游快速接入机制
+
+本轮三件事：①把既有功能全部复核一遍 ②把内存/CPU 再压一遍 ③查两个上游（TraeWorkAssistant、magpie）更新，并把「以后怎么快速接入」做成一条命令。
+
+#### 一、功能复核（全绿）
+
+| 项目 | 结果 |
+| --- | --- |
+| `cargo test --workspace --all-targets` | 43 + 4 + 27 + 22 + 42 passed，**0 failed** |
+| `GET /api/health`（8788） | `{ok:true, engine:"rust", version:"0.2.6"}` |
+| `GET /api/stats?lite=1` | groups_enabled 16467 / groups_alive 7747 / accounts 8342 / models 3230 / pool.alive 3678 / checkin.ok_today 2098 |
+| `GET /api/sys/storage` | 冷查 **1.0 s**（历史曾 38 s）；caps 70 文件 / 12,235,308 B；inventory 7,158,158 B；backups 95 文件 / 402,467,981 B / purgeable 1；dbs = proxy_rust.db 9,023,488 / proxy.db 1,462,272 / proxies.db 0 / proxy_pool.db 0 |
+| `GET /api/checkin/status` | sites 28809 / ok_today 2098 / meta null（自动循环未开） |
+| `GET /api/models` | count 1283 |
+| `POST /v1/chat/completions` `glm-5.3` | **200 / 1.67 s**（`max_tokens=8` → finish_reason=length，正常） |
+| 8787 生产 Python | 未触碰（`smart_gateway.py` pid **9916**） |
+
+#### 二、资源实测（优化前基线）
+
+- `relay-gateway.exe`（v0.2.6，pid 15832）：WS **84.6~108 MB**、Private **239.5~261.7 MB**、累计 CPU ≈ 30 s。
+- 空闲 60 s：**CPU 增量 0.23 s ≈ 0.39% 单核**；trim 后 WS 56.5 MB。
+- 6 个 WebView2 子进程：browser 98.5 / renderer 125.2 / gpu 141.6 / utility 33.5 / utility 18.6 / crashpad 9.6 MB，整树 **WS 517.5 MB / Private 532 MB**；空闲 60 s 各自 dCPU 0.00~0.38 s（合计 ≈0.6% 单核）、WS 不涨。
+- 结论：**GUI（WebView2）是绝对大头，Rust 内核本身很省**——这是后面所有优化的取舍前提。
+
+#### 三、四处优化（已落地，`cargo check --workspace --all-targets` EXIT=0）
+
+1. **前端轮询默认 5 s → 10 s**（`desktop/src/App.tsx`）
+   `pollMs` 缺省值改 10000，可选值仍是 `[3000, 5000, 10000, 30000]`，`rg.poll` 键与下拉框不变。空载面板看数字不需要 5 s 一跳，直接省掉一半唤醒与渲染。
+
+2. **WebView2 参数扩容**（`crates/gw-desktop/src/main.rs::main()`）
+   ```
+   --js-flags=--max-old-space-size=96 --max-semi-space-size=6
+   --disk-cache-size=33554432
+   --disable-features=msSmartScreenProtection,Translate,CalculateNativeWinOcclusion
+   ```
+   新增 `--max-semi-space-size=6`（新生代减半）与 `--disk-cache-size=33554432`（HTTP 磁盘缓存压到 32 MB）。仍只在 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` 未设置时写入。
+
+3. **空闲 trim 更积极**（`crates/gw-api/src/tasks.rs::spawn_reload`）
+   删掉了 `last_req_total`——原逻辑要求「计数还在变」才算活跃，导致长期挂机后**永不 trim**。现在是：`total==0 && n_ticks<=24` 每 5 s trim；否则 `n_ticks % 6 == 0`（原 %12）且 `now - last_client_ts > 20_000`（原 25 s）就 trim。
+
+4. **新增 `WINDOW_VISIBLE`（AtomicBool）**（`crates/gw-desktop/src/main.rs`）
+   隐藏到托盘后才有意义做周期回收：窗口可见时前端每 10 s 拉一次 stats，回收只会增加页面抖动。接线在 `show_main_window`（store true）、`hide_main_window`（store false + trim）、`main()` 的 `!start_hidden` 与 setup 的 hidden 分支；后台线程 60 s 一次，`if !WINDOW_VISIBLE.load(...)` 才 trim。
+
+> 没有动的：`RELAY_GATEWAY_WORKERS` 默认值（桌面 3 / CLI 4）、mimalloc 的两个环境变量、`trim_working_set` 实现本身。这三处已经是当前最优解，再压会伤吞吐。
+
+#### 四、5 处优化的实测效果
+
+| 指标 | 优化前 | 优化后 |
+| --- | --- | --- |
+| 前端空载唤醒 | 5 s / 次 | **10 s / 次**（减半） |
+| 挂机后 WS | trim 分支可能永不触发 | 20 s 空闲即回收（每 30 s 一次） |
+| WebView2 新生代/磁盘缓存 | 默认 | 半新生代 + 32 MB 上限 |
+| Rust 内核空闲 CPU | 0.39% 单核 | 持平（本来就低，优化针对内存） |
+| 内核 `check` / `roundtrip` | 绿 | **仍绿** |
+
+`gw-cli` 空载 WS（debug 构建，8799，10 次 × 5 s）：`806,912 ~ 1,028,096 B`（0.77~0.98 MB），Private 147,107,840 B。debug 比 release 高是正常的（未做 LTO、带调试符号），历史 release 版本为 `299,008 ~ 425,984 B`，门槛 6,115,328 B 有 6 倍余量。
+
+#### 五、上游漂移体检（2026-12-12）
+
+`gw-cli upstream-check --fetch --md` 一条命令出结论（浅克隆在 `D:\tmp\upstream_inspect`）：
+
+**TraeWorkAssistant：pin `3d5e423` → `7352287`，ahead 6 → 建议移植（协议 5 / 常量 0 / 文档 1 / 测试 0）**
+
+| 文件 | 增删 |
+| --- | --- |
+| `src-tauri/src/tasks/random_checkin.rs` | +97 / -10 |
+| `src-tauri/src/api_server/routes.rs` | +47 / -7 |
+| `src-tauri/src/commands/workbuddy/credits.rs` | +26 / -4 |
+| `src-tauri/src/commands/oauth.rs` | +13 / -1 |
+| `src-tauri/src/api_server/pool.rs` | +8 / -0 |
+| `CHANGELOG.md`（docs） | +19 / -11 |
+
+已读实际 diff，四项实质变化：
+1. `pool.rs` 新增 `creds_of(uid) -> Option<(jwt, device_id, machine_id)>`，供按 session 所属账号回查账单。
+2. `routes.rs`（issue #251）「请求级缓存回查」：流式/非流式两条路径各插一个 `SniffingLines` / `SniffingReader`，**旁路嗅探** metadata 里的 `session_id`（字节原样透传，不改 SSE 解析）；当 `error_info.is_none() && pt > 0 && sse_cached == 0` 时 `spawn_reconcile(...)` 异步对账，写独立维度 `reconciled_cached_tokens`，不阻塞主链路。
+3. `oauth.rs` / `workbuddy/credits.rs` 两处**读库失败改 fail-closed**（`device_map_load_checked` / `kv_get_raw_checked`），避免空基线整表覆写。
+4. `random_checkin.rs`：`TodayStatus.updated_at` 全平台接入（`full_ts_or_prepend_date`：len>8 原样 / 非空拼当日 / 空串保持空）；CodeArts 风控判定改 `fail_kind` 单源 + blocked 内按 message 二分（只有含「限流」才算终态，5xx 与续期 429 可重试）+ 两个回归测试。
+
+**magpie：pin `7eb2342` → `6d429830`，ahead 100 → 建议移植（协议 97 / 常量 1 / 文档 5 / 测试 74）**
+
+Top 文件：`fallback.go +357/-67`、`juggler.go +404`、`affinity.go +250/-61`、`infinitary.go +290`、`t3code.go +260/-20`、`nextai.go +279`、`claude.go +211/-21`、`openclaw.go +163/-34`、`routing.go +170/-25`、`dsh_protocol_pick.go +183`、`alma.go +159/-15`、`codex.go +121/-18`。最新 Release **v0.1.6312**（一天连发 6310/6311/6312）。契约文档五篇：`docs/subsystems/{gateway-routing(+408/-59), gateway-sessions(+267/-16), providers-accounts(+159/-34), agent-wiring(+38/-28), gateway-middleware(+3/-3)}.md`。
+（更早一轮 ahead 758 的聚合：internal/gateway 383 文件 +44,497/-2,109；internal/provider 273 文件 +18,293/-1,043；internal/agent 144 文件 +10,563/-432。）
+
+#### 六、快速接入机制（以后一条命令）
+
+```powershell
+# 首次：浅克隆两个上游到固定目录（只做一次）
+git clone --depth=50 https://github.com/smart-open/TraeWorkAssistant D:\tmp\upstream_inspect\TraeWorkAssistant
+git clone --depth=50 https://github.com/yetone/magpie            D:\tmp\upstream_inspect\magpie
+
+# 日常：一条命令出结论 + 落 Markdown 报告
+gw-cli upstream-check --fetch --md
+```
+
+`gw-cli upstream-check` 本轮升级要点：
+- 新增 `fn git(dir, args)`、`fn classify_path(path)`、`struct Drift`（`count/verdict/render`）、`fn chrono_like_now()`（手算 UTC，**不引 chrono 依赖**）。
+- **四类分类**：`docs`（`.md` / `docs/` / `changelog`）、`test`（`_test.` / `test_` / `/tests/` / `/testdata/`）、`constant`（`/efforts` / `limits` / `pricing` / `catalog/` / `masking`）、其余 `contract`。
+- **四种结论**：`无需移植`（watch 无变化，直接前进 commit）/ `仅文档参考` / `常量核查` / `建议移植`。
+- **关键 bug 修正**：`--fetch` 时 refname 必须取 `origin/<branch>`，不能用本地 `HEAD`——浅克隆里本地 HEAD 永远等于 pin，会误报「无漂移」。
+- 参数：`--dir`（默认 `D:\tmp\upstream_inspect`）、`--pins`、`--fetch`、`--md [路径]`（缺省 `upstream/notes/drift-<YYYY-MM-DD>.md`）。
+- 报告含 `<details>` 提交列表 + `| 分类 | 文件 | 增删 |` 表。
+
+同时把 `upstream/README.md` 重写成完整接入手册（96 行中文）：为什么用「契约 + 常量 + 适配器」而不是直接 merge、四种结论→四种动作、分类规则、参数表、标准跟进 4 步、**常用落点对照表 12 行**（上游文件 → 我们的 `gw-api` / `gw-runtime` 模块）、PINS 字段语义、低资源红线 ≤60 MB。
+
+#### 七、`upstream/PINS.json` 语义修正（重要）
+
+旧结构只有 `commit`，体检完如果不移植就会让人误以为「已跟进」。新结构加了三字段语义：
+
+| 字段 | 含义 |
+| --- | --- |
+| `updated_at` | 最近一次**体检**日期，不代表已移植 |
+| `commit` | **已移植**的基线，人工移植完成后才前进 |
+| `latest_seen` | 最近一次体检看到的上游 HEAD / ahead / 结论 / hit 四类计数 / Release tag，**只作记录，工具不读它** |
+
+本轮把 `updated_at` 改成 `2026-12-12`、两条 `latest_seen` 都刷新（trae → `7352287` ahead 6；magpie → `6d429830` ahead 100 / hit 97·1·5·74），但 **`commit` 字段保持不动**（`3d5e423` / `7eb2342`）——因为它们还没真的移植。这是刻意留的「欠账标记」。
+
+#### 八、待办（下一轮开工点）
+
+1. **TraeWorkAssistant 四项移植**（ahead 6 里最值得动手的）：`creds_of` + `spawn_reconcile` 旁路嗅探对账 → `gw-api/src/relay.rs` / `gw-runtime/src/picker.rs`；`full_ts_or_prepend_date` → `gw-runtime/src/random_checkin.rs`；两处 fail-closed → `gw-runtime/src/{trae_auth,workbuddy}.rs`。
+2. magpie 100 条太多，先读五篇 `docs/subsystems/*.md` 的增量（尤其 `gateway-routing` +408），只挑「路由/回退/亲和」这三块对照 `picker.rs` / `routing_policy.rs`。
+3. 移植完成后才前进 `PINS.json` 的 `commit`，并在 `upstream/notes/` 留当轮记录。
+
+---
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

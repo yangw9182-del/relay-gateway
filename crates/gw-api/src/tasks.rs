@@ -157,7 +157,6 @@ fn spawn_reload(ctx: Ctx) {
         let mut tick = tokio::time::interval(Duration::from_secs(5));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut n_ticks: u64 = 0;
-        let mut last_req_total: u64 = 0;
         loop {
             tick.tick().await;
             n_ticks = n_ticks.wrapping_add(1);
@@ -174,18 +173,19 @@ fn spawn_reload(ctx: Ctx) {
             //     工作集撑到几十 MB，而转发计数器恒为 0，"流量停滞"分支永远不触发。
             //     此时每 5 秒标记一次可回收页面（`SetProcessWorkingSetSize` 只置标志，
             //     几乎不耗 CPU），把空载水位压回 5 MB 量级。
-            //  2. 之后维持原逻辑：有过流量并转为空闲 25 秒以上，每 ~60s 回收一次。
+            //  2. 之后维持原逻辑：有过流量并转为空闲 20 秒以上，每 30 秒回收一次。
+            //     回收只是给页面打可回收标记，代价近乎为零，所以宁可勤一点——
+            //     面板挂机时任务管理器里看到的常驻内存能稳定压下去。
             let total = ctx.state.req_ok.load(Ordering::Relaxed)
                 + ctx.state.req_fail.load(Ordering::Relaxed);
             if total == 0 {
                 if n_ticks <= 24 {
                     crate::app::trim_working_set();
                 }
-            } else if n_ticks % 12 == 0 {
+            } else if n_ticks % 6 == 0 {
                 let now_ms = gw_runtime::state::now_millis();
                 let last_client = ctx.state.last_client_ts.load(Ordering::Relaxed);
-                if total != last_req_total && now_ms.saturating_sub(last_client) > 25_000 {
-                    last_req_total = total;
+                if now_ms.saturating_sub(last_client) > 20_000 {
                     crate::app::trim_working_set();
                 }
             }

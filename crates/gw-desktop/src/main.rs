@@ -26,6 +26,10 @@ use tauri::{Emitter, Manager};
 const APP_TITLE: &str = "Relay Gateway";
 const DEFAULT_PORT: u16 = 8788;
 
+/// 主窗口当前是否可见。隐藏到托盘后，后台线程才会周期性回收空闲工作集；
+/// 窗口可见时前端每 10s 会拉一次 stats，回收收益低、反而增加页面抖动，故不动。
+static WINDOW_VISIBLE: AtomicBool = AtomicBool::new(true);
+
 /// 桌面端同样用 mimalloc：Tauri 前端 + 后台内核同进程，堆更省更稳。
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -301,6 +305,7 @@ fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
+        WINDOW_VISIBLE.store(true, Ordering::Relaxed);
         if let Some(st) = app.try_state::<DesktopState>() {
             if st.maximized_before_hide.swap(false, Ordering::Relaxed) {
                 let _ = window.unmaximize();
@@ -319,6 +324,7 @@ fn hide_main_window(app: &tauri::AppHandle) {
             st.maximized_before_hide.store(max, Ordering::Relaxed);
         }
         let _ = window.hide();
+        WINDOW_VISIBLE.store(false, Ordering::Relaxed);
         gw_api::app::trim_working_set();
     }
 }
@@ -473,11 +479,17 @@ fn open_config_dir(state: tauri::State<'_, DesktopState>) -> Result<(), String> 
 
 fn main() -> anyhow::Result<()> {
     tune_mimalloc();
-    // 限制 WebView2 V8 堆上限与非必要后台特性，降低桌面端常驻内存与后台 CPU
+    // 限制 WebView2 V8 堆上限与非必要后台特性，降低桌面端常驻内存与后台 CPU。
+    //  - max-old-space-size：老生代上限（本项目前端只有几百 KB 代码，96MB 足够）
+    //  - max-semi-space-size：新生代减半，减少保留的年轻代页面
+    //  - disk-cache-size：HTTP 磁盘缓存压到 32MB（面板本身不走网络资源）
+    //  - CalculateNativeWinOcclusion 关掉：省一次窗口遮挡计算
     if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
         std::env::set_var(
             "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-            "--js-flags=--max-old-space-size=96 --disable-features=msSmartScreenProtection,Translate,CalculateNativeWinOcclusion",
+            "--js-flags=--max-old-space-size=96 --max-semi-space-size=6 \
+             --disk-cache-size=33554432 \
+             --disable-features=msSmartScreenProtection,Translate,CalculateNativeWinOcclusion",
         );
     }
     let exe_dir = base_dir();
@@ -607,6 +619,17 @@ fn main() -> anyhow::Result<()> {
     };
 
     let start_hidden = std::env::args().any(|a| a.eq_ignore_ascii_case("--hidden"));
+    // 隐藏到托盘时定时通知系统回收空闲页：Trim 只打可回收标记、代价近乎为零，
+    // 但能让「后台挂机」时任务管理器里的常驻内存持续走低。
+    // 窗口可见时不打扰（前端每秒级轮询会让页面刚被裁掉又立刻重入，反而抖动）。
+    WINDOW_VISIBLE.store(!start_hidden, Ordering::Relaxed);
+    #[cfg(windows)]
+    std::thread::spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        if !WINDOW_VISIBLE.load(Ordering::Relaxed) {
+            gw_api::app::trim_working_set();
+        }
+    });
     let desktop_state = DesktopState {
         ctx,
         listen,
@@ -725,6 +748,7 @@ fn main() -> anyhow::Result<()> {
             if hidden {
                 if let Some(w) = app.get_webview_window("main") {
                     let _ = w.hide();
+                    WINDOW_VISIBLE.store(false, Ordering::Relaxed);
                     gw_api::app::trim_working_set();
                 }
             }

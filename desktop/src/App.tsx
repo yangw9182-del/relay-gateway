@@ -62,10 +62,11 @@ export default function App() {
   const [miniMode, setMiniMode] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [ready, setReady] = useState(false);
-  /** 轮询间隔（毫秒），可配 3/5/10/30s；localStorage 持久化 */
+  /** 轮询间隔（毫秒），可配 3/5/10/30s；localStorage 持久化。
+   *  默认 10s：空载面板看数字并不需要 5s 一跳，降频能直接省掉一半唤醒与渲染。 */
   const [pollMs, setPollMs] = useState<number>(() => {
     const n = Number(localStorage.getItem('rg.poll') || 0);
-    return [3000, 5000, 10000, 30000].includes(n) ? n : 5000;
+    return [3000, 5000, 10000, 30000].includes(n) ? n : 10000;
   });
   const changePoll = useCallback((ms: number) => {
     setPollMs(ms);
