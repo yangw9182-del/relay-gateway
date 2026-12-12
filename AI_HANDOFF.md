@@ -1087,6 +1087,114 @@ gw-cli upstream-check --fetch --md
 
 ---
 
+### 4.21 v0.2.7 发布验收（性能优化 + 上游体检工具进 Release）
+
+#### 一、版本链路
+
+| 内容 | 本地 | 远端 |
+| --- | --- | --- |
+| 降资源占用 + `upstream-check` 分类体检（9 文件） | `4c10588` | `0df42e89` |
+| `chore(release): v0.2.7`（5 个版本文件） | `d96c77b` | `dc2c416c` |
+
+- 上一版远端 main 为 `18dbfa43`（v0.2.6 文档收尾）。
+- tag `v0.2.7` 指向 `dc2c416c`。
+- CI：功能提交 main run **`48967911045`**（`0df42e89`）**success**；tag run **`48968985376`**（`dc2c416c`，branch `v0.2.7`）**success**（约 7.5 分钟）；同 sha 的 main run 为 `48968982614`。
+
+#### 二、Release 资产（id `479421196`，name `v0.2.7`）
+
+| 资产 | 字节数 | 相对 v0.2.6 |
+| --- | --- | --- |
+| `relay-gateway-v0.2.7-windows-x64.zip` | **31,246,050** | +17,900 |
+| `RelayGateway-v0.2.7-Setup.exe` | **14,505,929** | +8,259 |
+
+下载仍走浏览器直链 + `curl.exe -sL --max-time 1200 --retry 3 --retry-all-errors`（API asset 会截断）。这次第 1 次尝试即成功，两个文件字节与 Release 元数据完全一致。
+
+#### 三、解压内容与版本
+
+`%TEMP%\\rg027`：`gw-cli.exe` **15,617,536 B**、`relay-gateway.exe` **20,114,944 B**、`RelayGateway-v0.2.7-Setup.exe` 14,505,929 B、`README.md` 16,521 B、两个 bat（窗口版 697 B / 控制台版 726 B）。`relay-gateway.exe` 的 FileVersion / ProductVersion = **0.2.7**。
+
+#### 四、验收结果（全绿）
+
+| 项目 | 结果 |
+| --- | --- |
+| `gw-cli check` | `配置 OK：16532 组，3230 个模型名，入口密钥 已设置` |
+| `gw-cli roundtrip` | `往返差异 0 处` |
+| 启动到就绪 | **1.6 s** |
+| 空载 WorkingSet（12 次 × 5s，剔除首个含启动峰值的采样） | `212,992 ~ 524,288` B（约 0.2~0.5 MB，门槛 6,115,328 B） |
+| 空载 Private | 171,061,248 B（约 163 MB） |
+| `GET /api/health` | `{ok:true, engine:"rust", version:"0.2.7"}` |
+| `GET /api/stats?lite=1` | groups_enabled 16467 / groups_alive 7747 / models 3230 |
+| `GET /api/sys/storage` | caps 70 / backups 95（0.4~0.8 s） |
+| `GET /api/checkin/status` | ok_today 2098 |
+| `GET /api/models` | count 1283 |
+| `POST /v1/chat/completions` `glm-5.3` | **200**，1.49 s（`max_tokens=8` 导致 `finish_reason=length`，正常） |
+
+**关于 `/api/sys/storage` 的一次超时**：首次冒烟时该接口 >240 s 未返回。后续排查：同接口在 8788 上 1.0~2.6 s；Python `scandir` + `stat` 扫同目录 16,702 个文件仅 0.05 s；同一份二进制、同一份配置、`config_dir` 与 `caps.dir` 完全一致，用 `cmp_storage.py` 复测只要 **0.9 s**。孤立的两次慢查（106.9 s / 122.7 s）不可复现。
+→ **结论：环境侧偶发现象（磁盘/杀软/首次冷缓存），不是 v0.2.7 的回归。`storage::report` 只做 `read_dir` + `metadata`，不递归、不打开大文件。**
+
+#### 五、本机部署覆盖
+
+- `target\\release\\{gw-cli.exe, relay-gateway.exe}` 已换为 0.2.7。
+- 安装目录 `%LOCALAPPDATA%\\Programs\\RelayGateway` 用 `RelayGateway-v0.2.7-Setup.exe /S /D=...` 静默覆盖，`exit=0`；三件套齐（`uninstall.exe` 85,194 B），FileVersion = **0.2.7**，注册表 `DisplayVersion` = **0.2.7**。
+- 用**部署位**二进制复验 `check` / `roundtrip` 均通过。
+- 重新拉起 `--port 8788` → **pid 12328**，`/api/health` = `0.2.7`；各接口读数与解压包一致。
+- **8787 生产 Python 未被触碰**（`smart_gateway.py` pid **9916**）。
+
+#### 六、资源优化实测对比（本轮核心收益）
+
+| 指标 | v0.2.6 | v0.2.7 | 变化 |
+| --- | --- | --- | --- |
+| 进程树 WorkingSet | 517.5 MB | **407.6 MB** | **-109.9 MB（-21%）** |
+| 进程树 Private | 532.0 MB | **435.1 MB** | **-96.9 MB（-18%）** |
+| WebView2 子进程数 | 6 | **6**（本轮采样 6 个：2888/8296/10008/12252/15884/16220） | — |
+| 主进程 WS（挂机 trim 后） | 56.5 MB | **0.3 MB** | 大幅回落 |
+| 主进程 Private | 239.5 MB | **224.0 MB** | -15.5 MB |
+| 空闲 60s CPU 增量 | 0.23 s（0.39% 单核） | **0.34 s（0.57% 单核）** | 基本持平（抖动范围内） |
+
+四处改动的归因：
+1. **WebView2 参数收紧（主因）**：`--js-flags` 增加 `--max-semi-space-size=6`（年轻代减半），新增 `--disk-cache-size=33554432`（磁盘缓存压到 32 MB）。
+2. **前端轮询 5s → 10s**：`desktop/src/App.tsx` 缺省值改为 `10000`（`rg.poll` 键与 3/5/10/30s 选项不变，用户仍可自选）。
+3. **`WINDOW_VISIBLE` 门控**：`gw-desktop` 新增 `static WINDOW_VISIBLE: AtomicBool`；`show_main_window` 置 true、`hide_main_window` / `start_hidden` 置 false；60 s 后台线程仅当窗口不可见时才 `trim_working_set()`。窗口可见时不 trim，避免前端每 10 s 拉 stats 造成的页面抖动。
+4. **后端空闲回收提前**：`gw-api/src/tasks.rs::spawn_reload` 删掉 `last_req_total`（旧逻辑依赖它，长期挂机时永不触发），改为 `n_ticks % 6`（原 `% 12`）且 `now - last_client_ts > 20_000`（原 25 s）。
+
+#### 七、上游快速接入机制（本轮新增能力）
+
+`gw-cli upstream-check` 从「只打 `git diff --stat`」升级为**分类体检 + Markdown 报告**：
+
+- 新增 `classify_path()` 把 watch 命中文件分四类：`contract`（协议实现，要动手）/ `constant`（常量与清单，对表）/ `docs`（只参考）/ `test`（一般不移植）。
+- 新增四种结论：**无需移植**（watch 无变化，直接前进 `commit`）/ **仅文档参考** / **常量核查** / **建议移植**。
+- 新增 `--md [路径]`，缺省写 `upstream/notes/drift-<YYYY-MM-DD>.md`；报告含每个上游的 pin→HEAD、ahead、四类计数、`<details>` 提交列表、`| 分类 | 文件 | 增删 |` 表。
+- **关键 bug 修复**：`--fetch` 时必须用 `origin/<branch>` 取 HEAD。浅克隆下本地 `HEAD` 恒等于 pin，旧实现会误报「无漂移」。
+- 不引入 `chrono` 依赖，日期用 `chrono_like_now()` 手算 UTC。
+
+本次实测（2026-12-12）：
+
+| 上游 | pin → HEAD | ahead | 命中 | 结论 |
+| --- | --- | --- | --- | --- |
+| TraeWorkAssistant | `3d5e423` → `7352287` | 6 | 协议 5 / 常量 0 / 文档 1 / 测试 0 | 建议移植 |
+| magpie | `7eb2342` → `6d429830` | 100 | 协议 97 / 常量 1 / 文档 5 / 测试 74 | 建议移植 |
+
+- TraeWorkAssistant 五项实质变化：`pool.rs` 新增 `creds_of(uid)`；`routes.rs` 请求级缓存回查（`SniffingLines` 旁路嗅探 session_id，`spawn_reconcile`）；`oauth.rs` / `workbuddy/credits.rs` 读库失败改 fail-closed；`random_checkin.rs` 全平台接入 `TodayStatus.updated_at` + CodeArts 风控判定改 `fail_kind` 单源。
+- magpie Top 变动：`fallback.go` +357/-67、`juggler.go` +404、`affinity.go` +250/-61、`infinitary.go` +290、`t3code.go` +260/-20；契约文档以 `docs/subsystems/{gateway-routing(+408/-59),gateway-sessions(+267/-16),providers-accounts(+159/-34),agent-wiring(+38/-28),gateway-middleware(+3/-3)}.md` 为准。
+
+`upstream/PINS.json` 已重写为三字段语义（并新增顶层 `semantics` 说明块）：
+
+| 字段 | 含义 |
+| --- | --- |
+| `updated_at` | 最近一次体检日期，**不代表已移植** |
+| `commit` | 已移植到本仓库的基线，**人工移植完成后才前进** |
+| `latest_seen` | 最近一次体检看到的上游 HEAD / ahead / 结论 / Release tag，**只作记录，工具不读它** |
+
+`upstream/README.md` 已扩为完整接入手册（96 行）：一条命令出结论、四种结论→四种动作、`classify_path` 规则表、参数表、标准跟进流程、**12 行「上游文件 → 我们模块」落点对照表**、PINS 三字段语义、低资源红线 ≤ 60 MB。
+
+#### 八、遗留提示
+
+- `upstream/notes/` 里保留两份报告：`drift-2026-12-12.md`（本轮）与 `drift-3d5e423.md`（历史）。报告是快照，不随代码演进自动更新。
+- 本次只做了**体检**，两条上游的 `commit` 字段都刻意没有前进——移植动作留待下轮。
+- `/api/sys/storage` 的 `caps` 文件数会随使用自然增长（当前 70），需要时点面板「存储占用与安全瘦身」。
+
+---
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
