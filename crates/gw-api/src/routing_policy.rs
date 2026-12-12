@@ -150,7 +150,8 @@ impl RoutingPolicyStore {
         }
         if custom {
             let text = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-            std::fs::write(&self.path, text).map_err(|e| format!("保存 routing_policy.json 失败: {e}"))?;
+            gw_runtime::registry::atomic_write(&self.path, text.as_bytes())
+                .map_err(|e| format!("保存 routing_policy.json 失败: {e}"))?;
         } else if self.path.exists() {
             let _ = std::fs::remove_file(&self.path);
         }

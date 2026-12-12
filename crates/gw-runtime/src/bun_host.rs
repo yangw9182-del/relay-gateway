@@ -182,8 +182,9 @@ impl BunPluginHost {
             return Ok(());
         }
         std::fs::create_dir_all(&self.cfg_dir).map_err(|e| e.to_string())?;
-        std::fs::write(&p, serde_json::to_string_pretty(&cfg).unwrap_or_default())
-            .map_err(|e| e.to_string())?;
+        let txt = serde_json::to_string_pretty(&cfg)
+            .map_err(|e| format!("序列化 bun_plugins.json 失败: {e}"))?;
+        crate::registry::atomic_write(&p, txt.as_bytes()).map_err(|e| e.to_string())?;
         self.enabled.store(has_active, Ordering::Release);
         *self.cfg.lock() = if has_active { Some(cfg) } else { None };
         Ok(())

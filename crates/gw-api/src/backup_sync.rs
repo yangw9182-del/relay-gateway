@@ -143,7 +143,9 @@ pub fn import_encrypted_bundle(
             continue;
         }
         if let Some(txt) = val.as_str() {
-            std::fs::write(cfg_dir.join(name), txt).map_err(|e| e.to_string())?;
+            // 恢复是「用云端内容覆盖本地正式文件」，绝不能写出半截内容。
+            gw_runtime::registry::atomic_write(&cfg_dir.join(name), txt.as_bytes())
+                .map_err(|e| format!("恢复 {name} 失败: {e}"))?;
             restored.push(name.clone());
         }
     }

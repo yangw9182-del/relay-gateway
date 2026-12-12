@@ -176,7 +176,8 @@ pub fn switch_ide_account(ctx: &Ctx, ide: &str, provider: &str, account_id: &str
                 "name": acct.label,
                 "machine_id": acct.account_id,
             });
-            std::fs::write(&p, serde_json::to_string_pretty(&doc).unwrap_or_default()).map_err(|e| e.to_string())?;
+            let txt = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
+            gw_runtime::registry::atomic_write(&p, txt.as_bytes()).map_err(|e| e.to_string())?;
             Ok(json!({"ok": true, "written": p.display().to_string(), "account": acct.label}))
         }
         _ => {
@@ -236,16 +237,25 @@ fn patch_json_file<F>(path: &Path, f: F) -> Result<(), String>
 where
     F: FnOnce(&mut serde_json::Map<String, Value>),
 {
+    // 这两步都必须 fail-closed：`storage.json` 是 IDE 自己的状态库（登录态、
+    // 工作区、历史记录都在里面），把它解析失败当空对象再整文件覆写，等于
+    // 抹掉用户整个 IDE 状态。所以只有「文件不存在」才从空对象起步。
     let mut val = if path.is_file() {
-        let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-        serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({}))
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("读取 {} 失败（已放弃写入）: {e}", path.display()))?;
+        if raw.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str::<Value>(&raw)
+                .map_err(|e| format!("解析 {} 失败（已放弃写入，原文件保留）: {e}", path.display()))?
+        }
     } else {
         json!({})
     };
     let obj = val.as_object_mut().ok_or("目标文件顶层不是 JSON 对象")?;
     f(obj);
     let txt = serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?;
-    std::fs::write(path, txt).map_err(|e| e.to_string())
+    gw_runtime::registry::atomic_write(path, txt.as_bytes()).map_err(|e| e.to_string())
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -402,5 +412,34 @@ mod tests {
         let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.to_string().as_bytes());
         let parsed = parse_ccswitch_uri(&format!("ccswitch://v1/import?payload={b64}")).unwrap();
         assert_eq!(parsed["groups"][0]["gid"], "demo");
+    }
+
+    /// IDE 的 storage.json 不可解析时必须放弃写入：旧写法会拿空对象整文件覆写，
+    /// 把用户整个 IDE 状态库（登录态、工作区、历史）抹掉。
+    #[test]
+    fn patch_json_file_refuses_to_clobber_unparsable_json() {
+        let dir = std::env::temp_dir().join(format!("rg-switch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("storage.json");
+        let broken = b"{\"relay\": {\"partial\": ";
+        std::fs::write(&p, broken).unwrap();
+
+        let r = patch_json_file(&p, |o| {
+            o.insert("relay.activeAccount".into(), json!({"label": "x"}));
+        });
+        assert!(r.is_err(), "解析失败必须返回错误");
+        assert_eq!(std::fs::read(&p).unwrap(), broken, "原文件不得被覆写");
+
+        // 正常路径仍然要能创建并写入
+        let p2 = dir.join("fresh.json");
+        patch_json_file(&p2, |o| {
+            o.insert("k".into(), json!(1));
+        })
+        .unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&p2).unwrap()).unwrap();
+        assert_eq!(v["k"], 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

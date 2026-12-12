@@ -175,7 +175,7 @@ impl EcosystemStore {
             let p = home.join(dir);
             if p.exists() && !combined.is_empty() {
                 let target = p.join("AGENTS.relay.md");
-                if std::fs::write(&target, &combined).is_ok() {
+                if gw_runtime::registry::atomic_write(&target, combined.as_bytes()).is_ok() {
                     synced.push(target.display().to_string());
                 }
             }

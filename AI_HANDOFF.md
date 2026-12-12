@@ -1715,6 +1715,53 @@ zip 内 6 条目：`gw-cli.exe` 15,650,304 / `relay-gateway.exe` 20,143,616（Fi
 - 损坏文件一律「另存 `*.corrupt.<时间戳>` 再降级运行」，**绝不静默丢弃**。
   这条与 `checkin.rs` 的历史事故护栏（4158 站被写成 139 站）是同一原则。
 
+## 4.29 fail-closed 加固第二批：把剩下的裸写全部清掉
+
+> §4.28 修的是「读基线失败仍整表覆写」的主干路径。这一轮用
+> `rg "unwrap_or_default\(\)"` 与 `rg "std::fs::write\("` 做一遍全仓清剿，
+> 又挖出 6 处同类问题 —— 每一处都能在真实场景下抹掉用户数据。
+
+### 4.29.1 本轮修的 6 处
+
+| 文件 | 原写法（危险） | 现写法 |
+| --- | --- | --- |
+| `gw-api/src/switcher.rs` `patch_json_file` | `serde_json::from_str(..).unwrap_or_else(\|_\| json!({}))` —— IDE 的 `storage.json` 一旦解析失败就**拿空对象整文件覆写，抹掉用户整个 IDE 状态库**（登录态/工作区/会话历史/插件配置） | 文件不存在才从空对象起步；`read_to_string` 错误与非空解析失败都 `Err("…已放弃写入，原文件保留")`；写盘改 `atomic_write` |
+| `gw-api/src/switcher.rs` qoder `auth.json` | `fs::write(&p, to_string_pretty(&doc).unwrap_or_default())` —— 序列化失败写空文件，qoder 登录态直接清零 | `to_string_pretty` 的 `map_err` 上抛 + `atomic_write` |
+| `gw-api/src/routing_policy.rs` `save` | `fs::write(&self.path, text)`，写到一半崩就是半截 JSON，下次启动路由策略整份失效 | `atomic_write(...).map_err("保存 routing_policy.json 失败")` |
+| `gw-runtime/src/bun_host.rs` `save_config` | `fs::write(&p, to_string_pretty(&cfg).unwrap_or_default())` —— 同上，插件清单被写成空文件后 Bun 侧全部插件消失 | `to_string_pretty` 上抛 + `atomic_write` |
+| `gw-runtime/src/checkin.rs` `save()` 护栏 | `serde_json::from_slice(&raw).unwrap_or_default()` —— **旧状态解析失败时 `old_count=0`，那条「新状态站数不得少于旧状态一半」的护栏静默失效**，接着被新状态覆盖。这正是历史上 4158 站被写成 139 站的同类事故路径 | 改为 `Option<CheckinState>`；解析失败先另存 `checkin_state.json.corrupt.<ts>` 并打日志「本次按空历史继续（护栏不生效）」，再取 `unwrap_or(0)` |
+| `gw-api/src/backup_sync.rs` 恢复 + `gw-api/src/ecosystem.rs` 指令同步 | 都是 `fs::write` 直写正式文件；恢复路径是**用云端内容覆盖本地配置**，写半截等于把可用配置变砖 | 两处都改 `atomic_write`，恢复失败显式报 `恢复 {name} 失败` |
+
+### 4.29.2 新增测试（gw-api：48 → 49）
+
+- `switcher::tests::patch_json_file_refuses_to_clobber_unparsable_json` —— 写半截
+  `{"relay": {"partial": ` 后调用 `patch_json_file`，断言返回 `Err` 且**原文件逐字节不变**；
+  同时覆盖正常路径（目标文件不存在时能创建并写入 `{"k":1}`）。
+
+### 4.29.3 验证
+
+| 项 | 结果 |
+| --- | --- |
+| `cargo check -p gw-api -p gw-runtime` | 通过，无新增 warning |
+| `cargo test -p gw-api` | **49 passed / 0 failed**（`switcher::tests` 三个全 ok） |
+| `cargo test --workspace --all-targets` | 49 / 4 / 34 / 23 / 44 全绿，0 failed |
+| `cargo clippy -p gw-api -p gw-runtime --all-targets` | 改动文件仅剩历史既有 lint（`checkin.rs:258` field-assignment、`checkin.rs:373` 与 `routing_policy.rs:309` 可 derive） |
+| `gw-cli check` | `配置 OK：16532 组，3230 个模型名，入口密钥 已设置`，exit=0 |
+| `gw-cli roundtrip` | `往返差异 0 处`，exit=0 |
+
+同批次的 CI：run **#84**（`head_sha=fdad3fda`，即 §4.28 那笔提交）**completed / success**。
+
+### 4.29.4 口径补充
+
+§4.28.4 的四条口径继续有效，再补两条本轮踩出来的：
+
+- **凡是「读取 → 修改 → 整文件写回」的，读取和写入两端都不能裸奔**。只修写端不够：
+  读端 `unwrap_or_default()` 会让「拒绝写」的保护失效（因为基线被当成空的了），
+  `checkin.rs` 的护栏就是这个教训。
+- **`json!({})` / `DocumentMut::new()` / `Secrets::new()` 这类空值兜底，只能用在
+  「文件确实不存在」这一种情况下**。凡是「文件存在但读不出来」，都要当成硬错误上抛，
+  让用户看见失败，而不是让程序悄悄重建一个空的。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

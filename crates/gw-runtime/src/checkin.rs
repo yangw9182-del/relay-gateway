@@ -647,8 +647,20 @@ impl StateStore {
             // 小文件（几百字节）里不可能是几百个站，读它没意义；其余都要比对。
             if meta.len() > 1024 {
                 if let Ok(raw) = std::fs::read(&self.path) {
-                    let old: CheckinState = serde_json::from_slice(&raw).unwrap_or_default();
-                    let old_count = old.total();
+                    // 旧状态解析不了时无法比对（old_count 只能是 0，护栏等于失效），
+                    // 但更要紧的是不能让它被新状态默默盖掉 —— 先把旧文件另存一份。
+                    let old: Option<CheckinState> = serde_json::from_slice(&raw).ok();
+                    if old.is_none() {
+                        let keep = self
+                            .path
+                            .with_extension(format!("corrupt.{}", now_secs()));
+                        let _ = std::fs::write(&keep, &raw);
+                        eprintln!(
+                            "签到状态解析失败，已另存 {}，本次按空历史继续（护栏不生效）",
+                            keep.display()
+                        );
+                    }
+                    let old_count = old.map(|s| s.total()).unwrap_or(0);
                     if old_count > 200 && new_count * 10 < old_count * 6 {
                         let reject = self
                             .path
