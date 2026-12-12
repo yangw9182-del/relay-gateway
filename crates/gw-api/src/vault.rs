@@ -197,24 +197,58 @@ impl VaultStore {
         Some(secrets)
     }
 
+    /// 严格读取：**写路径专用**，区分「还没有保险库」与「有但读不出来」。
+    ///
+    /// `load()` 把两种情况都折成 `None`，过去 `set()/delete()` 用
+    /// `load().unwrap_or_default()` 起步再整表覆写 —— 一旦 `vault.bin` 损坏、
+    /// DPAPI 换了用户、AES 密钥派生失败，就会拿空表覆盖掉用户的全部密钥，
+    /// 而且是不可恢复的数据丢失。写路径现在走这里：
+    ///
+    /// * `Ok(empty)` —— 文件不存在（首次写入），从空表起步是正确语义；
+    /// * `Err(原因)` —— 文件存在但解不开/解析失败，**放弃本次写入**，
+    ///   旧文件原样保留，报错交还调用方（UI 会显示为一次失败的写入）。
+    fn load_checked(&self) -> Result<Secrets, String> {
+        if !self.enabled() {
+            // `enabled` 只在 `open_lazy` 与成功写入后置位；文件被外部删掉时
+            // 状态可能还是 true，所以这里再看一眼磁盘。
+            if !self.path.exists() {
+                return Ok(Secrets::new());
+            }
+        }
+        if let Some(c) = self.cache.read().as_ref() {
+            return Ok(c.clone());
+        }
+        let raw = std::fs::read(&self.path).map_err(|e| format!("保险库读取失败：{e}"))?;
+        let plain = unseal(&raw).ok_or("保险库解密失败：文件损坏或不属于当前用户/机器")?;
+        let secrets: Secrets = serde_json::from_slice(&plain)
+            .map_err(|e| format!("保险库内容解析失败：{e}"))?;
+        *self.cache.write() = Some(secrets.clone());
+        Ok(secrets)
+    }
+
     /// 取单条（不存在或未启用返回 None）。
     pub fn get(&self, name: &str) -> Option<String> {
         self.load()?.get(name).cloned()
     }
 
     /// 写入/覆盖一条。返回是否成功。
+    ///
+    /// 走 `load_checked`：**读不出旧内容就拒绝写入**，绝不拿空表把用户密钥
+    /// 整表覆盖（详见 `load_checked` 的注释）。
     pub fn set(&self, name: &str, value: &str) -> Result<(), String> {
         let name = name.trim();
         if name.is_empty() {
             return Err("条目名不能为空".into());
         }
-        let mut secrets = self.load().unwrap_or_default();
+        let mut secrets = self.load_checked()?;
         secrets.insert(name.to_string(), value.to_string());
         self.write_all(&secrets)
     }
 
+    /// 删除一条。同样走 `load_checked`：读不出旧内容时不会误判「删完就空了」
+    /// 而把整个 `vault.bin` 删掉。
     pub fn delete(&self, name: &str) -> Result<(), String> {
-        let mut secrets = self.load().unwrap_or_default();
+        let mut secrets = self.load_checked()?;
         secrets.remove(name);
         if secrets.is_empty() {
             if self.path.exists() {
@@ -239,9 +273,16 @@ impl VaultStore {
         let plain = serde_json::to_vec(secrets).map_err(|e| e.to_string())?;
         let sealed = seal(&plain).ok_or("加密失败：DPAPI 与 AES-GCM 均不可用")?;
         // 先写临时文件再改名：崩溃时不会留下半截保险库，把用户密钥一起毁掉。
+        // Windows 上 rename 到已存在文件会失败，必须走「先删再改名」的原子替换。
         let tmp = self.path.with_extension("bin.tmp");
         std::fs::write(&tmp, &sealed).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &self.path).map_err(|e| e.to_string())?;
+        match std::fs::rename(&tmp, &self.path) {
+            Ok(()) => {}
+            Err(_) => {
+                let _ = std::fs::remove_file(&self.path);
+                std::fs::rename(&tmp, &self.path).map_err(|e| e.to_string())?;
+            }
+        }
         self.enabled.store(true, Ordering::Relaxed);
         *self.cache.write() = Some(secrets.clone());
         Ok(())
@@ -443,6 +484,36 @@ mod tests {
         let raw = std::fs::read(d.join("vault.bin")).unwrap();
         let hay = String::from_utf8_lossy(&raw);
         assert!(!hay.contains("VERY-UNIQUE-PLAINTEXT-42"), "密文里出现了明文");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn corrupted_vault_refuses_write_instead_of_wipe() {
+        let d = tmp_dir("corrupt");
+        let v = VaultStore::open_lazy(&d);
+        v.set("token", "ORIGINAL-SECRET-77").unwrap();
+        let path = d.join("vault.bin");
+        let before = std::fs::read(&path).unwrap();
+
+        // 模拟文件损坏 / 换用户 / 换机器导致解不开
+        let mut broken = before.clone();
+        let n = broken.len();
+        broken[n - 1] ^= 0xFF;
+        std::fs::write(&path, &broken).unwrap();
+
+        let v2 = VaultStore::open_lazy(&d);
+        // 读侧保持宽松：面板展示不中断，只是看见空列表
+        assert_eq!(v2.status()["count"], 0);
+
+        // 写侧必须 fail-closed：报错且**不**覆盖原文件
+        let err = v2.set("another", "x").unwrap_err();
+        assert!(err.contains("解密失败") || err.contains("解析失败"), "err={err}");
+        assert_eq!(std::fs::read(&path).unwrap(), broken, "损坏文件不得被空表覆盖");
+
+        // 删除路径同理：不能误判「删完就空」把文件删掉
+        assert!(v2.delete("token").is_err());
+        assert!(path.exists(), "删除失败时文件必须保留");
+
         let _ = std::fs::remove_dir_all(&d);
     }
 

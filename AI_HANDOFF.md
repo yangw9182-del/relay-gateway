@@ -1644,6 +1644,77 @@ zip 内 6 条目：`gw-cli.exe` 15,650,304 / `relay-gateway.exe` 20,143,616（Fi
 
 - 无阻塞项。后续每新增危险入口，须**同时**加二次确认，避免回退到「裸点击删数据」。
 
+## 4.28 配置写入 fail-closed 加固：宁可拒绝写，不可覆盖丢数据
+
+> 承接第二/三批上游移植。上游 TraeWorkAssistant 这轮的核心修复不是新功能，而是
+> **`device_map_load_checked` / `kv_get_raw_checked` 这类「读基线失败就放弃本次落盘」**。
+> 本地没有 `device_map` / `account_cooldowns` 这两张表（全仓 grep 只命中无关字段），
+> 但那套「宽松读取 + 整表覆写」的写法在本地**七处写盘路径**上同样存在，且真实可触发：
+> 文件被 IDE/杀软独占、JSON 半截、DPAPI 换用户、序列化失败。
+> 本轮把它们全部改成 fail-closed，并把所有整文件写入改为原子替换。
+
+### 4.28.1 修了什么
+
+| 文件 | 原写法（危险） | 现写法 |
+| --- | --- | --- |
+| `gw-api/src/wiring.rs` | `load_stash()` = `read_to_string().ok()...unwrap_or_default()`，读失败/半截即当空 stash，随后 `save_stash` 整份覆写 → **所有客户端接入前的原始备份 + 子密钥记录一次性丢失，断开时再也还原不了用户原生配置** | 新增 `load_stash_checked()`：只有 `NotFound` 才算空，其余错误上抛；`connect_client` / `disconnect_client` 改用它。`load_stash()` 保留给**只读** `scan_clients`（只读路径容忍脏数据，退回未接入视图） |
+| `gw-api/src/wiring.rs` | `patch_codex_files`：`read_to_string(..).unwrap_or_default()` + `parse().unwrap_or_else(|_\| DocumentMut::new())` → 读失败或 TOML 有内容却解析不了时，**拿空文档起步整文件覆写，抹掉用户整份 codex 配置** | 新增 `read_text_or_empty()`（仅 NotFound 返回空）+ 非空却解析失败直接 `Err`，并明确提示「已放弃写入，原文件保留」 |
+| `gw-api/src/wiring.rs` | `write_json_obj` / `config.toml` / `~/.gemini/.env` / `client_stash.json` 用 `fs::write` 直写 | 全部改 `registry::atomic_write`（临时文件 + rename），半截文件会让 Claude/OpenCode/Cline 直接起不来 |
+| `gw-api/src/keys.rs` | `KeyStore::open`：`read().ok().and_then(from_slice.ok()).unwrap_or_default()` → 文件损坏时**静默空库启动**，下一次落盘把用户全部 `ck_` 子 Key 覆写成只剩新加那个 | 解析失败先把原文件另存 `gateway_keys.json.corrupt.<ts>`（逐字节副本）再空启动并打日志，口径同 `checkin.rs` 的 rejected 文件；`save_now` 改原子替换 |
+| `gw-api/src/ops_ext.rs` | `save`：`serde_json::to_string_pretty(&cfg).unwrap_or_default()` → **序列化失败写出空文件**，下次启动告警配置全丢 | 显式 `map_err` 上抛 + 原子替换 |
+| `gw-api/src/callhist.rs` | `set_enabled`：同上 `unwrap_or_default()` + `let _ = fs::write`（失败完全静默） | 显式上抛 + 原子替换 |
+| `gw-api/src/ledger.rs` | `set_enabled` 同上；另 `models_dev_api.json.gz` 用裸 `fs::rename` 覆盖已存在文件，**Windows 上第二次拉取定价目录必失败** | 显式上抛 + 原子替换；gz 覆盖改「先删目标再 rename」 |
+| `gw-api/src/vault.rs` | `set()/delete()` 用 `load().unwrap_or_default()` 起步整表覆写 → 保险库损坏/换机器解不开时，**用空表覆盖用户全部密钥** | 新增 `load_checked()`：`Ok(empty)` 仅限文件不存在，存在但解不开/解析失败一律 `Err` 放弃写入。读侧 `load()` 保持宽松（面板显示空列表而不是报错）。`write_all` 的 rename 也补了 Windows「先删再改名」 |
+| `gw-runtime/src/random_checkin.rs` | `open_lazy` 解析失败静默当无配置 → 下次 `save` 把最近 7 天签到 `records` 整份覆写；`save` 用 `fs::write` | 解析失败先另存 `random_checkin.json.corrupt.<ts>` 再继续；`save` 改原子替换 |
+| `gw-runtime/src/subscriptions.rs` | `save`：`fs::rename(tmp, path)` 覆盖已存在文件，**Windows 上第二次保存订阅配置必失败** | 先删再 rename；`record_outcome` 的写盘也改原子替换 |
+
+### 4.28.2 新增测试（gw-api：44 → 48）
+
+- `wiring::tests::codex_patch_refuses_to_clobber_unparsable_toml` —— 写入非法 TOML 后调用
+  `patch_codex_files`，断言返回 `Err`、**原文件逐字节不变**、`auth.json` 未被创建。
+- `wiring::tests::gemini_env_missing_file_is_not_an_error` —— `.env` 不存在属正常路径，
+  必须创建并写入 `GOOGLE_GEMINI_BASE_URL=` / `GEMINI_API_KEY=` 两行。
+- `keys::tests::corrupt_keyfile_is_backed_up_before_empty_start` —— 写半截 JSON 后
+  `KeyStore::open` 必须空启动、留且仅留一份 `corrupt.*` 副本、副本与原文件逐字节一致。
+- `vault::tests::corrupted_vault_refuses_write_instead_of_wipe` —— 翻转 `vault.bin` 末字节
+  模拟损坏：读侧 `status()["count"]==0` 不中断，写侧 `set()` / `delete()` 都必须 `Err`
+  且**损坏文件保持原样**。
+
+### 4.28.3 验证
+
+| 项 | 结果 |
+| --- | --- |
+| `cargo check -p gw-api -p gw-runtime` | 通过，无新增 warning |
+| `cargo test -p gw-api` | **48 passed / 0 failed** |
+| `cargo test -p gw-runtime` | **44 passed / 0 failed** |
+| `cargo test --workspace --all-targets` | 48 / 4 / 34 / 23 / 44 全绿，0 failed |
+| `cargo clippy -p gw-api -p gw-runtime --all-targets` | 改动文件**无新增** lint；`callhist.rs:212`(`is_multiple_of`)、`callhist.rs:728`、`ledger.rs:752`、`ops_ext.rs:216`(too many args)、`vault.rs:316`(unneeded return) 均为历史既有 |
+| `gw-cli check` | `配置 OK：16532 组，3230 个模型名，入口密钥 已设置`，exit=0 |
+| `gw-cli roundtrip` | `往返差异 0 处`，exit=0 |
+
+8799 debug 实例冒烟（`smoke428.py` / `smoke428b.py`，跑完即删）：
+
+- 启动 8.6 s，`/api/health` = `rust/0.2.10`
+- 只读接口全 200：`/api/sys/storage`、`/api/clients`、`/api/keys`、`/api/vault`、`/api/subs`、
+  `/api/checkin/status`（sites 28809 / state_sites 27742 / ok_today 2098 / failing 263）
+- 真实路由读写回环全 200：`/api/checkin/random`、`/api/usage/ledger`（on→off）、
+  `/api/ops/alerts`（保存→复位）、`/api/calls/history`
+- 保险库回环：`POST /api/vault` 写入 → `names` 含该条目 → 删除后 `enabled:false, count:0`
+- 复位后配置文件全部**不残留**（`ledger_config.json` / `ops_ext.json` / `callhist_config.json` /
+  `client_stash.json` / `gateway_keys.json` / `vault.bin` 均 absent）—— 证明
+  「空配置即删文件」的分支仍按原语义工作，没有因为改成原子写而留下空壳文件。
+
+### 4.28.4 口径说明（给后续 AI）
+
+- **写路径一律 checked，读路径可以宽松**。判断标准：这个函数的返回值后面会不会跟着
+  一次整文件覆写？会 → 用 `*_checked`；不会（纯展示/只读）→ 宽松版即可。
+- **不要再用 `fs::write` 写用户配置或状态**。本仓 `registry::atomic_write` 已处理
+  Windows「rename 到已存在文件失败」的问题；裸 `fs::rename` 覆盖同理，必须「先删再改名」。
+- **不要用 `serde_json::to_string_pretty(..).unwrap_or_default()`** —— 序列化失败会写出空文件，
+  等价于静默清空配置。改成 `map_err`。
+- 损坏文件一律「另存 `*.corrupt.<时间戳>` 再降级运行」，**绝不静默丢弃**。
+  这条与 `checkin.rs` 的历史事故护栏（4158 站被写成 139 站）是同一原则。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

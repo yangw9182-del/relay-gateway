@@ -200,13 +200,38 @@ impl RandomCheckinStore {
         let mut enabled = false;
         let mut loaded = None;
         if path.is_file() {
-            if let Ok(raw) = std::fs::read_to_string(&path) {
-                if let Ok(cfg) = serde_json::from_str::<RandomCheckinConfig>(&raw) {
-                    if cfg.enabled {
-                        enabled = true;
-                        loaded = Some(cfg);
+            match std::fs::read_to_string(&path) {
+                Ok(raw) if raw.trim().is_empty() => {}
+                Ok(raw) => match serde_json::from_str::<RandomCheckinConfig>(&raw) {
+                    Ok(cfg) => {
+                        if cfg.enabled {
+                            enabled = true;
+                            loaded = Some(cfg);
+                        }
                     }
-                }
+                    Err(e) => {
+                        // 解析失败不能静默当「没有配置」：下一次 `save` 会把
+                        // `records`（最近 7 天的签到战绩）整份覆写掉。先另存一份
+                        // 损坏副本再继续，口径同 `checkin.rs` 的 rejected 文件。
+                        let bak = path.with_extension(format!(
+                            "corrupt.{}",
+                            chrono::Local::now().format("%Y%m%d_%H%M%S")
+                        ));
+                        match std::fs::copy(&path, &bak) {
+                            Ok(_) => eprintln!(
+                                "[random_checkin] random_checkin.json 解析失败，已另存 {}: {e}",
+                                bak.display()
+                            ),
+                            Err(ce) => eprintln!(
+                                "[random_checkin] random_checkin.json 解析失败且无法另存（{ce}）: {e}"
+                            ),
+                        }
+                    }
+                },
+                Err(e) => eprintln!(
+                    "[random_checkin] 读取 {} 失败（按空配置运行，本次不改动原文件）: {e}",
+                    path.display()
+                ),
             }
         }
         Self {
@@ -255,7 +280,7 @@ impl RandomCheckinStore {
             std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
         }
         let txt = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-        std::fs::write(&self.path, txt).map_err(|e| e.to_string())?;
+        crate::registry::atomic_write(&self.path, txt.as_bytes()).map_err(|e| e.to_string())?;
         self.enabled.store(on, Ordering::Release);
         *self.data.write() = if on { Some(cfg) } else { None };
         Ok(())

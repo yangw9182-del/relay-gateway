@@ -125,11 +125,36 @@ fn gen_subkey_token(name: &str) -> String {
 impl KeyStore {
     pub fn open(config_dir: &Path) -> Self {
         let path = config_dir.join("gateway_keys.json");
-        let keys = std::fs::read(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_slice::<KeyFile>(&raw).ok())
-            .map(|f| f.keys)
-            .unwrap_or_default();
+        let keys = match std::fs::read(&path) {
+            Ok(raw) if !raw.iter().all(|b| b.is_ascii_whitespace()) => {
+                match serde_json::from_slice::<KeyFile>(&raw) {
+                    Ok(f) => f.keys,
+                    Err(e) => {
+                        // 解析不了就**不能**当空库启动：下一次落盘会把整份子 Key
+                        // 覆写成只剩新加的那一个，用户所有 `ck_` 密钥瞬间失效。
+                        // 先把损坏文件另存一份再空启动 —— 与 `checkin.rs` 里
+                        // 「疑似状态丢失时另存 rejected 文件」同一口径，事后可人工恢复。
+                        let bak = path.with_extension(format!("corrupt.{}", now_secs()));
+                        match std::fs::copy(&path, &bak) {
+                            Ok(_) => eprintln!(
+                                "[keys] gateway_keys.json 解析失败，已另存 {}, 以空库启动: {e}",
+                                bak.display()
+                            ),
+                            Err(ce) => eprintln!(
+                                "[keys] gateway_keys.json 解析失败且无法另存（{ce}），以空库启动: {e}"
+                            ),
+                        }
+                        Vec::new()
+                    }
+                }
+            }
+            Ok(_) => Vec::new(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                eprintln!("[keys] 读取 gateway_keys.json 失败: {e}（以空库启动，暂不落盘）");
+                Vec::new()
+            }
+        };
         Self {
             path,
             keys: Mutex::new(keys),
@@ -344,9 +369,10 @@ impl KeyStore {
             let _ = std::fs::create_dir_all(parent);
         }
         let data = serde_json::to_vec_pretty(&snapshot)?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, data)?;
-        std::fs::rename(&tmp, &self.path)?;
+        // 原子替换（先临时文件再 rename）：直接 fs::write 一次崩溃就可能留下
+        // 半截 JSON，而 `open` 侧遇到半截文件会走「另存 corrupt + 空库」，
+        // 用户的全部子 Key 要人工干预才能救回。
+        gw_runtime::registry::atomic_write(&self.path, &data)?;
         self.dirty.store(false, Ordering::Relaxed);
         Ok(())
     }
@@ -382,6 +408,33 @@ mod tests {
         assert!(!KeyStore::model_allowed(&["gpt-*".into()], "claude-3"));
         assert!(store.toggle(&rec.id, false).unwrap());
         assert!(matches!(store.authenticate(&tok), SubKeyAuth::Invalid));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 半截/损坏的 `gateway_keys.json` 必须另存一份再空启动，绝不能静默丢弃。
+    #[test]
+    fn corrupt_keyfile_is_backed_up_before_empty_start() {
+        let dir = std::env::temp_dir().join(format!("rg_keys_bad_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("gateway_keys.json");
+        std::fs::write(&p, r#"{"keys":[{"id":"k_1""#).unwrap();
+
+        let store = KeyStore::open(&dir);
+        assert!(store.list_redacted().is_empty(), "损坏文件只能空启动");
+
+        let baks: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("corrupt"))
+            .collect();
+        assert_eq!(baks.len(), 1, "必须留一份 corrupt 副本供人工恢复");
+        assert_eq!(
+            std::fs::read_to_string(baks[0].path()).unwrap(),
+            r#"{"keys":[{"id":"k_1""#,
+            "副本必须与原文件逐字节一致"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

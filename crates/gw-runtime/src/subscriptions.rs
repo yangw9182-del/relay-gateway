@@ -463,7 +463,16 @@ impl SubStore {
             let text = serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?;
             let tmp = self.path.with_extension("json.tmp");
             std::fs::write(&tmp, text).map_err(|e| format!("写入 subscriptions.json.tmp 失败: {e}"))?;
-            std::fs::rename(&tmp, &self.path).map_err(|e| format!("提交 subscriptions.json 失败: {e}"))?;
+            // Windows 上「rename 到已存在文件」会直接失败 —— 旧写法导致第二次
+            // 保存订阅配置永远报错。按 registry::atomic_write 的口径先删再改名。
+            match std::fs::rename(&tmp, &self.path) {
+                Ok(()) => {}
+                Err(_) => {
+                    let _ = std::fs::remove_file(&self.path);
+                    std::fs::rename(&tmp, &self.path)
+                        .map_err(|e| format!("提交 subscriptions.json 失败: {e}"))?;
+                }
+            }
         } else if self.path.exists() {
             let _ = std::fs::remove_file(&self.path);
         }
@@ -664,7 +673,7 @@ impl SubStore {
             acc.last_error = err;
         }
         if let Ok(text) = serde_json::to_string_pretty(data) {
-            let _ = std::fs::write(&self.path, text);
+            let _ = crate::registry::atomic_write(&self.path, text.as_bytes());
         }
     }
 

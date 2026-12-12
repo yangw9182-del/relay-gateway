@@ -320,7 +320,11 @@ impl LedgerStore {
             {
                 let _ = std::fs::remove_file(&p);
             } else {
-                let _ = std::fs::write(&p, serde_json::to_string_pretty(&*c).unwrap_or_default());
+                // 序列化失败会写出空文件 → 下次启动账本配置全丢，必须显式上抛。
+                let txt = serde_json::to_string_pretty(&*c)
+                    .map_err(|e| format!("序列化 ledger_config.json 失败: {e}"))?;
+                gw_runtime::registry::atomic_write(&p, txt.as_bytes())
+                    .map_err(|e| format!("写入 ledger_config.json 失败: {e}"))?;
             }
             snapshot = c.clone();
         }
@@ -385,7 +389,16 @@ impl LedgerStore {
                 .map_err(|e| format!("压缩写入失败: {e}"))?;
             enc.finish().map_err(|e| format!("压缩收尾失败: {e}"))?;
         }
-        std::fs::rename(&tmp, &target).map_err(|e| format!("替换目录文件失败: {e}"))?;
+        // Windows 上 rename 到已存在的目标会失败（旧版直接报错，导致第二次
+        // 拉取定价目录永远失败）；与 `registry::atomic_write` 同一处理：
+        // 先删目标再重命名。
+        match std::fs::rename(&tmp, &target) {
+            Ok(()) => {}
+            Err(_) => {
+                let _ = std::fs::remove_file(&target);
+                std::fs::rename(&tmp, &target).map_err(|e| format!("替换目录文件失败: {e}"))?;
+            }
+        }
         if self.is_enabled() {
             let snapshot = self.cfg.read().clone();
             *self.pricing.write() = Some(build_catalog(&self.cfg_dir, &snapshot));

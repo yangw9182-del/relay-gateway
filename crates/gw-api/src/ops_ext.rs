@@ -93,7 +93,10 @@ impl OpsExtStore {
         if let Some(p) = self.path.parent() {
             std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
         }
-        std::fs::write(&self.path, serde_json::to_string_pretty(&cfg).unwrap_or_default())
+        // `unwrap_or_default()` 在序列化失败时会写出**空文件**，下次启动即配置丢失；
+        // 改为显式报错并原子替换。
+        let txt = serde_json::to_string_pretty(&cfg).map_err(|e| format!("序列化 ops_ext.json 失败: {e}"))?;
+        gw_runtime::registry::atomic_write(&self.path, txt.as_bytes())
             .map_err(|e| e.to_string())?;
         *self.cfg.write() = cfg;
         Ok(())

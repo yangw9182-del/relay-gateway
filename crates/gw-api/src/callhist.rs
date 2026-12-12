@@ -101,7 +101,11 @@ impl CallHistStore {
             if !on && c.max_rows == default_max_rows() {
                 let _ = std::fs::remove_file(&p);
             } else {
-                let _ = std::fs::write(&p, serde_json::to_string_pretty(&*c).unwrap_or_default());
+                // 序列化失败会写出空文件 → 下次启动配置全丢，必须显式上抛。
+                let txt = serde_json::to_string_pretty(&*c)
+                    .map_err(|e| format!("序列化 callhist_config.json 失败: {e}"))?;
+                gw_runtime::registry::atomic_write(&p, txt.as_bytes())
+                    .map_err(|e| format!("写入 callhist_config.json 失败: {e}"))?;
             }
         }
         self.enabled.store(on, Ordering::Release);

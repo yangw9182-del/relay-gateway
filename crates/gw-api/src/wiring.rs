@@ -56,12 +56,33 @@ fn stash_path(cfg_dir: &Path) -> PathBuf {
     cfg_dir.join("client_stash.json")
 }
 
-fn load_stash(cfg_dir: &Path) -> ClientStashFile {
+/// 读取 `client_stash.json`：**只有「文件不存在」才算空**，解析失败必须上抛。
+///
+/// 旧实现 `read_to_string(..).ok()...unwrap_or_default()` 会把「文件被独占」
+/// 「JSON 半截」都当成空 stash，紧接着 connect/disconnect 末尾的 `save_stash`
+/// 就把它**整份覆写成空** —— 所有客户端接入前的原始备份与子密钥记录一次性
+/// 丢失，且断开时再也还原不回用户的原生配置。对齐上游 `device_map_load_checked`
+/// 的 fail-closed 口径：读不出来就放弃本次写入。
+fn load_stash_checked(cfg_dir: &Path) -> Result<ClientStashFile, String> {
     let p = stash_path(cfg_dir);
-    std::fs::read_to_string(p)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    let raw = match std::fs::read_to_string(&p) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ClientStashFile::default()),
+        Err(e) => return Err(format!("读取 {} 失败（已放弃本次改动，原文件保留）: {e}", p.display())),
+    };
+    if raw.trim().is_empty() {
+        return Ok(ClientStashFile::default());
+    }
+    serde_json::from_str(&raw)
+        .map_err(|e| format!("解析 {} 失败（已放弃本次改动，原文件保留）: {e}", p.display()))
+}
+
+/// 只读扫描用：失败时当作「没有备份记录」，绝不触发任何写盘。
+///
+/// 与 `load_stash_checked` 的分工是刻意的 —— 只读路径容忍脏数据（退回未接入
+/// 视图总比整块面板报错好），**任何会落盘的路径都必须用 checked 版本**。
+fn load_stash(cfg_dir: &Path) -> ClientStashFile {
+    load_stash_checked(cfg_dir).unwrap_or_default()
 }
 
 fn save_stash(cfg_dir: &Path, stash: &ClientStashFile) -> Result<(), String> {
@@ -76,7 +97,10 @@ fn save_stash(cfg_dir: &Path, stash: &ClientStashFile) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let text = serde_json::to_string_pretty(stash).map_err(|e| e.to_string())?;
-    std::fs::write(&p, text).map_err(|e| format!("保存 client_stash.json 失败: {e}"))
+    // 原子替换：断电/崩溃时宁可留旧文件，也不能留半截 JSON —— 半截文件在
+    // `load_stash_checked` 下会变成硬错误，之后所有客户端接入/断开都会被挡。
+    gw_runtime::registry::atomic_write(&p, text.as_bytes())
+        .map_err(|e| format!("保存 client_stash.json 失败: {e}"))
 }
 
 fn home_dir_resolved() -> PathBuf {
@@ -257,7 +281,7 @@ pub fn connect_client(ctx: &Ctx, id: &str) -> Result<ClientInfo, String> {
     }
 
     let cfg_dir = ctx.config_dir();
-    let mut stash = load_stash(&cfg_dir);
+    let mut stash = load_stash_checked(&cfg_dir)?;
     let base = gateway_http_base(&ctx.listen);
 
     // 若尚未备份，先记录每个目标文件的修改前状态
@@ -321,7 +345,7 @@ pub fn connect_client(ctx: &Ctx, id: &str) -> Result<ClientInfo, String> {
 /// 一键断开客户端：把备份的修改前文件无损恢复（若原文件本不存在则删除），并吊销临时子密钥。
 pub fn disconnect_client(ctx: &Ctx, id: &str) -> Result<ClientInfo, String> {
     let cfg_dir = ctx.config_dir();
-    let mut stash = load_stash(&cfg_dir);
+    let mut stash = load_stash_checked(&cfg_dir)?;
     let Some(entry) = stash.clients.remove(id) else {
         return Err(format!("客户端 {id} 尚未记录备份，无需断开"));
     };
@@ -367,7 +391,10 @@ fn write_json_obj(path: &Path, obj: &serde_json::Map<String, Value>) -> Result<(
         std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
     }
     let text = serde_json::to_string_pretty(&Value::Object(obj.clone())).map_err(|e| e.to_string())?;
-    std::fs::write(path, text).map_err(|e| format!("写入 {} 失败: {e}", path.display()))
+    // 这些都是用户 IDE 自己的配置文件（claude settings.json、opencode.json…），
+    // 半截 JSON 会让客户端直接起不来，必须原子替换。
+    gw_runtime::registry::atomic_write(path, text.as_bytes())
+        .map_err(|e| format!("写入 {} 失败: {e}", path.display()))
 }
 
 fn patch_claude_settings(path: &Path, base: &str, token: &str) -> Result<(), String> {
@@ -384,15 +411,33 @@ fn patch_claude_settings(path: &Path, base: &str, token: &str) -> Result<(), Str
     write_json_obj(path, &root)
 }
 
+/// 读文本文件；**文件不存在**才算空内容，其余读取错误一律上抛。
+///
+/// 原先直接 `read_to_string(..).unwrap_or_default()`：权限不足、文件被独占、
+/// 磁盘抖动都会悄悄当成空文本，后续整文件覆写就把用户原有的 `config.toml`
+/// / `.env` 清空了 —— 属于不可恢复的配置丢失。
+fn read_text_or_empty(path: &Path) -> Result<String, String> {
+    match std::fs::read_to_string(path) {
+        Ok(s) => Ok(s),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("读取 {} 失败（已放弃写入，原文件保留）: {e}", path.display())),
+    }
+}
+
 fn patch_codex_files(config_toml: &Path, auth_json: &Path, base: &str, token: &str) -> Result<(), String> {
     if let Some(parent) = config_toml.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let raw_toml = std::fs::read_to_string(config_toml).unwrap_or_default();
-    let mut doc: toml_edit::DocumentMut = raw_toml
-        .parse()
-        .unwrap_or_else(|_| toml_edit::DocumentMut::new());
-    doc["model_provider"] = toml_edit::value("relay");
+    let raw_toml = read_text_or_empty(config_toml)?;
+    // 有内容却解析不了 → 放弃写入。旧写法 `unwrap_or_else(|_| DocumentMut::new())`
+    // 会拿空文档起步再整文件覆写，把用户的整份 codex 配置抹掉。
+    let mut doc: toml_edit::DocumentMut = if raw_toml.trim().is_empty() {
+        toml_edit::DocumentMut::new()
+    } else {
+        raw_toml
+            .parse()
+            .map_err(|e| format!("解析 {} 失败（已放弃写入，原文件保留）: {e}", config_toml.display()))?
+    };    doc["model_provider"] = toml_edit::value("relay");
     if doc.get("model_providers").and_then(|v| v.as_table()).is_none() {
         doc["model_providers"] = toml_edit::Item::Table(toml_edit::Table::new());
     }
@@ -402,7 +447,8 @@ fn patch_codex_files(config_toml: &Path, auth_json: &Path, base: &str, token: &s
     tbl["wire_api"] = toml_edit::value("responses");
     tbl["env_key"] = toml_edit::value("OPENAI_API_KEY");
     doc["model_providers"]["relay"] = toml_edit::Item::Table(tbl);
-    std::fs::write(config_toml, doc.to_string()).map_err(|e| format!("写入 config.toml 失败: {e}"))?;
+    gw_runtime::registry::atomic_write(config_toml, doc.to_string().as_bytes())
+        .map_err(|e| format!("写入 config.toml 失败: {e}"))?;
 
     let mut auth = read_json_obj(auth_json)?;
     auth.insert("OPENAI_API_KEY".into(), json!(token));
@@ -413,7 +459,7 @@ fn patch_gemini_files(env_path: &Path, settings_path: &Path, base: &str, token: 
     if let Some(parent) = env_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let existing = std::fs::read_to_string(env_path).unwrap_or_default();
+    let existing = read_text_or_empty(env_path)?;
     let mut lines: Vec<String> = existing
         .lines()
         .filter(|l| {
@@ -424,7 +470,8 @@ fn patch_gemini_files(env_path: &Path, settings_path: &Path, base: &str, token: 
         .collect();
     lines.push(format!("GOOGLE_GEMINI_BASE_URL={base}"));
     lines.push(format!("GEMINI_API_KEY={token}"));
-    std::fs::write(env_path, lines.join("\n") + "\n").map_err(|e| format!("写入 .env 失败: {e}"))?;
+    gw_runtime::registry::atomic_write(env_path, (lines.join("\n") + "\n").as_bytes())
+        .map_err(|e| format!("写入 .env 失败: {e}"))?;
 
     let mut st = read_json_obj(settings_path)?;
     let sec = st.entry("security").or_insert_with(|| json!({}));
@@ -566,6 +613,57 @@ mod tests {
         assert!(!home.join(".codex/auth.json").exists());
 
         std::env::remove_var("GW_WIRING_HOME");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 原文件不可解析时必须**放弃写入并保留原文件**，绝不能拿空文档覆写。
+    #[test]
+    fn codex_patch_refuses_to_clobber_unparsable_toml() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "gw_wire_badtoml_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = tmp.join("config.toml");
+        let bad = "this is [ not valid toml\n\x01\n";
+        std::fs::write(&cfg, bad).unwrap();
+
+        let err = patch_codex_files(&cfg, &tmp.join("auth.json"), "http://127.0.0.1:8788", "sk-x");
+        assert!(err.is_err(), "解析失败必须报错，而不是写回空文档");
+        assert_eq!(
+            std::fs::read_to_string(&cfg).unwrap(),
+            bad,
+            "原文件必须原样保留"
+        );
+        assert!(!tmp.join("auth.json").exists(), "失败时不得写 auth.json");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// `.env` 缺失属正常（首次接入），但要能正常创建并写入两行。
+    #[test]
+    fn gemini_env_missing_file_is_not_an_error() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "gw_wire_env_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let env_path = tmp.join(".env");
+        let st = tmp.join("settings.json");
+
+        patch_gemini_files(&env_path, &st, "http://127.0.0.1:8788", "k1").unwrap();
+        let text = std::fs::read_to_string(&env_path).unwrap();
+        assert!(text.contains("GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:8788"));
+        assert!(text.contains("GEMINI_API_KEY=k1"));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
