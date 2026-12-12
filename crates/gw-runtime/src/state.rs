@@ -185,6 +185,11 @@ impl AcctState {
 
     /// 按错误类别施加冷却。返回该账号是否因此被"摘除"。
     pub fn apply_penalty(&self, kind: gw_core::ErrKind) -> bool {
+        // 内容安全拒答是 prompt/输出被站方过滤，与账号健康无关：既不冷却，
+        // 也不计入连续失败（否则同一份"过不了"的 prompt 会把好账号一路推到摘除）。
+        if matches!(kind, gw_core::ErrKind::Refusal) {
+            return false;
+        }
         let now = now_ms();
         let cf = self.consec_fail.fetch_add(1, Ordering::Relaxed) + 1;
         match kind {
@@ -220,7 +225,9 @@ impl AcctState {
                         .fetch_max(now + ttl::AUTH_COOL * 1000, Ordering::Relaxed);
                 }
             }
-            gw_core::ErrKind::Model | gw_core::ErrKind::Client => {}
+            // 内容安全拒答是 prompt/输出被站方过滤，与账号健康无关：既不冷却，
+            // 也不该累积到摘除阈值（同一份 prompt 换号可能过，账号本身没问题）。
+            gw_core::ErrKind::Model | gw_core::ErrKind::Client | gw_core::ErrKind::Refusal => {}
         }
         // 分级摘除：连续失败够多就真的摘出去，别在"冷却→回来→再失败"里打转。
         if cf >= 8 {

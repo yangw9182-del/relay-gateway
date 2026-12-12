@@ -1603,6 +1603,9 @@ pub async fn relay_any(
         ErrKind::Rate => StatusCode::TOO_MANY_REQUESTS,
         ErrKind::Auth => StatusCode::UNAUTHORIZED,
         ErrKind::NoBalance => StatusCode::PAYMENT_REQUIRED,
+        // 内容安全拒答：请求本身合法，是内容被站方拦了。回 422 而不是 502，
+        // 免得客户端把它当成"网关挂了"去无脑重试整条链路。
+        ErrKind::Refusal => StatusCode::UNPROCESSABLE_ENTITY,
         _ => StatusCode::BAD_GATEWAY,
     };
     ctx.state.req_fail.fetch_add(1, Ordering::Relaxed);

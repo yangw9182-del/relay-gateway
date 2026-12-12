@@ -149,7 +149,10 @@ pub fn anthropic_stop(reason: Option<&str>, has_tool_calls: bool) -> &'static st
     match reason.unwrap_or("stop") {
         "length" => "max_tokens",
         "tool_calls" | "function_call" => "tool_use",
-        "content_filter" => "refusal",
+        // 各站对"内容安全拒答"的写法不统一：OpenAI 系多用 `content_filter`，
+        // xiaomi 等站写 `content-filter`，智谱写 `sensitive`。三者语义相同，
+        // 都必须映射成 Anthropic 的 `refusal`，否则客户端会把拒答当正常结束。
+        "content_filter" | "content-filter" | "sensitive" => "refusal",
         _ => "end_turn",
     }
 }
@@ -161,7 +164,7 @@ pub fn gemini_finish(reason: Option<&str>, has_tool_calls: bool) -> &'static str
     }
     match reason.unwrap_or("stop") {
         "length" => "MAX_TOKENS",
-        "content_filter" => "SAFETY",
+        "content_filter" | "content-filter" | "sensitive" => "SAFETY",
         _ => "STOP",
     }
 }
@@ -299,6 +302,18 @@ mod tests {
         assert_eq!(anthropic_stop(Some("stop"), false), "end_turn");
         assert_eq!(gemini_finish(Some("length"), false), "MAX_TOKENS");
         assert_eq!(gemini_finish(Some("stop"), false), "STOP");
+    }
+
+    /// 内容安全拒答有三种写法：OpenAI 的 `content_filter`、xiaomi 的 `content-filter`、
+    /// 智谱的 `sensitive`。任何一个漏掉，客户端都会把拒答当成正常收尾。
+    #[test]
+    fn refusal_finish_reasons() {
+        for r in ["content_filter", "content-filter", "sensitive"] {
+            assert_eq!(anthropic_stop(Some(r), false), "refusal", "anthropic: {r}");
+            assert_eq!(gemini_finish(Some(r), false), "SAFETY", "gemini: {r}");
+        }
+        // 有工具调用时优先级更高：拒答也不能把待执行工具取消掉。
+        assert_eq!(anthropic_stop(Some("content-filter"), true), "tool_use");
     }
 
     #[test]
