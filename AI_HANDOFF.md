@@ -2358,6 +2358,57 @@ export function ErrorState({ title = '加载失败', desc, onRetry }: { title?: 
 - `pages/Ecosystem.tsx` 的 Library / Memory / Artifacts / Ledger 四块仍是 `handleErr` → toast 模式（会弹一次 toast 但列表直接空）。它每次切 tab 才拉一次、且是低频后台页，优先级低于主列表，留待下一轮。
 - `pages/Settings.tsx` 多为表单式局部状态（保存按钮自带成败反馈），不需要列表三态。
 
+## 4.36 Ecosystem 页三态收尾 + `hmac` 潜在 panic 复核（优先级 3 收尾）
+
+### 4.36.1 Ecosystem.tsx 三态
+
+4.35 遗留了 `pages/Ecosystem.tsx`：Library / Memory / Artifacts / Sessions / Ledger 五块都还是
+`catch { handleErr(e, '…失败') }` —— 弹一次 toast，列表直接空。这个页面每次切 tab 才拉一次，
+但「正在拉」和「接口挂了」在界面上完全一样，而且 toast 一闪就没了，用户回头再看就是一片空白。
+
+本轮补齐，与 4.35 同一套模式（`type Phase = 'loading' | 'ok' | 'error'` +
+`const afterFail = (p: Phase): Phase => (p === 'ok' ? 'ok' : 'error');`）：
+
+| 块 | 状态变量 | 判定用的数据 | 空态文案（区分「搜索无结果」与「从没写过」） |
+| --- | --- | --- | --- |
+| 共享 Library 条目 | `libPhase` | `libItems` | 还没有共享条目 |
+| `/mcp` Router 工具 | `libPhase`（与 Library 同一请求） | `mcpTools` | 没有返回工具 |
+| FTS5 共享记忆 | `memPhase` | `memItems` | `memQ ? '没有匹配的记忆' : '还没有写入记忆'` |
+| Artifacts | `artPhase` | `artItems` | 还没有 Artifact（占位跨两列 `md:col-span-2`） |
+| 本机会话查看器 | `sessPhase` | `sessions` | 没有找到会话 |
+| 用量账本 | `ledgerPhase` | `ledger`（`null` 即无数据） | 账本未开启时也会走 error 分支，文案已说明原因 |
+
+细节：
+
+- `loadLibrary` 同一 `Promise.all` 同时取 Library 与 `/mcp`，所以两块共享 `libPhase`；但判定时各用各的数组长度，一边有数据一边为空不会互相遮挡。
+- 用量账本的加载态/错误态渲染在 `ledger && (...)` 之前，用 `!ledger` 判断，避免「账本对象存在但 overview 为空」被误判。
+- `afterFail` 抽成模块级小函数而不是每处内联，保证五个 loader 语义完全一致。
+
+### 4.36.2 `hmac` 的 `expect` 复核结论：安全，不改
+
+第二轮 panic 扫描盯上了 `crates/gw-api/src/protocols_ext.rs:668`：
+
+```rust
+let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("hmac key");
+```
+
+`new_from_slice` 的返回类型是 `Result<Self, InvalidLength>`，看签名像是「key 长度不合法就 Err → expect 真 panic」。
+翻 `hmac-0.12.1` 源码确认：`InvalidLength` 只是 `KeyInit` trait 的统一返回类型，
+`SimpleHmac` / `Hmac<D>` 两条实现路径都**无条件返回 `Ok`**（`get_der_key` 内部对短 key 补零、对长 key 先哈希，任何长度都合法）。
+即该 `expect` 分支在编译后不可达，属 A 类（静态常量/不可失败），不引入任何运行期风险，保持原样。
+
+> 结论记录在这里，避免下一轮又扫一遍。
+> 同理 `mask.rs:22/31/36/42/48` 的正则 `expect`（字面量）、`bridge.rs:22` 的静态信号量 `expect`、
+> `admin.rs:5482` 与 `relay.rs:2054-2095` 的 `unwrap`（均在 `#[cfg(test)]` 内，`admin.rs` 的
+> `mod tests` 起于 L5467）都属于安全类别。
+
+### 4.36.3 验收
+
+| 项 | 结果 |
+| --- | --- |
+| `cd desktop && npm run build` | 通过，2252 modules；index 356.17 kB / gzip 101.62 kB（比 4.35 的 354.23 kB 多 1.94 kB，全部来自三态分支与空态文案），charts / css 未变 |
+| 依赖 | 无新增（`package.json` / `package-lock.json` 未动） |
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

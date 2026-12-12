@@ -14,10 +14,22 @@ import {
 } from 'lucide-react';
 import { api, del, post } from '../lib/api';
 import { fmtClock, fmtInt, fmtMs } from '../lib/format';
-import { AppleSwitch, Pill, SegmentedControl, StatCard } from '../components/Controls';
+import { AppleSwitch, EmptyState, ErrorState, LoadingState, Pill, SegmentedControl, StatCard } from '../components/Controls';
 import { ArmButton } from '../components/Interactions';
 
 type EcoTab = 'library' | 'memory' | 'artifacts' | 'sessions' | 'ledger' | 'backup';
+
+/**
+ * 各块数据的加载阶段。以前这里全是 `catch { handleErr(...) }`：请求还没回来时列表
+ * 已经是空的，用户看到的是「没有内容」，接口挂了同样是「没有内容」—— 两种情况长得
+ * 一模一样，既误导用户也没人发现网关出问题。
+ *
+ * 现在区分三态：loading（转圈）/ error（说明 + 重试）/ ok（空就显示空态）。
+ * 失败时若已经成功过就保持 ok：切 tab 回来或手动刷新的偶发失败，不该把已有列表
+ * 换成一整块错误页。
+ */
+type Phase = 'loading' | 'ok' | 'error';
+const afterFail = (p: Phase): Phase => (p === 'ok' ? 'ok' : 'error');
 
 export function EcosystemPage({
   onToast,
@@ -62,6 +74,13 @@ export function EcosystemPage({
 
   // Ledger
   const [ledger, setLedger] = useState<any>(null);
+
+  // 各块三态（library 的两张卡片共用一份数据，一次请求）
+  const [libPhase, setLibPhase] = useState<Phase>('loading');
+  const [memPhase, setMemPhase] = useState<Phase>('loading');
+  const [artPhase, setArtPhase] = useState<Phase>('loading');
+  const [sessPhase, setSessPhase] = useState<Phase>('loading');
+  const [ledgerPhase, setLedgerPhase] = useState<Phase>('loading');
   const [fxInput, setFxInput] = useState('7.25');
 
   // Backup
@@ -84,6 +103,7 @@ export function EcosystemPage({
   );
 
   const loadLibrary = useCallback(async () => {
+    setLibPhase('loading');
     try {
       const [r, m] = await Promise.all([
         api<{ items: any[] }>('/api/ecosystem/library'),
@@ -93,17 +113,22 @@ export function EcosystemPage({
       ]);
       setLibItems(r.items || []);
       setMcpTools(m.result?.tools || []);
+      setLibPhase('ok');
     } catch (e) {
+      setLibPhase(afterFail);
       handleErr(e, '加载 Library 失败');
     }
   }, [handleErr]);
 
   const loadMemory = useCallback(
     async (q = memQ) => {
+      setMemPhase('loading');
       try {
         const r = await api<{ items: any[] }>(`/api/ecosystem/memory?q=${encodeURIComponent(q)}`);
         setMemItems(r.items || []);
+        setMemPhase('ok');
       } catch (e) {
+        setMemPhase(afterFail);
         handleErr(e, '加载记忆失败');
       }
     },
@@ -111,15 +136,19 @@ export function EcosystemPage({
   );
 
   const loadArtifacts = useCallback(async () => {
+    setArtPhase('loading');
     try {
       const r = await api<{ items: any[] }>('/api/ecosystem/artifacts');
       setArtItems(r.items || []);
+      setArtPhase('ok');
     } catch (e) {
+      setArtPhase(afterFail);
       handleErr(e, '加载 Artifacts 失败');
     }
   }, [handleErr]);
 
   const loadSessions = useCallback(async () => {
+    setSessPhase('loading');
     try {
       const [s, c] = await Promise.all([
         api<{ sessions: any[] }>('/api/ops/sessions'),
@@ -127,17 +156,22 @@ export function EcosystemPage({
       ]);
       setSessions(s.sessions || []);
       setCliEnabled(!!c.enabled);
+      setSessPhase('ok');
     } catch (e) {
+      setSessPhase(afterFail);
       handleErr(e, '加载会话失败');
     }
   }, [handleErr]);
 
   const loadLedger = useCallback(async () => {
+    setLedgerPhase('loading');
     try {
       const r = await api<any>('/api/usage/ledger');
       setLedger(r);
       if (r.usd_cny_rate) setFxInput(String(r.usd_cny_rate));
+      setLedgerPhase('ok');
     } catch (e) {
+      setLedgerPhase(afterFail);
       handleErr(e, '加载用量账本失败');
     }
   }, [handleErr]);
@@ -253,7 +287,14 @@ export function EcosystemPage({
               保存条目
             </button>
             <div className="max-h-[280px] space-y-2 overflow-auto pt-1">
-              {libItems.map((it) => (
+              {libPhase === 'loading' && !libItems.length ? (
+                <LoadingState text="正在读取共享 Library…" />
+              ) : libPhase === 'error' && !libItems.length ? (
+                <ErrorState desc="无法读取共享 Library 条目" onRetry={() => void loadLibrary()} />
+              ) : !libItems.length ? (
+                <EmptyState title="还没有共享条目" desc="填写 ID、名称与内容后保存，即可推送到本机各 Agent 配置。" />
+              ) : (
+                libItems.map((it) => (
                 <div key={it.id} className="flex items-start justify-between gap-2 rounded-xl border border-hairline/70 p-2.5">
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
@@ -274,7 +315,8 @@ export function EcosystemPage({
                     }}
                   />
                 </div>
-              ))}
+                ))
+              )}
             </div>
           </div>
 
@@ -287,12 +329,20 @@ export function EcosystemPage({
               <Pill tone="ok">POST /mcp JSON-RPC 2.0</Pill>
             </div>
             <div className="space-y-2">
-              {mcpTools.map((t) => (
+              {libPhase === 'loading' && !mcpTools.length ? (
+                <LoadingState text="正在连接 /mcp Router…" />
+              ) : libPhase === 'error' && !mcpTools.length ? (
+                <ErrorState desc="无法连接 /mcp JSON-RPC 路由器" onRetry={() => void loadLibrary()} />
+              ) : !mcpTools.length ? (
+                <EmptyState title="没有返回工具" desc="聚合路由器未暴露任何内置工具，检查 MCP 配置是否启用。" />
+              ) : (
+                mcpTools.map((t) => (
                 <div key={t.name} className="rounded-xl border border-hairline/70 px-3 py-2">
                   <div className="font-mono text-[12.5px] font-semibold text-ink">{t.name}</div>
                   <div className="text-[11.5px] text-muted">{t.description}</div>
                 </div>
-              ))}
+                ))
+              )}
             </div>
           </div>
         </div>
@@ -367,7 +417,17 @@ export function EcosystemPage({
             写入共享记忆
           </button>
           <div className="max-h-[340px] space-y-2 overflow-auto">
-            {memItems.map((m) => (
+            {memPhase === 'loading' && !memItems.length ? (
+              <LoadingState text="正在检索共享记忆…" />
+            ) : memPhase === 'error' && !memItems.length ? (
+              <ErrorState desc="无法读取 FTS5 共享记忆" onRetry={() => void loadMemory(memQ)} />
+            ) : !memItems.length ? (
+              <EmptyState
+                title={memQ ? '没有匹配的记忆' : '还没有写入记忆'}
+                desc={memQ ? '换一个关键词再试，或清空搜索框查看全部。' : '把重要上下文、约束或经验写进来，各 Agent 都能检索到。'}
+              />
+            ) : (
+              memItems.map((m) => (
               <div key={m.id} className="flex items-start justify-between gap-2 rounded-xl border border-hairline/65 p-2.5 text-[12px]">
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2 text-[11px] text-muted">
@@ -389,7 +449,8 @@ export function EcosystemPage({
                   }}
                 />
               </div>
-            ))}
+              ))
+            )}
           </div>
         </div>
       )}
@@ -439,7 +500,20 @@ export function EcosystemPage({
             className="w-full rounded-lg border border-hairline bg-elevated p-2.5 font-mono text-[12px] text-ink outline-none"
           />
           <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
-            {artItems.map((a) => (
+            {artPhase === 'loading' && !artItems.length ? (
+              <div className="md:col-span-2">
+                <LoadingState text="正在读取 Artifacts…" />
+              </div>
+            ) : artPhase === 'error' && !artItems.length ? (
+              <div className="md:col-span-2">
+                <ErrorState desc="无法读取 Artifacts 列表" onRetry={() => void loadArtifacts()} />
+              </div>
+            ) : !artItems.length ? (
+              <div className="md:col-span-2">
+                <EmptyState title="还没有 Artifact" desc="填入标题与内容后保存，即可生成沙盒预览地址。" />
+              </div>
+            ) : (
+              artItems.map((a) => (
               <div key={a.id} className="flex items-center justify-between rounded-xl border border-hairline/70 px-3 py-2 text-[12px]">
                 <div>
                   <div className="font-semibold text-ink">{a.title}</div>
@@ -454,7 +528,8 @@ export function EcosystemPage({
                   打开沙盒
                 </a>
               </div>
-            ))}
+              ))
+            )}
           </div>
         </div>
       )}
@@ -525,7 +600,14 @@ export function EcosystemPage({
               </button>
             </div>
             <div className="max-h-[300px] space-y-1.5 overflow-auto text-[12px]">
-              {sessions.map((s) => (
+              {sessPhase === 'loading' && !sessions.length ? (
+                <LoadingState text="正在扫描本机会话…" />
+              ) : sessPhase === 'error' && !sessions.length ? (
+                <ErrorState desc="无法扫描本机 Agent 会话目录" onRetry={() => void loadSessions()} />
+              ) : !sessions.length ? (
+                <EmptyState title="没有找到会话" desc="本机尚未安装 Claude / Codex / Gemini 等 Agent，或它们还没产生会话文件。" />
+              ) : (
+                sessions.map((s) => (
                 <div key={s.path} className="flex items-center justify-between rounded-lg border border-hairline/60 px-2.5 py-1.5">
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
@@ -536,7 +618,8 @@ export function EcosystemPage({
                   </div>
                   <span className="ml-2 font-mono text-[11px] text-muted">{Math.round((s.size_bytes || 0) / 1024)} KB</span>
                 </div>
-              ))}
+                ))
+              )}
             </div>
           </div>
 
@@ -656,6 +739,15 @@ export function EcosystemPage({
               />
             </div>
           </div>
+          {ledgerPhase === 'loading' && !ledger ? (
+            <div className="apple-card p-4">
+              <LoadingState text="正在读取用量账本…" />
+            </div>
+          ) : ledgerPhase === 'error' && !ledger ? (
+            <div className="apple-card p-4">
+              <ErrorState desc="无法读取 SQLite 用量账本（开启账本并产生请求后才有数据）" onRetry={() => void loadLedger()} />
+            </div>
+          ) : null}
           {ledger && (
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 px-1 text-[11.5px] text-muted">
               <span>定价条目数：{fmtInt(ledger?.pricing_total ?? (ledger?.pricing || []).length)}</span>
