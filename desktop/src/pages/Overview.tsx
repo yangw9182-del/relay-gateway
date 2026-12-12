@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Copy, LayoutGrid, Lock, Plus, RotateCcw, Sparkles, Unlock, X } from 'lucide-react';
 import 'react-grid-layout/css/styles.css';
 import 'react-resizable/css/styles.css';
@@ -362,18 +362,42 @@ export function OverviewPage({
   const needGroups = need.groups;
   const needCheckin = need.checkin;
 
+  /**
+   * 轮询去重：两个接口的响应体都不小（groups 约 80 KB / 300 行，checkin 约 72 KB），
+   * 而且面板上真正显示的是聚合数字。内容没变时 setState 会让 14 块模块全部重渲染
+   * （其中 4 块内含 SVG 图），纯属白烧。这里比指纹，相同就不写。
+   * 实测同一秒内连打两次，两份响应逐字节相同，所以去重是安全的。
+   */
+  const groupsSig = useRef('');
+  const ckSig = useRef('');
+
   useEffect(() => {
     if (!ready) return;
     const pull = () => {
       if (needGroups) {
-        void api<{ data: GroupRow[] }>('/api/groups?limit=300')
-          .then((d) => setGroups(d.data || []))
-          .catch(() => {});
+        void api<{ total?: number; data: GroupRow[] }>('/api/groups?limit=300')
+          .then((d) => {
+            const rows = d.data || [];
+            const sig = JSON.stringify([d.total ?? 0, rows]);
+            if (sig === groupsSig.current) return;
+            groupsSig.current = sig;
+            setGroups(rows);
+          })
+          .catch(() => {
+            /* 保留上一份站点列表，不闪空 */
+          });
       }
       if (needCheckin) {
         void api<CheckinStatusResponse>('/api/checkin/status')
-          .then((d) => setCkExtra(d))
-          .catch(() => {});
+          .then((d) => {
+            const sig = JSON.stringify(d);
+            if (sig === ckSig.current) return;
+            ckSig.current = sig;
+            setCkExtra(d);
+          })
+          .catch(() => {
+            /* 保留上一份签到统计 */
+          });
       }
     };
     // 两块都不需要就别设定时器，连 30s 的空唤醒也省掉

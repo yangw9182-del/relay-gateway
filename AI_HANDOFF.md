@@ -3476,6 +3476,176 @@ const loadSeries = useCallback(async (win: string) => {
 **唯一不能去重的是「给用户看的心跳」**（同步时间、最后刷新时刻）。这类字段应当
 与数据指纹解耦，放在判断之外单独更新，且只被叶节点消费，避免整树重渲染。
 
+## 4.45 轮询去重收尾（Overview 30s）+ 站点搜索一键一请求与慢响应覆盖（优先级 3 + 4）
+
+§4.44 修了主轮询（10s）。本轮把剩下那个「30 秒拉两个大响应」的轮询也做掉，
+并顺手修掉站点列表页搜索的两个独立毛病。
+
+### 4.45.1 Overview 的 30s 轮询：两个大响应 + 每次都 setState
+
+`desktop/src/pages/Overview.tsx` 里，站点/签到明细按面板上实际存在的模块懒加载
+（§4.37 的 `neededDeps`），但拉回来的数据是无条件 `setGroups` / `setCkExtra`。
+
+实测两个接口的体量与稳定性（8788 同秒连打两次）：
+
+| 接口 | 响应体 | 行数 | 两次差异 |
+| --- | --- | --- | --- |
+| `/api/groups?limit=300` | 80,304 B | 300 | **逐字节相同** |
+| `/api/checkin/status` | 71,904 B | — | **零差异**（14 个顶层键全同） |
+
+也就是说每分钟有 152 KB 的解析结果被重新写进 state，触发 14 块模块（其中 4 块内含
+SVG 图）全部重渲染，而屏幕上什么都没变。浏览器 35 秒实测（MutationObserver 观察
+`.rg-dash` 子树）：修复后 **0 次变更**。
+
+修法（指纹比较，相同就不写）：
+
+```tsx
+const groupsSig = useRef('');
+const ckSig = useRef('');
+
+useEffect(() => {
+  if (!ready) return;
+  const pull = () => {
+    if (needGroups) {
+      void api<{ total?: number; data: GroupRow[] }>('/api/groups?limit=300')
+        .then((d) => {
+          const rows = d.data || [];
+          const sig = JSON.stringify([d.total ?? 0, rows]);
+          if (sig === groupsSig.current) return;
+          groupsSig.current = sig;
+          setGroups(rows);
+        })
+        .catch(() => {
+          /* 保留上一份站点列表，不闪空 */
+        });
+    }
+    if (needCheckin) {
+      void api<CheckinStatusResponse>('/api/checkin/status')
+        .then((d) => {
+          const sig = JSON.stringify(d);
+          if (sig === ckSig.current) return;
+          ckSig.current = sig;
+          setCkExtra(d);
+        })
+        .catch(() => {
+          /* 保留上一份签到统计 */
+        });
+    }
+  };
+  if (!needGroups && !needCheckin) return;
+  pull();
+  const id = setInterval(() => {
+    if (document.hidden) return;
+    pull();
+  }, 30_000);
+  return () => clearInterval(id);
+}, [ready, needGroups, needCheckin]);
+```
+
+注意 `groups` 的指纹要把顶层 `total` 一起算进去：分页上限是 300 行，而库里有
+16000+ 组，`total` 变化（增删站点）比那 300 行更容易先显现。
+
+### 4.45.2 Groups 搜索的毛病一：每敲一个字符发一次请求
+
+`Groups.tsx` 是接 16532 组库的列表页，搜索框在标题栏（`App.tsx` 的 `globalQuery`
+受控输入，每个字符都 `setGlobalQuery`）。原代码把 `query` 直接塞进 `load` 依赖：
+
+```tsx
+const load = useCallback(async () => {
+  ...
+  if (query) qs.set('q', query);
+}, [offset, query, alive, enabled, tier]);
+
+useEffect(() => { void load(); }, [load]);
+```
+
+`query` 一变 → `load` 引用变 → effect 重跑 → 打一次 `/api/groups?q=<前缀>`。
+输入 `sensenova` 会发 9 次请求，前 8 次结果全被丢弃。
+
+### 4.45.3 Groups 搜索的毛病二（更严重）：慢响应覆盖新结果
+
+没有请求序号守卫。网络抖动时 `q=senseno` 的慢响应在 `q=sensenova` 的快响应之后
+到达，`setRows` 会把**旧词的结果**写进列表。界面上表现为：
+
+> 搜索框里明明写着 `sensenova`，列表却显示 `senseno` 的命中结果，而且不会自己恢复
+> （只能再敲一次键才纠正）。
+
+这是唯一会「卡住不恢复」的那类 bug，用户往往描述成「搜索有时候不对」。
+
+### 4.45.4 修法（`desktop/src/pages/Groups.tsx`）
+
+```tsx
+const [queryDebounced, setQueryDebounced] = useState(query);
+useEffect(() => {
+  if (query === queryDebounced) return;
+  const t = setTimeout(() => setQueryDebounced(query), 250);
+  return () => clearTimeout(t);
+}, [query, queryDebounced]);
+
+useEffect(() => {
+  setOffset(0);
+}, [queryDebounced, tier, alive, enabled]);
+
+const reqId = useRef(0);
+
+const load = useCallback(async () => {
+  const my = ++reqId.current;
+  const qs = new URLSearchParams();
+  qs.set('offset', String(offset));
+  qs.set('limit', String(limit));
+  if (queryDebounced) qs.set('q', queryDebounced);
+  if (alive) qs.set('alive', '1');
+  if (enabled) qs.set('enabled', '1');
+  if (tier) qs.set('tier', tier);
+  try {
+    const d = await api<{ total: number; data: GroupRow[] }>('/api/groups?' + qs.toString());
+    if (my !== reqId.current) return;
+    setTotal(d.total || 0);
+    setRows(d.data || []);
+    setPhase('ok');
+  } catch {
+    setPhase((p) => (p === 'ok' ? 'ok' : 'error'));
+  }
+}, [offset, queryDebounced, alive, enabled, tier]);
+```
+
+三个刻意的设计点：
+
+1. **只给文本框去抖，不给筛选器去抖。** `tier` / `alive` / `enabled` 是点选行为，
+   点一下就想立刻看到结果，加 250ms 延迟反而像卡住。所以 `queryDebounced`
+   只跟随 `query`，其余条件直接进 `load` 依赖。
+2. **去抖落在「渲染层」而不是「请求层」。** 用 `useState` + `setTimeout` 存一份
+   已落定的查询词，`load` 只读这份值。这样 `load` 的引用只在真正该重查时变，
+   effect 依赖语义保持简单，不需要引入 `AbortController`（`api()` 不支持）。
+3. **`catch` 分支不必加序号守卫。** 它只改 `phase` 且用 `p === 'ok' ? 'ok' : 'error'`
+   保留旧数据，慢请求的失败在快请求成功之后到达也只会把 `phase` 从 `ok` 保成 `ok`。
+
+### 4.45.5 验收
+
+| 项 | 结果 |
+| --- | --- |
+| `npx tsc --noEmit` | exit 0 |
+| `npm run build` | 2252 modules；`index-4Jr2I_Vx.js` 358.27 kB / gzip 102.88 kB（§4.44 为 357.87 / 102.71，+0.40 kB） |
+| Overview 空载 35 秒 `.rg-dash` 子树变更 | **0 次**（修复前每 30s 至少一次） |
+| 连续输入 6 次（`s→se→sen→senn→sense→sensen`，每次 45ms） | 只发出 **1** 次 `/api/groups?offset=0&limit=50&q=sensen&alive=1`，`tbody` 1 行 |
+| 竞态实测（`q=ai` 人为拖慢 1500ms，380ms 后输入 `q=sensenova`） | `tbody` = 1 行 `sensenova`，**旧结果未覆盖** |
+| 首页默认布局 | 14 块 / `dashH 2346`（未受影响） |
+| `gw-cli check` | `配置 OK：16532 组，3230 个模型名，入口密钥 已设置`（registry groups=4716 entries=195563） |
+| `gw-cli roundtrip` | `往返差异 0 处` |
+
+### 4.45.6 方法论：列表页搜索必须同时满足三条
+
+一个「搜索框 + 服务端分页」的列表页，要同时满足下面三条才算合格，缺一条都会
+在真实网络下出问题：
+
+1. **输入去抖**（200~300ms）：避免一键一请求。
+2. **请求序号（或取消）**：避免慢响应覆盖新结果。
+3. **筛选器不参与去抖**：点选类控件加延迟会被感知成卡顿。
+
+`CallHistory.tsx` 是另一种正确做法：搜索框用 `qDraft` 草稿 + 仅 Enter 提交
+（`setQ(qDraft.trim())`），天然没有前两个问题 —— **同一个项目里两种模式并存是可以的**，
+但要确认每个页面至少落在其中一种上。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

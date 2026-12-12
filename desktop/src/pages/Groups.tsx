@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronRight, Plus } from 'lucide-react';
 import { api, getEntryKey, post } from '../lib/api';
 import { fmtInt, pct } from '../lib/format';
@@ -36,27 +36,50 @@ export function GroupsPage({
   const [nKey, setNKey] = useState('');
   const limit = 50;
 
+  /**
+   * 搜索词去抖：标题栏搜索框是受控输入，每敲一个字符都会改 `query`。
+   * 原先 `load` 直接依赖 `query`，等于每敲一个键发一次 `/api/groups` 请求
+   * （16532 组的库，服务端还要做匹配）。这里把「输入中的 query」和
+   * 「真正用于请求的 query」分开，250ms 无输入再发。
+   * 站点筛选（tier/alive/enabled）是点选行为，不需要去抖，立即生效。
+   */
+  const [queryDebounced, setQueryDebounced] = useState(query);
+  useEffect(() => {
+    if (query === queryDebounced) return;
+    const t = setTimeout(() => setQueryDebounced(query), 250);
+    return () => clearTimeout(t);
+  }, [query, queryDebounced]);
+
   useEffect(() => {
     setOffset(0);
-  }, [query, tier, alive, enabled]);
+  }, [queryDebounced, tier, alive, enabled]);
+
+  /**
+   * 请求序号守卫：连续输入会让多个请求同时在飞，先发的可能后到。
+   * 没有守卫时，慢的那次响应会把快的那次结果覆盖掉 —— 表现在界面上就是
+   * 「搜索框里明明是新词，列表却是上一个词的命中结果」，且不会自己恢复。
+   */
+  const reqId = useRef(0);
 
   const load = useCallback(async () => {
+    const my = ++reqId.current;
     const qs = new URLSearchParams();
     qs.set('offset', String(offset));
     qs.set('limit', String(limit));
-    if (query) qs.set('q', query);
+    if (queryDebounced) qs.set('q', queryDebounced);
     if (alive) qs.set('alive', '1');
     if (enabled) qs.set('enabled', '1');
     if (tier) qs.set('tier', tier);
     try {
       const d = await api<{ total: number; data: GroupRow[] }>('/api/groups?' + qs.toString());
+      if (my !== reqId.current) return;
       setTotal(d.total || 0);
       setRows(d.data || []);
       setPhase('ok');
     } catch {
       setPhase((p) => (p === 'ok' ? 'ok' : 'error'));
     }
-  }, [offset, query, alive, enabled, tier]);
+  }, [offset, queryDebounced, alive, enabled, tier]);
 
   useEffect(() => {
     void load();
