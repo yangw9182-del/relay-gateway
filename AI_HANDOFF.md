@@ -1851,6 +1851,63 @@ zip 内 6 条目：`gw-cli.exe` 15,650,304 / `relay-gateway.exe` 20,143,616（Fi
 --all-targets` → **50 / 4 / 34 / 23 / 45 全绿**；clippy 改动文件只剩历史 lint；
 `check` / `roundtrip` 口径不变（16532 组 / 0 差异）。
 
+## 4.31 v0.2.11 发布验收：三批持久化加固装进正式包
+
+> 承接 §4.28（写路径 checked）/ §4.29（清剿裸写）/ §4.30（原子写 + stash_corrupt）。
+> v0.2.11 是这三个批次的**第一个正式发布版本**，代码逻辑较 v0.2.10 无新增改动，
+> 仅版本号与打包，用于把持久化加固交付到安装位。
+
+### 4.31.1 构建与发布
+
+| 项 | 值 |
+| --- | --- |
+| 起点 main | `a607597573988fc02f382b2cc079f8a232afaece` |
+| 版本号提交 | **`edcd2c2eb8f2a92ca0fa236d0f84f7364cf71e11`**（5 文件：Cargo.toml / Cargo.lock / tauri.conf.json / package.json / package-lock.json） |
+| annotated tag | `v0.2.11` → tag object **`daf2ef011e1cc0af04475f75a06a2c3bdec5d262`** |
+| CI run | **#89** `id=48998979682`（`push v0.2.11`，head_sha `edcd2c2e`）→ 19 轮 × 25 s → **completed / success**；另有同名 push run #88 `48998933421` 亦 success |
+| Release | **id `479647493`**，`draft=False` |
+| 资产 | `relay-gateway-v0.2.11-windows-x64.zip` **31,321,685 B**；`RelayGateway-v0.2.11-Setup.exe` **14,534,353 B** |
+
+zip 6 条目，`relay-gateway.exe` **20,162,048 B / FileVersion 0.2.11**、`gw-cli.exe` **15,666,176 B**。
+（对比 v0.2.10：zip 31,297,693 / Setup 14,524,958；exe 20,143,616 / 15,650,304 —— 体积增长来自
+`stash_corrupt`、`read_text_or_empty`、`load_checked` 等新增分支与错误文案。）
+
+**版本号同步校验脚本化**：`bump0211.py` 先逐文件**校验 `0.2.10` 出现次数必须精确匹配**
+（Cargo.toml 1 / Cargo.lock 6 / tauri.conf.json 1 / package.json 1 / package-lock.json 2），
+不符即中止，再整体替换，最后复查「不含旧号且含新号」才返回 OK。
+本次首次执行即 `VERIFY OK`，无残留旧版本号。
+
+### 4.31.2 本机覆盖安装与验收（全绿）
+
+| 验收项 | 门槛 | 实测 |
+| --- | --- | --- |
+| 资产字节数 | 与 Release API 一致 | zip 31,321,685 / Setup 14,534,353，**逐字节相同** |
+| zip 完整性 | 可解压 | 6 条目，`testzip` 通过 |
+| 静默安装 | exit=0、抬版 | exit=**0**；`relay-gateway.exe` 20,162,048 B / FileVersion **0.2.11** |
+| 停旧实例 | 只按 `--port 8788` 匹配 | 命中 **pid 1212**（v0.2.10），未误杀其它 python/webview 进程 |
+| `/api/health` | `engine=rust`、`version=0.2.11` | `{"ok":true,"engine":"rust","version":"0.2.11","uptime_ms":10853,...}` |
+| 新进程 | 8788 存活 | pid **11172** |
+| `/api/sys/storage` | 亚秒级 | **0.074 s / 0.039 s / 0.012 s**（caps=70 backups=95 purgeable=1 dbs=4） |
+| 空载 WS | ≤ 6,115,328 B | 20 s **389,120 B** / 60 s **393,216 B**（门槛的 6.4%） |
+| `gw-cli check` | `配置 OK：16532 组，3230 个模型名，入口密钥 已设置` | ✅ exit=0 |
+| `gw-cli roundtrip` | `往返差异 0 处` | ✅ exit=0 |
+
+8787 生产 Python（pid 9916）全程未动。
+
+### 4.31.3 发布资产同步 `target\release\`
+
+`target\release\` 同时更新了 **4 个文件**：zip 与 Setup，以及从 zip 解压出来的
+`relay-gateway.exe`（20,162,048 / 0.2.11）与 `gw-cli.exe`（15,666,176）。
+**只复制 zip/Setup 不会更新 exe** —— 这已是第二次踩到，后续每次发版都要解压覆盖。
+
+### 4.31.4 遗留
+
+- 版本号提交（`chore(release): v0.2.11`）只含 5 个版本文件，不含代码；因此
+  Release 的二进制内容等价于 `a60759757`（run #87 已验证 success）。
+- 无阻塞项。下次发版沿用同一套脚本：`bump<ver>.py`（带处数校验）→
+  `push_api.py spec<ver>.json` → `tag<ver>.py` → `ci430.py <sha>` →
+  `dl<ver>.py` / `wait_rel<ver>.py` → `inst<ver>.py` → `acc<ver>.py`。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
