@@ -57,7 +57,9 @@ export const MODULES: ModuleDef[] = [
   // 即**像素高度与旧版完全一致**，但纵向步长从 38px 降到 19px，拖拽缩放时不再一跳一格。
   // minH 统一按"内容在最小宽度下的自然高度"来定：用户把模块缩到极限时，
   // 内容刚好装得下而不出现内部滚动条（数值全部来自实测 scrollHeight）。
-  { id: 'hero', title: '控制总览', desc: '入口地址 / 密钥 / 快捷动作', lg: { x: 0, y: 0, w: 12, h: 10 }, minW: 6, minH: 8, deps: [] },
+  // hero 缩到 minH 8（约 145px）时按钮组会被 overflow-hidden 切掉底边；
+  // h=10（约 181px）配合收紧的纵向间距才刚好装下标题 + 三行要点 + 按钮，所以 minH 抬到 10。
+  { id: 'hero', title: '控制总览', desc: '入口地址 / 密钥 / 快捷动作', lg: { x: 0, y: 0, w: 12, h: 10 }, minW: 6, minH: 10, deps: [] },
   // kpi 缩到 6 栅格（354px）时会掉成 2 列、内容自然高约 377px，minH 给 12 单位才不滚动。
   { id: 'kpi', title: '核心指标', desc: '站点 / 账号 / 模型 / 出口 / 签到', lg: { x: 0, y: 10, w: 12, h: 10 }, minW: 6, minH: 12, deps: ['checkin'] },
   // 7/5 分配：1000px 视口下栅格只有 719px，4/12 仅 232px，健康度标题会被截成「健康度与…」；

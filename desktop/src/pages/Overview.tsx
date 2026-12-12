@@ -600,8 +600,15 @@ export function OverviewPage({
 
   return (
     <div className="space-y-3">
-      {/* 首次启动引导：没有任何分组时给出下一步，而不是让用户面对一屏 0 */}
-      {(stats?.totals?.groups || 0) === 0 && (
+      {/*
+        首次启动引导：没有任何分组时给出下一步，而不是让用户面对一屏 0。
+
+        注意必须先确认 stats 已经到手再判断 —— 旧写法 `(stats?.totals?.groups || 0) === 0`
+        在 stats 还是 null 的首帧同样成立，于是这张 148px 高的琥珀色卡片会先闪出来，
+        等 /api/stats 回来才因为「站点数不为 0」被摘掉，整块网格被往下推了 148px 再弹回去。
+        加上 `stats &&` 后，首帧到数据到达之间不再出现这张卡片，网格位置恒定。
+      */}
+      {stats && (stats.totals?.groups || 0) === 0 && (
         <div className="apple-card space-y-2 border-amber-400/40 bg-amber-500/5 p-3.5">
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="text-[13.5px] font-semibold text-ink">还没有接入任何站点</h3>

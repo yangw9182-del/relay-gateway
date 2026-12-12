@@ -2521,6 +2521,166 @@ dev 页（`http://localhost:5178/?gw=http%3A%2F%2F127.0.0.1%3A8788`，连的是 
 | charts / css / grid chunk | 未变（449.09 / 71.62 / 211.66 kB） |
 | 新增依赖 | 无（`package.json` / `package-lock.json` 未动） |
 
+## 4.38 首屏 148px 跳变止血 + Hero 5px 溢出 + 动效实证（优先级 1 / 2）
+
+本轮没有新增功能，全部是「用户能直接看见的抖动」与「动效到底跑没跑」的实测与修正。
+三条结论先摆出来：
+
+1. **首屏那次「闪一下再跳」是一个 148px 高的引导卡造成的**，与字体、chip 换行、RGL 全部无关；
+2. **动效（入场 stagger + hoverLift + 数字滚动）一直都在跑**，之前判「没生效」是测量方法错了；
+3. **宽度缩放本来就是连续的**（15 档扫描全部线性、行数恒 8），残留的「搭积木」感来自内容层的固定 px 与首屏跳变。
+
+### 4.38.1 首屏 148px 垂直跳变：根因与修复
+
+现象：`reload` 后 50ms 采样 `.rg-dash` 的 `top = 286`，100ms 时变成 `138`；`dashH` 恒 2346、
+`dashW` 恒 719、`scrollTop` 恒 0、行数不变 —— 不是网格内部重排，而是**网格上方多出一块 148px 的元素又消失**。
+
+定位手段（可复用）：采样 `.rg-dash` 父级 `.space-y-3` 的直接子元素高度：
+
+| 时刻 | `.space-y-3` 子元素高度 | 高度合计 |
+| --- | --- | --- |
+| 正常 | `[62（工具栏）, 2346（网格）]` | 2420 |
+| 异常首帧 | `[148（多出来的卡）, 62, 2346]` | 2568 |
+
+真凶是 `Overview.tsx` 顶部「还没有接入任何站点」的首次启动引导卡：
+
+```tsx
+// 旧写法
+{(stats?.totals?.groups || 0) === 0 && ( <div className="apple-card ... p-3.5">…</div> )}
+```
+
+`stats` 初始是 `null` → `stats?.totals?.groups` 是 `undefined` → `|| 0` → **`0`** → 条件成立 → 卡片渲染。
+等 `/api/stats` 返回（groups = 7747）→ 条件变假 → 卡片消失 → 整块网格上移 148px。
+
+修复（只加一个前置条件 + 说明注释）：
+
+```tsx
+{stats && (stats.totals?.groups || 0) === 0 && (
+```
+
+修复后 8~10 次 10ms 采样恒为 `dashTop=138 / dashH=2346 / kids=[62,2346] / firstY=138`，跳变消失。
+
+**已排除的误判（勿重查）**：字体未就绪导致 chip 换行（工具栏在 15/30/45ms 三档采样恒 62px，
+`document.fonts` 里 0 个已加载项）；RGL 内部重排（`dashH/dashW` 全程不变）。
+
+### 4.38.2 HeroModule 内容溢出 5px
+
+`.apple-card` 带 `overflow-hidden`，Hero 在 h=10（181px）时内容实际需要 186px，
+按钮组底边被裁掉 5px。修法是把纵向呼吸收紧一档（`gap-3 → gap-2`、`space-y-2 → space-y-1.5`），
+同时在 `dashboard.ts` 把这个模板的 `minH` 从 8 抬到 10，避免用户把它压到连标题都放不下。
+
+**精确溢出测量法（本轮新工具，后续复用）**：对每个 `.rg-dash .react-grid-item > .apple-card`
+递归遍历所有**非 absolute / fixed** 子元素，取 `max(getBoundingClientRect().bottom)`，
+加上卡片 `paddingBottom`，与该卡片的 `bottom` 比较；超出多少就是真实裁切量。
+
+修复后 4 档 `zoom`（1 / 0.85 / 0.72 / 0.62 → dashW 719 / 612 / 518 / 447）全部 `bad = []`、`bodyOver = 0`。
+
+**两种会误报的测量法（勿再踩）**：
+
+- `scrollHeight - clientHeight`：Hero 的 `.fx-aurora` 是装饰层（h = 251，故意超出卡片）、
+  `KpiModule` 的 `.rg-fluid-hint` 带 `line-clamp-2`（天然比 clientHeight 大 13px），都会假报警；
+- 只看卡片 `scrollHeight`：`overflow-hidden` 之后它会被截断，读不出真实需求高度。
+
+各模块在 4 档下 `cardH - used` 恒为 1，说明高度填充连续、没有拉扁或留白突变。
+
+### 4.38.3 动效到底跑没跑：三条实证
+
+**(a) 首屏入场 stagger 在跑。** `#rg-grid-tweaks` 里 `@keyframes rgEnter`（`opacity 0 → 1` +
+`translate: 0 10px → 0`）挂在 `.rg-dash .react-grid-item` 上，`nth-child` 阶梯延迟 24/48/…/144ms。
+实测首屏 14 块每块的 `animationName` 都是 `rgEnter`、`animationDuration` 为 `0.24s`。
+
+**(b) hoverLift 在跑。** 用真实 `tools.browser.hover` 悬停卡片内按钮，260ms 后读计算样式：
+
+| 属性 | hover 前 | hover 后 |
+| --- | --- | --- |
+| `.fx-body` transform | `matrix(1,0,0,1,0,0)` | `matrix(1.004,0,0,1.004,0,-4)` |
+| `.fx-tilt` box-shadow | 基础阴影 | `0 18px 40px -18px rgba(0,0,0,.42), 0 4px 12px -6px rgba(0,0,0,.16)` |
+
+**(c) 之前「加类立刻读 computed 仍是 identity」是错误测量法。** 160ms 的 transition
+在 t≈0 时计算值仍是起点，必须等 ≥ 200ms 再读，或直接用真实 hover。
+
+结论：动效没被 `data-fx` / `data-power-save` / `prefers-reduced-motion` 误杀。
+若后续还觉得「看不出来」，方向应该是**加大幅度或增加新的可见节奏**，而不是排查开关。
+
+### 4.38.4 RGL 自带过渡 vs 本项目覆盖（一次结论修正）
+
+`react-grid-layout/css/styles.css` 默认就带：
+
+```css
+.react-grid-item { transition: all 200ms ease; transition-property: left, top, width, height; }
+.react-grid-item.cssTransforms { transition-property: transform, width, height; }
+```
+
+所以「旧结论：RGL 不做宽度过渡、要自己加」是错的。但**本项目主动覆盖成了只过渡 transform**：
+
+```css
+/* Overview.tsx 注入样式里，故意只补 transform */
+.rg-dash .react-grid-item {
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition-property: transform;
+  container-type: inline-size;
+}
+```
+
+原因写在原注释里：RGL 默认连 `width/height` 一起补间，每帧都会触发卡内图表重新布局，
+掉帧可见；只补 `transform`（位置）更顺更便宜。当前实测 `getComputedStyle(item).transitionProperty === 'transform'`，
+`transitionDuration === '0.18s'` —— 覆盖生效。
+
+代价是「容器宽度变化时宽度是几次离散跳变」而不是连续补间，所以**布局连续性的功夫必须做在内容层**
+（`cqi` + `clamp` + `container-type: inline-size`），这正是 §4.32/§4.33 与 §4.37 做的事。
+
+### 4.38.5 断点 / 窄宽连续性复测：15 档扫描
+
+把 `.rg-dash` 的**父级**宽度强制成下表各档（给 `.rg-dash` 自身设宽无效，RGL 量的是容器），
+每档等两帧 + 260ms 再读：
+
+| 容器宽 | dash 宽 | 行数 | 网格高 | 前四块宽度 |
+| --- | --- | --- | --- | --- |
+| 1210 | 1210 | 8 | 2346 | 1210 / 1210 / 701 / 497 |
+| 1200 | 1200 | 8 | 2346 | 1200 / 1200 / 695 / 493 |
+| 1100 | 1100 | 8 | 2346 | 1100 / 1100 / 637 / 451 |
+| 1000 | 1000 | 8 | 2346 | 1000 / 1000 / 578 / 410 |
+| 990 | 990 | 8 | 2346 | 990 / 990 / 573 / 405 |
+| 985 | 985 | 8 | 2346 | 985 / 985 / 570 / 403 |
+| 980 | 980 | 8 | 2346 | 980 / 980 / 567 / 401 |
+| 975 | 975 | 8 | 2346 | 975 / 975 / 564 / 399 |
+| 720 | 720 | 8 | 2346 | 720 / 720 / 415 / 293 |
+| 710 | 710 | 8 | 2346 | 710 / 710 / 409 / 289 |
+| 705 | 705 | 8 | 2346 | 705 / 705 / 406 / 287 |
+| 700 | 700 | 8 | 2346 | 700 / 700 / 403 / 285 |
+| 695 | 695 | 8 | 2346 | 695 / 695 / 400 / 283 |
+| 690 | 690 | 8 | 2346 | 690 / 690 / 398 / 280 |
+| 660 | 660 | 8 | 2346 | 660 / 660 / 380 / 268 |
+
+（另有 1068 / 900 / 800 / 560 等 16 档在 §4.37 记录过，结论一致）
+
+要点：**跨 700 / 980 / 1200 三个断点，行数与总高完全不变，宽度线性跟随**。
+四个断点用的是同一份 12 栅格布局（`defaultLayouts()` 克隆 lg），所以断点切换不会重排，
+这是「不再像搭积木」的结构性原因。
+
+### 4.38.6 改动文件
+
+| 文件 | 改动 |
+| --- | --- |
+| `desktop/src/pages/Overview.tsx` | 引导卡条件加 `stats &&`（消除首屏 148px 跳变）+ 中文注释 |
+| `desktop/src/components/overview/HeroModule.tsx` | `gap-3 → gap-2`、`space-y-2 → space-y-1.5`（消除 5px 裁切）+ 注释 |
+| `desktop/src/lib/dashboard.ts` | hero `minH: 8 → 10`（与 HeroModule 注释呼应） |
+
+### 4.38.7 验收
+
+| 项 | 结果 |
+| --- | --- |
+| `cd desktop && npm run build` | 通过，2252 modules；`index-CvRc7bCZ.js` 356.56 kB / gzip 101.76 kB |
+| charts / css / grid chunk | 未变（449.09 / 71.62 / 211.66 kB） |
+| 首屏跳变 | 10 次 10ms 采样 `dashTop` 恒 138、`kids=[62,2346]` |
+| 4 档 zoom 内容溢出 | `bad = []`、`bodyOver = 0` |
+| 15 档宽度扫描 | 行数恒 8、高恒 2346、宽度线性 |
+| 新增依赖 | 无 |
+
+清理：调试期注入的 `#rg-probe` / `#rg-probe-style` / `#rg-probe-trans` 临时节点已从页面移除；
+页面内 `<style>` 现在只有 RGL 自带（2841）、resizable 自带（1562 / 1930）、Tailwind（86587）、
+本项目注入的 `#rg-grid-tweaks`（6703）五个。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

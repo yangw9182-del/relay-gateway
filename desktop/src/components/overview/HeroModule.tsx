@@ -48,8 +48,12 @@ export function HeroModule({ ctx }: { ctx: OverviewCtx }) {
         </div>
       </div>
       <Aurora />
-      <div className="relative flex min-h-0 flex-1 flex-wrap items-start justify-between gap-3 p-4 sm:p-5 sm:pt-3">
-        <div className="min-w-0 space-y-2">
+      {/* 默认 12 栅格 × h=10 时这块只有 181px，而标题 + 三行要点 + 按钮组在
+          窄窗口下会折成两行、比可用高度多出 5px，卡片又是 overflow-hidden，
+          于是按钮底边被切掉。用略紧的纵向间距把那 5px 收回，同时把 minH 抬到 10
+          （见 dashboard.ts），避免用户把它压到连标题都放不下。 */}
+      <div className="relative flex min-h-0 flex-1 flex-wrap items-start justify-between gap-2 p-4 sm:p-5 sm:pt-3">
+        <div className="min-w-0 space-y-1.5">
           <EditableTitle value={scope?.title} fallback="控制总览" size="rg-t-hero tracking-tight" />
           <div className="flex flex-wrap items-center gap-2">
             <Pill tone={stats ? 'ok' : 'warn'}>
