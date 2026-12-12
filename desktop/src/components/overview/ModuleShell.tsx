@@ -1,6 +1,85 @@
 import type { ReactNode } from 'react';
-import { Check, Copy, CopyPlus, GripVertical, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Check, Copy, CopyPlus, GripVertical, Pencil, X } from 'lucide-react';
 import { useInstanceScope } from './InstanceContext';
+import { FxText } from './FxText';
+
+/** 双击（或点铅笔）就地改名；回车/失焦保存，Esc 取消，清空 = 恢复模板标题 */
+export function EditableTitle({
+  value,
+  fallback,
+  size = 'text-[13.5px]',
+}: {
+  value?: string;
+  fallback: string;
+  /** 标题字号（控制总览那种大标题单独传入） */
+  size?: string;
+}) {
+  const scope = useInstanceScope();
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(value ?? '');
+  const ref = useRef<HTMLInputElement>(null);
+  const text = value?.trim() || fallback;
+
+  useEffect(() => {
+    if (editing) {
+      ref.current?.focus();
+      ref.current?.select();
+    }
+  }, [editing]);
+
+  const save = () => {
+    scope?.setTitle(draft.trim());
+    setEditing(false);
+  };
+
+  if (editing && scope) {
+    return (
+      <input
+        ref={ref}
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={save}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') save();
+          if (e.key === 'Escape') {
+            setDraft(value ?? '');
+            setEditing(false);
+          }
+        }}
+        placeholder={fallback}
+        className={`w-full rounded-md border border-sky-400/60 bg-surface px-1.5 py-0.5 font-semibold text-ink outline-none ${size}`}
+      />
+    );
+  }
+
+  return (
+    <h3 className={`flex min-w-0 items-center gap-1.5 font-semibold text-ink ${size}`}>
+      {scope?.fx.some((f) => f === 'textScramble' || f === 'typewriter' || f === 'marquee') ? (
+        <span className="min-w-0" onDoubleClick={() => setEditing(true)}>
+          <FxText text={text} fx={scope.fx} />
+        </span>
+      ) : (
+        <span className="truncate" onDoubleClick={() => scope && setEditing(true)}>
+          {text}
+        </span>
+      )}
+      {scope && (
+        <button
+          type="button"
+          onClick={() => {
+            setDraft(value ?? '');
+            setEditing(true);
+          }}
+          title="重命名这一块"
+          className="grid h-4 w-4 shrink-0 place-items-center rounded text-muted/40 opacity-0 transition hover:text-ink group-hover:opacity-100"
+        >
+          <Pencil size={10.5} />
+        </button>
+      )}
+    </h3>
+  );
+}
 
 /**
  * 首页模块外壳。
@@ -8,7 +87,8 @@ import { useInstanceScope } from './InstanceContext';
  * - 头部即拖拽把手（`.drag-handle`，react-grid-layout 的 dragConfig.handle 指向它）；
  * - 头部按钮区带 `.no-drag`，避免点按钮时误触发拖拽；
  * - `onHide` 缺省时从积木作用域取「移除这一块」，所以每个模块不用自己传回调；
- * - 作用域存在时额外给一个「复制这一块」按钮（同模板多块 = 一个模块多种玩法）。
+ * - 作用域存在时额外给一个「复制这一块」按钮（同模板多块 = 一个模块多种玩法）；
+ * - 标题可双击改名（只影响这一块，记在实例上）。
  */
 export function ModuleShell({
   title,
@@ -36,7 +116,7 @@ export function ModuleShell({
             className="shrink-0 text-muted/35 transition group-hover:text-muted/80"
           />
           <div className="min-w-0">
-            <h3 className="truncate text-[13.5px] font-semibold text-ink">{title}</h3>
+            <EditableTitle value={scope?.title} fallback={title} />
             {sub && <p className="truncate text-[11px] text-muted">{sub}</p>}
           </div>
         </div>

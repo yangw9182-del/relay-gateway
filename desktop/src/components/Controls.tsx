@@ -5,23 +5,57 @@ export function SegmentedControl<T extends string>({
   options,
   value,
   onChange,
+  sliding = false,
 }: {
   options: { value: T; label: string }[];
   value: T;
   onChange: (v: T) => void;
+  /** 滑块指示器：选中区块以 transform 平移而非切背景，更连贯；默认关，保持现存 20+ 处调用外观不变 */
+  sliding?: boolean;
 }) {
+  const wrapRef = React.useRef<HTMLDivElement>(null);
+  const [bar, setBar] = React.useState<{ x: number; w: number } | null>(null);
+
+  React.useLayoutEffect(() => {
+    if (!sliding) return;
+    const wrap = wrapRef.current;
+    if (!wrap) return;
+    const measure = () => {
+      const el = wrap.querySelector<HTMLElement>(`[data-seg="${CSS.escape(value)}"]`);
+      if (!el) return;
+      setBar({ x: el.offsetLeft, w: el.offsetWidth });
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(wrap);
+    return () => ro.disconnect();
+  }, [sliding, value, options.length]);
+
   return (
-    <div className="inline-flex rounded-[10px] border border-hairline/60 bg-elevated/90 p-[3px]">
+    <div
+      ref={wrapRef}
+      className="relative inline-flex rounded-[10px] border border-hairline/60 bg-elevated/90 p-[3px]"
+    >
+      {sliding && bar && (
+        <span
+          aria-hidden
+          className="pointer-events-none absolute left-0 top-[3px] h-[26px] rounded-[7px] bg-surface shadow-sm ring-1 ring-black/[0.05] transition-[transform,width] duration-200 ease-out dark:ring-white/[0.08]"
+          style={{ transform: `translateX(${bar.x}px)`, width: bar.w }}
+        />
+      )}
       {options.map((opt) => {
         const active = opt.value === value;
         return (
           <button
             key={opt.value}
             type="button"
+            data-seg={opt.value}
             onClick={() => onChange(opt.value)}
-            className={`h-[26px] whitespace-nowrap rounded-[7px] px-2.5 text-[12px] transition ${
+            className={`relative z-[1] h-[26px] whitespace-nowrap rounded-[7px] px-2.5 text-[12px] transition ${
               active
-                ? 'bg-surface font-semibold text-ink shadow-sm ring-1 ring-black/[0.05] dark:ring-white/[0.08]'
+                ? `${sliding ? 'bg-transparent' : 'bg-surface'} font-semibold text-ink ${
+                    sliding ? '' : 'shadow-sm ring-1 ring-black/[0.05] dark:ring-white/[0.08]'
+                  }`
                 : 'font-medium text-muted hover:text-ink'
             }`}
           >
@@ -134,6 +168,7 @@ export function StatCard({
   icon: Icon,
   onClick,
   compact = false,
+  aurora = false,
 }: {
   label: string;
   value: React.ReactNode;
@@ -143,6 +178,8 @@ export function StatCard({
   onClick?: () => void;
   /** 紧凑排版：模块被拖窄、一行要塞多张卡时用（标题/数值都不会折行）。 */
   compact?: boolean;
+  /** 极光底纹：给数值卡加一层缓慢流动的渐变光，用于突出关键指标。默认关。 */
+  aurora?: boolean;
 }) {
   const barCls: Record<string, string> = {
     slate: 'bg-zinc-400 dark:bg-zinc-500',
@@ -177,7 +214,13 @@ export function StatCard({
       } ${onClick ? 'cursor-pointer hover:-translate-y-0.5 hover:shadow-soft-lg' : ''}`}
     >
       <div className={`absolute left-0 top-3 bottom-3 w-[3px] rounded-r-full ${barCls[tone]}`} />
-      <div className="flex min-w-0 items-center justify-between gap-2">
+      {aurora && (
+        <span aria-hidden className="fx-aurora opacity-[0.55]">
+          <span className="fx-aurora-a" />
+          <span className="fx-aurora-b" />
+        </span>
+      )}
+      <div className="relative flex min-w-0 items-center justify-between gap-2">
         <span className="truncate text-[11.5px] font-medium text-muted">{label}</span>
         {Icon && (
           <span

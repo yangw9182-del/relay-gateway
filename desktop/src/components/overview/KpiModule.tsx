@@ -5,6 +5,7 @@ import { useModuleViewMode } from './InstanceContext';
 import { StatCard } from '../Controls';
 import { ModuleShell } from './ModuleShell';
 import { BarView, ColumnView, DonutView, ViewModeSwitch } from './ModuleViews';
+import { Num } from './CountUp';
 import type { OverviewCtx } from './shared';
 
 /** ② 核心指标：站点 / 账号 / 模型 / 出口 / 签到 */
@@ -40,101 +41,96 @@ export function KpiModule({ ctx }: { ctx: OverviewCtx }) {
     [t?.groups_alive, t?.accounts, t?.models, p?.alive, ck?.ok_today]
   );
 
-  if (view !== 'detail') {
-    return (
-      <ModuleShell
-        title="核心指标"
-        sub="五项关键计数对比"
-        bodyClass="p-3"
-        actions={<ViewModeSwitch mode={view} onChange={setView} modes={['detail', 'bar', 'column', 'donut']} />}
-      >
-        {view === 'bar' ? (
-          <BarView rows={slices} fmt={fmtInt} />
-        ) : view === 'column' ? (
-          <ColumnView rows={slices} fmt={fmtInt} />
-        ) : (
-          <DonutView rows={slices} fmt={fmtInt} centerLabel="计数合计" centerValue={fmtCompact(slices.reduce((a, s) => a + s.value, 0))} />
-        )}
-      </ModuleShell>
-    );
-  }
+  /** 大数字 + `/ 分母` 的小尾巴（分母也走数字动效，两个数字同步滑） */
+  const ratio = (v?: number, total?: number) => (
+    <>
+      <Num value={v} fmt={fmtCompact} />
+      <span className="ml-1 text-[13px] font-medium text-muted">
+        / <Num value={total} fmt={fmtCompact} className="text-[13px]" />
+      </span>
+    </>
+  );
 
   return (
-    <div className="group/kpi relative h-full">
-      {/* 形态切换器：明细态不占空间，鼠标移入才浮出 */}
-      <div className="absolute right-1 top-1 z-10 opacity-0 transition group-hover/kpi:opacity-100">
-        <ViewModeSwitch mode={view} onChange={setView} modes={['detail', 'bar', 'column', 'donut']} />
-      </div>
-      <div
-        ref={hostRef}
-        className={`grid h-full auto-rows-min content-start overflow-auto ${
-          compact
-            ? 'gap-2 grid-cols-[repeat(auto-fit,minmax(104px,1fr))]'
-            : 'gap-3 grid-cols-[repeat(auto-fit,minmax(132px,1fr))]'
-        }`}
-      >
-      <StatCard
-        compact={compact}
-        label="活跃站点"
-        value={
-          <>
-            {fmtCompact(t?.groups_alive)}
-            <span className="ml-1 text-[13px] font-medium text-muted">/ {fmtCompact(t?.groups)}</span>
-          </>
-        }
-        hint={`启用 ${fmtCompact(t?.groups_enabled)} 站 · 存活率 ${siteRatio.toFixed(0)}%`}
-        tone="green"
-        icon={Server}
-        onClick={() => onNavigate('groups')}
-      />
-      <StatCard
-        compact={compact}
-        label="托管账号"
-        value={fmtCompact(t?.accounts)}
-        hint="跨全部分组池自动轮换"
-        tone="blue"
-        icon={Users}
-        onClick={() => onNavigate('accounts')}
-      />
-      <StatCard
-        compact={compact}
-        label="可用模型"
-        value={fmtCompact(t?.models)}
-        hint="支持多站点模糊别名路由"
-        tone="violet"
-        icon={Cpu}
-        onClick={() => onNavigate('models')}
-      />
-      <StatCard
-        compact={compact}
-        label="代理出口"
-        value={fmtCompact(p?.alive)}
-        hint={`库存 ${fmtCompact(p?.total)} · 国内 ${fmtCompact(p?.cn)} 节点`}
-        tone={(p?.alive || 0) > 0 ? 'green' : 'amber'}
-        icon={Globe}
-        onClick={() => onNavigate('pool')}
-      />
-      <StatCard
-        compact={compact}
-        label="今日签到"
-        value={
-          <>
-            {fmtCompact(ck?.ok_today)}
-            <span className="ml-1 text-[13px] font-medium text-muted">/ {fmtCompact(ck?.sites)}</span>
-          </>
-        }
-        hint={
-          ck?.running
-            ? '正在后台分批执行签到…'
-            : ckExtra && (ckExtra.normal_tokens || 0) > 0
-              ? `普通约 ${fmtCompact(ckExtra.normal_tokens)} tok · 今日 +${fmtCompact(ck?.today_in)}`
-              : `今日入账 ${fmtCompact(ck?.today_in)} · 异常 ${fmtInt(ck?.failing || 0)}`
-        }
-        tone={(ck?.failing || 0) > 0 ? 'amber' : 'violet'}
-        icon={CalendarCheck}
-        onClick={() => onNavigate('checkin')}
-      />
-      </div>
-    </div>
+    <ModuleShell
+      title="核心指标"
+      sub={view === 'detail' ? '五项关键计数' : '五项关键计数对比'}
+      bodyClass={view === 'detail' ? 'p-2.5' : 'p-3'}
+      actions={<ViewModeSwitch mode={view} onChange={setView} modes={['detail', 'bar', 'column', 'donut']} />}
+    >
+      {view === 'bar' ? (
+        <BarView rows={slices} fmt={fmtInt} />
+      ) : view === 'column' ? (
+        <ColumnView rows={slices} fmt={fmtInt} />
+      ) : view === 'donut' ? (
+        <DonutView
+          rows={slices}
+          fmt={fmtInt}
+          centerLabel="计数合计"
+          centerValue={fmtCompact(slices.reduce((a, s) => a + s.value, 0))}
+        />
+      ) : (
+        <div
+          ref={hostRef}
+          className={`grid auto-rows-min content-start ${
+            compact
+              ? 'gap-2 grid-cols-[repeat(auto-fit,minmax(104px,1fr))]'
+              : 'gap-3 grid-cols-[repeat(auto-fit,minmax(132px,1fr))]'
+          }`}
+        >
+          <StatCard
+            compact={compact}
+            label="活跃站点"
+            value={ratio(t?.groups_alive, t?.groups)}
+            hint={`启用 ${fmtCompact(t?.groups_enabled)} 站 · 存活率 ${siteRatio.toFixed(0)}%`}
+            tone="green"
+            icon={Server}
+            onClick={() => onNavigate('groups')}
+          />
+          <StatCard
+            compact={compact}
+            label="托管账号"
+            value={<Num value={t?.accounts} fmt={fmtCompact} />}
+            hint="跨全部分组池自动轮换"
+            tone="blue"
+            icon={Users}
+            onClick={() => onNavigate('accounts')}
+          />
+          <StatCard
+            compact={compact}
+            label="可用模型"
+            value={<Num value={t?.models} fmt={fmtCompact} />}
+            hint="支持多站点模糊别名路由"
+            tone="violet"
+            icon={Cpu}
+            onClick={() => onNavigate('models')}
+          />
+          <StatCard
+            compact={compact}
+            label="代理出口"
+            value={<Num value={p?.alive} fmt={fmtCompact} />}
+            hint={`库存 ${fmtCompact(p?.total)} · 国内 ${fmtCompact(p?.cn)} 节点`}
+            tone={(p?.alive || 0) > 0 ? 'green' : 'amber'}
+            icon={Globe}
+            onClick={() => onNavigate('pool')}
+          />
+          <StatCard
+            compact={compact}
+            label="今日签到"
+            value={ratio(ck?.ok_today, ck?.sites)}
+            hint={
+              ck?.running
+                ? '正在后台分批执行签到…'
+                : ckExtra && (ckExtra.normal_tokens || 0) > 0
+                  ? `普通约 ${fmtCompact(ckExtra.normal_tokens)} tok · 今日 +${fmtCompact(ck?.today_in)}`
+                  : `今日入账 ${fmtCompact(ck?.today_in)} · 异常 ${fmtInt(ck?.failing || 0)}`
+            }
+            tone={(ck?.failing || 0) > 0 ? 'amber' : 'violet'}
+            icon={CalendarCheck}
+            onClick={() => onNavigate('checkin')}
+          />
+        </div>
+      )}
+    </ModuleShell>
   );
 }

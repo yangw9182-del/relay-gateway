@@ -556,6 +556,7 @@ export function CheckinPage({
           hint={status?.running ? '分批任务运行中…' : `状态记录 ${fmtCompact(status?.state_sites)} 条`}
           tone="green"
           icon={CheckCircle2}
+          aurora
         />
         <StatCard
           label="今日折算入账"
@@ -567,6 +568,7 @@ export function CheckinPage({
           }
           tone="violet"
           icon={Coins}
+          aurora
         />
         <StatCard
           label="连续异常站点"

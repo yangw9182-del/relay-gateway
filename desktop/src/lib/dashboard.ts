@@ -13,6 +13,7 @@
  * 用户已经调好的位置不会丢。
  */
 import type { Layout, LayoutItem } from 'react-grid-layout';
+import { normalizeFx, type FxId } from './motion';
 
 export type ModuleId =
   | 'hero'
@@ -94,11 +95,19 @@ export type Layouts = Record<string, LayoutItem[]>;
 export interface ModuleInstance {
   key: string;
   id: ModuleId;
+  /** 自定义标题：覆盖模板默认标题（空则用模板标题） */
+  title?: string;
+  /** 这块积木自己挑的动效；未选则沿用全局默认（见 lib/motion.ts） */
+  fx?: FxId[];
 }
 
 export interface DashboardState {
   instances: ModuleInstance[];
   layouts: Layouts;
+  /** 锁定布局：禁止拖拽与缩放（防止误碰把调好的面板弄乱） */
+  locked?: boolean;
+  /** 3D 倾斜：鼠标在积木上移动时按指针位置做轻微透视旋转 */
+  tilt?: boolean;
 }
 
 // v4：模板 → 实例。旧版 md/sm/sm 布局是「只按比例缩 x/w、不重排行」算出来的，
@@ -160,7 +169,8 @@ export function addInstance(state: DashboardState, id: ModuleId): DashboardState
   for (const bp of Object.keys(BREAKPOINTS)) {
     if (!layouts[bp]) layouts[bp] = [instanceItem(key, def, 10_000)];
   }
-  return { instances: [...state.instances, { key, id }], layouts };
+  // 注意要带上 locked / tilt 这些顶层开关，否则加一块积木就把开关丢了
+  return { ...state, instances: [...state.instances, { key, id }], layouts };
 }
 
 /** 移除一块积木（最后一个同名实例移除后，模板回到"未放置"）。 */
@@ -169,7 +179,7 @@ export function removeInstance(state: DashboardState, key: string): DashboardSta
   for (const [bp, list] of Object.entries(state.layouts)) {
     layouts[bp] = list.filter((it) => it.i !== key);
   }
-  return { instances: state.instances.filter((i) => i.key !== key), layouts };
+  return { ...state, instances: state.instances.filter((i) => i.key !== key), layouts };
 }
 
 /** 复制一块积木（形态在调用方按 view-mode 一起复制）。 */
@@ -190,7 +200,11 @@ export function duplicateInstance(state: DashboardState, key: string): Dashboard
     ];
   }
   return {
-    instances: [...state.instances, { key: nextKey, id: src.id }],
+    ...state,
+    instances: [
+      ...state.instances,
+      { key: nextKey, id: src.id, title: src.title, fx: src.fx ? [...src.fx] : undefined },
+    ],
     layouts,
   };
 }
@@ -207,7 +221,12 @@ function sanitize(raw: Partial<DashboardState> | null | undefined): DashboardSta
     let key = typeof item?.key === 'string' && item.key ? item.key : id;
     if (seen.has(key)) key = uniqueKey(id, instances);
     seen.add(key);
-    instances.push({ key, id });
+    const title = typeof item?.title === 'string' && item.title.trim() ? item.title.trim() : undefined;
+    const fx = normalizeFx(item?.fx);
+    const next: ModuleInstance = { key, id };
+    if (title) next.title = title;
+    if (fx.length) next.fx = fx;
+    instances.push(next);
   }
   if (!instances.length) return defaultState();
 
@@ -227,7 +246,11 @@ function sanitize(raw: Partial<DashboardState> | null | undefined): DashboardSta
       list.push(instanceItem(inst.key, def, 10_000));
     }
   }
-  return { instances, layouts };
+  // 顶层开关一并保留（sanitize 是关键路径：加载/迁移都会过这里）
+  const out: DashboardState = { instances, layouts };
+  if (raw.locked === true) out.locked = true;
+  if (raw.tilt === true) out.tilt = true;
+  return out;
 }
 
 /** v3（可见模块列表）→ v4（实例列表）。位置原样保留。 */
@@ -320,8 +343,9 @@ export function applyPreset(preset: PresetId): DashboardState {
   const base = defaultState();
   const instances = base.instances.filter((i) => keep.has(i.id));
   const layouts: Layouts = {};
+  const onlyMonitored = new Set<string>(instances.map((i) => i.key));
   for (const [bp, list] of Object.entries(base.layouts)) {
-    layouts[bp] = list.filter((it) => keep.has(it.i as ModuleId));
+    layouts[bp] = list.filter((it) => onlyMonitored.has(it.i));
   }
   const s: DashboardState = { instances, layouts };
   saveDashboard(s);

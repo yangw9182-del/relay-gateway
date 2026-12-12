@@ -17,6 +17,7 @@ import { fmtCompact, fmtHm, fmtInt, fmtMs, pct } from '../lib/format';
 import type { CallItem, MatrixRow, TokenTrendResponse } from '../types';
 import { EmptyState, Pill, SegmentedControl, StatCard } from '../components/Controls';
 import { CallsTable } from '../components/CallsTable';
+import { SlideToConfirm } from '../components/Interactions';
 
 export function LogsPage({ calls }: { calls: CallItem[] }) {
   const [tab, setTab] = useState<'matrix' | 'tokens' | 'calls'>('matrix');
@@ -30,6 +31,7 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
   const [liveCalls, setLiveCalls] = useState<CallItem[] | null>(null);
   const [liveSummary, setLiveSummary] = useState<any>(null);
   const [paused, setPaused] = useState(false);
+  const [askClear, setAskClear] = useState(false);
 
   const loadCalls = useCallback(async () => {
     try {
@@ -187,6 +189,7 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
           <SegmentedControl
             value={tab}
             onChange={setTab}
+            sliding
             options={[
               { value: 'matrix', label: '站点×模型矩阵' },
               { value: 'tokens', label: 'Token 趋势' },
@@ -433,21 +436,45 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
                 </button>
                 <button
                   type="button"
-                  onClick={async () => {
-                    try {
-                      await post('/api/calls/clear', {});
-                      setLiveCalls([]);
-                      setLiveSummary(null);
-                    } catch {
-                      /* ignore */
-                    }
-                  }}
+                  onClick={() => setAskClear((v) => !v)}
                   className="btn-apple-secondary h-8 px-2.5 text-[11.5px] text-rose-500"
                 >
                   清空
                 </button>
               </div>
             </div>
+            {askClear && (
+              <div className="flex flex-wrap items-center gap-2 border-b border-rose-500/25 bg-rose-500/[0.06] px-4 py-2">
+                <span className="min-w-0 flex-1 text-[11.5px] text-rose-600 dark:text-rose-400">
+                  清空后无法恢复。按住滑块拖到最右端确认，或直接取消。
+                </span>
+                <div className="w-[190px] shrink-0">
+                  <SlideToConfirm
+                    label="拖到右端清空"
+                    doneLabel="正在清空"
+                    onConfirm={() => {
+                      setAskClear(false);
+                      void (async () => {
+                        try {
+                          await post('/api/calls/clear', {});
+                          setLiveCalls([]);
+                          setLiveSummary(null);
+                        } catch {
+                          /* ignore */
+                        }
+                      })();
+                    }}
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAskClear(false)}
+                  className="btn-apple-secondary h-8 px-2.5 text-[11.5px]"
+                >
+                  取消
+                </button>
+              </div>
+            )}
             <div className="max-h-[calc(100vh-340px)] overflow-auto">
               <CallsTable rows={filteredCalls} />
             </div>

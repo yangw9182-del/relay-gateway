@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Copy, LayoutGrid, Plus, RotateCcw, X } from 'lucide-react';
+import { Copy, LayoutGrid, Lock, Plus, RotateCcw, Sparkles, Unlock, X } from 'lucide-react';
 import 'react-grid-layout/css/styles.css';
 import 'react-resizable/css/styles.css';
 import { ResponsiveGridLayout, useContainerWidth, type Layout } from 'react-grid-layout';
@@ -43,6 +43,10 @@ import {
   ModelRankModule,
 } from '../components/overview/ExtraModules';
 import { InstanceScope } from '../components/overview/InstanceContext';
+import { FxCard } from '../components/overview/FxCard';
+import { FxPicker } from '../components/overview/FxPicker';
+import { resolveFx, type FxId } from '../lib/motion';
+import { useMotion } from '../lib/use-motion';
 import type { ActionKind, OverviewCtx, SeriesWin } from '../components/overview/shared';
 
 /** 注入 RGL 自身样式已在模块顶层 import；这里只补几个本项目需要的微调 */
@@ -160,6 +164,8 @@ export function OverviewPage({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [dash, setDash] = useState<DashboardState>(() => loadDashboard());
   const [manageOpen, setManageOpen] = useState(false);
+  const [fxOpen, setFxOpen] = useState(false);
+  const [motion] = useMotion();
 
   /** 站点 / 签到明细：与 /api/stats 的 5s 轮询解耦，30s 一次足够 */
   useEffect(() => {
@@ -242,6 +248,42 @@ export function OverviewPage({
       if (hit) onRemove(hit.key);
     },
     [dash.instances, onRemove]
+  );
+
+  /** 给某块改自定义标题（空串 = 恢复模板标题） */
+  const onRename = useCallback(
+    (key: string, title: string) => {
+      commit((prev) => ({
+        ...prev,
+        instances: prev.instances.map((i) =>
+          i.key === key ? (title.trim() ? { ...i, title: title.trim() } : { key: i.key, id: i.id }) : i
+        ),
+      }));
+    },
+    [commit]
+  );
+
+  /** 顶层开关（锁定布局 / 3D 倾斜）也要落盘 */
+  const toggleFlag = useCallback(
+    (flag: 'locked' | 'tilt') => {
+      commit((prev) => ({ ...prev, [flag]: !prev[flag] }));
+    },
+    [commit]
+  );
+
+  /** 给某块挑动效；`undefined` = 恢复「跟随全局默认」 */
+  const onSetFx = useCallback(
+    (key: string, fx: FxId[] | undefined) => {
+      commit((prev) => ({
+        ...prev,
+        instances: prev.instances.map((i) => {
+          if (i.key !== key) return i;
+          const { fx: _drop, ...rest } = i;
+          return fx && fx.length ? { ...rest, fx } : rest;
+        }),
+      }));
+    },
+    [commit]
   );
 
   const onLayoutChange = useCallback(
@@ -340,14 +382,17 @@ export function OverviewPage({
     }
   };
 
-  /** 每块积木：作用域里带上自己的 key，模块内部据此记住形态、提供复制/移除 */
+  /** 每块积木：作用域里带上自己的 key，模块内部据此记住形态、改名、复制/移除 */
   const renderInstance = (inst: ModuleInstance) => (
     <InstanceScope.Provider
       value={{
         key: inst.key,
         id: inst.id,
+        title: inst.title,
+        setTitle: (t: string) => onRename(inst.key, t),
         remove: () => onRemove(inst.key),
         duplicate: () => onDuplicate(inst.key),
+        fx: resolveFx(inst.fx, motion),
       }}
     >
       {renderModule(inst.id)}
@@ -446,7 +491,9 @@ export function OverviewPage({
             )}
           </button>
           <span className="text-[11px] text-muted">
-            拖拽标题栏重排 · 四边四角缩放 · 同一模块可摆多块，各自记住形态
+            {dash.locked
+              ? '布局已锁定：解锁后可拖拽/缩放 · 双击标题可改名 · 「动效」里按块挑选动画'
+              : '拖拽标题栏重排 · 四边四角缩放 · 双击标题改名 · 「动效」按块挑 16 种动画'}
           </span>
         </div>
         <div className="flex items-center gap-1.5">
@@ -461,6 +508,31 @@ export function OverviewPage({
               {p.name}
             </button>
           ))}
+          <button
+            type="button"
+            onClick={() => setFxOpen(true)}
+            title="逐块挑选动效（16 种，按功耗分级）"
+            className={`inline-flex h-[26px] items-center gap-1 rounded-lg border px-2 text-[11.5px] font-medium transition ${
+              fxOpen
+                ? 'border-sky-400/60 bg-sky-500/10 text-sky-600 dark:text-sky-400'
+                : 'border-hairline/70 bg-elevated/70 text-muted hover:border-sky-400/50 hover:text-ink'
+            }`}
+          >
+            <Sparkles size={12.5} />
+            动效
+          </button>
+          <button
+            type="button"
+            onClick={() => toggleFlag('locked')}
+            title={dash.locked ? '解锁布局（可拖拽/缩放）' : '锁定布局（防止误碰）'}
+            className={`grid h-[26px] w-[26px] place-items-center rounded-lg border transition ${
+              dash.locked
+                ? 'border-amber-400/60 bg-amber-500/10 text-amber-600 dark:text-amber-400'
+                : 'border-hairline/70 bg-elevated/70 text-muted hover:text-ink'
+            }`}
+          >
+            {dash.locked ? <Lock size={12.5} /> : <Unlock size={12.5} />}
+          </button>
           <button
             type="button"
             onClick={doReset}
@@ -488,7 +560,10 @@ export function OverviewPage({
                     key={inst.key}
                     className="inline-flex items-center gap-1 rounded-lg border border-sky-400/40 bg-sky-500/8 py-1 pl-2 pr-1 text-[11.5px] text-ink"
                   >
-                    <span className="font-medium">{def?.title ?? inst.id}</span>
+                    <span className="font-medium">{inst.title?.trim() || def?.title || inst.id}</span>
+                    {inst.title?.trim() && (
+                      <span className="text-[10px] text-muted">{def?.title ?? inst.id}</span>
+                    )}
                     {inst.key !== inst.id && (
                       <span className="font-mono text-[10px] text-muted">#{inst.key.split('-').slice(1).join('-')}</span>
                     )}
@@ -559,6 +634,16 @@ export function OverviewPage({
         </div>
       )}
 
+      {/* 逐块动效面板 */}
+      {fxOpen && (
+        <FxPicker
+          instances={dash.instances}
+          motion={motion}
+          onSetFx={onSetFx}
+          onClose={() => setFxOpen(false)}
+        />
+      )}
+
       {/* 栅格布局 */}
       <div ref={containerRef as React.Ref<HTMLDivElement>} className="rg-dash w-full">
         {mounted && width > 0 ? (
@@ -570,13 +655,20 @@ export function OverviewPage({
             rowHeight={ROW_HEIGHT}
             margin={GRID_MARGIN}
             containerPadding={[0, 0]}
-            dragConfig={{ handle: '.drag-handle', cancel: '.no-drag' }}
-            resizeConfig={{ handles: ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'] }}
+            dragConfig={{ enabled: !dash.locked, handle: '.drag-handle', cancel: '.no-drag' }}
+            resizeConfig={{
+              enabled: !dash.locked,
+              handles: ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'],
+            }}
             onLayoutChange={onLayoutChange}
           >
             {dash.instances.map((inst) => (
               <div key={inst.key} className="overflow-hidden">
-                {renderInstance(inst)}
+                {/* 动效层加在内层：外层被 react-grid-layout 用 transform 定位，
+                    同一元素叠两个 transform 会互相覆盖 */}
+                <FxCard fx={resolveFx(inst.fx, motion)} className="h-full w-full">
+                  {renderInstance(inst)}
+                </FxCard>
               </div>
             ))}
           </ResponsiveGridLayout>

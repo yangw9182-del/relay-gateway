@@ -12,6 +12,7 @@ import { api, getGatewayBase, getEntryKey, post } from '../lib/api';
 import { fmtClock, fmtCompact, fmtInt, fmtMs } from '../lib/format';
 import { AppleCheckbox, AppleSwitch, EmptyState, Pill, SegmentedControl } from '../components/Controls';
 import { CallsTable } from '../components/CallsTable';
+import { SlideToConfirm } from '../components/Interactions';
 import type { CallItem } from '../types';
 
 type RangeKey = 'all' | '1h' | '24h' | '7d';
@@ -71,6 +72,8 @@ export function CallHistoryPage({ onToast }: { onToast: (m: string, k?: 'ok' | '
   const [enabled, setEnabled] = useState(false);
   const [busyCfg, setBusyCfg] = useState(false);
   const [expanded, setExpanded] = useState<string | null>(null);
+  /** 清空是重量级不可撤销操作：不放 window.confirm，改走「滑动确认」。 */
+  const [confirmClear, setConfirmClear] = useState(false);
   const reqId = useRef(0);
 
   const query = useCallback(
@@ -167,10 +170,10 @@ export function CallHistoryPage({ onToast }: { onToast: (m: string, k?: 'ok' | '
   }, [range, onlyFail, provider, model, q, onToast]);
 
   const clearAll = useCallback(async () => {
-    if (!window.confirm('确定清空全部调用历史？此操作不可撤销。')) return;
     try {
       await api('/api/calls/history', { method: 'DELETE' });
       onToast('调用历史已清空');
+      setConfirmClear(false);
       void load(0);
     } catch (e) {
       onToast(e instanceof Error ? e.message : '清空失败', 'bad');
@@ -264,7 +267,7 @@ export function CallHistoryPage({ onToast }: { onToast: (m: string, k?: 'ok' | '
             </button>
             <button
               type="button"
-              onClick={clearAll}
+              onClick={() => setConfirmClear((v) => !v)}
               className="btn-apple-secondary text-rose-500"
               disabled={!total}
             >
@@ -273,6 +276,24 @@ export function CallHistoryPage({ onToast }: { onToast: (m: string, k?: 'ok' | '
             </button>
           </div>
         </div>
+
+        {confirmClear && total > 0 && (
+          <div className="mt-3 flex items-center gap-3 rounded-xl border border-rose-500/30 bg-rose-500/[0.06] px-3 py-2">
+            <span className="min-w-0 flex-1 text-[11.5px] leading-snug text-rose-600 dark:text-rose-400">
+              清空后无法恢复。按住滑块拖到最右端确认，或直接取消。
+            </span>
+            <div className="w-[190px] shrink-0">
+              <SlideToConfirm label="拖到右端清空" doneLabel="正在清空" onConfirm={() => void clearAll()} />
+            </div>
+            <button
+              type="button"
+              onClick={() => setConfirmClear(false)}
+              className="btn-apple-secondary shrink-0"
+            >
+              取消
+            </button>
+          </div>
+        )}
 
         {/* 汇总条 */}
         {summary && total > 0 && (

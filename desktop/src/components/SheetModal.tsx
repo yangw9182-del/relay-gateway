@@ -84,7 +84,7 @@ export function SheetModal({
       onClick={onClose}
     >
       <div
-        className="apple-glass w-full max-w-[420px] rounded-2xl p-5"
+        className="apple-glass w-full max-w-[420px] rounded-2xl p-5 [animation:sheetIn_220ms_cubic-bezier(0.22,1,0.36,1)]"
         onClick={(e) => e.stopPropagation()}
       >
         <h3 className="text-[15.5px] font-semibold text-ink">

@@ -843,6 +843,66 @@ Model 类错误摘 30 分钟，账号被隔离（无余额 / 连续 5·8 次失�
 
 ---
 
+### 4.18 界面动效体系（16 种，可按积木自选）+ 组件库交互范式接入
+
+本轮**纯前端**改动，未触碰后端；全部通过 `npx tsc --noEmit`（0 error）与 `cd desktop && npm run build`。
+
+#### 一、动效注册表与全局策略（新增 `desktop/src/lib/motion.ts`、`use-motion.ts`）
+- `FxId` 共 16 项：`spotlight / scrollReveal / borderBeam / magnetic / scrolltelling / tilt / textScramble / shimmer / parallax / countUp / hoverLift / typewriter / stagger / marquee / spring / easing`；每项带 `scope`（card/text/element/page）与 `cost`（1 瞬时 / 2 交互 / 3 常驻），供功耗分级。
+- `MotionConfig{enabled, powerSaver, glass, defaults}` 存 `rg.motion.v1`；`DEFAULT_FX=['hoverLift','easing','countUp']`（只开零功耗三项）。
+- `applyMotionAttrs()` 写 `html.dataset.fx / powerSave / glass`；`watchPageVisibility()` 写 `html.dataset.hidden='1'|'0'`，窗口失焦时暂停常驻动画（borderBeam / shimmer / marquee `animation-play-state:paused`）。
+- `resolveFx(instanceFx, cfg)`：全局关 → 空集；实例未选 → 全局默认；省电模式再滤掉 `cost===3`。`fxClasses()` 只输出纯 CSS 可承载的类名，`tilt/countUp/magnetic/marquee/parallax` 交给 JS 组件。
+- `lowPowerDevice()`：`cores<=4` 或 `deviceMemory<=4` 视为低配 → 自动建议省电。
+
+#### 二、CSS 动效层（`desktop/src/index.css` 新增约 300 行）
+- 分层结构 `.fx-layer`（变量 `--fx-x/--fx-y/--fx-py`）→ `.fx-body`（承载 hoverLift/spring/stagger 的位移与缩放）→ `.fx-tilt`（`preserve-3d`，倾斜单独一层，避免与位移抢 transform）。
+- **光效层 `.fx-spot`（z-index 3）/ `.fx-bg`（z-index 2）**：卡片本体 `.apple-card` 是不透明的 `bg-surface`，所以光效必须叠在**卡片之上**才可见（早期写成 z-index:0 被盖住，表现为「聚光灯完全没反应」，已修）。两者都 `pointer-events:none`，不影响按钮与拖拽。
+- 全部只用 `transform / opacity / filter`；微交互 120~180ms、入场 200~260ms，符合「动画不拖沓」要求。
+- `scrollReveal` 走原生 `animation-timeline: view()` + `animation-range: entry 6% cover 30%`，零 JS、零滚动监听。
+- 全局降级：`html[data-fx='off']`、`html[data-power-save='1']`、`html[data-reduce-motion='1']`、`html[data-hidden='1']` 四套规则分别关停常驻动画 / 光斑 / 视差 / 暂停。
+- 新增全站悬停上浮（`html[data-fx='on'] .apple-card:not(.fx-layer *)`，用独立 `translate` 属性，不覆盖卡片自身 transform）与玻璃拟态（`html[data-glass='1'] .apple-card` 用 `color-mix` + `backdrop-filter`，默认关）。
+- 新增 `@keyframes sheetIn`（220ms）/ `drawerIn`（240ms），弹窗与抽屉过渡落在用户要求的 200~300ms 区间。
+
+#### 三、动效组件
+- `overview/FxCard.tsx`：一个 rAF 同时驱动 spotlight（写百分比变量）、tilt（`perspective(1200px) rotateX/Y ±8deg`）、magnetic（±4px）；`e.buttons!==0` 直接 return，**不抢 react-grid-layout 的拖拽**；离开/取消回正 320ms。另一个 effect 处理 parallax（向上找滚动祖先，限 ±40px）。
+- `overview/FxText.tsx`：textScramble（320ms 逐位定格）、typewriter（18ms/字，上限 420ms）、marquee。
+- `overview/CountUp.tsx`：`useCountUp` **首挂不滚、方向由新旧值大小自动决定**（递增/递减都支持），easeOutQuad + rAF；`Num` 组件带 `tabular-nums`。
+- **减少动效判定统一口径**：应用内开关（`html.dataset.reduceMotion`）优先，属性缺失才退回 `prefers-reduced-motion`。此前三个组件只看系统媒体查询，导致「设置里关掉减少动效」无效（Windows 全局开了减少动态效果时，聚光灯/倾斜/磁吸/文字解码全部静默不工作）—— 已统一修正。
+- `overview/FxPicker.tsx`：逐块挑动效面板（16 项 2 列 + 功耗标签 + 省电自动禁用提示），后加**「一键组合」三档**（清爽 / 科技 / 极简）与「套用到全部」。
+- `overview/ModuleShell.tsx`：新增 `EditableTitle`（双击或铅笔就地改名），标题若含 textScramble/typewriter/marquee 则交给 `FxText` 渲染。
+- `pages/Overview.tsx`：栅格内每块 `<FxCard fx={resolveFx(inst.fx, motion)}>`；工具条「动效」按钮打开 FxPicker；`dragConfig/resizeConfig` 受 `dash.locked` 控制。
+- `pages/Settings.tsx` 插入 `<MotionSettingsCard />`（4 行开关：界面动效 / 省电模式 / 玻璃拟态 / 减少动效 + 「新积木默认动效」chips）。
+
+#### 四、组件库交互范式接入（全部自研，零新依赖，新增 `components/Interactions.tsx`）
+- `Magnetic`：指针靠近时温和跟手（±strength px，180ms 曲线）。
+- `SlideToConfirm`：**破坏性操作的滑动确认**（Pointer Events + `setPointerCapture`，`scaleX` 进度层不改布局，拖过 80% 触发；`role="button"` + Enter/空格键盘可达）。已落到 3 处：调用历史清空、监控与流水清空、存储瘦身（清除过期快照 / 清除历史备份）。
+- `Aurora`：极光底纹（三团 blur(46px) 渐变，22~30s 缓慢漂移），已用于首页 Hero 卡；随场景限速/静止。
+- `StatusOrb`：带 `animate-ping` 扩散圈的状态光点，已用于 Hero「服务运行中」。
+- `Controls.tsx` 两处增强（**均默认关闭，存量 27 / 20+ 处调用零影响**）：
+  - `SegmentedControl` 新增 `sliding?: boolean`：绝对定位滑块 + `translateX/width` 过渡（200ms），当前仅「监控与流水」顶部三段切换启用。
+  - `StatCard` 新增 `aurora?: boolean`：复用 `.fx-aurora*` 给关键指标卡加缓慢流光，已用于签到页「今日签到成功」「今日折算入账」。
+- `App.tsx` 启动改调 `initAppearance()`（顺带修掉 `html[data-colorblind]` / `data-reduce-motion` 一直为 null 的旧缺陷）。
+
+#### 五、本机验证
+- `npx tsc --noEmit` = 0 error；`npm run build` 通过，产物 `index-B_EJN1uc.css 71.00 kB / index-DidJKaL1.js 342.62 kB / grid-u3zRAJgT.js 211.66 kB / charts-BsXB5D8F.js 449.09 kB`（2252 modules）。
+- 真机浏览器（`python -m http.server 5199` 静态代理 dist，指向 8788）实测：
+  - 首页 14 块积木、`html` 数据集 `{fx:on, powerSave:0, glass:0, reduceMotion:0, hidden:0, theme:porcelain, colorblind:0}`。
+  - 动效面板：14 个实例 chip、16 项全列、「一键组合」三档 + 「套用到全部」均正常；勾选科技档后 `localStorage['rg.dashboard.v4']` 里 `kpi.fx = ['hoverLift','easing','countUp','spotlight','tilt','borderBeam','textScramble']`，DOM 类名同步，光晕位置随指针写入 `--fx-x/--fx-y`（`28%/30%`），倾斜写 `perspective(1200px) rotateX(2.8deg) rotateY(2.8deg)`。
+  - 监控与流水：三段切换有滑动指示器（`translateX(3px) width:99px`）；「清空」弹出粉色滑动确认条（提示语 + 滑块 + 取消）。
+  - 签到中心：两张 KPI 卡带 `fxAuroraA` 动画且 `animation-play-state: running`。
+  - 设置页「动效与性能」4 行开关 + 默认动效 chips 布局正常，右上状态胶囊显示「标准」。
+  - 控制台 error/warning 均为空。
+
+#### 六、本机数据目录整理（`%LOCALAPPDATA%\RelayGateway` 变纯数据目录）
+- 澄清：**真正被运行的是安装目录** `%LOCALAPPDATA%\Programs\RelayGateway`（NSIS 装的，注册表与开始菜单快捷方式都指向它）；数据目录下那份 `relay-gateway.exe` / `gw-cli.exe` 只被两个 bat 使用。
+- 两个 bat（`启动-窗口版.bat` / `启动-控制台版.bat`）已改为**优先调用安装目录的主程序**，找不到才回落本目录，提示文案也改成「未找到已安装的 Relay Gateway 主程序，请重新运行 Setup」。
+- 删除数据目录下的重复二进制与旧 dev 包：`relay-gateway.exe`(20,060,160 B)、`gw-cli.exe`(15,557,632 B)、`relay-gateway-dev-21fe641-windows-x64.zip`(13,954,477 B)、0 字节 `rust_gateway.log` —— **释放约 49.57 MB**（115,341,503 → 65,769,234 B）。
+- 保留：`window/`（WebView2 用户数据，最占空间）、两个 bat、`last_config_path.txt`、`README.md`、`window.json`。**未复制、未移动任何配置**。
+- 注意：写 bat 必须用 **CRLF + UTF-8 无 BOM**（`chcp 65001`）。用 LF 写入会让 cmd 把整文件当一行执行，出现 `'t' 不是内部或外部命令` 之类的连环报错。已用 PowerShell 统一转换行尾修复。
+- 修复后实测：`启动-控制台版.bat 8799` 拉起的是安装目录那份 `gw-cli.exe`（pid 确认路径），`/api/health` 返回 200。
+
+---
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

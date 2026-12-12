@@ -7,6 +7,7 @@ import { THEMES, type ThemeId } from '../lib/themes';
 import type { CapsStateResponse, StatsResponse } from '../types';
 import { AppleSwitch, KvRow, Pill, SegmentedControl } from '../components/Controls';
 import { SystemAdvancedSettingsCard } from '../components/AdvancedPanels';
+import { MotionSettingsCard } from '../components/MotionPanel';
 
 export function SettingsPage({
   stats,
@@ -431,6 +432,9 @@ export function SettingsPage({
           })}
         </div>
       </div>
+
+      {/* 动效与性能 */}
+      <MotionSettingsCard onToast={onToast} />
 
       <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-2">
         {/* Left Column: 安全密钥中心 + 接口清单 */}

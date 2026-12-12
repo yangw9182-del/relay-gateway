@@ -163,6 +163,35 @@ html[data-reduce-motion='1'] *::after {
   animation: fadeIn 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+/* 弹层入场（200~300ms 区间）：只动 opacity + translate/scale，避免触发布局 */
+@keyframes sheetIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes drawerIn {
+  from {
+    opacity: 0;
+    transform: translateX(18px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+/* 减少动效下直接落到终态（全局 0.001ms 规则已兜底，这里补 fill-mode 防闪） */
+html[data-reduce-motion='1'] [class*='[animation:sheetIn'],
+html[data-reduce-motion='1'] [class*='[animation:drawerIn'] {
+  animation: none !important;
+}
+
 /* Layered Bento cards & subtle glass panels */
 @layer components {
   .apple-card {
@@ -197,6 +226,440 @@ html[data-reduce-motion='1'] *::after {
   .btn-apple-danger {
     @apply inline-flex shrink-0 select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-[10px] bg-rose-500/[0.12] px-3 py-1.5 text-[12.5px] font-medium text-rose-600 transition-transform duration-150 hover:bg-rose-500/20 active:scale-[0.97] dark:bg-rose-500/20 dark:text-rose-400;
   }
+}
+
+/* ------------------------------------------------------------------
+ * 动效层（16 种可选效果）
+ * 铁律：只用 transform / opacity / filter，绝不动 width/left/top；
+ *       微交互 120~180ms，入场 200~260ms，循环动画一律可被省电模式关掉。
+ * ------------------------------------------------------------------ */
+
+/* 卡片动效外壳：效果层与内容层分离，避免 transform 互相打架 */
+.fx-layer {
+  position: relative;
+  height: 100%;
+  width: 100%;
+  --fx-x: 50%;
+  --fx-y: 50%;
+  --fx-py: 0;
+  --fx-shift: 0px;
+}
+
+.fx-body {
+  height: 100%;
+  width: 100%;
+  transform: translate3d(0, 0, 0);
+  transition:
+    transform 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 160ms ease-out;
+}
+
+/* 倾斜层单独一层：hoverLift / spring 改的是 .fx-body，两者不会互相覆盖 */
+.fx-tilt {
+  height: 100%;
+  width: 100%;
+  transform-style: preserve-3d;
+}
+
+.fx-spot,
+.fx-bg {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 0;
+}
+
+/* 卡片本体是不透明的（bg-surface），所以光效层必须叠在它**上面**才看得见；
+   两者都是 pointer-events:none，不会挡住按钮与拖拽。 */
+.fx-spot {
+  z-index: 3;
+  opacity: 0;
+  transition: opacity 160ms ease-out;
+  background: radial-gradient(
+    240px circle at var(--fx-x) var(--fx-y),
+    rgba(140, 190, 255, 0.16),
+    transparent 68%
+  );
+}
+
+.fx-bg {
+  z-index: 2;
+  opacity: 0.55;
+  background: radial-gradient(120% 90% at 50% 0%, rgba(120, 170, 255, 0.1), transparent 70%);
+}
+
+/* 1. Spotlight：光晕跟着指针，纯 opacity 显隐 */
+.fx-spotlight:hover .fx-spot {
+  opacity: 1;
+}
+
+/* 2. Scroll Reveal：滚动驱动，零 JS、零监听（Chromium 115+） */
+@keyframes fxRevealIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 12px, 0) scale(0.993);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@supports (animation-timeline: view()) {
+  html[data-fx='on'] .fx-scrollReveal {
+    animation: fxRevealIn linear both;
+    animation-timeline: view();
+    animation-range: entry 6% cover 30%;
+  }
+}
+
+/* 3. Border Beam：光线沿边框跑一圈（1px 环，开销可忽略） */
+@keyframes fxBeam {
+  from {
+    background-position: 220% 0;
+  }
+  to {
+    background-position: -120% 0;
+  }
+}
+
+.fx-borderBeam::before {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  padding: 1px;
+  pointer-events: none;
+  background: linear-gradient(
+    115deg,
+    transparent 32%,
+    color-mix(in srgb, var(--c-accent, #0ea5e9) 90%, white) 50%,
+    transparent 68%
+  );
+  background-size: 240% 100%;
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  animation: fxBeam 4.5s linear infinite;
+  z-index: 1;
+}
+
+/* 4. Magnetic：偏移量由 JS 写在 --fx-mx/--fx-my 上 */
+.fx-magnetic [data-magnetic] {
+  transform: translate3d(var(--fx-mx, 0px), var(--fx-my, 0px), 0);
+  transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* 5. Scrolltelling：卡内滚动吸附 + 头部吸顶 */
+.fx-scrolltelling .overflow-auto,
+.fx-scrolltelling .overflow-y-auto {
+  scroll-snap-type: y proximity;
+  overscroll-behavior: contain;
+}
+
+.fx-scrolltelling .overflow-auto > *,
+.fx-scrolltelling .overflow-y-auto > * {
+  scroll-snap-align: start;
+}
+
+.fx-scrolltelling header {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  backdrop-filter: blur(8px);
+}
+
+/* 6. 3D Tilt：由 TiltCard 直接写 transform，这里只给回正曲线 */
+
+/* 7. Text Scramble / 12. Typewriter / 14. Marquee：由 EditableTitle 控制文本 */
+
+@keyframes fxMarquee {
+  0%,
+  12% {
+    transform: translate3d(0, 0, 0);
+  }
+  88%,
+  100% {
+    transform: translate3d(calc(-1 * var(--fx-shift)), 0, 0);
+  }
+}
+
+.fx-marquee .fx-track {
+  display: inline-block;
+  white-space: nowrap;
+  animation: fxMarquee 9s ease-in-out infinite alternate;
+}
+
+.fx-marquee:hover .fx-track {
+  animation-play-state: paused;
+}
+
+/* 8. Shimmer：高光周期性扫过表面 */
+@keyframes fxShimmer {
+  0% {
+    transform: translate3d(-130%, 0, 0);
+  }
+  55%,
+  100% {
+    transform: translate3d(130%, 0, 0);
+  }
+}
+
+.fx-shimmer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 55%;
+  pointer-events: none;
+  background: linear-gradient(100deg, transparent, rgba(255, 255, 255, 0.14), transparent);
+  transform: translate3d(-130%, 0, 0);
+  animation: fxShimmer 5.5s ease-in-out infinite;
+  z-index: 1;
+}
+
+/* 9. Parallax：背景层随滚动缓移（--fx-py 由 JS 写入） */
+.fx-parallax .fx-bg {
+  opacity: 1;
+  transform: translate3d(0, calc(var(--fx-py) * -1px), 0) scale(1.06);
+  transition: transform 90ms linear;
+}
+
+/* 10. Count Up：由 Num 组件逐帧写文本 */
+
+/* 11. Hover Lift：整体上浮 + 阴影加深 */
+.fx-hoverLift:hover .fx-body {
+  transform: translate3d(0, -3px, 0);
+}
+
+.fx-hoverLift:hover .fx-body > * {
+  box-shadow: 0 14px 34px -18px rgba(0, 0, 0, 0.45);
+}
+
+/* 13. Stagger：一组元素依次进入（只在挂载时跑一次） */
+@keyframes fxStaggerIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.fx-stagger .fx-body > * {
+  animation: fxStaggerIn 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.fx-stagger .fx-body > *:nth-child(2) {
+  animation-delay: 45ms;
+}
+.fx-stagger .fx-body > *:nth-child(3) {
+  animation-delay: 90ms;
+}
+.fx-stagger .fx-body > *:nth-child(4) {
+  animation-delay: 135ms;
+}
+.fx-stagger .fx-body > *:nth-child(5) {
+  animation-delay: 180ms;
+}
+.fx-stagger .fx-body > *:nth-child(n + 6) {
+  animation-delay: 220ms;
+}
+
+/* 15. Spring：带一点回弹的悬停微缩放 */
+.fx-spring .fx-body {
+  transition: transform 260ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.fx-spring:hover .fx-body {
+  transform: scale(1.012);
+}
+
+/* 16. Easing：把卡内交互件统一到 ease-out 曲线 */
+.fx-easing .fx-body button,
+.fx-easing .fx-body a,
+.fx-easing .fx-body [role='button'] {
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  transition-duration: 160ms;
+}
+
+/* 全局关停：动效关闭 / 省电 / 减少动效 三种情况都不跑循环动画 */
+html[data-fx='off'] .fx-layer::before,
+html[data-fx='off'] .fx-layer::after {
+  animation: none;
+  opacity: 0;
+}
+
+html[data-power-save='1'] .fx-borderBeam::before,
+html[data-power-save='1'] .fx-shimmer::after,
+html[data-power-save='1'] .fx-marquee .fx-track {
+  animation: none;
+}
+
+html[data-power-save='1'] .fx-spot {
+  display: none;
+}
+
+html[data-power-save='1'] .fx-parallax .fx-bg {
+  transform: none;
+}
+
+/* 玻璃拟态：吃掉 GPU 预算，所以默认关、只在用户显式开启时生效 */
+html[data-glass='1'] .apple-card {
+  background: color-mix(in srgb, var(--c-surface) 76%, transparent);
+  backdrop-filter: blur(14px) saturate(150%);
+}
+
+/* 全站悬停上浮（不只是首页）：卡片轻微抬起 + 阴影加深。
+   用独立的 `translate` 属性而不是 `transform`，这样不会覆盖卡片自身可能已有的 transform；
+   首页里的卡片由 FxCard 的 .fx-body 负责，这里用 :not() 排除，避免抬两层。 */
+html[data-fx='on'] .apple-card:not(.fx-layer *) {
+  transition:
+    box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    translate 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (hover: hover) {
+  html[data-fx='on'] .apple-card:hover:not(.fx-layer *) {
+    translate: 0 -2px;
+    border-color: rgb(var(--c-accent) / 0.34);
+    box-shadow:
+      0 12px 30px -14px rgba(0, 0, 0, 0.22),
+      0 2px 6px -2px rgba(0, 0, 0, 0.06);
+  }
+}
+
+/* 省电模式不做位移，只留边框/阴影，减少合成层重绘 */
+html[data-power-save='1'] .apple-card:hover:not(.fx-layer *) {
+  translate: none;
+}
+
+/* 极光底纹（Hero 卡片装饰）：三团低透明度渐变慢速漂移，纯 transform 动画 */
+.fx-aurora {
+  position: absolute;
+  inset: -20%;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0.85;
+}
+
+.fx-aurora > span {
+  position: absolute;
+  display: block;
+  border-radius: 9999px;
+  filter: blur(46px);
+  will-change: transform;
+}
+
+.fx-aurora-a {
+  height: 52%;
+  width: 46%;
+  left: 4%;
+  top: 6%;
+  background: radial-gradient(circle, rgba(56, 189, 248, 0.34), transparent 68%);
+  animation: fxAuroraA 22s ease-in-out infinite alternate;
+}
+
+.fx-aurora-b {
+  height: 58%;
+  width: 44%;
+  right: 6%;
+  top: 2%;
+  background: radial-gradient(circle, rgba(129, 140, 248, 0.28), transparent 68%);
+  animation: fxAuroraB 26s ease-in-out infinite alternate;
+}
+
+.fx-aurora-c {
+  height: 44%;
+  width: 40%;
+  right: 18%;
+  bottom: 0%;
+  background: radial-gradient(circle, rgba(16, 185, 129, 0.2), transparent 70%);
+  animation: fxAuroraA 30s ease-in-out infinite alternate-reverse;
+}
+
+@keyframes fxAuroraA {
+  from {
+    transform: translate3d(-6%, -4%, 0) scale(1);
+  }
+  to {
+    transform: translate3d(10%, 8%, 0) scale(1.16);
+  }
+}
+
+@keyframes fxAuroraB {
+  from {
+    transform: translate3d(4%, 6%, 0) scale(1.08);
+  }
+  to {
+    transform: translate3d(-8%, -6%, 0) scale(0.94);
+  }
+}
+
+html[data-power-save='1'] .fx-aurora > span,
+html[data-reduce-motion='1'] .fx-aurora > span,
+html[data-fx='off'] .fx-aurora > span,
+html[data-hidden='1'] .fx-aurora > span {
+  animation: none;
+}
+
+html[data-power-save='1'] .fx-aurora,
+html[data-reduce-motion='1'] .fx-aurora {
+  opacity: 0.5;
+}
+
+/* ——— 交互打磨（借鉴组件库的做法，但套在我们自己的配色/圆角体系上）——— */
+
+/* 统一键盘焦点环：只在键盘导航时出现，鼠标点击不闪蓝框 */
+:where(button, [role='button'], a, input, select, textarea):focus-visible {
+  outline: 2px solid rgb(var(--c-accent) / 0.55);
+  outline-offset: 2px;
+}
+
+/* 卡片按下反馈：比 hover 更"实"，但只动 1px，不产生布局抖动 */
+@media (hover: hover) {
+  html[data-fx='on'] .apple-card:active:not(.fx-layer *) {
+    translate: 0 0;
+  }
+}
+
+/* 输入框聚焦时轻微抬起，暗示"正在编辑" */
+input:not([type='checkbox']):not([type='radio']):focus,
+select:focus,
+textarea:focus {
+  transition:
+    box-shadow 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 160ms ease-out;
+  box-shadow: 0 0 0 3px rgb(var(--c-accent) / 0.12);
+}
+
+/* 表格行 hover：整行轻微提亮，替代斑马纹 */
+@media (hover: hover) {
+  tbody tr {
+    transition: background-color 140ms ease-out;
+  }
+}
+
+/* 减少动效 / 系统偏好：一切入场与循环都停掉，只留状态变化 */
+html[data-reduce-motion='1'] .fx-spot,
+html[data-reduce-motion='1'] .fx-bg {
+  display: none;
+}
+
+/* 窗口不可见（最小化、切到别的应用）时暂停常驻循环动画：
+   合成线程会继续跑这些 keyframes，白白烧电，暂停是最省的做法 */
+html[data-hidden='1'] .fx-borderBeam::before,
+html[data-hidden='1'] .fx-shimmer::after,
+html[data-hidden='1'] .fx-marquee .fx-track {
+  animation-play-state: paused;
 }
 
 /* Crisp scrollbars with legible contrast across light & dark themes */

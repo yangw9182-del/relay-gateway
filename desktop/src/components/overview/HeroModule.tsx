@@ -2,7 +2,8 @@ import { Bolt, CalendarCheck, CopyPlus, GripVertical, KeyRound, RefreshCw, X, Za
 import { fmtMs } from '../../lib/format';
 import { getEntryKey } from '../../lib/api';
 import { Pill } from '../Controls';
-import { CopyChip } from './ModuleShell';
+import { CopyChip, EditableTitle } from './ModuleShell';
+import { Aurora, Magnetic, StatusOrb } from '../Interactions';
 import { useInstanceScope } from './InstanceContext';
 import type { OverviewCtx } from './shared';
 
@@ -46,15 +47,13 @@ export function HeroModule({ ctx }: { ctx: OverviewCtx }) {
           )}
         </div>
       </div>
-      <div className="pointer-events-none absolute -right-14 -top-14 h-44 w-44 rounded-full bg-sky-500/10 blur-2xl" />
+      <Aurora />
       <div className="relative flex min-h-0 flex-1 flex-wrap items-start justify-between gap-3 p-4 sm:p-5 sm:pt-3">
         <div className="min-w-0 space-y-2">
-          <h1 className="text-[20px] font-bold tracking-tight text-ink">控制总览</h1>
+          <EditableTitle value={scope?.title} fallback="控制总览" size="text-[20px] tracking-tight" />
           <div className="flex flex-wrap items-center gap-2">
             <Pill tone={stats ? 'ok' : 'warn'}>
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${stats ? 'bg-emerald-500' : 'bg-amber-500 animate-pulse'}`}
-              />
+              <StatusOrb ok={!!stats} />
               {stats ? '服务运行中' : '等待连接'}
             </Pill>
             <Pill tone="info">{stats?.settings?.balance_pool || 'round-robin'}</Pill>
@@ -104,10 +103,12 @@ export function HeroModule({ ctx }: { ctx: OverviewCtx }) {
             <RefreshCw size={14} />
             热重载
           </button>
-          <button type="button" className="btn-apple-primary" onClick={() => onNavigate('checkin')}>
-            <CalendarCheck size={14} />
-            打开签到中心
-          </button>
+          <Magnetic strength={5}>
+            <button type="button" className="btn-apple-primary" onClick={() => onNavigate('checkin')}>
+              <CalendarCheck size={14} />
+              打开签到中心
+            </button>
+          </Magnetic>
         </div>
       </div>
     </div>

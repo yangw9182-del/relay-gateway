@@ -1,0 +1,192 @@
+import { useEffect, useRef } from 'react';
+import { fxClasses, type FxId } from '../../lib/motion';
+
+/**
+ * 一块积木的动效外壳。
+ *
+ * 分工（每层只负责一件事，互不覆盖 transform）：
+ * - 最外层 `.fx-layer`：CSS 类效果的宿主（spotlight / borderBeam / shimmer / stagger / scrollReveal…），
+ *   同时把指针位置写进 `--fx-x` / `--fx-y` 变量；
+ * - 中层 `.fx-body`：hoverLift / spring 这类 CSS transform；
+ * - 内层 `.fx-tilt`：tilt（3D 倾斜）与 magnetic（磁吸）合并在**一个** rAF 里算，
+ *   避免两次写 transform 打架；
+ * - `.fx-spot` / `.fx-bg`：纯装饰层，`pointer-events: none`。
+ *
+ * 功耗约束：没有效果时一个监听都不挂；`pointermove` 只写 CSS 变量 + 改 style.transform，
+ * 完全不进 React state；窗口失焦/隐藏时循环动画由 CSS 侧暂停（见 index.css）。
+ */
+export function FxCard({
+  fx,
+  className = '',
+  children,
+}: {
+  fx: FxId[];
+  className?: string;
+  children: React.ReactNode;
+}) {
+  const root = useRef<HTMLDivElement>(null);
+  const inner = useRef<HTMLDivElement>(null);
+
+  const hasSpot = fx.includes('spotlight');
+  const hasTilt = fx.includes('tilt');
+  const hasMag = fx.includes('magnetic');
+  const hasParallax = fx.includes('parallax');
+
+  useEffect(() => {
+    const el = root.current;
+    const body = inner.current;
+    if (!el || !body) return;
+
+    // 以应用内开关为准（App 启动时总会写入 data-reduce-motion）；
+    // 只有在属性缺失时才退回系统偏好，这样「设置 → 减少动效」能覆盖系统值。
+    const attr = document.documentElement.dataset.reduceMotion;
+    const reduced =
+      attr === '1'
+        ? true
+        : attr === '0'
+          ? false
+          : (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false);
+    if (reduced) return;
+
+    if (!hasSpot && !hasTilt && !hasMag) {
+      body.style.transform = '';
+      body.style.willChange = '';
+      return;
+    }
+
+    let raf = 0;
+    let tx = 0;
+    let ty = 0;
+    let mx = 0;
+    let my = 0;
+    let easing = false;
+
+    const apply = () => {
+      raf = 0;
+      if (hasTilt && hasMag) {
+        body.style.transform =
+          `perspective(1200px) rotateX(${tx.toFixed(2)}deg) rotateY(${ty.toFixed(2)}deg) ` +
+          `translate3d(${mx.toFixed(1)}px, ${my.toFixed(1)}px, 0)`;
+      } else if (hasTilt) {
+        body.style.transform = `perspective(1200px) rotateX(${tx.toFixed(2)}deg) rotateY(${ty.toFixed(2)}deg)`;
+      } else {
+        body.style.transform = `translate3d(${mx.toFixed(1)}px, ${my.toFixed(1)}px, 0)`;
+      }
+    };
+    const schedule = () => {
+      if (!raf) raf = requestAnimationFrame(apply);
+    };
+    const setEasing = (on: boolean) => {
+      if (easing === on) return;
+      easing = on;
+      body.style.transition = on ? 'transform 320ms cubic-bezier(0.22, 1, 0.36, 1)' : 'none';
+    };
+
+    const onMove = (e: PointerEvent) => {
+      // 按住任何键说明在拖拽/缩放/选中，直接放行，别和 RGL 抢
+      if (e.buttons !== 0) return;
+      const r = el.getBoundingClientRect();
+      if (!r.width || !r.height) return;
+      const px = (e.clientX - r.left) / r.width;
+      const py = (e.clientY - r.top) / r.height;
+
+      if (hasSpot) {
+        // 只写 CSS 变量：不触发布局，合成层直接重绘渐变
+        el.style.setProperty('--fx-x', `${(px * 100).toFixed(1)}%`);
+        el.style.setProperty('--fx-y', `${(py * 100).toFixed(1)}%`);
+      }
+      if (hasTilt) {
+        const dx = Math.max(-1, Math.min(1, px - 0.5));
+        const dy = Math.max(-1, Math.min(1, py - 0.5));
+        ty = dx * 8;
+        tx = -dy * 8;
+      }
+      if (hasMag) {
+        // 距中心越远吸力越大，上限 4px，够"有反馈"但不糊
+        const dx = Math.max(-1, Math.min(1, (px - 0.5) * 2));
+        const dy = Math.max(-1, Math.min(1, (py - 0.5) * 2));
+        mx = dx * 4;
+        my = dy * 4;
+      }
+      setEasing(false);
+      schedule();
+    };
+
+    const reset = () => {
+      tx = 0;
+      ty = 0;
+      mx = 0;
+      my = 0;
+      setEasing(true);
+      schedule();
+    };
+
+    el.style.setProperty('--fx-x', '50%');
+    el.style.setProperty('--fx-y', '50%');
+    body.style.willChange = 'transform';
+    el.addEventListener('pointermove', onMove, { passive: true });
+    el.addEventListener('pointerleave', reset);
+    el.addEventListener('pointercancel', reset);
+    el.addEventListener('pointerdown', reset);
+    return () => {
+      el.removeEventListener('pointermove', onMove);
+      el.removeEventListener('pointerleave', reset);
+      el.removeEventListener('pointercancel', reset);
+      el.removeEventListener('pointerdown', reset);
+      if (raf) cancelAnimationFrame(raf);
+      body.style.transform = '';
+      body.style.willChange = '';
+      body.style.transition = '';
+    };
+  }, [hasMag, hasSpot, hasTilt]);
+
+  // 视差：找最近的可滚动祖先，滚动时只改一个变量
+  useEffect(() => {
+    const el = root.current;
+    if (!el || !hasParallax) return;
+    let parent = el.parentElement;
+    while (parent && parent !== document.body) {
+      const oy = getComputedStyle(parent).overflowY;
+      if (oy === 'auto' || oy === 'scroll') break;
+      parent = parent.parentElement;
+    }
+    const scroller: HTMLElement | Window | null =
+      parent && parent !== document.body ? parent : null;
+    if (!scroller) return;
+
+    const node = scroller as HTMLElement;
+    let raf = 0;
+    const update = () => {
+      raf = 0;
+      const r = el.getBoundingClientRect();
+      // 相对视口中心的偏移，限制在 ±40px，轻微位移即可
+      const mid = r.top + r.height / 2 - window.innerHeight / 2;
+      const shift = Math.max(-40, Math.min(40, mid * -0.06));
+      el.style.setProperty('--fx-py', shift.toFixed(1));
+    };
+    const onScroll = () => {
+      if (!raf) raf = requestAnimationFrame(update);
+    };
+    update();
+    node.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      node.removeEventListener('scroll', onScroll);
+      if (raf) cancelAnimationFrame(raf);
+      el.style.removeProperty('--fx-py');
+    };
+  }, [hasParallax]);
+
+  const cls = `${fxClasses(fx)} ${className}`.trim();
+
+  return (
+    <div ref={root} className={cls}>
+      {hasParallax && <div className="fx-bg" />}
+      {hasSpot && <div className="fx-spot" />}
+      <div className="fx-body relative z-[1]">
+        <div ref={inner} className="fx-tilt h-full w-full">
+          {children}
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -11,7 +11,8 @@ import {
   syncTrayTooltip,
 } from './lib/api';
 import { fmtClock, fmtCompact } from './lib/format';
-import { applyTheme, cycleNextTheme, getSavedTheme, type ThemeId } from './lib/themes';
+import { applyTheme, cycleNextTheme, initAppearance, type ThemeId } from './lib/themes';
+import { applyMotionAttrs, getMotion, watchPageVisibility } from './lib/motion';
 import type { SeriesBucket, StatsResponse, ViewKey } from './types';
 import { TitleBar } from './components/TitleBar';
 import { Sidebar } from './components/Sidebar';
@@ -39,8 +40,12 @@ export default function App() {
     return saved || 'overview';
   });
   const [themeId, setThemeId] = useState<ThemeId>(() => {
-    const initial = getSavedTheme();
-    applyTheme(initial);
+    // initAppearance = 主题 + 色盲友好 + 减少动效 三件套一起初始化；
+    // 后两项原先漏了，导致 html[data-reduce-motion] 一直是 null，CSS 里那套降级规则形同虚设。
+    const initial = initAppearance();
+    // 动效属性必须在这里写一次：saveMotion 里只覆盖「用户改配置」的路径，
+    // 首次进入应用时没人调它，CSS 的 data-fx/data-power-save 会全是 null。
+    applyMotionAttrs(getMotion());
     return initial;
   });
   const [listenAddr, setListenAddr] = useState('127.0.0.1:8788');
@@ -119,6 +124,10 @@ export default function App() {
     } catch {
       /* ignore */
     }
+  }, []);
+
+  useEffect(() => {
+    return watchPageVisibility();
   }, []);
 
   useEffect(() => {

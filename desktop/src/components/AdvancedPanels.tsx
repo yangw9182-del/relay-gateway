@@ -16,6 +16,8 @@ import { api, openExternalUrl, post } from '../lib/api';
 import { fmtCompact } from '../lib/format';
 import { APP_VERSION } from '../lib/version';
 import { AppleSwitch, Pill } from './Controls';
+import { SlideToConfirm } from './Interactions';
+import { Num } from './overview/CountUp';
 
 type ToastFn = (msg: string, kind?: 'ok' | 'warn' | 'bad') => void;
 
@@ -858,6 +860,8 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
   const [updateInfo, setUpdateInfo] = useState<any>(null);
   const [storage, setStorage] = useState<any>(null);
   const [storageBusy, setStorageBusy] = useState(false);
+  /** 哪一类清理正在等用户滑动确认（null = 没有） */
+  const [purgeAsk, setPurgeAsk] = useState<'caps' | 'backups' | null>(null);
 
   const loadAll = useCallback(async () => {
     try {
@@ -908,6 +912,7 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
       errToast(e);
     } finally {
       setStorageBusy(false);
+      setPurgeAsk(null);
     }
   };
 
@@ -1247,7 +1252,7 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
               <div className="flex items-start justify-between gap-2 rounded-[10px] border border-hairline bg-elevated/55 p-2.5">
                 <div className="min-w-0 space-y-0.5">
                   <div className="font-semibold text-ink">
-                    能力探测快照 · {fmtCompact(storage.caps?.bytes || 0)}
+                    能力探测快照 · <Num value={storage.caps?.bytes || 0} fmt={fmtCompact} />
                   </div>
                   <div className="text-muted">
                     {fmtCompact(storage.caps?.files || 0)} 个模型 · 超过 {storage.caps?.ttl_hours ?? 12}h 的{' '}
@@ -1258,15 +1263,36 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
                   type="button"
                   className="btn-apple-secondary shrink-0 px-2.5 py-1"
                   disabled={storageBusy || !(storage.caps?.stale_files > 0)}
-                  onClick={() => void purgeStorage('caps')}
+                  onClick={() => setPurgeAsk((v) => (v === 'caps' ? null : 'caps'))}
                 >
                   清陈旧快照{storage.caps?.stale_files ? `（释放 ${fmtCompact(storage.caps.stale_bytes || 0)}）` : ''}
                 </button>
               </div>
+              {purgeAsk === 'caps' && (
+                <div className="flex items-center gap-2 rounded-[10px] border border-rose-500/30 bg-rose-500/[0.06] px-2.5 py-2">
+                  <span className="min-w-0 flex-1 text-[11px] leading-relaxed text-muted">
+                    过期快照会被删掉，之后按需重测。按住滑块拖到最右端确认。
+                  </span>
+                  <div className="w-[168px] shrink-0">
+                    <SlideToConfirm
+                      label="拖到右端清理"
+                      doneLabel="正在清理"
+                      onConfirm={() => void purgeStorage('caps')}
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-apple-secondary shrink-0 px-2 py-1"
+                    onClick={() => setPurgeAsk(null)}
+                  >
+                    取消
+                  </button>
+                </div>
+              )}
               <div className="flex items-start justify-between gap-2 rounded-[10px] border border-hairline bg-elevated/55 p-2.5">
                 <div className="min-w-0 space-y-0.5">
                   <div className="font-semibold text-ink">
-                    历史备份 · {fmtCompact(storage.backups?.bytes || 0)}
+                    历史备份 · <Num value={storage.backups?.bytes || 0} fmt={fmtCompact} />
                   </div>
                   <div className="text-muted">
                     {fmtCompact(storage.backups?.files || 0)} 份 / {storage.backups?.groups?.length ?? 0} 组 · 每组保留最新一份；
@@ -1292,11 +1318,32 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
                   type="button"
                   className="btn-apple-secondary shrink-0 px-2.5 py-1"
                   disabled={storageBusy || !(storage.backups?.purgeable_files > 0)}
-                  onClick={() => void purgeStorage('backups')}
+                  onClick={() => setPurgeAsk((v) => (v === 'backups' ? null : 'backups'))}
                 >
                   清历史备份{storage.backups?.purgeable_files ? `（释放 ${fmtCompact(storage.backups.purgeable_bytes || 0)}）` : ''}
                 </button>
               </div>
+              {purgeAsk === 'backups' && (
+                <div className="flex items-center gap-2 rounded-[10px] border border-rose-500/30 bg-rose-500/[0.06] px-2.5 py-2">
+                  <span className="min-w-0 flex-1 text-[11px] leading-relaxed text-muted">
+                    每组只保留最新一份备份，其余删除且不可恢复。按住滑块拖到最右端确认。
+                  </span>
+                  <div className="w-[168px] shrink-0">
+                    <SlideToConfirm
+                      label="拖到右端清理"
+                      doneLabel="正在清理"
+                      onConfirm={() => void purgeStorage('backups')}
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-apple-secondary shrink-0 px-2 py-1"
+                    onClick={() => setPurgeAsk(null)}
+                  >
+                    取消
+                  </button>
+                </div>
+              )}
               <div className="rounded-[10px] border border-hairline bg-elevated/55 p-2.5">
                 <div className="font-semibold text-ink">
                   站方模型清单 · {fmtCompact(storage.inventory?.bytes || 0)}

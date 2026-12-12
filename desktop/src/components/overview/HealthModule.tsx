@@ -4,6 +4,7 @@ import { useModuleViewMode } from './InstanceContext';
 import { Pill } from '../Controls';
 import { ModuleShell } from './ModuleShell';
 import { BarView, ColumnView, DonutView, ViewModeSwitch } from './ModuleViews';
+import { Num } from './CountUp';
 import type { OverviewCtx } from './shared';
 
 /** ⑤ 健康度与出口分布：成功率环形 + 地区 Top 5 */
@@ -66,7 +67,7 @@ export function HealthModule({ ctx }: { ctx: OverviewCtx }) {
           </svg>
           <div className="absolute inset-0 flex flex-col items-center justify-center">
             <b className="text-[16px] font-bold tracking-tight tabular-nums text-ink">
-              {healthScore.toFixed(0)}%
+              <Num value={healthScore} fmt={(v) => v.toFixed(0)} suffix="%" />
             </b>
             <span className="text-[10px] text-muted">{totalReq > 0 ? '成功率' : '活站率'}</span>
           </div>
@@ -109,8 +110,8 @@ export function HealthModule({ ctx }: { ctx: OverviewCtx }) {
         </div>
         {countries.length === 0 ? (
           <p className="text-[11.5px] text-muted">
-            当前共 {fmtCompact(p?.alive)} 个可用节点（国内 {fmtCompact(p?.cn)} · 海外{' '}
-            {fmtCompact(p?.foreign)}）
+            当前共 <Num value={p?.alive} fmt={fmtCompact} /> 个可用节点（国内{' '}
+            <Num value={p?.cn} fmt={fmtCompact} /> · 海外 <Num value={p?.foreign} fmt={fmtCompact} />）
           </p>
         ) : mode === 'donut' ? (
           <DonutView
@@ -132,7 +133,9 @@ export function HealthModule({ ctx }: { ctx: OverviewCtx }) {
                   style={{ width: `${Math.max(4, ((c.n || 0) / maxCountry) * 100)}%` }}
                 />
               </div>
-              <span className="min-w-[2.5rem] shrink-0 text-right font-mono tabular-nums text-muted">{fmtCompact(c.n)}</span>
+              <span className="min-w-[2.5rem] shrink-0 text-right font-mono tabular-nums text-muted">
+                <Num value={c.n} fmt={fmtCompact} />
+              </span>
             </div>
           ))
         )}

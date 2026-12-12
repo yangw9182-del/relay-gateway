@@ -197,7 +197,7 @@ export function InspectorDrawer({
       onClick={onClose}
     >
       <aside
-        className="apple-glass flex h-full w-[min(540px,100%)] flex-col overflow-hidden rounded-[18px]"
+        className="apple-glass flex h-full w-[min(540px,100%)] flex-col overflow-hidden rounded-[18px] [animation:drawerIn_240ms_cubic-bezier(0.22,1,0.36,1)]"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-3 border-b border-hairline/75 px-4 py-3.5">
