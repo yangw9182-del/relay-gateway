@@ -125,6 +125,11 @@ function useGridStyles() {
 }
 .rg-dash .react-grid-item > .react-resizable-handle-e::after { right: 3px; }
 .rg-dash .react-grid-item > .react-resizable-handle-w::after { left: 3px; }
+/* 悬停时把卡片抬到邻居之上：hoverLift 会向上位移 4px 并投一层大阴影，
+   如果没有 z-index，下面那个兄弟节点会把阴影和位移压住。
+   这条必须写在拖拽/缩放规则**之前**，让 z-index 30/31 在同样优先级下后置覆盖。 */
+.rg-dash .react-grid-item:hover { z-index: 2; }
+
 /* 拖动/缩放时给出"窗口正在被操作"的强反馈。
    同样要把 resizing（RGL 2.4 的真实类名）和 legacy 的 react-resizable-resizing
    都列出来，否则缩放中的卡片不会被抬起、也没有描边。
@@ -865,9 +870,12 @@ export function OverviewPage({
             onLayoutChange={onLayoutChange}
           >
             {dash.instances.map((inst) => (
-              <div key={inst.key} className="overflow-hidden">
+              <div key={inst.key}>
                 {/* 动效层加在内层：外层被 react-grid-layout 用 transform 定位，
-                    同一元素叠两个 transform 会互相覆盖 */}
+                    同一元素叠两个 transform 会互相覆盖。
+                    外壳**不要**加 overflow-hidden：hoverLift 会把卡片上移 4px 并投阴影，
+                    外壳裁切会让它变成"被切掉一条头"、阴影整块消失。裁切职责交给
+                    .apple-card / .fx-layer 自己（它们都是 overflow-hidden）。 */}
                 <FxCard fx={resolveFx(inst.fx, motion)} className="h-full w-full">
                   {renderInstance(inst)}
                 </FxCard>

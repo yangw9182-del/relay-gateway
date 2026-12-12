@@ -2933,6 +2933,141 @@ useEffect(() => {
   （1200→1200, 1000→1000, 720→720；第二行 695 / 578 / 415）——四断点共用 12 栅格，
   「整列重排」的跳档确实不存在。
 
+## 4.41 动效"加了却看不见"的两个物理原因：外壳裁切 + 阴影挂错层（优先级 2）
+
+用户反复说「后面让你加的那些动效，根本没有体现出来」。前几轮一直在查开关（reduceMotion /
+省电 / data-fx），结论是开关都正常。这一轮换了思路：**直接测量动效执行后的几何结果**，
+发现动效其实一直在跑，只是被两处布局细节从视觉上抹掉了。
+
+### 4.41.1 bug A：网格项外壳 `overflow-hidden` 把位移和阴影整个裁掉
+
+`desktop/src/pages/Overview.tsx` 的栅格宿主原来是这样：
+
+```tsx
+{dash.instances.map((inst) => (
+  <div key={inst.key} className="overflow-hidden">
+```
+
+这层 div 就是 RGL 的 `.react-grid-item`（直接被 transform 定位）。它带 `overflow-hidden`，
+而 hoverLift 的位移只有 **4px**、阴影向下扩散 **18px**，全部落在这个裁切框之外。
+
+实测（第 3 块）：
+
+| 指标 | 数值 |
+| --- | --- |
+| `.fx-body` transform | `matrix(1.004, 0, 0, 1.004, 0, -4)` |
+| `itemTop` | 518 |
+| `cardTop` | 514（卡片确实上移了 4px） |
+| `elementFromPoint(x, itemTop - 2)` | 命中**容器**而不是卡片 → 顶部 4px 被切 |
+| 放开裁切后同一点 | 命中 `react-resizable-handle` / `SECTION.apple-card` |
+
+也就是说：**动效执行了，位移被裁成"切头"，阴影被裁成 0**。视觉上不是"浮起"，而是
+"卡片顶部少了一条"。这比没有动效更糟。
+
+**修复**：外壳去掉 `overflow-hidden`，裁切职责交给 `.apple-card` / `.fx-layer`
+（它们自己都是 `overflow-hidden`，圆角裁切本来就该由卡片本体负责）。
+
+```tsx
+{dash.instances.map((inst) => (
+  <div key={inst.key}>
+    {/* 动效层加在内层：外层被 react-grid-layout 用 transform 定位，
+        同一元素叠两个 transform 会互相覆盖。
+        外壳**不要**加 overflow-hidden：hoverLift 会把卡片上移 4px 并投阴影，
+        外壳裁切会让它变成"被切掉一条头"、阴影整块消失。裁切职责交给
+        .apple-card / .fx-layer 自己（它们都是 overflow-hidden）。 */}
+    <FxCard fx={resolveFx(inst.fx, motion)} className="h-full w-full">
+      {renderInstance(inst)}
+    </FxCard>
+  </div>
+))}
+```
+
+放开裁切的安全性已实测：14 块逐块递归算「非 absolute/fixed 子元素 max(bottom) + card
+paddingBottom」对 card bottom → **overflowCount = 0，max = 0**；`main`
+scrollHeight = clientHeight = 656、scrollWidth = clientWidth = 776、
+`bodyScrollW = docScrollW = 1000` → 无横向滚动、无纵向溢出。
+
+### 4.41.2 bug B：hoverLift 的阴影挂在 `.fx-tilt` 上，而它 `border-radius: 0`
+
+`desktop/src/index.css` 原来是：
+
+```css
+.fx-hoverLift:hover .fx-body > * {
+  box-shadow: 0 18px 40px -18px rgba(0,0,0,.42), 0 4px 12px -6px rgba(0,0,0,.16);
+}
+```
+
+`FxCard` 是三层结构 `.fx-layer` → `.fx-body` → `.fx-tilt` →（真正的卡）`.apple-card`。
+所以 `.fx-body > *` 命中的是 `.fx-tilt`：`height/width: 100%`、
+`transform-style: preserve-3d`、**`border-radius: 0`**。阴影挂在一个直角盒子上，
+画出来就是一个方块的投影 —— 即使不被裁切，看起来也是「卡片外面多了一块灰」。
+
+实测：`.fx-tilt` 的 `boxShadow` 确实是那两条，`borderRadius = '0px'`；
+它内部的 `.apple-card` 才是 `border-radius: 16px`。
+
+**修复**：选择器改成 `.fx-body .apple-card`：
+
+```css
+/*
+ * 阴影必须挂在圆角卡本体 `.apple-card` 上，不能挂在 `.fx-tilt`。
+ * `.fx-body > *` 恰好就是 `.fx-tilt`（height/width 100%、transform-style: preserve-3d），
+ * 它自身 border-radius 是 0，挂在它上面的阴影会被画成一个直角方块的投影，
+ * 看起来像「卡片外面多了一块灰」而不是「卡片浮起来了」。
+ * 另外网格项外壳曾经带 overflow-hidden，会把这份阴影连同 4px 位移一起裁掉
+ * （见 Overview.tsx 的栅格宿主注释）。
+ */
+.fx-hoverLift:hover .fx-body .apple-card {
+  box-shadow:
+    0 18px 40px -18px rgba(0, 0, 0, 0.42),
+    0 4px 12px -6px rgba(0, 0, 0, 0.16);
+}
+```
+
+副作用检查：`index.css` 里依赖 `.fx-body > *` 的规则只有这一条；
+其余 `.fx-body` 规则（L262 定义、L470 transform、L514/L518 spring、L523-525 easing 按钮）
+都不依赖该结构。
+
+### 4.41.3 顺带补的 hover 层级
+
+hoverLift 会让卡片上移并投大阴影，但如果没有 z-index，**下一个兄弟节点会把阴影压住**。
+在 `useGridStyles()` 注入样式里新增：
+
+```css
+/* 悬停时把卡片抬到邻居之上：hoverLift 会向上位移 4px 并投一层大阴影，
+   如果没有 z-index，下面那个兄弟节点会把阴影和位移压住。
+   这条必须写在拖拽/缩放规则**之前**，让 z-index 30/31 在同样优先级下后置覆盖。 */
+.rg-dash .react-grid-item:hover { z-index: 2; }
+```
+
+顺序很关键：这条必须在拖拽/缩放规则之前，同优先级下后写的
+`z-index: 30`（resizing）/ `z-index: 31`（react-draggable-dragging）才能覆盖它。
+实测三者互不冲突：空闲 hover = 2，缩放 = 30，拖动 = 31。
+
+### 4.41.4 验收
+
+| 项 | 结果 |
+| --- | --- |
+| 真实 hover 后 `.fx-body` transform | `matrix(1.004,0,0,1.004,0,-4)` |
+| `cardTop` vs `itemTop` | 514 vs 518（delta -5px，露出外壳） |
+| `.apple-card` boxShadow + radius | 两条阴影 + `16px`（圆角阴影） |
+| `elementFromPoint(x, itemTop-2)` | 命中卡片头部（不再被切） |
+| hover / resizing / dragging 的 z-index | 2 / 30 / 31 |
+| 14 块溢出扫描 | overflowCount = 0，max = 0 |
+| 页面滚动 | 无横向、无纵向 |
+| `npx tsc --noEmit` | exit 0 |
+| `npm run build` | 2252 modules，`index-DKgeNLyy.js` 357.52 kB / gzip 102.54 kB（+0.15 kB） |
+
+### 4.41.5 方法论沉淀
+
+**"动效没生效"要先量几何，再查开关。** 前几轮把三源开关（`data-reduce-motion` /
+`data-fx` / `prefers-reduced-motion`）全验证了一遍，都是 on。真正的问题在渲染管线末端：
+ancestor 的 `overflow` 和阴影挂载元素的 `border-radius`。排查顺序应该是：
+
+1. `getComputedStyle().transform` 是否真的变了（本例：变了）；
+2. 位移后的几何是否可见 —— 拿 `elementFromPoint` 在被位移的那几个像素上探一下
+   （本例：探到容器 → 被裁）；
+3. 阴影落在哪个元素上、那个元素的 `border-radius` 是多少（本例：0）。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

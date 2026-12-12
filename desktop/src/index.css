@@ -471,7 +471,15 @@ html[data-reduce-motion='1'] .fx-scrolltelling header {
   transform: translate3d(0, -4px, 0) scale(1.004);
 }
 
-.fx-hoverLift:hover .fx-body > * {
+/*
+ * 阴影必须挂在圆角卡本体 `.apple-card` 上，不能挂在 `.fx-tilt`。
+ * `.fx-body > *` 恰好就是 `.fx-tilt`（height/width 100%、transform-style: preserve-3d），
+ * 它自身 border-radius 是 0，挂在它上面的阴影会被画成一个直角方块的投影，
+ * 看起来像「卡片外面多了一块灰」而不是「卡片浮起来了」。
+ * 另外网格项外壳曾经带 overflow-hidden，会把这份阴影连同 4px 位移一起裁掉
+ * （见 Overview.tsx 的栅格宿主注释）。
+ */
+.fx-hoverLift:hover .fx-body .apple-card {
   box-shadow:
     0 18px 40px -18px rgba(0, 0, 0, 0.42),
     0 4px 12px -6px rgba(0, 0, 0, 0.16);
