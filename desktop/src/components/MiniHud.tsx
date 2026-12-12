@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Activity, CalendarCheck, Maximize2, Minus, Network, RefreshCw, Zap } from 'lucide-react';
 import { getEntryKey, minimizeToTray, post } from '../lib/api';
+import { ArmButton } from './Interactions';
 import { fmtCompact } from '../lib/format';
 import type { StatsResponse } from '../types';
 
@@ -198,15 +199,19 @@ export function MiniHud({
           )}
           全站签到
         </button>
-        <button
-          type="button"
+        <ArmButton
+          label="换新 IP"
+          armedLabel="确认换新"
           disabled={busy !== null}
-          onClick={() => void handleRebind()}
+          icon={
+            <span className="inline-flex items-center gap-1">
+              <Network size={12} />
+              换新 IP
+            </span>
+          }
           className="btn-apple-secondary h-8 justify-center px-2 text-[11.5px]"
-        >
-          <Network size={12} />
-          换新 IP
-        </button>
+          onConfirm={() => void handleRebind()}
+        />
         <button
           type="button"
           disabled={busy !== null}

@@ -15,6 +15,7 @@ import {
 import { api, del, post } from '../lib/api';
 import { fmtClock, fmtInt, fmtMs } from '../lib/format';
 import { AppleSwitch, Pill, SegmentedControl, StatCard } from '../components/Controls';
+import { ArmButton } from '../components/Interactions';
 
 type EcoTab = 'library' | 'memory' | 'artifacts' | 'sessions' | 'ledger' | 'backup';
 
@@ -262,16 +263,16 @@ export function EcosystemPage({
                     </div>
                     <p className="mt-1 line-clamp-2 font-mono text-[11px] text-muted">{it.content}</p>
                   </div>
-                  <button
-                    type="button"
+                  <ArmButton
+                    label="删除条目"
+                    armedLabel="确认"
                     className="text-rose-500 hover:opacity-80"
-                    onClick={async () => {
+                    icon={<Trash2 size={13.5} />}
+                    onConfirm={async () => {
                       await del(`/api/ecosystem/library/${encodeURIComponent(it.id)}`);
                       void loadLibrary();
                     }}
-                  >
-                    <Trash2 size={13.5} />
-                  </button>
+                  />
                 </div>
               ))}
             </div>
@@ -377,16 +378,16 @@ export function EcosystemPage({
                   </div>
                   <div className="mt-1 text-ink">{m.content}</div>
                 </div>
-                <button
-                  type="button"
+                <ArmButton
+                  label="删除记忆"
+                  armedLabel="确认"
                   className="text-rose-500"
-                  onClick={async () => {
+                  icon={<Trash2 size={13.5} />}
+                  onConfirm={async () => {
                     await del(`/api/ecosystem/memory/${m.id}`);
                     void loadMemory(memQ);
                   }}
-                >
-                  <Trash2 size={13.5} />
-                </button>
+                />
               </div>
             ))}
           </div>

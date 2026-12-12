@@ -16,6 +16,7 @@ import { api, getEntryKey, post } from '../lib/api';
 import { fmtCompact, fmtInt, fmtMs } from '../lib/format';
 import type { AccountPoolRow } from '../types';
 import { AppleCheckbox, AppleSwitch, EmptyState, Pill, SegmentedControl, StatCard } from '../components/Controls';
+import { ArmButton } from '../components/Interactions';
 import type { SheetConfig } from '../components/SheetModal';
 
 export function AccountsPage({
@@ -177,20 +178,28 @@ export function AccountsPage({
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <button
-            type="button"
+          <ArmButton
+            label="全部换新 IP"
+            armedLabel="确认全部换新"
             className="btn-apple-secondary"
-            onClick={() => onAction('rebind')}
-          >
-            <Network size={13.5} /> 全部换新 IP
-          </button>
-          <button
-            type="button"
+            icon={
+              <span className="inline-flex items-center gap-1.5">
+                <Network size={13.5} /> 全部换新 IP
+              </span>
+            }
+            onConfirm={() => onAction('rebind')}
+          />
+          <ArmButton
+            label="清除所有冷却"
+            armedLabel="确认清除"
             className="btn-apple-secondary"
-            onClick={() => onAction('recheck')}
-          >
-            <Shield size={13.5} /> 清除所有冷却
-          </button>
+            icon={
+              <span className="inline-flex items-center gap-1.5">
+                <Shield size={13.5} /> 清除所有冷却
+              </span>
+            }
+            onConfirm={() => onAction('recheck')}
+          />
           <button
             type="button"
             disabled={busyBatch || !rows.length}

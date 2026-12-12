@@ -16,7 +16,7 @@ import { api, openExternalUrl, post } from '../lib/api';
 import { fmtCompact } from '../lib/format';
 import { APP_VERSION } from '../lib/version';
 import { AppleSwitch, Pill } from './Controls';
-import { SlideToConfirm } from './Interactions';
+import { ArmButton, SlideToConfirm } from './Interactions';
 import { Num } from './overview/CountUp';
 
 type ToastFn = (msg: string, kind?: 'ok' | 'warn' | 'bad') => void;
@@ -91,11 +91,12 @@ export function SubscriptionsExtrasPanel({
                 </div>
               </div>
               <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
+                <ArmButton
+                  label="重置设备 ID"
+                  armedLabel="确认重置"
                   disabled={!it.exists}
                   className="btn-apple-secondary px-2 py-1 text-[11px]"
-                  onClick={async () => {
+                  onConfirm={async () => {
                     try {
                       await post('/api/switcher/reset-device', { ide: it.ide, include_registry: true });
                       onToast(`${it.ide} 6 层设备指纹已重置`);
@@ -104,9 +105,7 @@ export function SubscriptionsExtrasPanel({
                       errToast(e);
                     }
                   }}
-                >
-                  重置设备 ID
-                </button>
+                />
               </div>
             </div>
           ))}

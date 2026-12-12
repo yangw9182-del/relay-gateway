@@ -1504,6 +1504,81 @@ pub fn looks_like_permanent_auth_failure(msg: &str) -> bool {
 
 ---
 
+### 4.26 v0.2.9 发布验收 + 危险操作确认补齐（第三批）
+
+#### 一、v0.2.9 云端构建与发布
+
+| 项目 | 值 |
+| --- | --- |
+| 远端 main | `a48a1aff21442060f2f3ca9dddbf2d728f1fec53`（`04e1eb7c` → `a48a1aff`） |
+| tag | `v0.2.9` → tag object `913dfea3cd5be538efb5414a5bbb7a27c9e36ca1` |
+| CI run | `#80` / `48984573416`，**success**，head_sha `a48a1aff` |
+| Release | id `479538204`，`draft=false`，两个资产均 `uploaded` |
+| zip | `relay-gateway-v0.2.9-windows-x64.zip` **31,297,135 B**（v0.2.8 = 31,291,806 B） |
+| Setup | `RelayGateway-v0.2.9-Setup.exe` **14,524,339 B**（v0.2.8 = 14,521,941 B） |
+
+zip 内容 6 项：`gw-cli.exe` 15,647,744 / `relay-gateway.exe` 20,145,152（FileVersion **0.2.9**）/
+`RelayGateway-v0.2.9-Setup.exe` 14,524,339 / `README.md` 16,521 / 两个 `.bat` 启动脚本。`testzip` 无误。
+
+**下载必须走浏览器直链**（API `/releases/assets/{id}` 会截断）：
+`https://github.com/yangw9182-del/relay-gateway/releases/download/v0.2.9/<asset>`，
+脚本里同时给 `github.com` / `api.github.com` / `objects.githubusercontent.com` 三个域名的
+`--resolve`（各取 DNS-over-HTTPS 解析到的 A 记录），一次 `curl -sL --retry 3 --retry-all-errors`
+即得完整字节数。
+
+#### 二、本机覆盖安装与验收实测
+
+安装：先停 8788（按命令行里的 `--port 8788` 匹配进程再 `Stop-Process -Force`），
+`Setup.exe /S /D=C:\Users\Administrator\AppData\Local\Programs\RelayGateway`，
+装完 `relay-gateway.exe` **20,145,152 B / FileVersion 0.2.9**、`uninstall.exe` 0.2.9。
+注意安装目录里的可执行文件名是 **`relay-gateway.exe`**（不是 `RelayGateway.exe`），
+另外带一个 `gw-cli.exe`（无 FileVersion 资源，属正常）。
+
+| 检查 | 结果 |
+| --- | --- |
+| `/api/health` | `engine=rust`、`version=0.2.9` |
+| `/api/sys/storage` ×3 | **0.310 s / 0.288 s / 0.317 s**，读数 `caps=70 backups=95 purgeable=1 dbs=4` |
+| 空载 WS（`gw-cli serve` 8799） | 20 s 后 **405,504 B**、60 s 后 **430,080 B**（门槛 6,115,328 B） |
+| `gw-cli check` | `配置 OK：16532 组，3230 个模型名，入口密钥 已设置` |
+| `gw-cli roundtrip` | `往返差异 0 处` |
+
+**性能回填**：release 版实测 **0.29~0.32 s**（debug 版 0.055~0.060 s，差异来自磁盘元数据
+冷缓存与 release 版首次 `ReadDirectoryChangesW` 开销，两者都已从 57 s 降到亚秒级，
+数量级结论不受影响）。8788 整树 7 进程 WS 419.7 MB 属「刚启动 + 面板可见」的正常波动，
+`WINDOW_VISIBLE` trim 生效后会回落。
+
+#### 三、危险操作二次确认：又补 5 处（v0.2.9 发布后补的 UI 增量）
+
+`ArmButton`（`components/Interactions.tsx`，与 `SlideToConfirm` 并列）语义回顾：
+一次点击「武装」→ 文字换成 `armedLabel`、加 `text-rose-500 ring-1 ring-rose-500/50 bg-rose-500/10`、
+`aria-pressed=true`；**3.2 s 内再点**才执行；超时或 `onBlur` 自动解除。
+
+| 文件 | 操作 | 接入方式 |
+| --- | --- | --- |
+| `pages/Ecosystem.tsx` | 知识库条目「删除条目」 | 行尾 `Trash2` → `ArmButton`（`text-rose-500 hover:opacity-80`） |
+| `pages/Ecosystem.tsx` | 记忆条目「删除记忆」 | 同上（`text-rose-500`） |
+| `pages/Accounts.tsx` | 「全部换新 IP」（`onAction('rebind')`） | `btn-apple-secondary` + 图标内含文字，`armedLabel="确认全部换新"` |
+| `pages/Accounts.tsx` | 「清除所有冷却」（`onAction('recheck')`） | 同上，`armedLabel="确认清除"` |
+| `pages/Settings.tsx` | 「全部换新出口」（系统高级卡片内 `rebind`） | `btn-apple-secondary`，`armedLabel="确认全部换新"` |
+| `components/AdvancedPanels.tsx` | 「重置设备 ID」（`/api/switcher/reset-device`） | 保留 `disabled={!it.exists}`，`armedLabel="确认重置"` |
+| `components/MiniHud.tsx` | 迷你窗「换新 IP」（`/api/proxy/rebind`） | `btn-apple-secondary h-8`，图标内含文字，`armedLabel="确认换新"` |
+
+至此全仓「一次点击即不可恢复」的入口都过了二次确认：`SlideToConfirm` 用于宽松卡片区
+（清空调用记录、清理快照/备份），`ArmButton` 用于窄行图标位与工具条按钮。
+`components/InspectorDrawer.tsx` 的删除账号走 `SheetModal`（`danger: true` + 描红 + 二次
+`okText`），不需要再加。
+
+`cd desktop && npm run build` 通过（`tsc && vite build`，6.6~6.8 s，`index-*.js` 344.17 kB）。
+
+#### 四、遗留
+
+- 上述 7 处 UI 增量**未进 v0.2.9 安装包**（发布在前、改动在后），下一个 tag 一起带出去。
+- 上游剩余项仍未移植：TraeWorkAssistant 的 `api_server/routes.rs`(+47/-7)、
+  `commands/workbuddy/credits.rs`(+26/-4)、`commands/oauth.rs`(+13/-1)、`api_server/pool.rs`(+8/-0)；
+  magpie 97 个 contract 文件以 Go 侧 agent 接线为主。`upstream/PINS.json` 两条 `commit` 未前进。
+
+---
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

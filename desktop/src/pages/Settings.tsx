@@ -821,9 +821,12 @@ export function SettingsPage({
               </div>
               <div className="space-y-2.5 py-3">
                 <div className="flex flex-wrap gap-2">
-                  <button type="button" className="btn-apple-secondary" onClick={() => onAction('rebind')}>
-                    全部换新出口
-                  </button>
+                  <ArmButton
+                    label="全部换新出口"
+                    armedLabel="确认全部换新"
+                    className="btn-apple-secondary"
+                    onConfirm={() => onAction('rebind')}
+                  />
                   <ArmButton
                     label="重置冷却与黑名单"
                     armedLabel="确认重置"
