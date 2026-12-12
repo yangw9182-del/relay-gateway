@@ -55,35 +55,44 @@ export const MODULES: ModuleDef[] = [
   // 旧版单位是 26px，这里全部乘 2 并配合 9px 行高 + 10px 纵向间距：
   //   2h * 9 + (2h - 1) * 10 ≈ h * 26 + (h - 1) * 12
   // 即**像素高度与旧版完全一致**，但纵向步长从 38px 降到 19px，拖拽缩放时不再一跳一格。
-  // minH 统一按"内容在最小宽度下的自然高度"来定：用户把模块缩到极限时，
-  // 内容刚好装得下而不出现内部滚动条（数值全部来自实测 scrollHeight）。
-  // hero 缩到 minH 8（约 145px）时按钮组会被 overflow-hidden 切掉底边；
-  // h=10（约 181px）配合收紧的纵向间距才刚好装下标题 + 三行要点 + 按钮，所以 minH 抬到 10。
+  // minH 统一按"内容在最小宽度（minW）下的自然高度"来定，目的是让用户把模块缩到
+  // 极限时内容仍然装得下、不出现内部滚动条。数值来源是把四个断点的每块都压到
+  // minW/minH 后逐块量「非 absolute/fixed 子元素的最底部」与卡片内边距的差：
+  //   溢出 px ÷ 19（一格 = 9px 行高 + 10px 间距）向上取整，加回 minH。
+  // 注意**不能**用 scrollHeight 当依据：hero 的 <Aurora/> 是 inset:-20% 的装饰层，
+  // 会把 scrollHeight 虚增几十像素，据此推出来的 minH 会偏大一圈。
+  // hero 因为走自绘卡片（没有 ModuleShell 那层滚动），已单独给它加了 overflow-y-auto，
+  // 所以这里不再靠抬 minH 兜底，保持 h=10（约 181px）不动，默认布局才不会变。
   { id: 'hero', title: '控制总览', desc: '入口地址 / 密钥 / 快捷动作', lg: { x: 0, y: 0, w: 12, h: 10 }, minW: 6, minH: 10, deps: [] },
-  // kpi 缩到 6 栅格（354px）时会掉成 2 列、内容自然高约 377px，minH 给 12 单位才不滚动。
+  // kpi 缩到 6 栅格（354px）时会掉成 2 列、内容自然高约 256px（14 单位）。
+  // 但它的默认 h 只有 10（180px，此时 719px 宽不折行、内容刚好装下），
+  // minH 一旦抬到 14 就会盖过默认 h、把默认布局顶高，所以这里维持 12：
+  // 用户真要压到 6 栅格就退化成内部滚动（有滚动条提示），比改动默认面板划算。
   { id: 'kpi', title: '核心指标', desc: '站点 / 账号 / 模型 / 出口 / 签到', lg: { x: 0, y: 10, w: 12, h: 10 }, minW: 6, minH: 12, deps: ['checkin'] },
   // 7/5 分配：1000px 视口下栅格只有 719px，4/12 仅 232px，健康度标题会被截成「健康度与…」；
   // 5/12 给到约 292px，标题与三行状态都能完整显示。
-  { id: 'traffic', title: '流量趋势', desc: '成功/失败吞吐曲线', lg: { x: 0, y: 20, w: 7, h: 20 }, minW: 4, minH: 12, deps: ['groups'] },
-  { id: 'health', title: '健康度与出口', desc: '成功率环形 + 地区分布', lg: { x: 7, y: 20, w: 5, h: 20 }, minW: 4, minH: 12, deps: [] },
-  { id: 'tiers', title: '站点分级', desc: '按响应等级的站点与活号分布', lg: { x: 0, y: 40, w: 6, h: 22 }, minW: 4, minH: 12, deps: ['groups'] },
+  { id: 'traffic', title: '流量趋势', desc: '成功/失败吞吐曲线', lg: { x: 0, y: 20, w: 7, h: 20 }, minW: 4, minH: 13, deps: ['groups'] },
+  { id: 'health', title: '健康度与出口', desc: '成功率环形 + 地区分布', lg: { x: 7, y: 20, w: 5, h: 20 }, minW: 4, minH: 17, deps: [] },
+  { id: 'tiers', title: '站点分级', desc: '按响应等级的站点与活号分布', lg: { x: 0, y: 40, w: 6, h: 22 }, minW: 4, minH: 15, deps: ['groups'] },
   // hot 放 6 条记录，h 要 22 单位（约 406px）才不滚动；与 tiers 同高，下一行都从 y62 起。
-  { id: 'hot', title: '热门调度', desc: '真实路由尝试次数 Top', lg: { x: 6, y: 40, w: 6, h: 22 }, minW: 4, minH: 12, deps: ['groups'] },
+  // minH 20：把宽度压到 minW=4（232px）时 6 行记录自然高 353px，20 单位（370px）刚好装下。
+  { id: 'hot', title: '热门调度', desc: '真实路由尝试次数 Top', lg: { x: 6, y: 40, w: 6, h: 22 }, minW: 4, minH: 20, deps: ['groups'] },
   // 从这一行起所有模块宽度都 ≥ 4 栅格（约 232px）。这是内部内容的硬下限：
   // 3 栅格只有 171px，签到概览会折行被截、成本估算小卡会溢出，所以 minW 一并抬到 4。
   // calls / connect 同排等高收尾。
   { id: 'calls', title: '最近调用', desc: '实时调用明细（可看失败）', lg: { x: 0, y: 62, w: 7, h: 16 }, minW: 4, minH: 12, deps: [] },
-  { id: 'connect', title: '客户端接入', desc: 'API Base / cURL 示例', lg: { x: 7, y: 62, w: 5, h: 16 }, minW: 4, minH: 10, deps: [] },
+  { id: 'connect', title: '客户端接入', desc: 'API Base / cURL 示例', lg: { x: 7, y: 62, w: 5, h: 16 }, minW: 4, minH: 14, deps: [] },
   // 中间一排三块等宽（各 4 栅格 ≈ 232px），内容各自独立滚动。
   { id: 'checkinCal', title: '签到概览', desc: '今日入账 / 异常站点', lg: { x: 0, y: 78, w: 4, h: 18 }, minW: 4, minH: 12, deps: ['checkin'] },
-  { id: 'modelRank', title: '模型热度', desc: '按调用量排序的模型', lg: { x: 4, y: 78, w: 4, h: 18 }, minW: 4, minH: 12, deps: ['ledger'] },
-  { id: 'failRank', title: '失败诊断', desc: '失败原因分布 Top', lg: { x: 8, y: 78, w: 4, h: 18 }, minW: 4, minH: 12, deps: [] },
+  { id: 'modelRank', title: '模型热度', desc: '按调用量排序的模型', lg: { x: 4, y: 78, w: 4, h: 18 }, minW: 4, minH: 13, deps: ['ledger'] },
+  { id: 'failRank', title: '失败诊断', desc: '失败原因分布 Top', lg: { x: 8, y: 78, w: 4, h: 18 }, minW: 4, minH: 13, deps: [] },
   // 常用运维铺满整行：它内部是 auto-fit 多列按钮，窄到 5 栅格（293px）时每个按钮会折成三行，
   // 整块要 400px 以上高度才装得下；给满 12 栅格后可 5~6 列并排，两排即收。
-  { id: 'ops', title: '常用运维', desc: '签到 / 测速 / 热重载', lg: { x: 0, y: 96, w: 12, h: 12 }, minW: 6, minH: 8, deps: [] },
+  { id: 'ops', title: '常用运维', desc: '签到 / 测速 / 热重载', lg: { x: 0, y: 96, w: 12, h: 12 }, minW: 6, minH: 12, deps: [] },
   // 收尾两块各 6 栅格（≈354px），成本估算的小卡需要这个宽度才排得开。
-  { id: 'freeQuota', title: '免费模型', desc: '免费模型数量与站点覆盖', lg: { x: 0, y: 108, w: 6, h: 16 }, minW: 4, minH: 10, deps: ['models'] },
-  { id: 'cost', title: '成本估算', desc: '月度花费与预算占用', lg: { x: 6, y: 108, w: 6, h: 16 }, minW: 4, minH: 10, deps: ['ledger'] },
+  // minH 15：压到 minW=4（232px）时小卡会折成三行，自然高 284px，15 单位（275px）最接近。
+  { id: 'freeQuota', title: '免费模型', desc: '免费模型数量与站点覆盖', lg: { x: 0, y: 108, w: 6, h: 16 }, minW: 4, minH: 15, deps: ['models'] },
+  { id: 'cost', title: '成本估算', desc: '月度花费与预算占用', lg: { x: 6, y: 108, w: 6, h: 16 }, minW: 4, minH: 15, deps: ['ledger'] },
 ];
 
 export const MODULE_MAP = new Map(MODULES.map((m) => [m.id, m]));

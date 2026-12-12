@@ -51,8 +51,16 @@ export function HeroModule({ ctx }: { ctx: OverviewCtx }) {
       {/* 默认 12 栅格 × h=10 时这块只有 181px，而标题 + 三行要点 + 按钮组在
           窄窗口下会折成两行、比可用高度多出 5px，卡片又是 overflow-hidden，
           于是按钮底边被切掉。用略紧的纵向间距把那 5px 收回，同时把 minH 抬到 10
-          （见 dashboard.ts），避免用户把它压到连标题都放不下。 */}
-      <div className="relative flex min-h-0 flex-1 flex-wrap items-start justify-between gap-2 p-4 sm:p-5 sm:pt-3">
+          （见 dashboard.ts），避免用户把它压到连标题都放不下。
+          这块**不走 ModuleShell**（自绘卡片），所以滚动层要自己加：以前没有
+          overflow-y-auto，用户把高度压到 minH 以下或窗口很窄时，按钮组会被
+          卡片本体的 overflow-hidden 直接切掉（实测最小尺寸下裁掉 52px，且没有任何
+          滚动条提示）。加 overflow-y-auto 后退化成内部滚动，内容永远可达。
+          下方 padding 收到 pb-1、外层 gap 收到 gap-1.5：默认宽度下按钮组会折到
+          第二行，底边刚好落在可用高度 142px 处；若保留 p-4/p-5 的 16/20px
+          下内边距 + gap-2，scrollHeight 会比 clientHeight 多 6px，平白挂出一条
+          滚动条。收紧后刚好 142 == 142，默认布局不出现滚动条。 */}
+      <div className="relative flex min-h-0 flex-1 flex-wrap content-start items-start justify-between gap-1.5 overflow-y-auto overflow-x-hidden p-4 pb-1 sm:p-5 sm:pb-1 sm:pt-3">
         <div className="min-w-0 space-y-1.5">
           <EditableTitle value={scope?.title} fallback="控制总览" size="rg-t-hero tracking-tight" />
           <div className="flex flex-wrap items-center gap-2">

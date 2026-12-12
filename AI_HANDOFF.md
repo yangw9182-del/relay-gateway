@@ -3068,6 +3068,157 @@ ancestor 的 `overflow` 和阴影挂载元素的 `border-radius`。排查顺序�
    （本例：探到容器 → 被裁）；
 3. 阴影落在哪个元素上、那个元素的 `border-radius` 是多少（本例：0）。
 
+## 4.42 最小尺寸下内容被裁 + minH 全线校准（优先级 1）
+
+前几轮修的是「布局跳档」「动效看不见」，这一轮修的是**用户把模块拖小之后内容去哪了**。
+根因分两类：一类模块（绝大多数）在 `ModuleShell` 里有一层 `min-h-0 flex-1 overflow-auto`，
+缩小时退化成内部滚动，能接受；另一类**自绘卡片没有滚动层**，缩小时内容被卡片本体的
+`overflow-hidden` 直接切掉，连滚动条都没有 —— 用户看到的就是「内容凭空消失了」。
+
+### 4.42.1 测量方法（这是本轮最有价值的部分）
+
+把 `localStorage['rg.dashboard.v5']` 四个断点里每个模块的 `w/h` 都改成各自的
+`minW/minH`（`x=0, y=0` 排成一列）后 reload，然后逐块量：
+
+```js
+const cb = card.getBoundingClientRect();
+const padB = parseFloat(getComputedStyle(card).paddingBottom) || 0;
+let maxB = -1e9;
+const walk = (el) => {
+  for (const ch of el.children) {
+    const cs = getComputedStyle(ch);
+    if (cs.position === 'absolute' || cs.position === 'fixed') continue; // 装饰层
+    maxB = Math.max(maxB, ch.getBoundingClientRect().bottom);
+    walk(ch);
+  }
+};
+walk(card);
+const overflow = maxB + padB - cb.bottom;   // > 0 就是装不下
+```
+
+**三个必须避开的坑**（都在本轮踩过）：
+
+1. **不能用 `scrollHeight - clientHeight` 判定溢出。**
+   `HeroModule` 的 `<Aurora/>` 是 `.fx-aurora { position:absolute; inset:-20% }`，
+   会把 `scrollHeight` 虚增几十像素。默认布局下 hero 的 `cardScroll - clientHeight = 36`，
+   但「非 absolute 子元素 max bottom = 179 / cardH = 180」证明内容其实没溢出。
+2. **不能用 `card.style.height='auto'` 量自然高度。** 同样被 aurora 污染（hero 量出
+   190px 而真实内容 179px），这个数据不能拿来推 `minH`。
+3. **得有滚动层才算合格。** 一个块 `overflow <= 0` 但内部有
+   `scrollHeight-clientHeight > 2` 的 `overflowY: auto|scroll` 容器，说明它已经能滚动；
+   反过来 `overflow > 0` 且**找不到**滚动容器，就是真裁切。
+
+### 4.42.2 修复前实测（14 块全部压到 minW × minH）
+
+| 模块 | 宽 | 高 | 溢出 px | 内层滚动 |
+| --- | --- | --- | --- | --- |
+| hero | 354 | 180 | **+52** | **无 → 被裁** |
+| kpi | 354 | 218 | +38 | 有（48） |
+| traffic | 232 | 218 | +7 | 有（20） |
+| health | 232 | 218 | +78 | 有（95） |
+| tiers | 232 | 218 | +33 | 有（46） |
+| hot | 232 | 218 | **+135** | 有（146） |
+| calls | 232 | 218 | −1 | — |
+| connect | 232 | 180 | +67 | 有（92） |
+| checkinCal / modelRank / failRank | 232 | 218 | −1 | 有（12） |
+| ops | 354 | 142 | +73 | 有（86） |
+| freeQuota | 232 | 180 | +79 | 有（91） |
+| cost | 232 | 180 | +79 | 有（96） |
+
+即：**除了 hero 都在滚动**，hero 直接丢内容。
+
+### 4.42.3 修复一：HeroModule 补滚动层
+
+`HeroModule` 不走 `ModuleShell`（自绘卡片），它的内容 `div` 原本只有
+`flex min-h-0 flex-1 flex-wrap ...`，没有 `overflow`，超出部分被外层
+`overflow-hidden` 切线。
+
+```tsx
+<div className="relative flex min-h-0 flex-1 flex-wrap content-start items-start justify-between gap-1.5 overflow-y-auto overflow-x-hidden p-4 pb-1 sm:p-5 sm:pb-1 sm:pt-3">
+```
+
+三处细节：
+
+- `overflow-y-auto overflow-x-hidden`：纵向退化成滚动，横向永远不滚（卡片宽度由栅格定，横向滚动是灾难）。
+- `content-start`：`flex-wrap` 默认 `align-content: stretch`，多行时会把行间距拉开、把
+  「内容其实装得下」伪装成「刚好填满」。改成 `content-start` 后行从顶部密排，量出来的高度才是真实内容高度。
+- `pb-1` + `gap-1.5`：**这一步是为了默认布局不出现滚动条**。默认 719px 宽时，卡片可用高度 142px
+  （`cardH 180 - 顶栏 18 - paddingTop 12 - paddingBottom...`），而内容自然高 138px；
+  若保留 `p-4/p-5` 的 16/20px 下内边距 + `gap-2`，`scrollHeight` 会到 148，平白挂一条滚动条。
+  收紧到 `pb-1` + `gap-1.5` 后 **142 == 142**，默认布局 scrollHeight 恰好等于 clientHeight。
+  实测默认布局 14 块 `scrolls` 全为 `null`（没有一块出现内部滚动）。
+
+### 4.42.4 修复二：minH 全线校准
+
+依据 4.42.2 的实测值，把「装不下且不改默认面板」的模块 minH 抬到实测值对应行数
+（一格 = 9px 行高 + 10px 间距 = 19px，`ceil(溢出 / 19) + minH`）：
+
+| 模块 | 旧 minH | 新 minH | 默认 h | 说明 |
+| --- | --- | --- | --- | --- |
+| traffic | 12 | 13 | 20 | 溢出 7px |
+| health | 12 | 17 | 20 | 溢出 78px |
+| tiers | 12 | 15 | 22 | 溢出 33px |
+| hot | 12 | 20 | 22 | 溢出 135px |
+| connect | 10 | 14 | 16 | 溢出 67px |
+| modelRank | 12 | 13 | 18 | 溢出 12px |
+| failRank | 12 | 13 | 18 | 溢出 12px |
+| ops | 8 | 12 | 12 | 溢出 73px |
+| freeQuota | 10 | 15 | 16 | 溢出 79px |
+| cost | 10 | 15 | 16 | 溢出 79px |
+
+**kpi 维持 minH 12（不抬到 14）**：它在 6 栅格下自然高 256px（14 单位），但默认 `h` 只有 10
+（180px）。`minH > 默认 h` 会让 RGL 在加载存档时把该项**顶高**，默认面板就变了。
+权衡：默认布局不变 > 用户在极端缩小下多一条滚动条。
+
+同样逻辑，`hero` 不靠抬 minH 兜底，改为补滚动层（4.42.3），`h=10` 保持不动。
+
+全部改动都满足 `新 minH <= 默认 h`，所以**默认面板一像素都没变**：实测 14 块、
+`dashH 2346`、宽度 719/719/414/293/354/353/414/293/232/231/232/719/354/353、
+高度 180/180/370/370/408/408/294/294/332/332/332/218/294/294，与 §4.41 完全一致。
+
+### 4.42.5 修复后实测（全部压到 minW × minH，dashH 3657）
+
+| 模块 | 宽 | 高 | 溢出 | 内部滚动 |
+| --- | --- | --- | --- | --- |
+| hero | 354 | 180 | +50 | **有（55）→ 可滚动，内容可达** |
+| kpi | 354 | 218 | +38 | 有（48） |
+| traffic | 232 | 237 | −1 | 无 |
+| health | 232 | 313 | −1 | 无 |
+| tiers | 232 | 275 | −1 | 无 |
+| hot | 232 | 370 | −1 | 无 |
+| calls | 232 | 218 | −1 | 无 |
+| connect | 232 | 256 | −1 | 无 |
+| checkinCal | 232 | 218 | −1 | 无 |
+| modelRank | 232 | 237 | −1 | 无 |
+| failRank | 232 | 237 | −1 | 无 |
+| ops | 354 | 218 | −1 | 有（10） |
+| freeQuota | 232 | 275 | −1 | 无 |
+| cost | 232 | 275 | −1 | 无 |
+
+10 块从「滚动」变成「刚好装下」。剩下 kpi（默认 h 限制，见 4.42.4）、
+hero（天然内容高，已可滚）、ops（`minH` 已被默认 h=12 封顶）三块保留内部滚动，属可接受。
+
+### 4.42.6 验收
+
+| 项 | 结果 |
+| --- | --- |
+| `npx tsc --noEmit` | exit 0 |
+| `npm run build` | 2252 modules；`index-BP6Zdwiv.js` 357.59 kB / gzip 102.58 kB；css 71.73 / 13.56 |
+| 默认布局 | 14 块 / dashH 2346 / 各块内部滚动全 `null` / `main` 无横纵向溢出 |
+| 最小尺寸布局 | 仅 3 块内部滚动，其余 11 块内容完整装下 |
+| hero 默认态 | `clientHeight 142 == scrollHeight 142`（不挂滚动条） |
+| hero 最小态 | `scrollHeight - clientHeight = 55`，内容可滚到，不再被裁 |
+
+### 4.42.7 方法论沉淀
+
+判断「模块内容装不装得下」必须同时满足三个条件才算合格：
+
+1. **几何溢出 ≤ 0**（非 absolute 子元素 max bottom + paddingBottom ≤ 卡片 bottom）；
+2. **或者**存在可滚动容器（`overflowY: auto|scroll` 且 `scrollHeight > clientHeight`）；
+3. **且**默认布局下不能有滚动条（否则是「设计上就装不下」，应该抬 minH 而不是让用户滚）。
+
+只量 `scrollHeight` 会同时骗过第 1、2 条（aurora 装饰层），只量元素 box 会漏掉第 2 条。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
