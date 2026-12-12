@@ -49,8 +49,10 @@ export function HealthModule({ ctx }: { ctx: OverviewCtx }) {
         </>
       }
     >
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-3">
-        <div className="relative h-20 w-20 shrink-0">
+      {/* 环形图与右侧设置栏的宽度都跟卡片走：卡片窄到 256px 时仍能挤在同一行，
+          不会因为 80+132+间距 > 正文宽度而折成两行、把下面的地区榜顶出滚动条。 */}
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+        <div className="relative h-[clamp(52px,21cqi,80px)] w-[clamp(52px,21cqi,80px)] shrink-0">
           <svg viewBox="0 0 90 90" className="h-full w-full -rotate-90">
             <circle cx={45} cy={45} r={R} fill="none" stroke="rgba(128,128,145,0.16)" strokeWidth={7.5} />
             <circle
@@ -73,7 +75,7 @@ export function HealthModule({ ctx }: { ctx: OverviewCtx }) {
           </div>
         </div>
 
-        <div className="min-w-[132px] flex-1 space-y-1.5 rg-t-md">
+        <div className="min-w-[clamp(86px,42cqi,132px)] flex-1 space-y-1.5 rg-t-md">
           <div className="flex items-center justify-between gap-2">
             <span className="truncate text-muted">通配模型兜底</span>
             <span className="shrink-0 whitespace-nowrap font-medium text-ink">
@@ -126,7 +128,7 @@ export function HealthModule({ ctx }: { ctx: OverviewCtx }) {
         ) : (
           countries.map((c) => (
             <div key={c.code || 'unknown'} className="flex items-center gap-2 rg-t-md">
-              <span className="min-w-[2rem] shrink-0 font-mono font-semibold text-ink">{c.code || '??'}</span>
+              <span className="min-w-[clamp(1.6rem,7cqi,2rem)] shrink-0 font-mono font-semibold text-ink">{c.code || '??'}</span>
               <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-elevated">
                 <div
                   className="h-full rounded-full bg-gradient-to-r from-sky-500 to-indigo-500"

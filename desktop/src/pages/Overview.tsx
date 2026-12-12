@@ -234,6 +234,17 @@ function useGridStyles() {
 .rg-dash .rg-grid-fit-md {
   grid-template-columns: repeat(auto-fit, minmax(clamp(112px, 34cqi, 148px), 1fr));
 }
+/* 极窄指标卡（688px 窗口下实测列宽 112px）里说明文字只剩一行的高度：
+   Tailwind 的 line-clamp-2 会把「启用 1.6 万 站 · 存活率 47%」折成两行，
+   单卡高 101 -> 114px，五张卡并排直接把 KPI 正文顶出 4px 滚动条。
+   收成单行后信息量损失极小（标题与数值完整），矮卡不再出现内部滚动。
+   132px 阈值落在两档之间：688 档（112px）命中，1068 档（190px）不命中。 */
+@container (max-width: 132px) {
+  .rg-dash .rg-fluid-hint {
+    -webkit-line-clamp: 1;
+    line-clamp: 1;
+  }
+}
 /* —— 首屏入场：卡片按顺序依次浮起 ——
    之前默认动效里没有任何一次性的「入场」表现，用户打开首页时静态一片，
    自然觉得「动效根本没体现出来」。这里只跑一次（animation 不带 infinite），

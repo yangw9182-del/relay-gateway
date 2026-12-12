@@ -2158,6 +2158,72 @@ html[data-reduce-motion='1'] .fx-scrolltelling header {
 
 `cd desktop && npm run build` 通过（10.26s / 2252 modules）。
 
+---
+
+## 4.33 布局连续性收尾：窄卡内部溢出清零（§4.32 的补完）
+
+§4.32 把「跳档」修掉了（行高 26→9、删 JS 二值切换、容器查询流体字号），但三档实测还剩**两块卡片在 688px 窗口下出现内部滚动条**：健康度与出口分布 +35px、核心指标 +4px。本节修完，三档全部归零。
+
+### 4.33.1 健康度与出口（`components/overview/HealthModule.tsx`）
+
+根因：环形图容器 `h-20 w-20`（80px）写死 + 右侧设置栏 `min-w-[132px]` 写死。256px 宽的卡片里正文只有约 224px，80 + 132 + gap 已接近上限，`flex-wrap` 就把设置栏折到第二行，地区榜被顶出滚动条。
+
+三处改成随卡片宽度收放：
+
+```tsx
+// 环形图容器
+relative h-[clamp(52px,21cqi,80px)] w-[clamp(52px,21cqi,80px)] shrink-0
+// 右侧设置栏
+min-w-[clamp(86px,42cqi,132px)] flex-1 space-y-1.5 rg-t-md
+// 地区榜代码列
+min-w-[clamp(1.6rem,7cqi,2rem)]
+```
+
+同时外层 `gap-y-3` → `gap-y-2`。SVG 几何（`R=36`、`viewBox 0 0 90 90`、`strokeWidth 7.5`）**未动**——`cqi` 只改外框，`svg` 仍是 `h-full w-full`，比例不变。
+
+### 4.33.2 核心指标 +4px 溢出（`pages/Overview.tsx` 注入样式）
+
+根因不是 padding 或 gap 累加，而是**提示文字自然折行**：
+- 1068px 档：KPI 卡宽 1011，每列约 190px → `rg-fluid-hint` 单行 → 单卡高 101px，正文 130/130 刚好。
+- 688px 档：`.rg-dash` 仅 631，`auto-fit` 算出的列宽 112.113px → 「启用 1.6 万 站 · 存活率 47%」被 `line-clamp-2` 折两行 → 单卡高 **114px**，五张卡 + `gap-2.5`(10px) 后正文 134 vs 130 → 溢出 4px。
+
+修法：给极窄卡把提示收成一行。`.rg-fluid-card` 已带 `container-type: inline-size`，所以 `@container` 判的是卡片自身宽度：
+
+```css
+@container (max-width: 132px) {
+  .rg-dash .rg-fluid-hint {
+    -webkit-line-clamp: 1;
+    line-clamp: 1;
+  }
+}
+```
+
+132px 阈值刻意落在两档之间：688 档列宽 112px 命中，1068 档 190px 不命中。信息量损失仅「站 · 存活率 47%」尾段，标题与数值完整。
+
+### 4.33.3 三档全量实测（本轮验收表）
+
+探针法：`document.querySelector('main').querySelector(':scope > div').id='rg-probe'`，注入 `#rg-probe{width:NNNpx;margin:0 auto;}`。
+
+| 探针宽 | `.rg-dash` clientWidth | `scrollWidth - clientWidth` | 有内部滚动的模块 |
+| --- | --- | --- | --- |
+| 1068 | 1011 | 0 | 无 |
+| 860 | 803 | 0 | 无 |
+| 688 | 631 | 0 | 无 |
+
+三档横向零溢出、纵向零内部滚动条、宽度严格线性（1011 → 803 → 631 等比）。688px 下逐卡头部实测：标题宽度最小 70px（不再被压成省略号），字号在 12.2 ~ 14.2px 之间连续过渡，256 ~ 363px 的卡会把操作区整体折到第二行。
+
+### 4.33.4 踩坑（新增两条）
+
+1. `@container` 查询要生效，**被查询的祖先必须带 `container-type`**。首页靠 `.rg-dash .react-grid-item` 的 `container-type: inline-size`；StatCard 复用到其它页面时靠 `index.css` 的 `.rg-fluid-card`。写新容器查询前先确认这条链在。
+2. 判断「卡片内部是否溢出」不要看 `offsetHeight`，要看 `body.scrollHeight - body.clientHeight`（`ModuleShell` 的 body 是 `min-h-0 flex-1 overflow-auto`，溢出表现为滚动条而不是高度增长）。
+
+### 4.33.5 本轮改动文件（2 个，纯前端）
+
+- `desktop/src/components/overview/HealthModule.tsx`：环形图 / 设置栏 / 代码列三处 `clamp(...cqi...)`，外层 `gap-y-3` → `gap-y-2`。
+- `desktop/src/pages/Overview.tsx`：注入样式新增 `@container (max-width: 132px) { .rg-fluid-hint { line-clamp: 1 } }`。
+
+`cd desktop && npm run build` 通过（10.72s / 2252 modules，`index-B40koZoO.css` 71.30 kB、`index-1nwkVFp3.js` 350.69 kB）。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
