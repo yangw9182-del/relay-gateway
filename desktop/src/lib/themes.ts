@@ -178,6 +178,11 @@ export function setReduceMotion(on: boolean): void {
     /* ignore */
   }
   document.documentElement.dataset.reduceMotion = on ? '1' : '0';
+  // 通知正在跑的 rAF 动效（数字滚动 / 文字动效 / 指针光效）立刻收尾。
+  // 只写 dataset 的话，已经启动的动画会继续跑完——开关看起来「没反应」。
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new Event('rg:reduce-motion'));
+  }
 }
 
 /** 启动时一次性应用所有外观与可访问性偏好 */

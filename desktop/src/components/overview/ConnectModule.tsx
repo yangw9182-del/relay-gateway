@@ -26,13 +26,13 @@ export function ConnectModule({ ctx }: { ctx: OverviewCtx }) {
           label="cURL 示例"
           copied={copiedKey === 'curl'}
           onCopy={(t, l) => copyItem('curl', t, l)}
-          className="btn-apple-secondary px-2.5 py-1 text-[11.5px]"
+          className="btn-apple-secondary px-2.5 py-1 rg-t-md"
         >
           复制 cURL
         </CopyChip>
       }
     >
-      <KvRow label="API Base URL" value={<code className="font-mono text-[12px] font-semibold">{baseEndpoint}</code>} />
+      <KvRow label="API Base URL" value={<code className="font-mono rg-t-md font-semibold">{baseEndpoint}</code>} />
       <KvRow label="内核架构" value="Rust · axum + reqwest" />
       <KvRow label="启动时间" value={<span className="font-mono">{fmtClock(stats?.boot_ts)}</span>} />
       <KvRow
@@ -42,7 +42,7 @@ export function ConnectModule({ ctx }: { ctx: OverviewCtx }) {
             label="重置冷却状态"
             armedLabel="确认重置"
             icon={
-              <span className="inline-flex items-center gap-1 text-[12px] font-medium text-sky-500 hover:underline">
+              <span className="inline-flex items-center gap-1 rg-t-md font-medium text-sky-500 hover:underline">
                 <Shield size={12} />
                 重置冷却状态
               </span>

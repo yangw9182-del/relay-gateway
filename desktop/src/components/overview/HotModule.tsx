@@ -71,11 +71,11 @@ export function HotModule({ ctx, mode }: { ctx: OverviewCtx; mode?: 'hot' | 'sit
             const ttft = (r.ttft_avg_ms || 0) > 0 ? `首字 ${fmtMs(r.ttft_avg_ms)}` : '';
             return (
               <div key={r.model} className="space-y-1">
-                <div className="flex items-baseline justify-between gap-2 text-[12px]">
+                <div className="flex items-baseline justify-between gap-2 rg-t-md">
                   <span className="truncate font-mono font-semibold text-ink" title={r.model}>
                     {r.model}
                   </span>
-                  <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted">
+                  <span className="shrink-0 font-mono rg-t-sm tabular-nums text-muted">
                     {fmtInt(r.attempts)}次 · 总{okr.toFixed(0)}%
                     {(pa > 0 || oa > 0) && ` · 主${pRate}/其${oRate}`}
                     {ttft && ` · ${ttft}`}
@@ -128,14 +128,14 @@ export function HotModule({ ctx, mode }: { ctx: OverviewCtx; mode?: 'hot' | 'sit
                   }`}
                 />
                 <div className="min-w-0 flex-1">
-                  <div className="truncate text-[12.5px] font-semibold text-ink">{g.name || g.id}</div>
-                  <div className="truncate font-mono text-[11px] text-muted">{g.id}</div>
+                  <div className="truncate rg-t-md font-semibold text-ink">{g.name || g.id}</div>
+                  <div className="truncate font-mono rg-t-sm text-muted">{g.id}</div>
                 </div>
                 <Pill tone={g.tier === 'fast' ? 'ok' : 'info'}>
                   {g.tier === 'fast' ? '快速' : g.tier === 'normal' ? '普通' : '可用'}
                 </Pill>
                 <div className="w-14 shrink-0 text-right sm:w-20">
-                  <div className="font-mono text-[11.5px] font-semibold tabular-nums text-ink">
+                  <div className="font-mono rg-t-md font-semibold tabular-nums text-ink">
                     {g.alive} / {g.accounts}
                   </div>
                   <div className="mt-0.5 h-1 overflow-hidden rounded-full bg-elevated">
@@ -162,7 +162,7 @@ export function HotModule({ ctx, mode }: { ctx: OverviewCtx; mode?: 'hot' | 'sit
           <button
             type="button"
             onClick={() => onNavigate(showHot ? 'models' : 'groups')}
-            className="btn-apple-ghost text-[11.5px]"
+            className="btn-apple-ghost rg-t-md"
           >
             查看全部 <ChevronRight size={13} />
           </button>

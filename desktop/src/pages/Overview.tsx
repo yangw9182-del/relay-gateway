@@ -125,7 +125,158 @@ function useGridStyles() {
   outline-offset: -1px;
 }
 .rg-dash .react-grid-item.react-draggable-dragging { z-index: 31; }
-.rg-dash .react-grid-item { transition: none; }
+/* 邻居重排时只过渡 transform（位置），宽高立刻生效。
+   RGL 默认 transition 会连 width/height 一起补间，每帧都要重新布局卡内的图表，
+   卡顿时看得见；只补 transform 则又顺又便宜。 */
+.rg-dash .react-grid-item {
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition-property: transform;
+  container-type: inline-size;
+}
+/* 正在被拖/被缩的那块必须跟手，任何补间都会让它"漂" */
+.rg-dash .react-grid-item.react-draggable-dragging,
+.rg-dash .react-grid-item.react-resizable-resizing {
+  transition: none;
+}
+/* 卡内密度按自身宽度连续缩放：同一份内容在 232px 和 354px 之间是渐变，
+   而不是在某个断点上突然从「两行大字」跳到「一行小字」。 */
+.rg-dash .rg-fluid-card {
+  padding: clamp(9px, 3.4cqi, 15px) clamp(11px, 4cqi, 17px);
+}
+.rg-dash .rg-fluid-num {
+  font-size: clamp(16px, 7.2cqi, 23px);
+}
+.rg-dash .rg-fluid-label {
+  font-size: clamp(10px, 3.4cqi, 11.5px);
+}
+.rg-dash .rg-fluid-hint {
+  font-size: clamp(9.5px, 3.2cqi, 11px);
+}
+/* 卡片内部那根 3px 色条：随高度收缩，避免在矮卡片里顶到边缘 */
+.rg-dash .rg-fluid-bar {
+  top: clamp(6px, 1.6cqi, 12px);
+  bottom: clamp(6px, 1.6cqi, 12px);
+}
+/* 窄卡片下图标略收，给文字留出呼吸位 */
+.rg-dash .rg-compact {
+  gap: 0;
+}
+/* —— 模块头部：字号随卡片宽度连续缩放 ——
+   h3 之前是固定 13.5px、副标题固定 11px，卡片一窄就只能靠 truncate 截成「请...」。
+   现在标题 12.2~14.2px、副标题 10~11px 随 cqi 渐变，缩到极限也不至于一个字都放不下。 */
+.rg-dash .rg-mhead {
+  line-height: 1.25;
+}
+.rg-dash .rg-mhead h3 {
+  font-size: clamp(12.2px, 2.6cqi, 14.2px);
+  letter-spacing: -0.01em;
+}
+.rg-dash .rg-msub {
+  font-size: clamp(10px, 2.1cqi, 11px);
+}
+/* 卡片非常窄（< 300px）时，副标题纯属占地方，直接收掉；标题本身仍是完整可读的 */
+@container (max-width: 300px) {
+  .rg-dash .rg-msub {
+    display: none;
+  }
+}
+/* 头部按钮区在窄卡里按比例收一点，给标题让出宽度 */
+.rg-dash .rg-actions {
+  row-gap: 4px;
+}
+@container (max-width: 340px) {
+  .rg-dash .rg-actions {
+    gap: 3px;
+  }
+  .rg-dash .rg-actions > button {
+    padding-left: 4px;
+    padding-right: 4px;
+  }
+}
+/* 「全部模型 ›」这类文字跳转按钮在 400px 以下整块收掉：
+   202px 宽的卡片里，视图切换器（5×24px）+ 跳转按钮 + 复制 + 关闭 = 253px，
+   必然把按钮顶出卡片外被裁一半。跳转本身模块标题/正文都能到，收掉不损失功能。 */
+@container (max-width: 400px) {
+  .rg-dash .rg-navbtn {
+    display: none;
+  }
+}
+/* 再窄一档时视图切换器的每个钮也缩 4px，保证两个图标 + 两个操作钮刚好排满一行 */
+@container (max-width: 360px) {
+  .rg-dash .rg-actions > .no-drag > button {
+    width: 20px;
+    height: 20px;
+  }
+}
+/* —— 模块正文：与卡片同宽的流体字号（模块视图里的固定 text-[Npx] 都换成这些） —— */
+.rg-dash .rg-t-hero {
+  font-size: clamp(17px, 4.4cqi, 21px);
+}
+.rg-dash .rg-t-h {
+  font-size: clamp(13px, 3.2cqi, 16px);
+}
+.rg-dash .rg-t-lg {
+  font-size: clamp(11.5px, 2.6cqi, 13px);
+}
+.rg-dash .rg-t-md {
+  font-size: clamp(10.5px, 2.3cqi, 12px);
+}
+.rg-dash .rg-t-sm {
+  font-size: clamp(9.5px, 2cqi, 11px);
+}
+.rg-dash .rg-t-xs {
+  font-size: clamp(9px, 1.8cqi, 10.5px);
+}
+/* 网格最小列宽也随容器走：窄卡两列、宽卡三列，但列宽本身是渐变的，不会整块跳档 */
+.rg-dash .rg-grid-fit-sm {
+  grid-template-columns: repeat(auto-fit, minmax(clamp(88px, 26cqi, 116px), 1fr));
+}
+.rg-dash .rg-grid-fit-md {
+  grid-template-columns: repeat(auto-fit, minmax(clamp(112px, 34cqi, 148px), 1fr));
+}
+/* —— 首屏入场：卡片按顺序依次浮起 ——
+   之前默认动效里没有任何一次性的「入场」表现，用户打开首页时静态一片，
+   自然觉得「动效根本没体现出来」。这里只跑一次（animation 不带 infinite），
+   用 opacity + 独立的 translate 属性（不占用 transform，不与 RGL 的定位
+   变换、FxCard 的 tilt 内联 transform 冲突），240ms 落在 200~260ms 区间。
+   nth-child 延迟让 14 块卡依次出现，最大延迟 240ms 左右，不会拖沓。 */
+@keyframes rgEnter {
+  from {
+    opacity: 0;
+    translate: 0 10px;
+  }
+  to {
+    opacity: 1;
+    translate: 0 0;
+  }
+}
+.rg-dash .react-grid-item {
+  animation: rgEnter 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.rg-dash .react-grid-item:nth-child(2) {
+  animation-delay: 24ms;
+}
+.rg-dash .react-grid-item:nth-child(3) {
+  animation-delay: 48ms;
+}
+.rg-dash .react-grid-item:nth-child(4) {
+  animation-delay: 72ms;
+}
+.rg-dash .react-grid-item:nth-child(5) {
+  animation-delay: 96ms;
+}
+.rg-dash .react-grid-item:nth-child(6) {
+  animation-delay: 120ms;
+}
+.rg-dash .react-grid-item:nth-child(n + 7) {
+  animation-delay: 144ms;
+}
+/* 省电 / 减少动效 / 动效关闭时完全不跑入场 */
+html[data-power-save='1'] .rg-dash .react-grid-item,
+html[data-reduce-motion='1'] .rg-dash .react-grid-item,
+html[data-fx='off'] .rg-dash .react-grid-item {
+  animation: none;
+}
 `;
     document.head.appendChild(style);
   }, []);

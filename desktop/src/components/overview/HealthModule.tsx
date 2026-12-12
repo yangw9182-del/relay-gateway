@@ -66,14 +66,14 @@ export function HealthModule({ ctx }: { ctx: OverviewCtx }) {
             />
           </svg>
           <div className="absolute inset-0 flex flex-col items-center justify-center">
-            <b className="text-[16px] font-bold tracking-tight tabular-nums text-ink">
+            <b className="rg-t-h font-bold tracking-tight tabular-nums text-ink">
               <Num value={healthScore} fmt={(v) => v.toFixed(0)} suffix="%" />
             </b>
-            <span className="text-[10px] text-muted">{totalReq > 0 ? '成功率' : '活站率'}</span>
+            <span className="rg-t-xs text-muted">{totalReq > 0 ? '成功率' : '活站率'}</span>
           </div>
         </div>
 
-        <div className="min-w-[132px] flex-1 space-y-1.5 text-[12px]">
+        <div className="min-w-[132px] flex-1 space-y-1.5 rg-t-md">
           <div className="flex items-center justify-between gap-2">
             <span className="truncate text-muted">通配模型兜底</span>
             <span className="shrink-0 whitespace-nowrap font-medium text-ink">
@@ -98,7 +98,7 @@ export function HealthModule({ ctx }: { ctx: OverviewCtx }) {
       </div>
 
       <div className="space-y-2 border-t border-hairline/60 pt-3">
-        <div className="flex items-center justify-between text-[11px] font-semibold text-muted">
+        <div className="flex items-center justify-between rg-t-sm font-semibold text-muted">
           <span>活跃代理地区 Top 5</span>
           <button
             type="button"
@@ -109,7 +109,7 @@ export function HealthModule({ ctx }: { ctx: OverviewCtx }) {
           </button>
         </div>
         {countries.length === 0 ? (
-          <p className="text-[11.5px] text-muted">
+          <p className="rg-t-md text-muted">
             当前共 <Num value={p?.alive} fmt={fmtCompact} /> 个可用节点（国内{' '}
             <Num value={p?.cn} fmt={fmtCompact} /> · 海外 <Num value={p?.foreign} fmt={fmtCompact} />）
           </p>
@@ -125,7 +125,7 @@ export function HealthModule({ ctx }: { ctx: OverviewCtx }) {
           <ColumnView rows={countrySlices} fmt={fmtCompact} palette={regionPalette} />
         ) : (
           countries.map((c) => (
-            <div key={c.code || 'unknown'} className="flex items-center gap-2 text-[11.5px]">
+            <div key={c.code || 'unknown'} className="flex items-center gap-2 rg-t-md">
               <span className="min-w-[2rem] shrink-0 font-mono font-semibold text-ink">{c.code || '??'}</span>
               <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-elevated">
                 <div

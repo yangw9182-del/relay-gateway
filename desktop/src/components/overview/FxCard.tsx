@@ -1,5 +1,42 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { fxClasses, type FxId } from '../../lib/motion';
+
+/**
+ * 是否应该停掉指针类动效。
+ *
+ * 三个来源任一成立即停：应用内「减少动效」、动效总开关关闭、系统 reduced-motion。
+ * 之前只看 `data-reduce-motion`，于是「设置里关掉界面动效」后 tilt / magnetic /
+ * spotlight 仍在跟随鼠标跑——开关形同虚设。
+ */
+function pointerFxOff(): boolean {
+  if (typeof document === 'undefined') return false;
+  const el = document.documentElement;
+  // 应用内开关优先（属性存在就以它为准），只有属性缺失才退回系统偏好。
+  if (el.dataset.reduceMotion === '1') return true;
+  if (el.dataset.fx === 'off') return true;
+  if (el.dataset.reduceMotion === '0' && el.dataset.fx === 'on') return false;
+  return typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+}
+
+/** 订阅开关变化：改完设置立刻生效，不用重新挂载卡片。 */
+function usePointerFxOff(): boolean {
+  const [off, setOff] = useState(pointerFxOff);
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const sync = () => setOff(pointerFxOff());
+    const mq = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+    mq?.addEventListener?.('change', sync);
+    window.addEventListener('rg:motion', sync);
+    window.addEventListener('rg:reduce-motion', sync);
+    sync();
+    return () => {
+      mq?.removeEventListener?.('change', sync);
+      window.removeEventListener('rg:motion', sync);
+      window.removeEventListener('rg:reduce-motion', sync);
+    };
+  }, []);
+  return off;
+}
 
 /**
  * 一块积木的动效外壳。
@@ -31,26 +68,22 @@ export function FxCard({
   const hasTilt = fx.includes('tilt');
   const hasMag = fx.includes('magnetic');
   const hasParallax = fx.includes('parallax');
+  const off = usePointerFxOff();
 
   useEffect(() => {
     const el = root.current;
     const body = inner.current;
     if (!el || !body) return;
 
-    // 以应用内开关为准（App 启动时总会写入 data-reduce-motion）；
-    // 只有在属性缺失时才退回系统偏好，这样「设置 → 减少动效」能覆盖系统值。
-    const attr = document.documentElement.dataset.reduceMotion;
-    const reduced =
-      attr === '1'
-        ? true
-        : attr === '0'
-          ? false
-          : (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false);
-    if (reduced) return;
-
     if (!hasSpot && !hasTilt && !hasMag) {
       body.style.transform = '';
       body.style.willChange = '';
+      return;
+    }
+    if (off) {
+      body.style.transform = '';
+      body.style.willChange = '';
+      body.style.transition = '';
       return;
     }
 
@@ -138,7 +171,7 @@ export function FxCard({
       body.style.willChange = '';
       body.style.transition = '';
     };
-  }, [hasMag, hasSpot, hasTilt]);
+  }, [hasMag, hasSpot, hasTilt, off]);
 
   // 视差：找最近的可滚动祖先，滚动时只改一个变量
   useEffect(() => {

@@ -1,5 +1,5 @@
 import { CalendarCheck, Cpu, Globe, Server, Users } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo } from 'react';
 import { fmtCompact, fmtInt, pct } from '../../lib/format';
 import { useModuleViewMode } from './InstanceContext';
 import { StatCard } from '../Controls';
@@ -16,19 +16,9 @@ export function KpiModule({ ctx }: { ctx: OverviewCtx }) {
   const p = stats?.pool;
   const ck = stats?.checkin;
   const siteRatio = pct(t?.groups_alive || 0, Math.max(1, t?.groups || 1));
-  const hostRef = useRef<HTMLDivElement>(null);
-  // 模块被拖窄后列数会减少、卡片被迫换行，常规卡片（约 112px）两排就装不下；
-  // 这里按容器实际宽度切到紧凑排版（约 91px），让同一块区域多容纳一排。
-  const [compact, setCompact] = useState(false);
-  useEffect(() => {
-    const el = hostRef.current;
-    if (!el) return;
-    const sync = () => setCompact(el.clientWidth < 620);
-    sync();
-    const ro = new ResizeObserver(sync);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
+  // 卡内密度交给容器查询（cqi），不再按 620px 二值切 compact：
+  // 之前 ResizeObserver 在 620px 处把 minmax 从 132px 硬换成 104px，模块一拖就整排跳列，
+  // 正是"像搭积木"的来源之一。现在一条 minmax(clamp(...)) 连续过渡。
 
   const slices = useMemo(
     () => [
@@ -45,8 +35,8 @@ export function KpiModule({ ctx }: { ctx: OverviewCtx }) {
   const ratio = (v?: number, total?: number) => (
     <>
       <Num value={v} fmt={fmtCompact} />
-      <span className="ml-1 text-[13px] font-medium text-muted">
-        / <Num value={total} fmt={fmtCompact} className="text-[13px]" />
+      <span className="ml-1 rg-t-lg font-medium text-muted">
+        / <Num value={total} fmt={fmtCompact} className="rg-t-lg" />
       </span>
     </>
   );
@@ -71,15 +61,9 @@ export function KpiModule({ ctx }: { ctx: OverviewCtx }) {
         />
       ) : (
         <div
-          ref={hostRef}
-          className={`grid auto-rows-min content-start ${
-            compact
-              ? 'gap-2 grid-cols-[repeat(auto-fit,minmax(104px,1fr))]'
-              : 'gap-3 grid-cols-[repeat(auto-fit,minmax(132px,1fr))]'
-          }`}
+          className="grid auto-rows-min content-start gap-2.5 grid-cols-[repeat(auto-fit,minmax(clamp(92px,6.4cqi,132px),1fr))]"
         >
           <StatCard
-            compact={compact}
             label="活跃站点"
             value={ratio(t?.groups_alive, t?.groups)}
             hint={`启用 ${fmtCompact(t?.groups_enabled)} 站 · 存活率 ${siteRatio.toFixed(0)}%`}
@@ -88,7 +72,6 @@ export function KpiModule({ ctx }: { ctx: OverviewCtx }) {
             onClick={() => onNavigate('groups')}
           />
           <StatCard
-            compact={compact}
             label="托管账号"
             value={<Num value={t?.accounts} fmt={fmtCompact} />}
             hint="跨全部分组池自动轮换"
@@ -97,7 +80,6 @@ export function KpiModule({ ctx }: { ctx: OverviewCtx }) {
             onClick={() => onNavigate('accounts')}
           />
           <StatCard
-            compact={compact}
             label="可用模型"
             value={<Num value={t?.models} fmt={fmtCompact} />}
             hint="支持多站点模糊别名路由"
@@ -106,7 +88,6 @@ export function KpiModule({ ctx }: { ctx: OverviewCtx }) {
             onClick={() => onNavigate('models')}
           />
           <StatCard
-            compact={compact}
             label="代理出口"
             value={<Num value={p?.alive} fmt={fmtCompact} />}
             hint={`库存 ${fmtCompact(p?.total)} · 国内 ${fmtCompact(p?.cn)} 节点`}
@@ -115,7 +96,6 @@ export function KpiModule({ ctx }: { ctx: OverviewCtx }) {
             onClick={() => onNavigate('pool')}
           />
           <StatCard
-            compact={compact}
             label="今日签到"
             value={ratio(ck?.ok_today, ck?.sites)}
             hint={

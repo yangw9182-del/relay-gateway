@@ -54,11 +54,11 @@ export function BarView({ rows, fmt = defFmt, palette, className = '' }: ModuleV
     <div className={`space-y-2 ${className}`}>
       {rows.map((r, i) => (
         <div key={r.label} className="space-y-1">
-          <div className="flex items-baseline justify-between gap-2 text-[12px]">
+          <div className="flex items-baseline justify-between gap-2 rg-t-md">
             <span className="truncate font-mono font-semibold text-ink" title={r.label}>
               {r.label}
             </span>
-            <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-muted">{fmt(r.value)}</span>
+            <span className="shrink-0 font-mono rg-t-xs tabular-nums text-muted">{fmt(r.value)}</span>
           </div>
           <div className="h-1 overflow-hidden rounded-full bg-elevated">
             <div
@@ -105,7 +105,7 @@ export function ColumnView({ rows, fmt = defFmt, palette, className = '' }: Modu
       <div className="mt-1.5 flex gap-1.5 border-t border-hairline/50 pt-1">
         {rows.map((r) => (
           <div key={r.label} className="min-w-0 flex-1 text-center">
-            <div className="truncate text-[9.5px] leading-tight text-muted" title={r.label}>
+            <div className="truncate rg-t-xs leading-tight text-muted" title={r.label}>
               {r.label}
             </div>
           </div>
@@ -157,13 +157,13 @@ export function DonutView({
             })}
         </svg>
         <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
-          <b className="text-[15px] font-bold leading-none tabular-nums text-ink">{centerValue ?? fmt(total)}</b>
-          {centerLabel && <span className="mt-0.5 text-[9.5px] text-muted">{centerLabel}</span>}
+          <b className="rg-t-h font-bold leading-none tabular-nums text-ink">{centerValue ?? fmt(total)}</b>
+          {centerLabel && <span className="mt-0.5 rg-t-xs text-muted">{centerLabel}</span>}
         </div>
       </div>
       <div className="min-w-[110px] flex-1 space-y-1">
         {rows.map((r, i) => (
-          <div key={r.label} className="flex items-center gap-1.5 text-[11.5px]">
+          <div key={r.label} className="flex items-center gap-1.5 rg-t-md">
             <span
               className="h-2 w-2 shrink-0 rounded-[3px]"
               style={{ background: colorAt(i, palette, r.color) }}
@@ -218,7 +218,7 @@ export function LineView({ rows, fmt = defFmt, palette, className = '' }: Module
           />
         </svg>
       </div>
-      <div className="mt-1 flex justify-between gap-2 text-[9.5px] text-muted">
+      <div className="mt-1 flex justify-between gap-2 rg-t-xs text-muted">
         <span className="truncate">{rows[0]?.label}</span>
         <span className="shrink-0 font-mono tabular-nums">峰值 {fmt(max)}</span>
         <span className="truncate text-right">{rows[n - 1]?.label}</span>
@@ -272,7 +272,7 @@ export function StackedColumnView({
           );
         })}
       </div>
-      <div className="mt-1.5 flex justify-between gap-2 border-t border-hairline/50 pt-1 text-[9.5px] text-muted">
+      <div className="mt-1.5 flex justify-between gap-2 border-t border-hairline/50 pt-1 rg-t-xs text-muted">
         <span className="truncate">{rows[0]?.label}</span>
         <span className="shrink-0 font-mono tabular-nums">峰值 {fmt(max)}</span>
         <span className="truncate text-right">{rows[rows.length - 1]?.label}</span>

@@ -78,7 +78,7 @@ export function OpsModule({ ctx }: { ctx: OverviewCtx }) {
     >
       {/* 阈值 140px：模块 6 列宽（约 353px）时排成 2 列，按钮文字完整不截断；
           被拖到 4 列宽（232px）时自动退化成 1 列，靠 body 滚动兜底。 */}
-      <div className="grid grid-cols-[repeat(auto-fit,minmax(140px,1fr))] gap-2">
+      <div className="grid rg-grid-fit-md gap-2">
         {quickOps.map((a) => {
           const Icon = a.icon;
           const isArmed = armed === a.title;
@@ -102,10 +102,10 @@ export function OpsModule({ ctx }: { ctx: OverviewCtx }) {
                 <Icon size={14} />
               </span>
               <span className="min-w-0">
-                <span className="block truncate text-[12px] font-semibold text-ink">
+                <span className="block truncate rg-t-md font-semibold text-ink">
                   {isArmed ? a.confirm : a.title}
                 </span>
-                <span className="block truncate text-[10.5px] text-muted">
+                <span className="block truncate rg-t-xs text-muted">
                   {isArmed ? '再点一次立即执行，不可撤销' : a.desc}
                 </span>
               </span>

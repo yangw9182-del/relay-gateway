@@ -8,11 +8,14 @@ import { FxText } from './FxText';
 export function EditableTitle({
   value,
   fallback,
-  size = 'text-[13.5px]',
+  size = '',
 }: {
   value?: string;
   fallback: string;
-  /** 标题字号（控制总览那种大标题单独传入） */
+  /**
+   * 标题字号。默认留空 —— 交给 `.rg-mhead h3` 的 clamp() 随卡片宽度连续缩放；
+   * 只有控制总览这类要「大标题」的地方才显式传固定值。
+   */
   size?: string;
 }) {
   const scope = useInstanceScope();
@@ -109,18 +112,20 @@ export function ModuleShell({
   const hide = onHide ?? scope?.remove;
   return (
     <section className="apple-card group relative flex h-full flex-col overflow-hidden">
-      <header className="drag-handle flex shrink-0 cursor-grab items-center justify-between gap-2 border-b border-hairline/70 px-3.5 py-2 active:cursor-grabbing">
-        <div className="flex min-w-0 items-center gap-1">
+      {/* 头部允许换行：卡片被拖窄时操作区整体落到第二行，
+          而不是把标题压成「请...」这种省略号（那才是"像搭积木"的观感）。 */}
+      <header className="rg-mhead drag-handle flex shrink-0 cursor-grab flex-wrap items-center gap-x-2 gap-y-1 border-b border-hairline/70 px-3.5 py-2 active:cursor-grabbing">
+        <div className="flex min-w-[7rem] flex-1 items-center gap-1">
           <GripVertical
             size={13}
             className="shrink-0 text-muted/35 transition group-hover:text-muted/80"
           />
           <div className="min-w-0">
             <EditableTitle value={scope?.title} fallback={title} />
-            {sub && <p className="truncate text-[11px] text-muted">{sub}</p>}
+            {sub && <p className="rg-msub truncate text-muted">{sub}</p>}
           </div>
         </div>
-        <div className="no-drag flex shrink-0 items-center gap-1.5">
+        <div className="rg-actions no-drag ml-auto flex shrink-0 flex-wrap items-center justify-end gap-1.5">
           {actions}
           {scope && (
             <button
@@ -172,7 +177,7 @@ export function CopyChip({
       title={`点击复制${label}`}
       className={
         className ||
-        'inline-flex items-center gap-1.5 rounded-md border border-hairline/80 bg-elevated/80 px-2 py-0.5 font-mono text-[11.5px] text-ink transition hover:border-sky-400/60'
+        'inline-flex items-center gap-1.5 rounded-md border border-hairline/80 bg-elevated/80 px-2 py-0.5 font-mono rg-t-md text-ink transition hover:border-sky-400/60'
       }
     >
       {children}

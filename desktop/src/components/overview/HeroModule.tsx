@@ -50,7 +50,7 @@ export function HeroModule({ ctx }: { ctx: OverviewCtx }) {
       <Aurora />
       <div className="relative flex min-h-0 flex-1 flex-wrap items-start justify-between gap-3 p-4 sm:p-5 sm:pt-3">
         <div className="min-w-0 space-y-2">
-          <EditableTitle value={scope?.title} fallback="控制总览" size="text-[20px] tracking-tight" />
+          <EditableTitle value={scope?.title} fallback="控制总览" size="rg-t-hero tracking-tight" />
           <div className="flex flex-wrap items-center gap-2">
             <Pill tone={stats ? 'ok' : 'warn'}>
               <StatusOrb ok={!!stats} />
@@ -63,7 +63,7 @@ export function HeroModule({ ctx }: { ctx: OverviewCtx }) {
               </Pill>
             )}
           </div>
-          <div className="flex flex-wrap items-center gap-2 text-[12px] text-muted">
+          <div className="flex flex-wrap items-center gap-2 rg-t-md text-muted">
             <span>接入地址</span>
             <CopyChip
               text={baseEndpoint}
@@ -85,7 +85,7 @@ export function HeroModule({ ctx }: { ctx: OverviewCtx }) {
                 {maskedEntryKey}
               </CopyChip>
             ) : (
-              <span className="font-mono text-[11.5px]">无密码直连（免 Bearer）</span>
+              <span className="font-mono rg-t-md">无密码直连（免 Bearer）</span>
             )}
           </div>
         </div>

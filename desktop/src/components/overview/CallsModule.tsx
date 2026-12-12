@@ -31,7 +31,7 @@ export function CallsModule({
       actions={
         <>
           {allCalls.length > 0 && (
-            <div className="flex items-center gap-1 font-mono text-[10.5px]">
+            <div className="flex items-center gap-1 font-mono rg-t-xs">
               <Pill tone="ok">✓{recentOk}</Pill>
               {recentFail > 0 && <Pill tone="bad">✗{recentFail}</Pill>}
               <span className="text-muted">均{fmtMs(recentAvgMs)}</span>
@@ -41,7 +41,7 @@ export function CallsModule({
           <button
             type="button"
             onClick={() => onNavigate('logs')}
-            className="inline-flex items-center gap-0.5 text-[11.5px] font-medium text-sky-500 hover:underline"
+            className="inline-flex items-center gap-0.5 rg-t-md font-medium text-sky-500 hover:underline"
           >
             全部流水 <ChevronRight size={13} />
           </button>

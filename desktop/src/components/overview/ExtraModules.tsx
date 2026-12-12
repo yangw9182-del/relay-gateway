@@ -133,11 +133,11 @@ export function ModelRankModule({ ctx }: { ctx: OverviewCtx }) {
         <div className="space-y-2">
           {rows.map((r) => (
             <div key={r.model} className="space-y-1">
-              <div className="flex items-baseline justify-between gap-2 text-[12px]">
+              <div className="flex items-baseline justify-between gap-2 rg-t-md">
                 <span className="truncate font-mono font-semibold text-ink" title={r.model}>
                   {r.model}
                 </span>
-                <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-muted">
+                <span className="shrink-0 font-mono rg-t-xs tabular-nums text-muted">
                   {fmtCompact(r.requests)} 次 · {fmtMs(r.avg_ms)}
                 </span>
               </div>
@@ -162,7 +162,7 @@ export function ModelRankModule({ ctx }: { ctx: OverviewCtx }) {
       actions={
         <>
           <ViewModeSwitch mode={mode} onChange={setMode} />
-          <button type="button" onClick={() => onNavigate('models')} className="btn-apple-ghost text-[11px]">
+          <button type="button" onClick={() => onNavigate('models')} className="btn-apple-ghost rg-navbtn rg-t-sm">
             全部模型 <ChevronRight size={12} />
           </button>
         </>
@@ -211,8 +211,8 @@ export function FailRankModule({ ctx }: { ctx: OverviewCtx }) {
       {mode === 'detail' && (
         <div className="space-y-2">
           {rows.map(([k, n]) => (
-            <div key={k} className="flex items-center gap-2 text-[12px]">
-              <span className="w-14 shrink-0 truncate font-mono text-[11px] text-ink sm:w-20" title={k}>
+            <div key={k} className="flex items-center gap-2 rg-t-md">
+              <span className="w-14 shrink-0 truncate font-mono rg-t-sm text-ink sm:w-20" title={k}>
                 {k}
               </span>
               <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-elevated">
@@ -237,7 +237,7 @@ export function FailRankModule({ ctx }: { ctx: OverviewCtx }) {
       actions={
         <>
           <ViewModeSwitch mode={mode} onChange={setMode} />
-          <button type="button" onClick={() => onNavigate('callhistory')} className="btn-apple-ghost text-[11px]">
+          <button type="button" onClick={() => onNavigate('callhistory')} className="btn-apple-ghost rg-navbtn rg-t-sm">
             调用历史 <ChevronRight size={12} />
           </button>
         </>
@@ -277,7 +277,7 @@ export function CheckinCalModule({ ctx }: { ctx: OverviewCtx }) {
       actions={
         <>
           <ViewModeSwitch mode={mode} onChange={setMode} modes={['detail', 'donut', 'bar']} />
-          <button type="button" onClick={() => onNavigate('checkin')} className="btn-apple-ghost text-[11px]">
+          <button type="button" onClick={() => onNavigate('checkin')} className="btn-apple-ghost rg-navbtn rg-t-sm">
             签到中心 <ChevronRight size={12} />
           </button>
         </>
@@ -298,11 +298,11 @@ export function CheckinCalModule({ ctx }: { ctx: OverviewCtx }) {
           <>
             <div className="flex items-end justify-between">
               <div>
-                <div className="text-[22px] font-bold leading-none tracking-tight tabular-nums text-ink">
+                <div className="rg-fluid-num font-bold leading-none tracking-tight tabular-nums text-ink">
                   {fmtInt(okN)}
-                  <span className="ml-1 text-[13px] font-medium text-muted">/ {fmtInt(sites)}</span>
+                  <span className="ml-1 rg-t-lg font-medium text-muted">/ {fmtInt(sites)}</span>
                 </div>
-                <div className="mt-1 text-[11px] text-muted">已签到站点 / 总站点</div>
+                <div className="mt-1 rg-t-sm text-muted">已签到站点 / 总站点</div>
               </div>
               <Pill tone={(ck?.failing || 0) > 0 ? 'warn' : 'ok'}>
                 {(ck?.failing || 0) > 0 ? `异常 ${ck?.failing}` : '全部正常'}
@@ -316,7 +316,7 @@ export function CheckinCalModule({ ctx }: { ctx: OverviewCtx }) {
             </div>
           </>
         )}
-        <div className="grid grid-cols-[repeat(auto-fit,minmax(104px,1fr))] gap-2 text-[11.5px]">
+        <div className="grid rg-grid-fit-sm gap-2 rg-t-md">
           <div className="rounded-lg border border-hairline/60 bg-elevated/50 px-2.5 py-1.5">
             <div className="text-muted">今日入账</div>
             <div className="font-mono font-semibold tabular-nums text-ink">{fmtCompact(ck?.today_in)}</div>
@@ -370,11 +370,11 @@ export function FreeQuotaModule({ ctx }: { ctx: OverviewCtx }) {
         <div className="space-y-2">
           {top.map((r) => (
             <div key={r.key} className="space-y-1">
-              <div className="flex items-baseline justify-between gap-2 text-[12px]">
+              <div className="flex items-baseline justify-between gap-2 rg-t-md">
                 <span className="truncate font-mono font-semibold text-ink" title={r.model}>
                   {r.model}
                 </span>
-                <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-emerald-600 dark:text-emerald-400">
+                <span className="shrink-0 font-mono rg-t-xs tabular-nums text-emerald-600 dark:text-emerald-400">
                   {fmtInt(r.accounts_alive)} 活号
                 </span>
               </div>
@@ -399,7 +399,7 @@ export function FreeQuotaModule({ ctx }: { ctx: OverviewCtx }) {
       actions={
         <>
           <ViewModeSwitch mode={mode} onChange={setMode} />
-          <button type="button" onClick={() => onNavigate('models')} className="btn-apple-ghost text-[11px]">
+          <button type="button" onClick={() => onNavigate('models')} className="btn-apple-ghost rg-navbtn rg-t-sm">
             全部模型 <ChevronRight size={12} />
           </button>
         </>
@@ -472,7 +472,7 @@ export function CostModule({ ctx }: { ctx: OverviewCtx }) {
       actions={
         <>
           <ViewModeSwitch mode={mode} onChange={setMode} />
-          <button type="button" onClick={() => onNavigate('ecosystem')} className="btn-apple-ghost text-[11px]">
+          <button type="button" onClick={() => onNavigate('ecosystem')} className="btn-apple-ghost rg-navbtn rg-t-sm">
             账本详情 <ChevronRight size={12} />
           </button>
         </>
@@ -483,14 +483,14 @@ export function CostModule({ ctx }: { ctx: OverviewCtx }) {
       ) : (
       <div className="space-y-3">
         <div>
-          <div className="text-[22px] font-bold leading-none tracking-tight tabular-nums text-ink">
+          <div className="rg-fluid-num font-bold leading-none tracking-tight tabular-nums text-ink">
             {fmtCny(costCny)}
           </div>
-          <div className="mt-1 font-mono text-[11px] text-muted">
+          <div className="mt-1 font-mono rg-t-sm text-muted">
             ≈ ${costUsd.toFixed(4)} · 汇率 {rate}
           </div>
         </div>
-        <div className="grid grid-cols-[repeat(auto-fit,minmax(104px,1fr))] gap-2 text-[11.5px]">
+        <div className="grid rg-grid-fit-sm gap-2 rg-t-md">
           <div className="rounded-lg border border-hairline/60 bg-elevated/50 px-2.5 py-1.5">
             <div className="text-muted">请求数</div>
             <div className="font-mono font-semibold tabular-nums text-ink">{fmtCompact(ov?.requests)}</div>
@@ -512,7 +512,7 @@ export function CostModule({ ctx }: { ctx: OverviewCtx }) {
             </div>
           </div>
         </div>
-        <div className="flex items-center justify-between border-t border-hairline/60 pt-2 text-[11px] text-muted">
+        <div className="flex items-center justify-between border-t border-hairline/60 pt-2 rg-t-sm text-muted">
           <span>价目表 {fmtInt(data?.pricing_total)} 条</span>
           <span>均首字 {fmtMs(ov?.avg_ttft_ms)}</span>
         </div>

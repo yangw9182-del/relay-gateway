@@ -202,6 +202,20 @@ html[data-reduce-motion='1'] [class*='[animation:drawerIn'] {
     @apply apple-card hover:-translate-y-0.5 hover:shadow-soft-lg;
   }
 
+  /**
+   * 小型指标卡的容器查询基准。
+   *
+   * `rg-fluid-*` 系列用的 `cqi` 是「最近一个查询容器」的百分比。首页的网格项
+   * （`.rg-dash .react-grid-item`）本身就是查询容器，所以那里一直正常；但
+   * StatCard 还被账号/签到/生态/日志/连接池等 6 个页面复用，这些页面没有查询
+   * 容器，`cqi` 会退回视口百分比 —— 卡片被拉宽时字号不同步、被压窄时也不收。
+   * 这里只给卡片自己加 `inline-size` 容器（不改高度计算，不裁剪绝对定位子元素），
+   * 让所有复用点的 clamp 都以「卡片自身宽度」为基准连续变化。
+   */
+  .rg-fluid-card {
+    container-type: inline-size;
+  }
+
   .apple-glass {
     @apply border border-hairline/80 bg-surface/90 backdrop-blur-2xl backdrop-saturate-150 shadow-[0_24px_60px_rgba(0,0,0,0.2)] dark:bg-surface/90 dark:shadow-[0_28px_70px_rgba(0,0,0,0.65)];
   }
@@ -347,8 +361,11 @@ html[data-reduce-motion='1'] [class*='[animation:drawerIn'] {
   z-index: 1;
 }
 
-/* 4. Magnetic：偏移量由 JS 写在 --fx-mx/--fx-my 上 */
-.fx-magnetic [data-magnetic] {
+/* 4. Magnetic：位移由 FxCard 直接写在 `.fx-tilt` 的 transform 上（与 tilt 合并成一个 rAF）。
+ *    这里保留 `--fx-mx/--fx-my` 的约定，供未来「只磁吸不倾斜」的元素复用；
+ *    不再依赖 `[data-magnetic]` 属性——那个属性从未渲染，等于这段规则空转。 */
+.fx-magnetic [data-magnetic],
+.fx-magnetic .fx-tilt[data-magnetic] {
   transform: translate3d(var(--fx-mx, 0px), var(--fx-my, 0px), 0);
   transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
 }
@@ -372,6 +389,15 @@ html[data-reduce-motion='1'] [class*='[animation:drawerIn'] {
   backdrop-filter: blur(8px);
 }
 
+/* 吸顶标题的模糊层是常驻 GPU 开销：省电、窗口隐藏、减少动效三种情况下都要摘掉。
+   之前漏了这条，用户开省电模式后滚动容器里的标题仍在每帧采样背景。 */
+html[data-power-save='1'] .fx-scrolltelling header,
+html[data-hidden='1'] .fx-scrolltelling header,
+html[data-reduce-motion='1'] .fx-scrolltelling header {
+  backdrop-filter: none;
+  background-color: var(--c-surface);
+}
+
 /* 6. 3D Tilt：由 TiltCard 直接写 transform，这里只给回正曲线 */
 
 /* 7. Text Scramble / 12. Typewriter / 14. Marquee：由 EditableTitle 控制文本 */
@@ -391,6 +417,11 @@ html[data-reduce-motion='1'] [class*='[animation:drawerIn'] {
   display: inline-block;
   white-space: nowrap;
   animation: fxMarquee 9s ease-in-out infinite alternate;
+}
+
+/* 只有真正溢出时才跑（位移量为 0 时滚动毫无意义，白烧合成层） */
+.fx-marquee:not(.fx-overflow) .fx-track {
+  animation: none;
 }
 
 .fx-marquee:hover .fx-track {
@@ -431,45 +462,44 @@ html[data-reduce-motion='1'] [class*='[animation:drawerIn'] {
 
 /* 10. Count Up：由 Num 组件逐帧写文本 */
 
-/* 11. Hover Lift：整体上浮 + 阴影加深 */
+/* 11. Hover Lift：整体上浮 + 轻微放大 + 阴影加深。
+   之前只有 -3px 位移和一层很淡的阴影，在白色卡片上几乎看不出来（用户反馈
+   「动效根本没有体现出来」就是这个原因）。位移加到 4px、补 0.4% 的放大
+   —— 放大能明显强化「抬起来」的立体感，而 1.004 的幅度不会让相邻卡片
+   看起来错位。仍然只动 transform（不触发布局），时长 160ms 在 100~200ms 区间。 */
 .fx-hoverLift:hover .fx-body {
-  transform: translate3d(0, -3px, 0);
+  transform: translate3d(0, -4px, 0) scale(1.004);
 }
 
 .fx-hoverLift:hover .fx-body > * {
-  box-shadow: 0 14px 34px -18px rgba(0, 0, 0, 0.45);
+  box-shadow:
+    0 18px 40px -18px rgba(0, 0, 0, 0.42),
+    0 4px 12px -6px rgba(0, 0, 0, 0.16);
 }
 
-/* 13. Stagger：一组元素依次进入（只在挂载时跑一次） */
+/* 13. Stagger：一组元素依次进入（只在挂载时跑一次）
+   卡片本身只有一层 `.fx-body > .fx-tilt`，没有「一组元素」可选，所以这里
+   让 stagger 作用在**卡片自身**上（opacity + 独立的 `translate` 属性），
+   真正有错峰感的入场交给首页网格（见 `#rg-grid-tweaks` 的 `rgEnter`）。 */
 @keyframes fxStaggerIn {
   from {
     opacity: 0;
-    transform: translate3d(0, 8px, 0);
+    translate: 0 8px;
   }
   to {
     opacity: 1;
-    transform: translate3d(0, 0, 0);
+    translate: 0 0;
   }
 }
 
-.fx-stagger .fx-body > * {
+.fx-stagger {
   animation: fxStaggerIn 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
-.fx-stagger .fx-body > *:nth-child(2) {
-  animation-delay: 45ms;
-}
-.fx-stagger .fx-body > *:nth-child(3) {
-  animation-delay: 90ms;
-}
-.fx-stagger .fx-body > *:nth-child(4) {
-  animation-delay: 135ms;
-}
-.fx-stagger .fx-body > *:nth-child(5) {
-  animation-delay: 180ms;
-}
-.fx-stagger .fx-body > *:nth-child(n + 6) {
-  animation-delay: 220ms;
+/* 减少动效 / 省电时不做入场，直接出终态 */
+html[data-reduce-motion='1'] .fx-stagger,
+html[data-power-save='1'] .fx-stagger {
+  animation: none;
 }
 
 /* 15. Spring：带一点回弹的悬停微缩放 */

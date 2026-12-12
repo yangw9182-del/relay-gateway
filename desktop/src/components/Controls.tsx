@@ -209,11 +209,11 @@ export function StatCard({
   return (
     <div
       onClick={onClick}
-      className={`apple-card relative flex min-w-0 flex-col overflow-hidden px-4 py-3.5 ${
-        compact ? 'px-3 py-2.5' : ''
+      className={`apple-card rg-fluid-card relative flex min-w-0 flex-col overflow-hidden ${
+        compact ? 'rg-compact' : ''
       } ${onClick ? 'cursor-pointer hover:-translate-y-0.5 hover:shadow-soft-lg' : ''}`}
     >
-      <div className={`absolute left-0 top-3 bottom-3 w-[3px] rounded-r-full ${barCls[tone]}`} />
+      <div className={`absolute left-0 w-[3px] rounded-r-full ${barCls[tone]} rg-fluid-bar`} />
       {aurora && (
         <span aria-hidden className="fx-aurora opacity-[0.55]">
           <span className="fx-aurora-a" />
@@ -221,7 +221,7 @@ export function StatCard({
         </span>
       )}
       <div className="relative flex min-w-0 items-center justify-between gap-2">
-        <span className="truncate text-[11.5px] font-medium text-muted">{label}</span>
+        <span className="rg-fluid-label truncate font-medium text-muted">{label}</span>
         {Icon && (
           <span
             className={`grid shrink-0 place-items-center rounded-lg ${iconCls[tone]} ${
@@ -232,15 +232,14 @@ export function StatCard({
           </span>
         )}
       </div>
-      {/* 数值行不换行：卡片被拖窄时宁可整体缩小字号，也不要把 "/ 1.7 万" 折到第二行 */}
+      {/* 数值行不换行：卡片被拖窄时字号按容器宽度连续缩小，
+          而不是在某个像素阈值上突然从 23px 跳到 19px（那才是"搭积木"的观感来源）。 */}
       <div
-        className={`mt-1.5 whitespace-nowrap font-bold leading-none tracking-tight tabular-nums ${valCls[tone]} ${
-          compact ? 'text-[19px]' : 'text-[23px]'
-        }`}
+        className={`rg-fluid-num mt-1.5 whitespace-nowrap font-bold leading-none tracking-tight tabular-nums ${valCls[tone]}`}
       >
         {value}
       </div>
-      {hint && <div className="mt-1.5 line-clamp-2 text-[11px] leading-snug text-muted">{hint}</div>}
+      {hint && <div className="rg-fluid-hint mt-1.5 line-clamp-2 leading-snug text-muted">{hint}</div>}
     </div>
   );
 }

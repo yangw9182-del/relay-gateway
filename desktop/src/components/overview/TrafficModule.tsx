@@ -94,7 +94,7 @@ export function TrafficModule({ ctx }: { ctx: OverviewCtx }) {
         </div>
       )}
       {hasData && (
-        <div className="mt-1 flex shrink-0 items-center justify-between px-1 font-mono text-[10.5px] text-muted">
+        <div className="mt-1 flex shrink-0 items-center justify-between px-1 font-mono rg-t-xs text-muted">
           <span>
             成功率 {pct(okN, okN + failN).toFixed(1)}% · 总 {fmtInt(okN + failN)} 次
           </span>
@@ -140,7 +140,7 @@ export function TiersModule({ ctx }: { ctx: OverviewCtx }) {
       actions={
         <>
           <ViewModeSwitch mode={mode} onChange={setMode} modes={['bar', 'column', 'donut']} />
-          <button type="button" onClick={() => onNavigate('groups')} className="btn-apple-ghost text-[11px]">
+          <button type="button" onClick={() => onNavigate('groups')} className="btn-apple-ghost rg-navbtn rg-t-sm">
             查看站点
           </button>
         </>
@@ -151,7 +151,7 @@ export function TiersModule({ ctx }: { ctx: OverviewCtx }) {
       ) : mode === 'column' ? (
         <div className="space-y-2">
           <ColumnView rows={siteSlices} fmt={fmtInt} />
-          <div className="flex flex-wrap items-center justify-between gap-1 border-t border-hairline/50 pt-1 text-[9.5px] text-muted">
+          <div className="flex flex-wrap items-center justify-between gap-1 border-t border-hairline/50 pt-1 rg-t-xs text-muted">
             <span>柱高 = 站点数</span>
             <span className="font-mono tabular-nums">活号合计 {fmtInt(totalAlive)}</span>
           </div>
@@ -160,9 +160,9 @@ export function TiersModule({ ctx }: { ctx: OverviewCtx }) {
         <div className="space-y-2.5">
           {data.map((d) => (
             <div key={d.name} className="space-y-1">
-              <div className="flex items-baseline justify-between text-[12px]">
+              <div className="flex items-baseline justify-between rg-t-md">
                 <span className="font-medium text-ink">{d.name}</span>
-                <span className="font-mono text-[11px] tabular-nums text-muted">
+                <span className="font-mono rg-t-sm tabular-nums text-muted">
                   {fmtInt(d.sites)} 站 · {fmtInt(d.alive)} 活号
                 </span>
               </div>
@@ -176,7 +176,7 @@ export function TiersModule({ ctx }: { ctx: OverviewCtx }) {
           ))}
         </div>
       )}
-      <div className="mt-3 flex items-center gap-3 border-t border-hairline/60 pt-2 text-[10.5px] text-muted">
+      <div className="mt-3 flex items-center gap-3 border-t border-hairline/60 pt-2 rg-t-xs text-muted">
         <span>累计成功 {fmtInt(okN)}</span>
         <span>失败 {fmtInt(failN)}</span>
       </div>

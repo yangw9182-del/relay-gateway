@@ -34,21 +34,59 @@ export function FxText({
   const marquee = fx.includes('marquee');
   const [shown, setShown] = useState(text);
   const timer = useRef<number | null>(null);
+  const box = useRef<HTMLSpanElement>(null);
+  const track = useRef<HTMLSpanElement>(null);
+
+  // 跑马灯位移量必须实测：CSS 里 `--fx-shift` 一直没人写，等于永远 0px，
+  // 动画空转（这正是「动效根本没体现」的一条）。这里量出溢出宽度再写变量。
+  useEffect(() => {
+    if (!marquee) return;
+    const outer = box.current;
+    const inner = track.current;
+    if (!outer || !inner) return;
+    const measure = () => {
+      const over = Math.max(0, inner.scrollWidth - outer.clientWidth);
+      outer.style.setProperty('--fx-shift', `${over}px`);
+      // 没有溢出就不滚，省一层合成
+      outer.classList.toggle('fx-overflow', over > 2);
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(outer);
+    ro.observe(inner);
+    return () => ro.disconnect();
+  }, [marquee, text]);
+
+  const [off, setOff] = useState(false);
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const sync = () => {
+      const el = document.documentElement;
+      if (el.dataset.reduceMotion === '1' || el.dataset.fx === 'off') {
+        setOff(true);
+        return;
+      }
+      if (el.dataset.reduceMotion === '0') {
+        setOff(false);
+        return;
+      }
+      setOff(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false);
+    };
+    sync();
+    window.addEventListener('rg:motion', sync);
+    window.addEventListener('rg:reduce-motion', sync);
+    return () => {
+      window.removeEventListener('rg:motion', sync);
+      window.removeEventListener('rg:reduce-motion', sync);
+    };
+  }, []);
 
   useEffect(() => {
     if (typeof window === 'undefined') {
       setShown(text);
       return;
     }
-    // 与 FxCard 一致：应用内「减少动效」开关优先，属性缺失才看系统偏好。
-    const attr = document.documentElement.dataset.reduceMotion;
-    const reduced =
-      attr === '1'
-        ? true
-        : attr === '0'
-          ? false
-          : (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false);
-    if (reduced || (!scramble && !typing)) {
+    if (off || (!scramble && !typing)) {
       setShown(text);
       return;
     }
@@ -75,12 +113,14 @@ export function FxText({
       if (timer.current) window.clearTimeout(timer.current);
       timer.current = null;
     };
-  }, [text, scramble, typing]);
+  }, [text, scramble, typing, off]);
 
   if (marquee) {
     return (
-      <span className={`fx-marquee block min-w-0 overflow-hidden ${className}`}>
-        <span className="fx-track">{text}</span>
+      <span ref={box} className={`fx-marquee block min-w-0 overflow-hidden ${className}`}>
+        <span ref={track} className="fx-track">
+          {text}
+        </span>
       </span>
     );
   }

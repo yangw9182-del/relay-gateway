@@ -1908,6 +1908,256 @@ zip 6 条目，`relay-gateway.exe` **20,162,048 B / FileVersion 0.2.11**、`gw-c
   `push_api.py spec<ver>.json` → `tag<ver>.py` → `ci430.py <sha>` →
   `dl<ver>.py` / `wait_rel<ver>.py` → `inst<ver>.py` → `acc<ver>.py`。
 
+## 4.32 前端：布局连续性重构 + 动效可见性修复
+
+用户两条核心反馈（原文）：
+
+> 「还是不能像搭积木啊，有些模块缩小放大，看着很别扭」
+> 「动效根本没有体现出来呀，但体现出来要合理才行」
+
+本轮把这两件事从根因上修掉，**没有新增任何 npm 依赖**，全部是 CSS 容器查询 + RGL 参数。
+
+### 4.32.1 「像搭积木」的根因（RGL 布局数学）
+
+`react-grid-layout` 的像素计算全部走 `Math.round`：
+
+```js
+colWidth = (containerWidth - marginX*(cols-1) - paddingX*2) / cols
+height   = Math.round(rowHeight*h + Math.max(0,h-1)*marginY)
+top      = Math.round((rowHeight + marginY)*y + paddingY)
+```
+
+两个致命后果：
+
+1. **纵向只能按 `rowHeight+marginY` 的整数倍跳。** 原来是 `26 + 12 = 38px` 一步，
+   用户上下拖一格就是 38px 的台阶 —— 这就是「搭积木」的直接观感来源。
+2. **窗口变宽时高度完全不变。** 宽度变化只改 `colWidth`，`height` 恒等于
+   `h*26`。于是窗口拉宽，卡片只变宽不变高，内容被「拉扁」。
+
+### 4.32.2 修法一：行高单位由 26 拆到 9（`desktop/src/lib/dashboard.ts`）
+
+```ts
+export const ROW_HEIGHT = 9;                      // 原 26
+export const GRID_MARGIN: [number, number] = [12, 10];  // 原 [12, 12]
+```
+
+每步 38px → **19px**，台阶细到看不出。为了让像素高度和位置**完全不变**，
+`MODULES` 表里所有 `h` / `minH` / `y` 一律 ×2：
+
+| 模块 | x,y,w,h | minW | minH |
+| --- | --- | --- | --- |
+| hero | 0,0,12,10 | 6 | 8 |
+| kpi | 0,10,12,10 | 6 | 12 |
+| traffic | 0,20,7,20 | 4 | 12 |
+| health | 7,20,5,20 | 4 | 12 |
+| tiers | 0,40,6,22 | 4 | 12 |
+| hot | 6,40,6,22 | 4 | 12 |
+| calls | 0,62,7,16 | 4 | 12 |
+| connect | 7,62,5,16 | 4 | 10 |
+| checkinCal | 0,78,4,18 | 4 | 12 |
+| modelRank | 4,78,4,18 | 4 | 12 |
+| failRank | 8,78,4,18 | 4 | 12 |
+| ops | 0,96,12,12 | 6 | 8 |
+| freeQuota | 0,108,6,16 | 4 | 10 |
+| cost | 6,108,6,16 | 4 | 10 |
+
+为什么不干脆用 1px 行高：`h` 会变大到上千，React key 重建与布局缓存都会变慢，
+而且拖拽时 `y` 的取整误差被放大。19px 已经足够细。
+
+### 4.32.3 存储迁移 v4 → v5（必读，别让用户存档丢位置）
+
+`localStorage` key 升到 `rg.dashboard.v5`，并保留 `rg.dashboard.v4` / `rg.dashboard.v3`：
+
+```ts
+function scaleLayouts(layouts: Layouts): Layouts   // y*2, h*max(2,h*2), minH*max(2,minH*2)
+function migrateV4(raw: unknown): DashboardState | null
+```
+
+`loadDashboard()` 链路：先读 v5 → `sanitize`；坏/缺则读 v4 → `migrateV4` →
+`saveDashboard` 写回；再读 v3 → `migrateV3`（末尾同样过 `scaleLayouts`，因为
+v3 的坐标也是 26px 时代的）；全部 try/catch 静默，兜底 `defaultState()`。
+
+换算依据：旧像素高 `26h + 12(h-1) = 38h-12`，新 `9H + 10(H-1) = 19H-10`，
+取 `H = 2h` 后误差仅 2px。
+
+### 4.32.4 修法二：全站容器查询 + `clamp()` 流体字号
+
+首页注入样式在 `desktop/src/pages/Overview.tsx` 的 `#rg-grid-tweaks` 里
+（`useEffect` 挂载期注入，**改完必须刷新页面才生效，HMR 不会重跑**）。
+
+`cqi` 需要最近的查询容器。首页 `.rg-dash .react-grid-item` 自带
+`container-type: inline-size`；但 `StatCard` 还被账号/签到/生态/日志/连接池
+5 个页面复用，那些页面没有容器 —— 所以在 `index.css` 的 `@layer components`
+里给 `.rg-fluid-card` 单独加了 `container-type: inline-size`。
+
+流体类（`.rg-dash` 前缀，不污染其它页面）：
+
+```css
+.rg-fluid-card  { padding: clamp(9px,3.4cqi,15px) clamp(11px,4cqi,17px); }
+.rg-fluid-num   { font-size: clamp(16px,7.2cqi,23px); }
+.rg-fluid-label { font-size: clamp(10px,3.4cqi,11.5px); }
+.rg-fluid-hint  { font-size: clamp(9.5px,3.2cqi,11px); }
+.rg-fluid-bar   { top/bottom: clamp(6px,1.6cqi,12px); }
+.rg-t-hero { clamp(17px,4.4cqi,21px) }   .rg-t-h  { clamp(13px,3.2cqi,16px) }
+.rg-t-lg   { clamp(11.5px,2.6cqi,13px) } .rg-t-md { clamp(10.5px,2.3cqi,12px) }
+.rg-t-sm   { clamp(9.5px,2cqi,11px) }    .rg-t-xs { clamp(9px,1.8cqi,10.5px) }
+.rg-grid-fit-sm { repeat(auto-fit, minmax(clamp(88px,26cqi,116px),1fr)) }
+.rg-grid-fit-md { repeat(auto-fit, minmax(clamp(112px,34cqi,148px),1fr)) }
+```
+
+模块头部同理：`.rg-mhead h3` = `clamp(12.2px,2.6cqi,14.2px)`，
+`.rg-msub` = `clamp(10px,2.1cqi,11px)`，且 `@container (max-width:300px)` 时
+副标题直接 `display:none`（纯占地方）。
+
+### 4.32.5 修法三：删掉所有 JS 二值切换（跳档的真凶）
+
+`KpiModule.tsx` 原来用 `ResizeObserver` + `clientWidth < 620` 二值切
+`minmax(104px)` / `minmax(132px)`，还在 5 张卡上传 `compact` —— 卡片一拖过
+620px 整排跳列，这就是「缩小放大看着很别扭」。现在整段删掉，换成单行：
+
+```
+grid auto-rows-min content-start gap-2.5
+grid-cols-[repeat(auto-fit,minmax(clamp(92px,6.4cqi,132px),1fr))]
+```
+
+`ModuleShell.tsx` 的 header 也从单行 `justify-between` 改成 `flex-wrap`：
+卡片被拖窄时操作区整体落到第二行，而不是把标题压成「请...」。
+
+### 4.32.6 窄卡按钮溢出
+
+实测 202px 宽的「签到概览 / 模型热度 / 失败诊断」里，视图切换（5×24px）+
+跳转按钮 + 复制 + 关闭 = 253px，必然顶出卡片 11~59px 被裁。加了两条规则：
+
+```css
+@container (max-width: 400px) { .rg-dash .rg-navbtn { display: none; } }
+@container (max-width: 360px) { .rg-dash .rg-actions > .no-drag > button { width:20px; height:20px } }
+```
+
+并在 6 处 `btn-apple-ghost`（全部模型 ×2 / 调用历史 / 签到中心 / 账本详情 /
+查看站点）加了 `rg-navbtn` 类。改完逐卡溢出扫描结果为空数组。
+
+### 4.32.7 实测验证（dev 探针法，可复用）
+
+探针：`document.querySelector('main').querySelector(':scope > div').id='rg-probe'`
++ 注入 `<style>#rg-probe{width:NNNpx;margin:0 auto;}</style>`，同一 tab 内模拟
+不同窗口宽度，不必改窗口大小。
+
+| 探针宽 | `.rg-dash` clientWidth | 卡片宽（前 6 块） | 横向溢出 |
+| --- | --- | --- | --- |
+| 1068 | 1011 | 1011/1011/585/414/500/499 | 无 |
+| 860 | 803 | 803/803/463/328/395/396 | 无 |
+| 688 | 631 | 631/631/363/256/310/309 | 无 |
+
+`scrollWidth === clientWidth` 三档全部成立；卡片宽度**严格线性**，没有跳到别的
+列数。h3 实测 font-size：`14.2px`(1011) → `13px`(500) → `12.974px`(499) →
+`12.2px`(≤414)，渐变确认生效。
+
+### 4.32.8 动效：为什么「根本没体现出来」
+
+审计结论：**没有任何开关误杀**。`<html>` 运行时是
+`data-fx="on" / data-power-save="0" / data-reduce-motion="0"`；
+`localStorage['rg.motion.v1']` 为 `null` 走默认
+`DEFAULT_FX = ['hoverLift','easing','countUp']`；
+卡片上确实带了 `fx-hoverLift fx-easing`。问题是**幅度太小**：
+
+1. **hoverLift 只有 -3px 位移 + 一层极淡阴影**，白卡上肉眼几乎不可见。
+2. **没有任何一次性入场动画**，一打开首页就是静态一片。
+3. **`fx-stagger` 是死代码**：它作用于 `.fx-body > *`，而 FxCard 结构是
+   `.fx-layer > .fx-body > .fx-tilt > children`，直接子元素只有 `.fx-tilt`
+   一个，5 条 `nth-child` 延迟全部命中不到；且 `fill-mode:both` 会永久压住
+   transform，与 FxCard 内联写的 tilt/magnetic transform 打架。
+
+### 4.32.9 动效修法
+
+**A. hoverLift 增强**（`index.css`，160ms 仍在 100–200ms 区间，只动 transform）
+
+```css
+.fx-hoverLift:hover .fx-body { transform: translate3d(0,-4px,0) scale(1.004); }
+.fx-hoverLift:hover .fx-body > * {
+  box-shadow: 0 18px 40px -18px rgba(0,0,0,.42), 0 4px 12px -6px rgba(0,0,0,.16);
+}
+```
+
+**B. stagger 重写为作用于卡片自身**（只用 `opacity` + 独立 `translate` 属性，
+不占用 transform）
+
+```css
+@keyframes fxStaggerIn { from { opacity:0; translate:0 8px } to { opacity:1; translate:0 0 } }
+.fx-stagger { animation: fxStaggerIn 240ms cubic-bezier(.22,1,.36,1) both; }
+html[data-reduce-motion='1'] .fx-stagger,
+html[data-power-save='1'] .fx-stagger { animation: none; }
+```
+
+**C. 首屏入场 `rgEnter`**（`#rg-grid-tweaks` 注入，14 块卡依次浮起，
+延迟 24ms 递增、第 7 块后统一 144ms，总时长约 384ms）
+
+```css
+@keyframes rgEnter { from { opacity:0; translate:0 10px } to { opacity:1; translate:0 0 } }
+.rg-dash .react-grid-item { animation: rgEnter 240ms cubic-bezier(.22,1,.36,1) both; }
+html[data-power-save='1'] .rg-dash .react-grid-item,
+html[data-reduce-motion='1'] .rg-dash .react-grid-item,
+html[data-fx='off'] .rg-dash .react-grid-item { animation: none; }
+```
+
+关键手法：用**独立的 `translate` 属性**而不是 `transform`，所以不会和 RGL 的
+定位变换、FxCard 的内联 tilt transform 冲突。
+
+**D. 省电补漏**：`.fx-scrolltelling header` 的 `backdrop-filter: blur(8px)`
+是常驻 GPU 开销，原来在省电/隐藏/减少动效下都没关。已补：
+
+```css
+html[data-power-save='1'] .fx-scrolltelling header,
+html[data-hidden='1'] .fx-scrolltelling header,
+html[data-reduce-motion='1'] .fx-scrolltelling header {
+  backdrop-filter: none;
+  background-color: var(--c-surface);
+}
+```
+
+### 4.32.10 动效实测证据
+
+`tools.browser.snapshot` 拿 ref → `hover` 核心指标卡 → 读 `.fx-body` 计算值：
+
+- 被 hover 卡：`transform = matrix(1.004, 0, 0, 1.004, 0, -4)`（非单位矩阵，
+  上浮 4px + 放大 0.4%，肉眼可见）
+- 其余卡：`matrix(1, 0, 0, 1, 0, 0)`
+- `transition = transform 0.16s cubic-bezier(0.22,1,0.36,1), box-shadow 0.16s ease-out`
+
+首屏卡片 `animationName = rgEnter` 已确认。
+
+### 4.32.11 踩坑记录
+
+1. **`#rg-grid-tweaks` 是挂载期 `useEffect` 注入的，HMR 不会重跑。**
+   改注入 CSS 后必须 `location.reload()`，否则页面里跑的还是旧样式
+   （曾因此误判「clamp 没生效」，实际是注入内容长度仍是旧的 3445 字符）。
+2. **注入 CSS 的 TS 模板字符串里绝不能出现反引号和 `${`。**
+   在注释里写 `` `translate` `` 直接把模板字符串截断，`tsc` 报
+   `error TS1005: ';' expected`。
+3. **浏览器验证必须用 `localhost` 不能用 `127.0.0.1`**（代码执行环境在
+   server 侧，`127.0.0.1` 会 ERR_CONNECTION_REFUSED）。
+4. **dev 页连 8788 的正确 URL** 是
+   `http://localhost:5178/?gw=http%3A%2F%2F127.0.0.1%3A8788` ——
+   `gw` 必须写完整 URL；写成 `?gw=8788` 会让前端把 `8788` 当相对路径根，
+   所有请求变成 `/8788/api/...` 全 404。
+5. dev 源没有 `rg.key`，因此 `/api/session` 403、`/api/usage/ledger` 401
+   属正常噪音，业务数据仍能读到。
+
+### 4.32.12 刻意保留的固定尺寸（勿改）
+
+`ModuleViews.tsx` 的 `min-h-[96px]`（ColumnView / StackedColumnView）、
+`min-h-[80px]`（LineView）、`h-[104px] w-[104px]`（DonutView 环）、
+`min-w-[110px]`、`h-[22px] w-[24px]`（ViewModeSwitch，已由
+`@container (max-width:360px)` 覆盖）；`TrafficModule.tsx` 的 `min-h-[120px]`。
+这些是**图表几何尺寸**，改 `cqi` 会破坏 SVG `viewBox` 比例。
+
+### 4.32.13 改动文件清单（20 个，纯前端，无 Rust 变更）
+
+`desktop/src/`：`lib/dashboard.ts`、`lib/motion.ts`、`lib/themes.ts`、
+`index.css`、`pages/Overview.tsx`、`components/Controls.tsx`、
+`components/overview/{CountUp,FxCard,FxText,ModuleShell,ModuleViews,KpiModule,ExtraModules,TrafficModule,HealthModule,HotModule,HeroModule,OpsModule,CallsModule,ConnectModule}.tsx`
+
+`cd desktop && npm run build` 通过（10.26s / 2252 modules）。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

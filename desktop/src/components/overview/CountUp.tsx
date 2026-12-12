@@ -13,8 +13,48 @@ import { useEffect, useRef, useState } from 'react';
  * - `prefers-reduced-motion` 下直接给最终值。
  */
 
-function prefersReduced(): boolean {
+/**
+ * 是否应当**不动画**。
+ *
+ * 三个来源任一成立即静止：
+ * - 应用内「减少动效」（`html[data-reduce-motion='1']`，App 启动与设置页都会写）；
+ * - 应用内「界面动效」总开关关闭（`html[data-fx='off']`）；
+ * - 系统 `prefers-reduced-motion`（无属性时的兜底）。
+ *
+ * 之前这里只读系统偏好，导致「设置里关了动效、数字却还在滚」——用户说的
+ * 「动效根本没体现」其实一半是这个反向问题：该停的没停。
+ */
+export function motionOff(): boolean {
+  if (typeof document === 'undefined') return false;
+  const el = document.documentElement;
+  if (el.dataset.reduceMotion === '1') return true;
+  if (el.dataset.fx === 'off') return true;
   return typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+}
+
+/**
+ * 订阅动效开关变化，返回当前是否静止。
+ *
+ * 数字滚动是 rAF 驱动的，开关切换后若不重新求值，正在滚的数会继续滚到结束
+ * —— 必须让它在用户一关开关时立刻落到终值。
+ */
+export function useMotionOff(): boolean {
+  const [off, setOff] = useState(motionOff);
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const sync = () => setOff(motionOff());
+    const mq = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+    mq?.addEventListener?.('change', sync);
+    window.addEventListener('rg:motion', sync);
+    window.addEventListener('rg:reduce-motion', sync);
+    sync();
+    return () => {
+      mq?.removeEventListener?.('change', sync);
+      window.removeEventListener('rg:motion', sync);
+      window.removeEventListener('rg:reduce-motion', sync);
+    };
+  }, []);
+  return off;
 }
 
 const DURATION = 260;
@@ -25,6 +65,7 @@ export function useCountUp(value: number, duration = DURATION): number {
   const target = useRef(value);
   const raf = useRef(0);
   const mounted = useRef(false);
+  const off = useMotionOff();
 
   useEffect(() => {
     if (!mounted.current) {
@@ -34,7 +75,11 @@ export function useCountUp(value: number, duration = DURATION): number {
       setShown(value);
       return;
     }
-    if (prefersReduced() || !Number.isFinite(value)) {
+    if (off || !Number.isFinite(value)) {
+      if (raf.current) {
+        cancelAnimationFrame(raf.current);
+        raf.current = 0;
+      }
       setShown(value);
       target.current = value;
       from.current = value;
@@ -61,7 +106,7 @@ export function useCountUp(value: number, duration = DURATION): number {
       if (raf.current) cancelAnimationFrame(raf.current);
       raf.current = 0;
     };
-  }, [value, duration]);
+  }, [value, duration, off]);
 
   useEffect(() => () => {
     if (raf.current) cancelAnimationFrame(raf.current);

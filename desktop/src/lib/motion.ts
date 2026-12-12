@@ -214,5 +214,11 @@ export function fxClasses(fx: FxId[]): string {
     if (id === 'tilt' || id === 'countUp' || id === 'magnetic' || id === 'marquee' || id === 'parallax') continue;
     cls.push(`fx-${id}`);
   }
+  // magnetic 需要类名才能让 CSS 认出来（虽然位移由 FxCard 写在 transform 上，
+  // 但这是「这块卡片启用了磁吸」的语义标记，也方便调试与后续 CSS 扩展）。
+  if (fx.includes('magnetic')) cls.push('fx-magnetic');
+  // marquee 同理：位移量由 FxText 实测写入 --fx-shift。
+  if (fx.includes('marquee')) cls.push('fx-marquee');
   return cls.join(' ');
 }
+
