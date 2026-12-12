@@ -2,6 +2,7 @@ import { Shield } from 'lucide-react';
 import { fmtClock } from '../../lib/format';
 import { getEntryKey } from '../../lib/api';
 import { KvRow } from '../Controls';
+import { ArmButton } from '../Interactions';
 import { ModuleShell, CopyChip } from './ModuleShell';
 import type { OverviewCtx } from './shared';
 
@@ -37,14 +38,18 @@ export function ConnectModule({ ctx }: { ctx: OverviewCtx }) {
       <KvRow
         label="快捷维护"
         value={
-          <button
-            type="button"
-            onClick={() => onAction('recheck')}
-            className="inline-flex items-center gap-1 text-[12px] font-medium text-sky-500 hover:underline"
-          >
-            <Shield size={12} />
-            重置冷却状态
-          </button>
+          <ArmButton
+            label="重置冷却状态"
+            armedLabel="确认重置"
+            icon={
+              <span className="inline-flex items-center gap-1 text-[12px] font-medium text-sky-500 hover:underline">
+                <Shield size={12} />
+                重置冷却状态
+              </span>
+            }
+            onConfirm={() => onAction('recheck')}
+            className="inline-flex items-center rounded"
+          />
         }
       />
     </ModuleShell>

@@ -41,15 +41,6 @@ const PROTECTED: &[&str] = &[
     "ecosystem.db",
 ];
 
-fn mtime_secs(p: &Path) -> u64 {
-    std::fs::metadata(p)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -136,25 +127,49 @@ struct Entry {
     mtime: u64,
 }
 
-fn list_files(dir: &Path) -> Vec<Entry> {
+/// 扫描目录：**先按文件名过滤，命中才 stat**。
+///
+/// 配置目录常驻 1.6 万个条目（备份、站点快照、日志轮转），而报告真正要看
+/// 的只有约 95 份备份和几个 `.db`。旧实现把整目录的每个文件都 `metadata()`
+/// 一遍、还额外用路径再 `mtime_secs()` stat 第二次 —— 实测该目录单次 stat
+/// 约 1.7ms，全量扫一遍要 **57 秒**，这才是 `/api/sys/storage` 首查偶发
+/// 超时的真正原因（不是此前记录的"环境噪声/杀软冷缓存"）。
+///
+/// 过滤放在 stat 之前，系统调用从 3.3 万次降到 200 次左右；mtime 直接取
+/// 已拿到的 `md.modified()`，不再二次 stat。
+fn list_files_where(dir: &Path, want: impl Fn(&str) -> bool) -> Vec<Entry> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut out = Vec::new();
     for e in rd.flatten() {
-        let path = e.path();
+        let name = e.file_name().to_string_lossy().to_string();
+        if !want(&name) {
+            continue;
+        }
         let Ok(md) = e.metadata() else { continue };
         if !md.is_file() {
             continue;
         }
+        let mtime = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         out.push(Entry {
-            name: e.file_name().to_string_lossy().to_string(),
+            name,
             bytes: md.len(),
-            mtime: mtime_secs(&path),
-            path,
+            mtime,
+            path: e.path(),
         });
     }
     out
+}
+
+/// 报告关心的配置目录条目：历史备份 + 数据库。其余 1.6 万个文件不 stat。
+fn want_in_config_dir(name: &str) -> bool {
+    is_backup_name(name) || name.ends_with(".db") || name.ends_with(".sqlite")
 }
 
 /// 按前缀分组后，选出会被删除的那些（每组保留最新 `keep` 份）。
@@ -183,10 +198,7 @@ pub fn report(config_dir: &Path, caps_dir: &Path, ttl_hours: u64) -> Value {
 
     // 1. 能力探测快照
     let caps = {
-        let files: Vec<Entry> = list_files(caps_dir)
-            .into_iter()
-            .filter(|e| e.name.ends_with(".json"))
-            .collect();
+        let files: Vec<Entry> = list_files_where(caps_dir, |n| n.ends_with(".json"));
         let bytes: u64 = files.iter().map(|e| e.bytes).sum();
         let stale: Vec<&Entry> = files
             .iter()
@@ -210,8 +222,8 @@ pub fn report(config_dir: &Path, caps_dir: &Path, ttl_hours: u64) -> Value {
         "note": "读取时只反序列化 models 字段，重新 compact 仅省约 5%，不自动裁剪",
     });
 
-    // 3. 历史备份 + 数据库体积
-    let files = list_files(config_dir);
+    // 3. 历史备份 + 数据库体积（只 stat 这些，其余 1.6 万个条目一次都不碰）
+    let files = list_files_where(config_dir, want_in_config_dir);
     let mut backups: Vec<&Entry> = files.iter().filter(|e| is_backup_name(&e.name)).collect();
     backups.sort_by(|a, b| b.bytes.cmp(&a.bytes));
     let mut groups: std::collections::BTreeMap<String, (u64, u64)> = Default::default();
@@ -278,9 +290,8 @@ pub fn purge_caps(caps_dir: &Path, older_days: u64, ttl_hours: u64) -> Value {
         ttl_hours
     };
     let before = now.saturating_sub(hours.saturating_mul(3600));
-    let files: Vec<Entry> = list_files(caps_dir)
+    let files: Vec<Entry> = list_files_where(caps_dir, |n| n.ends_with(".json"))
         .into_iter()
-        .filter(|e| e.name.ends_with(".json"))
         .filter(|e| e.mtime > 0 && e.mtime <= before)
         .collect();
     let refs: Vec<&Entry> = files.iter().collect();
@@ -297,7 +308,7 @@ pub fn purge_caps(caps_dir: &Path, older_days: u64, ttl_hours: u64) -> Value {
 
 /// 删除历史备份，每个前缀保留最新 `keep_latest` 份。
 pub fn purge_backups(config_dir: &Path, keep_latest: usize) -> Value {
-    let files = list_files(config_dir);
+    let files = list_files_where(config_dir, is_backup_name);
     let keep = keep_latest.max(1);
     let victims = backup_victims(&files, keep);
     let (n, bytes) = remove_files(&victims);
@@ -441,6 +452,32 @@ mod tests {
         assert_eq!(v["backups"]["purgeable_bytes"], 25);
         assert_eq!(v["dbs"][0]["name"], "proxy_rust.db");
         assert!(dir.join("gateway_config.json.bak_1").exists(), "盘点不得删除文件");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 配置目录里混进大量无关文件（站点快照、日志轮转）时，报告结果必须一致：
+    /// 只认备份与数据库，其余条目连 stat 都不做。
+    #[test]
+    fn report_ignores_unrelated_bulk_files() {
+        let dir = std::env::temp_dir().join(format!("rg-noise-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let b1 = touch(&dir, "gateway_config.json.bak_1", 25);
+        set_mtime_days_ago(&b1, 5);
+        touch(&dir, "gateway_config.json.bak_2", 35);
+        touch(&dir, "proxy_rust.db", 15);
+        // 模拟 1.6 万个无关条目里的几百个
+        for i in 0..300 {
+            touch(&dir, &format!("site_snapshot_{i}.json"), 7);
+        }
+
+        let v = report(&dir, &dir, 12);
+        assert_eq!(v["backups"]["files"], 2, "无关文件不得计入备份");
+        assert_eq!(v["backups"]["bytes"], 60);
+        assert_eq!(v["backups"]["purgeable_files"], 1);
+        assert_eq!(v["dbs"].as_array().unwrap().len(), 1);
+        assert_eq!(v["dbs"][0]["name"], "proxy_rust.db");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

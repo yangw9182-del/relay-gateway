@@ -179,6 +179,84 @@ export function SlideToConfirm({
 }
 
 /**
+ * 两步确认按钮：第一次点击「武装」，第二次才真正执行，超时或失焦自动解除。
+ *
+ * 用于图标位/表格行这类**放不下滑动条**的危险操作（删子 Key、删账号、删
+ * 保险库条目）。滑动确认适合宽松的卡片区，武装确认适合窄行 —— 两者共同
+ * 保证「误触一次不会造成不可恢复的后果」。
+ */
+export function ArmButton({
+  label,
+  armedLabel = '确认',
+  icon,
+  onConfirm,
+  onArmedChange,
+  className,
+  title,
+  disabled,
+  timeoutMs = 3200,
+}: {
+  label: string;
+  armedLabel?: string;
+  icon?: ReactNode;
+  onConfirm: () => void;
+  onArmedChange?: (armed: boolean) => void;
+  className?: string;
+  title?: string;
+  disabled?: boolean;
+  timeoutMs?: number;
+}) {
+  const [armed, setArmed] = useState(false);
+  const timer = useRef<number | null>(null);
+
+  const clear = useCallback(() => {
+    if (timer.current !== null) {
+      window.clearTimeout(timer.current);
+      timer.current = null;
+    }
+  }, []);
+
+  const set = useCallback(
+    (next: boolean) => {
+      clear();
+      setArmed(next);
+      onArmedChange?.(next);
+    },
+    [clear, onArmedChange]
+  );
+
+  useEffect(() => () => clear(), [clear]);
+
+  const click = () => {
+    if (disabled) return;
+    if (armed) {
+      set(false);
+      onConfirm();
+      return;
+    }
+    set(true);
+    timer.current = window.setTimeout(() => set(false), timeoutMs);
+  };
+
+  return (
+    <button
+      type="button"
+      title={title ?? label}
+      aria-label={armed ? armedLabel : label}
+      aria-pressed={armed}
+      disabled={disabled}
+      onClick={click}
+      onBlur={() => armed && set(false)}
+      className={`${className ?? ''} ${
+        armed ? 'text-rose-500 ring-1 ring-rose-500/50 bg-rose-500/10' : ''
+      } ${disabled ? 'cursor-not-allowed opacity-45' : ''}`}
+    >
+      {armed ? <span className="font-medium">{armedLabel}</span> : icon ?? label}
+    </button>
+  );
+}
+
+/**
  * 极光底纹：Hero 卡片的背景装饰（三团极低透明度的径向渐变，慢速漂移）。
  * 省电模式、减少动效、全局关动效时自动停止 —— 纯装饰，永不挡交互。
  */

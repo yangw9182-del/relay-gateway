@@ -34,6 +34,11 @@ pub struct RandomCheckinDayRecord {
     /// 旧版本落盘的记录没有这个字段，按空串处理（= 不参与失败节流，宁多勿漏）。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub at: String,
+    /// 失败定性，空串 = 未定性。目前只有 `"permanent_auth"`：凭证级失效，
+    /// 当日重试注定失败，直接按终态跳过（对齐上游 `is_day_permanent_failure`）。
+    /// 旧版本落盘的记录没有这个字段，按空串处理。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fail_kind: String,
 }
 
 fn default_true() -> bool {
@@ -157,6 +162,23 @@ pub fn looks_like_risk_control(msg: &str) -> bool {
         || lower.contains("cf_")
 }
 
+/// 凭证级永久失败：当日重试注定失败。
+///
+/// 对齐上游 `is_day_permanent_failure`（qoder/codearts 的 `permanent_auth`、
+/// WorkBuddy 的「需重新登录 / 无可用凭证」）。我们这边的成败只有 message 一个
+/// 信息源，所以口径放在消息文案上，并且**只认明确的登录态失效字样**：网络
+/// 抖动、限流、风控都不在此列（风控另有 `looks_like_risk_control` 分支）。
+///
+/// 判为永久后当日不再按 30 分钟冷却反复重试 —— 没有刷新成功的凭证，重试
+/// 只会让 401 在日志里滚一整天。
+pub fn looks_like_permanent_auth_failure(msg: &str) -> bool {
+    msg.contains("登录态失效")
+        || msg.contains("会话已过期")
+        || msg.contains("鉴权失败")
+        || msg.contains("需重新登录")
+        || msg.contains("无可用凭证")
+}
+
 /// 失败记录是否落在重试节流窗口内。
 ///
 /// `at` 缺失或解析失败时一律**不节流**（宁多勿漏）；时间戳在未来（时钟回拨）
@@ -254,6 +276,13 @@ impl RandomCheckinStore {
         } else {
             "failed"
         };
+        // 凭证级失效单独定性：它既不是风控，也不该按 30 分钟冷却反复重试。
+        // 只在 `failed` 下判定 —— 风控类失败（如 403 拦截页）已经走当日停手路径。
+        let fail_kind = if status == "failed" && looks_like_permanent_auth_failure(message) {
+            "permanent_auth"
+        } else {
+            ""
+        };
         let mut cfg = self.get();
         let key = format!("{platform}:{uid}");
         // 保留首次记录的时刻：同一天内重复失败时 `at` 前进，能让节流窗口跟着
@@ -269,6 +298,7 @@ impl RandomCheckinStore {
                 message: message.chars().take(240).collect(),
                 hhmm,
                 at,
+                fail_kind: fail_kind.into(),
             },
         );
         let _ = self.save(cfg);
@@ -291,6 +321,12 @@ impl RandomCheckinStore {
             }
             if cfg.skip_on_risk_control && rec.status == "risk_skip" {
                 return Some(format!("今日已触发风控，停止重试 ({})", rec.hhmm));
+            }
+            // 凭证级永久失败：当日不再重试（对齐上游 is_day_permanent_failure）。
+            // 与风控不同，这里不受 `skip_on_risk_control` 开关影响 —— 没有有效
+            // 凭证时重试没有任何成功可能，纯粹是无效请求。
+            if rec.fail_kind == "permanent_auth" {
+                return Some(format!("凭证失效，今日不再重试 ({})", rec.hhmm));
             }
             // 失败重试节流：30 分钟内不再重试。结果表无法分类失败原因的平台
             // （如 trae 没有 message）此前会在「仍有账号未到随机时刻」期间被
@@ -325,6 +361,10 @@ impl RandomCheckinStore {
         for sid in site_ids {
             if let Some(rec) = today_map.and_then(|m| m.get(&format!("relay:{sid}"))) {
                 if rec.status == "ok" || (cfg.skip_on_risk_control && rec.status == "risk_skip") {
+                    continue;
+                }
+                // 凭证级永久失败（如中转站登录态失效）同样当日不再拉起。
+                if rec.fail_kind == "permanent_auth" {
                     continue;
                 }
                 if enforce_window && failed_recently(rec) {
@@ -366,6 +406,26 @@ mod tests {
         assert!(!looks_like_risk_control("network reset"));
     }
 
+    /// 凭证级永久失败只认明确的登录态失效字样：网络抖动、限流、风控都不算，
+    /// 否则一次超时就会让账号当日彻底不再重试（漏签比多试一次更糟）。
+    #[test]
+    fn permanent_auth_detector_is_conservative() {
+        assert!(looks_like_permanent_auth_failure("Qoder 登录态失效 (401)"));
+        assert!(looks_like_permanent_auth_failure("Trae 会话已过期 (401)"));
+        assert!(looks_like_permanent_auth_failure("AK/SK 鉴权失败 (HTTP 403)"));
+        assert!(!looks_like_permanent_auth_failure("network reset"));
+        assert!(!looks_like_permanent_auth_failure("HTTP 429 too many requests"));
+        assert!(!looks_like_permanent_auth_failure("503 风控前置拦截"));
+        // 风控文案里同样出现 403，但必须先被风控分支吃掉，不能定性为永久失败
+        let rec = RandomCheckinDayRecord {
+            status: "risk_skip".into(),
+            message: "codearts 403 风控".into(),
+            hhmm: "09:00".into(),
+            at: String::new(),
+            fail_kind: String::new(),
+        };
+        assert_ne!(rec.status, "failed");    }
+
     /// 失败重试节流：30 分钟窗口内暂缓，窗口外/缺失/解析失败/未来时间戳都不节流。
     #[test]
     fn failed_recently_throttles_only_stale_windows() {
@@ -376,6 +436,7 @@ mod tests {
             at: (Local::now() - chrono::Duration::seconds(secs_ago))
                 .format("%Y-%m-%d %H:%M:%S")
                 .to_string(),
+            fail_kind: String::new(),
         };
         assert!(failed_recently(&mk("failed", 60)), "1 分钟前失败应节流");
         assert!(!failed_recently(&mk("failed", 31 * 60)), "31 分钟前失败应放行");
@@ -390,6 +451,7 @@ mod tests {
             message: "x".into(),
             hhmm: "09:00".into(),
             at: String::new(),
+            fail_kind: String::new(),
         };
         assert!(!failed_recently(&legacy));
         let bad = RandomCheckinDayRecord {

@@ -6,6 +6,7 @@ import { APP_VERSION_LABEL } from '../lib/version';
 import { THEMES, type ThemeId } from '../lib/themes';
 import type { CapsStateResponse, StatsResponse } from '../types';
 import { AppleSwitch, KvRow, Pill, SegmentedControl } from '../components/Controls';
+import { ArmButton } from '../components/Interactions';
 import { SystemAdvancedSettingsCard } from '../components/AdvancedPanels';
 import { MotionSettingsCard } from '../components/MotionPanel';
 
@@ -622,14 +623,13 @@ export function SettingsPage({
                                 >
                                   {k.enabled ? '停用' : '启用'}
                                 </button>
-                                <button
-                                  type="button"
+                                <ArmButton
+                                  label="删除子 Key"
+                                  armedLabel="确认"
                                   className="btn-apple-ghost px-1 py-0.5 text-rose-500"
-                                  title="删除"
-                                  onClick={() => void removeSubKey(k.id)}
-                                >
-                                  <Trash2 size={12} />
-                                </button>
+                                  icon={<Trash2 size={12} />}
+                                  onConfirm={() => void removeSubKey(k.id)}
+                                />
                               </div>
                             </td>
                           </tr>
@@ -716,14 +716,13 @@ export function SettingsPage({
                         className="inline-flex items-center gap-1 rounded-md border border-hairline/70 bg-elevated/60 px-1.5 py-0.5 font-mono text-[10.5px] text-ink"
                       >
                         {n}
-                        <button
-                          type="button"
-                          className="text-rose-500"
-                          title="删除该条目"
-                          onClick={() => void removeVault(n)}
-                        >
-                          <Trash2 size={10.5} />
-                        </button>
+                        <ArmButton
+                          label="删除该条目"
+                          armedLabel="确认"
+                          className="px-0.5 text-rose-500"
+                          icon={<Trash2 size={10.5} />}
+                          onConfirm={() => void removeVault(n)}
+                        />
                       </span>
                     ))}
                   </div>
@@ -732,13 +731,12 @@ export function SettingsPage({
                   <span className="block max-w-[280px] truncate font-mono text-[10.5px] text-muted" title={vault?.path}>
                     {vault?.path || 'vault.bin'}
                   </span>
-                  <button
-                    type="button"
+                  <ArmButton
+                    label="清空内存明文"
+                    armedLabel="确认清空"
                     className="btn-apple-secondary shrink-0 whitespace-nowrap px-2.5 py-1 text-[11.5px]"
-                    onClick={() => void lockVault()}
-                  >
-                    清空内存明文
-                  </button>
+                    onConfirm={() => void lockVault()}
+                  />
                 </div>
               </div>
             </div>
@@ -826,9 +824,12 @@ export function SettingsPage({
                   <button type="button" className="btn-apple-secondary" onClick={() => onAction('rebind')}>
                     全部换新出口
                   </button>
-                  <button type="button" className="btn-apple-secondary" onClick={() => onAction('recheck')}>
-                    重置冷却与黑名单
-                  </button>
+                  <ArmButton
+                    label="重置冷却与黑名单"
+                    armedLabel="确认重置"
+                    className="btn-apple-secondary"
+                    onConfirm={() => onAction('recheck')}
+                  />
                   <button type="button" className="btn-apple-secondary" onClick={() => onAction('reload')}>
                     重载配置
                   </button>

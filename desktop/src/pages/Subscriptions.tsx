@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { api, del, openExternalUrl, post } from '../lib/api';
 import { AppleSwitch, Pill } from '../components/Controls';
+import { ArmButton } from '../components/Interactions';
 import { SubscriptionsExtrasPanel } from '../components/AdvancedPanels';
 import type { LoginFlowStatus, SubProviderView, SubsListResponse } from '../types';
 
@@ -443,14 +444,13 @@ export function SubscriptionsPage({
                           <RefreshCw className="h-3.5 w-3.5" />
                         </button>
                       )}
-                      <button
-                        type="button"
-                        title="删除账号"
-                        onClick={() => void handleDeleteAccount(p.id, a.id)}
+                      <ArmButton
+                        label="删除账号"
+                        armedLabel="确认"
+                        icon={<Trash2 className="h-3.5 w-3.5" />}
+                        onConfirm={() => void handleDeleteAccount(p.id, a.id)}
                         className="rounded p-1 text-muted hover:text-rose-500"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
+                      />
                     </div>
                   </div>
                 ))}

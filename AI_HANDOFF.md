@@ -1346,6 +1346,8 @@ magpie 的 100 条新提交里，绝大多数是「另一套 Go 网关的持续�
 | `/api/sys/storage`（8788 部署位） | 0.6~1.0 s，caps 70 文件 / 12,235,462 B，backups 95 文件 / purgeable 1 |
 
 > `/api/sys/storage` 首次调用在 8788 上仍偶发一次 60s 超时（第二次 0.6s、第三次 1.0s 正常）。v0.2.7 已确认这是环境侧偶发（`storage::report` 只做 `read_dir` + `metadata`），本轮复现同样规律，**不是回归**。
+>
+> ⚠️ **此结论已在 §4.25 被推翻**：真实原因是 `storage::report` 会把配置目录 16,763 个条目**逐个 stat 两遍**（约 3.3 万次系统调用、单次 1.7 ms → 合计 57 秒），与磁盘/杀软无关。§4.25 用「先按文件名过滤、命中才 stat」把耗时降到 0.06 秒。
 
 #### 五、本机部署覆盖
 
@@ -1372,6 +1374,133 @@ magpie 的 100 条新提交里，绝大多数是「另一套 Go 网关的持续�
 - `upstream/PINS.json` 的两条 `commit` 仍停在 `3d5e423` / `7eb2342`（已移植的部分见 §4.22、§4.23，但未覆盖全部上游变更，因此不前进基线）。
 - magpie 的 `refusalHandover`（流内拒答换号拼流）仍未做——成本高（需 mutating SSE + 协议感知块/序号），已明确列为不做。
 - 临时脚本 `_bump28.py` / `_ci5.py` / `_dl028.py` / `_push8.py` 在仓库根，交付后删除。
+
+### 4.25 三线收口：storage 慢查根治 + 前端危险操作确认 + 凭证永久失败判定
+
+本轮未发版（`v0.2.8` 仍是当前 Release），改动全部落在 `main` 上，等下一版一起发。
+
+#### 一、`/api/sys/storage` 从 57 秒降到 0.06 秒（根治，推翻旧结论）
+
+**旧结论作废**：§4.24 里「`/api/sys/storage` 首次调用偶发 60s 超时是环境侧偶发（杀软冷缓存）」是**错的**。
+
+实测数据（`D:\个人文件\桌面\代理IP工具\`，即配置目录本体）：
+
+| 指标 | 数值 |
+| --- | --- |
+| 配置目录条目数 | **16,763** |
+| 总占用 | 2.55 GB |
+| 单次 `stat` 耗时 | **≈ 1.7 ms**（不是 µs 级） |
+| 旧实现系统调用 | **33,000 次**（每文件 `metadata()` 一次 + `mtime_secs()` 再 stat 一次） |
+| 旧实现全量扫一遍 | **57 秒** |
+
+也就是说：慢的根因是**每次点开存储面板都要把 1.67 万个文件（含 2.55 GB 站点快照）逐个 stat 两遍**，而不是磁盘/杀软噪声。这解释了「偶发」——只有配置目录膨胀到一定量级后才命中 60s 客户端超时。
+
+**修复**（`crates/gw-api/src/storage.rs`，+83/-30）：
+
+1. 删除 `fn mtime_secs`（本就多余的一次 stat）。
+2. 新增按名字预过滤的扫描器，取代原来的全量 `list_files`：
+
+```rust
+/// 扫描目录：**先按文件名过滤，命中才 stat**。
+///
+/// 配置目录常驻 1.6 万个条目（备份、站点快照、日志轮转），而报告真正要看
+/// 的只有约 95 份备份和几个 `.db`。旧实现把整目录的每个文件都 `metadata()`
+/// 一遍、还额外用路径再 `mtime_secs()` stat 第二次。
+fn list_files_where(dir: &Path, want: impl Fn(&str) -> bool) -> Vec<Entry> { .. }
+
+/// 报告关心的配置目录条目：历史备份 + 数据库。其余 1.6 万个文件不 stat。
+fn want_in_config_dir(name: &str) -> bool {
+    is_backup_name(name) || name.ends_with(".db") || name.ends_with(".sqlite")
+}
+```
+
+3. `report()` / `purge_caps()` / `purge_backups()` 三个调用点全部改用它；caps 目录用 `|n| n.ends_with(".json")`。
+4. 新增单测 `report_ignores_unrelated_bulk_files`：目录里放 2 份备份 + 1 个 `proxy_rust.db` + **300 个 `site_snapshot_N.json` 噪声文件**，断言 `backups.files == 2`、`bytes == 60`、`purgeable_files == 1`、`dbs` 只有 `proxy_rust.db`。
+
+**实测**（debug `gw-cli.exe` 起在 127.0.0.1:8799，就绪 8.6 s）：
+
+```
+storage #1 0.060s caps=70 backups=95 purgeable=1 dbs=4
+storage #2 0.057s caps=70 backups=95 purgeable=1 dbs=4
+storage #3 0.055s caps=70 backups=95 purgeable=1 dbs=4
+```
+
+**57 s → 0.06 s（约 950 倍）**，且读数与优化前逐项一致（caps 70 / backups 95 / purgeable 1 / dbs 4），是纯性能优化、语义无损。
+
+> 至此 `/api/sys/storage` 的偶发超时闭环，后续不要再归因于「环境噪声」。
+
+#### 二、前端危险操作全部加二次确认（滑动条 + 武装按钮两种范式）
+
+原来 8 处「点一下就不可恢复」的裸按钮，按空间大小分两种做法：
+
+| 范式 | 适用 | 特征 |
+| --- | --- | --- |
+| `SlideToConfirm` | 宽松卡片区 | 横向拖到右端才执行，进度层靠 `scaleX`，视觉先落一帧再回调（`window.setTimeout(onConfirm, 200)`） |
+| `ArmButton`（本轮新增） | 窄行 / 图标位（放不下 168px 滑条） | 第一次点「武装」（变红、文字换 `armedLabel`、`aria-pressed=true`），3.2 s 内再点才执行，超时/失焦自动解除 |
+
+`ArmButton` 定义在 `desktop/src/components/Interactions.tsx`（`Aurora` 之前），签名 `{ label, armedLabel='确认', icon?: ReactNode, onConfirm, onArmedChange?, className?, title?, disabled?, timeoutMs=3200 }`，只改颜色/边框，无新 npm 依赖，尊重 `dataset.reduceMotion`（不额外加位移）。
+
+八处落地：
+
+| 位置 | 动作 | 范式 |
+| --- | --- | --- |
+| `pages/Settings.tsx` 子 Key 行 | 删除子 Key | ArmButton |
+| `pages/Settings.tsx` 保险库胶囊 | 删除该条目 | ArmButton |
+| `pages/Settings.tsx` 保险库卡 | 清空内存明文 | ArmButton |
+| `pages/Settings.tsx` 高级区 | 重置冷却与黑名单 | ArmButton |
+| `pages/Subscriptions.tsx` 账号行 | 删除账号 | ArmButton |
+| `components/overview/ConnectModule.tsx` | 重置冷却状态 | ArmButton |
+| `components/overview/OpsModule.tsx` | 全部换绑 | 卡片内武装（`confirm: '确认全部换绑'`） |
+| `components/AdvancedPanels.tsx`（已有 2 处） | 清陈旧快照 / 清历史备份 | SlideToConfirm |
+
+`OpsModule.tsx` 单独实现了卡片级武装（不套 `ArmButton`，因为整张卡就是按钮）：`quickOps` 元素加可选 `confirm` 字段，只有「全部换绑」带；组件内 `armed` state + 3.2 s timer；武装态换 `border-rose-500/50 bg-rose-500/10`、图标 `text-rose-500`、标题换成确认语、描述换成「再点一次立即执行，不可撤销」。其余 5 项（签到/测速/热重载/试调/拉取）保持一键，都是幂等动作。
+
+验证：`cd desktop && npm run build` → `tsc && vite build` 通过，43.00 s，产物 `index-DGulkS_s.js` 343.91 kB / `charts-BsXB5D8F.js` 449.09 kB / `index-pzzS7mMB.css` 71.17 kB。
+
+#### 三、上游移植第三批：凭证级永久失败当日不再重试
+
+对齐上游 TraeWorkAssistant `is_day_permanent_failure()`：`status == fail` 且判定为凭证失效时，当日直接按终态跳过（不再按 30 分钟冷却反复重试）。
+
+**本地差异**：上游有结构化 `fail_kind`（`permanent_auth` / `pat_rejected` / `expired_needs_relogin`），我们**只有 `message: String` 一个信息源**（`sub_checkin.rs` 1503 行里没有 `fail_kind`）。因此采用**文案白名单**，口径保守——只认明确登录态失效字样：
+
+```rust
+pub fn looks_like_permanent_auth_failure(msg: &str) -> bool {
+    msg.contains("登录态失效")      // sub_checkin.rs 多处
+        || msg.contains("会话已过期")  // Trae (401)
+        || msg.contains("鉴权失败")    // codearts AK/SK 401/403
+        || msg.contains("需重新登录")
+        || msg.contains("无可用凭证")  // 上游 workbuddy 口径
+}
+```
+
+网络抖动（`network reset`）、限流（`HTTP 429 too many requests`）、风控（`503 风控前置拦截`）**一律不算**——单测 `permanent_auth_detector_is_conservative` 锁死这三条反例。
+
+`crates/gw-runtime/src/random_checkin.rs`（+62）：
+
+1. `RandomCheckinDayRecord` 新增 `#[serde(default, skip_serializing_if = "String::is_empty")] pub fail_kind: String`（旧落盘记录按空串，向后兼容）。
+2. `record_outcome`：仅当 `status == "failed"` 且文案命中才写 `"permanent_auth"`；`risk_skip` 不参与。
+3. `should_skip_now`：命中即返回「凭证失效，今日不再重试 (HH:MM)」，**不受 `skip_on_risk_control` 开关影响**（没凭证时重试没有任何成功可能）。
+4. `due_relay_sites`：命中则 `continue`，不再排程。
+5. 前端**无需改动**：全仓 grep 确认 `risk_skip` / `hhmm` / `records` 只在 `AdvancedPanels.tsx` 出现一处（请求体默认值），没有渲染签到记录的 UI。
+
+**判定为「本地无对应结构」、本轮不做的上游项**（写进 `upstream/notes/drift-2026-12-12.md` 的结论）：`creds_of`、`device_map_checked`、`credits` 缓存 fail-closed、`trae_reconcile` —— 这四项都依赖上游 Tauri 侧的账号/设备/额度管理结构，本地对应的 `gw-runtime` 里没有等价载体，硬搬只会引入空壳代码。
+
+#### 四、验证汇总
+
+| 检查 | 结果 |
+| --- | --- |
+| `cargo test -p gw-api` | 44 passed（含新增 `report_ignores_unrelated_bulk_files`） |
+| `cargo test -p gw-runtime` | 44 passed（含新增 `permanent_auth_detector_is_conservative`） |
+| `cargo test --workspace --all-targets` | 全绿 44/4/34/23，0 failed |
+| `cargo clippy -p gw-runtime -p gw-api --all-targets` | 改动文件无新增 warning（`storage.rs:176/:228` 是旧代码） |
+| `cd desktop && npm run build` | 通过，43 s |
+| `gw-cli check` / `roundtrip` | 未变（本轮不动配置解析/协议层） |
+
+#### 五、遗留
+
+- 本轮未发版，`v0.2.9` 可把这四项一起带出去（三项改动 + 文档），发版流程同 §4.24。
+- `upstream/PINS.json` 两条 `commit` 仍未前进（TraeWorkAssistant 仍有 `api_server/routes.rs`、`commands/workbuddy/credits.rs`、`commands/oauth.rs`、`api_server/pool.rs` 未覆盖；magpie 97 个 contract 文件多为 Go 侧接线）。
+- 临时脚本 `%TEMP%\opencode\stor_speed.py` 已随验证结束删除。
 
 ---
 
