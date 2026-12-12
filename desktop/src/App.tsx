@@ -105,25 +105,52 @@ export default function App() {
     localStorage.setItem('rg.view', v);
   }, []);
 
+  /**
+   * 轮询去重。
+   * /api/stats 的响应里有两个字段每次必变：顶层 `ts`（采样时刻）与 `uptime_ms`（运行时长）。
+   * 其余业务数字在空载时是恒定的。以前每 10s 无条件 setStats，等于每 10s 用「只差时间戳」
+   * 的新对象替换旧对象，整页下游的所有 useMemo / 图表都会白重算一遍。
+   * 这里把这两个易变字段剔掉再做指纹，指纹没变就不 setState。
+   * 只剔这两个是有依据的：实测两次响应的差异仅此二处（长度恒 1196 字节）。
+   */
+  const statsSig = useRef('');
+
   const loadStats = useCallback(async () => {
     try {
       const s = await api<StatsResponse>('/api/stats?lite=1');
-      setStats(s);
+      const { ts: _ts, uptime_ms: _up, ...stable } = s as StatsResponse & {
+        ts?: number;
+        uptime_ms?: number;
+      };
+      const sig = JSON.stringify(stable);
+      if (sig !== statsSig.current) {
+        statsSig.current = sig;
+        setStats(s);
+      }
+      // 同步时间戳与托盘提示是「心跳」性质，即使数据没变也要刷新
       setSyncTs(Date.now());
       void syncTrayTooltip(
         `Relay Gateway · 活站 ${fmtCompact(s.totals?.groups_alive)} · 出口 ${fmtCompact(s.pool?.alive)} · 今日签到 ${fmtCompact(s.checkin?.ok_today)}`
       );
     } catch {
-      /* ignore */
+      /* 短暂抖动保留上一次数据，不闪空 */
     }
   }, []);
 
+  const seriesSig = useRef('');
   const loadSeries = useCallback(async (win: string) => {
     try {
       const d = await api<{ series: SeriesBucket[] }>('/api/series?minutes=' + win);
-      setSeries(d?.series || []);
+      const next = d?.series || [];
+      // 空载时这个接口恒返回 []；每次 setSeries([]) 都是新引用，会把下游
+      // useMemo（趋势卡片、迷你图）全部打成失效。序列化比对后相同就不写。
+      const sig = win + '|' + JSON.stringify(next);
+      if (sig !== seriesSig.current) {
+        seriesSig.current = sig;
+        setSeries(next);
+      }
     } catch {
-      /* ignore */
+      /* 保留上一次曲线 */
     }
   }, []);
 

@@ -3373,6 +3373,109 @@ const hasDeco = hasSpot || hasParallax || fx.includes('borderBeam') || fx.includ
 **验证动效必须有截图或几何测量，不能只看「类名挂上了」。** 这轮就是靠
 「注入红蓝高对比色 + 截图」一眼看出装饰层是直角、且盖满整块卡片。
 
+## 4.44 主轮询每 10 秒白刷一次整页：stats / series 指纹去重（优先级 4 功耗）
+
+`App.tsx` 的主轮询是全局心跳，每 10 秒跑一次 `loadStats()` + `loadSeries()`。
+两个接口都在**无条件 `setState`**，而它们的响应里混着必然变化的字段，
+于是每 10 秒都会用「业务数据没变、只有时间戳变了」的新对象替换旧对象,
+把整棵组件树连同所有 `useMemo` / 图表重算一遍。空载时长跑 6 小时 = 2160 次白重算。
+
+### 4.44.1 取证：两次响应到底差在哪
+
+同一个进程内间隔 1.2 秒连打两次 `/api/stats?lite=1`：
+
+```json
+{
+  "boot_ts": 1797116948784,  "ts": 1797116948784,  "uptime_ms": 22774310,
+  "totals": {...}, "pool": {...}, "checkin": {...}, "routes": {...}, ...
+}
+```
+
+- 响应长度**恒 1196 字节**；
+- 逐字段比对，**唯一差异是顶层 `ts`（毫秒采样时刻）与 `uptime_ms`（已运行时长）**；
+- `boot_ts` 是启动时刻常量，不变。
+
+`/api/series?minutes=30` 空载时恒返回 `{"series":[]}`，两次完全相同 ——
+但 `setSeries(d?.series || [])` 每次都会把 `[]` 变成**新数组引用**，
+下游任何 `useMemo([series])` 都会被判定失效。
+
+### 4.44.2 修法
+
+```tsx
+const statsSig = useRef('');
+
+const loadStats = useCallback(async () => {
+  try {
+    const s = await api<StatsResponse>('/api/stats?lite=1');
+    const { ts: _ts, uptime_ms: _up, ...stable } = s as StatsResponse & {
+      ts?: number;
+      uptime_ms?: number;
+    };
+    const sig = JSON.stringify(stable);
+    if (sig !== statsSig.current) {
+      statsSig.current = sig;
+      setStats(s);
+    }
+    // 心跳类字段即使数据没变也要刷新
+    setSyncTs(Date.now());
+    void syncTrayTooltip(`Relay Gateway · 活站 ... · 出口 ... · 今日签到 ...`);
+  } catch {
+    /* 短暂抖动保留上一次数据，不闪空 */
+  }
+}, []);
+
+const seriesSig = useRef('');
+const loadSeries = useCallback(async (win: string) => {
+  try {
+    const d = await api<{ series: SeriesBucket[] }>('/api/series?minutes=' + win);
+    const next = d?.series || [];
+    const sig = win + '|' + JSON.stringify(next);
+    if (sig !== seriesSig.current) {
+      seriesSig.current = sig;
+      setSeries(next);
+    }
+  } catch {
+    /* 保留上一次曲线 */
+  }
+}, []);
+```
+
+三个刻意的取舍：
+
+1. **只剔 `ts` 与 `uptime_ms`**，不是「只挑几个字段比」。`/api/stats?lite=1` 有
+   `totals / pool / checkin / routes / calls / engine / settings / masking / rescue / selftest`
+   十来个子树，将来加字段时白名单会漏，黑名单（只剔已知易变项）更稳。
+2. **`setSyncTs` 与 `syncTrayTooltip` 放在指纹判断之外**。底部「同步于 HH:MM:SS」
+   与托盘提示是给用户看心跳的，数据没变也必须走 —— 否则界面看起来「卡住了」。
+   `syncTs` 只被状态栏的 `<span>` 用（`App.tsx` L477 唯一消费点），
+   它变化不会引起容器级重渲染扩散。
+3. **`series` 的指纹带上 `win`**。切换 15/30/60 分钟窗口时必须无条件重算，
+   否则会拿旧窗口的数据当作新窗口。
+
+### 4.44.3 验收
+
+| 项 | 结果 |
+| --- | --- |
+| `npx tsc --noEmit` | exit 0 |
+| `npm run build` | 2252 modules；`index-YbLpl-uW.js` **357.87 kB / gzip 102.71 kB**（§4.43 357.69/102.62） |
+| 空载 12 秒内 `.rg-dash` 的 DOM 变更 | **0 次 MutationObserver 记录**（修复前每次轮询都会因数字重渲染而产生变更） |
+| 底部「同步于」仍走心跳 | 相隔 11 秒读到 `12-13 07:09:34` → `12-13 07:09:54`（`changed: true`） |
+| 默认布局回归 | 14 块 / `dashH 2346` |
+| `gw-cli check` | `配置 OK：16532 组，3230 个模型名，入口密钥 已设置`（registry groups=4465 entries=176141） |
+| `gw-cli roundtrip` | `往返差异 0 处` |
+
+### 4.44.4 方法论：轮询去重的通用判据
+
+判断一个轮询接口能不能去重，只问两件事：
+
+1. **响应里有没有「每次必变」的字段？**（时间戳、uptime、耗时、随机 id）
+   有 → 必须先把它们剔掉，否则指纹永远在变、去重等于没做。
+2. **setState 的对象是不是「总是新引用」？**（`d?.x || []`、`{...prev}`）
+   是 → 即使内容一模一样，下游 `useMemo` 也会全部失效。
+
+**唯一不能去重的是「给用户看的心跳」**（同步时间、最后刷新时刻）。这类字段应当
+与数据指纹解耦，放在判断之外单独更新，且只被叶节点消费，避免整树重渲染。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
