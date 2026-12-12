@@ -1762,6 +1762,63 @@ zip 内 6 条目：`gw-cli.exe` 15,650,304 / `relay-gateway.exe` 20,143,616（Fi
   「文件确实不存在」这一种情况下**。凡是「文件存在但读不出来」，都要当成硬错误上抛，
   让用户看见失败，而不是让程序悄悄重建一个空的。
 
+## 4.30 fail-closed 加固第三批：生产路径最后的裸写全部换原子写
+
+> 承接 §4.28（写路径 checked）/ §4.29（读端也不能裸奔）。前两批解决的是
+> 「**读**到的基线是假的」和「**写**之前没校验」，这一批清掉最后一种：
+> 写的内容是对的，但**写到一半断电/崩溃/磁盘满**，留下半截文件。
+> 对单文件配置来说，这一样是不可恢复的数据损坏。
+
+### 4.30.1 本轮改的 9 文件 11 处
+
+| 文件 | 位置 | 半截写入的后果 | 现写法 |
+| --- | --- | --- | --- |
+| `gw-runtime/src/bun_host.rs` | L245 `spawn_worker` | `bun_runner.mjs` 半截 → Bun 插件宿主直接起不来，且不会自愈 | `crate::registry::atomic_write(&runner_path, RUNNER_JS.as_bytes())` |
+| `gw-runtime/src/registry.rs` | L1027 写 `*.bak_rust_*` | 半截 `.bak` 会让后续「按前缀保留最新一份」的清理判断把好备份当垃圾 | `crate::registry::atomic_write(&bak, &old).is_ok()` |
+| `gw-api/src/wiring.rs` | L358 `disconnect_client` 还原 | **最严重**：这是用户「接入前」的原始客户端配置，没有第二份副本可退，写废就是永久丢失 | `atomic_write(&p, bak.original_content.as_bytes())` + `map_err("还原 {} 失败")` |
+| `gw-api/src/tasks.rs` | L291 每日签到完成标记 | 半截日期让「今日已跑」判定错乱，可能重复跑或整天不跑 | `let _ = atomic_write(p, today.as_bytes())` |
+| `gw-api/src/https_mitm.rs` | L85-91 `ensure_ca` | 证书与私钥分两次写：中途失败留下**不配对**的 CA 对；半截私钥无法解析 | 两个 `atomic_write`，且**私钥写失败时回滚删除已写好的证书** |
+| `gw-api/src/app.rs` | L346 `last_config_marker` | 半截路径让下次启动找不到配置 | `let _ = atomic_write(&marker, clean.as_bytes())` |
+| `gw-api/src/switcher.rs` | L90 machineid | machineid 是 IDE 指纹的组成部分，半截写入直接导致**指纹漂移** | `match atomic_write(&mid_file, hex32.as_bytes())` |
+| `gw-desktop/src/main.rs` | L184 / L216 / L359 | 首次运行配置模板、窗口几何、待生效路径标记 | 三处全部 `gw_runtime::registry::atomic_write` |
+| `gw-cli/src/main.rs` | L677 导出 markdown | 导出的报告文件半截 | `atomic_write(&md_path, md.as_bytes())?` |
+
+**CA 成对语义**值得单独记一笔：证书和私钥是**一对**，只写成功一个比两个都没写更糟
+（浏览器/客户端会认为 CA 存在，但握手时私钥不匹配）。所以私钥写失败时主动
+`remove_file(&crt_path)` 回滚，让状态回到「都没有」，下次启动重新生成一对。
+
+### 4.30.2 判定为「不改」的剩余命中
+
+`rg "std::fs::write\("` 复查后，剩下的全部有明确理由不动：
+
+- **测试代码**：`caps.rs:302`、`checkin.rs:1244`、`app.rs:532/533`、
+  `wiring.rs:572/573/576/636`、`vault.rs:502`、`storage.rs:331`、`rescue.rs:1211`、
+  `switcher.rs:427`、`keys.rs:421`、`backup_sync.rs:294` —— 全在 `#[cfg(test)]` 内。
+- **best-effort 副本**：`checkin.rs:657/668/669` 的 `.corrupt.*` / rejected 另存，
+  本身是「尽力留证据」，失败也不该影响主流程，保持 `let _ =`。
+- **temp 文件**：`subscriptions.rs:465` 写 `.json.tmp` 后 rename；
+  `vault.rs:278` 写 `tmp` 后 rename —— 它们**本身就是**原子写的临时文件。
+- **`registry.rs:1061`** —— 这就是 `atomic_write` 自身实现，不能再套一层。
+- **`gw-api/build.rs:13`** —— 构建期生成文件，不在用户数据路径上。
+
+### 4.30.3 验证
+
+| 项 | 结果 |
+| --- | --- |
+| `cargo check -p gw-api -p gw-runtime -p gw-desktop -p gw-cli` | exit=0（修掉 `app.rs` 少传 `&` 的 `E0308` 之后） |
+| `cargo test --workspace --all-targets` | **49 / 4 / 34 / 23 / 44 全绿，0 failed** |
+| `cargo clippy -p gw-api -p gw-runtime -p gw-desktop -p gw-cli --all-targets` | exit=0；改动文件仅剩历史 lint `tasks.rs:185`（manual `is_multiple_of`） |
+| `cargo build -p gw-cli` | exit=0 |
+| `gw-cli check` | `配置 OK：16532 组，3230 个模型名，入口密钥 已设置`，exit=0 |
+| `gw-cli roundtrip` | `往返差异 0 处`，exit=0 |
+
+### 4.30.4 口径（三批合并后的完整版）
+
+写用户数据只有一条路：**先 checked 读准基线 → 在内存里改 → `atomic_write` 落盘**。
+任何一步不满足就返回错误、保留原文件，宁可让用户看到失败，也不要让程序替用户
+「猜一个空值再覆盖」。三批下来 `unwrap_or_default()` 出现在写入路径已经清零，
+`std::fs::write` 只剩测试、best-effort 副本、temp 文件、以及 `atomic_write` 自身。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

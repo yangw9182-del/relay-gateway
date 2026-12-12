@@ -1024,7 +1024,8 @@ impl Registry {
                 "json.bak_rust_{}",
                 chrono::Local::now().format("%Y%m%d_%H%M%S")
             ));
-            if std::fs::write(&bak, &old).is_ok() {
+            // 备份本身也用原子写：半截 .bak 会污染后续「按前缀保留最新」的清理判断
+            if crate::registry::atomic_write(&bak, &old).is_ok() {
                 tracing::info!(path = %bak.display(), "写配置前已备份");
             }
         }

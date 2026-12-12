@@ -674,7 +674,7 @@ fn run_upstream_check() -> anyhow::Result<()> {
         for (n, r) in &missing {
             md.push_str(&format!("\n## {n}\n\n未克隆，可执行 `git clone --depth=50 {r}` 后重跑。\n"));
         }
-        std::fs::write(&md_path, md)?;
+        gw_runtime::registry::atomic_write(&md_path, md.as_bytes())?;
         println!("\n报告已写入: {}", md_path.display());
     }
     Ok(())

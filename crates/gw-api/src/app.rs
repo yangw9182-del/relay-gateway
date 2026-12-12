@@ -343,7 +343,7 @@ pub fn remember_config_path(path: &Path) {
         if let Some(parent) = marker.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let _ = std::fs::write(marker, clean.as_bytes());
+        let _ = gw_runtime::registry::atomic_write(&marker, clean.as_bytes());
     }
 }
 

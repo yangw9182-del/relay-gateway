@@ -355,7 +355,10 @@ pub fn disconnect_client(ctx: &Ctx, id: &str) -> Result<ClientInfo, String> {
             if let Some(parent) = p.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            std::fs::write(&p, bak.original_content)
+            // 还原用户原始客户端配置：必须原子写。直接 fs::write 半截失败就地把
+            // claude/codex 的配置文件写废，而这是用户**接入前**的原始内容，
+            // 没有第二份副本可退，属于不可恢复的数据丢失。
+            gw_runtime::registry::atomic_write(&p, bak.original_content.as_bytes())
                 .map_err(|e| format!("还原 {} 失败: {e}", p.display()))?;
         } else if p.exists() {
             let _ = std::fs::remove_file(&p);

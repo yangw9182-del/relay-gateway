@@ -82,8 +82,15 @@ impl HttpsMitmManager {
         params.distinguished_name.push(DnType::OrganizationName, "RelayGateway");
         let kp = KeyPair::generate().map_err(|e| format!("生成 CA 密钥失败: {e}"))?;
         let cert = params.self_signed(&kp).map_err(|e| format!("签发自签名 CA 失败: {e}"))?;
-        std::fs::write(&crt_path, cert.pem()).map_err(|e| e.to_string())?;
-        std::fs::write(&key_path, kp.serialize_pem()).map_err(|e| e.to_string())?;
+        // crt 与 key 必须成对生效：任一写入失败就清掉另一个，避免留下「只有 crt
+        // 没有 key」（或反之）的半成品 —— 此时 `crt.is_file() && key.is_file()`
+        // 检查为假会重新生成，但半截 key 依然会让解析失败。
+        gw_runtime::registry::atomic_write(&crt_path, cert.pem().as_bytes())
+            .map_err(|e| format!("写入 CA 证书失败: {e}"))?;
+        if let Err(e) = gw_runtime::registry::atomic_write(&key_path, kp.serialize_pem().as_bytes()) {
+            let _ = std::fs::remove_file(&crt_path);
+            return Err(format!("写入 CA 私钥失败（已回滚证书）: {e}"));
+        }
         Ok((crt_path, key_path))
     }
 

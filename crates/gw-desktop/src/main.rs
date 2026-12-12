@@ -181,7 +181,8 @@ fn create_first_run_config(dir: &Path) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let path = dir.join("gateway_config.json");
     if !path.is_file() {
-        std::fs::write(&path, b"{\n  \"groups\": {}\n}\n")?;
+        // 原子写：首次运行配置模板若写成半截，用户第一次启动就闸死
+        gw_runtime::registry::atomic_write(&path, b"{\n  \"groups\": {}\n}\n")?;
     }
     Ok(path)
 }
@@ -213,7 +214,8 @@ fn save_window_geom(app: &tauri::AppHandle) {
         "max": maximized,
     });
     if std::fs::create_dir_all(default_data_dir()).is_ok() {
-        let _ = std::fs::write(geom_path(), v.to_string());
+        // 原子写：半截 JSON 会让下次启动的 restore 读不到几何（虽不致命，但统一口径）
+        let _ = gw_runtime::registry::atomic_write(&geom_path(), v.to_string().as_bytes());
     }
 }
 
@@ -354,8 +356,8 @@ fn attach_config(app: tauri::AppHandle, path: String) -> Result<(), String> {
     }
     let dir = default_data_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建数据目录：{e}"))?;
-    std::fs::write(
-        dir.join("pending_config.txt"),
+    gw_runtime::registry::atomic_write(
+        &dir.join("pending_config.txt"),
         p.display().to_string().as_bytes(),
     )
     .map_err(|e| format!("写入待生效路径失败：{e}"))?;

@@ -87,7 +87,8 @@ pub fn reset_ide_device(ide: &str, include_registry: bool) -> Result<Value, Stri
     // 1. machineid（无 BOM 纯文本）
     let mid_file = dir.join("machineid");
     if mid_file.exists() {
-        match std::fs::write(&mid_file, &hex32) {
+        // machineid 是 IDE 指纹的一部分，半截写入会直接导致指纹漂移
+        match gw_runtime::registry::atomic_write(&mid_file, hex32.as_bytes()) {
             Ok(()) => steps.push(json!({"step": "1/6 machineid", "ok": true})),
             Err(e) => steps.push(json!({"step": "1/6 machineid", "ok": false, "err": e.to_string()})),
         }

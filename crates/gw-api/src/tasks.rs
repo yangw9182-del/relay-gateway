@@ -288,7 +288,8 @@ fn spawn_checkin(ctx: Ctx) {
                                 "每日签到轮完成"
                             );
                             if let Some(p) = &marker {
-                                let _ = std::fs::write(p, &today);
+                                // 原子写：半截日期会让「今日已跑」判定错乱，可能重复轮或永不轮
+                                let _ = gw_runtime::registry::atomic_write(p, today.as_bytes());
                             }
                         }
                         Err(e) => tracing::warn!(error = %e, "每日签到轮失败"),

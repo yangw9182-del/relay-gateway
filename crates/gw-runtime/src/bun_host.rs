@@ -242,7 +242,9 @@ impl BunPluginHost {
             .ok_or("未找到 `bun` 或 `node` 运行时，请安装 Bun 或填写路径")?;
         std::fs::create_dir_all(&self.cfg_dir).map_err(|e| e.to_string())?;
         let runner_path = self.cfg_dir.join("bun_runner.mjs");
-        std::fs::write(&runner_path, RUNNER_JS).map_err(|e| e.to_string())?;
+        // 原子写：插件运行时脚本被写成半截会导致 Bun 宿主直接起不来
+        crate::registry::atomic_write(&runner_path, RUNNER_JS.as_bytes())
+            .map_err(|e| format!("写入 bun_runner.mjs 失败: {e}"))?;
         let plugins_json = serde_json::to_string(&cfg.plugins).unwrap_or_else(|_| "[]".into());
         let mut child = Command::new(&bin)
             .arg(&runner_path)
