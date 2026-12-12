@@ -903,6 +903,66 @@ Model 类错误摘 30 分钟，账号被隔离（无余额 / 连续 5·8 次失�
 
 ---
 
+### 4.19 v0.2.6 发布验收（动效体系进 Release、本机已覆盖安装并复验）
+
+#### 一、版本链路（REST 推送，本地 SHA 与远端不同但内容一致）
+
+| 内容 | 本地 | 远端 |
+| --- | --- | --- |
+| 动效体系 + 组件库范式（26 文件） | `8f2e530` | `e7f7ef3d` |
+| `chore(release): v0.2.6`（5 文件） | `496937f` | `dd632ee7` |
+
+- 上一版远端 main 为 `50594571`（v0.2.5 的文档收尾）。
+- tag `v0.2.6` 指向 `dd632ee7`；CI run **`48954155411`**（event push, head_branch `v0.2.6`）**completed / success**（20 轮轮询约 6 分半）。
+- 同内容另有一个 main 分支 run `48954122034`（`dd632ee7`）。
+- 打 tag 前先跑过一次 main 的 `8f2e530` 提交对应的 run `48953309775`，同样 **success**（说明功能提交本身在云端也全绿）。
+
+#### 二、Release 资产（id `479317365`，name `v0.2.6`）
+
+| 资产 | 字节数 |
+| --- | --- |
+| `relay-gateway-v0.2.6-windows-x64.zip` | 31,228,150 |
+| `RelayGateway-v0.2.6-Setup.exe` | 14,497,670 |
+
+下载方式沿用 v0.2.5 的结论：**直链 + `curl.exe -sL --max-time 900 --retry 3 --retry-all-errors`**（API asset 下载会截断）。两个文件字节数与 Release 元数据完全一致。
+
+#### 三、解压内容与版本
+
+`%TEMP%\rg026` 解压后：`gw-cli.exe` 15,598,080 B、`relay-gateway.exe` 20,112,384 B、`RelayGateway-v0.2.6-Setup.exe` 14,497,670 B、`README.md` 16,521 B、两个 bat。`relay-gateway.exe` 的 FileVersion / ProductVersion = **0.2.6**。
+
+#### 四、验收结果（全绿）
+
+| 项目 | 结果 |
+| --- | --- |
+| `gw-cli check` | `配置 OK：16532 组，3230 个模型名，入口密钥 已设置` |
+| `gw-cli roundtrip` | `往返差异 0 处` |
+| 空载 WorkingSet（新二进制，8799，12 次 × 5s） | `299008 ~ 425984` B（约 0.29~0.41 MB，门槛 6,115,328 B） |
+| `GET /api/health` | `{ok:true, engine:"rust", version:"0.2.6"}` |
+| `GET /api/groups?q=sensenova` | `pace_acct:true / pool_shared:true / free:false` |
+| `GET /api/groups/sensenova` | `max_inflight / max_group_inflight` 均 null（未设上限，正常） |
+| `GET /api/sys/storage` | caps 70 文件 / 12,235,308 B；backups 95 文件 / 402,467,981 B / purgeable 1 |
+| `GET /api/checkin/status` | `sites=28809 ok_today=2098`，`meta=null`（自动循环未开） |
+| `GET /api/models` | `count=1283` |
+| `POST /v1/chat/completions` `glm-5.3` | **200**，1.18s（`max_tokens=16` 导致 `finish_reason=length`、content 空，属正常） |
+| `/ui` 内嵌资源 | 200，1,114 B；引用 `index-yf0hHu_1.js`、`index-B_EJN1uc.css`、`grid-u3zRAJgT.js`、`charts-BsXB5D8F.js`、`icons-DH6hUHl-.js` |
+| `/ui/assets/index-yf0hHu_1.js` | 342,618 B，含「一键组合」「套用到全部」「拖到右端清空」「界面动效」「fx-aurora」「科技」等新文案 —— 证明 Release 二进制里就是本轮前端产物 |
+
+注意：`dist/assets` 里文件名是 `index-DidJKaL1.js`（363,853 B），而 `/ui` 引用 `index-yf0hHu_1.js`（342,618 B）。两者是同一份代码在「本地 vite build」与「CI 构建」下的不同哈希（CI 用 `npm ci` + 干净环境）。**以 `/ui` 实际引用为准**，内容关键词全部命中。
+
+#### 五、本机部署覆盖
+
+- `target\release\{gw-cli.exe, relay-gateway.exe}` 已用 v0.2.6 覆盖（15,598,080 / 20,112,384 B）。
+- 安装目录 `%LOCALAPPDATA%\Programs\RelayGateway` 用 `RelayGateway-v0.2.6-Setup.exe /S /D=...` 静默覆盖，`exit=0`；三件套 `gw-cli.exe` / `relay-gateway.exe` / `uninstall.exe`(85,194 B) 齐全，exe FileVersion = **0.2.6**，注册表 `DisplayVersion` = **0.2.6**。
+- 启动新 exe `--port 8788` → **pid 15832**，窗口标题 `Relay Gateway`，`/api/health` 返回 `version:"0.2.6"`；`/api/groups`、`/api/sys/storage` 与 8799 的读数一致（瘦身成果保持：caps 70 / backups 95 / purgeable 1）。
+- 生产 8787 未被触达：仍是 python `smart_gateway.py` pid **9916**。
+
+#### 六、遗留提示
+
+- `/api/sys/storage` 的 `backups.purgeable_files` 为 1、`caps` 从 2 个涨到 70 个 —— 属正常再生（探测快照随使用产生），需要时点「存储占用与安全瘦身」清理即可，不必手工删。
+- 动效面板的默认三档（清爽/科技/极简）已内置；「套用到全部」会把当前选中块的动效集合复制给所有积木。
+
+---
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
