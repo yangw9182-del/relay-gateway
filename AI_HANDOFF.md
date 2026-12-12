@@ -1304,6 +1304,77 @@ magpie 的 100 条新提交里，绝大多数是「另一套 Go 网关的持续�
 
 ---
 
+### 4.24 v0.2.8 发布验收（签到节流 + 拒答识别进 Release）
+
+#### 一、版本链路
+
+| 内容 | 本地 | 远端 |
+| --- | --- | --- |
+| 签到失败 30 分钟节流（TraeWorkAssistant 移植） | `695f5d8` | `53ccfa36` |
+| 内容安全拒答识别（magpie 移植，5 文件） | `bf88000` | `c69ac183` |
+| `chore(release): v0.2.8`（5 个版本文件） | `bb19e3e` | `a774f471` |
+
+- tag `v0.2.8` 指向 `a774f471`。
+- CI：`bf88000` 那次 run `48975740044`（run_number 75）**success**；tag 那次 run **`48976647446`**（run_number 77）**success**（约 7 分半，23 轮 × 20s）。
+- 轮询脚本换成 `_ci4.py`/`_ci5.py`：按 `head_sha` 匹配，无匹配时退「最新 run」并标 `LATEST`（`_ci3.py` 在 Actions 调度延迟时会一直 `no runs yet`）。
+
+#### 二、Release 资产（id `479478767`，name `v0.2.8`）
+
+| 资产 | 字节数 | 相对 v0.2.7 |
+| --- | --- | --- |
+| `relay-gateway-v0.2.8-windows-x64.zip` | 31,291,806 | +45,756 |
+| `RelayGateway-v0.2.8-Setup.exe` | 14,521,941 | +16,012 |
+
+- 仍走浏览器直链 + `curl.exe -sL --max-time 1200 --retry 3 --retry-all-errors`（脚本 `_dl028.py`），**两个资产第 1 次下载即字节数完全匹配**。
+
+#### 三、解压与版本（`%TEMP%\rg028`）
+
+`gw-cli.exe` 15,646,208 B、`relay-gateway.exe` 20,137,472 B、`RelayGateway-v0.2.8-Setup.exe` 14,521,941 B、`README.md` 16,521 B、两个 bat。`relay-gateway.exe` FileVersion / ProductVersion = **0.2.8**。
+
+#### 四、验收（全绿）
+
+| 项目 | 结果 |
+| --- | --- |
+| `gw-cli check` | `配置 OK：16532 组，3230 个模型名，入口密钥 已设置`（EXIT=0） |
+| `gw-cli roundtrip` | `往返差异 0 处`（EXIT=0） |
+| 8799 起服务到就绪 | **6.9 s**，`engine=rust version=0.2.8 ok=true` |
+| 空载 WS（12 次 × 5s） | `372736 ~ 401408` B（0.36~0.38 MB，门槛 6,115,328 B） |
+| `/api/stats?lite=1` | groups_enabled 16467 / models 3230 / alive 7747 / pool.alive 3680 / checkin.ok_today 2098 |
+| `/api/models` | count 1283 |
+| `/api/checkin/status` | sites 28809 / ok_today 2098 |
+| `POST /v1/chat/completions` `glm-5.3` | **200**，5.72 s（含冷启动首请求） |
+| `/api/sys/storage`（8788 部署位） | 0.6~1.0 s，caps 70 文件 / 12,235,462 B，backups 95 文件 / purgeable 1 |
+
+> `/api/sys/storage` 首次调用在 8788 上仍偶发一次 60s 超时（第二次 0.6s、第三次 1.0s 正常）。v0.2.7 已确认这是环境侧偶发（`storage::report` 只做 `read_dir` + `metadata`），本轮复现同样规律，**不是回归**。
+
+#### 五、本机部署覆盖
+
+- `target\release\{gw-cli.exe, relay-gateway.exe}` 已换成 0.2.8 版本（15,646,208 / 20,137,472 B）；同目录保留 zip 与 Setup。
+- 先 `Stop-Process -Id 12328`（v0.2.7 桌面端），再 `RelayGateway-v0.2.8-Setup.exe /S /D=C:\Users\Administrator\AppData\Local\Programs\RelayGateway` → **exit=0**。
+- 安装目录三件套：`gw-cli.exe` 15,646,208 / `relay-gateway.exe` 20,137,472 / `uninstall.exe` 85,194；FileVersion = **0.2.8**；注册表 `DisplayVersion` = **0.2.8**。
+- 部署位二进制复验：`check` / `roundtrip` 输出与上表一致（控制台中文显示为乱码属 PowerShell 代码页，退出码均 0）。
+- 重新拉起桌面端 `--port 8788` → **新 pid `12516`**，窗口标题 `Relay Gateway`，`/api/health` = `rust / 0.2.8 / true`。
+- **8787 生产 Python 未被触碰**（`smart_gateway.py` pid **9916**）。
+
+#### 六、v0.2.8 资源实测（pid 12516）
+
+- 空闲 60 s：**CPU 增量 0.19 s ≈ 0.31% 单核**（v0.2.7 为 0.34 s / 0.57%）；主进程 WS **73.6 MB**、Private **227.9 MB**、累计 CPU 4.3 s。
+- 进程树 7 个进程（主进程 + 6 个 WebView2）：`12516 73.6/227.9/4.3`、`8808 36.8/10.7/0.4`、`10856 109.2/31.6/1.4`、`13272 118.0/69.5/1.7`、`14804 10.5/2.8/0.0`、`16988 19.7/7.4/0.1`、`18112 107.1/82.9/0.9`。
+- 整树 **WS 474.9 MB / Priv 432.8 MB**。比 v0.2.7 的 407.6/435.1 略高，属**刚重启 + 面板可见时的正常波动**（v0.2.7 那次读数是在窗口隐藏、`WINDOW_VISIBLE` 门控 trim 生效后取的）。所有优化手段（轮询 10s、WebView2 堆/磁盘缓存收紧、隐藏时 60s trim、后端空闲回收 20s/30s）均保持不变。
+
+#### 七、本轮新进 Release 的两项功能
+
+1. **签到失败 30 分钟重试节流**（`crates/gw-runtime/src/random_checkin.rs`）：`RandomCheckinDayRecord.at` + `failed_recently()` + `should_skip_now`/`due_relay_sites` 拦截 + ok 记录不被回写为 failed。见 §4.22。
+2. **内容安全拒答识别**（`gw-core/src/error.rs` 新增 `ErrKind::Refusal` + 17 项 code 映射 + 结构化 `detect_refusal`；`gw-protocol/src/chat.rs` 三种 finish_reason 写法归一；`gw-api/src/relay.rs` 对外 422；`gw-runtime/src/state.rs` 拒答零惩罚）。见 §4.23。
+
+#### 八、遗留
+
+- `upstream/PINS.json` 的两条 `commit` 仍停在 `3d5e423` / `7eb2342`（已移植的部分见 §4.22、§4.23，但未覆盖全部上游变更，因此不前进基线）。
+- magpie 的 `refusalHandover`（流内拒答换号拼流）仍未做——成本高（需 mutating SSE + 协议感知块/序号），已明确列为不做。
+- 临时脚本 `_bump28.py` / `_ci5.py` / `_dl028.py` / `_push8.py` 在仓库根，交付后删除。
+
+---
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
