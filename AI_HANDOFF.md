@@ -1579,6 +1579,69 @@ zip 内容 6 项：`gw-cli.exe` 15,647,744 / `relay-gateway.exe` 20,145,152（Fi
 
 ---
 
+## 4.27 v0.2.10 发布验收：危险操作二次确认补齐至 15 处
+
+> 承接 §4.25（8 处）/ §4.26（7 处）。v0.2.10 把第三批 7 处装进正式包，
+> 至此全仓「不可逆危险操作」共 **15 处**全部有二次确认。
+
+### 4.27.1 构建与发布
+
+| 项 | 值 |
+| --- | --- |
+| 远端 main | `9669a1c4` → 版本号提交 **`ccf48d1c4d2968db9c795692944ad61a8739064b`** |
+| annotated tag | `v0.2.10` → tag object `094078ba6bbc4c9abd94b3ea7f59378722e46079`（指向 `ccf48d1c`） |
+| CI run | **#83**（`head_sha=ccf48d1c`），16 轮 25s 轮询后 **completed / success** |
+| Release 资产 | `relay-gateway-v0.2.10-windows-x64.zip` **31,297,693 B**；`RelayGateway-v0.2.10-Setup.exe` **14,524,958 B** |
+
+zip 内 6 条目：`gw-cli.exe` 15,650,304 / `relay-gateway.exe` 20,143,616（FileVersion **0.2.10**）/
+`README.md` 16,521 / Setup 14,524,958 / 两个 `.bat`。
+
+**推送踩坑（再次发生）**：GitHub API 曾整段不可达（`20.205.243.168` 等 7 个候选 IP 全部
+`code=000`、12 s 超时）。处理方式是 `wait_push0210.py` 后台每 30 s 探一次，第 2 轮
+`20.27.177.116` 恢复 200 后自动完成五步 Git Data API 推送
+（`GET ref` → `GET commit` 取 base_tree → `POST blobs` ×5 → `POST trees` → `POST commits` →
+`PATCH refs/heads/main`）。**教训：网络不可达时不要改用单文件 contents API，
+后台等待 + 多 IP `--resolve` 是已验证有效的路径。**
+
+### 4.27.2 本机覆盖安装与验收（全绿）
+
+安装目录可执行文件名是 **`relay-gateway.exe`**（小写连字符）。停旧实例只按
+`CommandLine -like '*--port 8788*'` 匹配（本次命中 pid 12804），避免误杀其它进程。
+
+| 验收项 | 门槛 | 实测 |
+| --- | --- | --- |
+| 静默安装 | exit=0，FileVersion 抬版 | exit=**0**；`relay-gateway.exe` 20,143,616 B / FileVersion **0.2.10** |
+| `/api/health` | `engine=rust`、`version=0.2.10` | `{"ok":true,"engine":"rust","version":"0.2.10","uptime_ms":484}` |
+| 新进程 | 8788 存活 | pid **1212** |
+| `/api/sys/storage` | 亚秒级 | **0.022 s / 0.024 s / 0.021 s**（caps=70 backups=95 purgeable=1 dbs=4，与 debug 版逐项一致） |
+| 空载 WS | ≤ 6,115,328 B | 20 s **413,696 B** / 60 s **405,504 B** / 120 s **724,992 B**（主进程）；私有内存稳定在 144.4 MB |
+| `gw-cli check` | `配置 OK：16532 组，3230 个模型名，入口密钥 已设置` | ✅ exit=0 |
+| `gw-cli roundtrip` | `往返差异 0 处` | ✅ exit=0 |
+
+**注意**：release 版 storage 比 debug 版更快（0.02 s vs 0.06 s），因为 debug 二进制
+带额外断言与符号。两者读数一致说明仍是纯性能优化。
+
+### 4.27.3 危险操作二次确认全量清单（15 处）
+
+**滑动确认 `SlideToConfirm`（7 处）**：清陈旧快照、清历史备份（`AdvancedPanels.tsx` 两处）、
+清空内存明文、重置冷却与黑名单（`Settings.tsx`）、删除账号（`InspectorDrawer.tsx`
+走 `SheetModal` + `danger: true` + `okText:'确认删除'`）。
+
+**两步武装 `ArmButton`（8 处 + 1 处自持态）**：删子 Key、删保险库条目、全部换新出口
+（`Settings.tsx`）；删账号（`Subscriptions.tsx`）；全部换新 IP、清除所有冷却
+（`Accounts.tsx`）；删除知识库条目、删除记忆条目（`Ecosystem.tsx`）；重置设备 ID
+（`AdvancedPanels.tsx`）；迷你窗换新 IP（`MiniHud.tsx`）；重置冷却状态（`ConnectModule.tsx`）；
+全部换绑（`OpsModule.tsx`，自持 `armed` state + 卡片变红，因卡片式网格布局不适合塞滑条）。
+
+`ArmButton` 语义：第一次点击**只武装**（文字变 `armedLabel`、`aria-pressed=true`、
+`text-rose-500 ring-1 ring-rose-500/50 bg-rose-500/10`），`timeoutMs=3200` 内再点才执行；
+超时或 `onBlur` 自动解除。选择标准：**能放下 168 px 滑条用滑动确认，窄行/图标位用武装确认**
+—— 误触一次永不产生不可恢复后果。
+
+### 4.27.4 遗留
+
+- 无阻塞项。后续每新增危险入口，须**同时**加二次确认，避免回退到「裸点击删数据」。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
