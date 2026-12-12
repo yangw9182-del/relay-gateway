@@ -39,7 +39,14 @@ export interface ModuleDef {
   lg: { x: number; y: number; w: number; h: number };
   minW: number;
   minH: number;
-  /** 该模块依赖的额外数据，用于懒加载判定 */
+  /**
+   * 该模块依赖的额外数据，用于懒加载判定。
+   *
+   * `groups` / `checkin` 由 Overview 统一拉取（30s 一轮），所以必须标对：
+   * 漏标会让模块拿到空数组、多标会白拉一份 300 条站点列表。
+   * `models` / `ledger` 是模块内部各自 `useModels` / `useLedger` 带缓存取的，
+   * 这里只作为声明，Overview 不会据此发请求。
+   */
   deps: Array<'groups' | 'checkin' | 'models' | 'ledger'>;
 }
 
@@ -52,10 +59,10 @@ export const MODULES: ModuleDef[] = [
   // 内容刚好装得下而不出现内部滚动条（数值全部来自实测 scrollHeight）。
   { id: 'hero', title: '控制总览', desc: '入口地址 / 密钥 / 快捷动作', lg: { x: 0, y: 0, w: 12, h: 10 }, minW: 6, minH: 8, deps: [] },
   // kpi 缩到 6 栅格（354px）时会掉成 2 列、内容自然高约 377px，minH 给 12 单位才不滚动。
-  { id: 'kpi', title: '核心指标', desc: '站点 / 账号 / 模型 / 出口 / 签到', lg: { x: 0, y: 10, w: 12, h: 10 }, minW: 6, minH: 12, deps: [] },
+  { id: 'kpi', title: '核心指标', desc: '站点 / 账号 / 模型 / 出口 / 签到', lg: { x: 0, y: 10, w: 12, h: 10 }, minW: 6, minH: 12, deps: ['checkin'] },
   // 7/5 分配：1000px 视口下栅格只有 719px，4/12 仅 232px，健康度标题会被截成「健康度与…」；
   // 5/12 给到约 292px，标题与三行状态都能完整显示。
-  { id: 'traffic', title: '流量趋势', desc: '成功/失败吞吐曲线', lg: { x: 0, y: 20, w: 7, h: 20 }, minW: 4, minH: 12, deps: [] },
+  { id: 'traffic', title: '流量趋势', desc: '成功/失败吞吐曲线', lg: { x: 0, y: 20, w: 7, h: 20 }, minW: 4, minH: 12, deps: ['groups'] },
   { id: 'health', title: '健康度与出口', desc: '成功率环形 + 地区分布', lg: { x: 7, y: 20, w: 5, h: 20 }, minW: 4, minH: 12, deps: [] },
   { id: 'tiers', title: '站点分级', desc: '按响应等级的站点与活号分布', lg: { x: 0, y: 40, w: 6, h: 22 }, minW: 4, minH: 12, deps: ['groups'] },
   // hot 放 6 条记录，h 要 22 单位（约 406px）才不滚动；与 tiers 同高，下一行都从 y62 起。
@@ -78,6 +85,31 @@ export const MODULES: ModuleDef[] = [
 ];
 
 export const MODULE_MAP = new Map(MODULES.map((m) => [m.id, m]));
+
+export type ModuleDep = ModuleDef['deps'][number];
+
+/**
+ * 按当前面板上实际摆放的积木，汇总出需要额外拉取的数据源。
+ *
+ * 以前 Overview 无视面板内容，每 30s 固定拉 `/api/groups?limit=300`（约 300 条站点）
+ * 加 `/api/checkin/status`。用户把 tiers/hot/traffic/kpi/checkinCal 全部删掉之后，
+ * 这两个请求仍然照发不误 —— 空闲桌面端白烧流量和 CPU。这里把 `deps` 声明真正用起来：
+ * 只保留 `groups` / `checkin` 两类（models/ledger 由模块内部带缓存自取）。
+ */
+export function neededDeps(instances: ModuleInstance[]): { groups: boolean; checkin: boolean } {
+  let groups = false;
+  let checkin = false;
+  for (const inst of instances) {
+    const def = MODULE_MAP.get(inst.id);
+    if (!def) continue;
+    for (const d of def.deps) {
+      if (d === 'groups') groups = true;
+      else if (d === 'checkin') checkin = true;
+    }
+    if (groups && checkin) break;
+  }
+  return { groups, checkin };
+}
 
 export const BREAKPOINTS = { lg: 1200, md: 980, sm: 700, xs: 0 };
 /**

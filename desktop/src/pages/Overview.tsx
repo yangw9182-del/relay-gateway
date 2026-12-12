@@ -16,6 +16,7 @@ import {
   applyPreset,
   duplicateInstance,
   loadDashboard,
+  neededDeps,
   removeInstance,
   resetDashboard,
   saveDashboard,
@@ -329,24 +330,42 @@ export function OverviewPage({
   const [fxOpen, setFxOpen] = useState(false);
   const [motion] = useMotion();
 
-  /** 站点 / 签到明细：与 /api/stats 的 5s 轮询解耦，30s 一次足够 */
+  /**
+   * 站点 / 签到明细：按面板上**实际存在的模块**决定要不要拉。
+   *
+   * 旧实现无视面板内容，固定 30s 两个请求：`/api/groups?limit=300`（300 条站点）
+   * + `/api/checkin/status`。用户把相关模块全删掉后仍在白拉 —— 空闲功耗的浪费点。
+   * 现在 `neededDeps` 只看 instances 的 deps 声明，模块增删会让 effect 重新跑，
+   * 立刻补拉一次（新模块不用等下一个 30s 周期）。
+   * 两个请求合并成一次 tick 并发发出，只占用一次唤醒。
+   */
+  const need = useMemo(() => neededDeps(dash.instances), [dash.instances]);
+  const needGroups = need.groups;
+  const needCheckin = need.checkin;
+
   useEffect(() => {
     if (!ready) return;
     const pull = () => {
-      void api<{ data: GroupRow[] }>('/api/groups?limit=300')
-        .then((d) => setGroups(d.data || []))
-        .catch(() => {});
-      void api<CheckinStatusResponse>('/api/checkin/status')
-        .then((d) => setCkExtra(d))
-        .catch(() => {});
+      if (needGroups) {
+        void api<{ data: GroupRow[] }>('/api/groups?limit=300')
+          .then((d) => setGroups(d.data || []))
+          .catch(() => {});
+      }
+      if (needCheckin) {
+        void api<CheckinStatusResponse>('/api/checkin/status')
+          .then((d) => setCkExtra(d))
+          .catch(() => {});
+      }
     };
+    // 两块都不需要就别设定时器，连 30s 的空唤醒也省掉
+    if (!needGroups && !needCheckin) return;
     pull();
     const id = setInterval(() => {
       if (document.hidden) return;
       pull();
     }, 30_000);
     return () => clearInterval(id);
-  }, [ready]);
+  }, [ready, needGroups, needCheckin]);
 
   const copyItem = useCallback(
     (id: string, text: string, label: string) => {

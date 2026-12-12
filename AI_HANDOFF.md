@@ -2409,6 +2409,118 @@ let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("hmac key");
 | `cd desktop && npm run build` | 通过，2252 modules；index 356.17 kB / gzip 101.62 kB（比 4.35 的 354.23 kB 多 1.94 kB，全部来自三态分支与空态文案），charts / css 未变 |
 | 依赖 | 无新增（`package.json` / `package-lock.json` 未动） |
 
+## 4.37 Overview 按面板模块懒拉 groups/checkin（优先级 4 功耗）
+
+### 4.37.1 问题：一个死了两年的字段
+
+`dashboard.ts` 里 `ModuleDef.deps: ModuleDep[]` 从模块体系第一版就存在，注释写着「该模块依赖的全局数据源，
+由 Overview 统一拉取」，但全仓 `grep '\.deps'` **零命中** —— 从来没有任何代码读过它。与此同时
+`Overview.tsx` 的轮询是硬编码的：
+
+```tsx
+useEffect(() => {
+  if (!ready) return;
+  const pull = () => {
+    void api('/api/groups?limit=300').then(...);
+    void api('/api/checkin/status').then(...);
+  };
+  pull();
+  const id = setInterval(() => { if (document.hidden) return; pull(); }, 30_000);
+  return () => clearInterval(id);
+}, [ready]);
+```
+
+后果很直接：用户把面板上的「站点分组 / 热门 / 模型分级 / 签到日历 / 核心指标」全部删掉，
+只剩日志和调用统计，Overview 依然每 30 秒拉 300 条站点 + 一次签到状态，解析、分配、
+触发一堆 `setState` 重渲染 —— 全是无人消费的功耗。桌面端常驻托盘，这属于纯粹的背景耗电。
+
+顺带发现这个字段还有**两处标注错误**，一旦启用就会把数据掐掉：
+
+| 模块 | 旧 deps | 实际依赖 | 证据 |
+| --- | --- | --- | --- |
+| `kpi` | `[]` | `['checkin']` | `KpiModule.tsx:13` 解构 `ctx.ckExtra` |
+| `traffic` | `[]` | `['groups']` | `TrafficModule` 用 `const { stats, groups } = ctx` |
+
+（其余是正确的：`tiers`/`hot` → `groups`，`checkinCal` → `checkin`，`modelRank`/`cost` → `ledger`，
+`freeQuota` → `models`，`hero`/`health`/`calls`/`connect`/`failRank`/`ops` → `[]`。
+另需注意 `models`/`ledger` 是由模块内部的 `useModels`/`useLedger` 带缓存自取，
+Overview 不负责发这两个请求 —— deps 在这里表达的是「本模块读 ctx 的哪份数据」。）
+
+### 4.37.2 改法
+
+`dashboard.ts` 新增一个纯函数，把「面板上真实存在的实例」折算成「需要哪些全局数据」：
+
+```ts
+export type ModuleDep = ModuleDef['deps'][number];
+
+export function neededDeps(instances: ModuleInstance[]): { groups: boolean; checkin: boolean } {
+  let groups = false;
+  let checkin = false;
+  for (const inst of instances) {
+    const def = MODULE_MAP.get(inst.id);
+    if (!def) continue;
+    for (const d of def.deps) {
+      if (d === 'groups') groups = true;
+      else if (d === 'checkin') checkin = true;
+    }
+    if (groups && checkin) break;
+  }
+  return { groups, checkin };
+}
+```
+
+`Overview.tsx` 的 effect 以它为开关，并把它两个布尔放进依赖数组：
+
+```tsx
+const need = useMemo(() => neededDeps(dash.instances), [dash.instances]);
+const needGroups = need.groups;
+const needCheckin = need.checkin;
+
+useEffect(() => {
+  if (!ready) return;
+  const pull = () => {
+    if (needGroups) void api<{ data: GroupRow[] }>('/api/groups?limit=300').then((d) => setGroups(d.data || [])).catch(() => {});
+    if (needCheckin) void api<CheckinStatusResponse>('/api/checkin/status').then((d) => setCkExtra(d)).catch(() => {});
+  };
+  // 两块都不需要就别设定时器，连 30s 的空唤醒也省掉
+  if (!needGroups && !needCheckin) return;
+  pull();
+  const id = setInterval(() => { if (document.hidden) return; pull(); }, 30_000);
+  return () => clearInterval(id);
+}, [ready, needGroups, needCheckin]);
+```
+
+三个设计要点：
+
+1. **删光即停**：两个布尔都是 false 时直接 `return`，`setInterval` 根本不会被创建 —— 比「定时器空转但跳过请求」更彻底。
+2. **增删模块立刻生效**：布尔进了依赖数组，加回「站点分组」模块的那一刻 effect 重跑，`pull()` 立即补拉，用户不用盯着空面板等 30 秒。
+3. **仍然只调度一次 wake**：两个请求在同一个 `pull()` 里发出，一个 30 秒定时器管两块数据，没有变成两个定时器。
+
+刻意**没有**在 effect 清理时清空 `groups`/`ckExtra`：清空会触发一次全 panel 重渲染（多个模块同时拿到空数组），
+而下一轮 `pull()` 通常 100ms 内就回来了，纯粹是白抖一下。保留旧数据到新数据到达，比闪空更稳。
+
+### 4.37.3 实测
+
+dev 页（`http://localhost:5178/?gw=http%3A%2F%2F127.0.0.1%3A8788`，连的是 8788 上在跑的 0.2.11）：
+
+| 场景 | 网络请求 | 网格项 | 页面溢出 |
+| --- | --- | --- | --- |
+| 默认面板（14 块） | `/api/groups?limit=300` + `/api/checkin/status` | 14 | 0 |
+| 去掉 5 个依赖模块（9 块） | **两个请求都不再发出** | 9 | 0 |
+| 恢复默认 | 两个请求回归 | 14 | 0 |
+
+测试手法：`tools.browser.evaluate` 直接改写 `localStorage['rg.dashboard.v5']` 的 `instances`，
+同时把 `layouts` 里四个断点的同名条目一起删掉/补回（extra 模块每个断点各一条），`reload` 后
+等 5 秒再用 `network.list` 过滤 `/api/(groups|checkin)/`。比手点「管理面板」快且可重复。
+
+### 4.37.4 验收
+
+| 项 | 结果 |
+| --- | --- |
+| `cd desktop && npm run build` | 通过，2252 modules；`index-BGxArSeY.js` 356.55 kB / gzip 101.75 kB（+0.38 kB） |
+| charts / css / grid chunk | 未变（449.09 / 71.62 / 211.66 kB） |
+| 新增依赖 | 无（`package.json` / `package-lock.json` 未动） |
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
