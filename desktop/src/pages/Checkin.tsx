@@ -34,6 +34,8 @@ import {
   AppleCheckbox,
   AppleSwitch,
   EmptyState,
+  ErrorState,
+  LoadingState,
   Pill,
   SegmentedControl,
   StatCard,
@@ -81,6 +83,8 @@ export function CheckinPage({
   const [siteQ, setSiteQ] = useState('');
   const [siteTotal, setSiteTotal] = useState(0);
   const [sites, setSites] = useState<CheckinSiteRow[]>([]);
+  /** 'loading' | 'ok' | 'error'：站点列表的加载/失败要和「筛选后为空」区分开 */
+  const [sitesPhase, setSitesPhase] = useState<'loading' | 'ok' | 'error'>('loading');
   /** 后端给出的全量站点分布（只在 offset==0 时返回），用于画图表 */
   const [siteDist, setSiteDist] = useState<CheckinDist | null>(null);
   /** 分布图展示形态 */
@@ -104,8 +108,9 @@ export function CheckinPage({
       setSites(d.data || []);
       // dist 只在首屏给出；翻页时不要把它清空，图表继续显示全量分布
       if (d.dist) setSiteDist(d.dist);
+      setSitesPhase('ok');
     } catch {
-      /* ignore */
+      setSitesPhase((p) => (p === 'ok' ? 'ok' : 'error'));
     }
   }, [siteFilter, siteOffset, siteQ]);
 
@@ -848,7 +853,11 @@ export function CheckinPage({
         </div>
 
         <div className="max-h-[430px] overflow-auto">
-          {!sites.length ? (
+          {sitesPhase === 'loading' && !sites.length ? (
+            <LoadingState text="正在加载签到站点…" />
+          ) : sitesPhase === 'error' && !sites.length ? (
+            <ErrorState desc="签到站点列表没能取到。" onRetry={() => void loadSites()} />
+          ) : !sites.length ? (
             <EmptyState title="没有匹配的签到站点" desc="尝试切换筛选条件或清除搜索关键词" />
           ) : (
             <table className="w-full border-collapse text-[12.5px]">

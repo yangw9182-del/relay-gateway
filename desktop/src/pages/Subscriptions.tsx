@@ -13,7 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, del, openExternalUrl, post } from '../lib/api';
-import { AppleSwitch, Pill } from '../components/Controls';
+import { AppleSwitch, ErrorState, LoadingState, Pill } from '../components/Controls';
 import { ArmButton } from '../components/Interactions';
 import { SubscriptionsExtrasPanel } from '../components/AdvancedPanels';
 import type { LoginFlowStatus, SubProviderView, SubsListResponse } from '../types';
@@ -26,6 +26,8 @@ export function SubscriptionsPage({
   onAskKey: () => void;
 }) {
   const [data, setData] = useState<SubsListResponse | null>(null);
+  /** 'loading' | 'ok' | 'error'：只在完全没数据时才显示占位，刷新失败保留旧卡片 */
+  const [phase, setPhase] = useState<'loading' | 'ok' | 'error'>('loading');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [checkinRes, setCheckinRes] = useState<Record<string, any[]>>({});
 
@@ -47,7 +49,9 @@ export function SubscriptionsPage({
     try {
       const r = await api<SubsListResponse>('/api/subs');
       setData(r);
+      setPhase('ok');
     } catch (e: any) {
+      setPhase((p) => (p === 'ok' ? 'ok' : 'error'));
       onToast(e?.message || '加载订阅池失败', 'bad');
     }
   }, [onToast]);
@@ -251,6 +255,15 @@ export function SubscriptionsPage({
       </div>
 
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+        {phase === 'loading' && !(data?.providers || []).length ? (
+          <div className="xl:col-span-2">
+            <LoadingState text="正在加载订阅池状态…" />
+          </div>
+        ) : phase === 'error' && !(data?.providers || []).length ? (
+          <div className="xl:col-span-2">
+            <ErrorState desc="订阅池状态没能取到，检查网关是否可达、入口密钥是否有效。" onRetry={() => void load()} />
+          </div>
+        ) : null}
         {(data?.providers || []).map((p) => (
           <section key={p.id} className="glass flex flex-col gap-3 rounded-2xl p-4">
             <div className="flex items-start justify-between gap-3">

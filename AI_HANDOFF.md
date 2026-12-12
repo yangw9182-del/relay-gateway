@@ -2286,6 +2286,78 @@ min-w-[clamp(1.6rem,7cqi,2rem)]
 - `crates/gw-api/src/switcher.rs`：D 类正则 `OnceLock`。
 - `crates/gw-desktop/src/main.rs`：C 类日志写入器。
 
+## 4.35 前端列表「加载中 / 失败 / 确实为空」三态统一（优先级 3 收尾）
+
+### 4.35.1 问题
+
+全站 9 个页面都是这个形状：
+
+```tsx
+try { const d = await api(...); setRows(d.data || []); }
+catch { /* ignore */ }
+...
+{!rows.length ? <EmptyState title="没有匹配的站点" ... /> : <table>…</table>}
+```
+
+后果有三条，用户能直接感知：
+
+1. **首屏正在拉数据时显示「没有匹配的站点」**——用户以为筛选条件写错，去改筛选，反而把真正的结果筛掉了。
+2. **接口挂了也显示「没有匹配的站点」**——真实故障被伪装成「空数据」，没人去查网关。
+3. **没有重试出口**——用户只能整页刷新（F5），把整个 SPA 状态丢掉。
+
+### 4.35.2 方案
+
+在 `desktop/src/components/Controls.tsx` 新增两个通用组件（`EmptyState` 原样保留，共 9 个导出）：
+
+```tsx
+export function LoadingState({ text = '加载中…' }: { text?: string }) {
+  // 转圈 + 一行说明；刻意不用骨架屏，避免骨架→内容的布局跳动
+}
+export function ErrorState({ title = '加载失败', desc, onRetry }: { title?: string; desc: string; onRetry?: () => void }) {
+  // rose-500 标题 + muted 说明 + btn-apple-ghost「重试」按钮
+}
+```
+
+各页统一改成三态判定，**关键点是判断「手上有没有数据」而不是「筛选后有没有数据」**：
+
+```tsx
+{phase === 'loading' && !rows.length ? <LoadingState text="正在加载…" />
+ : phase === 'error' && !rows.length ? <ErrorState desc="…" onRetry={() => void load()} />
+ : !rows.length ? <EmptyState … />
+ : <table>…</table>}
+```
+
+成功 `setPhase('ok')`；失败 `setPhase((p) => (p === 'ok' ? 'ok' : 'error'))`——**一旦成功过就一直算 ok**，轮询/翻页偶发失败时保留旧数据静默，不闪空也不弹错误页。
+
+### 4.35.3 落地清单（9 个文件）
+
+| 文件 | 状态变量 | 说明 |
+| --- | --- | --- |
+| `pages/Groups.tsx` | `phase` | 站点列表 |
+| `pages/Accounts.tsx` | `phase` | 账号池，`load` 里 `setSelected({})` 之后置 ok |
+| `pages/Models.tsx` | `phase` | 判定用 `!rows.length`（不是 `!filtered.length`），否则筛选后为空会被误判为仍在加载 |
+| `pages/Pool.tsx` | `phase` | 顶部额外加一条 `phase === 'error'` 的横幅（整页数据都没取到时所有卡片都是空值，光靠表格空态不够） |
+| `pages/Checkin.tsx` | `sitesPhase` | 只覆盖站点表格；`loadStatus` / `loadAutoExtras` 是旁路数据，失败不阻塞主表 |
+| `pages/Logs.tsx` | `matrixPhase` / `trendPhase` / `callsPhase` | 三个 tab 各自独立，切 tab 时不会互相污染 |
+| `pages/CallHistory.tsx` | `failed` 布尔 | 本来就是 `loading` + 只能 toast，补一个 `failed` 即可；`reqId` 竞态守卫照旧 |
+| `pages/Clients.tsx` | `phase` | 扫描本机客户端要读磁盘，慢 |
+| `pages/Subscriptions.tsx` | `phase` | 占位放在 `xl:col-span-2` 里，不破坏两列栅格 |
+
+### 4.35.4 验收
+
+| 项 | 结果 |
+| --- | --- |
+| `cd desktop && npm run build`（tsc + vite） | 通过，2252 modules，index 354.23 kB / gzip 100.81 kB，charts 449.09 kB / gzip 131.91 kB（无增长，说明没引入新依赖） |
+| `gw-cli check` | `配置 OK：16532 组，3230 个模型名，入口密钥 已设置` |
+| `gw-cli roundtrip` | `往返差异 0 处` |
+| dev 页 `localhost:5178` 目视 | 首屏、概览、订阅池均正常；控制台仅 dev 源无 `rg.key` 导致的 401/403 噪音 |
+| CI（上一提交 `bc3967ad`） | run #92 id=49018518619 → **success** |
+
+### 4.35.5 遗留
+
+- `pages/Ecosystem.tsx` 的 Library / Memory / Artifacts / Ledger 四块仍是 `handleErr` → toast 模式（会弹一次 toast 但列表直接空）。它每次切 tab 才拉一次、且是低频后台页，优先级低于主列表，留待下一轮。
+- `pages/Settings.tsx` 多为表单式局部状态（保存按钮自带成败反馈），不需要列表三态。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

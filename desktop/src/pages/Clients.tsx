@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Copy, Plug, RefreshCw, Terminal, Unplug } from 'lucide-react';
 import { api, post } from '../lib/api';
-import { Pill } from '../components/Controls';
+import { ErrorState, LoadingState, Pill } from '../components/Controls';
 import type { ClientInfo, ClientsListResponse } from '../types';
 
 export function ClientsPage({
@@ -13,12 +13,16 @@ export function ClientsPage({
 }) {
   const [data, setData] = useState<ClientsListResponse | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  /** 'loading' | 'ok' | 'error'：扫描本机客户端要读磁盘，慢的时候别显示成「一个都没检测到」 */
+  const [phase, setPhase] = useState<'loading' | 'ok' | 'error'>('loading');
 
   const load = useCallback(async () => {
     try {
       const r = await api<ClientsListResponse>('/api/clients');
       setData(r);
+      setPhase('ok');
     } catch (e: any) {
+      setPhase((p) => (p === 'ok' ? 'ok' : 'error'));
       onToast(e?.message || '扫描本机客户端失败', 'bad');
     }
   }, [onToast]);
@@ -95,6 +99,15 @@ export function ClientsPage({
       </div>
 
       <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
+        {phase === 'loading' && !(data?.clients || []).length ? (
+          <div className="md:col-span-2">
+            <LoadingState text="正在扫描本机客户端…" />
+          </div>
+        ) : phase === 'error' && !(data?.clients || []).length ? (
+          <div className="md:col-span-2">
+            <ErrorState desc="本机客户端列表没能取到，检查网关是否可达。" onRetry={() => void load()} />
+          </div>
+        ) : null}
         {(data?.clients || []).map((c) => (
           <div key={c.id} className="glass flex flex-col justify-between gap-3 rounded-2xl p-4">
             <div className="space-y-2">

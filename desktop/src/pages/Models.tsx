@@ -3,7 +3,7 @@ import { Check, Copy, Play, Search, Star } from 'lucide-react';
 import { api, getEntryKey, post } from '../lib/api';
 import { fmtInt, fmtMs } from '../lib/format';
 import type { ModelRow } from '../types';
-import { AppleCheckbox, EmptyState, Pill, SegmentedControl } from '../components/Controls';
+import { AppleCheckbox, EmptyState, ErrorState, LoadingState, Pill, SegmentedControl } from '../components/Controls';
 
 const FAMILIES = [
   { value: '', label: '全部' },
@@ -31,6 +31,8 @@ export function ModelsPage({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, { ok: boolean; ms: number; msg: string }>>({});
+  /** 'loading' | 'ok' | 'error'：模型清单首次加载要拉 20 万条，慢的时候别显示「没有匹配的模型」 */
+  const [phase, setPhase] = useState<'loading' | 'ok' | 'error'>('loading');
 
   const loadModels = useCallback(async () => {
     try {
@@ -40,8 +42,9 @@ export function ModelsPage({
       ]);
       setRows(mRes.data || []);
       setExposedList(eRes.exposed_models || []);
+      setPhase('ok');
     } catch {
-      /* ignore */
+      setPhase((p) => (p === 'ok' ? 'ok' : 'error'));
     }
   }, []);
 
@@ -153,7 +156,11 @@ export function ModelsPage({
 
       <div className="apple-card overflow-hidden">
         <div className="max-h-[calc(100vh-205px)] overflow-auto">
-          {!filtered.length ? (
+          {phase === 'loading' && !rows.length ? (
+            <LoadingState text="正在加载模型清单…" />
+          ) : phase === 'error' && !rows.length ? (
+            <ErrorState desc="模型清单没能取到，稍后重试或检查网关状态。" onRetry={() => void loadModels()} />
+          ) : !filtered.length ? (
             <EmptyState title="没有匹配的模型" desc="换个关键词或调整过滤条件" />
           ) : (
             <table className="w-full border-collapse text-[12.5px]">

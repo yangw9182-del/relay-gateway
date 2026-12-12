@@ -15,7 +15,7 @@ import {
 import { api, getEntryKey, post } from '../lib/api';
 import { fmtCompact, fmtInt, fmtMs } from '../lib/format';
 import type { AccountPoolRow } from '../types';
-import { AppleCheckbox, AppleSwitch, EmptyState, Pill, SegmentedControl, StatCard } from '../components/Controls';
+import { AppleCheckbox, AppleSwitch, EmptyState, ErrorState, LoadingState, Pill, SegmentedControl, StatCard } from '../components/Controls';
 import { ArmButton } from '../components/Interactions';
 import type { SheetConfig } from '../components/SheetModal';
 
@@ -41,6 +41,8 @@ export function AccountsPage({
   const [offset, setOffset] = useState(0);
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [busyBatch, setBusyBatch] = useState(false);
+  /** 'loading' | 'ok' | 'error'：首屏请求在飞时不要显示「没有匹配的账号」 */
+  const [phase, setPhase] = useState<'loading' | 'ok' | 'error'>('loading');
   const limit = 100;
 
   const load = useCallback(async () => {
@@ -60,8 +62,9 @@ export function AccountsPage({
       if (d.summary) setSummary(d.summary);
       setRows(d.data || []);
       setSelected({});
+      setPhase('ok');
     } catch {
-      /* ignore */
+      setPhase((p) => (p === 'ok' ? 'ok' : 'error'));
     }
   }, [offset, status, tier, q]);
 
@@ -316,7 +319,11 @@ export function AccountsPage({
         </div>
 
         <div className="max-h-[calc(100vh-355px)] overflow-auto">
-          {!rows.length ? (
+          {phase === 'loading' && !rows.length ? (
+            <LoadingState text="正在加载账号池…" />
+          ) : phase === 'error' && !rows.length ? (
+            <ErrorState desc="账号池没能取到，检查网关是否可达、入口密钥是否有效。" onRetry={() => void load()} />
+          ) : !rows.length ? (
             <EmptyState title="没有匹配的账号" desc="放宽筛选或更换关键词试试" />
           ) : (
             <table className="w-full border-collapse text-[12.5px]">

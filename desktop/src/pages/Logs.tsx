@@ -15,7 +15,7 @@ import {
 import { api, post } from '../lib/api';
 import { fmtCompact, fmtHm, fmtInt, fmtMs, pct } from '../lib/format';
 import type { CallItem, MatrixRow, TokenTrendResponse } from '../types';
-import { EmptyState, Pill, SegmentedControl, StatCard } from '../components/Controls';
+import { EmptyState, ErrorState, LoadingState, Pill, SegmentedControl, StatCard } from '../components/Controls';
 import { CallsTable } from '../components/CallsTable';
 import { SlideToConfirm } from '../components/Interactions';
 
@@ -32,6 +32,10 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
   const [liveSummary, setLiveSummary] = useState<any>(null);
   const [paused, setPaused] = useState(false);
   const [askClear, setAskClear] = useState(false);
+  /** 三个 tab 各自的三态：首屏在拉的时候不能显示「暂无数据」 */
+  const [matrixPhase, setMatrixPhase] = useState<'loading' | 'ok' | 'error'>('loading');
+  const [trendPhase, setTrendPhase] = useState<'loading' | 'ok' | 'error'>('loading');
+  const [callsPhase, setCallsPhase] = useState<'loading' | 'ok' | 'error'>('loading');
 
   const loadCalls = useCallback(async () => {
     try {
@@ -42,8 +46,10 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
       const d = await api<{ calls: CallItem[]; summary?: any }>(`/api/calls?${qs.toString()}`);
       setLiveCalls(d.calls || []);
       setLiveSummary(d.summary || null);
+      setCallsPhase('ok');
     } catch {
-      /* fallback to props.calls */
+      // 失败时保留旧数据（轮询场景下别闪空），只在还没有数据时标记错误
+      setCallsPhase((p) => (p === 'ok' ? 'ok' : 'error'));
     }
   }, [callFilter, callProto, callQ]);
 
@@ -51,8 +57,9 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
     try {
       const d = await api<{ rows: MatrixRow[] }>('/api/stats/matrix?win=' + win);
       setMatrix(d.rows || []);
+      setMatrixPhase('ok');
     } catch {
-      /* ignore */
+      setMatrixPhase((p) => (p === 'ok' ? 'ok' : 'error'));
     }
   }, [win]);
 
@@ -72,8 +79,9 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
     try {
       const d = await api<TokenTrendResponse>(`/api/stats/tokentrend?win=${winSecs}&pts=48`);
       setTrend(d);
+      setTrendPhase('ok');
     } catch {
-      /* ignore */
+      setTrendPhase((p) => (p === 'ok' ? 'ok' : 'error'));
     }
   }, [win]);
 
@@ -271,7 +279,11 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
               </label>
             </div>
             <div className="max-h-[360px] overflow-auto">
-              {!filteredMatrix.length ? (
+              {matrixPhase === 'loading' && !matrix.length ? (
+                <LoadingState text="正在汇总矩阵数据…" />
+              ) : matrixPhase === 'error' && !matrix.length ? (
+                <ErrorState desc="站点 × 模型矩阵没能取到。" onRetry={() => void loadMatrix()} />
+              ) : !filteredMatrix.length ? (
                 <EmptyState title="暂无矩阵明细" desc="尝试切换 7 天或 30 天时间窗" />
               ) : (
                 <table className="w-full border-collapse text-[12.5px]">
@@ -321,7 +333,11 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
               <p className="text-[11.5px] text-muted">自动继承历史 stats_history.json 与本次运行增量</p>
             </div>
             <div className="h-[300px] p-4">
-              {!trendData.length ? (
+              {trendPhase === 'loading' && !trendData.length ? (
+                <LoadingState text="正在加载 Token 趋势…" />
+              ) : trendPhase === 'error' && !trendData.length ? (
+                <ErrorState desc="Token 趋势数据没能取到。" onRetry={() => void loadTrend()} />
+              ) : !trendData.length ? (
                 <EmptyState title="暂无 Token 消耗趋势" desc="切换 7 天或 30 天查看历史趋势" />
               ) : (
                 <ResponsiveContainer width="100%" height="100%">
@@ -476,7 +492,13 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
               </div>
             )}
             <div className="max-h-[calc(100vh-340px)] overflow-auto">
-              <CallsTable rows={filteredCalls} />
+              {callsPhase === 'loading' && !filteredCalls.length ? (
+                <LoadingState text="正在加载调用流水…" />
+              ) : callsPhase === 'error' && !filteredCalls.length ? (
+                <ErrorState desc="调用流水没能取到。" onRetry={() => void loadCalls()} />
+              ) : (
+                <CallsTable rows={filteredCalls} />
+              )}
             </div>
           </div>
         </div>

@@ -4,7 +4,7 @@ import { Bar, BarChart, CartesianGrid, Cell, ResponsiveContainer, Tooltip, XAxis
 import { api, getEntryKey, post } from '../lib/api';
 import { fmtClock, fmtCompact, fmtInt, fmtMs } from '../lib/format';
 import type { ProxyStateResponse } from '../types';
-import { EmptyState, Pill, SegmentedControl, StatCard } from '../components/Controls';
+import { EmptyState, ErrorState, LoadingState, Pill, SegmentedControl, StatCard } from '../components/Controls';
 import { LocalProxyForwardCard } from '../components/AdvancedPanels';
 
 export function PoolPage({
@@ -19,6 +19,8 @@ export function PoolPage({
   onAskKey: () => void;
 }) {
   const [data, setData] = useState<ProxyStateResponse | null>(null);
+  /** 'loading' | 'ok' | 'error'：代理池首屏加载慢，别让「暂无可用样本」冒充「还在拉」 */
+  const [phase, setPhase] = useState<'loading' | 'ok' | 'error'>('loading');
   const [target, setTarget] = useState('20');
   const [busyFetch, setBusyFetch] = useState(false);
   const [busyVerify, setBusyVerify] = useState(false);
@@ -49,8 +51,9 @@ export function PoolPage({
       ]);
       setData(d);
       if (t?.pool_cn_target != null) setTarget(String(t.pool_cn_target));
+      setPhase('ok');
     } catch {
-      /* ignore */
+      setPhase((p) => (p === 'ok' ? 'ok' : 'error'));
     }
   }, []);
 
@@ -187,6 +190,18 @@ export function PoolPage({
 
   return (
     <div className="space-y-4">
+      {phase === 'error' && (
+        // 首屏没拉到代理池数据：给出明确原因 + 重试，而不是一张全空的卡片
+        <div className="apple-card flex flex-wrap items-center justify-between gap-3 border-rose-500/30 px-4 py-3">
+          <div>
+            <b className="text-[13px] font-semibold text-rose-500/90">代理池状态未能加载</b>
+            <p className="text-[11.5px] text-muted">检查网关是否可达、入口密钥是否有效，或稍后重试。</p>
+          </div>
+          <button type="button" className="btn-apple-ghost" onClick={() => void load()}>
+            重试
+          </button>
+        </div>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-[20px] font-bold tracking-tight text-ink">代理出口池</h1>
@@ -469,7 +484,11 @@ export function PoolPage({
           )}
         </div>
         <div className="max-h-[380px] overflow-auto">
-          {!(data?.samples || []).length ? (
+          {phase === 'loading' && !(data?.samples || []).length ? (
+            <LoadingState text="正在加载代理池样本…" />
+          ) : phase === 'error' && !(data?.samples || []).length ? (
+            <ErrorState desc="代理池样本没能取到。" onRetry={() => void load()} />
+          ) : !(data?.samples || []).length ? (
             <EmptyState title="代理池暂无可用样本" desc="点击右上角「拉取新出口」后测速入库" />
           ) : (
             <table className="w-full border-collapse text-[12.5px]">

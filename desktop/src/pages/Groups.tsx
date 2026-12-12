@@ -3,7 +3,7 @@ import { ChevronRight, Plus } from 'lucide-react';
 import { api, getEntryKey, post } from '../lib/api';
 import { fmtInt, pct } from '../lib/format';
 import type { GroupRow } from '../types';
-import { AppleCheckbox, EmptyState, Pill, SegmentedControl } from '../components/Controls';
+import { AppleCheckbox, EmptyState, ErrorState, LoadingState, Pill, SegmentedControl } from '../components/Controls';
 import { GroupBulkSyncCard } from '../components/AdvancedPanels';
 
 export function GroupsPage({
@@ -26,6 +26,8 @@ export function GroupsPage({
   const [total, setTotal] = useState(0);
   const [rows, setRows] = useState<GroupRow[]>([]);
   const [showAdd, setShowAdd] = useState(false);
+  /** 'loading' | 'ok' | 'error'：区分「还在拉」「确实没有」「拉失败了」，别都显示成空列表 */
+  const [phase, setPhase] = useState<'loading' | 'ok' | 'error'>('loading');
   const [nId, setNId] = useState('');
   const [nPath, setNPath] = useState('');
   const [nBase, setNBase] = useState('');
@@ -50,8 +52,9 @@ export function GroupsPage({
       const d = await api<{ total: number; data: GroupRow[] }>('/api/groups?' + qs.toString());
       setTotal(d.total || 0);
       setRows(d.data || []);
+      setPhase('ok');
     } catch {
-      /* ignore */
+      setPhase((p) => (p === 'ok' ? 'ok' : 'error'));
     }
   }, [offset, query, alive, enabled, tier]);
 
@@ -189,7 +192,14 @@ export function GroupsPage({
 
       <div className="apple-card overflow-hidden">
         <div className="max-h-[calc(100vh-225px)] overflow-auto">
-          {!rows.length ? (
+          {phase === 'loading' && !rows.length ? (
+            <LoadingState text="正在加载站点列表…" />
+          ) : phase === 'error' && !rows.length ? (
+            <ErrorState
+              desc="站点列表没能取到，可能是网关暂时不可达或入口密钥失效。"
+              onRetry={() => void load()}
+            />
+          ) : !rows.length ? (
             <EmptyState title="没有匹配的站点" desc="尝试放宽层级或取消「仅可用」筛选条件" />
           ) : (
             <table className="w-full border-collapse text-[12.5px]">

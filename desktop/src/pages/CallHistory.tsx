@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import { api, getGatewayBase, getEntryKey, post } from '../lib/api';
 import { fmtClock, fmtCompact, fmtInt, fmtMs } from '../lib/format';
-import { AppleCheckbox, AppleSwitch, EmptyState, Pill, SegmentedControl } from '../components/Controls';
+import { AppleCheckbox, AppleSwitch, EmptyState, ErrorState, LoadingState, Pill, SegmentedControl } from '../components/Controls';
 import { CallsTable } from '../components/CallsTable';
 import { SlideToConfirm } from '../components/Interactions';
 import type { CallItem } from '../types';
@@ -61,6 +61,8 @@ function rangeToFrom(key: RangeKey): number | undefined {
 export function CallHistoryPage({ onToast }: { onToast: (m: string, k?: 'ok' | 'warn' | 'bad') => void }) {
   const [data, setData] = useState<HistResponse | null>(null);
   const [loading, setLoading] = useState(false);
+  /** 拉取失败且手上没有旧数据时才显示错误态；有旧数据就静默保留，避免翻页闪空 */
+  const [failed, setFailed] = useState(false);
   const [page, setPage] = useState(0);
   const [range, setRange] = useState<RangeKey>('24h');
   const [onlyFail, setOnlyFail] = useState(false);
@@ -103,8 +105,10 @@ export function CallHistoryPage({ onToast }: { onToast: (m: string, k?: 'ok' | '
         setEnabled(res.enabled);
         setMaxRows(res.config?.max_rows || 50_000);
         setPage(targetPage);
+        setFailed(false);
       } catch (e) {
         if (my !== reqId.current) return;
+        setFailed(true);
         onToast(e instanceof Error ? e.message : '调用历史加载失败', 'bad');
       } finally {
         if (my === reqId.current) setLoading(false);
@@ -388,7 +392,9 @@ export function CallHistoryPage({ onToast }: { onToast: (m: string, k?: 'ok' | '
       {/* 表格 */}
       <div className="apple-card overflow-hidden">
         {loading && !rows.length ? (
-          <div className="grid place-items-center py-16 text-[12px] text-muted">加载中…</div>
+          <LoadingState text="正在加载调用历史…" />
+        ) : failed && !rows.length ? (
+          <ErrorState desc="调用历史没能取到，可能是网关暂时不可达。" onRetry={() => void load(page)} />
         ) : !rows.length ? (
           <EmptyState
             title={enabled ? '当前筛选下没有记录' : '调用历史未开启'}

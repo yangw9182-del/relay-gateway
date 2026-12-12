@@ -244,6 +244,45 @@ export function StatCard({
   );
 }
 
+/**
+ * 列表「三态」的加载态。
+ *
+ * 之前各页只写了 `catch { /* ignore *\/ }` + `EmptyState`，首屏请求还在飞的时候
+ * 用户看到的是「没有匹配的站点」——把「还没加载完」和「确实没有数据」混成一句话，
+ * 用户会以为筛选条件写错了。这里统一给一个轻量占位（不用骨架屏，避免布局跳动）。
+ */
+export function LoadingState({ text = '加载中…' }: { text?: string }) {
+  return (
+    <div className="grid place-items-center gap-2 px-4 py-14 text-center">
+      <span className="h-4 w-4 animate-spin rounded-full border-2 border-hairline border-t-sky-500" />
+      <span className="text-[12px] text-muted">{text}</span>
+    </div>
+  );
+}
+
+/** 列表「三态」的错误态：带重试回调，别让用户只剩刷新整页这一条路 */
+export function ErrorState({
+  title = '加载失败',
+  desc,
+  onRetry,
+}: {
+  title?: string;
+  desc: string;
+  onRetry?: () => void;
+}) {
+  return (
+    <div className="grid place-items-center gap-2 px-4 py-14 text-center">
+      <b className="text-[13px] font-semibold text-rose-500/90">{title}</b>
+      <span className="max-w-sm text-[12px] text-muted">{desc}</span>
+      {onRetry && (
+        <button type="button" className="btn-apple-ghost mt-1 text-[12px]" onClick={onRetry}>
+          重试
+        </button>
+      )}
+    </div>
+  );
+}
+
 export function EmptyState({
   title,
   desc,
