@@ -74,7 +74,15 @@ function useGridStyles() {
   transition: opacity 140ms ease;
   z-index: 5;
 }
+/*
+ * 注意：RGL 2.4 在缩放时给网格项加的是 resizing，不是 react-resizable-resizing
+ * （见 node_modules/react-grid-layout/dist/chunk-VZVKRSIW.js 的 clsx 调用）。
+ * 之前这里只写 legacy 类名，于是「正在缩放」的三条规则全部落空：
+ * handle 不常亮、z-index 不抬、transition 没关 —— 缩放时卡片带着 180ms 补间
+ * 追鼠标，从 n/w 手柄拉时尤其像"漂"。两个类名都写上，兼容新旧版本。
+ */
 .rg-dash .react-grid-item:hover > .react-resizable-handle,
+.rg-dash .react-grid-item.resizing > .react-resizable-handle,
 .rg-dash .react-grid-item.react-resizable-resizing > .react-resizable-handle {
   opacity: 1;
 }
@@ -117,8 +125,12 @@ function useGridStyles() {
 }
 .rg-dash .react-grid-item > .react-resizable-handle-e::after { right: 3px; }
 .rg-dash .react-grid-item > .react-resizable-handle-w::after { left: 3px; }
-/* 拖动/缩放时给出"窗口正在被操作"的强反馈 */
+/* 拖动/缩放时给出"窗口正在被操作"的强反馈。
+   同样要把 resizing（RGL 2.4 的真实类名）和 legacy 的 react-resizable-resizing
+   都列出来，否则缩放中的卡片不会被抬起、也没有描边。
+   注意：本段 CSS 在 TS 模板字符串里，注释中不能出现反引号。 */
 .rg-dash .react-grid-item.react-draggable-dragging,
+.rg-dash .react-grid-item.resizing,
 .rg-dash .react-grid-item.react-resizable-resizing {
   z-index: 30;
   box-shadow: 0 12px 32px rgb(0 0 0 / 0.18);
@@ -134,8 +146,10 @@ function useGridStyles() {
   transition-property: transform;
   container-type: inline-size;
 }
-/* 正在被拖/被缩的那块必须跟手，任何补间都会让它"漂" */
+/* 正在被拖/被缩的那块必须跟手，任何补间都会让它"漂"。
+   RGL 2.4 用 resizing，legacy 用 react-resizable-resizing，两个都覆盖。 */
 .rg-dash .react-grid-item.react-draggable-dragging,
+.rg-dash .react-grid-item.resizing,
 .rg-dash .react-grid-item.react-resizable-resizing {
   transition: none;
 }

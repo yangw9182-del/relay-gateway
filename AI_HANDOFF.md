@@ -2681,6 +2681,116 @@ dev 页（`http://localhost:5178/?gw=http%3A%2F%2F127.0.0.1%3A8788`，连的是 
 页面内 `<style>` 现在只有 RGL 自带（2841）、resizable 自带（1562 / 1930）、Tailwind（86587）、
 本项目注入的 `#rg-grid-tweaks`（6703）五个。
 
+## 4.39 缩放交互反馈失效：RGL 2.4 的类名是 resizing 不是 react-resizable-resizing（优先级 1）
+
+这是一条**看着像样式问题、实际是类名对不上**的隐藏 bug：项目为「四边四角缩放」写的一整套
+视觉反馈（手柄常亮 / 抬 z-index / 描边 / 关掉补间）**在真实缩放时一次都没生效过**，
+因为选择器写的是 react-grid-layout 0.x 时代的 legacy 类名。
+
+### 4.39.1 证据链
+
+**源码层**：`node_modules/react-grid-layout/dist/chunk-VZVKRSIW.js`（offset ≈ 17841）
+
+```js
+className: clsx("react-grid-item", childClassName, className, {
+  static: isStatic,
+  resizing,
+  "react-draggable": isDraggable,
+  "react-draggable-dragging": dragging,
+  dropping: Boolean(droppingPosition),
+  cssTransforms: useCSSTransforms
+})
+```
+
+只有 `resizing` 与 `react-draggable-dragging`，**没有** `react-resizable-resizing`。
+在 `react-grid-layout` 与 `react-resizable` 两个包内全文搜索 `react-resizable-resizing`，
+命中 **0 次**。
+
+**运行时层**：卡片初始类名
+
+```
+["react-grid-item", "overflow-hidden", "react-draggable", "cssTransforms", "react-resizable"]
+```
+
+手动加 legacy 类名 `react-resizable-resizing` 才有 `z-index 30 / transition none / outline solid`；
+手动加真实类名 `resizing` 则**什么都没变**（`z-index auto`、`transition 0.18s transform`、无描边）。
+也就是说这三条规则全部挂在了一个永远不会出现的类名上。
+
+**真实缩放实测**（在 `-se` 手柄上派发 mousedown + 60px 斜向 mousemove，每 10px 采样）：
+
+| dx | 类名 | 宽 | 高 | transition | z-index |
+| --- | --- | --- | --- | --- | --- |
+| 10 | resizing | 424 | 380 | none | 30 |
+| 30 | resizing | 444 | 400 | none | 30 |
+| 60 | resizing | 474 | 430 | none | 30 |
+
+即真实缩放态下类名确实是 `resizing`（修复后 z-index 30 / transition none 都命中）。
+
+### 4.39.2 修复的三处 CSS（`desktop/src/pages/Overview.tsx` 的 `useGridStyles()` 注入样式）
+
+```css
+/* 1. 缩放手柄在缩放中也常亮，不只是 hover */
+.rg-dash .react-grid-item:hover > .react-resizable-handle,
+.rg-dash .react-grid-item.resizing > .react-resizable-handle,
+.rg-dash .react-grid-item.react-resizable-resizing > .react-resizable-handle {
+  opacity: 1;
+}
+
+/* 2. 拖动 / 缩放中的强反馈：抬起 + 描边 + 阴影 */
+.rg-dash .react-grid-item.react-draggable-dragging,
+.rg-dash .react-grid-item.resizing,
+.rg-dash .react-grid-item.react-resizable-resizing {
+  z-index: 30;
+  box-shadow: 0 12px 32px rgb(0 0 0 / 0.18);
+  outline: 1px solid rgb(var(--c-accent) / 0.4);
+  outline-offset: -1px;
+}
+
+/* 3. 缩放中关掉位置补间，卡片才跟手 */
+.rg-dash .react-grid-item.react-draggable-dragging,
+.rg-dash .react-grid-item.resizing,
+.rg-dash .react-grid-item.react-resizable-resizing {
+  transition: none;
+}
+```
+
+三处都同时保留 legacy 类名，向后兼容不花钱。
+
+### 4.39.3 这条 bug 的实际体感
+
+修复前，从 `n` / `w` 手柄往回拉时，卡片带着 `transform 180ms` 的补间去追鼠标 ——
+鼠标已经到位、卡片还在漂；因为 z-index 没抬，拖到别的卡片上方时会被邻居盖住；
+因为没描边，也分不清「我现在动的是哪一块」。用户说的「有些模块缩小放大，看着很别扭」，
+这条至少占一部分。
+
+修复后基线态仍是 `transition: transform 0.18s`、`z-index: auto`、无描边、handle `opacity: 0`；
+加上 `resizing` 立刻变成 `transition: none`、`z-index: 30`、`outline: solid 0.8px`、
+`box-shadow: rgba(0,0,0,0.18) 0 12px 32px`。移除后回到基线。
+
+### 4.39.4 两个容易反复踩的坑
+
+**(a) `useGridStyles()` 的 CSS 写在 TS 模板字符串里，注释中不能出现反引号。**
+本轮一开始在注释里用反引号包裹类名，直接把模板字符串提前闭合，Vite 报
+`Missing semicolon. (78:27)`，`/src/pages/Overview.tsx` 返回 500，整个首页白屏
+（`#root` innerHTML 长度 0）。写了一个 `check_bt.py` 专门校验模板串内
+`backticks == 0 && '${' == 0`，改完模板串跨 L60→L306、长度 7315，通过。
+
+**(b) 带 transition 的属性，加类后必须等 ≥ 300ms 再读计算样式。**
+handle 的 `opacity` 有 `transition: opacity 140ms ease`：加 `resizing` 后立刻读仍是 `0`，
+等 300ms 才是 `1`。这与 §4.38 记的「加类立刻读 computed transform 仍是 identity」是同一个坑。
+**判定交互反馈是否生效，一律 `delayMs ≥ 300` 或走真实鼠标事件。**
+
+### 4.39.5 验收
+
+| 项 | 结果 |
+| --- | --- |
+| `cd desktop && npm run build` | 通过，2252 modules；`index-DBCDakM4.js` 357.17 kB / gzip 102.26 kB（+0.61 kB） |
+| `#rg-grid-tweaks` 注入样式长度 | 6703 → **7315** |
+| 页面 `<style>` 数量 | 5 个（RGL 2841 / resizable 1562 / uplot 1930 / Tailwind 86587 / 本项目 7315） |
+| 模板串内反引号 | 0（`check_bt.py`） |
+| 真实缩放 6 档采样 | 类名恒 `resizing`、`transition: none`、`z-index: 30`、宽高单调跟随 |
+| 首页网格 | 14 块，dashH 2346，前四块 719/719/414/293 |
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
