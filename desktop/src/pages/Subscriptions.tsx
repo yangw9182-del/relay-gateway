@@ -61,13 +61,20 @@ export function SubscriptionsPage({
   }, [load]);
 
   // 自动轮询进行中的浏览器 OAuth / Device Code 会话
+  // 注意依赖只能取「流程 id + 状态」这两个标量：若直接依赖 loginFlow 对象，
+  // 每 2s setLoginFlow 都会产生新引用 → 定时器被反复清掉重建（空转且容易漏拍）。
+  const flowId = loginFlow?.flow_id;
+  const flowStatus = loginFlow?.status;
   useEffect(() => {
-    if (!loginFlow || loginFlow.status !== 'pending') return;
-    const timer = setInterval(async () => {
+    if (!flowId || flowStatus !== 'pending') return;
+    let stopped = false;
+    const tick = async () => {
+      if (document.hidden || stopped) return;
       try {
         const r = await api<{ ok: boolean; flow: LoginFlowStatus }>(
-          `/api/subs/login/${encodeURIComponent(loginFlow.flow_id)}`
+          `/api/subs/login/${encodeURIComponent(flowId)}`
         );
+        if (stopped) return;
         setLoginFlow(r.flow);
         if (r.flow.status === 'done') {
           onToast(`已登录并启用：${r.flow.account_label || r.flow.provider}`);
@@ -78,9 +85,13 @@ export function SubscriptionsPage({
       } catch {
         /* 忽略短暂轮询抖动 */
       }
-    }, 2000);
-    return () => clearInterval(timer);
-  }, [loginFlow, load, onToast]);
+    };
+    const timer = setInterval(() => void tick(), 2000);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [flowId, flowStatus, load, onToast]);
 
   const handleToggleProvider = async (p: SubProviderView, next: boolean) => {
     setBusyId(p.id);

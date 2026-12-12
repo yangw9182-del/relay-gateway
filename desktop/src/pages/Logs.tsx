@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, BarChart3, CheckCircle2, Coins, ListOrdered, Search, XCircle } from 'lucide-react';
 import {
   Area,
@@ -37,6 +37,14 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
   const [trendPhase, setTrendPhase] = useState<'loading' | 'ok' | 'error'>('loading');
   const [callsPhase, setCallsPhase] = useState<'loading' | 'ok' | 'error'>('loading');
 
+  /**
+   * 轮询去重：calls tab 每 3s 拉一次，但绝大多数时候内容没变。
+   * 直接 setState 会让整页（含 recharts）每分钟白跑 20 次渲染，
+   * 这里用「条数 + 首项 + 末项 + summary」当指纹，指纹没变就跳过 setState。
+   * 中间项的状态变化一定会同时改 summary，所以不会漏更新。
+   */
+  const callsSig = useRef('');
+
   const loadCalls = useCallback(async () => {
     try {
       const qs = new URLSearchParams({ limit: '200' });
@@ -44,8 +52,19 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
       if (callProto !== 'all') qs.set('protocol', callProto);
       if (callQ.trim()) qs.set('q', callQ.trim());
       const d = await api<{ calls: CallItem[]; summary?: any }>(`/api/calls?${qs.toString()}`);
-      setLiveCalls(d.calls || []);
-      setLiveSummary(d.summary || null);
+      const next = d.calls || [];
+      const nextSummary = d.summary || null;
+      const sig = JSON.stringify([
+        next.length,
+        next.length ? next[0] : null,
+        next.length ? next[next.length - 1] : null,
+        nextSummary,
+      ]);
+      if (sig !== callsSig.current) {
+        callsSig.current = sig;
+        setLiveCalls(next);
+        setLiveSummary(nextSummary);
+      }
       setCallsPhase('ok');
     } catch {
       // 失败时保留旧数据（轮询场景下别闪空），只在还没有数据时标记错误

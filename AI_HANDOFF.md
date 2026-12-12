@@ -2791,6 +2791,148 @@ handle 的 `opacity` 有 `transition: opacity 140ms ease`：加 `resizing` 后�
 | 真实缩放 6 档采样 | 类名恒 `resizing`、`transition: none`、`z-index: 30`、宽高单调跟随 |
 | 首页网格 | 14 块，dashH 2346，前四块 719/719/414/293 |
 
+## 4.40 前端轮询的两个隐性能耗/竞态（优先级 4）
+
+轮询本身都有 `document.hidden` 守卫，问题在「守卫之后」：拿到一样的数据仍然 setState。
+
+### 4.40.1 Logs.tsx：calls tab 每 3s 无条件重渲染整页
+
+`desktop/src/pages/Logs.tsx` 的 calls tab 每 **3 秒** 拉一次 `/api/calls?limit=200`。
+原来无论数据有没有变都 `setLiveCalls(...) / setLiveSummary(...)`，而这一页同时还挂着
+recharts 的三张图（matrix / tokens），React 每次 setState 都会让整棵树重新 reconcile，
+等于**每分钟 20 次无意义的渲染**——后台没有新调用时纯属白烧 CPU。
+
+改法：用「条数 + 首项 + 末项 + summary」做指纹，指纹没变就跳过 setState。
+
+```tsx
+/**
+ * 轮询去重：calls tab 每 3s 拉一次，但绝大多数时候内容没变。
+ * 直接 setState 会让整页（含 recharts）每分钟白跑 20 次渲染，
+ * 这里用「条数 + 首项 + 末项 + summary」当指纹，指纹没变就跳过 setState。
+ * 中间项的状态变化一定会同时改 summary，所以不会漏更新。
+ */
+const callsSig = useRef('');
+
+const loadCalls = useCallback(async () => {
+  try {
+    const qs = new URLSearchParams({ limit: '200' });
+    if (callFilter === 'fail') qs.set('only_fail', '1');
+    if (callProto !== 'all') qs.set('protocol', callProto);
+    if (callQ.trim()) qs.set('q', callQ.trim());
+    const d = await api<{ calls: CallItem[]; summary?: any }>(`/api/calls?${qs.toString()}`);
+    const next = d.calls || [];
+    const nextSummary = d.summary || null;
+    const sig = JSON.stringify([
+      next.length,
+      next.length ? next[0] : null,
+      next.length ? next[next.length - 1] : null,
+      nextSummary,
+    ]);
+    if (sig !== callsSig.current) {
+      callsSig.current = sig;
+      setLiveCalls(next);
+      setLiveSummary(nextSummary);
+    }
+    setCallsPhase('ok');
+  } catch {
+    // 失败时保留旧数据（轮询场景下别闪空），只在还没有数据时标记错误
+    setCallsPhase((p) => (p === 'ok' ? 'ok' : 'error'));
+  }
+}, [callFilter, callProto, callQ]);
+```
+
+**为什么指纹取这三项就够**：`/api/calls` 是按时间倒序的固定窗口（limit 200）。
+新调用一定进首项 → 首项变；有调用被挤出窗口 → 末项变或条数变；
+窗口内某条记录的耗时/状态回填，后端一定会同时更新 `summary`（成功/失败计数、均值）。
+所以「条数 + 首项 + 末项 + summary」四项合起来，任何可见变化都跑不掉。
+
+**注意 `useRef` 要加到 import**：`import { useCallback, useEffect, useMemo, useRef, useState } from 'react';`
+
+### 4.40.2 Subscriptions.tsx：OAuth 轮询定时器每 2s 被清掉重建
+
+`desktop/src/pages/Subscriptions.tsx` 原来这样写：
+
+```tsx
+useEffect(() => {
+  if (!loginFlow || loginFlow.status !== 'pending') return;
+  const timer = setInterval(async () => {
+    const r = await api(...);
+    setLoginFlow(r.flow);       // ← 每次都是新对象引用
+  }, 2000);
+  return () => clearInterval(timer);
+}, [loginFlow, ...]);           // ← 依赖的是对象
+```
+
+两个毛病叠在一起：
+
+1. **依赖对象 → 定时器自毁**：每次 `setLoginFlow(r.flow)` 都产生新引用，effect 立刻重跑，
+   旧 interval 被 `clearInterval`，新 interval 从 0 开始重新计时。结果是「轮询永远在重置」，
+   网络慢的时候还会漏拍。
+2. **`async` 回调无法在卸载后停下**：`clearInterval` 只能阻止下一次触发，已经在飞的
+   `await` 回来后照样 `setLoginFlow` / `onToast` → setState-after-unmount。
+
+改法：依赖只取两个**标量**（`flow_id` + `status`），回调里加 `stopped` 守卫。
+
+```tsx
+// 自动轮询进行中的浏览器 OAuth / Device Code 会话
+// 注意依赖只能取「流程 id + 状态」这两个标量：若直接依赖 loginFlow 对象，
+// 每 2s setLoginFlow 都会产生新引用 → 定时器被反复清掉重建（空转且容易漏拍）。
+const flowId = loginFlow?.flow_id;
+const flowStatus = loginFlow?.status;
+useEffect(() => {
+  if (!flowId || flowStatus !== 'pending') return;
+  let stopped = false;
+  const tick = async () => {
+    if (document.hidden || stopped) return;
+    try {
+      const r = await api<{ ok: boolean; flow: LoginFlowStatus }>(
+        `/api/subs/login/${encodeURIComponent(flowId)}`
+      );
+      if (stopped) return;
+      setLoginFlow(r.flow);
+      if (r.flow.status === 'done') {
+        onToast(`已登录并启用：${r.flow.account_label || r.flow.provider}`);
+        void load();
+      } else if (r.flow.status === 'error') {
+        onToast(r.flow.error || '登录失败', 'bad');
+      }
+    } catch {
+      /* 忽略短暂轮询抖动 */
+    }
+  };
+  const timer = setInterval(() => void tick(), 2000);
+  return () => {
+    stopped = true;
+    clearInterval(timer);
+  };
+}, [flowId, flowStatus, load, onToast]);
+```
+
+`flowStatus` 从 `pending` 变成 `done/error` 时依赖变化 → effect 重跑 → 因为不再满足
+`flowStatus !== 'pending'` 直接 return，定时器自然停掉，**不需要额外手动 clear**。
+
+### 4.40.3 验收
+
+| 项 | 结果 |
+| --- | --- |
+| `cd desktop && npx tsc --noEmit` | 无输出，exit 0 |
+| `cd desktop && npm run build` | 通过；`index-CPv82Yqa.js` **357.37 kB / gzip 102.34 kB**（§4.39 为 357.17 / 102.26，+0.20 kB） |
+| 其余 chunk | react 0.06 / icons 42.26 / grid 211.66 / charts 449.09 / css 71.62，全部未变 |
+| dev server `/src/pages/Logs.tsx` | 200 |
+| dev server `/src/pages/Subscriptions.tsx` | 200 |
+
+### 4.40.4 顺带确认（本轮扫描结论，供后续复用）
+
+- 全站 `setInterval` 只有 5 处：`App.tsx`（pollMs 默认 10s）、`lib/motion.ts`（visibilitychange
+  监听，不是定时器）、`Logs.tsx`（3s，已去重）、`Overview.tsx`（30s，已 deps 懒加载 + hidden 守卫）、
+  `Subscriptions.tsx`（2s，本轮修好）。**没有别的裸轮询。**
+- 空 `catch(() => {})` 仅 4 处：`Checkin.tsx:285,299`、`Overview.tsx:366,371`，全是轮询容错，
+  语义正确（保留旧数据不闪空），可以在后续轮次补一句注释说明意图。
+- 布局连续性七档实测（把 `.rg-dash` 父元素 width 依次设 1200/1100/1000/900/800/760/720，
+  每档等 420ms）：行分布恒为 `[1,1,2,2,2,3,1,2]`（14 块），首行宽度严格线性
+  （1200→1200, 1000→1000, 720→720；第二行 695 / 578 / 415）——四断点共用 12 栅格，
+  「整列重排」的跳档确实不存在。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
