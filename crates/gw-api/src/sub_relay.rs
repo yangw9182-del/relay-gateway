@@ -192,19 +192,42 @@ pub(crate) async fn try_dispatch_subscription(
             "trae" => {
                 let base = base_override.unwrap_or_else(|| TRAE_AGENT_HOST.into());
                 let url = format!("{}{TRAE_EP_LLM_CHAT}", base.trim_end_matches('/'));
-                let dev = if let Some(existing) = acct.device.clone() {
-                    existing
-                } else {
-                    let generated = generate_synthetic_device_credential(TRAE_IDE_VERSION).expect("dev");
-                    acct.device = Some(generated.clone());
-                    let _ = ctx.subs.upsert_account("trae", acct.clone(), false);
-                    generated
+                // 设备凭据要现场生成时会走 OsRng + PKCS#8 编码，受限沙箱/熵源不足时可能失败。
+                // 旧代码用 expect 直接 panic —— 一个账号缺设备凭据就能把整个网关打崩。
+                // 这里转成一次普通的上游错误：计入 last_err 后走重试/换号逻辑，客户端拿到 500。
+                let dev = match acct.device.clone() {
+                    Some(existing) => Ok(existing),
+                    None => generate_synthetic_device_credential(TRAE_IDE_VERSION).inspect(|generated| {
+                        acct.device = Some(generated.to_owned());
+                        let _ = ctx.subs.upsert_account("trae", acct.clone(), false);
+                    }),
                 };
-                let uid = acct.user_id.as_deref().unwrap_or("");
-                let (req_headers, trae_body, rev) =
-                    prepare_trae_chat_request_ext(&clean_body, &acct.access_token, uid, &dev, seed, aggressive, true);
-                rev_alias = rev;
-                call_trae(&client, &url, req_headers, trae_body, &real_model, upstream_stream, rev_alias.clone()).await
+                match dev {
+                    Ok(dev) => {
+                        let uid = acct.user_id.as_deref().unwrap_or("");
+                        let (req_headers, trae_body, rev) = prepare_trae_chat_request_ext(
+                            &clean_body,
+                            &acct.access_token,
+                            uid,
+                            &dev,
+                            seed,
+                            aggressive,
+                            true,
+                        );
+                        rev_alias = rev;
+                        call_trae(
+                            &client,
+                            &url,
+                            req_headers,
+                            trae_body,
+                            &real_model,
+                            upstream_stream,
+                            rev_alias.clone(),
+                        )
+                        .await
+                    }
+                    Err(e) => Err((500, format!("生成设备凭据失败: {e}"))),
+                }
             }
             "codex" => {
                 let base = base_override.unwrap_or_else(|| CODEX_BASE_URL.into());
@@ -526,7 +549,11 @@ pub async fn probe_11128(
     let (step1_ok, step2_ok) = match provider {
         "trae" => {
             let url = format!("{}{TRAE_EP_LLM_CHAT}", acct.base_url_override.as_deref().or(prov_base.as_deref()).unwrap_or(TRAE_AGENT_HOST).trim_end_matches('/'));
-            let dev = acct.device.clone().unwrap_or_else(|| generate_synthetic_device_credential(TRAE_IDE_VERSION).expect("dev"));
+            // 探测函数本身返回 Result，生成失败直接上抛成探测错误，不要 panic
+            let dev = match acct.device.clone() {
+                Some(d) => d,
+                None => generate_synthetic_device_credential(TRAE_IDE_VERSION)?,
+            };
             let uid = acct.user_id.as_deref().unwrap_or("");
             let (h1, b1, _) = prepare_trae_chat_request_ext(&minimal_body, &acct.access_token, uid, &dev, 0, false, false);
             let (h2, b2, _) = prepare_trae_chat_request_ext(&tools_body, &acct.access_token, uid, &dev, 0, false, true);

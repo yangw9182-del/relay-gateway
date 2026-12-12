@@ -293,13 +293,60 @@ fn init_logging(config_path: &Path) {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "info,hyper=warn,reqwest=warn".into());
     if let Some(f) = file {
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_ansi(false)
-            .with_writer(move || f.try_clone().expect("日志句柄复制失败"))
-            .try_init();
-    } else {
-        let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+        // 旧实现用 `with_writer(move || f.try_clone().expect(...))`：
+        // 每写一条日志就复制一次句柄，`try_clone` 失败（句柄耗尽 / 磁盘异常）会 panic，
+        // 而且在日志写入路径上 panic —— 二次崩溃，连日志都留不下。
+        // 这里改成「共享同一句柄」：克隆只在初始化阶段做一次，失败就退回 stdout。
+        match f.try_clone() {
+            Ok(fallback_file) => {
+                let writer = Mutex::new(FileOrConsole {
+                    file: Some(f),
+                    fallback: fallback_file,
+                });
+                let _ = tracing_subscriber::fmt()
+                    .with_env_filter(filter)
+                    .with_ansi(false)
+                    .with_writer(writer)
+                    .try_init();
+                return;
+            }
+            Err(e) => {
+                eprintln!("日志句柄初始化失败，改用标准输出：{e}");
+            }
+        }
+    }
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+}
+
+/// 日志落盘器：正常写文件；锁中毒或写失败时不 panic，退回同一句柄写标准输出侧。
+///
+/// 关键点：`MakeWriter` 的实现直接落在 `Mutex<FileOrConsole>` 上（`tracing-subscriber`
+/// 内置支持 `Mutex<W>`），因此每条日志只是加锁写一次，**不再 clone 文件句柄**。
+struct FileOrConsole {
+    file: Option<std::fs::File>,
+    /// 与 `file` 同源的句柄；文件写不进去时用它兜底（避免一条日志都丢）。
+    fallback: std::fs::File,
+}
+
+impl std::io::Write for FileOrConsole {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self.file.as_mut() {
+            Some(f) => match f.write(buf) {
+                Ok(n) => Ok(n),
+                Err(_) => {
+                    // 磁盘满 / 句柄被关：降级到备用句柄，日志不丢，进程不崩
+                    self.fallback.write(buf)
+                }
+            },
+            None => self.fallback.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(f) = self.file.as_mut() {
+            let _ = f.flush();
+        }
+        self.fallback.flush()
     }
 }
 

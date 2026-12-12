@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -373,8 +374,15 @@ pub struct BulkImportItem {
 pub fn parse_bulk_clipboard_text(raw: &str) -> Vec<BulkImportItem> {
     let mut out = Vec::new();
     let mut current_url: Option<String> = None;
-    let url_re = regex::Regex::new(r#"https?://[^\s"'`<>]+"#).unwrap();
-    let key_re = regex::Regex::new(r#"(?:sk-[A-Za-z0-9._-]{12,}|AIza[0-9A-Za-z_-]{20,}|sess-[A-Za-z0-9._-]{12,}|ck_[A-Za-z0-9._-]{12,})"#).unwrap();
+    // 正则字面量是编译期常量，只会编译成功；但旧写法每次调用都重建两个 Regex，
+    // 粘贴上千行 Key 时纯属白烧 CPU。这里用 OnceLock 全进程只编译一次。
+    static URL_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static KEY_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let url_re = URL_RE.get_or_init(|| regex::Regex::new(r#"https?://[^\s"'`<>]+"#).expect("URL 正则字面量"));
+    let key_re = KEY_RE.get_or_init(|| {
+        regex::Regex::new(r#"(?:sk-[A-Za-z0-9._-]{12,}|AIza[0-9A-Za-z_-]{20,}|sess-[A-Za-z0-9._-]{12,}|ck_[A-Za-z0-9._-]{12,})"#)
+            .expect("KEY 正则字面量")
+    });
 
     for line in raw.lines() {
         let trimmed = line.trim();

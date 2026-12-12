@@ -2060,10 +2060,12 @@ impl SubStore {
                 acct.expires_at = Some(now + 3600);
             }
             "trae" => {
-                let dev = acct
-                    .device
-                    .clone()
-                    .unwrap_or_else(|| trae_auth::generate_synthetic_device_credential(TRAE_IDE_VERSION).expect("dev"));
+                // 生成设备凭据可能因熵源/PEM 失败：本函数返回 Result，用 ? 上抛即可，
+                // 不能 expect —— token 刷新是后台常驻任务，panic 会连带打掉整个 runtime 线程。
+                let dev = match acct.device.clone() {
+                    Some(d) => d,
+                    None => trae_auth::generate_synthetic_device_credential(TRAE_IDE_VERSION)?,
+                };
                 let (at, new_rt, uid) = trae_auth::refresh_trae_token(&client, &rt, &dev).await?;
                 acct.access_token = at;
                 if let Some(r) = new_rt {

@@ -329,11 +329,13 @@ pub fn scan_trae_paths(paths: &[PathBuf]) -> Result<Vec<LocalTraeSession>, Strin
         }
     }
 
-    let default_dev = device_keys
-        .values()
-        .next()
-        .cloned()
-        .unwrap_or_else(|| generate_synthetic_device_credential(TRAE_IDE_VERSION).expect("synthetic dev"));
+    // 本地扫描路径里没有可用设备凭据时才现场造一份。这里不能用 expect：
+    // OsRng / PEM 编码在极端环境（受限沙箱、熵源缺失）下会失败，扫描会话本身
+    // 是可以"少一条降级结果"的只读操作，不该把整个进程带崩。
+    let default_dev = match device_keys.values().next().cloned() {
+        Some(d) => d,
+        None => generate_synthetic_device_credential(TRAE_IDE_VERSION)?,
+    };
 
     for (k, source_app, val) in auth_blobs {
         let Some(mut tok) = find_string_ci(&val, &["token", "accessToken", "access_token", "jwt"]) else {
@@ -751,7 +753,13 @@ pub fn prepare_trae_chat_request_ext(
     if !is_max {
         crate::harness_sanitize::trim_context_window(&mut out, 480_000);
     }
-    let obj = out.as_object_mut().expect("object");
+    // 上游 body 不一定是对象（数组 / 字符串 / null 都能进到这里）：直接 expect 会让
+    // 一个畸形请求把整个进程打崩。就地归一成对象 —— 与 `gw_protocol::chat::as_obj_mut`
+    // 同一语义，畸形体后续会被上游以 400 拒绝，而不是 panic。
+    if !out.is_object() {
+        out = json!({});
+    }
+    let obj = out.as_object_mut().expect("刚置为对象");
     if let Some(Value::Array(msgs)) = obj.get_mut("messages") {
         for m in msgs.iter_mut() {
             if let Some(mo) = m.as_object_mut() {

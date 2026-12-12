@@ -2224,6 +2224,68 @@ min-w-[clamp(1.6rem,7cqi,2rem)]
 
 `cd desktop && npm run build` 通过（10.72s / 2252 modules，`index-B40koZoO.css` 71.30 kB、`index-1nwkVFp3.js` 350.69 kB）。
 
+## 4.34 后台 panic 消除 + 日志写入器止血 + 热路径正则常量化（优先级 3 / D 类）
+
+本轮目标：把「一个畸形输入 / 一次熵源失败就能打崩整个网关」的路径清零。范围只在 Rust 后端，前端不动。
+
+### 4.34.1 全仓 `unwrap/expect` 审计结论
+
+`.rs`（排除 `target/`）共 208 处，去掉 `#[cfg(test)]` 后仅 33 处，按风险分级：
+
+| 级别 | 数量 | 处置 |
+| --- | --- | --- |
+| A 静态正则 / 信号量 / 刚判定必然成功 | 26 | 不改（`expect` 语义就是断言） |
+| B 设备凭据现场生成（`OsRng` + PKCS#8 会失败） | 4 | **全部改 `?` / `match`** |
+| C 真实 panic 风险（畸形上游体、日志写入路径） | 2 | **已修** |
+| D 热路径每次重建 `Regex` | 1 处 2 个 | **改 `OnceLock`** |
+
+### 4.34.2 C 类：两处真 panic
+
+1. `gw-runtime/src/trae_auth.rs` `prepare_trae_chat_request_ext`（约 L754）：
+   原 `out.as_object_mut().expect("object")` —— 上游 body 是数组 / 字符串 / null 时直接 panic。
+   改为就地归一：`if !out.is_object() { out = json!({}); }`，再取 `as_object_mut()`。
+   注意：`gw-runtime` 只依赖 `gw-core`、**不依赖 `gw-protocol`**，所以不能用 `gw_protocol::chat::as_obj_mut`，只能就地写同一语义（畸形体随后被上游 400 拒绝，而不是打崩进程）。
+
+2. `gw-desktop/src/main.rs` `init_logging`：
+   原 `.with_writer(move || f.try_clone().expect("日志句柄复制失败"))` —— 每写一条日志就 clone 一次句柄，失败即 panic，且 panic 发生在日志路径上（二次崩溃，连日志都留不下）。
+   改为初始化时 `try_clone()` 一次，拿到 `Mutex<FileOrConsole>` 作 writer；`FileOrConsole { file: Option<File>, fallback: File }` 实现 `std::io::Write`，写失败静默回退 `fallback`。`tracing-subscriber 0.3.23` 已为 `Mutex<W>` 实现 `MakeWriter`，无需新增依赖。
+
+### 4.34.3 B 类：4 处设备凭据 `expect` → 可恢复错误
+
+`generate_synthetic_device_credential(app_version: &str) -> Result<DeviceCredential, String>`（`trae_auth.rs:144`，内部 `SigningKey::random(&mut OsRng)` + `to_pkcs8_pem`），受限沙箱 / 熵源不足时会返回 `Err`。旧代码四处 `.expect("dev")` 全改成可恢复错误：
+
+| 位置 | 改法 |
+| --- | --- |
+| `gw-api/src/sub_relay.rs`（`try_dispatch_subscription` 的 `"trae"` 分支，约 L198） | `match acct.device.clone() { Some(d)=>Ok(d), None=>generate(..).inspect(|g| { acct.device=Some(g.to_owned()); let _=ctx.subs.upsert_account("trae", acct.clone(), false); }) }`；`Err(e)=>Err((500, format!("生成设备凭据失败: {e}")))`，走 `last_err` + 换号重试 |
+| `gw-api/src/sub_relay.rs` `probe_11128`（约 L553） | `match acct.device.clone() { Some(d)=>d, None=>generate(..)? }`（函数已返回 `Result<Value,String>`） |
+| `gw-runtime/src/subscriptions.rs`（token 刷新路径，约 L2066） | 同上 `match ... None => trae_auth::generate_synthetic_device_credential(TRAE_IDE_VERSION)?`（同文件 L1148 早已是 `?` 写法） |
+| `gw-runtime/src/trae_auth.rs` `scan_trae_paths`（约 L332~336） | `match device_keys.values().next().cloned() { Some(d)=>d, None=>generate(..)? }` |
+
+语义：扫描本地会话 / 探测 / 刷新 token 都是**可降级**操作，失败应该是「少一条结果 / 一次上游错误」，而不是把常驻 runtime 线程打崩。
+
+### 4.34.4 D 类：热路径正则常量化
+
+`gw-api/src/switcher.rs::parse_bulk_clipboard_text` 原每调用一次就 `Regex::new` 两次（url/key），粘贴上千行 Key 纯属白烧 CPU。改为两个 `static OnceLock<regex::Regex>` + `get_or_init`，全进程只编译一次；`expect` 保留（正则字面量编译期常量，编译不过就是代码 bug，属 A 类）。
+
+### 4.34.5 验收
+
+| 项 | 结果 |
+| --- | --- |
+| `cargo check -p gw-api -p gw-runtime -p gw-desktop -p gw-protocol` | exit=0（22.71s → 增量 4.17s） |
+| `cargo test -p gw-api -p gw-runtime` | 50 + 45 passed / 0 failed |
+| `cargo clippy -p gw-api -p gw-runtime` | 仅历史 warning，本轮新代码 0 新增（`sub_relay.rs:200` 的 `map`→`inspect` 已顺手改掉） |
+| `gw-cli check` | `配置 OK：16532 组，3230 个模型名，入口密钥 已设置` |
+| `gw-cli roundtrip` | `往返差异 0 处` |
+| 空载 WS（`--listen 127.0.0.1:8799`，65s） | 80,809,984 B（debug 构建，release 门槛 6,115,328 B 不适用；debug 历史量级 0.4~1.0 MB 的是 release） |
+
+### 4.34.6 本轮改动文件（3 个，纯后端）
+
+- `crates/gw-runtime/src/trae_auth.rs`：C 类归一化 + B 类 `scan_trae_paths`。
+- `crates/gw-runtime/src/subscriptions.rs`：B 类 token 刷新路径。
+- `crates/gw-api/src/sub_relay.rs`：B 类两处（dispatch + probe）。
+- `crates/gw-api/src/switcher.rs`：D 类正则 `OnceLock`。
+- `crates/gw-desktop/src/main.rs`：C 类日志写入器。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
