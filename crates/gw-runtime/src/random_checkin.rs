@@ -20,12 +20,20 @@ const EVE_START_MIN: u32 = 19 * 60;
 const EVE_END_MIN: u32 = 22 * 60 + 30;
 const MIN_SPREAD_MIN: u32 = 5;
 const EVENING_MIN_ACCOUNTS: usize = 5;
+/// 普通失败的最小重试间隔（分钟）。对齐上游 TraeWorkAssistant 的
+/// `FAIL_RETRY_COOLDOWN_SECS = 30 * 60`：结果表无法分类失败原因的平台（如 trae
+/// 无 message），若不加节流，会在「仍有账号未到随机时刻」期间每个 tick 重试一次。
+const FAIL_RETRY_COOLDOWN_MIN: u32 = 30;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RandomCheckinDayRecord {
     pub status: String, // "ok" | "risk_skip" | "failed"
     pub message: String,
     pub hhmm: String,
+    /// 首次记录到这条结果的完整本地时间 `YYYY-MM-DD HH:MM:SS`。
+    /// 旧版本落盘的记录没有这个字段，按空串处理（= 不参与失败节流，宁多勿漏）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub at: String,
 }
 
 fn default_true() -> bool {
@@ -149,6 +157,21 @@ pub fn looks_like_risk_control(msg: &str) -> bool {
         || lower.contains("cf_")
 }
 
+/// 失败记录是否落在重试节流窗口内。
+///
+/// `at` 缺失或解析失败时一律**不节流**（宁多勿漏）；时间戳在未来（时钟回拨）
+/// 也不节流，避免一次系统时间跳变把账号锁死一整天。
+pub fn failed_recently(rec: &RandomCheckinDayRecord) -> bool {
+    if rec.status != "failed" || rec.at.is_empty() {
+        return false;
+    }
+    let Ok(t) = chrono::NaiveDateTime::parse_from_str(&rec.at, "%Y-%m-%d %H:%M:%S") else {
+        return false;
+    };
+    let elapsed = (Local::now().naive_local() - t).num_seconds();
+    elapsed >= 0 && elapsed < (FAIL_RETRY_COOLDOWN_MIN as i64) * 60
+}
+
 impl RandomCheckinStore {
     pub fn open_lazy(cfg_dir: &Path) -> Self {
         let path = cfg_dir.join("random_checkin.json");
@@ -220,8 +243,10 @@ impl RandomCheckinStore {
         if !self.is_enabled() {
             return;
         }
-        let today = Local::now().format("%Y-%m-%d").to_string();
-        let hhmm = Local::now().format("%H:%M").to_string();
+        let now = Local::now();
+        let today = now.format("%Y-%m-%d").to_string();
+        let hhmm = now.format("%H:%M").to_string();
+        let at = now.format("%Y-%m-%d %H:%M:%S").to_string();
         let status = if ok {
             "ok"
         } else if looks_like_risk_control(message) {
@@ -230,17 +255,22 @@ impl RandomCheckinStore {
             "failed"
         };
         let mut cfg = self.get();
-        cfg.records
-            .entry(today)
-            .or_default()
-            .insert(
-                format!("{platform}:{uid}"),
-                RandomCheckinDayRecord {
-                    status: status.into(),
-                    message: message.chars().take(240).collect(),
-                    hhmm,
-                },
-            );
+        let key = format!("{platform}:{uid}");
+        // 保留首次记录的时刻：同一天内重复失败时 `at` 前进，能让节流窗口跟着
+        // 最新一次尝试滚动；但「已经成功」的记录不覆盖，避免把 ok 打回 failed。
+        let prev = cfg.records.get(&today).and_then(|m| m.get(&key));
+        if prev.is_some_and(|r| r.status == "ok" && status != "ok") {
+            return;
+        }
+        cfg.records.entry(today).or_default().insert(
+            key,
+            RandomCheckinDayRecord {
+                status: status.into(),
+                message: message.chars().take(240).collect(),
+                hhmm,
+                at,
+            },
+        );
         let _ = self.save(cfg);
     }
 
@@ -261,6 +291,12 @@ impl RandomCheckinStore {
             }
             if cfg.skip_on_risk_control && rec.status == "risk_skip" {
                 return Some(format!("今日已触发风控，停止重试 ({})", rec.hhmm));
+            }
+            // 失败重试节流：30 分钟内不再重试。结果表无法分类失败原因的平台
+            // （如 trae 没有 message）此前会在「仍有账号未到随机时刻」期间被
+            // 每个 tick 反复拉起来，这条冷却把它们压回 30 分钟一次。
+            if failed_recently(rec) {
+                return Some(format!("失败冷却中，稍后重试 ({})", rec.hhmm));
             }
         }
         if enforce_window {
@@ -289,6 +325,9 @@ impl RandomCheckinStore {
         for sid in site_ids {
             if let Some(rec) = today_map.and_then(|m| m.get(&format!("relay:{sid}"))) {
                 if rec.status == "ok" || (cfg.skip_on_risk_control && rec.status == "risk_skip") {
+                    continue;
+                }
+                if enforce_window && failed_recently(rec) {
                     continue;
                 }
             }
@@ -325,5 +364,38 @@ mod tests {
         assert!(looks_like_risk_control("503 风控前置拦截"));
         assert!(looks_like_risk_control("blocked with code 11128"));
         assert!(!looks_like_risk_control("network reset"));
+    }
+
+    /// 失败重试节流：30 分钟窗口内暂缓，窗口外/缺失/解析失败/未来时间戳都不节流。
+    #[test]
+    fn failed_recently_throttles_only_stale_windows() {
+        let mk = |status: &str, secs_ago: i64| RandomCheckinDayRecord {
+            status: status.into(),
+            message: "网络超时".into(),
+            hhmm: "09:00".into(),
+            at: (Local::now() - chrono::Duration::seconds(secs_ago))
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string(),
+        };
+        assert!(failed_recently(&mk("failed", 60)), "1 分钟前失败应节流");
+        assert!(!failed_recently(&mk("failed", 31 * 60)), "31 分钟前失败应放行");
+        // 时钟回拨导致的未来时间戳不节流
+        assert!(!failed_recently(&mk("failed", -120)));
+        // 已成功/已触发风控不参与失败节流
+        assert!(!failed_recently(&mk("ok", 60)));
+        assert!(!failed_recently(&mk("risk_skip", 60)));
+        // 旧版本记录没有 at 字段 → 不节流（宁多勿漏）
+        let legacy = RandomCheckinDayRecord {
+            status: "failed".into(),
+            message: "x".into(),
+            hhmm: "09:00".into(),
+            at: String::new(),
+        };
+        assert!(!failed_recently(&legacy));
+        let bad = RandomCheckinDayRecord {
+            at: "not-a-time".into(),
+            ..legacy
+        };
+        assert!(!failed_recently(&bad));
     }
 }

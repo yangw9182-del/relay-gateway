@@ -1195,6 +1195,52 @@ gw-cli upstream-check --fetch --md
 
 ---
 
+### 4.22 上游移植第一批：签到失败重试节流（TraeWorkAssistant `random_checkin.rs`）
+
+#### 一、为什么挑这一项
+上游 `classify_path` 判定 TraeWorkAssistant 的 5 个 `contract` 文件需要移植，但其中 4 个在本仓库**没有对应物**（见第四节）。真正能落到我们代码上的只有 `random_checkin.rs` 里那条「失败账号 30 分钟冷却」的纪律 —— 它修的正是我们也在犯的同一个问题：
+
+> `crates/gw-runtime/src/random_checkin.rs::should_skip_now` 之前只看 `status == "ok"` 与 `risk_skip`，普通失败（`failed`）不拦截。于是「今天仍有账号没到随机时刻」这段时间里，`checkin_random_save_or_run` 的 `run_due` 每来一次就把失败账号重新拉起来一次，白打站方接口、也更容易触发风控。
+
+#### 二、改动（`crates/gw-runtime/src/random_checkin.rs`，+85 / -13）
+
+| 位置 | 内容 |
+| --- | --- |
+| 常量 | 新增 `const FAIL_RETRY_COOLDOWN_MIN: u32 = 30;`，注释注明对齐上游 `FAIL_RETRY_COOLDOWN_SECS = 30 * 60` |
+| `RandomCheckinDayRecord` | 新增 `pub at: String`（`YYYY-MM-DD HH:MM:SS`），带 `#[serde(default, skip_serializing_if = "String::is_empty")]`；旧记录没有该字段 → 空串 → 不节流 |
+| 新函数 `failed_recently(&RandomCheckinDayRecord) -> bool` | `status != "failed"` 或 `at` 空/解析失败 → `false`；时间戳在未来（时钟回拨）→ `false`；否则 `0 <= elapsed < 30min` 判真 |
+| `record_outcome` | 写入 `at`；并新增保护：**已 `ok` 的记录不会被后续非 ok 结果打回**（`prev.status == "ok" && status != "ok"` 直接 return） |
+| `should_skip_now` | 在 `risk_skip` 分支之后加一条：`failed_recently(rec)` → `Some("失败冷却中，稍后重试 (HH:MM)")` |
+| `due_relay_sites` | 同样加 `if enforce_window && failed_recently(rec) { continue; }`（中继站点只在窗口内生效） |
+| 单测 | 新增 `failed_recently_throttles_only_stale_windows`：1 分钟前失败→节流；31 分钟前→放行；未来 `-120s`→不节流；`ok`/`risk_skip`→不节流；`at` 空串与 `"not-a-time"`→不节流 |
+
+设计取舍：
+- **宁多勿漏**。老版本落盘的 `random_checkin.json` 没有 `at` 字段，一律按「不节流」处理，避免升级当天把账号静默停掉一整天。
+- **不新增 `fail_kind`**。上游 `is_day_permanent_failure(platform, r)` 依赖 `fail_kind == "permanent_auth"`；我们 `AccountCheckinResult` 没有这个字段，加它要牵动 `admin.rs` 与前端展示，这一轮不做（上游对 trae 这种「无 message 平台」也是靠 `failed_recently` 兜底，所以我们没丢能力）。
+- 时间戳语义按上游：同一天内重复失败时 `at` 会前进，让冷却窗口跟着**最新一次**尝试滚动。
+
+#### 三、验证
+- `cargo test -p gw-runtime` → **43 passed / 0 failed**（含新增单测）。
+- `cargo test --workspace --all-targets` → 43 + 4 + 27 + 22 + 43 passed，**0 failed，EXIT=0**。
+
+#### 四、同批上游项为什么没移植（写清楚，避免以后重复调研）
+
+| 上游改动 | 判定 | 原因 |
+| --- | --- | --- |
+| `api_server/pool.rs::creds_of(uid)` | 不对应 | 本地没有「uid → (jwt, device_id, machine_id)」的账号池结构；凭证直接挂在 `SubAccount` 上随请求取用 |
+| `commands/oauth.rs::device_map_load_checked` | 不对应 | 本地无 `device_map` 设备映射表，也就没有「空基线整表覆写」的风险面 |
+| `commands/workbuddy/credits.rs` 三处 `kv_set` fail-closed | 不对应 | 本地 `workbuddy.rs` 没有 usage 缓存落盘链路（无 `save_account_session_rows_batch` / `workbuddy_usage_official_*`） |
+| `api_server/routes.rs` issue #251（`trae_reconcile` 会话对账） | 不对应 | 本地没有 `reconcile` 模块，也没有「缓存未命中则按真实 session 回查账单」的需求 |
+| `sub_checkin.rs::run_codearts` 的 blocked 二分 | 已等价 | 本地上游那套 `fail_kind` 二分是为了区分「429 限流（终态）」与「5xx/续期 429（可自愈）」，我们直接在 HTTP 层判：`risk_control: st == 429`，语义等价且更严 |
+
+结论：TraeWorkAssistant 这一批的**真实增量就是失败冷却**，其余属于「上游独有的功能/结构，不可平移」。magpie 那一批（ahead 100、协议 97 个文件）同样是「另一套 Go 网关的持续演进」，只能按 `upstream/README.md` 的落点对照表逐项读契约文档，不是一次性移植任务。
+
+#### 五、Magpie 侧本轮的可执行结论
+- 先读五篇契约文档（`docs/subsystems/gateway-routing.md` +408/-59、`gateway-sessions.md` +267/-16、`providers-accounts.md` +159/-34、`agent-wiring.md` +38/-28、`gateway-middleware.md` +3/-3），它们是**语义规范**而非代码，读完后对照我们的 `relay.rs` / `sub_relay.rs` / `picker.rs` 找语义缺口。
+- Go 代码本体（`internal/gateway/*.go`、`internal/provider/*.go`）不建议逐行对拍：语言与运行时都不同，价值在「路由/回退/亲和」的策略形状，不在实现细节。
+
+---
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
