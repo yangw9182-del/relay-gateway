@@ -55,12 +55,20 @@ pub struct OpsExtStore {
 impl OpsExtStore {
     pub fn open_lazy(cfg_dir: &Path) -> Arc<Self> {
         let path = cfg_dir.join("ops_ext.json");
-        let cfg = path
-            .is_file()
-            .then(|| std::fs::read_to_string(&path).ok())
-            .flatten()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let cfg = match std::fs::read_to_string(&path) {
+            Ok(raw) if raw.trim().is_empty() => OpsNotifyConfig::default(),
+            Ok(raw) => match serde_json::from_str::<OpsNotifyConfig>(&raw) {
+                Ok(c) => c,
+                Err(e) => {
+                    // 解析失败按默认（全关）启动，但先留证：否则之后 save() 一落盘，
+                    // 用户配好的 webhook / 预算阈值就整份被默认值覆盖。
+                    let _ = gw_runtime::registry::stash_corrupt(&path, raw.as_bytes());
+                    eprintln!("[ops_ext] ops_ext.json 解析失败，按默认（关闭）启动: {e}");
+                    OpsNotifyConfig::default()
+                }
+            },
+            Err(_) => OpsNotifyConfig::default(),
+        };
         Arc::new(Self {
             path,
             cfg: RwLock::new(cfg),

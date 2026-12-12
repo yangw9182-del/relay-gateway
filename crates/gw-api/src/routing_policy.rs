@@ -108,13 +108,23 @@ impl RoutingPolicyStore {
         let mut initial = None;
         let mut custom = false;
         if path.is_file() {
-            if let Ok(raw) = std::fs::read_to_string(&path) {
-                if let Ok(cfg) = serde_json::from_str::<RoutingPolicyConfig>(&raw) {
-                    if cfg.is_non_default() {
-                        custom = true;
-                        initial = Some(cfg);
+            match std::fs::read_to_string(&path) {
+                Ok(raw) if raw.trim().is_empty() => {}
+                Ok(raw) => match serde_json::from_str::<RoutingPolicyConfig>(&raw) {
+                    Ok(cfg) => {
+                        if cfg.is_non_default() {
+                            custom = true;
+                            initial = Some(cfg);
+                        }
                     }
-                }
+                    Err(e) => {
+                        // 解析失败按「默认策略」启动，但先留证：否则用户之后保存任意
+                        // 自定义策略，默认值就把原文件整份盖掉，无从恢复。
+                        let _ = gw_runtime::registry::stash_corrupt(&path, raw.as_bytes());
+                        eprintln!("[routing_policy] routing_policy.json 解析失败，按默认策略启动: {e}");
+                    }
+                },
+                Err(e) => eprintln!("[routing_policy] 读取 {} 失败: {e}", path.display()),
             }
         }
         Self {
@@ -311,6 +321,31 @@ mod tests {
         assert!(store.has_custom());
         let expanded = expand_node_order(&store.chain_for_model("m"), &["wb2".into(), "trae".into(), "workbuddy".into()]);
         assert_eq!(expanded, vec!["trae", "wb2", "workbuddy"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_routing_policy_is_stashed_before_defaulting() {
+        let dir = std::env::temp_dir().join("gw_rp_test_corrupt");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("routing_policy.json");
+        let broken = br#"{"nodes": ["trae", "#;
+        std::fs::write(&path, broken).unwrap();
+
+        let store = RoutingPolicyStore::open_lazy(&dir);
+        // 读侧仍按默认策略工作（不能因为一个坏文件就起不来）
+        assert!(!store.has_custom());
+
+        // 但原件必须留证：否则之后 save() 会把默认值盖上去，用户无从恢复
+        let stashed: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("corrupt"))
+            .collect();
+        assert_eq!(stashed.len(), 1, "必须留一份 corrupt 副本");
+        assert_eq!(std::fs::read(stashed[0].path()).unwrap(), broken);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

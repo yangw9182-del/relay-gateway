@@ -1819,6 +1819,38 @@ zip 内 6 条目：`gw-cli.exe` 15,650,304 / `relay-gateway.exe` 20,143,616（Fi
 「猜一个空值再覆盖」。三批下来 `unwrap_or_default()` 出现在写入路径已经清零，
 `std::fs::write` 只剩测试、best-effort 副本、temp 文件、以及 `atomic_write` 自身。
 
+### 4.30.5 追加：解析失败也必须先留证（`stash_corrupt`）
+
+第三批之后又扫出一个更隐蔽的漏洞：「坏文件 → 按默认值启动」本身不算错，
+**错在没留副本**。内存里揣着默认值，用户之后随便点一下开关，默认值就整份
+覆写磁盘，原来的配置从此无从恢复。
+
+新增 `gw_runtime::registry::stash_corrupt(path, raw) -> Option<PathBuf>`：
+把读不出来的原始字节另存成 `<原名>.corrupt.<秒级时间戳>`，打一行日志，
+返回副本路径；另存失败只打印、不 panic（留证失败不该挡住服务启动）。
+
+改用它（或同口径 inline 逻辑）的 store：
+
+| store | 文件 | 解析失败后的行为 |
+| --- | --- | --- |
+| `CallHistStore::open_lazy` | `callhist_config.json` | 按「关闭」启动 + 留证（原先是 `.ok()` 链式吞掉错误） |
+| `LedgerStore::open_lazy` | `ledger_config.json` | 按「关闭」启动 + 留证（同上） |
+| `OpsExtStore::open_lazy` | `ops_ext.json` | 按「全关」启动 + 留证 |
+| `BunPluginHost::open_lazy` | `bun_plugins.json` | 按「未启用」启动 + 留证 |
+| `RoutingPolicyStore::open_lazy` | `routing_policy.json` | 按「默认策略」启动 + 留证 |
+| `KeyStore::open` | `gateway_keys.json` | （§4.28 已做）另存 + 空库 |
+| `StateStore::open` | 签到状态 | （历史已做）另存 + 空状态 |
+| `RandomCheckinStore::open_lazy` | `random_checkin.json` | （§4.28 已做）另存 + 空配置 |
+
+新增测试 2 个（gw-api 49 → 50、gw-runtime 44 → 45）：
+`routing_policy::tests::corrupt_routing_policy_is_stashed_before_defaulting`、
+`bun_host::tests::corrupt_bun_plugins_json_is_stashed_before_defaulting` ——
+都断言「读侧按默认值工作」+「恰好一份 corrupt 副本」+「副本逐字节等于原文件」。
+
+验证：`cargo check -p gw-api -p gw-runtime` 无新 warning；`cargo test --workspace
+--all-targets` → **50 / 4 / 34 / 23 / 45 全绿**；clippy 改动文件只剩历史 lint；
+`check` / `roundtrip` 口径不变（16532 组 / 0 差异）。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

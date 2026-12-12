@@ -97,13 +97,23 @@ impl BunPluginHost {
         let mut on = false;
         let mut loaded = None;
         if p.is_file() {
-            if let Ok(raw) = std::fs::read_to_string(&p) {
-                if let Ok(cfg) = serde_json::from_str::<BunHostConfig>(&raw) {
-                    if cfg.enabled && cfg.plugins.iter().any(|pl| pl.enabled) {
-                        on = true;
-                        loaded = Some(cfg);
+            match std::fs::read_to_string(&p) {
+                Ok(raw) if raw.trim().is_empty() => {}
+                Ok(raw) => match serde_json::from_str::<BunHostConfig>(&raw) {
+                    Ok(cfg) => {
+                        if cfg.enabled && cfg.plugins.iter().any(|pl| pl.enabled) {
+                            on = true;
+                            loaded = Some(cfg);
+                        }
                     }
-                }
+                    Err(e) => {
+                        // 解析失败按「未启用」启动，但先留证：否则之后 `save_config`
+                        // 一落盘就把用户全部插件定义整份覆盖掉。
+                        let _ = crate::registry::stash_corrupt(&p, raw.as_bytes());
+                        eprintln!("[bun_host] bun_plugins.json 解析失败，按未启用启动: {e}");
+                    }
+                },
+                Err(e) => eprintln!("[bun_host] 读取 {} 失败，按未启用启动: {e}", p.display()),
             }
         }
         Arc::new(Self {
@@ -273,6 +283,31 @@ mod tests {
         let v = json!({"model": "gpt-4o"});
         assert_eq!(host.invoke_hook("onRequest", &v), v);
         assert!(host.worker.lock().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_bun_plugins_json_is_stashed_before_defaulting() {
+        let dir = std::env::temp_dir().join("gw_bun_test_corrupt");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bun_plugins.json");
+        let broken = br#"{"enabled": true, "plugins": [{"name": "#;
+        std::fs::write(&path, broken).unwrap();
+
+        let host = BunPluginHost::open_lazy(&dir);
+        // 读侧按未启用启动（坏文件不能挡住服务启动）
+        assert!(!host.is_enabled());
+
+        // 但原件必须留证，否则 save_config 一落盘就把插件定义抹掉
+        let stashed: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("corrupt"))
+            .collect();
+        assert_eq!(stashed.len(), 1, "必须留一份 corrupt 副本");
+        assert_eq!(std::fs::read(stashed[0].path()).unwrap(), broken);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

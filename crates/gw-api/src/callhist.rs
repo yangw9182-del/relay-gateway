@@ -63,12 +63,20 @@ pub struct CallHistStore {
 impl CallHistStore {
     pub fn open_lazy(cfg_dir: &Path) -> Arc<Self> {
         let cfg_path = cfg_dir.join("callhist_config.json");
-        let cfg: CallHistConfig = cfg_path
-            .is_file()
-            .then(|| std::fs::read_to_string(&cfg_path).ok())
-            .flatten()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
+        let cfg: CallHistConfig = match std::fs::read_to_string(&cfg_path) {
+            Ok(raw) if raw.trim().is_empty() => CallHistConfig::default(),
+            Ok(raw) => match serde_json::from_str(&raw) {
+                Ok(c) => c,
+                Err(e) => {
+                    // 解析失败按默认值（关闭）启动是合理的，但必须先留证：否则用户
+                    // 之后随手点一下开关，默认值就把原配置整份盖掉，无从恢复。
+                    let _ = gw_runtime::registry::stash_corrupt(&cfg_path, raw.as_bytes());
+                    eprintln!("[callhist] callhist_config.json 解析失败，按默认（关闭）启动: {e}");
+                    CallHistConfig::default()
+                }
+            },
+            Err(_) => CallHistConfig::default(),
+        };
         let on = cfg.enabled;
         let store = Arc::new(Self {
             cfg_dir: cfg_dir.to_path_buf(),

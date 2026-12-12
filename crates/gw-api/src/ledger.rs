@@ -275,12 +275,20 @@ fn build_catalog(cfg_dir: &Path, cfg: &LedgerConfig) -> HashMap<String, ModelPri
 impl LedgerStore {
     pub fn open_lazy(cfg_dir: &Path) -> Arc<Self> {
         let cfg_path = cfg_dir.join("ledger_config.json");
-        let cfg: LedgerConfig = cfg_path
-            .is_file()
-            .then(|| std::fs::read_to_string(&cfg_path).ok())
-            .flatten()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
+        let cfg: LedgerConfig = match std::fs::read_to_string(&cfg_path) {
+            Ok(raw) if raw.trim().is_empty() => LedgerConfig::default(),
+            Ok(raw) => match serde_json::from_str(&raw) {
+                Ok(c) => c,
+                Err(e) => {
+                    // 解析失败按默认（关闭）启动，但先留证：否则 `set_enabled` 一落盘
+                    // 就把用户的汇率 / 预算等设置整份覆盖掉。
+                    let _ = gw_runtime::registry::stash_corrupt(&cfg_path, raw.as_bytes());
+                    eprintln!("[ledger] ledger_config.json 解析失败，按默认（关闭）启动: {e}");
+                    LedgerConfig::default()
+                }
+            },
+            Err(_) => LedgerConfig::default(),
+        };
         let on = cfg.enabled;
         let pricing = if on { Some(build_catalog(cfg_dir, &cfg)) } else { None };
         let store = Arc::new(Self {

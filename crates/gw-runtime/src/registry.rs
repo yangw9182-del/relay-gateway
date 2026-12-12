@@ -1052,6 +1052,40 @@ impl Registry {
     }
 }
 
+/// 把一份**读不出来的**文件另存成 `<原名>.corrupt.<秒级时间戳>`，返回副本路径。
+///
+/// 用途：配置解析失败时，「按默认值继续运行」本身是合理的（不能因为一个坏文件
+/// 就让整个服务起不来），但**必须先把原件留证**。否则用户之后随便点一下开关，
+/// 内存里的默认值就会整份覆写磁盘，evidence 彻底消失 —— 这正是 `keys.rs`
+/// 「另存 corrupt + 空库启动」的做法，这里抽出来给其它 store 复用。
+///
+/// 失败不 panic：另存不了就只打印，主流程照旧，绝不因为留证失败而拒绝启动。
+pub fn stash_corrupt(path: &Path, raw: &[u8]) -> Option<PathBuf> {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let keep = path.with_extension(format!("corrupt.{ts}"));
+    match std::fs::write(&keep, raw) {
+        Ok(()) => {
+            eprintln!(
+                "[persist] {} 解析失败，已另存 {}（原文件保留供人工恢复）",
+                path.display(),
+                keep.display()
+            );
+            Some(keep)
+        }
+        Err(e) => {
+            eprintln!(
+                "[persist] {} 解析失败且无法另存副本（{e}）：{}",
+                path.display(),
+                path.display()
+            );
+            None
+        }
+    }
+}
+
 /// 原子写：先写临时文件再 rename，避免 Python 侧读到半截 JSON。
 pub fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension(format!(
