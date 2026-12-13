@@ -229,7 +229,11 @@ export function AccountsPage({
       </div>
 
       {/* Summary KPIs */}
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+      {/* §4.90：四张卡原先要到 lg(1024) 才并成一行，960~1023 这段（Tauri 默认最小
+          宽度就在这区间）是 2 列 2 行，占掉 223px 高度白白多出一行。实测 880px 窗口
+          下四列每张卡 143px 宽，四个标签（全池账号总数 / 健康在线 / 冷却暂避 /
+          已停用密钥）零截断，768px 才会截，所以闸门放在 880px。 */}
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4 min-[880px]:grid-cols-4">
         <StatCard
           label="全池账号总数"
           value={fmtCompact(summary.all)}

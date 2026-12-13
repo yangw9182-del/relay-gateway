@@ -229,7 +229,7 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
 
       {tab === 'matrix' && (
         <>
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4 min-[880px]:grid-cols-4">
             <StatCard label="窗口请求" value={fmtCompact(totalReq)} hint={`时间窗 ${win}`} tone="blue" icon={Activity} />
             <StatCard label="成功次数" value={fmtCompact(totalOk)} hint="返回有效正文" tone="green" icon={CheckCircle2} />
             <StatCard label="失败次数" value={fmtCompact(totalFail)} hint="含超时、限流与上游报错" tone={totalFail > 0 ? 'red' : 'slate'} icon={XCircle} />
@@ -340,7 +340,7 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
 
       {tab === 'tokens' && (
         <>
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4 min-[880px]:grid-cols-4">
             <StatCard label="累计 Token" value={fmtCompact(trend?.total_tokens || 0)} hint={`时间窗 ${win}`} tone="violet" icon={Coins} />
             <StatCard label="统计请求数" value={fmtCompact(trend?.total_reqs || 0)} hint="含历史合并桶" tone="blue" icon={ListOrdered} />
             <StatCard label="单桶峰值 Token" value={fmtCompact(trend?.max_tokens || 0)} hint="小时/时段最高" tone="green" icon={BarChart3} />
@@ -391,7 +391,7 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
 
       {tab === 'calls' && (
         <div className="rg-page-fit gap-3">
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4 min-[880px]:grid-cols-4">
             <StatCard
               label="最近流水样本"
               value={fmtInt(callsSummary.total || 0)}

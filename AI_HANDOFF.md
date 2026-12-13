@@ -9817,6 +9817,74 @@ useEffect(() => {
 - `scrollIntoView({ block: 'nearest' })` 在嵌套滚动容器里只滚动最近的祖先，
   不会把外层主区一起滚 —— 这是本处能安全使用的前提。
 
+### 4.90 指标卡的四联/五联断点定在 1024/1280，960 最小窗口白占一整行
+
+#### 4.90.1 现象
+Tauri 的 `minWidth` 是 960，而几个页面的指标卡要到 `lg`(1024) 甚至 `xl`(1280)
+才并成一行。落在 960~1023 这段时它们是 2 列多行，而 960~1279 那段签到中心是
+2 列 2 行 —— 明明一屏宽度够放四张卡，却平白多占一整行高度。
+
+以代理出口池为例（960 窗口实测）：`grid-template-columns` 是
+`333.6px 333.6px` → 2 列 3 行，`gridH 339`，五张卡各 334px 宽（宽卡 cqi 大，
+`rg-fluid-num` 涨到 26.3px），把下面「出口地域 Top 10」和活跃节点表全推到首屏
+之外，页面级滚动 **712px**。放在同一行后：`gridH 107`、每卡 126px、
+`numFs 17px`、页面级滚动降到 **480px**，省 232px。
+
+#### 4.90.2 定档依据（逐档实测，取「标签刚好不截」的最小宽度）
+| 页面 | 目标列数 | 768 | 800 | 880 | 900 | 920 | 960 |
+|---|---|---|---|---|---|---|---|
+| 代理出口池 | 5 | ok | ok | ok | — | **截「国内出口 (CN)」** | ok |
+| 账号运维 | 4 | **截「全池账号总数」** | — | ok | ok | ok | ok |
+| 签到中心 | 4 | **4 个标签全截** | — | ok | ok | — | ok |
+| 监控与流水 | 4 | — | **各截 2 个** | ok | — | — | ok |
+
+所以闸门分别定在：出口池 **960**、账号运维 **880**、签到中心 **900**、
+监控与流水三个页签 **880**。这些数字都比对应页面的 `lg`(1024) / `xl`(1280)
+小，但都比「标签开始被省略号吃掉」的宽度大一档。
+
+#### 4.90.3 修法（Tailwind 任意断点，四行改动）
+Tailwind 3.4 支持 `min-[Npx]:` 前缀，编译出来的就是
+`@media (min-width: Npx){ .min-\[Npx\]\:grid-cols-K { grid-template-columns: repeat(K,minmax(0,1fr)) } }`
+（已在 `dist/assets/index-*.css` 里核对到实际规则）。四处的类名各加一段：
+
+- `pages/Pool.tsx` L249：`grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5 min-[960px]:grid-cols-5`
+- `pages/Accounts.tsx` L232：`grid grid-cols-2 gap-3 lg:grid-cols-4 min-[880px]:grid-cols-4`
+- `pages/Checkin.tsx` L570：`grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4 min-[900px]:grid-cols-4`
+- `pages/Logs.tsx` L232 / L343 / L394 三处：`grid grid-cols-2 gap-3 lg:grid-cols-4 min-[880px]:grid-cols-4`
+
+每处上方都补了 §4.90 中文注释，写明「原断点 + 实测列宽 + 为什么定这个闸门」。
+`min-[880px]` 与 `lg`(1024) 之间并存不冲突：窄窗口用新闸门，宽窗口两者给的
+列数一样。
+
+#### 4.90.4 实测（改后，960 / 1100 / 1340 三档）
+| 页面 | 960 列数 / 卡宽 / 卡高 | 页面级滚动（原 → 今） |
+|---|---|---|
+| 代理出口池 | 5 / 126 / 107 | 712 → **480** |
+| 账号运维 | 4 / 163 / 94 | 0 → 0（本就一屏） |
+| 签到中心 | 4 / 161 / 107 | 1043 → **927** |
+
+1100 与 1340 两档同样全部 5 列 / 4 列，卡宽 154/198/196 与 202/258/256，
+`labOv` / `numOv` 全 0，`bodyOv` 只有签到中心那 2 张已知的
+`.fx-aurora` 装饰溢出（见 §4.87.4，非缺陷）。
+
+监控与流水三个页签（960）：矩阵 223 → 94（卡 163），Token 趋势与实时调用流水
+同样 223 → 94；800 宽时四列卡 123 会截 2 个标签，880 起 143 零截断，与定档吻合。
+
+#### 4.90.5 构建
+- `chkbt.py`：`css block lines 77 .. 642 / issues 0 / total lines 1301`。
+- `npm run build`：2254 modules / 5.76s / `index-DViMFAdx.js` **375.95 kB**
+  （gzip 112.66）；charts 449.09 / grid 211.66 / icons 42.26 未变。
+  CSS 因新增三条 `min-[Npx]` 规则小幅变化，gzip 后基本持平。
+
+#### 4.90.6 遗留
+- `Ecosystem.tsx` L807 的 `grid grid-cols-2 gap-3 sm:grid-cols-4` 已经是 640 就
+  四列，无需再动；`KpiModule.tsx` 的 `.kpi-grid` 本来就是固定 5 列。
+- 页面级滚动仍不为 0 的两页（代理出口池 480 / 签到中心 927）不是这一处造成的：
+  `Pool.tsx` 末尾还有 `LocalProxyForwardCard`、`Checkin.tsx` 末尾还有「签到站点
+  清单」大表，内容本来就比一屏高。想再收只能给它们各自的「最后一块」套
+  `rg-fill`，但那两块不是表格（`LocalProxyForwardCard` 是表单卡），§4.88 已判定
+  不适合硬套。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

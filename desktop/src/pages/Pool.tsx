@@ -242,7 +242,11 @@ export function PoolPage({
         </div>
       </div>
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+      {/* §4.90：五个指标原先要到 lg(1024) 才并成一行，960~1023 这段（Tauri 默认
+          最小宽度就在这区间）是 2 列 3 行，五张卡占掉 339px 高度，把下面「出口地域
+          Top 10」与活跃节点表全推到首屏之外。960 窗口内容区 677px、每张卡 126px
+          实测标签/数值/说明零截断，所以把并行的闸门提前到 960px。 */}
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5 min-[960px]:grid-cols-5">
         <StatCard label="代理库存" value={fmtCompact(s?.total)} hint="含待验证节点" tone="slate" icon={Globe} />
         <StatCard
           label="可用出口"

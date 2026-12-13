@@ -567,7 +567,10 @@ export function CheckinPage({
       )}
 
       {/* 4 Bento KPI Cards */}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+      {/* §4.90：四张卡原先要到 xl(1280) 才并成一行，960~1279 全是 2 列 2 行。
+          实测 900px 下四列每张卡 146px，四个标签（配置站点总数 / 今日签到成功 /
+          今日折算入账 / 连续异常站点）零截断；768px 才截，故闸门放在 900px。 */}
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4 min-[900px]:grid-cols-4">
         <StatCard
           label="配置站点总数"
           value={fmtCompact(status?.sites)}
