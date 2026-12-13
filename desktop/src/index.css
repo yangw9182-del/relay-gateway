@@ -841,6 +841,111 @@ html.dark:not([data-glass='1']) .apple-card {
   );
 }
 
+/* §4.74 画布环境光：给空白的画布加两层极淡的径向光。
+   之前整页是 `244 245 248` 纯色平铺，卡片虽然有了阴影和顶光，但**背景本身没有深度**，
+   一屏白片铺开就成了用户说的「太普通」。这里把画布色挪到 #root 上，再叠两团
+   以 accent 为源的径向光（左上 + 右下），让视线从左上有亮区、右下有呼应，
+   卡片浮在「有光的环境」里而不是一张纸片上。
+   只改 background-image，不动 background-color：主题切换依旧靠 `--c-canvas`。
+   亮度控制在 4~6%，只作为「环境暗示」，不能压过卡片内容；
+   暗色主题（obsidian/midnight/forest/nord）反过来要更高一点，否则深色底上完全看不见。
+   玻璃模式（data-glass='1'）本身就有模糊底，再叠光会发灰，显式排除。 */
+#root {
+  background-color: rgb(var(--c-canvas));
+  background-image:
+    radial-gradient(1100px 640px at 14% -10%, rgb(var(--c-accent) / 0.055), transparent 62%),
+    radial-gradient(900px 560px at 100% 112%, rgb(var(--c-accent) / 0.04), transparent 60%);
+}
+
+html.dark #root,
+html[data-theme='midnight'] #root,
+html[data-theme='forest'] #root,
+html[data-theme='nord'] #root {
+  background-image:
+    radial-gradient(1100px 640px at 14% -10%, rgb(var(--c-accent) / 0.1), transparent 62%),
+    radial-gradient(900px 560px at 100% 112%, rgb(var(--c-accent) / 0.07), transparent 60%);
+}
+
+html[data-glass='1'] #root {
+  background-image: none;
+}
+
+/* §4.74 模块头部带：卡片正文是纯白，头部区给一层极淡的 canvas 色渐隐带，
+   把「标题条」与「数据区」分成两层——之前头、身、底都是同一个白面，
+   一屏 14 块叠起来就分不出层级（「像搭积木」的另一半来源）。
+   只在非玻璃模式下加：玻璃模式的卡片半透明，再叠一层带会发脏。 */
+html:not([data-glass='1']) .apple-card > .rg-mhead {
+  background-image: linear-gradient(
+    180deg,
+    rgb(var(--c-elevated) / 0.85) 0%,
+    rgb(var(--c-elevated) / 0) 100%
+  );
+}
+
+/* §4.74 Hero 是整页的视觉焦点：唯一带极光、唯一承载「服务运行中」主状态。
+   之前它和普通卡片共用同一套 1px 灰边 + soft 阴影，焦点被 13 张白卡平均掉了。
+   给它的边框掺一点 accent、阴影往外扩一圈淡光（不改变布局尺寸），
+   极光容器从 0.9 提到 1（极光仍只在 Hero 存在，GPU 成本不增加）。
+   用 border-color + box-shadow 实现，不引入额外的伪元素或 DOM。 */
+.rg-hero-card {
+  border-color: rgb(var(--c-accent) / 0.22);
+  box-shadow:
+    0 1px 2px rgba(15, 23, 42, 0.06),
+    0 18px 44px -22px rgb(var(--c-accent) / 0.42);
+}
+
+html.dark .rg-hero-card {
+  border-color: rgb(var(--c-accent) / 0.3);
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.35),
+    0 22px 52px -26px rgb(var(--c-accent) / 0.5);
+}
+
+.rg-hero-card .fx-aurora {
+  opacity: 1;
+}
+
+/* §4.74 空态底纹：把「一大片纯白」变成「一张等着画数据的方格纸」。
+   `STATE_SHELL` 只解决了三态居中（贴顶 → 居中），但请求吞吐/最近调用/免费模型
+   在无数据时仍是 300px 纯白 + 两行小字，大屏上像一块没铺完的区域。
+   先说试过的方案：18px 圆点阵 + 0.16 alpha，实测截图里几乎看不见（1px 点太小、
+   JPEG 压缩直接抹掉），等于没做。改成 26px 的细格线（横竖各一层 linear-gradient），
+   线宽 1px、alpha 0.10，尺度够大、在 300px 区域里能读出「刻度感」，又不至于抢文字。
+   再用 radial 遮罩向四周淡出——中央有格线、边缘干净，视觉上不会变成一张表格。
+   `isolation: isolate` 是必须的：不加这一条，`z-index: -1` 的伪元素会跑到
+   卡片背景之外（甚至祖先背景之下），底纹就看不见了。
+   亮色 0.10、暗色 0.14：深底上线要更亮才读得出来（白色叠深底本来就弱）。
+   0 额外 DOM、0 额外动画，power-save / reduce-motion 下也无所谓，它本来就是静帧。 */
+.rg-state {
+  position: relative;
+  isolation: isolate;
+}
+
+.rg-state::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background-image:
+    linear-gradient(to right, rgb(var(--c-accent) / 0.1) 1px, transparent 1px),
+    linear-gradient(to bottom, rgb(var(--c-accent) / 0.1) 1px, transparent 1px);
+  background-size: 26px 26px;
+  background-position: center;
+  /* 只做「上下淡出」，不做径向遮罩：先试过 closest-side 的 radial，结果在宽而矮的
+     卡片里半径由高度决定，横向会收成一条带，四周留下看得见的弧形边界——
+     比空白更难看（截图确认）。改成纵向线性淡出：顶/底边缘干净，横向一直铺满，
+     读起来就是「一张等着画数据的方格纸」。 */
+  -webkit-mask-image: linear-gradient(180deg, transparent 0%, #000 24%, #000 76%, transparent 100%);
+  mask-image: linear-gradient(180deg, transparent 0%, #000 24%, #000 76%, transparent 100%);
+}
+
+html.dark .rg-state::before {
+  background-image:
+    linear-gradient(to right, rgb(var(--c-accent) / 0.14) 1px, transparent 1px),
+    linear-gradient(to bottom, rgb(var(--c-accent) / 0.14) 1px, transparent 1px);
+}
+
 /* Crisp scrollbars with legible contrast across light & dark themes */
 ::-webkit-scrollbar {
   width: 9px;

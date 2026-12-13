@@ -92,7 +92,7 @@ export function TitleBar({
 
   return (
     <>
-      <header className="flex h-[44px] shrink-0 items-center justify-between border-b border-hairline/80 bg-sidebar/95 pl-3.5 pr-1.5 backdrop-blur-xl">
+      <header className="flex h-[44px] shrink-0 items-center justify-between border-b border-hairline/80 bg-sidebar/95 pl-3.5 pr-1.5 shadow-[0_1px_0_rgba(15,23,42,0.03),0_4px_14px_-8px_rgba(15,23,42,0.14)] backdrop-blur-xl">
         {/* Draggable Brand + Copyable Endpoint Pill */}
         <div data-tauri-drag-region className="flex min-w-0 flex-1 items-center gap-2.5">
           <span className="pointer-events-none grid h-6 w-6 shrink-0 place-items-center rounded-[8px] bg-gradient-to-br from-zinc-900 to-zinc-700 text-white shadow-sm dark:from-sky-500 dark:to-indigo-600">

@@ -393,8 +393,11 @@ export default function App() {
     );
   }
 
+  /* 画布底色 + 环境光由 index.css 的 `#root` 统一提供（§4.74）：
+     这里不能再写 `bg-canvas` —— 不透明的底色会把 #root 的两层径向光整块盖掉，
+     背景又退回一张平铺的纸。 */
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-canvas text-ink">
+    <div className="flex h-screen w-screen flex-col overflow-hidden text-ink">
       <TitleBar
         listen={stats?.settings?.listen || listenAddr}
         themeId={themeId}

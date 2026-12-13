@@ -21,7 +21,7 @@ export function HeroModule({ ctx }: { ctx: OverviewCtx }) {
   const stRes = stats?.selftest;
 
   return (
-    <div className="apple-card group relative flex h-full flex-col overflow-hidden">
+    <div className="apple-card rg-hero-card group relative flex h-full flex-col overflow-hidden">
       <div className="drag-handle flex shrink-0 cursor-grab items-center justify-between gap-2 px-3 py-1.5 active:cursor-grabbing">
         <GripVertical size={13} className="shrink-0 text-muted/25 transition group-hover:text-muted/70" />
         {/* 这组按钮原来是 shrink-0：卡片被拖窄到一个标题都放不下时，按钮组会

@@ -80,7 +80,14 @@ export function Sidebar({ view, onSelect, stats, listen, themeId, onCycleTheme }
       <nav className="flex-1 overflow-y-auto px-3 pb-3 pt-4" aria-label="主导航">
         {GROUPS.map((grp) => (
           <div key={grp.title} className="mb-4">
-            <div className="px-2.5 pb-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-muted/80">
+            {/* §4.74 分组标题前加一条 2px 短竖线：三个分组之间原来只靠 8px 的行间距区分，
+                滚动时标题会淡进淡出，眼睛抓不住「换区」这个事件。竖线与激活态的左竖条
+                同色系但更淡，形成一套「区块—条目」两级标记。 */}
+            <div className="relative px-2.5 pb-1.5 pl-[11px] text-[10.5px] font-semibold uppercase tracking-wider text-muted/80">
+              <span
+                aria-hidden
+                className="absolute left-0 top-[3px] h-[9px] w-[2px] rounded-full bg-sky-500/35 dark:bg-sky-400/35"
+              />
               {grp.title}
             </div>
             <div className="space-y-1">

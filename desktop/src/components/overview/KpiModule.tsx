@@ -81,6 +81,7 @@ export function KpiModule({ ctx }: { ctx: OverviewCtx }) {
             hint={`启用 ${fmtCompact(t?.groups_enabled)} 站 · 存活率 ${siteRatio.toFixed(0)}%`}
             tone="green"
             icon={Server}
+            aurora
             onClick={() => onNavigate('groups')}
           />
           <StatCard

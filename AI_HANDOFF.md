@@ -8379,6 +8379,80 @@ active ? 'bg-sky-500/[0.09] font-semibold text-ink ring-1 ring-inset ring-sky-50
   `fxAuroraA` 19s）加两个状态点的 `pulse` / `ping`，其余全部是交互触发的过渡，
   省电模式下 cost 3 会被 `resolveFx` 过滤掉，功耗口径没变。
 
+## 4.74 让「层次」落到画布与空态上
+
+### 4.74.1 问题定性
+
+§4.73 把卡片自身的层次（阴影、顶光、hover）抬到了感知阈值，截图复核后仍然「太普通」，
+剩下的短板不在卡片内部，而在**卡片之外**和**卡片内部没有数据的时候**：
+
+1. 画布是 `244 245 248` 纯色平铺。卡片浮在「没有光的环境」里，整页读起来是一张纸压着几张白片，
+   阴影再深也缺少「方向感」。
+2. Hero 与其他 13 张卡共用同一套 `1px 灰边 + shadow-soft`。它承载「服务运行中」这个主状态，
+   却是全场唯一没有视觉优先级的块，焦点被 13 张白卡平均掉了。
+3. 14 块里有 4 块在无数据时是「300px 纯白 + 两行小字」（当前窗口尚无流量记录 / 还没有调用记录 /
+   暂无账本数据 / 没有失败记录）。实测「请求吞吐趋势」正文 313px 全部是空白，
+   这是「像搭积木」「没铺完」最直观的来源。
+4. 侧栏分组标题只有一行灰色小字，与下面的导航项之间没有分区边界；
+   TitleBar 与画布之间只靠 1px 边线，没有「浮在上面」的暗示。
+
+### 4.74.2 五处改动
+
+| 位置 | 改动 | 为什么 |
+| --- | --- | --- |
+| `index.css` `#root` | 画布色从根 div 挪到 `#root`，叠两团 accent 径向光（左上 1100×640 @0.055、右下 900×560 @0.04） | 让卡片浮在「有光的环境」里；只改 `background-image`，主题切换仍靠 `--c-canvas` |
+| `index.css` `.rg-hero-card` | 边框掺 accent（亮 0.22 / 暗 0.30），阴影换成 `0 1px 2px` + `0 18px 44px -22px accent/0.42`，极光容器 opacity 0.9 → 1 | 让 Hero 成为唯一的视觉焦点；不新增 DOM、不改变布局尺寸 |
+| `index.css` `.apple-card > .rg-mhead` | 头部叠一层 `elevated/0.85 → 0` 的 180° 渐隐带 | 头/身/底原本同一个白面，分出「标题条」与「数据区」两层 |
+| `index.css` `.rg-state` | 三态外壳加 26px 方格底纹 + 纵向线性遮罩（0 → 24% → 76% → 0） | 空态从「一块纯白」变成「一张等着画数据的方格纸」 |
+| `Controls.tsx` `STATE_SHELL` | 追加 `rg-state` 类 | 一处改动覆盖全站 42 处 `EmptyState/ErrorState/LoadingState` 调用 |
+| `App.tsx` 根 div | 去掉 `bg-canvas` | 否则根 div 用不透明底盖住 `#root` 的环境光，光完全看不见 |
+| `HeroModule.tsx` | 根 class 加 `rg-hero-card` | 焦点规则只作用于 Hero |
+| `KpiModule.tsx` | 「活跃站点」StatCard 传 `aurora` | `StatCard` 早就有 `aurora` prop 与 `.fx-aurora` 渲染逻辑，但 5 张 KPI 卡一个都没用过——五张卡里最关键的「活站点」现在有极光底纹 |
+| `Sidebar.tsx` | 分组标题加 `pl-[11px]` + 2px×9px `bg-sky-500/35` 短竖条 | 给分组一个左侧锚点，扫视时能定位到分区起点 |
+| `TitleBar.tsx` | header 加 `shadow-[0_1px_0_rgba(15,23,42,0.03),0_4px_14px_-8px_rgba(15,23,42,0.14)]` | 标题栏与画布分开一层，滚动时也稳定（纯 CSS，不依赖滚动监听） |
+
+暗色主题全部单独降/升 alpha：环境光 0.055/0.04 → 0.1/0.07（深底上淡光几乎看不见，必须提亮），
+Hero 边框 0.22 → 0.3、外发光 0.42 → 0.5，空态格线 0.10 → 0.14。
+玻璃模式（`data-glass='1'`）显式排除环境光与头部渐隐带：玻璃卡是半透明的，
+再叠一层带会发灰发脏。
+
+### 4.74.3 踩到的三个坑（全部已修，留作警示）
+
+1. **`return ({/* 注释 */} ...)` 会报 TS1005。** 想把注释写进 JSX 返回表达式的开头，
+   必须写成 `{/* ... */}` 且只能出现在元素内部；放在 `return (` 之后、根元素之前是非法的。
+   正确做法是把说明写成 `return (` 之前的 `/* */` 块注释。
+2. **18px 圆点阵在 JPEG 里等于没做。** 第一版用 `radial-gradient(accent/0.16 1px, transparent 1px)`
+   + `18px` 间距，computed 值完全正确，但截图里肉眼不可见（1px 点太小，缩放/压缩直接抹掉）。
+   CSS 值「生效」不等于「看得见」——这是 §4.73 那条结论的又一次印证。
+3. **`radial-gradient(closest-side)` 遮罩在宽而矮的容器里会露弧形边界。**
+   半径由短边（高度）决定，横向收到中间一条带，四周留下看得见的弧线，比空白更难看。
+   改成纵向线性淡出后，横向一直铺满、上下边缘干净，才像一张方格纸。
+
+### 4.74.4 验证
+
+- `npm run build`：`2253 modules transformed`，`built in 8.80s`；
+  `dist/assets/index-C3utnUfz.css` **75.44 kB**（gzip 14.26，§4.73 后为 74.73 / 14.16）；
+  `index-n1iRjeV6.js` 371.54 kB；`react 0.06 / icons 42.26 / grid 211.66 / charts 449.09` 全部未变。
+- 运行时（reload + 3500ms）：
+  - `#root` background-image 为两条 radial（验证环境光生效），根 div 为 `rgba(0,0,0,0)`（不遮挡）
+  - `.rg-hero-card` 边框 `rgba(14,165,233,0.22)`、阴影含 `rgba(14,165,233,0.42) 0 18px 44px -22px`
+  - 极光 span 数量 **2**（Hero + KPI 首卡），`.rg-hero-card .fx-aurora` opacity 为 1
+  - `.rg-mhead` background-image 为 `linear-gradient(rgba(248,250,252,0.85) 0%, rgba(248,250,252,0) 100%)`
+  - `.rg-state` 共 **4** 处（请求吞吐 / 最近调用 / 暂无账本 / 没有失败记录），
+    `::before` 为 26px 双向 linear-gradient、mask 为纵向 24%/76% 淡出、`isolation: isolate`
+- 布局零回归：14 块 `w×h` 与相对顺序逐块一致（hero 719×180 / traffic 414×370 / health 293×370 /
+  tiers 354×408 / hot 353×408 / calls 414×294 / connect 293×294 / 三块 232·231·232×332 /
+  ops 719×218 / freeQuota 354×294 / cost 353×294 / kpi 719×180），`err: false`。
+
+### 4.74.5 遗留
+
+- 「请求吞吐趋势」在 `series.length === 0` 时不渲染任何 canvas，只有 EmptyState。
+  现在有了方格底纹，读起来是「等着画数据的纸」，但真正的解法是给空态画一条 0 水平基线
+  + 时间轴刻度，仍需在 `TimeChart` 层面处理（依赖 uPlot 的空数据行为，本轮未动）。
+- `rgEnter` 的 nth-child 错峰仍按 DOM 顺序延迟：KPI 的 DOM 索引是第 14（视觉第 2），
+  延迟吃满 144ms。属已知且不影响正确性，见 §4.73.4。
+- 空态格线在 `prefers-reduced-motion` / 省电模式下无需关闭（静帧，不动画、不重绘）。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

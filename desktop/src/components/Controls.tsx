@@ -263,9 +263,14 @@ export function StatCard({
  * 父级是 flex 列时靠 flex-1 生效。两个一起写，两种宿主都居中，
  * 页面级（父级高度 auto）则退化成原来的自然高度，不会多出空白。
  *
- * `py` 保留一点上下垫距：卡片被拖到极矮时三态文字不会贴边。 */
+ * `py` 保留一点上下垫距：卡片被拖到极矮时三态文字不会贴边。
+ *
+ * §4.74：加 `rg-state`。居中解决了「贴顶」，但空态本身还是一大片纯白——首页 14 块里
+ * 请求吞吐/最近调用/免费模型在无数据时就是 300px 纯白 + 两行小字，放大屏上像没铺完。
+ * `rg-state` 在正中央铺一层极淡的点阵（CSS 伪元素 + 径向遮罩，向四周淡出），
+ * 给空白一点「纹理尺度」：既不是纯白，也不会干扰文字对比，0 额外 DOM、0 额外动画。 */
 const STATE_SHELL =
-  'flex min-h-full w-full flex-1 flex-col items-center justify-center gap-2 px-4 py-6 text-center';
+  'rg-state flex min-h-full w-full flex-1 flex-col items-center justify-center gap-2 px-4 py-6 text-center';
 
 export function LoadingState({ text = '加载中…' }: { text?: string }) {
   return (
