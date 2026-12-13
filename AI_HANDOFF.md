@@ -10591,6 +10591,110 @@ icons 42.26。
 - 截图前固定的三行归零，否则外层 dev 页 body 自己滚过 99px，图会偏：
   `document.body.scrollTop=0; document.documentElement.scrollTop=0; window.scrollTo(0,0)`。
 
+## 4.97 视觉主线（四）：Hero 卡右侧按钮面板，填掉右侧 56px 死区
+
+#### 4.97.1 问题
+
+Hero（控制总览）卡实测 1159×180，内部滚动盒 `[left 1, top 37, w 1157, h 142]`，两个子块：
+
+- 左块（标题 / 状态 Pill / 接入地址 / 入口密钥）：`x21 y49 w462 h88`
+- 右块（四个按钮单行）：`x704 y49 w434 h32`
+
+两列之间横着 242px 空白，右块下方 56px 全空 —— 卡片右半边整体发虚，是「界面太普通」里最显眼的一处。
+
+#### 4.97.2 修法
+
+`HeroModule.tsx` 两处：
+
+**（a）左块加 `flex-1 basis-0`。** 原来默认 `flex: 0 1 auto`（basis = 内容宽 462px），960 宽下 hero 卡 679px、可用 655px，`462 + 258 + 6 > 655` → 右列整体折到第二行，`inner.scrollHeight 183 > clientHeight 142`，平白挂一条内部滚动条。
+
+```jsx
+<div className="min-w-0 flex-1 basis-0 space-y-1.5">
+```
+
+**（b）右块改成 2×2 网格，铺满 88px 高。**
+
+```jsx
+<div className="grid w-[clamp(220px,38cqi,430px)] shrink-0 grid-cols-2 content-center gap-2 self-stretch">
+  <button type="button" className="btn-apple-secondary w-full justify-center">快速自检</button>
+  <button type="button" className="btn-apple-secondary w-full justify-center">测速出口池</button>
+  <button type="button" className="btn-apple-secondary w-full justify-center">热重载</button>
+  <Magnetic strength={5} className="w-full">
+    <button type="button" className="btn-apple-primary w-full justify-center">打开签到中心</button>
+  </Magnetic>
+</div>
+```
+
+`Magnetic` 的签名是 `({ children, strength = 6, className })`，渲染成 `<span className={'inline-flex ' + className}>`，所以 `className="w-full"` 生效（已实测按钮拉满整列）。
+
+#### 4.97.3 实测（五档）
+
+| 视口 | 左块 | 网格 | 按钮 |
+|---|---|---|---|
+| 960×760 | 373×114 | 258×114 | 125×32 |
+| 1100×800 | 460×114 | 311×114 | 152×32 |
+| 1340×860 | 609×88 | 402×88 | 197×32 |
+| 1440×900 | 681×88 | 430×88 | 211×32 |
+| 1680×950 | 921×88 | 430×88 | 211×32 |
+
+五档全部 `inner` 的 `[scrollHeight, clientHeight, 横向溢出] = [142, 142, 0]`；左块与网格 top 都是 49（同一行）；四个按钮文字的 `scrollWidth == clientWidth`（无裁切）；左块逐子元素查 `scrollWidth > clientWidth` 为 0 条。
+
+1680 时网格卡在 clamp 上限 430px，左块继续长 —— 有意为之：宽屏优先给信息区，操作面板保持一个稳定尺寸。
+
+## 4.98 监控与流水页：最后一张卡改吃剩余高度，消掉「露出 12px 卡边」
+
+#### 4.98.1 问题
+
+监控与流水（矩阵页签）根节点是 `.rg-page-fit`，页壳高 788，四个子块 48 / 99 / 260 / 366，`row-gap 16px`，合计 821。滚动容器量到 `scrollHeight 820 vs clientHeight 788` —— 只露出 12px。这不是「内容比一屏多」的观感，而是「布局坏了一条」的观感。
+
+四个子块里前三个（页头、4 格 KPI、站点排行图）都是定高，第四个是明细表格，天然应该吃掉剩余空间。
+
+#### 4.98.2 修法
+
+**（a）`index.css` 的 `.rg-page-fit` 家族新增 `.rg-grow`**（紧跟 `.rg-page-fit > .rg-page-fit` 之后）：
+
+```css
+.rg-page-fit > .rg-grow {
+  display: flex;
+  min-height: 150px;
+  flex: 1 1 auto;
+  flex-direction: column;
+  overflow: hidden;
+}
+```
+
+**（b）`pages/Logs.tsx` 矩阵页签第三张卡**：`apple-card overflow-hidden` → `apple-card rg-grow`；卡内表格容器 `max-h-[360px] overflow-auto` → `min-h-0 flex-1 overflow-auto`。
+
+#### 4.98.3 min-height 为什么是 150
+
+这个数字是量出来的，不是估的：
+
+- 960×760：`rg-page-fit` 实际高 648，页头在这档会折成两行（94），KPI 卡 94、排行卡 260，加三个 16px 间距 = 464，留给末卡的只有 152。
+- 取 180 会让总高顶到 663，页面又多出一条 7~15px 的卡边缝 —— 正是这次要消掉的那种观感。
+- 150 在 960×760（剩 152）与 1440×720（剩 153）两档都留有余量，卡内表格仍有约 90px 可视区（两行多）。
+
+#### 4.98.4 实测（七档）
+
+| 视口 | 页面 scrollH / clientH | 横向 | 末卡高 | 末卡内部溢出 |
+|---|---|---|---|---|
+| 880×700 | 665 / 628 | 0 | 150 | 57（页头折行，预期） |
+| 960×760 | 688 / 688 | 0 | 153 | 0 |
+| 1100×800 | 728 / 728 | 0 | 193 | 0 |
+| 1340×860 | 788 / 788 | 0 | 296 | 0 |
+| 1440×900 | 828 / 828 | 0 | 333 | 0 |
+| 1440×760 | 688 / 688 | 0 | 193 | 0 |
+| 1440×720 | 648 / 648 | 0 | 153 | 0 |
+| 1680×950 | 878 / 878 | 0 | 377 | 0 |
+
+1440×640 这种极端矮屏：末卡顶住 150px 下限，页面整体滚动（`642 / 568`），属预期行为而非缺陷。
+
+三个页签（站点×模型矩阵 / Token 趋势 / 实时调用流水）在 960 / 1100 / 1440 三档全部 `828 / 828 / 0`。`calls` 页签的根是 `rg-page-fit gap-3`，路径上没有 `.rg-grow`，未被波及。
+
+#### 4.98.5 构建基准（本节后）
+
+`python -X utf8 chkbt.py` → css block `77 .. 740` / issues 0 / total 1490（Logs 改动不涉及内联样式，未变）。
+`npm run build` → 2254 modules / 7.50s；CSS `index-CYhrY_hG.css` **81.01 kB**（gzip 15.30）；index JS `index-CZRoCbR9.js` **381.23 kB**（gzip 115.57）；charts 449.09 / grid 211.66 / icons 42.26 / react 0.06。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
