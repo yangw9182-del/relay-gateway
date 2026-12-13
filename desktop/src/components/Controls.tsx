@@ -34,7 +34,7 @@ export function SegmentedControl<T extends string>({
   return (
     <div
       ref={wrapRef}
-      className="relative inline-flex rounded-[10px] border border-hairline/60 bg-elevated/90 p-[3px]"
+      className="rg-seg relative inline-flex rounded-[10px] border border-hairline/60 bg-elevated/90 p-[3px]"
     >
       {sliding && bar && (
         <span
@@ -153,7 +153,7 @@ export function Pill({
   };
   return (
     <span
-      className={`inline-flex h-[21px] items-center gap-1 whitespace-nowrap rounded-full px-2.5 text-[11px] font-semibold ${styles[tone]}`}
+      className={`rg-pill inline-flex h-[21px] items-center gap-1 whitespace-nowrap rounded-full px-2.5 text-[11px] font-semibold ${styles[tone]}`}
     >
       {children}
     </span>

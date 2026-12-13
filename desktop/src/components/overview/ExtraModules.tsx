@@ -497,7 +497,7 @@ export function CostModule({ ctx }: { ctx: OverviewCtx }) {
             ≈ ${costUsd.toFixed(4)} · 汇率 {rate}
           </div>
         </div>
-        <div className="grid rg-grid-fit-sm gap-2 rg-t-md">
+        <div className="grid rg-grid-2 gap-2 rg-t-md">
           <div className="rounded-lg border border-hairline/60 bg-elevated/50 px-2.5 py-1.5">
             <div className="text-muted">请求数</div>
             <div className="font-mono font-semibold tabular-nums text-ink">{fmtCompact(ov?.requests)}</div>

@@ -23,12 +23,12 @@ export function OpsModule({ ctx }: { ctx: OverviewCtx }) {
   }> = [
     {
       title: '一键签到',
-      desc: '查看入账并立即触发签到',
+      desc: '入账并立即签到',
       icon: CalendarCheck,
       run: () => onNavigate('checkin'),
     },
     { title: '测速出口', desc: '对代理节点批量测速', icon: Bolt, run: () => onAction('verify') },
-    { title: '热重载配置', desc: '刷新 gateway_config.json', icon: RefreshCw, run: () => onAction('reload') },
+    { title: '热重载配置', desc: '刷新配置文件', icon: RefreshCw, run: () => onAction('reload') },
     { title: '在线试调', desc: '发送测试消息检查路由', icon: Terminal, run: () => onAction('test') },
     { title: '拉取新出口', desc: '从节点源同步新代理 IP', icon: Globe, run: () => onAction('fetch') },
     {
@@ -76,9 +76,13 @@ export function OpsModule({ ctx }: { ctx: OverviewCtx }) {
       sub="⌘K 打开完整命令板"
       bodyClass="p-3"
     >
-      {/* 阈值 140px：模块 6 列宽（约 353px）时排成 2 列，按钮文字完整不截断；
-          被拖到 4 列宽（232px）时自动退化成 1 列，靠 body 滚动兜底。 */}
-      <div className="grid rg-grid-fit-md gap-2">
+      {/* 6 个按钮，数量恒定 —— 列数不交给 auto-fit。
+          早先 auto-fit + minmax(clamp(112px,34cqi,148px),1fr) 在 760/900 宽下会排出
+          4 列或 5 列，于是第二行只剩 2 个或 1 个按钮（Ragged last row），
+          看起来像「搭积木」散了一角。这里按容器宽度只保留三种**能整除 6** 的档：
+          2 列（<380px，低于主窗口下界，仅兜底）、3 列（默认 519px）、6 列（宽卡一行）。
+          三档全部整除 6，任何宽度下都不会出现残缺行。 */}
+      <div className="grid rg-grid-fit-md ops-grid gap-2">
         {quickOps.map((a) => {
           const Icon = a.icon;
           const isArmed = armed === a.title;
@@ -88,7 +92,7 @@ export function OpsModule({ ctx }: { ctx: OverviewCtx }) {
               type="button"
               onClick={() => run(a)}
               aria-pressed={a.confirm ? isArmed : undefined}
-              className={`flex items-center gap-2.5 rounded-xl border px-2.5 py-2 text-left transition active:scale-[0.98] ${
+              className={`ops-btn flex items-center gap-2.5 rounded-xl border px-2.5 py-2 text-left transition active:scale-[0.98] ${
                 isArmed
                   ? 'border-rose-500/50 bg-rose-500/10'
                   : 'border-hairline/65 bg-elevated/60 hover:border-sky-400/40 hover:bg-elevated'
@@ -106,7 +110,7 @@ export function OpsModule({ ctx }: { ctx: OverviewCtx }) {
                   {isArmed ? a.confirm : a.title}
                 </span>
                 <span className="block truncate rg-t-xs text-muted">
-                  {isArmed ? '再点一次立即执行，不可撤销' : a.desc}
+                  {isArmed ? '再点确认（不可撤销）' : a.desc}
                 </span>
               </span>
             </button>

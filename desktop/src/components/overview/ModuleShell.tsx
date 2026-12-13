@@ -112,9 +112,10 @@ export function ModuleShell({
   const hide = onHide ?? scope?.remove;
   return (
     <section className="apple-card group relative flex h-full flex-col overflow-hidden">
-      {/* 头部允许换行：卡片被拖窄时操作区整体落到第二行，
-          而不是把标题压成「请...」这种省略号（那才是"像搭积木"的观感）。 */}
-      <header className="rg-mhead drag-handle flex shrink-0 cursor-grab flex-wrap items-center gap-x-2 gap-y-1 border-b border-hairline/70 px-3.5 py-2 active:cursor-grabbing">
+      {/* 头部**单行**（flex-nowrap）：换行会让同一行里等宽的卡片长出不同的头高
+          —— 签到概览只有 3 个形态按钮、模型热度有 5 个，165px 宽下头高差 20~47px，
+          正文起点跟着错位，看着就是「搭积木」。装不下的按钮由容器查询逐级收掉。 */}
+      <header className="rg-mhead drag-handle flex shrink-0 cursor-grab flex-nowrap items-center gap-x-2 border-b border-hairline/70 px-3.5 py-2 active:cursor-grabbing">
         {/* 左区不再写死 `min-w-[7rem]`（112px）：卡片被拖到 105px 宽时它自己就溢出了。
             `min-w-0` + 标题 truncate 才能跟着卡片一起缩。 */}
         <div className="flex min-w-0 flex-1 items-center gap-1">
@@ -137,7 +138,11 @@ export function ModuleShell({
               type="button"
               onClick={scope.duplicate}
               title="复制这一块（形态一起带走）"
-              className="grid h-6 w-6 place-items-center rounded-md text-muted/50 opacity-0 transition hover:bg-elevated hover:text-ink group-hover:opacity-100"
+              /* `rg-hoverbtn`：只在 hover 时显形（opacity-0 → group-hover）。
+                 窄卡里头部本来就排不下一行，它会把这一行顶成两行、自己还被
+                 「移除」按钮盖住（两个按钮落在同一个 x，后者在 DOM 里更靠后 →
+                 永远点不到复制）。`useGridStyles()` 的容器查询在 <360px 收掉它。 */
+              className="rg-hoverbtn grid h-6 w-6 place-items-center rounded-md text-muted/50 opacity-0 transition hover:bg-elevated hover:text-ink group-hover:opacity-100"
             >
               <CopyPlus size={13} />
             </button>

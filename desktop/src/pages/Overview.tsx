@@ -211,6 +211,29 @@ function useGridStyles() {
 .rg-dash .rg-compact {
   gap: 0;
 }
+/* —— 头部：**永远是单行**，装不下的东西收掉，不换行 ——
+   换行时头高由「这个模块恰好有几个按钮」决定：同样 253px 宽的两张卡，
+   一个 42px 一个 89px，同排卡片的正文起点相差 47px，这就是用户说的「搭积木」。
+   单行之后头高只跟卡片宽度有关（各档一致），正文起点对齐。
+
+   标题段的 min-width 不再给 112px（会把操作区顶下去），只要 56px 保住
+   「切/请/模」前两个字可读；再窄就整块收掉切换器（见下面的容器查询）。 */
+.rg-dash .rg-actions {
+  flex-wrap: nowrap;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+.rg-dash .rg-mhead > div:first-child {
+  min-width: min(56px, 100%);
+}
+/* 窄卡里形态切换器收掉：165px 卡可用宽只有 137px，标题 56 + 关闭 18 + 间距 8
+   已经用掉 82px，五个形态按钮最少也要 81px（5×15+内边距）—— 两者不可能并存。
+   收掉切换器的代价是「窄卡里暂时不能换形态」，加宽就回来，比把标题压成「…」划算。 */
+@container (max-width: 230px) {
+  .rg-dash .rg-actions > .no-drag {
+    display: none;
+  }
+}
 /* —— 模块头部：字号随卡片宽度连续缩放 ——
    h3 之前是固定 13.5px、副标题固定 11px，卡片一窄就只能靠 truncate 截成「请...」。
    现在标题 12.2~14.2px、副标题 10~11px 随 cqi 渐变，缩到极限也不至于一个字都放不下。 */
@@ -238,10 +261,6 @@ function useGridStyles() {
   .rg-dash .rg-actions {
     gap: 3px;
   }
-  .rg-dash .rg-actions > button {
-    padding-left: 4px;
-    padding-right: 4px;
-  }
 }
 /* 「全部模型 ›」这类文字跳转按钮在 400px 以下整块收掉：
    202px 宽的卡片里，视图切换器（5×24px）+ 跳转按钮 + 复制 + 关闭 = 253px，
@@ -251,12 +270,71 @@ function useGridStyles() {
     display: none;
   }
 }
-/* 再窄一档时视图切换器的每个钮也缩 4px，保证两个图标 + 两个操作钮刚好排满一行 */
+/* 再窄一档时视图切换器的每个钮也缩一点（旧规则，现在主尺寸已由下面的 cqi clamp 负责，
+   这里保留只为兼容非 .rg-dash 场景下的旧行为，不再写死 20px 以免覆盖 clamp） */
+
+/* 「复制这一块」是 hover 才显形的次要操作（opacity-0 → group-hover），但它**仍然占位**：
+   165px 宽的卡片里它会把操作区顶到第二行、还把「移除」按钮挤到同一个 x 上
+   （header 换行 + justify-end，后出现的「移除」完全盖住复制，永远点不到）。
+   窄卡里头部横向空间本来就只够「切换器 + 移除」，次要操作收掉；
+   宽卡（>=360px）空间富余，hover 时照常出现。 */
 @container (max-width: 360px) {
-  .rg-dash .rg-actions > .no-drag > button {
-    width: 20px;
-    height: 20px;
+  .rg-dash .rg-actions > .rg-hoverbtn {
+    display: none;
   }
+}
+/* 形态切换器 + 状态 Pill 之外的操作按钮（「查看全部 ›」「复制 cURL」…）在窄卡里收掉：
+   165px 卡片可用宽只有 135px，切换器（5×20 = 106px）+ 移除（24px）= 133px 已经排满，
+   再多一个按钮就必然整体换行。 */
+@container (max-width: 380px) {
+  .rg-dash .rg-actions > .rg-navbtn,
+  .rg-dash .rg-actions > .rg-pill {
+    display: none;
+  }
+}
+/* —— 操作区里的按钮尺寸随卡片宽度连续缩放 ——
+   这是「头部高度不再跟内容多少挂钩」的关键：切换器的按钮个数因模块而异
+   （签到概览 3 个、模型热度 5 个），固定 24px 时 5 个在窄卡里就会把操作区
+   顶成第二行。改成 clamp 后按钮跟卡片同比例收放。 */
+.rg-dash .rg-actions > .no-drag > button {
+  width: clamp(15px, 8.5cqi, 24px);
+  height: clamp(15px, 8.5cqi, 24px);
+}
+.rg-dash .rg-actions > button {
+  flex: 0 0 auto;
+  width: clamp(17px, 9.5cqi, 24px);
+  height: clamp(17px, 9.5cqi, 24px);
+}
+/* —— 操作区里所有控件统一高度 ——
+   头高 = 上下 padding(16px) + 操作区最高控件。实测同一排里
+   「分段控件 34px」和「切换器 26px」会把头高拉成 50 / 42 / 35 三种，
+   正文起点参差 15px。把几个控件的**外框**统一到同一个 cqi clamp 后，
+   同宽卡片头高完全一致，正文起点对齐。 */
+.rg-dash .rg-actions {
+  --rg-ctl-h: clamp(18px, 7.6cqi, 26px);
+}
+.rg-dash .rg-actions > .no-drag,
+.rg-dash .rg-actions > .rg-seg,
+.rg-dash .rg-actions > .rg-pill,
+.rg-dash .rg-actions > button {
+  height: var(--rg-ctl-h);
+  flex: 0 0 auto;
+}
+.rg-dash .rg-actions > .rg-pill {
+  padding-left: clamp(5px, 2.6cqi, 10px);
+  padding-right: clamp(5px, 2.6cqi, 10px);
+}
+/* 切换器内部按钮跟随外框高度（外框留 2px padding + 1px 边框） */
+.rg-dash .rg-actions > .no-drag > button {
+  height: calc(100% - 4px);
+  width: clamp(15px, 8.5cqi, 24px);
+}
+/* 分段控件（15m/30m/60m）里的文字按钮：窄卡里跟着收，不让它一家独占 141px */
+.rg-dash .rg-actions .rg-seg > button {
+  height: calc(100% - 8px);
+  padding-left: clamp(4px, 2.4cqi, 10px);
+  padding-right: clamp(4px, 2.4cqi, 10px);
+  font-size: clamp(10px, 2.5cqi, 12px);
 }
 /* —— 模块正文：与卡片同宽的流体字号（模块视图里的固定 text-[Npx] 都换成这些） —— */
 .rg-dash .rg-t-hero {
@@ -277,12 +355,58 @@ function useGridStyles() {
 .rg-dash .rg-t-xs {
   font-size: clamp(9px, 1.8cqi, 10.5px);
 }
+/* —— 2×2 计数格：4 块数量恒定，列数不该交给 auto-fit ——
+   早先 rg-grid-fit-sm 在 214px 卡宽下排成 2 列，4 块正好 2 行，看起来正常；
+   但卡宽涨到 320px 时会变 3 列，第二行只剩 1 块孤零零挂在左边，
+   再涨一档又变 4 列 —— 两次跳档。4 块固定写成 2 列 × 2 行，
+   只在极宽（>= 620px）时才排一行 4 列，中间不出现 3 列这种残行。 */
+.rg-dash .rg-grid-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+@container (min-width: 620px) {
+  .rg-dash .rg-grid-2 {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
 /* 网格最小列宽也随容器走：窄卡两列、宽卡三列，但列宽本身是渐变的，不会整块跳档 */
 .rg-dash .rg-grid-fit-sm {
   grid-template-columns: repeat(auto-fit, minmax(clamp(88px, 26cqi, 116px), 1fr));
 }
 .rg-dash .rg-grid-fit-md {
   grid-template-columns: repeat(auto-fit, minmax(clamp(112px, 34cqi, 148px), 1fr));
+}
+/* —— 常用运维 6 个按钮：列数只取 6 的因数，永不出现残缺行 ——
+   6 个按钮数量恒定，用 auto-fit 时 760/900 宽会排出 4 列或 5 列，
+   第二行只剩 2 个或 1 个按钮，右上角空一块 ——「像搭积木」就散在这里。
+   三档全部整除 6：
+     < 500px   → 2 列 × 3 行（主窗口 960 起走不到，仅侧栏展开时兜底）
+     500~1179  → 3 列 × 2 行（默认 519px 落在这里）
+     >= 1180px → 6 列 × 1 行
+   阈值不是拍的：按钮说明最长「清理账号当前绑定出口」约 10 字 + 有 confirm 时
+   「再点一次立即执行，不可撤销」12 字，11px 字号下需约 182px 才不会省略号；
+   182×6 + 24(容器内边距) + 16(间距) ≈ 1132，留一点余量取 1180。
+   实测 1060 档 6 列时说明被截 16px（省略号吃掉末两字），1180 起归零。 */
+.rg-dash .ops-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+@container (max-width: 499px) {
+  .rg-dash .ops-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@container (min-width: 1180px) {
+  .rg-dash .ops-grid {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+}
+/* 窄卡里按钮上下内边距从 8px 收到 4px：3 行 × (8+8+内容) 在 171px 正文里
+   差 10~12px，收掉后两行按钮 39px 高、整块 157px，正文不再出滚动条。 */
+@container (max-width: 499px) {
+  .rg-dash .ops-grid > .ops-btn {
+    padding-top: 4px;
+    padding-bottom: 4px;
+  }
 }
 /* 极窄指标卡（688px 窗口下实测列宽 112px）里说明文字只剩一行的高度：
    Tailwind 的 line-clamp-2 会把「启用 1.6 万 站 · 存活率 47%」折成两行，

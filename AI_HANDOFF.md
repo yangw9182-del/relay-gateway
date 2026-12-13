@@ -6547,6 +6547,213 @@ HealthModule 是「小仪表盘」（52~80），DonutView 是「主图」（56~1
 - `useContainerWidth` 的 `getContentWidth` **优先** `parseFloat(getComputedStyle(node).width)`，
   不是 `clientWidth`；所以给容器设 `style.width` 能真实驱动它（已用于本轮所有档位测量）。
 
+## 4.64 模块头部「头高由按钮数量决定」：同排卡片正文起点错位 20~47px
+
+用户反复说的「像搭积木」，在 §4.63 修掉 KPI 五联卡之后还剩一条更普遍的原因：
+**卡片头部会换行**。`ModuleShell` 的 header 是 `flex-wrap`，于是「这个模块恰好有几个
+按钮」直接决定了头高 —— 同一排、同样宽的两张卡，一张 42px 一张 89px，正文起点差 47px。
+
+### 4.64.1 取证（dashW 519 默认窗口，逐张量 header 高度）
+
+| 卡片 | 卡宽 | 头高 | 操作区子元素（宽 / px） |
+|---|---|---|---|
+| 请求吞吐趋势 | 298 | **70** | 形态切换器 66 + 分段控件 141 + 复制 24 + 关闭 24 → 2 行 |
+| 健康度与出口分布 | 209 | **89** | 切换器 66 + Pill 70 + 复制 24 + 关闭 24 → 4 行 |
+| 高速主力站点 Top 6 | 253 | **89** | 切换器 106 + 查看全部 69 + 复制 24 + 关闭 24 |
+| 模型热度 / 失败诊断 | 165 | **89** | 切换器 106 + 隐藏 + 复制 24 + 关闭 24 |
+| 站点分级与活号分布 | 254 | 42 | 无（只有关闭） |
+| 签到概览 | 165 | 42 | 切换器 3 个按钮（66） |
+| 最近调用 | 298 | 41 | 无 |
+
+同宽对照：253px 的两张卡 **42 vs 89**；165px 的两张卡 **42 vs 89**。头高差 47px 全部来自
+操作区折行，与卡片宽度无关。
+
+### 4.64.2 顺带发现一个真 bug：复制按钮永远点不到
+
+「复制这一块」按钮是 `opacity-0 group-hover:opacity-100`，**`opacity: 0` 仍然占位**。
+在 165px 卡里它与「移除」按钮落在同一个 x 坐标，而它在 DOM 里更靠前 —— 鼠标移上去时
+两者一起显形，但**「移除」压在它上面**，点击永远落到移除按钮上。这不是观感问题，
+是功能失效。
+
+### 4.64.3 改法：头部永远单行 + 操作区所有控件统一高度
+
+**(a) `ModuleShell.tsx`** —— header 的 `flex-wrap items-center gap-x-2 gap-y-1` 改成
+`flex-nowrap items-center gap-x-2`；复制按钮加类名 `rg-hoverbtn`，并在注释里写明
+「既然永远单行，装不下的按钮必须整块收掉，不能靠折行把 DOM 顺序打乱」。
+
+**(b) `Controls.tsx`** —— 给 `Pill` 根 span 加 `rg-pill`，给 `SegmentedControl` 根 div 加
+`rg-seg`。这两个组件全站复用，但新类名只在 `.rg-dash .rg-actions` 后代下生效，
+不影响其它页面。
+
+**(c) `Overview.tsx` 内联 `<style>`** —— 关键是用**一个变量统一所有控件的高度**：
+
+```css
+.rg-dash .rg-actions {
+  --rg-ctl-h: clamp(18px, 7.6cqi, 26px);
+  flex-wrap: nowrap;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+.rg-dash .rg-actions > .no-drag,
+.rg-dash .rg-actions > .rg-seg,
+.rg-dash .rg-actions > .rg-pill,
+.rg-dash .rg-actions > button {
+  height: var(--rg-ctl-h);
+  flex: 0 0 auto;
+}
+.rg-dash .rg-actions > .no-drag > button {
+  height: calc(100% - 4px);   /* 分段控件的内层按钮留 2px 边距 */
+  width: clamp(15px, 8.5cqi, 24px);
+}
+.rg-dash .rg-actions .rg-seg > button {
+  height: calc(100% - 8px);
+  padding-left: clamp(4px, 2.4cqi, 10px);
+  padding-right: clamp(4px, 2.4cqi, 10px);
+  font-size: clamp(10px, 2.5cqi, 12px);
+}
+.rg-dash .rg-mhead > div:first-child {
+  min-width: min(56px, 100%);   /* 保住标题前两个字可读 */
+}
+@container (max-width: 230px) {
+  .rg-dash .rg-actions > .no-drag { display: none; }   /* 形态切换器整块收掉 */
+}
+@container (max-width: 360px) {
+  .rg-dash .rg-actions > .rg-hoverbtn { display: none; }   /* 同时解决 4.64.2 的遮挡 */
+}
+@container (max-width: 380px) {
+  .rg-dash .rg-actions > .rg-navbtn,
+  .rg-dash .rg-actions > .rg-pill { display: none; }
+}
+```
+
+同时删掉三条旧规则：`@container (max-width: 360px) { .no-drag > button { width:20px; height:20px } }`、
+`@container (max-width: 340px) { .rg-actions > button { padding-left/right: 4px } }`。
+它们用固定 px 覆盖 clamp，是「头高还是三档」的元凶。
+
+### 4.64.4 迭代中判掉的五个方案（别重试）
+
+1. **标题段 `min-width: min(112px, 100%)`** —— 把操作区整体顶到第二行，头高从 42 变 62/89，
+   反而制造新的不一致。最终降到 `min(56px, 100%)`。
+2. **`@container (max-width: 380px) { .rg-actions { flex-basis: 100% } }`** —— 强制操作区独占
+   第二行，头高 62/89 仍不一致，且与 `flex-nowrap` 直接冲突。
+3. **`@container (max-width: 210px) { ... width: 18px }`** —— 与 cqi clamp 重复且会覆盖它。
+4. **只给 `.rg-pill` / `.rg-seg` 设高度，不管 `button`** —— 24px 的按钮仍决定行高，
+   头高还是 47/43/37 三档。**必须把所有子元素都锁到同一个 `--rg-ctl-h`。**
+5. **给整个 `.rg-actions` 设 `height`** —— 子元素溢出而不是收缩，头高反而不对齐。
+
+### 4.64.5 验收（dashW 519，真实源码 + `location.reload()`）
+
+```
+核心指标 519/47        常用运维 519/47
+请求吞吐趋势 298/39    最近调用 298/39
+健康度与出口分布 209/35  客户端接入凭证 209/35
+站点分级与活号分布 254/36 免费模型 254/36
+高速主力站点 Top 6 253/36 成本估算 253/36
+签到概览 / 模型热度 / 失败诊断 165/35（三张一致）
+```
+
+**同宽卡片头高完全一致**（519→47、298→39、209→35、254→36、253→36、165→35），
+标题截断量（`h3.scrollWidth - h3.clientWidth`）与头部溢出量（`header.scrollWidth - header.clientWidth`）
+**全部为 0**。逐档（440→1440 十档）扫描头高随宽度连续变化，无突变。
+
+### 4.64.6 方法论：头高只能跟宽度有关，不能跟内容有关
+
+判据一句话：**同一排、同样宽的两张卡，头高必须相等。**
+只要 header 允许换行，头高就变成「内容数量的函数」；一排里只要有一个模块多两个按钮，
+整排正文起点就会错位。正确形状：
+
+1. header `flex-nowrap`（禁止换行）；
+2. 操作区所有控件锁到**一个**高度变量（否则最高的那个仍然决定行高）；
+3. 装不下的控件用**容器查询按宽度**整块收掉（`display: none`），
+   而不是靠折行、缩小字号或 `overflow: hidden` 蒙混。
+
+顺带记一条判据：**`opacity: 0` 的按钮仍在布局里**，只要它和别的按钮位置重叠，
+就会被后渲染的那个吃掉点击 —— 「悬停才出现的按钮」必须配 `pointer-events: none`
+或干脆按宽度 `display: none`。
+
+---
+
+## 4.65 数量恒定的网格：auto-fit 会排出残缺行
+
+§4.63 已经把「数量恒定 → 列数写死」用在了 KPI 五联卡上。本轮把同一判据推到另两处，
+它们此前一直用 `auto-fit`：
+
+### 4.65.1 常用运维 6 个按钮
+
+原 `grid rg-grid-fit-md gap-2`（`repeat(auto-fit, minmax(clamp(112px,34cqi,148px),1fr))`）。
+逐档实测列数：**519 → 3 列、620 → 3 列、760 → 4 列、900 → 5 列、1060 → 6 列、1240 → 7 列**。
+4 列时第二行只剩 2 个按钮、5 列时第二行只剩 1 个 —— 右上角空一块，正是「搭积木」散架的样子。
+5 列/7 列更是**连行数都变了**（2 行 → 1 行），这是纯视觉跳档。
+
+改法：只保留 6 的因数三档，`< 500px → 2 列 × 3 行`、`500~1179 → 3 列 × 2 行`、
+`>= 1180px → 6 列 × 1 行`。6 列阈值取 1180 而非 1020：1060 档实测 6 列时按钮说明被截 16px
+（省略号吃掉末两字），1180 起归零。
+
+窄档（`< 500px`，仅侧栏展开时出现）追加 `padding-top/bottom: 4px`，把 3 行按钮从
+47px 收到 39px，**顺带消掉了此前一直存在的「常用运维 +12px 内部滚动」**。
+
+同时把两处过长的说明文案收短（实测被截 9px 与 3~9px）：
+`查看入账并立即触发签到` → **`入账并立即签到`**；
+`刷新 gateway_config.json` → **`刷新配置文件`**；
+武装态 `再点一次立即执行，不可撤销` → **`再点确认（不可撤销）`**。
+改完 519 档 6 个按钮的说明**截断量全部为 0**。
+
+### 4.65.2 成本估算 / 签到概览的计数格
+
+原 `grid rg-grid-fit-sm gap-2 rg-t-md`（`minmax(clamp(88px,26cqi,116px),1fr)`）。
+成本估算固定 4 块：卡宽 214~253 时是 2 列（正常），涨到 320 附近变 3 列 → 第二行只剩 1 块，
+再涨变 4 列 —— 两次跳档。新增 `.rg-grid-2`：固定 2 列，`>= 620px` 才变 4 列，
+中间不出现 3 列残行。
+
+签到概览只有 2 块，卡宽 165 时 `rg-grid-fit-sm` 实际排成 **1 列**（下限 88px > 可用宽 65px），
+两块上下堆叠占掉 102px；改成 `.rg-grid-2` 后仍是 2 列，但因下限放宽、真实宽度 131px，
+两块并排 —— 与本轮 `rg-grid-fit-sm` 保留原样并不冲突（那块仍是 2 块，`auto-fit` 不会残行）。
+
+### 4.65.3 判定不改：Hero 在 440px 下的内部滚动
+
+`dash 440` 时唯一残留的内部滚动是 Hero 正文：`clientHeight 142 / scrollHeight 200`（+58px）。
+原因是 Hero 的 4 个按钮组（`快速自检 / 测速出口池 / 热重载 / 打开签到中心`）总宽 410px，
+在 440px 卡里只能放下 3 个，第 4 个折到第二行（实测按钮 top 318 与 358 两档）。
+**判定不改**，理由：
+① `crates/gw-desktop/src/main.rs` 主窗口 `min_size` 是 960×620，`dash 440` 只在
+「侧栏展开 + 拖到最小」时出现，默认 519px 下 `scrollHeight == clientHeight == 142` 无滚动；
+② Hero 正文本来就声明了 `overflow-y-auto`，是既定交互；
+③ 强行收按钮会删掉「打开签到中心」这一主动作，信息损失大于收益。
+
+### 4.65.4 验收
+
+`dash 519` 与 `440/480/560/700/900/1060/1180/1240/1440` 全部十档扫描：
+**除 Hero 440 档 +58px 外，其余卡片全部 `all clean`**（无标题截断、无头部溢出、无正文滚动）。
+`cd desktop && npm run build` → EXIT=0，`built in 5.92s`，2266 modules 级；
+`index-*.css` 72.48 kB，`index-*.js` 367.18 kB（gzip 107.79）。
+Rust 零改动：`gw-cli check --listen 127.0.0.1:8799` → `配置 OK：16532 组，3230 个模型名，入口密钥 已设置`；
+`roundtrip` → `往返差异 0 处`。
+
+### 4.65.5 方法论：什么数量算「恒定」
+
+| 内容 | 数量是否恒定 | 正确形状 |
+|---|---|---|
+| KPI 五项计数 | 恒定 5 | `repeat(5, minmax(0,1fr))` |
+| 常用运维 | 恒定 6 | 只取 6 的因数：2 / 3 / 6 |
+| 成本估算指标 | 恒定 4 | 2 列，`>=620px` 才 4 列 |
+| 模型 Top N、站点列表 | **可变** | `auto-fit` 可用，但下限必须 `cqi` |
+
+判据：**列数变化时会不会出现「最后一行不满」？** 会，且内容数量恒定，就必须写死因数。
+内容数量可变的列表（Top N、站点排行）残行是自然的，不算缺陷。
+
+### 4.65.6 工具坑（本轮新增）
+
+- **`browser.evaluate` 连续改 `host.style.width` 做逐档测量时，每档必须等 ≥2000ms。**
+  dev 页 rAF 被节流到 ~1fps，而 RGL 的 `useContainerWidth` 走 rAF，
+  900ms 常常读到**上一档**的数字（本轮曾出现「dash 440 却量到 card 519」）。
+  2200ms 后才稳定。
+- 注入临时 `<style id="exp-xxx">` 做候选实验时，**同一个 `id` 重复注入会让旧规则继续生效**，
+  每轮结束必须 `document.getElementById('exp-xxx').remove()`，否则跨档数据互相污染。
+- 量「文案是否被截」要对**叶子元素**取 `scrollWidth - clientWidth`，
+  在父容器上量会因为 flex 收缩得到 0。
+- 判断某个 `@container` 阈值是否真正生效，最直接的办法是量目标的
+  `getComputedStyle(el).gridTemplateColumns.split(' ').length`，而不是推理 cqi 换算。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
