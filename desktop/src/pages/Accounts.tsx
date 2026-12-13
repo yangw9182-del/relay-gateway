@@ -16,6 +16,7 @@ import { api, getEntryKey, post } from '../lib/api';
 import { fmtCompact, fmtInt, fmtMs } from '../lib/format';
 import type { AccountPoolRow } from '../types';
 import { AppleCheckbox, AppleSwitch, EmptyState, ErrorState, LoadingState, Pill, SegmentedControl, StatCard } from '../components/Controls';
+import { Num } from '../components/overview/CountUp';
 import { ArmButton } from '../components/Interactions';
 import type { SheetConfig } from '../components/SheetModal';
 
@@ -236,7 +237,7 @@ export function AccountsPage({
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4 min-[880px]:grid-cols-4">
         <StatCard
           label="全池账号总数"
-          value={fmtCompact(summary.all)}
+          value={<Num value={summary.all} fmt={fmtCompact} />}
           hint="跨全部网关接入站点"
           tone="blue"
           icon={Users}
@@ -247,7 +248,7 @@ export function AccountsPage({
         />
         <StatCard
           label="健康在线"
-          value={fmtCompact(summary.alive)}
+          value={<Num value={summary.alive} fmt={fmtCompact} />}
           hint="可随时参与转发"
           tone="green"
           icon={CheckCircle2}
@@ -258,7 +259,7 @@ export function AccountsPage({
         />
         <StatCard
           label="冷却暂避"
-          value={fmtCompact(summary.cooled)}
+          value={<Num value={summary.cooled} fmt={fmtCompact} />}
           hint="429 / 临时失败冷却中"
           tone="amber"
           icon={Clock}
@@ -269,7 +270,7 @@ export function AccountsPage({
         />
         <StatCard
           label="已停用密钥"
-          value={fmtCompact(summary.disabled)}
+          value={<Num value={summary.disabled} fmt={fmtCompact} />}
           hint="人工停用或空密钥"
           tone="red"
           icon={Activity}

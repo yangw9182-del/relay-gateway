@@ -6,6 +6,7 @@ import { fmtClock, fmtCompact, fmtInt, fmtMs } from '../lib/format';
 import type { ProxyStateResponse } from '../types';
 import { EmptyState, ErrorState, LoadingState, Pill, SegmentedControl, StatCard } from '../components/Controls';
 import { LocalProxyForwardCard } from '../components/AdvancedPanels';
+import { Num } from '../components/overview/CountUp';
 
 export function PoolPage({
   hmsIpMode,
@@ -247,19 +248,19 @@ export function PoolPage({
           Top 10」与活跃节点表全推到首屏之外。960 窗口内容区 677px、每张卡 126px
           实测标签/数值/说明零截断，所以把并行的闸门提前到 960px。 */}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5 min-[960px]:grid-cols-5">
-        <StatCard label="代理库存" value={fmtCompact(s?.total)} hint="含待验证节点" tone="slate" icon={Globe} />
+        <StatCard label="代理库存" value={<Num value={s?.total} fmt={fmtCompact} />} hint="含待验证节点" tone="slate" icon={Globe} />
         <StatCard
           label="可用出口"
-          value={fmtCompact(s?.alive)}
+          value={<Num value={s?.alive} fmt={fmtCompact} />}
           hint={`HTTP ${fmtCompact(data?.schemes?.http || 0)} · SOCKS ${fmtCompact(data?.schemes?.socks || 0)}`}
           tone={(s?.alive || 0) > 0 ? 'green' : 'amber'}
           icon={CircleCheck}
         />
-        <StatCard label="国内出口 (CN)" value={fmtCompact(s?.cn)} hint="国内节点总数" tone="blue" icon={Network} />
-        <StatCard label="海外出口" value={fmtCompact(s?.foreign)} hint="非 CN 地域节点" tone="violet" icon={Globe} />
+        <StatCard label="国内出口 (CN)" value={<Num value={s?.cn} fmt={fmtCompact} />} hint="国内节点总数" tone="blue" icon={Network} />
+        <StatCard label="海外出口" value={<Num value={s?.foreign} fmt={fmtCompact} />} hint="非 CN 地域节点" tone="violet" icon={Globe} />
         <StatCard
           label="冷却 / 待测"
-          value={fmtCompact(badN)}
+          value={<Num value={badN} fmt={fmtCompact} />}
           hint={s?.last_refresh ? `同步于 ${fmtClock(s.last_refresh * 1000)}` : '每 30 分钟同步'}
           tone="amber"
           icon={Shield}

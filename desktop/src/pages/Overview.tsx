@@ -1135,6 +1135,76 @@ export function OverviewPage({
   return (
     <div className="space-y-3">
       {/*
+        §4.94 首页页头。
+
+        其余 11 个页面打开时都是「20px 粗体标题 + 12px 副标题 + 右侧动作区」，
+        只有首页直接把卡片堆上来 —— 没有视觉起点，第一眼看到的就是一堆同级
+        面板，这也是「界面太普通」最直接的一条。这里把首页补齐，并顺手把
+        「预设 / 动效 / 锁定 / 重置」这四个页面级控制从下面的工具条搬到页头
+        右侧：工具条留给「模块管理」这种只跟栅格编辑有关的开关，层级才分得开。
+
+        标题必须用与其余页面**完全相同**的 class 串（20px / font-bold /
+        tracking-tight / text-ink）：index.css 里那条 h1 的 accent 短柱用的是
+        属性选择器整串匹配，class 串一致才能自动命中，不用再写一份样式。
+        页头必须与 `.rg-dash` 是兄弟节点，不能包住栅格 —— 栅格宽度是靠
+        容器 ref 测量的，多一层 flex 父级会改变测量结果。
+      */}
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          <h1 className="text-[20px] font-bold tracking-tight text-ink">运行概览</h1>
+          <p className="text-[12px] text-muted">
+            站点、账号与流量的实时总览 · 布局与动效都按块定制
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {PRESETS.map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              onClick={() => usePreset(p.id)}
+              title={p.desc}
+              className="rounded-lg border border-hairline/70 bg-elevated/70 px-2 py-1 text-[11.5px] font-medium text-muted transition hover:border-sky-400/50 hover:text-ink"
+            >
+              {p.name}
+            </button>
+          ))}
+          <button
+            type="button"
+            onClick={() => setFxOpen(true)}
+            title="逐块挑选动效（16 种，按功耗分级）"
+            className={`inline-flex h-[26px] items-center gap-1 rounded-lg border px-2 text-[11.5px] font-medium transition ${
+              fxOpen
+                ? 'border-sky-400/60 bg-sky-500/10 text-sky-600 dark:text-sky-400'
+                : 'border-hairline/70 bg-elevated/70 text-muted hover:border-sky-400/50 hover:text-ink'
+            }`}
+          >
+            <Sparkles size={12.5} />
+            动效
+          </button>
+          <button
+            type="button"
+            onClick={() => toggleFlag('locked')}
+            title={dash.locked ? '解锁布局（可拖拽/缩放）' : '锁定布局（防止误碰）'}
+            className={`grid h-[26px] w-[26px] place-items-center rounded-lg border transition ${
+              dash.locked
+                ? 'border-amber-400/60 bg-amber-500/10 text-amber-600 dark:text-amber-400'
+                : 'border-hairline/70 bg-elevated/70 text-muted hover:text-ink'
+            }`}
+          >
+            {dash.locked ? <Lock size={12.5} /> : <Unlock size={12.5} />}
+          </button>
+          <button
+            type="button"
+            onClick={doReset}
+            title="恢复默认布局"
+            className="grid h-[26px] w-[26px] place-items-center rounded-lg border border-hairline/70 bg-elevated/70 text-muted transition hover:text-ink"
+          >
+            <RotateCcw size={12.5} />
+          </button>
+        </div>
+      </header>
+
+      {/*
         首次启动引导：没有任何分组时给出下一步，而不是让用户面对一屏 0。
 
         注意必须先确认 stats 已经到手再判断 —— 旧写法 `(stats?.totals?.groups || 0) === 0`
@@ -1189,81 +1259,37 @@ export function OverviewPage({
         </div>
       )}
 
-      {/* 模块管理工具条 */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setManageOpen((v) => !v)}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[12px] font-medium transition ${
-              manageOpen
-                ? 'border-sky-400/60 bg-sky-500/10 text-sky-600 dark:text-sky-400'
-                : 'border-hairline/70 bg-elevated/70 text-muted hover:text-ink'
-            }`}
-          >
-            <LayoutGrid size={13} />
-            模块管理
-            <span className="rounded-full bg-elevated px-1.5 text-[10px] font-semibold text-muted">
-              {dash.instances.length} 块
-            </span>
-            {idleTemplates.length > 0 && (
-              <span className="rounded-full bg-amber-500/20 px-1.5 text-[10px] font-semibold text-amber-600 dark:text-amber-400">
-                {idleTemplates.length} 未放置
-              </span>
-            )}
-          </button>
-          <span className="text-[11px] text-muted">
-            {dash.locked
-              ? '布局已锁定：解锁后可拖拽/缩放 · 双击标题可改名 · 「动效」里按块挑选动画'
-              : '拖拽标题栏重排 · 四边四角缩放 · 双击标题改名 · 「动效」按块挑 16 种动画'}
+      {/*
+        §4.94 模块管理工具条：页面级的四个控制（预设 / 动效 / 锁定 / 重置）
+        已上移到页头右侧，这里只留「模块管理」这个跟栅格编辑直接相关的开关
+        与说明文案。工具条比页头弱一级 —— 11.5px、muted，不再和标题抢注意力。
+      */}
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          onClick={() => setManageOpen((v) => !v)}
+          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition ${
+            manageOpen
+              ? 'border-sky-400/60 bg-sky-500/10 text-sky-600 dark:text-sky-400'
+              : 'border-hairline/70 bg-elevated/70 text-muted hover:text-ink'
+          }`}
+        >
+          <LayoutGrid size={13} />
+          模块管理
+          <span className="rounded-full bg-elevated px-1.5 text-[10px] font-semibold text-muted">
+            {dash.instances.length} 块
           </span>
-        </div>
-        <div className="flex items-center gap-1.5">
-          {PRESETS.map((p) => (
-            <button
-              key={p.id}
-              type="button"
-              onClick={() => usePreset(p.id)}
-              title={p.desc}
-              className="rounded-lg border border-hairline/70 bg-elevated/70 px-2 py-1 text-[11.5px] font-medium text-muted transition hover:border-sky-400/50 hover:text-ink"
-            >
-              {p.name}
-            </button>
-          ))}
-          <button
-            type="button"
-            onClick={() => setFxOpen(true)}
-            title="逐块挑选动效（16 种，按功耗分级）"
-            className={`inline-flex h-[26px] items-center gap-1 rounded-lg border px-2 text-[11.5px] font-medium transition ${
-              fxOpen
-                ? 'border-sky-400/60 bg-sky-500/10 text-sky-600 dark:text-sky-400'
-                : 'border-hairline/70 bg-elevated/70 text-muted hover:border-sky-400/50 hover:text-ink'
-            }`}
-          >
-            <Sparkles size={12.5} />
-            动效
-          </button>
-          <button
-            type="button"
-            onClick={() => toggleFlag('locked')}
-            title={dash.locked ? '解锁布局（可拖拽/缩放）' : '锁定布局（防止误碰）'}
-            className={`grid h-[26px] w-[26px] place-items-center rounded-lg border transition ${
-              dash.locked
-                ? 'border-amber-400/60 bg-amber-500/10 text-amber-600 dark:text-amber-400'
-                : 'border-hairline/70 bg-elevated/70 text-muted hover:text-ink'
-            }`}
-          >
-            {dash.locked ? <Lock size={12.5} /> : <Unlock size={12.5} />}
-          </button>
-          <button
-            type="button"
-            onClick={doReset}
-            title="恢复默认布局"
-            className="grid h-[26px] w-[26px] place-items-center rounded-lg border border-hairline/70 bg-elevated/70 text-muted transition hover:text-ink"
-          >
-            <RotateCcw size={12.5} />
-          </button>
-        </div>
+          {idleTemplates.length > 0 && (
+            <span className="rounded-full bg-amber-500/20 px-1.5 text-[10px] font-semibold text-amber-600 dark:text-amber-400">
+              {idleTemplates.length} 未放置
+            </span>
+          )}
+        </button>
+        <span className="text-[11px] text-muted">
+          {dash.locked
+            ? '布局已锁定：解锁后可拖拽/缩放 · 双击标题可改名'
+            : '拖拽标题栏重排 · 四边四角缩放 · 双击标题改名'}
+        </span>
       </div>
 
       {manageOpen && (

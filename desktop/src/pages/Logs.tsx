@@ -17,6 +17,7 @@ import { startPolling } from '../lib/power';
 import { fmtCompact, fmtHm, fmtInt, fmtMs, pct } from '../lib/format';
 import type { CallItem, MatrixRow, TokenTrendResponse } from '../types';
 import { EmptyState, ErrorState, LoadingState, Pill, SegmentedControl, StatCard } from '../components/Controls';
+import { Num } from '../components/overview/CountUp';
 import { CallsTable } from '../components/CallsTable';
 import { SlideToConfirm } from '../components/Interactions';
 
@@ -230,10 +231,10 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
       {tab === 'matrix' && (
         <>
           <div className="grid grid-cols-2 gap-3 lg:grid-cols-4 min-[880px]:grid-cols-4">
-            <StatCard label="窗口请求" value={fmtCompact(totalReq)} hint={`时间窗 ${win}`} tone="blue" icon={Activity} />
-            <StatCard label="成功次数" value={fmtCompact(totalOk)} hint="返回有效正文" tone="green" icon={CheckCircle2} />
-            <StatCard label="失败次数" value={fmtCompact(totalFail)} hint="含超时、限流与上游报错" tone={totalFail > 0 ? 'red' : 'slate'} icon={XCircle} />
-            <StatCard label="窗口成功率" value={`${totalRate.toFixed(1)}%`} hint={`覆盖 ${fmtInt(siteBars.length)} 个活跃站`} tone={totalRate >= 70 ? 'green' : 'amber'} icon={BarChart3} />
+            <StatCard label="窗口请求" value={<Num value={totalReq} fmt={fmtCompact} />} hint={`时间窗 ${win}`} tone="blue" icon={Activity} />
+            <StatCard label="成功次数" value={<Num value={totalOk} fmt={fmtCompact} />} hint="返回有效正文" tone="green" icon={CheckCircle2} />
+            <StatCard label="失败次数" value={<Num value={totalFail} fmt={fmtCompact} />} hint="含超时、限流与上游报错" tone={totalFail > 0 ? 'red' : 'slate'} icon={XCircle} />
+            <StatCard label="窗口成功率" value={<Num value={totalRate} fmt={(v) => v.toFixed(1)} suffix="%" />} hint={`覆盖 ${fmtInt(siteBars.length)} 个活跃站`} tone={totalRate >= 70 ? 'green' : 'amber'} icon={BarChart3} />
           </div>
 
           <div className="apple-card overflow-hidden">
@@ -341,10 +342,10 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
       {tab === 'tokens' && (
         <>
           <div className="grid grid-cols-2 gap-3 lg:grid-cols-4 min-[880px]:grid-cols-4">
-            <StatCard label="累计 Token" value={fmtCompact(trend?.total_tokens || 0)} hint={`时间窗 ${win}`} tone="violet" icon={Coins} />
-            <StatCard label="统计请求数" value={fmtCompact(trend?.total_reqs || 0)} hint="含历史合并桶" tone="blue" icon={ListOrdered} />
-            <StatCard label="单桶峰值 Token" value={fmtCompact(trend?.max_tokens || 0)} hint="小时/时段最高" tone="green" icon={BarChart3} />
-            <StatCard label="窗口均速 TPS" value={String(trend?.avg_tps ?? 0)} hint="Token / 秒" tone="amber" icon={Activity} />
+            <StatCard label="累计 Token" value={<Num value={trend?.total_tokens || 0} fmt={fmtCompact} />} hint={`时间窗 ${win}`} tone="violet" icon={Coins} />
+            <StatCard label="统计请求数" value={<Num value={trend?.total_reqs || 0} fmt={fmtCompact} />} hint="含历史合并桶" tone="blue" icon={ListOrdered} />
+            <StatCard label="单桶峰值 Token" value={<Num value={trend?.max_tokens || 0} fmt={fmtCompact} />} hint="小时/时段最高" tone="green" icon={BarChart3} />
+            <StatCard label="窗口均速 TPS" value={<Num value={trend?.avg_tps ?? 0} />} hint="Token / 秒" tone="amber" icon={Activity} />
           </div>
 
           <div className="apple-card overflow-hidden">
@@ -394,28 +395,39 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
           <div className="grid grid-cols-2 gap-3 lg:grid-cols-4 min-[880px]:grid-cols-4">
             <StatCard
               label="最近流水样本"
-              value={fmtInt(callsSummary.total || 0)}
+              value={<Num value={callsSummary.total || 0} fmt={fmtInt} />}
               hint={`成功 ${callsSummary.ok || 0} · 失败 ${callsSummary.fail || 0}`}
               tone="blue"
               icon={Activity}
             />
             <StatCard
               label="样本成功率"
-              value={`${pct(callsSummary.ok || 0, Math.max(1, callsSummary.total || 0)).toFixed(1)}%`}
+              value={
+                <Num
+                  value={pct(callsSummary.ok || 0, Math.max(1, callsSummary.total || 0))}
+                  fmt={(v) => v.toFixed(1)}
+                  suffix="%"
+                />
+              }
               hint="实时保留最近 200 次尝试"
               tone="green"
               icon={CheckCircle2}
             />
             <StatCard
               label="平均耗时 / TTFT"
-              value={fmtMs(callsSummary.avg_ms || 0)}
+              value={<Num value={callsSummary.avg_ms || 0} fmt={fmtMs} />}
               hint={`首字均耗 ${fmtMs(callsSummary.ttft_avg_ms || 0)}`}
               tone="amber"
               icon={BarChart3}
             />
             <StatCard
               label="样本 Token 合计"
-              value={fmtCompact((callsSummary.prompt_tokens || 0) + (callsSummary.completion_tokens || 0))}
+              value={
+                <Num
+                  value={(callsSummary.prompt_tokens || 0) + (callsSummary.completion_tokens || 0)}
+                  fmt={fmtCompact}
+                />
+              }
               hint={`↑${fmtCompact(callsSummary.prompt_tokens || 0)} ↓${fmtCompact(callsSummary.completion_tokens || 0)}${
                 (callsSummary.cached_tokens || 0) > 0 ? ` ⚡${fmtCompact(callsSummary.cached_tokens)}` : ''
               }`}

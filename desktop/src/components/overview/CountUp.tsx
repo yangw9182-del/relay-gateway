@@ -8,9 +8,10 @@ import { useEffect, useRef, useState } from 'react';
  * 更小就往下减），所以同一份数据无论是升是降，动效方向都是对的。
  *
  * 约束：
- * - 只在 `value` 变化时动画，首次挂载不滚（避免整屏数字一起从 0 起飞）；
+ * - 首次挂载也滚（从 0 升到终值），时长略长一点；页面的整块数字同时起飞，
+ *   看起来是"载入完成"而不是闪一下；
  * - 用 rAF 逐帧插值而不是 CSS —— 数字本身要参与格式化（万 / 亿 / 百分比）；
- * - `prefers-reduced-motion` 下直接给最终值。
+ * - `prefers-reduced-motion` / 减少动效 / 界面动效总开关关闭时直接给最终值。
  */
 
 /**
@@ -59,53 +60,86 @@ export function useMotionOff(): boolean {
 
 const DURATION = 260;
 
+/**
+ * 首挂载的滚入时长。
+ *
+ * 之前首挂载是"直接给终值"（注释理由是避免整屏数字一起从 0 起飞）。但页面
+ * 每次换页都会整块重挂载（App.tsx 的页面壳带 key），而首页所有指标都走 Num，
+ * 于是这条守卫让「数字递增」这个动效**在任何一次切页里都不会出现** —— 用户说
+ * 「动效根本没体现」首先指的就是它。
+ *
+ * 现在改成首挂载也从 0 滚上来，时长比刷新插值长 60ms：多出来的时间刚好让
+ * 收尾和卡片的 rgEnter 入场（240ms）错开一点，不会显得卡在动画里。
+ */
+const ENTER_DURATION = 320;
+
 export function useCountUp(value: number, duration = DURATION): number {
-  const [shown, setShown] = useState(value);
-  const from = useRef(value);
-  const target = useRef(value);
+  /**
+   * 首帧就要是 0（动效开启时），否则会先闪一帧终值再跳回 0 开始滚。
+   * 这里用惰性初始化读一次开关；后续变化由 useEffect 里的 `off` 接管。
+   */
+  const [shown, setShown] = useState(() => {
+    if (motionOff()) return value;
+    return Number.isFinite(value) ? 0 : value;
+  });
+  /**
+   * 当前**已经显示出来**的值。
+   *
+   * 动的起点必须取它，而不是上一次的目标值：`StrictMode` 下挂载会连着跑两遍
+   * effect（跑 → 清 → 再跑），第一遍刚把目标值记下就被取消，第二遍若以上一次
+   * 目标为起点，起点==终点，数字会直接落到终值 —— 动效看起来完全没发生。
+   */
+  const shownRef = useRef(shown);
   const raf = useRef(0);
   const mounted = useRef(false);
   const off = useMotionOff();
 
   useEffect(() => {
-    if (!mounted.current) {
-      mounted.current = true;
-      from.current = value;
-      target.current = value;
-      setShown(value);
-      return;
-    }
-    if (off || !Number.isFinite(value)) {
-      if (raf.current) {
-        cancelAnimationFrame(raf.current);
-        raf.current = 0;
-      }
-      setShown(value);
-      target.current = value;
-      from.current = value;
-      return;
-    }
-    from.current = target.current;
-    target.current = value;
-    const start = performance.now();
-    const step = (now: number) => {
-      const t = Math.min(1, (now - start) / duration);
-      // easeOutQuad：先快后慢，收尾更"稳"
-      const e = 1 - (1 - t) * (1 - t);
-      setShown(from.current + (target.current - from.current) * e);
-      if (t < 1) {
-        raf.current = requestAnimationFrame(step);
-      } else {
-        raf.current = 0;
-        setShown(target.current);
-      }
-    };
-    if (raf.current) cancelAnimationFrame(raf.current);
-    raf.current = requestAnimationFrame(step);
-    return () => {
+    const stop = () => {
       if (raf.current) cancelAnimationFrame(raf.current);
       raf.current = 0;
     };
+    const commit = (n: number) => {
+      shownRef.current = n;
+      setShown(n);
+    };
+    /** 从 a 滑到 b，easeOutQuad（先快后慢，收尾更"稳"）。 */
+    const animate = (a: number, b: number, dur: number) => {
+      stop();
+      const start = performance.now();
+      const step = (now: number) => {
+        // 必须夹到 0：rAF 的回调时间戳是**帧开始时刻**，可能早于这里调
+        // performance.now() 取出 start 的时间，t 会变成负数 → easeOutQuad
+        // 向后外插，数字先跳到负值再回正（实测首帧出现过 -9,099）。
+        const t = Math.max(0, Math.min(1, (now - start) / dur));
+        const e = 1 - (1 - t) * (1 - t);
+        commit(a + (b - a) * e);
+        if (t < 1) {
+          raf.current = requestAnimationFrame(step);
+        } else {
+          raf.current = 0;
+          commit(b);
+        }
+      };
+      raf.current = requestAnimationFrame(step);
+    };
+
+    const to = Number.isFinite(value) ? value : 0;
+    if (off) {
+      stop();
+      commit(to);
+      return;
+    }
+    const first = !mounted.current;
+    mounted.current = true;
+    const a = first ? 0 : shownRef.current;
+    if (Math.abs(to - a) < 1e-9) {
+      stop();
+      commit(to);
+      return;
+    }
+    animate(a, to, first ? ENTER_DURATION : duration);
+    return stop;
   }, [value, duration, off]);
 
   useEffect(() => () => {
@@ -116,8 +150,12 @@ export function useCountUp(value: number, duration = DURATION): number {
 }
 
 /**
- * 动画数字。`fmt` 决定最终显示（万/亿/整数/百分比），`scale` 会在动画值上先乘。
+ * 动画数字。`fmt` 决定最终显示（万/亿/整数/百分比）。
  * 例如百分比：`<Num value={rate} fmt={(v) => v.toFixed(1)} suffix="%" />`
+ *
+ * 值为 null / undefined / NaN 时渲染 `placeholder`（默认「—」，与 fmtInt /
+ * fmtCompact 对空值的处理一致）：以前各页直接传 fmtCompact(x)，未加载时显示
+ * 「—」；换成 Num 后若把空值当 0 处理，会先把「—」变成「0」再滚上去。
  */
 export function Num({
   value,
@@ -125,14 +163,27 @@ export function Num({
   prefix = '',
   suffix = '',
   className,
+  placeholder = '—',
 }: {
   value: number | null | undefined;
   fmt?: (n: number) => string;
   prefix?: string;
   suffix?: string;
   className?: string;
+  /** 空值时显示的占位（不做动画）。传 null 表示把空值当 0 处理。 */
+  placeholder?: string | null;
 }) {
-  const v = typeof value === 'number' && Number.isFinite(value) ? value : 0;
+  const known = typeof value === 'number' && Number.isFinite(value);
+  if (!known && placeholder != null) {
+    return (
+      <span className={`tabular-nums ${className || ''}`}>
+        {prefix}
+        {placeholder}
+        {suffix}
+      </span>
+    );
+  }
+  const v = known ? (value as number) : 0;
   const shown = useCountUp(v);
   const text = fmt ? fmt(shown) : String(Math.round(shown));
   return (

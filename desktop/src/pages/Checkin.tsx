@@ -41,6 +41,7 @@ import {
   StatCard,
 } from '../components/Controls';
 import { BarView, ColumnView, DonutView, ViewModeSwitch } from '../components/overview/ModuleViews';
+import { Num } from '../components/overview/CountUp';
 import { RandomCheckinAndPythonRescueCard } from '../components/AdvancedPanels';
 
 export function CheckinPage({
@@ -573,14 +574,14 @@ export function CheckinPage({
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4 min-[900px]:grid-cols-4">
         <StatCard
           label="配置站点总数"
-          value={fmtCompact(status?.sites)}
+          value={<Num value={status?.sites} fmt={fmtCompact} />}
           hint={`状态追踪记录 ${fmtCompact(status?.state_sites)} 条`}
           tone="blue"
           icon={Server}
         />
         <StatCard
           label="今日签到成功"
-          value={fmtCompact(status?.ok_today)}
+          value={<Num value={status?.ok_today} fmt={fmtCompact} />}
           hint={status?.running ? '分批任务运行中…' : `状态记录 ${fmtCompact(status?.state_sites)} 条`}
           tone="green"
           icon={CheckCircle2}
@@ -588,7 +589,7 @@ export function CheckinPage({
         />
         <StatCard
           label="今日折算入账"
-          value={fmtCompact(status?.today_in)}
+          value={<Num value={status?.today_in} fmt={fmtCompact} />}
           hint={
             (status?.normal_balance || 0) > 0
               ? `常规余额 $${fmtCompact(status?.normal_balance)} · 约 ${fmtCompact(status?.normal_tokens)} Token`
@@ -600,7 +601,7 @@ export function CheckinPage({
         />
         <StatCard
           label="连续异常站点"
-          value={fmtCompact(status?.failing)}
+          value={<Num value={status?.failing} fmt={fmtCompact} />}
           hint={(status?.failing || 0) > 0 ? '连续失败 ≥3 次需排查凭据' : '全部站点运行健康'}
           tone={(status?.failing || 0) > 0 ? 'red' : 'green'}
           icon={AlertTriangle}

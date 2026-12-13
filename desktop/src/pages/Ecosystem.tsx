@@ -15,6 +15,7 @@ import {
 import { api, del, post } from '../lib/api';
 import { fmtClock, fmtInt, fmtMs } from '../lib/format';
 import { AppleSwitch, EmptyState, ErrorState, LoadingState, Pill, SegmentedControl, StatCard } from '../components/Controls';
+import { Num } from '../components/overview/CountUp';
 import { ArmButton } from '../components/Interactions';
 
 type EcoTab = 'library' | 'memory' | 'artifacts' | 'sessions' | 'ledger' | 'backup';
@@ -805,12 +806,12 @@ export function EcosystemPage({
           )}
           {ledger?.overview && (
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-              <StatCard label="记账请求数" value={fmtInt(ledger.overview.requests || 0)} />
-              <StatCard label="总输入 Token" value={fmtInt(ledger.overview.prompt_tokens || 0)} />
-              <StatCard label="总输出 Token" value={fmtInt(ledger.overview.completion_tokens || 0)} />
+              <StatCard label="记账请求数" value={<Num value={ledger.overview.requests || 0} fmt={fmtInt} />} />
+              <StatCard label="总输入 Token" value={<Num value={ledger.overview.prompt_tokens || 0} fmt={fmtInt} />} />
+              <StatCard label="总输出 Token" value={<Num value={ledger.overview.completion_tokens || 0} fmt={fmtInt} />} />
               <StatCard
                 label="估算费用"
-                value={`$${(ledger.overview.cost_usd || 0).toFixed(4)}`}
+                value={<Num value={ledger.overview.cost_usd || 0} fmt={(v) => `$${v.toFixed(4)}`} />}
                 hint={`≈ ¥${(ledger.overview.cost_cny || 0).toFixed(2)}`}
               />
             </div>
