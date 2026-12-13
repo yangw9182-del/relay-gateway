@@ -73,21 +73,40 @@ export const MODULES: ModuleDef[] = [
   { id: 'kpi', title: '核心指标', desc: '站点 / 账号 / 模型 / 出口 / 签到', lg: { x: 0, y: 10, w: 12, h: 10 }, minW: 6, minH: 10, deps: ['checkin'] },
   // 7/5 分配：1000px 视口下栅格只有 719px，4/12 仅 232px，健康度标题会被截成「健康度与…」；
   // 5/12 给到约 292px，标题与三行状态都能完整显示。
-  { id: 'traffic', title: '流量趋势', desc: '成功/失败吞吐曲线', lg: { x: 0, y: 20, w: 7, h: 20 }, minW: 4, minH: 13, deps: ['groups'] },
+  //
+  // §4.92 minW 4 → 3：屏幕上"有些模块缩小放大很别扭"的最后一块拼图就在这里。
+  // 默认布局里 checkinCal / modelRank / failRank 三块正好是 w === minW === 4，
+  // 于是拖左右手柄时 RGL 一按下就把宽度夹到下限、连 .react-grid-placeholder 都不出现，
+  // 表现成"手柄拖了完全没反应"；而 12 栅格的常用运维拖起来是有 1059→970→881 三段过程感的。
+  // 区别只在"还有没有可缩余量"，所以把有余量的块统一放开到 3 栅格。
+  //
+  // 3 栅格到底能不能装？1340 宽是 171px、960 宽是 160px（colW 45.58），
+  // 逐块强制该宽度后量 .rg-mbody：只有下列块在 160px 下纵向溢出，
+  // 所以它们**必须**留 4 —— 不是保守，是内容真的装不下：
+  //   health  +67px（3 列要 21 行，而 minH 是全局下限，抬到 21 会让 4 列时底部空 70px）
+  //   connect +53px（同样问题，抬到 17 行）
+  //   checkinCal +69px（抬到 16 行）
+  //   cost    +4px（临界，抬到 16 行；差得不多但一旦折行就会跳）
+  // hot 是横向差 38px（detail 视图那一行自然宽 178px），本轮不动、留作后续。
+  // hero / kpi / ops 是整行 12 栅格的块，3 栅格没有意义，保持 6。
+  { id: 'traffic', title: '流量趋势', desc: '成功/失败吞吐曲线', lg: { x: 0, y: 20, w: 7, h: 20 }, minW: 3, minH: 13, deps: ['groups'] },
   { id: 'health', title: '健康度与出口', desc: '成功率环形 + 地区分布', lg: { x: 7, y: 20, w: 5, h: 20 }, minW: 4, minH: 17, deps: [] },
-  { id: 'tiers', title: '站点分级', desc: '按响应等级的站点与活号分布', lg: { x: 0, y: 40, w: 6, h: 22 }, minW: 4, minH: 15, deps: ['groups'] },
+  { id: 'tiers', title: '站点分级', desc: '按响应等级的站点与活号分布', lg: { x: 0, y: 40, w: 6, h: 22 }, minW: 3, minH: 15, deps: ['groups'] },
   // hot 放 6 条记录，h 要 22 单位（约 406px）才不滚动；与 tiers 同高，下一行都从 y62 起。
   // minH 20：把宽度压到 minW=4（232px）时 6 行记录自然高 353px，20 单位（370px）刚好装下。
   { id: 'hot', title: '热门调度', desc: '真实路由尝试次数 Top', lg: { x: 6, y: 40, w: 6, h: 22 }, minW: 4, minH: 20, deps: ['groups'] },
-  // 从这一行起所有模块宽度都 ≥ 4 栅格（约 232px）。这是内部内容的硬下限：
-  // 3 栅格只有 171px，签到概览会折行被截、成本估算小卡会溢出，所以 minW 一并抬到 4。
-  // calls / connect 同排等高收尾。
-  { id: 'calls', title: '最近调用', desc: '实时调用明细（可看失败）', lg: { x: 0, y: 62, w: 7, h: 16 }, minW: 4, minH: 12, deps: [] },
+  // 从这一行起原本全部锁在 4 栅格（约 232px），注释写的是「3 栅格只有 171px，
+  // 签到概览会折行被截、成本估算小卡会溢出」。§4.92 逐块实测后结论更细：
+  //   签到概览 3 列（160px）差 69px、成本估算差 4px —— 这两块确实必须留 4；
+  //   但模型热度 / 失败诊断在 160px 下 oy:0 ox:0，白锁着只是让它们拖不动。
+  // 所以只把 modelRank / failRank 放开到 3。
+  // calls / connect 同排等高收尾（connect 3 列差 53px，保持 4）。
+  { id: 'calls', title: '最近调用', desc: '实时调用明细（可看失败）', lg: { x: 0, y: 62, w: 7, h: 16 }, minW: 3, minH: 12, deps: [] },
   { id: 'connect', title: '客户端接入', desc: 'API Base / cURL 示例', lg: { x: 7, y: 62, w: 5, h: 16 }, minW: 4, minH: 14, deps: [] },
   // 中间一排三块等宽（各 4 栅格 ≈ 232px），内容各自独立滚动。
   { id: 'checkinCal', title: '签到概览', desc: '今日入账 / 异常站点', lg: { x: 0, y: 78, w: 4, h: 18 }, minW: 4, minH: 12, deps: ['checkin'] },
-  { id: 'modelRank', title: '模型热度', desc: '按调用量排序的模型', lg: { x: 4, y: 78, w: 4, h: 18 }, minW: 4, minH: 13, deps: ['ledger'] },
-  { id: 'failRank', title: '失败诊断', desc: '失败原因分布 Top', lg: { x: 8, y: 78, w: 4, h: 18 }, minW: 4, minH: 13, deps: [] },
+  { id: 'modelRank', title: '模型热度', desc: '按调用量排序的模型', lg: { x: 4, y: 78, w: 4, h: 18 }, minW: 3, minH: 13, deps: ['ledger'] },
+  { id: 'failRank', title: '失败诊断', desc: '失败原因分布 Top', lg: { x: 8, y: 78, w: 4, h: 18 }, minW: 3, minH: 13, deps: [] },
   // 常用运维铺满整行：它内部是 auto-fit 多列按钮，窄到 5 栅格（293px）时每个按钮会折成三行，
   // 整块要 400px 以上高度才装得下；给满 12 栅格后可 5~6 列并排，两排即收。
   { id: 'ops', title: '常用运维', desc: '签到 / 测速 / 热重载', lg: { x: 0, y: 96, w: 12, h: 12 }, minW: 6, minH: 12, deps: [] },

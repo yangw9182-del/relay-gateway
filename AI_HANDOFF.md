@@ -10076,6 +10076,136 @@ return 了。原因链（三处源码互相印证）：
   `localStorage.removeItem('rg.dashboard.v5')` + reload，否则下次打开首页看到的是
   被压小的 `站点分级`（275px / 15 行）。
 
+### 4.92 首页缩放（二）：minW 4 → 3，给窄卡留出可缩余量
+
+#### 4.92.1 现象：三块卡「手柄拖了完全没反应」
+
+§4.91 的气泡解决的是「拖了没反应，不知道已经到底」。但还有一种更硬的情况：默认布局里
+`checkinCal` / `modelRank` / `failRank` 三块正好是 **w === minW === 4**，于是按下左右手柄
+的第一帧 RGL 就把宽度夹到下限，连 `.react-grid-placeholder` 都不出现，用户看到的是
+「鼠标拖了半天，卡片一动不动」。对比 `常用运维`（12 列）：placeholder 正常出现，
+宽度 1059 → 970 → 881 三段，过程感清晰。**区别只在「还有没有可缩余量」。**
+
+默认布局 w / minW 余量表（改之前）：
+
+| 块 | w | minW | 可缩列数 |
+|---|---|---|---|
+| traffic 请求吞吐 | 7 | 4 | 3 |
+| health 健康度 | 5 | 4 | 1 |
+| tiers 站点分级 | 6 | 4 | 2 |
+| hot 高速主力 | 6 | 4 | 2 |
+| calls 最近调用 | 7 | 4 | 3 |
+| connect 客户端接入 | 5 | 4 | 1 |
+| **checkinCal 签到概览** | 4 | 4 | **0** |
+| **modelRank 模型热度** | 4 | 4 | **0** |
+| **failRank 失败诊断** | 4 | 4 | **0** |
+| freeQuota 免费模型 | 6 | 4 | 2 |
+| cost 成本估算 | 6 | 4 | 2 |
+| hero / kpi / ops | 12 | 6 | 6 |
+
+#### 4.92.2 先否掉一条「看起来聪明」的做法
+
+原计划是「`w <= minW` 时把 `-e`/`-w` 以及含该方向的角柄降到 `opacity .15`」。
+**这个方案语义不成立**：同一个 e 手柄既能往左缩也能往右加宽，`w <= minW` 只锁住了
+「继续变窄」这一半，把 e 手柄整体变暗会误导用户以为「这块不能加宽了」；而且角柄
+`-ne` / `-se` 也会被连带变暗，等于把「一个方向到底了」表达成「这块废了」。**不做。**
+
+#### 4.92.3 关键约束：minH 是全局下限，不随宽度变化
+
+这是决定「哪些块能降到 3 列」的核心。RGL 的 `minH` 是一个与宽度无关的下限：如果为了
+让某块在 3 列（更窄）时放得下而把 `minH` 抬到 3 列所需，那么它回到默认 4 列时，
+卡片底部会空出一大截 —— 比现在更空旷，得不偿失。
+
+所以判据只能是「**该块在 3 列宽度下的自然高度，是否仍然装得进它现有的 minH**」，
+而不是「3 列能不能用」。
+
+#### 4.92.4 实测依据（960 宽 3 列 = 160px）
+
+960 宽时容器窄、`colW = 45.58`，3 列 = `3×45.58 + 2×12 = 160.7px`，比 1340 宽的 3 列
+（256px，`colW 77.25`）更苛刻，所以以 960 为准做判定。手法：把每块 `el.style.width`
+强制成 160px、`el.style.height` 设成 `minH×19-10`，等重排后量 `.rg-mbody` 的
+`scrollHeight - clientHeight`（oy）与 `scrollWidth - clientWidth`（ox），量完还原。
+
+| 块 | oy | ox | 判定 |
+|---|---|---|---|
+| health 健康度 | **+67** | 0 | 留 4（3 列需 21 行） |
+| connect 客户端接入 | **+53** | 0 | 留 4（需 17 行） |
+| checkinCal 签到概览 | **+69** | 0 | 留 4（需 16 行） |
+| cost 成本估算 | **+4** | 0 | 留 4（临界，折行即跳） |
+| hot 高速主力 | **+65** | **+38** | 留 4（横向还差 38px，另需修内部行） |
+| traffic / tiers / calls / modelRank / failRank / freeQuota / ops / kpi | 0 | 0 | 3 列装得下 |
+
+注意 `hot` 的 `ox: +38` 是横向压破：detail 视图那一行（`.divide-y` 内每条
+`<button className="flex w-full items-center gap-3 rounded-xl px-2.5 py-2">`，右侧还有个
+`w-14` 的数字块）在 160px 下的自然最小宽约 178px。要放开它得先改
+`HotModule.tsx` 的行内间距：`gap-3`(12)→`gap-2`(8)、`px-2.5`(10)→`px-1.5`(6)、
+`w-14`(56)→`w-12`(48)，共省 19px。**本轮不动，留作后续。**
+
+#### 4.92.5 实际改动（`desktop/src/lib/dashboard.ts` 的 `MODULES`）
+
+`minW: 4 → 3` 的 5 块：
+
+- `traffic`（L92）
+- `tiers`（L94）
+- `calls`（L104）
+- `modelRank`（L108）
+- `failRank`（L109）
+
+**保持不变**：
+
+- `hero` / `kpi` / `ops`：`minW: 6` —— 整行 12 栅格的块，允许 3 列没有意义。
+- `health`(4) / `connect`(4) / `checkinCal`(4) / `cost`(4)：3 列纵向真的装不下（见上表）。
+- `hot`(4)：横向差 38px，要改组件内部行才行。
+- `freeQuota`(4)：实测 3 列装得下，但它默认 6 列、已有 2 列余量，不属于「锁死」痛点，
+  保守留下；将来若要统一放开可以一并改。
+
+净效果：默认布局下**不再有「w === minW 所以完全拖不动」的块**（`checkinCal` 仍是 4/4，
+但它是内容真的需要 4 列），`modelRank` / `failRank` 这两块原来拖左右毫无反应的卡现在
+能缩到 3 列，`traffic` / `tiers` / `calls` 的横向自由度也各多出一列。
+
+`sanitize()`（L295-317）本来就强制用代码里的 `minW`/`minH` 覆盖存档值，所以**老存档
+立即生效，不需要迁移版本号、不需要用户点重置**。
+
+#### 4.92.6 实测验证
+
+- **1340×860**：14 块的 `data-minw` 全部符合预期 —— hero 6 / kpi 6 / traffic 3 /
+  health 4 / tiers 3 / hot 4 / calls 3 / connect 4 / checkinCal 4 / modelRank 3 /
+  failRank 3 / ops 6 / freeQuota 4 / cost 4。
+  - `站点分级`（524，minW 3）拖 `-e` 左移：**placeholder 出现**，气泡显示
+    `4 × 15 · 最矮` 并带 `rg-at-min`，松手 345，`ox/oy` 全 0。
+  - `模型热度`（345，minW 3）拖 `-e`：拖中宽度 330 → 315 → 300 → … → 256，
+    气泡从 `4 × 18` 变成 `3 × 18 · 最窄`（dx ≤ -45 起），placeholder 全程 1，
+    松手 **256px**、`oy:0 ox:0`。
+  - 记住一个容易记错的数：**3 列在 1340 宽是 256px**（`3×77.25 + 2×12`），
+    不是早前强制宽度测试里的 171px（那是别的算法/断点混出来的数）。
+- **960×760**：14 块 `oy/ox` 全 0；宽度 679/679/391/276/334/333/391/276/218/161/218/
+  679/334/333（`模型热度` 因上一轮拖拽已落盘成 3 列 = 161px，无溢出）。
+- 探针补记两条坑：
+  1. **handle 在视口外时 `document.elementFromPoint` 返回 null，假鼠标事件完全无效**
+     （表现为宽度不变、placeholder 0、气泡空）—— 必须先把块
+     `scrollIntoView({ block: 'center' })` 并等 400ms 再取 handle 的 rect。
+  2. 改代码会触发 vite HMR 整页刷新，`#probe` iframe 直接消失
+     （`getElementById('probe')` 变 null）；重建方式是清 `document.body.innerHTML`、
+     新建 iframe（`cssText='border:0;width:1340px;height:860px;display:block'`，
+     `src` 带 `?gw=` 参数）后等 7000ms。
+
+#### 4.92.7 构建基准（未变）
+
+- `chkbt.py`：`css block lines 77 .. 686 / issues 0 / total lines 1410`。
+- `npm run build`：**2254 modules** / 7.08s；`index` CSS **80.06 kB**（gzip 15.13）；
+  index JS **378.17 kB**（gzip 113.81）；charts 449.09 / grid 211.66 / icons 42.26。
+  （本轮只改 `dashboard.ts` 的数值与注释，产物尺寸与 §4.91 持平。）
+
+#### 4.92.8 遗留
+
+- **`hot` 的 detail 行**：修完 `gap-3→gap-2` / `px-2.5→px-1.5` / `w-14→w-12` 后可以
+  把 `hot` 的 `minW` 也降到 3。
+- **`freeQuota`**：3 列实测装得下，只是保守没改；想进一步放开自由度可一并降到 3。
+- **`ROW_HEIGHT 9→6` + `GRID_MARGIN [12,10]→[12,6]`（步长 19→12px）**：仍暂缓，
+  需要把 14 块的 `h`/`minH`/`y` 全部按 `h×19-10` 反算再 `(px+6)/12` 取整。
+- 探针拖拽会经 `onLayoutChange` 落盘到 `rg.dashboard.v5`。测完记得
+  `localStorage.removeItem('rg.dashboard.v5')` + reload 复位。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
