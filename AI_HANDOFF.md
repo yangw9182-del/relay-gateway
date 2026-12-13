@@ -5776,6 +5776,147 @@ useEffect(() => () => {
   用 `git diff -p` 输出到管道再读也一样乱，直接用 `cargo build` / `npm run build` 通过 + Python
   UTF-8 读文件来验证才是可靠的。
 
+## 4.60 v0.2.12 发布验收（§4.53–§4.59 七轮修复的第一次对外交付）
+
+§4.53 到 §4.59 一共七章、二十多个改动攒在 main 上，一直没发版。这一轮把版本号推到
+0.2.12、打 tag、等 CI、下载资产、本机覆盖安装、验收，然后跑 `check` / `roundtrip`。
+本章是「发版这套流程」第二次完整走通的记录（第一次是 §4.31 的 v0.2.11），
+里面每一个数字都可以当作下次发版的基线。
+
+### 4.60.1 发版链路（每一步都走 REST，没有一次 `git push`）
+
+| 步骤 | 动作 | 结果 |
+|---|---|---|
+| 起点 | 远端 main（§4.59 之后） | `0978691285f892063fdf7896c5c07dbb18a4a9fe` |
+| 版本号 | `bump0212.py` 同步 5 个文件 | 处数校验全 OK |
+| 编译 | `cargo check -p gw-api` | `Finished dev profile in 23.72s` |
+| 前端 | `cd desktop && npm run build` | `built in 7.35s`，EXIT=0 |
+| 提交 | 本地 commit | **`1375dcd`** `chore(release): v0.2.12` |
+| 推送 | `push_api.py spec_rel_0212.json`（Git Data API: blob→tree→commit→ref） | 远端 MAIN = **`474a309344d2636a3967a82399dd595b91e9eed5`** |
+| 打 tag | `tag0212.py 474a309344d2`（`POST /git/tags` + `POST /git/refs`） | tag object **`cd4f6375d37a9ac5cb942073b400887fc879ed36`** |
+| 等 CI | `wait_rel0212.py` 轮询 `?event=push` 按 `head_branch==v0.2.12` 定位 | **run #115 id=49065441598 success** |
+| 发布 | 自动（workflow 里 tag 触发 + `permissions: contents: write`） | **Release id 480083990**，draft=False |
+
+具体的 5 个版本文件与处数（`bump0212.py` 的校验值，下次发版直接照抄处数）：
+
+| 文件 | 0.2.11 出现处数 | 备注 |
+|---|---|---|
+| `Cargo.toml` | 1 | workspace 的 `version = "0.2.11"` |
+| `Cargo.lock` | **6** | gw-api / gw-cli / gw-core / gw-desktop / gw-protocol / gw-runtime 各 1 |
+| `crates/gw-desktop/tauri.conf.json` | 1 | |
+| `desktop/package.json` | 1 | |
+| `desktop/package-lock.json` | **2** | 根包 + `packages[""]` |
+
+**这里有一个必须防的坑**：`desktop/package-lock.json` 里有一条
+`"tinyglobby": "^0.2.11"` 的依赖版本。如果直接全局替换 `0.2.11` → `0.2.12`，
+依赖版本会被改坏（`^0.2.12` 会让 npm 解析到不存在的版本）。所以 `bump0212.py`
+的替换模式带前缀：`version = "0.2.11"` 与 `"version": "0.2.11"`，
+`^0.2.11` 这种不带 `version` 前缀的天然被排除。替换后还要复查：
+`assert VERIFY OK`（旧号 0 处、新号处数正确）。**下次发版直接复用这个脚本，只改版本号常量。**
+
+### 4.60.2 Release 资产
+
+| 资产 | 字节 | 与 v0.2.11 对比 |
+|---|---|---|
+| `relay-gateway-v0.2.12-windows-x64.zip` | **31,389,692** | 31,321,685 → **+68,007 B** |
+| `RelayGateway-v0.2.12-Setup.exe` | **14,566,052** | 14,534,353 → **+31,699 B** |
+
+zip 内部 6 个条目：`gw-cli.exe`、`README.md`、`relay-gateway.exe`、
+`RelayGateway-v0.2.12-Setup.exe`、`启动-控制台版.bat`、`启动-窗口版.bat`。
+增长量主要来自 webView 前端 index chunk（362.28 kB，§4.59 加了定时器清理）与
+§4.54–§4.56 的 Rust 限长逻辑；两个 exe 分别 20,201,984 B / 15,695,360 B。
+
+### 4.60.3 本机覆盖安装验收
+
+| 项 | 安装前 | 安装后 |
+|---|---|---|
+| 8788 进程 | pid **11172** `relay-gateway.exe --port 8788` | pid **19156** 同路径同参数 |
+| 8788 WorkingSet | 58,122,240 B | **475,136 B** |
+| `/api/health` version | `0.2.11`（uptime 41,819,587 ms） | **`0.2.12`**（uptime 9,703 ms） |
+| 8787 生产 Python | pid **9916** | pid **9916**（全程未动） |
+| 安装目录 exe | — | `relay-gateway.exe` 20,201,984 B / `gw-cli.exe` 15,695,360 B / `uninstall.exe` 85,194 B |
+
+`WS 475,136 B` 远低于 6,115,328 B 的门槛（v0.2.11 实测 389,120 / 393,216 B），
+说明 §4.54–§4.58 的封顶与暂停没有引入常驻内存增长。
+
+**安装脚本的两个设计要点，下版必须复用**：
+
+1. **双条件精确匹配停旧**：`Get-CimInstance Win32_Process -Filter "Name='relay-gateway.exe'"`
+   之后再筛 `CommandLine -match '--port\s+8788'` **且** `ExecutablePath -like '*\Programs\RelayGateway\*'`。
+   只按端口筛会误杀以后可能起的 `--port 8799` 调试实例；只看进程名会误杀 zip 绿色版。
+   两个条件同时满足才是「用户在用的那个安装版」。
+2. **停完先列残留监听再安装**：`Stop-Process -Force` 后 `Start-Sleep -Milliseconds 1200`，
+   然后 `Get-NetTCPConnection -State Listen` 打印一遍。这次输出只有
+   `port=8787 pid=9916 name=python` —— **这一行就是「没误杀生产」的现场证据**，
+   安装日志里必须留它。
+
+**拉起新版本**：`Start-Process -FilePath ...\relay-gateway.exe -ArgumentList "--port","8788" -WindowStyle Hidden`。
+注意 `--port` 与 `8788` 必须是数组里两个独立元素，写成一个字符串 `"--port 8788"` 会被当成参数值。
+
+### 4.60.4 验收门槛（用发布产物的 gw-cli.exe 跑，不是 debug 版）
+
+`target\release\` 同步了 4 个文件：zip、Setup，以及**从 zip 解压出来的 `relay-gateway.exe` 与 `gw-cli.exe`**。
+这里记一笔 §4.31.3 已经踩过两次的坑：**只复制 zip 和 Setup 不会更新 `target\release\*.exe`**，
+结果「验收用旧 exe 跑、以为通过了」。所以每次发版后必须解压 zip、把两个 exe 也覆盖进 `target\release\`。
+
+- `target\release\gw-cli.exe check --listen 127.0.0.1:8799`
+  → **`配置 OK：16532 组，3230 个模型名，入口密钥 已设置`**，EXIT=0
+  （前面有真实日志：`已载入站方模型清单 groups=4716 entries=195563 path=...models_inventory.json`）
+- `target\release\gw-cli.exe roundtrip --listen 127.0.0.1:8799`
+  → **`往返差异 0 处`**，EXIT=0
+
+控制台是 GBK，中文里的 `：` 与 `已`、`差` 会显示成 `?`，属编码问题不是失败——
+**判定看数字（16532 / 3230 / 0）和 EXIT=0 就够了**。
+
+### 4.60.5 下载资产：不能再用旧脚本
+
+`dl7.py`、`push_tag.ps1`、`poll_tag.ps1` 这三个旧脚本**都调用 `git credential fill`**，
+会触发 Git Credential Manager 的登录弹窗（全局规则已永久禁止该路径）。
+本轮新写了 `dl_asset.py`，纯 REST + 阿里 DoH 绕黑洞：
+
+1. `dns_ips()` 查 `api.github.com` / `github.com` / `objects.githubusercontent.com` 的 A 记录，
+   再加 6 个写死的 fallback IP；
+2. 最多 24 轮用 `curl -o NUL -w %{http_code} --resolve api.github.com:443:<ip>` 探活，
+   命中第一个 200 就用它；
+3. `GET /releases/tags/<tag>` 拿资产列表；
+4. 逐个 `curl -sSL --retry 3 -H "Authorization: Bearer ..." -H "Accept: application/octet-stream"
+   <assets/<id>>` 下载（302 到 objects.githubusercontent.com 时 curl 自动跟随）；
+5. **下载完 `os.path.getsize` 与 API 报的 `size` 严格比对，不等就 `sys.exit`**。
+
+这最后一步很重要：这类下载最常见的失败是「拿到一个 HTML 错误页但 curl 退出码 0」，
+字节比对能立刻抓住。本轮一次成功，live 命中 6 个 IP。
+（`dl_asset.py` 的 docstring 里写 `%TEMP%\opencode\` 会触发
+`SyntaxWarning: invalid escape sequence '\o'`，不影响运行，下版写 raw string。）
+
+### 4.60.6 为什么 `paths-ignore` 不影响发版
+
+`.github/workflows/build.yml` 的 `paths-ignore` 里有 `**.md`、`docs/**`、`upstream/**`。
+直觉会担心「打 tag 只改文档就不构建了」——**不会**：GitHub 对 tag 推送**不评估 path 过滤**，
+tag 一定触发构建。注释里也明确写了这一点。
+
+反过来，**纯文档提交到 main 不会触发 CI**（`ci430.py` 会一直 `no run`）。
+§4.57/§4.58/§4.59 都是「代码 + 文档一起提交」才拿到 CI 结论；
+如果某一轮只回填 AI_HANDOFF，就别指望 `ci430.py` 有输出，这是预期行为不是故障。
+
+### 4.60.7 遗留与下一轮
+
+- **本轮无代码改动**，只有 AI_HANDOFF.md 一个文件会被提交 → 按 4.60.6 不会触发 CI，
+  这是预期行为。
+- 下一轮候选（优先级）：
+  1. `scan_growth.py` 的线索：`admin.rs` 58 处 `push/push_back/push_str` 点、
+     `responses.rs` 42 处、`anthropic.rs` 37 处，脚本判 `file_has_cap=True`
+     但**没有逐个确认**「cap 是否真的覆盖了那个 push 的作用域」。这是 §4.54/§4.55/§4.56
+     那条「无上限增长」线的自然延续，可继续用 §4.56.8 的四模式扫描法。
+  2. 布局层：`ModuleViews.tsx` 的 Donut `h-[104px] w-[104px]` 与
+     `min-h-[96px/120px]` 容器高度是否该 cqi 化。当前判定不改（属图表画布尺寸，
+     不是文字断点），但若用户仍报「窄卡里的图表挤成一团」，这是下一处下手点。
+  3. `lib.rs:195-221` 全局 CORS `Any`（已有 `session()` 的 Host 同源 +
+     `security_guard` 的 DNS rebinding / cross-site 双重校验，风险有限，
+     需要挑一个能回归验证的窗口再动）。
+  4. `gw-api/src/protocols_ext.rs:733` `Hmac::new_from_slice(key).expect("hmac key")`
+     —— 全仓 unwrap/expect 清查里唯一还留着的「活代码风格项」
+     （实际不会 panic，但改它要动函数返回类型，属独立一轮）。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
