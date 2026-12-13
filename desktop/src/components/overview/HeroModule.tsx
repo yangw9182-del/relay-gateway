@@ -70,7 +70,7 @@ export function HeroModule({ ctx }: { ctx: OverviewCtx }) {
           与上面的 142px 计算完全一致；卡被拖窄时才连续收敛到 12px。 */}
       <div className="relative flex min-h-0 flex-1 flex-wrap content-start items-start justify-between gap-1.5 overflow-y-auto overflow-x-hidden pb-1 pl-[clamp(12px,4cqi,20px)] pr-[clamp(12px,4cqi,20px)] pt-[clamp(9px,2.6cqi,12px)]">
         <div className="min-w-0 space-y-1.5">
-          <EditableTitle value={scope?.title} fallback="控制总览" size="rg-t-hero tracking-tight" />
+          <EditableTitle value={scope?.title} fallback="控制总览" size="rg-t-hero rg-hero-title tracking-tight" />
           <div className="flex flex-wrap items-center gap-2">
             <Pill tone={stats ? 'ok' : 'warn'}>
               <StatusOrb ok={!!stats} />

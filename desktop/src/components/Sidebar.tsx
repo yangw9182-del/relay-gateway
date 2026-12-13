@@ -136,7 +136,7 @@ export function Sidebar({ view, onSelect, stats, listen, themeId, onCycleTheme }
 
       {/* Bottom Engine Telemetry Card + Quick Theme / Console Actions */}
       <div className="space-y-2 border-t border-hairline/75 p-3">
-        <div className="rounded-xl border border-hairline/75 bg-elevated/70 px-3 py-2.5 text-[11.5px]">
+        <div className="rg-tele relative overflow-hidden rounded-xl border border-hairline/75 bg-elevated/70 px-3 py-2.5 text-[11.5px]">
           <div className="mb-1.5 flex items-center justify-between">
             <span className="inline-flex items-center gap-1.5 font-semibold text-ink">
               <span

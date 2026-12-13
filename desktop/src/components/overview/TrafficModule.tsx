@@ -2,7 +2,7 @@ import { useMemo } from 'react';
 import { fmtInt, fmtHm, pct } from '../../lib/format';
 import { useModuleViewMode } from './InstanceContext';
 import { EmptyState, SegmentedControl } from '../Controls';
-import { TimeChart } from '../TimeChart';
+import { TimeChart, GhostChart } from '../TimeChart';
 import { CHART_COLORS } from '../../lib/chart-theme';
 import { ModuleShell } from './ModuleShell';
 import { ColumnView, DonutView, StackedColumnView, ViewModeSwitch } from './ModuleViews';
@@ -70,10 +70,17 @@ export function TrafficModule({ ctx }: { ctx: OverviewCtx }) {
       }
     >
       {!hasData ? (
-        <EmptyState
-          title="当前窗口尚无流量记录"
-          desc="发起首次聊天补全请求后，这里会按分钟绘制成功/失败曲线"
-        />
+        mode === 'line' ? (
+          <GhostChart
+            windowMin={Number(seriesWin) || 60}
+            className="min-h-[120px] w-full flex-1"
+          />
+        ) : (
+          <EmptyState
+            title="当前窗口尚无流量记录"
+            desc="发起首次聊天补全请求后，这里会按分钟绘制成功/失败曲线"
+          />
+        )
       ) : mode === 'column' ? (
         <div className="min-h-[120px] w-full flex-1 pt-1">
           <StackedColumnView rows={stackRows} fmt={fmtInt} className="h-full" />

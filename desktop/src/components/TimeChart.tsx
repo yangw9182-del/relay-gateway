@@ -176,3 +176,61 @@ export function TimeChart({
 
   return <div ref={hostRef} className={className} style={height ? { height } : undefined} />;
 }
+
+/**
+ * 空态基准图（§4.77）
+ *
+ * 流量模块在 `series.length === 0` 时用的是通用 `EmptyState` 文案块：
+ * 一块灰底 + 两行字。这张卡是首页第二块，用户每打开一次应用就先看到它，
+ * 结果它和「加载失败」「无权限」长得一样 —— 整张卡看起来像坏掉了。
+ *
+ * 这里改成一个「空图表」：保留坐标轴的虚线网格、时间刻度和 0 基线，
+ * 曲线位置空着。视觉上说明「图表已经就绪，只是还没数据」，
+ * 比一句「尚无记录」既安静又专业。刻度按当前时间往前推 `windowMin`
+ * 分钟生成，与真实图表同一套版式（x 轴 26px、y 轴 44px、padding 8/6）。
+ */
+export function GhostChart({
+  windowMin = 60,
+  className,
+}: {
+  windowMin?: number;
+  className?: string;
+}) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const span = windowMin * 60;
+  const ticks = [0, 1, 2, 3].map((i) => {
+    const s = nowSec - span + (span * i) / 3;
+    const d = new Date(s * 1000);
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  });
+  return (
+    <div className={`relative ${className || ''}`}>
+      <div className="absolute bottom-6 left-11 right-1.5 top-2">
+        {[0, 1, 2, 3].map((i) => (
+          <div
+            key={i}
+            className="absolute inset-x-0 border-t border-dashed border-hairline/70"
+            style={{ top: `${i * 33.34}%` }}
+          />
+        ))}
+        {/* 0 基线：空态下唯一「有值」的东西，画成实线，暗示这里是零点 */}
+        <div className="absolute inset-x-0 bottom-0 border-t border-hairline" />
+        <div className="absolute inset-x-0 bottom-0 flex justify-between">
+          {ticks.map((t) => (
+            <span key={t} className="font-mono text-[10.5px] text-muted/70">
+              {t}
+            </span>
+          ))}
+        </div>
+      </div>
+      <div className="absolute bottom-5 left-1.5 flex items-center font-mono text-[10.5px] text-muted/70">
+        0
+      </div>
+      <div className="absolute inset-0 grid place-items-center">
+        <span className="rounded-full border border-hairline/70 bg-surface/70 px-2.5 py-1 text-[11.5px] text-muted/80">
+          等待第一批请求
+        </span>
+      </div>
+    </div>
+  );
+}

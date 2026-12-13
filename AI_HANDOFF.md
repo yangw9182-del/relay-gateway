@@ -8638,6 +8638,112 @@ host.style.width = old;               // 立刻还原
 - `Pool.tsx` 冷却中出口表当前无数据，宽度未实测。
 - 表格外层 `max-h-[calc(100vh-225px)]` 仍是硬编码视口假设（窗口高度 <500px 时偏小）。
 
+## 4.77 三处「已经加过光，但视线还是没有落点」的地方
+
+表格全部收口之后回到视觉主线。这一轮不改布局、不动逻辑，只处理三个具体的
+「有材质但没读到」的点：侧栏遥测卡、首页主角卡标题、以及首页第二张卡片的空态。
+
+### 4.77.1 侧栏遥测卡：全站唯一常驻状态牌，之前和按钮是同一个材质
+
+侧栏底部那块「Rust 引擎在线 / 监听地址 / 连续运行 / v0.2.14」，是唯一一块
+**永远可见**的状态牌。它原来的样式是 `bg-elevated/70` 纯色方卡 —— 和紧邻的
+「雅白云母 / 网页端」两个按钮完全同色，视觉上三块并排，读起来像三个按钮。
+
+改法只叠 `background-image`，不动 `background-color`：
+
+```css
+html:not([data-glass='1']) .rg-tele {
+  background-image: linear-gradient(180deg,
+    rgb(var(--c-accent) / 0.10) 0%,
+    rgb(var(--c-accent) / 0.02) 42%,
+    transparent 100%);
+}
+```
+
+暗色（`html.dark` 与 midnight/forest/nord 三个主题）把 alpha 抬到 0.16 / 0.04。
+另外用 `::before` 画一道 1px 的顶部光 —— 横向渐隐的 accent 线，中间亮两端透明：
+
+```css
+html:not([data-glass='1']) .rg-tele::before {
+  content: ''; position: absolute; inset: 0 0 auto 0; height: 1px;
+  border-radius: 12px 12px 0 0;
+  background-image: linear-gradient(90deg, transparent 0%,
+    rgb(var(--c-accent) / 0.55) 22%, rgb(var(--c-accent) / 0.30) 56%, transparent 100%);
+  pointer-events: none;
+}
+```
+
+`::before` 需要定位祖先，所以 TSX 上补了 `relative overflow-hidden`。
+`data-glass='1'` 时两条规则都不生效——玻璃主题靠透明度和模糊说话，再叠一层
+半透明渐变只会把字糊掉。
+
+实测 computed：`backgroundImage` 命中 `rgba(14, 165, 233, 0.1) 0% → 0.02 42% → 0 100%`，
+`::before` 高 1px，卡片高 87px 不变。
+
+### 4.77.2 控制总览标题：从「卡片是主角」推进到「文字是主角」
+
+§4.74 已经给这张卡加了 accent 描边 + 大阴影 + 极光，但标题「控制总览」本身
+和下面十几个模块标题用的是同一套 `font-semibold text-ink`。层级只停留在卡片外框，
+文字层面仍然平。
+
+加一根 3px 的 accent 短柱在标题前：
+
+```css
+.rg-hero-title::before {
+  content: ''; flex: none; width: 3px; height: 0.82em; border-radius: 2px;
+  background-image: linear-gradient(180deg,
+    rgb(var(--c-accent) / 0.95) 0%, rgb(var(--c-accent) / 0.32) 100%);
+}
+```
+
+两个实现细节：
+
+1. **用 `::before` 而不是在 JSX 里包一层 span**。`EditableTitle` 的内部结构是
+   `h3 > span（可双击改名）+ 按钮`，在外面塞节点会破坏它的双击进入编辑态逻辑。
+   伪元素跟着 `h3` 走，`gap: 1.5` 自动给它留出间距。
+2. `height: 0.82em` 而不是固定 px：标题字号是 `clamp(17px, 4.4cqi, 21px)`，
+   随卡片宽度连续缩放，短柱用 em 才能跟着一起变，不会在窄卡里显得过粗。
+
+实测 `::before` 为 `3 × 15.875px`，渐变命中 accent 0.95 → 0.32。
+
+### 4.77.3 流量模块空态：从「一块灰底两行字」改成「空图表」
+
+`TrafficModule` 在 `series.length === 0` 时走的是通用 `EmptyState`：
+灰底 + 标题 + 描述。问题是这张卡在首页第二位，用户**每次打开应用都先看到它**，
+而它和「加载失败」「无权限」「无数据」长得一模一样 —— 整张卡看起来像坏了。
+
+新增 `GhostChart`（放在 `components/TimeChart.tsx` 里，和 uPlot 封装同文件）：
+
+- 保留 4 条虚线水平网格 + 4 个时间刻度（按当前时间往前推 `windowMin` 分钟生成，
+  和真实图表同一套 `HH:MM` 格式）；
+- 底部画一条**实线**当 0 基线 —— 空态下唯一「有值」的东西，暗示这里是零点；
+- 左侧留 44px、底部 24px，严格对齐 `TimeChart` 的 `padding [8,6,0,0]` +
+  x 轴 26px + y 轴 44px，所以有数据后曲线出现的位置和空态网格完全重合，不跳；
+- 中央一枚描边胶囊「等待第一批请求」，比一句「尚无记录」安静。
+
+`TrafficModule` 的分支改成：`line` 模式显示 `GhostChart`，`column`/`donut` 模式
+仍走 `EmptyState` —— 那两种视图没有坐标轴，画网格反而错。`windowMin` 直接吃
+`seriesWin`（15/30/60），切换分段控件时刻度范围跟着变。
+
+### 4.77.4 验收
+
+- `npm run build`：`2253 modules transformed` / `8.15s`；
+  CSS **75.97 → 77.18 kB**（gzip 14.40 → 14.59）、
+  index JS 371.69 → **372.93 kB**（gzip 110.88）；charts / grid / icons / react 未变。
+- 浏览器实测：`.rg-tele` 渐变与 1px 顶光生效、卡高 87px 不变；
+  `.rg-hero-title::before` 3 × 15.875px；GhostChart 在 289px 高的卡片里
+  4 条网格 + 4 个刻度 + 中央胶囊全部就位，刻度 `23:57 / 00:07 / 00:17 / 00:27`
+  与 30m 窗口一致。
+- 全部页面 `err: false`；console 6 条错误全是既有的
+  `/api/session` 403（dev 预览未登录），与本次改动无关。
+
+### 4.77.5 遗留
+
+- `GhostChart` 的刻度在**图表容器极窄**时（< 200px）会互相挤压，未做
+  刻度数量自适应；首页默认宽度 440px 下不会触发。
+- 侧栏遥测卡只做了材质，没有做「连接中断 / 重连中」的状态色变化，
+  目前断线时仍只是圆点从绿色脉冲变琥珀色脉冲。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

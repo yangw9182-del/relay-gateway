@@ -982,6 +982,66 @@ table.border-collapse tbody tr:last-child td {
   border-bottom: 0;
 }
 
+/*
+ * 侧栏引擎遥测卡（§4.77）
+ *
+ * 这是全站唯一一块「常驻状态牌」，之前是一张纯色 `bg-elevated/70` 的方卡，
+ * 和旁边的卡片堆在一起像第三块按钮。这里给它一点材质：顶部一道 accent 极窄高光，
+ * 背景自上而下从 accent 5% 淡到透明，形成「这块在发光」的错觉而不改变底色的可读性。
+ *
+ * 只动 background-image，不动 background-color：`bg-elevated/70` 仍然负责暗色下的
+ * 可读底，渐层只是叠上去的一层光。`data-glass='1'` 时直接跳过，玻璃主题不需要。
+ */
+html:not([data-glass='1']) .rg-tele {
+  background-image:
+    linear-gradient(180deg, rgb(var(--c-accent) / 0.10) 0%, rgb(var(--c-accent) / 0.02) 42%, transparent 100%);
+}
+
+html.dark:not([data-glass='1']) .rg-tele,
+html[data-theme='midnight']:not([data-glass='1']) .rg-tele,
+html[data-theme='forest']:not([data-glass='1']) .rg-tele,
+html[data-theme='nord']:not([data-glass='1']) .rg-tele {
+  background-image:
+    linear-gradient(180deg, rgb(var(--c-accent) / 0.16) 0%, rgb(var(--c-accent) / 0.04) 46%, transparent 100%);
+}
+
+/* 顶部那道 1px 光，比整块渐变更能说明「边界在哪里」 */
+html:not([data-glass='1']) .rg-tele::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 1px;
+  border-radius: 12px 12px 0 0;
+  background-image: linear-gradient(90deg,
+      transparent 0%,
+      rgb(var(--c-accent) / 0.55) 22%,
+      rgb(var(--c-accent) / 0.30) 56%,
+      transparent 100%);
+  pointer-events: none;
+}
+
+/*
+ * 控制总览标题的强调标记（§4.77）
+ *
+ * 这张卡是全站唯一带极光和 accent 描边的主角卡，但标题「控制总览」本身
+ * 和下面那些普通模块标题长得一模一样 —— 一层层加光之后，视线反而没有落点。
+ * 给标题前面加一根 3px 的 accent 短柱：宽度只有一个字高，成本极低，
+ * 但它把「这块是主角」这件事从卡片外框推进到了文字层级。
+ *
+ * 用 ::before 而不是包一层 span：EditableTitle 内部结构是 h3 > span + 按钮，
+ * 从外面塞节点会破坏它的双击改名逻辑。
+ */
+.rg-hero-title::before {
+  content: '';
+  flex: none;
+  width: 3px;
+  height: 0.82em;
+  border-radius: 2px;
+  background-image: linear-gradient(180deg,
+      rgb(var(--c-accent) / 0.95) 0%,
+      rgb(var(--c-accent) / 0.32) 100%);
+}
+
 /* Crisp scrollbars with legible contrast across light & dark themes */
 ::-webkit-scrollbar {
   width: 9px;
