@@ -352,13 +352,23 @@ export function CheckinPage({
 
   return (
     <div className="space-y-4">
+      {/* §4.100：页头从 Hero 卡里提出来，与其它页面统一成「画布上的 h1 + 副标题」。
+          之前标题在卡内 p-5 里，h1 顶边比别的页面低 21px，切页时标题会往下跳。 */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          <h1 className="text-[20px] font-bold tracking-tight text-ink">签到中心</h1>
+          <p className="text-[12px] text-muted">
+            全站批量签到 · 自动打码与失败抢救 · 校验「今日已达标」而非仅登录
+          </p>
+        </div>
+      </div>
+
       {/* Hero Checkin Console Banner */}
       <div className="apple-card relative overflow-hidden p-4 sm:p-5">
         <div className="pointer-events-none absolute -right-12 -top-12 h-40 w-40 rounded-full bg-violet-500/10 blur-2xl" />
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="min-w-0 space-y-2">
             <div className="flex flex-wrap items-center gap-2">
-              <h1 className="text-[20px] font-bold tracking-tight text-ink">签到中心</h1>
               {status?.running || runningManual ? (
                 <Pill tone="info">
                   <RefreshCw size={11} className="animate-spin" />

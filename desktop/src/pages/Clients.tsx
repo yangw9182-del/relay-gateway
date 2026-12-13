@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Copy, Plug, RefreshCw, Terminal, Unplug } from 'lucide-react';
+import { Copy, Plug, RefreshCw, Unplug } from 'lucide-react';
 import { api, post } from '../lib/api';
 import { ErrorState, LoadingState, Pill } from '../components/Controls';
 import type { ClientInfo, ClientsListResponse } from '../types';
@@ -73,32 +73,34 @@ export function ClientsPage({
 
   return (
     <div className="space-y-4">
-      <div className="glass flex flex-wrap items-center justify-between gap-3 rounded-2xl p-4">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2">
-            <Terminal className="h-4 w-4 text-emerald-500" />
-            {/* §4.87：标题原本是 `text-[15px] font-semibold` 并把 6 个客户端名
-                全塞在括号里 —— 实测只要字号提到 16px 就会折成两行，所以它一直
-                停在 15px，也就没资格用其它 8 个页面那套 20px + accent 短柱的
-                标题规则。这里把客户端清单挪进副标题，标题只留四个字，
-                于是可以升到 20px 并自动继承短柱。 */}
-            <h1 className="text-[20px] font-bold tracking-tight text-ink">接入客户端</h1>
-            <Pill tone={(data?.connected || 0) > 0 ? 'ok' : 'neutral'}>
-              已接入 {data?.connected || 0} 个客户端
-            </Pill>
-          </div>
+      {/* §4.100：页头从玻璃卡里提出来，与其余页面统一成「画布上的 h1 + 副标题 +
+          右侧动作」。之前标题压在卡内 p-4 上，h1 顶边比别的页面低 16px，
+          切页时整行标题会往下跳一下。 */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          {/* §4.87：标题原本是 `text-[15px] font-semibold` 并把 6 个客户端名
+              全塞在括号里 —— 实测只要字号提到 16px 就会折成两行，所以它一直
+              停在 15px，也就没资格用其它页面那套 20px + accent 短柱的
+              标题规则。这里把客户端清单挪进副标题，标题只留四个字，
+              于是可以升到 20px 并自动继承短柱。 */}
+          <h1 className="text-[20px] font-bold tracking-tight text-ink">接入客户端</h1>
           <p className="text-[12px] text-muted">
-            支持 Claude Code / Codex / Gemini CLI / OpenCode / Qwen / Cline —— 纯事件驱动零后台内存占用：接入时自动备份原始配置文件并签发专属 `ck_*` 子密钥，断开时按字节无损还原并吊销临时密钥。
+            支持 Claude Code / Codex / Gemini CLI / OpenCode / Qwen / Cline · 接入自动备份并签发 ck_* 子密钥，断开按字节还原
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => void load()}
-          className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-hairline px-3 text-[12px] font-medium text-ink hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
-        >
-          <RefreshCw className="h-3.5 w-3.5" />
-          重新扫描
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Pill tone={(data?.connected || 0) > 0 ? 'ok' : 'neutral'}>
+            已接入 {data?.connected || 0} 个客户端
+          </Pill>
+          <button
+            type="button"
+            onClick={() => void load()}
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-hairline px-3 text-[12px] font-medium text-ink hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            重新扫描
+          </button>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">

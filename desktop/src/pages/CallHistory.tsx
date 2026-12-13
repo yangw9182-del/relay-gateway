@@ -206,31 +206,39 @@ export function CallHistoryPage({ onToast }: { onToast: (m: string, k?: 'ok' | '
 
   return (
     <div className="rg-page-fit gap-3">
-      {/* 顶部：开关 + 容量 + 动作 */}
+      {/* §4.100：页头从卡里提出来，与其它页面统一成「画布上的 h1 + 副标题」。
+          之前标题在卡内 p-4 里，h1 顶边比别的页面低 17px，切页时标题会跳。 */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          {/* §4.87：原本是 18px，比其它页面的 20px 小一档，也就没命中
+              统一的 accent 短柱规则。这里对齐到 20px，标题层级全站一致。 */}
+          <h1 className="text-[20px] font-bold tracking-tight text-ink">调用历史</h1>
+          <p className="text-[12px] text-muted">
+            逐条调用落到本地 SQLite · 可按时间、商家、模型与账号 / 站点追溯，支持导出 CSV
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Pill tone={enabled ? 'ok' : 'neutral'}>{enabled ? '持久化已开启' : '未开启'}</Pill>
+        </div>
+      </div>
+
+      {/* 容量与动作 */}
       <div className="apple-card p-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              {/* §4.87：原本是 18px，比其它 8 个页面的 20px 小一档，也就没命中
-                  统一的 accent 短柱规则。这里对齐到 20px，标题层级全站一致。 */}
-              <h1 className="text-[20px] font-bold tracking-tight text-ink">调用历史</h1>
-              <Pill tone={enabled ? 'ok' : 'neutral'}>{enabled ? '持久化已开启' : '未开启'}</Pill>
-              {!enabled && (
-                <span className="text-[11px] text-muted">
-                  开启后每次调用都会写入本地 SQLite，可按账号 / 商家 / 模型追溯
-                </span>
-              )}
-            </div>
-            {data && (
-              <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] text-muted">
+            {data ? (
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] text-muted">
                 <span>
                   已存 <b className="text-ink">{fmtCompact(data.rows_stored)}</b> 行
                 </span>
                 <span>
-                  上限 <b className="text-ink">{fmtCompact(maxRows)}</b>
+                  上限 <b className="text-ink">{fmtCompact(maxRows)}</b> 行
                 </span>
                 <span>账本 {data.ledger_enabled ? '已启用' : '未启用'}</span>
+                {!enabled && <span>开启后每次调用都会写入本地数据库</span>}
               </div>
+            ) : (
+              <div className="text-[11px] text-muted">开启后每次调用都会写入本地数据库</div>
             )}
           </div>
           <div className="flex flex-wrap items-center gap-2">

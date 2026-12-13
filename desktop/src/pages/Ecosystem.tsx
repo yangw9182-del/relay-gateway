@@ -233,7 +233,9 @@ export function EcosystemPage({
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-[20px] font-bold tracking-tight text-ink">共享生态 · 记忆 · 账本 · 云同步</h1>
+          {/* §4.100：标题原为「共享生态 · 记忆 · 账本 · 云同步」，比同级页面长一倍，
+              且在窄窗口会折行。收回侧栏上的「生态与账本」，四块内容留给副标题。 */}
+          <h1 className="text-[20px] font-bold tracking-tight text-ink">生态与账本</h1>
           <p className="text-[12.5px] text-muted">
             统一 /mcp 聚合路由 · FTS5 跨 Agent 记忆（零向量模型）· Artifacts 沙盒 · SQLite 计费账本 · AES-256-GCM 备份
           </p>
