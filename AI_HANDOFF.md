@@ -4685,6 +4685,213 @@ let bytes = resp.bytes().await.unwrap_or_default();
 - 「哪些容量是由外部输入直接决定的？」（`resize(外来 index)`、`Vec::with_capacity(外来 len)`）
 - 「哪些 `while let Some(x) = stream.next()` 循环里没检查累积量？」
 
+## 4.55 订阅反代这条链路才是最大的内存黑洞：reqwest 正文无上限 + 三处 SSE 缓冲无界（优先级 3 / 4）
+
+§4.54 收尾时留下了一个方法论：**关键词 grep（`unwrap` / `let _ =` / `while let`）扫不到「累积量无上限」，
+要问的是「生命周期 = 连接/请求长度的结构体」和「容量由外部输入决定的地方」**。
+本轮就是拿这条问法继续往下扫，结果在 `crates/gw-api/src/sub_relay.rs` 里挖出一整片。
+
+### 4.55.1 先说被排除的三处（排除也是结论）
+
+上轮标了「尚未逐条读完」的四处，读完后三处是干净的，写在这里免得下一个人重读：
+
+| 位置 | 结论 |
+|---|---|
+| `gw-runtime/src/upstream.rs:581` `read_limited(resp, limit)` | **已正确限长**：`out.extend(chunk)` 后立刻 `if out.len() >= limit { truncate(limit); break; }`。调用方是 `:362`（错误正文 64 KiB）与 `:431`（非流式正文 32 MiB）。这就是本仓的标准写法，本轮新增的 `read_body_limited` 刻意与它同构。 |
+| `gw-runtime/src/checkin.rs:259` / `:394` 两处 `while let Some(k) = m.next_key::<String>()?` | **纯 serde 反序列化 visitor**。它只是把外部 JSON 的键读进内存里的结构，本身不跨调用累积，总量天然受输入体量约束。 |
+| `gw-protocol/src/sse.rs` 的 `SseBuffer` | `max_event = 1 << 20`，生产调用点只有 `relay.rs:217` 与 `protocols_ext.rs:471` 两处，**两处都已配 `overflowed()` 检查**（后者是 §4.54 补的）。收口完毕。 |
+
+### 4.55.2 真问题一：`reqwest` 的 `text()` / `json()` 完全不设 body 上限
+
+这是本轮最值得记的一条。`reqwest::Response::text()` 与 `::json()` 的语义是「把 body 全读完再返回」，
+**没有任何内置上限**。仓里 `sub_relay.rs` 原有 7 处这样用：
+
+| 位置 | 用途 |
+|---|---|
+| `send_post_json` | 非 2xx 错误正文 |
+| `call_qoder` | 非 2xx 错误正文 |
+| `call_codearts` L1351 附近 | 非 2xx 错误正文 |
+| `call_wb_or_copilot` `is_sse` 分支 | 非流式请求但上游回了 SSE |
+| `call_trae` | 非流式成功正文 |
+| `call_codearts` L1385 | 非流式成功正文 |
+| `call_wb_or_copilot` / `call_claude` / L1351 附近 | `resp.json()` 解析 |
+
+一个坏上游（或中间透明代理、或站点被劫持成返回一个几十 GB 的日志文件）就能把进程撑爆。
+而这条链路的特点是**上游是第三方站点，不是我们能控的**——这正是「容量由外部输入决定」的教科书场景。
+
+修法是新增两个辅助函数（紧跟 `type UpstreamByteStream` 之后）：
+
+```rust
+/// 非流式「整包读上游正文」的上限。reqwest 的 text()/bytes()/json() 都不设上限。
+const MAX_UPSTREAM_TEXT: usize = 32 * 1024 * 1024;
+
+/// 限长读取上游正文（流式读取，读满即截断），返回 String。
+async fn read_body_limited(resp: reqwest::Response, limit: usize) -> Result<String, String> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut s = resp.bytes_stream();
+    while let Some(item) = s.next().await {
+        let chunk = item.map_err(|e| e.to_string())?;
+        out.extend_from_slice(&chunk);
+        if out.len() >= limit {
+            out.truncate(limit);
+            break;
+        }
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// 限长读取上游正文并解析为 JSON（替代 Response::json()）。
+async fn read_json_limited(resp: reqwest::Response) -> Result<Value, String> {
+    let text = read_body_limited(resp, MAX_UPSTREAM_TEXT).await?;
+    serde_json::from_str::<Value>(&text).map_err(|e| format!("上游响应解析失败: {e}"))
+}
+```
+
+三个设计取舍：
+
+- **错误正文只给 64 KiB，不给 32 MiB。** 这类正文最终只取前 400 字塞进错误消息（`truncate()` 帮我们做），
+  但**读的时候必须有个上限**——很多站点在 5xx 时会回一个完整的 HTML 错误页甚至整个站点首页。
+  64 KiB 足够装下任何真实错误信息。
+- **`from_utf8_lossy` 而不是 `String::from_utf8(...)?`。** 截断在 32 MiB 边界上极可能劈开一个多字节字符，
+  严格校验会直接报错、把一个本来可用的响应变成失败。lossy 会把那个残字换成 `\u{FFFD}`，解析仍然成功。
+  （这也是本仓对上游字节流的既有态度，见 4.55.5 的遗留说明。）
+- **流式读、读满就 break，不用 `content-length` 预判。** 上游可以报一个假的 `content-length: 10`
+  然后吐 10 GB；只有实际计数才可信。
+
+### 4.55.3 真问题二：三处 SSE 行缓冲无界增长
+
+SSE 转发的标准写法是「攒字节 → 找 `\n\n` → 切块 → 剩下的留着等下一 chunk」。
+`relay.rs` 用 `SseBuffer` 做这件事，它自带 `max_event` 与 `overflowed()`。
+但 `sub_relay.rs` 有三处是**手写的 `String` 缓冲**，只找分隔符、从不检查长度：
+
+| 函数 | 分隔符 | 被谁调用 |
+|---|---|---|
+| `transform_sse_blocks()` | `"\n\n"` | `call_wb_or_copilot` / `call_codex` / `call_codeassist` / `call_claude` 四处流式 |
+| `call_trae` 的 unfold | `"\n\n"` | 自己 |
+| `call_qoder` 的 unfold | `'\n'` | 自己 |
+
+上游若一直吐不带分隔符的垃圾（或者干脆不回 SSE 而回一个无限长的 HTML），`buf` 会一路涨到 OOM。
+
+修法是一个通用的裁剪函数：
+
+```rust
+/// SSE 单块上限：两个 \n\n 之间允许累积的最大字节数（与 sse::SseBuffer::max_event 同口径）。
+const MAX_SSE_BLOCK: usize = 1 << 20;
+
+fn trim_sse_buf(buf: &mut String) {
+    if buf.len() <= MAX_SSE_BLOCK { return; }
+    match buf.rfind('\n') {
+        Some(pos) => {
+            let keep = buf.len() - pos - 1;
+            if keep > MAX_SSE_BLOCK / 2 {
+                buf.clear();
+            } else {
+                buf.drain(..pos + 1);
+            }
+        }
+        None => buf.clear(),
+    }
+    tracing::warn!(limit = MAX_SSE_BLOCK, "上游 SSE 单块超过上限，已丢弃半截脏数据继续读");
+}
+```
+
+关键在**丢弃策略**：不是干脆 `clear()`，而是**保留最后一个 `\n` 之后的部分**。
+理由是这个尾部极可能是下一个完整行/块的开头（SSE 的真实数据总是以换行结构出现的），
+清掉它等于把一个可能合法的后续事件也砍了。只有当尾部自身就已经超过半个上限时（说明根本没有换行结构），
+才整体清空——这时候留着也没意义，反正不会有分隔符把它切开。
+三个调用点全部改成：
+
+```rust
+Some(Ok(bytes)) => {
+    buf.push_str(&String::from_utf8_lossy(&bytes));
+    // 上游不按 SSE 分隔符换行时 buf 会无界增长，见 MAX_SSE_BLOCK。
+    trim_sse_buf(&mut buf);
+}
+```
+
+这是 `tracing` 在本文件**首次出现**（`rg -c 'tracing::'` 原为 0），
+`gw-api/Cargo.toml:22` 已有 `tracing = { workspace = true }`，无需加依赖。
+
+### 4.55.4 真问题三：`collect_stream_text` 一句 `out.push_str` 攒到流结束
+
+`collect_stream_text()`（原 L1147）用在「请求是非流的、但上游只会流式回」的适配路径上：
+它把整条 SSE 流拼成一个大字符串再交给 `aggregate_openai_sse()` 解析。
+原实现：
+
+```rust
+while let Some(chunk) = s.next().await { out.push_str(&decode(chunk)); }
+```
+
+没有任何上限——上游吐多久它就攒多久。这类「非流式请求 + 流式上游」的适配器天生要全量缓冲，
+但全量必须有个**天花板**。加上 `out.len() >= MAX_UPSTREAM_TEXT` 就 `break`：
+超限后停止接收后续 chunk，让 `aggregate_openai_sse()` 拿到一个可用前缀
+（能解析多少算多少），而不是把进程撑爆。这个取舍是明确的：
+**宁可截断回复，也不 OOM 掉整个网关**——网关一死，所有用户的所有请求全断。
+
+### 4.55.5 已知遗留：逐 chunk `from_utf8_lossy` 会劈开多字节字符（本轮不动）
+
+三处 `buf.push_str(&String::from_utf8_lossy(&bytes))` 都是逐 TCP chunk 解码的。
+如果一次分包正好从某个 UTF-8 多字节字符（中文 3 字节、emoji 4 字节）中间劈开，
+解码时就会产生 `\u{FFFD}` 替换字符，即使下一个 chunk 补上了剩余字节也救不回来。
+
+为什么本轮不动：① 这是本仓 4 处既有一致做法（`relay.rs` 的 `SseBuffer` 是攒字节再解码的，不在此列）；
+② 实际风险低——SSE 的 `data:` 里如果是 JSON，被劈开只影响单个字符，`serde_json::from_str` 通常仍能成功；
+③ 正确做法是引入一个「跨 chunk 的 UTF-8 边界保留缓冲」（保留尾部最多 3 个字节不完整序列），
+改动面覆盖 4 个函数、每个函数的返回类型都要动，属独立一轮的工作量。**记录在此，不夹带。**
+
+### 4.55.6 四个单测
+
+`sub_relay.rs` 原本**连 `#[cfg(test)]` 块都没有**（`rg -n "cfg\(test\)"` 无匹配），
+文件末只有 `truncate(s, max)` 辅助函数（按 char boundary 回退截断）。
+本轮在它之后新增：
+
+```rust
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn 正常长度不裁剪() { /* "data: {}\n\n" 原样保留 */ }
+    #[test] fn 超限时丢到最后一个换行之后() { /* x*(MAX_SSE_BLOCK+10) + "\n尾" → "尾" */ }
+    #[test] fn 超限且无换行时清空() { /* 全清 */ }
+    #[test] fn 尾部本身就超限时清空() { /* "\n" + y*MAX_SSE_BLOCK → 清空 */ }
+}
+```
+
+四个用例正好覆盖 `trim_sse_buf` 的四条分支：不改 / 保留尾部 / 无换行清空 / 尾部过大清空。
+`cargo test -p gw-api --lib` → **54 passed / 0 failed**（原 50 + 新 4）。
+
+### 4.55.7 验收
+
+- `cargo test -p gw-api -p gw-protocol` → **50 passed / 0 failed** + **23 passed / 0 failed**，EXIT=0
+- `cargo test -p gw-api --lib` → **54 passed / 0 failed**
+- `cargo clippy --workspace --all-targets` → `Finished dev profile in 11.21s`，EXIT=0
+  （仅 `gw-cli` example `ckablate` 的既有 `CfgE` dead_code 5 条历史警告）
+- `gw-cli check --listen 127.0.0.1:8799` → **`配置 OK：16532 组，3230 个模型名，入口密钥 已设置`**
+- `gw-cli roundtrip --listen 127.0.0.1:8799` → **`往返差异 0 处`**
+
+改动文件只有一个：`crates/gw-api/src/sub_relay.rs`（1433 行 → 约 1469 行）。
+新增 2 个常量、3 个函数、10 处替换、4 个单测。
+
+### 4.55.8 方法论：这一轮的三个问法可以复用
+
+沿用 §4.54.8，本轮又验证了三条：
+
+1. **「这个 API 自带上限吗？」** —— `reqwest::Response::text()` / `json()` / `bytes()` 都**不设上限**，
+   凡是在反代/网关里直接调用它们、且对象是第三方上游的，一律要换成限长读取。
+   这是本轮 7 处漏点的共同根因，也是本仓里出现频率最高的一类隐患。
+2. **「手写的流式缓冲检查过长度吗？」** —— 用 `SseBuffer` 的地方天生有 `overflowed()`，
+   但**手写 `String` 缓冲的地方没有**。搜 `push_str(&String::from_utf8_lossy` 比搜 `SseBuffer` 更有效，
+   因为前者能覆盖到所有「绕过了标准组件」的路径。
+3. **「限长之后丢弃策略是什么？」** —— 截断不等于 `clear()`。要问「截在哪，
+   剩下的还有没有意义」，`trim_sse_buf` 保留最后一个换行之后的部分就是这个判断的产物。
+
+### 4.55.9 工具坑
+
+- `cargo test -p gw-api --lib` 与 `cargo test -p gw-api -p gw-protocol` 数字不同是正常的：
+  前者只跑 lib target（54），后者跑 workspace 依赖图里的全部 target（50 + 23 + 两个 0-test）。
+- 新增 `#[cfg(test)] mod tests` 到**已有 `truncate()` 辅助函数的文件末尾**时，
+  注意 `truncate` 是私有 `fn`，`use super::*;` 能拿到；但它和 `Vec::truncate` 同名，
+  写测试时若在 `Vec` 上调 `.truncate()` 不会被遮蔽（方法调用优先级高于自由函数），但读代码容易看错。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

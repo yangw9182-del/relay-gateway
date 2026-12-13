@@ -47,6 +47,71 @@ use crate::relay::{
 
 type UpstreamByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, String>> + Send>>;
 
+/// 非流式「整包读上游正文」的上限。`reqwest` 的 `text()` / `bytes()` / `json()`
+/// **都不设上限**，一个坏掉的上游（或中间的透明代理）返回 2 GB 正文就能把进程撑爆。
+/// 32 MiB 已经远超任何正常的 chat completion 响应。
+const MAX_UPSTREAM_TEXT: usize = 32 * 1024 * 1024;
+
+/// SSE 单块上限：两个 `\n\n` 之间允许累积的最大字节数。
+/// 正常事件是几百字节到几十 KB；上游若一直吐不带分隔符的垃圾，
+/// `buf` 会无界增长（`transform_sse_blocks` / `call_trae` / `call_qoder` 三处
+/// 都是 `buf.push_str(...)` 后只找分隔符、从不检查长度）。1 MiB 与
+/// `gw_protocol::sse::SseBuffer::max_event` 取同一口径。
+const MAX_SSE_BLOCK: usize = 1 << 20;
+
+/// 限长读取上游正文（流式读取，读满即截断）。
+///
+/// 与 `gw-runtime/src/upstream.rs` 的 `read_limited` 同一思路，那份是私有的，
+/// 这里需要一个返回 `String` 的版本给 `text()` 的调用点替换用。
+async fn read_body_limited(resp: reqwest::Response, limit: usize) -> Result<String, String> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut s = resp.bytes_stream();
+    while let Some(item) = s.next().await {
+        let chunk = item.map_err(|e| e.to_string())?;
+        out.extend_from_slice(&chunk);
+        if out.len() >= limit {
+            out.truncate(limit);
+            break;
+        }
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// 限长读取上游正文并解析为 JSON。
+///
+/// `reqwest::Response::json()` 同样不设上限，替换成这个版本：
+/// 先 `read_body_limited` 读满 32 MiB 就截断，再交给 `serde_json`。
+/// 截断后的 JSON 必然解析失败 → 返回 502，比把进程 OOM 掉好。
+async fn read_json_limited(resp: reqwest::Response) -> Result<Value, String> {
+    let text = read_body_limited(resp, MAX_UPSTREAM_TEXT).await?;
+    serde_json::from_str::<Value>(&text).map_err(|e| format!("上游响应解析失败: {e}"))
+}
+
+/// SSE 行缓冲超限时丢掉已积累的半截垃圾。
+///
+/// 保留最后一个 `\n` 之后的部分：上游可能刚好把一条合法事件切成两半，
+/// 前半段超过上限本身就说明它不是正常事件，但尾部仍可能是下一条的开头。
+fn trim_sse_buf(buf: &mut String) {
+    if buf.len() <= MAX_SSE_BLOCK {
+        return;
+    }
+    match buf.rfind('\n') {
+        Some(pos) => {
+            let keep = buf.len() - pos - 1;
+            if keep > MAX_SSE_BLOCK / 2 {
+                buf.clear();
+            } else {
+                buf.drain(..pos + 1);
+            }
+        }
+        None => buf.clear(),
+    }
+    tracing::warn!(
+        limit = MAX_SSE_BLOCK,
+        "上游 SSE 单块超过上限，已丢弃半截脏数据（上游可能未按 SSE 分隔符换行）"
+    );
+}
+
 fn stable_seed(s: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in s.as_bytes() {
@@ -656,7 +721,11 @@ async fn send_post_json(
     let status = resp.status();
     if !status.is_success() {
         let code = status.as_u16();
-        let text = resp.text().await.unwrap_or_default();
+        // 错误正文只用来截前 400 字做提示，读 64 KiB 就够；不设限的话
+        // 一个返回巨长错误页（有些站点直接吐 HTML 500 页）的上游能白吃内存。
+        let text = read_body_limited(resp, 64 * 1024)
+            .await
+            .unwrap_or_default();
         return Err((code, format!("上游返回 HTTP {code}: {}", truncate(&text, 400))));
     }
     Ok(resp)
@@ -698,23 +767,17 @@ async fn call_wb_or_copilot(
             });
             return Ok(SubOutcome::OpenAiSseStream(s));
         }
-        let mut val: Value = resp
-            .json()
-            .await
-            .map_err(|e| (502, format!("上游响应解析失败: {e}")))?;
+        let mut val: Value = read_json_limited(resp).await.map_err(|e| (502, e))?;
         unalias_tools_in_openai_json(&mut val, &rev);
         return Ok(SubOutcome::OpenAiSseStream(json_to_openai_sse_stream(&val, model)));
     }
     if is_sse {
-        let raw = resp.text().await.map_err(|e| (502, e.to_string()))?;
+        let raw = read_body_limited(resp, MAX_UPSTREAM_TEXT).await.map_err(|e| (502, e))?;
         let mut comp = aggregate_openai_sse(&raw, model);
         unalias_tools_in_openai_json(&mut comp, &rev);
         return Ok(SubOutcome::Json(comp));
     }
-    let mut val: Value = resp
-        .json()
-        .await
-        .map_err(|e| (502, format!("上游响应解析失败: {e}")))?;
+    let mut val: Value = read_json_limited(resp).await.map_err(|e| (502, e))?;
     unalias_tools_in_openai_json(&mut val, &rev);
     Ok(SubOutcome::Json(val))
 }
@@ -730,7 +793,9 @@ async fn call_trae(
 ) -> Result<SubOutcome, (u16, String)> {
     let resp = send_post_json(client, url, headers, &body).await?;
     if !client_wants_stream {
-        let raw = resp.text().await.map_err(|e| (502, e.to_string()))?;
+        let raw = read_body_limited(resp, MAX_UPSTREAM_TEXT)
+            .await
+            .map_err(|e| (502, e))?;
         let mut dec = TraeSseDecoder::new(model);
         if let Err((code, msg)) = dec.feed_lines(&raw) {
             let st = if (100..=599).contains(&code) { code as u16 } else { 502 };
@@ -763,7 +828,11 @@ async fn call_trae(
                     }
                 }
                 match bs.next().await {
-                    Some(Ok(bytes)) => buf.push_str(&String::from_utf8_lossy(&bytes)),
+                    Some(Ok(bytes)) => {
+                        buf.push_str(&String::from_utf8_lossy(&bytes));
+                        // 上游不按 SSE 分隔符换行时 buf 会无界增长，见 MAX_SSE_BLOCK。
+                        trim_sse_buf(&mut buf);
+                    }
                     Some(Err(e)) => return Some((Err(e.to_string()), (bs, dec, buf, true, rev))),
                     None => {
                         if !buf.is_empty() {
@@ -920,7 +989,7 @@ async fn call_claude(
 
     let resp = send_post_json(client, url, headers, &req).await?;
     if !client_wants_stream {
-        let v: Value = resp.json().await.map_err(|e| (502, e.to_string()))?;
+        let v: Value = read_json_limited(resp).await.map_err(|e| (502, e))?;
         let text = v
             .get("content")
             .and_then(Value::as_array)
@@ -971,7 +1040,11 @@ where
                     continue;
                 }
                 match bs.next().await {
-                    Some(Ok(bytes)) => buf.push_str(&String::from_utf8_lossy(&bytes)),
+                    Some(Ok(bytes)) => {
+                        buf.push_str(&String::from_utf8_lossy(&bytes));
+                        // 上游不按 SSE 分隔符换行时 buf 会无界增长，见 MAX_SSE_BLOCK。
+                        trim_sse_buf(&mut buf);
+                    }
                     Some(Err(e)) => return Some((Err(e.to_string()), (bs, buf, true, q, handler))),
                     None => {
                         done = true;
@@ -1144,10 +1217,19 @@ fn json_to_openai_sse_stream(val: &Value, model: &str) -> UpstreamByteStream {
     Box::pin(futures_util::stream::once(async move { Ok(Bytes::from(bytes)) }))
 }
 
+/// 把整条 SSE 流转成一个大字符串（客户端要非流式、但上游只能流式时用）。
+///
+/// 这里同样要封顶：非流式请求的响应体最终还是会被整体构造成 JSON，
+/// 但「先收全再解析」这一步如果无上限，一个吐个不停的坏上游就能把内存吃穿。
+/// 超过 `MAX_UPSTREAM_TEXT` 就停止接收（后续 chunk 直接丢弃），
+/// 让后面的 `aggregate_openai_sse` 拿到一份可用的前缀，而不是把进程撑爆。
 async fn collect_stream_text(mut s: UpstreamByteStream) -> Result<String, (u16, String)> {
     let mut out = String::new();
     while let Some(item) = s.next().await {
         let bytes = item.map_err(|e| (502, e))?;
+        if out.len() >= MAX_UPSTREAM_TEXT {
+            break;
+        }
         out.push_str(&String::from_utf8_lossy(&bytes));
     }
     Ok(out)
@@ -1173,7 +1255,7 @@ async fn call_qoder(
         .map_err(|e| (502, format!("Qoder 上游连接失败: {e}")))?;
     let status = resp.status();
     if !status.is_success() {
-        let text = resp.text().await.unwrap_or_default();
+        let text = read_body_limited(resp, 64 * 1024).await.unwrap_or_default();
         return Err((status.as_u16(), format!("Qoder 返回 {status}: {}", truncate(&text, 400))));
     }
     let m_name = model.to_string();
@@ -1214,7 +1296,11 @@ async fn call_qoder(
                     continue;
                 }
                 match bs.next().await {
-                    Some(Ok(bytes)) => buf.push_str(&String::from_utf8_lossy(&bytes)),
+                    Some(Ok(bytes)) => {
+                        buf.push_str(&String::from_utf8_lossy(&bytes));
+                        // 上游不按 SSE 分隔符换行时 buf 会无界增长，见 MAX_SSE_BLOCK。
+                        trim_sse_buf(&mut buf);
+                    }
                     Some(Err(e)) => return Some((Err(format!("Qoder 流读取中断: {e}")), (bs, buf, true, q, rev, model_s))),
                     None => {
                         done = true;
@@ -1289,7 +1375,7 @@ async fn call_codearts(
     };
     let status = resp.status();
     if !status.is_success() {
-        let text = resp.text().await.unwrap_or_default();
+        let text = read_body_limited(resp, 64 * 1024).await.unwrap_or_default();
         codearts_heartbeat(client, ak, sk, st, account_id, session_id, "idle").await;
         return Err((status.as_u16(), format!("CodeArts 返回 {status}: {}", truncate(&text, 400))));
     }
@@ -1323,7 +1409,9 @@ async fn call_codearts(
         });
         Ok(SubOutcome::OpenAiSseStream(Box::pin(wrapped)))
     } else {
-        let text = resp.text().await.unwrap_or_default();
+        let text = read_body_limited(resp, MAX_UPSTREAM_TEXT)
+            .await
+            .unwrap_or_default();
         codearts_heartbeat(client, ak, sk, st, account_id, session_id, "idle").await;
         if let Ok(v) = serde_json::from_str::<Value>(&text) {
             return Ok(SubOutcome::Json(v));
@@ -1341,4 +1429,41 @@ fn truncate(s: &str, max: usize) -> &str {
         end -= 1;
     }
     &s[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 正常长度不裁剪() {
+        let mut b = String::from("data: {}\n\n");
+        trim_sse_buf(&mut b);
+        assert_eq!(b, "data: {}\n\n");
+    }
+
+    #[test]
+    fn 超限时丢到最后一个换行之后() {
+        let mut b = String::new();
+        b.push_str(&"x".repeat(MAX_SSE_BLOCK + 10));
+        b.push_str("\n尾");
+        trim_sse_buf(&mut b);
+        assert_eq!(b, "尾");
+    }
+
+    #[test]
+    fn 超限且无换行时清空() {
+        let mut b = "x".repeat(MAX_SSE_BLOCK + 10);
+        trim_sse_buf(&mut b);
+        assert!(b.is_empty());
+    }
+
+    #[test]
+    fn 尾部本身就超限时清空() {
+        let mut b = String::new();
+        b.push('\n');
+        b.push_str(&"y".repeat(MAX_SSE_BLOCK));
+        trim_sse_buf(&mut b);
+        assert!(b.is_empty());
+    }
 }
