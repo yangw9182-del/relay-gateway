@@ -123,9 +123,14 @@ export function lowPowerDevice(): boolean {
 export function loadMotion(): MotionConfig {
   const saved = readLocal() || {};
   const defaults = normalizeFx(saved.defaults);
+  /* 低配自动省电只在「用户从没表过态」时生效。
+     早先是 saved.powerSaver === true || lowPowerDevice()，等于把用户显式关掉的
+     省电又悄悄打开：4 核机器上设置页明明显示「标准」，cost 3 的循环动效却全被
+     resolveFx 过滤掉了，看起来就是「动效没生效」。现在显式 false 优先。 */
+  const powerSaver = saved.powerSaver === true || (saved.powerSaver !== false && lowPowerDevice());
   return {
     enabled: saved.enabled !== false,
-    powerSaver: saved.powerSaver === true || lowPowerDevice(),
+    powerSaver,
     glass: saved.glass === true,
     defaults: defaults.length ? defaults : DEFAULT_FX,
   };

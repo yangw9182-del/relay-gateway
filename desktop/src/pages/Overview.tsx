@@ -300,7 +300,8 @@ function useGridStyles() {
    自然觉得「动效根本没体现出来」。这里只跑一次（animation 不带 infinite），
    用 opacity + 独立的 translate 属性（不占用 transform，不与 RGL 的定位
    变换、FxCard 的 tilt 内联 transform 冲突），240ms 落在 200~260ms 区间。
-   nth-child 延迟让 14 块卡依次出现，最大延迟 240ms 左右，不会拖沓。 */
+   延迟阶梯是 24ms 一档递到第 6 个（120ms），第 7 个起统一 144ms ——
+   再往后加延迟只会让「最后一块出现」明显慢于视线，反而拖沓。 */
 @keyframes rgEnter {
   from {
     opacity: 0;

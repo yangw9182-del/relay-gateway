@@ -4128,6 +4128,146 @@ cannot immediately follow a numeric literal`**，`EXIT=2`；Vite 侧则表现为
 （同一条坑 §4.43 记过一遍，这次又踩了 —— 写这类内联 CSS 时**默认不要用
 反引号包裹类名**，直接裸写。）
 
+## 4.52 动效审计：为什么"加了动效还是看不见"，以及四个真实功耗漏点
+
+用户反复说"后面让你加的那些动效，根本没有体现出来呀"。§4.43 已经修过一次物理根因
+（`color-mix()` 吃空格三元组导致整条 background 作废），这一轮做的是**全链路审计**：
+把 16 个 `FxId` 从注册表 → `resolveFx` → `FxCard` 三层结构 → `index.css` 逐条规则
+→ 浏览器 `getAnimations()` 实测，跑一遍看哪一环在偷偷吞掉效果。
+
+### 4.52.1 审计结论：效果本身是活的
+
+dev 环境（1000×700、dpr 1.25、8 核 / 16GB）实测：
+
+- `document.documentElement.dataset` = `fx:on, powerSave:0, reduceMotion:0, glass:0, hidden:0`；
+- `rg.motion.v1` 未设置 → 走 `DEFAULT_FX = ['hoverLift','easing','countUp']`；
+- `document.getAnimations()` 共 19 条：`fxAuroraA`×2 / `fxAuroraB`×1 / tailwind `ping` / `pulse` running，
+  `rgEnter` ×14 finished（入场已跑完，正常）。
+
+**hoverLift 实测生效**（用注入探针 + `browser.hover({ref})` 验证，不要用坐标 hover，坐标经常落不到卡上）：
+
+| 读什么 | 未 hover | hover 后 |
+| --- | --- | --- |
+| `.fx-body` computed transform | `matrix(1,0,0,1,0,0)` | `matrix(1.004, 0, 0, 1.004, 0, -4)` |
+| `.fx-body` transition-duration | `0.16s` | `0.16s` |
+| `.apple-card` box-shadow | 默认 shadow-soft | `rgba(0,0,0,0.42) 0 18px 40px -18px, rgba(0,0,0,0.16) 0 4px 12px -6px` |
+
+所以"看不见动效"的原因不在 hoverLift 本身，而在**默认只开三项**、其余要靠用户在设置里
+逐个点亮，以及下面这几个会让效果**静默失效**的漏点。
+
+### 4.52.2 漏点 A：窗口隐藏时 Tailwind 无限动画还在跑（功耗，已修）
+
+`index.css` 原来只暂停了自家三类循环：
+
+```
+html[data-hidden='1'] .fx-borderBeam .fx-deco::before,
+html[data-hidden='1'] .fx-shimmer .fx-deco::after,
+html[data-hidden='1'] .fx-marquee .fx-track { animation-play-state: paused; }
+```
+
+实测把 `html[data-hidden]` 设成 `'1'` 等 900ms：`fxAurora*` 正确停住，但
+**`pulse` 和 `ping` 仍在 running**。来源（全仓 `animate-*` 扫描，19 处）：
+
+- 无限类（隐藏时也跑，属于 bug）：`TitleBar.tsx:99`（在线小绿点 pulse）、
+  `Interactions.tsx:278`（点击光晕 ping）、`Sidebar.tsx:139`（pulse）、`MiniHud.tsx:104`（pulse）。
+- 条件类（仅状态期间跑，可接受）：`Controls.tsx:257`、`MiniHud.tsx:196/222`、`TitleBar.tsx:138`、
+  `CallHistory.tsx:269`、`Checkin.tsx:363/970`、`Models.tsx:265`、`Pool.tsx:231` —— 都是 `animate-spin` / 加载态。
+- 骨架屏类（加载中跑，可接受）：`AdvancedPanels.tsx:1246/1247`、`InspectorDrawer.tsx:220/221`。
+
+**修法**：hidden 名单追加 `.animate-pulse / .animate-ping / .animate-bounce`，用
+`animation-play-state: paused` 而**不是** `animation: none` —— pulse/ping 的首帧是可见态，
+去掉 animation 会让元素瞬间跳到静止外观，切回来时出现跳变；paused 只是定格。
+
+复测：设 `data-hidden='1'` 等 900ms，running 动画数 **5 → 0**；恢复 `'0'` 后 5 条全部回到 running
+（`pulse` / `fxAuroraA`×2 / `fxAuroraB` / `ping`），无跳变。
+
+### 4.52.3 漏点 B：省电模式下 spotlight 仍绑 pointermove（功耗，已修）
+
+`MotionConfig` 的注释早就写着"powerSaver 语义包含跳过指针驱动的光效"，但代码没实现：
+`data-power-save='1'` 下 CSS 把 `.fx-spot` 设成 `display:none`，而 `FxCard` 的
+`pointermove` 监听照样挂着，每次移动都跑一遍 rAF、算百分比、写两个 CSS 变量 —— 画面一个像素都不变。
+
+**修法**（`FxCard.tsx`）：新增 `usePowerSaver()`（订阅 `rg:motion`，读 `dataset.powerSave`），
+派生 `const spotOn = hasSpot && !powerSave`，然后：
+
+- 早退判据 `if (!spotOn && !hasTilt && !hasMag)`（原来用 `hasSpot`）；
+- `hasDeco` 里的 `hasSpot` → `spotOn`（省电时不插 `.fx-spot` 节点）；
+- `onMove` 里写 `--fx-x/--fx-y` 的分支条件 → `spotOn`；
+- effect 依赖 `[hasMag, hasTilt, spotOn, off]`。
+
+实测（`rg.motion.v1 = {powerSaver:true, defaults:[...,'spotlight']}` + reload）：
+`powerSave='1'`、`spotlightCards=14`、**`spotNodes=0`、`decoNodes=0`**，
+派发 `pointermove` 后卡的 `--fx-x` 仍是空（完全没写）。对照组（`powerSaver:false`）：
+`spotNodes=14`，派发 pointermove 后 `--fx-x` 从 `50%` 变成 `90.0%` —— 聚光灯照常工作。
+
+### 4.52.4 漏点 C：低配自动省电会覆盖用户的显式选择（体验，已修）
+
+`loadMotion()` 原来是：
+
+```ts
+powerSaver: saved.powerSaver === true || lowPowerDevice()
+```
+
+`lowPowerDevice()` = `hardwareConcurrency <= 4 || deviceMemory <= 4`。后果：4 核机器上用户
+在设置页**明确关掉**省电，下次启动又被强制打开，`resolveFx` 把 cost 3 的循环动效全过滤掉，
+而设置页徽标显示的是"标准" —— 用户看到的是"明明开了动效却不跑"，且没有任何提示。
+这正是"动效没体现出来"的一个隐藏来源。
+
+**修法**：
+
+```ts
+const powerSaver = saved.powerSaver === true || (saved.powerSaver !== false && lowPowerDevice());
+```
+
+即：显式 `true` 尊重；显式 `false` 尊重；**从没设置过**（`undefined`）才按硬件自动判定。
+配合 `MotionPanel.tsx` 里省电项 desc 已有的"（本机硬件建议开启）"，语义自洽。
+
+### 4.52.5 清理与注释订正
+
+- `index.css` L397-404 的 `.fx-magnetic [data-magnetic]` 规则**从未命中**（该属性全仓没有渲染点），
+  删除并把注释改成说明"位移由 FxCard 内联 transform 完成，`.fx-magnetic` 类保留给未来只磁吸不倾斜的元素"。
+  留着空转规则会让后来者误以为存在第二条生效路径。
+- `Overview.tsx` 的 `rgEnter` 注释写"最大延迟 240ms 左右"，实际阶梯是 24/48/72/96/120ms，
+  第 7 个起统一 144ms。注释订正为"24ms 一档递到第 6 个（120ms），第 7 个起统一 144ms"。
+
+### 4.52.6 判定为"不改"的几项（避免下一轮重复讨论）
+
+| 项 | 判定 |
+| --- | --- |
+| `html[data-reduce-motion='1'] *` 把 transition 压到 0.001ms（会连 RGL 拖拽的 180ms 一起压掉） | 合理。减少动效下本就该无过渡，拖拽仍是跟手的（RGL 位置来自 transform 直写，不依赖 transition） |
+| `rgEnter` 切页回来会重播 | 合理。"进入页面有入场"是预期行为，且 240ms 很短 |
+| `CountUp` 260ms / `FxText` 最大 420ms | 合理。属于数据滚动 / 文字机，不是微交互，不套 100–200ms 规则 |
+| `DEFAULT_FX` 保持 `['hoverLift','easing','countUp']` | 合理。三项都是 cost 1，默认开循环动效会直接拉高空闲功耗；用户要更多可在设置里点亮 |
+| `animate-spin` / 骨架屏 pulse | 合理。只在加载/请求期间存在，请求结束节点就卸载 |
+| `FxCard` 复位曲线 320ms（`transform 320ms cubic-bezier(0.22,1,0.36,1)`） | 保留。这是指针离开后的回弹，不是"触发"方向，长一点更自然；触发方向仍是 160ms |
+
+### 4.52.7 工具坑（浏览器测量动效）
+
+- `browser.hover` **只接受 `{tabID, ref}`**，没有 x/y 参数；ref 只能从
+  `browser.snapshot({tabID, interactive:true, maxChars:100000})` 里取（`maxChars` 范围 1000–100000，
+  `browser.find` 返回的 StaticText 不含 ref）。
+- `execute` 脚本里**不能用 `setTimeout`**（ReferenceError）；要等用 `await tools.browser.wait({tabID, delayMs})`。
+  页面内 `browser.evaluate` 的 script 里 `await new Promise(r=>setTimeout(r,...))` 是可用的。
+- 验证"隐藏时动画是否真的停"用 `document.getAnimations().filter(a=>a.playState==='running').map(a=>a.animationName)`，
+  比看 computed style 直接。恢复后要再读一次确认没有卡在 paused。
+- 验证省电开关**必须走 localStorage + reload**（`rg.motion.v1`），直接改 `dataset.powerSave` 不会触发
+  React 重渲染，`spotOn` 不会变。
+- 用指针事件验证 FxCard 时，`new PointerEvent('pointermove', {bubbles:true, buttons:0})` 派发到 `.fx-layer` 即可，
+  不必真的移动鼠标。
+
+### 4.52.8 本轮改动文件
+
+| 文件 | 改动 |
+| --- | --- |
+| `desktop/src/index.css` | hidden 名单追加 `.animate-pulse/.animate-ping/.animate-bounce`（paused）；删除空转的 `.fx-magnetic [data-magnetic]` 规则并改注释 |
+| `desktop/src/components/overview/FxCard.tsx` | 新增 `usePowerSaver()`；`spotOn` 派生；早退判据 / `hasDeco` / `onMove` / effect 依赖全部改用 `spotOn` |
+| `desktop/src/lib/motion.ts` | `loadMotion()` 的 powerSaver 改为"显式 false 优先，仅未设置时按硬件判定" |
+| `desktop/src/pages/Overview.tsx` | `rgEnter` 延迟注释订正 |
+
+验收：`npx tsc --noEmit` EXIT=0；`npm run build` 2252 modules / 5.58s（`index-CKizcz-Q.css` 71.94 kB）；
+`cargo clippy --workspace --all-targets` Finished 无 error；`gw-cli check` → `配置 OK：16532 组，3230 个模型名，入口密钥 已设置`；
+`gw-cli roundtrip` → `往返差异 0 处`。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

@@ -39,6 +39,28 @@ function usePointerFxOff(): boolean {
 }
 
 /**
+ * 省电模式是否开启。
+ *
+ * 省电模式下 `.fx-spot` 被 CSS 设成 display:none，但指针监听原本照样挂着：
+ * 每次 pointermove 都要跑一遍 rAF、算一遍百分比、写两个 CSS 变量，
+ * 画面上一个像素都不会变——纯白烧 CPU。聚光灯是这里唯一「监听有成本但被 CSS 关掉」
+ * 的效果，所以单独订阅一次 powerSave，让监听跟着一起消失。
+ */
+function usePowerSaver(): boolean {
+  const read = () =>
+    typeof document !== 'undefined' && document.documentElement.dataset.powerSave === '1';
+  const [on, setOn] = useState(read);
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const sync = () => setOn(read());
+    window.addEventListener('rg:motion', sync);
+    sync();
+    return () => window.removeEventListener('rg:motion', sync);
+  }, []);
+  return on;
+}
+
+/**
  * 一块积木的动效外壳。
  *
  * 分工（每层只负责一件事，互不覆盖 transform）：
@@ -68,19 +90,22 @@ export function FxCard({
   const hasTilt = fx.includes('tilt');
   const hasMag = fx.includes('magnetic');
   const hasParallax = fx.includes('parallax');
+  const off = usePointerFxOff();
+  const powerSave = usePowerSaver();
+  // 省电模式下聚光灯被 CSS 隐藏，指针监听也就没必要挂（见 usePowerSaver 注释）
+  const spotOn = hasSpot && !powerSave;
   // 需要装饰裁切容器的效果：边框流光、流光扫过、聚光灯、视差底纹。
   // 这些效果的图层都比卡片大（240% 宽的移动高光、inset:-20% 之类的底纹），
   // 必须有个 overflow:hidden 的圆角容器把它们剪回卡片形状；又不能把
   // overflow 加在 .fx-layer 上（会裁掉 hoverLift 的 4px 位移和阴影）。
-  const hasDeco = hasSpot || hasParallax || fx.includes('borderBeam') || fx.includes('shimmer');
-  const off = usePointerFxOff();
+  const hasDeco = spotOn || hasParallax || fx.includes('borderBeam') || fx.includes('shimmer');
 
   useEffect(() => {
     const el = root.current;
     const body = inner.current;
     if (!el || !body) return;
 
-    if (!hasSpot && !hasTilt && !hasMag) {
+    if (!spotOn && !hasTilt && !hasMag) {
       body.style.transform = '';
       body.style.willChange = '';
       return;
@@ -128,7 +153,7 @@ export function FxCard({
       const px = (e.clientX - r.left) / r.width;
       const py = (e.clientY - r.top) / r.height;
 
-      if (hasSpot) {
+      if (spotOn) {
         // 只写 CSS 变量：不触发布局，合成层直接重绘渐变
         el.style.setProperty('--fx-x', `${(px * 100).toFixed(1)}%`);
         el.style.setProperty('--fx-y', `${(py * 100).toFixed(1)}%`);
@@ -176,7 +201,7 @@ export function FxCard({
       body.style.willChange = '';
       body.style.transition = '';
     };
-  }, [hasMag, hasSpot, hasTilt, off]);
+  }, [hasMag, hasTilt, spotOn, off]);
 
   // 视差：找最近的可滚动祖先，滚动时只改一个变量
   useEffect(() => {
@@ -224,7 +249,7 @@ export function FxCard({
         {hasDeco && (
           <div className="fx-deco">
             {hasParallax && <div className="fx-bg" />}
-            {hasSpot && <div className="fx-spot" />}
+            {spotOn && <div className="fx-spot" />}
           </div>
         )}
         <div ref={inner} className="fx-tilt h-full w-full">

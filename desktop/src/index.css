@@ -394,14 +394,10 @@ html[data-reduce-motion='1'] [class*='[animation:drawerIn'] {
   z-index: 1;
 }
 
-/* 4. Magnetic：位移由 FxCard 直接写在 `.fx-tilt` 的 transform 上（与 tilt 合并成一个 rAF）。
- *    这里保留 `--fx-mx/--fx-my` 的约定，供未来「只磁吸不倾斜」的元素复用；
- *    不再依赖 `[data-magnetic]` 属性——那个属性从未渲染，等于这段规则空转。 */
-.fx-magnetic [data-magnetic],
-.fx-magnetic .fx-tilt[data-magnetic] {
-  transform: translate3d(var(--fx-mx, 0px), var(--fx-my, 0px), 0);
-  transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
-}
+/* 4. Magnetic：位移由 FxCard 直接写在 `.fx-tilt` 的 transform 上（与 tilt 合并进一个 rAF）。
+ *    这里不再放任何 CSS —— 早期那版依赖 `[data-magnetic]` 属性选择器，
+ *    而该属性从来没有被渲染过，规则一直空转（只会让读代码的人误以为有两条生效路径）。
+ *    `.fx-magnetic` 这个类仍由 fxClasses() 输出，留给「只磁吸不倾斜」的元素将来复用。 */
 
 /* 5. Scrolltelling：卡内滚动吸附 + 头部吸顶 */
 .fx-scrolltelling .overflow-auto,
@@ -735,6 +731,18 @@ html[data-reduce-motion='1'] .fx-bg {
 html[data-hidden='1'] .fx-borderBeam .fx-deco::before,
 html[data-hidden='1'] .fx-shimmer .fx-deco::after,
 html[data-hidden='1'] .fx-marquee .fx-track {
+  animation-play-state: paused;
+}
+
+/* 同上，但覆盖 Tailwind 自带的无限动画。
+   这些类散落在 TitleBar 的在线小绿点（animate-pulse）、Interactions 的
+   点击光晕（animate-ping）、Sidebar / MiniHud 的状态点里，它们不属于 fx 体系，
+   所以上面那条规则管不到——窗口最小化后仍在合成线程里空转。
+   用 paused 而不是 animation: none：pulse/ping 的首帧是可见态，
+   animation 一旦被移除元素会立刻跳到静止外观；paused 只是定格，切回来无跳变。 */
+html[data-hidden='1'] .animate-pulse,
+html[data-hidden='1'] .animate-ping,
+html[data-hidden='1'] .animate-bounce {
   animation-play-state: paused;
 }
 
