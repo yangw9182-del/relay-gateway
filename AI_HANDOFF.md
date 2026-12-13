@@ -11007,6 +11007,129 @@ main > div           8
 
 `python -X utf8 chkbt.py` → css block `77 .. 740` / issues 0 / total **1501**（Overview 里加了一段 11 行注释）。`npm run build` → 2254 modules / 7.22s；CSS `index-D5ha_1RZ.css` 81.48 kB（gzip 15.34，未变）；index JS `index-C_HlZ930.js` **381.55 kB**（gzip 115.53）；charts 449.09 / grid 211.66 / icons 42.26。`npx tsc --noEmit` 无输出。
 
+## 4.102 设置与调试页：两处默认折叠，3710px → 2111px
+
+设置页是全站最长的一页。1340×860（Tauri 默认窗口）下 `main > div` 的
+`scrollHeight` 是 **3710px**，而可滚动区高度只有 828px —— 用户要滚 4 屏半才能到底。
+第二名是运行概览 1677px。这一节把其中最「查一次就走」的两块收起来，不做内容删减。
+
+#### 4.102.1 量出来的结构
+
+```
+root .animate-fade-in (1059 宽)
+└ .space-y-4  3690
+  ├ div 48                页头 h1「设置与调试」+ 副标题
+  ├ .apple-card 314       界面主题（8 套主题三行网格）
+  ├ .apple-card 370       动效与性能（header 46 + 开关区 215 + 胶囊区 107）
+  ├ .grid lg:grid-cols-2 1688
+  │   ├ 左 .space-y-4 1249   安全、鉴权与分级子 Key 818 + 本地凭证保险箱 416
+  │   └ 右 .space-y-4  941   调度策略 384 + 多协议联合诊断 478 + 接口清单 47
+  └ .space-y-4 1207
+```
+
+页尾还有 `SystemAdvancedSettingsCard`（`AdvancedPanels.tsx`），内部 6 张 `.apple-card`，
+合计 **1162px**：弹性路由 301 + 路由解释 301 + Bun 中间件 204 + HTTPS-MITM 208 +
+存储瘦身 208 + 多通道告警 445。
+
+两处最大的非核心开销因此是：**接口清单**（9 条端点，423px）与**高级系统面板**（1162px），
+合计 1585px，占全页 43%。
+
+#### 4.102.2 「接口清单」改成可折叠
+
+原本 header 是静态 `div` + `<h3>`，正文 9 行 `divide-y`，每行
+`METHOD 徽标（w-11）+ code（min-w-0 flex-1 truncate）+ 说明 + 复制按钮`。
+这一块是「想知道端点长什么样」时才看的参考信息，不是每次进设置页都要读。
+
+改动：
+
+- header 换成 `<button type="button" onClick={() => setEpsOpen(v => !v)} aria-expanded={epsOpen}
+  className="flex w-full items-center gap-2 px-4 py-3 text-left transition-colors duration-150
+  hover:bg-elevated/45">`。
+- 标题从 `<h3>` 改为 `<span role="heading" aria-level={3}>`，class 保持
+  `shrink-0 text-[14px] font-semibold text-ink`。**理由**：`<button>` 的内容模型是
+  phrasing content，里面直接放 `<h3>` 不合规（HTML 校验会报错，部分浏览器会重排 DOM），
+  而视觉与语义（`role=heading` + `aria-level`）都能完全保留。
+- 右侧补 `span.min-w-0.flex-1.truncate`（原说明文字）+ `span.shrink-0.text-[11px].tabular-nums`
+  「9 个」计数 + `ChevronDown size={14}`，chevron 带
+  `transition-transform duration-200` 与 `rotate-180`（1→0 的 180° 旋转，只动 transform）。
+- 折叠体外层：`grid transition-[grid-template-rows] duration-200 ease-out`，
+  开 `grid-rows-[1fr]` / 关 `grid-rows-[0fr]`；内层必须 `overflow-hidden`。
+
+**为什么用 `grid-template-rows: 0fr → 1fr` 而不是 `max-height`**：这一块的真实高度
+随内容与容器宽度变化（9 条 code 在窄屏可能折行），`max-height` 只能猜一个足够大的值，
+会造成「收起时先停顿再突然消失」或「展开到底后又空等一段」的时间错配。
+`0fr ↔ 1fr` 由浏览器按内容实际高度插值，不需要写任何数值，且全程只走合成/布局不触发 JS。
+
+#### 4.102.3 页尾「高级系统面板」改成可折叠 + 惰性挂载
+
+172 行内容日常几乎不动（改完立刻生效），却是页面的最后一块。包一层新
+`apple-card overflow-hidden`：
+
+- 标题行：`SlidersHorizontal size={14.5}` 紫色图标 + `span[role=heading][aria-level=3]`
+  「高级系统面板」+ 说明「弹性路由 · Bun 中间件 · HTTPS / MITM · 存储瘦身 · 多通道告警 —
+  改完立刻生效，日常无需进入」+ 「6 组」计数 + 同款 chevron。
+- 折叠体同款 grid 0fr/1fr，内层 `border-t border-hairline/70 p-4` 里放
+  `{advMounted && <SystemAdvancedSettingsCard … />}`。
+
+**惰性挂载的理由**：`SystemAdvancedSettingsCard` 一挂载就发 6 个 `/api` 请求
+（`routing` / `bun` / `https` / `captures` / `sys/status` / `alerts`）。设置页是常去的页面，
+用户十次里有九次不会展开这一块 —— 直接挂载等于每次都白打 6 个请求。
+
+三个 state（紧跟 `cfgPath` 之后）：
+
+```ts
+const [advOpen, setAdvOpen] = useState(false);
+const [advMounted, setAdvMounted] = useState(false);
+```
+
+按钮 onClick：`{ setAdvMounted((m) => m || !advOpen); setAdvOpen((v) => !v); }`
+—— 首次展开时置 `advMounted = true`，之后**永不折回 false**。这是刻意的：
+如果收起时卸载，折叠动画就没有内容可播（内层会瞬间塌成 0），
+而保持挂载后再收起，`grid-rows` 过渡能正常播放。
+
+#### 4.102.4 顺带把「接口清单」挪到右列
+
+原本它排在左列（安全密钥之后），左列因此是 818 + 416 + 423 = 1657px，右列只有 862px，
+两列差 795px —— 左侧长尾拖出一大段空白。挪到右列尾部后：左 1249 / 右 941（差 308px），
+两个折叠项（接口清单、高级面板）集中在前者所属列的尾部，视觉上也更像「附录区」。
+
+#### 4.102.5 实测
+
+折叠行为（1340×860，porcelain）：
+
+| 项 | 收起 | 展开 |
+|---|---|---|
+| 接口清单整卡 | 45px（只有 header） | 421px（折叠体 376px） |
+| 高级系统面板整卡 | 45px（内部未挂载） | 1302px（折叠体 1257px） |
+| 设置页总高 | **2111px** | 2179（开接口） / 3368（开面板） |
+
+- `aria-expanded` false → true → false 正确；chevron 计算 transform
+  `matrix(-1,0,0,-1,0,0)` ↔ `none`。
+- 高级面板「开 → 关 → 再开」三次高度 **1257 / 0 / 1257**，无漂移、无累积。
+- 收起状态下高级面板内部 DOM 为空（`empty`），确认未挂载。
+- `console.error` / `console.warn` / `window.onerror` 自计数：**0 条**。
+
+12 页逐页扫（1340×860，每页点导航 → 等 900ms → `scrollTop = 0` → 等 150ms）：
+
+| 页 | 纵向溢出 | 横向 |
+|---|---|---|
+| 运行概览 | 1677 | 0 |
+| 接入站点 / 账号运维 / 可用模型 / 监控与流水 / 调用历史 / 生态与账本 | 0 | 0 |
+| 登录反代 | 591 | 0 |
+| 接入客户端 | 114 | 0 |
+| 签到中心 | 525 | 0 |
+| 代理出口池 | 434 | 0 |
+| 设置与调试 | **1323**（原 3710） | 0 |
+
+960×700 下设置页 3122px，横向溢出 0。
+
+#### 4.102.6 构建基准
+
+`python -X utf8 chkbt.py` → css block `77 .. 740` / issues 0 / total 1501（未变，本节只动 TSX）。
+`npm run build` → 2254 modules / 7.37s；CSS `index-CKf7VSm_.css` **82.01 kB**（gzip 15.39，
++0.53）；index JS `index-x6ufkwHR.js` 383.24 kB（gzip 115.95，+1.69）；icons
+`icons-8j5qoTXu.js` 42.51 kB（+0.25）；charts 449.09 / grid 211.66 / react 0.06。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
