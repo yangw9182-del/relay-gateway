@@ -69,7 +69,13 @@ export function HeroModule({ ctx }: { ctx: OverviewCtx }) {
           clamp(12px, 4cqi, 20px) 后，默认宽度（≥500px 卡宽）取到的仍是原来的 20px/12px，
           与上面的 142px 计算完全一致；卡被拖窄时才连续收敛到 12px。 */}
       <div className="relative flex min-h-0 flex-1 flex-wrap content-start items-start justify-between gap-1.5 overflow-y-auto overflow-x-hidden pb-1 pl-[clamp(12px,4cqi,20px)] pr-[clamp(12px,4cqi,20px)] pt-[clamp(9px,2.6cqi,12px)]">
-        <div className="min-w-0 space-y-1.5">
+        {/* 左块显式 flex-1 basis-0：原来是默认 flex:0 1 auto（basis=内容宽 462px），
+            在 960 宽（hero 卡 679px）下 462 + 右列 258 + 6 间隙 > 可用 655px，
+            于是右列被整体折到第二行 —— 卡片内部 142px 高装不下，scrollHeight
+            183 平白挂出滚动条，右侧按钮面板也不在标题这一行。
+            basis-0 后左块吃掉剩余宽度（960 下 373px、1440 下 681px），
+            实测五档均 142 == 142、横向 0 溢出，左块内容无截断。 */}
+        <div className="min-w-0 flex-1 basis-0 space-y-1.5">
           <EditableTitle value={scope?.title} fallback="控制总览" size="rg-t-hero rg-hero-title tracking-tight" />
           <div className="flex flex-wrap items-center gap-2">
             <Pill tone={stats ? 'ok' : 'warn'}>
@@ -110,21 +116,27 @@ export function HeroModule({ ctx }: { ctx: OverviewCtx }) {
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button type="button" className="btn-apple-secondary" onClick={() => onAction('test')}>
+        {/* 右侧动作区：原来是单行 4 个按钮（高 32px），而左侧内容块高 88px
+            —— 实测卡片内部 142px 高，「按钮下方 56px」一直是空的，中间
+            还有 242px 横向空白，整张 hero 卡看着发虚。
+            改成 2×2 网格填满右列的 88px：每个按钮拉到整列宽、居中，形成
+            一块明确的「操作面板」，右侧不再有大片死区。窄卡（hero minW 6，
+            960 宽下 679px）左块会先换行，这个网格退化成两列仍成立。 */}
+        <div className="grid w-[clamp(220px,38cqi,430px)] shrink-0 grid-cols-2 content-center gap-2 self-stretch">
+          <button type="button" className="btn-apple-secondary w-full justify-center" onClick={() => onAction('test')}>
             <Zap size={14} className="text-sky-500" />
             快速自检
           </button>
-          <button type="button" className="btn-apple-secondary" onClick={() => onAction('verify')}>
+          <button type="button" className="btn-apple-secondary w-full justify-center" onClick={() => onAction('verify')}>
             <Bolt size={14} className="text-amber-500" />
             测速出口池
           </button>
-          <button type="button" className="btn-apple-secondary" onClick={() => onAction('reload')}>
+          <button type="button" className="btn-apple-secondary w-full justify-center" onClick={() => onAction('reload')}>
             <RefreshCw size={14} />
             热重载
           </button>
-          <Magnetic strength={5}>
-            <button type="button" className="btn-apple-primary" onClick={() => onNavigate('checkin')}>
+          <Magnetic strength={5} className="w-full">
+            <button type="button" className="btn-apple-primary w-full justify-center" onClick={() => onNavigate('checkin')}>
               <CalendarCheck size={14} />
               打开签到中心
             </button>
