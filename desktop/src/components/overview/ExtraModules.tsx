@@ -212,7 +212,14 @@ export function FailRankModule({ ctx }: { ctx: OverviewCtx }) {
         <div className="space-y-2">
           {rows.map(([k, n]) => (
             <div key={k} className="flex items-center gap-2 rg-t-md">
-              <span className="w-14 shrink-0 truncate font-mono rg-t-sm text-ink sm:w-20" title={k}>
+              {/* 失败字段名宽度原来用 `w-14 sm:w-20`：`sm:` 判的是视口宽度而不是卡片宽度，
+                  卡片被拖窄到 4 栅格时视口还是 1200px，于是 80px 的固定标签挤掉了进度条。
+                  改成容器查询后宽度随卡片连续变化：360px 卡宽约 56px，≥516px 卡宽封顶 80px。 */}
+              <span
+                className="shrink-0 truncate font-mono rg-t-sm text-ink"
+                style={{ width: 'clamp(56px, 15.5cqi, 80px)' }}
+                title={k}
+              >
                 {k}
               </span>
               <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-elevated">

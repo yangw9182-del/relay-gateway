@@ -1741,7 +1741,14 @@ pub async fn recheck(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
 }
 
 /// `GET /api/caps` — 能力快照总览：目录、已有快照数、热模型有没有证据。
-pub async fn caps_state(State(ctx): State<Ctx>) -> Response {
+///
+/// 需要 Root 鉴权：响应里带本地快照目录的绝对路径，以及用户最近用过的模型名，
+/// 这两样都不该让任意本地进程（或跨源网页）白拿。同族的 `POST /api/caps/probe`
+/// 一直是 Root，只有这个读接口漏了。
+pub async fn caps_state(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
     let dir = ctx.caps.dir().to_path_buf();
     let ttl = gw_runtime::caps::CAPS_TTL;
     let now = gw_core::model::now_secs();
@@ -3296,7 +3303,14 @@ pub struct CreateKeyBody {
 }
 
 /// `GET /api/keys` — 列出所有分级子 Key（仅展示脱敏前后缀与额度，绝不出明文）。
-pub async fn keys_list(State(ctx): State<Ctx>) -> Response {
+///
+/// 需要 Root 鉴权：虽然明文 `ck_xxx` 不出网，但这份列表带名称、允许的站点组、
+/// 允许的模型、日额度与用量——同族写接口（新建 / 启停 / 删除）一直都是 Root，
+/// 只有这个读接口漏了，等于把「有哪些子 Key 可用」免费告诉任何本地进程。
+pub async fn keys_list(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
     Json(json!({
         "ok": true,
         "data": ctx.subkeys.list_redacted(),

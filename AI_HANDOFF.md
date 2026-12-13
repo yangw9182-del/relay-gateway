@@ -5111,6 +5111,264 @@ let (mut ip, mut loc, mut colo) = parse_trace_fields(&text);
 - 改这个文件涉及多处相同文本（`resp.text().await.unwrap_or_default()` 出现 4 次），用 `edit` 的 `replaceAll` 前先确认**全部 4 处都该这样改**——本轮确实全部一致，所以才能一次性替换；只要有一处语义不同（比如 CodeArts 那处要先发 heartbeat），就必须逐个改。
 - `sub_checkin.rs` 里 `crate::upstream::` 与 `gw_runtime::upstream::` 的差别不是风格问题，是**编译能否通过**的问题。
 
+## 4.57 控制台读接口补鉴权 + 前端残留的「视口断点」与隐藏动画（优先级 2 正确性 / 4 功耗）
+
+§4.56 把「第三方正文无上限」这条线彻底关掉之后，本轮换一条线查：
+**同一族接口里「写接口有鉴权、读接口忘了加」**，以及**前端最后几处仍在按视口宽度
+而不是卡片宽度取值的样式**。这两类都不是崩溃级 bug，都是「不一致」——
+而「不一致」正是用户反复说的「看着很别扭」「动效没体现」的根。
+
+### 4.57.1 `GET /api/keys` 与 `GET /api/caps` 补 Root 鉴权
+
+同族对照一眼就看出来了：
+
+| 路由 | 处理函数 | 改之前 | 改之后 |
+|---|---|---|---|
+| `GET /api/keys` | `keys_list` | **无鉴权** | Root |
+| `POST /api/keys/new` | `create_key` | Root | Root |
+| `POST /api/keys/{id}/toggle` | `keys_toggle` | Root | Root |
+| `DELETE /api/keys/{id}` | `keys_delete` | Root | Root |
+| `GET /api/caps` | `caps_state` | **无鉴权** | Root |
+| `POST /api/caps/probe` | `caps_probe` | Root | Root |
+
+**泄露面不是「能不能用」，而是「知道有什么」。**
+
+- `GET /api/keys` 返回 `ctx.subkeys.list_redacted()`——明文 `ck_xxx` 确实不出网，但这份列表带着
+  **名称、允许的站点组、允许的模型、日额度、用量、启停状态**。等于把「这台机器上有哪几把子 Key、
+  各自能干什么、今天还剩多少额度」免费告诉任何本地进程（以及任何能打到该端口的跨源页面）。
+- `GET /api/caps` 返回 `dir`（本地快照目录的**绝对路径**）、`exists`、`snapshots`、
+  `hot[]`（用户最近用过的模型名 + 是否缺快照）。路径泄露在本机监听下意义有限，但
+  **热模型名**是纯业务信息，没理由免鉴权。
+
+改动只有两处、形状完全一样：
+
+```rust
+pub async fn caps_state(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let dir = ctx.caps.dir().to_path_buf();
+    // ...
+}
+
+pub async fn keys_list(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    Json(json!({ "ok": true, "data": ctx.subkeys.list_redacted() })).into_response()
+}
+```
+
+**`lib.rs` 的路由注册一行都不用改**——axum 的 `HeaderMap` 是提取器，加在签名末尾就自动注入，
+`.route("/keys", get(admin::keys_list))` / `.route("/caps", get(admin::caps_state))` 照旧。
+这一点很容易被忽略：直觉会以为「加鉴权就得改路由 / 加中间件」，实际上 axum 里
+**鉴权是处理函数自己的事**，`need_auth(&ctx, &headers)` 是仓内统一写法（`admin.rs:24`）。
+
+#### 为什么不会把前端打崩（这条必须验证过才能改）
+
+`desktop/src/lib/api.ts:96-116` 的 `api<T>()` 是**所有**控制台请求的唯一出口：
+
+```ts
+if (gatewayKey) headers['authorization'] = 'Bearer ' + gatewayKey;
+```
+
+而 `gatewayKey` 的三条来源都指向同一个 Root 密钥：
+1. Tauri 内嵌窗口 → `initGatewayBridge()` 从 `get_gateway_info` 直接注入 `info.entryKey`；
+2. 浏览器模式 → 首次打开自动 `fetch('/api/session')` 拿回 `key`（回环 + 同源才给）；
+3. 用户手动在设置页填写 → 写 `rg.key`。
+
+`Settings.tsx:122` 的 `/api/keys` 与 `:136` 的 `/api/caps` 都走 `api()`，所以补上鉴权后
+**现有前端行为完全不变**。唯一会变成 401 的场景是用户手动清空过密钥（`rg.nokey`）——
+而那种状态下 Settings 页的其它写接口本来就已经在 401，属一致行为，不是回归。
+
+#### 剩下的免鉴权接口：逐个判定，全部不改
+
+`admin.rs` 里仍然不带 `need_auth` 的全部是纯读聚合接口，逐个扫过响应体：
+
+`session` / `series` / `health` / `stats` / `stats_for_group` / `models` / `models_for_group` /
+`groups` / `group_detail` / `health_for_group` / `daily_for_group` / `checkin_status_for` /
+`checkin_status` / `checkin_sites` / `proxy_state` / `stats_matrix` / `stats_tokentrend` /
+`accounts_list` / `eco_artifact_preview`
+
+- **没有一处带密钥、token、上游凭据**。都是站点名 / 模型名 / 成功率 / 计数这类聚合数字。
+- `session`（`admin.rs:42`）本身是**故意**免鉴权的，但它自带两道防线：`Host` 必须是
+  `127.0.0.1` / `localhost` / `::1`；有 `Origin` 时必须与 `Host` 同源。非浏览器进程本就能读
+  `gateway_config.json`，所以这不降低实际安全边界。
+- `eco_artifact_preview`（`GET /artifacts/{id}`）返回的是可执行 HTML 预览，自带 CSP
+  `sandbox`，属设计内。
+- 这些接口是「本机控制台要免密钥可用」这条产品约束的载体。给它们加 Root 会让
+  「刚装完、还没设密钥」的首屏变空白，是明确的设计取舍，**不是遗漏**。
+
+### 4.57.2 `animate-spin` 漏在隐藏暂停规则之外
+
+§4.52 给 `html[data-hidden='1']` 加过一条规则，把 Tailwind 的无限动画停掉：
+
+```css
+html[data-hidden='1'] .animate-pulse,
+html[data-hidden='1'] .animate-ping,
+html[data-hidden='1'] .animate-bounce {
+  animation-play-state: paused;
+}
+```
+
+**漏了 `animate-spin`。** 而 `animate-spin` 恰恰是这个仓里最容易被「常驻」使用的那个：
+
+- `Checkin.tsx:363` —— 签到进行中的刷新图标，是**无条件常驻**的（只要 `running` 为真就一直转）；
+- `MiniHud.tsx:196` —— 迷你 HUD 的「全站签到」按钮；
+- `Pool.tsx:231` / `CallHistory.tsx:269` / `TitleBar.tsx:138` / `Controls.tsx:257`（`LoadingState`）
+  —— 这些是有条件的，但一旦某个页面长时间处于 loading，同样会跟着窗口最小化一起空转。
+
+窗口隐藏到托盘时 Chromium 仍会给这些 keyframes 排合成帧，纯白烧电。修法就是把
+`animate-spin` 加进同一个选择器组：
+
+```css
+html[data-hidden='1'] .animate-pulse,
+html[data-hidden='1'] .animate-ping,
+html[data-hidden='1'] .animate-bounce,
+html[data-hidden='1'] .animate-spin {
+  animation-play-state: paused;
+}
+```
+
+用 `paused` 而不是 `animation: none` 的原因 §4.52 已经写过：pulse / ping 的首帧是可见态，
+一旦移除 `animation` 元素会立刻跳到静止外观；`paused` 只是定格，切回来无跳变。
+`spin` 同一个道理（定格在某个角度，回来继续转，不会闪一下复位）。
+
+**为什么这类漏点会重复出现**：Tailwind 的无限动画类一共就 `animate-spin` /
+`animate-ping` / `animate-pulse` / `animate-bounce` 四个，手写选择器列表时少写一个
+不会有任何编译期或运行期报错，只能靠「把四个都列出来并数一遍」来保证。以后新增
+自定义 `infinite` keyframes，也必须同时补进这条规则。
+
+### 4.57.3 `HeroModule`：`shrink-0` 与两个 `sm:` 视口断点
+
+Hero 走自绘卡片（不用 `ModuleShell`），所以 §4.52 在 `ModuleShell` 上做的那轮修复
+一点都没覆盖到它，三处残留：
+
+**① 头部按钮组 `shrink-0`**
+
+```tsx
+// 改前：卡片一窄，按钮组按内容宽度撑满，末尾的「移除」按钮整块顶出右边界，
+//       被卡片的 overflow-hidden 切掉一半图标。
+<div className="no-drag ml-auto flex shrink-0 items-center gap-1">
+
+// 改后
+<div className="no-drag ml-auto flex min-w-0 items-center gap-1">
+```
+
+`ModuleShell.tsx:133` 早就改成了 `min-w-0 flex-wrap`，Hero 因为自绘而漏掉。
+`shrink-0` + `ml-auto` 的组合在宽卡里看不出问题（内容本来就窄），只有把卡拖到
+6 栅格（约 360px）才暴露。
+
+**② 正文层用的是 `sm:` 视口断点**
+
+```tsx
+// 改前（p-4 / sm:p-5 判的是**视口**宽度，不是卡片宽度）
+"relative flex min-h-0 flex-1 flex-wrap content-start items-start justify-between gap-1.5
+ overflow-y-auto overflow-x-hidden p-4 pb-1 sm:p-5 sm:pb-1 sm:pt-3"
+
+// 改后（容器查询，随卡片宽度连续变化）
+"relative flex min-h-0 flex-1 flex-wrap content-start items-start justify-between gap-1.5
+ overflow-y-auto overflow-x-hidden pb-1
+ pl-[clamp(12px,4cqi,20px)] pr-[clamp(12px,4cqi,20px)] pt-[clamp(9px,2.6cqi,12px)]"
+```
+
+这是 §4.53 那条结论的直接应用：**`sm:` / `md:` / `lg:` 判的是视口宽度，模块内部
+一律禁止用它控宽**。真实场景：窗口 1200px（`sm` 恒为真）× 卡片被拖到 6 栅格 360px，
+`s:p-5` 的 20px 水平内边距白占 40px——占掉的是原本留给标题和按钮组的宽度。
+
+`clamp(12px, 4cqi, 20px)` 在默认宽卡（12 栅格，约 719px 栅格宽）下算出 20px，
+与原来的 `p-5` **完全一致**，所以 §4.52 实测得到的「142 == 142，默认布局不挂滚动条」
+这个结论继续成立；窄卡才降到 12px。`pt` 用 `clamp(9px, 2.6cqi, 12px)` 对齐原来的
+`sm:pt-3`（12px）。
+
+**③ `ExtraModules.tsx` 失败诊断 detail 视图的字段名宽度**
+
+```tsx
+// 改前：w-14 sm:w-20
+<span className="w-14 shrink-0 truncate font-mono rg-t-sm text-ink sm:w-20" title={k}>
+
+// 改后
+<span
+  className="shrink-0 truncate font-mono rg-t-sm text-ink"
+  style={{ width: 'clamp(56px, 15.5cqi, 80px)' }}
+  title={k}
+>
+```
+
+原写法在卡片被拖窄到 4 栅格（约 232px）时仍是 80px 固定标签——因为 `sm:` 只看视口。
+80px 的标签 + 进度条 + 计数在 232px 里排不下，进度条被挤成一条缝。
+`clamp(56px, 15.5cqi, 80px)`：360px 卡宽约 56px，≥516px 卡宽封顶 80px（与原 `sm:w-20` 一致）。
+
+### 4.57.4 前端三态与定时器节流的全量扫描（结论：无缺漏）
+
+写了两支一次性扫描脚本放在 `%TEMP%\opencode\`：
+
+- `scan_ui.py` —— 逐文件统计 `=== 'loading'` / `=== 'error'` / `=== 'ok'` /
+  `<EmptyState` / `<ErrorState` / `Skeleton` / `document.hidden` / `visibilitychange` / `setInterval`。
+- `scan_loading.py` —— 找出所有 `setLoading(true)`，检查其后 45 行内是否**同时**有
+  `finally` 与 `setLoading(false)`。
+
+结果：
+
+- **12 个页面全部具备 ErrorState**，无缺三态。
+- `setLoading(true)` 只在 3 处：`components/InspectorDrawer.tsx`、
+  `components/overview/ExtraModules.tsx`、`pages/CallHistory.tsx`，**全部有 `finally` 复位**。
+- 所有 `setInterval` 都已带 `document.hidden` 早退：
+  `Subscriptions.tsx:89` 2000ms（仅 OAuth pending 时存在）、`Logs.tsx:113` 3000ms、
+  `Overview.tsx:441` 30000ms、`App.tsx:177` `pollMs`（默认 10000，可选 3000/5000/10000/30000，
+  `rg.poll` 持久化）。
+
+这一轮的价值在于**把「已经检查过」变成可复核的数字**，而不是又读一遍代码。
+下次有人怀疑三态缺失，直接跑 `scan_ui.py` 就能看到基线。
+
+### 4.57.5 验收
+
+- `cargo check -p gw-api` → `Finished dev profile in 21.82s`，EXIT=0
+- `cd desktop && npm run build` → `built in 15.74s`，EXIT=0
+  （2252 modules transformed；index.html 1.11 kB / css 72.12 kB / react 0.06 kB /
+  icons 42.26 kB / grid 211.66 kB / index 361.44 kB / charts 449.09 kB）
+- `cargo clippy --workspace --all-targets` → `Finished dev profile in 57.19s`，CLIPPY_EXIT=0
+  （仅 `gw-cli` example `ckablate` 既有 `CfgE` dead_code 5 条）
+- `cargo test -p gw-api -p gw-runtime` → **gw-api 54 passed / 0 failed**、
+  **gw-runtime 45 passed / 0 failed**、2 个 0-test target，全 ok
+- `cargo build -p gw-cli` → `Finished dev profile in 1m 49s`
+- `gw-cli check --listen 127.0.0.1:8799` → **`配置 OK：16532 组，3230 个模型名，入口密钥 已设置`**
+  （Windows 控制台 GBK 下中文显示为乱码，数字与判定正确）
+- `gw-cli roundtrip --listen 127.0.0.1:8799` → **`往返差异 0 处`**
+
+改动 4 个文件、+37 / −7：`crates/gw-api/src/admin.rs`（2 个函数加鉴权 + doc）、
+`desktop/src/index.css`（1 行）、`desktop/src/components/overview/HeroModule.tsx`（3 处）、
+`desktop/src/components/overview/ExtraModules.tsx`（1 处）。
+
+### 4.57.6 方法论：同族一致性检查
+
+这一轮的 bug 没有一个是「写错了」，全都是**「同族里有一个成员写法不同」**：
+
+- 同族写接口都 Root，读接口漏了 → 4.57.1
+- 同族无限动画停了三个，第四个漏了 → 4.57.2
+- `ModuleShell` 改对了，自绘的 `HeroModule` 没跟着改 → 4.57.3
+- 网格容器用 `cqi` 了，模块内部还留着 `sm:` → 4.57.3
+
+**所以「查漏补缺」的正确切入点是找一个族，然后把族成员列全。** 具体做法：
+
+1. 用路由表 / 函数名前缀 / CSS 类名列表把族成员穷举出来（`rg -n "need_auth"`、
+   `rg -n "animate-"`、`rg -n "\b(sm|md|lg|xl):"`）；
+2. 列表里必然有一个是异类；
+3. 判据不是「它看起来有没有问题」，而是「**它和同族其它成员为什么不同**」——
+   答不出正当理由的，就是漏点。
+
+这比「随机读代码找 bug」的命中率高得多，也是这个仓目前发现率最高的一条路径。
+
+### 4.57.7 工具坑
+
+- `git diff` 里中文在 PowerShell 控制台会被按 GBK 渲染成乱码与 `?`，**不代表文件损坏**。
+  验证方式：`cargo check` 能过 + 用 Python 按 UTF-8 读出来打印。
+- `desktop` 下没有 `src-tauri`：Tauri 后端在 `crates/gw-desktop/src/main.rs`（Cargo workspace 成员）。
+  想找 `invoke` 的另一端或窗口行为，别去 `desktop/` 里找。
+- `npm run build` 是唯一允许的前端构建（`cargo build --release` / `tauri bundle` 一律禁止，
+  安装包只由 GitHub Actions 产出）。
+- `%TEMP%\opencode\scan_ui.py` 与 `scan_loading.py` 可复用；改完前端重跑一遍即可得到新基线。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

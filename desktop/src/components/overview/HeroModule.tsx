@@ -24,7 +24,10 @@ export function HeroModule({ ctx }: { ctx: OverviewCtx }) {
     <div className="apple-card group relative flex h-full flex-col overflow-hidden">
       <div className="drag-handle flex shrink-0 cursor-grab items-center justify-between gap-2 px-3 py-1.5 active:cursor-grabbing">
         <GripVertical size={13} className="shrink-0 text-muted/25 transition group-hover:text-muted/70" />
-        <div className="no-drag ml-auto flex shrink-0 items-center gap-1">
+        {/* 这组按钮原来是 shrink-0：卡片被拖窄到一个标题都放不下时，按钮组会
+            顶出卡片右边界（父级 overflow-hidden 直接切掉一半图标）。
+            改成可收缩 + min-w-0，窄卡下按钮先让位，而不是把布局顶破。 */}
+        <div className="no-drag ml-auto flex min-w-0 items-center gap-1">
           {scope && (
             <button
               type="button"
@@ -59,8 +62,13 @@ export function HeroModule({ ctx }: { ctx: OverviewCtx }) {
           下方 padding 收到 pb-1、外层 gap 收到 gap-1.5：默认宽度下按钮组会折到
           第二行，底边刚好落在可用高度 142px 处；若保留 p-4/p-5 的 16/20px
           下内边距 + gap-2，scrollHeight 会比 clientHeight 多 6px，平白挂出一条
-          滚动条。收紧后刚好 142 == 142，默认布局不出现滚动条。 */}
-      <div className="relative flex min-h-0 flex-1 flex-wrap content-start items-start justify-between gap-1.5 overflow-y-auto overflow-x-hidden p-4 pb-1 sm:p-5 sm:pb-1 sm:pt-3">
+          滚动条。收紧后刚好 142 == 142，默认布局不出现滚动条。
+          内边距改用 cqi 而不是 `sm:` 前缀：`sm:` 判的是**视口**宽度，而这块卡片可以被
+          拖到 6 栅格（约 360px）宽——视口仍是 1200px，于是 20px 的水平内边距照旧生效，
+          窄卡里内容被挤到只剩 340px 可用宽度，按钮组折得比预期更碎。改成
+          clamp(12px, 4cqi, 20px) 后，默认宽度（≥500px 卡宽）取到的仍是原来的 20px/12px，
+          与上面的 142px 计算完全一致；卡被拖窄时才连续收敛到 12px。 */}
+      <div className="relative flex min-h-0 flex-1 flex-wrap content-start items-start justify-between gap-1.5 overflow-y-auto overflow-x-hidden pb-1 pl-[clamp(12px,4cqi,20px)] pr-[clamp(12px,4cqi,20px)] pt-[clamp(9px,2.6cqi,12px)]">
         <div className="min-w-0 space-y-1.5">
           <EditableTitle value={scope?.title} fallback="控制总览" size="rg-t-hero tracking-tight" />
           <div className="flex flex-wrap items-center gap-2">

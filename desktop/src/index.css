@@ -742,7 +742,8 @@ html[data-hidden='1'] .fx-marquee .fx-track {
    animation 一旦被移除元素会立刻跳到静止外观；paused 只是定格，切回来无跳变。 */
 html[data-hidden='1'] .animate-pulse,
 html[data-hidden='1'] .animate-ping,
-html[data-hidden='1'] .animate-bounce {
+html[data-hidden='1'] .animate-bounce,
+html[data-hidden='1'] .animate-spin {
   animation-play-state: paused;
 }
 
