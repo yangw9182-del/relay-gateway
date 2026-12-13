@@ -183,8 +183,37 @@ export function Num({
       </span>
     );
   }
-  const v = known ? (value as number) : 0;
-  const shown = useCountUp(v);
+  /**
+   * 动画分支必须拆成子组件：`useCountUp` 是 hook，不能写在条件 return 之后。
+   * 之前直接在本体里「先返回占位、再调 hook」，空值 → 有值时 hook 数量从 0
+   * 变 1，React 报 `Expected static flag was missing`（dev 控制台首页刷出
+   * 十几条），生产构建下同样是无 hook 顺序保证的未定义行为。
+   */
+  return (
+    <NumRoll
+      value={known ? (value as number) : 0}
+      fmt={fmt}
+      prefix={prefix}
+      suffix={suffix}
+      className={className}
+    />
+  );
+}
+
+function NumRoll({
+  value,
+  fmt,
+  prefix,
+  suffix,
+  className,
+}: {
+  value: number;
+  fmt?: (n: number) => string;
+  prefix: string;
+  suffix: string;
+  className?: string;
+}) {
+  const shown = useCountUp(value);
   const text = fmt ? fmt(shown) : String(Math.round(shown));
   return (
     <span className={`tabular-nums ${className || ''}`}>
