@@ -19,6 +19,11 @@ export function KpiModule({ ctx }: { ctx: OverviewCtx }) {
   // 卡内密度交给容器查询（cqi），不再按 620px 二值切 compact：
   // 之前 ResizeObserver 在 620px 处把 minmax 从 132px 硬换成 104px，模块一拖就整排跳列，
   // 正是"像搭积木"的来源之一。现在一条 minmax(clamp(...)) 连续过渡。
+  //
+  // 2026-12-13：`auto-fit` 在默认 519px 宽下只能排出 **4 列**（下限 92px × 4 + 间距 = 489），
+  // 第 5 张被折到第二行，而卡片高度只够一行 → 首屏 KPI 正文就带纵向滚动条、底部还留一大块空白。
+  // 五项计数永远只有五张卡，列数不该由宽度决定：显式写死 5 列，密度交给
+  // Overview.tsx 里的 `.kpi-grid` 容器查询（窄卡收图标/分母/说明，宽卡自然放大）。
 
   const slices = useMemo(
     () => [
@@ -31,11 +36,12 @@ export function KpiModule({ ctx }: { ctx: OverviewCtx }) {
     [t?.groups_alive, t?.accounts, t?.models, p?.alive, ck?.ok_today]
   );
 
-  /** 大数字 + `/ 分母` 的小尾巴（分母也走数字动效，两个数字同步滑） */
+  /** 大数字 + `/ 分母` 的小尾巴（分母也走数字动效，两个数字同步滑）。
+   *  极窄卡片里分母会被 `.kpi-grid` 的容器查询收掉（见 Overview.tsx）。 */
   const ratio = (v?: number, total?: number) => (
     <>
       <Num value={v} fmt={fmtCompact} />
-      <span className="ml-1 rg-t-lg font-medium text-muted">
+      <span className="rg-fluid-den ml-1 rg-t-lg font-medium text-muted">
         / <Num value={total} fmt={fmtCompact} className="rg-t-lg" />
       </span>
     </>
@@ -60,9 +66,7 @@ export function KpiModule({ ctx }: { ctx: OverviewCtx }) {
           centerValue={fmtCompact(slices.reduce((a, s) => a + s.value, 0))}
         />
       ) : (
-        <div
-          className="grid auto-rows-min content-start gap-2.5 grid-cols-[repeat(auto-fit,minmax(clamp(92px,6.4cqi,132px),1fr))]"
-        >
+        <div className="grid gap-2.5 kpi-grid">
           <StatCard
             label="活跃站点"
             value={ratio(t?.groups_alive, t?.groups)}

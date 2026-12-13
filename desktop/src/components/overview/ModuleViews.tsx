@@ -131,8 +131,12 @@ export function DonutView({
   let acc = 0;
 
   return (
-    <div className={`flex flex-wrap items-center gap-x-5 gap-y-3 ${className}`}>
-      <div className="relative h-[104px] w-[104px] shrink-0">
+    <div className={`flex flex-wrap items-center gap-x-[clamp(10px,5cqi,20px)] gap-y-2 ${className}`}>
+      {/* 圆环尺寸跟卡片宽度走：早先是写死的 104×104，在 159px 宽的窄卡里占掉 65%，
+          图例 `min-w-[110px]` 必然被挤到下一行 —— 用户说的「模块缩小放大看着别扭」
+          有一部分就是这个：卡片变窄，圆环却纹丝不动。
+          clamp 下限 56px（仍能看清圆弧）、上限 104px（与原先视觉一致）。 */}
+      <div className="relative h-[clamp(56px,26cqi,104px)] w-[clamp(56px,26cqi,104px)] shrink-0">
         <svg viewBox="0 0 100 100" className="h-full w-full -rotate-90">
           <circle cx={50} cy={50} r={R} fill="none" stroke="rgba(128,128,145,0.14)" strokeWidth={12} />
           {total > 0 &&
@@ -161,7 +165,7 @@ export function DonutView({
           {centerLabel && <span className="mt-0.5 rg-t-xs text-muted">{centerLabel}</span>}
         </div>
       </div>
-      <div className="min-w-[110px] flex-1 space-y-1">
+      <div className="min-w-[clamp(88px,42cqi,132px)] flex-1 space-y-1">
         {rows.map((r, i) => (
           <div key={r.label} className="flex items-center gap-1.5 rg-t-md">
             <span

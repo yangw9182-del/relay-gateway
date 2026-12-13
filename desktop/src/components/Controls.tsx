@@ -224,7 +224,7 @@ export function StatCard({
         <span className="rg-fluid-label truncate font-medium text-muted">{label}</span>
         {Icon && (
           <span
-            className={`grid shrink-0 place-items-center rounded-lg ${iconCls[tone]} ${
+            className={`rg-fluid-icon grid shrink-0 place-items-center rounded-lg ${iconCls[tone]} ${
               compact ? 'h-6 w-6' : 'h-7 w-7'
             }`}
           >

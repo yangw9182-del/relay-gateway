@@ -295,6 +295,36 @@ function useGridStyles() {
     line-clamp: 1;
   }
 }
+
+/* —— KPI 五联卡：列数固定、密度按容器宽度连续收放 ——
+   五项计数永远只有五张卡，所以列数写死 5 列（不再用 auto-fit 让宽度决定列数）。
+   早先 auto-fit + minmax(clamp(92px,...)) 在默认 519px 宽下只排得下 4 列，
+   第 5 张折到第二行 → 首屏就带一条纵向滚动条、底部留白 40px；
+   而跨过某个宽度又突然变成 5 列，正是"像搭积木"的观感来源。
+
+   height:100% + align-content:center 让这一行卡在正文高度里垂直居中：
+   卡片被拖高时五张卡跟着等高（不再顶部堆着、底部空一大块），
+   被拖矮时也不会溢出（配合下面两档容器查询逐级收内容）。 */
+.rg-dash .kpi-grid {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  /* 1fr 行高是必须的：只写 height:100% + align-content:center 时，唯一的隐式行
+     仍是 min-content（实测 68.6px），五张卡被居中在 131px 高的正文里、
+     上下各留 31px 空白，看起来像五个小胶囊飘在中间。
+     行高跟着正文撑满后卡高 111px，上下留白回到 padding 本身的 10px。 */
+  grid-auto-rows: 1fr;
+  height: 100%;
+  align-content: center;
+}
+/* 132px 以下：说明文字整块收掉（两行折行是滚动条的直接原因），
+   图标与「/ 分母」也一并让位——「7,747 / 1.7 万」在 76px 卡宽里必然被截。
+   数值本身始终完整，所以信息密度是「先删修饰、保数字」。 */
+@container (max-width: 132px) {
+  .rg-dash .kpi-grid .rg-fluid-hint,
+  .rg-dash .kpi-grid .rg-fluid-icon,
+  .rg-dash .kpi-grid .rg-fluid-den {
+    display: none;
+  }
+}
 /* —— 首屏入场：卡片按顺序依次浮起 ——
    之前默认动效里没有任何一次性的「入场」表现，用户打开首页时静态一片，
    自然觉得「动效根本没体现出来」。这里只跑一次（animation 不带 infinite），

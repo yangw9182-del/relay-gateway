@@ -6320,6 +6320,233 @@ html[data-reduce-motion='1'] *, ... *::before, ... *::after {
 - 改 CSS 变量名时，务必同步改 JS 里所有 `setProperty` / `removeProperty` 的键名，
   否则会出现「变量没设上但也没报错」的静默失效。
 
+## 4.63 KPI 五联卡首屏滚动条 + Donut 固定像素：`auto-fit` 与写死尺寸是「别扭」的两个来源（优先级 1 布局连续性）
+
+用户在上一轮之后继续强调的仍是同一句话：「前端还是不能像搭积木啊，有些模块缩小放大，看着很别扭」。
+§4.53/§4.57 修的是「`sm:` 判断视口而不是卡片」和「首屏跳变」，§4.62 修的是「动效被简写抹掉」。
+本轮换第三视角，把「别扭」拆成两类可测量的现象，各自定位到一条真实机制：
+
+1. **首屏就带滚动条**（KPI 卡片）——`auto-fit` 让「可用宽度」决定了列数，五项计数被折行。
+2. **容器变窄、内部图形却纹丝不动**（Donut）——写死的 `104×104` 与 `min-w-[110px]`。
+
+两条都不是审美问题，都是可以用 `getBoundingClientRect()` 量出来的几何事实。
+
+### 4.63.1 KPI 五联卡：`auto-fit` 在默认宽度下只排得下 4 列
+
+**实测（dev 页，默认窗口 `innerWidth=800`，`.rg-dash` 宽 519.2px）**
+
+| 量 | 值 |
+|---|---|
+| KPI 卡片 | 519×180 |
+| 正文层 `.min-h-0.flex-1.overflow-auto.p-2.5` | `clientHeight=131` / `scrollHeight=231` |
+| 内层 grid 实际列 | **4 列 × 114.65px**，两行各 100.66px，网格总高 211px |
+| 单张 StatCard | 101×115 |
+
+⇒ **首屏就有一条纵向滚动条**，而 14 块模块里只有 KPI 一块有这个问题（其余 `sh == ch`）。
+
+**直接原因**
+
+```tsx
+// 旧：KpiModule.tsx
+<div className="grid auto-rows-min content-start gap-2.5
+     grid-cols-[repeat(auto-fit,minmax(clamp(92px,6.4cqi,132px),1fr))]">
+```
+
+- 519px 容器下 `6.4cqi ≈ 33px`，`clamp` 取**下限 92px**；
+- 正文可用宽 489px，`4 × 92 + 3 × 10 = 398` 放得下 4 列，`5 × 92 + 4 × 10 = 500 > 489` 放不下第 5 列；
+- 于是第 5 张「今日签到」被折到第二行，而卡片高 180 只够一行 —— 永久滚动。
+
+**为什么不能靠「调小下限」解决**
+
+`minmax` 的下限只要略小于 91px，519px 下确实能挤进 5 列，但那只是「宽度恰好跨过阈值」。
+继续往宽走，`auto-fit` 会在 5/6/8/10 列之间来回跳（900px 时实测 6 列、1200px 时 8 列）。
+**五项计数永远只有五张卡，列数从来就不该由宽度决定。**
+
+### 4.63.2 改法：列数写死 5 列，密度交给容器查询
+
+```tsx
+// desktop/src/components/overview/KpiModule.tsx
+<div className="grid gap-2.5 kpi-grid">
+```
+
+```css
+/* desktop/src/pages/Overview.tsx 的 useGridStyles() 内联 <style> */
+.rg-dash .kpi-grid {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  /* 1fr 行高是必须的：只写 height:100% + align-content:center 时，唯一的隐式行
+     仍是 min-content（实测 68.6px），五张卡被居中在 131px 高的正文里、
+     上下各留 31px 空白，看起来像五个小胶囊飘在中间。 */
+  grid-auto-rows: 1fr;
+  height: 100%;
+  align-content: center;
+}
+/* 132px 以下：说明文字整块收掉（两行折行是滚动条的直接原因），
+   图标与「/ 分母」也一并让位——「7,747 / 1.7 万」在 76px 卡宽里必然被截。 */
+@container (max-width: 132px) {
+  .rg-dash .kpi-grid .rg-fluid-hint,
+  .rg-dash .kpi-grid .rg-fluid-icon,
+  .rg-dash .kpi-grid .rg-fluid-den {
+    display: none;
+  }
+}
+```
+
+配套给三个原先没有稳定类名的元素补钩子：
+- `Controls.tsx::StatCard` 图标 `<span>` 加 `rg-fluid-icon`
+- `KpiModule.tsx` 的 `/ 分母` `<span>` 加 `rg-fluid-den`
+- `.rg-fluid-hint` 原已存在
+
+**`grid-auto-rows: 1fr` 这一条不能省。** 中间实验里试过「只有 `height:100%` + `align-content:center`」：
+隐式行高度仍是 `min-content`（实测 68.6px），五张卡被居中在 131px 的正文里、上下各留 31px 空白 ——
+比滚动条还难看。加上 `1fr` 之后行高跟着正文撑满，卡高 111px，上下只留 padding 本身的 10px。
+
+**132px 这个阈值的来历**
+
+卡宽 ≤132px 时 `.rg-fluid-num` 的 `clamp(16px, 7.2cqi, 23px)` 取下限 16px，
+`7,747 / 1.7 万` 量出来需要 84px 宽，而 91px 卡宽扣掉 padding 只剩 56px ——
+**分母隐藏后「7,747」正好 56px 放得下**。>150px 时双行 hint 也能放，所以 132px 正好是
+「删修饰」与「保住数字完整」的交点。
+
+### 4.63.3 逐档实测（真改源码后 `location.reload()` 再测，非注入实验）
+
+| `.rg-dash` 宽 | 卡宽 | 卡高 | 滚动 | hint/icon/den | label/num 截断 |
+|---|---|---|---|---|---|
+| 519（默认） | 91 | 111 | 无 | 全隐藏 | 无 / 无 |
+| 440（下界） | 76 | 113 | 无 | 全隐藏 | 无 / 无 |
+| 700 | 128 | 110 | 无 | 全隐藏 | 无 / 无 |
+| 900 | 168 | 110 | 无 | 全显示 | 无 / 无 |
+| 1400 | 268 | 110 | 无 | 全显示 | 无 / 无 |
+
+**全部 5 张卡 `scrollHeight == clientHeight`（`cardOver` 全 ok）**，`bodyScroll` 恒 false。
+修复前 519 档是「4 列 + 231px 内容」。
+
+顺带确认：KPI 的四种视图切换（detail / 柱状 / 环形）在 519 宽下 `clientHeight == scrollHeight == 131`，
+**没有一种视图会重新引入滚动条**。
+
+### 4.63.4 Donut 的固定像素：卡片变窄，圆环纹丝不动
+
+`ModuleViews.tsx::DonutView` 被 7 个模块 + `Checkin.tsx:636` 复用，原来是：
+
+```tsx
+<div className="flex flex-wrap items-center gap-x-5 gap-y-3">
+  <div className="relative h-[104px] w-[104px] shrink-0">   {/* 写死 */}
+  ...
+  <div className="min-w-[110px] flex-1 space-y-1">          {/* 写死 */}
+```
+
+健康度卡宽 159px 时，104px 圆环占掉 65%，图例 `min-w-[110px]` 必然被挤到下一行 ——
+**用户说的「模块缩小放大看着很别扭」有一次就是这里**：卡片变窄了，里面的圆环却一寸不动。
+
+改法（全部 cqi，两侧都跟卡宽走）：
+
+```tsx
+<div className="flex flex-wrap items-center gap-x-[clamp(10px,5cqi,20px)] gap-y-2">
+  <div className="relative h-[clamp(56px,26cqi,104px)] w-[clamp(56px,26cqi,104px)] shrink-0">
+  ...
+  <div className="min-w-[clamp(88px,42cqi,132px)] flex-1 space-y-1">
+```
+
+实测圆环直径随卡片宽度连续变化：**52 → 53 → 68 → 80 → 80 → 80**
+（对应 dash 宽 519 → 620 → 800 → 1000 → 1200 → 1440），上限 104px 只在极宽卡才触及。
+下限 56px 仍能看清圆弧与中心数字。
+
+**注意**：`HealthModule.tsx:55` 的圆环**早就是** `clamp(52px,21cqi,80px)`，它不在这条线里，
+本轮只改了公共的 `DonutView`（`ModuleViews.tsx`）。两个圆环现在都随卡宽走，只是上下限不同：
+HealthModule 是「小仪表盘」（52~80），DonutView 是「主图」（56~104）。
+
+### 4.63.5 判定不改：窄窗口残留的内部滚动
+
+把 `.rg-dash` 强行压到 440px（最小下界）时，有三块会出内部滚动：
+
+| 模块 | 溢出 | 原因 |
+|---|---|---|
+| 健康度与出口分布 | +44px | 圆环与设置栏在 176px 卡宽下仍各占一行，加地区榜 5 行 |
+| 常用运维 | +10px | `rg-grid-fit-md` 在 440px 宽下只能排 2 列 × 4 行按钮 |
+| 成本估算 | +68px | `rg-grid-fit-sm` 排 2 列，4 个数字小卡折成 5 行 |
+
+**判定不改。** 理由：
+
+1. 440px 是 `dashboard.ts` 里所有模块 `minW` 的最小公倍数对应的**理论下界**，
+   桌面端 `crates/gw-desktop/src/main.rs:495` 把主窗口 `min_size` 定在 **960×620**，
+   默认 `1340×860`；440px 的 `.rg-dash` 只会在「侧栏展开 + 用户手动把窗口拖到最小」时出现。
+2. 这三块的选择是「保留全部信息 + 内部滚动」 vs 「删掉一半信息」。
+   卡片本身已有 `overflow-auto` 与可见滚动条，属于既定交互（§4.61.3 同一判据）。
+3. 本轮把 460/480 两档的溢出也一并量了：480 宽下健康度 +30、常用运维 +12；
+   **500px 起全部归零**。也就是说 500px 以上（含默认 519）完全没有这个问题。
+
+### 4.63.6 判定不改：RGL 的「逐档跳」是后台 rAF 节流
+
+上一轮怀疑「拖窗口时卡片宽度逐档跳」是布局缺陷，本轮用完整证据排除：
+
+- `useContainerWidth`（react-grid-layout 2.4）在 ResizeObserver 回调里
+  `newWidth = Math.round(entry.contentRect.width)`，然后 **`requestAnimationFrame(() => setWidth(...))`**。
+- dev 页在后台（`document.hasFocus() === false`）时 rAF 被节流到 **~1 fps**（实测 1776ms 只跑 2 帧），
+  而 `setTimeout(300)` 准点 314ms。
+- ⇒ 每次 rAF 只够落地一次 `setWidth`，所以看起来是「560 → 519 → 600 → 560」这种逐档跳。
+- **`colW` 本身是 width 的连续函数**（`(width - 11*margin) / 12`），前台聚焦窗口下就是连续的。
+- **不要**给 `.react-grid-item` 的 `width/height` 加 `transition` —— 那会让拖拽/缩放跟着漂移。
+
+这与 §4.53 的旧结论一致（「rAF ≈1000ms/帧 ⇒ 尺寸延迟是环境假象」），本轮把适用范围从
+「容器变宽后卡片 300~500ms 才跳尺寸」扩展到「RGL 的整个尺寸更新链路」。
+
+### 4.63.7 顺带核对：动效在默认状态下确实在跑
+
+用户反复说「动效根本没体现出来」，本轮用计算样式逐条验证默认卡片（`fx-layer fx-hoverLift fx-easing fx-spotlight`）：
+
+| 项 | 实测 |
+|---|---|
+| `data-fx` | `on` |
+| `data-power-save` | `0` |
+| `data-reduce-motion` | `0` |
+| `data-hidden` | `0` |
+| `.fx-body` `transitionProperty` | `box-shadow, translate, scale` |
+| `.fx-body` `transitionDuration` | `0.16s, 0.16s, 0.16s` |
+| 卡片根 `animation` | `rgEnter 0.24s`，延迟按序 24ms 递增到 144ms |
+
+⇒ **入场、悬停上浮、微缩放三条时间轴都在生效**，没有被 reduceMotion / 省电 / 全局开关误杀。
+（`spotlight` 的光斑 `opacity` 初始为 `0`，要「鼠标进入后」才升起来，这是设计行为。）
+
+### 4.63.8 验收
+
+- `cd desktop && npm run build` → **EXIT=0，built in 5.90s**，2252 modules
+- CSS `72.26 kB`（gzip 13.65）；index `363.33 kB`（gzip 105.35）；charts 449.09 kB 不变
+- 产物 grep：`dist/assets/index-*.css` 含 `26cqi,104px` ×2、`42cqi,132px` ×2；
+  `dist/assets/index-x4EDzxg8.js`（389,498 B）含 `kpi-grid` ×5（TSX 里的类名与该 CSS 段都在）
+- Rust 零改动 ⇒ check / roundtrip 沿用 §4.61 基线：
+  `配置 OK：16532 组，3230 个模型名，入口密钥 已设置` / `往返差异 0 处`（本轮已重跑确认）
+- 改动 4 个文件 +47 / −9：`Controls.tsx`(+1/−1)、`KpiModule.tsx`(+9/−5)、
+  `ModuleViews.tsx`(+7/−3)、`Overview.tsx`(+30/−0)
+
+### 4.63.9 方法论：三种「像搭积木」的机制，判据各不相同
+
+到本轮为止，这个用户反复描述的观感已经被拆成三条**互相独立**的机制，各自的判据是：
+
+| 症状 | 机制 | 判据 |
+|---|---|---|
+| 同一张卡片里文字/间距在某个宽度突然变 | 响应式前缀 `sm:/md:` 判的是**视口**，不是卡片 | 模块内部出现 `sm:`/`md:` |
+| 卡片宽度整体逐档跳、跨档才变 | 尺寸更新依赖 rAF（后台被节流到 ~1fps） | 计算 `colW` 是否为 width 的连续函数 |
+| **卡片变窄，内部图形/列数突然换档或不动** | **`auto-fit` 让宽度决定列数；写死 px 让内容不跟随** | **元素数量是否恒定 / 尺寸是否写死 px** |
+
+第三条是本轮新增的，也是最容易被忽略的：**内容数量恒定的地方，列数就不该交给 `auto-fit`。**
+`auto-fit` 的语义是「有几种就排几种」，适合「条目数量随数据变化」的列表；
+而 KPI 永远五项、Donut 永远一个环，都用 `auto-fit` / 固定 px 就是自找跳档。
+
+对应的正确形状只有两种：
+- **数量恒定** → 列数写死（`repeat(5, minmax(0,1fr))`）+ 容器查询删修饰；
+- **数量可变** → `auto-fit` 可以留，但 `minmax` 的下限必须用 `cqi` 而不是 px，
+  且接受「列数会变」这个事实（变化本身是连续的宽度变化，不算跳档）。
+
+### 4.63.10 工具坑
+
+- `browser.evaluate` 里 `c.className.slice(...)` 会 TypeError：SVG 元素的 `className` 是
+  `SVGAnimatedString` 不是字符串，**一律写 `String(el.className || '')`**。
+- 往 `document.head` 注入临时 `<style>` 做实验后**必须 `location.reload()`**，
+  否则残留的 inline `style` 会把后续所有测量污染（本轮曾把 KPI 的 `scrollHeight` 弄到 609）。
+- 量「是否折行」不能只看 `clientHeight/scrollHeight`，还要看子元素的 `top` 是否相等；
+  `DonutView` 的图例是 `wrap.children[1]`，用 `Math.abs(hr.top - lr.top) < 20` 判同行。
+- `useContainerWidth` 的 `getContentWidth` **优先** `parseFloat(getComputedStyle(node).width)`，
+  不是 `clientWidth`；所以给容器设 `style.width` 能真实驱动它（已用于本轮所有档位测量）。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
