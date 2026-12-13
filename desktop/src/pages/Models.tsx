@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Copy, Play, Search, Star } from 'lucide-react';
 import { api, getEntryKey, post } from '../lib/api';
 import { fmtInt, fmtMs } from '../lib/format';
@@ -29,6 +29,8 @@ export function ModelsPage({
   const [onlyLive, setOnlyLive] = useState(false);
   const [onlyExposed, setOnlyExposed] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  /** 复制态复位定时器：卸载时清掉，避免对已卸载组件 setState */
+  const copiedTimer = useRef<number | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, { ok: boolean; ms: number; msg: string }>>({});
   /** 'loading' | 'ok' | 'error'：模型清单首次加载要拉 20 万条，慢的时候别显示「没有匹配的模型」 */
@@ -70,9 +72,22 @@ export function ModelsPage({
     void navigator.clipboard.writeText(id).then(() => {
       setCopiedId(id);
       onToast(`已复制模型名 ${id}`);
-      setTimeout(() => setCopiedId(null), 1400);
+      if (copiedTimer.current !== null) window.clearTimeout(copiedTimer.current);
+      copiedTimer.current = window.setTimeout(() => {
+        copiedTimer.current = null;
+        setCopiedId(null);
+      }, 1400);
     });
   };
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimer.current !== null) {
+        window.clearTimeout(copiedTimer.current);
+        copiedTimer.current = null;
+      }
+    };
+  }, []);
 
   const toggleExposed = async (modelId: string, currentlyExposed: boolean) => {
     if (!getEntryKey()) {

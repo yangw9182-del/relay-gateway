@@ -354,9 +354,24 @@ impl KeyStore {
         })
     }
 
+    /// 定时把内存里的用量计数落盘（由 `tasks.rs` 的 5 秒看门狗调用）。
+    ///
+    /// 返回值保留 `()`：调用方是定时循环，不该因为一次写盘失败就中断。
+    /// 但**不能静默丢弃错误**——早先是 `let _ = self.save_now();`，
+    /// 磁盘满 / 文件只读 / 权限被改时子 Key 的 `used_today` / `total_reqs`
+    /// 会永久停在旧值，而配额判定只看内存，界面上完全看不出异常。
+    /// 这里改成记 warn（日志里有绝对路径，用户能直接定位），
+    /// 并把 dirty 重新置位，让下一个 tick（5 秒后）再试一次。
     pub fn flush_if_dirty(&self) {
         if self.dirty.swap(false, Ordering::AcqRel) {
-            let _ = self.save_now();
+            if let Err(e) = self.save_now() {
+                self.dirty.store(true, Ordering::Relaxed);
+                tracing::warn!(
+                    error = %e,
+                    path = %self.path.display(),
+                    "子 Key 用量落盘失败，已重新置脏等待下次重试"
+                );
+            }
         }
     }
 

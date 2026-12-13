@@ -375,6 +375,10 @@ export function OverviewPage({
   const [ckExtra, setCkExtra] = useState<CheckinStatusResponse | null>(null);
   const [onlyFail, setOnlyFail] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  /** 「已复制」高亮的复位定时器。拿 ref 持有是为了卸载时能清掉：
+      原来直接 `setTimeout(() => setCopiedKey(null), 1600)`，切页后定时器仍会
+      触发一次对已卸载组件的 setState（React 18 不再警告，但纯属白跑）。 */
+  const copiedTimer = useRef<number | null>(null);
   const [dash, setDash] = useState<DashboardState>(() => loadDashboard());
   const [manageOpen, setManageOpen] = useState(false);
   const [fxOpen, setFxOpen] = useState(false);
@@ -447,13 +451,26 @@ export function OverviewPage({
         () => {
           setCopiedKey(id);
           onToast(`${label}已复制`);
-          setTimeout(() => setCopiedKey(null), 1600);
+          if (copiedTimer.current !== null) window.clearTimeout(copiedTimer.current);
+          copiedTimer.current = window.setTimeout(() => {
+            copiedTimer.current = null;
+            setCopiedKey(null);
+          }, 1600);
         },
         () => onToast('复制失败', 'bad')
       );
     },
     [onToast]
   );
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimer.current !== null) {
+        window.clearTimeout(copiedTimer.current);
+        copiedTimer.current = null;
+      }
+    };
+  }, []);
 
   /** 所有积木变更都走这里：改状态 + 落盘 */
   const commit = useCallback((fn: (prev: DashboardState) => DashboardState) => {

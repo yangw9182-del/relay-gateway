@@ -4268,6 +4268,236 @@ const powerSaver = saved.powerSaver === true || (saved.powerSaver !== false && l
 `cargo clippy --workspace --all-targets` Finished 无 error；`gw-cli check` → `配置 OK：16532 组，3230 个模型名，入口密钥 已设置`；
 `gw-cli roundtrip` → `往返差异 0 处`。
 
+## 4.53 全仓扫查：一个「以为要修其实不该修」的延迟结论 + 三类真漏洞（优先级 3 / 4）
+
+本轮按用户给定的四个重点顺序推进，但前两项（布局连续性、动效合理性）在 §4.46–§4.52 之后
+已经找不到可量化的新缺陷，于是把重心放到第 3、4 项（扫 bug、功耗）上，做了一次全仓扫查。
+结论是：**最重要的收获是一条「不要改」的判定**，其次是三处小修补。
+
+### 4.53.1 ★ 卡片换尺寸「慢半秒」是测出来的假象，不是 RGL 的问题
+
+这是本轮最值得记的一条，因为它差点导致一处完全错误的「优化」。
+
+在 dev 浏览器里改 `.rg-dash` 父元素宽度（719 → 900px），分段采样 `.react-grid-item` 的
+实际宽度，得到：
+
+```
+ms 0     dash 719  card 720     (起始)
+ms 13    dash 900  card 720     ← 容器宽度已经变了
+ms 1035  dash 900  card 902     ← 卡片整整 1 秒后才跟上
+```
+
+同时用 `MutationObserver` 只捕到 **1 条** style 变动
+（`transform: translate(0px,0px); width: 900px; height: 180px; position: absolute;`，发生在 ms 57），
+说明宽度是**瞬时跳到位的、没有补间**；而同期的 `document.getAnimations()` 里有
+`CSSTransition transform 180ms running` —— 也就是说 §4.41 刻意设计的「只补 transform、
+不补 width/height」正在正常工作（宽高逐帧补间会让卡内图表每帧重排，那是卡顿的来源）。
+
+看起来「容器变了、卡片 1 秒后才跳」很像 RGL 的调度缺陷。**但实测 rAF 才真相大白**：
+
+```js
+// 连续采样 8 帧时间戳
+{ gaps: [953, 1000, 1000, 1000, 1000, 1017], hasFocus: false, vis: 'visible' }
+```
+
+**dev 浏览器的 rAF 被节流到 ~1 fps**（页面 `document.hasFocus() === false`，
+`visibilityState` 仍是 `visible`，所以不是后台标签页那种全暂停，而是「失焦窗口的降频」）。
+`tools.browser.tabs.focus({ tabID })` 也无法解除（调用后 `hasFocus` 仍为 false）。
+
+而 RGL 2.4 的 `useContainerWidth`（`node_modules/react-grid-layout/dist/chunk-QMOQM3A7.js`）
+正是用 `requestAnimationFrame` 合并 ResizeObserver 回调的：
+
+```js
+observerRef.current = new ResizeObserver((entries) => {
+  const newWidth = Math.round(entries[0].contentRect.width);
+  if (debounceTimeout && debounceTimeout > 0) { /* setTimeout 分支 */ return; }
+  if (rafId !== null) cancelAnimationFrame(rafId);
+  rafId = requestAnimationFrame(() => {
+    setWidth((prev) => (prev === newWidth ? prev : newWidth));
+    rafId = null;
+  });
+});
+```
+
+→ **在 rAF = 1 fps 的环境里，这个回调最多要等 1 秒才执行，「卡片慢半秒」是必然的**。
+真实 Tauri WebView2 前台窗口是 60 fps，延迟约 1 帧（~16ms），用户根本感知不到。
+
+**因此「给宽度变化加 opacity/transform 桥接过渡」这个候选修法作废，不要实现。**
+判断依据可以复用：**任何依赖 rAF 的时序测量，在 dev 浏览器里都不成立**；
+dev 能信的只有 `setTimeout`（实测 25 次 16ms 定时共 411ms，均 16.4ms，主线程一点不卡）。
+
+顺带确认 `useContainerWidth` 的两个良性细节：首次 `measureWidth()` 是**同步**调用的
+（不依赖 rAF），所以首屏不会拿到 `initialWidth = 1280` 这个默认值；`setWidth` 内部有
+`prev === newWidth` 守卫，ResizeObserver 抖动不会造成重复渲染。
+
+### 4.53.2 布局连续性的正面标杆与唯一残留
+
+- **正面标杆**：`KpiModule.tsx` 的 detail 网格用的是
+  `grid-cols-[repeat(auto-fit,minmax(clamp(92px,6.4cqi,132px),1fr))]` —— 一条连续的
+  `clamp()` 就完成了「窗口窄了列变少」的过渡，全程没有 JS 测量。
+  源码 L19-21 的注释已经把这条定论写下来了：*之前用 ResizeObserver 在容器 620px 处把
+  minmax 从 132px 硬换成 104px，模块一被拖动就整排跳列，正是「像搭积木」的来源之一。
+  现在换成一条 clamp，连续过渡。*
+- **全仓 `ResizeObserver` 只剩 1 处**：`components/TimeChart.tsx:139`（`roRef` 在 L46）。
+  这是合理的——折线图必须知道画布像素尺寸才能决定采样密度，且它只在自己卡内生效，
+  不参与布局决策。
+- `ModuleViews.tsx` / `HealthModule.tsx` 的环形图用固定 `viewBox="0 0 100 100"` +
+  `h-full w-full`，等比缩放，无测量；折线/柱用 `preserveAspectRatio="none"` 非等比拉伸，
+  也不会因为尺寸变化重算数据。
+
+**结论：布局连续性这一项，除 §4.46（断点钉死）与 §4.51（min-width 440）之外，
+没有新的可量化缺陷。** 后续若要继续，方向应是 `minH` 与 RGL `compactType` 的交互，
+而不是继续调数值。
+
+### 4.53.3 unwrap/expect 全量判定：30 处生产代码，无一处可触发
+
+`rg` 扫全仓得到 211 个匹配 / 204 行 / 40 文件；用脚本把 `#[cfg(test)]` 之后全部截掉，
+剩下 **30 处生产代码**，逐条判定后无一例是真实 panic 路径：
+
+| 类别 | 数量 | 代表 | 判定 |
+|---|---|---|---|
+| 字面量正则 `Regex::new(...).expect(...)` | 18 | `mask.rs` ×5、`error.rs` ×4、`switcher.rs` ×2、`routing_policy.rs` ×2、`model.rs`、`harness_sanitize.rs` | 编译期就能验证的常量，安全 |
+| 常量信号量 / `OnceCell` | 2 | `bridge.rs:22`、`upstream.rs:62` | 静态初始化，安全 |
+| 「同函数刚插入/刚置为对象」 | 4 | `anthropic.rs:562`、`chat.rs:263`、`responses.rs:590`、`trae_auth.rs:762` | 局部不变量，安全 |
+| `memprof` feature 的消融测量 | 5 | `gw-cli/src/main.rs:206-244` `Arc::get_mut(g).unwrap()` | 只在 `--features memprof` 诊断路径执行，**非线上路径，不修** |
+| 注释里的历史代码 | 1 | `gw-desktop/src/main.rs:296` | 仅注释 |
+| `upstream.rs:547` `let err = err.expect("已判空")` | 1 | | 上一行刚判空，安全 |
+| `protocols_ext.rs:668` `Hmac::new_from_slice(key).expect("hmac key")` | 1 | | **唯一可改成 `?` 的**：`new_from_slice` 对任何长度 key 都成功，实际不会 panic |
+
+顺带确认 `HttpPool::client()`（`gw-runtime/src/upstream.rs` L53-75）的设计是对的：
+代理客户端构建失败不是 panic，而是 `unwrap_or_else` + `tracing::warn` + 回退直连，
+`PROXY_CLIENT_MAX` 满时整体 `w.clear()`。
+
+### 4.53.4 `let _ =` 与 sleep/block_on：全部落到三类合法用途
+
+全仓 `let _ =` 60+ 处，抽样后全部属于：① `fs::remove_dir_all/remove_file` 清临时目录
+（失败无所谓）；② `execute_batch("BEGIN IMMEDIATE"/"COMMIT"/"ROLLBACK")` SQLite 事务控制；
+③ `tx.try_send(...)` 环形缓冲满即丢。
+
+**但抓到一个真问题**：`gw-api/src/keys.rs` 的 `flush_if_dirty()` 里写着
+`let _ = self.save_now();` —— 子 Key 的 `used_today` / `total_reqs` 一旦落盘失败
+就完全无声。配额判定只看内存，所以界面上一切正常，重启后计数器却凭空回退。
+`save_now()` 内部已经是 `atomic_write`（临时文件 + rename），不会写出半截 JSON，
+**但它会失败**（磁盘满、文件被设只读、权限被改）。
+
+修复（本轮已改）：
+
+```rust
+pub fn flush_if_dirty(&self) {
+    if self.dirty.swap(false, Ordering::AcqRel) {
+        if let Err(e) = self.save_now() {
+            self.dirty.store(true, Ordering::Relaxed);
+            tracing::warn!(
+                error = %e,
+                path = %self.path.display(),
+                "子 Key 用量落盘失败，已重新置脏等待下次重试"
+            );
+        }
+    }
+}
+```
+
+三个要点：① 签名保留 `()` —— 调用方是 5 秒定时循环（`crates/gw-api/src/tasks.rs:163`
+的 `spawn_reload()`），不该因为一次写盘失败就中断；② **重新置脏**，让下一个 tick 自动重试，
+而不是把这一批计数永久丢掉；③ warn 里带绝对路径，用户看日志就能定位是哪个文件写不进去。
+（`save_now()` 内部末尾本来就有 `dirty.store(false)`，所以失败路径重新置 true 是安全的。）
+
+`sleep` / `block_on` 也全查了，只有两处 `thread::sleep`：`gw-desktop/src/main.rs:677`（后台
+守护线程的 60 秒循环）与 `gw-api/src/bridge.rs:195`（看门狗 250ms 轮询 `done` 标志），都正常。
+
+### 4.53.5 前端三态矩阵：12 个页面全部合格
+
+用 `scan_phase.py` 逐文件核对 `phase` state / ErrorState / LoadingState / EmptyState：
+
+| 页面 | phase state | Error | Loading | Empty |
+|---|---|---|---|---|
+| Accounts | `phase` | ✓ | ✓ | ✓ |
+| CallHistory | 无 phase（`loading` + `failed` 布尔） | ✓ | ✓ | ✓ |
+| Checkin | `sitesPhase` + `statusPhase` | ✓ | ✓ | ✓ |
+| Clients | `phase` | ✓ | ✓ | **✗** |
+| Ecosystem | 5 个 Phase（lib/mem/art/sess/ledger） | ✓ | ✓ | ✓ |
+| Groups | `phase` | ✓ | ✓ | ✓ |
+| Logs | `matrixPhase` + `trendPhase` + `callsPhase` | ✓ | ✓ | ✓ |
+| Models | `phase` | ✓ | ✓ | ✓ |
+| Overview | 无（模块各自负责） | — | — | — |
+| Pool | `phase` | ✓ | ✓ | ✓ |
+| Settings | `Phase` × vault/keys/caps | ✓ | ✓ | **✗** |
+| Subscriptions | `phase` | ✓ | ✓ | **✗** |
+
+三处没有 EmptyState 都合理，不是缺漏：Clients 是本机固定客户端清单（后端恒有条目）；
+Settings 是纯静态配置表单；Subscriptions 每个 provider 卡自己有内嵌空态。
+
+另外校准了两处判定逻辑的一致性：`Clients.tsx` / `Subscriptions.tsx` 都写成
+`setPhase((p) => (p === 'ok' ? 'ok' : 'error'))`（保留上一份成功数据），与
+`CallHistory.tsx` 的 `reqId.current` 请求序号守卫（慢响应覆盖已被防住）属于同一族做法。
+
+### 4.53.6 搜索框与泄漏扫描：无漏网
+
+全仓搜索输入只有 7 处，全部合格（全为本地客户端过滤或已有去抖）：
+`CommandPalette.tsx:85`、`TitleBar.tsx:113`、`Accounts.tsx:309`、`Checkin.tsx:760/863/869`、
+`Ecosystem.tsx:407`、`Logs.tsx:292`、`Models.tsx:146`。
+
+`scan_leaks.py` 结果：`addEventListener` 无缺失 `removeEventListener`、`setInterval` 无缺失
+`clearInterval`、无 `console.log/debug` 残留、`as any` 只剩 `Ecosystem.tsx:37` 一处**注释里**
+的历史说明（§4.50 已清干净）。唯一残留是 6 个文件的 `setTimeout` 没有 `clearTimeout`：
+
+| 文件 | 用途 | 处理 |
+|---|---|---|
+| `Overview.tsx` | 复制态 1600ms 复位 | **本轮已加 ref + cleanup** |
+| `Models.tsx` | 复制态 1400ms 复位 | **本轮已加 ref + cleanup（并补 `useRef` import）** |
+| `CallHistory.tsx:169` | `URL.revokeObjectURL` 延迟 2000ms | **不改**：revoke 必须晚于浏览器开始下载，提前 revoke 会截断导出 |
+| `App.tsx` ×2 / `CallsTable.tsx` / `TitleBar.tsx` | 短命 UI 态 | 低危，保留 |
+
+复制态两处的修法是同一个模式：`const copiedTimer = useRef<number | null>(null);`，
+写值时先 `clearTimeout` 再赋值，另加一个 `useEffect(() => () => { ... }, [])` 在卸载时清掉。
+收益不大（React 18 已不再对卸载后 setState 报警），但能避免切页后仍跑一次无用的状态更新。
+
+### 4.53.7 后端三项待评估（本轮刻意没动）
+
+这三项都需要发版窗口（用户在 8788 上跑着 v0.2.11），**不要在 dev 里随手改**：
+
+1. `GET /api/keys`（`admin.rs:3297 keys_list`）与 `GET /api/caps`（`caps_state`）**没有 `need_auth`**，
+   而同族的 `create_key` / `toggle_key` / `delete_key` / `vault_status` 都要 root。
+   `keys_list` 返回的是 `list_redacted()`（已脱敏），所以泄露面有限，但「读免鉴权 / 写要 root」
+   这个配对不一致本身是不该有的。全仓 `need_auth(` 共 116 处，除这两条外全部已加。
+2. `lib.rs:195-221` 全局 `CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any)`。
+   注意 `admin.rs:42 session()` 已经有独立防线：`Host` 必须在 {127.0.0.1, localhost, ::1} 内，
+   且存在 `Origin` 时必须与 `Host` 同源，否则 403。所以 CORS 全开并不是「任何人能调管理接口」，
+   而是「任意网页都能发起请求，但仍需 root key」。收紧它会影响用户在用的面板，需发版窗口。
+3. `protocols_ext.rs:668` 的 `expect("hmac key")` 可改 `?`（纯风格，无实际风险）。
+
+### 4.53.8 改动文件与验收
+
+改动（3 个文件）：
+
+| 文件 | 改动 |
+|---|---|
+| `crates/gw-api/src/keys.rs` | `flush_if_dirty()` 写盘失败改为 warn + 重新置脏重试 |
+| `desktop/src/pages/Overview.tsx` | 复制态 `copiedTimer` ref + 卸载 cleanup |
+| `desktop/src/pages/Models.tsx` | 同上，并补 `useRef` 到 import |
+
+验收：
+
+- `npx tsc --noEmit` → **EXIT=0**
+- `npm run build` → **2252 modules transformed，built in 7.08s**（`index-CyXvErSI.js` 361.35 kB /
+  `grid-C5-jYv08.js` 211.66 kB / `charts-D7E3_ssz.js` 449.09 kB / `index-CKizcz-Q.css` 71.94 kB）
+- `cargo check -p gw-api` → `Finished dev profile in 13.43s`；`cargo clippy --workspace --all-targets`
+  → `Finished dev profile in 5.94s`，EXIT=0（仅 `gw-cli` example `ckablate` 的既有 dead_code 警告）
+- `gw-cli check --listen 127.0.0.1:8799` → **`配置 OK：16532 组，3230 个模型名，入口密钥 已设置`**
+- `gw-cli roundtrip --listen 127.0.0.1:8799` → **`往返差异 0 处`**
+
+### 4.53.9 工具坑（新增）
+
+- **dev 浏览器的 rAF 是 1 fps，`setTimeout` 正常。** 任何「帧率 / 长帧 / rAF 回调延迟」的
+  测量在 dev 下都不可信；`tools.browser.tabs.focus({ tabID })` 不能解除节流
+  （`document.hasFocus()` 仍为 false）。要测真实帧率只能进 Tauri 窗口。
+- `browser.evaluate` 里跨调用把 DOM 存到 `window.__xxx` 会因页面重载变 `undefined`
+  （本轮踩到 `TypeError: Cannot read properties of undefined (reading 'querySelectorAll')`）
+  → 每次当场取 DOM。
+- PowerShell 不要给 `rg` 传 `crates/*.rs` 这类 glob（报 `os error 123`），直接给目录让它递归；
+  含 `$` 的正则（如 `\$HOME`）在 PowerShell 里会被展开成路径，必须在单引号或 Python 里写。
+- Python `print` 到 `| Select-Object -First N` 提前关管道会抛 `BrokenPipeError`，无害。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
