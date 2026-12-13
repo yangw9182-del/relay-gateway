@@ -767,7 +767,18 @@ export function OverviewPage({
 }) {
   useGridStyles();
 
-  const { width, mounted, containerRef } = useContainerWidth({ measureBeforeMount: false });
+  /* §4.101：RGL 的 useContainerWidth 默认 initialWidth = 1280，首帧就按 1280 布一版
+     栅格，下一帧 ResizeObserver 才把真实宽度（窗口 1024 时约 743）写进来。那一版
+     1280 宽的卡片会把外层滚动容器 `main > div` 的 scrollWidth 瞬时撑大（实测 1024
+     宽时 334px、980 宽时 363px），于是每次点进「运行概览」都先闪过一条横向滚动条、
+     再被 RGL 的 180ms transform 补间收回 —— 也就是「切页时抖一下」。
+     传 initialWidth: 0 后首帧 width 就是 0，下面 `width > 0` 的分支根本不会渲染
+     栅格，直接跳过那一版 1280 布局；同一次 React 提交里 measureWidth 已经把真实
+     宽度设好，所以没有额外的一帧空白。 */
+  const { width, mounted, containerRef } = useContainerWidth({
+    measureBeforeMount: false,
+    initialWidth: 0,
+  });
 
   const [groups, setGroups] = useState<GroupRow[]>([]);
   const [ckExtra, setCkExtra] = useState<CheckinStatusResponse | null>(null);

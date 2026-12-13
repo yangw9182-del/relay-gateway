@@ -286,7 +286,7 @@ export function SubscriptionsExtrasPanel({
           <input
             value={probeModel}
             onChange={(e) => setProbeModel(e.target.value)}
-            className="h-8 flex-1 rounded-lg border border-hairline bg-elevated px-2 font-mono text-ink"
+            className="h-8 min-w-0 flex-1 rounded-lg border border-hairline bg-elevated px-2 font-mono text-ink"
           />
           <button
             type="button"
@@ -312,7 +312,7 @@ export function SubscriptionsExtrasPanel({
             value={jwtTxt}
             onChange={(e) => setJwtTxt(e.target.value)}
             placeholder="粘贴 JWT 令牌解析 Claims / 过期时间…"
-            className="h-8 flex-1 rounded-lg border border-hairline bg-elevated px-2 font-mono text-ink"
+            className="h-8 min-w-0 flex-1 rounded-lg border border-hairline bg-elevated px-2 font-mono text-ink"
           />
           <button
             type="button"
@@ -337,7 +337,7 @@ export function SubscriptionsExtrasPanel({
             value={doubaoCookie}
             onChange={(e) => setDoubaoCookie(e.target.value)}
             placeholder="豆包 Cookie (sessionid=...; sid_guard=...)"
-            className="h-8 flex-1 rounded-lg border border-hairline bg-elevated px-2 font-mono text-ink"
+            className="h-8 min-w-0 flex-1 rounded-lg border border-hairline bg-elevated px-2 font-mono text-ink"
           />
           <button
             type="button"
@@ -445,7 +445,7 @@ export function LocalProxyForwardCard({ onToast, onAskKey }: { onToast: ToastFn;
           value={exe}
           onChange={(e) => setExe(e.target.value)}
           placeholder="外部程序完整路径（如 C:\\Program Files\\Trae\\Trae.exe）"
-          className="h-8 flex-1 rounded-lg border border-hairline bg-elevated px-2.5 font-mono text-ink"
+          className="h-8 min-w-0 flex-1 rounded-lg border border-hairline bg-elevated px-2.5 font-mono text-ink"
         />
         <button
           type="button"
@@ -774,7 +774,7 @@ export function RoutingExplainCard({
             if (e.key === 'Enter') void run();
           }}
           placeholder="模型名，如 gpt-4o-mini"
-          className="h-8 flex-1 rounded-lg border border-hairline bg-elevated px-2 font-mono text-ink outline-none"
+          className="h-8 min-w-0 flex-1 rounded-lg border border-hairline bg-elevated px-2 font-mono text-ink outline-none"
         />
         <select
           value={pool}
