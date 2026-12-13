@@ -144,7 +144,7 @@ export function ModelsPage({
   };
 
   return (
-    <div className="space-y-4">
+    <div className="rg-page-fit">
       <div className="flex flex-wrap items-center gap-3">
         <div>
           <h1 className="text-[20px] font-bold tracking-tight text-ink">可用模型</h1>
@@ -169,8 +169,10 @@ export function ModelsPage({
         <AppleCheckbox checked={onlyExposed} onChange={setOnlyExposed} label="仅看精选" />
       </div>
 
-      <div className="apple-card overflow-hidden">
-        <div className="max-h-[calc(100vh-205px)] overflow-auto">
+      {/* §4.88：表格卡吃满剩余高度（详见 index.css 的 .rg-page-fit 注释）。
+          原来是 max-h-[calc(100vh-205px)]。 */}
+      <div className="apple-card rg-fill overflow-hidden">
+        <div className="rg-fill-body">
           {phase === 'loading' && !rows.length ? (
             <LoadingState text="正在加载模型清单…" />
           ) : phase === 'error' && !rows.length ? (

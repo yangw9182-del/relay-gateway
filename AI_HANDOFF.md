@@ -9624,6 +9624,106 @@ label/num/hint 全都回落到继承的 16px、色条的 `top/bottom` 未定义�
 - 首页五联卡的 `@container (max-width:132px)` / `(max-width:92px)` 窄档规则仍是
   首页专属，其它页面的指标卡宽度不会低于 200px，无需跟进。
 
+### 4.88 表格页不再用「100vh 减常数」算表格高度
+
+#### 4.88.1 现象
+960×620（Tauri 的 minWidth / minHeight）下逐页实测页面级滚动量：
+账号运维 251 / 接入站点 200 / 可用模型 48 / 代理出口池 952 / 签到中心 1287 /
+监控与流水 461 / 生态与账本 187 / 登录反代 1882 / 接入客户端 560 / 设置与调试 4365。
+表格页明明只有一张表，却要整页上下滚 —— 因为表格盒高度是
+`max-h-[calc(100vh-355px)]` 这种「100vh 减手算常数」：
+
+| 文件 | 原写法 | 常数含义 |
+|---|---|---|
+| Accounts.tsx | `calc(100vh-355px)` | 标题行 + 四张指标卡 + 筛选行 |
+| Groups.tsx | `calc(100vh-225px)` | 标题行 + 批量同步卡 |
+| Models.tsx | `calc(100vh-205px)` | 标题行（含筛选控件） |
+| Logs.tsx | `calc(100vh-340px)` | 页签统计卡 + 筛选条 |
+| CallHistory.tsx | `calc(100vh-330px)` | 开关卡 + 筛选条 + 分页 |
+
+常数一旦与实际不符（窗口不是设计高度、指标卡折成两行、筛选条换行），表格要么
+多出一截把页面顶出滚动条，要么被压到只剩一两行。窗口拖高时表格也不会跟着长。
+
+#### 4.88.2 修法
+`index.css` 的 `@layer components` 里新增一组弹性布局工具类：
+
+```css
+.rg-page-fit {
+  display: flex; min-height: 0; flex: 1 1 auto;
+  flex-direction: column; gap: 16px;
+}
+.rg-page-fit > * { flex: 0 0 auto; min-height: 0; }
+.rg-page-fit > .rg-fill {
+  display: flex; min-height: 180px; flex: 1 1 auto;
+  flex-direction: column; overflow: hidden;
+}
+.rg-page-fit > .rg-page-fit { min-height: 0; flex: 1 1 auto; }  /* Logs 页签里还套了一层 */
+.rg-fill > .rg-fill-body {
+  flex: 1 1 0%; min-height: 132px; max-height: none; overflow: auto;
+}
+```
+
+页面侧改动：
+- `App.tsx`：页面容器从 `animate-fade-in mx-auto max-w-[1460px]` 改成
+  `animate-fade-in mx-auto flex h-full max-w-[1460px] flex-col`。**必须是
+  `h-full` 而不是 `min-h-full`** —— 后者不给出确定高度，`flex:1` 的子项就没有
+  可分配空间，实测表格卡会按内容撑到 5393px。
+- 五个表格页的根节点 `space-y-4` / `space-y-3` → `rg-page-fit`（CallHistory 与
+  Logs 的 calls 页签用 `rg-page-fit gap-3` 保留 12px 间距）。
+- 表格卡加 `rg-fill`，卡内滚动盒 `max-h-[calc(...)] overflow-auto` → `rg-fill-body`。
+- `CallHistory.tsx` 的表格卡是 `rows.length ? 'rg-fill' : ''` —— 空态仍走普通块，
+  避免「没有数据时表格卡被拉成一整屏空白」。
+
+为什么 `min-height: 180px` / `132px`：窗口 620 高、960 宽时上面的指标卡会折成
+2×2，真算下来剩余空间很小。留 180px 给表格卡（其中 132px 是表体的三行高），
+再把剩余的高度分给表体；不够的部分才让整页滚一点点，而不是把表格压成 0 高。
+不设 `min-height` 时实测 620 高会把表体压到 `scbH: 0`（完全看不见行）。
+
+#### 4.88.3 实测（iframe 探针，修后）
+账号运维（3 档宽度 × 3 档高度）：
+
+| 窗口 | 表体高 | 表宽超出 | 页面级滚动 |
+|---|---|---|---|
+| 960×620 | 132 | 0 | 0 |
+| 960×760 | 153 | 0 | 0 |
+| 960×900 | 293 | 0 | 0 |
+| 1340×620 | 224 | 0 | 0 |
+| 1340×760 | 364 | 0 | 0 |
+| 1340×900 | 504 | 0 | 0 |
+
+接入站点 620/760/900 → 表体 195/335/475（960）、250/390/530（1340）；
+可用模型 367/507/647（960）、412/552/692（1340）。**全部 `over: 0`、`tbOver: 0`**
+（页面级滚动归零、表格无横向溢出）。原本账号运维要滚 251px、接入站点 200px、
+可用模型 48px。
+
+十二页整页复测（960×620）：账号运维 0、接入站点 0、可用模型 0、调用历史 0（原来
+分别是 251 / 200 / 48 / 0，调用历史本来就靠 330 常数恰好合适）；`mainOver` 全 0。
+
+#### 4.88.4 未改的页面（有意留下）
+- **代理出口池（952px）、签到中心（1287px）、监控与流水（461px）、生态与账本
+  （187px）、登录反代（1882px）、接入客户端（560px）、设置与调试（4365px）**：
+  这些页面根节点里有多张内容卡，最后一张不是表格（例如代理出口池最后是
+  `LocalProxyForwardCard`，签到中心最后是「签到站点清单」卡）。硬套 `rg-fill`
+  会把「最后一张卡」拉成一整屏，反而不对。它们的滚动是内容本来就比一屏高，属正常。
+  如果以后要收，需要先确认「最后一张卡确实是表格」再套。
+- `Pool.tsx` 里还有 `max-h-[380px]` / `max-h-[240px]` / `max-h-[180px]` 三处
+  固定像素上限，它们不是视口假设，按内容定高即可，未动。
+
+#### 4.88.5 构建
+- `chkbt.py`：`css block lines 77 .. 642 / issues 0 / total lines 1301`（未变）。
+- `npm run build`：2254 modules / 6.38s / `index-CGroZsSr.css` **79.75 kB**
+  （gzip 15.10，上一版 79.37，+0.38 即这组弹性类）/ `index-DhFqUvSg.js`
+  **375.65 kB**（gzip 112.53）；charts 449.09 / grid 211.66 / icons 42.26 未变。
+
+#### 4.88.6 复用经验
+- 判「表格页是否吃得满一屏」：`sc.scrollHeight - sc.clientHeight === 0` 且
+  `表体.getBoundingClientRect().height` 随窗口高度单调增长 → 说明弹性生效。
+- 只改页面根节点为 `rg-page-fit` 而不改 `App.tsx` 的 `h-full`，结果是
+  **表格卡按内容撑开**（实测 5393px），`over` 从 251 涨到 5346 —— 这是最容易踩的坑。
+- `rg-page-fit` 自带 `gap: 16px`，所以原来 `space-y-4` 的间距不会丢；
+  `gap-3` 的页面要显式写 `rg-page-fit gap-3`（Tailwind class 与工具类同权重，
+  靠顺序后者胜，实测有效）。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

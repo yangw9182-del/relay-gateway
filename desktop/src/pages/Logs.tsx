@@ -191,7 +191,7 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
   }));
 
   return (
-    <div className="space-y-4">
+    <div className="rg-page-fit">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-[20px] font-bold tracking-tight text-ink">监控与流水</h1>
@@ -390,7 +390,7 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
       )}
 
       {tab === 'calls' && (
-        <div className="space-y-3">
+        <div className="rg-page-fit gap-3">
           <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
             <StatCard
               label="最近流水样本"
@@ -424,7 +424,9 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
             />
           </div>
 
-          <div className="apple-card overflow-hidden">
+          {/* §4.88：这一层是「实时调用流水」页签的内容容器，根节点那层 rg-page-fit
+              只能管到页签外层，所以这里再套一层弹性列；表格卡吃满剩余高度。 */}
+          <div className="apple-card rg-fill overflow-hidden">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline/70 px-4 py-3">
               <div>
                 <h3 className="text-[14px] font-semibold text-ink">实时调用流水（点击行展开诊断详情）</h3>
@@ -511,7 +513,7 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
                 </button>
               </div>
             )}
-            <div className="max-h-[calc(100vh-340px)] overflow-auto">
+            <div className="rg-fill-body">
               {callsPhase === 'loading' && !filteredCalls.length ? (
                 <LoadingState text="正在加载调用流水…" />
               ) : callsPhase === 'error' && !filteredCalls.length ? (

@@ -171,8 +171,12 @@ export function AccountsPage({
   const from = total ? offset + 1 : 0;
   const to = Math.min(offset + limit, total);
 
+  /* §4.88：页面根容器改成弹性三段，表格卡吃掉剩余高度 —— 详见 index.css
+     里的 .rg-page-fit 注释。原来这里是 space-y-4 + 表格盒
+     max-h-[calc(100vh-355px)]，355 是手算的「标题行+四张指标卡+筛选行」高度，
+     960×620 窗口下整页还要多滚 251px，拖高窗口表格又不会跟着长。 */
   return (
-    <div className="space-y-4">
+    <div className="rg-page-fit">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-[20px] font-bold tracking-tight text-ink">账号运维</h1>
@@ -272,8 +276,8 @@ export function AccountsPage({
         />
       </div>
 
-      {/* Filter Bar + Table */}
-      <div className="apple-card overflow-hidden">
+      {/* Filter Bar + Table —— §4.88：整卡吃满剩余高度，卡内滚动盒再填满卡片 */}
+      <div className="apple-card rg-fill overflow-hidden">
         <div className="flex flex-wrap items-center gap-2.5 border-b border-hairline/70 px-4 py-3">
           <SegmentedControl
             value={status}
@@ -318,7 +322,7 @@ export function AccountsPage({
           </label>
         </div>
 
-        <div className="max-h-[calc(100vh-355px)] overflow-auto">
+        <div className="rg-fill-body">
           {phase === 'loading' && !rows.length ? (
             <LoadingState text="正在加载账号池…" />
           ) : phase === 'error' && !rows.length ? (

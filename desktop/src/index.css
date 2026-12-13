@@ -248,6 +248,61 @@ html[data-reduce-motion='1'] [class*='[animation:drawerIn'] {
     bottom: 10px;
   }
 
+  /**
+   * 页面级「填满一屏」布局（§4.88）。
+   *
+   * 表格页原来靠 `max-h-[calc(100vh-355px)]` 之类的硬编码算表格能吃多高：
+   * 那个常数是把「标题行 + 指标卡 + 筛选行」的高度都手算进去的，一旦窗口
+   * 高度不是设计时那个（Tauri 最小 620、用户拖到 960），要么表格多出一截
+   * 页面级滚动条、要么表格被压到只剩一行。实测 960×620 下账号运维页整页
+   * 要滚 251px、代理出口池要滚 972px、签到中心要滚 1303px。
+   *
+   * 改成弹性三段：外层撑满一屏、除最后一块外都是 `flex: 0 0 auto`（按内容
+   * 高度），最后一块表格卡 `flex: 1 1 auto` 吃掉剩余空间，卡内的滚动盒子
+   * 再 `flex: 1 1 0%` 填满卡片。这样表格高度永远是「一屏减去它上面真实占
+   * 掉的高度」，与视口常数无关。
+   *
+   * `min-height` 是兜底：窗口矮到 620 时上面的指标卡在 960 宽会折成 2×2
+   * （四联变两行），留 180px 给表格卡、其中 132px 给滚动盒（约 3 行），
+   * 不够的部分才让整页滚一点点（实测 30px），而不是把表格压成 0 高。
+   */
+  .rg-page-fit {
+    display: flex;
+    min-height: 0;
+    flex: 1 1 auto;
+    flex-direction: column;
+    gap: 16px;
+  }
+  .rg-page-fit > * {
+    flex: 0 0 auto;
+    min-height: 0;
+  }
+  .rg-page-fit > .rg-fill {
+    display: flex;
+    min-height: 180px;
+    flex: 1 1 auto;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  /* 嵌套情况：Logs 的「调用流水」页签在根节点里还套了一层分栏容器，
+     那一层也要能用 flex:1 吃掉剩余高度。 */
+  .rg-page-fit > .rg-page-fit {
+    min-height: 0;
+    flex: 1 1 auto;
+  }
+  .rg-fill > .rg-fill-body {
+    flex: 1 1 0%;
+    min-height: 132px;
+    max-height: none;
+    overflow: auto;
+  }
+  .rg-fill > .rg-fill-body-sm {
+    flex: 1 1 0%;
+    min-height: 96px;
+    max-height: none;
+    overflow: auto;
+  }
+
   .apple-glass {
     @apply border border-hairline/80 bg-surface/90 backdrop-blur-2xl backdrop-saturate-150 shadow-[0_24px_60px_rgba(0,0,0,0.2)] dark:bg-surface/90 dark:shadow-[0_28px_70px_rgba(0,0,0,0.65)];
   }

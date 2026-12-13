@@ -120,7 +120,7 @@ export function GroupsPage({
   const to = Math.min(offset + limit, total);
 
   return (
-    <div className="space-y-4">
+    <div className="rg-page-fit">
       <div className="flex flex-wrap items-center gap-3">
         <div>
           <h1 className="text-[20px] font-bold tracking-tight text-ink">接入站点</h1>
@@ -213,8 +213,10 @@ export function GroupsPage({
         </div>
       )}
 
-      <div className="apple-card overflow-hidden">
-        <div className="max-h-[calc(100vh-225px)] overflow-auto">
+      {/* §4.88：表格卡吃满剩余高度（详见 index.css 的 .rg-page-fit 注释）。
+          原来是 max-h-[calc(100vh-225px)]，225 是手算的「标题行+同步卡」高度。 */}
+      <div className="apple-card rg-fill overflow-hidden">
+        <div className="rg-fill-body">
           {phase === 'loading' && !rows.length ? (
             <LoadingState text="正在加载站点列表…" />
           ) : phase === 'error' && !rows.length ? (

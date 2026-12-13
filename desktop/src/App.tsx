@@ -431,7 +431,11 @@ export default function App() {
 
         <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
           <div className="flex-1 overflow-y-auto px-6 py-5">
-            <div key={view} className="animate-fade-in mx-auto max-w-[1460px]">
+            {/* §4.88：`flex h-full flex-col` 给页面根节点一个**确定的**容器高度，
+                表格页的弹性表格卡才能靠 flex:1 吃掉剩余空间。内容本来就比一屏高
+                的页面不受影响：它们根节点是普通块级元素，按内容高度走，溢出的部分
+                仍然传给外层滚动容器。 */}
+            <div key={view} className="animate-fade-in mx-auto flex h-full max-w-[1460px] flex-col">
               {view === 'overview' && (
                 <OverviewPage
                   stats={stats}

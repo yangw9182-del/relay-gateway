@@ -205,7 +205,7 @@ export function CallHistoryPage({ onToast }: { onToast: (m: string, k?: 'ok' | '
   const activeFilters = [range !== 'all', onlyFail, !!provider, !!model, !!q].filter(Boolean).length;
 
   return (
-    <div className="space-y-3">
+    <div className="rg-page-fit gap-3">
       {/* 顶部：开关 + 容量 + 动作 */}
       <div className="apple-card p-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -391,8 +391,10 @@ export function CallHistoryPage({ onToast }: { onToast: (m: string, k?: 'ok' | '
         </span>
       </div>
 
-      {/* 表格 */}
-      <div className="apple-card overflow-hidden">
+      {/* 表格 —— §4.88：整卡吃满剩余高度（详见 index.css 的 .rg-page-fit 注释）。
+          原来是 max-h-[calc(100vh-330px)]，330 是手算的「开关卡+筛选条+分页」高度。
+          注意空态仍走外层普通块，不进弹性层，避免「没有数据时表格被拉成一整屏」。 */}
+      <div className={`apple-card overflow-hidden ${rows.length ? 'rg-fill' : ''}`}>
         {loading && !rows.length ? (
           <LoadingState text="正在加载调用历史…" />
         ) : failed && !rows.length ? (
@@ -407,7 +409,7 @@ export function CallHistoryPage({ onToast }: { onToast: (m: string, k?: 'ok' | '
             }
           />
         ) : (
-          <div className="max-h-[calc(100vh-330px)] overflow-auto">
+          <div className="rg-fill-body">
             <CallsTable
               rows={tableRows}
               onInspectSite={() => {
