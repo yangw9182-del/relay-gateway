@@ -691,6 +691,13 @@ export function CheckinPage({
             </div>
             <AppleCheckbox checked={onlyFail} onChange={setOnlyFail} label="只看失败" />
           </div>
+          {/* §4.82：这张卡在 lg（1024px）以上被放进 grid-cols-[1fr_1.45fr] 的右列，
+              1024 窗口下整张卡只有 430px、滚动区 420px，而 5 列原来合计 540.5px
+              ——1024~1220 区间内一直横向滚动（1024 溢 121px、1180 溢 29px）。
+              窄列 max-w 用 lg:/xl: 两档收：断点与上面那个 grid 的 lg 完全重合，
+              所以「单列时宽松、双列时收紧」不会出现第三种状态。
+              收法同 §4.81 账号运维表：横向 padding 每列收 2~4px。
+              1024 窗口实测 540.5 → 420 归零；截断文本由 lib/auto-title.ts 悬停兜住。 */}
           <div className="max-h-[220px] flex-1 overflow-auto">
             {!recentRows.length ? (
               <EmptyState
@@ -710,11 +717,11 @@ export function CheckinPage({
               <table className="w-full border-collapse text-[12px]">
                 <thead>
                   <tr className="border-b border-hairline/75 text-left text-[11px] font-semibold text-muted">
-                    <th className="sticky top-0 bg-surface px-3.5 py-2">站点</th>
-                    <th className="sticky top-0 bg-surface px-2.5 py-2">结果</th>
-                    <th className="sticky top-0 bg-surface px-2.5 py-2">详情</th>
-                    <th className="sticky top-0 bg-surface px-2.5 py-2 text-right">入账</th>
-                    <th className="sticky top-0 bg-surface px-3.5 py-2">时间</th>
+                    <th className="sticky top-0 bg-surface px-2 py-2">站点</th>
+                    <th className="sticky top-0 bg-surface px-2 py-2">结果</th>
+                    <th className="sticky top-0 bg-surface px-2 py-2">详情</th>
+                    <th className="sticky top-0 bg-surface px-2 py-2 text-right">入账</th>
+                    <th className="sticky top-0 bg-surface px-2.5 py-2">时间</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -723,15 +730,19 @@ export function CheckinPage({
                       key={`${r.name}-${i}`}
                       className="border-b border-hairline/45 transition last:border-b-0 hover:bg-elevated/55"
                     >
-                      <td className="max-w-[140px] truncate px-3.5 py-2 font-semibold text-ink">{r.name}</td>
-                      <td className="px-2.5 py-2">
+                      <td className="max-w-[140px] truncate px-2 py-2 font-semibold text-ink lg:max-w-[96px] xl:max-w-[130px]">
+                        {r.name}
+                      </td>
+                      <td className="px-2 py-2">
                         <Pill tone={r.ok ? 'ok' : 'bad'}>{r.ok ? '成功' : '失败'}</Pill>
                       </td>
-                      <td className="max-w-[180px] truncate px-2.5 py-2 text-muted">{r.message || ''}</td>
-                      <td className="px-2.5 py-2 text-right font-mono font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+                      <td className="max-w-[180px] truncate px-2 py-2 text-muted lg:max-w-[112px] xl:max-w-[160px]">
+                        {r.message || ''}
+                      </td>
+                      <td className="px-2 py-2 text-right font-mono font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
                         {r.today_in > 0 ? `+${fmtCompact(r.today_in)}` : '—'}
                       </td>
-                      <td className="whitespace-nowrap px-3.5 py-2 font-mono text-[11.5px] text-muted">
+                      <td className="whitespace-nowrap px-2.5 py-2 font-mono text-[11.5px] text-muted">
                         {fmtClock(r.ts)}
                       </td>
                     </tr>
