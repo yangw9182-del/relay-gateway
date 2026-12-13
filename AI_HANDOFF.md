@@ -10908,6 +10908,105 @@ clientWidth`）。** 切页时标题不再跳。
 index JS `index-DdSe6azx.js` **381.49 kB**（gzip 115.53，+0.26 kB）；charts 449.09 /
 grid 211.66 / icons 42.26。`npx tsc --noEmit` 无输出。
 
+## 4.101 切页横向闪动与输入行撑破：两处宽度溢出根因
+
+这一节是「切到运行概览时先闪一条横向滚动条」的收口。定位过程分两步：先用逐帧采样拿到峰值曲线，再逐元素量 `getBoundingClientRect` 找到真正越界的那一层。
+
+#### 4.101.1 现象：峰值溢出随窗口宽度线性变化
+
+把探针设成不同宽度、从别的页点进「运行概览」，同时每 45~50ms 采一次 `main > div` 的 `scrollWidth - clientWidth` 取峰值：
+
+| 视口宽 | 峰值溢出 | 稳定后 |
+|---|---|---|
+| 960 | 0 | 0 |
+| 980 | 363 | 0 |
+| 1024 | 334 | 0 |
+| 1100 | 283 | 0 |
+| 1240 | 190 | 0 |
+| 1340 / 1440 | 0 | 0 |
+
+峰值只出现在点头导航后约 60~220ms，之后 800ms 内回落。`main > div` 的 `clientWidth` 全程不变（1024 时恒为 791），说明滚动条**从未真正占位**，只是 `scrollWidth` 被瞬时撑大——如果真出现滚动条，`clientWidth` 会掉 9px，卡片会跟着重排，看起来就是「抖一下」。
+
+#### 4.101.2 根因：RGL 的 initialWidth = 1280
+
+逐帧读 `getComputedStyle(item).width` + `transform`：
+
+```
+帧 1: grid 743  items[0] width 1280px  T(0)         → scrollWidth-clientWidth 513
+帧 2: grid 743  items[0] width  743px  T(0, 190)    → 334
+帧 3: grid 743  items[0] width  743px  T(0, 190)    → 334
+帧 4:                                 → 13
+帧 5:                                 → 0
+```
+
+源码在 `desktop/node_modules/react-grid-layout/dist/chunk-QMOQM3A7.js`：
+
+```js
+function useContainerWidth(options = {}) {
+  const { measureBeforeMount = false, initialWidth = 1280, debounceTimeout } = options;
+  const [width, setWidth] = react.useState(initialWidth);
+  ...
+}
+```
+
+`useState(1280)` 意味着**首帧就按 1280 布一版**；同一 effect 里 `measureWidth()` 会把真实宽度写进来，但那一版 1280 的 DOM 已经提交并渲染过一帧了。`ResizeObserver` 回调里还套了一层 `requestAnimationFrame`，所以最坏情况下 1280 那版要活两帧。
+
+溢出量与宽度差对得上：`1280 - 946 = 334`（1024 宽），`1280 - 917 = 363`（980 宽）。之后 RGL 的 `transition: transform 180ms` 把卡片从 `T(0,190)` 补间到 `T(0,0)`，所以是「334 → 13 → 0」的渐收，不是一次跳变。
+
+这也是为什么 1340 / 1440 没峰值：那两档的网格宽分别是 1059 / 1159，虽然也小于 1280，但 `main > div` 的内宽（1071 / 1177）足以容纳 1280 减去左右 padding 之后的越界量，溢出被 `overflow-y: auto` 的 x 轴吃掉前就归零了。换句话说，**这不是「小屏独有」，只是小屏更容易露出来**。
+
+#### 4.101.3 改动：传 initialWidth: 0
+
+`desktop/src/pages/Overview.tsx` L770：
+
+```ts
+const { width, mounted, containerRef } = useContainerWidth({
+  measureBeforeMount: false,
+  initialWidth: 0,
+});
+```
+
+为什么是 0 而不是「先量一下再传」：
+
+- 渲染分支本来就写成 `{mounted && width > 0 ? <ResponsiveGridLayout …/> : <div>正在测量布局…</div>}`（L1439），`width === 0` 时栅格根本不渲染，1280 那一版无需「缩小」，而是**从未存在**。
+- `measureWidth()` 在同一次 effect 里同步跑（`useEffect` 里的第一条语句），`setWidth` 与 `setMounted` 会被 React 合并进同一次提交，所以用户侧看不到「正在测量布局」这一帧——实测逐帧扫描 14 帧，「正在测量布局」出现 0 次。
+- 不用 `measureBeforeMount: true`：那会让 `mounted` 初始为 false，首帧必然渲染占位文案，反而多一帧空白。
+
+#### 4.101.4 顺带修的 8px：AdvancedPanels 五处 flex 输入行
+
+抖动修完后，1024 宽下登录反代页仍有 8px 稳定横向溢出。逐层量 `scrollWidth - clientWidth`：
+
+```
+main > div           8
+└ div (max-w-[1460])  32
+  └ div.space-y-4     32
+    └ div.grid ...    32
+      └ div.apple-card p-4   32  (卡宽 364)
+        └ div.flex gap-2 text-[12px]   48
+```
+
+`AdvancedPanels.tsx` 五处 `<div className="flex gap-2 text-[12px]">`（L274 / L310 / L335 / L443 / L769）里都是 `<select>` + `<input className="h-8 flex-1 …">` + `<button>` 的组合。`flex-1` 只设了 `flex: 1 1 0%`，但 flex item 的 `min-width` 默认是 `auto`，即 **不小于内容固有宽度**；`<input>` 还自带 `size=20` 的固有宽度（约 170px）。三者相加超过 364px 卡宽，整行被撑到 48px，而这一串祖先都是 `overflow: visible`，于是逐层传到滚动容器。
+
+修法：给这 5 个 input 补 `min-w-0`（`px-2` 版 4 处、`px-2.5` 版 1 处）。实测 960 / 1340 / 1440 三档下登录反代 27 条 flex 行全部 `scrollWidth - clientWidth = 0`，整页横向溢出 0。
+
+#### 4.101.5 实测
+
+| 视口宽 | 切页峰值（修后） | 稳定后 | 12 页横向 |
+|---|---|---|---|
+| 960 | 0 | 0 | 全 0 |
+| 980 | 0 | 0 | — |
+| 1100 | 0 | 0 | — |
+| 1240 | 0 | 0 | — |
+| 1340 | 0 | 0 | — |
+
+- 「正在测量布局」占位帧：0 次（逐帧扫描 14 帧）。
+- 14 个模块全部正常渲染，栅格宽 679 / 699 / 819 / 959 / 1059，与 `main` 内容宽一致。
+- 1340 宽截图目视：Hero、核心指标五卡、请求吞吐趋势均正常，无横向滚动条。
+
+#### 4.101.6 构建基准（本节后）
+
+`python -X utf8 chkbt.py` → css block `77 .. 740` / issues 0 / total **1501**（Overview 里加了一段 11 行注释）。`npm run build` → 2254 modules / 7.22s；CSS `index-D5ha_1RZ.css` 81.48 kB（gzip 15.34，未变）；index JS `index-C_HlZ930.js` **381.55 kB**（gzip 115.53）；charts 449.09 / grid 211.66 / icons 42.26。`npx tsc --noEmit` 无输出。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
