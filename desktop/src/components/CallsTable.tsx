@@ -76,8 +76,23 @@ export function CallsTable({
         </tr>
       </thead>
       <tbody>
-        {rows.map((c, idx) => {
-          const rowKey = `${c.ts}-${c.gid}-${c.account}-${idx}`;
+        {rows.map((c) => {
+          /*
+           * 行身份：**绝不能用数组下标**。
+           *
+           * `/api/calls` 是「最新在前」（后端 `for c in guard.iter().rev()`），
+           * 每 3s 轮询一旦有新记录进来，它插在数组头部 → 所有行的 `idx` 整体后移
+           * → 用户展开的那一行会「跳」到位移后的另一条记录上，
+           * 「复制诊断 JSON」的已复制标记同理。属「拿位置当身份」类缺陷。
+           *
+           * 优先用后端持久化主键 `id`（`/api/calls/history` 带）；
+           * 实时窗口源没有 id，退化成内容组合键。理论上同秒同账号同模型的
+           * 重复记录会共享展开态，但那种记录在视觉上本就无法区分，可接受。
+           */
+          const rowKey =
+            c.id != null
+              ? 'c' + c.id
+              : `${c.ts}-${c.gid}-${c.account}-${c.model}-${c.req_model || ''}`;
           const expanded = expandedKey === rowKey;
           const proto = c.protocol ? PROTO_LABELS[c.protocol] || c.protocol : '';
           const reqM = c.req_model || c.model || '—';

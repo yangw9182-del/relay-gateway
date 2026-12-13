@@ -283,7 +283,7 @@ impl CallHistStore {
         let offset = p.offset as i64;
         let rows: Vec<Value> = {
             let sql = format!(
-                "SELECT ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd
+                "SELECT id,ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd
                  FROM call_history {where_sql} ORDER BY id DESC LIMIT {limit} OFFSET {offset}"
             );
             match conn.prepare(&sql) {
@@ -329,7 +329,7 @@ impl CallHistStore {
         let args = bind_refs(&binds);
         let limit = p.limit.clamp(1, 50_000) as i64;
         let sql = format!(
-            "SELECT ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd
+            "SELECT id,ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd
              FROM call_history {where_sql} ORDER BY id DESC LIMIT {limit}"
         );
         if let Ok(mut stmt) = conn.prepare(&sql) {
@@ -377,28 +377,33 @@ impl CallHistStore {
 
 fn row_to_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     Ok(json!({
-        "ts": r.get::<_, i64>(0)?,
-        "gid": r.get::<_, String>(1)?,
-        "provider": r.get::<_, String>(2)?,
-        "model": r.get::<_, String>(3)?,
-        "account": r.get::<_, String>(4)?,
-        "stream": r.get::<_, i64>(5)? != 0,
-        "ms": r.get::<_, i64>(6)?,
-        "ok": r.get::<_, i64>(7)? != 0,
-        "note": r.get::<_, String>(8)?,
-        "protocol": r.get::<_, String>(9)?,
-        "req_model": r.get::<_, String>(10)?,
-        "real_model": r.get::<_, String>(11)?,
-        "status": r.get::<_, i64>(12)?,
-        "ttft_ms": r.get::<_, i64>(13)?,
-        "prompt_tokens": r.get::<_, i64>(14)?,
-        "completion_tokens": r.get::<_, i64>(15)?,
-        "cached_tokens": r.get::<_, i64>(16)?,
-        "client_key": r.get::<_, String>(17)?,
-        "proxy": r.get::<_, String>(18)?,
-        "attempt": r.get::<_, i64>(19)?,
-        "err_kind": r.get::<_, String>(20)?,
-        "cost_usd": r.get::<_, f64>(21)?,
+        // §4.71：`id` 是 SQLite 的 AUTOINCREMENT 主键，稳定且单调。前端表格用它
+        // 当 `key`（展开行 / 已复制标记的身份），替换掉「数组下标」——
+        // 下标在「最新在前」的列表里每插一条就整体后移，展开状态会跳到别的行上。
+        // CSV 导出不加这一列（导出格式保持向后兼容，下游脚本按表头取列）。
+        "id": r.get::<_, i64>(0)?,
+        "ts": r.get::<_, i64>(1)?,
+        "gid": r.get::<_, String>(2)?,
+        "provider": r.get::<_, String>(3)?,
+        "model": r.get::<_, String>(4)?,
+        "account": r.get::<_, String>(5)?,
+        "stream": r.get::<_, i64>(6)? != 0,
+        "ms": r.get::<_, i64>(7)?,
+        "ok": r.get::<_, i64>(8)? != 0,
+        "note": r.get::<_, String>(9)?,
+        "protocol": r.get::<_, String>(10)?,
+        "req_model": r.get::<_, String>(11)?,
+        "real_model": r.get::<_, String>(12)?,
+        "status": r.get::<_, i64>(13)?,
+        "ttft_ms": r.get::<_, i64>(14)?,
+        "prompt_tokens": r.get::<_, i64>(15)?,
+        "completion_tokens": r.get::<_, i64>(16)?,
+        "cached_tokens": r.get::<_, i64>(17)?,
+        "client_key": r.get::<_, String>(18)?,
+        "proxy": r.get::<_, String>(19)?,
+        "attempt": r.get::<_, i64>(20)?,
+        "err_kind": r.get::<_, String>(21)?,
+        "cost_usd": r.get::<_, f64>(22)?,
     }))
 }
 

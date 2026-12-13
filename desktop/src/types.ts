@@ -21,6 +21,12 @@ export interface GatewayInfo {
 }
 
 export interface CallItem {
+  /**
+   * SQLite `call_history` 的 AUTOINCREMENT 主键，**只有 `/api/calls/history`
+   * （持久化源）带这个字段**；`/api/calls`（内存实时窗口）没有，故为可选。
+   * 表格拿它当行身份（展开/已复制），比「数组下标」稳定 —— 见 CallsTable 注释。
+   */
+  id?: number;
   ts: number;
   gid: string;
   model: string;

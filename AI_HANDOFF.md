@@ -7815,6 +7815,250 @@ window.addEventListener('focus', wake);
   副屏、但不是活动窗口时）。若发现它恒定返回 `true`，这一档就退化成不降频，
   需要改成 `window.blur`/`focus` 自己维护布尔标志。
 
+## 4.71 调用记录表格：把「数组下标」当行身份（优先级 3 查 bug）
+
+这一节和 §4.68 是**同一个错误的两次出现**，只是换了层：
+
+- §4.68：把「代码算出来的 `minW`/`minH`」存进存档 → 代码改了老用户看不到；
+- §4.71：把「数组下标」当行身份 → 列表一插新数据，所有状态整体错位。
+
+两者都违反同一条：**身份必须来自内容或后端主键，绝不能来自位置。**
+
+### 4.71.1 缺陷
+
+`desktop/src/components/CallsTable.tsx` 原第 79-80 行：
+
+```tsx
+{rows.map((c, idx) => {
+  const rowKey = `${c.ts}-${c.gid}-${c.account}-${idx}`;
+```
+
+`rowKey` 同时被两个状态当身份用：
+
+| 状态 | 声明 | 作用 |
+|---|---|---|
+| `expandedKey` | `useState<string \| null>(null)` | 哪一行的「诊断详情」是展开的 |
+| `copiedKey` | `useState<string \| null>(null)` | 哪一行的「复制诊断 JSON」刚被点过（1.5s 后复位） |
+
+`/api/calls` 的顺序是**最新在前**（`crates/gw-api/src/admin.rs:331`
+`for c in guard.iter().rev()`）。Logs 页的 calls 标签每 3 秒轮询一次：
+
+```tsx
+return startPolling(() => void loadCalls(), 3000);   // §4.70 之后的形态
+```
+
+只要这 3 秒里来了一条新调用，它就被插在数组**头部** → 原来第 0 行变第 1 行、
+第 5 行变第 6 行……**每一行的 `idx` 都整体后移 1**。于是：
+
+- 用户展开的那条诊断，`expandedKey` 还停在旧值 `ts-gid-acct-5`，但 `idx=5` 现在
+  是**另一条记录** → 展开框跳到了别人身上；
+- 同理「已复制」的高亮会闪到相邻行。
+
+数据越活跃，这个错位越频繁。用户在跑流量时几乎必然看到。
+
+三处调用点共享受益（都渲染同一个 `CallsTable`）：
+
+| 调用点 | 场景 | 严重度 |
+|---|---|---|
+| `pages/Logs.tsx:520` | calls 标签，3s 自动轮询 | 最严重（持续刷新） |
+| `pages/CallHistory.tsx:409` | 分页 / 手动刷新 | 中（换页也会错位） |
+| `components/overview/CallsModule.tsx:52` | 首页「最近调用」小卡 | 低（条数少） |
+
+### 4.71.2 后端本来就有稳定主键，只是没回传
+
+`crates/gw-api/src/callhist.rs` 建表时就是自增主键：
+
+```sql
+CREATE TABLE IF NOT EXISTS call_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ...
+)
+```
+
+但 `row_to_json()` 只取了 22 个业务列，**没把 `id` 回给前端**。于是前端手里
+唯一「看起来能当 key」的东西就是下标。
+
+**改法**：两条 SELECT 在 `SELECT ` 后插 `id,`，`row_to_json` 索引整体 +1。
+
+`calls_list()`（原 L286）与 `export_csv()`（原 L332）的列清单**逐字相同**，
+所以两处都要改，否则 `export_csv` 会因列错位读出垃圾数据：
+
+```rust
+"SELECT id,ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd
+ FROM call_history {where_sql} ORDER BY id DESC LIMIT {limit} OFFSET {offset}"
+```
+
+`row_to_json()` 全文（新形态）：
+
+```rust
+fn row_to_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        // §4.71：`id` 是 SQLite 的 AUTOINCREMENT 主键，稳定且单调。前端表格用它
+        // 当 `key`（展开行 / 已复制标记的身份），替换掉「数组下标」——
+        // 下标在「最新在前」的列表里每插一条就整体后移，展开状态会跳到别的行上。
+        // CSV 导出不加这一列（导出格式保持向后兼容，下游脚本按表头取列）。
+        "id": r.get::<_, i64>(0)?,
+        "ts": r.get::<_, i64>(1)?,
+        "gid": r.get::<_, String>(2)?,
+        "provider": r.get::<_, String>(3)?,
+        "model": r.get::<_, String>(4)?,
+        "account": r.get::<_, String>(5)?,
+        "stream": r.get::<_, i64>(6)? != 0,
+        "ms": r.get::<_, i64>(7)?,
+        "ok": r.get::<_, i64>(8)? != 0,
+        "note": r.get::<_, String>(9)?,
+        "protocol": r.get::<_, String>(10)?,
+        "req_model": r.get::<_, String>(11)?,
+        "real_model": r.get::<_, String>(12)?,
+        "status": r.get::<_, i64>(13)?,
+        "ttft_ms": r.get::<_, i64>(14)?,
+        "prompt_tokens": r.get::<_, i64>(15)?,
+        "completion_tokens": r.get::<_, i64>(16)?,
+        "cached_tokens": r.get::<_, i64>(17)?,
+        "client_key": r.get::<_, String>(18)?,
+        "proxy": r.get::<_, String>(19)?,
+        "attempt": r.get::<_, i64>(20)?,
+        "err_kind": r.get::<_, String>(21)?,
+        "cost_usd": r.get::<_, f64>(22)?,
+    }))
+}
+```
+
+**索引必须整体 +1，一个都不能漏。** 这类「在一个固定下标列表前面插一列」的
+改动，漏一个就是「字段悄悄错位」——类型恰好都对得上时（比如两个相邻的
+`String`）编译期完全不会报错，运行期只是把 A 显示成 B。改完这里之后
+`cargo test -p gw-api` 是必要的，不是可选的。
+
+### 4.71.3 为什么 CSV 故意不加 `id`
+
+`export_csv()` 用的也是同一个 `row_to_json`，也就是说导出的每一行**数据里**
+已经带上了 `id`。但 CSV 的表头字符串是手写死的 22 列、`csv_line()` 按 key 取值：
+
+```rust
+let mut out = String::from(
+    "ts,time,gid,provider,model,account,stream,ms,ok,status,protocol,req_model,real_model,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd,note\n",
+);
+```
+
+`csv_line(&r)` 从 `r` 里按名字取字段，所以**多出一个 `id` 不会被误写进 CSV**。
+这是刻意保持的：导出格式是给下游脚本消费的，加一列会让所有按下标切分的
+外部脚本错位。如果以后真要导出 `id`，那是「新增一版导出格式」的事，
+不该顺手混进这次修复里。
+
+### 4.71.4 前端：`id` 可选，因为有两个数据源
+
+`desktop/src/types.ts` 的 `CallItem` 加：
+
+```ts
+export interface CallItem {
+  /**
+   * SQLite `call_history` 的 AUTOINCREMENT 主键，**只有 `/api/calls/history`
+   * （持久化源）带这个字段**；`/api/calls`（内存实时窗口）没有，故为可选。
+   * 表格拿它当行身份（展开/已复制），比「数组下标」稳定 —— 见 CallsTable 注释。
+   */
+  id?: number;
+  ts: number;
+  ...
+```
+
+为什么不给实时窗口也补 `id`：`/api/calls` 走的是
+`crates/gw-api/src/admin.rs::call_to_json()`，数据源是**内存里的
+`VecDeque<CallRecord>`**，`CallRecord` 定义在
+`crates/gw-runtime/src/state.rs:421` —— 那个文件是硬约束里的禁改文件，
+而且内存环形队列本来就没有「持久身份」这个概念（条目会被覆盖）。
+给内存记录硬造一个 id 只会增加一种「看起来稳定其实会变」的假标识。
+
+所以前端写成两级：
+
+```tsx
+{rows.map((c) => {
+  /*
+   * 行身份：**绝不能用数组下标**。
+   *
+   * `/api/calls` 是「最新在前」（后端 `for c in guard.iter().rev()`），
+   * 每 3s 轮询一旦有新记录进来，它插在数组头部 → 所有行的 `idx` 整体后移
+   * → 用户展开的那一行会「跳」到位移后的另一条记录上，
+   * 「复制诊断 JSON」的已复制标记同理。属「拿位置当身份」类缺陷。
+   *
+   * 优先用后端持久化主键 `id`（`/api/calls/history` 带）；
+   * 实时窗口源没有 id，退化成内容组合键。理论上同秒同账号同模型的
+   * 重复记录会共享展开态，但那种记录在视觉上本就无法区分，可接受。
+   */
+  const rowKey =
+    c.id != null
+      ? 'c' + c.id
+      : `${c.ts}-${c.gid}-${c.account}-${c.model}-${c.req_model || ''}`;
+```
+
+两个细节：
+
+1. **`'c' + c.id` 前缀不是多余的。** 数字 id 和内容组合键是两种形态，
+   加前缀避免「数字被隐式转字符串后与某条内容键撞车」这种理论上存在的情况，
+   读代码时也一眼能看出这行走的是哪条分支。
+2. **退化键去掉了原来的 `idx`，换成 `model` / `req_model`。** 宁可接受
+   「同秒同账号同模型的重复记录共享展开态」（这种记录在表格里长得一模一样，
+   用户本来也分不清哪行是哪行），也不能接受「所有行都错位」。
+
+### 4.71.5 验收
+
+```
+cargo check -p gw-api            → EXIT=0（首次 4m52s，二次 3m35s）
+cargo test  -p gw-api            → 54 passed; 0 failed; 0 ignored
+cd desktop && npm run build      → EXIT=0, built in 11.28s
+                                   index-*.js 370.99 kB (gzip 110.15)
+                                   css 72.46 / charts 449.09 / grid 211.66 / icons 42.26 不变
+gw-cli.exe check      --listen 127.0.0.1:8799 → 配置 OK：16532 组，3230 个模型名，入口密钥 已设置
+gw-cli.exe roundtrip  --listen 127.0.0.1:8799 → 往返差异 0 处
+```
+
+dev 页 reload 后 14 块布局与 §4.70 基线**逐块一致，零回归**：
+
+```
+控制总览 519x180 y138      核心指标 519x180 y328
+请求吞吐趋势 298x370 y518   健康度与出口 209x370 y518
+站点分级与活 254x408 y898   高速主力站点 253x408 y898
+最近调用 298x294 y1316      客户端接入凭 209x294 y1316
+签到概览 165x332 y1620      模型热度 165x332 y1620      失败诊断 165x332 y1620
+常用运维 519x218 y1962      免费模型 254x294 y2190      成本估算 253x294 y2190
+```
+
+### 4.71.6 方法论：React `key` 与「状态身份」是同一件事
+
+这一节真正值得记住的是一条通用判据：
+
+> **凡是拿来做 `key` 或存进 state 当「选中目标」的东西，必须是
+> 「同一条数据在两次刷新之间保持不变」的值。**
+
+按可靠程度排序：
+
+| 来源 | 可靠度 | 例 |
+|---|---|---|
+| 后端主键（自增 id / uuid） | 最高 | `call_history.id` |
+| 业务唯一键 | 高，但要有唯一约束保证 | `(gid, account)` |
+| 内容组合键 | 中：内容一变就换身份；重复内容会合并 | `${ts}-${gid}-${model}` |
+| 数组下标 | **不可用** | 列表头部插入即全员错位 |
+| `Math.random()` / `Date.now()` | **不可用**：每次渲染都换身份，等于每次全量重挂载 | — |
+
+再补一条**排查手势**：如果一个状态「偶尔跳到别的行上」「刷新后高亮乱闪」
+「展开的内容对不上」，第一反应就该去看那一行的 `key` 是怎么拼的。
+这类 bug 不会报错、不会崩，只会「看着不对劲」——正是用户口中
+「看着很别扭」的一个来源。
+
+同族的其他潜在目标（本轮没改，先记下）：
+
+- 任何 `rows.map((x, i) => key={i})` 的列表（全仓搜 `key={i}` / `key={idx}`）；
+- 任何 `useState` 里存「第几条」而不是「哪一条」的地方；
+- `useEffect` 依赖里写 `arr.length` 而不是具体内容的地方。
+
+### 4.71.7 工具坑
+
+- 在一个「固定下标列表」前面插列后，`cargo check` 只保类型兼容，
+  **不保字段对得上**。相邻两个同类型字段错位是静默的，一定要跑 test。
+- `cargo check` 两次连跑时，第二次会等 build dir 的文件锁（`Blocking waiting
+  for file lock`），属正常串行，不是卡死。
+- 量前端布局回归时用 `location.reload()` + 等 2800ms 再量，且**只比 `w×h` 与
+  相对顺序**，不要比绝对 `top`（受滚动位置影响）。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
