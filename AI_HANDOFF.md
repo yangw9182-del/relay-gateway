@@ -7506,6 +7506,156 @@ desktop\package-lock.json                  2 处
 - `browser.evaluate` 里能用 `new Promise(res => setTimeout(res, 2800))` 等布局稳定，
   但整个 evaluate 有 60s 上限；11 档扫描要拆成多次调用。
 
+## 4.69 v0.2.13 发版：布局连续性五层修复的集中交付
+
+§4.61 到 §4.68 累积了 8 个小节、5 个不同层面的缺陷（批量落盘、列数固定、头高恒定、
+残缺行、正文居中、存档结论覆盖、预设丢布局）。这一轮把它们整体发出去，
+并把「本机覆盖安装 + 门槛复核」的全链路再走一遍，确认没有回归。
+
+### 4.69.1 版本号五处同步
+
+**这是发版最容易漏的一步**：项目里版本号散在 5 个文件、共 11 处，
+漏一处就会出现「安装包显示 0.2.13、`/api/health` 还是 0.2.12」这种自相矛盾。
+
+| 文件 | 处数 | 形态 |
+|---|---|---|
+| `Cargo.toml` | 1 | `version = "0.2.13"`（workspace 的 `[workspace.package]`） |
+| `Cargo.lock` | 6 | `name = "gw-xxx"` 后紧跟的 `version = "0.2.13"` |
+| `crates\gw-desktop\tauri.conf.json` | 1 | `"version": "0.2.13"` |
+| `desktop\package.json` | 1 | `"version": "0.2.13"` |
+| `desktop\package-lock.json` | 2 | 根 package 与 `packages[""]` 各一处 |
+
+`README.md` 里**没有**版本号，发版不需要动它。
+
+**处数校验是必须的**，不是为了炫技：`Cargo.lock` 里同时存在大量依赖版本，
+`desktop\package-lock.json` 里还有 `tinyglobby ^0.2.11` 这种「看起来像本版本号」的
+依赖声明。朴素的字符串替换很容易把 `0.2.12` 换成 `0.2.13` 的同时漏掉或误伤，
+所以 `bump0213.py` 的 `PLAN` 是「文件 + 精确片段 + 期望处数」三元组，
+处数不符就整体不写。
+
+### 4.69.2 发版链路（全部走 REST，不碰 git push）
+
+| 步骤 | 工具 | 结果 |
+|---|---|---|
+| 版本号同步 | `bump0213.py` | 5 个文件全 OK，`VERIFY OK` |
+| 生成推送 spec | `mkspec_rel_0213.py` | `spec_rel_0213.json` |
+| 本地提交 | `git commit` | **`a831786`** `chore(release): v0.2.13` |
+| 推送到 main | `push_api.py` | **`10330c01533b1fd7c19bbe0ec75d49949512e410`** |
+| 等 CI | `ci430.py` | **run #123**（49087260819）success |
+| 打 annotated tag | `tag0213.py` | tag object **`bcd588417b4f404bc643c08bb857d98b0b5918a2`** |
+| tag 触发构建 | — | **run #124**（49088038588）success |
+| 下载资产 | `dl_asset.py v0.2.13` | **Release id 480231479** |
+
+`tag0213.py` 的两个关键点（沿用 `tag0212.py`）：
+
+1. **必须先 `POST /git/tags` 造 tag object，再 `POST /git/refs` 指过去。**
+   直接 `POST /git/refs` 带 `{"ref":"refs/tags/v0.2.13","sha":"<commit>"}` 会创建
+   **轻量 tag**，而 `softprops/action-gh-release` 对轻量 tag 的行为与 annotated 不同
+   （拿不到 tagger 信息，Release 的 author/时间会退化成 commit 的）。
+2. **`paths-ignore` 对 tag 推送不生效。** `build.yml` 的 `on.push` 同时列了
+   `branches: [main]` 与 `tags: ['v*']`，而 `paths-ignore` 挂在 push 上——
+   GitHub 只在「分支推送」时评估路径过滤，tag 推送**必然**触发完整构建。
+   这正是我们要的：打 tag 就是要出安装包。
+
+### 4.69.3 资产字节对照（v0.2.12 → v0.2.13）
+
+| 产物 | v0.2.12 | v0.2.13 | 变化 |
+|---|---|---|---|
+| `relay-gateway-*-windows-x64.zip` | 31,389,692 B | **31,421,138 B** | +31,446 |
+| `RelayGateway-*-Setup.exe` | 14,566,052 B | **14,580,508 B** | +14,456 |
+| `relay-gateway.exe` | 20,201,984 B | **20,222,464 B** | +20,480 |
+| `gw-cli.exe` | 15,695,360 B | **15,707,648 B** | +12,288 |
+
+体积小幅增长全部来自前端 JS/CSS（§4.63~§4.68 的注释与规则），Rust 侧
+只有 §4.61 的 `upsert_many` 与 `MAX_BULK_ITEMS` 两处小改动。
+
+### 4.69.4 本机覆盖安装（**这是最容易出事的一步**）
+
+安装脚本 `inst0213.py` 停旧实例用的是**双条件精确匹配**：
+
+```powershell
+Get-CimInstance Win32_Process |
+  Where-Object {
+    $_.CommandLine -match '--port\s+8788' -and
+    $_.ExecutablePath -like '*\Programs\RelayGateway\*'
+  }
+```
+
+为什么必须是两个条件：
+
+- **只按端口匹配**：8787 上也跑着同一个 exe（生产的 Python 版不叫这个名，
+  但用户可能同时开了两个 rust 实例），端口号本身不足以定位到「要替换的那一个」。
+- **只按进程名匹配**：用户可能开着 `gw-cli.exe` 在做 check/roundtrip（它们名字不同，
+  但同目录还有 `relay-gateway.exe` 的调试实例），会误杀。
+- **必须显式排除 8787 的 pid 9916**（那是生产的 Python 网关，与本项目无关，
+  杀了会直接影响用户线上流量）。脚本跑完固定打印 `remaining listeners`，
+  亲眼确认 `port=8787 pid=9916 name=python` 还在。
+
+实测：
+```
+stopping pid=19156 :: "...\Programs\RelayGateway\relay-gateway.exe" --port 8788
+stopped
+--- remaining listeners ---
+port=8787 pid=9916 name=python          ← 未动
+installer rc=0 elapsed=3.2s
+```
+
+**`/S` 静默安装器装完不会自启**，必须手动拉起，且要用 detached：
+
+```python
+subprocess.Popen([exe, '--port', '8788'], creationflags=0x00000008)  # DETACHED_PROCESS
+```
+
+用普通 `Popen` 的话，Python 脚本退出时子进程会被一起带走（Windows 的 job object 语义），
+表现为「装完能用、脚本一结束服务就没了」——很容易被误判成安装失败。
+
+### 4.69.5 装完的验收四项
+
+```
+800×?  8788 pid=15796  name=relay-gateway  ws=397312
+GET /api/health → 200 {"ok":true,"engine":"rust","version":"0.2.13","uptime_ms":13365,...}
+.\target\release\gw-cli.exe check --listen 127.0.0.1:8799
+  → 配置 OK：16532 组，3230 个模型名，入口密钥 已设置    EXIT=0
+.\target\release\gw-cli.exe roundtrip --listen 127.0.0.1:8799
+  → 往返差异 0 处                                      EXIT=0
+```
+
+**空载 WS 从 475,136 B 降到 397,312 B**（-77,824 B）。这一项是「功耗」这条线的
+长期指标：§4.58 摘掉常驻 backdrop-blur、§4.59 补定时器清理、§4.63~§4.66 把
+`auto-fit` 的反复重排消掉、§4.67 的 `margin:auto` 让容器不再需要额外测量——
+每一项都不起眼，叠起来就是 16% 的常驻内存下降。
+
+门槛是 ≤ 6,115,328 B，当前只用了 **6.5%**。
+
+### 4.69.6 发版这一步真正容易错的地方（复盘）
+
+1. **`/S` 装完不自启。** 第一反应是「安装器失败了」，实际是设计如此。
+2. **不 detached 的 Popen 会被一起回收。** 见 4.69.4。
+3. **端口号不足以定位进程。** 必须再加可执行文件路径。
+4. **`Cargo.lock` 的版本处处数会变。** 这次是 6 处（5 个 gw-* crate + workspace），
+   下次加 crate 就变 7 处——所以处数校验要按「实际扫描结果」更新，不能照抄上一版。
+5. **纯 .md 提交不触发 CI**（`paths-ignore: **.md`），所以发版验收回填文档
+   不会白跑一次构建；但**打 tag 必然触发**，两者不要混为一谈。
+
+### 4.69.7 当前基准（下一轮开工先核对）
+
+- 远端 main = `10330c01533b1fd7c19bbe0ec75d49949512e410`（CI #123 success，run 49087260819）
+- tag `v0.2.13` → tag object `bcd588417b4f404bc643c08bb857d98b0b5918a2`；CI #124 success（run 49088038588）
+- Release id **480231479**；资产 31,421,138 B / 14,580,508 B
+- 本地 HEAD = `a831786`；版本号 0.2.13
+- **8788 运行中 pid 15796（version 0.2.13，空载 WS 397,312 B）**
+- **8787 pid 9916（python）全程未动**
+- 门槛全过：check `配置 OK：16532 组，3230 个模型名，入口密钥 已设置` / roundtrip `往返差异 0 处`
+
+### 4.69.8 下一轮的技术候选（按价值排序）
+
+| 候选 | 位置 | 为什么值得看 |
+|---|---|---|
+| 全局 CORS `Any` | `crates/gw-api/src/lib.rs:214-219` | 已有 `security_guard` + Host 同源双防线，但 `Any` 本身是宽口径；改成显式白名单能收紧到「只有本机 WebView 与已知面板域」 |
+| HMAC `expect` | `crates/gw-api/src/protocols_ext.rs:733` | 实际不会 panic（上游已保证长度），但改它要动返回类型；属「正确性可证但形态不干净」 |
+| 模块正文 slack 偏大 | `desktop/src/pages/Overview.tsx` | §4.67 已把 top/bot 拉平，但「请求吞吐趋势」313px 正文里内容仍只 289px（差 24px），属图表自身留白，需判断是设计还是浪费 |
+| 新一轮性能热点 | 全仓 | §4.61~§4.68 之后未重新扫过；建议重跑 `scan_task.py` / `scan_perf.py` 看有没有新增 |
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
