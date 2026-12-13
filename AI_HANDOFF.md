@@ -9430,6 +9430,95 @@ iframe 探针（1340 窗口）在 `.rg-tele` 上手动 toggle `rg-tele-off`：
   真要区分得让 `App.tsx` 记住「曾经有过 stats」，改动面大于收益，暂不做。
 - `rg-tele-off` 只用在内联状态卡，没有做成通用工具类。
 
+### 4.86 成本估算卡在 1340~1520 差 3~5px 就出滚动条
+
+#### 4.86.1 发现方式
+
+把首页 14 个 `.react-grid-item` 全扫一遍，逐个读 `.rg-mbody` 的
+`scrollHeight - clientHeight`：
+
+| 模块 | 正文 clientH | 正文 scrollH | 溢出 |
+|---|---|---|---|
+| 请求吞吐趋势 / 健康度 / 站点分级 / 高速主力 / 最近调用 / 客户端接入 / 签到概览 / 模型热度 / 失败诊断 / 常用运维 / 免费模型 / 核心指标 | — | — | 0 |
+| **成本估算** | 237 | **240** | **3** |
+
+多窗口扫描后定位到区间：960 / 1024 / 1100 / 1200 / 1280 都正常；
+**1340 溢 3px、1440 溢 5px、1520 溢 5px**；1680 以上恢复正常
+（四宫格从 2×2 变 1×4，格高从 107.2 掉到 49.6，一下子多出 57px）。
+
+#### 4.86.2 根因
+
+正文是 `space-y-3` 的垂直堆叠，高度构成：
+
+1. 大数字 `rg-fluid-num` —— **33px**（撞了 §4.84 新公式的上限）
+2. 汇率行 `mt-1 font-mono rg-t-sm` —— 15.7px
+3. 12px 间距
+4. 四宫格 `grid rg-grid-2 gap-2`（2×2）—— **107.2px**
+5. 12px 间距
+6. 页脚 `border-t pt-2` —— 25px
+7. 上下内边距 `p-4` —— **32px**
+
+合计 240~242px，而 `.rg-mbody` 只有 237px。差额全在 `p-4` 的 32px 里。
+
+注意 **`.rg-fluid-num` 在这张卡里直接撞上限**：它不是 `.rg-fluid-card`，
+容器是 523px 宽的 `.react-grid-item`，`11.8cqi` 换算 61px，永远被 33px 截断。
+这是 §4.84 把字号放大后的副作用 —— 首页凡是「非 KPI 卡但用了 rg-fluid-num」
+的模块都要重新核一遍正文高度预算。
+
+#### 4.86.3 修法
+
+`desktop/src/components/overview/ExtraModules.tsx` 的 `CostModule`：
+
+```
+bodyClass="p-4"  →  bodyClass="px-4 py-3"
+```
+
+纵向内边距 16 → 12，省 8px，余量变 4~6px。不用动字号、不用动宫格间距。
+`.rg-mbody` 的「首尾子元素 margin: auto」会把这点余量上下均分，
+视觉上反而更居中，不会顶到头部。
+
+#### 4.86.4 验证（11 档全 0）
+
+960 / 1024 / 1100 / 1200 / 1280 / 1340 / 1440 / 1520 / 1680 / 1920 / 2560
+十一档逐档扫描，**14 个模块的 `rg-mbody` 溢出全部为 0**，
+没有把别的卡弄出滚动条。
+
+#### 4.86.5 代理出口池「冷却中出口」表：不是缺陷
+
+`Pool.tsx` L366 的 `max-w-[260px]` 曾被列为待修项。实测（手工把整段表格
+DOM 复制到 main 顶部，因为当前 `data.blocked` 为空不渲染）：
+
+- 960 窗口：表 734.4px / 容器 734px / **溢出 0**；列宽 356.1 / 74.2 / 93.1 / 108.2 / 102.8
+- 首列 `max-w` 逐个试 200 / 220 / 240 / 260 / 300，列宽恒定 **356.1** ——
+  再次确认 `max-w` 在 `table-layout: auto` 的首列上无效
+- 主表（活跃出口节点）960 / 1024 / 1340 三档 `tw` = 668.8 / 732.8 / 1048.8，溢出全 0
+
+结论：这张表只有 5 列，总宽天然小于容器，`max-w` 无效但**无害**。
+**此项从待办清单移除。**
+
+#### 4.86.6 构建
+
+`cd desktop && npm run build`：2254 modules / 7.89s
+- `index-BHvYKpkn.css` 79.10 kB（gzip 14.93）—— 未变（只改了 TSX 里的类名）
+- `index-BsuCP3ng.js` **375.65 kB**（gzip 112.50）
+- charts 449.09 / grid 211.66 / icons 42.26 未变
+- `chkbt.py`：`css block lines 77 .. 642 / issues 0 / total lines 1301`
+
+#### 4.86.7 复用方法
+
+`.rg-mbody` 纵向溢出扫描值得每改一轮布局就跑一次：
+
+```js
+[...document.querySelectorAll('.react-grid-item')].forEach((it, i) => {
+  const b = it.querySelector('.rg-mbody');
+  if (b && b.scrollHeight > b.clientHeight + 1)
+    console.log(i, it.querySelector('.rg-mhead h3')?.textContent.trim(),
+                b.scrollHeight - b.clientHeight);
+});
+```
+
+它比截图快得多，而且能抓到「只差 3px、肉眼几乎看不出但确实有滚动条」这类问题。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
