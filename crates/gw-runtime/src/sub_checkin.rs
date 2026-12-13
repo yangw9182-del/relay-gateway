@@ -30,6 +30,20 @@ const TRAE_CLAIM_URL: &str = "https://api.trae.cn/trae/api/v2/ug/checkin_credits
 
 const QODER_OPEN_API_BASE: &str = "https://openapi.qoder.com.cn";
 
+/// 签到/活动接口响应体的读取上限。
+///
+/// 这几个站（WorkBuddy / Qoder / CodeArts）都是**第三方**，响应体大小不可控：
+/// `reqwest::Response::text()` / `json()` 不设上限，遇到异常回包（错误页、
+/// 被劫持的 HTML、或干脆无限流）会把进程撑爆。签到类响应正常只有几 KB，
+/// 1 MiB 已经宽裕到不可能误伤。
+const MAX_CHECKIN_BODY: usize = 1024 * 1024;
+
+/// 限长读取签到接口正文（超限截断），失败时返回空串以保持调用方原有降级语义。
+async fn read_checkin_text(resp: reqwest::Response) -> String {
+    let raw = crate::upstream::read_limited(resp, MAX_CHECKIN_BODY).await;
+    String::from_utf8_lossy(&raw).into_owned()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CheckinActivitiesConfig {
@@ -198,7 +212,7 @@ async fn wb_http_json(
     match req.send().await {
         Ok(resp) => {
             let st = resp.status().as_u16();
-            let raw = resp.text().await.unwrap_or_default();
+            let raw = read_checkin_text(resp).await;
             let parsed = serde_json::from_str::<Value>(&raw).ok();
             (st, parsed, raw)
         }
@@ -915,7 +929,7 @@ async fn run_qoder(
     let (st_list, b_list, raw_list) = match req.send().await {
         Ok(resp) => {
             let st = resp.status().as_u16();
-            let raw = resp.text().await.unwrap_or_default();
+            let raw = read_checkin_text(resp).await;
             let parsed = serde_json::from_str::<Value>(&raw).ok();
             (st, parsed, raw)
         }
@@ -1010,7 +1024,7 @@ async fn run_qoder(
         let (cst, cb, craw) = match creq.send().await {
             Ok(resp) => {
                 let st = resp.status().as_u16();
-                let raw = resp.text().await.unwrap_or_default();
+                let raw = read_checkin_text(resp).await;
                 let parsed = serde_json::from_str::<Value>(&raw).ok();
                 (st, parsed, raw)
             }
@@ -1174,7 +1188,7 @@ async fn run_codearts(
     let (st, b_opt, raw) = match req.send().await {
         Ok(resp) => {
             let st = resp.status().as_u16();
-            let raw = resp.text().await.unwrap_or_default();
+            let raw = read_checkin_text(resp).await;
             (st, serde_json::from_str::<Value>(&raw).ok(), raw)
         }
         Err(e) => (0, None, e.to_string()),
@@ -1262,7 +1276,9 @@ async fn run_codearts(
                 for (k, v) in ch { r = r.header(&k, v); }
                 if let Ok(resp) = r.body(payload).send().await {
                     let cst = resp.status().as_u16();
-                    let cb: Value = resp.json().await.unwrap_or(Value::Null);
+                    // 原为 resp.json()（body 无上限），改为限长读取后再解析。
+                    let craw = read_checkin_text(resp).await;
+                    let cb: Value = serde_json::from_str(&craw).unwrap_or(Value::Null);
                     let cc = cb.get("code").and_then(Value::as_i64).unwrap_or(-1);
                     if (200..300).contains(&cst) && cc == 0 {
                         did_success = true;

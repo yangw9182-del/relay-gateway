@@ -3252,7 +3252,9 @@ pub async fn verify_group_key(
             let err_txt = if ok {
                 format!("Chat 实测通过（HTTP {code}）")
             } else {
-                let raw = resp.text().await.unwrap_or_default();
+                // 只取前 120 字做提示，但读取本身要限长：有些站点 5xx 会回整页 HTML。
+                let raw = gw_runtime::upstream::read_limited(resp, 64 * 1024).await;
+                let raw = String::from_utf8_lossy(&raw);
                 let short: String = raw.chars().take(120).collect();
                 format!("HTTP {code}：{short}")
             };
@@ -3533,7 +3535,10 @@ pub async fn proxy_test(
         match resp {
             Ok(r) => {
                 let status = r.status().as_u16();
-                let text = r.text().await.unwrap_or_default();
+                // 出口探测目标（ipinfo / ip-api / cloudflare trace）不可控，正文限长 64 KiB：
+                // 后面既要 parse_trace_fields 又要 serde_json 解析，所以不能只截 160 字。
+                let raw = gw_runtime::upstream::read_limited(r, 64 * 1024).await;
+                let text = String::from_utf8_lossy(&raw);
                 let (mut ip, mut loc, mut colo) = parse_trace_fields(&text);
                 if ip.is_none() {
                     if let Ok(j) = serde_json::from_str::<Value>(&text) {

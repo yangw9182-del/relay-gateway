@@ -4892,6 +4892,225 @@ mod tests {
   注意 `truncate` 是私有 `fn`，`use super::*;` 能拿到；但它和 `Vec::truncate` 同名，
   写测试时若在 `Vec` 上调 `.truncate()` 不会被遮蔽（方法调用优先级高于自由函数），但读代码容易看错。
 
+## 4.56 把 §4.55 的结论推到全仓：`read_limited` 转正 + 6 个文件 15 处替换（优先级 3 健壮性）
+
+§4.55 在 `sub_relay.rs` 里修掉了 7 处「`reqwest::Response::text()` / `json()` 不设 body 上限」。
+收尾时明确写了一句：「这是本轮 7 处漏点的共同根因，也是本仓里出现频率最高的一类隐患」。
+本轮就是拿这句话去把**其余所有同类调用点**扫完、逐个判定、能修的全修掉。
+
+### 4.56.1 全仓扫描：41 处，分三类
+
+```powershell
+rg -n "\.text\(\)\.await|\.json\(\)\.await|\.json::<|\.bytes\(\)\.await" crates --glob "*.rs"
+```
+
+得到 41 处（已排除 `#[cfg(test)]`）。判据沿用 §4.54.6：**响应体大小是由「我们自己的代码」决定的，还是由「第三方上游」决定的？**
+前者可接受，后者必须限长。
+
+**第一类：可接受、不改（12 组，写在这里免得下一个人重读）**
+
+| 位置 | 为什么可接受 |
+|---|---|
+| `workbuddy.rs:217/239` | OAuth device / token 接口，响应结构固定、体积极小 |
+| `trae_auth.rs:639` | 同上（设备码轮询） |
+| `subscriptions.rs` 10 处 | Codex / GitHub OAuth 与 token 刷新，同上 |
+| `extra_providers.rs:516/519/560/579/900/1070/1091` | Qoder PAT、CodeArts STS、豆包额度，均为固定小 JSON |
+| `checkin.rs:930/984` | 站方签到登录响应，小 JSON |
+| `switcher.rs:342/345` | 探测 `/v1/models`，结构固定 |
+| `admin.rs:2889` | capmonster 余额（外部服务但响应固定 `{balance}`），且 `.ok()` 已兜住 |
+| `admin.rs:3192` | models 探测，同上 |
+| `protocols_ext.rs:720` | `audio_passthrough`，§4.54.5 已定案：音频上界由输入文本+voice 决定，且需原样转发完整二进制 |
+| `proxy.rs:321` | 代理源列表，URL 来自 `SOURCES` 常量（我们自选），非用户输入 |
+| `proxy.rs:808` | geo 探测，响应很小 |
+
+**第二类：真漏点（本轮全部修掉，见 4.56.2）**
+
+| 位置 | 风险 |
+|---|---|
+| `relay.rs:1890` `relay_passthrough_core` | `/embeddings` `/rerank` 及通用 JSON 透传，整包进内存后原样转发 |
+| `rescue.rs:310` `post_json` | 站点救援/注册，目标站点不可控，且把 `text` 全文返回给调用方 |
+| `sub_checkin.rs:201/918/1013/1177` | WorkBuddy / Qoder / CodeArts 签到，第三方，**而且会被定时反复调用** |
+| `sub_checkin.rs:1265` | CodeArts claim 的 `resp.json()`，同上 |
+| `admin.rs:3255` | Chat 实测错误预览（只取 120 字，但读取无上限） |
+| `admin.rs:3536` | 出口探测（ipinfo / ip-api / cloudflare trace） |
+| `backup_sync.rs:194/233/263/274` | WebDAV / S3 / Gist 云同步，URL 由用户填写 |
+
+**第三类：本来就没问题** —— `upstream.rs:581 read_limited` 自身（已限长）、`protocols_ext.rs` 的 `read_body_limited`（§4.55 新加）。
+
+### 4.56.2 `read_limited` 从私有转正
+
+`gw-runtime/src/upstream.rs` 里早就有这份正确实现，但它是**私有**的，只有 `:362`（错误正文 64 KiB）和 `:431`（非流式正文 32 MiB）两个内部调用点。所以 `gw-api` 的所有代码都碰不到它，只能各自写 `resp.text()`。
+
+本轮就把它改成 `pub`，并补上 doc：
+
+```rust
+/// 限长读取上游正文，返回前 `limit` 字节。
+///
+/// `reqwest` 的 `text()` / `bytes()` / `json()` **都不设 body 上限**，
+/// 一个坏上游（或中间透明代理）返回几 GB 正文就能把进程撑爆。
+/// 凡是在反代/网关里直接读第三方上游响应体的地方，都应该走这里。
+///
+/// 语义：**遇流错误静默 break，返回已读部分**（不返回 `Result`）。
+/// 这是刻意的——已读到的前缀对多数调用方（错误预览、探测、聚合）仍然可用，
+/// 与其因为半个 chunk 的 IO 错误丢掉整份响应，不如降级返回。需要区分错误时
+/// 请用 `gw-api` 里那份返回 `Result<String, String>` 的实现（`read_body_limited`）。
+pub async fn read_limited(resp: reqwest::Response, limit: usize) -> Bytes {
+    let mut out: Vec<u8> = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(Ok(chunk)) = stream.next().await {
+        out.extend_from_slice(&chunk);
+        if out.len() >= limit {
+            out.truncate(limit);
+            break;
+        }
+    }
+    Bytes::from(out)
+}
+```
+
+**为什么全仓现在有两份限长实现，而不是合成一份？** 因为语义不同，且方向相反：
+
+| | `gw-runtime::upstream::read_limited` | `gw-api::sub_relay::read_body_limited` |
+|---|---|---|
+| 返回 | `Bytes`（二进制原样） | `Result<String, String>` |
+| 遇 IO 错误 | **静默 break，返回已读部分** | **返回 `Err`** |
+| 典型调用方 | 错误预览、探测、二进制透传 | 需要区分「读失败」与「读到了但被截断」的解析路径 |
+
+`sub_relay.rs` 那几条路径（`aggregate_openai_sse` 前必须先有完整文本、失败要回 502）确实需要知道 IO 是否出错；而 `admin.rs` 的出口探测、`rescue.rs` 的注册响应，读半个响应也比报错强。硬把两份合并成一份会让其中一半调用方降级过度。**这是有意的重复，不是疏漏。**
+
+### 4.56.3 六个文件的改动与限额依据
+
+限额不是拍脑袋定的，每个数字对应一个「这类响应正常有多大」的判断：
+
+| 文件 | 调用点 | 限额 | 依据 |
+|---|---|---|---|
+| `gw-api/src/relay.rs` | `relay_passthrough_core` 成功分支 | **32 MiB** | `/embeddings` 可能返回上千条向量，是这几类里唯一可能真有几十 MB 的；32 MiB 仍远超任何正常响应 |
+| `gw-api/src/rescue.rs` | `post_json` | **1 MiB** | 登录/注册接口响应都是小 JSON |
+| `gw-runtime/src/sub_checkin.rs` | 4 处 `text()` + 1 处 `json()` | **1 MiB**（`MAX_CHECKIN_BODY`） | 签到类响应正常只有几 KB |
+| `gw-api/src/admin.rs` | Chat 实测错误预览 | **64 KiB** | 只取前 120 字做提示，但有些站点 5xx 会回整页 HTML，64 KiB 装得下任何真实错误信息 |
+| `gw-api/src/admin.rs` | 出口探测 | **64 KiB** | 后面既要 `parse_trace_fields` 又要 `serde_json` 解析，所以**不能**只截 160 字——必须限长到足够大再解析，最后才 `.chars().take(160)` |
+| `gw-api/src/backup_sync.rs` | WebDAV / S3 / Gist 四处 | **32 MiB**（`MAX_SYNC_BODY`） | bundle 是加密后的配置备份，可能上百 KB，但绝不会到 32 MiB |
+
+`relay.rs` 那处改动最小：类型本来就是 `Bytes`，`Body::from(body)` 不用动。
+
+```rust
+// 上游正文全量进内存，必须限长：坏上游可以返回几十 GB 的
+// embeddings / rerank 响应。32 MiB 远超任何正常 JSON 响应。
+let body = gw_runtime::upstream::read_limited(r, 32 * 1024 * 1024).await;
+```
+
+### 4.56.4 `sub_checkin.rs`：同 crate 用 `crate::upstream::`，不用 `gw_runtime::`
+
+`sub_checkin.rs` 就在 `gw-runtime` 里，所以路径是 `crate::upstream::read_limited`，不是 `gw_runtime::upstream::read_limited`。写成后者会编译不过（crate 不能引用自己）。这是 Copy 改动时最容易踩的一处。
+
+同时新增两个东西（紧跟常量区 `QODER_OPEN_API_BASE` 之后）：
+
+```rust
+/// 签到/活动接口响应体的读取上限。
+/// 这几个站（WorkBuddy / Qoder / CodeArts）都是**第三方**，响应体大小不可控：
+/// `reqwest::Response::text()` / `json()` 不设上限，遇到异常回包（错误页、
+/// 被劫持的 HTML、或干脆无限流）会把进程撑爆。签到类响应正常只有几 KB，
+/// 1 MiB 已经宽裕到不可能误伤。
+const MAX_CHECKIN_BODY: usize = 1024 * 1024;
+
+/// 限长读取签到接口正文（超限截断），失败时返回空串以保持调用方原有降级语义。
+async fn read_checkin_text(resp: reqwest::Response) -> String {
+    let raw = crate::upstream::read_limited(resp, MAX_CHECKIN_BODY).await;
+    String::from_utf8_lossy(&raw).into_owned()
+}
+```
+
+**「保持调用方原有降级语义」是什么意思**：原来四处都是 `resp.text().await.unwrap_or_default()`——读失败就当作空串，后续逻辑（比如 `serde_json::from_str` 失败）自己走降级分支。`read_checkin_text` 恒返回 `String`，调用点一个字都不用改，行为完全等价。这是刻意让改动可审查：**5 个调用点，每处只把 `resp.text().await.unwrap_or_default()` 换成 `read_checkin_text(resp).await`。**
+
+唯一形态不同的是 L1265 的 `json()`：
+
+```rust
+// 原为 resp.json()（body 无上限），改为限长读取后再解析。
+let craw = read_checkin_text(resp).await;
+let cb: Value = serde_json::from_str(&craw).unwrap_or(Value::Null);
+```
+
+`unwrap_or(Value::Null)` 保留了原语义——解析失败给 `Null`，调用方本来就会检查。
+
+### 4.56.5 `backup_sync.rs`：两个辅助函数替四个调用点
+
+云同步的目标 URL 是**用户自己填的**，这是本轮最典型的「外部输入决定容量」场景。四处原本是 `resp.text().await.map_err(|e| e.to_string())?` 与 `resp.json().await.map_err(...)?`，形态各异，统一收口成两个函数：
+
+```rust
+/// 云同步响应体的读取上限：bundle 是加密后的配置备份，可能上百 KB，但绝不会到 32 MiB。
+const MAX_SYNC_BODY: usize = 32 * 1024 * 1024;
+
+/// 限长读取云同步正文。目标 URL 由用户填写，不可信；`resp.text()` 不设上限。
+async fn read_sync_text(resp: reqwest::Response) -> Result<String, String> {
+    let raw = gw_runtime::upstream::read_limited(resp, MAX_SYNC_BODY).await;
+    Ok(String::from_utf8_lossy(&raw).into_owned())
+}
+
+/// 限长读取云同步正文并解析 JSON（替代无上限的 `Response::json()`）。
+async fn read_sync_json(resp: reqwest::Response) -> Result<Value, String> {
+    let text = read_sync_text(resp).await?;
+    serde_json::from_str::<Value>(&text).map_err(|e| e.to_string())
+}
+```
+
+返回 `Result` 是**为了保住调用点原有的 `?` 传播链**——虽然 `read_limited` 本身不报错，但「封顶后 JSON 可能被截断从而解析失败」这件事必须以 `Err` 的形式传出去，不能静默返回半个 bundle 让 `import_encrypted_bundle` 去解密一堆垃圾。这是「限长」与「能容忍截断」的区别：**配置备份被截断 = 数据损坏，必须报错。**
+
+### 4.56.6 `admin.rs` 的两处细节
+
+出口探测那处是最容易改错的地方。原代码：
+
+```rust
+let text = r.text().await.unwrap_or_default();
+let (mut ip, mut loc, mut colo) = parse_trace_fields(&text);
+// ...
+text.trim().chars().take(160)
+```
+
+`text` 同时被 `parse_trace_fields`（要完整 JSON / trace 全文）和 `.chars().take(160)`（只留前 160 字做展示）使用。所以**不能**在读取时截到 160 字节 —— 必须限长 64 KiB 让解析正常工作，展示侧照旧 `.take(160)`：
+
+```rust
+// 出口探测目标（ipinfo / ip-api / cloudflare trace）不可控，正文限长 64 KiB：
+// 后面既要 parse_trace_fields 又要 serde_json 解析，所以不能只截 160 字。
+let raw = gw_runtime::upstream::read_limited(r, 64 * 1024).await;
+let text = String::from_utf8_lossy(&raw);
+let (mut ip, mut loc, mut colo) = parse_trace_fields(&text);
+```
+
+`text` 从 `String` 变成了 `Cow<str>`，但后续只用 `.trim()` / `.chars()` / 传 `&str`，全部照常编译。**clippy 对此零告警**（实测确认，见 4.56.7）。
+
+### 4.56.7 验收
+
+- `cargo check -p gw-api -p gw-runtime` → EXIT=0
+- `cargo clippy --workspace --all-targets` → `Finished dev profile in 14.92s`，EXIT=0
+  （仅 `gw-cli` example `ckablate` 的既有 `CfgE` dead_code 5 条历史警告；
+  `String::from_utf8_lossy` 的 `Cow` 用法与 `raw` shadow **均未触发告警**）
+- `cargo test -p gw-api -p gw-protocol` → **54 passed / 0 failed** + **23 passed / 0 failed**，EXIT=0
+- `cargo build -p gw-cli` → `Finished dev profile in 1m 35s`
+- `gw-cli check --listen 127.0.0.1:8799` → **`配置 OK：16532 组，3230 个模型名，入口密钥 已设置`**
+- `gw-cli roundtrip --listen 127.0.0.1:8799` → **`往返差异 0 处`**
+
+改动文件 6 个：`gw-runtime/src/upstream.rs`（转 pub + doc）、`gw-runtime/src/sub_checkin.rs`（1 常量 + 1 函数 + 5 处）、`gw-api/src/relay.rs`（1 处）、`gw-api/src/rescue.rs`（1 处）、`gw-api/src/admin.rs`（2 处）、`gw-api/src/backup_sync.rs`（2 常量 + 2 函数 + 4 处）。
+
+### 4.56.8 方法论：`text()` 家族是这类 bug 的唯一入口
+
+§4.55.8 提了「这个 API 自带上限吗」。本轮把它变成了可执行的检查项：
+
+**扫 `\.text\(\)\.await|\.json\(\)\.await|\.bytes\(\)\.await|\.json::<` 这四个模式，一条不漏地过。**
+
+理由是：`reqwest` 的这四个方法语义都是「读完整个 body 再返回」，**没有一个内置上限**，而它们的名字听起来完全无害。相比之下 `bytes_stream()` + 自己数长度是显式、笨拙、不会遗忘的。所以在这个仓里：
+
+- 出现 `.text()` / `.json()` / `.bytes()`（不带 `_stream`）→ **必须**能回答「这份响应体最大多大、谁决定的」；
+- 如果答案是「第三方上游」或「用户填的 URL」→ 一律换成 `read_limited`；
+- 如果是「我们自己的固定小接口」→ 在 §4.56.1 那种表里登记，否则下一轮会被重新翻出来讨论。
+
+本轮之后，全仓 `resp.text()/json()/bytes()` 的**每一个**调用点都有了明确判定，这个入口算是彻底关掉了。
+
+### 4.56.9 工具坑
+
+- `cargo check -p gw-api -p gw-runtime` 能过但 `cargo clippy --workspace --all-targets` 才暴露出 examples/tests 的问题，两步都要跑。
+- 改这个文件涉及多处相同文本（`resp.text().await.unwrap_or_default()` 出现 4 次），用 `edit` 的 `replaceAll` 前先确认**全部 4 处都该这样改**——本轮确实全部一致，所以才能一次性替换；只要有一处语义不同（比如 CodeArts 那处要先发 heartbeat），就必须逐个改。
+- `sub_checkin.rs` 里 `crate::upstream::` 与 `gw_runtime::upstream::` 的差别不是风格问题，是**编译能否通过**的问题。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

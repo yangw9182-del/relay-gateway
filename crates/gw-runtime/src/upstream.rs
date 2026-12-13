@@ -578,7 +578,17 @@ fn empty_content_reason(v: &serde_json::Value) -> Option<String> {
     Some("上游返回 200 但正文为空（choices[0].message.content 为空）".into())
 }
 
-async fn read_limited(resp: reqwest::Response, limit: usize) -> Bytes {
+/// 限长读取上游正文，返回前 `limit` 字节。
+///
+/// `reqwest` 的 `text()` / `bytes()` / `json()` **都不设 body 上限**，
+/// 一个坏上游（或中间透明代理）返回几 GB 正文就能把进程撑爆。
+/// 凡是在反代/网关里直接读第三方上游响应体的地方，都应该走这里。
+///
+/// 语义：**遇流错误静默 break，返回已读部分**（不返回 `Result`）。
+/// 这是刻意的——已读到的前缀对多数调用方（错误预览、探测、聚合）仍然可用，
+/// 与其因为半个 chunk 的 IO 错误丢掉整份响应，不如降级返回。需要区分错误时
+/// 请用 `gw-api` 里那份返回 `Result<String, String>` 的实现（`read_body_limited`）。
+pub async fn read_limited(resp: reqwest::Response, limit: usize) -> Bytes {
     let mut out: Vec<u8> = Vec::new();
     let mut stream = resp.bytes_stream();
     while let Some(Ok(chunk)) = stream.next().await {

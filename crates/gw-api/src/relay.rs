@@ -1887,7 +1887,9 @@ async fn relay_passthrough_core(
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("application/json")
                         .to_string();
-                    let body = r.bytes().await.unwrap_or_default();
+                    // 上游正文全量进内存，必须限长：坏上游可以返回几十 GB 的
+                    // embeddings / rerank 响应。32 MiB 远超任何正常 JSON 响应。
+                    let body = gw_runtime::upstream::read_limited(r, 32 * 1024 * 1024).await;
                     return Response::builder()
                         .status(st)
                         .header("content-type", ctype)

@@ -307,7 +307,9 @@ async fn post_json(
     }
     let resp = req.send().await.map_err(|e| format!("请求失败：{e}"))?;
     let status = resp.status().as_u16();
-    let text = resp.text().await.unwrap_or_default();
+    // 目标站点不可控，正文限长 1 MiB（登录/注册接口响应都很小）。
+    let raw = gw_runtime::upstream::read_limited(resp, 1024 * 1024).await;
+    let text = String::from_utf8_lossy(&raw).into_owned();
     let body = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
     Ok(Resp { status, body, text })
 }

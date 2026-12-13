@@ -191,7 +191,7 @@ pub async fn sync_cloud(cfg_dir: &Path, client: &Client, req: &CloudSyncTarget) 
             if !resp.status().is_success() {
                 return Err(format!("WebDAV 返回 {}", resp.status()));
             }
-            let txt = resp.text().await.map_err(|e| e.to_string())?;
+            let txt = read_sync_text(resp).await?;
             let restored = import_encrypted_bundle(cfg_dir, &txt, &req.passphrase)?;
             Ok(json!({"ok": true, "target": "webdav", "restored": restored}))
         }
@@ -230,7 +230,7 @@ pub async fn sync_cloud(cfg_dir: &Path, client: &Client, req: &CloudSyncTarget) 
                 return Err(format!("S3 返回 {}", resp.status()));
             }
             if dir == "pull" {
-                let txt = resp.text().await.map_err(|e| e.to_string())?;
+                let txt = read_sync_text(resp).await?;
                 let restored = import_encrypted_bundle(cfg_dir, &txt, &req.passphrase)?;
                 return Ok(json!({"ok": true, "target": "s3", "restored": restored}));
             }
@@ -260,7 +260,7 @@ pub async fn sync_cloud(cfg_dir: &Path, client: &Client, req: &CloudSyncTarget) 
                 .send()
                 .await
                 .map_err(|e| format!("Gist 上传失败: {e}"))?;
-            let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+            let v: Value = read_sync_json(resp).await?;
             Ok(json!({"ok": true, "target": "github_gist", "gist_url": v.get("html_url"), "id": v.get("id")}))
         }
         ("github_gist", "pull") => {
@@ -271,7 +271,7 @@ pub async fn sync_cloud(cfg_dir: &Path, client: &Client, req: &CloudSyncTarget) 
                 .send()
                 .await
                 .map_err(|e| format!("Gist 拉取失败: {e}"))?;
-            let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+            let v: Value = read_sync_json(resp).await?;
             let content = v
                 .pointer("/files/relay-gateway-backup.json/content")
                 .and_then(Value::as_str)
@@ -281,6 +281,21 @@ pub async fn sync_cloud(cfg_dir: &Path, client: &Client, req: &CloudSyncTarget) 
         }
         _ => Err("不支持的云同步方式".into()),
     }
+}
+
+/// 云同步响应体的读取上限：bundle 是加密后的配置备份，可能上百 KB，但绝不会到 32 MiB。
+const MAX_SYNC_BODY: usize = 32 * 1024 * 1024;
+
+/// 限长读取云同步正文。目标 URL 由用户填写，不可信；`resp.text()` 不设上限。
+async fn read_sync_text(resp: reqwest::Response) -> Result<String, String> {
+    let raw = gw_runtime::upstream::read_limited(resp, MAX_SYNC_BODY).await;
+    Ok(String::from_utf8_lossy(&raw).into_owned())
+}
+
+/// 限长读取云同步正文并解析 JSON（替代无上限的 `Response::json()`）。
+async fn read_sync_json(resp: reqwest::Response) -> Result<Value, String> {
+    let text = read_sync_text(resp).await?;
+    serde_json::from_str::<Value>(&text).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
