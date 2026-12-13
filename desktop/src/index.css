@@ -195,7 +195,7 @@ html[data-reduce-motion='1'] [class*='[animation:drawerIn'] {
 /* Layered Bento cards & subtle glass panels */
 @layer components {
   .apple-card {
-    @apply rounded-2xl border border-hairline/75 bg-surface shadow-soft transition-[box-shadow,border-color,transform] duration-200 dark:border-hairline/80 dark:bg-surface/95;
+    @apply rounded-2xl border border-hairline/75 bg-surface shadow-soft transition-[box-shadow,border-color,translate,scale,transform] duration-200 dark:border-hairline/80 dark:bg-surface/95;
   }
 
   .apple-card-hover {
@@ -332,10 +332,17 @@ html[data-reduce-motion='1'] [class*='[animation:drawerIn'] {
   z-index: 3;
   opacity: 0;
   transition: opacity 160ms ease-out;
+  /*
+   * §4.73：亮度是「看得见」的阈值问题，不是「有没有」的问题。
+   * 原值 240px / 0.16 在 porcelain 的纯白卡面上几乎是零对比（白底上叠 0.16 的浅蓝
+   * 提亮不到 4 个色阶），实测 hover 时 opacity 确实从 0 走到 1，但人眼看不出来。
+   * 现在 320px / 0.30：光斑更大更亮，hover 时能明显感到「一块光跟着指针走」。
+   * 仍只动 opacity（+ 背景位置由 FxCard 写 CSS 变量），不触碰布局。
+   */
   background: radial-gradient(
-    240px circle at var(--fx-x) var(--fx-y),
-    rgba(140, 190, 255, 0.16),
-    transparent 68%
+    320px circle at var(--fx-x) var(--fx-y),
+    rgba(140, 190, 255, 0.3),
+    transparent 70%
   );
 }
 
@@ -522,8 +529,16 @@ html[data-reduce-motion='1'] .fx-scrolltelling header {
    一起抹掉。改用独立属性后，两个时间轴彻底分开：平移/缩放走 `--fx-translate-time`，
    倾斜走 `--fx-tilt-time`，互不覆盖。 */
 .fx-hoverLift:hover .fx-body {
-  translate: 0 -4px;
-  scale: 1.004;
+  /*
+   * §4.73：原来是 `0 -4px / 1.004`。在 370px 高的卡上，4px 位移只占 1%，1.004 的
+   * 缩放只放大 1.2px —— 实测确实在跑（computed translate 从 `0px` 变成 `0px -4px`），
+   * 但站在 60cm 外根本看不见，于是用户得到「选了动效却没动」的结论。
+   * 提到 `-6px / 1.008`：位移占卡高 1.6%，宽度上多出 ~2.4px，
+   * 配合下面加深的阴影，肉眼能明确感到「卡片被指针吸起来了」。
+   * 幅度上限有意克制：再大就会和相邻网格项挤压、也会让文字发虚（非整数像素缩放）。
+   */
+  translate: 0 -6px;
+  scale: 1.008;
 }
 
 /*
@@ -536,8 +551,17 @@ html[data-reduce-motion='1'] .fx-scrolltelling header {
  */
 .fx-hoverLift:hover .fx-body .apple-card {
   box-shadow:
-    0 18px 40px -18px rgba(0, 0, 0, 0.42),
-    0 4px 12px -6px rgba(0, 0, 0, 0.16);
+    0 22px 48px -20px rgba(0, 0, 0, 0.5),
+    0 6px 16px -8px rgba(0, 0, 0, 0.22);
+}
+
+/* §4.73：暗色主题下黑色阴影几乎不可见（背景本身就是 #16 16 20），
+   改成一圈青色的薄雾光，既能看出「浮起」，也不会像亮色那样发灰。 */
+html.dark .fx-hoverLift:hover .fx-body .apple-card {
+  box-shadow:
+    0 24px 56px -22px rgba(0, 0, 0, 0.75),
+    0 0 0 1px rgb(var(--c-accent) / 0.18),
+    0 8px 26px -14px rgb(var(--c-accent) / 0.28);
 }
 
 /* 13. Stagger：一组元素依次进入（只在挂载时跑一次）
@@ -641,21 +665,25 @@ html[data-power-save='1'] .apple-card:hover:not(.fx-layer *) {
   translate: none;
 }
 
-/* 极光底纹（Hero 卡片装饰）：三团低透明度渐变慢速漂移，纯 transform 动画 */
+/* 极光底纹（Hero 卡片装饰）：三团低透明度渐变漂移，纯 transform 动画
+   §4.73：22/26/30s 的漂移在 250px 高的卡内折算成每分钟不到 3% 的位移，
+   属于「放着不动」的量级；alpha 0.34 在亮色卡面上又被 blur(46px) 稀释。
+   现在 13/16/19s + alpha 提亮 + blur 收到 34px：能看出雾在缓缓流动，
+   但依然是背景级的存在，不会抢标题。 */
 .fx-aurora {
   position: absolute;
   inset: -20%;
   overflow: hidden;
   pointer-events: none;
   z-index: 0;
-  opacity: 0.85;
+  opacity: 0.9;
 }
 
 .fx-aurora > span {
   position: absolute;
   display: block;
   border-radius: 9999px;
-  filter: blur(46px);
+  filter: blur(34px);
   will-change: transform;
 }
 
@@ -664,8 +692,8 @@ html[data-power-save='1'] .apple-card:hover:not(.fx-layer *) {
   width: 46%;
   left: 4%;
   top: 6%;
-  background: radial-gradient(circle, rgba(56, 189, 248, 0.34), transparent 68%);
-  animation: fxAuroraA 22s ease-in-out infinite alternate;
+  background: radial-gradient(circle, rgba(56, 189, 248, 0.42), transparent 68%);
+  animation: fxAuroraA 13s ease-in-out infinite alternate;
 }
 
 .fx-aurora-b {
@@ -673,8 +701,8 @@ html[data-power-save='1'] .apple-card:hover:not(.fx-layer *) {
   width: 44%;
   right: 6%;
   top: 2%;
-  background: radial-gradient(circle, rgba(129, 140, 248, 0.28), transparent 68%);
-  animation: fxAuroraB 26s ease-in-out infinite alternate;
+  background: radial-gradient(circle, rgba(129, 140, 248, 0.36), transparent 68%);
+  animation: fxAuroraB 16s ease-in-out infinite alternate;
 }
 
 .fx-aurora-c {
@@ -682,8 +710,8 @@ html[data-power-save='1'] .apple-card:hover:not(.fx-layer *) {
   width: 40%;
   right: 18%;
   bottom: 0%;
-  background: radial-gradient(circle, rgba(16, 185, 129, 0.2), transparent 70%);
-  animation: fxAuroraA 30s ease-in-out infinite alternate-reverse;
+  background: radial-gradient(circle, rgba(16, 185, 129, 0.26), transparent 70%);
+  animation: fxAuroraA 19s ease-in-out infinite alternate-reverse;
 }
 
 @keyframes fxAuroraA {
@@ -787,6 +815,30 @@ html[data-hidden='1'] .backdrop-blur-xl,
 html[data-hidden='1'] .backdrop-blur-md {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
+}
+
+/* §4.73 卡片材质：给白卡加一层极淡的顶部高光。
+   之前 `bg-surface` 是纯色平铺，244 245 248 的画布上放 255 255 255 的卡，除了 1px 边线
+   没有任何「面」的暗示，整屏像一张纸（用户说的「太普通」）。这里用一层 42% 高度内渐隐的
+   白色高光，模拟光从上方打下来的反射——它只改 `background-image`，不动 `background-color`，
+   也不影响布局与文字对比。
+   暗色主题不能用白色高光叠 5% 以上，否则卡片会糊成灰色，所以单独降到 5.5%。
+   玻璃模式（`data-glass='1'`）用 `background` 简写覆盖，会把 background-image 一并重置，
+   这里显式排除，避免两套规则打架（简写赢还是长写赢取决于顺序，太脆）。 */
+html:not([data-glass='1']) .apple-card {
+  background-image: linear-gradient(
+    180deg,
+    rgb(255 255 255 / 0.55) 0%,
+    rgb(255 255 255 / 0) 42%
+  );
+}
+
+html.dark:not([data-glass='1']) .apple-card {
+  background-image: linear-gradient(
+    180deg,
+    rgb(255 255 255 / 0.055) 0%,
+    rgb(255 255 255 / 0) 46%
+  );
 }
 
 /* Crisp scrollbars with legible contrast across light & dark themes */

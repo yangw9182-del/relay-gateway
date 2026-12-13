@@ -194,8 +194,11 @@ function useGridStyles() {
 .rg-dash .rg-fluid-card {
   padding: clamp(9px, 3.4cqi, 15px) clamp(11px, 4cqi, 17px);
 }
+/* §4.73：数值上限 23 → 26px。KPI 卡在 519px 下每张约 96px 宽，7.2cqi≈6.9px 远没到
+   上限，真正受 16px 下限约束；而模块被拉宽到 1440px 时上限才生效 —— 那里是
+   「眼睛离屏幕 80cm 也一眼能读到主数字」的尺寸。中间段仍由 cqi 连续插值。 */
 .rg-dash .rg-fluid-num {
-  font-size: clamp(16px, 7.2cqi, 23px);
+  font-size: clamp(16px, 7.6cqi, 26px);
 }
 .rg-dash .rg-fluid-label {
   font-size: clamp(10px, 3.4cqi, 11.5px);

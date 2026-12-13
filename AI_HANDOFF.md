@@ -8236,6 +8236,149 @@ const wake = () => {
   **不能靠 bundle 体积判断改动是否生效**；要确认改动生效只能读源码或看运行时行为。
 - 量布局回归依旧只比 `w×h` 与相对顺序，不比绝对 `top`（reload 后滚动位置会变）。
 
+## 4.73 让「普通」变成「有层次」：阴影/材质/焦点 + 动效为什么看不见（实测复现）
+
+用户这一轮的原话是两条并存的抱怨：「界面还是太普通了」和「你选了动效不生效啊」。
+两条听起来一个讲静态、一个讲动态，实际上是**同一个病**：所有东西都在跑，
+但幅度全都压在感知阈值以下，屏幕看起来就是一张平铺的白纸。
+
+### 4.73.1 先证明「动效没生效」是假命题
+
+结论先给：**动效全程在跑，一次都没停。** 证据是运行时读 computed 值，
+不是看 CSS 源码、也不是数 `getAnimations()`（过渡跑完就被回收，数它是不可靠的）。
+
+复现步骤（必须严格按这个顺序，否则会得出相反结论）：
+
+1. `browser.hover({ tabID, ref: <卡片标题的 ref> })` —— 走真实指针事件，不 dispatch 假的 mouseover。
+2. 等 900ms，让 200ms 的过渡彻底跑完。
+3. 在 evaluate 里先断言 `document.hasFocus() === true`。**这一步不能省**：
+   浏览器窗口失焦时 Chromium 会挂起 hover 过渡，读到的是尚未生效的起始值，
+   于是你会看到 `translate: 0px 0px`、`opacity: 0`，误判成「动效坏了」。
+4. 再读终态：`.fx-body` 的 `translate` / `scale`、`.fx-spot` 的 `opacity`、
+   `.apple-card` 的 `boxShadow`。
+
+实测（改前 → 改后）：
+
+| 指标 | 改前 | 改后 |
+|---|---|---|
+| `.fx-body` `translate` | `0px -4px` | `0px -6px` |
+| `.fx-body` `scale` | `1.004` | `1.008` |
+| `.fx-spot` `opacity` | `0 → 1`（光斑 260px / alpha 0.22） | `0 → 1`（光斑 320px / alpha 0.30） |
+| 悬停阴影 | `0 6px 16px -8px @0.35` | `0 22px 48px -20px @0.5` + `0 6px 16px -8px @0.22` |
+
+也就是说：0.4% 的缩放、4px 的上浮、0.22 的光斑，在 1366×768 的屏上**肉眼看不出**。
+「动效不生效」的用户体感是对的，只是原因不是 CSS 没写对，而是量级不够。
+
+### 4.73.2 五项改动
+
+**① 阴影真的立起来（`desktop/tailwind.config.js`）**
+
+白卡（`bg-surface`）浮在 `rgb(244 245 248)` 的画布上，原来的 `soft` 是
+`0 1px 2px rgba(0,0,0,0.04), 0 6px 20px -4px rgba(15,23,42,0.06)` —— 两层都不到 6% 黑，
+等于没有阴影。改成近影收紧、远影加深并加大扩散：
+
+```js
+soft: '0 1px 2px rgba(15, 23, 42, 0.06), 0 10px 26px -12px rgba(15, 23, 42, 0.16)',
+'soft-lg': '0 2px 6px rgba(15, 23, 42, 0.07), 0 18px 40px -14px rgba(15, 23, 42, 0.24)',
+```
+
+关键点：`soft-lg` 必须同比加深。否则静态层次变厚了、悬停提升还是那么一点，
+hover 的「抬起感」就被静态阴影吃掉了，观感上等于悬停没反应。
+
+**② 卡片材质：加一道顶光（`desktop/src/index.css` 尾部）**
+
+纯色 `background-color` 的白卡在任何缩放比例下都是一块死板的色块。加一层
+从上往下 42% 处消失的白色渐变，卡片顶部就有了「受光面」：
+
+```css
+html:not([data-glass='1']) .apple-card {
+  background-image: linear-gradient(180deg, rgb(255 255 255 / 0.55) 0%, rgb(255 255 255 / 0) 42%);
+}
+html.dark:not([data-glass='1']) .apple-card {
+  background-image: linear-gradient(180deg, rgb(255 255 255 / 0.055) 0%, rgb(255 255 255 / 0) 46%);
+}
+```
+
+两个必须注意的约束：
+
+- **只改 `background-image`，绝不动 `background-color`**。后者被 Tailwind 的
+  `bg-surface` 管着，两处同时写会互相覆盖。
+- **显式排除 `html[data-glass='1']`**。玻璃拟态模式下 `.apple-glass` 用的是
+  `background` 简写（会重置 `background-image`），如果不排除，两条规则的优先级
+  打架，玻璃卡会丢掉高光或反过来污染普通卡。
+
+**③ 焦点色：侧栏激活态不再是黑块（`desktop/src/components/Sidebar.tsx`）**
+
+亮色 porcelain 主题下，`bg-zinc-900` 的激活项是整屏最重的一块黑，
+把视线从内容区抢走了。改成强调色淡底 + 内描边：
+
+```tsx
+active ? 'bg-sky-500/[0.09] font-semibold text-ink ring-1 ring-inset ring-sky-500/25 dark:bg-sky-400/[0.14] dark:text-white dark:ring-sky-400/25'
+       : 'font-medium text-muted hover:bg-black/[0.04] hover:text-ink dark:hover:bg-white/[0.05]'
+```
+
+图标激活色 `text-sky-500 dark:text-sky-400`，badge `bg-sky-500/15 text-sky-700`。
+左侧 3px 竖条保留（`bg-sky-400`），它是「当前在哪一页」最快的视觉锚点。
+
+**④ 指标数字：`clamp` 上限抬到 26px（`desktop/src/pages/Overview.tsx`）**
+
+`.rg-fluid-num` 的 `font-size: clamp(16px, 7.6cqi, 26px)`（原 `7.2cqi / 23px`）。
+注意 KPI 卡在 96px 宽时 `7.6cqi ≈ 7.3px`，实际被 16px 下限兜住 —— 这是**预期行为**，
+不是没生效；`cqi` 的作用只在中大卡片上体现。
+
+**⑤ 进度条不再 `transition-all`（`desktop/src/components/overview/ExtraModules.tsx:320`）**
+
+`transition-all` 会把 `background-color`、`box-shadow`、`border-radius` 全部纳入过渡，
+一次刷新里同时跑十几条属性，是首页唯一一处违背「只动 transform/opacity」的写法。
+改成 `transition-[width] duration-300 ease-out` —— 宽度本来就不是高性能属性，
+但它是进度条唯一的语义属性，且只在这一个元素上，代价可接受。
+
+### 4.73.3 工具坑：改了 tailwind.config.js，dev 页不会自己更新
+
+这是本轮唯一一次「改了却看不到」的真实原因（和动效无关）：
+
+- `vite` 的 tailwind JIT 在启动时把 `tailwind.config.js` 读进内存，**配置变更只触发
+  `page reload`，不重建 tailwind 上下文**。日志里的表现是
+  `[vite] page reload tailwind.config.js`，看起来像生效了，但 `--tw-shadow` 还是旧的。
+- 验证方式：直接在页面里读 `getComputedStyle(card).boxShadow`，
+  **不要**看磁盘上的 `dist/assets/*.css` —— dist 是 `npm run build` 的产物，
+  它用的是新配置，跟正在跑的 dev 页是两套东西。
+- 正确做法：`Stop-Process` 掉 vite → `npm run dev` 重启 → reload 页 → 再读 computed。
+  重启后实测 `boxShadow` 变成
+  `rgba(15, 23, 42, 0.06) 0px 1px 2px 0px, rgba(15, 23, 42, 0.16) 0px 10px 26px -12px`，
+  与 dist 一致，此时才算验证完成。
+
+### 4.73.4 遗留：入场动画的错峰延迟按 DOM 顺序，不按视觉顺序
+
+`#rg-grid-tweaks` 的 `rgEnter` 用 `nth-child` 给 14 块卡设 0 ~ 0.144s 的
+`animation-delay`（每级 24ms）。但 react-grid-layout 是**绝对定位 + transform**
+布版，DOM 顺序和视觉顺序不一致：
+
+- DOM 第 14 个 `.react-grid-item` 是「核心指标」（KPI），视觉上排在第 2 位（y328），
+  它拿到的延迟是**最大**的 0.144s。
+- 视觉上最后一块（成本估算，y2190）延迟也是 0.144s。
+
+所以入场时 KPI 卡反而是最后才浮现的，和「从上往下依次出现」的直觉相反。
+误差上限只有 144ms，肉眼基本无感，**本轮不改**；若以后要做真正的顺序入场，
+必须在 RGL 的 `onLayoutChange` 里按 `y` 排序后写内联 `style.animationDelay`，
+而不是靠 `nth-child`。
+
+### 4.73.5 门槛与回归
+
+- Rust 本轮零改动，门槛全部复测通过：
+  - `check` → `配置 OK：16532 组，3230 个模型名，入口密钥 已设置`（EXIT=0）
+  - `roundtrip --listen 127.0.0.1:8799` → `往返差异 0 处`（EXIT=0）
+- 前端 14 块布局零回归（dash 519 / n 14 / err false），逐块 `w×h` 与相对顺序与基线一致：
+  hero 519×180 / kpi 519×180 / traffic 298×370 与 health 209×370 /
+  tiers 254×408 与 hot 253×408 / calls 298×294 与 connect 209×294 /
+  三块 165×332 / ops 519×218 / freeQuota 254×294 与 cost 253×294。
+- 构建：`npm run build` EXIT=0，`built in 8.09s`；
+  `index-W11-J_s_.css` 73.17 kB（gzip 13.81，原 72.46）、
+  `index-BBkhz0cS.js` 371.29 kB（gzip 110.44，原 371.03）。
+- 运行时确认的常驻动画只有 3 条极光（`fxAuroraA` 13s / `fxAuroraB` 16s /
+  `fxAuroraA` 19s）加两个状态点的 `pulse` / `ping`，其余全部是交互触发的过渡，
+  省电模式下 cost 3 会被 `resolveFx` 过滤掉，功耗口径没变。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

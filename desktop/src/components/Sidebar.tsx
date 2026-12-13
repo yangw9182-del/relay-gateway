@@ -95,7 +95,7 @@ export function Sidebar({ view, onSelect, stats, listen, themeId, onCycleTheme }
                     onClick={() => onSelect(it.key)}
                     className={`group relative flex h-[36px] w-full items-center gap-2.5 rounded-[10px] px-2.5 text-left text-[13px] transition active:scale-[0.985] ${
                       active
-                        ? 'bg-zinc-900 font-semibold text-white shadow-sm dark:bg-white/[0.11] dark:text-white dark:ring-1 dark:ring-white/[0.08]'
+                        ? 'bg-sky-500/[0.09] font-semibold text-ink ring-1 ring-inset ring-sky-500/25 dark:bg-sky-400/[0.14] dark:text-white dark:ring-sky-400/25'
                         : 'font-medium text-muted hover:bg-black/[0.04] hover:text-ink dark:hover:bg-white/[0.05]'
                     }`}
                   >
@@ -105,14 +105,14 @@ export function Sidebar({ view, onSelect, stats, listen, themeId, onCycleTheme }
                     <Icon
                       size={16}
                       strokeWidth={active ? 2.1 : 1.8}
-                      className={`shrink-0 transition ${active ? 'text-sky-400' : 'opacity-80 group-hover:opacity-100'}`}
+                      className={`shrink-0 transition ${active ? 'text-sky-500 dark:text-sky-400' : 'opacity-80 group-hover:opacity-100'}`}
                     />
                     <span className="flex-1 truncate">{it.label}</span>
                     {badge !== '' && (
                       <span
                         className={`tabular-nums rounded-full px-1.5 py-0.5 text-[10.5px] font-medium ${
                           active
-                            ? 'bg-white/[0.15] text-white/95'
+                            ? 'bg-sky-500/15 text-sky-700 dark:bg-sky-400/20 dark:text-sky-200'
                             : 'bg-elevated text-muted'
                         }`}
                       >

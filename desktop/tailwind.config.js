@@ -36,9 +36,15 @@ export default {
         hairline: 'rgb(var(--c-border) / <alpha-value>)',
         accent: 'rgb(var(--c-accent) / <alpha-value>)',
       },
+      /*
+       * §4.73：`soft` 原为 0.04 / 0.06 的极淡两层，白卡浮在 244 245 248 的画布上
+       * 几乎读不出「高度」，整屏看着像一张平铺的纸（用户说的「太普通」有一半来自这里）。
+       * 现在近影收紧、远影加深并加大扩散，白卡才有真正的「离开底面」的层次。
+       * `soft-lg` 同步加深，hover 时的提升幅度才和静态层次成比例。
+       */
       boxShadow: {
-        soft: '0 1px 2px rgba(0, 0, 0, 0.04), 0 6px 20px -4px rgba(15, 23, 42, 0.06)',
-        'soft-lg': '0 10px 30px -8px rgba(15, 23, 42, 0.14)',
+        soft: '0 1px 2px rgba(15, 23, 42, 0.06), 0 10px 26px -12px rgba(15, 23, 42, 0.16)',
+        'soft-lg': '0 2px 6px rgba(15, 23, 42, 0.07), 0 18px 40px -14px rgba(15, 23, 42, 0.24)',
       },
     },
   },

@@ -317,7 +317,7 @@ export function CheckinCalModule({ ctx }: { ctx: OverviewCtx }) {
             </div>
             <div className="h-1.5 overflow-hidden rounded-full bg-elevated">
               <div
-                className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-sky-500 transition-all"
+                className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-sky-500 transition-[width] duration-300 ease-out"
                 style={{ width: `${Math.min(100, rate)}%` }}
               />
             </div>
