@@ -318,6 +318,24 @@ function useGridStyles() {
   flex-wrap: nowrap;
   overflow: hidden;
 }
+/* —— 通栏卡（12 栅格，实测 1157px）收回单行 ——
+   两行结构是为「同排多卡对齐」付的代价：一格 12 列的通栏卡独占一行，
+   没有邻居要对齐，两行只剩副作用 —— 第一行只有 73px 宽的标题，右边
+   1000px 全空，第二行只有两个 24px 图标（常用运维卡），头高却仍是 55px
+   （占卡高 25%）。
+   阈值取 900px 而不是更低的 660px：660 会命中 669px 的五栅格卡
+   （吞吐趋势 / 最近调用），而它们同排的 474px 邻居仍是两行 —— 同排头高
+   不一致正是当初改两行的原因，不能又踩回去。900px 以上只有通栏卡。 */
+@container (min-width: 900px) {
+  .rg-dash .rg-mhead > div:first-child {
+    flex: 1 1 auto;
+  }
+  .rg-dash .rg-actions {
+    flex: 0 1 auto;
+    margin-left: auto;
+    justify-content: flex-end;
+  }
+}
 /* 窄卡里形态切换器收掉：165px 卡可用宽只有 137px，五个形态按钮最少也要 81px，
    再加两个图标按钮就排不进一行。收掉切换器的代价是「窄卡里暂时不能换形态」，
    加宽就回来，比把操作区顶成两行划算。 */
