@@ -857,6 +857,23 @@ html[data-reduce-motion='1'] .fx-aurora {
   opacity: 0.5;
 }
 
+/* §4.99 动画停了就还回合成层。
+   `.fx-aurora > span` 上的 `will-change: transform` 是常驻声明 —— 浏览器会一直
+   为这三个 span 保留独立合成层（每个还带 blur(34px) 的离屏缓冲）。动画被上面
+   四条规则停掉之后，这层保留就只剩成本、没有任何收益。
+   下面把 will-change 收回 auto；窗口不可见时连 blur 一起摘掉（隐藏期间没人看，
+   摘模糊零感知，而大半径滤镜是常驻 GPU 开销里最贵的一项之一）。 */
+html[data-power-save='1'] .fx-aurora > span,
+html[data-reduce-motion='1'] .fx-aurora > span,
+html[data-fx='off'] .fx-aurora > span,
+html[data-hidden='1'] .fx-aurora > span {
+  will-change: auto;
+}
+
+html[data-hidden='1'] .fx-aurora > span {
+  filter: none;
+}
+
 /* ——— 交互打磨（借鉴组件库的做法，但套在我们自己的配色/圆角体系上）——— */
 
 /* 统一键盘焦点环：只在键盘导航时出现，鼠标点击不闪蓝框 */
@@ -914,6 +931,35 @@ html[data-hidden='1'] .animate-ping,
 html[data-hidden='1'] .animate-bounce,
 html[data-hidden='1'] .animate-spin {
   animation-play-state: paused;
+}
+
+/**
+ * §4.99 显式省电 / 全局关动效时，把两个**无限循环**的装饰动画一起收掉。
+ *
+ * 实测空闲态首页有 7 条 animation 在跑，其中两条是高频常驻的：
+ *   - `pulse` 2000ms infinite（TitleBar 在线小绿点）
+ *   - `ping`  1000ms infinite（StatusOrb 状态呼吸环，每秒一轮）
+ * 它们由 Tailwind 的 `animate-*` 类直接挂上，`fx-*` 那套四条抑制规则
+ * （power-save / reduce-motion / fx=off / hidden）只写了 `.fx-aurora > span`，
+ * 完全管不到 —— 用户在设置里打开「省电模式」，这两个点照样每秒重绘。
+ *
+ * 这里用 `animation: none` 而不是 `paused`：省电 / 关动效是用户**主动选**的
+ * 稳定状态，需要确定性的静态外观，而不是「恰好定格在某一帧」。
+ * 两者的首帧都是可见态，摘掉后：
+ *   - pulse（opacity 1 ↔ .5）：停在 1，就是不闪的实心小绿点；
+ *   - ping（scale 1 → 2、opacity .3 → 0）：停在 scale 1 / opacity .3，
+ *     正好被下面那颗实心圆完全盖住，视觉上等于「没有呼吸环」。
+ * `reduce-motion` 那条会在后面用 0.001ms + iteration-count 1 把动画自己收掉，
+ * 但这里仍显式列上，避免将来有人改动那条全局规则时又漏掉这两个点。
+ * 注意**不包含 `animate-spin`**：那是加载指示器，停转会被读成「卡死了」。
+ */
+html[data-power-save='1'] .animate-pulse,
+html[data-power-save='1'] .animate-ping,
+html[data-power-save='1'] .animate-bounce,
+html[data-fx='off'] .animate-pulse,
+html[data-fx='off'] .animate-ping,
+html[data-fx='off'] .animate-bounce {
+  animation: none;
 }
 
 /* 窗口隐藏时摘掉全局壳层的常驻背景模糊。
