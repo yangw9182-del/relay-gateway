@@ -251,9 +251,25 @@ export function StatCard({
  * 用户看到的是「没有匹配的站点」——把「还没加载完」和「确实没有数据」混成一句话，
  * 用户会以为筛选条件写错了。这里统一给一个轻量占位（不用骨架屏，避免布局跳动）。
  */
+/* 三态（加载/错误/空）的公共外壳。
+ *
+ * 之前三条各自写 `grid place-items-center px-4 py-14`（py-10），高度由内容撑开、
+ * 在卡片正文里**贴着顶部**，卡片一被拉高，下面就是大片空白
+ * （实测「请求吞吐趋势」正文 313px 里只用了 142px，底部留白 160px；
+ *   「最近调用」237px 里用 124px，留白 114px）—— 这就是用户说的「留白不均」。
+ *
+ * 现在统一成：宽度撑满、高度至少占满父级（`min-h-full`），纵向居中。
+ * 父级是块级（`.overflow-auto` 正文层）时靠 min-h-full 生效；
+ * 父级是 flex 列时靠 flex-1 生效。两个一起写，两种宿主都居中，
+ * 页面级（父级高度 auto）则退化成原来的自然高度，不会多出空白。
+ *
+ * `py` 保留一点上下垫距：卡片被拖到极矮时三态文字不会贴边。 */
+const STATE_SHELL =
+  'flex min-h-full w-full flex-1 flex-col items-center justify-center gap-2 px-4 py-6 text-center';
+
 export function LoadingState({ text = '加载中…' }: { text?: string }) {
   return (
-    <div className="grid place-items-center gap-2 px-4 py-14 text-center">
+    <div className={STATE_SHELL}>
       <span className="h-4 w-4 animate-spin rounded-full border-2 border-hairline border-t-sky-500" />
       <span className="text-[12px] text-muted">{text}</span>
     </div>
@@ -271,7 +287,7 @@ export function ErrorState({
   onRetry?: () => void;
 }) {
   return (
-    <div className="grid place-items-center gap-2 px-4 py-14 text-center">
+    <div className={STATE_SHELL}>
       <b className="text-[13px] font-semibold text-rose-500/90">{title}</b>
       <span className="max-w-sm text-[12px] text-muted">{desc}</span>
       {onRetry && (
@@ -293,10 +309,10 @@ export function EmptyState({
   action?: React.ReactNode;
 }) {
   return (
-    <div className="flex flex-col items-center justify-center gap-1.5 px-4 py-10 text-center">
+    <div className={STATE_SHELL}>
       <b className="text-[13px] font-semibold text-ink/80">{title}</b>
       <span className="max-w-xs text-[12px] text-muted">{desc}</span>
-      {action && <div className="mt-2">{action}</div>}
+      {action && <div className="mt-1">{action}</div>}
     </div>
   );
 }

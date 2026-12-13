@@ -7024,6 +7024,228 @@ bodyClass={view === 'detail' ? 'p-2.5' : 'p-2'}
 - Rust 零改动；`gw-cli check --listen 127.0.0.1:8799` → **`配置 OK：16532 组，3230 个模型名，入口密钥 已设置`**；
   `gw-cli roundtrip` → **`往返差异 0 处`**。
 
+## 4.67 「留白不均」的真因：三态与正文层都贴顶（优先级 1 布局连续性）
+
+用户的原话是「有些模块缩小放大，看着很别扭」。§4.63/§4.64/§4.65/§4.66 分别修掉了
+「列数由宽度决定」「头高由按钮数量决定」「残缺行」「头高由副标题决定」四层机制。
+这一轮抓到的是**第五层**：内容在卡片正文里一律**贴顶**，卡片被拖高之后底部就空出一大片。
+它不是「跳档」而是「分布不均」，但视觉上同样像搭积木——同一排两张卡，正文一个满一个半空。
+
+### 4.67.1 先推翻上一轮的一个错误判定
+
+上一轮（§4.63 收尾时）记过「KPI 五联卡在 519 默认档横向溢出 30px」。本轮用
+**真实源码 + `location.reload()` 后逐档测量**复核，结论是**不成立**：
+
+```
+dash519  card 91x103  overW 0  overH 0  label 40/40  num 56/56
+dash440  card 76x103  overW 0  overH 0  label 40/40  num 41/40
+```
+
+误判的来源是**测量污染**：上一轮用 `host.style.width = '...px'` 逐档改宽度后没有把
+`style.width` 清空，RGL 的容器宽度停在某个非真实值（当时是 0），卡片被压到极窄，
+于是 `scrollWidth - clientWidth` 出来 30px。**改完必须 `host.style.width = ''` +
+`location.reload()` 再量。** KPI 五联卡（§4.63 的固定 5 列）是正确形状，不需要改。
+
+### 4.67.2 第 1 层根因：三态外壳贴顶
+
+`desktop/src/components/Controls.tsx` 里 `LoadingState` / `ErrorState` / `EmptyState`
+原来各写各的高度策略：
+
+| 组件 | 原 class |
+|---|---|
+| LoadingState | `grid place-items-center px-4 py-14` |
+| ErrorState | `grid place-items-center px-4 py-14` |
+| EmptyState | `flex flex-col items-center justify-center px-4 py-10` |
+
+高度由内容撑开，在 `flex-1 overflow-auto` 的正文里**贴顶**。实测（dash 519，
+`bodyCH` = 正文可用高，`used` = 内容实际占用，`slackBottom` = 底部空白）：
+
+| 模块 | bodyCH | used | slackBottom |
+|---|---|---|---|
+| 请求吞吐趋势 | 313 | 142 | **160** |
+| 站点分级与活号分布 | 351 | 176 | **164** |
+| 最近调用 | 237 | 124 | **114** |
+| 失败诊断 | 275 | 142 | **122** |
+| 模型热度 | 275 | 160 | **104** |
+
+**改法**：三条统一到同一个外壳常量，把「占满 + 居中」写进一处：
+
+```tsx
+/* 三态共用外壳：占满正文、上下居中。
+   早先三条各自写 grid place-items-center px-4 py-14，高度由内容撑开，
+   在 flex-1 overflow-auto 的正文里贴顶 —— 卡片被拖高后底部就空一大片
+   （实测「请求吞吐趋势」313px 正文只用到 142px）。 */
+const STATE_SHELL =
+  'flex min-h-full w-full flex-1 flex-col items-center justify-center gap-2 px-4 py-6 text-center';
+```
+
+三个组件的根 div 全部 `className={STATE_SHELL}`，EmptyState 的 action 包裹 `mt-2` → `mt-1`。
+
+改后实测：请求吞吐 313/289（slack 12）、健康度 281/16、模型热度 251/12、
+失败诊断 251/12 —— 三态的宿主已经居中了。
+
+### 4.67.3 第 2 层根因（本轮核心）：普通列表正文是块级、内容贴顶
+
+三态改完还剩一大片：因为绝大多数模块的正文根本不是三态，而是一个普通块级列表
+（`space-y-3`、`divide-y`、`grid`）。它们在 `min-h-0 flex-1 overflow-auto` 里
+一律从顶部开始排，卡片越高下面空得越多。逐块量「正文第一个子元素的高度 / min-height」：
+
+```
+请求吞吐趋势 body313 firstH289 minH=100%  [flex min-h-full ...]   ← STATE_SHELL 生效
+健康度与出口 body313 firstH59  minH=auto  [flex flex-wrap ...]     ← 自然高
+站点分级     body351 firstH141 minH=0px   [space-y-2.5]            ← 贴顶
+高速主力站点 body351 firstH280 minH=0px   [divide-y ...]           ← 贴顶
+最近调用     body237 firstH94  minH=0px   [max-h-full overflow-auto]
+客户端接入凭 body237 firstH40  minH=0px   [flex ...]（4 行 KvRow）
+签到概览     body275 firstH193 minH=0px   [space-y-3]              ← 贴顶
+免费模型     body237 firstH183 minH=0px   [space-y-2]              ← 贴顶
+成本估算     body237 firstH182 minH=0px   [space-y-3]              ← 贴顶
+常用运维     body161 firstH107 minH=0px   [grid ops-grid]          ← 贴顶
+核心指标     body123 firstH103 minH=0px   [grid kpi-grid]          ← 撑满
+```
+
+**改法：正文层变成 flex 列，首尾子元素各吃一份 `margin: auto`。**
+
+`ModuleShell.tsx` 正文层加类名 `rg-mbody`：
+
+```tsx
+<div className={`rg-mbody min-h-0 flex-1 overflow-auto ${bodyClass}`}>{children}</div>
+```
+
+`Overview.tsx` 的内联 `<style>` 里：
+
+```css
+.rg-dash .rg-mbody {
+  display: flex;
+  flex-direction: column;
+}
+.rg-dash .rg-mbody > :first-child {
+  margin-top: auto;
+}
+.rg-dash .rg-mbody > :last-child {
+  margin-bottom: auto;
+}
+```
+
+**为什么是 `margin: auto` 而不是 `justify-content: center`**（这是本轮最重要的取舍）：
+`justify-content: center` 在内容**超过**容器时会把溢出量平分成上下两份，
+上面那一半滚不到（滚动容器只能向下滚）——用户的内容顶部被永久裁掉。
+`margin: auto` 在空间不足时归零，退回正常贴顶滚动。**同一行 CSS，空间够时居中对齐，
+空间不够时自动退化成滚动**，这就是它比 `justify-content` 正确的地方。
+
+### 4.67.4 两类特殊正文的处理（一个要排除、一个不用）
+
+**唯一需要排除的：`.kpi-grid`（KPI 五联卡）。**
+它自己 `height: 100%` + `grid-auto-rows: 1fr` 已经撑满正文，再吃 `margin: auto`
+会超出容器。用 `:has()` 把它退回块级：
+
+```css
+.rg-dash .rg-mbody:has(> .kpi-grid) {
+  display: block;
+}
+.rg-dash .rg-mbody:has(> .kpi-grid) > :first-child {
+  margin-top: 0;
+  margin-bottom: 0;
+}
+```
+
+**不用排除的：自带内滚的表格（`.max-h-full`，即「最近调用」）。**
+一开始也把它排除了，理由是「居中会让表格脱离表头、和 max-h-full 争空间」。
+实际注入实验（临时 `<style id="exp-calls">` 把它也改成 flex + `margin: auto`）后：
+
+```
+最近调用 bodyCH 237  sh 237  ch 237  top 72  bot 72  display flex
+```
+
+内容少时上下各 72px（完美居中），内容多时 `margin: auto` 自动归零回到贴顶滚动。
+**排除它是多余的保守**，已从名单移除。
+
+**`.ops-grid`（常用运维）也曾经被排除**，实测导致 `top 12 / bot 42`——仍偏上，
+因为它不走 `1fr` 行高（自然高 107px / 正文 161px）。移出名单后 `top 27 / bot 27`。
+
+### 4.67.5 最终实测（真实源码 + reload）
+
+**dash 519 的 top/bot 对称表**（`top` = 内容顶到正文顶，`bot` = 正文底到内容底）：
+
+```
+控制总览         body142/142 top12 bot4    flex
+请求吞吐趋势     body313/313 top12 bot12   flex
+健康度与出口分布 body313/313 top48 bot48   flex
+站点分级与活号分 body351/351 top88 bot88   flex
+高速主力站点 T   body351/351 top36 bot36   flex
+最近调用         body237/237 top72 bot72   flex
+客户端接入凭证   body237/237 top26 bot34   flex
+签到概览         body275/275 top41 bot41   flex
+模型热度         body275/275 top12 bot12   flex
+失败诊断         body275/275 top12 bot12   flex
+常用运维         body161/161 top27 bot27   flex
+免费模型         body237/237 top27 bot27   flex
+成本估算         body237/237 top28 bot28   flex
+核心指标         body123/123 top10 bot10   block（:has(> .kpi-grid)）
+```
+
+**11 档扫描（440/480/519/560/620/700/760/900/1060/1240/1440，每档 2400ms）**：
+
+```
+w440 … w1440 全部：hh[55] cut[] hc[] sc[] asym[]
+```
+
+即：头高恒 55px（§4.66 的成果没被破坏）、无标题截断、无头部溢出、
+**无正文滚动条**、**无 top/bot 不对称（阈值 10px）**。
+
+### 4.67.6 被否掉的方案（勿重试）
+
+1. **给每块正文都加 `.rg-rows`（`display:flex; justify-content:space-between; height:100%`）**
+   —— 让内容在卡片里「顶底分开」，站点分级 bodySH 351 → 386 溢出、
+   客户端接入凭证 237 → 375 严重溢出、底部 slack 变 -122px。弃。
+2. **`justify-content: center`** —— 内容溢出时顶部被推出滚动区，用户滚不回去。弃（见 4.67.3）。
+3. **KPI 改 `repeat(auto-fit, minmax(min(80px,100%),1fr))`** —— 列数 4→3→2 跳档，
+   与 §4.63 的「数量恒定 → 列数写死」判定冲突。弃。
+4. **KPI 在窄档切竖排列表** —— 519 默认档会从五联卡变五行列表，形态突变，
+   用户要的是「连续稳定」而不是「换一种排法」。弃。
+5. **把 `.ops-grid` 一直排除在居中之外** —— 实测 top 12 / bot 42，仍偏上。已移出。
+
+### 4.67.7 方法论：布局连续性有五个互相独立的层
+
+到这一轮为止，「像搭积木」的机制已经收集齐全，判据各不相同：
+
+| # | 症状 | 机制 | 判据 |
+|---|---|---|---|
+| 1 | 卡片内文字/间距在某宽度突然变 | `sm:/md:` 判**视口**而非卡片 | 模块内部出现 `sm:`/`md:` |
+| 2 | 卡片宽度整体逐档跳 | 尺寸更新走 rAF（后台 ~1fps） | `colW` 是否为 width 的连续函数 |
+| 3 | 卡片变窄，内部图形/列数换档或不动 | `auto-fit` 让宽度决定列数；写死 px 不跟随 | 元素数量是否恒定 |
+| 4 | 同排卡片头高不同、正文起点错位 | 头高由内容（按钮数 / 副标题）决定 | 同宽卡片的 header 高是否一致 |
+| **5** | **同排卡片一个满一个半空** | **内容在正文容器里贴顶** | **内容 `minTop`/`maxBottom` 与正文框的差是否相等** |
+
+第 5 类的判据最直接：**在正文框里量所有非 absolute 子元素的 `minTop` 与 `maxBottom`，
+拿它们跟正文框的 `top`/`bottom` 相减，两个差值应该相等。** 只量
+`scrollHeight == clientHeight` 会漏掉这一整类——不滚动不代表分布均匀。
+
+### 4.67.8 验收
+
+- `cd desktop && npm run build` → **EXIT=0，`built in 5.41s`**；`index-*.js` **369.82 kB**（gzip 109.75）；
+  `index-*.css` 72.46 kB（gzip 13.67）；charts 449.09 kB、grid 211.66 kB、icons 42.26 kB 不变。
+- `target\debug\gw-cli.exe check --listen 127.0.0.1:8799` → **`配置 OK：16532 组，3230 个模型名，入口密钥 已设置`**
+- `target\debug\gw-cli.exe roundtrip --listen 127.0.0.1:8799` → **`往返差异 0 处`**
+- 改动 3 个文件 +26 / −6：`desktop/src/components/Controls.tsx`（+20/−4，`STATE_SHELL`）、
+  `desktop/src/components/overview/ModuleShell.tsx`（+1/−1，`rg-mbody`）、
+  `desktop/src/pages/Overview.tsx`（+25/−5，居中规则 + `:has(> .kpi-grid)` 排除）。
+
+### 4.67.9 工具坑
+
+- **内联 `<style>` 是 JS 模板字符串，CSS 注释里也不能出现反引号**（本轮又因此挂 3 条 TS1005）。
+  注释里要提选择器就写普通文字，或用方括号。
+- `browser.evaluate` 里**不要** `await new Promise(() => {})` 空等，
+  会报 `program is waiting on a promise that can never settle`；要等就
+  `new Promise(res => setTimeout(res, n))`。整个 evaluate 有 **60s 上限**，
+  11 档 × 2400ms 要拆成 2~3 次调用。
+- `location.reload()` 单独发一次 evaluate（返回 `'ok'`），不要塞进带 Promise 的脚本里。
+- 逐档改宽度测完必须 `host.style.width = ''`，否则残留的宽度会污染后续所有测量
+  （本轮 4.67.1 的误判就是这么来的）。
+- 量「是否居中」不能只看 `scrollHeight == clientHeight`，要量非 absolute 子元素的
+  `minTop`/`maxBottom` 与正文框的差。
+- PowerShell 里含中文和正则的 `python -c` 会被 GBK 破坏 → 一律写 `.py` 文件再跑。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

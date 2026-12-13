@@ -499,6 +499,37 @@ function useGridStyles() {
    只有 123px（头部固定两行后矮了 8px）→ 多出 55px 滚动。
    这里把每行改成 flex:1 1 0 均分可用高度：卡被拖高时行距自然变松，
    被拖矮时也不会溢出，且不影响其它 7 个复用 BarView 的模块。 */
+/* —— 正文纵向居中：把「留白不均」收成上下对称 ——
+   .rg-mbody 是 ModuleShell 的正文层（min-h-0 flex-1 overflow-auto）。
+   早先它只是块级滚动容器，内容一律贴顶：站点分级 351px 正文只用到 176px，
+   底部空 164px；最近调用 237px 里用 94px，底部空 144px。卡片越高空得越多，
+   整页看起来就是「留白不均、像搭积木拼出来」。
+   现在正文是 flex 列，首尾子元素各吃一份 margin: auto —— 空间够时上下均分，
+   空间不够时 auto 归零（**不是** justify-content:center，那个在溢出时会把
+   顶部内容顶到滚动区外面，用户永远滚不上去）。 */
+.rg-dash .rg-mbody {
+  display: flex;
+  flex-direction: column;
+}
+.rg-dash .rg-mbody > :first-child {
+  margin-top: auto;
+}
+.rg-dash .rg-mbody > :last-child {
+  margin-bottom: auto;
+}
+
+/* 只有一类正文**不参与**居中：高度 100% 的网格（KPI 五联卡）——
+   它自己就撑满高度，再吃 margin: auto 会溢出。
+   自带内滚的表格（例如最近调用）不需要排除：内容少时上下均分（实测 72/72），
+   内容多到溢出时 margin: auto 自动归零，退回贴顶滚动，正是想要的行为。 */
+.rg-dash .rg-mbody:has(> .kpi-grid) {
+  display: block;
+}
+.rg-dash .rg-mbody:has(> .kpi-grid) > :first-child {
+  margin-top: 0;
+  margin-bottom: 0;
+}
+
 .rg-dash .kpi-bars {
   display: flex;
   height: 100%;

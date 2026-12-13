@@ -165,7 +165,12 @@ export function ModuleShell({
           )}
         </div>
       </header>
-      <div className={`min-h-0 flex-1 overflow-auto ${bodyClass}`}>{children}</div>
+      {/* `rg-mbody`：正文是 flex 列 + 首尾 margin 自动，让内容在卡片里**纵向居中**。
+          没有它时即使三态自己居中了，普通列表（tier 条形、成本明细）仍贴顶，
+          卡片被拉高后底部留一大块空白（实测「站点分级」351px 正文只用到 176px）。
+          margin auto 而不是 justify-content:center —— 后者在内容超过容器时会
+          把顶上那截裁掉，auto 则归零、退回正常滚动。 */}
+      <div className={`rg-mbody min-h-0 flex-1 overflow-auto ${bodyClass}`}>{children}</div>
     </section>
   );
 }
