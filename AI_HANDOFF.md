@@ -9182,6 +9182,95 @@ const d = f.contentDocument, w = f.contentWindow;   // 同源，可全访问
   每约 40px 跳一档），所以「某个窗口不滚」不代表「所有窗口都不滚」；
   每加一档都得重新扫一遍，这是验表的固定成本。
 
+### 4.83 账号运维表：名字列在宽窗口下反而被截
+
+#### 4.83.1 现象
+
+1340 窗口下这张表的可用宽度是 1048.8px，名字列 td 实测 252.9px（1500 窗口 332.4px），
+但「站点 · 账号」那个按钮只占 157px —— `sensenova / sensenova-…` 在 960 到 1500
+**全档位都被省略号截断**，窗口越大反而截得越狠。用户在宽屏上看到的全是 `1715…`。
+
+#### 4.83.2 根因两层
+
+结构是：
+
+```
+button.max-w-[130px]
+  └ div.max-w-[112px]
+      ├ span.truncate.max-w-[62px]   ← group_name
+      ├ span  /
+      └ span.truncate               ← name
+```
+
+1. **三处上限是死值**：130/112/62 只按 960 最小窗口算过。表列变宽后按钮不跟着长。
+2. **内层 div 是 flex 项，宽度取 `max-content`**：内容短就不长。
+   所以**只改 max-w 完全无效**，必须同时给它 `flex-1`（并让按钮 `w-full`）才吃满列宽。
+
+#### 4.83.3 修法
+
+```tsx
+<button className="group flex w-full min-w-0 max-w-[158px] items-center gap-1 text-left
+                   lg:max-w-[220px] xl:max-w-[300px]">
+  <div className="min-w-0 flex-1">
+    <div className="flex items-center gap-1.5 font-semibold text-ink group-hover:text-sky-500">
+      <span className="shrink-0 truncate max-w-[86px] lg:max-w-[100px] xl:max-w-[120px]">{group_name}</span>
+      <span className="shrink-0 text-muted/60">/</span>
+      <span className="min-w-0 flex-1 truncate font-mono text-[12px]">{name}</span>
+    </div>
+    <div className="truncate font-mono text-[11px] text-muted">尾号 … · N 模型</div>
+  </div>
+  <ChevronRight ... />
+</button>
+```
+
+三档上限值都是实测定出来的，不是估的：
+
+| 档位 | 按钮上限 | 定档依据 |
+|---|---|---|
+| 默认（960） | 158px | 166 溢 3px、174 溢 11px、182 溢 19px |
+| `lg`（1024） | 220px | 230 溢 3px |
+| `xl`（1280） | 300px | 320 只再少 1 处截断，不值 |
+
+#### 4.83.4 效果（九档实测，表溢出全 0）
+
+| 窗口 | 按钮宽 | 表宽 | 溢出 | 截断 span 数（改前 → 改后） |
+|---|---|---|---|---|
+| 960 | 158 | 668.8 | 0 | 183 → **139** |
+| 1000 | 158 | 708.8 | 0 | — → 139 |
+| 1024 | 220 | 732.8 | 0 | — → 76 |
+| 1100 | 220 | 808.8 | 0 | — → 76 |
+| 1200 | 220 | 908.8 | 0 | — → 76 |
+| 1280 | 300 | 988.8 | 0 | — → 26 |
+| 1340 | 300 | 1048.8 | 0 | 82 → **26** |
+| 1500 | 300 | 1208.8 | 0 | — → 26 |
+| 1680 | 300 | 1388.8 | 0 | — → 26 |
+
+剩下的 26 / 76 / 139 处是「尾号 + N 模型」那行副标题与超长 group_name，
+由 `lib/auto-title.ts` 悬停显示全文兜底，属预期。
+
+#### 4.83.5 定档过程的反例（重要）
+
+- **给按钮 `w-full` 却不封顶**：960 下 td 被撑到 406.6px、表 892.8px、溢 224px。
+  `table-layout: auto` 会把无上限的列按 `max-content` 处理，长账号名直接顶穿整表。
+  **`flex-1` 与 `max-w` 必须同时存在。**
+- 整表 9 列的 `max-w` 全部解除：960 溢 224 / 1024 溢 160 / 1100 溢 84。
+- 给 `<th>` 加 `width: 22% / 26% / 30%` 没用 —— `table-layout: auto` 忽略百分比。
+- 只放宽 group span 上限（62 → 70~120）对截断数几乎无影响（149 → 132），
+  真正卡住的是 name span 与按钮上限。
+
+#### 4.83.6 回归
+
+960 窗口 6 个页面：`mainOver` 全 0；账号运维 / 可用模型 / 代理出口池 /
+接入站点 / 签到中心 ×2 表溢出全 0。截图核对八列齐整无横滚。
+
+#### 4.83.7 构建
+
+`cd desktop && npm run build`：2254 modules / 7.02s
+- `index-CnqOtIK1.css` **78.41 kB**（gzip 14.85）
+- `index-BmNvxUps.js` 374.81 kB（gzip 111.91）
+- charts 449.09 / grid 211.66 / icons 42.26 未变
+- `chkbt.py`：`css block lines 77 .. 620 / issues 0 / total lines 1279`
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

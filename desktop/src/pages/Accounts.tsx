@@ -372,7 +372,7 @@ export function AccountsPage({
                         <button
                           type="button"
                           onClick={() => onInspect(r.gid)}
-                          className="group flex min-w-0 max-w-[130px] items-center gap-1 text-left"
+                          className="group flex w-full min-w-0 max-w-[158px] items-center gap-1 text-left lg:max-w-[220px] xl:max-w-[300px]"
                         >
                           {/* 这两行原来都无宽度上限：站点名截到 160px，但账号名与
                               副标题是「一行完整文本」，长账号（实测 40+ 字符的 key 名）
@@ -383,12 +383,25 @@ export function AccountsPage({
                               ——滚动条刚好露一条边，看着像没对齐。整表 9 列
                               th/td 各收 2px（px-3→px-2.5、px-2.5→px-2）后
                               表宽 668.8px，名字列反而由 153 涨到 157（省下的边距回到内容）。
-                              被截掉的账号名由 lib/auto-title.ts 悬停显示全文兜住。 */}
-                          <div className="min-w-0 max-w-[112px]">
+                              被截掉的账号名由 lib/auto-title.ts 悬停显示全文兜住。
+                              §4.83：上面那些上限原来是死值 130/112/62，只够 960 那一档，
+                              而且这层 div 是 flex 项、宽度取内容 max-content，内容短就
+                              不长 —— 窗口拉宽到 1340，名字列 td 已有 370px，按钮却还
+                              停在 157px，表越宽、右边留白越多，看着像内容没铺满。
+                              三处一起改：按钮 w-full 用满列宽（仍有 max-w 封顶）；
+                              内层 div 加 flex-1 主动吃掉剩余空间；
+                              账号名 span 加 flex-1 min-w-0 把多出来的宽度接住，
+                              群组名 span 改 shrink-0 让短的群组名不再被「/」挤掉。
+                              上限三档 158/220/300（lg=1024、xl=1280）：
+                              960 档实测 158 是「刚好不溢出」的上限（166 溢 3px、
+                              174 溢 11px、182 溢 19px），1024 档 220（230 溢 3px）、
+                              1280 档 300（320 只再少 1 处截断，不值）。九档实测表溢出全 0，
+                              截图核对 960/1340 均无横滚；截断文字由 auto-title 悬停兜底。 */}
+                          <div className="min-w-0 flex-1">
                             <div className="flex items-center gap-1.5 font-semibold text-ink group-hover:text-sky-500">
-                              <span className="truncate max-w-[62px]">{r.group_name}</span>
-                              <span className="text-muted/60">/</span>
-                              <span className="truncate font-mono text-[12px]">{r.name}</span>
+                              <span className="shrink-0 truncate max-w-[86px] lg:max-w-[100px] xl:max-w-[120px]">{r.group_name}</span>
+                              <span className="shrink-0 text-muted/60">/</span>
+                              <span className="min-w-0 flex-1 truncate font-mono text-[12px]">{r.name}</span>
                             </div>
                             <div className="truncate font-mono text-[11px] text-muted">
                               尾号 {r.key_tail || '—'} ·{' '}
