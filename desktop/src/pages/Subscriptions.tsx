@@ -247,15 +247,15 @@ export function SubscriptionsPage({
         <div className="space-y-1">
           <div className="flex items-center gap-2">
             <Sparkles className="h-4 w-4 text-sky-500" />
-            <h1 className="text-[15px] font-semibold text-ink">
-              订阅登录反代池（WorkBuddy / Trae SOLO / 鹊 Built-in OAuth）
-            </h1>
+            {/* §4.87：同 Clients.tsx —— 把三个反代池名从 h1 挪到副标题，
+                标题才能升到 20px 并继承统一的 accent 短柱。 */}
+            <h1 className="text-[20px] font-bold tracking-tight text-ink">订阅登录反代池</h1>
             <Pill tone={data?.any_enabled ? 'ok' : 'neutral'}>
               {data?.any_enabled ? `已激活 ${data.active_pools} 个反代池` : '全部关闭（零内存占用）'}
             </Pill>
           </div>
           <p className="text-[12px] text-muted">
-            严格按需懒加载：所有池默认关闭，关闭状态下热路径零锁、零后台轮询、零模型注入；开启后可混插 Chat / Messages / Responses / Gemini 五线协议与隐私脱敏。
+            支持 WorkBuddy / Trae SOLO / 鹊 Built-in OAuth —— 严格按需懒加载：所有池默认关闭，关闭状态下热路径零锁、零后台轮询、零模型注入；开启后可混插 Chat / Messages / Responses / Gemini 五线协议与隐私脱敏。
           </p>
         </div>
         <button

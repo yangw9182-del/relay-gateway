@@ -77,15 +77,18 @@ export function ClientsPage({
         <div className="space-y-1">
           <div className="flex items-center gap-2">
             <Terminal className="h-4 w-4 text-emerald-500" />
-            <h1 className="text-[15px] font-semibold text-ink">
-              接入客户端（Claude Code / Codex / Gemini CLI / OpenCode / Qwen / Cline）
-            </h1>
+            {/* §4.87：标题原本是 `text-[15px] font-semibold` 并把 6 个客户端名
+                全塞在括号里 —— 实测只要字号提到 16px 就会折成两行，所以它一直
+                停在 15px，也就没资格用其它 8 个页面那套 20px + accent 短柱的
+                标题规则。这里把客户端清单挪进副标题，标题只留四个字，
+                于是可以升到 20px 并自动继承短柱。 */}
+            <h1 className="text-[20px] font-bold tracking-tight text-ink">接入客户端</h1>
             <Pill tone={(data?.connected || 0) > 0 ? 'ok' : 'neutral'}>
               已接入 {data?.connected || 0} 个客户端
             </Pill>
           </div>
           <p className="text-[12px] text-muted">
-            纯事件驱动零后台内存占用：接入时自动备份原始配置文件并签发专属 `ck_*` 子密钥，断开时按字节无损还原并吊销临时密钥。
+            支持 Claude Code / Codex / Gemini CLI / OpenCode / Qwen / Cline —— 纯事件驱动零后台内存占用：接入时自动备份原始配置文件并签发专属 `ck_*` 子密钥，断开时按字节无损还原并吊销临时密钥。
           </p>
         </div>
         <button

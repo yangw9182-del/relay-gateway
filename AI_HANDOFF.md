@@ -9519,6 +9519,111 @@ DOM 复制到 main 顶部，因为当前 `data.blocked` 为空不渲染）：
 
 它比截图快得多，而且能抓到「只差 3px、肉眼几乎看不出但确实有滚动条」这类问题。
 
+### 4.87 指标卡离开首页就失去全部排版（6 个页面 30 张卡）
+
+#### 4.87.1 现象
+「账号运维 / 监控与流水 / 代理出口池 / 签到中心 / 生态与账本」这几个页面顶部的
+四联指标卡，实测 `padding: 0px`（文字紧贴卡片左边框）、`rg-fluid-label` 与
+`rg-fluid-num` 的 computed `font-size` **同为 16px**（标签和数字一样大，没有层级）、
+3px 的 accent 左侧色条 `height: 0px`（完全看不见）。卡片因此渲染成「灰底方块里
+四行同号灰字」，和首页五联卡的「10px 标签 + 19px 大数字 + 单行说明 + accent 色条」
+完全不是一个东西。
+
+#### 4.87.2 根因
+`components/Controls.tsx` 的 `StatCard` 根节点是 `apple-card rg-fluid-card`，
+内部用 `rg-fluid-label / rg-fluid-icon / rg-fluid-num / rg-fluid-hint / rg-fluid-bar`
+五个类。但这五个类的**全部样式只写在 `pages/Overview.tsx` 的内联样式表里，而且
+每一条都带 `.rg-dash` 前缀**：
+
+- `.rg-dash .rg-fluid-card { padding: clamp(9px,3.4cqi,15px) clamp(11px,4cqi,17px) }`
+- `.rg-dash .rg-fluid-num { font-size: clamp(18px,11.8cqi,33px) }`
+- `.rg-dash .rg-fluid-label { font-size: clamp(10px,3.4cqi,11.5px) }`
+- `.rg-dash .rg-fluid-hint { font-size: clamp(9.5px,3.2cqi,11px) }`
+- `.rg-dash .rg-fluid-bar { top: ...; bottom: ... }`
+
+`index.css` 里关于 `rg-fluid` 从来只有一句 `.rg-fluid-card { container-type: inline-size }`。
+于是 StatCard 一旦离开 `.rg-dash` 作用域，就只剩 Tailwind 的默认排版：没有内边距、
+label/num/hint 全都回落到继承的 16px、色条的 `top/bottom` 未定义导致绝对定位元素
+高度塌成 0。首页因为前缀在所以一直正常 —— 这就是「两套观感」的来源。
+
+#### 4.87.3 修法
+把排版基线下沉到 `index.css` 的 `@layer components`，以 `.rg-fluid-card` 为根：
+
+```css
+.rg-fluid-card { container-type: inline-size; padding: 11px 13px; }
+:where(.rg-fluid-card) .rg-fluid-num   { font-size: clamp(17px, 8.6cqi, 27px); }
+:where(.rg-fluid-card) .rg-fluid-label { font-size: clamp(10px, 4cqi, 11.5px); }
+:where(.rg-fluid-card) .rg-fluid-hint  { font-size: clamp(9.5px, 3.8cqi, 11px); }
+:where(.rg-fluid-card) .rg-fluid-bar   { top: 10px; bottom: 10px; }
+```
+
+三个关键决定：
+
+1. **卡片自己的 padding 用固定 px，不用 cqi**。`cqi` 只能参照**祖先**查询容器，
+   而卡片自己就是容器，所以它自己的 padding 用 cqi 会退回视口百分比（这正是
+   §4.79 在首页要给 `.kpi-grid` 额外加 `container-type` 的原因）。后代元素的
+   `font-size` 用 cqi 参照的才是卡片自身的内容盒，可以连续变化。
+2. **子元素规则一律套 `:where()`**，把权重压到 0,1,0。首页的 `.rg-dash .rg-fluid-num`
+   是 0,2,0，必然覆盖这里 —— 这样不管样式表谁先谁后（内联 `<style>` 在 body 里、
+   打包 CSS 在 head 里），五联卡那套档位都不会被基线抢走。
+3. **色条必须显式给 top/bottom**。它是个 `absolute left-0 w-[3px]` 的 div，
+   在首页靠 `.rg-dash .rg-fluid-bar` 的 clamp 撑开；没有父级规则时高度就是 0。
+
+#### 4.87.4 实测（iframe 探针）
+| 页面 | 卡数 | 卡宽 | padding | label | num | hint | 色条高 | 截断 | 溢出 |
+|---|---|---|---|---|---|---|---|---|---|
+| 账号运维 960 | 4 | 334 | 11px 13px | 10px | 19.6 | 9.5px | 75 | 0 | 0 |
+| 账号运维 1340 | 4 | 256 | 11px 13px | 10px | 19.6 | 9.5px | 75 | 0 | 0 |
+| 监控与流水 960 | 4 | 334 | 11px 13px | 10px | 19.6 | 9.5px | — | 0 | 0 |
+| 代理出口池 1340 | 5 | 202 | 11px 13px | 10px | 17.0 | 9.5px | 75 | 0 | 0 |
+| 签到中心 1340 | 4 | 256 | 11px 13px | 10px | 19.6 | 9.5px | 75 | 0 | 0 |
+
+首页回归（`.rg-dash` 覆盖仍生效）：960 卡宽 123 / padding 11px / num 18px；
+1340 卡宽 199 / padding `11px 17px` / num 19.34px；1920 卡宽 280 / num 28.8px；
+14 个模块 `rg-mbody` 纵向溢出 3 档全 0。
+
+顺带订正一条误判：签到中心那两张卡（今日签到成功 / 今日折算入账）的
+`scrollHeight - clientHeight = 19px` 依旧存在，但差额小于内部装饰
+`.fx-aurora` 的高度（133px），是绝对定位装饰溢出，卡片本身 `overflow-hidden`
+不出滚动条 —— 与 `.rg-hero-card` 同一种情况，不是缺陷。
+
+#### 4.87.5 页面 H1 层级统一（顺带）
+全站 H1 原本三套并存：
+
+- `text-[20px] font-bold tracking-tight text-ink` × 8 页（已有 3px accent 短柱）
+- `text-[18px] font-bold` × 1 页（`CallHistory.tsx`，无短柱）
+- `text-[15px] font-semibold` × 2 页（`Clients.tsx` / `Subscriptions.tsx`，无短柱）
+
+15px 那两页之所以一直提不上去，是因为标题把客户端清单全塞在括号里：实测容器
+647px 宽时 15px 不换行（h1 453×23），**一提到 16px 立刻折成两行**（475×48），
+17~20px 依次 475×51 / 476×54 / 477×57 / 478×60。所以修法不是改字号，而是把清单
+挪进副标题：
+
+- `Clients.tsx`：`接入客户端（Claude Code / Codex / Gemini CLI / OpenCode / Qwen / Cline）`
+  → h1 只留「接入客户端」，清单移到 `<p>` 开头「支持 Claude Code / Codex / … —— 纯事件驱动…」。
+- `Subscriptions.tsx`：`订阅登录反代池（WorkBuddy / Trae SOLO / 鹊 Built-in OAuth）`
+  → h1 只留「订阅登录反代池」，清单同样前置到副标题。
+- `CallHistory.tsx`：18px → 20px，直接命中现成的短柱规则。
+
+实测 960 / 1100 / 1340 三档：三个页面 H1 全部 `20px / 700 / 单行 / 30px 高`，
+`::before` 宽 3px、渐变 accent 0.95→0.28，副标题两行不溢出，`mainOver` 全 0。
+
+#### 4.87.6 构建
+- `chkbt.py`：`css block lines 77 .. 642 / issues 0 / total lines 1301`（未变）。
+- `npm run build`：2254 modules / 7.67s / `index-BxCKjQx9.css` **79.37 kB**
+  （gzip 15.01）/ `index-CriQH64O.js` **375.68 kB**（gzip 112.50）；
+  charts 449.09 / grid 211.66 / icons 42.26 未变。
+- CSS 从 79.10 → 79.37 kB，增的 0.27 kB 就是这套全局基线。
+
+#### 4.87.7 遗留
+- 生态与账本页的四张 StatCard 依赖账本接口，dev 未登录时整块不渲染，本轮无法
+  实测；但规则是全局的，与其它页同一条路径。
+- 5 处表格 `max-h-[calc(100vh-Npx)]` 的硬编码视口假设仍未改（见 §4.86 遗留）；
+  已验证的替代方案是「页面根容器 flex 列 + 表格卡 `flex-1 min-h-[200px]`」，
+  960 宽下 620/700/760/860 四个高度都能把页面级滚动压到 0。
+- 首页五联卡的 `@container (max-width:132px)` / `(max-width:92px)` 窄档规则仍是
+  首页专属，其它页面的指标卡宽度不会低于 200px，无需跟进。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

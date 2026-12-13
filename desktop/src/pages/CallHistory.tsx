@@ -211,7 +211,9 @@ export function CallHistoryPage({ onToast }: { onToast: (m: string, k?: 'ok' | '
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
-              <h1 className="text-[18px] font-bold tracking-tight text-ink">调用历史</h1>
+              {/* §4.87：原本是 18px，比其它 8 个页面的 20px 小一档，也就没命中
+                  统一的 accent 短柱规则。这里对齐到 20px，标题层级全站一致。 */}
+              <h1 className="text-[20px] font-bold tracking-tight text-ink">调用历史</h1>
               <Pill tone={enabled ? 'ok' : 'neutral'}>{enabled ? '持久化已开启' : '未开启'}</Pill>
               {!enabled && (
                 <span className="text-[11px] text-muted">

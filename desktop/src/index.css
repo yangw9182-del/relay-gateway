@@ -203,17 +203,49 @@ html[data-reduce-motion='1'] [class*='[animation:drawerIn'] {
   }
 
   /**
-   * 小型指标卡的容器查询基准。
+   * 小型指标卡（StatCard）的排版基线。
    *
-   * `rg-fluid-*` 系列用的 `cqi` 是「最近一个查询容器」的百分比。首页的网格项
-   * （`.rg-dash .react-grid-item`）本身就是查询容器，所以那里一直正常；但
-   * StatCard 还被账号/签到/生态/日志/连接池等 6 个页面复用，这些页面没有查询
-   * 容器，`cqi` 会退回视口百分比 —— 卡片被拉宽时字号不同步、被压窄时也不收。
-   * 这里只给卡片自己加 `inline-size` 容器（不改高度计算，不裁剪绝对定位子元素），
-   * 让所有复用点的 clamp 都以「卡片自身宽度」为基准连续变化。
+   * §4.87：这里的规则原本只有一句 `container-type: inline-size`，字号与内边距
+   * 全都写在 `pages/Overview.tsx` 的内联样式表里，而且每条都带 `.rg-dash` 前缀。
+   * 结果 StatCard 一离开首页就完全失去排版：账号运维、监控与流水、代理出口池、
+   * 签到中心、生态与账本这 6 个页面上约 30 张卡实测 `padding: 0`（文字紧贴卡片
+   * 边缘）、label / num / hint 的 computed font-size 全是 16px（标签和数字一样大、
+   * 没有层级）、3px 的 accent 色条因为 top/bottom 未定义而高度为 0（完全看不见）。
+   * 首页因为 `.rg-dash` 前缀存在所以一直正常，这就是两套观感的来源。
+   *
+   * 现在把基线收到这里，以 `.rg-fluid-card` 为根：
+   * - `cqi` 只能参照**祖先**查询容器。卡片自己就是容器，所以它自己的 padding
+   *   不能用 cqi（会退回视口百分比），这里用固定 px；而卡片**后代**的
+   *   `font-size` 用 cqi 参照的正是卡片自身的内容盒，是连续变化的。
+   * - 子元素规则统一用 `:where()` 把选择器权重压到 0,1,0。首页的
+   *   `.rg-dash .rg-fluid-num` 是 0,2,0，必然覆盖这里 —— 这样无论样式表谁先
+   *   谁后（内联 `<style>` 在 body 里、打包 CSS 在 head 里），五联卡的档位
+   *   都不会被这套基线抢走。
+   * - 内边距取 11px/13px：这些页面的卡片最小约 255px 宽（1340 下四列），
+   *   最大约 340px（960 下两列），13px 不会显得空，11px 也不会顶到边。
    */
   .rg-fluid-card {
     container-type: inline-size;
+    padding: 11px 13px;
+  }
+
+  :where(.rg-fluid-card) .rg-fluid-num {
+    font-size: clamp(17px, 8.6cqi, 27px);
+  }
+
+  :where(.rg-fluid-card) .rg-fluid-label {
+    font-size: clamp(10px, 4cqi, 11.5px);
+  }
+
+  :where(.rg-fluid-card) .rg-fluid-hint {
+    font-size: clamp(9.5px, 3.8cqi, 11px);
+  }
+
+  /* 色条必须给上下两端定值，否则 absolute 元素高度塌成 0 —— 这是它在
+     首页以外全部不可见的原因。 */
+  :where(.rg-fluid-card) .rg-fluid-bar {
+    top: 10px;
+    bottom: 10px;
   }
 
   .apple-glass {
