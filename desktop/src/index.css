@@ -951,12 +951,49 @@ html.dark:not([data-glass='1']) .apple-card {
  * 显式排除。`rg-hero-card` 有自己的强调阴影（下方 L1000 附近覆盖），
  * 这里用 `:not()` 让开，避免两条规则互相抢。
  */
-html.dark:not([data-glass='1']) .apple-card:not(.rg-hero-card) {
+html.dark:not([data-glass='1']) .apple-card:not(.rg-hero-card):not(:where(.apple-card .apple-card)) {
   box-shadow:
     inset 0 1px 0 rgb(255 255 255 / 0.05),
     0 1px 2px rgb(0 0 0 / 0.45),
     0 14px 34px -16px rgb(0 0 0 / 0.62),
     0 0 0 1px rgb(var(--c-accent) / 0.045);
+}
+
+/**
+ * §4.96 卡内卡：内嵌，不再「浮出画布」。
+ *
+ * 首页「核心指标」模块里的 5 张 StatCard 用的是同一套 `.apple-card`，也就是
+ * 一张已经浮在画布上的卡里又放了 5 张同样带落影的卡 —— 实测 19 张 `.apple-card`
+ * 里有 5 张是嵌套层级。§4.94 给顶层卡补的那套暗色重阴影（近影 0.45 + 远影
+ * 0.62 + 1px accent 外圈）落到这 5 张上就变成「盒子里再浮 5 个盒子」：局部
+ * 叠了 5 层黑，卡片之间的缝比卡片本身还暗，正是用户说的「像搭积木」。
+ *
+ * 层级语义应该是两层而不是三层：
+ *   画布 → （落影 + 外圈）卡片 → （内嵌 + 描边）卡内卡
+ * 所以内嵌卡只留一圈 1px 内描边 + 一道顶部内高光，靠 `--c-elevated` 的极淡
+ * 提亮与父卡区分；它不需要再「离开」父卡，因为父卡已经离开画布了。
+ * 用未分层规则（不带 @layer）覆盖 `@layer components` 里的 `.apple-card`，
+ * 层优先级天然更高，不必堆特异性。
+ */
+.apple-card:where(.apple-card .apple-card) {
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.5),
+    inset 0 0 0 1px rgb(var(--c-border) / 0.55);
+}
+/* 顶层卡的顶部内高光（上方 L922 那段）落到内嵌卡上会变成两层高光叠在
+   一起，把卡面提得比父卡还亮 —— 显式关掉。选择器写回与上面同一条链，
+   靠"后出现"赢，不去动特异性。 */
+html:not([data-glass='1']) .apple-card:where(.apple-card .apple-card) {
+  background-image: none;
+}
+html.dark .apple-card:where(.apple-card .apple-card) {
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.04),
+    inset 0 0 0 1px rgb(var(--c-border) / 0.5);
+  background-color: rgb(var(--c-elevated) / 0.42);
+}
+html.dark:not([data-glass='1']) .apple-card:where(.apple-card .apple-card) {
+  background-image: none;
 }
 
 /* §4.74 画布环境光：给空白的画布加两层极淡的径向光。

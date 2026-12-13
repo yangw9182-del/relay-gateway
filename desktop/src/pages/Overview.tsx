@@ -468,11 +468,15 @@ function useGridStyles() {
 .rg-dash .rg-t-md {
   font-size: clamp(10.5px, 2.3cqi, 12px);
 }
+/* §4.96 字脚下限抬到 10px：窄卡（3 栅格 160~256px）里 cqi 项本来就够不到，
+   真正的生效值是下限。9 / 9.5px 在 125% 缩放屏上会糊成一团（实测首页有
+   12 处 9~9.5px 的「活站率」「累计成功」等标签）。只抬下限，上限不动，
+   宽卡上的观感完全不变。 */
 .rg-dash .rg-t-sm {
-  font-size: clamp(9.5px, 2cqi, 11px);
+  font-size: clamp(10px, 2cqi, 11px);
 }
 .rg-dash .rg-t-xs {
-  font-size: clamp(9px, 1.8cqi, 10.5px);
+  font-size: clamp(10px, 1.8cqi, 10.5px);
 }
 /* —— 2×2 计数格：4 块数量恒定，列数不该交给 auto-fit ——
    早先 rg-grid-fit-sm 在 214px 卡宽下排成 2 列，4 块正好 2 行，看起来正常；
