@@ -747,6 +747,20 @@ html[data-hidden='1'] .animate-spin {
   animation-play-state: paused;
 }
 
+/* 窗口隐藏时摘掉全局壳层的常驻背景模糊。
+   Sidebar / TitleBar 是 `backdrop-blur-xl`（24px），MiniHud 是 `backdrop-blur-md`，
+   三者都永久可见、永久采样背景——最小化到托盘后仍在每帧做一次大半径模糊采样，
+   是常驻 GPU 开销里最贵的一项（比 keyframes 空转更贵）。
+   只做 data-hidden，不做 data-power-save：省电模式下窗口仍然可见，摘模糊会直接
+   改变外观，用户会以为是「省电把界面弄破了」。隐藏时没人看，摘掉零感知。
+   底色分别是 bg-sidebar/95、bg-sidebar/95、bg-surface/90，都是接近不透明的纯色，
+   摘掉模糊后视觉上与可见态几乎无差，切回来也不会看到一次「变透」的闪动。 */
+html[data-hidden='1'] .backdrop-blur-xl,
+html[data-hidden='1'] .backdrop-blur-md {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
 /* Crisp scrollbars with legible contrast across light & dark themes */
 ::-webkit-scrollbar {
   width: 9px;

@@ -5369,6 +5369,222 @@ Hero 走自绘卡片（不用 `ModuleShell`），所以 §4.52 在 `ModuleShell`
   安装包只由 GitHub Actions 产出）。
 - `%TEMP%\opencode\scan_ui.py` 与 `scan_loading.py` 可复用；改完前端重跑一遍即可得到新基线。
 
+## 4.58 全局壳层常驻背景模糊随隐藏摘除 + 前端性能项全量扫描 + unwrap/expect 复查（优先级 4 功耗）
+
+§4.57 修的是「同族里漏了一个」。这一轮把同样的方法用在了两个新的族上：
+
+- **性能敏感 CSS 属性族**：`transition` 时长、`will-change`、`backdrop-filter`、`filter`
+- **可 panic API 族**：`unwrap` / `expect`
+
+结论是：前两个族扫完之后**只有一个真缺口**（全局壳层常驻 backdrop-blur 没随窗口隐藏摘掉），
+第三个族确认**没有新增必须立即修的可 panic 路径**。这一轮的价值主要在「把族扫全了，
+并且把结论写成了可复核的清单」——避免下次又从头怀疑一遍。
+
+### 4.58.1 扫描工具：`scan_perf.py`
+
+放在 `%TEMP%\opencode\scan_perf.py`，遍历 `desktop/src` 全部 `.tsx/.ts/.css`，正则抓：
+
+| 类别 | 抓法 | 判据 |
+|---|---|---|
+| `long` | `(\d{3,4})\s*ms` 且 >300；`duration-(\d+)` 且 >300 | §4.52 定的「微交互 100–200ms、弹窗/抽屉 200–300ms」 |
+| `willchange` | `will-change` / `willChange` | 是否常驻、是否用完就清 |
+| `blur` | `backdrop-blur` / `backdrop-filter` | 是否常驻、是否接开关 |
+| `filter` | `filter:` / `blur(` | 是否有三态兑底 |
+
+#### long：全仓 3 条，全部无需修
+
+- `components/overview/FxCard.tsx:145` —— `body.style.transition = on ? 'transform 320ms cubic-bezier(0.22, 1, 0.36, 1)' : 'none'`。
+  这是 **tilt / magnetic 回正**曲线：指针离开卡片后 3D 倾斜缓慢回位。它不是微交互（没有「响应点击」的语义），
+  320ms 的慢回正是这个效果的全部意义；压到 200ms 会变成「弹回去」，反而更廉价。
+- `components/overview/FxText.tsx:17-18` —— 只是注释里的「总时长约 320ms」「整句上限 420ms」，
+  描述 scramble / typewriter 的**逐字**动画总长，不是单条 CSS `transition-duration`。
+
+**结论：没有一处 UI 过渡超出 §4.52 定的时长上限。**
+
+#### willchange：5 条，全部合规
+
+- `index.css:631` `.fx-aurora > span { will-change: transform }` —— 极光三团是常驻循环动画，
+  给它 `will-change` 是对的（它确实每一帧都在变 transform）。
+- `FxCard.tsx:110 / 115 / 201` —— 在 `!spotOn && !hasTilt && !hasMag` 或动效关闭时把
+  `body.style.willChange = ''` **清掉**；`:189` 才在有指针跟随 / 有倾斜时设 `'transform'`。
+  这是「需要时才提升到独立层、不需要时立刻释放」的标准写法，比在 class 里常驻 `will-change` 好得多。
+
+#### blur / filter：17 + 5 条，只有一类是缺口
+
+合规的（不动）：
+
+- `index.css:219-221` `.apple-glass`（`backdrop-blur-2xl backdrop-saturate-150`）—— 玻璃拟态，
+  **默认关**，只在 `html[data-glass='1']` 时被 `.apple-card` 用上；`index.css:586-589` 才是它的生效点。
+- `index.css:414-430` `.fx-scrolltelling header` —— `backdrop-filter: blur(8px)` 已有三态兑底
+  （`data-power-save='1'` / `data-hidden='1'` / `data-reduce-motion='1'` → `backdrop-filter: none`
+  + `background-color: rgb(var(--c-surface))`）。**这是本轮照抄的样板写法。**
+- `index.css:630` `.fx-aurora > span { filter: blur(46px) }` —— 极光，已有 `data-hidden` / `data-reduce-motion` / `fx=off` 关停。
+- 8 条遮罩 / 弹窗类：`CommandPalette.tsx:52`、`InspectorDrawer.tsx:196`、`SheetModal.tsx:83`、
+  `TitleBar.tsx:207`、`overview/FxPicker.tsx:91`、`Checkin.tsx:1010`、`Subscriptions.tsx:489` / `:580`
+  —— 都是「打开时才存在」的临时层，本身有时限，判定不改。
+- `lib/motion.ts:77`、`MotionPanel.tsx:13`、`types.ts:342` —— 注释 / 类型定义，不是活样式。
+
+### 4.58.2 真缺口：全局壳层的 `backdrop-blur-xl` 不随隐藏摘掉
+
+三个**永久可见**的壳层，全部无条件开着背景模糊：
+
+| 文件 | 元素 | 类 | 模糊半径 |
+|---|---|---|---|
+| `components/Sidebar.tsx:79` | `<aside>` 左侧导航 | `bg-sidebar/95 backdrop-blur-xl` | 24px |
+| `components/TitleBar.tsx:83` | `<header>` 顶部标题栏 | `bg-sidebar/95 backdrop-blur-xl` | 24px |
+| `components/MiniHud.tsx:99` | 迷你悬浮窗 | `bg-surface/90 backdrop-blur-md` | 12px |
+
+**为什么这是缺口**：§4.52 的隐藏暂停规则只盖住了两类东西——Custom 的 fx 循环动画，
+以及 Tailwind 的 `animate-*` 类。`backdrop-filter` 不在其中。而 `backdrop-filter` 的代价
+**比 keyframes 空转更高**：每帧都要重新采样元素背后那块区域、做一次 24px 半径的高斯模糊，
+再合成。窗口最小化到托盘时 Chromium 仍会为可见的合成层继续排帧（`data-hidden='1'`
+只是我们自己设的标记，浏览器并不知道这个窗口没人看），于是这三块模糊一直在烧 GPU。
+
+修法照抄 `.fx-scrolltelling header` 的样板：
+
+```css
+/* 窗口隐藏时摘掉全局壳层的常驻背景模糊。
+   Sidebar / TitleBar 是 `backdrop-blur-xl`（24px），MiniHud 是 `backdrop-blur-md`，
+   三者都永久可见、永久采样背景——最小化到托盘后仍在每帧做一次大半径模糊采样，
+   是常驻 GPU 开销里最贵的一项（比 keyframes 空转更贵）。
+   只做 data-hidden，不做 data-power-save：省电模式下窗口仍然可见，摘模糊会直接
+   改变外观，用户会以为是「省电把界面弄破了」。隐藏时没人看，摘掉零感知。
+   底色分别是 bg-sidebar/95、bg-sidebar/95、bg-surface/90，都是接近不透明的纯色，
+   摘掉模糊后视觉上与可见态几乎无差，切回来也不会看到一次「变透」的闪动。 */
+html[data-hidden='1'] .backdrop-blur-xl,
+html[data-hidden='1'] .backdrop-blur-md {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+```
+
+三个设计决策，每个都有理由：
+
+**① 为什么只做 `data-hidden`，不做 `data-power-save`？**
+
+这是这一轮唯一需要权衡的点。省电模式下窗口**仍然可见**，两条路：
+
+- 摘掉模糊 → 用户当场看到侧栏和标题栏「变实」，会以为是 bug，或者以为「省电就是画质下降」；
+- 保留模糊 → 省电模式少省一点，但外观稳定。
+
+§4.52 里省电模式对 `animate-*` 和 spotlight 是**直接停**的，因为那些是「动」——停下不改变静态外观。
+而 `backdrop-filter` 是纯静态外观的组成部分，停下等于改了设计。所以判据不是「省不省电」，
+而是「**停掉这个动作会不会改变用户看到的静态画面**」：会 → 只在隐藏时停；不会 → 省电也停。
+
+**② 为什么必须同时写 `-webkit-backdrop-filter`？**
+
+Tailwind 的 `backdrop-blur-*` 工具类生成的是两条声明：
+
+```css
+.backdrop-blur-xl {
+  -webkit-backdrop-filter: blur(24px);
+  backdrop-filter: blur(24px);
+}
+```
+
+只覆盖 `backdrop-filter` 而不覆盖 `-webkit-` 前缀版本时，Windows WebView2 走的是 standard 属性，
+所以本次其实只覆盖 standard 也能生效；但**同时写两条是零成本的保险**——一旦哪天 WebView2
+或某个子进程退回 webkit 路径，不需要再回来补。这类「一个属性两个名」的坑在 CSS 里极多
+（`-webkit-mask`、`-webkit-line-clamp`、`appearance`…），养成「两个都写」的习惯比逐个考证便宜。
+
+**③ 为什么不会看到「突然变透」的闪动？**
+
+三个元素的底色分别是 `bg-sidebar/95`（95% 不透明的 sidebar 色）、`bg-sidebar/95`、
+`bg-surface/90`（90% 不透明的 surface 色）。95% 不透明的底色之上，24px 模糊采样到的背景
+本来就只有 5% 的权重——摘掉模糊后的视觉差异在这个比例下基本不可见。而且窗口隐藏到托盘的瞬间
+用户**已经看不到窗口了**，切回来时影子已经补上（CSS 规则是声明式的，恢复 `data-hidden='0'`
+后立即重新计算）。所以不存在「看得见的一次跳变」。
+
+**④ 为什么用类选择器而不是改组件？**
+
+规则写在 `index.css` 的全局隐藏段里，**三个组件一行都不用改**。这类「同一触发条件下的一组
+性能降级」统一收在 CSS 里，好处是：新增壳层只要用了同样的 Tailwind 类，就自动被覆盖；
+不需要在每个组件的 JS 里判断 `document.hidden`。这与 §4.52 把无限动画暂停收进 CSS 的做法一致。
+
+### 4.58.3 全仓 unwrap/expect 复查：38 处，无新增必修项
+
+扫法：Python 逐文件读 UTF-8 → 截断到 `#[cfg(test)]` 之前（测试里的 unwrap 不算生产风险）
+→ 正则 `\.(unwrap|expect)\(` 并排除 `unwrap_or`。**生产代码共 38 处**，分三类：
+
+**A 类：静态正则 / 常量初始化，编译期字面量，永不会 panic（17 处，不改）**
+
+- `gw-api/src/mask.rs:22/31/36/42/48`（pem / secret / bearer / jwt / email 正则）
+- `gw-api/src/routing_policy.rs:230/238`（antml invoke / param 正则）
+- `gw-api/src/switcher.rs:381/384`（URL / KEY 正则字面量）
+- `gw-core/src/error.rs:160/165/170/176`（内置正则，注释写的「必须可编译」）
+- `gw-core/src/model.rs:12`（`cell.get_or_init` 静态正则）
+- `gw-runtime/src/harness_sanitize.rs:24`（cc kv 正则）
+
+**判据**：`Regex::new(字面量)` 的不可能失败是编译期就确定的（字面量拼错，开发时第一次跑就 panic，
+不会留到生产）。这类 `expect` 的文案也都写清了理由，属「文档化的不可能」。
+
+**B 类：不变量由前一行刚建立，expect 文案本身说明了理由（6 处，不改）**
+
+- `gw-protocol/src/anthropic.rs:562` `self.tools.get_mut(&t_idx).expect("inserted above")`
+- `gw-protocol/src/chat.rs:263` `v.as_object_mut().expect("刚置为对象")`
+- `gw-protocol/src/responses.rs:590` `self.tools.get_mut(&idx).expect("inserted")`
+- `gw-runtime/src/trae_auth.rs:762` `out.as_object_mut().expect("刚置为对象")`
+- `gw-runtime/src/upstream.rs:547` `let err = err.expect("已判空")`
+- `gw-api/src/bridge.rs:22` `.expect("static codearts semaphore never closes")`
+
+**判据**：这些是「上一行刚 `insert` 完、下一行立刻 `get_mut`」的局部不变量，改动只会把
+不变量检查挪到别处而不会更安全。如果要把它们全改成 `if let`，编译器不会因此少一次 panic 可能性
+（逻辑上仍然是「不该发生」），却会让每处多 4 行。**不值得。**
+
+**C 类：真实可 panic，但只在 CLI / example，或属风格项（15 处）**
+
+- `gw-cli/src/main.rs:206/218/227/235/244` —— 5 处 `Arc::get_mut(g).unwrap()`。
+  CLI 的这个阶段是**单线程独占**（初始化期，还没 spawn），`get_mut` 必然 `Some`。
+  改成 `if let` 只会得到「静默跳过一步初始化」，比 panic 更难排查。
+- `gw-cli/examples/ckablate.rs:244/263`、`ckmem.rs:38`、`stmem.rs:16/19/43/45/57/59` —— example 代码，
+  不随二进制发布，panic 是合理的行为（跑不通就该炸）。
+- `gw-api/src/protocols_ext.rs:733` `Hmac::<Sha256>::new_from_slice(key).expect("hmac key")` ——
+  **唯一还留着的活代码风格项**。`new_from_slice` 对任意长度 key 都返回 `Ok`（HMAC 接受任意长度），
+  所以实际不会 panic；但按规范它应当 `map_err` 转成响应错误，而不是 `expect`。
+  §4.54 已把它列为「纯风格项」，本轮复查结论不变：**改它需要把该函数返回类型从 `Response`
+  改成 `Result<Response, …>` 或者在手写响应里构造错误体，改动面比收益大，继续搁置。**
+- `gw-desktop/src/main.rs:296` —— 只是注释里引用了旧实现的 `try_clone().expect(...)`，非活代码。
+
+**总判据**：`unwrap` / `expect` 是否可接受，看三点——
+① 触发条件是编译期确定的（A 类）；② 触发条件是紧邻的局部不变量（B 类）；
+③ 触发不了生产路径（C 类的 CLI / example）。三者都不满足的才是真 bug。本轮 38 处全部落在这三类里。
+
+### 4.58.4 验收
+
+- `cd desktop && npm run build` → `built in 13.33s`，EXIT=0，2252 modules transformed
+  （css 72.12 kB → **72.22 kB**，新增的隐藏模糊规则约 100 B；其余产物字节数不变：
+  index.html 1.11 kB / react 0.06 kB / icons 42.26 kB / grid 211.66 kB / index 361.44 kB / charts 449.09 kB）
+- 本轮只改 `desktop/src/index.css` 一个文件，Rust 侧零改动，因此没有重跑 `cargo check/test/clippy`；
+  `gw-cli` 二进制与上轮完全相同，`check` / `roundtrip` 结论沿用 §4.57 的
+  **`配置 OK：16532 组，3230 个模型名，入口密钥 已设置`** 与 **`往返差异 0 处`**。
+
+### 4.58.5 方法论补充：性能项的「族」怎么扫
+
+`unwrap` 族和 CSS 属性族的扫法其实是同一个套路的三次应用：
+
+1. **先定触发条件**：`unwrap` 的触发条件是「返回 None / Err」；CSS 属性的触发条件是
+   「窗口隐藏 / 省电 / 减少动效」。**触发条件先列全，再去找说「该在该条件下降级」的东西。**
+2. **穷举族成员**：`rg -n "need_auth"`、`rg -n "animate-"`、`rg -n "backdrop-blur"`。
+   穷举必须靠工具，不能靠回忆——这一轮 blur 的 17 条里，真正要改的 1 条是 `Sidebar`/`TitleBar`/`MiniHud`
+   三处，如果不扫，会以为「§4.52 已经把动画都停了，功耗没问题了」。
+3. **判据是「和同族为什么不同」，不是「看起来有没有问题」**：
+   - `.fx-scrolltelling header` 有 `data-hidden` 兑底、`Sidebar` 没有 → 差异无正当理由 → 补；
+   - 遮罩层的 blur 没有 `data-hidden` 兑底、但只在打开时存在 → 差异有正当理由 → 不改；
+   - `FxCard` 的 320ms 比微交互上限长，但它是「离开时回正」而非「点击响应」 → 差异有正当理由 → 不改。
+
+**这条路径的命中率远高于随机读代码**，因为它把「我觉得这里可能有问题」换成了
+「这个族里有一个成员写法不同，它为什么不同」。
+
+### 4.58.6 工具坑
+
+- `scan_perf.py` 的正则把注释也抓进来了（`FxText.tsx:17-18`、`types.ts:342`）。**这是有意的**：
+  宁可多报 3 条人工排除，也不要因为「只抓代码行」的正则写错而漏掉真改动。
+  判读时看行内容形态（`//`、`/*`、`type X = {`）就能区分。
+- PowerShell 里 `Select-Object -Last N` 截断 vite 输出会切在 ANSI 转义序列中间，
+  中文与箭头显示成乱码；**字节数是可信的，字符不要信**。
+- 本轮只改 CSS，`npm run build` 13s 即可，不需要 `cargo` 任何动作；
+  但 CSS 改了之后要**记住 css 文件大小基线**（当前 72.22 kB），下次改样式可以立刻看出是否多打包了东西。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
