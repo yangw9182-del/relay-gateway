@@ -9271,6 +9271,104 @@ button.max-w-[130px]
 - charts 449.09 / grid 211.66 / icons 42.26 未变
 - `chkbt.py`：`css block lines 77 .. 620 / issues 0 / total lines 1279`
 
+### 4.84 KPI 主数字全程被 16px 下限卡死
+
+#### 4.84.1 现象
+
+五联 KPI 卡在 960~1500 的所有窗口里，主数字和旁边 10px 的标签几乎一样大
+（实测 960 是 16px 对 10px，1340 仍是 16px）。用户说的「太普通 / 像搭积木」，
+这是最直接的一处：一张卡里三级层次（标签 / 数字 / 说明）压成了两级。
+
+#### 4.84.2 根因
+
+```css
+.rg-dash .rg-fluid-num { font-size: clamp(16px, 7.6cqi, 26px); }
+```
+
+`cqi` 参照的是**卡片自己的 content box**（`.rg-fluid-card` 是 `container-type: inline-size`）：
+
+| 窗口 | 卡宽 | 内容宽 | 7.6cqi | 实际 |
+|---|---|---|---|---|
+| 960 | 123.5 | 101 | 7.7px | **撞 16px 下限** |
+| 1340 | 199.5 | 165.5 | 12.6px | **撞 16px 下限** |
+| 1920 | 279.7 | 245.7 | 18.7px | 才终于生效 |
+
+也就是说 `7.6cqi` 在 320px 卡宽以内永远小于 16px，这条 clamp 等于写死 16px。
+`.rg-fluid-label`（`clamp(10px,3.4cqi,11.5px)`）与 `.rg-fluid-hint`
+（`clamp(9.5px,3.2cqi,11px)`）同样是全程撞下限 —— 但这三个值本身合理，
+标签就该小，只有数字需要放大。
+
+#### 4.84.3 先腾出纵向余量
+
+五张卡 `clientHeight` 恒 102px（模块高度固定），行高构成
+label 15 + icon 28 + num 16 + hint 13~26。960/1000/1040/1080 的
+`minSlack` 原本只剩 0.2~2.9px，直接加字号必然溢出。腾出 12px：
+
+1. **垂直 padding 15 → 11px**。原来的 `clamp(9px, 3.4cqi, 15px)` 里 cqi 参照的是
+   祖先网格（657~1119px），换算 22~38px，**永远撞 15px 上限**，等于写死 15px。
+2. **数字与说明的上边距 6 → 4px**（Tailwind `mt-1.5` 是 6px）。
+   用内联 CSS 覆盖，**不动 `Controls.tsx` 的 StatCard** —— 那个组件还被另外 7 个模块复用。
+
+#### 4.84.4 定档（逐轮实测）
+
+| 候选 | 960 | 1340 | 1680 | 1920 的 minSlack | 结论 |
+|---|---|---|---|---|---|
+| 17px, 10.5cqi, 32px | 17 | 20.5 | 25.6 | 0.2px | 尾部无余量 |
+| 18px, 11cqi, 34px | 18 | 21.5 | 26.8 | 4.1px | 可行但宽屏偏小 |
+| 18px, 12.2cqi, 36px | 18 | 23.9 | 29.8 | 1.2px | 1920 太挤 |
+| **18px, 11.8cqi, 33px** | **18** | **23.1** | **27.4** | **2.1px** | **采用** |
+
+上限取 33px 而不是无限：2560 超宽屏上数字不能压过 Hero 标题。
+
+#### 4.84.5 最终代码
+
+```css
+.rg-dash .rg-fluid-num { font-size: clamp(18px, 11.8cqi, 33px); }
+
+.rg-dash .kpi-grid .rg-fluid-card {
+  padding-top: 11px;
+  padding-bottom: 11px;
+}
+
+.rg-dash .kpi-grid .rg-fluid-num,
+.rg-dash .kpi-grid .rg-fluid-hint {
+  margin-top: 4px;
+}
+```
+
+水平三档 padding（`@container 720px` → 11px、`720.5~940px` → 13px、默认 17px）不变。
+
+#### 4.84.6 效果（七档，bad 全 0）
+
+| 窗口 | 卡宽 | 数字字号 | minSlack |
+|---|---|---|---|
+| 960 | 123.5 | 18 | 12.9 |
+| 1100 | 151.5 | 18 | 12.9 |
+| 1200 | 171.5 | 18 | 12.9 |
+| 1340 | 199.5 | 19.3 | 11.6 |
+| 1500 | 231.5 | 23.1 | 7.8 |
+| 1680 | 267.5 | 27.4 | 3.6 |
+| 1920 | 279.7 | 28.8 | 2.1 |
+
+`bad` = num / label / hint 任一处 `scrollWidth > clientWidth + 1` 的卡数，全档 0。
+1340 窗口截图核对：五张卡都是「小标签 + 醒目大数字 + 单行说明」的三级层次，
+数字 19.3px 对标签 10px，`/ 1.7 万` 这类分母也正常显示。
+
+#### 4.84.7 构建
+
+`cd desktop && npm run build`：2254 modules / 6.78s
+- `index-CnqOtIK1.css` 78.41 kB（gzip 14.85，哈希未变 —— 内联样式被合并后总大小没动）
+- `index-SeLpt6Jk.js` **375.62 kB**（gzip 112.49）
+- charts 449.09 / grid 211.66 / icons 42.26 未变
+- `chkbt.py`：`css block lines 77 .. 642 / issues 0 / total lines 1301`
+
+#### 4.84.8 遗留
+
+- label / hint 的字号仍在 123~280px 卡宽区间里全程撞下限（恒 10 / 9.5px）。
+  试过提到 `clamp(10px,5.2cqi,12.5px)` / `clamp(9.5px,4.6cqi,11.5px)`，
+  1920 的字号确实涨到 12.5 / 11.2，但 minSlack 掉到 0.2px，收益不值，已放弃。
+- 想让这三个字号都真正跟随卡宽，需要卡片高度也能长 —— 但那要动 RGL 的 minH。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

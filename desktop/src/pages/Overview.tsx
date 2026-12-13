@@ -194,11 +194,17 @@ function useGridStyles() {
 .rg-dash .rg-fluid-card {
   padding: clamp(9px, 3.4cqi, 15px) clamp(11px, 4cqi, 17px);
 }
-/* §4.73：数值上限 23 → 26px。KPI 卡在 519px 下每张约 96px 宽，7.2cqi≈6.9px 远没到
-   上限，真正受 16px 下限约束；而模块被拉宽到 1440px 时上限才生效 —— 那里是
-   「眼睛离屏幕 80cm 也一眼能读到主数字」的尺寸。中间段仍由 cqi 连续插值。 */
+/* §4.73：数值上限 23 → 26px。
+   §4.84：斜率提到 11.8cqi、下限 18px、上限 33px —— 旧的 clamp(16px,7.6cqi,26px)
+   在 123~280px 的卡宽里全程被 16px 下限卡住（7.6cqi 最高才 21px，而 199.5px 的卡
+   算出来 15.2px < 16px），于是「大数字」和旁边 10px 的标签几乎一样大，
+   五联卡看着就是五个灰底小字块 —— 这是「太普通」最直接的一处。
+   新公式实测（960/1100/1200/1340/1500/1680/1920）：
+   18 / 18 / 18 / 19.3 / 23.1 / 27.4 / 28.8px，
+   数字与说明一律零截断，纵向余量最低仍有 2.1px。
+   上限 33px 保证 2560 超宽屏不会大到压过 Hero 标题。 */
 .rg-dash .rg-fluid-num {
-  font-size: clamp(16px, 7.6cqi, 26px);
+  font-size: clamp(18px, 11.8cqi, 33px);
 }
 .rg-dash .rg-fluid-label {
   font-size: clamp(10px, 3.4cqi, 11.5px);
@@ -483,6 +489,22 @@ function useGridStyles() {
      正文只剩 89px，图标 / 分母 / 说明全被下面那条 132px 规则收掉。
      卡片内部字号不受影响：那些元素的最近容器仍是卡片自己。 */
   container-type: inline-size;
+}
+/* §4.84：数字放大后要把纵向余量腾出来。
+   上下 padding 原本是 clamp(9px, 3.4cqi, 15px)，但 cqi 参照的是祖先网格
+   （657~1119px），3.4cqi 换算 22~38px，永远撞 15px 上限 —— 等于写死 15px。
+   收到 11px 后单卡省 8px；再把数字与说明的上边距从 6px 收到 4px，再省 4px。
+   这 12px 全部给到字号，实测 960~1920 七档 slack 最低仍有 2px 以上、数字零截断。 */
+.rg-dash .kpi-grid .rg-fluid-card {
+  padding-top: 11px;
+  padding-bottom: 11px;
+}
+/* 数字与说明的上边距从 Tailwind 的 mt-1.5（6px）收到 4px。只用内联样式覆盖、
+   不动 Controls.tsx 里的 StatCard —— 那个组件还被其它 7 个模块复用，
+   不能因为 KPI 卡要腾地方就把全站的 StatCard 一起改窄。 */
+.rg-dash .kpi-grid .rg-fluid-num,
+.rg-dash .kpi-grid .rg-fluid-hint {
+  margin-top: 4px;
 }
 /* 左右内边距按**网格**宽度分三档（而不是继续用 cqi：见上面 container-type 的注释，
    cqi 在这个位置永远被 17px 上限截断，等于写死 17px）。
