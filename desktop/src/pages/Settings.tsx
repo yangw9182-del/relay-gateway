@@ -5,10 +5,12 @@ import { fmtDur, fmtInt, fmtMs } from '../lib/format';
 import { APP_VERSION_LABEL } from '../lib/version';
 import { THEMES, type ThemeId } from '../lib/themes';
 import type { CapsStateResponse, StatsResponse } from '../types';
-import { AppleSwitch, KvRow, Pill, SegmentedControl } from '../components/Controls';
+import { AppleSwitch, ErrorState, KvRow, LoadingState, Pill, SegmentedControl } from '../components/Controls';
 import { ArmButton } from '../components/Interactions';
 import { SystemAdvancedSettingsCard } from '../components/AdvancedPanels';
 import { MotionSettingsCard } from '../components/MotionPanel';
+
+type Phase = 'loading' | 'ok' | 'error';
 
 export function SettingsPage({
   stats,
@@ -83,6 +85,21 @@ export function SettingsPage({
   const [vValue, setVValue] = useState('');
   const [vBusy, setVBusy] = useState(false);
 
+  /**
+   * 三态（加载中 / 成功 / 失败）。
+   *
+   * 早先这三个 `loadXxx` 都是 `catch { /* ignore *\/ }`：请求失败时界面停在
+   * 「条目数 0」「状态未启用」「暂无快照」——和「确实没有数据」长得一模一样，
+   * 用户根本不知道是网络断了还是保险库真的空的。这里把失败单独标出来，
+   * 并给一个就地重试按钮，避免只能整页刷新。
+   *
+   * 注意失败时用 `p === 'ok' ? 'ok' : 'error'`：已经有数据的情况下偶尔一次
+   * 后台刷新失败，不要退回错误页把已有数据糊掉。
+   */
+  const [vaultPhase, setVaultPhase] = useState<Phase>('loading');
+  const [keysPhase, setKeysPhase] = useState<Phase>('loading');
+  const [capsPhase, setCapsPhase] = useState<Phase>('loading');
+
   const loadVault = useCallback(async () => {
     try {
       const r = await api<{ vault: typeof vault; known_names?: Array<{ name: string; desc: string }> }>(
@@ -90,8 +107,9 @@ export function SettingsPage({
       );
       setVault(r.vault || null);
       if (r.known_names) setVaultNames(r.known_names);
+      setVaultPhase('ok');
     } catch {
-      /* ignore */
+      setVaultPhase((p) => (p === 'ok' ? 'ok' : 'error'));
     }
   }, []);
 
@@ -103,8 +121,9 @@ export function SettingsPage({
     try {
       const r = await api<{ data?: typeof subKeys }>('/api/keys');
       setSubKeys(r.data || []);
+      setKeysPhase('ok');
     } catch {
-      /* ignore */
+      setKeysPhase((p) => (p === 'ok' ? 'ok' : 'error'));
     }
   }, []);
 
@@ -123,8 +142,9 @@ export function SettingsPage({
           ? `目录已有 ${fmtInt(d.snapshots || 0)} 份能力快照；补测将真实请求上游，仅对冷门模型按需执行。`
           : '暂无快照文件，冷门模型仅按站点清单估算支持度。'
       );
+      setCapsPhase('ok');
     } catch {
-      /* ignore */
+      setCapsPhase((p) => (p === 'ok' ? 'ok' : 'error'));
     }
   }, [kModel]);
 
@@ -588,6 +608,14 @@ export function SettingsPage({
                     签发子 Key
                   </button>
                 </div>
+                {keysPhase === 'error' && subKeys.length === 0 && (
+                  <ErrorState
+                    title="子 Key 列表加载失败"
+                    desc="网关没有返回子 Key 清单，可能是连接中断或入口密钥失效。"
+                    onRetry={() => void loadKeys()}
+                  />
+                )}
+                {keysPhase === 'loading' && subKeys.length === 0 && <LoadingState text="正在读取子 Key…" />}
                 {subKeys.length > 0 && (
                   <div className="max-h-[190px] overflow-auto rounded-lg border border-hairline/70">
                     <table className="w-full border-collapse text-[11.5px]">
@@ -651,6 +679,14 @@ export function SettingsPage({
               <span className="text-[11.5px] text-muted">独立 vault.bin · 不写入共享配置</span>
             </div>
             <div className="divide-y divide-hairline/55 px-4">
+              {vaultPhase === 'error' && (
+                <ErrorState
+                  title="保险库状态读取失败"
+                  desc="拿不到 /api/vault 的返回，下面的条目数与后端信息可能是旧值。"
+                  onRetry={() => void loadVault()}
+                />
+              )}
+              {vaultPhase === 'loading' && <LoadingState text="正在读取保险库状态…" />}
               <div className="grid grid-cols-2 gap-x-4 py-3">
                 <KvRow label="状态" value={<Pill tone={vault?.enabled ? 'ok' : 'neutral'}>{vault?.enabled ? '已启用' : '未启用'}</Pill>} />
                 <KvRow label="条目数" value={fmtInt(vault?.count || 0)} />
@@ -940,6 +976,14 @@ export function SettingsPage({
               </div>
 
               <div className="space-y-2 py-3.5">
+                {capsPhase === 'error' && (
+                  <ErrorState
+                    title="能力快照读取失败"
+                    desc="无法读取 /api/caps，补测进度与快照数量暂不可用。"
+                    onRetry={() => void loadCaps()}
+                  />
+                )}
+                {capsPhase === 'loading' && <LoadingState text="正在读取能力快照…" />}
                 <KvRow
                   label="快照目录"
                   value={

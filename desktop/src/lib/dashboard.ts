@@ -297,7 +297,27 @@ function sanitize(raw: Partial<DashboardState> | null | undefined): DashboardSta
       .filter((it) => keys.has(it.i))
       .map((it) => ({ ...it }));
   }
-  for (const bp of Object.keys(BREAKPOINTS)) {
+  /**
+   * 四个断点共用同一份布局。
+   *
+   * `COLS` 全是 12，四份独立布局没有任何意义，反而是「有的模块缩小放大，看着很别扭」
+   * 的第二个来源：用户在当前窗口把某块调好，一旦窗口宽度跨过 1200/980/700 任一条线，
+   * RGL 就改用另一份从未被调过的布局 —— 尺寸、位置、留白全都跳回去。
+   * 这里在加载时把「元素最全」的那份（优先 lg）作为唯一真源铺到所有断点，
+   * 老存档里四份不一致的情况也会在这一步被纠正。
+   */
+  const bps = Object.keys(BREAKPOINTS);
+  let fullest: LayoutItem[] | null = null;
+  for (const bp of ['lg', ...bps.filter((b) => b !== 'lg')]) {
+    const list = layouts[bp];
+    if (!Array.isArray(list) || !list.length) continue;
+    if (!fullest || list.length > fullest.length) fullest = list;
+  }
+  if (fullest) {
+    for (const bp of bps) layouts[bp] = fullest.map((it) => ({ ...it }));
+  }
+
+  for (const bp of bps) {
     const list = layouts[bp] || (layouts[bp] = []);
     for (const inst of instances) {
       if (list.some((it) => it.i === inst.key)) continue;

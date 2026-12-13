@@ -85,6 +85,8 @@ export function CheckinPage({
   const [sites, setSites] = useState<CheckinSiteRow[]>([]);
   /** 'loading' | 'ok' | 'error'：站点列表的加载/失败要和「筛选后为空」区分开 */
   const [sitesPhase, setSitesPhase] = useState<'loading' | 'ok' | 'error'>('loading');
+  /** 顶部四个统计卡的加载态：status 为 null 时不能一律显示 0（那是「确实没有」的样子） */
+  const [statusPhase, setStatusPhase] = useState<'loading' | 'ok' | 'error'>('loading');
   /** 后端给出的全量站点分布（只在 offset==0 时返回），用于画图表 */
   const [siteDist, setSiteDist] = useState<CheckinDist | null>(null);
   /** 分布图展示形态 */
@@ -94,8 +96,10 @@ export function CheckinPage({
     try {
       const d = await api<CheckinStatusResponse>('/api/checkin/status');
       setStatus(d);
+      setStatusPhase('ok');
     } catch {
-      /* ignore */
+      // 保留上一份统计（已有数据时后台刷新失败不该把数字清零），只标记状态
+      setStatusPhase((p) => (p === 'ok' ? 'ok' : 'error'));
     }
   }, []);
 
@@ -543,6 +547,22 @@ export function CheckinPage({
               )}
             </div>
           </div>
+        </div>
+      )}
+
+      {/* 状态接口失败：顶部统计会停在 0，和「今天确实没签到」长一样，必须显式说出来 */}
+      {statusPhase === 'error' && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/35 bg-rose-500/[0.07] px-3.5 py-2.5">
+          <div className="flex items-center gap-2 text-[12.5px] text-rose-600 dark:text-rose-300">
+            <AlertTriangle size={14} />
+            <span>
+              签到统计读取失败，下面四个数字可能是 0 或旧值
+              {status ? '（上一次成功读取的数据仍在显示）' : ''}。
+            </span>
+          </div>
+          <button type="button" className="btn-apple-ghost shrink-0 text-[12px]" onClick={() => void loadStatus()}>
+            重试
+          </button>
         </div>
       )}
 

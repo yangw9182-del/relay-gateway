@@ -31,6 +31,50 @@ type EcoTab = 'library' | 'memory' | 'artifacts' | 'sessions' | 'ledger' | 'back
 type Phase = 'loading' | 'ok' | 'error';
 const afterFail = (p: Phase): Phase => (p === 'ok' ? 'ok' : 'error');
 
+/**
+ * `/api/usage/ledger` 的返回结构。
+ *
+ * 之前这里是 `useState<any>` + 渲染时 `(ledger.recent as any[])`，等于把接口契约
+ * 完全交给运行时：字段改名（后端很常见的重构）前端不会报错，只会在界面上变成
+ * `undefined` 或 `NaN`。这里按实际用到的字段收窄，多出来的字段（后端会带 catalog
+ * 之类的大块）仍允许存在 —— 用索引签名兜住，不阻碍后续扩展。
+ */
+interface LedgerRecentRow {
+  ts?: number;
+  model?: string;
+  provider?: string;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  cached_tokens?: number;
+  ttft_ms?: number;
+  total_ms?: number;
+  ok?: boolean;
+  cost_usd?: number;
+  extra?: {
+    real_model?: string;
+    attempt?: number;
+    hedge?: boolean;
+    status?: number;
+  };
+}
+
+interface LedgerState {
+  enabled?: boolean;
+  pricing_total?: number;
+  pricing?: unknown[];
+  overview?: {
+    requests?: number;
+    prompt_tokens?: number;
+    completion_tokens?: number;
+    cost_usd?: number;
+    cost_cny?: number;
+  };
+  by_model?: Array<{ model: string; requests?: number; cost_usd?: number; cost_cny?: number }>;
+  by_provider?: Array<{ provider: string; requests?: number; avg_ms?: number; cost_usd?: number }>;
+  recent?: LedgerRecentRow[];
+  [extra: string]: unknown;
+}
+
 export function EcosystemPage({
   onToast,
   onAskKey,
@@ -73,7 +117,7 @@ export function EcosystemPage({
   const [sessions, setSessions] = useState<any[]>([]);
 
   // Ledger
-  const [ledger, setLedger] = useState<any>(null);
+  const [ledger, setLedger] = useState<LedgerState | null>(null);
 
   // 各块三态（library 的两张卡片共用一份数据，一次请求）
   const [libPhase, setLibPhase] = useState<Phase>('loading');
@@ -166,7 +210,7 @@ export function EcosystemPage({
   const loadLedger = useCallback(async () => {
     setLedgerPhase('loading');
     try {
-      const r = await api<any>('/api/usage/ledger');
+      const r = await api<LedgerState & { usd_cny_rate?: number }>('/api/usage/ledger');
       setLedger(r);
       if (r.usd_cny_rate) setFxInput(String(r.usd_cny_rate));
       setLedgerPhase('ok');
@@ -234,7 +278,7 @@ export function EcosystemPage({
             <div className="grid grid-cols-3 gap-2 text-[12px]">
               <select
                 value={libKind}
-                onChange={(e) => setLibKind(e.target.value as any)}
+                onChange={(e) => setLibKind(e.target.value as typeof libKind)}
                 className="h-8 rounded-lg border border-hairline bg-elevated px-2 text-ink"
               >
                 <option value="instruction">Instruction</option>
@@ -554,7 +598,7 @@ export function EcosystemPage({
             <div className="flex gap-2">
               <select
                 value={cliTool}
-                onChange={(e) => setCliTool(e.target.value as any)}
+                onChange={(e) => setCliTool(e.target.value as typeof cliTool)}
                 className="h-8 rounded-lg border border-hairline bg-elevated px-2 text-[12px] text-ink"
               >
                 <option value="claude">claude -p</option>
@@ -817,7 +861,7 @@ export function EcosystemPage({
                     </tr>
                   </thead>
                   <tbody>
-                    {(ledger.recent as any[]).map((r: any, i: number) => (
+                    {(ledger?.recent ?? []).map((r, i: number) => (
                       <tr key={i} className="border-b border-hairline/40 last:border-b-0">
                         <td className="whitespace-nowrap px-2 py-1.5 font-mono text-muted">{fmtClock(r.ts)}</td>
                         <td className="px-2 py-1.5">
@@ -828,8 +872,8 @@ export function EcosystemPage({
                         </td>
                         <td className="px-2 py-1.5 text-muted">
                           <div>{r.provider || '—'}</div>
-                          {r.extra?.attempt > 1 && (
-                            <div className="text-[10.5px] text-amber-500">第 {r.extra.attempt} 次</div>
+                          {(r.extra?.attempt ?? 0) > 1 && (
+                            <div className="text-[10.5px] text-amber-500">第 {r.extra?.attempt} 次</div>
                           )}
                         </td>
                         <td className="whitespace-nowrap px-2 py-1.5 font-mono text-muted">
@@ -919,7 +963,7 @@ export function EcosystemPage({
             <div className="grid grid-cols-2 gap-2 text-[12px]">
               <select
                 value={syncKind}
-                onChange={(e) => setSyncKind(e.target.value as any)}
+                onChange={(e) => setSyncKind(e.target.value as typeof syncKind)}
                 className="h-8 rounded-lg border border-hairline bg-elevated px-2 text-ink"
               >
                 <option value="webdav">WebDAV (坚果云/Nextcloud)</option>

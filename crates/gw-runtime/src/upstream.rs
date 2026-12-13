@@ -331,7 +331,9 @@ pub async fn call(pool: &HttpPool, req: &UpstreamRequest<'_>) -> UpstreamOutcome
         }
         Ok(Err(e)) => {
             return UpstreamOutcome::Fail {
-                kind: if e.is_timeout() { ErrKind::Net } else { ErrKind::Net },
+                // 连接阶段的失败（超时 / 拒绝 / DNS / TLS）一律归 Net：
+                // 这些都不是上游给出的 HTTP 语义错误，重试与降级策略相同。
+                kind: ErrKind::Net,
                 status: 0,
                 detail: format!("连接上游失败：{e}"),
                 ms: t0.elapsed().as_millis() as u64,

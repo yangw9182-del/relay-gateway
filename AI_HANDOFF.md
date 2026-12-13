@@ -3646,6 +3646,349 @@ const load = useCallback(async () => {
 （`setQ(qDraft.trim())`），天然没有前两个问题 —— **同一个项目里两种模式并存是可以的**，
 但要确认每个页面至少落在其中一种上。
 
+## 4.46 网格「拖拽/缩放白做」真正的根因：断点错配 + 回调取错参数（优先级 1）
+
+这条是用户从 §4.34 起一直说的「有些模块缩小放大，看着很别扭」里最硬的那一块：
+在 Overview 里调好的卡片尺寸/位置，**刷新就没了**，或者**换个窗口宽度就跳回去**。
+
+### 4.46.1 先纠正一个错误结论：根本没有「没持久化」
+
+之前的调试结论是「拖完不写 localStorage」。这次加了临时打点（在 `onLayoutChange`
+里 `window.__olc.push(...)` 记录两个参数），才看清真相：
+
+- `onLayoutChange` **确实被调用了**（一次缩放共 2 次回调）；
+- 但第二参 `layouts.lg` 里的 `traffic` 还是 **`7x20`**（改之前的值），
+  而第一参 `_layout` 里已经是 **`8x24`**；
+- 同时 `localStorage.layouts.sm` 从 `8x24` 变成了 `9x27`。
+
+两个独立的问题叠在一起：
+
+**问题 A：当前视口命中的是 `sm`，不是 `lg`。**
+`BREAKPOINTS = {lg:1200, md:980, sm:700, xs:0}` 判的是**栅格容器宽度**。dev 窗口
+1000×700（dpr 1.25），侧栏吃掉后 `.rg-dash` 实测 **719px** → 落在 `sm`。
+所以 RGL 只改 `sm` 那份布局，`lg` 原封不动。之前所有「存储没变」的判断都是**只读
+`lg` 造成的误判**。
+
+**问题 B：四个断点各存一份，但 `COLS` 四个断点全是 12。**
+也就是「窄了根本不重排」，四份布局在视觉上是同一套栅格。于是自动断点切换只剩
+副作用：用户在当宽度调好卡片，窗口一跨过 1200/980/700 任一条线，RGL 立刻改用
+另一份从没被调过的布局 —— 尺寸、位置、留白成片跳回去。这就是「像搭积木」。
+
+**问题 C：回调里取的是第二参。**
+RGL 2.4 `ResponsiveGridLayoutInner.handleLayoutChange` 里
+`currentLayouts = layoutsRef.current`，而 `layoutsRef` 是靠
+`useEffect([layouts])` 同步的 —— 比这次改动慢一帧。所以第二参里当前断点有时还是
+旧值。第一参（压缩器刚算完的最终布局）永远是最新的。
+
+### 4.46.2 修法一：断点钉死 + 四份布局共用（`desktop/src/lib/dashboard.ts`）
+
+`sanitize()` 里，在「按实例补缺失项」之前，加一段「四份统一为元素最全的那份」：
+
+```ts
+const bps = Object.keys(BREAKPOINTS);
+let fullest: LayoutItem[] | null = null;
+for (const bp of ['lg', ...bps.filter((b) => b !== 'lg')]) {
+  const list = layouts[bp];
+  if (!Array.isArray(list) || !list.length) continue;
+  if (!fullest || list.length > fullest.length) fullest = list;
+}
+if (fullest) {
+  for (const bp of bps) layouts[bp] = fullest.map((it) => ({ ...it }));
+}
+```
+
+优先 `lg`；`lg` 缺失或更少时才用别的断点。老存档里四份不一致的情况会在加载这一
+步被自动纠正，不需要写迁移版本。
+
+### 4.46.3 修法二：把断点锁死为 `lg`（`desktop/src/pages/Overview.tsx`）
+
+```ts
+/** 栅格固定使用的断点。见函数上方长注释：COLS 四断点全是 12，自动切换只剩副作用。 */
+const FIXED_BP = 'lg';
+```
+
+给 `<ResponsiveGridLayout>` 传 `breakpoint={FIXED_BP}`。RGL 源码里
+`initialBreakpoint = propBreakpoint ?? getBreakpointFromWidth(...)`，传了这个 prop
+就不再按宽度切换，容器宽度变化只影响 `colW`（像素），不再影响布局本身。
+
+### 4.46.4 修法三：`onLayoutChange` 只认第一参，四个断点一起写
+
+```tsx
+const onLayoutChange = useCallback((layout: Layout) => {
+  if (!Array.isArray(layout)) return;
+  // moved 只是拖拽中的临时标记，落盘会让指纹抖动
+  const clean: LayoutItem[] = layout.map(({ moved: _moved, ...it }) => it);
+  setDash((prev) => {
+    const keys = Object.keys(prev.layouts);
+    const bps = keys.length ? keys : Object.keys(BREAKPOINTS);
+    const nextLayouts: Layouts = { ...prev.layouts };
+    for (const bp of bps) nextLayouts[bp] = clean.map((it) => ({ ...it }));
+    if (JSON.stringify(nextLayouts) === JSON.stringify(prev.layouts)) return prev;
+    const next = { ...prev, layouts: nextLayouts };
+    saveDashboard(next);
+    return next;
+  });
+}, []);
+```
+
+三个要点缺一不可：**第一参**（数据新）、**四份一起写**（跨宽度不跳）、
+**指纹去重**（挂载/复位时的无害回调不写盘、不重渲染）。
+
+### 4.46.5 实测（dev 窗口，`.rg-dash` 719px）
+
+| 用例 | 结果 |
+| --- | --- |
+| 清存档 + reload | 14 块、`dashW 719`、`dashH 2346`（默认布局干净） |
+| 缩放 traffic（se 手柄 +48px） | 四个断点 **全部** `8x23@0,20`（`allSame: true`） |
+| reload 后 | 保持 `8x23`，卡片 `475×427`，`dashH 2783` |
+| 父容器宽 1400/1100/900/719 | traffic `rectW` = 929/729/596/475，恰好 `8*colW + 7*12` |
+| 溢出复测（14 块全测） | `bad: []`，全部 `over: -1` |
+
+第四行是这条修复的核心证据：**w=8 在四种宽度下恒定**，不再因为跨断点而换成
+另一份布局。
+
+## 4.47 设置页三个接口的失败被静默吞掉（优先级 3）
+
+`desktop/src/pages/Settings.tsx` 的 `loadVault` / `loadKeys` / `loadCaps` 三个
+`catch { /* ignore */ }`。失败后界面停在「条目数 0」「状态未启用」「暂无快照」，
+和「确实没有数据」长得一模一样，而且**没有任何重试入口**，只能整页刷新。
+
+修法（与 §4.34 起各页统一的三态模式一致）：
+
+```tsx
+type Phase = 'loading' | 'ok' | 'error';
+const [vaultPhase, setVaultPhase] = useState<Phase>('loading');
+// 成功：setVaultPhase('ok')
+// 失败：setVaultPhase((p) => (p === 'ok' ? 'ok' : 'error'))
+```
+
+三处失败用 `p === 'ok' ? 'ok' : 'error'` 而不是直接 `'error'`：**已经有数据时，
+后台一次刷新失败不该把已有数据糊掉。**
+
+渲染（`ErrorState` / `LoadingState` 来自 `components/Controls.tsx`）：
+
+- 子 Key 表格前：`keysPhase === 'error' && subKeys.length === 0` → `ErrorState` +
+  `onRetry={loadKeys}`；`loading` 同理。
+- 保险库卡片 `divide-y` 容器内、KvRow 网格之前：`vaultPhase` 的两态。
+- 能力快照区 `space-y-2` 内：`capsPhase` 的两态。
+
+### 4.47.1 方法论：`catch { /* ignore */ }` 的合格判据
+
+一个 `load` 函数静默失败是可以的，**前提是界面上有别的信号能说明「还没加载」或
+「加载失败」**。三条里至少满足一条：
+
+1. 失败时有 error 态 + 就地重试；
+2. 失败时保留上一份数据，并且有「最后更新时间」之类的可见时间戳；
+3. 该数据是纯装饰（不影响任何决策，也不是列表的主体）。
+
+三个都不满足的 `catch { /* ignore */ }` 一律要补三态。
+
+## 4.48 连接阶段失败的分支重复（clippy `identical blocks`）
+
+`crates/gw-runtime/src/upstream.rs`：
+
+```rust
+// 改前
+Ok(Err(e)) => {
+    return UpstreamOutcome::Fail {
+        kind: if e.is_timeout() { ErrKind::Net } else { ErrKind::Net },
+```
+
+两个分支相同 —— 这是 clippy 的 `identical blocks`。改成：
+
+```rust
+// 改后
+Ok(Err(e)) => {
+    return UpstreamOutcome::Fail {
+        // 连接阶段的失败（超时 / 拒绝 / DNS / TLS）一律归 Net：
+        // 这些都不是上游给出的 HTTP 语义错误，重试与降级策略相同。
+        kind: ErrKind::Net,
+```
+
+顺带确认 `ErrKind` 的语义（`crates/gw-core/src/error.rs`）：`Auth`（凭证失效，需换号）、
+`Rate`（限流，可退避重试）、`Net`（连接层）、`Upstream`（上游 5xx）、`NoBalance`、
+`Model`、`FakeSuccess`、`Client`、`Refusal`。连接阶段拿不到任何 HTTP 语义，
+只能是 `Net`。
+
+### 4.48.1 关于 clippy 的现存告警
+
+`cargo clippy --workspace --all-targets` 仍有若干 `style` 级告警（`needless_borrow` /
+`to_vec` / `manual_range_contains` / `too_many_arguments` / `sort_by_key` 等），
+**没有 `deny` 级、没有 error**，且 `gw-cli/examples/*.rs` 的示例程序占了相当一部分。
+这些属于「可读性建议」而不是缺陷，本轮不动 —— 一次大规模 clippy 清扫会改变大量
+实现细节，风险远大于收益；只修掉会掩盖真实问题的那个（`identical blocks` 说明分支
+写错了或复制粘贴漏改，必须看）。
+
+## 4.49 签到页统计卡的「0」和「没数据」长得一样（优先级 3）
+
+§4.47 修的是设置页三个接口的静默失败。签到页还留着一个更隐蔽的同类问题：
+顶部四个 Bento 统计卡（今日签到 / 成功 / 失败 / 余额）直接读 `status`，而
+`loadStatus` 的 `catch` 是空的。
+
+于是 `/api/checkin/status` 挂掉时，四张卡显示 **0 / 0 / 0 / 0** —— 这和「今天
+确实一个都没签」在视觉上完全一致。用户看到 0 会去查签到任务、去翻站点状态，
+而真正的原因是后端连接断了。
+
+### 4.49.1 修法：行内横幅，而不是整块 ErrorState
+
+签到页和设置页不一样：**四张卡本身还要继续显示**（哪怕数字是旧的），不能把
+它们整块换成一张错误页。所以这里用一条行内横幅压在 KPI 区上方：
+
+```tsx
+{/* 状态接口失败：顶部统计会停在 0，和「今天确实没签到」长一样，必须显式说出来 */}
+{statusPhase === 'error' && (
+  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/35 bg-rose-500/[0.07] px-3.5 py-2.5">
+    <div className="flex items-center gap-2 text-[12.5px] text-rose-600 dark:text-rose-300">
+      <AlertTriangle size={14} />
+      <span>
+        签到统计读取失败，下面四个数字可能是 0 或旧值
+        {status ? '（上一次成功读取的数据仍在显示）' : ''}。
+      </span>
+    </div>
+    <button type="button" className="btn-apple-ghost shrink-0 text-[12px]" onClick={() => void loadStatus()}>
+      重试
+    </button>
+  </div>
+)}
+```
+
+`loadStatus` 的成功/失败：
+
+```tsx
+const d = await api<CheckinStatusResponse>('/api/checkin/status');
+setStatus(d);
+setStatusPhase('ok');
+} catch {
+  // 保留上一份统计（已有数据时后台刷新失败不该把数字清零），只标记状态
+  setStatusPhase((p) => (p === 'ok' ? 'ok' : 'error'));
+}
+```
+
+**为什么文案要带「或旧值」而不是只说「失败」**：失败时 `status` 可能非空
+（后台刷新失败，上一份还在），也可能为 `null`（首屏就没拿到）。前者数字是旧的、
+后者数字是 0 —— 两种都不能让用户当成真实值，一句话同时覆盖。
+
+**为什么不只在 `status === null` 时提示**：`status !== null` 但停在上一小时的数据
+同样是错的。`p === 'ok' ? 'ok' : 'error'` 在这里的含义是「一旦成功过就不再退回错误态」，
+这是错的 —— 所以签到页用的是「有数据也照提示」，与设置页的策略**故意不同**：
+
+| 页面 | 失败时是否退回错误态 | 理由 |
+| --- | --- | --- |
+| Settings（§4.47） | 是（`p === 'ok' ? 'ok' : 'error'`） | 设置项是静态配置，旧值仍然有效，不该被一次抖动画成错误页 |
+| Checkin（本节） | 否（无条件 `'error'`，但同时保留 `status` 旧值） | 统计是时间敏感数据，旧值=错误值，必须显式提示 |
+
+这是一个可复用的判断标准：**数据是否随时间失效**。静态配置不会失效，时间序列会。
+
+### 4.49.2 仍未处理的
+
+`loadAutoExtras`（L~139）拉的是 rescue / failover / capmonster 配置，失败时
+下方那几张卡片只是不出现 job 输出 —— 属于 §4.47.1 判据的第三类「纯装饰」，
+本轮不动。
+
+## 4.50 `as any` 清零 + 前端 `catch { /* ignore */ }` 全量审计（优先级 3）
+
+顺带把前端类型层面的洞和静默失败一次性盘完，避免以后每次改后端字段都靠肉眼。
+
+### 4.50.1 `Ecosystem.tsx`：`useState<any>` 改成真实契约
+
+原来的写法：
+
+```tsx
+const [ledger, setLedger] = useState<any>(null);
+const r = await api<any>('/api/usage/ledger');
+...
+(ledger.recent as any[]).map((r: any, i: number) => ...)
+```
+
+问题不是「TS 报错」，正好相反 —— 它不报错。后端把 `recent[].ttft_ms` 改名成
+`first_token_ms`，前端照样编译通过，只是那一列从此永远显示 `NaN` / `—`。
+`as any` 等于把接口契约交给运行时。
+
+改成一个显式接口（后端会带 catalog 之类的大块字段，用索引签名兜住，避免为了
+一个字段写完整 schema）：
+
+```tsx
+interface LedgerRecentRow {
+  ts?: number;
+  model?: string;
+  provider?: string;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  cached_tokens?: number;
+  ttft_ms?: number;
+  total_ms?: number;
+  ok?: boolean;
+  cost_usd?: number;
+  extra?: { real_model?: string; attempt?: number; hedge?: boolean; status?: number };
+}
+interface LedgerState {
+  enabled?: boolean;
+  pricing_total?: number;
+  pricing?: unknown[];
+  overview?: {
+    requests?: number;
+    prompt_tokens?: number;
+    completion_tokens?: number;
+    cost_usd?: number;
+    cost_cny?: number;
+  };
+  by_model?: Array<{ model: string; requests?: number; cost_usd?: number; cost_cny?: number }>;
+  by_provider?: Array<{ provider: string; requests?: number; avg_ms?: number; cost_usd?: number }>;
+  recent?: LedgerRecentRow[];
+  /** 后端会带 catalog 之类的大块字段，用索引签名兜住，避免为每个字段写 schema */
+  [extra: string]: unknown;
+}
+```
+
+三个 `<select>` 的 `as any` 改成 `as typeof xxx`（`libKind` / `cliTool` / `syncKind`），
+这样以后往选项里加值时，`typeof` 会自动跟着变，不会像手写字符串字面量那样漂移。
+
+**踩坑（值得记）**：把 `recent` 改成可选之后，TS 立刻在三处报错：
+
+- `TS18047 'ledger' is possibly 'null'` —— 外层已经判了 `(ledger?.recent || []).length === 0`，
+  但 TS 不做跨表达式收窄，`ledger?.recent ?? []` 这里必须重新带 `?.`。
+- `TS18048 'r.extra.attempt' is possibly 'undefined'` / `'r.extra' is possibly 'undefined'`
+  —— 判断写成 `(r.extra?.attempt ?? 0) > 1`，显示写成 `{r.extra?.attempt}`。
+
+这正是好处所在：**报错的地方就是真正可能崩的地方**，之前 `as any` 把这些全盖住了。
+
+### 4.50.2 `catch { /* ignore */ }` 全量审计：剩下的都合法
+
+扫描 `desktop/src` 全部 `.tsx/.ts`：
+
+| 位置 | 性质 | 结论 |
+| --- | --- | --- |
+| `App.tsx:167` | `initGatewayBridge()` 失败只是拿不到 listen 地址，`setReady(true)` 照旧 | 装饰降级，保留 |
+| `AdvancedPanels.tsx` ×6（55/390/485/491/883/895） | 设置项旁路读写，界面已有 toast 或值回显 | 装饰降级，保留 |
+| `lib/api.ts:171`、`lib/motion.ts:189`、`lib/themes.ts:155/178`、`lib/view-mode.ts:123` | `localStorage` 读写兜底（隐私模式 / 存储满） | 静默降级正确，保留 |
+| `pages/Checkin.tsx:139` | `loadAutoExtras`，失败只是不显示 job 输出 | 装饰降级，保留（见 4.49.2） |
+| `pages/Logs.tsx:498` | `/api/calls/clear` 失败：弹层已关、本地列表因 `setLiveCalls([])` 在 try 内未清 | 状态自洽，只少一句提示，优先级最低 |
+
+判据沿用 §4.47.1 三条：①有 error 态 + 重试 ②保留上一份 + 可见时间戳 ③纯装饰。
+上表全部落在③。
+
+### 4.50.3 审计脚本（可复用）
+
+扫描用一条 Python 正则同时找两类隐患，比人肉翻页可靠：
+
+```python
+import io, os, re
+root = r"D:\...\desktop\src"
+pat1 = re.compile(r"catch\s*(?:\([^)]*\))?\s*\{[^}]*?ignore")
+pat2 = re.compile(r"\bas\s+any\b")
+for dirpath, _, files in os.walk(root):
+    for f in files:
+        if not f.endswith((".ts", ".tsx")):
+            continue
+        p = os.path.join(dirpath, f)
+        for n, line in enumerate(io.open(p, encoding="utf-8"), 1):
+            if pat1.search(line) or pat2.search(line):
+                print(f"{p}:{n}: {line.strip()[:110]}")
+```
+
+**注意**：`Controls.tsx:250` 也会被匹配到，但那是注释里解释「以前只写了
+`catch { /* ignore *\/ }`」，不是代码 —— 扫描结果必须逐条看，别盲信统计。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

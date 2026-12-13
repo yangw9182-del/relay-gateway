@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Copy, LayoutGrid, Lock, Plus, RotateCcw, Sparkles, Unlock, X } from 'lucide-react';
 import 'react-grid-layout/css/styles.css';
 import 'react-resizable/css/styles.css';
-import { ResponsiveGridLayout, useContainerWidth, type Layout } from 'react-grid-layout';
+import { ResponsiveGridLayout, useContainerWidth, type Layout, type LayoutItem } from 'react-grid-layout';
 import { api, isTauri, switchConfigFile } from '../lib/api';
 import {
   BREAKPOINTS,
@@ -49,6 +49,22 @@ import { FxPicker } from '../components/overview/FxPicker';
 import { resolveFx, type FxId } from '../lib/motion';
 import { useMotion } from '../lib/use-motion';
 import type { ActionKind, OverviewCtx, SeriesWin } from '../components/overview/shared';
+
+/**
+ * 栅格固定使用的断点。
+ *
+ * `ResponsiveGridLayout` 默认会按容器宽度在 lg/md/sm/xs 之间自动切换，每个断点
+ * 各存一份独立布局。但本项目的 `COLS` 四个断点全是 12 —— 也就是「窄了也不重新
+ * 排」，四份布局在视觉上完全是同一套栅格。于是自动切换只剩下副作用：
+ *
+ * - 用户在当前宽度把某块卡片调大/挪好，写进的是当前命中的那一份；
+ * - 窗口宽度跨过 1200 / 980 / 700 任一条线，RGL 立刻改用另一份从没被调过的布局，
+ *   卡片尺寸和位置成片跳回去 —— 这正是「有些模块缩小放大，看着很别扭」的来源。
+ *
+ * 所以这里把断点钉死在 `lg`，四个断点共用 `dashboard.ts` 里统一过的那一份布局，
+ * 容器宽度变化只影响 `colW`（像素），不再影响布局本身。
+ */
+const FIXED_BP = 'lg';
 
 /** 注入 RGL 自身样式已在模块顶层 import；这里只补几个本项目需要的微调 */
 function useGridStyles() {
@@ -510,10 +526,37 @@ export function OverviewPage({
     [commit]
   );
 
+  /**
+   * 拖拽 / 缩放的落盘回调。
+   *
+   * 三个必须做对的点：
+   *
+   * 1. **用第一参（当前断点的新布局），不用第二参。** RGL 2.4 的
+   *    `handleLayoutChange` 里 `currentLayouts = layoutsRef.current` 是由
+   *    `useEffect([layouts])` 同步的，可能比这次改动慢一帧 —— 实测第二参里的
+   *    `layouts[断点]` 有时还是改之前的值（拖完存进去的仍是旧尺寸）。第一参
+   *    是压缩器刚算完的最终布局，永远是最新的。
+   *
+   * 2. **四份断点一起写。** 断点已钉死在 `FIXED_BP`（见文件顶部注释），RGL 只会
+   *    更新那一份；另外三份如果不同步，用户改窗口宽度（切片 / 全屏 / 换显示器）
+   *    时就会拿到旧布局，卡片成片跳回去 —— 这正是「看着很别扭」的来源。
+   *
+   * 3. **内容没变就不写盘、不 setState。** RGL 在挂载、断点重排、窗口复位时都会
+   *    回调一次；此时布局与内存里完全一致。以前无条件 `saveDashboard` + `setDash`
+   *    等于每次挂载都重写一遍 localStorage 并触发整页重渲染。
+   */
   const onLayoutChange = useCallback(
-    (_layout: unknown, layouts: Partial<Record<string, Layout>>) => {
+    (layout: Layout) => {
+      if (!Array.isArray(layout)) return;
+      // `moved` 是拖拽过程中的临时标记，存进 localStorage 只会让指纹抖动
+      const clean: LayoutItem[] = layout.map(({ moved: _moved, ...it }) => it);
       setDash((prev) => {
-        const next = { ...prev, layouts: layouts as unknown as Layouts };
+        const keys = Object.keys(prev.layouts);
+        const bps = keys.length ? keys : Object.keys(BREAKPOINTS);
+        const nextLayouts: Layouts = { ...prev.layouts };
+        for (const bp of bps) nextLayouts[bp] = clean.map((it) => ({ ...it }));
+        if (JSON.stringify(nextLayouts) === JSON.stringify(prev.layouts)) return prev;
+        const next = { ...prev, layouts: nextLayouts };
         saveDashboard(next);
         return next;
       });
@@ -881,6 +924,9 @@ export function OverviewPage({
           <ResponsiveGridLayout
             width={width}
             layouts={layouts}
+            // 关掉 RGL 的「按断点各存一份」：四断点共用同一份布局（见 lib/dashboard.ts）。
+            // 不关的话它会在跨断点时自己生成/切换另一份布局，绕过我们的持久化。
+            breakpoint={FIXED_BP}
             breakpoints={BREAKPOINTS}
             cols={COLS}
             rowHeight={ROW_HEIGHT}
