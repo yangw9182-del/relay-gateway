@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
   Activity,
@@ -63,6 +63,17 @@ export function TitleBar({
     return () => unlisten?.();
   }, []);
 
+  /* 复制成功的「已复制」标记 1.6 秒后要复位。这个定时器同样必须可清：
+     用户在提示还没消失时就用托盘/快捷键关了窗口，回调会落到已卸载的组件上。 */
+  const copyTimer = useRef<number | null>(null);
+  const clearCopyTimer = useCallback(() => {
+    if (copyTimer.current !== null) {
+      window.clearTimeout(copyTimer.current);
+      copyTimer.current = null;
+    }
+  }, []);
+  useEffect(() => () => clearCopyTimer(), [clearCopyTimer]);
+
   const handleToggleMax = async () => {
     if (!isTauri()) return;
     const win = getCurrentWindow();
@@ -74,7 +85,8 @@ export function TitleBar({
     void navigator.clipboard.writeText(endpoint).then(() => {
       setCopiedUrl(true);
       onToast(`已复制接口地址 ${endpoint}`);
-      setTimeout(() => setCopiedUrl(false), 1600);
+      clearCopyTimer();
+      copyTimer.current = window.setTimeout(() => setCopiedUrl(false), 1600);
     });
   };
 

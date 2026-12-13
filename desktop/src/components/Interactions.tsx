@@ -97,6 +97,14 @@ export function SlideToConfirm({
   const [max, setMax] = useState(0);
   const [done, setDone] = useState(false);
   const drag = useRef<{ id: number; startX: number } | null>(null);
+  const confirmTimer = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (confirmTimer.current !== null) window.clearTimeout(confirmTimer.current);
+      confirmTimer.current = null;
+    },
+    []
+  );
 
   useEffect(() => {
     const el = trackRef.current;
@@ -111,8 +119,13 @@ export function SlideToConfirm({
   const finish = useCallback(() => {
     setDone(true);
     setX(max);
-    // 让「已完成」的视觉先落一帧，再触发真正动作
-    window.setTimeout(onConfirm, 200);
+    // 让「已完成」的视觉先落一帧，再触发真正动作。
+    // 这个 200ms 必须可清：用户滑完立刻切页/关窗口时，回调会落到已卸载的组件上。
+    if (confirmTimer.current !== null) window.clearTimeout(confirmTimer.current);
+    confirmTimer.current = window.setTimeout(() => {
+      confirmTimer.current = null;
+      onConfirm();
+    }, 200);
   }, [max, onConfirm]);
 
   const onDown = (e: RPointerEvent<HTMLDivElement>) => {

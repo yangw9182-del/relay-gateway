@@ -5585,6 +5585,197 @@ Tailwind 的 `backdrop-blur-*` 工具类生成的是两条声明：
 - 本轮只改 CSS，`npm run build` 13s 即可，不需要 `cargo` 任何动作；
   但 CSS 改了之后要**记住 css 文件大小基线**（当前 72.22 kB），下次改样式可以立刻看出是否多打包了东西。
 
+## 4.59 前端裸定时器清零 + 三态/断点/Rust 风险模式全量复核（优先级 3 扫 bug / 4 功耗）
+
+§4.58 把「常驻 GPU 开销」这条线关了，本轮换一条线：**前端里那些「创建了但没人负责清理」
+的定时器**。它们单看每一条都无害（1.5 秒后复位一个 boolean 而已），但它们有一个共同点：
+**回调会在组件已经卸载之后仍然触发**，也就是最小化到托盘、页面已经切走的那一刻，
+Chromium 仍会为它们排一次唤醒 + 一次 setState。这是「空闲功耗」里最容易被忽略的一层，
+因为它不占 CPU 曲线、也不报任何错，只是每次操作后多出几次无意义的唤醒。
+
+### 4.59.1 判定标准：什么叫「裸定时器」
+
+`useRef + clearTimeout + useEffect(() => () => clear(), [...])` 三件套齐备的才算合规。
+本轮写了两支脚本把这件事变成可复核的数字（都放在 `%TEMP%\opencode\`）：
+
+- `scan_timers.py` —— 逐文件统计 `setTimeout / setInterval` 是否有配套 `clearTimeout / clearInterval`
+  以及是否出现 `useRef`。
+- `scan_bare_timer.py` —— 更细一层：逐行定位 `setTimeout(`，看这一行**前面**有没有
+  赋值痕迹（`=`、`.current`、`ref`、`timer`、`let/const`）。没有就是「裸」的。
+  脚本额外区分了「注释里出现的 setTimeout」（例如 `Overview.tsx:379` 那段历史说明），
+  不会误报。
+
+`scan_bare_timer.py` 跑出来的分布很干净：**13 处 setTimeout 里，10 处已是 OK，3 处 RAW**。
+RAW 的三处就是本轮要处理的：
+
+| 文件 | 行 | 内容 | 复核结论 |
+|---|---|---|---|
+| `App.tsx` | 80 | `toast()` 里每条提示的自动消失 | **真缺口**，已修 |
+| `App.tsx` | 228 | `setTimeout(() => setReloading(false), 500)` | **真缺口**，已修 |
+| `components/CallsTable.tsx` | 228 | `setTimeout(() => setCopiedKey(null), 1500)` | **真缺口**，已修 |
+| `components/TitleBar.tsx` | 77 | `setTimeout(() => setCopiedUrl(false), 1600)` | **真缺口**，已修 |
+| `components/Interactions.tsx` | 115 | `window.setTimeout(onConfirm, 200)` | **真缺口**，已修 |
+| `pages/CallHistory.tsx` | 169 | `setTimeout(() => URL.revokeObjectURL(href), 2000)` | **刻意不改**（§4.53 定案） |
+
+`CallHistory.tsx:169` 不改的理由再写一遍，免得下一个人「顺手修掉」把导出弄坏：
+这个定时器的作用是**延迟两秒再释放 Blob URL**，给浏览器留出把下载流读完的时间。
+提前 revoke 会让 CSV 导出在慢盘/大文件下变成截断的空文件；而且它挂在
+`a.click()` 之后、组件可能立刻卸载，此时 revoke 本来就应该继续跑。它不属于「值得清」的类别。
+
+### 4.59.2 五处修法（全部照抄 `OpsModule.tsx:44-53` 的样板）
+
+样板长这样，先记住它，后面五处都是同一个形状：
+
+```tsx
+const timer = useRef<number | null>(null);
+const clearTimer = useCallback(() => {
+  if (timer.current !== null) {
+    window.clearTimeout(timer.current);
+    timer.current = null;
+  }
+}, []);
+useEffect(() => () => clearTimer(), [clearTimer]);
+```
+
+**① `App.tsx` toast 定时器（最容易累积的一处）**
+
+原实现直接 `setTimeout(() => setToasts(prev => prev.filter(...)), 2500)`。
+问题在于 toast 是**可以连点的**：用户快速切三次主题，就有 3 个 2.5 秒的回调排队。
+切到别的页面后它们仍会逐个触发，每个都往一个已卸载的 App 根节点上 setState。
+现在改成 `useRef<number[]>` 收集所有在飞的 id，回调里先把自己从数组里摘掉再 setState，
+卸载时整组 `clearTimeout`：
+
+```tsx
+const toastTimers = useRef<number[]>([]);
+const toast = useCallback((msg, kind = 'ok') => {
+  const id = toastSeq.current++;
+  setToasts((prev) => [...prev, { id, msg, kind }]);
+  const t = window.setTimeout(
+    () => {
+      toastTimers.current = toastTimers.current.filter((x) => x !== t);
+      setToasts((prev) => prev.filter((x) => x.id !== id));
+    },
+    kind === 'bad' ? 4200 : 2500
+  );
+  toastTimers.current.push(t);
+}, []);
+useEffect(() => () => {
+  for (const t of toastTimers.current) window.clearTimeout(t);
+  toastTimers.current = [];
+  /* 顺手把 reloadTimer 也清掉（见 ② ） */
+  if (reloadTimer.current !== null) window.clearTimeout(reloadTimer.current);
+  reloadTimer.current = null;
+}, []);
+```
+
+注意 `window.setTimeout` 返回的是 `number`（DOM 层），**不要**写成裸 `setTimeout`：
+在 TS 里裸 `setTimeout` 会解析成 `NodeJS.Timeout`（因为 `@types/node` 被 devDependency 带进来），
+`useRef<number | null>` 就会类型不匹配。仓内所有合规样板都用 `window.setTimeout`，保持一致。
+
+**② `App.tsx` 重载转圈的最短显示时长**
+
+`await post('/api/reload')` 之后立刻 `setReloading(false)` 会让转圈闪一下（请求太快时根本看不见），
+所以原代码用 500ms 延迟保底。同样加 `reloadTimer` ref + 卸载清理。
+额外的收益：连续点两次「热重载」时先清掉上一个，避免第一个回调提前把**第二次**的转圈关掉。
+
+**③ `CallsTable.tsx` 复制诊断 JSON 的「已复制」复位**
+
+`copyTimer` ref + `clearCopyTimer` + `useEffect(() => () => clearCopyTimer(), ...)`，
+并在 `onClick` 里**先 clear 再 set**（连点两行诊断时，第二行的 new key 不会被第一行的旧定时器提前清空）。
+
+**④ `TitleBar.tsx` 复制接口地址的「已复制」标记**
+
+同理 `copyTimer` ref。这里有个细节值得记：定时器写在
+`navigator.clipboard.writeText(endpoint).then(...)` 里，**Promise 回调本身也是异步的**——
+用户点了复制后立刻关托盘，Promise 可能在组件卸载之后才 resolve，此时 `setCopiedUrl(true)`
+就已经落在已卸载组件上，随后的 1.6 秒定时器更会再补一刀。加 ref 清定时器解决了后半段；
+前半段（`.then` 里的 setState）属 React 18+ 的静默 no-op，且这条路径极短（clipboard 写入通常 <1ms），
+判定不额外加 `mounted` 标志——为此引入一个新 ref 只会增加噪声。
+
+**⑤ `Interactions.tsx` `SlideToConfirm` 的 200ms 延迟确认**
+
+滑动确认的交互是「滑到头 → 先让'已完成'的视觉落一帧 → 再真正执行」。这 200ms 期间用户
+切页/关窗口，`onConfirm()` 仍会触发——而 `onConfirm` 往往是**破坏性动作**
+（例如清空历史、重置布局）。这已经不是「白跑一次唤醒」的问题，而是
+**动作在用户离开后仍然执行**。加 `confirmTimer` ref 后，卸载即取消，语义和「点了取消」一致。
+
+### 4.59.3 为什么这类 bug 会一片一片出现
+
+`scan_bare_timer.py` 的结果说明一件事：**这个仓在两轮之前对定时器的清单是不完整的**。
+`OpsModule.tsx`、`Models.tsx`、`Overview.tsx` 早期就写对了（因为它们是「用户自己的注意力焦点」），
+漏掉的全是**附属反馈**：toast、复制成功标记、转圈保底、滑动手势的延迟。
+共同特征是「短命 + 非核心」，所以写的时候没人问「卸载了怎么办」。
+
+**所以下次再查定时器，判据不是「这个定时器重不重要」，而是「它的回调是不是碰 React state」。**
+只要碰 state，就必须能清。只有两类可以豁免：
+1. 纯浏览器对象操作（`URL.revokeObjectURL`、`AbortController.abort`）；
+2. 由 `useEffect` 返回的清理函数创建、天然绑定生命周期的（`Groups.tsx:49` 的 debounce）。
+
+### 4.59.4 另外三项全量复核（结论：无需改动）
+
+**① 前端三态**（复用 `scan_ui.py` / `scan_loading.py`）：12 个页面全部具备 `ErrorState`；
+`setLoading(true)` 仅 `InspectorDrawer.tsx`、`overview/ExtraModules.tsx`、`pages/CallHistory.tsx`
+三处，全部有 `finally` 复位。**与 §4.57.4 基线完全一致，说明这两轮前端改动没有引入新的缺三态。**
+
+**② Tailwind 响应式前缀**（`scan_bp_all.py`）：全仓 67 处活代码，`components/overview/` 下已归零
+（§4.57 清完）。剩余 67 处全部位于**页面级/壳层**，那里 `sm:` 判视口是正确语义
+（例如 `App.tsx:469` 侧栏文字的 `sm:inline`、`AdvancedPanels.tsx` 的 `lg:grid-cols-2`）。
+只有「卡片内部」才必须用 `cqi`，因为卡片宽度和视口宽度是两个量。**判定不改。**
+
+**③ Rust 风险模式**（`scan_rust_risk.py`，扫 `with_capacity/reserve`、`as usize/u32/i32/u16/i64/u8`、
+`read_to_string/read_to_end`）：全部是安全用法，无新增必修项。
+- `capacity` 的来源全是内部计数（`cfg.accounts.len()`、`group_count`、`BATCH` 常量），
+  **没有一处直接吃请求体里的数字**——这是防 OOM 的关键，`Vec::with_capacity(user_input)` 是典型放大攻击面。
+- `as` 转换集中在两类：sqlite 行的 `row.ts as i64`（该列本来就是 i64），
+  和重试计数的 `(attempt + 1) as u8`（attempt 有上限，且下游还要 `min(3)`）。
+- `read_to_string` 全部读**本地配置文件**（`gateway_config.json` / `state.json` / `machineid`），
+  不读任何网络输入，所以不存在「对端给 4GB 让我读进内存」的面。
+- 唯一需要知道的是 `gw-api/src/vault.rs:72/90/101/118`：`cb_data: plain.len() as u32` 配
+  `unsafe { std::slice::from_raw_parts(out.pb_data, out.cb_data as usize) }`，这是 Windows DPAPI
+  (`CryptProtectData`) 的结构体字段，长度由系统回填而不是由我们算，属设计内。
+
+### 4.59.5 验收
+
+- `cd desktop && npm run build` → `built in 6.61s`，EXIT=0，2252 modules
+  （index 361.44 → **362.28 kB** / gzip 104.56 kB；css 72.22 kB 不变；
+  react 0.06 / icons 42.26 / grid 211.66 / charts 449.09 kB 全部不变）
+- `cargo check -p gw-api` → `Finished dev profile in 13.16s`，EXIT=0（本轮未改 Rust，
+  仅确认工区状态干净可编译）
+- Rust 零改动，`check` / `roundtrip` 门槛沿用 §4.57 结论：
+  `配置 OK：16532 组，3230 个模型名，入口密钥 已设置`；`往返差异 0 处`
+- 改动 4 个文件、+72 / −9：`App.tsx`（+31/−3，toast 组 + reloadTimer）、
+  `components/CallsTable.tsx`（+17/−2）、`components/Interactions.tsx`（+17/−2）、
+  `components/TitleBar.tsx`（+16/−2）
+
+### 4.59.6 方法论：从「清单」到「可复核的基线」
+
+这条线值得单独记一笔。§4.57 的做法是**人工读一遍**，得出的结论是「12 页都有三态」——
+但那个结论当时**不可复核**：下一个人想知道现在还有没有缺，得再读一遍。
+本轮把三件事都变成了脚本 + 数字：
+
+| 检查项 | 脚本 | 本轮数字 |
+|---|---|---|
+| 三态 / loading 复位 | `scan_ui.py` + `scan_loading.py` | 12 页全有；3 处 setLoading 全有 finally |
+| 定时器清理 | `scan_timers.py` + `scan_bare_timer.py` | 13 处；3 RAW → 修完 0 RAW（除刻意豁免） |
+| 响应式前缀误用 | `scan_bp_all.py` | 67 处；模块内 0 处 |
+| Rust 风险模式 | `scan_rust_risk.py` | 0 必修 |
+
+**以后「查漏补缺」应该优先产出可重跑的脚本，而不是一次性结论。**上一轮的数字就是下一轮的基差：
+只有当新数字和旧基线的**差**不为零时，才值得停下来看代码。这比每轮重读 200KB 源码
+命中率高得多，也省 token。
+
+### 4.59.7 工具坑
+
+- **裸 `setTimeout` 在 TS 里不是 `number`**：`@types/node` 在 devDependencies 里，
+  裸调用会被推断成 `NodeJS.Timeout`，赋值给 `number | null` 的 ref 会编译失败。
+  一律写 `window.setTimeout` / `window.clearTimeout`（仓内所有样板都是这么写的）。
+- `scan_bare_timer.py` 会把注释里的 `setTimeout(...)` 也列出来（按行首 `//` / `*` 过滤，
+  但跨行注释块的中间行可能漏掉）。`Overview.tsx:379` 那条就是历史说明文字，不是活代码——
+  **看到 RAW 先肉眼确认它不是注释**。
+- `git diff` 中文在 PowerShell 支持台显示为乱码与 `?`，**不代表文件损坏**；
+  用 `git diff -p` 输出到管道再读也一样乱，直接用 `cargo build` / `npm run build` 通过 + Python
+  UTF-8 读文件来验证才是可靠的。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

@@ -74,14 +74,33 @@ export default function App() {
   }, []);
 
   const toastSeq = useRef(1);
+  /** 「重载中」转圈的最短显示时长定时器，同样需要卸载时清掉。 */
+  const reloadTimer = useRef<number | null>(null);
+  /* 每条 toast 的自动消失定时器。拿 ref 存一组，卸载时统一清掉：
+     频繁点同一个按钮会在 2.5~4.2 秒内累积多个待触发回调，切到别的页面后
+     它们仍会逐个唤醒并把 setToasts 打到已卸载的组件上。 */
+  const toastTimers = useRef<number[]>([]);
   const toast = useCallback((msg: string, kind: 'ok' | 'warn' | 'bad' = 'ok') => {
     const id = toastSeq.current++;
     setToasts((prev) => [...prev, { id, msg, kind }]);
-    setTimeout(
-      () => setToasts((prev) => prev.filter((t) => t.id !== id)),
+    const t = window.setTimeout(
+      () => {
+        toastTimers.current = toastTimers.current.filter((x) => x !== t);
+        setToasts((prev) => prev.filter((x) => x.id !== id));
+      },
       kind === 'bad' ? 4200 : 2500
     );
+    toastTimers.current.push(t);
   }, []);
+  useEffect(
+    () => () => {
+      for (const t of toastTimers.current) window.clearTimeout(t);
+      toastTimers.current = [];
+      if (reloadTimer.current !== null) window.clearTimeout(reloadTimer.current);
+      reloadTimer.current = null;
+    },
+    []
+  );
 
   const selectTheme = useCallback(
     (id: ThemeId) => {
@@ -225,7 +244,13 @@ export default function App() {
           await post('/api/reload');
           toast('配置已热重载');
           await loadStats();
-          setTimeout(() => setReloading(false), 500);
+          /* 「重载中」的转圈至少显示 500ms，避免请求太快时闪一下。
+             同样用 ref 持有以便卸载时清掉（否则在页面切换后仍会唤醒一次）。 */
+          if (reloadTimer.current !== null) window.clearTimeout(reloadTimer.current);
+          reloadTimer.current = window.setTimeout(() => {
+            reloadTimer.current = null;
+            setReloading(false);
+          }, 500);
         } else if (act === 'fetch' || act === 'verify') {
           const verify = act === 'verify';
           const r = await post<{ fetched?: number; verified?: number; total?: number }>(

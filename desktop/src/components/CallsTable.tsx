@@ -1,4 +1,4 @@
-import { Fragment, useState } from 'react';
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 import { fmtClock, fmtCompact, fmtMs } from '../lib/format';
 import type { CallItem } from '../types';
@@ -47,6 +47,18 @@ export function CallsTable({
 }) {
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  /* 复制反馈的复位定时器必须能在卸载时清掉：
+     表格是随时被轮询刷新的，用户点了「复制诊断 JSON」之后马上切页/刷新，
+     1.5 秒后那次 setState 会落到已卸载的组件上（React 19 虽不再报警告，
+     但定时器本身仍在跑，最小化到托盘时也会无谓唤醒一次）。 */
+  const copyTimer = useRef<number | null>(null);
+  const clearCopyTimer = useCallback(() => {
+    if (copyTimer.current !== null) {
+      window.clearTimeout(copyTimer.current);
+      copyTimer.current = null;
+    }
+  }, []);
+  useEffect(() => () => clearCopyTimer(), [clearCopyTimer]);
 
   if (!rows.length) {
     return <EmptyState title="还没有调用记录" desc="向本地网关发起任意对话请求后会实时展示在这里" />;
@@ -224,8 +236,9 @@ export function CallsTable({
                         onClick={(e) => {
                           e.stopPropagation();
                           void navigator.clipboard?.writeText(JSON.stringify(c, null, 2));
+                          clearCopyTimer();
                           setCopiedKey(rowKey);
-                          setTimeout(() => setCopiedKey(null), 1500);
+                          copyTimer.current = window.setTimeout(() => setCopiedKey(null), 1500);
                         }}
                         className="btn-apple-secondary px-2 py-0.5 text-[10.5px]"
                       >
