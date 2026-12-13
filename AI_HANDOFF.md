@@ -3989,6 +3989,145 @@ for dirpath, _, files in os.walk(root):
 **注意**：`Controls.tsx:250` 也会被匹配到，但那是注释里解释「以前只写了
 `catch { /* ignore *\/ }`」，不是代码 —— 扫描结果必须逐条看，别盲信统计。
 
+## 4.51 极窄窗口：卡片顶破边界 vs 整张网格横向滚动（优先级 1）
+
+§4.46 把断点钉死在 `lg` 之后，「窗口变窄 → 卡片跳档」没了，但换出另一个问题：
+宽度足够小时，`colW` 会被压到几十像素，卡片内部的东西**顶出卡片右边界**。
+这正是用户说的「有些模块缩小放大，看着很别扭」剩下的那一半。
+
+### 4.51.1 取证：越界发生在哪个宽度
+
+做法：把 `.rg-dash` 的**父元素** `width/maxWidth` 设为 want、`minWidth` 设 `0px`
+（不设 0 的话父元素会被内容撑住、测不出来），每档等 1800ms，然后遍历每张
+`.apple-card` 内所有非 absolute/fixed、非零尺寸的子孙，算
+`overR = 元素 right - card right`，只统计 `> 0.5px` 的。
+
+| 父宽 want | dashW | 越界块 |
+| --- | --- | --- |
+| 719 | 719 | **0** |
+| 520 | 520 | **0** |
+| 420 | 420 | **0** |
+| 340 | 340 | 2 处：`HotModule` 的 `ChevronRight` svg（14px）overR **25**；签到概览的 Pill「全部正常」overR **13**（cardW 105） |
+| 300 | 300 | 3 处：同上 svg overR **45**；`font-mono` 文字「12-13 00:49:34」overR **16**；Pill overR **26** |
+
+即 **420px 以上完全干净**，问题只在 340 / 300。
+
+### 4.51.2 先排除假阳性：垂直「溢出」全是卡内滚动
+
+同样的扫描会把「卡内需要滚动」误报成溢出。逐个读 420px 下几张卡的
+`cardH / body.clientHeight / body.scrollHeight`：
+
+- 「核心指标」cardH 180, ch 133, sh 228
+- 「健康度与出口分布」cardH 370, ch 279, sh 323
+- 「客户端接入凭证」cardH 294, ch 232, sh 252
+- 「成本估算」cardH 294, ch 250, sh 318
+
+全部是 `.min-h-0 flex-1 overflow-auto` 的**卡内可滚动**内容，没有任何元素。
+真正越出 card 边界后被裁 —— 与 §4.42 的设计一致（HeroModule 本身也是
+`overflow-y-auto`）。**这属于设计内降级，不修。** 判断规则：如果某个祖先在
+卡片内部就带 `overflow:auto/scroll`，那么它下面的一切越界都是假阳性。
+
+### 4.51.3 试过但不够的三种改法
+
+1. **改 header 的 `min-w-[7rem]`** —— `ModuleShell.tsx` 左区原来是
+   `min-w-[7rem]`（112px），卡片只有 105px 时必然溢出。改 `min-w-0` 后
+   标题能正常省略，但只是把「先撑破」变成「先压缩」，HotModule 的行内 flex
+   仍然超 25px。
+2. **去掉 `HotModule` 的 `sm:w-20`** —— 见 4.51.4，是必须做的清理，但只消掉
+   9px，剩下的 25px 是内容本身装不下。
+3. **给 `.rg-dash` 加 `clamp()` / `vw` 下界** —— 不行。`.rg-dash` 是 `w-full`，
+   用 `vw` 描述的是视口而不是可用宽度（侧栏、padding、`max-w-[1460px]` 都被
+   忽略），`clamp` 里也没法表达「12 栅格 + 固定 w 之后每块还剩多少」。
+
+### 4.51.4 `sm:` / `md:` 前缀判的是视口宽度，不是卡片宽度（重要陷阱）
+
+`HotModule.tsx:137` 原来是：
+
+```tsx
+<div className="w-14 shrink-0 text-right sm:w-20">
+```
+
+`sm:` 的语义是「**视口** ≥640px 时生效」。桌面端视口恒 ≥640，所以这条
+**永远生效** —— 哪怕卡片被拖到 204px 宽，时间列仍然吃 80px，把 chevron 顶出去。
+改成 `w-14 shrink-0 text-right`（56px）后越界从 9px 降到 0。
+
+**规则：模块内部任何 `sm:` / `md:` / `lg:` 都不要用来控宽高，只用来控视觉
+（颜色、阴影）或者干脆别用。** 卡片宽度要用容器查询 `@container` 或
+`rg-fluid-*` 那套 `cqi` 单位。
+
+同类待评估（本轮**未改**，因为已有 `truncate` 兜底、实测不顶出）：
+
+- `ExtraModules.tsx:215` `<span className="w-14 shrink-0 truncate font-mono rg-t-sm text-ink sm:w-20">`
+- `HeroModule.tsx:63` `p-4 pb-1 sm:p-5 sm:pb-1 sm:pt-3`（只影响 padding，风险低）
+
+### 4.51.5 定案：`.rg-dash { min-width: 440px }`
+
+注入临时 `<style id="rg-minw-test">.rg-dash{min-width:Npx}</style>`，
+N ∈ {0, 360, 400, 440} × want ∈ {420, 340, 300} 全组合测量（每档等 1500ms）：
+
+| min-width | want 420 | want 340 | want 300 |
+| --- | --- | --- | --- |
+| 0 | dashW 420, bad 0 | dashW 340, **bad 2**（svg 25 / Pill 13） | dashW 300, **bad 2** |
+| 360 | dashW 420, bad 0 | dashW 360, bad 0 | dashW 360, **bad 2**（svg 15 / Pill 6） |
+| 400 | dashW **420, bad 2**（svg 15 / Pill 6） | dashW 400, bad 0 | dashW 400, bad 0 |
+| **440** | **bad 0** | **bad 0** | **bad 0** |
+
+注意 **N=400 / want=420 那一格是反直觉的**：父元素允许 420，但 min-width 400
+让 RGL 在某个中间测量态按 400 算了一次 `colW`，结果仍有 2 块越界。说明
+「小于 440 的任何值都会在某个宽度窗口里漏出」。**440 是唯一三档全 0 的下界。**
+
+算得出来为什么：默认布局最小块是 `w=4`。min-width 440 时
+`colW = (440 − 11×12) / 12 = 25.67`，w=4 卡宽 `4×25.67 + 3×12 = 138.7px` ——
+刚好容得下模块头部（标题 + 操作区）和 HotModule 的那一行。420 时卡宽 132px
+差一点，340/300 时 105px 必然顶破。
+
+### 4.51.6 为什么选「横向滚动」而不是「更小的字号」
+
+父链实测（这条决定溢出落在哪一层）：
+
+```
+.rg-dash.w-full                          w=719  minWidth 0px   overflowX visible
+.space-y-3                               w=719  minWidth 0px   visible
+.animate-fade-in.mx-auto.max-w-[1460px]  w=719  minWidth 0px   visible
+.flex-1.overflow-y-auto.px-6.py-5        w=776  minWidth auto  overflowX **auto**
+main.relative.flex.min-w-0.flex-1.flex-col.overflow-hidden  minWidth 0px  hidden
+.flex.min-h-0.flex-1.overflow-hidden     w=1000 minWidth auto  hidden
+.flex.h-screen.w-screen.flex-col.overflow-hidden            hidden
+```
+
+最近的一层是 `overflow-x: auto`。所以 min-width 顶出来的横向溢出会变成
+**横向滚动条**，而不是被 `overflow-hidden` 裁掉。在窗口窄到 440px 以下时，
+「能滚动看到全部内容」明显优于「内容被切掉」或「字号缩到不可读」。
+
+复测结果（改完后 reload，父元素 719/520/440/420/340/300 六档）：
+`dashW` 依次 719/520/440/440/440/440，**六档 `bad` 全为 `[]`**。
+
+### 4.51.7 本轮改动清单
+
+| 文件 | 改动 |
+| --- | --- |
+| `desktop/src/pages/Overview.tsx` | `useGridStyles()` 模板串开头新增 `.rg-dash { min-width: 440px }` + 长注释 |
+| `desktop/src/components/overview/ModuleShell.tsx` | header 左区 `min-w-[7rem]` → `min-w-0`；`.rg-actions` 的 `shrink-0` → `min-w-0`（保留 `flex-wrap`） |
+| `desktop/src/components/overview/ConnectModule.tsx` | API Base URL 改 `<code className="block min-w-0 truncate font-mono rg-t-md font-semibold" title={baseEndpoint}>` |
+| `desktop/src/components/overview/HotModule.tsx` | 时间列 `w-14 shrink-0 text-right sm:w-20` → `w-14 shrink-0 text-right` |
+
+`basis-full` 试过又回滚了：它让操作区强制独占一行，按钮竖排把卡片顶得更高。
+
+### 4.51.8 踩坑：模板字符串里的 CSS 注释不能有反引号 / `${`
+
+`useGridStyles()` 的 CSS 写在 TS **模板字符串**里。所以注释里：
+
+1. **不能出现反引号** —— 会提前闭合模板字符串；
+2. **不能出现 `${`** —— 会被当成插值。
+
+首次写入时注释里写了 `` `.flex-1.overflow-y-auto` ``（带反引号），
+`tsc` 报 **`src/pages/Overview.tsx(86,39): error TS1351: An identifier or keyword
+cannot immediately follow a numeric literal`**，`EXIT=2`；Vite 侧则表现为
+`Missing semicolon` 白屏。去掉反引号后 `npx tsc --noEmit` → `EXIT=0`。
+
+（同一条坑 §4.43 记过一遍，这次又踩了 —— 写这类内联 CSS 时**默认不要用
+反引号包裹类名**，直接裸写。）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

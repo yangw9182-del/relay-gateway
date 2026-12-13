@@ -134,7 +134,7 @@ export function HotModule({ ctx, mode }: { ctx: OverviewCtx; mode?: 'hot' | 'sit
                 <Pill tone={g.tier === 'fast' ? 'ok' : 'info'}>
                   {g.tier === 'fast' ? '快速' : g.tier === 'normal' ? '普通' : '可用'}
                 </Pill>
-                <div className="w-14 shrink-0 text-right sm:w-20">
+                <div className="w-14 shrink-0 text-right">
                   <div className="font-mono rg-t-md font-semibold tabular-nums text-ink">
                     {g.alive} / {g.accounts}
                   </div>

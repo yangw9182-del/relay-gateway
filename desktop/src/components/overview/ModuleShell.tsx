@@ -115,7 +115,9 @@ export function ModuleShell({
       {/* 头部允许换行：卡片被拖窄时操作区整体落到第二行，
           而不是把标题压成「请...」这种省略号（那才是"像搭积木"的观感）。 */}
       <header className="rg-mhead drag-handle flex shrink-0 cursor-grab flex-wrap items-center gap-x-2 gap-y-1 border-b border-hairline/70 px-3.5 py-2 active:cursor-grabbing">
-        <div className="flex min-w-[7rem] flex-1 items-center gap-1">
+        {/* 左区不再写死 `min-w-[7rem]`（112px）：卡片被拖到 105px 宽时它自己就溢出了。
+            `min-w-0` + 标题 truncate 才能跟着卡片一起缩。 */}
+        <div className="flex min-w-0 flex-1 items-center gap-1">
           <GripVertical
             size={13}
             className="shrink-0 text-muted/35 transition group-hover:text-muted/80"
@@ -125,7 +127,10 @@ export function ModuleShell({
             {sub && <p className="rg-msub truncate text-muted">{sub}</p>}
           </div>
         </div>
-        <div className="rg-actions no-drag ml-auto flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+        {/* 操作区可以收缩：`shrink-0` 会让它按内容宽度撑满、再窄就整组顶出卡片。
+            改回可收缩 + `min-w-0` 后，内部 `flex-wrap` 才有机会真正换行。
+            极窄容器下由 `useGridStyles()` 里的容器查询把它整块换到第二行。 */}
+        <div className="rg-actions no-drag ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1.5">
           {actions}
           {scope && (
             <button

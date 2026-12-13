@@ -32,7 +32,16 @@ export function ConnectModule({ ctx }: { ctx: OverviewCtx }) {
         </CopyChip>
       }
     >
-      <KvRow label="API Base URL" value={<code className="font-mono rg-t-md font-semibold">{baseEndpoint}</code>} />
+      <KvRow
+        label="API Base URL"
+        value={
+          /* `block min-w-0 truncate`：这段 URL 比卡片宽度稳定地长一点点（420px 卡里越界 79px），
+             省略号 + hover title 比把卡片顶破要好。 */
+          <code className="block min-w-0 truncate font-mono rg-t-md font-semibold" title={baseEndpoint}>
+            {baseEndpoint}
+          </code>
+        }
+      />
       <KvRow label="内核架构" value="Rust · axum + reqwest" />
       <KvRow label="启动时间" value={<span className="font-mono">{fmtClock(stats?.boot_ts)}</span>} />
       <KvRow

@@ -74,6 +74,20 @@ function useGridStyles() {
     const style = document.createElement('style');
     style.id = id;
     style.textContent = `
+/* —— 极窄窗口的下界 ——
+   12 栅格 + 每块固定 w 的布局，在窗口宽度低于某个值之后只有两种结果：
+   要么卡片内容顶破边界，要么整张网格横向滚动。本项目的默认布局最小块是 w=4，
+   min-width 440px 时 colW = (440 - 11*12)/12 = 25.67，w=4 卡宽 138.7px —— 正好能
+   容下模块头部（标题 + 操作区）和 HotModule 那一行；420px 时卡宽 132px 就差一点，
+   340/300 只有 105px 必然把 chevron / Pill 顶出卡片。
+
+   实测（父容器允许 420/340/300 三档）：min-width 取 0 时 340/300 各有 2 块越界，
+   取 360 或 400 仍在某个宽度窗口漏出，只有 440 让三档全部干净。
+   父链上最近的一层是 overflow-x:auto（.flex-1.overflow-y-auto），所以 440 以下
+   表现为横向滚动条而不是把内容裁掉 —— 极窄窗口下这是正确的降级。 */
+.rg-dash {
+  min-width: 440px;
+}
 .react-grid-item.react-grid-placeholder {
   background: rgb(var(--c-accent) / 0.16);
   border: 1px dashed rgb(var(--c-accent) / 0.5);
