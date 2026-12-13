@@ -156,6 +156,50 @@ function useGridStyles() {
 }
 .rg-dash .react-grid-item > .react-resizable-handle-e::after { right: 3px; }
 .rg-dash .react-grid-item > .react-resizable-handle-w::after { left: 3px; }
+
+/* 缩放尺寸气泡。
+   卡片在缩放的每一帧都由 RGL 直接写死 inline width/height，可"现在缩到多大"
+   却全靠肉眼估。更糟的是已经顶到最小尺寸的卡：一按下就直接到终态，鼠标再往里
+   推什么也不动（连占位框都不出现），用户会以为拖拽坏了。
+   这里在右上角常驻一个小气泡，缩放期间淡入并实时显示"列 x 行"，顶到最小尺寸
+   时换成中性色并补一个"最小"，把"拖了没反应"变成"已经到底了"。
+   数字由 onResize 回调直接写 textContent（不进 React state），缩放期间不重渲染。 */
+.rg-size-bubble {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 40;
+  pointer-events: none;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  color: rgb(var(--c-accent));
+  background: rgb(var(--c-accent) / 0.12);
+  border: 1px solid rgb(var(--c-accent) / 0.28);
+  box-shadow: 0 2px 8px rgb(0 0 0 / 0.1);
+  opacity: 0;
+  transform: translate3d(0, -3px, 0);
+  transition: opacity 140ms ease, transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.rg-dash .react-grid-item.resizing > .rg-size-bubble,
+.rg-dash .react-grid-item.react-resizable-resizing > .rg-size-bubble {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+}
+.rg-size-bubble.rg-at-min {
+  color: rgb(var(--c-muted));
+  background: rgb(var(--c-muted) / 0.1);
+  border-color: rgb(var(--c-border) / 0.6);
+}
+/* 松手落位的收尾：缩放中那张卡带着重阴影和描边，一松手瞬间全消失，
+   看着像"啪一下掉下来"。让阴影在 220ms 内淡出，给吸附一次收尾。 */
+.rg-dash .react-grid-item.rg-settled {
+  box-shadow: 0 10px 24px rgb(0 0 0 / 0.12);
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 220ms ease;
+}
 /* 悬停时把卡片抬到邻居之上：hoverLift 会向上位移 4px 并投一层大阴影，
    如果没有 z-index，下面那个兄弟节点会把阴影和位移压住。
    这条必须写在拖拽/缩放规则**之前**，让 z-index 30/31 在同样优先级下后置覆盖。 */
@@ -901,6 +945,59 @@ export function OverviewPage({
     []
   );
 
+  /**
+   * 缩放期间的实时尺寸气泡 + 落位收尾。
+   *
+   * 为什么直接写 DOM 而不是 setState：
+   * RGL 在缩放过程中每一帧都会回调一次（鼠标每动 1px 就一次）。走 React state
+   * 等于每帧整页重渲染，14 个模块里挂着图表的那些会掉帧；而这里要更新的只是
+   * 一个两三个字的小标签。所以按 FxCard 的功耗纪律：事件里只改 DOM。
+   *
+   * 两件事：
+   * 1. 写入「列 x 行」；若已顶到 minW/minH，换成中性色并补「· 最小」，
+   *    把「拖了没反应」解释成「已经到底了」。
+   * 2. onResizeStop 里给该卡加 220ms 的 rg-settled，让缩放中那层重阴影
+   *    淡出，而不是一松手"啪"地消失。
+   *
+   * 注意第六个参数是**缩放把手那个 span**，不是整块卡片：
+   * react-resizable 的 DraggableCore 把 nodeRef 挂在把手上，RGL 原样透传，
+   * 所以直接 el.querySelector 永远拿不到气泡（实测气泡文本全程为空、回调静默返回）。
+   * 必须先 closest 到 .react-grid-item 再往里找。
+   */
+  const gridItemOf = (el: HTMLElement | null): HTMLElement | null => {
+    if (!el) return null;
+    return ((el.closest('.react-grid-item') as HTMLElement | null) ?? el);
+  };
+
+  const onResize = useCallback(
+    (_layout: Layout, _old: LayoutItem | null, next: LayoutItem | null, _ph: LayoutItem | null, _e: Event, el: HTMLElement | null) => {
+      const item = gridItemOf(el);
+      if (!next || !item) return;
+      const bubble = item.querySelector('.rg-size-bubble') as HTMLElement | null;
+      if (!bubble) return;
+      // minW/minH 由渲染时写在气泡的 data-* 上，回调里直接读，避免再查 layout。
+      const minW = Number(bubble.dataset.minw || 0);
+      const minH = Number(bubble.dataset.minh || 0);
+      const atMinW = minW > 0 && next.w <= minW;
+      const atMinH = minH > 0 && next.h <= minH;
+      const atMin = atMinW || atMinH;
+      const text = `${next.w} × ${next.h}${atMin ? (atMinW && atMinH ? ' · 最小' : atMinW ? ' · 最窄' : ' · 最矮') : ''}`;
+      if (bubble.textContent !== text) bubble.textContent = text;
+      bubble.classList.toggle('rg-at-min', atMin);
+    },
+    []
+  );
+
+  const onResizeStop = useCallback(
+    (_layout: Layout, _old: LayoutItem | null, _next: LayoutItem | null, _ph: LayoutItem | null, _e: Event, el: HTMLElement | null) => {
+      const item = gridItemOf(el);
+      if (!item) return;
+      item.classList.add('rg-settled');
+      window.setTimeout(() => item.classList.remove('rg-settled'), 260);
+    },
+    []
+  );
+
   const usePreset = useCallback((p: PresetId) => {
     /* 把内存里的 dash 传进去：applyPreset 需要「当前面板长什么样」才能保住
        用户已经摆好的位置，而 localStorage 可能是上一次 layoutChange 才写的。 */
@@ -1277,19 +1374,31 @@ export function OverviewPage({
               handles: ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'],
             }}
             onLayoutChange={onLayoutChange}
+            onResize={onResize}
+            onResizeStop={onResizeStop}
           >
-            {dash.instances.map((inst) => (
-              <div key={inst.key}>
-                {/* 动效层加在内层：外层被 react-grid-layout 用 transform 定位，
-                    同一元素叠两个 transform 会互相覆盖。
-                    外壳**不要**加 overflow-hidden：hoverLift 会把卡片上移 4px 并投阴影，
-                    外壳裁切会让它变成"被切掉一条头"、阴影整块消失。裁切职责交给
-                    .apple-card / .fx-layer 自己（它们都是 overflow-hidden）。 */}
-                <FxCard fx={resolveFx(inst.fx, motion)} className="h-full w-full">
-                  {renderInstance(inst)}
-                </FxCard>
-              </div>
-            ))}
+            {dash.instances.map((inst) => {
+              const def = MODULE_MAP.get(inst.id);
+              return (
+                <div key={inst.key}>
+                  {/* 动效层加在内层：外层被 react-grid-layout 用 transform 定位，
+                      同一元素叠两个 transform 会互相覆盖。
+                      外壳**不要**加 overflow-hidden：hoverLift 会把卡片上移 4px 并投阴影，
+                      外壳裁切会让它变成"被切掉一条头"、阴影整块消失。裁切职责交给
+                      .apple-card / .fx-layer 自己（它们都是 overflow-hidden）。 */}
+                  <FxCard fx={resolveFx(inst.fx, motion)} className="h-full w-full">
+                    {renderInstance(inst)}
+                  </FxCard>
+                  {/* 缩放时淡入的尺寸气泡；minW/minH 写进 data-*，供 onResize 判"已到底" */}
+                  <span
+                    className="rg-size-bubble"
+                    aria-hidden
+                    data-minw={def?.minW}
+                    data-minh={def?.minH}
+                  />
+                </div>
+              );
+            })}
           </ResponsiveGridLayout>
         ) : (
           <div className="grid place-items-center py-16 text-[12px] text-muted">正在测量布局…</div>

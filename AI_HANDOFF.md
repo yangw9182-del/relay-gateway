@@ -9885,6 +9885,197 @@ Tailwind 3.4 支持 `min-[Npx]:` 前缀，编译出来的就是
   `rg-fill`，但那两块不是表格（`LocalProxyForwardCard` 是表单卡），§4.88 已判定
   不适合硬套。
 
+### 4.91 首页缩放「缩小放大很别扭」：气泡报尺寸 + 吸附收尾
+
+#### 4.91.1 现象与排除过程
+
+用户的抱怨原话是「有些模块缩小放大，看着很别扭」。这一条查了五轮，前四轮全部是
+**否定结论**，记下来免得下一个 AI 重复劳动：
+
+1. **不是 minH 定档错误。** 11 块 `minH < h`（traffic 20/13、health 20/17、
+   tiers 22/15、hot 22/20、calls 16/12、connect 16/14、checkinCal 18/12、
+   modelRank 18/13、failRank 18/13、freeQuota 16/15、cost 16/15）不是「回弹」
+   来源 —— minH 是下限守门，小于它被夹回是正确保护。逐块压到 4 列 × 12/13/15/17/20
+   与 6 列 × 12/16 量 `.rg-mbody` 纵向溢出：health 需 17（313px 仅剩 6px 余量）、
+   hot 需 20（370px）、tiers/connect/freeQuota 需 15、cost 在 4×15 仍差 3px
+   （偏紧但没到要改的程度）；traffic/calls/modelRank/failRank/ops 任何档都是 0。
+   **现有 minH 定档与实测吻合。**
+
+2. **拖拽过程本身是逐像素跟手的，不是「一跳一格」。** 用假鼠标事件驱动
+   `.react-resizable-handle-se`（mousedown → 每步 10px、每步等 150ms 的
+   mousemove → mouseup），`签到概览` 345×332 缩到 222 的过程中 `cardH` 每步恰好
+   -10，`.resizing` 类全程 true，正文 `over` 全程 0。**台阶只出现在松手那一刻**：
+   222 → 吸附成 **218**（h=12 行，19px/行）。
+
+3. **宽度吸附比高度粗得多。** 松手吸附到列边界，`colW = 77.27px`（1340 窗口
+   容器宽 1059px），所以**宽度一次最大跳一整列 ~77px**。实测：`健康度` 434
+   拖中 423,412,…,345 → 松手 345（4 列）；`高速主力` 523 → 434；`成本估算`
+   523 → 434。拖拽中连续宽度 `over`/`overX` 全程 0。
+
+4. **★真正的缺陷：已经顶到 minW 的卡「一按下就是终态」。**
+   `健康度`（5 列 434）拖 e 手柄 dx -8 ~ -96，12 个采样点 `cardW` **恒为 345**、
+   `.react-grid-placeholder` 个数**全程 0**、松手终宽 345 —— 一按下就被压到
+   minW=4，之后鼠标继续往左推没有任何视觉反馈，连占位框都不出现。
+   `失败诊断`（本身就是 4 列 = minW）更彻底：宽度**一点没变**，placeholder 也是 0。
+   对比 `常用运维`（12 列 1059）：placeholder 正常出现，宽 1059 → 970 → 881
+   三段、`phOp` 0 → 0.898 → 1，松手 881（10 列）。
+   **这就是「有些模块」的直解 —— 只有宽卡能动，窄卡毫无过程感，用户以为拖拽坏了。**
+
+   顺带确认：`verticalCompact` 是默认 true，但缩小一块时下方邻居**不会在拖拽
+   过程中补位**（缩 `站点分级` 40px，13 块 `top` 全程不变，松手后自身 408→370
+   跳 38px = 2 行）。原因是同排还有块、下方块跨列被挡住 —— 这是 RGL 的正常行为，
+   不是缺陷，但会加剧「一顿」的观感。
+
+   还实测否掉了一条看似聪明的做法：**给 width/height 加 transition 没用**。
+   注入 `.rg-dash.rg-snapping .react-grid-item{transition:...,width 180ms,height 180ms}`
+   后缩 `模型热度`，mouseup 后每 25ms 采样得到 `288,288,288,288,288,294,294,...`
+   —— 没有渐变。inline `height` 是 RGL 直接写的，且在 `.resizing` 类移除的那一帧
+   就已经落到终值，`transition` 抓不到起点；何况宽高补间会让卡内图表每帧重排
+   （`Overview.tsx` L177-184 注释早就说明只补 transform 的原因）。**别走这条路。**
+
+#### 4.91.2 修法：把「拖了没反应」变成「已经到底了」
+
+既然吸附跳变在数学上消不掉（它由栅格步长决定），就改成**让用户提前知道会吸到哪**：
+
+1. **缩放中显示实时尺寸气泡**：右上角一枚 `6 × 16` 的药丸（等宽数字、accent 色），
+   顶到下限时变成中性色并追加 `· 最窄` / `· 最矮` / `· 最小`。
+2. **松手一次收尾阴影**：`onResizeStop` 给那块加 `rg-settled` 260ms，
+   `box-shadow` 220ms 淡出，把吸附那一下「收住」。
+
+两条都**只改 DOM、不进 React state**。这条纪律来自 `FxCard.tsx`：缩放回调
+每帧都会触发，走 state 等于每帧整页重渲染，挂图表的模块会直接掉帧。
+
+#### 4.91.3 三处改动（`desktop/src/pages/Overview.tsx`）
+
+**（a）内联样式新增四条**（插在 `-w::after{left:3px}` 之后、`:hover{z-index:2}`
+之前；这段是 TS 模板字符串，注释里不能出现反引号与 `${`）：
+
+```css
+.rg-size-bubble{position:absolute;top:6px;right:6px;z-index:40;pointer-events:none;padding:2px 7px;border-radius:999px;font-size:10.5px;font-weight:600;font-variant-numeric:tabular-nums;letter-spacing:.02em;color:rgb(var(--c-accent));background:rgb(var(--c-accent)/.12);border:1px solid rgb(var(--c-accent)/.28);box-shadow:0 2px 8px rgb(0 0 0/.1);opacity:0;transform:translate3d(0,-3px,0);transition:opacity 140ms ease,transform 140ms cubic-bezier(.22,1,.36,1)}
+.rg-dash .react-grid-item.resizing > .rg-size-bubble,
+.rg-dash .react-grid-item.react-resizable-resizing > .rg-size-bubble{opacity:1;transform:translate3d(0,0,0)}
+.rg-size-bubble.rg-at-min{color:rgb(var(--c-muted));background:rgb(var(--c-muted)/.1);border-color:rgb(var(--c-border)/.6)}
+.rg-dash .react-grid-item.rg-settled{box-shadow:0 10px 24px rgb(0 0 0/.12);transition:transform 180ms cubic-bezier(.22,1,.36,1),box-shadow 220ms ease}
+```
+
+气泡的显隐完全挂在 `.resizing` / `.react-resizable-resizing` 上（RGL 2.4 用前者、
+legacy 用后者，两个都写），所以**不需要任何额外的 show/hide 状态**；淡入淡出
+140ms 落在「微交互 100–200ms」区间内，只动 `opacity` + `translate3d`。
+
+**（b）两个回调 + 一个取卡片的辅助函数**（放在 `onLayoutChange` 之后、`usePreset`
+之前，依赖数组都是 `[]`）：
+
+```tsx
+const gridItemOf = (el: HTMLElement | null): HTMLElement | null => {
+  if (!el) return null;
+  return ((el.closest('.react-grid-item') as HTMLElement | null) ?? el);
+};
+
+const onResize = useCallback(
+  (_layout: Layout, _old: LayoutItem | null, next: LayoutItem | null,
+   _ph: LayoutItem | null, _e: Event, el: HTMLElement | null) => {
+    const item = gridItemOf(el);
+    if (!next || !item) return;
+    const bubble = item.querySelector('.rg-size-bubble') as HTMLElement | null;
+    if (!bubble) return;
+    // minW/minH 渲染时写在气泡的 data-* 上，回调里直接读，不再查 layout。
+    const minW = Number(bubble.dataset.minw || 0);
+    const minH = Number(bubble.dataset.minh || 0);
+    const atMinW = minW > 0 && next.w <= minW;
+    const atMinH = minH > 0 && next.h <= minH;
+    const atMin = atMinW || atMinH;
+    const text = String(next.w) + " \u00d7 " + String(next.h)
+      + (atMin ? (atMinW && atMinH ? " \u00b7 \u6700\u5c0f" : atMinW ? " \u00b7 \u6700\u7a84" : " \u00b7 \u6700\u77ee") : "");
+    if (bubble.textContent !== text) bubble.textContent = text;
+    bubble.classList.toggle('rg-at-min', atMin);
+  },
+  []
+);
+
+const onResizeStop = useCallback(
+  (_layout: Layout, _old: LayoutItem | null, _next: LayoutItem | null,
+   _ph: LayoutItem | null, _e: Event, el: HTMLElement | null) => {
+    const item = gridItemOf(el);
+    if (!item) return;
+    item.classList.add('rg-settled');
+    window.setTimeout(() => item.classList.remove('rg-settled'), 260);
+  },
+  []
+);
+```
+
+（上面那行 `text` 在真实代码里是一个模板字符串，这里为了能放进 Python 的三引号
+把它拆成了 `+` 拼接；三个中文后缀就是「· 最小 / · 最窄 / · 最矮」。）
+
+**（c）挂载与子项**：`<ResponsiveGridLayout ... onLayoutChange={onLayoutChange}
+onResize={onResize} onResizeStop={onResizeStop}>`；子项的 `map` 改成带块体的形式，
+在外层 `div key={inst.key}` 里、`FxCard` 之后加一枚
+`<span className="rg-size-bubble" aria-hidden data-minw={def?.minW} data-minh={def?.minH} />`
+（`def = MODULE_MAP.get(inst.id)`）。它必须是 `.react-grid-item` 的**直接子元素**。
+
+#### 4.91.4 ★必须记住的坑：RGL 回调的第 6 参是「缩放把手」，不是卡片
+
+第一版写的是 `el.querySelector('.rg-size-bubble')`，结果探针里气泡能正常淡入、
+`.resizing` 也对，但 `textContent` 永远是空、`rg-at-min` 从不出现 —— 回调静默
+return 了。原因链（三处源码互相印证）：
+
+- `react-resizable/build/Resizable.js` 里回调是 `cb(e, { node, size, handle })`，
+  `node` 来自 `DraggableCore` 的 `nodeRef`，而那个 ref 挂在**把手的 span** 上
+  （源码注释写明 "Ref *must* be attached for the underlying draggable library"）。
+- `react-grid-layout/dist/chunk-VZVKRSIW.js` 的 `onResizeHandler` 透传
+  `handler(i, newW, newH, { e: e.nativeEvent ?? e, node, size, handle })`。
+- 容器级回调 `onResizeProp(finalLayout, oldResizeItem, moved, placeholder, data.e, data.node)`。
+
+所以第 6 参 `element` 是那个 22×22 的 `SPAN.react-resizable-handle-*`，不是
+`.react-grid-item`，`querySelector` 往下找当然找不到兄弟节点。**必须先
+`closest('.react-grid-item')`**（上面那个 `gridItemOf`）。
+
+类型上：容器级 `onResize` / `onResizeStop` 都是
+`EventCallback = (layout, oldItem, newItem, placeholder, event, element) => void`
+（`react-grid-layout/dist/types-CTy4uL4G.d.ts` L167，`element: HTMLElement | null`）。
+别拿去和 `react.d.ts` 里那个 `onResize?: GridItemCallback<GridResizeEvent>`
+（子项 prop，签名 `(i, w, h, data)`）混用。
+
+#### 4.91.5 实测
+
+- **1340×860**：14 个 `.react-grid-item` 对应 14 枚 `.rg-size-bubble`；hero 的气泡
+  `data-minw=6 data-minh=10`。`站点分级` 拖 se 手柄下缩：dy -12 → `6 × 16`；
+  dy -36 起变成 `6 × 15 · 最矮` 且 `rg-at-min=true`，卡片高度锁在 275px（15 行），
+  正文 `bodyOver` 全程 0；松手后气泡 140ms 淡出（120ms 时 opacity 0.053 → 160ms
+  归 0），`rg-settled` 0ms 已加、40ms 已移除。`免费模型` 拖 e：拖中显示 `5 × 16`，
+  松手吸附 434px（5 列），时序同上。
+- **1100×760**：14 块 `oy/ox` 全 0；宽度 819/819/473/334/404/403/473/334/265/265/
+  265/819/334/403。
+- **960×760**：14 块 `oy/ox` 全 0；宽度 679/679/391/276/334/333/391/276/218/219/
+  218/679/276/333。注意 minW=4 的块在 960 下是 **218px**（4×45.58+3×12），
+  不是之前强制 171px 测试里那个 3 列宽度 —— 所以 §4.91 之前「171px 只有 hero 与
+  hot 溢出」的结论只说明「可以降到 3 列」，不代表现在 4 列有溢出。
+
+#### 4.91.6 构建基准（已更新，旧的 77..642 / 1301 作废）
+
+- `chkbt.py`：`css block lines 77 .. 686 / issues 0 / total lines 1410`。
+- `npm run build`：**2254 modules** / 6.80s；`index` CSS **80.06 kB**
+  （gzip 15.13，原 79.75）；index JS **378.17 kB**（gzip 113.80，原 375.95）；
+  charts 449.09 / grid 211.66 / icons 42.26 未变。
+
+#### 4.91.7 遗留
+
+- **「能动的方向才亮手柄」没做**：`w <= minW` 时把 `-e`/`-w` 与含该方向的三个
+  角柄降到 `opacity .15`（不要 `display:none`，保留可发现性），`h <= minH` 同理
+  处理 `-n`/`-s`。气泡解决的是「拖了没反应」，这一条解决「手柄看着能拖其实不能」。
+- **minW 4→3 暂缓**：强制 171px 实测只有三处溢出 —— `高速主力` 的
+  `.divide-y` 行（cw149/sw178，缺 19px）、hero 的 `min-w-0 space-y-1.5`
+  （cw137/sw173，缺 34px）、核心指标的 `.kpi-grid`（只差 2px）。理论上
+  10 块可降到 3 列（hero 保持 6），hot 需先把行内 `gap-3`(12)→`gap-2`(8)、
+  `px-2.5`(10)→`px-1.5`(6)、`w-14`(56)→`w-12`(48)。但 171px 下标签折行会抬高
+  内容，纵向最小高度没验过，等上面那条落地观察后再评估。
+- **`ROW_HEIGHT 9→6` + `GRID_MARGIN [12,10]→[12,6]`（步长 19→12px）暂缓**：
+  要把 14 块的 `h`/`minH`/`y` 按 `h×19-10` 反算再 `(px+6)/12` 取整，风险大，
+  收益只是把 19px 台阶降到 12px。
+- 探针拖拽会经 `onLayoutChange` 落盘到 `rg.dashboard.v5`。测完记得
+  `localStorage.removeItem('rg.dashboard.v5')` + reload，否则下次打开首页看到的是
+  被压小的 `站点分级`（275px / 15 行）。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
