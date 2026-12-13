@@ -75,7 +75,7 @@ export function EditableTitle({
             setEditing(true);
           }}
           title="重命名这一块"
-          className="grid h-4 w-4 shrink-0 place-items-center rounded text-muted/40 opacity-0 transition hover:text-ink group-hover:opacity-100"
+          className="rg-hoverbtn grid h-4 w-4 shrink-0 place-items-center rounded text-muted/40 opacity-0 transition hover:text-ink group-hover:opacity-100"
         >
           <Pencil size={10.5} />
         </button>
@@ -112,25 +112,31 @@ export function ModuleShell({
   const hide = onHide ?? scope?.remove;
   return (
     <section className="apple-card group relative flex h-full flex-col overflow-hidden">
-      {/* 头部**单行**（flex-nowrap）：换行会让同一行里等宽的卡片长出不同的头高
-          —— 签到概览只有 3 个形态按钮、模型热度有 5 个，165px 宽下头高差 20~47px，
-          正文起点跟着错位，看着就是「搭积木」。装不下的按钮由容器查询逐级收掉。 */}
-      <header className="rg-mhead drag-handle flex shrink-0 cursor-grab flex-nowrap items-center gap-x-2 border-b border-hairline/70 px-3.5 py-2 active:cursor-grabbing">
+      {/* 头部**固定两行**：第一行标题（独占整卡宽度），第二行操作区。
+          以前是「单行、装不下才折行」，头高就成了「这个模块恰好有几个按钮」的函数
+          —— 同样 253px 宽的两张卡一个 42px 一个 89px，同排正文起点差 47px，
+          209px 的卡里标题还被压成「客户…」（实测 20/85），这就是「像搭积木」。
+          两行结构把头高锁成「宽度 → 一个值」，同行完全对齐；装不下的按钮由
+          Overview.tsx 里的容器查询逐级收掉，操作区自己绝不折成第三行。 */}
+      <header className="rg-mhead drag-handle flex shrink-0 cursor-grab flex-wrap items-center gap-x-2 border-b border-hairline/70 px-3.5 py-2 active:cursor-grabbing">
         {/* 左区不再写死 `min-w-[7rem]`（112px）：卡片被拖到 105px 宽时它自己就溢出了。
-            `min-w-0` + 标题 truncate 才能跟着卡片一起缩。 */}
+            `min-w-0` + 标题 truncate 才能跟着卡片一起缩（两行结构下它独占第一行）。 */}
         <div className="flex min-w-0 flex-1 items-center gap-1">
           <GripVertical
             size={13}
             className="shrink-0 text-muted/35 transition group-hover:text-muted/80"
           />
-          <div className="min-w-0">
+          {/* 副标题与标题**同一行**（尾随、可截断）。
+              早先是 block 堆叠，于是「有副标题」的卡片第一行 28px、「没有」的只有 16px，
+              同排头高 68 / 55 两种 —— 两行头部结构下这一项又成了新的不对齐源。
+              并成一行后，有无副标题都不再影响头高。 */}
+          <div className="flex min-w-0 items-baseline gap-1.5">
             <EditableTitle value={scope?.title} fallback={title} />
-            {sub && <p className="rg-msub truncate text-muted">{sub}</p>}
+            {sub && <p className="rg-msub min-w-0 truncate text-muted">{sub}</p>}
           </div>
         </div>
-        {/* 操作区可以收缩：`shrink-0` 会让它按内容宽度撑满、再窄就整组顶出卡片。
-            改回可收缩 + `min-w-0` 后，内部 `flex-wrap` 才有机会真正换行。
-            极窄容器下由 `useGridStyles()` 里的容器查询把它整块换到第二行。 */}
+        {/* 操作区独占第二行（`basis-full` 由内联样式表统一给，见 useGridStyles）。
+            这里保留 `flex-wrap` 是为了非 dashboard 场景（同组件在别处复用时）不炸。 */}
         <div className="rg-actions no-drag ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1.5">
           {actions}
           {scope && (
@@ -142,7 +148,7 @@ export function ModuleShell({
                  窄卡里头部本来就排不下一行，它会把这一行顶成两行、自己还被
                  「移除」按钮盖住（两个按钮落在同一个 x，后者在 DOM 里更靠后 →
                  永远点不到复制）。`useGridStyles()` 的容器查询在 <360px 收掉它。 */
-              className="rg-hoverbtn grid h-6 w-6 place-items-center rounded-md text-muted/50 opacity-0 transition hover:bg-elevated hover:text-ink group-hover:opacity-100"
+              className="rg-hoverbtn rg-iconbtn grid h-6 w-6 place-items-center rounded-md text-muted/50 opacity-0 transition hover:bg-elevated hover:text-ink group-hover:opacity-100"
             >
               <CopyPlus size={13} />
             </button>
@@ -152,7 +158,7 @@ export function ModuleShell({
               type="button"
               onClick={hide}
               title="移除这一块（可从「模块管理」加回来）"
-              className="grid h-6 w-6 place-items-center rounded-md text-muted/50 transition hover:bg-elevated hover:text-ink"
+              className="rg-iconbtn grid h-6 w-6 place-items-center rounded-md text-muted/50 transition hover:bg-elevated hover:text-ink"
             >
               <X size={13} />
             </button>

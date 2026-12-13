@@ -6754,6 +6754,276 @@ Rust 零改动：`gw-cli check --listen 127.0.0.1:8799` → `配置 OK：16532 �
 - 判断某个 `@container` 阈值是否真正生效，最直接的办法是量目标的
   `getComputedStyle(el).gridTemplateColumns.split(' ').length`，而不是推理 cqi 换算。
 
+## 4.66 模块头部定案为「固定两行」：头高不再是内容的函数（优先级 1 布局连续性）
+
+§4.64 把头部从 `flex-wrap` 改成 `flex-nowrap`（单行），当时看 dash 519 的实测是「同宽卡片
+头高一模一样」，以为解决了。**这一轮发现那个"解决"是假象**：单行会让宽度决定一切——
+操作区一挤，头高没变，但标题被压成两个字的省略号；而 230~419px 这一段又根本排不下，
+挤到最后还是要换行。两头的账都没算对。
+
+真正收敛的形状只有一个：**标题独占第一行、操作区独占第二行**。头高于是变成
+「卡片宽度」的一元函数，跟这个模块恰好挂了几个按钮、有没有副标题统统无关。
+
+### 4.66.1 缺陷 A：文字按钮被压成图标宽度，文字被裁掉一半
+
+§4.64 我为了统一头高，给操作区的直接子 button 写了：
+
+```css
+.rg-dash .rg-actions > button {
+  flex: 0 0 auto;
+  width: clamp(17px, 9.5cqi, 24px);   /* ← 元凶 */
+  height: clamp(17px, 9.5cqi, 24px);
+}
+```
+
+这条规则是**无差别**的：图标按钮（移除 / 复制这一块）和**文字按钮**（查看全部 ›、复制 cURL、
+全部流水）都被套上了 24px 的硬宽度。而文字按钮的 `overflow` 默认是 `visible`，
+于是文字溢出到按钮盒子外面、看起来"还在"，但盒宽只有 24px，点击热区也就 24px 宽。
+
+实测（dashW 519，dev 页真实 DOM）：
+
+| 按钮 | 位置 | `scrollWidth / clientWidth` |
+|---|---|---|
+| 查看全部 › | `HotModule.tsx:165`（`btn-apple-ghost rg-t-md`） | **30 / 24** |
+| 复制 cURL | `ConnectModule.tsx:29`（`btn-apple-secondary px-2.5 py-1 rg-t-md`） | **32 / 20** |
+
+截图里「高速主力站点 Top 6」那张卡的头部只剩一个 24px 方块和一截被裁的字；
+「复制 cURL」按钮宽 22px，字被吃掉一半。
+
+**改法：只给图标按钮收窄，文字按钮不写 width。**
+
+`ModuleShell.tsx` 给三个纯图标按钮补上 `rg-iconbtn`（复制这一块 / 移除这一块 / 铅笔），
+CSS 相应拆成两条：
+
+```css
+/* 纯图标按钮：宽度跟着卡片走 */
+.rg-dash .rg-actions > .rg-iconbtn {
+  flex: 0 0 auto;
+  width: clamp(17px, 9.5cqi, 24px);
+  height: clamp(17px, 9.5cqi, 24px);
+}
+/* 文字按钮：**只统一高度，宽度由内容决定** */
+.rg-dash .rg-actions > button {
+  height: var(--rg-ctl-h);
+  flex: 0 0 auto;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+```
+
+改完「查看全部」回到 81px、「复制 cURL」回到 89px，`scrollWidth == clientWidth`。
+
+**判据**：给一组元素统一尺寸时，先问「它们的宽度是语义还是装饰」。
+图标的宽度是装饰（可以拍一个值），文字的宽度是语义（必须由内容决定）。
+一条 `> button { width: ... }` 把两者混为一谈，就一定有一类被裁。
+
+### 4.66.2 缺陷 B：230px 以下单行时标题被压成两个字
+
+`客户端接入凭证`（209px 卡）当时走单行：`left 59px`、标题 `span 20 / 85`。
+原因是它的操作区里有一个 **89px 宽的文字按钮**（复制 cURL），
+而 ≤230px 的容器查询只隐藏了 `.no-drag`（形态切换器）。
+
+两行化之后这条自然消失（标题独占整行），不需要再为它写专门的隐藏规则。
+
+### 4.66.3 十个候选方案：为什么只有「固定两行 + 副标题并入标题行」成立
+
+这一轮在真实页面里注入 `<style id="exp-X">` 试了十个方案，每档等 2200~2400ms
+（dev 页 rAF ≈1fps，RGL `useContainerWidth` 走 rAF，等短了会读到上一档的值）。
+
+指标：`hh` = header 高（同档内应当只有一个值）、`cut` = 标题 `scrollWidth-clientWidth`、
+`actClip` = header 自身 `scrollWidth-clientWidth`、`body` = 正文 `scrollHeight-clientHeight`。
+
+| 方案 | 要点 | 结论 |
+|---|---|---|
+| exp-a | 231~419 nowrap + ≤460 收 navbtn/pill + ≤300 收文字按钮 | 大量 cut（254px 卡标题剩 69/109），header 溢出 19~84px |
+| exp-b | 全 nowrap + 标题 min-width 56 + 多档收按钮 | 头高统一 37，但 cut 遍布（298px 卡 c55、253px 卡 c73） |
+| exp-c | exp-b + 420~479 换行 | 出现 MIX（322px 卡头高 45 / 37 并存） |
+| exp-d | 231~419 与 420~479 都换行 | dash 900 下 368/292 卡头高 70、520/444 卡 47，MIX 严重 |
+| exp-e | 190~479 换行 | 七档全部 ROWMIX |
+| exp-f | 全换行 + `--rg-ctl-h: 22px` | dash 440 头高 72/60 两档，KPI 正文溢出 22px |
+| exp-g | 全 nowrap + 控件高度用 vw | cut 遍布 |
+| exp-h | 全 nowrap + header 固定高 `clamp(32px,6.4cqi,40px)` | 头高 33/32 MIX，cut 仍在 |
+| exp-i | 全换行 + 保留副标题 | 头高 58/53 两档（副标题独占第二行） |
+| exp-j | exp-i + h3 固定 13px + **副标题并入标题行** | 头高恒定，cut=[]，actClip=[]，仅 KPI 正文 S8 |
+| exp-k | exp-j + 副标题改 10px 但不隐藏 | 头高 70/57 MIX（副标题挤到第三行） |
+| exp-l | exp-j + 更小字号组合 | 头高 60/48 MIX |
+
+**结论链**：
+1. 「单行 + 按宽度收按钮」永远在 cut 与 MIX 之间二选一——收得不够就截字，收得太多就换行。
+2. 「固定高度」不行：内容还是会溢出，只是从"头变高"变成"头溢出"。
+3. **副标题只要还占独立一行，它就是第三行** —— 有无副标题的卡必然不同高。
+   必须把它降级成标题行内的**尾随淡字**（`flex items-baseline gap-1.5` + `truncate`）。
+
+### 4.66.4 落地的代码
+
+**`desktop/src/components/overview/ModuleShell.tsx`**
+
+header 回到 `flex-wrap`（两行正是靠换行实现的），并把标题区改成行内结构：
+
+```tsx
+<header className="rg-mhead drag-handle flex shrink-0 cursor-grab flex-wrap items-center gap-x-2 border-b border-hairline/70 px-3.5 py-2 active:cursor-grabbing">
+  <div className="flex min-w-0 flex-1 items-center gap-1">
+    <GripVertical size={13} className="shrink-0 text-muted/35 ..." />
+    {/* 副标题与标题**同一行**（尾随、可截断） */}
+    <div className="flex min-w-0 items-baseline gap-1.5">
+      <EditableTitle value={scope?.title} fallback={title} />
+      {sub && <p className="rg-msub min-w-0 truncate text-muted">{sub}</p>}
+    </div>
+  </div>
+  <div className="rg-actions no-drag ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1.5">
+```
+
+**`desktop/src/pages/Overview.tsx`（内联 `<style>`）**
+
+```css
+.rg-dash .rg-mhead {
+  flex-wrap: wrap;
+  row-gap: 4px;
+  padding-top: 6px;
+  padding-bottom: 6px;
+  line-height: 1.25;
+}
+.rg-dash .rg-mhead > div:first-child {
+  flex: 1 1 100%;     /* 第一行独占 */
+  min-width: 0;
+}
+.rg-dash .rg-actions {
+  flex: 1 1 100%;     /* 第二行独占 */
+  margin-left: 0;
+  justify-content: flex-start;
+  flex-wrap: nowrap;  /* 操作区自己绝不折成第三行 */
+  overflow: hidden;
+}
+@container (max-width: 230px) {
+  .rg-dash .rg-actions > .no-drag { display: none; }
+}
+```
+
+字号改为**固定值**（不再用 cqi 缩放）：
+
+```css
+.rg-dash .rg-mhead h3 { font-size: 13px; letter-spacing: -0.01em; }
+.rg-dash .rg-msub { font-size: 10px; }
+@container (max-width: 419px) { .rg-dash .rg-msub { display: none; } }
+.rg-dash .rg-msub { max-width: 45%; }   /* 宽卡里共存时优先保标题 */
+```
+
+`--rg-ctl-h` 从 `clamp(20px, 4.6cqi, 26px)` 改为**固定 `22px`**：
+两行结构下控件高度已经不影响同排对齐，用 cqi 反而让「同一排、不同宽度的卡按钮大小不一」。
+
+**为什么字号反而要固定**：两行结构下标题独占整行，任何宽度都放得下，cqi 缩放的兜底
+意义消失；而 clamp 会让同一排几张卡的标题字号各不相同，视觉上又是一层不该有的差异。
+
+### 4.66.5 验收：11 档全清
+
+真实源码 + `location.reload()` 后逐档（440/480/519/560/620/700/760/900/1060/1240/1440，每档 2200ms）：
+
+```
+dash 440 ~ 1440  全部：hh = 55px（单值，无 MIX）
+cut=[]  actClip=[]  bodyScroll=[]
+```
+
+即：**十一档宽度下，头高恒为 55px、无标题截断、无操作区溢出、无正文滚动条。**
+
+补充核对的中间态（dash 519，修复前 → 修复后）：
+
+| 卡片 | 修复前 | 修复后 |
+|---|---|---|
+| 客户端接入凭证 209px 标题 | `20 / 85`（两个字） | 完整 |
+| 查看全部 › | `30 / 24` | 完整（81px） |
+| 复制 cURL | `32 / 20` | 完整（89px） |
+| 同排头高 | 37 / 47 / 55 / 58 四种 | 55 一种 |
+
+### 4.66.6 唯一残留：KPI 四种视图的正文溢出（也在本轮修掉）
+
+头部从 47px 长到 55px，KPI 卡（h=10 → 180px，正文 131 → 123px）立刻暴露两处溢出：
+
+| 视图 | 修复前 bodySH-bodyCH | 原因 | 修法 |
+|---|---|---|---|
+| detail（五联卡） | 0 | — | — |
+| bar（条形） | **+55** | BarView 默认 `space-y-2` + 每行 26px，五条 = 162px | 新增 `.kpi-bars` 让每行 `flex:1 1 0` 均分 |
+| column（柱状） | 0 | — | — |
+| donut（环形） | 0（头部 47px 时是 +7） | 圆环 104px + 图例 106px + `p-3` 24px = 130 > 123 | `bodyClass` 非 detail 改 `p-2` |
+
+```css
+/* 五条等比占满正文，而不是按内容堆高 */
+.rg-dash .kpi-bars { display: flex; height: 100%; flex-direction: column; gap: 4px; }
+.rg-dash .kpi-bars > div {
+  display: flex;
+  flex: 1 1 0;
+  min-height: 0;
+  flex-direction: column;
+  justify-content: center;
+}
+```
+
+```tsx
+bodyClass={view === 'detail' ? 'p-2.5' : 'p-2'}
+<BarView rows={slices} fmt={fmtInt} className="kpi-bars" />
+```
+
+**为什么改 padding 而不是改 DonutView 的圆环上限**：`DonutView` 被 7 个模块 + `Checkin.tsx:636`
+复用，那些卡片高度足够、圆环 104px 正好；只有 KPI（h=10）缺这 7px。用消费方 padding 吸收，
+比把共享组件的视觉上限调小更保守。
+
+改完四种视图 `bodyCH == bodySH == 123`，全档位零滚动。
+
+### 4.66.7 方法论：头高不能是内容的函数
+
+这一轮最值得记的不是某条 CSS，而是**「头高应当是谁的函数」这个判断**。
+
+| 头高的决定因素 | 出现什么 |
+|---|---|
+| 按钮个数（`flex-wrap` 自然折行） | 同排卡片头高差 47px，正文起点参差 |
+| 被挤到的最窄那个元素（单行 + 逐级收） | 收得不够 → 标题截断；收得太多 → 又折行 → 回到上一条 |
+| 显式固定高度 | 内容溢出、`overflow` 裁切 |
+| **卡片宽度（且只有宽度）** | ✅ 同档完全一致 |
+
+要让头高只依赖宽度，必须同时满足三条：① 行数固定（这里是 2）；
+② 每一行的成员固定（标题行永远只有标题+副标题，操作行永远只有按钮）；
+③ 任何"可选内容"（副标题）必须在**所属行内部**降级（行内尾随 + truncate），
+而不是自己占一行。
+
+同族的判据可以推广：**「同一排、同尺寸的容器，它们的某个维度只该由尺寸决定」**。
+出现「同样是 253px 宽的两张卡，一个高 42 一个高 89」，就说明这个维度被内容绑架了。
+
+### 4.66.8 工具坑（新增，都很费时间）
+
+- **内联 `<style>` 是 JS 模板字符串，CSS 注释里写反引号会直接让 build 挂**：
+  本轮一次 `npm run build` 报了 8 条 `TS1005 / TS1351 / TS1146`，全部源于注释里写了
+  反引号包住的类名与测量值。规则：注释里一律用普通文字或方括号，不要用反引号，
+  也不要出现 `$` 紧跟 `{`。
+- **`browser.evaluate` 总时长有 60s 上限**：逐档 × 逐视图的矩阵扫描（4 视图 × 11 档 × 2200ms）
+  会 timeout，且 timeout 后该次求值的**副作用仍在跑**（页面还在改宽度）。
+  拆成两个循环，每个控制在 25 秒内。
+- **dev 页 rAF ≈ 1fps，逐档必须等 ≥ 2200ms**，900ms 会读到上一档的值（曾出现
+  「dash 440 却量到 card 519」）。
+- **量"文案是否被截"必须对叶子元素取 `scrollWidth - clientWidth`**：在父容器上量，
+  flex 收缩会让差值恒为 0。
+- **找卡片要按 header 里的 h3 文本定位**，不能按索引：`document.querySelectorAll('.react-grid-item')`
+  的顺序会随布局变化；且 KPI / Hero 是自绘卡片、没有 `header`，必须 `if (!hdr) return`。
+- `browser.evaluate` 返回 Promise 时会等待（`new Promise(res => setTimeout(...))` 可用），
+  但**不要**在里面 `location.reload()` —— 二选一，reload 单独发一次。
+
+### 4.66.9 本轮改动面与验收数字
+
+改动 4 个文件：
+
+| 文件 | 变化 |
+|---|---|
+| `desktop/src/components/overview/ModuleShell.tsx` | header 两行结构；副标题并入标题行；三个图标按钮补 `rg-iconbtn`；铅笔补 `rg-hoverbtn` |
+| `desktop/src/pages/Overview.tsx` | 头部两行 CSS；字号固定；`--rg-ctl-h: 22px`；图标/文字按钮拆开；`.kpi-bars` |
+| `desktop/src/components/overview/KpiModule.tsx` | `bodyClass` 非 detail 改 `p-2`；`BarView` 挂 `kpi-bars` |
+| `desktop/src/components/overview/HotModule.tsx` | 「查看全部 ›」补 `rg-navbtn`（窄卡可收） |
+
+- `cd desktop && npm run build` → **EXIT=0，`built in 5.66s`**，2252 modules；
+  `index-*.js` **369.02 kB**（gzip 109.16）、`index-*.css` **72.48 kB**（gzip 13.69）；
+  charts 449.09 kB / grid 211.66 kB / icons 42.26 kB 均不变。
+- Rust 零改动；`gw-cli check --listen 127.0.0.1:8799` → **`配置 OK：16532 组，3230 个模型名，入口密钥 已设置`**；
+  `gw-cli roundtrip` → **`往返差异 0 处`**。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

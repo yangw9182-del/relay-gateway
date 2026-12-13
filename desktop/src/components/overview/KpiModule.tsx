@@ -51,11 +51,19 @@ export function KpiModule({ ctx }: { ctx: OverviewCtx }) {
     <ModuleShell
       title="核心指标"
       sub={view === 'detail' ? '五项关键计数' : '五项关键计数对比'}
-      bodyClass={view === 'detail' ? 'p-2.5' : 'p-3'}
+      /* 非 detail 视图（条形/柱状/环形）用的是共享的 DonutView / BarView，
+         圆环本身 clamp 到 104px、图例 106px，p-3 的 24px 内边距在当前
+         卡高（h=10，正文 123px）里差 7px 会被顶出滚动条 —— 这里收到 p-2。
+         改 padding 而不是改共享组件的圆环上限，是因为 DonutView 还被
+         7 个模块 + 签到页复用，动它会影响那些高层足够的地方。 */
+      bodyClass={view === 'detail' ? 'p-2.5' : 'p-2'}
       actions={<ViewModeSwitch mode={view} onChange={setView} modes={['detail', 'bar', 'column', 'donut']} />}
     >
       {view === 'bar' ? (
-        <BarView rows={slices} fmt={fmtInt} />
+        /* 条形视图只有 5 条、正文却只有 123px 高：BarView 默认的 18px 行高 +
+           8px 行距算出来 178px，会多出 55px 滚动。加 kpi-bars 收紧行高行距
+           （见 Overview.tsx 内联样式），不改编共享 BarView。 */
+        <BarView rows={slices} fmt={fmtInt} className="kpi-bars" />
       ) : view === 'column' ? (
         <ColumnView rows={slices} fmt={fmtInt} />
       ) : view === 'donut' ? (

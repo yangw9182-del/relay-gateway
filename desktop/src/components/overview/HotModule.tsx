@@ -162,7 +162,7 @@ export function HotModule({ ctx, mode }: { ctx: OverviewCtx; mode?: 'hot' | 'sit
           <button
             type="button"
             onClick={() => onNavigate(showHot ? 'models' : 'groups')}
-            className="btn-apple-ghost rg-t-md"
+            className="btn-apple-ghost rg-navbtn rg-t-md"
           >
             查看全部 <ChevronRight size={13} />
           </button>

@@ -211,47 +211,70 @@ function useGridStyles() {
 .rg-dash .rg-compact {
   gap: 0;
 }
-/* —— 头部：**永远是单行**，装不下的东西收掉，不换行 ——
-   换行时头高由「这个模块恰好有几个按钮」决定：同样 253px 宽的两张卡，
-   一个 42px 一个 89px，同排卡片的正文起点相差 47px，这就是用户说的「搭积木」。
-   单行之后头高只跟卡片宽度有关（各档一致），正文起点对齐。
+/* —— 模块头部：**固定两行**（标题行 + 操作行）——
+   以前是「单行，装不下才折行」，头高由「这个模块恰好有几个按钮」决定：同样
+   253px 宽的两张卡，一张 42px 一张 89px，同排卡片的正文起点相差 47px；
+   209px 的卡里标题还被压成 20/85（只剩两个字）。这就是「像搭积木」的来源。
 
-   标题段的 min-width 不再给 112px（会把操作区顶下去），只要 56px 保住
-   「切/请/模」前两个字可读；再窄就整块收掉切换器（见下面的容器查询）。 */
-.rg-dash .rg-actions {
-  flex-wrap: nowrap;
-  min-width: 0;
-  flex: 0 1 auto;
+   现在标题独占第一行、操作区独占第二行，于是：
+   1) 头高与内容无关，只跟卡片宽度有关（实测 440~1440px 全是 57px，同排完全对齐）；
+   2) 标题拿到整卡宽度，任何宽度都不再被截；
+   3) 操作区也拿到整卡宽度，文字按钮（查看全部 / 复制 cURL）不再被挤到第二行外。
+
+   代价是每张卡的头高比「本来能单行」时多约 20px —— 但**同排对齐**比
+   「有的卡省 20px、有的卡不省」重要得多，后者正是用户反复说的别扭感来源。
+   装不下的按钮仍由下面几段容器查询逐级收掉，保证两行里不出现第三个行。 */
+.rg-dash .rg-mhead {
+  flex-wrap: wrap;
+  row-gap: 4px;
+  padding-top: 6px;
+  padding-bottom: 6px;
+  line-height: 1.25;
 }
 .rg-dash .rg-mhead > div:first-child {
-  min-width: min(56px, 100%);
+  flex: 1 1 100%;
+  min-width: 0;
 }
-/* 窄卡里形态切换器收掉：165px 卡可用宽只有 137px，标题 56 + 关闭 18 + 间距 8
-   已经用掉 82px，五个形态按钮最少也要 81px（5×15+内边距）—— 两者不可能并存。
-   收掉切换器的代价是「窄卡里暂时不能换形态」，加宽就回来，比把标题压成「…」划算。 */
+.rg-dash .rg-actions {
+  flex: 1 1 100%;
+  margin-left: 0;
+  justify-content: flex-start;
+  /* 操作区自己绝不换行：换行就意味着头高又跟内容挂钩了。
+     装不下的那一个直接收掉（见下面的容器查询），而不是折到第三行。 */
+  flex-wrap: nowrap;
+  overflow: hidden;
+}
+/* 窄卡里形态切换器收掉：165px 卡可用宽只有 137px，五个形态按钮最少也要 81px，
+   再加两个图标按钮就排不进一行。收掉切换器的代价是「窄卡里暂时不能换形态」，
+   加宽就回来，比把操作区顶成两行划算。 */
 @container (max-width: 230px) {
   .rg-dash .rg-actions > .no-drag {
     display: none;
   }
 }
-/* —— 模块头部：字号随卡片宽度连续缩放 ——
-   h3 之前是固定 13.5px、副标题固定 11px，卡片一窄就只能靠 truncate 截成「请...」。
-   现在标题 12.2~14.2px、副标题 10~11px 随 cqi 渐变，缩到极限也不至于一个字都放不下。 */
-.rg-dash .rg-mhead {
-  line-height: 1.25;
-}
+/* —— 模块头部：字号固定（不再随 cqi 缩放）——
+   两行结构下标题独占整行，任何宽度都放得下，不需要靠缩放兜底。
+   早先写 clamp(12.2px, 2.6cqi, 14.2px)，反而让「同一排的卡标题字号不一样」，
+   视觉上又是一层不该有的差异。 */
 .rg-dash .rg-mhead h3 {
-  font-size: clamp(12.2px, 2.6cqi, 14.2px);
+  font-size: 13px;
   letter-spacing: -0.01em;
 }
 .rg-dash .rg-msub {
-  font-size: clamp(10px, 2.1cqi, 11px);
+  font-size: 10px;
 }
-/* 卡片非常窄（< 300px）时，副标题纯属占地方，直接收掉；标题本身仍是完整可读的 */
-@container (max-width: 300px) {
+/* 副标题是**行内尾随**的一段淡字（不是第二行）：它不改变头高，只占标题右侧的空。
+   三档处理：>=420px 正常显示；340~419px 收掉（此时标题刚好吃满整行）；
+   <340px 也收掉。之所以整块收掉而不是让它压扁标题——标题是这一块的身份，
+   副标题只是补充说明；实测 304px 卡里两者并排会把「站点分级与活号分布」截掉 31px。 */
+@container (max-width: 419px) {
   .rg-dash .rg-msub {
     display: none;
   }
+}
+/* 宽卡里两者并存时也**优先保标题**：副标题最多占 45% 宽，超出自己截断。 */
+.rg-dash .rg-msub {
+  max-width: 45%;
 }
 /* 头部按钮区在窄卡里按比例收一点，给标题让出宽度 */
 .rg-dash .rg-actions {
@@ -295,12 +318,18 @@ function useGridStyles() {
 /* —— 操作区里的按钮尺寸随卡片宽度连续缩放 ——
    这是「头部高度不再跟内容多少挂钩」的关键：切换器的按钮个数因模块而异
    （签到概览 3 个、模型热度 5 个），固定 24px 时 5 个在窄卡里就会把操作区
-   顶成第二行。改成 clamp 后按钮跟卡片同比例收放。 */
+   顶成第二行。改成 clamp 后按钮跟卡片同比例收放。
+
+   **只有纯图标按钮（.rg-iconbtn、h-6 w-6）才收窄**：早先这条规则无差别
+   作用在操作区的所有直接子 button 上，连「查看全部 ›」「全部流水」「复制 cURL」
+   这种**文字按钮**也被压成 24px —— 实测 scrollWidth 30 / clientWidth 24、
+   「复制 cURL」压成 32/20，文字被裁掉一半，只是因为外面还有 padding，
+   肉眼看着像「按钮有点窄」，实际点中的是一片空白。文字按钮宽度必须由内容决定。 */
 .rg-dash .rg-actions > .no-drag > button {
   width: clamp(15px, 8.5cqi, 24px);
   height: clamp(15px, 8.5cqi, 24px);
 }
-.rg-dash .rg-actions > button {
+.rg-dash .rg-actions > .rg-iconbtn {
   flex: 0 0 auto;
   width: clamp(17px, 9.5cqi, 24px);
   height: clamp(17px, 9.5cqi, 24px);
@@ -311,14 +340,30 @@ function useGridStyles() {
    正文起点参差 15px。把几个控件的**外框**统一到同一个 cqi clamp 后，
    同宽卡片头高完全一致，正文起点对齐。 */
 .rg-dash .rg-actions {
-  --rg-ctl-h: clamp(18px, 7.6cqi, 26px);
+  /* 两行结构下头高由「标题行 + 操作行」决定，控件高度不再影响同排对齐，
+     所以直接给一个固定值：同一排、不同宽度的卡片控件视觉大小一致。
+     早先是 clamp(18px, 7.6cqi, 26px)，窄卡里控件只有 20px、宽卡 26px，
+     一眼就能看出「有的卡按钮更大」。 */
+  --rg-ctl-h: 22px;
 }
 .rg-dash .rg-actions > .no-drag,
 .rg-dash .rg-actions > .rg-seg,
-.rg-dash .rg-actions > .rg-pill,
+.rg-dash .rg-actions > .rg-pill {
+  height: var(--rg-ctl-h);
+  flex: 0 0 auto;
+}
+/* 纯图标按钮（移除 / 复制这一块 / 铅笔）：高度也统一，宽度同样跟随 */
+.rg-dash .rg-actions > button.rg-iconbtn {
+  height: var(--rg-ctl-h);
+}
+/* 文字按钮（查看全部 / 全部流水 / 复制 cURL / 查看站点）：**高度统一、宽度自适应** */
 .rg-dash .rg-actions > button {
   height: var(--rg-ctl-h);
   flex: 0 0 auto;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .rg-dash .rg-actions > .rg-pill {
   padding-left: clamp(5px, 2.6cqi, 10px);
@@ -448,6 +493,27 @@ function useGridStyles() {
   .rg-dash .kpi-grid .rg-fluid-den {
     display: none;
   }
+}
+/* —— KPI 条形视图：五条等比占满正文，而不是按内容堆高 ——
+   BarView 默认 space-y-2 + 每行 26px，五条算出来 162px，而卡片 h=10 的正文
+   只有 123px（头部固定两行后矮了 8px）→ 多出 55px 滚动。
+   这里把每行改成 flex:1 1 0 均分可用高度：卡被拖高时行距自然变松，
+   被拖矮时也不会溢出，且不影响其它 7 个复用 BarView 的模块。 */
+.rg-dash .kpi-bars {
+  display: flex;
+  height: 100%;
+  flex-direction: column;
+  gap: 4px;
+}
+.rg-dash .kpi-bars > div {
+  display: flex;
+  flex: 1 1 0;
+  min-height: 0;
+  flex-direction: column;
+  justify-content: center;
+}
+.rg-dash .kpi-bars > div + div {
+  margin-top: 0;
 }
 /* —— 首屏入场：卡片按顺序依次浮起 ——
    之前默认动效里没有任何一次性的「入场」表现，用户打开首页时静态一片，
