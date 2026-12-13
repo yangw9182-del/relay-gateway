@@ -1074,26 +1074,32 @@ h1.text-\[20px\].tracking-tight.font-bold::before {
 /* —— 空态基准图（§4.77 / §4.80）——
  * 网格与基线原先挂在 Tailwind 的 `border-hairline/70` 上，实测算出来是
  * rgba(226,232,240,0.7) —— 在近白卡片上等于隐形，空态图只剩四个刻度和一个胶囊，
- * 看起来像「排版塌了」。这里直接用与 uPlot 网格同一套变量（--c-border @0.75）
- * 画成 1px 实线，并把窗口拖窄时的刻度塌缩一起处理。
- * 用 ::before 定位到 1px 的一半，避免 0.8px 的亚像素边在 1.25 dpr 下发虚。
+ * 看起来像「排版塌了」。这里改用 muted（113 113 122）而不是 border 做基色：
+ * border 本身就是「卡片描边」级别的浅色，压到哪里都只有 1.1:1 对比度；
+ * muted @0.30 混出约 #d6d6da，对白底 1.42:1 —— 仍然很安静，但能看见是虚线网格。
  */
 .rg-ghost {
   container-type: inline-size;
 }
 .rg-ghost-grid {
   height: 0;
-  border-top: 1px dashed rgb(var(--c-border) / 0.75);
+  border-top: 1px dashed rgb(var(--c-muted) / 0.30);
 }
 .rg-ghost-base {
   height: 0;
-  border-top: 1px solid rgb(var(--c-border) / 0.9);
+  border-top: 1px solid rgb(var(--c-muted) / 0.42);
 }
 html.dark .rg-ghost-grid,
 html[data-theme='midnight'] .rg-ghost-grid,
 html[data-theme='forest'] .rg-ghost-grid,
 html[data-theme='nord'] .rg-ghost-grid {
-  border-top-color: rgb(var(--c-border) / 0.42);
+  border-top-color: rgb(var(--c-muted) / 0.38);
+}
+html.dark .rg-ghost-base,
+html[data-theme='midnight'] .rg-ghost-base,
+html[data-theme='forest'] .rg-ghost-base,
+html[data-theme='nord'] .rg-ghost-base {
+  border-top-color: rgb(var(--c-muted) / 0.55);
 }
 /* 卡片被拖窄到 230px 以下（流量卡可拖成 3 列，正文只剩 130~170px）时，
  * 「08:12 08:32 08:52 09:12」四个 33px 的时间串会互相压住。

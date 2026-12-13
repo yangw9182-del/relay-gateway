@@ -329,17 +329,17 @@ export function AccountsPage({
             <table className="w-full border-collapse text-[12.5px]">
               <thead>
                 <tr className="border-b border-hairline/75 text-left text-[11px] font-semibold text-muted">
-                  <th className="sticky top-0 w-9 bg-surface px-3 py-2.5">
+                  <th className="sticky top-0 w-9 bg-surface px-2.5 py-2.5">
                     <AppleCheckbox checked={allChecked} onChange={toggleAll} label="" />
                   </th>
-                  <th className="sticky top-0 bg-surface px-2.5 py-2.5">启用</th>
-                  <th className="sticky top-0 bg-surface px-3 py-2.5">站点 / 账号</th>
-                  <th className="sticky top-0 bg-surface px-3 py-2.5">层级</th>
-                  <th className="sticky top-0 bg-surface px-3 py-2.5 text-right">成/败</th>
-                  <th className="sticky top-0 bg-surface px-3 py-2.5 text-right">延迟</th>
-                  <th className="sticky top-0 bg-surface px-3 py-2.5">健康度</th>
-                  <th className="sticky top-0 bg-surface px-3 py-2.5">绑定出口</th>
-                  <th className="sticky top-0 bg-surface px-3 py-2.5 text-right">操作</th>
+                  <th className="sticky top-0 bg-surface px-2 py-2.5">启用</th>
+                  <th className="sticky top-0 bg-surface px-2.5 py-2.5">站点 / 账号</th>
+                  <th className="sticky top-0 bg-surface px-2.5 py-2.5">层级</th>
+                  <th className="sticky top-0 bg-surface px-2.5 py-2.5 text-right">成/败</th>
+                  <th className="sticky top-0 bg-surface px-2.5 py-2.5 text-right">延迟</th>
+                  <th className="sticky top-0 bg-surface px-2.5 py-2.5">健康度</th>
+                  <th className="sticky top-0 bg-surface px-2.5 py-2.5">绑定出口</th>
+                  <th className="sticky top-0 bg-surface px-2.5 py-2.5 text-right">操作</th>
                 </tr>
               </thead>
               <tbody>
@@ -354,21 +354,21 @@ export function AccountsPage({
                         r.enabled ? '' : 'opacity-65'
                       }`}
                     >
-                      <td className="px-3 py-2">
+                      <td className="px-2.5 py-2">
                         <AppleCheckbox
                           checked={!!selected[k]}
                           onChange={(next) => setSelected((prev) => ({ ...prev, [k]: next }))}
                           label=""
                         />
                       </td>
-                      <td className="px-2.5 py-2">
+                      <td className="px-2 py-2">
                         <AppleSwitch
                           checked={r.enabled}
                           label={`开关 ${r.name}`}
                           onChange={(next) => void toggleOne(r, next)}
                         />
                       </td>
-                      <td className="px-3 py-2">
+                      <td className="px-2.5 py-2">
                         <button
                           type="button"
                           onClick={() => onInspect(r.gid)}
@@ -378,8 +378,11 @@ export function AccountsPage({
                               副标题是「一行完整文本」，长账号（实测 40+ 字符的 key 名）
                               会把整列撑到 407px——9 列合计超出可用宽度 239px，
                               表格因此横向滚动，右侧「健康度/绑定出口/操作」被推出视口。
-                              §4.79 再收 12px：960 最小窗口下正文容器只有 677.6px，
-                              9 列实测 683.3px、还溢出 5.7px。收到 130 后 671.3px 归零，
+                              §4.81：960 最小窗口下该表外层滚动容器 669~677px，
+                              9 列 padding 合计 108px 让表宽停在 671.3px，仍多 2.3px
+                              ——滚动条刚好露一条边，看着像没对齐。整表 9 列
+                              th/td 各收 2px（px-3→px-2.5、px-2.5→px-2）后
+                              表宽 668.8px，名字列反而由 153 涨到 157（省下的边距回到内容）。
                               被截掉的账号名由 lib/auto-title.ts 悬停显示全文兜住。 */}
                           <div className="min-w-0 max-w-[112px]">
                             <div className="flex items-center gap-1.5 font-semibold text-ink group-hover:text-sky-500">
@@ -396,18 +399,18 @@ export function AccountsPage({
                           <ChevronRight size={13} className="shrink-0 opacity-0 transition group-hover:opacity-70" />
                         </button>
                       </td>
-                      <td className="px-3 py-2">
+                      <td className="px-2.5 py-2">
                         <Pill tone={r.tier === 'fast' ? 'ok' : r.tier === 'slow' ? 'warn' : 'neutral'}>
                           {r.tier === 'fast' ? '快池' : r.tier === 'normal' ? '普通' : r.tier === 'slow' ? '慢池' : '未分级'}
                         </Pill>
                       </td>
-                      <td className="whitespace-nowrap px-2.5 py-2 text-right font-mono tabular-nums text-ink">
+                      <td className="whitespace-nowrap px-2 py-2 text-right font-mono tabular-nums text-ink">
                         {fmtInt(r.ok)} / <span className="text-muted">{fmtInt(r.fail)}</span>
                       </td>
-                      <td className="whitespace-nowrap px-2.5 py-2 text-right font-mono tabular-nums text-muted">
+                      <td className="whitespace-nowrap px-2 py-2 text-right font-mono tabular-nums text-muted">
                         {r.last_ms > 0 ? fmtMs(r.last_ms) : '—'}
                       </td>
-                      <td className="px-2.5 py-2">
+                      <td className="px-2 py-2">
                         <div className="flex w-[68px] items-center gap-1.5">
                           <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-elevated">
                             <div className={`h-full rounded-full ${barCls}`} style={{ width: `${Math.max(10, hp)}%` }} />
@@ -415,10 +418,10 @@ export function AccountsPage({
                           <span className="font-mono text-[11px] text-muted">{hp.toFixed(0)}%</span>
                         </div>
                       </td>
-                      <td className="max-w-[104px] truncate px-2.5 py-2 font-mono text-[11px] text-muted">
+                      <td className="max-w-[104px] truncate px-2 py-2 font-mono text-[11px] text-muted">
                         {r.direct || !r.use_proxy ? '直连' : r.bound_proxy || '自动分配'}
                       </td>
-                      <td className="px-2.5 py-2 text-right">
+                      <td className="px-2 py-2 text-right">
                         <button
                           type="button"
                           onClick={() => openRekey(r)}

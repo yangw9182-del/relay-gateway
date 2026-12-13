@@ -206,7 +206,9 @@ export function GhostChart({
   return (
     <div className={`rg-ghost relative ${className || ''}`}>
       <div className="absolute bottom-6 left-11 right-1.5 top-2">
-        {[0, 1, 2, 3].map((i) => (
+        {/* 三条虚线横格放在 0 / 33.34% / 66.68%：第四条（top 100%）与下面那条
+            0 基线正好重合，重复画一次只会把最后一条的颜色叠深，所以只画三条。 */}
+        {[0, 1, 2].map((i) => (
           <div key={i} className="rg-ghost-grid absolute inset-x-0" style={{ top: `${i * 33.34}%` }} />
         ))}
         {/* 0 基线：空态下唯一「有值」的东西，画成实线，暗示这里是零点 */}
