@@ -9724,6 +9724,99 @@ label/num/hint 全都回落到继承的 16px、色条的 `top/bottom` 未定义�
   `gap-3` 的页面要显式写 `rg-page-fit gap-3`（Tailwind class 与工具类同权重，
   靠顺序后者胜，实测有效）。
 
+### 4.89 换页后停在半空、入场动效看不见、侧栏激活项滚出视口
+
+#### 4.89.1 换页不归零滚动位
+在「运行概览」页把主区滚到底（960×620 下 `scrollTop = 1898`），点侧栏「账号运维」，
+新页面的 `scrollTop` 仍然是 **297.6**，而该页 `scrollHeight` 只有 376、`clientHeight`
+只有 78 —— 于是页面顶部那行标题、四张指标卡、表格卡的头全在视口之外，看起来像
+「点了没反应」或者「这页是空的」。侧栏 12 个入口每一个都要手动滑回顶部。
+
+根因：滚动容器是 `App.tsx` 里的 `<div className="flex-1 overflow-y-auto px-6 py-5">`，
+页面内容只是它的子节点。换页时 React 只替换子节点，容器本身被复用，`scrollTop`
+自然保留上页的值。
+
+修法：在 `App.tsx` 加 `const pageScrollRef = useRef<HTMLDivElement | null>(null)`，
+滚动容器挂 `ref={pageScrollRef}`，然后在 `selectView()` 里重置：
+
+```ts
+if (pageScrollRef.current) pageScrollRef.current.scrollTop = 0;
+```
+
+放 `selectView` 而不是 `useEffect(() => ..., [view])` 的原因：命令面板、全局搜索、
+事件订阅（点了 toast 里的跳转）、侧栏按钮全都走 `selectView` 这一个入口，一处就能
+覆盖所有换页路径；同页重复点击同一项时也无副作用（本来就是 0）。
+
+验证：reload 重建探针（960×620），运行概览滚到 1898 → 点账号运维 →
+`after.scrollTop = 0`、`scrollHeight === clientHeight === 548`。
+
+#### 4.89.2 页面入场动效弱到看不见
+`index.css` 的 `@keyframes fadeIn` 原来是 `opacity: 0 → 1` 加
+`translateY(4px) → 0`，`animation: fadeIn 180ms`，而且**没有 fill-mode**。
+4px 位移在 60fps 下只占 1~2 帧，加上缓动曲线是 `cubic-bezier(0.22,1,0.36,1)`
+（前 10% 时间就走掉大半行程），肉眼抓不到 —— 换页看起来就是硬切。这一条和用户
+反复说的「你加的那些动效根本没有体现出来」直接对得上。
+
+修法：位移提到 `6px`、时长提到 `220ms`，仍在页面级过渡的 200~300ms 区间内。
+只动 `opacity` 与 `transform`，不触发布局。注释里写清了「180ms/4px 为什么看不见」。
+
+验证：computed `animationName: fadeIn`、`animationDuration: 0.22s`，
+`document.getAnimations()` 返回 1 条。
+
+#### 4.89.3 侧栏激活项在最小高度下滚出视口
+实测（960 与 1340 宽结果完全一致，只与高度有关）：
+
+| 窗口高 | aside clientH | nav clientH | nav scrollH | 末项 bottom | 末项可见 | 遥测卡 top |
+|---|---|---|---|---|---|---|
+| 620 | 576 | 425 | **609** | 625 | **false** | 482 |
+| 700 | 656 | 505 | 609 | 625 | true | 562 |
+| 860 | 816 | 665 | 665 | 625 | true | 722 |
+
+620 高是 Tauri 的 `minHeight`，此时导航区只有 425px，而四项内容自然高 609px，
+「签到中心 / 代理出口池 / 生态与账本 / 设置与调试」被压在折叠线以下。用 Ctrl+K
+命令面板或标题栏全局搜索跳过去，页面确实换了，但侧栏高亮项在视口外，
+用户完全看不出自己在哪儿。
+
+修法：`Sidebar.tsx` 里给导航按钮挂一个 `activeRef`（只在激活项上挂），
+并加：
+
+```tsx
+useEffect(() => {
+  activeRef.current?.scrollIntoView({ block: 'nearest' });
+}, [view]);
+```
+
+用 `block: 'nearest'` 而不是 `'center'`：只让够不到的那一项刚刚露出来，已经可见
+时不动，避免每次换页侧栏都跳一下。
+
+验证（960×620）：点「设置与调试」后 `nav.scrollTop 0 → 156`，
+`btn.top 433 / btn.bottom 469 / nav.bottom 469` → `visible: true`。
+
+#### 4.89.4 顺带核实、确认非缺陷的三项
+1. **全站字号**：12 个页面里 `<10.5px` 的纯文本叶子只有两处集中——「签到中心」
+   44 处 `font-mono text-[10px] opacity-70` 时间戳、「运行概览」25 处（GhostChart
+   的 `15m/30m/60m` 刻度与 `rg-t-xs` 的「活站率」），都是 9~10px 的密度设计，
+   其余 10 页为 0。不修。
+2. **暗色对比度**：按 WCAG 逐层合成 alpha 背景重算（正确处理 `rgba()` 第四位
+   alpha 与祖先链叠加）后，midnight 主题下 10 个页面全部 0 处低于 3:1。
+   第一版扫描报了 705 处，是因为把 alpha 当成了颜色分量。
+3. **`Pool.tsx` 的三处 `max-h-[240px]/[180px]/[380px]`**：都是按内容定高，
+   不是「100vh 减常数」那种视口假设，未动。
+
+#### 4.89.5 构建
+- `chkbt.py`：`css block lines 77 .. 642 / issues 0 / total lines 1301`。
+- `npm run build`：2254 modules / 5.77s / `index-BIIyW5q_.css` **79.75 kB**
+  （gzip 15.10，与上一版同大小，只改了关键帧数值）/ `index-DnnIj3l6.js`
+  **375.81 kB**（gzip 112.62）；charts 449.09 / grid 211.66 / icons 42.26 未变。
+
+#### 4.89.6 复用经验
+- 判「换页是否归零」：`sc.scrollTop` 在点击前后对比，配合新页 `scrollHeight`。
+  若 `scrollTop > scrollHeight - clientHeight` 且页面明显更短，就是复用了旧值。
+- 判「侧栏项是否可见」：`btn.getBoundingClientRect()` 的 top/bottom 与
+  `nav.getBoundingClientRect()` 的上下边界比，不要只看 `nav.scrollTop`。
+- `scrollIntoView({ block: 'nearest' })` 在嵌套滚动容器里只滚动最近的祖先，
+  不会把外层主区一起滚 —— 这是本处能安全使用的前提。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

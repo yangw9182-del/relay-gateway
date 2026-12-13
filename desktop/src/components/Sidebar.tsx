@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react';
 import {
   CalendarCheck,
   Cpu,
@@ -75,6 +76,20 @@ export function Sidebar({ view, onSelect, stats, listen, themeId, onCycleTheme }
   const themeDef = resolveTheme(themeId);
   const effectiveListen = stats?.settings?.listen || listen || '127.0.0.1:8788';
 
+  /**
+   * §4.89：导航自身可滚动，但激活项可能滚出视口。
+   *
+   * 侧栏 12 个入口自然高度 609px，而导航区在 620 高的最小窗口里只有 425px ——
+   * 「签到中心 / 代理出口池 / 生态与账本 / 设置与调试」四项被压在折叠线以下。
+   * 用命令面板（Ctrl+K）或全局搜索跳过去之后，高亮的那一项完全看不见，
+   * 用户以为没选中。这里在 view 变化时把激活项滚进导航视口（nearest：已经
+   * 可见时不动，避免每次切换都抖动整列）。
+   */
+  const activeRef = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    activeRef.current?.scrollIntoView({ block: 'nearest' });
+  }, [view]);
+
   return (
     <aside className="flex w-[224px] shrink-0 flex-col border-r border-hairline/80 bg-sidebar/95 backdrop-blur-xl">
       <nav className="flex-1 overflow-y-auto px-3 pb-3 pt-4" aria-label="主导航">
@@ -98,6 +113,7 @@ export function Sidebar({ view, onSelect, stats, listen, themeId, onCycleTheme }
                 return (
                   <button
                     key={it.key}
+                    ref={active ? activeRef : undefined}
                     type="button"
                     onClick={() => onSelect(it.key)}
                     className={`group relative flex h-[36px] w-full items-center gap-2.5 rounded-[10px] px-2.5 text-left text-[13px] transition active:scale-[0.985] ${

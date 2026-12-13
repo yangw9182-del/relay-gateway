@@ -148,10 +148,17 @@ html[data-reduce-motion='1'] *::after {
   font-variant-numeric: tabular-nums;
 }
 
+/**
+ * 页面切换入场。
+ *
+ * §4.89：原来 180ms / 4px —— 4px 在 60fps 下只占 1~2 帧，眼睛几乎抓不到位移，
+ * 换页看起来就是「硬切」。提到 6px / 220ms 后仍落在「页面级过渡 200~300ms」
+ * 区间，但位移与时长都在感知阈值之上。只动 opacity + transform，不进布局。
+ */
 @keyframes fadeIn {
   from {
     opacity: 0;
-    transform: translateY(4px);
+    transform: translateY(6px);
   }
   to {
     opacity: 1;
@@ -160,7 +167,7 @@ html[data-reduce-motion='1'] *::after {
 }
 
 .animate-fade-in {
-  animation: fadeIn 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  animation: fadeIn 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 /* 弹层入场（200~300ms 区间）：只动 opacity + translate/scale，避免触发布局 */

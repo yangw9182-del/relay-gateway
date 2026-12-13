@@ -121,9 +121,23 @@ export default function App() {
     });
   }, [toast]);
 
+  /**
+   * 页面滚动容器。切换页面时要把 scrollTop 归零。
+   *
+   * §4.89：容器 `<div className="flex-1 overflow-y-auto ...">` 挂在 App 上，
+   * 页面内容只是它的子节点，换页时 React 只换子节点、容器本身复用它自己的
+   * scrollTop。以前在「运行概览」滚到 1200px 再点「账号运维」，新页面一进来
+   * 就直接停在 297px（新页面总高只有 376），顶部标题和四张指标卡全在视口外，
+   * 看起来像「点了没反应 / 页面是空的」。侧栏 12 个入口各个都要手滑回顶部。
+   */
+  const pageScrollRef = useRef<HTMLDivElement | null>(null);
+
   const selectView = useCallback((v: ViewKey) => {
     setView(v);
     localStorage.setItem('rg.view', v);
+    // 归零放在这里而不是 useEffect：命令面板 / 全局搜索 / 事件订阅都走这个入口，
+    // 一处覆盖全部换页路径；同一页面重复点击也不会产生副作用。
+    if (pageScrollRef.current) pageScrollRef.current.scrollTop = 0;
   }, []);
 
   /**
@@ -430,7 +444,8 @@ export default function App() {
         />
 
         <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
-          <div className="flex-1 overflow-y-auto px-6 py-5">
+          {/* §4.89：滚动容器挂 ref，换页时把 scrollTop 归零（见 selectView）。 */}
+          <div ref={pageScrollRef} className="flex-1 overflow-y-auto px-6 py-5">
             {/* §4.88：`flex h-full flex-col` 给页面根节点一个**确定的**容器高度，
                 表格页的弹性表格卡才能靠 flex:1 吃掉剩余空间。内容本来就比一屏高
                 的页面不受影响：它们根节点是普通块级元素，按内容高度走，溢出的部分
