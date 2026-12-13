@@ -10323,6 +10323,274 @@ checkinCal / cost / freeQuota。6 栅格：hero / kpi / ops。
 - 探针拖拽会经 `onLayoutChange` 落盘到 `rg.dashboard.v5`。测完记得
   `localStorage.removeItem('rg.dashboard.v5')` + reload，否则下次打开首页看到的是被压小的卡。
 
+## 4.94 视觉主线（一）：首页补页头、暗色卡片补层次、数字真正滚起来
+
+用户原话是「界面还是太普通了，而且你选了动效不生效啊」。这一节和 4.95/4.96 一起构成
+对这句话的正面回答。先定性，再动手。
+
+#### 4.94.1 定性：三条硬证据
+
+**（a）首页是唯一没有页头的页面。** 扫全部 `pages/*.tsx`，其余 11 页都有同一个页头模板
+（外层 `flex flex-wrap items-center justify-between gap-3`，左 `<div>` 内 h1 + p，右侧动作区）：
+
+```jsx
+<h1 className="text-[20px] font-bold tracking-tight text-ink">页面名</h1>
+<p className="text-[12px] text-muted">一句话副标题</p>
+```
+
+`Overview.tsx` 里一个 `<h1>` 都没有 —— 只有 `<h3>`（空态、积木库、模块名）。实测首页
+`main h1` 高度为 0，打开就是「卡片直接堆上来」，没有任何视觉起点。这就是「太普通」最硬
+的结构性原因。
+
+**（b）暗色卡片完全没有高度信息。** `tailwind.config.js` 的 `soft` 阴影是照亮色画布
+（244 245 248）调的：`0 1px 2px rgba(15,23,42,0.06), 0 10px 26px -12px rgba(15,23,42,0.16)`。
+落到 midnight 的 `rgb(6 11 23)` 上，这两层影子与画布只差 2 个色阶 —— 14 张卡全靠 0.8px
+边框区分，等于没有层次。实测普通卡 computed 确认为上面这两层，在暗色下不可见。
+
+**（c）数字递增从未跑过。** `CountUp.tsx` 的 `useCountUp` 有「首次挂载不滚」守卫
+（`mounted` ref），而 `App.tsx` 的页面壳是 `<div key={view} …>` —— 每次换页整块重挂载，
+所有 `Num` 都走首挂载分支，直接给终值。切页后采样 `rg-fluid-num` 文本：192ms 就已是
+`7,747/ 1.7 万|8,342|3,230`，中间没有任何递增帧。用户说「动效根本没体现」，这一条是真
+的。
+
+顺带否掉的两个怀疑：
+
+- **`rgEnter` 入场是好的**：`getAnimations()` = `rgEnter finished t=240 dur=240 fill=both`，
+  逐帧 `opacity 0 → 0.691 → 0.926 → 1`、`translate 0px 10px → 3.09px → 0.73px → 0px`，
+  `nth-child` 延迟实测 `[0,24,48,72,96,120,144…]ms`。
+- **`hoverLift` / `tilt` / `spotlight` 也都是好的**。但注意测法：`dispatchEvent(new
+  MouseEvent('mouseenter'))` 造不出 CSS `:hover`，读 computed 会得到「没动」的假阴性。
+  必须用 `tools.browser.hover({tabID, ref})`（ref 来自 `browser.snapshot({tabID, frameID,
+  interactive:true})`）才是真合成鼠标；`tilt`/`magnetic`/`spotlight` 监听 pointer 事件，
+  注入 `PointerEvent('pointermove')` 有效。
+
+#### 4.94.2 三处改动
+
+**（a）`pages/Overview.tsx` 补页头。** 根节点仍是 `<div className="space-y-3">`，在其中、
+「首次启动引导卡」之前插入：
+
+```jsx
+<header className="flex flex-wrap items-center justify-between gap-3">
+  <div className="min-w-0">
+    <h1 className="text-[20px] font-bold tracking-tight text-ink">运行概览</h1>
+    <p className="text-[12px] text-muted">站点、账号与流量的实时总览 · 布局与动效都按块定制</p>
+  </div>
+  <div className="flex flex-wrap items-center gap-1.5">{预设}{动效}{锁定}{重置}</div>
+</header>
+```
+
+三条约束：h1 的 class 串必须与其余 11 页**完全一致**，才能命中 `index.css` 里
+`h1.text-[20px].tracking-tight.font-bold::before` 的 3px accent 短柱；页头必须是
+`.rg-dash` 的**兄弟节点**，不能包住栅格（栅格宽度靠 `containerRef` 测量）；根节点是
+`space-y-3`，新块自动拿 12px 间距。
+
+原本在「模块管理工具条」右侧的四个页面级控制（预设 / 动效 / 锁定 / 重置）上移到页头，
+工具条只留「模块管理」toggle 与说明文案，按钮字号 12px → 11.5px（比页头弱一级）。
+
+**（b）`index.css` 暗色卡片补一套阴影。** 在 `html.dark:not([data-glass='1']) .apple-card`
+（顶部内高光）之后新增：
+
+```css
+html.dark:not([data-glass='1']) .apple-card:not(.rg-hero-card) {
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.05),
+    0 1px 2px rgb(0 0 0 / 0.45),
+    0 14px 34px -16px rgb(0 0 0 / 0.62),
+    0 0 0 1px rgb(var(--c-accent) / 0.045);
+}
+```
+
+近影更黑、远影扩散更大、外圈用 accent 极淡描一圈、顶部 1px 内高光。排除 `.rg-hero-card`
+（它有自己的 accent 强调阴影）与 `[data-glass='1']`（玻璃另有材质）。
+
+浅色侧**不需要动**：porcelain 的 `.apple-card` 本来就有 `linear-gradient(rgba(255,255,255,.55)
+0%, transparent 42%)` 的内高光（§4.74），新规则只在 `html.dark` 下生效。
+
+**（c）`components/overview/CountUp.tsx` 重写**（约 175 行）。
+
+- `DURATION = 260`（刷新插值）、`ENTER_DURATION = 320`（首挂载从 0 滚到终值，比卡片
+  `rgEnter` 240ms 略长，两段错开）。
+- `useState` 惰性初始化：`motionOff()` 时直接给终值，否则给 `0`。
+- 新增 `shownRef` 记录**当前已显示值**，动画起点一律取它 —— 这是修 StrictMode 的关键。
+  `main.tsx` 是 `<React.StrictMode>`，effect 会跑两遍：第一遍记下目标值后被 cleanup 取消，
+  第二遍若以「上次目标值」为起点，起点==终点，数字瞬间落终值。改用以「已显示值」为起点后
+  两遍衔接正常。
+- `animate(a, b, dur)` 里的进度必须夹 0：`const t = Math.max(0, Math.min(1, (now - start) / dur))`。
+  rAF 回调时间戳是**帧开始时刻**，可能早于取 `start` 的 `performance.now()`，t 为负会让
+  easeOutQuad 向后外插 —— 实测首帧出现过 **-9,099**。
+- `off`（减少动效 / 动效总开关关 / 系统 `prefers-reduced-motion`）成立时直接落终值。
+- `Num` 新增 `placeholder`（默认 `'—'`，与 `fmtInt`/`fmtCompact` 的空值输出一致）：非有限数
+  直接渲染占位，不进动画；`placeholder={null}` 可恢复「空值当 0」。
+
+#### 4.94.3 各页接 `Num`
+
+`StatCard` 的 `value` 本来就是 `React.ReactNode`，所以各页只需把静态字符串换成 `<Num />`：
+
+| 文件 | 卡片 |
+|---|---|
+| `pages/Pool.tsx` | 5 张：`total` / `alive` / `cn` / `foreign` / `badN` |
+| `pages/Accounts.tsx` | 4 张：`summary.all` / `.alive` / `.cooled` / `.disabled` |
+| `pages/Checkin.tsx` | 4 张：`status.sites` / `.ok_today` / `.today_in` / `.failing` |
+| `pages/Logs.tsx` | 三组共 12 张（matrix / tokens / calls），成功率用 `fmt={(v)=>v.toFixed(1)} suffix="%"` |
+| `pages/Ecosystem.tsx` | 4 张：requests / prompt_tokens / completion_tokens / cost_usd（`'$' + v.toFixed(4)`） |
+
+`CallHistory.tsx` 的 7 个 `SumCell` 没接：它们的 `value` 是 `string` 类型，且 dev 未登录时
+`{summary && total > 0}` 整块不渲染，无法验证。留作后续。
+
+#### 4.94.4 实测
+
+- 首页切页：`""` → `0/0|0|0` → `4,853/1.0万|5,222|2,022` → `7,672/1.6万|8,260|3,198` →
+  `7,747/1.7万|8,342|3,230`，约 320ms 到位。
+- 其余页加载中先显 `—`，数据到达后从 0 滚：代理出口池 `3.5万|2,104|30` → `6.2万|3,731|53`；
+  监控与流水 `3,811` → `4.6万` → `7.5万` → `9.6万|7,308|8.9万`。
+- 首页几何：`h1 top=64 h=30`、副标题 `top=94 h=18`、`.rg-dash` `gridTop 163`（页头 +44px）、
+  `gridW 1059`、14 块全在位、`scrollHeight 2471`（页头前 2412）。
+- 暗色普通卡 computed：`inset 0 1px 0 rgba(255,255,255,0.05), 0 1px 2px rgba(0,0,0,0.45),
+  0 14px 34px -16px rgba(0,0,0,0.62), 0 0 0 1px rgba(56,189,248,0.043)`；Hero 卡未被覆盖。
+
+#### 4.94.5 构建基准（本节后）
+
+`python -X utf8 chkbt.py` → css block `77 .. 698` / issues 0 / total 1448。
+`npm run build` → 2254 modules / 7.4–7.5s；CSS `index-3H0zwNqk.css` 80.24 kB（gzip 15.17）；
+index JS 379.52 kB（gzip 114.39）。
+
+## 4.95 视觉主线（二）：四边缩放亮条被 RGL 旋转甩成斜杠（真 bug）、首页小字抬档
+
+#### 4.95.1 斜杠 bug
+
+悬停任何卡片，四周会挂出**四条 45 度斜杠**。根因在 `react-grid-layout/css/styles.css`：它
+给四边中点手柄写了旋转（让 5px 小三角尖朝外）——`-s rotate(45deg)`、`-sw rotate(90deg)`、
+`-w rotate(135deg)`、`-nw rotate(180deg)`、`-n rotate(225deg)`、`-ne rotate(270deg)`、
+`-e rotate(315deg)`。§4.91 之后我们在 `Overview.tsx` 内联样式里把四边中点改成了 26px 长亮条
+（`::after` 为 `26×3` 或 `3×26`），但**没有取消继承的旋转** → 实测 22×22 的 handle 包围盒
+变成 31×31，长条以 45 度斜着甩出卡边。
+
+修法（`Overview.tsx` 内联样式，紧跟 `-e::after`/`-w::after` 之后）：四边中点 `transform: none`。
+四角（ne/nw/se/sw）保持 RGL 的旋转不动。
+
+```css
+.rg-dash .react-grid-item > .react-resizable-handle-n,
+.rg-dash .react-grid-item > .react-resizable-handle-s,
+.rg-dash .react-grid-item > .react-resizable-handle-e,
+.rg-dash .react-grid-item > .react-resizable-handle-w {
+  transform: none;
+}
+```
+
+修后真实 hover 实测：`n/s/e/w` 全部 `opacity 1 / transform none / 22×22`，`::after` 为
+`26×3`（n,s）与 `3×26`（e,w），四条亮条正交贴边。
+
+#### 4.95.2 小字抬档
+
+`.rg-dash` 内四个字号档（`Overview.tsx` 内联样式）：
+
+| 档 | 旧 | 新 |
+|---|---|---|
+| `.rg-fluid-label` | `clamp(10px, 3.4cqi, 11.5px)` | `clamp(10.5px, 3.5cqi, 12px)` |
+| `.rg-fluid-hint` | `clamp(9.5px, 3.2cqi, 11px)` | `clamp(10.5px, 3.4cqi, 11.5px)` |
+| `.rg-msub`（模块副标题） | `10px` | `10.5px` |
+
+四档实测（960/1100/1340/1680 宽，760/800/860/900 高）：卡宽 123/151/199/267，label 与 hint
+全部 `10.5px`（cqi 项被下限卡住），hint 行数 2/2/1/1 且无截断，卡内底部 slack 10~11px，
+KPI 正文 `scrollHeight == clientHeight == 123`（零溢出）。
+
+注意量 slack 的正确算法是 `card.getBoundingClientRect().bottom - paddingBottom -
+hint.getBoundingClientRect().bottom`；只看 `scrollHeight > clientHeight` 会误判 —— 那个卡
+常年差 20px，来自绝对定位的 `.fx-aurora` 装饰层，父级 `overflow-hidden` 不产生滚动条。
+
+#### 4.95.3 全站横向复查（1340×860，7 页）
+
+`hOver` 全 0。纵向：账号运维 0 / 调用历史 0 / 监控与流水 50 / 代理出口池 434 / 签到中心 469
+/ 运行概览 1677 / 设置与调试 2922 —— 后五个是内容量，不是布局缺陷。
+
+## 4.96 视觉主线（三）：卡内卡不再浮起，字脚下限抬到 10px
+
+#### 4.96.1 卡内卡
+
+全站 `.apple-card` 计数：运行概览 **19 张，其中 5 张是嵌套**；其余页 0~13 张，**嵌套只发生
+在首页「核心指标」模块里的 5 张 StatCard** —— 它们的父级是 `.rg-mbody`，等于一张已经浮在
+画布上的卡里又放了 5 张同样带落影的卡。§4.94 给顶层卡补的暗色重阴影落到它们身上后，局部
+叠了 5 层黑，卡缝比卡面还暗，正是「盒子里再浮 5 个盒子」的观感，也是用户所说「像搭积木」
+的一部分。
+
+层级语义应该是两层而不是三层：
+
+```
+画布 →（落影 + 外圈）卡片 →（内嵌 + 描边）卡内卡
+```
+
+所以内嵌卡只留一圈 1px 内描边 + 一道顶部内高光，暗色再用 `--c-elevated / 0.42` 提亮一点与
+父卡区分；它不需要再「离开」父卡，因为父卡已经离开画布了。
+
+`index.css` 改动两处：
+
+```css
+/* 顶层阴影规则加排除 */
+html.dark:not([data-glass='1']) .apple-card:not(.rg-hero-card):not(:where(.apple-card .apple-card)) { … }
+
+.apple-card:where(.apple-card .apple-card) {
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.5),
+    inset 0 0 0 1px rgb(var(--c-border) / 0.55);
+}
+html:not([data-glass='1']) .apple-card:where(.apple-card .apple-card) { background-image: none; }
+html.dark .apple-card:where(.apple-card .apple-card) {
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.04),
+    inset 0 0 0 1px rgb(var(--c-border) / 0.5);
+  background-color: rgb(var(--c-elevated) / 0.42);
+}
+html.dark:not([data-glass='1']) .apple-card:where(.apple-card .apple-card) { background-image: none; }
+```
+
+两个坑：
+
+- `:where()` 权重是 0，但整条链（`html:not(...) .apple-card:where(...)`）足够压过
+  `@layer components` 里的 `.apple-card`。用未分层规则天然比 `@layer` 高，不必堆特异性。
+- **顺序是关键**：`background-image: none` 必须写在顶层内高光那两条（`html:not([data-glass='1'])
+  .apple-card` 与 `html.dark:not([data-glass='1']) .apple-card`）**之后**。第一次只在
+  `@layer` 内写 `background-image:none`，实测被覆盖成 `linear-gradient(rgba(255,255,255,0.055)…)`。
+
+实测：midnight 内嵌卡 `inset 0 1px 0 rgba(255,255,255,0.04), inset 0 0 0 1px rgba(30,48,82,0.5)`
++ `bg rgba(24,38,68,0.42)` + `background-image none`；porcelain 内嵌卡
+`inset 0 1px 0 rgba(255,255,255,0.5), inset 0 0 0 1px rgba(226,232,240,0.55)` + `bg rgb(255,255,255)`
++ `background-image none`。两种主题下顶层卡阴影都未受影响。
+
+#### 4.96.2 字脚下限
+
+`Overview.tsx` 内联样式的两档只抬下限、上限不动（宽卡观感不变）：
+
+```css
+.rg-dash .rg-t-sm { font-size: clamp(10px, 2cqi, 11px); }     /* 旧 clamp(9.5px, 2cqi, 11px) */
+.rg-dash .rg-t-xs { font-size: clamp(10px, 1.8cqi, 10.5px); } /* 旧 clamp(9px, 1.8cqi, 10.5px) */
+```
+
+依据：首页 42 种 / 57 处 `<10.5px` 文本里，真正过小的是 `9.0px`（`活站率`）、`9.4px`
+（`活号`×6、`累计成功`、`失败`、若干柱图刻度）、`9.5px`（`管理出口 →`）。窄卡里 cqi 项本来
+就够不到，生效值就是下限；9 / 9.5px 在 125% 缩放屏上会糊。
+
+实测：1340 宽首页 `.rg-dash` 内**已无小于 10px 的可见文本**（遍历 TreeWalker 全部文本节点
+按 parent 的 computed font-size 过滤，结果为空）；960 / 1100 / 1340 三档 14 个模块正文
+`scrollHeight` 全部等于 `clientHeight`（0 溢出）。
+
+#### 4.96.3 构建基准（本节后）
+
+`python -X utf8 chkbt.py` → css block `77 .. 722` / issues 0 / total 1472。
+`npm run build` → 2254 modules / 7.74s；CSS `index-DKsqLGTH.css` **80.76 kB**（gzip 15.23）；
+index JS `index-BepIgyZF.js` **380.44 kB**（gzip 115.17）；charts 449.09 / grid 211.66 /
+icons 42.26。
+
+#### 4.96.4 探针补充（重要，反复踩到）
+
+- iframe 的 `frameID` **每次重建/刷新都会变**。改了代码触发 HMR 会把 `#probe` 干掉
+  （`getElementById('probe')` 为 null）；重建后在主 frame 里 `await new Promise(z=>setTimeout(z,8500))`，
+  再 `tools.browser.frames({tabID})` 取 `name === 'probe'` 的新 id。
+- 在 probe frame 内 `localStorage.setItem('rg.theme', …)` + `location.reload()` 会**销毁该
+  frame 的 execution context**，报 `browser.document_changed` / `Execution context was destroyed`
+  —— 之后必须重新 `browser.frames({tabID})`。
+- 截图前固定的三行归零，否则外层 dev 页 body 自己滚过 99px，图会偏：
+  `document.body.scrollTop=0; document.documentElement.scrollTop=0; window.scrollTo(0,0)`。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
