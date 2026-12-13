@@ -39,7 +39,11 @@ export function startPolling(fn: () => void, baseMs: number): () => void {
     return base;
   };
 
+  /** 上次真正调 `fn()` 的时刻，用于 `wake()` 的去抖（见下）。 */
+  let lastRunAt = 0;
+
   const run = () => {
+    lastRunAt = Date.now();
     try {
       fn();
     } catch {
@@ -58,14 +62,22 @@ export function startPolling(fn: () => void, baseMs: number): () => void {
     }, delayFor());
   };
 
-  /** 回到前台：立刻补一次，并重置节奏（否则会先等完上一拍的剩余时间）。 */
+  /**
+   * 回到前台：立刻补一次，并重置节奏（否则会先等完上一拍的剩余时间）。
+   *
+   * **必须去抖**：页面从最小化恢复时，浏览器会在同一轮里先后派发
+   * `visibilitychange` 与 `focus`（有时还紧跟一次 `pageshow`），
+   * 三个监听各补一次就是 3 个并发请求打同一个接口。
+   * 400ms 窗口足够把这一批合并成一次，又短到用户察觉不出延迟
+   * （正常人从「切回窗口」到「看清数字」远大于 400ms）。
+   */
   const wake = () => {
     if (stopped || document.hidden) return;
     if (timer !== null) {
       window.clearTimeout(timer);
       timer = null;
     }
-    run();
+    if (Date.now() - lastRunAt > 400) run();
     schedule();
   };
 

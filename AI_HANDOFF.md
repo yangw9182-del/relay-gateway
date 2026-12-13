@@ -8059,6 +8059,183 @@ dev 页 reload 后 14 块布局与 §4.70 基线**逐块一致，零回归**：
 - 量前端布局回归时用 `location.reload()` + 等 2800ms 再量，且**只比 `w×h` 与
   相对顺序**，不要比绝对 `top`（受滚动位置影响）。
 
+## 4.72 「已审、无缺陷」也是交付物 + 恢复前台时的 8 个并发请求
+
+这一轮做了两件性质完全不同的事：一件是**扫描并按方法论逐个判定**（结论是没有缺陷），
+另一件是**在上一轮刚写的代码里找到真 bug**（`wake()` 没有去抖）。
+
+### 4.72.1 §4.71.6 埋下的方法论：逐个查 `key={i}` / `key={idx}`
+
+§4.71 修完 `CallsTable` 的数组下标当身份之后，方法论里留了一条待办：
+「全仓搜 `key={i}` / `key={idx}`」。这轮把它执行完。
+
+**先明确判据 —— `key={idx}` 本身不是 bug。** 用下标当 key 只有在满足下面**任一**条件时
+才会出问题：
+
+| 条件 | 说明 | 后果 |
+|---|---|---|
+| ① 行/元素内部有**跨刷新需要保持的状态** | 展开、选中、输入框草稿、动画进度、组件内 `useState` | 状态留在原位，但内容挪走了 → **状态与内容错配** |
+| ② 数据源会**在头部插入 / 重排 / 删除** | 按时间倒序的实时列表、按分数排序、过滤后重排 | 下标整体位移 → 同上 |
+| ③ 列表项会被**单独替换**（不是整批） | 原位更新某一行 | React 会复用错的 DOM → 输入框内容串行 |
+
+反过来说，**纯展示 + 整批替换 + 无内部状态**的行用下标作 key 是安全的，
+而且性能上和内容键等价（不需要额外算 key）。这类地方改成内容键反而是无意义的噪音。
+
+**逐个实读的结果（10 处）：**
+
+| 位置 | 实际形态 | 判定 |
+|---|---|---|
+| `components/AdvancedPanels.tsx:819` | 路由解释面板，`rows.map((r, i) => <tr key={i}>` 纯静态表格（gid / acct / score / 乘数 / Pill），数据来自 `GET /api/routing/explain?limit=8` 整批替换 | **安全** |
+| `components/AdvancedPanels.tsx:1108` | MITM 嗅探记录 `mitmCaptures.slice(0, 10).map((c, idx) => <div key={idx}>`，只显示 host / path / hint，最多 10 条，整批替换 | **安全** |
+| `pages/Ecosystem.tsx:865` | 账本「最近 50 条明细」，`(ledger?.recent ?? []).map((r, i: number) => <tr key={i}>`，容器 `max-h-[320px] overflow-auto` + sticky thead，无行内 state | **安全** |
+| `pages/Pool.tsx:467` | 出口批量实测结果 `probeRows.map((r, i) => <tr key={i}>`，`probeRows` 是一次探测的整批结果，无行内 state | **安全** |
+| `pages/Subscriptions.tsx:411` | 签到活动 chip `r.activities.map((act, idx) => <span key={idx}>`，纯展示小标签 | **安全** |
+| `pages/Pool.tsx:331` | Recharts 的 `<Cell key={idx} fill={…} />`，`idx` 只用于取色，`Cell` 无内部状态 | **安全** |
+| `components/AdvancedPanels.tsx:120` / `components/InspectorDrawer.tsx:361` / `components/overview/ExtraModules.tsx:214` / `pages/Accounts.tsx:352` | 都是 `key={k}` —— 业务键（option value、条目 id 等） | **合法** |
+
+**顺带扫了「依赖 `[x.length]`」：4 处，全部合法。**
+
+```
+components/CommandPalette.tsx:46       }, [items.length]);                     // memo 失效
+components/Controls.tsx:32             }, [sliding, value, options.length]);    // 滑块位置
+components/overview/ModuleViews.tsx:46 palette?.[i % (palette?.length || 1)]    // 取色环
+lib/themes.ts:209                      THEMES[(idx + 1) % THEMES.length]        // 循环切主题
+```
+
+§4.71.6 担忧的「`useEffect` 依赖写 `arr.length` 导致漏更新」这一类，**本仓没有实例**。
+
+**为什么要把「没找到缺陷」也写进文档**：这类扫描的成本是「打开 10 个文件读上下文」，
+下一次 AI 如果不知道已经查过，会原样再查一遍，浪费的是一整轮的时间和上下文。
+写清楚「查过、判据是什么、每处的结论是什么」，下次只需核对**判据有没有变**
+（例如某块表格后来加了展开态，就要重新判）。**判据比结论更耐久。**
+
+### 4.72.2 上一轮刚写的 `power.ts` 里就有 bug：`wake()` 没去抖
+
+§4.70 引入 `startPolling` 时，`wake()` 是无条件补一拍的：
+
+```ts
+const wake = () => {
+  if (stopped || document.hidden) return;
+  if (timer !== null) { window.clearTimeout(timer); timer = null; }
+  run();          // ← 无条件
+  schedule();
+};
+```
+
+**问题在「实例数」上。** `startPolling` 是每个调用点各建一份，
+当前有 4 个调用点：`App.tsx`（stats+series）、`pages/Logs.tsx`（calls）、
+`pages/Overview.tsx`（groups+checkin）、`pages/Subscriptions.tsx`（OAuth 轮询）。
+
+**每一份都在自己的闭包里注册了同一对全局事件：**
+
+```ts
+document.addEventListener('visibilitychange', wake);
+window.addEventListener('focus', wake);
+```
+
+而页面从最小化恢复时，浏览器会在**同一轮**里先后派发 `visibilitychange` 和 `focus`
+（有时还跟一次 `pageshow`）。于是每份实例的 `wake()` 被触发 2 次，
+4 份实例 → **2 × 4 = 8 次立即补拉**。而这些请求打的是**同一批接口**
+（`/api/stats`、`/api/groups`、`/api/checkin/status` …），
+瞬时并发 8 个，在网络层和 SQLite 读上都是不必要的尖峰。
+
+**改法：加一个 400ms 的去抖窗口。**
+
+```ts
+/** 上次真正调 `fn()` 的时刻，用于 `wake()` 的去抖（见下）。 */
+let lastRunAt = 0;
+
+const run = () => {
+  lastRunAt = Date.now();
+  try {
+    fn();
+  } catch {
+    /* 单拍失败不影响排下一拍；错误态由调用方自己维护 */
+  }
+};
+
+/**
+ * 回到前台：立刻补一次，并重置节奏（否则会先等完上一拍的剩余时间）。
+ *
+ * **必须去抖**：页面从最小化恢复时，浏览器会在同一轮里先后派发
+ * `visibilitychange` 与 `focus`（有时还紧跟一次 `pageshow`），
+ * 三个监听各补一次就是 3 个并发请求打同一个接口。
+ * 400ms 窗口足够把这一批合并成一次，又短到用户察觉不出延迟
+ * （正常人从「切回窗口」到「看清数字」远大于 400ms）。
+ */
+const wake = () => {
+  if (stopped || document.hidden) return;
+  if (timer !== null) {
+    window.clearTimeout(timer);
+    timer = null;
+  }
+  if (Date.now() - lastRunAt > 400) run();
+  schedule();
+};
+```
+
+**两个设计细节值得记下：**
+
+1. **`lastRunAt` 记在 `run()` 内部，不是记在 `wake()` 里。** 因为 `schedule()` 的正常拍
+   也会调 `run()`。如果只在 `wake()` 里打时间戳，那么「正常拍刚跑完、用户恰好切回窗口」
+   这种情况就检测不到，会白补一次。记在 `run()` 里才真正表达「上一次真的发请求是什么时候」。
+2. **`schedule()` 里的 `run()` 不去抖。** 那条路径是各页面**自身节奏**
+   （每个实例只有一份，不会并发），去掉去抖反而会让正常的 3s/10s/30s 节奏变慢。
+   去抖只针对「多个监听在同一轮里同时唤醒」的场景。
+
+**注意 `schedule()` 仍要调**：哪怕 `run()` 被去抖跳过，也要重新排下一拍，
+否则「被去抖的那一次」会让这个实例的定时器彻底停掉（用户切回来之后再等一个整周期才刷新，
+甚至完全不动）。
+
+### 4.72.3 验收
+
+- `cd desktop && npm run build` → **EXIT=0，`built in 7.77s`**；
+  `index-C9J2s-nW.js` **371.03 kB**（gzip 110.18）；css 72.46 / charts 449.09 /
+  grid 211.66 / icons 42.26 均不变（上一版 370.99 kB，+0.04 kB 即去抖那几行）。
+- dev 页 reload + 2800ms：`dash 519  err false  n=14`，14 块与 §4.70/§4.71 基线**逐块一致**：
+  hero 519×180 y138 / kpi 519×180 y328 / traffic 298×370 与 health 209×370 y518 /
+  tiers 254×408 与 hot 253×408 y898 / calls 298×294 与 connect 209×294 y1316 /
+  三块 165×332 y1620 / ops 519×218 y1962 / freeQuota 254×294 与 cost 253×294 y2190。
+- 门槛（`target\release\gw-cli.exe`，Rust 本轮零改动）：
+  check → `配置 OK：16532 组，3230 个模型名，入口密钥 已设置`（EXIT=0）；
+  roundtrip → `往返差异 0 处`（EXIT=0）。
+
+### 4.72.4 方法论：**给全应用共享的全局事件加监听，必须按「实例数」算代价**
+
+`startPolling` 这个 API 从单个调用者的视角看完全正确：注册一对事件、恢复时补一拍、
+返回时解绑，干净。问题只在于**它会被实例化多次**，而每次实例化都注册一份**全局**监听。
+
+这类「每个实例各自订阅全局事件」的形态有三个容易踩的坑：
+
+| 坑 | 本仓是否踩到 | 说明 |
+|---|---|---|
+| ① 同一轮里多个事件同时触发 → N×M 次回调 | **踩到了**（本轮修） | `visibilitychange` + `focus` 是同一轮 |
+| ② N 个实例各拉一份相同数据 → 重复请求 | 部分（各实例拉的是不同接口，但 stats/groups 有重叠语义） | 需要时该做「共享订阅/去重层」 |
+| ③ 实例销毁漏解绑 → 监听器泄漏 | 没踩到（`stop()` 完整解绑） | 已有 `return stop()` 保证 |
+
+**判据**：任何 `addEventListener` 到 `document` / `window` 的代码，
+只要它所在的函数是**工厂**（会被多次调用），就必须问一句
+「这个事件一轮会派发几次？实例有几个？」。
+`resize` / `scroll` / `visibilitychange` / `focus` 都是高频或成对出现的，
+默认都该有去抖或节流。
+
+同族的潜在目标（本轮**未改**，留作记录）：
+
+- `lib/motion.ts:172-180` 的 `watchPageVisibility()` 也注册了 `visibilitychange`，
+  但它只写一个 `dataset.hidden` 属性（幂等、极便宜），不需要去抖。
+- 若未来有更多 `startPolling` 调用点（比如每张卡片一个），当前的
+  「每实例一份监听」就会变成「N 份监听」，届时应改成模块级单例 +
+  订阅者列表。**现在 4 个实例 × 去抖已足够，不提前优化。**
+
+### 4.72.5 工具坑
+
+- **`key={idx}` 的判定必须打开文件读上下文**，不能靠正则结果下结论。
+  「10 处命中」听起来像有 10 个 bug，实际逐个读完是 0 个 —— 正则只能定位，
+  判定必须靠「有没有跨刷新状态 / 数据源会不会重排」。
+- 改完 `power.ts` 后 `npm run build` 体积几乎不变（+0.04 kB），
+  **不能靠 bundle 体积判断改动是否生效**；要确认改动生效只能读源码或看运行时行为。
+- 量布局回归依旧只比 `w×h` 与相对顺序，不比绝对 `top`（reload 后滚动位置会变）。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
