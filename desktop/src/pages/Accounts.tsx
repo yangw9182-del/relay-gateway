@@ -339,7 +339,7 @@ export function AccountsPage({
                   <th className="sticky top-0 bg-surface px-3 py-2.5 text-right">延迟</th>
                   <th className="sticky top-0 bg-surface px-3 py-2.5">健康度</th>
                   <th className="sticky top-0 bg-surface px-3 py-2.5">绑定出口</th>
-                  <th className="sticky top-0 bg-surface px-3.5 py-2.5 text-right">操作</th>
+                  <th className="sticky top-0 bg-surface px-3 py-2.5 text-right">操作</th>
                 </tr>
               </thead>
               <tbody>
@@ -372,16 +372,16 @@ export function AccountsPage({
                         <button
                           type="button"
                           onClick={() => onInspect(r.gid)}
-                          className="group flex items-center gap-1 text-left"
+                          className="group flex min-w-0 max-w-[142px] items-center gap-1 text-left"
                         >
                           {/* 这两行原来都无宽度上限：站点名截到 160px，但账号名与
                               副标题是「一行完整文本」，长账号（实测 40+ 字符的 key 名）
                               会把整列撑到 407px——9 列合计超出 709px 可用宽度 239px，
                               表格因此横向滚动，右侧「健康度/绑定出口/操作」被推出视口。
                               给出上限后整表回到可视区内（实测溢出 239 → 133）。 */}
-                          <div className="min-w-0 max-w-[260px]">
+                          <div className="min-w-0 max-w-[124px]">
                             <div className="flex items-center gap-1.5 font-semibold text-ink group-hover:text-sky-500">
-                              <span className="truncate max-w-[160px]">{r.group_name}</span>
+                              <span className="truncate max-w-[62px]">{r.group_name}</span>
                               <span className="text-muted/60">/</span>
                               <span className="truncate font-mono text-[12px]">{r.name}</span>
                             </div>
@@ -399,24 +399,24 @@ export function AccountsPage({
                           {r.tier === 'fast' ? '快池' : r.tier === 'normal' ? '普通' : r.tier === 'slow' ? '慢池' : '未分级'}
                         </Pill>
                       </td>
-                      <td className="px-3 py-2 text-right font-mono tabular-nums text-ink">
+                      <td className="whitespace-nowrap px-2.5 py-2 text-right font-mono tabular-nums text-ink">
                         {fmtInt(r.ok)} / <span className="text-muted">{fmtInt(r.fail)}</span>
                       </td>
-                      <td className="px-3 py-2 text-right font-mono tabular-nums text-muted">
+                      <td className="whitespace-nowrap px-2.5 py-2 text-right font-mono tabular-nums text-muted">
                         {r.last_ms > 0 ? fmtMs(r.last_ms) : '—'}
                       </td>
-                      <td className="px-3 py-2">
-                        <div className="flex w-20 items-center gap-1.5">
+                      <td className="px-2.5 py-2">
+                        <div className="flex w-[68px] items-center gap-1.5">
                           <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-elevated">
                             <div className={`h-full rounded-full ${barCls}`} style={{ width: `${Math.max(10, hp)}%` }} />
                           </div>
                           <span className="font-mono text-[11px] text-muted">{hp.toFixed(0)}%</span>
                         </div>
                       </td>
-                      <td className="max-w-[145px] truncate px-3 py-2 font-mono text-[11px] text-muted">
+                      <td className="max-w-[104px] truncate px-2.5 py-2 font-mono text-[11px] text-muted">
                         {r.direct || !r.use_proxy ? '直连' : r.bound_proxy || '自动分配'}
                       </td>
-                      <td className="px-3.5 py-2 text-right">
+                      <td className="px-2.5 py-2 text-right">
                         <button
                           type="button"
                           onClick={() => openRekey(r)}

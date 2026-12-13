@@ -8546,6 +8546,98 @@ nowrap 只多 45px 横向滚动，却省掉 13px 表头高度 + 竖排的观感�
 - 表格外层的 `max-h-[calc(100vh-225px)]` 是硬编码视口高度假设，窗口很矮时
   （<500px 高）会算出过小的可用高度；未在本轮处理。
 
+## 4.76 表格收口：把「横向溢出」从一个模糊数字变成可测量的宽度预算
+
+### 4.76.1 先纠正一个错误判据
+
+§4.75 里用「窗口 1000px、卡片 719px、可用 709px」量溢出。这组数字是**从 Tauri 配置
+反推出来的目标场景**，但当时用来测量的浏览器 tab 实际视口只有 **428 × 678（dpr 1.25）**，
+表格容器 `clientWidth` 只有 **137px**。在这个容器里量 `scrollWidth - clientWidth`，
+量出来的是「137px 能装下多少」，跟真实场景毫无关系。
+
+真实约束来自 `crates/gw-desktop/tauri.conf.json`：
+
+```json
+"width": 1340, "height": 860, "minWidth": 960, "minHeight": 620, "resizable": true
+```
+
+用户最小窗口 960px，扣侧栏与内边距后内容区约 **709px**。所以正确的测量方法是：
+
+```js
+const t = document.querySelector('table');
+const host = t.parentElement;
+const old = host.style.width;
+host.style.width = '709px';           // 临时把容器摆成真实可用宽
+const w = t.getBoundingClientRect().width;
+host.style.width = old;               // 立刻还原
+```
+
+用这个方法，9 张表一次量完，得到的是**表格在真实 709px 容器里需要的宽度**：
+超出即溢出，等量收缩即可。之前那些「溢出 7px / 13px / 296px」的数字全部作废重测。
+
+### 4.76.2 三处也会被误判的地方
+
+1. **Vite HMR 不重算表格布局**：改 `max-w-*` 之后必须 `browser.reload`，
+   只切页面（不刷新文档）拿到的仍是旧宽度。
+2. **`td` 上的 `max-w-*` 实际是 `max-width`**，在 `table-layout: auto` 下只是建议值，
+   浏览器仍会被 `nowrap` 的内容顶开 —— 必须配合内层 `truncate`（`overflow:hidden`）
+   才能真正封住；否则量出来的宽度不动。
+3. **`whitespace-nowrap` 与窄列互斥**：`成/败` 这种列一旦 nowrap，单元格最小宽度
+   就等于两字 + 斜杠，占死 46px；反过来去掉 nowrap 会竖排成三行。二次确认：
+   **保留 nowrap**，靠收其他列腾空间。
+
+### 4.76.3 五张表的收口手段
+
+| 页面 | 修前 | 修后 | 手段 |
+| --- | --- | --- | --- |
+| 账号运维 | 842 | **700** | 名字列去 `td` 上的 `max-w-220`，改在按钮上 `max-w-[142px]` + 内层 `min-w-0 max-w-[124px]`，`group_name` 限 `max-w-[62px]`；健康度条 `w-20`→`w-[68px]`；绑定出口 `max-w-145`→`max-w-104`；操作列 `px-3.5`→`px-2.5` |
+| 签到中心·站点表 | 1004.8 | **700** | **9 列并成 7 列**：删「类型」列（Pill 一起删），站点与域名合并成双行「站点 / 域名」（`max-w-[110px] truncate` + `title`）；「最近消息」`max-w-210`→`max-w-150`；余额列去掉 `whitespace-nowrap`、内层改 `inline-block text-right` |
+| 代理出口池·样本表 | 733 | **700** | 出口地址 `max-w-170 px-4`→`max-w-[152px] px-3`；来源 `max-w-140`→`max-w-110`；操作列 `px-4`→`px-3`；表头两处 `px-4`→`px-3` |
+| 可用模型 | 721 | **700** | 五个 th 统一 `px-3`；首列 `max-w-280`→`max-w-258`；别名列 `max-w-260`→`max-w-220`；模型名与别名都补 `title` |
+| 接入站点 | 714 | **700** | 七个 th `px-4`/`px-3.5`→`px-3`/`px-2.5`；首列 `max-w-200`→`max-w-186`；成功/失败/出口列 `px-3.5`→`px-2.5`；状态列 `px-4`→`px-3` |
+
+签到中心那张表是唯一动结构的：9 列在 709px 里**不可能**放下，且「类型」（http/https/socks5）
+本来就和域名里的 scheme 重复，删掉是纯收益；站点名与域名合并成两行，信息量不降，
+宽度从 141+160 压到单列 110。
+
+### 4.76.4 收口结果：全部 700px
+
+| 页面 | 表宽（709px 容器） |
+| --- | --- |
+| 运行概览 | 700 |
+| 接入站点 | **700** |
+| 账号运维 | **700** |
+| 可用模型 | **700** |
+| 代理出口池 | **700** |
+| 签到中心·站点表 / 执行记录 | **700 / 700** |
+| 监控与流水 | 700 / 700 |
+| 生态账本 | 700 / 700 |
+| 调用历史 | 无 `<table>`（卡片式列表） |
+
+至此九张表在最小窗口下**全部零横向滚动**，`border-spacing: 0` 让它们看起来仍是满宽。
+收的都不是「难看但能忍」的余量，而是把每一列 padding 从 16px 降到 12px/10px
+（`px-4` → `px-3` / `px-2.5`），五张表合计省出 0 像素以外的 ~50px，
+再靠 `max-w` 砍掉最长的那个标识符。所有被截断的文本都补了原生 `title`，
+鼠标悬停仍可读到全值。
+
+### 4.76.5 验收
+
+- `npm run build`：`2253 modules transformed`，`built in 7.23s`；
+  CSS **75.97 kB**（gzip 14.40）、index JS 371.69 kB；
+  react 0.06 / icons 42.26 / grid 211.66 / charts 449.09 未变。
+- `browser.reload` 后逐页重量：9 张表全部 700px，零横向溢出。
+- 全部页面 `err: false`。console 里的 `/api/session` 403、`/api/proxy/forward` 401、
+  `/api/checkin/random` 401 是 dev 预览未登录导致的既有噪声，与本次改动无关。
+- 截图核对（`documentElement.style.zoom = 0.44` 模拟 ~973px）：
+  账号运维「成/败」列不再竖排，绑定出口完整可见；签到站点表 7 列一屏放下。
+
+### 4.76.6 遗留
+
+- 视口 428 宽时表格必然横向滚动，这是浏览器窗口本身的限制，不视为缺陷。
+  真实 Tauri 窗口 `minWidth: 960`，故验收基准固定为 709px。
+- `Pool.tsx` 冷却中出口表当前无数据，宽度未实测。
+- 表格外层 `max-h-[calc(100vh-225px)]` 仍是硬编码视口假设（窗口高度 <500px 时偏小）。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

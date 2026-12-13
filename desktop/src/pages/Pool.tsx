@@ -494,14 +494,14 @@ export function PoolPage({
             <table className="w-full border-collapse text-[12.5px]">
               <thead>
                 <tr className="border-b border-hairline/75 text-left text-[11px] font-semibold text-muted">
-                  <th className="sticky top-0 bg-surface px-4 py-2.5">出口地址</th>
+                  <th className="sticky top-0 bg-surface px-3 py-2.5">出口地址</th>
                   <th className="sticky top-0 bg-surface px-3 py-2.5">协议</th>
                   <th className="sticky top-0 bg-surface px-3 py-2.5">国家</th>
                   <th className="sticky top-0 bg-surface px-3 py-2.5">地域</th>
                   <th className="sticky top-0 bg-surface px-3 py-2.5 text-right">延迟</th>
                   <th className="sticky top-0 bg-surface px-3 py-2.5 text-right">失败</th>
                   <th className="sticky top-0 bg-surface px-3 py-2.5">来源</th>
-                  <th className="sticky top-0 bg-surface px-4 py-2.5 text-right"></th>
+                  <th className="sticky top-0 bg-surface px-3 py-2.5 text-right"></th>
                 </tr>
               </thead>
               <tbody>
@@ -519,7 +519,9 @@ export function PoolPage({
                       key={r.url}
                       className="border-b border-hairline/45 transition last:border-b-0 hover:bg-elevated/55"
                     >
-                      <td className="max-w-[170px] truncate px-4 py-2 font-mono text-ink">{r.url}</td>
+                      <td className="max-w-[152px] truncate px-3 py-2 font-mono text-ink" title={r.url}>
+                        {r.url}
+                      </td>
                       <td className="px-3 py-2">
                         <Pill>{(r.scheme || 'http').toUpperCase()}</Pill>
                       </td>
@@ -531,8 +533,10 @@ export function PoolPage({
                         {fmtMs(r.latency_ms)}
                       </td>
                       <td className="px-3 py-2 text-right tabular-nums text-muted">{fmtInt(r.fail_streak)}</td>
-                      <td className="max-w-[140px] truncate px-3 py-2 text-muted">{r.source || ''}</td>
-                      <td className="px-4 py-2 text-right whitespace-nowrap">
+                      <td className="max-w-[110px] truncate px-3 py-2 text-muted" title={r.source || ''}>
+                        {r.source || ''}
+                      </td>
+                      <td className="px-3 py-2 text-right whitespace-nowrap">
                         <button
                           type="button"
                           className="btn-apple-ghost mr-1 text-[11.5px] text-sky-500"

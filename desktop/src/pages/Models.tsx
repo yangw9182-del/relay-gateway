@@ -181,11 +181,11 @@ export function ModelsPage({
             <table className="w-full border-collapse text-[12.5px]">
               <thead>
                 <tr className="border-b border-hairline/75 text-left text-[11px] font-semibold text-muted">
-                  <th className="sticky top-0 bg-surface px-4 py-2.5">模型标识</th>
-                  <th className="sticky top-0 bg-surface px-3.5 py-2.5">别名与变体</th>
-                  <th className="sticky top-0 bg-surface px-3.5 py-2.5 text-right">可用账号</th>
-                  <th className="sticky top-0 w-36 bg-surface px-3.5 py-2.5">冗余容量</th>
-                  <th className="sticky top-0 bg-surface px-4 py-2.5 text-right">精选 / 实测</th>
+                  <th className="sticky top-0 bg-surface px-3 py-2.5">模型标识</th>
+                  <th className="sticky top-0 bg-surface px-3 py-2.5">别名与变体</th>
+                  <th className="sticky top-0 bg-surface px-3 py-2.5 text-right">可用账号</th>
+                  <th className="sticky top-0 w-36 bg-surface px-3 py-2.5">冗余容量</th>
+                  <th className="sticky top-0 bg-surface px-3 py-2.5 text-right">精选 / 实测</th>
                 </tr>
               </thead>
               <tbody>
@@ -200,14 +200,16 @@ export function ModelsPage({
                       key={r.key || r.model}
                       className="border-b border-hairline/45 transition last:border-b-0 hover:bg-elevated/55"
                     >
-                      <td className="max-w-[280px] px-4 py-2.5">
+                      <td className="max-w-[258px] px-3 py-2.5">
                         <div className="flex items-center gap-1.5">
                           <button
                             type="button"
                             onClick={() => copyModel(id)}
                             className="group inline-flex min-w-0 items-center gap-1.5 font-mono font-semibold text-ink hover:text-sky-500"
                           >
-                            <span className="truncate">{id}</span>
+                            <span className="truncate" title={id}>
+                              {id}
+                            </span>
                             {copiedId === id ? (
                               <Check size={12} className="text-emerald-500" />
                             ) : (
@@ -217,7 +219,7 @@ export function ModelsPage({
                           {isExposed && <Pill tone="purple">精选</Pill>}
                         </div>
                       </td>
-                      <td className="max-w-[260px] px-3.5 py-2.5">
+                      <td className="max-w-[220px] px-3 py-2.5">
                         <div className="flex flex-wrap gap-1.5">
                           {sp.length ? (
                             <>
