@@ -9369,6 +9369,67 @@ label 15 + icon 28 + num 16 + hint 13~26。960/1000/1040/1080 的
   1920 的字号确实涨到 12.5 / 11.2，但 minSlack 掉到 0.2px，收益不值，已放弃。
 - 想让这三个字号都真正跟随卡宽，需要卡片高度也能长 —— 但那要动 RGL 的 minH。
 
+### 4.85 引擎断开时，侧栏遥测卡整卡变色
+
+#### 4.85.1 现象
+
+§4.77 给侧栏那张「常驻状态牌」加了 accent 渐层与 1px 顶光之后，
+它和旁边的卡片有了区分度 —— 但**引擎断开时它毫无变化**：
+只有右上角那个 8px 的圆点从翠绿变成琥珀并开始脉冲，
+整张卡仍然是同一套 accent 蓝。断线是全站唯一需要用户「立刻知道」的状态，
+靠一个 8px 圆点承担，扫一眼等于看不见。
+
+#### 4.85.2 修法
+
+`Sidebar.tsx` L139 给容器补一个条件类（`stats` 有没有数据决定）：
+
+```tsx
+<div className={`rg-tele relative overflow-hidden rounded-xl border border-hairline/75
+                 bg-elevated/70 px-3 py-2.5 text-[11.5px] ${stats ? '' : 'rg-tele-off'}`}>
+```
+
+`index.css` 在 `.rg-tele` 段之后追加琥珀版本，**只覆盖 `background-image`
+与 `::before` 的顶光**，不动 `background-color`、不动文字色：
+
+| 位置 | 在线（§4.77） | 断开（§4.85） |
+|---|---|---|
+| 渐层（亮色） | accent 0.10 → 0.02 @42% | amber 0.10 → 0.02 @44% |
+| 渐层（暗色四主题） | accent 0.16 → 0.04 @46% | amber 0.16 → 0.04 @48% |
+| 顶光 1px | accent 0.55 @22% / 0.30 @56% | amber 0.62 @22% / 0.28 @56% |
+
+琥珀取 `rgb(245 158 11)`（Tailwind amber-500），与那个脉冲圆点同色，
+两处颜色对得上才像是「同一件事的两种表达」。
+
+只换「气氛」不换亮度：文字仍是 `text-ink` / `text-muted`，
+监听地址与运行时长在断线时依然清晰可读 —— 断线卡发黄但看得清比「整卡变暗」有用。
+
+`data-glass='1'` 时两条规则都不生效（玻璃主题不需要渐层），与 §4.77 一致。
+
+#### 4.85.3 实测
+
+iframe 探针（1340 窗口）在 `.rg-tele` 上手动 toggle `rg-tele-off`：
+
+- 在线：`linear-gradient(rgba(14,165,233,0.1) 0%, rgba(14,165,233,0.02) 42%, transparent)`，
+  顶光 `rgba(14,165,233,0.55) @22% → 0.30 @56%`
+- 断开：`linear-gradient(rgba(245,158,11,0.1) 0%, rgba(245,158,11,0.02) 44%, transparent)`，
+  顶光 `rgba(245,158,11,0.62) @22% → 0.28 @56%`
+
+类名切换即生效，无需重渲染。
+
+#### 4.85.4 构建
+
+`cd desktop && npm run build`：7.94s
+- `index-BHvYKpkn.css` **79.10 kB**（gzip 14.93）—— 上一版 78.41，多出 0.69 kB 即这两组琥珀规则
+- `index-CERtJTIo.js` 375.64 kB（gzip 112.50）
+- charts 449.09 / grid 211.66 / icons 42.26 未变
+- `chkbt.py`：`css block lines 77 .. 642 / issues 0 / total lines 1301`
+
+#### 4.85.5 遗留
+
+- 断线文案仍是「连接内核中…」，没有区分「从未连上」与「连上后又断开」；
+  真要区分得让 `App.tsx` 记住「曾经有过 stats」，改动面大于收益，暂不做。
+- `rg-tele-off` 只用在内联状态卡，没有做成通用工具类。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

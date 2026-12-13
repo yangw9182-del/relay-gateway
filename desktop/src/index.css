@@ -1021,6 +1021,37 @@ html:not([data-glass='1']) .rg-tele::before {
 }
 
 /*
+ * 引擎未连上时的遥测卡（§4.85）
+ *
+ * 之前「连接内核中…」只换了一个琥珀色脉冲点：整张卡仍然是 accent 蓝的渐层与顶光，
+ * 扫一眼几乎看不出引擎没连上。断线是唯一需要用户「立刻知道」的状态，
+ * 卡片本身应当变色，而不是只靠 8px 的圆点。
+ *
+ * 用琥珀（245 158 11）替代 accent：渐层压得更低（0.09 → transparent），
+ * 顶光收成 amber 0.40，文字保持原色不动 —— 只换「气氛」，不动亮度，
+ * 避免断线时整卡发黄到看不清监听地址。
+ * 连上后自动回到 accent 版本（类名由 stats 是否存在决定）。
+ */
+html:not([data-glass='1']) .rg-tele.rg-tele-off {
+  background-image:
+    linear-gradient(180deg, rgb(245 158 11 / 0.10) 0%, rgb(245 158 11 / 0.02) 44%, transparent 100%);
+}
+html.dark:not([data-glass='1']) .rg-tele.rg-tele-off,
+html[data-theme='midnight']:not([data-glass='1']) .rg-tele.rg-tele-off,
+html[data-theme='forest']:not([data-glass='1']) .rg-tele.rg-tele-off,
+html[data-theme='nord']:not([data-glass='1']) .rg-tele.rg-tele-off {
+  background-image:
+    linear-gradient(180deg, rgb(245 158 11 / 0.16) 0%, rgb(245 158 11 / 0.04) 48%, transparent 100%);
+}
+html:not([data-glass='1']) .rg-tele.rg-tele-off::before {
+  background-image: linear-gradient(90deg,
+      transparent 0%,
+      rgb(245 158 11 / 0.62) 22%,
+      rgb(245 158 11 / 0.28) 56%,
+      transparent 100%);
+}
+
+/*
  * 控制总览标题的强调标记（§4.77）
  *
  * 这张卡是全站唯一带极光和 accent 描边的主角卡，但标题「控制总览」本身
