@@ -13,6 +13,7 @@ import {
 import { fmtClock, fmtCompact } from './lib/format';
 import { applyTheme, cycleNextTheme, initAppearance, type ThemeId } from './lib/themes';
 import { applyMotionAttrs, getMotion, watchPageVisibility } from './lib/motion';
+import { startPolling } from './lib/power';
 import type { SeriesBucket, StatsResponse, ViewKey } from './types';
 import { TitleBar } from './components/TitleBar';
 import { Sidebar } from './components/Sidebar';
@@ -191,14 +192,20 @@ export default function App() {
 
   useEffect(() => {
     if (!ready) return;
-    void loadStats();
-    if (view === 'overview' && !miniMode) void loadSeries(seriesWin);
-    const id = setInterval(() => {
+    const tick = () => {
+      // 隐藏期间调度器根本不回调，这里再做一次兜底判断，
+      // 防止「隐藏的瞬间回调已经在队列里」这种情况。
       if (document.hidden) return;
       void loadStats();
       if (view === 'overview' && !miniMode) void loadSeries(seriesWin);
-    }, pollMs);
-    return () => clearInterval(id);
+    };
+    tick();
+    /**
+     * 用统一调度器替换裸 setInterval：失焦降频（×3、上限 30s）、
+     * 最小化只保活（×6、至少 20s）、回前台立刻补一拍。
+     * 详见 lib/power.ts 的表。
+     */
+    return startPolling(tick, pollMs);
   }, [ready, view, miniMode, seriesWin, pollMs, loadStats, loadSeries]);
 
   const askKey = useCallback(() => {

@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, del, openExternalUrl, post } from '../lib/api';
+import { startPolling } from '../lib/power';
 import { AppleSwitch, ErrorState, LoadingState, Pill } from '../components/Controls';
 import { ArmButton } from '../components/Interactions';
 import { SubscriptionsExtrasPanel } from '../components/AdvancedPanels';
@@ -86,10 +87,12 @@ export function SubscriptionsPage({
         /* 忽略短暂轮询抖动 */
       }
     };
-    const timer = setInterval(() => void tick(), 2000);
+    /* 原来是裸 setInterval(2s)：OAuth 登录页开着但面板被切到后台时也在全速轮询。
+       统一调度器下变成 有焦点 2s / 失焦 6s / 隐藏 20s，切回来立刻补一拍。 */
+    const stop = startPolling(() => void tick(), 2000);
     return () => {
       stopped = true;
-      clearInterval(timer);
+      stop();
     };
   }, [flowId, flowStatus, load, onToast]);
 

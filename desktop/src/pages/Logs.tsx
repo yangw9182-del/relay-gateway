@@ -13,6 +13,7 @@ import {
   YAxis,
 } from 'recharts';
 import { api, post } from '../lib/api';
+import { startPolling } from '../lib/power';
 import { fmtCompact, fmtHm, fmtInt, fmtMs, pct } from '../lib/format';
 import type { CallItem, MatrixRow, TokenTrendResponse } from '../types';
 import { EmptyState, ErrorState, LoadingState, Pill, SegmentedControl, StatCard } from '../components/Controls';
@@ -110,10 +111,10 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
     else if (tab === 'calls') {
       void loadCalls();
       if (paused) return;
-      const id = setInterval(() => {
-        if (!document.hidden) void loadCalls();
-      }, 3000);
-      return () => clearInterval(id);
+      /* 原来是裸 setInterval(3s) + 只判 document.hidden：窗口失焦但可见时
+         仍然 3s 一拉，最小化后也还在跑。统一调度器会给到
+         可见有焦点 3s / 失焦 9s / 隐藏 20s，回来立刻补一拍。 */
+      return startPolling(() => void loadCalls(), 3000);
     }
   }, [tab, loadMatrix, loadTrend, loadCalls, paused]);
 

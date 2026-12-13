@@ -47,6 +47,7 @@ import { InstanceScope } from '../components/overview/InstanceContext';
 import { FxCard } from '../components/overview/FxCard';
 import { FxPicker } from '../components/overview/FxPicker';
 import { resolveFx, type FxId } from '../lib/motion';
+import { startPolling } from '../lib/power';
 import { useMotion } from '../lib/use-motion';
 import type { ActionKind, OverviewCtx, SeriesWin } from '../components/overview/shared';
 
@@ -688,12 +689,17 @@ export function OverviewPage({
     };
     // 两块都不需要就别设定时器，连 30s 的空唤醒也省掉
     if (!needGroups && !needCheckin) return;
-    pull();
-    const id = setInterval(() => {
+    /**
+     * 用统一调度器：可见有焦点 30s / 失焦 90s（上限 30s 会把它压回 30s，
+     * 见 power.ts 的 delayFor）→ 实际是 30s；隐藏 180s。
+     * 重点是「切回窗口立刻补一拍」，旧实现要等下一个 30s 整拍。
+     */
+    const tick = () => {
       if (document.hidden) return;
       pull();
-    }, 30_000);
-    return () => clearInterval(id);
+    };
+    tick();
+    return startPolling(tick, 30_000);
   }, [ready, needGroups, needCheckin]);
 
   const copyItem = useCallback(

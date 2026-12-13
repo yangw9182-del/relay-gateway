@@ -7656,6 +7656,165 @@ GET /api/health → 200 {"ok":true,"engine":"rust","version":"0.2.13","uptime_ms
 | 模块正文 slack 偏大 | `desktop/src/pages/Overview.tsx` | §4.67 已把 top/bot 拉平，但「请求吞吐趋势」313px 正文里内容仍只 289px（差 24px），属图表自身留白，需判断是设计还是浪费 |
 | 新一轮性能热点 | 全仓 | §4.61~§4.68 之后未重新扫过；建议重跑 `scan_task.py` / `scan_perf.py` 看有没有新增 |
 
+## 4.70 轮询功耗：失焦降频与「回前台立刻补一拍」（优先级 4 功耗）
+
+这是「功耗」这条线上第一次动**数据轮询**——之前几轮改的都是渲染侧
+（摘 backdrop-blur、容器查询替代 auto-fit、定时器清理、hidden 暂停动画）。
+渲染省下来的是每帧的 GPU/CPU，轮询省下来的是**每秒的唤醒次数**，
+对笔记本电池的影响更直接。
+
+### 4.70.1 先把全部定时器摊开
+
+扫 `desktop/src/**/*.{ts,tsx}` 里所有 `setInterval` / `document.hidden` /
+`visibilitychange`：
+
+| 位置 | 间隔 | 旧形态 |
+|---|---|---|
+| `App.tsx` `loadStats`/`loadSeries` | `pollMs`（默认 10s，可配 3/5/10/30s） | `setInterval` + `if (document.hidden) return;` |
+| `pages/Logs.tsx` calls 页 | **3s** | `setInterval` + `if (!document.hidden) void loadCalls();` |
+| `pages/Overview.tsx` groups+checkin | 30s | `setInterval` + `if (document.hidden) return;` |
+| `pages/Subscriptions.tsx` OAuth 轮询 | **2s** | `setInterval(() => void tick(), 2000)`，tick 内判 `document.hidden \|\| stopped` |
+| `lib/motion.ts` `watchPageVisibility()` | — | 把 `document.hidden` 写到 `html[data-hidden]` |
+
+动画侧早就完整了：`index.css` 里 `html[data-hidden='1']` 覆盖了
+`.fx-aurora > span`、`.fx-borderBeam .fx-deco::before`、`.fx-shimmer .fx-deco::after`、
+`.fx-marquee .fx-track`、`.animate-pulse/ping/bounce/spin`、`.backdrop-blur-xl/md`。
+**所以这轮不用碰 CSS，缺的只有数据侧。**
+
+### 4.70.2 三个浪费点
+
+裸 `setInterval` + 只判 `document.hidden` 的问题不在「隐藏时还在跑」（那个已判掉了），
+在于**「可见」不等于「有人在看」**：
+
+1. **失焦但仍然可见**。用户把面板摆在屏幕边上、切去写代码——文档状态一直是
+   `visible`，`document.hidden` 永远是 `false`。Logs 的 3s、OAuth 的 2s 全速跑着，
+   数字没人看，网络请求一个没少。
+2. **最小化后 timer 仍在排**。Chromium 会把后台 timer 节流到约 1 分钟一次，
+   但每一次仍要唤醒一次 JS 引擎 + 一次 NetworkService，这不是零成本。
+3. **回前台要等下一个整拍**。用户切回来看到的可能是 10s（乃至 30s）前的数字，
+   而这个窗口恰恰是他最想看到「现在」的时刻。
+
+`document.hasFocus()` 正是为了区分 1 和「真的在看」。它不是完美信号
+（有的环境里 iframe 会抢焦点），但比 `hidden` 精确得多。
+
+### 4.70.3 调度器的设计：逐拍 `setTimeout` 而不是 `setInterval`
+
+新建 `desktop/src/lib/power.ts`，导出一个函数：
+
+```ts
+export function startPolling(fn: () => void, baseMs: number): () => void
+```
+
+**为什么不能用 `setInterval`**：每一拍的长度取决于「这一拍结束时」的焦点状态，
+而 `setInterval` 的周期是固定的。想做「有焦点 10s、失焦 30s、隐藏 60s」，
+只能在每一拍的回调里重新决定下一拍等多久——那就必须是 `setTimeout` 递归。
+
+这还顺带解决了另一个隐患：`setInterval` 不关心上一次的回调是否已经返回。
+如果某次 `loadCalls()` 因为网络慢耗时超过 3s，`setInterval` 会让第二次请求
+叠在第一次上面跑，网络越差叠得越多。逐拍 `setTimeout` 天然串行。
+
+三档间隔：
+
+| 状态 | 间隔 | 理由 |
+|---|---|---|
+| 可见 + 有焦点 | `baseMs` | 各页面原本的节奏，用户在看着 |
+| 可见 + 无焦点 | `min(max(baseMs*3, 3000), 30000)` | 降频 3 倍，下限 3s 防抖、上限 30s 防「降了跟没降一样」 |
+| 隐藏 / 最小化 | `max(baseMs*6, 20000)` | 只是保活，**回调里直接跳过 `fn()`**，不拉数据 |
+
+关键代码：
+
+```ts
+const delayFor = () => {
+  if (document.hidden) return Math.max(base * 6, 20_000);
+  if (!focused()) return Math.min(Math.max(base * 3, 3_000), 30_000);
+  return base;
+};
+
+const schedule = () => {
+  if (stopped) return;
+  timer = window.setTimeout(() => {
+    timer = null;
+    if (stopped) return;
+    // 隐藏期间只保活不拉数据：省掉一次网络请求与一次渲染
+    if (!document.hidden) run();
+    schedule();
+  }, delayFor());
+};
+```
+
+`run()` 包一层 `try/catch`：单拍失败不该让整个轮询停摆（否则网络抖一下，
+面板就再也不更新了）。错误态由调用方自己的 `error` state 维护，
+调度器不介入——它只管「按时叫醒你」。
+
+### 4.70.4 回前台立刻补一拍
+
+```ts
+const wake = () => {
+  if (stopped || document.hidden) return;
+  if (timer !== null) {
+    window.clearTimeout(timer);
+    timer = null;
+  }
+  run();
+  schedule();
+};
+
+document.addEventListener('visibilitychange', wake);
+window.addEventListener('focus', wake);
+```
+
+绑定**两个**事件而不是一个，因为它们的触发时机不同：
+
+- 从别的窗口切回来（窗口一直可见）→ 只有 `focus`；
+- 从别的标签页/最小化回来 → `visibilitychange`（`focus` 也可能跟着来，
+  但第二次 `wake` 会先 `clearTimeout` 再 `run`，不会双发——`run()` 是幂等的
+  GET，最坏情况是多一次请求，不会出错）。
+
+必须先 `clearTimeout` 再 `run`：否则那一拍原本还会在剩余时间里再触发一次，
+结果就是「刚回来立刻拉一次，2 秒后又拉一次」，浪费且闪。
+
+### 4.70.5 五处接入
+
+| 文件 | 改动 |
+|---|---|
+| `desktop/src/lib/power.ts` | **新增**，约 90 行 |
+| `App.tsx` | `tick` 抽出 + `return startPolling(tick, pollMs)`；`import { startPolling } from './lib/power';` 紧跟 `./lib/motion` 之后 |
+| `pages/Logs.tsx` | calls 分支 `return startPolling(() => void loadCalls(), 3000)`，`paused` 时提前 return（语义不变） |
+| `pages/Overview.tsx` | groups/checkin `tick` + `startPolling(tick, 30_000)` |
+| `pages/Subscriptions.tsx` | `const stop = startPolling(() => void tick(), 2000)`，清理时 `stopped = true; stop();` |
+
+`Subscriptions` 的 `stopped` 标志**保留**，因为它管的是另一件事：
+`await api(...)` 返回之后、`setLoginFlow` 之前的那道判断——
+组件已经卸载（或 flow 已切换）时不要再 setState。调度器的 `stop()`
+只能拦住「未来的调用」，拦不住「已经在飞的 await」。两者职责不重叠。
+
+### 4.70.6 验收
+
+- `cd desktop && npm run build` → **EXIT=0，`built in 6.06s`**；
+  `index-CIxXetPe.js` **370.95 kB**（gzip 110.13），对比改动前
+  `index-DUy29J9y.js` 370.45 kB —— **+0.5 kB，就是 power.ts 自己**。
+  css 72.46 / charts 449.09 / grid 211.66 / icons 42.26 全部不变（没动样式、没动图表）。
+- reload dev 页：14 块全部在位、`.rg-dash` 519px、`err: false`、
+  `ready: true`（数据已拉到）。布局与 §4.68 完全一致：
+  hero 519×180 y138 / kpi 519×180 y328 / traffic 298×370 / health 209×370 y518 /
+  tiers 254×408 / hot 253×408 y898 / calls 298×294 / connect 209×294 y1316 /
+  三块 165×332 y1620 / ops 519×218 y1962 / freeQuota 254×294 / cost 253×294 y2190。
+- `gw-cli.exe check --listen 127.0.0.1:8799` → `配置 OK：16532 组，3230 个模型名，入口密钥 已设置`
+- `gw-cli.exe roundtrip --listen 127.0.0.1:8799` → `往返差异 0 处`
+
+### 4.70.7 下一层还能省的地方（本轮未做）
+
+- `Logs.tsx` 的 `loadCalls` 每 3s 拉一次完整调用列表。面板在「调用历史」页时
+  这是必要的，但**列表滚动到中间时整表替换会丢滚动位置**——这是另一个问题
+  （体验而非功耗），值得单独看。
+- `Overview` 的 30s groups/checkin 与 `App` 的 10s stats **互不协调**：
+  两个节奏各自为政，加起来每分钟 8 次请求。若把 stats 的 `pollMs`
+  与 groups 的 30s 对齐，能省掉一些重叠唤醒。但要先确认面板上有没有
+  「反向依赖 stats 更新去触发 groups」的地方，否则会引入时序 bug。
+- `document.hasFocus()` 在 WebView2 里的行为需要实测确认（尤其是窗口被拖到
+  副屏、但不是活动窗口时）。若发现它恒定返回 `true`，这一档就退化成不降频，
+  需要改成 `window.blur`/`focus` 自己维护布尔标志。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
