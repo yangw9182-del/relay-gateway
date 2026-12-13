@@ -64,11 +64,13 @@ export const MODULES: ModuleDef[] = [
   // hero 因为走自绘卡片（没有 ModuleShell 那层滚动），已单独给它加了 overflow-y-auto，
   // 所以这里不再靠抬 minH 兜底，保持 h=10（约 181px）不动，默认布局才不会变。
   { id: 'hero', title: '控制总览', desc: '入口地址 / 密钥 / 快捷动作', lg: { x: 0, y: 0, w: 12, h: 10 }, minW: 6, minH: 10, deps: [] },
-  // kpi 缩到 6 栅格（354px）时会掉成 2 列、内容自然高约 256px（14 单位）。
-  // 但它的默认 h 只有 10（180px，此时 719px 宽不折行、内容刚好装下），
-  // minH 一旦抬到 14 就会盖过默认 h、把默认布局顶高，所以这里维持 12：
-  // 用户真要压到 6 栅格就退化成内部滚动（有滚动条提示），比改动默认面板划算。
-  { id: 'kpi', title: '核心指标', desc: '站点 / 账号 / 模型 / 出口 / 签到', lg: { x: 0, y: 10, w: 12, h: 10 }, minW: 6, minH: 12, deps: ['checkin'] },
+  // kpi 缩到 6 栅格（354px）时内容自然高度会涨——但那是**旧的 auto-fit 时代**：
+  // 当时列数由宽度决定，窄了就从 1 行折成 2 行、自然高 256px，所以 minH 定成 12（218px）。
+  // §4.63 把列数写死 5 列之后，窄卡靠容器查询逐级删修饰（说明/图标/分母），
+  // 单卡反而更矮，正文在任何宽度都装得下（519 档实测 body 123/123、零滚动）。
+  // 所以 minH 回落到 10，与 h 相等 —— 否则 1px 拖拽就会触发 minMaxSize 把卡片
+  // 从 180px 硬顶到 218px，正是用户说的「一拖就跳」。
+  { id: 'kpi', title: '核心指标', desc: '站点 / 账号 / 模型 / 出口 / 签到', lg: { x: 0, y: 10, w: 12, h: 10 }, minW: 6, minH: 10, deps: ['checkin'] },
   // 7/5 分配：1000px 视口下栅格只有 719px，4/12 仅 232px，健康度标题会被截成「健康度与…」；
   // 5/12 给到约 292px，标题与三行状态都能完整显示。
   { id: 'traffic', title: '流量趋势', desc: '成功/失败吞吐曲线', lg: { x: 0, y: 20, w: 7, h: 20 }, minW: 4, minH: 13, deps: ['groups'] },
@@ -290,12 +292,30 @@ function sanitize(raw: Partial<DashboardState> | null | undefined): DashboardSta
   if (!instances.length) return defaultState();
 
   const keys = new Set(instances.map((i) => i.key));
+  /**
+   * 存档里的 `minW` / `minH` 一律以代码为准，不保留存档值。
+   *
+   * 这两个值是「内容在最小尺寸下装得下」的**代码侧结论**（见 MODULES 上方的推算注释），
+   * 不是用户偏好 —— 用户能改的是 x/y/w/h。早先这里 `{...it}` 原样保留，导致
+   * MODULES 里改了 minH 对老存档**完全不生效**：RGL 的 `layoutItem` 优先级高于
+   * 组件 props 里传的 minH，所以「kpi 的 minH 从 12 改成 10」只对新用户有效，
+   * 老用户一拖还是 180px 被硬顶到 218px。这也是「调了没反应」类反馈的典型来源。
+   */
+  const idByKey = new Map(instances.map((i) => [i.key, i.id] as const));
   const layouts: Layouts = {};
   for (const [bp, list] of Object.entries(raw.layouts || {})) {
     if (!Array.isArray(list)) continue;
     layouts[bp] = (list as LayoutItem[])
       .filter((it) => keys.has(it.i))
-      .map((it) => ({ ...it }));
+      .map((it) => {
+        const def = MODULE_MAP.get(idByKey.get(it.i) as ModuleId);
+        const next: LayoutItem = { ...it };
+        if (def) {
+          next.minW = def.minW;
+          next.minH = def.minH;
+        }
+        return next;
+      });
   }
   /**
    * 四个断点共用同一份布局。
@@ -383,7 +403,18 @@ export function loadDashboard(): DashboardState {
     const v5 = localStorage.getItem(LS_KEY);
     if (v5) {
       try {
-        return sanitize(JSON.parse(v5) as Partial<DashboardState>);
+        const parsed = JSON.parse(v5) as Partial<DashboardState>;
+        const state = sanitize(parsed);
+        /* sanitize 会把存档里的 minW/minH 重写成代码侧的最新值（见其注释），
+           但**不回写的话下一次启动还是旧值**，只是又被重写一遍——内存里对，
+           磁盘上永远是脏的，用别的工具读存档会看到过期的 minW/minH。
+           这里只在确实有差异时写回一次，避免每次启动都白写一遍 localStorage。 */
+        try {
+          if (JSON.stringify(state) !== JSON.stringify(parsed)) saveDashboard(state);
+        } catch {
+          /* 写回失败不影响本次加载 */
+        }
+        return state;
       } catch {
         return defaultState();
       }
@@ -462,17 +493,62 @@ export const PRESETS: { id: PresetId; name: string; desc: string; modules: Modul
   },
 ];
 
-export function applyPreset(preset: PresetId): DashboardState {
+/**
+ * 切换预设：**只改「显示哪些模块」，不重排用户已经摆好的位置与尺寸**。
+ *
+ * 早先是 `base = defaultState()` 然后按预设过滤 —— 等于把用户拖过的每一块
+ * 都踢回默认坐标。用户常常只是想「临时只看运维相关的几块」，
+ * 一点预设之前辛苦摆好的布局全没了，得重摆一遍。
+ * 现在保留现有实例（key / 自定义标题 / 动效），保留它们在每个断点的
+ * x/y/w/h；预设新增的模块从默认布局里取坐标，并接在所有内容下方。
+ */
+export function applyPreset(preset: PresetId, current?: DashboardState): DashboardState {
   const p = PRESETS.find((x) => x.id === preset) || PRESETS[3];
   const keep = new Set(p.modules);
   const base = defaultState();
-  const instances = base.instances.filter((i) => keep.has(i.id));
-  const layouts: Layouts = {};
-  const onlyMonitored = new Set<string>(instances.map((i) => i.key));
-  for (const [bp, list] of Object.entries(base.layouts)) {
-    layouts[bp] = list.filter((it) => onlyMonitored.has(it.i));
+  /* 显式传入「当前面板状态」而不是自己去读 localStorage：
+     Overview 里的 dash 是内存真源，只有在 layoutChange 之后才落盘，
+     直接读盘可能拿到上一次保存的旧布局（例如刚拖完立刻点预设）。 */
+  const cur = current || loadDashboard();
+
+  /* 现存的实例按预设过滤：同 id 可能有多份（用户复制过模块），全部保留。 */
+  const instances = cur.instances.filter((i) => keep.has(i.id));
+  const have = new Set(instances.map((i) => i.key));
+
+  /* 预设里有、但用户面板上还没有的模块：从默认布局里补进来。
+     每个 id 只补一份（复制出来的多份由用户自己决定）。 */
+  const presentIds = new Set(instances.map((i) => i.id));
+  for (const inst of base.instances) {
+    if (!keep.has(inst.id) || presentIds.has(inst.id)) continue;
+    instances.push(inst);
+    have.add(inst.key);
+    presentIds.add(inst.id);
   }
+
+  const layouts: Layouts = {};
+  const bps = Object.keys(BREAKPOINTS);
+  for (const bp of bps) {
+    const kept = (cur.layouts[bp] || []).filter((it) => have.has(it.i)).map((it) => ({ ...it }));
+    const keptKeys = new Set(kept.map((it) => it.i));
+    /* 新补进来的模块接在现有内容最底部，避免插到中间把别人挤走。 */
+    let bottomY = 0;
+    for (const it of kept) bottomY = Math.max(bottomY, it.y + it.h);
+    for (const inst of instances) {
+      if (keptKeys.has(inst.key)) continue;
+      const src = (base.layouts[bp] || []).find((it) => it.i === inst.key);
+      const def = MODULE_MAP.get(inst.id)!;
+      const item = src ? { ...src } : instanceItem(inst.key, def, bottomY);
+      item.i = inst.key;
+      item.y = bottomY;
+      bottomY += item.h;
+      kept.push(item);
+    }
+    layouts[bp] = kept;
+  }
+
   const s: DashboardState = { instances, layouts };
+  if (cur.locked) s.locked = true;
+  if (cur.tilt) s.tilt = true;
   saveDashboard(s);
   return s;
 }

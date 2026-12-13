@@ -848,7 +848,9 @@ export function OverviewPage({
   );
 
   const usePreset = useCallback((p: PresetId) => {
-    setDash(applyPreset(p));
+    /* 把内存里的 dash 传进去：applyPreset 需要「当前面板长什么样」才能保住
+       用户已经摆好的位置，而 localStorage 可能是上一次 layoutChange 才写的。 */
+    setDash((prev) => applyPreset(p, prev));
     setManageOpen(false);
   }, []);
 

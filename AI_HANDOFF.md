@@ -7246,6 +7246,266 @@ w440 … w1440 全部：hh[55] cut[] hc[] sc[] asym[]
   `minTop`/`maxBottom` 与正文框的差。
 - PowerShell 里含中文和正则的 `python -c` 会被 GBK 破坏 → 一律写 `.py` 文件再跑。
 
+## 4.68 存档覆盖代码：`minW`/`minH` 与「点预设就丢布局」（优先级 1 布局连续性）
+
+这一轮不是「某个像素不对」，而是**两次「改了没反应」**。两个缺陷同一个形状：
+**代码里算出来的结论被存档里的旧值盖住了。**
+
+### 4.68.1 缺陷一：`sanitize()` 把存档里的 minW/minH 原样保留
+
+排查起点是 `dashboard.ts` 里那条历史注释：
+
+> kpi 缩到 6 栅格（354px）时会掉成 2 列、内容自然高约 256px（14 单位）。
+> 但它的默认 h 只有 10（180px…），minH 一旦抬到 14 就会盖过默认 h，所以这里维持 12
+
+而 §4.63 把 KPI 改成固定 5 列之后，这个前提**已经不成立了**（窄卡反而更矮，
+519/440 档正文都是 123/123 零滚动）。于是把 `MODULES` 里 kpi 的 `minH` 从 12 调到 10。
+
+改完在浏览器里量 localStorage：
+
+```json
+"kpi-2": { "h": 10, "minH": 12, ... }
+```
+
+**存档里还是 12。** 继续往下追，链路是这样的：
+
+| 环节 | 事实 |
+|---|---|
+| RGL `GridItem` | `const effectiveLayoutItem = layoutItem ?? { ...minW, minH ... }` |
+| 也就是说 | **`layoutItem` 的优先级高于组件 props 里传的 `minW`/`minH`** |
+| `layoutItem` 从哪来 | `layouts` state → `sanitize()` 的 `({ ...it })` |
+| 结论 | 代码里改 `MODULES[].minH` 只对**新用户**（或清过 localStorage）生效 |
+
+老用户的实际体验：kpi 卡是 180px（h=10），但只要拖动一下高度，RGL 的
+`minMaxSize.constrainSize` 立刻用 `clamp(h, minH, maxH)` 把它**硬顶到 218px**
+（minH=12 → 12×9+11×10 = 218）。**一拖就跳 38px**，正是「缩小放大很别扭」的又一层。
+
+**判据（写进方法论）**：一个字段该由代码定还是由用户定，看它是**结论**还是**偏好**。
+
+| 字段 | 性质 | 归属 |
+|---|---|---|
+| `x` / `y` / `w` / `h` | 用户摆的位置和大小 | 用户偏好 → 存档说了算 |
+| `minW` / `minH` | 「内容在最小尺寸下装得下」的推算结果 | 代码结论 → 代码说了算 |
+| `maxW` / `maxH` | 同上（目前未启用） | 代码结论 |
+
+`minH` 从来不是用户能编辑的东西（UI 里没有输入框），它只是**实现细节漏进了存档**。
+一旦它进了存档，就变成了「代码改了但老用户永远看不到」的隐形版本漂移。
+
+**改法**（`desktop/src/lib/dashboard.ts::sanitize`）：
+
+```ts
+/**
+ * 存档里的 minW / minH 一律以代码为准，不保留存档值。
+ *
+ * 这两个值是「内容在最小尺寸下装得下」的**代码侧结论**（见 MODULES 上方的推算注释），
+ * 不是用户偏好 —— 用户能改的是 x/y/w/h。早先这里 {...it} 原样保留，导致
+ * MODULES 里改了 minH 对老存档**完全不生效**：RGL 的 layoutItem 优先级高于
+ * 组件 props 里传的 minH，所以「kpi 的 minH 从 12 改成 10」只对新用户有效，
+ * 老用户一拖还是 180px 被硬顶到 218px。这也是「调了没反应」类反馈的典型来源。
+ */
+const idByKey = new Map(instances.map((i) => [i.key, i.id] as const));
+const layouts: Layouts = {};
+for (const [bp, list] of Object.entries(raw.layouts || {})) {
+  if (!Array.isArray(list)) continue;
+  layouts[bp] = (list as LayoutItem[])
+    .filter((it) => keys.has(it.i))
+    .map((it) => {
+      const def = MODULE_MAP.get(idByKey.get(it.i) as ModuleId);
+      const next: LayoutItem = { ...it };
+      if (def) {
+        next.minW = def.minW;
+        next.minH = def.minH;
+      }
+      return next;
+    });
+}
+```
+
+注意 `idByKey` 是**实例 key → 模块 id** 的映射，不是直接用 `it.i` 查 `MODULE_MAP`。
+同一个模块可以被添加多次（key 形如 `kpi-2`），它们的 `minW`/`minH` 都该取
+同一个 `MODULES` 定义，但 key 本身不等于 id。
+
+### 4.68.2 派生问题：sanitize 只改内存，磁盘永远是脏的
+
+`sanitize()` 在 `loadDashboard()` 里跑，改写的是返回的对象。如果**不回写**，
+每次启动都是「读旧值 → 内存改正 → 不落盘」——界面是对的，但用任何工具
+（包括 DevTools 的 Application 面板、或未来的导入导出功能）读存档都会看到过期的
+`minW`/`minH`，用户以为「没生效」。
+
+`loadDashboard()` 的 v5 分支补上按需回写：
+
+```ts
+const v5 = localStorage.getItem(LS_KEY);
+if (v5) {
+  try {
+    const parsed = JSON.parse(v5) as Partial<DashboardState>;
+    const state = sanitize(parsed);
+    /* sanitize 会把存档里的 minW/minH 重写成代码侧的最新值（见其注释），
+       但**不回写的话下一次启动还是旧值**，只是又被重写一遍——内存里对，
+       磁盘上永远是脏的，用别的工具读存档会看到过期的 minW/minH。
+       这里只在确实有差异时写回一次，避免每次启动都白写一遍 localStorage。 */
+    try {
+      if (JSON.stringify(state) !== JSON.stringify(parsed)) saveDashboard(state);
+    } catch {
+      /* 写回失败不影响本次加载 */
+    }
+    return state;
+  } catch {
+    return defaultState();
+  }
+}
+```
+
+**为什么用 `JSON.stringify` 比对而不是逐字段 diff**：存档结构是纯 JSON（无函数、
+无循环引用），一次字符串化比手写 diff 便宜且不会漏字段；而且这段代码只在**启动时**
+跑一次，不在热路径上。**为什么要判断差异**：`saveDashboard` 里会触发
+`localStorage.setItem`（同步 I/O），每次启动都白写一遍没必要。
+
+验证（第一次 reload 后磁盘仍是 12，第二次 reload 后）：
+
+```
+kpi-2: minH=10 minW=6 h=10 w=12 y=10
+hero 10/6   traffic 13   health 17   tiers 15   hot 20
+calls 12    connect 14   checkinCal 12   modelRank 13   failRank 13
+ops 12/6    freeQuota 15   cost 15
+```
+
+14 个键的 `minW`/`minH` 全部与 `MODULES` 一致。
+
+### 4.68.3 缺陷二：点一个预设，用户摆好的布局全丢
+
+`dashboard.ts` 里有四个预设（`ops` 运维视图 8 块 / `cost` 成本视图 6 块 /
+`minimal` 极简 2 块 / `full` 全部）。原实现：
+
+```ts
+const base = defaultState();
+const instances = base.instances.filter((i) => keep.has(i.id));
+const layouts = base.layouts;   // ← 默认布局的坐标
+```
+
+即**每次点预设都从默认布局重建**。用户花了十分钟把「最近调用」拖到右下角、
+把「模型热度」拉宽，只想临时切到运维视图看一眼，一点预设——位置尺寸全没了，
+切回 `full` 也回不到自己那份。这是纯粹的**用户工作丢失**。
+
+**新实现**：签名加 `current?: DashboardState`，把「当前面板长什么样」显式传进来。
+
+```ts
+export function applyPreset(preset: PresetId, current?: DashboardState): DashboardState
+```
+
+三个关键决定：
+
+1. **用 `current` 参数而不是自己读 localStorage。** `dash` 是内存真源，
+   只有 `onLayoutChange` 之后才落盘。用户刚拖完立刻点预设，直接读盘会拿到
+   **上一次**的布局。调用点（`Overview.tsx`）本来就有 `setDash((prev) => ...)` 的
+   函数式更新，`prev` 就是最新内存值：
+   ```tsx
+   setDash((prev) => applyPreset(p, prev));
+   ```
+2. **保留下来的实例原样传 `x/y/w/h`**，只按预设的 `keep` 集合过滤。
+   同一个 id 的多份实例（用户加了两块「模型热度」）全部保留，不能按 id 去重。
+3. **新补进来的模块接在所有现存内容最下方**，不插到中间：
+   ```ts
+   let bottomY = 0;
+   for (const it of kept) bottomY = Math.max(bottomY, it.y + it.h);
+   for (const inst of instances) {
+     if (keptKeys.has(inst.key)) continue;
+     const item = src ? { ...src } : instanceItem(inst.key, def, bottomY);
+     item.i = inst.key; item.y = bottomY; bottomY += item.h; kept.push(item);
+   }
+   ```
+   如果按 `src` 里的默认 y 放，新模块会跟用户已经拖开的卡片**重叠**
+   （RGL 的 `preventCollision` 没开，会直接叠在一起）。接底部就不会撞。
+   `bottomY` 用累加而不是全部给同一个 y，同样的理由。
+
+`cur.locked` / `cur.tilt` 一并透传（这两个是顶层开关，与布局无关但属于面板状态）。
+
+### 4.68.4 顺带核对的几件事（本轮没改）
+
+**1. 动效时长全仓扫描**（`scan_durations.py`）——7 处「超长」全部是设计意图：
+
+| 位置 | 值 | 判读 |
+|---|---|---|
+| `index.css` `html[data-reduce-motion='1'] *` | `transition-duration: 0.001ms` | 减少动效的全局兜底，故意压到近似 0 |
+| `.fx-borderBeam` `fxBeam` | 4.5s | 循环扫光装饰，不是微交互 |
+| `.fx-marquee` `fxMarquee` | 9s | 跑马灯 |
+| `.fx-shimmer` `fxShimmer` | 5.5s | 光泽扫过 |
+| `.fx-aurora > span` | 22s / 26s / 30s | Hero 背景极光，三条错相位 |
+
+**所有真正的交互过渡都在 60–420ms**：微交互 160ms、tilt 320ms、spring 260ms、
+抽屉/弹窗 240–260ms、`rgEnter` 240ms。**没有需要修的。**
+
+**2. 版本号五处分布**（发版必查，`vercheck0213.py` 可复用）：
+
+```
+Cargo.toml                                 1 处
+Cargo.lock                                 6 处
+crates\gw-desktop\tauri.conf.json          1 处   ← 注意不是 desktop/src-tauri
+desktop\package.json                       1 处
+desktop\package-lock.json                  2 处
+```
+
+`README.md` 里**没有**版本号字样，发版不用改。`bump0212.py` 里带处数校验，
+作用是防止 `0.2.12` → `0.2.13` 时误伤 `tinyglobby ^0.2.11` 这类依赖版本号。
+
+**3. CI 工作流事实**（`.github/workflows/build.yml`，3481 B）：
+
+- `on.push` 同时监听 `branches: [main]` 与 `tags: ['v*']`，另有 `workflow_dispatch`。
+- **`paths-ignore` 只在 branch push / PR 上生效**，tag push 不评估 path 过滤 →
+  打 tag 必然跑完整构建（这是发版可靠的前提）。
+- `permissions: contents: write` 必须显式写，否则 `gh-release` 步骤 403。
+- 产物链：`npm ci` + `npm run build`（working-directory `desktop`）→
+  `cargo test --workspace --all-targets` → `cargo build --release --workspace` →
+  `tauri.cmd bundle -b nsis -c tauri.bundle.conf.json`（工作目录 `crates/gw-desktop`）→
+  收集 `relay-gateway.exe` / `gw-cli.exe` / `README.md` / 两个 `.bat` / Setup →
+  压 zip → upload-artifact → tag 时再附到 Release。
+
+### 4.68.5 验收
+
+- `cd desktop && npm run build` → **EXIT=0，`built in 5.39s`**；2252 modules；
+  `index-*.js` **370.45 kB**（gzip 110.01）；`index-*.css` 72.46 kB（gzip 13.67）；
+  charts 449.09 kB / grid 211.66 kB / icons 42.26 kB 均不变。
+- reload 后 14 块布局复测（`.rg-dash` 519px）：hero 519×180 y138、kpi 519×180 y328、
+  traffic 298×370 y518 / health 209×370 y518、tiers 254×408 y898 / hot 253×408 y898、
+  calls 298×294 y1316 / connect 209×294 y1316、三块 165×332 y1620、
+  ops 519×218 y1962、freeQuota 254×294 y2190 / cost 253×294 y2190。`err: false`。
+- `gw-cli.exe check --listen 127.0.0.1:8799` → **`配置 OK：16532 组，3230 个模型名，入口密钥 已设置`**
+- `gw-cli.exe roundtrip --listen 127.0.0.1:8799` → **`往返差异 0 处`**
+  （Rust 本轮零改动，两关沿用基线）
+- 改动 2 个文件：`desktop/src/lib/dashboard.ts`（sanitize 重写 minW/minH、
+  loadDashboard 按需回写、applyPreset 保留布局、kpi minH 12→10）、
+  `desktop/src/pages/Overview.tsx`（`usePreset` 传 `prev`）。
+
+### 4.68.6 方法论：区分「代码结论」与「用户偏好」
+
+两个缺陷是同一句话的两次出现：**存档（持久化层）不应该保存由代码推导出来的值。**
+
+判据三步：
+
+1. 这个字段有 UI 能让用户改吗？没有 → 它不是偏好。
+2. 它的值是从别的信息**算**出来的吗（内容自然高度、容器宽度、格子数）？
+   是 → 它是结论，代码改了它就该跟着变。
+3. 持久化了它之后，代码侧的修改还能不能生效？不能 → 这是隐形版本漂移。
+
+同族的潜在目标（尚未出现，但值得记住）：`BREAKPOINTS` 派生出的断点名字符串、
+`rowHeight`、`margin`、模块的 `deps`。目前这些都没进存档，是对的；**以后也不该进**。
+
+第二个方法论是**「预设不是重置」**。用户对「预设」的心智模型是「换一套可见集合」，
+不是「把面板恢复出厂设置」。凡是名字叫 preset / template / theme 的操作，
+默认都该是**保留用户的手工调整**，只改它名字承诺的那一维。
+真要恢复出厂，那是「重置」按钮的事，不该挂在预设上。
+
+### 4.68.7 工具坑
+
+- PowerShell 里带反斜杠转义的中文 `python -c` 会报
+  `SyntaxError: unterminated string literal` → 一律写 `.py` 文件再跑。
+- **验证 localStorage 改动要 reload 两次**：第一次 `sanitize()` 只改内存，
+  要等它按需回写后，第二次 reload 读到的才是磁盘新值。只看第一次会以为没生效。
+- 量布局回归不要记绝对坐标（`getBoundingClientRect().top` 受滚动位置影响），
+  记 `w × h` 与相对顺序。
+- `browser.evaluate` 里能用 `new Promise(res => setTimeout(res, 2800))` 等布局稳定，
+  但整个 evaluate 有 60s 上限；11 档扫描要拆成多次调用。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
