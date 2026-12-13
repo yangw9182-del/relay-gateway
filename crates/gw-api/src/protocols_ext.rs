@@ -252,6 +252,48 @@ pub async fn realtime_or_responses_ws(
     ws.on_upgrade(move |socket| handle_ws_session(ctx, auth_tok, hdr_clone, socket))
 }
 
+/// Realtime WS 会话最多保留多少轮上下文消息（user/assistant 各算一条）。
+/// 这条连接可能挂一整天，历史必须封顶，否则内存只涨不落。
+const HISTORY_CAP: usize = 64;
+
+/// Realtime WS 会话历史的总字符预算（约 512 KB 的 UTF-8 内容量级）。
+/// 条数封顶挡不住「一条消息就几 MB」的情况，所以再按体积收一次。
+/// 超预算时从最老的一条开始丢，直到落回预算内（至少留 1 条）。
+const HISTORY_CHAR_BUDGET: usize = 512 * 1024;
+
+/// 单轮回复累积文本的上限（字符数）。delta 本身照常转发给客户端，
+/// 这里只限制「服务端为了写进 history / response.completed 而攒的副本」，
+/// 避免坏上游无限吐字把进程撑爆。
+const MAX_ANSWER_CHARS: usize = 1024 * 1024;
+
+/// 单轮 tool_calls 的槽位数上限。上游 SSE 里的 `index` 字段是完全外来的数字，
+/// 直接 `tool_calls.resize(idx + 1, Value::Null)` 等于让远端指定本地分配多少个
+/// `serde_json::Value`（每个 ~40 字节 + 内容）。一个坏掉的上游吐 `index: 2^31`
+/// 就能把这次请求直接 OOM 掉。64 个并行工具调用已经远超任何真实场景。
+const MAX_TOOL_CALL_SLOTS: usize = 64;
+
+/// 把 Realtime 会话历史收进上限：先按条数，再按总字符量。
+/// 两处调用（`conversation.item.create` 与 `response.create` 收尾），
+/// 因为客户端可以不发 `response.create` 而只拼命发 `conversation.item.create`，
+/// 那条路径同样能把内存撑爆。
+fn trim_history(history: &mut Vec<Value>) {
+    if history.len() > HISTORY_CAP {
+        let drop_n = history.len() - HISTORY_CAP;
+        history.drain(..drop_n);
+    }
+    let mut chars: usize = history
+        .iter()
+        .map(|m| m.get("content").and_then(Value::as_str).map_or(0, str::len))
+        .sum();
+    while chars > HISTORY_CHAR_BUDGET && history.len() > 1 {
+        if let Some(old) = history.first() {
+            chars = chars
+                .saturating_sub(old.get("content").and_then(Value::as_str).map_or(0, str::len));
+        }
+        history.remove(0);
+    }
+}
+
 async fn handle_ws_session(ctx: Ctx, _auth_tok: String, headers: HeaderMap, mut socket: WebSocket) {
     let sess_id = format!("sess_{}", gw_runtime::extra_providers::uuid_v4_hyphenated());
     let _ = socket
@@ -293,6 +335,7 @@ async fn handle_ws_session(ctx: Ctx, _auth_tok: String, headers: HeaderMap, mut 
                         .unwrap_or("");
                     if !content.is_empty() {
                         history.push(json!({"role": role, "content": content}));
+                        trim_history(&mut history);
                     }
                 }
             }
@@ -399,7 +442,13 @@ async fn handle_ws_session(ctx: Ctx, _auth_tok: String, headers: HeaderMap, mut 
                                     ))
                                     .await;
                             }
-                            answer.push_str(txt);
+                            // 与 history 同理：这里也在攒整段回复。正常上游受 max_tokens 约束，
+                            // 但坏掉的上游（或永远不收尾的流）能让它一直涨。攒到上限就不再追加，
+                            // 仍然照常把 delta 转发给客户端 —— 转发不受影响，只是最终
+                            // response.completed 里的文本会被截断（总比把进程吃爆好）。
+                            if answer.len() < MAX_ANSWER_CHARS {
+                                answer.push_str(txt);
+                            }
                             let _ = $sock
                                 .send(WsMsg::Text(
                                     json!({
@@ -441,6 +490,10 @@ async fn handle_ws_session(ctx: Ctx, _auth_tok: String, headers: HeaderMap, mut 
                                 for tc in tcs {
                                     if let Some(idx) = tc.get("index").and_then(Value::as_u64) {
                                         let i = idx as usize;
+                                        // 外来 index 必须夹住，见 MAX_TOOL_CALL_SLOTS 的说明。
+                                        if i >= MAX_TOOL_CALL_SLOTS {
+                                            continue;
+                                        }
                                         if tool_calls.len() <= i {
                                             tool_calls.resize(i + 1, Value::Null);
                                         }
@@ -467,6 +520,13 @@ async fn handle_ws_session(ctx: Ctx, _auth_tok: String, headers: HeaderMap, mut 
                                 }
                             }
                         }
+                        if buf.overflowed() {
+                            // 上游连续吐不带分隔符的巨型事件时，缓冲会一直涨到把进程吃穿。
+                            // SseBuffer 自带 max_event（1 MiB）就是防这个的，但这里原先没有
+                            // 检查（relay.rs 的 SSE 转发有），于是这条 WS 会话成了唯一漏点。
+                            // 丢半截垃圾继续读，与 relay.rs 的处理保持一致。
+                            let _ = buf.take_rest();
+                        }
                     }
                     // 少数站最后一个事件不带空行（未收到 [DONE] 时才需要兜底）
                     if !upstream_done {
@@ -491,7 +551,8 @@ async fn handle_ws_session(ctx: Ctx, _auth_tok: String, headers: HeaderMap, mut 
                         .unwrap_or("");
                     emit_delta!(socket, txt);
                     if let Some(tcs) = v.pointer("/choices/0/message/tool_calls").and_then(Value::as_array) {
-                        tool_calls = tcs.clone();
+                        // 与 SSE 分支保持同一口径：只取前 MAX_TOOL_CALL_SLOTS 个。
+                        tool_calls = tcs.iter().take(MAX_TOOL_CALL_SLOTS).cloned().collect();
                     }
                     finish_reason = v
                         .pointer("/choices/0/finish_reason")
@@ -503,6 +564,10 @@ async fn handle_ws_session(ctx: Ctx, _auth_tok: String, headers: HeaderMap, mut 
                 if !answer.is_empty() {
                     history.push(json!({"role": "assistant", "content": answer.clone()}));
                 }
+                // 会话历史封顶：这是一条长连接，客户端可以一直发 conversation.item.create
+                // 或 response.create。不设上限的话，一个长时间挂着的 Realtime 会话会把整段
+                // 对话（连同每轮 assistant 回复）永久留在内存里，连接不断、内存不还。
+                trim_history(&mut history);
                 if item_open {
                     let _ = socket
                         .send(WsMsg::Text(

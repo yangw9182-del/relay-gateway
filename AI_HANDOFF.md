@@ -4498,6 +4498,193 @@ Settings 是纯静态配置表单；Subscriptions 每个 provider 卡自己有�
   含 `$` 的正则（如 `\$HOME`）在 PowerShell 里会被展开成路径，必须在单引号或 Python 里写。
 - Python `print` 到 `| Select-Object -First N` 提前关管道会抛 `BrokenPipeError`，无害。
 
+## 4.54 Realtime WS 会话四处无上限内存增长（优先级 4 功耗 / 3 健壮性）
+
+§4.53 把全仓 `unwrap` / `let _ =` / 三态 / 泄漏扫完之后，还剩一处没细看的：
+`crates/gw-api/src/protocols_ext.rs` 里的 `handle_ws_session`（OpenAI Realtime 协议的
+WebSocket 转发，路由 `/v1/realtime` 与 `GET /v1/responses`）。这是一条**长连接**，
+而这个函数里攒了四个**只增不减**的东西。四处都在同一条代码路径上，一次改完。
+
+### 4.54.1 `history` 无封顶：连接挂着内存就不还
+
+```rust
+let mut history: Vec<Value> = Vec::new();
+// ...
+"conversation.item.create" => { /* history.push(...) */ }
+"response.create" => { /* history.push(assistant 回复) */ }
+```
+
+每轮对话（用户消息 + assistant 回复）都进 history，而 history 是下一次请求的上下文
+（`let mut msgs = history.clone();`）。设计上没问题，**问题是没有上限**：
+客户端可以一条 WS 连接挂一整天，发上万轮；每轮的 assistant 回复还带着完整文本。
+连接不断，这个 `Vec` 就永远不释放——这是唯一一处「生命周期等于连接长度」的内存。
+
+**只按条数封顶是不够的。** 一条消息本身就可能几 MB（用户贴一整段日志或代码），
+64 条照样能撑到几百 MB。所以做了两级：
+
+```rust
+const HISTORY_CAP: usize = 64;                    // 最多保留多少条
+const HISTORY_CHAR_BUDGET: usize = 512 * 1024;    // 总字符预算约 512 KB
+
+fn trim_history(history: &mut Vec<Value>) {
+    if history.len() > HISTORY_CAP {
+        let drop_n = history.len() - HISTORY_CAP;
+        history.drain(..drop_n);
+    }
+    let mut chars: usize = history
+        .iter()
+        .map(|m| m.get("content").and_then(Value::as_str).map_or(0, str::len))
+        .sum();
+    while chars > HISTORY_CHAR_BUDGET && history.len() > 1 {
+        if let Some(old) = history.first() {
+            chars = chars
+                .saturating_sub(old.get("content").and_then(Value::as_str).map_or(0, str::len));
+        }
+        history.remove(0);
+    }
+}
+```
+
+三个细节：
+
+1. **两处调用点都要加**。`conversation.item.create` 分支 push 之后加一次，
+   `response.create` 收尾 push assistant 之后加一次。只加后一处是不够的——
+   客户端完全可以只发 `conversation.item.create` 而不发 `response.create`，
+   那条路径同样能把内存撑爆。
+2. **体积收缩至少留 1 条**（`history.len() > 1`）。只剩一条超预算的消息时不丢，
+   否则「上下文里什么都没有」比「上下文里有一段超长内容」更糟。
+3. `chars` 用 `saturating_sub`。条数先收缩过一轮，字符统计与后续逐条扣减之间
+   理论上可能有偏差，饱和减法保证不会下溢 panic。
+
+### 4.54.2 `answer` 累积无上限：delta 照转，副本封顶
+
+```rust
+macro_rules! emit_delta {
+    ($sock:expr, $txt:expr) => {{
+        let txt: &str = $txt;
+        if !txt.is_empty() {
+            // ...
+            answer.push_str(txt);        // ← 无上限
+```
+
+`answer` 是服务端为了两件事攒的副本：写进 history，以及 `response.completed` 事件里
+返回完整文本。正常上游受 `max_tokens` 约束，但**坏掉的上游 / 永不收尾的流**可以一直吐。
+
+```rust
+const MAX_ANSWER_CHARS: usize = 1024 * 1024;
+
+if answer.len() < MAX_ANSWER_CHARS {
+    answer.push_str(txt);
+}
+```
+
+**关键点：这只截断服务端副本，不影响转发。** 下面那条 `socket.send(...output_text.delta...)`
+是无条件执行的，跟 `answer` 的长度判断无关，客户端收到的流一个字不少。代价只是
+`response.completed` 里的完整文本可能被截断——这比把进程吃爆要好得多，而且是
+「已经流式收到全部内容的客户端本来也不需要这个完整副本」的场景。
+
+### 4.54.3 外来 `index` 直接决定本地分配量：一个 OOM 向量
+
+```rust
+if let Some(idx) = tc.get("index").and_then(Value::as_u64) {
+    let i = idx as usize;
+    if tool_calls.len() <= i {
+        tool_calls.resize(i + 1, Value::Null);    // ← 外来数字直接决定分配
+    }
+```
+
+`index` 来自上游 SSE 的 JSON，是**完全不可信的外部数字**。`serde_json::Value` 每个
+约 40 字节起步（加内容更多），一个坏掉或恶意的上游吐 `index: 2147483647`，
+`resize` 会立刻申请 2G 个 `Value`，直接 OOM 掉整个网关进程——而这条路径后面还有
+`tool_calls.insert(i, ...)`，同样是按外来 index 定位。
+
+```rust
+const MAX_TOOL_CALL_SLOTS: usize = 64;   // 64 个并行工具调用远超任何真实场景
+
+let i = idx as usize;
+if i >= MAX_TOOL_CALL_SLOTS {
+    continue;      // 越界的增量直接丢，不影响其它槽位
+}
+```
+
+非流式分支（`/choices/0/message/tool_calls`）也统一口径：
+`tool_calls = tcs.iter().take(MAX_TOOL_CALL_SLOTS).cloned().collect();`
+原来是 `tcs.clone()`——虽然数组长度受响应体大小约束，但既然同一条链路上已经定了
+「最多 64 个槽位」，两处口径不一致只会让后来的人困惑。
+
+### 4.54.4 SSE 分支漏了 `overflowed()` 检查：`relay.rs` 有，这里没有
+
+`gw-protocol/src/sse.rs` 的 `SseBuffer` 自带 `max_event = 1 << 20`（1 MiB）保护和
+`overflowed()` 判定。`relay.rs:267` 用了：
+
+```rust
+if s.sse.overflowed() { /* 丢半截垃圾继续读 */ }
+```
+
+但 `protocols_ext.rs` 的 SSE 读取循环里**只调 `next_event()`，从不检查溢出**。
+后果：上游持续吐不带 `\n\n` 分隔符的字节时，`buf` 底层的 `Vec<u8>` 会一路涨到
+把进程吃穿——`max_event` 这个保护形同虚设，因为没人去问它。
+
+```rust
+if buf.overflowed() {
+    // 丢半截垃圾继续读，与 relay.rs 的处理保持一致。
+    let _ = buf.take_rest();
+}
+```
+
+用 `take_rest()` 而不是 `clear()`：`take_rest()` 在缓冲区里已有完整事件时会先返回它，
+语义上更接近「把能解析的解析掉、剩下的丢掉」，与 `relay.rs` 完全对齐。
+
+### 4.54.5 判定为「不改」的一处：`audio_passthrough`
+
+```rust
+let resp = client.request(...).send().await?;
+let bytes = resp.bytes().await.unwrap_or_default();
+```
+
+这里是全量缓冲（reqwest 默认不设 body 上限）。看起来和上面四处同类，但**不修**：
+音频 TTS/STT 的响应体由请求本身决定（`/v1/audio/speech` 的输入文本 + voice 参数
+就决定了输出大小上界），而且要原样转发完整二进制——这是转发语义要求的，不是攒副本。
+真要防的话应该在上游侧限制（`Content-Length` / 超时），而不是在转发层截断音频。
+记录在此，避免后续审计重复讨论。
+
+### 4.54.6 改完的对称性检查
+
+这四处有个共同特征：**都是「服务端为了自己的用途攒的东西」，不是客户端直接要的东西**。
+判断标准可以复用：
+
+| 攒的东西 | 用途 | 客户端是否需要完整的？ | 处理 |
+|---|---|---|---|
+| `history` | 下一轮上下文 | 否，最近若干轮足够 | 条数 + 体积双封顶 |
+| `answer` | `response.completed` 的完整文本 | 否，已经流式收过 | 副本封顶，转发不受影响 |
+| `tool_calls` | 组装最终消息 | 否，64 个并行调用不现实 | 外来 index 夹住 |
+| `SseBuffer.buf` | 解析事件 | 否，超 1 MiB 的单事件本身是坏数据 | 复用既有 `overflowed()` |
+
+反过来，`audio_passthrough` 的缓冲**是**客户端要的，所以不封顶。
+
+### 4.54.7 验收
+
+- `cargo test -p gw-api -p gw-protocol` → **50 passed / 0 failed** + **23 passed / 0 failed**，EXIT=0
+- `cargo clippy --workspace --all-targets` → `Finished dev profile in 15.07s`，EXIT=0
+  （`protocols_ext.rs` 零告警；仅 `gw-cli` example `ckablate` 的既有 `CfgE` dead_code 5 条，历史遗留）
+- `gw-cli check --listen 127.0.0.1:8799` → **`配置 OK：16532 组，3230 个模型名，入口密钥 已设置`**
+- `gw-cli roundtrip --listen 127.0.0.1:8799` → **`往返差异 0 处`**
+
+改动文件：仅 `crates/gw-api/src/protocols_ext.rs`（新增 4 个常量 + `trim_history()`，
+`handle_ws_session` 内 5 处调用点）。
+
+### 4.54.8 方法论备注：为什么这四处能留到 §4.54 才被发现
+
+§4.53 的扫查方式是「按关键词 grep」（`unwrap` / `let _ =` / `catch` / `setInterval`），
+而这四处**一个关键词都不命中**——它们都是“正常代码”，`push`、`resize`、`clone`、
+`next_event()`，语法上完全正确，clippy 也不报。只有当问题被重新表述为
+**「这条长连接活多久，什么东西会跟着活多久」** 时才显形。
+
+所以后续若要继续找同类问题，值得用的问法是：
+- 「哪些结构体的生命周期等于连接/进程长度？」（`handle_ws_session`、`SseBuffer`、各种 `Mutex<Vec<_>>` 缓存）
+- 「哪些容量是由外部输入直接决定的？」（`resize(外来 index)`、`Vec::with_capacity(外来 len)`）
+- 「哪些 `while let Some(x) = stream.next()` 循环里没检查累积量？」
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
