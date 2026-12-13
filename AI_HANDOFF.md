@@ -8857,6 +8857,110 @@ Tauri 的 `minWidth: 960` 不会出现。
   只是现在悬停能看到全文了。彻底解法是容器查询 + `ch` 单位，改动面太大，
   留待统一处理。
 
+## 4.79 最小窗口 960 下 KPI 五联卡只剩「标签 + 数字」——根因是 padding 的 cqi 参照错了
+
+### 4.79.1 现象
+
+Tauri 的 `minWidth` 是 960（`crates/gw-desktop/tauri.conf.json`），这是唯一
+需要兜住的底线窗口。可直到这一节之前，**960 下五张 KPI 卡只剩标题和数字**，
+图标、`/ 分母`、说明文字全没了，看着就是「五个彩色标签」，也就是用户说的
+「像搭积木」。
+
+### 4.79.2 根因一：卡片的 padding 用 cqi，但 cqi 量不到卡片自己
+
+`.rg-dash .rg-fluid-card` 的 padding 是
+
+```css
+padding: clamp(9px, 3.4cqi, 15px) clamp(11px, 4cqi, 17px);
+```
+
+而 `.rg-fluid-card` 自己带着 `container-type: inline-size`（来自 `index.css`）。
+**容器查询单位 cqi 只能参照祖先容器**，元素无法量到自己，所以这里参照的一直是
+`.react-grid-item`（440~1200px）——`4cqi` 换算出来永远大于 17px，被 clamp 上限
+截断。于是无论卡片多窄，左右永远是 17px。
+
+960 窗口实测：`aside 224 / main 736 / .react-grid-layout 679 / grid 657.4 /
+card 123.5`。左右 17px 在 123.5px 的卡上吃掉 34px（**27%**），正文只剩 89px。
+
+### 4.79.3 根因二：132px 档把说明文字整块收掉
+
+`@container (max-width: 132px)` 原本把 `.rg-fluid-hint`、`.rg-fluid-icon`、
+`.rg-fluid-den` 全部 `display: none`。因为正文被 padding 挤到 89px，这条规则
+**必然命中**，于是卡片就只剩两行。
+
+顺带订正一个流传了两节的**误判**：早先判断「说明文字折两行会把 KPI 正文顶出
+滚动条」，但实测 960 下 `clientHeight 102 / scrollHeight 122` 的 20px 溢出
+**来自装饰用的 `.fx-aurora`**（绝对定位、高 142px、比卡还高），卡片本身
+`overflow-hidden`，根本不会出滚动条。所以说明文字是可以留一行的。
+
+### 4.79.4 修法（`desktop/src/pages/Overview.tsx`）
+
+1. `.rg-dash .kpi-grid` 也加 `container-type: inline-size` —— 让卡片的 padding
+   有**网格**这一级祖先可参照。卡片内部字号的最近容器仍是卡片自己，不受影响。
+2. 新增 `@container (max-width: 720px)` 档：卡片左右 padding 收到 **11px**。
+   960 下正文 88 → **100px**，图标与分母就能装回去了。
+3. 132px 档只收 `icon` 与 `den`，`hint` 改成 `-webkit-line-clamp: 1` 单行省略；
+   另加 `@container (max-width: 92px)` 才真的把 `hint` 收掉（例如用户把 KPI
+   卡拖成 4 列这种极端情况）。
+
+### 4.79.5 顺带收口 960 窗口下的表格横向滚动
+
+正文容器 960 下是 **677.6px**（此前只按 709px 验过 700px 表格，偏乐观）。
+三张表仍有 6~18px 溢出，本轮一起归零：
+
+| 页面 | 改前 | 改后 |
+| --- | --- | --- |
+| 账号运维 | 683.3（溢 5.7） | **671.3** |
+| 可用模型 | 687（溢 9.4） | **669** |
+| 代理出口池 | 677 | 677（-0.7） |
+
+- `Accounts.tsx`：名字按钮 `max-w-[142px]` → `max-w-[130px]`，内层
+  `max-w-[112px]`。
+- `Models.tsx`：首列 `max-w-[258px]` → `max-w-[248px]`；「绑定账号」「成功率」
+  `px-3.5` → `px-3`；末列 `px-4` → `px-3`。
+
+### 4.79.6 验证方法（重要：这是唯一能拿到真实 960/1340 布局的通道）
+
+浏览器标签页视口只有 428×678 / dpr 1.25，`document.documentElement.style.zoom`
+改不动布局宽度，`browser.navigate` 到自建 frame.html 会被 SPA history fallback
+吃掉。**唯一可靠做法是在 SPA 页内注入同源 iframe**：
+
+```js
+document.body.innerHTML = '';
+const f = document.createElement('iframe');
+f.style.cssText = 'width:960px;height:860px;border:0;display:block';
+f.src = location.href;
+document.body.appendChild(f);
+await new Promise(r => setTimeout(r, 4500));
+const d = f.contentDocument, w = f.contentWindow;   // 同源，可全访问
+```
+
+换宽度就 `f.style.width = '1340px'`，并且**要给 RGL 2200~3000ms 重排**
+（400ms 读到的还是旧布局）。注意注入后 `browser.reload` 会丢掉探针。
+
+实测结果：
+
+- 窗口宽度 → 卡宽：960~1105 → 123.5；1200~1340 → 152.5；1420~1520 →
+  181.7；1720 → 199.5；1920 → 235.5。
+- `padL`：`gridW ≤ 720` 时 11px，否则 17px。
+- 五张卡的 label / num / hint **全档位零截断**，960 下正文 100px、slack 15.9px。
+- 表格在 677.6px 容器下：账号运维 671.3、可用模型 669、代理出口池 677、
+  接入站点 668.8、签到中心两表 668.8，**全部无横向滚动**。
+
+### 4.79.7 构建
+
+- `npm run build`：2254 modules / 15.53s / CSS **77.47 kB**（gzip 14.63）/
+  index JS **374.44 kB**（gzip 111.75）/ charts 449.09 kB 未变。
+- 内联 `<style>` 是 JS 模板字符串，`chkbt.py` 复查：`css block lines 77 .. 613 /
+  issues 0 / total lines 1272`（无反引号、无 `${`）。
+
+### 4.79.8 遗留
+
+- 说明文字的 132px / 92px 两档是按「标签+数字+一行说明」的最小可行宽度定的，
+  若之后 KPI 卡改成 2 列或 3 列宽布局，需要重测这两档。
+- 表格列宽依旧硬编码 `max-w-[Npx]`，拖宽卡片不会跟着变宽（悬停可读已
+  在 4.78 兜底）。彻底方案仍是容器查询 + `ch` 单位。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

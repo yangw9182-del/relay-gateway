@@ -200,7 +200,7 @@ export function ModelsPage({
                       key={r.key || r.model}
                       className="border-b border-hairline/45 transition last:border-b-0 hover:bg-elevated/55"
                     >
-                      <td className="max-w-[258px] px-3 py-2.5">
+                      <td className="max-w-[248px] px-3 py-2.5">
                         <div className="flex items-center gap-1.5">
                           <button
                             type="button"
@@ -242,10 +242,10 @@ export function ModelsPage({
                           )}
                         </div>
                       </td>
-                      <td className="px-3.5 py-2.5 text-right">
+                      <td className="px-3 py-2.5 text-right">
                         <Pill tone={al > 0 ? 'ok' : 'neutral'}>{fmtInt(al)}</Pill>
                       </td>
-                      <td className="px-3.5 py-2.5">
+                      <td className="px-3 py-2.5">
                         <div className="h-1.5 overflow-hidden rounded-full bg-elevated">
                           <div
                             className="h-full rounded-full bg-gradient-to-r from-sky-500 to-emerald-500"
@@ -253,7 +253,7 @@ export function ModelsPage({
                           />
                         </div>
                       </td>
-                      <td className="px-4 py-2 text-right">
+                      <td className="px-3 py-2 text-right">
                         <div className="inline-flex items-center justify-end gap-1.5">
                           {tr && (
                             <span

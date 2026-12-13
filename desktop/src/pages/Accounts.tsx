@@ -372,14 +372,16 @@ export function AccountsPage({
                         <button
                           type="button"
                           onClick={() => onInspect(r.gid)}
-                          className="group flex min-w-0 max-w-[142px] items-center gap-1 text-left"
+                          className="group flex min-w-0 max-w-[130px] items-center gap-1 text-left"
                         >
                           {/* 这两行原来都无宽度上限：站点名截到 160px，但账号名与
                               副标题是「一行完整文本」，长账号（实测 40+ 字符的 key 名）
-                              会把整列撑到 407px——9 列合计超出 709px 可用宽度 239px，
+                              会把整列撑到 407px——9 列合计超出可用宽度 239px，
                               表格因此横向滚动，右侧「健康度/绑定出口/操作」被推出视口。
-                              给出上限后整表回到可视区内（实测溢出 239 → 133）。 */}
-                          <div className="min-w-0 max-w-[124px]">
+                              §4.79 再收 12px：960 最小窗口下正文容器只有 677.6px，
+                              9 列实测 683.3px、还溢出 5.7px。收到 130 后 671.3px 归零，
+                              被截掉的账号名由 lib/auto-title.ts 悬停显示全文兜住。 */}
+                          <div className="min-w-0 max-w-[112px]">
                             <div className="flex items-center gap-1.5 font-semibold text-ink group-hover:text-sky-500">
                               <span className="truncate max-w-[62px]">{r.group_name}</span>
                               <span className="text-muted/60">/</span>

@@ -457,18 +457,6 @@ function useGridStyles() {
     padding-bottom: 4px;
   }
 }
-/* 极窄指标卡（688px 窗口下实测列宽 112px）里说明文字只剩一行的高度：
-   Tailwind 的 line-clamp-2 会把「启用 1.6 万 站 · 存活率 47%」折成两行，
-   单卡高 101 -> 114px，五张卡并排直接把 KPI 正文顶出 4px 滚动条。
-   收成单行后信息量损失极小（标题与数值完整），矮卡不再出现内部滚动。
-   132px 阈值落在两档之间：688 档（112px）命中，1068 档（190px）不命中。 */
-@container (max-width: 132px) {
-  .rg-dash .rg-fluid-hint {
-    -webkit-line-clamp: 1;
-    line-clamp: 1;
-  }
-}
-
 /* —— KPI 五联卡：列数固定、密度按容器宽度连续收放 ——
    五项计数永远只有五张卡，所以列数写死 5 列（不再用 auto-fit 让宽度决定列数）。
    早先 auto-fit + minmax(clamp(92px,...)) 在默认 519px 宽下只排得下 4 列，
@@ -487,14 +475,42 @@ function useGridStyles() {
   grid-auto-rows: 1fr;
   height: 100%;
   align-content: center;
+  /* §4.79：网格本身也设成查询容器，专门给**卡片自己的 padding** 用。
+     cqi 只能参照祖先容器、量不到自己：卡片自己是容器，所以它的 padding
+     一直取的是模块（.react-grid-item，440~1200px）的 4cqi —— 换算出来
+     永远大于 17px 的上限，于是无论卡片多窄，左右永远是 17px。
+     960 最小窗口下五张卡各 123px 宽，左右 padding 就吃掉 34px（27%），
+     正文只剩 89px，图标 / 分母 / 说明全被下面那条 132px 规则收掉。
+     卡片内部字号不受影响：那些元素的最近容器仍是卡片自己。 */
+  container-type: inline-size;
 }
-/* 132px 以下：说明文字整块收掉（两行折行是滚动条的直接原因），
-   图标与「/ 分母」也一并让位——「7,747 / 1.7 万」在 76px 卡宽里必然被截。
-   数值本身始终完整，所以信息密度是「先删修饰、保数字」。 */
+/* 网格窄时（960 最小窗口：网格 657px、每卡 123.5px）把左右内边距从 17px 收到 11px。
+   卡片本职是「一屏五行数据」，123.5px 里吃掉 34px 边距只剩 88px 正文，
+   标题和说明都要折行或截断；收到 11px 后正文 101px，标题「启用站点」一行放得下。
+   注意这条必须挂在网格（祖先容器）上、作用于卡片：卡片自己也是容器，
+   容器查询查不到自己，只能由祖先网格的宽度来分档。 */
+@container (max-width: 720px) {
+  .rg-dash .kpi-grid .rg-fluid-card {
+    padding-left: 11px;
+    padding-right: 11px;
+  }
+}
+/* 132px 以下：图标与「/ 分母」让位——「7,747 / 1.7 万」在 76px 卡宽里必然被截。
+   说明文字**不整块收掉**，而是压成单行/双行 + 省略号：早先收掉的理由是
+   「两行折行会把 KPI 正文顶出滚动条」，但实测那个 scrollHeight 溢出 20px
+   来自装饰用的 .fx-aurora（绝对定位、比卡还高），卡片本身 overflow-hidden
+   根本不出滚动条。说明文字留一行，卡片才不至于只剩「标签 + 数字」两行。
+   实测（960 最小窗口，卡 123.5px / 正文 100px）：line-clamp:2 时五张卡
+   slack 最小 3px，刚好装下；92px 以下（例如把 KPI 卡拖成 4 列）连单行也
+   放不下，才真正收掉。 */
 @container (max-width: 132px) {
-  .rg-dash .kpi-grid .rg-fluid-hint,
   .rg-dash .kpi-grid .rg-fluid-icon,
   .rg-dash .kpi-grid .rg-fluid-den {
+    display: none;
+  }
+}
+@container (max-width: 92px) {
+  .rg-dash .kpi-grid .rg-fluid-hint {
     display: none;
   }
 }
