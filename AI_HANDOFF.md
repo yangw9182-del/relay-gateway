@@ -5917,6 +5917,196 @@ tag 一定触发构建。注释里也明确写了这一点。
      —— 全仓 unwrap/expect 清查里唯一还留着的「活代码风格项」
      （实际不会 panic，但改它要动函数返回类型，属独立一轮）。
 
+## 4.61 「逐条落盘」这一族：批量导入 Key 无上限 + 订阅批量导入 N+1 写盘（优先级 3 扫 bug / 4 功耗）
+
+§4.54–§4.56 关掉的是「无上限增长」（内存里越攒越多的那种）。本轮换一个视角看同一件事的
+另一种形态：**不是内存涨，而是「每来一条就整份落一次盘」**。这种写法单次开销看起来很小
+（一个 JSON 文件几 KB），但它是 O(N) 次全文件序列化 + O(N) 次 rename，N 稍大就直接把控制台
+拖成幻灯片，而且在磁盘上留下一串中间态——中途失败就是「导了一半」。
+
+这轮两条线都属于这个族，一条在 `gw-api`（导入 Key），一条在 `gw-runtime`（导入订阅账号）。
+
+### 4.61.1 批量导入 Key 没有条数上限
+
+**调用链**：`POST /api/groups/import-bulk` → `admin.rs::groups_import_bulk` →
+`switcher::parse_bulk_clipboard_text(&body.text)` → **只有 `is_empty()` 一个判定** →
+逐条写进 `gateway_config.json`。
+
+为什么 2 MiB 的请求体能撑出灾难：
+
+| 环节 | 事实 |
+|---|---|
+| 请求体上限 | `lib.rs` 里**没有挂** `DefaultBodyLimit`，走 axum 0.8 `Json` 提取器的默认 **2 MiB** |
+| 解析正则 | `(?:sk-[A-Za-z0-9._-]{12,}\|AIza[0-9A-Za-z_-]{20,}\|sess-[A-Za-z0-9._-]{12,}\|ck_[A-Za-z0-9._-]{12,})` |
+| 2 MiB 能切出多少条 | 十几万条（每条最短 15 字节左右） |
+| 每条去哪 | `registry.mutate` = `snapshot().to_config()` → 闭包改 → `registry.replace(cfg)` |
+| `replace` 干什么 | `serde_json::to_vec_pretty(&cfg)` **整份序列化** + 与旧文件字节比对 + 组数腰斩防护 + 时间戳备份 `json.bak_rust_*` + temp+rename 原子写 |
+
+结论：一次粘贴就能把配置文件撑到几十 MB，**之后每一次开关任何东西都要整份克隆 + 序列化 + 写盘**，
+控制台卡几秒。这正是用户反复提的「卡」「功耗高」的真实来源之一——不是渲染，是 I/O。
+
+**改法：常量放 `switcher.rs`，判定放 handler。**
+
+```rust
+// crates/gw-api/src/switcher.rs，`BulkImportItem` 之后
+pub const MAX_BULK_ITEMS: usize = 500;
+```
+
+```rust
+// crates/gw-api/src/admin.rs::groups_import_bulk，`is_empty` 判定之后
+if items.len() > crate::switcher::MAX_BULK_ITEMS {
+    return api_error(
+        StatusCode::BAD_REQUEST,
+        "import_bulk",
+        format!(
+            "一次最多导入 {} 条 Key，本次识别到 {} 条，请分批粘贴",
+            crate::switcher::MAX_BULK_ITEMS,
+            items.len()
+        ),
+    );
+}
+```
+
+两个设计决定值得记：
+
+1. **拒绝而不是截断。** 截断看起来「更友好」，但用户会以为全都导进去了，
+   而少掉的那一半要等到某次调用失败才发现。返回 400 + 明确条数，用户立刻知道要分批。
+   `AdvancedPanels.tsx:704` 的 `catch` 已经是 `onToast(e?.message || '批量导入失败', 'bad')`，
+   所以后端 message 会直接显示，**前端一行都不用改**。
+2. **常量放 `switcher.rs`、判定放 handler。** `parse_bulk_clipboard_text` 保持
+   「你给多少就解析多少」的纯函数语义——它是被单测直接调用的，如果在里面偷偷截断，
+   单测就会开始测一个被篡改过的结果；而调用方也没法自己决定是拒绝还是截断。
+
+### 4.61.2 订阅账号批量导入是 N+1 次全文件写盘
+
+`crates/gw-runtime/src/subscriptions.rs::import_batch` 原来是：
+
+```rust
+for (pid, pcfg) in incoming.providers {
+    for acc in pcfg.accounts {
+        self.upsert_account(&pid, acc, auto_enable || pcfg.enabled)?;  // ← 每个账号一次
+        count += 1;
+    }
+}
+```
+
+而 `upsert_account` 每次都要：
+`load_or_read()`（拿读锁 + `clone()` 整份数据）→ 改 → `save_and_sync(data)`，其中
+`save_and_sync` = `create_dir_all` + `compute_any_enabled` + **`serde_json::to_string_pretty(整个 SubStoreFile)`**
++ 写 `.json.tmp` + `rename`（Windows 上 rename 失败还要 `remove_file` 再 rename）+ `any_enabled.store` + **重置内存 state**。
+
+即：导入 N 个账号 = **N 次全文件序列化 + N 次写盘 + N 次 rename + N 次 state 重置**。
+
+**改法：抽 `apply_upsert` + 新增 `upsert_many`，整份只落一次盘。**
+
+```rust
+/// 把单条账号并入 `data`：补 id、按需开池、按 `id || user_id || label` 合并、继承计数。
+fn apply_upsert(data: &mut SubStoreFile, provider: &str, mut acct: SubAccount, auto_enable: bool) -> SubAccount { /* 原 upsert_account 的合并体，逐字搬过来 */ }
+
+pub fn upsert_account(&self, provider: &str, acct: SubAccount, auto_enable: bool) -> Result<SubAccount, String> {
+    if provider_meta(provider).is_none() { return Err(format!("未知订阅反代池: {provider}")); }
+    let mut data = self.load_or_read();
+    let saved = Self::apply_upsert(&mut data, provider, acct, auto_enable);
+    self.save_and_sync(data)?;
+    Ok(saved)
+}
+
+fn upsert_many(&self, pairs: Vec<(String, SubAccount, bool)>) -> Result<usize, String> {
+    let mut data = self.load_or_read();
+    let mut count = 0usize;
+    for (pid, acct, auto_enable) in pairs {
+        if provider_meta(&pid).is_none() { continue; }
+        Self::apply_upsert(&mut data, &pid, acct, auto_enable);
+        count += 1;
+    }
+    if count == 0 { return Ok(0); }   // 一条都没进来：不要写盘
+    self.save_and_sync(data)?;
+    Ok(count)
+}
+```
+
+`import_batch` 变成「先过滤收集、再一次性写」：
+
+```rust
+let mut pairs: Vec<(String, SubAccount, bool)> = Vec::new();
+for (pid, pcfg) in incoming.providers {
+    if provider_meta(&pid).is_none() { continue; }
+    let enable = auto_enable || pcfg.enabled;
+    for acc in pcfg.accounts {
+        if acc.access_token.trim().is_empty() { continue; }
+        pairs.push((pid.clone(), acc, enable));
+    }
+}
+self.upsert_many(pairs)
+```
+
+三个关键点：
+
+1. **必须把合并体抽成 `apply_upsert`，而不是在两处各写一遍。** 合并规则是
+   `a.id == acct.id || user_id 相同 || label 相同`，命中后要继承 `ok_count` / `fail_count`
+   并沿用 existing 的 id。两处各写一遍必然漂移——某天一边加了 `cooldown_until` 的继承、
+   另一边忘了，就会出现「单条编辑保留冷却、批量导入清掉冷却」这种极难复现的差异。
+2. **`count == 0` 时不写盘。** 否则会把「本来没有 `subscriptions.json`」变成
+   「写了一个空壳文件」，而 `save_and_sync` 里那个 `has_anything == false` 的清理分支
+   就是专门用来删空文件的——等于自己把自己刚写的文件再删掉，多两次 I/O。
+3. **原子性顺带变好了。** 原来中途某一条失败，磁盘上留下的是「导了一半」；
+   现在要么整份成功 rename，要么磁盘上什么都没变。
+
+新增单测 `subscriptions::tests::import_batch_writes_once_and_merges`（`gw-runtime` 45 → **46 passed**）覆盖：
+空 token 被过滤、未知 provider 整块跳过、`auto_enable` 真的把池打开、
+导入后磁盘上立刻有内容、**同一份文件再导一次按 label 合并而不是累加成 4 条**、
+全空条目返回 0 且不写盘。
+
+### 4.61.3 本轮复查但判定不改（不要重复扫）
+
+| 位置 | 事实 | 判定 |
+|---|---|---|
+| `admin.rs` 35 处 `push` | `rows.push` L364 有 `if rows.len() < limit`；`recent` L1269 后 `truncate(300)`；`failures` L4361 有 `if failures.len() < 10`；其余都在已分页/已有界作用域内 | 不改 |
+| `GET /api/calls/export` L463 | `limit` 默认 50_000 且**未 clamp**，但 `callhist.rs::export_csv` 内部 `p.limit.clamp(1, 50_000)` | 不改 |
+| `accounts_list` L2618 | 默认 120、`clamp(1, 500)`，且已按 §4.53 优化成「先算元组再分页建 JSON」；返回只含 `key_tail` 末 4 位 | 不改（仍属 §4.57.1 的免鉴权读接口清单） |
+| 各 Body 结构体的 `Vec` 字段 | `ExposedModelsBody.models` / `NewAccountBody.models` / `CheckinRunBody.only_names` / `BatchAccountBody.items` / `CreateKeyBody.allowed_groups+allowed_models` / `TagsBody.tags` / `ProxyLaunchBody.args` / `RescuePythonBody.args` | 不改：都是「用户给自己配的白名单/参数」，量级天然很小 |
+| `GET /api/groups` L1000 | `limit` 默认 200 `.min(2000)`，注释已记「早先每轮建 1.5 万个 Value 导致 +12MB」已改元组 | 不改 |
+| `ModuleViews.tsx` 固定像素 | L83 `min-h-[96px]`、L135 Donut `h-[104px] w-[104px]`、L164 `min-w-[110px]`、L202 `min-h-[80px]`、L249 `min-h-[96px]` | 不改：`DonutView` 被 7 个模块 + `Checkin.tsx:636` 复用，属图表画布尺寸而非文字断点 |
+| 前端 14 处 `useEffect` 内 fetch 无 abort | 只有 `Groups.tsx:47` 有 `seqref + reqId + cleanup`（搜索型场景确实需要）；其余是「挂载拉一次 / 依赖变化重拉」，回调落在已卸载组件上在 React 18+ 是静默 no-op | 暂不改 |
+| `lib.rs:214-219` 全局 CORS `Any` | 已由 `lib.rs:212 security_guard` + `admin.rs::session` 的 Host 同源双防线覆盖 | 待发版窗口再动 |
+
+### 4.61.4 验收
+
+- `cargo test -p gw-runtime --lib` → **46 passed / 0 failed**（原 45，新增 1 个）
+- `cargo check -p gw-api` → `Finished dev profile in 12.66s`，EXIT=0
+- `cargo clippy --workspace --all-targets` → `Finished dev profile in 57.76s`，CLIPPY_EXIT=0
+  （仅 `gw-cli` example `ckablate` 既有 `CfgE` dead_code 5 条）
+- `cargo build -p gw-cli` → `Finished dev profile in 1m 25s`
+- `target\debug\gw-cli.exe check --listen 127.0.0.1:8799` → **`配置 OK：16532 组，3230 个模型名，入口密钥 已设置`**
+- `target\debug\gw-cli.exe roundtrip --listen 127.0.0.1:8799` → **`往返差异 0 处`**
+- 改动 3 个文件 +144 / −10：`crates/gw-api/src/admin.rs`（+14）、`crates/gw-api/src/switcher.rs`（+14）、
+  `crates/gw-runtime/src/subscriptions.rs`（+126/−10，含新单测）
+
+### 4.61.5 方法论：「逐条落盘」是独立的缺陷族
+
+这轮值得单独记的是**族的划分方式**。同样一句「批量接口」，可以从两个角度看：
+
+- 从**内存**看：`Vec::with_capacity(user_input)`、无上限 `push`、`text().await` 整块吞下
+  ——这是 §4.54–§4.56 那条线。
+- 从**写盘**看：`for item in batch { self.save_and_sync(...) }` ——**这是本轮这条线**。
+
+两者互相独立：一个接口完全可以做到「内存里有上限、但每来一条就落一次盘」。判据很简单：
+**在批量循环体里找 `save_*` / `write` / `atomic_write` / `rename`，只要在循环内出现，就是 N+1。**
+正确形状永远是「收集 → 一次写」。
+
+同族还要检查一个变体：**批量里的每条都 `load_or_read()`**。即使只写一次，N 次 `clone()` 整份
+数据也是 O(N·size)。`upsert_many` 的做法是循环外 `load_or_read()` 一次、循环内只碰 `&mut data`。
+
+### 4.61.6 工具坑
+
+- **PowerShell 里 `python -X utf8 -c` 写多行 + 正则 + `re.match` 会 `NameError` / `ParserError`**
+  ——一律写 `.py` 文件再跑（本轮 `scan_body_vec.py` 就是这么落下来的）。
+- `gw-cli.exe --help` 在 repo 根**也会**先载入 registry 再报 `os error 10048`（默认端口被占），
+  必须带 `--listen 127.0.0.1:8799`。
+- `cargo test -p gw-runtime --lib` 的测试名里有中文（如 `状态护栏拒绝截断`），
+  Windows 控制台按 GBK 输出会显示成 `状态护栏拒绝截?`，**不影响通过与否**。
+- `git diff` 中文在 PowerShell 显示 GBK 乱码与 `?`，不代表文件损坏。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

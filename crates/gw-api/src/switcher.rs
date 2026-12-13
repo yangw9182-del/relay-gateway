@@ -370,6 +370,20 @@ pub struct BulkImportItem {
     pub label: Option<String>,
 }
 
+/// 单次批量导入接受的条目上限。
+///
+/// 请求体本身有 2 MiB 的 axum 默认上限（`Json` 提取器），但 2 MiB 文本按
+/// `sk-` 正则能切出十几万条 Key。这些条目**不是只进内存**——`groups_import_bulk`
+/// 会把每一条写成 `gateway_config.json` 里的一个 account 对象，于是配置文件能涨到
+/// 几十 MB；而每次配置变更（`registry.mutate`）都会整份克隆再序列化写盘，
+/// 结果是「导入几千条 Key 之后整个控制台变卡、每次保存都卡几秒」。
+///
+/// 500 条足够覆盖真实用法（一次粘贴一个供应商的全部 Key），超出请分批。
+/// 这里只放常量，判定放在 handler 里：让 `parse_bulk_clipboard_text` 保持
+/// 「你给多少就解析多少」的纯函数语义，调用方才能自己决定是拒绝还是截断，
+/// 也避免「静默丢一半 Key」这种更难排查的行为。
+pub const MAX_BULK_ITEMS: usize = 500;
+
 /// 从粘贴的混合文本 / JSON / TOML / 环境变量块中提取 `(url, key)` 批量项。
 pub fn parse_bulk_clipboard_text(raw: &str) -> Vec<BulkImportItem> {
     let mut out = Vec::new();

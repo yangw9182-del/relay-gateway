@@ -556,14 +556,16 @@ impl SubStore {
         self.save_and_sync(data)
     }
 
-    pub fn upsert_account(&self, provider: &str, mut acct: SubAccount, auto_enable: bool) -> Result<SubAccount, String> {
-        if provider_meta(provider).is_none() {
-            return Err(format!("未知订阅反代池: {provider}"));
-        }
+    /// 把单条账号并入 `data`：补 id、按需开池、按 `id || user_id || label` 合并、继承计数。
+    ///
+    /// 抽成静态方法，是为了让 `upsert_account`（单条、每条落一次盘）和
+    /// `upsert_many`（批量、整份落一次盘）**走完全相同的合并语义**。
+    /// 两处各写一遍合并逻辑必然会漂移——例如一边补了 `cooldown_until` 的继承、
+    /// 另一边忘了，就会出现「单条编辑保留冷却、批量导入清掉冷却」这种极难复现的差异。
+    fn apply_upsert(data: &mut SubStoreFile, provider: &str, mut acct: SubAccount, auto_enable: bool) -> SubAccount {
         if acct.id.trim().is_empty() {
             acct.id = format!("{provider}_{}", random_hex(10));
         }
-        let mut data = self.load_or_read();
         let entry = data.providers.entry(provider.to_string()).or_default();
         if auto_enable {
             entry.enabled = true;
@@ -580,8 +582,47 @@ impl SubStore {
         } else {
             entry.accounts.push(acct.clone());
         }
+        acct
+    }
+
+    pub fn upsert_account(&self, provider: &str, acct: SubAccount, auto_enable: bool) -> Result<SubAccount, String> {
+        if provider_meta(provider).is_none() {
+            return Err(format!("未知订阅反代池: {provider}"));
+        }
+        let mut data = self.load_or_read();
+        let saved = Self::apply_upsert(&mut data, provider, acct, auto_enable);
         self.save_and_sync(data)?;
-        Ok(acct)
+        Ok(saved)
+    }
+
+    /// 批量写入账号：整份文件**只克隆一次、只序列化一次、只写盘一次**。
+    ///
+    /// 原来的 `import_batch` 是「对每个账号调一次 `upsert_account`」，而
+    /// `upsert_account` 每次都 `load_or_read()` + `save_and_sync()`——
+    /// 也就是导入 N 个账号要做 N 次全文件 `to_string_pretty` + N 次写 tmp +
+    /// N 次 rename + N 次 state 重置。导入一份几十个账号的配置时，控制台会明显
+    /// 卡住，且磁盘上会留下 N 个中间态（中途失败就是「导了一半」）。
+    /// 这里一次性合并完再落盘，要么全成功、要么磁盘上什么都没变。
+    ///
+    /// 未知 provider / 空 `access_token` 由调用方先过滤；这里再挡一次
+    /// provider 校验，防止以后有别的调用方绕过过滤写出脏数据。
+    fn upsert_many(&self, pairs: Vec<(String, SubAccount, bool)>) -> Result<usize, String> {
+        let mut data = self.load_or_read();
+        let mut count = 0usize;
+        for (pid, acct, auto_enable) in pairs {
+            if provider_meta(&pid).is_none() {
+                continue;
+            }
+            Self::apply_upsert(&mut data, &pid, acct, auto_enable);
+            count += 1;
+        }
+        if count == 0 {
+            // 一条都没进来：不要写盘。否则会把「本来没有 subscriptions.json」
+            // 变成「写了一个空文件」，`has_anything` 的清理分支也就白写了。
+            return Ok(0);
+        }
+        self.save_and_sync(data)?;
+        Ok(count)
     }
 
     pub fn delete_account(&self, provider: &str, id: &str) -> Result<bool, String> {
@@ -633,20 +674,22 @@ impl SubStore {
     }
 
     pub fn import_batch(&self, incoming: SubStoreFile, auto_enable: bool) -> Result<usize, String> {
-        let mut count = 0usize;
+        // 先过滤、收集，再一次性写盘（见 `upsert_many` 的 doc：
+        // 逐条 upsert 会做 N 次整份序列化 + N 次写盘）。
+        let mut pairs: Vec<(String, SubAccount, bool)> = Vec::new();
         for (pid, pcfg) in incoming.providers {
             if provider_meta(&pid).is_none() {
                 continue;
             }
+            let enable = auto_enable || pcfg.enabled;
             for acc in pcfg.accounts {
                 if acc.access_token.trim().is_empty() {
                     continue;
                 }
-                self.upsert_account(&pid, acc, auto_enable || pcfg.enabled)?;
-                count += 1;
+                pairs.push((pid.clone(), acc, enable));
             }
         }
-        Ok(count)
+        self.upsert_many(pairs)
     }
 
     pub fn record_outcome(&self, provider: &str, id: &str, ok: bool, err: Option<String>) {
@@ -2392,6 +2435,69 @@ mod tests {
         assert!(!store.any_enabled());
         assert!(store.state.read().is_none());
         assert!(store.resolve_provider_for_model("wb/glm-4.7").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn acct(label: &str, token: &str) -> SubAccount {
+        SubAccount {
+            label: label.into(),
+            access_token: token.into(),
+            ..SubAccount::default()
+        }
+    }
+
+    #[test]
+    fn import_batch_writes_once_and_merges() {
+        let dir = std::env::temp_dir().join(format!("gw_sub_imp_{}", random_hex(8)));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = SubStore::open_lazy(&dir);
+        let file = dir.join("subscriptions.json");
+        // 冷启动：关闭状态下连文件都不该存在
+        assert!(!file.exists());
+
+        let mut incoming = SubStoreFile::default();
+        let cfg = incoming.providers.entry("workbuddy".into()).or_default();
+        cfg.enabled = true;
+        cfg.accounts = vec![
+            acct("wb_a", "tok_a_1234567890"),
+            acct("wb_b", "tok_b_1234567890"),
+            // 空 token 必须被过滤掉（这是导入脏数据的常见形态）
+            acct("wb_empty", "   "),
+        ];
+        // 未知 provider 整块跳过
+        incoming
+            .providers
+            .entry("no_such_pool".into())
+            .or_default()
+            .accounts
+            .push(acct("bad", "tok_bad_1234567890"));
+
+        let n = store.import_batch(incoming.clone(), true).unwrap();
+        assert_eq!(n, 2, "只应导入 2 条有效账号");
+        assert!(store.any_enabled(), "auto_enable 应把池打开");
+        // 一条命令之后磁盘上就该有内容（而不是 N 个中间态）
+        let text = std::fs::read_to_string(&file).unwrap();
+        let saved: SubStoreFile = serde_json::from_str(&text).unwrap();
+        assert_eq!(saved.providers["workbuddy"].accounts.len(), 2);
+        assert!(saved.providers["workbuddy"].enabled);
+        assert!(!saved.providers.contains_key("no_such_pool"));
+
+        // 同一个文件再导入一次：按 label 合并，不能变成 4 条
+        let n2 = store.import_batch(incoming, true).unwrap();
+        assert_eq!(n2, 2);
+        let saved: SubStoreFile =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(
+            saved.providers["workbuddy"].accounts.len(),
+            2,
+            "重复导入必须按 label 合并而不是累加"
+        );
+
+        // 全空条目：不写盘、不报错。上面已有关掉池的清理分支，
+        // 这里只是确认 count == 0 时不会把文件写成空壳。
+        let empty = SubStoreFile::default();
+        assert_eq!(store.import_batch(empty, false).unwrap(), 0);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -4591,6 +4591,20 @@ pub async fn groups_import_bulk(
     if items.is_empty() {
         return api_error(StatusCode::BAD_REQUEST, "import_bulk", "未在文本中识别到有效 API Key");
     }
+    // 上限的理由写在 `MAX_BULK_ITEMS` 的 doc 里：这里每一条都会变成配置文件里
+    // 一个 account 对象，而 `registry.mutate` 是「整份克隆 → 改 → 整份写盘」，
+    // 几千条会让每次后续保存都卡几秒。拒绝而不是截断，避免用户以为全都导进去了。
+    if items.len() > crate::switcher::MAX_BULK_ITEMS {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "import_bulk",
+            format!(
+                "一次最多导入 {} 条 Key，本次识别到 {} 条，请分批粘贴",
+                crate::switcher::MAX_BULK_ITEMS,
+                items.len()
+            ),
+        );
+    }
     let mut added = 0usize;
     if let Some(gid) = body.gid.filter(|s| !s.trim().is_empty()) {
         let count = items.len();
