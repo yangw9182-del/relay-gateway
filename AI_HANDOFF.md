@@ -10695,6 +10695,108 @@ Hero（控制总览）卡实测 1159×180，内部滚动盒 `[left 1, top 37, w 
 `python -X utf8 chkbt.py` → css block `77 .. 740` / issues 0 / total 1490（Logs 改动不涉及内联样式，未变）。
 `npm run build` → 2254 modules / 7.50s；CSS `index-CYhrY_hG.css` **81.01 kB**（gzip 15.30）；index JS `index-CZRoCbR9.js` **381.23 kB**（gzip 115.57）；charts 449.09 / grid 211.66 / icons 42.26 / react 0.06。
 
+## 4.99 功耗：把两条高频常驻动画纳入开关，摘下极光合成层
+
+用户总纲里明确点了「优化功耗」。这一节是首次对「空闲时到底还有多少东西在跑」做量化，
+然后只改真正耗电的那几条。
+
+#### 4.99.1 量化：空闲态 7 条 animation
+
+在首页（porcelain，1440×900）等 3 秒稳定后 `document.getAnimations()` 共 21 条，其中
+`playState === 'running'` 的 **7 条**：
+
+| 动画 | 时长 | 目标 |
+|---|---|---|
+| `pulse` | 2000ms infinite | TitleBar 在线小绿点（`animate-pulse`） |
+| `ping` | 1000ms infinite | `StatusOrb` 状态呼吸环（`animate-ping`） |
+| `fxAuroraA` | 13000ms | Hero 卡 `.fx-aurora-a` |
+| `fxAuroraB` | 16000ms | Hero 卡 `.fx-aurora-b` |
+| `fxAuroraA` | 19000ms | Hero 卡 `.fx-aurora-c` |
+| `fxAuroraA` | 13000ms | 核心指标第一张 StatCard 的 `aurora`（第 2 个 Aurora） |
+| `fxAuroraB` | 16000ms | 同上 |
+
+剩下 14 条是 `rgEnter` 且 `playState === 'finished'`（`fill: both` 保终态，不耗帧）。
+
+另外跑了 `MutationObserver(body, { subtree, childList, attributes, characterData })` 挂 3 秒，
+`counts` 为空 —— **React 侧没有空转重渲染**，功耗问题纯在 CSS 常驻动画。
+`requestAnimationFrame` 的调用点只有 4 处（`Interactions` 的 Magnetic、`FxCard` 的 tilt 与
+spotlight、`CountUp`），全部有 `if (!raf)` 合并 + cleanup 里 `cancelAnimationFrame`。
+
+#### 4.99.2 问题：两个高频点完全不受开关管
+
+`index.css` 已有的四条抑制规则（`data-power-save` / `data-reduce-motion` / `data-fx='off'` /
+`data-hidden`）只写了 `.fx-aurora > span`。而 `pulse` / `ping` 是 Tailwind 的
+`animate-pulse` / `animate-ping` 类直接挂上的，不属于 fx 体系 —— 用户在设置里打开省电模式，
+这两个点照样每秒重绘。1s 一轮的 `ping` 是全场最高频的一条。
+
+#### 4.99.3 改动
+
+**（a）省电 / 关动效时收掉两个循环（`index.css`，紧跟 `data-hidden` 那条之后）**
+
+```css
+html[data-power-save='1'] .animate-pulse,
+html[data-power-save='1'] .animate-ping,
+html[data-power-save='1'] .animate-bounce,
+html[data-fx='off'] .animate-pulse,
+html[data-fx='off'] .animate-ping,
+html[data-fx='off'] .animate-bounce {
+  animation: none;
+}
+```
+
+三个设计判断：
+
+- 用 `animation: none` 而不是 `paused`。省电 / 关动效是用户**主动选的稳定状态**，需要确定性
+  外观，而不是「恰好定格在某一帧」。实测 `ping` 的 keyframes 是 `opacity .3 / scale 1` →
+  `opacity 0 / scale 2`（75%）→ 保持，`pulse` 是 `opacity 1 ↔ .5`。摘掉后 `ping` 停在
+  `scale 1 / opacity .3`，正好被下面那颗实心圆完全盖住，等于「没有呼吸环」；`pulse` 停在
+  `opacity 1`，就是不闪的实心小绿点。视觉不塌。
+- **刻意不含 `animate-spin`**：那是加载指示器（`LoadingState`、各页刷新按钮），停转会被读成
+  「卡死了」。`data-hidden` 那条仍然 pause 它（窗口不可见时停转无人感知）。
+- 显式再列一遍而不依赖全局 `data-reduce-motion` 的 `0.001ms + iteration-count 1`：那条会
+  把动画自己收掉，但将来若有人改动全局规则，这里不会跟着漏。
+
+**（b）动画停了就还回合成层（同一文件，极光段末尾）**
+
+```css
+html[data-power-save='1'] .fx-aurora > span,
+html[data-reduce-motion='1'] .fx-aurora > span,
+html[data-fx='off'] .fx-aurora > span,
+html[data-hidden='1'] .fx-aurora > span {
+  will-change: auto;
+}
+html[data-hidden='1'] .fx-aurora > span {
+  filter: none;
+}
+```
+
+`.fx-aurora > span` 上的 `will-change: transform` 是常驻声明 —— 浏览器会一直为这三个 span
+保留独立合成层，每个还带 `blur(34px)` 的离屏缓冲。动画被停掉之后这层保留只剩成本。
+窗口不可见时连 `blur` 一起摘掉（隐藏期间没人看，大半径滤镜是常驻 GPU 开销里最贵的一项之一）。
+
+#### 4.99.4 实测
+
+| 状态 | running 动画数 |
+|---|---|
+| 空闲（默认开关） | **7** |
+| `data-power-save='1'` | **0** |
+| `data-fx='off'` | **0** |
+
+- `ping` 元素：`animation none` / `opacity 0.3` / `transform none`（抑制前是
+  `matrix(1.37742,…)` 的实时缩放）。
+- `pulse` 元素：`animation none` / `opacity 1`。
+- `.fx-aurora > span` 计算值对照：正常 `transform | blur(34px) | fxAuroraA` → 省电
+  `auto | blur(34px) | none` → 隐藏 `auto | none | none` → 减少动效 `auto | blur(34px) | none`；
+  开关复位后回到 `transform | blur(34px) | fxAuroraA`（无粘滞）。
+- 控制台 React 报错 0 条。
+
+#### 4.99.5 构建基准（本节后）
+
+`python -X utf8 chkbt.py` → css block `77 .. 740` / issues 0 / total 1490（未变，本节只改
+`index.css`）。`npm run build` → 2254 modules / 7.40s；CSS `index-D5ha_1RZ.css` **81.48 kB**
+（gzip 15.34）；index JS `index-Cb1wWQgq.js` 381.23 kB（gzip 115.57）；charts 449.09 /
+grid 211.66 / icons 42.26。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
