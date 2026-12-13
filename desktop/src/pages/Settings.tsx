@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Check, Copy, Fingerprint, FolderOpen, KeyRound, LockKeyhole, Palette, ShieldAlert, Trash2 } from 'lucide-react';
+import { Check, ChevronDown, Copy, Fingerprint, FolderOpen, KeyRound, LockKeyhole, Palette, ShieldAlert, SlidersHorizontal, Trash2 } from 'lucide-react';
 import { api, del, getConfigPath, getEntryKey, isTauri, openConfigDir, post, setEntryKey, switchConfigFile } from '../lib/api';
 import { fmtDur, fmtInt, fmtMs } from '../lib/format';
 import { APP_VERSION_LABEL } from '../lib/version';
@@ -32,6 +32,15 @@ export function SettingsPage({
   const [keyInput, setKeyInput] = useState(getEntryKey());
   const [showKey, setShowKey] = useState(false);
   const [cfgPath, setCfgPath] = useState(getConfigPath());
+  /* §4.102：「接口清单」9 条端点把设置页撑高了 423px，而这一块是「查一次就走」的
+     参考信息，不是每次都要读的内容 → 默认收起，点标题展开。 */
+  const [epsOpen, setEpsOpen] = useState(false);
+  /* §4.102：页尾的「高级系统面板」同理，1340 宽下占 1162px，默认收起。
+     advMounted：面板一挂载就会发 6 个 /api 请求（routing / bun / https /
+     captures / sys/status / alerts）。不开就不挂载，省掉这 6 个请求；
+     但一旦展开过就保持挂载，收起时才有内容可播折叠动画。 */
+  const [advOpen, setAdvOpen] = useState(false);
+  const [advMounted, setAdvMounted] = useState(false);
 
   const [testModel, setTestModel] = useState('glm-flash');
   const [testWire, setTestWire] = useState<'chat' | 'responses' | 'anthropic' | 'gemini' | 'completions'>('chat');
@@ -778,37 +787,6 @@ export function SettingsPage({
             </div>
           </div>
 
-          <div className="apple-card overflow-hidden">
-            <div className="flex items-baseline gap-2 border-b border-hairline/70 px-4 py-3">
-              <h3 className="text-[14px] font-semibold text-ink">接口清单</h3>
-              <span className="text-[11.5px] text-muted">五协议融合兼容端点（新增站点请至「接入站点」页）</span>
-            </div>
-            <div className="divide-y divide-hairline/55 px-4">
-              {endpoints.map((ep) => (
-                <div key={ep.p} className="flex items-center gap-2.5 py-2.5 text-[12.5px]">
-                  <span
-                    className={`w-11 shrink-0 rounded-md py-0.5 text-center text-[10.5px] font-bold ${
-                      ep.m === 'POST'
-                        ? 'bg-sky-500/[0.12] text-sky-600 dark:bg-sky-500/20 dark:text-sky-300'
-                        : 'bg-elevated text-muted'
-                    }`}
-                  >
-                    {ep.m}
-                  </span>
-                  <code className="min-w-0 flex-1 truncate font-mono text-[12px] text-ink">{ep.p}</code>
-                  <span className="shrink-0 text-[11.5px] text-muted">{ep.h}</span>
-                  <button
-                    type="button"
-                    className="btn-apple-ghost p-1"
-                    onClick={() => copyTxt(ep.p, '接口路径')}
-                    title="复制路径"
-                  >
-                    <Copy size={13} />
-                  </button>
-                </div>
-              ))}
-            </div>
-          </div>
         </div>
 
         {/* Right Column: 调度与运维 + 多协议联合诊断 */}
@@ -1037,9 +1015,103 @@ export function SettingsPage({
               </div>
             </div>
           </div>
+
+          <div className="apple-card overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setEpsOpen((v) => !v)}
+              aria-expanded={epsOpen}
+              className="flex w-full items-center gap-2 px-4 py-3 text-left transition-colors duration-150 hover:bg-elevated/45"
+            >
+              <span role="heading" aria-level={3} className="shrink-0 text-[14px] font-semibold text-ink">
+                接口清单
+              </span>
+              <span className="min-w-0 flex-1 truncate text-[11.5px] text-muted">
+                五协议融合兼容端点（新增站点请至「接入站点」页）
+              </span>
+              <span className="shrink-0 text-[11px] tabular-nums text-muted">{endpoints.length} 个</span>
+              <ChevronDown
+                size={14}
+                className={'shrink-0 text-muted transition-transform duration-200 ' + (epsOpen ? 'rotate-180' : '')}
+              />
+            </button>
+            {/* 折叠体：grid-template-rows 0fr→1fr 是展开/收起唯一能拿到真实高度的做法，
+                200ms 与弹层/页面同档；减少动效时全局 0.001ms 规则会把它压平。 */}
+            <div
+              className={
+                'grid transition-[grid-template-rows] duration-200 ease-out ' +
+                (epsOpen ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]')
+              }
+            >
+              <div className="overflow-hidden">
+                <div className="divide-y divide-hairline/55 border-t border-hairline/70 px-4">
+                  {endpoints.map((ep) => (
+                    <div key={ep.p} className="flex items-center gap-2.5 py-2.5 text-[12.5px]">
+                      <span
+                        className={`w-11 shrink-0 rounded-md py-0.5 text-center text-[10.5px] font-bold ${
+                          ep.m === 'POST'
+                            ? 'bg-sky-500/[0.12] text-sky-600 dark:bg-sky-500/20 dark:text-sky-300'
+                            : 'bg-elevated text-muted'
+                        }`}
+                      >
+                        {ep.m}
+                      </span>
+                      <code className="min-w-0 flex-1 truncate font-mono text-[12px] text-ink">{ep.p}</code>
+                      <span className="shrink-0 text-[11.5px] text-muted">{ep.h}</span>
+                      <button
+                        type="button"
+                        className="btn-apple-ghost p-1"
+                        onClick={() => copyTxt(ep.p, '接口路径')}
+                        title="复制路径"
+                      >
+                        <Copy size={13} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
-      <SystemAdvancedSettingsCard onToast={onToast} onAskKey={onAskKey} />
+
+      {/* §4.102：高级系统面板（弹性路由 / Bun 中间件 / HTTPS-MITM / 存储瘦身 / 多通道告警）
+          一直是设置页最长的一段（1340 宽下 1162px），但日常几乎不动它 ——
+          默认收起，标题行给出一句话说明与条数。 */}
+      <div className="apple-card overflow-hidden">
+        <button
+          type="button"
+          onClick={() => {
+            setAdvMounted((m) => m || !advOpen);
+            setAdvOpen((v) => !v);
+          }}
+          aria-expanded={advOpen}
+          className="flex w-full items-center gap-2 px-4 py-3 text-left transition-colors duration-150 hover:bg-elevated/45"
+        >
+          <SlidersHorizontal size={14.5} className="shrink-0 text-violet-500" />
+          <span className="shrink-0 text-[14px] font-semibold text-ink">高级系统面板</span>
+          <span className="min-w-0 flex-1 truncate text-[11.5px] text-muted">
+            弹性路由 · Bun 中间件 · HTTPS / MITM · 存储瘦身 · 多通道告警 — 改完立刻生效，日常无需进入
+          </span>
+          <span className="shrink-0 text-[11px] tabular-nums text-muted">6 组</span>
+          <ChevronDown
+            size={14}
+            className={'shrink-0 text-muted transition-transform duration-200 ' + (advOpen ? 'rotate-180' : '')}
+          />
+        </button>
+        <div
+          className={
+            'grid transition-[grid-template-rows] duration-200 ease-out ' +
+            (advOpen ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]')
+          }
+        >
+          <div className="overflow-hidden">
+            <div className="border-t border-hairline/70 p-4">
+              {advMounted && <SystemAdvancedSettingsCard onToast={onToast} onAskKey={onAskKey} />}
+            </div>
+          </div>
+        </div>
+      </div>
     </div>
   );
 }
