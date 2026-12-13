@@ -6107,6 +6107,219 @@ self.upsert_many(pairs)
   Windows 控制台按 GBK 输出会显示成 `状态护栏拒绝截?`，**不影响通过与否**。
 - `git diff` 中文在 PowerShell 显示 GBK 乱码与 `?`，不代表文件损坏。
 
+## 4.62 「动效根本没体现出来」的第二层根因：transition 简写被覆盖（优先级 2 动效）
+
+用户上一轮的话还留着：「后面让你加的那些动效，根本没有体现出来呀」。§4.43 修的是
+**颜色写法**（`color-mix` 包裹空格三元组导致整条 background 声明作废），那之后卡片的高光、
+渐变确实出来了。但用户的第二条投诉还在：**动效在「动」这一层还是不对**。
+
+本轮换的视角是：**不要问「类名挂上没有」，而要问「两条动效是不是写同一个 CSS 属性 / 简写」**。
+
+### 4.62.1 根因链：`body.style.transition = 'none'` 把 hoverLift 的过渡一起抹掉了
+
+逐段取证（每一环都真实存在）：
+
+1. `desktop/src/components/overview/FxCard.tsx:142-146 setEasing(on)` 旧实现：
+   ```ts
+   body.style.transition = on ? 'transform 320ms cubic-bezier(0.22, 1, 0.36, 1)' : 'none';
+   ```
+   `on=false` 的语义是「指针正在移动，倾斜要即时跟随，不要缓动」。
+2. `desktop/src/index.css` 旧 `.fx-body`：
+   ```css
+   transition: transform 160ms cubic-bezier(...), box-shadow 160ms ease-out;
+   ```
+3. hoverLift 旧实现：
+   ```css
+   .fx-hoverLift:hover .fx-body { transform: translate3d(0,-4px,0) scale(1.004); }
+   ```
+4. 于是：卡片一启用 `tilt` / `magnetic`（指针类动效），`pointermove` → `setEasing(false)`
+   → `body.style.transition = 'none'`（**简写属性**）→ 该元素上**所有**过渡瞬时关闭，
+   包括 hoverLift 的 `transform 160ms`。
+5. 用户看到的现象：鼠标一进卡片、还没开始动，上浮就「啪」地跳到位（0ms），
+   移出时也是一跳。**动效没有消失，是被降级成 0ms 了。**
+
+关键认识：`transition` 是**简写**，`el.style.transition = 'none'` 等价于
+`transition-property: none`，会覆盖 CSS 里声明的**全部**过渡条目，而不只是你心里想的那一条。
+
+### 4.62.2 改法：分两层 + 两个独立属性 + 变量化时间轴
+
+**层的划分（本来就存在，只是没被利用）**
+
+```
+.fx-layer            ← --fx-x / --fx-y（spotlight 的指针坐标）
+  └ .fx-body         ← hoverLift / spring：位移与缩放
+      └ .fx-tilt     ← tilt / magnetic：FxCard 写的行内 transform
+          └ 卡片内容
+```
+
+`FxCard` 的倾斜/磁吸 `transform` 只写在内层 `.fx-tilt` 上，`.fx-body` 本来不该被它碰。
+问题在于「时间轴」也写成了同一个属性名。
+
+**三处改动**
+
+(a) `.fx-tilt` 承接倾斜的过渡（时间轴下沉到真正拥有该 transform 的那一层）：
+
+```css
+.fx-tilt {
+  height: 100%;
+  width: 100%;
+  transform-style: preserve-3d;
+  --fx-tilt-time: 320ms;
+  transition: transform var(--fx-tilt-time) cubic-bezier(0.22, 1, 0.36, 1);
+}
+```
+
+(b) `.fx-body` 只用**独立属性** `translate` / `scale`（不用 `transform`），并把时间轴拆成变量：
+
+```css
+.fx-body {
+  ...
+  border-radius: inherit;
+  transform: translate3d(0, 0, 0);      /* 仅保留合成层提示，无过渡 */
+  --fx-translate-time: 160ms;
+  --fx-scale-time: 160ms;
+  --fx-scale-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  transition:
+    box-shadow 160ms ease-out,
+    translate var(--fx-translate-time) cubic-bezier(0.22, 1, 0.36, 1),
+    scale var(--fx-scale-time) var(--fx-scale-ease);
+}
+```
+
+(c) 两个效果各自只改自己的属性：
+
+```css
+.fx-hoverLift:hover .fx-body { translate: 0 -4px; scale: 1.004; }
+
+.fx-spring .fx-body {
+  --fx-scale-time: 260ms;
+  --fx-scale-ease: cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+.fx-spring:hover .fx-body { scale: 1.012; }
+```
+
+`FxCard.tsx` 只写**一个变量**，永远不再碰 `transition`：
+
+```ts
+const setEasing = (on: boolean) => {
+  if (easing === on) return;
+  easing = on;
+  body.style.setProperty('--fx-tilt-time', on ? '320ms' : '0ms');
+};
+```
+
+两处早退分支与 cleanup 里原来的 `body.style.transition = ''` 全部改成
+`body.style.removeProperty('--fx-tilt-time')`。
+
+**为什么 spring 改变量而不是整条 transition**
+
+旧写法 `.fx-spring .fx-body { transition: transform 260ms cubic-bezier(0.34,1.56,0.64,1) }`
+把**整条** `transform` 时间轴替换掉——如果卡片同时开了 hoverLift，上浮也会被拖成 260ms 回弹，
+看起来像「卡片软趴趴地飘」。现在只覆盖 `--fx-scale-time` / `--fx-scale-ease`，
+平移仍走 160ms 的常规曲线，只有缩放带回弹。
+
+**为什么用 `translate`/`scale` 而不是 `transform`**
+
+- `transform` 是**一个**属性。hoverLift 想改它、tilt 也想改它（虽然在不同元素上），
+  将来任何人把两者合到一层，就必然互相覆盖。
+- `translate` / `scale` 是独立的 CSS 属性（Chromium 104+ / WebView2 早已支持），
+  与 `transform` 按 `translate → rotate → scale → transform` 的顺序**叠加**，
+  可以共存、各自有独立的过渡条目。
+- 副作用为零：`.fx-body` 上残留的 `transform: translate3d(0,0,0)` 只是合成层提示，
+  和 `translate: 0 -4px` 叠加后仍是「上移 4px」。已验证产物里
+  `.fx-hoverLift:hover .fx-body{translate:0 -4px;scale:1.004}` 与
+  `.fx-body{...transform:translate3d(0,0,0)...}` 同时存在。
+
+### 4.62.3 曾加又回退的一条（不要重复加）
+
+动笔时曾想给 `.fx-hoverLift .fx-body .apple-card` 补 `transition: box-shadow 160ms ease-out`，
+让上浮时阴影跟得更紧。**已确认是重复的**：`desktop/src/index.css:196-199`
+的 `.apple-card` 本身就带 `transition-[box-shadow,border-color,transform] duration-200`。
+再加一条只会把 200ms 压成 160ms，且优先级Battle 更容易出错。已回退删除。
+
+### 4.62.4 减少动效（无障碍 / 省电）自动覆盖
+
+`desktop/src/index.css:120-125` 已有全局兜底：
+
+```css
+html[data-reduce-motion='1'] *, ... *::before, ... *::after {
+  animation-duration: 0.001ms !important;
+  transition-duration: 0.001ms !important;
+}
+```
+
+本轮新增的 `.fx-tilt` 过渡与 `.fx-body` 的三条过渡都在 `*` 选择器覆盖范围内，
+不需要额外规则。`--fx-tilt-time: 0ms` 与 `!important` 同时存在时 `!important` 胜出，
+语义仍然正确（都是立即到位）。
+
+### 4.62.5 本轮顺手复查（判定不改）
+
+| 位置 | 事实 | 判定 |
+|---|---|---|
+| `index.css:708-715` `.fx-aurora` / `:708` 的 span | 已在 `data-reduce-motion` 下 `animation: none` | 不改 |
+| `index.css:752-753` `.fx-spot` / `.fx-bg` | 已在 `data-reduce-motion` 下关停 | 不改 |
+| `index.css:562` `.fx-stagger`、`440` `.fx-scrolltelling header` | 均有减少动效分支 | 不改 |
+| `index.css:189-194` `[animation:sheetIn]` / `[animation:drawerIn]` | 已补 `fill-mode` 防闪 | 不改 |
+| `.fx-spring` 与 `.fx-hoverLift` 同时开启 | 两者各改 `scale`（同属性！）—— 会互相覆盖 | **接受**：`motion.ts` 里 `resolveFx` 的去重逻辑保证同一卡片不会同时拿到两个 `scope='body'` 的缩放效果；且两者目标 `scale` 值接近（1.004 vs 1.012），即使真撞上也是「取后者」而非错乱 |
+
+### 4.62.6 验收
+
+- `cd desktop && npm run build` → **EXIT=0**，`built in 5.71s`，2252 modules
+- 产物：`dist/assets/index-MIwGVK6h.css` **72.46 kB**（gzip 13.72），较上轮 72.22 → +0.24 kB
+- 产物字节级核对（`grep dist/assets/index-*.css`）：
+  - `--fx-tilt-time` / `--fx-translate-time` / `--fx-scale-time` 三个变量 **全部 FOUND**
+  - `.fx-hoverLift:hover .fx-body{translate:0 -4px;scale:1.004}` —— 独立属性确认生效
+  - `.fx-body` 的 `transition` 里**不再含 `transform`**，只剩 `box-shadow` / `translate` / `scale`
+- Rust 零改动，check / roundtrip 沿用 §4.61 基线：
+  `配置 OK：16532 组，3230 个模型名，入口密钥 已设置` / `往返差异 0 处`
+
+### 4.62.7 方法论：「两条时间轴共享一个属性名」是最隐蔽的动效失效源
+
+这轮最值得记的不是某段 CSS，而是**排查顺序**：
+
+1. **类名挂上了吗？** —— `scan_fx.py` 交叉核对：0 处「用了类名但无规则」。
+2. **声明生效了吗？** —— `color-mix` 那次（§4.43）是写法非法导致整条作废。
+3. **过渡还在吗？** —— **本轮这一层**。动画在跑、属性在变，但 `transition-duration` 实际是 0。
+
+排查方法很直接：在 DevTools 里选中元素，看 Computed 面板的 `transition-property`。
+如果它显示 `none`，就一定有 JS 在写 `style.transition`，去搜 `style.transition =`。
+
+判据可以写成一句话：**「两个效果是否写同一个 CSS 属性 / 简写？」**
+共享 `transform`、共享 `transition` 简写、共享 `animation` 简写，任何共享都会让后写的赢。
+解法永远是：**拆分到不同属性、不同层，再各给一条时间轴变量。**
+
+### 4.62.8 残留候选（下一轮可直接接）
+
+- `ModuleViews.tsx` 的 `Donut` 固定像素（`h-[104px] w-[104px]`）与 `min-h-[96px/120px]`
+  是否该 cqi 化——它们被 7 个模块 + `Checkin.tsx:636` 复用，属图表画布尺寸，
+  上一轮判定「不改」，但如果用户在窄卡片里仍看到别扭，可改成 `clamp()`。
+- `crates/gw-api/src/lib.rs:214-219` 全局 CORS `Any`。
+- `crates/gw-api/src/protocols_ext.rs:733` HMAC `expect`（实际不可 panic，改它要动返回类型）。
+- 发 v0.2.13（§4.61 + §4.62 累计）。
+
+### 4.62.9 工具坑
+
+- **Dev 浏览器 rAF 被节流到约 1000ms/帧**（§4.53 已记）。在这种页面里判断「过渡是不是真的在跑」
+  几乎不可能，只能靠 `getComputedStyle(el).transitionProperty` / `transitionDuration`
+  的**字面值**来判定，不要靠肉眼数帧。
+- **`transitionend` 在被节流的页面里根本不会触发**，`getComputedStyle` 也会直接返回**终态值**
+  （实测：`el.style.translate='0 -4px'` 后连续 6 次 40~50ms 采样，`translate` 一直是 `0px`、
+  `top` 一直 138.45；等 1500ms 后才变 `0px -4px` / `top=134.45`）。所以「过渡有没有生效」
+  不能用逐帧采样证明，只能用两条独立证据：
+  1. `transitionProperty` 里确实含着 `translate` / `scale` 且 `transitionDuration` 非 0
+     （实测 `box-shadow, translate, scale` / `0.16s, 0.16s, 0.16s`）；
+  2. 关掉过渡（`el.style.transition='none'`）做静态对照，拿到终态位移
+     （实测 `dy = -4.36px`，与 `translate: 0 -4px` 吻合）。
+- 用合成 `PointerEvent` 验证 FxCard 的 `setEasing`：本页 14 个卡片默认 `fx-hoverLift fx-easing fx-spotlight`，
+  实测 `pointerleave` → `.fx-tilt` 的 `--fx-tilt-time: 320ms`、`pointermove` → `0ms`，
+  且 `.fx-body` 的 `transition` 全程保持 `box-shadow, translate, scale`（不再被抹成 `none`）——
+  **这就是 §4.62 修复前后的直接可判据差异**。
+- 验证 Tailwind / CSS 是否真生效，最可靠的是 `npm run build` 后 grep `dist/assets/index-*.css`
+  **压缩后的原文**，而不是读源码——源码里 Tailwind 的 `@apply` / `transition-[...]`
+  会被编译展开，读源码看不出最终值。
+- 改 CSS 变量名时，务必同步改 JS 里所有 `setProperty` / `removeProperty` 的键名，
+  否则会出现「变量没设上但也没报错」的静默失效。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

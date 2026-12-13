@@ -273,16 +273,32 @@ html[data-reduce-motion='1'] [class*='[animation:drawerIn'] {
      这里只声明不裁切（没有 overflow），不影响 hoverLift 的位移与阴影。 */
   border-radius: inherit;
   transform: translate3d(0, 0, 0);
+  /* hoverLift / spring 用的是**独立属性** `translate` / `scale`，不是 `transform`：
+     3D 倾斜与磁吸由 FxCard 写在里层 `.fx-tilt` 的 `transform` 上，两者分居两层、
+     各有各的过渡时间轴。以前 hoverLift 也写成 `.fx-body { transform: ... }`，
+     而 FxCard 在「指针类动效」生效期间会把 `transition` **简写**设成 `none`
+     （原本只想关掉倾斜跟随），结果连带把上浮的过渡也抹掉 —— 鼠标一进卡片，
+     上浮就变成瞬移。改成独立属性后两条时间轴彻底解耦。 */
+  --fx-translate-time: 160ms;
+  --fx-scale-time: 160ms;
+  --fx-scale-ease: cubic-bezier(0.22, 1, 0.36, 1);
   transition:
-    transform 160ms cubic-bezier(0.22, 1, 0.36, 1),
-    box-shadow 160ms ease-out;
+    box-shadow 160ms ease-out,
+    translate var(--fx-translate-time) cubic-bezier(0.22, 1, 0.36, 1),
+    scale var(--fx-scale-time) var(--fx-scale-ease);
 }
 
-/* 倾斜层单独一层：hoverLift / spring 改的是 .fx-body，两者不会互相覆盖 */
+/* 倾斜层单独一层：hoverLift / spring 改的是 .fx-body，两者不会互相覆盖。
+ * 倾斜/磁吸的 `transform` 由 FxCard 写在这一层的行内 style 上，
+ * 所以「跟随指针要即时、离开要缓回」的过渡时间只能挂在这里。
+ * FxCard 只改 `--fx-tilt-time` 这一个变量（指针移动 → 0ms，离开 → 320ms），
+ * 不再写 `transition` 简写 —— 那会连带把 .fx-body 上的上浮过渡一起关掉。 */
 .fx-tilt {
   height: 100%;
   width: 100%;
   transform-style: preserve-3d;
+  --fx-tilt-time: 320ms;
+  transition: transform var(--fx-tilt-time) cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 /* 装饰层裁切容器。
@@ -497,9 +513,17 @@ html[data-reduce-motion='1'] .fx-scrolltelling header {
    之前只有 -3px 位移和一层很淡的阴影，在白色卡片上几乎看不出来（用户反馈
    「动效根本没有体现出来」就是这个原因）。位移加到 4px、补 0.4% 的放大
    —— 放大能明显强化「抬起来」的立体感，而 1.004 的幅度不会让相邻卡片
-   看起来错位。仍然只动 transform（不触发布局），时长 160ms 在 100~200ms 区间。 */
+   看起来错位。仍然只动 transform 类属性（不触发布局），时长 160ms 在 100~200ms 区间。
+
+   注意这里用的是独立的 `translate` / `scale` 属性，不是 `transform`：
+   FxCard 会把 tilt / magnetic 的内联 `transform` 写在同一层的 `.fx-tilt` 上，
+   而更早的写法把 hoverLift 也写成 `transform`，两者作用在**不同**元素上时没问题，
+   但 `transition: transform ...` 这条会被 FxCard 的 `transition: none`（拖拽跟随时）
+   一起抹掉。改用独立属性后，两个时间轴彻底分开：平移/缩放走 `--fx-translate-time`，
+   倾斜走 `--fx-tilt-time`，互不覆盖。 */
 .fx-hoverLift:hover .fx-body {
-  transform: translate3d(0, -4px, 0) scale(1.004);
+  translate: 0 -4px;
+  scale: 1.004;
 }
 
 /*
@@ -541,13 +565,17 @@ html[data-power-save='1'] .fx-stagger {
   animation: none;
 }
 
-/* 15. Spring：带一点回弹的悬停微缩放 */
+/* 15. Spring：带一点回弹的悬停微缩放。
+   只把这一个元素的缩放时间轴换成 260ms 过冲曲线，其它（平移、倾斜、阴影）
+   全部沿用 .fx-body 的默认时间轴 —— 早期写法是 `transition: transform 260ms ...`，
+   等于把整条 `transform` 时间轴改掉，tilt 也跟着变慢。 */
 .fx-spring .fx-body {
-  transition: transform 260ms cubic-bezier(0.34, 1.56, 0.64, 1);
+  --fx-scale-time: 260ms;
+  --fx-scale-ease: cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 
 .fx-spring:hover .fx-body {
-  transform: scale(1.012);
+  scale: 1.012;
 }
 
 /* 16. Easing：把卡内交互件统一到 ease-out 曲线 */

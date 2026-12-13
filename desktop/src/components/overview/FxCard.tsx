@@ -108,12 +108,13 @@ export function FxCard({
     if (!spotOn && !hasTilt && !hasMag) {
       body.style.transform = '';
       body.style.willChange = '';
+      body.style.removeProperty('--fx-tilt-time');
       return;
     }
     if (off) {
       body.style.transform = '';
       body.style.willChange = '';
-      body.style.transition = '';
+      body.style.removeProperty('--fx-tilt-time');
       return;
     }
 
@@ -142,7 +143,11 @@ export function FxCard({
     const setEasing = (on: boolean) => {
       if (easing === on) return;
       easing = on;
-      body.style.transition = on ? 'transform 320ms cubic-bezier(0.22, 1, 0.36, 1)' : 'none';
+      /* 只改「倾斜这一条时间轴」的变量，不碰 `transition` 简写。
+         旧写法 `body.style.transition = on ? 'transform 320ms ...' : 'none'`
+         写的是简写属性 —— 一旦设成 `none`，CSS 里 hoverLift 的 translate/scale
+         过渡也被一起抹掉（卡内只要有 tilt/magnetic，鼠标一进来上浮就变成瞬移）。 */
+      body.style.setProperty('--fx-tilt-time', on ? '320ms' : '0ms');
     };
 
     const onMove = (e: PointerEvent) => {
@@ -199,7 +204,7 @@ export function FxCard({
       if (raf) cancelAnimationFrame(raf);
       body.style.transform = '';
       body.style.willChange = '';
-      body.style.transition = '';
+      body.style.removeProperty('--fx-tilt-time');
     };
   }, [hasMag, hasTilt, spotOn, off]);
 
