@@ -297,6 +297,25 @@ html[data-reduce-motion='1'] [class*='[animation:drawerIn'] {
     min-height: 0;
     flex: 1 1 auto;
   }
+  /* 页内「最后一张卡填满剩余高度」。
+     监控与流水（matrix 页签）四块 48 + 99 + 260 + 366 加三个 16px 间距等于
+     821，比页壳 788 多 33，滚动容器量到 scrollHeight 820 clientHeight 788
+     —— 只是露出 12px，看起来像布局 bug 而不是内容多。
+     给它 flex:1 之后卡片高度由剩余空间决定，卡内表格盒子自己 overflow:auto，
+     页面正好一屏，表格能滚多少滚多少；窗口再矮就 min-height 兜住，多余部分
+     才回归页面滚动。 */
+  .rg-page-fit > .rg-grow {
+    display: flex;
+    /* 下限 150 是量出来的：960×760 时页壳高 648，此刻 KPI 卡已经折成两行（94），
+       排行卡 260、页头 94，加三个 16px 间距后留给这张卡的只剩 152；下限 180
+       会让总高顶到 663，页面又多出一条「卡边缝」——正是这次要消掉的那种观感。
+       150 在 960×760 与 1440×720（剩 153）两档都留有余量，卡内表格仍有约 90px
+       可视区（两行多）；窗口再矮（1440×640）由这张卡自己顶住下限，页面整体滚动。 */
+    min-height: 150px;
+    flex: 1 1 auto;
+    flex-direction: column;
+    overflow: hidden;
+  }
   .rg-fill > .rg-fill-body {
     flex: 1 1 0%;
     min-height: 132px;

@@ -282,7 +282,10 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
             </div>
           </div>
 
-          <div className="apple-card overflow-hidden">
+          {/* §4.98：页壳 788px、四块加起来 821px，滚动区会露出 12px 的「半个卡边」，
+              看着像布局 bug。给最后一张卡 rg-grow（index.css 里 flex:1 + 内部
+              滚动），表格自己吃掉剩余高度，页面正好一屏。 */}
+          <div className="apple-card rg-grow">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline/70 px-4 py-3">
               <div>
                 <h3 className="text-[14px] font-semibold text-ink">站点 × 模型成功率明细</h3>
@@ -299,7 +302,7 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
                 />
               </label>
             </div>
-            <div className="max-h-[360px] overflow-auto">
+            <div className="min-h-0 flex-1 overflow-auto">
               {matrixPhase === 'loading' && !matrix.length ? (
                 <LoadingState text="正在汇总矩阵数据…" />
               ) : matrixPhase === 'error' && !matrix.length ? (
