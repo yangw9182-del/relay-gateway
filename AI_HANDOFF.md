@@ -8453,6 +8453,99 @@ Hero 边框 0.22 → 0.3、外发光 0.42 → 0.5，空态格线 0.10 → 0.14�
   延迟吃满 144ms。属已知且不影响正确性，见 §4.73.4。
 - 空态格线在 `prefers-reduced-motion` / 省电模式下无需关闭（静帧，不动画、不重绘）。
 
+## 4.75 表格：让 sticky 表头真的粘住，让列宽回到可视区
+
+### 4.75.1 陈年 bug：13 张表的表头根本没粘住
+
+全站 13 处表格都写了 `sticky top-0` 的 `<th>`，也都带了 Tailwind 的 `border-collapse` 工具类。
+实测（接入站点页把内层滚动容器 `scrollTop = 300`）：
+
+- `<table>` computed `border-collapse: collapse`；
+- `<th>` computed `position: sticky; top: 0px` —— 属性全部"正确"；
+- 但 `th.getBoundingClientRect().top === -27` —— **表头跟着内容一起滚出视口了**。
+
+这是 Chrome 的已知行为：`border-collapse: collapse` 下，表格的边框归表格自身绘制，
+sticky 定位的 `th` 无法撑起自己的边框盒，粘性失效。属性对、视觉错，和 §4.73/§4.74 里
+"computed 正确但看不见"是同一类问题。
+
+受影响 13 处（全部带 sticky th + border-collapse）：
+`Settings.tsx:621`、`Pool.tsx:353/455/494`、`Logs.tsx:309`、`Checkin.tsx:710/789/883`、
+`Models.tsx:181`、`Groups.tsx:228`、`Ecosystem.tsx:852`、`Accounts.tsx:329`、`CallsTable.tsx:68`。
+
+### 4.75.2 修法：CSS 全局改回分离边框模型
+
+不改 13 个 TSX 文件（改动面大、易漏），在 `index.css` 尾部加一段无 layer 的自定义 CSS ——
+Tailwind 工具类在 `@layer utilities` 里，无 layer 的规则天然胜出，不需要 `!important`：
+
+```css
+table.border-collapse { border-collapse: separate; border-spacing: 0; }
+table.border-collapse thead th {
+  white-space: nowrap;
+  border-bottom: 1px solid rgb(var(--c-border) / 0.75);
+}
+table.border-collapse tbody td { border-bottom: 1px solid rgb(var(--c-border) / 0.45); }
+table.border-collapse tbody tr:last-child td { border-bottom: 0; }
+```
+
+三个细节：
+
+1. `border-spacing: 0` 让分离模型和 collapse 的间距完全一致，视觉上等价；
+2. 分离模型下 `<tr>` 的 `border-bottom` 不再绘制（原来各表都写在 `tr` 上），
+   行线改挂 `td`，最后一行要显式清零，否则卡片底部多一条与圆角打架的线；
+3. `white-space: nowrap` 顺带修了第二个缺陷。
+
+### 4.75.3 表头竖排：一个汉字一行
+
+`nowrap` 之前，窄列的表头会逐字换行——「成/败」渲染成竖向三行（成 / / / 败），
+「可用账号」「冗余容量」同样。实测表头高度 37~41px，其中「成/败」列占 41px。
+
+做过对照实验（把 `thead th` 改回 `white-space: normal`）：
+
+| 页面 | 横向溢出 | th 最高 |
+| --- | --- | --- |
+| 账号运维 nowrap | 239px | 41px |
+| 账号运维 normal | 194px | 54px（「成/败」竖排） |
+
+nowrap 只多 45px 横向滚动，却省掉 13px 表头高度 + 竖排的观感灾难。
+**结论：保留 nowrap。** 数据表里横向滚动是可接受的，竖排汉字不是。
+
+### 4.75.4 列宽收敛：让 9 列表回到 709px 内
+
+修完 sticky 后开始看横向溢出（窗口 1000px，卡片 719px，扣内层 padding 后可用 **709px**）：
+
+| 页面 | 修前溢出 | 修后 | 手段 |
+| --- | --- | --- | --- |
+| 账号运维 | **239** | **133** | 名字列外层 `min-w-0 max-w-[260px]`，站点名/账号名/副标题加 `truncate` |
+| 代理出口池 | 81 | **10** | 样本表出口地址列 `max-w-[260px]` → `max-w-[170px] truncate` |
+| 可用模型 | 57 | **13** | 前两列 `max-w-[280px]` / `max-w-[260px]`，模型名与别名 `truncate` |
+| 接入站点 | 57 | **7** | 首列 `max-w-[200px]`，标题 `truncate`，副行加 `min-w-0` |
+
+账号运维那列是根源：9 列里 `站点 / 账号` 一列实测宽 **407px**，因为账号名是「一行完整文本」
+且没有任何 `max-w`——40+ 字符的 key 名直接把它撑开。加 `max-w-[260px]` 后降到 301px，
+其余 8 列宽度完全不变（46/61/301/66/52/46/104/69/96）。
+
+两个 flex 细节：`truncate` 要生效，父级 flex 容器必须有 `min-w-0`
+（否则 flex 子项按 `min-content` 撑开，省略号永远不出现）；
+外层 `<td>` 上的 `max-w-*` 控制的是整个单元格，`min-w-0` 控制的是行内 flex 链。
+
+### 4.75.5 验收
+
+- `npm run build`：`2253 modules transformed`，`built in 6.00s`；
+  `dist/assets/index-B8rZr5hK.css` **75.78 kB**（gzip 14.34）、`index-hRMODyKn.js` 371.69 kB；
+  `react 0.06 / icons 42.26 / grid 211.66 / charts 449.09` 未变。
+- sticky 生效实测：内层容器滚到 300 后，`th.top === inner.top === 173`（delta 为 0）；
+  `border-collapse: separate`、`border-spacing: 0px`、td 底边 0.8px、末行 `border-bottom: 0`。
+- 全站 11 个页面 `err: false`，横向溢出见上表。
+
+### 4.75.6 遗留
+
+- 账号运维 133px、签到中心「签到站点清单」296px 都是**列数本身造成的**
+  （9 列 / 9 列），横向滚动在此类数据表里可接受，不再收窄。
+- `Pool.tsx:366`（冷却中出口表）仍为 `max-w-[260px]`，该表当前无数据，
+  有数据时可能仍有溢出，等实际出现再调。
+- 表格外层的 `max-h-[calc(100vh-225px)]` 是硬编码视口高度假设，窗口很矮时
+  （<500px 高）会算出过小的可用高度；未在本轮处理。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

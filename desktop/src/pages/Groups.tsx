@@ -265,10 +265,13 @@ export function GroupsPage({
                       onClick={() => onInspect(r.id)}
                       className="cursor-pointer border-b border-hairline/45 transition last:border-b-0 hover:bg-elevated/60"
                     >
-                      <td className="px-4 py-2.5">
-                        <div className="font-semibold text-ink">{r.name || r.id}</div>
-                        <div className="mt-0.5 flex items-center gap-1">
-                          <span className="font-mono text-[11px] text-muted">{r.path || r.id}</span>
+                      <td className="max-w-[200px] px-4 py-2.5">
+                        {/* 首列原来完全没有宽度上限：站点名与 path 都是完整字符串，
+                            名字一长（实测 40+ 字符的站点名 + 长 path）整列就把
+                            8 列推到 709px 可用宽度之外，表格出横向滚动条。 */}
+                        <div className="truncate font-semibold text-ink">{r.name || r.id}</div>
+                        <div className="mt-0.5 flex min-w-0 items-center gap-1">
+                          <span className="truncate font-mono text-[11px] text-muted">{r.path || r.id}</span>
                           {r.pace_acct && (
                             <span title="账号级节流：同账号成功后 3s 内不重复发车，429 后退避">
                               <Pill tone="info">节流</Pill>

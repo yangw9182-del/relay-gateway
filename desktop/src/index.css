@@ -946,6 +946,42 @@ html.dark .rg-state::before {
     linear-gradient(to bottom, rgb(var(--c-accent) / 0.14) 1px, transparent 1px);
 }
 
+/*
+ * 表格固定表头（§4.75）
+ *
+ * 全站 13 张表都写了 `sticky top-0` 的 `<th>`，但它们同时带着 Tailwind 的
+ * `border-collapse` 工具类 —— 而 `border-collapse: collapse` 下 Chrome 不绘制
+ * 粘性表头：实测把 Groups 页内层容器滚到 200px 后，`th` 的 computed 仍是
+ * `position: sticky; top: 0px`，实际 `getBoundingClientRect().top` 已经变成
+ * -27（跟着内容滚走了）。也就是说「表头吸顶」这一条从来没生效过，
+ * 只是没人把表格滚起来看。
+ *
+ * 修法是不动 13 个文件、只改全局：把带 `.border-collapse` 的表切回分离边框
+ * 模型（`border-spacing: 0` 让单元格间距保持 0，视觉上与 collapse 一致），
+ * 于是 sticky 立刻生效。代价是分离模型下 `<tr>` 的 `border-bottom` 不再绘制，
+ * 所以行分隔线改挂到 `<td>` 上，并给最后一行收尾。
+ *
+ * 顺带修掉另一类「看着像搭积木」的毛病：`成/败`、`可用账号`、`冗余容量`
+ * 这类短表头在窄列里被挤成竖排文字（一个汉字一行）。表头统一 nowrap。
+ */
+table.border-collapse {
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+table.border-collapse thead th {
+  white-space: nowrap;
+  border-bottom: 1px solid rgb(var(--c-border) / 0.75);
+}
+
+table.border-collapse tbody td {
+  border-bottom: 1px solid rgb(var(--c-border) / 0.45);
+}
+
+table.border-collapse tbody tr:last-child td {
+  border-bottom: 0;
+}
+
 /* Crisp scrollbars with legible contrast across light & dark themes */
 ::-webkit-scrollbar {
   width: 9px;

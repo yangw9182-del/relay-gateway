@@ -519,7 +519,7 @@ export function PoolPage({
                       key={r.url}
                       className="border-b border-hairline/45 transition last:border-b-0 hover:bg-elevated/55"
                     >
-                      <td className="max-w-[260px] truncate px-4 py-2 font-mono text-ink">{r.url}</td>
+                      <td className="max-w-[170px] truncate px-4 py-2 font-mono text-ink">{r.url}</td>
                       <td className="px-3 py-2">
                         <Pill>{(r.scheme || 'http').toUpperCase()}</Pill>
                       </td>

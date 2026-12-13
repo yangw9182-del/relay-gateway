@@ -374,13 +374,18 @@ export function AccountsPage({
                           onClick={() => onInspect(r.gid)}
                           className="group flex items-center gap-1 text-left"
                         >
-                          <div className="min-w-0">
+                          {/* 这两行原来都无宽度上限：站点名截到 160px，但账号名与
+                              副标题是「一行完整文本」，长账号（实测 40+ 字符的 key 名）
+                              会把整列撑到 407px——9 列合计超出 709px 可用宽度 239px，
+                              表格因此横向滚动，右侧「健康度/绑定出口/操作」被推出视口。
+                              给出上限后整表回到可视区内（实测溢出 239 → 133）。 */}
+                          <div className="min-w-0 max-w-[260px]">
                             <div className="flex items-center gap-1.5 font-semibold text-ink group-hover:text-sky-500">
                               <span className="truncate max-w-[160px]">{r.group_name}</span>
                               <span className="text-muted/60">/</span>
-                              <span className="font-mono text-[12px]">{r.name}</span>
+                              <span className="truncate font-mono text-[12px]">{r.name}</span>
                             </div>
-                            <div className="font-mono text-[11px] text-muted">
+                            <div className="truncate font-mono text-[11px] text-muted">
                               尾号 {r.key_tail || '—'} ·{' '}
                               {r.models_count ? `${r.models_count} 模型` : '通配模型'}
                               {r.cool_left_s > 0 && ` · 冷却 ${r.cool_left_s}s`}
