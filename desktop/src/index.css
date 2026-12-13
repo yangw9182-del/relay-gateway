@@ -1042,6 +1042,35 @@ html:not([data-glass='1']) .rg-tele::before {
       rgb(var(--c-accent) / 0.32) 100%);
 }
 
+/* —— 页面级标题的落点（§4.78）——
+ * 「运行概览」以外的 10 个页面标题（`text-[20px] font-bold tracking-tight text-ink`）
+ * 都是纯黑字直接压在画布上，和卡片内那些 13px 的模块标题相比反而"没有分量"：
+ * 一级标题本该是整页最重的一行，但这里它只是一行更大的灰字。
+ *
+ * 不动任何 TSX：用属性选择器命中这串唯一的 class 组合（8 个页面 8 处，
+ * 登录反代 / 接入客户端 / 调用历史 用的是另一套 PageHeader），
+ * 在字前补一根与首页 Hero 标题同款的 3px accent 短柱，
+ * 让「页面」和「卡片」形成两个明确的层级。
+ *
+ * 注意 `.tracking-tight` 也出现在别处，所以必须整串匹配；
+ * 用 `::before` + inline-flex，不额外占文档流高度（行内元素竖直居中）。
+ */
+h1.text-\[20px\].tracking-tight.font-bold {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+h1.text-\[20px\].tracking-tight.font-bold::before {
+  content: '';
+  flex: none;
+  width: 3px;
+  height: 0.78em;
+  border-radius: 2px;
+  background-image: linear-gradient(180deg,
+      rgb(var(--c-accent) / 0.95) 0%,
+      rgb(var(--c-accent) / 0.28) 100%);
+}
+
 /* Crisp scrollbars with legible contrast across light & dark themes */
 ::-webkit-scrollbar {
   width: 9px;

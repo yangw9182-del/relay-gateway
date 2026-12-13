@@ -13,6 +13,7 @@ import {
 import { fmtClock, fmtCompact } from './lib/format';
 import { applyTheme, cycleNextTheme, initAppearance, type ThemeId } from './lib/themes';
 import { applyMotionAttrs, getMotion, watchPageVisibility } from './lib/motion';
+import { installAutoTitle } from './lib/auto-title';
 import { startPolling } from './lib/power';
 import type { SeriesBucket, StatsResponse, ViewKey } from './types';
 import { TitleBar } from './components/TitleBar';
@@ -177,6 +178,9 @@ export default function App() {
   useEffect(() => {
     return watchPageVisibility();
   }, []);
+
+  // 悬浮才生成 title：全站被 truncate 吞掉的文本兜底可读（见 lib/auto-title.ts）
+  useEffect(() => installAutoTitle(), []);
 
   useEffect(() => {
     void (async () => {

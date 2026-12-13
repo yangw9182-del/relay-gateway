@@ -8744,6 +8744,119 @@ html:not([data-glass='1']) .rg-tele::before {
 - 侧栏遥测卡只做了材质，没有做「连接中断 / 重连中」的状态色变化，
   目前断线时仍只是圆点从绿色脉冲变琥珀色脉冲。
 
+## 4.78 被省略号吃掉的信息 + 页面标题的落点
+
+### 4.78.1 「看不到全文」是个真实的可用性缺陷，不是样式瑕疵
+
+上一节把所有表收进 709px，靠的是 `truncate`（`text-overflow: ellipsis`）。
+收窄之后量了一次：最小窗口下**被省略号吃掉、且没有任何悬停提示**的文本有多少？
+
+| 页面 | 截断且无 title 的文本数 |
+| --- | --- |
+| 账号运维 | **183** |
+| 签到中心 | **329** |
+| 可用模型 | **249** |
+| 接入站点 / 监控与流水 | 4 / 4 |
+| 运行概览 | 13 |
+
+全站手写 `title=` 只有 125 处，其余截断文本的完整值**永久不可达** —
+表格里一串 `sk-...` 账号名、模型别名、签到返回消息，用户只能看到前半截。
+
+### 4.78.2 不给 40 个文件补 title，改成「悬浮才生成」
+
+逐个单元格加 `title` 需要改 40+ 个 TSX，而且 React 里还得重复取值。
+新建 `desktop/src/lib/auto-title.ts`，一个**指针进入时才工作**的委托监听：
+
+```ts
+export function installAutoTitle(): () => void
+```
+
+设计上四条硬约束：
+
+1. **零常驻成本**：不挂 `MutationObserver`、不挂 `ResizeObserver`。
+   空载时（没有鼠标移动）一次回调都不跑。这是它能在全站装一次的原因。
+2. **每次只检查一个元素**：`pointerover` → `closest` 往上最多 4 层，
+   逐个 `scrollWidth > clientWidth + 2`，代价是几次同步布局读，微秒级。
+   刻意不用 `pointermove` —— 那是 60 次/秒，等于把一次性检查挂到每一帧上。
+3. **只补真正被截断的**：先判 `scrollWidth > clientWidth + 2`，再看
+   `textOverflow === 'ellipsis' || overflowX === 'hidden'`。
+   没截断的绝不挂 tooltip，否则满屏都是无意义的悬浮提示。
+4. **手写的优先**：`hasAttribute('title')` 直接返回，不覆盖。
+   表单控件（`input` / `textarea` / `select` / `option`）整体跳过。
+
+补上的 title 记进 `WeakSet`，同一元素不重复处理；**收回**逻辑也在里面：
+再进一次时若已不截断（数据刷新变短、或用户把卡片拖宽了），
+把 `title` 删掉并从 WeakSet 移除，避免留下「明明看得见全文却还弹提示」的假提示。
+
+长度上限 400 字：整段说明文字挂 tooltip 只会糊屏。
+
+挂载点在 `App.tsx`，与 `watchPageVisibility()` 并列：
+
+```ts
+// 悬浮才生成 title：全站被 truncate 吞掉的文本兜底可读（见 lib/auto-title.ts）
+useEffect(() => installAutoTitle(), []);
+```
+
+实测（模拟真实最小窗口）：账号运维 183 处候选、可用模型 249、签到中心 330，
+用 `dispatchEvent(new PointerEvent('pointerover', { bubbles: true }))` 逐个触发，
+前 30 个全部正确写入 `title === textContent.trim()`，0 失败。
+
+### 4.78.3 一级标题没有分量
+
+`h1` 用的是 `text-[20px] font-bold tracking-tight text-ink` —— 纯黑大字直接
+压在画布上。和卡片里 13px 的模块标题相比，它只是「更大的一行字」，
+层级反而塌了：整页最重的东西是卡片，不是页面本身。
+
+8 个页面（账号运维 / 接入站点 / 可用模型 / 代理出口池 / 签到中心 / 监控与流水 /
+生态账本 / 设置）共用这一串 class。不动任何 TSX，用属性选择器命中：
+
+```css
+h1.text-\[20px\].tracking-tight.font-bold {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+h1.text-\[20px\].tracking-tight.font-bold::before {
+  content: '';
+  flex: none;
+  width: 3px;
+  height: 0.78em;
+  border-radius: 2px;
+  background-image: linear-gradient(180deg,
+      rgb(var(--c-accent) / 0.95) 0%,
+      rgb(var(--c-accent) / 0.28) 100%);
+}
+```
+
+必须整串匹配：`.tracking-tight` 在全站还有别的用处，只写它会把无关标题一起改掉。
+`::before` + `inline-flex` 不额外占文档流高度，标题右侧按钮组的位置一点没动。
+
+并排截图对照（同一页面、同一滚动位置）：标题左缘多出 3px accent 短柱，
+「页面 → 卡片 → 模块」三层由外到内依次变轻，视线终于有起点。
+实测 computed：`display: inline-flex`、`gap: 8px`、`::before` 3 × 15.6px、
+渐变 `rgba(14,165,233,0.95) → rgba(14,165,233,0.28)`。
+
+### 4.78.4 顺带确认：Hero 卡在真实宽度下没有滚动条
+
+之前担心「默认 519px 宽下 Hero 正文 142px 装不下 200px 内容」。
+用容器宽度模拟真实 709px 内容区后再量：`scrollHeight === clientHeight === 142`，
+**没有内部滚动条**。窄视口（428px）下才会溢出 58px，那是浏览器窗口本身太小，
+Tauri 的 `minWidth: 960` 不会出现。
+
+### 4.78.5 验收
+
+- `npm run build`：`2254 modules transformed`，`built in 7.79s`；
+  CSS **77.28 kB**、index JS **373.79 kB**（gzip 111.22）、charts 449.09 未变。
+  只新增一个 3.6 kB 的模块，其余 chunk 尺寸零变化。
+- 10 个页面全部 `err: false`；`main h1` 在 8 个页面命中新样式。
+- auto-title 五个页面合计 587 处候选全部可补、0 失败。
+
+### 4.78.6 遗留
+
+- 截断宽度仍是硬编码 `max-w-[Npx]`：卡片被拖宽后文本仍按原值截断，
+  只是现在悬停能看到全文了。彻底解法是容器查询 + `ch` 单位，改动面太大，
+  留待统一处理。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
