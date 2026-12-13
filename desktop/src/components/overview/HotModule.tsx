@@ -120,7 +120,7 @@ export function HotModule({ ctx, mode }: { ctx: OverviewCtx; mode?: 'hot' | 'sit
                 key={g.id}
                 type="button"
                 onClick={() => onInspect(g.id)}
-                className="flex w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left transition hover:bg-elevated/70"
+                className="flex w-full items-center gap-2 rounded-xl px-1.5 py-2 text-left transition hover:bg-elevated/70"
               >
                 <span
                   className={`h-2 w-2 shrink-0 rounded-full ${
@@ -134,7 +134,7 @@ export function HotModule({ ctx, mode }: { ctx: OverviewCtx; mode?: 'hot' | 'sit
                 <Pill tone={g.tier === 'fast' ? 'ok' : 'info'}>
                   {g.tier === 'fast' ? '快速' : g.tier === 'normal' ? '普通' : '可用'}
                 </Pill>
-                <div className="w-14 shrink-0 text-right">
+                <div className="w-12 shrink-0 text-right">
                   <div className="font-mono rg-t-md font-semibold tabular-nums text-ink">
                     {g.alive} / {g.accounts}
                   </div>
@@ -142,7 +142,10 @@ export function HotModule({ ctx, mode }: { ctx: OverviewCtx; mode?: 'hot' | 'sit
                     <div className="h-full rounded-full bg-emerald-500" style={{ width: `${ratio}%` }} />
                   </div>
                 </div>
-                <ChevronRight size={14} className="shrink-0 text-muted/60" />
+                {/* 窄到 3 栅格（160px 左右）时这一行的固定宽度已经挤满，
+                    尾部的箭头只是装饰、既点不出新东西也让内容溢出 1px。
+                    由 Overview 的容器查询在 <=200px 时把它整段收起（连同它前面的 gap）。 */}
+                <ChevronRight size={14} className="hot-detail-chev shrink-0 text-muted/60" />
               </button>
             );
           })}

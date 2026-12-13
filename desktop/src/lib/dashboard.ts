@@ -93,8 +93,11 @@ export const MODULES: ModuleDef[] = [
   { id: 'health', title: '健康度与出口', desc: '成功率环形 + 地区分布', lg: { x: 7, y: 20, w: 5, h: 20 }, minW: 4, minH: 17, deps: [] },
   { id: 'tiers', title: '站点分级', desc: '按响应等级的站点与活号分布', lg: { x: 0, y: 40, w: 6, h: 22 }, minW: 3, minH: 15, deps: ['groups'] },
   // hot 放 6 条记录，h 要 22 单位（约 406px）才不滚动；与 tiers 同高，下一行都从 y62 起。
-  // minH 20：把宽度压到 minW=4（232px）时 6 行记录自然高 353px，20 单位（370px）刚好装下。
-  { id: 'hot', title: '热门调度', desc: '真实路由尝试次数 Top', lg: { x: 6, y: 40, w: 6, h: 22 }, minW: 4, minH: 20, deps: ['groups'] },
+  // minH 20：把宽度压到 3 栅格（1340 下 256px、960 下 161px）时 6 行记录自然高约 365px，
+  // 20 单位（370px）刚好装下。§4.93 之前这里是 minW=4，理由是 detail 行在 160px 下横向
+  // 溢出 38px（行内 gap-3 + px-2.5 + w-14 太肥）；把行内改成 gap-2 / px-1.5 / w-12 后
+  // 自然最小宽降到约 159px，3 栅格不再挤破，于是放开 minW=3。
+  { id: 'hot', title: '热门调度', desc: '真实路由尝试次数 Top', lg: { x: 6, y: 40, w: 6, h: 22 }, minW: 3, minH: 20, deps: ['groups'] },
   // 从这一行起原本全部锁在 4 栅格（约 232px），注释写的是「3 栅格只有 171px，
   // 签到概览会折行被截、成本估算小卡会溢出」。§4.92 逐块实测后结论更细：
   //   签到概览 3 列（160px）差 69px、成本估算差 4px —— 这两块确实必须留 4；

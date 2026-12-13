@@ -10206,6 +10206,123 @@ return 了。原因链（三处源码互相印证）：
 - 探针拖拽会经 `onLayoutChange` 落盘到 `rg.dashboard.v5`。测完记得
   `localStorage.removeItem('rg.dashboard.v5')` + reload 复位。
 
+### 4.93 首页缩放（三）：hot 也放开到 3 栅格，容器查询收掉尾部箭头
+
+#### 4.93.1 为什么 §4.92 没一起改
+§4.92 把 5 块从 minW 4 放到 3，唯独 `hot`（高速主力站点 Top 6）留在 4。原因是在
+960 宽 3 栅格（160px）下强制量出来两个溢出：
+
+- 纵向 `oy +65`：6 条记录在窄卡里折行、自然高约 365px，而卡片 20 单位 = 370px，其实
+  **勉强装得下**（这一条后来证明是可以的，只要把行内挤瘦）。
+- 横向 `ox +38`：detail 视图那一行的自然最小宽约 178px，而 160px 卡里正文只有 139px。
+  这是真正卡住的那条。
+
+横向溢出的精确构成（960 宽 3 栅格，卡 161px）：正文 `.rg-mbody` 的 clientWidth 是
+159（卡 161 减边框 2），再减 padding 10+10 后行的可用宽只有 **139px**；而行内固定宽
+= 色点 8 + 4 个 8px 间隙 32 + Pill 42 + 右侧数字块 48 + ChevronRight 14 = **150px**。
+差 11px（早期记的 38px 是按更肥的 `gap-3`/`px-2.5`/`w-14` 算的）。
+
+#### 4.93.2 三层修法
+
+**（a）行内挤瘦**（`desktop/src/components/overview/HotModule.tsx` detail 视图）：
+
+- 行 `<button>` 的 className：`gap-3`(12) → **`gap-2`**(8)、`px-2.5`(10) → **`px-1.5`**(6)
+  → 共省 4×4 + 2×4 = 24px。
+- 右侧数字块：`w-14`(56) → **`w-12`**(48) → 省 8px。
+- 挤完后行的固定宽仍是 150（间隙那 4×8 还是占着），但行 clientWidth 从 139 没变 —— 所以
+  还差 11px。**只靠挤间距不够。**
+
+**（b）尾部箭头改用容器查询收起**（两层配合）：
+
+- `HotModule.tsx` 那个 `<ChevronRight size={14} className="shrink-0 text-muted/60" />`
+  加一个类名 → **`className="hot-detail-chev shrink-0 text-muted/60"`**，并在上方写注释
+  说明「窄到 3 栅格时这个箭头只是装饰，由 Overview 的容器查询在 <=200px 收起」。
+- `desktop/src/pages/Overview.tsx` 内联样式里，紧跟已有的
+  `@container (max-width: 92px) { .rg-dash .kpi-grid .rg-fluid-hint { display:none } }`
+  之后新增：
+
+```css
+@container (max-width: 200px) {
+  .rg-dash .hot-detail-chev {
+    display: none;
+  }
+}
+```
+
+`.react-grid-item` 早就写了 `container-type: inline-size`（§4.9x 之前为 kpi 的窄卡删修饰
+加的），所以容器查询可以直接用。阈值 200px 是这么来的：1340 宽 3 栅格是 256px（箭头要
+留着）、960 宽 3 栅格是 160px（必须收），200 正好落在两者之间，留了余量。
+
+箭头收起后，行内固定宽 = 8 + 32 + 42 + 48 = 130，连同它占的那个间隙 8 一起释放 22px →
+150 − 22 = 128 < 139，**富余 11px**。后来实测行 scrollWidth 正好 139，与 clientWidth 相等。
+
+**（c）放开 minW**（`desktop/src/lib/dashboard.ts`）：
+
+```ts
+  { id: 'hot', title: '热门调度', desc: '真实路由尝试次数 Top', lg: { x: 6, y: 40, w: 6, h: 22 }, minW: 3, minH: 20, deps: ['groups'] },
+```
+
+`minH` **保持 20 不动**：960 宽 3 栅格下 6 行自然高约 365px，20 单位（370px）刚好装下；
+h（默认 22 = 408px）本来就比它高，缩到 20 也够。注释改写成：
+
+> hot 放 6 条记录，h 要 22 单位（约 406px）才不滚动；与 tiers 同高，下一行都从 y62 起。
+> minH 20：把宽度压到 3 栅格（1340 下 256px、960 下 161px）时 6 行记录自然高约 365px，
+> 20 单位（370px）刚好装下。§4.93 之前这里是 minW=4，理由是 detail 行在 160px 下横向
+> 溢出 38px（行内 gap-3 + px-2.5 + w-14 太肥）；把行内改成 gap-2 / px-1.5 / w-12 后
+> 自然最小宽降到约 159px，3 栅格不再挤破，于是放开 minW=3。
+
+#### 4.93.3 实测
+
+**（a）强制宽度直量**（iframe 内直写 `style.width` / `style.height='370px'`，等 300ms）：
+
+| 档 | realW | `.rg-mbody` bCW/bSW | ox | oy | 行 rowCW/rowSW | `.hot-detail-chev` display |
+|---|---|---|---|---|---|---|
+| 161px（960 宽 3 列） | 161 | 159 / 159 | **0** | 0 | 139 / 139 | **none** |
+| 256px（1340 宽 3 列） | 256 | 254 / 254 | **0** | 0 | 234 / 234 | block |
+
+→ 容器查询精准生效：161 下箭头收起、行 scrollWidth 从 150 掉到 139 与 clientWidth 相等，
+**1px 溢出彻底消除**；256 下箭头正常显示、无溢出。
+
+**（b）真实拖拽**（1340×860，`.react-resizable-handle-e`）：`高速主力站点 Top 6` 从 523
+起拖 e 手柄左移 —— `dx -210` → 气泡 `4 × 22`；`dx -240` 起 → `3 × 22 · 最窄` 且带
+`rg-at-min`；`dx -270 / -300 / -330` 宽度锁 **256**、`.react-grid-placeholder` 全程 1。
+松手 → **finW 255 / finH 408**，`ox:0 oy:0`，`rowCW 233`。（255 vs 理论 256 是
+`Math.round` 像素取整，正常。）
+
+**（c）960 宽全页复查**：`.rg-dash` 宽 679，14 块 `oy/ox` **全 0**；宽度
+679 / 679 / 391 / 276 / 334 / **160（hot）** / 391 / 276 / 218 / 161 / 218 / 679 / 334 / 333。
+hot 在 960 宽 3 栅格 = 160px，容器查询同样收起箭头，零溢出。
+
+**（d）布局复位**：`localStorage.removeItem('rg.dashboard.v5')` + `location.reload()` +
+等 6500ms → 14 块全部回默认：1059×180 / 1059×180 / 613×370 / 434×370 / 524×408 / 523×408 /
+613×294 / 434×294 / 345×332 / 345×332 / 345×332 / 1059×218 / 524×294 / 523×294。
+
+#### 4.93.4 构建基准（已更新）
+
+- `chkbt.py`：**`css block lines 77 .. 698 / issues 0 / total lines 1422`**
+  （旧 `77 .. 686 / 1410` 作废 —— 新增的容器查询块与注释把行数推后了 12 行）。
+- `npm run build`：**2254 modules** / 6.75s；`index` CSS **80.06 kB**（gzip 15.13，未变）；
+  index JS **378.61 kB**（gzip 114.19，比 §4.92 的 378.17 增 0.44 kB —— 新增类名与
+  容器查询所致）；charts 449.09 / grid 211.66 / icons 42.26 不变。
+
+#### 4.93.5 现状小结（14 块的 minW）
+
+3 栅格：traffic / tiers / **hot** / calls / modelRank / failRank。4 栅格：health / connect /
+checkinCal / cost / freeQuota。6 栅格：hero / kpi / ops。
+
+默认布局里现在只剩 `checkinCal`（4/4）一处 `w === minW`，而它是内容真的需要 4 栅格
+（3 栅格纵向差 69px）。其余有横向余量的块都能真的缩动，配合 §4.91 的尺寸气泡，
+「有些模块缩小放大，看着很别扭」这一条到此收口。
+
+#### 4.93.6 遗留
+
+- **`freeQuota` minW 4→3**：960 实测 3 栅格 `oy/ox` 全 0，可以放开；但它默认 6 栅格
+  已有 2 列余量，不属于「锁死」痛点，保守留下。
+- **`ROW_HEIGHT 9→6` + `GRID_MARGIN [12,10]→[12,6]`（步长 19→12px）**：仍暂缓，需要把
+  14 块的 `h`/`minH`/`y` 全部按 `h×19-10` 反算再 `(px+6)/12` 取整，风险大。
+- 探针拖拽会经 `onLayoutChange` 落盘到 `rg.dashboard.v5`。测完记得
+  `localStorage.removeItem('rg.dashboard.v5')` + reload，否则下次打开首页看到的是被压小的卡。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
