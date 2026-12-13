@@ -484,15 +484,22 @@ function useGridStyles() {
      卡片内部字号不受影响：那些元素的最近容器仍是卡片自己。 */
   container-type: inline-size;
 }
-/* 网格窄时（960 最小窗口：网格 657px、每卡 123.5px）把左右内边距从 17px 收到 11px。
-   卡片本职是「一屏五行数据」，123.5px 里吃掉 34px 边距只剩 88px 正文，
-   标题和说明都要折行或截断；收到 11px 后正文 101px，标题「启用站点」一行放得下。
-   注意这条必须挂在网格（祖先容器）上、作用于卡片：卡片自己也是容器，
-   容器查询查不到自己，只能由祖先网格的宽度来分档。 */
+/* 左右内边距按**网格**宽度分三档（而不是继续用 cqi：见上面 container-type 的注释，
+   cqi 在这个位置永远被 17px 上限截断，等于写死 17px）。
+   实测 960 最小窗口网格 657px、每卡 123.5px：17px 边距吃掉 34px（27%）只剩 88px
+   正文，标题和说明都要折行或截断；收到 11px 后正文 101px，「启用站点」一行放得下。
+   1200 窗口网格 899px、每卡 167px：13px 边距给正文 141px，说明文字不必两行。
+   1400 以上每卡 190px+，17px 才真正显得舒展。 */
 @container (max-width: 720px) {
   .rg-dash .kpi-grid .rg-fluid-card {
     padding-left: 11px;
     padding-right: 11px;
+  }
+}
+@container (min-width: 720.5px) and (max-width: 940px) {
+  .rg-dash .kpi-grid .rg-fluid-card {
+    padding-left: 13px;
+    padding-right: 13px;
   }
 }
 /* 132px 以下：图标与「/ 分母」让位——「7,747 / 1.7 万」在 76px 卡宽里必然被截。

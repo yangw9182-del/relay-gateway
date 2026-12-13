@@ -519,7 +519,7 @@ export function PoolPage({
                       key={r.url}
                       className="border-b border-hairline/45 transition last:border-b-0 hover:bg-elevated/55"
                     >
-                      <td className="max-w-[152px] truncate px-3 py-2 font-mono text-ink" title={r.url}>
+                      <td className="max-w-[142px] truncate px-3 py-2 font-mono text-ink" title={r.url}>
                         {r.url}
                       </td>
                       <td className="px-3 py-2">

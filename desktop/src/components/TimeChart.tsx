@@ -204,20 +204,16 @@ export function GhostChart({
     return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
   });
   return (
-    <div className={`relative ${className || ''}`}>
+    <div className={`rg-ghost relative ${className || ''}`}>
       <div className="absolute bottom-6 left-11 right-1.5 top-2">
         {[0, 1, 2, 3].map((i) => (
-          <div
-            key={i}
-            className="absolute inset-x-0 border-t border-dashed border-hairline/70"
-            style={{ top: `${i * 33.34}%` }}
-          />
+          <div key={i} className="rg-ghost-grid absolute inset-x-0" style={{ top: `${i * 33.34}%` }} />
         ))}
         {/* 0 基线：空态下唯一「有值」的东西，画成实线，暗示这里是零点 */}
-        <div className="absolute inset-x-0 bottom-0 border-t border-hairline" />
+        <div className="rg-ghost-base absolute inset-x-0 bottom-0" />
         <div className="absolute inset-x-0 bottom-0 flex justify-between">
           {ticks.map((t) => (
-            <span key={t} className="font-mono text-[10.5px] text-muted/70">
+            <span key={t} className="rg-ghost-tick font-mono text-[10.5px] text-muted/70">
               {t}
             </span>
           ))}

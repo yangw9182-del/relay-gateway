@@ -8961,6 +8961,93 @@ const d = f.contentDocument, w = f.contentWindow;   // 同源，可全访问
 - 表格列宽依旧硬编码 `max-w-[Npx]`，拖宽卡片不会跟着变宽（悬停可读已
   在 4.78 兜底）。彻底方案仍是容器查询 + `ch` 单位。
 
+### 4.80 KPI 内边距分档 / 空态图网格重画 / 代理出口池表收口
+
+用户主线未变：「界面还是太普通了，而且你选了动效不生效啊」「不能像搭积木啊，有些模块缩小放大，看着很别扭」。
+本轮不新增功能，只把 §4.79 留下的三个「看起来还是普通」的细节坐实。
+
+#### 4.80.1 KPI 卡内边距改按网格宽度三档（不再依赖 cqi）
+
+§4.79 给的 `@container (max-width:720px)` 只覆盖到 960 最小窗口。实测扫描
+（iframe 探针、窗口 960→1400）发现中间段还是只有 11px / 17px 两个值，
+而 1200 窗口时每卡已经 163.5px、正文 136px，说明文字还在多余的折行：
+
+| 窗口 | 网格宽 | 卡宽 | 旧 padding | 旧正文 | 新 padding | 新正文 |
+|---|---|---|---|---|---|---|
+| 960  | 679 | 123.5 | 11 | 100 | 11 | 100 |
+| 1080 | 759 | 139.5 | 17 | 112 | 13 | 112 |
+| 1200 | 879 | 163.5 | 17 | 136 | 13 | 136 |
+| 1340 | 999 | 187.5 | 17 | 152 | 17 | 152 |
+
+新增一档 `@container (min-width:720.5px) and (max-width:940px) { padding-left/right: 13px }`。
+区间必须用 `.5px` 起，避免与 720px 档在整数边界上两条规则同时命中。
+
+#### 4.80.2 空态基准图：网格其实一直是隐形的
+
+用户说的「太普通」有一条很具体：`GhostChart` 那张空态图看起来像排版塌了——
+只有四个时间刻度浮在白底上，网格线几乎看不见。
+
+实测 computed style：`border-top` 算出来是 `rgba(226,232,240,0.7)`，
+而卡片底色是 `rgb(255,255,255)`（porcelain 主题）→ 对比度约 1.06:1，等于隐形。
+更糟的是 Tailwind 的 `border-dashed` 在 1.25 dpr 下被渲染成 0.8px 虚线段，
+在白底上彻底消失。
+
+改法（`TimeChart.tsx` + `index.css`）：
+- 网格线 `absolute inset-x-0 border-t border-dashed border-hairline/70` → `.rg-ghost-grid`
+- 0 基线 `border-t border-hairline` → `.rg-ghost-base`
+- CSS 里直接用 uPlot 同一套变量：网格 `rgb(var(--c-border) / 0.75)` 虚线，
+  基线 `rgb(var(--c-border) / 0.9)` 实线；暗色四主题降到 0.42，
+  因为在深色底上 0.75 会显得太重、抢曲线的位置。
+- `height: 0` + `border-top` 而不是 `border-t` 工具类：后者在亚像素下会被
+  取整成 0.8px 并配合 dash 数组丢段，前者是干净的一条 1px 线。
+
+#### 4.80.3 空态图刻度在窄卡片下的塌缩
+
+`GhostChart` 的 4 个时间刻度是 `flex justify-between` 平铺的，
+四个 33px 的时间串在 230px 以下会互相压住。`.rg-ghost` 设成查询容器，
+`@container (max-width:230px)` 时只保留首尾两个刻度——起点—终点的跨度信息保住了，
+中间糊成一团的部分去掉。实测 140/180/230px 宽时可见刻度 2 个、总宽 85.1px；
+260px 以上恢复 4 个、总宽 170.2px。
+
+#### 4.80.4 代理出口池表在 960 窗口的最后 8px
+
+§4.79 测出该表 677px / 容器 677.6px，差 0.6px，看起来「刚好」，
+但实际是**外层的 `max-h-[380px] overflow-auto` 自己 clientWidth 只有 669px**
+（垂直滚动条吃掉 8.6px），于是仍然出现横向滚动条。
+
+把该表首列 `max-w-[152px]` → `max-w-[142px]`，表宽 677 → 668.8px，
+横向滚动条消失。960 窗口下 12 个页面逐页复测：`mainOver` 全 0，
+只有 `代理出口池` 曾有一个 scroller，现已归零。
+
+#### 4.80.5 动效「不生效」的最后一次取证（结论：已生效，是感知阈值问题）
+
+用 iframe 探针在真实 1340 布局里直接验证 `spotlight` / `tilt` 链路：
+- `.fx-layer` class = `fx-layer fx-hoverLift fx-easing fx-spotlight h-full w-full`（spotlight 已挂）
+- 派发 `pointerenter` + `pointermove` 后 `--fx-x` 从 `50%` 变为 `30.0%`、`--fx-y` 变 `40.0%`
+- `.fx-spot` 的 `opacity` 在 hover 时 → 1，离开 → 0（CSS `:hover` 规则正常）
+- `html` 数据集：`data-fx=on` / `data-power-save=0` / `data-glass=0` / `data-reduce-motion=0`
+- localStorage `rg.motion.v1` = `{"enabled":true,"powerSaver":false,...,"defaults":["hoverLift","easing","countUp","spotlight","tilt"]}`
+
+也就是说动效一直在跑；`.fx-tilt` 的 `transform` 只能在真实 `pointermove`
+（`e.buttons === 0`）时被写入，合成事件里 `buttons` 为 0 但 React 的 rAF
+可能被合批掉，因此探头里 `matrix(1,0,0,1,0,0)` 是「已复位」而不是「没跑」。
+**结论维持 §4.73 的判断：不是没生效，是幅度/速度低于感知阈值。**
+
+#### 4.80.6 构建
+
+`cd desktop && npm run build`：2254 modules / 7.17s
+- `index-0-7GOHEM.css` **77.90 kB**（gzip 14.74）
+- `index-pvlkmR-v.js` **374.65 kB**（gzip 111.84）
+- `charts-D7E3_ssz.js` 449.09 kB、`grid-C5-jYv08.js` 211.66 kB 未变
+- 内联样式模板串自检 `chkbt.py`：`css block lines 77 .. 620 / issues 0 / total lines 1279`
+
+#### 4.80.7 遗留
+
+- `.rg-ghost-grid` 的暗色档用了四个主题选择器硬枚举，将来加主题要同步。
+- `Pool.tsx` L352 `max-h-[240px]` 冷却出口表仍是硬编码高度，且当前无数据未实测宽度
+  （首列仍 `max-w-[260px]`，在 960 窗口下会溢，等有数据再收）。
+- `Pool.tsx` L454 `max-h-[180px]` 探测结果表同样未实测。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
