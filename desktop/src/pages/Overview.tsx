@@ -156,6 +156,20 @@ function useGridStyles() {
 }
 .rg-dash .react-grid-item > .react-resizable-handle-e::after { right: 3px; }
 .rg-dash .react-grid-item > .react-resizable-handle-w::after { left: 3px; }
+/*
+ * 四边中点必须显式取消旋转。
+ * RGL 自带样式给 n/e/s/w 各转了 45/135/225/315 度，目的是让那个 5px 小三角
+ * "尖朝卡片外"。我们已经把四边中点改成了长条亮线，继承来的旋转会让 26px 的
+ * 条变成斜的：实测 22x22 的手柄包围盒被转成 31x31，亮条在 45 度上斜甩出去，
+ * 悬停时每张卡四周都挂着四条斜杠 —— 这正是"看着很别扭"的一部分。
+ * 四角（ne/nw/se/sw）保持 RGL 的旋转不动，那里的三角本来就是这么用的。
+ */
+.rg-dash .react-grid-item > .react-resizable-handle-n,
+.rg-dash .react-grid-item > .react-resizable-handle-s,
+.rg-dash .react-grid-item > .react-resizable-handle-e,
+.rg-dash .react-grid-item > .react-resizable-handle-w {
+  transform: none;
+}
 
 /* 缩放尺寸气泡。
    卡片在缩放的每一帧都由 RGL 直接写死 inline width/height，可"现在缩到多大"
@@ -250,11 +264,17 @@ function useGridStyles() {
 .rg-dash .rg-fluid-num {
   font-size: clamp(18px, 11.8cqi, 33px);
 }
+/* §4.95：小字抬一档。
+   指标卡里 label 原 10px、hint 原 9.5px —— 1340 下五联卡实测这两行加起来只有
+   29px 高，却承载了「这是哪个指标、现在什么状态」的全部说明；屏幕上它们比
+   卡片圆角还细，读起来像装饰噪点，是「信息在但没有层次」的直接来源。
+   各抬 0.5~1px 后：label clamp 下限 10.5、hint 下限 10.5（上限仍受 cqi 约束，
+   宽屏不会失控）。缩到最小栅格时 cqi 项会把字号压回下限，所以窄卡不会溢出。 */
 .rg-dash .rg-fluid-label {
-  font-size: clamp(10px, 3.4cqi, 11.5px);
+  font-size: clamp(10.5px, 3.5cqi, 12px);
 }
 .rg-dash .rg-fluid-hint {
-  font-size: clamp(9.5px, 3.2cqi, 11px);
+  font-size: clamp(10.5px, 3.4cqi, 11.5px);
 }
 /* 卡片内部那根 3px 色条：随高度收缩，避免在矮卡片里顶到边缘 */
 .rg-dash .rg-fluid-bar {
@@ -315,7 +335,7 @@ function useGridStyles() {
   letter-spacing: -0.01em;
 }
 .rg-dash .rg-msub {
-  font-size: 10px;
+  font-size: 10.5px;
 }
 /* 副标题是**行内尾随**的一段淡字（不是第二行）：它不改变头高，只占标题右侧的空。
    三档处理：>=420px 正常显示；340~419px 收掉（此时标题刚好吃满整行）；
