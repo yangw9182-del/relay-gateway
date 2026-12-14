@@ -15687,6 +15687,113 @@ npm run build       2254 modules / 11.83s
 
 另外，这条动效的失败方式很隐蔽：**它不报错、不闪烁、不影响任何功能**，只是永远停在终点 —— 看起来就和「这个卡片本来就没有动效」一模一样。这也是为什么「动效根本没体现出来」查了三轮才找到它。
 
+## 4.140 四角缩放手柄收成 12px：一枚透明手柄吃掉了模块头按钮的点击
+
+#### 4.140.1 立项：按「移除」却开始缩放
+
+这一轮本来要接着做「界面还是太普通」，但在按 12 页版式体检里那条老路子扫「可点目标」的时候，撞上一个交互层面的真 bug：**满宽模块卡的右上角，「移除这一块」按钮的最右一列点不动。**
+
+probe 实测（porcelain，1340×860，默认 14 块）：
+
+```
+遍历 14 块卡的全部头部按钮 × 8 个方向缩放手柄
+→ 两处相交：核心指标、常用运维
+   手柄 react-resizable-handle-ne  24×22 的按钮被吃掉 7.2 宽 × 15.2 高
+```
+
+再把「核心指标」的「移除」按钮按 3×3 网格取 9 个点做 `elementFromPoint`：
+
+```
+x1271 → BUTTON    x1280 → BUTTON    x1290 → react-resizable-handle-ne
+```
+
+同一列三行的最右侧全部落在手柄上。也就是说按钮靠右那一条（约 26% 的面积）按下去不是移除，而是**开始拖拽缩放**——动作完全反了，而且因为手柄是透明的，肉眼完全看不出这里被别的东西盖住。
+
+为什么只有满宽卡：`@container (min-width: 900px)` 里操作区是右对齐的（`margin-left: auto; justify-content: flex-end`），最后那个图标按钮的右边缘距卡片右边只剩 **14.8px**。而 ne 手柄是从卡片右边往左铺 22px 的。14.8 < 22，必然相交。
+
+#### 4.140.2 为什么层级上救不了
+
+第一反应是「把按钮抬到手柄上面」。链子是：
+
+```
+.react-grid-item  (position: absolute + transform 摆位)
+  ├─ .react-resizable-handle  (position: absolute, z-index: 5, opacity: 0)
+  └─ .fx-layer
+        > .fx-body  (position: relative, z-[1])      ← 层叠上下文
+              > .fx-tilt  (transform → 又一个层叠上下文)
+                    > .apple-card > header > .rg-actions > button  (z-index auto)
+```
+
+`.fx-body` 的 `z-index: 1` 自己就建了一个层叠上下文，整张卡片（含全部按钮）都困在它里面；按钮自己的 `z-index` 无论写多大，都只能在这个上下文内部比较，永远爬不到手柄的 `5` 上面。
+
+三条「抬高层」的路都试过、都不可行：
+
+1. `.fx-body` 提到 `z-index: 6`：所有手柄（含 n/s/e/w 那四条 26×3 的亮条）在卡片范围内的可抓区全部失效 → 整站不能缩放，比原 bug 更严重。
+2. 只抬 `header.rg-mhead`：四角手柄（ne/nw/se/sw）在头部高度（35~55px）内全被挡死 → 绝大多数卡的左上/右上角缩放失效。
+3. 给 `.rg-actions` 做一层 `pointer-events: none` 的窄遮罩再在按钮上开 `auto`：`.rg-actions` 的父链里有 `.drag-handle`（整条标题栏都能拖），遮罩会把拖拽也一起挡掉，或者要写一套「遮罩只在按钮矩形内生效」——比改尺寸复杂得多，而且以后任何一个新按钮都要重新对齐。
+
+**结论：改尺寸比改层级便宜，也更稳。**
+
+#### 4.140.3 实现：ne / nw 从 22×22 收到 12×12
+
+`desktop/src/pages/Overview.tsx` 的内联样式表里，紧跟在手柄的 `::after` 颜色规则之后：
+
+```css
+.rg-dash .react-grid-item > .react-resizable-handle-ne,
+.rg-dash .react-grid-item > .react-resizable-handle-nw {
+  width: 12px;
+  height: 12px;
+}
+```
+
+三个取舍：
+
+1. **只收 ne / nw，不动 se / sw。** 按钮都在头部（顶部两角），se / sw 在卡片底边，跟任何按钮都不相交；改成 12px 反而让「右下角缩放」这个最常用的入口变小，没有收益。
+2. **12px 是算出来的，不是拍的。** 按钮的内缩量是 14.8px，手柄 12px 往左铺 12px，两个矩形之间还剩 2.8px 的间隙——留一点余量给不同主题的字号差异和缩放屏。
+3. **不动 `.fx-layer` / `.fx-body` 的层叠上下文。** 一旦改了 `z-index`，hoverLift 的 4px 上浮与阴影、`.fx-deco` 的裁切、以及拖拽时 `z-index: 30` 的抬升都会连带受影响。这个 bug 的边界很清楚：只有「透明手柄比按钮大」这一条。
+
+四角手柄本来的语义是「两个方向一起拉」的便捷入口，12px 仍然够点；想精确控制可以走四条边中点的 22px 手柄。
+
+#### 4.140.4 实测：重叠清零、按钮全点、手柄还能抓
+
+probe（porcelain，1340×860，重建 iframe 后默认 14 块）：
+
+```
+重叠   遍历 14 块卡的全部头部按钮 × 8 个方向
+       → overlaps []            （改前两处：7.2 × 15.2）
+按钮   核心指标「移除」按钮 5×3 网格 15 个点
+       [[1,1,1,1,1],[1,1,1,1,1],[1,1,1,1,1]]   全中
+手柄   ne 12×12  cursor ne-resize  transform matrix(0,-1,1,0,0,0)  中心命中自己
+       nw 12×12  cursor nw-resize  transform matrix(-1,0,0,-1,0,0) 中心命中自己
+       n/s/e/w 仍 22×22  cursor ns-resize / ew-resize  transform none
+拖拽   header 的 class 仍是 rg-mhead drag-handle，pointer-events auto
+```
+
+手柄的 `cursor` 与 `transform` 没有被尺寸改动碰坏：四角仍有 90°/180° 的旋转（让那个 5px 小三角朝卡片外），四边仍是 `transform: none`（§4.113 那条「26px 亮条不能被转成斜杠」的规则照旧生效）。
+
+#### 4.140.5 门禁
+
+```
+npx tsc --noEmit     TSC_EXIT=0
+python chkbt.py      css block lines 77 .. 799 / issues 0 / total lines 1567
+                     （§4.139 基准是 77 .. 784 / 1552，本轮内联样式表 +15 行）
+npm run build        2254 modules / 8.04s
+                     CSS index-TRbf5jtz.css 92.95 kB (gzip 17.27)  ← 一字未变
+                     JS  index-_d4KGP41.js 399.30 kB (gzip 121.81)  ← §4.139 为 398.73
+                     icons 42.51 / grid 211.66 / charts 449.09 / react 0.06
+```
+
+CSS 产物一个字节没变，因为这一轮改的是 `Overview.tsx` 里 `<style>` 模板字符串的内容——它最终进的是 JS 包。这也是为什么 `chkbt.py` 的行数上限从 784 变成 799，而 `dist/*.css` 完全不动。
+
+### 方法论：尺寸类的 bug，先算「两个矩形差多少」
+
+这个 bug 的价值不在那 4 行 CSS，而在排查顺序：
+
+1. **扫矩形，不扫视觉。** 手柄 `opacity: 0`，在截图上完全看不见；只有 `getBoundingClientRect` 的相交检测能把它揪出来。这个扫描器后来变成了「遍历卡内全部 `header button` × 全部 `:scope > .react-resizable-handle`」，14 块卡一次跑完。
+2. **`elementFromPoint` 网格化验证。** 光知道「矩形相交」不够——还要知道相交区域到底归谁。3×3 / 5×3 网格取点，能一眼看出「最右一列全归手柄、中间两列归按钮」，这比猜百分比可靠。
+3. **先算差额，再选方案。** 14.8 vs 22 是 7.2px 的差距，缩到 12px 就够；不用把整层的 `z-index` 体系推倒重来。**能靠改一个数值解决的，不要改层级结构。**
+4. **改完必须对称验证。** 按钮能点了，不代表缩放还能用。实测把 `cursor` 与 `transform` 一起量了一遍——如果只量「按钮 100% 命中」，很可能在别处把四角手柄的旋转弄丢了。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
