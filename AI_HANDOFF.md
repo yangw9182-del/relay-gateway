@@ -11874,6 +11874,77 @@ charts `charts-gwSLcibD.js` 449.09；react 0.06。
 DOM 不出现，改前那 4 个 13×13 命中是在展开态采到的；改后同一位置归零，判定
 生效。
 
+## 4.111 滚动条槽位常驻：消掉换页时整页横移 9px
+
+「有些模块缩小放大，看着很别扭」查到最后一条，根因不在模块本身，而在**页面
+滚动容器的宽度本身会变**。
+
+#### 4.111.1 实测
+
+在 porcelain 1340×860 下量 `App.tsx` 的页面滚动容器（`main > div`，
+`flex-1 overflow-y-auto px-6 py-5`）：
+
+| 页面 | offsetWidth | clientWidth | 内容高 |
+|---|---|---|---|
+| 运行概览 | 1116 | **1107** | 2465 |
+| 登录反代 | 1116 | 1107 | 1379 |
+| 签到中心 | 1116 | 1107 | 1312 |
+| 代理出口池 | 1116 | 1107 | 1218 |
+| 设置与调试 | 1116 | 1107 | 2144 |
+| 接入站点 / 账号运维 / 调用历史 / 可用模型 / 监控与流水 / 生态与账本 | 1116 | **1116** | 一屏内（788） |
+
+差 9px，正是 Windows 经典滚动条的宽度。后果：换页时页内**所有**卡片的宽度
+和右边界一起横移 9px。同一个 1059 宽的卡，在运行概览里 `right = 1307`，切到
+接入站点同一列的位置变成 `right = 1316`。这不是缩放动画，是一次全版重排 ——
+体感就是「一换页整版往右蹭一下，再切回来又蹭回去」。
+
+960×620 窗口下同样存在（727 vs 736），小窗口下这 9px 占比更大，更明显。
+
+#### 4.111.2 修法
+
+在 `App.tsx` 的页面滚动容器上加 `[scrollbar-gutter:stable]`（Tailwind 任意属性
+写法，不必往 `index.css` 里塞新规则）：
+
+```
+<div
+  ref={pageScrollRef}
+  className="flex-1 overflow-y-auto px-6 py-5 [scrollbar-gutter:stable]"
+>
+```
+
+滚动条槽位在长页与短页上都常驻，`clientWidth` 恒定，卡片宽度与右边界跨页
+一致。短页右侧多出一条 9px 与画布同色的空槽 —— 不可见，比「整版横移」好得多。
+
+选择 `stable` 而不是 `stable both-edges`：后者会在左右各留一条，等于把内容再
+缩 9px 且左侧边界也变，得不偿失。
+
+#### 4.111.3 验证
+
+- `npx tsc --noEmit` → 0 错误。
+- `python -X utf8 chkbt.py` → css block `77 .. 748` / issues 0 / total **1516**。
+- `npm run build` → 2254 modules / **7.86s**；CSS `index-CWfPqL6A.css`
+  **83.43 kB**（gzip 15.72）；index JS `index-CeCBFQ45.js` **384.14 kB**
+  （gzip 116.61）；icons 42.51 / grid 211.66 / charts 449.09 / react 0.06。
+- 浏览器实测 12 页，跨页取运行概览 / 接入站点 / 账号运维 / 调用历史 /
+  设置与调试：**clientWidth 全部 1107、卡片 maxR 全部 1307**；960×620 下
+  全部 727 / 927。
+- 主题复测：graphite(dark) / deepsea(dark) / porcelain 各取 3 页，全部
+  1107 / 1307 —— 与色调无关。
+
+#### 4.111.4 顺带确认：焦点环只在键盘下出现（不是缺陷）
+
+盲扫 12 页时发现大量元素「focus 后没有 outline」，一度以为是焦点环缺失。
+实测后确认是设计如此：
+
+- `index.css` L1025 用的是 `:focus-visible`；
+- 程序化 `el.focus()` 不匹配 `:focus-visible`（实测 `matches(':focus-visible') === false`，
+  `outline-style: none`）；
+- 用真实键盘 Tab 走到主题卡按钮时：`matches(':focus-visible') === true`，
+  `outline: solid 1.6px rgba(14,165,233,0.55)`、`outline-offset: 1.6px`
+  （CSS 写的是 2px / 2px，DPR 1.25 下设备像素对齐后算成 1.6px）。
+
+结论：键盘可访问性正常，**不改**。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
