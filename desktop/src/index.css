@@ -5,7 +5,12 @@
 :root,
 html[data-theme='porcelain'] {
   color-scheme: light;
-  --c-canvas: 244 245 248;
+  /* §4.142：原 244 245 248。白卡（255 255 255）与画布只差 11 个色阶，
+     一屏 13 张白卡铺开时「卡」和「背景」读不出分界 —— 用户说的「太普通」
+     有一半来自这里。压到 240 242 246 后差 15 个色阶，配合 §4.141 的顶棱
+     内高光，卡片是「浮在画布上」而不是「画在纸上」。
+     对比度实测：muted(102 102 110) 在画布上 5.22 → 5.08，仍高于 AA 的 4.5。 */
+  --c-canvas: 240 242 246;
   --c-sidebar: 255 255 255;
   --c-surface: 255 255 255;
   --c-elevated: 248 250 252;
@@ -20,7 +25,9 @@ html[data-theme='porcelain'] {
 
 html[data-theme='graphite'] {
   color-scheme: light;
-  --c-canvas: 236 238 242;
+  /* §4.142：236 238 242 → 232 234 239。与 porcelain 同步压深一档，
+     让 surface(249 250 251) 与画布的落差从 13 个色阶提到 17 —— 白卡才有边。 */
+  --c-canvas: 232 234 239;
   --c-sidebar: 228 231 237;
   --c-surface: 249 250 251;
   --c-elevated: 241 243 247;
@@ -72,7 +79,9 @@ html.dark[data-theme='forest'] {
 
 html[data-theme='sakura'] {
   color-scheme: light;
-  --c-canvas: 251 243 245;
+  /* §4.142：251 243 245 → 247 238 241。白卡是 255 纯白，原画布只差 12 个色阶；
+     压到 17 后粉调仍在，卡片浮起来了。 */
+  --c-canvas: 247 238 241;
   --c-sidebar: 255 247 249;
   --c-surface: 255 255 255;
   --c-elevated: 253 244 246;
@@ -87,7 +96,10 @@ html[data-theme='sakura'] {
 
 html[data-theme='sand'] {
   color-scheme: light;
-  --c-canvas: 246 241 231;
+  /* §4.142：246 241 231 → 241 235 224。surface 是 255 253 248（暖白），
+     原画布差 17 已经够用，但 sand 是四套浅色里最「和」的一套，
+     再压一档到 24，卡片的暖白才浮得出来。 */
+  --c-canvas: 241 235 224;
   --c-sidebar: 251 247 239;
   --c-surface: 255 253 248;
   --c-elevated: 249 244 235;
@@ -1680,8 +1692,8 @@ html.dark:not([data-glass='1']) .apple-card:where(.apple-card .apple-card) {
 #root {
   background-color: rgb(var(--c-canvas));
   background-image:
-    radial-gradient(1100px 640px at 14% -10%, rgb(var(--c-accent) / 0.055), transparent 62%),
-    radial-gradient(900px 560px at 100% 112%, rgb(var(--c-accent) / 0.04), transparent 60%);
+    radial-gradient(1100px 640px at 14% -10%, rgb(var(--c-accent) / 0.085), transparent 62%),
+    radial-gradient(900px 560px at 100% 112%, rgb(var(--c-accent) / 0.065), transparent 60%);
 }
 
 html.dark #root,
