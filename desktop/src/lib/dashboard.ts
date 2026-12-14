@@ -276,7 +276,47 @@ export function removeInstance(state: DashboardState, key: string): DashboardSta
   return { ...state, instances: state.instances.filter((i) => i.key !== key), layouts };
 }
 
-/** 复制一块积木（形态在调用方按 view-mode 一起复制）。 */
+/**
+ * 找出「能塞下 w×h、且不与**横向相交**的现有块重叠」的最近 y。
+ *
+ * 从 `fromY` 起向下找，撞上谁就跳到谁的底边继续找 —— 跳到底边而不是 +1，
+ * 是为了让 n 块的情况也只走 n 步。横向不相交的块完全无视：
+ * 别的列可以留着不动，这正是「复制一块不会把整页推下去」的关键。
+ */
+function freeSlotY(
+  list: LayoutItem[],
+  x: number,
+  w: number,
+  h: number,
+  fromY: number,
+  skip: string
+): number {
+  let y = fromY;
+  for (let guard = 0; guard < 4096; guard += 1) {
+    let floor = -1;
+    for (const it of list) {
+      if (it.i === skip) continue;
+      // 横向没有交叠 → 与本次落位无关
+      if (!(it.x < x + w && x < it.x + it.w)) continue;
+      // 纵向没有交叠 → 也不挡路
+      if (!(it.y < y + h && y < it.y + it.h)) continue;
+      // 取「把 y 推到最下面」的那个块，一步跨过整片重叠区
+      if (it.y + it.h > floor) floor = it.y + it.h;
+    }
+    if (floor < 0) return y;
+    y = floor;
+  }
+  return y;
+}
+
+/**
+ * 复制一块积木（形态在调用方按 view-mode 一起复制）。
+ *
+ * 副本落在源块**正下方**同列的第一个空位，而不是原坐标。
+ * 早先直接 `{ ...cur, i: nextKey }` —— 副本与源块完全重叠，RGL 只好把
+ * 覆盖到的整列往下挤，实测点一次「复制这一块」，下面 12 块全部下移 10 行
+ * （190px），画面像是整页塌了一下；反复复制 hero 更是堆出一串同样的卡片。
+ */
 export function duplicateInstance(state: DashboardState, key: string): DashboardState {
   const src = state.instances.find((i) => i.key === key);
   if (!src) return state;
@@ -286,12 +326,12 @@ export function duplicateInstance(state: DashboardState, key: string): Dashboard
   const layouts: Layouts = {};
   for (const [bp, list] of Object.entries(state.layouts)) {
     const cur = list.find((it) => it.i === key);
-    layouts[bp] = [
-      ...list,
-      cur
-        ? { ...cur, i: nextKey }
-        : instanceItem(nextKey, def, 10_000),
-    ];
+    if (!cur) {
+      layouts[bp] = [...list, instanceItem(nextKey, def, 10_000)];
+      continue;
+    }
+    const y = freeSlotY(list, cur.x, cur.w, cur.h, cur.y + cur.h, key);
+    layouts[bp] = [...list, { ...cur, i: nextKey, y }];
   }
   return {
     ...state,
