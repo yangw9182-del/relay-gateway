@@ -90,7 +90,11 @@ export const MODULES: ModuleDef[] = [
   // hot 是横向差 38px（detail 视图那一行自然宽 178px），本轮不动、留作后续。
   // hero / kpi / ops 是整行 12 栅格的块，3 栅格没有意义，保持 6。
   { id: 'traffic', title: '流量趋势', desc: '成功/失败吞吐曲线', lg: { x: 0, y: 20, w: 7, h: 20 }, minW: 3, minH: 13, deps: ['groups'] },
-  { id: 'health', title: '健康度与出口', desc: '成功率环形 + 地区分布', lg: { x: 7, y: 20, w: 5, h: 20 }, minW: 4, minH: 17, deps: [] },
+  // §4.116 minH 17 → 18：把这块压到 minW/minH（345×313）时，.rg-mbody 的
+  // scrollHeight 是 263px 而 clientHeight 只有 256px —— 差 7px，底部那行地区分布
+  // 会被裁掉半行，而且右侧多一根内部滚动条。一格 = 9px 行高 + 10px 间距 = 19px，
+  // 抬 1 行到 18 后可用高度 275px，够 263px 装下且留 12px 余量。
+  { id: 'health', title: '健康度与出口', desc: '成功率环形 + 地区分布', lg: { x: 7, y: 20, w: 5, h: 20 }, minW: 4, minH: 18, deps: [] },
   { id: 'tiers', title: '站点分级', desc: '按响应等级的站点与活号分布', lg: { x: 0, y: 40, w: 6, h: 22 }, minW: 3, minH: 15, deps: ['groups'] },
   // hot 放 6 条记录，h 要 22 单位（约 406px）才不滚动；与 tiers 同高，下一行都从 y62 起。
   // minH 20：把宽度压到 3 栅格（1340 下 256px、960 下 161px）时 6 行记录自然高约 365px，
@@ -105,7 +109,11 @@ export const MODULES: ModuleDef[] = [
   // 所以只把 modelRank / failRank 放开到 3。
   // calls / connect 同排等高收尾（connect 3 列差 53px，保持 4）。
   { id: 'calls', title: '最近调用', desc: '实时调用明细（可看失败）', lg: { x: 0, y: 62, w: 7, h: 16 }, minW: 3, minH: 12, deps: [] },
-  { id: 'connect', title: '客户端接入', desc: 'API Base / cURL 示例', lg: { x: 7, y: 62, w: 5, h: 16 }, minW: 4, minH: 14, deps: [] },
+  // §4.116 minH 14 → 15：960px 窄窗把这块压到 minW=4（218px 宽）时 .rg-mbody
+  // 需要 161px、实得 159px，差 2px —— 底部那行 cURL 示例的下沿被切掉。
+  // 抬 1 行（+19px）后留 17px 余量；minH 一旦小于实际内容高，RGL 会先把卡片
+  // 顶到 minH，用户再往下拖就变成「拖了不动」，正是「缩放开着别扭」的来源之一。
+  { id: 'connect', title: '客户端接入', desc: 'API Base / cURL 示例', lg: { x: 7, y: 62, w: 5, h: 16 }, minW: 4, minH: 15, deps: [] },
   // 中间一排三块等宽（各 4 栅格 ≈ 232px），内容各自独立滚动。
   { id: 'checkinCal', title: '签到概览', desc: '今日入账 / 异常站点', lg: { x: 0, y: 78, w: 4, h: 18 }, minW: 4, minH: 12, deps: ['checkin'] },
   { id: 'modelRank', title: '模型热度', desc: '按调用量排序的模型', lg: { x: 4, y: 78, w: 4, h: 18 }, minW: 3, minH: 13, deps: ['ledger'] },
@@ -116,7 +124,10 @@ export const MODULES: ModuleDef[] = [
   // 收尾两块各 6 栅格（≈354px），成本估算的小卡需要这个宽度才排得开。
   // minH 15：压到 minW=4（232px）时小卡会折成三行，自然高 284px，15 单位（275px）最接近。
   { id: 'freeQuota', title: '免费模型', desc: '免费模型数量与站点覆盖', lg: { x: 0, y: 108, w: 6, h: 16 }, minW: 4, minH: 15, deps: ['models'] },
-  { id: 'cost', title: '成本估算', desc: '月度花费与预算占用', lg: { x: 6, y: 108, w: 6, h: 16 }, minW: 4, minH: 15, deps: ['ledger'] },
+  // §4.116 minH 15 → 16：压到 minW/minH（345×275）时 .rg-mbody 需要 222px、
+  // 实得 218px，差 4px —— 底部预算进度条的下沿被切掉。抬 1 行到 16（可用 237px）
+  // 后留 15px 余量，且与同行 freeQuota 的 h 16 对齐，视觉上两块等高。
+  { id: 'cost', title: '成本估算', desc: '月度花费与预算占用', lg: { x: 6, y: 108, w: 6, h: 16 }, minW: 4, minH: 16, deps: ['ledger'] },
 ];
 
 export const MODULE_MAP = new Map(MODULES.map((m) => [m.id, m]));
