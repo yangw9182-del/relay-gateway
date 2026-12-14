@@ -291,6 +291,7 @@ export function InspectorDrawer({
                     label="站点层级"
                     value={
                       <SegmentedControl
+                        ariaLabel="站点层级"
                         value={detail.tier || 'none'}
                         onChange={(v) => void patchGroup({ tier: v })}
                         options={[
@@ -306,6 +307,7 @@ export function InspectorDrawer({
                     label="独立 IP 模式"
                     value={
                       <SegmentedControl
+                        ariaLabel="独立 IP 模式"
                         value={detail.ip_mode || (detail.use_proxy ? 'proxy' : 'direct')}
                         onChange={(v) => void patchGroup({ ip_mode: v })}
                         options={[

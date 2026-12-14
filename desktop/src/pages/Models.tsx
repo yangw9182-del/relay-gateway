@@ -154,7 +154,7 @@ export function ModelsPage({
           </p>
         </div>
         <div className="flex-1" />
-        <SegmentedControl value={family} onChange={setFamily} options={FAMILIES} />
+        <SegmentedControl value={family} onChange={setFamily} options={FAMILIES} ariaLabel="模型系列筛选" />
         <label className="flex h-[30px] w-44 items-center gap-1.5 rounded-[9px] border border-hairline bg-surface px-2.5 text-muted focus-within:border-sky-500">
           <Search size={13} />
           <input

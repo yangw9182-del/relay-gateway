@@ -58,6 +58,7 @@ export function TrafficModule({ ctx }: { ctx: OverviewCtx }) {
         <>
           <ViewModeSwitch mode={mode} onChange={setMode} modes={['line', 'column', 'donut']} />
           <SegmentedControl<SeriesWin>
+            ariaLabel="吞吐统计时间窗"
             options={[
               { value: '15', label: '15m' },
               { value: '30', label: '30m' },

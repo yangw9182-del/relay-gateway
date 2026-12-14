@@ -6,10 +6,19 @@ export function SegmentedControl<T extends string>({
   value,
   onChange,
   sliding = true,
+  ariaLabel,
 }: {
   options: { value: T; label: string }[];
   value: T;
   onChange: (v: T) => void;
+  /**
+   * §4.135 分组名。分段控件本质是「一组互斥的切换按钮」，不是页签 ——
+   * 页签语义（role="tab"）要求配套的 tabpanel 与左右方向键漫游，
+   * 这里多数用法只是筛选/切视图，硬套 tab 反而会让读屏期待一套不存在的交互。
+   * 因此用 role="group" + 每个按钮 aria-pressed 表达「当前选中的是哪个」。
+   * 传了 ariaLabel 就读成「链式诊断，分组，已按下」这类；不传也仍是合法分组。
+   */
+  ariaLabel?: string;
   /**
    * 滑块指示器：选中区块以 transform 平移，而不是「旧块瞬间消失、新块瞬间出现」。
    *
@@ -46,6 +55,8 @@ export function SegmentedControl<T extends string>({
   return (
     <div
       ref={wrapRef}
+      role="group"
+      aria-label={ariaLabel}
       className="rg-seg relative inline-flex rounded-[10px] border border-hairline/60 bg-elevated/90 p-[3px]"
     >
       {/* §4.123 暗色下不能沿用 `bg-surface`：外框是 `bg-elevated/90`（暗色
@@ -67,6 +78,7 @@ export function SegmentedControl<T extends string>({
             key={opt.value}
             type="button"
             data-seg={opt.value}
+            aria-pressed={active}
             onClick={() => onChange(opt.value)}
             className={`relative z-[1] h-[26px] whitespace-nowrap rounded-[7px] px-2.5 text-[12px] transition-colors duration-200 ${
               active

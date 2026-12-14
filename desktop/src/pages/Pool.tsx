@@ -287,6 +287,7 @@ export function PoolPage({
             </p>
           </div>
           <SegmentedControl
+            ariaLabel="该组独立出口模式"
             value={hmsIpMode || 'direct'}
             onChange={(v) => void setHmsMode(v)}
             options={[
@@ -305,6 +306,7 @@ export function PoolPage({
             <p className="text-[11.5px] text-muted">仅调度所选作用域出口，减少上游异常风控</p>
           </div>
           <SegmentedControl
+            ariaLabel="出口地域范围"
             value={data?.scope || 'cn'}
             onChange={(v) => void setScope(v)}
             options={[

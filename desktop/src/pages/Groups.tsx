@@ -130,6 +130,7 @@ export function GroupsPage({
         </div>
         <div className="flex-1" />
         <SegmentedControl
+          ariaLabel="站点层级筛选"
           value={tier}
           onChange={setTier}
           options={[
@@ -160,6 +161,7 @@ export function GroupsPage({
               <p className="text-[11px] text-muted">自动创建配置备份后热写入，无需重启网关</p>
             </div>
             <SegmentedControl
+              ariaLabel="新增站点层级"
               value={nTier}
               onChange={setNTier}
               options={[

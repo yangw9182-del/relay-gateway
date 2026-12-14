@@ -651,6 +651,7 @@ export function CheckinPage({
             </div>
             <div className="flex shrink-0 items-center gap-2">
               <SegmentedControl<'bar' | 'column' | 'donut'>
+                ariaLabel="状态分布图表形态"
                 options={[
                   { value: 'bar', label: '柱状' },
                   { value: 'column', label: '竖排' },
@@ -887,6 +888,7 @@ export function CheckinPage({
           </div>
           <div className="flex-1" />
           <SegmentedControl
+            ariaLabel="签到状态筛选"
             value={siteFilter}
             onChange={(f) => {
               setSiteFilter(f);

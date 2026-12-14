@@ -203,6 +203,7 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
         <div className="flex flex-wrap items-center gap-2">
           {tab !== 'calls' && (
             <SegmentedControl
+              ariaLabel="统计时间窗"
               value={win}
               onChange={setWin}
               options={[
@@ -216,6 +217,7 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
             />
           )}
           <SegmentedControl
+            ariaLabel="监控视图切换"
             value={tab}
             onChange={setTab}
             sliding
@@ -475,6 +477,7 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
                   <option value="openai-completions">Completions</option>
                 </select>
                 <SegmentedControl
+                  ariaLabel="调用结果筛选"
                   value={callFilter}
                   onChange={setCallFilter}
                   options={[

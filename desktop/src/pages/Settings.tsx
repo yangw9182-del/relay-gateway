@@ -814,6 +814,7 @@ export function SettingsPage({
                   <div className="text-[11.5px] text-muted">同模型均衡按模型统计路由 · 不分模型全池均摊</div>
                 </div>
                 <SegmentedControl
+                  ariaLabel="均衡方式"
                   value={s?.balance_mode || 'model'}
                   onChange={(v) => void setBalanceMode(v)}
                   options={[
@@ -828,6 +829,7 @@ export function SettingsPage({
                   <div className="text-[11.5px] text-muted">快速模式优先快速站，慢速才回退慢速站</div>
                 </div>
                 <SegmentedControl
+                  ariaLabel="账号池范围"
                   value={s?.balance_pool || 'all'}
                   onChange={(v) => void setPool(v)}
                   options={[
@@ -921,6 +923,7 @@ export function SettingsPage({
               <div className="space-y-2.5 py-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <SegmentedControl
+                    ariaLabel="诊断协议"
                     value={testWire}
                     onChange={(v) => setTestWire(v as typeof testWire)}
                     options={[

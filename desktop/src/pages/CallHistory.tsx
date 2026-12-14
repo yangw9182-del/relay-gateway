@@ -332,6 +332,7 @@ export function CallHistoryPage({ onToast }: { onToast: (m: string, k?: 'ok' | '
           统一成 px-4 py-3：横向跟页面卡对齐，纵向仍保持紧凑。 */}
       <div className="apple-card flex flex-wrap items-center gap-2 px-4 py-3">
         <SegmentedControl<RangeKey>
+          ariaLabel="时间范围"
           value={range}
           onChange={setRange}
           options={[

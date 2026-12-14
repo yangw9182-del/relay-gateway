@@ -285,6 +285,7 @@ export function AccountsPage({
       <div className="apple-card rg-fill overflow-hidden">
         <div className="flex flex-wrap items-center gap-2.5 border-b border-hairline/70 px-4 py-3">
           <SegmentedControl
+            ariaLabel="账号状态筛选"
             value={status}
             onChange={(v) => {
               setStatus(v);
@@ -299,6 +300,7 @@ export function AccountsPage({
             ]}
           />
           <SegmentedControl
+            ariaLabel="站点层级筛选"
             value={tier}
             onChange={(v) => {
               setTier(v);

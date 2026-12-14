@@ -241,6 +241,7 @@ export function EcosystemPage({
           </p>
         </div>
         <SegmentedControl
+          ariaLabel="生态与账本分区"
           value={tab}
           onChange={(v) => setTab(v as EcoTab)}
           options={[
