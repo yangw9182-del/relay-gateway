@@ -14408,6 +14408,191 @@ sr-only 那一批就是拿错了判据才被误报 20 处。二，**静态扫描
 `aria-label` 的真实值才看得见；反过来「通配兜底」说明静态窗口还会漏候选。
 两边互补，缺一边就会漏。
 
+## 4.132 三个导入弹层的入场动画与焦点陷阱，顺带修省电模式漏关
+
+#### 4.132.1 立项：三个弹层是"哑"的，两件事都没人管
+
+§4.130 那一轮给全站弹层补了 `role="dialog" aria-modal="true"` 与一个手写的
+Esc 监听，但只覆盖了两处（`CommandPalette`、`FxPicker`）。这轮把剩下三个
+仍在使用、且完全没做动效与键盘的弹层挑出来：
+
+```
+签到中心     Cookie 导入     Checkin.tsx        遮罩 fixed inset-0 z-[75]
+订阅中心     OAuth 授权      Subscriptions.tsx  遮罩 fixed inset-0 z-50
+订阅中心     Token 导入      Subscriptions.tsx  遮罩 fixed inset-0 z-50
+```
+
+三处的共同毛病有两条：
+
+其一，遮罩与面板**同帧硬切**。点一下按钮，半透明黑底和一张白卡在同一帧里
+直接出现，没有任何过渡——这是"动效没有体现出来"里最明显的一种，因为它根本
+不是动了，是一帧跳变。
+
+其二，`role="dialog" aria-modal="true"` 只是给读屏描述"这是个模态框"，它
+**不会**替你做焦点管理。打开后 `document.activeElement` 还停在触发按钮上，
+按 Tab 就一路跑到遮罩底下、被盖住的页面元素里去——视觉上完全看不到焦点去了
+哪里。三个新弹层连 Esc 都关不掉（只有旧 `SheetModal` 里手写过一份 Esc）。
+
+另外查 `index.css` 的省电兜底时顺手发现一处漏写，见 4.132.4。
+
+#### 4.132.2 入场：遮罩 `rg-veil` 160ms + 面板 `sheetIn` 220ms
+
+参数不是新造的，`SheetModal` 与 `InspectorDrawer` 早就在用：
+
+```
+.rg-veil         →  @keyframes veilIn  (160ms, opacity 0 → 1)
+sheetIn          →  @keyframes sheetIn (220ms, translateY(8px) scale(.985) → 0/1)
+```
+
+三个弹层统一改成：遮罩加 `rg-veil`，内层面板 className 末尾追加
+
+```
+[animation:sheetIn_220ms_cubic-bezier(0.22,1,0.36,1)]
+```
+
+为什么遮罩 160ms 而面板 220ms：压暗先完成、面板还在往下落，观感上是"背景先
+稳定下来，卡片落到位"，两块一起糊反而更假。这是既有弹层已经验证过的节奏，
+不另开口径。
+
+`fill-mode` 一律用默认（none）。§4.128 踩过：写 `both` 之后在 25ms×12 帧的
+采样里 `opacity` 恒为 0，动画等于没跑。唯一的 `both` 例外是
+`Overview.tsx:747-758` 的 `rgEnter`，那处是模块入场用的，不要动。
+
+面板同时补 `outline-none`：`.rg-veil` 那层遮罩的容器没有 tabindex，
+但面板自己 `tabIndex={-1}` 供 hook 兜底聚焦，浏览器会在它身上画一个默认焦点
+环，很丑。
+
+顺带给 `SheetModal` 的遮罩也补了 `rg-veil`——它的面板早就有 `sheetIn`，
+遮罩却一直是瞬变，同样存在"遮罩瞬暗、面板落下"的两半不同步。这处不属于三个
+导入弹层，但是同一个 bug 的另一种表现，一起修了。
+
+#### 4.132.3 焦点：抽成 `lib/modal-focus.ts` 的 `useModalFocus`
+
+签名：
+
+```ts
+useModalFocus(panelRef, onClose, enabled = true)
+```
+
+做三件事：Esc 关闭、Tab / Shift+Tab 在首尾之间循环、关闭后把焦点还给打开它
+的那个元素。落盘时踩了三个坑，都写进注释了：
+
+**坑一：`onClose` 不能进依赖。** 调用方普遍写内联箭头
+`() => setShowCookieModal(false)`，每次重渲染都是一个新函数。若把它放进
+`useEffect` 依赖，则弹层里每敲一个字（`setCookieTxt` 触发重渲染）都算一次
+`onClose` 变化 → effect cleanup + 重挂 → cleanup 先把焦点抢回触发按钮，
+30ms 定时器再把它丢到面板第一个按钮上。实测在 Cookie 的 textarea 里连续输入
+时焦点会往外跳。改成 `const cb = useRef(onClose); cb.current = onClose;`，
+effect 只依赖 `[panelRef, enabled]`。
+
+**坑二："打开前的焦点"必须在 render 阶段记，不能在 effect 里记。**
+面板里的 `autoFocus`（Cookie 弹层的 textarea、SheetModal 首个字段）是 React
+在 commit 阶段执行的，比 `useEffect` 早。所以等 effect 跑起来再看
+`document.activeElement`，它**已经**是面板内的输入框了；把这个值当成"归还
+目标"，关闭时 `prev.focus()` 就打在一个正在卸载的节点上，焦点只能落到 body。
+实测：点标题栏「设置网关入口密钥」打开再 Esc，焦点没有回到那个按钮（落
+`BODY`），按钮本身 `tabIndex=0`、未 disabled、手动 `focus()` 也有效——纯粹是
+记错了对象。改成：
+
+```ts
+const openerRef = useRef<HTMLElement | null>(null);
+if (enabled && !openerRef.current) {
+  const ae = document.activeElement as HTMLElement | null;
+  if (ae && ae !== document.body && !panelRef.current?.contains(ae)) {
+    openerRef.current = ae;
+  }
+}
+```
+
+即"一看到 enabled 由 false 变 true，先在 render 里抓当前 activeElement"——
+那会儿 `autoFocus` 还没执行，抓到的就是触发按钮。关掉时 `opener.isConnected`
+为真才 `focus()`（按钮可能随整页一起卸载）。
+
+**坑三：keydown 挂捕获阶段。** `document.addEventListener('keydown', onKey, true)`。
+面板内部的输入框可能自己 `stopPropagation`，冒泡阶段会被截断。
+
+其余细节：初始聚焦延迟 30ms 等入场动画挂载完；30ms 后若焦点已在面板内就
+**不抢**（Cookie 弹层的 textarea `autoFocus` 是更准确的目标，用户进来就是来
+贴 Cookie 的）；Tab 循环边界用 `offsetParent !== null` 过滤可见项——OAuth 的
+`user_code` 与回调输入框是按状态出现的，不该被算进循环。
+
+`SheetModal` 原来手写的那段 Esc `useEffect` 整段删掉，换成
+`useModalFocus(panelRef, onClose, !!config)`；两行 hook 放在
+`if (!config) return null` **之前**（React 的 hook 顺序要求）。
+
+`Subscriptions` 的 `onClose` 用 `useCallback(() => setLoginFlow(null), [])`
+包了一层——两个 hook 都挂在这一个组件上，且依赖里没有 `onClose`，
+其实不包也可以；包一层是为了让"回调是稳定的"这件事在代码里显式。
+
+#### 4.132.4 省电 / 关动效漏写：遮罩关了、面板没关
+
+`index.css` 原有三组兜底：`html[data-reduce-motion='1']`、
+`html[data-power-save='1']`、`html[data-fx='off']`，各自把
+`.rg-veil` / `.rg-cmdk-panel` / `.rg-pop-panel` 的 `animation` 设成 `none`。
+
+问题在于**内层面板用的不是类名，而是 Tailwind 的任意值工具类**
+`[animation:sheetIn_220ms_…]` / `[animation:drawerIn_240ms_…]`。减少动效那组
+早就带了这两个属性选择器，省电与关动效两组却漏了。实测（改前）：
+
+```
+data-power-save='1'   遮罩 animationName=none   面板 animationName=sheetIn/0.22s
+```
+
+也就是：省电模式下遮罩瞬时压暗、面板照样往下落——省电等于只省了一半，而且
+两半不同步比不做动画更难看。补齐后四态实测：
+
+```
+data-reduce-motion    veil=none             panel=none
+data-power-save       veil=none             panel=none
+data-fx=off           veil=none             panel=none
+normal                veil=veilIn(0.16s)    panel=sheetIn(0.22s)
+```
+
+#### 4.132.5 实测与门禁
+
+probe（tab `tab_120f4e12…`，主 frame `832082FC…`，每轮 `frames()` 现取
+`name==='probe'`，1340×860 缩 0.645）。
+
+Cookie 弹层，点「导入 Cookie」后 400ms：
+
+```
+veil   veilIn / 0.16s
+panel  sheetIn / 0.22s
+焦点   TEXTAREA（autoFocus 优先，hook 的 30ms 兜底没抢）
+面板内可见焦点项 4 个
+last → Tab          回 first
+first → Shift+Tab   到 last
+Esc 关闭后焦点       回到「导入 Cookie」触发按钮
+```
+
+SheetModal（标题栏「设置网关入口密钥」）：
+
+```
+遮罩 veilIn / 面板 sheetIn
+焦点进面板首个 input
+Tab 双向循环正常
+Esc 关闭后焦点回到触发按钮（改前是 BODY）
+```
+
+省电 / 关动效：三态下遮罩与面板 `animationName` 均为 `none`；正常态仍是
+`veilIn` + `sheetIn`。
+
+门禁：
+
+```
+npx tsc --noEmit   0 错误
+python chkbt.py    css block lines 77 .. 784 / issues 0 / total lines 1552
+npm run build      2254 modules / 9.11s
+                   CSS index-ByxBvw9v.css  91.89 kB (gzip 17.02)   §4.131 为 91.68
+                   JS  index-BS8x2A0C.js   394.58 kB (gzip 119.91) §4.131 为 393.25
+                   icons 42.51 / grid 211.66 / charts 449.09 / react 0.06
+```
+
+CSS 增 0.21 kB 即本轮新增的两条属性选择器组；JS 增 1.33 kB 主要是
+`useModalFocus` 与三处弹层的接入，五个文件共 +161 −23 行。
+
+提交 `b2392533`（`fix(desktop): 三处弹层补入场动画与焦点陷阱，修省电模式漏关`）。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
