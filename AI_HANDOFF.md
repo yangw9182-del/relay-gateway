@@ -12755,6 +12755,132 @@ Checkin 进度条
 验证，否则改完只是「看起来加了规则」。这一节每条改动都用
 `getComputedStyle(el).animationName / transitionProperty` 回读确认过一次。
 
+## 4.120 全站卡片悬停上浮对齐首页：2px 提到 4px 并补缩放
+
+用户说「有些模块缩小放大，看着很别扭」「动效根本没有体现出来呀」。前几轮把这两句
+分别当成了「网格布局缩放」和「动效开关没生效」在处理，这一节找到一个更直接的
+同源问题：**同一套卡片，首页和其余 11 个页面的悬停手感差了三倍。**
+
+#### 4.120.1 立项：两套悬停规则并存
+
+首页卡片走 `FxCard` 的 `.fx-hoverLift`：
+
+```css
+.fx-hoverLift:hover .fx-body {
+  translate: 0 -6px;
+  scale: 1.008;
+}
+.fx-hoverLift:hover .fx-body .apple-card {
+  box-shadow: 0 22px 48px -20px rgba(0, 0, 0, 0.5),
+              0 6px 16px -8px rgba(0, 0, 0, 0.22);
+}
+```
+
+其余页面走全局那条 `html[data-fx='on'] .apple-card:not(.fx-layer *)`：
+
+```css
+translate: 0 -2px;                                  /* 无缩放 */
+box-shadow: 0 12px 30px -14px rgba(0, 0, 0, 0.22),
+            0 2px 6px -2px rgba(0, 0, 0, 0.06);
+```
+
+§4.73 的注释里写过结论：`-4px / 1.004` 在 60cm 外**根本看不见**，所以才把首页提到
+`-6px / 1.008`。而现在非首页那条连 `-4px` 都不到，只有 `-2px`、且完全没有缩放 ——
+它不可能被看见。
+
+也就是说：用户在不同页面移动鼠标，看到的是两种完全不同的界面语言。首页「卡片被
+指针吸起来」，设置页 / 签到中心 / 代理出口池的卡片「纹丝不动」。这不是配色或布局
+问题，是**同一套组件有两套动效参数**。
+
+#### 4.120.2 改动：三段
+
+一、`transition` 补第四条 `scale`
+
+```css
+html[data-fx='on'] .apple-card:not(.fx-layer *) {
+  transition:
+    box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    translate 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    scale 180ms cubic-bezier(0.22, 1, 0.36, 1);   /* 新增 */
+}
+```
+
+用的还是 `translate` / `scale` 这两个独立属性（不是 `transform`），理由与 §4.73 一致：
+`transform` 会被 `FxCard` 写在 `.fx-tilt` 上的内联 transform 与拖拽时的
+`transition: none` 覆盖，独立属性各有独立时间轴，互不干涉。
+
+二、悬停值上调，阴影同步加深一档
+
+```css
+translate: 0 -4px;      /* 原 -2px */
+scale: 1.005;           /* 原无 */
+box-shadow:
+  0 18px 40px -18px rgba(0, 0, 0, 0.34),   /* 原 0 12px 30px -14px 0.22 */
+  0 4px 12px -4px rgba(0, 0, 0, 0.1);      /* 原 0 2px 6px -2px 0.06 */
+```
+
+**幅度有意小于首页**（`-4px / 1.005` vs `-6px / 1.008`）：非首页的卡排得更密、下层
+常压着表格与列表，抬 6px 会撞到相邻行；但 `-4px` 已经越过 §4.73 认定的感知阈值。
+
+三、暗色主题补专用阴影（新增块）
+
+```css
+html.dark[data-fx='on'] .apple-card:hover:not(.fx-layer *) {
+  box-shadow:
+    0 20px 44px -20px rgba(0, 0, 0, 0.7),
+    0 0 0 1px rgb(var(--c-accent) / 0.16),
+    0 6px 20px -12px rgb(var(--c-accent) / 0.24);
+}
+```
+
+与 §4.73 对首页卡片的暗色处理对齐：暗色画布本身就是 `#16 16 20`，纯黑阴影在上面
+几乎不可见，必须换成一圈青色薄雾光才看得出「浮起」。
+
+#### 4.120.3 省电模式补 `scale: none`
+
+```css
+html[data-power-save='1'] .apple-card:hover:not(.fx-layer *) {
+  translate: none;
+  scale: none;      /* 新增 */
+}
+```
+
+原来只归零 `translate`，现在多了一条 `scale`；若漏掉，省电模式下卡片仍会微微放大，
+与「省电 = 不做合成层重绘」的承诺不符。
+
+#### 4.120.4 probe 复测
+
+先排除环境疑点：在 probe 里读 `matchMedia`，`(hover: hover) = true`、`(pointer: fine)
+= true` —— 说明之前遍历 stylesheet 扫不到 `1.005` 只是扫描逻辑没进 media 内层，不是
+环境不支持 hover。
+
+然后分三步读 computed：
+
+```
+基础态                      translate "none"     scale "none"
+注入等价规则 + 加类后 400ms   translate "0px -4px" scale "1.005"
+移除类后                    translate "none"     scale "none"
+html[data-power-save='1']   translate "none"     scale "none"
+```
+
+`.apple-card` 的 `transition-property` = `box-shadow, border-color, translate, scale`，
+`transition-duration` = `0.18s` ×4 —— 四条时间轴都在。
+
+#### 4.120.5 构建基准
+
+- `npx tsc --noEmit` → 0 错误
+- `chkbt.py` → css block `77 .. 756` / issues 0 / total **1524**（未变）
+- `npm run build` → 2254 modules / **7.31s**；CSS `index-OI0O50QW.css`
+  **88.17 kB**（gzip 16.38，比 §4.119 的 87.93 涨 0.24 —— 第四条 transition、
+  四行阴影、暗色块与省电一行）；index JS `index-B58Q_ety.js` **385.21 kB**
+  （gzip 116.86）
+
+方法论：这两套悬停规则一个在 `.fx-*` 前缀下、一个在 `html[data-fx]` 前缀下，**光看
+任何一个文件都发现不了矛盾**。这一节是靠「同一个视觉现象（卡片不动）反查所有
+`apple-card:hover` 规则」找到的 —— 查动效手感的时候，要把同一元素的**全部**规则
+并排比，而不是只看某一条是否生效。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
