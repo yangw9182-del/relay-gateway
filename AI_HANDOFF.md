@@ -11393,6 +11393,117 @@ issues 0 / total 1501（未变）。`npm run build` → 2254 modules / 6.83s；C
 `index-B6_1K8at.js` **384.06 kB**（gzip 116.31）；icons 42.51 / grid 211.66 /
 charts 449.09 / react 0.06。
 
+## 4.105 两处「声明高度 ≠ 实际高度」与 4 处过小的点按目标
+
+这一节来自一次纯几何核查：首页所有可点元素量 `getBoundingClientRect`，全站过小目标逐个判定。
+抓到两个真缺陷（都和 CSS 百分比高度有关）与四个热区不足的图标按钮。
+
+#### 4.105.1 根因：百分比高度解析的是父级内容盒
+
+`pages/Overview.tsx` 里两条规则原本这样写：
+
+```css
+.rg-dash .rg-actions > .no-drag > button { height: calc(100% - 4px); }
+.rg-dash .rg-actions .rg-seg > button   { height: calc(100% - 8px); }
+```
+
+原意是「减掉外框的 padding 与边框」。但 `height: %` 相对的是父级**内容盒**，而内容盒
+本身已经扣掉了 padding 与 border —— 再减一次就是**双重扣降**。
+
+实测（1340×860，porcelain，改前）：
+
+| 元素 | 声明 | 实际尺寸 | 账算 |
+|---|---|---|---|
+| `.rg-seg > button`（15m / 30m / 60m） | — | **44×6** | 外框 22 → 内容盒 14（padding 3×2 + border 1×2）→ 再 −8 = 6 |
+| 形态切换器按钮（`ModuleViews.tsx` L333，41 处） | `h-[22px]` | **24×12** | 外框 22 → 内容盒 16 → 再 −4 = 12 |
+
+分段控件三个按钮全是 6px 高，11px 的字贴上下边，看起来像「一条压扁的胶囊」；
+形态切换器 41 处全部只有半个按钮高，点按区缩到一半。
+
+#### 4.105.2 修法与 HMR 坑
+
+两条 `height` 都改成 `100%`，并把上面这张账写进 CSS 注释（避免以后又有人加回来）：
+
+```css
+.rg-dash .rg-actions > .no-drag > button { height: 100%; width: clamp(15px, 8.5cqi, 24px); }
+.rg-dash .rg-actions .rg-seg > button   { height: 100%; padding-left/right: clamp(4px, 2.4cqi, 10px);
+                                          font-size: clamp(10px, 2.5cqi, 12px); }
+```
+
+**重要坑**：`Overview.tsx` 的样式是内联 `<style>`（JS 模板字符串）。改完 HMR 后实测仍是
+`24×12` / `44×6`，翻 `document.styleSheets` 发现那条规则还是旧的 `calc(100% - 4px)`
+—— **内联 style 标签不会随 HMR 重算，必须 `location.reload()`** 再量
+（reload 会让 `browser.evaluate` 报 `browser.document_changed`，等 9s 重新
+`frames()` 取 `name === 'probe'`）。
+
+#### 4.105.3 修后实测
+
+| 档 | `.rg-seg > button` | 形态切换器 | `.rg-mhead` 高度 | `.rg-mbody` 溢出 |
+|---|---|---|---|---|
+| 1340×860 | 44×14 / 45×14 / 44×14 | **41 处全 24×16** | `{35:2, 55:11}`（未变） | 0 |
+| 960×620 | 39×14 / 40×14 / 39×14 | 24×16 ×25、23×16 ×3、0×0 ×13 | `{55:13}` | 0 |
+
+- 960 下那 13 个 `0×0` 是窄卡里的形态切换器被既有的 `@container (max-width:230px)`
+  规则收掉，属设计行为，不是回归。
+- 页面横向溢出两档都是 0；纵向 1340 下 1677、960 下 1956，与修前完全一致
+  （只动控件自身高度，未影响模块头高与整页高度）。
+- 截图目视（porcelain 1340，scale 0.62）：分段控件文字不再贴边，Hero 2×2 面板、
+  核心指标五卡、健康度与出口分布均正常。
+
+#### 4.105.4 小点按目标：12 页扫描结论
+
+扫「可见、非 disabled、宽或高 < 24px」的可点元素，12 页共 137 类。多数是正常的：
+
+- `INPUT.sr-only 1×1`（账号运维 101 处）—— 隐藏 checkbox，本来就不可见，不改；
+- `41×23` 开关（账号运维 100 / 登录反代 10）—— 高度差 1px，可接受；
+- `19px` 高的标签 chip（可用模型 35+27+26+22 处）—— chip 语义，不是按钮；
+- `16×16` 的 `rg-hoverbtn`（首页 14 处）—— 仅 hover 时显形的次要操作；
+- `24×22` 的 `rg-iconbtn`（首页 13+10 处）—— 已达线。
+
+真正过小的两处：
+
+**（a）`pages/Clients.tsx` 复制接入地址按钮 16×16** —— 全页最小，图标本身只有 12px：
+
+```jsx
+<button … title="复制接入地址" aria-label="复制接入地址"
+  className="grid h-6 w-6 shrink-0 place-items-center rounded-md text-muted
+             transition hover:bg-elevated hover:text-ink">
+  <Copy className="h-3.5 w-3.5" />
+</button>
+```
+
+原来是 `rounded p-0.5 text-muted hover:text-ink` + `h-3 w-3`。改为 24×24 网格 +
+13px 图标 + `aria-label`：视觉大小几乎不变，热区翻倍，且补上了可访问名。
+
+**（b）3 处 `btn-apple-ghost p-1`（21×21）** —— 组件自带 `px-2.5 py-…`，
+再叠 `p-1` 只会得到 21×21 的不规则热区：
+
+| 文件 | 位置 | 用途 |
+|---|---|---|
+| `components/InspectorDrawer.tsx` L438 | 账号列表每行右侧 | 删除账号 |
+| `pages/Checkin.tsx` L1046 | Cookie 导入模态 | 关闭 |
+| `pages/Settings.tsx` L1063 | 接口清单每行 | 复制接口路径 |
+
+统一改成 `btn-apple-ghost h-6 w-6 p-0`（`p-0` 覆盖组件自带 padding，`h-6 w-6`
+给出 24×24），图标尺寸不动。
+
+#### 4.105.5 修后实测
+
+- `Clients.tsx`：8 个复制按钮全部 **24×24**；
+- `Settings.tsx` 接口清单（展开后）：9 个复制按钮全部 **24×24**，图标 13px；
+- `Checkin.tsx` Cookie 模态关闭按钮：**24×24**；
+- 12 页横向溢出仍全 0，控制台 0 报错。
+
+#### 4.105.6 构建基准（本节后）
+
+`npx tsc --noEmit` → 0 错误。
+`python -X utf8 chkbt.py` → css block `77 .. 748` / issues 0 / total **1509**
+（本节给 `Overview.tsx` 的内联 CSS 加了注释，块尾从 740 挪到 748）。
+`npm run build` → 2254 modules / 6.85s；CSS `index-0EMGFzLx.css` **83.75 kB**
+（gzip 15.72）；index JS `index-Di1ForLZ.js` **384.52 kB**（gzip 116.68）；
+icons `icons-8j5qoTXu.js` 42.51；grid `grid-CDLrhezW.js` 211.66；
+charts `charts-gwSLcibD.js` 449.09；react 0.06。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
