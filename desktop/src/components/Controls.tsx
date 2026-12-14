@@ -212,6 +212,10 @@ export function StatCard({
   return (
     <div
       onClick={onClick}
+      /* §4.115：把 tone 暴露成属性，让 index.css 能给每张卡一层同色系的角落注色。
+         纯 CSS 无法从 className 里「读」出 tone（`bg-sky-500` 那类类名只挂在色条上），
+         所以这里显式落一个 data-tone。 */
+      data-tone={tone}
       className={`apple-card rg-fluid-card relative flex min-w-0 flex-col overflow-hidden ${
         compact ? 'rg-compact' : ''
       } ${onClick ? 'cursor-pointer hover:-translate-y-0.5 hover:shadow-soft-lg' : ''}`}
