@@ -431,6 +431,7 @@ export function PoolPage({
             <select
               value={probeRegion}
               onChange={(e) => setProbeRegion(e.target.value)}
+              aria-label="探测区域"
               className="h-8 rounded-[9px] border border-hairline bg-elevated/75 px-2 text-[12px] text-ink outline-none"
             >
               <option value="">跟随当前作用域</option>
@@ -442,6 +443,7 @@ export function PoolPage({
             <select
               value={probeCount}
               onChange={(e) => setProbeCount(Number(e.target.value))}
+              aria-label="探测数量"
               className="h-8 rounded-[9px] border border-hairline bg-elevated/75 px-2 text-[12px] text-ink outline-none"
             >
               {[1, 3, 5, 10].map((n) => (

@@ -339,7 +339,14 @@ export function AccountsPage({
               <thead>
                 <tr className="border-b border-hairline/75 text-left text-[11px] font-semibold text-muted">
                   <th className="sticky top-0 w-9 bg-surface px-2.5 py-2.5">
-                    <AppleCheckbox checked={allChecked} onChange={toggleAll} label="" />
+                    {/* §4.131：原来 label="" —— 外层 <label> 的 textContent 为空，
+                        读屏只念「复选框」。表头这个只管全选，给固定文案。 */}
+                    <AppleCheckbox
+                      checked={allChecked}
+                      onChange={toggleAll}
+                      label=""
+                      ariaLabel="全选账号"
+                    />
                   </th>
                   <th className="sticky top-0 bg-surface px-2 py-2.5">启用</th>
                   <th className="sticky top-0 bg-surface px-2.5 py-2.5">站点 / 账号</th>
@@ -364,10 +371,13 @@ export function AccountsPage({
                       }`}
                     >
                       <td className="px-2.5 py-2">
+                        {/* §4.131：行内勾选同样 label=""，读屏听不出是哪个账号。
+                            文案带站点 + 账号，勾选前能确认勾的是谁。 */}
                         <AppleCheckbox
                           checked={!!selected[k]}
                           onChange={(next) => setSelected((prev) => ({ ...prev, [k]: next }))}
                           label=""
+                          ariaLabel={`选择 ${r.name}`}
                         />
                       </td>
                       <td className="px-2 py-2">

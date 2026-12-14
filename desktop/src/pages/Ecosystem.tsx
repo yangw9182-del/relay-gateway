@@ -282,6 +282,7 @@ export function EcosystemPage({
               <select
                 value={libKind}
                 onChange={(e) => setLibKind(e.target.value as typeof libKind)}
+                aria-label="资产类型"
                 className="h-8 rounded-lg border border-hairline bg-elevated px-2 text-ink"
               >
                 <option value="instruction">Instruction</option>
@@ -518,6 +519,7 @@ export function EcosystemPage({
             <select
               value={artKind}
               onChange={(e) => setArtKind(e.target.value)}
+              aria-label="沙箱类型"
               className="h-8 rounded-lg border border-hairline bg-elevated px-2 text-[12px] text-ink"
             >
               <option value="html">HTML Sandbox</option>
@@ -590,6 +592,7 @@ export function EcosystemPage({
                 <span>CLI Bridge / TuiDrive 按需调度</span>
               </div>
               <AppleSwitch
+                label="启用 CLI Bridge"
                 checked={cliEnabled}
                 onChange={async (v) => {
                   await post('/api/cli/status', { enabled: v });
@@ -602,6 +605,7 @@ export function EcosystemPage({
               <select
                 value={cliTool}
                 onChange={(e) => setCliTool(e.target.value as typeof cliTool)}
+                aria-label="CLI 工具"
                 className="h-8 rounded-lg border border-hairline bg-elevated px-2 text-[12px] text-ink"
               >
                 <option value="claude">claude -p</option>
@@ -783,6 +787,7 @@ export function EcosystemPage({
                 title="USD/CNY 汇率（失焦即保存）"
               />
               <AppleSwitch
+                label="启用用量账本"
                 checked={!!ledger?.enabled}
                 onChange={async (v) => {
                   await post('/api/usage/ledger', { enabled: v, usd_cny_rate: parseFloat(fxInput) || 7.25 });
@@ -978,6 +983,7 @@ export function EcosystemPage({
               <select
                 value={syncKind}
                 onChange={(e) => setSyncKind(e.target.value as typeof syncKind)}
+                aria-label="同步方式"
                 className="h-8 rounded-lg border border-hairline bg-elevated px-2 text-ink"
               >
                 <option value="webdav">WebDAV (坚果云/Nextcloud)</option>

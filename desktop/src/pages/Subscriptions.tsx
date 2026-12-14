@@ -297,6 +297,7 @@ export function SubscriptionsPage({
                 <p className="mt-1 text-[11.5px] text-muted">{p.description}</p>
               </div>
               <AppleSwitch
+                label={`启用 ${p.name}`}
                 checked={p.enabled}
                 onChange={(v) => {
                   if (busyId !== p.id) void handleToggleProvider(p, v);

@@ -548,10 +548,14 @@ export default function App() {
             <span className="tabular-nums">
               {syncTs ? `同步于 ${fmtClock(syncTs)}` : '等待首帧'}
             </span>
+            {/* §4.131：原来只有 title —— title 作无障碍名在各浏览器/读屏组合里
+                支持不一致（有的只当 tooltip），表单控件要稳就得显式 aria-label。
+                这个 select 出现在全部 12 个页面里，是覆盖率最高的一处。 */}
             <select
               value={pollMs}
               onChange={(e) => changePoll(Number(e.target.value))}
               title="刷新频率"
+              aria-label="刷新频率"
               className="h-5 rounded border border-hairline/70 bg-transparent px-1 font-mono text-[10.5px] text-muted outline-none hover:text-ink"
             >
               <option value={3000}>3s</option>

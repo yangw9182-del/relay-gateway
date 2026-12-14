@@ -482,21 +482,33 @@ export function CheckinPage({
                   <div className="text-[12.5px] font-semibold text-ink">自动抢救失败站</div>
                   <div className="text-[11px] text-muted">失败站自动重试与浏览器救活</div>
                 </div>
-                <AppleSwitch checked={autoCfg.rescue} onChange={(v) => void patchAuto({ rescue: v })} />
+                <AppleSwitch
+                  label="自动抢救失败站"
+                  checked={autoCfg.rescue}
+                  onChange={(v) => void patchAuto({ rescue: v })}
+                />
               </div>
               <div className="flex items-center justify-between rounded-xl border border-hairline/65 bg-elevated/55 px-3.5 py-2.5">
                 <div>
                   <div className="text-[12.5px] font-semibold text-ink">自动注册新站账号</div>
                   <div className="text-[11px] text-muted">新站自动注册并入池（默认关闭）</div>
                 </div>
-                <AppleSwitch checked={autoCfg.register} onChange={(v) => void patchAuto({ register: v })} />
+                <AppleSwitch
+                  label="自动注册新站账号"
+                  checked={autoCfg.register}
+                  onChange={(v) => void patchAuto({ register: v })}
+                />
               </div>
               <div className="flex items-center justify-between rounded-xl border border-hairline/65 bg-elevated/55 px-3.5 py-2.5">
                 <div>
                   <div className="text-[12.5px] font-semibold text-ink">失效密钥自愈 (Renew Keys)</div>
                   <div className="text-[11px] text-muted">检测到 401/403 自动重登刷新令牌</div>
                 </div>
-                <AppleSwitch checked={autoCfg.renew_keys} onChange={(v) => void patchAuto({ renew_keys: v })} />
+                <AppleSwitch
+                  label="失效密钥自愈"
+                  checked={autoCfg.renew_keys}
+                  onChange={(v) => void patchAuto({ renew_keys: v })}
+                />
               </div>
             </div>
 

@@ -245,6 +245,7 @@ export function CallHistoryPage({ onToast }: { onToast: (m: string, k?: 'ok' | '
             <div className="flex items-center gap-2 rounded-lg border border-hairline/70 bg-elevated/60 px-2.5 py-1.5">
               <span className="text-[11.5px] text-muted">记录开关</span>
               <AppleSwitch
+                label="记录调用历史"
                 checked={enabled}
                 onChange={(v) => void saveConfig(v, maxRows)}
                 disabled={busyCfg}
@@ -259,6 +260,7 @@ export function CallHistoryPage({ onToast }: { onToast: (m: string, k?: 'ok' | '
               }}
               className="h-[30px] rounded-lg border border-hairline/70 bg-elevated/60 px-2 text-[12px] text-ink"
               title="保留行数上限"
+              aria-label="保留行数上限"
             >
               {[10_000, 50_000, 200_000, 500_000].map((n) => (
                 <option key={n} value={n}>
@@ -343,6 +345,7 @@ export function CallHistoryPage({ onToast }: { onToast: (m: string, k?: 'ok' | '
         <select
           value={provider}
           onChange={(e) => setProvider(e.target.value)}
+          aria-label="商家筛选"
           className="h-[28px] max-w-[180px] rounded-lg border border-hairline/70 bg-elevated/60 px-2 text-[12px] text-ink"
         >
           <option value="">全部商家</option>

@@ -118,17 +118,25 @@ export function AppleCheckbox({
   checked,
   onChange,
   label,
+  ariaLabel,
 }: {
   checked: boolean;
   onChange: (next: boolean) => void;
   label: string;
+  ariaLabel?: string;
 }) {
+  /* §4.131：视觉框是草图（sr-only 的 input + 16×16 的 span），无障碍名完全靠外层
+     <label> 的 textContent。所以 label="" 的场合（表头全选、表格行内勾选）
+     读屏只会念「复选框」，听不出勾的是谁。这里给 input 一个显式的 aria-label
+     兜底：没传 ariaLabel 就用 label，两者都空时由调用方负责给文案。 */
+  const name = ariaLabel || label;
   return (
     <label className="inline-flex cursor-pointer select-none items-center gap-1.5 whitespace-nowrap text-[12px] font-medium text-muted hover:text-ink">
       <input
         type="checkbox"
         checked={checked}
         onChange={(e) => onChange(e.target.checked)}
+        aria-label={name || undefined}
         className="sr-only"
       />
       <span

@@ -462,6 +462,7 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
                 <select
                   value={callProto}
                   onChange={(e) => setCallProto(e.target.value)}
+                  aria-label="接口协议"
                   className="h-8 rounded-lg border border-hairline bg-elevated px-2 text-[12px] text-ink"
                 >
                   <option value="all">全部协议</option>

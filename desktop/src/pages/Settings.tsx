@@ -522,6 +522,7 @@ export function SettingsPage({
                   </div>
                 </div>
                 <AppleSwitch
+                  label="内存态隐私脱敏"
                   checked={!!(stats?.masking?.enabled ?? s?.privacy_masking)}
                   onChange={(v) => void toggleMasking(v)}
                 />
@@ -833,7 +834,11 @@ export function SettingsPage({
                   <div className="text-[13px] font-medium text-ink">通配兜底</div>
                   <div className="text-[11.5px] text-muted">未在清单中声明的模型也尝试透传下游</div>
                 </div>
-                <AppleSwitch checked={!!s?.wildcard_fallback} onChange={(v) => void toggleWildcard(v)} />
+                <AppleSwitch
+                  label="通配兜底"
+                  checked={!!s?.wildcard_fallback}
+                  onChange={(v) => void toggleWildcard(v)}
+                />
               </div>
               <div className="space-y-2.5 py-3">
                 <div className="flex flex-wrap gap-2">

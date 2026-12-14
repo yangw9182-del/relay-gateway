@@ -122,6 +122,7 @@ export function SubscriptionsExtrasPanel({
           <select
             value={swIde}
             onChange={(e) => setSwIde(e.target.value)}
+            aria-label="选择 IDE"
             className="h-7 rounded-lg border border-hairline bg-elevated px-2 text-ink"
           >
             {['trae', 'cursor', 'kiro', 'windsurf', 'antigravity'].map((k) => (
@@ -136,6 +137,7 @@ export function SubscriptionsExtrasPanel({
               setSwProv(e.target.value);
               setSwAcct('');
             }}
+            aria-label="选择号池"
             className="h-7 rounded-lg border border-hairline bg-elevated px-2 text-ink"
           >
             {providers.map((p) => (
@@ -147,6 +149,7 @@ export function SubscriptionsExtrasPanel({
           <select
             value={swAcct}
             onChange={(e) => setSwAcct(e.target.value)}
+            aria-label="选择账号"
             className="h-7 rounded-lg border border-hairline bg-elevated px-2 text-ink"
           >
             <option value="">选号切换…</option>
@@ -283,6 +286,7 @@ export function SubscriptionsExtrasPanel({
           <select
             value={probeProv}
             onChange={(e) => setProbeProv(e.target.value)}
+            aria-label="探测站点"
             className="h-8 rounded-lg border border-hairline bg-elevated px-2 text-ink"
           >
             {providers.map((p) => (
@@ -421,7 +425,11 @@ export function LocalProxyForwardCard({ onToast, onAskKey }: { onToast: ToastFn;
             onChange={(e) => setBind(e.target.value)}
             className="h-8 w-36 rounded-lg border border-hairline bg-elevated px-2 font-mono text-[12px] text-ink"
           />
+          {/* §4.131：AppleSwitch 不传 label 时 aria-label 会退化成 "toggle"，
+              读屏一律念「toggle」，下面这 17 个开关就是这么裸着的。
+              这里按各自卡片的标题/同行说明补上中文名。 */}
           <AppleSwitch
+            label="启用本地混合代理"
             checked={!!st?.running}
             onChange={async (v) => {
               try {
@@ -518,6 +526,7 @@ export function RandomCheckinAndPythonRescueCard({
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <AppleSwitch
+            label="启用随机错峰签到"
             checked={!!rc?.enabled}
             onChange={async (v) => {
               try {
@@ -788,6 +797,7 @@ export function RoutingExplainCard({
         <select
           value={pool}
           onChange={(e) => setPool(e.target.value)}
+          aria-label="路由目标池"
           className="h-8 rounded-lg border border-hairline bg-elevated px-2 text-ink"
         >
           <option value="">全部池</option>
@@ -943,6 +953,7 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
             <select
               value={routing.strategy || 'smart'}
               onChange={(e) => setRouting({ ...routing, strategy: e.target.value })}
+              aria-label="路由策略"
               className="h-8 rounded-lg border border-hairline bg-elevated px-2 text-ink"
             >
               <option value="smart">smart (默认智能加权)</option>
@@ -987,6 +998,7 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
           <div className="flex items-center justify-between text-[12px]">
             <span className="text-ink">开启伪流式（订阅内聚合后吐 SSE，防半途断流）</span>
             <AppleSwitch
+              label="开启伪流式"
               checked={!!routing.pseudo_stream}
               onChange={(v) => setRouting({ ...routing, pseudo_stream: v })}
             />
@@ -997,6 +1009,7 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
               <span className="ml-1 text-[11px] text-muted">（`:free` 站点加权 3×，默认开）</span>
             </span>
             <AppleSwitch
+              label="同模型免费优先"
               checked={!!routing.free_first}
               onChange={(v) => setRouting({ ...routing, free_first: v })}
             />
@@ -1027,6 +1040,7 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
               <span>Bun / JS 请求中间件宿主（C2 · 关=0内存）</span>
             </div>
             <AppleSwitch
+              label="启用 Bun 请求中间件宿主"
               checked={!!bunStatus?.enabled}
               onChange={async (v) => {
                 try {
@@ -1076,6 +1090,7 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
           <div className="flex items-center justify-between">
             <span className="font-semibold text-ink">自签名 HTTPS 端口 & 可选 MITM 捕获（M4）</span>
             <AppleSwitch
+              label="启用本地 HTTPS 端口"
               checked={!!httpsSt?.status?.running}
               onChange={async (v) => {
                 try {
@@ -1091,6 +1106,7 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
           <div className="flex items-center justify-between text-[12px]">
             <span className="text-muted">启用 HTTPS 请求元数据嗅探记录（默认关）</span>
             <AppleSwitch
+              label="HTTPS 请求元数据嗅探记录"
               checked={!!httpsSt?.status?.capture_enabled}
               onChange={async (v) => {
                 await post('/api/https/captures', { enabled: v });
@@ -1124,6 +1140,7 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
           <div className="flex items-center justify-between border-t border-hairline/50 pt-2 text-[12px]">
             <span>Windows 开机自启</span>
             <AppleSwitch
+              label="Windows 开机自启"
               checked={!!sysSt?.autostart}
               onChange={async (v) => {
                 try {
@@ -1139,6 +1156,7 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
           <div className="flex items-center justify-between text-[12px]">
             <span>系统防休眠守护 (SetThreadExecutionState)</span>
             <AppleSwitch
+              label="系统防休眠守护"
               checked={!!sysSt?.awake}
               onChange={async (v) => {
                 try {
