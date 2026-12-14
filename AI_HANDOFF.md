@@ -11504,6 +11504,81 @@ charts 449.09 / react 0.06。
 icons `icons-8j5qoTXu.js` 42.51；grid `grid-CDLrhezW.js` 211.66；
 charts `charts-gwSLcibD.js` 449.09；react 0.06。
 
+## 4.106 纯图标按钮的可访问名与热区
+
+§4.105 已经把「明面上的小点按目标」收口了一遍，那一轮的口径是纯几何：量
+
+    12 页里所有可见、非 disabled、宽或高小于 24px 的可点元素
+
+。本节换另一个口径：**能看见图标、但读不出用途**的按钮 —— 没有 `aria-label`、
+也没有 `title`，只有一枚 SVG。屏幕阅读器会把这类按钮读成空按钮，键盘 Tab 过去
+也没有任何提示。几何上它们可能刚过 24px，因此上一轮的扫描看不见它们。
+
+#### 4.106.1 扫描口径与命中
+
+在 probe 里遍历 12 页，取：
+
+    button, [role=button], a[href]
+
+过滤条件：可见（`getBoundingClientRect` 有面积）、未禁用、**文本内容为空**、
+**没有 `title` / `aria-label` / `aria-labelledby`**、且内部有 `svg`。
+
+命中 3 处，其余全部判定可接受：
+
+| 类型 | 数量 | 判定 |
+|---|---|---|
+| `41×23` AppleSwitch 开关 | 110 | 有可见文字标签（「启用 / 停用」），只是几何小 1px |
+| `19px` 高可用模型 chip | 100+ | 有文字，chip 语义 |
+| `rg-hoverbtn` 16×16 | 首页 14 | hover 才显形，父级行本身有可读名 |
+| `INPUT.sr-only` 1×1 | 账号运维 101 | 隐藏 checkbox，label 在别处 |
+
+#### 4.106.2 三处改动
+
+**（a）`components/AdvancedPanels.tsx` L77 —— IDE 一键切号卡的刷新**
+
+原：`btn-apple-secondary px-2 py-1 text-[11px]`，实测 30×22，只有一枚
+`RefreshCw size={12}`。改为：
+
+    h-6 w-6 p-0
+    title / aria-label 均为「刷新 IDE 列表」
+
+**（b）`pages/Ecosystem.tsx` L645 —— 统一本机会话查看器的刷新**
+
+同样的写法与尺寸（30×22），改 `h-6 w-6 p-0` +
+`title`/`aria-label` 均为「刷新本机会话列表」。
+
+**（c）`pages/Subscriptions.tsx` L468-483 —— 反代池账号行末两个图标按钮**
+
+- 「立即刷新 Token」：原 `rounded p-1 text-muted hover:text-ink`（21×21），
+  **有 `title` 但没有 `aria-label`**。改为
+  `grid h-6 w-6 shrink-0 place-items-center rounded-md text-muted transition hover:bg-elevated hover:text-ink`，补 `aria-label`。
+- 「删除账号」：`ArmButton`，原 `rounded p-1`。改为
+  `grid h-6 min-w-6 shrink-0 place-items-center rounded-md px-1`。
+
+**这里刻意用 `min-w-6` 而不是固定 `w-6`**：`ArmButton` 点一下会进入 armed 态，
+把图标换成「确认」两个汉字，再点才真的执行。固定 `w-6`（24px）会把这两个字
+挤出圆角框、或者被 `overflow` 裁掉一半。`min-w-6 + px-1` 让它平时是 24×24 的
+方形热区、armed 态自然撑宽。
+
+三处都补了 §4.105 段的注释，写清「为什么是 24px」「为什么删除按钮不能固定宽度」。
+
+#### 4.106.3 验证
+
+- `npx tsc --noEmit` → 0 错误。
+- `chkbt.py` → `css block lines 77 .. 748 / issues 0 / total lines 1509`（本节不改内联 CSS，未变）。
+- `npm run build` → 2254 modules / 6.92s；CSS `index-C2_yMtOW.css` **83.77 kB**（gzip 15.73）；
+  index JS `index-BsU8WbsI.js` **384.76 kB**（gzip 116.76）；icons 42.51 / grid 211.66 / charts 449.09。
+- 浏览器实测：Ecosystem「会话 & CLI」标签页里的刷新按钮 **24×24**；
+  三处 `aria-label` 在 DOM 里可查到；12 页横向溢出仍全 0。
+
+#### 4.106.4 遗留（有意不动）
+
+- 首页形态切换器按钮 24×16：`h-[22px]` 声明，父容器内容盒 22px 再扣 `p-[2px]`，
+  16px 已是它的结构上限（§4.105 已把双重扣降修掉）。
+- `rg-iconbtn` 24×22、`rg-hoverbtn` 16×16：前者是卡片头部的次要操作、后者只在
+  hover 时出现，都属于「不占视觉重量」的设计选择。
+- 各种 21~22px 高的文字胶囊 / 文字链接：语义上是 chip 与行内链接，不按 24px 要求。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
