@@ -485,6 +485,7 @@ export function SettingsPage({
                 </div>
                 <div className="flex min-w-0 flex-1 items-center justify-end gap-1.5">
                   <input
+                    aria-label="入口主密钥"
                     type={showKey ? 'text' : 'password'}
                     value={keyInput}
                     onChange={(e) => {
@@ -579,12 +580,14 @@ export function SettingsPage({
                 )}
                 <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                   <input
+                    aria-label="子 Key 名称"
                     value={skName}
                     onChange={(e) => setSkName(e.target.value)}
                     placeholder="名称（如 cursor-work）"
                     className="h-8 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 text-[12px] text-ink outline-none focus:border-sky-500"
                   />
                   <input
+                    aria-label="子 Key 日限额"
                     type="number"
                     min={0}
                     value={skLimit}
@@ -593,6 +596,7 @@ export function SettingsPage({
                     className="h-8 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
                   />
                   <input
+                    aria-label="子 Key 有效小时"
                     type="number"
                     min={0}
                     value={skTtl}
@@ -601,12 +605,14 @@ export function SettingsPage({
                     className="h-8 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
                   />
                   <input
+                    aria-label="子 Key 允许组"
                     value={skGroups}
                     onChange={(e) => setSkGroups(e.target.value)}
                     placeholder="允许组（逗号分隔，空=全部）"
                     className="col-span-2 h-8 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500 sm:col-span-1"
                   />
                   <input
+                    aria-label="子 Key 允许模型通配"
                     value={skModels}
                     onChange={(e) => setSkModels(e.target.value)}
                     placeholder="允许模型通配（如 gpt-*,claude-*）"
@@ -712,6 +718,7 @@ export function SettingsPage({
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <input
+                    aria-label="条目名"
                     value={vName}
                     onChange={(e) => setVName(e.target.value)}
                     list="rgVaultNames"
@@ -726,6 +733,7 @@ export function SettingsPage({
                     ))}
                   </datalist>
                   <input
+                    aria-label="待加密的值"
                     type="password"
                     value={vValue}
                     onChange={(e) => setVValue(e.target.value)}
@@ -925,6 +933,7 @@ export function SettingsPage({
                   />
                   <div className="flex items-center gap-1.5">
                     <input
+                      aria-label="测试模型名"
                       value={testModel}
                       onChange={(e) => setTestModel(e.target.value)}
                       onKeyDown={(e) => e.key === 'Enter' && void runTest()}
@@ -997,6 +1006,7 @@ export function SettingsPage({
                   </div>
                   <div className="flex items-center gap-1.5">
                     <input
+                      aria-label="补测模型名"
                       value={kModel}
                       onChange={(e) => setKModel(e.target.value)}
                       list="rgHotModels"

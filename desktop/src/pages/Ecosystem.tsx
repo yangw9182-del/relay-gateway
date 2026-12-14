@@ -290,12 +290,14 @@ export function EcosystemPage({
                 <option value="mcp">MCP</option>
               </select>
               <input
+                aria-label="资产唯一 ID"
                 value={libId}
                 onChange={(e) => setLibId(e.target.value)}
                 placeholder="唯一 ID（如 rust-rules）"
                 className="h-8 rounded-lg border border-hairline bg-elevated px-2.5 text-ink outline-none"
               />
               <input
+                aria-label="资产显示名称"
                 value={libName}
                 onChange={(e) => setLibName(e.target.value)}
                 placeholder="显示名称"
@@ -303,6 +305,7 @@ export function EcosystemPage({
               />
             </div>
             <textarea
+              aria-label="资产内容"
               rows={3}
               value={libContent}
               onChange={(e) => setLibContent(e.target.value)}
@@ -405,6 +408,7 @@ export function EcosystemPage({
             </div>
             <div className="flex items-center gap-2">
               <input
+                aria-label="资产库关键词"
                 value={memQ}
                 onChange={(e) => setMemQ(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && void loadMemory(memQ)}
@@ -433,18 +437,21 @@ export function EcosystemPage({
           </div>
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
             <input
+              aria-label="资产作用域"
               value={memScope}
               onChange={(e) => setMemScope(e.target.value)}
               placeholder="作用域 global/project"
               className="h-8 rounded-lg border border-hairline bg-elevated px-2.5 text-[12px] text-ink outline-none"
             />
             <input
+              aria-label="资产标签"
               value={memTags}
               onChange={(e) => setMemTags(e.target.value)}
               placeholder="标签（逗号分隔）"
               className="h-8 rounded-lg border border-hairline bg-elevated px-2.5 text-[12px] text-ink outline-none"
             />
             <input
+              aria-label="资产正文"
               value={memText}
               onChange={(e) => setMemText(e.target.value)}
               placeholder="记住重要上下文 / 约束 / 经验…"
@@ -511,6 +518,7 @@ export function EcosystemPage({
           </div>
           <div className="grid grid-cols-3 gap-2">
             <input
+              aria-label="沙盒预览标题"
               value={artTitle}
               onChange={(e) => setArtTitle(e.target.value)}
               placeholder="标题"
@@ -543,6 +551,7 @@ export function EcosystemPage({
             </button>
           </div>
           <textarea
+            aria-label="沙盒预览内容"
             rows={4}
             value={artContent}
             onChange={(e) => setArtContent(e.target.value)}
@@ -612,6 +621,7 @@ export function EcosystemPage({
                 <option value="codex">codex exec</option>
               </select>
               <input
+                aria-label="CLI 指令"
                 value={cliPrompt}
                 onChange={(e) => setCliPrompt(e.target.value)}
                 placeholder="输入指令交由本机 CLI 执行…"
@@ -687,12 +697,14 @@ export function EcosystemPage({
             </div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
               <input
+                aria-label="子密钥名称"
                 value={oidcName}
                 onChange={(e) => setOidcName(e.target.value)}
                 placeholder="子密钥名称 (ci-runner)"
                 className="h-8 rounded-lg border border-hairline bg-elevated px-2.5 text-[12px] text-ink outline-none"
               />
               <input
+                aria-label="OIDC ID Token"
                 value={oidcTok}
                 onChange={(e) => setOidcTok(e.target.value)}
                 placeholder="粘贴 GitHub Actions / GitLab OIDC ID Token (JWT)"
@@ -719,6 +731,7 @@ export function EcosystemPage({
             </div>
             {oidcKeyOut && (
               <input
+                aria-label="OIDC 换取的子密钥"
                 readOnly
                 value={oidcKeyOut}
                 className="h-8 w-full rounded-lg border border-hairline bg-elevated px-2.5 font-mono text-[11.5px] text-emerald-500"
@@ -774,6 +787,7 @@ export function EcosystemPage({
                 重载定价目录
               </button>
               <input
+                aria-label="USD 兑 CNY 汇率"
                 value={fxInput}
                 onChange={(e) => setFxInput(e.target.value)}
                 onBlur={async () => {
@@ -928,6 +942,7 @@ export function EcosystemPage({
               <span>AES-256-GCM 本地口令备份与恢复（M3）</span>
             </div>
             <input
+              aria-label="备份加密口令"
               type="password"
               value={bakPass}
               onChange={(e) => setBakPass(e.target.value)}
@@ -969,6 +984,7 @@ export function EcosystemPage({
               </button>
             </div>
             <textarea
+              aria-label="备份信封或待恢复内容"
               rows={6}
               value={bakBundle}
               onChange={(e) => setBakBundle(e.target.value)}
@@ -991,18 +1007,21 @@ export function EcosystemPage({
                 <option value="github_gist">GitHub Gist</option>
               </select>
               <input
+                aria-label="备份目标 URL"
                 value={syncUrl}
                 onChange={(e) => setSyncUrl(e.target.value)}
                 placeholder="目标 URL / Gist API URL"
                 className="h-8 rounded-lg border border-hairline bg-elevated px-2.5 text-ink outline-none"
               />
               <input
+                aria-label="备份用户名"
                 value={syncUser}
                 onChange={(e) => setSyncUser(e.target.value)}
                 placeholder="用户名 / S3 AK"
                 className="h-8 rounded-lg border border-hairline bg-elevated px-2.5 text-ink outline-none"
               />
               <input
+                aria-label="备份密码或 Token"
                 type="password"
                 value={syncSecret}
                 onChange={(e) => setSyncSecret(e.target.value)}
@@ -1012,12 +1031,14 @@ export function EcosystemPage({
               {syncKind === 's3' && (
                 <>
                   <input
+                    aria-label="S3 区域"
                     value={syncRegion}
                     onChange={(e) => setSyncRegion(e.target.value)}
                     placeholder="S3 Region"
                     className="h-8 rounded-lg border border-hairline bg-elevated px-2.5 text-ink outline-none"
                   />
                   <input
+                    aria-label="S3 Secret Key"
                     type="password"
                     value={syncS3Sk}
                     onChange={(e) => setSyncS3Sk(e.target.value)}

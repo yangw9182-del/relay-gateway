@@ -217,6 +217,7 @@ export function SubscriptionsExtrasPanel({
         </div>
         {ccUri && (
           <input
+            aria-label="ccswitch 深链回显"
             readOnly
             value={ccUri}
             className="h-7 w-full rounded-lg border border-hairline bg-elevated px-2 font-mono text-[10.5px] text-muted"
@@ -226,6 +227,7 @@ export function SubscriptionsExtrasPanel({
           <div className="space-y-1.5 rounded-lg border border-hairline/60 p-2 text-[11.5px]">
             <div className="flex gap-1.5">
               <input
+                aria-label="粘贴 ccswitch 深链"
                 value={ccParseTxt}
                 onChange={(e) => setCcParseTxt(e.target.value)}
                 placeholder="粘贴 ccswitch:// 深链解析…"
@@ -249,6 +251,7 @@ export function SubscriptionsExtrasPanel({
             </div>
             <div className="flex gap-1.5">
               <textarea
+                aria-label="批量导入 SubStoreFile JSON"
                 rows={2}
                 value={batchTxt}
                 onChange={(e) => setBatchTxt(e.target.value)}
@@ -296,6 +299,7 @@ export function SubscriptionsExtrasPanel({
             ))}
           </select>
           <input
+            aria-label="探测模型名"
             value={probeModel}
             onChange={(e) => setProbeModel(e.target.value)}
             className="h-8 min-w-0 flex-1 rounded-lg border border-hairline bg-elevated px-2 font-mono text-ink"
@@ -321,6 +325,7 @@ export function SubscriptionsExtrasPanel({
         )}
         <div className="flex gap-2 text-[12px]">
           <input
+            aria-label="JWT 令牌"
             value={jwtTxt}
             onChange={(e) => setJwtTxt(e.target.value)}
             placeholder="粘贴 JWT 令牌解析 Claims / 过期时间…"
@@ -346,6 +351,7 @@ export function SubscriptionsExtrasPanel({
         )}
         <div className="flex gap-2 text-[12px]">
           <input
+            aria-label="豆包 Cookie"
             value={doubaoCookie}
             onChange={(e) => setDoubaoCookie(e.target.value)}
             placeholder="豆包 Cookie (sessionid=...; sid_guard=...)"
@@ -421,6 +427,7 @@ export function LocalProxyForwardCard({ onToast, onAskKey }: { onToast: ToastFn;
         </div>
         <div className="flex items-center gap-2">
           <input
+            aria-label="混合代理绑定地址"
             value={bind}
             onChange={(e) => setBind(e.target.value)}
             className="h-8 w-36 rounded-lg border border-hairline bg-elevated px-2 font-mono text-[12px] text-ink"
@@ -458,6 +465,7 @@ export function LocalProxyForwardCard({ onToast, onAskKey }: { onToast: ToastFn;
       )}
       <div className="flex gap-2 text-[12px]">
         <input
+          aria-label="外部程序完整路径"
           value={exe}
           onChange={(e) => setExe(e.target.value)}
           placeholder="外部程序完整路径（如 C:\\Program Files\\Trae\\Trae.exe）"
@@ -693,6 +701,8 @@ export function GroupBulkSyncCard({
         </div>
         <div className="flex items-center gap-2">
           <input
+            /* §4.133：placeholder 会随输入消失、部分读屏器不念，补一个显式无障碍名。 */
+            aria-label="目标分组 ID"
             value={gid}
             onChange={(e) => setGid(e.target.value)}
             placeholder="目标分组 ID (如 sensenova)"
@@ -736,6 +746,7 @@ export function GroupBulkSyncCard({
       </div>
       <textarea
         rows={2}
+        aria-label="批量导入 Key 文本"
         value={bulkText}
         onChange={(e) => setBulkText(e.target.value)}
         placeholder="粘贴含 https://... 与 sk-... / AIza... / ck_... 的多行文本、TOML 或环境变量…"
@@ -786,6 +797,7 @@ export function RoutingExplainCard({
       </div>
       <div className="flex gap-2 text-[12px]">
         <input
+          aria-label="路由解释模型名"
           value={model}
           onChange={(e) => setModel(e.target.value)}
           onKeyDown={(e) => {
@@ -965,6 +977,7 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
               <option value="fair">fair (公平配额)</option>
             </select>
             <input
+              aria-label="首字超时降级秒数"
               type="number"
               min={0}
               value={routing.ttft_fallback_secs ?? 10}
@@ -975,6 +988,7 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
           </div>
           <div className="grid grid-cols-2 gap-2 text-[12px]">
             <input
+              aria-label="首字对冲上限 KiB"
               type="number"
               min={0}
               value={Math.round((routing.hedge_max_bytes ?? 0) / 1024)}
@@ -983,6 +997,7 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
               className="h-8 rounded-lg border border-hairline bg-elevated px-2 font-mono text-ink"
             />
             <input
+              aria-label="对冲延迟毫秒"
               type="number"
               min={50}
               value={routing.hedge_delay_ms ?? 800}
@@ -1062,6 +1077,7 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
             运行时检测：{bunStatus?.detected_runtime || '未检测到 bun/node'} · 进程存活：{bunStatus?.worker_alive ? '运行中' : '休眠 (0 MB)'}
           </div>
           <textarea
+            aria-label="Bun 中间件插件代码"
             rows={3}
             value={pluginCode}
             onChange={(e) => setPluginCode(e.target.value)}
@@ -1116,6 +1132,7 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
           </div>
           {httpsSt?.trust?.windows_cmd && (
             <input
+              aria-label="Windows 信任证书命令"
               readOnly
               value={httpsSt.trust.windows_cmd}
               className="h-7 w-full rounded-lg border border-hairline bg-elevated px-2 font-mono text-[10.5px] text-muted"
@@ -1405,30 +1422,35 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
           </div>
           <div className="space-y-2 text-[12px]">
             <input
+              aria-label="Bark 推送 URL"
               value={alertsCfg.bark_url || ''}
               onChange={(e) => setAlertsCfg({ ...alertsCfg, bark_url: e.target.value })}
               placeholder="Bark URL (https://api.day.app/your_key)"
               className="h-8 w-full rounded-lg border border-hairline bg-elevated px-2.5 font-mono text-ink"
             />
             <input
+              aria-label="飞书机器人 Webhook URL"
               value={alertsCfg.feishu_webhook || ''}
               onChange={(e) => setAlertsCfg({ ...alertsCfg, feishu_webhook: e.target.value })}
               placeholder="飞书机器人 Webhook URL"
               className="h-8 w-full rounded-lg border border-hairline bg-elevated px-2.5 font-mono text-ink"
             />
             <input
+              aria-label="钉钉机器人 Webhook URL"
               value={alertsCfg.dingtalk_webhook || ''}
               onChange={(e) => setAlertsCfg({ ...alertsCfg, dingtalk_webhook: e.target.value })}
               placeholder="钉钉机器人 Webhook URL"
               className="h-8 w-full rounded-lg border border-hairline bg-elevated px-2.5 font-mono text-ink"
             />
             <input
+              aria-label="企业微信机器人 Webhook URL"
               value={alertsCfg.wecom_webhook || ''}
               onChange={(e) => setAlertsCfg({ ...alertsCfg, wecom_webhook: e.target.value })}
               placeholder="企业微信机器人 Webhook URL"
               className="h-8 w-full rounded-lg border border-hairline bg-elevated px-2.5 font-mono text-ink"
             />
             <input
+              aria-label="通用 Webhook URL"
               value={alertsCfg.generic_webhook || ''}
               onChange={(e) => setAlertsCfg({ ...alertsCfg, generic_webhook: e.target.value })}
               placeholder="通用 Webhook（POST JSON，可接 PushPlus / n8n / 自建机器人）"
@@ -1436,12 +1458,14 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
             />
             <div className="flex gap-2">
               <input
+                aria-label="Telegram Bot Token"
                 value={alertsCfg.telegram_bot || ''}
                 onChange={(e) => setAlertsCfg({ ...alertsCfg, telegram_bot: e.target.value })}
                 placeholder="Telegram Bot Token（可省 bot 前缀）"
                 className="h-8 min-w-0 flex-1 rounded-lg border border-hairline bg-elevated px-2.5 font-mono text-ink"
               />
               <input
+                aria-label="Telegram chat_id"
                 value={alertsCfg.telegram_chat_id || ''}
                 onChange={(e) => setAlertsCfg({ ...alertsCfg, telegram_chat_id: e.target.value })}
                 placeholder="chat_id"
@@ -1450,6 +1474,7 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
             </div>
             <div className="flex items-center gap-2">
               <input
+                aria-label="月度预算 USD"
                 type="number"
                 min={0}
                 step={1}

@@ -321,6 +321,7 @@ export function InspectorDrawer({
                     value={
                       <div className="flex items-center justify-end gap-1.5">
                         <input
+                          aria-label="每日 Token 限额"
                           type="number"
                           min={0}
                           value={dailyInput}

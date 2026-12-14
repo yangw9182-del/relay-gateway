@@ -39,6 +39,7 @@ export function EditableTitle({
   if (editing && scope) {
     return (
       <input
+        aria-label="模块标题"
         ref={ref}
         value={draft}
         onChange={(e) => setDraft(e.target.value)}

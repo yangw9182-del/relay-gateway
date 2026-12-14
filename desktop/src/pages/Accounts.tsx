@@ -315,6 +315,8 @@ export function AccountsPage({
           <label className="flex h-[30px] w-48 items-center gap-1.5 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 text-muted focus-within:border-sky-500">
             <Search size={13} />
             <input
+              /* §4.133：placeholder 不是可靠无障碍名，显式补一个。 */
+              aria-label="搜索站点、账号或尾号"
               type="search"
               value={q}
               onChange={(e) => {

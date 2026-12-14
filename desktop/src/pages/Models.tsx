@@ -158,6 +158,7 @@ export function ModelsPage({
         <label className="flex h-[30px] w-44 items-center gap-1.5 rounded-[9px] border border-hairline bg-surface px-2.5 text-muted focus-within:border-sky-500">
           <Search size={13} />
           <input
+            aria-label="过滤模型名"
             type="search"
             value={q}
             onChange={(e) => setQ(e.target.value)}

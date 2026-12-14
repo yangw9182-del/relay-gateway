@@ -356,6 +356,7 @@ export function CallHistoryPage({ onToast }: { onToast: (m: string, k?: 'ok' | '
           ))}
         </select>
         <input
+          aria-label="按模型筛选"
           value={model}
           onChange={(e) => setModel(e.target.value)}
           placeholder="模型（模糊）"
@@ -364,6 +365,7 @@ export function CallHistoryPage({ onToast }: { onToast: (m: string, k?: 'ok' | '
         <div className="flex h-[28px] items-center gap-1 rounded-lg border border-hairline/70 bg-elevated/60 px-2">
           <Search size={12} className="text-muted" />
           <input
+            aria-label="按账号、站点或备注筛选"
             value={qDraft}
             onChange={(e) => setQDraft(e.target.value)}
             onKeyDown={(e) => {

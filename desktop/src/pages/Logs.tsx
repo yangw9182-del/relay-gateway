@@ -294,6 +294,7 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
               <label className="flex h-[30px] w-48 items-center gap-1.5 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 text-muted">
                 <Search size={13} />
                 <input
+                  aria-label="过滤站点或模型"
                   type="search"
                   value={matrixQ}
                   onChange={(e) => setMatrixQ(e.target.value)}
@@ -453,6 +454,7 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
                 <div className="relative">
                   <Search size={13} className="pointer-events-none absolute left-2.5 top-2.5 text-muted" />
                   <input
+                    aria-label="搜索调用记录"
                     value={callQ}
                     onChange={(e) => setCallQ(e.target.value)}
                     placeholder="搜站名 / 模型 / 账号 / 出口 / 报错…"

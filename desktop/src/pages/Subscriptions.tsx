@@ -579,6 +579,7 @@ export function SubscriptionsPage({
                       </div>
                       <div className="flex gap-2">
                         <input
+                          aria-label="浏览器回调 URL"
                           value={callbackInput}
                           onChange={(e) => setCallbackInput(e.target.value)}
                           placeholder="http://127.0.0.1:.../authorize?code=..."
@@ -635,12 +636,14 @@ export function SubscriptionsPage({
             </div>
             <div className="mt-3 space-y-2.5 text-[12px]">
               <input
+                aria-label="账号备注名"
                 value={tokenModal.label}
                 onChange={(e) => setTokenModal({ ...tokenModal, label: e.target.value })}
                 placeholder="账号备注名（如 主号 / 团队号）"
                 className="h-8 w-full rounded-lg border border-hairline bg-transparent px-2.5 text-ink outline-none"
               />
               <textarea
+                aria-label="access_token"
                 rows={3}
                 value={tokenModal.access_token}
                 onChange={(e) => setTokenModal({ ...tokenModal, access_token: e.target.value })}
@@ -648,6 +651,7 @@ export function SubscriptionsPage({
                 className="w-full rounded-lg border border-hairline bg-transparent p-2.5 font-mono text-[11.5px] text-ink outline-none"
               />
               <input
+                aria-label="refresh_token"
                 value={tokenModal.refresh_token}
                 onChange={(e) => setTokenModal({ ...tokenModal, refresh_token: e.target.value })}
                 placeholder="refresh_token（可选）"
@@ -655,12 +659,14 @@ export function SubscriptionsPage({
               />
               <div className="grid grid-cols-2 gap-2">
                 <input
+                  aria-label="user_id"
                   value={tokenModal.user_id}
                   onChange={(e) => setTokenModal({ ...tokenModal, user_id: e.target.value })}
                   placeholder="user_id（可选）"
                   className="h-8 rounded-lg border border-hairline bg-transparent px-2.5 text-ink outline-none"
                 />
                 <input
+                  aria-label="enterprise_id 或 project_id"
                   value={tokenModal.enterprise_id}
                   onChange={(e) => setTokenModal({ ...tokenModal, enterprise_id: e.target.value })}
                   placeholder="enterprise_id / project_id（可选）"

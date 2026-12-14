@@ -137,6 +137,7 @@ export function TitleBar({
               type="search"
               value={globalQuery}
               onChange={(e) => onGlobalQuery(e.target.value)}
+              aria-label="全局搜索站点或模型"
               placeholder="快速定位站点 / 模型…"
               className="min-w-0 flex-1 bg-transparent text-[12px] text-ink outline-none placeholder:text-muted/80"
             />

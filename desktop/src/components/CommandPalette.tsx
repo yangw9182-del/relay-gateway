@@ -67,6 +67,7 @@ export function CommandPalette({
         <div className="flex h-12 items-center gap-2.5 border-b border-hairline/80 px-4">
           <Search size={16} className="shrink-0 text-muted" />
           <input
+            aria-label="搜索视图、操作或站点"
             autoFocus
             value={q}
             onChange={(e) => {

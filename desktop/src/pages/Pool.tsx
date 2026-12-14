@@ -212,6 +212,7 @@ export function PoolPage({
           <div className="flex items-center gap-1.5 rounded-[10px] border border-hairline bg-surface px-2.5 py-1 text-[12px]">
             <span className="text-muted">国内目标</span>
             <input
+              aria-label="国内目标出口数量"
               type="number"
               min={1}
               max={5000}
@@ -423,6 +424,7 @@ export function PoolPage({
         <div className="space-y-3 border-b border-hairline/70 bg-elevated/35 p-3.5">
           <div className="flex flex-wrap items-center gap-2">
             <input
+              aria-label="探测地址 URL"
               value={probeUrl}
               onChange={(e) => setProbeUrl(e.target.value)}
               placeholder="https://www.cloudflare.com/cdn-cgi/trace"

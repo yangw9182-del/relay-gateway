@@ -107,6 +107,7 @@ export function SheetModal({
                 {f.label}
               </label>
               <input
+                aria-label={f.label}
                 autoFocus={idx === 0}
                 type={f.type || 'text'}
                 value={vals[f.id] ?? ''}

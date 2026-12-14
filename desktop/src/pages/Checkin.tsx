@@ -520,6 +520,7 @@ export function CheckinPage({
                 <div className="text-[12.5px] font-semibold text-ink">每日自动注册上限</div>
                 <div className="mt-2 flex items-center gap-2">
                   <input
+                    aria-label="每日自动注册上限"
                     type="number"
                     min={1}
                     max={500}
@@ -553,6 +554,7 @@ export function CheckinPage({
                 </div>
                 <div className="mt-2 flex items-center gap-2">
                   <input
+                    aria-label="CapMonster API Key"
                     type="password"
                     value={cmKey}
                     onChange={(e) => setCmKey(e.target.value)}
@@ -802,6 +804,7 @@ export function CheckinPage({
                 type="search"
                 value={manualQ}
                 onChange={(e) => setManualQ(e.target.value)}
+                aria-label="过滤手动验证站点"
                 placeholder="过滤站点"
                 className="min-w-0 flex-1 bg-transparent text-[12px] text-ink outline-none"
               />
@@ -902,6 +905,7 @@ export function CheckinPage({
           <label className="flex h-[30px] w-44 items-center gap-1.5 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 text-muted">
             <Search size={13} />
             <input
+              aria-label="搜索站点名"
               type="search"
               value={siteQ}
               onChange={(e) => {
@@ -1083,6 +1087,7 @@ export function CheckinPage({
               onChange={(e) => setCookieTxt(e.target.value)}
               rows={5}
               autoFocus
+              aria-label="站点 Cookie 凭据"
               placeholder="new_api_refresh=...; new_api_has_session=1"
               className="mt-3 w-full resize-y rounded-xl border border-hairline bg-elevated/80 p-3 font-mono text-[12px] text-ink outline-none focus:border-sky-500 focus:bg-surface focus:ring-2 focus:ring-sky-500/20"
             />
