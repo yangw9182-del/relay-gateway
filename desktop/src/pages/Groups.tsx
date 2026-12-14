@@ -265,6 +265,15 @@ export function GroupsPage({
                   return (
                     <tr
                       key={r.id}
+                      /* §4.129：整行点开详情抽屉，原来键盘无法触及。同 CallsTable：
+                         只加 tabIndex + Enter/Space，不加 role="button"（保持 tr 的 row 语义）。 */
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') {
+                          e.preventDefault();
+                          onInspect(r.id);
+                        }
+                      }}
                       onClick={() => onInspect(r.id)}
                       className="cursor-pointer border-b border-hairline/45 transition-[background-color,opacity] last:border-b-0 hover:bg-elevated/55"
                     >

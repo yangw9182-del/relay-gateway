@@ -224,9 +224,28 @@ export function StatCard({
     violet: 'text-violet-600 dark:text-violet-400',
   };
 
+  /* §4.129：这张卡带 onClick 时视觉上就是「一个可点的按钮」（指针变手型、悬停上浮），
+     但它原来只是个 div —— 键盘 Tab 永远停不到它，Enter / Space 也按不动。
+     全站扫描「cursor:pointer 却不是 button/a/label」共命中三类，这里是最主要的一类
+     （账号运维 4 张统计卡都是「点一下切到对应筛选」，只能拿鼠标点）。
+     只在有 onClick 时才补语义，纯展示的指标卡不加，免得 Tab 序列里凭空多出停不住的空档。
+     Space 要 preventDefault，否则页面会跟着往下滚。 */
+  const interactive = typeof onClick === 'function';
   return (
     <div
       onClick={onClick}
+      {...(interactive
+        ? {
+            role: 'button',
+            tabIndex: 0,
+            onKeyDown: (e: React.KeyboardEvent<HTMLDivElement>) => {
+              if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') {
+                e.preventDefault();
+                onClick?.();
+              }
+            },
+          }
+        : null)}
       /* §4.115：把 tone 暴露成属性，让 index.css 能给每张卡一层同色系的角落注色。
          纯 CSS 无法从 className 里「读」出 tone（`bg-sky-500` 那类类名只挂在色条上），
          所以这里显式落一个 data-tone。 */

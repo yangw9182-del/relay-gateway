@@ -1231,6 +1231,16 @@ html[data-hidden='1'] .fx-aurora > span {
   outline-offset: 2px;
 }
 
+/* §4.129：可点整行（调用历史 / 接入站点）也进了 Tab 序列，但它们不是按钮，
+   上面那条通用规则覆盖不到；而且表格行外面就是 rg-fill-body 这个滚动盒，
+   外扩的 outline 会被它裁掉。所以这里单独给「带 tabIndex 的 tbody tr」一条
+   内缩的环（offset 取负值 = 画在行内侧），四个方向都完整。 */
+tbody tr[tabindex]:focus-visible {
+  outline: 2px solid rgb(var(--c-accent) / 0.6);
+  outline-offset: -2px;
+  background-color: rgb(var(--c-elevated) / 0.7);
+}
+
 /* 卡片按下反馈：比 hover 更"实"，但只动 1px，不产生布局抖动 */
 @media (hover: hover) {
   html[data-fx='on'] .apple-card:active:not(.fx-layer *) {

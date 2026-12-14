@@ -109,6 +109,17 @@ export function CallsTable({
           return (
             <Fragment key={rowKey}>
               <tr
+                /* §4.129：整行是一个「点开看详情」的开关，但原来只有 onClick ——
+                   键盘用户无法展开任何一行（Tab 会直接跳过整张表）。
+                   只补 tabIndex + Enter/Space，不加 role="button"：tr 的角色应当保持
+                   row，否则表格的行/列语义（以及读屏的「第 N 行」播报）会被破坏。 */
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') {
+                    e.preventDefault();
+                    setExpandedKey(expanded ? null : rowKey);
+                  }
+                }}
                 onClick={() => setExpandedKey(expanded ? null : rowKey)}
                 className={`cursor-pointer border-b border-hairline/45 transition-[background-color,opacity] last:border-b-0 hover:bg-elevated/70 ${
                   expanded ? 'bg-elevated/60' : ''
