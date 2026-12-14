@@ -75,7 +75,15 @@ export function EditableTitle({
             setEditing(true);
           }}
           title="重命名这一块"
-          className="rg-hoverbtn grid h-4 w-4 shrink-0 place-items-center rounded text-muted/40 opacity-0 transition-[color,background-color,border-color,opacity,box-shadow,transform] hover:text-ink group-hover:opacity-100"
+          /* §4.127：这颗铅笔平时是透明的（opacity-0 → group-hover 显形），但它是
+             真按钮、pointer-events 一直是 auto —— 于是标题右缘外那 16px 是一条
+             「看不见但吃点击」的宽条：实测在标题右缘 +0/+2/+4px 处点下去，命中的
+             就是这个透明按钮的空白区（+6px 才落到按钮本体），本意点标题的人会
+             被直接拉进重命名输入框。
+             现在默认 pointer-events-none，只有「悬停整张卡」或「键盘聚焦」时才接管
+             指针；由于按钮本身仍可被 Tab 聚焦，可访问性不受影响，键盘聚焦时同时
+             补 opacity-100，否则会聚焦到一个完全看不见的东西。 */
+          className="rg-hoverbtn pointer-events-none grid h-4 w-4 shrink-0 place-items-center rounded text-muted/40 opacity-0 transition-[color,background-color,border-color,opacity,box-shadow,transform] hover:text-ink focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100"
         >
           <Pencil size={10.5} />
         </button>
