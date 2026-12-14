@@ -12367,6 +12367,83 @@ radial-gradient(250% 320% at -10% -22%, rgb(16 185 129 / 0.165) 0%, rgb(16 185 1
 - 浏览器实测：porcelain 五张卡 `data-tone` 依次 green/blue/violet/green/violet，
   computed `background-image` 含新 alpha；暗色 graphite 同样一眼分出色系。
 
+## 4.116 最小尺寸下三个模块正文被切
+
+用户反复说「有些模块缩小放大，看着很别扭」。前面几轮修的是缩放过程中的
+「跳 / 抖 / 按钮被压扁」（§4.101 / §4.105 / §4.113），这一轮量的是**缩到最小
+之后内容根本装不下**。
+
+#### 4.116.1 方法：把 14 块全压到最小再逐个量
+
+直接改 localStorage 里 `rg.dashboard.v5` 的四套布局，把每块的
+`x=0, y 依次累加, w=minW, h=minH`，reload 后逐块读：
+
+```
+body.scrollHeight - body.clientHeight   // 纵向缺口
+body.scrollWidth  - body.clientWidth    // 横向缺口
+```
+
+差值 > 1px 判定被切。1340×860 与 960×620 各跑一遍。
+
+注意 `sanitize()` 会把存下来的 `minW/minH` 重写成代码里的新值，但
+`w/h/x/y` 保留 —— 所以「压缩布局」这件事只能靠改 localStorage 再 reload，
+不能在页面里改 DOM。
+
+#### 4.116.2 结果：三处缺口
+
+| 模块 | 最小尺寸 | body client/scroll | 缺口 | 视口 |
+|---|---|---|---|---|
+| 健康度与出口分布 | 345×313 | 256 / 263 | **7px** | 1340 |
+| 成本估算 | 345×275 | 218 / 222 | **4px** | 1340 |
+| 客户端接入凭证 | 218×256 | 159 / 161 | **2px** | 960 |
+
+第三处值得单独说：它在 1340×860 下是 **199/199 完全正常**的，只有把窗口
+压到 960×620、`minW=4` 折成 218px 宽之后，cURL 示例那几行换行变多才多出
+2px。**窄窗口比宽窗口更需要高度**，这种反向依赖靠宽窗口抽查发现不了。
+
+#### 4.116.3 改法：只抬 minH，一格搞定
+
+一格 = `ROW_HEIGHT 9 + GRID_MARGIN 10 = 19px`，所以最小增量就是 19px：
+
+| 模块 | minH | 增量 | 余量 |
+|---|---|---|---|
+| `health` | 17 → **18** | +19px | 12px |
+| `cost` | 15 → **16** | +19px | 15px |
+| `connect` | 14 → **15** | +19px | 17px |
+
+`cost` 抬到 16 顺带和同一行的 `freeQuota`（h = 16）齐平。minW 一个没动 ——
+横向扫描本来就全 0。
+
+为什么这条值得修：minH 小于实际内容高时，RGL 会先把卡片顶到 minH，用户
+按住右下角继续往下拖**拖不动、内容还是被切**，这就是「缩放开着别扭」的
+一个直接来源。抬 minH 等于让「最小」这个边界真的等于「装得下」。
+
+#### 4.116.4 修复后实测
+
+14 块全压到 minW/minH：
+
+- **1340×860**：`bad = []`。唯一条 `no-body` 是 hero 自绘卡（没有 `.rg-mbody`），
+  属预期不是缺陷。
+- **960×620**：`bad = []`（修复前 `connect` 是 `oy=2`）。
+
+逐块 `body client/scroll` 全部相等：
+123/123、180/180、275/275、218/218、313/313、161/161、199/199、161/161、
+180/180、180/180、161/161、237/237。
+
+#### 4.116.5 构建基准（本节后）
+
+- `npx tsc --noEmit` → 0 错误
+- `chkbt.py` → css block `77 .. 756` / issues 0 / total **1524**（未变）
+- `npm run build` → 2254 modules / **7.55s**；CSS `index-JJNEfwVg.css`
+  **87.04 kB**（gzip 16.18，与 §4.115 完全一致）；index JS
+  `index-CdcmJU2v.js` **384.67 kB**（gzip 116.88）
+
+#### 4.116.6 遗留
+
+hero 卡没有 `.rg-mbody`，本节的扫描覆盖不到它。它的正文层是自绘
+`142px + overflow-y-auto`，§4.114 已单独确认 960×620 下 142 == 142 不滚动。
+以后再加模块时，「有没有 `.rg-mbody`」决定它会不会被这套检测扫到。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
