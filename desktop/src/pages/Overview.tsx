@@ -481,6 +481,14 @@ function useGridStyles() {
   padding-right: clamp(4px, 2.4cqi, 10px);
   font-size: clamp(10px, 2.5cqi, 12px);
 }
+/* §4.113 分段控件外框内边距 3px -> 2px（仅模块头内）。
+   SegmentedControl 自带 p-[3px] + 1px 边框，放在 .rg-actions（高度写死 22px）
+   里时内容盒只剩 22 - 6 - 1.6 = 14.4px，而按钮 line-height 是 15px，实测三个
+   按钮 14.4 / scrollHeight 15，文字被纵向裁 1px，高亮底片也比同排的形态切换器
+   （ModuleViews 用 p-[2px]，内容盒 16.4px）扁一截。这里只对齐内边距到 2px。 */
+.rg-dash .rg-actions .rg-seg {
+  padding: 2px;
+}
 /* —— 模块正文：与卡片同宽的流体字号（模块视图里的固定 text-[Npx] 都换成这些） —— */
 .rg-dash .rg-t-hero {
   font-size: clamp(17px, 4.4cqi, 21px);
