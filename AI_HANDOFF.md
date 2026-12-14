@@ -11649,6 +11649,70 @@ charts `charts-gwSLcibD.js` 449.09；react 0.06。
   （gzip 15.73）；index JS `index-DgoLAJ9h.js` **384.75 kB**（gzip 116.75）；
   icons 42.51 / grid 211.66 / charts 449.09 / react 0.06。
 
+## 4.108 `.apple-card` padding 收口：从 7 种写法收到 3 种
+
+「有些模块缩小放大看着很别扭」除了尺寸和字号，还有一条更隐蔽的来源：
+**卡片内边距各写各的**。同样的「一张卡」在不同页面留白不同，视觉上就会
+觉得这些块是从不同模子里倒出来的。
+
+#### 4.108.1 审计：63 处 `.apple-card`，7 种 padding 签名
+
+`scan_card_pad.py` 扫 `desktop/src/**/*.tsx`，提取每处 `apple-card` 后面的
+`p-N` / `px-N` / `py-N` 并按签名聚合：
+
+| 处数 | 签名 | 性质 |
+|---|---|---|
+| 29 | （无 padding） | 自带内部布局的卡：`.rg-mhead`/`.rg-mbody` 模块卡、Hero 卡、StatCard、FxPicker —— 留白由 `.rg-dash` 规则或子元素提供，**不是遗漏** |
+| 28 | `p-4` | 页面级标准卡，**已是多数档** |
+| 2 | `p-3.5` | `pages/Overview.tsx` 空态琥珀卡 / 模块管理面板 |
+| 1 | `p-3` | `pages/CallHistory.tsx` 筛选条 |
+| 1 | `px-4 py-3` | `pages/Pool.tsx` 错误条 |
+| 1 | `px-4 py-3.5` | `pages/Pool.tsx` 专属出口开关卡 |
+| 1 | `p-4 sm:p-5` | `pages/Checkin.tsx` Hero Banner |
+
+后五种属于「紧凑条」，但四边值互不相同；其中 `p-3.5` 那两处其实不是条，
+是**内容卡**（卡里有 h3 + 说明 + 按钮 / h3 + 胶囊列表），却按条的留白写。
+
+#### 4.108.2 定口径
+
+| 类别 | 口径 | 理由 |
+|---|---|---|
+| 页面级内容卡 | `p-4`（16px） | 已是 28 处多数档 |
+| 紧凑单行条（筛选 / 错误 / 开关） | `px-4 py-3` | 横向 16 与页面卡对齐，纵向 12 保持紧凑 |
+| Hero 级卡 | `p-4 sm:p-5` | 允许窄屏收紧、宽屏放大，仅签到页一处 |
+| 自带内部布局的卡 | 不写 padding | 由 `.rg-mhead`/`.rg-mbody`/`.rg-dash` 提供 |
+
+#### 4.108.3 改动（4 处）
+
+| 文件 | 行 | 原 | 新 | 原因 |
+|---|---|---|---|---|
+| `pages/Overview.tsx` | 1281 | `p-3.5` | `p-4` | 空态卡是内容卡（h3 + 说明 + 按钮三行），左右 14px 比同类卡窄 2px，标题左边界与上下卡正文对不齐 |
+| `pages/Overview.tsx` | 1364 | `p-3.5` | `p-4` | 模块管理面板同为内容卡（h3「已放置 N 块」+ 胶囊列表） |
+| `pages/CallHistory.tsx` | 331 | `p-3` | `px-4 py-3` | 筛选条只有一行控件；横向 12 让条内 `SegmentedControl` 左边界比下面表格少缩进 4px |
+| `pages/Pool.tsx` | 275 | `px-4 py-3.5` | `px-4 py-3` | 与同页错误条一致；原来比错误条高 4px、比标准卡高 8px，节奏被切碎 |
+
+不动：28 处 `p-4`、29 处无 padding、`Pool.tsx` 错误条 `px-4 py-3`、
+`Checkin.tsx` Hero Banner `p-4 sm:p-5`。
+
+#### 4.108.4 注释位置的坑（本轮踩到）
+
+第一版把 §4.108 注释用 JSX 注释 `{/* ... */}` 直接插在
+`{cond && (` 与 <div> 之间，导致 `tsc` 直接报 16 个语法错：
+**`{cond && (` 之后必须紧跟单个表达式**，不能再塞一个 `{/* */}` 子节点。
+正确写法是把注释提到条件表达式**外面**（`{cond && (` 之上），JSX 主体里的
+注释才用 `{/* */}`（如 Pool.tsx 卡内部那几处）。
+
+#### 4.108.5 构建基准（本节后）
+
+- `npx tsc --noEmit` → 0 错误。
+- `python -X utf8 chkbt.py` → css block `77 .. 748` / issues 0 / total **1516**
+  （4 处注释进正文，共 +6 行）。
+- `npm run build` → 2254 modules / **6.91s**；CSS `index-C2_yMtOW.css` 83.77 kB
+  （gzip 15.73）；index JS `index-6ZXvr9t7.js` **384.75 kB**（gzip 116.74）。
+- 浏览器实测：调用历史首卡 padding 16/16、筛选条 16/12；代理出口池错误条
+  16/12、开关卡 16/12。首页空态卡与模块管理面板在当前配置（已有站点）下
+  不渲染，改动由 `tsc` 与源码确认。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
