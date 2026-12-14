@@ -16322,6 +16322,200 @@ CSS 从 §4.142 的 93.27 kB（gzip 17.31）增到 94.07 kB（gzip 17.45），**
 
 4. **伪元素是给"已有卡片"加装饰的最低成本通道。** 全仓此前没有 `.apple-card::before/::after`，Hero 的 `::after content` 是 `"none"` —— 意味着可以安全占用。对比之下，改 `border-color` 会和 `:hover` 的抬升打架，改 `.fx-layer` 会切掉 hoverLift 抬起 4px 的卡（§4.41）。`::after` + `inset` 描边 + 只动 `opacity`，是这套 UI 里做"常驻呼吸"的样板写法：`border-radius: inherit`、`pointer-events: none`、`will-change: opacity` 三件套一个都不能少。
 
+## 4.144 调用历史汇总条接入数字滚动：13px 等宽数字终于和首页同一套
+
+#### 4.144.1 立项：全站唯一一处手写 `font-mono text-[13px]`
+
+§4.143 让首屏「看得见地在动」之后，接着查「动效没体现出来」的剩余位置。逐页 grep
+`font-mono text-[13px]`，全仓 16 处命中：
+
+| 文件 | 行 | 用途 |
+|---|---|---|
+| `CallHistory.tsx` | L474 / L475 | **汇总条数值（唯一一处 13px 数值）** |
+| `Subscriptions.tsx` | L325 / L445 / L467 | 次要标签 |
+| `Checkin.tsx` | L960 / L971 | 次要标签 |
+| `Ecosystem.tsx` | L685 / L888 / L904 | 次要标签 |
+| `Settings.tsx` | L458 / L641 / L653 / L759 / L787 | 次要标签 |
+| `Overview.tsx` | L1494 | 次要标签 |
+
+其余 15 处都是 `text-[10.5px]` 级别的标签/辅助信息，不承载数值语义。
+所以「数字字形与数字动效」最后没对齐的地方只有一处：调用历史页汇总条的 `SumCell`。
+
+原实现（L469-478）：
+
+```tsx
+function SumCell({ label, value, tone }: { label: string; value: string; tone?: 'emerald' | 'rose' }) {
+  const cls =
+    tone === 'emerald' ? 'text-emerald-600 dark:text-emerald-400' : tone === 'rose' ? 'text-rose-500' : 'text-ink';
+  return (
+    <div className="min-w-0">
+      <div className="text-[10.5px] text-muted">{label}</div>
+      <div className={`truncate font-mono text-[13px] font-semibold tabular-nums ${cls}`}>{value}</div>
+    </div>
+  );
+}
+```
+
+它接收的是**已经格式化好的字符串**（调用方写 `fmtInt(summary.total)`），数字从挂载起
+就是终值。而首页 KPI 卡用的是 `components/overview/CountUp.tsx` 的 `<Num>`：
+
+| | `SumCell`（改前） | `<Num>` |
+|---|---|---|
+| 入参 | 预格式化字符串 | 原始 `number` |
+| 字形 | 手写 `tabular-nums` | 自带 `tabular-nums` |
+| 空值 | 调用方自己处理 | 等宽占位「—」 |
+| 数字变化 | 直接跳到终值 | 260ms 插值滚到终值 |
+| 首挂载 | 直接终值 | 320ms 从 0 滚上来 |
+
+同一份数据在首页会滚、在调用历史不会 —— 这就是「动效根本没体现出来」在非首屏页的
+一处具体表现。
+
+#### 4.144.2 双通道设计：给 `num` 就滚，只给 `value` 就照旧
+
+`SumCell` 不是所有格都能改成数字：汇总条 7 项里 `Token` 是
+`${fmtCompact(prompt_tokens)} / ${fmtCompact(completion_tokens)}` 的复合体。
+把两段各包一个 `<Num>` 会得到两个独立的 rAF 计时器，肉眼看得出前后错位 ——
+**动效更好看但明显不协调**，不如不动。
+
+所以签名改成双通道：
+
+```tsx
+function SumCell({
+  label, value, num, fmt, prefix, suffix, tone,
+}: {
+  label: string;
+  value?: string;
+  num?: number | null;
+  fmt?: (n: number) => string;
+  prefix?: string;
+  suffix?: string;
+  tone?: 'emerald' | 'rose';
+}) {
+  const cls =
+    tone === 'emerald' ? 'text-emerald-600 dark:text-emerald-400' : tone === 'rose' ? 'text-rose-500' : 'text-ink';
+  return (
+    <div className="min-w-0">
+      <div className="text-[10.5px] text-muted">{label}</div>
+      <div className={`truncate font-mono text-[13px] font-semibold tabular-nums ${cls}`}>
+        {num !== undefined ? <Num value={num} fmt={fmt} prefix={prefix} suffix={suffix} /> : value}
+      </div>
+    </div>
+  );
+}
+```
+
+判别条件用 `num !== undefined` 而不是 `num != null`：`<Num>` 自己会处理 `null`
+（走 placeholder「—」），但「调用方压根没打算传数字」和「传了 null 表示暂无数据」
+是两种语义，用 `undefined` 区分才不会把 `Token` 那格误判成数字通道。
+
+字形上有一个刻意的选择：**不给 `<Num>` 传 `className`**。`<Num>` 的根节点是
+`<span className="tabular-nums ...">`，它嵌在已有 `font-mono` 的外层 div 里会自动继承；
+再写一遍 `className="font-mono"` 等于同一族字体声明两次，多一次无意义的样式计算。
+
+#### 4.144.3 七项映射表
+
+```tsx
+{summary && total > 0 && (
+  <div className="mt-3 grid grid-cols-2 gap-2 border-t border-hairline/60 pt-3 sm:grid-cols-4 lg:grid-cols-7">
+    <SumCell label="总调用" num={summary.total} fmt={fmtInt} />
+    <SumCell label="成功" num={summary.ok} fmt={fmtInt} tone="emerald" />
+    <SumCell label="失败" num={summary.fail} fmt={fmtInt} tone="rose" />
+    <SumCell label="均耗时" num={summary.avg_ms} fmt={fmtMs} />
+    <SumCell label="均首字" num={summary.ttft_avg_ms} fmt={fmtMs} />
+    <SumCell label="Token" value={`${fmtCompact(summary.prompt_tokens)} / ${fmtCompact(summary.completion_tokens)}`} />
+    <SumCell
+      label="估算成本"
+      num={summary.cost_usd || 0}
+      fmt={(v) => v.toFixed(4)}
+      prefix="$"
+    />
+  </div>
+)}
+```
+
+| 项 | 通道 | 参数 |
+|---|---|---|
+| 总调用 | 数字 | `num={summary.total}` + `fmt={fmtInt}` |
+| 成功 | 数字 | `num={summary.ok}` + `fmt={fmtInt}` + `tone="emerald"` |
+| 失败 | 数字 | `num={summary.fail}` + `fmt={fmtInt}` + `tone="rose"` |
+| 均耗时 | 数字 | `num={summary.avg_ms}` + `fmt={fmtMs}` |
+| 均首字 | 数字 | `num={summary.ttft_avg_ms}` + `fmt={fmtMs}` |
+| Token | **字符串** | 复合 `a / b`，拆开滚动会不同步 |
+| 估算成本 | 数字 | `num={summary.cost_usd || 0}` + `fmt={(v) => v.toFixed(4)}` + `prefix="$"` |
+
+`fmtInt` / `fmtMs` 的签名是 `(n?: number | null) => string`（`lib/format.ts` L3 / L16），
+赋给 `<Num>` 的 `fmt?: (n: number) => string` 是合法的（参数双变），不需要包一层箭头函数。
+成本那项不能直接用 `toFixed` —— 它要 `number` 且不处理 `null`，所以写成箭头函数并
+在前面用 `|| 0` 兜底（`HistSummary.cost_usd` 虽然是 `number`，但接口返回缺字段时会是
+`undefined`，`undefined.toFixed` 会炸）。
+
+#### 4.144.4 时序：260 / 320 为什么是这两个数
+
+`CountUp.tsx` 里两个常量：
+
+```ts
+const DURATION = 260;        // 刷新插值
+const ENTER_DURATION = 320;  // 首挂载从 0 滚上来
+```
+
+`ENTER_DURATION` 比 `DURATION` 长 60ms，是刻意的：卡片入场 `rgEnter` 是 240ms，
+数字滚完在 320ms，两个动画的收尾错开，不会同拍结束 —— 同拍结束会有「整体一顿」的
+观感，错开则是「卡片先落位，数字随后停稳」。
+
+`Num` 内部还有两个容易踩的实现细节（改前已读，这里记录以免以后重写时再犯）：
+
+- 起点必须取 `shownRef.current`（当前**已显示**值）而不是上一次的目标值，否则
+  React StrictMode 下 effect 双跑会从错误起点插值；
+- 插值进度必须 `Math.max(0, Math.min(1, (now - start) / dur))` 夹紧，否则首帧
+  会外插出负值（历史上实测出现过 `-9,099`）。
+
+三态兜底由 `useMotionOff()` 处理：`data-reduce-motion='1'`、`data-fx='off'`、
+系统 `prefers-reduced-motion` 三者任一命中就直接落终值，不做 rAF。
+**刻意不覆盖 `data-power-save`** —— 数字滚动是一次性 rAF 插值，不是常驻循环，
+省电模式下停掉它只会让信息更难读，与极光/呼吸环那类 `cost 3` 常驻动画不是一回事。
+
+#### 4.144.5 验收限制与门禁
+
+**诚实记录：这一节无法截图证明数字在滚。**
+
+probe 内 `/api/*` 全部 `ERR_CONNECTION_REFUSED`，`summary` 恒为 `null`，而汇总条的
+渲染条件是 `summary && total > 0` —— 整条根本不渲染。可用的验证只有三条：
+
+```
+npx tsc --noEmit      TSC_EXIT=0
+python chkbt.py       css block lines 77 .. 799 / issues 0 / total lines 1567
+python chkcss.py      lines 2256  bytes 98277  braces 252=252  unclosed comments 0
+npm run build         2255 modules / 5.99s
+  dist/assets/index-BnSY9-ff.css   94.07 kB (gzip 17.45)   ← 与 v0.2.42 逐字节一致
+  dist/assets/index-CHvJo5tY.js   399.40 kB (gzip 121.84)  ← 原 399.30 kB
+  react-Ds1kSPb0.js 0.06 / icons-8j5qoTXu.js 42.51 / grid-CDLrhezW.js 211.66 / charts-gwSLcibD.js 449.09
+  index.html 1.11 kB
+```
+
+**CSS 哈希一字未变**（`index-BnSY9-ff.css` 94.07 kB 与 v0.2.42 完全相同）证明这一节
+纯 TS 改动、没碰样式；JS 从 399.30 → 399.40 kB（+0.10 kB）与 48 行新增吻合（`SumCell`
+签名扩展 + 7 项调用改写 + import）。
+
+类型层面能保证「不渲染出 `undefined`」：`HistSummary`（L27-37）全部字段都是
+`number`（非可选），`Num` 对非有限值走等宽占位「—」，两条通道都不会出现空串。
+
+### 方法论：同一份数据在两处长得不一样，比「两处都没动效」更刺眼
+
+这一节真正的收益不是「多了一个动效」，而是**消除了不一致**。用户看首页 KPI 的数字
+在滚，切到调用历史发现同样是汇总数字却一步到位 —— 这种「同一产品里两套行为」的
+对比，比两处都不动更让人感到「没做完」。所以巡查动效覆盖时，除了问「这里有没有动效」，
+还要问「同一个语义在别处是什么行为」。
+
+三条可以复用的判据：
+
+1. **先找唯一值，再改**。`grep 'font-mono text-[13px]'` 只有一处命中，说明改它不会
+   波及 15 个只是长得像的地方；如果一个 selector 命中 40 个位置，就该先想清楚哪些
+   该改、哪些不该，而不是一起扫掉。
+2. **复合值不要为了动效而拆**。`Token` 是 `a / b`，拆成两个 `<Num>` 各自滚动会不同步。
+   「动效更多」不等于「更好」，感知上的协调性优先。
+3. **验收条件写进文档**。这一节没法截图，就在正文首句写清楚为什么（`summary` 恒 null），
+   而不是含糊地说「已实测」。后续真机验收的人能立刻知道这里没被验证过，也知道该看什么。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
