@@ -155,7 +155,8 @@ export function GroupsPage({
         <div className="apple-card space-y-3 p-4">
           <div className="flex items-center justify-between border-b border-hairline/65 pb-2.5">
             <div>
-              <h3 className="text-[13.5px] font-semibold text-ink">新增上游站点</h3>
+              {/* §4.107：卡内标题统一到 14px，13.5px 这一档已全站消除。 */}
+              <h3 className="text-[14px] font-semibold text-ink">新增上游站点</h3>
               <p className="text-[11px] text-muted">自动创建配置备份后热写入，无需重启网关</p>
             </div>
             <SegmentedControl

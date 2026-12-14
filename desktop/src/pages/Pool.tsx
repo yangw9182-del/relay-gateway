@@ -272,7 +272,8 @@ export function PoolPage({
         <div className="apple-card flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
           <div>
             <div className="flex items-center gap-2">
-              <h3 className="text-[13.5px] font-semibold text-ink">100milionseek 专属出口开关</h3>
+              {/* §4.107：卡内标题统一到 14px。 */}
+              <h3 className="text-[14px] font-semibold text-ink">100milionseek 专属出口开关</h3>
               <Pill tone={hmsIpMode === 'direct' ? 'neutral' : 'info'}>
                 {hmsIpMode === 'direct' ? '本机直连' : hmsIpMode === 'proxy' ? '每 key 换 IP' : '自动'}
               </Pill>

@@ -1276,7 +1276,8 @@ export function OverviewPage({
       {stats && (stats.totals?.groups || 0) === 0 && (
         <div className="apple-card space-y-2 border-amber-400/40 bg-amber-500/5 p-3.5">
           <div className="flex flex-wrap items-center gap-2">
-            <h3 className="text-[13.5px] font-semibold text-ink">还没有接入任何站点</h3>
+            {/* §4.107：卡内标题统一到 14px。 */}
+            <h3 className="text-[14px] font-semibold text-ink">还没有接入任何站点</h3>
             <span className="text-[11.5px] text-muted">当前是一份全新的空配置，只在本机运行，不含任何密钥</span>
           </div>
           <div className="flex flex-wrap gap-2">
