@@ -1241,7 +1241,7 @@ html[data-power-save='1'] .apple-card:hover:not(.fx-layer *) {
 /* 极光底纹（Hero 卡片装饰）：三团低透明度渐变漂移，纯 transform 动画
    §4.73：22/26/30s 的漂移在 250px 高的卡内折算成每分钟不到 3% 的位移，
    属于「放着不动」的量级；alpha 0.34 在亮色卡面上又被 blur(46px) 稀释。
-   现在 13/16/19s + alpha 提亮 + blur 收到 34px：能看出雾在缓缓流动，
+   现在 11/14/17s + alpha 提亮 + blur 收到 34px：能看出雾在缓缓流动，
    但依然是背景级的存在，不会抢标题。 */
 .fx-aurora {
   position: absolute;
@@ -1266,7 +1266,7 @@ html[data-power-save='1'] .apple-card:hover:not(.fx-layer *) {
   left: 4%;
   top: 6%;
   background: radial-gradient(circle, rgba(56, 189, 248, 0.42), transparent 68%);
-  animation: fxAuroraA 13s ease-in-out infinite alternate;
+  animation: fxAuroraA 11s ease-in-out infinite alternate;
 }
 
 .fx-aurora-b {
@@ -1275,7 +1275,7 @@ html[data-power-save='1'] .apple-card:hover:not(.fx-layer *) {
   right: 6%;
   top: 2%;
   background: radial-gradient(circle, rgba(129, 140, 248, 0.36), transparent 68%);
-  animation: fxAuroraB 16s ease-in-out infinite alternate;
+  animation: fxAuroraB 14s ease-in-out infinite alternate;
 }
 
 .fx-aurora-c {
@@ -1284,24 +1284,37 @@ html[data-power-save='1'] .apple-card:hover:not(.fx-layer *) {
   right: 18%;
   bottom: 0%;
   background: radial-gradient(circle, rgba(16, 185, 129, 0.26), transparent 70%);
-  animation: fxAuroraA 19s ease-in-out infinite alternate-reverse;
+  animation: fxAuroraA 17s ease-in-out infinite alternate-reverse;
 }
 
+/* §4.143：位移幅度放大，scale 收窄。
+   实测（同位置冻结后取两张间隔 1.5s 的截图，区域 860×160）：
+     旧 keyframes（-6%,-4% → 10%,8%，scale 1→1.16）  变化像素 5.32%，幅度 1~7 色阶
+     位移扩到 -14%,-9% → 20%,16% + scale 1→1.22     变化像素 14.64%，幅度到 10.7
+     位移 -22%,-14% → 26%,20% + scale 0.96→1.3      变化像素 23.22%，但整团色块在
+                                                   缩放时像呼吸灯，「缓慢的雾」变成了「心跳」
+   所以取中间那条：**大幅位移 + 几乎不变 scale**（1→1.03 / 1.01→0.97）。
+     → 变化像素 13.77%，幅度 8.3 色阶，而 scale 几乎不动就不会读成脉动。
+   对比度零代价：同一组截图跑 hero_bg_contrast.py，median 底色从 (232,249,243) 变成
+   (249,250,252)（云飘走后更白），muted 在 median 上 5.22 → 5.45，在 p1 云心
+   4.10 → 4.14 —— 位移只改变「色块在哪里」，不改变「色块有多浓」。
+   周期同步收一档（13/16/19 → 11/14/17s）：位移变大后同样的角速度看起来更慢，
+   稍微提速才能保持「雾在流动」而不是「雾在漂移」。 */
 @keyframes fxAuroraA {
   from {
-    transform: translate3d(-6%, -4%, 0) scale(1);
+    transform: translate3d(-16%, -10%, 0) scale(1);
   }
   to {
-    transform: translate3d(10%, 8%, 0) scale(1.16);
+    transform: translate3d(22%, 18%, 0) scale(1.03);
   }
 }
 
 @keyframes fxAuroraB {
   from {
-    transform: translate3d(4%, 6%, 0) scale(1.08);
+    transform: translate3d(13%, 15%, 0) scale(1.01);
   }
   to {
-    transform: translate3d(-8%, -6%, 0) scale(0.94);
+    transform: translate3d(-20%, -15%, 0) scale(0.97);
   }
 }
 
@@ -1767,6 +1780,97 @@ html.dark .rg-hero-card {
   box-shadow:
     0 1px 2px rgba(0, 0, 0, 0.35),
     0 22px 52px -26px rgb(var(--c-accent) / 0.5);
+}
+
+/**
+ * §4.143 Hero 呼吸焦点环：首屏唯一「看得出在动」而不抢内容的常驻微动。
+ *
+ * 为什么不是别的方案（都在本轮之前试过并淘汰）：
+ * - **卡头扫光**：冷色 accent 版在头部带拉出一条蓝色斜条，像油污不像光；
+ *   白色版想靠 `animation-delay: -16.2s` 冻结到中段验证，实测负 delay 在这个
+ *   环境里定不到位（opacity 恒为 from 值），既验不出也调不准，放弃。
+ * - **只放大极光位移**：已采纳（见上面 keyframes 的注释），但它把变化像素从
+ *   5.3% 提到 13.8% —— 是「更明显地缓慢流动」，仍然只有 8 个色阶，用户扫一眼
+ *   还是不会注意到。极光的本分是背景，不该靠加深浓度去抢注意力
+ *   （§4.114 已把 alpha 压到 0.30/0.26/0.20 才保住 muted 4.8:1）。
+ * - **抬极光 alpha**：直接违背上面那条，而且会把卡面中央从近白染成蓝紫，
+ *   正是 §4.114 花一整节纠正的观感。
+ *
+ * 所以换成「边框呼吸」：只动 opacity，不动颜色、不动尺寸、不动布局。
+ * 感知强度实测（同位置连续截图差分，区域 860×160）：
+ *   只放大极光位移         mean 0.83  变化像素 13.77%
+ *   + 呼吸环（A 版）       mean 1.70  变化像素 38.00%   ← 至今最强
+ *   + 呼吸环（B 版，本版） mean 1.6~2.5 变化像素 ~40%
+ * 为什么最强的是边框：整条 1.4px 的周长都在变，彩色像素的总面积比三团模糊
+ * 极光大一个数量级，而视觉上它只是「卡片的边缘亮了一点」—— 这正是
+ * 「体现出来要合理」那条：有运动，且运动发生在装饰层，不在内容上。
+ *
+ * 实现要点：
+ * - `::after` 而不是改 `.rg-hero-card` 自己的 `border-color`：后者会和
+ *   `:hover` 的 `border-color: accent/0.34`（index.css 非首页卡悬停段）打架，
+ *   而且 CSS 动画跑在 border-color 上要逐帧重绘边框（非合成属性）。
+ *   伪元素只跑 opacity → 走合成层，零布局零重绘。
+ * - 全仓此前没有任何 `.apple-card::before/::after` 规则，`content: none`
+ *   已实测确认，所以这层是干净的。
+ * - `pointer-events: none`：纯装饰，绝不能吃掉 hero 右上角那两个按钮的点击。
+ * - `border-radius: inherit`：卡是 16px 圆角，光环必须跟着圆，否则四角会露出
+ *   直角（§4.41 在 borderBeam 上踩过同样的坑）。
+ * - 动画曲线用对称的 `ease-in-out` + `alternate`：呼吸的「吸」和「呼」等速，
+ *   单向 `linear` 会读成扫描线。8s 一个来回 = 每分钟 7.5 次，比心率慢得多，
+ *   属于「环境级」而不会催人。
+ */
+.rg-hero-card::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow:
+    inset 0 0 0 1.4px rgb(var(--c-accent) / 0.42),
+    inset 0 -26px 40px -28px rgb(var(--c-accent) / 0.26);
+  opacity: 0.18;
+  animation: rgHeroBreath 8s ease-in-out infinite alternate;
+  will-change: opacity;
+}
+
+/* 暗色主题：同一套环在深底上对比更强，accent 也普遍更亮（obsidian #38bdf8 /
+   forest #34d399 / nord #88c0d0），0.42 的环会读成「发光管」。压到 0.30 并
+   把光晕收一半，回到「边缘有一点点亮」的量级。
+   这条必须写在 `.rg-hero-card::after` 之后（同特异性、靠后出现赢）。 */
+html.dark .rg-hero-card::after {
+  box-shadow:
+    inset 0 0 0 1.4px rgb(var(--c-accent) / 0.3),
+    inset 0 -24px 36px -26px rgb(var(--c-accent) / 0.16);
+  opacity: 0.14;
+}
+
+@keyframes rgHeroBreath {
+  from {
+    opacity: 0.18;
+  }
+  to {
+    opacity: 0.5;
+  }
+}
+
+/* 四态兜底（省电 / 减少动效 / 全局关动效 / 窗口隐藏）：
+   动画停掉后不能回到 opacity:0 —— 那样「安静模式」下 Hero 会比其他卡还素
+   （连一圈 accent 边都没了，只剩 0.22 的 border-color）。所以停在一个中间值
+   0.34（呼吸的中点偏下），既保留「Hero 是焦点」的静态暗示，也不刺眼。
+   §4.99 的教训：动画停了必须把 will-change 还回去，否则那层透明缓冲会一直
+   留在合成器里，白占一块显存。 */
+html[data-power-save='1'] .rg-hero-card::after,
+html[data-reduce-motion='1'] .rg-hero-card::after,
+html[data-fx='off'] .rg-hero-card::after,
+html[data-hidden='1'] .rg-hero-card::after {
+  animation: none;
+  opacity: 0.34;
+  will-change: auto;
+}
+
+/* 省电 + 减少动效叠加时再退一档：这时连静态光环也该更淡。 */
+html[data-power-save='1'][data-reduce-motion='1'] .rg-hero-card::after {
+  opacity: 0.22;
 }
 
 .rg-hero-card .fx-aurora {
