@@ -13419,6 +13419,127 @@ offset 后，如果只在首页看，会以为「全站都对了」；实际是�
 被 `.rg-dash .rg-actions .rg-seg { padding: 2px }` 改过，正是最容易错的位置。
 逐页 diff 12 页的 rect 只用一次脚本，却排除了唯一一类「看起来动了但错位」的回归。
 
+## 4.125 侧栏激活态改成滑动滑块
+
+#### 4.125.1 立项：比分段控件更显眼的一处硬跳
+
+上一节把 `SegmentedControl` 的滑块默认打开了（23 处调用里 22 处原本是硬跳）。
+侧栏导航是同一类问题的更严重版本：**12 个入口是全站点击频率最高的控件**，
+而激活态原来是
+
+```
+active ? 'bg-sky-500/[0.09] font-semibold text-ink ring-1 ring-inset ring-sky-500/25 …'
+```
+
+外加按钮里自己渲染的一条 `<span className="absolute left-0 top-2 bottom-2 w-[3px]">`。
+切页时这两样都是「上一项瞬间消失、下一项瞬间出现」，没有任何位移线索。
+
+更糟的是 §4.89 修过的那个场景：导航区在 620 高的小窗口里只有约 425px，
+而 12 个入口自然高度 609px，「签到中心 / 代理出口池 / 生态与账本 / 设置与调试」
+四项在折叠线以下。用 ⌘K 跳过去之后，即便 `scrollIntoView` 把该项滚进视口，
+高亮仍然是**硬跳**出来的，眼睛抓不到「落到这儿」这个事件。
+
+侧栏 12 个入口高度本来就完全一致（`h-[36px]`），没有任何高度变化的顾虑 ——
+这是最适合做滑块的场景。
+
+#### 4.125.2 实现：把高亮从「每个按钮自己画」改成「一块共用的滑块」
+
+```tsx
+const navInnerRef = useRef<HTMLDivElement | null>(null);
+const [pill, setPill] = useState<{ y: number; h: number } | null>(null);
+const [pillReady, setPillReady] = useState(false);
+
+useLayoutEffect(() => {
+  const btn = activeRef.current;
+  const wrap = navInnerRef.current;
+  if (!btn || !wrap) return;
+  const b = btn.getBoundingClientRect();
+  const w = wrap.getBoundingClientRect();
+  setPill({ y: b.top - w.top, h: b.height });
+  if (!pillReady) {
+    const id = window.requestAnimationFrame(() => setPillReady(true));
+    return () => window.cancelAnimationFrame(id);
+  }
+}, [view, pillReady]);
+```
+
+滑块的 DOM（在所有分组之前，绝对定位，`pointer-events-none`）：
+
+```tsx
+<span
+  aria-hidden
+  className={'pointer-events-none absolute left-0 top-0 w-full rounded-[10px] '
+    + 'bg-sky-500/[0.09] ring-1 ring-inset ring-sky-500/25 '
+    + 'dark:bg-sky-400/[0.14] dark:ring-sky-400/25 '
+    + (pillReady ? 'transition-[transform,height] duration-300 ease-out' : '')}
+  style={{ transform: 'translateY(' + pill.y + 'px)', height: pill.h }}
+>
+  <span className="absolute bottom-2 left-0 top-2 w-[3px] rounded-r-full bg-sky-400" />
+</span>
+```
+
+三处细节：
+
+1. **只用 `translateY` + `height`**，不碰 `top`。位移走合成层，`height` 两态相等
+   时其实不会变化，加进 transition 只是为了让将来「高度变了」也有过渡。
+2. **左侧 3px 竖条移进滑块内部**。原来它挂在每个按钮里，切换时是「消失 / 出现」；
+   现在它是滑块的一个子元素，跟着滑块一起移动 —— 这才是「同一个指示器在移动」。
+3. **按钮自身的底色与 ring 全部删掉**，只保留 `font-semibold` 与文字色；
+   hover 底色保留在非激活项上（`hover:bg-black/[0.04] dark:hover:bg-white/[0.05]`）。
+
+#### 4.125.3 首帧不能补间
+
+第一次量完几何就写进 state 时，滑块是从「没有」变成 `translateY(当前项)`。
+如果此时 transition 已经打开，浏览器会把它当成一次 0 → 455px 的变化，
+刚进应用那一瞬间滑块会从顶部一路滑到当前项，像被谁拖了一把。
+
+做法是两段式：`pillReady` 初始 `false`（滑块渲染出来但不带 transition 类），
+下一个 `requestAnimationFrame` 再置 `true`。这样首帧是「直接就位」，
+之后每次切换才滑。
+
+#### 4.125.4 实测
+
+切到「生态与账本」（y 从 21.75 到 455.5）逐帧读 `transform`：
+
+```
+ 31ms   matrix(1, 0, 0, 1, 0, 21.75)
+ 86ms   matrix(1, 0, 0, 1, 0, 21.75)      ← 起始帧，尚未开跑
+151ms   matrix(1, 0, 0, 1, 0, 254.228)
+184ms   matrix(1, 0, 0, 1, 0, 319.057)
+234ms   matrix(1, 0, 0, 1, 0, 385.761)
+284ms   matrix(1, 0, 0, 1, 0, 426.895)
+351ms   matrix(1, 0, 0, 1, 0, 452.583)
+384ms   matrix(1, 0, 0, 1, 0, 455.5)      ← 到位
+434ms~  matrix(1, 0, 0, 1, 0, 455.5)      ← 静止
+```
+
+位移曲线前快后慢，350ms 附近收尾，符合 `ease-out` + 300ms。几何吻合：
+
+```
+滑块 vs 激活按钮： dy 0 / 高 36 vs 36 / 宽 199 vs 199
+computed transition: transform, height | 0.3s
+```
+
+浅色（雅白云母）与暗色（深邃炭黑）各截图复核：滑块是一整块圆角天蓝底，
+左侧竖条贴在滑块左缘，深字 / 白字对比正常，无重影、无错位，
+未激活项的文字仍是 mute 灰、hover 才浮起。
+
+#### 4.125.5 门禁与一条方法论
+
+```
+npx tsc --noEmit   0 错误
+python chkbt.py    css block lines 77 .. 776 / issues 0 / total lines 1544（未变）
+npm run build      2254 modules / 7.52s
+                   CSS index-IxeC3F8j.css 89.63 kB（gzip 16.70）
+                   JS  index-DEXlynED.js  386.81 kB（gzip 117.71）
+```
+
+方法论：**「选中态」的视觉指示器应该是一个可移动的对象，而不是一串互斥的布尔样式。**
+分段控件（§4.123）、侧栏（本节）都是这个模式；判断标准很简单 ——
+如果切换时「旧指示器消失」和「新指示器出现」是两个独立事件，说明它写成了布尔；
+如果是一个对象在移动，用户就能自动追踪它去了哪里。这也正是「动效要体现出来
+才合理」的具体落点：不是加动画，而是让已有的状态变化具有连续性。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
