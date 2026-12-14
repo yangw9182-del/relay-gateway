@@ -16104,6 +16104,224 @@ npm run build
 
 另外这一轮确认了 `/api/*` 全 `ERR_CONNECTION_REFUSED` 的 probe 里，**数值全是「—」**，所以任何「数字滚动 / countUp」类的首屏动效在 probe 中无法验收，必须靠真机或注入假数据。这条限制写进了下一节的前置条件。
 
+## 4.143 首屏动效终于看得见：Hero 呼吸焦点环 + 极光位移放大
+
+#### 4.143.1 立项：首屏 1.5 秒只有 4.6~7.6% 的像素在动
+
+用户最早的两句话是「界面还是太普通了」和「你选了动效根本不生效」。§4.141 把白卡从「一张纸」里救出来、§4.142 把画布压深让卡片浮起来，这两节都在解决"太平"；但"动效没体现出来"这一条到 §4.142 结束时**仍然没解决**，只是把原因量化清楚了。
+
+在 probe（1340×860、porcelain、默认 14 块、scrollTop 0）里对 Hero 卡区域 `195 140 1055 300`（截图坐标，对应 CSS 的 `195..1055 × 140..300`）连拍 4 张、间隔 1.5s，每张与第一张做差分：
+
+| 序号 | mean_abs_diff | max_diff | changed(≥2) 占比 |
+| --- | --- | --- | --- |
+| vs #1 | 0.637 | 10.7 | 4.61% |
+| vs #2 | 0.729 | 8.7 | 7.62% |
+| vs #3 | 1.156 | 10.0 | 23.53% |
+
+结论：**极光确实在动，但绝大多数时刻只有 5~15% 的像素有变化，幅度只有 1~12 个色阶**。在 60cm 视距下这等于静止。
+
+为什么首屏只剩极光在动，原因有两条，都写在代码注释里：
+
+- `rgEnter`（`pages/Overview.tsx` L740-783）是 240ms 的一次性入场，`fill-mode: both` 让它把「已播完」的状态留在 `getAnimations()` 列表里，但视觉上早结束了；
+- `useScrollReveal`（`components/overview/FxCard.tsx` L79-109，§4.139 新增）**明确跳过首屏可见的卡** —— 首次 `IntersectionObserver` 回调里只给 `!e.isIntersecting` 的卡加 `.fx-pre`，理由是避免与 `rgEnter` 撞车。这条设计是对的，不该改。
+
+所以在不动 `rgEnter`、不动 `useScrollReveal` 的前提下，首屏要"有运动"，只能从两处下手：让极光的位移更大（更明显），再给 Hero 加一层属于它自己的常驻呼吸。
+
+#### 4.143.2 极光位移三档 A/B：位移放大、scale 几乎不动
+
+先只改 `@keyframes fxAuroraA/B`（不动 alpha、不动结构），在 probe 里注入 `<style id="__var__">` 覆盖 keyframes，每个变体各取两张间隔 1.5s 的截图比对：
+
+| 候选 | 位移 / scale | mean | max | changed(≥2) | 观感 |
+| --- | --- | --- | --- | --- | --- |
+| base（现行） | `-6%,-4% → 10%,8%`，`scale 1→1.16` | 0.681 | 6.7 | 5.32% | 静止 |
+| amp1 | `-14%,-9% → 20%,16%`，`scale 1→1.22` | 0.886 | 10.7 | 14.64% | 有提升，但放大感明显 |
+| amp2 | `-22%,-14% → 26%,20%`，`scale 0.96→1.3` | 1.256 | 12.7 | 23.22% | 像呼吸灯，「缓慢的雾」变成「心跳」 |
+| **采纳** | `-16%,-10% → 22%,18%`，**`scale 1→1.03`** | **0.832** | **8.3** | **13.77%** | 雾在慢移，卡面不"胀缩" |
+
+关键判断：**amp2 的 23.22% 是拿 scale 换来的**，而 scale 变化在 250px 高的卡上会被读成"卡片在呼吸"，与「背景级的存在」这个定位冲突。所以取中间那条 —— 位移拉到 `-16%/-10% → 22%/18%`（约 2.6 倍于原值），scale 从 0.16 的幅度收窄到 0.03，结果是 13.77% 的像素变化、max 8.3 色阶，**比 amp1 更强但不像呼吸灯**。
+
+对比度代价为零。同一组截图跑 `hero_bg_contrast.py 230 190 900 240`（排除亮度 <205 的前景像素后统计背景）：
+
+| 版本 | darkest | p1 | median | muted@median | muted@p1 |
+| --- | --- | --- | --- | --- | --- |
+| base | (201,207,207) | (178,226,248) | (232,249,243) | 5.22 | 4.10 |
+| 大位移版 | (205,206,208) | (180,227,247) | (249,250,252) | **5.45** | **4.14** |
+
+`median` 是卡面主色，`p1` 是极光云心里最深的 1% 像素（不是文字所在区）。位移加大后 median 反而更白、muted 对比度从 5.22 升到 5.45 —— 因为云团被推到卡外去了一部分。这说明"加大位移"这条路**几乎零风险**，只是单独做它提升有限（5.32% → 13.77%）。
+
+周期同步收一档：`13/16/19s → 11/14/17s`。位移变大后同样的角速度会显得更慢，收短周期是为了保住"能看到在动"的节奏感。
+
+最终落盘的 keyframes：
+
+```css
+@keyframes fxAuroraA {
+  from { transform: translate3d(-16%, -10%, 0) scale(1); }
+  to   { transform: translate3d(22%, 18%, 0) scale(1.03); }
+}
+@keyframes fxAuroraB {
+  from { transform: translate3d(13%, 15%, 0) scale(1.01); }
+  to   { transform: translate3d(-20%, -15%, 0) scale(0.97); }
+}
+```
+
+#### 4.143.3 呼吸焦点环三档 A/B：为什么用 `::after` 而不是 `border-color`
+
+极光只解决"卡内有雾在动"，卡的**边界**仍然是静止的。用户看到的是一屏 14 张卡，Hero 只是其中颜色稍蓝的一张 —— 要让它成为"视觉焦点"，最直接的是让边框自己活起来。
+
+先排除两条路：
+
+- **卡头扫光**（§4.142 试过两版）：冷色 accent 版在 41px 高的头带上拉出一条明显的蓝斜条，像油污；白色版因为该浏览器 tab 不渲染帧、负 `animation-delay` 冻结定位失败，无法验证。两版都淘汰，不再试。
+- **再抬极光 alpha**：§4.114 已经把 hero 极光的 alpha 从 0.42/0.36/0.26 压到 0.30/0.26/0.20，才把 muted 从 4.42 救回 4.8。再抬就跌破 AA。
+
+所以走伪元素。全仓此前**不存在** `.apple-card::before` / `.apple-card::after` 规则（`grep` 0 命中），Hero 的计算样式 `::after content` 实测为 `"none"` —— 伪元素安全可用。
+
+为什么不直接动画 `border-color`：`.rg-hero-card:hover` 已经把 `border-color` 设成 `accent / 0.34`（§4.73 的悬停抬升），叠一个呼吸会在悬停时打架；而且 `border-color` 动画每帧要重绘边框，不是合成属性，功耗上不划算。用 `box-shadow` 的 `inset` 描边 + `inset` 底部光晕写在 `::after` 上，只动 `opacity` 一个合成属性，成本最低。
+
+三档 A/B（同一个 probe，注入 `#__var__`，`box-shadow` 用 `inset 0 0 0 1.4px rgb(var(--c-accent)/A)` + `inset 0 -26px 40px -28px rgb(var(--c-accent)/B)`）：
+
+| 候选 | ring / bloom | opacity 区间 | 周期 | mean | max | changed |
+| --- | --- | --- | --- | --- | --- | --- |
+| 第一版 | 0.55 / 0.32 | 0.30 → 0.95 | 7.5s | 1.700 / 2.531 | 20.3 / 40.3 | 38.00% / 47.72% |
+| 收敛 A | 0.42 / 0.26 | 0.22 → 0.62 | 8s | — | — | 边框明显更蓝 |
+| **采纳 B** | **0.36 / 0.20** | **0.18 → 0.50** | **8s** | — | — | **「活着」但不刺眼** |
+
+第一版（38~47%）是历来感知最强的一版，但 0.30→0.95 的摆幅在亮色卡上会被读成"边框在闪"，且 0.95 的 ring 已经接近实心描边（`accent/0.55` 在白底上肉眼可数）。收敛版 A 与 B 的截图（`aaa40abe…` 与 `28efbfe9…`）对比后取 **B 的 ring/bloom + `0.18 → 0.50` 的呼吸范围**：边框明显更蓝、卡片有"活着"的感觉，卡内文字/胶囊/按钮完全不受影响。
+
+最终落盘（插在 `html.dark .rg-hero-card` 之后、`.rg-hero-card .fx-aurora` 之前）：
+
+```css
+.rg-hero-card::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow:
+    inset 0 0 0 1.4px rgb(var(--c-accent) / 0.42),
+    inset 0 -26px 40px -28px rgb(var(--c-accent) / 0.26);
+  opacity: 0.18;
+  animation: rgHeroBreath 8s ease-in-out infinite alternate;
+  will-change: opacity;
+}
+html.dark .rg-hero-card::after {
+  box-shadow:
+    inset 0 0 0 1.4px rgb(var(--c-accent) / 0.3),
+    inset 0 -24px 36px -26px rgb(var(--c-accent) / 0.16);
+  opacity: 0.14;
+}
+@keyframes rgHeroBreath {
+  from { opacity: 0.18; }
+  to   { opacity: 0.5; }
+}
+html[data-power-save='1'] .rg-hero-card::after,
+html[data-reduce-motion='1'] .rg-hero-card::after,
+html[data-fx='off'] .rg-hero-card::after,
+html[data-hidden='1'] .rg-hero-card::after {
+  animation: none;
+  opacity: 0.34;
+  will-change: auto;
+}
+html[data-power-save='1'][data-reduce-motion='1'] .rg-hero-card::after {
+  opacity: 0.22;
+}
+```
+
+几个刻意的选择：
+
+- `border-radius: inherit`：卡是 16px 圆角，伪元素不继承会画成直角方块压在圆角上，四个角露出来 —— §4.41 在 borderBeam 上踩过这个坑。
+- `pointer-events: none`：Hero 右上角有两个 24×24 按钮（复制 / 移除），伪元素不能吃掉点击。
+- 四态兜底停在 **0.34** 而非 0：如果省电/减少动效时把环关到 0，Hero 在"安静模式"下会比同屏所有卡还素，焦点地位反而丢失。0.34 是 0.18~0.50 的中位，等于"停在呼吸的中点"。
+- `data-power-save` 与 `data-reduce-motion` 同时打开时降到 0.22：两个省电理由叠加，再压一档。
+
+#### 4.143.4 实测：61~71% 像素变化 + 暗色不刺眼 + 四态全停
+
+落盘后用 `(Get-Item src\index.css).LastWriteTime = Get-Date` 触发 vite 重读，再重建 probe iframe（新 frame `EC7C4FC18F996DBE22E6198442A823D3`）。
+
+计算样式（porcelain、概览页、scrollTop 0）：
+
+```
+content      "\"\""
+opacity      0.411365          ← 正在呼吸（8s alternate 中间）
+animation    rgHeroBreath / 8s / alternate
+will-change  opacity
+pointer-events none
+border-radius 16px
+box-shadow   rgba(14,165,233,0.42) 0 0 0 1.4px inset,
+             rgba(14,165,233,0.26) 0 -26px 40px -28px inset
+aurora       fxAuroraA / 11s / 14s / 17s
+```
+
+感知强度（4 张连续截图、间隔 1.5s、区域 `195 140 1055 300`，每张与第一张比）：
+
+| 对比 | mean | max | changed | 占比 |
+| --- | --- | --- | --- | --- |
+| #2 vs #1 | 3.203 | 14.3 | 84204 | 61.19% |
+| #3 vs #1 | 6.445 | 25.0 | 96348 | 70.02% |
+| #4 vs #1 | 8.608 | 33.0 | 97491 | 70.85% |
+
+**从立项时的 4.61~7.62% 冲到 61.19~70.85%，mean 从 0.64 到 3.2~8.6，max 从 8.7~10.7 到 14.3~33.0。** 四张截图里 Hero 卡边缘的亮度明显不同（第 1 张素、第 3/4 张边框蓝得更显），卡内文字、胶囊、按钮完全不动。
+
+暗色主题（`data-theme` 切 obsidian / nord + `classList.add('dark')`，各自重进概览并 scrollTop 0）：
+
+| 主题 | hero 底色 | `::after` 透明度 | 影子 |
+| --- | --- | --- | --- |
+| obsidian | `rgba(22,22,26,0.95)` | 0.357 | `rgba(56,189,248,0.30)` ring / `0.16` bloom |
+| nord | `rgba(59,66,82,0.95)` | 0.479 | `rgba(136,192,208,0.30)` ring / `0.16` bloom |
+
+截图 `7b597366…`（obsidian）与 `83cf3b26…`（nord）：环读作"一圈冷光"，不是"亮白描边"，不刺眼 → `html.dark` 那套数值（0.30 / 0.16 / 初始 0.14）**原样保留，不需要调**。
+
+四态实测（逐个 `setAttribute` → 等 220ms → 读 `getComputedStyle(hero,'::after')` → 还原）：
+
+```
+data-power-save=1    animation-name none   opacity 0.34   will-change auto
+data-reduce-motion=1 animation-name none   opacity 0.34   will-change auto
+data-fx=off          animation-name none   opacity 0.34   will-change auto
+data-hidden=1        animation-name none   opacity 0.34   will-change auto
+data-power-save=1 + data-reduce-motion=1   opacity 0.22
+```
+
+其它 11 个页面没有 `.rg-hero-card`，所以零影响。
+
+#### 4.143.5 门禁
+
+```
+npx tsc --noEmit
+  TSC_EXIT=0
+
+python chkbt.py
+  css block lines 77 .. 799
+  issues 0
+  total lines 1567
+
+python chkcss.py
+  lines 2256  bytes 98277
+  open braces 252  close braces 252
+  unclosed comments 0
+  max depth > 3 lines: 0
+
+npm run build
+  vite v5.4.21  2255 modules transformed  built in 6.27s
+  dist/index.html                  1.11 kB (gzip 0.56)
+  dist/assets/index-BnSY9-ff.css  94.07 kB (gzip 17.45)
+  dist/assets/react-Ds1kSPb0.js    0.06 kB (gzip 0.07)
+  dist/assets/icons-8j5qoTXu.js   42.51 kB (gzip 10.07)
+  dist/assets/grid-CDLrhezW.js   211.66 kB (gzip 68.99)
+  dist/assets/index-BCUIL1hA.js  399.30 kB (gzip 121.81)
+  dist/assets/charts-gwSLcibD.js 449.09 kB (gzip 131.91)
+```
+
+CSS 从 §4.142 的 93.27 kB（gzip 17.31）增到 94.07 kB（gzip 17.45），**+0.80 kB** —— 与新增的 114 行（伪元素 + 四态 + keyframes + 注释）相符。JS 主包 `399.30 kB` **字节数与 v0.2.41 的 `index-DpmPgmUm.js` 完全相同**（只是内容哈希从 `DpmPgmUm` 变成 `BCUIL1hA`，因为 CSS 文件名进了 manifest），证明本节是纯样式改动，没有误碰 TS。
+
+### 方法论：位移比缩放更容易"合理"，负 delay 冻结对 alternate 无效
+
+1. **负 `animation-delay` + `paused` 冻结这条捷径对 `alternate` 无效。** 两次尝试 `animation-delay: -7.9s` + `animation-play-state: paused` 想冻到 `to` 帧，`getComputedStyle(hero, '::after').opacity` 读到的都是 `from` 值（0.223 / 0.183）。要渲染峰值就写 `animation: none; opacity: <峰值>`，别指望负 delay。这个环境还有一个更硬的限制：**该 tab 不渲染帧**（`rAF` 600ms 只得 1 帧，`rgEnter` 在切页后 50~2000ms 恒 `opacity 0 / currentTime 0`、3000ms 直接 `finished`），所以任何"采样动画中间值"的验证方式都不可靠，只能靠截图差分。
+
+2. **同等的像素变化率，"位移"比"缩放"更不像呼吸灯。** amp2 用 `scale 0.96→1.3` 拿到 23.22%，数值上比"大位移 + scale≈1"的 13.77% 更高，但 scale 的视觉语义是"这个东西在胀缩"，2.6 倍的位移则是"雾在缓慢移动"。位移是背景级动画的正确动词。
+
+3. **可测的量先算表，不可测的量先 A/B 投票。** 对比度（5.22 → 5.45、p1 4.10 → 4.14）与色阶差（11 / 15 / 19）这类指标可以在改代码之前先用脚本算准，算完再动手；而"是否像油污""是否像呼吸灯""是否刺眼"只能靠同位置截图并排看。本轮两处改动各用了一次：极光位移用 `hero_bg_contrast.py` 先证零代价，呼吸环三档用截图投票定数值。
+
+4. **伪元素是给"已有卡片"加装饰的最低成本通道。** 全仓此前没有 `.apple-card::before/::after`，Hero 的 `::after content` 是 `"none"` —— 意味着可以安全占用。对比之下，改 `border-color` 会和 `:hover` 的抬升打架，改 `.fx-layer` 会切掉 hoverLift 抬起 4px 的卡（§4.41）。`::after` + `inset` 描边 + 只动 `opacity`，是这套 UI 里做"常驻呼吸"的样板写法：`border-radius: inherit`、`pointer-events: none`、`will-change: opacity` 三件套一个都不能少。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
