@@ -348,6 +348,35 @@ html[data-reduce-motion='1'] .animate-spin {
   animation: fadeIn 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+/**
+ * §4.122 状态呼吸环。
+ *
+ * 原来直接用 Tailwind 的 `animate-ping`：1000ms 一轮、`scale 1 → 2`、
+ * `opacity .3 → 0`。1 秒一次的呼吸在 7px 的小圆点上读起来更像「报警灯」，
+ * 而不是「有心跳的在线状态」；而且它是全站唯一一个**每秒都在重新合成**的
+ * 常驻动画（空闲态首页 21 条 animation 里，14 条 rgEnter 早已 finished、
+ * 5 条极光是 13~19 秒一轮，只有这条是 1 秒）。
+ *
+ * 改成 2600ms 一轮：单帧重绘次数降到原来的 38%，观感上是「缓慢呼吸」。
+ * 用独立的类名而不是覆写 `.animate-ping` —— 后者还会被 `Interactions` 的
+ * 点击光晕复用（那里需要快、需要明显），两种语义不该共用一个时长。
+ */
+@keyframes rgOrbPing {
+  0% {
+    transform: scale(1);
+    opacity: 0.32;
+  }
+  70%,
+  100% {
+    transform: scale(1.85);
+    opacity: 0;
+  }
+}
+
+.rg-orb-ping {
+  animation: rgOrbPing 2600ms cubic-bezier(0.33, 0, 0.2, 1) infinite;
+}
+
 /* 弹层入场（200~300ms 区间）：只动 opacity + translate/scale，避免触发布局 */
 @keyframes sheetIn {
   from {
@@ -1126,6 +1155,7 @@ html[data-hidden='1'] .fx-marquee .fx-track {
    animation 一旦被移除元素会立刻跳到静止外观；paused 只是定格，切回来无跳变。 */
 html[data-hidden='1'] .animate-pulse,
 html[data-hidden='1'] .animate-ping,
+html[data-hidden='1'] .rg-orb-ping,
 html[data-hidden='1'] .animate-bounce,
 html[data-hidden='1'] .animate-fade-in,
 html[data-hidden='1'] .animate-spin {
@@ -1158,10 +1188,12 @@ html[data-hidden='1'] .animate-spin {
  */
 html[data-power-save='1'] .animate-pulse,
 html[data-power-save='1'] .animate-ping,
+html[data-power-save='1'] .rg-orb-ping,
 html[data-power-save='1'] .animate-bounce,
 html[data-power-save='1'] .animate-fade-in,
 html[data-fx='off'] .animate-pulse,
 html[data-fx='off'] .animate-ping,
+html[data-fx='off'] .rg-orb-ping,
 html[data-fx='off'] .animate-bounce,
 html[data-fx='off'] .animate-fade-in {
   animation: none;

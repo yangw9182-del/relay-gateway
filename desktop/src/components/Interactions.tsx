@@ -283,12 +283,17 @@ export function Aurora({ className }: { className?: string }) {
   );
 }
 
-/** 状态呼吸环：比一个纯色圆点更有生命感，静态时也不显呆板。 */
+/** 状态呼吸环：比一个纯色圆点更有生命感，静态时也不显呆板。
+ *  §4.122：原来用 `animate-ping`（1000ms 一轮）—— 7px 的小点上每秒闪一次
+ *  读起来像报警灯，而且它是全站唯一每秒重新合成的常驻动画。改用自定义
+ *  `rg-orb-ping`（2600ms、scale 1→1.85、opacity .32→0），呼吸感更缓，
+ *  单帧重绘降到原来的 38%。省电 / 关动效 / 窗口隐藏三种状态在 index.css
+ *  里已被同一条规则收掉（和 animate-ping 一起列出）。 */
 export function StatusOrb({ ok = true, size = 7 }: { ok?: boolean; size?: number }) {
   const color = ok ? 'bg-emerald-500' : 'bg-amber-500';
   return (
     <span className="relative grid shrink-0 place-items-center" style={{ width: size, height: size }}>
-      <span className={`absolute inset-0 rounded-full ${color} opacity-30 animate-ping`} />
+      <span className={`rg-orb-ping absolute inset-0 rounded-full ${color} opacity-30`} />
       <span className={`relative rounded-full ${color}`} style={{ width: size, height: size }} />
     </span>
   );

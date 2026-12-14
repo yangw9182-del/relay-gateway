@@ -108,7 +108,13 @@ export function TitleBar({
             title="点击复制 OpenAI 兼容接口地址"
             className="hidden items-center gap-1.5 rounded-full border border-hairline/80 bg-elevated/80 px-2.5 py-0.5 text-[11px] font-medium text-muted transition hover:border-sky-400/50 hover:text-ink sm:inline-flex"
           >
-            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500 shadow-[0_0_0_2px_rgba(16,185,129,0.25)]" />
+            {/* §4.122：这颗点是「已连上」的静态事实，不需要一直闪。原来挂
+                `animate-pulse`（2000ms infinite），是全站唯一一个在所有 12 个
+                页面上永久空转的合成动画 —— 实测空闲态每页都有 1 条 pulse 在跑。
+                Sidebar 与 MiniHud 的状态点早就是「离线才 pulse」，只有这里
+                在线也 pulse，属于写法不一致。摘掉后空闲态首页 0 条常驻动画
+                （极光除外），点仍是实心绿 + 一圈柔光。 */}
+            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 shadow-[0_0_0_2px_rgba(16,185,129,0.25)]" />
             <span className="font-mono tabular-nums">{listen || '127.0.0.1:8788'}</span>
             {copiedUrl ? <Check size={11} className="text-emerald-500" /> : <Copy size={10.5} className="opacity-60" />}
           </button>
