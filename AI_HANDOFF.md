@@ -13540,6 +13540,175 @@ npm run build      2254 modules / 7.52s
 如果是一个对象在移动，用户就能自动追踪它去了哪里。这也正是「动效要体现出来
 才合理」的具体落点：不是加动画，而是让已有的状态变化具有连续性。
 
+## 4.126 把 73 处裸 transition 收窄成显式属性列表
+
+#### 4.126.1 立项：裸 transition 就是隐式的 all
+
+Tailwind 的 `transition` 类（不带属性名）展开后是 **11 个属性**：
+
+```
+color, background-color, border-color, text-decoration-color, fill, stroke,
+opacity, box-shadow, transform, filter, backdrop-filter
+```
+
+时长 150ms、缓动 `cubic-bezier(0.4, 0, 0.2, 1)`。这在 CSS 层面等价于一个
+「11 个属性的 all」—— 写的时候只想着「让 hover 的颜色变一下」，实际签名里
+却包含了 `filter` 与 `backdrop-filter`。
+
+为什么这两个最贵：**这两个属性的补间会额外创建合成层**，而它们在任何
+一处裸 transition 的元素上都是「声明了但永不变化」的属性。浏览器仍然会在
+每次触发过渡时把这两个属性纳入补间计算范围，页面上的元素基数一大就是纯浪费。
+
+用 `scan_bare_transition.py` 扫全站 TSX（排除注释行），**裸 transition 共 73 处**：
+
+```
+pages/Overview.tsx      14
+TitleBar.tsx             9
+FxPicker.tsx             6
+MiniHud.tsx              5
+ModuleShell.tsx          5
+Interactions.tsx         3   HeroModule.tsx 3   Checkin.tsx 3   Pool.tsx 3
+MotionPanel.tsx 2  Sidebar.tsx 2  Accounts.tsx 2  Models.tsx 2  Subscriptions.tsx 2
+（其余 12 个文件各 1 处）
+```
+
+改前在 probe 里逐页数「带这套 11 属性过渡的元素数 / 其中含 filter 或
+backdrop-filter 的」：
+
+```
+运行概览   342 / 148
+账号运维   623 / 206
+可用模型  2011 / 503
+签到中心   580 /  15
+代理出口池 206 /   9
+设置与调试  79 /  17
+```
+
+→ 四个页面合计 **872 个元素**在声明着永不变化的 `filter` / `backdrop-filter`
+过渡。热点也清楚：账号运维单页里 `SPAN.grid h-4 w-4`（勾选框方块）101 个、
+`svg.lucide-chevron-right` 100 个，它们全都挂着裸 transition。
+
+#### 4.126.2 四轮替换：先问「这个元素到底会变哪几个属性」
+
+替换不是全局正则一锅端，而是按元素类型分轮做，每轮都对命中数做显式断言，
+避免改多了或者改漏了。
+
+**第一轮（16 个文件 / 24 处）**
+
+- 表格行：`transition last:border-b-0` → `transition-colors last:border-b-0`。
+  行 hover 只变背景色（`hover:bg-elevated/55`）与边框，不位移不缩放。
+
+- 图标按钮：`text-muted transition hover:bg-elevated hover:text-ink` →
+  `text-muted transition-[color,background-color,transform] hover:bg-elevated hover:text-ink`
+  （22 处：MiniHud 1 / MotionPanel 1 / TitleBar 6 / Clients 1 / Overview 2 /
+  Subscriptions 1，以及 `hover:text-sky-500` / `hover:bg-rose-500 hover:text-white` /
+  `hover:border-sky-400/50` 三种变体各配对应三项列表）。
+
+  **`transform` 必须保留。** 这些按钮都带 `active:scale-9x`，而 Tailwind 3
+  的 scale 工具类是写进 `transform` 属性的（不是独立的 scale 属性）。把
+  transform 从列表里摘掉，「按下去缩小」会从 150ms 过渡退化成硬跳 —— 这类
+  收窄必须逐个看元素自己的状态类，不能只看 hover。
+
+**第二轮（3 文件 / 5 处）**
+
+- `opacity-0 transition group-hover:opacity-70` → `transition-opacity`。
+  账号运维行尾那个 `ChevronRight`（单页 100 个）只动透明度。
+
+- `place-items-center rounded-[5px] border transition` →
+  `transition-[color,background-color,border-color]`。这是 `Controls.tsx`
+  里 `AppleCheckbox` 的方块（单页 101 个），它只变边框/文字/背景三色。
+
+**第三轮（12 文件 / 27 行）**
+
+剩余那些「看不出明确 hover 目的」的通用类名行，统一换成 6 属性列表：
+
+```
+transition-[color,background-color,border-color,opacity,box-shadow,transform]
+```
+
+只摘掉 `text-decoration-color / fill / stroke / filter / backdrop-filter` 五个
+基本不会被用到的属性，保留可能真的会变的那六个。命中：CommandPalette 1、
+MiniHud 4、MotionPanel 1、Sidebar 1、FxPicker 4、HeroModule 3、HotModule 1、
+ModuleShell 4、ModuleViews 1、OpsModule 1、Overview 5、Subscriptions 1。
+
+另手工改一处：`ModuleShell.tsx` 的 `CopyChip` 默认 className，
+`transition` → `transition-[color,background-color,border-color]`（它只变边框与
+文字色，hover 是 `hover:border-sky-400/60`）。
+
+**第四轮（9 文件 / 13 行）：第一轮的回炉**
+
+第一轮把表格行改成 `transition-colors` 之后，复查才想起来一件事：账号运维
+点开关把行切成禁用时，行上挂的是 `opacity-65`，这个 opacity 的变化原本
+是由裸 transition 补间的。改成 `transition-colors` 之后它变成了硬跳 ——
+**收窄过头了**。所以第二轮把 9 个表格页的 13 行再改成：
+
+```
+transition-[background-color,opacity] last:border-b-0
+```
+
+这是本轮唯一一次「改出问题又改回来」，也是这类收窄最容易踩的坑：
+**光看 hover 声明，会漏掉「由 JS 状态切换驱动的样式变化」。**
+
+#### 4.126.3 复测：filter/backdrop 从 872 个元素清零
+
+改后在 probe（1340×860）逐页重数：
+
+```
+运行概览   total 342 / withFilter 0 / withShadow 146
+账号运维   total 623 / withFilter 0 / withShadow 5
+可用模型   total 2011 / withFilter 0 / withShadow 1
+签到中心   total 580 / withFilter 0 / withShadow 9
+设置与调试  total 79 / withFilter 0 / withShadow 17
+```
+
+- **`filter` / `backdrop-filter` 全站 12 页清零**（改前 4 页共 872 个元素）。
+- 剩下的 `withShadow` 全是 `.apple-card` 的
+  `box-shadow, border-color, translate, scale` —— 那是 §4.120 的卡片 hover，
+  本来就是有意保留的四属性列表，不是裸 transition 漏网。
+
+逐元素读 computed `transitionProperty` 确认语义没错：
+
+```
+tbody tr          → color, background-color, border-color, text-decoration-color, fill, stroke（第四轮前）
+AppleCheckbox 方块 → color, background-color, border-color
+ChevronRight      → opacity
+```
+
+hover 行为必须用真指针验证（JS 派发 `PointerEvent` 唤不起 CSS `:hover`，
+前一节已经踩过）：`browser.snapshot({interactive:true})` 拿 ref →
+`browser.hover` 之后，表格行背景从 `rgba(0,0,0,0)` 变成
+`rgba(248,250,252,0.533)`，shadow 一直 `none` —— 收窄后 hover 过渡仍然在。
+
+#### 4.126.4 门禁
+
+```
+npx tsc --noEmit   0 错误（四轮后各跑一次都是 0）
+python chkbt.py    css block lines 77 .. 776 / issues 0 / total lines 1544（未变）
+npm run build      2254 modules / 14.05s
+                   CSS index-BOWewi71.css 90.53 kB（gzip 16.79）
+                   JS  index-BM-UUKQP.js  389.70 kB（gzip 117.90）
+```
+
+CSS 从 §4.125 的 89.63 kB 涨到 90.53 kB（+0.90 kB）—— 这是 73 处类名从 1 个
+工具类变成 3~6 个工具类的必然代价（Tailwind 会为每个不同的属性列表生成一条
+独立规则）。换来的是每页几百个元素少两个属性的补间开销，这个方向是对的。
+
+#### 4.126.5 一条方法论
+
+**裸 `transition` 是隐式的 `all`。收窄之前必须先问一句：「这个元素在它的
+所有状态（hover / active / focus / disabled / JS 切换）里，到底会变哪几个属性？」**
+
+这一步不能靠猜，有两个具体的查法：
+
+1. **看它自己身上的状态类**。`active:scale-95` 意味着必须留 `transform`；
+   `opacity-65` 在禁用态出现意味着必须留 `opacity`。只看 hover 必漏。
+2. **收窄之后重新触发一次那个状态，读 computed 值对比**。本轮就是靠
+   「点开关切禁用」这一步发现 `transition-colors` 会把透明度变成硬跳的。
+
+反过来说，收窄的收益也是可量化的：`filter` 与 `backdrop-filter` 的补间会
+创建额外合成层，这一项从 872 个元素清零，比任何「优化动画时长」的收益都大，
+而且完全不动视觉设计。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
