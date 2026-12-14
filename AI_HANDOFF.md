@@ -13969,6 +13969,168 @@ npm run build       2254 modules / 6.38s
 1. **「动效没体现」要先按入口命中率排序，不要按组件数排序**。全站 16 种动效定义、7 个弹层里 5 个有动画，看起来覆盖得很全；但没动画的那两个恰好是每天按几十次的入口，用户的体感就全是「点了就突然出现」。查缺口时先列出「用户最常触发的 5 个交互」，再逐个看有没有过渡。
 2. **入场动画的 fill-mode 默认值不是可以随手改的细节**。`both` 看起来更「保险」，实际上把「动画首帧没跑到」这种边缘情况放大成「元素不可见」。判据：这段动画结束后元素是否需要停在一个**非默认**的样子 —— 需要才用 `both`/`forwards`，不需要就用默认。
 
+## 4.129 可点的统计卡与表格行补上键盘可达性
+
+#### 4.129.1 立项：一轮「可点但不可聚焦」扫描
+
+这轮的起点不是设计稿，而是一条可自动化的判据：**视觉上读起来是按钮、键盘却
+到不了的节点**。扫描规则写死在 `scan_clickable.py` 里，条件全部取自计算样式：
+
+```
+在 main 里，满足下面全部条件的元素：
+  - getComputedStyle(el).cursor === 'pointer'
+  - 不是 svg 内部节点
+  - 自身不是 button / a / summary / label / select / input
+  - 自身没有 role 属性，也没有 tabindex
+  - 祖先链里没有 button / a / label / [role=button] / [tabindex]
+  - 不在 aria-hidden 子树里
+  - 尺寸至少 6×6
+```
+
+12 个页面跑下来：
+
+```
+运行概览   39     接入站点  960     账号运维   28     登录反代     0
+接入客户端  0     可用模型    0     监控与流水  0     调用历史     0
+签到中心    0     代理出口池  0     生态与账本  0     设置与调试   0
+```
+
+三个不为零的页面，去掉「父容器重复计数」后只剩三类真实控件：
+
+- **接入站点 960 条**全部来自一行 `<tr onClick={() => onInspect(r.id)}>`（每行
+  1049×63）。960 ≈ 当前页 50 行 × 每行 19 个内层节点 —— 也就是说真正的问题只
+  有「一张表整表不可键盘操作」这一件。
+- **账号运维 28 条**里，4 条是顶部四张 `StatCard`（256×96），其余是它们的
+  内层文本节点。
+- **运行概览 39 条**是 `rg-fluid-card` 与其内层 —— 但首页那 5 张指标卡
+  `KpiModule.tsx` L78/87/95/103/111 **都没有传 onClick**，所以这一页的命中
+  全是「元素上有 cursor:pointer 类名但不可点」的误报，实际无需处理。
+
+顺带复查了另一条常见缺口「图标按钮没有无障碍名」：
+
+```
+遍历 main 下 button / a / [role=button]，找 !textContent && !aria-label && !title
+→ 12 个页面全部 0
+```
+
+图标按钮的标签是完整的，这条不用补。
+
+#### 4.129.2 StatCard：只在真的可点时补语义
+
+改的是 `components/Controls.tsx` 的 `StatCard`。它原来的返回是一个裸 div：
+
+```tsx
+<div onClick={onClick} data-tone={tone} className={`apple-card rg-fluid-card …`}>
+```
+
+只要传了 `onClick`，这张卡就会变成 `cursor-pointer` + 悬停上浮 + 点击跳转 ——
+账号运维那四张是「点一下把分段控件切到对应的筛选」，用户早已当成按钮在用。
+但元素是 div，于是：Tab 永远跳过它，Enter / Space 也没反应，**这四张卡只能拿
+鼠标点**。
+
+修法是有条件地挂上按钮语义，而不是全部挂上：
+
+```tsx
+const interactive = typeof onClick === 'function';
+<div
+  onClick={onClick}
+  {...(interactive ? { role: 'button', tabIndex: 0, onKeyDown: … } : null)}
+  …
+>
+```
+
+`onKeyDown` 收三个 key 名（`Enter` / `' '` / `Spacebar`），并且 **Space 必须
+`preventDefault()`** —— 表格与卡片都活在可滚动容器里，不拦的话空格会顺手把页面
+往下翻一屏，用户会以为「点了之后页面自己跑了」。
+
+不传 `onClick` 的指标卡（首页 5 张、签到中心 4 张、生态与账本、监控与流水）
+保持原样：**它们本来就不是按钮，加了 tabIndex 只会在 Tab 序列里塞进一堆停不住
+的空档**，那是另一种无障碍伤害（键盘用户要按十几次 Tab 才能穿过一片不可交互的
+区域）。这条判据写进了代码注释。
+
+#### 4.129.3 表格行：补 tabIndex，但不加 role
+
+`components/CallsTable.tsx`（调用历史「点行展开详情」）与 `pages/Groups.tsx`
+（接入站点「点行打开右侧抽屉」）两处 `<tr onClick>` 都补了：
+
+```tsx
+<tr tabIndex={0} onKeyDown={(e) => { … e.preventDefault(); fn(); }} onClick={fn}>
+```
+
+**刻意没有加 `role="button"`。** 这一点与 StatCard 相反，理由是语义层级不同：
+`tr` 的正确角色是 `row`，一旦覆写成 `button`，读屏不会再播报「第 N 行，共 M 行」，
+表格的行列结构（row / cell 的对应关系）也会被切断 —— 用户拿到的是一个能按的
+按钮，却丢了整张表的坐标信息。两害相权，保留 row、只补可达性更划算。
+
+#### 4.129.4 焦点环：给 tr 单独一条内缩的规则
+
+这些行现在进了 Tab 序列，但 `index.css` 里那条通用规则覆盖不到它们：
+
+```css
+:where(button, [role='button'], a, input, select, textarea):focus-visible { … }
+```
+
+普通 `tr` 不在这个列表里。而且表格行外面就是 `.rg-fill-body` 这个滚动盒 ——
+外扩 2px 的 outline 会被它的 `overflow: auto` 裁掉（§4.127 在模块头里踩过同一
+个坑）。所以给「带 tabindex 的 tbody tr」单独一条，把环画在行**内侧**：
+
+```css
+tbody tr[tabindex]:focus-visible {
+  outline: 2px solid rgb(var(--c-accent) / 0.6);
+  outline-offset: -2px;
+  background-color: rgb(var(--c-elevated) / 0.7);
+}
+```
+
+选择器用 `[tabindex]` 而不是 `[tabindex='0']`：只要进了 Tab 序列就该看得见焦点。
+`offset: -2px` 让四边都落在行内部，滚动盒不会切掉任何一边。背景色同时给一层，
+是因为 63px 高的行里 2px 的环相对整行偏细，加底色才一眼能看出「当前行」。
+
+#### 4.129.5 实测与门禁
+
+全部用**真实键盘**（`iframe.focus()` + `browser.press({tabID, key})`，不用脚本
+`focus()` —— 那个不触发 `:focus-visible`，§4.127 已记录）：
+
+```
+账号运维  Tab 第 16~19 次依次落在四张统计卡上
+          role=button / tabindex=0 / :focus-visible true
+          outline 1.6px solid（DPR 1.25 下 2px 的换算）
+
+在四张卡上分别按 Enter：
+  *全部 → *在线 → *冷却中 … 最后一张按 Space → *已停用
+  与鼠标点卡的跳转行为完全一致
+
+第 4 张卡按 Space 时顺带量了 main>div 的 scrollTop：
+  按之前 0，按之后仍是 0 → preventDefault 生效，页面没有被空格带下去
+
+接入站点  tbody tr[tabindex] 共 50 行；第 1 行聚焦后
+          outline-offset -1.6px、背景 rgba(248,250,252,0.486)
+          截图确认蓝色环完整贴在行内侧，四边不缺口
+
+第 1 行按 Enter / 第 2 行按 Space：右侧详情抽屉都打开
+          rg-fill-body 的 scrollTop 前后都是 0
+```
+
+门禁：
+
+```
+npx tsc --noEmit   0 错误
+python chkbt.py    css block lines 77 .. 784 / issues 0 / total lines 1552（未变）
+npm run build      2254 modules / 6.57s
+                   CSS index-DuZSXVqi.css 91.68 kB (gzip 17.00)   §4.128 为 91.54
+                   JS  index-Dz4sHR84.js  390.64 kB (gzip 118.48)  §4.128 为 390.26
+                   icons 42.51 / grid 211.66 / charts 449.09 / react 0.06
+```
+
+两条方法论：
+
+1. **「可点但不可聚焦」可以用 cursor 反推。** 手型光标是开发者在声明「这里是
+   可交互的」，它和 tabindex / role 的不一致就是缺口所在。反过来也成立：给一张
+   不可点的卡挂 `cursor-pointer` 是噪声，会把这个判据糊掉。
+2. **补语义要看元素的原生角色。** StatCard 是 div（无角色 → 补 button 是对的）；
+   tr 是 row（有角色 → 只补可达性，别覆写）。判据是「改完之后读屏播报的那句话
+   有没有变差」，而不是「能不能按」。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
