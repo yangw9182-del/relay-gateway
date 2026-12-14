@@ -12012,6 +12012,108 @@ dark:bg-sky-400 dark:text-zinc-950 dark:hover:bg-sky-300
 - **`TitleBar` 的关闭按钮 hover** `hover:bg-rose-500 hover:text-white`：危险红
   上的白字。
 
+## 4.113 模块头分段控件文字被裁 1px
+
+审计按钮高度时（全站 346 处 button-ish 行 + 12 页运行时 offsetHeight 分组），本来
+以为问题是「按钮尺寸不统一」，量下去发现真正能确认为缺陷的只有一处：**文字被纵向
+裁掉 1px**。其余差异都是有语义的。
+
+#### 4.113.1 高度混乱的真实分布
+
+`desktop/src/**/*.tsx` 里 346 处 button-ish 行的尺寸签名：
+
+| 数量 | 签名 | 说明 |
+|---|---|---|
+| 211 | 无 | `<button>` 跨多行、className 在下一行，扫描抓不到，不是真的没尺寸 |
+| 92 | `py-1` | 调用方给 `btn-apple-*` 加的外挂微调（≈24px） |
+| 15 | `h-8` | 页头 / 大动作按钮（32px） |
+| 14 | `py-0.5` | 表格行内工具钮（≈19px） |
+| 8 | `h-6` | 纯图标小钮（24×24） |
+| 6 | `py-1.5` | 与 `btn-apple-*` 本体一致（≈31px） |
+
+`index.css` L482-500 的五个 `btn-apple-*` **本体全部 `py-1.5`**（≈31px），调用方用
+`py-1` / `py-0.5` 覆盖成更矮的尺寸。这不是「缺统一的尺寸体系」，而是**同一套按钮类
+在密集列表里被有意压矮** —— 表格行内、模块头工具条都需要比页头按钮小一档。
+所以这一层不改。
+
+12 页运行时 offsetHeight 分布里，几组看起来刺眼的差异也都有解释：
+
+- 账号运维 `23×100` / `25×100` / `35×100` 三档：分别是站名链接、换 Key 操作钮、
+  状态 chip，三种语义，不是同一对象。
+- 可用模型 `19×500`：模型名是 `font-mono font-semibold hover:text-sky-500` 的
+  **纯文字链接式按钮**，19px 是文本行高，不是按钮体积。
+- 代理出口池 `18×24`「保存」：同上，`hover:underline` 的文字链。
+- 设置与调试 `112×8`：8 张主题卡是**整卡可点的卡片式选择器**，不是按钮。
+
+#### 4.113.2 真正的缺陷：14.4px 的盒子装 15px 的文字
+
+模块头 `.rg-actions` 的高度写死 `--rg-ctl-h: 22px`（Overview.tsx L439）。里面的
+三类控件，内容盒高度差 2px：
+
+| 控件 | 源码内边距 | 内容盒 | 实测按钮 |
+|---|---|---|---|
+| 形态切换器 `ViewModeSwitch` | `ModuleViews.tsx:322` `p-[2px]` | 22−4−1.6 = **16.4** | 16.4 / scrollHeight 16 |
+| `.no-drag` 里的图标按钮 | `height: 100%` | 同上 **16.4** | 16.4 / 16 |
+| `SegmentedControl` | `Controls.tsx:37` `p-[3px]` | 22−6−1.6 = **14.4** | 14.4 / scrollHeight **15** |
+
+第三行的按钮 `line-height` 是 15px（12px 字号 × 1.25），装进 14.4px 的内容盒，
+`clientHeight` 只有 14 → **文字底部被裁 1px**，选中态的高亮底片也只有 14.4px 高。
+同一张卡右上角，时间分段钮（15m/30m/60m）明显比形态切换器扁一点。
+
+#### 4.113.3 修法：只对齐内边距
+
+```css
+/* Overview.tsx 内联样式，紧跟在 .rg-seg > button 规则之后 */
+.rg-dash .rg-actions .rg-seg {
+  padding: 2px;
+}
+```
+
+刻意不动的三样：
+
+- **22px 轨道高度**：改了会同时抬高一排里所有卡的头高，正文起点整体下移。
+- **字号**：`clamp(10px, 2.5cqi, 12px)` 已经是窄卡下限的权衡结果。
+- **页面级 `SegmentedControl`**：不在 `.rg-actions` 里，仍是 `p-[3px]` →
+  外框 33.6 / 按钮 26，这是页面里的正常尺寸。
+
+#### 4.113.4 验证
+
+- 运行概览三个分段钮：`14.4 / 15 / 14`（被裁）→ **`16.4 / 16 / 16`**，`clipped 0`。
+- 12 页全扫 `.rg-seg` 共 16 个：
+  - 只有运行概览那 1 个在模块头里 → `padding: 2px`、外框 22、按钮 16.4；
+  - 其余 11 页共 15 个都是页面级 → `padding: 3px`、外框 33.6、按钮 26，
+    全部 `clipped 0`（原来也没裁，因为页面里没有 22px 的父级高度约束）。
+- `npx tsc --noEmit` → 0 错误。
+- `chkbt.py` → `css block lines 77 .. 756 / issues 0 / total 1524`
+  （新增 8 行注释 + 1 条规则，块行尾 748 → 756，文件总行 1516 → 1524）。
+- `npm run build` → 2254 modules / 7.15s；CSS `index-Ct-jZ5sw.css` 83.52 kB
+  （gzip 15.73）；index JS `index-ChNpOc0h.js` 384.64 kB（gzip 116.87）；
+  icons 42.51 / grid 211.66 / charts 449.09 / react 0.06。
+
+#### 4.113.5 探针脚本失联的排查记录
+
+本轮 probe iframe 一度「白屏」：`document.body.innerText.length === 0`、
+`documentElement.outerHTML.length === 1100`（只剩 HTML 骨架）、`#root` 空。
+原因不是应用崩了 —— **主 frame 正常渲染 1701 字符**，probe 是 iframe 内嵌套的同源
+页面，React 在 iframe 里挂载较慢或 reload 时被 `location.reload()` 打断。
+
+处理流程（有效）：
+
+1. 先量主 frame（`frames` 里 `name !== 'probe'` 那个）确认应用本身正常；
+2. 删掉旧 probe，重新注入：
+
+```js
+const f = document.createElement('iframe');
+f.id = 'probe'; f.name = 'probe'; f.src = location.href;
+f.style.cssText = 'position:fixed;left:0;top:0;width:1340px;height:860px;'
+  + 'border:0;z-index:2147483647;background:#fff;transform:none';
+document.body.appendChild(f);
+```
+
+3. **等 9~11s 再 `frames()` 取新 id**（新 id 每次都变），然后再注入测量脚本
+   （脚本里还要再 `await new Promise(z=>setTimeout(z,2000))` 给导航渲染留时间）。
+
+改 `Overview.tsx` 的内联 CSS **必须 reload 主 frame**（HMR 不重算内联 `<style>`）。
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
