@@ -417,6 +417,21 @@ export default function App() {
      背景又退回一张平铺的纸。 */
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden text-ink">
+      {/* §4.136 跳过导航链接：全站 141 个可 Tab 元素，排在前面的标题栏 5 个图标按钮
+          加侧栏 12 个入口，纯键盘用户每换一页都要按 17 次 Tab 才够到内容。这条链接
+          平时用 .rg-skip 移到视口外，Tab 到它时滑回左上角；激活时把焦点送到 <main>。 */}
+      <a
+        href="#rg-main"
+        className="rg-skip"
+        onClick={(e) => {
+          e.preventDefault();
+          const el = document.getElementById('rg-main');
+          el?.focus();
+          el?.scrollIntoView({ block: 'start' });
+        }}
+      >
+        跳到主内容
+      </a>
       <TitleBar
         listen={stats?.settings?.listen || listenAddr}
         themeId={themeId}
@@ -444,7 +459,13 @@ export default function App() {
           onCycleTheme={cycleTheme}
         />
 
-        <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
+        <main
+          /* §4.136 `tabIndex={-1}` 让跳过链接能落焦（不放 tab 序列里），
+             id 是 skip-link 的 href 目标。 */
+          id="rg-main"
+          tabIndex={-1}
+          className="relative flex min-w-0 flex-1 flex-col overflow-hidden outline-none"
+        >
           {/* §4.89：滚动容器挂 ref，换页时把 scrollTop 归零（见 selectView）。
 
               §4.111：`scrollbar-gutter: stable`。实测 1340×860 下这个容器的

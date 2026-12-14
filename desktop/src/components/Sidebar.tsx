@@ -143,12 +143,23 @@ export function Sidebar({ view, onSelect, stats, listen, themeId, onCycleTheme }
               <span className="absolute bottom-2 left-0 top-2 w-[3px] rounded-r-full bg-sky-400" />
             </span>
           )}
-          {GROUPS.map((grp) => (
-            <div key={grp.title} className="mb-4">
+          {GROUPS.map((grp, gi) => (
+            /* §4.136 三个分组原来只是裸 `<div>` + 一行小字标题，读屏从「主导航」一路念
+               下去，听不出「控制中心」到「资源与签到」的换区。`role="group"` +
+               `aria-labelledby` 指向那行标题，读屏会念「控制中心 分组」。 */
+            <div
+              key={grp.title}
+              className="mb-4"
+              role="group"
+              aria-labelledby={`rg-navgrp-${gi}`}
+            >
             {/* §4.74 分组标题前加一条 2px 短竖线：三个分组之间原来只靠 8px 的行间距区分，
                 滚动时标题会淡进淡出，眼睛抓不住「换区」这个事件。竖线与激活态的左竖条
                 同色系但更淡，形成一套「区块—条目」两级标记。 */}
-            <div className="relative px-2.5 pb-1.5 pl-[11px] text-[10.5px] font-semibold uppercase tracking-wider text-muted/80">
+            <div
+              id={`rg-navgrp-${gi}`}
+              className="relative px-2.5 pb-1.5 pl-[11px] text-[10.5px] font-semibold uppercase tracking-wider text-muted/80"
+            >
               <span
                 aria-hidden
                 className="absolute left-0 top-[3px] h-[9px] w-[2px] rounded-full bg-sky-500/35 dark:bg-sky-400/35"
@@ -166,6 +177,9 @@ export function Sidebar({ view, onSelect, stats, listen, themeId, onCycleTheme }
                     ref={active ? activeRef : undefined}
                     type="button"
                     onClick={() => onSelect(it.key)}
+                    /* §4.136 激活项原来只有视觉色块 + 滑块，读屏听不出「你在哪一页」。
+                       aria-current="page" 是导航里表达「当前项」的标准属性。 */
+                    aria-current={active ? 'page' : undefined}
                     className={`group relative flex h-[36px] w-full items-center gap-2.5 rounded-[10px] px-2.5 text-left text-[13px] transition-[color,background-color] duration-150 active:scale-[0.985] ${
                       active
                         ? 'font-semibold text-ink dark:text-white'
