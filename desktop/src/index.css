@@ -932,28 +932,48 @@ html[data-glass='1'] .apple-card {
 }
 
 /* 全站悬停上浮（不只是首页）：卡片轻微抬起 + 阴影加深。
-   用独立的 `translate` 属性而不是 `transform`，这样不会覆盖卡片自身可能已有的 transform；
-   首页里的卡片由 FxCard 的 .fx-body 负责，这里用 :not() 排除，避免抬两层。 */
+   用独立的 `translate` / `scale` 属性而不是 `transform`，这样不会覆盖卡片
+   自身可能已有的 transform；首页里的卡片由 FxCard 的 .fx-body 负责，这里用
+   :not() 排除，避免抬两层。
+
+   §4.120：原来只有 `translate: 0 -2px`，没有缩放。首页卡片是 `-6px +
+   scale 1.008`（§4.73 的结论：-4px/1.004 在 60cm 外根本看不见），于是同一
+   套 UI 里首页的卡明显被指针吸起来、其余 11 个页面的卡几乎不动 —— 用户
+   「动效没体现出来」的一大半来自这里。现在提到 `-4px + scale 1.005`：
+   幅度有意小于首页（非首页卡排得更密、下层还常有表格，位移太大容易压到
+   相邻行），但已经越过感知阈值；阴影同步加深一档。 */
 html[data-fx='on'] .apple-card:not(.fx-layer *) {
   transition:
     box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1),
     border-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
-    translate 180ms cubic-bezier(0.22, 1, 0.36, 1);
+    translate 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    scale 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 @media (hover: hover) {
   html[data-fx='on'] .apple-card:hover:not(.fx-layer *) {
-    translate: 0 -2px;
+    translate: 0 -4px;
+    scale: 1.005;
     border-color: rgb(var(--c-accent) / 0.34);
     box-shadow:
-      0 12px 30px -14px rgba(0, 0, 0, 0.22),
-      0 2px 6px -2px rgba(0, 0, 0, 0.06);
+      0 18px 40px -18px rgba(0, 0, 0, 0.34),
+      0 4px 12px -4px rgba(0, 0, 0, 0.1);
+  }
+
+  /* 暗色主题下黑阴影几乎不可见（画布本身就是 #16 16 20），与 §4.73 对首页
+     卡片的处理保持一致：改成一圈青色薄雾光，既能看出「浮起」，也不会发灰。 */
+  html.dark[data-fx='on'] .apple-card:hover:not(.fx-layer *) {
+    box-shadow:
+      0 20px 44px -20px rgba(0, 0, 0, 0.7),
+      0 0 0 1px rgb(var(--c-accent) / 0.16),
+      0 6px 20px -12px rgb(var(--c-accent) / 0.24);
   }
 }
 
-/* 省电模式不做位移，只留边框/阴影，减少合成层重绘 */
+/* 省电模式不做位移与缩放，只留边框/阴影，减少合成层重绘 */
 html[data-power-save='1'] .apple-card:hover:not(.fx-layer *) {
   translate: none;
+  scale: none;
 }
 
 /* 极光底纹（Hero 卡片装饰）：三团低透明度渐变漂移，纯 transform 动画
