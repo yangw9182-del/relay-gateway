@@ -516,6 +516,72 @@ export const PRESETS: { id: PresetId; name: string; desc: string; modules: Modul
 ];
 
 /**
+ * §4.103：预设过滤后的空洞回填（first-fit 紧凑排布）。
+ *
+ * 为什么 RGL 自己的垂直压实不够：它只让每个块**向上滑到第一个障碍**为止，
+ * 而「控制总览」这类整行 12 栅格的块会把整张栅格横切成几段。被预设剔除的
+ * 模块原来占着半行，剩下的块滑不回去——实测运维视图里「流量趋势」独占一整行
+ * 却只有 7 栅格宽，右侧 5 栅格（约 446px）全是空白，而「健康度」被挡在
+ * 「控制总览」下面，只能和「站点分级」挤一行。
+ *
+ * 这里改成按「模板的规范顺序」做 shelf packing：块的先后不取当前坐标，
+ * 而是取默认布局里这个模板的位置（hero → kpi → traffic → health …），再逐块
+ * 找**最靠上、且最靠左**的空位放下，保持各自的 w/h 不变。
+ *
+ * 为什么不能按「当前 (y, x)」排序：第一版就是这么写的，结果出现坐标漂移 ——
+ * 运维视图先把 hero 压到 y=874，下一次切「全部模块」时再按当前坐标排序，
+ * hero 的排名已经变成倒数，于是它永远留在下方，来回切几次位置都不复原。
+ * 改用默认布局当顺序基准后，每一档预设的排布是**确定**的：同一个预设无论
+ * 从哪个状态切进来，坐标都一样。
+ * 只在「显示集合真的变了」的时候调用（见 applyPreset），单纯重复点同一个
+ * 预设不会动布局。
+ */
+function packLayout(
+  list: LayoutItem[],
+  cols: number,
+  rankOf: (key: string) => number
+): LayoutItem[] {
+  const order = [...list].sort(
+    (a, b) =>
+      rankOf(a.i) - rankOf(b.i) || a.y - b.y || a.x - b.x || a.i.localeCompare(b.i)
+  );
+  const rows: boolean[][] = [];
+  const isFree = (x: number, y: number, w: number, h: number) => {
+    for (let r = y; r < y + h; r += 1) {
+      const row = rows[r];
+      if (!row) continue;
+      for (let c = x; c < x + w; c += 1) if (row[c]) return false;
+    }
+    return true;
+  };
+  const occupy = (x: number, y: number, w: number, h: number) => {
+    for (let r = y; r < y + h; r += 1) {
+      const row = rows[r] || (rows[r] = new Array<boolean>(cols).fill(false));
+      for (let c = x; c < x + w; c += 1) row[c] = true;
+    }
+  };
+  return order.map((it) => {
+    const w = Math.max(1, Math.min(it.w, cols));
+    const h = Math.max(1, it.h);
+    let bx = 0;
+    let by = 0;
+    let found = false;
+    for (let y = 0; !found && y < 4096; y += 1) {
+      for (let x = 0; x + w <= cols; x += 1) {
+        if (isFree(x, y, w, h)) {
+          bx = x;
+          by = y;
+          found = true;
+          break;
+        }
+      }
+    }
+    occupy(bx, by, w, h);
+    return { ...it, x: bx, y: by, w, h };
+  });
+}
+
+/**
  * 切换预设：**只改「显示哪些模块」，不重排用户已经摆好的位置与尺寸**。
  *
  * 早先是 `base = defaultState()` 然后按预设过滤 —— 等于把用户拖过的每一块
@@ -523,6 +589,10 @@ export const PRESETS: { id: PresetId; name: string; desc: string; modules: Modul
  * 一点预设之前辛苦摆好的布局全没了，得重摆一遍。
  * 现在保留现有实例（key / 自定义标题 / 动效），保留它们在每个断点的
  * x/y/w/h；预设新增的模块从默认布局里取坐标，并接在所有内容下方。
+ *
+ * §4.103：但「保留坐标」在剔除模块后会留下补不回去的空洞（见 packLayout 的
+ * 注释）。所以当显示集合**确实发生变化**时，对剩下的块做一次 first-fit
+ * 重新堆叠：尺寸一个字节都不改，只改位置，顺序取模板的规范顺序。
  */
 export function applyPreset(preset: PresetId, current?: DashboardState): DashboardState {
   const p = PRESETS.find((x) => x.id === preset) || PRESETS[3];
@@ -549,6 +619,14 @@ export function applyPreset(preset: PresetId, current?: DashboardState): Dashboa
 
   const layouts: Layouts = {};
   const bps = Object.keys(BREAKPOINTS);
+  /* 显示集合是否真的变了：只有变了才重新堆叠，单纯重复点同一个预设不动布局。 */
+  const before = new Set(cur.instances.map((i) => i.key));
+  const changed = before.size !== instances.length || instances.some((i) => !before.has(i.key));
+  /* §4.103：排布顺序的基准取模板在 MODULES 里的位置（hero → kpi → traffic …），
+     不取当前坐标 —— 否则上一次预设压到下面的块会一直留在下面（坐标漂移）。
+     同一模板的多份副本带上实例后缀自然排在一起（`kpi` < `kpi-2`）。 */
+  const rank = new Map(MODULES.map((m, idx) => [m.id, idx]));
+  const rankOf = (key: string) => rank.get(idOfKey(key)) ?? 999;
   for (const bp of bps) {
     const kept = (cur.layouts[bp] || []).filter((it) => have.has(it.i)).map((it) => ({ ...it }));
     const keptKeys = new Set(kept.map((it) => it.i));
@@ -565,7 +643,9 @@ export function applyPreset(preset: PresetId, current?: DashboardState): Dashboa
       bottomY += item.h;
       kept.push(item);
     }
-    layouts[bp] = kept;
+    /* §4.103：过滤后回填空洞。尺寸不动，顺序取模板的规范顺序，只重算 x/y。 */
+    const cols = (COLS as Record<string, number>)[bp] ?? 12;
+    layouts[bp] = changed ? packLayout(kept, cols, rankOf) : kept;
   }
 
   const s: DashboardState = { instances, layouts };
