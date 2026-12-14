@@ -640,7 +640,7 @@ export function SettingsPage({
                       </thead>
                       <tbody>
                         {subKeys.map((k) => (
-                          <tr key={k.id} className="border-b border-hairline/40 transition last:border-b-0 hover:bg-elevated/55">
+                          <tr key={k.id} className="border-b border-hairline/40 transition-[background-color,opacity] last:border-b-0 hover:bg-elevated/55">
                             <td className="px-2.5 py-1.5">
                               <div className="font-medium text-ink">{k.name}</div>
                               <div className="font-mono text-[10.5px] text-muted">{k.masked}</div>

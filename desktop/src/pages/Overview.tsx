@@ -1252,7 +1252,7 @@ export function OverviewPage({
               type="button"
               onClick={() => usePreset(p.id)}
               title={p.desc}
-              className="rounded-lg border border-hairline/70 bg-elevated/70 px-2 py-1 text-[11.5px] font-medium text-muted transition hover:border-sky-400/50 hover:text-ink"
+              className="rounded-lg border border-hairline/70 bg-elevated/70 px-2 py-1 text-[11.5px] font-medium text-muted transition-[color,background-color,border-color] hover:border-sky-400/50 hover:text-ink"
             >
               {p.name}
             </button>
@@ -1261,7 +1261,7 @@ export function OverviewPage({
             type="button"
             onClick={() => setFxOpen(true)}
             title="逐块挑选动效（16 种，按功耗分级）"
-            className={`inline-flex h-[26px] items-center gap-1 rounded-lg border px-2 text-[11.5px] font-medium transition ${
+            className={`inline-flex h-[26px] items-center gap-1 rounded-lg border px-2 text-[11.5px] font-medium transition-[color,background-color,border-color,opacity,box-shadow,transform] ${
               fxOpen
                 ? 'border-sky-400/60 bg-sky-500/10 text-sky-600 dark:text-sky-400'
                 : 'border-hairline/70 bg-elevated/70 text-muted hover:border-sky-400/50 hover:text-ink'
@@ -1274,7 +1274,7 @@ export function OverviewPage({
             type="button"
             onClick={() => toggleFlag('locked')}
             title={dash.locked ? '解锁布局（可拖拽/缩放）' : '锁定布局（防止误碰）'}
-            className={`grid h-[26px] w-[26px] place-items-center rounded-lg border transition ${
+            className={`grid h-[26px] w-[26px] place-items-center rounded-lg border transition-[color,background-color,border-color,opacity,box-shadow,transform] ${
               dash.locked
                 ? 'border-amber-400/60 bg-amber-500/10 text-amber-600 dark:text-amber-400'
                 : 'border-hairline/70 bg-elevated/70 text-muted hover:text-ink'
@@ -1286,7 +1286,7 @@ export function OverviewPage({
             type="button"
             onClick={doReset}
             title="恢复默认布局"
-            className="grid h-[26px] w-[26px] place-items-center rounded-lg border border-hairline/70 bg-elevated/70 text-muted transition hover:text-ink"
+            className="grid h-[26px] w-[26px] place-items-center rounded-lg border border-hairline/70 bg-elevated/70 text-muted transition-[color,background-color,border-color,opacity,box-shadow,transform] hover:text-ink"
           >
             <RotateCcw size={12.5} />
           </button>
@@ -1362,7 +1362,7 @@ export function OverviewPage({
         <button
           type="button"
           onClick={() => setManageOpen((v) => !v)}
-          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition ${
+          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition-[color,background-color,border-color,opacity,box-shadow,transform] ${
             manageOpen
               ? 'border-sky-400/60 bg-sky-500/10 text-sky-600 dark:text-sky-400'
               : 'border-hairline/70 bg-elevated/70 text-muted hover:text-ink'
@@ -1415,7 +1415,7 @@ export function OverviewPage({
                       type="button"
                       onClick={() => onDuplicate(inst.key)}
                       title="复制这一块（形态一起带走）"
-                      className="grid h-5 w-5 place-items-center rounded text-muted transition hover:bg-elevated hover:text-ink"
+                      className="grid h-5 w-5 place-items-center rounded text-muted transition-[color,background-color,transform] hover:bg-elevated hover:text-ink"
                     >
                       <Copy size={11} />
                     </button>
@@ -1423,7 +1423,7 @@ export function OverviewPage({
                       type="button"
                       onClick={() => onRemove(inst.key)}
                       title="移除这一块"
-                      className="grid h-5 w-5 place-items-center rounded text-muted transition hover:bg-elevated hover:text-ink"
+                      className="grid h-5 w-5 place-items-center rounded text-muted transition-[color,background-color,transform] hover:bg-elevated hover:text-ink"
                     >
                       <X size={11} />
                     </button>
@@ -1449,7 +1449,7 @@ export function OverviewPage({
                     key={m.id}
                     type="button"
                     onClick={() => onAdd(m.id)}
-                    className={`group/card flex items-start gap-2 rounded-xl border px-2.5 py-1.5 text-left transition ${
+                    className={`group/card flex items-start gap-2 rounded-xl border px-2.5 py-1.5 text-left transition-[color,background-color,border-color,opacity,box-shadow,transform] ${
                       n > 0
                         ? 'border-hairline/60 bg-elevated/50 hover:border-sky-400/50'
                         : 'border-hairline/50 bg-elevated/30 hover:border-sky-400/50 hover:bg-elevated/60'

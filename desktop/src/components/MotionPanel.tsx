@@ -91,7 +91,7 @@ export function MotionSettingsCard({ onToast }: { onToast: (msg: string, kind?: 
           <button
             type="button"
             onClick={() => setAdvanced((v) => !v)}
-            className="rounded-md px-1.5 py-0.5 text-[11px] text-muted transition hover:bg-elevated hover:text-ink"
+            className="rounded-md px-1.5 py-0.5 text-[11px] text-muted transition-[color,background-color,transform] hover:bg-elevated hover:text-ink"
           >
             {advanced ? '收起' : '全部 16 项'}
           </button>
@@ -107,7 +107,7 @@ export function MotionSettingsCard({ onToast }: { onToast: (msg: string, kind?: 
                 type="button"
                 onClick={() => toggleDefault(f.id)}
                 title={f.desc + (muted ? '（省电模式下不会运行）' : '')}
-                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11.5px] transition ${
+                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11.5px] transition-[color,background-color,border-color,opacity,box-shadow,transform] ${
                   on
                     ? 'border-sky-400/60 bg-sky-500/10 font-medium text-sky-600 dark:text-sky-400'
                     : 'border-hairline/70 bg-elevated/60 text-muted hover:text-ink'

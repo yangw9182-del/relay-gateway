@@ -120,7 +120,7 @@ export function HotModule({ ctx, mode }: { ctx: OverviewCtx; mode?: 'hot' | 'sit
                 key={g.id}
                 type="button"
                 onClick={() => onInspect(g.id)}
-                className="flex w-full items-center gap-2 rounded-xl px-1.5 py-2 text-left transition hover:bg-elevated/70"
+                className="flex w-full items-center gap-2 rounded-xl px-1.5 py-2 text-left transition-[color,background-color,border-color,opacity,box-shadow,transform] hover:bg-elevated/70"
               >
                 <span
                   className={`h-2 w-2 shrink-0 rounded-full ${

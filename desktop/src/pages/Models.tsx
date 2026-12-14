@@ -200,7 +200,7 @@ export function ModelsPage({
                   return (
                     <tr
                       key={r.key || r.model}
-                      className="border-b border-hairline/45 transition last:border-b-0 hover:bg-elevated/55"
+                      className="border-b border-hairline/45 transition-[background-color,opacity] last:border-b-0 hover:bg-elevated/55"
                     >
                       <td className="max-w-[248px] px-3 py-2.5">
                         <div className="flex items-center gap-1.5">
@@ -215,7 +215,7 @@ export function ModelsPage({
                             {copiedId === id ? (
                               <Check size={12} className="text-emerald-500" />
                             ) : (
-                              <Copy size={11.5} className="opacity-0 transition group-hover:opacity-70" />
+                              <Copy size={11.5} className="opacity-0 transition-opacity group-hover:opacity-70" />
                             )}
                           </button>
                           {isExposed && <Pill tone="purple">精选</Pill>}

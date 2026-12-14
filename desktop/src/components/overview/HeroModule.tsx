@@ -23,7 +23,7 @@ export function HeroModule({ ctx }: { ctx: OverviewCtx }) {
   return (
     <div className="apple-card rg-hero-card group relative flex h-full flex-col overflow-hidden">
       <div className="drag-handle flex shrink-0 cursor-grab items-center justify-between gap-2 px-3 py-1.5 active:cursor-grabbing">
-        <GripVertical size={13} className="shrink-0 text-muted/25 transition group-hover:text-muted/70" />
+        <GripVertical size={13} className="shrink-0 text-muted/25 transition-[color,background-color,border-color,opacity,box-shadow,transform] group-hover:text-muted/70" />
         {/* 这组按钮原来是 shrink-0：卡片被拖窄到一个标题都放不下时，按钮组会
             顶出卡片右边界（父级 overflow-hidden 直接切掉一半图标）。
             改成可收缩 + min-w-0，窄卡下按钮先让位，而不是把布局顶破。 */}
@@ -33,7 +33,7 @@ export function HeroModule({ ctx }: { ctx: OverviewCtx }) {
               type="button"
               onClick={scope.duplicate}
               title="复制这一块（形态一起带走）"
-              className="grid h-6 w-6 place-items-center rounded-md text-muted/50 opacity-0 transition hover:bg-elevated hover:text-ink group-hover:opacity-100"
+              className="grid h-6 w-6 place-items-center rounded-md text-muted/50 opacity-0 transition-[color,background-color,border-color,opacity,box-shadow,transform] hover:bg-elevated hover:text-ink group-hover:opacity-100"
             >
               <CopyPlus size={13} />
             </button>
@@ -43,7 +43,7 @@ export function HeroModule({ ctx }: { ctx: OverviewCtx }) {
               type="button"
               onClick={scope.remove}
               title="移除这一块（可从「模块管理」加回来）"
-              className="grid h-6 w-6 place-items-center rounded-md text-muted/50 transition hover:bg-elevated hover:text-ink"
+              className="grid h-6 w-6 place-items-center rounded-md text-muted/50 transition-[color,background-color,border-color,opacity,box-shadow,transform] hover:bg-elevated hover:text-ink"
             >
               <X size={13} />
             </button>

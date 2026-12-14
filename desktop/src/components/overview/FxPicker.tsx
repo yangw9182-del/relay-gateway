@@ -104,7 +104,7 @@ export function FxPicker({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-md px-2 py-0.5 text-[11.5px] text-muted transition hover:bg-elevated hover:text-ink"
+            className="rounded-md px-2 py-0.5 text-[11.5px] text-muted transition-[color,background-color,transform] hover:bg-elevated hover:text-ink"
           >
             关闭
           </button>
@@ -121,7 +121,7 @@ export function FxPicker({
                   key={i.key}
                   type="button"
                   onClick={() => setTarget(i.key)}
-                  className={`rounded-lg border px-2 py-1 text-[11.5px] transition ${
+                  className={`rounded-lg border px-2 py-1 text-[11.5px] transition-[color,background-color,border-color,opacity,box-shadow,transform] ${
                     on
                       ? 'border-sky-400/70 bg-sky-500/10 font-semibold text-sky-600 dark:text-sky-400'
                       : 'border-hairline/70 bg-elevated/60 text-muted hover:text-ink'
@@ -141,7 +141,7 @@ export function FxPicker({
             <button
               type="button"
               onClick={() => onSetFx(inst.key, undefined)}
-              className="rounded-md px-1.5 py-0.5 transition hover:bg-elevated hover:text-ink"
+              className="rounded-md px-1.5 py-0.5 transition-[color,background-color,border-color,opacity,box-shadow,transform] hover:bg-elevated hover:text-ink"
             >
               恢复默认
             </button>
@@ -155,7 +155,7 @@ export function FxPicker({
                 type="button"
                 title={p.desc}
                 onClick={() => onSetFx(inst.key, p.fx)}
-                className="rounded-lg border border-hairline/70 bg-elevated/60 px-2 py-0.5 text-[11px] font-medium text-muted transition hover:border-sky-400/50 hover:bg-sky-500/[0.06] hover:text-sky-600 dark:hover:text-sky-400"
+                className="rounded-lg border border-hairline/70 bg-elevated/60 px-2 py-0.5 text-[11px] font-medium text-muted transition-[color,background-color,border-color] hover:border-sky-400/50 hover:bg-sky-500/[0.06] hover:text-sky-600 dark:hover:text-sky-400"
               >
                 {p.name}
               </button>
@@ -167,7 +167,7 @@ export function FxPicker({
                 const src = (inst.fx ?? chosen).slice();
                 instances.forEach((i) => onSetFx(i.key, src.length ? src : undefined));
               }}
-              className="ml-auto rounded-lg border border-sky-400/50 bg-sky-500/[0.08] px-2 py-0.5 text-[11px] font-semibold text-sky-600 transition hover:bg-sky-500/[0.14] dark:text-sky-400"
+              className="ml-auto rounded-lg border border-sky-400/50 bg-sky-500/[0.08] px-2 py-0.5 text-[11px] font-semibold text-sky-600 transition-[color,background-color,border-color,opacity,box-shadow,transform] hover:bg-sky-500/[0.14] dark:text-sky-400"
             >
               套用到全部
             </button>
@@ -184,7 +184,7 @@ export function FxPicker({
                   type="button"
                   onClick={() => toggle(f.id)}
                   title={f.desc}
-                  className={`flex items-start gap-1.5 rounded-xl border px-2 py-1.5 text-left transition ${
+                  className={`flex items-start gap-1.5 rounded-xl border px-2 py-1.5 text-left transition-[color,background-color,border-color,opacity,box-shadow,transform] ${
                     on
                       ? 'border-sky-400/60 bg-sky-500/[0.07]'
                       : 'border-hairline/60 bg-elevated/40 hover:border-sky-400/40 hover:bg-elevated/70'

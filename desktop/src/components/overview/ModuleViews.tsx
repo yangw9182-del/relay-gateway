@@ -330,7 +330,7 @@ export function ViewModeSwitch({
             title={m.label}
             aria-label={m.label}
             onClick={() => onChange(m.id)}
-            className={`grid h-[22px] w-[24px] place-items-center rounded-[7px] transition ${
+            className={`grid h-[22px] w-[24px] place-items-center rounded-[7px] transition-[color,background-color,border-color,opacity,box-shadow,transform] ${
               on
                 ? 'bg-surface text-ink shadow-sm ring-1 ring-black/[0.05] dark:ring-white/[0.08]'
                 : 'text-muted/70 hover:text-ink'

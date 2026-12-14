@@ -106,7 +106,7 @@ export function TitleBar({
             onMouseDown={(e) => e.stopPropagation()}
             onClick={copyEndpoint}
             title="点击复制 OpenAI 兼容接口地址"
-            className="hidden items-center gap-1.5 rounded-full border border-hairline/80 bg-elevated/80 px-2.5 py-0.5 text-[11px] font-medium text-muted transition hover:border-sky-400/50 hover:text-ink sm:inline-flex"
+            className="hidden items-center gap-1.5 rounded-full border border-hairline/80 bg-elevated/80 px-2.5 py-0.5 text-[11px] font-medium text-muted transition-[color,background-color,border-color] hover:border-sky-400/50 hover:text-ink sm:inline-flex"
           >
             {/* §4.122：这颗点是「已连上」的静态事实，不需要一直闪。原来挂
                 `animate-pulse`（2000ms infinite），是全站唯一一个在所有 12 个
@@ -149,7 +149,7 @@ export function TitleBar({
             type="button"
             onClick={onOpenPalette}
             title="命令面板 (⌘K)"
-            className="grid h-[29px] w-[29px] place-items-center rounded-[8px] text-muted transition hover:bg-elevated hover:text-ink active:scale-95"
+            className="grid h-[29px] w-[29px] place-items-center rounded-[8px] text-muted transition-[color,background-color,transform] hover:bg-elevated hover:text-ink active:scale-95"
           >
             <Command size={14} />
           </button>
@@ -157,7 +157,7 @@ export function TitleBar({
             type="button"
             onClick={onReload}
             title="热重载配置 (⇧⌘R)"
-            className="grid h-[29px] w-[29px] place-items-center rounded-[8px] text-muted transition hover:bg-elevated hover:text-ink active:scale-95"
+            className="grid h-[29px] w-[29px] place-items-center rounded-[8px] text-muted transition-[color,background-color,transform] hover:bg-elevated hover:text-ink active:scale-95"
           >
             <RefreshCw size={14} className={reloading ? 'animate-spin text-sky-500' : ''} />
           </button>
@@ -165,7 +165,7 @@ export function TitleBar({
             type="button"
             onClick={onCycleTheme}
             title={`切换外观主题：当前「${themeDef.name}」(⌥T)`}
-            className="flex h-[29px] items-center gap-1.5 rounded-[8px] px-2 text-[11.5px] font-medium text-muted transition hover:bg-elevated hover:text-ink active:scale-95"
+            className="flex h-[29px] items-center gap-1.5 rounded-[8px] px-2 text-[11.5px] font-medium text-muted transition-[color,background-color,transform] hover:bg-elevated hover:text-ink active:scale-95"
           >
             <Palette size={13.5} />
             <span className="hidden md:inline">{themeDef.name}</span>
@@ -174,7 +174,7 @@ export function TitleBar({
             type="button"
             onClick={onAskKey}
             title="设置网关入口密钥"
-            className="grid h-[29px] w-[29px] place-items-center rounded-[8px] text-muted transition hover:bg-elevated hover:text-ink active:scale-95"
+            className="grid h-[29px] w-[29px] place-items-center rounded-[8px] text-muted transition-[color,background-color,transform] hover:bg-elevated hover:text-ink active:scale-95"
           >
             <KeyRound size={14} />
           </button>
@@ -183,7 +183,7 @@ export function TitleBar({
               type="button"
               onClick={onEnterMini}
               title="切换精简悬浮窗（置顶小窗）"
-              className="grid h-[29px] w-[29px] place-items-center rounded-[8px] text-muted transition hover:bg-elevated hover:text-sky-500 active:scale-95"
+              className="grid h-[29px] w-[29px] place-items-center rounded-[8px] text-muted transition-[color,background-color,transform] hover:bg-elevated hover:text-sky-500 active:scale-95"
             >
               <PictureInPicture2 size={14} />
             </button>
@@ -200,7 +200,7 @@ export function TitleBar({
             onClick={() => void minimizeToTray()}
             title="最小化到托盘"
             aria-label="最小化到托盘"
-            className="grid h-8 w-9 place-items-center rounded-[7px] text-muted transition hover:bg-elevated hover:text-ink active:scale-90"
+            className="grid h-8 w-9 place-items-center rounded-[7px] text-muted transition-[color,background-color,transform] hover:bg-elevated hover:text-ink active:scale-90"
           >
             <Minus size={14} />
           </button>
@@ -209,7 +209,7 @@ export function TitleBar({
             onClick={() => void handleToggleMax()}
             title={maximized ? '向下还原' : '最大化'}
             aria-label={maximized ? '向下还原' : '最大化'}
-            className="grid h-8 w-9 place-items-center rounded-[7px] text-muted transition hover:bg-elevated hover:text-ink active:scale-90"
+            className="grid h-8 w-9 place-items-center rounded-[7px] text-muted transition-[color,background-color,transform] hover:bg-elevated hover:text-ink active:scale-90"
           >
             <Square size={12} />
           </button>
@@ -218,7 +218,7 @@ export function TitleBar({
             onClick={() => setShowClose(true)}
             title="关闭窗口"
             aria-label="关闭窗口"
-            className="grid h-8 w-9 place-items-center rounded-[7px] text-muted transition hover:bg-rose-500 hover:text-white active:scale-90"
+            className="grid h-8 w-9 place-items-center rounded-[7px] text-muted transition-[color,background-color,transform] hover:bg-rose-500 hover:text-white active:scale-90"
           >
             <X size={14} />
           </button>

@@ -92,7 +92,7 @@ export function OpsModule({ ctx }: { ctx: OverviewCtx }) {
               type="button"
               onClick={() => run(a)}
               aria-pressed={a.confirm ? isArmed : undefined}
-              className={`ops-btn flex items-center gap-2.5 rounded-xl border px-2.5 py-2 text-left transition active:scale-[0.98] ${
+              className={`ops-btn flex items-center gap-2.5 rounded-xl border px-2.5 py-2 text-left transition-[color,background-color,border-color,opacity,box-shadow,transform] active:scale-[0.98] ${
                 isArmed
                   ? 'border-rose-500/50 bg-rose-500/10'
                   : 'border-hairline/65 bg-elevated/60 hover:border-sky-400/40 hover:bg-elevated'

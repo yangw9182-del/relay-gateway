@@ -75,7 +75,7 @@ export function EditableTitle({
             setEditing(true);
           }}
           title="重命名这一块"
-          className="rg-hoverbtn grid h-4 w-4 shrink-0 place-items-center rounded text-muted/40 opacity-0 transition hover:text-ink group-hover:opacity-100"
+          className="rg-hoverbtn grid h-4 w-4 shrink-0 place-items-center rounded text-muted/40 opacity-0 transition-[color,background-color,border-color,opacity,box-shadow,transform] hover:text-ink group-hover:opacity-100"
         >
           <Pencil size={10.5} />
         </button>
@@ -124,7 +124,7 @@ export function ModuleShell({
         <div className="flex min-w-0 flex-1 items-center gap-1">
           <GripVertical
             size={13}
-            className="shrink-0 text-muted/35 transition group-hover:text-muted/80"
+            className="shrink-0 text-muted/35 transition-[color,background-color,border-color,opacity,box-shadow,transform] group-hover:text-muted/80"
           />
           {/* 副标题与标题**同一行**（尾随、可截断）。
               早先是 block 堆叠，于是「有副标题」的卡片第一行 28px、「没有」的只有 16px，
@@ -148,7 +148,7 @@ export function ModuleShell({
                  窄卡里头部本来就排不下一行，它会把这一行顶成两行、自己还被
                  「移除」按钮盖住（两个按钮落在同一个 x，后者在 DOM 里更靠后 →
                  永远点不到复制）。`useGridStyles()` 的容器查询在 <360px 收掉它。 */
-              className="rg-hoverbtn rg-iconbtn grid h-6 w-6 place-items-center rounded-md text-muted/50 opacity-0 transition hover:bg-elevated hover:text-ink group-hover:opacity-100"
+              className="rg-hoverbtn rg-iconbtn grid h-6 w-6 place-items-center rounded-md text-muted/50 opacity-0 transition-[color,background-color,border-color,opacity,box-shadow,transform] hover:bg-elevated hover:text-ink group-hover:opacity-100"
             >
               <CopyPlus size={13} />
             </button>
@@ -158,7 +158,7 @@ export function ModuleShell({
               type="button"
               onClick={hide}
               title="移除这一块（可从「模块管理」加回来）"
-              className="rg-iconbtn grid h-6 w-6 place-items-center rounded-md text-muted/50 transition hover:bg-elevated hover:text-ink"
+              className="rg-iconbtn grid h-6 w-6 place-items-center rounded-md text-muted/50 transition-[color,background-color,border-color,opacity,box-shadow,transform] hover:bg-elevated hover:text-ink"
             >
               <X size={13} />
             </button>
@@ -198,7 +198,7 @@ export function CopyChip({
       title={`点击复制${label}`}
       className={
         className ||
-        'inline-flex items-center gap-1.5 rounded-md border border-hairline/80 bg-elevated/80 px-2 py-0.5 font-mono rg-t-md text-ink transition hover:border-sky-400/60'
+        'inline-flex items-center gap-1.5 rounded-md border border-hairline/80 bg-elevated/80 px-2 py-0.5 font-mono rg-t-md text-ink transition-[color,background-color,border-color] hover:border-sky-400/60'
       }
     >
       {children}

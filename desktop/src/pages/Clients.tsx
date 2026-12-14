@@ -149,7 +149,7 @@ export function ClientsPage({
                          图标同步提到 13px，视觉大小不变但热区翻了一倍。 */
                       title="复制接入地址"
                       aria-label="复制接入地址"
-                      className="grid h-6 w-6 shrink-0 place-items-center rounded-md text-muted transition hover:bg-elevated hover:text-ink"
+                      className="grid h-6 w-6 shrink-0 place-items-center rounded-md text-muted transition-[color,background-color,transform] hover:bg-elevated hover:text-ink"
                     >
                       <Copy className="h-3.5 w-3.5" />
                     </button>

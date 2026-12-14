@@ -359,7 +359,7 @@ export function AccountsPage({
                   return (
                     <tr
                       key={k}
-                      className={`border-b border-hairline/45 transition last:border-b-0 hover:bg-elevated/55 ${
+                      className={`border-b border-hairline/45 transition-[background-color,opacity] last:border-b-0 hover:bg-elevated/55 ${
                         r.enabled ? '' : 'opacity-65'
                       }`}
                     >
@@ -418,7 +418,7 @@ export function AccountsPage({
                               {r.cool_left_s > 0 && ` · 冷却 ${r.cool_left_s}s`}
                             </div>
                           </div>
-                          <ChevronRight size={13} className="shrink-0 opacity-0 transition group-hover:opacity-70" />
+                          <ChevronRight size={13} className="shrink-0 opacity-0 transition-opacity group-hover:opacity-70" />
                         </button>
                       </td>
                       <td className="px-2.5 py-2">

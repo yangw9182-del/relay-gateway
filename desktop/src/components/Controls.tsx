@@ -132,7 +132,7 @@ export function AppleCheckbox({
         className="sr-only"
       />
       <span
-        className={`grid h-4 w-4 place-items-center rounded-[5px] border transition ${
+        className={`grid h-4 w-4 place-items-center rounded-[5px] border transition-[color,background-color,border-color] ${
           checked
             ? 'border-zinc-900 bg-zinc-900 text-white dark:border-sky-400 dark:bg-sky-400 dark:text-zinc-950'
             : 'border-hairline bg-surface'

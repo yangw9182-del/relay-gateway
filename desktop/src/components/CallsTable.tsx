@@ -110,7 +110,7 @@ export function CallsTable({
             <Fragment key={rowKey}>
               <tr
                 onClick={() => setExpandedKey(expanded ? null : rowKey)}
-                className={`cursor-pointer border-b border-hairline/45 transition last:border-b-0 hover:bg-elevated/70 ${
+                className={`cursor-pointer border-b border-hairline/45 transition-[background-color,opacity] last:border-b-0 hover:bg-elevated/70 ${
                   expanded ? 'bg-elevated/60' : ''
                 }`}
               >

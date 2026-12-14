@@ -470,7 +470,7 @@ export function SubscriptionsPage({
                           title="立即刷新 Token"
                           aria-label="立即刷新 Token"
                           onClick={() => void handleRefreshAccount(p.id, a.id)}
-                          className="grid h-6 w-6 shrink-0 place-items-center rounded-md text-muted transition hover:bg-elevated hover:text-ink"
+                          className="grid h-6 w-6 shrink-0 place-items-center rounded-md text-muted transition-[color,background-color,transform] hover:bg-elevated hover:text-ink"
                         >
                           <RefreshCw className="h-3.5 w-3.5" />
                         </button>
@@ -483,7 +483,7 @@ export function SubscriptionsPage({
                         armedLabel="确认"
                         icon={<Trash2 className="h-3.5 w-3.5" />}
                         onConfirm={() => void handleDeleteAccount(p.id, a.id)}
-                        className="grid h-6 min-w-6 shrink-0 place-items-center rounded-md px-1 text-muted transition hover:bg-elevated hover:text-rose-500"
+                        className="grid h-6 min-w-6 shrink-0 place-items-center rounded-md px-1 text-muted transition-[color,background-color,border-color,opacity,box-shadow,transform] hover:bg-elevated hover:text-rose-500"
                       />
                     </div>
                   </div>

@@ -115,7 +115,7 @@ export function MiniHud({
             type="button"
             onClick={() => void minimizeToTray()}
             title="收进系统托盘"
-            className="grid h-6 w-6 place-items-center rounded-md text-muted transition hover:bg-elevated hover:text-ink"
+            className="grid h-6 w-6 place-items-center rounded-md text-muted transition-[color,background-color,transform] hover:bg-elevated hover:text-ink"
           >
             <Minus size={12.5} />
           </button>
@@ -123,7 +123,7 @@ export function MiniHud({
             type="button"
             onClick={onRestore}
             title="还原为主界面"
-            className="inline-flex h-6 items-center gap-1 rounded-md bg-elevated px-2 text-[11px] font-medium text-ink transition hover:bg-sky-500 hover:text-white"
+            className="inline-flex h-6 items-center gap-1 rounded-md bg-elevated px-2 text-[11px] font-medium text-ink transition-[color,background-color,border-color,opacity,box-shadow,transform] hover:bg-sky-500 hover:text-white"
           >
             <Maximize2 size={11} />
             展开
@@ -139,7 +139,7 @@ export function MiniHud({
             onRestore();
             onOpenView('overview');
           }}
-          className="rounded-xl border border-hairline/75 bg-surface px-2.5 py-2 text-left transition hover:border-sky-400/50"
+          className="rounded-xl border border-hairline/75 bg-surface px-2.5 py-2 text-left transition-[color,background-color,border-color,opacity,box-shadow,transform] hover:border-sky-400/50"
         >
           <div className="text-[10px] font-medium text-muted">可用站点</div>
           <div className="mt-0.5 font-mono text-[15px] font-bold tabular-nums text-emerald-500">
@@ -154,7 +154,7 @@ export function MiniHud({
             onRestore();
             onOpenView('pool');
           }}
-          className="rounded-xl border border-hairline/75 bg-surface px-2.5 py-2 text-left transition hover:border-sky-400/50"
+          className="rounded-xl border border-hairline/75 bg-surface px-2.5 py-2 text-left transition-[color,background-color,border-color,opacity,box-shadow,transform] hover:border-sky-400/50"
         >
           <div className="flex items-center justify-between text-[10px] font-medium text-muted">
             <span>出口池</span>
@@ -172,7 +172,7 @@ export function MiniHud({
             onRestore();
             onOpenView('checkin');
           }}
-          className="rounded-xl border border-hairline/75 bg-surface px-2.5 py-2 text-left transition hover:border-sky-400/50"
+          className="rounded-xl border border-hairline/75 bg-surface px-2.5 py-2 text-left transition-[color,background-color,border-color,opacity,box-shadow,transform] hover:border-sky-400/50"
         >
           <div className="text-[10px] font-medium text-muted">今日签到</div>
           <div className="mt-0.5 font-mono text-[15px] font-bold tabular-nums text-violet-500">

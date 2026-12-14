@@ -175,7 +175,7 @@ export function Sidebar({ view, onSelect, stats, listen, themeId, onCycleTheme }
                     <Icon
                       size={16}
                       strokeWidth={active ? 2.1 : 1.8}
-                      className={`shrink-0 transition ${active ? 'text-sky-500 dark:text-sky-400' : 'opacity-80 group-hover:opacity-100'}`}
+                      className={`shrink-0 transition-[color,background-color,border-color,opacity,box-shadow,transform] ${active ? 'text-sky-500 dark:text-sky-400' : 'opacity-80 group-hover:opacity-100'}`}
                     />
                     <span className="flex-1 truncate">{it.label}</span>
                     {badge !== '' && (
