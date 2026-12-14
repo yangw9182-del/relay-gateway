@@ -14887,6 +14887,152 @@ npm run build        2254 modules / 9.78s
 
 改动面：2 个文件，43 insertions / 5 deletions。
 
+## 4.135 分段控件补分组语义与选中态
+
+#### 4.135.1 立项：查「有没有名字」漏了它
+
+§4.131 到 §4.133 三轮都在补无障碍名，判据是「这个控件念出来是什么」。
+三轮下来 select 21/21、switch 119/119、checkbox 113/113、输入框 50/50，
+数字很好看 —— 但 `SegmentedControl` 从头到尾没进过名单。
+
+原因很朴素：它的按钮**每一颗都有文字**，扫描器按「有没有 accname」
+判，全部通过。可是读屏实际听到的是：
+
+```
+全部 按钮 / 在线 按钮 / 冷却中 按钮 / 异常 按钮 / 已停止 按钮
+```
+
+三件事全都丢了：这一组是干什么的、这是一组互斥选项、现在选中的是哪个。
+用户只能靠视觉上那块浮起的滑块判断 —— 读屏用户完全拿不到。
+
+这是「有名字」和「有意义」的差别。名字只说得出「我叫什么」，说不了
+「我在一组里排第几、谁被选中」。
+
+#### 4.135.2 为什么不用 role="tablist" / role="tab"
+
+第一反应是页签语义，因为分段控件长得就像页签。但页签不是「一组按钮」，
+它是一套有契约的控件：
+
+- `role="tab"` 必须配 `role="tabpanel"`，用 `aria-controls` 指过去；
+- 选中态要用 `aria-selected`，不是 `aria-pressed`；
+- 键盘要支持 ←/→ 在页签间漫游，Home/End 跳首尾，Tab 只停在选中那一个上。
+
+而这 20 处的实际用途，多数是「筛选 / 切视图」。面板内容并不总跟按钮
+一一对应 —— 比如账号运维的「全部 / 在线 / 冷却中 / 异常 / 已停止」只是
+过滤同一张表的行，根本不存在五个面板。
+
+硬套 tab 的后果是：读屏报「页签 1/5」，用户按 ←/→ 没反应，想找
+`aria-controls` 指向的面板也找不到。这比没有语义更糟 —— 它在说谎。
+
+所以用最保守的一对：
+
+```tsx
+<div role="group" aria-label={ariaLabel} ...>
+  <button aria-pressed={active} ...>{opt.label}</button>
+```
+
+`role="group"` 只说「这是一组」，`aria-pressed` 只说「我按下了没」。
+两者都是 ARIA 里语义最窄、最不容易说错的表达。读屏串变成：
+
+```
+账号状态筛选，分组
+全部，切换按钮，未按下
+在线，切换按钮，已按下
+冷却中，切换按钮，未按下
+```
+
+#### 4.135.3 改动：组件加一个可选 prop，20 处各传一个名字
+
+`components/Controls.tsx`：
+
+1. props 加 `ariaLabel?: string`（带决策注释，把上面那段「为什么不用 tab」
+   写进代码，避免下次有人「顺手改成 tablist」）；
+2. 外层 `div` 加 `role="group"` 与 `aria-label={ariaLabel}`；
+3. 每个按钮加 `aria-pressed={active}` —— `const active = opt.value === value`
+   原本就有，直接复用，不需要新状态。
+
+不传 `ariaLabel` 时 `aria-label={undefined}` 不渲染该属性，仍是一个合法的
+无名分组，不会破坏既有用法。
+
+20 处各传的分组名，全部取自同一张卡 / 同一行的可见中文，没有新造词：
+
+| 位置 | 分组名 | 选项 |
+| --- | --- | --- |
+| 运行概览 `TrafficModule.tsx:60` | 吞吐统计时间窗 | 15m / 30m / 60m |
+| 接入站点 `Groups.tsx:132` | 站点层级筛选 | 全部 / 快池 / 普通 / 慢池 / 未分组 |
+| 接入站点 `Groups.tsx:162` | 新增站点层级 | 快池 / 普通 / 慢池 |
+| 账号运维 `Accounts.tsx:287` | 账号状态筛选 | 全部 / 在线 / 冷却中 / 异常 / 已停止 |
+| 账号运维 `Accounts.tsx:301` | 站点层级筛选 | 全部层级 / 快池 / 普通 / 慢池 |
+| 可用模型 `Models.tsx:157` | 模型系列筛选 | FAMILIES |
+| 监控与流水 `Logs.tsx:205` | 统计时间窗 | 1h / 3h / 1d / 3d / 7d / 30d |
+| 监控与流水 `Logs.tsx:218` | 监控视图切换 | 矩阵 / Token 趋势 / 实时流水 |
+| 监控与流水 `Logs.tsx:477` | 调用结果筛选 | 全部 / 成功 / 失败 |
+| 调用历史 `CallHistory.tsx:334` | 时间范围 | 全部 / 1 小时 / 24 小时 / 7 天 |
+| 签到中心 `Checkin.tsx:653` | 状态分布图表形态 | 柱状 / 竖排 / 环形 |
+| 签到中心 `Checkin.tsx:889` | 签到状态筛选 | 全部 / 今日未跑 / 已跳过 / 失败 / 人机窗 / 转发组 / 公益大额 |
+| 代理出口池 `Pool.tsx:289` | 该组独立出口模式 | 本机直连 / 走 key 独立 IP / 自动 |
+| 代理出口池 `Pool.tsx:307` | 出口地域范围 | 仅国内 / 仅海外 / 全部 / 直连不用代理 |
+| 生态与账本 `Ecosystem.tsx:243` | 生态与账本分区 | Library & MCP / FTS5 记忆 / Artifacts / 会话 & CLI / 用量账本 / 加密备份 |
+| 设置与调试 `Settings.tsx:816` | 均衡方式 | 同模型均衡 / 不分模型 |
+| 设置与调试 `Settings.tsx:830` | 账号池范围 | 全部 / 快池 / 慢池 |
+| 设置与调试 `Settings.tsx:923` | 诊断协议 | Chat / Responses / Anthropic / Gemini / Legacy |
+| 抽屉 `InspectorDrawer.tsx:293` | 站点层级 | 快池 / 普通 / 慢池 / 未分组 |
+| 抽屉 `InspectorDrawer.tsx:308` | 独立 IP 模式 | 直连 / 代理 / 自动 |
+
+19 处是多行写法，在 `<SegmentedControl` 下一行插入即可；`Models.tsx:157`
+是单行自闭合（`<SegmentedControl value={family} onChange={setFamily} options={FAMILIES} />`），
+整行替换加上 `ariaLabel`。
+
+做法是 `add_seg_aria.py`：把「(相对路径, 行号) → 文案」写成 dict，同一文件内
+**按行号倒序插入**，避免前面插入后后面的行号漂移；插入前 assert 该行 `strip()`
+以 `<SegmentedControl` 开头，不是就打印 SKIP 不硬插。20 处全部命中，无 SKIP。
+
+#### 4.135.4 实测：12 页 15 个可见分组，问题 0
+
+probe（1340×860，12 页逐页切）扫 `main [role=group]`，对每个分组检查
+「aria-label 非空」与「组内恰好一个 `button[data-seg][aria-pressed="true"]`」：
+
+```
+页            分组数  组内按钮数  问题数
+运行概览        1        3         0
+接入站点        1        5         0
+账号运维        2        9         0
+登录反代        0        0         —
+接入客户端      0        0         —
+可用模型        1        7         0
+监控与流水      2        9         0
+调用历史        1        4         0
+签到中心        2       10         0
+代理出口池      1        4         0
+生态与账本      1        6         0
+设置与调试      3       10         0
+合计           15       67         0
+```
+
+15 个是当时可见的，20 处里其余 5 处是条件渲染（抽屉未打开、新增站点卡
+未展开、「实时调用流水」页签未选中时置灰的选项等），静态扫描已确认代码到位。
+「登录反代」「接入客户端」两页本来就没有分段控件，记 0 是正确的。
+
+值得强调的是「每个分组恰好一个 `aria-pressed="true"`」这条断言 —— 如果
+哪天有人把 `aria-pressed` 写成 `aria-pressed={!!value}`（真值判断而不是
+等值判断），会出现全组都是 true，这条会立刻抓到。
+
+#### 4.135.5 门禁
+
+```
+npx tsc --noEmit     TSC_EXIT=0
+python chkbt.py      css block lines 77 .. 784 / issues 0 / total lines 1552（未变，本轮只改 TSX）
+npm run build        2254 modules / 7.94s
+                     dist/index.html 1.11 kB (gzip 0.57)
+                     CSS index-_s66RPiS.css 92.17 kB (gzip 17.07)   ← §4.134 相同（未改 css）
+                     react 0.06 / icons 42.51 / grid 211.66
+                     JS  index-dXJi4CQP.js 397.33 kB (gzip 120.84) ← §4.134 为 396.89
+                     charts 449.09 kB (gzip 131.91)
+```
+
+改动量：12 files / 32 insertions / 1 deletion —— 组件 12 行（含注释），
+其余 11 个文件各加 1–3 行 `ariaLabel`。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
