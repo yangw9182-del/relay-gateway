@@ -119,7 +119,13 @@ export function TitleBar({
           onMouseDown={(e) => e.stopPropagation()}
           className="flex items-center gap-1 pr-1"
         >
-          <label className="flex h-[29px] w-52 items-center gap-1.5 rounded-[9px] border border-hairline/80 bg-elevated/75 px-2.5 text-muted transition-all focus-within:w-64 focus-within:border-sky-500/70 focus-within:bg-surface focus-within:ring-2 focus-within:ring-sky-500/15">
+          {/* §4.119：原来是 `transition-all` + `focus-within:w-64`。聚焦时宽度
+              从 208px 补间到 256px，整个顶栏中段会被重排、右侧三个按钮跟着
+              右移 48px —— 这是本仓最后一处布局属性补间，也是最容易被察觉的
+              「动效不合理」。改成只补间边框 / 底色 / 光环，并去掉
+              `focus-within:w-64`：顶栏是常驻静态区域，不该因为聚焦输入框而
+              整体移位。 */}
+          <label className="flex h-[29px] w-52 items-center gap-1.5 rounded-[9px] border border-hairline/80 bg-elevated/75 px-2.5 text-muted transition-[border-color,background-color,box-shadow] duration-200 ease-out focus-within:border-sky-500/70 focus-within:bg-surface focus-within:ring-2 focus-within:ring-sky-500/15">
             <Search size={13} />
             <input
               type="search"

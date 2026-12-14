@@ -261,7 +261,12 @@ html.dark[data-theme='nord'] .btn-apple-danger {
 /* 图表刻度原来是 `text-muted/70`：102 102 110 的 70% 在白卡上只有 3.02:1。
    已改成满档 `text-muted`（5.69:1）；此处不再另设规则，避免与主题变量两处维护。 */
 
-/* 减少动效：关闭所有过渡/动画，降低 GPU 与合成开销 */
+/* 减少动效：关闭所有过渡/动画，降低 GPU 与合成开销。
+   §4.119 补一处例外：`animate-spin` 是加载指示器（刷新按钮、下拉刷新、表格
+   testing 态），把它也冻住之后圆环停在第 1ms 那一帧，用户读到的是「卡死了」
+   而不是「正在加载」。这条与 §4.99 里「省电模式不包含 spin」是同一个理由，
+   所以在此把它的时长与次数还原成 Tailwind 默认值（1s / infinite）。
+   其余所有 pulse / ping / bounce / fade-in 与过渡仍然一刀切停掉。 */
 html[data-reduce-motion='1'] *,
 html[data-reduce-motion='1'] *::before,
 html[data-reduce-motion='1'] *::after {
@@ -269,6 +274,34 @@ html[data-reduce-motion='1'] *::after {
   animation-iteration-count: 1 !important;
   transition-duration: 0.001ms !important;
   scroll-behavior: auto !important;
+}
+
+html[data-reduce-motion='1'] .animate-spin {
+  animation-duration: 1s !important;
+  animation-iteration-count: infinite !important;
+}
+
+/* §4.119 系统偏好直连：上面那套靠 `html[data-reduce-motion]` 属性生效，而属性是
+   `initAppearance()` 在 React 首次渲染时写的 —— 首帧到脚本执行之间有一个窗口，
+   这期间换页动画、卡片入场、过渡全都按默认节奏跑。系统已经声明「减少动态效果」
+   的用户在这几十毫秒里仍会看到运动。
+   这里直接用媒体查询兜底，但**排除显式设为 '0' 的情况**：用户手动关掉「减少动效」
+   就是要求「照常动画」，此时系统的开不应该反过来压制他的选择（与 settings 页
+   「默认跟随系统设置」的语义一致 —— 一旦手动表态就以此为准）。 */
+@media (prefers-reduced-motion: reduce) {
+  html:not([data-reduce-motion='0']) *,
+  html:not([data-reduce-motion='0']) *::before,
+  html:not([data-reduce-motion='0']) *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  html:not([data-reduce-motion='0']) .animate-spin {
+    animation-duration: 1s !important;
+    animation-iteration-count: infinite !important;
+  }
 }
 
 @layer base {
@@ -1074,6 +1107,7 @@ html[data-hidden='1'] .fx-marquee .fx-track {
 html[data-hidden='1'] .animate-pulse,
 html[data-hidden='1'] .animate-ping,
 html[data-hidden='1'] .animate-bounce,
+html[data-hidden='1'] .animate-fade-in,
 html[data-hidden='1'] .animate-spin {
   animation-play-state: paused;
 }
@@ -1097,13 +1131,19 @@ html[data-hidden='1'] .animate-spin {
  * `reduce-motion` 那条会在后面用 0.001ms + iteration-count 1 把动画自己收掉，
  * 但这里仍显式列上，避免将来有人改动那条全局规则时又漏掉这两个点。
  * 注意**不包含 `animate-spin`**：那是加载指示器，停转会被读成「卡死了」。
+ *
+ * §4.119 追加 `animate-fade-in`：换页入场动画（`App.tsx` 页根 `key={view}`）。
+ * 它是每次切页必跑的一次性动画，不属于「用户主动选省电后还该保留的状态反馈」，
+ * 省电 / 关动效 / 窗口隐藏三种情况下都应直接落到终态。
  */
 html[data-power-save='1'] .animate-pulse,
 html[data-power-save='1'] .animate-ping,
 html[data-power-save='1'] .animate-bounce,
+html[data-power-save='1'] .animate-fade-in,
 html[data-fx='off'] .animate-pulse,
 html[data-fx='off'] .animate-ping,
-html[data-fx='off'] .animate-bounce {
+html[data-fx='off'] .animate-bounce,
+html[data-fx='off'] .animate-fade-in {
   animation: none;
 }
 

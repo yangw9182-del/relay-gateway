@@ -395,9 +395,11 @@ export function CheckinPage({
               )}
             </div>
             <div className="flex items-center gap-3">
+              {/* §4.119：进度条只有 width 会变，`transition-all` 会把 background/gradient
+                  之类无关属性也一并补间。收窄到 width。 */}
               <div className="h-2 w-48 overflow-hidden rounded-full bg-elevated sm:w-64">
                 <div
-                  className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-teal-400 transition-all duration-300"
+                  className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-teal-400 transition-[width] duration-300 ease-out"
                   style={{ width: `${completionPct}%` }}
                 />
               </div>
