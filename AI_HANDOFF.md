@@ -14235,6 +14235,179 @@ npm run build  2254 modules / 6.00s
 站点名、动作名这类活值必须用 labelledby 指到标题元素；只有「命令面板」这种永不变的
 名字才适合硬编码 aria-label。
 
+## 4.131 表单控件无障碍名：21 个下拉 + 119 个开关 + 113 个勾选全覆盖
+
+#### 4.131.1 立项：把「有没有名字」当成一条判据再扫一遍
+
+上一节补的是弹层的角色与焦点。这一节换一个判据：**每个表单控件有没有
+accessible name** —— 不是有没有 role，也不是能不能聚焦，而是读屏念到它时
+会不会念出一个具体的中文名字。
+
+扫描器只查两件小事：`select` 有没有 `aria-label` / `aria-labelledby` /
+`label` / `title`，`[role=switch]` 的 `aria-label` 是不是空或等于 `"toggle"`。
+结果三条缺口，一条比一条基础：
+
+```
+裸 <select> 无任何名字        16 个（其中 2 个只靠 title）
+AppleSwitch 没传 label        17 个 → 读屏一律念 "toggle"
+AppleCheckbox label=""        2 处，都在账号运维表格里
+```
+
+第一条最贵：全站 16 个下拉里 14 个一个字的名字都没有 —— 键盘 Tab 到那里，
+读屏只念「组合框」，不知道这个下拉是选区域还是选数量。第二条最荒唐：
+`AppleSwitch` 的实现是 `aria-label={label || 'toggle'}`，所以没传 label 的
+开关在读屏里**全都长得一样**，而这类开关恰好是「启用 X / 停用 Y」的开关，
+名字不存在等于状态无法理解。第三条是表格里的勾选：视觉上就是一枚小方框，
+名字只可能来自外层 `<label>` 的 textContent，`label=""` 时读屏念「复选框」。
+
+#### 4.131.2 AppleCheckbox 的 `label=""` 与 sr-only 误报
+
+`AppleCheckbox` 的视觉实现是 `sr-only` 的 input + 一枚 16×16 的 span，
+名字完全靠外层 `<label>` 的 textContent。全仓 22 处里 20 处都有文字，
+只有账号运维表格的 2 处传了空 label：
+
+```
+表头全选     <AppleCheckbox checked={allChecked} onChange={toggleAll} label="" />
+行内勾选     同一行没有任何文字，只勾谁
+```
+
+给 `AppleCheckbox` 加可选 `ariaLabel?: string`：
+
+```
+const name = ariaLabel || label;
+<input aria-label={name || undefined} className="sr-only" />
+```
+
+两处分别传 `"全选账号"` 与 `` `选择 ${r.name}` ``。其余 20 处不传
+`ariaLabel`，`name` 退回 `label` 文字，行为一点没变。
+
+方法论在这里要写死一条：**`sr-only` 不是缺名。** 第一版扫描器拿
+`input` 自身有没有 `aria-label` 当判据，把 20 个 sr-only 全都报成缺名。
+sr-only 只把元素在视觉上藏起来，它的 label 关系、textContent 一个字没丢，
+读屏照常念。判据必须是「这个名字最终能不能解析到」，不是「input 上有没有
+写 aria-label」。这条写进了 `Controls.tsx` 的注释，避免下一个人再按 input
+自身属性判一遍。
+
+#### 4.131.3 16 个裸 `<select>`
+
+文案一律取自控件所在的卡片标题或同一行的可见中文，没有新造术语：
+
+| 文件 | 行 | 补的名字 | 文案来源 |
+| --- | --- | --- | --- |
+| `App.tsx` | 551 | 刷新频率 | footer 左侧「刷新频率」标签（12 页都有） |
+| `AdvancedPanels.tsx` | 122 | 选择 IDE | 卡片标题「IDE 集成」 |
+| `AdvancedPanels.tsx` | 133 | 选择号池 | 同卡「号池绑定」 |
+| `AdvancedPanels.tsx` | 147 | 选择账号 | 同卡「账号绑定」 |
+| `AdvancedPanels.tsx` | 283 | 探测站点 | 卡标题「探测站点」 |
+| `AdvancedPanels.tsx` | 788 | 路由目标池 | 同块「路由目标池」 |
+| `AdvancedPanels.tsx` | 943 | 路由策略 | 同块「路由策略」 |
+| `CallHistory.tsx` | 253 | 保留行数上限 | 原 `title`，补 `aria-label` 而不删 title |
+| `CallHistory.tsx` | 343 | 商家筛选 | 相邻筛选栏文字 |
+| `Ecosystem.tsx` | 282 | 资产类型 | 卡内「资产类型」 |
+| `Ecosystem.tsx` | 518 | 沙箱类型 | 卡内「沙箱类型」 |
+| `Ecosystem.tsx` | 602 | CLI 工具 | 卡内「CLI 工具」 |
+| `Ecosystem.tsx` | 978 | 同步方式 | 卡内「同步方式」 |
+| `Logs.tsx` | 462 | 接口协议 | 同栏「协议」 |
+| `Pool.tsx` | 431 | 探测区域 | 同栏「区域」 |
+| `Pool.tsx` | 442 | 探测数量 | 同栏「数量」 |
+
+两个坑一并记下。一是 **`title` 不能当唯一手段**：`title` 在无障碍名计算里
+优先级最低，且部分读屏器/浏览器组合根本不拿它当名字，所以「保留行数上限」
+那处是 title 和 aria-label 都写。二是 **option 自带前缀不算名字**：
+`AdvancedPanels` 那三个 select 的 option 文字是「IDE: VS Code」「池: 主池」
+这种自带前缀的写法，看起来"自己会说话"，但 option 文本不参与控件命名，
+仍然必须补。
+
+顺手还发现一处 `AdvancedPanels.tsx` 里 `<optgroup>` 只有 `label` 没有
+可读说明 —— 不影响命名，没有动。
+
+#### 4.131.4 18 个 AppleSwitch 只念 "toggle"
+
+`AppleSwitch` 的 props 本来就有 `label?: string`，实现里是
+`aria-label={label || 'toggle'}`，所以**不需要新 prop**，逐处传 label 即可。
+18 处文案：
+
+| 文件 | 行 | 名字 |
+| --- | --- | --- |
+| `AdvancedPanels.tsx` | 428 | 启用本地混合代理 |
+| `AdvancedPanels.tsx` | 524 | 启用随机错峰签到 |
+| `AdvancedPanels.tsx` | 995 | 开启伪流式 |
+| `AdvancedPanels.tsx` | 1005 | 同模型免费优先 |
+| `AdvancedPanels.tsx` | 1035 | 启用 Bun 请求中间件宿主 |
+| `AdvancedPanels.tsx` | 1092 | 启用本地 HTTPS 端口 |
+| `AdvancedPanels.tsx` | 1108 | HTTPS 请求元数据嗅探记录 |
+| `AdvancedPanels.tsx` | 1141 | Windows 开机自启 |
+| `AdvancedPanels.tsx` | 1156 | 系统防休眠守护 |
+| `CallHistory.tsx` | 247 | 记录调用历史 |
+| `Checkin.tsx` | 485 | 自动抢救失败站 |
+| `Checkin.tsx` | 492 | 自动注册新站账号 |
+| `Checkin.tsx` | 499 | 失效密钥自愈 |
+| `Ecosystem.tsx` | 594 | 启用 CLI Bridge |
+| `Ecosystem.tsx` | 788 | 启用用量账本 |
+| `Settings.tsx` | 524 | 内存态隐私脱敏 |
+| `Settings.tsx` | 834 | 通配兜底 |
+| `Subscriptions.tsx` | 299 | `` 启用 ${p.name} `` |
+
+`Checkin` 那三处原来都是单行自闭合，加 label 后拆成多行块，缩进对齐原层级；
+其余处同理，只动属性、不动 `checked` / `onChange` / `disabled`。
+
+第 18 处（`Settings.tsx` L834「通配兜底」）是本节唯一的**扫描盲区**：
+原清单是拿 `scan_switch.py`「匹配行之后 12 行」的窗口捞的，这处 switch 位于
+行尾，紧跟下一行是那段很长的 JP/EN 兜底注释 JSX，把窗口顶出去了，所以第一轮
+清单里没有它。是 probe 实测时 `aria-label` 仍是 `"toggle"` 才暴露出来 ——
+**扫描器的候选清单永远要拿运行时实测兜一遍**，静态窗口只能证明"有这些"，
+证明不了"只有这些"。
+
+`Accounts.tsx` 行内那 100 个 `AppleSwitch` 本来就传了
+`` label={`开关 ${r.name}`} ``，所以 119 个开关里有 100 个一直有名，剩下的
+18 个才是缺口 —— 这也是覆盖率数字看起来"一轮就满"的原因。
+
+#### 4.131.5 实测与门禁
+
+probe（1340×860，12 个页面逐个点导航切过去，每页等 1300ms 让数据渲染完），
+取名逻辑用完整 fallback 链：`aria-label` → `aria-labelledby` 指向元素的
+textContent → `closest('label').textContent`；switch 额外把 `"toggle"`
+当作无名。第一轮扫出唯一残项，修完 reload 后第二轮：
+
+```
+{"totSel":21,"noSel":0,"totSw":119,"noSw":0,"totCk":113,"noCk":0}
+```
+
+分页明细 `[页, select, 缺, switch, 缺, checkbox, 缺]`：
+
+```
+运行概览    1,0    0,0    1,0        接入站点    1,0    0,0    2,0
+账号运维    1,0  100,0  101,0        登录反代    5,0   10,0    0,0
+接入客户端  1,0    0,0    0,0        可用模型    1,0    0,0    2,0
+监控与流水  1,0    0,0    0,0        调用历史    3,0    1,0    1,0
+签到中心    1,0    1,0    6,0        代理出口池  3,0    1,0    0,0
+生态与账本  2,0    0,0    0,0        设置与调试  1,0    6,0    0,0
+```
+
+`totSel 21` 比源码清单的 16 多 5，是因为 probe 也把 `footer select` 算进来了，
+且部分页面（登录反代 5 个、代理出口池 3 个）比源码清单里的行号多出内嵌的
+筛选下拉 —— 那些原本就有名字，不是缺口。
+
+门禁：
+
+```
+npx tsc --noEmit   0 错误
+chkbt.py           css block lines 77 .. 784 / issues 0 / total lines 1552（未变）
+npm run build      2254 modules / 5.93s
+                   CSS index-DuZSXVqi.css 91.68 kB (gzip 17.00)   ← 与 4.130 相同
+                   JS  index-CioH9NDr.js  393.25 kB (gzip 119.41) ← 4.130 为 392.52
+                   icons 42.51 / grid 211.66 / charts 449.09 / react 0.06
+```
+
+JS 多出约 0.7 kB 全是新增的 `aria-label` 字符串与 `AppleCheckbox` 的一行
+`const name = ...`，CSS 一个字节没动（本轮没碰样式）。
+
+方法论收两条。一，**判据要落到「最终解析出的名字」而不是「属性写没写」。**
+sr-only 那一批就是拿错了判据才被误报 20 处。二，**静态扫描给候选，运行时给
+结论。** `"toggle"` 这个兜底值让缺口在源码里"看起来有名字"，只有 probe 读出
+`aria-label` 的真实值才看得见；反过来「通配兜底」说明静态窗口还会漏候选。
+两边互补，缺一边就会漏。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
