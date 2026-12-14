@@ -15189,6 +15189,161 @@ npm run build       2254 modules / 5.82s
 git diff --stat     3 files / 72 insertions / 4 deletions
 ```
 
+## 4.137 模块头小图标的点击热区：视觉尺寸一个像素不动，命中区域撑到 24px
+
+#### 4.137.1 立项：两处可点目标只有 16.4px 和 22px 高
+
+WCAG 2.2 的 2.5.8 Target Size (Minimum) 是 AA 级：指针点击目标至少 24×24 CSS px。这条之前从没拿尺子量过 —— §4.129 做键盘可达性时只查了「能不能 Tab 到」，§4.130 查的是「弹层焦点会不会穿出去」，都没有量过鼠标点得准不准。
+
+probe 在运行概览页实测（1340×860 画布，10 个模块卡头）：
+
+```
+切换器外框   div.no-drag.inline-flex  101.6 × 22
+切换器按钮   grid h-[22px] w-[24px]   24 × 16.4     ← 高度不及格
+图标按钮     rg-iconbtn               24 × 22       ← 差 2px
+图标按钮数量 26 个
+切换器按钮   41 个（全 12 页）
+```
+
+`aria-label` / `title` 都是齐全的（`m.label`：明细 / 条形 / 柱状 / 环形 / 折线），所以这不是无障碍名的问题，纯粹是**手指/指针够不够得着**。16.4px 高意味着一行四个 24px 宽的按钮里，上下各有约 4px 是死区，鼠标稍微飘一点就点空；22px 的图标按钮同理差 2px。
+
+顺带说明为什么不是所有小目标都要改：同一次扫描里还有 `sr-only` 的 input（1×1，视觉隐藏，不是可点目标）和 `EditableTitle` 的铅笔（16×16，但双击标题是等价操作，符合 2.5.8 的 Equivalent 例外）。真正只剩这两类是纯粹的「小」。
+
+#### 4.137.2 为什么不能直接把按钮改大：`--rg-ctl-h` 是 12 页共用的卡头基准
+
+第一反应是「把 `h-[22px]` 改成 `h-[24px]` 就完了」。读完 `pages/Overview.tsx` 的规则链就知道不行 —— `ModuleViews.tsx` 上写的 `h-[22px]` 其实**根本没生效**，真正决定尺寸的是这四组规则：
+
+```css
+/* Overview.tsx L448-451 */
+.rg-dash .rg-actions > .no-drag > button { width: clamp(15px, 8.5cqi, 24px); height: clamp(15px, 8.5cqi, 24px); }
+
+/* L462-468 —— 卡头对齐基准 */
+.rg-dash .rg-actions { --rg-ctl-h: 22px; }
+
+/* L469-474 —— 切换器外框吃这个基准 */
+.rg-dash .rg-actions > .no-drag,
+.rg-dash .rg-actions > .rg-seg,
+.rg-dash .rg-actions > .rg-pill { height: var(--rg-ctl-h); flex: 0 0 auto; }
+
+/* L492-501 —— 按钮填满外框的**内容盒** */
+.rg-dash .rg-actions > .no-drag > button { height: 100%; width: clamp(15px, 8.5cqi, 24px); }
+```
+
+外框 22px，减去 `p-[2px]` 的上下各 2px、再减边框约 0.8px×2，内容盒只剩 **16.4px**，`height: 100%` 填的就是这 16.4px。
+
+`--rg-ctl-h: 22px` 的注释（L462-467）写明它是有意固定下来的：早先是 `clamp(18px, 7.6cqi, 26px)`，结果窄卡控件只有 20px、宽卡 26px，「一眼看出有的卡按钮更大」。全站 12 页所有模块卡头都靠它对齐，改它等于让每一页的卡头高度重新洗一遍牌。
+
+而 L492-501 那段还留着一条踩坑记录：曾经写 `height: calc(100% - 4px)`，本意是给 padding 和边框让位，但百分比高度解析的是父级**内容盒**（padding 与边框早已扣掉），再减一次就是双重扣除 —— 22 → 16 → 12，实测切换器按钮 `offsetHeight` 只有 12，点按区域 24×12 几乎点不准。同一处错误在 `.rg-seg > button` 上也犯过一次（`calc(100% - 8px)` 让三个按钮只剩 44×6，§4.113 修的）。改成 `100%` 之后才正好填满内容盒。
+
+所以结论是：**改高度会连锁改掉全站卡头，唯一安全路径是一边不动视觉、一边扩大命中区。**
+
+#### 4.137.3 实现：一枚透明伪元素，纵向撑开，横向不碰
+
+`desktop/src/index.css`，插在 §4.136 的 `.rg-skip` 三态块之后：
+
+```css
+.rg-dash .rg-actions > .no-drag > button,
+.rg-dash .rg-actions > button.rg-iconbtn {
+  position: relative;
+}
+
+/* 形态切换器：内容盒 16.4px，上下各放 4px → 命中区约 24.4px。 */
+.rg-dash .rg-actions > .no-drag > button::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -4px;
+  bottom: -4px;
+}
+
+/* 复制 / 移除图标按钮：高 22px，上下各放 1px → 命中区 24px。 */
+.rg-dash .rg-actions > button.rg-iconbtn {
+  overflow: visible;
+}
+
+.rg-dash .rg-actions > button.rg-iconbtn::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -1px;
+  bottom: -1px;
+}
+```
+
+四个决定：
+
+1. **只扩纵向，`left: 0; right: 0`。** 切换器里四个按钮彼此紧贴（同一 `.no-drag` 容器内无 gap），图标按钮与相邻控件之间只有 `gap-1.5`（6px）。横向一扩，热区就会互相盖住，点 A 命中 B —— 那比点不准更糟。纵向上下各 4px 是安全的：外层 `.rg-actions` 有 `overflow: visible`（§4.127 为焦点环留 4px 余量而特意改的），上下不会裁。
+
+2. **`position: relative` 加在两个按钮选择器上，不是加在 `.rg-actions` 上。** 伪元素要相对按钮定位，否则 `top: -4px` 会相对整个动作栏。
+
+3. **图标按钮必须把 `overflow` 改回 `visible`。** `.rg-dash .rg-actions > button`（L480-487）统一设了 `overflow: hidden` 给文字按钮做省略号（`text-overflow: ellipsis`）。伪元素超出按钮盒子，会被这行 `overflow: hidden` 连根裁掉 —— 实测第一次改完图标按钮的 `hitTop` 仍是 false，就是这个原因。图标按钮里只有一枚 13px 的 svg、没有文字，不需要省略号，改回 `visible` 无副作用。
+
+4. **`::after` 而不是 `::before`。** 与 `rg-hoverbtn` 之类已有伪元素不抢位；这两类按钮当前都没有 `::after`。
+
+视觉上一个像素都没动：按钮盒子仍是 24×16.4 / 24×22，边框、圆角、图标大小全不变。多出来的只是「摸得到但看不见」的一圈。
+
+#### 4.137.4 实测：四轮，从「大概还行」到「逐像素扫」
+
+**第 1 轮**：直接量盒子 + 用 `elementFromPoint` 测按钮中心上方是否命中自己。
+
+```
+切换器   box [24, 16.4]   after.top -4px  after.bottom -4px
+         hitTop true   hitBot true   hitOut(8px) false → HEADER.rg-mhead
+图标     box [24, 22]     overflow "visible"
+         hitTop(1px) true
+```
+
+第 2、3 个切换器的 `hitTop` 为 false —— 那两张卡已被容器查询 `@container (max-width: 230px)` 收掉了切换器，不是回归。
+
+**第 2 轮**：不满足于「1px 和 8px 之间大概行」，逐 0.5px 扫上下边界：
+
+```
+切换器 above [[0.5,true],[1,true],[2,true],[3,true],[3.9,true],[4.5,false],[6,false]]
+       below 完全相同              → 热区 = 16.4 + 2×4 = 24.4px ✓
+图标   above [[0.5,true],[1,true],[2,false],…]  below 同上 → 热区 = 24px ✓
+```
+
+边界落在 3.9 与 4.5 之间，正好对上 `-4px`。
+
+**第 3 轮**：把全部 41 个切换器按钮（12 页所有模块）逐一点检，结果大半是 `null` —— 因为 `main` 里那层 `overflow-y-auto` 把下面的卡推到了视口外（`top 953 / 1333 / 2055 / 2625`，画布只有 860 高），`elementFromPoint` 对不可见区域返回 null。这不是 bug，是我的扫描方式不对。
+
+**第 4 轮**：对第 3 轮里 `null` 的按钮先 `scrollIntoView({block:'center'})` 再等 260ms，重测 idx 10 / 18 / 31：
+
+```
+[10, "430", "self@3", "self@4.2"]
+[18, "430", "self@3", "self@4.2"]
+[31, "568", "self@3", "self@4.2"]
+```
+
+全部 `self` —— 上方 4.2px 处命中的仍是按钮自己，**没有被邻居抢走**。这项比「热区够大」更重要：扩热区最容易引入的回归就是抢点击。
+
+#### 4.137.5 门禁
+
+```
+npx tsc --noEmit     TSC_EXIT=0
+python chkbt.py      css block lines 77 .. 784 / issues 0 / total lines 1552
+npm run build        2254 modules / 8.17s
+                     dist/index.html 1.11 kB (gzip 0.57)
+                     CSS index-Cjgv3uZZ.css 93.09 kB (gzip 17.33)   ← §4.136 为 92.76
+                     react 0.06 / icons 42.51 / grid 211.66
+                     JS  index-BKZrUvgN.js 397.65 kB (gzip 121.00) ← 与 §4.136 完全相同
+                     charts 449.09 kB (gzip 131.91)
+```
+
+CSS 增 0.33 kB（39 行），JS 一字未变 —— 本轮确实是纯样式改动，没有碰任何组件逻辑。
+
+### 方法论：先量，再读责任链，最后才决定改哪一层
+
+这一节真正的产出不是四行伪元素，而是这个顺序：
+
+1. **量**。`getBoundingClientRect` 给出真实数字（24×16.4），而不是源码里写的 `h-[22px]` —— 源码上那个值根本没生效，照它改会改错地方。
+2. **读责任链**。找出真正决定尺寸的规则（`--rg-ctl-h`），并读到它旁边那条「为什么固定成 22px」的注释，才知道动它的代价是 12 页卡头。
+3. **找唯一不会外溢的层**。既然视觉尺寸被锁，就改命中区；既然横向有邻居，就只改纵向；既然有 `overflow: hidden` 在裁，就先把它放开。
+
+顺带记下两个可以复用的探针技巧：`elementFromPoint(cx, top - dy)` 逐 0.5px 扫能精确测出热区边界（比「感觉能点到了」可靠）；批量点检前要先 `scrollIntoView`，否则视口外的元素一律返回 null，看起来像全都没通过。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
