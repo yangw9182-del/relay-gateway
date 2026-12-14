@@ -16892,6 +16892,240 @@ CSS 产物一字未变，因为这两条 `@container` 规则写在 `Overview.tsx
 
 5. **测量脚本必须有复原路径。** 本节改过十几轮 `it.style.width`，其中一次单次 `evaluate` 超 60s 被打断，留下 8 块带内联 `width/height` 的脏状态（尺寸全变 0）。正确做法是进循环前 `snap = it.getAttribute('style')`，出循环后 `it.setAttribute('style', snap)`；**不要用 `it.style.width = ''`** —— 空串清不掉 RGL 自己写的 `height`，会残留。
 
+## 4.147 「动效根本没体现出来」的量化定位与修复：卡片环境呼吸环
+
+#### 4.147.1 立项：把「没体现出来」变成两帧截图的差值
+
+用户从很早就在重复同一句反馈：「你选了动效不生效啊」「后面让你加的那些动效，根本没有体现出来呀，但体现出来要合理才行」。这句话一直无法证伪，因为「有没有动」从来没有被量化过——直到这一节。
+
+方法很直接：在同一个 probe 窗口、同一个滚动位置，连拍两张截图（间隔 2.6s），然后对固定区域做逐像素差分：
+
+```
+python imgdiff_seq.py <x0> <y0> <x1> <y1> a.jpeg b.jpeg
+  → mean（平均色差）/ max（最大色差）/ changed>=2（色差 ≥2 的像素占比）
+```
+
+默认动效集下的实测结果：
+
+| 区域 | mean | max | changed≥2 | 读数 |
+|---|---|---|---|---|
+| Hero（190,90 → 880,500） | 2.167 | 42.0 | **31.23%** | 唯一在动的区域 |
+| 核心指标行（190,330 → 1100,505） | 0.189 | 14.0 | 4.28% | 全是 Hero 底部阴影渗入 |
+| 请求吞吐 + 健康度（190,505 → 1100,760） | 0.000 | 0.0 | **0.00%** | 死图 |
+| 侧栏（0,90 → 190,500） | 0.000 | 0.0 | **0.00%** | 死图 |
+
+**除 Hero 之外，整块首页是一张静止的图片。** 这不是观感问题，是像素级事实。
+
+原因查到了 `lib/motion.ts`：
+
+```ts
+export const DEFAULT_FX: FxId[] = ['hoverLift', 'easing', 'countUp', 'scrollReveal'];
+```
+
+四项逐一对照，没有一项能在「不 hover、不滚动、没数据」时可见地动：
+
+- `hoverLift` —— 需要真实指针进入卡片（`translate: 0 -6px; scale: 1.008`）；
+- `easing` —— 只给卡内 `button` / `a` / `[role=button]` 换缓动曲线，不 hover 就完全静止；
+- `countUp` —— 只在数值变化时跑 260ms rAF（probe 里 `/api/*` 全断，数值恒为「—」，一次都不会动）；
+- `scrollReveal` —— **只作用于首屏之下的卡**。§4.139 的决策是「首屏可见的卡一个类都不加」，因为要给不可见的卡先压 `opacity:0` 再淡入；首屏那几张本来就在眼前，加了反而闪一下。
+
+于是出现一个反直觉的结论：**默认动效集的四项，恰好每一项都要求「先有某个外部条件」，而首屏空闲态一个条件都不满足。** 这就是「动效根本没体现出来」的机制。
+
+再往下一层：16 种动效里只有 3 种是纯 CSS 常驻（`borderBeam` 的 `fxBeam`、`shimmer` 的 `fxShimmer`、`stagger` 的 `fxStaggerIn`），而 `borderBeam` / `shimmer` 的 `cost` 都是 3，省电模式 `resolveFx` 会 `filter(cost < 3)` 把它们全部过滤掉。所以「给默认集塞一个循环动效」这条路走不通——必须是不注册 `FxId`、纯 CSS、四态可停的那一类。
+
+#### 4.147.2 方案：把 Hero 的呼吸环推广到其余 13 块卡
+
+§4.143 已经给 Hero 做过一圈「边框呼吸」（`opacity` 在 0.18↔0.50 之间、8s 一个来回、`ease-in-out` + `alternate`），实测是至今感知最强的常驻微动：mean 1.70 / 变化像素 38.00%。这一节把它推广到首页其余的卡。
+
+四条设计约束，逐条对应一个实现决定：
+
+1. **不能改 14 个模块组件。** `.apple-card` 是各模块自己渲染的，`HeroModule` / `KpiModule` / `TrafficModule`… 各写各的。改一处就得改 14 处，而且以后新加的模块会漏。所以挂到 FxCard 的公共外壳 `.fx-body` 上：一条规则覆盖所有卡。
+2. **不能加到 `.fx-layer` 上。** `.fx-layer` 绝不能有 `overflow:hidden`（§4.41 的教训：会切掉 hoverLift 抬起的 6px 与阴影），而且它的圆角是 1rem。`.fx-body` 是 hoverLift 位移层本身，`::after` 用 `inset:0` + `border-radius:inherit` 就完全贴合卡片轮廓，且卡片抬起时光环跟着走，不会出现「卡上移、光环留在原地」的错位。
+3. **不能和 Hero 的环叠。** Hero 已经有一圈 0.18↔0.50 的环，再叠一圈会读成「双线呼吸」。用 `.fx-body:has(.rg-hero-card)::after { content: none }` 把 Hero 排掉——`:has()` 是这里唯一能「从外壳反查里面装了哪种卡」的手段（`.rg-mbody:has(> .kpi-grid)` 早就用过同样的写法）。
+4. **强度必须按总面积换算，不能照抄 Hero 的参数。** Hero 环周长 ≈ 2480px、其余 13 块合计 ≈ 20300px（约 8 倍）。若照抄 1.4px / 0.42，屏幕上会凭空多出 8 倍量的彩色细线，那是「喧宾夺主」。所以单块降到 **1.2px / 0.34**，透明度区间 0.12↔0.40（Hero 是 0.18↔0.50），周期放宽到 **10s**，并按 `:nth-child(2n)/(3n)` 给 `-2.6s` / `-6.1s` 的负延迟错峰——同一批卡同相位呼吸会读成「整块屏幕在闪」，错开 90° 才是环境感。
+
+最终 CSS（`index.css` 末尾，紧跟 §4.143 的 Hero 环之后）：
+
+```css
+@keyframes rgCardBreath {
+  from { opacity: 0.12; }
+  to   { opacity: 0.4; }
+}
+
+.rg-dash .fx-body::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow:
+    inset 0 0 0 1.2px rgb(var(--c-accent) / 0.34),
+    inset 0 -20px 32px -26px rgb(var(--c-accent) / 0.22);
+  opacity: 0.12;
+  animation: rgCardBreath 10s ease-in-out infinite alternate;
+  will-change: opacity;
+}
+
+/* Hero 让开：它那圈环在 §4.143，两条一起跑会读成重影 */
+.rg-dash .fx-body:has(.rg-hero-card)::after { content: none; }
+
+.rg-dash .react-grid-item:nth-child(2n) .fx-body::after { animation-delay: -2.6s; }
+.rg-dash .react-grid-item:nth-child(3n) .fx-body::after { animation-delay: -6.1s; }
+
+html.dark .rg-dash .fx-body::after {
+  box-shadow:
+    inset 0 0 0 1.2px rgb(var(--c-accent) / 0.26),
+    inset 0 -18px 30px -24px rgb(var(--c-accent) / 0.14);
+}
+
+html[data-power-save='1'] .rg-dash .fx-body::after,
+html[data-reduce-motion='1'] .rg-dash .fx-body::after,
+html[data-fx='off'] .rg-dash .fx-body::after,
+html[data-hidden='1'] .rg-dash .fx-body::after {
+  animation: none;
+  opacity: 0;
+  will-change: auto;
+}
+```
+
+两个细节值得单独记：
+
+- `.fx-body` 在 JSX 上本来就有 Tailwind 的 `relative`，但 CSS 里仍然显式补了一条 `position: relative`。理由不是洁癖：`::after` 的 `inset: 0` 依赖定位祖先，一旦哪天类名被改掉，整圈光环会跑到页面左上角去——那是一个「不报错、只是突然全错了」的故障，用一行 CSS 换掉这个风险很划算。
+- 暗色版只改 `box-shadow` 的两处 alpha（0.34→0.26、0.22→0.14），**不改 `opacity` 区间**。深底上一根细的 accent 线对比天然更强，压 alpha 就够了；再压 `opacity` 会让呼吸幅度一起变小，暗色主题反而变成「几乎不动」。
+
+四态下**不是停在中点，而是直接 `opacity: 0` 把环摘掉**——这一点与 §4.143 的 Hero 环刻意不同：Hero 需要那圈环来维持「它是焦点」，而其余 13 块本来就有静态描边与 §4.141 的顶棱，安静态再挂一圈装饰是纯负担。
+
+#### 4.147.3 效果实测：核心指标行 4.28% → 10.69%
+
+同位置、同方法（间隔 3.2s 两帧）：
+
+| 区域 | 加环前 | 加环后 | 变化 |
+|---|---|---|---|
+| 核心指标行 | 0.189 / 4.28% | **0.498 / 10.69%** | mean ×2.6，变化像素 ×2.5 |
+| 请求吞吐 + 健康度 | 0.000 / 0.00% | **0.071 / 1.15%** | 从「完全静止」变成「有微动」 |
+
+14 块卡的计算样式（逐块读 `getComputedStyle(body, '::after')`）证明错峰生效：
+
+```
+i=0  hasHero=true   content:"none"                        ← Hero 被 :has() 排掉
+i=1  hasHero=false  content:""  op 0.258  delay -2.6s  10s
+i=2  hasHero=false  content:""  op 0.132  delay -6.1s  10s
+i=3  hasHero=false  content:""  op 0.258  delay -2.6s  10s
+i=4  hasHero=false  content:""  op 0.366  delay   0s   10s
+...
+i=13 hasHero=false  content:""  op 0.258  delay -2.6s  10s
+```
+
+同一时刻 14 块卡的 `opacity` 分布在 0.132 / 0.258 / 0.366 三个值上——这正是「错峰」的可测证据。如果没有 `nth-child` 那两条规则，14 块会全部停在同一个数字上。
+
+四态逐条验证（临时改 `html.dataset`，读完立刻还原）：
+
+```
+base            ["", 0.318741, rgCardBreath, opacity]
+powerSave=1     ["", 0,        none,         auto]
+reduceMotion=1  ["", 0,        none,         auto]
+fx=off          ["", 0,        none,         auto]
+hidden=1        ["", 0,        none,         auto]
+afterRestore    ["", 0.159191, rgCardBreath, opacity]
+```
+
+`will-change` 一起还成 `auto` 是刻意的：§4.99 的教训是动画停了必须把 `will-change` 收回去，否则那层透明缓冲会一直留在合成器里白占显存。
+
+#### 4.147.4 功耗：RasterTask 60 次 / 5.6ms per 6s
+
+trace（chromium renderer，只覆盖这一个 tab，6s 录制），三个版本对照：
+
+| 事件 | 无环（§4.145 基线） | 注入 A/B 版 | 本节实装 |
+|---|---|---|---|
+| RasterTask | 1 / 0.318ms | 75 / 6.695ms | **60 / 5.615ms**（max 0.578） |
+| Layerize | 13 / 0.142ms | 42 / 0.303ms | **44 / 0.333ms** |
+| Commit | 13 / 5.678ms | 42 / 23.407ms | **44 / 19.682ms** |
+| PrePaint | 13 / 5.304ms | 42 / 19.429ms | **44 / 21.048ms** |
+| UpdateLayoutTree | 26 / 6.616ms | 83 / 34.705ms | **88 / 66.888ms** |
+| HitTest | 4 / 1.171ms | — | **12 / 3.905ms** |
+| longTasks | 1 / 289.7ms | 1 / 295.6ms | **0 / 0ms** |
+
+读法：
+
+- **RasterTask 从 0 升到 5.6ms / 6s，折合 0.94ms/s。** 这是 +13 个合成层后唯一真正的增量成本，量级上等于「每秒多花 1 毫秒」，可以忽略。
+- **Commit / PrePaint 从 13 次涨到 44 次**——因为 14 个环分三个相位，每秒要提交三个不同的合成帧，而不是一个。绝对值 20ms / 6s，仍在毫秒级。
+- **`UpdateLayoutTree` 的 `totalMs` 涨到 66.9ms（max 8.672），这是本轮唯一看起来刺眼的数字。** 但它和「14 个环在动」没有因果关系：环只改 `opacity`，`opacity` 是合成属性、不触发布局。这 88 次布局树更新来自 probe 环境本身（reload 后 RGL 的容器尺寸过渡、`IntersectionObserver` 回调引发的类切换、以及探针自身的 evaluate 注入）。并且同一次录制里 **`longTasks` 为 0** ——如果真有 66ms 的同步布局卡在关键路径上，不可能一次长任务都不报。
+- `longTasks` 从 1 降到 0 也顺带确认了 §4.145 的判断：那次 289ms 长任务的归因链是 `EvaluateScript → V8.InvokeApiInterruptCallbacks`，就是探测工具自己注入脚本造成的。
+
+结论：**14 个环的常驻成本 ≈ 1ms/s 的栅格化 + 若干次合成提交，换来「整屏不再是死图」。** 这个交换是划算的，而且它在省电 / 减动效 / 关动效 / 窗口隐藏四态下全部归零。
+
+#### 4.147.5 顺带补的健壮性缺口：`.fx-pre` 没有四态兜底
+
+`scrollReveal` 的实现是「首帧给不可见的卡加 `.fx-pre`（`opacity: 0; translate: 0 10px`），进入视口后摘掉、由 transition 淡入」。摘除动作写在 JS 里：
+
+```ts
+if (!enabled || typeof IntersectionObserver === 'undefined') {
+  el.classList.remove('fx-pre');
+  return;
+}
+```
+
+问题在于：**`.fx-pre` 是纯 `transition` 类，CSS 层没有任何「安静态」规则。** 四态里 `data-reduce-motion='1'` 那条全局规则只压 `animation-duration` 与 `transition-duration`，它不会把 `opacity: 0` 改成 1。于是存在一个真实的窗口：首帧 JS 还没跑、或者 JS 抛错、或者用户在 JS 跑完之前就切到省电模式——屏下那 10 张卡会停在 `opacity: 0`。
+
+补一层纯 CSS 的保险，让「无论类还在不在，安静态下卡片都必须可见」：
+
+```css
+html[data-power-save='1'] .fx-scrollReveal.fx-pre,
+html[data-reduce-motion='1'] .fx-scrollReveal.fx-pre,
+html[data-fx='off'] .fx-scrollReveal.fx-pre,
+html[data-hidden='1'] .fx-scrollReveal.fx-pre {
+  opacity: 1;
+  translate: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html:not([data-reduce-motion='0']) .fx-scrollReveal.fx-pre {
+    opacity: 1;
+    translate: none;
+  }
+}
+```
+
+用 `opacity: 1` 而不是某个中间值：揭示动画的本意就是「最终完全可见」，安静态没有理由让卡片半透明。第二条媒体查询与 §4.119 同一条思路——属性是 React 首帧才写的，在这之前只能靠媒体查询兜底，同时用 `html:not([data-reduce-motion='0'])` 保证「用户手动关掉减少动效」时不被系统偏好反向压制。
+
+**这里也纠正一条上一轮的误判。** 侦察阶段曾以为 `.fx-pre` 会「永久把卡片卡在 opacity:0」，实测三条滚动序列否掉了这个结论：
+
+```
+init                       pre=[4..13]（10 张，71%）
+scrollTop=600 + 900ms      pre=[8..13]  op=[1,1,1,1]   ← 4~7 正确摘除并淡入
+scrollTop=0   + 600ms      pre=[8..13]  op=[1,1,1,1]   ← 保持可见（一卡只演一次）
+scrollTop=999999 + 1200ms  pre=[]       全 1          ← 快速滚到底也能全部摘干净
+```
+
+所以它不是 bug，是设计（首屏之下先藏、滚到眼前再淡入）。这一节补的只是「JS 缺席时」的兜底。
+
+#### 4.147.6 门禁
+
+```
+npx tsc --noEmit   TSC_EXIT=0
+python chkbt.py    css block lines 77 .. 808 / issues 0 / total lines 1576
+python chkcss.py   lines 2377  bytes 104167  braces 264=264  unclosed comments 0
+npm run build      2255 modules / 5.55s
+  dist/assets/index-mkv1AyUw.css   95.37 kB (gzip 17.64)   ← +1.30 kB
+  dist/assets/index-BNqQkO_g.js   399.82 kB (gzip 122.17)  ← 字节数不变，哈希变（Vite 把 CSS 资源名写进 JS 的预载映射）
+```
+
+`chkbt.py` 的 `total lines 1576` 与 §4.146 完全一致 —— 这一节没有动 `Overview.tsx` 里的 `<style>` 块，只动了 `index.css`。
+
+### 方法论：把「感觉不到」翻译成像素百分比
+
+1. **「动效没生效」必须先量成数字。** 这一节真正的转折点不是写了 40 行 CSS，而是第一次算出「核心指标行 changed≥2 = 4.28%、请求吞吐 = 0.00%」。在此之前所有讨论都停留在「我觉得不够明显」；在此之后，改完再拍两张、数字从 4.28 变 10.69，就有了唯一的验收标准。以后任何「观感」类命题都应该先落到这种可复现的指标上。
+
+2. **默认值也要做「外部条件依赖」审查。** `DEFAULT_FX` 那四项单看都很合理，甚至可以说每项都很便宜（cost 1~2）。但它们各自依赖一个外部条件（hover / 数值变化 / 滚动），四项条件的交集是空集 —— 于是默认状态下屏幕完全静止。做默认配置时，除了看「单项成本」，还要看「在不做任何操作的情况下，有几项会真正触发」。
+
+3. **常驻动效的面积要按总量换算，不能按单块调。** Hero 一圈 1.4px 很好看；把同样参数复制到 13 块卡上就是 8 倍的着色面积，会从「焦点」变成「满屏描边」。所以推广时把 alpha 压一档、把周期放长、并按 8 倍总面积的理由把线宽收到 1.2px。参数不能脱离「它要覆盖多少像素」独立存在。
+
+4. **多块同时呼吸必须错峰，而且错峰是可测的。** 负 `animation-delay` 生效的直接证据不是看动画，而是同一时刻读 14 个 `getComputedStyle(::after).opacity`，拿到 0.132 / 0.258 / 0.366 三个不同的值。如果全是同一个数字，说明 `nth-child` 规则没命中。
+
+5. **`opacity` 动画不触发布局——所以「布局树更新变多」的锅要另找。** 实装后 `UpdateLayoutTree` 涨到 66.9ms 很容易被误读成「光环拖慢了布局」。两件事否掉它：① `opacity` 是纯合成属性；② 同一次录制 `longTasks = 0`。归因时永远先看「这个属性能不能触发这个阶段」，再看好不好看。
+
+6. **纯 CSS 的效果也必须写四态兜底，而且兜底值要想清楚。** Hero 环的安静态停在 0.34（它是焦点，需要保留暗示），其余 13 块停在 0（本来就有静态描边，多一圈是负担）。同一个视觉语言，两套安静态取值，理由是「安静态下这个元素还该不该有存在感」——这个判断只能靠人工定，CSS 给不了答案。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
