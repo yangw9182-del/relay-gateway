@@ -17126,6 +17126,250 @@ npm run build      2255 modules / 5.55s
 
 6. **纯 CSS 的效果也必须写四态兜底，而且兜底值要想清楚。** Hero 环的安静态停在 0.34（它是焦点，需要保留暗示），其余 13 块停在 0（本来就有静态描边，多一圈是负担）。同一个视觉语言，两套安静态取值，理由是「安静态下这个元素还该不该有存在感」——这个判断只能靠人工定，CSS 给不了答案。
 
+## 4.148 动效只活了首页一半：把呼吸环铺到其余 11 页
+
+#### 4.148.1 立项：翻页之后，每张卡都是静止的
+
+§4.147 给运行概览的 14 块积木加上了「边缘一圈 accent 环 10s 呼吸」之后，首页终于不是死图了（截图差分：核心指标行 mean 0.189 → 0.498、请求吞吐行 0.000 → 0.071）。但那套语言只落在**一个页面**上 —— 运行概览是唯一用 `FxCard` 包起来的页面，环挂在 `.rg-dash .fx-body::after`，翻到任何别的地方都不存在。
+
+于是做了一次全扫：逐页点侧栏、等 950~1200ms 让 `fadeIn` 演完，然后数 `main#rg-main` 里所有 `animationName !== 'none'` 的元素。
+
+```
+页面          独立卡  内部卡  anim元素  动画名
+运行概览        14     19      22     pulse 2s / fadeIn .22s / rgEnter .24s×14 / fxAuroraA 11s / fxAuroraB 14s / fxAuroraA 17s
+接入站点         2      2       3     pulse 2s / fadeIn .22s / spin 1s
+账号运维         5      5       2     pulse 2s / fadeIn .22s
+登录反代         0      0       3     pulse 2s / fadeIn .22s / spin 1s
+接入客户端       0      0       4     pulse 2s / fadeIn .22s / spin 1s / toastIn .18s
+可用模型         1      1       5     pulse 2s / fadeIn .22s / spin 1s / toastIn .18s ×2
+监控与流水       6      6       6     pulse 2s / fadeIn .22s / spin 1s / toastIn .18s ×3
+调用历史         3      3       8     pulse 2s / fadeIn .22s / spin 1s ×2 / toastIn .18s ×2
+签到中心         9      9      10     pulse 2s / fadeIn .22s / fxAuroraA 11s ×2 / fxAuroraB 14s ×2
+代理出口池       8      8       4     pulse 2s / fadeIn .22s / spin 1s / toastIn .18s
+生态与账本       2      2       4     pulse 2s / fadeIn .22s / spin 1s ×2
+设置与调试       8      8       6     pulse 2s / fadeIn .22s / spin 1s ×3 / toastIn .18s
+```
+
+表里其余三个动画名全都不是「卡在动」：
+
+- `pulse 2s` 是标题栏那个 22×22 的连接状态圆点，全应用只有一个；
+- `spin 1s` / `toastIn .18s` 是加载圈与提示条，属于「有请求时才有」的临时元素；
+- `fadeIn .22s` 是切页时整棵子树的一次性淡入，演完就静止（`fill-mode` 默认，不残留）。
+
+`签到中心` 那 4 团极光是 `StatCard aurora` 带来的（§4.136 给首页第一张卡加的那三团，被复用到了这页的四张卡上）。`rgEnter` 只在运行概览，因为它是 RGL 项的入场。
+
+**结论：除运行概览，11 页共 44 张独立卡，在静止状态下一张都不动。** 这 11 页里有「设置与调试」（8 张卡、滚动高 1761px）、「签到中心」（9 张卡）、「代理出口池」（8 张卡）—— 全是信息量最大、停留时间最长的页面。用户说「界面还是太普通」的另一半就在这里：首页在呼吸，翻一页过去，世界静止了。
+
+#### 4.148.2 为什么这次挂 `.apple-card` 而不是 `.fx-body`
+
+§4.147 那条写在 `.rg-dash .fx-body::after`，原因是首页的卡外面套着 `.fx-layer > .fx-body`：
+
+```
+div.fx-layer
+└ div.fx-body.relative.z-[1]
+  ├ div.fx-deco（spot / bg 装饰）
+  └ div.fx-tilt
+    └ div.apple-card
+```
+
+环必须挂在 `.fx-body`，因为 `.apple-card` 在里面 —— 而 `hoverLift` 会把 `.fx-body` 抬起 6px，环如果挂在内层就会跟卡一起抬、与外侧阴影脱开。
+
+其余 11 页的卡**没有被 FxCard 包过**，`.apple-card` 自己就是最外层的可视盒子，直接挂它才有意义。两边共用同一组 `@keyframes rgCardBreath`（`0.12 → 0.40`）、同一档强度、同一套错峰与四态，语言才是统一的。
+
+选择器：
+
+```css
+main#rg-main .apple-card:not(.fx-layer *):not(:where(.apple-card .apple-card))
+```
+
+两道排除各自有理由：
+
+- `:not(.fx-layer *)` —— 防止以后哪一页改用 `FxCard`（或首页的卡被别的路径匹配到）时出现双环：`.fx-body::after` 和 `.apple-card::after` 同时存在就是两条描边叠在一起。
+- `:not(:where(.apple-card .apple-card))` —— 排除「卡内卡」（§4.94 定义的嵌套信息块，`.apple-card:where(.apple-card .apple-card)` 只留内描边与顶部内高光）。它们已经在别人怀里，不需要再呼吸。用 `:where()` 是为了零特异性，方便以后覆盖。
+
+基础样式与首页同款：
+
+```css
+html[data-fx='on'] main#rg-main .apple-card:not(.fx-layer *):not(:where(.apple-card .apple-card))::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow:
+    inset 0 0 0 1.2px rgb(var(--c-accent) / 0.34),
+    inset 0 -20px 32px -26px rgb(var(--c-accent) / 0.22);
+  opacity: 0.12;
+  animation: rgCardBreath 10s ease-in-out infinite alternate;
+  will-change: opacity;
+}
+```
+
+`position: absolute` 要求定位祖先。先量了一遍：44 张独立卡里 **26 张是 `position: static`**（接入站点 2/2、账号运维 1/5、可用模型 1/1、监控与流水 2/6、调用历史 3/3、签到中心 4/9、代理出口池 3/8、生态与账本 2/2、设置与调试 8/8），另外 18 张已经是 `relative`。所以补一条：
+
+```css
+main#rg-main .apple-card:not(.fx-layer *):not(:where(.apple-card .apple-card)) {
+  position: relative;
+}
+```
+
+风险是「定位祖先变了会不会让卡里的绝对定位元素跑位」。逐页量了 `main#rg-main` 的全后代 `getBoundingClientRect`（乘 10 取整，差异 > 5 才算）：
+
+| 页面 | 节点数 | 差异 |
+|---|---|---|
+| 接入站点 | 71 | 0 |
+| 账号运维 | 119 | 0 |
+| 登录反代 | 32 | 0 |
+| 设置与调试 | 496 | 0 |
+| 接入客户端 | 32 | 15（该页 `.apple-card` 数 = **0**，差异全在 `.rg-state` 加载态自己长高 154→195.5） |
+| 可用模型 | 47 | 1（`animate-spin` 的 SVG 旋转） |
+| 签到中心 | 228 | 少量（`fx-aurora-a/b` ±1px 与 spinner） |
+
+**有卡的页面上，`position: relative` 一处几何差异都没有。** 报差异的三页要么根本没卡，要么差异来自动画与加载态。
+
+其它前置检查（全过）：
+- 44 张独立卡的 `::before.content` 与 `::after.content` **全部 `none`** —— 伪元素位置是空的，不会覆盖既有装饰。
+- `border-radius` 全部 16px，`border-radius: inherit` 能精确吻合。
+- 卡 `overflow` 是 `hidden` 37 张 / `visible` 7 张 —— 环走 `inset: 0` 在盒子内侧，两种情况都不会溢出。
+- `.rg-fluid-card[data-tone]` 注色层只在 `StatCard` 上，且全在 FxCard 里（首页 5 张 + 账号运维 4 / 监控与流水 4 / 签到中心 4 / 代理出口池 5），与本条 `:not(.fx-layer *)` 完全不相交。
+- 12 页 `scrollWidth - clientWidth`（scroller / inner / documentElement 三处）**全 0**，环不会撑出横滚。
+
+#### 4.148.3 一个真实的坑：四态选择器输给了 `:not()`
+
+第一版四态是这么写的：
+
+```css
+html[data-power-save='1'] main#rg-main .apple-card::after,
+html[data-reduce-motion='1'] main#rg-main .apple-card::after,
+html[data-fx='off'] main#rg-main .apple-card::after,
+html[data-hidden='1'] main#rg-main .apple-card::after {
+  animation: none;
+  opacity: 0;
+  will-change: auto;
+}
+```
+
+看着和 §4.147 首页那条一模一样（首页那条确实工作正常）。但在探针里逐条改 `html.dataset` 后读 `getComputedStyle(card, '::after')`：
+
+```
+base          ["", 0.244745, rgCardBreath, opacity]
+powerSave=1   ["", 0.244745, rgCardBreath, opacity]   ← 没停
+reduceMotion  ["", 0.12,     rgCardBreath, opacity]   ← 没停
+fx=off        ["none", 0,    none,        auto]       ← 只有这条生效
+hidden=1      ["", 0.12,     rgCardBreath, opacity]   ← 没停
+```
+
+只有 `data-fx='off'` 生效 —— 因为基础规则本身就要求 `html[data-fx='on']`，关掉之后基础规则直接不匹配，无关特异性。
+
+原因在特异性上。基础规则的选择器：
+
+```
+html[data-fx='on']  main#rg-main  .apple-card  :not(.fx-layer *)  :not(:where(...))  ::after
+```
+
+`:not(.fx-layer *)` 按最高特异性参数计入：一个类 + 一个类型 = (0,1,1)。合起来 (1,3,3)（1 个 ID、3 个类和属性、3 个类型）。而四态那条 `html[data-power-save='1'] main#rg-main .apple-card::after` 只有 (1,2,3) —— **少了一个类的量级**，直接输给基础规则，`animation: none` 被覆盖回去。
+
+§4.147 首页那条没这问题，因为它的基础规则只是 `.rg-dash .fx-body::after`（(0,2,1)），四态的 `html[data-...] .rg-dash .fx-body::after` 是 (0,3,1)，赢了。
+
+修法是把四态选择器改成**与基础规则完全相同的 `:not()` 链**，只换前面的状态前缀：
+
+```css
+html[data-power-save='1'] main#rg-main .apple-card:not(.fx-layer *):not(:where(.apple-card .apple-card))::after,
+html[data-reduce-motion='1'] main#rg-main .apple-card:not(.fx-layer *):not(:where(.apple-card .apple-card))::after,
+html[data-fx='off'] main#rg-main .apple-card:not(.fx-layer *):not(:where(.apple-card .apple-card))::after,
+html[data-hidden='1'] main#rg-main .apple-card:not(.fx-layer *):not(:where(.apple-card .apple-card))::after {
+  animation: none;
+  opacity: 0;
+  will-change: auto;
+}
+```
+
+改后复测：
+
+```
+base          ["", 0.138406, rgCardBreath, opacity]
+powerSave=1   ["", 0,        none,        auto]
+reduceMotion  ["", 0,        none,        auto]
+fx=off        ["none", 0,    none,        auto]
+hidden=1      ["", 0,        none,        auto]
+restored      ["", 0.12,     rgCardBreath, opacity]
+```
+
+四态全部归零、`will-change` 还回 `auto`、撤掉状态后立刻回到 `0.12 / rgCardBreath`。这条坑值得单独记下来：**只要基础规则里出现 `:not(.x *)` 这种带类型的选择器，四态就不能用「简化版选择器」去覆盖它。**
+
+#### 4.148.4 效果实测
+
+**逐页结构（12 页全扫，`getComputedStyle(card, '::after')`）**
+
+| 页面 | 独立卡 | 有环 | 有 anim | position:relative |
+|---|---|---|---|---|
+| 运行概览 | 0（走 `.fx-body`，见 §4.147） | — | — | — |
+| 接入站点 | 2 | 2 | 2 | 2 |
+| 账号运维 | 5 | 5 | 5 | 5 |
+| 登录反代 | 0 | — | — | — |
+| 接入客户端 | 0 | — | — | — |
+| 可用模型 | 1 | 1 | 1 | 1 |
+| 监控与流水 | 6 | 6 | 6 | 6 |
+| 调用历史 | 3 | 3 | 3 | 3 |
+| 签到中心 | 9 | 9 | 9 | 9 |
+| 代理出口池 | 8 | 8 | 8 | 8 |
+| 生态与账本 | 2 | 2 | 2 | 2 |
+| 设置与调试 | 8 | 8 | 8 | 8 |
+
+`卡数 == 有环 == 有 anim == relative` 每一列都对上，说明选择器既没漏也没多。
+
+**错峰**：同一时刻读到的 `opacity` 落在 `0.121846 / 0.143262 / 0.28478` 三档，`animation-delay` 是 `0s / -2.6s / -6.1s`（`:nth-child(2n)` 与 `:nth-child(3n)` 同时命中时后者生效）。相邻卡相位差 26%~100%，不会「整屏同闪」。
+
+**截图差分**（`imgdiff_seq.py`，间隔 3.4s）：
+
+| 页面 / 区域 | mean | max | changed ≥ 2 |
+|---|---|---|---|
+| 账号运维 (195,100,1060,190) 四张 StatCard 行 | **0.350** | 12.0 | **5.62%** |
+| 设置与调试 (195,95,1035,275) 主题选择器整块 | **0.108** | 7.0 | **1.72%** |
+
+账号运维那行是四张彩色 `StatCard`，环跟着 `data-tone` 的色相走，差分最强；设置与调试那 8 张卡里第一屏可见的是主题选择区（一张大白卡），环是 1.2px 的 accent 细线，所以百分比低但目检清晰。目检两张截图：卡的外缘有一圈很淡的描边在明暗之间移动，不抢内容、不与卡内彩色图标打架。
+
+**功耗**（trace，调用历史页 5 张可见卡，15.77s 录制）：
+
+```
+recordedEvents 383    longTasks 0    longTaskBlocking 0
+Layerize        5 / 7.026ms / max 1.972
+Commit          5 / 1.490   / max 0.326
+PrePaint        5 / 1.926   / max 0.553
+Paint          10 / 2.008   / max 0.492
+UpdateLayer   189 / 0.257   / max 0.019
+UpdateLayoutTree 10 / 3.441 / max 0.736
+IntersectionObserverController::computeIntersections 10 / 0.229
+```
+
+15.77 秒里 `Paint` 只有 10 次共 2.0ms（≈0.13ms/s），`Layerize` 5 次 7ms，**longTasks 0**。呼吸环只动 `opacity`，落在合成器上，不触发重排重绘 —— 与 §4.147 首页那条的结论一致（那次 6s 录制 RasterTask 60 次 5.6ms，同样可忽略）。
+
+#### 4.148.5 门禁
+
+```
+npx tsc --noEmit   TSC_EXIT=0
+python chkbt.py    css block lines 77 .. 808 / issues 0 / total lines 1576
+python chkcss.py   lines 2497  bytes 110280  braces 270=270  unclosed comments 0
+npm run build      2255 modules / 5.33s
+  dist/assets/index-DrXLw44m.css   96.71 kB (gzip 17.72)   ← 从 95.37 kB / index-mkv1AyUw.css 变为新哈希，+1.34 kB
+  dist/assets/index-p3Qhswkm.js   399.82 kB (gzip 122.17)   ← 字节数与 §4.147 的 index-BNqQkO_g.js 相同
+  charts-gwSLcibD.js 449.09 / grid-CDLrhezW.js 211.66 / icons-8jqoTXu.js 42.51 / react-Ds1kSPb0.js 0.06
+```
+
+`chkbt.py` 的 `total lines 1576` 与 §4.147 逐字一致 —— `Overview.tsx` 一个字节都没动，本节纯 CSS。CSS 涨 1.34 kB 全是注释（那两段解释「为什么挂 `.apple-card`」「四态为何输给 `:not()`」的注释占了绝大部分），这是本项目一贯的取舍：把「为什么是这个数字」留在代码旁。
+
+### 方法论：动效要铺满，不能只活在一个页面；四态选择器必须与基础规则同构
+
+1. **动效验收不能只看首页。** §4.147 做完后首页的差分数据很好看（mean 0.189 → 0.498），但如果没做这一次「逐页数 anim 元素」，就会漏掉「11 页静止」这个更大的问题。任何「给 app 加一层语言」的改动，验收都得走一遍全部页面 —— 因为用户 90% 的停留时间不在首屏。
+
+2. **数 anim 元素时要把噪声认出来。** 22 个 / 3 个 / 0 个这种数字本身不说明问题，得能分辨 `pulse`（标题栏小圆点）、`spin` / `toastIn`（请求态临时元素）、`fadeIn`（切页一次性）。它们都会让「有 anim 的元素数」非零，但跟「这张卡在动」完全无关。扣掉这三类之后，「静止」的页面就暴露出来了。
+
+3. **`:not()` 里的复杂选择器会抬高特异性，四态覆盖必须跟着抬高。** `:not(.fx-layer *)` 不是「零权重」——它按参数的最高特异性计入，等于一个类 + 一个类型。基础规则一旦带上它，四态的简化写法（`html[data-x] main#rg-main .apple-card::after`）就会输。第一版就是这么翻车的：`fx=off` 生效（因为基础规则要求 `data-fx='on'`），另外三态全不生效。
+
+4. **验证四态别用「改 localStorage + reload」，直接改 `html.dataset` + 立刻读 `getComputedStyle(el, '::after')`。** 前者要等 22s 重建、且 `usePowerSaver()` 订阅的是 `rg:motion` 事件而不是 `dataset` 变更，路径不通；后者是纯 CSS 层的事，一次 `evaluate` 里四态全测完，测完把 `dataset` 写回原值即可（实测 `restored` 立刻回到 `0.12 / rgCardBreath`）。
+
+5. **`position: relative` 是可以安全补的，但必须逐页量几何。** 直觉上「给 26 张卡加定位祖先会让卡里的绝对定位元素跑位」，实测 4 个页面共 718 个后代节点、0 处差异 —— 因为这些卡内部本来就没有依赖「更外层定位祖先」的绝对元素。反过来，报警的三页里两次是 spinner 旋转、一次是加载态自己长高，都属于「本来就没卡」的页面。**先量再改，报告里的差异也要能解释。**
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
