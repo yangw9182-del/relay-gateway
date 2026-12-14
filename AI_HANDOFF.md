@@ -14752,6 +14752,141 @@ npm run build      2254 modules / 18.71s
 一段 §4.110 注释里写着 `<input type="checkbox">` 这行文字，被当成了真标签。
 误报，不需要处理 —— 真实代码用的是 `AppleCheckbox`，自带 label。
 
+## 4.134 提示条补读屏播报与入场动画
+
+#### 4.134.1 立项：一个 30 行的组件，两个毛病
+
+§4.133 收尾时把 `components/Toaster.tsx` 读了一遍，全文只有 30 行：
+
+```tsx
+export function Toaster({ items }: { items: ToastItem[] }) {
+  if (!items.length) return null;
+  return (
+    <div className="pointer-events-none fixed bottom-10 right-5 z-[90] flex flex-col items-end gap-2">
+      {items.map((t) => { ... })}
+    </div>
+  );
+}
+```
+
+两个独立的问题叠在一起：
+
+1. **读屏根本不念第一条。** 没有提示时整块返回 `null`，容器是「第一条
+   提示到的那一刻才被创建」的。而 live region 的播报规则是**区域内内容
+   改变时播报** —— 一个刚创建、里面就已经有内容的区域，不算内容改变。
+   结果第一条 toast 永远读不出来，从第二条起才有声音。
+2. **硬出现硬消失。** 没有任何入场动画，一条提示凭空出现在右下角。
+
+顺带还缺 `role` / `aria-live` 本身（连 live region 都不是）。
+
+#### 4.134.2 容器常驻 + role=status
+
+改成容器始终渲染，只在没有提示时是空的：
+
+```tsx
+<div
+  role="status"
+  aria-live="polite"
+  aria-atomic="false"
+  className="pointer-events-none fixed bottom-10 right-5 z-[90] flex flex-col items-end gap-2"
+>
+```
+
+三个属性的取舍：
+
+- **`role="status"`** 自带隐式 `aria-live="polite"`，显式写一遍是为了不被
+  某些 AT 的实现差异吃掉。
+- **`polite` 不用 `assertive`。** 提示信息不该打断用户正在读的内容。
+- **`aria-atomic="false"`** 让读屏只念**新增的那一条**，而不是整个区域重念
+  一遍（累积到第 3 条时差别很明显）。
+
+`aria-relevant` 用默认值即可：默认是 `additions text`，正好对应「往里追加
+一条消息」这一个行为，不需要另外写。
+
+空容器是 `fixed` + `pointer-events-none`，既不占布局也不吃点击，常驻没有
+任何代价。
+
+#### 4.134.3 toastIn 180ms + 三态兜底
+
+`index.css` 里 `.rg-pop-panel` 之后加：
+
+```css
+@keyframes toastIn {
+  from { opacity: 0; transform: translateX(12px) scale(0.98); }
+  to   { opacity: 1; transform: translateX(0) scale(1); }
+}
+
+.rg-toast { animation: toastIn 180ms cubic-bezier(0.22, 1, 0.36, 1); }
+```
+
+- 从右侧 12px 轻推进来，符合「从右边角落冒出来」的空间关系；`scale(0.98)`
+  很轻，再多就会显得弹。
+- **180ms** 落在微交互的 100–200ms 区间（弹层/页面才是 200–300ms）。
+- 只动 `transform` / `opacity`，不触发布局，走合成层。
+- **退场保持瞬时移除。** 弹层类才需要离场动画；一次性提示消失得干脆比拖沓
+  好，也省一次合成。这是刻意的取舍，写进组件注释避免下轮被"补全"。
+
+三态兜底：减少动效组（`!important`）、省电 + 关动效组各补一条 `.rg-toast`，
+与既有的 `.rg-veil` / `.rg-cmdk-panel` / `.rg-pop-panel` 并列。§4.132 刚在
+这两组里补过 `sheetIn` / `drawerIn`，这里沿用同一位置，避免下次又漏。
+
+#### 4.134.4 踩坑：vite 模块图不失效，表现是「css 变了、tsx 没变」
+
+改完 `Toaster.tsx` 后 probe 里 `[role=status]` 数一直是 0，`.rg-toast` 也查
+不到，但 index.css 的新规则已经生效（`cssToastIn: true`）。
+
+直接验证：在 probe 里
+
+```js
+const src = await (await fetch('/src/components/Toaster.tsx', {cache:'no-store'})).text();
+// 取尾部 sourceMappingURL 的 base64 → JSON → sourcesContent[0]
+```
+
+拿到的源码是**旧的**（没有 `role="status"`、没有 `rg-toast`）。也就是 vite 的
+transform 缓存没失效，模块图还在发旧产物。
+
+处理办法：碰一下文件 mtime（`(Get-Item $p).LastWriteTime = Get-Date`）让 vite
+重读，再 `location.reload()` probe，立刻正常。
+
+**排查顺序**：遇到「样式生效了、JSX 改动没生效」，先验 `fetch` 到的源码是不是
+新的，不要按「我改错了」去查代码。
+
+#### 4.134.5 实测与门禁
+
+probe（1340×860，`?gw=http://127.0.0.1:8788`；8788 未起，`/api/*` 全
+`ERR_CONNECTION_REFUSED` 属已知噪声）：
+
+```
+容器   role=status  aria-live=polite  aria-atomic=false  空时 children 0
+提示   animationName=toastIn  animationDuration=0.18s
+       文本「外观已切换为「石墨轻雾」」
+计数   0 → 点一次 2 → 再点一次 4（一次点击两条 toast，各自动画）
+常驻   2.9s 后 .rg-toast 归 0，[role=status] 仍是 1
+三态   data-reduce-motion=1  → none
+       data-power-save=1    → none
+       data-fx=off          → none
+       移除属性（正常态）    → toastIn
+```
+
+（用标题栏「切换外观主题」按钮触发 —— 它同时弹两条：主题已切换 + 外观描述。
+「复制这一块」那条走 clipboard，在 iframe 里权限被拒，本来就不出 toast，不能
+拿来验。）
+
+门禁：
+
+```
+npx tsc --noEmit     TSC_EXIT=0
+python chkbt.py      css block lines 77 .. 784 / issues 0 / total lines 1552（未变）
+npm run build        2254 modules / 9.78s
+                     dist/index.html 1.11 kB (0.57 gzip)
+                     CSS index-_s66RPiS.css 92.17 kB (gzip 17.07)   §4.133 为 91.89
+                     react 0.06 / icons 42.51 / grid 211.66
+                     JS  index-Bn9S0Pe1.js  396.89 kB (gzip 120.65)  §4.133 为 396.84
+                     charts 449.09 kB (gzip 131.91)
+```
+
+改动面：2 个文件，43 insertions / 5 deletions。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
