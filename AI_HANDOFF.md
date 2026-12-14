@@ -16700,6 +16700,198 @@ npm run build         2255 modules
 
 4. **测量工具的三个坑**：`durationMs` 会短于请求值（要 6000 得 3145.54，`incomplete:false` 仍可信）；`totalMs` 不能相加（嵌套事件是树不是并列）；`trace.stop` 返回的是 `file_` 前缀的 `id` 而不是文件路径，必须原样喂给 `analyze` 的 `fileID`。
 
+## 4.146 模块缩到最小宽度时的溢出：ops 卡「浅 2 列带」
+
+#### 4.146.1 立项：先把「看着很别扭」变成可测的数字
+
+用户的原话是「有些模块缩小放大，看着很别扭」。这句话不能直接改代码 —— 得先找到是**哪一块**、在**哪个宽度**、**差多少**。
+
+于是做了一次全量扫描。判据是三重，缺一不可：
+
+```js
+// 1) 内容是否真的比可视区高 / 宽
+body.scrollHeight - body.clientHeight
+body.scrollWidth  - body.clientWidth
+// 2) 逐子元素 getBoundingClientRect 是否越出 body 的四条边
+// 3) 把滚动位置推到底，看是不是真能滚
+body.scrollTop = 999; body.scrollLeft = 999;
+const canScrollY = body.scrollTop;  const canScrollX = body.scrollLeft;
+```
+
+第一条只能说明「内容高」，第二条会误报装饰元素，第三条才是用户真能感知的东西 —— 有滚动条、能滚、内容被切。三重都过才算缺陷。
+
+扫描分两层：
+
+- **默认布局**：窗口 960 → 1600，每 40px 一档，14 块全量。
+- **最小布局**：把每块强制设成自己的 `toPx(minW) × toH(minH)`，在 frame 宽 960（colW 45.6）与 1340（colW 77.3）两档各扫一遍。
+
+第一层的结果是**全部干净**：
+
+```
+窗口 960 → 1600，14 块 × 每 40px 一档
+  body 溢出        : 0
+  scrollTop / Left : 全部 0
+  唯一报警         : kpi 每档 spill=1
+```
+
+那个 `spill=1` 追下去是 `.fx-aurora` / `.fx-aurora-a` / `.fx-aurora-b` 三个装饰 `span` —— `position: absolute` 且故意负向溢出（做极光光斑用），不是缺陷。**默认首屏在任何窗口宽度下都没有溢出、没有可滚内容。**
+
+（这里要先纠正一次自己：上一轮我读到过「ops 在窗口 1240~1280 溢出 2~4px」，那是**测量污染** —— probe 的 `localStorage['rg.dashboard.v5']` 当时被写成了「全 minW/minH」的测试布局，量到的根本不是默认布局。清掉键 + reload 后重扫，默认布局零溢出。这个教训后面写进方法论。）
+
+第二层扫出了真东西 —— 但它不是「默认布局的问题」，而是**用户手动把卡缩到最小**时的问题。
+
+#### 4.146.2 缺陷：474~496px 的「浅 2 列带」
+
+`ops`（常用运维，grid 索引 11）的 `minW` 是 6。窗口 1240 时 `colW` 68.9，`minW=6` 换算成卡宽就是 **474px** —— 正好一个数字。
+
+而 `.ops-grid` 当时的分档是：
+
+```css
+.rg-dash .ops-grid                       { grid-template-columns: repeat(3, minmax(0,1fr)); }
+@container (max-width: 499px)  .ops-grid { repeat(2, minmax(0,1fr)); }
+@container (min-width: 1180px) .ops-grid { repeat(6, minmax(0,1fr)); }
+```
+
+474 落在 `max-width: 499px` 的 2 列档里。6 个按钮排 2 列 → **3 行**。逐项算：
+
+```
+ops 卡 12 行 = 218px
+.rg-mbody clientHeight = 161px   (218 - 55 头部 - 12×... 实为 p-3 的 24px 内边距后)
+按钮高:  卡宽 474 → 41px
+         卡宽 484 → 41px
+         卡宽 496 → 42px
+3 行 = 123 + gap 16 = 139 + padding 24 = 163  >  161   → 溢出 2px
+3 行 = 126 + gap 16 = 142 + padding 24 = 166  >  161   → 溢出 4px
+```
+
+实测三档：
+
+```
+卡宽 472  →  2 列, 按钮 41, 溢出 2px
+卡宽 484  →  2 列, 按钮 41, 溢出 3px
+卡宽 496  →  2 列, 按钮 42, 溢出 4px
+卡宽 508  →  3 列, 按钮 50, 溢出 0      ← 跨过 499 阈值，回到 2 行
+```
+
+**注意 496 → 508 这一步：卡只宽了 12px，列数却从 2 跳到 3，按钮从 42px 跳到 50px，溢出从 +4px 直接归零。** 这就是「看着很别扭」的物理来源 —— 不是渐变，是一次跳档，而且跳档前后各有一小段是坏的。
+
+根因是阈值摆错了位置：`499` 这个数让 2 列档向上延伸到了 499px，而 2 列在这个宽度区间必须排 3 行，3 行塞不进 161px。真正该切 3 列的位置是 **460px** —— 460 时按钮 48px，2 行 96 + gap 8 + padding 24 = 128，留 33px 余量。
+
+#### 4.146.3 修复：2 列阈值 499 → 459
+
+`desktop/src/pages/Overview.tsx` 只动两处数字（L600 / L614），注释同步更新：
+
+```css
+/* 改前 */  @container (max-width: 499px)   /* 2 列 */
+/* 改后 */  @container (max-width: 459px)   /* 2 列，3 列从 460px 起 */
+```
+
+第二处是同一阈值的按钮内边距规则，**必须跟着一起改**：
+
+```css
+@container (max-width: 459px) {
+  .rg-dash .ops-grid > .ops-btn { padding-top: 4px; padding-bottom: 4px; }
+}
+```
+
+如果只改第一处，460~499 之间会变成「3 列 + 8px padding」的组合 —— 按钮比 2 列档高出 8px，两行下来反而多 16px。两处阈值必须同源，这是本次改动的**唯一隐性约束**。
+
+改后完整实测（`it.style.width` 逐档设，格式 `[卡宽, 列数, 按钮高, 溢出, 最长文字截断]`）：
+
+```
+300  2 列  40px  0   28      ← 极窄，描述被省略 28px（约 3 字）
+350  2 列  40px  0    3
+400  2 列  40px  0    0
+440  2 列  40px  0    0
+459  2 列  40px  0    0      ← 2 列档上界，干净
+460  3 列  48px  0   22      ← 3 列档下界，零溢出
+472  3 列  49px  0   18
+484  3 列  49px  0   14
+496  3 列  50px  0   10
+508  3 列  50px  0    6
+520  3 列  51px  0    2
+540  3 列  51px  0    0      ← 描述完整
+600  3 列  51px  0    0
+```
+
+**溢出列整列归零。** 代价是 460~520 区间描述文字被 `ellipsis` 吃掉最多 22px（约两个字，出现在「清理账号当前绑定出口」这种最长文案上），到 540px 起完全恢复。而这个区间只在**侧栏展开 且 ops 被拖到 minW** 时才会出现 —— 默认窗口 1340 时 ops 卡宽 524px，落在 520~540 之间的干净区。
+
+同一改动下默认布局回归（窗口 1000 → 1560 每档扫 14 块 `scrollHeight - clientHeight` 与可滚距离）：
+
+```
+1000 dashW 719  bad []
+1100      819  bad []
+1200      919  bad []
+1240      959  bad []
+1280      999  bad []
+1340     1059  bad []
+1440     1159  bad []
+1560     1279  bad []
+```
+
+全空 —— 没有引入回归。
+
+#### 4.146.4 顺手验证：minW/minH 本身是充分的
+
+既然在查缩放，就把 `lib/dashboard.ts` 里那套 minW/minH 也验一遍。方法是把每块强制设成 `toPx(minW) × toH(minH)`，看 body 是否溢出：
+
+```
+frame 宽 960 (colW 45.6) 与 1340 (colW 77.3) 两档
+  所有块 scrollHeight - clientHeight = 0
+  960 档的 trunc: kpi 6 处 / connect 1 处 / ops 3 处
+    → 全部是 ellipsis 正常截断，不是溢出、不可滚
+再把每块宽度从默认值一路缩到 minW（步长 12px）扫溢出: 全部 clean
+```
+
+结论：**`MODULES` 里的 minW/minH 数值是充分的，不需要动。** 那块表里唯一和三块「need > minH」的矛盾（`tiers` 15→17、`checkinCal` 12→15、`ops` 12→13），是把 `hot` 那种「窄宽度下 detail 行折行导致内容变高」的块混在一起算的，判据本身不严格；本次用三重判据复测，minH 全部达标。
+
+同时确认了 `.rg-mbody` 的垂直居中机制工作正常（`Overview.tsx` L716-737）：
+
+```css
+.rg-dash .rg-mbody { display: flex; flex-direction: column; }
+.rg-dash .rg-mbody > :first-child { margin-top: auto; }
+.rg-dash .rg-mbody > :last-child  { margin-bottom: auto; }
+.rg-dash .rg-mbody:has(> .kpi-grid) { display: block; }  /* kpi 例外，靠 grid 自己撑 */
+```
+
+实测 14 块上下留白基本对称：
+
+```
+kpi 144/10/10    traffic 313/12/12   health 313/85/85    tiers 351/83/83
+hot 351/10/10    calls   237/72/72   connect 237/35/43   checkinCal 275/74/74
+modelRank 275/12/12  failRank 275/12/12  ops 182/35/35
+freeQuota 237/12/12  cost 237/14/14
+```
+
+`connect` 的 35/43 差 8px 是 4 行 `border-b` 累计出来的，不是 bug。**留白不对称的块只有它一个，且差值 8px 在 237px 的正文里看不出来，不修。**
+
+#### 4.146.5 门禁与结论
+
+```
+npx tsc --noEmit      TSC_EXIT=0
+python chkbt.py       css block lines 77 .. 808 / issues 0 / total lines 1576
+python chkcss.py      lines 2256  bytes 98277  braces 252=252  unclosed comments 0
+npm run build         2255 modules / 5.40s
+  dist/assets/index-BnSY9-ff.css   94.07 kB (gzip 17.45)   ← 与 v0.2.43 逐字节一致
+  dist/assets/index-CY4JWFzu.js   399.82 kB (gzip 122.17)  ← +0.42 kB
+```
+
+CSS 产物一字未变，因为这两条 `@container` 规则写在 `Overview.tsx` 的样式字符串里（随组件注入），不进 `index.css`。JS 的 +0.42 kB 全部是注释文字 —— `459` 那两段解释性注释也一起打进了 bundle（这是本项目一贯的取舍：把「为什么是这个数字」留在代码旁边，比省 400 字节重要）。
+
+**本节结论**：模块缩放的「别扭」不是一个笼统的观感问题，它有一个精确定位 —— `ops` 卡在 460~499px 的 2 列档排 3 行，超出正文 2~4px；而 499 这个阈值让这个坏区间正好盖住了 `minW=6` 在 1240~1300 窗口下算出的卡宽。把阈值前移到 459，坏区间整体消失，默认布局零回归。
+
+### 方法论：先分「默认布局」和「最小布局」两层，再谈缩放
+
+1. **「默认布局有问题」和「缩到最小有问题」是两件完全不同的事，必须分开测。** 本节第一次扫描混着测，读到「ops 在 1240~1280 溢出」，于是差点去改 `minH` —— 而实际上那个读数来自被污染的测试 localStorage（全 minW/minH），默认布局在任何窗口宽度下都是零溢出。分层测之后，缺陷的性质立刻变了：不是「布局算错」，而是「用户手动缩到最小时某一档阈值摆歪」。
+
+2. **溢出要用三重判据，单独任何一条都会骗人。** `scrollHeight > clientHeight` 只能说明内容高；`getBoundingClientRect` 越界会把 `.fx-aurora` 这种故意负向溢出的装饰元素算成缺陷（本节就误报了一次）；只有「把 `scrollTop` / `scrollLeft` 推到底，看实际能滚多少」才是用户真能感知的。三者都成立才叫缺陷。
+
+3. **容器查询的成对阈值必须同源修改。** `ops` 有两条规则都挂在 `max-width: 499px` 上：一条切列数，一条收按钮 padding。只改列数不改 padding，460~499 会变成「3 列 + 8px padding」，比原来的 2 列还高 16px —— 修一个 bug 造一个更大的 bug。凡是同一个断点控制多项属性，改之前先 `grep` 一遍这个数字。
+
+4. **「跳档」是「像搭积木」的物理定义。** 496px → 508px，卡只宽 12px，列数 2→3、按钮 42→50px、溢出 +4→0。用户在拖动缩放时看到的就是这种突变。真正能消掉观感的不是禁用跳档（列数必须离散），而是**让每一档在自己的区间内都是干净的** —— 坏区间只剩零宽，跳档就只是换了个排法，不再是「跳过去之前是坏的」。
+
+5. **测量脚本必须有复原路径。** 本节改过十几轮 `it.style.width`，其中一次单次 `evaluate` 超 60s 被打断，留下 8 块带内联 `width/height` 的脏状态（尺寸全变 0）。正确做法是进循环前 `snap = it.getAttribute('style')`，出循环后 `it.setAttribute('style', snap)`；**不要用 `it.style.width = ''`** —— 空串清不掉 RGL 自己写的 `height`，会残留。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
