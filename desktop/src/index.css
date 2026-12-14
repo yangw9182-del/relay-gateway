@@ -446,10 +446,86 @@ html[data-fx='off']::view-transition-new(root) {
   }
 }
 
+/**
+ * §4.128 补上两处漏掉的弹层入场。
+ *
+ * 全站 7 个弹层里，SheetModal（sheetIn 220ms）、InspectorDrawer（drawerIn 240ms）
+ * 有入场动画，而命中率最高的两个反而是「瞬间出现」：
+ *   - 命令面板 `⌘K`（`CommandPalette`）：遮罩和面板同一帧硬切；
+ *   - 积木动效面板（`FxPicker`）：右上角浮层，点「动效」按钮直接弹出。
+ *
+ * 这三条都只动 opacity / translate / scale，不参与布局：
+ *   - rg-veil       遮罩淡入 160ms（比面板快一档，读起来是「先压暗、再落下」）
+ *   - rg-cmdk-panel 命令面板 220ms，从上方 -10px 落下 + 0.985 放大
+ *   - rg-pop-panel  右上浮层 220ms，从上方 -8px 落下 + 0.97 放大，
+ *                   `transform-origin: top right` 让它「从按钮那一角长出来」
+ *
+ * 用默认 fill-mode（none）而不是 `both`：全站既有的 sheetIn / drawerIn / animate-fade-in
+ * 都是 none。`both` 会在动画被合成线程节流时把元素**按住**在 from 态（opacity 0），
+ * 一旦那一帧没跑到，用户看到的是「点了没反应」；none 则最差只是少一段过渡，
+ * 元素立刻处于可见终态。入场动画宁可丢效果，也不能丢可见性。
+ */
+@keyframes veilIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes cmdkIn {
+  from {
+    opacity: 0;
+    transform: translateY(-10px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes popIn {
+  from {
+    opacity: 0;
+    transform: translateY(-8px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.rg-veil {
+  animation: veilIn 160ms ease-out;
+}
+
+.rg-cmdk-panel {
+  animation: cmdkIn 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.rg-pop-panel {
+  animation: popIn 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  transform-origin: top right;
+}
+
 /* 减少动效下直接落到终态（全局 0.001ms 规则已兜底，这里补 fill-mode 防闪） */
 html[data-reduce-motion='1'] [class*='[animation:sheetIn'],
-html[data-reduce-motion='1'] [class*='[animation:drawerIn'] {
+html[data-reduce-motion='1'] [class*='[animation:drawerIn'],
+html[data-reduce-motion='1'] .rg-veil,
+html[data-reduce-motion='1'] .rg-cmdk-panel,
+html[data-reduce-motion='1'] .rg-pop-panel {
   animation: none !important;
+}
+
+/* 省电 / 关动效 / 窗口隐藏：同样直接落到终态 */
+html[data-power-save='1'] .rg-veil,
+html[data-power-save='1'] .rg-cmdk-panel,
+html[data-power-save='1'] .rg-pop-panel,
+html[data-fx='off'] .rg-veil,
+html[data-fx='off'] .rg-cmdk-panel,
+html[data-fx='off'] .rg-pop-panel {
+  animation: none;
 }
 
 /* Layered Bento cards & subtle glass panels */

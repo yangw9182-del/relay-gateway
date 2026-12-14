@@ -49,11 +49,14 @@ export function CommandPalette({
 
   return (
     <div
-      className="fixed inset-0 z-[75] flex flex-col items-center bg-black/30 pt-[13vh] backdrop-blur-sm"
+      /* §4.128：全站 7 个弹层里只有这里和积木动效面板没有入场动画，
+         而 ⌘K 是命中率最高的一个入口，硬切读起来像「按下去没反应，然后突然出现」。
+         遮罩 160ms 淡入、面板 220ms 从上方 -10px 落下，都只动 opacity/transform。 */
+      className="rg-veil fixed inset-0 z-[75] flex flex-col items-center bg-black/30 pt-[13vh] backdrop-blur-sm"
       onClick={onClose}
     >
       <div
-        className="apple-glass w-[min(580px,92vw)] overflow-hidden rounded-2xl"
+        className="rg-cmdk-panel apple-glass w-[min(580px,92vw)] overflow-hidden rounded-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex h-12 items-center gap-2.5 border-b border-hairline/80 px-4">

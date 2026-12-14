@@ -88,10 +88,13 @@ export function FxPicker({
 
   return (
     <div className="fixed inset-0 z-[60]" role="dialog" aria-label="积木动效">
-      <div className="absolute inset-0 bg-black/25 backdrop-blur-[2px]" onClick={onClose} />
+      {/* §4.128：遮罩独立淡入（160ms），面板从「动效」按钮那一角弹出（220ms）。
+          之前这两层和 CommandPalette 一样是同一帧硬切，点按钮的瞬间面板已经在那了，
+          没有任何「打开」的过渡感。 */}
+      <div className="rg-veil absolute inset-0 bg-black/25 backdrop-blur-[2px]" onClick={onClose} />
       <div
         ref={box}
-        className="apple-card absolute right-4 top-16 flex max-h-[76vh] w-[420px] flex-col overflow-hidden shadow-soft-lg"
+        className="rg-pop-panel apple-card absolute right-4 top-16 flex max-h-[76vh] w-[420px] flex-col overflow-hidden shadow-soft-lg"
       >
         <header className="flex shrink-0 items-center justify-between gap-2 border-b border-hairline/70 px-3.5 py-2.5">
           <div className="flex items-center gap-1.5">
