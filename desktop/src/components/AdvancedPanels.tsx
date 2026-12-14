@@ -15,7 +15,7 @@ import {
 import { api, openExternalUrl, post } from '../lib/api';
 import { fmtCompact } from '../lib/format';
 import { APP_VERSION } from '../lib/version';
-import { AppleSwitch, Pill } from './Controls';
+import { AppleCheckbox, AppleSwitch, Pill } from './Controls';
 import { ArmButton, SlideToConfirm } from './Interactions';
 import { Num } from './overview/CountUp';
 
@@ -590,22 +590,23 @@ export function RandomCheckinAndPythonRescueCard({
           ['wb_lottery', 'WorkBuddy 盲盒抽奖'],
           ['wb_tasks', 'WorkBuddy 成长任务'],
         ].map(([key, label]) => (
-          <label key={key} className="inline-flex cursor-pointer items-center gap-1.5">
-            <input
-              type="checkbox"
-              checked={rc ? rc[key] !== false : true}
-              onChange={async (e) => {
-                try {
-                  await post('/api/checkin/random', { action: 'save', [key]: e.target.checked });
-                  void load();
-                } catch (err: any) {
-                  if (String(err?.message).includes('401')) onAskKey();
-                  onToast(err?.message || '保存设置失败', 'bad');
-                }
-              }}
-            />
-            <span className="text-ink">{label}</span>
-          </label>
+          /* §4.110：这里原来直接用浏览器原生 <input type="checkbox">（13×13，外观由 UA
+             决定，深色主题下是一块自带白底的方块）。全站其它 20 处勾选都用 AppleCheckbox
+             （16×16 圆角、走语义色、深色主题反色），只有这两处漏了。 */
+          <AppleCheckbox
+            key={key}
+            checked={rc ? rc[key] !== false : true}
+            onChange={async (next) => {
+              try {
+                await post('/api/checkin/random', { action: 'save', [key]: next });
+                void load();
+              } catch (err: any) {
+                if (String(err?.message).includes('401')) onAskKey();
+                onToast(err?.message || '保存设置失败', 'bad');
+              }
+            }}
+            label={label}
+          />
         ))}
       </div>
       {plugins.length > 0 && (
@@ -1439,14 +1440,14 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
                 placeholder="月度预算 (USD, 0=不告警)"
                 className="h-8 w-52 rounded-lg border border-hairline bg-elevated px-2.5 text-ink"
               />
-              <label className="flex cursor-pointer items-center gap-1.5 text-[12px] text-muted">
-                <input
-                  type="checkbox"
-                  checked={!!alertsCfg.notify_checkin}
-                  onChange={(e) => setAlertsCfg({ ...alertsCfg, notify_checkin: e.target.checked })}
-                />
-                签到结果也推送
-              </label>
+              {/* §4.110：原生 checkbox → AppleCheckbox，与全站勾选一致。
+                  原来外面还套了一层 <label>，而 AppleCheckbox 自己就是 <label>，
+                  嵌两层 label 是非法 HTML（点击会触发两次 toggle），所以一起去掉。 */}
+              <AppleCheckbox
+                checked={!!alertsCfg.notify_checkin}
+                onChange={(next) => setAlertsCfg({ ...alertsCfg, notify_checkin: next })}
+                label="签到结果也推送"
+              />
             </div>
             <div className="text-[11px] leading-relaxed text-muted">
               月度预算按用量账本（需在「生态」页开启用量账本）的当月花费判断，超预算自动推送一次；
