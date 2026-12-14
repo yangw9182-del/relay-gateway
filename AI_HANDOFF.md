@@ -11945,6 +11945,73 @@ DOM 不出现，改前那 4 个 13×13 命中是在展开态采到的；改后�
 
 结论：键盘可访问性正常，**不改**。
 
+## 4.112 暗色主题下的纯白按钮：手写反色收口到 sky-400
+
+全站「主操作按钮」原本有两种写法并存：
+
+| 写法 | 浅色 | 暗色 | 处数 |
+|---|---|---|---|
+| `.btn-apple-primary`（`index.css` L482-484） | `bg-zinc-900 text-white` | `dark:bg-sky-400 dark:text-zinc-950` | 全站默认 |
+| 手写反色 | `bg-zinc-900 text-white` | **`dark:bg-white dark:text-zinc-900`** | 3 处 |
+
+#### 4.112.1 症状
+
+graphite（暗色）主题下，接入客户端页 6 个「一键接入网关」按钮实测
+`backgroundColor = rgb(255, 255, 255)`、`color = rgb(24, 24, 27)` —— **纯白块**。
+同一页的主按钮（`.btn-apple-primary`）是 `rgb(56, 189, 248)`（sky-400）。
+一屏里同时存在「纯白主按钮」和「天蓝主按钮」，两者都是页面最强的视觉锚点，
+等于把主次关系拉平了：用户不知道哪个才是真正的下一步。
+
+顺带一个细节：手写版用的是 `hover:opacity-90`，在深色底上半透明会让卡片
+底色透出来，按钮看着发灰；而 `primary` 用的是 `hover:bg-zinc-800` / 
+`dark:hover:bg-sky-300`，颜色是实变的。
+
+#### 4.112.2 改动
+
+| 文件 | 行 | 按钮 |
+|---|---|---|
+| `pages/Clients.tsx` | 187 | 「一键接入网关 / 重新写入配置」 |
+| `pages/Subscriptions.tsx` | 547 | 「打开浏览器」（OAuth 登录流程） |
+| `pages/Subscriptions.tsx` | 649 | 「保存并启用」（手动配置） |
+
+三处统一为：
+
+```
+bg-zinc-900 text-white transition-colors hover:bg-zinc-800
+dark:bg-sky-400 dark:text-zinc-950 dark:hover:bg-sky-300
+```
+
+尺寸（`h-7` / `h-8` / `py-1`）与圆角（`rounded-lg`）保持原样 —— 这些是就地
+小按钮，和 32px 高的 `.btn-apple-primary` 不是同一档，不该一起放大。
+
+#### 4.112.3 验证
+
+- `npx tsc --noEmit` → 0 错误。
+- `chkbt.py` → css block 77..748 / issues 0 / total 1516。
+- `npm run build` → 2254 modules / **7.24s**；CSS `index-Ct-jZ5sw.css`
+  **83.52 kB**（gzip 15.73）；index JS `index-DKUWtXC6.js` **384.31 kB**
+  （gzip 116.64）；icons 42.51 / grid 211.66 / charts 449.09 / react 0.06。
+- 跨主题实测接入客户端 6 个按钮：
+  - graphite / deepsea / nord（暗）→ 全部 `rgb(56,189,248)` 底 + `rgb(9,9,11)` 字；
+  - porcelain / paper（浅）→ 全部 `rgb(24,24,27)` 底 + `rgb(255,255,255)` 字。
+
+#### 4.112.4 保留不动的硬编码色（审计过，属有意）
+
+扫全站 `bg-white` / `bg-black` / `bg-zinc-900` / `text-white` 共 60 处，除上述
+3 处外的都不改：
+
+- **遮罩层**（`bg-black/30` / `bg-black/35` / `bg-black/40`）：`SheetModal`、
+  `InspectorDrawer`、`CommandPalette`、`TitleBar` 的对话框 —— 遮罩在两种主题下
+  都该是黑，换成变量反而会让暗色主题的遮罩失效。
+- **`bg-black/[0.05] dark:bg-white/[0.06]` 这类成对的极淡底**：`CallsTable`
+  的斑马纹、`Clients` / `Subscriptions` 的代码块底、`Sidebar` 的 hover 底、
+  `Pill` 的 neutral tone —— 每处都是浅色压黑、暗色提白，成对出现，语义正确。
+- **`AppleSwitch` 的旋钮** `bg-white`：开关滑块在两种主题下都必须是白的
+  （衬在 emerald-500 / 黑底上），这是 iOS 控件的基本形态。
+- **`ArmButton` 的 done 态** `bg-emerald-500 text-white`：成功绿上的白字。
+- **`TitleBar` 的关闭按钮 hover** `hover:bg-rose-500 hover:text-white`：危险红
+  上的白字。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
