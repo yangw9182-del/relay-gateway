@@ -11229,6 +11229,170 @@ total lines 1501`（本节未改 `Overview.tsx`）。
 （gzip 15.39）；index JS `index-D0tZXKKb.js` **383.99 kB**（gzip 116.31）；
 icons `icons-8j5qoTXu.js` 42.51 kB；grid 211.66；charts 449.09；react 0.06。
 
+## 4.104 对比度：全站文字收口到 WCAG AA（8 主题 × 12 页）
+
+「界面还是太普通」的另一半原因是**字看不清**：大量小字、灰字、语义色字在浅色卡上
+只有 2.1~4.4 的对比度，界面显得灰扑扑、没有焦点。这一节先把「到底多少处不达标」
+量化，再从三个层面（主题变量、语义色兜底、组件层）一次性收口。
+
+#### 4.104.1 验收脚本与三条必须踩对的坑
+
+在 probe 里注入 IIFE（多行一律用数组 join，模板字面量在 execute 里会解析失败），
+逐元素算 WCAG 相对亮度比值，阈值 4.5（正文）/ 3.0（24px 以上，或 18.66px 以上且 600 字重）。
+
+**坑一：底色合成方向不能反。** 正确做法是把祖先链收集成 `layers`（自近到远，
+遇到 alpha >= 0.999 停），然后**从最底层不透明层开始逐层往上叠**：
+
+```js
+if (layers[layers.length - 1].a < 0.999) layers.push(fallbackCanvas);
+let acc = layers[layers.length - 1];
+for (let i = layers.length - 2; i >= 0; i -= 1) {
+  const t = layers[i];
+  acc = { r: t.r * t.a + acc.r * (1 - t.a), g: ..., b: ... };
+}
+```
+
+第一版写成「acc 当 fg 叠到远层上」，方向颠倒，白卡上的字被算成浅底，虚报了 800+ 条。
+
+**坑二：`opacity` 必须把祖先链乘进去。** 只读元素自身的 `opacity` 会漏掉
+`tr.opacity-65` 这类整行降透明，也会漏掉入场动画的中间态。
+
+**坑三：每页要等 1.9~2.0 秒。** 表格异步加载 + `animate-fade-in` 220ms 未结束时，
+整页 opacity 还在 0.65 附近，会捕到大量假阳性。批量扫时单次 evaluate 最多 4 页，
+否则 60s 超时。
+
+验收口径（排除项，都是有意语义而不是缺陷）：
+
+- `button[disabled]` / `[aria-disabled=true]`：`btn-apple-*` 都带 `disabled:opacity-45`，
+  禁用态不属于可读正文。
+- `tr.opacity-65`：`Accounts.tsx` 里「未启用」的账号行整行降透明，是「不可用」的语义。
+- `placeholder:`：非正文。
+- 纯图标容器（只有 svg 子元素、没有文本节点）。
+- 大字号用 3.0 阈值：KPI 大数字 19.8px 的 4.49 是达标的，第一版按 4.5 判会误报。
+
+#### 4.104.2 改前实测（关键数字）
+
+浅色四主题在**白卡**上的 `--c-muted` 比值：porcelain 4.83 / graphite 4.55 /
+sakura 4.58 / sand 4.33；在 **elevated** 上更低（4.02~4.62）。nord 最差：
+surface 3.85 / elevated 3.31。obsidian / midnight / forest 三套本来是 6.3~8.0，
+不用动。
+
+Tailwind 语义色档位（白卡底）：500 档 emerald 2.54 / sky 2.77 / amber 2.15 /
+rose 3.67 / violet 4.23；600 档 3.19~4.70；700 档 5.02~7.10。全站 `500` 档用了
+**189 处 / 29 个文件**，而且 500 档本来是给深色底调的。
+
+同色系 12~15% 浅底上更差（这是胶囊按钮的真实底色）：emerald 600 只有 4.41、
+violet 600 4.37、`btn-apple-danger`（rose 600 字 + rose 12% 底）3.70。
+
+#### 4.104.3 改动一：主题变量 `--c-muted`（5 套）
+
+括号内为 画布 / 白卡 / 同色系浅底胶囊：
+
+| 主题 | 原值 | 新值 | 改后 |
+|---|---|---|---|
+| porcelain | 113 113 122 | **102 102 110** | 5.22 / 5.69 / 4.56 |
+| graphite | 100 116 139 | **82 96 116** | 5.87 / 6.39 / 4.83 |
+| sakura | 138 110 120 | **114 91 100** | 5.67 / 6.18 / 4.95 |
+| sand | 133 118 100 | **108 96 81** | 5.62 / 6.12 / 4.78 |
+| nord | 150 161 179 | **196 205 219** | 7.79 / 6.28 / 5.38 |
+
+sakura 与 sand 都收紧过两轮：第一版取 121 97 106 / 117 104 88，白卡与画布都过了，
+但在 `bg-black/[0.06]` 的胶囊底上只有 4.50 / 4.23，再各压一档才到 4.95 / 4.78。
+nord 同样两轮：180 190 205 在 surface 5.36、elevated 4.60 都过了，但
+`bg-white/[0.08]` 的小胶囊上只有 4.30，抬到 196 205 219 后 5.03。
+
+#### 4.104.4 改动二：语义色浅色兜底（一次性重映射）
+
+逐文件改 189 处要动 29 个文件，而且以后新写的代码还会漏。改为在 `index.css`
+的色盲块之后加一段**未分层**的规则 —— 未分层的优先级天然高于 Tailwind 的
+`@layer utilities`，所以能覆盖所有 `text-*-500/600/700`：
+
+```css
+html:not(.dark) .text-emerald-500 { color: rgb(4 120 87); }   /* 800 */
+html:not(.dark) .text-sky-500     { color: rgb(3 105 161); }
+html:not(.dark) .text-amber-500   { color: rgb(180 83 9); }
+html:not(.dark) .text-rose-500    { color: rgb(190 18 60); }
+html:not(.dark) .text-violet-500  { color: rgb(109 40 217); }
+```
+
+600 档与 700 档同理各一组，全部映射到 800 档（emerald `6 95 70` / sky `7 89 133` /
+amber `146 64 14` / rose `159 18 57` / violet `91 33 182`）。
+
+- 600 档在白卡只有 3.19~4.70，在胶囊底上更差，直接跳 800。
+- 700 档白卡及格（5.02~7.10），但侧栏 active 徽标 `bg-sky-500/15 + text-sky-700`
+  实测只有 4.72（porcelain）/ 4.55（graphite），10.5~11px 的小字实测 4.34，
+  所以一起抬。改后浅底 emerald 6.67 / sky 6.50 / amber 6.32 / rose 6.58 / violet 7.45。
+- `dark:` 变体的 400 档完全不受影响（选择器带 `html:not(.dark)`），暗色主题的层次
+  保持原样。
+
+#### 4.104.5 改动三：暗色主题
+
+**全局（`html.dark`）**：只抬 rose 与 violet 两族。它们 500 档在 elevated 底上
+4.41 / 4.09 / 3.72（rose）与 3.83 / 3.54 / 3.22（violet），抬到 rose-300
+`253 164 175` → 8.57 / 7.94 / 7.22，violet-300 `196 181 253` → 8.78 / 8.13 / 7.39。
+sky / emerald / amber 在 elevated 上 4.93~5.85 起步已过线，**刻意不动** ——
+否则整套暗色语义色都提亮一档，红黄蓝绿的层次会消失。
+
+**nord 专属**：nord 是唯一一套「浅色暗主题」（canvas 46 52 64 / surface 59 66 82 /
+elevated 67 76 94），500 档全线 2.38~4.69，400 档 4.03~5.17 也不够。所以
+sky / emerald / amber 提到 **300 档**（`125 211 252` / `110 231 183` / `252 211 77`），
+rose / violet 提 rose-300 / violet-300，`btn-apple-danger` 单独压一档（实测 3.88）。
+
+这里有个必须记住的坑：`dark:text-sky-400` 这种变体在 DOM 上的**类名字面带冒号**，
+选择器必须写成 Tailwind 生成的 `.dark\:text-sky-400`：
+
+```css
+html.dark[data-theme='nord'] .text-sky-400,
+html.dark[data-theme='nord'] .text-sky-500,
+html.dark[data-theme='nord'] .dark\:text-sky-400 { color: rgb(125 211 252); }
+```
+
+第一版只写了 `.text-sky-400`，扫出来还有 6 类残留，加上 `.dark\:` 钩子后才归零。
+`btn-apple-danger` 是 `@apply ... dark:text-rose-400` 编进 `@layer components` 的，
+DOM 上根本没有那个类名，只能按组件名改。
+
+#### 4.104.6 改动四：组件层 6 处
+
+- `Controls.tsx` `Pill` 六个 tone 的 700 档 → 800 档（同色系浅底上 700 只有
+  amber 4.51 / emerald 4.81 / sky 5.02）。胶囊是 11px 小字，是最吃亏的一类。
+- `TimeChart.tsx` 三处 `text-muted/70` 与 `/90` → 满档 `text-muted`：graphite / sand
+  上 `/70` 只有 4.49 / 4.31。改满档后 5.33~5.87 起步。曾试过 `index.css` 里加一条
+  `.rg-ghost-tick` 兜底规则，最后还是改成在组件里写满档 —— 兜底规则会掩盖
+  「为什么这里要 90%」的语义。
+- `HealthModule.tsx` 两处：`text-rose-500 / text-emerald-500`（「无异常」原 2.54）
+  与 `text-sky-500`（「管理出口 →」原 2.77）→ 700 + `dark:` 400。
+- 错误态两处 `text-rose-500/90`（3.33）→ `text-rose-700 dark:text-rose-400`：
+  `Controls.tsx` 的 `ErrorState` 标题、`Pool.tsx` 的「代理池状态未能加载」。
+- `Accounts.tsx` 的 `/` 分隔符 `text-muted/60`（2.51）→ `text-muted`（100 处）。
+- `Checkin.tsx` 失败表的时间戳去掉 `opacity-70`（3.02，44 处）—— 10px 的时间戳
+  本来就需要实。
+
+#### 4.104.7 实测（8 套主题 × 12 页全 0）
+
+逐页扫描（每页等 1.95s、先 `scrollTop = 0`），结果：
+
+| 主题 | 低于 AA 条数 |
+|---|---|
+| porcelain / graphite / sakura / sand | 0 / 0 / 0 / 0 |
+| obsidian / midnight / forest / nord | 0 / 0 / 0 / 0 |
+
+porcelain 在 `data-colorblind='1'` 下同样 0 条。
+
+切主题的方式：直接写 `root.dataset.theme = X` + `classList.add('dark')` 对 CSS 变量
+即时生效，**但必须等 900ms 以上再量** —— 否则会捕到变量已切、`html:not(.dark)`
+兜底规则尚未失效的中间态，nord 曾因此虚报 22 条 1.56~2.09 的假阳性。
+
+截图复查 porcelain 与 nord：小字（副标题、表格次级列、胶囊标签）明显更实，
+语义色（绿点、蓝链接、红错误）变深但仍能分辨色相，没有失去层次。
+
+#### 4.104.8 构建基准（本节后）
+
+`npx tsc --noEmit` → 0 错误；`python -X utf8 chkbt.py` → css block `77 .. 740` /
+issues 0 / total 1501（未变）。`npm run build` → 2254 modules / 6.83s；CSS
+`index-D9srH4NJ.css` **83.79 kB**（gzip 15.73，+1.78）；index JS
+`index-B6_1K8at.js` **384.06 kB**（gzip 116.31）；icons 42.51 / grid 211.66 /
+charts 449.09 / react 0.06。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
