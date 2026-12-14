@@ -13164,6 +13164,261 @@ running 动画：fadeIn 0.22s / rgEnter 0.24s ×14 / fxAuroraA 13s
    如果三处都是「在线也 pulse」，那就要反过来讨论「这个动画是否值得保留」，
    结论会不一样。
 
+## 4.123 分段控件滑块默认开启（含暗色选中块比轨道更暗的真 bug）
+
+#### 4.123.1 立项：23 处调用里只有 1 处有滑块
+
+`SegmentedControl` 是 `components/Controls.tsx` 里唯一的通用分段控件，全站 23 处真实调用：
+InspectorDrawer×2、TrafficModule×1、Accounts×2、CallHistory×1、Checkin×2、Ecosystem×1、
+Groups×2、Logs×3、Models×1、Overview×1、Pool×2、Settings×3。
+
+其中**只有 `pages/Logs.tsx` L218 那处显式传了 `sliding`**，其余 22 处切换时都是
+「旧高亮块瞬间消失、新高亮块瞬间出现」。分段控件的切换是用户最常做的动作之一
+（筛选时间窗、切视图、切分类），硬跳读起来就像「页面重绘了一下」——这正是
+「动效没体现出来」的典型症状：不是没有动效，而是该有的地方没有。
+
+滑块本身是纯绝对定位的 `span`，不参与布局，按钮加 `z-[1]` 压在它上面，
+所以开启滑块对点击、聚焦、Tab 顺序零影响。保留 `sliding={false}` 作逃生口
+（当前无人使用）。
+
+#### 4.123.2 硬编码的 3px / 26px 为什么必须换掉
+
+第一版滑块写的是 `top-[3px] h-[26px]` + `translateX()`，因为分组外框是
+`p-[3px]`、按钮是 `h-[26px]`。这在独立卡片里没问题，但**同一个控件放进首页模块头里
+就必然错位**：`pages/Overview.tsx` L509-511 有一条
+
+```
+.rg-dash .rg-actions .rg-seg { padding: 2px }
+```
+
+把外框内边距从 3px 改成 2px；按钮高度也改由 `--rg-ctl-h: 22px` 推导。
+
+所以滑块测量改成量按钮自己的四条几何量：
+
+```
+setBar({ x: el.offsetLeft, y: el.offsetTop, w: el.offsetWidth, h: el.offsetHeight })
+```
+
+`wrap.querySelector('[data-seg="' + CSS.escape(value) + '"]')`，并在
+`useLayoutEffect` 里用 `ResizeObserver` 观察 wrap。**量按钮的 offset 永远对**，
+不管父级 padding、字号、clamp 宽度怎么变。
+
+滑块渲染：
+
+```
+<span aria-hidden
+  className="rg-seg-thumb pointer-events-none absolute left-0 top-0 rounded-[7px]
+             bg-surface shadow-sm ring-1 ring-black/[0.05]
+             transition-[transform,width] duration-200 ease-out
+             dark:bg-white/[0.09] dark:ring-white/[0.10]"
+  style={{ transform: 'translate(' + x + 'px, ' + y + 'px)', width: bar.w, height: bar.h }} />
+```
+
+按钮类名同时简化：删掉「非 sliding 时给激活按钮补 `bg-surface + shadow-sm + ring`」
+的条件分支（滑块恒在，那套补丁是冗余），`transition` 收到 `transition-colors duration-200`，
+只补间文字颜色。激活 `font-semibold text-ink`，非激活 `font-medium text-muted hover:text-ink`。
+
+#### 4.123.3 暗色下发现并修掉的真 bug：选中块比轨道还暗
+
+开启滑块后走暗色截图，选中块看起来是**凹下去的**。取样确认：
+
+```
+轨道 .rg-seg   bg-elevated/90  →  obsidian 下 rgb(32 32 38)
+滑块 .rg-seg-thumb  bg-surface →  obsidian 下 rgb(22 22 26)   ← 更暗
+```
+
+浅色主题下 `surface`（255）比 `elevated`（约 246）亮，方向是对的；暗色主题下
+token 关系反过来，于是「选中」读成「按下」。而且原来的 `shadow-sm` 在
+接近纯黑的底上根本投不出影子。
+
+修法是给暗色单独一档叠加白：
+
+```
+dark:bg-white/[0.09] dark:ring-white/[0.10]
+```
+
+9% 白叠在 `rgb(32 32 38)` 上合成约 `rgb(53 53 60)`，比轨道亮一档，
+再配 10% 白描边就有了凸起感。**这条经验可推广：凡是「叠在 elevated 之上表示选中」
+的块，都不能直接用 surface，暗色下必须显式加白。**
+
+#### 4.123.4 实测
+
+滑动补间确实在跑（点击前 `translate(46px, 2px)` 宽 45 → 点击后 `translate(91px, 2px)`）：
+
+```
+150ms 采样点  matrix(1, 0, 0, 1, 164.632, 3)
+终   态       matrix(1, 0, 0, 1, 184, 3)
+transition   transform 0.2s cubic-bezier(0, 0, 0.2, 1), width 0.2s
+```
+
+全 12 页逐页比对 `.rg-seg-thumb` 与激活按钮的 rect：
+
+```
+11 页 dx / dy / dw / dh 全 0
+监控与流水「1 天 / 3 天」那处 dx: 1（左按钮宽 44、右按钮 45 的亚像素舍入，肉眼不可见）
+segH 全 34（模块头内为 22）
+```
+
+首页模块头那处（15m / 30m / 60m）专门验了 2px padding 是否被量到：
+
+```
+thumb  { h: 16, top: 0, x: 0 }
+btn[0] { h: 16, top: 2, w: 44 }
+segH: 22
+```
+
+三段吻合，无错位。
+
+#### 4.123.5 一个「tsc 过但页面白屏」的坑
+
+中途把注释写成了
+
+```
+{cond && (
+  {/* 说明 */}
+  <span />
+)}
+```
+
+JSX 里 `{cond && (` 之后紧跟的 `{/* */}` 是**非法语法**（表达式位置不能放 JSX 注释），
+Vite 的 HMR 直接 `Failed to reload /src/components/Controls.tsx`，整个 probe
+iframe 变成空白（`document.body.innerText.length === 0`），
+**而 `tsc --noEmit` 依然报 0 错**。
+
+判断依据只能是 console 里的 `[hmr] Failed to reload`。规则：JSX 注释必须
+写在 `{cond && (` 的**外面**，紧贴条件表达式的上一行。
+
+---
+
+## 4.124 主题切换走 View Transition 交叉淡入
+
+#### 4.124.1 立项：整站颜色一帧内全换
+
+`lib/themes.ts` 的 `applyTheme` 原来只做三件事：写 `data-theme`、`classList.toggle('dark')`、
+写 localStorage。八套色板（雅白云母 / 石墨轻雾 / 深邃炭黑 / 暗夜极光 / 墨韵松林 /
+樱雾晨光 / 戈壁暖沙 / 北境冷杉）全部是 CSS 变量，一改属性，整站的底色、边框、
+阴影、注色在同一帧内同时跳变。
+
+主题入口有两个：顶栏的月亮/太阳按钮（周期轮换）和设置页的八套色板。
+两者都是高频点击目标，却完全没有过渡 —— 这是全站剩下最大的一处「硬切」。
+
+已确认运行环境（Tauri WebView2 / Chromium）支持 `document.startViewTransition`：
+实测一次快照耗时约 321ms，期间 `document.getAnimations()` 只有 1 条。
+
+#### 4.124.2 实现
+
+`themes.ts` 先把三条写入集中成 `writeTheme(def)`，再新增：
+
+```ts
+type ViewTransitionDoc = Document & {
+  startViewTransition?: (cb: () => void) => { finished: Promise<void> };
+};
+
+function themeMotionAllowed(): boolean {
+  // 减少动效 / 省电 / 全局关动效 → 不套过渡，直接落盘
+}
+
+export function applyThemeAnimated(id: ThemeId): ThemeDef {
+  const def = resolveTheme(id);
+  const doc = document as ViewTransitionDoc;
+  if (!themeMotionAllowed() || typeof doc.startViewTransition !== 'function') {
+    writeTheme(def);
+    return def;
+  }
+  doc.startViewTransition(() => writeTheme(def));
+  return def;
+}
+```
+
+`applyTheme` 保留（内部走 `writeTheme`），`cycleNextTheme` 改为
+`return applyThemeAnimated(next.id)`。`App.tsx` 的 `selectTheme` 改成
+`const def = applyThemeAnimated(id);`，import 同步换名。
+
+`index.css` 新增 §4.124 段（紧跟 §4.122 的 `.rg-orb-ping` 之后）：
+
+```css
+::view-transition-old(root),
+::view-transition-new(root) { mix-blend-mode: normal; }
+
+::view-transition-old(root) {
+  animation-name: -ua-view-transition-fade-out;
+  animation-duration: 120ms;
+  animation-timing-function: ease-out;
+}
+::view-transition-new(root) {
+  animation-name: -ua-view-transition-fade-in;
+  animation-duration: 260ms;
+  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+html[data-reduce-motion='1']::view-transition-old(root), html[data-reduce-motion='1']::view-transition-new(root),
+html[data-power-save='1']::view-transition-old(root),  html[data-power-save='1']::view-transition-new(root),
+html[data-fx='off']::view-transition-old(root),        html[data-fx='off']::view-transition-new(root) {
+  animation: none;
+}
+```
+
+时长选 120ms 出 / 260ms 入：旧图先退干净，新图慢一拍铺上来，
+交叉发生在后半程，读起来是「新主题浮上来」而不是「两张图互相磨」。
+
+#### 4.124.3 必须记住的坑：UA 给伪元素挂了**两条** animation
+
+第一版只写了 `mix-blend-mode: normal`，实测 computed 仍是 `plus-lighter`，
+画面明显发亮发灰。原因是 UA 默认给 `::view-transition-old/new(root)` 各挂两条动画：
+
+```
+-ua-view-transition-fade-out
+-ua-mix-blend-mode-plus-lighter   ← 它在动画期间强制覆写 mix-blend-mode
+```
+
+后者在动画运行期间把 `mix-blend-mode` 按动画优先级改回 `plus-lighter`，
+普通声明根本压不住。**必须用 `animation-name` 只保留 fade 那一条**，
+UA 的混合模式动画不存在了，`mix-blend-mode: normal` 才真正生效。
+
+这是 View Transition 最容易踩的一个坑：看起来是普通 CSS 属性，实际被
+一条隐藏的 UA 动画劫持。
+
+#### 4.124.4 实测
+
+正常态在设置页点「深邃炭黑」后 90ms 读两伪元素的 computed：
+
+```
+oldV { blend: normal, dur: 0.12s, name: -ua-view-transition-fade-out }
+newV { blend: normal, dur: 0.26s, name: -ua-view-transition-fade-in }
+```
+
+`plus-lighter` 已消失。按 40ms 步进采样帧数：约 40ms 起出现 5 条
+`-ua-view-transition-*`，约 491ms 归 0（交叉淡入与各卡自身的 200ms 颜色过渡都已收尾）。
+
+降级两档都验过：
+
+```
+data-reduce-motion='1'  →  主题确实切换（dataset.theme 变了），view-transition 动画数 0
+data-power-save='1'     →  同上，动画数 0
+```
+
+即「减少动效」和「省电模式」下仍是原来的硬切，语义与全站其余动效一致。
+
+#### 4.124.5 门禁与两条方法论
+
+```
+npx tsc --noEmit   0 错误
+python chkbt.py    css block lines 77 .. 776 / issues 0 / total lines 1544（未变）
+npm run build      2254 modules / 7.17s
+                   CSS index-DEdTCGHM.css 89.21 kB（gzip 16.62，§4.123 为 88.44）
+                   JS  index-DtXanRoQ.js  386.15 kB（gzip 117.55）
+```
+
+方法论一：**先统计调用分布，再决定改组件默认值**。`sliding` 这个 prop
+存在了很久却只有 1/23 处在用，说明它不是「少数场景的定制」，而是
+「写的时候忘了开」。改默认值比逐个加 prop 更不容易漏，且留下一处显式
+`sliding={false}` 作对照。
+
+方法论二：**改组件默认值之后必须逐页量几何**。滑块从硬编码 3px 改成实测
+offset 后，如果只在首页看，会以为「全站都对了」；实际是首页那处 padding 恰好
+被 `.rg-dash .rg-actions .rg-seg { padding: 2px }` 改过，正是最容易错的位置。
+逐页 diff 12 页的 rect 只用一次脚本，却排除了唯一一类「看起来动了但错位」的回归。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
