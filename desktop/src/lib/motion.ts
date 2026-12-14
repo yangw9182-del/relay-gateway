@@ -66,8 +66,12 @@ export const FX_DEFS: FxDef[] = [
 
 export const FX_MAP = new Map<FxId, FxDef>(FX_DEFS.map((f) => [f.id, f]));
 
-/** 默认只开「零成本」的几项；循环类动画交给用户自己按模块点亮。 */
-export const DEFAULT_FX: FxId[] = ['hoverLift', 'easing', 'countUp'];
+/** 默认只开「零成本」的几项；循环类动画交给用户自己按模块点亮。
+ *  `scrollReveal` 是 cost 1（只在进入视口时跑一次 transition，不常驻），
+ *  加进来是为了让**首屏之下**的积木滚到眼前时有一点真实的运动 —— 早先默认
+ *  三项（hoverLift / easing / countUp）全要等用户去 hover 或等数据变化才动，
+ *  首屏看上去完全是静态的，这也是「动效根本没体现出来」的一部分（§4.139）。 */
+export const DEFAULT_FX: FxId[] = ['hoverLift', 'easing', 'countUp', 'scrollReveal'];
 
 export interface MotionConfig {
   /** 动效总开关（关掉后只剩必要的 150ms 过渡） */
@@ -81,6 +85,24 @@ export interface MotionConfig {
 }
 
 const LS_KEY = 'rg.motion.v1';
+/** §4.139 一次性迁移标记：给存量 defaults 补 scrollReveal，补过就不再补 */
+const MIG_KEY = 'rg.motion.mig.scrollReveal';
+
+function readMigrated(): boolean {
+  try {
+    return localStorage.getItem(MIG_KEY) === '1';
+  } catch {
+    return true;
+  }
+}
+
+function writeMigrated(): void {
+  try {
+    localStorage.setItem(MIG_KEY, '1');
+  } catch {
+    /* 隐私模式：下次启动会再补一次，无副作用 */
+  }
+}
 
 export function normalizeFx(list?: unknown): FxId[] {
   if (!Array.isArray(list)) return [];
@@ -122,7 +144,23 @@ export function lowPowerDevice(): boolean {
 
 export function loadMotion(): MotionConfig {
   const saved = readLocal() || {};
-  const defaults = normalizeFx(saved.defaults);
+  let defaults = normalizeFx(saved.defaults);
+  /* 存量用户早就把 defaults 写进 localStorage 了（通常是 hoverLift / easing /
+     countUp），改 DEFAULT_FX 对他们是无效的 —— 新默认只影响首次启动的人。
+     scrollReveal 之前在这套布局里根本跑不起来（§4.139），所以没人会手动选它；
+     这里做一次一次性迁移，把 scrollReveal 补给存量用户，让他们下次启动就能
+     看到滚动入场。只补一次（MIG_KEY 落盘），用户之后自己取消不会被强行加回来。 */
+  if (defaults.length && !defaults.includes('scrollReveal') && !readMigrated()) {
+    defaults = [...defaults, 'scrollReveal'];
+    writeMigrated();
+    /* 同时写回存档：只写内存的话，这次启动能看到滚动入场，下次启动又没了
+       （MIG_KEY 已经落盘，迁移不会重跑）。 */
+    try {
+      localStorage.setItem(LS_KEY, JSON.stringify({ ...saved, defaults }));
+    } catch {
+      /* 隐私模式：仅本次会话生效 */
+    }
+  }
   /* 低配自动省电只在「用户从没表过态」时生效。
      早先是 saved.powerSaver === true || lowPowerDevice()，等于把用户显式关掉的
      省电又悄悄打开：4 核机器上设置页明明显示「标准」，cost 3 的循环动效却全被

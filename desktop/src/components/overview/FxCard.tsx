@@ -61,6 +61,54 @@ function usePowerSaver(): boolean {
 }
 
 /**
+ * 滚动进入视口时的淡入上浮（Scroll Reveal）。
+ *
+ * 之前这条效果是纯 CSS 的 `animation-timeline: view()`，实测在首页完全没用：
+ * 栅格项是 `position: absolute` + `transform` 平移摆位的，view() 时间轴在那个
+ * 滚动区里算不出正确几何，四次滚动采样的 progress 全是 1、opacity 全是 1 ——
+ * 动画从头到尾停在终点（§4.139）。所以改成观察者驱动：
+ *
+ * - 第一次回调时**只有确实不在视口里的卡**才加 `.fx-pre`（压暗 + 下移 10px），
+ *   首屏可见的卡一个类都不加，免得和 `rgEnter` 的入场撞车、也免得慢一帧闪一下；
+ * - 之后某张卡进入视口 → 摘掉 `.fx-pre`，由 `.fx-scrollReveal` 上的 transition
+ *   把 opacity / translate 过渡回原位，然后 `unobserve`，一张卡只演一次；
+ * - 关掉动效 / 减少动效时 `enabled` 为 false：不加类、不挂观察者。
+ *
+ * 只碰 opacity 与 translate 两个属性，没有 animation、没有 fill-mode。
+ */
+function useScrollReveal(root: React.RefObject<HTMLDivElement | null>, enabled: boolean) {
+  useEffect(() => {
+    const el = root.current;
+    if (!el) return;
+    if (!enabled || typeof IntersectionObserver === 'undefined') {
+      el.classList.remove('fx-pre');
+      return;
+    }
+    let first = true;
+    const io = new IntersectionObserver(
+      (entries) => {
+        for (const e of entries) {
+          if (e.isIntersecting) {
+            e.target.classList.remove('fx-pre');
+            io.unobserve(e.target);
+          } else if (first) {
+            // 首帧就在视口外的才藏；已经在屏幕里的保持原样
+            e.target.classList.add('fx-pre');
+          }
+        }
+        first = false;
+      },
+      { threshold: 0.01, rootMargin: '0px 0px -6% 0px' },
+    );
+    io.observe(el);
+    return () => {
+      io.disconnect();
+      el.classList.remove('fx-pre');
+    };
+  }, [enabled, root]);
+}
+
+/**
  * 一块积木的动效外壳。
  *
  * 分工（每层只负责一件事，互不覆盖 transform）：
@@ -90,6 +138,7 @@ export function FxCard({
   const hasTilt = fx.includes('tilt');
   const hasMag = fx.includes('magnetic');
   const hasParallax = fx.includes('parallax');
+  const hasReveal = fx.includes('scrollReveal');
   const off = usePointerFxOff();
   const powerSave = usePowerSaver();
   // 省电模式下聚光灯被 CSS 隐藏，指针监听也就没必要挂（见 usePowerSaver 注释）
@@ -243,6 +292,9 @@ export function FxCard({
       el.style.removeProperty('--fx-py');
     };
   }, [hasParallax]);
+
+  // 滚动显示：进入视口才挂（淡入 + 上浮），三态下 enabled=false 连观察者都不建
+  useScrollReveal(root, hasReveal && !off && !powerSave);
 
   const cls = `${fxClasses(fx)} ${className}`.trim();
 
