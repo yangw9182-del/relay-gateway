@@ -11130,6 +11130,105 @@ const [advMounted, setAdvMounted] = useState(false);
 +0.53）；index JS `index-x6ufkwHR.js` 383.24 kB（gzip 115.95，+1.69）；icons
 `icons-8j5qoTXu.js` 42.51 kB（+0.25）；charts 449.09 / grid 211.66 / react 0.06。
 
+## 4.103 预设切换后的布局空洞：first-fit 回填 + 顺序取模板规范序
+
+#### 4.103.1 现象
+
+1340 宽点「运维视图」（8 个模块）后，`.react-grid-layout` 宽 1059，各块坐标：
+
+| 模块 | x | y | w | h |
+|---|---|---|---|---|
+| 核心指标 | 0 | 0 | 1059 | 180 |
+| 请求吞吐趋势 | 0 | 190 | 613 | 370 |
+| 控制总览 | 0 | 570 | 1059 | 180 |
+| 健康度与出口分布 | 625 | 760 | 434 | 370 |
+| 站点分级与活号分布 | 0 | 760 | 524 | 408 |
+| 高速主力站点 Top | 536 | 1140 | 523 | 408 |
+| 最近调用 | 0 | 1558 | 613 | 294 |
+| 常用运维 | 0 | 1862 | 1059 | 218 |
+
+「请求吞吐趋势」独占 y=190 整行却只有 7 栅格宽，右侧 5 栅格约 **446px 全空**；
+「健康度」被压到和「站点分级」挤一行；hero 从顶部掉到 y=570。这就是用户说的
+「像搭积木、缩小放大看着很别扭」在预设切换上的表现。
+
+#### 4.103.2 为什么 RGL 的垂直压实救不回来
+
+react-grid-layout 2.4 的 `ResponsiveGridLayout` 里
+`const compactor = compactorProp ?? compactorFor("vertical")` —— 默认就是垂直压实，
+没有被禁用。`synchronizeLayoutWithChildren()` 末尾也确实 `return compactor.compact(...)`。
+
+问题在 `classicCompactor(axis)` 的语义：`compact()` 里 `sorted = [...layout].sort(axis.compare)`，
+只让每个块**向上滑到第一个障碍**为止。整行 12 栅格的 hero 把栅格横切成几段，
+被预设剔除的模块原来占着半行，剩下的块滑不回去 —— 空隙永远留在那里。
+
+#### 4.103.3 改法：packLayout（first-fit 重新堆叠）
+
+新增 `packLayout(list, cols, rankOf)`（`lib/dashboard.ts`）：按 `rankOf` 排序后，逐块找
+**最靠上、且最靠左**的空位放下，`w` / `h` 一个字节都不改，只重算 `x` / `y`。
+
+排序基准刻意**不取当前坐标**，而取模板在 `MODULES` 里的位置
+（`hero → kpi → traffic → health → …`）。第一版按当前 `(y, x)` 排序，实测出现**坐标漂移**：
+
+```
+运维视图  → hero@0,874
+全部模块  → hero@0,874   ← hero 的排名已变成倒数，永远回不到顶部
+运维视图  → hero@0,874
+```
+
+改用规范序后每档预设的排布是**确定的**：同一预设无论从哪个状态切进来，坐标都一样。
+
+接入点在 `applyPreset` 循环末尾：
+
+```ts
+/* §4.103：过滤后回填空洞。尺寸不动，顺序取模板的规范顺序，只重算 x/y。 */
+const cols = (COLS as Record<string, number>)[bp] ?? 12;
+layouts[bp] = changed ? packLayout(kept, cols, rankOf) : kept;
+```
+
+`changed` 由「显示集合是否真的变化」算出：
+
+```ts
+const before = new Set(cur.instances.map((i) => i.key));
+const changed = before.size !== instances.length || instances.some((i) => !before.has(i.key));
+```
+
+→ **只有集合真变了才重排**，重复点同一个预设不动布局（用户手摆的坐标不会被自己
+无意义的点击打乱）。
+
+#### 4.103.4 实测
+
+**1340×860（porcelain）**
+
+| 视图 | 页高 | 横向 | 关键坐标 |
+|---|---|---|---|
+| 运维视图 | 2199 → **1819** | 0 | traffic (0,190) 与 health (625,190) 并排；hero (0,0) |
+| 成本视图 | **1287** | 0 | traffic (0,190) + modelRank (625,190)；freeQuota (0,874) + cost (536,874) |
+| 极简视图 | **788** | 0 | kpi (0,0) + traffic (0,190) |
+| 全部模块 | **2465** | 0 | hero (0,0)；14 块无空洞 |
+
+六次来回切（运维 / 全部 ×3）：同一预设三次坐标**完全一致**，页高稳定 1819 / 2465，
+横向溢出全程 0。
+
+**960×760**
+
+| 视图 | 页高 | 模块数 | `.rg-mbody` 内部滚动 |
+|---|---|---|---|
+| 全部模块 | 2504 | 14 | 0 |
+| 运维视图 | 1858 | 8 | 0 |
+| 成本视图 | 1326 | 6 | 0 |
+| 极简视图 | 718 | 2 | 0 |
+
+14 个模块 `scrollHeight == clientHeight`，无内部滚动条，横向溢出 0。
+
+`npx tsc --noEmit` → 0 错误。`chkbt.py` → `css block lines 77 .. 740 / issues 0 /
+total lines 1501`（本节未改 `Overview.tsx`）。
+
+#### 4.103.5 构建基准
+
+`npm run build` → 2254 modules / 7.54s；CSS `index-CKf7VSm_.css` **82.01 kB**
+（gzip 15.39）；index JS `index-D0tZXKKb.js` **383.99 kB**（gzip 116.31）；
+icons `icons-8j5qoTXu.js` 42.51 kB；grid 211.66；charts 449.09；react 0.06。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
