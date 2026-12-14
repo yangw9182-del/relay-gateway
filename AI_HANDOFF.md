@@ -12444,6 +12444,88 @@ hero 卡没有 `.rg-mbody`，本节的扫描覆盖不到它。它的正文层是
 `142px + overflow-y-auto`，§4.114 已单独确认 960×620 下 142 == 142 不滚动。
 以后再加模块时，「有没有 `.rg-mbody`」决定它会不会被这套检测扫到。
 
+## 4.117 数据表行 hover：全站统一，补 4 张表缺失的行反馈
+
+这一节不是「加新效果」，是把**已经存在但只覆盖了一半表格**的一个微交互补齐。
+起因是扫 12 页的 `<tr>` 时发现三类不一致，其中第一类是真的缺功能。
+
+#### 4.117.1 扫描结果：三类不一致
+
+| 文件 | 表格数 | 状态 |
+|---|---|---|
+| `Accounts.tsx` | 1 | 合规：`/45` + `transition` + `hover:bg-elevated/55` |
+| `Models.tsx` | 1 | 合规 |
+| `Groups.tsx` | 1 | **底色不一致**：`hover:bg-elevated/60` |
+| `Checkin.tsx` | 3 | 第 1、3 张合规；**第 2 张缺 `transition`** |
+| `Pool.tsx` | 3 | 第 3 张合规；**第 1、2 张完全没有 hover** |
+| `Logs.tsx` | 1 | **缺 `transition`** |
+| `Ecosystem.tsx` | 1 | **完全没有 hover** |
+| `Settings.tsx` | 1 | **完全没有 hover** |
+| `CallHistory.tsx` | — | 不是 `<table>`，虚拟列表，不在范围 |
+
+所以实际缺陷是 **4 张表没有行反馈**（Pool ×2、Ecosystem、Settings），
+外加 2 张表有 hover 但**瞬间跳变没有过渡**（Checkin 第 2 张、Logs），
+再加 1 处底色取值和全站不同（Groups 的 `/60`）。
+
+#### 4.117.2 为什么「没有 hover」比「hover 颜色不对」严重
+
+这些表都是密集行（代理出口池的黑名单、批量实测结果、调用概览、子密钥），
+行高 28~32px、每行 4~8 列。没有行反馈时，鼠标横移过一行，**眼睛无法确认
+自己在读哪一行**，尤其是列宽近似、数值都是数字的表 —— 用户读错行是常态。
+`hover:bg-elevated/55` 在浅色下是 `248 250 252` 上叠 55% 的 `244 245 248`
+附近，L 差约 0.008，够被感知但不会抢走内容；暗色下 elevated 比 surface 亮
+一点，方向天然正确。
+
+`transition` 更是必要的：没有它，行底色在鼠标进出时是硬切，快速扫表时
+会出现一串闪烁。`transition`（默认 150ms / ease）刚好落在微交互窗口
+100–200ms 内。
+
+#### 4.117.3 改动（7 处，全部是 className 字符串）
+
+新增 `transition` + `hover:bg-elevated/55`：
+
+1. `Pool.tsx` L374　黑名单表 `<tr key={r.url}>`（原 `border-hairline/45`）
+2. `Pool.tsx` L476　批量实测结果表 `<tr key={i}>`（原 `/40`）
+3. `Ecosystem.tsx` L874　调用概览表 `<tr key={i}>`（原 `/40`，
+   thead L863 是 `sticky top-0 ... bg-surface`，粘性表头和行 hover 不冲突）
+4. `Settings.tsx` L641　子密钥表 `<tr key={k.id}>`（原 `/40`）
+
+只补 `transition`（hover 已存在）：
+
+5. `Checkin.tsx` L826　`<tr key={x.name}>`
+6. `Logs.tsx` L325　`<tr key={...}>`
+
+统一底色：
+
+7. `Groups.tsx` L269　`hover:bg-elevated/60` → **`/55`**
+
+统一后 `/45` 表的标准形态：
+
+```
+border-b border-hairline/45 transition last:border-b-0 hover:bg-elevated/55
+```
+
+`/40` 的那三张（Pool 第 2 张、Ecosystem、Settings）**保留原分隔线浓度**，
+只加 `transition` + `hover` —— 分隔线浓淡是各自表格密度的差异，不该一刀切。
+
+#### 4.117.4 构建基准（本节后）
+
+- `npx tsc --noEmit` → 0 错误
+- `chkbt.py` → css block `77 .. 756` / issues 0 / total **1524**（未变，纯 tsx）
+- `npm run build` → 2254 modules / **7.31s**；
+  **CSS `index-JJNEfwVg.css` 87.04 kB（gzip 16.18，与 §4.116 完全一致）**
+  —— 这些 utility 类本来就被别的表用着，没有新增任何 CSS 规则；
+  index JS `index-BA6JFlSX.js` **384.82 kB**（gzip 116.85，+0.15 kB）
+- commit `218a058`，6 files / 7 insertions / 7 deletions
+  → main `650c23d2615c551e17036c43fc3417e44b828658`
+
+#### 4.117.5 方法论
+
+「全站一致」这件事必须先扫再改，不能凭印象。这次扫出来的 4 张缺 hover 的
+表，其中两张（Ecosystem 的调用概览、Settings 的子密钥）在前几轮改版里都
+被翻过，但一直没人注意到它们没有行反馈 —— 因为**单独的截图看不出「hover
+不存在」**，只有把鼠标移上去才暴露。扫描 `<tr` 是唯一可靠的发现方式。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
