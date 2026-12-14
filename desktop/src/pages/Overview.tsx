@@ -121,6 +121,21 @@ function useGridStyles() {
   border-right-color: rgb(var(--c-muted) / 0.55);
   border-bottom-color: rgb(var(--c-muted) / 0.55);
 }
+/* §4.140 四角手柄收成 12×12 —— 22×22 会盖住模块头最右边的按钮。
+   满宽卡（核心指标 / 常用运维）在 >=900px 容器下操作区是右对齐的，最后一个
+   图标按钮右边缘距卡片右边只有 14.8px，而 ne 手柄从卡片右边往左铺 22px，
+   于是按钮最右一列 7.2px 宽、15.2px 高的区域被一枚**透明**手柄吃掉：按在那里
+   不是「移除」而是开始缩放。层级上没法救 —— .fx-body 有 z-index:1 的层叠上下文，
+   按钮自己的 z-index 再大也爬不出手柄的 z-index:5，而把卡片整层抬到 6 又会让
+   四边手柄在卡片范围内的可抓区全部失效。
+   所以改尺寸：12px 比 14.8px 的按钮内缩量还小，两个矩形彻底不再相交。
+   四角只是「两个方向一起拉」的便捷入口，12px 仍够点；n/s/e/w 四条边的手柄
+   尺寸与位置都没动。 */
+.rg-dash .react-grid-item > .react-resizable-handle-ne,
+.rg-dash .react-grid-item > .react-resizable-handle-nw {
+  width: 12px;
+  height: 12px;
+}
 /* 四边中点的 handle 改成短亮条，避免四个角全是三角 */
 .rg-dash .react-grid-item > .react-resizable-handle-n,
 .rg-dash .react-grid-item > .react-resizable-handle-s,
