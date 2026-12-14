@@ -14593,6 +14593,165 @@ CSS 增 0.21 kB 即本轮新增的两条属性选择器组；JS 增 1.33 kB 主�
 
 提交 `b2392533`（`fix(desktop): 三处弹层补入场动画与焦点陷阱，修省电模式漏关`）。
 
+## 4.133 输入框补无障碍名：placeholder 不能当名字
+
+#### 4.133.1 立项：上一轮补完了 select/switch/checkbox，这一轮扫到最严重的一类
+
+§4.131 把 select / switch / checkbox 三类控件的无障碍名补齐，12 页覆盖率
+做到 100%。但那次的扫描器只覆盖了这三类选择器，`input` 与 `textarea` 完全
+没进扫描范围。这轮把输入框也算进来，结果比前一类严重得多：
+
+```
+全站 input / textarea（排除 hidden / checkbox / radio）  61 个
+其中没有任何无障碍名的                                    58 个
+其中连 placeholder 都是空的                                2 个
+```
+
+58 / 61，也就是说输入框这一类的「有名字」比例只有 5%。
+
+而且这次不是「名字取得不好」，是**这一类控件从来没人当它是控件**。
+select 和 switch 至少还有 `title`、`option` 文字，输入框只有 placeholder。
+
+#### 4.133.2 placeholder 不是无障碍名的三条理由
+
+这条要在文档里写清楚，因为下次很容易又想「有 placeholder 就行了」。
+
+**一、输入第一个字符就消失。** placeholder 的生命周期只到第一次输入为止。
+读屏用户 Tab 到框里、输入、再回头想确认「我在填哪个字段」，名字已经没了。
+无障碍名必须与内容无关、全程存在。
+
+**二、它同时承担「示例值」和「说明文字」两种职责，念出来不是名字。**
+实际扫到的 placeholder 里大量是这种：
+
+```
+模型（模糊）            留空表示不校验
+日限额（0=不限）        有效小时（0=永久）
+账号 / 站点 / 备注      name（如 cursor-work）
+```
+
+「留空表示不校验」是提示不是名字。用它当 accname，读屏会念
+「留空表示不校验 编辑框」，用户听到的是一句关于这个框的评论，
+而不是这个框叫什么。
+
+**三、有两个框连 placeholder 都是空的。** 代理出口池里的
+「目标出口数量」（`type=number`）与「外部程序路径」（`type=text`），
+属性上一个字都没有。读屏只能念「编辑框」，连猜都没得猜。
+
+结论：这一类一律补 `aria-label`。名字全部取自该输入框所在卡片 / 所在行的
+可见中文，不新造术语 —— 与 §4.131 的做法一致，宁可叫「子 Key 日限额」
+这种有点啰嗦的名字，也不要发明一个界面上看不到的词。
+
+#### 4.133.3 一次跑完一个文件：按行号倒序插入
+
+61 处逐个手改不现实，做法是建 `fix_*.py`，把「行号 → 文案」写成 dict：
+
+```python
+M = {
+    219: 'ccswitch 深链回显',
+    228: '粘贴 ccswitch 深链',
+    ...
+}
+for ln in sorted(M, reverse=True):      # 关键：倒序
+    i = ln - 1
+    line = L[i]
+    if not (line.strip().startswith('<input') or line.strip().startswith('<textarea')):
+        print('SKIP', ln, line.strip()[:40])
+        continue
+    indent = line[:len(line) - len(line.lstrip())]
+    L.insert(i + 1, indent + '  aria-label="' + M[ln] + '"')
+```
+
+三个要点：
+
+* **倒序插入**。按行号从小到大插，第一处插完后面全部位移一格，
+  第二个行号就指错了。倒序则前面所有行号都不受影响。
+* **插入前 assert 那一行确实是标签起始行**。行号是我从静态扫描器输出里抄的，
+  中途如果改过别的文件会漂。断言失败就打 `SKIP` 跳过，不硬插 ——
+  硬插会把 `aria-label` 塞进注释、塞进字符串、塞进 `onChange` 表达式里。
+* **一个文件一次跑完**。跨文件分批跑时忘了更新行号，第二批就会错位。
+
+16 个文件、86 行新增，最后一次 `npm run build` 从 394.58 kB 涨到
+396.84 kB（+2.26 kB），就是这些属性文本。
+
+#### 4.133.4 两处踩坑
+
+**坑一：`<label>` 包着 input，不等于有名字。**
+
+静态扫描器一开始把 3 处判为「in-label，已命名」，直接跳过了：
+
+```
+Accounts.tsx    <label> <Search 图标/> <input ... /> </label>
+Models.tsx      同上
+Logs.tsx        同上
+```
+
+但 label 里只有图标组件，没有文字节点，`textContent` 是空串。
+无障碍名的计算规则是「label 元素的文本内容」，与其内部有没有 input 无关。
+**内层有 input 不构成名字，要看 label 里有没有字。**
+
+这 3 处在 probe 运行时扫描里是被判为缺名的（运行时按真实 accname 算），
+正好和静态扫描器的判断对不上 —— 这也是为什么静态扫描之后一定要再做
+一轮运行时核对。静态扫描只能告诉你「没有 aria-label 属性」，
+不能告诉你「浏览器算出来的名字是空的」。
+
+**坑二：按 placeholder 锚点找「往后第一个 input」会跨卡片。**
+
+为了省事写了个 `patch_by_anchor(rel, anchor_substr, text)`：找含该子串的行，
+从它往后找第一个 `<input`/`<textarea` 起始行。在 Checkin 撞了一次：
+
+`placeholder="过滤站点"` 那一行后面，第一个 `<input` 属于**另一张卡**
+（手动验证卡里的 `siteQ`），结果两处输入框各自多了一个 `aria-label`，
+其中一个 input 上出现了两个同名属性。TS 不报错、React 只取后者、
+构建也过 —— 属于最难发现的一类脏改动。
+
+已用唯一上下文手工改回：`siteQ` 只保留「搜索站点名」，manualQ 补
+「过滤手动验证站点」。**跨卡片的定位一律手工 `edit` + 唯一上下文，
+不要用通用补丁。** 另外两处 placeholder 写在 input **之后**的
+（Checkin 的 cookieTxt、TitleBar 的全局搜索）`patch_by_anchor` 直接返回
+`no tag after anchor`，也是手工改的 —— 它只能处理 placeholder 在标签前面的情况。
+
+#### 4.133.5 实测与门禁
+
+probe 运行时扫描（1340×860，12 页逐页切）：
+
+```
+选择器  main input:not([type=hidden]):not([type=checkbox]):not([type=radio])
+        main textarea, header input, footer input, footer select
+取名链  aria-label → aria-labelledby 指向元素文本
+        → <label> 直接文本子节点 → <label> textContent
+```
+
+比首轮的 24 多，是因为这次把 `header input`（TitleBar 全局搜索）与
+`footer` 的 select 也算进来了 —— 首轮只扫了 `main`。
+
+```
+修复前   裸框 58 个
+修复后   tot 50 / bad 0
+
+分页 [输入框, 缺名]
+运行概览   3,0    接入站点   4,0    账号运维   3,0    登录反代   2,0
+接入客户端 2,0    可用模型   3,0    监控与流水 3,0    调用历史   4,0
+签到中心   3,0    代理出口池 6,0    生态与账本 5,0    设置与调试 12,0
+```
+
+50 是运行时实际渲染出来的数量，61 是静态扫描含所有条件分支的总数
+（弹层里的输入框要打开弹层才计入，比如订阅的两个弹层）。
+
+门禁：
+
+```
+npx tsc --noEmit   0 错误
+python chkbt.py    css block lines 77 .. 784 / issues 0 / total lines 1552（未变）
+npm run build      2254 modules / 18.71s
+                   CSS index-ByxBvw9v.css 91.89 kB (gzip 17.02)   §4.132 相同
+                   JS  index-3P2gErvc.js  396.84 kB (gzip 120.62) §4.132 为 394.58
+                   icons 42.51 / grid 211.66 / charts 449.09 / react 0.06
+```
+
+静态扫描器 `scan_input2.py` 现在只剩 1 条命中：`AdvancedPanels.tsx`
+一段 §4.110 注释里写着 `<input type="checkbox">` 这行文字，被当成了真标签。
+误报，不需要处理 —— 真实代码用的是 `AppleCheckbox`，自带 label。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
