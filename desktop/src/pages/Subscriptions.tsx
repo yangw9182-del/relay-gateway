@@ -544,7 +544,9 @@ export function SubscriptionsPage({
                       <button
                         type="button"
                         onClick={() => void openExternalUrl(loginFlow.auth_url!)}
-                        className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-zinc-900 px-2.5 py-1 text-[11.5px] font-medium text-white dark:bg-white dark:text-zinc-900"
+                        /* §4.112：同 Clients.tsx，手写反色按钮在暗色下会变成纯白块，
+                           改成跟 .btn-apple-primary 一致的 sky-400 主色。 */
+                        className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-zinc-900 px-2.5 py-1 text-[11.5px] font-medium text-white transition-colors hover:bg-zinc-800 dark:bg-sky-400 dark:text-zinc-950 dark:hover:bg-sky-300"
                       >
                         <ExternalLink className="h-3.5 w-3.5" />
                         打开浏览器
@@ -646,7 +648,8 @@ export function SubscriptionsPage({
                 <button
                   type="button"
                   onClick={() => void handleManualSave()}
-                  className="h-8 rounded-lg bg-zinc-900 px-3.5 font-medium text-white dark:bg-white dark:text-zinc-900"
+                  /* §4.112：手写反色按钮收口到 .btn-apple-primary 的配色。 */
+                  className="h-8 rounded-lg bg-zinc-900 px-3.5 font-medium text-white transition-colors hover:bg-zinc-800 dark:bg-sky-400 dark:text-zinc-950 dark:hover:bg-sky-300"
                 >
                   保存并启用
                 </button>

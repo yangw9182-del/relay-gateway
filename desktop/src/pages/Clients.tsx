@@ -184,7 +184,12 @@ export function ClientsPage({
                     type="button"
                     disabled={busyId === c.id}
                     onClick={() => void handleConnect(c)}
-                    className="inline-flex h-7 items-center gap-1 rounded-lg bg-zinc-900 px-3 text-[11.5px] font-medium text-white hover:opacity-90 dark:bg-white dark:text-zinc-900"
+                    /* §4.112：这一处「主操作」小按钮原来手写了一套反色按钮
+                       （bg-zinc-900 + text-white / dark:bg-white + dark:text-zinc-900），
+                       暗色主题下反而是一块纯白，比页面里所有 .btn-apple-primary
+                       （dark:bg-sky-400 + dark:text-zinc-950）都亮 —— 一屏里出现
+                       两种「主按钮」，主次关系就乱了。改成与 primary 同一套反色逻辑。 */
+                    className="inline-flex h-7 items-center gap-1 rounded-lg bg-zinc-900 px-3 text-[11.5px] font-medium text-white transition-colors hover:bg-zinc-800 dark:bg-sky-400 dark:text-zinc-950 dark:hover:bg-sky-300"
                   >
                     <Plug className="h-3.5 w-3.5" />
                     {c.status === 'connected' ? '重新写入配置' : '一键接入网关'}
