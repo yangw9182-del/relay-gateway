@@ -15033,6 +15033,162 @@ npm run build        2254 modules / 7.94s
 改动量：12 files / 32 insertions / 1 deletion —— 组件 12 行（含注释），
 其余 11 个文件各加 1–3 行 `ariaLabel`。
 
+## 4.136 导航层补分组名、当前页与跳过链接
+
+#### 4.136.1 立项：三条「有视觉、没有语义」
+
+前几轮把「控件有没有无障碍名」扫了一遍（§4.131 下拉/开关/勾选，§4.133 输入框，
+§4.135 分段控件），但那套扫描的选择器全是 `main` 里的可交互元素。导航层
+（`TitleBar` + `Sidebar`）从头到尾没进过画面，这一轮专门扫它，扫出三条。
+
+第一条，分组容器是裸 `div`。`aside nav` 自己有 `aria-label="主导航"`，这是对的；
+但三个分组「控制中心 / 资源与签到 / 系统」的容器就是 `<div className="mb-4">`，
+标题是一行 10.5px 的 `uppercase tracking-wider` 小字。读屏念起来是：
+
+> 主导航 导航 运行概览 按钮 接入站点 按钮 … 调用历史 按钮 签到中心 按钮 …
+
+8 个入口接着 3 个接着 1 个，中间没有任何停顿。视觉上那三条 2px 短竖线（§4.74）
+和 8px 的行间距在做「换区」，读屏一点都收不到。
+
+第二条，12 个导航按钮没有 `aria-current`。激活项靠三样东西表达：`font-semibold`
+加粗、图标 `text-sky-500` 变色、§4.125 那块跟着滑的色块。三种都是纯视觉。读屏念
+「设置与调试 按钮」，听不出这就是当前所在页。
+
+第三条，全站没有跳过导航的路径。`probe` 实测 `<main>` 内可 Tab 元素 141 个，
+而 Tab 序列最前面是标题栏 5 个图标按钮 + 侧栏 12 个入口，一共 17 个。纯键盘用户
+想够到正文，每换一页都要按 17 次 Tab；而且侧栏还有 3 个分组、底部 2 个按钮。
+
+#### 4.136.2 分组：`role="group"` + `aria-labelledby`
+
+```tsx
+{GROUPS.map((grp, gi) => (
+  <div key={grp.title} role="group" aria-labelledby={`rg-navgrp-${gi}`} className="mb-4">
+    <div id={`rg-navgrp-${gi}`} className="relative px-2.5 pb-1.5 pl-[11px] ...">
+      <span aria-hidden className="absolute ..." />
+      {grp.title}
+    </div>
+    <div className="space-y-1">{/* 12 个 button */}</div>
+  </div>
+))}
+```
+
+三个决定：
+
+- **用索引生成 id，不用标题文字**。`grp.title` 是中文，直接塞进 id 虽然合法，但以后
+  改文案（「资源与签到」→「资源」）就得同时改两处，忘一处就失联。`rg-navgrp-0/1/2`
+  跟内容解耦，`GROUPS` 数组增删分组也不会撞。
+- **`role="group"` 而不是 `role="list"` + `role="listitem"`**。这 12 个按钮是导航入口，
+  语义上不是有序集合；而且套 `list` 会让读屏开始播报「列表，3 项」这种对导航没用的
+  计数。`group` + 名字就是「这是一坨，它叫 X」。
+- **分组标题不隐藏**。标题文字保持可见（它本来就是视觉设计的一部分），只是额外成为
+  `aria-labelledby` 的目标。反过来做（`sr-only` 复制一份给读屏）会让同一句话在页面上
+  出现两次，`auto-title` 那种遍历也会多扫一遍。
+
+#### 4.136.3 当前页：`aria-current="page"`
+
+```tsx
+<button ... aria-current={active ? 'page' : undefined}>
+```
+
+两个细节：
+
+- **值用 `"page"` 不用 `"true"`**。`aria-current` 的枚举里 `page` 表示「当前这一页」，
+  `true` 只表示「当前某一项」，还有 `step` / `location` / `date` / `time`。导航栏里
+  `page` 是唯一准确的。
+- **非激活时传 `undefined` 而不是 `false`**。React 对 `undefined` 会直接不渲染这个属性，
+  对 `false` 会渲染 `aria-current="false"` —— 后者虽然合法（表示「不是当前项」），
+  但 12 个按钮里 11 个带一句「不是当前」是纯噪音，无障碍树也不该有它。
+
+#### 4.136.4 跳过链接：`transform` 推到视口外，不能 `display: none`
+
+`App.tsx` 在 `TitleBar` 之前插一条：
+
+```tsx
+<a href="#rg-main" className="rg-skip" onClick={(e) => {
+  e.preventDefault();
+  const el = document.getElementById('rg-main');
+  el?.focus();
+  el?.scrollIntoView({ block: 'start' });
+}}>跳到主内容</a>
+```
+
+`<main>` 加 `id="rg-main" tabIndex={-1}` 与 `outline-none`。
+
+四个决定：
+
+- **不能 `display: none` / `visibility: hidden`**。这两种都会把元素从 Tab 序列里摘掉，
+  链接就永远摸不到 —— 跳过链接的全部意义就是「按一下 Tab 就能摸到」。只能靠
+  `transform: translateY(-160%)` 把它挪到视口外，元素仍在 Tab 序列里。
+- **`tabIndex={-1}` 而不是 `0`**。`-1` 表示「可以被脚本 focus，但不进 Tab 序列」。
+  给 `0` 的话 `<main>` 会成为 Tab 序列里的一站，用户按 Tab 会在整块内容容器上停一下，
+  多一个没有意义的落脚点。
+- **`outline-none`**。`<main>` 尺寸接近整个窗口，默认的 2px 焦点环会把整块内容框一圈，
+  视觉上像「整个页面被选中了」。跳过链接的落点本来就是容器级别，不需要看焦点环。
+  （键盘用户此时要的是「我已经到正文了」，接下来第一个 Tab 会落到正文第一个控件上，
+  那里有正常的焦点环。）
+- **`preventDefault` + 手动 `focus()`**。浏览器对 `<a href="#id">` 的默认行为是把目标
+  滚进视口并把 URL hash 改掉 —— 前者我们要（`scrollIntoView` 显式做，`block:'start'`），
+  后者会在桌面端应用的地址上留一个 `#rg-main`，Tauri 的 `location` 本来就是个不值得
+  污染的字符串。手动 focus 才是真正把键盘焦点送进去的一步，默认的 hash 导航不会。
+
+样式（`index.css`，插在 `.rg-pop-panel` 之后）：
+
+```css
+.rg-skip {
+  position: fixed; left: 12px; top: 10px; z-index: 2147483000;
+  padding: 8px 14px; border-radius: 10px;
+  border: 1px solid rgb(var(--c-accent) / 0.35);
+  background: rgb(var(--c-surface));
+  box-shadow: 0 10px 28px -12px rgb(0 0 0 / 0.28);
+  color: rgb(var(--c-ink)); font-size: 12.5px; font-weight: 600;
+  text-decoration: none;
+  transform: translateY(-160%);
+  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.rg-skip:focus-visible {
+  transform: translateY(0);
+  outline: 2px solid rgb(var(--c-accent) / 0.55); outline-offset: 2px;
+}
+html[data-reduce-motion='1'] .rg-skip,
+html[data-power-save='1'] .rg-skip,
+html[data-fx='off'] .rg-skip { transition: none; }
+```
+
+`z-index: 2147483000` 是刻意比弹层那批（`z-[90]`）高、比 probe 覆盖层
+（`2147483647`）低一位，保证它永远在最上层应用 UI 之上但不挡调试层。
+
+#### 4.136.5 实测与门禁
+
+probe（1340×860，重建后 frame `D74554D120D91CD263670EFCA63AD984`）：
+
+```
+分组      控制中心 8 项 / 资源与签到 3 项 / 系统 1 项
+          三个 aria-labelledby 全部解析出中文标题
+当前页    aria-current="page" 恰好 1 个（设置与调试），切页后跟随
+skip      未聚焦  top=-48（视口外）  transform=translateY(-58.16px)
+          Tab 到它 top=10，:focus-visible=true，transform 过渡到 translateY(0)
+          160ms，transition-property=transform
+激活      回车后 document.activeElement = MAIN#rg-main
+main      MAIN tabindex=-1
+```
+
+第一次验 `skip` 时拿到的是 `top=-48`，以为是没生效；原因是脚本先
+`document.body.setAttribute('tabindex','-1')` 再 `focus()` 才把焦点清零，
+之后必须**用真键盘** `press Tab` 才算 `:focus-visible`（脚本 `el.focus()` 不触发
+该启发式，这一点 §4.129 就记过）。真按 Tab 之后立刻 `top=10`。
+
+门禁：
+
+```
+npx tsc --noEmit    0 错误
+python chkbt.py     css block lines 77 .. 784 / issues 0 / total lines 1552
+npm run build       2254 modules / 5.82s
+                    CSS index-DTHF33pb.css 92.76 kB (gzip 17.27)   §4.135 为 92.17
+                    JS  index-C1k7lzIb.js 397.65 kB (gzip 121.00) §4.135 为 397.33
+                    icons 42.51 / grid 211.66 / charts 449.09 / react 0.06
+git diff --stat     3 files / 72 insertions / 4 deletions
+```
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
