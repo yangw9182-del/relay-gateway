@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Bot,
@@ -43,6 +43,7 @@ import {
 import { BarView, ColumnView, DonutView, ViewModeSwitch } from '../components/overview/ModuleViews';
 import { Num } from '../components/overview/CountUp';
 import { RandomCheckinAndPythonRescueCard } from '../components/AdvancedPanels';
+import { useModalFocus } from '../lib/modal-focus';
 
 export function CheckinPage({
   onToast,
@@ -59,6 +60,8 @@ export function CheckinPage({
 
   const [showCookieModal, setShowCookieModal] = useState(false);
   const [cookieTxt, setCookieTxt] = useState('');
+  const cookiePanelRef = useRef<HTMLDivElement | null>(null);
+  useModalFocus(cookiePanelRef, () => setShowCookieModal(false), showCookieModal);
 
   const [showAutoPanel, setShowAutoPanel] = useState(false);
   const [autoCfg, setAutoCfg] = useState<CheckinAutoConfig>({
@@ -1043,15 +1046,18 @@ export function CheckinPage({
       {/* Cookie Import Modal */}
       {showCookieModal && (
         <div
-          /* §4.130：Cookie 导入弹层补对话框语义（标题 h3 在下面，用 aria-labelledby 指过去）。 */
+          /* §4.130：Cookie 导入弹层补对话框语义（标题 h3 在下面，用 aria-labelledby 指过去）。
+             §4.132：补入场动画 —— 遮罩 rg-veil 160ms 先压暗，面板 sheetIn 220ms 落下。 */
           role="dialog"
           aria-modal="true"
           aria-labelledby="rg-cookie-title"
-          className="fixed inset-0 z-[75] grid place-items-center bg-black/40 p-4 backdrop-blur-sm"
+          className="rg-veil fixed inset-0 z-[75] grid place-items-center bg-black/40 p-4 backdrop-blur-sm"
           onClick={() => setShowCookieModal(false)}
         >
           <div
-            className="apple-glass w-full max-w-[480px] rounded-2xl p-5"
+            ref={cookiePanelRef}
+            tabIndex={-1}
+            className="apple-glass w-full max-w-[480px] rounded-2xl p-5 outline-none [animation:sheetIn_220ms_cubic-bezier(0.22,1,0.36,1)]"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between">

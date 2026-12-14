@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Copy,
@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { api, del, openExternalUrl, post } from '../lib/api';
 import { startPolling } from '../lib/power';
+import { useModalFocus } from '../lib/modal-focus';
 import { AppleSwitch, ErrorState, LoadingState, Pill } from '../components/Controls';
 import { ArmButton } from '../components/Interactions';
 import { SubscriptionsExtrasPanel } from '../components/AdvancedPanels';
@@ -45,6 +46,12 @@ export function SubscriptionsPage({
     domain: string;
     project_id: string;
   } | null>(null);
+
+  /* §4.132 两个弹层的焦点管理（Esc / Tab 循环 / 归还焦点），与 Checkin Cookie 弹层同一套。 */
+  const oauthPanelRef = useRef<HTMLDivElement | null>(null);
+  const tokenPanelRef = useRef<HTMLDivElement | null>(null);
+  useModalFocus(oauthPanelRef, useCallback(() => setLoginFlow(null), []), !!loginFlow);
+  useModalFocus(tokenPanelRef, useCallback(() => setTokenModal(null), []), !!tokenModal);
 
   const load = useCallback(async () => {
     try {
@@ -498,13 +505,18 @@ export function SubscriptionsPage({
       {/* OAuth / Device Code Modal */}
       {loginFlow && (
         <div
-          /* §4.130：补对话框语义（标题用 aria-labelledby 指向上方 h2）。 */
+          /* §4.130：补对话框语义（标题用 aria-labelledby 指向上方 h2）。
+             §4.132：补入场动画 —— 与 Checkin Cookie 弹层同一套节奏。 */
           role="dialog"
           aria-modal="true"
           aria-labelledby="rg-oauth-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
+          className="rg-veil fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
         >
-          <div className="glass w-full max-w-lg rounded-2xl p-5 shadow-2xl">
+          <div
+            ref={oauthPanelRef}
+            tabIndex={-1}
+            className="glass w-full max-w-lg rounded-2xl p-5 shadow-2xl outline-none [animation:sheetIn_220ms_cubic-bezier(0.22,1,0.36,1)]"
+          >
             <div className="flex items-center justify-between">
               <h2 id="rg-oauth-title" className="text-[15px] font-semibold text-ink">
                 授权登录：{loginFlow.provider} ({loginFlow.mode})
@@ -597,13 +609,18 @@ export function SubscriptionsPage({
       {/* Manual Token Import Modal */}
       {tokenModal && (
         <div
-          /* §4.130：同上，Token 导入弹层补对话框语义。 */
+          /* §4.130：同上，Token 导入弹层补对话框语义。
+             §4.132：同上，遮罩淡入 + 面板落下。 */
           role="dialog"
           aria-modal="true"
           aria-labelledby="rg-token-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
+          className="rg-veil fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
         >
-          <div className="glass w-full max-w-md rounded-2xl p-5 shadow-2xl">
+          <div
+            ref={tokenPanelRef}
+            tabIndex={-1}
+            className="glass w-full max-w-md rounded-2xl p-5 shadow-2xl outline-none [animation:sheetIn_220ms_cubic-bezier(0.22,1,0.36,1)]"
+          >
             <div className="flex items-center justify-between">
               <h2 id="rg-token-title" className="text-[15px] font-semibold text-ink">
                 导入 {tokenModal.provider.name} 凭证

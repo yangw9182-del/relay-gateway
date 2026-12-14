@@ -518,10 +518,19 @@ html[data-reduce-motion='1'] .rg-pop-panel {
   animation: none !important;
 }
 
-/* 省电 / 关动效 / 窗口隐藏：同样直接落到终态 */
+/* 省电 / 关动效 / 窗口隐藏：同样直接落到终态。
+   §4.132：这里原来只关掉了 .rg-veil / .rg-cmdk-panel / .rg-pop-panel 三个类，
+   漏了内层面板用的 `[animation:sheetIn…]` 与 `[animation:drawerIn…]` 工具类 ——
+   实测省电模式下（勾上 data-power-save='1'）遮罩的 animationName 是 none，
+   而 sheetIn 面板仍是 `sheetIn / 0.22s`：遮罩瞬时压暗、面板照样落下，两半不同步。
+   减少动效那条（上面）早就带了这两个属性选择器，省电与关动效却没带，属于漏写。 */
+html[data-power-save='1'] [class*='[animation:sheetIn'],
+html[data-power-save='1'] [class*='[animation:drawerIn'],
 html[data-power-save='1'] .rg-veil,
 html[data-power-save='1'] .rg-cmdk-panel,
 html[data-power-save='1'] .rg-pop-panel,
+html[data-fx='off'] [class*='[animation:sheetIn'],
+html[data-fx='off'] [class*='[animation:drawerIn'],
 html[data-fx='off'] .rg-veil,
 html[data-fx='off'] .rg-cmdk-panel,
 html[data-fx='off'] .rg-pop-panel {

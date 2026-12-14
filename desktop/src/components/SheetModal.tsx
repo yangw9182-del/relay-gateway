@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { useModalFocus } from '../lib/modal-focus';
 
 export interface SheetField {
   id: string;
@@ -43,14 +44,10 @@ export function SheetModal({
     setVerifyMsg(null);
   }, [config]);
 
-  useEffect(() => {
-    if (!config) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [config, onClose]);
+  /* §4.132：Esc / Tab 循环 / 归还焦点统一收进 useModalFocus。
+     原来是手写一份 Esc 监听、没有焦点陷阱 —— 打开后 Tab 会穿到遮罩底下。 */
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  useModalFocus(panelRef, onClose, !!config);
 
   if (!config) return null;
 
@@ -80,15 +77,18 @@ export function SheetModal({
 
   return (
     <div
-      className="fixed inset-0 z-[80] grid place-items-center bg-black/35 p-4 backdrop-blur-sm"
+      /* §4.132：遮罩补 rg-veil（160ms 压暗），与三个导入弹层统一；面板本就有 sheetIn。 */
+      className="rg-veil fixed inset-0 z-[80] grid place-items-center bg-black/35 p-4 backdrop-blur-sm"
       onClick={onClose}
     >
       <div
+        ref={panelRef}
+        tabIndex={-1}
         /* §4.130：补对话框语义，标题即 aria-labelledby 目标（h3 在下面）。 */
         role="dialog"
         aria-modal="true"
         aria-labelledby="rg-sheet-title"
-        className="apple-glass w-full max-w-[420px] rounded-2xl p-5 [animation:sheetIn_220ms_cubic-bezier(0.22,1,0.36,1)]"
+        className="apple-glass w-full max-w-[420px] rounded-2xl p-5 outline-none [animation:sheetIn_220ms_cubic-bezier(0.22,1,0.36,1)]"
         onClick={(e) => e.stopPropagation()}
       >
         <h3 id="rg-sheet-title" className="text-[15.5px] font-semibold text-ink">
