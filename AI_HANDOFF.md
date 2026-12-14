@@ -13022,6 +13022,148 @@ probe 里两档视口，13 张卡逐张量 `subTrunc` / `h3Trunc` / 头高：
    `tsc` 报 `TS1005: ';' expected`。`chkbt.py` 也能立刻报出来
    （`BACKTICK 377`）。写注释时用行内代码语义就直接写原文。
 
+## 4.122 空闲动画收敛：全站唯一的常驻空转被摘掉，呼吸环放慢
+
+这一节的起点不是「看着哪里不顺眼」，而是**先把运行时的动画数清楚**。
+
+#### 4.122.1 先数：空闲态到底有几条动画在跑
+
+在 probe 里遍历 `document.querySelectorAll('*')`，读
+`getComputedStyle(el).animationName` 与 `animation-play-state`，逐页统计：
+
+```
+运行概览   21 条   pulse 1 + rgEnter 14（已 finished）+ fxAuroraA 3
+                  + fxAuroraB 2 + ping 1
+接入站点    1 条   pulse 1
+账号运维    1 条   pulse 1
+登录反代    1 条   pulse 1
+接入客户端  1 条   pulse 1
+可用模型    1 条   pulse 1
+监控与流水  1 条   pulse 1
+调用历史    1 条   pulse 1
+签到中心    5 条   pulse 1 + fxAuroraA 2 + fxAuroraB 2
+代理出口池  1 条   pulse 1
+生态与账本  1 条   pulse 1
+设置与调试  1 条   pulse 1
+```
+
+读出来的事实比预想的干净：
+
+- **14 条 `rgEnter` 是入场动画，跑完就 finished**，不占常驻开销；
+- **极光 5 条是 13~19 秒一轮的慢速漂移**，本质上是用一次合成层重绘换整屏质感，
+  是花得值的；
+- **唯一让 12 个页面全部常驻空转的，是顶栏那颗在线小绿点的 `animate-pulse`**
+  —— 2000ms infinite，`opacity 1 ↔ .5`。它每两秒把合成层重绘一次，只为表达
+  「已经连上了」这个根本不会变的事实。
+
+顺带确认了没有新布局 bug（同一轮巡检的三组量）：
+
+```
+默认 14 卡布局   body.scrollHeight === body.clientHeight，14/14 零溢出零留白
+960×620 全 12 页  documentElement 横向溢出 0，非 absolute 元素右边界越界 0 个
+压缩布局（全卡 w=minW/h=minH）  卡头高统一 55px，正文零溢出
+```
+
+所以这一轮不做布局，只做动画收敛。
+
+#### 4.122.2 顶栏绿点：摘掉动画，而不是放慢
+
+```jsx
+/* 改前 */
+<span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500 shadow-…" />
+/* 改后 */
+<span className="h-1.5 w-1.5 rounded-full bg-emerald-500 shadow-…" />
+```
+
+为什么是摘掉而不是放慢：**同样的表达在别处已经有更合理的写法**。
+`Sidebar` 与 `MiniHud` 的状态点一直是「离线才 `animate-pulse`、在线不动」，
+只有顶栏是「在线也 pulse」。三处表达同一个语义，其中两处是对的，
+所以这不是「设计上需要它动」，而是写法不一致漏了。
+
+摘掉后点仍是实心绿 + 一圈柔光，静态外观与原来 pulse 的峰值帧一致，
+切页回来没有任何跳变。
+
+#### 4.122.3 呼吸环：1s → 2.6s，且不覆写 `.animate-ping`
+
+`StatusOrb`（Hero 里「服务运行中」那个小点）原来用 Tailwind 的
+`animate-ping`：1000ms 一轮、`scale 1 → 2`、`opacity .3 → 0`。
+在 7px 的小圆点上，每秒一次的扩散读起来更像报警灯而不是心跳；
+而且它是上面那份清单里**唯一每秒都在重新合成**的那条。
+
+新增独立 keyframes：
+
+```css
+@keyframes rgOrbPing {
+  0%        { transform: scale(1);    opacity: 0.32; }
+  70%, 100% { transform: scale(1.85); opacity: 0; }
+}
+.rg-orb-ping {
+  animation: rgOrbPing 2600ms cubic-bezier(0.33, 0, 0.2, 1) infinite;
+}
+```
+
+`2600ms` 让单帧重绘次数降到原来的 38%；`70%` 处才到终点让扩散的后半程变慢，
+视觉上是「呼出去之后停一停」而不是匀速弹开。
+
+**没有直接覆写 `.animate-ping`**：`Interactions.tsx` 里的点击光晕还在用它 ——
+那里需要快、需要明显，两种语义不该共用一个时长。
+
+#### 4.122.4 抑制规则必须同步，否则省电/隐藏会漏掉它
+
+新类名不跟上原有的三条规则，用户在设置里打开省电也管不到这个环。
+`index.css` §4.99 段两处各补一个选择器：
+
+```
+html[data-hidden='1'] .animate-pulse, .animate-ping, .rg-orb-ping,
+                      .animate-bounce, .animate-fade-in, .animate-spin
+  → animation-play-state: paused      （窗口隐藏：定格，切回来无跳变）
+
+html[data-power-save='1'] / html[data-fx='off'] .animate-pulse,
+  .animate-ping, .rg-orb-ping, .animate-bounce, .animate-fade-in
+  → animation: none                   （用户主动选的稳态：确定性静态）
+```
+
+probe 里三态回读，逐项核过：
+
+```
+base                     orb rgOrbPing|2.6s|running   顶栏点 none
+data-power-save='1'      orb none|0s|running          顶栏点 none
+data-hidden='1'          orb rgOrbPing|2.6s|paused
+恢复                     orb rgOrbPing|2.6s|running
+```
+
+#### 4.122.5 复测、构建基准与一点方法论
+
+复测（probe，1340×860，reload 后点「运行概览」等 2400ms）：
+
+```
+running 动画：fadeIn 0.22s / rgEnter 0.24s ×14 / fxAuroraA 13s
+              fxAuroraB 16s / fxAuroraA 19s / rgOrbPing 2.6s
+              ← pulse 已消失，ping 换成 2.6s
+```
+
+门禁：
+
+- `npx tsc --noEmit` → 0 错误
+- `chkbt.py` → css block `77 .. 776` / issues 0 / total **1544**（未变）
+- `npm run build` → 2254 modules / **11.30s**；CSS `index-38pbTOhB.css`
+  **88.44 kB**（gzip 16.44，§4.121 为 88.17 —— 多出的 0.27 kB 是
+  keyframes 与段注释）；index JS `index-Dx6IFwoY.js` **385.88 kB**
+  （gzip 117.45）
+
+方法论两条：
+
+1. **优化功耗前先把「有几条动画在跑」数出来。** 直觉会指向极光（视觉最显眼），
+   但一量就发现极光是 13~19 秒一轮、14 条 rgEnter 早已 finished，真正每页都在
+   空转的是一条 2000ms 的 CSS 类，代码里只占一个 token。
+   「哪条动画最贵」和「哪个效果最显眼」是两个完全不同的答案。
+
+2. **同一语义在多处有不同写法时，先找出「少数派」再判断它是不是故意。**
+   `Sidebar` / `MiniHud` / `TitleBar` 三处状态点，两处「离线才 pulse」、
+   一处「在线也 pulse」—— 少数派是漏掉的一致性问题，不是设计意图。
+   如果三处都是「在线也 pulse」，那就要反过来讨论「这个动画是否值得保留」，
+   结论会不一样。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
