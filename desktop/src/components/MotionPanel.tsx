@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from 'react';
 import { Accessibility, BatteryCharging, Check, Droplets, Sparkles, Wind } from 'lucide-react';
+import { AppleSwitch } from './Controls';
 import { FX_DEFS, DEFAULT_FX, lowPowerDevice, systemReduceMotion, type FxId } from '../lib/motion';
 import { useMotion } from '../lib/use-motion';
 import { getReduceMotion, setReduceMotion } from '../lib/themes';
@@ -150,21 +151,14 @@ function Row({
           <div className="text-[10.5px] leading-snug text-muted">{desc}</div>
         </div>
       </div>
-      <button
-        type="button"
-        role="switch"
-        aria-checked={on}
-        onClick={onToggle}
-        className={`relative h-[22px] w-[38px] shrink-0 rounded-full transition-colors duration-150 ${
-          on ? 'bg-sky-500' : 'bg-hairline'
-        }`}
-      >
-        <span
-          className={`absolute top-[2px] h-[18px] w-[18px] rounded-full bg-white shadow transition-transform duration-150 ${
-            on ? 'translate-x-[18px]' : 'translate-x-[2px]'
-          }`}
-        />
-      </button>
+      {/* §4.109：这里原来手写了一个 38x22 的开关，旋钮 span 没有 `left-[2px]`，
+          只在 translate-x 上给位移 —— 于是旋钮的静态位置落在 track 右侧 21px，
+          开启时 translate 再推 18px，实测旋钮右边界比按钮右边界多出 17px，
+          既撑出滚动宽度（scrollWidth 55 / clientWidth 38），也让开关在行内看起来
+          「歪到框外」。同时它用 bg-sky-500，与 Controls.tsx 的 AppleSwitch
+          （bg-emerald-500、41x23）配色不一致 —— 同一个应用两套开关。
+          直接改用 AppleSwitch：一处统一尺寸/配色/无障碍标签。 */}
+      <AppleSwitch checked={on} onChange={() => onToggle()} label={title} />
     </div>
   );
 }
