@@ -977,7 +977,7 @@ export function CheckinPage({
                     </td>
                     <td className="max-w-[150px] truncate px-2.5 py-2.5 text-muted">
                       <div className="truncate" title={x.msg || ''}>{x.msg || '—'}</div>
-                      {x.last_run && <div className="font-mono text-[10px] opacity-70">{x.last_run}</div>}
+                      {x.last_run && <div className="font-mono text-[10px]">{x.last_run}</div>}
                     </td>
                     <td className="px-2.5 py-2.5 text-right font-mono tabular-nums text-muted">
                       {x.cool_left_s > 0 ? `${Math.round(x.cool_left_s / 60)}m` : '—'}

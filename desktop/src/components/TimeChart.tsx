@@ -215,17 +215,17 @@ export function GhostChart({
         <div className="rg-ghost-base absolute inset-x-0 bottom-0" />
         <div className="absolute inset-x-0 bottom-0 flex justify-between">
           {ticks.map((t) => (
-            <span key={t} className="rg-ghost-tick font-mono text-[10.5px] text-muted/70">
+            <span key={t} className="rg-ghost-tick font-mono text-[10.5px] text-muted">
               {t}
             </span>
           ))}
         </div>
       </div>
-      <div className="absolute bottom-5 left-1.5 flex items-center font-mono text-[10.5px] text-muted/70">
+      <div className="absolute bottom-5 left-1.5 flex items-center font-mono text-[10.5px] text-muted">
         0
       </div>
       <div className="absolute inset-0 grid place-items-center">
-        <span className="rounded-full border border-hairline/70 bg-surface/70 px-2.5 py-1 text-[11.5px] text-muted/80">
+        <span className="rounded-full border border-hairline/70 bg-surface/70 px-2.5 py-1 text-[11.5px] text-muted">
           等待第一批请求
         </span>
       </div>

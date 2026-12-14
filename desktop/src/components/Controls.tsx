@@ -144,12 +144,15 @@ export function Pill({
   children: React.ReactNode;
 }) {
   const styles: Record<PillTone, string> = {
+    /* §4.104：700 档在同色系 12~15% 浅底上只有 4.5 上下（amber 4.51 /
+       emerald 4.81 / rose 5.16），四套浅色主题里 graphite 与 sand 还会更低。
+       统一抬到 800 档（6.3~7.7），暗色仍是 300 档。 */
     neutral: 'bg-black/[0.055] text-muted dark:bg-white/[0.08] dark:text-muted',
-    ok: 'bg-emerald-500/[0.12] text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300',
-    warn: 'bg-amber-500/[0.14] text-amber-700 dark:bg-amber-500/20 dark:text-amber-300',
-    bad: 'bg-rose-500/[0.12] text-rose-700 dark:bg-rose-500/20 dark:text-rose-300',
-    info: 'bg-sky-500/[0.12] text-sky-700 dark:bg-sky-500/20 dark:text-sky-300',
-    purple: 'bg-violet-500/[0.12] text-violet-700 dark:bg-violet-500/20 dark:text-violet-300',
+    ok: 'bg-emerald-500/[0.12] text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300',
+    warn: 'bg-amber-500/[0.14] text-amber-800 dark:bg-amber-500/20 dark:text-amber-300',
+    bad: 'bg-rose-500/[0.12] text-rose-800 dark:bg-rose-500/20 dark:text-rose-300',
+    info: 'bg-sky-500/[0.12] text-sky-800 dark:bg-sky-500/20 dark:text-sky-300',
+    purple: 'bg-violet-500/[0.12] text-violet-800 dark:bg-violet-500/20 dark:text-violet-300',
   };
   return (
     <span
@@ -293,7 +296,7 @@ export function ErrorState({
 }) {
   return (
     <div className={STATE_SHELL}>
-      <b className="text-[13px] font-semibold text-rose-500/90">{title}</b>
+      <b className="text-[13px] font-semibold text-rose-700 dark:text-rose-400">{title}</b>
       <span className="max-w-sm text-[12px] text-muted">{desc}</span>
       {onRetry && (
         <button type="button" className="btn-apple-ghost mt-1 text-[12px]" onClick={onRetry}>

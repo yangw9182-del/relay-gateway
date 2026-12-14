@@ -90,7 +90,9 @@ export function HealthModule({ ctx }: { ctx: OverviewCtx }) {
             <span className="truncate text-muted">异常签到站点</span>
             <span
               className={`shrink-0 whitespace-nowrap font-semibold tabular-nums ${
-                (ck?.failing || 0) > 0 ? 'text-rose-500' : 'text-emerald-500'
+                (ck?.failing || 0) > 0
+                  ? 'text-rose-700 dark:text-rose-400'
+                  : 'text-emerald-700 dark:text-emerald-400'
               }`}
             >
               {(ck?.failing || 0) > 0 ? `${ck?.failing} 站` : '无异常'}
@@ -105,7 +107,7 @@ export function HealthModule({ ctx }: { ctx: OverviewCtx }) {
           <button
             type="button"
             onClick={() => onNavigate('pool')}
-            className="text-sky-500 hover:underline"
+            className="text-sky-600 hover:underline dark:text-sky-400"
           >
             管理出口 →
           </button>

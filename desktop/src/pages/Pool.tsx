@@ -195,7 +195,7 @@ export function PoolPage({
         // 首屏没拉到代理池数据：给出明确原因 + 重试，而不是一张全空的卡片
         <div className="apple-card flex flex-wrap items-center justify-between gap-3 border-rose-500/30 px-4 py-3">
           <div>
-            <b className="text-[13px] font-semibold text-rose-500/90">代理池状态未能加载</b>
+            <b className="text-[13px] font-semibold text-rose-700 dark:text-rose-400">代理池状态未能加载</b>
             <p className="text-[11.5px] text-muted">检查网关是否可达、入口密钥是否有效，或稍后重试。</p>
           </div>
           <button type="button" className="btn-apple-ghost" onClick={() => void load()}>

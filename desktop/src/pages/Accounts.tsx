@@ -409,7 +409,7 @@ export function AccountsPage({
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center gap-1.5 font-semibold text-ink group-hover:text-sky-500">
                               <span className="shrink-0 truncate max-w-[86px] lg:max-w-[100px] xl:max-w-[120px]">{r.group_name}</span>
-                              <span className="shrink-0 text-muted/60">/</span>
+                              <span className="shrink-0 text-muted">/</span>
                               <span className="min-w-0 flex-1 truncate font-mono text-[12px]">{r.name}</span>
                             </div>
                             <div className="truncate font-mono text-[11px] text-muted">
