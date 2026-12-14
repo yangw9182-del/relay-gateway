@@ -13709,6 +13709,153 @@ CSS 从 §4.125 的 89.63 kB 涨到 90.53 kB（+0.90 kB）—— 这是 73 处�
 创建额外合成层，这一项从 872 个元素清零，比任何「优化动画时长」的收益都大，
 而且完全不动视觉设计。
 
+## 4.127 焦点环不再被操作区裁掉，铅笔按钮不再隐形吃点击
+
+#### 4.127.1 立项：先用真键盘把首页操作区走一遍
+
+这一节的两个 bug 都不是「看截图看出来的」，是把键盘 Tab 一格一格按过去、再把鼠标点击的命中元素逐个打印出来才露头的。过程中纠正了两个**验证方法**上的错误，比 bug 本身更值钱。
+
+**错误一：`btn.focus()` 验不出 `:focus-visible`。**
+
+第一版脚本直接 `btn.focus()` 再读 computed：
+
+```
+focused:             true
+outline:             2.4px none offset 0px      ← outline-style 是 none
+```
+
+也就是说这个元素明明拿到了焦点，却完全没有环。当时差点把它记成「focus-visible 规则失效」，实际上 `:focus-visible` 的启发式要求「来自键盘导航」或「目标元素不可输入」——脚本聚焦两者都不满足，浏览器正确地不给环。
+
+正确做法是**真键盘**：先让 iframe 拿到焦点，再逐次按 Tab，每次读 `document.activeElement`。
+
+```js
+// 主 frame 里
+document.getElementById('__probe__').focus();
+// 然后循环
+for (let i = 0; i < N; i++) {
+  await tools.browser.press({ tabID, key: 'Tab' });
+  // evaluate 读 activeElement 的 computed outline / pointer-events / opacity
+}
+```
+
+真 Tab 之后 computed 立刻变成 `outline: 1.6px solid rgba(14,165,233,0.55)`、`outline-offset: 1.6px`（DPR 1.25 下 2px 换算成 1.6px），`activeElement.matches(':focus-visible') === true`。
+
+**错误二：裁切分析必须只看 `overflow != visible` 的「直接祖先链」。**
+
+第一版脚本拿元素的矩形去和「任意祖先」比较，跑出一堆 `-140 / -558 / -1181` 的负 slack。这些全是假阳性：表格里第 80 行距滚动容器顶边当然是一千多像素，它只是滚出去了，没被裁。
+
+正确做法是从元素往上找**第一个** `overflow != visible` 的祖先，然后算四边余量：
+
+```
+slack = [left - parentRect.left,  parentRect.right - right,
+         top  - parentRect.top,   parentRect.bottom - bottom]
+```
+
+这样跑出来的负值才是真的被裁，正值是「离裁切边还有多少余量」。
+
+#### 4.127.2 实测：操作区按钮距裁切边 0px / 3px
+
+用上面的正确方法扫首页 14 张卡的操作区按钮（1340×860）：
+
+```
+rg-iconbtn（移除按钮 24×22）            slack 上下 = 0 0   clipWho = .rg-actions
+切换器按钮（h-[22px] w-[24px]，首页压成 24×16）  slack 上下 = 3 3   clipWho = .rg-actions
+seg 文字按钮（60m，44×16）              slack 上下 = 3 3   clipWho = .rg-actions
+```
+
+全站焦点环规则只有一条（`index.css` L1152-1156）：
+
+```css
+:where(button, [role='button'], a, input, select, textarea):focus-visible {
+  outline: 2px solid rgb(var(--c-accent) / 0.55);
+  outline-offset: 2px;
+}
+```
+
+`outline` 画在 border box 之外，加 offset 一共需要 **4px** 余量，而余量只有 0px 和 3px，所有祖先里 **只有 `.rg-actions` 是 `overflow: hidden`**。
+
+为了在截图里看清楚，临时把环改成 3px 纯红：
+
+```
+overflow: hidden   → 只剩左边一条竖红边，焦点框读成一对括号「（ 」
+overflow: visible  → 完整红色方框
+```
+
+#### 4.127.3 为什么这层 `overflow: hidden` 可以整个删掉
+
+改之前先证明它是空转。「装不下的按钮别溢到卡片外」这个意图是真的，但实现它的从来不是裁剪 —— 是下面几条容器查询：
+
+```
+@container (max-width: 360px)  → .rg-actions > .rg-hoverbtn { display: none }
+@container (max-width: 380px)  → .rg-navbtn / .rg-pill { display: none }
+@container (max-width: 400px)  → .rg-navbtn { display: none }
+@container (max-width: 420px)  → ...
+```
+
+收不下的按钮是 `display: none`，压根不参与布局，`overflow: hidden` 一点作用都没有。
+
+空转验证：把 overflow 临时改 `visible`，扫 `230 / 246 / 260 / 280 / 300 / 320 / 340 / 360 / 380 / 400 / 420 / 440 / 500 / 600 / 700 / 800 / 880 / 900 / 950 / 1000` 共 20 档卡片宽度（每档等 400~420ms 重排）：
+
+```
+每一档「操作区按钮右边界越出卡片右边界」的最坏值：0.0px
+每一档 header 高度：55 / 55（无抖动）
+```
+
+于是改动就是一行：`overflow: hidden` → `overflow: visible`，配长注释把上面这些数字写进代码里。
+
+#### 4.127.4 铅笔按钮：透明但吃点击
+
+`EditableTitle` 的重命名铅笔是 `opacity-0` + `group-hover:opacity-100`，看起来「只有悬停时才有」。但它一直是个真按钮，`pointer-events: auto`。
+
+在标题 `span.truncate` 右缘外侧逐点探测（`document.elementFromPoint`）：
+
+```
+标题右缘 +0px → H3.flex min-w-0 items-center 的空白区（实为铅笔按钮盒）
+标题右缘 +2px → 同上
+标题右缘 +4px → 同上
+标题右缘 +6px → BUTTON.rg-hoverbtn（铅笔本体）
+```
+
+也就是说标题末尾外约 6px 是「看不见但吃点击」的条带，本意点标题的人会被直接拉进重命名输入框。
+
+修法是让指针事件跟着可见性走，同时不能丢掉键盘可达性：
+
+```
+rg-hoverbtn pointer-events-none … opacity-0
+  focus-visible:pointer-events-auto focus-visible:opacity-100
+  group-hover:pointer-events-auto group-hover:opacity-100
+```
+
+注意 `focus-visible:opacity-100` 是必须的 —— 只加 `pointer-events` 的话，键盘 Tab 会聚焦到一个完全看不见的东西。
+
+复测：
+
+```
+铅笔不再吃点击：标题右缘 +0/+2/+4/+6/+9 五次探测全部命中 H3（改前 +0/+2/+4 是按钮区）
+键盘仍可达：循环 Tab 抓到 3 个 rg-hoverbtn，均 matches(':focus-visible') === true、
+            computed pointer-events 变 auto、opacity 变 1
+```
+
+一个扫描细节：`document.styleSheets` 遍历抓不到 Tailwind 生成的 `focus-visible:opacity-100` 规则（内联 `<style>` 里的自定义选择器解析受限），所以这条以 **computed 值为准**，不要以「规则没抓到」下结论。
+
+#### 4.127.5 门禁与新基准 + 方法论
+
+```
+npx tsc --noEmit   0 错误
+python chkbt.py    css block lines 77 .. 784 / issues 0 / total lines 1552
+npm run build      2254 modules / 6.70s
+                   CSS index-BQITi9mD.css 90.72 kB (gzip 16.83)   §4.126 为 90.53
+                   JS  index-B94n3Nt0.js  390.22 kB (gzip 118.28)  §4.126 为 389.70
+                   icons 42.51 / grid 211.66 / charts 449.09 / react 0.06
+```
+
+注意 `chkbt.py` 的基准变了：内联 CSS 块从 `77..776` 涨到 `77..784`，总行数 `1544 → 1552`（两段注释 + 一行属性）。这是本节的**新基准**，下轮不要拿旧的对比。
+
+两条方法论：
+
+1. **可访问性问题验不出来，先怀疑自己的验证手段。** `focus()` 不给环不是 bug，是规范。要么用真键盘，要么就别说「焦点环坏了」。
+2. **删掉一段 CSS 之前，先证明它没在干活。** 这轮的 `overflow: hidden` 看着像防护，其实是空转 —— 但「看着像」不能当证据，扫 20 档宽度拿到「最坏 0.0px」才算。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
