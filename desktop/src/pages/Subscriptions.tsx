@@ -468,18 +468,22 @@ export function SubscriptionsPage({
                         <button
                           type="button"
                           title="立即刷新 Token"
+                          aria-label="立即刷新 Token"
                           onClick={() => void handleRefreshAccount(p.id, a.id)}
-                          className="rounded p-1 text-muted hover:text-ink"
+                          className="grid h-6 w-6 shrink-0 place-items-center rounded-md text-muted transition hover:bg-elevated hover:text-ink"
                         >
                           <RefreshCw className="h-3.5 w-3.5" />
                         </button>
                       )}
+                      {/* §4.105：原来是 `rounded p-1`（21x21），低于 24 的通用热区下限。
+                          这里用 min-w-6 + px-1 而不是固定 w-6 —— ArmButton 进入
+                          「确认」态时会把图标换成两个汉字，固定宽度会把文字挤出圆角框。 */}
                       <ArmButton
                         label="删除账号"
                         armedLabel="确认"
                         icon={<Trash2 className="h-3.5 w-3.5" />}
                         onConfirm={() => void handleDeleteAccount(p.id, a.id)}
-                        className="rounded p-1 text-muted hover:text-rose-500"
+                        className="grid h-6 min-w-6 shrink-0 place-items-center rounded-md px-1 text-muted transition hover:bg-elevated hover:text-rose-500"
                       />
                     </div>
                   </div>

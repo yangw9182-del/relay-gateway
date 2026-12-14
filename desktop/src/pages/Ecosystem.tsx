@@ -642,7 +642,13 @@ export function EcosystemPage({
           <div className="apple-card space-y-2 p-4">
             <div className="flex items-center justify-between">
               <span className="font-semibold text-ink">统一本机会话查看器 ({sessions.length})</span>
-              <button type="button" className="btn-apple-secondary px-2 py-1 text-[11px]" onClick={() => void loadSessions()}>
+              <button
+                type="button"
+                title="刷新本机会话列表"
+                aria-label="刷新本机会话列表"
+                className="btn-apple-secondary h-6 w-6 p-0"
+                onClick={() => void loadSessions()}
+              >
                 <RefreshCw size={12} />
               </button>
             </div>

@@ -74,7 +74,15 @@ export function SubscriptionsExtrasPanel({
             <ShieldCheck size={15} className="text-sky-500" />
             <span>IDE 一键切号 & 6 层设备重置 / ccswitch://（B5）</span>
           </div>
-          <button type="button" className="btn-apple-secondary px-2 py-1 text-[11px]" onClick={() => void loadIdes()}>
+          {/* §4.105：纯图标按钮，原来只有 30x22 且没有可访问名 ——
+              屏幕阅读器读不出它是做什么的，热区也小于 24。统一到 24x24 并补 title/aria-label。 */}
+          <button
+            type="button"
+            title="刷新 IDE 列表"
+            aria-label="刷新 IDE 列表"
+            className="btn-apple-secondary h-6 w-6 p-0"
+            onClick={() => void loadIdes()}
+          >
             <RefreshCw size={12} />
           </button>
         </div>
