@@ -12526,6 +12526,109 @@ border-b border-hairline/45 transition last:border-b-0 hover:bg-elevated/55
 被翻过，但一直没人注意到它们没有行反馈 —— 因为**单独的截图看不出「hover
 不存在」**，只有把鼠标移上去才暴露。扫描 `<tr` 是唯一可靠的发现方式。
 
+## 4.118 固定表头补 z 轴：滚动的行不再从表头底下透出来
+
+这一节开头差点做成一件无用功。上一轮把「20 张表的 `<thead>` 全缺 sticky」当
+待办立项了，实际一验证发现 sticky 早就在、也早就生效 —— 真正坏的是**层叠**。
+
+#### 4.118.1 先验证：sticky 其实已经生效
+
+写 `find_th_gaps.py` 扫了 8 个页面 19 张表的每个 `<th>`，结果分三类：
+
+| 状态 | 文件 |
+|---|---|
+| 全部 `<th>` 已带 `sticky top-0 bg-surface` | `Accounts`(9) / `Models`(5) / `Groups`(8) / `Checkin`(17) / `Logs`(5) |
+| 真漏（th 完全裸奔） | `Pool.tsx` L467-471 五个 th（批量实测结果表） |
+| sticky 挂错位置 | `Ecosystem.tsx` L863 挂在 `<tr>` 上、六个 th 没有 |
+| 只有 `bg-surface` 没有 sticky | `Settings.tsx` L633-636 四个 th |
+
+然后在 probe 里直接量账号运维页（100 行、滚动盒 464px）：
+
+```
+thCls   "sticky top-0 w-9 bg-surface px-2.5 py-2.5"
+thPos   "sticky"    thTop "0px"    thZ "auto"    thBg rgb(255,255,255)
+afterScrollThTop  0      firstRowTop  -79
+```
+
+**`afterScrollThTop: 0`** —— 滚了 120px 之后表头仍然钉在容器顶部。也就是说
+「表头会跟着滚走」这个立项前提根本不成立。
+
+原因在 `index.css` L1563 那段 §4.75 的全局修复：
+
+```css
+table.border-collapse { border-collapse: separate; border-spacing: 0; }
+table.border-collapse thead th { white-space: nowrap; border-bottom: 1px solid …; }
+```
+
+当时的注释写得很清楚：`border-collapse: collapse` 下 Chrome **不绘制**粘性表头
+（实测 th top 变成 -27），所以全站切到 `separate + border-spacing: 0`，行分隔线
+改挂到 `<td>`。这一步早就把 sticky 的前提条件解决了。
+
+#### 4.118.2 真正的 bug：`z-index: auto` 被 tbody 行盖住
+
+上面那份实测里有一行值得单独看 —— **`thZ: "auto"`**。
+
+`<th>` 是 `position: sticky`，但没有 z-index，于是它和普通流里的 `<tbody>` 行
+落在**同一个默认层叠上下文**。而 tbody 在 DOM 顺序上排在 thead 之后，绘制时
+自然压在表头上面。行本身是透明的还好，但自从 §4.117 给行加上了
+`hover:bg-elevated/55`，鼠标扫过的行会画出**半透明底色**，这层底色就盖在
+表头的 `bg-surface` 之上 —— 视觉表现是表头像被人打了块补丁，行色从下面透出来。
+
+20 张表全中，只有前几轮顺手给个别 th 补过 `z-10` 的两三张例外。
+
+#### 4.118.3 改动：一全局 + 三页面
+
+与其在 8 个文件里给 20 张表的每一个 `<th>` 都补 `z-10`，不如在 §4.75 那段全局
+规则里一次性抬起来：
+
+`index.css` L1563-1600：
+
+```css
+table.border-collapse thead th {
+  position: sticky;   /* 新增 */
+  top: 0;             /* 新增 */
+  z-index: 10;        /* 新增 */
+  white-space: nowrap;
+  border-bottom: 1px solid rgb(var(--c-border) / 0.75);
+}
+```
+
+同时把段注释里的「13 张表」改成「20 张表」，并补写 §4.118 的来龙去脉。
+
+剩下三张真正缺 sticky 的表单独补（页面级，无法靠全局规则救）：
+
+- **`Pool.tsx` L464-478**：批量实测结果表的 5 个 `<th>` 全裸，补 `sticky top-0 bg-surface`（`耗时` 保留 `text-right`）。
+- **`Ecosystem.tsx` L862-872**：sticky 从 `<tr>` 移到 6 个 `<th>`（sticky 对 `<tr>` 跨端不一致），tr 只留 `border-b … text-left text-[10.5px] text-muted`。
+- **`Settings.tsx` L631-637**：4 个 `<th>` 只有 `bg-surface`，补 `sticky top-0 z-10`。
+
+#### 4.118.4 复测
+
+probe 里逐页挑「有内容溢出的滚动盒」再量 scrolled 之后 th 的位置与 z：
+
+```
+签到中心   3 个盒   [1] stickTop 313（未滚）z=10  [2] stickTop 0 z=10 首行 -67  [3] stickTop 0 z=10 首行 -63
+代理出口池 2 个盒   [1] stickTop 603（未滚）      [2] stickTop 0 z=10 首行 -63
+监控与流水 1 个盒   stickTop 0 z=10 首行 -32
+账号运维 / 可用模型 / 调用历史 / 生态与账本 / 设置与调试 → 0 个盒（dev 未登录无数据，不溢出，选不到）
+```
+
+**`z=10` 已全局生效** —— 连没手动加 `z-10` 的 `Checkin` / `Logs` 实测也是 10，
+说明全局规则确实盖住了所有调用点。sticky 位置全部为 0（钉顶），首行 top 为负
+说明内容确实在表头底下滚过去了。
+
+#### 4.118.5 构建基准与一点方法论
+
+- `npx tsc --noEmit` → 0 错误
+- `chkbt.py` → css block `77 .. 756` / issues 0 / total **1524**（未变）
+- `npm run build` → 2254 modules / **7.60s**；CSS `index-Br-Tj5ie.css`
+  **87.07 kB**（gzip 16.18，比 §4.117 的 87.04 只涨 0.03 —— 全局规则多三行）；
+  index JS `index-BGE1MA_k.js` **385.16 kB**（gzip 116.84）
+
+方法论：这一节如果照着「thead 缺 sticky」的立项直接动手，会在 8 个文件里加一堆
+`sticky top-0`，跑起来什么都不会变（本来就有）。**判断一个视觉 bug 到底是不是
+它看起来的那样，唯一可靠的办法是读 computed style，再在滚动后量位置**——
+`className` 里有没有 `sticky` 这一项，和元素实际是不是钉住的，是两件事。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
