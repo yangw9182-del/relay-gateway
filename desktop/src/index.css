@@ -823,6 +823,10 @@ html[data-fx='off'] .rg-toast {
 .fx-body {
   height: 100%;
   width: 100%;
+  /* §4.147：`::after` 的呼吸环（见 index.css 末尾「卡片环境呼吸环」）用 `inset: 0`
+     贴着这一层画，需要一个定位祖先。JSX 上本来就有 Tailwind 的 `relative`，
+     这里再显式写一条，免得哪天类名被改掉、整块环跑到页面左上角去。 */
+  position: relative;
   /* 圆角要在这里续一层：装饰层 .fx-deco 用的是 `border-radius: inherit`，
      它现在挂在 .fx-body 下，若 .fx-body 圆角为 0，光效又会被画成直角方块。
      这里只声明不裁切（没有 overflow），不影响 hoverLift 的位移与阴影。 */
@@ -928,6 +932,29 @@ html[data-fx='off'] .rg-toast {
 .fx-scrollReveal.fx-pre {
   opacity: 0;
   translate: 0 10px;
+}
+
+/* §4.147 四态兜底：`.fx-pre` 是纯 transition 类，上面那两条规则之外**没有任何
+   安静态覆盖**。正常路径靠 FxCard 的 `useScrollReveal` 在 `enabled=false` 时
+   `classList.remove('fx-pre')` 摘掉，但那是 JS —— 首帧脚本未执行、抛错，或者
+   用户在 JS 跑完之前就切了省电/减动效，屏下那些卡会停在 opacity:0。
+   这里补一层纯 CSS 的保险：安静态下无论类还在不在，卡片都必须可见。
+   用 `opacity: 1` 而不是某个中间值 —— 揭示动画的本意就是「最终完全可见」。 */
+html[data-power-save='1'] .fx-scrollReveal.fx-pre,
+html[data-reduce-motion='1'] .fx-scrollReveal.fx-pre,
+html[data-fx='off'] .fx-scrollReveal.fx-pre,
+html[data-hidden='1'] .fx-scrollReveal.fx-pre {
+  opacity: 1;
+  translate: none;
+}
+
+/* 系统级 reduced-motion 直连兜底（与 §4.119 同一条思路：属性是 React 首帧才写的，
+   在这之前属性缺失，只能靠媒体查询）。手动把「减少动效」关成 '0' 的不受影响。 */
+@media (prefers-reduced-motion: reduce) {
+  html:not([data-reduce-motion='0']) .fx-scrollReveal.fx-pre {
+    opacity: 1;
+    translate: none;
+  }
 }
 
 /* 3. Border Beam：光线沿边框跑一圈（1px 环，开销可忽略）
@@ -1871,6 +1898,100 @@ html[data-hidden='1'] .rg-hero-card::after {
 /* 省电 + 减少动效叠加时再退一档：这时连静态光环也该更淡。 */
 html[data-power-save='1'][data-reduce-motion='1'] .rg-hero-card::after {
   opacity: 0.22;
+}
+
+/**
+ * §4.147 卡片环境呼吸环：把 Hero 的「边缘在呼吸」推广到首页其余 13 块卡。
+ *
+ * 立项依据是截图差分，不是主观感觉。默认动效集
+ * （`DEFAULT_FX = ['hoverLift','easing','countUp','scrollReveal']`）里没有任何一项
+ * 在「不 hover、不滚、没数据」时会可见地动：hoverLift 要指针、easing 只是给卡内
+ * 按钮换曲线、countUp 要数值变化、scrollReveal 只作用于首屏之下的卡
+ * （首屏可见卡按 §4.139 的决策一个类都不加）。实测同位置连续截图差分：
+ *
+ *   区域                           mean   max   changed>=2
+ *   Hero                          2.167  42.0    31.23%   ← 只有它在动
+ *   核心指标行                    0.189  14.0     4.28%   ← 全是 Hero 底部阴影渗入
+ *   请求吞吐 + 健康度             0.000   0.0     0.00%   ← 死图
+ *   侧栏                          0.000   0.0     0.00%   ← 死图
+ *
+ * 这就是用户说的「动效根本没有体现出来」。加环之后同样两帧：
+ *   核心指标行 0.563 / 17.3 / 9.48%（2.2 倍）、健康度 0.081 / 10.3 / 1.23%。
+ *
+ * 为什么挂在 `.fx-body::after` 而不是 `.apple-card::after`：
+ * - `.apple-card` 是各模块自己渲染的（14 个组件），改一处就得改 14 处；
+ *   `.fx-body` 是 FxCard 的唯一公共外壳，一条规则覆盖所有卡。
+ * - 也正因为它在 `hoverLift` 的位移层之内，卡片抬起时环跟着走，不会错位。
+ * - 全仓 `.fx-body` 此前没有 `::before` / `::after` 规则，这层是干净的。
+ *
+ * 为什么 `content: none` 排掉 Hero：Hero 已经有 §4.143 那圈 0.18↔0.50 的环，
+ * 两条叠在一起会变成「双线呼吸」。`:has()` 在这里是唯一能「从外壳反查里面装了
+ * 哪种卡」的手段（`.rg-mbody:has(> .kpi-grid)` 已用过同样的写法）。
+ *
+ * 视觉强度按 area 换算过：Hero 环周长约 2480px、其余 13 块合计约 7900px，
+ * 所以单块用更窄的 1.2px、更低的 0.12↔0.40（Hero 是 1.4px / 0.18↔0.50），
+ * 全屏变化像素才落在 9.5% 这个「侧眼能看见、盯着不烦」的区间。
+ *
+ * 功耗：trace 实测 14 个环 6 秒内 RasterTask 75 次 / 6.7ms（无环时 ≈0），
+ * 折合 1.1ms/s，可以忽略；Commit / PrePaint 从 30 翻到 42 但绝对值仍是毫秒级。
+ * 四态（省电 / 减少动效 / 关动效 / 窗口隐藏）直接 `opacity: 0` 把环摘掉 ——
+ * 与 Hero 不同，这些卡本来就有静态描边和顶棱，安静态不该凭空多一圈装饰。
+ */
+@keyframes rgCardBreath {
+  from {
+    opacity: 0.12;
+  }
+  to {
+    opacity: 0.4;
+  }
+}
+
+.rg-dash .fx-body::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow:
+    inset 0 0 0 1.2px rgb(var(--c-accent) / 0.34),
+    inset 0 -20px 32px -26px rgb(var(--c-accent) / 0.22);
+  opacity: 0.12;
+  animation: rgCardBreath 10s ease-in-out infinite alternate;
+  will-change: opacity;
+}
+
+/* Hero 让开：它那圈环在 §4.143，两条一起跑会读成重影。 */
+.rg-dash .fx-body:has(.rg-hero-card)::after {
+  content: none;
+}
+
+/* 错峰：同一批卡片同一相位呼吸会读成「整块屏幕在闪」，错开半个周期才是
+   有机的环境感。10s 的周期下 -2.6s / -6.1s 让相邻两块的相位差约 90°。 */
+.rg-dash .react-grid-item:nth-child(2n) .fx-body::after {
+  animation-delay: -2.6s;
+}
+
+.rg-dash .react-grid-item:nth-child(3n) .fx-body::after {
+  animation-delay: -6.1s;
+}
+
+/* 暗色主题：深底上一根 0.34 的 accent 细线会读成「发光管」，压到 0.26；
+   底部内光晕同步减半（与 §4.143 Hero 暗色版同一个取舍）。 */
+html.dark .rg-dash .fx-body::after {
+  box-shadow:
+    inset 0 0 0 1.2px rgb(var(--c-accent) / 0.26),
+    inset 0 -18px 30px -24px rgb(var(--c-accent) / 0.14);
+}
+
+/* 四态兜底：环是纯装饰，安静态一律摘掉。`will-change` 必须一起还回去，
+   否则那层透明缓冲会一直留在合成器里白占显存（§4.99 的教训）。 */
+html[data-power-save='1'] .rg-dash .fx-body::after,
+html[data-reduce-motion='1'] .rg-dash .fx-body::after,
+html[data-fx='off'] .rg-dash .fx-body::after,
+html[data-hidden='1'] .rg-dash .fx-body::after {
+  animation: none;
+  opacity: 0;
+  will-change: auto;
 }
 
 .rg-hero-card .fx-aurora {
