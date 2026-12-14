@@ -323,8 +323,12 @@ export function CallHistoryPage({ onToast }: { onToast: (m: string, k?: 'ok' | '
         )}
       </div>
 
-      {/* 筛选器 */}
-      <div className="apple-card flex flex-wrap items-center gap-2 p-3">
+      {/* 筛选器
+          §4.108：这是「紧凑单行条」而不是内容卡 —— 里面只有一行控件。
+          原来写 p-3（四边 12px），横向 12 与上层页面卡（p-4 = 16px）差 4px，
+          条内的 SegmentedControl 左边界比下面表格的左边界缩进少了 4px。
+          统一成 px-4 py-3：横向跟页面卡对齐，纵向仍保持紧凑。 */}
+      <div className="apple-card flex flex-wrap items-center gap-2 px-4 py-3">
         <SegmentedControl<RangeKey>
           value={range}
           onChange={setRange}

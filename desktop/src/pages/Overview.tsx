@@ -1273,8 +1273,12 @@ export function OverviewPage({
         等 /api/stats 回来才因为「站点数不为 0」被摘掉，整块网格被往下推了 148px 再弹回去。
         加上 `stats &&` 后，首帧到数据到达之间不再出现这张卡片，网格位置恒定。
       */}
+      {/* §4.108：padding 体系收口。全站 .apple-card 63 处里页面级内容卡统一 p-4，
+          紧凑单行条统一 px-4 py-3。下面这张空态卡原来是 p-3.5，是「内容卡却按
+          紧凑条留白」的孤立一档 —— 卡里有 h3 + 说明 + 按钮三行，左右 14px 比
+          同类卡窄 2px，标题的左边界与上下卡的正文对不齐。 */}
       {stats && (stats.totals?.groups || 0) === 0 && (
-        <div className="apple-card space-y-2 border-amber-400/40 bg-amber-500/5 p-3.5">
+        <div className="apple-card space-y-2 border-amber-400/40 bg-amber-500/5 p-4">
           <div className="flex flex-wrap items-center gap-2">
             {/* §4.107：卡内标题统一到 14px。 */}
             <h3 className="text-[14px] font-semibold text-ink">还没有接入任何站点</h3>
@@ -1354,8 +1358,10 @@ export function OverviewPage({
         </span>
       </div>
 
+      {/* §4.108：模块管理面板同样是内容卡（h3「已放置 N 块」+ 胶囊列表），
+          原来跟空态卡一样用 p-3.5，一起收到 p-4。 */}
       {manageOpen && (
-        <div className="apple-card space-y-3 p-3.5">
+        <div className="apple-card space-y-3 p-4">
           {/* 已放置的积木：逐块列出，可单独移除或复制 */}
           <div className="space-y-2">
             <div className="flex items-center justify-between">

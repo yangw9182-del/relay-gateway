@@ -268,8 +268,11 @@ export function PoolPage({
       </div>
 
       {/* 100milionseek Dedicated IP Mode Card (matches Python proxy_app.py) */}
+      {/* §4.108：纵向由 py-3.5（14px）收到 py-3（12px），与同页上面的错误条
+          （px-4 py-3）以及全站其它紧凑单行条一致。这条卡里是「标题 + 开关控件」
+          单行，14px 的上下留白让它比错误条高 4px、比页面标准卡高 8px 的节奏更碎。 */}
       {hmsIpMode != null && (
-        <div className="apple-card flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+        <div className="apple-card flex flex-wrap items-center justify-between gap-3 px-4 py-3">
           <div>
             <div className="flex items-center gap-2">
               {/* §4.107：卡内标题统一到 14px。 */}
