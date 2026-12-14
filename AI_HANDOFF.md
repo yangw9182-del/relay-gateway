@@ -12629,6 +12629,132 @@ probe 里逐页挑「有内容溢出的滚动盒」再量 scrolled 之后 th 的
 它看起来的那样，唯一可靠的办法是读 computed style，再在滚动后量位置**——
 `className` 里有没有 `sticky` 这一项，和元素实际是不是钉住的，是两件事。
 
+## 4.119 动效补系统偏好：`prefers-reduced-motion` 直连、`transition-all` 收窄、省电时停换页动画
+
+用户那句「后面让你加的那些动效，根本没有体现出来呀，但体现出来要合理才行」，
+前半句是「不够」，后半句是「不能乱来」。§4.99 解决的是功耗（省电 / 隐藏 /
+关动效时停掉常驻循环），这一节补的是**合理性** —— 系统层面已经声明「减少动态
+效果」的用户，在全站仍然会看到所有动效。
+
+#### 4.119.1 扫描：三处缺口
+
+写 `scan_transitions.py` / `scan_reducedmotion.py` / `scan_layout_anim.py` 扫
+`desktop/src/**/*.{tsx,ts,css}`，得到：
+
+| 项 | 数量 |
+|---|---|
+| `animate-*` | 32 |
+| `backdrop-blur*` | 19 |
+| `will-change` | 4 |
+| `transition-all` | **2** |
+| `prefers-reduced-motion` 在 CSS 里 | **0** |
+
+三个结论：
+
+1. **`transition-all` 还有两处没用完**。虽然 `prefers-reduced-motion` 在 TS 里
+   有 7 处（`Interactions` / `CountUp` / `FxCard` / `FxText` / `motion.ts` /
+   `themes.ts`），但那是给 rAF 驱动的 JS 动效用的，CSS 层的 `animate-fade-in`、
+   各组件 `transition-*` 完全没有入口。
+2. **`animate-fade-in` 不在任何一条省电 / 隐藏停用规则里**。它是 `App.tsx` 页根
+   `key={view}` 上的入场动画，每次换页都跑。
+3. `transition-all` 两处都在布局属性上：`TitleBar` 搜索框补间 `width`、
+   `Checkin` 进度条连带补间了背景。
+
+#### 4.119.2 系统偏好直连（index.css 减少动效段）
+
+原来只有 `html[data-reduce-motion='1'] *` 这一条 —— 属性是 `initAppearance()`
+在 React 首次渲染时才写的，从首帧到脚本执行之间那几十毫秒，换页动画、卡片
+入场全按默认节奏跑。新增媒体查询兜底：
+
+```css
+@media (prefers-reduced-motion: reduce) {
+  html:not([data-reduce-motion='0']) *,
+  html:not([data-reduce-motion='0']) *::before,
+  html:not([data-reduce-motion='0']) *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+```
+
+用 `:not([data-reduce-motion='0'])` 而不是无条件命中，是为了**保留用户手动
+关掉「减少动效」的选择权** —— 手动表态优先于系统默认，与设置页「默认跟随系统
+设置」的语义一致。系统开了、用户又手动关掉，动画照常跑。
+
+同时给 `.animate-spin` 单独还原（两处，属性规则与媒体查询各一份）：
+
+```css
+html[data-reduce-motion='1'] .animate-spin {
+  animation-duration: 1s !important;
+  animation-iteration-count: infinite !important;
+}
+```
+
+原因与 §4.99「省电模式故意不含 spin」完全一样：spin 是加载指示器（刷新按钮、
+表格 testing、下拉刷新），把它压到 0.001ms 跑一帧就定格，用户读到的是「卡死
+了」而不是「正在加载」。**装饰动效可以全停，状态指示不能。**
+
+#### 4.119.3 省电 / 关动效 / 隐藏 三条补 `animate-fade-in`
+
+- `html[data-power-save='1']` 与 `html[data-fx='off']`：`animation: none`
+  （和 pulse/ping/bounce 同一条规则）。换页入场是每次切页都跑的一次性动画，
+  不是状态反馈，省电时应该直接落到终态。
+- `html[data-hidden='1']`：`animation-play-state: paused`（和 pulse/ping/spin
+  同一条）。这里**用 paused 而不是 none**：窗口隐藏时没人看，定格即可；摘掉
+  会让元素跳到静止外观，切回来有一次闪。
+
+#### 4.119.4 两处 `transition-all` 收窄
+
+1. **`components/TitleBar.tsx` L122** 顶栏 Spotlight 搜索框：
+
+   改前 `transition-all` + `focus-within:w-64` —— 聚焦时宽度 208px → 256px
+   全程补间，整个顶栏中段重排、右侧三个按钮跟着右移 48px。这是全仓最后一处
+   布局属性补间，也是最容易被眼睛抓到的「动效不合理」。
+
+   改后 `transition-[border-color,background-color,box-shadow] duration-200
+   ease-out`，**并去掉 `focus-within:w-64`**（宽度固定 208px）。顶栏是常驻
+   静态区域，不该因为聚焦输入框而整体移位；边框 / 底色 / 光环三个反馈仍在。
+
+2. **`pages/Checkin.tsx` L400** 完成度进度条：`transition-all duration-300` →
+   `transition-[width] duration-300 ease-out`。宽度是唯一会变的属性，其余不该
+   参与补间。
+
+#### 4.119.5 复测与验证
+
+probe 里直接读 computed style（不靠肉眼看）：
+
+```
+换页页根 .animate-fade-in
+  默认                fadeIn  | 0.22s | running
+  data-power-save=1   none    | 0s
+  data-hidden=1       fadeIn  | paused
+合成节点（data-reduce-motion=1）
+  .animate-spin       1s      | infinite     ← 加载指示器保活
+  .animate-fade-in    1e-06s  | 1            ← 入场动画收掉
+TitleBar 搜索框
+  transition-property  border-color, background-color, box-shadow
+  transition-duration  0.2s
+  focus 前 / 后宽度     208px / 208px         ← 不再重排
+Checkin 进度条
+  transition-property  width
+  transition-duration  0.3s  cubic-bezier(0, 0, 0.2, 1)
+```
+
+门禁：
+
+- `npx tsc --noEmit` → 0 错误
+- `chkbt.py` → css block `77 .. 756` / issues 0 / total **1524**（未变）
+- `npm run build` → 2254 modules / **7.28s**；CSS `index-CarJp5_8.css`
+  **87.93 kB**（gzip 16.33，比 §4.118 的 87.07 涨 0.86 —— 媒体查询 + spin
+  还原 + fade-in 三条规则）；index JS `index-39N_x5Md.js` **385.21 kB**
+  （gzip 116.86）
+
+方法论：功耗 / 无障碍这类「没人会肉眼测」的东西，一定要**读 computed style**
+验证，否则改完只是「看起来加了规则」。这一节每条改动都用
+`getComputedStyle(el).animationName / transitionProperty` 回读确认过一次。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
