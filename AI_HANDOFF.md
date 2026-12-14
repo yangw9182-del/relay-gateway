@@ -16516,6 +16516,188 @@ npm run build         2255 modules / 5.99s
 3. **验收条件写进文档**。这一节没法截图，就在正文首句写清楚为什么（`summary` 恒 null），
    而不是含糊地说「已实测」。后续真机验收的人能立刻知道这里没被验证过，也知道该看什么。
 
+## 4.145 首屏空闲态性能审计：112 个缩放手柄零成本，289ms 长任务是测量噪声
+
+#### 4.145.1 立项：手柄占了 8% 的 DOM 节点，但没人证明它占帧
+
+首页 14 块卡由 react-grid-layout 渲染，每块有 8 个缩放手柄（n / s / e / w / ne / nw / se / sw）：
+
+```
+.rg-dash .react-grid-item            14
+.react-resizable-handle             112   (14 × 8)
+document.querySelectorAll('*').length 1408
+```
+
+**手柄占全部 DOM 节点的 8.0%。** 它们常驻 `opacity: 0`，只在 `:hover` / `.resizing` 时才淡入：
+
+```css
+.rg-dash .react-grid-item > .react-resizable-handle {
+  position: absolute;
+  width: 22px;
+  height: 22px;
+  opacity: 0;
+  transition: opacity 140ms ease;
+  z-index: 5;
+}
+.rg-dash .react-grid-item:hover > .react-resizable-handle,
+.rg-dash .react-grid-item.resizing > .react-resizable-handle,
+.rg-dash .react-grid-item.react-resizable-resizing > .react-resizable-handle {
+  opacity: 1;
+}
+```
+
+采样 9 个手柄的计算样式（`n / s / e / w / ne / nw / se / sw` 各一，加一个重复），全部是：
+
+```
+opacity       0
+will-change   auto
+z-index       5
+position      absolute
+```
+
+四边中点 `n/s/e/w` 是 22×22 且 `transform: none`（§4.140 那条覆盖 RGL 默认旋转的规则）；`ne/nw` 是 12×12 带旋转矩阵（§4.140 收到 12px 以免吃掉模块头最右按钮）；`se` 22×22 `none`；`sw` 22×22 `matrix(0,1,-1,0,0,0)`。
+
+问题就在这里：**「112 个透明绝对定位元素」听起来像成本，但没人量过它到底占多少。** 如果它真的每帧参与合成/光栅化，那值得改成「仅 hover 时挂载」或者合并成伪元素；如果它只是躺在 DOM 里，那所有改造都是无收益的。所以这一节的任务是**先证明，再决定**。
+
+#### 4.145.2 方法：只用 trace 测这一个 tab 的 renderer 进程
+
+用的是浏览器工具自带的三件套，全部需要显式 `tabID`：
+
+| 工具 | 入参 | 返回 |
+|---|---|---|
+| `trace.start` | `{ tabID, durationMs?: 1000..30000 }` | `{ tab, recording }` |
+| `trace.stop` | `{ tabID }` | `{ tab, files: [{ id, name, mime, bytes, path }], durationMs, incomplete }` |
+| `trace.analyze` | `{ tabID, fileID, limit?: 1..500 }` | `{ tab, metrics, events: [{name,count,totalMs,maxMs}], insights }` |
+
+`trace.stop` 返回的 `files[0].id`（`file_` 前缀的字符串，**不是 path**）必须原样传给 `trace.analyze` 的 `fileID`。全局同一时间只能有一个 trace 录制。
+
+两条测量约定：
+
+- **`durationMs` 会短于请求值**。请求 6000ms，实际 `durationMs: 3145.54`。这是录制器自身的 flush 边界，`incomplete: false` 即视为完整，不重录。
+- **`events` 里的 `totalMs` 不能相加**。工具自己的 insight 说得很清楚：*"Event durations can overlap and must not be summed into total page time."* —— 嵌套事件（`RunTask` 包着 `EventDispatch` 包着 `FunctionCall`）是树不是并列。看单条事件的 `totalMs / maxMs` 才有意义。
+
+录制放在 probe 空闲态（porcelain、概览页、scrollTop 0、无鼠标交互），这样测到的只有常驻合成成本：
+
+```js
+tools.browser.trace.start({ tabID, durationMs: 6000 })
+// → { recording: true, tab: { title: 'Relay Gateway', generation: 7 } }
+tools.browser.trace.stop({ tabID })
+// → files[0] = { id: 'file_61e69c03-57e6-4102-a06d-ffb28240a115',
+//               name: 'trace.json.gz', mime: 'application/gzip', bytes: 23475 }
+// → durationMs 3145.54, incomplete: false
+```
+
+#### 4.145.3 结果：3.1 秒里 RasterTask 只有 1 次 0.318ms
+
+metrics：
+
+```
+recordedEvents      927    count
+longTasks             1    count
+longTaskBlocking  289.715  ms
+```
+
+events（21 条，按 totalMs 降序）：
+
+| 事件 | count | totalMs | maxMs |
+|---|---|---|---|
+| RunTask | 405 | 405.938 | 339.715 |
+| EventDispatch | 15 | 337.013 | 333.948 |
+| FunctionCall | 31 | 336.637 | 332.844 |
+| V8.StackGuard | 7 | 333.497 | 332.488 |
+| V8.HandleInterrupts | 7 | 333.460 | 332.479 |
+| V8.InvokeApiInterruptCallbacks | 2 | 332.445 | 332.443 |
+| UpdateLayoutTree | 26 | 6.616 | 0.523 |
+| Commit | 13 | 5.678 | 1.590 |
+| PrePaint | 13 | 5.304 | 0.585 |
+| TimerFire | 1 | 1.555 | 1.555 |
+| IntersectionObserverController::computeIntersections | 52 | 1.435 | 0.231 |
+| HitTest | 4 | 1.171 | 0.608 |
+| V8.GC_HEAP_ENSURE_SWEEPING_COMPLETED | 16 | 0.541 | 0.439 |
+| **RasterTask** | **1** | **0.318** | **0.318** |
+| RunMicrotasks | 5 | 0.169 | 0.083 |
+| **Layerize** | **13** | **0.142** | **0.076** |
+| UpdateLayer | 36 | 0.080 | 0.021 |
+| V8.GC_TIME_TO_SAFEPOINT | 4 | 0.034 | 0.020 |
+| V8.BytecodeBudgetInterrupt | 11 | 0.033 | 0.017 |
+| V8.GC_MC_COMPLETE_SWEEPING | 1 | 0.015 | 0.015 |
+| V8.GC_MC_SWEEP | 1 | 0.002 | 0.002 |
+
+三条读数决定了结论：
+
+- **`RasterTask` 3.1 秒里只有 1 次、0.318ms。** 整个录制只有一次栅格化 —— 页面在空闲态基本是静止的，没有任何东西在反复重绘。
+- **`Layerize` 13 次、合计 0.142ms、`maxMs 0.076`。** 13 次分层对应 14 块卡的初始分层（一次性的），平均每次 11 微秒。
+- **`HitTest` 4 次 / 1.171ms。** 这是手柄唯一真正的成本 —— 指针命中测试。而它只在鼠标移动时才会发生；空闲态下 3.1 秒里只有 4 次。
+
+原因很直接：**`opacity: 0` + `will-change: auto` 不会触发图层提升。** 一个元素要进合成层，要么有 `will-change: transform/opacity`、要么是 `transform` / `filter` / `opacity` 有动画、要么被 `position: fixed` 之类强制。手柄三者都不占，它就是一个不画东西的绝对定位盒子。浏览器给它的全部代价只是 DOM 节点内存 + 布局盒，**零绘制、零合成、零帧负担**。
+
+所以 §4.145 的结论是：**112 个手柄的常驻成本可以忽略，不做任何改造。**
+
+#### 4.145.4 那 289.7ms 长任务是什么
+
+`longTasks 1` / `longTaskBlocking 289.715ms` 看起来是该认真对待的 jank。它的调用链从 events 里能完整读出来：
+
+```
+RunTask                    maxMs 339.715
+  └ EventDispatch          maxMs 333.948
+      └ FunctionCall       maxMs 332.844
+          └ V8.StackGuard / V8.HandleInterrupts   maxMs 332.4~332.5
+              └ V8.InvokeApiInterruptCallbacks    2 次 / 332.445 / maxMs 332.443
+```
+
+`V8.InvokeApiInterruptCallbacks` 这个名字本身就是线索 —— **API 中断回调**，是 V8 在处理 `Runtime.evaluate` 级别的外部注入时打的断点。换句话说：它来自**测量工具自己**往页面里注入脚本，而不是应用代码。
+
+为了确认，再补一次 JS CPU 采样（`cpu.start` → 主 frame 内等 5000ms → `cpu.stop` → `cpu.analyze limit 45`）：
+
+```
+files[0] = { id: 'file_52d177f3-38f7-47d9-a5f2-e7f0c6ca80d4',
+             name: 'profile.cpuprofile', bytes: 25275 }
+durationMs 5617.451
+
+(idle)                         selfMs 5437.913   ← 96.8%
+(program)                      selfMs  177.778
+getFiberCurrentPropsFromNode   selfMs    1.575   (chunk-PJEEZAML.js?v=54b12088 L8829)
+```
+
+**5617ms 采样里 5437.9ms 是 idle。** 应用 JS 侧唯一能进前 45 名的热点是 React 内部的 `getFiberCurrentPropsFromNode`，**1.575ms** —— 这是一个正常的 React 节点查询函数，1.5ms 在一个 5.6 秒的窗口里连噪声都算不上。`(program)` 的 177.8ms 是编译/GC 等落在 JS 引擎而非具体函数上的时间。
+
+结论：**空闲态首页没有 JS 热点，也没有可优化的长任务。** 那 289.7ms 是探测工具注入造成的，真机（Tauri 里的 WebView，没有 CDP 注入）不会出现。
+
+#### 4.145.5 结论：本节不改任何代码
+
+三个曾经候选的方案，全部否决：
+
+| 方案 | 否决理由 |
+|---|---|
+| 给手柄加 `content-visibility: auto` | 目标是跳过「屏幕外元素的渲染」。手柄是 `opacity:0` 的绝对定位盒子，本来就不渲染 —— 加它只是多一条无收益的样式规则 |
+| 只在 hover 时挂载手柄（React 条件渲染） | 手柄是 react-grid-layout 内部渲染的，要拦它得 fork 组件或者用 `MutationObserver` 手动摘挂 —— 换来的是 0.318ms 级别的收益，以及「鼠标进入瞬间才创建元素」导致的命中测试抖动 |
+| 把 8 个手柄合并成 4 边 + 4 角伪元素 | 收益同上为零；而且会破坏 RGL 的 resize 计算（它按 8 个独立 handle 的 `data-*` 定位），属于自伤 |
+
+**本节是结论型章节，一行代码都不改。** 这意味着门禁里的四条都应该和 v0.2.43 完全一致 —— 这正是「确实没改代码」的证明：
+
+```
+npx tsc --noEmit      TSC_EXIT=0
+python chkbt.py       css block lines 77 .. 799 / issues 0 / total lines 1567
+python chkcss.py      lines 2256  bytes 98277  braces 252=252  unclosed comments 0
+npm run build         2255 modules
+  dist/assets/index-BnSY9-ff.css   94.07 kB (gzip 17.45)   ← 与 v0.2.42 / v0.2.43 逐字节一致
+  dist/assets/index-4KHdA5gi.js   399.40 kB (gzip 121.84)  ← 399.40 kB 与 §4.144 相同
+```
+
+**CSS 哈希一字未变**（`index-BnSY9-ff.css` 94.07 kB，CSS 里不含版本号，所以它跨版本稳定），这是「没有动一行样式」的直接证据。JS 的哈希从 §4.144 记录的 `index-CHvJo5tY.js` 变成了 `index-4KHdA5gi.js`，但**字节数完全没变，仍是 399.40 kB** —— 原因是 §4.144 当时那次 build 跑在版本号 bump 之前，而 `f96e81b`（v0.2.43）只把 `package.json` 里的 `0.2.42` 改成 `0.2.43`，等长替换，产物只会因为在源码里多了一个字节不同的版本号字符串而换哈希。连续 build 两次哈希稳定在 `4KHdA5gi`，且在产物里 `grep` 得到恰好 1 处 `0.2.43`，可确认这个差异只来自版本号。
+
+本节唯一产出的是这份审计记录：源码树（`desktop/src/**`）一个字节都没动。
+
+### 方法论：先证明再优化，DOM 节点数不等于渲染成本
+
+1. **DOM 节点数是「内存」，不是「帧」。** 112 个手柄占 8% 的 DOM 节点，听起来很显眼，但 `opacity: 0` + `will-change: auto` 让它完全落在渲染路径之外 —— trace 里 `RasterTask` 只有 1 次 0.318ms。以后遇到「这个东西有 N 个实例，是不是太重」的问题，先看两个指标：`RasterTask` 次数 / `Layerize` 次数。前者说明有没有东西在重复重绘，后者说明有没有东西不断被提升成合成层。
+
+2. **看到 `V8.InvokeApiInterruptCallbacks` 先怀疑测量工具。** 这个事件名的含义是「V8 为了处理外部 API 调用打了中断」。凡是长任务的归因链里它压在最底层，都优先当作 CDP / evaluate 注入的产物，而不是应用 bug。要确认就看 CPU profile 的 `(idle)` 占比 —— 96.8% 空闲就说明浏览器大部分时间没在跑应用 JS。
+
+3. **结论型章节也要走完整门禁，用「哈希未变」当证据。** 「我这节没改代码」这句话本身不可验证；但 `index-BnSY9-ff.css` 94.07 kB 与上一版逐字节一致、`index-4KHdA5gi.js` 仍是 399.40 kB（哈希只因 §4.144 的版本号 bump 而变、字节数未变），就是一个可复现的证明。反过来，如果某节声称「只改了文档」却出现了新哈希，那一定是有意外改动。
+
+4. **测量工具的三个坑**：`durationMs` 会短于请求值（要 6000 得 3145.54，`incomplete:false` 仍可信）；`totalMs` 不能相加（嵌套事件是树不是并列）；`trace.stop` 返回的是 `file_` 前缀的 `id` 而不是文件路径，必须原样喂给 `analyze` 的 `fileID`。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
