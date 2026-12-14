@@ -15344,6 +15344,133 @@ CSS 增 0.33 kB（39 行），JS 一字未变 —— 本轮确实是纯样式改
 
 顺带记下两个可以复用的探针技巧：`elementFromPoint(cx, top - dy)` 逐 0.5px 扫能精确测出热区边界（比「感觉能点到了」可靠）；批量点检前要先 `scrollIntoView`，否则视口外的元素一律返回 null，看起来像全都没通过。
 
+## 4.138 复制积木落到源块正下方空位：修掉「点一下复制，整页往下一跳」
+
+#### 4.138.1 立项：清空存档后默认面板是干净的，脏的是「复制」
+
+首页顶部连续摆着 4 个一模一样的「控制总览」，这是用户说的「像搭积木、看着很别扭」里最刺眼的一处。一开始怀疑是布局存档洗不干净，所以先把 `rg.dashboard.v5` 清掉、重建页面，逐个量位置：
+
+```
+14 块，key 与 id 完全一致、无重复、无重叠
+控制总览@163 h180   核心指标@353     吞吐趋势@543   健康度@543
+站点分级@923        高速主力@923     最近调用@1341  客户端接入@1341
+签到概览@1645       模型热度@1645    失败诊断@1645  常用运维@1987
+免费模型@2215       成本估算@2215
+```
+
+默认面板本身没有任何问题。于是转头去查那个唯一会「凭空多出一块」的入口：卡头的「复制这一块（形态一起带走）」按钮。点一次，DOM 立刻变成 15 块，第 15 块压在「请求吞吐趋势」上面 —— 副本的坐标和源块一模一样。
+
+#### 4.138.2 根因：副本照抄源块坐标，RGL 只好把整列往下推
+
+`desktop/src/lib/dashboard.ts` 里的 `duplicateInstance` 原本是：
+
+```ts
+for (const [bp, list] of Object.entries(state.layouts)) {
+  const cur = list.find((it) => it.i === key);
+  layouts[bp] = [
+    ...list,
+    cur ? { ...cur, i: nextKey }      // ← x / y 原样照抄
+        : instanceItem(nextKey, def, 10_000),
+  ];
+}
+```
+
+副本与源块**完全重叠**。react-grid-layout 遇到重叠只能做一件事：把被压住的块连同它下面的所有块一起往下推。实测从「核心指标」（y10、h10、w12）复制一次，落盘后的 `layouts.lg`：
+
+```
+点击前  traffic@0,20  health@7,20  tiers@0,40  hot@6,40  calls@0,62  connect@7,62
+        checkinCal@0,78  modelRank@4,78  failRank@8,78  ops@0,96
+        freeQuota@0,108  cost@6,108
+点击后  kpi-2@0,20                                        ← 插在中间
+        traffic@0,30  health@7,30  tiers@0,50  hot@6,50  calls@0,72  connect@7,72
+        checkinCal@0,88  modelRank@4,88  failRank@8,88  ops@0,106
+        freeQuota@0,118  cost@6,118
+```
+
+**12 块全部下移 10 行（190px）**。画面效果就是「点一下复制，下面整页刷地往下跳」。
+
+同一个缺陷也是那 4 个「控制总览」的成因：hero 是 `y0 / h10 / w12` 的通栏卡，每复制一次副本就落在 y0，把 kpi 往下推一格；再复制又插一层，累积成用户在截图里看到的连续 4 张。
+
+对比 `addInstance`（「模块管理」里加一块）就没这个问题 —— 它用 `instanceItem(key, def, 10_000)`，直接落到页尾，不会挤任何人。
+
+#### 4.138.3 修法：同列正下方的第一个空位
+
+新增一个 `freeSlotY()`：从源块底边起向下扫，只在**横向相交**的块里找纵向冲突，一步跳到冲突块的底边继续扫；横向不相交的块完全无视。
+
+```ts
+function freeSlotY(
+  list: LayoutItem[], x: number, w: number, h: number,
+  fromY: number, skip: string
+): number {
+  let y = fromY;
+  for (let guard = 0; guard < 4096; guard += 1) {
+    let floor = -1;
+    for (const it of list) {
+      if (it.i === skip) continue;
+      if (!(it.x < x + w && x < it.x + it.w)) continue;   // 横向无关
+      if (!(it.y < y + h && y < it.y + it.h)) continue;   // 纵向无关
+      if (it.y + it.h > floor) floor = it.y + it.h;       // 一步跨过整片重叠区
+    }
+    if (floor < 0) return y;
+    y = floor;
+  }
+  return y;
+}
+```
+
+`duplicateInstance` 里改成：
+
+```ts
+const cur = list.find((it) => it.i === key);
+if (!cur) { layouts[bp] = [...list, instanceItem(nextKey, def, 10_000)]; continue; }
+const y = freeSlotY(list, cur.x, cur.w, cur.h, cur.y + cur.h, key);
+layouts[bp] = [...list, { ...cur, i: nextKey, y }];
+```
+
+三个细节：
+
+1. **「跳到冲突块底边」而不是 `y + 1`。** 逐行 +1 在两块叠三层时要走几十步，跳底边一步就跨过去，块再多也只走「冲突块个数」步。
+2. **`skip` 传源块的 key。** 源块本身在那个位置上，不排除的话第一次扫描就撞上自己，永远出不去。
+3. **`x` / `w` 保持源块的值。** 复制出来的那块应该和源块一样宽、一样对齐，只是往下排列 —— 这正是「再摆一块一样的」的直觉。落在别的列反而会让人以为复制错了地方。
+
+#### 4.138.4 实测：四组，四块之外零位移
+
+probe 1340×860，每组前都清空 `rg.dashboard.v5` 重建，坐标取 `.react-grid-item` 的 `translate()` 换算回栅格行。判定条件有三条：副本不与源块重叠、不与其他任何块重叠（四个断点全查）、其他块的坐标一个都不变。
+
+```
+核心指标 w12 源@y10   → 副本 y124   其余 14 块零位移
+成本估算 w6  源@y108  → 副本 y124   其余 15 块零位移
+失败诊断 w3  源@y78   → 副本 y140   其余 16 块零位移
+控制总览 w12 源@y0    → 副本 y158   其余 15 块零位移
+```
+
+四个断点（lg / md / sm / xs）的 `overlaps` 全部为 `[]`。通栏卡（hero）的副本落在 y158 而不是 y10 —— 因为它横向压住全部 12 列，x0 列从 y10 起被 kpi / traffic / tiers / calls / checkinCal / ops / freeQuota 一路占到底，没有不服动任何人的空位，只能落到当前最低块之下。这是这套「同列找空位」策略的必然结果，也是它该有的行为：**宁可放得远一点，也不许推别人。**
+
+副本从源块位置滑到自己位置的过程仍由 `.react-grid-item` 的 `transition: transform 180ms` 接管，动效照旧可见，只是不再一抖一抖地掀动整页。
+
+#### 4.138.5 门禁
+
+```
+npx tsc --noEmit     0 错误
+python chkbt.py      css block lines 77 .. 784 / issues 0 / total lines 1552
+npm run build        2254 modules / 8.42s
+                     CSS index-Cjgv3uZZ.css 93.09 kB（一字未变，本轮纯 TS）
+                     JS  index-CDvPNEWf.js 397.90 kB (gzip 121.15)  §4.137 为 397.65
+                     icons 42.51 / grid 211.66 / charts 449.09 / react 0.06
+```
+
+### 方法论：先证明「默认状态是干净的」，再去追那个能改动它的入口
+
+这一节的弯路值得记下来。看到「4 个一样的卡片」时的第一反应是「存档坏了」，会想去 `sanitize()` 里加去重、加数量上限。但实际上：
+
+1. 先清空存档、重建页面 —— 证明默认面板干净，问题不在初始数据。
+2. 于是「脏」只可能是某个操作产生的 —— 全局只有「复制这一块」会凭空多出一块。
+3. 点一次、立即取 DOM 快照，看到副本压在邻居身上，根因就锁死了。
+
+如果跳过第 1 步，直接在 `sanitize()` 里加「同一模板最多 N 份」的护栏，就会把一个纯粹的坐标缺陷当成数据问题来治 —— 症状消失，但「复制一块要等 RGL 把整页重排」的开销还在，而且会误杀「一个模块摆多块」这个已定的设计（`dashboard.ts` 开头的注释明确允许 kpi / kpi-2 / kpi-3 并存）。
+
+顺带记下一个反直觉的点：**「最终没有重叠」不代表过程没问题。** 15 块时的重叠扫描返回的是 `n: 15, ov: []` —— RGL 确实把重叠解开了，代价是整页下移。只查最终状态会漏掉这类缺陷，必须查「改动前后其它块动了几个」。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
