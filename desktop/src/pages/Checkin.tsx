@@ -823,7 +823,7 @@ export function CheckinPage({
                 </thead>
                 <tbody>
                   {filteredManual.map((x) => (
-                    <tr key={x.name} className="border-b border-hairline/45 last:border-b-0 hover:bg-elevated/55">
+                    <tr key={x.name} className="border-b border-hairline/45 transition last:border-b-0 hover:bg-elevated/55">
                       <td className="px-4 py-2">
                         <div className="font-semibold text-ink">{x.name}</div>
                         <div className="font-mono text-[11px] text-muted">{x.login_page || ''}</div>

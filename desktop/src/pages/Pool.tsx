@@ -371,7 +371,7 @@ export function PoolPage({
               </thead>
               <tbody>
                 {data?.blocked.map((r) => (
-                  <tr key={r.url} className="border-b border-hairline/45 last:border-b-0">
+                  <tr key={r.url} className="border-b border-hairline/45 transition last:border-b-0 hover:bg-elevated/55">
                     <td className="max-w-[260px] truncate px-4 py-2 font-mono text-ink">{r.url}</td>
                     <td className="px-3 py-2">{r.country ? <Pill tone="info">{r.country}</Pill> : '—'}</td>
                     <td className="px-3 py-2 text-right tabular-nums text-ink">{fmtInt(r.fail_streak)}</td>
@@ -473,7 +473,7 @@ export function PoolPage({
                 </thead>
                 <tbody>
                   {probeRows.map((r, i) => (
-                    <tr key={i} className="border-b border-hairline/40 last:border-b-0">
+                    <tr key={i} className="border-b border-hairline/40 transition last:border-b-0 hover:bg-elevated/55">
                       <td className="max-w-[200px] truncate px-3 py-1.5 font-mono text-ink">{r.proxy}</td>
                       <td className="px-2 py-1.5">
                         <Pill tone={r.ok ? 'ok' : 'bad'}>{r.status || 'ERR'}</Pill>

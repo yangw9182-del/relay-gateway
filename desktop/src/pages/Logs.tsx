@@ -322,7 +322,7 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
                   </thead>
                   <tbody>
                     {filteredMatrix.slice(0, 300).map((r, idx) => (
-                      <tr key={`${r.gid}-${r.model}-${idx}`} className="border-b border-hairline/45 last:border-b-0 hover:bg-elevated/55">
+                      <tr key={`${r.gid}-${r.model}-${idx}`} className="border-b border-hairline/45 transition last:border-b-0 hover:bg-elevated/55">
                         <td className="max-w-[180px] truncate px-4 py-2 font-semibold text-ink">{r.site}</td>
                         <td className="max-w-[200px] truncate px-3.5 py-2 font-mono text-ink">{r.model}</td>
                         <td className="px-3.5 py-2 text-right font-mono tabular-nums text-emerald-600 dark:text-emerald-400">{fmtInt(r.ok)}</td>

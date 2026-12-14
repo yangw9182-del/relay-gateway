@@ -266,7 +266,7 @@ export function GroupsPage({
                     <tr
                       key={r.id}
                       onClick={() => onInspect(r.id)}
-                      className="cursor-pointer border-b border-hairline/45 transition last:border-b-0 hover:bg-elevated/60"
+                      className="cursor-pointer border-b border-hairline/45 transition last:border-b-0 hover:bg-elevated/55"
                     >
                       <td className="max-w-[186px] px-3 py-2.5">
                         {/* 首列原来完全没有宽度上限：站点名与 path 都是完整字符串，

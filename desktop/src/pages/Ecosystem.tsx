@@ -871,7 +871,7 @@ export function EcosystemPage({
                   </thead>
                   <tbody>
                     {(ledger?.recent ?? []).map((r, i: number) => (
-                      <tr key={i} className="border-b border-hairline/40 last:border-b-0">
+                      <tr key={i} className="border-b border-hairline/40 transition last:border-b-0 hover:bg-elevated/55">
                         <td className="whitespace-nowrap px-2 py-1.5 font-mono text-muted">{fmtClock(r.ts)}</td>
                         <td className="px-2 py-1.5">
                           <div className="font-mono text-ink">{r.model || '—'}</div>
