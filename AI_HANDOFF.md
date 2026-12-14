@@ -15471,6 +15471,222 @@ npm run build        2254 modules / 8.42s
 
 顺带记下一个反直觉的点：**「最终没有重叠」不代表过程没问题。** 15 块时的重叠扫描返回的是 `n: 15, ov: []` —— RGL 确实把重叠解开了，代价是整页下移。只查最终状态会漏掉这类缺陷，必须查「改动前后其它块动了几个」。
 
+## 4.139 滚动显示（Scroll Reveal）从上线起就没跑过：view() 时间轴在这套栅格里是死的
+
+#### 4.139.1 立项：一条「零 JS、零监听」的动效，实测一次都没动
+
+`index.css` 里原本有这么一段，注释写得很自信：
+
+```css
+/* 2. Scroll Reveal：滚动驱动，零 JS、零监听（Chromium 115+） */
+@keyframes fxRevealIn {
+  from { opacity: 0; transform: translate3d(0, 12px, 0) scale(0.993); }
+  to   { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+
+@supports (animation-timeline: view()) {
+  html[data-fx='on'] .fx-scrollReveal {
+    animation: fxRevealIn linear both;
+    animation-timeline: view();
+    animation-range: entry 6% cover 30%;
+  }
+}
+```
+
+`CSS.supports('animation-timeline', 'view()')` 在 Chrome 152 里返回 `true`，`getComputedStyle` 也确实给出了 `animationTimeline: view()` 和 `animationRange: entry 6% cover 30%`。看上去一切就位。
+
+给最后一张卡挂上 `.fx-scrollReveal`，滚到四个位置采样：
+
+```
+scrollTop 0      progress 1  opacity 1  playState finished
+scrollTop 2513   progress 1  opacity 1  playState finished
+scrollTop 底部   progress 1  opacity 1  playState finished
+回顶             progress 1  opacity 1  playState finished
+```
+
+卡片 `top` 从 3165 一路变到 652，视口只有 788 高 —— 也就是说这张卡确实「进入过视口」，动画却始终停在终点。这条动效从上线那天到现在，**一次都没有真正跑过**。
+
+#### 4.139.2 根因：绝对定位 + transform 摆位的滚动区，view() 算不出几何
+
+布局是这样的：
+
+```
+div.flex-1.overflow-y-auto            clientHeight 788 / scrollHeight 3301
+  └ div.animate-fade-in.h-full        clientHeight 748   ← 比内容矮
+      └ div.rg-dash
+          └ div.react-grid-layout     position: relative
+              └ div.react-grid-item   position: absolute, top: 0, left: 0
+                                      transform: matrix(1,0,0,1, 0, 190)   ← 纯平移
+```
+
+栅格项全靠 `transform` 平移摆位，`offsetTop` 恒为 0。
+
+对照实验（同一个 iframe 里手写元素）：
+
+```
+在 .animate-fade-in 里新建 div（top 852，就在视口下方）
+  → progress null、playState running     时间轴 inactive，动画不跑
+在 .react-grid-item 的 .fx-body 里新建 div
+  → progress null、playState running     同样 inactive
+独立测试容器（position:fixed + overflow:auto，子元素 top 800）：
+  scrollTop 0    → prog null（inactive）
+  scrollTop 700  → progress 0.333、opacity 0.33     ← 这里才是真在工作
+```
+
+结论：`view()` 需要一个几何上「正常」的滚动上下文；在由 `position: absolute` + `transform` 构成的滚动区里，它拿不到正确的可视进度，动画要么 inactive（等于没有），要么直接落在 finished。
+
+试过两种补救，都无效：把 `.react-grid-item` 的 `container-type` 从 `inline-size` 改成 `normal`（progress 仍为 1）；把 `.animate-fade-in` 的 `h-full` 改成 `auto`（progress 仍为 1）。所以不是容器查询的问题，也不是高度的问题 —— 这套实现跟当前布局根本不兼容。
+
+顺带说明为什么不干脆改布局：`container-type: inline-size` 是全部 `cqi` 单位的基准（§4.84 的流体字号、§4.113 的控件高度都吃它），栅格的绝对定位 + transform 是 `react-grid-layout` 拖拽缩放的实现基础。为了一个装饰性动效动这两样，代价远大于收益。
+
+#### 4.139.3 换成 IntersectionObserver：只动 opacity / translate
+
+```css
+/* index.css */
+.fx-scrollReveal {
+  transition:
+    opacity 260ms cubic-bezier(0.22, 1, 0.36, 1),
+    translate 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.fx-scrollReveal.fx-pre {
+  opacity: 0;
+  translate: 0 10px;
+}
+```
+
+`FxCard.tsx` 新增一个 hook：
+
+```tsx
+function useScrollReveal(root: React.RefObject<HTMLDivElement | null>, enabled: boolean) {
+  useEffect(() => {
+    const el = root.current;
+    if (!el) return;
+    if (!enabled || typeof IntersectionObserver === 'undefined') {
+      el.classList.remove('fx-pre');
+      return;
+    }
+    let first = true;
+    const io = new IntersectionObserver(
+      (entries) => {
+        for (const e of entries) {
+          if (e.isIntersecting) {
+            e.target.classList.remove('fx-pre');
+            io.unobserve(e.target);
+          } else if (first) {
+            e.target.classList.add('fx-pre');
+          }
+        }
+        first = false;
+      },
+      { threshold: 0.01, rootMargin: '0px 0px -6% 0px' },
+    );
+    io.observe(el);
+    return () => {
+      io.disconnect();
+      el.classList.remove('fx-pre');
+    };
+  }, [enabled, root]);
+}
+```
+
+四个决定：
+
+1. **首屏可见的卡绝不加 `.fx-pre`。** 第一次回调只看「现在是否相交」，只有确实在视口外的才压暗下移。否则首屏的卡会先被藏一下再淡入，和 `rgEnter` 的 240ms 入场撞在一起，视觉上是「闪一下」。实测首屏 4 块可见卡，带 `fx-pre` 的 0 个。
+2. **一张卡只演一次。** 进入视口后立刻 `unobserve`，滚走再滚回来不重演。反复上下滚动时画面不会一直闪。
+3. **只碰 `opacity` 与 `translate`。** 没有 `animation`、没有 `fill-mode`，彻底绕开「fill-mode: both 会让元素在动画开始前就停在首帧」这类坑（§4.132/§4.134 踩过两次）。260ms 落在「弹层/页面 200~300ms」区间内。
+4. **三态下 `enabled` 为 false，一个观察者都不建。** `enabled = fx.includes('scrollReveal') && !off && !powerSave`，`off` 来自既有的 `usePointerFxOff()`（管 `data-reduce-motion` 与 `data-fx`），`powerSave` 来自 `usePowerSaver()`。这样省电模式、减少动效、关闭动效三条路径都不会有一根观察者常驻。
+
+#### 4.139.4 默认集合与一次性迁移：改了默认，存量用户也看不见
+
+`DEFAULT_FX` 从 `['hoverLift','easing','countUp']` 变成追加 `'scrollReveal'`（cost 1，只在进视口时跑一次，不常驻）。
+
+但只改这个常量没用：存量用户的 `defaults` 早就写进 `localStorage['rg.motion.v1']` 了，`loadMotion()` 读到就直接用，`DEFAULT_FX` 只影响首次启动的人。而 `scrollReveal` 之前在这套布局里根本跑不起来，所以也没人会手动去勾它。
+
+所以加一次一次性迁移：
+
+```ts
+const MIG_KEY = 'rg.motion.mig.scrollReveal';
+
+if (defaults.length && !defaults.includes('scrollReveal') && !readMigrated()) {
+  defaults = [...defaults, 'scrollReveal'];
+  writeMigrated();
+  // 同时写回存档：只写内存的话，这次启动能看到，下次启动又没了
+  localStorage.setItem(LS_KEY, JSON.stringify({ ...saved, defaults }));
+}
+```
+
+三个约束：① 只在用户已有 `defaults` 时补，从没表过态的人直接用新的 `DEFAULT_FX`；② `MIG_KEY` 落盘，迁移只跑一次，用户之后自己取消勾选不会被强行加回来；③ 迁移结果写回存档，否则下次启动 `MIG_KEY` 已是 `'1'`、迁移不再跑，效果又消失。
+
+#### 4.139.5 实测与门禁
+
+probe（1340×860，清空 `rg.dashboard.v5` 后重建 iframe）：
+
+```
+14 个 .fx-layer 全部带上 fx-scrollReveal
+首屏可见 4 块：带 fx-pre 的 0 个               ← 不和 rgEnter 打架
+视口外 10 块：opacity 0 / translate 0px 10px
+```
+
+滚入一张后逐帧采样（260ms 过渡）：
+
+```
+ 40ms  opacity 0.272  translate 0px 7.28px
+ 90ms  opacity 0.775  translate 0px 2.25px
+140ms  opacity 0.942  translate 0px 0.58px
+200ms  opacity 0.995  translate 0px 0.05px
+320ms  opacity 1      translate none
+```
+
+中间值都在，是真的在过渡，不是跳变。
+
+从顶滚到底 12 档采样（`fx-pre` 剩余数量）：
+
+```
+scrollTop    0 → 10     153 → 10    307 → 10    460 → 8
+           613 → 8      767 → 8     920 → 3    1074 → 3
+          1227 → 3     1380 → 3    1534 → 0    1687 → 0
+```
+
+到底后复查 14 块：`opacity` 全部为 `1`，`fx-pre` 0 个 —— 全部揭示，没有卡在中间态。
+
+三态：
+
+```
+data-fx='off'        → fx-pre 0 个（类还在，只是不再藏）
+data-power-save='1'  → fx-pre 0 个
+改回 on / 0          → 10 个重新就位
+```
+
+迁移：
+
+```
+localStorage rg.motion.v1 defaults → [...,"scrollReveal"]
+rg.motion.mig.scrollReveal = "1"
+```
+
+门禁：
+
+```
+npx tsc --noEmit    TSC_EXIT=0
+python chkbt.py     css block lines 77 .. 784 / issues 0 / total lines 1552
+npm run build       2254 modules / 11.83s
+                    CSS index-TRbf5jtz.css 92.95 kB (gzip 17.27)   ← 93.09 → 92.95，整块 @supports 换掉后反而小了
+                    JS  index-CT5RsE2M.js 398.73 kB (gzip 121.39)  ← §4.138 为 397.90
+                    react 0.06 / icons 42.51 / grid 211.66 / charts 449.09
+```
+
+### 方法论：`@supports` 通过不代表能用
+
+这一节最值得记的不是 IntersectionObserver，而是那个诊断顺序：
+
+1. **先看支持性探测。** `CSS.supports(...)` 为 `true`、`getComputedStyle` 也认了这个时间轴 —— 到这里为止一切都「应该」是对的。
+2. **再看真实运行值。** `progress` 和 `playState` 才是判据：`playState: finished` + `progress: 1` 在元素明明还没进入视口时出现，就是明确的失败信号。
+3. **再做对照实验。** 同样的 CSS 放到一个普通滚动容器里能跑（`progress 0.333`），放进目标容器就 inactive —— 这一步把「CSS 写错了」和「这套布局不兼容」彻底区分开。没有对照实验，很容易去反复改 `animation-range` 的百分比。
+4. **最后才决定换实现。** 试过 `container-type` 和 `h-full` 两种补救都失败后，才认定是架构层面的不兼容，换成 JS 驱动。
+
+另外，这条动效的失败方式很隐蔽：**它不报错、不闪烁、不影响任何功能**，只是永远停在终点 —— 看起来就和「这个卡片本来就没有动效」一模一样。这也是为什么「动效根本没体现出来」查了三轮才找到它。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
