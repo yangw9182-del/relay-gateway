@@ -14131,6 +14131,110 @@ npm run build      2254 modules / 6.57s
    tr 是 row（有角色 → 只补可达性，别覆写）。判据是「改完之后读屏播报的那句话
    有没有变差」，而不是「能不能按」。
 
+## 4.130 弹层无障碍：对话框语义与键盘焦点接管
+
+#### 4.130.1 立项：六个弹层里只有一处有角色声明
+
+上一节在扫「可点但不可聚焦」时顺手查了弹层，结果比预期差两项：
+
+```
+role="dialog" 覆盖    FxPicker 一处（+ aria-label="积木动效"）
+缺失                   CommandPalette / SheetModal / InspectorDrawer /
+                       Checkin Cookie 导入 / Subscriptions OAuth / Subscriptions Token 导入
+打开行详情抽屉后      document.activeElement = BODY
+```
+
+第二项是真问题。实测流程：点「接入站点」某一行 → 抽屉滑出 → 连按 12 次 Tab，
+12 次全部落在**遮罩底下的表格行内按钮**（换 Key / 删除账号 / 开关账号 …）。
+也就是说键盘用户打开抽屉后，整个 Tab 序列被遮罩下面那一页接管，读屏也完全
+不知道前面浮出来一个面板。
+
+Esc 关闭本身是好的：`App.tsx` L334-355 有全局键盘兜底（优先级 sheet → paletteOpen
+→ inspGid），实测按 Esc 后 `aside` 确实消失。所以问题不在「关」，在「进」。
+
+真正会主动聚焦的只有三处：`CommandPalette` 搜索框 `autoFocus`、`SheetModal`
+首个 field `autoFocus`、Checkin Cookie 的 `textarea autoFocus`。剩四处没有任何
+初始焦点，也没有焦点陷阱。
+
+#### 4.130.2 六处补语义
+
+| 文件 | 挂在哪一层 | 加了什么 |
+| --- | --- | --- |
+| `CommandPalette.tsx` | 内层面板 | `role="dialog"` `aria-modal="true"` `aria-label="命令面板"` |
+| `SheetModal.tsx` | 内层面板 | `role` `aria-modal` `aria-labelledby="rg-sheet-title"` |
+| `InspectorDrawer.tsx` | `<aside>` | `role` `aria-modal` `aria-labelledby="rg-insp-title"` `tabIndex={-1}` |
+| `FxPicker.tsx` | 外层容器 | 原有 role/aria-label，补 `aria-modal="true"` |
+| `Subscriptions.tsx` ×2 | 外层容器 | `role` `aria-modal` `aria-labelledby` 指到各自的 `rg-oauth-title` / `rg-token-title` |
+| `Checkin.tsx` | 外层容器 | `role` `aria-modal` `aria-labelledby="rg-cookie-title"` |
+
+四处标题补了 `id`。用 `aria-labelledby` 而不是 `aria-label`，因为标题内容是活的
+（抽屉里是站点名、弹窗里是这次要做的动作名），读屏应该念当前值而不是静态串。
+
+`role="dialog"` 挂在**内层面板**而不是 `fixed inset-0` 那层遮罩上：遮罩是纯装饰，
+把角色挂上去会让读屏把整块 100% 视口都当成对话框内容。
+
+#### 4.130.3 焦点进入与循环
+
+`InspectorDrawer` 新增一个依赖 `[gid]` 的 effect，三件事：
+
+1. 先记 `prev = document.activeElement`；
+2. `window.setTimeout(..., 30)` 后把焦点放到关闭按钮 —— 30ms 是实测出来的：
+   `drawerIn 240ms` 的动画挂载在下一帧，太早 `focus()` 会被随后的
+   `autoFocus` / 重排抢走；
+3. 捕获阶段监听 `Tab`，在 `panelRef` 内查
+   `button:not([disabled]), a[href], input/select/textarea:not([disabled]), [tabindex]:not([tabindex="-1"])`
+   并过滤 `offsetParent !== null`（隐藏项不参与循环）；末项 Tab 回首项、
+   首项 Shift+Tab 去末项、焦点落在 `aside` 自身时按 Shift+Tab 也去末项。
+   cleanup 里 `clearTimeout` + `removeEventListener` + `prev?.focus?.()`。
+
+`FxPicker` 用同一套写法，容器是 `.rg-pop-panel`（`tabIndex={-1}` + `outline-none`），
+30ms 后让面板本身拿焦点，再 Tab 时自然交给内部第一个按钮。
+
+为什么用捕获阶段：`SheetModal` 那种 `window` 冒泡监听会被内部元素的
+`stopPropagation`（点击面板不关遮罩）截断，捕获阶段不会。
+
+#### 4.130.4 实测（probe，1340×860，全部真键盘）
+
+行详情抽屉（`iframe.focus()` + `browser.press({key:'Tab'})`）：
+
+```
+aside          role=dialog  aria-modal=true  aria-labelledby=rg-insp-title
+activeElement  BUTTON「关闭 (Esc)」
+Tab ×12        快速 / 普通 / 慢速 / 未分级 / 直连 / 代理 / 自动 / INPUT / 保存 /
+               停用站点 / 切换为代理 / 添加账号       ← 全部在抽屉内
+面板内可聚焦项 91 个，Tab 走完 91 个没有一次跑出去
+首项 Shift+Tab → 末项「开关账号 134587728」；再 Tab → 回首项「关闭 (Esc)」
+Esc 关闭后    activeElement = 那一行 <tr>，:focus-visible=true，
+              outline 1.6px solid rgba(14,165,233,0.6)，offset -1.6px
+```
+
+⌘K 面板：`role=dialog` / `aria-modal=true` / `aria-label=命令面板` / focus 在面板内 INPUT。
+
+积木动效面板：`aria-modal=true`，`tabIndex=-1`，focus 落在 `.rg-pop-panel` 自身；
+面板内 36 个可聚焦项，Shift+Tab 从首项跳末项、Tab 从末项回首项，均在面板内。
+
+Subscriptions 两处与 Checkin Cookie 需要登录态，dev 未登录无法打开，只做了源码层校验
+（`role` / `aria-modal` / `aria-labelledby` 与标题 id 一一对应）。
+
+#### 4.130.5 验证与两条方法论
+
+```
+tsc --noEmit   0 错误
+chkbt.py       css block 77..784 / issues 0 / total 1552（未变）
+npm run build  2254 modules / 6.00s
+               CSS index-DuZSXVqi.css 91.68 kB (gzip 17.00)
+               JS  index-DIZlBkJX.js  392.52 kB (gzip 119.12)
+```
+
+方法论一：**判断弹层无障碍要先看 `document.activeElement`，不是看有没有
+`role`。** 一个有角色但焦点留在 BODY 的抽屉，和完全没角色的抽屉，对键盘用户
+是同一件事。这一节的两个问题都是同一个探针（打开 → 读 activeElement →
+连按 Tab 看落点）一次暴露的。
+
+方法论二：**`aria-labelledby` 优于 `aria-label` 的判据是"文字会不会变"。**
+站点名、动作名这类活值必须用 labelledby 指到标题元素；只有「命令面板」这种永不变的
+名字才适合硬编码 aria-label。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
