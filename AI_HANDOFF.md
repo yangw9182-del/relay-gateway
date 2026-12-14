@@ -11713,6 +11713,117 @@ charts `charts-gwSLcibD.js` 449.09；react 0.06。
   16/12、开关卡 16/12。首页空态卡与模块管理面板在当前配置（已有站点）下
   不渲染，改动由 `tsc` 与源码确认。
 
+## 4.109 设置页自定义开关：旋钮溢出 17px
+
+§4.108 把 padding 收口之后，接着扫「页面上有没有元素真的画到盒子外面」。12 页全扫，
+横向溢出命中里只有一处是**真缺陷**，其余全是装饰层 / `truncate` / 图表容器的正常行为。
+
+#### 4.109.1 扫描口径
+
+在 probe（1340×860，porcelain）里逐页取 `main *`，判据
+`el.scrollWidth > el.clientWidth + 3 && el.clientWidth > 20`，排除 `svg` 与纯文本节点。
+结果：
+
+| 页面 | 命中 |
+|---|---|
+| 接入站点 / 登录反代 / 接入客户端 / 监控与流水 / 调用历史 / 代理出口池 / 生态与账本 | **0** |
+| 运行概览 | `DIV 1340/1059`、`DIV 237/198`、`DIV 1269/1057`、`P 138/110`、`P 115/111`、`P 196/153`、`P 136/126` |
+| 账号运维 | `SPAN 161/120`、`SPAN 179/120` ×4 |
+| 可用模型 | `SPAN 173/150` ×3、`SPAN 167/150` |
+| 签到中心 | `DIV 1106/1058`、`DIV 305/254` ×2、`text 33/27` ×2 |
+| **设置与调试** | **`BUTTON 55/38` ×4（真缺陷）** |
+
+#### 4.109.2 哪些命中是「正常行为」，不用改
+
+- **运行概览的 `rg-hero-card` 1269 vs 1057**：越界的只有 `.fx-aurora`（+211）、
+  `.fx-aurora-b`（+51）、`.fx-aurora-a`（−416），是极光装饰层**故意**画到卡外，
+  卡本体有 `overflow-hidden` 裁掉，视觉上没有任何东西漏出来。
+- **`rg-fluid-card` 237/198**：同样的 `.fx-aurora` / `.fx-aurora-b` 装饰层。
+- **`P 138/110` / `P 196/153` / `P 115/111`**：全部是 `.rg-msub min-w-0 truncate`，
+  模块副标题装不下就省略号，这正是 `truncate` 的定义。
+- **账号运维 / 可用模型的 `SPAN`**：stat 标签与 `truncate` 单元格，同上。
+- **签到中心的 `DIV 1106/1058` / `305/254`**：recharts 的容器自己带 `overflow`，
+  `text 33/27` 是 SVG 轴标签的 `getBBox` 与 `scrollWidth` 度量差异。
+
+结论：**横向上没有布局崩坏**，检测器会把「截断」和「装饰溢出」一起报出来，
+需要人工分类，不能按命中数直接改。
+
+#### 4.109.3 真缺陷：MotionPanel 手写 switch 的旋钮跑到轨道外
+
+`desktop/src/components/MotionPanel.tsx` 的 `Row` 里，四个开关（界面动效 / 省电模式 /
+玻璃拟态 / 减少动效）用的是**自己手写的**一套 switch，而不是 `Controls.tsx` 里已有的
+`AppleSwitch`：
+
+```
+<button type="button" role="switch" aria-checked={on} onClick={onToggle}
+  className="relative h-[22px] w-[38px] shrink-0 rounded-full transition-colors duration-150 ...">
+  <span className={`absolute top-[2px] h-[18px] w-[18px] rounded-full bg-white shadow transition-transform duration-150 ${on ? 'translate-x-[18px]' : 'translate-x-[2px]'}`} />
+</button>
+```
+
+旋钮只写了 `top-[2px]`，**没有 `left`**。绝对定位元素在 `left: auto` 下的静态位置是
+「它本该出现在行内流里的那个位置」—— 因为前一个兄弟不存在且轨道是 `relative`，
+静态 left 解析成了 **21px**（38 − 18 = 20，再加 1px 边界影响）。于是：
+
+| 状态 | knobLeft | knobRight |
+|---|---|---|
+| 开启 | 37 | **−17（溢出 17px）** |
+| 关闭 | 21 | −1 |
+
+`scrollWidth 55 / clientWidth 38` 就是这么来的。旋钮有一大半画在按钮外面，
+在浅色主题下看不明显（`bg-white` 落在白卡上），在深色主题下就是一个白圆点飘在轨道右侧。
+
+#### 4.109.4 修法：删掉手写实现，统一用 AppleSwitch
+
+`Controls.tsx` 里的 `AppleSwitch`（L70-100）已经是对的：
+`h-[23px] w-[41px]` + 旋钮 `left-[2px]` + `translate-x-[18px]` + `aria-label`。
+所以改动是**减法**：
+
+- `MotionPanel.tsx` 顶部加 `import { AppleSwitch } from './Controls';`
+- `Row` 里整块 `button` + `span` 换成
+  `<AppleSwitch checked={on} onChange={() => onToggle()} label={title} />`
+
+一次解决四个问题：
+
+1. 旋钮不再溢出（`left-[2px]` 给了确定的基准）；
+2. 配色统一（手写版是 `bg-sky-500`，AppleSwitch 是 `bg-emerald-500`）；
+3. 尺寸统一（38×22 → 41×23）；
+4. 无障碍统一（手写版只有 `aria-checked`，屏幕阅读器读「开关，已选中」，
+   不知道是哪一个；AppleSwitch 带 `aria-label={title}`）。
+
+#### 4.109.5 验证
+
+- `npx tsc --noEmit` → 0 错误。
+- 浏览器实测设置与调试页 6 个 switch：全部 **41×23**，
+  `knobLeft/knobRight` = `20/2`（开）或 `2/20`（关），**零溢出**；
+  `aria-label` 依次为 `界面动效` / `省电模式` / `玻璃拟态` / `减少动效`。
+- 该页 `scrollWidth > clientWidth` 只剩 3 个 `CODE`（日志区，`overflow-x` 是设计内的）。
+- `npm run build` → 2254 modules / 6.76s；CSS `index-BbOhLaJo.css` **83.38 kB**
+  （gzip 15.70，比 §4.108 少 0.39 kB —— 手写 switch 的那串工具类不再出现在产物里）；
+  index JS `index-BOquGvk-.js` **384.42 kB**（gzip 116.63）。
+
+#### 4.109.6 附带确认：动效确实在跑
+
+这一轮同时对「动效根本没体现出来」做了一次可复现的实证，避免以后再被当成 bug 排查：
+
+- probe 里 `main .fx-layer` 共 14 个。对其中一个派发
+  `PointerEvent('pointermove', { clientX, clientY, buttons: 0 })` 之后，
+  `.fx-tilt` 的 inline transform 变成 `perspective(1200px) rotateX(2.4deg) rotateY(2.8deg)`，
+  `--fx-x / --fx-y` 写成 `85.0% / 20.0%`，`.fx-spot` 的 background 变成
+  `radial-gradient(320px at 85% 20%, rgba(140,190,255,0.3), transparent 70%)`；
+  `pointerleave` 后回 `rotateX(0deg) rotateY(0deg)`、`--fx-tilt-time` 回 `320ms`。
+- 把 `rg.motion.v1` 的 defaults 临时设成 16 项全部，reload 后 `.fx-layer` 的 class 串里
+  出现 `fx-spotlight fx-scrollReveal fx-borderBeam fx-scrolltelling fx-textScramble
+  fx-shimmer fx-hoverLift fx-typewriter fx-stagger fx-spring fx-easing fx-magnetic fx-marquee`。
+- 计算值层面：`.fx-layer` 的 `animationName` 是 `fxRevealIn`（`duration: auto`，即
+  scroll-driven，`animation-timeline: view()`）；`.fx-deco::before` 是
+  `fxBeam 4.5s infinite`；`.fx-deco::after` 是 `fxShimmer 5.5s infinite`。
+
+也就是说默认的 `hoverLift / easing / countUp / spotlight / tilt` 五件套**都在生效**，
+感觉「没体现」的原因是它们都很克制（抬起 6px、倾斜 2~3 度、光斑 30% 透明度），
+这符合「体现出来要合理」的要求。实测完成后已把 `rg.motion.v1` 恢复成
+`{enabled:true, powerSaver:false, glass:false, defaults:["hoverLift","easing","countUp","spotlight","tilt"]}`。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
