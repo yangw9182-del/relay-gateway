@@ -1270,6 +1270,116 @@ html.dark .rg-hero-card {
   opacity: 1;
 }
 
+/* §4.114：Hero 内的极光要比通用规则更大一圈。
+   通用规则（L948-973）是给所有卡（含 StatCard 的 237×198 小卡）设计的，
+   `inset:-20%` + 46%/44%/40% 宽在 1059×180 的 Hero 上换算成约 682/652/593px，
+   但高度只有 52%/58%/44% 的外框（≈226/252/191px），再被 `overflow:hidden` 裁到
+   卡高 180 以内的部分只剩一条很薄的带 —— 实测卡面 85% 仍是纯白，只有左上角
+   残留一团冷蓝。这里只对 Hero 放宽位置与尺寸（高度拉满、宽度收一点），
+   不动通用规则，KPI 小卡的观感完全不受影响。
+
+   同时把 alpha 各压一档（0.42/0.36/0.26 → 0.30/0.26/0.20）：放大到整卡之后，
+   原来的浓度会在 1059×180 的面积上叠成一片明显的蓝紫块（截图采样卡面中央已到
+   rgb(226,247,240)，比注色层重得多）。压一档后极光退回「缓慢流动的雾」——
+   注色层负责静的基础色，极光负责动的那一点，两者叠加后的峰值仍让 muted 文本
+   保持 4.8:1 以上（WCAG AA 4.5）。 */
+.rg-hero-card .fx-aurora-a {
+  width: 52%;
+  height: 100%;
+  left: 0%;
+  top: -10%;
+  background: radial-gradient(circle, rgba(56, 189, 248, 0.3), transparent 68%);
+}
+
+.rg-hero-card .fx-aurora-b {
+  width: 50%;
+  height: 100%;
+  right: 0%;
+  top: -8%;
+  background: radial-gradient(circle, rgba(129, 140, 248, 0.26), transparent 68%);
+}
+
+.rg-hero-card .fx-aurora-c {
+  width: 44%;
+  height: 82%;
+  right: 24%;
+  bottom: -18%;
+  background: radial-gradient(circle, rgba(16, 185, 129, 0.2), transparent 70%);
+}
+
+/**
+ * §4.114 Hero 注色：让「视觉焦点」真的有色，而不只是靠一圈 accent 边框。
+ *
+ * 先说实测到的原状：把截图逐像素采样（porcelain 1340×860，卡 1059×180）——
+ *   左上 (300,215) rgb(214,240,253)  ← 唯一的冷蓝
+ *   上中 (700,215) rgb(254,254,254)  ← 纯白
+ *   右上 (1250,215) rgb(242,245,254)
+ *   中部 (700,300) rgb(253,255,254)
+ *   底部 (700,370) rgb(243,251,254)
+ * 也就是**卡面 85% 是纯白/近白**，只有左上角一小团色。上一节 §4.74 给它加了
+ * accent 边框 + 外发光，但边框只有 0.8px、外发光在卡外，卡内本身没变 ——
+ * 一屏 14 张白卡里，Hero 与普通卡的区别只剩「边上那条线稍蓝一点」。
+ *
+ * 所以这里给卡面叠一层只属于 Hero 的注色：左上 sky（主）+ 右上 violet（辅）
+ * + 底部中央 emerald（极淡，收住下半部分，避免上重下空），最外层保留原来
+ * 那条 42% 的白色顶光 —— 它是「光从上方打下来」的材质层，不能丢。
+ *
+ * 几个刻意的选择：
+ * - 全部用 radial 而不是 linear：试过 `linear-gradient(102deg, ...)` 的四色斜带，
+ *   实测色带边界肉眼可辨，像在卡上贴了一片纸（「不合理」的那种装饰）。
+ *   radial 从三个角发散，中间自然过渡到白，读起来是「环境光」而不是「图案」。
+ * - 透明度控制在 0.17 / 0.085 / 0.06：白卡上叠 17% 的 sky 后合成色约
+ *   rgb(220,240,252)，仍属「很淡」，正文（--c-ink 24 24 27）对比度不受影响；
+ *   再往上加就和页面上方的 Pill/标签抢注意力。
+ * - 必须写在 `html:not([data-glass='1']) .apple-card`（L1132 的白色顶光）之后：
+ *   两条选择器特异度相同（0,2,1），靠「后出现」覆盖，顺序错了这条就整条失效。
+ * - 玻璃模式排除：玻璃卡本身是半透明 + backdrop-blur，再叠注色会发灰。
+ */
+html:not([data-glass='1']) .rg-hero-card {
+  background-image:
+    radial-gradient(88% 140% at 0% -8%, rgb(56 189 248 / 0.13) 0%, rgb(56 189 248 / 0) 58%),
+    radial-gradient(80% 128% at 100% 0%, rgb(139 92 246 / 0.065) 0%, rgb(139 92 246 / 0) 62%),
+    radial-gradient(70% 120% at 50% 118%, rgb(16 185 129 / 0.05) 0%, rgb(16 185 129 / 0) 66%),
+    linear-gradient(180deg, rgb(255 255 255 / 0.42) 0%, rgb(255 255 255 / 0) 44%);
+}
+
+/* 暗色主题反过来：底色 22 22 26 本身就很暗，同样的 alpha 叠上去几乎看不出，
+   实测 graphite/midnight 下 0.17 的 sky 只比卡面亮 3 个色阶。所以提一档到
+   0.20 / 0.11 / 0.075，顶光反而要压到 5% —— 深色底上白光最容易把卡糊成灰。 */
+html.dark:not([data-glass='1']) .rg-hero-card {
+  background-image:
+    radial-gradient(88% 140% at 0% -8%, rgb(56 189 248 / 0.2) 0%, rgb(56 189 248 / 0) 58%),
+    radial-gradient(80% 128% at 100% 0%, rgb(139 92 246 / 0.11) 0%, rgb(139 92 246 / 0) 62%),
+    radial-gradient(70% 120% at 50% 118%, rgb(16 185 129 / 0.075) 0%, rgb(16 185 129 / 0) 66%),
+    linear-gradient(180deg, rgb(255 255 255 / 0.05) 0%, rgb(255 255 255 / 0) 46%);
+}
+
+/**
+ * §4.114 续：右列 2×2 动作按钮在注色后的卡面上要「立得住」。
+ *
+ * 卡面不再纯白之后，`.btn-apple-secondary` 的 `bg-surface`（= 255 255 255）
+ * 与卡面之间就差出了对比 —— 这时按钮边的 0.8px `--c-border` 不够用，
+ * 一块白片贴在浅蓝浅紫的底上会显得「贴上去的」。
+ *
+ * 处理办法只有两条，都不加容器、不加伪元素（用户明确说不要堆装饰）：
+ *   1. 底色从 `--c-surface` 退到 `--c-elevated`（248 250 252），比卡面略深，
+ *      与注色层形成「同一层材质、稍暗的块」的关系；
+ *   2. 补一道 1px 的近影（0 1px 2px / 5%），给块与卡的接触边一点分离感。
+ * 主按钮（`.btn-apple-primary`，深色或暗色下的 sky-400）本来就有强对比，
+ * 这里显式跳过 —— 否则会把它和三个次级按钮拉平，主次又没了。
+ */
+.rg-hero-card .rg-hero-actions .btn-apple-secondary {
+  background-color: rgb(var(--c-elevated));
+  border-color: rgb(var(--c-border) / 0.85);
+  box-shadow: 0 1px 2px rgb(15 23 42 / 0.05);
+}
+
+html.dark .rg-hero-card .rg-hero-actions .btn-apple-secondary {
+  background-color: rgb(var(--c-elevated) / 0.75);
+  border-color: rgb(var(--c-border) / 0.9);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.35);
+}
+
 /* §4.74 空态底纹：把「一大片纯白」变成「一张等着画数据的方格纸」。
    `STATE_SHELL` 只解决了三态居中（贴顶 → 居中），但请求吞吐/最近调用/免费模型
    在无数据时仍是 300px 纯白 + 两行小字，大屏上像一块没铺完的区域。

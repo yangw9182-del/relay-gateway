@@ -122,7 +122,9 @@ export function HeroModule({ ctx }: { ctx: OverviewCtx }) {
             改成 2×2 网格填满右列的 88px：每个按钮拉到整列宽、居中，形成
             一块明确的「操作面板」，右侧不再有大片死区。窄卡（hero minW 6，
             960 宽下 679px）左块会先换行，这个网格退化成两列仍成立。 */}
-        <div className="grid w-[clamp(220px,38cqi,430px)] shrink-0 grid-cols-2 content-center gap-2 self-stretch">
+        {/* §4.114：加 `rg-hero-actions` 便于 index.css 只针对这 4 个按钮做底色微调
+            （卡面注色后，纯白 secondary 按钮需要退到 elevated 才立得住）。 */}
+        <div className="rg-hero-actions grid w-[clamp(220px,38cqi,430px)] shrink-0 grid-cols-2 content-center gap-2 self-stretch">
           <button type="button" className="btn-apple-secondary w-full justify-center" onClick={() => onAction('test')}>
             <Zap size={14} className="text-sky-500" />
             快速自检
