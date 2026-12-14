@@ -1060,7 +1060,7 @@ export function SettingsPage({
                       <span className="shrink-0 text-[11.5px] text-muted">{ep.h}</span>
                       <button
                         type="button"
-                        className="btn-apple-ghost p-1"
+                        className="btn-apple-ghost h-6 w-6 p-0"
                         onClick={() => copyTxt(ep.p, '接口路径')}
                         title="复制路径"
                       >

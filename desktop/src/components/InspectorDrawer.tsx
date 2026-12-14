@@ -435,7 +435,7 @@ export function InspectorDrawer({
                               </button>
                               <button
                                 type="button"
-                                className="btn-apple-ghost p-1"
+                                className="btn-apple-ghost h-6 w-6 p-0"
                                 onClick={() => openDrop(a.name)}
                                 title="删除账号"
                               >

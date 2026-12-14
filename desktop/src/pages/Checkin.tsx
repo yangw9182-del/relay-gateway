@@ -1043,7 +1043,7 @@ export function CheckinPage({
               </div>
               <button
                 type="button"
-                className="btn-apple-ghost p-1"
+                className="btn-apple-ghost h-6 w-6 p-0"
                 onClick={() => setShowCookieModal(false)}
               >
                 <X size={15} />

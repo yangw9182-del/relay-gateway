@@ -143,9 +143,15 @@ export function ClientsPage({
                         void navigator.clipboard?.writeText(c.base_url);
                         onToast(`已复制 ${c.base_url}`);
                       }}
-                      className="rounded p-0.5 text-muted hover:text-ink"
+                      /* §4.105：原来是 `rounded p-0.5`（16x16），是整页最小的点按目标 ——
+                         图标本身只有 12px，加上 2px padding 也才 16px，触摸/高分屏下几乎点不准。
+                         改成 24x24 的正方形网格（与卡片里其它图标按钮一致），
+                         图标同步提到 13px，视觉大小不变但热区翻了一倍。 */
+                      title="复制接入地址"
+                      aria-label="复制接入地址"
+                      className="grid h-6 w-6 shrink-0 place-items-center rounded-md text-muted transition hover:bg-elevated hover:text-ink"
                     >
-                      <Copy className="h-3 w-3" />
+                      <Copy className="h-3.5 w-3.5" />
                     </button>
                   </div>
                 </div>

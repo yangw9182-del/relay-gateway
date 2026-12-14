@@ -461,14 +461,22 @@ function useGridStyles() {
   padding-left: clamp(5px, 2.6cqi, 10px);
   padding-right: clamp(5px, 2.6cqi, 10px);
 }
-/* 切换器内部按钮跟随外框高度（外框留 2px padding + 1px 边框） */
+/* 切换器内部按钮跟随外框高度。
+   这里曾经写 calc(100% - 4px)，本意是「给外框的 2px padding + 1px 边框让位」，
+   但百分比高度解析的是父级的**内容盒**，而内容盒已经把 padding 与边框减掉了 ——
+   再减一次就是双重扣除：外框 22px → 内容盒 16px → 12px，实测切换器按钮
+   offsetHeight 只有 12（声明 h-[22px]，被压掉一半），点按区域 24x12，
+   在小屏上几乎点不准。改成 100% 后正好填满内容盒 16px。 */
 .rg-dash .rg-actions > .no-drag > button {
-  height: calc(100% - 4px);
+  height: 100%;
   width: clamp(15px, 8.5cqi, 24px);
 }
-/* 分段控件（15m/30m/60m）里的文字按钮：窄卡里跟着收，不让它一家独占 141px */
+/* 分段控件（15m/30m/60m）里的文字按钮：窄卡里跟着收，不让它一家独占 141px。
+   同上，原来是 calc(100% - 8px)：外框 22px → 内容盒 14px（padding 3px + 边框 1px）
+   → 再减 8px = 6px，实测三个按钮全是 44x6，文字几乎贴着上下边。
+   改成 100% 填满内容盒。 */
 .rg-dash .rg-actions .rg-seg > button {
-  height: calc(100% - 8px);
+  height: 100%;
   padding-left: clamp(4px, 2.4cqi, 10px);
   padding-right: clamp(4px, 2.4cqi, 10px);
   font-size: clamp(10px, 2.5cqi, 12px);
