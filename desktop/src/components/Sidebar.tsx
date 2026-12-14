@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   CalendarCheck,
   Cpu,
@@ -90,11 +90,61 @@ export function Sidebar({ view, onSelect, stats, listen, themeId, onCycleTheme }
     activeRef.current?.scrollIntoView({ block: 'nearest' });
   }, [view]);
 
+  /**
+   * §4.125 激活态滑块。
+   *
+   * 原来每个导航项自己挂 `bg-sky-500/[0.09]` + 左侧 3px 竖条，切页时是
+   * 「上一项的高亮瞬间消失、下一项瞬间出现」—— 和 §4.123 修的分段控件
+   * 是同一类问题：全站最常点的控件，切换时没有位移，眼睛抓不住「落到哪一项」。
+   * 侧栏 12 个入口高度本来就一致（36px），正是最适合做滑块的地方。
+   *
+   * 做法与 `.rg-seg-thumb` 相同：一块绝对定位的 span 躺在所有按钮之下，
+   * 用 `translateY + height` 跟着激活项走，只动 transform（不触发重排）。
+   * 测量的是「按钮相对 wrapper」的偏移，所以导航自身滚动时滑块跟着内容走，
+   * 不需要额外同步 scrollTop。
+   *
+   * 首帧不补间：首次量完先用 `pillReady=false` 渲染，下一帧才打开 transition，
+   * 否则刚进应用时滑块会从 y=0 一路滑到当前项，像被谁拖了一下。
+   */
+  const navInnerRef = useRef<HTMLDivElement | null>(null);
+  const [pill, setPill] = useState<{ y: number; h: number } | null>(null);
+  const [pillReady, setPillReady] = useState(false);
+
+  useLayoutEffect(() => {
+    const btn = activeRef.current;
+    const wrap = navInnerRef.current;
+    if (!btn || !wrap) return;
+    const b = btn.getBoundingClientRect();
+    const w = wrap.getBoundingClientRect();
+    setPill({ y: b.top - w.top, h: b.height });
+    if (!pillReady) {
+      // 首帧定位完成后再开过渡，下一帧才允许滑动。
+      const id = window.requestAnimationFrame(() => setPillReady(true));
+      return () => window.cancelAnimationFrame(id);
+    }
+  }, [view, pillReady]);
+
   return (
     <aside className="flex w-[224px] shrink-0 flex-col border-r border-hairline/80 bg-sidebar/95 backdrop-blur-xl">
       <nav className="flex-1 overflow-y-auto px-3 pb-3 pt-4" aria-label="主导航">
-        {GROUPS.map((grp) => (
-          <div key={grp.title} className="mb-4">
+        <div ref={navInnerRef} className="relative">
+          {/* §4.125 激活态滑块：一块躺在所有按钮之下的绝对定位色块，跟着激活项滑动。
+              首帧 pillReady=false，不含 transition，避免初次挂载时从顶部滑下来。 */}
+          {pill && (
+            <span
+              aria-hidden
+              className={`pointer-events-none absolute left-0 top-0 w-full rounded-[10px] bg-sky-500/[0.09] ring-1 ring-inset ring-sky-500/25 dark:bg-sky-400/[0.14] dark:ring-sky-400/25 ${
+                pillReady ? 'transition-[transform,height] duration-300 ease-out' : ''
+              }`}
+              style={{ transform: `translateY(${pill.y}px)`, height: pill.h }}
+            >
+              {/* 左侧 3px 竖条画在滑块内部，所以它跟着一起滑 —— 原来它挂在
+                  每个按钮里，切换时是「消失 / 出现」而不是移动。 */}
+              <span className="absolute bottom-2 left-0 top-2 w-[3px] rounded-r-full bg-sky-400" />
+            </span>
+          )}
+          {GROUPS.map((grp) => (
+            <div key={grp.title} className="mb-4">
             {/* §4.74 分组标题前加一条 2px 短竖线：三个分组之间原来只靠 8px 的行间距区分，
                 滚动时标题会淡进淡出，眼睛抓不住「换区」这个事件。竖线与激活态的左竖条
                 同色系但更淡，形成一套「区块—条目」两级标记。 */}
@@ -116,15 +166,12 @@ export function Sidebar({ view, onSelect, stats, listen, themeId, onCycleTheme }
                     ref={active ? activeRef : undefined}
                     type="button"
                     onClick={() => onSelect(it.key)}
-                    className={`group relative flex h-[36px] w-full items-center gap-2.5 rounded-[10px] px-2.5 text-left text-[13px] transition active:scale-[0.985] ${
+                    className={`group relative flex h-[36px] w-full items-center gap-2.5 rounded-[10px] px-2.5 text-left text-[13px] transition-[color,background-color] duration-150 active:scale-[0.985] ${
                       active
-                        ? 'bg-sky-500/[0.09] font-semibold text-ink ring-1 ring-inset ring-sky-500/25 dark:bg-sky-400/[0.14] dark:text-white dark:ring-sky-400/25'
+                        ? 'font-semibold text-ink dark:text-white'
                         : 'font-medium text-muted hover:bg-black/[0.04] hover:text-ink dark:hover:bg-white/[0.05]'
                     }`}
                   >
-                    {active && (
-                      <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-sky-400" />
-                    )}
                     <Icon
                       size={16}
                       strokeWidth={active ? 2.1 : 1.8}
@@ -147,7 +194,8 @@ export function Sidebar({ view, onSelect, stats, listen, themeId, onCycleTheme }
               })}
             </div>
           </div>
-        ))}
+          ))}
+        </div>
       </nav>
 
       {/* Bottom Engine Telemetry Card + Quick Theme / Console Actions */}
