@@ -13,6 +13,7 @@ import { fmtClock, fmtCompact, fmtInt, fmtMs } from '../lib/format';
 import { AppleCheckbox, AppleSwitch, EmptyState, ErrorState, LoadingState, Pill, SegmentedControl } from '../components/Controls';
 import { CallsTable } from '../components/CallsTable';
 import { SlideToConfirm } from '../components/Interactions';
+import { Num } from '../components/overview/CountUp';
 import type { CallItem } from '../types';
 
 type RangeKey = 'all' | '1h' | '24h' | '7d';
@@ -311,16 +312,24 @@ export function CallHistoryPage({ onToast }: { onToast: (m: string, k?: 'ok' | '
           </div>
         )}
 
-        {/* 汇总条 */}
+        {/* 汇总条
+            §4.144：五个纯数字格改用 <Num>（数字从 0 滚到目标值，260ms / 首挂载 320ms），
+            与首页 KPI 卡同一套字形与时序。Token 是「a / b」复合字符串、成本带 $ 前缀，
+            前者仍走字符串通道（两段各自滚动会出现不同步的观感），后者走 prefix + fmt。 */}
         {summary && total > 0 && (
           <div className="mt-3 grid grid-cols-2 gap-2 border-t border-hairline/60 pt-3 sm:grid-cols-4 lg:grid-cols-7">
-            <SumCell label="总调用" value={fmtInt(summary.total)} />
-            <SumCell label="成功" value={fmtInt(summary.ok)} tone="emerald" />
-            <SumCell label="失败" value={fmtInt(summary.fail)} tone="rose" />
-            <SumCell label="均耗时" value={fmtMs(summary.avg_ms)} />
-            <SumCell label="均首字" value={fmtMs(summary.ttft_avg_ms)} />
+            <SumCell label="总调用" num={summary.total} fmt={fmtInt} />
+            <SumCell label="成功" num={summary.ok} fmt={fmtInt} tone="emerald" />
+            <SumCell label="失败" num={summary.fail} fmt={fmtInt} tone="rose" />
+            <SumCell label="均耗时" num={summary.avg_ms} fmt={fmtMs} />
+            <SumCell label="均首字" num={summary.ttft_avg_ms} fmt={fmtMs} />
             <SumCell label="Token" value={`${fmtCompact(summary.prompt_tokens)} / ${fmtCompact(summary.completion_tokens)}`} />
-            <SumCell label="估算成本" value={`$${(summary.cost_usd || 0).toFixed(4)}`} />
+            <SumCell
+              label="估算成本"
+              num={summary.cost_usd || 0}
+              fmt={(v) => v.toFixed(4)}
+              prefix="$"
+            />
           </div>
         )}
       </div>
@@ -466,13 +475,43 @@ export function CallHistoryPage({ onToast }: { onToast: (m: string, k?: 'ok' | '
   );
 }
 
-function SumCell({ label, value, tone }: { label: string; value: string; tone?: 'emerald' | 'rose' }) {
+/**
+ * §4.144 汇总条单元格。
+ *
+ * 两条渲染通道：
+ * - `num` 给了数字 → 交给 `<Num>`（数字滚动 260ms，首挂载 320ms 与卡片入场错开），
+ *   千分位/单位/小数位由 `fmt` 决定，货币等前缀用 `prefix`；
+ * - 只给 `value` → 原样输出字符串（Token 的「a / b」这种复合体无法拆分滚动，
+ *   拆成两个 Num 会各自计时、肉眼能看出两段不同步）。
+ *
+ * 字形：外层 `font-mono` 由 `<Num>` 的 span 继承，不给 Num 传 font-mono，
+ * 否则会多一层同族字体声明（等于什么都没改，还多一次样式计算）。
+ */
+function SumCell({
+  label,
+  value,
+  num,
+  fmt,
+  prefix,
+  suffix,
+  tone,
+}: {
+  label: string;
+  value?: string;
+  num?: number | null;
+  fmt?: (n: number) => string;
+  prefix?: string;
+  suffix?: string;
+  tone?: 'emerald' | 'rose';
+}) {
   const cls =
     tone === 'emerald' ? 'text-emerald-600 dark:text-emerald-400' : tone === 'rose' ? 'text-rose-500' : 'text-ink';
   return (
     <div className="min-w-0">
       <div className="text-[10.5px] text-muted">{label}</div>
-      <div className={`truncate font-mono text-[13px] font-semibold tabular-nums ${cls}`}>{value}</div>
+      <div className={`truncate font-mono text-[13px] font-semibold tabular-nums ${cls}`}>
+        {num !== undefined ? <Num value={num} fmt={fmt} prefix={prefix} suffix={suffix} /> : value}
+      </div>
     </div>
   );
 }
