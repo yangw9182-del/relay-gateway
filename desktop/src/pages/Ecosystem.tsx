@@ -860,13 +860,18 @@ export function EcosystemPage({
               <div className="max-h-[320px] overflow-auto">
                 <table className="w-full border-collapse text-[11.5px]">
                   <thead>
-                    <tr className="sticky top-0 border-b border-hairline/75 bg-surface text-left text-[10.5px] text-muted">
-                      <th className="px-2 py-1.5">时间</th>
-                      <th className="px-2 py-1.5">模型 / 实际</th>
-                      <th className="px-2 py-1.5">站点 / 账号</th>
-                      <th className="px-2 py-1.5">Token（入/出/缓存）</th>
-                      <th className="px-2 py-1.5">耗时</th>
-                      <th className="px-2 py-1.5 text-right">费用</th>
+                  {/* §4.118：sticky 原来写在 <tr> 上（`sticky top-0 … bg-surface`），
+                      但 `position: sticky` 对 `<tr>` 在表格里不走通 —— Chrome 按行盒
+                      计算，Safari/Firefox 直接忽略，跨端不一致。移到每个 <th> 上（与
+                      其余表同款写法）；z 轴由 index.css 里 `table.border-collapse
+                      thead th` 统一抬到 10，这里不再逐个写。 */}
+                  <tr className="border-b border-hairline/75 text-left text-[10.5px] text-muted">
+                    <th className="sticky top-0 z-10 bg-surface px-2 py-1.5">时间</th>
+                    <th className="sticky top-0 z-10 bg-surface px-2 py-1.5">模型 / 实际</th>
+                    <th className="sticky top-0 z-10 bg-surface px-2 py-1.5">站点 / 账号</th>
+                    <th className="sticky top-0 z-10 bg-surface px-2 py-1.5">Token（入/出/缓存）</th>
+                    <th className="sticky top-0 z-10 bg-surface px-2 py-1.5">耗时</th>
+                    <th className="sticky top-0 z-10 bg-surface px-2 py-1.5 text-right">费用</th>
                     </tr>
                   </thead>
                   <tbody>

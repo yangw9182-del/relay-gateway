@@ -629,11 +629,13 @@ export function SettingsPage({
                   <div className="max-h-[190px] overflow-auto rounded-lg border border-hairline/70">
                     <table className="w-full border-collapse text-[11.5px]">
                       <thead>
+                        {/* §4.118：原来 4 个 <th> 只有 `bg-surface`、没有 sticky，
+                            滚动区 max-h-[190px] 一滚表头就消失。补齐 `sticky top-0 z-10`。 */}
                         <tr className="border-b border-hairline/75 text-left text-[10.5px] text-muted">
-                          <th className="bg-surface px-2.5 py-1.5">名称 / 摘要</th>
-                          <th className="bg-surface px-2 py-1.5">今日/限额</th>
-                          <th className="bg-surface px-2 py-1.5">状态</th>
-                          <th className="bg-surface px-2 py-1.5 text-right">操作</th>
+                          <th className="sticky top-0 z-10 bg-surface px-2.5 py-1.5">名称 / 摘要</th>
+                          <th className="sticky top-0 z-10 bg-surface px-2 py-1.5">今日/限额</th>
+                          <th className="sticky top-0 z-10 bg-surface px-2 py-1.5">状态</th>
+                          <th className="sticky top-0 z-10 bg-surface px-2 py-1.5 text-right">操作</th>
                         </tr>
                       </thead>
                       <tbody>

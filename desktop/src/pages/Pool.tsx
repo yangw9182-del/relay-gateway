@@ -463,12 +463,15 @@ export function PoolPage({
             <div className="max-h-[180px] overflow-auto rounded-lg border border-hairline/70 bg-surface">
               <table className="w-full border-collapse text-[12px]">
                 <thead>
+                  {/* §4.118：这张「批量实测结果」表是页面里唯一漏掉 sticky 表头的一张 ——
+                      滚动区 max-h-[180px]（约 5 行），行数多于一屏时表头会跟着滚走，
+                      用户看不到列名。其余所有表都已在 <th> 上写 `sticky top-0 bg-surface`。 */}
                   <tr className="border-b border-hairline/75 text-left text-[11px] font-semibold text-muted">
-                    <th className="px-3 py-1.5">代理节点</th>
-                    <th className="px-2 py-1.5">状态</th>
-                    <th className="px-2 py-1.5 text-right">耗时</th>
-                    <th className="px-2 py-1.5">出口 IP / 国家</th>
-                    <th className="px-3 py-1.5">信息 / 错误</th>
+                    <th className="sticky top-0 bg-surface px-3 py-1.5">代理节点</th>
+                    <th className="sticky top-0 bg-surface px-2 py-1.5">状态</th>
+                    <th className="sticky top-0 bg-surface px-2 py-1.5 text-right">耗时</th>
+                    <th className="sticky top-0 bg-surface px-2 py-1.5">出口 IP / 国家</th>
+                    <th className="sticky top-0 bg-surface px-3 py-1.5">信息 / 错误</th>
                   </tr>
                 </thead>
                 <tbody>

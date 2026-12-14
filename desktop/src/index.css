@@ -1561,9 +1561,9 @@ html.dark .rg-state::before {
 }
 
 /*
- * 表格固定表头（§4.75）
+ * 表格固定表头（§4.75，§4.118 补齐 z 轴）
  *
- * 全站 13 张表都写了 `sticky top-0` 的 `<th>`，但它们同时带着 Tailwind 的
+ * 全站 20 张表都写了 `sticky top-0` 的 `<th>`，但它们同时带着 Tailwind 的
  * `border-collapse` 工具类 —— 而 `border-collapse: collapse` 下 Chrome 不绘制
  * 粘性表头：实测把 Groups 页内层容器滚到 200px 后，`th` 的 computed 仍是
  * `position: sticky; top: 0px`，实际 `getBoundingClientRect().top` 已经变成
@@ -1577,6 +1577,14 @@ html.dark .rg-state::before {
  *
  * 顺带修掉另一类「看着像搭积木」的毛病：`成/败`、`可用账号`、`冗余容量`
  * 这类短表头在窄列里被挤成竖排文字（一个汉字一行）。表头统一 nowrap。
+ *
+ * §4.118：`sticky` 生效之后还剩一个更隐蔽的毛病 —— **表头会被行盖住**。
+ * sticky 元素默认 `z-index: auto`，而后面绘制的 `tbody` 单元格（尤其是带
+ * `hover:bg-elevated/55` 的行）在同一个层叠上下文里叠在它上面，滚动时刻好
+ * 能看到行底色从表头底下透出来，`bg-surface` 像被打了补丁。
+ * 与其在 8 个文件里逐个 `<th>` 补 `z-10`（已经补过两张，剩下 18 张漏着就
+ * 是下一轮的同一个 bug），不如在这里一次性抬 z 轴 —— 表头是表格里唯一的
+ * 「覆盖层」，语义上本来就该在上面。
  */
 table.border-collapse {
   border-collapse: separate;
@@ -1584,6 +1592,9 @@ table.border-collapse {
 }
 
 table.border-collapse thead th {
+  position: sticky;
+  top: 0;
+  z-index: 10;
   white-space: nowrap;
   border-bottom: 1px solid rgb(var(--c-border) / 0.75);
 }
