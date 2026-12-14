@@ -377,6 +377,52 @@ html[data-reduce-motion='1'] .animate-spin {
   animation: rgOrbPing 2600ms cubic-bezier(0.33, 0, 0.2, 1) infinite;
 }
 
+/**
+ * §4.124 主题交叉淡入（View Transition）。
+ *
+ * 由 `applyThemeAnimated()`（lib/themes.ts）触发。原来主题切换只改
+ * `data-theme` / `.dark` 两个属性，整站颜色在一帧内全换 —— 九套色板、22 个页面
+ * 的元素同时跳变，读起来是「屏幕闪了一下」。它又是最容易被点到的控件之一
+ * （顶栏月亮、设置页八套色板），却完全没有过渡，是「动效没体现出来」最大的一处。
+ *
+ * 这里调 UA 的 ::view-transition-old/new(root)：
+ *   - 旧快照快出（120ms、ease-out），新快照慢入（260ms、cubic-bezier(.22,1,.36,1)），
+ *     两者错峰，中段不会双层雾叠加 —— 观感是「旧的退去、新的显出来」；
+ *   - 260ms 落在页面级过渡 200~300ms 区间上沿：深浅色互换需要更多时间让眼睛适应。
+ *
+ * 减少动效 / 省电 / 关动效三种情况下 JS 根本不调用 startViewTransition，
+ * 下面的 animation: none 只是兜底。
+ */
+::view-transition-old(root),
+::view-transition-new(root) {
+  /* 关键：UA 给了两条动画 —— 淡入淡出 + `-ua-mix-blend-mode-plus-lighter`。
+     后者会在动画期间强制把 mix-blend-mode 覆写成 plus-lighter，普通声明写
+     `mix-blend-mode: normal` 根本盖不住（实测 computed 仍是 plus-lighter）。
+     必须把 animation-name 收成只有淡入淡出那一条，混合模式才会真正落回 normal。 */
+  mix-blend-mode: normal;
+}
+
+::view-transition-old(root) {
+  animation-name: -ua-view-transition-fade-out;
+  animation-duration: 120ms;
+  animation-timing-function: ease-out;
+}
+
+::view-transition-new(root) {
+  animation-name: -ua-view-transition-fade-in;
+  animation-duration: 260ms;
+  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+html[data-reduce-motion='1']::view-transition-old(root),
+html[data-reduce-motion='1']::view-transition-new(root),
+html[data-power-save='1']::view-transition-old(root),
+html[data-power-save='1']::view-transition-new(root),
+html[data-fx='off']::view-transition-old(root),
+html[data-fx='off']::view-transition-new(root) {
+  animation: none;
+}
+
 /* 弹层入场（200~300ms 区间）：只动 opacity + translate/scale，避免触发布局 */
 @keyframes sheetIn {
   from {

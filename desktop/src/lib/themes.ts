@@ -129,12 +129,60 @@ export function resolveTheme(id?: string | null): ThemeDef {
   return THEME_MAP.get('porcelain')!;
 }
 
-export function applyTheme(id: ThemeId): ThemeDef {
-  const def = resolveTheme(id);
+/** 把主题真正写进 DOM。抽出来是为了让「有没有过渡」两条路径共用同一段写入，
+ *  避免 View Transition 那版漏写 dark 类或 localStorage。 */
+function writeTheme(def: ThemeDef): void {
   const root = document.documentElement;
   root.dataset.theme = def.id;
   root.classList.toggle('dark', def.dark);
   localStorage.setItem('rg.theme', def.id);
+}
+
+export function applyTheme(id: ThemeId): ThemeDef {
+  const def = resolveTheme(id);
+  writeTheme(def);
+  return def;
+}
+
+type ViewTransitionDoc = Document & {
+  startViewTransition?: (cb: () => void) => { finished: Promise<void> };
+};
+
+/** 主题交叉淡入是否允许。三个开关任一命中都直接硬切：
+ *  减少动效（用户明确说不要动）、省电、全局关动效。 */
+function themeMotionAllowed(): boolean {
+  const d = document.documentElement.dataset;
+  if (d.reduceMotion === '1') return false;
+  if (d.powerSave === '1') return false;
+  if (d.fx === 'off') return false;
+  return true;
+}
+
+/**
+ * §4.124 带交叉淡入的主题切换。
+ *
+ * 原来 `applyTheme` 只改 `data-theme` / `.dark` 两个属性，整站颜色在一帧之内
+ * 全部换掉 —— 22 个页面元素、九套色板同时跳变，读起来是「屏幕闪了一下」，
+ * 而不是「换了个外观」。用户抱怨的「动效没体现出来」，主题切换是最大的一处：
+ * 它是最容易被点到的按钮之一（顶栏月亮 / 设置页八套色板），却完全没有过渡。
+ *
+ * 用 View Transition API（WebView2/Chromium 原生支持，实测 321ms 完成）：
+ *   - 改属性这一步放进 startViewTransition 的回调，浏览器先给旧状态拍快照，
+ *     回调后拍新快照，中间由 UA 生成的 ::view-transition-old/new 做交叉淡化；
+ *   - 时长与缓动在 index.css 的 ::view-transition-* 里统一给 260ms；
+ *   - 不支持该 API 的环境（老 WebView、部分 Linux WebKit）自动落回硬切。
+ *
+ * 返回的 ThemeDef 是同步算出来的（快照回调是异步执行的，不能等它），
+ * 调用方拿它去弹 toast 不受影响。
+ */
+export function applyThemeAnimated(id: ThemeId): ThemeDef {
+  const def = resolveTheme(id);
+  const doc = document as ViewTransitionDoc;
+  if (!themeMotionAllowed() || typeof doc.startViewTransition !== 'function') {
+    writeTheme(def);
+    return def;
+  }
+  doc.startViewTransition(() => writeTheme(def));
   return def;
 }
 
@@ -207,5 +255,6 @@ export function getSavedTheme(): ThemeId {
 export function cycleNextTheme(current: ThemeId): ThemeDef {
   const idx = THEMES.findIndex((t) => t.id === current);
   const next = THEMES[(idx + 1) % THEMES.length];
-  return applyTheme(next.id);
+  // §4.124：轮换也走交叉淡入（顶栏月亮按钮），硬切在深浅色之间最刺眼。
+  return applyThemeAnimated(next.id);
 }

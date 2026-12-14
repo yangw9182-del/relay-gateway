@@ -5,16 +5,26 @@ export function SegmentedControl<T extends string>({
   options,
   value,
   onChange,
-  sliding = false,
+  sliding = true,
 }: {
   options: { value: T; label: string }[];
   value: T;
   onChange: (v: T) => void;
-  /** 滑块指示器：选中区块以 transform 平移而非切背景，更连贯；默认关，保持现存 20+ 处调用外观不变 */
+  /**
+   * 滑块指示器：选中区块以 transform 平移，而不是「旧块瞬间消失、新块瞬间出现」。
+   *
+   * §4.123：原来是默认关，只有「监控与流水」的页签显式打开。结果是全站 23 处
+   * 分段控件里 22 处切换时高亮块硬跳 —— 这是界面上出现频率最高的控件之一，
+   * 硬跳读起来像「页面重绘了一下」，也是「动效没体现出来」的一部分。
+   *
+   * 打开后宽度由内容决定、位置由 ResizeObserver 量，纯绝对定位于 3px 内边距里，
+   * 不参与布局；按钮的 z-[1] 保证文字永远在滑块之上。留 `sliding={false}` 作为
+   * 逃生口（某些极窄容器里不需要滑动感时可显式关掉）。
+   */
   sliding?: boolean;
 }) {
   const wrapRef = React.useRef<HTMLDivElement>(null);
-  const [bar, setBar] = React.useState<{ x: number; w: number } | null>(null);
+  const [bar, setBar] = React.useState<{ x: number; y: number; w: number; h: number } | null>(null);
 
   React.useLayoutEffect(() => {
     if (!sliding) return;
@@ -23,7 +33,9 @@ export function SegmentedControl<T extends string>({
     const measure = () => {
       const el = wrap.querySelector<HTMLElement>(`[data-seg="${CSS.escape(value)}"]`);
       if (!el) return;
-      setBar({ x: el.offsetLeft, w: el.offsetWidth });
+      // 量按钮自身的 offset 而不是「容器高度 - 内边距」：SegmentedControl 在外层
+      // 会被 .rg-actions 改写 padding（3px → 2px）和按钮高度，硬编码内边距必然错位。
+      setBar({ x: el.offsetLeft, y: el.offsetTop, w: el.offsetWidth, h: el.offsetHeight });
     };
     measure();
     const ro = new ResizeObserver(measure);
@@ -36,11 +48,16 @@ export function SegmentedControl<T extends string>({
       ref={wrapRef}
       className="rg-seg relative inline-flex rounded-[10px] border border-hairline/60 bg-elevated/90 p-[3px]"
     >
+      {/* §4.123 暗色下不能沿用 `bg-surface`：外框是 `bg-elevated/90`（暗色
+          obsidian 下 rgb(32 32 38)），而 surface 只有 rgb(22 22 26) —— 选中块
+          比轨道还暗，读起来是「按下去」而不是「浮起来」，加上 shadow-sm 在纯黑
+          背景上根本看不见。改成 9% 白叠加（实测合成后约 rgb(53 53 60)），
+          比轨道亮一档，配 ring-white/10 得到与浅色一致的「凸起卡片」语义。 */}
       {sliding && bar && (
         <span
           aria-hidden
-          className="pointer-events-none absolute left-0 top-[3px] h-[26px] rounded-[7px] bg-surface shadow-sm ring-1 ring-black/[0.05] transition-[transform,width] duration-200 ease-out dark:ring-white/[0.08]"
-          style={{ transform: `translateX(${bar.x}px)`, width: bar.w }}
+          className="rg-seg-thumb pointer-events-none absolute left-0 top-0 rounded-[7px] bg-surface shadow-sm ring-1 ring-black/[0.05] transition-[transform,width] duration-200 ease-out dark:bg-white/[0.09] dark:ring-white/[0.10]"
+          style={{ transform: `translate(${bar.x}px, ${bar.y}px)`, width: bar.w, height: bar.h }}
         />
       )}
       {options.map((opt) => {
@@ -51,11 +68,9 @@ export function SegmentedControl<T extends string>({
             type="button"
             data-seg={opt.value}
             onClick={() => onChange(opt.value)}
-            className={`relative z-[1] h-[26px] whitespace-nowrap rounded-[7px] px-2.5 text-[12px] transition ${
+            className={`relative z-[1] h-[26px] whitespace-nowrap rounded-[7px] px-2.5 text-[12px] transition-colors duration-200 ${
               active
-                ? `${sliding ? 'bg-transparent' : 'bg-surface'} font-semibold text-ink ${
-                    sliding ? '' : 'shadow-sm ring-1 ring-black/[0.05] dark:ring-white/[0.08]'
-                  }`
+                ? 'font-semibold text-ink'
                 : 'font-medium text-muted hover:text-ink'
             }`}
           >

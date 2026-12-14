@@ -11,7 +11,7 @@ import {
   syncTrayTooltip,
 } from './lib/api';
 import { fmtClock, fmtCompact } from './lib/format';
-import { applyTheme, cycleNextTheme, initAppearance, type ThemeId } from './lib/themes';
+import { applyThemeAnimated, cycleNextTheme, initAppearance, type ThemeId } from './lib/themes';
 import { applyMotionAttrs, getMotion, watchPageVisibility } from './lib/motion';
 import { installAutoTitle } from './lib/auto-title';
 import { startPolling } from './lib/power';
@@ -106,7 +106,8 @@ export default function App() {
 
   const selectTheme = useCallback(
     (id: ThemeId) => {
-      const def = applyTheme(id);
+      // §4.124：走 View Transition 交叉淡入（不支持 / 减少动效 / 省电时自动硬切）
+      const def = applyThemeAnimated(id);
       setThemeId(def.id);
       toast(`外观已切换为「${def.name}」`);
     },
