@@ -542,6 +542,45 @@ html[data-fx='off'] .rg-skip {
   transition: none;
 }
 
+/* §4.137 模块头小图标的点击热区：WCAG 2.5.8 要求可点目标至少 24×24，
+   但这两处都卡在 `.rg-dash .rg-actions { --rg-ctl-h: 22px }` 这个 12 页共用的
+   卡头对齐基准上，外框一动整站卡头就错位（见 Overview.tsx 里 §4.113 / §4.126
+   的注释：内容盒被 padding 与边框吃掉后只剩 16.4px）。
+   所以视觉尺寸一个像素都不改，只用一枚透明伪元素把命中区域纵向撑到 24px：
+   摸上去大一圈，看起来还是原来大小。横向不扩 —— 同组按钮彼此紧贴，
+   横向一扩就会互相抢点击。 */
+.rg-dash .rg-actions > .no-drag > button,
+.rg-dash .rg-actions > button.rg-iconbtn {
+  position: relative;
+}
+
+/* 形态切换器：内容盒 16.4px，上下各放 4px → 命中区约 24.4px。 */
+.rg-dash .rg-actions > .no-drag > button::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -4px;
+  bottom: -4px;
+}
+
+/* 复制 / 移除图标按钮：高 22px，上下各放 1px → 命中区 24px。
+   这里必须把 overflow 改回 visible：上面 `.rg-actions > button` 统一设了
+   overflow: hidden 给文字按钮做省略号，会把这枚伪元素连根裁掉。图标按钮里
+   只有一枚 13px 的 svg、没有文字，不需要省略号。 */
+.rg-dash .rg-actions > button.rg-iconbtn {
+  overflow: visible;
+}
+
+.rg-dash .rg-actions > button.rg-iconbtn::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -1px;
+  bottom: -1px;
+}
+
 /* §4.134 提示条入场：从右侧轻推 + 淡入，180ms 落在微交互区间。
    只用 transform / opacity，退场仍是瞬时移除（一次性提示不拖沓）。 */
 @keyframes toastIn {
