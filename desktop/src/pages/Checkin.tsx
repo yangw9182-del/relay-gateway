@@ -1031,6 +1031,10 @@ export function CheckinPage({
       {/* Cookie Import Modal */}
       {showCookieModal && (
         <div
+          /* §4.130：Cookie 导入弹层补对话框语义（标题 h3 在下面，用 aria-labelledby 指过去）。 */
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="rg-cookie-title"
           className="fixed inset-0 z-[75] grid place-items-center bg-black/40 p-4 backdrop-blur-sm"
           onClick={() => setShowCookieModal(false)}
         >
@@ -1041,7 +1045,9 @@ export function CheckinPage({
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <KeyRound size={16} className="text-amber-500" />
-                <h3 className="text-[15px] font-semibold text-ink">导入站点 Cookie 凭据</h3>
+                <h3 id="rg-cookie-title" className="text-[15px] font-semibold text-ink">
+                  导入站点 Cookie 凭据
+                </h3>
               </div>
               <button
                 type="button"

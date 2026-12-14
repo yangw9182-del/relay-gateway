@@ -84,10 +84,14 @@ export function SheetModal({
       onClick={onClose}
     >
       <div
+        /* §4.130：补对话框语义，标题即 aria-labelledby 目标（h3 在下面）。 */
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="rg-sheet-title"
         className="apple-glass w-full max-w-[420px] rounded-2xl p-5 [animation:sheetIn_220ms_cubic-bezier(0.22,1,0.36,1)]"
         onClick={(e) => e.stopPropagation()}
       >
-        <h3 className="text-[15.5px] font-semibold text-ink">
+        <h3 id="rg-sheet-title" className="text-[15.5px] font-semibold text-ink">
           {config.title}
         </h3>
         {config.desc && (

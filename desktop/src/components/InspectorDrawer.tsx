@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Plus, Trash2, Unlock, X } from 'lucide-react';
 import { api, getEntryKey, post } from '../lib/api';
 import { fmtCompact, fmtInt, fmtMs } from '../lib/format';
@@ -25,6 +25,45 @@ export function InspectorDrawer({
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState('');
   const [dailyInput, setDailyInput] = useState('0');
+  const panelRef = useRef<HTMLElement | null>(null);
+  const closeRef = useRef<HTMLButtonElement | null>(null);
+
+  /* §4.130 焦点管理：抽屉打开时把焦点送进「关闭」按钮，并在抽屉内部做 Tab 循环；
+     关闭时把焦点还给打开它的那个元素（通常是表格行）。
+     没有这一段的时候，打开抽屉后 activeElement 一直是 BODY ——
+     键盘用户按 Tab 会一路跑到遮罩底下被盖住的表格里，完全不知道自己在哪。 */
+  useEffect(() => {
+    if (!gid) return;
+    const prev = document.activeElement as HTMLElement | null;
+    const id = window.setTimeout(() => closeRef.current?.focus(), 30);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Tab') return;
+      const box = panelRef.current;
+      if (!box) return;
+      const items = Array.from(
+        box.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      ).filter((el) => el.offsetParent !== null);
+      if (!items.length) return;
+      const first = items[0];
+      const last = items[items.length - 1];
+      const cur = document.activeElement as HTMLElement | null;
+      if (e.shiftKey && (cur === first || cur === box)) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && cur === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', onKey, true);
+    return () => {
+      window.clearTimeout(id);
+      document.removeEventListener('keydown', onKey, true);
+      prev?.focus?.();
+    };
+  }, [gid]);
 
   const load = useCallback(async () => {
     if (!gid) return;
@@ -196,18 +235,37 @@ export function InspectorDrawer({
       className="fixed inset-0 z-[65] flex justify-end bg-black/30 p-3 backdrop-blur-[2px]"
       onClick={onClose}
     >
+      {/* §4.130：抽屉是一个模态对话框，但原来只有一层 div + aside ——
+          读屏不会播报「进入对话框」，Tab 也不会主动跨进来（实测打开后
+          activeElement 仍是 BODY，接着按 Tab 就跑到底下被遮住的页面上去了）。
+          这里补 role / aria-modal / aria-labelledby（指向 h3 标题），并给
+          关闭按钮一个 ref，打开时把焦点送进去。焦点陷阱与 Esc 归还焦点由
+          InspectorDrawer 内部处理，见上方 effect。 */}
       <aside
-        className="apple-glass flex h-full w-[min(540px,100%)] flex-col overflow-hidden rounded-[18px] [animation:drawerIn_240ms_cubic-bezier(0.22,1,0.36,1)]"
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="rg-insp-title"
+        tabIndex={-1}
+        className="apple-glass flex h-full w-[min(540px,100%)] flex-col overflow-hidden rounded-[18px] outline-none [animation:drawerIn_240ms_cubic-bezier(0.22,1,0.36,1)]"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-3 border-b border-hairline/75 px-4 py-3.5">
           <div className="min-w-0">
-            <h3 className="truncate text-[15px] font-semibold text-ink">{detail?.name || gid}</h3>
+            <h3 id="rg-insp-title" className="truncate text-[15px] font-semibold text-ink">
+              {detail?.name || gid}
+            </h3>
             <p className="truncate font-mono text-[11.5px] text-muted">
               {detail?.path || (loading ? '读取中…' : '')}
             </p>
           </div>
-          <button type="button" onClick={onClose} className="btn-apple-ghost p-1.5" title="关闭 (Esc)">
+          <button
+            ref={closeRef}
+            type="button"
+            onClick={onClose}
+            className="btn-apple-ghost p-1.5"
+            title="关闭 (Esc)"
+          >
             <X size={16} />
           </button>
         </div>

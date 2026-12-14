@@ -62,11 +62,35 @@ export function FxPicker({
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
+      if (e.key !== 'Tab') return;
+      /* §4.130：面板是模态对话框，Tab 不应该跑出面板去点底下的卡片。
+         原来完全没管焦点 —— 打开面板后按 Tab 会落到背后的模块头按钮上。 */
+      const host = box.current;
+      if (!host) return;
+      const items = Array.from(
+        host.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      ).filter((el) => el.offsetParent !== null);
+      if (!items.length) return;
+      const first = items[0];
+      const last = items[items.length - 1];
+      const cur = document.activeElement as HTMLElement | null;
+      if (e.shiftKey && (cur === first || cur === host)) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && cur === last) {
+        e.preventDefault();
+        first.focus();
+      }
     };
     // 捕获阶段挂，避免被卡片自己的拖拽处理器吞掉
     document.addEventListener('mousedown', onDown, true);
     document.addEventListener('keydown', onKey);
+    // 把焦点送进面板（面板本身 tabIndex=-1，作为一个可聚焦的容器）
+    const id = window.setTimeout(() => box.current?.focus(), 30);
     return () => {
+      window.clearTimeout(id);
       document.removeEventListener('mousedown', onDown, true);
       document.removeEventListener('keydown', onKey);
     };
@@ -87,14 +111,15 @@ export function FxPicker({
   };
 
   return (
-    <div className="fixed inset-0 z-[60]" role="dialog" aria-label="积木动效">
+    <div className="fixed inset-0 z-[60]" role="dialog" aria-modal="true" aria-label="积木动效">
       {/* §4.128：遮罩独立淡入（160ms），面板从「动效」按钮那一角弹出（220ms）。
           之前这两层和 CommandPalette 一样是同一帧硬切，点按钮的瞬间面板已经在那了，
           没有任何「打开」的过渡感。 */}
       <div className="rg-veil absolute inset-0 bg-black/25 backdrop-blur-[2px]" onClick={onClose} />
       <div
         ref={box}
-        className="rg-pop-panel apple-card absolute right-4 top-16 flex max-h-[76vh] w-[420px] flex-col overflow-hidden shadow-soft-lg"
+        tabIndex={-1}
+        className="rg-pop-panel apple-card absolute right-4 top-16 flex max-h-[76vh] w-[420px] flex-col overflow-hidden shadow-soft-lg outline-none"
       >
         <header className="flex shrink-0 items-center justify-between gap-2 border-b border-hairline/70 px-3.5 py-2.5">
           <div className="flex items-center gap-1.5">

@@ -496,10 +496,16 @@ export function SubscriptionsPage({
 
       {/* OAuth / Device Code Modal */}
       {loginFlow && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm">
+        <div
+          /* §4.130：补对话框语义（标题用 aria-labelledby 指向上方 h2）。 */
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="rg-oauth-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
+        >
           <div className="glass w-full max-w-lg rounded-2xl p-5 shadow-2xl">
             <div className="flex items-center justify-between">
-              <h2 className="text-[15px] font-semibold text-ink">
+              <h2 id="rg-oauth-title" className="text-[15px] font-semibold text-ink">
                 授权登录：{loginFlow.provider} ({loginFlow.mode})
               </h2>
               <button
@@ -589,10 +595,16 @@ export function SubscriptionsPage({
 
       {/* Manual Token Import Modal */}
       {tokenModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm">
+        <div
+          /* §4.130：同上，Token 导入弹层补对话框语义。 */
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="rg-token-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
+        >
           <div className="glass w-full max-w-md rounded-2xl p-5 shadow-2xl">
             <div className="flex items-center justify-between">
-              <h2 className="text-[15px] font-semibold text-ink">
+              <h2 id="rg-token-title" className="text-[15px] font-semibold text-ink">
                 导入 {tokenModal.provider.name} 凭证
               </h2>
               <button

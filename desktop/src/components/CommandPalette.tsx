@@ -56,6 +56,11 @@ export function CommandPalette({
       onClick={onClose}
     >
       <div
+        /* §4.130：面板本体要有对话框语义，否则读屏只会把它念成一堆散落的元素。
+           焦点本来就 autoFocus 到搜索框，这里补 role / aria-modal / aria-label 即可。 */
+        role="dialog"
+        aria-modal="true"
+        aria-label="命令面板"
         className="rg-cmdk-panel apple-glass w-[min(580px,92vw)] overflow-hidden rounded-2xl"
         onClick={(e) => e.stopPropagation()}
       >
