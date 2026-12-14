@@ -13856,6 +13856,119 @@ npm run build      2254 modules / 6.70s
 1. **可访问性问题验不出来，先怀疑自己的验证手段。** `focus()` 不给环不是 bug，是规范。要么用真键盘，要么就别说「焦点环坏了」。
 2. **删掉一段 CSS 之前，先证明它没在干活。** 这轮的 `overflow: hidden` 看着像防护，其实是空转 —— 但「看着像」不能当证据，扫 20 档宽度拿到「最坏 0.0px」才算。
 
+## 4.128 命令面板与积木动效面板补上入场动画
+
+**日期**：2026-12-14　**版本**：v0.2.27（待发）　**改动文件**：`desktop/src/index.css`、`desktop/src/components/CommandPalette.tsx`、`desktop/src/components/overview/FxPicker.tsx`
+
+#### 4.128.1 立项：全站 7 个弹层里命中率最高的两个没有入场动画
+
+`scan_overlay.py` 扫出全站 7 处弹层，逐个读有没有入场动画：
+
+| 弹层 | 文件 | 层次 | 入场动画 |
+| --- | --- | --- | --- |
+| SheetModal | `SheetModal.tsx` L83/L87 | `z-[80]` | `sheetIn 220ms` ✔ |
+| InspectorDrawer | `InspectorDrawer.tsx` L196/L200 | `z-[65]` | `drawerIn 240ms` ✔ |
+| Checkin 详情 | `Checkin.tsx` L1034 | `z-[75]` | 继承 sheet/drawer ✔ |
+| Subscriptions ×2 | `Subscriptions.tsx` L499/L592 | `z-50` | 有过渡 ✔ |
+| **CommandPalette** | `CommandPalette.tsx` L52 | `z-[75]` | **无** |
+| **FxPicker** | `FxPicker.tsx` L90 | `z-[60]` | **无** |
+
+两个没有动画的恰好是**日常命中率最高的**：`⌘K` 命令面板，和首页模块头「动效」按钮弹出的积木动效面板。点下去那一帧面板就已经在那儿了，没有任何「打开」过程。这正是用户反复说的「动效根本没体现出来」——不是没有动效代码，而是最常用的入口没有。
+
+物料已经现成：`index.css` L426-453 有 `@keyframes sheetIn`（opacity + translateY(8px) scale(.985)）与 `drawerIn`（opacity + translateX(18px)），以及减少动效下 `[class*='[animation:sheetIn']` 强制 `animation: none !important` 的兜底写法。
+
+#### 4.128.2 三个新类
+
+```css
+@keyframes veilIn  { from { opacity: 0 } to { opacity: 1 } }
+@keyframes cmdkIn  { from { opacity: 0; transform: translateY(-10px) scale(0.985) }
+                     to   { opacity: 1; transform: translateY(0)     scale(1) } }
+@keyframes popIn   { from { opacity: 0; transform: translateY(-8px)  scale(0.97) }
+                     to   { opacity: 1; transform: translateY(0)     scale(1) } }
+
+.rg-veil       { animation: veilIn 160ms ease-out; }
+.rg-cmdk-panel { animation: cmdkIn 220ms cubic-bezier(0.22, 1, 0.36, 1); }
+.rg-pop-panel  { animation: popIn  220ms cubic-bezier(0.22, 1, 0.36, 1);
+                 transform-origin: top right; }
+```
+
+三处设计取舍：
+
+1. **遮罩比面板快一档**（160ms vs 220ms）。同速会读成「一层纸整体翻上来」；快一档才有「先压暗、再落下」的层次。
+2. **`popIn` 的 `transform-origin: top right`**。积木动效面板是从右上角「动效」按钮长出来的浮层，默认中心缩放会读成「从中间炸开」，与它的空间来源不符。
+3. **只动 opacity / translate / scale**，与全站动效约束一致，不触发重排。
+
+#### 4.128.3 fill-mode 必须用默认的 none，不能用 `both`
+
+第一版三条都写了 `both`（想着「前向保留、避免闪一下」）。probe 实测直接反证：
+
+```
+点开积木动效面板后每 25ms 采样 computed（连续 300ms）
+["gone",0]
+[27,  "0", "matrix(0.97, 0, 0, 0.97, 0, -8)", "0"]
+[83,  "0", "matrix(0.97, 0, 0, 0.97, 0, -8)", "0"]
+…（83 / 109 / 135 / 161 / 188 / 215 / 242 / 270 / 297 / 323 全部一样）
+```
+
+`opacity` 恒 0、`transform` 恒在 `from` 态，动画对象读出来是 `running@0` —— 即首帧被合成线程节流掉之后，`both` 的 backwards 填充把元素**按在 from 态**，用户看到的是「点了没反应」。
+
+改成默认 `none` 后恢复正常：帧序列 `27ms → 0 / matrix(0.97,…,−8)`，收尾 `opacity 1 / transform none`，动画对象 `popIn@220 finished fill=none`。
+
+**规律**：入场动画宁可丢效果，不能丢可见性。`both` 只在「元素在动画结束后必须保持某个非默认终态」时才需要；入场动画的终态本来就是元素默认态，用 `none` 最安全。全站既有的 `sheetIn` / `drawerIn` / `animate-fade-in` 也都是默认 none，这一版与它们对齐。
+
+#### 4.128.4 三种抑制态同步
+
+与 `sheetIn` / `drawerIn` 并到一组：
+
+```css
+html[data-reduce-motion='1'] .rg-veil,
+html[data-reduce-motion='1'] .rg-cmdk-panel,
+html[data-reduce-motion='1'] .rg-pop-panel { animation: none !important; }   /* 与 sheetIn/drawerIn 同组 */
+
+html[data-power-save='1'] .rg-veil, … 
+html[data-fx='off']       .rg-veil, … { animation: none; }
+```
+
+probe 三态回读（命令面板打开状态下切属性，等 300ms 读 computed）：
+
+```
+base        ["cmdkIn", "veilIn"]
+powerSave   ["none",   "none"]
+reduceMotion["none",   "none"]
+fxOff       ["none",   "none"]
+```
+
+窗口隐藏（`data-hidden='1'`）不在其列：弹层在窗口隐藏时本来就不可见，没有常驻循环需要停。
+
+#### 4.128.5 复测、门禁与两条方法论
+
+**命令面板**（`⌘K`）：
+```
+panelAnim  "cmdkIn 0.22s"     veilAnim "veilIn 0.16s"
+帧序列     475ms 抓到 running@0（opacity 0 / matrix(0.985,…,−10)）
+           1491ms 已到终态 opacity 1 / transform none
+```
+
+**积木动效面板**：
+```
+panelAnim  "popIn 0.22s"   transform-origin "420px 0px"（面板宽 420，即右上角）
+帧序列     27ms → 0 / matrix(0.97,0,0,0.97,0,−8)；收尾 1 / none
+```
+
+**门禁**：
+```
+npx tsc --noEmit    0 错误
+python chkbt.py     css block lines 77 .. 784 / issues 0 / total lines 1552（未变）
+npm run build       2254 modules / 6.38s
+                    CSS index-Ir-4fCqq.css 91.54 kB (gzip 16.97)   §4.127 为 90.72
+                    JS  index-Be7W5MK5.js  390.26 kB (gzip 118.32)  §4.127 为 390.22
+```
+
+**两条方法论**：
+
+1. **「动效没体现」要先按入口命中率排序，不要按组件数排序**。全站 16 种动效定义、7 个弹层里 5 个有动画，看起来覆盖得很全；但没动画的那两个恰好是每天按几十次的入口，用户的体感就全是「点了就突然出现」。查缺口时先列出「用户最常触发的 5 个交互」，再逐个看有没有过渡。
+2. **入场动画的 fill-mode 默认值不是可以随手改的细节**。`both` 看起来更「保险」，实际上把「动画首帧没跑到」这种边缘情况放大成「元素不可见」。判据：这段动画结束后元素是否需要停在一个**非默认**的样子 —— 需要才用 `both`/`forwards`，不需要就用默认。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
