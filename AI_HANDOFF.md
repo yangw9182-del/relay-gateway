@@ -11824,6 +11824,56 @@ charts `charts-gwSLcibD.js` 449.09；react 0.06。
 这符合「体现出来要合理」的要求。实测完成后已把 `rg.motion.v1` 恢复成
 `{enabled:true, powerSaver:false, glass:false, defaults:["hoverLift","easing","countUp","spotlight","tilt"]}`。
 
+## 4.110 原生控件收口：checkbox 统一到 AppleCheckbox
+
+「像搭积木」的另一条线索是**材质不统一**。全站勾选早就统一到 `AppleCheckbox`
+（一个 `.sr-only` 的 input + 16×16 圆角 5px 的 span 画框，选中时深色/暗色反色
++ SVG 勾），实测 20 处。剩下两处漏网还在用浏览器原生 `<input type="checkbox">`
+—— 浅色主题下就是一只 13×13 的灰白方框，跟旁边的圆角胶囊、细描边按钮完全
+不是一个材质。
+
+#### 4.110.1 漏网的 4 + 1 个原生勾选
+
+| 位置 | 原状 | 处理 |
+|---|---|---|
+| `AdvancedPanels.tsx` `RandomCheckinAndPythonRescueCard` | 活动范围 4 个 `<label><input type="checkbox">…</label>`（include_activities / wb_travel / wb_lottery / wb_tasks），原生框 13×13，父链 `LABEL.inline-flex` → `DIV.flex flex-wrap items-center gap-4 text-[11.5px]` | → `<AppleCheckbox label checked onChange/>`，payload 键名不变 |
+| `AdvancedPanels.tsx` Alerts 表单 `notify_checkin` | `<label className="flex cursor-pointer items-center gap-1.5"><input type="checkbox"…/>签到结果也推送</label>` | → 去掉外层 `<label>`，只留 `<AppleCheckbox label="签到结果也推送" …/>` |
+
+外层 label 必须去掉：`AppleCheckbox` 自身就是 `<label>`，label 套 label 属非法
+嵌套 HTML，而且点一下会冒泡到外层再 toggle 一次（等于没点）。
+
+#### 4.110.2 select 不动（审计结论）
+
+全站 16 个 `<select>` 全部带 className，没有原生样式泄漏：
+
+- 页内业务 13 个：`h-8 rounded-lg border border-hairline bg-elevated px-2`
+  （少数带 `text-[12px]` / `rounded-[9px]` / `bg-elevated/75` / `h-[30px]` / `h-[28px]`）；
+- footer 刷新频率 1 个（`App.tsx:537`）：`h-5 … text-[10.5px]`，实测 47×20，
+  是刻意做小的；
+- 浏览器实测 12 处 select `scrollWidth == clientWidth`，`appearance: auto` 的
+  箭头是原生下拉的一部分；
+- `index.css` 的 8 处 `color-scheme`（light×5 / dark×3）已随主题，原生下拉
+  面板会自动变深。
+
+结论：select 有原生 chrome 但**与主题一致**，强行自绘下拉（需要处理键盘导航、
+滚动定位、窗口裁剪）收益远小于风险，不动。
+
+#### 4.110.3 验证
+
+- `npx tsc --noEmit` → 0 错误。
+- `python -X utf8 chkbt.py` → `css block 77 .. 748` / issues 0 / total **1516**。
+- `npm run build` → 2254 modules / **7.01s**；CSS `index-BbOhLaJo.css`
+  **83.38 kB**（gzip 15.70）；index JS `index-CihIA-dy.js` **384.12 kB**
+  （gzip 116.60，比 §4.109 少 0.30 kB）；icons 42.51 / grid 211.66 /
+  charts 449.09 / react 0.06。
+- 浏览器实测签到中心：原生可见 checkbox **0**、`AppleCheckbox` **6** 个
+  （确认模式 / 只看失败 / 全平台活动扫描 / WorkBuddy 巡游 / 盲盒抽奖 /
+  成长任务），全部 16×16；12 页全扫原生可见 checkbox **0 处**。
+
+`SystemAdvancedSettingsCard`（Alerts 所在卡）与签到中心折叠态在 dev 未登录下
+DOM 不出现，改前那 4 个 13×13 命中是在展开态采到的；改后同一位置归零，判定
+生效。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
