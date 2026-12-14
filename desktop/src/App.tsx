@@ -444,8 +444,21 @@ export default function App() {
         />
 
         <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
-          {/* §4.89：滚动容器挂 ref，换页时把 scrollTop 归零（见 selectView）。 */}
-          <div ref={pageScrollRef} className="flex-1 overflow-y-auto px-6 py-5">
+          {/* §4.89：滚动容器挂 ref，换页时把 scrollTop 归零（见 selectView）。
+
+              §4.111：`scrollbar-gutter: stable`。实测 1340×860 下这个容器的
+              offsetWidth 恒定 1116，但 clientWidth 会在「有纵向滚动条的页」与
+              「一屏装得下的页」之间跳：运行概览 / 登录反代 / 签到中心 / 代理出口池
+              / 设置与调试 等长页是 1107（Windows 经典滚动条占 9px），接入站点 /
+              账号运维 / 调用历史 等短页是 1116 —— 于是每次换页，整页所有卡片的
+              宽度和右边界都横移 9px（同一张卡在运行概览 cardR=1307、在接入站点
+              cardR=1316）。这就是「有些模块缩小放大，看着很别扭」在页面级的
+              那一条。`stable` 让滚动条槽位常驻，宽度恒定，短页右侧只是多出一条
+              与画布同色的 9px 空槽，肉眼不可见。 */}
+          <div
+            ref={pageScrollRef}
+            className="flex-1 overflow-y-auto px-6 py-5 [scrollbar-gutter:stable]"
+          >
             {/* §4.88：`flex h-full flex-col` 给页面根节点一个**确定的**容器高度，
                 表格页的弹性表格卡才能靠 flex:1 吃掉剩余空间。内容本来就比一屏高
                 的页面不受影响：它们根节点是普通块级元素，按内容高度走，溢出的部分
