@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Plus, Trash2, Unlock, X } from 'lucide-react';
 import { api, getEntryKey, post } from '../lib/api';
 import { fmtCompact, fmtInt, fmtMs } from '../lib/format';
+import { isTopModal, registerModal, unregisterModal } from '../lib/modal-focus';
 import type { GroupDetail } from '../types';
 import { AppleSwitch, EmptyState, KvRow, Pill, SegmentedControl } from './Controls';
 import type { SheetConfig } from './SheetModal';
@@ -40,6 +41,9 @@ export function InspectorDrawer({
       if (e.key !== 'Tab') return;
       const box = panelRef.current;
       if (!box) return;
+      /* §4.189：抽屉之上若还开着别的弹层（例如从抽屉里点出 SheetModal），
+         Tab 循环要让位给最上层，否则两层互相抢焦点。 */
+      if (!isTopModal(box)) return;
       const items = Array.from(
         box.querySelectorAll<HTMLElement>(
           'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
@@ -57,10 +61,12 @@ export function InspectorDrawer({
         first.focus();
       }
     };
+    registerModal(panelRef.current);
     document.addEventListener('keydown', onKey, true);
     return () => {
       window.clearTimeout(id);
       document.removeEventListener('keydown', onKey, true);
+      unregisterModal(panelRef.current);
       prev?.focus?.();
     };
   }, [gid]);

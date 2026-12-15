@@ -4,6 +4,69 @@ const FOCUSABLE =
   'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 /**
+ * §4.189 叠层弹层：维护「当前打开着哪些弹层」的栈，只让最上层响应键盘。
+ *
+ * 问题：每个 useModalFocus 实例都在 document 的**捕获阶段**挂 keydown，
+ * `if (e.key === 'Escape') { e.stopPropagation(); cb.current(); }` —— 没有
+ * 「我是不是最上层」的判断。于是两层同时打开时（实测：签到页「导入 Cookie」
+ * 弹层 + Ctrl+K 命令面板，两个都是 z-[75]），按一次 Esc 会把两层一起关掉：
+ * both-open veils:2 → esc+120 veils:0。Tab 陷阱也一样互相打架。
+ *
+ * 修法：模块级数组记录弹层 DOM 的挂载顺序（后挂载 = 视觉上更上层，与
+ * 「子组件晚挂载」的实际情况一致），onKey 里先判断自己是不是栈顶。
+ * 栈只用来判定「谁该响应键盘」，不改任何绘制顺序，因此不会影响 z-index。
+ */
+const modalStack: HTMLElement[] = [];
+
+/** 弹层挂载时入栈（幂等：同一元素重复挂载不会重复入栈）。 */
+export function registerModal(el: HTMLElement | null) {
+  if (!el) return;
+  const i = modalStack.indexOf(el);
+  if (i >= 0) modalStack.splice(i, 1);
+  modalStack.push(el);
+}
+
+/** 弹层卸载时出栈。 */
+export function unregisterModal(el: HTMLElement | null) {
+  if (!el) return;
+  const i = modalStack.indexOf(el);
+  if (i >= 0) modalStack.splice(i, 1);
+}
+
+/** 当前最上层弹层的面板元素；没有则返回 null。已卸载的残留节点会被跳过。 */
+export function topModalElement(): HTMLElement | null {
+  for (let i = modalStack.length - 1; i >= 0; i--) {
+    const el = modalStack[i];
+    if (el && el.isConnected) return el;
+  }
+  return null;
+}
+
+/** 该元素是否是最上层弹层。 */
+export function isTopModal(el: HTMLElement | null): boolean {
+  if (!el) return false;
+  return topModalElement() === el;
+}
+
+/** 把焦点送进最上层弹层（供全局快捷键「别抢焦点」时用）。焦点已在最上层内则不动。 */
+export function focusTopModal(): boolean {
+  const el = topModalElement();
+  if (!el) return false;
+  const cur = document.activeElement as HTMLElement | null;
+  if (cur && el.contains(cur)) return true;
+  const list = Array.from(el.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(
+    (x) => x.offsetParent !== null,
+  );
+  (list[0] ?? el).focus();
+  return true;
+}
+
+/** 是否有任何弹层正开着（含抽屉）。 */
+export function hasOpenModal(): boolean {
+  return topModalElement() !== null;
+}
+
+/**
  * §4.132 弹层焦点管理（Esc 关闭 + Tab 循环 + 关闭后归还焦点）。
  *
  * 与 `InspectorDrawer` / `FxPicker` 里手写的那两段等价，收成一处复用：
@@ -85,14 +148,19 @@ export function useModalFocus(
     }, 30);
 
     const onKey = (e: KeyboardEvent) => {
+      /* §4.189：叠层时只有最上层能吃掉 Esc / Tab。
+         没有这句判断时，两层都挂捕获阶段 keydown，一次 Esc 会把它们全关掉。 */
+      const self = panelRef.current;
+      if (!self) return;
+      if (!isTopModal(self)) return;
+
       if (e.key === 'Escape') {
         e.stopPropagation();
         cb.current();
         return;
       }
       if (e.key !== 'Tab') return;
-      const box = panelRef.current;
-      if (!box) return;
+      const box = self;
       const list = items();
       if (!list.length) return;
       const first = list[0];
@@ -107,10 +175,12 @@ export function useModalFocus(
       }
     };
 
+    registerModal(panelRef.current);
     document.addEventListener('keydown', onKey, true);
     return () => {
       window.clearTimeout(id);
       document.removeEventListener('keydown', onKey, true);
+      unregisterModal(panelRef.current);
       const opener = openerRef.current;
       openerRef.current = null;
       // 触发按钮可能随弹层一起卸载（例如整页切换），此时 focus 是空操作。

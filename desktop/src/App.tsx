@@ -12,6 +12,7 @@ import {
 } from './lib/api';
 import { fmtClock, fmtCompact } from './lib/format';
 import { applyThemeAnimated, cycleNextTheme, initAppearance, type ThemeId } from './lib/themes';
+import { focusTopModal, hasOpenModal } from './lib/modal-focus';
 import { applyMotionAttrs, getMotion, watchPageVisibility } from './lib/motion';
 import { installAutoTitle } from './lib/auto-title';
 import { installFxIdle } from './lib/fx-idle';
@@ -364,6 +365,13 @@ export default function App() {
       const mod = e.metaKey || e.ctrlKey;
       if (mod && e.key.toLowerCase() === 'k') {
         e.preventDefault();
+        /* §4.189：已有弹层（Cookie 导入 / OAuth / SheetModal / 抽屉 …）开着时，
+           不要再叠一层命令面板 —— 实测两层都是 z-[75]，叠上去后一次 Esc 会把
+           两层一起关掉，而且 Tab 陷阱互相打架。这里改为把焦点送回最上层。 */
+        if (!paletteOpen && hasOpenModal()) {
+          focusTopModal();
+          return;
+        }
         setPaletteOpen((p) => !p);
       } else if (mod && e.shiftKey && e.key.toLowerCase() === 'r') {
         e.preventDefault();
