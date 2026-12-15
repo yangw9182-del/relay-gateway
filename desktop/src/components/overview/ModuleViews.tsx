@@ -319,7 +319,11 @@ export function ViewModeSwitch({
   const list = VIEW_MODE_META.filter((m) => !modes || modes.includes(m.id));
   if (list.length <= 1) return null;
   return (
-    <div className="no-drag inline-flex items-center rounded-[9px] border border-hairline/60 bg-elevated/90 p-[2px]">
+    <div
+      role="group"
+      aria-label="展示形态"
+      className="no-drag inline-flex items-center rounded-[9px] border border-hairline/60 bg-elevated/90 p-[2px]"
+    >
       {list.map((m) => {
         const Icon = MODE_ICON[m.id];
         const on = m.id === mode;
@@ -329,6 +333,10 @@ export function ViewModeSwitch({
             type="button"
             title={m.label}
             aria-label={m.label}
+            /* §4.185：5 个按钮是互斥选项，当前项只有 bg-surface + ring 的视觉差异。
+               缺少 aria-pressed 时读屏器只能听到「明细 按钮」，听不出哪个是选中的。
+               外层同时补 role=group + aria-label，让这 5 个成为一个可分组的单选组。 */
+            aria-pressed={on}
             onClick={() => onChange(m.id)}
             className={`grid h-[22px] w-[24px] place-items-center rounded-[7px] transition-[color,background-color,border-color,opacity,box-shadow,transform] ${
               on

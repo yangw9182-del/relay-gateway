@@ -100,6 +100,7 @@ export function FxPicker({
       <div className="rg-veil absolute inset-0 bg-black/25 backdrop-blur-[2px]" onClick={onClose} />
       <div
         ref={box}
+        id="rg-fx-picker"
         tabIndex={-1}
         className="rg-pop-panel apple-card absolute right-4 top-16 flex max-h-[76vh] w-[420px] flex-col overflow-hidden shadow-soft-lg outline-none"
       >
@@ -131,6 +132,7 @@ export function FxPicker({
                   key={i.key}
                   type="button"
                   onClick={() => setTarget(i.key)}
+                  aria-pressed={on}
                   className={`rounded-lg border px-2 py-1 text-[11.5px] transition-[color,background-color,border-color,opacity,box-shadow,transform] ${
                     on
                       ? 'border-sky-400/70 bg-sky-500/10 font-semibold text-sky-600 dark:text-sky-400'
@@ -194,6 +196,7 @@ export function FxPicker({
                   type="button"
                   onClick={() => toggle(f.id)}
                   title={f.desc}
+                  aria-pressed={on}
                   className={`flex items-start gap-1.5 rounded-xl border px-2 py-1.5 text-left transition-[color,background-color,border-color,opacity,box-shadow,transform] ${
                     on
                       ? 'border-sky-400/60 bg-sky-500/[0.07]'

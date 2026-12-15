@@ -429,6 +429,9 @@ export function SettingsPage({
                 key={t.id}
                 type="button"
                 onClick={() => onSelectTheme(t.id)}
+                /* §4.185：当前主题只有 border-sky-500 + ring + 右上角对勾三个视觉线索，
+                   读屏器听不出「当前选的是哪个」。8 张卡是互斥选项，补 aria-pressed。 */
+                aria-pressed={active}
                 /* §4.151：`transition-transform` 管不到 hover 的
                    `hover:bg-elevated` / `hover:border-sky-400/50`，
                    7 张主题预览卡悬停时是硬切。改成显式列颜色 + transform。 */
@@ -501,6 +504,7 @@ export function SettingsPage({
                   />
                   <button
                     type="button"
+                    aria-pressed={showKey}
                     className="btn-apple-secondary shrink-0 whitespace-nowrap px-2.5 py-1 text-[11.5px]"
                     onClick={() => setShowKey((v) => !v)}
                   >

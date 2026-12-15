@@ -1444,10 +1444,21 @@ export function OverviewPage({
               {p.name}
             </button>
           ))}
+          {/*
+            §4.185：下面三个按钮（动效 / 锁定 / 模块管理）都有**可见的激活态**
+            （sky 或 amber 的边框 + 底色 + 文字色），但原来一个 aria 状态都没有，
+            读屏器只能读到一个普通按钮。实测点击锁定前后 title 从「锁定布局」变成
+            「解锁布局」，DOM 里 aria-pressed / aria-expanded 全是 null —— 状态的
+            唯一载体是 title 文案和图标颜色，纯视觉。补上：
+              · 动效 / 模块管理 打开的是面板 → aria-expanded + aria-controls
+              · 锁定是真正的双态开关 → aria-pressed
+          */}
           <button
             type="button"
             onClick={() => setFxOpen(true)}
             title="逐块挑选动效（16 种，按功耗分级）"
+            aria-expanded={fxOpen}
+            aria-controls="rg-fx-picker"
             className={`inline-flex h-[26px] items-center gap-1 rounded-lg border px-2 text-[11.5px] font-medium transition-[color,background-color,border-color,opacity,box-shadow,transform] ${
               fxOpen
                 ? 'border-sky-400/60 bg-sky-500/10 text-sky-600 dark:text-sky-400'
@@ -1461,6 +1472,7 @@ export function OverviewPage({
             type="button"
             onClick={() => toggleFlag('locked')}
             title={dash.locked ? '解锁布局（可拖拽/缩放）' : '锁定布局（防止误碰）'}
+            aria-pressed={dash.locked === true}
             className={`grid h-[26px] w-[26px] place-items-center rounded-lg border transition-[color,background-color,border-color,opacity,box-shadow,transform] ${
               dash.locked
                 ? 'border-amber-400/60 bg-amber-500/10 text-amber-600 dark:text-amber-400'
@@ -1549,6 +1561,8 @@ export function OverviewPage({
         <button
           type="button"
           onClick={() => setManageOpen((v) => !v)}
+          aria-expanded={manageOpen}
+          aria-controls="rg-module-manage"
           className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition-[color,background-color,border-color,opacity,box-shadow,transform] ${
             manageOpen
               ? 'border-sky-400/60 bg-sky-500/10 text-sky-600 dark:text-sky-400'
@@ -1576,7 +1590,7 @@ export function OverviewPage({
       {/* §4.108：模块管理面板同样是内容卡（h3「已放置 N 块」+ 胶囊列表），
           原来跟空态卡一样用 p-3.5，一起收到 p-4。 */}
       {manageOpen && (
-        <div className="apple-card space-y-3 p-4">
+        <div id="rg-module-manage" className="apple-card space-y-3 p-4">
           {/* 已放置的积木：逐块列出，可单独移除或复制 */}
           <div className="space-y-2">
             <div className="flex items-center justify-between">
