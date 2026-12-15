@@ -19485,6 +19485,178 @@ npm run build          2256 modules / 5.12s
 这一节修的是内联 `transform` 这一层 —— 它是 FxCard 自己写的，CSS 的四态兜底规则
 **管不到内联 style**，所以必须在 TS 侧收回。
 
+## 4.160 入场动画统一换 easeOutCubic：位移一直没毛病，毛病在加速度分布
+
+「动效根本没体现出来」这条从 §4.73 一路修到现在（-4px→-6px、180ms→220ms、4px→6px、
+scale 1.004→1.008），每次都是「加大幅度」。这一节换个问法：**把曲线逐帧采样一遍，
+看人眼到底有几帧能看见东西**。
+
+结果很直接。全站入场动画用的 `cubic-bezier(0.22, 1, 0.36, 1)` 前段极陡：
+
+```
+240ms / 14 帧   第 4 帧（25% 时间）已到 76.5%，第 7 帧 99%
+                → 可见位移只有 6/14 帧 ≈ 117ms，后半程全在磨最后 1%
+220ms / 13 帧   第 5 帧（38% 时间）已跑完 96%
+                → 逐帧 opacity 增量峰值 0.315，半程进度 0.961
+180ms / 10 帧   增量峰值 0.376
+```
+
+换成 `cubic-bezier(0.33, 1, 0.68, 1)`（easeOutCubic）后同一个区间：
+
+```
+240ms / 14 帧   可见帧 9/14，增量峰值 0.195，半程进度 0.872
+220ms / 13 帧   可见帧 7/13，增量峰值 0.212
+180ms / 10 帧   可见帧 7/10，增量峰值 0.254
+```
+
+也就是说，原来那批动画**不是幅度不够，是前 40% 的时间里就把 96% 跑完了**。观感上
+永远是「啪一下出现了，然后没了」，后面就算把位移从 6px 加到 16px 也只会变成
+「啪一下窜出来」，依然读不出过程。这解释了为什么 §4.73 那次「翻倍参数」在真机上
+还是不像动效。
+
+#### 4.160.1 切页 fadeIn：加纵深，换曲线
+
+```css
+@keyframes fadeIn {
+  from { opacity: 0; transform: translateY(8px) scale(0.995); }
+  to   { opacity: 1; transform: translateY(0)   scale(1);     }
+}
+.animate-fade-in { animation: fadeIn 260ms cubic-bezier(0.33, 1, 0.68, 1); }
+```
+
+三个变化一起做才有质感：位移 6px → 8px（幅度小加，反正探测阈值之上）、时长
+220ms → 260ms（仍落在「页面级 200~300ms」区间，只是往长端走，给中段匀速铺开留
+时间）、`scale(0.995) → 1`（1054px 的内容区两侧各内收 2.6px，卡片左右边缘能看到
+「从里往外定住」那一下，与上位移叠加出纵深）。
+
+三条必须守住的约束，已经写进 CSS 注释：
+
+1. **只动 opacity + transform**。`scale` 属于 transform，不碰 width/布局 —— 实测
+   `currentTime = 0`（scale 最大的时刻）抓 14 个 RGL 栅格项的 `offsetWidth /
+   offsetHeight`，与动画结束后完全一致（`1059x180 / 434x370 / 523x408 ...`，
+   `boxSh === boxCl === 1107`，`rootOffW 1059`），**不会在动画期间触发 RGL 重新测量**。
+2. **fill-mode 保持默认（none）**。动画结束 transform 回到 none，页根不会留下常驻
+   合成层（§4.159 的教训），也不会变成 fixed/sticky 子元素的包含块 —— 12 页页根内
+   fixed/sticky 实测均为 0，弹层都是 portal 挂在页根之外。
+3. **四态兜底不用新增**。`html[data-power-save='1']` 与 `[data-fx='off']` 走
+   `animation: none`（L1542 / L1547），`[data-hidden='1']` 走 `animation-play-state:
+   paused`（L1499），`[data-reduce-motion='1']` 有全局 `animation-duration: .001ms`
+   兜底。
+
+#### 4.160.2 其余入场动画同步：一处不改就露馅
+
+同一个界面里两套加速度分布，切页是「匀速铺开」、弹层是「啪一下」，反而更怪。
+所以这一节把所有**入场类**动画统一到 easeOutCubic：
+
+```
+rgEnter（首页 14 块栅格）  Overview.tsx  #rg-grid-tweaks
+fxStaggerIn                index.css     .fx-stagger
+.fx-scrollReveal 的 260ms  index.css     opacity + translate 两条 transition
+::view-transition-new(root) index.css    跨主题切换
+.rg-cmdk-panel             index.css     cmdkIn 220ms
+.rg-pop-panel              index.css     popIn 220ms
+.rg-toast                  index.css     toastIn 180ms
+```
+
+外加 5 处内联工具类的曲线参数（CSS 侧四态兜底靠 `[class*='[animation:sheetIn']`
+前缀匹配，只改参数不影响匹配）：
+
+```
+pages/Subscriptions.tsx  L518 / L623   [animation:sheetIn_220ms_...]
+pages/Checkin.tsx        L1066         [animation:sheetIn_220ms_...]
+components/SheetModal.tsx L91          [animation:sheetIn_220ms_...]
+components/InspectorDrawer.tsx L250    [animation:drawerIn_240ms_...]
+```
+
+**微交互曲线故意不动**：`@layer base` 里 button/a/[role=button] 那条 150ms 的统一
+过渡、`.fx-easing` 的 160ms、非首页 `.apple-card` hover 的 180ms、`tbody tr` 的
+140ms、`.rg-skip` 的 160ms —— 时长只有 3 帧，两种曲线的差别在各种时长上不足一帧，
+改了看不出，反而扩大了改动面。全文仍保留 14 处 `0.22, 1, 0.36, 1`，全部是
+hover / 微交互。
+
+#### 4.160.3 顺手统一生态页副标题（页头「涨了一下」）
+
+`pages/Ecosystem.tsx` 的页头副标题是全站唯一一个 `text-[12.5px]`，另外 11 页都是
+`text-[12px]`。切到生态页时标题块高 1.5px，肉眼能看出页头「涨了一下」，改回 12px。
+
+实测 12 页 h1 的下一个兄弟节点 `p`：`fontSize 12px / lineHeight 18px / 高度 18px`，
+全一致。
+
+#### 4.160.4 逐帧定格实测
+
+用 `el.getAnimations()[0]` 抓实例、`pause()` 后手动推进 `currentTime` 再读
+`getComputedStyle` —— 这是验证曲线唯一可靠的办法（同步读 computed style 只重算
+不推进时间，看不到过程）。
+
+```
+fadeIn   dur 260ms / easing cubic-bezier(0.33, 1, 0.68, 1) / fill none
+  t0   opacity 0      scale 0.995  y 8
+  t50  opacity 0.473              y 4.21
+  t100 opacity 0.764              y 1.88
+  t150 opacity 0.922              y 0.63
+  t200 opacity 0.987              y 0.1
+  t250 opacity 1      scale 1      y 0
+
+rgEnter  14 块 easing 全 easeOutCubic / 240ms / fill both
+  delay 0 / .024 / .048 / .072 / .096 / .120 / .144（第 7 块起统一 .144）
+  第一块：t0 op0 y10 → t40 op.422 y5.78 → t80 op.702 y2.98
+          → t120 op.872 y1.28 → t200 op.995 → t240 op1 y0
+
+cmdkIn  220ms / easeOutCubic / fill none
+  t0 op0 → t55 op.577 → t110 op.872 → t165 op.983 → t220 op1
+
+veilIn  160ms ease-out（未改，遮罩保持比面板快一档，进来时不会盖住面板那一下）
+```
+
+`fadeIn` 的曲线形态对了：前 50ms 走完 47%，中段每 50ms 稳定推进约 29%，最后 50ms
+只收 1.3% —— 起步有速度、中段均匀、收尾自然停住。
+
+#### 4.160.5 四态回归（六种状态逐个测）
+
+```
+base          hasAnim true    running   opacity 0（刚挂载）
+powerSave     hasAnim false   opacity 1  transform none    ← animation: none 生效
+reduceMotion  hasAnim false   opacity 1  transform none
+fxOff         hasAnim false   opacity 1  transform none
+hidden        hasAnim true    paused    ct 0  opacity 0  transform matrix(0.995,...,8)
+                                                          ← paused 定格在首帧
+afterIdle / restored   hasAnim true    running
+```
+
+`hidden` 那行要特别注意：它定格在 `opacity 0 / scale 0.995 / y 8`，也就是**动画
+首帧**。切回前台后从首帧续跑，不会突然跳成不透明（§4.150 定的「paused 保留相位」
+规矩在这里同样成立）。
+
+#### 4.160.6 门禁
+
+```
+npx tsc --noEmit       TSC_EXIT=0
+chkcss.py              lines 2694 / bytes 123706 / braces 273=273 / unclosed comments 0
+chkbt.py               issues 0 / total lines 1640
+npm run build          2256 modules / 4.88s
+                       index-C2xm3p5h.css  98.17 kB (gzip 17.89)   ← 字节数与上一版持平（只换参数）
+                       index-BEGd87Ob.js  405.46 kB (gzip 124.68)
+                       charts-gwSLcibD.js 449.09 kB / grid-CDLrhezW.js 211.66 kB
+```
+
+改动 7 个文件、+67 / −20。
+
+#### 4.160.7 顺带记录的调查结论：页头窄窗换行不立项
+
+960×620（应用最小窗口，`crates/gw-desktop/src/main.rs` L227-229 的 `.max(960.0)`）
+下，12 页里有 8 页页头从 48px 涨到 87~124px（p5 Models 最严重 124px）。看起来
+是「页头忽高忽低」的实锤，查完**主动放弃**：
+
+- 960 下内容区只有 **679px**，而 p5 页头控件需要 `seg 384 + search 176 + 两个
+  checkbox 140 + gaps ≈ 724px`，物理上装不进去，除非隐藏控件文案或改成图标按钮
+  —— 那是设计变更，不是修 bug。
+- 想用 `flex-nowrap + overflow-x-auto + mask 渐隐` 统一成 48px，但 p5 在 **1340
+  默认窗口**依然溢出 47px，会把「仅有活号 / 仅看精选」两个筛选藏进横向滚动 ——
+  默认窗口的可用性反而下降，比换行更糟。
+
+结论：不做页头重构。将来若要做，前提是先把 p5 的搜索框 / 复选框在窄屏收敛成图标
+模式，另立一节。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
