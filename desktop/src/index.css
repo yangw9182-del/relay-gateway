@@ -2989,3 +2989,53 @@ select:not(:focus),
 textarea:not(:focus) {
   border-color: rgb(var(--c-muted) / 0.8);
 }
+
+/**
+ * §4.188 全屏弹层被 space-y-* 打上 margin-top，遮罩整体下沉。
+ *
+ * Tailwind 的 `space-y-3` / `space-y-4` 编译成
+ *   .space-y-N > :not([hidden]) ~ :not([hidden]) { margin-top: calc(...) }
+ * 它对**所有兄弟元素**生效，完全不区分 `position: fixed`。而 12 页里的弹层
+ * 大多是直接写在页面根容器里（全仓零 createPortal）：
+ *
+ *   pages/Overview.tsx   L1412 返回 div.space-y-3  → L1683 {fxOpen && <FxPicker/>}
+ *   pages/Checkin.tsx    L357  返回 div.space-y-4  → L1056 {showCookieModal && <弹层/>}
+ *
+ * 于是弹层作为该容器的第 N 个子元素被加上 margin-top。`margin` 会叠加在
+ * fixed 定位的 `inset: 0` 盒上，遮罩不再贴满视口。实测（871×678）：
+ *
+ *   FxPicker  外层 div.fixed.inset-0.z-[60]   mt 12px → rect [0, 12, 871, 666]
+ *   Checkin   div.rg-veil.fixed.inset-0.z-[75] mt 16px → rect [0, 16, 871, 662]
+ *   对照      CommandPalette 挂在 App 根（不在 space-y-* 内）→ [0, 0, 871, 678] 正确
+ *
+ * 后果不只是「上下各少 12/16px」：顶部那一条既没被压暗、也不吃遮罩的点击。
+ * elementFromPoint(400, 2) 命中 HEADER（标题栏），(400, 8) 命中 LABEL，
+ * 也就是说弹层打开时顶栏仍然可点、可被误操作。
+ *
+ * 修法的选择过程（都是实测，用 document.createElement('style') 现场注入）：
+ *
+ *   .fixed.inset-0 { margin-top: 0 }                 → 无效，mt 仍 12px
+ *   [class*="space-y-"] > .fixed { margin: 0 }       → 无效，mt 仍 12px
+ *   [class*="space-y-"] > .fixed.inset-0 { mt: 0 }   → 有效，mt 0px
+ *
+ * 前两条为什么无效：`space-y-*` 那条的选择器是
+ * `> :not([hidden]) ~ :not([hidden])`，特异性 (0,3,0)；`.fixed.inset-0` 只有
+ * (0,2,0)，`[class*=] > .fixed` 也是 (0,2,0)。所以这不是「未分层声明天然优先于
+ * 任何 layer」的层优先级问题（§4.184 / §4.186 那两节的结论在这里不适用），
+ * 而是**纯特异性**问题：必须凑到 (0,3,0) 与它打平，再靠源码顺序（本文件在
+ * Tailwind 输出之后）胜出。
+ *
+ * 为什么只写 margin-top 而不写 margin 四向：空格问题只在纵向，横向本来就没有
+ * margin 需要清，写窄一点便于日后排查。
+ *
+ * 为什么这样改是安全的：`position: fixed` 的元素完全脱离文档流，它的 margin
+ * **不参与兄弟布局**。实测改后 Overview 容器里第 2/4 个子元素 mt 仍是 12px、
+ * Checkin 里仍是 16px，页面间距一个像素没变。
+ *
+ * 为什么不用 portal 一劳永逸：8 个弹层分布 7 个文件，portal 要处理 React
+ * 事件冒泡、Context 与焦点归还，改动面和回归风险都远大于一条 CSS。这里
+ * 选「一条规则兜住全部 fixed 弹层」，新增弹层时自动受保护。
+ */
+[class*="space-y-"] > .fixed.inset-0 {
+  margin-top: 0;
+}
