@@ -75,9 +75,13 @@ export function HealthModule({ ctx }: { ctx: OverviewCtx }) {
           </div>
         </div>
 
+        {/* §4.176：卡片被拖到 minW（4 列 = 189px 卡宽）时，环形图占 52px、
+            min-w 把文字列锁在 87px，右侧值（「已启用」「无异常」）再吃掉 17~32px，
+            标签实际只剩 48px —— 「通配模型兜底」「异常签到站点」(63px) 被截 15px。
+            收成四字（42px）后全宽零截断；词根保留，读起来仍然是同一个开关和同一个计数。 */}
         <div className="min-w-[clamp(86px,42cqi,132px)] flex-1 space-y-1.5 rg-t-md">
           <div className="flex items-center justify-between gap-2">
-            <span className="truncate text-muted">通配模型兜底</span>
+            <span className="truncate text-muted">通配兜底</span>
             <span className="shrink-0 whitespace-nowrap font-medium text-ink">
               {stats?.settings?.wildcard_fallback ? '已启用' : '已关闭'}
             </span>
@@ -87,7 +91,7 @@ export function HealthModule({ ctx }: { ctx: OverviewCtx }) {
             <span className="shrink-0 whitespace-nowrap font-mono font-medium text-ink">{stats?.settings?.proxy_scope || 'all'}</span>
           </div>
           <div className="flex items-center justify-between gap-2">
-            <span className="truncate text-muted">异常签到站点</span>
+            <span className="truncate text-muted">签到异常</span>
             <span
               className={`shrink-0 whitespace-nowrap font-semibold tabular-nums ${
                 (ck?.failing || 0) > 0

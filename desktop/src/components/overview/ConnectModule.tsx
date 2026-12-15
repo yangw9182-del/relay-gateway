@@ -32,8 +32,14 @@ export function ConnectModule({ ctx }: { ctx: OverviewCtx }) {
         </CopyChip>
       }
     >
+      {/* §4.176：卡被拖到 minW（4 列 = 189px 卡宽）时这一行只剩 63px 给 URL，
+          http://127.0.0.1:8788/v1（139px）被截掉 76px，只剩协议头。
+          两件事一起做：label 从「API Base URL」(80px) 收到「API 地址」(48px)，
+          并且窄卡（容器 ≤240px）下这一行改竖排，URL 独占整行 165px 放得下。
+          宽卡（>=287px 容器）保持原来的左右两栏，视觉不变。 */}
       <KvRow
-        label="API Base URL"
+        className="rg-kv-url"
+        label="API 地址"
         value={
           /* `block min-w-0 truncate`：这段 URL 比卡片宽度稳定地长一点点（420px 卡里越界 79px），
              省略号 + hover title 比把卡片顶破要好。 */

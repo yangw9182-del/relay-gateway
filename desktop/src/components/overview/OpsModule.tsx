@@ -22,19 +22,24 @@ export function OpsModule({ ctx }: { ctx: OverviewCtx }) {
     run: () => void;
     confirm?: string;
   }> = [
+    /* §4.176：说明文案统一收到 4~6 个汉字。卡片被拖到 minW（6 列 = 289px 卡宽）时
+       2 列布局的说明列只有 64px，原来那批 8~10 字文案（「对代理节点批量测速」94.5px、
+       「发送测试消息检查路由」105px）会被 truncate 吃掉一半。现在每条都 ≤63px：
+       入账并签到 52.5 / 节点批量测速 63 / 刷新配置文件 63 / 发消息验路由 63 /
+       同步新出口 52.5 / 清空账号出口 63。标题保留原词，语义由 title 承担。 */
     {
       title: '一键签到',
-      desc: '入账并立即签到',
+      desc: '入账并签到',
       icon: CalendarCheck,
       run: () => onNavigate('checkin'),
     },
-    { title: '测速出口', desc: '对代理节点批量测速', icon: Bolt, run: () => onAction('verify') },
+    { title: '测速出口', desc: '节点批量测速', icon: Bolt, run: () => onAction('verify') },
     { title: '热重载配置', desc: '刷新配置文件', icon: RefreshCw, run: () => onAction('reload') },
-    { title: '在线试调', desc: '发送测试消息检查路由', icon: Terminal, run: () => onAction('test') },
-    { title: '拉取新出口', desc: '从节点源同步新代理 IP', icon: Globe, run: () => onAction('fetch') },
+    { title: '在线试调', desc: '发消息验路由', icon: Terminal, run: () => onAction('test') },
+    { title: '拉取新出口', desc: '同步新出口', icon: Globe, run: () => onAction('fetch') },
     {
       title: '全部换绑',
-      desc: '清空账号当前绑定出口',
+      desc: '清空账号出口',
       icon: Network,
       run: () => onAction('rebind'),
       confirm: '确认全部换绑',

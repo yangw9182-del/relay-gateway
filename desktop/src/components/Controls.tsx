@@ -386,9 +386,9 @@ export function EmptyState({
   );
 }
 
-export function KvRow({ label, value }: { label: string; value: React.ReactNode }) {
+export function KvRow({ label, value, className }: { label: string; value: React.ReactNode; className?: string }) {
   return (
-    <div className="flex items-center justify-between gap-3 border-b border-hairline/55 py-2.5 text-[12.5px] last:border-b-0">
+    <div className={`flex items-center justify-between gap-3 border-b border-hairline/55 py-2.5 text-[12.5px] last:border-b-0 ${className || ''}`}>
       <span className="shrink-0 text-muted">{label}</span>
       <span className="min-w-0 text-right text-ink">{value}</span>
     </div>

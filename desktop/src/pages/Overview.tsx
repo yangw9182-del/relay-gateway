@@ -642,45 +642,58 @@ function useGridStyles() {
 .rg-dash .rg-grid-fit-md {
   grid-template-columns: repeat(auto-fit, minmax(clamp(112px, 34cqi, 148px), 1fr));
 }
+/* —— §4.176 客户端接入凭证的 API 地址行 ——
+   卡被拖到 minW（4 列 = 189px 卡宽 / 正文 157px）时，左右两栏把 URL 列压到 63px，
+   http://127.0.0.1:8788/v1 需要 139px，被截掉 76px，只剩协议头 —— 用户复制前根本分不清端口。
+   5 列（237px）也只差 26px。所以 240px 以下改竖排：标签一行、URL 整行，
+   正文 205px 里 139px 的 URL 完整呈现；240px 起仍是左右两栏（6 列 287px 起就零截断）。 */
+@container (max-width: 240px) {
+  .rg-dash .rg-kv-url {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
+    /* 竖排后这一行从 39px 变成 57px，整卡自然高多 18px，h15（minH）下正文 218px
+       只差 1px 就出竖向滚动条（实测 oy=1）。上下内边距从 10px 收到 6px 换回 8px。 */
+    padding-top: 6px;
+    padding-bottom: 6px;
+  }
+  .rg-dash .rg-kv-url > span {
+    text-align: left;
+  }
+}
 /* —— 常用运维 6 个按钮：列数只取 6 的因数，永不出现残缺行 ——
    6 个按钮数量恒定，用 auto-fit 时 760/900 宽会排出 4 列或 5 列，
    第二行只剩 2 个或 1 个按钮，右上角空一块 ——「像搭积木」就散在这里。
-   三档全部整除 6：
-     < 460px   → 2 列 × 3 行（只有侧栏展开 + 卡被拖到 minW 才落在这里）
-     460~1179  → 3 列 × 2 行（默认 519px 落在这里）
-     >= 1180px → 6 列 × 1 行
-   阈值不是拍的：按钮说明最长「清理账号当前绑定出口」约 10 字 + 有 confirm 时
-   「再点一次立即执行，不可撤销」12 字，11px 字号下需约 182px 才不会省略号；
-   182×6 + 24(容器内边距) + 16(间距) ≈ 1132，留一点余量取 1180。
-   实测 1060 档 6 列时说明被截 16px（省略号吃掉末两字），1180 起归零。
+   两档（而不是三档）全部整除 6：
+     < 540px   → 2 列 × 3 行
+     >= 540px  → 3 列 × 2 行（默认 590px 落在这里）
+   原来还有个「>= 1180px → 6 列」档，但根窗口三档尺寸（871 / 960 / 1340）
+   下容器最宽只有 1475 - 侧栏 - 内边距 ≈ 1055px，永远够不到 1180，
+   那条规则是死代码，删掉少一处维护。
 
-   §4.146：2 列的阈值从 499 收到 459。ops 的 minW 是 6，窗口 1240 下卡宽正好
-   474px —— 落在 472~496 这个「浅 2 列带」里：2 列要排 3 行，按钮被 cqi 顶到
-   41~42px 高，3 行 126 + gap 16 + padding 24 = 166，正文只有 161，溢出 2~4px。
-   把 3 列的起点提前到 460 后，2 列只剩 < 460 的极窄档（卡宽 >= 334 才可能），
-   实测 300/330/350/360+ 全部零溢出；460~530 的 3 列也零溢出（描述最多被省略
-   22px 约两字，且只在侧栏展开时出现）。 */
+   §4.176：3 列的起点从 460 抬到 540，并把 2 列档的按钮上下内边距降到 2px。
+   两个问题一起修：
+   ① 490px 是个「鞍点」—— 459 阈仍判 2 列，按钮宽 224px、说明列只剩 91px，
+      「发送测试消息检查路由」(100) / 「从节点源同步新代理 IP」(102) 被截 10~12px；
+      抬到 540 后 490 仍是 2 列但按钮 228px，说明列 95px，零截断。
+   ② 默认 12 列（590px）在 h12（minH）下纵向溢出 9px：3 列 × 51px × 2 行
+      + gap 8 + padding 24 = 164 > 正文 161。2 列档收到 2px 后按钮 36px，
+      3 行 × (2+2+36~37) + gap 16 = 137，正文 161 余 24px。
+      3 列档（>= 540px）本来就是 2 行 × 51 + gap 8 = 110，不需要收。
+   实测 h12 各档：w6 cols2 oy=0 / w8 oy=0 / w10 oy=0（原鞍点）/ w11 cols3 oy=0
+   / w12 cols3 oy=0（原溢出 9px）。 */
 .rg-dash .ops-grid {
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
-@container (max-width: 459px) {
+@container (max-width: 539px) {
   .rg-dash .ops-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-}
-@container (min-width: 1180px) {
-  .rg-dash .ops-grid {
-    grid-template-columns: repeat(6, minmax(0, 1fr));
-  }
-}
-/* 窄卡里按钮上下内边距从 8px 收到 4px：3 行 × (8+8+内容) 在 171px 正文里
-   差 10~12px，收掉后两行按钮 39px 高、整块 157px，正文不再出滚动条。
-   §4.146：阈值跟着 2 列一起收到 459 —— 460px 起就是 3 列 × 2 行，
-   若这里还在 499 才收回 4px，460~499 的 3 列按钮会高出 8px 而溢出一行。 */
-@container (max-width: 459px) {
+  /* 窄卡里按钮上下内边距从 8px 收到 2px：3 行 × (2+2+内容) 才装得进 161px 正文。
+     §4.146 时收的是 4px，§4.176 实测 161px 正文下 8 行高总和仍差 3~4px，再收到 2px。 */
   .rg-dash .ops-grid > .ops-btn {
-    padding-top: 4px;
-    padding-bottom: 4px;
+    padding-top: 2px;
+    padding-bottom: 2px;
   }
 }
 /* —— KPI 五联卡：列数固定、密度按容器宽度连续收放 ——

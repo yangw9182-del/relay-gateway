@@ -1123,8 +1123,10 @@ export function SettingsPage({
         >
           <SlidersHorizontal size={14.5} className="shrink-0 text-violet-500" />
           <span className="shrink-0 text-[14px] font-semibold text-ink">高级系统面板</span>
+          {/* §4.176：原文案 510px，871 主窗下这一行只剩 391px，被截 119px（「改完立刻生效，
+              日常无需进入」整句消失）。收成 300px 后零截断，且信息项一个没少。 */}
           <span className="min-w-0 flex-1 truncate text-[11.5px] text-muted">
-            弹性路由 · Bun 中间件 · HTTPS / MITM · 存储瘦身 · 多通道告警 — 改完立刻生效，日常无需进入
+            弹性路由 · Bun 中间件 · HTTPS/MITM · 存储瘦身 · 告警
           </span>
           <span className="shrink-0 text-[11px] tabular-nums text-muted">6 组</span>
           <ChevronDown
