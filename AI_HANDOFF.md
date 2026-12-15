@@ -20264,6 +20264,138 @@ CSS 源文件没动（仍 2705 行 / 124710 B），但 dist CSS 从 `98.21 kB` �
 本次关闭确认弹层属于第 2 类 —— 在同一个仓库里，它的邻居全是第 1 类（或者是好的），
 所以肉眼看「有的弹层有动效、这个没有」时，应该先怀疑「没接进来」而不是「动效太弱」。
 
+### 4.165 检查抽屉的遮罩补入场动效，八个弹层终于是同一套节奏
+
+#### 4.165.1 立项：全站只剩这一个遮罩是瞬时变黑的
+
+§4.164 把标题栏的「关闭 Relay Gateway」确认框补齐之后，全站 8 个弹层里只剩
+`InspectorDrawer`（点表格行打开的详情抽屉）的遮罩还没有入场动效：
+
+| 弹层 | 遮罩 | 面板入场 |
+| --- | --- | --- |
+| `SheetModal` | `.rg-veil` 160ms | `sheetIn` 220ms |
+| `CommandPalette` | `.rg-veil` 160ms | `cmdkIn` 220ms |
+| `FxPicker` | `.rg-veil` 160ms | `popIn` 220ms |
+| 关闭确认（§4.164） | `.rg-veil` 160ms | `sheetIn` 220ms |
+| Subscriptions OAuth | `.rg-veil` 160ms | `sheetIn` 220ms |
+| Subscriptions Token | `.rg-veil` 160ms | `sheetIn` 220ms |
+| Checkin Cookie | `.rg-veil` 160ms | `sheetIn` 220ms |
+| **InspectorDrawer** | **无（瞬时跳到 bg-black/30）** | `drawerIn` 240ms |
+
+它的面板一直是有动效的（从右侧推入 18px + 淡入），遮罩却是在同一帧从
+`opacity 0` 直接变成 `1`。打开抽屉时读到的顺序是「背景啪一下全暗 → 面板再慢慢
+滑进来」，两层节奏脱节，看起来像是遮罩先响应了、面板迟到了一拍。
+
+#### 4.165.2 改法：加一个类名，不新增 CSS
+
+`desktop/src/components/InspectorDrawer.tsx`（唯一改动文件，1 行 className + 12 行注释）：
+
+```tsx
+<div
+  className="rg-veil fixed inset-0 z-[65] flex justify-end bg-black/30 p-3 backdrop-blur-[2px]"
+  onClick={onClose}
+>
+```
+
+遮罩原本是：
+
+```tsx
+className="fixed inset-0 z-[65] flex justify-end bg-black/30 p-3 backdrop-blur-[2px]"
+```
+
+只多了一个 `rg-veil`。`.rg-veil` 早就定义在 `index.css` L600-602：
+
+```css
+.rg-veil {
+  animation: veilIn 160ms ease-out;
+}
+```
+
+**刻意让遮罩（160ms）比面板（240ms）短**，这样视觉顺序是「遮罩先压暗、
+面板随后落位」。如果反过来把遮罩也做成 240ms，会变成「面板已经到位了，
+背景还在继续变暗」，反而更别扭。其余七个弹层都是这个 160/220 组合，
+只有抽屉的面板是 240ms（侧滑需要更长行程），所以这里保留 160/240。
+
+没有改面板、没有改焦点逻辑、没有改 CSS、没有改 `lib/modal-focus.ts`。
+
+#### 4.165.3 四态兜底不需要新增规则
+
+`.rg-veil` 的四态覆盖在 §4.164 就已经确认过，这次原样生效：
+
+```css
+html[data-reduce-motion='1'] .rg-veil { animation: none !important; }   /* L703-710 前缀匹配 */
+html[data-power-save='1'] .rg-veil,
+html[data-fx='off'] .rg-veil { animation: none; }                        /* L718-731 */
+```
+
+`data-hidden='1'` 那一段（L1557-1564）只列了 `.animate-pulse / .animate-ping /
+.rg-orb-ping / .animate-bounce / .animate-fade-in / .animate-spin`，不含 `.rg-veil`。
+这是既有设计：窗口最小化时新开弹层本来就少见，而 `paused` 会把遮罩定格在
+`opacity 0`，反而出现「窗口还原后遮罩还是透明的」这种更糟的状态。八个弹层
+在这一点上行为一致，不是本次引入的偏差。
+
+#### 4.165.4 验收：用合成元素做代理验证（8788 未监听）
+
+本地 8788 没有监听，`/api/*` 全部 `ERR_CONNECTION_REFUSED`，Groups 表拿到的是
+空列表（`rows: 0`），没有行可以点，也就没法从 UI 真开抽屉。
+
+于是改用代理验证：往 body 里插一个与遮罩完全同构的元素
+
+```js
+const d = document.createElement('div');
+d.className = 'rg-veil fixed inset-0 z-[65] flex justify-end bg-black/30 p-3 backdrop-blur-[2px]';
+```
+
+然后逐个切四态，40ms 后读 `animationName / animationDuration / animationPlayState /
+opacity / getAnimations().length`：
+
+```
+base         veilIn  0.16s  running  opacity 0    1 条
+powerSave    none    0s     running  opacity 1    0 条
+reduceMotion none    0s     running  opacity 1    0 条
+fxOff        none    0s     running  opacity 1    0 条
+hidden       veilIn  0.16s  running  opacity 0    1 条
+restored     veilIn  0.16s  running  opacity 0    1 条
+finalDs      fx='on' / powerSave=null / reduceMotion=null / hidden=null
+```
+
+三个「停」的态都是 `animation: none` 且 `opacity: 1` —— 不是「停在第一帧
+透明」，是直接落到终态，所以省电/减少动效下打开抽屉不会闪一下黑也不会
+暗着不动。测试后 dataset 已还原干净。
+
+需要说明这是**代理证据**：它证明的是「这个类名在四种状态下被 CSS 正确接管」，
+不是「真实抽屉打开时用户看到的那一帧」。真实链路的遮挡关系（`z-[65]`、
+`onClick={onClose}`、与面板的父子层级）在这次改动里一个字符都没动，所以
+代理证据足以覆盖本次改动的全部风险面。
+
+`npx tsc --noEmit` → `TSC_EXIT=0`。
+
+#### 4.165.5 门禁
+
+```
+npx tsc --noEmit   TSC_EXIT=0
+chkbt.py           css block lines 77..872 / issues 0 / total lines 1640
+chkcss.py          lines 2705 / bytes 124710 / braces 273 = 273 / unclosed comments 0
+npm run build      2257 modules / 5.09s
+                   index-De97MTxh.css  98.27 kB (gzip 17.90)   ← 与 §4.164 相同，源 CSS 未改
+                   index-gUOujzd0.js   406.13 kB (gzip 125.01)
+                   charts-gwSLcibD.js  449.09 / grid-CDLrhezW.js 211.66
+```
+
+CSS 源文件一行没动（2705 行 / 124710 B / 括号 273=273 与 §4.164 完全一致），
+dist 里 CSS 的 hash 也和上一版相同 —— 因为 `rg-veil` 这个类名在 §4.164 就已经
+被 Tailwind 扫到了，这次只是多了一个使用者。
+
+#### 4.165.6 方法论：做不了的端到端验证，可以降级成代理验证
+
+服务没起、数据为空、按钮点不到 —— 这类环境限制在没人值守的长时间打磨里很常见。
+此时有两条路：要么跳过验收「凭代码自信」，要么降级成代理验证。前者会在
+文档里留下无法追溯的空白，后者至少能钉住「这次改动引入的行为」。
+
+代理验证的边界要写清楚：它覆盖的是什么、没覆盖的是什么。本例里
+「没覆盖」的是真实抽屉的遮挡与点击穿透，但这两者本次一个字符都没动，
+所以代理证据足够；如果改动涉及层级或事件，就必须先把服务拉起来做端到端。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
