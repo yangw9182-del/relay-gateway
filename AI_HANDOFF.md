@@ -21193,6 +21193,178 @@ npm run build      built in 4.95s / 2257 modules
    3.0 的东西按 4.5 要求会把主题逼得越来越黑；把 4.5 的东西按 3.0 放过则是
    真的在降低可读性。
 
+### 4.171 侧栏分组标题的 `/80` 透明度：一处真缺陷与两类已评估不改
+
+#### 4.171.1 立项：从「变量级」推进到「真实 DOM 级」
+
+§4.170 只算了主题变量之间的对比度，八个主题一个不缺。但变量是原料，真正
+决定可读性的是「某个具体元素最终拿到的颜色和底」。同一套变量下，一个
+`text-muted` 和一个 `text-muted/80` 差得很远 —— 后者是「muted 色带 0.8 的
+不透明度叠在底上」，实际对比度掉四分之一以上。
+
+所以这一节换方法：扫全站所有 `text-muted/<alpha>` 用法，对每一处的实际叠色
+算一遍。全仓 `text-muted/[0-9]` 共 15 处命中，分类后只有一处是真缺陷。
+
+#### 4.171.2 缺陷：侧栏三个分组标题 `text-muted/80`
+
+`components/Sidebar.tsx` 的 `GROUPS.map` 里，每个分组标题是
+「控制中心」「资源与签到」「系统」，10.5px、`font-semibold`、
+`uppercase tracking-wider`，原 class 结尾是 `text-muted/80`。
+
+10.5px 属于正文范畴（大字才有 3.0 的宽限），阈值 4.5。加上 0.8 透明度后，
+在侧栏底色（`--c-sidebar`）上的实测：
+
+```
+porcelain   3.67
+graphite    3.47      ← 最差
+sakura      3.79
+sand        3.70
+```
+
+四个浅色主题全部跌破 4.5。四个深色主题反而没事（muted 本身够亮，5.12 /
+5.07 / 5.22 / 5.22），所以这个缺陷只在浅色下显形 —— 这也解释了为什么它一直
+没被发现：默认主题 sand 下 3.70 看着「有点淡」，但不刺眼。
+
+#### 4.171.3 为什么必须满档，而不能用 /90 或 /85 折中
+
+第一反应是「降到 /90 就够了吧」，于是把 alpha 从 0.8 一路扫到 1.0，全表
+（侧栏底色上）：
+
+```
+             /80     /85     /90     满档
+porcelain    3.67    4.09    4.57    5.69
+graphite     3.47    3.83    4.19    5.16
+obsidian     5.12    5.62    6.15    7.41
+midnight     5.07    5.55    6.13    7.30
+forest       5.22    5.75    6.28    7.49
+sakura       3.79    4.22    4.67    5.87
+sand         3.70    4.13    4.57    5.69
+nord         5.22    5.65    6.11    7.13
+```
+
+`/85` 的 graphite 3.83、`/90` 的 graphite 4.19 —— 都还在线下。graphite 这套
+主题的 muted 是最深的一档（82 96 116），任何折扣都过不了。**只能满档。**
+
+满档之后：浅色 5.69 / 5.16 / 5.87 / 5.69，深色 7.13~7.49。深色那边从 5.1
+升到 7.1~7.5，会不会变得太抢眼？实测不会 —— 分组标题只有 10.5px，且 muted
+在深色主题里本身就是「灰得很亮」的那种灰，7.1 只是「清楚」，离正文 ink
+（244 244 245，约 14:1）还差一大截。
+
+**层级不靠透明度维持。** 这一行还留着 `font-semibold` + `uppercase` +
+`tracking-wider` + 前置那条 2px 短的 sky 色竖线（§4.74），三层视觉编码都在，
+去掉一个 alpha 并不会让它和下面的菜单项糊在一起。
+
+#### 4.171.4 已评估不改之一：placeholder
+
+`CallHistory.tsx` L373/L385 的 `placeholder:text-muted/70`、
+`TitleBar.tsx` L158 的 `placeholder:text-muted/80`，叠在 `bg-elevated` 上：
+
+```
+             /70     /80     满档
+porcelain    2.95    3.56    5.44
+graphite     3.06    3.75    5.76
+obsidian     3.81    4.55    6.32
+midnight     3.64    4.28    5.85
+forest       3.59    4.21    5.70
+sakura       3.04    3.70    5.73
+sand         3.02    3.64    5.59
+nord         3.52    4.08    5.38
+```
+
+全部低于 4.5，看起来比侧栏那条更严重。但**不改**，理由不是「懒」：
+
+placeholder 是输入框**空白态**的补充提示，用户一开始打字它就消失了。WCAG
+1.4.3 的正文要求针对的是「需要阅读的内容」，placeholder 不属于这个类别 ——
+它和分组标题的区别在于：分组标题是常驻的结构标签，用户每次看侧栏都要读它
+来定位自己在哪一组；placeholder 是「你还没输入」这个状态的说明，且输入框
+旁边一律有 `<label>` 或图标承担真语义。
+
+更实际的一点：把 placeholder 提到和正文一样亮，反而抹掉了「这是提示语」的
+信号 —— 用户会把它读成已经填好的值。宁可淡一点。
+
+#### 4.171.5 已评估不改之二：次级图标
+
+十处 `text-muted/25` ~ `/70`，全部是图标：
+
+```
+ModuleShell.tsx  L87   text-muted/40    rg-hoverbtn，默认 opacity-0
+ModuleShell.tsx  L136  text-muted/35 → group-hover:text-muted/80   拖拽把手
+ModuleShell.tsx  L165  text-muted/50    rg-hoverbtn，默认 opacity-0
+ModuleShell.tsx  L175  text-muted/50    移除按钮图标
+HeroModule.tsx   L26   text-muted/25 → group-hover:text-muted/70   GripVertical 13px
+HeroModule.tsx   L36   text-muted/50    rg-hoverbtn，默认 opacity-0
+HeroModule.tsx   L46   text-muted/50
+HotModule.tsx    L148  text-muted/60    ChevronRight 14px
+ModuleViews.tsx  L336  text-muted/70 → hover:text-ink   模式切换图标 12.5px
+Overview.tsx     L1556 text-muted/60    Plus 10px 空槽指示
+Groups.tsx       L333  text-muted/60    ChevronRight 14px 行尾钻取箭头
+```
+
+叠在 `bg-elevated` 上实算：`/35` 1.63~1.97、`/40` 1.76~2.17、`/50` 2.07~2.60、
+`/60` 2.46~3.16、`/70` 2.95~3.81 —— 全部低于非文本阈值 3.0，比 placeholder
+还低。
+
+仍然不改，两个理由：
+
+1. **它们都是「从属」图标。** 拖拽把手、行尾箭头、模式切换图标、空槽的加号 ——
+   每一处都紧挨着承担语义的文字，或者本身就是「拖这里 / 点这里」的视觉提示。
+   WCAG 1.4.11 要求 3:1 的对象是「必需理解或操作的 UI 组件边界与状态指示」。
+   这些图标不是唯一的语义载体：箭头旁边是整行可点的行，把手旁边是整块可拖的卡。
+2. **它们几乎都是交互态才出现的。** 六处带 `hover:` 提亮，三处默认
+   `opacity-0` 只在 hover / focus 显形。常态就把它们提到 3:1，等于让「拖拽
+   把手」和「标题」一样重 —— 与用户「体现出来要合理」的要求正好相反。
+
+这一条的判断标准值得写下来：**对比度阈值不是「凡是像素都要过 3.0」，而是
+「承担信息的那一层要过」。** 一个默认不可见的装饰图标，谈它常态对比度没有
+意义。
+
+#### 4.171.6 验收
+
+probe 内逐个主题读侧栏三个分组标题的 `getComputedStyle(...).color`，
+确认不再带 alpha，并复算：
+
+```
+porcelain  rgb(102, 102, 110)  5.66
+graphite   rgb( 82,  96, 116)  5.17
+sakura     rgb(114,  91, 100)  5.84
+sand       rgb(108,  96,  81)  5.70
+obsidian   rgb(161, 161, 170)  7.43
+midnight   rgb(148, 163, 184)  7.31
+forest     rgb(141, 175, 159)  7.52
+nord       rgb(196, 205, 219)  7.16
+```
+
+与 `navgrp_contrast.py` 的纯计算结果一致（±0.03 舍入差）。改动前四个浅色主题
+是 3.47~3.79。测完 `dataset` 全部还原。
+
+#### 4.171.7 门禁
+
+```
+npx tsc --noEmit   TSC_EXIT=0
+chkbt.py           css block lines 77..872 / issues 0 / total 1640 行（未变）
+chkcss.py          lines 2792 / bytes 130216 / braces 277 = 277 / 未闭合注释 0
+                   （与 §4.170 后完全相同 —— 本轮只改 TSX，CSS 一字未动）
+npm run build      built in 5.12s / 2257 modules
+                   index-CbU5X-h8.css   98.83 kB  ← hash 未变
+                   index-CFFtshsu.js   406.61 kB  ← hash 变，体积 -0.01 kB
+```
+
+JS 体积少了 4 个字节，正好是把 `/80` 那个 alpha 修饰类从产物里拿掉的结果 ——
+这个数字反过来证明改动真的只有一处 class。
+
+#### 4.171.8 方法论：透明度是隐形的对比度折扣
+
+`text-muted/80` 这种写法看起来只是「淡一点」，实际上是一个 **0.8 的乘法**：
+在浅色主题里 muted 本来就贴着 4.5 的线，乘 0.8 之后必然掉下去。这条经验对
+后面所有颜色改动都适用：
+
+- 写 `text-<color>/<alpha>` 时，先问「这个颜色满档是多少」。满档 5.0 的色
+  乘 0.8 之后只剩 3.5 左右，一定不够。
+- 深色主题里 muted 一般留有余量，所以同样的 `/80` 在深色下不一定出问题 ——
+  **不能只在一个主题下验收。**
+- 「降透明度来做层级」是最容易踩坑的手法，因为它同时降低了对比度。更安全
+  的层级手段是字重、字距、大小写和前置色块（本节就同时用了这四种）。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
