@@ -30,6 +30,17 @@ export interface InstanceScopeValue {
   remove: () => void;
   /** 复制这一块（形态一起带走） */
   duplicate: () => void;
+  /**
+   * §4.191：键盘调整这一块的位置与尺寸。
+   *
+   * 单位是栅格（列 / 行），不是像素：把「左移一格」翻译成像素是栅格自己的事。
+   * 传 `dx`/`dy` 是移动，传 `dw`/`dh` 是改尺寸；约束（最小宽高、列越界）由
+   * 调用方处理 —— 这里只负责把「用户按了什么」交给它，保持 ModuleShell 与
+   * 栅格实现无关。
+   */
+  nudge: (delta: { dx?: number; dy?: number; dw?: number; dh?: number }) => void;
+  /** 布局是否已锁定：锁定时拖动、缩放、键盘微调全部不可用 */
+  locked: boolean;
 }
 
 export const InstanceScope = createContext<InstanceScopeValue | null>(null);

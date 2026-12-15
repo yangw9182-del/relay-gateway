@@ -131,10 +131,50 @@ export function ModuleShell({
         {/* 左区不再写死 `min-w-[7rem]`（112px）：卡片被拖到 105px 宽时它自己就溢出了。
             `min-w-0` + 标题 truncate 才能跟着卡片一起缩（两行结构下它独占第一行）。 */}
         <div className="flex min-w-0 flex-1 items-center gap-1">
-          <GripVertical
-            size={13}
-            className="shrink-0 text-muted/35 transition-[color,background-color,border-color,opacity,box-shadow,transform] group-hover:text-muted/80"
-          />
+          {/* §4.191：把手从纯装饰的图标改成**可聚焦的按钮**。
+              改前它是 `<svg>`，没有 tabIndex —— 键盘用户根本到不了它，而栅格的
+              拖动/缩放只绑了鼠标事件（dragConfig 只认 mousedown/touchstart），
+              等于「布局自定义」这个核心功能对键盘和读屏用户完全不存在。
+              实测 .rg-dash 里 15 个 .drag-handle 全是 HEADER、tabindex 全为 null，
+              107 个可聚焦元素里没有一个能移动卡片。
+              为什么包在这里而不是给 <header> 加 tabIndex：
+                · header 里已经有标题编辑、复制、移除等真按钮，header 再变成
+                  role=button 会把它们的语义吞掉，Tab 顺序也会乱；
+                · 图标本来就是「拖我」的视觉锚点，把它做成键盘入口最不容易误解。
+              为什么加 `.no-drag`：RGL 的 `cancel` 选择器含 `.no-drag`，不加的话
+              mousedown 会被 DraggableCore preventDefault 掉、按钮永远拿不到焦点。
+              代价是不能再按住这个 13px 图标拖动 —— 头部其余区域仍是把手，没丢能力。 */}
+          {scope ? (
+            <button
+              type="button"
+              onKeyDown={(e) => {
+                /* 方向键 = 移动，Shift+方向键 = 改尺寸；单位是栅格，约束交给
+                   Overview 的 nudge（最小宽高、列越界、锁定时拒绝都在那边）。
+                   必须 preventDefault：否则上下键会先把页面滚走，用户以为没生效。 */
+                const k = e.key;
+                const d: { dx?: number; dy?: number; dw?: number; dh?: number } = {};
+                if (k === 'ArrowLeft') e.shiftKey ? (d.dw = -1) : (d.dx = -1);
+                else if (k === 'ArrowRight') e.shiftKey ? (d.dw = 1) : (d.dx = 1);
+                else if (k === 'ArrowUp') e.shiftKey ? (d.dh = -1) : (d.dy = -1);
+                else if (k === 'ArrowDown') e.shiftKey ? (d.dh = 1) : (d.dy = 1);
+                else return;
+                e.preventDefault();
+                scope.nudge(d);
+              }}
+              data-disabled={scope.locked ? '1' : undefined}
+              aria-disabled={scope.locked || undefined}
+              aria-label={`调整「${scope.title?.trim() || title}」位置与大小：方向键移动，Shift+方向键改尺寸`}
+              title="方向键移动这一块，Shift+方向键改尺寸"
+              className="rg-grip no-drag grid h-[18px] w-[18px] shrink-0 place-items-center rounded-[5px] text-muted/35 transition-[color,background-color,border-color,opacity,box-shadow,transform] hover:bg-elevated hover:text-ink focus-visible:bg-elevated focus-visible:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/70 group-hover:text-muted/80"
+            >
+              <GripVertical size={13} aria-hidden />
+            </button>
+          ) : (
+            <GripVertical
+              size={13}
+              className="shrink-0 text-muted/35 transition-[color,background-color,border-color,opacity,box-shadow,transform] group-hover:text-muted/80"
+            />
+          )}
           {/* 副标题与标题**同一行**（尾随、可截断）。
               早先是 block 堆叠，于是「有副标题」的卡片第一行 28px、「没有」的只有 16px，
               同排头高 68 / 55 两种 —— 两行头部结构下这一项又成了新的不对齐源。

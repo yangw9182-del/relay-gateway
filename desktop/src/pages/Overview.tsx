@@ -1306,6 +1306,86 @@ export function OverviewPage({
     setManageOpen(false);
   }, []);
 
+  /**
+   * §4.191：键盘微调（方向键移动 / Shift+方向键改尺寸）。
+   *
+   * 为什么在 Overview 里做而不是在 ModuleShell 里：布局的唯一真相是
+   * `dash.layouts`，而且必须**四份断点同时写**（见 onLayoutChange 第 2 条：
+   * 只写 FIXED_BP 那一份，用户换窗口宽度时卡片会成片跳回旧位置）。这些都需要
+   * setDash + saveDashboard，ModuleShell 拿不到。所以那里只把「按了什么键」
+   * 翻译成 delta，这里负责约束与落盘。
+   *
+   * 约束都在这一处：
+   *   · 横向夹在 [0, 12 - w]，纵向不小于 0（顶部不能负、右边不能出界）；
+   *   · 改尺寸时 w/h 不低于该块的 minW/minH，且 w 不超过 12 栅格；
+   *   · `dash.locked` 时整段拒绝（与 dragConfig.enabled 同一条规矩）。
+   * 撞到边界不静默吞掉，而是播报「已到边界 / 已到最小」—— 否则用户按了没反应，
+   * 会以为键盘方案坏了（这正是鼠标拖到 minW 时给气泡写「· 最小」的同一个道理）。
+   */
+  const nudge = useCallback(
+    (key: string, delta: { dx?: number; dy?: number; dw?: number; dh?: number }) => {
+      const cur = dash.layouts[FIXED_BP]?.find((it) => it.i === key);
+      if (!cur) return;
+      const name = dash.instances.find((i) => i.key === key);
+      const label =
+        name?.title?.trim() || (name ? MODULE_MAP.get(name.id)?.title : '') || '这一块';
+      if (dash.locked) {
+        onToast(`布局已锁定，先解锁才能调整「${label}」`, 'warn');
+        return;
+      }
+      const cols = COLS[FIXED_BP];
+      const minW = cur.minW ?? 1;
+      const minH = cur.minH ?? 1;
+      const next = { ...cur };
+      let hitEdge = '';
+      if (delta.dx) {
+        const x = Math.min(Math.max(0, cur.x + delta.dx), Math.max(0, cols - cur.w));
+        if (x === cur.x) hitEdge = delta.dx < 0 ? '已在最左' : '已在最右';
+        next.x = x;
+      }
+      if (delta.dy) {
+        const y = Math.max(0, cur.y + delta.dy);
+        if (y === cur.y) hitEdge = '已在最上';
+        next.y = y;
+      }
+      if (delta.dw) {
+        const w = Math.min(Math.max(minW, cur.w + delta.dw), cols - next.x);
+        if (w === cur.w) hitEdge = cur.w <= minW ? '已是最窄' : '已到右边界';
+        next.w = w;
+      }
+      if (delta.dh) {
+        const h = Math.max(minH, cur.h + delta.dh);
+        if (h === cur.h) hitEdge = '已是最矮';
+        next.h = h;
+      }
+      if (next.x === cur.x && next.y === cur.y && next.w === cur.w && next.h === cur.h) {
+        onToast(`「${label}」${hitEdge || '无法继续调整'}`, 'warn');
+        return;
+      }
+      setDash((prev) => {
+        const bps = Object.keys(prev.layouts).length
+          ? Object.keys(prev.layouts)
+          : Object.keys(BREAKPOINTS);
+        const nextLayouts: Layouts = { ...prev.layouts };
+        for (const bp of bps) {
+          nextLayouts[bp] = (prev.layouts[bp] ?? []).map((it) =>
+            it.i === key ? { ...it, x: next.x, y: next.y, w: next.w, h: next.h } : it
+          );
+        }
+        const state = { ...prev, layouts: nextLayouts };
+        saveDashboard(state);
+        return state;
+      });
+      const moved = delta.dx || delta.dy;
+      onToast(
+        moved
+          ? `「${label}」已移到第 ${next.x + 1} 列第 ${next.y + 1} 行`
+          : `「${label}」已设为 ${next.w} 列 × ${next.h} 行${hitEdge ? ` · ${hitEdge}` : ''}`
+      );
+    },
+    [dash.layouts, dash.instances, dash.locked, onToast]
+  );
+
   const ctx: OverviewCtx = useMemo(
     () => ({
       stats,
@@ -1390,6 +1470,8 @@ export function OverviewPage({
         setTitle: (t: string) => onRename(inst.key, t),
         remove: () => onRemove(inst.key),
         duplicate: () => onDuplicate(inst.key),
+        nudge: (d) => nudge(inst.key, d),
+        locked: dash.locked === true,
         fx: resolveFx(inst.fx, motion),
       }}
     >
