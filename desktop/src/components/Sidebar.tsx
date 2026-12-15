@@ -180,7 +180,9 @@ export function Sidebar({ view, onSelect, stats, listen, themeId, onCycleTheme }
                     /* §4.136 激活项原来只有视觉色块 + 滑块，读屏听不出「你在哪一页」。
                        aria-current="page" 是导航里表达「当前项」的标准属性。 */
                     aria-current={active ? 'page' : undefined}
-                    className={`group relative flex h-[36px] w-full items-center gap-2.5 rounded-[10px] px-2.5 text-left text-[13px] transition-[color,background-color] duration-150 active:scale-[0.985] ${
+                    /* §4.152：`active:scale-[0.985]` 一直在写，但 transition 列表里没有
+                       transform —— 按下去是硬跳一下。加上 transform 后 150ms 缓落。 */
+                    className={`group relative flex h-[36px] w-full items-center gap-2.5 rounded-[10px] px-2.5 text-left text-[13px] transition-[color,background-color,transform] duration-150 active:scale-[0.985] ${
                       active
                         ? 'font-semibold text-ink dark:text-white'
                         : 'font-medium text-muted hover:bg-black/[0.04] hover:text-ink dark:hover:bg-white/[0.05]'
