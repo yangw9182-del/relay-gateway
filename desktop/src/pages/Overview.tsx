@@ -1286,12 +1286,19 @@ export function OverviewPage({
     []
   );
 
-  const usePreset = useCallback((p: PresetId) => {
-    /* 把内存里的 dash 传进去：applyPreset 需要「当前面板长什么样」才能保住
-       用户已经摆好的位置，而 localStorage 可能是上一次 layoutChange 才写的。 */
-    setDash((prev) => applyPreset(p, prev));
-    setManageOpen(false);
-  }, []);
+  const usePreset = useCallback(
+    (p: PresetId) => {
+      /* 把内存里的 dash 传进去：applyPreset 需要「当前面板长什么样」才能保住
+         用户已经摆好的位置，而 localStorage 可能是上一次 layoutChange 才写的。 */
+      setDash((prev) => applyPreset(p, prev));
+      setManageOpen(false);
+      /* §4.190：四个按钮现在有 aria-pressed 了，但点下去画面会整片重排 ——
+         视障用户只听到「按钮 已按下」，不知道实际发生了什么。补一句播报
+         （Toaster 容器本身是 role=status + aria-live=polite）。 */
+      onToast(`已切换到「${PRESETS.find((x) => x.id === p)?.name ?? p}」`);
+    },
+    [onToast]
+  );
 
   const doReset = useCallback(() => {
     setDash(resetDashboard());
@@ -1408,6 +1415,31 @@ export function OverviewPage({
     return base;
   }, [dash.layouts, dash.instances]);
 
+  /**
+   * §4.190：当前命中的预设（没有命中就是 null）。
+   *
+   * 这一排四个按钮原来既没有 aria-pressed，激活的和未激活的视觉也完全一样 ——
+   * 点过「极简视图」之后，用户没法从界面上看出自己现在处在哪一档，读屏器
+   * 更是只念到四个普通按钮（「运维视图 按钮」「成本视图 按钮」…）。§4.185 给
+   * 动效/锁定/模块管理补了状态，漏了这一排。
+   *
+   * 为什么不记「最近点过哪个」的 state：用户手动增删模块或拖过布局之后，
+   * 面板已经不再是那档预设想表达的样子，此时仍亮着「极简视图」就是在撒谎。
+   * 所以直接从 instances 的 id 集合反推 —— 集合与某档预设完全一致才算命中。
+   * 四档的模块数各不相同（8 / 6 / 2 / 14），不存在两档同时命中的歧义。
+   *
+   * 同一模板的多份副本（用户复制过模块）不影响判定：比较的是 id 集合而不是
+   * 实例数量，「全部模块 + 一份复制的 KPI」仍然算「全部模块」。
+   */
+  const activePreset = useMemo<PresetId | null>(() => {
+    const have = new Set(dash.instances.map((i) => i.id));
+    for (const p of PRESETS) {
+      if (p.modules.length !== have.size) continue;
+      if (p.modules.every((id) => have.has(id))) return p.id;
+    }
+    return null;
+  }, [dash.instances]);
+
   return (
     <div className="space-y-3">
       {/*
@@ -1439,7 +1471,12 @@ export function OverviewPage({
               type="button"
               onClick={() => usePreset(p.id)}
               title={p.desc}
-              className="rounded-lg border border-hairline/70 bg-elevated/70 px-2 py-1 text-[11.5px] font-medium text-muted transition-[color,background-color,border-color] hover:border-sky-400/50 hover:text-ink"
+              aria-pressed={activePreset === p.id}
+              className={`inline-flex h-[26px] items-center rounded-lg border px-2 text-[11.5px] font-medium transition-[color,background-color,border-color,opacity,box-shadow,transform] ${
+                activePreset === p.id
+                  ? 'border-sky-400/60 bg-sky-500/10 text-sky-600 dark:text-sky-400'
+                  : 'border-hairline/70 bg-elevated/70 text-muted hover:border-sky-400/50 hover:text-ink'
+              }`}
             >
               {p.name}
             </button>
