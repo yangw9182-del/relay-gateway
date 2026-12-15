@@ -23221,6 +23221,129 @@ CSS 反而小了 0.14 kB、JS 小了 0.08 kB —— 因为删掉的三处 `place
 - **`chkbt.py` 与 `chkcss.py` 的 `issues 0` 不是同一个东西**：`chkbt.py` 才有 issues 行，`chkcss.py` 只输出行数 / 字节 / 括号 / 深度，退出码 0 即正常。两个脚本一起跑时容易把输出看错行。
 - **`@layer base` 里新增规则要放在该层的末尾**，一旦放到 `@layer components` 之后，utils 层和 components 层的规则会按层序覆盖它。
 
+### 4.185 切换类按钮不暴露状态：`aria-pressed` / `aria-expanded` 全缺
+
+§4.178 查的是焦点环亮不亮、§4.182 查的是命中区够不够大，都是「看得见的东西」。这一节换到读屏器视角：**那些点一下外观就变了的按钮，辅助技术能不能知道它现在是什么状态**。
+
+结论是不能。命中 7 类，最硬的一条是锁定按钮。
+
+#### 4.185.1 探针方法
+
+12 页逐页点侧栏 → 等 850ms → 枚举所有可见 `button, [role=button]`，**先剔除已经合规的**（带 `aria-pressed` / `aria-expanded` / `aria-selected` / `aria-checked` 或 `role=switch`），再按文字与 title 里含切换类动词的过滤：`锁定|解锁|动效|极简|运维视图|成本视图|全部模块|显示|隐藏|展开|收起|折叠|开关|启用|停用|更多|详情|明细|只看`。
+
+命中 13 项，去重后 7 类。其中三类是**动作**而非状态（「运维视图」「成本视图」「极简视图」「全部模块」点了是切到另一个预设；「启用当前页」「停用当前页」是执行一次操作），不需要 aria 状态。剩下四类是真正的状态载体：
+
+| 控件 | 位置 | 应有的属性 |
+|---|---|---|
+| `动效` | 运行概览页头 | `aria-expanded` + `aria-controls` |
+| 锁定（图标键） | 运行概览页头 | `aria-pressed` |
+| `模块管理` | 运行概览工具条 | `aria-expanded` + `aria-controls` |
+| 明细/条形/柱状/环形/折线 | 各卡操作区 | `aria-pressed`（互斥） |
+| 主题卡 ×8 | 设置与调试 | `aria-pressed`（互斥） |
+| `显示` / `隐藏` | 设置与调试 | `aria-pressed` |
+| 块选择 chip + 16 个 fx 开关 | FxPicker 面板 | `aria-pressed` |
+
+#### 4.185.2 最硬的证据：锁定按钮
+
+```
+点击前  title="锁定布局（防止误碰）"
+        aria-pressed=null   role=null   aria-expanded=null
+点击后  title="解锁布局（可拖拽/缩放）"
+        aria-pressed=null   role=null   aria-expanded=null
+        .react-grid-item 的类从 react-draggable 变成 react-resizable-hide
+```
+
+也就是说**状态确实变了**（title 文案翻转、RGL 的类变了、图标从 `Unlock` 换成 `Lock`、配色从 muted 换成 amber），但读屏器拿到的自始至终是一个没有状态的普通按钮。用户听到的只有「按钮」，没有任何办法判断当前布局是锁着还是开着，除非把 title 也念出来并自己解读文案。
+
+同类问题在另外五处形状一致：动效与模块管理这两个按钮打开面板，本身有明确的激活外观（`border-sky-400/60 bg-sky-500/10 text-sky-600`），却既不报 `aria-expanded`，它们打开的面板也没有 id 可以让 `aria-controls` 指过去；形态切换器五个按钮只靠 `bg-surface + ring` 区分选中，连外层的 `role="group"` 和组名都没有；设置页八张主题卡只靠 `border-sky-500 + ring + 勾选徽标`；`显示/隐藏` 切换的是密钥输入框的明文/密文，同样没有 `aria-pressed`。
+
+#### 4.185.3 修法：纯属性，零视觉变化
+
+`pages/Overview.tsx`：
+
+```tsx
+<button onClick={() => setFxOpen(true)} title="逐块挑选动效（16 种，按功耗分级）"
+  aria-expanded={fxOpen} aria-controls="rg-fx-picker" ...>…动效</button>
+
+<button onClick={() => toggleFlag('locked')}
+  title={dash.locked ? '解锁布局（可拖拽/缩放）' : '锁定布局（防止误碰）'}
+  aria-pressed={dash.locked === true} ...>{dash.locked ? <Lock/> : <Unlock/>}</button>
+
+<button onClick={() => setManageOpen((v) => !v)}
+  aria-expanded={manageOpen} aria-controls="rg-module-manage" ...>…模块管理</button>
+```
+
+面板侧补 id：`<div id="rg-module-manage" …>` 与 FxPicker 的 `<div id="rg-fx-picker" ref={box} tabIndex={-1} …>`。
+
+`components/overview/ModuleViews.tsx`：
+
+```tsx
+<div role="group" aria-label="展示形态" className="no-drag inline-flex …">
+  {MODES.map(m => <button aria-pressed={on} …/>)}
+</div>
+```
+
+`pages/Settings.tsx`：主题卡 `aria-pressed={active}`，`显示/隐藏` 按钮 `aria-pressed={showKey}`。
+
+`components/overview/FxPicker.tsx`：块选择 chip 与 16 个 fx 开关都 `aria-pressed={on}`。
+
+#### 4.185.4 坑：`dash.locked` 是可选字段
+
+第一版写成 `aria-pressed={dash.locked}`，实测点击**前**读回的 `aria-pressed` 是 `null`（属性根本不存在）。原因在类型定义：
+
+```ts
+export interface DashboardState { locked?: boolean; … }
+```
+
+未锁定时它的值是 `undefined`，而 React 对 `undefined` 的布尔型 aria 属性是**省略**而不是写成 `false`。于是「锁着」是 `true`、「没锁」是**没有这个属性**——读屏器在未锁状态下仍然拿不到任何信息，等于只修了一半。
+
+改成严格比较 `aria-pressed={dash.locked === true}` 后，点击前读回 `"false"`。**凡是可选的布尔字段往 aria 上映射，都必须显式归一化成 `true`/`false`。**
+
+#### 4.185.5 改后实测
+
+```
+锁定按钮   before {pressed:"false", title:"锁定布局（防止误碰）"}
+          after  {pressed:"true",  title:"解锁布局（可拖拽/缩"}
+          back   {pressed:"false", title:"锁定布局（防止误碰）"}
+模块管理   before {expanded:"false", controls:"rg-module-manage", targetExists:false}
+          after  {expanded:"true",  targetExists:true}
+动效按钮   before {expanded:"false", controls:"rg-fx-picker", targetExists:false}
+          after  {expanded:"true",  targetExists:true}
+FxPicker   面板 36 个按钮 / 带 aria-pressed 的 30 个 / 为 true 的 5 个
+          Spotlight 开关 false → true
+形态切换器 10 个 role=group[aria-label="展示形态"]
+          初始 明细:true 条形:false 柱状:false 环形:false
+          点「条形」后 明细:false 条形:true 柱状:false 环形:false
+          还原后 明细:true 条形:false 柱状:false 环形:false
+设置页     显示 aria-pressed="false" → 点击后变「隐藏」且 pressed="true"
+```
+
+`targetExists` 这一列是特意加的：只验 `aria-expanded` 的值没有意义，必须确认 `aria-controls` 指向的 id 在面板打开后真的存在于 DOM（`document.getElementById('rg-module-manage') !== null`），否则就是指向一个不存在的节点。
+
+#### 4.185.6 门禁与构建
+
+```
+npx tsc --noEmit   exit 0
+chkbt.py           css block lines 77..963 / issues 0 / total lines 1745（旧 1731，+14 行注释）
+chkcss.py          index.css 2933 行 / 139430 B / braces 284=284 / unclosed 0 / depth>3: 0
+                   （index.css 本轮未动）
+npm run build      2257 modules / 8.01s
+  index.html                 1.11 kB (gzip 0.57)
+  index-CjSalC-W.css        99.72 kB (gzip 18.19)  ← 原 CCDgmTll / 99.41（+0.31 kB）
+  index-Bh-C5AKf.js        410.86 kB (gzip 127.74) ← 原 I7gkxMWY / 410.57（+0.29 kB）
+  charts-MsGQ6f4i 449.09 / grid-DF1d5gB5 211.66 / icons-CSwAANmv 42.51 / react-DTtNQ85Q 0.06
+```
+
+CSS 也涨了 0.31 kB，因为 `role="group"` 是我新加的属性，Tailwind 的扫描器会把它算进内容哈希、重新生成一遍 utilities —— 不是引入了新样式。
+
+#### 4.185.7 本节踩过的坑
+
+- **可选布尔字段映射到 aria 必须显式比较 `=== true`**。`dash.locked` 是 `locked?: boolean`，`undefined` 会被 React 省略成「属性不存在」，读屏器就还是拿不到状态。
+- **只验 `aria-expanded` 的值不够，要验 `aria-controls` 的目标真的在 DOM 里**。面板关着时目标节点不存在是正常的，打开后才应该有。
+- **先剔除已合规控件再过滤关键字**，否则 `role=switch` 的六个开关（`aria-checked` 全部正确）会被重复报成缺陷。
+- **要把「动作按钮」和「状态按钮」分开**。「运维视图」类预设按钮点了是切走，不是记住一个开关，给它加 `aria-pressed` 反而是错的语义。
+- **互斥组要成对看**：只给选中的那个加 `aria-pressed` 不够，未选中的也必须显式 `false`，否则读屏器遇到「有的有有的没有」仍然读不出互斥关系。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
