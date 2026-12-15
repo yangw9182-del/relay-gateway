@@ -24843,6 +24843,103 @@ npm run build   9.31s
 - **`签到中心` 的两条同名不用改。** 侧栏导航与卡片按钮分属不同区域，读屏器在各自的上下文里读得出区别。
 - **唯一性在最内层解决。** 五个形态按钮不拼卡片标题，靠 `role="group"` 的分组名提供上下文；否则每个名字都会长到读不完。
 
+### 4.195 九个「复制路径」按钮共用一个名字，读屏器分不出复制的是哪条
+
+§4.194 修的是「卡片上的图标按钮」，这一节是同族缺陷的下一层：**名字有，但不唯一**。
+
+#### 4.195.1 探针：设置页接口清单里九个同名按钮
+
+设置页有一张默认收起的「接口清单」折叠卡（`epsOpen`），列出五协议融合后的 9 条兼容端点，每行末尾一颗 `btn-apple-ghost h-6 w-6 p-0` 的纯图标按钮，点它复制该行路径。
+
+实测（reload → 导航「设置与调试」→ 展开卡片）：
+
+```
+9 个按钮：title: "复制路径" / aria-label: null / class: "btn-apple-ghost h-6 w-6 p-0"
+逐行的 rowText：
+  POST /v1/chat/completions
+  POST /v1/responses
+  POST /v1/messages
+  POST /v1beta/models/:model:generateContent
+  POST /v1/completions
+  POST /v1/embeddings
+  POST /v1/rerank
+  GET  /v1/models
+  POST /<站点路径>/v1/chat/completions
+```
+
+九行文本各不相同（方法徽标 + `code` 路径 + 说明），但**按钮本身的可访问名全是同一个「复制路径」**。
+
+#### 4.195.2 根因：`title` 兼作可访问名的兜底
+
+按钮上没有 `aria-label`，也没有文本子节点（只有 `<Copy size={13} />`），于是按 HTML-AAM 的算法，可访问名退化到 `title` 属性。`title` 又是九行共用的字面量，所以九颗按钮在无障碍树上完全等价。
+
+这不是「无名字按钮」—— 历次 `noName: 0` 的扫描不会报，因为名字确实存在。它属于 **WCAG 2.4.6 / 1.3.1 的上下文缺失**：读屏器的按钮列表里连续九个「复制路径, 按钮」，用户只能靠上下文的行号猜。对一个「复制出路径去粘贴到配置里」的操件来说，猜错就是配置错。
+
+#### 4.195.3 改动
+
+唯一改动 `desktop/src/pages/Settings.tsx`（按钮 L1098-1112）：
+
+```tsx
+<button
+  type="button"
+  className="btn-apple-ghost h-6 w-6 p-0"
+  onClick={() => copyTxt(ep.p, '接口路径')}
+  title="复制路径"
+  /* §4.195：这排 9 个图标按钮原本共用 `title="复制路径"`，而 title
+     同时是可访问名的兜底 —— 读屏器的按钮列表里于是出现 9 个一模一样
+     的「复制路径 按钮」，逐条听下来分不出复制的是哪条端点（与 §4.194
+     同族）。可访问名补上方法与路径就唯一了；title 留给鼠标 tooltip。
+     路径本身偏长（`/v1beta/models/:model:generateContent` 有 38 字符），
+     但这里是逐个按钮朗读，宁长勿糊。 */
+  aria-label={`复制接口路径 ${ep.m} ${ep.p}`}
+>
+  <Copy size={13} />
+</button>
+```
+
+`ep` 是既有的行数据结构：`ep.m` 方法、`ep.p` 路径、`ep.h` 说明。名字里带上方法与路径就天然唯一（连 `POST /v1/...` 与 `POST /<站点路径>/v1/...` 这种同后缀的也分得开）。
+
+#### 4.195.4 三个权衡
+
+**① 为什么不在 `aria-label` 里用说明（`ep.h`）？** 说明是「OpenAI 对话（含 X-Aiwork-Model-Lock / co…）」「Anthropic Claude SDK（同步兼容 /messages & count_…）」这类长句，而且此刻就在按钮前面的可见文本里，读屏器逐行浏览时已经念过一遍。名字里再重复一遍只会拖长。
+
+**② 为什么不缩短成「复制」+ 靠位置区分？** 无障碍名就是给「不看位置」的场景用的（按 Tab 走、按按钮列表跳）。位置信息在那些场景里不存在。
+
+**③ 为什么保留 `title`？** `title` 是鼠标悬停 tooltip，九颗按钮的可见提示本来就该一样（都是「复制路径」）。`aria-label` 优先级高于 `title` 作为可访问名，两者并存不冲突。实测九个 `title` 全部仍是 `"复制路径"`。
+
+#### 4.195.5 实测
+
+```
+visibleButtons: 79 / noName: 0
+dupes: [ ["重试", 3] ]        ← 「复制路径 x9」已消失，只剩 §4.196 那条
+eps（九条可访问名，两两不同）:
+  复制接口路径 POST /v1/chat/completions
+  复制接口路径 POST /v1/responses
+  复制接口路径 POST /v1/messages
+  复制接口路径 POST /v1beta/models/:model:generateContent
+  复制接口路径 POST /v1/completions
+  复制接口路径 POST /v1/embeddings
+  复制接口路径 POST /v1/rerank
+  复制接口路径 GET /v1/models
+  复制接口路径 POST /<站点路径>/v1/chat/completions
+titleStill: 9 个全部仍是 "复制路径"
+```
+
+#### 4.195.6 门禁、构建与踩坑
+
+```
+chkcss.py   index.css 3042 行 / 145917 B / braces 286=286 / unclosed 0   （未改 CSS）
+chkbt.py    issues 0 / total lines 1922
+npx tsc     exit 0
+npm run build   9.48s
+  index-BrITfwOY.css   100802 B (100.80 kB)   ← 与上轮逐字节相同
+  index-DUmhiAc3.js    415.70 kB (gzip 129.53)  ← 上轮 index-Dl2aD53C.js 415.66（+0.04）
+```
+
+- **写含 `${}` 的 JSX 模板串必须读回核对。** 第一次落盘时 `edit` 写成了 ``aria-label={`复制接口路径 \${ep.m} \${ep.p}`}``（反斜杠转义 + 多一个 `}`），`tsc` 直接报八个语法错（TS1003 / TS1382 / TS17002 / TS1005 / TS1381 / TS1128 / TS1109）。修法是用 python 把 `chr(92)+chr(36)` 换成 `chr(36)`（两处），再 `tsc` 即 exit 0。**工具回显里的模板串不可信，落盘后一定要读回文件。**
+- **名字长不是问题，糊才是。** 最长一条 38 字符的路径被完整保留，因为这是「逐个朗读」的场景，不是在列表里扫读。
+- **`title` 不要顺手删。** 它不是冗余 —— 鼠标用户靠它，可访问名靠 `aria-label`，两条通道各自独立。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
