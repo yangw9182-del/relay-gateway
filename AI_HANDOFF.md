@@ -25731,6 +25731,176 @@ npm run build   6.47s
 - **`tsc` 能当审计工具用。** 把可选 prop 改成必填，等于让编译器把「谁漏了」全列出来 —— 比 `rg` 扫调用点可靠，因为它不会漏掉跨文件、跨别名、靠变量转发的情况。
 - **网关没起来时，行内控件验证不了。** 依赖后端数据才挂载的组件（账号行、站点行）在空态下 DOM 里根本不存在，扫出来的「零缺陷」是假阴性。这一轮就撞上了，只能靠类型 + 源码核对补位。
 
+### 4.202 图表是最后一块无名区：八张图，两种归属，各按渲染器的规矩补名
+
+前面五轮补名（§4.194 卡片图标、§4.195 复制按钮、§4.196 错误态、§4.199 表格、§4.201 开关）都在「DOM 里有个按钮/表格，忘了给它名字」。这一轮不同：图表**连元素都没有语义**，`<svg>` 和 `<canvas>` 对读屏是一块空白。所以探针不能按 aria-label 缺失来算，要先问「这东西该不该有名字」。
+
+#### 4.202.1 探针：`role="img"` 全仓零命中
+
+```bash
+rg -n 'role="img"' --glob '*.tsx' desktop/src     # 零命中
+rg -n '<title' --glob '*.tsx' desktop/src         # 零命中
+rg -c 'ResponsiveContainer' --glob '*.tsx' desktop/src
+# pages/Pool.tsx:3   pages/Logs.tsx:5   pages/Checkin.tsx:3
+```
+
+图表分两族，共 8 处：
+
+| 家族 | 位置 | 图形 | 名字 |
+|---|---|---|---|
+| recharts | `pages/Pool.tsx:341` | `<BarChart data={topCountries}>` | 出口地域与国家 Top 10 柱状图 |
+| recharts | `pages/Logs.tsx:253` | `<BarChart data={siteBars}>` | 站点成功率排行 Top 12 柱状图 |
+| recharts | `pages/Logs.tsx:370` | `<AreaChart data={trendData}>` | Token 消耗时间序列面积图 |
+| recharts | `pages/Checkin.tsx:686` | `<BarChart data={distributionData}>` | 当前清单状态分布柱状图 |
+| 自绘 svg | `components/overview/ModuleViews.tsx:94` | `ColumnView` 每根柱 | `${r.label} ${fmt(r.value)}` |
+| 自绘 svg | `components/overview/ModuleViews.tsx:221` | `LineView` 折线 | `${rows.length} 个数据点的面积趋势，峰值 ${fmt(max)}` |
+| 自绘 svg | `components/overview/ModuleViews.tsx:140` | `DonutView` 环形 | 隐藏（图例已念） |
+| 自绘 svg | `components/overview/HealthModule.tsx:56` | 健康度环 | 隐藏（覆盖层已念） |
+| canvas | `components/TimeChart.tsx:177` | uPlot | 由调用方传 `label` |
+
+排除的装饰性 svg：`Controls.tsx:69`（已有 `aria-hidden`）、`Controls.tsx:177`（12×12 勾选图标）、`ModuleShell.tsx:175`（`<GripVertical aria-hidden />`）。`components/overview/ModuleViews.tsx:5` 的注释写明「纯 SVG / 纯 CSS，不引任何图表库」，所以共享图元自己改一次，六个模块同时受益。
+
+#### 4.202.2 recharts：名字挂在 chart 组件上，不挂外层 div
+
+先读库源码，确认 prop 会不会落到 `<svg>`：
+
+```js
+// node_modules/recharts/lib/util/types.js
+export var SVGElementPropKeys = [ /* 304 项，含 'role', 'tabIndex', 'focusable' 与全套 'aria-*' */ ];
+// node_modules/recharts/lib/chart/generateCategoricalChart.js
+//   L1921  var attrs = filterProps(others, false);
+//   L1972  <Surface {...attrs} title={title} desc={desc} …>
+```
+
+`Surface` 把 attrs spread 到 `<svg>`。于是 `<BarChart role="img" aria-label="…">` 直接写在 chart 组件上即可。
+
+**第一版做错了，值得记下来。** 最初把 `role="img" aria-label="…"` 加在 `<ResponsiveContainer>` 外面的 `<div className="h-[190px]">` 上。这样确实能让读屏念出名字，但 `role="img"` 在无障碍树里是**叶子节点**：它内部的一切（图例、tooltip 触发区、坐标轴文字）全部被抹掉。名字换来了整张图的其它可读内容。改挂到 chart 组件后，名字落到 `<svg>` 上，div 里其它东西照旧可读。两处已改回单行 div。
+
+落盘形态（`pages/Pool.tsx`）：
+
+```tsx
+<div className="h-[190px]">
+  <ResponsiveContainer width="100%" height="100%">
+    {/* §4.202：图表此前对读屏是一块空白。recharts 会把 role / aria-label
+        经 filterProps 落到生成的 <svg> 上（SVGElementPropKeys 含全套 aria-*），
+        所以名字写在 chart 组件本身，而不是外面那层 div —— 挂 div 上会
+        把图例和 tooltip 一起从无障碍树里抹掉（role="img" 是叶子）。 */}
+    <BarChart
+      role="img"
+      aria-label="出口地域与国家 Top 10 柱状图"
+      data={topCountries}
+      margin={{ top: 6, right: 12, left: -14, bottom: 0 }}
+      barCategoryGap="24%"
+    >
+```
+
+`pages/Logs.tsx` 的 Token 卡还有一个额外判断：那张卡有 loading / error / empty 三个分支，只有真画图时才带名字 —— 名字跟着图走，不跟着卡片走。
+
+#### 4.202.3 自绘 SVG：数值在图形里才补名，数值在图形外就隐藏
+
+`ColumnView` 的柱子高度是纯 CSS（`style={{height: '${h}%'}}`），数值只存在于 `title` 属性里 —— 悬停才出、读屏永远不念。所以给**每根柱子**挂名字：
+
+```tsx
+{/* §4.202：柱高是纯 CSS，数值只存在于 title（悬停才出，读屏不念）。
+    role="img" + aria-label 让每根柱子在无障碍树里就是「名字 + 数值」，
+    于是图的数值第一次可被读出来。下面的标签条随之 aria-hidden：
+    否则同一组标签会被念两遍（一遍有数值、一遍没有）。 */}
+<div
+  role="img"
+  aria-label={`${r.label} ${fmt(r.value)}`}
+  className="w-full rounded-t-[4px] transition-[filter] group-hover/col:brightness-110"
+  style={{ height: `${h}%`, background: … }}
+  title={`${r.label} · ${fmt(r.value)}`}
+/>
+```
+
+下面那条标签条改成 `<div aria-hidden …>`。
+
+`DonutView` 和 `HealthModule` 的环形走**相反**方向：环旁边就有图例（每行 `{r.label} … {fmt(r.value)}`），环只画弧。给环起名会让读屏先念一遍摘要、再念一遍真数据，摘要不增加信息。所以 `<svg aria-hidden …>`。
+
+这就是这一轮唯一的方法论：**数值在图形里 → 给图形名字；数值在图形旁边 → 把图形隐藏。** 不是「所有 svg 一律 role="img"」。
+
+`LineView` 是第三种情形：下方一行只有首尾标签和峰值，缺「这是什么」，所以给 `<svg>` 补名字，名字里带峰值与点数（唯一能读出来的量）：
+
+```tsx
+<svg
+  /* §4.202：折线图下方那行只有首尾标签和峰值，缺了「这是什么」。
+     role="img" + 名字补上语义；名字里带上峰值与区间，因为这两个数
+     恰恰是这张图唯一能读出来的量。 */
+  role="img"
+  aria-label={`${rows.length} 个数据点的面积趋势，峰值 ${fmt(max)}`}
+  viewBox={`0 0 ${W} ${H}`}
+```
+
+#### 4.202.4 canvas：uPlot 是个空白盒子，名字只能由调用方给
+
+`components/TimeChart.tsx` 用 uPlot，uPlot 往 div 里塞 `<canvas>`。canvas 没有可访问内容，也没有子节点，名字只能挂容器。新增可选 `label` prop：
+
+```tsx
+/**
+ * §4.202：uPlot 往容器里塞 <canvas>，canvas 对读屏是一块空白 —— 既没有
+ * 子节点也没有文字。名字只能由调用方给（这里不知道自己在画什么），
+ * 所以做成可选 prop；不传就保持原状（role 也不加）。
+ */
+label?: string;
+
+return (
+  <div
+    ref={hostRef}
+    role={label ? 'img' : undefined}
+    aria-label={label}
+    className={className}
+    style={height ? { height } : undefined}
+  />
+);
+```
+
+唯一调用点 `components/overview/TrafficModule.tsx:107`：
+
+```tsx
+<TimeChart
+  timestamps={ts}
+  series={chartSeries}
+  maxPoints={600}
+  label={`请求吞吐趋势（${seriesWin} 分钟窗口，成功与失败双曲线）`}
+  className="h-full w-full"
+/>
+```
+
+`label` 是可选的，因为 `TimeChart` 是个通用组件：它自己不知道画的是什么，硬编码一个名字等于替调用方撒谎。这和 §4.201 把 `AppleSwitch` 的 `label` 改成必填**不矛盾** —— 开关的名字可以从它管的那个对象推出来，图的名字推不出来。
+
+#### 4.202.5 验证：这次只能靠源码 + 类型 + 构建
+
+网关 `127.0.0.1:8788` 没监听，所有页停在 loading / EmptyState，图表一个都不挂载。reload 之后逐页扫：
+
+```
+运行概览     [role="img"] 0 个   svg 152 个   canvas 0
+监控与流水   [role="img"] 0 个   svg  30 个   canvas 0
+签到中心     [role="img"] 0 个   svg  42 个   canvas 0
+代理出口池   [role="img"] 0 个   svg  32 个   canvas 0
+```
+
+**四页全 0 —— 扫不出任何东西，因为图根本没渲染。** 这个「零缺陷」是假阴性，不能当成通过。本轮的可信证据只有三条：
+
+```
+npx tsc --noEmit   exit 0
+   ← 顺带证明 recharts v2 的类型接受 role 与 aria-label（不接受会报错），
+     以及 TimeChart 新 label prop 在唯一调用点类型正确
+npm run build      9.08s
+chkcss.py          3042 行 / 145917 B / braces 286=286（本轮无 CSS 改动）
+chkbt.py           issues 0 / 1922 行
+```
+
+外加源码核对：`role="img"` 在 7 个文件里共 8 处落位正确、`aria-hidden` 4 处（ColumnView 标签条 + DonutView 环 + HealthModule 环 + 原有装饰），`chr(92)+chr(36)` 计数 0（模板串没被转义污染）。
+
+#### 4.202.6 踩坑
+
+- **`role="img"` 挂在容器上会吞掉容器里的所有内容。** 这是本轮唯一的返工。它的语义是「这个节点整体是一张图」，子树不再单独暴露。要下结论前先问：名字是为了让人知道这是什么，还是为了让人读不到里面的东西？前者挂到真正的图形元素上。
+- **`<canvas>` 和图表的补名方式不一样。** canvas 没有子节点，容器就是图形，role 该挂容器；`<svg>` 有子节点，role 该挂 svg 本身。同一个 `role="img"` 在两个位置含义完全不同。
+- **有图例的环不该补名，该隐藏。** 「给所有图形加 aria-label」是错的。图例已经把每个扇区的名字和数值念出来了，环再念一遍摘要只是噪音。判断标准是**数值在哪**：图形里 → 补名；图形旁 → 隐藏。
+- **可选 label 和必填 label 不冲突。** §4.201 把开关的 label 改必填，因为这轮把图表的 label 做成可选 —— 看起来矛盾。区别在信息可得性：开关管着哪个对象，组件上下文里就有；通用图表组件不知道自己在画什么，硬编码名字就是撒谎。
+- **零命中可能是假阴性。** 这次四页扫出 0 个 `[role="img"]`，看着像没生效，实际上是图没挂载。空态下扫 DOM 得出的「无缺陷」结论，必须配合「目标元素是否真的存在」一起看，否则会把没渲染当成没 bug。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
