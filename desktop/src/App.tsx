@@ -15,6 +15,7 @@ import { applyThemeAnimated, cycleNextTheme, initAppearance, type ThemeId } from
 import { focusTopModal, hasOpenModal } from './lib/modal-focus';
 import { applyMotionAttrs, getMotion, watchPageVisibility } from './lib/motion';
 import { installAutoTitle } from './lib/auto-title';
+import { documentTitleFor } from './lib/views';
 import { installFxIdle } from './lib/fx-idle';
 import { startPolling } from './lib/power';
 import type { SeriesBucket, StatsResponse, ViewKey } from './types';
@@ -208,6 +209,15 @@ export default function App() {
 
   // 悬浮才生成 title：全站被 truncate 吞掉的文本兜底可读（见 lib/auto-title.ts）
   useEffect(() => installAutoTitle(), []);
+
+  /* §4.200：窗口标题跟着视图走。
+     之前十二页标题全是 index.html 里静态那一句「Relay Gateway」——读屏器按
+     Insert+T、任务栏、窗口列表拿到的都是同一个字符串，切页之后没有任何办法
+     从标题判断自己在哪一页（WCAG 2.4.2 Page Titled）。名字表放在 lib/views.ts，
+     侧栏导航也用它，两处共用一份，以后加视图不会再出现 §4.197 那种漏配。 */
+  useEffect(() => {
+    document.title = documentTitleFor(view);
+  }, [view]);
 
   /* §4.153 视口外的卡停止呼吸（省合成层与每帧合成开销，见 lib/fx-idle.ts）。
      动效开关变化时要重装：关→开得重新挂观察者，开→关则要把已有的 idle 标记清掉。 */

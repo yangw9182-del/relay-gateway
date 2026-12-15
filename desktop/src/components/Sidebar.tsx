@@ -20,6 +20,7 @@ import { isTauri, openConfigDir, openExternalUrl } from '../lib/api';
 import { fmtCompact, fmtDur } from '../lib/format';
 import { resolveTheme, type ThemeId } from '../lib/themes';
 import { APP_VERSION_LABEL } from '../lib/version';
+import { VIEW_TITLE } from '../lib/views';
 import type { StatsResponse, ViewKey } from '../types';
 
 interface SidebarProps {
@@ -33,24 +34,23 @@ interface SidebarProps {
 
 const GROUPS: {
   title: string;
-  items: { key: ViewKey; label: string; icon: typeof LayoutDashboard; badge?: (s: StatsResponse) => string }[];
+  items: { key: ViewKey; icon: typeof LayoutDashboard; badge?: (s: StatsResponse) => string }[];
 }[] = [
   {
     title: '控制中心',
     items: [
-      { key: 'overview', label: '运行概览', icon: LayoutDashboard },
-      { key: 'groups', label: '接入站点', icon: Server, badge: (s) => fmtCompact(s.totals?.groups_alive || 0) },
-      { key: 'accounts', label: '账号运维', icon: Users, badge: (s) => fmtCompact(s.totals?.accounts || 0) },
-      { key: 'subscriptions', label: '登录反代', icon: KeyRound },
-      { key: 'clients', label: '接入客户端', icon: Plug },
-      { key: 'models', label: '可用模型', icon: Cpu, badge: (s) => fmtCompact(s.totals?.models || 0) },
+      { key: 'overview', icon: LayoutDashboard },
+      { key: 'groups', icon: Server, badge: (s) => fmtCompact(s.totals?.groups_alive || 0) },
+      { key: 'accounts', icon: Users, badge: (s) => fmtCompact(s.totals?.accounts || 0) },
+      { key: 'subscriptions', icon: KeyRound },
+      { key: 'clients', icon: Plug },
+      { key: 'models', icon: Cpu, badge: (s) => fmtCompact(s.totals?.models || 0) },
       {
         key: 'logs',
-        label: '监控与流水',
         icon: ListOrdered,
         badge: (s) => fmtCompact((s.req?.ok || 0) + (s.req?.fail || 0)),
       },
-      { key: 'callhistory', label: '调用历史', icon: History },
+      { key: 'callhistory', icon: History },
     ],
   },
   {
@@ -58,17 +58,16 @@ const GROUPS: {
     items: [
       {
         key: 'checkin',
-        label: '签到中心',
         icon: CalendarCheck,
         badge: (s) => (s.checkin?.running ? '执行中' : fmtCompact(s.checkin?.ok_today || 0)),
       },
-      { key: 'pool', label: '代理出口池', icon: Globe, badge: (s) => fmtCompact(s.pool?.alive || 0) },
-      { key: 'ecosystem', label: '生态与账本', icon: Layers },
+      { key: 'pool', icon: Globe, badge: (s) => fmtCompact(s.pool?.alive || 0) },
+      { key: 'ecosystem', icon: Layers },
     ],
   },
   {
     title: '系统',
-    items: [{ key: 'settings', label: '设置与调试', icon: SlidersHorizontal }],
+    items: [{ key: 'settings', icon: SlidersHorizontal }],
   },
 ];
 
@@ -201,7 +200,7 @@ export function Sidebar({ view, onSelect, stats, listen, themeId, onCycleTheme }
                       strokeWidth={active ? 2.1 : 1.8}
                       className={`shrink-0 transition-[color,background-color,border-color,opacity,box-shadow,transform] ${active ? 'text-sky-500 dark:text-sky-400' : 'opacity-80 group-hover:opacity-100'}`}
                     />
-                    <span className="flex-1 truncate">{it.label}</span>
+                    <span className="flex-1 truncate">{VIEW_TITLE[it.key]}</span>
                     {badge !== '' && (
                       <span
                         className={`tabular-nums rounded-full px-1.5 py-0.5 text-[10.5px] font-medium ${
