@@ -25332,6 +25332,139 @@ npm run build   7.20s
 - **`role="option"` 放在 button 上不会破坏 Tab 陷阱**。`useModalFocus` 的 `FOCUSABLE` 选择器是 `button:not([disabled])`，不看角色；`role` 只改语义不改行为。
 - **不要把焦点移进列表**。移了之后输入框收不到按键，得给每行重挂一套键盘处理 —— 那是另一个组件的量级，而且用户没法接着打字。
 
+### 4.199 十四张表格全部匿名：读屏器的表格列表里分不出谁是谁
+
+这是「名字缺失 / 不唯一」这一族的第四次收网。前三次分别是卡片图标按钮（§4.194）、接口路径复制（§4.195）、错误态重试（§4.196），一次比一次隐蔽；这一次连名字都没有。
+
+#### 4.199.1 探针：`<caption>` 全仓零命中
+
+```bash
+rg -n '<caption' --glob '*.tsx'      # 零命中
+rg -o 'scope="(col|row)"' --glob '*.tsx'   # 零命中
+rg -n 'aria-sort'  --glob '*.tsx'    # 零命中
+rg -n 'sortKey|sortDir|sortAsc|<th[^>]*onClick'  # 零命中
+```
+
+十四个 `<table>` 逐个读实，全部没有 `aria-label` / `aria-labelledby` / `<caption>`：
+
+| 文件:行 | 字号 | 所在区域 | 补的名字 |
+|---|---|---|---|
+| `pages/Settings.tsx:645` | 11.5px | 「安全、鉴权与分级子 Key」卡内，`max-h-[190px]` 滚动条里 | 子 Key 清单 |
+| `pages/Checkin.tsx:758` | 12px | h3「本轮签到流水」 | 本轮签到流水 |
+| `pages/Checkin.tsx:842` | 12.5px | h3「需人工过码站点」 | 需人工过码站点 |
+| `pages/Checkin.tsx:938` | 12.5px | h3「签到站点清单」 | 签到站点清单 |
+| `pages/Pool.tsx:381` | 12.5px | h3「冷却中出口」 | 冷却中出口 |
+| `pages/Pool.tsx:486` | 12px | 「批量实测结果」，`max-h-[180px]` | 批量实测结果 |
+| `pages/Pool.tsx:528` | 12.5px | 主卡 h3「活跃出口节点与 URL 穿透实测」 | 代理池样本 |
+| `pages/Accounts.tsx:342` | 12.5px | 账号池列表卡 | 账号池 |
+| `pages/Models.tsx:184` | 12.5px | 模型清单卡 | 模型清单 |
+| `pages/Logs.tsx:316` | 12.5px | h3「站点 × 模型成功率明细」 | 站点 × 模型成功率明细 |
+| `pages/Ecosystem.tsx:883` | 11.5px | h3「最近 50 条明细（含请求上下文）」 | 最近 50 条账本明细 |
+| `pages/Groups.tsx:238` | 12.5px | 站点列表卡 | 站点列表 |
+| `components/CallsTable.tsx:68` | 12px | **被三处复用** | `{label}`（由调用方给） |
+| `components/AdvancedPanels.tsx:840` | 11px | `RoutingExplainCard` 的路由打分预览 | 路由打分预览 |
+
+顺带排除了两个诱人的方向：
+
+- **`aria-sort` 用不上。** 全站没有任何可点击排序表头 —— 没有 `sortKey` / `sortDir` / `sortAsc`，也没有一个 `<th onClick>`。没有排序功能就没什么可描述的，硬加 `aria-sort="none"` 反而是在骗读屏器。
+- **`<th scope>` 不值得做。** 十四个表一个 `scope` 都没有，但 HTML5 的默认作用域算法在 `<thead>` 内本来就把列头算作 column scope，NVDA / JAWS / VoiceOver 都按这个推断。补它是修饰，不是修缺陷。
+
+#### 4.199.2 为什么用 `aria-label` 而不是 `<caption>`
+
+`<caption>` 是表格命名的正统做法，但这里有三个具体理由选 `aria-label`：
+
+1. **这些表都住在滚动容器里。** 十一张的父级是 `div.max-h-[Npx].overflow-auto`，`Pool.tsx:486` 那张还带 `rounded-lg.border.bg-surface`。`<caption>` 会成为一个新行盒，在 `overflow-auto` 里跟着滚动，而表头是 `sticky top-0` 的 —— 名字会先滚出去。
+2. **`<caption>` 要 `sr-only` 之类的手段藏起来**，等于为了不可见的东西引入一个新类名，还要过一遍「四态 + 主题 + 对比度」的检查。`aria-label` 不需要任何 CSS。
+3. **组件复用时 `aria-label` 能靠 prop 传**。`<caption>{label}</caption>` 也行，但同样要处理没有 label 时的空节点。
+
+#### 4.199.3 改动
+
+十三处静态标签直接写在 `<table>` 上，例如：
+
+```tsx
+{/* §4.199：这张表原来没有任何可访问名 —— 读屏器的表格列表里
+    它与另外十三张表一样都叫「表格」，分不出是签到流水还是站点清单。 */}
+<table className="w-full border-collapse text-[12px]" aria-label="本轮签到流水">
+```
+
+`Settings.tsx` 那处在 `<table>` 上方补了五行注释，说明它藏在 `keysPhase` 分支的 `max-h-[190px]` 容器里、只有在子 Key 读到之后才挂载。
+
+`CallsTable` 是唯一需要动接口的：
+
+```tsx
+export function CallsTable({
+  rows,
+  compact = false,
+  onInspectSite,
+  /** §4.199：同一个组件被三处复用（调用流水 / 调用历史 / 最近调用），
+   *  表格的可访问名必须由调用方给 —— 在组件里写死一个名字，等于把这个
+   *  缺陷原样复制到另外两个页面。 */
+  label,
+}: {
+  rows: Row[];
+  compact?: boolean;
+  onInspectSite?: (site: string) => void;
+  label?: string;
+}) {
+```
+
+```tsx
+<table className="w-full border-collapse text-[12px]" aria-label={label}>
+```
+
+三处调用点各自认领名字：
+
+```tsx
+// pages/Logs.tsx:543
+<CallsTable label="调用流水" rows={filteredCalls} />
+
+// pages/CallHistory.tsx:445
+<CallsTable
+  label="调用历史"
+  rows={tableRows}
+  …
+
+// components/overview/CallsModule.tsx:59
+<CallsTable label="最近调用" rows={calls} compact onInspectSite={onInspect} />
+```
+
+#### 4.199.4 实测：这次没能在浏览器里验
+
+reload 之后逐页真实导航十二页，**每一页的 `document.querySelectorAll('table').length` 都是 0**。
+
+原因不在代码：本地网关 `127.0.0.1:8788` 没有监听，所有页面都停在 loading 或空态分支上（「监控与流水」页的 innerText 里是「正在汇总矩阵数据…」和「当前窗口暂无站点统计」）。**这些表格只在有数据时才挂载** —— `probeRows.length > 0 &&`、`!rows.length ? <EmptyState/> : <table>`，一个都进不去。
+
+于是改用源码侧核对：
+
+```
+13 个静态 aria-label + 1 个 aria-label={label}
+dupes: []                        ← 十四个名字两两不同
+backslash-dollar count: 0        ← 无模板串转义残留
+```
+
+加上 `npx tsc --noEmit` exit 0 与生产构建通过，三样合起来能保证属性确实落到了 JSX 上；但「读屏器实际读出来是什么」这一步我没有做，也不假装做了。等网关起着的时候，`document.querySelectorAll('table')` 逐个读 `aria-label` 就能补上这一步。
+
+#### 4.199.5 门禁与构建
+
+```
+chkcss.py   index.css 3042 行 / 145917 B / braces 286=286 / unclosed 0   （未改 CSS）
+chkbt.py    issues 0 / total lines 1922                                   （未变）
+npx tsc     exit 0
+npm run build   6.75s
+  index-BrITfwOY.css   100.80 kB (100802 B)   ← 与上轮逐字节相同
+  index-q7tiBpeN.js    416.66 kB (gzip 129.91)  ← 上轮 index-B_xyISkm.js 416.31（+0.35）
+```
+
+十二个文件的 `LastWriteTime` 都已刷新。
+
+#### 4.199.6 踩坑
+
+- **表格只在有数据时才挂载。** 想验表格的可访问性，必须先把网关跑起来（或注入假数据）；空态下 DOM 里连 `<table>` 都没有，扫出来的「零缺陷」是假的。
+- **`aria-sort` 是陷阱项。** 看到「表格 + 表头」就想去补 `aria-sort`，但全站根本没有排序功能。加 `aria-sort="none"` 是在描述一个不存在的交互。
+- **`<th scope>` 也是陷阱项。** 零命中看起来刺眼，但 HTML5 的默认作用域已经覆盖了 `<thead>` 内的列头，补它不改变任何读屏器的输出。
+- **复用的组件不能写死名字。** `CallsTable` 若在组件内部写 `aria-label="调用流水"`，调用历史页与首页的「最近调用」卡就会一起被叫成「调用流水」—— 修一个缺陷造出两个新缺陷。名字必须从调用方传。
+- **按行号改文件比 `edit` 稳。** 这一轮十四处改动全走 python 脚本（读文件 → 从后往前按行号替换 → 写回 `newline=''`）。原因是模板串与 JSX 属性走过 `edit` 时会被转义：之前有 `\${ep.m}` 与多出一个 `}` 的事故，一次报八个 TS 语法错。改完仍然要数 `chr(92)+chr(36)` 应为 0。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
