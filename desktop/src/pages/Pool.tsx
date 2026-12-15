@@ -216,7 +216,11 @@ export function PoolPage({
           <p className="text-[12px] text-muted">HTTP/SOCKS 自动适配 · 地区分布与延迟测速管理</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center gap-1.5 rounded-[10px] border border-hairline bg-surface px-2.5 py-1 text-[12px]">
+          {/* §4.212：这个内联控件是页头里唯一手写尺寸的输入组，原来 `py-1 text-[12px]`
+              （4+4+18+1.6 = 27.6px），比同行的 `btn-apple-secondary`（32.35px）矮 4.75px，
+              视觉上像被压扁了。改成 `py-1.5 text-[12.5px]`（6+6+18.75+1.6 = 32.35px），
+              与两个邻居的 top/bottom 完全对齐，不硬编码高度。 */}
+          <div className="flex items-center gap-1.5 rounded-[10px] border border-hairline bg-surface px-2.5 py-1.5 text-[12.5px]">
             <span className="text-muted">国内目标</span>
             <input
               aria-label="国内目标出口数量"

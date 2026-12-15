@@ -1058,13 +1058,21 @@ html[data-fx='off'] .rg-toast {
    * 属性集合手动列全而不是用 `transition-all`：all 会把 layout 属性也带上，
    * 一旦哪个按钮的 hover 将来加了 padding/margin 就会抖。
    * 时长仍是 150ms（微交互 100–200ms 档），`active:scale` 的 transform
-   * 过渡照旧由这条覆盖，按下反馈不变。 */
+   * 过渡照旧由这条覆盖，按下反馈不变。
+   *
+   * §4.212：这 5 个类里只有 secondary 声明了 `border border-hairline`，其余四个
+   * 一个 border 都没有。`box-sizing: border-box` 下 padding 相同，于是 secondary
+   * 比 primary/accent/danger 各高 1.6px（0.8px × 2 @ dpr 1.25）——实测
+   * primary 30.75 / secondary 32.35。同一行里混排时会歪 1.6px，全站 4 处：
+   * 接入站点「拉取 /v1/models + 批量导入 Key」、签到中心两处、代理出口池
+   * 「拉取新出口 + 测速验证」。修法是给缺 border 的三个类补一条透明的，
+   * 盒子模型对齐而视觉零变化；ghost 是 26px 小号设计，不补。 */
   .btn-apple-primary {
-    @apply inline-flex shrink-0 select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-[10px] bg-zinc-900 px-3.5 py-1.5 text-[12.5px] font-semibold text-white shadow-[0_1px_2px_rgba(0,0,0,0.18),inset_0_1px_0_rgba(255,255,255,0.14)] transition-[color,background-color,border-color,box-shadow,transform] duration-150 hover:bg-zinc-800 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 dark:bg-sky-400 dark:text-zinc-950 dark:hover:bg-sky-300;
+    @apply inline-flex shrink-0 select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-[10px] border border-transparent bg-zinc-900 px-3.5 py-1.5 text-[12.5px] font-semibold text-white shadow-[0_1px_2px_rgba(0,0,0,0.18),inset_0_1px_0_rgba(255,255,255,0.14)] transition-[color,background-color,border-color,box-shadow,transform] duration-150 hover:bg-zinc-800 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 dark:bg-sky-400 dark:text-zinc-950 dark:hover:bg-sky-300;
   }
 
   .btn-apple-accent {
-    @apply inline-flex shrink-0 select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-[10px] bg-gradient-to-b from-sky-500 to-sky-600 px-3.5 py-1.5 text-[12.5px] font-semibold text-white shadow-[0_2px_8px_rgba(14,165,233,0.32),inset_0_1px_0_rgba(255,255,255,0.25)] transition-[color,background-color,border-color,box-shadow,filter,transform] duration-150 hover:brightness-105 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45;
+    @apply inline-flex shrink-0 select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-[10px] border border-transparent bg-gradient-to-b from-sky-500 to-sky-600 px-3.5 py-1.5 text-[12.5px] font-semibold text-white shadow-[0_2px_8px_rgba(14,165,233,0.32),inset_0_1px_0_rgba(255,255,255,0.25)] transition-[color,background-color,border-color,box-shadow,filter,transform] duration-150 hover:brightness-105 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45;
   }
 
   .btn-apple-secondary {
@@ -1076,7 +1084,7 @@ html[data-fx='off'] .rg-toast {
   }
 
   .btn-apple-danger {
-    @apply inline-flex shrink-0 select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-[10px] bg-rose-500/[0.12] px-3 py-1.5 text-[12.5px] font-medium text-rose-600 transition-[color,background-color,border-color,box-shadow,transform] duration-150 hover:bg-rose-500/20 active:scale-[0.97] dark:bg-rose-500/20 dark:text-rose-400;
+    @apply inline-flex shrink-0 select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-[10px] border border-transparent bg-rose-500/[0.12] px-3 py-1.5 text-[12.5px] font-medium text-rose-600 transition-[color,background-color,border-color,box-shadow,transform] duration-150 hover:bg-rose-500/20 active:scale-[0.97] dark:bg-rose-500/20 dark:text-rose-400;
   }
 }
 
