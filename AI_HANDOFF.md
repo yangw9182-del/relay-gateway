@@ -18560,6 +18560,273 @@ cs.transitionProperty === 'all' && cs.transitionDuration !== '0s'
 6. **程序化操作测不出用户态**：`:focus-visible`、`:hover`、`:active` 都必须用真实输入
    （`browser.press` / `dispatchEvent` 配合状态，或真鼠标）才能触发，`el.focus()` 不行。
 
+## 4.155 一个被 `both` 钉死的入场动画，和两个「看起来在用」的死类
+
+上一节（4.154）修的是指针类动效不听开关。这一节的两件事都来自**同一个疑问**：
+「这条 CSS 到底有没有在起作用？」
+
+第一件事的答案是「起作用，而且起反作用」—— `.fx-stagger` 的
+`animation-fill-mode: both` 把一张屏幕外的卡片**永久钉在可见状态**，
+顺带把「滚动到眼前才浮现」这件事整个吞掉了。
+第二件事的答案是「这两个类根本没人用，只是白占字节」。
+
+两件事都不是审美问题：一个是**动效互相打架**（用户说「动效没体现出来」的又一层原因），
+一个是**死代码**（用户说的「优化框架」）。
+
+#### 4.155.1 `fill-mode: both` 把屏下的卡永久点亮
+
+`.fx-stagger` 原文（`index.css` 原 L1213-1221）：
+
+```css
+.fx-stagger {
+  animation: fxStaggerIn 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+html[data-reduce-motion='1'] .fx-stagger,
+html[data-power-save='1'] .fx-stagger {
+  animation: none;
+}
+```
+
+`fxStaggerIn` 是 `from { opacity: 0; transform: translateY(8px) }` →
+`to { opacity: 1; transform: none }` 的 240ms 入场动画。
+
+`fill-mode: both` 的意思是：**动画开始前套用 `from`，结束后永久保留 `to`**。
+240ms 之后，这条规则仍然在往元素上压 `opacity: 1; transform: none`，
+而且是动画属性（animation 的权重高于普通声明）。
+
+这就撞上了滚动揭示的约定：`.fx-scrollReveal.fx-pre` 会把**还没进过视口**的卡
+压成 `opacity: 0; translate: 0 10px`，等它进屏再撤掉这个类，让卡浮上来。
+如果同一张卡上还有 `.fx-stagger`，`both` 的 `to` 帧会**盖住**那个 `opacity: 0` ——
+卡片在屏下就已经是全亮的，滚到眼前时**什么也不会发生**。
+
+实测（probe，给一张带 `.fx-pre` 的屏下卡临时加 `.fx-stagger`）：
+
+```
+fill: both
+  @30ms   opacity 0     translate 0px 8px
+  @430ms  opacity 1.00  translate none        ← 永久可见，scrollReveal 被吞
+```
+
+改成默认 fill-mode（`none`，即不写）后：
+
+```
+屏下卡（有 fx-pre）
+  base    opacity 0     translate 0px 10px    ← 停在揭示前的位置
+  @60ms   opacity 0.691 translate 0px 2.47px  ← 只是 stagger 自己的 240ms 在跑
+  @480ms  opacity 0.000 translate 0px 10px    ← 正确「回落」，交还给 scrollReveal
+
+视口内的卡（无 fx-pre）
+  @60ms   opacity 0       translate 0px 8px
+  @480ms  opacity 1.000   translate none      ← 终点就是自然值，不会回退
+```
+
+关键在第二段：`fill-mode: none` 跑完之后动画**不再施加任何样式**，
+元素回到 CSS 里的自然值 —— 对屏下卡来说自然值就是 `opacity: 0`（来自 `fx-pre`），
+所以它乖乖停在屏下，等 IntersectionObserver 来揭示。
+对已在视口内的卡，自然值就是 `opacity: 1`，所以看不出任何差别。
+
+也就是说：**去掉 `both` 之后，行为对两类卡都是对的，而 `both` 只对「已经可见」那一类对。**
+
+顺带说清楚为什么这里一开始会写 `both`：入场动画最常见的写法就是
+「`from` 先压住、`both` 保证不闪一下」。但它只在
+**「元素初始就可见、动画一挂上就开跑」**这一种场景下成立。
+一旦这个类可能挂在「初始应该隐藏」的元素上，`both` 就会变成「强制点亮」。
+全站唯一允许 `both` 的地方是 `Overview.tsx` 的 `rgEnter`（L831-861），
+那里是整页的首屏入场、元素本来就该可见，语义是对的。
+
+#### 4.155.2 四态兜底原来只覆盖了两态
+
+同一个规则块的兜底只有两条：
+
+```css
+html[data-reduce-motion='1'] .fx-stagger,
+html[data-power-save='1'] .fx-stagger { animation: none; }
+```
+
+四态里有四个开关（`data-reduce-motion` / `data-power-save` / `data-fx='off'` / `data-hidden`），
+这里漏了后两个。也就是说：用户把动效总开关关掉（`fx='off'`）时，
+`.fx-stagger` 仍然会跑一遍 240ms；窗口隐藏时也一样。
+
+补成四条之后实测：
+
+```
+base          name=fxStaggerIn  running=1
+data-fx=off   name=none         running=0
+powerSave     name=none         running=0
+reduceMotion  name=none         running=0
+hidden        name=none         running=0
+计算值 fill=none  duration=0.24s  name=fxStaggerIn   ← 常态下动画本身还在
+```
+
+注意「四态下 `running=0`」并不代表常态也被关掉了 —— 最后一行的计算值证明
+常态下 `fxStaggerIn` 仍然挂着、`fill` 是 `none`、时长仍是 240ms。
+
+#### 4.155.3 判死代码不能只看字面量：`fx-${id}` 是拼出来的
+
+这一节第二个改动是删掉两个「全站无人引用」的类。但在删之前必须先排除一件事：
+**这个类名是不是被模板串拼出来的？**
+
+上一轮写的 `scan_deadcss.py` 报「57 个自定义类里 11 个未被 TS/TSX 引用」，
+其中 9 个是**脚本误判**。原因是效果类名根本不是字面量：
+
+```ts
+// lib/motion.ts L254-266（节选）
+export function fxClasses(fx: string[]): string {
+  const out: string[] = [];
+  for (const id of fx) {
+    if (SKIP_CLASS.includes(id)) continue;   // tilt / countUp / magnetic / marquee / parallax
+    out.push(`fx-${id}`);
+  }
+  return out.join(' ');
+}
+```
+
+`FX_DEFS`（L48-65）一共 **16 个效果**：spotlight / scrollReveal / borderBeam /
+magnetic / scrolltelling / tilt / textScramble / shimmer / parallax / countUp /
+hoverLift / typewriter / stagger / marquee / spring / easing。
+
+`fxClasses` 把 id 拼成 `fx-${id}`，其中 5 个由 JS 实现、不生成类名（`SKIP_CLASS`）。
+所以 `fx-stagger` / `fx-hoverLift` / `fx-easing` / `fx-spring` / `fx-shimmer` /
+`fx-borderBeam` / `fx-scrolltelling` / `fx-spotlight` / `fx-parallax` **全都是在用的**，
+源码里却一个 `fx-hoverLift` 字面量都搜不到。
+
+`.fx-parallax .fx-bg` 还有 JS 直接写入的 `--fx-py`
+（`FxCard.tsx` L267-298，`hasParallax = fx.includes('parallax')` L144）—— 更证明它是活的。
+
+**结论：凡是「类名由 id 拼接」的设计，字面量扫描的否定结论一律不可采信。**
+必须先读拼接函数、把 id 全集找出来，再逐个比对。
+
+#### 4.155.4 真正没人用的两个类
+
+排除掉模板串那条路之后，剩下两个确实是死代码：
+
+**`apple-card-hover`**（原 L687-689）：
+
+```css
+.apple-card-hover { @apply apple-card hover:-translate-y-0.5 hover:shadow-soft-lg; }
+```
+
+全仓 `rg`（TS/TSX/Rust/HTML）零引用，只有这一处定义。
+`AI_HANDOFF.md` 里出现的几次是 §4.151 的文档文字，不是代码引用。
+真正需要「悬停上浮」的 `StatCard` 是在 TSX 里直接写
+`hover:-translate-y-0.5 hover:shadow-soft-lg`（`components/Controls.tsx:278`）。
+
+**`rg-fill-body-sm`**（原 L807-812）：
+
+```css
+.rg-fill > .rg-fill-body-sm { flex: 1 1 0%; min-height: 96px; max-height: none; overflow: auto; }
+```
+
+零引用。5 个页面用的是 `.rg-fill-body`（Models:176 / Logs:537 / Groups:227 /
+CallHistory:439 / Accounts:334）。这是早期「小号表格卡」的遗留分支，
+`min-height: 96px` 从来没生效过一次。
+
+为什么这两个一定要删而不是留着：`@layer components` 里的手写规则
+**不受 Tailwind 的 content 扫描裁剪**，写了就一定进产物。它们不是「可能被摇掉的代码」，
+是实打实白占字节、且会误导后来人以为「有个现成的 hover 上浮类可用」。
+
+删的时候原地各留几行注释，写清楚「这里原来是什么、为什么删、要这个效果该写什么」，
+避免下一个 AI 又照着旧文档把它加回来。
+
+#### 4.155.5 验收与门禁
+
+12 页卡片健康扫描（新构建后，每页数 `.apple-card` 的高度 / 透明度 / 两个死类的残留）：
+
+```
+p0 首页 cards=19 / p1 2 / p2 5 / p3 0 / p4 0 / p5 1 / p6 6
+p7 3 / p8 9 / p9 8 / p10 2 / p11 8
+
+每页  zero(高度<4px)=0   invisible(opacity<0.9)=0
+      apple-card-hover=0  rg-fill-body-sm=0
+bad: none
+```
+
+四态回归（首页，无限动画计数）：
+
+```
+base running=13 → powerSave 0 → restore 13 → reduceMotion 0
+→ fxOff 0 → hidden 0 → 最终 restore 13
+[data-fx-idle] = 8        ← §4.153 的视口外暂停仍在工作
+```
+
+`reduce-motion` 对过渡时长的压制也没被破坏：
+
+```
+before   btn 0.16s / select 0.15s
+during   双双 1e-06s
+after    btn 回 0.16s
+```
+
+滚动与揭示：
+
+```
+scrollTop 0    → fx-pre 剩 10 张
+scrollTop 1200 → 剩 2 张
+scrollTop 1800 → 剩 0 张（已 unobserve，符合设计）
+回到 0         → 剩 0 张
+14 个 .fx-layer 里 opacity < 0.5 的 = 0
+```
+
+首页 14 个 `.react-grid-item` 高度（确认没有塌陷或异常拉伸）：
+
+```
+180 180 370 370 408 408 294 294 332 332 332 218 294 294
+```
+
+门禁与产物：
+
+```
+npx tsc --noEmit    TSC_EXIT=0
+python chkbt.py     css block lines 77 .. 868 / issues 0 / total lines 1636
+python chkcss.py    lines 2587  bytes 117142  open 270 = close 270
+                    unclosed comments 0  max depth>3 lines: 0
+npm run build       2255 modules / 5.31s
+  dist/assets/index-jHBiot8n.css   95.55 kB (97,843 B) gzip 17.86   ← §4.154 是 95.57 kB
+  dist/assets/index-CLI8ZBe4.js   404.90 kB (444,134 B) gzip 124.33 ← 与 §4.154 一致（没碰 TS）
+  charts-gwSLcibD.js 449.09 / grid-CDLrhezW.js 211.66
+  icons-8j5qoTXu.js 42.51 / react-Ds1kSPb0.js 0.06
+```
+
+产物 grep（比体积更可信的判据）：
+
+```
+apple-card-hover  → 0     ← 删净
+rg-fill-body-sm   → 0     ← 删净
+rg-fill-body      → 1     ← 在用的那个还在
+fx-stagger        → 5     ← 规则本身还在，且 .fx-stagger{animation:fxStaggerIn .24s
+                            cubic-bezier(.22,1,.36,1)} 里已经没有 both
+```
+
+CSS 从 95.57 降到 95.55 kB，只少了 0.02 kB —— 两个死类本身很小，
+**这个数字本身就说明「删死代码」的收益不在体积，而在不再误导**。
+真正值得记的是那条 `both` 的修复：它不改任何体积，却修好了一整类卡的进场。
+所以「CSS 体积变了多少」永远不能当作「这节修得值不值」的依据。
+
+### 方法论
+
+1. **`animation-fill-mode: both` 是一颗定时炸弹**。它只在「元素初始就该可见」时正确。
+   任何可能挂到「本该先隐藏、等条件再出现」的元素上的动画，一律用默认 `none`。
+   判据：如果去掉 `both` 之后元素在动画结束时会掉回一个非终态的值（`opacity: 0`），
+   说明这个元素本来就该停在那，`both` 是在强行改它的语义。
+2. **动效互相打架是一个独立的缺陷类别**。「没动效」除了「没写」「属性对不上」
+   （4.151）、「开关没被读」（4.154），还有第四种：**写了，但被另一个动效的
+   fill 帧压住了**。这类缺陷在 DOM 扫描里完全看不出来 —— 类名都在、规则都在、
+   `getAnimations()` 里也都活着，只有实际逐帧采样才看得到终点值不对。
+3. **四态兜底要按「开关总数」核对，不按「见过的」核对**。`fx-stagger` 的兜底只写了
+   reduce-motion 与 power-save，漏 fx=off 与 hidden，是因为写的时候只想到
+   「这两个是会耗电的」。正确做法是拿四态清单逐条打勾，不是凭印象补。
+4. **死代码判定的第一步是找拼接函数**。`fx-${id}` 这种写法让所有字面量扫描失效。
+   先读 `FX_DEFS` / `fxClasses` / `SKIP_CLASS`，拿到 id 全集再比对，
+   否则会把 9 个活的效果类当成死代码删掉 —— 那种删除没有任何报错，只会在
+   用户打开某个动效时突然什么都不动。
+5. **`@layer components` 里的手写 CSS 不会被 Tailwind 摇掉**。这是它和
+   utility 类的关键区别：utility 类没被扫描到就不生成，手写规则写了就进包。
+   所以死代码清理主要战场就是这一层。
+6. **体积不是价值指标**。这节 CSS 只减 0.02 kB，但修掉的是一个让整类卡「进场消失」
+   的真缺陷。写文档时要把「不值得用体积衡量」这件事说清楚，
+   否则下一轮又会有人拿体积去挑活儿干。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
