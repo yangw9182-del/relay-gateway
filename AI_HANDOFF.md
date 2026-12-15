@@ -19138,6 +19138,190 @@ npm run build       2255 modules / 4.96s
 5. **量尺子前先确认你量的元素是对的。** 「第一个 `span[aria-hidden]`」拿到了 2px 竖条，
    差点得出「滑块不动」的错误结论 —— 按尺寸或类名过滤，别按顺序取。
 
+## 4.158 视口之外还有三样东西在跑：边框流光、流光扫过、Hero 呼吸环
+
+§4.153 给「卡片呼吸环」做了视口外暂停，§4.157 又补上了 Hero 极光。两节都做完之后，
+我以为这类活已经扫干净了。这一节是把动效集开到**全部 16 个效果**再测一次，结果发现
+还有三类装饰动画根本没被 `data-fx-idle` 管到 —— 而且它们平时看不出来，
+因为**默认动效集里根本没有 borderBeam 和 shimmer**，只有用户手动开了才会出现。
+
+这说明一件事：**只在默认配置下验收「功耗是否正常」是不够的**。
+用户真正会开到全量时，屏幕上跑的东西比默认多一倍。
+
+#### 4.158.1 立项实测：全量动效集下 14 条动画在视口上方 750~1530px 处照跑
+
+把 `localStorage['rg.motion.v1']` 写成 `defaults` 含全部 16 个效果再 reload，
+`.fx-layer` 的类名变成 `fx-layer fx-hoverLift fx-easing fx-scrollReveal fx-spotlight
+fx-borderBeam fx-textScramble fx-shimmer fx-stagger fx-spring …`。
+
+首页滚到最底（`scrollTop = scrollHeight`），数无限动画：
+
+```
+running 37 条，其中 14 条的宿主在视口上方 750 ~ 1530px：
+  fxBeam    × 7   .fx-borderBeam .fx-deco::before   4.5s  linear   infinite
+  fxShimmer × 7   .fx-shimmer    .fx-deco::after    5.5s  ease-in  infinite
+```
+
+三类问题的性质完全不同，值得分开说：
+
+| 动画 | 宿主 | 为什么 §4.153 没管到 |
+|---|---|---|
+| `fxBeam` 4.5s | `.fx-borderBeam .fx-deco::before` | 挂在 `.fx-deco` 的 `::before`，不是 `.fx-body::after` |
+| `fxShimmer` 5.5s | `.fx-shimmer .fx-deco::after` | 同上，是 `::after` 但宿主是 `.fx-deco` |
+| `rgHeroBreath` 8s | `.rg-hero-card::after` | **Hero 卡片压根没有 `.fx-body::after`** |
+
+第三条最隐蔽，单独讲。
+
+#### 4.158.2 为什么 Hero 的呼吸环一条规则都停不住
+
+`index.css` L2030 有一条 §4.147 留下的让路规则：
+
+```css
+.rg-dash .fx-body:has(.rg-hero-card)::after {
+  content: none;
+}
+```
+
+意义是：Hero 卡片自己已经有 `.rg-hero-card::after` 那层 8 秒的 accent 描边呼吸
+（L1915-1927，`box-shadow: inset 0 0 0 1.4px accent/0.42`、`opacity: 0.18`、
+`will-change: opacity`），如果再叠一层通用的 `.fx-body::after` 卡片呼吸，
+两张环会互相拍打，所以让 Hero 走自己那套。
+
+代价是：**§4.153 那条 `.fx-body[data-fx-idle='1']::after` 对 Hero 是完全无效的选择器**
+—— 不是优先级问题，是那个伪元素根本不存在（`content: none`）。
+
+实测确认（宿主 `data-fx-idle='1'`，卡片 `top: -1524`）：
+
+```
+computed animationPlayState : running      ← 还在呼吸
+computed willChange         : opacity      ← 合成层还占着
+computed opacity            : 0.2478       ← 相位在动
+```
+
+也就是说「§4.153 之后所有呼吸环都停了」这个结论**对 Hero 从来不成立**，
+只是它一张卡、一层 `opacity` 动画，量小到没被注意到。
+再加上极光（§4.157 已停），Hero 卡在屏外曾有 **5 个 blur 层 + 1 个 opacity 层**在跑。
+
+#### 4.158.3 修法：两条规则，一条给 `.fx-deco` 两个伪元素，一条给 Hero
+
+```css
+.fx-body[data-fx-idle='1'] .fx-deco::before,
+.fx-body[data-fx-idle='1'] .fx-deco::after {
+  animation-play-state: paused;
+  will-change: auto;
+}
+
+.fx-body[data-fx-idle='1'] .rg-hero-card::after {
+  animation-play-state: paused;
+  will-change: auto;
+}
+```
+
+四个设计点与 §4.153 / §4.157 完全一致，这里只强调两处新东西：
+
+**1. `.fx-deco` 的 `::before` 和 `::after` 必须写在同一个选择器列表里。**
+`.fx-borderBeam` 用 `::before`（`mask-composite: exclude` 描边），
+`.fx-shimmer` 用 `::after`（`translate3d(-130% → +130%)` 扫光）。
+它们共用 `.fx-deco` 这个 `overflow:hidden` 的圆角容器（L921），
+但**四种组合是可能的**：只开 borderBeam、只开 shimmer、两个都开、都不开。
+写成一条列表可以用一个规则覆盖全部组合，不用分四条。
+
+**2. Hero 那条的选择器必须是 `.rg-hero-card::after`，不是 `.fx-body::after`。**
+因为 `.rg-hero-card` 是 `.fx-body` 的**后代**（DOM 链是
+`apple-card.rg-hero-card > .fx-tilt > .fx-body[data-fx-idle] > .fx-layer`，
+而 `::after` 挂在最外层那张卡上）。所以只能从 `[data-fx-idle='1']` 的 `.fx-body`
+往下找 `.rg-hero-card`，方向是对的。
+
+**为什么都是 `paused` 而不是 `animation: none`**：与 §4.153 完全相同的理由 ——
+`paused` 定格当前相位，卡片滚回视口时从原相位继续，错峰关系不被打乱；
+`none` 会把动画重置到起点，滚回来时所有卡片同时从 0% 开始，
+那正是「像搭积木」观感的来源。
+
+**`will-change: auto` 与暂停同样重要**：只暂停不还 `will-change`，
+浏览器仍然认为这块要变，合成层继续保留、继续占显存。
+`animation-play-state: paused` 省的是每帧的动画计算，`will-change: auto` 省的才是显存。
+
+#### 4.158.4 顺手查了但判定不动的：StatusOrb 的 `rgOrbPing`
+
+滚到底时视口外仍有 **1 条** running 的无限动画：
+
+```
+rgOrbPing   .rg-orb-ping   top=737   (StatusOrb，HeroModule.tsx L82)
+```
+
+它来自 `components/Interactions.tsx` L345-349：
+
+```jsx
+<span className={"rg-orb-ping absolute inset-0 rounded-full " + color + " opacity-30"} />
+```
+
+这是 Hero 卡右上角那个「引擎已连接」的小圆点外的扩散环（2600ms 一圈）。
+**判定不动**，两个理由：
+
+1. 它是**状态指示器**，不是装饰。屏外冻住、滚回来时相位跳变，
+   会被读成「连接中断了」或「卡死了」。§4.157 对 `.rg-orb-ping` 已经做过同样的判断。
+2. 它的 `willChange` **本来就是 `auto`**（不像极光和 `.fx-deco` 写了 `will-change`），
+   也就是说这 1 条动画只花每帧的动画计算，不额外占合成层。
+
+结论：`rgOrbPing` 是「可接受的唯一残留」，写在这里是为了让下一个 AI 不要再把它当缺陷查一遍。
+
+#### 4.158.5 验收与门禁
+
+**滚动跟随**（全量动效集，1340×860，每档等 900ms）：
+
+```
+滚到最底：
+  running 20 条，视口外的只有 1 条（rgOrbPing，有意保留）
+  paused 且视口外的 24 条，全部 will-change = auto
+    含 fxBeam / fxShimmer / rgHeroBreath / fxAuroraA / fxAuroraB / rgCardBreath
+  [data-fx-idle] 计数 = 8
+滚回顶部（等 1.6s）：
+  backRun 25 / backPaused 24 / 视口外 running 0
+  Hero computed animationPlayState = running，willChange = opacity   ← 正确续跑
+  .fx-borderBeam .fx-deco::before   = running                        ← 正确续跑
+```
+
+**四态回归**（首页滚回顶部，判据 `iterations === Infinity && playState === 'running'`）：
+
+```
+base 25 / powerSave 0 / reduceMotion 0（btnDur 1e-06s）/ fxOff 0 / hidden 0
+restored 49（切页遗留）→ 随后稳定回 25
+最后复测：runInf 25 / off 0 / idle 8
+```
+
+一个测量陷阱：`powerSave` 下 `document.getAnimations()` 里会看到 20 条
+「`animationName` 为空、target 是 `.fx-layer`」的条目 —— 那是 **CSS transition 对象**，
+不是 keyframes。数无限动画时必须按 `iterations === Infinity` 过滤，
+不能只按 `getAnimations().length`。
+
+**门禁与产物**：
+
+```
+npx tsc --noEmit    TSC_EXIT=0
+python chkcss.py    lines 2653  bytes 120782  open braces 273 = close 273  unclosed comments 0
+python chkbt.py     css block lines 77 .. 868 / issues 0 / total lines 1636
+npm run build       2255 modules / 5.04s
+  dist/assets/index-BbWVGP8i.css   98.15 kB (gzip 17.89)   ← §4.157 是 97.93 kB
+  dist/assets/index-CEkXU2TU.js   404.95 kB (gzip 124.34)  ← 未变（没碰 TS）
+```
+
+### 方法论
+
+1. **只在默认配置下验收功耗是自欺欺人。** 默认动效集是
+   `['hoverLift','easing','countUp','scrollReveal']`，一共 4 个；
+   全量是 16 个。borderBeam / shimmer / marquee 这些「贵的效果」默认全是关的，
+   验收必须手动把所有 effect 写进 `localStorage['rg.motion.v1']` 再 reload。
+2. **同一个「卡片呼吸环」有不止一个宿主。** 通用卡走 `.fx-body::after`，
+   Hero 走 `.rg-hero-card::after`，而且让路规则用 `:has()` 把前者 `content: none` 了。
+   找一个伪元素的暂停规则是否生效，必须先确认**那个伪元素当前真的被生成**。
+3. **`paused` 与 `will-change: auto` 是一对，缺一不可。**
+   `paused` 省动画计算，`will-change: auto` 省显存。只写前者，
+   `top: -1500px` 的卡片照样占着一个合成层。
+4. **状态指示器（orb ping、pulse、spin）不进「视口外暂停」范围。**
+   冻结它们会传达错误的运行状态；装饰层（极光、流光、呼吸环）才停。
+5. **`document.getAnimations()` 里混着 CSS transition 对象。**
+   数无限动画一律加 `iterations === Infinity`，否则省电模式会误报 20 条。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
