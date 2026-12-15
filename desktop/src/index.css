@@ -1111,7 +1111,17 @@ html[data-fx='off'] .rg-toast {
    * primary 30.75 / secondary 32.35。同一行里混排时会歪 1.6px，全站 4 处：
    * 接入站点「拉取 /v1/models + 批量导入 Key」、签到中心两处、代理出口池
    * 「拉取新出口 + 测速验证」。修法是给缺 border 的三个类补一条透明的，
-   * 盒子模型对齐而视觉零变化；ghost 是 26px 小号设计，不补。 */
+   * 盒子模型对齐而视觉零变化；ghost 是 26px 小号设计，不补。
+   *
+   * §4.218：上面那三族（primary / secondary / accent）都写了
+   * `disabled:cursor-not-allowed disabled:opacity-45`，但 danger 一个
+   * `disabled:` 都没有、ghost 只有 `disabled:opacity-40` 缺 cursor。
+   * 结果 `账号运维` 的「启用当前页」(primary) 与「停用当前页」(danger)
+   * 共用同一个 `disabled={busyBatch || !rows.length}` 条件，禁用后一个
+   * 变灰 + not-allowed、另一个 opacity 仍是 1、光标仍是 default ——
+   * 看起来完全可点却毫无响应。`SheetModal` 的删除按钮（danger 分支）
+   * 同理。补齐后五族一致；ghost 的 40 保留（小号弱化按钮比 45 更淡
+   * 是刻意的），只补 cursor。 */
   .btn-apple-primary {
     @apply inline-flex shrink-0 select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-[10px] border border-transparent bg-zinc-900 px-3.5 py-1.5 text-[12.5px] font-semibold text-white shadow-[0_1px_2px_rgba(0,0,0,0.18),inset_0_1px_0_rgba(255,255,255,0.14)] transition-[color,background-color,border-color,box-shadow,transform] duration-150 hover:bg-zinc-800 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 dark:bg-sky-400 dark:text-zinc-950 dark:hover:bg-sky-300;
   }
@@ -1125,11 +1135,11 @@ html[data-fx='off'] .rg-toast {
   }
 
   .btn-apple-ghost {
-    @apply inline-flex shrink-0 select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-[8px] px-2.5 py-1 text-[12px] font-medium text-muted transition-[color,background-color,border-color,box-shadow,transform] duration-150 hover:bg-black/[0.05] hover:text-ink active:scale-[0.97] disabled:opacity-40 dark:hover:bg-white/[0.08];
+    @apply inline-flex shrink-0 select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-[8px] px-2.5 py-1 text-[12px] font-medium text-muted transition-[color,background-color,border-color,box-shadow,transform] duration-150 hover:bg-black/[0.05] hover:text-ink active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-40 dark:hover:bg-white/[0.08];
   }
 
   .btn-apple-danger {
-    @apply inline-flex shrink-0 select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-[10px] border border-transparent bg-rose-500/[0.12] px-3 py-1.5 text-[12.5px] font-medium text-rose-600 transition-[color,background-color,border-color,box-shadow,transform] duration-150 hover:bg-rose-500/20 active:scale-[0.97] dark:bg-rose-500/20 dark:text-rose-400;
+    @apply inline-flex shrink-0 select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-[10px] border border-transparent bg-rose-500/[0.12] px-3 py-1.5 text-[12.5px] font-medium text-rose-600 transition-[color,background-color,border-color,box-shadow,transform] duration-150 hover:bg-rose-500/20 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 dark:bg-rose-500/20 dark:text-rose-400;
   }
 }
 
