@@ -21957,6 +21957,138 @@ npm run build                   2257 modules / 8.68s
 - blur / 极光 / glass / 四态守护在 871 窗下**没有可测开销**，不要为了「省电」去删它们——删掉只会丢观感。
 - 下次再怀疑性能，**先 trace 再改**；`longTaskBlocking` 不可信，看 `UpdateLayoutTree`。
 
+### 4.176 最小尺寸下的文字截断与高度溢出（ops / health / connect / 设置副标题）
+
+本节是 §4.174 的续篇。§4.174 修的是「KPI 标签与数字被截」「tiers / checkinCal 溢出」，当时只在**默认布局**与少数几档手测过；本轮把 13 块模块**逐块压到自己的 minW/minH** 再量一遍，又抓到 4 处同类缺陷，另有一条布局死角。
+
+全部测量都在真实主窗口 **871×678**（不是 1000×700）完成：`main#rg-main` 647 宽、`.rg-dash` / `.react-grid-layout` 590 宽 → `colW = (590 - 11×12)/12 = 38.17px`，`pxW(w) = w×colW + (w-1)×12`、`pxH(h) = h×9 + (h-1)×10`。
+
+#### 4.176.1 常用运维（ops）：460px 是个鞍点，默认 12 列在 h12 下溢出 9px
+
+`OpsModule.tsx` 的每个按钮是「图标 + 标题行 + 说明行」，说明行带 `truncate`。`Overview.tsx` 的 `ops-grid` 原本三档：默认 3 列、`max-width: 459px` → 2 列（按钮上下内边距收到 4px）、`min-width: 1180px` → 6 列。
+
+实测（`h12` = minH，正文 161px）：
+
+```
+w6  289px  cols2  btn128x48  oy=0  desc over=[2,22,0,32,34,32]
+w7  338px  cols2  btn153x48  oy=0  desc over=[0,0,0,7,9,7]
+w8  388px  cols2  btn178x48  oy=0  desc over=[0,...,0]
+w10 490px  cols2  btn224x49  oy=0  desc over=[0,0,0,10,12,10]   ← 鞍点
+w11 540px  cols3  btn249x51  oy=0  零
+w12 590px  cols3  btn274x51  oy=0  零，但 **bodySH 164 > bodyH 161 → oy=9**
+```
+
+两个问题：
+
+1. **490px 鞍点**。459 的阈值让 490px 仍判 2 列，按钮宽 224px、说明列只剩 91px，而「发送测试消息检查路由」100px、「从节点源同步新代理 IP」102px 被截 10~12px。这类「卡在阈值前一格反而更挤」的宽度是最难解释的观感缺陷。
+2. **默认 12 列在 h12 下纵向溢出 9px**。3 列 × 51px × 2 行 + gap 8 + padding 24 = 164，正文 161。§4.174 当时只验了 w6/w8/w10 与默认布局的**宽度**，没验默认宽度下的 **minH 高度**，属于遗漏。
+
+修法（一条 CSS 全包）：
+
+- 3 列的起点从 **460 抬到 540**。抬上去之后 490px 仍是 2 列，但按钮 227px、说明列 95px，零截断；540px 起进入 3 列，按钮 165px 也够。
+- 2 列档的按钮上下内边距从 4px 收到 **2px**：3 行 × (2+2+31) + gap 16 = 137，正文 161 余 24px，h12 不再溢出。
+- 删掉 `@container (min-width: 1180px)` 的 6 列档。三种窗口尺寸（871 / 960 / 1340）下容器最宽约 1055px，永远够不到 1180 —— 是死代码。
+
+**同时改文案**：把说明统一收到 ≤63px。CSS 只解决「几列」，说明列在 minW 下只有 64px，原有一批 8~10 字文案（实测 10.5px 字号：`对代理节点批量测速` 94.5、`发送测试消息检查路由` 105、`从节点源同步新代理 IP` 107、`清空账号当前绑定出口` 105）必然被省略号吃掉一半。改成：
+
+```
+入账并立即签到      → 入账并签到      52.5
+对代理节点批量测速  → 节点批量测速    63
+刷新配置文件        → 刷新配置文件    63
+发送测试消息检查路由 → 发消息验路由    63
+从节点源同步新代理 IP → 同步新出口    52.5
+清空账号当前绑定出口 → 清空账号出口   63
+```
+
+改后 289px ~ 782px 十三档逐档扫 `descOV`，**全部为 0**，`oy` 全部为 0。
+
+#### 4.176.2 健康度与出口（health）：minW 4 下两个标签被截 15px
+
+`HealthModule.tsx` 的文字列是 `min-w-[clamp(86px,42cqi,132px)] flex-1`，三行都是 `flex items-center justify-between gap-2`，右侧值 `shrink-0 whitespace-nowrap`。
+
+minW 4（189px 卡宽）：环形图占 52px，`min-w` 把文字列锁在 87px，右侧值「已启用」/「无异常」吃掉 17~32px，中间 gap 8px → 标签只剩 **48px**。而「通配模型兜底」「异常签到站点」都是 **63px** → 截 15px。
+
+```
+[通配模型兜底] sw=63 cw=48  → 截 15px
+[代理作用域]   sw=52 cw=52  → 刚好
+[异常签到站点] sw=63 cw=48  → 截 15px
+[活跃代理地区 Top 5] sw=91 cw=91 → 刚好（不在这个 div 里）
+```
+
+改文案（不删功能、不动布局）：`通配模型兜底` → **通配兜底**（42px），`异常签到站点` → **签到异常**（42px）。189 / 237 / 287 / 339px 四档实测 `ov` 全部 0、`oy` 全部 0。
+
+#### 4.176.3 客户端接入（connect）：minW 4 下 URL 被截 76px
+
+`ConnectModule.tsx` 用 `KvRow`（`Controls.tsx`）：「`label` 左、`value` 右」的 `justify-between`。这一行的 `label` 是「API Base URL」（12.5px 下 80px），URL 是 `http://127.0.0.1:8788/v1`（139px）。
+
+```
+w4 189px  labW=80  valW=63   code sw=139 → 截 76px（只剩 http:// 前面一截）
+w5 237px  labW=80  valW=113  → 截 26px
+w6 287px  labW=80  valW=139  → 零（正好装下）
+```
+
+URL 被截是最坏的一类截断：用户复制不了，也看不出端口，而这恰恰是「客户端接入凭证」这张卡的唯一用途。
+
+修法两件一起做：
+
+1. `label` 收到 **「API 地址」**（48px），给 URL 多让出 32px。
+2. 容器 ≤240px 时这一行改**竖排**（`flex-direction: column`，标签在上、URL 独占整行）。给 `KvRow` 加了可选 `className`，`ConnectModule` 传 `rg-kv-url`，规则写在 `Overview.tsx` 的样式块里。
+
+竖排后这一行从 39px 变 49px，整卡自然高 +10px，h15（minH）正文 218px 会差 1px 出滚动条（实测 `oy=1`）。所以竖排档同时把上下内边距从 10px 收到 6px，换回 8px —— 实测 `oy=0`。
+
+结果：
+
+```
+w189 column kvH=49 codeCW=155 ov=0 oy=0
+w237 column kvH=49 codeCW=203 ov=0 oy=0
+w240 column kvH=49 codeCW=206 ov=0 oy=0
+w287 row    kvH=39 codeCW=139 ov=0 oy=0
+```
+
+#### 4.176.4 设置与调试：高级系统面板副标题被截 119px
+
+`Settings.tsx` 的折叠行是一整条 `<button>`：图标 + 「高级系统面板」+ 一句副标题 + 「6 组」+ 箭头。
+
+原文案 `弹性路由 · Bun 中间件 · HTTPS / MITM · 存储瘦身 · 多通道告警 — 改完立刻生效，日常无需进入` 在 11.5px 下宽 **510px**，而 871 主窗这一行只剩 **391px** → 截 119px，被吃掉的正是「改完立刻生效，日常无需进入」这句唯一说明用途的话。
+
+改成 `弹性路由 · Bun 中间件 · HTTPS/MITM · 存储瘦身 · 告警`（300px，391 可用），五个功能项一个不少，`sw == cw`、`ov=0`。
+
+#### 4.176.5 全量回归（871 主窗，13 块逐块压到自己的 minW/minH）
+
+```
+kpi(9,10) 440x180 oy0 ox0     traffic(3,13) 139x237 oy0 ox0
+health(4,18) 189x332 oy0 ox0  tiers(4,15) 189x275 oy0 ox0
+hot(3,20) 139x370 oy0 ox0     calls(3,12) 139x218 oy0 ox0
+connect(4,15) 189x275 oy0 ox0 checkinCal(4,13) 189x237 oy0 ox0
+modelRank(3,13) 139x237 oy0   failRank(3,13) 139x237 oy0
+ops(6,12) 289x218 oy0 ox0     freeQuota(4,15) 189x275 oy0 ox0
+cost(4,16) 189x294 oy0
+```
+
+默认 14 块布局（590 宽 / 各自原 h）：`oy` 全部 0。**13/13 + 默认布局全部归零。**
+
+#### 4.176.6 门禁与构建
+
+```
+npx tsc --noEmit   exit 0（改完与改前各跑一次）
+chkcss.py          2836 行 / 132852 B / braces 283=283 / unclosed 0 / depth>3: 0
+                   （index.css 本轮未动，数值与 §4.175 一致）
+chkbt.py           issues 0 / total lines 1699（1686 → 1699，注释增加）
+npm run build      2257 modules / 7.93s
+                   dist/index.html                1.11 kB (gzip 0.57)
+                   dist/assets/index-OxkhoD09.css 99.53 kB (gzip 18.18)  ← 未变
+                   dist/assets/index-DVT-U3G-.js  409.80 kB (gzip 126.99) ← 上版 BypN_bmr / 409.28
+                   charts-MsGQ6f4i 449.09 / grid-DF1d5gB5 211.66 / icons-CSwAANmv 42.51 / react-DTtNQ85Q 0.06
+```
+
+#### 4.176.7 本节踩过的坑
+
+- **`@container` 查的是「最近的有 `container-type` 的祖先」的内容盒**，本项目里是 `.react-grid-item`（`inline-size`）。`ops-grid` 的 `clientWidth` 已经是 564（卡 590 − padding 24），所以阈值要按**卡宽**而不是 `ops-grid` 宽去推。一开始用 539 阈值验证时看到 `cols3`，以为规则没生效，实际上是 `ops-grid` 的 `clientWidth` 从卡宽又减去了一层 padding，判断落点用的是卡宽 590 → 命中 3 列。
+- **量文字截断用 `scrollWidth - clientWidth` 只在 `overflow: hidden` 下可靠**；对 `truncate` 元素可靠，但对普通 `inline` span 需要改用 `Range.getClientRects()` 累加宽度。本轮用 canvas `measureText` + 继承 `fontWeight/fontSize/fontFamily` 复核，结论一致（`通配模型兜底` 63px / `通配兜底` 42px）。
+- **改 `KvRow` 这类共享组件必须加可选参数而不是改默认值**，否则 `connect` 之外的 5 个调用点（内核架构 / 启动时间 / 快捷维护 等）会一起变竖排。
+- **CSS 改动要 `(Get-Item <f>).LastWriteTime = Get-Date`**，否则 vite 的 HMR 不重读该文件（本轮改了 6 个文件，全部碰过时间戳）。
+- **`animate-fade-in` 在无焦点窗口要 1.6s 才播完**，切页后 600ms 内看到 `opacity: 0` 是节流，不是缺陷（§4.175 已记）。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
