@@ -2852,14 +2852,31 @@ html[data-theme='nord'] .rg-ghost-base {
   width: 9px;
   height: 9px;
 }
+/*
+ * §4.183：原来的 thumb 是固定灰 `rgba(130, 130, 145, 0.36)`，注释自称「legible」，
+ * 实测根本不是。把那个灰按 alpha 叠到各主题底色上算 WCAG 比值：
+ *   porcelain surface 1.51 / canvas 1.46 / elevated 1.49（hover 也只有 1.99）
+ *   graphite  1.43~1.49   sakura 1.46~1.51   sand 1.44~1.50
+ *   暗色四套 1.45~1.68（比浅色更难看见）
+ * WCAG 1.4.11 要求「用于识别界面组件及其状态」的非文本内容达到 3:1，滚动条 thumb
+ * 既是唯一的滚动位置指示、本身也是可拖拽的控件，没有豁免。1.5 的对比度等于把滚动
+ * 条藏起来了，长列表里用户根本判断不出「还有多少没看完」。
+ *
+ * 修法：颜色改成跟随主题的 `--c-muted`（它是每个主题都校准到 ≥4.5 可读的正文灰），
+ * alpha 提到 0.78。反解过最小可行 alpha：用 muted 色时最差的主题是 porcelain 画布，
+ * 需 0.73 才到 3.0；0.78 留 0.05 余量后八主题 × 三种底色实测 3.28~5.40。
+ * hover 用满档 muted（3.99~7.76），比常态明显深一档，拖拽时目标清楚。
+ * 不再固定一个灰度 —— 暗色主题的底色是 9~94 级，任何固定灰都会在某几套主题上
+ * 撞成背景色本身。
+ */
 ::-webkit-scrollbar-thumb {
-  background: rgba(130, 130, 145, 0.36);
+  background: rgb(var(--c-muted) / 0.78);
   border-radius: 999px;
   border: 2px solid transparent;
   background-clip: content-box;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(130, 130, 145, 0.58);
+  background: rgb(var(--c-muted));
   background-clip: content-box;
 }
 ::-webkit-scrollbar-track {
