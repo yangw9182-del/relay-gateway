@@ -684,9 +684,12 @@ html[data-fx='off'] .rg-toast {
     @apply rounded-2xl border border-hairline/75 bg-surface shadow-soft transition-[box-shadow,border-color,translate,scale,transform] duration-200 dark:border-hairline/80 dark:bg-surface/95;
   }
 
-  .apple-card-hover {
-    @apply apple-card hover:-translate-y-0.5 hover:shadow-soft-lg;
-  }
+  /* §4.155 删死代码：`.apple-card-hover`（`@apply apple-card hover:-translate-y-0.5
+     hover:shadow-soft-lg`）在全仓（TS/TSX/Rust/HTML）零引用，只有这一处定义。
+     真正需要「悬停上浮」的 `StatCard` 是在 TSX 里直接写
+     `hover:-translate-y-0.5 hover:shadow-soft-lg`（Controls.tsx:278），不依赖这个类。
+     `@layer components` 里的手写规则不受 Tailwind 的 content 扫描裁剪，
+     未被使用的类会**原样进包**，所以这是白占的字节，删掉。 */
 
   /**
    * 小型指标卡（StatCard）的排版基线。
@@ -801,12 +804,9 @@ html[data-fx='off'] .rg-toast {
     max-height: none;
     overflow: auto;
   }
-  .rg-fill > .rg-fill-body-sm {
-    flex: 1 1 0%;
-    min-height: 96px;
-    max-height: none;
-    overflow: auto;
-  }
+  /* §4.155 删死代码：`.rg-fill > .rg-fill-body-sm` 在全仓零引用
+     （5 个页面用的是 `.rg-fill-body`：Models / Logs / Groups / CallHistory / Accounts）。
+     它是早期「小号表格卡」的遗留分支，`min-height: 96px` 这个值从来没有机会生效。 */
 
   .apple-glass {
     @apply border border-hairline/80 bg-surface/90 backdrop-blur-2xl backdrop-saturate-150 shadow-[0_24px_60px_rgba(0,0,0,0.2)] dark:bg-surface/90 dark:shadow-[0_28px_70px_rgba(0,0,0,0.65)];
@@ -1210,13 +1210,28 @@ html.dark .fx-hoverLift:hover .fx-body .apple-card {
   }
 }
 
+/* §4.155：原来是 `animation: fxStaggerIn 240ms ... both`。
+   `both` 会在动画结束后把 `to` 帧（opacity 1 / translate 0）永久钉在元素上，
+   而 `.fx-scrollReveal.fx-pre` 要求屏下卡片停在 `opacity 0 / translate 10px`。
+   实测：给一张带 `.fx-pre` 的屏下卡片临时加 `.fx-stagger`，240ms 后它变成
+   `opacity 1 / translate none` 并且**永远保持可见** —— 滚动到它时不再有揭示动画，
+   等于这块卡片的 Scroll Reveal 被悄悄吃掉了。
+   改成默认 fill-mode（none）后：视口内卡片仍以 `opacity 1 / translate none`
+   收尾（这两个就是它的自然值，不会回退），屏下卡片则正确回落到
+   `opacity 0 / translate 10px` 交还给 Scroll Reveal。
+   这也与全站「入场动画一律不用 both」的约定一致。 */
 .fx-stagger {
-  animation: fxStaggerIn 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: fxStaggerIn 240ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-/* 减少动效 / 省电时不做入场，直接出终态 */
+/* 四态兜底：原来只写了 reduce-motion 与 power-save 两态。
+   `data-fx='off'` 在正常路径上会因为 `resolveFx` 返回空数组而直接摘掉这个类，
+   但首帧脚本未执行、或有人直接改 `<html>` 属性时类还在 —— CSS 侧必须自己兜住；
+   窗口隐藏（`data-hidden='1'`）时元素仍留在合成线程里跑这一帧动画，也该停。 */
 html[data-reduce-motion='1'] .fx-stagger,
-html[data-power-save='1'] .fx-stagger {
+html[data-power-save='1'] .fx-stagger,
+html[data-fx='off'] .fx-stagger,
+html[data-hidden='1'] .fx-stagger {
   animation: none;
 }
 
