@@ -26021,6 +26021,117 @@ h3 = 0、h4 = 0，全十二页。h2 = 0 的那几页是因为网关没起、卡�
 - **同族组件要一起看。** `ColumnView` 在 §4.202 已经拿到名字，`StackedColumnView` 就在同文件往下 170 行，形状几乎一样 —— 那种「一个有一个没有」的对照最容易发现漏项，也最容易在补一个的时候忘了另一个。
 - **`title` 不是可访问名。** 它只在悬停时出现，触屏和读屏都拿不到。凡是「数据只写在 title 里」的地方，无障碍树上就是空的。
 
+### 4.204 首页 Hero 卡在中间宽度下常年挂滚动条：不是被切掉，是「一直在滚」
+
+用户的话是「有些模块缩小放大，看着很别扭」。「控制总览」是这类形状里最典型的一块：它天生带一层 `overflow-y-auto`（§4.177 为了不裁掉内容而加的），所以它永远不会**丢**内容 —— 但也因此在 6 栅格到 11 栅格这整段宽度里常驻一根滚动条。可达与好看是两件事，这一节治的是后者。
+
+#### 4.204.1 探针：把卡从 590px 拖到 289px，量正文溢出
+
+测法，浏览器里直接把栅格项压窄，等 300ms 再量正文层的 `scrollHeight - clientHeight`：
+
+```js
+const it = document.querySelectorAll('.react-grid-item')[0];
+it.style.width = n + 'px';            // 用完恢复
+await new Promise(r => setTimeout(r, 300));
+const body = it.querySelector('.rg-hero-body');
+body.scrollHeight - body.clientHeight // ← 这就是溢出量
+```
+
+修前：
+
+```
+289:53   340:53   380:68   420:55   460:6   500:12   560:0   590:0
+```
+
+hero 的 `minW` 是 6 栅格，871 主窗下用户真能把它拖到 289px。也就是说**只有拉满 12 栅格才干净**，中间那六档全在挂滚动条。
+
+顺带否掉一个假缺陷：卡片本身的 `scrollHeight - clientHeight = 36` 不是内容溢出，是 `<Aurora />` 绝对定位的极光层上下各越出 35px，由 `overflow-hidden` 裁出柔和边缘 —— 设计意图，不要当缺陷修。
+
+#### 4.204.2 根因是加法：220 + 110 + 6 > 289
+
+正文是一行 `flex-wrap` 的两个块：
+
+| 块 | 宽度来源 | 窄宽下实际 |
+|---|---|---|
+| 左块（标题 + Pill + 接入地址） | `min-w-[110px]` | 110px 下限（§4.177 加的，再小标题就逐字折行） |
+| 右块（4 个动作按钮） | `shrink-0 w-[clamp(220px,38cqi,430px)]` | 220px，`clamp` 的下界 |
+| 间隙 | `gap-1.5` | 6px |
+
+`220 + 110 + 6 = 336 > 289`，flex-wrap 只好把右块折到第二行，纵向 `104 + 6 + 73 = 183` 塞进 142px 的正文高度。这不是哪一行的 padding 写大了，是三个数字本身就装不进去。
+
+#### 4.204.3 试过并否掉的三个方案
+
+全部是浏览器实测，不是推算：
+
+| 方案 | 实测结果 | 判定 |
+|---|---|---|
+| 左块 `min-w` 从 110 抬到 200 | `289:53 … 460:61` | **更差**，左块变宽反而挤掉了右块的空间 |
+| 窄宽下动作区改 **2 列** | `289:28 … 540:18` | 仍溢出，两行按钮共 69px |
+| 动作区改 **4 列单行**、不动其它间距 | `289:13 … 500:12` | 有改善，但不归零 |
+
+结论：4 列单行是唯一正确的方向（2 列因为行高翻倍一定更差），但**必须同时收纵向间距**才能到 0。
+
+#### 4.204.4 落盘代码
+
+**① `components/overview/HeroModule.tsx`**（181 → 190 行）：正文层加 `rg-hero-body`，左块加 `rg-hero-left`，两处各带一段注释。结构没动。
+
+**② `index.css`**（3042 → 3124 行）追加容器查询。参照容器是 `.rg-dash .react-grid-item`（`container-type: inline-size`，见 `pages/Overview.tsx`）：
+
+```css
+@container (max-width: 560px) {
+  .rg-hero-actions {
+    width: 100%;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 4px;
+  }
+  .rg-hero-actions button {
+    padding-left: 2px;
+    padding-right: 2px;
+    gap: 2px;
+  }
+  .rg-hero-body {
+    row-gap: 2px;
+    padding-top: 4px;
+    padding-bottom: 0px;
+  }
+  .rg-hero-card .rg-hero-body .rg-hero-left > * + * {
+    margin-top: 2px;
+  }
+}
+
+@container (max-width: 400px) {
+  .rg-hero-actions button {
+    font-size: 11px;
+  }
+}
+
+@container (max-width: 330px) {
+  .rg-hero-actions button {
+    font-size: 10.5px;
+  }
+}
+```
+
+#### 4.204.5 实测：24 档溢出归零，且图标没被压扁
+
+```
+290/295/300/310/320/330  over=0  fs=10.5px  mt=2px  svg=[14,14,14,14]
+340/360/380/400          over=0  fs=11px    mt=2px  svg=[14,14,14,14]
+410/420/430/440/450/460  over=0  fs=12.5px  mt=2px  svg=[14,14,14,14]
+480/500/540/560          over=0  fs=12.5px  mt=2px  svg=[14,14,14,14]
+590/640/720/880          over=0  fs=12.5px  mt=6px  svg=[14,14,14,14]   ← 断点外，间距回 6px
+```
+
+恢复默认宽度（590px）后再量一次：`over = 0`，`margin-top` 回到 6px，**断点外零回归**。另外 13 张卡的 `card.scrollHeight - card.clientHeight` 全部为 0，与修前一致。
+
+#### 4.204.6 踩坑
+
+- **溢出归零 ≠ 图标完好，这两件事必须分开量。** 只看 `over` 会漏掉一个真实缺陷：4 列单行把 289px 分成 4 份后每格约 70px，12.5px 的按钮会把 `<svg width=14>` 压成竖条 —— 实测 `290: [6,6,14,7]`、`300: [8,8,14,10]`、`310: [10,10,14,12]`（中间那个「热重载」三个字最窄反而保 14）。补 11px / 10.5px 两档字号后才是全部 14px。
+- **特异性算错会让修法静默失效。** 第一版写的是 `.rg-hero-left > * + * { margin-top: 2px }`，只有 (0,1,0)，打不过 Tailwind `space-y-1.5` 编译出的 `.space-y-1\.5 > :not([hidden]) ~ :not([hidden])`（(0,3,0)）。落盘后 410:2 / 460:5 **还在溢**，而 `getComputedStyle(子项).marginTop` 仍是 6px 就是铁证。补两层祖先凑到 (0,3,0) 后 290~560 全 0。
+- **这里不需要 `!important`。** 本文件的规则落在 @layer 之外，Tailwind 的 utilities 在 @layer 里，**未分层的声明无条件胜过任何分层声明**（与特异性无关）—— 上面 body 的 `row-gap` / `padding` 直接盖掉 `pt-[clamp(...)]` 用的就是这套机制，L2653 那条 `.rg-hero-card .rg-hero-actions .btn-apple-secondary` 覆盖 `bg-surface` 同理。
+- **别把 `36px` 当成缺陷。** 卡体自身的 `scrollHeight - clientHeight` 是极光层越界造成的，裁掉才是对的；真正该量的是正文层的差。
+- **`clamp()` 的下界就是窄宽下的定值。** `clamp(220px, 38cqi, 430px)` 在 289px 卡里恒等于 220px，`38cqi` 完全没参与 —— 排查这类溢出要按「下界 + 其它定值」算加法，不能看中间值。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
