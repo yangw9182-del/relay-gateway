@@ -26845,6 +26845,98 @@ className={`apple-card rg-fluid-card … ${compact ? 'rg-compact' : ''} ${
 - **必须先做反证再动手。** 三条机械修法都是在 DOM 里先量出「修完多少」，其中两条的结果比不改还难看（78 与 186），第三条在宽窗全档退化成 106。若直接改源码再量，很可能改到第三条才发现。
 - **重复信息顺手清掉。** 登录反代那句「零内存占用」与右侧 Pill 完全重复，本来就是个可以删的句子 —— 修布局的同时把它删了，页头还短了一截。
 
+### 4.212 同一行里的按钮高度相差 1.6px，因为五个类里只有一个声明了 border
+
+五个 `.btn-apple-*` 类看起来是一族，盒子模型却不是。逐个挂到隐藏容器里量：
+
+```
+primary    h 30.75   border-top 0px     py 6px   line-height 18.75px  fs 12.5px  radius 10px
+secondary  h 32.35   border-top 0.8px   py 6px   line-height 18.75px  fs 12.5px  radius 10px
+danger     h 30.75   border-top 0px     py 6px   line-height 18.75px  fs 12.5px  radius 10px
+ghost      h 26      border-top 0px     py 4px   line-height 18px     fs 12px    radius 8px
+```
+
+`32.35 - 30.75 = 1.60`，而 `border-top` 示数是 `0.8px`（1px 在 dpr 1.25 下的设备像素）。`0.8 × 2 = 1.6`，正好等于高度差 —— 也就是说，唯一差别是 **`secondary` 声明了 `border border-hairline`，`primary` / `danger` / `accent` 一个 border 都没有**，而它们共享同样的 `py-1.5` 与 `box-sizing: border-box`。
+
+#### 4.212.1 全站只在四行里真的撞上了
+
+同一行里混排才会看出来。把十二页按「同一个 flex 父容器内的 `.btn-apple-*` 兄弟」分组，比较各自 `height`，spread 超过 0.6px 才记录：
+
+```
+接入站点   row 517   拉取 /v1/models(secondary) + 批量导入 Key(primary)     1.60
+签到中心   row 268   强制重签(secondary) + 立即全站签到(primary)            1.60
+签到中心   row 1448  执行到期签到 + 立即全部签到 + 运行 Python              1.60
+代理出口池 row 140   拉取新出口(secondary) + 测速验证(primary)              1.60
+```
+
+四行，每行都是同一个值 —— 1.60px。这不是四类不同的缺陷，是同一个成因的四次重复。
+
+#### 4.212.2 修法是补一条透明的 border
+
+```
+.btn-apple-primary   @apply ... rounded-[10px] border border-transparent ...
+.btn-apple-accent    @apply ... rounded-[10px] border border-transparent ...
+.btn-apple-danger    @apply ... rounded-[10px] border border-transparent ...
+```
+
+盒子模型对齐，视觉零变化。`secondary` 本来就有 hairline border，不动；`ghost` 是 26px 的小号设计，从不与其它族同行，也不动。
+
+修后四族探针：
+
+```
+primary    h 32.35  border-top 0.8px  py 6px  line-height 18.75px  fs 12.5px
+secondary  h 32.35  border-top 0.8px  py 6px  line-height 18.75px  fs 12.5px
+danger     h 32.35  border-top 0.8px  py 6px  line-height 18.75px  fs 12.5px
+ghost      h 26     border-top 0px    py 4px  line-height 18px     fs 12px
+```
+
+十二页重扫行内混排，结果 `[]` —— 四行全部归零。十二页页头高度一个没变（86/92/92/92/92/94/94/48/48/92/94/48）。
+
+#### 4.212.3 副产品：`.btn-apple-accent` 是死代码
+
+探针里 `accent` 量出来是 24px / radius 0 / 没有 padding，因为它**根本没有被定义**。全量扫 `src/**/*.tsx|*.ts`：
+
+```
+secondary 90   primary 36   ghost 32   danger 3   accent 0
+```
+
+零处引用，Tailwind 已经把这类从产物 CSS 里 purge 掉（`index-C5xJ-Lqf.css` 里 `btn-apple-accent` 计数 0）。所以给它补 `border border-transparent` 是零字节成本的一致性准备，不影响产物大小，但下次有人真的用了它就不会踩同一个坑。
+
+#### 4.212.4 代理出口池页头里那个手写尺寸的内联控件
+
+同一页页头还有一个撞得更厉害的：
+
+```
+DIV    国内目标保存  h 27.60  top 126.38  bottom 153.98   py 4px  fs 12px    border 0.8px
+BUTTON 拉取新出口    h 32.35  top 124.00  bottom 156.35   py 6px  fs 12.5px  border 0.8px
+BUTTON 测速验证      h 30.75  top 124.80  bottom 155.55   py 6px  fs 12.5px  border 0px
+```
+
+`27.60 = 4+4+18+1.6`，即 `py-1 text-[12px]`。它比邻居矮 4.75px，还被抬高了 2.38px，视觉上像一个被压扁的小盒子塞在按钮行里。
+
+修改（`pages/Pool.tsx` L219）：
+
+```
+px-2.5 py-1 text-[12px]  ->  px-2.5 py-1.5 text-[12.5px]
+```
+
+即 `6+6+18.75+1.6 = 32.35`，**不硬编码高度**，纯靠与 `btn-apple-*` 同一套 padding 与字号规则。修后该行三个控件的 top / bottom 完全一致：
+
+```
+DIV    国内目标保存  h 32.35  top 124  bottom 156.35  py 6px  fs 12.5px
+BUTTON 拉取新出口    h 32.35  top 124  bottom 156.35  py 6px  fs 12.5px
+BUTTON 测速验证      h 32.35  top 124  bottom 156.35  py 6px  fs 12.5px
+```
+
+动作行仍是 32.35px，页头仍是 92px。
+
+#### 4.212.5 踩坑
+
+- **「同一族按钮」不等于「同一个盒子模型」。** 五个类共用一套字号、padding、圆角，只有一个多了 `border`。因为 `border-box` 下 border 计入高度，这一个人为的差异就在四行里同时显形。若只量「一个按钮多高」，永远发现不了，必须量「一行里几个按钮各多高」。
+- **1.6px 不是 1px。** `border-top` 示数是 0.8，因为浏览器按设备像素取整后又按 CSS 像素折算回来。看到 `0.8` 要立刻想到 `dpr 1.25`，而不是四舍五入当成 1。高度差 1.60 正好是 `0.8 × 2`（上下各一条），这个等式就是根因证据。
+- **有类名不等于有定义。** `accent` 探针量出 24px / radius 0，第一反应会是「有样式覆盖」，实际是「这个类不存在」。先去产物 CSS 里数一遍类名出现次数，再判断是不是样式冲突。
+- **内联手写尺寸是这类缺陷的温床。** 那一行里两个按钮来自组件类、一个来自手写 `px-2.5 py-1 text-[12px]`。手写的那一个必然与组件类漂移；正确的修法不是给它写死 `h-[32px]`，而是把它的 padding/字号调成与组件类同一套公式。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
