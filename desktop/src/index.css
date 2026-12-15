@@ -2204,6 +2204,36 @@ html[data-fx='on']
   will-change: auto;
 }
 
+/* §4.157：视口外的 Hero 极光也要停。
+ *
+ * §4.153 只暂停了呼吸环（`::after`），漏掉了同一个 `.fx-body` 里的子元素 ——
+ * 极光的三个 `span.fx-aurora-a/b/c` 是真正的 `<span>` 元素，不是伪元素，
+ * 它们的 `animation` 写在 `.fx-aurora-a` 上，`[data-fx-idle='1']` 完全管不到。
+ *
+ * 实测（1340×860，首页滚到最底部）：7 条无限动画里 6 条是极光，
+ * 它们的 `top` 分别是 -1599 / -1533 / -1425 / -1295 / -1280，
+ * 也就是卡片在视口上方 1300~1600px 处照旧每帧跑。每层还带
+ * `filter: blur(34px)` 与 `will-change: transform` —— 6 个合成层
+ * （2 张 Hero 卡 × 3 团雾）永久挂在显存里，用户看不到一帧。
+ *
+ * 处理与 §4.153 完全一致：
+ *   - `animation-play-state: paused` 而不是 `animation: none`：
+ *     定格当前相位，滚回来时从原相位继续，不会重新从 0% 起步导致雾「跳一下」；
+ *   - `will-change: auto`：把合成层还回去，这才是省显存的那一步。
+ *
+ * 特异性 (0,3,1)（`.fx-body` + 属性 + `.fx-aurora` + `span`），
+ * 高于 `.fx-aurora > span` 的 (0,1,1) 与 `.fx-aurora-a` 的 (0,1,0) ——
+ * 后者用 `animation` 简写会把 `animation-play-state` 重置成 `running`，
+ * 所以必须比它高，否则这条规则写在这里也不生效。
+ *
+ * 为什么不顺带停 `.rg-orb-ping` 与 `pulse`：它们是「连接中 / 有活动」的
+ * 状态指示器，屏外停掉再滚回来会让人以为卡死了。极光是纯装饰，停了零感知。
+ */
+.fx-body[data-fx-idle='1'] .fx-aurora > span {
+  animation-play-state: paused;
+  will-change: auto;
+}
+
 .rg-hero-card .fx-aurora {
   opacity: 1;
 }
