@@ -121,20 +121,48 @@ function useGridStyles() {
   border-right-color: rgb(var(--c-muted) / 0.55);
   border-bottom-color: rgb(var(--c-muted) / 0.55);
 }
-/* §4.140 四角手柄收成 12×12 —— 22×22 会盖住模块头最右边的按钮。
-   满宽卡（核心指标 / 常用运维）在 >=900px 容器下操作区是右对齐的，最后一个
-   图标按钮右边缘距卡片右边只有 14.8px，而 ne 手柄从卡片右边往左铺 22px，
-   于是按钮最右一列 7.2px 宽、15.2px 高的区域被一枚**透明**手柄吃掉：按在那里
-   不是「移除」而是开始缩放。层级上没法救 —— .fx-body 有 z-index:1 的层叠上下文，
-   按钮自己的 z-index 再大也爬不出手柄的 z-index:5，而把卡片整层抬到 6 又会让
-   四边手柄在卡片范围内的可抓区全部失效。
-   所以改尺寸：12px 比 14.8px 的按钮内缩量还小，两个矩形彻底不再相交。
-   四角只是「两个方向一起拉」的便捷入口，12px 仍够点；n/s/e/w 四条边的手柄
-   尺寸与位置都没动。 */
+/* —— §4.149 八个手柄统一收成「12px 截面」——
+   手柄是 opacity: 0 的透明盒子，只在 hover 时淡入；可它的命中区**常驻**。
+   22×22 的截面意味着「离卡片任一边 22px 以内的内容全部按不到」：
+   实测首页 7 处重叠，其中最要命的是核心指标卡——五张 StatCard 是 onClick
+   跳到对应页面的，而最右那张的右下角正好压在 se 手柄下，点了不跳而是开始缩放。
+   常用运维的两个文字按钮被 e/w 手柄吃掉 9.2×22px（文字左端与右端各一截）。
+
+   收成 12px 截面后，重叠面积从 11.2×22 掉到 1.2×26，只剩左右各 1.2px 的
+   贴边余量 —— 那一条落在 .rg-fluid-card 的 11~17px 内边距里，不压任何文字，
+   也不压任何按钮。为什么是 12 而不是更大：RGL 用 margin: -10px 把 e/w/n/s
+   的中点对齐到边线，12px 截面仍有 12px 的有效抓取宽度（远大于 macOS 的 8px
+   窗口边），四角则是「两个方向一起拉」的便捷入口，同样 12px 够点。
+
+   四条边的长度也跟着内容走：n/s 是 26×12、e/w 是 12×26 —— 正好把 26px 长的
+   亮条完整罩住（亮条宽 3px 居中于 12px 截面里，上下各留 4.5px），既不会出现
+   「看得见亮条却抓不到」的空档，也不会让截面越过亮条两端去抢内容。
+
+   四个角（ne/nw/se/sw）同样 12×12：§4.140 当时只收了 ne/nw，因为满宽卡的
+   操作区按钮在右上；但核心指标卡的 se/sw 压着 StatCard，常用运维的 e/w 压着
+   两个文字按钮，都是同一类缺陷，这里一并收掉。 */
 .rg-dash .react-grid-item > .react-resizable-handle-ne,
-.rg-dash .react-grid-item > .react-resizable-handle-nw {
+.rg-dash .react-grid-item > .react-resizable-handle-nw,
+.rg-dash .react-grid-item > .react-resizable-handle-se,
+.rg-dash .react-grid-item > .react-resizable-handle-sw {
   width: 12px;
   height: 12px;
+}
+/* 四边中点：长度贴亮条、截面 12px。
+   margin 必须自己写：RGL 给 e/w 是 margin-top: -10px、给 n/s 是
+   margin-left: -10px（按 20px 的默认手柄算的），12px 截面下要 -6px 才居中；
+   这里用 -13px 是为了让 26px 的长度也一起居中，与亮条的 -13px 同源。 */
+.rg-dash .react-grid-item > .react-resizable-handle-n,
+.rg-dash .react-grid-item > .react-resizable-handle-s {
+  width: 26px;
+  height: 12px;
+  margin-left: -13px;
+}
+.rg-dash .react-grid-item > .react-resizable-handle-e,
+.rg-dash .react-grid-item > .react-resizable-handle-w {
+  width: 12px;
+  height: 26px;
+  margin-top: -13px;
 }
 /* 四边中点的 handle 改成短亮条，避免四个角全是三角 */
 .rg-dash .react-grid-item > .react-resizable-handle-n,
@@ -366,6 +394,35 @@ function useGridStyles() {
     flex: 0 1 auto;
     margin-left: auto;
     justify-content: flex-end;
+  }
+}
+/* —— §4.149 通栏卡的单行收回改成「渐变」，不是 20px 的台阶 ——
+   上面那段把卡头从两行（55px）切成单行（34.8px），切换点是一条硬阈值：
+   容器 897px 时头高 55、900px 时 34.8 —— 缩小卡片到 900 附近，操作区「唰」
+   地跳上第一行，头高凭空矮了 20.2px 又把正文顶高 20.2px。这正是用户说的
+   「有些模块缩小放大，看着很别扭」：不是不齐，而是**不连续**。
+
+   做法：在 ≥900px 里给卡头一个随自身宽度线性下降的 min-height，
+   让 55px 从 900px 起一路匀降到 1100px 的 34.8px，之后再恒定。
+   滑块用 cqw（容器查询单位，= 容器宽的 1%）而不是 vw：
+   卡怎么缩放都是相对**自己**的宽度算，拖边、改窗口、四断点切换都成立。
+
+     55 - 34.8 = 20.2px 要在 900→1100（200px 宽 = 2cqw）里放完 → 每 1cqw 走 10.1px
+     取整成 10：起点 900px（9cqw）时 145 - 90 = 55.0 ✓
+     终点 1100px（11cqw）时 145 - 110 = 35，被 clamp 下界 34.8px 接住 ✓
+     所以 min-height: clamp(34.8px, 145px - 10cqw, 55px)
+
+   为什么 1100px 收尾：这是通栏卡（12 栅格满宽）在 1280 视口下的实测宽度，
+   也是它最常待的位置；再宽上去本来就是单行，没有继续压的收益。
+
+   align-content: center 是配套的：min-height 大于内容时，两行 flex 内容
+   若按默认 flex-start 排列会全部贴顶、下面空一条；居中后是「标题行与操作区
+   一起在卡头里垂直居中」，过渡过程中视觉上只看到两行逐渐靠拢，而不是先贴顶
+   再跳。 */
+@container (min-width: 900px) {
+  .rg-dash .rg-mhead {
+    min-height: clamp(34.8px, 145px - 10cqw, 55px);
+    align-content: center;
   }
 }
 /* 窄卡里形态切换器收掉：165px 卡可用宽只有 137px，五个形态按钮最少也要 81px，
