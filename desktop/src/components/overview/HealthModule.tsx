@@ -107,7 +107,7 @@ export function HealthModule({ ctx }: { ctx: OverviewCtx }) {
           <button
             type="button"
             onClick={() => onNavigate('pool')}
-            className="text-sky-600 hover:underline dark:text-sky-400"
+            className="text-sky-600 underline decoration-transparent transition-colors duration-150 hover:decoration-current dark:text-sky-400"
           >
             管理出口 →
           </button>

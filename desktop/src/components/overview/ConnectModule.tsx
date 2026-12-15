@@ -51,7 +51,7 @@ export function ConnectModule({ ctx }: { ctx: OverviewCtx }) {
             label="重置冷却状态"
             armedLabel="确认重置"
             icon={
-              <span className="inline-flex items-center gap-1 rg-t-md font-medium text-sky-500 hover:underline">
+              <span className="inline-flex items-center gap-1 rg-t-md font-medium text-sky-500 underline decoration-transparent transition-colors duration-150 hover:decoration-current">
                 <Shield size={12} />
                 重置冷却状态
               </span>

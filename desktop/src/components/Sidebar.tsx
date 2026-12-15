@@ -247,7 +247,11 @@ export function Sidebar({ view, onSelect, stats, listen, themeId, onCycleTheme }
             type="button"
             onClick={onCycleTheme}
             title="切换外观主题"
-            className="flex items-center justify-center gap-1.5 rounded-lg border border-hairline/75 bg-surface px-2 py-1.5 text-[11.5px] font-medium text-muted transition-transform duration-150 hover:bg-elevated hover:text-ink active:scale-[0.97]"
+            /* §4.151：原来写的是 `transition-transform`，但 hover 改的是
+               `bg-elevated` 与 `text-ink` —— 两个颜色属性都不在
+               transition-property 里，0.15s 全用在了 `active:scale` 上。
+               结果：按下有缩放、悬停却硬切背景色。改成显式列全颜色。 */
+            className="flex items-center justify-center gap-1.5 rounded-lg border border-hairline/75 bg-surface px-2 py-1.5 text-[11.5px] font-medium text-muted transition-[color,background-color,border-color,transform] duration-150 hover:bg-elevated hover:text-ink active:scale-[0.97]"
           >
             <Palette size={12.5} />
             <span className="truncate">{themeDef.name}</span>
@@ -260,7 +264,9 @@ export function Sidebar({ view, onSelect, stats, listen, themeId, onCycleTheme }
                 : void openExternalUrl(`http://${effectiveListen}`)
             }
             title={isTauri() ? '打开配置所在目录' : '在默认浏览器打开网页台'}
-            className="flex items-center justify-center gap-1.5 rounded-lg border border-hairline/75 bg-surface px-2 py-1.5 text-[11.5px] font-medium text-muted transition-transform duration-150 hover:bg-elevated hover:text-ink active:scale-[0.97]"
+            /* §4.151：同上一颗，`transition-transform` 管不到 hover 的
+               `bg-elevated` / `text-ink`。 */
+            className="flex items-center justify-center gap-1.5 rounded-lg border border-hairline/75 bg-surface px-2 py-1.5 text-[11.5px] font-medium text-muted transition-[color,background-color,border-color,transform] duration-150 hover:bg-elevated hover:text-ink active:scale-[0.97]"
           >
             {isTauri() ? <FolderOpen size={12.5} /> : <ExternalLink size={12.5} />}
             <span>{isTauri() ? '配置目录' : '网页端'}</span>

@@ -220,7 +220,16 @@ export function PoolPage({
               onChange={(e) => setTarget(e.target.value)}
               className="w-12 bg-transparent text-center font-mono font-semibold text-ink outline-none"
             />
-            <button type="button" onClick={() => void saveTarget()} className="font-semibold text-sky-500 hover:underline">
+            <button
+              type="button"
+              onClick={() => void saveTarget()}
+              /* §4.151：`hover:underline` 切的是 text-decoration-line，这条属性
+                 不可过渡，所以悬停永远硬跳。改成「常驻下划线但颜色透明，悬停
+                 换成 currentColor」—— text-decoration-color 在 transition-colors
+                 的覆盖范围内（实测 computed 含 text-decoration-color），于是
+                 下划线是真的淡入。下划线一直占位，不产生任何布局位移。 */
+              className="font-semibold text-sky-500 underline decoration-transparent transition-colors duration-150 hover:decoration-current"
+            >
               保存
             </button>
           </div>

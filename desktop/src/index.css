@@ -332,6 +332,43 @@ html[data-reduce-motion='1'] .animate-spin {
   .selectable {
     user-select: text;
   }
+
+  /**
+   * §4.151 交互元素默认颜色过渡。
+   *
+   * 全站扫描的结论：12 个页面里 300+ 个按钮，绝大多数都写了
+   * `transition-[...]`，但**漏写的那些全部是硬切** —— 悬停时背景色/文字色
+   * 在 0ms 内跳变，读起来像「按下去没反应，然后突然变色」。实测漏写的有
+   * 42 处：`.btn-apple-*` 五个底座（64 个实例，transition 只写了 transform，
+   * 但 hover 改的是颜色）、侧栏底部的两个主题/网页端按钮、刷频率 select、
+   * 复选框标签、表格里的站点链接、各页的 `hover:bg-rose-500/10` 小按钮等。
+   * 逐个补 className 能修完，但那是「按症状治」：以后新写一个按钮只要忘了
+   * 写 transition，就又是一处硬切。
+   *
+   * 所以这里给**所有交互元素**一个默认过渡。为什么这样不会打架：
+   *   - 放在 `@layer base`，优先级天然低于 components / utilities /
+   *     无层规则，任何显式 `transition-*` 类都会完整覆盖这四条（三个
+   *     longhand 一起写，不会出现「property 被覆盖、duration 没被覆盖」的
+   *     半继承状态）。
+   *   - 用 `:where()` 把特异性压到 0，连 0-1-0 的选择器都能覆盖它。
+   *   - 只列颜色/阴影/透明度/几何变换，**不列 width/height/padding/margin**，
+   *     所以永远不可能因为这条规则产生布局过渡。
+   *   - 150ms 落在「微交互 100–200ms」档，缓动沿用全站统一的
+   *     cubic-bezier(0.22, 1, 0.36, 1)（Apple 的 ease-out-quint 近似）。
+   *   - 四态（省电 / 减少动效 / 关动效 / 窗口隐藏）里由既有的
+   *     `transition-duration: 0.001ms !important` 与媒体查询兜底压掉，
+   *     优先级与层都不影响那两条 !important。
+   *
+   * `label` 也列进来：勾选框的「只看失败」这类标签是 `hover:text-ink`，
+   * 它们本质上是可点区域（input 被 sr-only 藏了，点击靠 label 转发）。
+   */
+  :where(button, a[href], [role='button'], summary, label, select) {
+    transition-property: color, background-color, border-color, box-shadow, opacity,
+      transform, translate, scale;
+    transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+    transition-duration: 150ms;
+    transition-delay: 0s;
+  }
 }
 
 .tabular-nums {
@@ -775,25 +812,39 @@ html[data-fx='off'] .rg-toast {
     @apply border border-hairline/80 bg-surface/90 backdrop-blur-2xl backdrop-saturate-150 shadow-[0_24px_60px_rgba(0,0,0,0.2)] dark:bg-surface/90 dark:shadow-[0_28px_70px_rgba(0,0,0,0.65)];
   }
 
-  /* Sophisticated Monochrome + Semantic Action Buttons */
+  /* Sophisticated Monochrome + Semantic Action Buttons
+   *
+   * §4.151：这 5 个类原本全都只写了 `transition-transform duration-150`，
+   * 但它们的 hover 改的是**颜色**（primary/secondary/ghost/danger 改 bg，
+   * accent 改 filter 亮度）。transition-property 不含 background-color /
+   * filter，于是 hover 是 0ms 硬切 —— 实测 computed `transitionProperty`
+   * 恒为 `transform`，`transitionDuration` 0.15s 全花在 `active:scale` 上。
+   * 点下去先「没反应」，然后背景色突然一跳，正是用户说的「动效没体现」。
+   *
+   * 这 5 个类在 12 个页面里共 64 处（primary 11 / secondary 34 /
+   * ghost 18 / danger 1），是全站最高频的按钮底座，所以一次修全。
+   * 属性集合手动列全而不是用 `transition-all`：all 会把 layout 属性也带上，
+   * 一旦哪个按钮的 hover 将来加了 padding/margin 就会抖。
+   * 时长仍是 150ms（微交互 100–200ms 档），`active:scale` 的 transform
+   * 过渡照旧由这条覆盖，按下反馈不变。 */
   .btn-apple-primary {
-    @apply inline-flex shrink-0 select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-[10px] bg-zinc-900 px-3.5 py-1.5 text-[12.5px] font-semibold text-white shadow-[0_1px_2px_rgba(0,0,0,0.18),inset_0_1px_0_rgba(255,255,255,0.14)] transition-transform duration-150 hover:bg-zinc-800 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 dark:bg-sky-400 dark:text-zinc-950 dark:hover:bg-sky-300;
+    @apply inline-flex shrink-0 select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-[10px] bg-zinc-900 px-3.5 py-1.5 text-[12.5px] font-semibold text-white shadow-[0_1px_2px_rgba(0,0,0,0.18),inset_0_1px_0_rgba(255,255,255,0.14)] transition-[color,background-color,border-color,box-shadow,transform] duration-150 hover:bg-zinc-800 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 dark:bg-sky-400 dark:text-zinc-950 dark:hover:bg-sky-300;
   }
 
   .btn-apple-accent {
-    @apply inline-flex shrink-0 select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-[10px] bg-gradient-to-b from-sky-500 to-sky-600 px-3.5 py-1.5 text-[12.5px] font-semibold text-white shadow-[0_2px_8px_rgba(14,165,233,0.32),inset_0_1px_0_rgba(255,255,255,0.25)] transition-transform duration-150 hover:brightness-105 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45;
+    @apply inline-flex shrink-0 select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-[10px] bg-gradient-to-b from-sky-500 to-sky-600 px-3.5 py-1.5 text-[12.5px] font-semibold text-white shadow-[0_2px_8px_rgba(14,165,233,0.32),inset_0_1px_0_rgba(255,255,255,0.25)] transition-[color,background-color,border-color,box-shadow,filter,transform] duration-150 hover:brightness-105 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45;
   }
 
   .btn-apple-secondary {
-    @apply inline-flex shrink-0 select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-[10px] border border-hairline bg-surface px-3 py-1.5 text-[12.5px] font-medium text-ink shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition-transform duration-150 hover:bg-elevated active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 dark:bg-elevated dark:hover:bg-white/[0.12];
+    @apply inline-flex shrink-0 select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-[10px] border border-hairline bg-surface px-3 py-1.5 text-[12.5px] font-medium text-ink shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition-[color,background-color,border-color,box-shadow,transform] duration-150 hover:bg-elevated active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 dark:bg-elevated dark:hover:bg-white/[0.12];
   }
 
   .btn-apple-ghost {
-    @apply inline-flex shrink-0 select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-[8px] px-2.5 py-1 text-[12px] font-medium text-muted transition-transform duration-150 hover:bg-black/[0.05] hover:text-ink active:scale-[0.97] disabled:opacity-40 dark:hover:bg-white/[0.08];
+    @apply inline-flex shrink-0 select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-[8px] px-2.5 py-1 text-[12px] font-medium text-muted transition-[color,background-color,border-color,box-shadow,transform] duration-150 hover:bg-black/[0.05] hover:text-ink active:scale-[0.97] disabled:opacity-40 dark:hover:bg-white/[0.08];
   }
 
   .btn-apple-danger {
-    @apply inline-flex shrink-0 select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-[10px] bg-rose-500/[0.12] px-3 py-1.5 text-[12.5px] font-medium text-rose-600 transition-transform duration-150 hover:bg-rose-500/20 active:scale-[0.97] dark:bg-rose-500/20 dark:text-rose-400;
+    @apply inline-flex shrink-0 select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-[10px] bg-rose-500/[0.12] px-3 py-1.5 text-[12.5px] font-medium text-rose-600 transition-[color,background-color,border-color,box-shadow,transform] duration-150 hover:bg-rose-500/20 active:scale-[0.97] dark:bg-rose-500/20 dark:text-rose-400;
   }
 }
 

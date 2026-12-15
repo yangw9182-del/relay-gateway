@@ -577,7 +577,7 @@ export default function App() {
               onChange={(e) => changePoll(Number(e.target.value))}
               title="刷新频率"
               aria-label="刷新频率"
-              className="h-5 rounded border border-hairline/70 bg-transparent px-1 font-mono text-[10.5px] text-muted outline-none hover:text-ink"
+              className="h-5 rounded border border-hairline/70 bg-transparent px-1 font-mono text-[10.5px] text-muted outline-none transition-colors duration-150 hover:text-ink"
             >
               <option value={3000}>3s</option>
               <option value={5000}>5s</option>

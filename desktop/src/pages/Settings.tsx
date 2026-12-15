@@ -428,7 +428,10 @@ export function SettingsPage({
                 key={t.id}
                 type="button"
                 onClick={() => onSelectTheme(t.id)}
-                className={`group flex flex-col gap-2 rounded-xl border p-2.5 text-left transition-transform duration-150 active:scale-[0.98] ${
+                /* §4.151：`transition-transform` 管不到 hover 的
+                   `hover:bg-elevated` / `hover:border-sky-400/50`，
+                   7 张主题预览卡悬停时是硬切。改成显式列颜色 + transform。 */
+                className={`group flex flex-col gap-2 rounded-xl border p-2.5 text-left transition-[color,background-color,border-color,box-shadow,transform] duration-150 active:scale-[0.98] ${
                   active
                     ? 'border-sky-500 bg-sky-500/[0.06] ring-2 ring-sky-500/20'
                     : 'border-hairline/80 bg-elevated/60 hover:border-sky-400/50 hover:bg-elevated'

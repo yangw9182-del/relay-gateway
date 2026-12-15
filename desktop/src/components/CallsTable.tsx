@@ -172,7 +172,7 @@ export function CallsTable({
                           e.stopPropagation();
                           onInspectSite(c.gid);
                         }}
-                        className="truncate font-medium text-sky-600 hover:underline dark:text-sky-400"
+                        className="truncate font-medium text-sky-600 underline decoration-transparent transition-colors duration-150 hover:decoration-current dark:text-sky-400"
                         title={`查看站 ${c.gid}`}
                       >
                         {c.gid}

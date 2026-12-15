@@ -143,7 +143,10 @@ export function AppleCheckbox({
      兜底：没传 ariaLabel 就用 label，两者都空时由调用方负责给文案。 */
   const name = ariaLabel || label;
   return (
-    <label className="inline-flex cursor-pointer select-none items-center gap-1.5 whitespace-nowrap text-[12px] font-medium text-muted hover:text-ink">
+    /* §4.151：`hover:text-ink` 没有配 transition，勾选框标签是硬切颜色。
+       全站 12 页共 7 处（首页「只看失败」、签到页 5 个开关、接入站点 2 个）。
+       加 150ms 颜色过渡：微交互档，只动 color，不动布局。 */
+    <label className="inline-flex cursor-pointer select-none items-center gap-1.5 whitespace-nowrap text-[12px] font-medium text-muted transition-colors duration-150 hover:text-ink">
       <input
         type="checkbox"
         checked={checked}

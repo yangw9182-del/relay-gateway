@@ -408,7 +408,7 @@ export function CallHistoryPage({ onToast }: { onToast: (m: string, k?: 'ok' | '
               setQ('');
               setQDraft('');
             }}
-            className="text-[11.5px] font-medium text-sky-500 hover:underline"
+            className="text-[11.5px] font-medium text-sky-500 underline decoration-transparent transition-colors duration-150 hover:decoration-current"
           >
             清除 {activeFilters} 项筛选
           </button>
