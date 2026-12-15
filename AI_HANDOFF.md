@@ -24471,6 +24471,239 @@ CSS 一字未变，可以当作「这轮只加逻辑、没碰样式」的旁证�
 - **测完记得恢复默认布局**。鼠标测试会把 `traffic` 挪到 `[2,40,9,23]`，留着会让后续的「改前/改后」对照数字失真。
 - **后台标签页里 `getComputedStyle` 仍不可信**（§4.190 / §4.191 同一个坑），读样式前先 `tools.browser.screenshot({tabID})` 强制一帧。
 
+### 4.193 八个弹层都写了 `aria-modal="true"`，但背景从未真正隔离
+
+§4.189 给弹层补了焦点陷阱（Tab 循环 + 只让最上层吃 Esc），当时留了一个尾巴：`aria-modal="true"` 只是**一句声明**，DOM 里没有任何东西被隔离。本节把它补上。
+
+#### 4.193.1 探针：声明齐全，机制为零
+
+全站 8 个弹层的属性都是齐的（`rg -n 'aria-modal'`）：
+
+| 文件:行 | 层级 | 面板 |
+|---|---|---|
+| `pages/Subscriptions.tsx:507` | 页内 | OAuth 面板（`oauthPanelRef`，`aria-labelledby="rg-oauth-title"`） |
+| `pages/Subscriptions.tsx:617` | 页内 | Token 面板（`tokenPanelRef`） |
+| `pages/Checkin.tsx:1057` | 页内 | 导入 Cookie（`cookiePanelRef`，`z-[75]`） |
+| `components/SheetModal.tsx:78` | App 根 | 通用底部弹层（`z-[80]`） |
+| `components/CommandPalette.tsx:74` | App 根 | 命令面板（`aria-label="命令面板"`，`z-[75]`） |
+| `components/InspectorDrawer.tsx:251` | App 根 | 抽屉（`z-[65]`） |
+| `components/overview/FxPicker.tsx:95` | Overview 页内 | 动效选择器（`z-[60]`，`aria-label="积木动效"`） |
+| `components/TitleBar.tsx:265` | TitleBar 内 | 关闭窗口确认（`z-[80]`） |
+
+打开 Ctrl+K 后实测：
+
+```js
+({ inertCount: document.querySelectorAll('[inert]').length,        // 0
+   mainInertAncestor: !!document.getElementById('rg-main').closest('[inert]'), // false
+   panelRole: panel.getAttribute('role'),        // "dialog"
+   panelModal: panel.getAttribute('aria-modal'), // "true"
+   activeInPanel: panel.contains(document.activeElement) })       // true
+```
+
+焦点确实被 §4.189 关在面板里了，但 `inertCount: 0` —— **背景里整页 DOM 仍完整地挂在无障碍树上**。读屏器的虚拟光标（NVDA 的方向键浏览、VoiceOver 的 rotor）不走 Tab，它按无障碍树走，所以能一路读到侧栏、页头、栅格里的每张卡，尽管屏幕上它们被遮罩盖住。
+
+顺带确认环境支持：
+
+```js
+('inert' in HTMLElement.prototype)   // true
+```
+
+`inert` 让子树不可聚焦、不可点击、并且对辅助技术隐藏 —— 正是 `aria-modal` 想表达的东西。Chromium 102+ 支持，WebView2 满足。
+
+#### 4.193.2 为什么不能只 inert 一个固定节点
+
+App 的 DOM 是这样的（`App.tsx:454` 起）：
+
+```
+div.flex.h-screen
+├─ a.rg-skip
+├─ <TitleBar/>                      ← 弹层之一就在这里面
+├─ div.flex.min-h-0.flex-1
+│  ├─ <Sidebar/>
+│  └─ main#rg-main
+│     └─ div[ref=pageScrollRef].overflow-y-auto
+│        └─ div[key=view]           ← 12 个页面，其中 Subscriptions / Checkin
+│           └─ …                    ← 的弹层长在页面深处
+├─ <InspectorDrawer/>               ← App 级
+├─ <CommandPalette/>                ← App 级
+├─ <SheetModal/>                    ← App 级
+└─ <Toaster/>                       ← 播报通道
+```
+
+弹层挂载位置有三种高度（App 根 / 页面深处 / TitleBar 内部），没有「唯一一个背景节点」可以 inert。只 inert `#root` 的第一个子元素对 App 级弹层有效，对 Checkin 的 Cookie 弹层就完全无效 —— 那个弹层在 `div[key=view]` 里面，它的祖先全都在背景分支上。
+
+所以策略是**从弹层自己出发，沿祖先链向上，把每一层的兄弟节点都收进来，直到 `<body>`**：
+
+```ts
+function collectSiblings(el: HTMLElement): HTMLElement[] {
+  /* 先把「弹层根」抬到最外层的 fixed 祖先 */
+  let root: HTMLElement = el;
+  for (;;) {
+    const p = root.parentElement;
+    if (!p) break;
+    if (window.getComputedStyle(p).position !== 'fixed') break;
+    root = p;
+  }
+  const out: HTMLElement[] = [];
+  let cur: HTMLElement | null = root;
+  while (cur && cur !== document.body) {
+    const parent: HTMLElement | null = cur.parentElement;
+    if (!parent) break;
+    for (const child of Array.from(parent.children)) {
+      const sib = child as HTMLElement;
+      if (sib !== cur && !keepAlive(sib)) out.push(sib);
+    }
+    cur = parent;
+  }
+  return out;
+}
+```
+
+开头那个「抬到 fixed 祖先」的循环是必需的：FxPicker 的结构是
+
+```
+div.fixed.inset-0.z-[60]        ← role/aria-modal 在这里
+├─ div.rg-veil.absolute.inset-0  ← 点它关闭
+└─ div#rg-fx-picker              ← ref=box，真正的内容
+```
+
+面板 `ref` 指向的是里面的 `#rg-fx-picker`，遮罩是它的**兄弟**。如果从这个面板直接收兄弟，遮罩会被 inert 掉，点外面关闭就失效了。抬到最外层 `position:fixed` 的祖先之后，遮罩和面板一起算作「弹层」，背景才是真正要盖住的东西。
+
+#### 4.193.3 三处实现
+
+```ts
+let inerted: HTMLElement[] = [];
+
+/** 播报区 / 脚本 / 样式：对它们 inert 只会帮倒忙。 */
+function keepAlive(el: HTMLElement): boolean {
+  const tag = el.tagName;
+  if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'LINK' || tag === 'META') return true;
+  return el.matches('[aria-live], [role="status"], [role="alert"], [role="log"]');
+}
+
+/** 按当前栈顶重算背景隔离。挂载/卸载弹层时自动调用，也可手动触发。 */
+export function syncInert() {
+  for (const el of inerted) el.removeAttribute('inert');
+  inerted = [];
+  const top = topModalElement();
+  if (!top) return;
+  inerted = collectSiblings(top);
+  for (const el of inerted) el.setAttribute('inert', '');
+}
+```
+
+挂载点只有两个，都在已有的栈函数末尾：
+
+```ts
+export function registerModal(el: HTMLElement | null) {
+  if (!el) return;
+  const i = modalStack.indexOf(el);
+  if (i >= 0) modalStack.splice(i, 1);
+  modalStack.push(el);
+  syncInert();     // §4.193
+}
+
+export function unregisterModal(el: HTMLElement | null) {
+  if (el) {
+    const i = modalStack.indexOf(el);
+    if (i >= 0) modalStack.splice(i, 1);
+  }
+  for (let i = modalStack.length - 1; i >= 0; i--) {
+    if (!modalStack[i]?.isConnected) modalStack.splice(i, 1);
+  }
+  syncInert();
+}
+```
+
+**每次栈变化都整体重算，而不是增量维护。** 增量维护要处理「上层关了下层要恢复哪些」这类记账问题，很容易漏；重算每次只做 `removeAttribute` 全清 + 重新收集，代价是遍历到 body 的一小段祖先链，完全可忽略。叠层因此自动正确：上层打开时它的祖先链覆盖了下层的分支，下层自然被 inert；上层关闭后重算只收幸存者的兄弟，下层自动恢复。
+
+#### 4.193.4 两个非显然的决定
+
+**① Toaster 必须活着。**
+
+Toaster 是那个 `div.pointer-events-none.fixed.bottom-10.right-5.z-[90].flex.flex-col` 里带 `role="status" aria-live="polite"` 的容器，也是 §4.191（键盘移动/缩放）和 §4.192（鼠标拖动/缩放）**所有播报的落地处**。弹层开着时如果把它一起 inert，播报全部静音 —— 而弹层里恰恰是「导入 Cookie 成功 / 失败」这类最需要说话的场合。
+
+`keepAlive` 用 `el.matches('[aria-live], [role="status"], [role="alert"], [role="log"]')` 把它挑出来，同时顺手放行 `SCRIPT/STYLE/LINK/META`（对它们 inert 没有意义）。
+
+**② `unregisterModal` 收到 `null` 也必须清栈。**
+
+原实现第一行是 `if (!el) return;`。这在只做 Tab trap 时无害（焦点归还那段本来就有 `isConnected` 判活），但接上 inert 之后就致命了：**React 会在跑 effect cleanup 之前先把 ref 置为 null**，所以 cleanup 里那次调用经常递进来 `null` —— 栈清不掉，`topModalElement()` 永远返回那个已经卸载的元素，于是整个背景永久停在被 inert 的状态，关掉弹层后页面完全点不动。
+
+现在即使 `el` 为 null，也会先扫一遍 `modalStack` 把 `isConnected === false` 的条目剔除，再 `syncInert()`。`topModalElement()` 本身也会跳过断连节点，是第二层保险。
+
+#### 4.193.5 实测（真 Ctrl+K、真 Esc、真点遮罩）
+
+**Ctrl+K 命令面板**（App 级弹层）
+
+```
+inertCount: 3
+inertEls:  A.rg-skip
+           HEADER.flex.h-[44px].shrink-0.items-cente…   （标题栏）
+           DIV.flex.min-h-0.flex-1.overflow-hidde…      （侧栏 + main 的容器）
+inertContainsMain: true        ← #rg-main 有了 inert 祖先
+activeInPanel: true
+toastInert: false              ← 播报通道保住了
+```
+
+**Esc 关闭**
+
+```
+panelGone: true / inertAfter: 0 / mainInert: false
+```
+
+**FxPicker**（Overview 页内、挂在页面深处的弹层）
+
+```
+inertCount: 7
+inertEls:  A.rg-skip
+           HEADER（标题栏）
+           ASIDE（侧栏）
+           HEADER（页头）
+           DIV.flex.flex-wrap（页头按钮组）
+           DIV.rg-dash.w-full（栅格）
+           FOOTER
+veilExists: true / veilInert: false    ← 点遮罩关闭仍然可用
+```
+
+7 个节点，正是「沿祖先链逐层收兄弟」的结果 —— 页面深处弹层也能把整页正确隔离。
+
+**点遮罩关闭**
+
+```
+veil.dispatchEvent(new MouseEvent('click'))
+→ panelGone: true / inertAfter: 0 / pageInteractive: true
+```
+
+**焦点归还**
+
+```
+先 btn.focus() 到「动效」→ 按 Control+k → 按 Escape → 700ms
+restored: "动效" / tag: BUTTON / inertCount: 0
+```
+
+**叠层**：FxPicker 开着时按 Ctrl+K，命令面板**不会打开**（§4.189 的 mod+K 门禁），FxPicker 继续工作、`inertCount` 仍为 7。这个门禁本身就避免了「上层从页面深处打开」的最复杂情形，但 `syncInert` 的重算逻辑对叠层是无条件正确的。
+
+#### 4.193.6 门禁与构建
+
+```
+chkcss.py   index.css 3042 行 / 145917 B / braces 286=286 / unclosed 0   （未改 CSS）
+chkbt.py    issues 0 / total lines 1914                                   （未变：本轮只改 .ts）
+npx tsc     exit 0
+npm run build   7.73s
+  index-BrITfwOY.css   100802 B (100.80 kB)   ← 与上轮逐字节相同
+  index-CZ5KTGt_.js    415.13 kB (gzip 129.33)  ← 上轮 index-2lWVeaCQ.js 414.46（+0.67）
+```
+
+#### 4.193.7 踩坑
+
+- **`aria-modal="true"` 不等于隔离**。它只改变辅助技术的「预期」，不改变 DOM。要真隔离得用 `inert`（或 `aria-hidden`，但 `inert` 多了不可聚焦）。审计时 `document.querySelectorAll('[inert]').length` 是 0 就说明一个都没做。
+- **不能只 inert 某个固定节点**。弹层挂载位置有三种高度，必须从弹层自己出发向上收兄弟。写死 `#root` 的第一个子元素只对 App 级弹层有效。
+- **必须把弹层根抬到最外层 `position:fixed` 祖先**，否则遮罩（FxPicker 那种与面板平级的 `rg-veil`）会被 inert，点外面关闭失效。
+- **Toaster 一定要放行**。它有 `role=status aria-live=polite`，是所有播报的落地处；inert 掉它等于在弹层里静音。
+- **`unregisterModal` 不能因为收到 `null` 就 return。** React 在 effect cleanup 之前就把 ref 置 null，这个 `null` 是常态而不是异常。必须无条件清断连条目并重算，否则背景永久 inert。
+- **`collectSiblings` 里循环变量被重新赋值会导致 TS7022**。`const parent = cur.parentElement;` 在 `while (cur && …) { … cur = parent; }` 里推不出类型，要显式写 `const parent: HTMLElement | null`。
+- **inert 与 Tab trap 是互补的两件事**：`inert` 挡的是读屏器的虚拟光标浏览，焦点陷阱挡的是 Tab 键。两个都要有，缺一个都能绕过去。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
