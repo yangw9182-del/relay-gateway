@@ -26132,6 +26132,124 @@ hero 的 `minW` 是 6 栅格，871 主窗下用户真能把它拖到 289px。也
 - **别把 `36px` 当成缺陷。** 卡体自身的 `scrollHeight - clientHeight` 是极光层越界造成的，裁掉才是对的；真正该量的是正文层的差。
 - **`clamp()` 的下界就是窄宽下的定值。** `clamp(220px, 38cqi, 430px)` 在 289px 卡里恒等于 220px，`38cqi` 完全没参与 —— 排查这类溢出要按「下界 + 其它定值」算加法，不能看中间值。
 
+### 4.205 表格卡把自己的分页脚裁掉了：`min-height` 当硬地板用
+
+这是「卡片里少了一截」这一族里最难发现的一次。前几节（§4.204）盯的是卡片**内部**某一层溢出，这一节的问题恰好相反：卡内每一层都不溢，溢的是卡片自己，于是所有「找最深溢出的那个元素」的扫描器都会给出零命中。
+
+#### 4.205.1 探针：12 页扫 `overflow: hidden` 子树，5 处命中
+
+判定条件是 `getComputedStyle(el).overflowY` 为 `hidden` 或 `clip`，且 `scrollHeight - clientHeight >= 3`。十二页结果：
+
+| 页面 | 元素 | clientHeight / scrollHeight | 判定 |
+|---|---|---|---|
+| 运行概览 | `.apple-card.rg-hero-card` | 178 / 214 | 假 —— `<Aurora />` 绝对定位上下各越界 35px，设计意图 |
+| 运行概览 | `.rg-fluid-num`（5 个 KPI 数字） | 18 / 22 | 假 —— 行盒高于盒，墨迹仍在盒内 |
+| **账号运维** | **`.apple-card.rg-fill.overflow-hidden`** | **229 / 278** | **真** |
+| 设置与调试 | 某 `.overflow-hidden` | 0 / 403 | 假 —— 折叠面板收起时 `clientHeight` 为 0 |
+| 其余 9 页 | — | 0 | 无 |
+
+两条假阳性的排除过程记在 §4.205.6。真正的缺陷只有一个。
+
+#### 4.205.2 实测：98 + 132 + 48 = 278，卡只有 229
+
+`pages/Accounts.tsx:285` 的表格卡（`<div className="apple-card rg-fill overflow-hidden">`）在 871×678 主窗下的三个子项：
+
+```
+① 过滤栏    flex flex-wrap items-center gap-2.5 border-b border-hairline…
+            height 98   top 1    bottom 99
+② 滚动盒    rg-fill-body
+            height 132  top 99   bottom 231   overflow: auto
+③ 分页脚    flex items-center justify-between border-t border-hairline/7…
+            height 48   top 231  bottom 279   ← 整条落在卡片底边之外
+```
+
+卡片 `clientHeight` 229、`scrollHeight` 278、`overflow: hidden`。分页脚（页码、条数、上一页 / 下一页）被整条切掉，既看不见也点不到。
+
+再往卡内每一层扫一遍溢出（`overflow` 为 `auto`/`scroll`/`hidden` 且差值 ≥ 4）：**空数组**。所以任何「找最深溢出元素」的启发式在这里都是零结果 —— 溢出的主体是卡片自身，它没有更深的东西可指。
+
+#### 4.205.3 根因：`min-height: 132px` 与 180px 卡底线相加超支
+
+`index.css` 原 L1022-1027：
+
+```css
+.rg-fill > .rg-fill-body {
+  flex: 1 1 0%;
+  min-height: 132px;   /* ← 132 是硬地板，flex 永远压不下去 */
+  max-height: none;
+  overflow: auto;
+}
+```
+
+配合 `.rg-page-fit > .rg-fill { min-height: 180px; flex: 1 1 auto; overflow: hidden }`：卡片最矮可以到 180px，此时
+
+```
+180(卡下限) - 98(过滤栏) - 48(分页脚) = 34px
+```
+
+只剩 34px 给正文，而 `min-height: 132px` 强行要 132 —— 至少溢 98px。真实视口下卡是 229px（不是极端的 180），亏空 49px 就正好是实测的差值。
+
+注释里当年写「留 180px 给表格卡、其中 132px 给滚动盒（约 3 行）」是可以理解的意图：**希望正文别被压成 0 高**。但 `min-height` 是实现这个意图的错误工具，因为它保证了正文的高度，代价是牺牲排在它后面的兄弟 —— 而那个兄弟是分页脚。
+
+#### 4.205.4 修法：把 132 从 `min-height` 挪到 `flex-basis`
+
+```css
+.rg-fill > .rg-fill-body {
+  flex: 1 1 132px;
+  min-height: 0;
+  max-height: none;
+  overflow: auto;
+}
+```
+
+语义完全变了：
+
+- `flex-basis: 132px` 是**期望尺寸**，富余空间时它先占 132，然后按 `grow` 参与分配（所以大卡上正文不会变得更小）；
+- `min-height: 0` 去掉了硬地板，让 `flex-shrink` 真正生效；
+- 卡矮时，正文是三个子项里**唯一可收缩的那个**（头尾都是 `flex: 0 0 auto` 隐含的行内盒子），亏空全部由它吸收。
+
+算术校验：basis 132 + 98 + 48 = 278，卡 229 → 亏空 49 → 正文 83px（约两行表格），总高恰好 229。
+
+一条规则同时治 5 个页面：`Accounts` / `CallHistory` / `Groups` / `Models` / `Logs`（`.rg-fill` 的全部调用点）。
+
+#### 4.205.5 实测：7 档高度 × 5 页，footer 全在卡内
+
+做法：给卡片强设 `flex: 0 0 Npx; height: Npx`（`!important`，仅为测量），等 320ms 后量 `scrollHeight - clientHeight` 与「分页脚底边 - 卡底边」。
+
+**修改前**（同一视口同一页）：
+
+```
+clientHeight 229   scrollHeight 278   差值 49
+分页脚 bottom - 卡 bottom = +48.3px   ← 在外面
+```
+
+**修改后**：
+
+```
+账号运维   want 180 → ch 178  over 0  body  32  footIn -0.8
+           want 200 → ch 198  over 0  body  52  footIn -0.8
+           want 229 → ch 227  over 0  body  81  footIn -0.8
+           want 260 → ch 258  over 0  body 112  footIn -0.8
+           want 300 → ch 298  over 0  body 152  footIn -0.8
+           want 400 → ch 398  over 0  body 252  footIn -0.8
+           want 600 → ch 598  over 0  body 452  footIn -0.8
+
+接入站点   同上 7 档 over 0，body 131/151/180/211/251/351/551，footIn 全 -0.8
+可用模型   同上 7 档 over 0，body 等于卡高（无过滤栏无分页脚）
+```
+
+`footIn = -0.8` 是卡片 1px 边框加上取整，含义是**分页脚底边在卡底边之上**。修改前同一指标是 `+48.3`。
+
+`body` 在 180px 卡里被压到 32px 也没有报错 —— 那是唯一可收缩项尽职地让出空间，分页脚因此活下来。这正是这次修法想要的行为：**宁可正文矮一点，也不能让分页脚消失**。
+
+`CallHistory` 与 `Logs` 的 `rg-fill` 卡是条件挂载（`rows.length ? 'rg-fill' : ''`），网关未监听时页面上根本没有这张卡，故这两页没有运行时数据 —— 它们与 `Accounts` 走同一条 CSS 规则，由规则本身覆盖。
+
+#### 4.205.6 踩坑
+
+- **「卡内没有溢出」不代表卡片没被裁。** 这一轮的扫描先找最深溢出的子元素，结果是空数组；真正的差值长在卡片元素自己身上。判据必须两头都量：既有「最深溢出元素」，也有「`overflow: hidden` 容器自身的 `scrollHeight - clientHeight`」。
+- **`scrollHeight - clientHeight` 大不等于缺陷，要先看是谁撑的。** Hero 卡那 36px 来自 `<Aurora />`：绝对定位、`top: 166px`、高 250，上下各越出 35px，靠 `overflow: hidden` 裁出柔和边缘。那是设计。KPI 大数字那 4px 是行盒（`fontBoundingBoxAscent 19 + descent 6`，取整 22）比 18px 的盒更高，但用 canvas `actualBoundingBox*` 量真实墨迹 —— `0` 占 1.5~16.5、`万` 占 1.5~17.5、`亿` 占 0.5~17.5 —— 字形本身没有残缺。给它们加 `padding` 再 `margin` 负回去可以强行让 `scrollHeight == clientHeight`，但那只是把指标抹掉，收益为负。
+- **`min-height` 是「保底」还是「硬地板」，取决于它守的是自己的内容还是别人的空间。** 这里它守的是正文高度，代价却是从兄弟元素身上抢空间，于是抢赢了正文、抢死了分页脚。当同一层里既有「不可压缩的装饰性下限」又有「必须始终可见的兄弟」时，下限应该写在 `flex-basis` 上，让 `flex-shrink` 决定谁让步。
+- **折叠面板的 `clientHeight = 0` 会被误判成裁切。** 设置页那个 0 / 403 的元素是收起的详情面板，`scrollHeight` 有值但可视高度确实是 0 —— 判据要排除 `clientHeight === 0` 的情况，否则每页都会在收起态报一堆假阳性。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
