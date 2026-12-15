@@ -74,8 +74,19 @@ export function HeroModule({ ctx }: { ctx: OverviewCtx }) {
             于是右列被整体折到第二行 —— 卡片内部 142px 高装不下，scrollHeight
             183 平白挂出滚动条，右侧按钮面板也不在标题这一行。
             basis-0 后左块吃掉剩余宽度（960 下 373px、1440 下 681px），
-            实测五档均 142 == 142、横向 0 溢出，左块内容无截断。 */}
-        <div className="min-w-0 flex-1 basis-0 space-y-1.5">
+            实测五档均 142 == 142、横向 0 溢出，左块内容无截断。
+
+            §4.177：min-w-0 改成 min-w-[110px]。hero 的 minW 是 6，871 主窗下 6 栅格
+            只有 289px 卡宽、正文 249px，而右侧动作区是 shrink-0 的
+            `clamp(220px, 38cqi, 430px)` —— 220 + 6 间隙把左块挤到只剩 **29px**。
+            标题「控制总览」是 `truncate`，29px 里 clientWidth 归零（实测 cw 0 / sw 66），
+            于是卡头标题整个消失；同时 4 个字被逐字折行，内容自然高冲到 256px，
+            正文 142px 溢出 **114px**。给左块一个 110px 的下限后，220 + 110 + 6 放不进
+            249px，动作区改为折到第二行（这是它本来设计就支持的 flex-wrap 行为），
+            标题拿到 255px 完整显示，溢出同时从 114px 降到 53px（h10）/15px（h12）——
+            折行虽然多占一行，但比逐字折行省得多。宽卡不受影响（w12 左块 318px、
+            oy 仍 0）。 */}
+        <div className="min-w-[110px] flex-1 basis-0 space-y-1.5">
           <EditableTitle value={scope?.title} fallback="控制总览" size="rg-t-hero rg-hero-title tracking-tight" />
           <div className="flex flex-wrap items-center gap-2">
             <Pill tone={stats ? 'ok' : 'warn'}>
@@ -131,16 +142,30 @@ export function HeroModule({ ctx }: { ctx: OverviewCtx }) {
           </button>
           <button type="button" className="btn-apple-secondary w-full justify-center" onClick={() => onAction('verify')}>
             <Bolt size={14} className="text-amber-500" />
-            测速出口池
+            {/* §4.177：「测速出口池」5 个字实测 62.5px，加上 14px 图标、6px gap、
+                左右 14px 内边距 = 110.5px，而动作区每格只有 108px —— 图标被压成
+                12px（比同排三个窄 2px，视觉上略歪）。收到四个字（50px）后留 10px
+                余量，图标稳在 14px；文案与「常用运维」卡里的同名动作「测速出口」
+                对齐，不再一处叫「测速出口池」一处叫「测速出口」。 */}
+            测速出口
           </button>
           <button type="button" className="btn-apple-secondary w-full justify-center" onClick={() => onAction('reload')}>
             <RefreshCw size={14} />
             热重载
           </button>
+          {/* §4.177：这一格的文案原来写「打开签到中心」。
+              hero 的 2×2 动作区是 `clamp(220px, 38cqi, 430px)`，871 主窗下每格只有
+              108px；`btn-apple-primary` 左右各 14px 内边距 + 6px gap + 14px 图标，
+              留给文字只剩 60px，而「打开签到中心」实测 75px —— lucide 的 svg 默认
+              `flex-shrink: 1`，于是被压成 **0 宽**：四个按钮里唯独这一个没有图标，
+              左边缘比同排三个各空出 20px，看着像漏了一个。其余三个
+              （快速自检 50 / 测速出口池 62.5 / 热重载 37.5）都装得下。
+              收到四个字（50px）后图标回归 14px，仍能表达「进签到页」；这也和
+              同排三个的命名长度对齐。 */}
           <Magnetic strength={5} className="w-full">
             <button type="button" className="btn-apple-primary w-full justify-center" onClick={() => onNavigate('checkin')}>
               <CalendarCheck size={14} />
-              打开签到中心
+              签到中心
             </button>
           </Magnetic>
         </div>
