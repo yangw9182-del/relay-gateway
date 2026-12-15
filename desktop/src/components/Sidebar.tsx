@@ -158,7 +158,15 @@ export function Sidebar({ view, onSelect, stats, listen, themeId, onCycleTheme }
                 同色系但更淡，形成一套「区块—条目」两级标记。 */}
             <div
               id={`rg-navgrp-${gi}`}
-              className="relative px-2.5 pb-1.5 pl-[11px] text-[10.5px] font-semibold uppercase tracking-wider text-muted/80"
+              /* §4.171：本行原为 `text-muted/80`。分组标题是 10.5px 小字，属于正文
+                 阈值 4.5:1 的范畴，而 muted 加了 0.8 透明度之后在四个浅色主题里
+                 全部掉到线下 —— 侧栏底色上实测 porcelain 3.67 / graphite 3.47 /
+                 sakura 3.79 / sand 3.70（深色主题因为 muted 本身就亮，仍有 5.1+）。
+                 去掉 /80 用满档 muted：5.69 / 5.16 / 5.87 / 5.69，四主题全部过线，
+                 深色主题升到 7.1~7.5 也不刺眼。折中的 /90 不行 —— graphite 只有
+                 4.19，仍不合格。组成上的区分不靠降低透明度：这行还留着 font-semibold
+                 + uppercase + tracking-wider + 前置 2px 竖线，层级并不会糊。 */
+              className="relative px-2.5 pb-1.5 pl-[11px] text-[10.5px] font-semibold uppercase tracking-wider text-muted"
             >
               <span
                 aria-hidden
