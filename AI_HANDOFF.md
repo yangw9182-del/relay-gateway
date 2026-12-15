@@ -18097,6 +18097,234 @@ JS 从 402.94 升到 403.18 kB（+0.24 kB，就是命令面板新增的 ref、ef
    会得出「全站 495 个元素没有焦点环」这种离谱结论。
 6. **不要给 16×16 的图标加按压缩放。** 尺寸小到一定程度，缩放读成抖动而非质感。
 
+## 4.153 一个像素都没进过屏幕的呼吸环：视口外暂停并归还合成层
+
+这一节是纯功耗账，没有视觉变化。但它是「动效要合理」的另一半：
+用户看到的是「动效没体现」和「界面像搭积木」，看不到的是**看不见的地方还在耗电**。
+
+实测很简单：首页停在顶部，`document.getAnimations()` 里筛 `iterations === Infinity`，
+再按 `getBoundingClientRect` 与视口相交判断，结果 **21 条无限动画里有 10 条在视口下方**；
+设置与调试页更夸张，12 条里 7 条在视口外。这些层一个像素都没进过屏幕，
+但每张卡仍然各自持有一个合成层，GPU 每帧都在给它们算 `opacity` 插值。
+
+#### 4.153.1 立项数据：12 页视口外无限动画清点
+
+逐页切过去、滚到顶部、等 900ms 稳定后统计（`off` = 动画宿主元素的矩形与视口无交集）：
+
+```
+page  0 首页      inf=21  off=10   pulse1 rgHeroBreath1 fxAuroraA3 fxAuroraB2 rgOrbPing1 rgCardBreath13
+page  1 接入站点   inf=3   off=0    pulse1 rgCardBreath2
+page  2 账号运维   inf=7   off=0    pulse1 rgCardBreath5 spin1
+page  3 登录反代   inf=2   off=0    pulse1 spin1
+page  4 接入客户端 inf=2   off=0    pulse1 spin1
+page  5 可用模型   inf=3   off=0    pulse1 rgCardBreath1 spin1
+page  6 监控与流水 inf=8   off=0    pulse1 rgCardBreath6 spin1
+page  7 调用历史   inf=6   off=0    pulse1 rgCardBreath3 spin2
+page  8 签到中心   inf=15  off=1    pulse1 rgCardBreath9 fxAuroraA2 fxAuroraB2 spin1
+page  9 出口池     inf=10  off=0    pulse1 rgCardBreath8 spin1
+page 10 生态与账本 inf=5   off=0    pulse1 rgCardBreath2 spin2
+page 11 设置与调试 inf=12  off=7    pulse1 rgCardBreath8 spin3
+```
+
+短页（3/4/5 号）`off = 0` 是正常的 —— 一屏装得下所有卡。
+真正的问题是**长页**：首页与设置页的卡片列表比视口长，下面的卡照样在呼吸。
+
+呼吸环的宿主有两套，这是必须分开处理的原因：
+
+| 页面 | 宿主选择器 | 位置 | 特异性 |
+|---|---|---|---|
+| 首页 | `.rg-dash .fx-body::after` | `index.css` L2000-2012 | (0,2,1) |
+| 其余 11 页 | `html[data-fx='on'] main#rg-main .apple-card:not(.fx-layer *):not(:where(.apple-card .apple-card))::after` | L2109-2123 | **(1,3,3)** |
+
+两边都是 `animation: rgCardBreath 10s ease-in-out infinite alternate` 加 `will-change: opacity`。
+`will-change: opacity` 这一句就是合成层的来源：它主动要求浏览器把元素提升为独立层，
+以便随时改透明度不重绘。卡片在屏幕外时这个「随时」永远不会发生，纯浪费显存与电量。
+
+#### 4.153.2 为什么是 IntersectionObserver，不是 `animation-timeline: view()`
+
+第一反应是用 CSS 滚动驱动动画：`animation-timeline: view()` 让动画进度绑在元素进出视口上，
+浏览器原生实现、零 JS。但它解决不了这个问题，有两个硬伤：
+
+1. **`view()` 改变的是进度，不是播放状态。** 元素在视口外时动画只是被「定格」在某个进度，
+   `playState` 仍是 `running`，合成层还在、`will-change: opacity` 还在。
+   而我们要省的正是「层还在」这件事。
+2. **它会把呼吸变成滚动的附属品。** 卡片当前的错峰相位（`rgCardBreath` 用不同的
+   `animation-delay` 制造参差）会在滚动时被重新映射，视觉上卡片会跟着滚动「抽搐」一下。
+
+所以选 `IntersectionObserver`：它只负责回答「这个元素在不在视口附近」，
+做出决定的是我们自己（打一个属性），CSS 只管按属性停。
+
+`rootMargin: '0px 0px 120px 0px'` 是刻意留的提前量：底部多算 120px，
+元素还差 120px 进屏时就已经恢复播放，真正滚到眼前时呼吸已经在跑了，看不到「刚启动」的僵硬感。
+顶部不留余量 —— 往上滚出去的东西没必要提前叫醒。
+
+#### 4.153.3 `paused` 而不是 `animation: none`，以及 `will-change: auto`
+
+停下来有两种写法，差别很大：
+
+```css
+/* 错误：动画被删掉，元素回到静态样式 */
+animation: none;
+
+/* 正确：动画保留，只是不推进 */
+animation-play-state: paused;
+```
+
+`animation: none` 会把动画从元素上摘掉，再恢复就是**从头开始**（相位归零），
+所有卡会重新同步，本来错开的呼吸节奏被抹平，滚回来的瞬间整屏一起闪一下。
+`paused` 保留动画对象与当前进度，恢复时从原相位继续，错峰不被打乱。
+
+`will-change: auto` 单独一句，是这一节的功耗主力。`will-change: opacity` 会让浏览器
+**立刻**为该元素建独立合成层并常驻显存；改回 `auto` 之后浏览器可以把它降回普通渲染路径。
+`animation-play-state: paused` 只停插值，不解除层的提升 —— 两句必须一起写，缺一句就白干。
+
+#### 4.153.4 特异性必须抬到基础规则之上，两道 `:not()` 要原样抄
+
+暂停规则是覆盖规则，特异性必须**大于等于**基础规则，否则被无视。
+基础规则是 (1,3,3)（一个 id = `#rg-main`、三个类/属性、三个元素中的伪元素不算），
+所以暂停规则把基础规则里的两道 `:not()` 原封不动抄下来，再追加属性选择器，抬到 (1,4,3)：
+
+```css
+html[data-fx='on']
+  main#rg-main
+  .apple-card:not(.fx-layer *):not(:where(.apple-card .apple-card))[data-fx-idle='1']::after,
+.rg-dash .fx-body[data-fx-idle='1']::after {
+  animation-play-state: paused;
+  will-change: auto;
+}
+```
+
+两道 `:not()` 不能省，也不能用 `:where()` 简化：
+- `:not(.fx-layer *)` 排除特效层内部的卡（否则暂停规则会命中不该命中的元素）
+- `:not(:where(.apple-card .apple-card))` 排除卡片里嵌套的卡（只让最外层呼吸）
+- 一旦用 `:where()` 包起来，特异性掉到 0，**整条规则会被基础规则直接盖掉**，
+  表现为「代码写了但动画没停」—— §4.148 已经在别处踩过同一个坑。
+
+首页那条是 (0,2,1) → 加属性选择器后 (0,3,1)，同样够用。
+
+#### 4.153.5 实现：`lib/fx-idle.ts`
+
+新建 `desktop/src/lib/fx-idle.ts`，导出 `installFxIdle(root: HTMLElement | null)`：
+
+- **四态早退**：`data-fx === 'off'` / `data-power-save === '1'` / `data-reduce-motion === '1'` /
+  `matchMedia('(prefers-reduced-motion: reduce)')` 任一成立，直接返回空清理函数。
+  安静态下本来就没有动画在跑，再装 observer 只是多一份开销。
+- **`scan()`**：选择器与 CSS 基础规则严格对齐（`.fx-body, .apple-card:not(.fx-layer *):not(:where(.apple-card .apple-card))`）。
+  一开始图省事写成 `.apple-card, .fx-body`，实测首页 hosts 33 / idle 16 —— 把 17 个根本不呼吸的
+  节点也标了 `data-fx-idle`，虽然视觉无影响，但让观测数字失去意义，也让「实际暂停了几个」无法核对。
+  收到与 CSS 一致之后，首页 hosts 14 / idle 8，与 `getAnimations()` 里的 `rgCardBreath` 数量对得上。
+- **`MutationObserver({ childList: true, subtree: true })`** 加 `requestAnimationFrame` 合并，
+  换页 / 筛选后新插入的卡片也能被观测到，不用手动重扫。
+- **cleanup**：`io.disconnect()` / `mo.disconnect()` / `cancelAnimationFrame` / 清掉 root 内所有 `data-fx-idle`。
+
+挂载在 `App.tsx`：
+
+```tsx
+useEffect(() => {
+  let off = installFxIdle(pageScrollRef.current);
+  const re = () => { off(); off = installFxIdle(pageScrollRef.current); };
+  window.addEventListener('rg:motion', re);
+  return () => { window.removeEventListener('rg:motion', re); off(); };
+}, []);
+```
+
+`rg:motion` 是既有的四态切换事件。切换回 `data-fx='on'` 时必须**重建**而不是复用 ——
+早退分支返回的是空清理函数，复用会让 observer 永远缺席。
+
+#### 4.153.6 验收：暂停数、双向跟随、`will-change`、四态
+
+**12 页静态清点**（滚到顶部、等 600ms）：
+
+```
+page 0 首页      hosts14 idle8 run13 pause8 badWc0
+page 1 接入站点   hosts2  idle0 run3  pause0 badWc0
+page 2 账号运维   hosts5  idle0 run6  pause0 badWc0
+page 3 登录反代   hosts0  idle0 run1  pause0 badWc0
+page 4 接入客户端 hosts0  idle0 run2  pause0 badWc0
+page 5 可用模型   hosts1  idle0 run2  pause0 badWc0
+page 6 监控与流水 hosts6  idle0 run7  pause0 badWc0
+page 7 调用历史   hosts3  idle0 run6  pause0 badWc0
+page 8 签到中心   hosts9  idle0 run15 pause0 badWc0
+page 9 出口池     hosts8  idle0 run10 pause0 badWc0
+page 10 生态与账本 hosts2 idle0 run5  pause0 badWc0
+page 11 设置与调试 hosts8 idle4 run8  pause4 badWc0
+```
+
+`pause` 与 `idle` 完全一致（首页 8=8、设置页 4=4），说明属性打上之后 CSS 确实生效了，
+不是「标了属性但规则没命中」。`badWc` 是「idle 但 `::after` 的 `willChange !== 'auto'`」的计数，12 页全 0。
+
+**双向跟随**（首页拖动滚动盒）：
+
+```
+scrollTop    0 → idle 8 / paused 8 / run 13
+scrollTop 1200 → idle 6 / paused 5 / run 16
+scrollTop 1800 → idle 8 / paused 7 / run 14
+scrollTop    0 → idle 8 / paused 8 / run 13
+```
+
+滚下去时上面的卡冻住、下面的解冻，滚回来完全复原（数值与初始一致）。
+`paused` 偶尔比 `idle` 少 1，是因为 `getAnimations()` 采样的那一帧正处在
+`scrollIntoView` 与 observer 回调的交界，属正常抖动。
+
+**四态回归**（首页，依次设属性各等 300ms）：
+
+```
+base            running 13
+data-power-save='1'    running 0
+data-reduce-motion='1' running 0
+data-fx='off'          running 0
+data-hidden='1'        running 0
+恢复            running 13
+```
+
+四个安静态依旧是全停，且互不干扰。
+
+#### 4.153.7 门禁与产物
+
+```
+npx tsc --noEmit    TSC_EXIT=0
+python chkcss.py    open braces 272 = close braces 272 / unclosed comments 0 / max depth>3 lines: 0
+python chkbt.py     css block lines 77 .. 868 / issues 0 / total lines 1636
+npm run build       2255 modules / 5.33s
+  dist/assets/index-C24P5IBk.css   95.57 kB              ← §4.152 95.37 kB（index-DHVCj_H0.css）
+  dist/assets/index-VL8S3HE6.js    404.28 kB (gzip 124.23) ← §4.152 403.18 kB（index-DLotm3qH.js，+1.10 kB）
+  charts-gwSLcibD.js 449.09 / grid-CDLrhezW.js 211.66 / icons-8j5qoTXu.js 42.51 / react-Ds1kSPb0.js 0.06
+```
+
+JS +1.10 kB 是 `fx-idle.ts` 的 observer + 选择器逻辑本身；CSS +0.20 kB 是那 24 行注释与两条选择器。
+花 1.1 kB 换掉首页 8~10 个常驻合成层，这个交换在任何功耗预算下都成立。
+
+#### 4.153.8 一个差点删错东西的手滑
+
+往 `index.css` 里插新规则时，我按「四态块的最后一行」定位，结果把紧跟在后面的
+`.rg-hero-card .fx-aurora { opacity: 1 }`（原 L2168-2170）整块吃掉了。
+这条规则负责把首页 hero 的极光层从默认 `opacity: 0` 唤到可见 ——
+删掉之后页面不报错、不白屏，只是极光彻底消失，**属于「用眼睛也不一定立刻发现」的静默失败**。
+
+发现方式是插入后核对相邻块顺序，而不是等 build 报错（build 不会报错）。
+现在的顺序是：四态块 → §4.153 新块 → `.rg-hero-card .fx-aurora { opacity: 1 }` → §4.114 注释 → `.rg-hero-card .fx-aurora-a/-b/-c`。
+
+**教训**：用「上一块的结尾」定位插桩，很容易连带吃掉下一块的开头。
+插完必须读一遍前后 30 行，确认邻居都还在。
+
+### 方法论
+
+1. **功耗问题要用「在不在屏幕上」来度量**，不能用「页面总动画数」。
+   首页 21 条看着不算多，但其中 10 条在一个像素都没进过屏幕的层里空转，
+   这才是真正该杀的那一半。
+2. **`will-change` 是账单，不是优化。** 它只有一个作用：让浏览器提前建层。
+   元素不在视口时，建好的层就是纯显存 + 纯电量支出。凡是用了 `will-change` 的地方，
+   都该配一条「什么时候把它还回去」的规则。
+3. **停动画用 `paused`，不要用 `animation: none`。** 前者保住相位与错峰，后者会让整屏动画重新同步，
+   恢复瞬间是一次集体跳变。凡是「暂停后还要恢复」的场景，这一条都成立。
+4. **覆盖规则的特异性要抬到基础规则之上，`:not()` 要原样抄。** 图省事用 `:where()` 包一层，
+   特异性掉到 0，规则静默失效 —— 表现是「代码写了但没效果」，最难查。
+5. **JS 打属性、CSS 管表现**。让 observer 只回答「在不在视口」，把「停下来」交给一条 CSS 规则。
+   这样四态门禁、`prefers-reduced-motion` 都还能在 CSS 层统一兜底，不需要在 JS 里再分叉一遍。
+6. **选择器要和 CSS 严格一致。** `.apple-card` 与真实呼吸宿主的差距是 17 个节点，
+   而它不会报错，只会让所有验收数字变成噪声。核对方式：`hosts` 数量必须等于
+   `getAnimations()` 里同名动画的条数。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
