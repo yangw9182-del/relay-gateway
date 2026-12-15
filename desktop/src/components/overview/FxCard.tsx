@@ -79,6 +79,43 @@ function usePowerSaver(): boolean {
  * - 关掉动效 / 减少动效时 `enabled` 为 false：不加类、不挂观察者。
  *
  * 只碰 opacity 与 translate 两个属性，没有 animation、没有 fill-mode。
+ *
+ * §4.163：`threshold` 从 0.01 改成 0。这是一个会让**整块卡永久透明**的真 bug，
+ * 不是观感微调。复现与量化（960x620 最小窗口、默认 4 项动效、纯滚动不干预）：
+ *
+ *   首页滚到 scrollTop=0，第 8 块 294px 高的卡 rect.top=1351（视口外）→ 首帧
+ *   callback 给它加 `.fx-pre`（opacity 0 / translate 0 10px），这是对的；
+ *   滚到 scrollTop=700 停住，该卡 rect=[651,945]，屏幕上已经露出来 7px 的一条
+ *   （rootBounds 底部被 rootMargin 内缩到 658），但
+ *   intersectionRatio = 7 / 294 = 0.0075 < 0.01 → `isIntersecting` 是 **false**
+ *   → 走不到摘 `.fx-pre` 的分支，也不 `unobserve`，于是它就那么一直
+ *   opacity 0 地占着 294px 的位置，等 1.5s / 3s / 4.8s 都不变。
+ *   用户看到的是：往下滚，某张卡的位置空着、里面什么都没有。
+ *
+ * 根因是 `threshold` 的语义是「**交叠面积占元素总面积的百分比**」，不是
+ * 「露出来多少像素」。矮卡（100~180px）用 0.01 没问题——露 1px 就 1% 了；
+ * 但首页有大卡（294px / 370px / 408px），只要底部内缩让可见条带窄于 1%，
+ * 就出现「明明在屏幕上、判定却是不相交」的盲区。而 rootMargin 底部内缩
+ * `-6%` 正是为了「刚露头不启动」，两者叠在一起必然踩到。
+ *
+ * 改 threshold 为 0：只要有 1px 交叠就算相交，立刻摘类，过渡照样由
+ * `.fx-scrollReveal` 的 260ms transition 负责。
+ * 代价是回调次数略多（每块卡多一次 0 → 非零的临界回调），可忽略。
+ *
+ * §4.163 第二刀：`rootMargin` 从 `0px 0px -6% 0px` 改成 `0px`。
+ * 上面的 threshold 修好之后还剩一条更隐蔽的死带：观察者的 root 是**视口**
+ * （没有显式传 root，所以不是那个 `overflow-y-auto` 滚动盒），`-6%` 缩的
+ * 是视口底边——860 高窗口缩掉 51.6px，rootBounds 底部落在 808，而滚动盒
+ * 底边在 832（标题栏 44 + 主区 816，底部还留 28px 内边距）。于是滚动盒里
+ * 808~832 这 24px 条带内的内容是**看得见的**，但判定上是「在 rootBounds
+ * 之外」。以前 threshold 0.01 时这段是彻底不可见；现在 threshold 0 也只是
+ * 把死带从「整块卡」缩小到「底部 24px 条带」，卡刚从底下探进来那 24px 里
+ * 仍然是 opacity 0。
+ * 直接去掉内缩：`rootMargin: '0px'`，rootBounds 就是整个视口（860），
+ * 完整包住滚动盒（44~832），一条死带都不剩。原来 `-6%` 唯一的用处是
+ * 「刚露头 1~2px 先不启动，等进来一点再演」，但卡本身带着
+ * `translate: 0 10px` 的起手位，淡入时天然有 10px 的下沉感，不需要再靠
+ * rootMargin 拖延；而且拖延会让「卡片从底部升起」的节奏断掉。
  */
 function useScrollReveal(root: React.RefObject<HTMLDivElement | null>, enabled: boolean) {
   useEffect(() => {
@@ -102,7 +139,8 @@ function useScrollReveal(root: React.RefObject<HTMLDivElement | null>, enabled: 
         }
         first = false;
       },
-      { threshold: 0.01, rootMargin: '0px 0px -6% 0px' },
+      // threshold 0 + rootMargin 0 —— 只要有 1px 交叠就算进了视口（§4.163）
+      { threshold: 0, rootMargin: '0px' },
     );
     io.observe(el);
     return () => {
