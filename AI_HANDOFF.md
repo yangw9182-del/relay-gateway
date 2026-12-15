@@ -19657,6 +19657,158 @@ npm run build          2256 modules / 4.88s
 结论：不做页头重构。将来若要做，前提是先把 p5 的搜索框 / 复选框在窄屏收敛成图标
 模式，另立一节。
 
+## 4.161 换主题「闪一下」的根因：View Transition 两层错峰导致中段漏底
+
+§4.160 刚把入场曲线统一到 easeOutCubic，紧接着复查主题切换，发现一个被「动效正常」
+掩盖了大半年的真实缺陷：**跨主题交叉淡化在中段会掉到 0.79 合成不透明度**。
+亮主题换暗主题，画面先「黑一下」再回来；暗换亮是「白一下」。用户说的
+「换主题像闪了一下」，不是错觉，是能算出来的。
+
+#### 4.161.1 现象与量化
+
+`lib/themes.ts` 的 `applyThemeAnimated` 在动效允许时走 `document.startViewTransition`，
+浏览器会生成一对伪元素快照：`::view-transition-old(root)`（切换前的画面）和
+`::view-transition-new(root)`（切换后的画面）。
+
+§4.160 之前，两者的时长/曲线是**刻意错峰**的：
+
+```
+::view-transition-old(root)  → 120ms  ease-out
+::view-transition-new(root)  → 260ms  cubic-bezier(0.33, 1, 0.68, 1)
+```
+
+当时的注释写着「旧的退去、新的显出来」，听起来对，实际上错在**没有约束两者之和**。
+在 probe iframe 里逐点采样两层 computed opacity：
+
+```
+t=0    old 1.000 + new 0.000 = 1.000
+t=20   old 0.842 + new 0.215 = 1.057
+t=40   old 0.622 + new 0.395 = 1.017
+t=60   old 0.315 + new 0.544 = 0.859   ← 开始漏底
+t=80   old 0.140 + new 0.667 = 0.807
+t=100  old 0.028 + new 0.764 = 0.792   ← 最低点
+t=120  old 0.000 + new 0.841 = 0.841
+t=160  old 0.000 + new 0.941 = 0.941
+t=260  old 0.000 + new 1.000 = 1.000
+```
+
+t=20 处 1.057 是轻微过曝（旧快照还没退多少、新快照已经上来了），t=60~120 是真正的
+塌陷区。**为什么不是简单的「两张半透明图叠起来」**：`::view-transition-image-pair`
+是 `position: absolute` 且两个子层都不铺底色，它们只叠加在 `::view-transition(root)`
+之上；一旦两者不透明度之和小于 1，透出来的就是背后的**页面底色**，而不是旧画面。
+
+所以亮→暗时那 40ms 的 0.79 会读到「页面底色比两边都暗」，暗→亮时读到「比两边都亮」。
+一帧到两帧的事，但眼睛对这种**全屏亮度突变**极其敏感，读起来就是「闪了一下」。
+
+#### 4.161.2 修复：同长同曲线
+
+```css
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 260ms;
+  animation-timing-function: cubic-bezier(0.33, 1, 0.68, 1);
+}
+```
+
+两条动画用**完全相同**的时长与曲线，则 `old(t) = 1 - new(t)` 恒成立（同一 easing
+在 t 处返回同一个 progress，一个正放一个反放），合成不透明度全程精确为 1。
+
+保留 260ms：仍在「页面级过渡 200~300ms」区间，也与 §4.160 的页内入场同档，
+切主题和切页面的节奏感一致。
+
+改后实测（同样逐点采样）：
+
+```
+t=0    o 1.000  n 0.000  sum 1.000
+t=20   o 0.785  n 0.215  sum 1.000
+t=40   o 0.605  n 0.395  sum 1.000
+t=60   o 0.456  n 0.544  sum 1.000
+t=80   o 0.333  n 0.667  sum 1.000
+t=100  o 0.236  n 0.764  sum 1.000
+t=120  o 0.159  n 0.841  sum 1.000
+t=140  o 0.101  n 0.899  sum 1.000
+t=160  o 0.059  n 0.941  sum 1.000
+t=180  o 0.031  n 0.969  sum 1.000
+t=200  o 0.013  n 0.987  sum 1.000
+t=220  o 0.004  n 0.996  sum 1.000
+t=240  o 0.001  n 0.999  sum 1.000
+t=260  o 0.000  n 1.000  sum 1.000
+min = 1.000
+```
+
+computed `::view-transition-old(root)` 的 `animationTimingFunction` 已确认是
+`cubic-bezier(0.33, 1, 0.68, 1)`，不是被别处的 `!important` 盖掉。
+
+#### 4.161.3 段落注释同步改写
+
+`index.css` L464-472 那段原本写的是「旧快照快出（120ms、ease-out），新快照慢入，
+两者错峰，中段不会双层雾叠」。这句结论本身是错的（错峰恰恰是中段塌陷的原因），
+改写成三条：
+
+1. 旧快照与新快照**同长同曲线**（260ms、cubic-bezier(.33,1,.68,1)）；
+2. §4.161 之前的错峰做法实测到 t=120ms 时合成不透明度只剩 0.841，t=100ms 只有 0.792，
+   画面会「透过两层飘到页面底色」暗一档，看起来就是闪一下；
+3. 同曲线后 `old + new ≡ 1`，合成全程 1.000，是纯 A→B 替换。
+
+`::view-transition-old(root)` 上方新加 §4.161 注释块，把改前逐点实测表（t=60/100/120
+三行）与根因（image-pair 不铺底）写进去，避免以后又被「错峰更好看」这种直觉改回去。
+
+#### 4.161.4 四态回归（兜底未被破坏）
+
+`index.css` L508-513 那组规则靠 `html[data-reduce-motion='1']::view-transition-old(root)`
+等选择器把两层都置 `animation: none`。改动只换了 old 的时长与曲线，选择器完全没动，
+实测结果：
+
+```
+base          → [group(root), new(root), old(root)]   三层齐全
+reduceMotion  → [group(root)]    ← 只剩 group，两层都被 animation: none 关掉
+powerSave     → [group(root)]
+fxOff         → [group(root)]
+（测完 theme 已还原为 sand）
+```
+
+#### 4.161.5 顺带复查：切页 fadeIn 未退化
+
+同一轮把 §4.160 的 fadeIn 重新采一遍，确认没有被这次改动波及：
+
+```
+name fadeIn / dur 0.26s / tf cubic-bezier(0.33,1,0.68,1) / fill none
+t=0    op 0     tf matrix(0.995,0,0,0.995,0,8)
+t=65   op 0.577 tf matrix(0.997887,...,0,3.38127)
+t=130  op 0.872 tf matrix(0.999361,...,0,1.02239)
+t=195  op 0.983 tf matrix(0.999917,...,0,0.132928)
+t=260  op 1     tf none
+```
+
+#### 4.161.6 门禁
+
+```
+npx tsc --noEmit       TSC_EXIT=0
+chkcss.py              lines 2705 / bytes 124710 / braces 273=273
+                       unclosed comments 0 / max depth>3: 0
+chkbt.py               issues 0 / total lines 1640
+npm run build          2256 modules / 4.86s
+                       index-BLe18GQ8.css  98.19 kB (gzip 17.88)
+                       index-7zq7ra_n.js   405.46 kB (gzip 124.68)
+                       charts-gwSLcibD.js 449.09 kB / grid-CDLrhezW.js 211.66 kB
+```
+
+改动 1 个文件（`desktop/src/index.css`），只动 `::view-transition-old(root)` 的
+`animation-duration` 与 `animation-timing-function`，加两段注释。
+
+#### 4.161.7 方法论沉淀：调试 View Transition 的三个坑
+
+1. **必须在 iframe 里测**。在主 frame 里 `startViewTransition` 后拿到的动画列表只有
+   `group(root)` + `new(root)`，`old(root)` 层根本不存在（页面本身没有滚动容器时的
+   浏览器行为）。probe iframe 里三层才齐全。
+2. **读动画要在 `p.ready` 的回调里读**。`await p.ready` 之后另起一个 evaluate 去
+   `getAnimations()`，有时只能读到 2 条；写在 `.then()` 里稳定拿到 3 条。
+3. **做 A/B 对比时每轮之间要间隔 ≥50ms 并重新 `startViewTransition`**。用
+   `document.createElement('style')` 注入 `!important` 覆盖后立刻再切一次，
+   UA 会复用上一轮的伪元素样式，读到的是旧曲线。
+4. 快速连按 Alt+T 时 window 上的 `rej: Transition was skipped` 是 UA 主动跳过上一轮，
+   **不是缺陷**，不用修。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
