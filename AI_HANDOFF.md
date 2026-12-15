@@ -20396,6 +20396,158 @@ dist 里 CSS 的 hash 也和上一版相同 —— 因为 `rg-veil` 这个类名
 「没覆盖」的是真实抽屉的遮挡与点击穿透，但这两者本次一个字符都没动，
 所以代理证据足够；如果改动涉及层级或事件，就必须先把服务拉起来做端到端。
 
+### 4.166 toast 加堆叠上限，并把「成功 / 警告 / 失败」从颜色换成形状
+
+#### 4.166.1 立项：连点七次，七条一模一样的气泡堆满右屏
+
+`.rg-toast` 是 InspectorDrawer（12 处）与 MiniHud（7 处）唯一的反馈通道。
+`App.tsx` 的 `toast()` 原来是纯追加：
+
+```tsx
+setToasts((prev) => [...prev, { id, msg, kind }]);
+```
+
+只有各自的 2.5s / 4.2s 定时器会移除条目，没有任何条数约束。1340×860 下实测：
+点「点击复制接口地址」7 次（间隔 90ms），屏幕上真的并排堆了 7 条：
+
+```
+n = 7
+容器 box = [1222, 490, 98, 330]     ← 从右下角一路长到屏幕中部
+每条 top = 490 / 538 / 587 / 635 / 683 / 732 / 780    w 96 / h 40
+```
+
+330px 高的竖条，内容全是同一句「复制失败」。这些提示互不隶属，用户只需要知道
+最近发生了什么，旧的不必留着。
+
+同时发现的第二条问题在 `Toaster.tsx`：三种 `kind` 只有一颗 2px 圆点的颜色差异
+（`#FF3B30` 红 / `#FF9500` 橙 / `#34C759` 绿）。这三个值是硬编码的十六进制，
+既不读 `--c-accent`，也不响应 `data-colorblind` —— 而 `data-colorblind='1'`
+目前全站只改 `--c-accent` 一个变量（`index.css` L133-146）。于是红绿色盲用户
+看到的是「圆点，亮一点 / 暗一点」，`kind` 这条信息彻底丢失。而这套 toast 是
+抽屉与悬浮窗唯一的反馈通道，`bad`（失败）与 `ok`（成功）恰好落在红绿色盲
+最难分的那条轴上。
+
+#### 4.166.2 改法一：堆叠上限 3 条
+
+`desktop/src/App.tsx` 的 `toast()` 里加 `.slice(-3)`：
+
+```tsx
+setToasts((prev) => [...prev, { id, msg, kind }].slice(-3));
+```
+
+- 用 `slice(-3)` 而不是 `shift()` 循环：超出时丢最旧的一条，新的一条永远在
+  最下方。容器是 `flex-col` + `items-end`，所以视觉上贴着右下角，
+  符合「最新消息离鼠标最近」的直觉。
+- 被丢弃的旧条目，它的定时器仍会在 2.5 / 4.2 秒后触发，但那时 `filter` 已经
+  找不到这个 id —— 空操作，不需要额外清理，也不需要清定时器数组。
+- 后续 `window.setTimeout(..., kind === 'bad' ? 4200 : 2500)` 与 `toastTimers`
+  的统一 cleanup 全部未动。
+
+#### 4.166.3 改法二：色盲态把圆点换成形状
+
+`desktop/src/components/Toaster.tsx`：
+
+```tsx
+import { AlertTriangle, Check, X } from 'lucide-react';
+
+const KIND_ICON = { ok: Check, warn: AlertTriangle, bad: X } as const;
+```
+
+三个形状轮廓完全不同（对勾 / 三角感叹 / 叉），任何色觉类型都能分辨。
+渲染时圆点与图标同时在 DOM 里，各自带一个类：
+
+```tsx
+<span className={`rg-toast-dot h-2 w-2 shrink-0 rounded-full ${dot}`} />
+<Icon size={11} strokeWidth={2.6} aria-hidden="true" className={`rg-toast-ico shrink-0 ${tone}`} />
+```
+
+`desktop/src/index.css` 紧接 `.rg-toast` 之后新增三条规则：
+
+```css
+.rg-toast-ico { display: none; }
+html[data-colorblind='1'] .rg-toast-dot { display: none; }
+html[data-colorblind='1'] .rg-toast-ico { display: block; }
+```
+
+**为什么用纯 CSS 切换而不是 React state + MutationObserver**：`data-colorblind`
+挂在 `<html>` 上、由 `setColorBlind` 直接改写，属于「外部环境」而不是 React
+数据。为它加一层订阅会把 48 行的展示组件变成有状态的东西，还得处理订阅泄漏。
+一个属性选择器就够了，切换主题 / 色盲时浏览器自己重算，零 JS。图标本身始终
+在 DOM 里（`display: none` 只是不画），所以也不存在「切换瞬间闪一下」。
+
+图标同时带 `aria-hidden="true"`：状态语义已经由 `role="status"` +
+`aria-live="polite"` 的文本播报承担，不需要读屏再念一遍装饰性图形。
+
+四态兜底不需要新增规则：`.rg-toast` 早已在 `index.css` L703-731 的三条
+抑制规则里（reduce-motion 的 `animation: none !important`、power-save 与
+fx=off 的 `animation: none`）。
+
+#### 4.166.4 验收实测（probe 1340×860 / scale(1)）
+
+堆叠上限 —— 连点「点击复制接口地址」7 次（间隔 90ms，等 300ms 采样）：
+
+```
+n = 3                                   （原 7）
+容器 box = [1222, 683, 98, 137]         （原 [1222, 490, 98, 330]）
+每条 top = 683 / 732 / 780              w 96 / h 40
+→ 容器高 330 → 137，正好 3×40 + 2×8(gap) + 1
+```
+
+色盲切换（同一条 toast，改 `documentElement.dataset.colorblind` 后立即读）：
+
+```
+cb='0'     圆点 display: block   图标 display: none    图标尺寸 [0,0]
+cb='1'     圆点 display: none    图标 display: block   图标尺寸 [11,11]  颜色 rgb(255,59,48)
+cb='0'(还原) 圆点 display: block   图标 display: none
+```
+
+图标颜色与圆点同色（`tone` 复用同一组十六进制），所以色盲只是「换通道」，
+不改变原有视觉识别。
+
+#### 4.166.5 四态回归
+
+```
+.rg-toast animationName：
+base      toastIn      powerSave  none
+reduceMotion none      fxOff      none
+hidden    toastIn      restored   toastIn
+finalDs   theme=sand / colorblind=0 / fx=on / glass=0（已还原干净）
+```
+
+`hidden` 下仍是 `toastIn`（不是 `none`）属既有设计：`data-hidden` 段
+（L1557-1564）只对 `.animate-*` 与 `.rg-orb-ping` 做 `paused`，`.rg-toast`
+不在名单里 —— 窗口最小化时 toast 本就不会再出现在屏幕上，无需额外暂停。
+
+#### 4.166.6 门禁
+
+```
+npx tsc --noEmit   TSC_EXIT=0
+chkbt.py           css block lines 77..872 / issues 0 / total lines 1640（未变）
+chkcss.py          lines 2736 / bytes 126170 / braces 276 = 276 / unclosed comments 0
+                   （原基线 2705 / 124710 / 273；本节新增注释 + 3 条规则）
+npm run build      2257 modules / 4.87s
+                   index-DTAjWS9s.css  98.66 kB (gzip 17.96)   ← 原 98.27
+                   index-B7X6qDy1.js   406.37 kB (gzip 125.09) ← 原 406.13（新增 lucide 三图标）
+```
+
+#### 4.166.7 方法论：颜色硬编码会绕过 `data-colorblind`
+
+`data-colorblind='1'` 的实现是「把 `--c-accent` 换成蓝/橙」这一招。它只对
+**读了变量**的元素有效。全站凡是写死 `#RRGGBB` 或 Tailwind 语义色
+（`text-rose-500`、`bg-emerald-500/[0.12]` 之类）的地方，色盲开关一概摸不到。
+
+已确认受影响的位置：
+
+- `Toaster.tsx` 的三颗圆点（本节已修，加形状通道）。
+- `Controls.tsx` 的 `Pill`（`ok/warn/bad/info/purple` 六档，`emerald-800` /
+  `rose-800` / `amber-800` 等）。但 Pill 都带文字（「已连接」「失败」），
+  信息不依赖颜色，风险低于 toast 圆点，暂不立项。
+- `index.css` L148-154 的 §4.104 段落本身就是在讨论「语义色在浅色主题下
+  对比度不够」—— 同一类问题（硬编码语义色）的另一个切面。
+
+结论：以后要做色盲 / 高对比兜底，不能只盯着 `--c-accent`；得按「信息是否
+只由颜色承载」逐个判断，只有「纯颜色通道 + 无文字」的地方才必须补形状或文字。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
