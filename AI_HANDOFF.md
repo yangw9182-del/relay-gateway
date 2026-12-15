@@ -22584,6 +22584,169 @@ npm run build      2257 modules / 7.21s
 - **一次 `browser.evaluate` 里塞 150 个宽度档 × 14 块卡会超 60s 超时**。要么减少档位（本次改成 minW 单点复扫 + 单卡细扫），要么分多次调用。
 - **`.rg-actions` 的收按钮策略完全依赖标记类**：以后给模块加操作按钮，凡是「纯文字跳转」必须带 `rg-navbtn`、「状态摘要」带 `rg-pill`、「hover 才显示」带 `rg-hoverbtn`，否则窄卡里它就是那颗顶出卡片的钉子。
 
+### 4.181 动效面板的两个键盘缺陷（焦点被抢回容器 / 关闭后焦点掉进 BODY）
+
+§4.180 修的是「窄卡里按钮顶出卡片」，属布局。本节换到键盘维度：**打开「积木动效」面板之后，键盘用户还能不能正常用**。实测两个缺陷，都是「动效面板自己写了一份焦点逻辑，没有跟 §4.132 修好的那份对齐」。
+
+#### 4.181.1 缺陷 A：点亮任意一个动效开关，焦点被抢回面板容器
+
+复现步骤（真实键盘 + 真实 `press({key:'Enter'})`）：
+
+```
+Tab 聚焦到「Spotlight 鼠标聚光灯」开关 → Enter 激活 → 250ms 后
+document.activeElement === .rg-pop-panel（面板容器，tabIndex=-1）
+```
+
+再按一次 Tab，焦点落到「关闭」按钮 —— 也就是说，**每点亮一个开关，焦点就被打回面板开头**，得重新 Tab 十几下才能回到刚才那个开关附近。
+
+用 `focusin` / `focusout` 捕获日志看时序，能直接看到「按钮 → 容器」这一跳：
+
+```
+out BUTTON:Spotlight  ->  PANEL    t=508146
+in  PANEL                         t=508148
+```
+
+根因在 `components/overview/FxPicker.tsx`（改动前）：
+
+```tsx
+useEffect(() => {
+  ...
+  const id = window.setTimeout(() => box.current?.focus(), 30);
+  return () => { window.clearTimeout(id); ... };
+}, [onClose]);   // ← 依赖 onClose
+```
+
+调用方 `pages/Overview.tsx` 传的是内联箭头：
+
+```tsx
+<FxPicker ... onClose={() => setFxOpen(false)} />
+```
+
+而「点亮一个开关」会调 `onSetFx` → 上层状态变化 → `OverviewPage` 重渲染 → **`onClose` 是一个新函数** → effect 依赖变化 → cleanup（清掉定时器、摘监听）→ 重新执行 → 30ms 后再 `box.focus()`。
+
+这就是 §4.132 在 `lib/modal-focus.ts` 里已经写进注释的那个坑：
+
+> **onClose 用 ref 转存、effect 只依赖 enabled**：早先直接把 onClose 放进依赖，而调用方普遍写内联箭头 … 于是弹层每敲一个字都算一次 onClose 变化，effect 重跑 → cleanup 先把焦点抢回触发按钮、再重新挂 30ms 定时器把焦点丢到面板第一个按钮上
+
+`useModalFocus` 早就修了，`FxPicker` 这份手写实现没有跟着改。
+
+#### 4.181.2 缺陷 B：三条关闭路径，焦点全部掉进 BODY
+
+```
+点「关闭」按钮  → document.activeElement = BODY
+点遮罩 .rg-veil → document.activeElement = BODY
+按 Esc          → document.activeElement = BODY（再按 Tab 会落到背后卡片的图标按钮上）
+```
+
+改动前的 cleanup 只有两件事：
+
+```tsx
+return () => {
+  window.clearTimeout(id);
+  document.removeEventListener('mousedown', onDown, true);
+  document.removeEventListener('keydown', onKey);
+};
+```
+
+**完全没有「把焦点还给触发按钮」这一步。** 对比 `InspectorDrawer.tsx` 里手写的同类逻辑是有 `const prev = document.activeElement` + cleanup 里 `prev?.focus?.()` 的。
+
+键盘用户关掉面板后，焦点跑到 `<body>`，下一次 Tab 会从页面最开头重新数起 —— 而且因为 `<body>` 之后第一个可聚焦元素往往在遮罩底下的卡片里，还会先经过几个背后按钮。
+
+#### 4.181.3 修法：删掉手写逻辑，交给 `useModalFocus`
+
+`FxPicker` 保留自己的「点外部关闭」（`useModalFocus` 不管外部点击），其余全部交给 §4.132 那份：
+
+```tsx
+useEffect(() => {
+  const onDown = (e: MouseEvent) => {
+    if (!box.current?.contains(e.target as Node)) onClose();
+  };
+  document.addEventListener('mousedown', onDown, true);
+  return () => document.removeEventListener('mousedown', onDown, true);
+}, [onClose]);
+
+useModalFocus(box, onClose, true);
+```
+
+一次拿到四件事：Esc 关闭（捕获阶段，`stopPropagation`）、Tab 首尾循环、首帧聚焦、关闭后归还焦点；而 `onClose` 走 ref、effect 只依赖 `enabled`，缺陷 A 直接消失。顺带删掉约 30 行重复代码（JS chunk 从 410.31 kB 降到 409.78 kB）。
+
+一处**有意的行为变化**：初始聚焦从「面板容器」变成「面板内第一个可聚焦元素」，即「关闭」按钮。这与 SheetModal / Subscriptions / Checkin / CommandPalette / TitleBar 五个既有调用点完全一致，也是对话框的通行做法（焦点落在第一个可操作元素上，读屏会念出它的名字）。原来聚焦容器时，按 Tab 反而会先跑到遮罩底下被盖住的页面按钮上去，所以旧行为本身也不理想。
+
+#### 4.181.4 修完第一版仍然失败：StrictMode 把 opener 抹掉了
+
+改完 `useModalFocus` 之后复测，「点亮开关不再抢焦点」过关了，但 **Esc 关闭后焦点仍然落在 BODY**：
+
+```
+{"afterOpen":"关闭","log":["focus BUTTON|动效","focus BUTTON|关闭"],"final":"BODY|…|跳到主内容"}
+```
+
+`HTMLElement.prototype.focus` 打桩日志只有两次 focus 调用，**没有第三次「把焦点还给动效按钮」**，说明 cleanup 拿到的 `opener` 是 `null`。
+
+原因在 `modal-focus.ts` 的 cleanup：
+
+```tsx
+const opener = openerRef.current;
+openerRef.current = null;     // ← 用完就清空
+if (opener && opener.isConnected) opener.focus();
+```
+
+而 `src/main.tsx` 用了 `<React.StrictMode>`：开发环境下 **effect 会「执行 → 立刻 cleanup → 再执行」**。第一次 cleanup 把 `openerRef` 抹成 `null`（顺便把焦点还给了「动效」按钮），第二次执行再跑时，`openerRef` 已经是空的；而 `openerRef` 的赋值只写在 **render 阶段**（`if (enabled && !openerRef.current) {...}`），effect 里没有兜底 —— 于是一次多余的 cleanup 就把归还目标永久弄丢了。
+
+补一次「ref 空就重抓」：
+
+```tsx
+useEffect(() => {
+  if (!enabled) return;
+  if (!openerRef.current) {
+    const ae0 = document.activeElement as HTMLElement | null;
+    if (ae0 && ae0 !== document.body && !panelRef.current?.contains(ae0)) {
+      openerRef.current = ae0;
+    }
+  }
+  ...
+```
+
+安全性：上一轮 cleanup 刚把焦点放回触发按钮，所以此刻 `activeElement` **正是**正确的归还目标；而且这一段是幂等的（ref 非空就不动），生产构建不会双跑 effect，这一支是空操作。
+
+#### 4.181.5 改后实测（4 条路径 × 3 轮）
+
+窗口 871×678，`browser.reload` 后：
+
+```
+openFocus          关闭            ← 初始聚焦第一个可操作元素
+点「关闭」→ 回到    动效 (isBtn=true)
+点遮罩    → 回到    动效 (isBtn=true)
+按 Esc    → 回到    动效 (isBtn=true)
+点亮 Spotlight 后   activeElement 仍是那个开关（不再被抢走）
+再按 Esc  → 回到    动效 (isBtn=true)
+连开连关 3 轮        每轮都是 关闭 → 动效
+先切到「核心指标」再 Esc  动效
+```
+
+Tab 循环：面板打开后连按 4 次 Tab，依次落在 `控制总览 → 核心指标 → 流量趋势 → 健康度与出口`，全部 `inPanel=true`，不再跑到底下去的按钮（旧行为下第一次 Tab 会先经过隐藏在遮罩下的两个空按钮 + 「模块管理 14 块」）。
+
+回归验证其余 5 个 `useModalFocus` 调用点：命令面板（Ctrl+K / Esc）打开后焦点在搜索输入框，Esc 关闭后回到打开它的「动效」按钮 —— `modal-focus.ts` 的加固没有破坏既有调用点。
+
+#### 4.181.6 门禁与构建
+
+```
+npx tsc --noEmit   exit 0
+chkbt.py           css block lines 77..942 / issues 0 / total lines 1710
+chkcss.py          index.css 2868 行 / 135311 B / braces 283=283 / issues 0（未动 CSS）
+npm run build      2257 modules / 7.82s
+                   dist/assets/index-CjlSRKQD.css 99.53 kB（未变）
+                   dist/assets/index-FegqYMb9.js  409.78 kB（上版 index-D3Zzi0Do / 410.31，-0.53 kB）
+                   charts 449.09 / grid 211.66 / icons 42.51 / react 0.06
+```
+
+#### 4.181.7 本节踩过的坑
+
+- **「同一套逻辑写在两处」迟早会漂**。`useModalFocus` 是 §4.132 专门为这批弹层抽出的一份，注释里已经写明了 onClose 走 ref 的原因；`FxPicker` 的手写版本没跟上，于是同一个 bug 在两处各修一次。以后新增弹层先找 `lib/modal-focus.ts`。
+- **`useModalFocus` 的 opener 只在 render 阶段抓**，配合 StrictMode 的「双跑 effect」就会丢。加固方式是在 effect 顶部兜底一次，且必须幂等。
+- **判断「焦点有没有归还」不能只看 `activeElement` 是不是 body**，还要看 `HTMLElement.prototype.focus` 到底被调了几次 —— 打桩日志能区分「没调用」与「调用了但目标已卸载」，这是定位 StrictMode 那一环的关键。
+- **`browser.press` 没有 `modifiers` 参数**（只接受 `tabID` / `key`），无法直接测 Shift+Tab 反向循环；反向循环只能靠阅读代码 + 逻辑推演，正向循环用真 Tab 验。
+- **`await wait: 0;` 这种笔误会让 `browser.evaluate` 抛 `SyntaxError: Unexpected token ':'`**，报错发生在整段脚本编译期，和真实逻辑无关。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
