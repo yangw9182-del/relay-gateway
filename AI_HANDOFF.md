@@ -23515,6 +23515,115 @@ npm run build   2257 modules / 7.61s
 - **`@layer base` 里的规则压不过 utilities**。这是 CSS 级联的硬规则，不是优先级写得不够狠 —— 加 `!important` 能赢，但会连带打死 `focus:border-sky-500`。正确做法是写到层外。
 - **修一个无障碍缺陷时，要顺手复核它可能踩坏的另一处状态**。这次专门验了聚焦态边框色与 §4.178 的焦点环，两者都还在。
 
+### 4.187 积木动效面板被挤到视口左侧外面（批量 `position: relative` 吃掉了浮层的 `absolute`）
+
+§4.183~§4.186 连续三节都在查「对比度」，本节换回几何：**打开「动效」按钮弹出的积木面板到底落在哪**。
+
+#### 4.187.1 探针：打开浮层，量它和视口的关系
+
+```js
+const fx = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === '动效');
+fx.click();                                  // 打开面板
+const p = document.querySelector('.rg-pop-panel');
+const cs = getComputedStyle(p);
+const r  = p.getBoundingClientRect();
+// { pos: cs.position, left: cs.left, right: cs.right, rect: [r.x, r.y, r.width, r.height] }
+```
+
+改前（871×678）实测：
+
+```
+pos    "relative"      ← 声明的是 Tailwind 的 absolute
+left   "-16px"         csLeft
+right  "16px"          csRight
+top    "64px"
+rect   [-16, 76, 420, 516]      ← 左边界在视口外
+视口   871 宽 → 面板右边到 404，压在侧栏（224 宽）上面
+```
+
+截图肉眼可见：420px 的面板整体贴到了屏幕左边，半边压在侧栏导航上，「从右上角按钮那一角长出来」完全没了。
+
+#### 4.187.2 根因：一条 (1,3,1) 的批量规则赢过 `(0,1,0)` 的工具类
+
+`index.css` 末尾的「卡片环境呼吸环」那一段给每张页面卡补了定位祖先：
+
+```css
+main#rg-main .apple-card:not(.fx-layer *):not(:where(.apple-card .apple-card)) {
+  position: relative;
+}
+```
+
+特异性拆开算：`main#rg-main` = 1 id + 1 type；`:not(.fx-layer *)` = 1 class + 1 type；`:not(:where(...))` 里的 `:where()` 是 0；`.apple-card` = 1 class。合计 **(1,3,1)**。
+
+而面板上的 `absolute` 来自 Tailwind 的 `.absolute { position: absolute }`，**只有 (0,1,0)**。这条批量规则**不在任何 `@layer` 里**，未分层声明本来就优先于分层声明，特异性又高出两个数量级 —— 于是 `absolute` 被静默改写成 `relative`。
+
+`position` 一变，`right: 16px` / `top: 64px` 的语义就从「离视口右边的距离」变成了「离自己静态位置右边的偏移」。面板是 `div.fixed.inset-0` 里的第一个（也是唯一一个）流内子元素，静态位置在左边缘，`right: 16px` 再往左推 16px —— `left: -16px` 就是这么来的，和 `420` 的宽、`871` 的父宽完全对得上。
+
+这条规则的注释（§4.147）写得很明确：「`position: relative` 只加给**原本是 static** 的那些卡」。作者当时统计的是 44 张页面卡里 26 张 static，**但没有把浮层算进「页面卡」**，而浮层同时带着 `.apple-card` 与 Tailwind 的 `absolute`。
+
+#### 4.187.3 修法：给选择器加一道 `:not(.rg-pop-panel)`
+
+```css
+main#rg-main .apple-card:not(.fx-layer *):not(:where(.apple-card .apple-card)):not(.rg-pop-panel) {
+  position: relative;
+}
+```
+
+同样的排除也要加在后面六条 `::after` 规则上（基础环、暗色变体、四态三连、`[data-fx-idle='1']`），否则出现「浮层不 relative 了，但呼吸环的 `inset: 0` 还挂在它身上」——那种情况伪元素会相对更远的祖先定位，可能画出一块巨大的透明描边。实测改之前浮层的 `::after` 是 `content: '""'` + `animationName: rgCardBreath`（它被当成页面卡在呼吸！），改之后是 `content: 'none'`、`animationName: 'none'`，同时也不再吃那条规则带来的 `will-change: opacity`。
+
+排除用的是类名而不是 `:where()`：`rg-pop-panel` 是代码里唯一用途确定的标记类（`FxPicker.tsx:105`），不像 `.apple-card` 那么宽泛；写成 `:not(.rg-pop-panel)` 会再加 1 个 class，特异性到 (1,4,1)，仍然稳稳压过工具类，但语义上只排除这一个元素。
+
+#### 4.187.4 改后实测
+
+```
+面板           pos "absolute"  left "435.2px"  right "16px"  top "64px"
+rect           [448, 68, 407, 500]
+距视口右边      16px      ← 正是 right-4
+距视口顶部      68px      ← 正是 top-16 + 主内容区 4px 内边距
+在视口内        true（x≥0 且 right≤871 且 bottom≤678）
+::after        content "none"  animationName "none"
+页面横向溢出     documentElement.scrollWidth === innerWidth（无溢出）
+```
+
+内部功能逐项复验（都在面板摆正后做的）：
+
+```
+Spotlight 开关    aria-pressed true → false → true（点两下能来回）
+滚动区            clientH 472 / scrollH 678 → 可滚动，scrollTop = 200 生效
+块选择 chip       「核心指标」 false → true（选完切回「控制总览」）
+键盘路径          聚焦「动效」按钮 → Enter 打开 → 焦点落「关闭」→ Esc 关闭 → 焦点回「动效」
+```
+
+其余 9 页的呼吸环没有受影响（逐页数 `.apple-card` 的 `position` / `::after` / `animationName`）：
+
+```
+接入站点 2/2/2   账号运维 5/5/5   可用模型 1/1/1   调用历史 3/3/3
+签到中心 9/9/9   代理出口池 8/8/8  生态与账本 2/2/2  设置与调试 8/8/8
+监控与流水 6/6/6
+```
+
+「模块管理」展开出来的面板仍然是 `relative` + 流内 rect `[248, 202, 590]` —— 它本来就该在文档流里，不是浮层。
+
+#### 4.187.5 门禁与构建
+
+```
+chkcss.py   index.css 2992 行 / 143010 B / braces 285=285 / unclosed 0 / depth>3: 0
+            （改前 2977 行 / 141881 B；+15 行注释、+1129 B）
+chkbt.py    issues 0 / total lines 1745（未动 TSX）
+npx tsc     exit 0
+npm run build   2257 modules / 10.73s
+  index-GBUTnqrF.css   99.95 kB (gzip 18.22)   ← 原 gq0FkO1R / 99.82（+0.13，多了一条选择器）
+  index-DVrALOeZ.js   410.86 kB (gzip 127.74)  ← 未变
+```
+
+#### 4.187.6 踩坑
+
+- **`position` 也会被「批量补定位祖先」这种看似无害的规则改掉**。写 `.apple-card { position: relative }` 这类兜底时，必须把所有**同时是 `.apple-card` 又是定位浮层**的元素排除掉。判断标准不是「它在页面里吗」，而是「它自己声明了 position 吗」。
+- **判断浮层位置只看 `getBoundingClientRect()`，不要只看 `cs.right`**。改前 `cs.right` 一直是 `16px`，看起来完全正确；真相是 `left = -16px` 与它并存 —— `absolute` 下 `left` 应该是 `auto`。**`left` 和 `right` 同时非 auto 就是定位模型被换掉的铁证。**
+- **`::after` 的 `inset: 0` 会跟着定位祖先跑**。只改 `position` 不改 `::after` 的选择器，等于把一个本该没有环的浮层交给了伪元素 —— 改前实测它就真的在跑 `rgCardBreath`。
+- **`getAnimations()` 在 `hasFocus: false` 的窗口里会漏报**：面板明明写着 `animation: popIn 220ms`，切回前台前采样只拿到空数组；`hasFocus` 变 true 后一切正常。测入场动画前先确认 `document.hasFocus()`，否则会误判「动画没跑」。
+- **别把「面板贴左边」当成有意的横向布局**。第一眼看上去像「靠左的抽屉」，实际是 `relative` + `right` 的相对偏移凑出来的假象，直到量 `pos` 才暴露。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
