@@ -21683,6 +21683,170 @@ npm run build
 - 探针里 `parseC` / `lum` / `cr` / `over` 与 CSSOM 递归的老坑（禁正则、`r.type !== 1`）
   见 §4.172.6。
 
+### 4.174 首页栅格在「最小窗口」下的四处散架（KPI 标签/数字、站点分级、签到概览）
+
+这一节来自用户那句「有些模块缩小放大，看着很别扭」。之前 §4.63 / §4.92 / §4.93 / §4.116 /
+§4.139 已经把每块模块的 `minW` / `minH` 都标定过一轮，但那几轮是在 **960 或 1340 宽**
+的窗口里标的。本轮把窗口量了一遍，发现主窗口实际只有 **871×678**，`main#rg-main` 647、
+`.rg-dash` 590、`.react-grid-layout` 590 → `colW = (590 - 11×12) / 12 = 38.2px`。
+像素换算一直是 `pxW(w) = w·colW + (w−1)·12`、`pxH(h) = h·9 + (h−1)·10`
+（`GRID_MARGIN = [12, 10]`、`ROW_HEIGHT = 9`）。
+
+也就是说：**minW/minH 的余量是按比日常窗口更宽的尺寸标定的**，用户把窗口收到 871（这已经
+接近 `tauri.conf.json` 里的 `minWidth: 960` 除以系统缩放后的效果），三块内容密度最高的卡
+就开始掉行、截字。这是典型的「标定坐标系漂移」，不是新写坏的。
+
+修复后把 13 块模块逐个强制到各自的 `minW`/`minH`、再回到默认布局各量一遍，全部 `oy = 0 ox = 0`。
+
+#### 4.174.1 修复前：13 块在各自 minW/minH 下的实测矩阵（871 主窗）
+
+逐块把 `.react-grid-item` 强制成 `pxW(minW) × pxH(minH)`，再读 `.rg-mbody` 的
+`scrollHeight - clientHeight`（纵向）与 `scrollWidth - clientWidth`（横向）：
+
+| 模块 | 尺寸 | oy | ox | 备注 |
+| --- | --- | --- | --- | --- |
+| 核心指标 kpi (minW 6) | 289×180 | 0 | 0 | 标签被截 20px、数字被切（见 4.174.3） |
+| 请求吞吐趋势 traffic (3) | 139×237 | 0 | 0 | — |
+| 健康度与出口 health (4) | 189×332 | 0 | 0 | — |
+| 站点分级 tiers (3) | 139×275 | **30** | 0 | 最后一行 + 脚注被切（见 4.174.5） |
+| 高速主力站点 hot (3) | 139×370 | 0 | 0 | — |
+| 最近调用 calls (3) | 139×218 | 0 | 0 | — |
+| 客户端接入凭证 connect (4) | 189×275 | 0 | 0 | — |
+| 签到概览 checkinCal (4/12) | 189×218 | **55** | 0 | 2×2 计数格掉成 1 列（见 4.174.6） |
+| 模型热度 modelRank (3) | 139×237 | 0 | 0 | — |
+| 失败诊断 failRank (3) | 139×237 | 0 | 0 | — |
+| 常用运维 ops (6) | 289×218 | 0 | 0 | — |
+| 免费模型 freeQuota (4) | 189×275 | 0 | 0 | — |
+| 成本估算 cost (4) | 189×294 | 0 | 0 | — |
+
+其余 10 块在这一档是干净的 —— 说明这一轮不是「全盘重标」，只动了真正散架的三块。
+
+#### 4.174.2 缺陷 1：核心指标 minW 6 → 9（标签截 20px、数字被切）
+
+`.rg-dash .kpi-grid` 是硬写的五等分（`grid-template-columns: repeat(5, minmax(0,1fr))`，
+`container-type: inline-size`）。6 列 = 289px 时五张卡每张只有 **45.5px**，减去左右
+padding 后正文 **23.5px**。
+
+用 `document.createRange()` + `getClientRects()` 累加墨迹宽度（不是 `scrollWidth`，那在
+`overflow: hidden` 上量不到内容）实测：
+
+```
+标签「活跃站点」 4 × 10.5px = 42px    vs 正文 23.5px  → 截掉 20px，只剩「活跃」
+数字「888」                 = 32.4px  vs 正文 23.5px  → 放不下
+数字「9,999」               = 48.1px  vs 正文 23.5px  → 切掉一半
+```
+
+8 列（390px、单卡 65.6、正文 43.6）标签够了，但「9,999」48.1 仍放不下 → 必须再配一次
+字号降档（下一条）。9 列（440px、单卡 80、正文 58.0）在「9 列 + 15px 降档」这个组合下
+两种最坏值都装得下，是最省的下限：
+
+```
+871 主窗  w=9   单卡 75.6  正文 53.6  → 命中降档 15px
+871 主窗  w=10  单卡 85.7  正文 63.7  → 18px
+871 主窗  w=12  单卡 105.8 正文 83.8  → 18px（默认观感完全不变）
+960 窗    w=9   单卡 99    正文 71.3  → 18px 下「12.3 万」61.3 仍装下
+1340 窗   w=12  单卡 198.7 正文 164.7 → 18px 宽裕
+```
+
+代价是这块只能缩到 9 列（默认 12 列，还有 3 列过程感）。不抬的话，用户一缩就得到
+「活跃 + 半个数字」—— 正是「缩小放大很别扭」最典型的一处。
+
+#### 4.174.3 缺陷 2：数字在正文 ≤ 60px 时降一档字号 + ellipsis 兜底
+
+18px 下「12.3 万」墨迹 61.3px、「1,234 万」约 100px，遇到窄卡会横向跑到卡外
+（`.rg-fluid-num` 是 `whitespace-nowrap`，父级没有 `overflow: hidden`）。15px 下它们
+是 48.8 / 57.5px，`888` 25.9、`9,999` 38.2、`—` 14.6。
+
+**这里踩过一个坑，必须记下来**：`@container` 的 `inline-size` 量的是**内容盒**（卡宽减
+左右 padding 11px×2），不是卡宽。第一版阈值按卡宽写成 `86px` / `58px`，结果 871 主窗
+默认 12 列（正文 83.8 < 86）也被降档到 15px，把 §4.84 刻意拉出来的「大数字比标签大
+一倍」的层次整个抹平了。最终阈值定在 **60px**，落在「58.0 命中 / 63.7 不命中」之间。
+
+```css
+@container (max-width: 60px) {
+  .rg-dash .kpi-grid .rg-fluid-num { font-size: 15px; }
+}
+.rg-dash .kpi-grid .rg-fluid-num { overflow: hidden; text-overflow: ellipsis; }
+```
+
+`text-overflow` 对 flex 数字的作用有限（`/ 分母` 是另一个 span），所以真正起作用的是
+降档；`overflow: hidden` 只是兜住「万一真出现 6 位数」的极端值，不让它溢出到卡外的
+邻居卡上。
+
+#### 4.174.4 缺陷 3：站点分级 minW 3 → 4
+
+3 栅格的余量是照 960 窗（`colW 45.6` → 160px）标的。871 主窗只有 **139px**，`minH = 15`
+下 `.rg-mbody` 纵向溢出 **30px**：四行「快 / 普通 / 慢 / 未分组 · 站点 / 活号」的最后一行
+连同底部「累计成功 / 失败」脚注一起被切掉。4 栅格（189px）下 h15 零溢出，再宽到 239 /
+289px 也都是 0。
+
+**为什么不直接抬 `minH` 到 17？** 因为 `minH` 是全局下限，抬到 17 会让默认 6 栅格
+（289px）下的卡底部凭空多出 38px 空白；而 3 栅格这个宽度对本块内容本来就没有意义
+（默认 `w = 6`，收窄到 3 只是过程感）。所以选择抬 `minW`，把「根本放不下」的宽度直接
+从可选范围里去掉 —— 拖拽时会被 RGL 挡住，而不是拖进去看见它烂掉。
+
+#### 4.174.5 缺陷 4：签到概览 minH 12 → 13 + `.rg-grid-fit-sm` 下限 88 → 48
+
+正文 169px 里的 2×2 计数格（今日入账 / 普通余额 / 异常站点 / 未入账）用的是
+`.rg-grid-fit-sm { grid-template-columns: repeat(auto-fit, minmax(clamp(88px,26cqi,116px),1fr)) }`。
+`88px` 也是 960 窗标定值：189px 卡里 `88 + 88 + gap 8 = 184` 加上 padding 塞不下，
+`auto-fit` 直接掉成 **1 列 × 2 行**，整块自然高涨到 55px，`minH = 12` 的卡底部被整个切掉。
+
+把下限降到 **48px** 后，189px 仍是 2 列并排（实测 69.2 + 69.2，四块文本 `scrollWidth ==
+clientWidth` 零截断）；289px 以上 `26cqi` 已经大于 48，**宽卡行为完全不变**（用
+`!important` 注入对照验证过 w5 / w6 / w8 的列数与旧值一致）。
+
+但 `h12` 仍差 2px（`oy = 2`，最后一行的边框贴到内边距上），`h13` 起归零。只抬 1 行
+（19px），默认 `h = 18` 完全不受影响。
+
+#### 4.174.6 已证伪 / 降级的项（勿再查）
+
+- **hero 在 minW 6 下**：333.6×180（gw 679）时 `oy = 0 ox = 0`，无横向裁剪。
+- **各模块 `headH` 恒为 55px**：固定两行标题设计的假设成立，不是「标题挤掉正文」。
+- **其余 10 块在 871 主窗的 minW/minH 下**：全部 `oy = 0 ox = 0`（见 4.174.1 表）。
+- **gw < 679（窗口比 960 更窄）时 tiers / checkinCal 的旧溢出**：抬 `minW` / `.rg-grid-fit-sm`
+  下限之后已经不存在；这两块在新下限下再窄也拖不进去。
+- **`sanitize` 不清缓存也能生效**：`dashboard.ts` L369-391 会把存档里的 `minW/minH`
+  按代码重写，改代码即生效，**不需要用户清 `localStorage`**。
+
+#### 4.174.7 门禁、构建与发布
+
+```
+npx tsc --noEmit                 exit 0，无输出
+chkcss.py                        2836 行 / 132852 B / braces 283=283
+                                 （index.css 本轮未动，数值与 §4.173 一致）
+chkbt.py                         标志检查 issues 0
+npm run build                    2257 modules
+                                 dist/assets/index-OxkhoD09.css  99.53 kB (gzip 18.18)
+                                 dist/assets/index--AUAGU4n.js  408.74 kB (gzip 126.47)
+                                 charts-MsGQ6f4i 449.09 / grid-DF1d5gB5 211.66
+                                 icons-CSwAANmv 42.51 / react-DTtNQ85Q 0.06
+```
+
+只改了 `desktop/src/lib/dashboard.ts` 与 `desktop/src/pages/Overview.tsx`，`index.css`
+一字未动 —— 这是有意的：`minW/minH` 属于「栅格约束」，归 `dashboard.ts`；容器查询与
+字号档位属于「卡内排版」，归 `Overview.tsx` 里 `.rg-dash` 的样式块。两边各管一段，
+避免以后有人只翻 `index.css` 找不到 KPI 的字号规则。
+
+#### 4.174.8 探针方法（量「散架」的标准手法）
+
+1. **先量窗口，别假设**：`window.innerWidth/innerHeight` + `main#rg-main` 的
+   `clientWidth` + `.rg-dash` 的 `clientWidth`，反推 `colW`。本轮就是靠这一步发现
+   一直按 1000×700 记的窗口其实是 871×678。
+2. **强制尺寸**：给目标 `.react-grid-item` 写 `style.width/height`（先用 `pxW/pxH`
+   算好），RGL 会跟着重排。测完必须还原 `style.width = ''` 等，否则后续模块的
+   `clientWidth` 全是脏值。
+3. **量溢出**：`.rg-mbody` 的 `scrollHeight - clientHeight` / `scrollWidth - clientWidth`；
+   `overflow: hidden` 的块（如 KPI 卡片）要改用内部元素自己的 `scrollHeight`。
+4. **量文字墨迹**：`document.createRange()` + `range.selectNodeContents(el)` +
+   `range.getClientRects()` 累加宽度。**不要用 `scrollWidth`**：`truncate`（`overflow:
+   hidden`）的元素上 `scrollWidth` 会被裁到 `clientWidth`，量不出「本来要多少」。
+5. **真实数据不可依赖**：8788 未监听，页面数字全是「—」。所有「9,999 / 12.3 万 /
+   1,234 万」都是往一个隐藏 swatch 里写文本、按同一 `font-size` 量墨迹得来的，
+   **不是页面真实数据**。
+6. 量容器查询命中与否时，读的是**内容盒**宽度（`clientWidth - paddingLeft - paddingRight`），
+   这是 `inline-size` 的定义，也是本轮踩坑的根源。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
