@@ -1045,10 +1045,18 @@ export function SettingsPage({
           </div>
 
           <div className="apple-card overflow-hidden">
+            {/* §4.207：`aria-expanded` 和 `aria-controls` 是一对，只写前者等于
+                告诉读屏器「我展开了」却不说是哪个区域展开的。首页那两处面板
+                （FxPicker / ModuleManage，见 Overview.tsx）是 expanded + controls +
+                id + role 四件齐全的，设置页这两张折叠卡却只做了第一件 —— 同一类
+                交互两套 ARIA 完备度，读屏器给出的结构信息也就不一样。
+                这里补上引用关系；能不能聚焦到收起的内容里仍由 §4.206 的 `inert`
+                负责（`aria-controls` 只建立引用，不改变可访问性树）。 */}
             <button
               type="button"
               onClick={() => setEpsOpen((v) => !v)}
               aria-expanded={epsOpen}
+              aria-controls="rg-eps-list"
               className="rg-no-press flex w-full items-center gap-2 px-4 py-3 text-left transition-colors duration-150 hover:bg-elevated/45"
             >
               <span role="heading" aria-level={3} className="shrink-0 text-[14px] font-semibold text-ink">
@@ -1066,6 +1074,7 @@ export function SettingsPage({
             {/* 折叠体：grid-template-rows 0fr→1fr 是展开/收起唯一能拿到真实高度的做法，
                 200ms 与弹层/页面同档；减少动效时全局 0.001ms 规则会把它压平。 */}
             <div
+              id="rg-eps-list"
               className={
                 'grid transition-[grid-template-rows] duration-200 ease-out ' +
                 (epsOpen ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]')
@@ -1139,6 +1148,7 @@ export function SettingsPage({
             setAdvOpen((v) => !v);
           }}
           aria-expanded={advOpen}
+          aria-controls="rg-adv-panel"
           className="rg-no-press flex w-full items-center gap-2 px-4 py-3 text-left transition-colors duration-150 hover:bg-elevated/45"
         >
           <SlidersHorizontal size={14.5} className="shrink-0 text-violet-500" />
@@ -1155,6 +1165,7 @@ export function SettingsPage({
           />
         </button>
         <div
+          id="rg-adv-panel"
           className={
             'grid transition-[grid-template-rows] duration-200 ease-out ' +
             (advOpen ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]')
