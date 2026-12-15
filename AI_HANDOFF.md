@@ -17661,6 +17661,264 @@ npm run build                    2255 modules / 5.49s
 4. **脚本 `focus()` 验不出 `:focus-visible`**。要先发真实 Tab 让浏览器进入键盘模式，
    否则会得到「全站焦点环都没了」这种假警报。
 
+## 4.151 「动效根本没体现」的第三层：全站 42 处 hover 是硬切，不是渐变
+
+前两节（4.149 / 4.150）修的是**几何**：手柄的命中区、卡头的台阶、按钮的显隐档位。
+这一节回到用户最原始的那句话 —— 动效没体现出来 —— 但这次抓到的不是「没有动效」，
+而是**动效写了却被打断在半路**：按钮 hover 时颜色是瞬变的，没有任何过渡。
+
+实测结论很干净：全站 12 个页面、447 个带 `hover:` 类的元素，其中 **42 个**在悬停时
+会改 `background-color` / `color` / `border-color` / `box-shadow` / `text-decoration-line`，
+但它们的 `transition-property` 里**根本不包括被改的那个属性**。鼠标一移上去，
+颜色直接跳到终点值 —— 用户看到的是「点了没反应，然后突然变色」。
+
+#### 4.151.1 根因：`transition-transform` 管不到颜色
+
+最典型的一处是全站 64 个实例的按钮底座 `.btn-apple-*`（`index.css` 原 L779-797）：
+
+```css
+.btn-apple-primary {
+  @apply ... transition-transform duration-150 ...;
+}
+```
+
+`hover:` 段改的是 `background-color`。而 `transition-transform` 展开后是
+`transition-property: transform` —— **只给 transform 建了过渡通道，颜色没有通道**。
+浏览器不会「顺手」给颜色补一个过渡，它就是硬切。
+
+这不是一两处笔误，是同一套写法被复制到了 5 个底座 + 侧栏两颗按钮 + 设置页 7 张主题卡。
+所以修的时候不能见一处补一处，得先分层。
+
+分层的难点在于：这些 hover 有三种来源，一种扫描扫不全。
+
+| 来源 | 例子 | DOM 上能看到 `hover:` 类吗 |
+|---|---|---|
+| JSX 类名里直接写 | `hover:bg-elevated/60` | 能 |
+| `@apply` 里生成 | `.btn-apple-primary { @apply hover:bg-... }` | **不能** |
+| 全站 name 里没有任何 transition | 内联紧凑控件 | 能 |
+
+第二类是最坑的：纯 DOM class 扫描（我第一版脚本）**100% 漏掉全部 `.btn-apple-*`**，
+因为编译后元素上根本没有 `hover:` 这个类名，它已经变成 CSS 规则了。
+所以必须写一个扫 CSS `@apply` 块的脚本（`scan_css_apply.py`），
+对每个含 `hover:(bg|text|border|shadow|ring|opacity|brightness|saturate)-` 的 `@apply` 行，
+把它要求的属性集合与同一行 `transition-*` 提供的属性集合做差集。
+
+第一次跑出来 6 条：`.apple-card-hover`（阴影）加 5 个 `.btn-apple-*`。
+`.apple-card-hover` 是误报 —— 它 `@apply apple-card`，而 `.apple-card`
+本身带 `transition-[box-shadow,border-color,...]`，继承下来是对的，不需改。
+
+#### 4.151.2 修法一：`@layer base` 里给交互元素一条兜底通道
+
+与其追着 42 个元素补类名，不如在最低层写一条**只兜底、不覆盖**的基线：
+
+```css
+@layer base {
+  :where(button, a[href], [role='button'], summary, label, select) {
+    transition-property: color, background-color, border-color, box-shadow, opacity,
+      transform, translate, scale;
+    transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+    transition-duration: 150ms;
+    transition-delay: 0s;
+  }
+}
+```
+
+四个设计点，每个都有实测依据：
+
+**1. 放 `@layer base`**，而不是直接写在顶层。Tailwind 的层序是
+`base < components < utilities`，放 base 意味着任何显式写了 `transition-*` 的元素
+（`.apple-card`、`.btn-apple-*`、KPI tile、nav 按钮）都会被完整覆盖 —— 不是叠加、
+是整条 `transition-property` 被替换。这正是我们要的：基线只服务「漏网者」。
+
+**2. 三个 longhand 一起写**（`-property` / `-duration` / `-timing-function`），
+不用 `transition` 简写。原因是简写会把没给出的子属性重置成初始值，
+一个 `transition-[...]` 工具类只设 `transition-property` 的话，
+会留下 base 里的 150ms 的 duration —— 那种「半继承」状态极难查。
+三个都写，覆盖时要么全用工具类的、要么全用 base 的。
+
+**3. `:where()` 把特异性压到 0**（0-0-0）。任何 0-1-0 的选择器都能盖住它，
+包括 `input:focus`（0-1-1）、`tbody tr`（0-1-1）这些既有规则。不用担心副作用。
+
+**4. 属性列表里绝不列 `width` / `height` / `padding` / `margin`。**
+过渡一旦带上布局属性，每一次 hover 都会触发布局重算，是功耗上的纯损失，
+而且用户说的「像搭积木」往往就是布局属性被动画化的结果。这条是硬约束。
+
+为什么是 150ms：既有的微交互档位是 100–200ms，全站按钮多为 150–180ms，
+取 150 与主流一致。四态关闭则由既有的
+`transition-duration: 0.001ms !important`（`index.css` 四态段）与
+`@media (prefers-reduced-motion)` 兜住，基线规则不需要自己再写四态。
+
+`label` 也列进来了：首页「只看失败」、签到中心 5 个、接入站点 2 个勾选框，
+本质都是可点区域（`AppleCheckbox` 的 label 包着 input），它们的 hover 也曾经是硬切。
+
+#### 4.151.3 修法二：5 个 `.btn-apple-*` 换成显式属性列表
+
+基地兜底只管「没写」的，写了 `transition-transform` 的还得自己改 ——
+因为它们已经在 `@layer components`，特异性高于 base，兜底救不了。
+
+```css
+.btn-apple-primary,
+.btn-apple-secondary,
+.btn-apple-ghost,
+.btn-apple-danger {
+  @apply ... transition-[color,background-color,border-color,box-shadow,transform] duration-150 ...;
+}
+
+.btn-apple-accent {
+  @apply ... transition-[color,background-color,border-color,box-shadow,filter,transform] duration-150 ...;
+}
+```
+
+`accent` 单独多一个 `filter`，因为它 hover 走的是 `hover:brightness-105`
+（`filter: brightness()`），不是换背景色。属性列表要跟真正被改的属性对上，
+多列一个属性不会错但会多一条无用的过渡通道，少列一个就等于没修。
+
+为什么不用 `transition-all`：`all` 会把 `width`、`height`、`inset` 一起纳入，
+任何响应式 clamp 变化都会变成一段动画，既费电又不稳。显式列举是这一节的立场。
+
+同样的替换发生在：`Sidebar.tsx` 底部两颗按钮（`transition-[color,background-color,border-color,transform]`）、
+`Settings.tsx` 7 张主题预览卡（多了 `box-shadow`，因为它们有 `hover:shadow-*`）。
+
+#### 4.151.4 修法三：`hover:underline` 必须换成「常驻下划线 + 变色」
+
+这条是本次最有价值的技术点。全站 6 处文字链写的是 `hover:underline`：
+
+```jsx
+<button className="... text-sky-500 hover:underline">保存</button>
+```
+
+`hover:underline` 切的是 `text-decoration-line`。
+**`text-decoration-line` 是不可过渡属性** —— 无论你给多少 ms 的 transition，
+它都只会硬切。所以这 6 处就算补上 `transition-colors` 也没用。
+
+正确的做法是把「有没有下划线」换成「下划线是什么颜色」，
+因为 `text-decoration-color` **是可过渡的**，而且它正好在 Tailwind
+`transition-colors` 的覆盖范围内：
+
+```jsx
+<button className="... underline decoration-transparent transition-colors duration-150 hover:decoration-current">
+```
+
+- `underline` 常驻：下划线一直在，**不产生任何布局位移**（`text-decoration` 不占行高）
+- `decoration-transparent`：平时看不见
+- `hover:decoration-current`：悬停时变成 `currentColor`，与文字同色
+
+编译产物验证（`dist/assets/index-*.css`）：
+`.transition-colors{transition-property:color,background-color,border-color,text-decoration-color,fill,stroke}`
+里确实含 `text-decoration-color`；
+`.hover\:decoration-current:hover{text-decoration-color:currentColor}` 存在；
+`.decoration-transparent{text-decoration-color:transparent}` 存在。
+
+运行时验证：元素 computed `text-decoration-line: underline`、
+`text-decoration-color: rgba(0, 0, 0, 0)`（平时），悬停后变成当前文字色，
+`transitionProperty` 含 `text-decoration-color`。**下划线是真的淡入的**。
+
+6 处改动：`Pool.tsx` 保存、`CallHistory.tsx` 清除筛选、`CallsTable.tsx` 站点链接、
+`ConnectModule.tsx` 重载冷却、`CallsModule.tsx` 全部流水、`HealthModule.tsx` 管理出口。
+
+#### 4.151.5 一个差点误判的假缺陷：同步读 computed style 不推进时间
+
+修完之后去验证「过渡到底生效没有」，第一次的测法是错的，必须记下来：
+
+```js
+el.style.backgroundColor = 'rgb(255, 0, 0)';
+const before = getComputedStyle(el).backgroundColor;  // 原色
+const mid    = getComputedStyle(el).backgroundColor;  // 还是原色
+```
+
+两次读都是原色，`transitionrun` 事件的 `elapsedTime` 又是 `0`，
+**差点得出「过渡根本没生效」的结论去乱改代码**。
+
+真实原因：
+- **同步读 `getComputedStyle` 只强制一次样式重算，不推进时间轴。** 过渡是按帧推进的，
+  同一帧内连读十次都是同一个值。
+- `transitionrun` 的 `elapsedTime: 0` 只表示「事件发生在过渡起点」，不是「过渡没跑」。
+
+正确测法：`requestAnimationFrame` 逐帧采样。对一个命中基线规则的元素
+（全站唯一命中那条精确属性串的 `LABEL`，`flex h-[30px] w-48`）把背景设成
+`rgb(0,128,255)` 后逐帧读：
+
+```
+ 18ms: rgba(248, 250, 252, 0.75)   ← 起点
+ 84ms: rgba(11, 134, 255, 0.984)   ← 已经在中间色
+118ms: rgba(2, 129, 255, 0.996)
+168ms: rgb(0, 128, 255)           ← 终点
+```
+
+84ms 处已经不是起点色，说明 150ms 的渐变**确实在跑**。
+以后凡是验过渡，一律 rAF 采样或 `transitionrun` + `setTimeout(读)`，不用同步读。
+
+顺带这条测试还证明了另一件事：**全站 12 页里只有一个元素命中那条精确的属性串**
+（用 `transitionProperty === 'color, background-color, border-color, box-shadow, opacity, transform, translate, scale'` 精确匹配）。
+也就是说基线规则**只兜住了那一个漏网的 label**，
+既有的 `.apple-card` / KPI tile / nav 按钮的过渡全部原样保留 ——
+回归检查也确认了：`.apple-card` 仍是 `box-shadow, border-color, translate, scale`（0.18s），
+首页版多一个 `transform`（0.2s）；KPI tile 仍是 6 个属性 0.16s；nav 按钮仍是 `color, background-color` 0.15s。
+
+#### 4.151.6 门禁与产物：CSS 反而变小 1.24 kB
+
+```
+npx tsc --noEmit    TSC_EXIT=0
+python chkbt.py     css block lines 77 .. 868 / issues 0 / total lines 1636
+python chkcss.py    lines 2548  bytes 113901  braces 271=271  unclosed comments 0
+npm run build       2255 modules / 5.32s
+  dist/assets/index-DYxnd5pt.css    95.53 kB (gzip 17.5x)   ← §4.150 是 96.77 kB
+  dist/assets/index-Cd1AsqxZ.js    402.94 kB (gzip 123.88)  ← §4.150 是 402.31 kB
+  charts-gwSLcibD.js 449.09 / grid-CDLrhezW.js 211.66 / icons-8j5qoTXu.js 42.51 / react-Ds1kSPb0.js 0.06
+```
+
+CSS 体积**减了 1.24 kB**，第一眼像「样式没编译进去」，实测不是：
+
+Tailwind 对 `transition-[...]` 任意值会**按属性列表去重合并**。
+改之前 5 个 `.btn-apple-*` 各自带一份 `transition-transform`，
+改之后合并出的几条长列表被多处复用（`transition-[color,background-color,border-color,box-shadow,transform]`
+全站只出现 1 条规则，`[...,transform]` 与 `[...,filter,transform]` 各 1 条），
+再加上 `transition-colors` 的复用，净减。
+
+产物里逐项 grep 确认都编译进去了：`:where(button,a[href]` 1 次、
+`.transition-[color,background-color,border-color,box-shadow,transform]` 1 次、
+`.transition-colors{...text-decoration-color...}` 存在、`.hover\:decoration-current:hover` 存在。
+
+**教训**：用产物体积增减判断「改了没有」是不可靠的，
+尤其对 Tailwind 的任意值工具类 —— 它会合并、会复写。要看具体选择器在不在产物里。
+
+#### 4.151.7 验收：12 页 0 处残留
+
+扫描器逻辑：对每个含 `hover:` 类名的元素，按类名推出「会改哪些属性」
+（`hover:bg-` → `background-color`，`hover:text-` → `color`，`hover:border-` → `border-color`，
+`hover:shadow` → `box-shadow`，`hover:opacity-` → `opacity`，`hover:decoration-` → `text-decoration-color`），
+再逐项核对 computed `transition-property`（允许 `all`）。
+
+修复前后对比：
+
+```
+修复前：11 个页面有残留（设置页 7 张主题卡 + 其余零散），共 42 处
+修复后：0,1,2,3,4,5,6,7,8,9,10,11 → 12 页全清，dirty pages: []
+```
+
+12 页 `withHover` 元素数（用于确认扫描覆盖面没有漏页）：
+首页 147 / 接入站点 40 / 账号运维 45 / 登录反代 35 / 接入客户端 35 / 可用模型 42 /
+监控与流水 41 / 调用历史 39 / 签到中心 48 / 代理出口池 38 / 生态与账本 39 / 设置与调试 54。
+
+四态门禁复测（首页）：base `transition-duration 0.15s` / running 21 条；
+`data-power-save='1'` → running **0**；`data-reduce-motion='1'` → 按钮与 select 的
+`transition-duration` 双双压到 **1e-06s**、running 0；`data-fx='off'` → running 0；
+`data-hidden='1'` → running 0；恢复后回到 21。四态没有一处失效。
+
+### 方法论
+
+1. **「没有动效」要先分成三类查**：真没写、写了但属性对不上、写了但被打断。
+   本节全是第二类。判据是 `hover:` 会改的属性 ∩ `transition-property` = ∅。
+2. **扫 DOM 类名一定会漏 `@apply`**。凡是有代码生成 CSS 的框架，
+   必须同时扫源 CSS 的 `@apply` 块，否则整个设计系统的按钮底座都在盲区。
+3. **不可过渡属性要换维度**：`text-decoration-line` 换 `text-decoration-color`，
+   `display` 换 `opacity`、`height: auto` 换 `grid-template-rows`。
+   凡是「hover 时突然出现/消失」的，几乎都能这样换成连续量。
+4. **验证动画不要同步读 computed style**。它只重算样式不推进时间。
+   用 rAF 逐帧采样，或用 `transitionrun` + 延时读。
+5. **不要太信产物体积**。Tailwind 的任意值工具类会合并去重，
+   CSS 变小不代表没改，要看具体选择器是否在产物里。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
