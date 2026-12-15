@@ -347,7 +347,8 @@ export default function App() {
     };
   }, [runAction, selectView]);
 
-  // Global keyboard shortcuts (⌘K / Alt+T / ⇧⌘R / Esc)
+  // Global keyboard shortcuts (mod+K / Alt+T / mod+Shift+R / Esc)
+  // §4.162：提示文案按平台显示（见 lib/platform.ts），判定仍是 meta || ctrl。
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;

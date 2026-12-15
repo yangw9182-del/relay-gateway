@@ -3,6 +3,7 @@ import { Check, ChevronDown, Copy, Fingerprint, FolderOpen, KeyRound, LockKeyhol
 import { api, del, getConfigPath, getEntryKey, isTauri, openConfigDir, post, setEntryKey, switchConfigFile } from '../lib/api';
 import { fmtDur, fmtInt, fmtMs } from '../lib/format';
 import { APP_VERSION_LABEL } from '../lib/version';
+import { KBD_THEME } from '../lib/platform';
 import { THEMES, type ThemeId } from '../lib/themes';
 import type { CapsStateResponse, StatsResponse } from '../types';
 import { AppleSwitch, ErrorState, KvRow, LoadingState, Pill, SegmentedControl } from '../components/Controls';
@@ -417,7 +418,7 @@ export function SettingsPage({
           <div className="flex items-center gap-2">
             <Palette size={15} className="text-sky-500" />
             <h3 className="text-[14px] font-semibold text-ink">界面主题</h3>
-            <span className="text-[11.5px] text-muted">快捷键 ⌥T 也可随时轮换</span>
+            <span className="text-[11.5px] text-muted">快捷键 {KBD_THEME} 也可随时轮换</span>
           </div>
         </div>
         <div className="grid grid-cols-2 gap-2.5 p-4 sm:grid-cols-3 lg:grid-cols-5">

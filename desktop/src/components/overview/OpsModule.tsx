@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Bolt, CalendarCheck, Globe, Network, RefreshCw, Terminal } from 'lucide-react';
 import { ModuleShell } from './ModuleShell';
+import { KBD_PALETTE } from '../../lib/platform';
 import type { OverviewCtx } from './shared';
 
 /**
@@ -73,7 +74,7 @@ export function OpsModule({ ctx }: { ctx: OverviewCtx }) {
   return (
     <ModuleShell
       title="常用运维"
-      sub="⌘K 打开完整命令板"
+      sub={`${KBD_PALETTE} 打开完整命令板`}
       bodyClass="p-3"
     >
       {/* 6 个按钮，数量恒定 —— 列数不交给 auto-fit。

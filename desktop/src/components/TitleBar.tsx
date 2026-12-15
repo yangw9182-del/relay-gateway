@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { isTauri, minimizeToTray, quitApp } from '../lib/api';
+import { KBD_PALETTE, KBD_RELOAD, KBD_THEME } from '../lib/platform';
 import { resolveTheme, type ThemeId } from '../lib/themes';
 
 interface TitleBarProps {
@@ -131,7 +132,15 @@ export function TitleBar({
               「动效不合理」。改成只补间边框 / 底色 / 光环，并去掉
               `focus-within:w-64`：顶栏是常驻静态区域，不该因为聚焦输入框而
               整体移位。 */}
-          <label className="flex h-[29px] w-52 items-center gap-1.5 rounded-[9px] border border-hairline/80 bg-elevated/75 px-2.5 text-muted transition-[border-color,background-color,box-shadow] duration-200 ease-out focus-within:border-sky-500/70 focus-within:bg-surface focus-within:ring-2 focus-within:ring-sky-500/15">
+          {/* §4.162：宽度从 `w-52`（208px）提到 `w-56`（224px）。kbd 里的提示
+              在 macOS 是 `⌘K`（29px），到 Windows 变成 `Ctrl+K`（47px），多
+              占 18px；在 960 最小窗口下输入框只剩 115px，而 placeholder
+              「快速定位站点 / 模型…」需要 122px —— 会被硬切掉尾巴。
+              加宽 16px 后输入框回到 131px，留 9px 余量。这 16px 由左侧
+              `flex-1 min-w-0` 的 brand 区吸收（实测 394 → 378px，其中
+              brand 24px + 端点 pill 85px，仍然宽松），顶栏 scrollWidth
+              保持 960 不溢出。 */}
+          <label className="flex h-[29px] w-56 items-center gap-1.5 rounded-[9px] border border-hairline/80 bg-elevated/75 px-2.5 text-muted transition-[border-color,background-color,box-shadow] duration-200 ease-out focus-within:border-sky-500/70 focus-within:bg-surface focus-within:ring-2 focus-within:ring-sky-500/15">
             <Search size={13} />
             <input
               type="search"
@@ -141,15 +150,19 @@ export function TitleBar({
               placeholder="快速定位站点 / 模型…"
               className="min-w-0 flex-1 bg-transparent text-[12px] text-ink outline-none placeholder:text-muted/80"
             />
+            {/* §4.162：原来写死 `⌘K`（macOS 符号）。全局 keydown 一直是
+                meta 或 ctrl 都算 mod，Windows 上按 Ctrl+K 才能开面板，
+                提示与实按不一致，等于让人以为快捷键坏了。改走 lib/platform
+                的 KBD_PALETTE，Windows 显示 Ctrl+K、macOS 仍是 ⌘K。 */}
             <kbd className="rounded border border-hairline/70 bg-surface px-1.5 py-0.5 font-mono text-[10px] text-muted">
-              ⌘K
+              {KBD_PALETTE}
             </kbd>
           </label>
 
           <button
             type="button"
             onClick={onOpenPalette}
-            title="命令面板 (⌘K)"
+            title={`命令面板 (${KBD_PALETTE})`}
             className="grid h-[29px] w-[29px] place-items-center rounded-[8px] text-muted transition-[color,background-color,transform] hover:bg-elevated hover:text-ink active:scale-95"
           >
             <Command size={14} />
@@ -157,7 +170,7 @@ export function TitleBar({
           <button
             type="button"
             onClick={onReload}
-            title="热重载配置 (⇧⌘R)"
+            title={`热重载配置 (${KBD_RELOAD})`}
             className="grid h-[29px] w-[29px] place-items-center rounded-[8px] text-muted transition-[color,background-color,transform] hover:bg-elevated hover:text-ink active:scale-95"
           >
             <RefreshCw size={14} className={reloading ? 'animate-spin text-sky-500' : ''} />
@@ -165,7 +178,7 @@ export function TitleBar({
           <button
             type="button"
             onClick={onCycleTheme}
-            title={`切换外观主题：当前「${themeDef.name}」(⌥T)`}
+            title={`切换外观主题：当前「${themeDef.name}」(${KBD_THEME})`}
             className="flex h-[29px] items-center gap-1.5 rounded-[8px] px-2 text-[11.5px] font-medium text-muted transition-[color,background-color,transform] hover:bg-elevated hover:text-ink active:scale-95"
           >
             <Palette size={13.5} />
