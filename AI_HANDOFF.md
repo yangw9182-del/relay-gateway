@@ -18827,6 +18827,141 @@ CSS 从 95.57 降到 95.55 kB，只少了 0.02 kB —— 两个死类本身很�
    的真缺陷。写文档时要把「不值得用体积衡量」这件事说清楚，
    否则下一轮又会有人拿体积去挑活儿干。
 
+## 4.156 省电模式对 JS 动效是「漏一态」，不是「没开」
+
+§4.154 把指针类动效（`Magnetic` / tilt）的四态补齐了。这一节沿着同一条线继续查，
+发现**同一类漏网还剩两处**，而且都在「用户最常看的地方」：首页指标的数字滚动、
+模块标题的打字机与乱码解码。
+
+判据很简单：全站 JS 动效一共 4 个消费方读开关（`interactions` / `FxCard` /
+`CountUp` / `FxText`），把它们各自读的 dataset 属性列出来，一眼就看到谁少读了一行。
+
+#### 4.156.1 立项：`motionOff()` 在省电模式下仍然返回 false
+
+`components/overview/CountUp.tsx` 的 `motionOff()` 原本只读三样：
+
+```ts
+if (el.dataset.reduceMotion === '1') return true;
+if (el.dataset.fx === 'off') return true;
+return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+```
+
+**没有 `data-power-save`。** 直接 import 这个模块、在 probe 里改 dataset 再调它：
+
+```
+motionOff_base      = false
+motionOff_powerSave = false   ← 省电模式下仍 false，数字照样滚
+motionOff_fxOff     = true
+motionOff_reduce    = true
+motionOff_back      = false
+```
+
+也就是说：用户在设置里打开「省电模式」，`index.css` 里所有 CSS 动画确实都停了
+（`html[data-power-save='1'] .animate-pulse { animation: none }` 那一族规则），
+但**由 rAF 驱动的数字滚动完全不受影响**，每个指标仍然从 0 滚到终值。
+
+`FxText` 同病：`sync()` 里的判断是
+
+```ts
+if (el.dataset.reduceMotion === '1' || el.dataset.fx === 'off') { setOff(true); return; }
+```
+
+同样漏了 `powerSave`。打字机与乱码（`textScramble`）是 `setTimeout` 每 18/42ms
+改一次文本内容，省电模式下照跑，等于每帧触发一次文本重排 + 重绘。
+
+#### 4.156.2 为什么这条比 §4.154 那条更隐蔽
+
+§4.154 的缺陷能看见：鼠标一动，卡片还在跟手倾斜，一眼就发现「开关没用」。
+这一条**看不见** —— 省电模式下动画该停，但数字滚动只持续 260–320ms，
+打字机最长 420ms，而且它「看起来是对的」（数字确实滚上去了）。
+只有把 `motionOff()` 的返回值打出来，或数标题文本的 `MutationObserver`
+触发次数，才知道它没被关掉。
+
+下面是把「切进首页 → 等标题出现 → 逐帧采样文本 + 数 MutationObserver」跑出来的：
+
+```
+base        found=true  muts=3  uniqCount=4  sample=["控制-Q","控制M<","控制总&","控制总览"]
+powerSave   found=true  muts=0  uniqCount=1  sample=["控制总览"]
+```
+
+`base` 有 3 次文本变更（乱码逐位定格），`uniqCount=4` 表示中间出现过 4 种不同字符串；
+`powerSave` 是 **0 次变更、只有终值** —— 打完补丁之后省电模式真的不跑解码了。
+
+#### 4.156.3 两张表的对照：谁是四态、谁是两态
+
+把四个消费方的判断函数摊开看，这是这一节最值得写进文档的东西：
+
+| 文件 | `reduceMotion` | `fx === 'off'` | `powerSave` | 系统 `prefers-reduced-motion` |
+|---|---|---|---|---|
+| `components/Interactions.tsx` `reduced()` | ✅ | ✅ | ✅ | ✅（属性缺失时兜底） |
+| `components/overview/FxCard.tsx` `pointerFxOff()` | ✅ | ✅ | ✅（§4.154 补） | ✅ |
+| `components/overview/CountUp.tsx` `motionOff()` | ✅ | ✅ | ✅（**本节补**） | ✅ |
+| `components/overview/FxText.tsx` `sync()` | ✅ | ✅ | ✅（**本节补**） | ✅ |
+| `lib/fx-idle.ts` `fxQuiet()` | ✅ | ✅ | ✅ | ✅ |
+
+补完这一节，**全站 JS 动效对四态的判断已经统一**，不会再有「CSS 停了 JS 还在跑」。
+
+另有一个细节值得记：`FxText` 的 `sync()` 里有一句
+
+```ts
+if (el.dataset.reduceMotion === '0') { setOff(false); return; }
+```
+
+这是「显式关掉减少动效」时直接放开。它原本只对 `reduceMotion` 做这个捷径，
+补 `powerSave` 时**故意没有照抄到这条捷径上** —— 因为 `data-reduce-motion` 是
+「用户显式声明我看得懂动画」，它比省电模式更强势；而省电模式是性能诉求，
+不应该反过来把系统的 `prefers-reduced-motion` 压掉。
+（`CountUp.motionOff()` 同理：省电判断放在 `reduceMotion`/`fx` 之后、
+系统偏好之前，不改变原有的优先级顺序。）
+
+#### 4.156.4 生效路径：不需要新事件
+
+`CountUp` 的 `useMotionOff()` 与 `FxText` 的 effect 都已经订阅了 `rg:motion`，
+而 `lib/motion.ts` 的 `saveMotion()` 在写 dataset 之后会 `emit()` 这个事件。
+所以**只要在判断函数里加一行就实时生效**，不需要新增事件、不需要重挂载。
+
+实测（改 dataset + `dispatchEvent(new Event('rg:motion'))`，等 350–400ms）：
+
+```
+base=false  powerSave=true  fxOff=true  reduceMotion=true  back=false
+```
+
+四次切换全部正确，且 `back` 回到 false（恢复时数字与打字机都能重新跑）。
+
+#### 4.156.5 验收与门禁
+
+数字滚动本身的逐帧验证：省电模式下切进首页，`Num` 的首帧就是终值而不是 0
+（`motionOff()` 为 true → `useState` 惰性初始化直接 `return value`），
+切页后也没有「先闪一帧终值再跳回 0」的问题。
+
+四态回归（首页）：`base running=13` / `powerSave=0` / `reduceMotion=0`
+（`.btn-apple-secondary` 的 `transition-duration` 压到 `1e-06s`）/
+`fxOff=0` / `hidden=0` / 恢复后 `13`，`[data-fx-idle]=8`。§4.153 与 §4.154 的机制未被触碰。
+
+```
+npx tsc --noEmit    TSC_EXIT=0
+python chkbt.py     css block lines 77 .. 868 / issues 0 / total lines 1636
+python chkcss.py    open braces 270 = close braces 270 / unclosed comments 0 / max depth>3 lines: 0
+npm run build       2255 modules / 5.32s
+  dist/assets/index-jHBiot8n.css   97.84 kB (gzip 17.86)  ← 没碰 CSS，哈希与 §4.155 相同
+  dist/assets/index-D9VXh31I.js   404.95 kB (gzip 124.34) ← §4.155 是 404.90 kB (+0.05 kB)
+  charts-gwSLcibD.js 449.09 / grid-CDLhrezW.js 211.66 / icons-8j5qoTXu.js 42.51 / react-Ds1kSPb0.js 0.06
+```
+
+### 方法论
+
+1. **「开关不生效」要按属性逐个核对，不能只看「有没有停」**。
+   四态各自是一个 dataset 属性，一个判断函数漏读一个，就有一个场景是坏的，
+   而通常坏的那个恰好是用户最少手动触发的（省电模式）。
+2. **把判断函数列成表**。这一节真正解决问题的是那张「4 个消费方 × 4 个属性」的表，
+   不是逐处 grep。表一摊开，空格子自己就显出来了。
+3. **JS 动效与 CSS 动效要成对验收**。CSS 那边有 `animation: none` 兜底时，
+   很容易误以为「省电模式已经全局生效了」。
+4. **`MutationObserver` 是验「JS 驱动的文本动画是否真在跑」最直接的手段**：
+   数变更次数比看截图靠谱（截图只能看到终值）。
+5. **不要为「显式关掉减少动效」的捷径照抄第四态**。省电模式是性能诉求，
+   系统偏好是无障碍诉求，优先级不能反过来。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
