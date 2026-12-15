@@ -23344,6 +23344,177 @@ CSS 也涨了 0.31 kB，因为 `role="group"` 是我新加的属性，Tailwind �
 - **要把「动作按钮」和「状态按钮」分开**。「运维视图」类预设按钮点了是切走，不是记住一个开关，给它加 `aria-pressed` 反而是错的语义。
 - **互斥组要成对看**：只给选中的那个加 `aria-pressed` 不够，未选中的也必须显式 `false`，否则读屏器遇到「有的有有的没有」仍然读不出互斥关系。
 
+### 4.186 表单控件边框对比度 1.15~1.23（WCAG 1.4.11 要求 3:1）
+
+§4.183 修了滚动条（1.46）、§4.184 修了占位符（2.11），两次都指向同一句结论：`--c-border` 是**装饰线**，一旦被用来承担「这是什么东西」的识别职责就不够用。本节把这条结论推到底，查的是最该被看见的一块：**输入框的边框**。
+
+#### 4.186.1 探针方法：边框色要先合成，再比
+
+对比度不能直接算两个 rgba 的比值。边框通常是半透明的，最终呈现色 = 边框色按 alpha 合成到「控件自己的填充色」上，而填充色本身又可能是半透明的，需要继续合成到父链。
+
+探针流程（每页逐页点侧栏 → 等 800ms → 枚举所有可见 `input/select/textarea`）：
+
+1. 从控件自身往上收集所有 `alpha > 0` 的 `background-color`，记成一个栈；
+2. 从最外层往里逐层 `over()` 合成，得到控件所在位置的最终底色；
+3. 再把 `borderTopColor` 按自身 alpha 合成到这个底色上，得到边框的实际呈现色；
+4. 分别算「边框 vs 控件填充」与「边框 vs 卡面」两个比值，取较小者。
+
+第 2 步必须**逐层**合成，不能只取第一个不透明祖先 —— 这条链上经常出现 `rgba(248,250,252,0.75)` 这样的半透明卡面（下面会看到，正是它把比值又压低了一点）。
+
+#### 4.186.2 实测：54 个字段全部不及格
+
+默认主题 porcelan，12 页共 54 个带边框控件，只有四类组合：
+
+```
+控件      边框                    bg                          个数   比值
+INPUT     rgb(226,232,240) 0.8px  rgb(248,250,252)             5    1.23
+TEXTAREA  rgb(226,232,240) 0.8px  rgb(248,250,252)             2    1.22
+INPUT     rgb(226,232,240) 0.8px  rgba(248,250,252,0.75)      11    1.23
+SELECT    rgba(226,232,240,0.7)   transparent                  12    1.15
+```
+
+逐页明细里所有带边框的字段都在 1.15~1.23 这个窄带内：
+
+```
+接入站点   目标分组 ID 1.23 / 粘贴含 https 1.23 / 刷新频率 1.15
+账号运维   刷新频率 1.15
+登录反代 / 接入客户端 / 可用模型 / 监控与流水 / 签到中心   刷新频率 1.15
+调用历史   保留行数上限 1.16 / 商家筛选 1.16 / 模型（模糊）1.16 / 刷新频率 1.15
+代理出口池 https://www. 1.21 / 探测区域 1.21 / 探测数量 1.21 /
+           混合代理绑定地址 1.23 / 外部程序完整路径 1.23 / 刷新频率 1.15
+生态与账本 资产类型 1.23 / 唯一 ID 1.23 / 显示名称 1.23 / Markdown 提示词 1.23
+设置与调试 留空/名称/日限额/有效小时/允许组/允许模型通配/条目名/
+           待加密的值/模型名/gpt-5.6-terra 全 1.23 / 刷新频率
+```
+
+无边框的内联输入（顶栏搜索这类）边框宽度为 0，不参与判定 —— 它们的边界靠容器承担，属另一类设计。
+
+**关键一点：填充色与卡面只差 1.02。** 也就是说这些输入框既没有可辨认的边框、也没有可辨认的底色差异，用户是靠「这里有个框的位置」猜出来的。这不是「对比度略低」，是这块区域此前基本没有可见边界。
+
+#### 4.186.3 为什么只提 alpha 不行
+
+八套主题的画布亮度从 9 跨到 94（obsidian 9,9,11 → porcelain 255,255,255）。固定颜色在 porcelain 上需要接近黑才够 3:1，到了 obsidian 就变成一块亮斑；固定 alpha 是同一个问题的另一种写法。
+
+必须跟主题变量走。用 `--c-muted`（各主题里已有的次要文字色）做边框色，反解 alpha，并且**同时与控件填充、卡面、画布三者比，取最坏值**：
+
+```
+alpha 0.72 → 全局最差 2.83（porcelain）
+alpha 0.75 → 3.00（porcelain，正卡在门槛上）
+alpha 0.78 → 3.19
+alpha 0.80 → 3.32
+alpha 0.85 → 3.95
+alpha 1.00 → 5.1~8.0
+```
+
+alpha 0.80 的逐主题结果：
+
+```
+porcelain 3.32  graphite 3.42  sakura 3.50  sand 3.34
+nord 4.09       obsidian 4.56  midnight 4.28  forest 4.22
+```
+
+取 **0.80**，留 0.32 余量。不用满档 `--c-muted` —— 那会到 5.1~8.0，边框的视觉重量会压过框里的正文，输入框看着像被加粗了一圈。
+
+#### 4.186.4 修法：一条未分层规则 + `:not(:focus)`
+
+```css
+input:not(:focus),
+select:not(:focus),
+textarea:not(:focus) {
+  border-color: rgb(var(--c-muted) / 0.8);
+}
+```
+
+两条约束都不是随便写的：
+
+**一、必须写成未分层规则（不带 `@layer`）。** `border-hairline` 是 utilities 层的工具类。CSS 级联里，**未分层声明优先于任何 layer**，这是唯一天然压过 utilities 的写法。写进 `@layer base` 会被 utilities 反压回去 —— §4.184 已经踩过一次（那次是 `:where()` 把自己压成 0-0-0 输给 preflight 的 0-0-1）。
+
+**二、必须 `:not(:focus)`。** 各控件的聚焦态是 `focus:border-sky-500`，同样在 utilities 层。如果无条件覆盖，聚焦时边框就不再有蓝色反馈 —— 用一条无障碍规则去破坏另一处可视状态，得不偿失。加排除后：未聚焦走这条，聚焦让位给工具类。
+
+无需 `!important`，无需改 53 处 class 串。
+
+#### 4.186.5 改后实测
+
+**（一）36 个带边框控件全部达标**
+
+```
+n=36  min=3.57  fails(<3.0)=0
+```
+
+样本（`r` = 边框 vs 填充，`rSurf` = 边框 vs 卡面）：
+
+```
+运行概览 SELECT      3.66 / 3.66
+接入站点 INPUT       3.57 / 3.74
+接入站点 TEXTAREA    3.57 / 3.74
+接入站点 SELECT      3.66 / 3.66
+账号运维 SELECT      3.66 / 3.66
+```
+
+全部边框色统一为 `rgba(102,102,110,0.8)`（porcelain 的 `--c-muted` 加 0.8）。最低的 3.57 落在 `bg-elevated/75` 这类半透明填充上 —— 逐层合成后比值比纯卡面略低，这也解释了为什么 §4.186.1 的第 2 步不能偷懒。
+
+**（二）聚焦态未被破坏**
+
+真 Tab 走到「设置与调试」里带 `focus:border-sky-500` 的输入框（第 22 步命中）：
+
+```
+isFocus: true   isFV: true
+border: rgb(14, 165, 233)      ← 聚焦时仍是 sky-500
+outline: rgb(1, 112, 172)      ← §4.178 的焦点环（满档 accent）
+```
+
+未聚焦 `rgba(102,102,110,0.8)`，聚焦 `rgb(14,165,233)`，两种状态互不干扰。
+
+顺带确认样式表里四条相关规则都在：
+
+```
+.border-sky-500                                   { border-color: rgb(14 165 233 / 1) }
+.focus\:border-sky-500:focus                      { border-color: rgb(14 165 233 / 1) }
+.focus-within\:border-sky-500:focus-within         { border-color: rgb(14 165 233 / 1) }
+.focus-within\:border-sky-500\/70:focus-within     { border-color: rgba(14, 165, 233, 0.7) }
+```
+
+#### 4.186.6 源码覆盖面：为什么一条规则够
+
+扫全部 `className` 里同时含 `outline-none` 与 `border-hairline*` 的字段，共 53 处（`border-hairline` 52 + `border-hairline/70` 1），组合分布：
+
+```
+23  border border-hairline              bg-elevated
+16  border border-hairline              bg-elevated/75
+ 5  border border-hairline              bg-transparent
+ 3  border border-hairline              bg-surface
+ 2  border border-hairline              bg-elevated/80
+ 2  border border-hairline              bg-elevated/75
+ 1  border border-hairline/70           bg-transparent（select）
+ 1  border border-hairline              bg-surface
+```
+
+元素类型：`input` 57 / `select` 16 / `textarea` 9；`type=number` 9 / `search` 6 / `password` 5 / `checkbox` 2。
+
+**零处** `border-transparent` / `border-0` / `border-none`；**零处** `border-rose|red|amber` 这类语义化特例；**零处** `hover:border-*` / `disabled:border-*` / `read-only:border-*` / `dark:border-*` 状态类。
+
+没有任何一个字段需要单独开户，所以全局一条规则就够。这也是选择「改 CSS」而不是「改 53 处 class 串」的依据 —— 后者还会在下次新增表单时漏掉。
+
+#### 4.186.7 门禁与构建
+
+```
+chkbt.py    css block lines 77..963 / issues 0 / total lines 1745（未动 TSX）
+chkcss.py   index.css 2977 行 / 141881 B / braces 285=285 / unclosed 0 / depth>3: 0
+            （改前 2933 行 / 139430 B / braces 284=284 → +44 行 / +2451 B / braces +1）
+npx tsc     exit 0
+npm run build   2257 modules / 7.61s
+  index-gq0FkO1R.css   99.82 kB (gzip 18.21)   ← 原 CjSalC-W / 99.72
+  index-DSpO2WiV.js   410.86 kB (gzip 127.74)  ← 未变
+```
+
+#### 4.186.8 本节踩过的坑
+
+- **`el.focus()` 后同一帧读 `borderTopColor` 会拿到旧值**。实测 `matches(':focus')` 已经是 `true`，`borderTopColor` 却仍是未聚焦的 `rgba(102,102,110,0.8)`，要等 ≥120ms 才变成 sky-500。要么等一帧，要么用真 Tab —— 这次是用真 Tab 复核的。
+- **对比度必须先把 alpha 合成到底色**，而不是简单比较两个 `rgba()` 字面量。`border: rgb(226,232,240)` 在白卡上是 1.23，但若卡面是 `rgba(248,250,252,0.75)`，合成后底色变了，比值也会随之微调。
+- **父链要逐层收集**。只取「第一个不透明祖先」在遇到半透明卡面时会算错，正好是本节 `bg-elevated/75` 那 11 个输入框的情况。
+- **`@layer base` 里的规则压不过 utilities**。这是 CSS 级联的硬规则，不是优先级写得不够狠 —— 加 `!important` 能赢，但会连带打死 `focus:border-sky-500`。正确做法是写到层外。
+- **修一个无障碍缺陷时，要顺手复核它可能踩坏的另一处状态**。这次专门验了聚焦态边框色与 §4.178 的焦点环，两者都还在。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
