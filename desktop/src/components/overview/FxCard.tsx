@@ -178,6 +178,58 @@ export function FxCard({
     let my = 0;
     let easing = false;
 
+    /* §4.159 合成层「按需持有」。
+       `will-change: transform` 写在 `.fx-tilt` 上就是让浏览器把它提升成独立
+       合成层并常驻显存 —— 只有指针真的在算倾斜/磁吸的那几百毫秒才有意义。
+       旧写法在 mount 时就写死，实测 960×620 首页 14 张卡里 **10 张的
+       will-change 挂在视口外**、合计 1.03 MPx 的合成层谁也看不见，
+       纯烧显存（首屏显存吃紧时还会把更该留下的层挤掉）。
+       现在改成：指针进来（写第一帧 transform 之前）才举牌，离开后等
+       320ms 的归位过渡跑完再归还。只有聚光灯/视差的卡压根不需要这层
+       （它们只改 CSS 变量，不动 `.fx-tilt` 的 transform），一次都不举。 */
+    const dynamics = hasTilt || hasMag;
+    let wcHeld = false;
+    let wcTimer = 0;
+    const holdLayer = () => {
+      if (!dynamics) return;
+      if (wcTimer) {
+        clearTimeout(wcTimer);
+        wcTimer = 0;
+      }
+      if (wcHeld) return;
+      wcHeld = true;
+      body.style.willChange = 'transform';
+    };
+    const releaseLayer = (ms: number) => {
+      if (!dynamics) return;
+      if (wcTimer) clearTimeout(wcTimer);
+      wcTimer = window.setTimeout(() => {
+        wcTimer = 0;
+        wcHeld = false;
+        body.style.willChange = '';
+        /* 归位过渡（320ms）早已跑完，此时 transform 就是这个层的介质值
+           `perspective(1200px) rotateX(0) rotateY(0)` —— 视觉上和 `none` 一模一样，
+           但它仍然是个 3D transform，浏览器照样给这层单独合成。
+           光摘 will-change 只是「不再主动举牌」，把 transform 一起清掉才是
+           真正把这层还给主线程（§4.157 / §4.158 的 `will-change: auto` 同理）。
+           清之前先把时间轴归零，否则又会白跑一条「identity → none」的过渡；
+           `easing` 标志也一起归 false，否则下一次离开时 `setEasing(true)`
+           会因为「已经是 true」直接 return，把那条 320ms 归位动画吃掉。
+           这里不判 `wcHeld`：pointerdown / pointercancel 会在没举牌的情况下
+           也排一次 apply（写出全 0 的 transform），那条残留同样要清掉。 */
+        body.style.setProperty('--fx-tilt-time', '0ms');
+        easing = false;
+        /* 先把还挂在队列里的那一帧取消掉。窗口在一段时间内是节流的（实测 3 帧/秒），
+           rAF 回调可能比这个 340ms 定时器还晚到 —— 那时候它会再把
+           `perspective(...) rotateX(0)` 写回去，白清一场。 */
+        if (raf) {
+          cancelAnimationFrame(raf);
+          raf = 0;
+        }
+        body.style.transform = '';
+      }, ms);
+    };
+
     const apply = () => {
       raf = 0;
       if (hasTilt && hasMag) {
@@ -230,6 +282,7 @@ export function FxCard({
         my = dy * 4;
       }
       setEasing(false);
+      if (dynamics) holdLayer();
       schedule();
     };
 
@@ -240,11 +293,13 @@ export function FxCard({
       my = 0;
       setEasing(true);
       schedule();
+      /* 归位过渡 320ms（--fx-tilt-time 离场值），跑完再把这层还回去；
+         留 20ms 余量，避免在最后一帧前把层收走导致那一帧掉到主线程重绘。 */
+      releaseLayer(340);
     };
 
     el.style.setProperty('--fx-x', '50%');
     el.style.setProperty('--fx-y', '50%');
-    body.style.willChange = 'transform';
     el.addEventListener('pointermove', onMove, { passive: true });
     el.addEventListener('pointerleave', reset);
     el.addEventListener('pointercancel', reset);
@@ -255,6 +310,7 @@ export function FxCard({
       el.removeEventListener('pointercancel', reset);
       el.removeEventListener('pointerdown', reset);
       if (raf) cancelAnimationFrame(raf);
+      if (wcTimer) clearTimeout(wcTimer);
       body.style.transform = '';
       body.style.willChange = '';
       body.style.removeProperty('--fx-tilt-time');
