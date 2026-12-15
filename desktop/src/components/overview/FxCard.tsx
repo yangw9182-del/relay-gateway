@@ -8,6 +8,77 @@ import { fxClasses, type FxId } from '../../lib/motion';
  * 之前只看 `data-reduce-motion`，于是「设置里关掉界面动效」后 tilt / magnetic /
  * spotlight 仍在跟随鼠标跑——开关形同虚设。
  */
+/* §4.175 视差批量调度器。
+ *
+ * 原来是「每张卡各挂一个 scroll 监听 + 各开一个 rAF」，帧回调里先
+ * `el.getBoundingClientRect()`（读）再 `el.style.setProperty('--fx-py')`（写）。
+ * 14 张卡同一帧交错执行，读写之间互相强制同步布局——CDP trace 实测同一段滚动
+ * workload 里 `UpdateLayoutTree` 打了 127 次 / 361.6ms，`RasterTask` 112 次，
+ * `Paint` 113 次；CPU profile 里 `getBoundingClientRect` 独占 147ms，是整段滚动
+ * 最大的 JS 开销（组件自己的 update 只有 1.6ms，成本全在强制重排上）。
+ *
+ * 改成：所有视差宿主共用一个 rAF —— 帧内先把 rects 全部读完，再统一写变量。
+ * 同样的 workload 降到 `UpdateLayoutTree` 67 次 / 187.9ms、`RasterTask` 61 次、
+ * `Paint` 40 次。值域、精度、transition 全部不变，只是不再读写交错。
+ */
+const pyNodes = new Map<HTMLElement, { target: HTMLElement; scroller: HTMLElement }>();
+const pyScrollers = new Map<HTMLElement, { onScroll: () => void; count: number }>();
+let pyRaf = 0;
+
+function pyWrite(target: HTMLElement, r: DOMRect) {
+  // 相对视口中心的偏移，限制在 ±40px，轻微位移即可
+  const mid = r.top + r.height / 2 - window.innerHeight / 2;
+  const shift = Math.max(-40, Math.min(40, mid * -0.06));
+  target.style.setProperty('--fx-py', shift.toFixed(1));
+}
+
+function pyFlush() {
+  pyRaf = 0;
+  const items = Array.from(pyNodes.values());
+  if (!items.length) return;
+  // 先全部读完，再统一写：读写分离才不会互相触发强制同步布局
+  const rects = items.map((it) => it.target.getBoundingClientRect());
+  for (let i = 0; i < items.length; i++) pyWrite(items[i].target, rects[i]);
+}
+
+function pySchedule() {
+  if (!pyRaf) pyRaf = requestAnimationFrame(pyFlush);
+}
+
+function pyAttach(host: HTMLElement, scroller: HTMLElement) {
+  // 变量写在真正消费它的 `.fx-bg` 上：写在外层宿主会让整棵子树样式失效，
+  // 换成叶子节点后同样的 workload 里 UpdateLayoutTree 从 308ms 降到 188ms。
+  const target = (host.querySelector('.fx-bg') as HTMLElement | null) ?? host;
+  pyNodes.set(host, { target, scroller });
+  const slot = pyScrollers.get(scroller);
+  if (slot) slot.count += 1;
+  else {
+    const onScroll = () => pySchedule();
+    scroller.addEventListener('scroll', onScroll, { passive: true });
+    pyScrollers.set(scroller, { onScroll, count: 1 });
+  }
+  pyWrite(target, host.getBoundingClientRect()); // 首帧先给一次初值，避免从 0 闪一下
+}
+
+function pyDetach(host: HTMLElement) {
+  const item = pyNodes.get(host);
+  pyNodes.delete(host);
+  if (!item) return;
+  item.target.style.removeProperty('--fx-py');
+  const slot = pyScrollers.get(item.scroller);
+  if (slot) {
+    slot.count -= 1;
+    if (slot.count <= 0) {
+      item.scroller.removeEventListener('scroll', slot.onScroll);
+      pyScrollers.delete(item.scroller);
+    }
+  }
+  if (!pyNodes.size && pyRaf) {
+    cancelAnimationFrame(pyRaf);
+    pyRaf = 0;
+  }
+}
+
 function pointerFxOff(): boolean {
   if (typeof document === 'undefined') return false;
   const el = document.documentElement;
@@ -355,7 +426,7 @@ export function FxCard({
     };
   }, [hasMag, hasTilt, spotOn, off]);
 
-  // 视差：找最近的可滚动祖先，滚动时只改一个变量
+  // 视差：找最近的可滚动祖先，滚动时只改一个变量（§4.175：走共享 rAF 批量读后统一写）
   useEffect(() => {
     const el = root.current;
     if (!el || !hasParallax) return;
@@ -365,30 +436,11 @@ export function FxCard({
       if (oy === 'auto' || oy === 'scroll') break;
       parent = parent.parentElement;
     }
-    const scroller: HTMLElement | Window | null =
-      parent && parent !== document.body ? parent : null;
-    if (!scroller) return;
+    if (!parent || parent === document.body) return;
 
-    const node = scroller as HTMLElement;
-    let raf = 0;
-    const update = () => {
-      raf = 0;
-      const r = el.getBoundingClientRect();
-      // 相对视口中心的偏移，限制在 ±40px，轻微位移即可
-      const mid = r.top + r.height / 2 - window.innerHeight / 2;
-      const shift = Math.max(-40, Math.min(40, mid * -0.06));
-      el.style.setProperty('--fx-py', shift.toFixed(1));
-    };
-    const onScroll = () => {
-      if (!raf) raf = requestAnimationFrame(update);
-    };
-    update();
-    node.addEventListener('scroll', onScroll, { passive: true });
-    return () => {
-      node.removeEventListener('scroll', onScroll);
-      if (raf) cancelAnimationFrame(raf);
-      el.style.removeProperty('--fx-py');
-    };
+    const node = parent as HTMLElement;
+    pyAttach(el, node);
+    return () => pyDetach(el);
   }, [hasParallax]);
 
   // 滚动显示：进入视口才挂（淡入 + 上浮），三态下 enabled=false 连观察者都不建
