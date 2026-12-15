@@ -98,7 +98,15 @@ export function TrafficModule({ ctx }: { ctx: OverviewCtx }) {
         </div>
       ) : (
         <div className="min-h-[120px] w-full flex-1">
-          <TimeChart timestamps={ts} series={chartSeries} maxPoints={600} className="h-full w-full" />
+          <TimeChart
+            timestamps={ts}
+            series={chartSeries}
+            maxPoints={600}
+            /* §4.202：uPlot 画的是 canvas，读屏听不到任何东西，这张首页主图
+               此前等于不存在。名字同时点明两条曲线，一次说完比让用户自己猜好。 */
+            label={`请求吞吐趋势（${seriesWin} 分钟窗口，成功与失败双曲线）`}
+            className="h-full w-full"
+          />
         </div>
       )}
       {hasData && (

@@ -339,7 +339,17 @@ export function PoolPage({
           ) : (
             <div className="h-[190px]">
               <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={topCountries} margin={{ top: 6, right: 12, left: -14, bottom: 0 }} barCategoryGap="24%">
+                <BarChart
+                  /* §4.202：recharts 会把这类 attrs 原样 spread 到它生成的 <svg> 上
+                     （lib/util/types.js 的 SVGElementPropKeys 内含 role 与全套 aria-*），
+                     所以名字挂在这里就是挂在图形本身，而不是外层的 div ——
+                     挂 div 会把内部的图例、tooltip 一起从无障碍树里抹掉。 */
+                  role="img"
+                  aria-label="出口地域与国家 Top 10 柱状图"
+                  data={topCountries}
+                  margin={{ top: 6, right: 12, left: -14, bottom: 0 }}
+                  barCategoryGap="24%"
+                >
                   <CartesianGrid strokeDasharray="3 3" stroke="rgba(128,128,145,0.16)" vertical={false} />
                   <XAxis dataKey="code" tick={{ fontSize: 11, fill: 'rgb(var(--c-muted))' }} axisLine={false} tickLine={false} />
                   <YAxis tick={{ fontSize: 11, fill: 'rgb(var(--c-muted))' }} axisLine={false} tickLine={false} allowDecimals={false} />

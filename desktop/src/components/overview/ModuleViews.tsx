@@ -86,7 +86,13 @@ export function ColumnView({ rows, fmt = defFmt, palette, className = '' }: Modu
           const h = Math.max(1.5, (r.value / max) * 100);
           return (
             <div key={r.label} className="group/col relative flex h-full min-w-0 flex-1 flex-col justify-end">
+              {/* §4.202：柱高是纯 CSS，数值只存在于 title（悬停才出，读屏不念）。
+                  role="img" + aria-label 让每根柱子在无障碍树里就是「名字 + 数值」，
+                  于是图的数值第一次可被读出来。下面的标签条随之 aria-hidden：
+                  否则同一组标签会被念两遍（一遍有数值、一遍没有）。 */}
               <div
+                role="img"
+                aria-label={`${r.label} ${fmt(r.value)}`}
                 className="w-full rounded-t-[4px] transition-[filter] group-hover/col:brightness-110"
                 style={{
                   height: `${h}%`,
@@ -102,7 +108,7 @@ export function ColumnView({ rows, fmt = defFmt, palette, className = '' }: Modu
           );
         })}
       </div>
-      <div className="mt-1.5 flex gap-1.5 border-t border-hairline/50 pt-1">
+      <div aria-hidden className="mt-1.5 flex gap-1.5 border-t border-hairline/50 pt-1">
         {rows.map((r) => (
           <div key={r.label} className="min-w-0 flex-1 text-center">
             <div className="truncate rg-t-xs leading-tight text-muted" title={r.label}>
@@ -137,7 +143,10 @@ export function DonutView({
           有一部分就是这个：卡片变窄，圆环却纹丝不动。
           clamp 下限 56px（仍能看清圆弧）、上限 104px（与原先视觉一致）。 */}
       <div className="relative h-[clamp(56px,26cqi,104px)] w-[clamp(56px,26cqi,104px)] shrink-0">
-        <svg viewBox="0 0 100 100" className="h-full w-full -rotate-90">
+        {/* §4.202：圆环本身没有任何文字，而它旁边那列图例已经把
+            「名字 + 数值」全念出来了 —— 所以环是装饰，标 aria-hidden，
+            避免读屏在这里多念一句无法理解的「图形」。 */}
+        <svg aria-hidden viewBox="0 0 100 100" className="h-full w-full -rotate-90">
           <circle cx={50} cy={50} r={R} fill="none" stroke="rgba(128,128,145,0.14)" strokeWidth={12} />
           {total > 0 &&
             rows.map((r, i) => {
@@ -206,6 +215,11 @@ export function LineView({ rows, fmt = defFmt, palette, className = '' }: Module
     <div className={`flex h-full min-h-[80px] flex-col ${className}`}>
       <div className="relative min-h-0 flex-1">
         <svg
+          /* §4.202：折线图下方那行只有首尾标签和峰值，缺了「这是什么」。
+             role="img" + 名字补上语义；名字里带上峰值与区间，因为这两个数
+             恰恰是这张图唯一能读出来的量。 */
+          role="img"
+          aria-label={`${rows.length} 个数据点的面积趋势，峰值 ${fmt(max)}`}
           viewBox={`0 0 ${W} ${H}`}
           preserveAspectRatio="none"
           className="absolute inset-0 h-full w-full overflow-visible"

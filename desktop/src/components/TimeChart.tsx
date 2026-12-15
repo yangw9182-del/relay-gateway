@@ -25,6 +25,7 @@ export function TimeChart({
   height,
   maxPoints = 600,
   yUnit = '',
+  label,
   className,
 }: {
   /** 秒级时间戳（x 轴） */
@@ -37,6 +38,12 @@ export function TimeChart({
   height?: number;
   maxPoints?: number;
   yUnit?: string;
+  /**
+   * §4.202 可访问名。uPlot 往容器里塞的是 `<canvas>`，canvas 对读屏
+   * 就是一个空白盒子 —— 没有名字时这张首页主图等于不存在。
+   * 名字挂在容器 div 上（role="img"），canvas 自身不可聚焦、也不会被单独念。
+   */
+  label?: string;
   className?: string;
 }) {
   // 0 表示"跟随容器"；uPlot 只接受具体像素，所以每次 resize 都要重新量一次。
@@ -174,7 +181,15 @@ export function TimeChart({
     );
   }
 
-  return <div ref={hostRef} className={className} style={height ? { height } : undefined} />;
+  return (
+    <div
+      ref={hostRef}
+      role={label ? 'img' : undefined}
+      aria-label={label}
+      className={className}
+      style={height ? { height } : undefined}
+    />
+  );
 }
 
 /**

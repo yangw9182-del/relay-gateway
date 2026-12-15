@@ -684,7 +684,16 @@ export function CheckinPage({
               <ColumnView rows={distSlices} fmt={fmtInt} />
             ) : (
               <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={distributionData} margin={{ top: 8, right: 10, left: -18, bottom: 0 }} barCategoryGap="28%">
+                <BarChart
+                  /* §4.202：这张卡的图表有三种形态（柱状 / 竖排 / 环形），名字跟着形态走，
+                     否则读屏在同一个位置听到三种不同的东西却没有一个说得出它是什么。
+                     attrs 会被 recharts spread 到生成的 <svg> 上。 */
+                  role="img"
+                  aria-label="当前清单状态分布柱状图"
+                  data={distributionData}
+                  margin={{ top: 8, right: 10, left: -18, bottom: 0 }}
+                  barCategoryGap="28%"
+                >
                   <CartesianGrid strokeDasharray="3 3" stroke="rgba(128,128,145,0.16)" vertical={false} />
                   <XAxis dataKey="name" tick={{ fontSize: 11.5, fill: 'rgb(var(--c-muted))' }} axisLine={false} tickLine={false} />
                   <YAxis tick={{ fontSize: 11, fill: 'rgb(var(--c-muted))' }} axisLine={false} tickLine={false} allowDecimals={false} />

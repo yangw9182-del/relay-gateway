@@ -251,7 +251,15 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
                 <EmptyState title="当前窗口暂无站点统计" desc="切换到更大时间窗（如 7 天 / 30 天）或发起一次测试对话" />
               ) : (
                 <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={siteBars} margin={{ top: 6, right: 12, left: -16, bottom: 0 }} barCategoryGap="24%">
+                  <BarChart
+                    /* §4.202：名字挂在 chart 上 → recharts spread 到生成的 <svg>；
+                       不能挂外层 div，那样空态文案也会被算进「一张图」。 */
+                    role="img"
+                    aria-label="站点成功率排行 Top 12 柱状图"
+                    data={siteBars}
+                    margin={{ top: 6, right: 12, left: -16, bottom: 0 }}
+                    barCategoryGap="24%"
+                  >
                     <CartesianGrid strokeDasharray="3 3" stroke="rgba(128,128,145,0.16)" vertical={false} />
                     <XAxis dataKey="site" tick={{ fontSize: 10.5, fill: 'rgb(var(--c-muted))' }} tickFormatter={(s: string) => s.slice(0, 10)} axisLine={false} tickLine={false} />
                     <YAxis domain={[0, 100]} tick={{ fontSize: 11, fill: 'rgb(var(--c-muted))' }} axisLine={false} tickLine={false} />
@@ -368,7 +376,14 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
                 <EmptyState title="暂无 Token 消耗趋势" desc="切换 7 天或 30 天查看历史趋势" />
               ) : (
                 <ResponsiveContainer width="100%" height="100%">
-                  <AreaChart data={trendData} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
+                  <AreaChart
+                    /* §4.202：recharts spread attrs 到 <svg>，名字挂 chart 上；
+                       这张卡有 loading / error / empty 三态，只有真正画图时才带名字。 */
+                    role="img"
+                    aria-label="Token 消耗时间序列面积图"
+                    data={trendData}
+                    margin={{ top: 8, right: 12, left: 0, bottom: 0 }}
+                  >
                     <defs>
                       <linearGradient id="rgTokArea" x1="0" y1="0" x2="0" y2="1">
                         <stop offset="0%" stopColor="#8b5cf6" stopOpacity={0.35} />

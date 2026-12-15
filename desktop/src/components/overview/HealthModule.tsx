@@ -53,7 +53,9 @@ export function HealthModule({ ctx }: { ctx: OverviewCtx }) {
           不会因为 80+132+间距 > 正文宽度而折成两行、把下面的地区榜顶出滚动条。 */}
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
         <div className="relative h-[clamp(52px,21cqi,80px)] w-[clamp(52px,21cqi,80px)] shrink-0">
-          <svg viewBox="0 0 90 90" className="h-full w-full -rotate-90">
+          {/* §4.202：环只画弧，真正的信息在下面那个覆盖层里（87% + 成功率），
+              读屏本来就能读到 —— 环标 aria-hidden，别再多念一句「图形」。 */}
+          <svg aria-hidden viewBox="0 0 90 90" className="h-full w-full -rotate-90">
             <circle cx={45} cy={45} r={R} fill="none" stroke="rgba(128,128,145,0.16)" strokeWidth={7.5} />
             <circle
               cx={45}
