@@ -27050,6 +27050,92 @@ BUTTON 测速验证      h 32.35  top 124  bottom 156.35  py 6px  fs 12.5px
 - **改高度之前先量换行临界点。** 动作组从 399 变 422 宽，看似无害，但如果 760 档本来就在临界点上，涨 22px 就会把单行挤成两行，页头反而从 48 变 92 —— 等于修好一处、弄坏三处。先量五档宽度再动手。
 - **基线要跟着基线走，不要跟着「看起来差不多」走。** 26px 与 32px 差 6px，单看首页并不刺眼；刺眼的是把它和别的页的动作行放在一起。全站已经有三套 32px 实现（`btn-apple-*` 32.35、手写 `h-8` 32、`btn-apple-ghost` 26 小号），首页这第七个是历史遗留。
 
+### 4.214 侧栏导航最后一行被硬切一半，而屏幕上没有任何「还能往下滚」的提示
+
+侧栏主导航是个滚动容器：12 条入口 + 3 个分组标题共 609px 内容，视口只有 483px。拉开窗口前它就停在 `scrollTop 0`，于是跨过底边的那一行被从文字中间切开 —— `生态与账本` 从 516 到 552，nav 底边 527，上半截 11px 露在外面，下半截没了；`设置与调试` 在 589-625，整条在视野外。屏幕上唯一的线索是右侧那条 9px 滚动条。
+
+#### 4.214.1 几何探针
+
+871 宽窗口、dpr 1.25：
+
+```
+nav          clientHeight 483   scrollHeight 609   scrollTop 0
+nav 盒子      top 44   bottom 527
+内层          div.relative 高 565
+aside        h 634   top 44   bottom 678
+底部固定区     top 527   h 151（遥测卡 + 两枚按钮）
+
+12 个菜单按钮，全部 h 36：
+  监控与流水 322-358    调用历史 362-398
+  签到中心   436-472    代理出口池 476-512
+  生态与账本 516-552   ← 跨过 527 这条边
+  设置与调试 589-625   ← 整条在视野外
+```
+
+#### 4.214.2 为什么缩行高解决不了
+
+609 - 483 = **126px** 的硬缺口。36px 已经是全站按钮基线（`h-[36px] rounded-[10px] px-2.5 text-[13px]`，12 条完全一致），要压掉 126px 得把行高砍到 26px 左右，那样侧栏会比应用里任何一个控件都密。侧栏本来就装不下，所以这不该用版式解，该用**滚动提示**解。
+
+#### 4.214.3 三个备选，三个都不行
+
+**① nav 上直接挂一张静态 `mask-image`**（不接状态）
+
+能跑，滚动条宽度也不变。但它同时会淡掉「你正在看的那一端」：停在 `scrollTop 0` 时它淡的是顶部，而第一条入口就在顶部；滚到底之后淡出也不会消失。必须知道滚动位置。
+
+**② 在 `<aside>` 上挂两片绝对定位渐变**
+
+常见做法，背景取 `getComputedStyle(aside).backgroundColor` = `rgba(228,231,237,0.95)`。视觉上能用，但渐变的起止点得手工对齐到 nav 的上下沿，而 nav 的高度是 flex 分配的 —— 窗口一变全部失效。而且它往侧栏里塞了两个 DOM 节点。弃。
+
+**③ `animation-timeline: scroll()`**
+
+本项目里已被证死：`index.css` 里 §4.139 那条注释写明，首页栅格的 `position:absolute` + transform 摆位会让 `view()` / `scroll()` 时间轴在任何位置都采样出 `progress = 1`。纯 CSS 滚动驱动动画在这里用不了。弃。
+
+#### 4.214.4 落盘：滚动位置驱动的 mask
+
+`components/Sidebar.tsx`：一个 rAF 节流的 `scroll` 监听 + 对 `nav` 与其内层 `div.relative` 各挂一个 `ResizeObserver`，只维护两个布尔 ——
+
+```tsx
+const up = nav.scrollTop > 1;
+const down = nav.scrollTop + nav.clientHeight < nav.scrollHeight - 1;
+```
+
+`setNavEdge` 在两个值都没变时直接返回上一个对象，避免无意义重渲染。然后按「哪一侧真的还有内容」拼 26px 的遮罩：
+
+```
+停在顶部    只淡下沿
+滚在中间    上下都淡
+滚到底部    只淡上沿
+回到顶部    恢复成只淡下沿
+```
+
+两侧都没有更多内容（nav 装得下）时 `navMask` 为 `undefined`，完全不设 style。`maskImage` 与 `WebkitMaskImage` 同时写。
+
+两个刻意的取舍：
+
+- **不接 transition。** mask 每次只在布尔翻转时变，同一段 26px 上的两张渐变做插值只会算出无意义的中间态，或者逼整个 nav 每帧重绘。
+- **遮罩挂在滚动容器自己身上，不叠 overlay。** 于是 `pointer-events` 不受影响，mask 也不参与布局，9px 滚动条宽度保持原样（`offsetWidth - clientWidth` 恒为 9）。
+
+#### 4.214.5 四档滚动位置实测
+
+reload 后逐个位置读 computed `maskImage`：
+
+```
+top     scrollTop 0    linear-gradient(to bottom, #000 calc(100% - 26px), transparent)
+middle  scrollTop 40   linear-gradient(to bottom, transparent 0, #000 26px,
+                                       #000 calc(100% - 26px), transparent)
+bottom  scrollTop 126  linear-gradient(to bottom, transparent 0, #000 26px)
+back    scrollTop 0    与 top 同串
+```
+
+截图确认：底部那条入口现在是 26px 内淡出，不再是文字被切一半。
+
+#### 4.214.6 踩坑
+
+- **「被裁一半」不一定是 overflow 的错。** 这里容器确实是 `overflow-y-auto`，内容也确实装不下，裁切本身正确；错在**没有任何迹象说明还有东西**。判断这类问题时先问「用户能不能看出这里可滚」，而不是先怀疑 `overflow` 值。
+- **滚动提示不能用滚动时间轴。** 本项目四条 `animation-timeline` 全部因为栅格的 absolute 摆位失效，`progress` 恒为 1。要么接 JS 状态，要么不做。
+- **探针动了 DOM 结构就必须 reload 收尾。** 本轮为了量备选方案②，把 `nav` 挪进一个临时 wrapper 再手工清理，清理脚本报 `Cannot read properties of null (reading 'insertBefore')` 把 DOM 搞坏，只能靠 `tools.browser.reload` 复原。手工清理比 reload 更危险。
+- **mask 不影响布局。** 一开始担心加遮罩会让 9px 滚动条变宽或内容跳动，实测 `offsetWidth - clientWidth` 始终 9，`scrollHeight` 始终 609。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
