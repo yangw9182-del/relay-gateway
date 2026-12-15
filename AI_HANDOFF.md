@@ -25604,6 +25604,133 @@ npm run build   8.09s
 - **依赖数组用 `view` 而不是 `selectView`。** `selectView` 是 `useCallback(…, [])`，永不变化，拿它当依赖等于只在挂载时跑一次；从 `localStorage` 恢复的初始视图会正确，但每次点侧栏都不会触发。
 - **加一个视图忘了补标题，`tsc` 会拦住。** `Record<ViewKey, string>` 要求十二个键全覆盖；如果当初写成 `Record<string, string>` 或普通字面量，第 13 个视图就会静悄悄退回裸 `Relay Gateway`。
 
+### 4.201 每个开关都得有名字：`'toggle'` 这个英文兜底既念错又掩护漏传
+
+这是「名字缺失 / 不唯一」这一族的第五次收网。前四次是卡片图标按钮（§4.194）、接口路径复制（§4.195）、错误态重试（§4.196）、十四张表格（§4.199）。这一次的形态是**兜底字符串**：看起来每个开关都有名字，实际上有一处是英文单词，而且兜底本身让这个疏漏在编译期完全看不见。
+
+#### 4.201.1 探针：19 个调用点，只有 1 个没传
+
+`components/Controls.tsx` 的 `AppleSwitch` 原形：
+
+```tsx
+export function AppleSwitch({ checked, onChange, label, disabled }: {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  label?: string;
+  disabled?: boolean;
+}) {
+  return (
+    <button type="button" role="switch" aria-checked={checked} aria-label={label || 'toggle'} …>
+```
+
+`label` 是可选的，缺了就用硬编码英文 `'toggle'` 顶上。跑一遍调用点：
+
+```bash
+rg -n '<AppleSwitch' -A4 desktop/src
+```
+
+**19 个调用点，18 个传了 label，1 个没传**：
+
+| 位置 | label |
+|---|---|
+| `pages/Subscriptions.tsx:306` | `启用 ${p.name}` |
+| `pages/Subscriptions.tsx:471` | **（未传）** |
+| `pages/Checkin.tsx:488 / 499 / 510` | 有 |
+| `pages/CallHistory.tsx:248` | 有 |
+| `pages/Accounts.tsx:388` | `开关 ${r.name}` |
+| `pages/Ecosystem.tsx:606 / 806` | 有 |
+| `pages/Settings.tsx:533 / 855` | 有 |
+| `components/AdvancedPanels.tsx:438 / 536 / 1022 / 1033 / 1064 / 1115 / 1131 / 1166 / 1182` | 有（9 处） |
+
+漏的那一处是「登录反代」页账号行上的启用开关（`checked={a.enabled}` / `onChange={(v) => void handleToggleAccount(p.id, a.id, v)}`）。它上面一行就是站点开关 `启用 ${p.name}` —— 同一张卡片里，一行念「启用某某」，紧接着一行念英文 “toggle”。
+
+#### 4.201.2 为什么改必填，而不是只补那一处
+
+只补 `Subscriptions.tsx:471` 是一行改动，缺陷当下就消失了。但**兜底还在**：下一个加开关的人只要忘了传 label，编译期照样一路绿灯，运行时又是一句英文 “toggle”。这就是 §4.194~§4.199 一直在用的思路 —— 把缺陷变成不可表达的东西，而不是一处一处地扫。
+
+把 `label` 从 `label?: string` 改成 `label: string` 后：
+
+- 漏传 → `tsc` 直接报 `Property 'label' is missing`；
+- 兜底字符串没有任何存在意义，一并删掉；
+- 已有的 18 处调用点本来就都传了，改必填对它们零影响。
+
+代价是一处类型改动，收益是这一类缺陷从今往后不会再生。
+
+#### 4.201.3 两处改动
+
+**① `components/Controls.tsx`（410 → 422 行）**
+
+```tsx
+export function AppleSwitch({ checked, onChange, label, disabled }: {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  /**
+   * §4.201 可访问名，**必填**。
+   *
+   * 原来是 `label?: string` + `aria-label={label || 'toggle'}` —— 一个硬编码的
+   * 英文兜底。它有两个问题：其一，漏传的那一处会在中文界面里念出英文
+   * “toggle”；其二（更糟），兜底让漏传这件事在编译期完全无声，19 个调用点里
+   * 混进一个没传的也没人知道。改成必填后漏传直接是类型错误。
+   */
+  label: string;
+  disabled?: boolean;
+}) {
+```
+
+`aria-label={label || 'toggle'}` → `aria-label={label}`。
+
+**② `pages/Subscriptions.tsx`（715 → 722 行）L471**
+
+```tsx
+<AppleSwitch
+  /* §4.201：全站 19 个开关里唯一没传 label 的一个，读屏听到的是英文 "toggle"，
+     而它上面一行的站点开关念的是「启用 xxx」。名字不带开关状态 —— aria-checked
+     已经会念开/关，label 再写成「停用 xxx」等于同一状态播两遍。 */
+  label={`启用 ${a.label}`}
+  checked={a.enabled}
+  onChange={(v) => void handleToggleAccount(p.id, a.id, v)}
+/>
+```
+
+`a.label` 是账号行的前缀名（`page/Subscriptions.tsx:444` 那一行 `{a.label}` 就是它），句式与上方站点开关的 `启用 ${p.name}` 一致。
+
+#### 4.201.4 实测
+
+reload 之后逐页统计 `[role="switch"]` 的 `aria-label`，十二页结果：
+
+```
+运行概览 / 接入站点 / 账号运维 / 接入客户端 / 可用模型 / 监控与流水 / 生态与账本
+                                        → 无开关渲染
+登录反代                                → 无开关渲染（见下）
+调用历史                                → 记录调用历史
+签到中心                                → 启用随机错峰签到
+代理出口池                              → 启用本地混合代理
+设置与调试                              → 界面动效 / 省电模式 / 玻璃拟态 / 减少动效 /
+                                          内存态隐私脱敏 / 通配兜底
+```
+
+汇总：**所有开关的 aria-label 都是中文，`toggle` 命中 0 次，空名 0 个。**
+
+**有一处得说清楚：改动的那个开关没能在运行时被观察到。** 本地网关 `127.0.0.1:8788` 没有监听，「登录反代」页的站点/账号行全部不挂载，所以 `Subscriptions.tsx:471` 那个开关根本没渲染出来。它由「必填 prop + tsc 通过」保证 —— 类型系统能证明这行代码一定传了 label，但运行时读出来的字符串我没有看到。这一条如实记在这里，不当成已验证。
+
+#### 4.201.5 门禁与构建
+
+```
+chkcss.py   index.css 3042 行 / 145917 B / braces 286=286 / unclosed 0     （未改 CSS）
+chkbt.py    issues 0 / total lines 1922
+npx tsc     exit 0        ← 19 个调用点在必填 prop 下全部通过
+npm run build   6.47s
+  index-BrITfwOY.css   100802 B          ← 与上轮逐字节相同
+  index-DC4_C50d.js    416.83 kB (gzip 130.03)   ← 上轮 index-BVBiJUMs.js 416.82（+0.01）
+```
+
+#### 4.201.6 踩坑
+
+- **兜底字符串是缺陷的掩护所。** `label || 'toggle'` 这种写法让「漏传」在代码里看起来是正常的：类型可选、默认值存在、编译通过。审计「可访问名是否唯一」时它反而会漏过 —— 名字有，只是错的。
+- **label 不要带开关状态。** `aria-checked` 已经会播「开 / 关」。再把状态写进名字（关闭时叫「启用 xxx」、打开时叫「停用 xxx」），读屏会把同一个状态说两遍，而且用户每翻一次开关，它的名字就变一次。名字只描述**这个开关管什么**。
+- **`tsc` 能当审计工具用。** 把可选 prop 改成必填，等于让编译器把「谁漏了」全列出来 —— 比 `rg` 扫调用点可靠，因为它不会漏掉跨文件、跨别名、靠变量转发的情况。
+- **网关没起来时，行内控件验证不了。** 依赖后端数据才挂载的组件（账号行、站点行）在空态下 DOM 里根本不存在，扫出来的「零缺陷」是假阴性。这一轮就撞上了，只能靠类型 + 源码核对补位。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
