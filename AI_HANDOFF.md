@@ -21847,6 +21847,116 @@ npm run build                    2257 modules
 6. 量容器查询命中与否时，读的是**内容盒**宽度（`clientWidth - paddingLeft - paddingRight`），
    这是 `inline-size` 的定义，也是本轮踩坑的根源。
 
+### 4.175 首页滚动性能实测：视差（parallax）的逐卡 rAF 造成 layout thrashing
+
+> 用户总纲里「优化功耗」一直只有静态守护（四态 / 视口外暂停）在顶着，从没真正量过滚动一帧的成本。本节用 CDP trace 在主窗（871×678，就是日常尺寸）上量完：动效链路的其它候选热点全部证伪，只有 parallax 的读写交错是真缺陷，改完 `UpdateLayoutTree` 从 361.6ms 降到 80.3ms。
+
+#### 4.175.1 测量方法（以后测性能照这个来）
+
+无焦点窗口里 `requestAnimationFrame` 被节流到约 2.5fps（实测 1 秒只跑 1 帧），**任何基于 rAF 的帧率统计在本环境都无效**。能用的只有 CDP：
+
+```
+tools.browser.trace.start({ tabID, durationMs })  // 上限 30000，一次只录一个
+tools.browser.trace.stop({ tabID })                // 返回 files[0].id
+tools.browser.trace.analyze({ tabID, fileID })     // metrics + events + insights
+tools.browser.cpu.start / stop / analyze           // 函数自时间（找 JS 热点用它）
+```
+
+统一 workload（每轮完全一致，否则数字不可比）：
+
+```js
+const sc = document.querySelector('main#rg-main .overflow-y-auto');
+const max = sc.scrollHeight - sc.clientHeight;
+for (let i = 0; i <= 50; i++) { sc.scrollTop = Math.round(max * i / 50); await wait(60); }
+await wait(600); sc.scrollTop = 0; await wait(400);
+```
+
+**判据用 `UpdateLayoutTree` / `RasterTask` / `Paint` 的 count 与 totalMs，不要用 `longTasks` / `longTaskBlocking`**——我们自己的 `browser.evaluate` 里每个 `await wait(3000)` 都会被记成一个 3000ms 长任务，`longTaskBlocking` 常年 5000ms 以上，纯噪声。
+
+#### 4.175.2 逐项证伪（都不改）
+
+**A) 背景模糊（header 871×44 + aside 224×634，`backdrop-blur-xl` = 24px，合计 18 万像素）**：注入 `header,aside{backdrop-filter:none!important}` 前后 idle 8s，去掉后**没有变快**（idle 时 raster/paint 本来就是 0）。像素级复核：先冻结全部动画（`animation-play-state:paused` + `getAnimations().forEach(a=>{a.pause();a.currentTime=0})`）再截两张图逐像素比，header maxΔ 53 / meanΔ 0.910、sidebar maxΔ 57 / meanΔ 0.778，**区域均值只差 0.07 个色阶**；20px 网格定位到的差异格全在文字边缘（亚像素抖动），不是模糊层。结论：871 宽下模糊层后面没有内容可采，零收益也零开销，`index.css` L1742-1746 的「隐藏时摘模糊」保留，不再另加规则。
+
+**B) 极光（fxAuroraA/B，每团 `filter: blur(34px)` + `will-change: transform`）**：running 版 `RasterTask 32 次 / 2.2ms`、paused 版 0，8 秒里差 2.2ms。不是热点。
+
+**C) `data-fx='off'` vs `on`（idle）**：off 反而略高（首帧重建噪声）。四态守护在 idle 时的省电效果**无法用 trace 区分**，因为它们本来就近乎零成本——它们是「防止在低端机器上持续烧」的保险，不是当前这台的瓶颈。
+
+**D) `data-glass='1'`**：`Paint 27 次 / 15.2ms`，绝对值极小，且默认关闭，不改。
+
+**E) 页面切换**：12 页逐页点到底，最慢「运行概览」340ms /「设置与调试」252ms（493 节点），其余 155~236ms，**无长帧**。
+
+#### 4.175.3 ★ 真缺陷：parallax 每卡自带 scroll + rAF，读写交错
+
+`FxCard.tsx` 原实现（每张卡一份）：
+
+```ts
+const update = () => {
+  raf = 0;
+  const r = el.getBoundingClientRect();          // 读：强制重算样式
+  const shift = Math.max(-40, Math.min(40, mid * -0.06));
+  el.style.setProperty('--fx-py', shift.toFixed(1));  // 写：让卡片根整棵子树样式失效
+};
+node.addEventListener('scroll', () => { if (!raf) raf = requestAnimationFrame(update); });
+```
+
+14 张卡同帧交错执行「读→写→读→写」，每次写都让下一次读重新算一遍样式。CPU profile 直接指证：整段滚动里 `getBoundingClientRect` 独占 **147ms**，而组件自己的 `update` 只有 1.6ms——成本全在强制同步布局上。
+
+同一 workload 的 A/B（all16 全开）：
+
+```
+逐卡 rAF（原）    UpdateLayoutTree 127 次 / 361.6ms   RasterTask 112/8.0   Paint 113/34.7
+共享 rAF + 读写分离 UpdateLayoutTree  67 次 / 187.9ms   RasterTask  61/5.0   Paint  40/7.7
+```
+
+单次写入的微基准（`performance.now()` + `void document.body.offsetHeight`，20~25 次均值）：noop 0.004ms、写 `--fx-py` 0.012ms、写 `transform` 0.016ms。**单次写入成本可以忽略，问题纯粹是节奏。**
+
+#### 4.175.4 修法（已落地）
+
+`desktop/src/components/overview/FxCard.tsx` 新增模块级调度器，替换每卡的 effect：
+
+- `pyNodes: Map<host, { target, scroller }>`、`pyScrollers: Map<scroller, { onScroll, count }>`、`pyRaf`。惰性创建，没有顶层副作用。
+- `pyAttach(host, scroller)`：登记 → 该滚动盒第一个卡时挂一个 `scroll`（passive）→ 立刻 `pyWrite` 一次给初值（避免从 0 闪）。
+- `pyFlush()`：**先把所有 `getBoundingClientRect()` 读完**，再 `for` 循环统一写变量。
+- `pyDetach(host)`：删登记、`removeProperty('--fx-py')`、该滚动盒最后一个卡走了才摘监听；`Set` 空时 `cancelAnimationFrame`。
+- **写入目标从卡片根改为真正消费变量的 `.fx-bg` 叶子节点**（`host.querySelector('.fx-bg') ?? host`）。写根会让整棵子树失效；写叶子只让这一个装饰层失效。
+
+保持不变：值域 `Math.max(-40, Math.min(40, mid * -0.06))`、`toFixed(1)`、消费侧 `transform: translate3d(0, calc(var(--fx-py) * -1px), 0) scale(1.06)` + `transition: transform 90ms linear`、关闭视差时不写变量。
+
+改完实测（all16，同 workload）：
+
+```
+UpdateLayoutTree 61 次 / 80.3ms  （原 127/361.6，-78%）
+RasterTask      100 次 /  5.7ms   （原 112/8.0）
+Paint           115 次 / 29.1ms   （原 113/34.7，次数持平但每次更轻）
+```
+
+滚动位移也复核了：`scrollTop` 0 → 300 → 600 → 900 时第一张卡的 `--fx-py` 依次 5.2 → 21.1 → 39.1 → 40.0，`transform` 同步 `matrix(1.06,0,0,1.06,0,-39.1)`（40 封顶生效），`opacity` 恒 1，**视差照旧在动，只是不再抖**。
+
+回归：还原默认四项后 `fx-parallax = 0`、`.fx-bg = 0`、`.fx-layer` / `.fx-bg` 上残留的 `--fx-py` 计数 **0**、`fx-scrollReveal 14 / fx-pre 8`，与 §4.173 一致。
+
+#### 4.175.5 一个必须记住的坑：`--fx-py` 写在根 vs 写在叶子
+
+写根（`.fx-layer`）时 `UpdateLayoutTree` 是 308ms（trace 里 `maxMs 43.0`，单次最坏 43ms ≈ 3 帧）；写 `.fx-bg` 叶子降到 188ms；再叠加「共享 rAF + 先读后写」才到 80.3ms。**两件事都要做，只做一件收益都只有一半。**
+
+#### 4.175.6 门禁与构建
+
+```
+npx tsc --noEmit                exit 0
+chkcss.py                       2836 行 / 132852 B / braces 283=283 / unclosed 0 / depth>3: 0（未动 index.css）
+chkbt.py                        issues 0 / 1686 行
+npm run build                   2257 modules / 8.68s
+                                dist/index.html                 1.11 kB (gzip 0.57)
+                                dist/assets/index-OxkhoD09.css  99.53 kB (gzip 18.18)   ← 与 §4.174 相同
+                                dist/assets/index-BypN_bmr.js  409.28 kB (gzip 126.74)  ← 上版 --AUAGU4n / 408.74
+                                charts-MsGQ6f4i 449.09 / grid-DF1d5gB5 211.66 / icons-CSwAANmv 42.51 / react-DTtNQ85Q 0.06
+```
+
+#### 4.175.7 本节结论
+
+- 功耗侧唯一可测的真问题就是 parallax 的读写交错，已修。
+- blur / 极光 / glass / 四态守护在 871 窗下**没有可测开销**，不要为了「省电」去删它们——删掉只会丢观感。
+- 下次再怀疑性能，**先 trace 再改**；`longTaskBlocking` 不可信，看 `UpdateLayoutTree`。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
