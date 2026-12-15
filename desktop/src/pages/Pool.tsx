@@ -473,13 +473,13 @@ export function PoolPage({
               value={probeUrl}
               onChange={(e) => setProbeUrl(e.target.value)}
               placeholder="https://www.cloudflare.com/cdn-cgi/trace"
-              className="h-8 min-w-[240px] flex-1 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
+              className="h-8 min-w-[240px] flex-1 rounded-[10px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
             />
             <select
               value={probeRegion}
               onChange={(e) => setProbeRegion(e.target.value)}
               aria-label="探测区域"
-              className="h-8 rounded-[9px] border border-hairline bg-elevated/75 px-2 text-[12px] text-ink outline-none"
+              className="h-8 rounded-[10px] border border-hairline bg-elevated/75 px-2 text-[12px] text-ink outline-none"
             >
               <option value="">跟随当前作用域</option>
               <option value="cn">仅国内 (CN)</option>
@@ -491,7 +491,7 @@ export function PoolPage({
               value={probeCount}
               onChange={(e) => setProbeCount(Number(e.target.value))}
               aria-label="探测数量"
-              className="h-8 rounded-[9px] border border-hairline bg-elevated/75 px-2 text-[12px] text-ink outline-none"
+              className="h-8 rounded-[10px] border border-hairline bg-elevated/75 px-2 text-[12px] text-ink outline-none"
             >
               {[1, 3, 5, 10].map((n) => (
                 <option key={n} value={n}>

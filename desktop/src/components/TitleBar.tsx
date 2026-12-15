@@ -148,7 +148,7 @@ export function TitleBar({
               `flex-1 min-w-0` 的 brand 区吸收（实测 394 → 378px，其中
               brand 24px + 端点 pill 85px，仍然宽松），顶栏 scrollWidth
               保持 960 不溢出。 */}
-          <label className="flex h-[29px] w-56 items-center gap-1.5 rounded-[9px] border border-hairline/80 bg-elevated/75 px-2.5 text-muted transition-[border-color,background-color,box-shadow] duration-200 ease-out focus-within:border-sky-500/70 focus-within:bg-surface focus-within:ring-2 focus-within:ring-sky-500/15">
+          <label className="flex h-[29px] w-56 items-center gap-1.5 rounded-[10px] border border-hairline/80 bg-elevated/75 px-2.5 text-muted transition-[border-color,background-color,box-shadow] duration-200 ease-out focus-within:border-sky-500/70 focus-within:bg-surface focus-within:ring-2 focus-within:ring-sky-500/15">
             <Search size={13} />
             <input
               type="search"

@@ -259,7 +259,7 @@ export function CallHistoryPage({ onToast }: { onToast: (m: string, k?: 'ok' | '
                 setMaxRows(v);
                 if (enabled) void saveConfig(true, v);
               }}
-              className="h-[30px] rounded-lg border border-hairline/70 bg-elevated/60 px-2 text-[12px] text-ink"
+              className="h-[30px] rounded-[10px] border border-hairline/70 bg-elevated/60 px-2 text-[12px] text-ink"
               title="保留行数上限"
               aria-label="保留行数上限"
             >
@@ -356,7 +356,7 @@ export function CallHistoryPage({ onToast }: { onToast: (m: string, k?: 'ok' | '
           value={provider}
           onChange={(e) => setProvider(e.target.value)}
           aria-label="商家筛选"
-          className="h-[28px] max-w-[180px] rounded-lg border border-hairline/70 bg-elevated/60 px-2 text-[12px] text-ink"
+          className="h-[28px] max-w-[180px] rounded-[10px] border border-hairline/70 bg-elevated/60 px-2 text-[12px] text-ink"
         >
           <option value="">全部商家</option>
           {providers.map((p) => (
@@ -370,7 +370,7 @@ export function CallHistoryPage({ onToast }: { onToast: (m: string, k?: 'ok' | '
           value={model}
           onChange={(e) => setModel(e.target.value)}
           placeholder="模型（模糊）"
-          className="h-[28px] w-[150px] rounded-lg border border-hairline/70 bg-elevated/60 px-2 text-[12px] text-ink"
+          className="h-[28px] w-[150px] rounded-[10px] border border-hairline/70 bg-elevated/60 px-2 text-[12px] text-ink"
         />
         <div className="flex h-[28px] items-center gap-1 rounded-lg border border-hairline/70 bg-elevated/60 px-2">
           <Search size={12} className="text-muted" />

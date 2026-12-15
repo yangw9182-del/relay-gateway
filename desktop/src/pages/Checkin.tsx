@@ -526,7 +526,7 @@ export function CheckinPage({
                     max={500}
                     value={regCapInput}
                     onChange={(e) => setRegCapInput(e.target.value)}
-                    className="h-8 w-24 rounded-lg border border-hairline bg-surface px-2.5 font-mono text-[12px] text-ink outline-none"
+                    className="h-8 w-24 rounded-[10px] border border-hairline bg-surface px-2.5 font-mono text-[12px] text-ink outline-none"
                   />
                   <button
                     type="button"
@@ -559,7 +559,7 @@ export function CheckinPage({
                     value={cmKey}
                     onChange={(e) => setCmKey(e.target.value)}
                     placeholder="输入新 CapMonster API Key…"
-                    className="h-8 min-w-0 flex-1 rounded-lg border border-hairline bg-surface px-2.5 font-mono text-[12px] text-ink outline-none"
+                    className="h-8 min-w-0 flex-1 rounded-[10px] border border-hairline bg-surface px-2.5 font-mono text-[12px] text-ink outline-none"
                   />
                   <button type="button" className="btn-apple-primary text-[12px]" onClick={() => void saveCapmonster()}>
                     保存 Key
@@ -815,7 +815,7 @@ export function CheckinPage({
               </p>
             </div>
             <div className="flex-1" />
-            <label className="flex h-[30px] w-44 items-center gap-1.5 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 text-muted">
+            <label className="flex h-[30px] w-44 items-center gap-1.5 rounded-[10px] border border-hairline bg-elevated/75 px-2.5 text-muted">
               <Search size={13} />
               <input
                 type="search"
@@ -920,7 +920,7 @@ export function CheckinPage({
               { value: 'big', label: '公益大额' },
             ]}
           />
-          <label className="flex h-[30px] w-44 items-center gap-1.5 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 text-muted">
+          <label className="flex h-[30px] w-44 items-center gap-1.5 rounded-[10px] border border-hairline bg-elevated/75 px-2.5 text-muted">
             <Search size={13} />
             <input
               aria-label="搜索站点名"
@@ -1105,6 +1105,8 @@ export function CheckinPage({
             <p className="mt-1.5 text-[12px] leading-relaxed text-muted">
               部分站点（如 tokenfaucet）使用浏览器会话 Cookie 鉴权。粘贴后自动备份并写入 <code>checkin_config.json</code>。
             </p>
+            {/* §4.216：全站表单框圆角统一 10px（与 btn-apple-* 同档）。这里原来是
+                rounded-xl（12px）—— 同一个弹层里的按钮是 10px，输入框比按钮更圆。 */}
             <textarea
               value={cookieTxt}
               onChange={(e) => setCookieTxt(e.target.value)}
@@ -1112,7 +1114,7 @@ export function CheckinPage({
               autoFocus
               aria-label="站点 Cookie 凭据"
               placeholder="new_api_refresh=...; new_api_has_session=1"
-              className="mt-3 w-full resize-y rounded-xl border border-hairline bg-elevated/80 p-3 font-mono text-[12px] text-ink outline-none focus:border-sky-500 focus:bg-surface focus:ring-2 focus:ring-sky-500/20"
+              className="mt-3 w-full resize-y rounded-[10px] border border-hairline bg-elevated/80 p-3 font-mono text-[12px] text-ink outline-none focus:border-sky-500 focus:bg-surface focus:ring-2 focus:ring-sky-500/20"
             />
             <div className="mt-4 flex justify-end gap-2">
               <button type="button" className="btn-apple-ghost" onClick={() => setShowCookieModal(false)}>

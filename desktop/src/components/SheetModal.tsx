@@ -122,7 +122,7 @@ export function SheetModal({
                   }
                 }}
                 placeholder={f.placeholder || ''}
-                className="h-8 w-full rounded-[9px] border border-hairline bg-elevated/80 px-3 font-mono text-[12.5px] text-ink outline-none focus:border-sky-500 focus:bg-surface focus:ring-2 focus:ring-sky-500/20"
+                className="h-8 w-full rounded-[10px] border border-hairline bg-elevated/80 px-3 font-mono text-[12.5px] text-ink outline-none focus:border-sky-500 focus:bg-surface focus:ring-2 focus:ring-sky-500/20"
               />
             </div>
           ))}

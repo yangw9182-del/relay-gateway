@@ -177,21 +177,21 @@ export function GroupsPage({
               value={nId}
               onChange={(e) => setNId(e.target.value)}
               placeholder="组 ID（如 my_site）"
-              className="h-8 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
+              className="h-8 rounded-[10px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
             />
             <input
               aria-label="入口路径"
               value={nPath}
               onChange={(e) => setNPath(e.target.value)}
               placeholder="入口路径（留空取 /组ID）"
-              className="h-8 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
+              className="h-8 rounded-[10px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
             />
             <input
               aria-label="上游 Base URL"
               value={nBase}
               onChange={(e) => setNBase(e.target.value)}
               placeholder="Base URL（https://.../v1）"
-              className="h-8 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500 lg:col-span-2"
+              className="h-8 rounded-[10px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500 lg:col-span-2"
             />
             <div className="flex gap-1.5">
               <input
@@ -199,14 +199,14 @@ export function GroupsPage({
                 value={nAcct}
                 onChange={(e) => setNAcct(e.target.value)}
                 placeholder="账号名 (main)"
-                className="h-8 w-24 rounded-[9px] border border-hairline bg-elevated/75 px-2 text-[12px] text-ink outline-none focus:border-sky-500"
+                className="h-8 w-24 rounded-[10px] border border-hairline bg-elevated/75 px-2 text-[12px] text-ink outline-none focus:border-sky-500"
               />
               <input
                 aria-label="账号密钥"
                 value={nKey}
                 onChange={(e) => setNKey(e.target.value)}
                 placeholder="sk-..."
-                className="h-8 min-w-0 flex-1 rounded-[9px] border border-hairline bg-elevated/75 px-2 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
+                className="h-8 min-w-0 flex-1 rounded-[10px] border border-hairline bg-elevated/75 px-2 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
               />
             </div>
           </div>

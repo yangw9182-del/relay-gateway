@@ -301,7 +301,7 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
                 <h2 className="text-[14px] font-semibold text-ink">站点 × 模型成功率明细</h2>
                 <p className="text-[11.5px] text-muted">共 {fmtInt(filteredMatrix.length)} 组调度记录</p>
               </div>
-              <label className="flex h-[30px] w-48 items-center gap-1.5 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 text-muted">
+              <label className="flex h-[30px] w-48 items-center gap-1.5 rounded-[10px] border border-hairline bg-elevated/75 px-2.5 text-muted">
                 <Search size={13} />
                 <input
                   aria-label="过滤站点或模型"
@@ -475,14 +475,14 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
                     value={callQ}
                     onChange={(e) => setCallQ(e.target.value)}
                     placeholder="搜站名 / 模型 / 账号 / 出口 / 报错…"
-                    className="h-8 w-52 rounded-lg border border-hairline bg-elevated pl-8 pr-2.5 text-[12px] text-ink outline-none"
+                    className="h-8 w-52 rounded-[10px] border border-hairline bg-elevated pl-8 pr-2.5 text-[12px] text-ink outline-none"
                   />
                 </div>
                 <select
                   value={callProto}
                   onChange={(e) => setCallProto(e.target.value)}
                   aria-label="接口协议"
-                  className="h-8 rounded-lg border border-hairline bg-elevated px-2 text-[12px] text-ink"
+                  className="h-8 rounded-[10px] border border-hairline bg-elevated px-2 text-[12px] text-ink"
                 >
                   <option value="all">全部协议</option>
                   <option value="openai-chat">OpenAI Chat</option>

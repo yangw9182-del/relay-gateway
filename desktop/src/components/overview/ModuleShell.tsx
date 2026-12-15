@@ -52,7 +52,7 @@ export function EditableTitle({
           }
         }}
         placeholder={fallback}
-        className={`w-full rounded-md border border-sky-400/60 bg-surface px-1.5 py-0.5 font-semibold text-ink outline-none ${size}`}
+        className={`w-full rounded-[10px] border border-sky-400/60 bg-surface px-1.5 py-0.5 font-semibold text-ink outline-none ${size}`}
       />
     );
   }

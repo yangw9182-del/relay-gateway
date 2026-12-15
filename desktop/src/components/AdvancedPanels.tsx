@@ -123,7 +123,7 @@ export function SubscriptionsExtrasPanel({
             value={swIde}
             onChange={(e) => setSwIde(e.target.value)}
             aria-label="选择 IDE"
-            className="h-7 rounded-lg border border-hairline bg-elevated px-2 text-ink"
+            className="h-7 rounded-[10px] border border-hairline bg-elevated px-2 text-ink"
           >
             {['trae', 'cursor', 'kiro', 'windsurf', 'antigravity'].map((k) => (
               <option key={k} value={k}>
@@ -138,7 +138,7 @@ export function SubscriptionsExtrasPanel({
               setSwAcct('');
             }}
             aria-label="选择号池"
-            className="h-7 rounded-lg border border-hairline bg-elevated px-2 text-ink"
+            className="h-7 rounded-[10px] border border-hairline bg-elevated px-2 text-ink"
           >
             {providers.map((p) => (
               <option key={p.id} value={p.id}>
@@ -150,7 +150,7 @@ export function SubscriptionsExtrasPanel({
             value={swAcct}
             onChange={(e) => setSwAcct(e.target.value)}
             aria-label="选择账号"
-            className="h-7 rounded-lg border border-hairline bg-elevated px-2 text-ink"
+            className="h-7 rounded-[10px] border border-hairline bg-elevated px-2 text-ink"
           >
             <option value="">选号切换…</option>
             {(providers.find((p) => p.id === swProv)?.accounts || []).map((a) => (
@@ -220,7 +220,7 @@ export function SubscriptionsExtrasPanel({
             aria-label="ccswitch 深链回显"
             readOnly
             value={ccUri}
-            className="h-7 w-full rounded-lg border border-hairline bg-elevated px-2 font-mono text-[10.5px] text-muted"
+            className="h-7 w-full rounded-[10px] border border-hairline bg-elevated px-2 font-mono text-[10.5px] text-muted"
           />
         )}
         {showBatch && (
@@ -231,7 +231,7 @@ export function SubscriptionsExtrasPanel({
                 value={ccParseTxt}
                 onChange={(e) => setCcParseTxt(e.target.value)}
                 placeholder="粘贴 ccswitch:// 深链解析…"
-                className="h-7 flex-1 rounded-lg border border-hairline bg-elevated px-2 font-mono text-ink"
+                className="h-7 flex-1 rounded-[10px] border border-hairline bg-elevated px-2 font-mono text-ink"
               />
               <button
                 type="button"
@@ -256,7 +256,7 @@ export function SubscriptionsExtrasPanel({
                 value={batchTxt}
                 onChange={(e) => setBatchTxt(e.target.value)}
                 placeholder="粘贴 /api/subs/export 导出的 SubStoreFile JSON 批量导入…"
-                className="flex-1 rounded-lg border border-hairline bg-elevated p-1.5 font-mono text-[10.5px] text-ink"
+                className="flex-1 rounded-[10px] border border-hairline bg-elevated p-1.5 font-mono text-[10.5px] text-ink"
               />
               <button
                 type="button"
@@ -290,7 +290,7 @@ export function SubscriptionsExtrasPanel({
             value={probeProv}
             onChange={(e) => setProbeProv(e.target.value)}
             aria-label="探测站点"
-            className="h-8 rounded-lg border border-hairline bg-elevated px-2 text-ink"
+            className="h-8 rounded-[10px] border border-hairline bg-elevated px-2 text-ink"
           >
             {providers.map((p) => (
               <option key={p.id} value={p.id}>
@@ -302,7 +302,7 @@ export function SubscriptionsExtrasPanel({
             aria-label="探测模型名"
             value={probeModel}
             onChange={(e) => setProbeModel(e.target.value)}
-            className="h-8 min-w-0 flex-1 rounded-lg border border-hairline bg-elevated px-2 font-mono text-ink"
+            className="h-8 min-w-0 flex-1 rounded-[10px] border border-hairline bg-elevated px-2 font-mono text-ink"
           />
           <button
             type="button"
@@ -329,7 +329,7 @@ export function SubscriptionsExtrasPanel({
             value={jwtTxt}
             onChange={(e) => setJwtTxt(e.target.value)}
             placeholder="粘贴 JWT 令牌解析 Claims / 过期时间…"
-            className="h-8 min-w-0 flex-1 rounded-lg border border-hairline bg-elevated px-2 font-mono text-ink"
+            className="h-8 min-w-0 flex-1 rounded-[10px] border border-hairline bg-elevated px-2 font-mono text-ink"
           />
           <button
             type="button"
@@ -355,7 +355,7 @@ export function SubscriptionsExtrasPanel({
             value={doubaoCookie}
             onChange={(e) => setDoubaoCookie(e.target.value)}
             placeholder="豆包 Cookie (sessionid=...; sid_guard=...)"
-            className="h-8 min-w-0 flex-1 rounded-lg border border-hairline bg-elevated px-2 font-mono text-ink"
+            className="h-8 min-w-0 flex-1 rounded-[10px] border border-hairline bg-elevated px-2 font-mono text-ink"
           />
           <button
             type="button"
@@ -430,7 +430,7 @@ export function LocalProxyForwardCard({ onToast, onAskKey }: { onToast: ToastFn;
             aria-label="混合代理绑定地址"
             value={bind}
             onChange={(e) => setBind(e.target.value)}
-            className="h-8 w-36 rounded-lg border border-hairline bg-elevated px-2 font-mono text-[12px] text-ink"
+            className="h-8 w-36 rounded-[10px] border border-hairline bg-elevated px-2 font-mono text-[12px] text-ink"
           />
           {/* §4.131：AppleSwitch 不传 label 时 aria-label 会退化成 "toggle"，
               读屏一律念「toggle」，下面这 17 个开关就是这么裸着的。
@@ -469,7 +469,7 @@ export function LocalProxyForwardCard({ onToast, onAskKey }: { onToast: ToastFn;
           value={exe}
           onChange={(e) => setExe(e.target.value)}
           placeholder="外部程序完整路径（如 C:\\Program Files\\Trae\\Trae.exe）"
-          className="h-8 min-w-0 flex-1 rounded-lg border border-hairline bg-elevated px-2.5 font-mono text-ink"
+          className="h-8 min-w-0 flex-1 rounded-[10px] border border-hairline bg-elevated px-2.5 font-mono text-ink"
         />
         <button
           type="button"
@@ -706,7 +706,7 @@ export function GroupBulkSyncCard({
             value={gid}
             onChange={(e) => setGid(e.target.value)}
             placeholder="目标分组 ID (如 sensenova)"
-            className="h-7 w-44 rounded-lg border border-hairline bg-elevated px-2 font-mono text-[11.5px] text-ink"
+            className="h-7 w-44 rounded-[10px] border border-hairline bg-elevated px-2 font-mono text-[11.5px] text-ink"
           />
           <button
             type="button"
@@ -750,7 +750,7 @@ export function GroupBulkSyncCard({
         value={bulkText}
         onChange={(e) => setBulkText(e.target.value)}
         placeholder="粘贴含 https://... 与 sk-... / AIza... / ck_... 的多行文本、TOML 或环境变量…"
-        className="w-full rounded-lg border border-hairline bg-elevated p-2 font-mono text-[11px] text-ink outline-none"
+        className="w-full rounded-[10px] border border-hairline bg-elevated p-2 font-mono text-[11px] text-ink outline-none"
       />
       {syncRes && <div className="truncate font-mono text-[11px] text-muted">模型列表：{syncRes}</div>}
     </div>
@@ -804,13 +804,13 @@ export function RoutingExplainCard({
             if (e.key === 'Enter') void run();
           }}
           placeholder="模型名，如 gpt-4o-mini"
-          className="h-8 min-w-0 flex-1 rounded-lg border border-hairline bg-elevated px-2 font-mono text-ink outline-none"
+          className="h-8 min-w-0 flex-1 rounded-[10px] border border-hairline bg-elevated px-2 font-mono text-ink outline-none"
         />
         <select
           value={pool}
           onChange={(e) => setPool(e.target.value)}
           aria-label="路由目标池"
-          className="h-8 rounded-lg border border-hairline bg-elevated px-2 text-ink"
+          className="h-8 rounded-[10px] border border-hairline bg-elevated px-2 text-ink"
         >
           <option value="">全部池</option>
           <option value="fast">fast 主力</option>
@@ -973,7 +973,7 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
               value={routing.strategy || 'smart'}
               onChange={(e) => setRouting({ ...routing, strategy: e.target.value })}
               aria-label="路由策略"
-              className="h-8 rounded-lg border border-hairline bg-elevated px-2 text-ink"
+              className="h-8 rounded-[10px] border border-hairline bg-elevated px-2 text-ink"
             >
               <option value="smart">smart (默认智能加权)</option>
               <option value="order">order (顺位优先)</option>
@@ -990,7 +990,7 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
               value={routing.ttft_fallback_secs ?? 10}
               onChange={(e) => setRouting({ ...routing, ttft_fallback_secs: Number(e.target.value) || 0 })}
               placeholder="首字超时降级秒 (0=关闭)"
-              className="h-8 rounded-lg border border-hairline bg-elevated px-2 font-mono text-ink"
+              className="h-8 rounded-[10px] border border-hairline bg-elevated px-2 font-mono text-ink"
             />
           </div>
           <div className="grid grid-cols-2 gap-2 text-[12px]">
@@ -1001,7 +1001,7 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
               value={Math.round((routing.hedge_max_bytes ?? 0) / 1024)}
               onChange={(e) => setRouting({ ...routing, hedge_max_bytes: Math.max(0, Number(e.target.value) || 0) * 1024 })}
               placeholder="首字对冲上限 (KiB, 0=关闭)"
-              className="h-8 rounded-lg border border-hairline bg-elevated px-2 font-mono text-ink"
+              className="h-8 rounded-[10px] border border-hairline bg-elevated px-2 font-mono text-ink"
             />
             <input
               aria-label="对冲延迟毫秒"
@@ -1010,7 +1010,7 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
               value={routing.hedge_delay_ms ?? 800}
               onChange={(e) => setRouting({ ...routing, hedge_delay_ms: Math.max(50, Number(e.target.value) || 800) })}
               placeholder="对冲延迟 (毫秒, 默认 800)"
-              className="h-8 rounded-lg border border-hairline bg-elevated px-2 font-mono text-ink"
+              className="h-8 rounded-[10px] border border-hairline bg-elevated px-2 font-mono text-ink"
             />
           </div>
           <div className="text-[11px] leading-relaxed text-muted">
@@ -1088,7 +1088,7 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
             rows={3}
             value={pluginCode}
             onChange={(e) => setPluginCode(e.target.value)}
-            className="w-full rounded-lg border border-hairline bg-elevated p-2 font-mono text-[11px] text-ink outline-none"
+            className="w-full rounded-[10px] border border-hairline bg-elevated p-2 font-mono text-[11px] text-ink outline-none"
           />
           <button
             type="button"
@@ -1142,7 +1142,7 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
               aria-label="Windows 信任证书命令"
               readOnly
               value={httpsSt.trust.windows_cmd}
-              className="h-7 w-full rounded-lg border border-hairline bg-elevated px-2 font-mono text-[10.5px] text-muted"
+              className="h-7 w-full rounded-[10px] border border-hairline bg-elevated px-2 font-mono text-[10.5px] text-muted"
             />
           )}
           {(httpsSt?.status?.capture_enabled || mitmCaptures.length > 0) && (
@@ -1435,35 +1435,35 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
               value={alertsCfg.bark_url || ''}
               onChange={(e) => setAlertsCfg({ ...alertsCfg, bark_url: e.target.value })}
               placeholder="Bark URL (https://api.day.app/your_key)"
-              className="h-8 w-full rounded-lg border border-hairline bg-elevated px-2.5 font-mono text-ink"
+              className="h-8 w-full rounded-[10px] border border-hairline bg-elevated px-2.5 font-mono text-ink"
             />
             <input
               aria-label="飞书机器人 Webhook URL"
               value={alertsCfg.feishu_webhook || ''}
               onChange={(e) => setAlertsCfg({ ...alertsCfg, feishu_webhook: e.target.value })}
               placeholder="飞书机器人 Webhook URL"
-              className="h-8 w-full rounded-lg border border-hairline bg-elevated px-2.5 font-mono text-ink"
+              className="h-8 w-full rounded-[10px] border border-hairline bg-elevated px-2.5 font-mono text-ink"
             />
             <input
               aria-label="钉钉机器人 Webhook URL"
               value={alertsCfg.dingtalk_webhook || ''}
               onChange={(e) => setAlertsCfg({ ...alertsCfg, dingtalk_webhook: e.target.value })}
               placeholder="钉钉机器人 Webhook URL"
-              className="h-8 w-full rounded-lg border border-hairline bg-elevated px-2.5 font-mono text-ink"
+              className="h-8 w-full rounded-[10px] border border-hairline bg-elevated px-2.5 font-mono text-ink"
             />
             <input
               aria-label="企业微信机器人 Webhook URL"
               value={alertsCfg.wecom_webhook || ''}
               onChange={(e) => setAlertsCfg({ ...alertsCfg, wecom_webhook: e.target.value })}
               placeholder="企业微信机器人 Webhook URL"
-              className="h-8 w-full rounded-lg border border-hairline bg-elevated px-2.5 font-mono text-ink"
+              className="h-8 w-full rounded-[10px] border border-hairline bg-elevated px-2.5 font-mono text-ink"
             />
             <input
               aria-label="通用 Webhook URL"
               value={alertsCfg.generic_webhook || ''}
               onChange={(e) => setAlertsCfg({ ...alertsCfg, generic_webhook: e.target.value })}
               placeholder="通用 Webhook（POST JSON，可接 PushPlus / n8n / 自建机器人）"
-              className="h-8 w-full rounded-lg border border-hairline bg-elevated px-2.5 font-mono text-ink"
+              className="h-8 w-full rounded-[10px] border border-hairline bg-elevated px-2.5 font-mono text-ink"
             />
             <div className="flex gap-2">
               <input
@@ -1471,14 +1471,14 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
                 value={alertsCfg.telegram_bot || ''}
                 onChange={(e) => setAlertsCfg({ ...alertsCfg, telegram_bot: e.target.value })}
                 placeholder="Telegram Bot Token（可省 bot 前缀）"
-                className="h-8 min-w-0 flex-1 rounded-lg border border-hairline bg-elevated px-2.5 font-mono text-ink"
+                className="h-8 min-w-0 flex-1 rounded-[10px] border border-hairline bg-elevated px-2.5 font-mono text-ink"
               />
               <input
                 aria-label="Telegram chat_id"
                 value={alertsCfg.telegram_chat_id || ''}
                 onChange={(e) => setAlertsCfg({ ...alertsCfg, telegram_chat_id: e.target.value })}
                 placeholder="chat_id"
-                className="h-8 w-36 rounded-lg border border-hairline bg-elevated px-2.5 font-mono text-ink"
+                className="h-8 w-36 rounded-[10px] border border-hairline bg-elevated px-2.5 font-mono text-ink"
               />
             </div>
             <div className="flex items-center gap-2">
@@ -1490,7 +1490,7 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
                 value={alertsCfg.monthly_budget_usd ?? 0}
                 onChange={(e) => setAlertsCfg({ ...alertsCfg, monthly_budget_usd: parseFloat(e.target.value) || 0 })}
                 placeholder="月度预算 (USD, 0=不告警)"
-                className="h-8 w-52 rounded-lg border border-hairline bg-elevated px-2.5 text-ink"
+                className="h-8 w-52 rounded-[10px] border border-hairline bg-elevated px-2.5 text-ink"
               />
               {/* §4.110：原生 checkbox → AppleCheckbox，与全站勾选一致。
                   原来外面还套了一层 <label>，而 AppleCheckbox 自己就是 <label>，

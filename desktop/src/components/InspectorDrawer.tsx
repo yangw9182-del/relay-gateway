@@ -345,7 +345,7 @@ export function InspectorDrawer({
                           min={0}
                           value={dailyInput}
                           onChange={(e) => setDailyInput(e.target.value)}
-                          className="h-7 w-28 rounded-md border border-hairline bg-surface px-2 text-right font-mono text-[12px] text-ink outline-none"
+                          className="h-7 w-28 rounded-[10px] border border-hairline bg-surface px-2 text-right font-mono text-[12px] text-ink outline-none"
                         />
                         <button
                           type="button"

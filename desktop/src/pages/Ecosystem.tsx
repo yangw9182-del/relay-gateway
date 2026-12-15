@@ -291,7 +291,7 @@ export function EcosystemPage({
                 value={libKind}
                 onChange={(e) => setLibKind(e.target.value as typeof libKind)}
                 aria-label="资产类型"
-                className="h-8 rounded-lg border border-hairline bg-elevated px-2 text-ink"
+                className="h-8 rounded-[10px] border border-hairline bg-elevated px-2 text-ink"
               >
                 <option value="instruction">Instruction</option>
                 <option value="skill">Skill</option>
@@ -302,14 +302,14 @@ export function EcosystemPage({
                 value={libId}
                 onChange={(e) => setLibId(e.target.value)}
                 placeholder="唯一 ID（如 rust-rules）"
-                className="h-8 rounded-lg border border-hairline bg-elevated px-2.5 text-ink outline-none"
+                className="h-8 rounded-[10px] border border-hairline bg-elevated px-2.5 text-ink outline-none"
               />
               <input
                 aria-label="资产显示名称"
                 value={libName}
                 onChange={(e) => setLibName(e.target.value)}
                 placeholder="显示名称"
-                className="h-8 rounded-lg border border-hairline bg-elevated px-2.5 text-ink outline-none"
+                className="h-8 rounded-[10px] border border-hairline bg-elevated px-2.5 text-ink outline-none"
               />
             </div>
             <textarea
@@ -318,7 +318,7 @@ export function EcosystemPage({
               value={libContent}
               onChange={(e) => setLibContent(e.target.value)}
               placeholder="Markdown 提示词规则 / Skill 文档 / MCP JSON 描述"
-              className="w-full rounded-lg border border-hairline bg-elevated p-2.5 font-mono text-[12px] text-ink outline-none"
+              className="w-full rounded-[10px] border border-hairline bg-elevated p-2.5 font-mono text-[12px] text-ink outline-none"
             />
             <button
               type="button"
@@ -421,7 +421,7 @@ export function EcosystemPage({
                 onChange={(e) => setMemQ(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && void loadMemory(memQ)}
                 placeholder="输入关键词 FTS5 搜索…"
-                className="h-8 w-52 rounded-lg border border-hairline bg-elevated px-2.5 text-[12px] text-ink outline-none"
+                className="h-8 w-52 rounded-[10px] border border-hairline bg-elevated px-2.5 text-[12px] text-ink outline-none"
               />
               <button
                 type="button"
@@ -449,21 +449,21 @@ export function EcosystemPage({
               value={memScope}
               onChange={(e) => setMemScope(e.target.value)}
               placeholder="作用域 global/project"
-              className="h-8 rounded-lg border border-hairline bg-elevated px-2.5 text-[12px] text-ink outline-none"
+              className="h-8 rounded-[10px] border border-hairline bg-elevated px-2.5 text-[12px] text-ink outline-none"
             />
             <input
               aria-label="资产标签"
               value={memTags}
               onChange={(e) => setMemTags(e.target.value)}
               placeholder="标签（逗号分隔）"
-              className="h-8 rounded-lg border border-hairline bg-elevated px-2.5 text-[12px] text-ink outline-none"
+              className="h-8 rounded-[10px] border border-hairline bg-elevated px-2.5 text-[12px] text-ink outline-none"
             />
             <input
               aria-label="资产正文"
               value={memText}
               onChange={(e) => setMemText(e.target.value)}
               placeholder="记住重要上下文 / 约束 / 经验…"
-              className="h-8 sm:col-span-2 rounded-lg border border-hairline bg-elevated px-2.5 text-[12px] text-ink outline-none"
+              className="h-8 sm:col-span-2 rounded-[10px] border border-hairline bg-elevated px-2.5 text-[12px] text-ink outline-none"
             />
           </div>
           <button
@@ -530,13 +530,13 @@ export function EcosystemPage({
               value={artTitle}
               onChange={(e) => setArtTitle(e.target.value)}
               placeholder="标题"
-              className="h-8 rounded-lg border border-hairline bg-elevated px-2.5 text-[12px] text-ink outline-none"
+              className="h-8 rounded-[10px] border border-hairline bg-elevated px-2.5 text-[12px] text-ink outline-none"
             />
             <select
               value={artKind}
               onChange={(e) => setArtKind(e.target.value)}
               aria-label="沙箱类型"
-              className="h-8 rounded-lg border border-hairline bg-elevated px-2 text-[12px] text-ink"
+              className="h-8 rounded-[10px] border border-hairline bg-elevated px-2 text-[12px] text-ink"
             >
               <option value="html">HTML Sandbox</option>
               <option value="svg">SVG / Diagram</option>
@@ -563,7 +563,7 @@ export function EcosystemPage({
             rows={4}
             value={artContent}
             onChange={(e) => setArtContent(e.target.value)}
-            className="w-full rounded-lg border border-hairline bg-elevated p-2.5 font-mono text-[12px] text-ink outline-none"
+            className="w-full rounded-[10px] border border-hairline bg-elevated p-2.5 font-mono text-[12px] text-ink outline-none"
           />
           <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
             {artPhase === 'loading' && !artItems.length ? (
@@ -623,7 +623,7 @@ export function EcosystemPage({
                 value={cliTool}
                 onChange={(e) => setCliTool(e.target.value as typeof cliTool)}
                 aria-label="CLI 工具"
-                className="h-8 rounded-lg border border-hairline bg-elevated px-2 text-[12px] text-ink"
+                className="h-8 rounded-[10px] border border-hairline bg-elevated px-2 text-[12px] text-ink"
               >
                 <option value="claude">claude -p</option>
                 <option value="codex">codex exec</option>
@@ -633,7 +633,7 @@ export function EcosystemPage({
                 value={cliPrompt}
                 onChange={(e) => setCliPrompt(e.target.value)}
                 placeholder="输入指令交由本机 CLI 执行…"
-                className="h-8 flex-1 rounded-lg border border-hairline bg-elevated px-2.5 text-[12px] text-ink outline-none"
+                className="h-8 flex-1 rounded-[10px] border border-hairline bg-elevated px-2.5 text-[12px] text-ink outline-none"
               />
               <button
                 type="button"
@@ -709,14 +709,14 @@ export function EcosystemPage({
                 value={oidcName}
                 onChange={(e) => setOidcName(e.target.value)}
                 placeholder="子密钥名称 (ci-runner)"
-                className="h-8 rounded-lg border border-hairline bg-elevated px-2.5 text-[12px] text-ink outline-none"
+                className="h-8 rounded-[10px] border border-hairline bg-elevated px-2.5 text-[12px] text-ink outline-none"
               />
               <input
                 aria-label="OIDC ID Token"
                 value={oidcTok}
                 onChange={(e) => setOidcTok(e.target.value)}
                 placeholder="粘贴 GitHub Actions / GitLab OIDC ID Token (JWT)"
-                className="h-8 rounded-lg border border-hairline bg-elevated px-2.5 font-mono text-[12px] text-ink outline-none sm:col-span-2"
+                className="h-8 rounded-[10px] border border-hairline bg-elevated px-2.5 font-mono text-[12px] text-ink outline-none sm:col-span-2"
               />
               <button
                 type="button"
@@ -742,7 +742,7 @@ export function EcosystemPage({
                 aria-label="OIDC 换取的子密钥"
                 readOnly
                 value={oidcKeyOut}
-                className="h-8 w-full rounded-lg border border-hairline bg-elevated px-2.5 font-mono text-[11.5px] text-emerald-500"
+                className="h-8 w-full rounded-[10px] border border-hairline bg-elevated px-2.5 font-mono text-[11.5px] text-emerald-500"
               />
             )}
           </div>
@@ -805,7 +805,7 @@ export function EcosystemPage({
                     /* 汇率保存失败不阻塞界面 */
                   }
                 }}
-                className="h-8 w-20 rounded-lg border border-hairline bg-elevated px-2 font-mono text-[12px] text-ink"
+                className="h-8 w-20 rounded-[10px] border border-hairline bg-elevated px-2 font-mono text-[12px] text-ink"
                 title="USD/CNY 汇率（失焦即保存）"
               />
               <AppleSwitch
@@ -955,7 +955,7 @@ export function EcosystemPage({
               value={bakPass}
               onChange={(e) => setBakPass(e.target.value)}
               placeholder="加密/解密口令（至少 4 位）"
-              className="h-8 w-full rounded-lg border border-hairline bg-elevated px-2.5 text-[12px] text-ink outline-none"
+              className="h-8 w-full rounded-[10px] border border-hairline bg-elevated px-2.5 text-[12px] text-ink outline-none"
             />
             <div className="flex gap-2">
               <button
@@ -997,7 +997,7 @@ export function EcosystemPage({
               value={bakBundle}
               onChange={(e) => setBakBundle(e.target.value)}
               placeholder="此处显示导出的 RGWBAK1 加密 JSON 信封，或粘贴待恢复内容…"
-              className="w-full rounded-lg border border-hairline bg-elevated p-2 font-mono text-[11px] text-ink outline-none"
+              className="w-full rounded-[10px] border border-hairline bg-elevated p-2 font-mono text-[11px] text-ink outline-none"
             />
           </div>
 
@@ -1008,7 +1008,7 @@ export function EcosystemPage({
                 value={syncKind}
                 onChange={(e) => setSyncKind(e.target.value as typeof syncKind)}
                 aria-label="同步方式"
-                className="h-8 rounded-lg border border-hairline bg-elevated px-2 text-ink"
+                className="h-8 rounded-[10px] border border-hairline bg-elevated px-2 text-ink"
               >
                 <option value="webdav">WebDAV (坚果云/Nextcloud)</option>
                 <option value="s3">S3 Compatible (SigV4)</option>
@@ -1019,14 +1019,14 @@ export function EcosystemPage({
                 value={syncUrl}
                 onChange={(e) => setSyncUrl(e.target.value)}
                 placeholder="目标 URL / Gist API URL"
-                className="h-8 rounded-lg border border-hairline bg-elevated px-2.5 text-ink outline-none"
+                className="h-8 rounded-[10px] border border-hairline bg-elevated px-2.5 text-ink outline-none"
               />
               <input
                 aria-label="备份用户名"
                 value={syncUser}
                 onChange={(e) => setSyncUser(e.target.value)}
                 placeholder="用户名 / S3 AK"
-                className="h-8 rounded-lg border border-hairline bg-elevated px-2.5 text-ink outline-none"
+                className="h-8 rounded-[10px] border border-hairline bg-elevated px-2.5 text-ink outline-none"
               />
               <input
                 aria-label="备份密码或 Token"
@@ -1034,7 +1034,7 @@ export function EcosystemPage({
                 value={syncSecret}
                 onChange={(e) => setSyncSecret(e.target.value)}
                 placeholder="密码 / GitHub Token"
-                className="h-8 rounded-lg border border-hairline bg-elevated px-2.5 text-ink outline-none"
+                className="h-8 rounded-[10px] border border-hairline bg-elevated px-2.5 text-ink outline-none"
               />
               {syncKind === 's3' && (
                 <>
@@ -1043,7 +1043,7 @@ export function EcosystemPage({
                     value={syncRegion}
                     onChange={(e) => setSyncRegion(e.target.value)}
                     placeholder="S3 Region"
-                    className="h-8 rounded-lg border border-hairline bg-elevated px-2.5 text-ink outline-none"
+                    className="h-8 rounded-[10px] border border-hairline bg-elevated px-2.5 text-ink outline-none"
                   />
                   <input
                     aria-label="S3 Secret Key"
@@ -1051,7 +1051,7 @@ export function EcosystemPage({
                     value={syncS3Sk}
                     onChange={(e) => setSyncS3Sk(e.target.value)}
                     placeholder="S3 Secret Key"
-                    className="h-8 rounded-lg border border-hairline bg-elevated px-2.5 text-ink outline-none"
+                    className="h-8 rounded-[10px] border border-hairline bg-elevated px-2.5 text-ink outline-none"
                   />
                 </>
               )}

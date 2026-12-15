@@ -161,7 +161,7 @@ export function ModelsPage({
             第二行再装「筛选段 384 + 两个勾选框 164 + 间距 = 548」，页头 124 → 94px，
             与其它带筛选行的页面同档；1300px 宽窗仍是 48px 单行，不会反向变高。
             行数应当由内容量决定，而不是由源码里谁写在前面决定。 */}
-        <label className="flex h-[30px] w-44 items-center gap-1.5 rounded-[9px] border border-hairline bg-surface px-2.5 text-muted focus-within:border-sky-500">
+        <label className="flex h-[30px] w-44 items-center gap-1.5 rounded-[10px] border border-hairline bg-surface px-2.5 text-muted focus-within:border-sky-500">
           <Search size={13} />
           <input
             aria-label="过滤模型名"

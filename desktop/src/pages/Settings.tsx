@@ -500,7 +500,7 @@ export function SettingsPage({
                       setEntryKey(e.target.value);
                     }}
                     placeholder="留空表示不校验"
-                    className="h-8 min-w-[110px] flex-1 max-w-[190px] rounded-[9px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
+                    className="h-8 min-w-[110px] flex-1 max-w-[190px] rounded-[10px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
                   />
                   <button
                     type="button"
@@ -551,7 +551,7 @@ export function SettingsPage({
                       return (
                         <div
                           key={f.key}
-                          className="flex items-start gap-2 rounded-[9px] border border-hairline bg-elevated/55 px-2.5 py-1.5"
+                          className="flex items-start gap-2 rounded-[10px] border border-hairline bg-elevated/55 px-2.5 py-1.5"
                         >
                           <span
                             className={
@@ -592,7 +592,7 @@ export function SettingsPage({
                     value={skName}
                     onChange={(e) => setSkName(e.target.value)}
                     placeholder="名称（如 cursor-work）"
-                    className="h-8 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 text-[12px] text-ink outline-none focus:border-sky-500"
+                    className="h-8 rounded-[10px] border border-hairline bg-elevated/75 px-2.5 text-[12px] text-ink outline-none focus:border-sky-500"
                   />
                   <input
                     aria-label="子 Key 日限额"
@@ -601,7 +601,7 @@ export function SettingsPage({
                     value={skLimit}
                     onChange={(e) => setSkLimit(e.target.value)}
                     placeholder="日限额（0=不限）"
-                    className="h-8 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
+                    className="h-8 rounded-[10px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
                   />
                   <input
                     aria-label="子 Key 有效小时"
@@ -610,21 +610,21 @@ export function SettingsPage({
                     value={skTtl}
                     onChange={(e) => setSkTtl(e.target.value)}
                     placeholder="有效小时（0=永久）"
-                    className="h-8 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
+                    className="h-8 rounded-[10px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
                   />
                   <input
                     aria-label="子 Key 允许组"
                     value={skGroups}
                     onChange={(e) => setSkGroups(e.target.value)}
                     placeholder="允许组（逗号分隔，空=全部）"
-                    className="col-span-2 h-8 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500 sm:col-span-1"
+                    className="col-span-2 h-8 rounded-[10px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500 sm:col-span-1"
                   />
                   <input
                     aria-label="子 Key 允许模型通配"
                     value={skModels}
                     onChange={(e) => setSkModels(e.target.value)}
                     placeholder="允许模型通配（如 gpt-*,claude-*）"
-                    className="col-span-2 h-8 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
+                    className="col-span-2 h-8 rounded-[10px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
                   />
                 </div>
                 <div className="flex justify-end">
@@ -731,7 +731,7 @@ export function SettingsPage({
                     onChange={(e) => setVName(e.target.value)}
                     list="rgVaultNames"
                     placeholder="条目名"
-                    className="h-8 w-40 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
+                    className="h-8 w-40 rounded-[10px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
                   />
                   <datalist id="rgVaultNames">
                     {vaultNames.map((n) => (
@@ -746,7 +746,7 @@ export function SettingsPage({
                     value={vValue}
                     onChange={(e) => setVValue(e.target.value)}
                     placeholder="待加密的值"
-                    className="h-8 min-w-[120px] flex-1 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
+                    className="h-8 min-w-[120px] flex-1 rounded-[10px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
                   />
                   <button
                     type="button"
@@ -949,7 +949,7 @@ export function SettingsPage({
                       onChange={(e) => setTestModel(e.target.value)}
                       onKeyDown={(e) => e.key === 'Enter' && void runTest()}
                       placeholder="模型名"
-                      className="h-8 w-40 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
+                      className="h-8 w-40 rounded-[10px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
                     />
                     <button
                       type="button"
@@ -1022,7 +1022,7 @@ export function SettingsPage({
                       onChange={(e) => setKModel(e.target.value)}
                       list="rgHotModels"
                       placeholder="gpt-5.6-terra"
-                      className="h-8 w-40 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
+                      className="h-8 w-40 rounded-[10px] border border-hairline bg-elevated/75 px-2.5 font-mono text-[12px] text-ink outline-none focus:border-sky-500"
                     />
                     <datalist id="rgHotModels">
                       {(caps?.hot || []).slice(0, 30).map((x) => (

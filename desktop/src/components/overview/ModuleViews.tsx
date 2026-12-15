@@ -361,7 +361,7 @@ export function ViewModeSwitch({
     <div
       role="group"
       aria-label={own ? `「${own}」展示形态` : '展示形态'}
-      className="no-drag inline-flex items-center rounded-[9px] border border-hairline/60 bg-elevated/90 p-[2px]"
+      className="no-drag inline-flex items-center rounded-[10px] border border-hairline/60 bg-elevated/90 p-[2px]"
     >
       {list.map((m) => {
         const Icon = MODE_ICON[m.id];

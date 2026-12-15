@@ -602,7 +602,7 @@ export function SubscriptionsPage({
                           value={callbackInput}
                           onChange={(e) => setCallbackInput(e.target.value)}
                           placeholder="http://127.0.0.1:.../authorize?code=..."
-                          className="h-8 flex-1 rounded-lg border border-hairline bg-transparent px-2.5 font-mono text-[11.5px] text-ink outline-none focus:border-sky-500"
+                          className="h-8 flex-1 rounded-[10px] border border-hairline bg-transparent px-2.5 font-mono text-[11.5px] text-ink outline-none focus:border-sky-500"
                         />
                         <button
                           type="button"
@@ -661,7 +661,7 @@ export function SubscriptionsPage({
                 value={tokenModal.label}
                 onChange={(e) => setTokenModal({ ...tokenModal, label: e.target.value })}
                 placeholder="账号备注名（如 主号 / 团队号）"
-                className="h-8 w-full rounded-lg border border-hairline bg-transparent px-2.5 text-ink outline-none"
+                className="h-8 w-full rounded-[10px] border border-hairline bg-transparent px-2.5 text-ink outline-none"
               />
               <textarea
                 aria-label="access_token"
@@ -669,14 +669,14 @@ export function SubscriptionsPage({
                 value={tokenModal.access_token}
                 onChange={(e) => setTokenModal({ ...tokenModal, access_token: e.target.value })}
                 placeholder="access_token / Cloud-IDE-JWT / sk-ant-oat..."
-                className="w-full rounded-lg border border-hairline bg-transparent p-2.5 font-mono text-[11.5px] text-ink outline-none"
+                className="w-full rounded-[10px] border border-hairline bg-transparent p-2.5 font-mono text-[11.5px] text-ink outline-none"
               />
               <input
                 aria-label="refresh_token"
                 value={tokenModal.refresh_token}
                 onChange={(e) => setTokenModal({ ...tokenModal, refresh_token: e.target.value })}
                 placeholder="refresh_token（可选）"
-                className="h-8 w-full rounded-lg border border-hairline bg-transparent px-2.5 font-mono text-[11.5px] text-ink outline-none"
+                className="h-8 w-full rounded-[10px] border border-hairline bg-transparent px-2.5 font-mono text-[11.5px] text-ink outline-none"
               />
               <div className="grid grid-cols-2 gap-2">
                 <input
@@ -684,14 +684,14 @@ export function SubscriptionsPage({
                   value={tokenModal.user_id}
                   onChange={(e) => setTokenModal({ ...tokenModal, user_id: e.target.value })}
                   placeholder="user_id（可选）"
-                  className="h-8 rounded-lg border border-hairline bg-transparent px-2.5 text-ink outline-none"
+                  className="h-8 rounded-[10px] border border-hairline bg-transparent px-2.5 text-ink outline-none"
                 />
                 <input
                   aria-label="enterprise_id 或 project_id"
                   value={tokenModal.enterprise_id}
                   onChange={(e) => setTokenModal({ ...tokenModal, enterprise_id: e.target.value })}
                   placeholder="enterprise_id / project_id（可选）"
-                  className="h-8 rounded-lg border border-hairline bg-transparent px-2.5 text-ink outline-none"
+                  className="h-8 rounded-[10px] border border-hairline bg-transparent px-2.5 text-ink outline-none"
                 />
               </div>
               <div className="flex justify-end gap-2 pt-2">
