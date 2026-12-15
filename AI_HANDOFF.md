@@ -19950,6 +19950,114 @@ npm run build      2257 modules / 4.86~4.97s
 新增展示层常量时，务必**保留原有平台分支的逐字输出**（本例 macOS 分支仍是 ⌘K / ⇧⌘R / ⌥T），
 否则「修 Windows」会顺手改掉 Mac 的观感——无人值守下没人能替你肉眼确认那边没坏。
 
+### 4.163 滚动入场阈值改成「有交叠就算进了视口」，修掉大卡永久透明
+
+#### 4.163.1 症状
+
+首页往下滚，某张大卡会「凭空少一块」：卡的位置占得好好的（`.fx-pre` 只改
+`opacity` 与 `translate`，不改高度），但内容完全看不见。停在那里等 1.5s / 3s /
+4.8s 都不变，不是过渡慢，是永远不触发。继续往下滚才突然出现。
+
+复现路径（960×620、默认 4 项动效、纯滚动、无人工干预）：
+
+1. `scrollTop = 0`，第 8 块 `.fx-layer`（「客户端接入凭证」卡，高 294px）`rect.top = 1351`，
+   在视口外 → IO 首帧给它加 `.fx-pre`（`opacity: 0; translate: 0 10px`），正确。
+2. 滚到 `scrollTop = 700`，该卡 `rect = [651, 945]`，屏幕上已露出 294px 中的一大截。
+3. 但它的 `intersectionRatio = 0.0075`（`intersectionRect` 只有 `651~658` 共 7px，
+   除以 `boundingRect` 294px）→ `isIntersecting: false` → 永不摘类 → 整块 opacity 0。
+
+#### 4.163.2 根因
+
+`threshold` 的语义是「**交叠面积占元素总面积的百分比**」，不是「露出多少像素」。
+
+```ts
+{ threshold: 0.01, rootMargin: '0px 0px -6% 0px' }
+```
+
+矮卡露 1px 就接近 1%，没事；首页有大卡（294 / 370 / 408px），底部再内缩 6% 之后，
+只要可见条带窄于元素高度的 1%，IO 就判不相交。而 `useScrollReveal` 的 else 分支只在
+`first === true` 时加类、之后 `first = false`，`unobserve` 又只在 `isIntersecting === true`
+时执行 —— 于是这张卡既没被摘类、也还在观察中，只要用户不再继续滚，就永远停在 opacity 0。
+
+第二刀：观察者没有显式传 `root`，所以 root 是**视口**而不是滚动盒。`-6%` 缩的是视口底边，
+而滚动盒底边比视口底边低一个标题栏高度（标题栏 44 + 主区高度），两者之间是一条
+永远够不着的死带。这解释了为什么在主 frame 里也能复现同类盲区。
+
+#### 4.163.3 改法
+
+`desktop/src/components/overview/FxCard.tsx`（唯一改动文件，+39 / −1）：
+
+```ts
+// threshold 0 + rootMargin 0 —— 只要有 1px 交叠就算进了视口（§4.163）
+{ threshold: 0, rootMargin: '0px' },
+```
+
+- `threshold: 0`：只要 `intersectionRect` 有任何非零面积就 `isIntersecting: true`，
+  不再有「重叠 7px 但比例不到 1% 判否」的盲区。
+- `rootMargin: '0px'`：去掉底部内缩，消掉「滚动盒底边到视口底边」那条死带。
+  代价只是「卡片刚露头 1~2px 时就开始淡入」，而淡入本身是 260ms 的 `easeOutCubic`，
+  观感上仍是「稳稳浮上来」，不会觉得抢。
+- 没有加新的 `animation`、没有用 `fill-mode`，四态的 CSS 兜底（`opacity: 1;
+  translate: none`）原样有效，不需要新增规则。
+
+#### 4.163.4 验收
+
+主 frame（无 iframe 嵌套，960 与 1340 两档）：从 `scrollTop 0` 逐步滚到 `maxTop`，
+判据「已露出 > 40px 且 computed opacity < 0.9」——
+
+```
+960×620  : 步进 60、每步 400ms  → 命中 0 例
+1340×860 : 步进 60、每步 400ms  → 命中 0 例
+定点停住 : st150 / st255 / st700 / st840 各停 2s → 全部 op 1、fx-pre 计数 0
+```
+
+四态回归（st = 900）：
+
+```
+base / powerSave / reduceMotion / fxOff / restored   均 nVis 4 / minOp 1
+hidden                                                minOp 1（fx-pre 仍在，但 CSS 兜底 op 1）
+```
+
+测试后 dataset 已还原（`theme=sand / colorblind=0 / fx=on / glass=0`）。
+
+#### 4.163.5 一条方法论：验 reveal 不能「改完 scrollTop 立刻读」
+
+窗口无焦点时（`document.hasFocus() === false`）浏览器会把 rAF 与合成器节流到约
+3 帧/秒，`.fx-scrollReveal` 的 260ms 过渡可能延后一两帧才启动。程序化跳转
+`scrollTop` 后立刻读 `opacity`，会读到「类已摘、过渡还没跑」的中间态 0，误判成缺陷。
+
+同一套快速扫描（每步 1000ms）在主 frame 上得出 `nBad 12`，**命中后额外等 500ms×3
+重读就变成 `nBad 0`**；probe iframe 里每步 700ms 得 `nBad 7`，每步 1400ms 得
+`nBad 0`。所以：
+
+- 验 transition/reveal，必须「等 ≥ 300ms 再读」或「命中后重读」，不能单次采样定案。
+- `getAnimations()` 从未捕获到卡住的 transition，这是区分「过渡真的没跑」与
+  「还没轮到合成器」的可靠手段。
+
+#### 4.163.6 第二条方法论：probe iframe 的 IO rootBounds 按父窗口算
+
+```
+probe  innerHeight 620 / box rect [44, 592]
+IO    rootBounds { t: 0, b: 658, h: 658 }
+父 frame innerHeight = 700 →  700 × 0.94 = 658   ← 对上了
+```
+
+iframe 内的 IntersectionObserver 用**父 frame 的视口尺寸**换算百分比
+`rootMargin`，不是 probe 自己的高度。所以 probe 里测「进入视口底部」这类阈值逻辑
+必然偏移一个标题栏的高度，会产出大量假阳性。**阈值类验证必须放主 frame，
+或让 probe 尺寸 ≤ 父 frame 视口（1000×700）。**
+
+#### 4.163.7 门禁
+
+```
+npx tsc --noEmit   TSC_EXIT=0
+chkbt.py           css block lines 77..872 / issues 0 / total lines 1640
+chkcss.py          lines 2705 / bytes 124710 / braces 273 = 273 / unclosed comments 0
+npm run build      2257 modules / 4.88s
+                   index-BGQtFK0G.css  98.21 kB (gzip 17.89)
+                   index-DY3R8kKJ.js   405.90 kB (gzip 124.90)
+```
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
