@@ -26327,6 +26327,112 @@ panel   无 id、无 aria-controls、无 aria-hidden、无 inert
 - **条件挂载会让问题隐形。** 「高级系统面板」首屏 0 个可聚焦元素，光看首屏会以为它没问题 —— 实际路径是「展开一次 → 收起」，那时内容已经挂载且没有 inert 保护。测这类面板必须先触发一次展开。
 - **`inert` 不影响布局和动画。** 它保留了元素的盒模型，所以 `grid-template-rows: 0fr → 1fr` 的过渡照常工作，这也是它比 `display:none` 更合适的根本原因。
 
+### 4.207 折叠面板只声明了「开着」，没说是哪块在开
+
+上一节（§4.206）把收起面板里的内容从焦点序列里摘了出去，但那是补救现象。这一节补的是同一个交互上缺的另一半：`aria-expanded` 只是一个状态，它不说「什么」被展开了。
+
+#### 4.207.1 探针：全仓三件属性对不上
+
+把 `aria-expanded` / `aria-controls` / `inert` 在全仓数一遍：
+
+```
+aria-expanded   Settings.tsx:1051 (epsOpen)   Overview.tsx:1628 (fxOpen)   CommandPalette.tsx:141
+                Settings.tsx:1141 (advOpen)   Overview.tsx:1732 (manageOpen)
+
+aria-controls   ————————————————              Overview.tsx:1629 rg-fx-picker    CommandPalette.tsx:142
+                                              Overview.tsx:1733 rg-module-manage
+
+inert           Settings.tsx:1083
+                Settings.tsx:1168
+```
+
+三列一摆问题就露出来了：**五处 `aria-expanded` 里，只有设置页那两处没有对应的 `aria-controls`**。首页的 FxPicker（§4.194）与 ModuleManage 是 `expanded + controls + id + role` 四件齐全的，命令面板也是齐的。同一类交互，两套 ARIA 完备度。
+
+#### 4.207.2 两处折叠卡的形状
+
+`pages/Settings.tsx`：
+
+```
+① 接口清单
+   div.apple-card.overflow-hidden
+     button[aria-expanded={epsOpen}]              ← 「接口清单」+ N 个 + ChevronDown
+     div.grid.transition-[grid-template-rows]     ← 展开/收起靠它
+       div.overflow-hidden {...(epsOpen ? {} : { inert: '' })}
+         div.divide-y … px-4  →  endpoints.map（每行一个复制按钮）
+
+② 高级系统面板
+   div.apple-card.overflow-hidden
+     button[aria-expanded={advOpen}]              ← onClick 先 setAdvMounted 再 setAdvOpen
+     div.grid.transition-[grid-template-rows]
+       div.overflow-hidden {...(advOpen ? {} : { inert: '' })}
+         div.border-t … p-4  →  {advMounted && <SystemAdvancedSettingsCard />}
+```
+
+#### 4.207.3 为什么 `aria-expanded` 不够
+
+`aria-expanded` 回答的是「它现在是不是展开的」。它不回答「展开的是哪一块」—— 后者要 `aria-controls` 指向一个带 `id` 的元素。缺了这一半，读屏器只能播报「折叠按钮，已收起」，用户无法据此建立「按钮 ↔ 区域」的结构关系；而结构关系正是这一整类控件的价值所在（`aria-controls` 是 disclosure 模式的标准配对属性）。
+
+需要分清两件事，否则容易以为 `aria-controls` 能替代上一节的修法：
+
+| 属性 | 作用 | 不做什么 |
+|---|---|---|
+| `aria-expanded` | 声明开合状态 | 不摘出可访问性树、不摘出焦点序列 |
+| `aria-controls` | 建立 trigger → 区域 的引用 | 不改变可访问性树、不影响焦点 |
+| `inert`（§4.206） | 摘出可访问性树 **且** 摘出焦点序列 | 不表达状态、不做引用 |
+
+三者正交，各治一件事。
+
+#### 4.207.4 落盘代码
+
+`desktop/src/pages/Settings.tsx`（1178 → 1189 行）：
+
+```tsx
+// ① 接口清单
+<button
+  type="button"
+  onClick={() => setEpsOpen((v) => !v)}
+  aria-expanded={epsOpen}
+  aria-controls="rg-eps-list"
+  …
+>
+<div id="rg-eps-list" className={'grid transition-[grid-template-rows] duration-200 ease-out ' + (epsOpen ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]')}>
+
+// ② 高级系统面板
+<button
+  type="button"
+  onClick={…}
+  aria-expanded={advOpen}
+  aria-controls="rg-adv-panel"
+  …
+>
+<div id="rg-adv-panel" className={'grid transition-[grid-template-rows] duration-200 ease-out ' + (advOpen ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]')}>
+```
+
+**`id` 落在外层 `div.grid`，不是内层 `div.overflow-hidden`。** 真正在展开收起的元素是外层（它的 `grid-template-rows` 从 `0fr` 变 `1fr`），内层的 `overflow-hidden` 从头到尾高度都是满的，把 `id` 挂上去等于指向一个永远不会变形的盒子 —— 引用存在但指向错的东西。
+
+#### 4.207.5 实测：引用成立、动画不变、inert 不回归
+
+reload 后在同一页量两块面板的三态：
+
+```
+rg-eps-list    collapsed  aria-expanded=false  rows 0px       h 0     inert true   focusables 9   focus() 落点 false
+               expanded   aria-expanded=true   rows 403.2px   h 403   inert false  focus() 落点 true
+               recollapsed aria-expanded=false rows 0px       h 0     inert true
+
+rg-adv-panel   collapsed  aria-expanded=false  rows 0px       h 0     inert true   focusables 0
+               expanded   aria-expanded=true   rows 1515.5px  h 1516  inert false  focus() 落点 true
+               recollapsed aria-expanded=false rows 0px       h 0     inert true
+```
+
+`document.getElementById('rg-eps-list')` / `getElementById('rg-adv-panel')` 均非 null，两个 trigger 的 `aria-controls` 与对应面板 `id` 完全一致。展开动画保持 200ms `grid-template-rows`，高度 403 / 1516px 与改动前一致，§4.206 的 inert 三态没有回归。
+
+#### 4.207.6 踩坑
+
+- **两处折叠体的 `className` 表达式文本几乎逐字相同**，只有 `epsOpen` / `advOpen` 一个标识符不同。用文本替换改这种结构时，`oldString` 必须把那个分支行一起带上，否则会命中第一处 —— 第一处命中后第二处还没改，而两处看起来「已经改过了」。
+- **`aria-controls` 是引用，不是行为。** 补完它之后，收起面板里的 9 个按钮依然可以聚焦 —— 那件事在 §4.206 用 `inert` 解决。把这两件事混为一谈，就会出现「加了 aria-controls 以为修好了 Tab 顺序」的误判。
+- **`id` 要挂在真正变形的那个元素上。** 折叠结构常见三层（外层 grid / 中层 overflow-hidden / 内层内容），只有外层的高度会变。挂错层的症状是「引用明明存在，读屏器却读出一块和按钮无关的区域」。
+- **同一交互在不同页面用不同完备度，比缺属性更难发现。** 单看设置页，`aria-expanded` 有值、能开能合，看不出问题；把三列属性横向排在一起，才看出五处里有两处是孤立的。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
