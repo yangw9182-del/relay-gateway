@@ -413,6 +413,17 @@ export default function App() {
       { title: '监控与流水', tag: 'View', run: () => selectView('logs') },
       { title: '签到中心', tag: 'View', run: () => selectView('checkin') },
       { title: '代理出口池', tag: 'View', run: () => selectView('pool') },
+      /* §4.197：这两页原来只能在侧栏点到。
+         实测：侧栏 GROUPS 是 12 项（overview / groups / accounts / subscriptions /
+         clients / models / logs / callhistory / checkin / pool / ecosystem / settings），
+         而这份命令表只有 10 项 —— 缺的正是「调用历史」与「生态与账本」。
+         于是 Ctrl+K 里搜「调用历史」只剩一条「在接入站点中搜索「调用历史」」的兜底项，
+         点下去只会跳到接入站点页并带个搜索词，根本到不了调用历史页；搜「生态」同理。
+         对照：搜「签到」能同时命中「签到中心 View」与兜底项，说明匹配逻辑本身没问题，
+         纯粹是表里少了两行。顺序跟侧栏保持一致（调用历史在签到中心前、生态与账本在
+         代理出口池后），让「输关键词 → 看到的东西」和「看侧栏 → 看到的东西」同序。 */
+      { title: '调用历史', tag: 'View', run: () => selectView('callhistory') },
+      { title: '生态与账本', tag: 'View', run: () => selectView('ecosystem') },
       { title: '设置与调试', tag: 'View', run: () => selectView('settings') },
       { title: miniMode ? '还原主界面窗口' : '进入置顶悬浮窗模式', tag: 'Window', run: () => void switchMiniMode(!miniMode) },
       { title: '重新加载配置', tag: 'Run', run: () => void runAction('reload') },
