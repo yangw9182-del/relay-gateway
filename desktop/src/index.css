@@ -369,6 +369,52 @@ html[data-reduce-motion='1'] .animate-spin {
     transition-duration: 150ms;
     transition-delay: 0s;
   }
+
+  /**
+   * §4.167 全站按下反馈。
+   *
+   * 现状扫描（`gap_btn2.py`）：全站 223 个 `<button>` 里，64 个既没用
+   * `.btn-apple-*` 底座、也没写 `active:` —— 按下去**除了 hover 变色以外
+   * 没有任何「被按下」的物理反馈**。而 `.btn-apple-*` 那 64 个实例早就
+   * 有 `active:scale-[0.97]`（见上面 §4.151 段），所以全站是「一半按钮按
+   * 下去会缩、另一半不会」的割裂状态 —— 越是零散的小控件（分段控件的
+   * 每一格、开关、表格行内的图标按钮、各页的 `h-7`/`h-8` 小胶囊）越容易
+   * 漏。用户说的「有些模块缩小放大看着很别扭」，一部分就来自这种不一致。
+   *
+   * 为什么在底座里补一条全局规则，而不是给那 64 处逐个加 `active:`：
+   * 逐个补是治症状 —— 今天补完，下次新写一个按钮只要忘了写就又是一处
+   * 硬点。这与 §4.151 那次「全站默认颜色过渡」是同一个判断：把默认值
+   * 垫在底座上，显式写了工具类的元素自动覆盖它。
+   *
+   * 具体做法与「为什么不打架」：
+   *   - 仍然用 `:where()` 把自身特异性压到 0，整条规则的特异性只来自
+   *     前面的 `html[data-fx='on']:not(...):not(...)` 三档属性选择器。
+   *   - 放在 `@layer base`，优先级天然低于 utilities —— 任何显式
+   *     `active:scale-[0.97]`（`.btn-apple-*` 与 Sidebar/TitleBar/OpsModule
+   *     等处）都完整覆盖它，数值也一样是 0.97，视觉无差。
+   *   - 只改 `scale` 这一个 longhand，不碰 `transform` / `translate` /
+   *     `width` / `height` / `margin`。全站 `<button>` 开标签里没有任何
+   *     `translate-*` 或 `transform-[...]`（`btn_translate.py` 扫描：5 处
+   *     命中全部是有 `active:scale-*` 的文件），所以这条规则不会和既有
+   *     位移打架。
+   *   - `scale` 已经在上面 §4.151 的 `transition-property` 里，所以按下
+   *     与松开都自带 150ms 缓动，不需要另写 transition。
+   *
+   * 四态门控：整条规则挂在 `html[data-fx='on']` 下，并显式排除
+   * `data-power-save='1'` 与 `data-reduce-motion='1'` —— 省电 / 减少动效 /
+   * 关动效时按下**完全不缩**。减少动效那条本来也有全局
+   * `transition-duration: 0.001ms !important`（L285）兜底，但那条只抹掉
+   * 过渡、不抹掉终值：不排除的话会变成「0.001ms 内硬缩 3%」，仍是一次
+   * 视觉跳变。显式排除才是真的不动。
+   *
+   * 退出机制 `.rg-no-press`：`w-full` 的整行按钮（命令面板的结果行、
+   * 首页模块里的分组行、设置页两个折叠面板标题）缩放时整行内容一起缩，
+   * 会被读成「整块在抖」，所以那几处挂 `rg-no-press` 跳过本条。
+   */
+  html[data-fx='on']:not([data-power-save='1']):not([data-reduce-motion='1'])
+    :where(button:not(:disabled):not([aria-disabled='true']):not(.rg-no-press)):active {
+    scale: 0.97;
+  }
 }
 
 .tabular-nums {

@@ -1045,7 +1045,7 @@ export function SettingsPage({
               type="button"
               onClick={() => setEpsOpen((v) => !v)}
               aria-expanded={epsOpen}
-              className="flex w-full items-center gap-2 px-4 py-3 text-left transition-colors duration-150 hover:bg-elevated/45"
+              className="rg-no-press flex w-full items-center gap-2 px-4 py-3 text-left transition-colors duration-150 hover:bg-elevated/45"
             >
               <span role="heading" aria-level={3} className="shrink-0 text-[14px] font-semibold text-ink">
                 接口清单
@@ -1119,7 +1119,7 @@ export function SettingsPage({
             setAdvOpen((v) => !v);
           }}
           aria-expanded={advOpen}
-          className="flex w-full items-center gap-2 px-4 py-3 text-left transition-colors duration-150 hover:bg-elevated/45"
+          className="rg-no-press flex w-full items-center gap-2 px-4 py-3 text-left transition-colors duration-150 hover:bg-elevated/45"
         >
           <SlidersHorizontal size={14.5} className="shrink-0 text-violet-500" />
           <span className="shrink-0 text-[14px] font-semibold text-ink">高级系统面板</span>

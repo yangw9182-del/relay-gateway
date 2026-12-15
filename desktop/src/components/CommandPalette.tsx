@@ -139,7 +139,10 @@ export function CommandPalette({
                     it.run();
                     onClose();
                   }}
-                  className={`flex w-full items-center justify-between gap-3 rounded-[10px] px-3 py-2 text-left text-[13px] font-medium transition-[color,background-color,border-color,opacity,box-shadow,transform] ${
+                  /* §4.167：整行结果行挂 rg-no-press —— 它是 w-full，
+                     套全局 `:active { scale: .97 }` 会连整行文字一起缩，
+                     读起来像「整块面板在抖」。 */
+                  className={`rg-no-press flex w-full items-center justify-between gap-3 rounded-[10px] px-3 py-2 text-left text-[13px] font-medium transition-[color,background-color,border-color,opacity,box-shadow,transform] ${
                     active
                       ? 'bg-zinc-900 text-white dark:bg-sky-500/20 dark:text-sky-200 dark:ring-1 dark:ring-sky-400/30'
                       : 'text-ink hover:bg-elevated/70'

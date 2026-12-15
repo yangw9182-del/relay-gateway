@@ -395,7 +395,9 @@ export function AccountsPage({
                         <button
                           type="button"
                           onClick={() => onInspect(r.gid)}
-                          className="group flex w-full min-w-0 max-w-[158px] items-center gap-1 text-left lg:max-w-[220px] xl:max-w-[300px]"
+                          /* §4.167：表格单元格里的 w-full 整块按钮，挂 rg-no-press
+                             跳过全局按下缩放 —— 站点名 + 账号名一起缩会被读成抖动。 */
+                          className="rg-no-press group flex w-full min-w-0 max-w-[158px] items-center gap-1 text-left lg:max-w-[220px] xl:max-w-[300px]"
                         >
                           {/* 这两行原来都无宽度上限：站点名截到 160px，但账号名与
                               副标题是「一行完整文本」，长账号（实测 40+ 字符的 key 名）
