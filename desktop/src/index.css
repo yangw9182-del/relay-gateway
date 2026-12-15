@@ -2930,3 +2930,47 @@ html[data-theme='nord'] .rg-ghost-base {
 ::-webkit-scrollbar-track {
   background: transparent;
 }
+
+/**
+ * §4.186 表单控件的边框对比度。
+ *
+ * 12 页逐页扫所有可见 input / select / textarea，把 `border-top-color` 按 alpha
+ * 合成到「控件自己的填充色」和「卡面」上再算 WCAG 比值（porcelain 主题）：
+ *
+ *   input  h-8 rounded-[9px] border border-hairline bg-elevated/75   →  1.23
+ *   textarea 同上                                                     →  1.22
+ *   select  h-5 border-hairline/70 bg-transparent                     →  1.15
+ *
+ * 54 个带边框的控件**全部**落在 1.15~1.23，而 WCAG 1.4.11 要求 UI 组件的
+ * 边界与相邻颜色 ≥3:1。而填充色 `bg-elevated/75` 与卡面只差 1.02 个比值，
+ * 也就是说这块区域此前**没有任何可见边界**——边框等于没画，输入框是靠
+ * 位置猜出来的。这是继 §4.183（滚动条 1.46）与 §4.184（占位符 2.11）
+ * 之后同一类问题的第三例：`--c-border` 被当作装饰线用，一旦承担
+ * 「识别控件」的职责就远远不够。
+ *
+ * 为什么不能只提 alpha：八套主题的底色亮度跨 9~94，固定色或固定 alpha
+ * 在亮主题上不够、在暗主题上过重。用 `--c-muted` 反解（同时与控件填充、
+ * 卡面、画布三者比，取最坏值）：
+ *
+ *   alpha 0.72 → 全局最差 2.83（porcelain）
+ *   alpha 0.75 → 3.00（porcelain，卡在门槛上）
+ *   alpha 0.80 → 3.32（porcelain 3.32 / graphite 3.42 / sakura 3.50 /
+ *                      sand 3.34 / nord 4.09 / obsidian 4.56 / midnight 4.28 /
+ *                      forest 4.22）
+ *
+ * 取 0.80，留 0.32 余量。不用满档 `--c-muted`（那会到 5.1~8.0，边框会和
+ * 正文抢注意力，输入框看着像被加粗了）。
+ *
+ * 两条约束：
+ *   1) 必须写成**未分层**规则（不带 @layer）。`border-hairline` 是 utilities
+ *      层的工具类，而 CSS 级联里未分层声明优先于任何层，这是唯一天然压过
+ *      它的写法——写进 `@layer base` 会被 utilities 反压回去（§4.184 已踩过一次）。
+ *   2) 必须 `:not(:focus)`。各控件的聚焦态是 `focus:border-sky-500`（同样是
+ *      utilities 层），如果无条件覆盖，聚焦时边框就不再变蓝。加上排除后
+ *      未聚焦走这条、聚焦让位给工具类，两种状态都不冲突。
+ */
+input:not(:focus),
+select:not(:focus),
+textarea:not(:focus) {
+  border-color: rgb(var(--c-muted) / 0.8);
+}
