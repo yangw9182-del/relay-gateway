@@ -14,6 +14,7 @@ import { fmtClock, fmtCompact } from './lib/format';
 import { applyThemeAnimated, cycleNextTheme, initAppearance, type ThemeId } from './lib/themes';
 import { applyMotionAttrs, getMotion, watchPageVisibility } from './lib/motion';
 import { installAutoTitle } from './lib/auto-title';
+import { installFxIdle } from './lib/fx-idle';
 import { startPolling } from './lib/power';
 import type { SeriesBucket, StatsResponse, ViewKey } from './types';
 import { TitleBar } from './components/TitleBar';
@@ -196,6 +197,21 @@ export default function App() {
 
   // 悬浮才生成 title：全站被 truncate 吞掉的文本兜底可读（见 lib/auto-title.ts）
   useEffect(() => installAutoTitle(), []);
+
+  /* §4.153 视口外的卡停止呼吸（省合成层与每帧合成开销，见 lib/fx-idle.ts）。
+     动效开关变化时要重装：关→开得重新挂观察者，开→关则要把已有的 idle 标记清掉。 */
+  useEffect(() => {
+    let off = installFxIdle(pageScrollRef.current);
+    const re = () => {
+      off();
+      off = installFxIdle(pageScrollRef.current);
+    };
+    window.addEventListener('rg:motion', re);
+    return () => {
+      window.removeEventListener('rg:motion', re);
+      off();
+    };
+  }, []);
 
   useEffect(() => {
     void (async () => {

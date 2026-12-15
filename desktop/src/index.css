@@ -2165,6 +2165,30 @@ html[data-hidden='1']
   will-change: auto;
 }
 
+/* §4.153 视口外的卡停止呼吸。`lib/fx-idle.ts` 的 IntersectionObserver 给
+ * 出了视口的呼吸宿主写上 `data-fx-idle='1'`，这里只做两件事：
+ *   - `animation-play-state: paused`：定格在当前相位，回到视口继续跑，
+ *     不会像 `animation: none` 那样从 0 相位重启（相邻卡的错峰不会被打乱）；
+ *   - `will-change: auto`：把这层的合成层还回去 —— 这是省显存的关键，
+ *     只 pause 不还 will-change 的话浏览器仍然把每张卡当独立层留着。
+ *
+ * 特异性必须**大于等于**上面那两条基础规则，否则 will-change 会被
+ * (1,3,3) 那条盖住：所以这里把 `:not(...)` 两道排除原样抄过来，
+ * 再加一个属性选择器抬到 (1,4,3)；`.fx-body` 那条从 (0,2,1) 抬到 (0,3,1)。
+ * 抄选择器是刻意的 —— 用 `:where()` 简化会让它输给基础规则（§4.148 踩过）。
+ *
+ * 实测（1340×860，滚到顶部）：首页 21 条无限动画里 10 条在视口外，
+ * 设置与调试 12 条里 7 条在视口外，签到中心 1 条 —— 全部由一个像素都没
+ * 进过屏幕的层在跑。
+ */
+html[data-fx='on']
+  main#rg-main
+  .apple-card:not(.fx-layer *):not(:where(.apple-card .apple-card))[data-fx-idle='1']::after,
+.rg-dash .fx-body[data-fx-idle='1']::after {
+  animation-play-state: paused;
+  will-change: auto;
+}
+
 .rg-hero-card .fx-aurora {
   opacity: 1;
 }
