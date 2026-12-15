@@ -24145,6 +24145,186 @@ npm run build   2257 modules / 6.02s
 - **修状态表达别只加 aria**。加 `aria-pressed` 对读屏用户是必要不充分 —— 画面整片重排这件事本身还得靠 `role="status"` 播报补上。
 - **一行按钮要等高就得都用固定高**。`py-1` 与 `h-[26px]` 混用会差 0.85px，肉眼能看出来但很难归因，建议同一排统一走 `inline-flex h-[Npx] items-center`。
 
+### 4.191 卡片的拖动/缩放只有鼠标路径，键盘用户完全碰不到布局
+
+§4.190 查的是「按钮有没有把状态说出来」，本节查的是**同一件事的反面：有没有一条操作路径压根不存在**。
+
+#### 4.191.1 探针：先确认鼠标能做什么，再看键盘能做什么
+
+鼠标路径是好的，所以第一眼不会觉得有问题。`.rg-dash` 里 15 张卡都能拖、四角都能缩放。探针要问的是另一件事 —— **键盘能不能做同样的事**：
+
+```js
+document.querySelectorAll('.rg-dash .drag-handle').length        // 15
+// 逐个数属性
+[...document.querySelectorAll('.rg-dash .drag-handle')].map(el => ({
+  tag: el.tagName,                 // 全部 HEADER
+  tabindex: el.getAttribute('tabindex'),   // 全部 null
+  role: el.getAttribute('role'),           // 全部 null
+  label: el.getAttribute('aria-label'),    // 全部 null
+}));
+
+// .rg-dash 内所有可聚焦元素
+const F = 'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+[...document.querySelectorAll('.rg-dash ' + F.split(',').join(', .rg-dash ')].filter(e => e.offsetParent !== null)).length
+// 107 个 —— 没有一个是移动/缩放卡片的入口
+```
+
+再看反馈：
+
+```js
+document.querySelectorAll('[aria-live]').length   // 1
+// 唯一那个是 Toaster 的 div[rôle=status][aria-live=polite]
+document.querySelector('.rg-size-bubble').getAttribute('aria-hidden')   // 'true'
+```
+
+`.rg-size-bubble` 那个「7 × 20」的气泡是纯视觉的，而且只在 `onResize` 期间写文本（`onDragStop` 根本没有对应回调）。也就是说**鼠标用户拖完也不知道落到了第几列第几行**，而键盘用户连拖都拖不了。
+
+#### 4.191.2 为什么这条路径根本不存在
+
+两处原因叠在一起：
+
+```
+pages/Overview.tsx  dragConfig={{ enabled: !dash.locked, handle: '.drag-handle', cancel: '.no-drag' }}
+                    resizeConfig={{ enabled, handles: [8 向] }}
+components/overview/ModuleShell.tsx
+                    <header className="rg-mhead drag-handle …">
+                      <GripVertical size={13} />     ← 纯 svg，无 tabIndex
+```
+
+`react-grid-layout` 的拖拽走 `DraggableCore`，只认 `mousedown` / `touchstart`；它没有任何键盘分支。而把手又恰好是一个不可聚焦的 `<svg>`。于是：
+
+- 键盘 `Tab` 永远到不了把手；
+- 就算到了也没有按键处理器；
+- 就算有处理器，也没有回调把「第 N 列第 M 行」写回布局 —— `onLayoutChange` 只由 RGL 自己在鼠标操作后调用。
+
+这是「布局自定义」这个核心卖点对键盘/读屏用户的**完全缺失**，比视觉瑕疵严重一档。
+
+#### 4.191.3 修法：三处改动，职责分开
+
+| 文件 | 改什么 | 为什么不放别处 |
+|---|---|---|
+| `components/overview/InstanceContext.tsx` | `InstanceScopeValue` 增 `nudge(delta)` 与 `locked` | ModuleShell 已经从这个 context 拿到 key、标题、复制、移除，拖动是同一层的实例级动作，放这里不用给 14 个模块组件加参数 |
+| `components/overview/ModuleShell.tsx` | 把手图标改成真 `<button>`，`onKeyDown` 把方向键翻译成 `{dx,dy,dw,dh}` | 键盘入口必须落在「拖我」这个视觉锚点上；把 `<header>` 变成 `role=button` 会吞掉内部标题编辑/复制/移除的语义并打乱 Tab 顺序 |
+| `pages/Overview.tsx` | 新增 `nudge(key, delta)`：约束、四断点同步落盘、播报 | 只有这里知道 `COLS`、`minW/minH`、`saveDashboard`；ModuleShell 不该知道栅格单位 |
+
+按键映射：
+
+```
+ArrowLeft / ArrowRight   移动一列（dx = ∓1）
+ArrowUp   / ArrowDown    移动一行（dy = ∓1）
+Shift + ArrowLeft/Right  改宽一列（dw = ∓1）
+Shift + ArrowUp/Down     改高一 行（dh = ∓1）
+```
+
+`onKeyDown` 里必须先 `e.preventDefault()` 再调 `nudge` —— 否则上下键会先把页面滚走，用户看到的是「按了没反应」。
+
+#### 4.191.4 两个非显然的技术决定
+
+**为什么按钮必须带 `.no-drag`。**
+
+RGL 的 `cancel: '.no-drag'` 是用来「在把手内部排除某些子元素」的。如果按钮不带 `.no-drag`，`mousedown` 会被 `DraggableCore` 接住并 `preventDefault()` —— 浏览器于是不会把焦点给这个按钮，`:focus-visible` 环永远不出现，键盘路径等于白加。加上之后实测：`mousedown` 落在 `.rg-grip` 上时 `transform` 完全不变（`translate(0px, 380px)` → `translate(0px, 380px)`），而落在 header 其他位置仍然能拖（`translate(0px,380px)` → `translate(50px,760px)`），四角手柄仍能缩放（w 7→9、h 20→23）。
+
+代价是「不能再按住那 13px 图标拖」。头部其余区域仍是把手，能力没有丢。
+
+**为什么布局写入不放在 ModuleShell。**
+
+`nudge` 需要知道当前卡的 `x/y/w/h`、12 列宽度、`minW/minH`、以及四个断点都要写。这些只有 Overview 有。ModuleShell 只负责把「左移一格」翻译成 `{dx:-1}` 交出去 —— 它对栅格一无所知，将来若把卡片复用到非栅格场景，那个按钮自然就不渲染（`scope` 为 null 时回退成原来的裸图标）。
+
+#### 4.191.5 边界与播报：不做静默失败
+
+`nudge` 的约束与鼠标路径完全一致：
+
+```
+x ∈ [0, cols - w]     撞边 → 「已在最左 / 已在最右」
+y ≥ 0                 撞边 → 「已在最上」
+w ∈ [minW, cols - x]  撞边 → 「已是最窄 / 已到右边界」
+h ≥ minH              撞边 → 「已是最矮」
+锁定                   → 「布局已锁定，先解锁才能调整「X」」，且不改 state
+```
+
+关键点是**撞边界不静默**。原来键盘按下去没变化，用户无法区分「按钮坏了」「焦点不在上面」「已经到头了」三种情况；现在四种都会有一条 toast。
+
+成功时：
+
+```
+纯移动  → 「X」已移到第 (x+1) 列第 (y+1) 行
+改尺寸  → 「X」已设为 W 列 × H 行（· 撞边原因）
+```
+
+复用已有的 `onToast`（Toaster 容器本身就是 `role="status"` + `aria-live="polite"`），没有新加 live region —— 全站播报通道保持唯一，不会出现两个区域抢读。
+
+落盘时四个断点同时写，与 `onLayoutChange` 同一套纪律：
+
+```ts
+setDash((prev) => {
+  const bps = Object.keys(prev.layouts).length ? Object.keys(prev.layouts) : Object.keys(BREAKPOINTS);
+  const nextLayouts: Layouts = { ...prev.layouts };
+  for (const bp of bps) {
+    nextLayouts[bp] = (prev.layouts[bp] ?? []).map((it) =>
+      it.i === key ? { ...it, x: next.x, y: next.y, w: next.w, h: next.h } : it
+    );
+  }
+  const state = { ...prev, layouts: nextLayouts };
+  saveDashboard(state);
+  return state;
+});
+```
+
+#### 4.191.6 改后实测（全部真按键）
+
+```
+Tab 从工具栏走到 .rg-grip：
+  tag BUTTON  aria-label「调整「核心指标」位置与大小：方向键移动，Shift+方向键改尺寸」
+  box-shadow  rgba(14,165,233,0.7) 0 0 0 2px   ← 2px sky 环
+  background  rgb(248,250,252)                 ← focus-visible:bg-elevated
+  outline     solid 1.6px
+
+移动 traffic「请求吞吐趋势」
+  ArrowRight  rect [248,771,339,370] → [248,321,339,370]   （RGL 垂直压实）
+  localStorage rg.dashboard.v5 的 lg/md/sm/xs 四份同时 [1,30,7,20]
+
+改尺寸
+  Shift+ArrowRight  w 7→8，四断点 [1,30,8,20]，rect 宽 339→390
+  Shift+ArrowLeft ×4  w 7→6→5→4（minW 3 未触底）
+                    toast「已设为 7/6/5/4 列 × 20 行」
+  Shift+ArrowDown   h 20→21→22（minH 13）
+
+撞边界
+  kpi（w=12）按 ArrowRight  → rect 不变，toast「「核心指标」已在最右」
+
+锁定态
+  点「锁定布局」→ .rg-grip aria-disabled="true" data-disabled="1"
+  ArrowRight → "before [0,10,12,10]  after [0,10,12,10]"
+             toast「布局已锁定，先解锁才能调整「核心指标」」
+  点「解锁布局」→ aria-disabled 变回 null
+
+鼠标路径未回归
+  mousedown 落在 .rg-grip          → transform 不变（预期，.no-drag）
+  mousedown 落在 header 其他位置    → translate(0px,380px) → translate(50px,760px)
+  拖右下角手柄                      → w 7→9，h 20→23
+```
+
+#### 4.191.7 门禁与构建
+
+```
+chkcss.py   index.css 3042 行 / 145917 B / braces 286=286（未改 CSS）
+chkbt.py    issues 0 / total lines 1864   （改前 1782，三文件共 +82 行）
+npx tsc     exit 0
+npm run build   2257 modules / 6.77s
+  index-BrITfwOY.css   100.80 kB (gzip 18.32)   ← 原 BSCegc5 100.00（+0.80，新增 focus-visible 环工具类）
+  index-CU82voyZ.js    413.98 kB (gzip 128.95)  ← 原 yk3P5K4D 411.88（+2.10）
+```
+
+#### 4.191.8 踩坑
+
+- **`MODULE_MAP.get(name?.id ?? '')` 过不了 tsc**。`Map<ModuleId, ModuleDef>` 的 key 不允许 `''`，报 `TS2345: Argument of type '"" | ModuleId' is not assignable`。正确写法是把整个取值包在条件里：`name ? MODULE_MAP.get(name.id)?.title : ''`。
+- **加了 `tabIndex`、没有 `.no-drag`，键盘路径会「看起来存在但实际不可用」**：按钮能 Tab 到，但 `mousedown` 被 `DraggableCore` 抢走并 `preventDefault()`，`:focus-visible` 环永远不出现。只测「Tab 能不能到」会漏掉这个。
+- **`e.preventDefault()` 必须在方向键分支里、调用 `nudge` 之前**。不然 ArrowUp/Down 先滚动页面，卡片看似没动。
+- **`getComputedStyle` 读 `box-shadow` 前要先 `tools.browser.screenshot({tabID})`**。后台标签页里 transition/派生样式不推进，会读到 `none`，误判为「焦点环没生效」（§4.190 同源）。
+- **RGL 的垂直压实会让「右移一列」看起来像「上移 40 行」**：`traffic` 的 `rect.y` 从 771 变成 321，但 `layout.y` 仍是 30 —— 读数要分开看 `style.transform` / `getBoundingClientRect()` 与 `localStorage` 里的 `x/y`，前者是压实后的视觉位置，后者才是真值。
+- **测合成鼠标拖动要连发 `mousedown` → `mousemove` → `mouseup` 并给每步 ≥60ms**。`DraggableCore` 在 `mousemove` 里才开始算位移，三步同帧发出会被判成没有移动。
+- **卡片的键盘入口不要塞进 `<header>`**。`role=button` 会把子按钮的语义吞掉，读屏器会把它读成一个按钮里套三个按钮；Tab 顺序也会从「标题编辑 → 复制 → 移除」变成「头 → 标题编辑 → 复制 → 移除」，多一次无意义的停留。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
