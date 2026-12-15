@@ -385,8 +385,13 @@ export function CallHistoryPage({ onToast }: { onToast: (m: string, k?: 'ok' | '
             className="w-[140px] bg-transparent text-[12px] text-ink outline-none placeholder:text-muted/70"
           />
           {qDraft && (
+            /* §4.168：图标按钮补可读名。里面只有一个 12px 的叉，读屏念出来是
+               个没有名字的「按钮」；title 给鼠标悬停，aria-label 给读屏，
+               成对写是全站惯例（见 TitleBar 三个窗口按钮）。 */
             <button
               type="button"
+              title="清空搜索"
+              aria-label="清空搜索"
               onClick={() => {
                 setQDraft('');
                 setQ('');

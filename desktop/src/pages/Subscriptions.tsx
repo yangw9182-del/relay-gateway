@@ -521,8 +521,11 @@ export function SubscriptionsPage({
               <h2 id="rg-oauth-title" className="text-[15px] font-semibold text-ink">
                 授权登录：{loginFlow.provider} ({loginFlow.mode})
               </h2>
+              {/* §4.168：图标按钮补可读名（title + aria-label 成对，全站惯例）。 */}
               <button
                 type="button"
+                title="关闭"
+                aria-label="关闭授权登录弹层"
                 onClick={() => setLoginFlow(null)}
                 className="rounded-lg p-1 text-muted hover:text-ink"
               >
@@ -544,6 +547,8 @@ export function SubscriptionsPage({
                         {loginFlow.user_code}
                         <button
                           type="button"
+                          title="复制授权码"
+                          aria-label="复制授权码"
                           onClick={() => {
                             void navigator.clipboard?.writeText(loginFlow.user_code || '');
                             onToast('已复制授权码');
@@ -628,6 +633,8 @@ export function SubscriptionsPage({
               </h2>
               <button
                 type="button"
+                title="关闭"
+                aria-label="关闭 Token 凭据弹层"
                 onClick={() => setTokenModal(null)}
                 className="rounded-lg p-1 text-muted hover:text-ink"
               >

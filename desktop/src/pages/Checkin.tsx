@@ -1075,6 +1075,8 @@ export function CheckinPage({
               </div>
               <button
                 type="button"
+                title="关闭"
+                aria-label="关闭 Cookie 凭据弹层"
                 className="btn-apple-ghost h-6 w-6 p-0"
                 onClick={() => setShowCookieModal(false)}
               >
