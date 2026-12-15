@@ -20891,6 +20891,308 @@ npm run build      built in 4.89s
 「改了没生效」。定位页面内输入要么按 `placeholder` 精确匹配，要么把
 全部 `input` 的 `type/placeholder/value` 打出来再挑索引。
 
+### 4.169 功耗与几何审计：五个可疑点全部证伪，基线数据留档
+
+这一节没有改任何代码。它是一次系统审计的结果记录 —— 五个「看起来像缺陷」的
+现象逐一查到底，全部被证据否掉。把它们写下来的价值在于：下一个 AI 不要重复
+走这五条路。
+
+#### 4.169.1 视口外呼吸环还在跑？—— 是刻意的 120px 预热区
+
+十二个页面逐页统计 `document.getAnimations()` 里
+`effect.getTiming().iterations === Infinity` 的常驻无限动画（导航后等 800ms
+采样），格式是「总数 / 无限 / 已暂停」：
+
+```
+运行概览   59 / 21 / 8      接入站点   11 / 4 / 0     账号运维   11 / 7 / 0
+登录反代    7 /  2 / 0      接入客户端  7 / 2 / 0     可用模型    8 / 3 / 0
+监控与流水 12 /  8 / 0      调用历史   13 / 6 / 0     签到中心   22 / 15 / 0
+代理出口池 17 / 10 / 0      生态与账本 13 / 5 / 0     设置与调试 18 / 12 / 4
+```
+
+只有首页（8 个 paused）和设置页（4 个）出现暂停，其余十页 paused 全是 0 ——
+第一眼像「§4.147 的视口外暂停没覆盖到这十页」。但把它当作缺陷之前必须先看
+`lib/fx-idle.ts`：
+
+```ts
+const io = new IntersectionObserver(..., { root, rootMargin: '0px 0px 120px 0px' });
+```
+
+`rootMargin` 底部多给了 **120px**。视口底 860 + 120 = 980，所以 top 938 和
+top 918 的两个元素仍判「相交」、仍然 running —— 这不是漏网，是刻意让元素在
+滚进视野**之前**就已经恢复动画，滚回来的瞬间不会看到冻住的一帧突然跳起来。
+
+签到中心的实测把机制钉死了（9 张 `.apple-card`，滚动容器可到 290）：
+
+```
+st=0      idle="000000001"  states="rrrrrrrrp"
+st=290    idle="100000000"  states="prrrrrrrr"
+st=0      idle="000000001"  states="rrrrrrrrp"   ← 滚回来完全还原，相位不重置
+```
+
+`data-fx-idle='1'` 和 `playState === 'paused'` 严格一一对应。**结论：机制正确，
+不是缺陷。**
+
+#### 4.169.2 签到中心 main 没有滚动余量？—— 看错了滚动容器
+
+`main#rg-main` 的 `scrollTop 0 / scrollHeight 816 == clientHeight 816`，而卡片
+几何一路排到 top 1022，看着像「底部卡片永远滚不到」。逐层查 `overflowY`：
+
+```
+main#rg-main         overflow-hidden   sh 816  ch 816    ← 外壳，本来就不滚
+  div.flex-1 …       overflow-hidden   sh 816  ch 816
+    div.h-screen     overflow-hidden   sh 860  ch 860
+body                 overflow-hidden   sh 860  ch 860
+```
+
+真正的滚动容器是 main 内层的 `div.flex-1.overflow-y-auto.px-6.py-5.
+[scrollbar-gutter:stable]`：top 44 / h 788 / **scrollHeight 978**，有 190px
+余量，底部卡片完全可达。**结论：不是布局缺陷。**
+
+#### 4.169.3 `.rg-fluid-card` 里 `fx-aurora` 溢出被裁？—— 装饰层，设计内
+
+签到中心四张 `.apple-card.rg-fluid-card.…overflow-hidden`（h 96 / clientHeight
+95），其中两张 `scrollHeight` 是 114，多出 19px。但看子元素：
+
+```
+kids [ .fx-aurora opacity-[0.55] over 36 h 133,
+       .fx-aurora-a over 17 h 69, .fx-aurora-b over 5 h 78 ]
+flowOverflow = 0      ← 没有任何参与文档流的元素被挤出去
+```
+
+而 `.fx-aurora`（`index.css` L1468-1475）本来就是
+`position: absolute; inset: -20%; overflow: hidden;` —— 故意比卡片大 20%，
+让 `blur(34px)` 的色团铺满卡面之后被卡的圆角裁成窗口。这是极光的正确做法。
+
+**判据要点**：不能因为 `scrollHeight != clientHeight` 就判「内容被切」，
+必须先确认溢出的是不是流内元素。绝对定位的装饰层不参与布局，也挤不动内容。
+
+#### 4.169.4 全站「内容被静默裁剪」？—— 十二页 0 命中
+
+顺着上一条，做了一次全站扫描。判据：只看 `overflow-x/y ∈ {hidden, clip}` 且
+`clientWidth/clientHeight` 都 > 0 的元素；`scrollWidth > clientW + 2` 记横向
+可疑、`scrollHeight > clientH + 2` 记纵向可疑；命中的再遍历后代，**跳过所有
+`position: absolute|fixed` 的元素以及被这类祖先包裹的**，只有流内后代的
+`bottom` 越过容器底 2px 以上才记 bad。
+
+十二页结果全是空数组。也就是说：所有「scrollHeight 超标」的案例，溢出者
+100% 是装饰层。**结论：没有一处流内内容被静默裁掉。**
+
+#### 4.169.5 首页模块底部一大块空白？—— `margin: auto` 的刻意对称居中
+
+对首页 13 个 `.rg-mbody` 量「shell 高度 / body 高度 / 内容底到 shell 底的 gap」，
+第一版只量 gap，得到 34~85px 的两档跳变，像「卡被拉高但内容没填满」。加上
+gapTop 一起量之后真相出来了：
+
+```
+i=2   bodyH 313  gapTop 85  gapBot 85   健康度与出口分布
+i=3   bodyH 351  gapTop 83  gapBot 83   站点分级与活号分布
+i=5   bodyH 237  gapTop 72  gapBot 72   最近调用
+i=7   bodyH 275  gapTop 74  gapBot 74   签到概览
+i=10  bodyH 177  gapTop 33  gapBot 33   常用运维
+其余  10~15 对称
+```
+
+上下**恒等**。源码就在 `components/overview/ModuleShell.tsx` L182-187：
+
+```tsx
+{/* `rg-mbody`：正文是 flex 列 + 首尾 margin 自动，让内容在卡片里**纵向居中**。
+    margin auto 而不是 justify-content:center —— 后者在内容超过容器时会
+    把顶上那截裁掉，auto 则归零、退回正常滚动。 */}
+<div className={`rg-mbody min-h-0 flex-1 overflow-auto ${bodyClass}`}>{children}</div>
+```
+
+配套在 `pages/Overview.tsx` L777-806：`.rg-mbody { display:flex; flex-direction:
+column }`、`:first-child { margin-top: auto }`、`:last-child { margin-bottom:
+auto }`，而 `:has(> .kpi-grid)` 那类自撑满的网格用 `display: block` 排除掉。
+这是 §4.145 系列刻意收掉「留白不均」的产物 —— 早先内容一律贴顶，卡片越高
+底部空得越多。**结论：不是 bug，勿再立项。**
+
+#### 4.169.6 四态验收抽样（运行概览 / 签到中心 / 监控与流水）
+
+统计 `iterations === Infinity` 的动画：
+
+```
+运行概览  常态 inf 21 running 13 {pulse 1, rgHeroBreath 1, fxAuroraA 3, fxAuroraB 2, rgOrbPing 1, rgCardBreath 5}
+          power-save / reduce-motion / fx=off → inf 0 running 0 ；hidden → inf 2 running 0
+签到中心  常态 inf 15 running 15 {pulse 1, rgCardBreath 9, fxAuroraA 2, fxAuroraB 2, spin 1}
+          power-save / reduce-motion → inf 1 running 1（只剩 spin）；fx=off → 0；hidden → inf 1 running 0
+监控与流水 常态 inf 8 running 8 {pulse 1, rgCardBreath 6, spin 1}
+          power-save / reduce-motion → inf 1（spin）；fx=off → 0；hidden → inf 1 running 0
+```
+
+修饰性动画（pulse / rgOrbPing / rgHeroBreath / fxAuroraA/B / rgCardBreath）在
+四态下全部归零或被暂停。唯一残留是 `.animate-spin` —— 它在省电与关动效下
+**有意保留**（转圈一旦静止会被读成「卡死」），这条早已结案。
+
+`will-change` 全站扫描：只有首页 5 个、签到中心 4 个 `.fx-aurora-*`
+（`will-change: transform`、running），其余十页 0 个。呼吸环走 `::after`
+伪元素，不进 `el.getAnimations()`，但 §4.153 的规则里已经 `will-change: auto`。
+没有漏网的合成层。
+
+#### 4.169.7 方法论：先证伪，再立项
+
+这一节的产出是「五个否定结论」，但方法论价值在于顺序：每一条都是先找到
+**可量化的判据**（预热区半径、真实滚动容器的 scrollHeight、`flowOverflow`、
+流内后代是否越界、gapTop 是否等于 gapBot），再拿数据裁决，而不是看着可疑就
+去改。五条里如果有任何一条凭直觉改了，都会把一个正确行为改坏 —— 比如把
+`rootMargin` 的 120px 去掉，页面滚动时呼吸环会明显跳帧；比如给 `.rg-mbody`
+加 `justify-content: center`，内容一超高就会把顶上裁掉。
+
+**记录的价值 = 让下一个 AI 少走这五条路。**
+
+### 4.170 八主题对比度回归：porcelain 的 accent 是唯一的 FAIL
+
+#### 4.170.1 立项：把色彩从「看着顺眼」变成「算得出来」
+
+前几节（§4.104 / §4.142）调主题色时，注释里都写着实测对比度，但都是「改到哪
+算到哪」。这一节换做法：先写脚本把八个主题的每一组前景/背景全部算一遍，再
+决定改哪里 —— 因为「哪个主题哪个颜色不够」凭眼睛看不出来，尤其浅色主题里那
+种亮蓝色，看起来挺鲜艳，实际在白底上只有 2.5:1。
+
+`theme_contrast.py`（纯 Python，不进浏览器）从 `index.css` 里正则抓出所有
+`html...{--c-*}` 块，按 WCAG 算 `(L1+0.05)/(L2+0.05)`。两个阈值：正文 4.5
+（AA 小字），非文本内容与 UI 组件 3.0（图标、图形、控件边界）。
+
+八主题（accent 后三个数是 accent 在白卡 / 画布 / elevated 上的对比度）：
+
+```
+主题        canvas          surface        accent              白卡  画布  elev
+porcelain   240 242 246     255 255 255    14 165 233          2.77  2.47  2.65  ← FAIL
+graphite    232 234 239     249 250 251     2 132 199          3.92  3.40  3.69
+obsidian      9   9  11      22  22  26    56 189 248          8.42  9.29  8.83
+midnight      6  11  23      16  26  48    56 189 248          8.08  9.18  8.72
+forest        6  17  13      15  36  28    52 211 153          8.47  9.99  9.50
+sakura      247 238 241     255 255 255   219  39 119          4.60  4.04  4.32
+sand        241 235 224     255 253 248   180  83   9          4.94  4.23  4.58
+nord         46  52  64      59  66  82   136 192 208          5.03  6.24  5.55
+```
+
+八个主题里七个过线，**只有默认的 porcelain 不合格**，而且是全站最要紧的那
+一个：`:root` 就是它（`index.css` L5 `:root, html[data-theme='porcelain']`），
+没选过主题的用户看到的全是这一套。2.47 / 2.77 离 3.0 差得不是一点。
+
+muted 只在两处偏低（porcelain `muted/canvas 5.08`、sand `5.16`），都还在 4.5
+之上，不动。border 类（1.10~1.22）不做判据：边框除非承担 UI 组件边界的语义，
+WCAG 不要求 3:1，这些卡片的边界靠的是顶棱内高光（§4.141）而不是描边色。
+
+#### 4.170.2 顺带结清：色盲态的覆盖范围不是缺口
+
+立项时有两个疑点，都被数据否掉了：
+
+**疑点 A：`graphite` 在色盲覆盖列表里却不带 `html.dark` 前缀。** 查
+`index.css` L27，graphite 块第一行就是 `color-scheme: light;` —— 它是浅色
+主题。所以
+
+```css
+html[data-colorblind='1'][data-theme='porcelain'],
+html[data-colorblind='1'][data-theme='graphite'],
+…
+```
+
+这条不带 `.dark` 是对的，不是写错。
+
+**疑点 B：obsidian / midnight / forest / nord 四个深色主题没有独立的色盲覆盖。**
+`html.dark[data-colorblind='1']` 已经统一给了 accent `86 180 233`，四个深色
+主题共用一套，本来就不需要各写一遍。也不是缺口。
+
+#### 4.170.3 accent 到底被用在哪：八处，只有一处承载文字
+
+改值前先把消费点摸清，否则「调深一点」可能连带把别的地方改丑。
+
+```
+pages/Overview.tsx L93    background: rgb(var(--c-accent) / 0.16)   拖拽占位层
+                  L94     border: 1px dashed rgb(... / 0.5)         占位虚线框
+                  L182    background: rgb(... / 0.75)
+                  L236    color: rgb(var(--c-accent))               ★ 尺寸气泡文字
+                  L237    background: rgb(... / 0.12)               气泡底
+                  L238    border: 1px solid rgb(... / 0.28)         气泡描边
+                  L274    outline: 1px solid rgb(... / 0.4)         拖拽/缩放中卡的描边
+components/TimeChart.tsx L130  fill: cssVarAlpha('--c-accent', 0.18)  面积图填充
+```
+
+只有 L236 那个 `.rg-size-bubble`（10.5px / 600 字重）是真文字，其余七处都是
+0.12~0.75 透明度的装饰。`tailwind.config.js` 里虽然有
+`accent: 'rgb(var(--c-accent) / <alpha-value>)'` 的映射，但全仓没有实际用过
+`text-accent` / `ring-accent` / `border-accent`。
+
+**判据边界（要写清，不然下一个 AI 会用错基准）**：`.rg-size-bubble` 是
+`onResize` / `onResizeStop` 里在卡片内部定位的，它永远浮在 surface 上，不会
+出现在画布上。所以判据取 surface（5.36）与「气泡底（0.12 叠在白卡上）4.53」，
+canvas / elevated 上的 onBubble 值（4.05 / 4.32）**不作判据**。
+
+#### 4.170.4 选值：`1 112 172`
+
+三轮计算（`accent_cands.py` → `accent_cands2.py` → `accent_cands3.py`），列序
+是「白卡 / 画布 / elevated / 气泡底」：
+
+```
+14 165 233   原值             2.77  2.47  2.65  2.45   FAIL
+2 132 199    graphite 同值     4.10  3.65  3.91  3.51
+0 139 206                     3.76  3.36  3.59  3.24
+3 145 215                     3.48  3.10  3.33  3.03
+0 128 194                     4.32  3.85  4.12  3.70
+2 121 184                     4.74  4.23  4.53  4.04
+0 118 180                     4.94  4.41  4.72  4.20
+6 124 190                     4.53  4.04  4.33  3.86
+1 112 172    ★ 选定           5.36  4.79  5.13  4.53
+3 105 161    sky-700          5.93  5.29  5.67  4.98
+```
+
+为什么是 `1 112 172` 而不是分数更高的 sky-700（`3 105 161`）：
+
+- 白卡 5.36、气泡底 4.53，两个关键数都过 4.5，已经足够；
+- 再深就离开「天蓝」了。porcelain 原来的观感是 sky-500（14 165 233），
+  sky-700 那档已经接近钢蓝，默认主题突然变深会让人以为换了主题；
+- 比 graphite 的 `2 132 199` 稳一档（那档气泡底只有 3.51，不到 4.5）。
+
+最终改的是 `index.css` L23 那一行，并在上方留注释说明原值、为什么不合格、
+新值实测、以及「唯一承载文字的地方是尺寸气泡」这条边界。
+
+#### 4.170.5 验收
+
+probe（1340×860）里切三个主题，读 `getComputedStyle(document.documentElement)`
+的变量再复算：
+
+```
+porcelain  accent "1 112 172"   白卡 5.36 / 画布 4.79 / elevated 5.13   ← 与纯计算一致
+graphite   accent "2 132 199"   白卡 3.92 / 画布 3.40 / elevated 3.69   ← 未受影响
+sand       accent "180 83 9"    白卡 4.94 / 画布 4.23 / elevated 4.58   ← 未受影响
+```
+
+测完 `dataset` 全部还原（theme=sand / colorblind=0 / reduceMotion=0 /
+fx=on / powerSave=0 / glass=0 / hidden=0）。
+
+#### 4.170.6 门禁
+
+```
+npx tsc --noEmit   TSC_EXIT=0
+chkbt.py           css block lines 77..872 / issues 0 / total 1640 行（未变）
+chkcss.py          lines 2792 / bytes 130216 / braces 277 = 277 / 未闭合注释 0
+                   （原 2782 / 129238 / 277 —— 本节新增 10 行注释）
+npm run build      built in 4.95s / 2257 modules
+                   index-CbU5X-h8.css   98.83 kB (gzip 18.06)  ← hash 变，体积未变
+                   index-1v0SnP1q.js    406.62 kB (gzip 125.19) ← 未变
+```
+
+只有 CSS 的 hash 变了、体积一个字节都没动 —— 证明本轮真的只改了一个颜色值，
+没有牵进任何新规则。
+
+#### 4.170.7 方法论：颜色问题要算，不要看
+
+三条可以带走的经验：
+
+1. **对比度必须脚本算。** 亮蓝色在白底上的视觉「鲜艳度」和 WCAG 数值几乎
+   无关：14 165 233 看着很亮，2.47:1 却是全站最差。反过来深色主题里的
+   56 189 248 看着更淡，却是 8.42。靠眼睛调色永远调不出这个结论。
+2. **alpha 装饰层不能当判据。** 一个变量被 8 处消费，其中 7 处是 0.12~0.75
+   透明度的背景/描边/填充 —— 这些层叠在底色上之后对比度会掉到 2~3，但它们
+   本来就不承担信息传达。判据只该挂在真正显示文字的那一处，并且要确认那一处
+   实际坐在哪种底色上（本节：气泡只出现在卡内 surface，不在画布上）。
+3. **阈值要分开。** 正文 4.5，非文本内容（图标、图形、控件边界）3.0。把
+   3.0 的东西按 4.5 要求会把主题逼得越来越黑；把 4.5 的东西按 3.0 放过则是
+   真的在降低可读性。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
