@@ -23624,6 +23624,181 @@ npm run build   2257 modules / 10.73s
 - **`getAnimations()` 在 `hasFocus: false` 的窗口里会漏报**：面板明明写着 `animation: popIn 220ms`，切回前台前采样只拿到空数组；`hasFocus` 变 true 后一切正常。测入场动画前先确认 `document.hasFocus()`，否则会误判「动画没跑」。
 - **别把「面板贴左边」当成有意的横向布局**。第一眼看上去像「靠左的抽屉」，实际是 `relative` + `right` 的相对偏移凑出来的假象，直到量 `pos` 才暴露。
 
+### 4.188 全屏弹层被 `space-y-*` 打上 `margin-top`，遮罩不满屏且顶栏可点穿
+
+§4.186 查对比度、§4.187 查浮层落位，本节继续查几何：**弹层打开时，那层压暗的遮罩到底盖住了多少视口**。
+
+#### 4.188.1 探针：量遮罩的矩形，而不是「看起来有遮罩」
+
+```js
+const fx = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === '动效');
+fx.click();
+const veil = document.querySelector('.rg-veil');
+const r = veil.getBoundingClientRect();
+// → [x, y, width, height]
+```
+
+改前实测（871×678）：
+
+```
+FxPicker   外层 div.fixed.inset-0.z-[60]     mt 12px    rect [0, 12, 871, 666]
+Checkin    div.rg-veil.fixed.inset-0.z-[75]  mt 16px    rect [0, 16, 871, 662]
+CommandPalette（对照）                        mt 0px     rect [0, 0, 871, 678]
+```
+
+高度 666 与 662 都不是 678 —— 上下各缺一条。**只看「屏幕上暗了」是发现不了的**，必须把 `rect[1]`（y）与 `rect[3]`（height）和 `innerHeight` 对照。
+
+更严重的是那一条不只是没压暗，**它也不吃点击**：
+
+```
+elementFromPoint(400, 2)  → HEADER.flex.h-[44px]    （标题栏）
+elementFromPoint(10, 2)   → HEADER.flex.h-[44px]
+elementFromPoint(400, 8)  → LABEL.flex.h-[29px].w-56
+elementFromPoint(400, 20) → .rg-veil
+```
+
+也就是说弹层「打开」之后，顶栏依然可点、可误触 —— 这在签到页和接入站点页这类会弹出确认框的地方是真问题。
+
+#### 4.188.2 根因：`space-y-*` 的选择器不区分 `position: fixed`
+
+Tailwind 的 `space-y-3` / `space-y-4` 编译成：
+
+```css
+.space-y-N > :not([hidden]) ~ :not([hidden]) { margin-top: calc(...) }
+```
+
+它对**所有兄弟元素**生效，没有 `:not(.fixed)` 之类的豁免。而全仓**零 `createPortal`**，12 个弹层都是就地渲染在页面根容器里：
+
+```
+pages/Overview.tsx  L1412  return <div className="space-y-3">   ← 页面根
+                    L1683  {fxOpen && (<FxPicker …>)}           ← 弹层是第 3 个子元素
+pages/Checkin.tsx   L357   return <div className="space-y-4">   ← 页面根
+                    L1056  {showCookieModal && <弹层 …>}        ← 弹层是第 7 个子元素
+```
+
+`margin` 会叠加在 `position: fixed` 的 `inset: 0` 盒上：fixed 让盒子相对视口定位，margin 再把它整体推下去。于是 `top: 0` 变成 `top: 12px`，高度也少了对应的一段。
+
+容器子元素的实测 `margin-top`（Overview）：
+
+```
+0  flex flex-wrap items-center justify-between   mt 0px
+1  flex flex-wrap items-center gap-2             mt 12px
+2  fixed inset-0 z-[60]                          mt 12px   ← 弹层
+3  rg-dash w-full                                mt 12px
+```
+
+Checkin 的 `space-y-4` 同理，弹层拿到 16px，其余兄弟也是 16px。
+
+#### 4.188.3 三档修法实测对照
+
+没有靠推理定方案，直接在页面里 `document.createElement('style')` 注入三条候选，逐条读回 computed margin：
+
+```
+基线（无注入）                                      mt 12px
+.fixed.inset-0 { margin-top: 0 }                    mt 12px   ❌ 无效
+[class*="space-y-"] > .fixed { margin: 0 }          mt 12px   ❌ 无效
+[class*="space-y-"] > .fixed.inset-0 { mt: 0 }      mt 0px    ✅ 有效
+```
+
+前两条为什么无效：`space-y-*` 的选择器 `> :not([hidden]) ~ :not([hidden])` 特异性是 **(0,3,0)**，而 `.fixed.inset-0` 是 (0,2,0)、`[class*=] > .fixed` 也是 (0,2,0)。
+
+**这里要纠正一个前几节留下的误判**：§4.184 与 §4.186 的结论是「未分层声明天然优先于任何 layer」，那两节成立是因为对手在 `@layer utilities` 里。但这次 `space-y-*` 的 margin 不是靠层优先级赢的 —— `index.css` 里未分层的 `.fixed.inset-0` 完全无效就是证明。**纯特异性问题**，只能凑到 (0,3,0) 与它打平，再靠源码顺序（`index.css` 在 Tailwind 输出之后）胜出。
+
+最终落盘的规则：
+
+```css
+[class*="space-y-"] > .fixed.inset-0 {
+  margin-top: 0;
+}
+```
+
+只写 `margin-top` 不写 `margin`：横向本来就没有 margin 要清，写窄一点日后好排查。
+
+#### 4.188.4 为什么不去改结构、不做 portal
+
+三条路都评估过：
+
+| 方案 | 代价 |
+|---|---|
+| 把弹层移出 `space-y-*` 容器 | 要动 Overview、Checkin 等 2~3 处 JSX 层级，且下次新写弹层还会再踩 |
+| 全站弹层统一 portal 到 `document.body` | 8 个弹层分布 7 个文件，要处理 React 事件冒泡、Context、焦点归还，回归面远大于收益 |
+| 一条 CSS 兜住全部 `fixed.inset-0` | 一个选择器，新增弹层自动受保护 |
+
+选第三条。它的覆盖面由选择器本身保证：**只要是 `position: fixed` + `inset: 0` 且被塞进任何 ` space-y-* ` 容器，就自动免于被加 margin**，不依赖逐个文件改。
+
+安全性：`position: fixed` 的元素完全脱离文档流，它的 `margin` **不参与兄弟元素布局**。所以删掉这条 margin 不会改变页面间距 —— 这一点是实测确认的，不是推断（见下节）。
+
+#### 4.188.5 改后实测
+
+四个弹层逐一打开，稳定后（多次采样）几何全部归位：
+
+```
+FxPicker 外层        mt 0px    rect [0, 0, 871, 678]   （4 次 × 250ms 采样一致）
+Checkin Cookie 遮罩   mt 0px    rect [0, 0, 871, 678]
+CommandPalette       mt 0px    rect [0, 0, 871, 678]
+关闭确认框            mt 0px    rect [0, 0, 871, 678]
+innerHeight = 678
+```
+
+点击穿透探测（FxPicker 打开时）：
+
+```
+(400, 2)   → .rg-veil     ✅ 不再是 HEADER
+(10, 2)    → .rg-veil     ✅
+(400, 8)   → .rg-veil     ✅ 不再是 LABEL
+(400, 20)  → .rg-veil
+(860, 676) → .rg-veil     ✅ 右下角也盖住了
+```
+
+容器间距未被影响（这是「margin 对 fixed 不参与布局」的直接验证）：
+
+```
+Overview div.space-y-3 子元素 mt：
+  0 flex flex-wrap items-center justify-between   0px
+  1 flex flex-wrap items-center gap-2            12px   ← 原样
+  2 fixed inset-0 z-[60]                          0px   ← 只这条被清零
+  3 rg-dash w-full                               12px   ← 原样
+
+Checkin div.space-y-4 子元素 mt：
+  0 flex flex-wrap items-center justify-between   0px
+  1 apple-card relative overflow-…               16px   ← 原样
+  2 flex flex-wrap items-center justify-between  16px
+  3 grid grid-cols-1 gap-3 sm:grid…             16px
+  4 grid grid-cols-1 gap-4 lg:grid…             16px
+  5 apple-card overflow-hidden                  16px
+  6 rg-veil fixed inset-0 z-[75] grid …          0px   ← 只这条被清零
+  7 apple-card space-y-3 p-4                    16px
+```
+
+12 页全量扫描「`position: fixed` 且 `marginTop !== 0`」：
+
+```
+{"bad":[],"n":0}
+```
+
+改前这一扫描在 Overview 会命中 FxPicker 一项（Checkin 的弹层需先打开才出现，所以静态扫描看不到，这也是为什么必须逐个打开弹层验证）。
+
+#### 4.188.6 门禁与构建
+
+```
+chkcss.py   index.css 3041 行 / 145917 B / braces 286=286 / unclosed 0 / depth>3: 0
+            （改前 2992 行 / 143010 B / braces 285=285 → +49 行注释、+2907 B、+1 对括号）
+chkbt.py    issues 0 / total lines 1745（未动 TSX）
+npx tsc     exit 0
+npm run build   2257 modules / 10.19s
+  index-BSCegc5-.css   100.00 kB (gzip 18.25)   ← 原 GBUTnqrF / 99.95（+0.05）
+  index-COG55C_h.js   410.86 kB (gzip 127.74)   ← 未变
+```
+
+#### 4.188.7 踩坑
+
+- **「未分层声明必胜」不是普适规律**。它在 §4.184（对手在 `@layer base`）和 §4.186（对手在 `@layer utilities`）成立，但遇到 `space-y-*` 这种同层、高特异性的工具类就不成立。判断谁能赢，得先看对手的特异性，别套口号。
+- **`getComputedStyle` 读到的 margin 可能来自完全无关的容器**。`.rg-veil` 自己的类串里没有任何 margin，第一直觉会去 `index.css` 里搜 `margin`（零命中），从而误判成「浏览器/Tauri 的怪行为」。正确做法是顺着 parentElement 找哪个容器的规则在管它 —— 这次是页面根的 `space-y-3`/`space-y-4`。
+- **`space-y-*` 打到 fixed 元素上，遮罩不仅少一块，那一条还穿透点击**。只量「有没有变暗」不够，要配合 `elementFromPoint` 探针。
+- **测弹层几何要多次采样**。Checkin 第一次采样读到 `[249, 89, 587, 548]` 是父级 `fadeIn` 动画（0.26s，`transform: matrix(0.995, …)`）在跑，稳定后才是 `[0, 16, 871, 662]`。动画期间量几何会得到假象。
+- **对照组比修法更有价值**。CommandPalette 一直是正确的，因为它挂在 App 根、不在任何 `space-y-*` 里 —— 正是这个对照把范围从「所有弹层都有问题」收窄到「被渲染在 `space-y-*` 容器里的弹层有问题」。
+- **静态扫描会漏掉需要交互才渲染的缺陷**。12 页静态扫「fixed 且 marginTop≠0」只在 Overview 命中，Checkin 那条必须真点「导入 Cookie」才会出现在 DOM 里。所以「扫描 0 命中」不能当成「没有缺陷」的证明。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
