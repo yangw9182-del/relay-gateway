@@ -102,7 +102,19 @@ export function AppleSwitch({
 }: {
   checked: boolean;
   onChange: (next: boolean) => void;
-  label?: string;
+  /**
+   * §4.201 可访问名，**必填**。
+   *
+   * 原来是 `label?: string` + `aria-label={label || 'toggle'}` —— 一个英文兜底。
+   * 全站 19 个开关里有 18 个传了中文名，唯一漏掉的「登录反代 → 账号列表」
+   * （§4.201 实测）在中文界面里被读成英文 “toggle”，周围全是「启用 xxx」
+   * 的中文名，读到它等于换了个语言。更要紧的是这个兜底本身会**掩盖漏传**：
+   * 加一个新开关忘了传 label，`tsc` 什么都不说，缺陷静默发生。
+   *
+   * 改成必填后，漏传会在编译期报错 —— 和 §4.194~§4.199 同一思路：
+   * 名字不该靠运行时兜底去猜。
+   */
+  label: string;
   disabled?: boolean;
 }) {
   return (
@@ -110,7 +122,7 @@ export function AppleSwitch({
       type="button"
       role="switch"
       aria-checked={checked}
-      aria-label={label || 'toggle'}
+      aria-label={label}
       disabled={disabled}
       onClick={() => onChange(!checked)}
       className={`relative h-[23px] w-[41px] shrink-0 rounded-full transition-colors duration-200 ${

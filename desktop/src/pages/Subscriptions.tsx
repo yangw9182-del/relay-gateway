@@ -469,6 +469,13 @@ export function SubscriptionsPage({
                         标签
                       </button>
                       <AppleSwitch
+                        /* §4.201：全站 19 个开关里唯一没传 label 的一个 —— 读屏在
+                           中文界面里念英文 “toggle”，同页别的开关都是「启用 xxx」。
+                           名字里**不要**带开关状态：aria-checked 已经会念开/关，
+                           label 再跟着翻成「停用 xxx」就等于同一个状态播两遍。
+                           账号行里可辨识的是 a.label（前缀名），句式与上一行
+                           站点开关的「启用 ${p.name}」保持一致。 */
+                        label={`启用 ${a.label}`}
                         checked={a.enabled}
                         onChange={(v) => void handleToggleAccount(p.id, a.id, v)}
                       />
