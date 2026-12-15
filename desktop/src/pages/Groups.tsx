@@ -235,7 +235,7 @@ export function GroupsPage({
           ) : !rows.length ? (
             <EmptyState title="没有匹配的站点" desc="尝试放宽层级或取消「仅可用」筛选条件" />
           ) : (
-            <table className="w-full border-collapse text-[12.5px]">
+<table aria-label="站点列表" className="w-full border-collapse text-[12.5px]">
               <thead>
                 <tr className="border-b border-hairline/75 text-left text-[11px] font-semibold text-muted">
                   <th className="sticky top-0 bg-surface px-3 py-2.5">站点</th>

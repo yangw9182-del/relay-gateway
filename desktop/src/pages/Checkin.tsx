@@ -755,7 +755,7 @@ export function CheckinPage({
                 }
               />
             ) : (
-              <table className="w-full border-collapse text-[12px]">
+<table aria-label="本轮签到流水" className="w-full border-collapse text-[12px]">
                 <thead>
                   <tr className="border-b border-hairline/75 text-left text-[11px] font-semibold text-muted">
                     <th className="sticky top-0 bg-surface px-2 py-2">站点</th>
@@ -839,7 +839,7 @@ export function CheckinPage({
             {!filteredManual.length ? (
               <EmptyState title="没有需要人工过码的站点" desc="今天需手工验证的站点已清空" />
             ) : (
-              <table className="w-full border-collapse text-[12.5px]">
+<table aria-label="需人工过码站点" className="w-full border-collapse text-[12.5px]">
                 <thead>
                   <tr className="border-b border-hairline/75 text-left text-[11px] font-semibold text-muted">
                     <th className="sticky top-0 bg-surface px-4 py-2">站点与登录入口</th>
@@ -935,7 +935,7 @@ export function CheckinPage({
           ) : !sites.length ? (
             <EmptyState title="没有匹配的签到站点" desc="尝试切换筛选条件或清除搜索关键词" />
           ) : (
-            <table className="w-full border-collapse text-[12.5px]">
+<table aria-label="签到站点清单" className="w-full border-collapse text-[12.5px]">
               <thead>
                 <tr className="border-b border-hairline/75 text-left text-[11px] font-semibold text-muted">
                   <th className="sticky top-0 bg-surface px-3 py-2.5">站点 / 域名</th>

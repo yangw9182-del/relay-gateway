@@ -837,7 +837,7 @@ export function RoutingExplainCard({
       )}
       {rows.length > 0 && (
         <div className="overflow-hidden rounded-lg border border-hairline">
-          <table className="w-full text-[11px]">
+<table aria-label="路由打分预览" className="w-full text-[11px]">
             <thead className="bg-elevated text-muted">
               <tr>
                 <th className="px-2 py-1 text-left font-medium">组 / 账号</th>

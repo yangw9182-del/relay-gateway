@@ -880,7 +880,7 @@ export function EcosystemPage({
               <div className="py-2 text-[12px] text-muted">暂无记录（开启账本后有请求才会写入）</div>
             ) : (
               <div className="max-h-[320px] overflow-auto">
-                <table className="w-full border-collapse text-[11.5px]">
+<table aria-label="最近 50 条账本明细" className="w-full border-collapse text-[11.5px]">
                   <thead>
                   {/* §4.118：sticky 原来写在 <tr> 上（`sticky top-0 … bg-surface`），
                       但 `position: sticky` 对 `<tr>` 在表格里不走通 —— Chrome 按行盒

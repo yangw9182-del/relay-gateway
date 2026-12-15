@@ -339,7 +339,7 @@ export function AccountsPage({
           ) : !rows.length ? (
             <EmptyState title="没有匹配的账号" desc="放宽筛选或更换关键词试试" />
           ) : (
-            <table className="w-full border-collapse text-[12.5px]">
+<table aria-label="账号池" className="w-full border-collapse text-[12.5px]">
               <thead>
                 <tr className="border-b border-hairline/75 text-left text-[11px] font-semibold text-muted">
                   <th className="sticky top-0 w-9 bg-surface px-2.5 py-2.5">

@@ -378,7 +378,7 @@ export function PoolPage({
             </button>
           </div>
           <div className="max-h-[240px] overflow-auto">
-            <table className="w-full border-collapse text-[12.5px]">
+<table aria-label="冷却中出口" className="w-full border-collapse text-[12.5px]">
               <thead>
                 <tr className="border-b border-hairline/75 text-left text-[11px] font-semibold text-muted">
                   <th className="sticky top-0 bg-surface px-4 py-2">出口地址</th>
@@ -483,7 +483,7 @@ export function PoolPage({
           </div>
           {probeRows.length > 0 && (
             <div className="max-h-[180px] overflow-auto rounded-lg border border-hairline/70 bg-surface">
-              <table className="w-full border-collapse text-[12px]">
+<table aria-label="批量实测结果" className="w-full border-collapse text-[12px]">
                 <thead>
                   {/* §4.118：这张「批量实测结果」表是页面里唯一漏掉 sticky 表头的一张 ——
                       滚动区 max-h-[180px]（约 5 行），行数多于一屏时表头会跟着滚走，
@@ -525,7 +525,7 @@ export function PoolPage({
           ) : !(data?.samples || []).length ? (
             <EmptyState title="代理池暂无可用样本" desc="点击右上角「拉取新出口」后测速入库" />
           ) : (
-            <table className="w-full border-collapse text-[12.5px]">
+<table aria-label="代理池样本" className="w-full border-collapse text-[12.5px]">
               <thead>
                 <tr className="border-b border-hairline/75 text-left text-[11px] font-semibold text-muted">
                   <th className="sticky top-0 bg-surface px-3 py-2.5">出口地址</th>

@@ -181,7 +181,7 @@ export function ModelsPage({
           ) : !filtered.length ? (
             <EmptyState title="没有匹配的模型" desc="换个关键词或调整过滤条件" />
           ) : (
-            <table className="w-full border-collapse text-[12.5px]">
+<table aria-label="模型清单" className="w-full border-collapse text-[12.5px]">
               <thead>
                 <tr className="border-b border-hairline/75 text-left text-[11px] font-semibold text-muted">
                   <th className="sticky top-0 bg-surface px-3 py-2.5">模型标识</th>

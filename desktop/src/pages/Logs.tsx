@@ -313,7 +313,7 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
               ) : !filteredMatrix.length ? (
                 <EmptyState title="暂无矩阵明细" desc="尝试切换 7 天或 30 天时间窗" />
               ) : (
-                <table className="w-full border-collapse text-[12.5px]">
+<table aria-label="站点 × 模型成功率明细" className="w-full border-collapse text-[12.5px]">
                   <thead>
                     <tr className="border-b border-hairline/75 text-left text-[11px] font-semibold text-muted">
                       <th className="sticky top-0 bg-surface px-4 py-2.5">站点</th>
@@ -540,7 +540,7 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
               ) : callsPhase === 'error' && !filteredCalls.length ? (
                 <ErrorState desc="调用流水没能取到。" onRetry={() => void loadCalls()} />
               ) : (
-                <CallsTable rows={filteredCalls} />
+                <CallsTable label="调用流水" rows={filteredCalls} />
               )}
             </div>
           </div>

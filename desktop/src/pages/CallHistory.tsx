@@ -443,6 +443,7 @@ export function CallHistoryPage({ onToast }: { onToast: (m: string, k?: 'ok' | '
         ) : (
           <div className="rg-fill-body">
             <CallsTable
+              label="调用历史"
               rows={tableRows}
               onInspectSite={() => {
                 /* 历史页不跳站点面板 */

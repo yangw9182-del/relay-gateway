@@ -40,10 +40,15 @@ export function CallsTable({
   rows,
   compact = false,
   onInspectSite,
+  label,
 }: {
   rows: CallItem[];
   compact?: boolean;
   onInspectSite?: (gid: string) => void;
+  /** §4.199：这张表的可访问名。同组件被三处复用（监控与流水 / 调用历史 /
+   *  首页「最近调用」），名字必须由调用方给，否则读屏器的表格列表里三张
+   *  一样的匿名「表格」。 */
+  label?: string;
 }) {
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -65,7 +70,7 @@ export function CallsTable({
   }
 
   return (
-    <table className="w-full border-collapse text-[12px]">
+<table aria-label={label} className="w-full border-collapse text-[12px]">
       <thead>
         <tr className="border-b border-hairline/75 text-left text-[11px] font-semibold text-muted">
           <th className="sticky top-0 z-10 bg-surface px-3 py-2">时间 / 通道</th>

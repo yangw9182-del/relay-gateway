@@ -642,7 +642,7 @@ export function SettingsPage({
                 {keysPhase === 'loading' && subKeys.length === 0 && <LoadingState text="正在读取子 Key…" />}
                 {subKeys.length > 0 && (
                   <div className="max-h-[190px] overflow-auto rounded-lg border border-hairline/70">
-                    <table className="w-full border-collapse text-[11.5px]">
+<table aria-label="子 Key 清单" className="w-full border-collapse text-[11.5px]">
                       <thead>
                         {/* §4.118：原来 4 个 <th> 只有 `bg-surface`、没有 sticky，
                             滚动区 max-h-[190px] 一滚表头就消失。补齐 `sticky top-0 z-10`。 */}

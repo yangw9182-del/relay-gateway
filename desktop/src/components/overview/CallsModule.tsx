@@ -56,7 +56,7 @@ export function CallsModule({
       }
     >
       <div className="max-h-full overflow-auto">
-        <CallsTable rows={calls} compact onInspectSite={onInspect} />
+        <CallsTable label="最近调用" rows={calls} compact onInspectSite={onInspect} />
       </div>
     </ModuleShell>
   );
