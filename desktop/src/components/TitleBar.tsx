@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { isTauri, minimizeToTray, quitApp } from '../lib/api';
+import { useModalFocus } from '../lib/modal-focus';
 import { KBD_PALETTE, KBD_RELOAD, KBD_THEME } from '../lib/platform';
 import { resolveTheme, type ThemeId } from '../lib/themes';
 
@@ -67,6 +68,12 @@ export function TitleBar({
   /* 复制成功的「已复制」标记 1.6 秒后要复位。这个定时器同样必须可清：
      用户在提示还没消失时就用托盘/快捷键关了窗口，回调会落到已卸载的组件上。 */
   const copyTimer = useRef<number | null>(null);
+
+  /* §4.164：关闭确认弹层的焦点管理（Esc / Tab 循环 / 归还焦点）。
+     与 SheetModal / CommandPalette / 三个导入弹层用同一份 useModalFocus，
+     不再让这唯一一个弹层掉队。 */
+  const closePanelRef = useRef<HTMLDivElement | null>(null);
+  useModalFocus(closePanelRef, () => setShowClose(false), showClose);
   const clearCopyTimer = useCallback(() => {
     if (copyTimer.current !== null) {
       window.clearTimeout(copyTimer.current);
@@ -239,17 +246,39 @@ export function TitleBar({
         </div>
       </header>
 
-      {/* Close Confirmation Sheet */}
+      {/* Close Confirmation Sheet
+          §4.164：这是全站 8 个弹层里唯一的裸弹层 —— 遮罩和面板同一帧硬切（无任何
+          animation）、没有 role="dialog"/aria-modal、没有焦点陷阱与初始焦点，而且
+          Esc 关不掉（App 的全局 Escape 只处理 sheet/palette/inspGid 三个状态，
+          showClose 不在里面）。
+
+          它却是命中率第二高的弹层：标题栏右上角的 ✕ 就在鼠标必经路径上，
+          点了之后画面「啪」一下换成一个对话框，读起来像故障而不是确认。
+
+          现在补齐四项，全部复用既有资产，不新增 CSS：
+          - 遮罩 `.rg-veil`（veilIn 160ms，同 SheetModal/CommandPalette）
+          - 面板 `[animation:sheetIn_220ms_...]`（同三个导入弹层）
+          - role/aria-modal/aria-labelledby 指向 h3
+          - `useModalFocus`：Esc 关闭 + Tab 锁在 3 个按钮内 + 关闭后归还焦点到 ✕
+          遮罩与面板都走默认 fill-mode（none），四态兜底靠 index.css 里已经
+          覆盖的 `.rg-veil` 与 `[class*='[animation:sheetIn']` 前缀匹配。 */}
       {showClose && (
         <div
-          className="fixed inset-0 z-[80] grid place-items-center bg-black/40 p-4 backdrop-blur-sm"
+          className="rg-veil fixed inset-0 z-[80] grid place-items-center bg-black/40 p-4 backdrop-blur-sm"
           onClick={() => setShowClose(false)}
         >
           <div
-            className="apple-glass w-full max-w-[380px] rounded-2xl p-5"
+            ref={closePanelRef}
+            tabIndex={-1}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="rg-close-title"
+            className="apple-glass w-full max-w-[380px] rounded-2xl p-5 outline-none [animation:sheetIn_220ms_cubic-bezier(0.33,1,0.68,1)]"
             onClick={(e) => e.stopPropagation()}
           >
-            <h3 className="text-[15.5px] font-semibold text-ink">关闭 Relay Gateway</h3>
+            <h3 id="rg-close-title" className="text-[15.5px] font-semibold text-ink">
+              关闭 Relay Gateway
+            </h3>
             <p className="mt-1.5 text-[12.5px] leading-relaxed text-muted">
               最小化到系统托盘后，本地网关转发服务与自动签到任务将继续在后台稳定运行。
             </p>
