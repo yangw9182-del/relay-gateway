@@ -18,19 +18,101 @@ const FOCUSABLE =
  */
 const modalStack: HTMLElement[] = [];
 
+/**
+ * §4.193：弹层打开时把背景置为 `inert`，关闭时还原。
+ *
+ * 现状是「声明了但没兑现」：八个弹层都有 `role="dialog"` + `aria-modal="true"`，
+ * 但整站 `[inert]` 零命中。`aria-modal` 只是一句承诺 —— 支持它的读屏器会据此
+ * 假装背景不存在，可浏览模式/虚拟光标一推开，照样能一条条读出被遮住的侧栏、
+ * KPI、表格（实测开 Ctrl+K 时 `#rg-main` 的 `closest('[inert]')` 仍是 null）。
+ * 而 `inert` 是浏览器层面的硬隔离：不可聚焦、不可点、对辅助技术隐藏。
+ *
+ * 和 §4.189 的栈互补 —— 那个只管 Tab 在哪打转，这个管读屏器能看见什么。
+ *
+ * 三个必须做对的点：
+ *
+ * 1. **从面板沿祖先链往上，每层把「兄弟」置 inert，直到 body。** 弹层的挂载
+ *    位置五花八门：App 根级的三个是 TitleBar 的兄弟，签到/订阅的在页面深处
+ *    （`main > div[key=view]` 里面），TitleBar 的关闭确认框甚至长在 `<header>`
+ *    自己内部。所以不能笼统地把 `#root` 第一个子元素 inert 掉。
+ * 2. **跳过播报区。** Toaster 是 `role="status" aria-live="polite"`，而且它也是
+ *    App 根级的兄弟 —— 一起 inert 掉的话，弹层里的 toast 就再没人读得到了，
+ *    而 §4.191/§4.192 的键盘微调和鼠标拖动播报全靠它。
+ * 3. **每次栈变化整体重算。** 叠层时上层打开会把下层也一并 inert（下层的祖先
+ *    分支必然被上层的某层兄弟覆盖），上层关掉后重算，下层自然恢复。
+ */
+let inerted: HTMLElement[] = [];
+
+/** 播报区 / 脚本 / 样式：对它们 inert 只会帮倒忙。 */
+function keepAlive(el: HTMLElement): boolean {
+  const tag = el.tagName;
+  if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'LINK' || tag === 'META') return true;
+  return el.matches('[aria-live], [role="status"], [role="alert"], [role="log"]');
+}
+
+function collectSiblings(el: HTMLElement): HTMLElement[] {
+  /* 先把「弹层根」抬到最外层的 fixed 祖先。
+     遮罩（`.rg-veil`）与面板通常是同一个 fixed 容器里的兄弟，而「点遮罩关闭」
+     就靠那个兄弟可点 —— 直接从面板往上收兄弟会把它一起 inert 掉，用户就再也
+     点不到外面了。抬到 fixed 容器之后再收，遮罩属于祖先链，天然被保住。 */
+  let root: HTMLElement = el;
+  for (;;) {
+    const p = root.parentElement;
+    if (!p) break;
+    if (window.getComputedStyle(p).position !== 'fixed') break;
+    root = p;
+  }
+  const out: HTMLElement[] = [];
+  let cur: HTMLElement | null = root;
+  while (cur && cur !== document.body) {
+    const parent: HTMLElement | null = cur.parentElement;
+    if (!parent) break;
+    for (const child of Array.from(parent.children)) {
+      const sib = child as HTMLElement;
+      if (sib !== cur && !keepAlive(sib)) out.push(sib);
+    }
+    cur = parent;
+  }
+  return out;
+}
+
+/** 按当前栈顶重算背景隔离。挂载/卸载弹层时自动调用，也可手动触发。 */
+export function syncInert() {
+  // 先全部还原：节点可能已被 React 换掉，对已卸载的节点 removeAttribute 是空操作。
+  for (const el of inerted) el.removeAttribute('inert');
+  inerted = [];
+  const top = topModalElement();
+  if (!top) return;
+  inerted = collectSiblings(top);
+  for (const el of inerted) el.setAttribute('inert', '');
+}
+
 /** 弹层挂载时入栈（幂等：同一元素重复挂载不会重复入栈）。 */
 export function registerModal(el: HTMLElement | null) {
   if (!el) return;
   const i = modalStack.indexOf(el);
   if (i >= 0) modalStack.splice(i, 1);
   modalStack.push(el);
+  syncInert();
 }
 
-/** 弹层卸载时出栈。 */
+/**
+ * 弹层卸载时出栈。
+ *
+ * §4.193 注意：React 在卸载时**先把 ref 置 null 再跑 effect cleanup**，所以这里
+ * 经常收到 `null`；而栈里留着的那个元素此时也已 `isConnected === false`。因此
+ * 不能「null 就直接 return」，否则栈永远清不掉、背景永久停在被 inert 的状态。
+ * 改为先剔掉所有已脱离文档的节点，再重算隔离。
+ */
 export function unregisterModal(el: HTMLElement | null) {
-  if (!el) return;
-  const i = modalStack.indexOf(el);
-  if (i >= 0) modalStack.splice(i, 1);
+  if (el) {
+    const i = modalStack.indexOf(el);
+    if (i >= 0) modalStack.splice(i, 1);
+  }
+  for (let i = modalStack.length - 1; i >= 0; i--) {
+    if (!modalStack[i]?.isConnected) modalStack.splice(i, 1);
+  }
+  syncInert();
 }
 
 /** 当前最上层弹层的面板元素；没有则返回 null。已卸载的残留节点会被跳过。 */
