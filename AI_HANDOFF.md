@@ -22747,6 +22747,174 @@ npm run build      2257 modules / 7.82s
 - **`browser.press` 没有 `modifiers` 参数**（只接受 `tabID` / `key`），无法直接测 Shift+Tab 反向循环；反向循环只能靠阅读代码 + 逻辑推演，正向循环用真 Tab 验。
 - **`await wait: 0;` 这种笔误会让 `browser.evaluate` 抛 `SyntaxError: Unexpected token ':'`**，报错发生在整段脚本编译期，和真实逻辑无关。
 
+### 4.182 形态切换器与时间窗口按钮的可点区域只有 20×16.4（Lighthouse target-size 失败）
+
+§4.178 验的是「焦点环够不够亮」，§4.181 验的是「键盘焦点会不会丢」。这一节第一次把 Lighthouse 拉进来跑，换一个以前没用过的视角：**可点区域的实际尺寸**。审计出一项 AA 级失败，挖下去发现是两条 `cqi` 规则叠出来的老账。
+
+#### 4.182.1 第一次跑 Lighthouse：accessibility 0.98，唯一 AA 失败是 target-size
+
+```js
+tools.browser.lighthouse({ tabID })
+```
+
+```js
+SCORES: accessibility=0.98  best-practices=1  seo=0.6
+
+未通过（4 条）：
+  heading-order      0   axe 最佳实践，非 WCAG 失败
+  target-size        0   ← ★ 唯一 AA 级可修项
+  meta-description   0   桌面 Tauri 应用，无 SEO 需求 → 不修
+  robots-txt         0   同上 → 不修
+```
+
+`target-size` 的三条命中全部指向同一个控件：
+
+```js
+header.rg-mhead > div.rg-actions > div.no-drag > button.grid  「条形」 20 x 16  (left 617, top 612)
+header.rg-mhead > div.rg-actions > div.no-drag > button.grid  「柱状」 20 x 16  (left 637)
+header.rg-mhead > div.rg-actions > div.no-drag > button.grid  「环形」 20 x 16  (left 657)
+```
+
+就是 `components/overview/ModuleViews.tsx` 的 `ViewModeSwitch`（明细 / 条形 / 柱状 / 环形 / 折线五个图标按钮，`title` 与 `aria-label` 都齐全，声明尺寸是 `h-[22px] w-[24px]`），在 238px 宽的卡里实测只有 20.2 × 16.4。
+
+#### 4.182.2 根因：两层各减一次，内容盒只剩 16.4px
+
+`pages/Overview.tsx` 的 `useGridStyles` 里，操作区高度是固定的：
+
+```css
+.rg-dash .rg-actions { --rg-ctl-h: 22px; }
+```
+
+外层容器（`ModuleViews` 的 `div.no-drag`，`p-[2px]` + `border`）拿到 22px 高度后，内容盒是
+
+```
+22 − 2×2(padding) − 2×0.8(border) = 16.4px
+```
+
+而内层按钮是 `height: 100%` —— 填满内容盒，也就是 16.4px。这个 `100%` 本身是**对的**：§4.113 那轮把 `calc(100% - 4px)` 改成 `100%`，因为百分比高度解析的就是内容盒，再减一次是双重扣除（当时实测按钮只有 12px）。那次修对了「填满」，但没接着问一句「填满之后还剩多少」。
+
+宽度更糟，用的是 `clamp(15px, 8.5cqi, 24px)`。238px 的卡里 `8.5cqi ≈ 20.2px`，比声明值小。
+
+于是 `20.2 × 16.4`，两轴都不够 WCAG 2.5.8 的 24×24。
+
+顺带发现同一个选择器在同一个作用域里被声明了两次：
+
+```css
+.rg-dash .rg-actions > .no-drag > button { width: clamp(15px, 8.5cqi, 24px); height: clamp(15px, 8.5cqi, 24px); }
+/* …… 50 行之后 …… */
+.rg-dash .rg-actions > .no-drag > button { height: 100%;             width: clamp(15px, 8.5cqi, 24px); }
+```
+
+后一条把 width、height 全覆盖了，**前一条是完整的死代码**。
+
+#### 4.182.3 修法：不动 `--rg-ctl-h`，只补命中区
+
+第一反应是把 `--rg-ctl-h` 从 22 提到 24。放弃，两个理由：
+
+1. 14 张卡的头高会整体 +2px，正文起点全部下移，是一处纯视觉回归；
+2. 提了也只有 `24 − 4 − 1.6 = 18.4px`，**仍然不够 24**。治不了根。
+
+真正的根是「内容盒永远比外框少 5.6px」，所以外框高度怎么调都补不出 24px 的按钮。改成补命中区：
+
+```css
+/* 删掉那条被覆盖的死规则 */
+
+/* §4.182：宽度从 clamp(15px, 8.5cqi, 24px) 改成固定 24px */
+.rg-dash .rg-actions > .no-drag > button {
+  height: 100%;
+  width: 24px;
+}
+
+/* §4.182：命中区垂直外扩 4px，视觉尺寸不动 */
+.rg-dash .rg-actions > .no-drag > button,
+.rg-dash .rg-actions .rg-seg > button {
+  position: relative;
+}
+.rg-dash .rg-actions > .no-drag > button::after,
+.rg-dash .rg-actions .rg-seg > button::after {
+  content: '';
+  position: absolute;
+  inset: -4px 0;
+  border-radius: inherit;
+}
+```
+
+几个安全性的前提都量过了：
+
+- **宽度改固定 24px 会不会挤爆窄卡？** 不会。`@container (max-width: 230px)` 会把整个 `.no-drag` 收掉（`display: none`），所以最窄能显示切换器的卡是 231px；内容宽 231 − 24 = 207px，五个按钮 `5×24 + 4(padding) + 1.6(边框) = 125.6px`，还余 81px。
+- **只做垂直外扩会不会与兄弟按钮重叠？** 不会。五个按钮水平相邻、垂直方向没有兄弟，竖向扩张不产生交叠。宽度方向一点没扩。
+- **伪元素会不会被裁掉？** 不会。`.no-drag` 与 `.rg-actions` 实测 computed `overflow` 都是 `visible`。
+- **`.rg-seg`（15m/30m/60m）为什么一起修？** 它内部按钮同样是 `height: 100%` 的 16.4px，同一病灶，只是 Lighthouse 因为「相邻目标圆心距 ≥24」的间距豁免没判它失败。一起补上，不留半修。
+- **图标按钮（移除 / 复制 / 铅笔）为什么不一起改？** `.rg-actions > button` 有 `overflow: hidden`（文字按钮的省略号要用），伪元素会被裁掉，得改成 `overflow: visible` 再单独处理文字溢出，改动面大得多；而它们 Lighthouse 全部通过（间距豁免），没有实测缺陷支撑。
+
+#### 4.182.4 改后实测
+
+`browser.reload` 后（871×678）：
+
+```js
+// 尺寸与伪元素
+明细/条形/柱状/环形/折线   24 × 16.4   position: relative   ::after inset -4px 0px   ::after height 24.4px
+                           （590 / 339 / 289 / 239 各种卡宽下完全一致 —— 宽度不再随 cqi 缩）
+15m/30m/60m              36.6~37 × 16.4   position: relative   ::after height 24.4px
+
+// 命中区实测（elementFromPoint 沿垂直方向逐 px 探测）
+no-drag 按钮  中心 c，cy ±12.5 仍命中按钮，cy ±12.5 之外才落到 HEADER  → 命中高 ≥ 24
+rg-seg 按钮   中心上方 13px、下方 11px 都命中                        → 命中高 24
+```
+
+伪元素的 `height: 24.4px` 是 `16.4 + 4 + 4`，配合 `24px` 的固定宽度，两轴都过了 24。
+
+顺带复扫了 14 块卡的操作区是否被撑出卡外（`element.right − card.right`，跳过 `position: absolute/fixed` 与 `display: none`）：
+
+```
+14 块卡 overflow 全部 0，.rg-actions 的 scrollWidth − clientWidth 全部 0
+```
+
+点击验证：点「折线」→ 该按钮变 `bg-surface`（`rgb(255,255,255)`）、原「柱状」取消高亮，形态切换功能正常。
+
+Lighthouse 复跑：
+
+```
+accessibility 0.98（分数没变，因为剩下的都是不该修的项）
+failures: heading-order / meta-description / robots-txt
+target-size 已消失 ✅
+```
+
+`heading-order` 的命中是 `div.apple-card > div.relative > div.min-w-[110px] > h3.flex`（「控制总览」）。全站标题层级实测：
+
+```
+运行概览 H1 + H3×14
+其余 7 页只有 H1
+监控与流水 H1 + H3×2   签到中心 H1 + H3×3   代理出口池 H1 + H3×2   设置与调试 H1 + H3×6
+源码统计：h1=13  h2=2（都在 Subscriptions 弹层）  h3=32  h4=4（InspectorDrawer）  h5=0
+```
+
+全站只有 `h1 → h3`，从不出现 h2。这是结构性跳级，但 axe 把它归为 best-practice 而非 WCAG 失败，且改 level 会牵动 `.rg-dash .rg-mhead h3` 选择器（`pages/Overview.tsx` L440）和 32 处 h3 的样式与语义。**判定：不修，记在这里备查。**
+
+#### 4.182.5 门禁与构建
+
+```
+npx tsc --noEmit   exit 0
+chkbt.py           css block lines 77..963 / issues 0 / total lines 1731（旧 1710，+21 行）
+chkcss.py          index.css 2868 行 / 135311 B / braces 283=283 / unclosed 0 / depth>3: 0
+                   （index.css 本轮未动）
+npm run build      2257 modules / 7.25s
+                   dist/assets/index-CjlSRKQD.css 99.53 kB（未变）
+                   dist/assets/index-CS8Ftp5H.js 410.65 kB（上版 index-FegqYMb9 / 409.78，+0.87 kB）
+                   charts-MsGQ6f4i 449.09 / grid-DF1d5gB5 211.66 / icons-CSwAANmv 42.51 / react-DTtNQ85Q 0.06
+```
+
+CSS 文件没变、JS 涨了 0.87 kB —— 规则写在 `Overview.tsx` 的模板字符串里注入 `<style>`，归 JS chunk。
+
+#### 4.182.6 本节踩的坑
+
+- **写 § 注释进 CSS 模板字符串会把 TS 编译炸掉。** 第一次改完 `npx tsc` 报 `TS1109 / TS1005 / TS1351` 共 8 条，原因是我在 CSS 注释里写了反引号包起来的 `clamp(15px, 8.5cqi, 24px)` —— 这个 `<style>` 是 **JS 模板字符串**，反引号在里面是字符串结束符，后面的 CSS 全被当成 JS 表达式。同理 `${` 也会被当插值。**CSS 注释里不要出现反引号和 `${`。**（这条之前记在 `execute` 的约束里，其实同样适用于源码里的模板字符串。）
+- **同选择器声明两次，后面的静默覆盖前面的，是这类「改了没生效」的经典来源。** 这次是先用 grep 找到 `.no-drag > button` 出现 4 次才发现有两条同作用域规则；只看渲染结果永远看不出「有一条是死的」。
+- **`height: 100%` 填满内容盒是对的，但要接着算「内容盒到底多大」。** 上一轮把 `calc(100% - 4px)` 改成 `100%` 修对了双重扣除，却让按钮停在 16.4px 而无人察觉 —— 修「填满」和修「够大」是两件事。
+- **`--rg-ctl-h` 不是唯一可调旋钮。** 想增大内部按钮，抬外框高度会牵动整行布局且收益不足（22→24 只补到 18.4）；用 `::after` 扩命中区，视觉零改动，是更精确的工具。
+- **Lighthouse 的 `target-size` 依赖「间距豁免」，不会把所有小按钮都报出来。** 15m/30m/60m、图标按钮都是 16.4 或 22 高，但因为相邻目标圆心距 ≥24 而通过。**不要拿「Lighthouse 没报」当作「没有缺陷」**——这次是靠人工量全站按钮尺寸才把 `.rg-seg` 一起找出来的。
+- **`browser.lighthouse` 只接受 `tabID`，不接受 `categories`。** 传了会报 Invalid arguments，全量跑一遍就够了。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
