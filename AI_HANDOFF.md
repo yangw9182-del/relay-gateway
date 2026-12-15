@@ -23047,6 +23047,180 @@ CSS 只涨了 0.02 kB：两条声明换掉了原来的两条，剩下的都是�
 - **同一份样式要在八套主题下都成立，就不能用固定色**。这套主题的底色亮度跨 9~94，任何固定灰都会在某几套上撞成背景色；跟着 `--c-*` 变量走才是唯一稳的写法。
 - **「注释写了达标」不等于达标**。这条注释在那里放了很久，没人算过。凡是注释里出现「legible」「足够」「合规」这类断言，都值得用公式复核一次。
 
+### 4.184 占位符文字对比度：35 个输入框全部低于 WCAG AA（最差 2.43）
+
+§4.183 修的是滚动条 thumb —— 一个「非文本」控件。这一节接着同一把尺子量「文本」，对象是占位符。结论比滚动条更难看：**全站 35 个可见 `input` / `textarea` 的 `::placeholder` 没有一个过 AA**。
+
+#### 4.184.1 探针：先合成 alpha，再算比值
+
+占位符的颜色几乎永远带 alpha（浏览器默认给 0.54，Tailwind 的 `text-muted/70` 也是半透明），所以不能拿 `getComputedStyle` 读到的颜色直接算对比度 —— 必须先把 alpha 合成到**真实底色**上。
+
+难点在「真实底色」：输入框自己通常是透明的（`bg-transparent` 或 `bg-elevated/60`），一路往上可能还有多层半透明容器，最后一层才是不透明的卡片或画布。探针的做法是：
+
+```js
+// 1. 从元素往上收集所有 alpha > 0 的 backgroundColor，遇到 a >= 0.999 停止
+// 2. 从最外层开始往下，逐层 over() 合成到根背景
+const over = (fg, bg, a) => [0,1,2].map(i => bg[i]*(1-a) + fg[i]*a);
+
+// 3. 占位符色同样先按 alpha 合成到底色，再算 WCAG 比值
+const pc = getComputedStyle(el, '::placeholder').color;   // rgb/rgba 都要吃
+```
+
+逐页翻完 12 页，改前的 35 行结果：
+
+```
+接入站点    目标分组 ID                        2.43   raw rgb(156,163,175)
+接入站点    粘贴含 https:// 的完整链接          2.43
+账号运维    搜站点、账号或尾号…                 2.45
+可用模型    过滤模型名                          2.54
+监控与流水  过滤站点或模型…                     2.45
+签到中心    搜索站点名                          2.45
+代理出口池  https://www.                       2.45
+代理出口池  外部程序完整路径                    2.43
+生态与账本  唯一 ID / 显示名称 / Markdown 提示词  2.43
+设置与调试  留空/名称/日限额/有效小时/允许组/
+            允许模型通配/条目名/待加密的值/
+            模型名/gpt-5.6-terra               2.45（共 11 个）
+TitleBar    快速定位站点 / 模型…                3.59   raw rgba(102,102,110,0.8)
+调用历史    模型（模糊）/ 账号·站点·备注         2.97   raw rgba(102,102,110,0.7)
+```
+
+**35/35 不及格，最差 2.43，最好的也只有 3.59。** 占位符是「用来读的文本」，WCAG 1.4.3 要求 4.5:1（AA 正常字号）—— 它不是装饰，是「这个框该填什么」的唯一说明。
+
+#### 4.184.2 两类根因，同一个洞
+
+第一类（31 处）：**根本没写任何 placeholder 工具类**。Tailwind 的 preflight 里带着
+
+```css
+input::placeholder, textarea::placeholder { color: theme(colors.gray.400) }
+```
+
+也就是 `rgb(156, 163, 175)`。把这个灰叠到八套主题的三种底色上算比值：
+
+```
+             canvas  surface   elevated
+porcelain     2.27    2.54      2.43
+graphite      2.11    2.43      2.29      ← 最差
+sakura        2.23    2.54      2.35
+sand          2.14    2.50      2.32
+nord          4.92    3.96      3.40
+obsidian      7.84    7.11      6.38
+midnight      7.74    6.82      5.91
+forest        7.56    6.41      5.38
+```
+
+浅色四套全在 2.1~2.5，暗色三套反而 5.4~7.8 —— **一个固定灰不可能同时服务亮度跨 9~94 的八套底色**。这是 §4.183 那个结论的重演：跨主题的样式必须跟着 `--c-*` 变量走。
+
+第二类（4 处）：`placeholder:text-muted/70` / `/80`（`pages/CallHistory.tsx` 两处、`components/TitleBar.tsx` 一处）。色相选对了，但 alpha 又把它冲淡回去 —— 实测 2.97 / 3.59。
+
+#### 4.184.3 反解：没有哪个 alpha 能救
+
+拿正确的色（`--c-muted`）反解「最小需要多少 alpha 才能到 4.5」，对八主题 × 三底色的最坏组合取样：
+
+```
+alpha 0.70 → 2.84   FAIL
+      0.75 → 3.11   FAIL
+      0.80 → 3.40   FAIL
+      0.85 → 3.75   FAIL
+      0.88 → 3.97   FAIL
+      0.90 → 4.13   FAIL
+      0.92 → 4.32   FAIL
+      0.95 → 4.58   PASS
+      1.00 → 5.08   PASS
+```
+
+满档 `--c-muted` 在八主题 × 三底色的矩阵里全部 5.08~8.01，一次全过：
+
+```
+porcelain 5.08/5.69/5.44   graphite 5.31/6.12/5.76
+obsidian  7.76/7.04/6.32   midnight 7.67/6.75/5.85
+forest    8.01/6.80/5.70   sakura   5.43/6.18/5.73
+sand      5.16/6.02/5.59   nord     7.79/6.28/5.38
+```
+
+所以答案是**满档 muted、不要 alpha**。0.95 虽然也能过，但只比阈值高 0.08，主题微调就会掉下去，不值得赌。
+
+#### 4.184.4 修法：一条 base 规则 + 删掉三处 utility
+
+**（1）`index.css` 的 `@layer base` 末尾**（在 §4.167 的按下反馈规则之后、该层的 `}` 之前）：
+
+```css
+input::placeholder,
+textarea::placeholder {
+  color: rgb(var(--c-muted));
+  opacity: 1;
+}
+```
+
+`opacity: 1` 必须显式写 —— Firefox 默认把占位符透明度打到 0.54，不写就会在 Firefox 里凭空再降一档。
+
+**（2）`pages/CallHistory.tsx` 两处删掉 ` placeholder:text-muted/70`**，**`components/TitleBar.tsx` 一处删掉 ` placeholder:text-muted/80`**。utilities 层永远盖过 base 层，不删这两类写法，上面的新规则对它们无效。
+
+`components/CommandPalette.tsx` 的 `placeholder:text-muted`（满档）没动 —— 它本来就合规。
+
+#### 4.184.5 `:where()` 会把特异性归零，反而输给 preflight
+
+第一版写的是：
+
+```css
+:where(input, textarea)::placeholder { color: rgb(var(--c-muted)); opacity: 1; }
+```
+
+reload 后读计算样式，仍然是 `rgb(156, 163, 175)` —— **完全没生效**。
+
+原因：preflight 自己的选择器是 `input::placeholder, textarea::placeholder`，特异性 **0-0-1**；`where()` 的定义就是「内部选择器权重归零」，所以 `:where(input, textarea)::placeholder` 是 **0-0-0**。0-0-0 永远输给 0-0-1，跟源码顺序无关。
+
+改成同款 `input::placeholder, textarea::placeholder`（同样是 0-0-1），靠「在 base 层内、preflight 之后」的源码顺序取胜。**写覆盖规则时，先确认被覆盖的那条规则的特异性是多少，再决定要不要用 `:where()`。**
+
+#### 4.184.6 改后实测
+
+**12 页 35 行全过**：
+
+```
+rows 35   worst 5.44 @ 接入站点 目标分组 ID   fails(<4.5) 0
+raw 全部统一 rgb(102, 102, 110)（porcelain muted）
+逐行 5.44 ~ 5.69
+```
+
+**八主题真实点选**（Settings 页点主题卡，每次等 2s 再采，11 个输入框）：
+
+```
+雅白云母 porcelain  min 5.50  max 5.50  raw rgb(102,102,110)
+石墨轻雾 graphite   min 5.85  max 5.85  raw rgb(82,96,116)
+深邃炭黑 obsidian   min 6.54  max 6.62  raw rgb(161,161,170)
+暗夜极光 midnight   min 6.08  max 6.24  raw rgb(148,163,184)
+墨韵松林 forest     min 5.99  max 6.24  raw rgb(141,175,159)
+樱雾晨光 sakura     min 5.76  max 5.84  raw rgb(114,91,100)
+戈壁暖沙 sand       min 5.64  max 5.69  raw rgb(108,96,81)
+北境冷杉 nord       min 5.63  max 5.75  raw rgb(196,205,219)
+```
+
+八套主题的 raw 色各不相同，正是 `--c-muted` 跟着主题走的结果。
+
+#### 4.184.7 门禁与构建
+
+```
+npx tsc --noEmit   exit 0
+chkbt.py           css block lines 77..963 / issues 0 / total lines 1731（未动 tsx）
+chkcss.py          index.css 2933 行 / 139430 B / braces 284=284 / unclosed 0 / depth>3: 0
+                   （改前 2885 行 / 136577 B / braces 283=283）
+npm run build      2257 modules / 5.83s
+                   dist/assets/index-CCDgmTll.css  99.41 kB (gzip 18.17) ← 原 DDXbT4cb / 99.55
+                   dist/assets/index-I7gkxMWY.js  410.57 kB (gzip 127.61) ← 原 DJNs9jyH / 410.65
+```
+
+CSS 反而小了 0.14 kB、JS 小了 0.08 kB —— 因为删掉的三处 `placeholder:text-muted/70|80` 是 Tailwind 生成的具体规则，而新增的 base 规则只有一条且用变量。**删 utility 比加规则更省字节。**
+
+#### 4.184.8 本节踩过的坑
+
+- **占位符颜色基本都带 alpha**，直接拿 `getComputedStyle` 的色算对比度会得出偏乐观的结果。必须先 `over()` 合成到真实底色。
+- **`getComputedStyle(el, '::placeholder')` 是能读的**，但 FireFox / Safari 对返回值格式有差异（有时返回 `rgba(...)`，有时裁剪小数）；解析时把 3 段 / 4 段都吃上。
+- **底色要一路上溯到第一个不透明层**。输入框自己 `bg-transparent`，父级 `bg-elevated/60`，再往上是 `apple-card`（不透明白）—— 只取直接父级会算出偏深或偏浅的假值。
+- **切主题后必须等 ≥1800ms 再采祖先底色**。第一次采 sakura 时读到 `min 1.02`，是因为祖先背景还停在 forest→sakura 过渡中间态 `rgb(80,100,92)`，其余 10 项都 5.85。等足时间后一致。
+- **点第 N 张主题卡后，`html.dataset.theme` 还是第 N-1 个**。DOM 更新滞后一拍，所以要「点完 → 读 `dataset.theme` → 校验是否等于目标值」，不能按点击顺序假设当前主题。
+- **`chkbt.py` 与 `chkcss.py` 的 `issues 0` 不是同一个东西**：`chkbt.py` 才有 issues 行，`chkcss.py` 只输出行数 / 字节 / 括号 / 深度，退出码 0 即正常。两个脚本一起跑时容易把输出看错行。
+- **`@layer base` 里新增规则要放在该层的末尾**，一旦放到 `@layer components` 之后，utils 层和 components 层的规则会按层序覆盖它。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
