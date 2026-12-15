@@ -630,8 +630,14 @@ function useGridStyles() {
 }
 
 /* 网格最小列宽也随容器走：窄卡两列、宽卡三列，但列宽本身是渐变的，不会整块跳档 */
+/* §4.174：下限 88 → 48px。88px 是按 960 窗口（卡 218px）标定的，871 主窗口下
+   checkinCal 在 minW=4 只有 189px，正文 169px —— 88+88+8 塞不进去，auto-fit 直接
+   掉成 1 列 × 2 行，「今日入账 / 普通余额」两块上下叠起来，正文自然高涨 55px，
+   minH=12 的卡底部被整个切掉（实测 .rg-mbody 溢出 55px）。
+   降到 48px 后 189px 仍是 2 列（实测 69.2 + 69.2），两块并排、量到的文本零截断；
+   289px 以上 26cqi 就已经大于 48，宽度行为与旧值完全一致，宽卡不受影响。 */
 .rg-dash .rg-grid-fit-sm {
-  grid-template-columns: repeat(auto-fit, minmax(clamp(88px, 26cqi, 116px), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(clamp(48px, 26cqi, 116px), 1fr));
 }
 .rg-dash .rg-grid-fit-md {
   grid-template-columns: repeat(auto-fit, minmax(clamp(112px, 34cqi, 148px), 1fr));
@@ -751,6 +757,46 @@ function useGridStyles() {
   .rg-dash .kpi-grid .rg-fluid-den {
     display: none;
   }
+}
+/* §4.174：数字在**真正窄卡**里才降档。
+   132px 这一档不能顺带降字号：871 主窗口的默认 12 列单卡就是 105.8px，
+   它也会落进 132px 区间 —— 一并降档等于把 §4.84「大数字」的层次整个抹平，
+   界面又回到「五个灰底小字块」。所以字号只对 86px 以下生效：
+     871 主窗 minW=8 → 卡 65.6px、正文 43.6px：18px 的「9,999」要 48.1px，
+       切掉最后半个字；15px 后 41.4px 刚好装下。
+     960 窗 minW=8 → 卡 77.4px、正文 55.4px：18px 的「12.3 万」要 61.3px 差 6px，
+       15px 后 51.6px 装下。
+     1340 窗 minW=8 → 卡 127.6px、正文 105.6px：不触发，仍是 18px，
+       「1,234 万」100px 也装得下（这条正是 132px 档不能降档的证据）。
+   与 10.5px 的标签仍保持 1.43 倍层次，不会被读成两个同级小字。 */
+/* §4.174：数字在**真正窄卡**里才降档。
+   132px 那一档不能顺带降字号：871 主窗口的默认 12 列单卡就是 105.8px，
+   它也会落进 132px 区间 —— 一并降档等于把 §4.84「大数字」的层次整个抹平，
+   界面又回到「五个灰底小字块」。所以字号只对**正文极窄**的卡生效。
+
+   阈值必须按**正文宽**算，不是卡宽：inline-size 容器查询量的是内容盒，
+   卡 105.8px 的正文是 83.8px。最初把阈值写成 86px，结果连默认 12 列都命中，
+   实测 8/10/12 三档全是 15px（默认观感直接被改坏）—— 容器查询最容易踩的坑。
+   现在按正文宽分档，各宽度实测（15px 下墨迹：9,999 = 38.2px、12.3 万 = 48.8px、
+   1,234 万 = 57.5px；18px 下：48.1 / 61.3 / —）：
+     871 主窗 minW=9  卡 80 / 正文 58.0 → 命中：18px「9,999」48.1 装得下，
+       但「12.3 万」61.3 差 3px；15px 下 48.8 装下。
+     960 窗 minW=9    卡 99 / 正文 71.3 → 不命中：18px「12.3 万」61.3 装得下。
+     871 主窗 w=10    卡 85.7 / 正文 63.7 → 不命中（同上，18px 够）。
+     1340 窗默认 12 列 卡 105.8 / 正文 83.8 → 不命中，「1,234 万」100px 也装得下。
+   60px 落在「58.0 命中、63.7 不命中」之间。
+   15px 与 10.5px 的标签仍保持 1.43 倍层次，不会被读成两个同级小字。 */
+@container (max-width: 60px) {
+  .rg-dash .kpi-grid .rg-fluid-num {
+    font-size: 15px;
+  }
+}
+/* ellipsis 常驻兜底（不改变任何现有观感，只在真溢出时生效）：
+   fmtCompact 超过「万」的 6 位数（如「1,234 万」100px）在默认窄窗里仍可能超出
+   正文宽度，以前是靠卡片 overflow-hidden 硬切出半个字形，现在是省略号。 */
+.rg-dash .kpi-grid .rg-fluid-num {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 @container (max-width: 92px) {
   .rg-dash .kpi-grid .rg-fluid-hint {
