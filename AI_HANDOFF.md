@@ -25056,6 +25056,125 @@ npm run build   6.46s
 - **不在组件里的同类按钮要单独查。** `Pool.tsx` 与 `Checkin.tsx` 的手写「重试」不在 `ErrorState` 内，只看组件会漏掉。审计时应按可访问名统计全页按钮，而不是只看某一个组件的调用点。
 - **写含 `${}` 的 JSX 模板串后必须读回文件核对。** `edit` 工具的回显会骗人：上一节落盘时曾变成 `\${ep.m}` 并多出一个 `}`，`tsc` 报 8 个语法错。本轮落盘后用 python 数 `chr(92)+chr(36)` 为 0、`${desc}` 出现 1 次，才确认干净。
 
+### 4.197 命令面板少了两页：调用历史与生态与账本在 Ctrl+K 里根本到不了
+
+侧栏有 12 个入口，命令面板只认 10 个。这一节补上缺的两行。
+
+#### 4.197.1 探针：18 项里 10 个 View，搜不到的两个页面
+
+按 `Ctrl+K` 打开面板，数按钮：
+
+```
+total: 18
+视图项 10 个：运行概览 / 接入站点 / 账号运维 / 登录反代（WorkBuddy / Trae / 鹊） /
+              接入客户端 / 可用模型 / 监控与流水 / 签到中心 / 代理出口池 / 设置与调试
+其它  8 个：进入置顶悬浮窗模式 Window / 重新加载配置 Run / 拉取新出口 IP Run /
+            测速 300 个出口 Run / 全部换新出口 Run / 重置冷却与黑名单 Run /
+            轮换外观主题 Theme / 设置入口密钥 Auth
+```
+
+在输入框里输入关键词（受控组件，必须用原生 setter 写值）：
+
+```js
+const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+setter.call(input, q);
+input.dispatchEvent(new Event('input', { bubbles: true }));
+```
+
+```
+q='调用历史'  →  ["在接入站点中搜索「调用历史」Search"]                ← 没有视图项
+q='生态'      →  ["在接入站点中搜索「生态」Search"]                    ← 没有视图项
+q='签到'      →  ["签到中心View", "在接入站点中搜索「签到」Search"]     ← 对照组
+```
+
+第三条是关键的对照。它说明面板的匹配逻辑没问题 —— 关键词同时命中了一个 View 条目和那个「在接入站点中搜索」的兜底行。前两条只有兜底行，意味着**表里根本没有这两项**。
+
+兜底行点下去是什么？切到「接入站点」页并把关键词填进该页的搜索框。也就是说搜「调用历史」的结果是：跳去接入站点、搜一个叫「调用历史」的站点名，然后大概率空列表。这不是「跳转到调用历史」的弱化版，是另一回事。
+
+#### 4.197.2 根因：命令表与侧栏的清单不同步
+
+`App.tsx` L405-427 的 `paletteCommands`：
+
+```ts
+{ title: '运行概览', tag: 'View', run: () => selectView('overview') },
+{ title: '接入站点', tag: 'View', run: () => selectView('groups') },
+{ title: '账号运维', tag: 'View', run: () => selectView('accounts') },
+{ title: '登录反代（WorkBuddy / Trae / 鹊）', tag: 'View', run: () => selectView('subscriptions') },
+{ title: '接入客户端', tag: 'View', run: () => selectView('clients') },
+{ title: '可用模型', tag: 'View', run: () => selectView('models') },
+{ title: '监控与流水', tag: 'View', run: () => selectView('logs') },
+{ title: '签到中心', tag: 'View', run: () => selectView('checkin') },
+{ title: '代理出口池', tag: 'View', run: () => selectView('pool') },
+{ title: '设置与调试', tag: 'View', run: () => selectView('settings') },
+```
+
+而 `components/Sidebar.tsx` L45-70 的 `GROUPS` 是 12 项，多出来的正是 `callhistory` 与 `ecosystem`（三组依次是「控制中心」「资源与签到」「系统」）。
+
+这两页确实存在且已接线：`App.tsx` L563 `view === 'callhistory' && <CallHistoryPage .../>`、L573 `view === 'ecosystem' && <EcosystemPage .../>`。既然 `selectView` 能切，命令表里就只是漏了行。
+
+当时全站能进这两页的路径只有两条：侧栏，以及首页两块卡片上的快捷按钮（`ExtraModules.tsx` L247 / L488 的 `onNavigate('callhistory')` / `onNavigate('ecosystem')`）。命令面板 —— 这个专门用来「不打鼠标跳到任意视图」的入口 —— 反倒到不了。
+
+#### 4.197.3 改动
+
+```ts
+      { title: '代理出口池', tag: 'View', run: () => selectView('pool') },
+      /* §4.197：这两页原来只能在侧栏点到。…… */
+      { title: '调用历史', tag: 'View', run: () => selectView('callhistory') },
+      { title: '生态与账本', tag: 'View', run: () => selectView('ecosystem') },
+      { title: '设置与调试', tag: 'View', run: () => selectView('settings') },
+```
+
+位置刻意对齐侧栏顺序：调用历史排在签到中心之前，生态与账本排在代理出口池之后。这样「输关键词看到的东西」和「扫侧栏看到的东西」是同一个顺序，不会出现「面板里在前面、侧栏里在后面」的错位感。
+
+`useMemo` 依赖不用动 —— `selectView` 早就在 `[askKey, cycleTheme, miniMode, runAction, selectView, switchMiniMode]` 里。
+
+#### 4.197.4 实测
+
+```
+reload 3600ms → dispatch Control+k
+total: 20   viewCount: 12
+views: 运行概览 / 接入站点 / 账号运维 / 登录反代（WorkBuddy / Trae / 鹊） /
+       接入客户端 / 可用模型 / 监控与流水 / 签到中心 / 代理出口池 /
+       调用历史 / 生态与账本 / 设置与调试
+others: 8 项不变
+```
+
+搜索：
+
+```
+q='调用历史'  →  ["调用历史View", "在接入站点中搜索「调用历史」Search"]
+q='生态'      →  ["生态与账本View", "在接入站点中搜索「生态」Search"]
+q='签到'      →  ["签到中心View", "在接入站点中搜索「签到」Search"]
+```
+
+兜底行还在，这是对的 —— 它服务于「搜站点名」的场景，与「跳到某页」不冲突，两者并列反而更好用。
+
+点进去：
+
+```
+点「调用历史View」   → 面板关闭，main 标题读出「调用历史」
+点「生态与账本View」 → 面板关闭，main 标题读出「生态与账本」
+```
+
+#### 4.197.5 门禁与构建
+
+```
+chkcss.py   index.css 3042 行 / 145917 B / braces 286=286 / unclosed 0   （未改 CSS）
+chkbt.py    issues 0 / total lines 1922
+npx tsc     exit 0
+npm run build   6.32s
+  index-BrITfwOY.css   100802 B   ← 与上轮逐字节相同
+  index-tmr_9LgB.js    415.88 kB (gzip 129.59)   ← 上轮 index-DQ0VkJhW.js 415.78
+```
+
+#### 4.197.6 踩坑
+
+- **`browser.press({ key: 'Control+k' })` 会失败**。报 `Input target changed or could not be verified` —— 扩展 UI 抢走了焦点，按键送不到页面。可靠做法是 `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', code: 'KeyK', ctrlKey: true, bubbles: true, cancelable: true }))`。代码里读的是 `e.key === 'k' && (e.metaKey || e.ctrlKey)`，所以这样派发能进同一条分支。
+- **命令面板的搜索框是受控组件**，直接 `input.value = q` 改不动。必须先拿 `HTMLInputElement.prototype` 上的原生 setter 再派发 `input` 事件，否则 React 的 onChange 不触发、列表不更新。
+- **frameID 会变**。上一轮主 frame 是 `444692952DF735A35A27AB6594799A4E`，本轮 reload 后变成 `4030EF41C2BFDAA9D6A393650AA0DC3D`；拿旧 ID 调 `browser.evaluate` 直接报 `Frame is unavailable`。每次 reload 后用 `browser.frames({ tabID })` 重取。
+- **「有兜底搜索行」会掩盖漏项**。做入口审计时不能只看「搜关键词有没有结果」，要看结果的 `tag`：`Search` 是兜底行、`View` 才是真跳转。只数总数会漏掉这类缺陷 —— 18 项看着挺全，实际少了六分之一的功能面。
+- **审计入口完整性要拿两个清单对撞**：侧栏 `GROUPS` 与 `paletteCommands` 各自是一份手写表，没有任何东西保证它们同步。这类缺陷不会报错、不会崩，只会让某些页面悄悄变得只有鼠标能到。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
