@@ -2234,6 +2234,42 @@ html[data-fx='on']
   will-change: auto;
 }
 
+/* §4.158：视口外的「装饰循环动画」第二类 —— 边框流光 / 流光扫过 / Hero 呼吸环。
+ *
+ * §4.153 停了呼吸环（`.fx-body::after` / `.apple-card::after`），§4.157 停了极光
+ * （`.fx-aurora > span`）。但同一个 `.fx-body` 里还挂着两团装饰：
+ *   - `.fx-borderBeam` 的 `.fx-deco::before` → `fxBeam 4.5s infinite`
+ *   - `.fx-shimmer`   的 `.fx-deco::after`  → `fxShimmer 5.5s infinite`
+ * 它们都是「宽 240% / 55% 的移动渐变」，`transform` 每帧推进，各自占一层合成。
+ * Hero 卡片另有一条 `.rg-hero-card::after`（`rgHeroBreath 8s infinite`），
+ * 它跟首页其余卡的 `.fx-body::after` 是两套宿主，§4.153 那条（`.fx-body::after`）
+ * 对 Hero 是 `content: none`（§4.147 让路规则），所以 Hero 的环一直没被停过。
+ *
+ * 实测（1340×860，首页滚到最底部，`data-fx-idle` 已生效）：
+ *   极光 paused ×5 ✅ / 呼吸环 paused ×5 ✅
+ *   但仍有 14 条在视口上方 750~1530px 处 running：fxBeam ×7 + fxShimmer ×7
+ *   加 1 条 `.rg-hero-card::after`（top -1524，宿主 `data-fx-idle='1'` 却照样呼吸）
+ * 全部是纯装饰，用户一帧都看不到。
+ *
+ * 处理仍与 §4.153 / §4.157 一致：`paused` 定格相位（滚回来续跑，不重跳），
+ * `will-change: auto` 归还合成层。特异性 (0,3,1) 压过
+ * `.fx-borderBeam .fx-deco::before` (0,2,1)、`.fx-shimmer .fx-deco::after` (0,2,1)
+ * 与 `.rg-hero-card::after` (0,1,1)。
+ *
+ * 仍然不动 `.rg-orb-ping` 与 `.animate-pulse`：它们是「连接中 / 有活动」的
+ * 状态指示器，屏外冻住再滚回来会被读成卡死（§4.157 已定过这条）。
+ */
+.fx-body[data-fx-idle='1'] .fx-deco::before,
+.fx-body[data-fx-idle='1'] .fx-deco::after {
+  animation-play-state: paused;
+  will-change: auto;
+}
+
+.fx-body[data-fx-idle='1'] .rg-hero-card::after {
+  animation-play-state: paused;
+  will-change: auto;
+}
+
 .rg-hero-card .fx-aurora {
   opacity: 1;
 }
