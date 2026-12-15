@@ -26433,6 +26433,89 @@ rg-adv-panel   collapsed  aria-expanded=false  rows 0px       h 0     inert true
 - **`id` 要挂在真正变形的那个元素上。** 折叠结构常见三层（外层 grid / 中层 overflow-hidden / 内层内容），只有外层的高度会变。挂错层的症状是「引用明明存在，读屏器却读出一块和按钮无关的区域」。
 - **同一交互在不同页面用不同完备度，比缺属性更难发现。** 单看设置页，`aria-expanded` 有值、能开能合，看不出问题；把三列属性横向排在一起，才看出五处里有两处是孤立的。
 
+### 4.208 复选框的焦点环画在了 1×1 的 sr-only input 上
+
+`AppleCheckbox` 是「1×1 的 `sr-only` input + 16×16 视觉方块 + 文字」三件套，整条包在 `<label>` 里。全站通用焦点规则 `:where(button, [role='button'], a, input, select, textarea):focus-visible` 只认元素自身的选择器，于是焦点环被画在 input 自己的 1×1 盒上 —— 键盘用户看到的不是「勾选框被框住」，而是一个小方块贴在勾选框的左上角。
+
+#### 4.208.1 探针：12 页扫「可聚焦但视觉隐藏」
+
+五类判据（`display:none` / `visibility:hidden` / 零高裁切 / `opacity:0` 且零高 / `inert`）扫完十二页，命中三组：
+
+| 命中 | 数量 | 判定 |
+|---|---|---|
+| 首页 `rg-hoverbtn` / `rg-navbtn` / `no-drag` | 33 | 假 —— `display:none` 会摘出 Tab 序列（窄卡 ≤360px 的收窄档，`pages/Overview.tsx` L503-507）；宽卡 `opacity:0` 悬停显形但**已带 `focus-visible` 可见化** |
+| 设置页「复制接口路径」 | 9 | 假 —— §4.206 的 `inert` 已治住，逐个 `focus()` 全部落空 |
+| **`sr-only` 复选框** | **11** | **真 —— 可聚焦，但焦点环错位** |
+
+#### 4.208.2 实测：环 7.4×7.4，视觉框 16×16
+
+签到中心「确认模式(只登录)」，dpr 1.25：
+
+```
+input 盒      x 267.8  y 227.5  w 1     h 1        ← sr-only 绝对定位
+ring 矩形     x 264.6  y 224.3  w 7.4   h 7.4      ← 2px 环 + 2px 偏移
+视觉勾选框     x 268.8  y 220    w 16    h 16
+文字          x 290.8  y 219    w 92    h 18
+label 盒      x 268.8  y 219    w 114   h 18
+```
+
+环确实与视觉框有重叠（`overlapWithVisualBox: true`），但只盖住左上角一小块：既不沿 16×16 方块的边、也不覆盖文字。`label` 与文字 span 在聚焦前后 `outline: none`，零变化。
+
+11 处分布：运行概览「只看失败」；接入站点「仅可用」「仅启用」；可用模型「仅有活号」「仅看精选」；调用历史「只看失败」；签到中心「确认模式(只登录)」「只看失败」「全平台活动扫描 (Qoder/CodeArts/WB)」「WorkBuddy 巡游 (Travel)」「WorkBuddy 盲盒抽奖」「WorkBuddy 成长任务」。
+
+`AppleCheckbox` 被 8 个文件复用（Checkin / CallHistory / Accounts / Controls / Models / AdvancedPanels / Groups / CallsModule），30+ 实例，全仓 `type="checkbox"` 只有这一处实现 —— 所以修一条 CSS 就够，不需要动组件。
+
+#### 4.208.3 为什么 `:focus-visible` 会画错位
+
+不是规则写错了，是**规则的攻击面选错了**。`sr-only` 的语义是「视觉上不可见、但仍在可访问性树里」：它的实现是 `position:absolute; width:1px; height:1px`，于是：
+
+- `input:focus-visible` 命中的是那 1×1 的盒子；
+- `outline-offset: 2px` 把环再往外推 2px；
+- 结果是 1 + 2×2（环）+ 2×2（偏移）= 7.4px 的一个小方块。
+
+**能看见的部分是 `<span>` 和 `<label>`，能聚焦的部分是 `<input>`** —— 这两个不是同一个元素。任何「按聚焦元素画环」的规则在这种拆分结构上都必然错位。
+
+修法的关键是把环**移动到「可点区域」**上，也就是 label。CSS `:has()` 正是干这个的：`label:has(> input.sr-only:focus-visible)` 的选择对象是 label，条件却是它的子 input 进入了 focus-visible。
+
+#### 4.208.4 落盘代码
+
+`index.css`（3135 → 3171 行），插在 `tbody tr[tabindex]:focus-visible` 块之后：
+
+```css
+label:has(> input.sr-only:focus-visible) {
+  outline: 2px solid rgb(var(--c-accent));
+  outline-offset: 2px;
+  border-radius: 5px;
+}
+
+label:has(> input.sr-only:focus-visible) > input.sr-only:focus-visible {
+  outline: none;
+}
+```
+
+第一条把环画在整条可点区（114×18：16×16 方块 + 文字）；第二条把 input 上那个错位的小方块关掉。`border-radius: 5px` 对齐视觉方块的 `rounded-[5px]`。
+
+#### 4.208.5 实测：环包住整条，小方块消失
+
+真实 Tab（先 `prev.focus()` 定锚点，再 `browser.press({key:'Tab'})`）：
+
+```
+activeElement  INPUT[type=checkbox]  aria-label「确认模式(只登录)」
+               matches(':focus-visible') = true
+labelOutline   solid 1.6px rgb(2,132,199)  offset 1.6px  radius 5px
+labelRect      x 268.8 y 219  w 114  h 18     ← 整条可点区
+inputOutline   none                            ← 7.4px 小方块已关掉
+```
+
+勾选态与未勾选态环完全一致；签到中心 6 个复选框逐个验过，其余 5 个经同一条规则覆盖。
+
+#### 4.208.6 踩坑
+
+- **能聚焦的和能看见的不是同一个元素。** `sr-only` 把 input 压到 1×1，视觉表现全在兄弟 `<span>` 上。焦点指示必须画在**用户认知里的那个控件**上，不是 DOM 里那个接收焦点的元素上。这条对自定义 checkbox/radio/switch 全适用。
+- **`outline: 2px` 算出 1.6px 不是缺陷。** dpr 1.25 下 Chromium 把 outline 对齐到整数设备像素：2 CSS px × 1.25 = 2.5 设备 px → 降到 2 设备 px = 1.6 CSS px。全站每个元素都是这个数（`btn-apple-*` 也一样），别按这个数去调规则。
+- **合成 `KeyboardEvent` 推不动焦点，但 `browser.press` 可以。** 之前一直以为「必须靠人手 Tab」，实测 `el.focus()` 定锚点后 `browser.press({tabID, key:'Tab'})` 能走出真实的焦点推进、并且 `:focus-visible` 能命中。这是本轮新增的可用手法，以后所有焦点样式都这么验。
+- **`outline` 不是动画，不用管四态。** `data-reduce-motion` / `data-power-save` / `data-fx='off'` 那套只管 transition / animation，焦点环该在就在。给规则里加四态排除反而会造成「减少动效时看不见焦点」的新问题。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
