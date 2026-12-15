@@ -26250,6 +26250,83 @@ clientHeight 229   scrollHeight 278   差值 49
 - **`min-height` 是「保底」还是「硬地板」，取决于它守的是自己的内容还是别人的空间。** 这里它守的是正文高度，代价却是从兄弟元素身上抢空间，于是抢赢了正文、抢死了分页脚。当同一层里既有「不可压缩的装饰性下限」又有「必须始终可见的兄弟」时，下限应该写在 `flex-basis` 上，让 `flex-shrink` 决定谁让步。
 - **折叠面板的 `clientHeight = 0` 会被误判成裁切。** 设置页那个 0 / 403 的元素是收起的详情面板，`scrollHeight` 有值但可视高度确实是 0 —— 判据要排除 `clientHeight === 0` 的情况，否则每页都会在收起态报一堆假阳性。
 
+### 4.206 收起的面板还在 Tab 序列里：`aria-expanded` 只说不摘
+
+设置页有两张折叠卡（「接口清单」和「高级系统面板」）。折叠动画用的是标准做法：外层 `div.grid transition-[grid-template-rows] duration-200` + `grid-rows-[1fr]` / `grid-rows-[0fr]`，内层 `div.overflow-hidden`。动画是对的，其余全错 —— 把网格行压到 `0fr` 只消灭了**高度**，没有消灭内容。子元素仍在文档流里，也仍在 Tab 序列和可访问性树里。
+
+这一节属于「视觉上看不见」和「实际不可达」被混为一谈的典型：`aria-expanded="false"` 只是在**声明**面板关着，它既没把内容摘出可访问性树，也没把它摘出焦点序列。
+
+#### 4.206.1 探针：12 页扫「视觉隐藏但仍在 Tab 序列」
+
+判据是：元素是 `button / input / a[href] / [tabindex]:not([tabindex="-1"])`、未 `disabled`，且某个祖先满足 `display:none`、`visibility:hidden` 或 `clientHeight === 0` 且 `overflow` 为 `hidden`/`clip`。
+
+首页那批命中后来证明是**正常的**：卡头右侧的 `rg-hoverbtn rg-iconbtn` 复制按钮是 `display:none + opacity:0`，只在悬停时才显形 —— 那是有意设计的「悬停才出现的操作」，不是缺陷。真正的问题在设置页。
+
+#### 4.206.2 实测：收起态的接口清单里有 9 个可聚焦按钮，第一个在 2863px 处
+
+871×678 主窗，面板处于默认收起态：
+
+```
+panel  gridTemplateRows "0px"   height 0   inner height 0   inner overflow hidden
+       可聚焦后代（button/input/a[href]）  9 个
+       第一个："复制接口路径 POST /v1/chat/completions"
+               getBoundingClientRect().top = 2863     ← 视口外一千多像素
+trigger  aria-expanded="false"
+panel   无 id、无 aria-controls、无 aria-hidden、无 inert
+```
+
+也就是说，从卡头按 Tab 会逐个走完这九个看不见的复制按钮，焦点跑到屏幕外；读屏器也会按这个顺序把它们念出来。「高级系统面板」在首屏是 0 个（内容由 `advMounted` 条件挂载，初始 false），但**展开一次再收起**之后内容仍在 DOM 里，同样会变成可聚焦。
+
+#### 4.206.3 为什么 `aria-expanded` 不够
+
+`aria-expanded` 是**状态**属性：它告诉辅助技术「这个控件当前是展开还是收起」。它不改变子树的任何语义 —— 不摘出可访问性树、不摘出焦点序列、不禁用指针事件。三件事里它一件都不做。
+
+真正能做到「子树完全不可交互」的只有两个：
+
+- `display: none` —— 会打断高度动画（瞬间归零，没有过渡）；
+- `inert` —— 保留布局与动画，同时把子树从可访问性树、焦点序列、点击命中里一并摘掉。
+
+折叠动画需要「高度连续变化」，所以不能用 `display:none`；`inert` 正好是为此存在的属性。
+
+#### 4.206.4 落盘代码
+
+**① 接口清单**（`pages/Settings.tsx`）：
+
+```tsx
+<div className="overflow-hidden" {...(epsOpen ? {} : { inert: '' })}>
+```
+
+**② 高级系统面板**：
+
+```tsx
+<div className="overflow-hidden" {...(advOpen ? {} : { inert: '' })}>
+```
+
+两处都加了注释，说明 `aria-expanded` 只表达状态、`grid-rows-[0fr]` 时 `clientHeight` 为 0 但内容仍在 Tab 序列、实测 9 个按钮与 `top 2863`、以及为什么用展开表达式而不是 `inert={false}`。
+
+**为什么不用 `inert={false}`**：React 18 会把未知的**布尔** DOM 属性序列化成字符串 —— `inert={false}` 会输出 `inert="false"`，而 `inert` 是布尔属性，**只要出现就生效**，`"false"` 照样是 inert。展开表达式则要么整个不写这个属性，要么写 `inert=""`，两种状态都没有歧义。
+
+#### 4.206.5 实测：收起 / 展开 / 再收起三态
+
+```
+接口清单    收起   rows 0px       inert=""   可聚焦 9  实际可聚焦 none
+            展开   rows 403.2px   inert=null 可聚焦 9  实际可聚焦 all
+            再收起 rows 0px       inert=""   实际可聚焦 none
+
+高级面板    收起   rows 0px       inert=""   可聚焦 0  实际可聚焦 none
+            展开   rows 1515.5px  inert=null 可聚焦 30 实际可聚焦 all
+            再收起 rows 0px       inert=""   实际可聚焦 none
+```
+
+展开动画完全没变（同一条 200ms 的 `grid-template-rows` 过渡，展开高度仍是 403px / 1516px）。
+
+#### 4.206.6 踩坑
+
+- **合成 `KeyboardEvent` 不移动真实焦点。** 在 Chromium 里 `document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab' }))` 什么都不会发生 —— 默认动作不在合成事件里。判定必须用 `el.focus()` 然后读回 `document.activeElement === el`，否则所有元素都会「通过」，测出来的全是假阴性。
+- **`aria-expanded` 经常被当成 `inert` 用。** 这两个属性解决的是完全不同的问题：一个是「告诉别人现在是什么状态」，一个是「让这棵子树彻底不存在于交互层面」。写了前者不代表解决了后者。
+- **条件挂载会让问题隐形。** 「高级系统面板」首屏 0 个可聚焦元素，光看首屏会以为它没问题 —— 实际路径是「展开一次 → 收起」，那时内容已经挂载且没有 inert 保护。测这类面板必须先触发一次展开。
+- **`inert` 不影响布局和动画。** 它保留了元素的盒模型，所以 `grid-template-rows: 0fr → 1fr` 的过渡照常工作，这也是它比 `display:none` 更合适的根本原因。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
