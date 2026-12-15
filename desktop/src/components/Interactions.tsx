@@ -11,13 +11,57 @@ import { Check, ChevronRight } from 'lucide-react';
  * - 指针拖拽用 Pointer Events + setPointerCapture，避免跑出元素后丢事件。
  */
 
+/**
+ * 是否应当停掉指针类动效。
+ *
+ * §4.154：原来这里只读 `data-reduce-motion`，而且**只在挂载时读一次**。
+ * 实测（首页 hero 磁吸）：
+ *   - `data-fx='off'`（设置里关掉界面动效）→ 指针移动后元素仍跟手 translate3d(-4.68px,…)
+ *   - `data-reduce-motion='1'`（勾上减少动效）→ 同样还在跟
+ * 用户看到的「开关没反应」有一半就是这种：rAF / 指针效果各自读各自的属性，
+ * 谁少读一个，那个效果就成了漏网之鱼。
+ *
+ * 现在四个来源任一成立即停，且由 `usePointerFxOff` 订阅事件实时重算：
+ * 应用内「减少动效」`data-reduce-motion='1'`、「界面动效」总开关 `data-fx='off'`、
+ * 省电模式 `data-power-save='1'`（指针跟手和聚光灯同一类开销，省电时一并停）、
+ * 系统 `prefers-reduced-motion`（仅在两个应用内属性都缺失时兜底）。
+ */
 function reduced(): boolean {
-  if (typeof window === 'undefined') return false;
+  if (typeof document === 'undefined') return false;
+  const el = document.documentElement;
   // 应用内开关优先（「设置 → 减少动效」），属性缺失时退回系统偏好。
-  const attr = document.documentElement.dataset.reduceMotion;
-  if (attr === '1') return true;
-  if (attr === '0') return false;
-  return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+  if (el.dataset.reduceMotion === '1') return true;
+  if (el.dataset.fx === 'off') return true;
+  if (el.dataset.powerSave === '1') return true;
+  if (el.dataset.reduceMotion === '0') return false;
+  return typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+}
+
+/**
+ * 订阅开关变化。
+ *
+ * 挂载时读一次是不够的：用户是在**动效已经跑起来之后**才去关开关的，
+ * 不重算的话监听器永远留在元素上，指针每次移动都白跑一个 rAF。
+ * 三个事件都听：`rg:motion`（总开关 / 省电，applyMotionAttrs 后 emit）、
+ * `rg:reduce-motion`（`setReduceMotion` 单独发）、系统偏好变化。
+ */
+function usePointerFxOff(): boolean {
+  const [off, setOff] = useState(reduced);
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const sync = () => setOff(reduced());
+    const mq = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+    mq?.addEventListener?.('change', sync);
+    window.addEventListener('rg:motion', sync);
+    window.addEventListener('rg:reduce-motion', sync);
+    sync();
+    return () => {
+      mq?.removeEventListener?.('change', sync);
+      window.removeEventListener('rg:motion', sync);
+      window.removeEventListener('rg:reduce-motion', sync);
+    };
+  }, []);
+  return off;
 }
 
 /** 磁吸：指针靠近时元素轻微跟手（±strength px），离开回正。 */
@@ -31,10 +75,19 @@ export function Magnetic({
   className?: string;
 }) {
   const ref = useRef<HTMLSpanElement>(null);
+  // §4.154：off 变化时必须重跑 effect —— 依赖里带上它，关掉开关的那一刻
+  // 监听器就被摘掉，元素回正，不会等下一次挂载。
+  const off = usePointerFxOff();
 
   useEffect(() => {
     const el = ref.current;
-    if (!el || reduced()) return;
+    if (!el) return;
+    if (off) {
+      // 开关已经关掉：把可能残留的位移与过渡一起还原，别让元素停在偏移位置。
+      el.style.transform = '';
+      el.style.transition = '';
+      return;
+    }
     let raf = 0;
     let tx = 0;
     let ty = 0;
@@ -66,7 +119,7 @@ export function Magnetic({
       el.removeEventListener('pointercancel', reset);
       if (raf) cancelAnimationFrame(raf);
     };
-  }, [strength]);
+  }, [strength, off]);
 
   return (
     <span ref={ref} className={`inline-flex ${className ?? ''}`}>

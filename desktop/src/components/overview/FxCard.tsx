@@ -14,6 +14,10 @@ function pointerFxOff(): boolean {
   // 应用内开关优先（属性存在就以它为准），只有属性缺失才退回系统偏好。
   if (el.dataset.reduceMotion === '1') return true;
   if (el.dataset.fx === 'off') return true;
+  // §4.154：省电模式也停。tilt / magnetic 是每帧跟着指针写 transform 的效果，
+  // 和聚光灯同属「监听有成本」的一类；之前只把 spotlight 收进 spotOn，
+  // 用户手动给某块开了倾斜后，省电模式下它照样跟手跑。
+  if (el.dataset.powerSave === '1') return true;
   if (el.dataset.reduceMotion === '0' && el.dataset.fx === 'on') return false;
   return typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 }
