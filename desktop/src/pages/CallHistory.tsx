@@ -370,7 +370,7 @@ export function CallHistoryPage({ onToast }: { onToast: (m: string, k?: 'ok' | '
           value={model}
           onChange={(e) => setModel(e.target.value)}
           placeholder="模型（模糊）"
-          className="h-[28px] w-[150px] rounded-lg border border-hairline/70 bg-elevated/60 px-2 text-[12px] text-ink placeholder:text-muted/70"
+          className="h-[28px] w-[150px] rounded-lg border border-hairline/70 bg-elevated/60 px-2 text-[12px] text-ink"
         />
         <div className="flex h-[28px] items-center gap-1 rounded-lg border border-hairline/70 bg-elevated/60 px-2">
           <Search size={12} className="text-muted" />
@@ -382,7 +382,7 @@ export function CallHistoryPage({ onToast }: { onToast: (m: string, k?: 'ok' | '
               if (e.key === 'Enter') setQ(qDraft.trim());
             }}
             placeholder="账号 / 站点 / 备注"
-            className="w-[140px] bg-transparent text-[12px] text-ink outline-none placeholder:text-muted/70"
+            className="w-[140px] bg-transparent text-[12px] text-ink outline-none"
           />
           {qDraft && (
             /* §4.168：图标按钮补可读名。里面只有一个 12px 的叉，读屏念出来是

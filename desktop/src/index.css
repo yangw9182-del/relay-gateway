@@ -455,6 +455,54 @@ html[data-reduce-motion='1'] .animate-spin {
     :where(button:not(:disabled):not([aria-disabled='true']):not(.rg-no-press)):active {
     scale: 0.97;
   }
+
+  /**
+   * §4.184 占位符文字对比度。
+   *
+   * 全站 35 个带 placeholder 的输入框，颜色实际分两类，两类都不及格：
+   *
+   *   1) 没写任何 placeholder 工具类的（31 处）→ 吃 Tailwind preflight 的
+   *      `::placeholder { color: theme(colors.gray.400) }`，即 `156 163 175`。
+   *      把这块固定灰叠到主题底色上算 WCAG 比值：
+   *        porcelain  canvas 2.27 / surface 2.54 / elev 2.43
+   *        graphite   2.11 / 2.43 / 2.29
+   *        sakura     2.23 / 2.54 / 2.35
+   *        sand       2.14 / 2.50 / 2.32
+   *        nord       4.92 / 3.96 / 3.40   ← 唯一沾边，elev 仍不足
+   *        obsidian/midnight/forest 反而 5.4~7.8（暗底上浅灰够亮）
+   *      最差 2.11，AA 要 4.5 —— 浅色四套主题上占位符几乎读不清。
+   *
+   *   2) 显式写了 `placeholder:text-muted/70` 或 `/80` 的（CallHistory 两处输入、
+   *      TitleBar 全局搜索）→ alpha 把 muted 又冲淡回去，实测 2.97 / 3.59。
+   *
+   * 为什么固定灰无解：八套主题底色亮度跨 9~94，同一块灰不可能既压得住白底
+   * 又不糊在炭黑上。反解「muted 叠到各底色」的 alpha 需求：
+   *   alpha 0.80 → min 3.40   alpha 0.90 → min 4.13   alpha 0.95 → min 4.58
+   *   alpha 1.00 → min 5.08（porcelain.canvas），逐主题 5.08~8.01
+   * 所以只有满档 muted 能一次过八主题，且 muted 本来就是全站副文字色，
+   * 占位符跟副文字同色在语义上也正确（它就是「还没填的说明」）。
+   *
+   * 写法要点：
+   *   - 放 `@layer base`：preflight 的 `::placeholder` 也在 base，同层靠源码
+   *     顺序决胜，这条在其后，所以能覆盖 gray-400，且不引入特异性军备。
+   *   - 选择器**不能**包 `:where()`：preflight 写的是 `input::placeholder,
+   *     textarea::placeholder`（特异性 0-0-1），而 `:where(input, textarea)`
+   *     会把自己压成 0-0-0，反而输给 preflight —— 第一次这么写实测完全
+   *     没生效，读计算样式仍是 rgb(156,163,175)。必须同形写成
+   *     `input::placeholder, textarea::placeholder` 靠顺序取胜。
+   *   - `opacity: 1` 必须显式写：Firefox 给占位符默认 `opacity: .54`，
+   *     只设颜色会被再冲淡一次。
+   *   - 同时覆盖 `textarea`：Ecosystem 的提示词/记忆/MCP 描述三个多行框都用
+   *     占位符当输入提示，漏掉就补不全。
+   *   - 显式写了 `placeholder:text-muted/70|80` 的那三处已顺手把工具类删掉，
+   *     否则 utilities 层永远盖过 base 层，这条规则对它们无效。
+   *   - 只改颜色，不改字号/字重/位置，视觉密度不变。
+   */
+  input::placeholder,
+  textarea::placeholder {
+    color: rgb(var(--c-muted));
+    opacity: 1;
+  }
 }
 
 .tabular-nums {

@@ -155,7 +155,7 @@ export function TitleBar({
               onChange={(e) => onGlobalQuery(e.target.value)}
               aria-label="全局搜索站点或模型"
               placeholder="快速定位站点 / 模型…"
-              className="min-w-0 flex-1 bg-transparent text-[12px] text-ink outline-none placeholder:text-muted/80"
+              className="min-w-0 flex-1 bg-transparent text-[12px] text-ink outline-none"
             />
             {/* §4.162：原来写死 `⌘K`（macOS 符号）。全局 keydown 一直是
                 meta 或 ctrl 都算 mod，Windows 上按 Ctrl+K 才能开面板，
