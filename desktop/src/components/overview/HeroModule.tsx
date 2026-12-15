@@ -33,6 +33,9 @@ export function HeroModule({ ctx }: { ctx: OverviewCtx }) {
               type="button"
               onClick={scope.duplicate}
               title="复制这一块（形态一起带走）"
+              /* §4.194：与 ModuleShell 同族缺陷。这块不走 ModuleShell（自绘卡片），
+                 所以标题只能写死模板名 —— hero 的标题不支持自定义。 */
+              aria-label="复制「控制总览」这一块"
               className="grid h-6 w-6 place-items-center rounded-md text-muted/50 opacity-0 transition-[color,background-color,border-color,opacity,box-shadow,transform] hover:bg-elevated hover:text-ink focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover:opacity-100"
             >
               <CopyPlus size={13} />
@@ -43,6 +46,8 @@ export function HeroModule({ ctx }: { ctx: OverviewCtx }) {
               type="button"
               onClick={scope.remove}
               title="移除这一块（可从「模块管理」加回来）"
+              /* §4.194：见上，去掉「移除」这一类重名的最危险一条（错点会丢整块布局）。 */
+              aria-label="移除「控制总览」这一块"
               className="grid h-6 w-6 place-items-center rounded-md text-muted/50 transition-[color,background-color,border-color,opacity,box-shadow,transform] hover:bg-elevated hover:text-ink"
             >
               <X size={13} />

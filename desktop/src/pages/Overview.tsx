@@ -1758,11 +1758,15 @@ export function OverviewPage({
       {/* §4.108：模块管理面板同样是内容卡（h3「已放置 N 块」+ 胶囊列表），
           原来跟空态卡一样用 p-3.5，一起收到 p-4。 */}
       {manageOpen && (
-        <div id="rg-module-manage" className="apple-card space-y-3 p-4">
+        <div id="rg-module-manage" className="apple-card space-y-3 p-4" role="group" aria-label="模块管理">
+          {/* §4.194：面板本身原来没有 role、没有名字 —— `aria-controls` 指过来之后
+              读屏器只是落到一堆裸按钮上，不知道这是一块什么区域。这里补 role=group +
+              aria-label；两个分区再用 aria-labelledby 各自认领自己的 h3，
+              于是「已放置」与「积木库」在结构上分得开，而不是 42 个按钮连成一片。 */}
           {/* 已放置的积木：逐块列出，可单独移除或复制 */}
-          <div className="space-y-2">
+          <div className="space-y-2" role="group" aria-labelledby="rg-mm-placed">
             <div className="flex items-center justify-between">
-              <h3 className="text-[13px] font-semibold text-ink">已放置 {dash.instances.length} 块</h3>
+              <h3 id="rg-mm-placed" className="text-[13px] font-semibold text-ink">已放置 {dash.instances.length} 块</h3>
               <span className="text-[11px] text-muted">同一模板放多块时，每块可以看不同的样子</span>
             </div>
             <div className="flex flex-wrap gap-1.5">
@@ -1784,6 +1788,8 @@ export function OverviewPage({
                       type="button"
                       onClick={() => onDuplicate(inst.key)}
                       title="复制这一块（形态一起带走）"
+                      /* §4.194：面板里这一排也是 14 个同名按钮，与卡片内同族。 */
+                      aria-label={`复制「${inst.title?.trim() || def?.title || inst.id}」这一块`}
                       className="grid h-5 w-5 place-items-center rounded text-muted transition-[color,background-color,transform] hover:bg-elevated hover:text-ink"
                     >
                       <Copy size={11} />
@@ -1792,6 +1798,8 @@ export function OverviewPage({
                       type="button"
                       onClick={() => onRemove(inst.key)}
                       title="移除这一块"
+                      /* §4.194：同上，带上被移除的那一块标题。 */
+                      aria-label={`移除「${inst.title?.trim() || def?.title || inst.id}」这一块`}
                       className="grid h-5 w-5 place-items-center rounded text-muted transition-[color,background-color,transform] hover:bg-elevated hover:text-ink"
                     >
                       <X size={11} />
@@ -1805,9 +1813,9 @@ export function OverviewPage({
           <div className="h-px bg-hairline/60" />
 
           {/* 可添加的模板：每个模板显示已放数量，点一下就再放一块 */}
-          <div className="space-y-2">
+          <div className="space-y-2" role="group" aria-labelledby="rg-mm-lib">
             <div className="flex items-center justify-between">
-              <h3 className="text-[13px] font-semibold text-ink">积木库</h3>
+              <h3 id="rg-mm-lib" className="text-[13px] font-semibold text-ink">积木库</h3>
               <span className="text-[11px] text-muted">共 {MODULES.length} 个模板 · 点一下再加一块</span>
             </div>
             <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3 lg:grid-cols-4">

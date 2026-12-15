@@ -76,6 +76,11 @@ export function EditableTitle({
             setEditing(true);
           }}
           title="重命名这一块"
+          /* §4.194：`title` 同时是这条按钮的**可访问名兜底**，于是 14 张卡的铅笔
+             在读屏器的按钮列表里全部叫「重命名这一块」，逐条听下来无法分辨是哪一块。
+             实测全页 14 个同一名字。给它带上卡片标题就唯一了；`title` 保留给鼠标
+             tooltip，两者不冲突（aria-label 优先作为可访问名）。 */
+          aria-label={`重命名「${value?.trim() || fallback}」`}
           /* §4.127：这颗铅笔平时是透明的（opacity-0 → group-hover 显形），但它是
              真按钮、pointer-events 一直是 auto —— 于是标题右缘外那 16px 是一条
              「看不见但吃点击」的宽条：实测在标题右缘 +0/+2/+4px 处点下去，命中的
@@ -193,6 +198,9 @@ export function ModuleShell({
               type="button"
               onClick={scope.duplicate}
               title="复制这一块（形态一起带走）"
+              /* §4.194：同样的事 —— 14 张卡的复制按钮原来共用「复制这一块（形态一起带走）」
+                 这一个可访问名（实测 count 17，另 14 个在「模块管理」面板里）。带上标题。 */
+              aria-label={`复制「${scope.title?.trim() || title}」这一块`}
               /* `rg-hoverbtn`：只在 hover 时显形（opacity-0 → group-hover）。
                  窄卡里头部本来就排不下一行，它会把这一行顶成两行、自己还被
                  「移除」按钮盖住（两个按钮落在同一个 x，后者在 DOM 里更靠后 →
@@ -212,6 +220,9 @@ export function ModuleShell({
               type="button"
               onClick={hide}
               title="移除这一块（可从「模块管理」加回来）"
+              /* §4.194：14 个「移除这一块（可从「模块管理」加回来）」并列，读屏器分不清
+                 会移除哪一块 —— 这是最危险的一条：按错的代价是丢一整块布局。 */
+              aria-label={`移除「${scope?.title?.trim() || title}」这一块`}
               className="rg-iconbtn grid h-6 w-6 place-items-center rounded-md text-muted/50 transition-[color,background-color,border-color,opacity,box-shadow,transform] hover:bg-elevated hover:text-ink"
             >
               <X size={13} />

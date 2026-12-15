@@ -290,6 +290,8 @@ export function StackedColumnView({
 import { BarChart3, LineChart, PieChart, Rows3, Table2 } from 'lucide-react';
 import type { ViewMode } from '../../lib/view-mode';
 import { VIEW_MODE_META } from '../../lib/view-mode';
+import { MODULE_MAP } from '../../lib/dashboard';
+import { useInstanceScope } from './InstanceContext';
 
 const MODE_ICON: Record<ViewMode, typeof Table2> = {
   detail: Table2,
@@ -318,10 +320,24 @@ export function ViewModeSwitch({
 }) {
   const list = VIEW_MODE_META.filter((m) => !modes || modes.includes(m.id));
   if (list.length <= 1) return null;
+  /**
+   * §4.194：分组名带上卡片标题。
+   *
+   * 改前 14 张卡的分组全叫「展示形态」，按钮全叫「明细 / 条形 / 柱状 / 环形 / 折线」
+   * （实测 明细 4 + 条形 6 + 柱状 7 + 环形 7 + 折线 4）。读屏器的「表单/分组」列表
+   * 里于是出现十几个同名分组，各有五个同名按钮 —— 名字本身是对的，缺的是「这是谁的」。
+   *
+   * 只在有实例作用域（首页栅格）时才带标题；其它复用场景（预览、单测）保持原样。
+   * 按钮名不再加前缀：分组名已经限定上下文，再拼一遍标题会让名字长到读不完。
+   */
+  const scope = useInstanceScope();
+  /* 自定义标题优先；没改过名就退回模板标题（模块 id 只有实例作用域知道）。
+     不这么做的话，14 张没改过名的卡分组名全是「展示形态」——缺陷原样存在。 */
+  const own = scope ? scope.title?.trim() || MODULE_MAP.get(scope.id)?.title || '' : '';
   return (
     <div
       role="group"
-      aria-label="展示形态"
+      aria-label={own ? `「${own}」展示形态` : '展示形态'}
       className="no-drag inline-flex items-center rounded-[9px] border border-hairline/60 bg-elevated/90 p-[2px]"
     >
       {list.map((m) => {
