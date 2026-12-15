@@ -1019,9 +1019,20 @@ html[data-fx='off'] .rg-toast {
     flex-direction: column;
     overflow: hidden;
   }
+  /* §4.205：原来的 `flex: 1 1 0%` + `min-height: 132px` 把 132 写成了硬地板 ——
+     flex 缩不下去，卡再怎么矮，滚动盒都要占 132。
+     账号运维页实测：卡 clientHeight 229，内部 98(过滤栏) + 132(滚动盒) + 48(分页脚)
+     = 278，卡片 `overflow: hidden` 于是把**整条分页脚**切掉（页码、条数、翻页按钮
+     在主窗 871×678 下完全不可见也不可点），下面 9 页扫不出溢出是因为溢的是卡片
+     自身而不是卡内某一层。
+     把 132 从 min-height 挪到 flex-basis：富余时它仍然优先拿 132（grow 参与分配），
+     亏空时它是唯一可收缩项、按比例让出高度，分页脚永远留在卡内。
+     算术：basis 178 + 48 + 98 = 278，卡 229 → 亏空 49 全由 body 吸收 → body 83px
+     （约两行表格），总高恰好 229。
+     5 个页面共用这条规则（Accounts / CallHistory / Groups / Models / Logs）。 */
   .rg-fill > .rg-fill-body {
-    flex: 1 1 0%;
-    min-height: 132px;
+    flex: 1 1 132px;
+    min-height: 0;
     max-height: none;
     overflow: auto;
   }
