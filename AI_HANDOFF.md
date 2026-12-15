@@ -27136,6 +27136,110 @@ back    scrollTop 0    与 top 同串
 - **探针动了 DOM 结构就必须 reload 收尾。** 本轮为了量备选方案②，把 `nav` 挪进一个临时 wrapper 再手工清理，清理脚本报 `Cannot read properties of null (reading 'insertBefore')` 把 DOM 搞坏，只能靠 `tools.browser.reload` 复原。手工清理比 reload 更危险。
 - **mask 不影响布局。** 一开始担心加遮罩会让 9px 滚动条变宽或内容跳动，实测 `offsetWidth - clientWidth` 始终 9，`scrollHeight` 始终 609。
 
+### 4.215 全站最后八个点不中的小控件
+
+把十二页翻一遍，筛出「视觉盒小于 24×24 且没有任何命中区外扩」的交互元素，去重后十六种形状。其中十一种本来就是对的：
+
+```
+.rg-actions 形态切换按钮   24 × 16.4   ::after inset -4px 0   → 24 × 24.4（§4.182）
+卡头图标按钮               24 × 22     ::after inset -1px 0   → 24 × 24（§4.137）
+.rg-seg 按钮              36.6 × 16.4  ::after inset -4px 0
+rg-grip 拖拽手柄           18 × 18     整张卡头都是 drag-handle，它只是氛围件
+rg-hoverbtn 重命名铅笔     16 × 16     pointer-events: none，点击走父级
+```
+
+剩下八个 `getComputedStyle(el, '::after').content` 是 `none` —— 连伪元素都没有：
+
+```
+页面        控件            视觉盒          源码
+调用历史    清除 N 项筛选    72.3 × 17.3    pages/CallHistory.tsx
+代理出口池  保存             25 × 18.8      pages/Pool.tsx
+设置与调试  全部 16 项       65.5 × 20.5    components/MotionPanel.tsx
+运行概览    管理出口 →       53.3 × 15      components/overview/HealthModule.tsx
+运行概览    重置冷却状态     79 × 15.8      components/overview/ConnectModule.tsx
+全站        AppleSwitch     41 × 23        components/Controls.tsx（9 个实例）
+标题栏      接口地址胶囊     134.8 × 22.1   components/TitleBar.tsx
+运行概览    复制 cURL        89.2 × 22      components/overview/ConnectModule.tsx
+```
+
+#### 4.215.1 十五像素高的按钮是什么体验
+
+「管理出口 →」「重置冷却状态」这两处只有 15 / 15.8 像素 —— 一个字号的文字行，没有任何 padding。它们恰好都在卡片的小标题行右侧，那行的总高也就 18 像素。视觉上它们看起来是「一行文字里的蓝色链接」，不是按钮；但它们是 `<button>`，点不中就没有任何反馈。
+
+`AppleSwitch` 是 41 × 23。横向已经过了 24，纵向差 1 像素 —— 单独看像个可以忽略的舍入，但全站 9 个实例、6 个在设置页密集出现，纵向每处都差 1 像素就是九个点不中的开关。
+
+#### 4.215.2 一个共享工具类，不是八份复制粘贴
+
+这八处需要的是同一段 CSS，所以先把规则写进 `index.css`：
+
+```css
+.rg-hit24 {
+  position: relative;
+}
+
+.rg-hit24::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 24px;
+  translate: 0 -50%;
+}
+```
+
+`top: 50%` + `height: 24px` + `translate: 0 -50%` 让命中带永远以控件视觉中心为轴，控件多高都不用改这个值 —— 15 像素的链接和 23 像素的开关走同一条规则。
+
+**只纵向扩，横向一个像素都不扩。** 这是这批控件与 §4.137 / §4.182 那两批最大的区别：那两批是图标按钮，彼此靠 `gap` 分隔，横扩也安全；这一批是行内文字按钮，`保存` 距离左边的「国内目标」输入框只有 6 像素、距离右边的 32px 按钮也是 6 像素，`清除 N 项筛选` 就贴在 28px 的搜索框右边。横向一扩立刻开始抢邻居的点击。
+
+纵向则到处是留白：筛选行 28px、卡片页头 18px、设置页那行 53.2px、标题栏 44px。撑到 24 不会碰到任何东西。
+
+#### 4.215.3 一个必须补的例外：overflow
+
+`.rg-dash .rg-actions > button` 上有 `overflow: hidden` —— 这是给文字按钮做省略号用的（`text-overflow: ellipsis` 需要它）。伪元素长在按钮自己的盒子外，会被这条规则连根裁掉。「复制 cURL」正好在那组里，所以：
+
+```css
+.rg-dash .rg-actions > button.rg-hit24 {
+  overflow: visible;
+}
+```
+
+这和 §4.137 给 `.rg-iconbtn` 补 `overflow: visible` 是同一件事，同一个原因。改完实测该按钮 `computed overflow: visible`，命中带确实到了 24px（下面第七行数据）。
+
+#### 4.215.4 落盘前先在 DOM 里反证
+
+改源码之前注入了一个等价的类，然后对每个控件以中心为原点在 -14 到 +14 之间采九个点，问 `document.elementFromPoint` 返回谁。落盘后同样的采样：
+
+```
+清除 N 项筛选   h 17.3   -12..+12 SELF   -14 / +14 → DIV.apple-card
+保存            h 18.8   -12..+12 SELF   -14 / +14 → DIV.flex.items-center
+AppleSwitch     h 23     -12..+9  SELF   +12       → DIV.flex.items-center
+复制 cURL       h 22     -12..+12 SELF   -14 / +14 → HEADER.rg-mhead
+接口地址胶囊    h 22.1   -12..+9  SELF   +12       → HEADER.flex.h-[44px]
+管理出口 →      h 15     -12..+12 SELF   -14 / +14 → DIV.space-y-2.border-t
+重置冷却状态    h 15.8   -12..+12 SELF   -14 / +14 → DIV.flex.items-center
+```
+
+`±12` 全部落在自身、`±14` 才穿出去 —— 命中带正好 24 像素，既够 WCAG 的 24×24，又没有越过邻居。
+
+#### 4.215.5 十二页页头一像素没动
+
+视觉尺寸完全不变，所以版式也不该变。实测确认：
+
+```
+运行概览 92   接入站点 92   账号运维 92   登录反代 92   接入客户端 92
+可用模型 94   监控与流水 94  调用历史 48   签到中心 48
+代理出口池 92  生态与账本 94  设置与调试 48
+```
+
+仍是 §4.211–§4.213 收口后的三档 `48 / 92 / 94`。全站现在有 28 个元素带 `rg-hit24`，逐个读 `::after` 的 computed 高度全部是 `24px`。
+
+#### 4.215.6 踩坑
+
+- **同一个「太小」结论，三种不同的成因。** 图标按钮小是因为设计上就该是 22px（§4.137）；切换器小是因为它的内容盒被父级 padding 双重扣减（§4.182）；这一批小是因为它们压根就是文字行，从来没打算做成按钮。修法看起来一样（透明伪元素），但横向能不能扩这件事完全由布局决定 —— 前两批能扩，这一批不能。
+- **`overflow: hidden` 会静默吞掉伪元素。** 这条规则离伪元素规则很远，不在同一个注释块里，肉眼审代码时看不到因果关系。表现是「类加上了，但没效果」，而不是报错。
+- **1 像素也要修。** 开关 23px 看着像舍入，但它是九个实例。审计时不要因为「差得不多」跳过 —— 差得不多正是它一直没被发现的原因。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
