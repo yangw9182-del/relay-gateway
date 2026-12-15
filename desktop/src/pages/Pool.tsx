@@ -293,7 +293,7 @@ export function PoolPage({
           <div>
             <div className="flex items-center gap-2">
               {/* §4.107：卡内标题统一到 14px。 */}
-              <h3 className="text-[14px] font-semibold text-ink">100milionseek 专属出口开关</h3>
+              <h2 className="text-[14px] font-semibold text-ink">100milionseek 专属出口开关</h2>
               <Pill tone={hmsIpMode === 'direct' ? 'neutral' : 'info'}>
                 {hmsIpMode === 'direct' ? '本机直连' : hmsIpMode === 'proxy' ? '每 key 换 IP' : '自动'}
               </Pill>
@@ -318,7 +318,7 @@ export function PoolPage({
       <div className="apple-card overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline/70 px-4 py-3">
           <div>
-            <h3 className="text-[14px] font-semibold text-ink">出口地域与国家 Top 10</h3>
+            <h2 className="text-[14px] font-semibold text-ink">出口地域与国家 Top 10</h2>
             <p className="text-[11.5px] text-muted">仅调度所选作用域出口，减少上游异常风控</p>
           </div>
           <SegmentedControl
@@ -380,7 +380,7 @@ export function PoolPage({
         <div className="apple-card overflow-hidden">
           <div className="flex items-center justify-between border-b border-hairline/70 px-4 py-3">
             <div>
-              <h3 className="text-[14px] font-semibold text-ink">冷却中出口</h3>
+              <h2 className="text-[14px] font-semibold text-ink">冷却中出口</h2>
               <p className="text-[11.5px] text-muted">{fmtInt(data?.blocked.length)} 个节点暂不参与选择</p>
             </div>
             <button type="button" className="btn-apple-secondary text-[11.5px]" onClick={() => void unblockAll()}>
@@ -425,7 +425,7 @@ export function PoolPage({
       <div className="apple-card overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline/70 px-4 py-3">
           <div>
-            <h3 className="text-[14px] font-semibold text-ink">活跃出口节点与 URL 穿透实测</h3>
+            <h2 className="text-[14px] font-semibold text-ink">活跃出口节点与 URL 穿透实测</h2>
             <p className="text-[11.5px] text-muted">
               支持 Cloudflare Trace / 任意目标 URL 实测，或点击样本行直接单条验通
             </p>

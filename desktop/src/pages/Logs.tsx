@@ -242,7 +242,7 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
           <div className="apple-card overflow-hidden">
             <div className="flex items-center justify-between border-b border-hairline/70 px-4 py-3">
               <div>
-                <h3 className="text-[14px] font-semibold text-ink">站点成功率排行 (Top 12)</h3>
+                <h2 className="text-[14px] font-semibold text-ink">站点成功率排行 (Top 12)</h2>
                 <p className="text-[11.5px] text-muted">绿 ≥70% · 琥珀 ≥40% · 红 &lt;40%</p>
               </div>
             </div>
@@ -298,7 +298,7 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
           <div className="apple-card rg-grow">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline/70 px-4 py-3">
               <div>
-                <h3 className="text-[14px] font-semibold text-ink">站点 × 模型成功率明细</h3>
+                <h2 className="text-[14px] font-semibold text-ink">站点 × 模型成功率明细</h2>
                 <p className="text-[11.5px] text-muted">共 {fmtInt(filteredMatrix.length)} 组调度记录</p>
               </div>
               <label className="flex h-[30px] w-48 items-center gap-1.5 rounded-[9px] border border-hairline bg-elevated/75 px-2.5 text-muted">
@@ -364,7 +364,7 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
 
           <div className="apple-card overflow-hidden">
             <div className="border-b border-hairline/70 px-4 py-3">
-              <h3 className="text-[14px] font-semibold text-ink">Token 消耗时间序列</h3>
+              <h2 className="text-[14px] font-semibold text-ink">Token 消耗时间序列</h2>
               <p className="text-[11.5px] text-muted">自动继承历史 stats_history.json 与本次运行增量</p>
             </div>
             <div className="h-[300px] p-4">
@@ -462,7 +462,7 @@ export function LogsPage({ calls }: { calls: CallItem[] }) {
           <div className="apple-card rg-fill overflow-hidden">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline/70 px-4 py-3">
               <div>
-                <h3 className="text-[14px] font-semibold text-ink">实时调用流水（点击行展开诊断详情）</h3>
+                <h2 className="text-[14px] font-semibold text-ink">实时调用流水（点击行展开诊断详情）</h2>
                 <p className="text-[11.5px] text-muted">
                   涵盖协议通道、模型映射、代理出口、首字耗时 TTFT、Token/缓存与状态码 · 当前匹配 {fmtInt(filteredCalls.length)} 条
                 </p>

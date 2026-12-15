@@ -2827,7 +2827,7 @@ html:not([data-glass='1']) .rg-tele.rg-tele-off::before {
  * 给标题前面加一根 3px 的 accent 短柱：宽度只有一个字高，成本极低，
  * 但它把「这块是主角」这件事从卡片外框推进到了文字层级。
  *
- * 用 ::before 而不是包一层 span：EditableTitle 内部结构是 h3 > span + 按钮，
+ * 用 ::before 而不是包一层 span：EditableTitle 内部结构是 h2 > span + 按钮，
  * 从外面塞节点会破坏它的双击改名逻辑。
  */
 .rg-hero-title::before {

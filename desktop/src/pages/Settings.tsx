@@ -417,7 +417,7 @@ export function SettingsPage({
         <div className="flex items-center justify-between border-b border-hairline/70 px-4 py-3">
           <div className="flex items-center gap-2">
             <Palette size={15} className="text-sky-500" />
-            <h3 className="text-[14px] font-semibold text-ink">界面主题</h3>
+            <h2 className="text-[14px] font-semibold text-ink">界面主题</h2>
             <span className="text-[11.5px] text-muted">快捷键 {KBD_THEME} 也可随时轮换</span>
           </div>
         </div>
@@ -480,7 +480,7 @@ export function SettingsPage({
             <div className="flex items-center justify-between gap-2 border-b border-hairline/70 px-4 py-3">
               <div className="flex items-center gap-2">
                 <KeyRound size={14.5} className="text-sky-500" />
-                <h3 className="text-[14px] font-semibold text-ink">安全、鉴权与分级子 Key</h3>
+                <h2 className="text-[14px] font-semibold text-ink">安全、鉴权与分级子 Key</h2>
               </div>
               <span className="text-[11.5px] text-muted">主密钥 · 内存态脱敏 · 子 Key 隔离</span>
             </div>
@@ -700,7 +700,7 @@ export function SettingsPage({
             <div className="flex items-center justify-between gap-2 border-b border-hairline/70 px-4 py-3">
               <div className="flex items-center gap-2">
                 <LockKeyhole size={14.5} className="text-emerald-500" />
-                <h3 className="text-[14px] font-semibold text-ink">本地凭证保险库</h3>
+                <h2 className="text-[14px] font-semibold text-ink">本地凭证保险库</h2>
               </div>
               <span className="text-[11.5px] text-muted">独立 vault.bin · 不写入共享配置</span>
             </div>
@@ -812,7 +812,7 @@ export function SettingsPage({
         <div className="space-y-4">
           <div className="apple-card overflow-hidden">
             <div className="flex items-baseline gap-2 border-b border-hairline/70 px-4 py-3">
-              <h3 className="text-[14px] font-semibold text-ink">调度策略、运维与内核</h3>
+              <h2 className="text-[14px] font-semibold text-ink">调度策略、运维与内核</h2>
               <span className="text-[11.5px] text-muted">全局路由偏好 · 冷却重置 · 运行状态</span>
             </div>
             <div className="divide-y divide-hairline/55 px-4">
@@ -924,7 +924,7 @@ export function SettingsPage({
 
           <div className="apple-card overflow-hidden">
             <div className="flex items-baseline gap-2 border-b border-hairline/70 px-4 py-3">
-              <h3 className="text-[14px] font-semibold text-ink">多协议联合诊断与能力快照</h3>
+              <h2 className="text-[14px] font-semibold text-ink">多协议联合诊断与能力快照</h2>
               <span className="text-[11.5px] text-muted">一处打通 5 协议测试与热模型补测</span>
             </div>
             <div className="divide-y divide-hairline/55 px-4">

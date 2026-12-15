@@ -466,7 +466,7 @@ export function CheckinPage({
         <div className="apple-card overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline/70 px-4 py-3">
             <div>
-              <h3 className="text-[14px] font-semibold text-ink">自动抢救 · 自动注册 · CapMonster 打码</h3>
+              <h2 className="text-[14px] font-semibold text-ink">自动抢救 · 自动注册 · CapMonster 打码</h2>
               <p className="text-[11.5px] text-muted">与 gateway_config.json / checkin_config.json 共享自动化参数</p>
             </div>
             <div className="flex gap-2">
@@ -649,7 +649,7 @@ export function CheckinPage({
         <div className="apple-card flex flex-col overflow-hidden">
           <div className="flex items-center justify-between gap-2 border-b border-hairline/70 px-4 py-3">
             <div className="min-w-0">
-              <h3 className="text-[14px] font-semibold text-ink">当前清单状态分布</h3>
+              <h2 className="text-[14px] font-semibold text-ink">当前清单状态分布</h2>
               <p className="truncate text-[11.5px] text-muted">
                 {siteDist
                   ? `全部 ${fmtInt(siteTotal)} 个站点状态统计`
@@ -734,7 +734,7 @@ export function CheckinPage({
         <div className="apple-card flex flex-col overflow-hidden">
           <div className="flex items-center justify-between border-b border-hairline/70 px-4 py-3">
             <div>
-              <h3 className="text-[14px] font-semibold text-ink">本轮签到流水</h3>
+              <h2 className="text-[14px] font-semibold text-ink">本轮签到流水</h2>
               <p className="text-[11.5px] text-muted">
                 {status?.running ? '正在实时写入结果…' : `最近 ${fmtInt((status?.recent || []).length)} 条执行结果`}
               </p>
@@ -809,7 +809,7 @@ export function CheckinPage({
         <div className="apple-card overflow-hidden">
           <div className="flex flex-wrap items-center gap-2 border-b border-hairline/70 px-4 py-3">
             <div>
-              <h3 className="text-[14px] font-semibold text-ink">需人工过码站点</h3>
+              <h2 className="text-[14px] font-semibold text-ink">需人工过码站点</h2>
               <p className="text-[11.5px] text-muted">
                 {filteredManual.length} / {manualCount} 个站点需要浏览器验证码或手动登录
               </p>
@@ -899,7 +899,7 @@ export function CheckinPage({
       <div className="apple-card overflow-hidden">
         <div className="flex flex-wrap items-center gap-2.5 border-b border-hairline/70 px-4 py-3">
           <div>
-            <h3 className="text-[14px] font-semibold text-ink">签到站点清单</h3>
+            <h2 className="text-[14px] font-semibold text-ink">签到站点清单</h2>
             <p className="text-[11.5px] text-muted">共 {fmtInt(siteTotal)} 个匹配站点 · 支持单站立即补签</p>
           </div>
           <div className="flex-1" />
@@ -1088,9 +1088,9 @@ export function CheckinPage({
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <KeyRound size={16} className="text-amber-500" />
-                <h3 id="rg-cookie-title" className="text-[15px] font-semibold text-ink">
+                <h2 id="rg-cookie-title" className="text-[15px] font-semibold text-ink">
                   导入站点 Cookie 凭据
-                </h3>
+                </h2>
               </div>
               <button
                 type="button"

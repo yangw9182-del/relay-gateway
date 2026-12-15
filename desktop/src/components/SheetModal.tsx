@@ -91,9 +91,9 @@ export function SheetModal({
         className="apple-glass w-full max-w-[420px] rounded-2xl p-5 outline-none [animation:sheetIn_220ms_cubic-bezier(0.33,1,0.68,1)]"
         onClick={(e) => e.stopPropagation()}
       >
-        <h3 id="rg-sheet-title" className="text-[15.5px] font-semibold text-ink">
+        <h2 id="rg-sheet-title" className="text-[15.5px] font-semibold text-ink">
           {config.title}
-        </h3>
+        </h2>
         {config.desc && (
           <p className="mt-1.5 text-[12.5px] leading-relaxed text-muted">
             {config.desc}

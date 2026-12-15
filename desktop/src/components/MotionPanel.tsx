@@ -42,7 +42,7 @@ export function MotionSettingsCard({ onToast }: { onToast: (msg: string, kind?: 
       <div className="flex items-center justify-between border-b border-hairline/70 px-4 py-3">
         <div className="flex items-center gap-2">
           <Sparkles size={15} className="text-sky-500" />
-          <h3 className="text-[14px] font-semibold text-ink">动效与性能</h3>
+          <h2 className="text-[14px] font-semibold text-ink">动效与性能</h2>
           <span className="text-[11.5px] text-muted">16 种可选，按块生效；全部动画只改 transform / opacity</span>
         </div>
         <span className="rounded-full bg-elevated px-2 py-0.5 text-[10.5px] font-semibold text-muted">

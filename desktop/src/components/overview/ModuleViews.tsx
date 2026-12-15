@@ -271,6 +271,12 @@ export function StackedColumnView({
           return (
             <div
               key={`${r.label}-${ri}`}
+              /* §4.202 的同族缺口：ColumnView 每根柱早就有 role="img" + 名字，
+                 这里的柱身是同一种纯 div，数据却只活在 title 里 —— 读屏器不念
+                 tooltip，于是整块图在无障碍树上是空的。名字把分段摊平：
+                 「10:05 · 成功 12 · 失败 3 · 合计 15」，一段一段都听得见。 */
+              role="img"
+              aria-label={`${r.label} · ${r.parts.map((p) => `${p.label} ${fmt(Math.max(0, p.value))}`).join(' · ')} · 合计 ${fmt(total)}`}
               className="group/col relative flex h-full min-w-0 flex-1 flex-col justify-end"
               title={`${r.label} · ${fmt(total)}`}
             >
@@ -290,7 +296,10 @@ export function StackedColumnView({
           );
         })}
       </div>
-      <div className="mt-1.5 flex justify-between gap-2 border-t border-hairline/50 pt-1 rg-t-xs text-muted">
+      {/* §4.203：座标轴上的两个时间与峰值已经有读屏可读的文字，
+          若不加 aria-hidden，读屏会把「首 label / 峰值 / 末 label」再念一遍，
+          与上面柱子的 aria-label 重复。 */}
+      <div aria-hidden className="mt-1.5 flex justify-between gap-2 border-t border-hairline/50 pt-1 rg-t-xs text-muted">
         <span className="truncate">{rows[0]?.label}</span>
         <span className="shrink-0 font-mono tabular-nums">峰值 {fmt(max)}</span>
         <span className="truncate text-right">{rows[rows.length - 1]?.label}</span>

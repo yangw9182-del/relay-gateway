@@ -109,7 +109,7 @@ export function FxPicker({
             <Sparkles size={13.5} className="text-sky-500" />
             {/* §4.107：卡内标题统一到 14px（全站「页面级卡内 h3」的多数档是 14px，
                 13.5px 这一档只在这 4 处零散出现，属于手写漂移）。 */}
-            <h3 className="text-[14px] font-semibold text-ink">积木动效</h3>
+            <h2 className="text-[14px] font-semibold text-ink">积木动效</h2>
             <span className="text-[11px] text-muted">按块挑选，互不影响</span>
           </div>
           <button

@@ -269,9 +269,9 @@ export function InspectorDrawer({
       >
         <div className="flex items-center justify-between gap-3 border-b border-hairline/75 px-4 py-3.5">
           <div className="min-w-0">
-            <h3 id="rg-insp-title" className="truncate text-[15px] font-semibold text-ink">
+            <h2 id="rg-insp-title" className="truncate text-[15px] font-semibold text-ink">
               {detail?.name || gid}
-            </h3>
+            </h2>
             <p className="truncate font-mono text-[11.5px] text-muted">
               {detail?.path || (loading ? '读取中…' : '')}
             </p>
@@ -298,7 +298,7 @@ export function InspectorDrawer({
           ) : (
             <>
               <section className="space-y-3">
-                <h4 className="text-[11.5px] font-semibold text-muted">基础属性与策略</h4>
+                <h3 className="text-[11.5px] font-semibold text-muted">基础属性与策略</h3>
                 <div className="rounded-xl border border-hairline/75 bg-elevated/55 px-3.5 py-1">
                   <KvRow
                     label="运行状态"
@@ -409,9 +409,9 @@ export function InspectorDrawer({
               </section>
 
               <section>
-                <h4 className="mb-2 text-[11.5px] font-semibold text-muted">
+                <h3 className="mb-2 text-[11.5px] font-semibold text-muted">
                   声明模型 · {detail.models.length}
-                </h4>
+                </h3>
                 {detail.models.length ? (
                   <div className="flex flex-wrap gap-1.5">
                     {detail.models.slice(0, 60).map((m) => (
@@ -430,9 +430,9 @@ export function InspectorDrawer({
 
               {rwEntries.length > 0 && (
                 <section>
-                  <h4 className="mb-2 text-[11.5px] font-semibold text-muted">
+                  <h3 className="mb-2 text-[11.5px] font-semibold text-muted">
                     模型改写规则 · {rwEntries.length}
-                  </h4>
+                  </h3>
                   <div className="flex flex-wrap gap-1.5">
                     {rwEntries.slice(0, 40).map(([k, v]) => (
                       <span
@@ -448,9 +448,9 @@ export function InspectorDrawer({
 
               <section>
                 <div className="mb-2 flex items-center justify-between">
-                  <h4 className="text-[11.5px] font-semibold text-muted">
+                  <h3 className="text-[11.5px] font-semibold text-muted">
                     绑定账号 · {detail.accounts.length}
-                  </h4>
+                  </h3>
                   <button type="button" className="btn-apple-primary px-2.5 py-1 text-[11.5px]" onClick={openAddAccount}>
                     <Plus size={13} /> 添加账号
                   </button>

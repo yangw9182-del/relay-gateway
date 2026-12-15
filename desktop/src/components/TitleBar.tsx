@@ -276,9 +276,9 @@ export function TitleBar({
             className="apple-glass w-full max-w-[380px] rounded-2xl p-5 outline-none [animation:sheetIn_220ms_cubic-bezier(0.33,1,0.68,1)]"
             onClick={(e) => e.stopPropagation()}
           >
-            <h3 id="rg-close-title" className="text-[15.5px] font-semibold text-ink">
+            <h2 id="rg-close-title" className="text-[15.5px] font-semibold text-ink">
               关闭 Relay Gateway
-            </h3>
+            </h2>
             <p className="mt-1.5 text-[12.5px] leading-relaxed text-muted">
               最小化到系统托盘后，本地网关转发服务与自动签到任务将继续在后台稳定运行。
             </p>

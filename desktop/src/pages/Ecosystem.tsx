@@ -848,7 +848,7 @@ export function EcosystemPage({
           )}
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
             <div className="apple-card p-4">
-              <h3 className="mb-2 text-[13px] font-semibold text-ink">按模型成本分布</h3>
+              <h2 className="mb-2 text-[13px] font-semibold text-ink">按模型成本分布</h2>
               <div className="max-h-[240px] space-y-1.5 overflow-auto text-[12px]">
                 {(ledger?.by_model || []).map((m: any) => (
                   <div key={m.model} className="flex items-center justify-between border-b border-hairline/40 py-1">
@@ -861,7 +861,7 @@ export function EcosystemPage({
               </div>
             </div>
             <div className="apple-card p-4">
-              <h3 className="mb-2 text-[13px] font-semibold text-ink">按订阅池/上游统计</h3>
+              <h2 className="mb-2 text-[13px] font-semibold text-ink">按订阅池/上游统计</h2>
               <div className="max-h-[240px] space-y-1.5 overflow-auto text-[12px]">
                 {(ledger?.by_provider || []).map((p: any) => (
                   <div key={p.provider} className="flex items-center justify-between border-b border-hairline/40 py-1">
@@ -875,7 +875,7 @@ export function EcosystemPage({
             </div>
           </div>
           <div className="apple-card p-4">
-            <h3 className="mb-2 text-[13px] font-semibold text-ink">最近 50 条明细（含请求上下文）</h3>
+            <h2 className="mb-2 text-[13px] font-semibold text-ink">最近 50 条明细（含请求上下文）</h2>
             {(ledger?.recent || []).length === 0 ? (
               <div className="py-2 text-[12px] text-muted">暂无记录（开启账本后有请求才会写入）</div>
             ) : (

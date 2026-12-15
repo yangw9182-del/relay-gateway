@@ -437,7 +437,7 @@ function useGridStyles() {
    两行结构下标题独占整行，任何宽度都放得下，不需要靠缩放兜底。
    早先写 clamp(12.2px, 2.6cqi, 14.2px)，反而让「同一排的卡标题字号不一样」，
    视觉上又是一层不该有的差异。 */
-.rg-dash .rg-mhead h3 {
+.rg-dash .rg-mhead h2 {
   font-size: 13px;
   letter-spacing: -0.01em;
 }
@@ -1670,13 +1670,13 @@ export function OverviewPage({
       */}
       {/* §4.108：padding 体系收口。全站 .apple-card 63 处里页面级内容卡统一 p-4，
           紧凑单行条统一 px-4 py-3。下面这张空态卡原来是 p-3.5，是「内容卡却按
-          紧凑条留白」的孤立一档 —— 卡里有 h3 + 说明 + 按钮三行，左右 14px 比
+          紧凑条留白」的孤立一档 —— 卡里有 h2 + 说明 + 按钮三行，左右 14px 比
           同类卡窄 2px，标题的左边界与上下卡的正文对不齐。 */}
       {stats && (stats.totals?.groups || 0) === 0 && (
         <div className="apple-card space-y-2 border-amber-400/40 bg-amber-500/5 p-4">
           <div className="flex flex-wrap items-center gap-2">
             {/* §4.107：卡内标题统一到 14px。 */}
-            <h3 className="text-[14px] font-semibold text-ink">还没有接入任何站点</h3>
+            <h2 className="text-[14px] font-semibold text-ink">还没有接入任何站点</h2>
             <span className="text-[11.5px] text-muted">当前是一份全新的空配置，只在本机运行，不含任何密钥</span>
           </div>
           <div className="flex flex-wrap gap-2">
@@ -1755,18 +1755,18 @@ export function OverviewPage({
         </span>
       </div>
 
-      {/* §4.108：模块管理面板同样是内容卡（h3「已放置 N 块」+ 胶囊列表），
+      {/* §4.108：模块管理面板同样是内容卡（h2「已放置 N 块」+ 胶囊列表），
           原来跟空态卡一样用 p-3.5，一起收到 p-4。 */}
       {manageOpen && (
         <div id="rg-module-manage" className="apple-card space-y-3 p-4" role="group" aria-label="模块管理">
           {/* §4.194：面板本身原来没有 role、没有名字 —— `aria-controls` 指过来之后
               读屏器只是落到一堆裸按钮上，不知道这是一块什么区域。这里补 role=group +
-              aria-label；两个分区再用 aria-labelledby 各自认领自己的 h3，
+              aria-label；两个分区再用 aria-labelledby 各自认领自己的 h2，
               于是「已放置」与「积木库」在结构上分得开，而不是 42 个按钮连成一片。 */}
           {/* 已放置的积木：逐块列出，可单独移除或复制 */}
           <div className="space-y-2" role="group" aria-labelledby="rg-mm-placed">
             <div className="flex items-center justify-between">
-              <h3 id="rg-mm-placed" className="text-[13px] font-semibold text-ink">已放置 {dash.instances.length} 块</h3>
+              <h2 id="rg-mm-placed" className="text-[13px] font-semibold text-ink">已放置 {dash.instances.length} 块</h2>
               <span className="text-[11px] text-muted">同一模板放多块时，每块可以看不同的样子</span>
             </div>
             <div className="flex flex-wrap gap-1.5">
@@ -1815,7 +1815,7 @@ export function OverviewPage({
           {/* 可添加的模板：每个模板显示已放数量，点一下就再放一块 */}
           <div className="space-y-2" role="group" aria-labelledby="rg-mm-lib">
             <div className="flex items-center justify-between">
-              <h3 id="rg-mm-lib" className="text-[13px] font-semibold text-ink">积木库</h3>
+              <h2 id="rg-mm-lib" className="text-[13px] font-semibold text-ink">积木库</h2>
               <span className="text-[11px] text-muted">共 {MODULES.length} 个模板 · 点一下再加一块</span>
             </div>
             <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3 lg:grid-cols-4">

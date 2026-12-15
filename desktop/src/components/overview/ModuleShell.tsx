@@ -13,7 +13,7 @@ export function EditableTitle({
   value?: string;
   fallback: string;
   /**
-   * 标题字号。默认留空 —— 交给 `.rg-mhead h3` 的 clamp() 随卡片宽度连续缩放；
+   * 标题字号。默认留空 —— 交给 `.rg-mhead h2` 的 clamp() 随卡片宽度连续缩放；
    * 只有控制总览这类要「大标题」的地方才显式传固定值。
    */
   size?: string;
@@ -58,7 +58,7 @@ export function EditableTitle({
   }
 
   return (
-    <h3 className={`flex min-w-0 items-center gap-1.5 font-semibold text-ink ${size}`}>
+    <h2 className={`flex min-w-0 items-center gap-1.5 font-semibold text-ink ${size}`}>
       {scope?.fx.some((f) => f === 'textScramble' || f === 'typewriter' || f === 'marquee') ? (
         <span className="min-w-0" onDoubleClick={() => setEditing(true)}>
           <FxText text={text} fx={scope.fx} />
@@ -94,7 +94,7 @@ export function EditableTitle({
           <Pencil size={10.5} />
         </button>
       )}
-    </h3>
+    </h2>
   );
 }
 
