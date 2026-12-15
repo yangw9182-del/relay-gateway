@@ -156,8 +156,13 @@ export function ModuleShell({
               /* `rg-hoverbtn`：只在 hover 时显形（opacity-0 → group-hover）。
                  窄卡里头部本来就排不下一行，它会把这一行顶成两行、自己还被
                  「移除」按钮盖住（两个按钮落在同一个 x，后者在 DOM 里更靠后 →
-                 永远点不到复制）。`useGridStyles()` 的容器查询在 <360px 收掉它。 */
-              className="rg-hoverbtn rg-iconbtn grid h-6 w-6 place-items-center rounded-md text-muted/50 opacity-0 transition-[color,background-color,border-color,opacity,box-shadow,transform] hover:bg-elevated hover:text-ink group-hover:opacity-100"
+                 永远点不到复制）。`useGridStyles()` 的容器查询在 <360px 收掉它。
+                 §4.150：`focus-visible` 必须补上。它默认 opacity-0，只有 hover 才显形，
+                 键盘 Tab 到它时（activeElement 已经是它）依然完全看不见 —— 用户拿到的是
+                 「焦点消失」而不是「按钮出现」。同组的「移除」按钮本来就常显，所以这个
+                 缺陷只影响复制这一个。加 pointer-events-auto 是因为父级安静态并不挂
+                 pointer-events-none，但 focus 态显形后仍要能点到，写法与其它 hoverbtn 一致。 */
+              className="rg-hoverbtn rg-iconbtn grid h-6 w-6 place-items-center rounded-md text-muted/50 opacity-0 transition-[color,background-color,border-color,opacity,box-shadow,transform] hover:bg-elevated hover:text-ink focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover:opacity-100"
             >
               <CopyPlus size={13} />
             </button>

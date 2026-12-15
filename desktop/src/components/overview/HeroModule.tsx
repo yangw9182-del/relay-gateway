@@ -33,7 +33,7 @@ export function HeroModule({ ctx }: { ctx: OverviewCtx }) {
               type="button"
               onClick={scope.duplicate}
               title="复制这一块（形态一起带走）"
-              className="grid h-6 w-6 place-items-center rounded-md text-muted/50 opacity-0 transition-[color,background-color,border-color,opacity,box-shadow,transform] hover:bg-elevated hover:text-ink group-hover:opacity-100"
+              className="grid h-6 w-6 place-items-center rounded-md text-muted/50 opacity-0 transition-[color,background-color,border-color,opacity,box-shadow,transform] hover:bg-elevated hover:text-ink focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover:opacity-100"
             >
               <CopyPlus size={13} />
             </button>

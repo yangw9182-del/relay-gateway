@@ -1076,8 +1076,17 @@ export function SettingsPage({
                       >
                         {ep.m}
                       </span>
-                      <code className="min-w-0 flex-1 truncate font-mono text-[12px] text-ink">{ep.p}</code>
-                      <span className="shrink-0 text-[11.5px] text-muted">{ep.h}</span>
+                      {/* §4.150：这两列的主次被写反了。原来是 code 拿 `flex-1`（basis 0），
+                          说明文字 `shrink-0`（basis auto）—— 说明越长，越先把 code 挤成
+                          「/v1/chat/…」。1340 宽下 9 条路径有 3 条被省略号吃掉（最长那条
+                          可用 162px / 需要 244px）。现在反过来：code 走 flex 默认
+                          （basis auto，按内容拿宽度，只在整行实在放不下时才 shrink + 省略），
+                          说明拿 `flex-1`（basis 0，吃掉所有剩余宽度并自己省略）。
+                          结果：路径优先完整，说明短就打点，两者都放不下时路径才打点。 */}
+                      <code className="min-w-0 shrink truncate font-mono text-[12px] text-ink">{ep.p}</code>
+                      {/* 说明被截断时用 title 兜底：路径完整优先，说明只是注解，
+                          截了要能在悬停时看全（1340 宽下 9 条里有 3 条说明会打点）。 */}
+                      <span className="min-w-0 flex-1 truncate text-right text-[11.5px] text-muted" title={ep.h}>{ep.h}</span>
                       <button
                         type="button"
                         className="btn-apple-ghost h-6 w-6 p-0"
