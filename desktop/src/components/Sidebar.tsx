@@ -187,9 +187,17 @@ export function Sidebar({ view, onSelect, stats, listen, themeId, onCycleTheme }
 
   return (
     <aside className="flex w-[224px] shrink-0 flex-col border-r border-hairline/80 bg-sidebar/95 backdrop-blur-xl">
+      {/* §4.217：滚动条的 9px 槽位必须三条容器一致。
+          实测：`gutter: auto` 且不溢出时 clientWidth 223、导航项 199.2；
+          一旦溢出（当前 scrollHeight 609 / clientHeight 483）就变成
+          214 / 190.4 —— 也就是说内容宽会在「刚好装得下」与「装不下」之间
+          跳 8.8px。主内容与 `.rg-fill-body` 都已经用 `stable`，这里补齐后
+          三者恒预留 9px，内容宽度不再随滚动条有无而跳动。
+          注意：`stable` 是「恒预留」，所以导航项恒为 190.4，而不是 199.2
+          —— 侧栏本来就一直溢出，视觉与改动前完全一致，只是不再可能跳。 */}
       <nav
         ref={navRef}
-        className="flex-1 overflow-y-auto px-3 pb-3 pt-4"
+        className="flex-1 overflow-y-auto px-3 pb-3 pt-4 [scrollbar-gutter:stable]"
         aria-label="主导航"
         style={navMask ? { maskImage: navMask, WebkitMaskImage: navMask } : undefined}
       >

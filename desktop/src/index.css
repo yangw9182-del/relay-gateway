@@ -1063,11 +1063,23 @@ html[data-fx='off'] .rg-toast {
      算术：basis 178 + 48 + 98 = 278，卡 229 → 亏空 49 全由 body 吸收 → body 83px
      （约两行表格），总高恰好 229。
      5 个页面共用这条规则（Accounts / CallHistory / Groups / Models / Logs）。 */
+  /* §4.217：`scrollbar-gutter: stable` —— 消除「表格少到不滚动 / 多到要滚动」两态之间
+     的内容宽度横跳。实测（账号运维，.rg-fill-body 589 外框）：
+       行数不足（不滚动）  clientWidth 589   内层表格 w 588.8
+       行数足够（要滚动）  clientWidth 580   内层表格 w 580     ← 缩 8.8px
+     同一份数据在翻页、筛选、批量删除之间来回切，所有列、日期、尾号都会横移 9px。
+     注入 `scrollbar-gutter: stable` 后内层恒为 580，跳动消失。
+     副作用只有「本来不滚动的表格卡永久留一个 9px 空槽」，而
+     `::-webkit-scrollbar-track { background: transparent }`（本文件 L3083 段）
+     让这个空槽完全不可见 —— 与页壳主内容 `[scrollbar-gutter:stable]`
+     （App.tsx）的行为早已一致，所以这不是新形态，是把唯一遗漏的一层补齐。
+     5 个页面共用（Accounts / CallHistory / Groups / Models / Logs）。 */
   .rg-fill > .rg-fill-body {
     flex: 1 1 132px;
     min-height: 0;
     max-height: none;
     overflow: auto;
+    scrollbar-gutter: stable;
   }
   /* §4.155 删死代码：`.rg-fill > .rg-fill-body-sm` 在全仓零引用
      （5 个页面用的是 `.rg-fill-body`：Models / Logs / Groups / CallHistory / Accounts）。
