@@ -185,6 +185,13 @@ html:not(.dark) .text-rose-500 {
 html:not(.dark) .text-violet-500 {
   color: rgb(109 40 217);
 }
+/* §4.172 indigo 是后来才出现在界面上的第六个语义色（`MotionPanel` 的「玻璃拟态」图标），
+   上面那批 500 档映射漏了它：indigo-500 在四套浅色主题的 canvas 上 3.71~3.99，
+   连非文本的 3.0 都贴线，白卡上 4.27~4.47 也读着发灰。按同一取向提到 700 档
+   （四套浅色 6.57~7.05）。`text-indigo-500` 全站只有这一处图标，不会牵动别处。 */
+html:not(.dark) .text-indigo-500 {
+  color: rgb(67 56 202);
+}
 
 /* 600 档同样过不了 AA：emerald-600 3.77 / sky-600 4.10 / amber-600 3.19。
    600 档还大量用在「同色系 12~15% 浅底 + 600 字」的胶囊按钮上（登录反代页
@@ -272,6 +279,29 @@ html.dark[data-theme='nord'] .dark\:text-rose-400 {
 html.dark[data-theme='nord'] .text-violet-400,
 html.dark[data-theme='nord'] .dark\:text-violet-400 {
   color: rgb(196 181 253);
+}
+/* §4.172 补的 `-600` 档徽章（`AdvancedPanels.tsx` 路由解释表里的「主力 / 实测OK /
+   垫底 / 声明」）在 nord 上还差一点点：它们带的是 `dark:text-*-300`，而 nord 的
+   300 档落在同色系 15% 浅底 + elevated 上只有 sky 4.40 / violet 4.26 / rose 4.24，
+   仍在 4.5 以下。所以 nord 单独把 `.text-*-600` 提到 200 档（同底 5.51~5.70）。
+   特异性 0,3,1 高于 `dark:text-*-300` 的 0,2,0，不需要 `!important`；
+   放在上面那批 nord 规则之后也好读：先 400/500，再 600。
+   这五个 `.text-*-600` 类名全站只有那四个小徽章与一处 `HardDrive` 图标在用，
+   提到 200 档不会牵动别的元素。 */
+html.dark[data-theme='nord'] .text-sky-600 {
+  color: rgb(186 230 253);
+}
+html.dark[data-theme='nord'] .text-emerald-600 {
+  color: rgb(167 243 208);
+}
+html.dark[data-theme='nord'] .text-amber-600 {
+  color: rgb(253 230 138);
+}
+html.dark[data-theme='nord'] .text-violet-600 {
+  color: rgb(221 214 254);
+}
+html.dark[data-theme='nord'] .text-rose-600 {
+  color: rgb(254 205 211);
 }
 /* 「停用当前页」这类危险按钮是 `bg-rose-500/[0.12] + text-rose-600`，
    暗色走 @apply 生成的 `:is(.dark *)` 变体，DOM 上没有 `dark:text-rose-400`

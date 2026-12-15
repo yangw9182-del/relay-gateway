@@ -66,7 +66,7 @@ export function MotionSettingsCard({ onToast }: { onToast: (msg: string, kind?: 
           onToggle={() => patch({ powerSaver: !motion.powerSaver })}
         />
         <Row
-          icon={<Droplets size={13.5} className="text-indigo-500" />}
+          icon={<Droplets size={13.5} className="text-indigo-500 dark:text-indigo-300" />}
           title="玻璃拟态"
           desc="卡片半透明 + 背景模糊；GPU 开销较大，低配机器建议关闭"
           on={motion.glass}

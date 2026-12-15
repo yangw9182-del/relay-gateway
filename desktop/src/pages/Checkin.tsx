@@ -1010,7 +1010,10 @@ export function CheckinPage({
                         type="button"
                         disabled={runningSite === x.name || !!status?.running}
                         onClick={() => void runCheckin([x.name], true)}
-                        className="btn-apple-ghost px-2 py-1 text-[11.5px] text-sky-500 hover:text-sky-600"
+                        /* §4.172 `hover:text-sky-600` 在深色是「越悬越暗」：sky-600 在
+                           obsidian surface 4.41 / forest elevated 3.33 / nord 2.11，
+                           悬停反而跌破阈值；补 `dark:hover:text-sky-300`（全主题 ≥8.19）。 */
+                        className="btn-apple-ghost px-2 py-1 text-[11.5px] text-sky-500 hover:text-sky-600 dark:hover:text-sky-300"
                       >
                         <RotateCw size={12} className={runningSite === x.name ? 'animate-spin' : ''} />
                         {runningSite === x.name ? '执行中' : '重签'}

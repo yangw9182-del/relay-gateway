@@ -852,10 +852,17 @@ export function RoutingExplainCard({
                     <div className="truncate">{r.gid}</div>
                     <div className="truncate text-muted">{r.acct}</div>
                     <div className="mt-0.5 flex flex-wrap gap-1">
-                      {r.primary && <span className="rounded bg-sky-500/15 px-1 text-sky-600">主力</span>}
-                      {r.caps_ok && <span className="rounded bg-emerald-500/15 px-1 text-emerald-600">实测OK</span>}
-                      {r.soft && <span className="rounded bg-amber-500/15 px-1 text-amber-600">垫底</span>}
-                      {r.declares && <span className="rounded bg-violet-500/15 px-1 text-violet-600">声明</span>}
+                      {/* §4.172 这四个小徽章是全站唯一「浅色语义档 + 无深色配对」的地方：
+                          深色四主题实测 1.57~3.55，全部跌破 4.5。这里配 `dark:text-*-300`
+                          而不是全站惯用的 400：它们坐在同色系 15% 浅底上、又是 10.5px 小字，
+                          400 档在 forest 的 violet / rose 只有 4.37 / 4.56，贴线；
+                          300 档同底实测 6.44~7.30，与既有 `text-violet-400 → violet-300`
+                          的取向一致。nord 再亮一档，由 `index.css` 的
+                          `.text-*-600` → 200 档规则兜底（同底 5.51~5.70）。 */}
+                      {r.primary && <span className="rounded bg-sky-500/15 px-1 text-sky-600 dark:text-sky-300">主力</span>}
+                      {r.caps_ok && <span className="rounded bg-emerald-500/15 px-1 text-emerald-600 dark:text-emerald-300">实测OK</span>}
+                      {r.soft && <span className="rounded bg-amber-500/15 px-1 text-amber-600 dark:text-amber-300">垫底</span>}
+                      {r.declares && <span className="rounded bg-violet-500/15 px-1 text-violet-600 dark:text-violet-300">声明</span>}
                     </div>
                   </td>
                   <td className="px-2 py-1 text-right font-mono text-ink">{r.score}</td>
@@ -1282,7 +1289,9 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
 
         <div className="apple-card space-y-2.5 p-4">
           <div className="flex items-center gap-2 font-semibold text-ink">
-            <HardDrive size={15} className="text-emerald-600" />
+            {/* §4.172 图标同样不达标：emerald-600 在 nord elevated 只有 2.29，
+                暗色四主题一味用 600 档会整片发闷；补 `dark:text-emerald-400`。 */}
+            <HardDrive size={15} className="text-emerald-600 dark:text-emerald-400" />
             <span>存储占用与安全瘦身（快照 / 备份 / 数据库）</span>
           </div>
           {!storage ? (
