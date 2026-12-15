@@ -1100,6 +1100,13 @@ export function SettingsPage({
                         className="btn-apple-ghost h-6 w-6 p-0"
                         onClick={() => copyTxt(ep.p, '接口路径')}
                         title="复制路径"
+                        /* §4.195：这排 9 个图标按钮原本共用 `title="复制路径"`，而 title
+                           同时是可访问名的兜底 —— 读屏器的按钮列表里于是出现 9 个一模一样
+                           的「复制路径 按钮」，逐条听下来分不出复制的是哪条端点（与 §4.194
+                           同族）。可访问名补上方法与路径就唯一了；title 留给鼠标 tooltip。
+                           路径本身偏长（`/v1beta/models/:model:generateContent` 有 38 字符），
+                           但这里是逐个按钮朗读，宁长勿糊。 */
+                        aria-label={`复制接口路径 ${ep.m} ${ep.p}`}
                       >
                         <Copy size={13} />
                       </button>
