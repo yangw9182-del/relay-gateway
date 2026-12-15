@@ -20058,6 +20058,212 @@ npm run build      2257 modules / 4.88s
                    index-DY3R8kKJ.js   405.90 kB (gzip 124.90)
 ```
 
+### 4.164 关闭确认弹层补齐入场动效与对话框语义（全站 8 个弹层里唯一的裸弹层）
+
+#### 4.164.1 症状
+
+按标题栏右上角的 ✕，画面「啪」一下换成一个确认对话框 —— 遮罩、面板都是同一帧
+硬切，没有任何过渡。实测（点 ✕ 后 60ms 采样，`getAnimations({ subtree: true })`）：
+
+```json
+{
+  "layerCls": "fixed inset-0 z-[80] grid place-items-center bg-black/40 p-4 backdrop-blur-sm",
+  "panelCls": "apple-glass w-full max-w-[380px] rounded-2xl p-5",
+  "layerAnim":  "none 0s",
+  "panelAnim":  "none 0s",
+  "animsN":     0,
+  "panelRole":  null,
+  "ariaModal":  null,
+  "active":     "BODY",
+  "afterEsc":   true
+}
+```
+
+四件事同时缺失：
+
+1. **没有入场动效** —— 遮罩与面板同一帧出现，`getAnimations()` 子树内 0 条。
+2. **没有对话框语义** —— `role` 与 `aria-modal` 都是 `null`，读屏不会播报「进入对话框」，
+   也不会播报标题。面板内有一个 `h3`，但没有 `aria-labelledby` 指向它。
+3. **没有焦点管理** —— 打开后 `activeElement` 仍是 `BODY`（实测字符串开头是页面
+   第一个 tabbable 的「跳到主内容」），键盘用户按 Tab 会一路跑到底下被遮住的页面上。
+4. **Esc 关不掉** —— `App.tsx` 的全局 Escape handler 只处理 `sheet` / `palette` /
+   `inspGid` 三个状态，`showClose` 不在里面。实测派发 `keydown Escape` 后
+   `afterEsc: true`（弹层仍在）。
+
+而它偏偏是**命中率第二高**的弹层：标题栏右上角的 ✕ 就在鼠标必经路径上，比
+命令面板（Ctrl+K）、动效面板（卡片角上的小图标）都要容易点到。
+
+#### 4.164.2 定位：全站 8 个弹层的横向对比
+
+| 弹层 | 文件 | 遮罩 | 面板入场 | 对话框语义 | 焦点管理 | Esc |
+| --- | --- | --- | --- | --- | --- | --- |
+| SheetModal | `components/SheetModal.tsx` | `rg-veil` | `sheetIn 220ms` | ✅ | `useModalFocus` | ✅ |
+| CommandPalette | `components/CommandPalette.tsx` | `rg-veil` | `rg-cmdk-panel` | ✅ | `useModalFocus` | ✅ |
+| InspectorDrawer | `components/InspectorDrawer.tsx` | —— | `drawerIn 240ms` | ✅ | 手写 effect（等价） | 由 App 全局 |
+| **关闭确认** | **`components/TitleBar.tsx`** | **——** | **——** | **——** | **——** | **——** |
+| FxPicker | `components/overview/FxPicker.tsx` | `rg-veil` | `rg-pop-panel` | ✅ | 手写 effect | ✅ |
+| Subscriptions OAuth | `pages/Subscriptions.tsx` | `rg-veil` | `sheetIn` | —— | `useModalFocus` | ✅ |
+| Subscriptions Token | `pages/Subscriptions.tsx` | `rg-veil` | `sheetIn` | —— | `useModalFocus` | ✅ |
+| Checkin Cookie | `pages/Checkin.tsx` | `rg-veil` | `sheetIn` | —— | `useModalFocus` | ✅ |
+
+八行里只有关闭确认这一行整排是空 —— 它不是「风格不一致」，是**功能没做完**：
+动效、语义、焦点、Esc 四项全无。这也是为什么用户会觉得「动效根本没体现出来」：
+不是没有动效体系，是这个弹层压根没接进去。
+
+（`InspectorDrawer` 的遮罩没有 `rg-veil`，属于另一类，但它的面板有 `drawerIn 240ms`、
+有完整 `role`/`aria-modal`/焦点陷阱，视觉上「打开」是有过渡的，暂不动。）
+
+#### 4.164.3 改法：四项全部复用既有资产，不新增一行 CSS
+
+`desktop/src/components/TitleBar.tsx`：
+
+```tsx
+// L18 后新增
+import { useModalFocus } from '../lib/modal-focus';
+
+// copyTimer useRef 之后新增
+const closePanelRef = useRef<HTMLDivElement | null>(null);
+useModalFocus(closePanelRef, () => setShowClose(false), showClose);
+```
+
+弹层本体：
+
+```tsx
+<div
+  className="rg-veil fixed inset-0 z-[80] grid place-items-center bg-black/40 p-4 backdrop-blur-sm"
+  onClick={() => setShowClose(false)}
+>
+  <div
+    ref={closePanelRef}
+    tabIndex={-1}
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="rg-close-title"
+    className="apple-glass w-full max-w-[380px] rounded-2xl p-5 outline-none [animation:sheetIn_220ms_cubic-bezier(0.33,1,0.68,1)]"
+    onClick={(e) => e.stopPropagation()}
+  >
+    <h3 id="rg-close-title" className="text-[15.5px] font-semibold text-ink">
+      关闭 Relay Gateway
+    </h3>
+```
+
+逐项对应：
+
+- **遮罩** `.rg-veil` → `veilIn 160ms ease-out`（与 SheetModal / CommandPalette /
+  三个导入弹层完全一致）。160ms 落在「微交互 100–200ms」区间，遮罩本来就不该慢。
+- **面板** `[animation:sheetIn_220ms_cubic-bezier(0.33,1,0.68,1)]` → 与三个导入弹层
+  同一份 keyframes（`opacity 0→1` + `translateY(8px) scale(0.985) → none`），
+  220ms 落在「弹层 200–300ms」区间。**`fill-mode` 保持默认 `none`**，遵守全站
+  唯一例外规则（只有 `Overview.tsx` L843 的 `rgEnter` 用 `both`）。
+- **语义** `role="dialog"` + `aria-modal="true"` + `aria-labelledby="rg-close-title"`，
+  `h3` 补 `id`。`tabIndex={-1}` 让面板本身可编程聚焦，`outline-none` 去掉聚焦环
+  （焦点实际落在第一个按钮上，面板不会长期持焦）。
+- **焦点** `useModalFocus(closePanelRef, () => setShowClose(false), showClose)`：
+  30ms 后把焦点送到第一个可聚焦元素（「取消」）、Tab 在 3 个按钮内循环、
+  Esc 关闭、关闭后把焦点还给打开它的 ✕。
+
+为什么用 `rg-veil` + `sheetIn` 而不是新写一条 keyframes：这三个导入弹层
+（Cookie / OAuth / Token）的形状与语义都和关闭确认最近 —— 都是「居中小面板 +
+一句说明 + 两三个按钮」，用同一份入场会让用户读成「同一类东西」。新增动画只会
+多一套要维护的四态兜底。
+
+#### 4.164.4 验收：动效、语义、焦点、Esc 四项逐一实测
+
+probe 1340×860（`iw 1340 / ih 860`，19 张卡，`fx=on / theme=sand`），点 ✕ 后 70ms：
+
+```
+layer.animation      veilIn 0.16s
+panel.animation      sheetIn 0.22s cubic-bezier(0.33, 1, 0.68, 1)
+panel.fillMode       none
+panel.getAnimations() 1
+role                 dialog
+aria-modal           true
+aria-labelledby      rg-close-title → 「关闭 Relay Gateway」
+```
+
+焦点：
+
+```
+70ms   → 「取消」
+420ms  → 「取消」（稳定，没有反复抢焦）
+可聚焦项 = [取消, 最小化到托盘, 退出程序]
+```
+
+Tab 循环用**真实按键**（`tools.browser.press`）验证，连按 3 次 → 焦点落在
+「退出程序」且 `inPanel: true`；从首项 Shift+Tab → 绕到「退出程序」。
+
+> 方法学：程序化 `document.dispatchEvent(new KeyboardEvent('Tab'))` 连发四次焦点
+> 一步不动 —— React 的合成事件系统会拦下它。验 Tab 必须用真实输入。
+
+完整闭环：
+
+```
+openerOk      true   ✕ 先 focus，作为 opener
+openedAt120   true   120ms 时面板已在
+focusedIn     true   焦点已在面板内
+Esc（真实按键）→ layerGone true / panelGone true
+backToBtn     true   焦点回到 ✕
+activeLabel   "关闭窗口"
+```
+
+#### 4.164.5 四态回归
+
+`html.dataset` 逐项置位 + `dispatchEvent(new Event('rg:motion'))`（reduceMotion 用
+`rg:reduce-motion`），打开弹层后 60ms 采样：
+
+```
+base         layer veilIn  running  op 0   panel sheetIn running  1 条
+powerSave    layer none           op 1   panel none            0 条
+reduceMotion layer none           op 1   panel none            0 条
+fxOff        layer none           op 1   panel none            0 条
+hidden       layer veilIn  running  op 0   panel sheetIn running  1 条
+restored     layer veilIn  running  op 0   panel sheetIn running  1 条
+finalDs      fx=on / powerSave=null / reduceMotion=null / hidden=null
+```
+
+三个「停」的状态全部 `animation: none` 且 `opacity: 1`（面板与遮罩立刻可见，
+不会因为停动画而透明的卡在 0）。`hidden` 下保持 `running` 是探针 timing 结果 ——
+`data-hidden` 的规则是 `animation-play-state: paused`，窗口真隐藏时浏览器本来
+就不推进帧，量不到差别；关键是它**没有被改成 `none`**，切回来不会有跳变。
+
+四态兜底没有新增任何规则：`index.css` 里 `.rg-veil` 与
+`[class*='[animation:sheetIn']` 两条前缀匹配早就覆盖了这两者。
+
+#### 4.164.6 改动文件
+
+```
+desktop/src/components/TitleBar.tsx   +1 import / +1 ref / +1 useModalFocus / 弹层属性
+```
+
+没有改 CSS、没有新增 keyframes、没有改 `lib/modal-focus.ts`。
+
+#### 4.164.7 门禁
+
+```
+npx tsc --noEmit   TSC_EXIT=0
+chkbt.py           css block lines 77..872 / issues 0 / total lines 1640
+chkcss.py          lines 2705 / bytes 124710 / braces 273 = 273 / unclosed comments 0
+npm run build      2257 modules / 5.01s
+                   index-De97MTxh.css  98.27 kB (gzip 17.90)
+                   index-ZAqjwcwF.js   406.13 kB (gzip 125.01)
+```
+
+CSS 源文件没动（仍 2705 行 / 124710 B），但 dist CSS 从 `98.21 kB` 变成
+`98.27 kB`、hash 从 `BGQtFK0G` 变成 `De97MTxh` —— TSX 里新增的
+`[animation:sheetIn_220ms_...]` 工具类被 Tailwind 重新扫描生成，属正常。
+
+#### 4.164.8 方法论：判断「动效没生效」要先数 `getAnimations()`
+
+「动效没体现出来」有两种完全不同的原因，很容易误判：
+
+1. **动画在跑但看不出来** —— 曲线太陡（§4.160 之前所有弹层前 38% 时间就跑完 96%
+   行程）、或者位移太小（`translateY(2px)`）。
+2. **根本没有动画** —— 元素上压根没挂 `animation`，`getAnimations()` 返回空数组。
+
+区分办法：`el.getAnimations({ subtree: true }).length`。0 就是 0，曲线再改也没用。
+本次关闭确认弹层属于第 2 类 —— 在同一个仓库里，它的邻居全是第 1 类（或者是好的），
+所以肉眼看「有的弹层有动效、这个没有」时，应该先怀疑「没接进来」而不是「动效太弱」。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
