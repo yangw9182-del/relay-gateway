@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Search } from 'lucide-react';
 import { useModalFocus } from '../lib/modal-focus';
 
@@ -7,6 +7,21 @@ export interface PaletteCommand {
   tag: string;
   run: () => void;
 }
+
+/**
+ * §4.198：结果行右侧那个英文 tag（View / Run / Theme / Auth / Search / Window）
+ * 是给眼睛扫的短标识。按钮的可访问名由文本内容拼出来，于是读屏念的是
+ * 「接入站点View」「拉取新出口 IPRun」—— 中英文直接粘在一起，中间没有停顿。
+ * 这里给一份中文对照，只用于 aria-label，界面上的英文 tag 保持原样。
+ */
+const TAG_CN: Record<string, string> = {
+  View: '视图',
+  Run: '操作',
+  Theme: '主题',
+  Auth: '密钥',
+  Search: '搜索',
+  Window: '窗口',
+};
 
 export function CommandPalette({
   open,
@@ -23,6 +38,11 @@ export function CommandPalette({
   const [sel, setSel] = useState(0);
   const panelRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  /* §4.198：结果行的 id 必须稳定且唯一，供 `aria-activedescendant` 指向。
+     `useId` 保证同一页面上多个实例（预览、测试）也不会撞号。 */
+  const uid = useId();
+  const optionId = (i: number) => `${uid}-opt-${i}`;
+  const listId = `${uid}-list`;
 
   /* §4.152：Esc / Tab 循环 / 关闭后归还焦点统一走 useModalFocus。
      原来 Esc 只挂在 input 的 onKeyDown 上 —— 用户 Tab 到列表按钮之后再按 Esc
@@ -110,6 +130,18 @@ export function CommandPalette({
           <Search size={16} className="shrink-0 text-muted" />
           <input
             aria-label="搜索视图、操作或站点"
+            /* §4.198：方向键高亮原来是**纯视觉**的 —— 只有 `bg-zinc-900 text-white`
+              这一层内联样式在动，无障碍树上什么都没变。读屏用户按 ↑↓ 听不到任何反馈，
+              也不知道回车会执行哪一条（实测：input 上没有 role/aria-expanded/
+               aria-controls/aria-activedescendant，结果行上没有 role/aria-selected）。
+              按 ARIA combobox 模式补齐：输入框是 combobox，列表是 listbox，
+              当前项用 aria-activedescendant 指过去 —— 它的值一变，读屏器就会念新的选项，
+              这是唯一能在「焦点不动」前提下播报高亮变化的标准做法。 */
+            role="combobox"
+            aria-expanded={items.length > 0}
+            aria-controls={listId}
+            aria-autocomplete="list"
+            aria-activedescendant={items.length ? optionId(sel) : undefined}
             autoFocus
             value={q}
             onChange={(e) => {
@@ -124,7 +156,15 @@ export function CommandPalette({
           </kbd>
         </div>
 
-        <div ref={listRef} className="max-h-[45vh] overflow-y-auto p-2">
+        <div
+          ref={listRef}
+          /* 空态那行「没有匹配的命令」不是 option，此时不挂 listbox，
+             否则 listbox 里塞了个非 option 子节点。 */
+          role={items.length ? 'listbox' : undefined}
+          id={items.length ? listId : undefined}
+          aria-label={items.length ? '命令结果' : undefined}
+          className="max-h-[45vh] overflow-y-auto p-2"
+        >
           {!items.length ? (
             <div className="py-6 text-center text-[12.5px] text-[#86868B]">没有匹配的命令</div>
           ) : (
@@ -134,6 +174,16 @@ export function CommandPalette({
                 <button
                   key={it.title + idx}
                   type="button"
+                  id={optionId(idx)}
+                  /* role=option 只换语义，元素仍是 <button>：Tab 照样能落上来、
+                     回车/空格照样原生触发 click（useModalFocus 的 FOCUSABLE 也是按
+                     button 匹配的，Tab 陷阱不受影响）。 */
+                  role="option"
+                  aria-selected={active}
+                  /* §4.198：可访问名由文本内容拼，原来是「接入站点View」这种
+                     中英直接粘连。tag 是给眼睛扫的，读屏这边换成中文并用逗号断开。
+                     界面上那个英文 tag 保持原样，不动。 */
+                  aria-label={`${it.title}，${TAG_CN[it.tag] || it.tag}`}
                   onMouseEnter={() => setSel(idx)}
                   onClick={() => {
                     it.run();
