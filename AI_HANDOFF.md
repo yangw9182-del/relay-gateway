@@ -18325,6 +18325,241 @@ JS +1.10 kB 是 `fx-idle.ts` 的 observer + 选择器逻辑本身；CSS +0.20 kB
    而它不会报错，只会让所有验收数字变成噪声。核对方式：`hosts` 数量必须等于
    `getAnimations()` 里同名动画的条数。
 
+## 4.154 指针类动效根本不看开关：四个安静态里有两个是假的
+
+前面 4.151 / 4.152 / 4.153 三节分别修了「hover 颜色硬切」「命令面板键盘」「视口外呼吸环」。
+这一节换个方向查**开关本身守不守信用** —— 用户把「省电 / 减少动效 / 关闭动效 / 窗口隐藏」
+四个开关逐个打开，是否真的每一条动效都停了。
+
+结论不乐观：**指针跟手类动效只听了四个开关里的两个。**
+
+#### 4.154.1 实测：关了开关，hero 还在跟着鼠标走
+
+测法是首页 hero 区那块 `Magnetic`（`.inline-flex.w-full`），在视口里移动鼠标后读
+`transform`：
+
+```
+base                  translate3d(-4.68px, -3.75px, 0px)   ← 跟手（正常）
+data-fx='off'         translate3d(-4.68px, -3.75px, 0px)   ← 还在跟手
+data-reduce-motion=1  translate3d(-4.68px, -3.75px, 0px)   ← 还在跟手
+```
+
+两个「关掉动效」的开关都开到底了，位移一点没少。这不是视觉上的抖动，是**每帧都在跑**：
+`pointermove` 里一个 `requestAnimationFrame` 写一次 `style.transform`，强制同帧样式重算。
+
+顺带查了同类代码 `FxCard.tsx` 的 `pointerFxOff()`，它读了 `reduce-motion` 和 `fx=off`，
+**漏了 `data-power-save`** —— 也就是省电模式下 tilt（卡片倾斜）与 magnetic 照样跟手。
+聚光灯（spotlight）没漏，因为它在更前面就被 `spotOn` 那块逻辑挡掉了。
+
+#### 4.154.2 双重根因：只读一个属性 + 依赖数组只有 `[strength]`
+
+第一层很直白，`components/Interactions.tsx` 里原来的 `reduced()`：
+
+```ts
+function reduced() {
+  return document.documentElement.dataset.reduceMotion === '1';
+}
+```
+
+只读 `data-reduce-motion`。`data-fx='off'` 与 `data-power-save='1'` 都不看。
+
+第二层更隐蔽，也更值得记：`Magnetic` 的 effect
+
+```ts
+useEffect(() => { ... }, [strength]);
+```
+
+依赖数组里只有 `strength`。也就是说 **开关状态是挂载时读一次的快照** ——
+组件挂上去的时候开关是什么样，就永远是什么样。用户在应用里点「关闭动效」，
+`documentElement.dataset.fx` 确实变成了 `'off'`，`rg:motion` 事件也发了，
+但 `Magnetic` 的 effect 不会重跑，`pointermove` 监听器留在 `window` 上，
+每次移动都白算一次。
+
+**光把 `reduced()` 补全还不够** —— 补全了也只是「下次挂载才生效」。
+必须让开关变化真的驱动 effect 重跑。
+
+#### 4.154.3 抽 `usePointerFxOff()`：订阅三个事件源
+
+修法是在 `Interactions.tsx` 里加一个 hook，把「此刻要不要停」做成 React 状态：
+
+```tsx
+function usePointerFxOff(): boolean {
+  const [off, setOff] = useState(reduced);
+  useEffect(() => {
+    const sync = () => setOff(reduced());
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    mq.addEventListener('change', sync);
+    window.addEventListener('rg:motion', sync);
+    window.addEventListener('rg:reduce-motion', sync);
+    sync();
+    return () => {
+      mq.removeEventListener('change', sync);
+      window.removeEventListener('rg:motion', sync);
+      window.removeEventListener('rg:reduce-motion', sync);
+    };
+  }, []);
+  return off;
+}
+```
+
+`reduced()` 同时补全成四来源：
+
+```ts
+function reduced() {
+  const el = document.documentElement;
+  if (el.dataset.reduceMotion === '0') return false;      // 显式关优先
+  if (el.dataset.reduceMotion === '1') return true;
+  if (el.dataset.fx === 'off') return true;
+  if (el.dataset.powerSave === '1') return true;
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+```
+
+`prefers-reduced-motion` 放在最后，因为它是**系统级兜底**：
+应用内属性一个都没设的时候才轮到它。前面三条一旦命中就直接返回，
+不给系统偏好翻盘的机会 —— 反过来说，应用内设为 `'0'`（用户明确说「我就要动效」）
+时也不能被系统偏好压掉，所以 `'0'` 的判断必须在最前面。
+
+`Magnetic` 这一侧：
+
+```tsx
+const off = usePointerFxOff();
+
+useEffect(() => {
+  const el = ref.current;
+  if (!el) return;
+  if (off) {
+    el.style.transform = '';
+    el.style.transition = '';
+    return;                     // 早退，不挂任何监听器
+  }
+  ...
+}, [strength, off]);            // ← 关键是多了 off
+```
+
+两个细节：
+
+1. **`off` 分支里要把 `transform` / `transition` 显式清空**。用户可能是在动画跑
+   到一半时关开关的，那一刻元素上还留着 `translate3d(-4.7px, ...)`。只是「不再写新值」
+   不会把它归位，元素会**永远歪在那里**。清掉才是真的回到静止态。
+2. **早退放在挂监听器之前**，不是在里面加 `if (off) return`。这样关掉时监听器根本不挂，
+   `pointermove` 回到「零开销」，而不是「照样触发、进去发现要停、再返回」。
+
+#### 4.154.4 `FxCard.pointerFxOff()` 补上 powerSave
+
+`FxCard.tsx` 那个函数是给 tilt / magnetic / spotlight 三件套共用的判断，
+顺序是「dataset 优先、media query 兜底」，这次只加一行：
+
+```ts
+if (el.dataset.fx === 'off') return true;
+if (el.dataset.powerSave === '1') return true;   // ← 本节新增
+```
+
+省电模式的语义是「能不动就不动」，指针跟手是纯粹的氛围效果，没有信息价值，
+必须停。注意这一处**不能**顺手把 `data-hidden` 也加进来：
+窗口隐藏时指针本来就不会移动，加进去只是多一次判断，没有收益。
+
+#### 4.154.5 验收：四个开关逐个过，且都能回得来
+
+只测「关掉后停了」是不够的 —— 更常见的 bug 是**关掉能停、打开回不来**
+（effect 依赖没重跑就是这个症状）。所以每个状态都测「关」和「恢复」两侧：
+
+```
+base            translate3d(-4.79717px, -3.76352px, 0px)   ← 跟手
+fxOff           (none)                                      ← 关掉动效（停）
+fxBack          translate3d(-4.79717px, -3.76352px, 0px)   ← 再打开（恢复）
+reduceMotion    (none)                                      ← 减少动效（停）
+powerSave       (none)                                      ← 省电（停，本节新补的那条）
+restored        translate3d(-4.79717px, -3.81662px, 0px)   ← 全部恢复
+```
+
+`fxBack` 与 `base` 数值完全一致（`-4.79717 / -3.76352`），说明恢复后走的是同一套
+跟手逻辑、没有残留状态；`restored` 比 `base` 在 y 上差 0.05px，那是鼠标最终停在
+略不同的位置，不是误差。
+
+**做这一步时有个必要的操作细节**：改 `document.documentElement.dataset.xxx` 之后
+必须自己派发事件，React 才收得到：
+
+```js
+document.documentElement.dataset.fx = 'off';
+window.dispatchEvent(new Event('rg:motion'));
+await new Promise(z => setTimeout(z, 300));
+```
+
+`rg:motion` 给 `Interactions.tsx` 与 `fx-idle.ts`，`rg:reduce-motion` 给
+`Interactions.tsx`（两处都订了）。**只改 dataset 不派发事件，测出来全是「没生效」的假缺陷。**
+
+四态回归（reload 后首页，看无限动画与过渡时长）：
+
+```
+base         running=13
+powerSave    running=0
+reduceMotion running=0   （同时 .btn-apple-secondary 的 transitionDuration = 1e-06s）
+fxOff        running=0
+hidden       running=0
+restored     running=13
+[data-fx-idle] 计数 = 8
+```
+
+**4.153 的视口外暂停没有被这次改动影响** —— `[data-fx-idle]` 仍是 8 个，
+说明 `fx-idle.ts` 的 observer 与本节新加的 `usePointerFxOff` 各跑各的、互不干扰。
+
+#### 4.154.6 门禁与产物
+
+```
+npx tsc --noEmit    TSC_EXIT=0
+python chkbt.py     css block lines 77 .. 868 / issues 0 / total lines 1636
+python chkcss.py    open braces 272 = close braces 272 / unclosed comments 0 / max depth>3 lines: 0
+npm run build       2255 modules / 5.33s
+  dist/assets/index-C24P5IBk.css   95.57 kB  (97,868 B)    ← 与 §4.153 完全一致（本节没碰 CSS）
+  dist/assets/index-Dj9SQzNM.js   404.90 kB (gzip 124.33)  ← §4.153 是 404.28 kB（index-VL8S3HE6.js，+0.62 kB）
+  charts-gwSLcibD.js 449.09 / grid-CDLrhezW.js 211.66 / icons-8j5qoTXu.js 42.51 / react-Ds1kSPb0.js 0.06
+```
+
+CSS 文件名与字节数**一字未变**，是因为这一节只改了 `.tsx`。JS 多 0.62 kB 就是
+`usePointerFxOff` 与 `reduced()` 那段逻辑的净增量。
+
+#### 4.154.7 一个必须记住的假信号：`transitionProperty` 默认就是 `all`
+
+同轮顺手想查「谁写了 `transition-all`」，判据写的是
+`getComputedStyle(el).transitionProperty === 'all'`。12 页分别命中
+**1031 / 228 / 269 / 205 / 208 / 216 / 268 / 243 / 357 / 304 / 233 / 596** 个元素，
+看着像全站滥用 `transition-all`。
+
+实测抽出来看，命中的是 `HTML`、`HEAD`、`SCRIPT` 这些元素，`transitionDuration` 全是 `0s`。
+
+原因：**CSS 的 `transition-property` 初始值就是 `all`。** 任何人没设过 transition，
+算出来就是 `all`。它和「有人显式写了 `transition-all`」在 computed style 上**一模一样**。
+
+以后查这类问题必须两条一起判：
+
+```js
+cs.transitionProperty === 'all' && cs.transitionDuration !== '0s'
+```
+
+同样的坑还有几个（本轮一起踩过 / 一起排除）：
+
+- **程序化 `el.focus()` 不触发 `:focus-visible`**（实测 `matches(':focus-visible') === false`）。
+  想验焦点环必须用真实按键 `Tab`，否则会得出「全站 495 个元素没有焦点环」的错误结论。
+- **`animation: none` 之后 `getAnimations()` 里仍可能有一帧旧记录**，
+  判「动效是否停」要等 300ms 再数。
+- **`.animate-spin` 在切页瞬间会短暂出现在「正在读取…」骨架上**，
+  切页稳定后归零。拿它当缺陷会白改一处。
+
+### 方法论
+
+1. **开关的验收要测两个方向**：关掉能停 + 打开能回。只测「停」会漏掉
+   「effect 依赖不全、永远停在关态」这类最常见的 bug。
+2. **React 里读 `dataset` 是快照，不是订阅**。凡是被 `useEffect` 依赖数组捕获的
+   全局开关，都必须靠事件把它推进 state，否则改了就只是改了个属性。
+3. **早退要放在副作用注册之前**，不是副作用内部。前者是「不注册、零开销」，
+   后者是「注册了、每次都白跑一遍再返回」。
+4. **停动效时要把已写入的 `style` 清掉**，否则会停在半路（歪着的元素比没有动效更糟）。
+5. **computed style 的初始值会伪装成「有人显式设过」**：`transition-property: all`、
+   `will-change: auto`、`background-color: rgba(0,0,0,0)` 都是这类。判据要带上「同时满足另一个条件」。
+6. **程序化操作测不出用户态**：`:focus-visible`、`:hover`、`:active` 都必须用真实输入
+   （`browser.press` / `dispatchEvent` 配合状态，或真鼠标）才能触发，`el.focus()` 不行。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
