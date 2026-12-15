@@ -2380,13 +2380,28 @@ html[data-hidden='1'] .rg-dash .fx-body::after {
  * 规则本身就不匹配（下面这条要求 `html[data-fx='on']`），所以关动效是「连
  * 环都不存在」而不是「环存在但透明」。
  */
-main#rg-main .apple-card:not(.fx-layer *):not(:where(.apple-card .apple-card)) {
+/* §4.187：这条批量规则必须把浮层排除掉。
+ *
+ * `.rg-pop-panel`（积木动效面板）同时是 `.apple-card`，而它自己声明的是
+ * Tailwind 的 `absolute right-4 top-16`。上面这条 `position: relative` 的
+ * 特异性是 (1,3,1)（`main#rg-main` 贡献一个 id，`:not(.fx-layer *)` 再贡献
+ * 一个类 + 一个类型），远高于 `.absolute` 的 (0,1,0) —— utilities 层这次
+ * 不是对手，因为这条规则本身没有分层（未分层的声明优先于任何 @layer）。
+ *
+ * 后果实测：面板 rect = [-16, 76, 420, 516]，`right: 16px` 成了相对偏移，
+ * 面板被顶到视口左侧、压住侧栏一半；真正想要的右上角落位完全失效。
+ * `left` 算出来是 -16px，与 `right: 16px` + `w-[420px]` + 父级 871px 吻合。
+ *
+ * 只排除浮层，其余 44 张页面卡照旧拿 relative 给 `::after` 当定位祖先。
+ * 浮层自己的入场动画（`popIn`）本来就有 `transform`，不依赖这条。
+ */
+main#rg-main .apple-card:not(.fx-layer *):not(:where(.apple-card .apple-card)):not(.rg-pop-panel) {
   position: relative;
 }
 
 html[data-fx='on']
   main#rg-main
-  .apple-card:not(.fx-layer *):not(:where(.apple-card .apple-card))::after {
+  .apple-card:not(.fx-layer *):not(:where(.apple-card .apple-card)):not(.rg-pop-panel)::after {
   content: '';
   position: absolute;
   inset: 0;
@@ -2411,7 +2426,7 @@ html[data-fx='on'] main#rg-main .apple-card:nth-child(3n)::after {
 /* 暗色同一档压法：0.34 → 0.26、0.22 → 0.14（与 §4.147 首页 13 块一致）。 */
 html.dark[data-fx='on']
   main#rg-main
-  .apple-card:not(.fx-layer *):not(:where(.apple-card .apple-card))::after {
+  .apple-card:not(.fx-layer *):not(:where(.apple-card .apple-card)):not(.rg-pop-panel)::after {
   box-shadow:
     inset 0 0 0 1.2px rgb(var(--c-accent) / 0.26),
     inset 0 -18px 30px -24px rgb(var(--c-accent) / 0.14);
@@ -2428,16 +2443,16 @@ html.dark[data-fx='on']
  * (0,2,1) 低于四态的 (0,3,1)）。 */
 html[data-power-save='1']
   main#rg-main
-  .apple-card:not(.fx-layer *):not(:where(.apple-card .apple-card))::after,
+  .apple-card:not(.fx-layer *):not(:where(.apple-card .apple-card)):not(.rg-pop-panel)::after,
 html[data-reduce-motion='1']
   main#rg-main
-  .apple-card:not(.fx-layer *):not(:where(.apple-card .apple-card))::after,
+  .apple-card:not(.fx-layer *):not(:where(.apple-card .apple-card)):not(.rg-pop-panel)::after,
 html[data-fx='off']
   main#rg-main
-  .apple-card:not(.fx-layer *):not(:where(.apple-card .apple-card))::after,
+  .apple-card:not(.fx-layer *):not(:where(.apple-card .apple-card)):not(.rg-pop-panel)::after,
 html[data-hidden='1']
   main#rg-main
-  .apple-card:not(.fx-layer *):not(:where(.apple-card .apple-card))::after {
+  .apple-card:not(.fx-layer *):not(:where(.apple-card .apple-card)):not(.rg-pop-panel)::after {
   animation: none;
   opacity: 0;
   will-change: auto;
