@@ -18962,6 +18962,182 @@ npm run build       2255 modules / 5.32s
 5. **不要为「显式关掉减少动效」的捷径照抄第四态**。省电模式是性能诉求，
    系统偏好是无障碍诉求，优先级不能反过来。
 
+## 4.157 极光在屏外 1600px 处仍每帧合成：§4.153 只停了伪元素
+
+上一节（4.156）收的是「JS 动效对四态的判断不统一」。
+这一节继续沿着用户那句「优化功耗」往下挖，抓到的是**同一处 DOM 上的另一半**：
+§4.153 用 IntersectionObserver 把视口外的卡片标上 `data-fx-idle='1'`，
+但 CSS 只暂停了卡片的呼吸环（`::after` 伪元素），**没有暂停卡片里真正的子元素动画**。
+
+实测（1340×860，首页滚到最底部 `scrollTop = 1677`）：
+
+```
+7 条无限动画在跑，其中 5 条是极光：
+  fxAuroraA | fx-aurora-a | top=-1544 | playState=paused（修复前是 running）
+  fxAuroraB | fx-aurora-b | top=-1570
+  fxAuroraA | fx-aurora-c | top=-1436
+  fxAuroraA | fx-aurora-a | top=-1284
+  fxAuroraB | fx-aurora-b | top=-1300
+```
+
+也就是这五团雾**在视口上方 1300~1570px 处照旧跑**，而每一层还带
+`filter: blur(34px)` 与 `will-change: transform` —— 五个独立合成层永久挂在显存里，
+用户一帧都看不到。
+
+#### 4.157.1 为什么 §4.153 没管到它们
+
+看 DOM 链就清楚：
+
+```
+div.apple-card.rg-hero-card
+  div.fx-tilt
+    div.fx-body[data-fx-idle='1']        ← §4.153 标的宿主
+      div.fx-layer.fx-hoverLift...
+  div.fx-aurora                          ← 极光容器，也在卡里
+    span.fx-aurora-a
+    span.fx-aurora-b
+    span.fx-aurora-c
+```
+
+§4.153 写的是：
+
+```css
+.rg-dash .fx-body[data-fx-idle='1']::after { animation-play-state: paused }
+```
+
+`::after` 是伪元素，**只作用于呼吸环**。而极光的动画写在
+`.fx-aurora-a` / `-b` / `-c` 这三个 `<span>` 上，它们是真实元素，
+`data-fx-idle` 的那条规则管不到。
+
+也就是说：**「这条动画是谁的」和「这个宿主被标记了没有」必须对齐**。
+§4.153 只对齐了一半 —— 呼吸环是卡片的伪元素，极光是卡片的孙子元素的真元素。
+
+#### 4.157.2 修法：一条选择器，两个属性
+
+```css
+.fx-body[data-fx-idle='1'] .fx-aurora > span {
+  animation-play-state: paused;
+  will-change: auto;
+}
+```
+
+两个属性的分工与 §4.153 完全一致，理由也一样：
+
+- **`animation-play-state: paused` 而不是 `animation: none`**。
+  `none` 会把动画重置回 0% 起点，滚回来时雾会「跳一下」重新起步；
+  `paused` 定格在当前相位，滚回来从原相位继续，漂移看不出接缝。
+- **`will-change: auto` 才是省显存的那一步**。
+  只 pause 不还 `will-change`，浏览器仍然给这三层各留一个合成层（`filter: blur(34px)` 会强制提升），
+  那一层显存就一直挂着。这是本节真正拿到的收益。
+
+#### 4.157.3 特异性必须压过 `animation` 简写
+
+这一条最容易写错的地方不是属性，是**特异性**：
+
+```css
+.fx-aurora-a { animation: fxAuroraA 11s ease-in-out infinite alternate; }
+```
+
+`animation` 是**简写**，它会把 `animation-play-state` 一并重置成 `running`。
+所以暂停规则的优先级必须**高于 `.fx-aurora-a` 的 (0,1,0)**，否则写在后面也不生效。
+
+新规则 `.fx-body[data-fx-idle='1'] .fx-aurora > span` 是
+`.fx-body`(0,1,0) + `[data-fx-idle]`(0,1,0) + `.fx-aurora`(0,1,0) + `span`(0,0,1) = **(0,3,1)**，
+稳稳压过 `> span` 的 (0,1,1) 与 `.fx-aurora-a` 的 (0,1,0)。
+
+这条与 §4.148 / §4.153 踩过的坑是同一个：**用 `:where()` 简化会把特异性压到 0，
+输给基础规则，规则看着在源码里、实际不生效。**
+
+#### 4.157.4 为什么不顺带停 `.rg-orb-ping` 与 `pulse`
+
+实测滚到底时还有两条状态动画在跑：
+
+```
+rgOrbPing | rg-orb-ping | top=-1421
+pulse     | h-2 w-2 rounded-full | top=737（页脚遥测小绿点）
+```
+
+**判定不改**：这两个是「正在连接 / 有活动」的状态指示器，不是装饰。
+把它们在屏外冻住、滚回来再突然开始呼吸，看起来像是连接刚恢复 —— 会误导。
+极光是纯装饰，停了零感知。**只有纯装饰才配享受屏外暂停。**
+
+#### 4.157.5 验收
+
+滚动跟随（首页，逐档等 900ms 再采样）：
+
+| scrollTop | hero `.fx-body` 的 `data-fx-idle` | 五条极光 `playState` | `willChange` |
+|---|---|---|---|
+| 0 | 无 | running × 5 | transform |
+| 1677（底） | `1` | **paused × 5** | **auto** |
+| 回 0（900ms） | 无 | running × 5 | transform |
+| 回 0（再 1500ms） | 无 | running × 5 | transform |
+
+双向都对：滚下去冻住，滚回来复原。
+
+四态回归（首页，`scrollTop = 0`，每档 300~400ms）：
+
+```
+base          run=7  paused=0  idle=8
+powerSave     run=0  paused=0  idle=0
+reduceMotion  run=0  paused=0  idle=0   btnDur=1e-06s
+fxOff         run=0  paused=0  idle=0
+hidden        run=0  paused=2  idle=8   ← hidden 走 paused 而不是 none，符合既有设计
+restored      run=7  paused=0  idle=8
+```
+
+`hidden` 那档 `paused=2` 是 §4.153 的呼吸环（`data-hidden` 用 `animation-play-state: paused`），
+计数与 §4.153 完全一致，本节没干扰它。
+
+门禁与产物：
+
+```
+npx tsc --noEmit    TSC_EXIT=0
+python chkcss.py    lines 2617  bytes 118824  open braces 271 = close braces 271  unclosed comments 0
+                    max depth>3 lines: 0（另有三条 sec 4.141 提示，属既有噪声）
+python chkbt.py     css block lines 77 .. 868 / issues 0 / total lines 1636
+npm run build       2255 modules / 4.96s
+  dist/assets/index-lWz5AYht.css   97.93 kB (gzip 17.87)   ← §4.156 是 97.84 kB（index-jHBiot8n.css）
+  dist/assets/index-DyK5RqpD.js   404.95 kB (gzip 124.34)  ← 与 §4.156 一致（没碰 TS）
+  charts-gwSLcibD.js 449.09 / grid-CDLrhezW.js 211.66 / icons-8j5qoTXu.js 42.51 / react-Ds1kSPb0.js 0.06
+```
+
+#### 4.157.6 本轮另外三项「测过但不改」
+
+**1) RGL 宽度变化是一帧跳变，不补间 —— 这是设计。**
+
+把 probe 宽度 1340 → 1200，rAF 采样：`t=59 w=1059` → `t=172 w=919`，
+**一帧就从 1059 跳到 919**，`transform` 始终恒等矩阵。
+与 `pages/Overview.tsx` L279-291 的注释一致：`.react-grid-item` 的 transition 被收成
+只有 `transform 180ms`，width/height 不补间 —— 否则每帧都要重排卡内图表。
+
+**2) resize 瞬间卡片短暂冲出滚动盒右边 113px（约 170ms）—— 可接受。**
+
+1340 → 1200 的 rAF 采样（14 个 item）：
+`t=61 maxOver=113 / overlappers=8` → `t=217 maxOver=66 / 5` → `t=333 maxOver=-26 / 0`。
+`main#rg-main` 是 `overflow:hidden`，这段被裁掉，不产生横向滚动条；
+卡与卡之间横向重叠 `pairs` 始终为 0。
+要消掉只能给 RGL 强行加 width 过渡，正是上面第 1 条明确避免的事。
+
+**3) 侧栏激活滑块「不动」是我选错了元素。**
+
+`nav` 里 `span[aria-hidden]` 有 4 个：第一个是真正的滑块（`height: 36px`），
+另外 3 个是组内 `h-[9px] w-[2px]` 的竖条装饰。
+取「第一个 `span[aria-hidden]`」读到的是 9px 竖条，transform 当然不变。
+按 `height === '36px'` 过滤后：12 个 nav 高度全部 36px，
+`view=subscriptions` 时滑块 `transform: matrix(1,0,0,1,0,141.75)`（3×36 + 21.75 的组内偏移）—— 工作正常。
+
+### 方法论
+
+1. **`data-*` 标记的宿主和动画的实际宿主必须对齐。** §4.153 标的是 `.fx-body`，
+   但呼吸环在 `::after`、极光在孙子 `<span>` 上 —— 同一个标记要覆盖到所有「真正在跑」的东西。
+2. **停动画要成对改两个属性：`animation-play-state` + `will-change`。**
+   只 pause 只省 CPU，不省显存；`blur()` / `filter` 的层尤其明显。
+3. **`animation` / `transition` 简写会重置 `-play-state` / `-duration` 等子属性。**
+   覆盖这类规则时先算特异性，`(0,3,1)` 压 `(0,1,0)` 才稳；用 `:where()` 简化等于放弃覆盖。
+4. **只停装饰，不停状态指示器。** 屏外冻住「连接中」的呼吸点，滚回来像是刚连上。
+5. **量尺子前先确认你量的元素是对的。** 「第一个 `span[aria-hidden]`」拿到了 2px 竖条，
+   差点得出「滑块不动」的错误结论 —— 按尺寸或类名过滤，别按顺序取。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
