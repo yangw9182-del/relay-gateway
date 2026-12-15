@@ -520,10 +520,9 @@ function useGridStyles() {
    这种**文字按钮**也被压成 24px —— 实测 scrollWidth 30 / clientWidth 24、
    「复制 cURL」压成 32/20，文字被裁掉一半，只是因为外面还有 padding，
    肉眼看着像「按钮有点窄」，实际点中的是一片空白。文字按钮宽度必须由内容决定。 */
-.rg-dash .rg-actions > .no-drag > button {
-  width: clamp(15px, 8.5cqi, 24px);
-  height: clamp(15px, 8.5cqi, 24px);
-}
+/* §4.182：原来这里还有一条 .rg-actions > .no-drag > button 的尺寸规则
+   （width/height 都用 clamp），但下面那条同选择器的规则把 height 改成 100%、
+   width 又用 clamp 覆盖了一遍 —— 同一个选择器、同一个作用域，是完整的死代码，已删。 */
 .rg-dash .rg-actions > .rg-iconbtn {
   flex: 0 0 auto;
   width: clamp(17px, 9.5cqi, 24px);
@@ -570,9 +569,31 @@ function useGridStyles() {
    再减一次就是双重扣除：外框 22px → 内容盒 16px → 12px，实测切换器按钮
    offsetHeight 只有 12（声明 h-[22px]，被压掉一半），点按区域 24x12，
    在小屏上几乎点不准。改成 100% 后正好填满内容盒 16px。 */
+/* §4.182：宽度从 clamp(15px, 8.5cqi, 24px) 改成固定 24px。
+   原来窄卡里被压到 20.3px，加上内容盒高度只有 16.4px，切换器实际可点区域
+   20×16.4 —— Lighthouse 的 target-size 审计判失败（WCAG 2.5.8 要求 24×24）。
+   安全性：@container (max-width:230px) 会把整个 .no-drag 收掉，所以最窄能
+   显示切换器的卡是 231px，内容宽 231-24=207px；5 个按钮 5*24+4(padding)+1.6(边框)
+   =125.6px，放得下。 */
 .rg-dash .rg-actions > .no-drag > button {
   height: 100%;
-  width: clamp(15px, 8.5cqi, 24px);
+  width: 24px;
+}
+/* §4.182：内部按钮的命中区垂直外扩 4px。
+   视觉尺寸不动（还是 24×16.4），但点按区域变成 24×24.4 —— WCAG 2.5.8 的
+   24×24 最小目标达标。只做垂直外扩：同级按钮水平相邻，垂直扩不会互相重叠；
+   .no-drag 与 .rg-actions 实测都是 overflow: visible，不会被裁。
+   .rg-seg（15m/30m/60m）内部按钮同为 height:100% 的 16.4px，一并修。 */
+.rg-dash .rg-actions > .no-drag > button,
+.rg-dash .rg-actions .rg-seg > button {
+  position: relative;
+}
+.rg-dash .rg-actions > .no-drag > button::after,
+.rg-dash .rg-actions .rg-seg > button::after {
+  content: '';
+  position: absolute;
+  inset: -4px 0;
+  border-radius: inherit;
 }
 /* 分段控件（15m/30m/60m）里的文字按钮：窄卡里跟着收，不让它一家独占 141px。
    同上，原来是 calc(100% - 8px)：外框 22px → 内容盒 14px（padding 3px + 边框 1px）
