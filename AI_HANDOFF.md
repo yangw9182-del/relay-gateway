@@ -24325,6 +24325,152 @@ npm run build   2257 modules / 6.77s
 - **测合成鼠标拖动要连发 `mousedown` → `mousemove` → `mouseup` 并给每步 ≥60ms**。`DraggableCore` 在 `mousemove` 里才开始算位移，三步同帧发出会被判成没有移动。
 - **卡片的键盘入口不要塞进 `<header>`**。`role=button` 会把子按钮的语义吞掉，读屏器会把它读成一个按钮里套三个按钮；Tab 顺序也会从「标题编辑 → 复制 → 移除」变成「头 → 标题编辑 → 复制 → 移除」，多一次无意义的停留。
 
+### 4.192 鼠标拖动/缩放结束后仍然没有任何播报
+
+§4.191 刚给卡片补了键盘路径，每次微调都播「已移到第 N 列第 M 行」。本节查的是同一功能的**另一半**：鼠标路径至今一声不响。
+
+#### 4.192.1 探针：拖完之后「知道了什么」
+
+界面看起来是有反馈的 —— 拖右下角时卡片中间会浮出一个「9 × 23」。问题在三个地方：
+
+```js
+document.querySelector('.rg-size-bubble').getAttribute('aria-hidden')   // 'true'
+// 全文只有一处写它的文本
+// pages/Overview.tsx  onResize -> bubble.textContent = `${next.w} × ${next.h}`
+document.querySelectorAll('[aria-live]').length                          // 1（Toaster）
+// onDragStop 在 <ResponsiveGridLayout> 上根本没有接线
+```
+
+- 气泡是 `aria-hidden` 的，读屏器不会读；
+- 气泡只在 **resize** 期间写，**拖动**全程没有任何对应元素；
+- `onDragStop` 从来没传给 RGL（props 里只有 `onLayoutChange` / `onResize` / `onResizeStop`）。
+
+于是：
+
+```
+鼠标拖动  → 卡片落到某处，无任何文本反馈（气泡不出现）
+鼠标缩放  → 卡片浮出「9 × 23」，但 aria-hidden，读屏听不到
+键盘微调  → 有 toast（§4.191 加的）
+```
+
+同一个「调整布局」动作，三种输入方式三种待遇。§4.191 修好了最严重的那条（键盘压根不能操作），本节把剩下两条补齐。
+
+#### 4.192.2 为什么不新加一个 live region
+
+最直觉的写法是给栅格挂一个 `<div role="status" aria-live="polite">`，专门播报布局变化。否掉了：
+
+| 理由 | 说明 |
+|---|---|
+| 全站播报通道只能有一个 | Toaster 已经是 `role="status"` + `aria-live="polite"`，§4.191 的键盘路径也走它。再加一个，读屏器会出现两条并发播报流，用户听到的是交错的两句话 |
+| 语气要一致 | 键盘播「已移到第 N 列第 M 行」，鼠标播「位置：列 3，行 41」这种，等于让用户学两套词汇 |
+| 视觉上要有对应物 | toast 会在右下角出现一条，鼠标用户也能看见「刚发生了什么」；纯 live region 是隐形的，只对读屏用户存在，反而像特例 |
+
+所以直接 `onToast`，与 §4.191 完全同一条出口、同一句文案。
+
+#### 4.192.3 三处改动
+
+**a. `labelOf(key)`** —— 播报里要出现的是用户看得见的那个名字（可能是用户自己改的标题），不是模块 id：
+
+```tsx
+const labelOf = useCallback(
+  (key: string) => {
+    const inst = dash.instances.find((i) => i.key === key);
+    if (!inst) return '这一块';
+    return inst.title?.trim() || MODULE_MAP.get(inst.id)?.title || '这一块';
+  },
+  [dash.instances]
+);
+```
+
+三级回退：自定义标题 → 模板标题 → 兜底「这一块」。
+
+**b. `onDragStop`** —— RGL 2.x 的 `EventCallback` 与 `onResize` 同签名（`(layout, oldItem, newItem, placeholder, event, element)`），所以现有 `gridItemOf(el)` 直接复用：
+
+```tsx
+const onDragStop = useCallback(
+  (_layout: Layout, oldItem: LayoutItem | null, next: LayoutItem | null, _ph, _e, el) => {
+    const item = gridItemOf(el);
+    if (!item || !next) return;
+    const same =
+      oldItem != null &&
+      oldItem.x === next.x && oldItem.y === next.y &&
+      oldItem.w === next.w && oldItem.h === next.h;
+    if (same) return;
+    onToast(`「${labelOf(next.i)}」已移到第 ${next.x + 1} 列第 ${next.y + 1} 行`);
+  },
+  [labelOf, onToast]
+);
+```
+
+**c. `onResizeStop`** —— 原来只做视觉收尾（加 `rg-settled` 让缩放中的重阴影 260ms 淡出），现在在它后面补播报：
+
+```tsx
+item.classList.add('rg-settled');
+window.setTimeout(() => item.classList.remove('rg-settled'), 260);
+if (!next) return;
+const same = /* 同上 */;
+if (same) return;
+const sized = oldItem != null && (oldItem.w !== next.w || oldItem.h !== next.h);
+onToast(
+  sized
+    ? `「${labelOf(next.i)}」已设为 ${next.w} 列 × ${next.h} 行`
+    : `「${labelOf(next.i)}」已移到第 ${next.x + 1} 列第 ${next.y + 1} 行`
+);
+```
+
+最后把 `onDragStop={onDragStop}` 挂到 `<ResponsiveGridLayout>`（`onResize` / `onResizeStop` 早已挂上）。
+
+#### 4.192.4 一条容易写错的分支：位置和尺寸同时变了怎么办
+
+拖右下角手柄时 `onResizeStop` 的 `next` 里 `x/y/w/h` 可能全变了（RGL 会顺手压实）。这时候有三种写法：
+
+```
+只说位置      → 用户明明在调大小，听到的却是「已移到第 3 列第 41 行」，答非所问
+两条都说      → 「已移到第 3 列第 41 行，并已设为 9 列 × 23 行」，一句里两个信息，
+                播报还没读完用户已经忘了前半句
+尺寸优先      → 「已设为 9 列 × 23 行」，符合用户当下的意图
+```
+
+选了第三条。判据是「用户抓的是哪个手柄」：`onResizeStop` 只会在缩放时触发，所以只要尺寸变了就一定是用户在调大小，位置变化只是压实的副作用。反过来 `onDragStop` 只处理纯移动，两个回调的职责互不重叠。
+
+#### 4.192.5 改后实测（真实合成鼠标事件）
+
+合成事件必须**分帧**发，否则 `DraggableCore` 在 `mousemove` 里才开始算位移，同帧三步会被判成没动：
+
+```
+mousedown → 等 80ms → mousemove → 等 160ms → mouseup → 等 700ms
+```
+
+| 场景 | 结果 |
+|---|---|
+| 拖 header 右侧 +90/+95 | 布局 `[0,20,7,20]` → `[2,40,7,20]`；toast **`「流量趋势」已移到第 3 列第 41 行`** |
+| 拖 `.react-resizable-handle-se` +120/+60 | `[2,40,7,20]` → `[2,40,9,23]`；toast **`「流量趋势」已设为 9 列 × 23 行`** |
+| 原位按下抬起（先等 4200ms 清旧 toast） | `toastsAfterNoMove: []`，布局不变 → **无变化不播报** |
+| 锁定态拖动 | `lockedBefore [2,40]` / `lockedAfter [2,40]`，toasts `[]` |
+| 收尾 | 解锁 → 恢复默认布局 → 14 块，traffic `[0,20,7,20]` |
+
+#### 4.192.6 门禁与构建
+
+```
+chkcss.py   index.css 3042 行 / 145917 B / braces 286=286   （未改 CSS）
+chkbt.py    issues 0 / total lines 1914                     （上轮 1864，+50 行）
+npx tsc     exit 0
+npm run build   2257 modules / 6.63s
+  index-BrITfwOY.css   100.80 kB (gzip 18.32)   ← 与上轮完全相同（本轮没动类名）
+  index-2lWVeaCQ.js    414.46 kB (gzip 129.11)  ← 上轮 CU82voyZ 413.98（+0.48）
+```
+
+CSS 一字未变，可以当作「这轮只加逻辑、没碰样式」的旁证。
+
+#### 4.192.7 踩坑
+
+- **`onDragStop` 在「原位点击」时也会触发**。RGL 的 GridItem 里是 `if (!onDragStopProp || !dragging) return;`，而 `dragging` 在 `mousedown` + `mouseup` 同点也会被置位。所以必须比 `oldItem` / `next` 的 `x/y/w/h`，不能假定「回调了就是移动了」。
+- **锁定态不需要自己再拦一次**。`dragConfig.enabled = !dash.locked` 让 RGL 在 mousedown 阶段就不启动拖拽，`onDragStop` 根本不触发。实测 toasts 为空 —— 如果在那里再补一句「布局已锁定」，反而会和用户手动按方向键时的提示重复。
+- **合成鼠标事件必须分帧**，`mousedown` / `mousemove` / `mouseup` 同帧发出会被判成没有移动，看起来像「播报没生效」。
+- **缩放用的选择器是 `.react-resizable-handle-se`**，不是 `.react-resizable-handle`（后者是共同类，八向手柄都有，取第一个往往是 nw，拖它会往左上长）。
+- **测完记得恢复默认布局**。鼠标测试会把 `traffic` 挪到 `[2,40,9,23]`，留着会让后续的「改前/改后」对照数字失真。
+- **后台标签页里 `getComputedStyle` 仍不可信**（§4.190 / §4.191 同一个坑），读样式前先 `tools.browser.screenshot({tabID})` 强制一帧。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
