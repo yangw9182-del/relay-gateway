@@ -19322,6 +19322,169 @@ npm run build       2255 modules / 5.04s
 5. **`document.getAnimations()` 里混着 CSS transition 对象。**
    数无限动画一律加 `iterations === Infinity`，否则省电模式会误报 20 条。
 
+## 4.159 倾斜/磁吸卡的合成层「按需持有」：指针进来才举牌，离开 340ms 后连 transform 一起归还
+
+§4.153 到 §4.158 一路把「视口外的循环动画」全停了：呼吸环 `.fx-body::after`、
+极光 `.fx-aurora > span`、边框流光 `.fx-deco::before`、流光扫过 `.fx-deco::after`、
+Hero 呼吸 `.rg-hero-card::after`。停完再量，视口外已经没有 `running` 的无限动画了。
+
+但这一路都只盯着「**动画**」在跑什么帧，没盯「**层**」在占什么显存。这次换个角度
+扫了全站所有 `will-change !== 'auto'` 的元素，960×620（应用窗口最小尺寸）首页：
+
+```
+合成层（will-change: transform） 共 19 个
+  .fx-tilt  [内联 style]  14 个   ← FxCard 在 mount 时就写死
+  .fx-aurora-a/b/c [CSS]   5 个
+其中在视口外的 10 个，合计 1.03 MPx
+```
+
+那 14 个 `.fx-tilt` 全部在视口外或肉眼不需要倾斜的时刻挂着 `will-change: transform`。
+`will-change` 不是「提示一下」，它是**承诺**：浏览器会把元素提升成独立合成层、
+常驻显存，直到你把它摘掉。14 张卡 × 每张一整块内容（含渐变、阴影、内嵌 SVG）的
+位图，首屏就白烧掉一大块；显存吃紧时还会把更该保留的层挤掉，掉帧表现成「滚动发涩」。
+
+而倾斜/磁吸**只有在指针真的在卡上移动时才需要**。滚轮滚动、页面切换、窗口失焦，
+一个字节的收益都没有。
+
+#### 4.159.1 旧写法：mount 即举牌，卸载才归还
+
+```js
+el.style.setProperty('--fx-x', '50%');
+el.style.setProperty('--fx-y', '50%');
+body.style.willChange = 'transform';   // ← mount 时就写死
+el.addEventListener('pointermove', onMove, { passive: true });
+```
+
+`useEffect` 依赖是 `[hasMag, hasTilt, spotOn, off]`，也就是只要这张卡有 tilt 或
+magnetic，从挂载到整个页面卸载，这层一直都在。`pointerleave` 之后 transform 归位到
+全 0，视觉上和 `none` 完全一样 —— 但 `perspective(1200px) rotateX(0) rotateY(0)`
+仍然是个 3D transform，浏览器照样给这层单独合成。**「不动了」和「不成层了」是两件事。**
+
+#### 4.159.2 改成两个动作：hold / release
+
+```js
+const dynamics = hasTilt || hasMag;
+let wcHeld = false;
+let wcTimer = 0;
+const holdLayer = () => {
+  if (!dynamics) return;
+  if (wcTimer) { clearTimeout(wcTimer); wcTimer = 0; }
+  if (wcHeld) return;
+  wcHeld = true;
+  body.style.willChange = 'transform';
+};
+const releaseLayer = (ms) => {
+  if (!dynamics) return;
+  if (wcTimer) clearTimeout(wcTimer);
+  wcTimer = window.setTimeout(() => {
+    wcTimer = 0;
+    wcHeld = false;
+    body.style.willChange = '';
+    body.style.setProperty('--fx-tilt-time', '0ms');
+    easing = false;
+    if (raf) { cancelAnimationFrame(raf); raf = 0; }
+    body.style.transform = '';
+  }, ms);
+};
+```
+
+`onMove` 里在 `schedule()` 之前 `holdLayer()`；`reset`（pointerleave / pointercancel /
+pointerdown）里在 `schedule()` 之后 `releaseLayer(340)`。
+
+340ms = 归位过渡的 320ms + 20ms 余量。**余量是必须的**：归位那条
+`transition: transform var(--fx-tilt-time) 320ms` 还在跑的时候把层收走，最后一帧
+就会掉到主线程重绘，滚轮正滚着的时候能看出一次「咬合」感。
+
+#### 4.159.3 为什么必须连 `transform` 一起清，不能只摘 `will-change`
+
+这是本节最容易写错的一步。只写 `body.style.willChange = ''` 的话：
+
+- 合成层不再由 `will-change` 承诺，但 `transform: perspective(...) rotateX(0) ...`
+  还是个 3D 变换 —— 浏览器仍然会为它提升合成层（3D transform 本身就会触发提升）。
+- 更糟的是 `easing` 标志还停在 `true`，下次 `pointerleave` 时 `setEasing(true)`
+  会因为「已经是 true」直接 return，把那条 320ms 归位动画吞掉 —— 倾斜会瞬移回正。
+
+所以 release 里必须：先把 `--fx-tilt-time` 归 `0ms`（避免白跑一条
+「identity → none」的过渡）、把 `easing` 归 `false`、**先 `cancelAnimationFrame(raf)`**
+再清 transform。最后这条是实测踩出来的：
+
+```
+窗口在一段时间内是节流的（实测 3 帧/秒，document.hasFocus() === false）
+rAF 回调可能比这个 340ms 的 setTimeout 还晚到 —— 那时候它会再把
+perspective(...) rotateX(0) 写回去，白清一场。
+```
+
+实测（960×620，新建 probe 会话，`fx-tilt` 共 14 个）：
+
+```
+fresh（刚加载完）         will-change !== auto 的元素 5 个，全部是极光；.fx-tilt 0 个带内联 transform
+moving（5 次 pointermove）6 个 = 5 极光 + 1 个 .fx-tilt（will-change transform）
+at250（pointerleave 后） 仍是 6 个，transform 还停在 rotateX(1.6deg)（归位过渡在跑）
+at1200                   回到 5 个，transform 是 `(empty)`，leftover 0
+```
+
+滚到底 / 滚回顶部各等 1.6s：
+
+```
+滚到底     promoted 0（首页 14 块全出视口，连极光都被 §4.157 停了）
+滚回顶部   promoted 5（只有极光；.fx-tilt 一个都没举牌）
+```
+
+#### 4.159.4 聚光灯/视差的卡一次都不举牌
+
+`dynamics = hasTilt || hasMag` 之外的卡（只有 spotlight / parallax / borderBeam /
+shimmer）**根本不动 `.fx-tilt` 的 transform**（它们只写 `--fx-x` / `--fx-y` / `--fx-py`
+这几个 CSS 变量），所以 `holdLayer()` 第一行就 return。旧写法不管有没有 tilt/mag，
+一律写 `will-change: transform` —— 首页 14 张卡里有几张只带 spot 的，等于白白多挂
+一层合成层。
+
+#### 4.159.5 四态仍然全停
+
+`usePointerFxOff()` 的四态闸门没变，`off === true` 时这个 effect 在写第一行之前就
+return（连监听都不挂），`holdLayer` 根本没机会被调用。实测（960×620）：
+
+```
+base 2 / powerSave 0 / reduceMotion 0 / fxOff 0 / restored 1 / hidden 1
+```
+
+（`base` 是 2 而不是 1：`hidden` 之前那次 pointermove 打在了两张卡所在的坐标上，
+两张都 legit 地举了牌；数字本身只是「有卡举牌 = 1+」，关键是四态全部归 0、
+恢复后能重新举起来。）
+
+真实 hover 复验（`tools.browser.hover`，不是合成事件）：
+
+```
+spotOp      "1"                      聚光灯亮
+tiltWc      "transform"              举牌
+tiltTf      perspective(1200px) rotateX(-0.9deg) rotateY(-3.19deg)...
+bodyTranslate "0px -6px"             hoverLift 上浮
+bodyScale     "1.012"                spring 微放大
+```
+
+也就是说：**改造没有把动效改坏，只是把「不动时候的那层」还了回去。**
+
+#### 4.159.6 门禁
+
+```
+npx tsc --noEmit       TSC_EXIT=0
+chkbt.py               issues 0
+chkcss.py              lines 2653 / bytes 120782 / braces 273=273 / unclosed comments 0
+npm run build          2256 modules / 5.12s
+                       index-DO8BbCW-.js 405.26 kB (gzip 124.43)  ← JS 无实质变化（+0.3 kB 注释）
+                       index-BbWVGP8i.css 98.15 kB (gzip 17.89)   ← CSS 未动
+```
+
+改动只有一个文件：`desktop/src/components/overview/FxCard.tsx`
+（+57 / −1，全部集中在 pointer 那个 `useEffect` 里）。
+
+#### 4.159.7 顺手记下的一条方法论
+
+`animation-play-state: paused` 只省「每帧的动画计算」，`will-change: auto` 只省
+「合成层显存」，`transform: ''` 才是「真的不再成层」。三件事是三层，缺一层就白停一半。
+§4.153–§4.158 修的是第一、第二层（那是伪元素和 span，摘 `will-change` 就够）；
+这一节修的是内联 `transform` 这一层 —— 它是 FxCard 自己写的，CSS 的四态兜底规则
+**管不到内联 style**，所以必须在 TS 侧收回。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
