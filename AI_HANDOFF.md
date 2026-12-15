@@ -23983,6 +23983,168 @@ npm run build   2257 modules / 7.23s
 - **门禁条件要排除自身**：`hasOpenModal()` 对命令面板自己也为真，`mod+K` 门禁必须写 `!paletteOpen && hasOpenModal()`，否则面板开着时再按 Ctrl+K 关不掉。
 - **`InspectorDrawer` 是漏网之鱼**：它是唯一手写 Tab 陷阱的组件，如果没有一起接进栈，抽屉 + SheetModal 叠层时 Tab 会互抢。收口要检查「有没有绕过公共实现的同类逻辑」。
 
+### 4.190 首页四个预设按钮既没有 `aria-pressed`，也没有任何「当前是哪一档」的视觉指示
+
+§4.185 那一节把「切换类按钮缺状态表达」扫了一遍，给「动效 / 锁定 / 模块管理」补上了 `aria-expanded` / `aria-pressed` / `aria-controls`。但首页页头右侧那一排**预设按钮**（运维视图 / 成本视图 / 极简视图 / 全部模块）被漏掉了 —— 它们既没有 aria 状态，也没有激活态样式。本节补上。
+
+#### 4.190.1 探针：先确认功能对不对，再看状态表达
+
+预设切换本身是好的，先记下来免得后面误判：
+
+```js
+const btns = [...document.querySelectorAll('button')].filter(b => ['运维视图','成本视图','极简视图','全部模块'].includes(b.textContent.trim()));
+// 逐个 click 后数 .react-grid-item
+```
+
+改前实测（871×678）：
+
+```
+初始（全部模块）   14 块
+极简视图            2 块   核心指标 / 请求吞吐趋势
+成本视图            6 块   核心指标 / 请求吞吐趋势 / 最近调用 / 模型热度 / 免费模型 / 成本估算
+运维视图            8 块   核心指标 / 请求吞吐趋势 / 最近调用 / 控制总览 / 健康度与出口分布 / 站点分级与活号分布 / 高速主力站点 Top 6 / 常用运维
+全部模块           14 块（恢复）
+```
+
+数量与集合都与 `PRESETS` 的定义一致 —— **功能没坏，缺的只是状态**。
+
+#### 4.190.2 证据：四个按钮的 aria 与颜色完全一致
+
+```js
+btns.map(b => ({
+  txt: b.textContent.trim(),
+  pressed: b.getAttribute('aria-pressed'),
+  expanded: b.getAttribute('aria-expanded'),
+  controls: b.getAttribute('aria-controls'),
+  bg: getComputedStyle(b).backgroundColor,
+  color: getComputedStyle(b).color,
+  border: getComputedStyle(b).borderTopColor,
+}));
+```
+
+```
+运维视图   aria-pressed=null  aria-expanded=null  aria-controls=null
+成本视图   aria-pressed=null  aria-expanded=null  aria-controls=null
+极简视图   aria-pressed=null  aria-expanded=null  aria-controls=null
+全部模块   aria-pressed=null  aria-expanded=null  aria-controls=null
+
+四个按钮共通：
+  bg      rgba(248, 250, 252, 0.7)
+  color   rgb(102, 102, 110)
+  border  rgba(226, 232, 240, 0.7)
+```
+
+**当前生效的那一档与其余三档在视觉上逐字节相同**，唯一能区分的信息是 `title` 文案（「重点看站点健康与实时调用」之类），而 `title` 只在鼠标悬停时出现、读屏器也不读它作为按钮名的一部分。对照组「动效」按钮当时已经有 `aria-expanded="false"` + `aria-controls="rg-fx-picker"`（§4.185 修的）。
+
+结论：这是一个**纯状态表达缺陷** —— 点下去会真的换布局，但用户没有任何办法知道「我现在在看哪一档」。
+
+#### 4.190.3 修法：从 `instances` 的 id 集合反推，而不是记「最近点过哪个」
+
+最省事的写法是加一个 `const [lastPreset, setLastPreset] = useState<PresetId|null>(null)`，点谁记谁。评估后否掉了，因为它会撒谎：
+
+```
+点「极简视图」 → 2 块，亮「极简视图」         正确
+再去模块管理里多加一块 → 3 块，仍亮「极简视图」 错误 —— 当前布局已经不是极简视图了
+```
+
+改成从实际状态反推：
+
+```tsx
+const activePreset = useMemo<PresetId | null>(() => {
+  const have = new Set(dash.instances.map((i) => i.id));
+  for (const p of PRESETS) {
+    if (p.modules.length !== have.size) continue;
+    if (p.modules.every((id) => have.has(id))) return p.id;
+  }
+  return null;
+}, [dash.instances]);
+```
+
+三处设计取舍：
+
+| 取舍 | 理由 |
+|---|---|
+| 比较 **id 集合** 而非实例数量 | 「复制这一块」会产生同 id 的副本；按数量算会把合法的副本判成「不匹配」，按 id 集合算仍然匹配 —— 用户复制一块并没有离开这个视图 |
+| 先比 `p.modules.length !== have.size` 再逐项 `every` | 便宜的前置剪枝；四档模块数 8 / 6 / 2 / 14 互不相同，不存在同时命中两档的歧义 |
+| 匹配不到就返回 `null`，四个按钮都不亮 | 手工增删到不属于任何预设时，**不亮比错亮诚实**。刷新后从 localStorage 恢复的布局同样走这条路，不需要额外处理 |
+
+#### 4.190.4 按钮：补 `aria-pressed` + 激活态，并统一到 26px 高
+
+```tsx
+<button
+  key={p.id}
+  type="button"
+  onClick={() => usePreset(p.id)}
+  title={p.desc}
+  aria-pressed={activePreset === p.id}
+  className={`inline-flex h-[26px] items-center rounded-lg border px-2 text-[11.5px] font-medium transition-[color,background-color,border-color,opacity,box-shadow,transform] ${
+    activePreset === p.id
+      ? 'border-sky-400/60 bg-sky-500/10 text-sky-600 dark:text-sky-400'
+      : 'border-hairline/70 bg-elevated/70 text-muted hover:border-sky-400/50 hover:text-ink'
+  }`}
+>
+  {p.name}
+</button>
+```
+
+激活态用的 class 串与「动效」按钮**完全相同**（`border-sky-400/60 bg-sky-500/10 text-sky-600 dark:text-sky-400`），这样页头里所有「已开启」的东西长得一样，不需要用户学第二套语言。
+
+顺带修了一个对齐问题：原来写的是 `px-2 py-1`，没有固定高，实测 **26.85px**；隔壁「动效」按钮是 `inline-flex h-[26px]`。两个高度差 0.85px，一行并排时基线能看出来。改成 `inline-flex h-[26px] items-center` 后整排（四个预设 + 动效 + 锁定 + 重置）全部 26px。
+
+#### 4.190.5 播报：`aria-pressed` 只说「按下了」，不说发生了什么
+
+补了 `aria-pressed` 之后，读屏器会读「极简视图 按钮 已按下」。但点这一下会让整页重排成 2 块 —— 这正是视障用户看不见的部分。所以 `usePreset` 里加一句 toast：
+
+```tsx
+onToast(`已切换到「${PRESETS.find((x) => x.id === p)?.name ?? p}」`);
+```
+
+依赖数组从 `[]` 改成 `[onToast]`。Toaster 容器本身已经是 `role="status"` + `aria-live="polite"`，不需要再动。
+
+#### 4.190.6 改后实测与门禁
+
+四个预设逐个点击（`items` 为 `.react-grid-item` 数量）：
+
+```
+初始               items 14   全部模块:ON   其余 off
+极简视图           items  2   极简视图:ON   其余 off
+成本视图           items  6   成本视图:ON   其余 off
+运维视图           items  8   运维视图:ON   其余 off
+全部模块           items 14   全部模块:ON   其余 off
+```
+
+激活态读回（**必须先截图强制一帧**，否则读到的是旧值）：
+
+```
+激活    color rgb(7, 89, 133)     border rgba(56, 189, 248, 0.6)   bg rgba(14, 165, 233, 0.1)
+未激活  color rgb(102, 102, 110)  border rgba(226, 232, 240, 0.7)  bg rgba(248, 250, 252, 0.7)
+```
+
+播报：点「极简视图」后 `.rg-toast` 文本 = `已切换到「极简视图」`。
+
+刷新回归：localStorage v5 里存的是极简视图的 2 块 → reload 后 `极简视图:ON` 其余 off，**持久化状态与激活态一致**。
+
+副本诚实性：极简视图下「复制这一块」→ items 3（kpi + traffic + kpi 副本），「极简视图」**仍为 ON** —— 符合设计（id 集合仍是 `{kpi, traffic}`）。
+
+门禁与构建：
+
+```
+chkcss.py   index.css 3042 行 / 145917 B / braces 286=286   （未改 CSS，不变）
+chkbt.py    issues 0 / total lines 1782                      （改前 1745，Overview.tsx +37 行）
+npx tsc     exit 0
+npm run build   2257 modules / 6.02s
+  index-BSCegc5-.css  100.00 kB   ← 未变
+  index-yk3P5K4D.js   411.88 kB   ← 原 C2oQqOx8 / 411.48（+0.40）
+```
+
+#### 4.190.7 踩坑
+
+- **点击后立刻 `getComputedStyle` 读颜色是旧值**。这次的激活态是 `transition-[color,background-color,border-color,...]`，后台标签页里 transition 不推进，`getComputedStyle().color` 会一直返回起始色 `rgb(102,102,110)`，看起来像「样式没生效」。必须先 `tools.browser.screenshot({tabID})` 强制一帧合成再读 —— 这跟上一轮把 scrollReveal 误判成真缺陷是同一个坑。
+- **`title` 不能当状态载体**。四个预设原来唯一的区分就是 `title` 文案，静态扫描 `aria-*` 全是 null 时很容易被「反正有 title」糊过去。title 只在悬停出现、不进可访问名、不反映「当前」只反映「点了会怎样」。
+- **「记住最近点过哪个」是最容易写错的实现**。它在一连串点选里看起来完全正确，只有用户事后手动改布局时才暴露：按钮亮着但内容已经不符。从状态反推（derive）永远是这类「当前是什么」指示的更可靠做法。
+- **修状态表达别只加 aria**。加 `aria-pressed` 对读屏用户是必要不充分 —— 画面整片重排这件事本身还得靠 `role="status"` 播报补上。
+- **一行按钮要等高就得都用固定高**。`py-1` 与 `h-[26px]` 混用会差 0.85px，肉眼能看出来但很难归因，建议同一排统一走 `inline-flex h-[Npx] items-center`。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
