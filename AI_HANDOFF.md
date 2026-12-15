@@ -22320,6 +22320,141 @@ CSS 反而从 99.54 降回 99.53 kB：三处去掉 ` / 0.55`、` / 0.6` 之后�
 - **对比度脚本要先跑一遍「跨主题交叉」再收敛到「同主题对齐」**。第一版把 porcelain 的 accent 叠到 obsidian 的底上，得到一堆 1.8 的假失败；实际每个主题只会用自己的 accent 在自己的底上，收敛后数值才有意义。
 - **dpr 1.25 会把 `outline-width` 报成 `1.6px`**，别误判成「规则没生效」。
 
+### 4.179 窗口不可见时首页 14 块仍在跑入场动画（`rgEnter` 漏了 `data-hidden`）
+
+§4.178 验的是「键盘焦点环够不够亮」，是静态观感。本节换一个纯功耗视角探针：**四态（省电 / 减少动效 / 动效关闭 / 窗口隐藏）下，页面上还有多少动画真的在跑**。前三态一路全绿，第四态抓到首页一片红。
+
+#### 4.179.1 探针方法：`document.getAnimations()` 分 total / running
+
+以前验「动效停没停」是逐元素读 computed `animation-name`，这个办法有两个盲区：
+
+1. 只读样式，读不到「动画是否真的在推进」；
+2. `animation: ... both` 的补间在动画表里仍是活动对象，逐元素看 computed 完全看不出差别。
+
+改成读动画时间线本身：
+
+```js
+const anims = document.getAnimations();
+const running = anims.filter(a => a.playState === 'running');
+// 按 a.animationName（或 transition 的 a.transitionProperty）聚合计数
+```
+
+`getAnimations()` 返回当前文档里所有**活动**的动画与过渡（含 CSS 动画、CSS 过渡、Web Animations），`playState` 有 `running` / `paused` / `finished` / `idle` 四值。分 `total`（还剩多少活动对象）与 `running`（真正在推进的）两个数看，比逐元素判断准确得多 —— 一个 `paused` 的动画 total 里仍然算一条，但不再吃合成线程。
+
+扫描方式：逐页点侧栏 → 等 750ms → 采样；四态依次切换，每档切完等 500~700ms 再采。
+
+#### 4.179.2 四态矩阵：前三态全绿，`hidden` 一片红
+
+```
+状态            首页 overview                          其余 11 页
+normal          total 20 / running 17                  running 8~35
+                fxAuroraA 3, fxAuroraB 2, pulse 1,
+                rgCardBreath 3, rgHeroBreath 1,
+                rgOrbPing 1, rgEnter 0（已播完）
+power-save      total 3  / running 0                  只剩 spin 1~3 + 少量 transitions → 合规
+reduce-motion   total 0  / running 0                  spin 1~3 → 最干净，合规
+fx-off          total 3  / running 0                  与 power-save 一致 → 合规
+hidden          ★ total 20 / running 17               total 7~10 / running 4~7
+                rgEnter × 14 全部 running ← 缺陷      含 toastIn 1~3（一次性 240ms，影响极小）
+```
+
+前三个状态之所以合规，是因为 `pages/Overview.tsx` 的 `useGridStyles`（注入 `<style>` 的 hook）早就写了对应规则：
+
+```css
+/* 省电 / 减少动效 / 动效关闭时完全不跑入场 */
+html[data-power-save='1'] .rg-dash .react-grid-item,
+html[data-reduce-motion='1'] .rg-dash .react-grid-item,
+html[data-fx='off'] .rg-dash .react-grid-item {
+  animation: none;
+}
+```
+
+**三态齐了，唯独没有 `data-hidden`。** 于是窗口最小化、或者切到别的应用时，只要进一次首页，14 块卡片的 `rgEnter`（240ms + 最多 144ms 的错峰延迟）照样在合成线程里从头播到尾。用户看不见，功耗照样花。
+
+顺带说明为什么这一条以前没被发现：§4.170~§4.178 的探针全部在**可见窗口**里跑，`data-hidden` 只在最小化时由窗口事件写入，日常调试根本不会进入这个状态。
+
+#### 4.179.3 修法：`paused` 而不是 `none`
+
+```css
+/* §4.179：上面三态齐了，唯独漏了「窗口不可见」…… */
+html[data-hidden='1'] .rg-dash .react-grid-item {
+  animation-play-state: paused;
+}
+```
+
+为什么不像前三态那样写 `animation: none`？因为两者的语义不同：
+
+- `none` 会**移除**动画，元素立刻跳到属性的计算值 —— 而 `rgEnter` 的 `from` 帧是 `opacity: 0 / translate: 0 10px`，`to` 帧才是可见态。虽然 `both` 填充模式下移除动画后会落回「无动画」的自然值（`opacity: 1 / translate: none`），视觉上不会变透明，但**这段入场就被悄悄吃掉了**：窗口切回来时 14 块已经在终态，用户看不到任何浮起。
+- `paused` 只是**定格**当前帧，动画对象仍在时间线上，`playState` 变 `paused`，`animation-play-state: running` 恢复后从当前进度继续播完。
+
+这也正是 `index.css` 里 `data-hidden` 那一段既有的约定（L1706-1727）：
+
+```css
+/*
+ * 窗口不可见（最小化、切到别的应用）时暂停常驻循环动画…
+ * 用 paused 而不是 none：pulse/ping 首帧是可见态，一旦移除动画
+ * 元素会立刻跳到静止外观；paused 只是定格，切回来无跳变。
+ */
+html[data-hidden='1'] .animate-pulse,
+html[data-hidden='1'] .animate-ping,
+html[data-hidden='1'] .rg-orb-ping,
+html[data-hidden='1'] .animate-bounce,
+html[data-hidden='1'] .animate-fade-in,
+html[data-hidden='1'] .animate-spin {
+  animation-play-state: paused;
+}
+```
+
+同一个 `data-hidden` 属性，一处用 `paused`、另一处用 `none`，是会给后来者挖坑的。统一成 `paused`。
+
+#### 4.179.4 改后实测
+
+`browser.reload` 后在 871×678 主窗采样（每档切换后等 700ms）：
+
+```
+normal       total 9  running 3   pulse 1 + rgCardBreath 2
+hidden       total 1  running 0   ← ★ rgEnter × 14 全部 paused
+afterHidden  total 9  running 3   摘掉 data-hidden 后完全恢复
+powerSave    total 0  running 0
+reduceMotion total 0  running 0
+```
+
+跨页复验（`data-hidden='1'` 下切「接入站点」→「运行概览」，两个时间点各采一次）：
+
+```
+early(120ms):  transition:transform 1 / transition:color 4 / transition:opacity 2  全 running
+               pulse|paused 1, fadeIn|paused 1, rgEnter|paused 14, rgOrbPing|paused 1
+late(1320ms):  只剩上面 4 类 paused，零 running
+restored:      rgEnter|running 14 + rgHeroBreath 1 + fxAuroraA 3 + fxAuroraB 2
+               + pulse 1 + rgOrbPing 1 + rgCardBreath 3 全部恢复 running
+```
+
+`early` 里那 7 条 `transition` 仍在 running 是正常的：它们是切页瞬间 `animate-fade-in` 之类的一次性过渡，1200ms 后就归零了（`late` 里已无）。`restored` 里出现 `rgCardBreath|paused 10` 也是既有行为 —— 那是「视口外的卡片暂停呼吸」，数据为空时部分块落在视口外，与本改动无关。
+
+#### 4.179.5 门禁与构建
+
+```
+npx tsc --noEmit   exit 0
+chkbt.py           css block lines 77..942 / issues 0 / total lines 1710（旧 1699，+11 行注释）
+chkcss.py          index.css 2868 行 / 135311 B / braces 283=283 / unclosed 0 / depth>3: 0
+                   （index.css 本轮未动，数值与 §4.178 一致）
+npm run build      2257 modules / 7.11s
+                   dist/index.html                1.11 kB (gzip 0.57)
+                   dist/assets/index-CjlSRKQD.css 99.53 kB (gzip 18.18)  ← 未变
+                   dist/assets/index-BzB_d8Gk.js 410.30 kB (gzip 127.31) ← 上版 DKh5ljHr / 409.80
+                   charts-MsGQ6f4i 449.09 / grid-DF1d5gB5 211.66 / icons-CSwAANmv 42.51 / react-DTtNQ85Q 0.06
+```
+
+JS 涨了 0.5 kB、CSS 一点没变 —— 因为这条规则写在 `page` 组件的 `useGridStyles` 里，是以字符串形式注入到 `<style>` 的，构建产物里它算 JS chunk 的一部分，不进 CSS 文件。
+
+#### 4.179.6 本节踩过的坑
+
+- **`getAnimations()` 的 `total` 不等于「在跑的数量」**。`paused` / `finished` 的动画仍留在列表里，只数 `total` 会把「已经定格」误判成「还在烧」。必须 `filter(a => a.playState === 'running')`。
+- **`animation: ... both` 的补间也计入 `getAnimations()`**，而且它在动画结束前一直 `running`；逐元素读 computed `animation-name` 看不到「还剩多少毫秒」，所以旧方法会漏掉这一整类。
+- **一次性过渡（`fadeIn`、切页 transition）会在采样窗口里造成噪声**。切页后至少等 1000ms 再判定「还有多少在跑」，否则会把 240ms 的 `fadeIn` 算成缺陷。
+- **`data-hidden` 状态只能手动模拟**。真实触发是窗口最小化事件，自动化环境里窗口一直可见，探针必须自己写 `html.dataset.hidden = '1'` 再采样；采完一定要 `delete html.dataset.hidden`，否则后面所有测量都会落在 `paused` 上。
+- **`paused` 与 `none` 的差别在「切回来」那一刻才显现**。只验「hidden 下 running 为 0」两项都能过，必须额外验 `afterHidden` 的 running 是否回到 baseline 9/3，才能确认没有把动画永久掐死。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
