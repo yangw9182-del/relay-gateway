@@ -1273,8 +1273,22 @@ html[data-reduce-motion='1'] .fx-scrolltelling header {
   animation: fxMarquee 9s ease-in-out infinite alternate;
 }
 
-/* 只有真正溢出时才跑（位移量为 0 时滚动毫无意义，白烧合成层） */
-.fx-marquee:not(.fx-overflow) .fx-track {
+/* 只有真正溢出时才跑（位移量为 0 时滚动毫无意义，白烧合成层）
+ *
+ * §4.173：这里必须是**直接子代** `> .fx-track`，不能是后代选择器。
+ * 原因：`fxClasses()` 会给卡片根 `.fx-layer` 也输出 `fx-marquee`
+ * （见 lib/motion.ts 末尾那段），而 `fx-overflow` 只由 `FxText` 打在
+ * 它自己的 `<span class="fx-marquee ...">` 上 —— 卡片根永远没有这个类。
+ * 于是 `.fx-marquee:not(.fx-overflow) .fx-track` 通过**卡片根**命中，
+ * 不管文字有没有溢出都把 `animation: none` 压上去：
+ * 实测（v0.2.69，pad 到 40px 制造溢出）`.fx-track` 的
+ * `animation-name` 恒为 `none`、`getAnimations()` 空数组，
+ * 把卡片根上的 `fx-marquee` 手动摘掉后立刻变成 `fxMarquee/running`。
+ * 也就是说「Marquee 跑马灯」这个动效从上线起一次都没跑过 —— 正是用户说的
+ * 「动效根本没体现出来」。改成直接子代后，只有真正承载文字的 `.fx-track`
+ * 会被判定，卡片根不再参与。`:hover` 那条仍然是后代选择器（悬停整卡都该暂停），
+ * 无影响。 */
+.fx-marquee:not(.fx-overflow) > .fx-track {
   animation: none;
 }
 

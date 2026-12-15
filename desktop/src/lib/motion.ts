@@ -262,6 +262,18 @@ export function fxClasses(fx: FxId[]): string {
   if (fx.includes('magnetic')) cls.push('fx-magnetic');
   // marquee 同理：位移量由 FxText 实测写入 --fx-shift。
   if (fx.includes('marquee')) cls.push('fx-marquee');
+  /* §4.173：parallax 也必须落到卡片根上。
+     上面那个循环把 parallax skip 掉了（原本的想法是「视差只用 CSS 变量，
+     不需要类名」），但 `index.css` 里真正的两条规则是
+       `.fx-parallax .fx-bg { opacity: 1 }`
+       `.fx-parallax .fx-bg { transform: translate3d(0, calc(var(--fx-py) * -1px), 0) ... }`
+     —— 没有这个类，视差底纹永远是 `.fx-bg` 的基础态（`opacity: 0.55`、
+     `transform: none`）。FxCard 照样挂 `--fx-py`、照样监听滚动，算了一整圈
+     却一个像素都没动。实测（v0.2.69，16 项动效全开）：`.fx-parallax` 命中数 0，
+     手动 `classList.add('fx-parallax')` 之后 `--fx-py` 立刻从 1.3 用到
+     `matrix(1.06,0,0,1.06,0,-32.8)`，`opacity` 也从 0.55 走到 1。
+     修法与 marquee / magnetic 一致：在这里补一个显式 push。 */
+  if (fx.includes('parallax')) cls.push('fx-parallax');
   return cls.join(' ');
 }
 
