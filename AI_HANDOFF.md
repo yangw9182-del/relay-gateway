@@ -22915,6 +22915,138 @@ CSS 文件没变、JS 涨了 0.87 kB —— 规则写在 `Overview.tsx` 的模�
 - **Lighthouse 的 `target-size` 依赖「间距豁免」，不会把所有小按钮都报出来。** 15m/30m/60m、图标按钮都是 16.4 或 22 高，但因为相邻目标圆心距 ≥24 而通过。**不要拿「Lighthouse 没报」当作「没有缺陷」**——这次是靠人工量全站按钮尺寸才把 `.rg-seg` 一起找出来的。
 - **`browser.lighthouse` 只接受 `tabID`，不接受 `categories`。** 传了会报 Invalid arguments，全量跑一遍就够了。
 
+### 4.183 滚动条 thumb 对比度只有 1.46~1.68，远低于 WCAG 要求的 3:1
+
+§4.178 修的是键盘焦点环，`§4.182` 修的是可点区域尺寸，都是「看得见的控件」。本节查的是最容易漏掉的那一类：**滚动条**。它既不是 DOM 元素（没有 class 可查、DevTools 里只能看到伪元素），又长期被当成「系统装饰」，但它是长列表里唯一的位置指示，也是可拖拽的控件本身。
+
+#### 4.183.1 探针方法：把颜色算回底色再比
+
+`index.css` 里全站只有一处滚动条样式（L2850 起），注释写着「Crisp scrollbars with legible contrast across light & dark themes」—— 自称达标。要验证它，不能看代码里的颜色值（`rgba(130,130,145,0.36)` 是半透明灰，单看它根本没有「对比度」这个概念），必须**先把 alpha 叠到实际底色上，再算 WCAG 比值**：
+
+```
+composited = bg * (1 - alpha) + fg * alpha
+ratio = (max(L1,L2) + 0.05) / (min(L1,L2) + 0.05)
+L = 0.2126*R + 0.7152*G + 0.0722*B   （每通道先做 sRGB 反 gamma）
+```
+
+底色取 `--c-surface` / `--c-canvas` / `--c-elevated` 三种，因为滚动条会出现在卡内（surface）、页面（canvas）和浮层（elevated）上。
+
+八套主题的变量直接从 `index.css` 的八个主题块里解析出来（注意：暗色四套的选择器是 `html.dark[data-theme='x']`，只匹配 `html[data-theme=` 会漏掉）。
+
+#### 4.183.2 实测：八主题全部不及格，暗色比浅色更糟
+
+```
+主题         surface   canvas   elevated   （常态 thumb）
+porcelain    1.51      1.46     1.49
+graphite     1.49      1.43     1.47
+sakura       1.51      1.46     ——
+sand         1.50      1.44     ——
+obsidian     1.68      1.63     ——
+midnight     1.66      1.64     ——
+forest       1.65      1.66     ——
+nord         1.45      1.55     ——
+```
+
+hover 也只有 **1.83~1.99**。WCAG 1.4.11「非文本对比度」要求识别界面组件及其状态的内容达到 **3:1**，滚动条 thumb 既是唯一的位置指示、本身又是拖拽目标，**没有任何豁免**。
+
+1.5 的对比度是什么概念：把截图放大逐像素采样，porcelain 画布（240,242,246）上的 thumb 是 **(200,202,210)** —— 就在背景上浮了 40 个色阶，屏幕上一道淡淡的影子；暗色主题里它是 (61,61,69) 对 (22,22,26)，一样是「几乎连着」。长列表里用户根本判断不出「还有多少没看完」。
+
+顺带一个反直觉的发现：**暗色主题更糟**。四套暗色的底色跨 9~94 级亮度，那个固定灰在深底上是「亮一点」，在 nord（surface 59,66,82）上又几乎撞成同色。
+
+#### 4.183.3 为什么不能只把 alpha 提高
+
+第一反应是把 `0.36` 提到一个大数。算了一下需要多大：
+
+```
+用固定灰 (130,130,145)，要达到 3:1
+porcelain surface 需 alpha ≈ 0.62   ← 白底上 0.62 的灰已经是一道粗黑的杠
+obsidian  surface 需 alpha ≈ 0.35   ← 深底上 0.35 就够
+```
+
+同一封信要满足白底和深底两个极端，差距接近一倍。选 0.62 会让暗色主题的滚动条变成一条亮白杠（比正文还抢眼），选 0.35 则默认主题仍然不合格。**固定色 + 单一 alpha 在这套八主题体系里无解。**
+
+#### 4.183.4 修法：换成主题感知的 `--c-muted`，alpha 0.78
+
+```css
+::-webkit-scrollbar-thumb {
+  background: rgb(var(--c-muted) / 0.78);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgb(var(--c-muted));
+  background-clip: content-box;
+}
+```
+
+`--c-muted` 是每个主题都校准到「正文级 ≥4.5」的那个灰（§4.104 逐主题压过一轮），用它当滚动条色，天然跟着主题走。alpha 用二分法反解过最小可行值：
+
+```
+用 --c-muted 时，各主题各底色要达到 3:1 所需 alpha
+porcelain  0.70 / 0.73 / 0.71     ← 最差（画布 0.73）
+graphite   0.67 / 0.71 / 0.69
+sakura     0.67 / 0.71 / 0.69
+sand       0.68 / 0.72 / 0.70
+obsidian   0.55 / 0.55 / 0.57
+midnight   0.56 / 0.55 / 0.60
+forest     0.54 / 0.52 / 0.59
+nord       0.54 / 0.47 / 0.59
+worst = 0.732
+```
+
+取 **0.78**（留 0.05 余量），hover 用满档 muted。实测：
+
+```
+alpha 0.78  min 3.28 (porcelain/canvas)     ← 全绿
+alpha 0.78  逐主题：porcelain 3.28~3.52 / graphite 3.41~3.73 / sakura 3.46~3.76
+                    sand 3.32~3.67 / obsidian 4.43~5.07 / midnight 4.16~5.04
+                    forest 4.10~5.24 / nord 3.99~5.40
+alpha 1.00（hover）min 3.99 (nord/elevated)，最高 8.01
+```
+
+#### 4.183.5 改后实测
+
+`browser.reload` 后读伪元素的计算样式：
+
+```
+porcelain  rgb(102, 102, 110) / 0.78     ← 跟随 --c-muted: 102 102 110
+obsidian   rgb(161, 161, 170) / 0.78     ← 跟随 --c-muted: 161 161 170
+```
+
+（暗色这一条必须在 Settings 页**真实点选**主题卡才读得准 —— 手写 `html.dataset.theme='obsidian'` 之后 `getComputedStyle` 拿到的仍是旧主题的值，§4.178 已记录过这个坑。）
+
+再从截图里逐像素采样验证渲染结果（不只是计算值）：
+
+```
+porcelain  画布 (240,242,246) 上的 thumb 实测 (133,133,140)  → 3.27（计算值 (132,133,140)，3.28）
+obsidian   画布 (9,9,11)      上的 thumb 实测 (128,128,135)  → 5.22
+```
+
+滚动条仍是 9px 宽、圆角胶囊、两侧 2px 透明边（`background-clip: content-box`），视觉粗细没变，只是颜色变实了。
+
+#### 4.183.6 门禁与构建
+
+```
+npx tsc --noEmit   exit 0
+chkbt.py           css block lines 77..963 / issues 0 / total lines 1731（未动 tsx）
+chkcss.py          index.css 2885 行 / 136577 B / braces 283=283 / unclosed 0 / depth>3: 0
+                   （原 2868 行 / 135311 B，+17 行注释与两条声明）
+npm run build      2257 modules / 7.25s
+                   dist/assets/index-DDXbT4cb.css 99.55 kB（原 index-CjlSRKQD.css 99.53 kB）
+                   dist/assets/index-DJNs9jyH.js  410.65 kB（未变）
+```
+
+CSS 只涨了 0.02 kB：两条声明换掉了原来的两条，剩下的都是注释（构建时被剥掉）。
+
+#### 4.183.7 本节踩过的坑
+
+- **`::-webkit-scrollbar-thumb` 不能直接 `getComputedStyle(el, '::-webkit-scrollbar-thumb')` 拿到「最终渲染色」**。它返回的是声明的 `background` 简写（`rgba(102, 102, 110, 0.78) none repeat ... / auto padding-box content-box`），alpha 还在里面，要自己叠。想看真实像素只能截图采样。
+- **半透明色的对比度不能直接算**。必须先把 alpha 合成到底色上，否则 `rgba(130,130,145,0.36)` 这种值连「深还是浅」都说不清。
+- **暗色主题的变量块选择器是 `html.dark[data-theme='x']`**，不是 `html[data-theme='x']`。用后者解析 `index.css` 会得到「obsidian / midnight / forest / nord 缺失」的假结论。
+- **同一份样式要在八套主题下都成立，就不能用固定色**。这套主题的底色亮度跨 9~94，任何固定灰都会在某几套上撞成背景色；跟着 `--c-*` 变量走才是唯一稳的写法。
+- **「注释写了达标」不等于达标**。这条注释在那里放了很久，没人算过。凡是注释里出现「legible」「足够」「合规」这类断言，都值得用公式复核一次。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
