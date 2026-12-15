@@ -1276,14 +1276,63 @@ export function OverviewPage({
     []
   );
 
+  /**
+   * §4.192：鼠标拖动/缩放结束后的播报。
+   *
+   * §4.191 把键盘路径补齐了，键盘每次微调都会 toast 一句「已移到第 N 列第 M 行」；
+   * 但鼠标路径至今是哑的 —— 拖完只是卡片停在某处，`.rg-size-bubble` 又是
+   * `aria-hidden` 的纯视觉元素（且只在缩放期间出现，拖动完全没有）。读屏用户
+   * 用鼠标/触控板拖完一块，听到的是「什么都没有」。
+   *
+   * 三条规矩：
+   *   1. **位置没变就不播报**。RGL 在拖到原位、或者锁定/点击式误触时也会回调
+   *      onDragStop，此时 newItem 与 oldItem 完全一致，播报等于噪音。
+   *   2. **复用 Toaster**，不新加 live region。§4.191 的键盘播报走的同一条通道，
+   *      全站只有一个播报出口，不会出现两个区域抢读。
+   *   3. **文案与键盘路径逐字一致**，用户的肌肉记忆与读屏「预期」都不用分叉。
+   */
+  const labelOf = useCallback(
+    (key: string) => {
+      const inst = dash.instances.find((i) => i.key === key);
+      if (!inst) return '这一块';
+      return inst.title?.trim() || MODULE_MAP.get(inst.id)?.title || '这一块';
+    },
+    [dash.instances]
+  );
+
+  const onDragStop = useCallback(
+    (_layout: Layout, oldItem: LayoutItem | null, next: LayoutItem | null, _ph: LayoutItem | null, _e: Event, el: HTMLElement | null) => {
+      const item = gridItemOf(el);
+      if (!item || !next) return;
+      // §4.191 那个「缩放中」的重阴影在拖动里没有，这里只做播报。
+      const same =
+        oldItem != null && oldItem.x === next.x && oldItem.y === next.y && oldItem.w === next.w && oldItem.h === next.h;
+      if (same) return;
+      onToast(`「${labelOf(next.i)}」已移到第 ${next.x + 1} 列第 ${next.y + 1} 行`);
+    },
+    [labelOf, onToast]
+  );
+
   const onResizeStop = useCallback(
-    (_layout: Layout, _old: LayoutItem | null, _next: LayoutItem | null, _ph: LayoutItem | null, _e: Event, el: HTMLElement | null) => {
+    (_layout: Layout, oldItem: LayoutItem | null, next: LayoutItem | null, _ph: LayoutItem | null, _e: Event, el: HTMLElement | null) => {
       const item = gridItemOf(el);
       if (!item) return;
       item.classList.add('rg-settled');
       window.setTimeout(() => item.classList.remove('rg-settled'), 260);
+      if (!next) return;
+      const same =
+        oldItem != null && oldItem.x === next.x && oldItem.y === next.y && oldItem.w === next.w && oldItem.h === next.h;
+      if (same) return;
+      /* 尺寸与位置可能同时变（拖右下角），此时两个都说反而啰嗦：尺寸变了优先报尺寸，
+         位置只在纯移动时报 —— 与 onDragStop 的分工保持一致。 */
+      const sized = oldItem != null && (oldItem.w !== next.w || oldItem.h !== next.h);
+      onToast(
+        sized
+          ? `「${labelOf(next.i)}」已设为 ${next.w} 列 × ${next.h} 行`
+          : `「${labelOf(next.i)}」已移到第 ${next.x + 1} 列第 ${next.y + 1} 行`
+      );
     },
-    []
+    [labelOf, onToast]
   );
 
   const usePreset = useCallback(
@@ -1828,6 +1877,7 @@ export function OverviewPage({
               handles: ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'],
             }}
             onLayoutChange={onLayoutChange}
+            onDragStop={onDragStop}
             onResize={onResize}
             onResizeStop={onResizeStop}
           >
