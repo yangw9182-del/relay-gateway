@@ -27240,6 +27240,95 @@ AppleSwitch     h 23     -12..+9  SELF   +12       → DIV.flex.items-center
 - **`overflow: hidden` 会静默吞掉伪元素。** 这条规则离伪元素规则很远，不在同一个注释块里，肉眼审代码时看不到因果关系。表现是「类加上了，但没效果」，而不是报错。
 - **1 像素也要修。** 开关 23px 看着像舍入，但它是九个实例。审计时不要因为「差得不多」跳过 —— 差得不多正是它一直没被发现的原因。
 
+### 4.216 按钮只有一种圆角，表单控件却有四种
+
+全站 585 个交互控件逐个量过圆角、高度、内边距、字号、边框宽度之后，按钮这边已经收口了：§4.212 补齐 `border border-transparent` 之后，`.btn-apple-primary/secondary/danger` 全是 `10px`；`SegmentedControl` 的 `7px` 与 `btn-apple-ghost` 的 `8px` 是刻意的形态差异（分段控件要贴合容器、ghost 是小号）。
+
+但表单控件是另一套坐标。
+
+#### 4.216.1 四种圆角，各自有各自的道理，合起来没道理
+
+```
+无边框内嵌 input     0px    18 处   搜索框内芯，圆角画在父 label 上
+页脚刷新频率 select  4px    12 处   h-5（20px 高）的小号控件
+rounded-lg           8px    11 处   接入站点 / 调用历史 / 生态与账本等
+rounded-[9px]        9px    27 处   设置 / Pool / Groups / 搜索框容器
+rounded-xl          12px     1 处   签到中心 Cookie 弹层 textarea
+```
+
+单看每一档都能讲通。问题在于 `rounded-lg` 与 `rounded-[9px]` 会出现在**同一个 `h-8` 的表单框上** —— 一处在 `Ecosystem.tsx`，一处在 `Settings.tsx`，差 1px。单独看几乎看不见，等这两个框排到同一行，就看得见了。
+
+更明显的是签到中心的 Cookie 弹层：textarea 是 `rounded-xl`（12px），而同一个弹层里的按钮是 10px。输入框比按钮更圆，弹层里两种曲率互相打架。
+
+#### 4.216.2 一个批量脚本，加一次逐字段复核
+
+改动是机械的，但机械的部分不能瞎改。
+
+第一遍：`rounded-[9px]` → `rounded-[10px]`，27 处，10 个文件。
+
+第二遍：找 `rounded-lg` / `rounded-md` / 裸 `rounded` 在 **`<input`、`<select`、`<textarea` 开标签内部**的出现，改成 `rounded-[10px]`，70 处，8 个文件。
+
+第二遍不能直接用正则扫。JSX 的属性列表里可以有表达式：
+
+```tsx
+<select value={x} onChange={(e) => setKind(e.target.value as Kind)} className="rounded-lg …">
+```
+
+`(e) =>` 里的 `>` 会被朴素正则当成标签结束，于是后面的 `className` 就没被算进标签内 —— 这一处就漏了。脚本里加了花括号深度追踪：从 `<input` 开始往右走，`{` 加一、`}` 减一，深度为 0 时遇到的第一个 `>` 才是真结束。
+
+改完用 `fieldreview.py` 逐字段打印行号、半径 token 和标签首 190 字，人工过了一遍 —— 确认没有把某个 `div` 的圆角误改。
+
+第三遍单独一处：签到中心 Cookie 弹层的 textarea。
+
+#### 4.216.3 两处刻意不改
+
+**页脚「刷新频率」的 `h-5` select 保留 4px。** 20px 高的控件套 10px 圆角会变成胶囊。圆角应该跟高度成比例，不是跟按钮族对齐。脚本里用 `'h-5 ' not in tag` 主动跳过它。
+
+**18 处无边框内嵌 input 保留 0px。** 它们是 label 包着搜索框的内芯：边框和圆角都画在父 `label` 上，内芯是透明的、方的。给内芯加圆角，它会从自己的框里探出来。
+
+强行统一到 10px 会把这两类改坏。**「统一」的边界是「同一类控件」，不是「所有控件」。**
+
+#### 4.216.4 改后：带边框的字段只剩一种圆角
+
+逐页实测 `(tag, radius, height)` 直方图：
+
+```
+运行概览   INPUT r0 h18 ×1, SELECT r4 h20 ×1
+接入站点   INPUT r0 h18 ×1, INPUT r10 h28 ×1, TEXTAREA r10 h50.6 ×1, SELECT r4 h20 ×1
+账号运维   INPUT r0 h18 ×2, SELECT r4 h20 ×1
+登录反代   INPUT r0 h18 ×1, SELECT r4 h20 ×1
+接入客户端 INPUT r0 h18 ×1, SELECT r4 h20 ×1
+可用模型   INPUT r0 h18 ×2, SELECT r4 h20 ×1
+监控与流水 INPUT r0 h18 ×2, SELECT r4 h20 ×1
+调用历史   INPUT r0 h18 ×2, SELECT r10 h30 ×1, SELECT r10 h28 ×1, INPUT r10 h28 ×1, SELECT r4 h20 ×1
+签到中心   INPUT r0 h18 ×2, SELECT r4 h20 ×1
+代理出口池 INPUT r0 h18 ×1, INPUT r0 h18.8 ×1, INPUT r10 h32 ×3, SELECT r10 h32 ×2, SELECT r4 h20 ×1
+生态与账本 INPUT r0 h18 ×1, SELECT r10 h32 ×1, INPUT r10 h32 ×2, TEXTAREA r10 h75.6 ×1, SELECT r4 h20 ×1
+设置与调试 INPUT r0 h18 ×1, INPUT r10 h32 ×10, SELECT r4 h20 ×1
+```
+
+带边框的全是 `r10`。`r9`、`r8`、`r12`、`r7` 一个不剩。剩下两种半径都是刻意的：`r0` 是无边框内芯，`r4` 是 20px 的页脚 select。
+
+#### 4.216.5 落盘前的注入式反证
+
+在改源码之前，先在 DOM 里把所有 `input/select/textarea` 的圆角强制成 10px，再量：
+
+```
+12 页页头高度  before === after（92/92/92/92/92/94/94/48/48/92/94/48）
+混排行       一条都没消掉
+```
+
+第二条是关键。当时怀疑「圆角不统一」造成了视觉歪，注入之后发现**歪的是高度不是圆角**：`设置与调试` 入口主密钥行是 input 32px + 两个 26.85px 按钮（差 5.1），`代理出口池` 是 input 32px + AppleSwitch 23px（差 9）。这两条是真缺陷，但不是这一节的靶子，留作后续。
+
+所以圆角统一只解决一致性，不解决歪。这一点必须在动手之前弄清楚，否则改完发现「看起来还是歪」，会误以为改错了方向。
+
+#### 4.216.6 踩坑
+
+- **一键全局替换比想象中难，难在 JSX 的属性里可以有 `>`。** `rounded-lg` 到 `rounded-[10px]` 是字符串替换，但「哪些 `rounded-lg` 属于表单框」需要知道标签边界，而标签边界会被箭头函数骗过。花括号深度追踪是必须的。
+- **两档圆角差 1px 几乎看不见，但同一行并排就看得见。** 这类缺陷单点测试永远发现不了，必须横向扫。全站扫一遍才能看见 `rounded-[9px]` 与 `rounded-lg` 并存。
+- **统一不是越彻底越好。** `h-5` 的 20px select 和 0 半径的内嵌内芯都该保持原样。判断标准是「这个控件的圆角该跟谁成比例」，不是「让它跟按钮一致」。
+- **React 不允许在 JSX 属性列表中间写 `/* … */` 块注释。** 它会把注释之后的所有属性吞掉。注释只能放在标签前的 `{/* … */}` 里，或标签外的普通位置。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
