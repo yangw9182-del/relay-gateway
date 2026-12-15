@@ -17510,6 +17510,157 @@ CSS 哈希与字节数与上一版逐字节一致 —— 因为本节全部改�
 
 4. **模板字符串里的注释也是代码。** `Overview.tsx` 的样式走 `<style>{`...`}</style>`，注释里的一个反引号就能把整段 CSS 切成 JS 表达式，报的却是「数字后面不能跟标识符」这种完全指不到病因的错。诊断顺序：先看报错行附近的注释里有没有反引号，再看有没有未转义的 `${`。
 
+## 4.150 三处「第一次缩放就露馅」的真缺陷：卡头台阶、路径被吃、焦点不可见
+
+上一节（4.149）修的是缩放手柄的命中区与卡头的 20px 台阶，属于**「手要能放上去」**。
+这一节是把它旁边的三件事一起收掉：卡头在窄档的**三段式长按钮**、设置页接口清单的
+**路径被说明挤成省略号**、以及 hover 按钮**键盘 Tab 到却完全看不见**。
+
+三件事都不是「看着不齐」这种审美问题，而是实测出来的具体数字：按钮数在某几个宽度
+整跳、路径可用宽比需要宽少 44~82px、`activeElement` 已经是按钮但 `opacity` 仍是 `0`。
+
+#### 4.150.1 卡头操作区：一张卡缩放时会「长」三次按钮
+
+逐块设宽（230 → 1100，共 22 档），数操作区里 `display !== none` 的子元素，
+同时量操作区总宽与卡头高。桌面首页 8 张带跳转按钮的卡给出同一组台阶：
+
+```
+230:1  300:2  340:2  355:2  358:2   361:3  ...
+361:3  380:3  385:4  399:4          401:4 ...
+```
+
+也就是**三处跳变**，源规则三条：
+
+| 宽度线 | 出现的东西 | 原规则 |
+|---|---|---|
+| 361 | 「复制这一块」（hover 按钮） | `@container (max-width: 360px) .rg-actions > .rg-hoverbtn { display: none }` |
+| 381 | 状态 Pill（`站点 0%` / `5 个可用`） | `@container (max-width: 380px) .rg-actions > .rg-pill` |
+| 401 | 文字跳转按钮（`查看全部 ›`） | `@container (max-width: 400px) .rg-actions > .rg-navbtn` |
+
+三档挨得太近，等于「窗口拖 40px，卡头里连着冒出三样东西」，视觉上就是一格一格往上
+搭积木 —— 正是用户说的那个感觉。而且 380 与 400 两档语义重叠（都收 navbtn），
+中间那 20px 完全没必要。
+
+**改法**：把 pill 并入 400px 那一档，`380px` 整条删除。改后台阶只剩两处（361 / 401），
+且 401 这一档实测三张代表卡的操作区总宽 189 / 186 / 255px、卡宽 400 时左区标题仍有
+足够余量，**不挤爆**：
+
+```
+230:1  300:2  340:2  360:2  370:3  380:3  390:3  400:3  401:4  420:4  500:4  600:4
+```
+
+全档位 `spill`（操作区最右子元素右边界 − 卡片右边界）**0 处超 4px**。
+
+为什么不干脆做成渐变（像 4.149 的卡头高度那样用 `clamp`）：按钮的 `width` 可以 clamp，
+但「显不显示」是布尔量，CSS 没有中间态。要消掉台阶只能靠 `opacity` 淡入 —— 而
+`opacity: 0` 的按钮仍然占位、仍然可点，等于把「看不见但能误触」这个更糟的问题引进来。
+两次台阶是可接受的，三次不是。
+
+#### 4.150.2 设置与调试「接口清单」：9 条路径里 3 条被省略号吃掉
+
+1340 宽下双栏 grid，每行可用 488px。行结构 `POST 徽章(44) + code + 说明 + 复制按钮(24)`。
+原写法是 code 拿 `flex-1`（`basis: 0`），说明拿 `shrink-0`（`basis: auto`）—— **主次反了**：
+说明越长，越先把 code 挤到最短。
+
+实测（改前）：
+
+| 路径 | code 可用 | code 需要 | 溢出 |
+|---|---|---|---|
+| `/v1/chat/completions` | 88 | 132 | **44** |
+| `/v1/messages` | 56 | 79 | **23** |
+| `/v1beta/models/:model:generateContent` | 162 | 244 | **82** |
+
+**改法**：把两者对调 —— code 走 flex 默认（`basis: auto`，按内容拿宽，只在整行实在
+放不下时才 shrink），说明拿 `flex-1`（`basis: 0`，吃掉剩余宽度并自己省略），并给说明
+补 `title={ep.h}`，被截断时悬停能看全。
+
+改后四个宽度档实测：
+
+| 视口 | code 溢出 | 说明溢出 |
+|---|---|---|
+| 1340 | `0,0,0,0,0,0,0,0,0` | `44,0,23,82,0,0,0,0,0` |
+| 1100 | 全 0 | `164,0,143,202,0,0,0,0,0` |
+| 960 | 全 0 | 全 0 |
+| 820 | 全 0 | `26,0,6,65,0,0,0,0,0` |
+
+**9 条路径在任何档位都不再被截**，改由说明打点。960 宽是个甜点：两列都完整。
+路径是这一行的主信息（用户来这里是复制它去配置客户端），说明只是注解 —— 主信息优先
+完整，注解打点且有 `title` 兜底，是这个列表正确的取舍。
+
+#### 4.150.3 hover 按钮的键盘焦点不可见（真无障碍 bug）
+
+首页有 25 个 `opacity-0` 但仍 `tabIndex >= 0` 的按钮：`.rg-hoverbtn`（复制这一块 / 重命名）。
+`ModuleShell.tsx` 里那颗铅笔（L87）早就写了 `focus-visible:pointer-events-auto focus-visible:opacity-100`，
+但 **L160 的 `rg-hoverbtn rg-iconbtn`（复制这一块）只写了 `group-hover:opacity-100`**。
+
+实测：`b.focus()` 之后 `b.matches(':focus-visible') === true`、`document.activeElement === b`，
+但 `getComputedStyle(b).opacity === '0'` —— 键盘用户 Tab 到它，看到的是「焦点凭空消失」。
+同一行的「移除」按钮常显，所以这个缺陷只影响复制这一个。
+
+`HeroModule.tsx` 的复制按钮（L36）同样只有 `group-hover`，一并补上。
+
+改后逐个 `focus()` 复测 25 个 hover 按钮：`opacity` 全部 `1`，`bad` 列表为空。
+
+**方法论**：`focus-visible` 与 `group-hover` 是两种不同的显形通道，凡是默认透明的交互
+元素，两条都得写。只写 hover 的，鼠标用户永远发现不了——他们本来也不会 Tab。
+
+#### 4.150.4 用 `:focus-visible` 测键盘态是假阳性
+
+中途踩了一个坑：我用 `b.focus()` + `b.matches(':focus-visible')` 扫全站 145 个按钮，
+得到 `fv: 0 / notFv: 139`，差点得出「全站焦点环全掉了」的结论。
+
+原因：`Element.focus()` 是脚本调用，Chromium **不会**为此设置 `focus-visible`
+（它只在键盘/辅助技术触发时置位）。所以 `:focus-visible` 恒为 false，`outline` 也
+自然量不到。
+
+正确做法：先用 `tools.browser.press({ tabID, key: 'Tab' })` 让浏览器进入键盘交互模式，
+之后的 `b.focus()` 才会被判定为 focus-visible。实测按两次 Tab 后同一个按钮
+`fv: true`，但 `opacity: 0` —— 缺陷确认，且是真实键盘路径。
+
+**记住**：脚本 `focus()` 不能用于验证 `:focus-visible` 相关样式；必须先发一次真实 Tab。
+
+#### 4.150.5 反引号第二次咬人
+
+`Overview.tsx` 的样式块在 TS 模板字符串里，注释中写 `@container (max-width: 380px)`
+会被当成模板字符串里的表达式起始。`npx tsc --noEmit` 报：
+
+```
+src/pages/Overview.tsx(509,21): error TS1005: ';' expected.
+src/pages/Overview.tsx(509,42): error TS1005: ',' expected.
+src/pages/Overview.tsx(509,47): error TS1351: An identifier or keyword cannot immediately follow a numeric literal.
+src/pages/Overview.tsx(868,2): error TS1146: Declaration expected.
+```
+
+4.149 已经记过一次，这次又栽在同一个地方 —— 说明「不用反引号」不能靠记性，
+只能靠每次 `tsc` 兜。**`Overview.tsx` 注释里只写裸文本。**
+
+#### 4.150.6 门禁
+
+```
+npx tsc --noEmit                 TSC_EXIT=0
+python chkbt.py                  css block lines 77 .. 868 / issues 0 / total lines 1636
+python chkcss.py                 lines 2497 / bytes 110280 / braces 270=270 / unclosed comments 0
+npm run build                    2255 modules / 5.49s
+  dist/assets/index-bPdGYHu9.css  96.77 kB (gzip 17.73)   ← 从 96.71 增 0.06 kB（新增的注释）
+  dist/assets/index-G0uM59Av.js   402.31 kB (gzip 123.81) ← 从 401.83 增 0.48 kB
+  charts-gwSLcibD.js 449.09 / grid-CDLrhezW.js 211.66 / icons-8j5qoTXu.js 42.51 / react-Ds1kSPb0.js 0.06
+```
+
+注意 `index.css` 的行数与字节数**没变**（2497 / 110280）—— 本节改的样式全在
+`Overview.tsx` 的模板字符串里，`index.css` 只被 tailwind 扫描后产出多 0.06 kB 注释。
+只看 `index.css` 哈希会误判成「没改样式」，要看 JS/CSS 两个产物的体积变化。
+
+### 方法论
+
+1. **台阶要数，不能看**。同一个卡头连冒三样东西，肉眼只觉得「有点怪」，量出来是
+   361/381/401 三条线，才知道该并哪两条。
+2. **主次反了就反了，别用 `max-w` 打补丁**。code 被挤是因为它是 `flex-1`(basis 0)，
+   不是因为缺一个 `min-width`。把 `flex-1` 挪给注解，问题从根上消失，且窄档自动降级。
+3. **默认透明的元素有两条显形通道**。`group-hover` 给鼠标，`focus-visible` 给键盘，
+   缺一条就是一类用户拿不到。
+4. **脚本 `focus()` 验不出 `:focus-visible`**。要先发真实 Tab 让浏览器进入键盘模式，
+   否则会得到「全站焦点环都没了」这种假警报。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
