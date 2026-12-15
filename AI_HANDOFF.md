@@ -24704,6 +24704,145 @@ npm run build   7.73s
 - **`collectSiblings` 里循环变量被重新赋值会导致 TS7022**。`const parent = cur.parentElement;` 在 `while (cur && …) { … cur = parent; }` 里推不出类型，要显式写 `const parent: HTMLElement | null`。
 - **inert 与 Tab trap 是互补的两件事**：`inert` 挡的是读屏器的虚拟光标浏览，焦点陷阱挡的是 Tab 键。两个都要有，缺一个都能绕过去。
 
+### 4.194 十四张卡的图标按钮全叫同一个名字
+
+上一轮补 `inert` 时顺手做了一次「可访问名 → 出现次数」的统计，结果首页很明显：14 张卡上的纯图标按钮，**可访问名逐字相同**。这一节把它修掉。
+
+#### 4.194.1 探针：名字有，但都不指向任何东西
+
+统计规则是「`aria-label` → `title` → 文本内容」，对全页 162 个可见 button 计数：
+
+```
+复制这一块（形态一起带走）                    17   卡内 3 + 模块管理面板 14
+移除这一块                                    14   全在模块管理面板
+移除这一块（可从「模块管理」加回来）           14   全在卡内
+重命名这一块                                  14   全在卡内
+明细  4    条形  6    柱状  7    环形  7    折线  4
+展示形态（ViewModeSwitch 的 role=group）      14   全在卡内
+```
+
+这些按钮都只有 `title`，没有 `aria-label` —— 而 `title` 正是可访问名的兜底来源。于是读屏器把按钮列表从头念一遍，听到的是十四个「移除这一块 按钮」、十四个「重命名这一块 按钮」。
+
+这跟以前那些「无名字按钮每页 0」的扫描不冲突：axe 的 `button-name` 规则只看**有没有**名字，`title` 兜住了，所以历次审计都报 0。缺的是**辨识度**，比缺名字更深一层。WCAG 2.4.6（标题和标签描述主题）、1.3.1（信息和关系）。
+
+「移除」这一类最危险：按错的代价是丢掉一整块布局。
+
+#### 4.194.2 四处改法
+
+**① `components/overview/ModuleShell.tsx`（铅笔 / 复制 / 移除）**
+
+```tsx
+/* 铅笔在 EditableTitle 内部，可用的是 value（用户自定义）与 fallback（模板标题） */
+aria-label={`重命名「${value?.trim() || fallback}」`}
+
+aria-label={`复制「${scope.title?.trim() || title}」这一块`}
+aria-label={`移除「${scope?.title?.trim() || title}」这一块`}
+```
+
+`title` 全部保留 —— 鼠标悬停的 tooltip 还需要它。两者不冲突：`aria-label` 优先作为可访问名，`title` 退到纯视觉提示。
+
+**② `components/overview/HeroModule.tsx`（控制总览）**
+
+这块是自己画的卡片，不走 `ModuleShell`，取不到 `title` prop；而 hero 的标题本来也不支持自定义，所以直接写死模板名：
+
+```tsx
+aria-label="复制「控制总览」这一块"
+aria-label="移除「控制总览」这一块"
+```
+
+**③ `components/overview/ModuleViews.tsx`（ViewModeSwitch）**
+
+14 个分组全叫「展示形态」。补两件事：分组名带上卡片标题，按钮名保持短名。
+
+```tsx
+const scope = useInstanceScope();
+/* 自定义标题优先；没改过名就退回模板标题（模块 id 只有实例作用域知道）。 */
+const own = scope ? scope.title?.trim() || MODULE_MAP.get(scope.id)?.title || '' : '';
+
+<div role="group" aria-label={own ? `「${own}」展示形态` : '展示形态'}>
+```
+
+`MODULE_MAP` 的回退不能省：没改过名的卡 `scope.title` 是空的，只有 `scope.id`，不回退的话 14 个分组依旧全叫「展示形态」，缺陷原样存在。
+
+**④ `pages/Overview.tsx`（模块管理面板）**
+
+面板本身没有 `role`、没有名字 —— `aria-controls="rg-module-manage"` 指过来之后，读屏器只是落到 42 个裸按钮上：
+
+```tsx
+<div id="rg-module-manage" className="apple-card space-y-3 p-4" role="group" aria-label="模块管理">
+  <div className="space-y-2" role="group" aria-labelledby="rg-mm-placed">
+    <h3 id="rg-mm-placed" …>已放置 {dash.instances.length} 块</h3>
+  <div className="space-y-2" role="group" aria-labelledby="rg-mm-lib">
+    <h3 id="rg-mm-lib" …>积木库</h3>
+```
+
+面板里那 28 个复制/移除按钮也补了带标题的 `aria-label`（与卡内同一套措辞）：
+
+```tsx
+aria-label={`复制「${inst.title?.trim() || def?.title || inst.id}」这一块`}
+aria-label={`移除「${inst.title?.trim() || def?.title || inst.id}」这一块`}
+```
+
+#### 4.194.3 为什么按钮名不再拼一遍标题
+
+`ViewModeSwitch` 的五个按钮只写「明细 / 条形 / 柱状 / 环形 / 折线」，没有前缀卡片标题。理由是分组名已经把上下文限死了：
+
+> 「核心指标」展示形态，组。明细 切换按钮 未按下。条形 切换按钮 未按下……
+
+再拼一遍就变成「「核心指标」展示形态 明细 按钮」，五个按钮念下来又长又重复。分组负责「这是谁的」，按钮负责「是哪个形态」，各管一层。
+
+同样的道理也适用于别处：名字的唯一性应该在**最内层能区分开**的那一层解决，不是把所有信息都压进一个字符串。
+
+#### 4.194.4 实测
+
+面板关闭态，逐卡收集按钮名：
+
+```
+控制总览      复制「控制总览」这一块 / 移除「控制总览」这一块 / 重命名「控制总览」 / 点击复制接口地址
+核心指标      调整「核心指标」位置与大小：方向键移动，Shift+方向键改尺寸 / 重命名「核心指标」 /
+              明细 / 条形 / 柱状 / 环形 / 复制「核心指标」这一块 / 移除「核心指标」这一块
+请求吞吐趋势  …调整「请求吞吐趋势」… / 重命名「请求吞吐趋势」 / 柱状 / 环形 / 折线 /
+              复制「请求吞吐趋势」这一块 / 移除「请求吞吐趋势」这一块
+```
+
+面板打开态：
+
+```
+panelRole: "group"   panelLabel: "模块管理"
+分区：  { by: "rg-mm-placed" }  { by: "rg-mm-lib" }
+h3：    id="rg-mm-placed" 文本「已放置 14 块」 / id="rg-mm-lib" 文本「积木库」
+viewGroups：10 个各不相同的「X」展示形态
+            （「核心指标」「流量趋势」「健康度与出口」「站点分级」「热门调度」
+             「签到概览」「模型热度」「失败诊断」「免费模型」「成本估算」）
+```
+
+修后残留的重复项只有两类，都是预期的：
+
+- `明细 7 / 条形 9 / 柱状 9 / 环形 10 / 折线 6` —— 由分组名限定上下文（见 4.194.3）。
+- `复制「X」这一块` / `移除「X」这一块` 各出现 2 次 —— 卡内一次、模块管理面板一次，指的是同一块，同名是合理的。
+
+另外 `签到中心` 出现 2 次：一个在侧栏导航、一个在签到卡片里，分属不同区域，不改。
+
+#### 4.194.5 门禁与构建
+
+```
+chkcss.py   index.css 3042 行 / 145917 B / braces 286=286 / unclosed 0   （未改 CSS）
+chkbt.py    issues 0 / total lines 1922   （上轮 1914，+8 行）
+npx tsc     exit 0
+npm run build   9.31s
+  index-BrITfwOY.css   100802 B (100.80 kB)   ← 与上轮逐字节相同（没动类名）
+  index-Dl2aD53C.js    415.66 kB (gzip 129.51)  ← 上轮 index-CZ5KTGt_.js 415.13（+0.53）
+```
+
+#### 4.194.6 踩坑
+
+- **`title` 兜底出来的名字，看起来「有」，实际等于没有。** 无名字按钮审计（axe `button-name`）永远不会报这种，因为它只问「有没有」，不问「能不能区分」。批量做图标按钮时，`title` 里必须带上下文，或者额外给 `aria-label`。
+- **铅笔按钮在 `EditableTitle` 里，拿不到外层 `title` prop。** 第一次写 `scope.title?.trim() || title` 直接 TS2304（`title` 不存在）—— 那个作用域里只有 `value`（用户自定义）和 `fallback`（模板标题）。
+- **`scope` 可能为 null。** 移除按钮那处的 `scope.title` 报 TS18047，要写 `scope?.title`。
+- **分组名回退不能省。** `scope.title` 只在用户改过名时才有值；不回退到 `MODULE_MAP.get(scope.id)` 的话，缺陷只修好了「改过名的卡」那几张。
+- **`签到中心` 的两条同名不用改。** 侧栏导航与卡片按钮分属不同区域，读屏器在各自的上下文里读得出区别。
+- **唯一性在最内层解决。** 五个形态按钮不拼卡片标题，靠 `role="group"` 的分组名提供上下文；否则每个名字都会长到读不完。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
