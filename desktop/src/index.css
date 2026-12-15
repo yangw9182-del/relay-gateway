@@ -2662,6 +2662,88 @@ html.dark .rg-hero-card .rg-hero-actions .btn-apple-secondary {
   box-shadow: 0 1px 2px rgb(0 0 0 / 0.35);
 }
 
+/* —— §4.204 hero 卡在中间宽度下的密度收口 ——
+ *
+ * 「控制总览」是首页唯一自带滚动的卡（正文那层有 `overflow-y-auto`，见
+ * HeroModule.tsx），所以内容永远不会被 `overflow-hidden` 切掉。但它天生只有
+ * 142px 可用高（默认 12 栅格 × h=10），横向放宽没事，一收窄就出事 —— hero 的
+ * minW 是 6 栅格，871 主窗下用户真能把它拖到 289px：
+ *
+ *   右列  shrink-0 clamp(220px, 38cqi, 430px)   窄宽下恒 220px
+ *   左块  min-w-[110px]（§4.177 的下限，防止标题逐字折行）
+ *   间隙  gap-1.5 = 6px
+ *   220 + 110 + 6 = 336 > 289
+ *
+ * flex-wrap 只好把右列折到第二行，纵向 104 + 6 + 73 = 183 > 142，正文开始滚。
+ * 实测溢出：289:53 / 340:53 / 380:68 / 420:55 / 460:6 / 500:12 / 560:0 ——
+ * 也就是说从 6 栅格到 11 栅格这段「中间宽度」全在挂滚动条，只有拉满 12 栅格
+ * 才干净。用户说的「有些模块缩小放大看着很别扭」，这块是最典型的形状：
+ * 不是被切掉，是常年在卡里挂一根 3px 的滚动条。
+ *
+ * 试过并否掉的方案（都是浏览器实测，不是推算）：
+ *   · 只把左块 min-w 从 110 抬到 200 → 289:53 … 460:61，反而更差
+ *   · 窄宽下把右列改 2 列            → 289:28 … 540:18，两行按钮共 69px，仍溢出
+ *   · 只把右列改 4 列单行、不动间距   → 289:13 … 500:12，有改善但不归零
+ * 最终 = 4 列单行 + 纵向间距一起收 + 两档字号。20 档（290~880）溢出全部为 0。
+ *
+ * 为什么还要字号档：4 列单行把 289px 分成 4 份后每格只有约 70px，而按钮里是
+ * `<svg 14> + 文案`。默认 12.5px 时实测四个按钮的 svg 宽度会被压成
+ *   290: [6, 6, 14, 7]   300: [8, 8, 14, 10]   310: [10, 10, 14, 12]
+ * （中间那个「热重载」是 3 个字、最窄，所以它还保 14；其余被 flex 压成 6~10px
+ * 的竖条）。补 11px / 10.5px 两档后 290~880 全部 [14, 14, 14, 14]，
+ * 且按钮内部自身 scrollHeight-clientHeight 全为 0、文案完整不换行。
+ * 注意溢出归零不等于图标完好 —— 这两件事必须分开量，只看 over 会漏掉压扁。
+ *
+ * 为什么不用 `!important`：本文件的规则全部落在 @layer 之外，而 Tailwind 的
+ * utilities / components 都在 @layer 里。**未分层的声明在级联中无条件胜过任何
+ * 分层声明**（与特异性无关），所以一条普通规则就能盖掉 `w-[clamp(...)]`、
+ * `grid-cols-2`、`gap-2`、`pt-[clamp(...)]` 这些工具类 —— 上面 L2653 那条
+ * `.rg-hero-card .rg-hero-actions .btn-apple-secondary` 覆盖 `bg-surface` 用的
+ * 是同一套机制。容器查询的参照容器是 `.rg-dash .react-grid-item`
+ * （`container-type: inline-size`，见 pages/Overview.tsx）。
+ */
+@container (max-width: 560px) {
+  .rg-hero-actions {
+    width: 100%;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 4px;
+  }
+  .rg-hero-actions button {
+    padding-left: 2px;
+    padding-right: 2px;
+    gap: 2px;
+  }
+  .rg-hero-body {
+    row-gap: 2px;
+    padding-top: 4px;
+    padding-bottom: 0px;
+  }
+  /* 这里必须凑到 (0,3,0)：`space-y-1.5` 编译成
+     `.space-y-1\.5 > :not([hidden]) ~ :not([hidden])`，特异性 (0,3,0)，
+     而单写 `.rg-hero-left > * + *` 只有 (0,1,0) —— 实测落盘后 410:2 / 460:5
+     仍在溢，`getComputedStyle(子项).marginTop` 依旧 6px 就是证据。
+     补上两层祖先后 (0,3,0) 打平，再靠源码顺序（本文件在工具类之后）胜出，
+     与上面 body 的 row-gap / padding 同理。现场注入验证：290~560 全 0。 */
+  .rg-hero-card .rg-hero-body .rg-hero-left > * + * {
+    margin-top: 2px;
+  }
+}
+
+/* 极窄档（≤400 / ≤330）：只缩按钮字号，不再动间距 —— 间距已经收到 2px 的
+   可读下限，再压会让 Pill 与标题黏在一起。290px 卡里正文 287px，去掉左右
+   padding 后每格约 66px，10.5px 的四个字「签到中心」+14px 图标刚好放得下。 */
+@container (max-width: 400px) {
+  .rg-hero-actions button {
+    font-size: 11px;
+  }
+}
+
+@container (max-width: 330px) {
+  .rg-hero-actions button {
+    font-size: 10.5px;
+  }
+}
+
 /* §4.74 空态底纹：把「一大片纯白」变成「一张等着画数据的方格纸」。
    `STATE_SHELL` 只解决了三态居中（贴顶 → 居中），但请求吞吐/最近调用/免费模型
    在无数据时仍是 300px 纯白 + 两行小字，大屏上像一块没铺完的区域。

@@ -73,7 +73,16 @@ export function HeroModule({ ctx }: { ctx: OverviewCtx }) {
           窄卡里内容被挤到只剩 340px 可用宽度，按钮组折得比预期更碎。改成
           clamp(12px, 4cqi, 20px) 后，默认宽度（≥500px 卡宽）取到的仍是原来的 20px/12px，
           与上面的 142px 计算完全一致；卡被拖窄时才连续收敛到 12px。 */}
-      <div className="relative flex min-h-0 flex-1 flex-wrap content-start items-start justify-between gap-1.5 overflow-y-auto overflow-x-hidden pb-1 pl-[clamp(12px,4cqi,20px)] pr-[clamp(12px,4cqi,20px)] pt-[clamp(9px,2.6cqi,12px)]">
+      {/* §4.204：`rg-hero-body` 是给 index.css 里那条容器查询留的锚点。
+          上面的 overflow-y-auto 只保证「内容可达」，不保证「不用滚」。实测把卡宽
+          从 590 一路压到 290（hero 的 minW 就是 6 栅格，289px 是用户真能拖到的
+          宽度），正文溢出 53~55px —— 这块卡天生只有 142px 可用高，而左右两块在
+          窄宽下必然各占一行：右列是 shrink-0 的 clamp(220px,…)，左块又有 110px
+          下限，220 + 110 + 6 大于 289，flex-wrap 只能折行，104 + 6 + 73 = 183。
+          于是窄卡里常年挂着一根内部滚动条，正是「缩小放大看着很别扭」的来源。
+          修法在 CSS：容器查询 ≤560px 时右列从 2×2 改成 4 列单行（折行消失）、
+          纵向间距收到 3px，17 档宽度实测溢出全为 0。这里只负责提供类名。 */}
+      <div className="rg-hero-body relative flex min-h-0 flex-1 flex-wrap content-start items-start justify-between gap-1.5 overflow-y-auto overflow-x-hidden pb-1 pl-[clamp(12px,4cqi,20px)] pr-[clamp(12px,4cqi,20px)] pt-[clamp(9px,2.6cqi,12px)]">
         {/* 左块显式 flex-1 basis-0：原来是默认 flex:0 1 auto（basis=内容宽 462px），
             在 960 宽（hero 卡 679px）下 462 + 右列 258 + 6 间隙 > 可用 655px，
             于是右列被整体折到第二行 —— 卡片内部 142px 高装不下，scrollHeight
@@ -91,7 +100,7 @@ export function HeroModule({ ctx }: { ctx: OverviewCtx }) {
             标题拿到 255px 完整显示，溢出同时从 114px 降到 53px（h10）/15px（h12）——
             折行虽然多占一行，但比逐字折行省得多。宽卡不受影响（w12 左块 318px、
             oy 仍 0）。 */}
-        <div className="min-w-[110px] flex-1 basis-0 space-y-1.5">
+        <div className="rg-hero-left min-w-[110px] flex-1 basis-0 space-y-1.5">
           <EditableTitle value={scope?.title} fallback="控制总览" size="rg-t-hero rg-hero-title tracking-tight" />
           <div className="flex flex-wrap items-center gap-2">
             <Pill tone={stats ? 'ok' : 'warn'}>
