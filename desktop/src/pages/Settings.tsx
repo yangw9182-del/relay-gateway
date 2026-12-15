@@ -1071,7 +1071,16 @@ export function SettingsPage({
                 (epsOpen ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]')
               }
             >
-              <div className="overflow-hidden">
+              {/* §4.206：`inert` 在收起态才挂上。
+                  这里 `grid-rows-[0fr]` 只把行高收成 0，子内容仍然在文档流里，
+                  于是那 9 个「复制接口路径 …」按钮照样留在 Tab 序列里 —— 实测收起态
+                  逐个 focus() 全部成功，第一个按钮的 top 是 2863（远在视口之外：
+                  视线不动，焦点却已经跳过整页）。`aria-expanded` 只声明状态，
+                  不会把内容从可访问性树和焦点序列里摘掉。
+                  用展开表达式而不是 `inert={false}`：React 18 会把未知布尔属性
+                  序列化成字符串，展开则只在收起时真正写出 `inert=""`。
+                  落盘后实测收起态 focus() 全部失败、展开态恢复正常。 */}
+              <div className="overflow-hidden" {...(epsOpen ? {} : { inert: '' })}>
                 <div className="divide-y divide-hairline/55 border-t border-hairline/70 px-4">
                   {endpoints.map((ep) => (
                     <div key={ep.p} className="flex items-center gap-2.5 py-2.5 text-[12.5px]">
@@ -1151,7 +1160,12 @@ export function SettingsPage({
             (advOpen ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]')
           }
         >
-          <div className="overflow-hidden">
+          {/* §4.206：与上面「接口清单」同一条修法。这一块的子内容默认还没挂载
+              （`advMounted` 初始 false），所以收起态本来就量到 0 个可聚焦元素；
+              一旦用户点开过一次再收起，`advMounted` 保持 true、内容留在 DOM 里，
+              从那一刻起收起的 6 组面板就会重新回到 Tab 序列。加 inert 是为了
+              「展开过再收起」这个更常见的路径，而不是首屏。 */}
+          <div className="overflow-hidden" {...(advOpen ? {} : { inert: '' })}>
             <div className="border-t border-hairline/70 p-4">
               {advMounted && <SystemAdvancedSettingsCard onToast={onToast} onAskKey={onAskKey} />}
             </div>
