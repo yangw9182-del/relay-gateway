@@ -222,6 +222,7 @@ export function StatCard({
   onClick,
   compact = false,
   aurora = false,
+  className = '',
 }: {
   label: string;
   value: React.ReactNode;
@@ -231,6 +232,9 @@ export function StatCard({
   onClick?: () => void;
   /** 紧凑排版：模块被拖窄、一行要塞多张卡时用（标题/数值都不会折行）。 */
   compact?: boolean;
+  /* §4.210：网格项级别的类（目前只用于 `col-span-*`）。统计卡自己不知道
+     所在网格有几列，而「最后一张卡在 2 列布局里落单」必须由网格项解决。 */
+  className?: string;
   /** 极光底纹：给数值卡加一层缓慢流动的渐变光，用于突出关键指标。默认关。 */
   aurora?: boolean;
 }) {
@@ -287,7 +291,7 @@ export function StatCard({
       data-tone={tone}
       className={`apple-card rg-fluid-card relative flex min-w-0 flex-col overflow-hidden ${
         compact ? 'rg-compact' : ''
-      } ${onClick ? 'cursor-pointer hover:-translate-y-0.5 hover:shadow-soft-lg' : ''}`}
+      } ${onClick ? 'cursor-pointer hover:-translate-y-0.5 hover:shadow-soft-lg' : ''} ${className}`}
     >
       <div className={`absolute left-0 w-[3px] rounded-r-full ${barCls[tone]} rg-fluid-bar`} />
       {aurora && (

@@ -263,7 +263,16 @@ export function PoolPage({
       {/* §4.90：五个指标原先要到 lg(1024) 才并成一行，960~1023 这段（Tauri 默认
           最小宽度就在这区间）是 2 列 3 行，五张卡占掉 339px 高度，把下面「出口地域
           Top 10」与活跃节点表全推到首屏之外。960 窗口内容区 677px、每张卡 126px
-          实测标签/数值/说明零截断，所以把并行的闸门提前到 960px。 */}
+          实测标签/数值/说明零截断，所以把并行的闸门提前到 960px。
+
+          §4.210：但在 590px（871 主窗的内容宽）下这个闸门够不着，退回
+          `sm:grid-cols-2`，5 张卡就变成 2 + 2 + 1 —— 最后一行只有一张卡占半宽、
+          另半是空白，看起来像漏放了一块积木。奇数张卡在偶数列布局里必然落单，
+          通栏是唯一整齐的收法：`sm:col-span-2` 让第 5 张在 2 列时占满整行，
+          `lg:col-span-1` / `min-[960px]:col-span-1` 一归位就恢复单列，
+          与上面四张对齐成 5 等分。实测 590px 下第 5 张 289→590、网格高 323→329
+          （+6px，因为通栏后最小值字号走 --rg-fluid 的 clamp 上限 27px，
+          而 289px 宽时是 22.5px）；960px 以上仍是 5×108px 一行。 */}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5 min-[960px]:grid-cols-5">
         <StatCard label="代理库存" value={<Num value={s?.total} fmt={fmtCompact} />} hint="含待验证节点" tone="slate" icon={Globe} />
         <StatCard
@@ -281,6 +290,7 @@ export function PoolPage({
           hint={s?.last_refresh ? `同步于 ${fmtClock(s.last_refresh * 1000)}` : '每 30 分钟同步'}
           tone="amber"
           icon={Shield}
+          className="sm:col-span-2 lg:col-span-1 min-[960px]:col-span-1"
         />
       </div>
 
