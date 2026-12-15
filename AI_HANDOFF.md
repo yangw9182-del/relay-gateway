@@ -25901,6 +25901,126 @@ chkbt.py           issues 0 / 1922 行
 - **可选 label 和必填 label 不冲突。** §4.201 把开关的 label 改必填，因为这轮把图表的 label 做成可选 —— 看起来矛盾。区别在信息可得性：开关管着哪个对象，组件上下文里就有；通用图表组件不知道自己在画什么，硬编码名字就是撒谎。
 - **零命中可能是假阴性。** 这次四页扫出 0 个 `[role="img"]`，看着像没生效，实际上是图没挂载。空态下扫 DOM 得出的「无缺陷」结论，必须配合「目标元素是否真的存在」一起看，否则会把没渲染当成没 bug。
 
+### 4.203 标题不该跳级：全站每一页都是 h1 直跳 h3
+
+这是「文档结构」的第一次收网。前几节（§4.194~§4.202）扰的都是**控件**的名字，这一节扰的是**页面本身**的名字。
+
+标题层级对明眼人几乎没有意义 —— 字号是 class 定的，h2 和 h3 长得一模一样。但对读屏器和其它按大纲解析文档的工具，`h1 → h3` 等于宣称「这些卡片不是页面的一节，而是某个不存在的小节的子项」。视觉上看不出来的缺陷，正好是最容易长期留存的那一类。
+
+#### 4.203.1 探针：51 处标题，h2 只有 2 处
+
+全仓统计 `<h[1-6]`：
+
+| 级别 | 数量 | 是什么 |
+|---|---|---|
+| h1 | 13 | 页面标题，统一 `text-[20px] font-bold tracking-tight text-ink` |
+| **h2** | **2** | **只有 `Subscriptions.tsx:528` / `:638` 两个弹层标题** |
+| h3 | ~30 | 卡内标题，统一 `text-[14px] font-semibold text-ink`（首页的经 `ModuleShell`） |
+| h4 | 4 | `InspectorDrawer.tsx:301/412/433/451` 抽屉内部小节 |
+
+运行时逐页抓 `document.querySelectorAll('h1,h2,h3,h4')`：
+
+```
+运行概览    H1:运行概览 → 14×H3（控制总览 / 核心指标 / 请求吞吐趋势 / 健康度与出口分布 /
+              站点分级与活号分布 / 高速主力站点 Top 6 / 最近调用 / 客户端接入凭证 /
+              签到概览 / 模型热度 / 失败诊断 / 常用运维 / 免费模型 / 成本估算）
+设置与调试  H1 + 6×H3     签到中心  H1 + 3×H3     代理出口池  H1 + 2×H3
+```
+
+**十二页全部是 h1 直接跳 h3，没有任何一页有 h2。** WCAG 1.3.1（信息和关系）与 Lighthouse 的 "Heading elements are not in a sequentially-descending order" 都指向同一件事。
+
+#### 4.203.2 为什么改标签，而不是补一个视觉隐藏的 h2
+
+最省事的修法是在每个页面标题下面塞一个 `sr-only` 的 h2（「本页各模块」之类），层级序列立刻变成 h1 → h2 → h3，审计通过。
+
+但这个修法只治了审计，没治缺陷。真正的问题是**卡片标题本身被标成了三级**；补一个隐藏 h2 之后，读屏器念出来的大纲仍然把 14 张卡片挂在那个假节点下面，卡片自己的级别仍然是错的。审计项是「层级是否跳级」的代理指标，改代理指标不改被代理的东西，等于把体检单改漂亮。
+
+所以改标签：32 处 `<h3>` → `<h2>`，`InspectorDrawer` 的 4 处 `<h4>` → `<h3>`（抽屉标题现在是 h2，其下小节顺延一级，仍然不跳级）。
+
+`Subscriptions.tsx` 的两个 h2 是弹层标题，本来就对，不动 —— 弹层打开时位于页面 h1 之下，h2 正是它该在的位置。
+
+#### 4.203.3 32 处改动与那一条必须跟着改的样式
+
+`patch_h42.py` 一次性替换，脚本内断言 `<h3` 与 `</h3>` 计数相等、替换后计数为 0：
+
+```
+pages/Settings.tsx            5      components/MotionPanel.tsx              1
+pages/Pool.tsx                4      components/SheetModal.tsx               1
+pages/Checkin.tsx             6      components/TitleBar.tsx                 1
+pages/Logs.tsx                4      components/InspectorDrawer.tsx  1（+4 处 h4→h3）
+pages/Groups.tsx              1      components/overview/FxPicker.tsx        1
+pages/Ecosystem.tsx           3      components/overview/ModuleShell.tsx     1
+pages/Overview.tsx            3
+                                    total h3 converted: 32
+```
+
+**关键的一处不是标签，是样式。** `pages/Overview.tsx` 内联 CSS 里有一条
+
+```css
+.rg-dash .rg-mhead h3 { font-size: 13px; letter-spacing: -0.01em }
+```
+
+这是全仓**唯一**一处按 `h3` 标签名选中的样式（`rg 'h[1-6]' index.css` 只命中一条注释和两条 `h1.text-[20px]…` 选择器，没有任何 h2/h3 元素级规则）。不改它，首页 13 张卡片的标题会从 13px 悄悄变成浏览器默认的 1.17em（约 18.7px），整页排版立刻塌。已改成 `.rg-mhead h2`。
+
+同时把三处只描述结构的注释一起改对（`index.css` 里 `EditableTitle 内部结构是 h3 > span + 按钮` → `h2 > span`；`ModuleShell.tsx` 里「交给 `.rg-mhead h3`」→ `.rg-mhead h2`），否则下一个读代码的人会以为标题还是 h3。
+
+`StackedColumnView` 的柱名一并在这里修（同文件，同族缺口，见下）。
+
+#### 4.203.4 `StackedColumnView`：同族图表一个有名一个没名
+
+`components/overview/ModuleViews.tsx` 里两个形状相近的图表，§4.202 只处理了其中一个：
+
+- `ColumnView`（L80）：每根柱 `role="img"` + `aria-label={`${r.label} ${fmt(r.value)}`}`；
+- `StackedColumnView`（L255）：柱身是**同一种纯 div**，数据只活在 `title` 属性里 —— 而 `title` 是悬停 tooltip，读屏器不念。整块图在无障碍树上是空的。
+
+唯一调用点是 `components/overview/TrafficModule.tsx:87`（卡片「请求吞吐趋势」）。修法照 `ColumnView` 的套路，但名字要把**分段摊平**，否则一堆柱只报总数，等于把「成功率」这个信息吞掉：
+
+```tsx
+<div
+  key={`${r.label}-${ri}`}
+  /* §4.202 的同族缺口：ColumnView 每根柱早就有 role="img" + 名字，
+     这里的柱身是同一种纯 div，数据却只活在 title 里 —— 读屏器不念
+     tooltip，于是整块图在无障碍树上是空的。名字把分段摊平：
+     「10:05 · 成功 12 · 失败 3 · 合计 15」，一段一段都听得见。 */
+  role="img"
+  aria-label={`${r.label} · ${r.parts.map((p) => `${p.label} ${fmt(Math.max(0, p.value))}`).join(' · ')} · 合计 ${fmt(total)}`}
+  className="group/col relative flex h-full min-w-0 flex-1 flex-col justify-end"
+  title={`${r.label} · ${fmt(total)}`}
+>
+```
+
+底部那条轴标签（首 label / 峰值 / 末 label）加 `aria-hidden` —— 柱子已经自带名字，再念一遍「峰值」等于同一组数字播两次。
+
+#### 4.203.5 实测
+
+**层级（十二页逐一，`skips` 为相邻两级差 >1 的计数）：**
+
+```
+运行概览    h1=1 h2=14 skips[]     监控与流水 h1=1 h2=2 skips[]
+接入站点    h1=1 h2=0  skips[]     调用历史   h1=1 h2=0 skips[]
+账号运维    h1=1 h2=0  skips[]     签到中心   h1=1 h2=3 skips[]
+登录反代    h1=1 h2=0  skips[]     代理出口池 h1=1 h2=2 skips[]
+接入客户端  h1=1 h2=0  skips[]     生态与账本 h1=1 h2=0 skips[]
+可用模型    h1=1 h2=0  skips[]     设置与调试 h1=1 h2=6 skips[]
+```
+
+h3 = 0、h4 = 0，全十二页。h2 = 0 的那几页是因为网关没起、卡片根本不渲染，不是层级问题。
+
+**字号零漂移（这是「改标签不改视觉」的验收）：**
+
+- 运行概览：h2 序列 `控制总览 21px/600`（hero，`clamp(17px,4.4cqi,21px)` 生效）+ `核心指标 13px/600 letter-spacing -0.13px` + 其余十二个全 `13px/600`。
+- 设置与调试：`H1 设置与调试 20px/700` + 6 个 `H2 14px/600`。
+- 签到中心 H1 20/700 + 3 个 H2 14/600；代理出口池 H1 + 2 个 H2 14/600；监控与流水 H1 + 2 个 H2 14/600。
+
+**`StackedColumnView` 的名字没能在运行时验到** —— 本地网关 `127.0.0.1:8788` 未监听，「请求吞吐趋势」那张卡走的是空态分支，柱子不挂载。这一条只由源码核对 + `tsc` + build 保证，如实记在这里。
+
+#### 4.203.6 踩坑
+
+- **标签名可以是 CSS 选择器。** 改标签之前先 `rg 'h[1-6]'` 一遍样式文件；这一轮全仓只有一条 `.rg-mhead h3`，改漏了就是首页卡片字号从 13px 变 18.7px，而且 build 不会报错、类型系统不会报错、单测不会报错。
+- **`sr-only` 修法会通过审计但不修缺陷。** 补一个隐藏 h2 能让层级序列变成合法，但真正被读出来的卡片标题还是三级。凡是「让检查工具满意」和「让用户满意」分叉的地方，选用户。
+- **同族组件要一起看。** `ColumnView` 在 §4.202 已经拿到名字，`StackedColumnView` 就在同文件往下 170 行，形状几乎一样 —— 那种「一个有一个没有」的对照最容易发现漏项，也最容易在补一个的时候忘了另一个。
+- **`title` 不是可访问名。** 它只在悬停时出现，触屏和读屏都拿不到。凡是「数据只写在 title 里」的地方，无障碍树上就是空的。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
