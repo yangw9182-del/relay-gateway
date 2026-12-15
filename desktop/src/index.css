@@ -1732,6 +1732,42 @@ tbody tr[tabindex]:focus-visible {
   background-color: rgb(var(--c-elevated) / 0.7);
 }
 
+/* §4.208 复选框的焦点环画在了错误的地方。
+ *
+ * `AppleCheckbox`（components/Controls.tsx）是「1×1 的 sr-only input + 16×16 的
+ * 视觉方块 + 文字」三件套，并且整条包在 `<label>` 里 —— 这样鼠标点哪都能勾选，
+ * 是标准做法。问题出在上面 L1716 那条通用 `:focus-visible` 规则：它把 outline
+ * 画在 **input 自己的 1×1px 盒**上。实测（签到中心「确认模式(只登录)」）：
+ *
+ *   input 盒      x 267.8  y 227.5  w 1     h 1
+ *   ring 矩形     x 264.6  y 224.3  w 7.4   h 7.4    ← 2px 环 + 2px 偏移
+ *   视觉勾选框    x 268.8  y 220    w 16    h 16
+ *   文字          x 290.8  y 219    w 92    h 18
+ *
+ * 也就是说键盘用户 Tab 过来看到的是「一个 7.4×7.4 的小方块贴在勾选框左上角」，
+ * 既没框住 16×16 的方块、也没覆盖文字 —— 指示存在但画错位了，比没有更容易被
+ * 当成渲染故障。`label` 与文字 span 自身的 outline 是 none，聚焦前后零变化。
+ *
+ * 所以把环上移到整条 label：`label:has(直接子 input.sr-only:focus-visible)`。
+ * 实测 label 盒 114×18，环完整包住勾选框与文字，`border-radius: 5px` 与内部
+ * 那个 `rounded-[5px]` 的视觉方块对得上。同时把 input 自己那条环关掉，否则会
+ * 在 label 的左上角残留一个小方块。
+ *
+ * `:has()` 在 Chromium 一直可用（本机 `CSS.supports` 实测 true），且这条规则
+ * 只作用于「label 直接包着 sr-only 复选框」这一种结构，不会误伤其它 label。
+ * 全仓 `type="checkbox"` 只有 AppleCheckbox 一处（8 个文件、30+ 实例共用），
+ * 改这一条即可覆盖。四态（减少动效 / 省电 / 关动效）不必处理 —— outline 不是
+ * 动画，它们是给「动起来的东西」留的开关，焦点指示必须始终可见。 */
+label:has(> input.sr-only:focus-visible) {
+  outline: 2px solid rgb(var(--c-accent));
+  outline-offset: 2px;
+  border-radius: 5px;
+}
+
+label:has(> input.sr-only:focus-visible) > input.sr-only:focus-visible {
+  outline: none;
+}
+
 /* 卡片按下反馈：比 hover 更"实"，但只动 1px，不产生布局抖动 */
 @media (hover: hover) {
   html[data-fx='on'] .apple-card:active:not(.fx-layer *) {
