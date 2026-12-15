@@ -928,6 +928,17 @@ html[data-reduce-motion='1'] .rg-dash .react-grid-item,
 html[data-fx='off'] .rg-dash .react-grid-item {
   animation: none;
 }
+/* §4.179：上面三态齐了，唯独漏了「窗口不可见」。实测 data-hidden='1' 下
+   进首页 document.getAnimations() 仍有 rgEnter × 14 条 playState=running
+   （overview total 20 / running 17，其余页只有 4~7 条残留 toast），
+   最小化或切到别的应用时合成线程照样跑完 240ms + 144ms 延迟。
+   这里用 animation-play-state: paused 而不是 animation: none —— 与
+   index.css L1706-1727 那条 data-hidden 规则的既有约定一致：paused 只是
+   定格，窗口切回来会从当前帧继续播完；换成 none 会让 14 块瞬间跳到
+   终态（opacity 1），本该看到的入场直接消失。 */
+html[data-hidden='1'] .rg-dash .react-grid-item {
+  animation-play-state: paused;
+}
 `;
     document.head.appendChild(style);
   }, []);
