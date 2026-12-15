@@ -25465,6 +25465,145 @@ npm run build   6.75s
 - **复用的组件不能写死名字。** `CallsTable` 若在组件内部写 `aria-label="调用流水"`，调用历史页与首页的「最近调用」卡就会一起被叫成「调用流水」—— 修一个缺陷造出两个新缺陷。名字必须从调用方传。
 - **按行号改文件比 `edit` 稳。** 这一轮十四处改动全走 python 脚本（读文件 → 从后往前按行号替换 → 写回 `newline=''`）。原因是模板串与 JSX 属性走过 `edit` 时会被转义：之前有 `\${ep.m}` 与多出一个 `}` 的事故，一次报八个 TS 语法错。改完仍然要数 `chr(92)+chr(36)` 应为 0。
 
+### 4.200 十二个页面共用一个窗口标题
+
+这是「可达但不可辨」这一族的第五次收网。前四次是卡片图标按钮（§4.194）、接口路径复制（§4.195）、错误态重试（§4.196）、十四张表格（§4.199）。这一次连「用户能看见的界面」都没出问题 —— 坏的是标题栏，而标题栏恰恰是读屏器和操作系统唯一会主动念出来的那一行字。
+
+#### 4.200.1 探针：十二次点击，十二个「Relay Gateway」
+
+真浏览器里逐页点侧栏，每次等 600ms，然后读 `document.title`：
+
+```
+运行概览      title="Relay Gateway"   h="运行概览"
+接入站点      title="Relay Gateway"   h="接入站点"
+账号运维      title="Relay Gateway"   h="账号运维"
+登录反代      title="Relay Gateway"   h="登录反代"
+接入客户端    title="Relay Gateway"   h="接入客户端"
+可用模型      title="Relay Gateway"   h="可用模型"
+监控与流水    title="Relay Gateway"   h="监控与流水"
+调用历史      title="Relay Gateway"   h="调用历史"
+签到中心      title="Relay Gateway"   h="签到中心"
+代理出口池    title="Relay Gateway"   h="代理出口池"
+生态与账本    title="Relay Gateway"   h="生态与账本"
+设置与调试    title="Relay Gateway"   h="设置与调试"
+```
+
+右侧那列 `h` 全部正确，说明导航本身没问题（`frameCount: 1`，没有跑进别的 frame 的假象）—— 只有标题从头到尾没变过。
+
+根因三处，都读实了：
+
+1. `desktop/index.html` 只有一个静态的 `<title>Relay Gateway</title>`，内联脚本只处理主题（读 `localStorage['rg.theme']`）。
+2. 全仓 `rg -n 'document.title' desktop/src` → **零命中**。从来没动态设置过。
+3. `App.tsx` 的 `selectView` 只做三件事：
+
+```ts
+const selectView = useCallback((v: ViewKey) => {
+  setView(v);
+  localStorage.setItem('rg.view', v);
+  if (pageScrollRef.current) pageScrollRef.current.scrollTop = 0;
+}, []);
+```
+
+切 state、存续期、归零滚动。标题不在此列。
+
+WCAG 2.4.2「Page Titled」要求每个页面有能描述其主题的标题。桌面壳里这条尤其硬：读屏器按 `Insert+T` 念的就是窗口标题，任务栏、`Alt+Tab` 切换器、窗口列表拿到的也是它。十二个页面共用一个字符串，等于在任何「不看内容只看标题」的场合都失去位置感。
+
+#### 4.200.2 为什么不就地写死，而是抽出 `lib/views.ts`
+
+十二个中文名其实早就存在了 —— `components/Sidebar.tsx` 的 `GROUPS`，三组十二项，每项一个 `label`。把 `document.title` 写成「在 App 里再抄一份十二项映射」可以两分钟收工，但那是把一个已经踩过的坑再挖一遍：
+
+`App.tsx` 的 `paletteCommands` 里本来就有第三份视图名单（命令面板用）。§4.197 的缺陷正是这张表和侧栏漂移的结果 —— 侧栏 12 项、命令面板只有 10 项，「调用历史」和「生态与账本」两页在面板里完全不可达。再加一份标题表，就是三份名单等着各不相同。
+
+所以做法是**把名字提到 lib 里，两处消费**：
+
+```ts
+// lib/views.ts
+export const VIEW_TITLE: Record<ViewKey, string> = { … };
+export const APP_TITLE = 'Relay Gateway';
+export function documentTitleFor(view: ViewKey): string {
+  const label = VIEW_TITLE[view];
+  return label ? `${label} · ${APP_TITLE}` : APP_TITLE;
+}
+```
+
+`Record<ViewKey, string>` 这个类型是关键：往 `types.ts` 的 `ViewKey` 里加第 13 个视图而忘了补名字，`tsc` 会当场报错。抄在组件里的字面量对象没有这个约束。
+
+#### 4.200.3 三处改动
+
+**① 新建 `lib/views.ts`** —— 十二个名字从 `GROUPS` 原样搬过来，一字未改，外加 `APP_TITLE` 与 `documentTitleFor`。
+
+**② `components/Sidebar.tsx`** —— 结构上做减法：
+
+```ts
+// 原来
+items: { key: ViewKey; label: string; icon: typeof LayoutDashboard; badge?: … }[]
+// 现在
+items: { key: ViewKey; icon: typeof LayoutDashboard; badge?: … }[]
+```
+
+十二个 `label: '…'` 全部删除（10 处行内、2 处独立成行 —— `logs` 与 `checkin` 因为带 `badge` 而换行），渲染处改成：
+
+```tsx
+<span className="flex-1 truncate">{VIEW_TITLE[it.key]}</span>
+```
+
+**③ `App.tsx`** —— 一处 `useEffect`：
+
+```tsx
+/* §4.200：窗口标题跟着视图走。之前十二页标题全是静态的「Relay Gateway」——
+   读屏器按 Insert+T、任务栏、窗口列表拿到的都是同一个字符串，切页后无法
+   从标题判断自己在哪一页（WCAG 2.4.2 Page Titled）。名字表在 lib/views.ts，
+   侧栏与这里共用一份，以后加视图不会再漏。 */
+useEffect(() => {
+  document.title = documentTitleFor(view);
+}, [view]);
+```
+
+依赖是 `view` 而不是 `selectView`：初始挂载时也要设一次（从 `localStorage['rg.view']` 恢复的那个视图），点侧栏也要设一次，两条路径都覆盖。
+
+#### 4.200.4 实测
+
+十二次真实侧栏点击之后的 `document.title`：
+
+```
+运行概览 · Relay Gateway       接入站点 · Relay Gateway
+账号运维 · Relay Gateway       登录反代 · Relay Gateway
+接入客户端 · Relay Gateway     可用模型 · Relay Gateway
+监控与流水 · Relay Gateway     调用历史 · Relay Gateway
+签到中心 · Relay Gateway       代理出口池 · Relay Gateway
+生态与账本 · Relay Gateway     设置与调试 · Relay Gateway
+```
+
+十二个各不相同，每个都带页面名。
+
+同时确认了两件不能坏的事：
+
+- **侧栏文字没变**。十二个 `label` 是原样搬进 `VIEW_TITLE` 的，`it.label` → `VIEW_TITLE[it.key]` 只是换了数据来源。逐页读 `navText`，与改前逐字一致。
+- **`aria-current` 没有回归**。每页仍然恰好一个导航项带 `aria-current="page"`。
+
+reload 之后页面直接停在 `设置与调试 · Relay Gateway`，与 `localStorage['rg.view']` 一致 —— 初始挂载这条路径也生效了。
+
+#### 4.200.5 门禁与构建
+
+```
+chkcss.py   index.css 3042 行 / 145917 B / braces 286=286 / unclosed 0   （未改 CSS）
+chkbt.py    issues 0 / total lines 1922                                   （未变）
+npx tsc     exit 0
+npm run build   8.09s
+  index-BrITfwOY.css   100.80 kB (100802 B)   ← 与上轮逐字节相同
+  index-BVBiJUMs.js    416.82 kB (gzip 130.03)  ← 上轮 index-q7tiBpeN.js 416.66（+0.16）
+```
+
+三个文件的 `LastWriteTime` 都已刷新。
+
+#### 4.200.6 踩坑
+
+- **PowerShell here-string 会改写单引号。** 用 `python -X utf8 -c @'…'@` 跑含 `'` 的脚本时，引号被转成 `'"'"'`，直接 `SyntaxError: unterminated string literal`。凡是带引号或正则的 python 脚本，**写成 `.py` 文件再跑**。这一轮的 `patch_sidebar.py` 就是这么跑通的。
+- **删 `label` 要分两种形态。** 十处在行内（`{ key: 'overview', label: '运行概览', icon: … }`），两处独立成行（`logs` 与 `checkin` 因为带 `badge` 换行写了）。只处理行内那十处，剩下两处会让 `tsc` 报对象字面量多余属性。
+- **`GROUPS` 里的名字不能就地删除。** 侧栏渲染读的就是它，改结构的同时必须同步改渲染处，否则十二个导航项变成空白 —— 这类改动要一次改完再跑 `tsc`，不要中途存盘试跑。
+- **依赖数组用 `view` 而不是 `selectView`。** `selectView` 是 `useCallback(…, [])`，永不变化，拿它当依赖等于只在挂载时跑一次；从 `localStorage` 恢复的初始视图会正确，但每次点侧栏都不会触发。
+- **加一个视图忘了补标题，`tsc` 会拦住。** `Record<ViewKey, string>` 要求十二个键全覆盖；如果当初写成 `Record<string, string>` 或普通字面量，第 13 个视图就会静悄悄退回裸 `Relay Gateway`。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
