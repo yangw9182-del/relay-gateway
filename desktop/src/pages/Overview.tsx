@@ -1588,6 +1588,20 @@ export function OverviewPage({
         页头必须与 `.rg-dash` 是兄弟节点，不能包住栅格 —— 栅格宽度是靠
         容器 ref 测量的，多一层 flex 父级会改变测量结果。
       */}
+      {/*
+        §4.213：这一行的 7 个控件原来是全站唯一一组手写 26px 小号
+        （`h-[26px] rounded-lg px-2 text-[11.5px]`），其余 11 页的页头动作区
+        都是 32px 标准高度（`btn-apple-*` 实测 32.35px，`h-8` 的「刷新状态」
+        32px）。后果有两个：
+          · 首页页头 86px —— 十二页页头高度里唯一的孤值（其余 48/92/94），
+            因为动作行只有 26px 高，比别的页矮 6px；
+          · 26px 的可点区域低于本项目 32px 的按钮基线，四个预设按钮
+            挤在一起时目标过小。
+        统一到 `h-8`（32px）+ `rounded-[10px]`（与 `btn-apple-*` 同圆角）+
+        `text-[12px]`（与 `h-8` 的「刷新状态」同字号）。图标按钮同步 26×26 → 32×32。
+        实测：动作行 399×26 → 422×32，页头 86 → 92，十二页收敛为 48/92/94 三档；
+        760/900/1300 宽下仍是单行 48（动作组变宽 22px 不影响换行临界点）。
+      */}
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
           <h1 className="text-[20px] font-bold tracking-tight text-ink">运行概览</h1>
@@ -1603,7 +1617,7 @@ export function OverviewPage({
               onClick={() => usePreset(p.id)}
               title={p.desc}
               aria-pressed={activePreset === p.id}
-              className={`inline-flex h-[26px] items-center rounded-lg border px-2 text-[11.5px] font-medium transition-[color,background-color,border-color,opacity,box-shadow,transform] ${
+              className={`inline-flex h-8 items-center rounded-[10px] border px-2 text-[12px] font-medium transition-[color,background-color,border-color,opacity,box-shadow,transform] ${
                 activePreset === p.id
                   ? 'border-sky-400/60 bg-sky-500/10 text-sky-600 dark:text-sky-400'
                   : 'border-hairline/70 bg-elevated/70 text-muted hover:border-sky-400/50 hover:text-ink'
@@ -1627,13 +1641,13 @@ export function OverviewPage({
             title="逐块挑选动效（16 种，按功耗分级）"
             aria-expanded={fxOpen}
             aria-controls="rg-fx-picker"
-            className={`inline-flex h-[26px] items-center gap-1 rounded-lg border px-2 text-[11.5px] font-medium transition-[color,background-color,border-color,opacity,box-shadow,transform] ${
+            className={`inline-flex h-8 items-center gap-1 rounded-[10px] border px-2 text-[12px] font-medium transition-[color,background-color,border-color,opacity,box-shadow,transform] ${
               fxOpen
                 ? 'border-sky-400/60 bg-sky-500/10 text-sky-600 dark:text-sky-400'
                 : 'border-hairline/70 bg-elevated/70 text-muted hover:border-sky-400/50 hover:text-ink'
             }`}
           >
-            <Sparkles size={12.5} />
+            <Sparkles size={14} />
             动效
           </button>
           <button
@@ -1641,21 +1655,21 @@ export function OverviewPage({
             onClick={() => toggleFlag('locked')}
             title={dash.locked ? '解锁布局（可拖拽/缩放）' : '锁定布局（防止误碰）'}
             aria-pressed={dash.locked === true}
-            className={`grid h-[26px] w-[26px] place-items-center rounded-lg border transition-[color,background-color,border-color,opacity,box-shadow,transform] ${
+            className={`grid h-8 w-8 place-items-center rounded-[10px] border transition-[color,background-color,border-color,opacity,box-shadow,transform] ${
               dash.locked
                 ? 'border-amber-400/60 bg-amber-500/10 text-amber-600 dark:text-amber-400'
                 : 'border-hairline/70 bg-elevated/70 text-muted hover:text-ink'
             }`}
           >
-            {dash.locked ? <Lock size={12.5} /> : <Unlock size={12.5} />}
+            {dash.locked ? <Lock size={14} /> : <Unlock size={14} />}
           </button>
           <button
             type="button"
             onClick={doReset}
             title="恢复默认布局"
-            className="grid h-[26px] w-[26px] place-items-center rounded-lg border border-hairline/70 bg-elevated/70 text-muted transition-[color,background-color,border-color,opacity,box-shadow,transform] hover:text-ink"
+            className="grid h-8 w-8 place-items-center rounded-[10px] border border-hairline/70 bg-elevated/70 text-muted transition-[color,background-color,border-color,opacity,box-shadow,transform] hover:text-ink"
           >
-            <RotateCcw size={12.5} />
+            <RotateCcw size={14} />
           </button>
         </div>
       </header>
