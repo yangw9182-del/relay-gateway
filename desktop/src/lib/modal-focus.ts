@@ -54,6 +54,20 @@ export function useModalFocus(
   useEffect(() => {
     if (!enabled) return;
 
+    /* §4.181：cleanup 会把 openerRef 清空（避免复用时把焦点还给早已过期的旧节点），
+       但 React 18 的 StrictMode 在开发环境会「执行 effect → 立刻 cleanup → 再执行」。
+       第一次 cleanup 已经把 openerRef 抹掉、并把焦点还给了触发按钮，第二次进来时
+       如果不再抓一次，关闭时就永远找不到归还目标 —— 实测 FxPicker 按 Esc 后
+       activeElement 落在 BODY。因为上一轮 cleanup 刚把焦点放回触发按钮，此刻的
+       activeElement 正是正确的归还目标，所以「ref 空就重抓一次」是安全且幂等的。
+       生产构建不会双跑 effect，这一支是空操作，行为与改动前一致。 */
+    if (!openerRef.current) {
+      const ae0 = document.activeElement as HTMLElement | null;
+      if (ae0 && ae0 !== document.body && !panelRef.current?.contains(ae0)) {
+        openerRef.current = ae0;
+      }
+    }
+
     const items = () => {
       const box = panelRef.current;
       if (!box) return [] as HTMLElement[];

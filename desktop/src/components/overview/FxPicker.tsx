@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Gauge, Sparkles, Zap } from 'lucide-react';
 import type { ModuleInstance } from '../../lib/dashboard';
 import { MODULE_MAP } from '../../lib/dashboard';
+import { useModalFocus } from '../../lib/modal-focus';
 import {
   FX_DEFS,
   FX_MAP,
@@ -60,41 +61,22 @@ export function FxPicker({
     const onDown = (e: MouseEvent) => {
       if (!box.current?.contains(e.target as Node)) onClose();
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-      if (e.key !== 'Tab') return;
-      /* §4.130：面板是模态对话框，Tab 不应该跑出面板去点底下的卡片。
-         原来完全没管焦点 —— 打开面板后按 Tab 会落到背后的模块头按钮上。 */
-      const host = box.current;
-      if (!host) return;
-      const items = Array.from(
-        host.querySelectorAll<HTMLElement>(
-          'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-        ),
-      ).filter((el) => el.offsetParent !== null);
-      if (!items.length) return;
-      const first = items[0];
-      const last = items[items.length - 1];
-      const cur = document.activeElement as HTMLElement | null;
-      if (e.shiftKey && (cur === first || cur === host)) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && cur === last) {
-        e.preventDefault();
-        first.focus();
-      }
-    };
     // 捕获阶段挂，避免被卡片自己的拖拽处理器吞掉
     document.addEventListener('mousedown', onDown, true);
-    document.addEventListener('keydown', onKey);
-    // 把焦点送进面板（面板本身 tabIndex=-1，作为一个可聚焦的容器）
-    const id = window.setTimeout(() => box.current?.focus(), 30);
-    return () => {
-      window.clearTimeout(id);
-      document.removeEventListener('mousedown', onDown, true);
-      document.removeEventListener('keydown', onKey);
-    };
+    return () => document.removeEventListener('mousedown', onDown, true);
   }, [onClose]);
+
+  /* §4.181：Esc / Tab 陷阱 / 首帧聚焦 / 关闭后归还焦点，全部交给 §4.132 那个
+     已经踩平了坑的 useModalFocus。
+     这里原来是一份手写实现，有两处实测确认的缺陷：
+     ① effect 依赖 `onClose`，而调用方 Overview 传的是内联箭头
+        `onClose={() => setFxOpen(false)}` —— 每次点任意 fx 开关都会重渲染、
+        生成新函数、effect 重跑 → 重新挂 30ms 定时器 → 把焦点从刚激活的开关
+        抢回面板容器 `box`，下一个 Tab 从「关闭」按钮重头开始。键盘用户点一下
+        开关就迷路一次。
+     ② cleanup 里只 clearTimeout + 摘监听，没有归还焦点。点「关闭」、点遮罩、
+        按 Esc 三条路径实测 document.activeElement 全落到 BODY。 */
+  useModalFocus(box, onClose, true);
 
   const chosen = useMemo<FxId[]>(
     () => (inst ? resolveFx(inst.fx, motion) : []),
