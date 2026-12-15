@@ -1063,7 +1063,7 @@ export function CheckinPage({
           <div
             ref={cookiePanelRef}
             tabIndex={-1}
-            className="apple-glass w-full max-w-[480px] rounded-2xl p-5 outline-none [animation:sheetIn_220ms_cubic-bezier(0.22,1,0.36,1)]"
+            className="apple-glass w-full max-w-[480px] rounded-2xl p-5 outline-none [animation:sheetIn_220ms_cubic-bezier(0.33,1,0.68,1)]"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between">

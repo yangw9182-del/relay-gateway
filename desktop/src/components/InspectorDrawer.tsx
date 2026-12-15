@@ -247,7 +247,7 @@ export function InspectorDrawer({
         aria-modal="true"
         aria-labelledby="rg-insp-title"
         tabIndex={-1}
-        className="apple-glass flex h-full w-[min(540px,100%)] flex-col overflow-hidden rounded-[18px] outline-none [animation:drawerIn_240ms_cubic-bezier(0.22,1,0.36,1)]"
+        className="apple-glass flex h-full w-[min(540px,100%)] flex-col overflow-hidden rounded-[18px] outline-none [animation:drawerIn_240ms_cubic-bezier(0.33,1,0.68,1)]"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-3 border-b border-hairline/75 px-4 py-3.5">

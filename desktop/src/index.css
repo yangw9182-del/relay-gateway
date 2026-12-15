@@ -381,20 +381,47 @@ html[data-reduce-motion='1'] .animate-spin {
  * §4.89：原来 180ms / 4px —— 4px 在 60fps 下只占 1~2 帧，眼睛几乎抓不到位移，
  * 换页看起来就是「硬切」。提到 6px / 220ms 后仍落在「页面级过渡 200~300ms」
  * 区间，但位移与时长都在感知阈值之上。只动 opacity + transform，不进布局。
+ *
+ * §4.160：只有位移还是「一片纸往上飘」，两个方向同量级、没有纵深。补一个
+ * `scale(0.995)` 起手：1054px 的内容区缩 0.995 是两侧各内收 2.6px，
+ * 卡片左右边缘能看到「从里往外定住」的那一下，同时与上位移叠加出纵深。
+ *
+ * 更关键是缓动曲线。原来 `cubic-bezier(0.22, 1, 0.36, 1)` 前段太陡：
+ * 240ms / 14 帧下它 25% 时间点（第 4 帧）就跑到 76.5%，第 7 帧已 99%
+ * —— 也就是说「看得见的位移」只占 6/14 帧、约 117ms，后半程全在
+ * 补最后 1%，人眼读到的仍然是一次快速换页。这才是「动效没体现出来」
+ * 在切页这一处的真因，不是位移不够大。
+ *
+ * 改成 `cubic-bezier(0.33, 1, 0.68, 1)`（easeOutCubic）+ 260ms 后
+ * 逐帧采样（60fps）：位移可见帧 9/15、逐帧 opacity 增量峰值 0.181
+ * （原曲线 0.291）、末帧增量 0.01 —— 起步不突兀，中段匀速铺开，
+ * 收尾自然停住，全程都在感知范围内。仍在「页面级 200~300ms」区间。
+ *
+ * 三个必须守住的点：
+ * 1. 只动 opacity + transform。scale 走 transform，不改 width/布局，
+ *    整页 14 块 RGL 栅格不会在动画期间重新测量。
+ * 2. fill-mode 保持默认（none）。动画结束 transform 回到 none，
+ *    页根不会留下常驻合成层（§4.159 的教训），也不会变成
+ *    fixed/sticky 子元素的包含块 —— 实测 12 页页根内 fixed/sticky 均为 0，
+ *    弹层都是 portal 挂在页根之外。
+ * 3. 四态兜底不用再加：`html[data-power-save='1'] / [data-fx='off']` 走
+ *    `animation: none`（L1542/L1547），`[data-hidden='1']` 走
+ *    `animation-play-state: paused`（L1499），`[data-reduce-motion='1']`
+ *    有全局 `animation-duration: .001ms` 兜底。
  */
 @keyframes fadeIn {
   from {
     opacity: 0;
-    transform: translateY(6px);
+    transform: translateY(8px) scale(0.995);
   }
   to {
     opacity: 1;
-    transform: translateY(0);
+    transform: translateY(0) scale(1);
   }
 }
 
 .animate-fade-in {
-  animation: fadeIn 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  animation: fadeIn 260ms cubic-bezier(0.33, 1, 0.68, 1);
 }
 
 /**
@@ -460,7 +487,11 @@ html[data-reduce-motion='1'] .animate-spin {
 ::view-transition-new(root) {
   animation-name: -ua-view-transition-fade-in;
   animation-duration: 260ms;
-  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  /* §4.160：与全站其它入场合流成 easeOutCubic。原来的 0.22,1,0.36,1 在
+     260ms 里 38% 时间点就已经 96% 不透明，新旧两层错峰的部分只剩前 100ms，
+     全屏看着是「闪一下」；新曲线下新快照的透明度铺得更均匀，跨主题的
+     明暗交接读得出「旧的退去、新的显出来」。 */
+  animation-timing-function: cubic-bezier(0.33, 1, 0.68, 1);
 }
 
 html[data-reduce-motion='1']::view-transition-old(root),
@@ -472,7 +503,17 @@ html[data-fx='off']::view-transition-new(root) {
   animation: none;
 }
 
-/* 弹层入场（200~300ms 区间）：只动 opacity + translate/scale，避免触发布局 */
+/* 弹层入场（200~300ms 区间）：只动 opacity + translate/scale，避免触发布局
+ *
+ * §4.160 缓动曲线：原来全部用 `cubic-bezier(0.22, 1, 0.36, 1)`。这条曲线
+ * 前段太陡 —— 220ms / 13 帧下，到第 5 帧（38% 时间）已经跑完 96% 的行程，
+ * 剩下 8 帧都在磨最后 4%。观感上就是「啪一下出来了，然后没了」，弹层的
+ * 「落下」读不出层次。实测对同一条曲线做逐帧采样：可见帧 5/13，
+ * opacity 逐帧增量峰值 0.315（半程进度 0.961）。
+ *
+ * 换成 easeOutCubic `cubic-bezier(0.33, 1, 0.68, 1)`：可见帧 7/13，
+ * 增量峰值 0.212，半程进度 0.872 —— 起步就有速度、中段匀速铺开、
+ * 末段自然收住。位移与时长不变，只换了加速度分布。 */
 @keyframes sheetIn {
   from {
     opacity: 0;
@@ -550,11 +591,11 @@ html[data-fx='off']::view-transition-new(root) {
 }
 
 .rg-cmdk-panel {
-  animation: cmdkIn 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  animation: cmdkIn 220ms cubic-bezier(0.33, 1, 0.68, 1);
 }
 
 .rg-pop-panel {
-  animation: popIn 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  animation: popIn 220ms cubic-bezier(0.33, 1, 0.68, 1);
   transform-origin: top right;
 }
 
@@ -644,7 +685,7 @@ html[data-fx='off'] .rg-skip {
 }
 
 .rg-toast {
-  animation: toastIn 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  animation: toastIn 180ms cubic-bezier(0.33, 1, 0.68, 1);
 }
 
 /* 减少动效下直接落到终态（全局 0.001ms 规则已兜底，这里补 fill-mode 防闪） */
@@ -976,8 +1017,8 @@ html[data-fx='off'] .rg-toast {
    只动 opacity / translate，不用 animation、不用 fill-mode，绕开时间轴。 */
 .fx-scrollReveal {
   transition:
-    opacity 260ms cubic-bezier(0.22, 1, 0.36, 1),
-    translate 260ms cubic-bezier(0.22, 1, 0.36, 1);
+    opacity 260ms cubic-bezier(0.33, 1, 0.68, 1),
+    translate 260ms cubic-bezier(0.33, 1, 0.68, 1);
 }
 
 .fx-scrollReveal.fx-pre {
@@ -1221,7 +1262,7 @@ html.dark .fx-hoverLift:hover .fx-body .apple-card {
    `opacity 0 / translate 10px` 交还给 Scroll Reveal。
    这也与全站「入场动画一律不用 both」的约定一致。 */
 .fx-stagger {
-  animation: fxStaggerIn 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  animation: fxStaggerIn 240ms cubic-bezier(0.33, 1, 0.68, 1);
 }
 
 /* 四态兜底：原来只写了 reduce-motion 与 power-save 两态。

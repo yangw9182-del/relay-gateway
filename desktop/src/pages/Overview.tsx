@@ -827,7 +827,11 @@ function useGridStyles() {
    用 opacity + 独立的 translate 属性（不占用 transform，不与 RGL 的定位
    变换、FxCard 的 tilt 内联 transform 冲突），240ms 落在 200~260ms 区间。
    延迟阶梯是 24ms 一档递到第 6 个（120ms），第 7 个起统一 144ms ——
-   再往后加延迟只会让「最后一块出现」明显慢于视线，反而拖沓。 */
+   再往后加延迟只会让「最后一块出现」明显慢于视线，反而拖沓。
+   §4.160：缓动从 0.22,1,0.36,1 换成 easeOutCubic 0.33,1,0.68,1 ——
+   与切页 fadeIn、弹层 sheetIn/drawerIn/cmdkIn/popIn 统一。原曲线前段太陡，
+   24ms 的错峰延迟被「首帧就冲到 76%」吃掉大半，阶梯读不出先后；换成
+   新曲线后每一档的起步速度一致、递进更均匀，14 块依次浮起才看得清。 */
 @keyframes rgEnter {
   from {
     opacity: 0;
@@ -839,7 +843,7 @@ function useGridStyles() {
   }
 }
 .rg-dash .react-grid-item {
-  animation: rgEnter 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: rgEnter 240ms cubic-bezier(0.33, 1, 0.68, 1) both;
 }
 .rg-dash .react-grid-item:nth-child(2) {
   animation-delay: 24ms;

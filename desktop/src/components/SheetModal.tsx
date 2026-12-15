@@ -88,7 +88,7 @@ export function SheetModal({
         role="dialog"
         aria-modal="true"
         aria-labelledby="rg-sheet-title"
-        className="apple-glass w-full max-w-[420px] rounded-2xl p-5 outline-none [animation:sheetIn_220ms_cubic-bezier(0.22,1,0.36,1)]"
+        className="apple-glass w-full max-w-[420px] rounded-2xl p-5 outline-none [animation:sheetIn_220ms_cubic-bezier(0.33,1,0.68,1)]"
         onClick={(e) => e.stopPropagation()}
       >
         <h3 id="rg-sheet-title" className="text-[15.5px] font-semibold text-ink">
