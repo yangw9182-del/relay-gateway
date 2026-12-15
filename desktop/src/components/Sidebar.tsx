@@ -123,9 +123,76 @@ export function Sidebar({ view, onSelect, stats, listen, themeId, onCycleTheme }
     }
   }, [view, pillReady]);
 
+  /**
+   * §4.214 侧栏导航的「下面还有」提示。
+   *
+   * 12 个入口 + 3 个分组标题实测内容高 609px，而 871×678 窗口里导航滚动区只有
+   * 483px（620 高的最小窗口只有 425px）—— 差的 126px 是硬缺口：36px 行高已经
+   * 是全站按钮基线，再压就破坏一致性，滚动本身消不掉。
+   *
+   * 真正的问题是滚动**没有任何可见提示**：最后一行「生态与账本」正好被裁掉上
+   * 半截，右侧滚动条只有 9px 宽、还是淡灰，用户读到的是「界面切坏了」而不是
+   * 「下面还有两项」。这也是「像搭积木 / 看着别扭」的直接来源之一。
+   *
+   * 做法：给导航滚动容器加一条上下渐隐的 `mask-image`，**只在那个方向真的还
+   * 有内容时**才出现 —— 滚到顶不遮上面，滚到底不遮下面，12 个入口装得下时整条
+   * 遮罩都不挂。遮罩跟滚动位置即时切换、没有过渡：它是布局提示不是动效，加过渡
+   * 反而会在拖动滚动条时闪一下。
+   *
+   * 为什么不用 `animation-timeline: scroll()`：§4.139 已在首页栅格上验证过这套
+   * 时间轴在本项目里不触发（四次采样 progress 恒为 1），不能依赖。
+   * 为什么不用两片绝对定位的渐变：它们得挂到 `<aside>` 上并手工算导航区上下沿，
+   * 而导航高度是 flex 分配的、窗口一变就得重算；`mask` 直接以滚动视口为目标，
+   * 天然跟随尺寸变化，也不用改 DOM 结构。
+   */
+  const navRef = useRef<HTMLElement | null>(null);
+  const [navEdge, setNavEdge] = useState<{ up: boolean; down: boolean }>({ up: false, down: false });
+
+  useEffect(() => {
+    const nav = navRef.current;
+    if (!nav) return;
+    let raf = 0;
+    const measure = () => {
+      raf = 0;
+      const up = nav.scrollTop > 1;
+      const down = nav.scrollTop + nav.clientHeight < nav.scrollHeight - 1;
+      setNavEdge((prev) => (prev.up === up && prev.down === down ? prev : { up, down }));
+    };
+    const schedule = () => {
+      if (!raf) raf = window.requestAnimationFrame(measure);
+    };
+    measure();
+    nav.addEventListener('scroll', schedule, { passive: true });
+    /* 内容高度会随徽标数字、分组增减变化；窗口高度变化会改 clientHeight。
+       两个都观察，避免只在初始渲染时算一次。 */
+    const ro = new ResizeObserver(schedule);
+    ro.observe(nav);
+    const inner = nav.firstElementChild;
+    if (inner) ro.observe(inner);
+    return () => {
+      nav.removeEventListener('scroll', schedule);
+      ro.disconnect();
+      if (raf) window.cancelAnimationFrame(raf);
+    };
+  }, []);
+
+  const NAV_FADE = 26;
+  const navMask = navEdge.up
+    ? navEdge.down
+      ? `linear-gradient(to bottom, transparent 0, #000 ${NAV_FADE}px, #000 calc(100% - ${NAV_FADE}px), transparent 100%)`
+      : `linear-gradient(to bottom, transparent 0, #000 ${NAV_FADE}px)`
+    : navEdge.down
+      ? `linear-gradient(to bottom, #000 calc(100% - ${NAV_FADE}px), transparent 100%)`
+      : undefined;
+
   return (
     <aside className="flex w-[224px] shrink-0 flex-col border-r border-hairline/80 bg-sidebar/95 backdrop-blur-xl">
-      <nav className="flex-1 overflow-y-auto px-3 pb-3 pt-4" aria-label="主导航">
+      <nav
+        ref={navRef}
+        className="flex-1 overflow-y-auto px-3 pb-3 pt-4"
+        aria-label="主导航"
+        style={navMask ? { maskImage: navMask, WebkitMaskImage: navMask } : undefined}
+      >
         <div ref={navInnerRef} className="relative">
           {/* §4.125 激活态滑块：一块躺在所有按钮之下的绝对定位色块，跟着激活项滑动。
               首帧 pillReady=false，不含 transition，避免初次挂载时从顶部滑下来。 */}
