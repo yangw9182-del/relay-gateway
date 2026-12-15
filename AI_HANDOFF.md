@@ -17919,6 +17919,184 @@ Tailwind 对 `transition-[...]` 任意值会**按属性列表去重合并**。
 5. **不要太信产物体积**。Tailwind 的任意值工具类会合并去重，
    CSS 变小不代表没改，要看具体选择器是否在产物里。
 
+## 4.152 键盘用户走不通的两条路：命令面板的高亮看不见、侧栏按下去是硬跳
+
+上一节（4.151）修的是「鼠标移上去颜色瞬变」。这一节换个输入设备 —— 键盘。
+用户没提键盘，但「动效要合理」这句话对键盘同样成立：
+**高亮跑到了视野外面**、**按下去没有任何压缩**，这两件事在鼠标用户那里都看不见，
+只有真正用 Tab/箭头操作时才会撞上。
+
+两条都是实测出来的硬数据：连按 26 次 ArrowDown，`scrollTop` 恒等于 0；
+全站 278 个带 `active:scale` 的按钮里有 144 个根本没有 transform 过渡通道。
+
+#### 4.152.1 命令面板（⌘K）的三个键盘缺陷
+
+面板本身是好的：18 条命令、580px 宽、列表可视高 387px、内容高 660px。
+但把输入从鼠标换成键盘，三处全断：
+
+| 缺陷 | 实测证据 | 原因 |
+|---|---|---|
+| 上下键在列表里失效 | 用 Tab 把焦点移到列表按钮后按 ArrowDown，高亮 `0 -> 0` | `onKeyDown` 只挂在 `<input>` 上，且 handler 里还判了 `e.target === input` |
+| 高亮项不滚进视野 | 连按 26 次 ArrowDown，高亮到第 18 条「设置入口密钥」，`scrollTop` 始终 **0**，`activeVisible: false`、`activeTop: 616` | 从来没调用过 `scrollIntoView`，只改了 `sel` 状态 |
+| 没有焦点陷阱 | 面板打开时面板内可聚焦 19 个、面板外 141 个，Tab 会跑到遮罩下面 | 手写的 Esc 只挂 input，没做 Tab 循环 |
+
+第三条尤其值得说：焦点跑出面板之后，Esc 还能关掉（App 里有全局 handler 兜住，实测 `escClosed: true`），
+但用户此刻的视觉焦点已经在背后那一页上了 —— 面板还浮在上面，键盘却已经穿透过去。
+这是「看着能用、用起来失控」的典型。
+
+#### 4.152.2 改法：把键盘职责从 input 提到面板，并复用既有 `useModalFocus`
+
+`desktop/src/lib/modal-focus.ts` 里早就有一个 `useModalFocus(ref, onClose, open)`：
+Esc 捕获阶段处理、Tab/Shift+Tab 在 `offsetParent !== null` 的可聚焦元素间循环、
+关闭时把焦点还给打开它的那个元素、打开后 30ms 延迟送焦点。
+全站已经有弹层在用它，唯独命令面板是手写的。
+
+所以这一节不做「再写一套」，直接接进来：
+
+```tsx
+const panelRef = useRef<HTMLDivElement>(null);
+const listRef  = useRef<HTMLDivElement>(null);
+
+useModalFocus(panelRef, onClose, open);
+```
+
+面板 div 补 `ref={panelRef}` 与 `tabIndex={-1}`（`-1` 是为了让「送焦点」有个落点，
+它本身不进 Tab 序列）。列表滚动盒补 `ref={listRef}`。
+
+**滚动跟随**用一个 effect，依赖 `[sel, q]`：
+
+```tsx
+useEffect(() => {
+  const box = listRef.current;
+  if (!box) return;
+  const el = box.querySelectorAll('button')[sel] as HTMLElement | undefined;
+  el?.scrollIntoView({ block: 'nearest' });
+}, [sel, q]);
+```
+
+`block: 'nearest'` 是关键：用 `'center'` 会让列表每一次移动都跳一大截，
+`'nearest'` 只在目标真的出界时挪最小距离，读起来是「跟着走」而不是「翻页」。
+依赖里带 `q` 是顺带修掉另一个小毛病 —— 输入过滤词后列表变短，
+浏览器会把 `scrollTop` 夹到 `scrollHeight - clientHeight`，清空过滤词后轴还是停在半路；
+每次 `q` 变都重新对齐一次高亮项，这个残留就没了。
+
+**箭头键从 input 提到面板 div**，并删掉 input 上原来那整段 handler：
+
+```tsx
+onKeyDown={(e) => {
+  const fromInput = e.target === e.currentTarget.querySelector('input');
+  if (e.key === 'ArrowDown') {
+    e.preventDefault();
+    setSel((s) => Math.min(items.length - 1, s + 1));
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault();
+    setSel((s) => Math.max(0, s - 1));
+  } else if (e.key === 'Enter' && fromInput) {
+    e.preventDefault();
+    if (items[sel]) { items[sel].run(); onClose(); }
+  }
+}}
+```
+
+两处细节不能省：
+
+- **`Enter` 必须限定 `fromInput`。** 焦点在列表按钮上时，回车本身就会触发 `onClick`；
+  面板层级再拦一次，同一条命令会执行两遍（切页动画走两次、日志打两条）。
+- **`ArrowUp/Down` 要 `preventDefault`。** 不拦的话浏览器还会带着页面滚一次，
+  面板里外同时动。
+
+#### 4.152.3 侧栏：144 个按压硬跳里有 12 个是自己造的
+
+顺手扫了全站「带 `active:scale` / `active:translate` / `active:rotate` 却没给 transform 建通道」的按钮：
+278 个里 **144 个**缺通道。其中 132 个是不可见的紧凑图标按钮（下一节再说），
+剩下 12 个是侧栏导航项 —— 它们的类名是 `transition-[color,background-color]`，
+**只给颜色建了通道**，而按下时改的是 `scale`。
+
+```tsx
+// 改前
+transition-[color,background-color] duration-150
+// 改后
+transition-[color,background-color,transform] duration-150
+```
+
+改完复扫：278 个带 active 缩放的按钮，**缺 transform 通道 = 0**。
+
+这一处和 4.151 是同一个病根，只是维度不同：
+4.151 是「颜色没通道 → 硬切」，这里是「transform 没通道 → 硬跳」。
+判断方法完全一样：**按下/悬停会改的属性，必须出现在 `transition-property` 里**。
+
+#### 4.152.4 三个「查出来但不改」的结论
+
+巡检里还有三个看着像缺陷、实测后判定不改的，记下来免得下一轮重复查：
+
+**1. 495 个元素「focus 后没有 outline」是假缺陷。**
+用 `el.focus({ focusVisible: true })` 或者程序化 `el.focus()` 时，
+`:focus-visible` **不会匹配**（实测 `matchesFV: false`）——
+浏览器认为「脚本送来的焦点不算键盘意图」。
+改用真实的 `tools.browser.press({ key: 'Tab' })` 按两次后，
+`activeElement` 是「设置网关入口密钥」按钮，`fv: true`、
+`outline: 1.6px solid rgba(14, 165, 233, 0.55)`、`outline-offset: 1.6px`。
+全站那条 `:where(button,[role='button'],a,input,select,textarea):focus-visible`（`index.css` L1431-1434）一直是生效的。
+**以后验焦点环一律用真实按键，不要用程序化 focus。**
+
+**2. 244 个紧凑按钮没有 `active:` 按压反馈 —— 本轮不加。**
+尺寸分布：`24x16` 41 个、`24x22` 23 个、`16x16` 14 个、`24x24` 11 个，
+文字类 `44x26` 22 个、`135x22` 12 个、`41x23` 9 个……
+在 16×16 的图标上加 `active:scale` 只会读成抖动，不是「有质感」。
+用户要的是「体现出来要合理」，大面积撒按压反馈正好违背这条。
+
+**3. `animate-spin` 在设置页空转是误判。**
+之前那次读到 p11 有 spin，是切页过程中「正在读取…」的临时骨架；
+等切页稳定后再数，`.animate-spin` 数量为 0。
+
+另外 8788 没监听，12 页大多停在「正在加载…」骨架，
+p1-p8 与 p11 各有 1-3 个 `.animate-spin`，属于已知噪声，不是缺陷。
+
+#### 4.152.5 验收与门禁
+
+命令面板（probe 实测）：
+
+```
+连按 12 次 ArrowDown   sel=12  scrollTop=272  高亮项 visible: true
+焦点在按钮上 ArrowDown  12 -> 13              （生效）
+Shift+Tab 从第一个按钮  回绕到最后一个          tabWrap: true
+焦点在第 4 个按钮 Esc   面板关闭
+⌘K -> Enter 执行       面板关闭  enterClosed: true  无重复执行
+```
+
+侧栏：278 个带 active 缩放的按钮，缺 transform 通道 **0**。
+
+四态回归（复测，未被本轮改动破坏）：`data-fx='off'` / `data-reduce-motion='1'` /
+`data-power-save='1'` / `data-hidden='1'` 下无限动画 `running` 全部 **0**；
+`data-reduce-motion='1'` 下按钮 `transition-duration` = `1e-06s`；恢复后 `running` 41。
+
+```
+npx tsc --noEmit    TSC_EXIT=0
+python chkbt.py     css block lines 77 .. 868 / issues 0 / total lines 1636
+python chkcss.py    lines 2548  bytes 113901  braces 271=271  unclosed comments 0
+npm run build       2255 modules / 5.35s
+  dist/assets/index-DHVCj_H0.css   95.37 kB
+  dist/assets/index-DLotm3qH.js    403.18 kB (gzip 123.93)
+  charts-gwSLcibD.js 449.09 / grid-CDLrhezW.js 211.66 / icons-8j5qoTXu.js 42.51
+```
+
+CSS 从 4.151 的 95.53 kB 再降到 95.37 kB（`transition-[color,background-color,transform]` 这条任意值上一节已存在，这次只是复用它），
+JS 从 402.94 升到 403.18 kB（+0.24 kB，就是命令面板新增的 ref、effect 与面板级 handler）。
+
+### 方法论
+
+1. **同一套「属性没通道」的判据可以套在三个维度上**：hover 的颜色（4.151）、active 的 transform（4.152）、
+   以及以后可能的 focus 的 ring。判据永远是「会变的属性 ∩ `transition-property`」。
+2. **已有 util 先用，不要再写一份。** `useModalFocus` 早就在库里，命令面板手写了半套，
+   结果 Esc 能关但 Tab 能穿透 —— 半套比没有更难查。
+3. **`Enter` 的层级要分清。** 容器级 keydown 和元素级 click 都会响应回车，
+   容器拦截时必须判断「焦点是否在输入框」，否则一次回车执行两遍。
+4. **`scrollIntoView({ block: 'nearest' })` 是列表键盘导航的默认答案。**
+   `center` 太跳、`start` 太远，`nearest` 才是「跟着走」。
+5. **验焦点环必须用真实按键。** 程序化 `focus()` 不会让 `:focus-visible` 匹配，
+   会得出「全站 495 个元素没有焦点环」这种离谱结论。
+6. **不要给 16×16 的图标加按压缩放。** 尺寸小到一定程度，缩放读成抖动而非质感。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
