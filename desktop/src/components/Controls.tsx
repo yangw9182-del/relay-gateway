@@ -360,7 +360,20 @@ export function ErrorState({
       <b className="text-[13px] font-semibold text-rose-700 dark:text-rose-400">{title}</b>
       <span className="max-w-sm text-[12px] text-muted">{desc}</span>
       {onRetry && (
-        <button type="button" className="btn-apple-ghost mt-1 text-[12px]" onClick={onRetry}>
+        <button
+          type="button"
+          className="btn-apple-ghost mt-1 text-[12px]"
+          onClick={onRetry}
+          /* §4.196：全站 13 个页面的错误态共用这一颗按钮，文案固定是「重试」。
+             一页里同时出现多个错误态时（实测设置页 3 个、生态页潜在 6 个），
+             读屏器的按钮列表里就是若干个一模一样的「重试」，分不清在重试哪一块
+             —— 与 §4.194 的图标按钮、§4.195 的复制路径是同一族的「名字有但不唯一」。
+             这里用 `desc` 做限定词：每个调用点的 desc 都是为那一处写的、天然唯一
+             （「子 Key 列表加载失败…」「保险库状态读取失败…」）。
+             不用 `title` 是因为它默认值恒为「加载失败」，绝大多数调用方不传，
+             拼出来还是一串同名；desc 才是真正带上下文的那一个。 */
+          aria-label={`重试：${desc}`}
+        >
           重试
         </button>
       )}

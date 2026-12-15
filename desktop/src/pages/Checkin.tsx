@@ -590,7 +590,14 @@ export function CheckinPage({
               {status ? '（上一次成功读取的数据仍在显示）' : ''}。
             </span>
           </div>
-          <button type="button" className="btn-apple-ghost shrink-0 text-[12px]" onClick={() => void loadStatus()}>
+          <button
+            type="button"
+            className="btn-apple-ghost shrink-0 text-[12px]"
+            onClick={() => void loadStatus()}
+            /* §4.196：同页下方还有 `ErrorState`（签到站点列表）也带「重试」，
+               两处同时失败时名字会撞；这里限定为「签到统计」。 */
+            aria-label="重试：重新读取签到统计"
+          >
             重试
           </button>
         </div>

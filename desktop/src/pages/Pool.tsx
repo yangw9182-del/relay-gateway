@@ -198,7 +198,14 @@ export function PoolPage({
             <b className="text-[13px] font-semibold text-rose-700 dark:text-rose-400">代理池状态未能加载</b>
             <p className="text-[11.5px] text-muted">检查网关是否可达、入口密钥是否有效，或稍后重试。</p>
           </div>
-          <button type="button" className="btn-apple-ghost" onClick={() => void load()}>
+          <button
+            type="button"
+            className="btn-apple-ghost"
+            onClick={() => void load()}
+            /* §4.196：本页还有一个 `ErrorState`（代理池样本），两处同时报错时
+               读屏器会听到两个一模一样的「重试」。带上各自的对象就不撞了。 */
+            aria-label="重试：重新加载代理池状态"
+          >
             重试
           </button>
         </div>
