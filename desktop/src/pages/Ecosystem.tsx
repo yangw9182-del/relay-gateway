@@ -238,8 +238,13 @@ export function EcosystemPage({
               §4.160：副标题字号原来这里单独写 12.5px，另外 11 页页头都是 12px ——
               切到生态页标题块会比别页高 1.5px，肉眼能看出页头「涨了一下」。统一回 12px。 */}
           <h1 className="text-[20px] font-bold tracking-tight text-ink">生态与账本</h1>
+          {/* §4.211：这页右侧是 6 项 SegmentedControl（470px），无论多宽都挤不进
+              标题行右侧，所以页头天生两行（标题行 48 + 分段行 34 = 94，与「监控与流水」
+              同档）。多出来的那 18px 全在副标题：原文 2 行 36px。删掉「（零向量模型）」
+              7 个字（=84px）就够了 —— 它是实现细节注脚，章节标题「FTS5 记忆」里已经
+              点明，正文卡片里也有全文。砍后 76 字单行 18px，页头 112 → 94。 */}
           <p className="text-[12px] text-muted">
-            统一 /mcp 聚合路由 · FTS5 跨 Agent 记忆（零向量模型）· Artifacts 沙盒 · SQLite 计费账本 · AES-256-GCM 备份
+            统一 /mcp 聚合路由 · FTS5 跨 Agent 记忆 · Artifacts 沙盒 · SQLite 计费账本 · AES-256-GCM 备份
           </p>
         </div>
         <SegmentedControl

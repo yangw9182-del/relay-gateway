@@ -259,8 +259,15 @@ export function SubscriptionsPage({
           {/* §4.87：把三个反代池名从 h1 挪到副标题，标题才能升到 20px
               并继承统一的 accent 短柱。 */}
           <h1 className="text-[20px] font-bold tracking-tight text-ink">登录反代</h1>
+          {/* §4.211：副标题是一行槽位，不是两行。全文 68 字在 590px 内容宽下换行成
+              36px（两行），把标题块撑到 66px，右侧 Pill + 「刷新状态」按钮被挤到第三行，
+              页头实测 110px —— 比全站其它页高出一整行。
+              而且被折下去的那半句「零后台轮询与零内存占用」和右边那颗 Pill
+              （「全部关闭（零内存占用）」）说的是同一件事，同一条页头里重复了两遍。
+              砍掉重复句 + 尾句，只留 61 字，单行 18px，页头 110 → 92，
+              与「接入站点 / 账号运维 / 代理出口池」同档。 */}
           <p className="text-[12px] text-muted">
-            支持 WorkBuddy / Trae SOLO / 鹊 Built-in OAuth —— 全部池默认关闭，零后台轮询与零内存占用；开启后混插五线协议与隐私脱敏
+            支持 WorkBuddy / Trae SOLO / 鹊 Built-in OAuth · 三个反代池默认关闭，零后台轮询
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">

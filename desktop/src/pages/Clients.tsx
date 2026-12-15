@@ -84,8 +84,12 @@ export function ClientsPage({
               标题规则。这里把客户端清单挪进副标题，标题只留四个字，
               于是可以升到 20px 并自动继承短柱。 */}
           <h1 className="text-[20px] font-bold tracking-tight text-ink">接入客户端</h1>
+          {/* §4.211：同「登录反代」，副标题 68 字在 590px 下折成两行（36px），
+              标题块 66px + 右侧动作组换行 = 页头 110px。砍掉「，断开按字节还原」
+              这半句（8 个字的承诺，正文里客户端卡片上有更具体说明），
+              余 80 字单行 18px，页头 110 → 92。 */}
           <p className="text-[12px] text-muted">
-            支持 Claude Code / Codex / Gemini CLI / OpenCode / Qwen / Cline · 接入自动备份并签发 ck_* 子密钥，断开按字节还原
+            支持 Claude Code / Codex / Gemini CLI / OpenCode / Qwen / Cline · 自动备份并签发 ck_* 子密钥
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
