@@ -17,19 +17,25 @@ import { useEffect, useRef, useState } from 'react';
 /**
  * 是否应当**不动画**。
  *
- * 三个来源任一成立即静止：
+ * 四个来源任一成立即静止：
  * - 应用内「减少动效」（`html[data-reduce-motion='1']`，App 启动与设置页都会写）；
  * - 应用内「界面动效」总开关关闭（`html[data-fx='off']`）；
+ * - 应用内「省电模式」（`html[data-power-save='1']`）；
  * - 系统 `prefers-reduced-motion`（无属性时的兜底）。
  *
- * 之前这里只读系统偏好，导致「设置里关了动效、数字却还在滚」——用户说的
- * 「动效根本没体现」其实一半是这个反向问题：该停的没停。
+ * §4.156：省电模式这条是补上的第四态。它一直在 `index.css` 的 CSS 动画兜底里，
+ * 但 JS 驱动的数字滚动没读它——用户在设置里打开「省电模式」，卡通通还在原地滚。
+ * 同一类漏网在 `FxText`（打字/乱码）、`Interactions`、`FxCard` 上也曾各缺一态，
+ * §4.154 已收口前两者（按「指针类」那一类），本节把剩下两个 JS 动效补齐。
+ * 靠 `useMotionOff()` 订阅的 `rg:motion`（`saveMotion` 改完 powerSave 会 emit），
+ * 这里加一行就能实时生效，不需要额外事件。
  */
 export function motionOff(): boolean {
   if (typeof document === 'undefined') return false;
   const el = document.documentElement;
   if (el.dataset.reduceMotion === '1') return true;
   if (el.dataset.fx === 'off') return true;
+  if (el.dataset.powerSave === '1') return true;
   return typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 }
 

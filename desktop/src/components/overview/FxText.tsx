@@ -62,7 +62,9 @@ export function FxText({
     if (typeof window === 'undefined') return;
     const sync = () => {
       const el = document.documentElement;
-      if (el.dataset.reduceMotion === '1' || el.dataset.fx === 'off') {
+      // §4.156：补上省电模式。此前只读 reduce-motion 与 fx=off，
+      // 于是「省电模式」下打字机与乱码解码照旧每帧重渲染整段文字。
+      if (el.dataset.reduceMotion === '1' || el.dataset.fx === 'off' || el.dataset.powerSave === '1') {
         setOff(true);
         return;
       }
