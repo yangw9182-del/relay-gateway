@@ -25175,6 +25175,163 @@ npm run build   6.32s
 - **「有兜底搜索行」会掩盖漏项**。做入口审计时不能只看「搜关键词有没有结果」，要看结果的 `tag`：`Search` 是兜底行、`View` 才是真跳转。只数总数会漏掉这类缺陷 —— 18 项看着挺全，实际少了六分之一的功能面。
 - **审计入口完整性要拿两个清单对撞**：侧栏 `GROUPS` 与 `paletteCommands` 各自是一份手写表，没有任何东西保证它们同步。这类缺陷不会报错、不会崩，只会让某些页面悄悄变得只有鼠标能到。
 
+### 4.198 命令面板的高亮是纯视觉的，读屏器完全听不到
+
+§4.197 把「调用历史」和「生态与账本」补进了命令面板，18 项变 20 项。补完之后顺手验了一遍键盘路径，发现另一件事：**面板能被 Tab 进去、能用方向键选、能回车执行，但选到哪一行这件事对辅助技术是不存在的。**
+
+#### 4.198.1 探针：对话框语义齐全，结果列表一个字都没有
+
+打开 Ctrl+K 后实测：
+
+```js
+({ inputRole: input.getAttribute('role'),                 // null
+   inputExpanded: input.getAttribute('aria-expanded'),    // null
+   inputControls: input.getAttribute('aria-controls'),    // null
+   inputActiveDesc: input.getAttribute('aria-activedescendant'), // null
+   inputAutocomplete: input.getAttribute('aria-autocomplete'),   // null
+   listRole: list.getAttribute('role'),                   // null
+   listId: list.getAttribute('id'),                       // null
+   optionsInDom: document.querySelectorAll('[role="option"]').length,  // 0
+   listboxes: document.querySelectorAll('[role="listbox"]').length })  // 0
+```
+
+面板本身是合格的 —— `role="dialog"` + `aria-modal="true"` + `aria-label="命令面板"` + §4.189 的焦点陷阱 + §4.193 的背景 `inert`。但结果列表这一块是裸的：
+
+```
+rows: 20
+row0: { id: null, role: null, selected: null,
+        cls: "rg-no-press flex w-full items-center jus" }
+row1: text "接入站点View"
+```
+
+按两下 ↓，屏幕上高亮从第一行流到第三行，无障碍树上**没有任何东西变化**。`setSel` 只改了一个内联的 `bg-zinc-900 text-white`，读屏用户听到的永远是「对话框，搜索视图、操作或站点，编辑框」—— 不知道有几条结果、不知道当前停在哪一条、更不知道回车会执行哪一条。键盘操作到这里是「盲走」。
+
+顺带还有一个名字问题：`row1` 的可访问名是 `接入站点View` —— 中文标题和英文 tag 直接粘在一起，读出来是「接入站点 V I E W」。
+
+#### 4.198.2 为什么用 `aria-activedescendant` 而不是把焦点移过去
+
+两条路都能让读屏器知道「现在是第几条」：
+
+| 做法 | 代价 |
+|---|---|
+| 每按一次 ↓ 就把 DOM 焦点移到那一行 | 焦点离开输入框，用户没法继续打字；而且输入框的 `onKeyDown` 收不到后续按键（焦点已经不在了），得给每行再挂一套键盘处理 |
+| 焦点留在输入框，`aria-activedescendant` 指向当前行 | 焦点不动，打字照常；读屏器根据该属性播报被指向元素的角色与名字 |
+
+选后者。这也正是 WAI-ARIA 的 combobox + listbox 标准模式：输入框是 `role="combobox"`，列表是 `role="listbox"`，每一行是 `role="option"`，输入框用 `aria-activedescendant` 声明「虚拟焦点」在哪一项。
+
+#### 4.198.3 四处改动
+
+**① `TAG_CN` 映射**（`PaletteCommand` 接口之后、组件之前）：
+
+```ts
+const TAG_CN: Record<string, string> = {
+  View: '视图', Run: '操作', Theme: '主题', Auth: '密钥', Search: '搜索', Window: '窗口',
+};
+```
+
+只用于 `aria-label`，界面上那个英文 tag 不动 —— 它是视觉上的分组色标，不承担语义。
+
+**② id 生成**（组件内，`listRef` 之后）：
+
+```ts
+const uid = useId();
+const optionId = (i: number) => `${uid}-opt-${i}`;
+const listId = `${uid}-list`;
+```
+
+用 `useId()` 而不是写死 id：命令面板理论上可以被渲染多份（现在就一份，但没必要留隐患），硬编码 id 会在同页出现两份时撞车，`aria-controls` 和 `aria-activedescendant` 都会指错。
+
+**③ 输入框补 combobox 四件套 + 一个声明**：
+
+```tsx
+role="combobox"
+aria-expanded={items.length > 0}
+aria-controls={listId}
+aria-autocomplete="list"
+aria-activedescendant={items.length ? optionId(sel) : undefined}
+```
+
+`aria-expanded` 反映列表是否真的存在（下面 ④ 里列表是条件挂载的），`aria-autocomplete="list"` 告诉读屏器「这是边输入边过滤的列表」。
+
+**④ 列表与每一行**：
+
+```tsx
+<div
+  ref={listRef}
+  role={items.length ? 'listbox' : undefined}
+  id={items.length ? listId : undefined}
+  aria-label={items.length ? '命令结果' : undefined}
+>
+  …
+  <button
+    id={optionId(idx)}
+    role="option"
+    aria-selected={active}
+    aria-label={`${it.title}，${TAG_CN[it.tag] || it.tag}`}
+  >
+```
+
+`role="option"` 挂在原有的 `<button>` 上，不换元素。这样三件事全都不受影响：Tab 照样能落上来（`useModalFocus` 的 `FOCUSABLE` 按 `button` 匹配），回车与空格照样触发原生 click，`rg-no-press` 那套按压样式也照旧。
+
+`aria-label` 里用中文逗号把标题和 tag 断开，`接入站点View` 变成 `接入站点，视图`。
+
+#### 4.198.4 实测
+
+打开面板（`useId` 在本环境产出 `:r1:`）：
+
+```
+expanded: "true"        controls: ":r1:-list"     autocomplete: "list"
+activeDesc: ":r1:-opt-0"
+listExists: true        listRole: "listbox"       listLabel: "命令结果"
+adElRole: "option"      adElSelected: "true"      adElLabel: "运行概览，视图"
+optCount: 20            selectedCount: 1
+```
+
+按 ↓ 两次：
+
+```
+before   ad=:r1:-opt-0  label=运行概览，视图    selCount 1
+after1   ad=:r1:-opt-1  label=接入站点，视图    selCount 1
+after2   ad=:r1:-opt-2  label=账号运维，视图    selCount 1
+```
+
+`aria-selected` 始终只有一项为 true，没有「两行同时选中」的中间态。
+
+输入过滤：
+
+```
+q='生态'          expanded=true  ad=:r1:-opt-0  label=生态与账本，视图   optCount 2
+q='zzzznotfound'  expanded=true  ad=:r1:-opt-0  label=在接入站点中搜索「zzzznotfound」，搜索  optCount 1
+q=''（清空）       expanded=true  ad=:r1:-opt-0  label=运行概览，视图     optCount 20
+```
+
+点第二行「接入站点」：
+
+```
+clicked: "接入站点，视图"   panelGone: true   heading: "接入站点"   inertAfter: 0
+```
+
+主标题确实切过去了，§4.193 的背景 inert 也正常释放。
+
+#### 4.198.5 门禁与构建
+
+```
+chkcss.py   index.css 3042 行 / 145917 B / braces 286=286 / unclosed 0   （未改 CSS）
+chkbt.py    issues 0 / total lines 1922
+npx tsc     exit 0
+npm run build   7.20s
+  index-BrITfwOY.css   100802 B (100.80 kB)   ← 与上轮逐字节相同
+  index-B_xyISkm.js    416.31 kB (gzip 129.81)  ← 上轮 index-tmr_9LgB.js 415.88（+0.43）
+```
+
+#### 4.198.6 踩坑
+
+- **`role="listbox"` 用 grep 搜不到**。因为写成了条件表达式 `role={items.length ? 'listbox' : undefined}`，字面量 `role="listbox"` 在源码里出现 0 次。核对时要读代码而不是数字符串出现次数。
+- **`useId()` 产出带冒号的 id**（本环境是 `:r1:`）。带冒号的 id 在 HTML 里合法，`getElementById` 也能取到，不需要转义。
+- **空态 listbox 分支走不到**。过滤到完全无匹配时，仍有一条「在接入站点中搜索「…」」兜底行，所以 `items.length` 从不小于 1、`aria-expanded` 恒为 true。这个分支保留着没有坏处（万一将来去掉兜底行），但不该拿它当「已实现空态」的证据。
+- **`role="option"` 放在 button 上不会破坏 Tab 陷阱**。`useModalFocus` 的 `FOCUSABLE` 选择器是 `button:not([disabled])`，不看角色；`role` 只改语义不改行为。
+- **不要把焦点移进列表**。移了之后输入框收不到按键，得给每行重挂一套键盘处理 —— 那是另一个组件的量级，而且用户没法接着打字。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
