@@ -21365,6 +21365,146 @@ JS 体积少了 4 个字节，正好是把 `/80` 那个 alpha 修饰类从产物
 - 「降透明度来做层级」是最容易踩坑的手法，因为它同时降低了对比度。更安全
   的层级手段是字重、字距、大小写和前置色块（本节就同时用了这四种）。
 
+### 4.172 深色主题 `-600` 档语义色：全站最后一处「只有浅色档、没有深色配对」
+
+#### 4.172.1 缘起：静态扫描 217 处语义色，筛出唯一真缺口
+
+§4.170 / §4.171 都是「某一档在某个主题上跌破阈值」的单点修。这一节反过来查另一类
+问题：**同一条语义色同时出现在浅色与深色主题里，却只给了浅色档**。写法本身没错，
+Tailwind 会照常渲染，但深色主题下读到的就是浅色档的原色 —— 亮度几乎贴着深底。
+
+全站 `text-(sky|emerald|rose|amber|violet|indigo)-<n>` 共 217 处。按「同一字符串里
+有没有 `dark:` 配对」逐行核实，`-500` 档有 94 处没写配对（其中绝大多数是图标与
+`hover:` 态，另算），而 **`-600` 档只有 5 处没配对**：
+
+```
+components/AdvancedPanels.tsx:855  text-sky-600      主力
+components/AdvancedPanels.tsx:856  text-emerald-600  实测OK
+components/AdvancedPanels.tsx:857  text-amber-600    垫底
+components/AdvancedPanels.tsx:858  text-violet-600   声明
+components/AdvancedPanels.tsx:1285 text-emerald-600  HardDrive 图标
+```
+
+前四个是「路由解释」卡里同一行上的四个小徽章，10.5px、`bg-<fam>-500/15` 浅底。
+这正是判据最容易失守的形态：小字 + 彩色浅底 + 深色主题。
+
+#### 4.172.2 实测：深色四主题四个徽章全部跌破 4.5
+
+在真实 DOM 里按 `bg-<fam>-500/15` 叠 surface / elevated 实测（`text-*-600` 原色）：
+
+| 徽章 | obsidian | midnight | forest | nord |
+| --- | --- | --- | --- | --- |
+| sky-600 主力 | 3.55 / 2.70 | 3.35 / 2.58 | 3.13 / 2.46 | 2.03 / 1.57 |
+| emerald-600 实测OK | 3.79 / 2.88 | 3.58 / 2.75 | 3.34 / 2.62 | 2.17 / 1.68 |
+| amber-600 垫底 | 3.42 / 2.60 | 3.22 / 2.48 | 3.01 / 2.36 | 1.95 / 1.51 |
+| violet-600 声明 | 3.47 / 2.64 | 3.27 / 2.52 | 3.06 / 2.40 | 1.98 / 1.53 |
+
+（格式 `surface / elevated`。nord 最差的 violet-600 只有 1.53，几乎和底同色 ——
+深色主题下这四个徽章等于是「一块彩色方块」，字读不出来。）
+
+#### 4.172.3 定档：300 档，不是全站惯用的 400 档
+
+全站其余 80 余处 `-600` 都配 `dark:text-*-400`，所以第一直觉是照抄 400。但把 400 档
+放回**同一块 15% 浅底**上复算，forest 的 violet 只有 4.37、rose 4.56，属于「勉强过、
+一改主题就掉」：
+
+```
+                  obsidian      midnight      forest        nord
+violet-400  5.66/5.05     5.40/4.67     5.15/4.37     3.28/2.88
+rose-400    5.75/5.14     5.60/4.89     5.33/4.56     3.39/2.99
+indigo-400  5.19/4.63     4.93/4.27     4.69/3.97     3.00/2.64
+```
+
+300 档在同一批底上：sky 6.47~8.73 / emerald 6.93~9.42 / amber 7.30~9.61 /
+violet 6.44~8.34 / rose 6.48~8.18（elevated 下限到 surface 上限），**全部 ≥6.44**。
+而且这与 `index.css` 里既有的取向一致 —— `html.dark .text-violet-400` 本来就是
+映射到 violet-300，理由同样是「elevated 面不够亮」。所以四个徽章统一写
+`dark:text-<fam>-300`。
+
+#### 4.172.4 nord 还要再亮一档：`.text-*-600` → 200 档
+
+nord 是唯一一套「浅色暗主题」（canvas 46 52 64），它的 300 档落在同色 15% 浅底 +
+elevated 上只有：
+
+```
+sky 4.40   emerald 4.76   amber 4.86   violet 4.26   rose 4.24
+```
+
+后三个仍在 4.5 以下。200 档同底 5.51~5.70，进线。这里**不改全局 400 档**，只给
+`html.dark[data-theme='nord'] .text-{sky,emerald,amber,violet,rose}-600` 五条规则：
+这五个类名全站只有那四个徽章与一处 `HardDrive` 图标在用，提到 200 档不会牵动别的元素。
+特异性 0,3,1 高于 `dark:text-*-300` 变体的 0,2,0，不需要 `!important`。
+
+#### 4.172.5 顺带补的两处
+
+1. **`HardDrive` 图标**（`AdvancedPanels.tsx:1285`）同属 `-600` 档缺口，按非文本
+   阈值 3.0 判：emerald-600 在 nord elevated 2.29 → 补 `dark:text-emerald-400`
+   （4.49，进线）。
+2. **`Checkin.tsx:1013` `hover:text-sky-600`**：全站唯一「hover 时颜色变深」且没有
+   `dark:` 配对的按钮。sky-600 在深色是 4.41 / 4.23 / 3.98 / 2.46（obsidian → nord），
+   悬停反而跌破阈值，读起来是「越悬越暗」。补 `dark:hover:text-sky-300`
+   （sky-300 在四套深色 8.19~11.93）。
+
+3. **indigo 是第六个语义色，浅色映射漏了它**：`MotionPanel.tsx:69` 的「玻璃拟态」
+   图标用 `text-indigo-500`。检查发现 `index.css` 的浅色 500 档映射（L173-187）
+   只有 emerald / sky / amber / rose / violet —— indigo 是后来才出现在界面上的，
+   当时没补。indigo-500 在四套浅色主题 canvas 上 3.71~3.99，白卡上 4.27~4.47，
+   连非文本 3.0 都只刚过。补 `html:not(.dark) .text-indigo-500 → indigo-700`
+   （6.57~7.05），深色侧给图标配 `dark:text-indigo-300`（nord 4.33，其余 6.85~8.13）。
+
+#### 4.172.6 探针改造：CSSOM 读不到 `rgb(var(--x) / <alpha-value>)`
+
+这一节踩了个新坑，记下来免得下次重犯。项目里所有主题色都写成
+`rgb(var(--c-surface) / <alpha-value>)` 这种 Tailwind 形式，`getComputedStyle` 拿到的
+`backgroundColor` 已经是**合成后的 sRGB**（15% 浅底会被算成实色），所以徽章底色可以直接
+读；但 `--c-surface` / `--c-elevated` 这些变量本身是 `22 22 26` 这种**空格分隔、无 rgb() 包裹**
+的裸三元组，`parseFloat` 直接吃会得到 null，前两次探针都挂在这里。
+
+正确写法是先把变量拼成 `rgb(22,22,26)` 再走数值解析：
+
+```js
+const numsOf = (s) => {
+  s = String(s || '');
+  const i = s.indexOf('('); if (i < 0) return null;
+  const j = s.indexOf(')', i); if (j < 0) return null;
+  const body = s.slice(i + 1, j).split('/').join(' ').split(',').join(' ');
+  const nums = [];
+  for (const part of body.split(' ')) { const v = parseFloat(part); if (!isNaN(v)) nums.push(v); }
+  if (nums.length < 3) return null;
+  return [nums[0], nums[1], nums[2], nums.length > 3 ? nums[3] : 1];
+};
+const varc = (n) => numsOf('rgb(' + getComputedStyle(root).getPropertyValue(n).trim().split(' ').join(',') + ')');
+```
+
+`split('/').join(' ')` 与 `split(',').join(' ')` 双向归一化，`rgb(22 22 26 / 0.15)`、
+`rgb(22,22,26,0.15)`、`rgb(22 22 26)` 三种写法都能吃。**别用正则**（execute 串会吞反斜杠）。
+
+#### 4.172.7 复核与门禁
+
+改完在真实 DOM 里按四个主题 × surface/elevated 重测五个徽章：
+
+```
+obsidian  7.32~9.61     midnight  6.89~9.34     forest  6.44~8.66
+nord      5.51~6.48（200 档规则生效后）
+porcelain 4.95~6.67     sand      4.75~6.57（浅色未受影响，仍走 700/800 档）
+```
+
+最低值 4.75（sand 的 rose）与改前的浅色基线一致，说明补 `dark:` 没有污染浅色。
+`npx tsc --noEmit` 干净；`chkbt.py` issues 0 / 1640 行；`chkcss.py`
+2822 行 / 131796 B / braces 283=283 / unclosed comments 0 / depth>3 = 0；
+`npm run build` 2257 modules / 4.87s / CSS `index-BcRds0Yt.css` 99.53 kB (gzip 18.18) /
+JS `index-a3UJn3JN.js` 406.76 kB。
+
+#### 4.172.8 这一节的判据留档
+
+- **「有没有 `dark:` 配对」比「某一档在某个主题上多少分」更好用**：后者要逐主题实测
+  （8 主题 × 3 底色 = 24 组），前者扫一遍就能定位全部嫌疑，再只对嫌疑实测。
+- 但配对之后**不能直接抄 400 档**：判据要挂在「真正承载文字的那一处」，并且按它**实际
+  所坐的底色**计算。同一档位在白卡上 5.0、在同色 15% 浅底 + elevated 上可能只有 4.37。
+- nord 的 300 档在同色浅底上全线 4.24~4.86，是这套主题的固有上限；要进 4.5 只能到
+  200 档，且必须按类名精确压，不能整体提亮（会让整套界面发白、失去层次）。
+- 装饰层（`bg-*-500/15` 本身）不作判据：它是「有色块」而不是「有色字」。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
