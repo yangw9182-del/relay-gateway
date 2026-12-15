@@ -23799,6 +23799,190 @@ npm run build   2257 modules / 10.19s
 - **对照组比修法更有价值**。CommandPalette 一直是正确的，因为它挂在 App 根、不在任何 `space-y-*` 里 —— 正是这个对照把范围从「所有弹层都有问题」收窄到「被渲染在 `space-y-*` 容器里的弹层有问题」。
 - **静态扫描会漏掉需要交互才渲染的缺陷**。12 页静态扫「fixed 且 marginTop≠0」只在 Overview 命中，Checkin 那条必须真点「导入 Cookie」才会出现在 DOM 里。所以「扫描 0 命中」不能当成「没有缺陷」的证明。
 
+### 4.189 叠层弹层：一次 `Esc` 关掉两层，Tab 陷阱互相打架
+
+§4.188 修的是「弹层几何」，本节修「弹层行为」：**两层同时开着的时候，键盘该归谁**。
+
+#### 4.189.1 探针与复现
+
+一切都是真实按键（`tools.browser.press`），不是 synthetic `dispatchEvent`：
+
+```
+1. 侧栏「签到中心」→ 点「导入 Cookie」         → veils:1, active TEXTAREA
+2. 按 Control+K                               → veils:2, active INPUT（命令面板搜索框）
+   两个 [aria-modal=true] 同时存在：
+     dialog[rg-cookie-title]   z-index 75
+     dialog[命令面板]           z-index auto（父级 .rg-veil 是 z-[75]）
+3. 按一次 Escape
+```
+
+实测时间线：
+
+```
+both-open   cookie:true   cmdk:true   veils:2   active:INPUT
+esc+120     cookie:false  cmdk:false  veils:0   active:BUTTON
+esc+620     cookie:false  cmdk:false  veils:0   active:BUTTON
+```
+
+**一次 `Esc` 把两层全关了。** 用户预期是「先关最上面那层」。
+
+同一轮还测了纯几何，说明两层确实都在视口内、都存在：
+
+```
+cmdk panel     rect [150, 81, 571, 350]
+cookie 遮罩     rect [0, 0, 871, 678]
+elementFromPoint(436, 30)  → div.rg-veil fixed inset-0 z-[75] flex（Cookie 那层）
+```
+
+两层 z 相同，绘制顺序由 DOM 顺序决定（命令面板挂得晚，视觉在上）。这本身是能接受的——问题不在层序，在键盘。
+
+对照组（只开 Cookie 弹层 + 一次 `Esc`）：`veils 1 → 0`，焦点正确回到 `BUTTON|导入 Cookie`。**单层路径是健康的**，缺陷只在叠层。
+
+#### 4.189.2 根因：每个 `useModalFocus` 都无条件抢 `Esc`
+
+`desktop/src/lib/modal-focus.ts` 里：
+
+```ts
+const onKey = (e: KeyboardEvent) => {
+  if (e.key === 'Escape') {
+    e.stopPropagation();
+    cb.current();   // ← 关掉自己，不问「我是不是最上层」
+    return;
+  }
+  ...
+};
+document.addEventListener('keydown', onKey, true);
+```
+
+捕获阶段挂在 `document` 上，所以每层都会在自己的 handler 里先 `stopPropagation()` 再关自己。两个实例 → 两个 handler 都跑到 → 两层都关。
+
+当前 6 处 `useModalFocus` 调用者两两可叠：`Subscriptions.tsx:53`（OAuth）、`:54`（Token）、`Checkin.tsx:64`（Cookie）、`CommandPalette.tsx:31`、`TitleBar.tsx:76`（关闭确认）、`SheetModal.tsx:50`、`overview/FxPicker.tsx:79`。`InspectorDrawer.tsx` 是唯一手写的（L35-66），只处理 Tab 不处理 Esc。
+
+而 `App.tsx` L374-378 的全局 Esc 分支本身是**对的**（按 `sheet` → `paletteOpen` → `inspGid` 优先级一次关一个），但它挂在冒泡阶段，永远轮不到——捕获阶段那两把 handler 已经 `stopPropagation()` 了。
+
+第二个缺陷：`App.tsx` L365-367 的 `mod+K` 完全没门禁：
+
+```ts
+if (mod && e.key.toLowerCase() === 'k') {
+  e.preventDefault();
+  setPaletteOpen((p) => !p);   // 不管现在有没有别的弹层
+}
+```
+
+于是「任何弹层 + Ctrl+K」都能叠出两层。这是缺陷的入口。
+
+Tab 陷阱也一样互相打架：两层都开时连按 5 次 Tab，焦点始终停在命令面板的 `INPUT` 上（两个 trap 各自 `preventDefault`，谁赢取决于谁先看到事件），永远回不到 Cookie 弹层。
+
+#### 4.189.3 修法：一个模块级栈 + 「FE0 只看栈顶」
+
+`lib/modal-focus.ts` 增加：
+
+```ts
+const modalStack: HTMLElement[] = [];
+
+export function registerModal(el: HTMLElement | null) {   // 幂等
+  if (!el) return;
+  const i = modalStack.indexOf(el);
+  if (i >= 0) modalStack.splice(i, 1);
+  modalStack.push(el);
+}
+
+export function unregisterModal(el: HTMLElement | null) { /* 同样 splice */ }
+
+export function topModalElement(): HTMLElement | null {
+  for (let i = modalStack.length - 1; i >= 0; i--) {
+    const el = modalStack[i];
+    if (el && el.isConnected) return el;   // 跳过残留节点
+  }
+  return null;
+}
+
+export function isTopModal(el: HTMLElement | null): boolean {
+  return el ? topModalElement() === el : false;
+}
+```
+
+`useEffect` 里 `registerModal(panelRef.current)`，cleanup 里 `unregisterModal(panelRef.current)`；`onKey` 开头：
+
+```ts
+const self = panelRef.current;
+if (!self) return;
+if (!isTopModal(self)) return;   // ← 只有最上层能吃 Esc / Tab
+```
+
+三个刻意的选择：
+
+| 选择 | 理由 |
+|---|---|
+| 栈记录的是**挂载顺序**，不是 `z-index` | `z-index` 会被 `auto` / 同值弄乱（本次两层都是 75）；挂载顺序在这种「子组件后挂」的结构里与实际层序一致 |
+| `topModalElement()` 跳过 `isConnected === false` | 组件被整页切换卸载时 cleanup 可能不按顺序跑，残留节点会让栈「卡住」在最上层，导致所有 Esc 失效 |
+| `register` 先 splice 再 push | StrictMode 会双跑 effect，重复入栈会让「最上层」判断永远对自己为假 |
+| 只影响键盘，不改绘制 | 栈不参与任何样式/z-index 计算，不改动层序 |
+
+`focusTopModal()` 额外加一条：焦点如果**已在**最上层内部就不动。最初没这句，按 Ctrl+K 会把正在贴 Cookie 的 `textarea` 抢走，焦点跳到面板第一个按钮上。
+
+`InspectorDrawer` 的手写 Tab 循环也接进同一个栈（`registerModal` / `isTopModal`），这样「从抽屉里点出 SheetModal」时 Tab 归 SheetModal，而不是两层互抢。
+
+`App.tsx` 的 `mod+K` 加门禁：
+
+```ts
+if (!paletteOpen && hasOpenModal()) {
+  focusTopModal();
+  return;
+}
+setPaletteOpen((p) => !p);
+```
+
+`!paletteOpen` 这个条件不能省：命令面板自己就注册在栈里，如果只看 `hasOpenModal()`，面板开着时再按 Ctrl+K 会被判定「已有弹层」而关不掉。
+
+#### 4.189.4 改后实测
+
+```
+单层 Cookie + Tab ×12
+  取消 → 保存并写入 → [关闭] → TEXTAREA → 取消 → …（4 项 3 圈，从未离开弹层）
+单层 Cookie + Esc
+  veils 0，焦点回 BUTTON|导入 Cookie
+Cookie + Ctrl+K
+  命令面板不打开，veils 仍 1，焦点从 TEXTAREA 移到最上层按钮
+Cookie + 关闭确认（header 的「关闭窗口」）
+  打开后 aria-modal 顺序 ["rg-close-title", "rg-cookie-title"]
+  Esc #1 → 只剩 rg-cookie-title，veils 2 → 1
+  Esc #2 → veils 0，焦点回 BUTTON|导入 Cookie
+叠层 Tab ×6
+  最小化到托盘 → 退出程序 → 取消 → 循环，全部 inTop:true、inCookie:false
+  从未跑到下层 Cookie 弹层的 textarea
+Ctrl+K 单独按
+  仍能打开（veils 1）—— 门禁没有破坏正常路径
+FxPicker 单层
+  Esc 关闭，焦点回 BUTTON|动效
+Cookie 弹层开/关 ×4 轮
+  每轮 veils 0、焦点回 BUTTON|导入 Cookie，栈无泄漏
+```
+
+`Esc` 关闭优先级在叠层下也重新正确了：捕获阶段的 handler 只让栈顶响应，栈顶关掉之后事件继续冒泡到 `App.tsx` 的全局分支（此时 `sheet` / `paletteOpen` / `inspGid` 已经是新值），后续 `Esc` 按原有优先级继续关。
+
+#### 4.189.5 门禁与构建
+
+```
+chkcss.py   index.css 3042 行 / 145917 B / braces 286=286（CSS 未改，行数 +1 是上一轮 §4.188 尾部空行统计差异）
+chkbt.py    issues 0 / total lines 1745
+npx tsc     exit 0
+npm run build   2257 modules / 7.23s
+  index-BSCegc5-.css   100.00 kB (gzip 18.25)   ← 未变
+  index-C2oQqOx8.js    411.48 kB (gzip 127.96)  ← 原 COG55C_h / 410.86（+0.62）
+  charts / grid / icons / react 均未变
+```
+
+#### 4.189.6 踩坑
+
+- **「未分层 / 特异性」那套在这里完全用不上**，这是 JS 层的执行顺序问题。§4.188 刚教过「别把前几节的口号套过来」，这一节正好是反向的例子：同样的直觉（「每个组件各管各的」）在键盘处理上会直接变成缺陷。
+- **捕获阶段是双刃剑**：§4.132 选捕获阶段是因为「面板内的输入框可能 `stopPropagation` 冒泡」，这个理由现在仍然成立；但捕获阶段意味着**所有**兄弟层都能看到事件，必须自带仲裁，否则就是本次这个 bug。改的时候不能把捕获阶段去掉，只能是「捕获 + 栈顶判断」。
+- **单层测试永远测不出这个缺陷**。之前 §4.132 的验收全部是「打开一个 → Esc → 焦点归还」，全绿。必须是**两层同时打开**才暴露。以后验收弹层行为要强制加上「叠层」用例。
+- **`z-index` 相同的两层是真实存在的**（Cookie `z-[75]` / cmdk 父级 `z-[75]`），所以不能靠 z 值判断谁在上。DOM 顺序 + 挂载顺序才是可靠依据。
+- **`focusTopModal()` 必须检查「焦点是否已在里面」**。少了这一句，Ctrl+K 会在用户正在贴 Cookie 时把焦点抢走 —— 修一个 bug 引入另一个 bug，靠实测抓到。
+- **门禁条件要排除自身**：`hasOpenModal()` 对命令面板自己也为真，`mod+K` 门禁必须写 `!paletteOpen && hasOpenModal()`，否则面板开着时再按 Ctrl+K 关不掉。
+- **`InspectorDrawer` 是漏网之鱼**：它是唯一手写 Tab 陷阱的组件，如果没有一起接进栈，抽屉 + SheetModal 叠层时 Tab 会互抢。收口要检查「有没有绕过公共实现的同类逻辑」。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
