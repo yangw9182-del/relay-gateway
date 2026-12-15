@@ -20732,6 +20732,165 @@ npm run build      2257 modules / 4.88s
   反而不可靠，不能作为判据。
 - 文档里必须写清这个边界，否则下一个 AI 会以为「没实测到 0.97」是缺陷。
 
+### 4.168 五个纯图标按钮补可读名（并结清「弹层语义」这条候选）
+
+#### 4.168.1 立项：先证伪一条，再立一条
+
+本节原本有两个候选：① 部分弹层是不是缺 `role="dialog"` / `aria-modal` /
+`aria-labelledby`；② 纯图标按钮有没有可读名。
+
+第一条**当场被证伪**。全仓 `rg 'role="dialog"|aria-modal|aria-labelledby'`
+的结果是 8 个弹层 100% 齐备：
+
+| 弹层 | 位置 | 语义 |
+|---|---|---|
+| Subscriptions OAuth | `pages/Subscriptions.tsx:510-512` | `aria-labelledby="rg-oauth-title"` |
+| Subscriptions Token | `pages/Subscriptions.tsx:615-617` | `aria-labelledby="rg-token-title"` |
+| TitleBar 关闭确认 | `components/TitleBar.tsx:273-275` | `aria-labelledby="rg-close-title"`（§4.164） |
+| Checkin Cookie | `pages/Checkin.tsx:1057-1059` | `aria-labelledby="rg-cookie-title"` |
+| SheetModal | `components/SheetModal.tsx:88-90` | `aria-labelledby="rg-sheet-title"` |
+| InspectorDrawer | `components/InspectorDrawer.tsx:257-259` | `aria-labelledby="rg-insp-title"` |
+| FxPicker | `components/overview/FxPicker.tsx:114` | `aria-label="积木动效"` |
+| CommandPalette | `components/CommandPalette.tsx:81-82` | `aria-label="命令面板"` |
+
+其中 `Subscriptions.tsx` 两处与 `Checkin.tsx` 一处源码里都留着
+「§4.130：补对话框语义」的注释 —— 也就是说 §4.130 那一轮早就把「所有
+弹层补齐语义」当作一个整体做完了，§4.164（TitleBar）与 §4.165（遮罩
+rg-veil）都只是同一批的收尾。**这里没有任何缺口，不要重复立项。**
+
+第二条成立。写了扫描脚本 `aria_btn.py`：对每个 `<button ...>` 开标签
+（跳过引号与 `{}` 里的 `>`，避免把 `onClick={() => ...}` 里的箭头函数
+截断）判断三件事 —— 有没有 `aria-label`、有没有 `title=`、内部剥掉
+标签与 `{expr}` 之后是否还剩文字。三者皆无的才算「无可读名」。
+
+```
+total <button>: 223    缺可读名: 5
+```
+
+五处：
+
+```
+pages/CallHistory.tsx      388   <X size={12} />                      搜索框右侧清空叉
+pages/Checkin.tsx         1076   <X size={15} />                      Cookie 弹层右上关闭
+pages/Subscriptions.tsx    524   <X className="h-4 w-4" />             OAuth 弹层关闭
+pages/Subscriptions.tsx    545   <Copy className="h-3.5 w-3.5" />      授权码复制
+pages/Subscriptions.tsx    629   <X className="h-4 w-4" />             Token 弹层关闭
+```
+
+这五个按钮的 DOM 里只有一个 svg，没有文字节点、没有 `aria-label`、
+没有 `title`。读屏软件念出来最乐观的情况是一个孤零零的「按钮」，
+最坏情况直接跳过（有的读屏会略过没有可访问名的元素）。而它们承担的
+恰恰是「关闭弹层」「清空筛选」「复制授权码」这类**只靠一次点击完成、
+没有其它补偿路径**的动作 —— 关不掉弹层就等于键盘/读屏用户被卡在里面。
+
+#### 4.168.2 改法：`title` + `aria-label` 成对写
+
+项目里已有的惯例是两者成对。最好的范例是 `components/TitleBar.tsx`
+的三个窗口按钮（L223 / L232 / L241）：「最小化到托盘」/「向下还原」|
+「最大化」/「关闭窗口」—— `title` 给鼠标悬停时的原生提示气泡，
+`aria-label` 给读屏。两者不重复也不冲突：`title` 是可见的补充信息，
+`aria-label` 是可访问名。
+
+五处措辞：
+
+| 位置 | title | aria-label |
+|---|---|---|
+| CallHistory L388 | `清空搜索` | `清空搜索` |
+| Checkin L1076 | `关闭` | `关闭 Cookie 凭据弹层` |
+| Subscriptions L524 | `关闭` | `关闭授权登录弹层` |
+| Subscriptions L548 | `复制授权码` | `复制授权码` |
+| Subscriptions L634 | `关闭` | `关闭 Token 凭据弹层` |
+
+三处「关闭」的 `aria-label` 特意写全（「关闭 Cookie 凭据弹层」而不是
+光「关闭」）：一个弹层里可能同时存在多个关闭入口（右上角 ×、
+底部取消按钮、Esc），读屏列出按钮清单时光写「关闭」会出现两条同名项，
+分不清关的是哪个。带上弹层名就唯一了。`title` 仍写短「关闭」——
+鼠标悬停提示贴在 12~16px 图标旁边，写长句会撑出一个很宽的提示框。
+
+#### 4.168.3 一个 JSX 位置陷阱（本轮踩到的）
+
+`pages/CallHistory.tsx` 里那个按钮在 `{qDraft && (` 后面：
+
+```tsx
+{qDraft && (
+  /* §4.168：图标按钮补可读名。…… */
+  <button type="button" title="清空搜索" aria-label="清空搜索" ...>
+```
+
+这里**不能用 `{/* ... */}`**。`{cond && (` 之后的括号内是**表达式位置**，
+不是 JSX children 位置：写 `{/* ... */}` 会被解析成「一个对象字面量」
+加注释，`tsc` 直接报 8 个错（TS1005 `')' expected` / TS1382 / TS17002 /
+TS1381 / TS1128 / TS1109）。改成 `/* ... */` 就对了。
+
+而 `Subscriptions.tsx` 那三处在元素之间（children 位置），用
+`{/* ... */}` 是合法的。**同一个文件里两种注释写法并存，取决于所在
+位置是表达式还是 children —— 这不是风格不统一，是语法要求。**
+
+#### 4.168.4 验收
+
+端到端（probe 1340×860）：导航到「调用历史」，往第 4 个输入框
+（`placeholder="账号 / 站点 / 备注"`，即 `qDraft` 那个）用原生 value
+setter 写入 `abc` 并派发 `input` 事件：
+
+```
+targetVal  = "abc"
+clearFound = true
+clearTitle = "清空搜索"
+clearAria  = "清空搜索"
+clearW / clearH = 12 / 12          （可见）
+unnamed    = 0                     （全页 34 个 button 里「无文本 + 无 aria-label + 无 title」数）
+totalBtns  = 34
+```
+
+另外 4 处（Checkin Cookie 弹层、Subscriptions OAuth / Token 弹层）打不开
+—— 8788 没监听，这些弹层要靠真实接口数据触发。所以那 4 处降级为静态
+源码证据：
+
+```
+pages/Checkin.tsx   1077-1083  title="关闭" + aria-label="关闭 Cookie 凭据弹层"
+pages/Subscriptions.tsx 526-531  title="关闭" + aria-label="关闭授权登录弹层"
+pages/Subscriptions.tsx 549-554  title="复制授权码" + aria-label="复制授权码"
+pages/Subscriptions.tsx 635-640  title="关闭" + aria-label="关闭 Token 凭据弹层"
+```
+
+`aria_btn.py` 全量复查：`total 223 / 缺可读名 0`（原 5）。
+
+#### 4.168.5 门禁
+
+```
+npx tsc --noEmit   TSC_EXIT=0
+chkbt.py           css block lines 77..872 / issues 0 / total 1640 行（未变）
+chkcss.py          lines 2782 / bytes 129238 / braces 277=277 / 未闭合注释 0
+                   → 本轮未改 CSS，基线与 §4.167 完全一致
+npm run build      built in 4.89s
+                   index-CvJ_Ut9o.css  98.83 kB (gzip 18.05)  ← hash 未变（CSS 源未动）
+                   index-CTXgMrav.js   406.62 kB (gzip 125.19) ← 原 406.43（index-BozU_vnK）
+                   charts-MsGQ6f4i 449.09 / grid-DF1d5gB5 211.66 / icons-CSwAANmv 42.51
+```
+
+只改 TSX 时 CSS hash 不变、只有 JS hash 变 —— 这条可以当作「本轮真的
+没碰样式」的客观旁证。
+
+#### 4.168.6 方法论：a11y 缺口要分两类查
+
+本轮把「无障碍」拆成两类，一类一类清，效率比笼统地「扫 a11y」高得多：
+
+1. **语义缺失**（`role` / `aria-modal` / `aria-labelledby`）—— 这类是
+   「容器级」的，一个弹层缺了整块都不对，但**一旦补过就整站一致**。
+   §4.130 一次补完 6 个，§4.164 补第 7 个，本轮 rg 复查确认 8/8 全齐。
+   以后再查这条，直接 `rg 'role="dialog"'` 数一下有几个、跟弹层数量对上
+   就行，是几十秒的事。
+2. **可读名缺失**（`aria-label` / `title` / 内部文字）—— 这类是「元素级」
+   的，**会随新代码持续回归**。它的判据可以完全机械化（无 `aria-label`
+   无 `title` 且剥掉 `{expr}` 后无文字），所以适合写成脚本长期跑。
+   本次 223 个按钮里 5 个中招，都是「删了文字只留图标」的紧凑按钮。
+
+另外记一个探针教训：`document.querySelector('input[type="search"]')`
+会先命中 `TitleBar` 的**全局搜索框**，不是页面内的筛选输入。第一次
+尝试往它填值，`qDraft` 条件不成立，× 按钮根本没渲染，差点被误判成
+「改了没生效」。定位页面内输入要么按 `placeholder` 精确匹配，要么把
+全部 `input` 的 `type/placeholder/value` 打出来再挑索引。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
