@@ -699,6 +699,37 @@ html[data-fx='off'] .rg-skip {
   animation: toastIn 180ms cubic-bezier(0.33, 1, 0.68, 1);
 }
 
+/**
+ * §4.166 色盲兜底：toast 的三种状态原来只靠 2px 圆点的红 / 橙 / 绿区分。
+ *
+ * 那三个颜色是硬编码的 `#FF3B30` / `#FF9500` / `#34C759`，既不读 `--c-accent`
+ * 也不响应 `data-colorblind` —— 而 `data-colorblind='1'` 目前全站只改
+ * `--c-accent` 一个变量（见上方 L133-146），改不到这两颗圆点。于是红绿色盲
+ * 用户看到的是「圆点，亮一点 / 暗一点」，`kind` 这条信息彻底丢失；而这套
+ * toast 是 InspectorDrawer（12 处）与 MiniHud（7 处）唯一的反馈通道。
+ *
+ * 换一条通道：色盲态下把圆点换成**形状**完全不同的图标（对勾 / 三角 / 叉），
+ * 圆点隐去。形状不依赖色相，任何色觉类型都能分辨。
+ *
+ * 为什么用纯 CSS 切换而不是 React state + MutationObserver：
+ * `data-colorblind` 挂在 `<html>` 上、由 setColorBlind 直接改写，属于「外部
+ * 环境」而不是 React 数据；为它加一层订阅会把 48 行的展示组件变成有状态的
+ * 东西，还得处理订阅泄漏。CSS 一个属性选择器就够了，切换主题/色盲时浏览器
+ * 自己重算，零 JS。图标本身始终在 DOM 里（`display: none` 只是不画），
+ * 所以也就不存在「切换瞬间闪一下」。
+ */
+.rg-toast-ico {
+  display: none;
+}
+
+html[data-colorblind='1'] .rg-toast-dot {
+  display: none;
+}
+
+html[data-colorblind='1'] .rg-toast-ico {
+  display: block;
+}
+
 /* 减少动效下直接落到终态（全局 0.001ms 规则已兜底，这里补 fill-mode 防闪） */
 html[data-reduce-motion='1'] [class*='[animation:sheetIn'],
 html[data-reduce-motion='1'] [class*='[animation:drawerIn'],

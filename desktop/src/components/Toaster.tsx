@@ -1,8 +1,15 @@
+import { AlertTriangle, Check, X } from 'lucide-react';
+
 export interface ToastItem {
   id: number;
   msg: string;
   kind?: 'ok' | 'warn' | 'bad';
 }
+
+/* §4.166 色盲兜底用的形状。三种 kind 各一个轮廓完全不同的图标：
+   对勾 / 三角感叹 / 叉。红绿色盲下「红点 = 失败、绿点 = 成功」这一对
+   恰好落在最难分的那条轴上，必须换一条不依赖色相的信息通道。 */
+const KIND_ICON = { ok: Check, warn: AlertTriangle, bad: X } as const;
 
 /**
  * §4.134 三条改动：
@@ -27,18 +34,27 @@ export function Toaster({ items }: { items: ToastItem[] }) {
       className="pointer-events-none fixed bottom-10 right-5 z-[90] flex flex-col items-end gap-2"
     >
       {items.map((t) => {
+        const kind = t.kind ?? 'ok';
         const dot =
-          t.kind === 'bad'
+          kind === 'bad'
             ? 'bg-[#FF3B30] shadow-[0_0_0_3px_rgba(255,59,48,0.18)]'
-            : t.kind === 'warn'
+            : kind === 'warn'
               ? 'bg-[#FF9500] shadow-[0_0_0_3px_rgba(255,149,0,0.18)]'
               : 'bg-[#34C759] shadow-[0_0_0_3px_rgba(52,199,89,0.18)]';
+        const tone =
+          kind === 'bad'
+            ? 'text-[#FF3B30]'
+            : kind === 'warn'
+              ? 'text-[#FF9500]'
+              : 'text-[#34C759]';
+        const Icon = KIND_ICON[kind];
         return (
           <div
             key={t.id}
             className="rg-toast apple-glass flex max-w-[360px] items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-[12.5px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]"
           >
-            <span className={`h-2 w-2 shrink-0 rounded-full ${dot}`} />
+            <span className={`rg-toast-dot h-2 w-2 shrink-0 rounded-full ${dot}`} />
+            <Icon size={11} strokeWidth={2.6} aria-hidden="true" className={`rg-toast-ico shrink-0 ${tone}`} />
             <span>{t.msg}</span>
           </div>
         );

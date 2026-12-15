@@ -85,7 +85,17 @@ export default function App() {
   const toastTimers = useRef<number[]>([]);
   const toast = useCallback((msg: string, kind: 'ok' | 'warn' | 'bad' = 'ok') => {
     const id = toastSeq.current++;
-    setToasts((prev) => [...prev, { id, msg, kind }]);
+    /* §4.166 堆叠上限 3 条。
+       原来这里是 `[...prev, item]` 纯粹追加，只有各自的定时器会移除条目 ——
+       连点同一个按钮 7 次，屏幕上就真的并排堆 7 条一模一样的提示，从右下角
+       一路长到屏幕中间（实测 1340×860 下容器高 330px）。这些提示互不隶属，
+       用户只需要知道「最近发生了什么」，旧的不必留着。
+       用 slice(-3) 而不是 shift() 循环：超出时丢掉最旧的一条，新的一条永远
+       在最下方（容器是 flex-col 且 items-end，视觉上贴着右下角），符合
+       「最新消息离鼠标最近」的直觉。
+       被丢弃的旧条目它的定时器仍会在 2.5/4.2 秒后触发，但那时 filter 已经
+       找不到这个 id —— 空操作，不需要额外清理。 */
+    setToasts((prev) => [...prev, { id, msg, kind }].slice(-3));
     const t = window.setTimeout(
       () => {
         toastTimers.current = toastTimers.current.filter((x) => x !== t);
