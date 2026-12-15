@@ -19809,6 +19809,147 @@ npm run build          2256 modules / 4.86s
 4. 快速连按 Alt+T 时 window 上的 `rej: Transition was skipped` 是 UA 主动跳过上一轮，
    **不是缺陷**，不用修。
 
+### 4.162 快捷键提示按平台显示：Windows 上不再提示 ⌘K
+
+#### 4.162.1 问题
+
+全局键盘判定一直是「meta 或 ctrl 都算 mod」（`App.tsx` 的 keydown，自 §4.151 起），所以
+Windows 上按 Ctrl+K 能开命令面板、按 Alt+T 能轮换主题、按 Ctrl+Shift+R 能热重载。
+但界面上的提示全是 macOS 符号：
+
+| 位置 | 原文案 |
+| --- | --- |
+| `TitleBar` 搜索框内的 kbd | `⌘K` |
+| 命令面板按钮 title | `命令面板 (⌘K)` |
+| 热重载按钮 title | `热重载配置 (⇧⌘R)` |
+| 主题按钮 title | `切换外观主题：当前「…」(⌥T)` |
+| 设置页主题卡 | `快捷键 ⌥T 也可随时轮换` |
+| 首页「常用运维」模块 sub | `⌘K 打开完整命令板` |
+
+这个桌面端的主力平台是 Windows（`crates/gw-desktop` 的 Tauri 窗口，`main.rs` 里
+默认 1340×860、最小 960×620）。用户看到 ⌘K，但 Windows 键盘没有 ⌘ 键，按 Ctrl+K 才是
+真的能开——**提示与可按键不一致**，最后只会得出「快捷键不能用」的结论。这和 §4.160/§4.161
+修的是同一类问题：功能其实在，但表现层没把功能传达出去。
+
+#### 4.162.2 修法：新增 `lib/platform.ts`
+
+只做**展示层**映射，事件判定完全不动（仍是 meta || ctrl）。
+
+```ts
+const uaData = (navigator as unknown as { userAgentData?: { platform?: string } }).userAgentData;
+const rawPlatform = uaData?.platform || navigator.platform || '';
+const rawUA = navigator.userAgent || '';
+export const isMac = /mac|iphone|ipad|ipod/i.test(rawPlatform) || /mac os x|iphone|ipad/i.test(rawUA);
+export const MOD_LABEL = isMac ? '⌘' : 'Ctrl';
+export const ALT_LABEL = isMac ? '⌥' : 'Alt';
+export const SHIFT_LABEL = isMac ? '⇧' : 'Shift';
+
+export function shortcut(c: { mod?: boolean; alt?: boolean; shift?: boolean; key: string }): string {
+  const seq = isMac
+    ? [c.alt && ALT_LABEL, c.shift && SHIFT_LABEL, c.mod && MOD_LABEL]
+    : [c.mod && MOD_LABEL, c.alt && ALT_LABEL, c.shift && SHIFT_LABEL];
+  const keys = [...seq.filter(Boolean), c.key] as string[];
+  return keys.join(isMac ? '' : '+');
+}
+
+export const KBD_PALETTE = shortcut({ mod: true, key: 'K' });          // ⌘K / Ctrl+K
+export const KBD_RELOAD = shortcut({ mod: true, shift: true, key: 'R' }); // ⇧⌘R / Ctrl+Shift+R
+export const KBD_THEME = shortcut({ alt: true, key: 'T' });            // ⌥T / Alt+T
+```
+
+三个设计要点：
+
+1. **修饰键顺序按平台惯例，不由调用方拼串**。macOS 的固有顺序是 ⌃ ⌥ ⇧ ⌘（所以重载是
+   `⇧⌘R` 而不是 `⌘⇧R`），Windows 是 `Ctrl+Alt+Shift+主键`。让调用方只声明「用了哪些修饰键」，
+   顺序由 `shortcut()` 决定——否则六个调用点里迟早有人写出与系统习惯相反的串。
+2. **macOS 分支的产出与改前逐字相同**（⌘K / ⇧⌘R / ⌥T），Mac 用户观感零变化。
+3. **`userAgentData.platform` 优先**：Chromium 的 `navigator.platform` 在 Apple Silicon 上
+   仍报 `MacIntel`，而 `userAgentData.platform` 报 `macOS`；两者「任一命中 mac 即视为 mac」，
+   宁可保留 ⌘ 也不要在 Mac 上误显示 Ctrl。
+
+#### 4.162.3 连带修掉：960 下 placeholder 被硬切
+
+改完文案后实测发现一个真问题。960 最小窗口下顶栏搜索框是 `w-52`（208px），内部
+`gap-1.5` + `Search` 图标 13px + 两侧 `px-2.5`，输入框实得宽度：
+
+```
+macOS  kbd = ⌘K     29px  →  输入框 132px    placeholder 需要 122px  ✓ 剩 10px
+Windows kbd = Ctrl+K 47px  →  输入框 115px    placeholder 需要 122px  ✗ 切掉 7px
+```
+
+即 `快速定位站点 / 模型…` 在 Windows 最小窗口下尾巴会被切掉。把搜索框 `w-52` → `w-56`
+（208 → 224px）后输入框回到 131px，留 9px 余量。这 16px 由左侧 `flex-1 min-w-0` 的
+brand 区吸收：
+
+```
+960 宽：left 394 → 378px（brand 24px + 端点 pill 85px，仍宽松）
+        header scrollWidth 960 = clientWidth 960（不溢出）
+1340 宽：left 758px，label 224px，输入框 131px
+```
+
+#### 4.162.4 验收实测（probe，960×620 与 1340×860）
+
+文案：
+
+```
+kbd        = Ctrl+K                        (47px)
+title      = 命令面板 (Ctrl+K)
+title      = 热重载配置 (Ctrl+Shift+R)
+title      = 切换外观主题：当前「戈壁暖沙」(Alt+T)
+设置页      = 快捷键 Alt+T 也可随时轮换       (139px / 11.5px / 高 17.16px 单行)
+运维模块    = Ctrl+K 打开完整命令板           (108px / 高 13px / scrollWidth 108 = clientWidth)
+```
+
+尺寸（960 最小窗口）：
+
+```
+labelW 224 / inputW 131 / placeholderNeed 122 / spare +9
+header scrollWidth 960 = clientWidth 960 / leftW 378
+```
+
+`lib/platform.ts` 运行时取值核对：
+
+```
+isMac false / MOD Ctrl / ALT Alt / SHIFT Shift
+palette Ctrl+K / reload Ctrl+Shift+R / theme Alt+T
+macWouldBe: { palette: '⌘K', reload: '⇧⌘R', theme: '⌥T' }   ← 与改前 UI 文案逐字一致
+```
+
+四态（power-save / fx=off）不改文案，纯展示层，实测四态下 kbd 与 sub 均保持 `Ctrl+K`。
+
+#### 4.162.5 改动文件
+
+| 文件 | 改动 |
+| --- | --- |
+| `desktop/src/lib/platform.ts` | 新增，3.4 KB |
+| `desktop/src/components/TitleBar.tsx` | kbd + 3 个 title 走常量；搜索框 w-52 → w-56（带注释） |
+| `desktop/src/pages/Settings.tsx` | 主题卡「快捷键 ⌥T」→ `{KBD_THEME}` |
+| `desktop/src/components/overview/OpsModule.tsx` | 模块 sub 走 `KBD_PALETTE` |
+| `desktop/src/App.tsx` | keydown 注释从 `(⌘K / Alt+T / ⇧⌘R / Esc)` 改成 `(mod+K / Alt+T / mod+Shift+R / Esc)` |
+
+#### 4.162.6 门禁
+
+```
+npx tsc --noEmit   TSC_EXIT=0
+chkbt.py           issues 0 / total lines 1640 / css block lines 77..872
+chkcss.py          lines 2705 / bytes 124710 / braces 273=273 / unclosed comments 0 / max depth>3: 0
+npm run build      2257 modules / 4.86~4.97s
+                   assets/index-BGQtFK0G.css  98.21 kB (gzip 17.89)
+                   assets/index-ZwWi9bX2.js  405.92 kB (gzip 124.91)
+                   charts-gwSLcibD.js 449.09 kB / grid-CDLdrhezW.js 211.66 kB
+                   icons-8j5qoTXu.js 42.51 kB / react-Ds1kSPb0.js 0.06 kB / index.html 1.11 kB
+```
+
+#### 4.162.7 方法论
+
+**功能在 ≠ 用户知道功能在。** §4.160 是「曲线前段太陡，位移读不出来」，§4.161 是「两层时长
+不同，中段合成不透明度掉一档」，本节是「判定支持 Ctrl，提示只写 ⌘」。三者都是**实现与
+表现之间的落差**，不是实现缺失。查漏补缺时值得优先看这类：代码读起来一切正常，但从用户
+视角（本机平台、实际帧率、实际合成结果）看是错的。
+
+新增展示层常量时，务必**保留原有平台分支的逐字输出**（本例 macOS 分支仍是 ⌘K / ⇧⌘R / ⌥T），
+否则「修 Windows」会顺手改掉 Mac 的观感——无人值守下没人能替你肉眼确认那边没坏。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
