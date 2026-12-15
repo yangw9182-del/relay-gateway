@@ -20548,6 +20548,190 @@ npm run build      2257 modules / 4.87s
 结论：以后要做色盲 / 高对比兜底，不能只盯着 `--c-accent`；得按「信息是否
 只由颜色承载」逐个判断，只有「纯颜色通道 + 无文字」的地方才必须补形状或文字。
 
+### 4.167 全站裸按钮统一按下反馈，整行按钮走 `.rg-no-press` 退出
+
+#### 4.167.1 立项：223 个按钮里 64 个按下去没有任何反馈
+
+用户最早那句「有些模块缩小放大，看着很别扭」，反过来也成立 —— 更多的地方
+是**根本不缩**。写了个扫描脚本（`gap_btn2.py`，逐字符跳过引号与 `{}` 里的 `>`，
+拿到每个 `<button>` 的完整开标签），对 `desktop/src` 下全部 `.tsx` 统计：
+
+```
+total <button>: 223     既无 btn-apple-* 又无 active: 的缺口: 64
+```
+
+按文件分布：
+
+```
+pages\Subscriptions.tsx             14      components\AdvancedPanels.tsx   1
+pages\Overview.tsx                   8      components\CallsTable.tsx       1
+components\overview\FxPicker.tsx     6      components\CommandPalette.tsx   1
+components\MiniHud.tsx               5      components\InspectorDrawer.tsx  1
+components\overview\ModuleShell.tsx  4      components\Interactions.tsx     1
+pages\Clients.tsx                    4      components\TitleBar.tsx         1
+components\Controls.tsx              2      components\overview\CallsModule.tsx 1
+components\MotionPanel.tsx           2      components\overview\HealthModule.tsx 1
+components\overview\HeroModule.tsx   2      components\overview\HotModule.tsx    1
+pages\CallHistory.tsx                2      components\overview\ModuleViews.tsx  1
+pages\Settings.tsx                   2      pages\Accounts.tsx / Models.tsx / Pool.tsx 各 1
+```
+
+需要先澄清一个容易误判的点：**`.btn-apple-*` 那五个底座早就有
+`active:scale-[0.97]`**（`index.css` L898-932，§4.151 那次修的就是它们
+「只写了 transform 过渡、hover 却改颜色」的问题，按下缩放在那时就已经在了）。
+所以真正的缺口是「既不用这五个底座、也没自己写 `active:`」的裸按钮。
+也就是说全站是**一半按钮按下去会缩、另一半不会**的割裂状态 —— 越是零散
+的小控件（分段控件的每一格、开关、表格行内的图标按钮、各页的 `h-7`/`h-8`
+小胶囊）越容易漏。
+
+再按尺寸把 64 条切成三类：
+
+```
+COMPACT（有明确高度 ≤32px）28 条   ← 应该缩
+WIDE（w-full，整行）          5 条   ← 不该缩
+OTHER / LINK（下划线文字链、无固定高）31 条   ← 不该缩
+```
+
+#### 4.167.2 改法：在底座补一条全局规则，而不是逐条加 `active:`
+
+给 64 处逐个加 `active:scale-[0.97]` 能修完，但那是治症状：下一个新写的
+按钮只要忘了写就又是一处硬点。这与 §4.151 那次「全站默认颜色过渡」是同一个
+判断 —— **把默认值垫在底座上，显式写了工具类的元素自动覆盖它。**
+
+`desktop/src/index.css` 里，紧接 §4.151 的 `:where(...)` 默认过渡块之后新增：
+
+```css
+html[data-fx='on']:not([data-power-save='1']):not([data-reduce-motion='1'])
+  :where(button:not(:disabled):not([aria-disabled='true']):not(.rg-no-press)):active {
+  scale: 0.97;
+}
+```
+
+为什么这样不会和既有的按下反馈打架：
+
+- 用 `:where()` 把**自身**特异性压到 0，整条规则的特异性只来自前面那三档
+  属性选择器。它又在 `@layer base` 里，优先级天然低于 utilities ——
+  任何显式 `active:scale-[0.97]` / `active:scale-95` / `active:scale-90`
+  都完整覆盖它。
+- 只改 `scale` 这一个 longhand，不碰 `transform` / `translate` /
+  `width` / `height` / `margin`。全站 `<button>` 开标签里没有任何
+  `translate-*` 或 `transform-[...]`（`btn_translate.py` 扫出 5 处，全部
+  位于已经有 `active:scale-*` 的文件），所以不会和既有位移打架。
+- `scale` 已经在 §4.151 的 `transition-property` 里，所以按下与松开都
+  自带 150ms 缓动，不需要另写 transition；150ms 落在微交互区间。
+- 数值取 0.97，与 `.btn-apple-*` 完全一致。既有散落的 `active:` 数值本来
+  就不统一（0.90 / 0.95 / 0.97 / 0.98 / 0.985），这条只补缺口、不去改
+  那些显式值。
+
+#### 4.167.3 退出机制：`.rg-no-press`
+
+`w-full` 的整行按钮如果跟着缩，缩的是**整行内容**（文字 + 图标 + 内边距），
+读起来像「整块面板在抖」而不是「按钮被按下」。所以给 5 处挂上
+`.rg-no-press`：
+
+| 文件 | 位置 | 是什么 |
+|---|---|---|
+| `components/CommandPalette.tsx` | L142 | 命令面板结果行（`flex w-full`） |
+| `components/overview/HotModule.tsx` | L123 | 首页模块里的分组行（`flex w-full`） |
+| `pages/Accounts.tsx` | L398 | 表格单元格内的站点/账号整块按钮（`w-full max-w-[158px]`） |
+| `pages/Settings.tsx` | L1048 | 「接口清单」折叠面板标题 |
+| `pages/Settings.tsx` | L1122 | 「高级系统设置」折叠面板标题 |
+
+`components/overview/ModuleShell.tsx:72` 那个 16px 铅笔位**故意没加**：
+它默认 `pointer-events-none`，只有 hover / focus-visible 才接管指针，
+本来就不会命中 `:active`；而且 16px 缩 3% 只有 0.5px，肉眼不可见 ——
+加类反而是脏的。
+
+#### 4.167.4 四态门控：为什么必须显式排除省电与减少动效
+
+整条规则挂在 `html[data-fx='on']` 下，并显式 `:not([data-power-save='1'])`、
+`:not([data-reduce-motion='1'])`。
+
+这里有个容易踩的坑：`index.css` L282-289 那条减少动效的全局兜底是
+
+```css
+html[data-reduce-motion='1'] * { transition-duration: 0.001ms !important; ... }
+```
+
+它**只抹掉过渡时长，不抹掉终值**。如果新规则不排除 reduce-motion，按下
+时的表现会从「150ms 缓动缩 3%」变成「0.001ms 内硬缩 3%」—— 动效没了，
+但视觉跳变还在，仍是一次不流畅的变化。显式排除才是真的不动。
+
+省电（`data-power-save='1'`）与关动效（`data-fx='off'`）同理：这两个状态
+本来就没有全局 `transition-duration` 归零，所以门控必须自己带上。
+
+#### 4.167.5 验收实测（probe 1340×860 / scale(1)）
+
+**规则真实存在**：遍历 `document.styleSheets[3].cssRules`（该表 1045 条），
+在 **index 41** 找到唯一命中：
+
+```
+selectorText  html[data-fx="on"]:not([data-power-save="1"]):not([data-reduce-motion="1"])
+              :where(button:not(:disabled):not([aria-disabled="true"]):not(.rg-no-press)):active
+cssText       ... { scale: 0.97; }
+ctor          CSSStyleRule
+```
+
+（`ctor` 是 `CSSStyleRule` 而不是 `CSSLayerBlockRule` 的子项，说明 vite 构建
+把 `@layer base` 摊平成扁平表了。）
+
+**门控正确**（用去掉 `:active` 的前缀选择器做 `matches()`，因为静态匹配
+`:active` 永远为 false）：
+
+```
+合成裸按钮       base true / fx=off false / 还原 true
+                powerSave=true false / reduceMotion=true false / 还原 true
+带 rg-no-press  全部 false（四种状态都 false）
+真实 DOM         141 个 button，140 命中前缀，1 个 rg-no-press
+.btn-apple-*     matches 为 true（但被自身 active:scale-[0.97] 覆盖，视觉等同）
+```
+
+**为什么没做「按住时读 computed scale」**：程序化派发
+`PointerEvent('pointerdown')` / `MouseEvent('mousedown')` **不会**让 `:active`
+生效（实测 `b.matches(':active') === false`、computed `scale` 保持 `none`）——
+浏览器只在真实指针按住时应用该伪类。所以改用注入孪生规则（同样的前缀、
+去掉 `:active`）来验证级联与终值：插入后 `getComputedStyle(b).scale` 经历过
+`none`（未插规则）→ `1`（过渡未推进）→ `0.97`（过渡完成）三种读数，**读数会
+随无焦点窗口的 rAF 节流（约 3 帧/秒）抖动，不能当判据**。可靠判据是
+「规则文本 + `matches()` 门控」这两条静态证据。补充两条旁证：
+
+```
+CSS.supports('scale', '0.97')                    true
+裸按钮 transition-property                       color, background-color, border-color,
+                                                 box-shadow, opacity, transform, translate, scale
+裸按钮 transition-duration                       0.15s
+```
+
+测试期间切换过的 dataset 全部还原（`theme=sand / colorblind=0 /
+reduceMotion=0 / fx=on / powerSave=0 / glass=0 / hidden=0`）。
+
+#### 4.167.6 门禁
+
+```
+npx tsc --noEmit   TSC_EXIT=0
+chkbt.py           css block lines 77..872 / issues 0 / total lines 1640（未变）
+chkcss.py          lines 2782 / bytes 129238 / braces 277 = 277 / unclosed comments 0
+                   （原基线 2736 / 126170 / 276；本节新增长注释 + 一条规则）
+npm run build      2257 modules / 4.88s
+                   index-CvJ_Ut9o.css  98.83 kB (gzip 18.05)   ← 原 98.66
+                   index-BozU_vnK.js   406.43 kB (gzip 125.12) ← 原 406.37
+```
+
+#### 4.167.7 方法论：伪类状态没法用脚本触发，验收要换判据
+
+这一节最大的收获不是 CSS，而是**验收方法的边界**：
+
+- `:hover` / `:active` / `:focus-visible` 这类**用户交互伪类**，浏览器只在
+  真实输入事件（真实指针按下、真实 Tab 键）下才应用。`dispatchEvent` 造出来
+  的事件即使 `bubbles: true` 也不会让状态位有效 —— 这与本项目此前发现的
+  「验 Tab 焦点必须用 `tools.browser.press`」是同一条规律的另一个面。
+- 因此「按下时到底是不是 0.97」这个端到端问题，只能拆成两个可验证的子问题：
+  ①规则是否真的进了样式表（读 `cssRules` 的 `selectorText` + `cssText`）；
+  ②门控是否按状态正确开关（用去掉伪类的前缀选择器做 `matches()`）。
+  两条都成立时，结论成立；而「读 computed 值」在有节流的无焦点窗口里
+  反而不可靠，不能作为判据。
+- 文档里必须写清这个边界，否则下一个 AI 会以为「没实测到 0.97」是缺陷。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
