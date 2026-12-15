@@ -22089,6 +22089,120 @@ npm run build      2257 modules / 7.93s
 - **CSS 改动要 `(Get-Item <f>).LastWriteTime = Get-Date`**，否则 vite 的 HMR 不重读该文件（本轮改了 6 个文件，全部碰过时间戳）。
 - **`animate-fade-in` 在无焦点窗口要 1.6s 才播完**，切页后 600ms 内看到 `opacity: 0` 是节流，不是缺陷（§4.175 已记）。
 
+### 4.177 hero 卡标题与动作按钮图标被压塌（+ 四组全站探针的证伪记录）
+
+本节起因于用户那句「有些模块缩小放大，看着很别扭」。§4.174 / §4.176 已经把各模块在自己的 minW/minH 下的溢出与截断清了一轮，本轮换四种「结构性」探针重扫全站：文字对比度、键盘焦点环、拖拽/缩放手柄、零宽图标。前三种全部证伪，第四种抓到 hero 卡的三个真问题。
+
+#### 4.177.1 探针一：12 页 × 8 主题的文字对比度 —— 唯一命中项是已禁用控件
+
+逐页点侧栏 → 等 900ms → 遍历 `main#rg-main` 的叶子节点（无子元素、文本 ≤60 字、`getBoundingClientRect()` ≥2px、非 `display:none/visibility:hidden`）→ 取 `computed color` 与「沿祖先链叠出来的首个不透明底色」算对比度；`font-size ≥24px` 或 `≥18.66px 且 font-weight ≥700` 用 3.0 阈，其余 4.5。
+
+浅色（porcelain）12 页里 10 页为 0，只有两类命中：
+
+```
+接入站点 / 账号运维 / 签到中心     btn-apple-secondary「上一页」「下一页」  2.92
+接入客户端 / 登录反代 / 调用历史    .rg-pill「已接入 0 个客户端」等          4.50
+```
+
+深色四主题（先注入 `style#rg-kill` 断掉 transition，再逐主题 `dataset.theme` + `classList.add('dark')`，每档等 450ms）：
+
+```
+obsidian 4.08（6 处）   midnight 3.76（6 处）   forest 3.69（6 处）   nord 2.88（6 处）
+```
+
+6 处全都是同一批「上一页 / 下一页」。查根因：这 6 个按钮在无数据时是 **`disabled`**（实测 `btn.disabled === true`、computed `opacity: 0.45`、`color` 就是正文墨色）。WCAG 1.4.3 与 1.4.11 都明文豁免 disabled / inactive 控件 —— 不给禁用态控件设对比度门槛正是为了避免「让它看起来能点」。`.rg-pill` 的 4.50 恰好落在阈值上（四舍五入边界，实算 ≥4.5）。
+
+**结论：八主题的对比度全部合规，本节不改任何颜色。** 这条探针以后不必再跑。
+
+#### 4.177.2 探针二：键盘焦点环 —— 程序化 focus 无法触发 `:focus-visible`
+
+方法：每页取可见的 `a[href], button:not([disabled]), input, select, textarea, [tabindex]:not([tabindex="-1"])`，最多 40 个，逐个 `focus({preventScroll:true})` 后比较 `outlineStyle + outlineWidth + boxShadow` 是否变化。
+
+结果每页**每个元素都报「没有焦点环」**（设置与调试 40/40、签到中心 28/28、代理出口池 19/19…）。查规则：`index.css` 的焦点环是
+
+```css
+:where(button, [role='button'], a, input, select, textarea):focus-visible {
+  outline: 2px solid rgb(var(--c-accent) / 0.55);
+  outline-offset: 2px;
+}
+```
+
+而 **`:focus-visible` 只在浏览器判定「键盘意图」时匹配**；`el.focus()` 走的是 `:focus`，永远不会点亮它。所以这是**探针假阴性**，不是缺陷：规则在、覆盖全站（另有 `tbody tr[tabindex]:focus-visible` 的内缩环、`input/select/textarea:focus` 的 3px 光晕）。
+
+要真验只能用真实按键发 Tab（`tools.browser.press`）。**已记入硬约束：验 `:focus-visible` 必须用真实按键，程序化 focus 无效。**
+
+#### 4.177.3 探针三：拖拽/缩放手柄 —— 112 个全部正确
+
+把 `document.styleSheets` 递归展开（`r.type !== 1` 才进 `cssRules`，因为 `CSSStyleRule` 也有空 `cssRules`），捞出首页栅格相关的全部规则：`.react-grid-item` 的 `transition: left/top/width/height 200ms`（来自 react-grid-layout 自带 CSS，属合法拖拽补间）、`.resizing`/`.react-draggable-dragging` 的 `transition: none`、`.rg-dash .react-grid-item` 的 `transition: transform 180ms cubic-bezier(...)`（只动 transform）、手柄 22×22 收成 12px 截面 + `opacity: 0` + `transition: opacity 140ms`、`hover`/`resizing` 时淡入、`.rg-size-bubble` 的 `opacity 0 → 1 + translate3d(0,-3px,0) → 0`、`.rg-settled` 的 260ms 收尾。
+
+实测 14 张卡 × 8 个手柄 = **112 个 handle**，全部 `display: block`、`opacity: 0`，n/s 宽 26px、e/w 宽 12px、四角 12px，与 CSS 一致；`tabIndex` 全 -1（鼠标专用，不进 Tab 序列，这是合理的）。`.rg-size-bubble` 静态页面查不到属正常（只在 `resizing` 时由 `onResize` 写 textContent）。**无缺陷。**
+
+#### 4.177.4 ★ 探针四：全站零宽 svg —— 抓到 hero 卡的三处塌陷
+
+方法：逐 12 页遍历 `main#rg-main svg`，`getBoundingClientRect().width < 1.5` 且祖先链无 `display:none/visibility:hidden` 才算命中。11 页为 0，只有首页命中 1 处：hero 卡「打开签到中心」按钮里的 `<svg class="lucide lucide-calendar-check">` 宽 **0px**（`flexShrink: 1`）。
+
+顺着这条线往下查，量出三件事：
+
+**① 图标被压成 0。** hero 的动作区是 `grid w-[clamp(220px,38cqi,430px)] grid-cols-2 gap-2`；871 主窗下盒宽 224px → 每格 **108.1px**。`btn-apple-primary` 左右各 14px 内边距 + 6px gap + 14px 图标 = 留给文字 **60px**，而「打开签到中心」实测墨迹 **75px**（6 字，12.5px/600）。`btn-apple-*` 是 `whitespace-nowrap`，flex 于是把唯一可压的项（svg）压成 0 —— 四个按钮里唯独这一个没有图标，文字左边缘比同排三个各多出 20px，观感上就是「漏了一个图标」。同排三个都装得下：快速自检 50 / 测速出口池 62.5 / 热重载 37.5。
+
+**② 并不只是「有没有图标」。「测速出口池」62.5px + 图标 + 内边距 = 110.5px，超过 108px 的格宽，图标被压到 12px**（其他三个都是 14px）。2px 的差在 2×2 网格里对着看是能看出来的「一个图标偏小」。
+
+**③ 左列宽度会归零。** 左内容列原本是 `min-w-0`，而动作区是 `shrink-0` 的 220px。hero 的 `minW` 是 6，871 主窗下 6 栅格只有 **289px 卡宽 / 249px 正文**，220 + 6 间隙之后左列只剩 **29px**。标题「控制总览」是 `truncate`，29px 里 `clientWidth` 归零（实测 cw 0 / sw 66）—— **卡头标题整个消失**；同时 4 个字被逐字折行，内容自然高冲到 **256px**，正文 142px 溢出 **114px**（这一处此前没有被 §4.174 / §4.176 的「模块溢出」扫描抓到，因为 hero 不走 `ModuleShell`、也不在 `.rg-mbody` 里）。
+
+#### 4.177.5 修法
+
+文案（`HeroModule.tsx`）：
+
+```
+打开签到中心 → 签到中心   (75px → 50px)
+测速出口池   → 测速出口   (62.5px → 50px，与「常用运维」卡里的同名动作对齐)
+```
+
+布局（同一文件）：左内容列 `min-w-0` → **`min-w-[110px]`**。220 + 110 + 6 放不进 249px，于是动作区折到自己一行（`flex-wrap` 本来就是开的），标题拿到完整的 255px。溢出从 114px 降到 53px —— 折行虽然多占一行，但比逐字折行省得多。
+
+**没有采用的两个方案：**
+
+- 给 svg 加 `shrink-0`：图标能保住，但 `whitespace-nowrap` 的文字没有 ellipsis，会变成溢出裁切，比缩文案更糟。
+- 把动作区 `clamp(220px, …)` 的下限调小（如 180px）：会破坏 2×2 按钮面板在窄卡里的可读宽度，而且 §4.146 的「右侧不再有大片死区」设计就是按 220px 定的。
+
+#### 4.177.6 改后实测（871 主窗，逐档手设卡宽高，量完归位）
+
+```
+宽×高   左列    动作区  排布      图标        溢出
+6x10    255     220     折行      全 14px     53
+7x10    302     220     折行      全 14px     53
+8x10    122     220     同行      全 14px     68
+9x10    168     220     同行      全 14px     28
+10x10   214     220     同行      全 14px     11
+11x10   272     220     同行      全 14px      0
+12x10   318     224     同行      全 14px      0   ← 默认布局
+6x13    263     220     折行      全 14px      0
+```
+
+（`pxW(w) = w×38.171 + (w−1)×12`、`pxH(h) = h×9 + (h−1)×10`。）
+
+6~7 列时动作区折到第二行、左列拿走整行 255~302px，标题完整；8 列起两者同行，左列 122px 也够「控制总览」（66px）。
+
+默认布局（12 列 / h10）复核：`hero 590×180`、`溢出 0`、标题 `cw 82 / sw 82`（完整）、四个图标全 14px；其余 13 块 `.rg-mbody` 溢出 **0 处**、全站 `truncate` 元素被截 **0 处**。
+
+> 记录一个测量坑：把 `hero.style.width` 设成 `pxW(6)` 之后连续采样，`hero` 一度测到 `bodyW 12` / `heroW 0`。原因是手动设了 `style.width` 但没设 `style.height`，RGL 的 `cssTransforms` 定位 + `container-type: inline-size` 在极窄宽度下把整卡算成了 0 宽；给同时设上 `style.height = pxH(h)` 就恢复正常。以后改 RGL 卡尺寸必须**宽高成对设、量完成对归 ''**。
+
+#### 4.177.7 门禁与构建
+
+```
+npx tsc --noEmit   exit 0（改了文案与 min-w 后各跑一次）
+chkbt.py           issues 0 / total lines 1699
+chkcss.py          2836 行 / 132852 B / braces 283=283 / unclosed 0 / depth>3: 0
+                   （index.css 本轮未动）
+npm run build      2257 modules / 6.42s
+                   dist/index.html                 1.11 kB (gzip 0.57)
+                   dist/assets/index-5Os_ddD-.css  99.54 kB (gzip 18.18)  ← 上版 OxkhoD09 / 99.53
+                   dist/assets/index-CLt0SsQH.js   409.80 kB (gzip 126.99)
+                   charts-MsGQ6f4i 449.09 / grid-DF1d5gB5 211.66 / icons-CSwAANmv 42.51 / react-DTtNQ85Q 0.06
+```
+
+CSS 从 99.53 涨到 99.54 kB 是因为 `min-w-[110px]` 是 Tailwind 里此前没出现过的任意值工具类，构建时新生成一条规则；`index.css` 本身一个字节没动。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
