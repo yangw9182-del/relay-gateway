@@ -22203,6 +22203,123 @@ npm run build      2257 modules / 6.42s
 
 CSS 从 99.53 涨到 99.54 kB 是因为 `min-w-[110px]` 是 Tailwind 里此前没出现过的任意值工具类，构建时新生成一条规则；`index.css` 本身一个字节没动。
 
+### 4.178 键盘焦点环在五套主题下不满足 WCAG 3:1（两轮探针的假阴性纠正）
+
+本节接 §4.177 的第四节。上一轮用「程序化 `el.focus()` + 比较 outline 前后是否变化」扫全站焦点环，12 页**每个元素都报「没有焦点环」**。当时判断是探针假阴性，本轮用真实按键把它验实了，并顺着这条线量出一个从 §4.129 起就存在、一直没人算过的无障碍缺口。
+
+#### 4.178.1 假阴性确认：`:focus-visible` 只认真实键盘意图
+
+`index.css` 的通用焦点环是
+
+```css
+:where(button, [role='button'], a, input, select, textarea):focus-visible {
+  outline: 2px solid rgb(var(--c-accent) / 0.55);
+  outline-offset: 2px;
+}
+```
+
+用 `tools.browser.press` 从 body 起连发 8 次 Tab，每次读 `document.activeElement`：
+
+```
+接入站点    matches(':focus-visible') = true   outline solid 1.6px rgba(1,112,172,0.55)
+账号运维    true                               同上
+登录反代    true                               同上
+接入客户端  true                               同上
+可用模型    true                               同上
+监控与流水  true                               同上
+调用历史    true                               同上
+签到中心    true                               同上
+```
+
+规则在、覆盖全站、键序也正常（侧栏 8 个导航项依次拿到焦点）。**此前「无焦点环」纯属探针方式错误**：`el.focus()` 触发的是 `:focus`，浏览器不会判定为键盘意图，`:focus-visible` 永不匹配。
+
+> `outline-width` 报 **1.6px** 而不是 CSS 写的 `2px`，是 dpr = 1.25 的缩放结果（2 / 1.25 = 1.6），不是缺陷。以后看到类似的小数宽度先除一遍 dpr。
+
+#### 4.178.2 ★ 真缺口：0.55 的透明焦点环在五套主题下都低于 3:1
+
+把 `outline` 的实际颜色算出来：`rgb(var(--c-accent) / 0.55)` 叠在父容器底色上。焦点环带 `outline-offset: 2px`，画在元素外侧，所以叠的是**父容器**的底色（侧栏 / 画布 / 卡片 / elevated 四种都可能）。
+
+按每套主题自己的 accent 叠自己的四种底色，取最差值（脚本 `focusring3.py`）：
+
+| alpha | porcelain | graphite | sakura | sand | obsidian | midnight | forest | nord |
+|---|---|---|---|---|---|---|---|---|
+| 0.55 | 2.25 | **1.92** | 2.27 | 2.13 | 3.23 | 3.14 | 3.23 | 2.39 |
+| 0.80 | 3.42 | 2.61 | 3.24 | 3.12 | 5.32 | 5.02 | 5.13 | 3.37 |
+| 0.90 | 4.05 | 2.94 | 3.65 | 3.64 | 6.38 | 5.96 | 6.06 | 3.82 |
+| 1.00 | 4.79 | 3.31 | 4.04 | 4.23 | 7.56 | 7.00 | 7.10 | 4.31 |
+
+WCAG 1.4.11（非文本对比度）要求 3.0。**0.55 时五套主题不达标**：porcelain 2.25 / graphite 1.92 / sakura 2.27 / sand 2.13 / nord 2.39；只有 obsidian 3.23 / midnight 3.14 / forest 3.23 刚刚过线。也就是说「键盘用户切到浅色主题基本看不见焦点在哪」。
+
+表格行那条另有独立底色，同样不达标（`tbody tr[tabindex]:focus-visible` 的 inset 环叠的是自己那层 `elevated / 0.7` 再压 surface，比父底色亮一档）：
+
+| alpha | porcelain | graphite | sakura | sand | obsidian | midnight | forest | nord |
+|---|---|---|---|---|---|---|---|---|
+| 0.60 | 2.54 | **2.18** | 2.54 | 2.41 | 3.65 | 3.56 | 3.69 | 2.65 |
+| 0.90 | 4.34 | 3.28 | 3.91 | 3.97 | 6.58 | 6.21 | 6.38 | 3.99 |
+| 1.00 | 5.20 | 3.76 | 4.36 | 4.69 | 7.83 | 7.34 | 7.51 | 4.52 |
+
+#### 4.178.3 修法：三条环全部去掉 alpha
+
+```css
+.rg-skip:focus-visible {
+  outline: 2px solid rgb(var(--c-accent));      /* was / 0.55 */
+  outline-offset: 2px;
+}
+:where(button, [role='button'], a, input, select, textarea):focus-visible {
+  outline: 2px solid rgb(var(--c-accent));      /* was / 0.55 */
+  outline-offset: 2px;
+}
+tbody tr[tabindex]:focus-visible {
+  outline: 2px solid rgb(var(--c-accent));      /* was / 0.6 */
+  outline-offset: -2px;
+  background-color: rgb(var(--c-elevated) / 0.7);
+}
+```
+
+`.rg-skip` 是跳转链接，浮在画布上——**画布是浅色主题里最暗的一处底**（porcelain canvas 240 242 246），0.55 时只有 2.32 / graphite 1.93，比通用规则还差，单独写了注释说明。
+
+**为什么直接到 1.0 而不是 0.9：** 0.9 时只剩 graphite 2.94，差 0.06 卡在阈值下。可以只给 graphite 单开一条满档覆盖（`html[data-theme='graphite'] :focus-visible { outline-color: rgb(var(--c-accent)) }`），但那是给一个主题开特例——以后加主题都得重新算一遍要不要特例。全体满档后最低 3.31（graphite）、最高 7.56，一次到位，规则也简单。
+
+**为什么不改 graphite 的 accent：** graphite 的 `--c-accent` 是 `2 132 199`（sky-500），偏亮，所以在自己 `228 231 237` 的侧栏上满档也只有 3.31。换成 `3 105 161`（sky-700）能到 4.79 / 4.93 / 5.68，但 `--c-accent` 同时被**卡片外圈、极光底纹、网格纸纹理、拖拽占位层**等 30+ 处装饰引用（§4.141 / §4.146 / §4.152 一路调下来的），改色会把整套观感一起推走。焦点环只在键盘导航出现，鼠标用户完全看不到，用它的「颜色满档」换其他区域的配色稳定是划算的。
+
+#### 4.178.4 真键盘复测
+
+改完 `reload`，再发真实 Tab：
+
+```
+porcelain   solid 1.6px rgb(1, 112, 172)    offset 1.6px    ← alpha 已消失
+graphite    rgb(2, 132, 199)
+nord        rgb(136, 192, 208)
+obsidian    rgb(56, 189, 248)
+```
+
+四套主题的 `outlineColor` 都是**满档 accent、第四分量不存在**（旧值是 `rgba(..., 0.55)`）。按 §4.178.2 的表，满档下 8 主题最低 3.31 ≥ 3.0，全部合规。测完已把 `theme` 复位成 `porcelain`、`classList.remove('dark')`、`blur()`。
+
+#### 4.178.5 门禁与构建
+
+```
+(Get-Item src\index.css).LastWriteTime   2026-12-15 20:13:34
+chkcss.py    lines 2868  bytes 135311  open braces 283 close braces 283
+             unclosed comments 0  max depth > 3 lines: 0  issues 0
+             （旧值 2836 行 / 132852 B —— +32 行 / +2459 B 全是 §4.178 注释）
+chkbt.py     issues 0 / total lines 1699
+npx tsc      exit 0
+npm run build  2257 modules / 6.63s
+  dist/index.html                 1.11 kB (gzip 0.57)
+  dist/assets/index-CjlSRKQD.css  99.53 kB (gzip 18.18)   ← 上版 5Os_ddD / 99.54
+  dist/assets/index-DKh5ljHr.js   409.80 kB (gzip 126.99)  ← 上版 CLt0SsQH
+  charts-MsGQ6f4i 449.09 / grid-DF1d5gB5 211.66 / icons-CSwAANmv 42.51 / react-DTtNQ85Q 0.06
+```
+
+CSS 反而从 99.54 降回 99.53 kB：三处去掉 ` / 0.55`、` / 0.6` 之后声明变短，压缩后净减。
+
+#### 4.178.6 本节踩过的坑
+
+- **`:focus-visible` 的探针必须发真实按键**。`el.focus()` 不触发，`el.dispatchEvent(new KeyboardEvent('keydown', {key:'Tab'}))` 也不触发（合成事件不受信任）。只有 `tools.browser.press({ key: 'Tab' })` 走浏览器输入管线才行。
+- **算焦点环对比度要认准它叠在哪个底色上**。带 `outline-offset` 正值 = 画在元素外侧 = 叠父容器底色；`outline-offset` 负值 = 画在元素内侧 = 叠元素自己的 `background-color`。表格行那条是 `-2px` 且自带 `elevated / 0.7`，所以底色要先把 `elevated` 用 0.7 叠到 `surface` 上再算 —— 直接拿 surface 算会高估对比度。
+- **对比度脚本要先跑一遍「跨主题交叉」再收敛到「同主题对齐」**。第一版把 porcelain 的 accent 叠到 obsidian 的底上，得到一堆 1.8 的假失败；实际每个主题只会用自己的 accent 在自己的底上，收敛后数值才有意义。
+- **dpr 1.25 会把 `outline-width` 报成 `1.6px`**，别误判成「规则没生效」。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
