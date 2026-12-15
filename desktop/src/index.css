@@ -716,9 +716,13 @@ html[data-fx='off']::view-transition-new(root) {
   transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+/* §4.178：焦点环从 accent / 0.55 提到满档 accent。
+   跳转链接浮在画布（canvas）上，是浅色主题里底色最暗的一处，
+   0.55 时 porcelain 只有 2.32、graphite 1.93，都低于 WCAG 1.4.11 的 3.0。
+   满档后同一位置 4.93 / 3.41（详见 1629 行那条规则的实测表）。 */
 .rg-skip:focus-visible {
   transform: translateY(0);
-  outline: 2px solid rgb(var(--c-accent) / 0.55);
+  outline: 2px solid rgb(var(--c-accent));
   outline-offset: 2px;
 }
 
@@ -1626,17 +1630,45 @@ html[data-hidden='1'] .fx-aurora > span {
 /* ——— 交互打磨（借鉴组件库的做法，但套在我们自己的配色/圆角体系上）——— */
 
 /* 统一键盘焦点环：只在键盘导航时出现，鼠标点击不闪蓝框 */
+/* §4.178：焦点环是**无障碍必需项**，不是装饰 —— 它的对比度受 WCAG 1.4.11
+   （非文本对比度 3.0:1）约束，与「与相邻颜色有 3:1 差异」同一档要求。
+   实测（focusring3.py，取每套主题 sidebar / canvas / surface / elevated
+   四种底色的最差值；环画在元素外沿 2px 处，叠的正是父容器底色）：
+
+     alpha   porcelain  graphite  sakura  sand   obsidian  midnight  forest  nord
+     0.55      2.25      1.92     2.27   2.13     3.23      3.14     3.23   2.39
+     0.80      3.42      2.61     3.24   3.12     5.32      5.02     5.13   3.37
+     0.90      4.05      2.94     3.65   3.64     6.38      5.96     6.06   3.82
+     1.00      4.79      3.31     4.04   4.23     7.56      7.00     7.10   4.31
+
+   原值 0.55 时四套浅色主题（porcelain / graphite / sakura / sand）与 nord
+   全部不达标 —— 尤其 graphite 只有 1.92，键盘用户几乎看不见焦点在哪。
+   只有三套深色（obsidian / midnight / forest）靠底色够暗而侥幸过线。
+   满档 1.00 后八套主题最低 3.31（graphite，仍过 3.0）、最高 7.56。
+
+   为什么直接把 alpha 提到 1.0 而不是只到 0.9：0.9 时 graphite 实测 2.94，
+   差 0.06 卡在线上；与其给 graphite 单开一条满档特例（多一处分支、以后
+   加主题还得再补），不如全体满档 —— 焦点环只在键盘导航时出现，鼠标用户
+   完全看不到，因此提高它不会改变任何「静态观感」。
+
+   为什么不换 graphite 的 accent（2 132 199 → 3 105 161 能让满档升到 4.79）：
+   `--c-accent` 同时被卡片外圈、极光、网格底纹、拖动占位层等 30+ 处装饰
+   引用，改色会牵动整套配色，代价远大于收益。 */
 :where(button, [role='button'], a, input, select, textarea):focus-visible {
-  outline: 2px solid rgb(var(--c-accent) / 0.55);
+  outline: 2px solid rgb(var(--c-accent));
   outline-offset: 2px;
 }
 
 /* §4.129：可点整行（调用历史 / 接入站点）也进了 Tab 序列，但它们不是按钮，
    上面那条通用规则覆盖不到；而且表格行外面就是 rg-fill-body 这个滚动盒，
    外扩的 outline 会被它裁掉。所以这里单独给「带 tabIndex 的 tbody tr」一条
-   内缩的环（offset 取负值 = 画在行内侧），四个方向都完整。 */
+   内缩的环（offset 取负值 = 画在行内侧），四个方向都完整。
+   §4.178：环画在行内侧，叠的是自己那层 `elevated / 0.7`（叠在 surface 上），
+   所以底色比通用环更亮一档、对比度更低。0.6 时实测多套主题 <3.0（graphite
+   2.18 / sand 2.41 / porcelain 2.54 / sakura 2.54 / nord 2.65），满档后
+   graphite 3.76、porcelain 5.20、其他均 ≥4.36，全部过 WCAG 1.4.11 的 3.0。 */
 tbody tr[tabindex]:focus-visible {
-  outline: 2px solid rgb(var(--c-accent) / 0.6);
+  outline: 2px solid rgb(var(--c-accent));
   outline-offset: -2px;
   background-color: rgb(var(--c-elevated) / 0.7);
 }
