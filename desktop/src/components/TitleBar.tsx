@@ -114,7 +114,8 @@ export function TitleBar({
             onMouseDown={(e) => e.stopPropagation()}
             onClick={copyEndpoint}
             title="点击复制 OpenAI 兼容接口地址"
-            className="hidden items-center gap-1.5 rounded-full border border-hairline/80 bg-elevated/80 px-2.5 py-0.5 text-[11px] font-medium text-muted transition-[color,background-color,border-color] hover:border-sky-400/50 hover:text-ink sm:inline-flex"
+            /* §4.215：22.1px 高的接口地址胶囊（点击复制），命中区纵向撑到 24px。 */
+            className="rg-hit24 hidden items-center gap-1.5 rounded-full border border-hairline/80 bg-elevated/80 px-2.5 py-0.5 text-[11px] font-medium text-muted transition-[color,background-color,border-color] hover:border-sky-400/50 hover:text-ink sm:inline-flex"
           >
             {/* §4.122：这颗点是「已连上」的静态事实，不需要一直闪。原来挂
                 `animate-pulse`（2000ms infinite），是全站唯一一个在所有 12 个

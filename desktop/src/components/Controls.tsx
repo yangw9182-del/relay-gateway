@@ -125,7 +125,9 @@ export function AppleSwitch({
       aria-label={label}
       disabled={disabled}
       onClick={() => onChange(!checked)}
-      className={`relative h-[23px] w-[41px] shrink-0 rounded-full transition-colors duration-200 ${
+      /* §4.215：开关是 41×23，高度差 1px 到 24 —— 但这一批里唯一横向已达标、
+         只差纵向的控件，统一走 rg-hit24 把命中区撑到 24px（视觉仍是 41×23）。 */
+      className={`rg-hit24 relative h-[23px] w-[41px] shrink-0 rounded-full transition-colors duration-200 ${
         checked ? 'bg-emerald-500' : 'bg-black/[0.15] dark:bg-white/[0.18]'
       } ${disabled ? 'cursor-not-allowed opacity-50' : ''}`}
     >

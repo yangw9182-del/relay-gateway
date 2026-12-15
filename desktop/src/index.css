@@ -820,6 +820,39 @@ html[data-fx='off'] .rg-skip {
   bottom: -1px;
 }
 
+/* §4.215：全站最后 8 处「视觉高 15~23px 且没有任何命中区外扩」的交互控件。
+   WCAG 2.5.8（Target Size Minimum）要求可点目标 ≥24×24；§4.137 用同一种透明
+   伪元素把卡头图标从 22px 撑到 24px，§4.182 把形态切换器从 16.4px 撑到 24.4px。
+   这一批是行内文字按钮、开关和胶囊：视觉尺寸一个像素都不改，只把命中区纵向
+   撑到 24px 并垂直居中。
+
+   **只纵向扩，绝不横向扩**：这批控件里「保存 / 清除筛选 / 全部 16 项 / 管理出口」
+   都是紧挨着兄弟元素的行内小按钮（例如代理出口池页头「国内目标 [输入框] 保存」
+   三者间距只有 6px），横向一扩就会把邻居的点击吃掉。纵向则相反 —— 它们所在行
+   的上下都是纯留白（调用历史筛选行 28px、卡片页头 18px、设置行 53px），
+   撑到 24px 不会碰到任何东西。
+
+   注意 `.rg-dash .rg-actions > button` 统一设了 overflow: hidden 给文字按钮做
+   省略号，"复制 cURL" 就在其中；这里必须把 overflow 还原成 visible，否则
+   伪元素会被连根裁掉（同 §4.137 对 .rg-iconbtn 的处理）。 */
+.rg-hit24 {
+  position: relative;
+}
+
+.rg-hit24::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 24px;
+  translate: 0 -50%;
+}
+
+.rg-dash .rg-actions > button.rg-hit24 {
+  overflow: visible;
+}
+
 /* §4.134 提示条入场：从右侧轻推 + 淡入，180ms 落在微交互区间。
    只用 transform / opacity，退场仍是瞬时移除（一次性提示不拖沓）。 */
 @keyframes toastIn {

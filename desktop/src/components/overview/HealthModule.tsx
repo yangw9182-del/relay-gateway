@@ -113,7 +113,9 @@ export function HealthModule({ ctx }: { ctx: OverviewCtx }) {
           <button
             type="button"
             onClick={() => onNavigate('pool')}
-            className="text-sky-600 underline decoration-transparent transition-colors duration-150 hover:decoration-current dark:text-sky-400"
+            /* §4.215：15px 高 —— 全站最矮的交互控件之一（卡片内的小标题行），
+               命中区纵向撑到 24px，视觉不变。 */
+            className="rg-hit24 text-sky-600 underline decoration-transparent transition-colors duration-150 hover:decoration-current dark:text-sky-400"
           >
             管理出口 →
           </button>

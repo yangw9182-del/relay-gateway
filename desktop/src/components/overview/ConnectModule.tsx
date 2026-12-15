@@ -26,7 +26,7 @@ export function ConnectModule({ ctx }: { ctx: OverviewCtx }) {
           label="cURL 示例"
           copied={copiedKey === 'curl'}
           onCopy={(t, l) => copyItem('curl', t, l)}
-          className="btn-apple-secondary px-2.5 py-1 rg-t-md"
+          className="btn-apple-secondary rg-hit24 px-2.5 py-1 rg-t-md"
         >
           复制 cURL
         </CopyChip>
@@ -63,7 +63,10 @@ export function ConnectModule({ ctx }: { ctx: OverviewCtx }) {
               </span>
             }
             onConfirm={() => onAction('recheck')}
-            className="inline-flex items-center rounded"
+            /* §4.215：这个武装确认按钮的内容（14.5px 高的一行图标 + 文字）只有
+               15.8px，"重置冷却状态" 又在 KvRow 右侧、上下是对称留白，属于最容易
+               点偏的控件之一。`rg-hit24` 把命中区纵向撑到 24px，视觉不变。 */
+            className="rg-hit24 inline-flex items-center rounded"
           />
         }
       />

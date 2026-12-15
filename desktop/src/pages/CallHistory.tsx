@@ -413,7 +413,10 @@ export function CallHistoryPage({ onToast }: { onToast: (m: string, k?: 'ok' | '
               setQ('');
               setQDraft('');
             }}
-            className="text-[11.5px] font-medium text-sky-500 underline decoration-transparent transition-colors duration-150 hover:decoration-current"
+            /* §4.215：这个按钮只有 17.3px 高、且没有任何命中区外扩 —— 是筛选行里
+               最容易点空的一个（它左边紧挨着搜索框，上下都是 28px 行里的留白）。
+               `rg-hit24` 把命中区纵向撑到 24px，视觉不变。 */
+            className="rg-hit24 text-[11.5px] font-medium text-sky-500 underline decoration-transparent transition-colors duration-150 hover:decoration-current"
           >
             清除 {activeFilters} 项筛选
           </button>

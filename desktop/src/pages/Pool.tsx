@@ -239,7 +239,10 @@ export function PoolPage({
                  换成 currentColor」—— text-decoration-color 在 transition-colors
                  的覆盖范围内（实测 computed 含 text-decoration-color），于是
                  下划线是真的淡入。下划线一直占位，不产生任何布局位移。 */
-              className="font-semibold text-sky-500 underline decoration-transparent transition-colors duration-150 hover:decoration-current"
+              /* §4.215：18.8px 高的行内按钮，命中区纵向撑到 24px（视觉不变）。
+                 它右邻「拉取新出口」32.35px 的按钮、左侧是「国内目标」输入框，
+                 横向绝不能扩，只扩上下。 */
+              className="rg-hit24 font-semibold text-sky-500 underline decoration-transparent transition-colors duration-150 hover:decoration-current"
             >
               保存
             </button>

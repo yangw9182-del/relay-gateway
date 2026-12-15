@@ -91,7 +91,8 @@ export function MotionSettingsCard({ onToast }: { onToast: (msg: string, kind?: 
           <button
             type="button"
             onClick={() => setAdvanced((v) => !v)}
-            className="rounded-md px-1.5 py-0.5 text-[11px] text-muted transition-[color,background-color,transform] hover:bg-elevated hover:text-ink"
+            /* §4.215：20.5px 高的折叠开关，命中区纵向撑到 24px。 */
+            className="rg-hit24 rounded-md px-1.5 py-0.5 text-[11px] text-muted transition-[color,background-color,transform] hover:bg-elevated hover:text-ink"
           >
             {advanced ? '收起' : '全部 16 项'}
           </button>
