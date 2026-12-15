@@ -21505,6 +21505,184 @@ JS `index-a3UJn3JN.js` 406.76 kB。
   200 档，且必须按类名精确压，不能整体提亮（会让整套界面发白、失去层次）。
 - 装饰层（`bg-*-500/15` 本身）不作判据：它是「有色块」而不是「有色字」。
 
+### 4.173 动效审计：两条动效从上线起一次都没跑过（Marquee / Parallax）
+
+用户反复说「你选了动效不生效」。前几节查的都是「动效做得对不对」，这一节换了问法：
+**这些动效到底有没有在跑**。逐项实跑 16 种效果之后，抓到两个「类名/选择器接错线」的
+真缺陷 —— 效果配置正确、DOM 挂载正确、`--fx-*` 变量也在写，就是一个像素都不动。
+
+#### 4.173.1 静态扫描四项：全部干净
+
+1. **裸用 `text-*-300/400` 且没有 `dark:` 前缀**：命中 18 处，逐条核实全是噪音
+   （14 处在 `index.css` 自己的规则/注释里，其余是 `hover:` 配对与 §4.172 的注释）。
+   真正的缺口 0 处。
+2. **定时器 / 观察器清理配对**：30 个文件逐个扫 `setInterval / setTimeout /
+   requestAnimationFrame / addEventListener / ResizeObserver / IntersectionObserver /
+   MutationObserver / matchMedia`，`cleanup=N` 的 5 处全部无害（两处是注释，一处是
+   一次性 `matchMedia`，一处是 `setTimeout(() => URL.revokeObjectURL(...), 2000)`
+   自清理）。无泄漏。
+3. **`@keyframes` 全量属性**：`index.css` 17 条 + `Overview.tsx` 1 条 `rgEnter`，
+   全部只动 `opacity` / `transform` / `translate`。唯一例外是 `fxBeam` 的
+   `background-position`（§4.x 已入档为可忽略的 1px 环）。16 条 `animation:` 使用点
+   时长落在 260ms ~ 17s。
+4. **transition 是否碰布局属性 / 是否超过 320ms**：布局属性命中 15 处全是误报
+   （`left`/`right` 出现在 `text-left`、`shrink-0`、注释里，不是属性名）；
+   `>320ms` 只有 1 处，是 `lib/themes.ts:169` 注释里写的「View Transition API 实测
+   321ms 完成」。
+
+四态守护（`data-power-save` / `data-reduce-motion` / `data-fx='off'` / `data-hidden`）
+覆盖了 `index.css` 约 100 行，从全局 `*` 停到 View Transition、sheet/drawer/veil/cmdk/
+pop/toast、`.fx-pre`、`.fx-deco`/`fx-aurora`、`animate-pulse/ping/bounce/spin`、
+`backdrop-blur`、`.rg-hero-card::after`，无缺口。
+
+#### 4.173.2 运行时实测：已挂载的效果确实在跑
+
+首页（`data-fx='on'`，默认四项）`.fx-body` 14 / `.fx-layer` 14 / `.fx-tilt` 14 /
+`.fx-scrollReveal` 14 / `.apple-card` 19。无限循环动画只有四类：琥珀小圆点
+`animate-pulse` 1 条、`.rg-orb-ping` 1 条（保留项：这是状态指示，不是装饰）、
+`fxAuroraA/B` 7 条、`.rg-dash .fx-body::after` 的 `rgCardBreath 10s` 14 条 +
+`.rg-hero-card::after` 的 `rgHeroBreath 8s`。全部符合四态与视口规则。
+
+#### 4.173.3 证伪三条线索（勿再查）
+
+**a) `scrollReveal` 快滚后卡在 `opacity: 0`** —— 证伪。
+reload 后连续快滚 `scrollTop` 400/900/1400/1837（不等），在 50/300/1200/3000ms 四次
+采样：屏下卡正确停在 `fx-pre → op 0`，滚到视口后全部变 `op 1`。再跑交替序列
+`[1837, 200, 1500, 400, 1200, 0, 900]`，每档等 1600ms 检查「可见但仍有 `fx-pre`」
+的卡：8 个位置全部 0 命中。逐帧追踪单张卡 `getAnimations()`：摘 `fx-pre` 瞬间
+transition 就启动，250ms 后 `op 1`，随后 `anims` 清空。**前一轮看到的「4 秒仍 op 0」
+是无焦点窗口 rAF 节流下的测量伪像，链路无缺陷，不加兜底规则。**
+
+**b) 视口外呼吸环没暂停** —— 证伪。`fx-idle.ts` 的 `IntersectionObserver`
+root 是滚动盒、`rootMargin: '0px 0px 120px 0px'`。`scrollTop` 0→900→1837→0 四档下
+`data-fx-idle` 与视口几何完全吻合（顶部时 0-3 无 idle / 4-13 全 idle；900 时 0-3 idle、
+4-10 无、11-13 idle；底部反向；回顶恢复）。
+
+**c) 非首页 11 页的呼吸环同相位（整屏一起闪）** —— 证伪。逐页读
+`getComputedStyle(e, '::after').animationDelay`：
+
+```
+接入站点   ring=2  delays=[-2.6s,-6.1s]
+账号运维   ring=5  delays=[0s,-2.6s,-6.1s]
+可用模型   ring=1  delays=[-2.6s]
+监控与流水 ring=6  delays=[0s,-2.6s,-6.1s]
+调用历史   ring=3  delays=[-2.6s,-6.1s]
+签到中心   ring=9  delays=[-2.6s,0s,-6.1s]
+代理出口池 ring=8  delays=[0s,-2.6s,-6.1s]
+生态与账本 ring=2  delays=[0s,-2.6s]
+设置与调试 ring=8  delays=[-2.6s,-6.1s,0s]
+```
+
+`main#rg-main .apple-card:nth-child(2n/3n)::after` 给了每页 2~3 档不同相位。
+
+#### 4.173.4 ★ 缺陷一：Marquee 跑马灯从未跑过
+
+**现象**：16 项动效全开（写 `localStorage['rg.motion.v1']` + `rg.motion.mig.scrollReveal=1`
+后 reload），`.fx-marquee` 命中 **28** 个节点（14 张卡根 `.fx-layer` + 14 个 `FxText`
+自己的 `<span class="fx-marquee ...">`），但 `.fx-track` 的 `animation-name` **恒为
+`none`**，`getAnimations()` 空数组。
+
+**排查**：把 `fx-track` 的父 span 宽度压到 `40px` 制造溢出 —— `--fx-shift: 42px` 正确
+写入、`fx-overflow` 类正确加上（`FxText` 的 `over > 2` 判定正常），`animation-name`
+仍是 `none`。**决定性实验**：只把卡片根 `.fx-layer` 上的 `fx-marquee` 去掉（保留
+`FxText` 宿主 span 的类），`animation-name` 立刻变成 `fxMarquee / 9s / running`。
+
+**根因**：`lib/motion.ts` 的 `fxClasses()` 为了让卡片根带语义标记，也给 `.fx-layer`
+输出了 `fx-marquee`；而 `fx-overflow` 只由 `FxText.tsx:51` 打在它自己的 `<span>` 上
+—— 卡片根永远没有这个类。于是
+
+```css
+.fx-marquee:not(.fx-overflow) .fx-track { animation: none; }   /* 后代选择器 */
+```
+
+通过卡片根命中 `.fx-track`，同特异性（0,3,0）+ 后出现 → 赢，无条件把动画压成 `none`。
+**「跑马灯」这个动效从上线起一次都没跑过。**
+
+**修法**：改成直接子代 `> .fx-track`。`:hover` 那条保留后代选择器（悬停整卡都该暂停）。
+修后实测：未溢出 `anim=none`（不白烧合成层）；把 6 个宿主 span 压到 `40px` 后全部
+`fxMarquee / 9s / running`，`--fx-shift` 分别 11 / 37 / 42 / 63 / 76 / 76px；恢复宽度
+后回到 `none`。
+
+#### 4.173.5 ★ 缺陷二：Parallax 视差类名从未输出
+
+**现象**：16 项全开后 `.fx-parallax` 命中数 **0**，而视差底纹层 `.fx-bg` 有 **14** 个。
+`.fx-bg` 的 computed 恒为 `opacity: 0.55` / `transform: none`（= CSS 基础态），
+而 `--fx-py` 却被 FxCard 正常写入（滚到 600 时是 `38.8`）。
+
+**根因**：`fxClasses()` 的循环里 `parallax` 被 `continue` 跳过，注释理由是「只用 CSS
+变量，不需要类名」；但 `index.css:1325` 起的两条规则都以 `.fx-parallax` 作祖先：
+
+```css
+.fx-parallax .fx-bg {
+  opacity: 1;
+  transform: translate3d(0, calc(var(--fx-py) * -1px), 0) scale(1.06);
+  transition: transform 90ms linear;
+}
+```
+
+→ FxCard 挂滚动监听、算 `--fx-py`、挂 `.fx-bg` 层，全白做。手动
+`classList.add('fx-parallax')` 后立刻变成 `opacity: 1` +
+`matrix(1.06,0,0,1.06,0,-32.8)`。
+
+**修法**：在 `fxClasses()` 里照 marquee / magnetic 的写法补
+`if (fx.includes('parallax')) cls.push('fx-parallax')`。修后实测 `.fx-parallax` 14 个，
+`.fx-bg` `opacity: 1`，`transform` 随滚动同步（滚到 600 时
+`matrix(1.06, 0, 0, 1.06, 0, -38.8)`）。
+
+> 注：`--fx-py` 在变而 `transform` 慢一拍（90ms transition + rAF 节流），不是缺陷。
+
+#### 4.173.6 已核实但不算缺陷的项
+
+- **`.fx-scrolltelling` 吸顶头**：13 张卡有 `<header>`，`position: sticky / top: 0`
+  正常，`scroll-snap-type: y` 生效；但当前数据量下内层滚动盒
+  `scrollHeight === clientHeight`（142 / 123 / 313 / 351 / 237 / 275 / 161…），
+  吸顶态无从体现 —— 这是空数据降级态，不是缺陷。
+- **`.fx-spot` 聚光灯**：14 个节点存在，静止 `opacity: 0`、`will-change: auto`
+  （不占合成层），`:hover` 到 `opacity: 1`。`:hover` 无法程序化触发，但类名挂载与
+  CSS 规则都已确认。
+- **`will-change`**：`.fx-tilt` / `.fx-body` / `.fx-deco` 静止态全是 `auto`，正确。
+- **`data-fx='off'` / `data-hidden='1'`** 下 `.fx-aurora` 的 `will-change: auto` +
+  `filter: none` 都在。
+- **非首页 `.apple-card` 悬停坡道**（`translate -4px / scale 1.005`）与首页
+  `.fx-hoverLift`（`-6px / 1.008`）不同，是已知刻意取舍（§4.x 已结案）。
+- **`react-grid-layout` 自带 CSS** 的 `transition: all 200ms` 与
+  `.cssTransforms { transition-property: transform, width, height }` 是拖拽/缩放
+  补间所需，`.resizing` / `.react-draggable-dragging` 已经 `transition: none`。
+
+#### 4.173.7 门禁与构建
+
+```
+npx tsc --noEmit                     exit 0，无输出
+chkcss.py    2836 行 / 132852 B / braces 283=283 / unclosed comments 0 / depth>3: 0
+chkbt.py     1640 行 / issues 0
+npm run build
+  2257 modules / 7.86s
+  dist/index.html                     1.11 kB (gzip 0.57)
+  dist/assets/index-OxkhoD09.css     99.53 kB (gzip 18.18)   ← 内容含上轮 §4.172 规则，大小不变
+  dist/assets/index-C2pIONGl.js     406.81 kB (gzip 125.22)
+  dist/assets/charts-MsGQ6f4i.js    449.09 kB (gzip 131.91)
+  dist/assets/grid-DF1d5gB5.js      211.66 kB (gzip 68.99)
+  dist/assets/icons-CSwAANmv.js      42.51 kB (gzip 10.07)
+  dist/assets/react-DTtNQ85Q.js       0.06 kB (gzip 0.07)
+```
+
+`index.css` 从 2822 行 / 131796 B 涨到 2836 行 / 132852 B（+14 行注释与选择器改写）。
+
+#### 4.173.8 探针方法（本轮踩的坑）
+
+- **测「效果是否真的在跑」不能只看 class 有没有挂**：先看
+  `getComputedStyle(el).animationName`，再看 `el.getAnimations()`；只有类名没有动画，
+  就是选择器接错了线。
+- **定位「哪一层把动画压掉了」用二分删类**：把所有可疑祖先的类逐个摘掉看动画是否
+  复活，比读 CSS 特异性更快（本例摘卡片根的 `fx-marquee` 立刻复活）。
+- **本地存储改写后必须 reload**：`rg.motion.v1` 是 `useSyncExternalStore` 读的，
+  改完 `localStorage` 不 reload 不生效。
+- **验完必须还原** `rg.motion.v1` 为默认四项
+  （`hoverLift / easing / countUp / scrollReveal`）+ `rg.view = 'overview'`，
+  否则下次探测拿到的挂载数全是「全开档」，容易误判。
+- 探针里 `parseC` / `lum` / `cr` / `over` 与 CSSOM 递归的老坑（禁正则、`r.type !== 1`）
+  见 §4.172.6。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
