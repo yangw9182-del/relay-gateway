@@ -153,8 +153,14 @@ export function ModelsPage({
             {exposedList.length > 0 ? ` · 精选白名单 ${exposedList.length} 个（/v1/models 仅暴露精选）` : ' · 点击模型名复制，星标设精选，支持在线实测'}
           </p>
         </div>
-        <div className="flex-1" />
-        <SegmentedControl value={family} onChange={setFamily} options={FAMILIES} ariaLabel="模型系列筛选" />
+        {/* §4.209：搜索框原来排在 SegmentedControl 之后，于是 871 主窗（内容区 590px）
+            里剩下的顺序变成「标题 + flex-1 占位 → 筛选段 + 搜索框 → 两个勾选框」，
+            按 flex-wrap 逐行填，最后一组被挤到第三行，页头实测 124px —— 全站最高，
+            比「监控与流水」的 94 还多一行，一眼看去就是这页比别的页「矮不下去」。
+            把搜索框提到 spacer 之前，590px 一行就装得下「标题 346 + 搜索 176 + 间距」，
+            第二行再装「筛选段 384 + 两个勾选框 164 + 间距 = 548」，页头 124 → 94px，
+            与其它带筛选行的页面同档；1300px 宽窗仍是 48px 单行，不会反向变高。
+            行数应当由内容量决定，而不是由源码里谁写在前面决定。 */}
         <label className="flex h-[30px] w-44 items-center gap-1.5 rounded-[9px] border border-hairline bg-surface px-2.5 text-muted focus-within:border-sky-500">
           <Search size={13} />
           <input
@@ -166,6 +172,8 @@ export function ModelsPage({
             className="min-w-0 flex-1 bg-transparent text-[12px] text-ink outline-none"
           />
         </label>
+        <div className="flex-1" />
+        <SegmentedControl value={family} onChange={setFamily} options={FAMILIES} ariaLabel="模型系列筛选" />
         <AppleCheckbox checked={onlyLive} onChange={setOnlyLive} label="仅有活号" />
         <AppleCheckbox checked={onlyExposed} onChange={setOnlyExposed} label="仅看精选" />
       </div>
