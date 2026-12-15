@@ -231,8 +231,19 @@ export function InspectorDrawer({
   const rwEntries = Object.entries(detail?.rewrite || {});
 
   return (
+    /* §4.165：全站 8 个弹层里，只有这一个的遮罩是「瞬时变黑」的。
+       面板本身早就有 drawerIn 240ms（从右侧推入 + 淡入），遮罩却在同一帧
+       直接从透明跳到 bg-black/30 —— 打开抽屉时读起来是「背景突然暗下来，
+       然后一个面板慢慢滑进来」，两层节奏完全脱节。
+
+       补 `.rg-veil`（veilIn 160ms ease-out），与 SheetModal / CommandPalette /
+       关闭确认 / 三个导入弹层用同一个遮罩入场。160ms < 面板的 240ms，所以
+       视觉顺序是「遮罩先压暗、面板随后落位」，和其余七个弹层一致。
+       不新增任何 CSS：`.rg-veil` 与四态兜底（reduce-motion 的 animation:none
+       !important、power-save / fx=off 的 animation:none、hidden 的 paused）
+       都已在 index.css 里覆盖到这个类名。 */
     <div
-      className="fixed inset-0 z-[65] flex justify-end bg-black/30 p-3 backdrop-blur-[2px]"
+      className="rg-veil fixed inset-0 z-[65] flex justify-end bg-black/30 p-3 backdrop-blur-[2px]"
       onClick={onClose}
     >
       {/* §4.130：抽屉是一个模态对话框，但原来只有一层 div + aside ——
