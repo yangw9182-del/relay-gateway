@@ -22455,6 +22455,135 @@ JS 涨了 0.5 kB、CSS 一点没变 —— 因为这条规则写在 `page` 组�
 - **`data-hidden` 状态只能手动模拟**。真实触发是窗口最小化事件，自动化环境里窗口一直可见，探针必须自己写 `html.dataset.hidden = '1'` 再采样；采完一定要 `delete html.dataset.hidden`，否则后面所有测量都会落在 `paused` 上。
 - **`paused` 与 `none` 的差别在「切回来」那一刻才显现**。只验「hidden 下 running 为 0」两项都能过，必须额外验 `afterHidden` 的 running 是否回到 baseline 9/3，才能确认没有把动画永久掐死。
 
+### 4.180 「最近调用」的跳转按钮漏了 `rg-navbtn`，窄卡里操作区顶出卡片 26px
+
+§4.179 查的是「窗口不可见时还有哪些动画在跑」。本节回到布局本身：**把 14 块卡逐一压到自己的 minW×minH，看操作区有没有把卡片撑破。**
+
+#### 4.180.1 探针方法
+
+对每块卡：
+
+1. 按 `lib/dashboard.ts` 的 `MODULES` 取该卡的 `minW/minH`，换算成像素（`pxW(w) = w*colW + (w-1)*12`、`pxH(h) = h*9 + (h-1)*10`，871px 窗口下 `colW = 38.171`）；
+2. **宽高成对**写进 `style.width` / `style.height`（只写 width 会因 `cssTransforms` + `container-type: inline-size` 把卡算成 0 宽）；
+3. 等 230ms 让容器查询落定，遍历 `.apple-card` 子树，跳过 `position: absolute/fixed`（装饰层）与 `display: none`，取每个元素 `right - card.right` 的最大值；
+4. 量完把 `style.width/height` 成对归 `''`。
+
+`card.scrollWidth - card.clientWidth` 单独记一份 —— 卡片是 `overflow: hidden`，子元素顶出去时不会出现滚动条，只能靠这个差值发现。
+
+#### 4.180.2 结果：13 块干净，1 块顶出 26px
+
+```
+控制总览(289x180)     worst 0   （scrollW +58 是 .fx-aurora 装饰层，父级 overflow-hidden，无害）
+核心指标(440x180)     worst 0
+请求吞吐趋势(139x237) worst 0
+健康度(189x332)       worst 0
+站点分级(189x275)     worst 0
+高速主力站点(139x370) worst 0
+最近调用(139x218)     ★ card scrollW 164 / clientW 137，右越界 26px
+客户端接入(189x275)   worst 0
+签到概览(189x237)     worst 0
+模型热度(139x237)     worst 0
+失败诊断(139x237)     worst 0
+常用运维(289x218)     worst 0
+免费模型(189x275)     worst 0
+成本估算(189x294)     worst 0
+```
+
+「最近调用」越界的三个元素：
+
+```
+button.inline-flex.items-center.gap-0.5.rg-t-md...text-sky-500   x=88  w=57  右越界 6px   ←「全部流水 ›」
+svg（ChevronRight 13px）                                          x=132 w=13  右越界 6px
+button.rg-iconbtn（移除这一块）                                    x=148 w=17  右越界 26px
+```
+
+#### 4.180.3 原因：一个按钮少了一个类名
+
+`.rg-dash .rg-actions` 是 `flex-wrap: nowrap` + `overflow: visible`（§4.127 为了让焦点环不被裁成「（ ）」而把 `hidden` 改掉的）。既然不折行、也不裁剪，那「装不下的按钮」只能靠容器查询逐级 `display: none` 收掉：
+
+```css
+/* pages/Overview.tsx · useGridStyles */
+@container (max-width: 230px) { .rg-dash .rg-actions > .no-drag { display: none; } }
+@container (max-width: 400px) { .rg-dash .rg-actions > .rg-navbtn,
+                                .rg-dash .rg-actions > .rg-pill { display: none; } }
+@container (max-width: 360px) { .rg-dash .rg-actions > .rg-hoverbtn { display: none; } }
+```
+
+三档全部挂**标记类**。全站 13 个模块的「查看全部 ›」都是 `btn-apple-ghost rg-navbtn`，只有 `CallsModule.tsx` 那个是手写的类名列表，恰好漏了 `rg-navbtn`：
+
+```tsx
+<button type="button" onClick={() => onNavigate('logs')}
+  className="inline-flex items-center gap-0.5 rg-t-md font-medium text-sky-500 ...">
+  全部流水 <ChevronRight size={13} />
+</button>
+```
+
+于是 400px 那条规则收不住它 —— 139px 的卡里（`minW = 3`）它照常渲染，57px 的宽度把后面的移除图标一路推到 `x=148`，卡片右边界在 111，顶出去 26px 正好是它整个身位。
+
+顺手把 14 块卡的 `.rg-actions` 直接子元素全捞出来比对标记类，确认**只有这一处漏**：
+
+```
+核心指标 / 请求吞吐趋势 / 健康度 / 站点分级 / 高速主力 / 签到概览 / 模型热度
+  / 失败诊断 / 免费模型 / 成本估算   → 都有 rg-navbtn / rg-pill / no-drag / rg-seg / rg-iconbtn
+最近调用  → button.rg-navbtn（修复前没有）
+```
+
+#### 4.180.4 修法
+
+```tsx
+<button type="button" onClick={() => onNavigate('logs')}
+  className="rg-navbtn inline-flex items-center gap-0.5 rg-t-md font-medium text-sky-500 ...">
+```
+
+只加一个标记类，**外观一行没动**：没有补 `btn-apple-ghost`（那会把它从下划线文字链变成灰色胶囊按钮，与这一块整体的轻量视觉不符），也没有改 CSS。
+
+#### 4.180.5 改后实测
+
+同一张卡，`height` 固定 294px（默认行高），宽度从 137 扫到 470：
+
+```
+w=137   cardW=137   navbtn=hidden   scrollW-clientW=0
+w=139   cardW=139   navbtn=hidden   0
+w=330   cardW=330   navbtn=hidden   0
+w=339   cardW=339   navbtn=hidden   0
+w=399   cardW=399   navbtn=hidden   0
+w=401   cardW=401   navbtn=shown w=57  0
+w=430   cardW=430   navbtn=shown w=57  0
+w=470   cardW=470   navbtn=shown w=58  0
+```
+
+台阶正好落在 §4.150 定的 400px 上，与其他 12 个模块一致（400 以下「全部流水」收掉、Pill 也收掉，401 起一起回来）。
+
+再扫 100→720 每 5px 一档：
+
+```
+w=100（低于 minW，仅压力测试）  cardW=100  右越界 5px  ← 只剩「移除」图标，比修复前 26px 收掉 21px
+其余全部 0
+```
+
+100px 那 5px 是「只看失败」复选框（70px）+ 移除（17px）+ gap 已经超过 107px 的操作区宽。真实场景里 3 栅格的最小宽度是窗口 960（tauri `minWidth`）下的 161px，操作区 131px，装得下，所以不再往下加规则 —— 加一条 `<160px 收复选框` 的规则只在测试里能命中，属于给不存在的场景写代码。
+
+14 块卡重新按 minW×minH 复扫：**worst 全部为 0**。
+
+#### 4.180.6 门禁与构建
+
+```
+npx tsc --noEmit   exit 0
+chkbt.py           css block lines 77..942 / issues 0 / total lines 1710（index.css 与注入样式都未动）
+chkcss.py          index.css 2868 行 / 135311 B / braces 283=283 / issues 0
+npm run build      2257 modules / 7.21s
+                   dist/assets/index-CjlSRKQD.css 99.53 kB（未变）
+                   dist/assets/index-D3Zzi0Do.js 410.31 kB（上版 BzB_d8Gk / 410.30，+0.01 kB ≈ 类名与注释）
+```
+
+#### 4.180.7 本节踩过的坑
+
+- **卡片 `overflow: hidden` 时子元素溢出不会产生滚动条**，`clientWidth` 也照常等于卡片宽。必须自己算「元素 `right` − 卡 `right`」，或者看 `scrollWidth - clientWidth`，两者要一起看：前者定位是谁顶出去，后者确认顶出去以后确实被裁掉了。
+- **`scrollWidth` 会把装饰层也算进去**。`.fx-aurora` 是 `position: absolute` 且故意铺出卡片边界（`-57px..+57px`），父级 `overflow: hidden` 裁掉即可；不排除 `absolute/fixed` 的话 14 块卡会报一片假红。
+- **改 RGL 卡尺寸必须宽高成对**，而且量完要成对归 `''`。只写 `width` 会让 `container-type: inline-size` 的卡在 `cssTransforms` 下算出 0 宽，所有容器查询瞬间切到最窄档，测出来的全是最坏情况。
+- **一次 `browser.evaluate` 里塞 150 个宽度档 × 14 块卡会超 60s 超时**。要么减少档位（本次改成 minW 单点复扫 + 单卡细扫），要么分多次调用。
+- **`.rg-actions` 的收按钮策略完全依赖标记类**：以后给模块加操作按钮，凡是「纯文字跳转」必须带 `rg-navbtn`、「状态摘要」带 `rg-pill`、「hover 才显示」带 `rg-hoverbtn`，否则窄卡里它就是那颗顶出卡片的钉子。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
