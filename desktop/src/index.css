@@ -462,8 +462,10 @@ html[data-reduce-motion='1'] .animate-spin {
  * （顶栏月亮、设置页八套色板），却完全没有过渡，是「动效没体现出来」最大的一处。
  *
  * 这里调 UA 的 ::view-transition-old/new(root)：
- *   - 旧快照快出（120ms、ease-out），新快照慢入（260ms、cubic-bezier(.22,1,.36,1)），
- *     两者错峰，中段不会双层雾叠加 —— 观感是「旧的退去、新的显出来」；
+ *   - 旧快照与新快照同长同曲线（260ms、cubic-bezier(.33,1,.68,1)）——
+ *     §4.161 之前旧快照是 120ms/ease-out，两层错峰到 t=120ms 时合成不透明度
+ *     只剩 0.841，画面会「透过两层飘到页面底色」暗一档，看起来就是闪一下；
+ *     同曲线后旧的淡出量恒等于新的淡入量的补数，合成全程 1.000，纯 A→B 替换；
  *   - 260ms 落在页面级过渡 200~300ms 区间上沿：深浅色互换需要更多时间让眼睛适应。
  *
  * 减少动效 / 省电 / 关动效三种情况下 JS 根本不调用 startViewTransition，
@@ -478,10 +480,19 @@ html[data-reduce-motion='1'] .animate-spin {
   mix-blend-mode: normal;
 }
 
+/* §4.161 旧快照必须与新快照「同长同曲线」，否则交叉淡化中段会塌陷。
+   原来这里是 120ms / ease-out，新快照 260ms / easeOutCubic：
+     t=60ms  旧 0.315 + 新 0.544 = 0.859
+     t=100ms 旧 0.083 + 新 0.762 = 0.845
+     t=120ms 旧 0      + 新 0.841 = 0.841   ← 最低点，两层的合成不透明度只剩 84%
+   也就是说切换主题时画面会先「透过两层飘到页面底色上」暗一档再补回来，
+   亮色到暗色是「黑一下」，暗色到亮色是「白一下」，正是「换主题像闪了一下」。
+   两层用同一时长 + 同一曲线时，任一时刻 旧 + 新 ≡ 1（淡出量正好是淡入量的
+   补数），合成不透明度全程 1.000，颜色是纯粹的 A→B 替换，不再漏底色。 */
 ::view-transition-old(root) {
   animation-name: -ua-view-transition-fade-out;
-  animation-duration: 120ms;
-  animation-timing-function: ease-out;
+  animation-duration: 260ms;
+  animation-timing-function: cubic-bezier(0.33, 1, 0.68, 1);
 }
 
 ::view-transition-new(root) {
