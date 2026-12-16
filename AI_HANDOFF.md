@@ -33485,6 +33485,174 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
 
 与最近几节的接续：§4.242 管「tools 形状归一」、§4.247 管「tool call 缺 id 补确定性 id」、§4.248 管「纯文本 part 列表拼成字符串」、§4.250 管「tool 消息的图片搬到后面的 user 消息」、§4.251 管「assistant 轮的思考搬进 `reasoning_content`」、本节管「丢掉空白 assistant 轮并合并相邻 user」——六节都在 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律。
 
+### 4.253 magpie toolPairsOut 把配不上对的工具调用与工具结果修好（chat::tool_pairs_out）—— 分叉/被打断/拆开的调用不再让整段会话被拒
+
+#### 4.253.1 本轮范围与结论
+
+Kimi 的 Chat API 与 OpenAI 的一样，工具交换配不上对就拒掉整个请求：assistant 消息带 `tool_calls` 却没被紧随其后的工具消息逐条回答（`an assistant message with 'tool_calls' must be followed by tool messages responding to each 'tool_call_id'`），或有工具消息前面没有那个调用（`tool_call_id ... is not found`）。agent 的历史里很容易留下这种轮次：在早先某轮分叉、回复带着调用被用户中断、或一次调用的两个片段分在两条 assistant 消息里。于是这段会话后面每一轮都被拒，只能新开会话。
+
+本轮把 magpie `internal/gateway/chat.go` 的 `pairToolMessages`（pin `7eb2342`，73369 B，L841-941）与 `internal/gateway/chattidy.go` 的 `toolPairsOut`（L1150-1198）/ `toolsPaired`（L1210-1247）/ `joinSplitChatCalls`（L1359-1382）移植成 `chat::tool_pairs_out`：先判配对、不配对才动手，把交换修成配得上的样子。
+
+| 场景 | 旧行为 | 新行为 |
+|---|---|---|
+| 工具交换本来配对 | 原样 | 原样（`false`，一字节不动） |
+| 有调用没有任何工具消息回答 | 上游拒整请求 | 补一条工具消息，content 说明结果不可用 |
+| 有工具消息回答不了任何调用 | 上游拒整请求 | 改成 user 消息（文字收进紧邻的 user 消息） |
+| 一轮的调用拆在连续两条 assistant 里 | 上游拒整请求 | 并到前一条（调用拼接、文字/思考用空行相接） |
+| 工具回答顺序与调用顺序不一致 | 视情况拒 | 按调用顺序重排（**仅在需要重排时才重排**） |
+| 调用与回答之间夹着 system/developer | 上游把结果当成用户文本 | system 挪到回答之后 |
+| 调用与回答之间夹着空白 assistant | 上游拒 | 丢掉该轮 |
+| 同一条调用被回答两次 | 视上游 | 重排时只留第一条 |
+| 有消息不是 JSON 对象 | 原样 | 原样（`false`） |
+| 无 `messages` / 非对象 / `messages` 非数组 | 原样 | 原样（`false`） |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs`：`pub fn tool_pairs_out(&mut Value) -> bool` + 私有 `role_of` / `chat_calls` / `call_id` / `tool_msg_id` / `content_text` / `tools_paired` / `join_split_chat_calls` / `struct Pairer` / `empty_assistant` + 13 个单测 |
+| 挂点 | `crates/gw-api/src/relay.rs` 的 `normalize_wire_payload`：`Wire::Chat` 分支在 `silent_assistants_out`（§4.252）之后调用 |
+| 依赖 | 无新增（`serde_json` + `std::collections::HashMap`，两者已在用；`Cargo.toml` / `Cargo.lock` 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 89 → **102**）；clippy 新代码零 warning；`rustfmt --check chat.rs` RC=0 |
+
+**明确不移植**：同文件的流式 `chatTidy`（`t.line` 逐行修补）、`rawToolsPaired`（字节级预筛，只省一次解码，本层拿到的已是 `Value`）、`mag_chat.go` 的 `chatReplaysReasoning` / `chatWantsReasoning` 门控（上游只在「要 thinking 回来」的上游上做这一层；本层无条件做，理由见 §4.253.8）。
+
+#### 4.253.2 契约一：`tools_paired` 判定
+
+```rust
+fn tools_paired(msgs: &[Value]) -> bool
+```
+
+- 用 `pending: HashMap<String, bool>` 记这一轮还没被回答的调用；
+- 遇 `role == "tool"`：取 `tool_call_id`，`pending` 里没有这个键 → 不配对（`false`）；有则置 `false`；
+- 遇其它角色：若 `pending` 里还有 `true`（调用没被回答就来了下一条非工具消息）→ 不配对；否则 `pending.clear()`；
+- 若是 `assistant` 且有 `tool_calls`：新建 `pending`，逐个取 `id`，同一个 id 在一轮里出现两次 → 不配对；
+- 结尾若还有 `true` → 不配对。
+
+与 Go 的差异只有一处：Go 用 `pending[id]` 判断存在性（缺席即 `false`），Rust 用 `contains_key`，语义一致。**顺序不参与判定**——回答乱序也算配对（上游亦然），所以这种请求会原样放过，见 §4.253.8 的取舍。
+
+#### 4.253.3 契约二：`join_split_chat_calls` 先合并拆开的调用
+
+```rust
+fn join_split_chat_calls(msgs: Vec<Value>) -> Vec<Value>
+```
+
+只在「当前消息与 `out` 最后一条都是 `assistant`、且两条都各有至少一个 `tool_calls`」时合并：
+
+1. 把当前消息的 `tool_calls` 全部追加到前一条的末尾；
+2. 对 `content` 与 `reasoning_content` 两个键：当前消息的值必须是非空白字符串，否则跳过；前一条该键若存在**且不是字符串且不是 null** → 跳过（不动）；前一条该键是非空字符串 → `"前\n\n后"`，为空或缺失 → 直接取当前消息的值。
+
+与 Go 的差异：Go 里 `prev[k] != nil && !isText` 只挡「有值且非字符串」，`null` 与缺失都走同一支；Rust 用 `is_some_and(|v| !v.is_null() && !v.is_string())` 对齐。这一条是**唯一**在实现中修正过的语义（第一版把 `null` 也挡了）。
+
+#### 4.253.4 契约三：`Pairer` 重排现场
+
+`struct Pairer { out, pending: Vec<String>, order: HashMap<String, usize>, answered: HashMap<String, bool>, tools: Vec<Value>, held: Vec<Value> }`：
+
+| 方法 | 作用 |
+|---|---|
+| `flush_tools` | `tools` 按 `order[tool_call_id]` 稳定排序后接进 `out`（Go 用 `sort.SliceStable`，Rust 用 `sort_by_key`，同为稳定排序） |
+| `flush_pending` | 先 `flush_tools`，再给每个还没 `answered` 的调用补一条 `{"role":"tool","tool_call_id":id,"content":"[The result of this tool call is unavailable: the turn was interrupted.]"}`，然后清 `pending`/`order`/`answered`，最后把 `held` 里的 system 接上 |
+| `tool_as_user` | 把配不上调用的工具消息改成 user 消息：`content_text` 取文字，空白则 `"Tool result received."`；若 `out` 最后一条是 user 且 content 是字符串 → 用 `"\n\n"` 接进去；否则 push 一条新 user |
+| `run` | 主循环，逐条按 `role` 分派（见下） |
+
+`run` 的分派与上游 `switch m["role"]` 一一对应：
+
+- `"assistant"`：调用为空时——若 `pending` 非空且 `empty_assistant` → `continue`（丢掉这一轮，交换保持打开）；否则 `flush_pending` + push。调用非空时——`flush_pending` + push，然后按顺序把每个 `id` 记进 `pending` 与 `order`。
+- `"tool"`：`order` 里没有这个 id（回答不了任何待回答的调用）→ `flush_pending` 后 `tool_as_user`；已被回答过 → 丢掉第二条；否则标 `answered` 并暂存进 `tools`。
+- `"system" | "developer"`：`pending` 非空 → 暂存进 `held`（挪到回答之后）；否则直接 push。
+- 其它（`user` 等）：`flush_pending` + push。
+
+循环结束再 `flush_pending()` 收尾。
+
+#### 4.253.5 契约四：`tool_pairs_out` 主体与 `empty_assistant`
+
+```rust
+pub fn tool_pairs_out(payload: &mut Value) -> bool
+```
+
+1. `as_object_mut()` 失败 → `false`；
+2. `messages` 缺失或不是数组 → `false`；
+3. 有任一条消息不是对象 → `false`（对齐上游「解码失败原样返回」）；
+4. `tools_paired(msgs)` 为真 → `false`（**关键：配对的请求一字节不动**）；
+5. `obj.get_mut("messages")` + `std::mem::take` 拿到所有权 → `join_split_chat_calls` → `Pairer::default().run(...)` → `obj.insert("messages", Value::Array(paired))` → `true`。
+
+`empty_assistant`：有 `tool_calls` → 不是空；`reasoning_content` 是非空白字符串 → 不是空；`content` 是字符串则看 `trim().is_empty()`，不是字符串（含缺失/null/数组）→ 算空。
+
+#### 4.253.6 接入点与出口分发
+
+`normalize_wire_payload` 的 `Wire::Chat` 分支现在是七步：
+
+```rust
+chat::shape_tools(&mut v)                       // §4.242
+chat::call_ids(&mut v)                          // §4.247
+chat::text_parts_as_string(&mut v)              // §4.248
+chat::tool_images_follow_tool_messages(&mut v)  // §4.250
+chat::with_reasoning_on_tool_turns(&mut v)      // §4.251
+chat::silent_assistants_out(&mut v)             // §4.252
+chat::tool_pairs_out(&mut v)                    // §4.253
+Ok(v)
+```
+
+**为什么排最后**：这一层会**增删消息**（补工具消息、插新 user、丢空轮、挪 system）。前面六层都是「改字段」或「按原顺序局部改」，跑在它后面才不会被新增的消息干扰；反过来若先重排，§4.252 的 `after_tool` 跟踪和 §4.250 的相邻判定都会因为多了插入的工具消息而错判。
+
+**为什么必须和 `silent_assistants_out` 分开**：`silent_assistants_out` 会把「被丢掉的空轮两侧」两条 user 合成一条；而 `pairToolMessages` 只在**调用与回答之间**丢空 assistant（交换保持打开）。两者判定条件不同（前者是全局、后者要求 `pending` 非空），合在一起会互相误伤，因此各成一节、各跑一次。
+
+**覆盖范围**：`relay_any` 消费的所有 Chat 入口（`chat_completions`、`global_chat`、`responses`、`messages`、`legacy_completions`、`gemini` 等）。**不经过** `normalize_wire_payload` 的 `relay_passthrough*` 原样转发路径不享受本条——与前面几节同样边界。
+
+#### 4.253.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0 (38.38s)
+cargo test --workspace                                         RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 102（89 + 13），0 failed
+cargo test -p gw-protocol                                      102 passed / 0 failed
+cargo clippy -p gw-protocol -p gw-api --all-targets             CLIPPY_DONE（新代码零 warning，无 error）
+rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
+```
+
+13 个单测：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `an_unanswered_call_gets_a_note_that_it_was_interrupted` | 补的工具消息内容逐字对齐；再跑一次 `false` 且不变 |
+| `a_paired_exchange_is_left_alone` | 两条调用两条回答，已配对 → 一字节不动 |
+| `answers_out_of_order_still_pair_so_the_body_is_left_alone` | 顺序不影响配对判定，乱序也原样放过 |
+| `answers_are_put_in_the_order_of_their_calls_once_something_is_unpaired` | 缺一个回答才重排，顺序 `c1, c3, c2`（缺的补在末尾） |
+| `a_stray_tool_message_becomes_a_user_message` | 无调用的工具消息并进紧邻 user（`"hi\n\nsome result"`），消息数 3 → 2 |
+| `a_stray_tool_message_after_a_non_user_turn_stands_alone` | 前面不是 user → 新起一条 user，空白 content → `"Tool result received."` |
+| `a_system_message_between_calls_and_answers_moves_after_them` | 角色顺序变成 `assistant, tool, system` |
+| `split_calls_over_two_assistant_turns_join_into_the_first` | 调用合并、文字 `"first\n\nsecond"`、`reasoning_content` 一并带过来 |
+| `a_second_tool_answer_for_the_same_call_is_left_as_it_came` | 重复回答在配对判定里也算配对 → 原样不动 |
+| `duplicate_call_ids_in_one_turn_are_left_alone` | 一轮里同 id 两次 → 判不配对、重排后两条调用都还在 |
+| `an_empty_assistant_between_calls_and_answers_is_dropped` | 调用与回答之间的空轮被丢掉，消息数 3 → 2 |
+| `tool_content_parts_become_text_when_a_stray_tool_turns_user` | part 列表取文字（跳过非 text part）用 `\n` 拼 |
+| `bodies_without_messages_are_left_alone_for_tool_pairs` | 数组体 / 无 messages / 含非对象消息三种都 `false` 不变 |
+
+改动文件清单（2 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/chat.rs` | LF | **75311 B → 95994 B，1879 → 2400 行**：在 `reasoning_text`…`joined_user_content` 之后、`#[cfg(test)]` 之前新增 `tool_pairs_out` + 8 个私有 helper + `Pairer` + 13 测；已 rustfmt |
+| `crates/gw-api/src/relay.rs` | LF | **106943 B → 107537 B，2496 → 2502 行**：`normalize_wire_payload` Chat 分支在 `silent_assistants_out` 之后加 4 行中文注释 + `tool_pairs_out` 调用 |
+
+#### 4.253.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（五条）：
+
+1. **已配对的请求一字节不动**：`tools_paired` 为真立即 `false`，连 `messages` 都不 `take`。绝大多数带工具的请求走这一支。
+2. **有非对象消息不动**：`msgs.iter().any(|m| !m.is_object())` 命中即返回 `false`，不尝试修补（对齐上游解码失败原样返回）。
+3. **无 messages / 非对象 / messages 非数组不动**：三处 `let Some(...) else { return false }`。
+4. **只改自己该改的消息**：`join_split_chat_calls` 只合并相邻两条都有调用的 assistant；`Pairer` 只动工具交换涉及的消息，其余原样 push 进 `out`。
+5. **与同轮前后各层不改同字段冲突**：`shape_tools` 改 `tools[]`、`call_ids` 改 `tool_calls[].id`、`text_parts_as_string` 改 `content`（仅纯文本列表）、`tool_images_follow_tool_messages` 搬图片、`with_reasoning_on_tool_turns` 写 `reasoning_content`、`silent_assistants_out` 删空轮、本节修配对。本节**依赖** `call_ids` 先跑（没 id 的调用无法配对被回答），这与上游「`call_ids` 之后才 `toolPairsOut`」同序。
+
+**已知取舍**（四项）：
+
+- **不做 `chatWantsReasoning` / 供应商门控**：上游只在「要 thinking 回来」的上游（DeepSeek / Kimi / qoder 等）上跑 `toolPairsOut`，因为对已配对的请求它是零成本的，而对**不配对**的请求任何上游都不会更喜欢。这里无条件跑，理由：①已配对时提前返回，成本是一次数组扫描；②不配对的请求本来就会被多数上游拒；③本地没有等价的上游名单（`chatWantsReasoning` 依赖 magpie 的 `provider.*` 常量与 host 字符串匹配）。风险面：把「回答不了任何调用的工具消息」改成 user 消息，对某些上游来说是**语义变化**（它们本来可能容忍或报错），但报错的那一支本来就整轮失败。
+- **顺序不算配对**：`tools_paired` 不检查回答顺序，因此「回答乱序但每条都回答着一个待回答调用」的请求会原样放过，不重排。这与上游一致（`toolsPaired` 同样只看集合），代价是乱序请求要靠上游自己的宽容度。
+- **重复回答只在重排时清掉**：`toolsPaired` 对「同一 id 被回答两次」判为配对（第二次回答时 `pending[id]` 已是 `false`，仍 `contains_key`），所以这类请求原样放过；只有因为别的原因进入重排时，`Pairer` 才会丢掉第二条。
+- **`relay_passthrough*` 不覆盖**：原样转发路径不经过 `normalize_wire_payload`，因此这类请求不会享受修补——与 §4.242 / §4.247 / §4.248 / §4.250 / §4.251 / §4.252 同样边界。真要走原样转发又遇到不配对的历史，需要在 passthrough 层另加钩子（不在本轮）。
+
+与最近几节的接续：§4.242 管 tools 形状、§4.247 补调用 id、§4.248 拼纯文本 content、§4.250 搬工具图片、§4.251 搬思考、§4.252 丢空白轮，本节管「工具交换配对」。七层都在 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律，共同把 agent 历史里各种「怪体」修成上游能接住的样子。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
