@@ -28034,6 +28034,210 @@ npm run build      8.81s
   `/* —— 首屏入场：卡片按顺序依次浮起 —— */` 之前，第一次编辑把那行小标题删了，
   后来补回。这类「注释块 + 小标题」的段落边界，改完一定要回读一眼。
 
+### 4.223 一键组合三颗预设按钮没有自身状态
+
+「积木动效」面板里有一排「一键组合」：清爽 / 科技 / 极简。点下去，下面十六张
+FX 卡片会整体变化 —— 这是唯一的反馈。**这三颗按钮自己一点变化都没有**：没有
+边框变色、没有底色、字重不变，也没有 `aria-pressed`。
+
+同一个面板里一共有三种「开关」：
+
+| 位置 | 控件 | 有没有状态 |
+|---|---|---|
+| 顶部「选哪一块」 | `aria-pressed` + 天蓝边框 + 天蓝底 + 加粗 | 有 |
+| 十六张 FX 卡片 | `aria-pressed` + 天蓝边框 + 淡天蓝底 + 勾圈填充 | 有 |
+| **「一键组合」三颗** | **无** | **没有** |
+
+三种 toggle，两种有状态、一种没有 —— 正是「像搭积木」那种「同一个地方三套做法」。
+
+#### 4.223.1 两条实际后果
+
+1. **回头看不出当前是哪一套。** 点完「科技」，视线再回到这一排，三颗按钮长得
+   一模一样，看不出是谁在生效；如果后来又手动关掉了其中某个开关，就更分不清
+   「现在是科技改过」还是「本来就是自定义」。
+
+2. **读屏器只听到三个普通按钮。** 没有 `aria-pressed`，NVDA / VoiceOver 不会
+   报「已按下」，用户无法知道哪一套在生效 —— 而同面板另外两处都能报。
+
+#### 4.223.2 判等必须用 rawFx，不能用 chosen
+
+这是本次唯一容易做错的地方，值得单独记一笔。
+
+面板里已经有一个 `chosen`：
+
+```
+const chosen = useMemo(() => (inst ? resolveFx(inst.fx, motion) : []), [inst, motion]);
+```
+
+它是**解析后**的结果。`resolveFx` 在省电模式（`motion.powerSaver`）下会做过滤：
+
+```
+return cfg.powerSaver ? base.filter((id) => FX_MAP.get(id)!.cost < 3) : base;
+```
+
+也就是说，cost 3 的常驻动画（`borderBeam` / `shimmer` / `marquee`）会被剔掉。
+而「科技」这一套恰好包含 `borderBeam`：
+
+```
+tech = ['spotlight','borderBeam','tilt','magnetic','textScramble','countUp','hoverLift','easing']
+```
+
+如果拿 `chosen` 去和 `p.fx` 比集合，那么**在省电模式打开时，「科技」永远匹配
+不上** —— 按钮会一直熄灭，用户明明点了它、配置里也确实存着它，界面却说没有。
+这比「没有状态」更糟：它给出的是错误状态。
+
+所以这一轮引入第三个变量：
+
+```
+const rawFx = inst.fx ?? DEFAULT_FX;
+```
+
+`inst.fx` 是**声明配置**（用户点了什么就存什么），不经省电过滤。三颗按钮拿
+`rawFx` 比，语义就是「配置里存的是不是这一套」，与右上角那句
+「（已自定义）/（跟随全局默认）」完全一致。
+
+顺带把 `toggle()` 里原来那句 `const raw = inst.fx ?? DEFAULT_FX;` 也改成 `const raw = rawFx;`
+—— 同一份语义，不再算两遍。
+
+#### 4.223.3 落点
+
+唯一文件 `desktop/src/components/overview/FxPicker.tsx`（未动任何 CSS 文件，
+样式全在 Tailwind class 里）。
+
+第一处，在 `const def = MODULE_MAP.get(inst.id);` 之后加变量：
+
+```tsx
+/* §4.223：一键组合那三颗按钮也要能显示「当前是哪一套」。
+   判等用的是**声明配置** rawFx（inst.fx ?? DEFAULT_FX），不是上面那个
+   chosen —— chosen 过了 resolveFx 的省电过滤，会把 cost 3 的常驻动画
+   （borderBeam / shimmer / marquee）剔掉。要是拿 chosen 去比，「科技」
+   这套在省电模式下永远匹配不上，按钮就会熄灭，用户会以为自己没点过。
+   这里只反映「配置里存了什么」，和右上角那句话的语义一致。 */
+const rawFx = inst.fx ?? DEFAULT_FX;
+```
+
+第二处，把 `FX_PRESETS.map` 从「一行返回按钮」改成带函数体的形式：
+
+```tsx
+{FX_PRESETS.map((p) => {
+  /* §4.223：三颗预设原来点下去自身一点变化都没有 —— 只有下方的
+     FX 卡片在动，回头看不出当前生效的是哪一套，读屏器也只能读到
+     三个普通按钮。同一个面板里「选哪一块」（L135）和 16 颗 FX 卡片
+     （L199）都写了 aria-pressed + 天蓝激活态，只有这一排没有。
+     这里补齐：集合完全相等才算「就是这一套」，手动改过任何一个
+     开关就三颗全灭，正好对应右上角那句「（已自定义）」。 */
+  const on =
+    p.fx.length === rawFx.length && p.fx.every((x) => rawFx.includes(x));
+  return (
+    <button
+      key={p.id}
+      type="button"
+      title={p.desc}
+      aria-pressed={on}
+      onClick={() => onSetFx(inst.key, p.fx)}
+      className={`rounded-lg border px-2 py-0.5 text-[11px] font-medium transition-[color,background-color,border-color,opacity,box-shadow,transform] ${
+        on
+          ? 'border-sky-400/70 bg-sky-500/10 font-semibold text-sky-600 dark:text-sky-400'
+          : 'border-hairline/70 bg-elevated/60 text-muted hover:border-sky-400/50 hover:bg-sky-500/[0.06] hover:text-sky-600 dark:hover:text-sky-400'
+      }`}
+    >
+      {p.name}
+    </button>
+  );
+})}
+```
+
+激活态的四个值与同面板另外两处**逐字对齐**：`border-sky-400/70`（选块 chip 是
+`/70`，FX 卡片是 `/60`，这里取 `/70` 与同为「按钮」的选块保持一致）、
+`bg-sky-500/10`、`font-semibold`、`text-sky-600 dark:text-sky-400`。
+中性态则在原有 `border-hairline/70 bg-elevated/60 text-muted` 上补了 hover 的
+天蓝描边与微底色 —— 原来只有 `hover:border-…`，现在与旁边的「套用到全部」按钮
+呼应，同时保证不匹配时也不是一坨死灰。
+
+#### 4.223.4 三种情形的语义
+
+| 情形 | 三颗按钮 | 对应文案 |
+|---|---|---|
+| 配置正好等于某一套 | 那一颗亮，另两颗灭 | 无自定义提示 |
+| 用户手动改过任一开关 | **三颗全灭** | 右上角「（已自定义）」 |
+| 切到另一块积木 | 跟随那一块的配置，不串状态 | 各块独立 |
+
+判等用的是「长度相等 **且** 每一项都在」，不是「是不是子集」。用子集的话，
+`minimal`（`hoverLift` + `easing`）会同时匹配 `clean`（多一个 `countUp`）——
+两颗一起亮就说不过去了。
+
+#### 4.223.5 实测
+
+reload（`ignoreCache: true`，跑了两次才吃到新模块）后用
+`title="逐块挑选动效（16 种，按功耗分级）"` 打开面板，逐颗读 computed：
+
+```
+初始（hero 块，fx = ['hoverLift','easing']，无预设匹配）
+  清爽  aria-pressed=false  border rgba(209,213,219,0.7)  bg rgba(241,243,247,0.6)
+        color rgb(82,96,116)  weight 500   39.6 × 22.1
+  科技  同上
+  极简  同上
+
+点「科技」之后
+  科技  aria-pressed=true   border rgba(56,189,248,0.7)   bg rgba(14,165,233,0.1)
+        color rgb(7,89,133)  weight 600   39.6 × 22.1   ← 尺寸一点没变
+  清爽 / 极简  仍 false
+
+点「极简」之后
+  极简 true；清爽 / 科技 全 false（互斥正确）
+
+reload({ ignoreCache: true }) 重开面板
+  科技 true —— 配置已持久化，重启后仍然亮
+
+切到「核心指标」块（该块无自定义 fx）
+  三颗全 false —— 正确跟随当前块，不串状态
+
+点「关闭」→ 面板消失；四态 fx=on / power-save=0 / reduce-motion=0 / hidden=0
+```
+
+按钮几何 `39.6 × 22.1` 在两态之间完全一致 —— 加 `font-semibold` 没有把按钮
+撑宽，因为宽度由 `px-2` 的内边距和文字本身决定，而字重变化在这个字号下的
+advance width 差异不足以跨过次像素舍入。这一点是特意量过的：如果换成
+`tracking-wide` 或加 `ring`，宽度就会动，卡片会跟着轻微抖。
+
+#### 4.223.6 门禁
+
+```
+npx tsc --noEmit   exit 0
+chkcss.py          3257 行 / 158745 B / braces 301=301 / unclosed 0 / max depth>3 行 0（未动 index.css）
+chkbt.py           css block 77 .. 990   issues 0   total 1963 行（未动 pages/Overview.tsx）
+npm run build      9.61s
+                   CSS index-Bj_5MCxO.css 102.03 kB（gzip 18.57，hash 未变）
+                   JS  index-DT-MyhQt.js 420.09 kB（gzip 131.37，旧 index-CSNNsd41.js 419.88）
+                   grid grid-DF1d5gB5.js 211.66 / charts charts-MsGQ6f4i.js 449.09
+                   icons icons-CSwAANmv.js 42.51 / react 0.06
+```
+
+`FxPicker.tsx` 从 261 行涨到 284 行 —— 涨的全是注释，逻辑只有 `rawFx` 一行
+加 `on` 一行。
+
+#### 4.223.7 踩坑
+
+- **`aria-pressed` 有没有，不能当成「视觉有没有状态」的证据。** 反过来也一样：
+  这个面板另外两处都有 `aria-pressed`，容易顺势认为「三处一致」。实际要一处
+  一处去看 computed 值。全站普查 `aria-pressed` 共 10 处，但 `index.css` 与
+  `Overview.tsx` 里**零条 `[aria-pressed]` 选择器** —— 视觉一律靠 tsx 里的
+  三元表达式切 class。所以「扫 CSS 找有没有消费」这条路在本项目里永远查不出
+  问题，必须回到 tsx 看每个 toggle 自己的 className 分支。
+
+- **面板内的一致性最容易被漏。** 单看这三颗按钮，它们「就是三个按钮」，挑不出
+  错；错在**和旁边两个 toggle 放在同一行**。凡是「同一个容器里有多种同类交互」
+  的地方，都要横向比一遍状态表达。
+
+- **判等基准要选「声明」还是「解析」，得看这句话在对谁说话。** 按钮表达的是
+  「你存的是哪一套」，那就必须用声明侧的 `rawFx`。用解析侧的 `chosen` 会在省电
+  模式下给出**错误**状态 —— 比没有状态更坏。这个面板里两种值都存在，选错的
+  代价不是样式丑，而是骗人。
+
+- **加字重会改宽度。** `font-medium` → `font-semibold` 在 11px 下一般只差零点几
+  像素，但按钮宽度是内容撑的，一旦跨过舍入点，整排会重排。改这一类激活态时
+  必须量两态 rect。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
