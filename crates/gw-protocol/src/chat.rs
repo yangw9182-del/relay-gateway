@@ -1210,6 +1210,35 @@ fn empty_assistant(m: &Value) -> bool {
     }
 }
 
+/// 把 Chat 请求里 `role:\"developer\"` 的消息改成 `role:\"system\"`（就地改，返回是否动过）。
+///
+/// 移植 magpie `internal/gateway/gateway.go` 的 `developerAsSystem`：Pi 之类的 agent
+/// 会给推理模型发 developer 角色，OpenAI 收，但别的 Chat Completions 后端（DeepSeek
+/// 等）会因为这一条拒掉整个请求；system 是所有后端都收的，OpenAI 也收。
+///
+/// 只改 `role` 恰好是字符串 `developer` 的消息，别的字段一字不动；没有这种消息
+/// （`role` 不是字符串、或只是 content 里出现这个词）的请求返回 `false` 且不写任何字节。
+pub fn developer_as_system(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    let Some(Value::Array(msgs)) = obj.get_mut("messages") else {
+        return false;
+    };
+    let mut changed = false;
+    for m in msgs.iter_mut() {
+        let Some(o) = m.as_object_mut() else {
+            continue;
+        };
+        if o.get("role").and_then(Value::as_str) != Some("developer") {
+            continue;
+        }
+        o.insert("role".to_string(), Value::String("system".to_string()));
+        changed = true;
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2396,5 +2425,114 @@ mod tests {
         let o0 = odd.clone();
         assert!(!tool_pairs_out(&mut odd));
         assert_eq!(odd, o0);
+    }
+
+    #[test]
+    fn a_developer_turn_becomes_a_system_one() {
+        let mut p = json!({
+            "model": "m",
+            "messages": [
+                {"role": "developer", "content": "be brief"},
+                {"role": "user", "content": "hi"}
+            ]
+        });
+        assert!(developer_as_system(&mut p));
+        assert_eq!(p["messages"][0]["role"], json!("system"));
+        assert_eq!(p["messages"][0]["content"], json!("be brief"));
+        assert_eq!(p["messages"][1]["role"], json!("user"));
+        // 再跑一遍：已经没有 developer 了，一字不动。
+        let again = p.clone();
+        assert!(!developer_as_system(&mut p));
+        assert_eq!(p, again);
+    }
+
+    #[test]
+    fn every_developer_turn_is_rewritten_and_its_other_fields_kept() {
+        let mut p = json!({"messages": [
+            {"role": "developer", "content": "one", "name": "pi"},
+            {"role": "user", "content": "hi"},
+            {"role": "developer", "content": [{"type": "text", "text": "two"}]}
+        ]});
+        assert!(developer_as_system(&mut p));
+        assert_eq!(p["messages"][0]["role"], json!("system"));
+        assert_eq!(p["messages"][0]["name"], json!("pi"));
+        assert_eq!(p["messages"][1]["role"], json!("user"));
+        assert_eq!(p["messages"][2]["role"], json!("system"));
+        assert_eq!(
+            p["messages"][2]["content"],
+            json!([{"type": "text", "text": "two"}])
+        );
+    }
+
+    #[test]
+    fn system_and_user_turns_are_left_alone() {
+        let mut p = json!({"messages": [
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "content": "developer tools please"},
+            {"role": "assistant", "content": "ok"}
+        ]});
+        let before = p.clone();
+        assert!(!developer_as_system(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn a_role_that_is_not_a_string_is_left_alone() {
+        let mut p =
+            json!({"messages": [{"role": 7, "content": "x"}, {"content": "no role at all"}]});
+        let before = p.clone();
+        assert!(!developer_as_system(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn a_developer_turn_with_tool_calls_keeps_them() {
+        let mut p = json!({"messages": [
+            {"role": "developer", "content": null, "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+            ]}
+        ]});
+        assert!(developer_as_system(&mut p));
+        assert_eq!(p["messages"][0]["role"], json!("system"));
+        assert!(p["messages"][0]["content"].is_null());
+        assert_eq!(p["messages"][0]["tool_calls"][0]["id"], json!("c1"));
+    }
+
+    #[test]
+    fn a_role_that_merely_contains_the_word_is_left_alone() {
+        let mut p = json!({"messages": [
+            {"role": "developer_notes", "content": "x"},
+            {"role": "Developer", "content": "y"}
+        ]});
+        let before = p.clone();
+        assert!(!developer_as_system(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn a_non_object_message_is_skipped_but_the_rest_is_still_rewritten() {
+        let mut p = json!({"messages": [
+            "not an object",
+            {"role": "developer", "content": "x"}
+        ]});
+        assert!(developer_as_system(&mut p));
+        assert_eq!(p["messages"][0], json!("not an object"));
+        assert_eq!(p["messages"][1]["role"], json!("system"));
+    }
+
+    #[test]
+    fn bodies_without_messages_are_left_alone_for_developer_roles() {
+        let mut arr = json!([{"role": "developer", "content": "x"}]);
+        let a0 = arr.clone();
+        assert!(!developer_as_system(&mut arr));
+        assert_eq!(arr, a0);
+        let mut no_msgs = json!({"model": "m", "role": "developer"});
+        let n0 = no_msgs.clone();
+        assert!(!developer_as_system(&mut no_msgs));
+        assert_eq!(no_msgs, n0);
+        let mut not_arr = json!({"messages": {"role": "developer"}});
+        let s0 = not_arr.clone();
+        assert!(!developer_as_system(&mut not_arr));
+        assert_eq!(not_arr, s0);
     }
 }

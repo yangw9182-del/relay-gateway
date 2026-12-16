@@ -469,6 +469,12 @@ fn normalize_wire_payload(
                 return Err("请求体必须是 JSON 对象".into());
             }
             let mut v = raw_val.clone();
+            // §4.254：Pi 之类的 agent 给推理模型发 `role:"developer"`，OpenAI 收，但
+            // DeepSeek 等别的 Chat Completions 后端会因这一条拒整个请求；system 所有
+            // 后端都收。没有 developer 角色的请求逐字节不动。
+            if chat::developer_as_system(&mut v) {
+                tracing::info!("已把 Chat 请求里 developer 角色的消息改成 system（§4.254）");
+            }
             // §4.242：Chat 路由上常有别家形状的 tool（MCP 的 inputSchema、Anthropic 的
             // input_schema、裸 name+parameters、Responses 平铺）。归一成 Chat 形状，
             // 否则上游会拒（`field Tools[0].Type invalid`）或翻译后带无名工具。
