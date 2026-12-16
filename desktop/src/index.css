@@ -2924,7 +2924,10 @@ html[data-fx='on']
  *   压一档后回到 4.77。先取好看的值再按对比度回调，比反过来省事。
  * - 必须写在 `html:not([data-glass='1']) .apple-card`（L1132 的白色顶光）之后：
  *   两条选择器特异度相同（0,2,1），靠「后出现」覆盖，顺序错了这条就整条失效。
- * - 玻璃模式排除：玻璃卡本身是半透明 + backdrop-blur，再叠注色会发灰。
+ * - 玻璃模式排除：本条仍是 `:not([data-glass='1'])`，但 §4.227 已在下面
+ *   补了玻璃态专用的一条（同样的三色 + 玻璃版白高光，alpha 各降一档）。
+ *   原判断「半透明 + backdrop-blur 上叠注色会发灰」已被 §4.225 推翻 —— 见
+ *   §4.227 那段注释。
  */
 html:not([data-glass='1']) .rg-hero-card {
   background-image:
@@ -2943,6 +2946,52 @@ html.dark:not([data-glass='1']) .rg-hero-card {
     radial-gradient(80% 128% at 100% 0%, rgb(139 92 246 / 0.11) 0%, rgb(139 92 246 / 0) 62%),
     radial-gradient(70% 120% at 50% 118%, rgb(16 185 129 / 0.075) 0%, rgb(16 185 129 / 0) 66%),
     linear-gradient(180deg, rgb(255 255 255 / 0.05) 0%, rgb(255 255 255 / 0) 46%);
+}
+
+/*
+ * §4.227：玻璃模式下的 Hero 注色回归。
+ *
+ * 上面两条（L2929 / L2940）都是 `html:not([data-glass='1'])` 开头 —— 当初的理由
+ * 写在 L2927：「玻璃卡本身是半透明 + backdrop-blur，再叠注色会发灰」。而 §4.225
+ * 已经把这个判断推翻过一次：玻璃卡里那层 0.76 的半透面正好透出背后 24% 的
+ * 环境光，那才是毛玻璃该有的取样，不是发灰。
+ *
+ * 实测玻璃模式（graphite）打开后 Hero 的 backgroundImage 从
+ *   radial-gradient(88% 140% at 0% -8%, rgba(56,189,248,0.13)…), …
+ * 变成
+ *   linear-gradient(rgba(255,255,255,0.42)…)      ← 只剩 §4.225 那条镜面高光
+ * 三色注色（sky 主 / violet 辅 / emerald 收底）全丢。Hero 是整页唯一的视觉焦点，
+ * 结果在玻璃模式下它比普通卡还「白」——只剩 §4.74 那道 0.8px accent 边框和卡外
+ * 的淡光在区分，卡内一点色都没有，正好是「界面还是太普通」在玻璃模式下的样子。
+ *
+ * 修法与 §4.225 / §4.226 完全同构：状态前缀 + 复写基础选择器的尾部，把注色
+ * 还给玻璃态。三条 radil 必须与那条 0.42 白高光写在同一个 background-image 里
+ * （白高光由 §4.225 的 background 简写提供，分开写会被简写重置）。
+ *
+ * 透明度比非玻璃态各降一档（0.13→0.11 / 0.065→0.055 / 0.05→0.042）：
+ * 玻璃卡面比不透明卡面本来就更亮一点（底下透了 24% 的 canvas + accent 环境光），
+ * 同样的 alpha 落在更亮的底上会显得脏；而 L2922-2924 记着这条线上一次的真实
+ * 教训 —— 初版 0.17/0.085/0.06 把「接入地址」那行 muted 压到 4.42（AA 要 4.5），
+ * 压到 0.13 才回到 4.77。玻璃态再叠一层，只会更紧，所以先降档再验。
+ *
+ * 特异度：`html[data-glass='1'] .rg-hero-card` = (0,2,1)，与 §4.225 的
+ * `html[data-glass='1'] .apple-card` 持平，靠源码顺序在后（本条 L2948 之后）
+ * 覆盖；暗色 `html.dark[data-glass='1'] .rg-hero-card` = (0,3,1) 同理压过
+ * `html.dark[data-glass='1'] .apple-card`。零几何变化，只动 background-image。
+ */
+html[data-glass='1'] .rg-hero-card {
+  background-image:
+    radial-gradient(88% 140% at 0% -8%, rgb(56 189 248 / 0.11) 0%, rgb(56 189 248 / 0) 58%),
+    radial-gradient(80% 128% at 100% 0%, rgb(139 92 246 / 0.055) 0%, rgb(139 92 246 / 0) 62%),
+    radial-gradient(70% 120% at 50% 118%, rgb(16 185 129 / 0.042) 0%, rgb(16 185 129 / 0) 66%),
+    linear-gradient(180deg, rgb(255 255 255 / 0.42) 0%, rgb(255 255 255 / 0) 44%);
+}
+html.dark[data-glass='1'] .rg-hero-card {
+  background-image:
+    radial-gradient(88% 140% at 0% -8%, rgb(56 189 248 / 0.17) 0%, rgb(56 189 248 / 0) 58%),
+    radial-gradient(80% 128% at 100% 0%, rgb(139 92 246 / 0.095) 0%, rgb(139 92 246 / 0) 62%),
+    radial-gradient(70% 120% at 50% 118%, rgb(16 185 129 / 0.065) 0%, rgb(16 185 129 / 0) 66%),
+    linear-gradient(180deg, rgb(255 255 255 / 0.075) 0%, rgb(255 255 255 / 0) 44%);
 }
 
 /**
@@ -3149,7 +3198,9 @@ table.border-collapse tbody tr:last-child td {
  * 背景自上而下从 accent 5% 淡到透明，形成「这块在发光」的错觉而不改变底色的可读性。
  *
  * 只动 background-image，不动 background-color：`bg-elevated/70` 仍然负责暗色下的
- * 可读底，渐层只是叠上去的一层光。`data-glass='1'` 时直接跳过，玻璃主题不需要。
+ * 可读底，渐层只是叠上去的一层光。`data-glass='1'` 时本条不匹配，但 §4.227 在
+ * 下面补了一整套玻璃版（同样的两态语义，alpha 各降一档）—— 原先「玻璃主题
+ * 不需要」的结论是错的：那块卡在玻璃下会连断线琥珀态一起消失。
  */
 html:not([data-glass='1']) .rg-tele {
   background-image:
@@ -3207,6 +3258,78 @@ html:not([data-glass='1']) .rg-tele.rg-tele-off::before {
       transparent 0%,
       rgb(245 158 11 / 0.62) 22%,
       rgb(245 158 11 / 0.28) 56%,
+      transparent 100%);
+}
+
+/*
+ * §4.227：玻璃模式下的遥测卡回归。
+ *
+ * 上面六条（accent 渐层 / 暗色四主题 / ::before 顶光 / 断线琥珀渐层 / 断线琥珀顶光）
+ * 全部写成 `html:not([data-glass='1'])`，L3152 给的理由是「玻璃主题不需要」。
+ * 实测这个「不需要」代价太大：玻璃模式下 .rg-tele 的 background-image 与
+ * ::before 同时变成 none，只剩底下那条 `bg-elevated/70` 的方卡。
+ *
+ * 这是全站唯一一块「常驻状态牌」，它的材质层不是装饰，是状态语义：
+ *   引擎连上  → accent 冷调渐层 + accent 顶光
+ *   引擎未连上 → 琥珀渐层 + 琥珀顶光（§4.85 明确要求「整卡变色，不能只靠 8px 圆点」）
+ * 玻璃模式下两态一模一样，断线的警示就只剩那个小圆点在说话 —— 比 §4.226 的
+ * StatCard 丢色更严重，那边至少左侧 3px 色条还在。
+ *
+ * 所以把六条按玻璃态重写一遍（不是简单放开 :not，因为要跟着 §4.225 的玻璃底
+ * 调档）：玻璃卡底比不透明卡更亮 → 渐层 alpha 各降一档，顶光也降。
+ *   亮色 accent 0.10/0.02 → 0.085/0.017；暗色四主题 0.16/0.04 → 0.14/0.035
+ *   顶光 0.55/0.30 → 0.48/0.26；断线琥珀 0.10/0.02 → 0.085/0.017（暗色 0.16/0.04 → 0.14/0.035）
+ *   断线顶光 0.62/0.28 → 0.55/0.24
+ * 只改透明度，不动方向、断点、颜色 —— 断线依旧是琥珀，连上依旧是 accent。
+ *
+ * 特异度：`html[data-glass='1'] .rg-tele` = (0,2,1)，与基础那条
+ * `html:not([data-glass='1']) .rg-tele` 在玻璃态下根本不匹配，不存在争抢。
+ * 暗色用 `html.dark[data-glass='1'] .rg-tele` = (0,3,1)，同理。
+ *
+ * 注意 ::before 必须把 content / position / inset / height / border-radius 全写全：
+ * 基础那段是 `html:not([data-glass='1']) .rg-tele::before`，玻璃态不匹配，
+ * 整个伪元素会一起消失（实测 beforeBg 就是 none），所以不是只换一张图。
+ */
+html[data-glass='1'] .rg-tele {
+  background-image:
+    linear-gradient(180deg, rgb(var(--c-accent) / 0.085) 0%, rgb(var(--c-accent) / 0.017) 42%, transparent 100%);
+}
+html.dark[data-glass='1'] .rg-tele,
+html[data-theme='midnight'][data-glass='1'] .rg-tele,
+html[data-theme='forest'][data-glass='1'] .rg-tele,
+html[data-theme='nord'][data-glass='1'] .rg-tele {
+  background-image:
+    linear-gradient(180deg, rgb(var(--c-accent) / 0.14) 0%, rgb(var(--c-accent) / 0.035) 46%, transparent 100%);
+}
+html[data-glass='1'] .rg-tele::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 1px;
+  border-radius: 12px 12px 0 0;
+  background-image: linear-gradient(90deg,
+      transparent 0%,
+      rgb(var(--c-accent) / 0.48) 22%,
+      rgb(var(--c-accent) / 0.26) 56%,
+      transparent 100%);
+  pointer-events: none;
+}
+html[data-glass='1'] .rg-tele.rg-tele-off {
+  background-image:
+    linear-gradient(180deg, rgb(245 158 11 / 0.085) 0%, rgb(245 158 11 / 0.017) 44%, transparent 100%);
+}
+html.dark[data-glass='1'] .rg-tele.rg-tele-off,
+html[data-theme='midnight'][data-glass='1'] .rg-tele.rg-tele-off,
+html[data-theme='forest'][data-glass='1'] .rg-tele.rg-tele-off,
+html[data-theme='nord'][data-glass='1'] .rg-tele.rg-tele-off {
+  background-image:
+    linear-gradient(180deg, rgb(245 158 11 / 0.14) 0%, rgb(245 158 11 / 0.035) 48%, transparent 100%);
+}
+html[data-glass='1'] .rg-tele.rg-tele-off::before {
+  background-image: linear-gradient(90deg,
+      transparent 0%,
+      rgb(245 158 11 / 0.55) 22%,
+      rgb(245 158 11 / 0.24) 56%,
       transparent 100%);
 }
 
