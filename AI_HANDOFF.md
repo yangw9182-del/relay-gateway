@@ -27902,6 +27902,138 @@ npm run build      7.74s
   这不是「改动没生效」，恰恰是「改的就是一个零字节的东西」。判断改动有没有落地要看
   源码与 `tsc`，不能只看 build 尺寸。
 
+### 4.222 锁定布局后键盘手柄毫无变化 —— 看得见却按不动
+
+§4.191 把每张模块卡头上的抓手图标（`GripVertical`）升级成了真正的键盘入口：
+聚焦后方向键移动卡片、`Shift` + 方向键改尺寸。当时也顺手把禁用语义写全了 ——
+`ModuleShell.tsx` L169-170 在布局锁定时给按钮挂上 `data-disabled="1"` 和
+`aria-disabled`：
+
+```
+data-disabled={scope.locked ? '1' : undefined}
+aria-disabled={scope.locked || undefined}
+```
+
+但**没有任何样式消费这两个属性**。
+
+#### 4.222.1 缺陷实测
+
+翻了两个样式来源 —— `desktop/src/index.css`（全仓唯一的 `.css` 文件）和
+`pages/Overview.tsx` 内嵌的 `<style>` 块（`.rg-dash` 族全部规则都在这里）——
+`[data-disabled]` 与 `[aria-disabled]` 选择器**各零条**。全仓唯一命中的是
+`index.css` L455 与 L1860 的按下缩放入口：
+
+```
+:where(button:not(:disabled):not([aria-disabled='true']) ...)
+```
+
+也就是说，这个属性被读到过，而且只被用来「排除」—— 排除出按下缩小的规则。
+
+于是锁住布局后，13 个 `.rg-grip`（首页每张卡一个）表现是：
+
+| | 解锁态 | 锁定态（改前） |
+|---|---|---|
+| `data-disabled` | `null` | `1` |
+| computed color | `rgba(82,96,116,0.35)` | **同样 0.35** |
+| hover | `bg-elevated` + `text-ink` 亮起 | **照样亮起** |
+| cursor | 继承卡头的 `cursor-grab` | **同样 grab** |
+| 方向键 | 移动卡片 | **静默无反应** |
+
+`Overview.tsx` L1381 的 `nudge()` 在 `dash.locked` 时直接 `return`，连提示都没有。
+视觉上完全活、hover 有反馈、按下却什么都不发生。
+
+#### 4.222.2 为什么这归到「交互没体现」
+
+这不是美化问题。RGL 的 `dragConfig` / `resizeConfig` 只监听 `mousedown` /
+`touchstart`，**键盘用户操作卡片就只有这一个入口**（这正是 §4.191 把它做成
+`<button>` 的原因）。它的锁定态看不见，键盘用户就无法区分「布局锁了」和
+「这软件的键盘支持是坏的」。
+
+同时它也是「有控件、没反馈、不敢按」的典型：`.rg-grip` 自己没写 `cursor`
+（靠父 `<header>` 的 `cursor-grab` 继承），锁定后连`not-allowed` 都没有，
+鼠标停上去也没有任何信号。
+
+#### 4.222.3 修法：只补视觉，不动几何
+
+在 `pages/Overview.tsx` 内嵌 `<style>` 里、`.rg-dash .kpi-bars > div + div`
+之后、「首屏入场」关键帧之前，新增两条：
+
+```css
+.rg-dash .rg-grip[data-disabled='1'] {
+  cursor: not-allowed;
+  color: rgb(var(--c-muted) / 0.2);
+}
+.rg-dash .rg-grip[data-disabled='1']:hover {
+  background-color: transparent;
+  color: rgb(var(--c-muted) / 0.2);
+}
+```
+
+只改颜色和光标。`18×18` 的按钮盒子、`13px` 图标、`5px` 圆角全部保持解锁态原样
+—— 锁 / 解锁之间的宽高实测完全一致。
+
+`--c-muted` 在八套主题块里都有定义（全文件 19 处），`rgb(var(--c-muted) / 0.2)`
+是合法的三元组 + alpha 写法；当前 graphite 主题 `--c-muted: 82 96 116`，
+0.2 → `rgba(82, 96, 116, 0.2)`，与实测吻合。
+
+#### 4.222.4 两个刻意不做的选择
+
+**不加 `pointer-events: none`，也不加 `disabled` 属性。** 两者都会把元素从无障碍
+树里摘掉，而这个按钮的 `aria-label`（「调整「核心指标」位置与大小：方向键移动，
+Shift+方向键改尺寸」）是读屏用户唯一能听到「这东西能干什么」的地方。它必须留在
+Tab 顺序里，名字才念得出来。
+
+**`:hover` 那条显式写出来，不靠属性选择器单独扛。** 注入 `<style>` 里的未分层
+规则今天确实压过 utility 层 —— 但靠的是**级联顺序**，不是文本里的 `@layer`
+（Tailwind v3 会把 `@layer` 展开成扁平顺序，构建产物里根本找不到 layer 标记）。
+显式写一条，将来谁把这段挪进 `@layer` 也不会被 `hover:bg-elevated` 反压。
+
+#### 4.222.5 复测
+
+缓存清理后重载，首页 13 个 `.rg-grip` 逐个数：
+
+```
+解锁态  data-disabled=null  color rgba(82,96,116,0.35)  cursor pointer      18×18  tabIndex 0
+锁定态  data-disabled=1     color rgba(82,96,116,0.20)  cursor not-allowed  18×18  tabIndex 0
+```
+
+`aria-label` 两端一字不差；工具栏锁定按钮的 `title` 仍在
+「锁定布局（防止误碰）」/「解锁布局（可拖拽/缩放）」之间正确切换。
+CSSOM 里确认两条新规则都已进表。探针最后点回解锁态，网格保持未锁。
+
+#### 4.222.6 门禁
+
+```
+npx tsc --noEmit   exit 0
+chkcss.py          3257 行 / 158745 B / braces 301=301（未动 index.css）
+chkbt.py           css block 77 .. 990   issues 0   total 1963 行   （改前 77..963 / 1936）
+npm run build      8.81s
+                   CSS index-Bj_5MCxO.css 102.03 kB（hash 未变，改的是内嵌样式）
+                   JS  index-CSNNsd41.js 419.88 kB（旧 418.87，涨的 1 kB 是内嵌注释）
+```
+
+`chkbt.py` 的基线自此变为 **css block 77..990 / issues 0 / 1963 行**。
+
+#### 4.222.7 踩坑
+
+- **属性写全了不等于样式接上了。** `data-disabled` / `aria-disabled` 是标准禁用
+  语义，代码里写着就让人以为状态「已经处理」。但真正让用户看见的是 CSS，
+  两个属性名在样式表里一次都没出现，等于白写。以后凡是往 DOM 上加状态属性，
+  都该顺手 grep 一遍有没有消费方。
+
+- **只被用来「排除」的属性最容易被忽略。** 这里 `aria-disabled` 唯一一次出现
+  在 `:not([aria-disabled='true'])` 里 —— 它在工作，只是干的是「不参与按下缩放」，
+  而不是「表示不可用」。这种「存在但语义反向」的命中，比完全不出现更误导。
+
+- **Tailwind v3 的产物没有 `@layer`。** `index.css` L1-3 写着
+  `@tailwind base/components/utilities`，但 `dist/assets/*.css` 里搜不到任何
+  layer 标记。所以「未分层规则压过工具类」在运行时成立，在源码文本里不成立 ——
+  判断优先级只能靠实际级联顺序，不能靠搜 `@layer`。
+
+- **往内嵌模板串里插 CSS 时，别把紧邻的小标题一起吞掉。** 这次插入位置正好在
+  `/* —— 首屏入场：卡片按顺序依次浮起 —— */` 之前，第一次编辑把那行小标题删了，
+  后来补回。这类「注释块 + 小标题」的段落边界，改完一定要回读一眼。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
