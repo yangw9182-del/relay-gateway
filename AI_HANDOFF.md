@@ -29831,6 +29831,193 @@ npm run build      11.85s
 
 改动文件两个：`desktop/src/index.css`（+39 行）与 `desktop/src/components/Sidebar.tsx`（+1 个类名）。
 
+### 4.234 悬停就冒的左右蓝条与常驻 ⠿ 把手 —— 把脚手架收进交互态
+
+#### 4.234.1 两个被用户点名的常驻可见物
+
+「在正常显示的时候，把那个可以左右拖动的那个显示的关了，不然很碍眼」——这句话背后其实是两样东西，都在首页 14 块栅格里，都在「正常显示」（不拖也不缩）时可见。
+
+**第一件：卡片左右两边中点那根竖蓝条。**
+
+`.rg-dash .react-grid-item` 一共 14 块，每块挂 8 个 react-resizable 手柄，共 112 个。手柄盒子本身是透明的：
+
+```css
+.rg-dash .react-grid-item > .react-resizable-handle {
+  position: absolute;
+  width: 22px;
+  height: 22px;
+  opacity: 0;
+  transition: opacity 140ms ease;
+  z-index: 5;
+}
+```
+
+看起来「父盒子 opacity 0，所以什么也看不见」。但 §4.149 把四边中点的手柄从 RGL 默认的斜三角改成了**短亮条**，亮条画在 `::after` 上、用的是 accent 蓝：
+
+```css
+.rg-dash .react-grid-item > .react-resizable-handle-e::after,
+.rg-dash .react-grid-item > .react-resizable-handle-w::after {
+  top: 50%;
+  width: 3px;
+  height: 26px;
+  margin-top: -13px;
+  background: rgb(var(--c-accent) / 0.75);
+}
+```
+
+父盒 opacity 确实会连带子伪元素一起透明，所以这本身不是 bug。问题在于**父盒的 opacity 由 hover 驱动**：
+
+```css
+.rg-dash .react-grid-item:hover > .react-resizable-handle { opacity: 1; }
+```
+
+于是鼠标扫过栅格时，经过的每一张卡都会把 8 个手柄一起点亮，其中左右两边各爆出一根 3×26 的竖蓝条。14 张卡铺满两屏，滚一遍页面就是二十几根蓝条此起彼伏。**这既不是「拖」也不是「缩」，纯粹是鼠标路过的副产品**，而它看起来像某种「可拖动」的提示——所以读起来「很碍眼」。
+
+**第二件：模块头左侧常驻的 ⠿ 点阵把手。**
+
+`ModuleShell.tsx` 的头部第一行最左边是 `<GripVertical size={13} />`，13×13 的六点阵图标，颜色 `text-muted/35`（graphite 下等价 `rgba(82,96,116,0.35)`），**没有任何 hover 依赖，从头到尾都在**。全站 13 个 `.rg-grip`（首页 14 块里 13 块用 `ModuleShell`，hero 卡自己写头）。
+
+这一件每天都在，读起来更像「这是不是多画了个装饰」。它和 §4.127 处理过的铅笔按钮是同一类东西：**编辑期的脚手架**。铅笔当时已经收成 `opacity-0 … group-hover:opacity-100`，把手却漏了。
+
+#### 4.234.2 为什么保留四角、也保留命中区
+
+改动只碰「可见性」，**一个像素的命中区都没动**。
+
+- **四角 12×12 的小三角保留常驻**（hover 时显形、`rgb(var(--c-muted) / 0.55)`）。四角不在边的中点上，不会在卡片边缘形成一根横贯的亮线；它们只是四个很小的角标，且只有鼠标真的压到角上才亮。用户抱怨的是「左右拖动」的那根，不是四角。
+- **§4.149 的 12px 截面命中区全部保留**：四角 12×12、n/s 26×12（`margin-left: -13px`）、e/w 12×26（`margin-top: -13px`）。这条尺寸是量出来的——22×22 的原尺寸在首页会吃掉内容、实测 7 处重叠（核心指标卡右下角的 StatCard 点了不跳而是进缩放），收成 12px 截面后重叠降到 1.2×26、落在卡内边距里。改可见性不能顺手改这条。
+- **四边中点手柄的 `transform: none` 也保留**（`Overview.tsx` L202-215 原位置）。RGL 给 n/e/s/w 转了 45/135/225/315 度，是给斜三角用的；换成亮条后必须显式抹掉旋转，否则 26px 的条会斜甩出去——那才是真正「看着很别扭」的形态。
+
+一句话：**亮条从「hover 就亮」改成「只在真在缩放时亮」，能力与几何全不动。**
+
+#### 4.234.3 亮条修法
+
+亮条是伪元素，没法「只关左边不关右边」，也没法给伪元素单独加 hover 依赖（`::after` 不能带 `:hover` 以外的状态判断，而它需要的判断是**跨父元素的 `.resizing`**）。所以做法是让亮条自己带一层 opacity，由父级状态决定：
+
+```css
+.rg-dash .react-grid-item > .react-resizable-handle-n::after,
+.rg-dash .react-grid-item > .react-resizable-handle-s::after,
+.rg-dash .react-grid-item > .react-resizable-handle-e::after,
+.rg-dash .react-grid-item > .react-resizable-handle-w::after {
+  opacity: 0;
+  transition: opacity 140ms ease;
+}
+```
+
+然后在缩放态把它点亮，**两个类名都写**（RGL 2.4 用的是 `resizing`，legacy 用 `react-resizable-resizing`；这一对在本文件里已经出现三次，§4.232 的收尾阴影也踩过同一个坑）：
+
+```css
+.rg-dash .react-grid-item.resizing > .react-resizable-handle-n::after,
+…
+.rg-dash .react-grid-item.react-resizable-resizing > .react-resizable-handle-w::after {
+  opacity: 1;
+}
+```
+
+（实际写成 8 条独立选择器，n/s/e/w × 两个类名。用逗号并成 2 条也行，但 8 条各自完整、改一条不影响其他，符合本文件一贯的写法。）
+
+**四态门控**按既有约定补齐——`transition` 在省电与关动效下必须是 `none`：
+
+```css
+html[data-power-save='1'] .rg-dash .react-grid-item > .react-resizable-handle-n::after,
+…（8 条，ps1 与 fx=off 各一套）
+html[data-fx='off'] … {
+  transition: none;
+}
+```
+
+`data-reduce-motion='1'` 不单独写：全局 `html[data-reduce-motion='1'] * { transition-duration: 0.001ms !important }` 已经把它压成 `1e-06s`，与 §4.233 的处理一致。`data-hidden='1'` 也不写，理由同前（无观察者，且 hidden 族只暂停 animation）。
+
+**为什么 hover 时亮条不亮，视觉上也不会「少了什么」**：hover 已由卡片自身的抬升 + 阴影 + accent 描边表达（§4.229 那套），那是整块卡片的反馈，比边上一根 3px 的条强得多。亮条的唯一职责是「告诉你现在正在从这条边缩放」，它只该在缩放时出现。
+
+#### 4.234.4 ⠿ 把手修法
+
+对齐 §4.127 铅笔按钮的既有约定，把把手从「常驻」改成「悬停或键盘聚焦时显形」：
+
+- 有 scope 的按钮版（`ModuleShell.tsx` L173）在 `text-muted/35` 后补 `opacity-0`，在 `focus-visible:text-ink` 后补 `focus-visible:opacity-100`，末尾补 `group-hover:opacity-100`；
+- 无 scope 的裸图标版（L180）补 `opacity-0` 与 `group-hover:opacity-100`。
+
+三个约束：
+
+1. **占位不变**。`h-[18px] w-[18px]` 的盒子还在、`opacity` 只管可见性，所以标题不会被「把手突然出现」推一下。这和铅笔按钮的改法完全同源。
+2. **键盘可达性不破**。§4.191 把把手从装饰图标改成了可聚焦按钮，方向键移动 / Shift+方向键改尺寸全靠它。`focus-visible:opacity-100` 保证 Tab 到它时一定可见 —— 否则就是「聚焦到一个完全看不见的东西」，那正是 §4.127 注释里点名要避免的形态。
+3. **锁定态不变**。`data-disabled` / `aria-disabled` 由 `scope.locked` 驱动，`Overview.tsx` L1027-1034 的 `rg-grip[data-disabled='1']` 规则（`cursor: not-allowed` + `color: muted/0.2`）原样保留。
+
+**为什么不能干脆删掉把手**：它是键盘用户唯一的布局入口。鼠标有「按住头部整条拖动」，键盘没有——删掉图标就等于删掉这个能力。收进 hover 态是「不碍眼」与「可达」之间唯一的两全解。
+
+#### 4.234.5 验收
+
+`reload({ignoreCache: true})` 两次（Vite dev 缓存顽固），在「运行概览」默认 14 块上量：
+
+```
+base（第 1 块）
+  e/w  12×26  ::after opacity 0   background rgba(2,132,199,0.75)   transition opacity 0.14s
+  n    26×12  ::after opacity 0
+  ne   12×12  ::after opacity 1   background rgba(0,0,0,0)          transition all 0s
+                                    ← 四角小三角保留，不在边中点
+
+给该块加 .resizing，await 350ms（必须等过渡走完，同轮同步读会读到 t0）
+  e/w  ::after opacity 1
+
+摘掉 .resizing，await 300ms
+  e    ::after opacity 0
+
+hover 替身（把 CSSOM 里所有 :hover 递归替换成 .rg-hover-x，含 @media 内）
+  该块加 .rg-hover-x → handle 盒子 opacity 1，但 ::after opacity 仍 0
+  ← 关键：hover 不再冒蓝条，而「手柄被点亮」这件事本身还在
+
+.grip
+  base          opacity 0（13 个 .rg-grip 全部）
+  section 加 hover 替身 → opacity 1（第 1 块那个是 BUTTON，aria-label 带卡片标题）
+
+四态（边中亮条 ::after）
+  base   0.14s · op 0
+  ps1    0s    · op 0
+  fxoff  0s    · op 0
+  rm1    1e-06s· op 0
+  reset  0.14s · op 0        ← 拨回后立刻恢复，门控纯声明式
+```
+
+收尾 `reload` 后：`{ t:'graphite', d:false, g:'0', fx:'on', ps:'0', rm:'0', hid:'0' }`，`.rg-dash .react-grid-item` 14 个，`.rg-grip` 13 个，`hoverX` 0、探针 0 —— 无残留，停在「运行概览」。
+
+**缩放能力实测未变**：`.resizing` 下亮条回到 1，说明「正在缩放」的视觉反馈完整保留；12px 命中区尺寸逐项与改动前一致（四角 12×12 / n,s 26×12 / e,w 12×26）。
+
+#### 4.234.6 门禁
+
+```
+npx tsc --noEmit   exit 0
+chkbt.py           css block lines 77 .. 1098   issues 0   total lines 2071
+                   （原 77..1053 / 2026 —— Overview.tsx +45 行，范围随之变化，已重记）
+chkcss.py          lines 3805   bytes 190660   open braces 334 = close braces 334
+                   unclosed comments 0   max depth>3 lines 0
+                   （index.css 一个字节没动，基线完全不变）
+npm run build      8.42s
+                   JS  index-Duvv9yYl.js  424.97 kB（gzip 133.48）
+                   旧 index-CBmmP5gR.js   422.59 kB / 132.85  → +2.38 kB
+                   增长来自：内嵌 style 新增约 45 行文本（含中文注释）+ 两个组件新用到的
+                   utility 类（focus-visible:opacity-100 / group-hover:opacity-100）
+                   CSS index-DB7SZ-Kr.css 108.32 kB（gzip 19.04）—— hash 与大小完全不变
+                   因为 index.css 没改，内嵌 style 走的是 JS chunk
+                   react 0.06 / icons 42.51 / grid 211.66 / charts 449.09 均不变
+```
+
+改动文件两个：`desktop/src/pages/Overview.tsx`（+45 行，全在内嵌 style）与 `desktop/src/components/overview/ModuleShell.tsx`（行数不变，只改 className）。
+
+#### 4.234.7 这一节在用户七项需求里的位置
+
+用户这一轮提了七件事，这一节只完成第一件：
+
+| # | 需求 | 状态 |
+| --- | --- | --- |
+| 1 | 正常显示时关掉「可以左右拖动」的显示 | **本节完成**（边中蓝条收进 resizing 态 + ⠿ 收进 hover 态） |
+| 2 | 组件库有没有接入、正不正常 | 待办：逐项核对 `desktop/package.json` 与实际 import |
+| 3 | 上游更新好不好合并 | 待办：`upstream/PINS.json` 两条上游（trae_work_assistant / magpie），需走 REST 比对而不是 `--fetch` |
+| 4 | 喜鹊（magpie）插件能不能兼容接入 | 待办：评估分层移植方案 |
+| 5 | 软件所有功能正不正常，要有真实验证数据 | 待办：网关需起服务后逐页实测，不能只读代码 |
+| 6 | 反代接入能不能正常接入（代码验证） | 待办：读 `gw-api/src/https_mitm.rs` 等 |
+| 7 | 反代接入会不会被封号（代码验证） | 待办：同上 |
+
+之所以先做第 1 项：它是七项里唯一「用户已经看见并明确说不舒服」的，且改动面最小（两个文件、全是可见性）、零功能风险。后六项需要更多取证，放在后面按序做。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
