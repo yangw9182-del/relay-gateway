@@ -4852,6 +4852,9 @@ pub async fn sys_status(State(ctx): State<Ctx>, headers: HeaderMap) -> Response 
         "autostart": crate::sys_utils::get_autostart_status(),
         "awake": crate::sys_utils::is_awake_guard_enabled(),
         "version": env!("CARGO_PKG_VERSION"),
+        // §4.236：代理客户端构建失败被迫直连的次数。非零说明有账号的出口 IP
+        // 实际是本机 IP（上游会看到真实来源），应当去「代理出口池」检查该代理地址。
+        "proxy_fallback_direct": ctx.http.fallback_direct_count(),
     }))
     .into_response()
 }

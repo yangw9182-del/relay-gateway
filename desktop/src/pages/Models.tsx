@@ -216,7 +216,7 @@ export function ModelsPage({
                           <button
                             type="button"
                             onClick={() => copyModel(id)}
-                            className="group inline-flex min-w-0 items-center gap-1.5 font-mono font-semibold text-ink hover:text-sky-500"
+                            className="rg-hit24 group inline-flex min-w-0 items-center gap-1.5 font-mono font-semibold text-ink hover:text-sky-500"
                           >
                             <span className="truncate" title={id}>
                               {id}

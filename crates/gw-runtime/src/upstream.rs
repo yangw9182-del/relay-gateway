@@ -10,6 +10,7 @@
 //!    死站不占着连接白等。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -39,6 +40,10 @@ const PROXY_CLIENT_MAX: usize = 128;
 pub struct HttpPool {
     direct: Arc<reqwest::Client>,
     by_proxy: RwLock<HashMap<String, Arc<reqwest::Client>>>,
+    /// §4.236：代理 URL 非法/构建失败时被迫回退直连的累计次数。
+    /// 回退本身保留（不能把整条请求打挂），但这意味着本机出口 IP 会暴露给上游，
+    /// 必须可观测——之前只有一条 warn 日志，用户和 `/api/sys/status` 都看不见。
+    fallback_direct: AtomicU64,
 }
 
 impl HttpPool {
@@ -46,7 +51,13 @@ impl HttpPool {
         Ok(Self {
             direct: Arc::new(build_client(None)?),
             by_proxy: RwLock::new(HashMap::new()),
+            fallback_direct: AtomicU64::new(0),
         })
+    }
+
+    /// 代理构建失败、被迫走直连的累计次数（启动以来）。
+    pub fn fallback_direct_count(&self) -> u64 {
+        self.fallback_direct.load(Ordering::Relaxed)
     }
 
     /// 取该代理对应的客户端；`None`/空 为直连。
@@ -58,7 +69,8 @@ impl HttpPool {
                     return c.clone();
                 }
                 let c = Arc::new(build_client(Some(p)).unwrap_or_else(|e| {
-                    tracing::warn!(proxy = %p, error = %e, "代理客户端构建失败，回退直连");
+                    self.fallback_direct.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(proxy = %p, error = %e, "代理客户端构建失败，回退直连（本机出口 IP 将暴露给上游）");
                     build_client(None).expect("直连客户端必然可建")
                 }));
                 {
@@ -645,6 +657,18 @@ mod tests {
         let v: serde_json::Value =
             serde_json::from_str(r#"{"success":false,"message":"生成失败"}"#).unwrap();
         assert!(json_error_kind(&v).is_some());
+    }
+
+    #[test]
+    fn proxy_build_failure_falls_back_and_is_counted() {
+        let pool = HttpPool::new().expect("direct client");
+        assert_eq!(pool.fallback_direct_count(), 0, "new pool starts at zero");
+        // 非法代理 URL（无 scheme/主机）→ build_client(Some) 返回 Err → 回退直连并计数。
+        let _c = pool.client(Some("not a valid proxy url"));
+        assert_eq!(pool.fallback_direct_count(), 1, "fallback must be observable");
+        // 合法直连请求不增加计数。
+        let _d = pool.client(None);
+        assert_eq!(pool.fallback_direct_count(), 1);
     }
 
     #[test]

@@ -764,7 +764,7 @@ export function SettingsPage({
                         key={n.name}
                         type="button"
                         title={n.desc}
-                        className="btn-apple-ghost px-1.5 py-0.5 font-mono text-[10.5px] text-muted"
+                        className="rg-hit24 btn-apple-ghost px-1.5 py-0.5 font-mono text-[10.5px] text-muted"
                         onClick={() => setVName(n.name)}
                       >
                         {n.name}
