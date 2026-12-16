@@ -2482,6 +2482,92 @@ html.dark[data-glass='1']
     0 0 0 1px rgb(var(--c-accent) / 0.05);
 }
 
+/**
+ * §4.229 亮色主题下卡片「抬起来但不加深阴影」。
+ *
+ * 全站卡片悬停有三件事同时发生（L1642）：位移 -4px、缩放 1.005、边框换 accent、
+ * box-shadow 加深一档。前三条在亮色主题里都生效，唯独阴影不生效 —— 实测
+ * 账号运维页第一张卡真实 hover 后的 computed box-shadow 与静止态**逐字节相同**
+ * （仍是 §4.141 那套 `inset 0.9 / 15 23 42 0.055 / 15 23 42 0.16`）。
+ *
+ * 原因不是 media query，也不是 data-fx 开关（实测 `(hover: hover)` 与
+ * `(pointer: fine)` 都是 true）。是特异性打平后**源码顺序**决定的：
+ *
+ *   html[data-fx='on'] .apple-card:hover:not(.fx-layer *)
+ *     = html(0,0,1) + [data-fx](0,1,0) + .apple-card(0,1,0) + :hover(0,1,0)
+ *       + :not(.fx-layer *)(0,1,0)                       = (0,4,1)   在 L1642
+ *
+ *   html:not([data-glass='1']):not(.dark)
+ *     .apple-card:not(.rg-hero-card):not(:where(.apple-card .apple-card))
+ *     = html(0,0,1) + 两个 :not 属性/类(0,2,0) + .apple-card(0,1,0)
+ *       + :not(.rg-hero-card)(0,1,0) + :not(:where(...))(0,0,0) = (0,4,1)   在 L2426
+ *
+ * 两条都是 (0,4,1)，L2426 在后 → 静止阴影压住 hover 阴影。`border-color` /
+ * `translate` / `scale` 没有被这些静态规则声明，所以照常生效。观感于是变成
+ * 「卡片浮起来了、边框亮了，影子一点没动」—— 比完全不做悬停更假。
+ *
+ * 暗色主题一直没这个毛病，因为暗色 hover 规则（L1653）带了 `.dark` 一档，
+ * 是 (0,5,1)，高于 §4.94(0,3,1) 与 §4.228 暗色(0,3,1)。玻璃态亮色则被 §4.228
+ * 一并压住（(0,4,1)，L2468 更后）。所以这里只补亮色两条，暗色不动。
+ *
+ * 抬到 (0,7,1)：`html:not(.dark):not([data-glass='1'])[data-fx='on']` 给 3 个类，
+ * 主体给 `.apple-card:hover` + `:not(.fx-layer *)`(0,1,0) + `:not(.rg-hero-card)`(0,1,0)
+ * = 4 个类，合计 (0,7,1)，稳定压过 (0,4,1)，也不再依赖源码顺序。
+ *
+ * `:not(.fx-layer *)` 必须带 —— 首页 14 张卡全在 `.fx-layer` 里，靠
+ * `.fx-hoverLift` 那套带 accent 外圈的阴影（L1492/L1500）工作。少了这个排除，
+ * 首页的卡会被这条规则抢掉，丢掉 accent 薄雾。
+ *
+ * 数值沿用 L1646 的结构（远影 + 近影两层），把纯黑换成亮色一贯的 slate
+ * `15 23 42`（同 §4.141/§4.228：纯黑在亮色画布上偏脏），并**保留 1px 内高光**
+ * —— 否则卡被抬起来反而比静止时更平。alpha 比原纯黑版略收，因为 slate 本身
+ * 更沉；仍明显强于静止态（远影 0.16 → 0.26 / 0.14 → 0.24）。
+ */
+@media (hover: hover) {
+  html:not(.dark):not([data-glass='1'])[data-fx='on']
+    .apple-card:hover:not(.fx-layer *):not(.rg-hero-card):not(:where(.apple-card .apple-card)) {
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 0.9),
+      0 18px 40px -18px rgb(15 23 42 / 0.26),
+      0 4px 12px -4px rgb(15 23 42 / 0.1);
+  }
+
+  html:not(.dark)[data-glass='1'][data-fx='on']
+    .apple-card:hover:not(.fx-layer *):not(.rg-hero-card):not(:where(.apple-card .apple-card)) {
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 0.62),
+      0 20px 44px -18px rgb(15 23 42 / 0.24),
+      0 4px 12px -4px rgb(15 23 42 / 0.09);
+  }
+}
+
+/* 首页（运行概览）的卡片走的是另一套悬停：`.fx-hoverLift:hover .fx-body .apple-card`
+   （L1492 / L1500）。那一条的特异性只有 (0,4,0)，而 §4.141 的亮色静止阴影
+   （L2426）是 (0,4,1)，且源码更靠后 —— 于是首页卡片被指针吸起 6px、放大到
+   1.008（`.fx-body` 上的 translate/scale 照常生效），**阴影却仍然停在静止态**。
+   这跟非首页那批卡是同一个病根，只是原来被「首页交给 fx-hoverLift」这句话
+   盖过去了。玻璃态同理被 §4.228 的亮色规则压住。
+   暗色首页不受影响：`html.dark .fx-hoverLift:hover …` 是 (0,5,0)，
+   类数比 §4.94 的 (0,4,1) 多一档，赢。
+
+   这里把两条原值原样抬到 (0,6,1) —— 首页的悬停阴影是**纯黑**（0.5 / 0.22），
+   与非首页那套 slate 不同，属于 §4.73 有意为 370px 高卡做的重影，不要替换。
+   玻璃态各收一档（0.5→0.46、0.22→0.2）：半透卡底下已经透出画布，
+   同样黑度会比不透明卡更闷。 */
+@media (hover: hover) {
+  html:not(.dark):not([data-glass='1']) .fx-hoverLift:hover .fx-body .apple-card {
+    box-shadow:
+      0 22px 48px -20px rgba(0, 0, 0, 0.5),
+      0 6px 16px -8px rgba(0, 0, 0, 0.22);
+  }
+
+  html:not(.dark)[data-glass='1'] .fx-hoverLift:hover .fx-body .apple-card {
+    box-shadow:
+      0 22px 48px -20px rgba(0, 0, 0, 0.46),
+      0 6px 16px -8px rgba(0, 0, 0, 0.2);
+  }
+}
+
 /* §4.74 Hero 是整页的视觉焦点：唯一带极光、唯一承载「服务运行中」主状态。
    之前它和普通卡片共用同一套 1px 灰边 + soft 阴影，焦点被 13 张白卡平均掉了。
    给它的边框掺一点 accent、阴影往外扩一圈淡光（不改变布局尺寸），
