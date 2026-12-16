@@ -901,6 +901,33 @@ function useGridStyles() {
 .rg-dash .kpi-bars > div + div {
   margin-top: 0;
 }
+
+/* —— 锁定态的手柄必须看得出「按不动」 ——
+   §4.191 把「图标」升级成了键盘入口：聚焦后方向键移动、Shift+方向键改尺寸。
+   但它同时也是**唯一**能键盘操作卡片的东西，锁定时 ModuleShell 只写了
+   data-disabled="1" / aria-disabled="true" 两个属性，全仓没有任何一条
+   [data-disabled] / [aria-disabled] 选择器 —— 于是锁住布局后：
+     视觉上 颜色仍是 text-muted/35，hover 照样 bg-elevated + text-ink 亮起来；
+     行为上 scope.nudge 在 dash.locked 时直接 return，按键毫无反应。
+   看上去完全可点、按下去却什么都不发生 —— 正是「交互没体现」那一类。
+   这里只补视觉（cursor + 两档颜色），不动任何几何：18x18 的按钮盒子、
+   图标 13px、圆角 5px 全部保持解锁态原样，锁/解锁之间的宽高实测不变。
+   下面两条都写在 @layer 之外（本段 CSS 是 <style> 直接注入的），未分层规则
+   天然压过 @layer utilities 里的 hover:bg-elevated / hover:text-ink，所以锁定
+   之后连 hover 也不会再亮起来；:hover 那条是显式兜底，免得将来有人把这两条
+   挪进 @layer 时被工具类反压。 */
+.rg-dash .rg-grip[data-disabled='1'] {
+  cursor: not-allowed;
+  color: rgb(var(--c-muted) / 0.2);
+}
+.rg-dash .rg-grip[data-disabled='1']:hover {
+  background-color: transparent;
+  color: rgb(var(--c-muted) / 0.2);
+}
+/* 键盘用户仍要能聚焦到它（Tab 顺序里它还在），所以不写 pointer-events: none，
+   也不用 disabled 属性 —— 那样会把可聚焦元素从无障碍树里摘掉，
+   读屏反而听不到「调整某某位置与大小」这个名字。 */
+
 /* —— 首屏入场：卡片按顺序依次浮起 ——
    之前默认动效里没有任何一次性的「入场」表现，用户打开首页时静态一片，
    自然觉得「动效根本没体现出来」。这里只跑一次（animation 不带 infinite），
