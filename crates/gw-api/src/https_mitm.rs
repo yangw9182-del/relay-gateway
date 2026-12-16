@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
+use rcgen::{BasicConstraints, Certificate, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -120,13 +120,18 @@ impl HttpsMitmManager {
         forward_http_target: String,
     ) -> Result<HttpsMitmStatus, String> {
         self.stop();
-        let (_ca_crt, _ca_key) = self.ensure_ca()?;
-        // 为 localhost / 127.0.0.1 生成即时叶子证书并挂载 rustls ServerConfig
+        let (_ca_crt, ca_key_path) = self.ensure_ca()?;
+        // 为 localhost / 127.0.0.1 生成即时叶子证书并挂载 rustls ServerConfig。
+        // §4.235：旧实现把 ensure_ca() 返回值丢弃、叶子用 self_signed 自签 ——
+        // 即便用户导入 CA，叶子也不在 CA 链下（链校验失败）。现在必须用 CA 私钥
+        // 签叶子，issuer 的 DN 与 ensure_ca() 里建的 CA 完全一致。
         let mut leaf_params = CertificateParams::new(vec!["localhost".into(), "127.0.0.1".into()])
             .map_err(|e| e.to_string())?;
         leaf_params.distinguished_name.push(DnType::CommonName, "RelayGateway HTTPS Endpoint");
         let kp = KeyPair::generate().map_err(|e| e.to_string())?;
-        let cert = leaf_params.self_signed(&kp).map_err(|e| e.to_string())?;
+        let ca_key_pem = std::fs::read_to_string(&ca_key_path)
+            .map_err(|e| format!("读取 CA 私钥 {} 失败: {e}", ca_key_path.display()))?;
+        let cert = sign_leaf_with_ca(&leaf_params, &kp, &ca_key_pem)?;
 
         let cert_der = CertificateDer::from(cert.der().to_vec());
         let key_der = PrivateKeyDer::try_from(kp.serialize_der()).map_err(|e| e.to_string())?;
@@ -220,6 +225,24 @@ impl HttpsMitmManager {
     }
 }
 
+/// 用 CA 私钥给叶子参数签证书（issuer DN 必须与 `ensure_ca()` 生成的 Root CA 一致，
+/// 否则链校验时 issuer 对不上）。返回的叶子证书可直接放进 rustls ServerConfig。
+fn sign_leaf_with_ca(
+    leaf_params: &CertificateParams,
+    leaf_key: &KeyPair,
+    ca_key_pem: &str,
+) -> Result<Certificate, String> {
+    let ca_key = KeyPair::from_pem(ca_key_pem).map_err(|e| format!("解析 CA 私钥失败: {e}"))?;
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.distinguished_name.push(DnType::CommonName, "RelayGateway Local Root CA");
+    ca_params.distinguished_name.push(DnType::OrganizationName, "RelayGateway");
+    let issuer = Issuer::new(ca_params, ca_key);
+    leaf_params
+        .signed_by(leaf_key, &issuer)
+        .map_err(|e| format!("用 CA 签发叶子证书失败: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,6 +255,23 @@ mod tests {
         assert!(!mgr.status().running);
         let (crt, key) = mgr.ensure_ca().unwrap();
         assert!(crt.is_file() && key.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leaf_is_signed_by_ca_key_not_self_signed() {
+        let dir = std::env::temp_dir().join("gw_ca_leaf_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mgr = HttpsMitmManager::new_stopped(&dir);
+        let (_crt, key) = mgr.ensure_ca().unwrap();
+        let ca_pem = std::fs::read_to_string(&key).unwrap();
+        let leaf_params = CertificateParams::new(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
+        let leaf_kp = KeyPair::generate().unwrap();
+        let leaf = sign_leaf_with_ca(&leaf_params, &leaf_kp, &ca_pem).unwrap();
+        let leaf_pem = leaf.pem();
+        assert!(leaf_pem.starts_with("-----BEGIN CERTIFICATE-----"));
+        // 坏掉的 CA 私钥必须报错，而不是悄悄回退成自签。
+        assert!(sign_leaf_with_ca(&leaf_params, &leaf_kp, "not a pem").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

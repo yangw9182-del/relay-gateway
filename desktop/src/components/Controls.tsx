@@ -208,7 +208,7 @@ export function Pill({
   };
   return (
     <span
-      className={`rg-pill inline-flex h-[21px] items-center gap-1 whitespace-nowrap rounded-full px-2.5 text-[11px] font-semibold ${styles[tone]}`}
+      className={`rg-tag inline-flex h-[21px] items-center gap-1 whitespace-nowrap rounded-full px-2.5 text-[11px] font-semibold ${styles[tone]}`}
     >
       {children}
     </span>
@@ -293,7 +293,7 @@ export function StatCard({
       data-tone={tone}
       className={`apple-card rg-fluid-card relative flex min-w-0 flex-col overflow-hidden ${
         compact ? 'rg-compact' : ''
-      } ${onClick ? 'cursor-pointer hover:-translate-y-0.5 hover:shadow-soft-lg' : ''} ${className}`}
+      } ${onClick ? 'cursor-pointer hover:shadow-soft-lg' : ''} ${className}`}
     >
       <div className={`absolute left-0 w-[3px] rounded-r-full ${barCls[tone]} rg-fluid-bar`} />
       {aurora && (

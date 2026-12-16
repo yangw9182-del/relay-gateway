@@ -847,7 +847,7 @@ export function RoutingExplainCard({
             </thead>
             <tbody>
               {rows.map((r, i) => (
-                <tr key={i} className="border-t border-hairline align-top">
+                <tr key={i} className="border-t border-hairline align-top transition-colors hover:bg-elevated/60">
                   <td className="px-2 py-1 font-mono text-ink">
                     <div className="truncate">{r.gid}</div>
                     <div className="truncate text-muted">{r.acct}</div>
