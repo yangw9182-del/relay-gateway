@@ -32995,6 +32995,169 @@ rustfmt --edition 2021 --check crates/gw-runtime/src/base64fix.rs  FMT=0
 
 与最近几节的接续：§4.242 管「非 UTF-8 字节折 U+FFFD」（`bodyfix`）、§4.248 管「Chat 纯文本 part 列表拼成字符串」（`normalize_wire_payload`）、本节管「内联 base64 改标准字母表」（字节层、解析前）——同一条「没命中就逐字节不动」的纪律，一路铺在请求体进入上游之前的路上。
 
+### 4.250 magpie chat_text_parts 工具消息的图片搬到后面的 user 消息（chat::tool_images_follow_tool_messages）—— 只收纯文本 tool 消息的后端也能接住
+
+#### 4.250.1 本轮范围与结论
+
+OpenAI 的 Chat API 允许 tool 消息（`role:"tool"`）的 `content` 是纯文本字符串，但**不允许**它带 `image_url` part——工具返回的截图应当由随后的 user 消息携带。有些兼容后端把这条当成硬约束：OpenCode Go 的 endpoint 后面那个后端对一个工具返回的截图直接回 `422 string_type at messages.N.tool.content.str`，整轮请求失败、自动切到别的模型、丢掉这轮的 prompt cache（magpie #8457）。
+
+本轮把 magpie `internal/gateway/chat_text_parts.go`（pin `7eb2342`，10123 B）里的 `toolImagesFollowToolMessages` 移植成 `chat::tool_images_follow_tool_messages`：把 tool 消息里的 `image_url` part 原样搬到它后面那条 user 消息的开头，tool 消息只留文字加一行「图片在下一条消息里」的说明。
+
+| 场景 | 旧行为 | 新行为 |
+|---|---|---|
+| tool 消息 content 是字符串 | 原样 | 原样（`false`） |
+| tool 消息 content 列表只有 text part | 原样 | 原样（没有图片可搬，`false`） |
+| tool 消息 content 列表 = 精确的 text + image_url part | 原样 | 文字拼成字符串 + 一行说明；图片搬到后面的 user 消息 |
+| 同一串 tool 消息里有 2 条各带图 | 原样 | 每个图片组各带一条 `[From the result of …]` 说明，按顺序搬 |
+| 后面跟的是 user 消息（字符串 content） | 原样 | 图片 part 在前，原字符串变成最后一个 text part |
+| 后面跟的是 user 消息（列表 content） | 原样 | 图片 part 插在最前，原 part 顺序不变 |
+| 后面没有 user 消息（对话结束或紧跟 assistant） | 原样 | 在 tool 串后插入一条新的 `{"role":"user","content":[…]}` |
+| part 多了 `cache_control` / 少了 `image_url` / `type` 不认识 | 原样 | 这条 tool 消息整条原样跳过 |
+| tool 消息没有 `tool_call_id` 或不是字符串 | 原样 | 整条原样跳过 |
+| 无 `messages` / 非对象 / `messages` 非数组 / 没有任何 `image_url` | 原样 | 原样（`false`） |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs`：`pub fn tool_images_follow_tool_messages(&mut Value) -> bool`、私有 `movable_tool_images` / `append_user_content` + 6 个单测 |
+| 挂点 | `crates/gw-api/src/relay.rs` 的 `normalize_wire_payload`：`Wire::Chat` 分支在 `shape_tools`（§4.242）、`call_ids`（§4.247）、`text_parts_as_string`（§4.248）之后调用 |
+| 依赖 | 无新增（`std::collections::HashMap` + `serde_json`，`Cargo.toml` / `Cargo.lock` 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 64 → **70**）；clippy 零 warning；`rustfmt --check chat.rs` RC=0 |
+
+**与上一节的分工**：§4.248 处理「user 消息的纯文本 part 列表」，本节处理「tool 消息里的图片」。两者共用同一个源文件，都是「命中才改、没命中逐字节不动」。
+
+#### 4.250.2 契约一：`movable_tool_images` 的形状判定
+
+```rust
+fn movable_tool_images(c: &[Value]) -> Option<(String, Vec<Value>)>
+```
+
+- 每个 part 必须是对象，且**键数恰好为 2**（`o.len() != 2` → `None`）；
+- `type` 必须是字符串；
+  - `"text"`：`text` 必须是字符串，收进 `texts`；
+  - `"image_url"`：必须真有 `image_url` 这个键（值形态不限），整个 part `clone()` 收进 `images`；
+  - 其它任何 `type` → `None`；
+- 返回 `(texts.join("\n"), images)`。
+
+与上游 `movableToolImages` 一一对应：Go 里 `fields != 2` 与 `kind.Type != gjson.String` 直接放弃，`case "text"` 要求 `text.Type == gjson.String`，`case "image_url"` 要求 `image.Exists()`，`default` 放弃；文本用 `strings.Join(texts, "\n")`。区别只有 Go 返回 `[]json.RawMessage`（保留原始字节），Rust 返回 `Vec<Value>`（serde 会重编码这几个 part）——写进 .8 的取舍。
+
+#### 4.250.3 契约二：`append_user_content` 的合并规则
+
+```rust
+fn append_user_content(moved: &[Value], c: Option<&Value>) -> Option<Value>
+```
+
+| user 的 `content` | 结果 |
+|---|---|
+| 缺失 / `null` | `Value::Array(moved)` |
+| 字符串 `s` | `[moved…, {"type":"text","text": s}]` |
+| 列表 | `[moved…, 原 part…]`（原顺序不变，深度克隆） |
+| 其它（数字、对象…） | `None` —— 调用方改走「插入一条新 user 消息」 |
+
+与上游 `appendUserContent` 的三分支一一对应；`None` 对应 Go 的 `default: return nil, false`。
+
+#### 4.250.4 契约三：`tool_images_follow_tool_messages` 的主体
+
+```rust
+pub fn tool_images_follow_tool_messages(payload: &mut Value) -> bool
+```
+
+1. `payload.as_object_mut()` 失败、`messages` 不是 `Value::Array` → 返回 `false`（一字不动）。
+2. **先建工具名表**：遍历所有 `role:"assistant"` 消息的 `tool_calls[]`，把 `id`（非空字符串）映射到 `function.name`（没有就是空串）。这个名字只用于说明文字，缺失也能照常搬运。
+3. 从头扫 `msgs`：遇到 `role != "tool"` 就前进一格；遇到 `role:"tool"` 就进入一段「连续 tool 消息」`[i, j)`：
+   - 每条取 `tool_call_id`（必须是字符串）与 `content`（必须是数组且 `movable_tool_images` 通过）；
+   - 两个都满足且 `images` 非空时：文字末尾（非空则先补 `"\n\n"`）接上说明——1 张是 `[The tool returned an image; it follows in the next message.]`，多张是 `[The tool returned <n> images; they follow in the next message.]`；
+   - 说明 `[From the result of <tool> (tool call <id>):]`：`<tool>` 从名字表取，取不到就整句退化成 `tool call <id>`；
+   - 把这条 from-part 与它带的图片 part 依次追加进 `moved`，并记下 `(tool 消息下标, 新字符串)` 到 `tool_edits`。
+4. 这段跑完：
+   - `moved` 为空 → `i = j`，继续（这段没有可搬的图片）。
+   - 若 `msgs[j]` 存在且是 `role:"user"` 且 `append_user_content` 成功 → 写回该 user 的 `content`，再按 `tool_edits` 把各 tool 消息的 `content` 换成字符串，`changed = true`。
+   - 否则 → **先**按 `tool_edits` 换 tool 消息的 `content`，再在 `j` 处 `msgs.insert(j, {"role":"user","content": moved})`，`changed = true`（这条新消息不含图片可搬，下一轮从 `j+1` 继续）。
+5. 返回 `changed`。
+
+索引单调推进（`j >= i` 且每次至少前进一格），不会死循环。
+
+#### 4.250.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 只有「精确两类 part」才搬 | 每个 part 键数恰为 2、`type` 只能是 `text`/`image_url` | 带 `cache_control` 的 part 有缓存语义，混进搬运会改错缓存点（上游同） |
+| 图片 part 原样搬 | `p.clone()`，不重建 | 保留 `image_url` 里的 `detail`、`url` 等一切字段 |
+| tool 消息改写成字符串 | `Value::String(body)` | 后端要求 tool 消息 `content` 是字符串，这正是本条的目的 |
+| 文字为空就不补两个换行 | `if !body.trim().is_empty() { body.push_str("\n\n") }` | 避免说明前面出现空行（上游同） |
+| 说明文字用英文 | 与 `IMAGE_LEFT_OUT`（§4.244 bodycap）同样的中性英文措辞 | 这些字符串最终喂给模型，英文最稳；也和上游逐字一致 |
+| 名字查不到也照搬 | 说明退化为 `tool call <id>` | 搬运本身不该因为缺个名字就失败（上游同） |
+
+#### 4.250.6 接入点与出口分发
+
+`crates/gw-api/src/relay.rs` 的 `normalize_wire_payload` 的 `Wire::Chat` 分支现在按顺序做四件事：
+
+```rust
+let mut v = raw_val.clone();
+if chat::shape_tools(&mut v) { … §4.242 }
+if chat::call_ids(&mut v) { … §4.247 }
+if chat::text_parts_as_string(&mut v) { … §4.248 }
+if chat::tool_images_follow_tool_messages(&mut v) {
+    tracing::info!("已把 Chat 请求里 tool 消息的图片搬到后面的 user 消息（§4.250）");
+}
+Ok(v)
+```
+
+**顺序为什么是这样**：`shape_tools` 只动 `tools[]`；`call_ids` 只给缺 id 的 `tool_calls[]` 补 id、同步 `tool_call_id`；`text_parts_as_string` 只把 user 的纯文本列表拼成字符串；本节要读 `tool_call_id`（由 `call_ids` 补齐后才可能在原本缺 id 的请求上命中）与 `tool_calls[].function.name`（`shape_tools` 归一之后才稳定）。四者改的字段互不重叠，且每一步都是「没命中就不写」。
+
+**为什么必须在 `Value` 层**：`relay_any` 后面有一段重编码（插 `model`、`extra_body_for`），但 `cap_body` 缓存命中会**绕过**那段重编码；只有 `normalize_wire_payload` 在任何缓存/重编码之前生效。另外本节要**插入**新消息，字节级补丁做不了这件事。
+
+**覆盖范围**：凡经 `normalize_wire_payload(Wire::Chat, …)` 的 Chat 入口（`chat_completions`、`global_chat`、`responses`、`messages`、`legacy_completions`、`gemini` 等）都被覆盖；`relay_passthrough*` 原样转发路径不经过这里，不享受本条。
+
+出口侧不需要改动：请求体在 `Value` 层被改完，后面照旧选号、转发、编码。
+
+#### 4.250.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0 (49.44s)
+cargo test --workspace                                         RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 70（64 + 6），0 failed
+cargo test -p gw-protocol                                      70 passed / 0 failed
+cargo clippy -p gw-protocol -p gw-api --all-targets             CLIPPY_DONE（新代码零 warning，无 error）
+rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
+```
+
+6 个单测（追加在 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_tool_image_follows_in_the_user_message_after_it` | 带名字的 tool call：tool 消息变 `"done\n\n[The tool returned an image; …]"`，user 消息变成 `[from-part, image, 原文本 part]`；再跑一次 false 且不变 |
+| `several_images_say_how_many` | 2 张图 → `2 images`；名字表缺这条 → `[From the result of tool call c9:]` |
+| `a_user_message_is_added_when_none_follows` | 后面紧跟 assistant → 在 tool 串后插入新 user，长度 3，assistant 后移 |
+| `a_user_list_gets_the_images_first` | user 的列表 content：图片 part 插在最前，原 part 不动 |
+| `tool_messages_without_images_or_with_other_parts_are_left_alone` | 只有 text / 带 `cache_control` / image_url 缺键 / 无 `tool_call_id` 四种都不动 |
+| `bodies_without_messages_are_left_alone_for_tool_images` | 数组体 / 无 messages / messages 非数组都不动 |
+
+改动文件清单（2 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/chat.rs` | LF | **41262 B → 55050 B，1050 → 1378 行**：`use std::collections::HashMap;`；在 `plain_text_parts` 之后、`#[cfg(test)]` 之前新增 `tool_images_follow_tool_messages` / `movable_tool_images` / `append_user_content` + 6 测；已 rustfmt |
+| `crates/gw-api/src/relay.rs` | LF | **105139 B → 105829 B，2475 → 2483 行**：`normalize_wire_payload` Chat 分支在 `text_parts_as_string` 之后加 6 行中文注释 + 调用 |
+
+#### 4.250.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（五条）：
+
+1. **没有 `image_url` 就一个字节不动**：没有任何 tool 消息的 content 列表能通过 `movable_tool_images` 并在 `images` 里留下东西时，`moved` 为空，`changed` 保持 `false`，既不写也不插消息。
+2. **带任何「别的」part 的 tool 消息整条跳过**：键数 ≠ 2、`type` 不是 `text`/`image_url`、`image_url` part 缺键、`text` 不是字符串任一 → `None`，这条消息的 content 原样留着。
+3. **`tool_call_id` 不是字符串就跳过**：说明文字必须点名是哪个工具调用，缺了就搬得不明不白，因此整条不搬（上游同）。
+4. **`user` 的 content 形态认不出就不合并**：`append_user_content` 返回 `None` 时不去改它，而是插入一条新的 user 消息——绝不改写认不出的内容。
+5. **同轮顺序不干扰**：`shape_tools`（tools[]）→ `call_ids`（tool_calls [].id / tool_call_id）→ `text_parts_as_string`（user 的纯文本列表）→ 本节（tool 消息的图片）。本节处理的 tool 消息 content 是**列表**，`text_parts_as_string` 只处理 user/system 里那种纯文本列表——实际两边都可能碰到同一条消息吗？不会：`text_parts_as_string` 对所有消息生效，所以一条「只有 text part」的 tool 列表会先被 §4.248 拼成字符串；那种情况下本节看到的是字符串、正好无需搬运（本来也没有图片）。顺序相反会先插入消息再拼字符串，索引会漂。当前顺序是唯一安全的。
+
+**已知取舍**（三项）：
+
+- **图片 part 用 serde 重编码而非原始字节**：上游搬的是 `json.RawMessage`（逐字节原样），本地在 `Value` 层搬 `Value`，因此字段顺序、空白、数字字面量会按 serde 的紧凑规则重写。语义等价（JSON 对象成员无序），且被搬的 part 通常只有 `type` + `image_url` 两个键。与 §4.247 的 `arguments` 重序列化是同一类取舍。
+- **只在 `normalize_wire_payload` 的 Chat 分支生效**：`relay_passthrough*` 原样转发不改 body，因此不走这条；那条路径真要遇到「tool 消息带图」的后端，需要在 passthrough 层另加钩子（不在本轮）。
+- **新插入的 user 消息没有 `name`/其它字段**：只有 `{"role":"user","content":[…]}`，与上游 `map[string]any{"role":"user","content":moved}` 一致。若上游严格校验 user 消息的其它可选字段（实际没有），需要另说。
+
+与最近几节的接续：§4.242 管「tools 形状归一」、§4.247 管「tool call 缺 id 补确定性 id」、§4.248 管「user 的纯文本 part 列表拼成字符串」、本节管「tool 消息的图片搬到后面的 user 消息」——四节都在 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律，合起来把 Chat 路由上各家「怪体」都修成上游能接住的标准形状。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
