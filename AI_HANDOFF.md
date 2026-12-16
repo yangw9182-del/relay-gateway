@@ -31930,6 +31930,278 @@ rustfmt --edition 2021 --check crates/gw-runtime/src/farreset.rs   RC=0
 
 与前三节的接续：§4.239 管「请求太大」，§4.240 管「账单算错」，§4.241 管「这条是不是压缩」，§4.242 管「字节本身坏没坏」，本节管「**这条 429 到底是不是『等一会儿再来』**」。五节共守同一条纪律——**先识别证据、再动最小范围、无证据走旧路径**。本节是其中最靠后的一层：它只在所有尝试都已失败、响应即将发出的那一刻生效。
 
+### 4.244 magpie Codex 压缩连续失败熔断（compact_guard）—— 同一条对话 3 次失败 / 5 分钟内立刻回 400，别让后台压缩按整段对话反复付费
+
+#### 4.244.1 本轮范围与结论
+
+先看一个真实事故的场景。Codex 打开了 `context_management` 的实验模式后，**压缩是在后台发起的**（`async_compaction.rs`）：对话历史超过窗口一定比例以后，**每走一步、只要历史变过**，它就再要一次摘要；而失败的那一次被**静默丢掉**。于是出现这种结果：
+
+| 角色 | 行为 |
+|---|---|
+| Codex（后台） | 摘要没装上 → 下一步历史还是那么长 → 再要一次；失败再要一次，循环不停 |
+| Codex（前台） | 压缩请求遇 5xx 或 429 时，自己还会重问两次 |
+| 上游 / 网关 | 每一次请求都按**整段对话**计费为输入；6 小时内一条对话发起过 **1169 次压缩**，一次摘要都没装上去，对话一点没变短 |
+
+一次压缩失败**不贵**，但在「每一步都再要一次」的节奏下，1169 次全量输入就是真金白银。而且没有任何人会看到报错——因为 Codex 把失败的摘要丢了，用户只看到对话一直没变短。
+
+上游 magpie（pin `7eb2342`，`internal/gateway/codex_compact_guard.go`，5277 B）的办法是**熔断**：同一条对话、同一个模型上，连续 3 次压缩失败、并且每次都在上一次失败的 5 分钟之内 → 下一次压缩**立刻回 400** 并说明原因（Codex 遇 4xx 不会再问），**不选号、不扣配额、不请求任何模型**；直到最后一次失败过去 5 分钟，才放行一次。摘要成功一次就清零。
+
+本轮把这份契约移植成 `crates/gw-runtime/src/compactguard.rs`（状态机 + 纯函数，可单测），挂到 `App` 上，并在 `relay_any` 里接四类钩子（取身份、熔断前判、失败计数、成功清零）。
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-runtime/src/compactguard.rs`（新文件，292 行 / 10956 B）：`COMPACT_FAILS_MOST`、`COMPACT_HELD_FOR_MS`、`WHY_MOST`、`compact_key`、`why_cut`、`go_dur`、`Fail`、`CompactGuard`（`held` / `failed` / `done` / `tracked`），11 个单测 |
+| 挂载 | `pub mod compactguard;` 挂进 `gw-runtime`（`compact` 之后） |
+| 共享状态 | `gw-api/src/app.rs` 的 `App` 新增 `pub compact_guard: Arc<gw_runtime::compactguard::CompactGuard>`，初始化时 `CompactGuard::default()` |
+| 接入点一 | `relay_any` 里从 `prompt_cache_key` 取对话身份（**只在 `compact` 命中时取**） |
+| 接入点二 | `check_model_and_consume` **之前** `held(...)`，命中即返回 `400 wire_error` |
+| 接入点三 | `UpstreamOutcome::Fail` 分支里 `failed(key, status, &detail, now)` |
+| 接入点四 | `UpstreamOutcome::Json` 与 `UpstreamOutcome::Stream` 分支开头各 `done(key)` |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-runtime 101 → 112）；`clippy` 新代码零 warning；`rustfmt --check compactguard.rs` RC=0 |
+
+一句话概括结论：**只有「已经是压缩请求（§4.241 命中）＋ 带了 `prompt_cache_key` ＋ 同一身份连续失败 3 次」的请求才会被 400 拦住；其余一切请求走原路径，逐字节不变。**
+
+#### 4.244.2 契约一：三个常量与对话身份 `compact_key`
+
+```
+COMPACT_FAILS_MOST = 3           // 连续失败到这个次数才熔断
+COMPACT_HELD_FOR_MS = 5 * 60_000 // 熔断保持时长，也是「连续」的判定窗口（5 分钟）
+WHY_MOST = 300                   // 记下来的失败原因最多留这么多字节
+```
+
+三个常量与上游 `compactFailsMost = 3`、`compactHeldFor = 5 * time.Minute`、`len(why) > 300` 逐一对齐。
+
+`compact_key` 决定「什么算同一条对话」：
+
+```rust
+pub fn compact_key(model: &str, prompt_cache_key: &str) -> String {
+    if prompt_cache_key.is_empty() {
+        return String::new();
+    }
+    format!("{model}\u{0}{prompt_cache_key}")
+}
+```
+
+- `prompt_cache_key` 是 Codex 给每条对话带的稳定标识（也是 OpenAI 的 prompt cache 分组键）。**为空的请求返回空串**——空串在本模块里就是「不计数、不熔断」，调用方据此跳过全部逻辑。这与上游「`q.Key == ""` → `""`」一致。
+- 身份是 `model + NUL + prompt_cache_key`。**NUL 作分隔符**保证 `("a", "b\x00c")` 与 `("a\x00b", "c")` 不会撞成同一个 key；**带上 model** 是因为上游文案最后一句就是「想现在压，就把这条对话换到另一个模型」——换模型就是另一条身份，自然不会被旧模型的失败拦住。
+
+#### 4.244.3 契约二：`held` 的判据与那句文案
+
+`held(&self, key, model, now_ms) -> Option<String>`：返回 `Some(话)` 就是「现在别问了」。
+
+三条同时成立才拦：条目存在、`n >= COMPACT_FAILS_MOST`、距最后一次失败**还不到** `COMPACT_HELD_FOR_MS`。第 1、2 次失败不拦；恰好满 5 分钟不拦（放行一次让它重新试）。
+
+算剩余时间时有两步对齐：
+
+1. **四舍五入到秒**：`left_secs = (left_ms + 500) / 1000`，对上 Go 的 `Duration.Round(time.Second)`。
+2. **按 Go 的 Duration 写法渲染**：`go_dur(secs)` 在 `secs >= 60` 时给 `{}m{}s`（`5m0s` / `4m58s`），否则给 `{}s`（`59s`）。上游把 `left` 直接 `%s` 进文案，跟着它的写法能让两边的错误文案逐字一致。
+
+文案（`format!` 的 `\` 续行只为排版，输出是一行）：
+
+```text
+Couldn't compact the conversation: {model} failed {n} times in a row (last: {why}). magpie waits {left} before asking it again. To compact now, switch this conversation to another model.
+```
+
+三个占位各有出处：`{model}` 是本次请求解析出的模型（不是 key 里那段——两者通常相同，但模型为默认模型时会由入口补上）；`{n}` 是连续失败次数；`{why}` 是**最近一次**失败原因（已截断）；`{left}` 是剩余等待。
+
+锁中毒（`Mutex` 被别处 panic 掉）时 `.lock().ok()?` 直接返回 `None` 放行——拦住一次压缩的收益远小于把请求卡死的代价。这一步与上游 Go 不同（Go 的 `sync.Mutex` 没这个概念），是 Rust 侧的有意取舍。
+
+#### 4.244.4 契约三：`failed` 的计数规则
+
+`failed(&self, key, status, why, now_ms)` 里有四条规矩，每条都有理由：
+
+| 规矩 | 理由 |
+|---|---|
+| `key` 为空 → 直接返回 | 没有对话身份的请求不该被任何状态影响 |
+| `status == 401 \|\| 403` → 直接返回 | 登录问题**没花过钱**（请求根本没被上游处理），而且用户换好凭据之后应该立刻能用，不该被旧的 401 拦住 |
+| `why.len() > WHY_MOST` → 截到 300 字节 + `…` | 上游错误体可能很长；记下整段既占内存，又会把 400 的文案撑到没法看 |
+| 距上一次失败 `>= COMPACT_HELD_FOR_MS` → `n` 归零再数 | 「连续」的定义就是这个窗口：隔了 6 分钟再失败一次，不该算第 4 次 |
+
+截断用 `why_cut`，它比 Go 多走了一步：
+
+```rust
+let mut end = WHY_MOST;
+while end > 0 && !why.is_char_boundary(end) {
+    end -= 1;
+}
+let mut out = why[..end].to_string();
+out.push('…');
+```
+
+Go 直接 `why[:300]` 是**字节切片**——对 UTF-8 来说这会把第 300 字节切在一个汉字中间，得到一个乱码尾巴。Rust 的 `&str` 不能在非字符边界切片（编译期 / 运行时会 panic），所以退到最近的字符边界再拼省略号。全 ASCII 场景与 Go 完全一致（300 字节 + `…`）；中文场景是「完整的前若干个字 + `…`」，比 Go 更正确。单测 `a_multibyte_reason_is_cut_on_a_char_boundary` 固定了这点：`"错".repeat(200)`（600 字节）恰好 300 落在第 100 个字边界上 → 100 个汉字 + 省略号。
+
+写入还要**顺手清理**：
+
+```rust
+m.retain(|_, v| now_ms.saturating_sub(v.last) < COMPACT_HELD_FOR_MS);
+```
+
+不清理的话，这张表只增不减：每条对话失败一次就留一个条目，跨月份就成千上万条。上游是在 `failed` 里遍历删除过期项，这里等价地用 `retain` 一次扫完（并且这次失败自己的条目刚写进去，必然被保留）。
+
+#### 4.244.5 契约四：`done`、`tracked` 与状态挂在哪儿
+
+`done(&self, key)`：摘要**成功**就把这条对话的条目整条删掉。上游注释「A summary that comes clears the count」——还是清零，不是减一。空 key 直接返回。
+
+`tracked(&self) -> usize`：当前记着多少条。上游没有这个公开方法；本模块加它只给单测（`a_login_failure_is_not_counted`、`a_summary_that_comes_clears_the_count`、`an_expired_entry_is_swept_away`）和运维观测用，不参与任何判据。
+
+状态放哪儿？`App` 是所有 handler 共享的 `Arc` 上下文（`gw-api/src/app.rs`），里面已经有同类型的「跨请求共享、按需分配」字段 `body_caps: Arc<gw_runtime::bodycap::BodyCaps>`（§4.239）。本轮在它后面紧挨着加：
+
+```rust
+/// Codex 会话压缩连续失败熔断（§4.244）。没有 prompt_cache_key 的请求不计数。
+pub compact_guard: Arc<gw_runtime::compactguard::CompactGuard>,
+```
+
+初始化处（`App::new` 的大结构体字面量里，`body_caps: Arc::new(...::default())` 之后）加：
+
+```rust
+compact_guard: Arc::new(gw_runtime::compactguard::CompactGuard::default()),
+```
+
+`CompactGuard::default()` 只有一条空 `HashMap`，**零内存**（不预分配、不开线程、不连任何地方）。第一次真正有压缩失败才插入第一个条目。
+
+#### 4.244.6 接入点：`relay_any` 里的五个钩子
+
+`relay_any` 在 §4.241 就已经算出 `compact = gw_runtime::compact::compacting(&payload)`（命中压缩请求的识别）。本轮不新增识别，只**复用**这个布尔。
+
+**钩子一：取对话身份（只在 `compact` 命中时取）**
+
+```rust
+// §4.244：这条压缩属于哪条对话。Codex 会给每条对话带一个 `prompt_cache_key`，
+// 用它把「同一条对话的压缩」认出来；没有它的请求不计数、不熔断。
+let cache_key = if compact {
+    obj.get("prompt_cache_key")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+} else {
+    String::new()
+};
+```
+
+位置在 `client_model` 之后（此时 `obj` 已是 `payload.as_object_mut()` 的引用）。非压缩请求直接空串——之后所有 `compact_key.is_empty()` 检查都短路。
+
+**钩子二：构造 key 并在 `check_model_and_consume` 之前拦**
+
+```rust
+let compact_key = if compact {
+    compactguard::compact_key(&model, &cache_key)
+} else {
+    String::new()
+};
+if !compact_key.is_empty() {
+    if let Some(msg) = ctx
+        .compact_guard
+        .held(&compact_key, &model, gw_runtime::state::now_millis())
+    {
+        tracing::warn!(model = %model, "压缩连续失败，熔断中（§4.244）");
+        return wire_error(wire, StatusCode::BAD_REQUEST, "invalid_request_error", msg);
+    }
+}
+
+if let Err(resp) = check_model_and_consume(ctx, &gate, &model, wire) {
+    return resp;
+}
+```
+
+四个决定：
+
+- **必须在 `check_model_and_consume` 之前**。被熔断拦下的请求**不该扣配额**（用户没得到任何服务，凭什么扣一次）；而且 400 × `invalid_request_error` 是各家 SDK 都认的「请求有问题」类错误，不会触发重试。
+- **用 `wire_error(wire, StatusCode::BAD_REQUEST, "invalid_request_error", msg)`** 回，而不是自己拼 `Response`。`wire_error` 已经负责按协议把错误体包成各家认的形状（Anthropic 的 `{type:"error",error:{...}}`、Chat 的 `{error:{...}}` 等）；一句 `msg` 进去，各家客户端就都能读懂。这也符合「不新增第二种错误出口」的既有纪律。
+- **`model` 用的是 `relay_any` 里解析后的 `model`**（`client_model` 为空时取分组默认模型），与后面选号、账本用的是同一个变量。
+- **为什么不先 `held` 再 `compact_key`**：`compact_key` 构造极便宜（只是拼接）；先构造一次存进局部变量，后面 `failed` / `done` 还要用同一个 key，不需要每处重算。
+
+**钩子三：失败计数**（`UpstreamOutcome::Fail` 分支内，紧跟 `last_kind = kind;`，在 §4.243 的 `far = ...` 之前）
+
+```rust
+// §4.244：压缩失败记一次（401/403 由模块内部跳过：那是登录问题，
+// 没花钱，换好凭据就该放行）。连续 3 次/5 分钟内就会拦住下一次。
+if !compact_key.is_empty() {
+    ctx.compact_guard.failed(
+        &compact_key,
+        status,
+        &detail,
+        gw_runtime::state::now_millis(),
+    );
+}
+```
+
+- **按跳计数**：`relay_any` 一次请求可能试多个账号（多跳 Fail）。每一跳失败都记一次——因为每一跳都是一次真实的「压缩没成」；如果第 2 跳成功，成功钩子会把它清零。
+- **`status` 与 `detail` 用的就是这一跳 `UpstreamOutcome::Fail` 里的字段**：`status` 是上游 HTTP 状态码（401/403 被模块跳过），`detail` 是上游给的人读错误文本（会被 `why_cut` 截到 300 字节）。
+- 时间仍是 `gw_runtime::state::now_millis()`，与 §4.243 的 `now_unix` 同源。
+
+**钩子四、五：成功清零**（`Json` 与 `Stream` 两个分支开头各一句）
+
+```rust
+// §4.244：摘要真的回来了，清掉这条对话的失败计数。
+ctx.compact_guard.done(&compact_key);
+```
+
+```rust
+// §4.244：流式摘要同样算成功，清掉失败计数。
+ctx.compact_guard.done(&compact_key);
+```
+
+两个分支都加，因为压缩请求可以是流式也可以是非流式（`force_stream` 或请求体里的 `stream`）。`done` 对空 key 是空操作，所以非压缩请求调用它也没成本——但为了一行都不多执行，两处仍然可以原样调用（函数首行就是 `if key.is_empty() { return; }`）。
+
+**为什么只在 `Fail`/`Json`/`Stream` 三处钩**：`relay_any` 的 `UpstreamOutcome` 有四种结果——`Json`（非流式成功）、`Stream`（流式成功）、`Fail`（失败，计入 `attempts` 后继续下一跳）、以及早退的 `Err`（`?` 传播）。前三种覆盖了「成功」与「失败」；`Err` 是上游层不该出现的内部错误，说明请求根本没走到「压缩」这一步，不计也合理。
+
+#### 4.244.7 门禁与改动清单
+
+```text
+cargo check --workspace                                  RC=0（26.28s）
+cargo check -p gw-api                                    RC=0（34.78s）
+cargo test --workspace                                   RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-protocol 47
+    gw-runtime 112（101 + compactguard 11），0 failed
+cargo test -p gw-runtime --lib compactguard              11 passed / 0 failed
+cargo clippy -p gw-runtime -p gw-api --all-targets       RC=0
+    compactguard.rs 零 warning；gw-api 23 条 warning 全在历史代码
+rustfmt --edition 2021 --check crates/gw-runtime/src/compactguard.rs   RC=0
+```
+
+`compactguard.rs` 的 11 个单测覆盖：
+
+- `a_key_needs_a_conversation_id`：空 `prompt_cache_key` → 空 key；有 key 时是 `model\0key`；同 key 不同 model 是两条身份。
+- `nothing_is_held_before_the_third_failure`：2 次失败不拦；空 key 永远不拦。
+- `the_third_failure_holds_with_the_whole_story`：第 3 次后拦，文案含 model、`failed 3 times`、原因、`magpie waits 4m58s`（最后一次失败后 2 秒）、`switch this conversation to another model`。
+- `a_fresh_failure_still_shows_the_full_five_minutes`：刚失败时显示 `5m0s`。
+- `the_hold_lifts_after_five_minutes`：恰好满 5 分钟与再多 1 毫秒都不拦。
+- `a_login_failure_is_not_counted`：401/403 各 10 次后 `tracked() == 0` 且不拦。
+- `a_summary_that_comes_clears_the_count`：`done` 后清零，再失败一次不触发熔断；`done("")` 不影响其它条目。
+- `a_long_reason_is_cut_at_three_hundred_bytes`：400 个 `x` → 300 字节 + `…`，且出现在 400 文案里。
+- `a_multibyte_reason_is_cut_on_a_char_boundary`：600 字节中文 → 100 字 + `…`。
+- `failures_further_apart_than_the_window_start_over`：隔了 6 分钟的第 3 次不算连续（计数回到 1），不拦。
+- `an_expired_entry_is_swept_away`：写另一个新条目时，旧的过期条目被清掉，`tracked() == 1`。
+
+改动文件清单（4 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-runtime/src/compactguard.rs` | LF | **新增** 292 行 / 10956 B：三个常量 + `compact_key` / `why_cut` / `go_dur` / `Fail` / `CompactGuard`（`new` / `held` / `failed` / `done` / `tracked`）+ 11 单测 |
+| `crates/gw-runtime/src/lib.rs` | CRLF | `pub mod compactguard;`（+1 行，773 → 796 B / 32 → 33 CRLF） |
+| `crates/gw-api/src/app.rs` | CRLF | `App` 新增 `pub compact_guard: Arc<...>` 字段 + `App::new` 初始化（21420 → 21685 B / 555 CRLF） |
+| `crates/gw-api/src/relay.rs` | LF | import 加 `compactguard`；`cache_key` 抓取；`compact_key` + `held` 拦在 `check_model_and_consume` 之前；`Fail` 分支 `failed`；`Json` / `Stream` 分支 `done`（98762 → 100723 B / 2353 → 2395 行） |
+
+#### 4.244.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（四条）：
+
+1. **不是压缩请求（§4.241 的 `compacting(&payload)` 返回 false）→ `cache_key` 与 `compact_key` 都是空串**，`held` / `failed` / `done` 全部走首行短路 → 请求路径与 §4.243 之前逐字节相同。
+2. **是压缩请求但没有 `prompt_cache_key` → `compact_key` 仍为空串** → 不计数、不熔断、不清零。这类调用方（没有对话身份的 CLI / 脚本）行为一条不变。
+3. **有 key 但失败不足 3 次，或距上次失败已满 5 分钟** → `held` 返回 `None` → 照常选号、扣配额、请求模型。
+4. **非压缩的普通请求不会被任何旧的压缩失败状态影响**：`held` 只在 `compact_key` 非空时调用，而 `compact_key` 非空 ⇔ 是压缩请求且有 `prompt_cache_key`——身份里还带 model，等于「另一条对话 / 另一个模型」的失败状态不会串门。
+
+**已知取舍**（六项）：
+
+- **按「跳」而不是按「请求」计数**。一次请求打 3 个账号全失败会记 3 次——下一跳本来就要再打一次，第 3 次失败后第 4 次请求被拦，语义上「3 次没成」成立。代价是：同一次请求内部不会因为自己刚记满 3 次就提前放弃剩余尝试（`held` 只在 `relay_any` 入口判一次）。这是有意的：一次请求内的多跳失败应该把这次请求走完，而不是半路自己拦自己。
+- **成功只看 `Json`/`Stream` 到达，不看内容**。只要上游回了 2xx 并进了成功分支，就认为「摘要回来了」并清零。极少数情况是上游 200 但内容是空或错误 JSON——那种「假成功」在账本里也按成功计费，不属于本模块的判别范围。若要做内容级校验，应该落在 §4.242 的体校验类模块里。
+- **`WHY_MOST` 按字节算、中文截断退到字符边界**。这与 Go 的 300 字节在纯 ASCII 下逐字一致，中文下留的**字节数 ≤ 300**（可能少 1～2 个字节）。这是 Rust `&str` 的强制约束，也是比 Go 更安全的行为。
+- **`held` 用的是调用方传入的 `now_ms`**，不是模块内部读时钟。好处是单测完全确定（注：单测里 T0 是固定常量），代价是调用方必须传对——目前两处调用（`relay_any` 入口与 `Fail` 分支）都传 `gw_runtime::state::now_millis()`，同源。
+- **表只在 `failed` 写入时清理过期条目**。如果一条对话只失败了一两次之后再也不压缩，它的条目会留在表里直到**别的对话**失败触发 retain，或进程重启。条目只有 ~几十字节（key 字符串 + 次数 + 时间 + 至多 300 字节原因），可以接受；若要更严格，需要后台清扫线程——为一个按对话的熔断表开线程不值。
+- **不识别「这是不是 Codex 的压缩」以外的来源**。只要请求命中 §4.241 的压缩识别并带 `prompt_cache_key`，不论是不是 Codex 发的都计数。这与上游一致（上游也是 `compactKey` 只看 body 里的 `model` 与 `prompt_cache_key`，不问 User-Agent）。
+
+与前三节的接续：§4.241 管「这条是不是压缩请求」，§4.242 管「字节本身坏没坏」，§4.243 管「这条 429 到底是不是『等一会儿再来』」，本节管「**同一条对话的压缩一直没成，还要不要再问一次**」。四节同一条纪律——**先识别证据、再动最小范围、无证据走旧路径**；本节是唯一一节**会主动拒绝请求**的：它把「一直失败」从静默变成一眼可见的 400。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
