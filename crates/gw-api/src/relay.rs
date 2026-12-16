@@ -102,7 +102,6 @@ pub fn bearer(headers: &HeaderMap) -> String {
     String::new()
 }
 
-/// 错误响应体（按目标线协议构造 SDK 兼容错误结构）。
 /// §4.246：为这一次请求体占房（移植 magpie `body_room.go`）。
 ///
 /// 单请求上限（`MAX_PAYLOAD`）管不住总和：每个体在请求被服务期间一直被持有，还会被
@@ -133,6 +132,7 @@ async fn take_body_room(
     }
 }
 
+/// 错误响应体（按目标线协议构造 SDK 兼容错误结构）。
 pub fn wire_error(wire: Wire, status: StatusCode, kind: &str, message: impl Into<String>) -> Response {
     let msg = message.into();
     (status, axum::Json(wire.error_body(&msg, kind))).into_response()
