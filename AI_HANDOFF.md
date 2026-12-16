@@ -32517,6 +32517,165 @@ rustfmt --edition 2021 --check crates/gw-runtime/src/bodyroom.rs   RC=0
 
 与最近几节的接续：§4.243 管「这条 429 是不是『等一会儿再来』」，§4.244 管「这条压缩是不是一直在失败」，§4.245 管「在 8 MiB 的体里找这个键要扫几遍」，本节管「**同一时刻网关一共抱着多少字节的请求体**」。四节共守同一条纪律——先识别证据、再动最小范围、无证据走旧路径。
 
+### 4.247 magpie chat_call_ids 给无 id 的 tool call 补确定性 id（chat::call_ids）—— 下一轮同一段历史逐字节相同，上游 prompt cache 仍命中
+
+#### 4.247.1 本轮范围与结论
+
+Chat 请求里 assistant 的 `tool_calls` 有时没有 `id`：`""`、`null`、或整个字段缺失。上游流式回复偶尔漏掉 call id（OpenCode Zen 免费 DeepSeek），客户端就把那一轮记成 `id: ""`；严格的上游（WorkBuddy AI，流式请求回 400 code 11133）之后每一轮都会拒，整条会话废掉。
+
+本轮把 magpie `internal/gateway/chat_call_ids.go`（pin `7eb2342`，6881 B）里**对整条 Chat 请求**生效的那一半移植过来：给无 id 的 assistant tool call 补一个**按位置+内容算出的确定性 id**，并让其后回答它、`tool_call_id` 为空的那条 `role: "tool"` 消息拿到**同一个 id**（按 call 顺序配对）。
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs`：`pub fn call_ids(payload: &mut Value) -> bool`、`pub fn placed_call_id(msg, i, name, args) -> String`、私有 `call_ids_set` / `call_id_of` + 9 个单测 |
+| 依赖 | `crates/gw-protocol/Cargo.toml` 加 `sha2.workspace = true`（`sha2 0.10.9` 已在 `Cargo.lock`，不引入新 crate） |
+| 挂点 | `crates/gw-api/src/relay.rs` 的 `normalize_wire_payload`：`Wire::Chat` 分支在 `shape_tools`（§4.242）之后调用 `chat::call_ids` |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 47 → 56）；`clippy -p gw-protocol -p gw-api --all-targets` 新代码零 warning；`rustfmt --check chat.rs` RC=0 |
+
+**明确不移植**：`streamCallIDs`、`wholeCallIDs`、`wholeNameless`、`wholeNamedCall`。它们依赖 magpie 的 `chatTidy` 流式整理层与 `newID()` / `aName()`，本地没有对应物。本轮只处理**请求体**里已经落定的 call id。
+
+#### 4.247.2 契约一：`call_ids_set` 的便宜预筛（全有 id 就一个字都不改）
+
+```rust
+fn call_ids_set(msgs: &[Value]) -> bool
+```
+
+逐条消息检查：
+
+- 消息不是对象 → `false`（「可能要补」）；
+- `tool_calls` 缺失 / `null` / 空数组 → 该消息通过；
+- `tool_calls` 非数组 → `false`；
+- 每个 call 不是对象 → `false`；
+- 每个 call 的 `id` 必须是**非空字符串**，否则 `false`。
+
+全通过返回 `true`，`call_ids` 立即 `return false` ——**请求体一个字节都不动**。这是「无相关输入走旧路径」的第一道闸。
+
+（Go 的 `callIDsSet` 是不解码 body 的字节级扫描器，注释说逐条解码判断曾占 2 MB Chat 请求 CPU 的 ~17%；本地已经在 `Value` 层，结构检查就是等价的便宜预筛，无需再造一个字节扫描器。）
+
+#### 4.247.3 契约二：`placed_call_id` —— 幂等、位置+内容派生
+
+```rust
+pub fn placed_call_id(msg: usize, i: usize, name: &str, args: &str) -> String
+```
+
+```text
+sha256( "{msg}.{i}\x00{name}\x00{args}" ) 的前 12 字节 → 24 个小写 hex
+结果 = "call_" + 那 24 个 hex = 29 字符
+```
+
+- `msg` 是这条消息在 `messages` 数组里的下标（0 起，每个被处理的消息都 +1，包括非 assistant / tool 的消息）；
+- `i` 是这条 assistant 消息里第几个 tool call；
+- `name` 取自 `function.name`（非字符串按 `""`）；
+- `args` 取自 `function.arguments` 的 **JSON 文本**：缺失按 `""`，有值时用 `serde_json::to_string(v)` 紧凑重序列化。
+
+**确定性**是全部意义所在：下一轮客户端发回同一段历史时，同一位置、同一内容算出同一个 id，请求体逐字节相同，上游 prompt cache 仍命中。单测用一个已知向量钉住哈希：`sha256("0.0\0f\0{}")` 的前 12 字节拼出的 id 与手工计算一致；同参两次相同、长度 29、`call_` 前缀、hex 全小写、不同 `i`/`msg`/`args` 结果不同。
+
+与 Go 的一个已知差异（注释已写在函数旁）：Go 用 `json.RawMessage` 原始字节，键序与空白原样；Rust 用 serde 紧凑重序列化。对紧凑体两者一致；带空白的体算出不同 hex。这**只在进程内稳定**（同一份字节每轮算出同一个 id），不是跨实现逐字节对齐。
+
+#### 4.247.4 契约三：两轮扫描与 `open` 队列
+
+```rust
+pub fn call_ids(payload: &mut Value) -> bool
+```
+
+1. `payload.as_object_mut()` 失败 → `false`（不动）；
+2. `messages` 缺失或不是数组 → `false`（不动，对齐 Go 的 `!found && valid`）；
+3. `call_ids_set` 为真 → `false`（不动）；
+4. 否则遍历 `messages`：`at` 从 0 起，**每个是对象的消息处理完 `at += 1`**；非对象消息 `continue` 且不递增（与 Go 的 `editMessages` 只在能解码成对象时调回调一致）。
+
+`role == "assistant"`：
+
+- 取 `tool_calls`：不是数组、或空数组 → 这条消息不动（**此时 `open` 不动作**——与 Go 里 `len(calls)==0` 在 `open = nil` 之前返回一致）；
+- 非空 → **先 `open.clear()`**（新 call 轮次，上一轮没人取的 id 作废）；
+- 对每个 call：`id` 已是非空字符串 → 跳过；否则算 `placed_call_id(at, i, name, args)`，写进 `c["id"]`，并 `open.push(id)`；
+- 这轮若没造出任何 id（`open` 空）→ 这条消息不算改过；否则 `changed = true`。
+
+`role == "tool"`：
+
+- `open` 空，或自己的 `tool_call_id` 已是非空字符串 → 不动；
+- 否则取 `open.remove(0)` 写进 `m["tool_call_id"]`，`changed = true`。
+
+其它 role → 不动。返回 `changed`。
+
+#### 4.247.5 措辞与边界对齐 Go 的逐条清单
+
+| Go 行为 | Rust 对应 |
+|---|---|
+| `editMessages(body, []string{"tool_calls"})` 先看体里有没有字面 `"tool_calls"`，没有就原样返回 | `call_ids_set` 对每消息查 `tool_calls` 缺失/null/空即通过，全通过 → 不动 |
+| `open = nil` 在 assistant 分支无条件（在 `len(calls)==0` 检查之后） | 仅非空 `tool_calls` 时 `open.clear()` |
+| `if open == nil { return false }` | 每条 assistant 消息后 `if !open.is_empty() { changed = true }` |
+| `callID` 非字符串 / null / 缺失 → `""` | `call_id_of(v) = v.and_then(Value::as_str).unwrap_or("")` |
+| `at` 跨消息递增、含非 assistant/tool 消息 | 每个对象消息末尾 `at += 1` |
+| `arguments` 原始 JSON 文本、缺失 `""` | `None => ""`，`Some(v) => serde_json::to_string(v)` |
+| `tool_call_id` 已有值就不动 | `call_id_of(o.get("tool_call_id")).is_empty()` |
+| 第三个 tool 结果在 `open` 空了之后不动 | `open.remove(0)` 之前先判 `!open.is_empty()` |
+
+#### 4.247.6 接入点：为什么在 `normalize_wire_payload` 的 `Wire::Chat` 分支
+
+`crates/gw-api/src/relay.rs` 的 `normalize_wire_payload` 是五种线协议归一到 Chat 的唯一入口。`Wire::Chat` 分支原本是：
+
+```rust
+let mut v = raw_val.clone();
+if chat::shape_tools(&mut v) {
+    tracing::info!("已把 Chat 请求里非 Chat 形状的 tools 归一（§4.242）");
+}
+Ok(v)
+```
+
+本轮在 `shape_tools` 之后、`Ok(v)` 之前加：
+
+```rust
+if chat::call_ids(&mut v) {
+    tracing::info!("已给 Chat 请求里没有 id 的 tool call 补上确定性 id（§4.247）");
+}
+```
+
+**为什么必须在这一层**：`relay_any` 后面有一段 `body_bytes` 重编码（插 `model`、`extra_body_for`），但 `cap_body` 缓存命中时会**绕过**那段重编码直接用原始字节。若只在重编码处补 id，命中缓存的请求就漏了。`normalize_wire_payload` 在任何缓存/重编码之前对 `Value` 生效，覆盖全部 Chat 请求；没有相关 call 的请求 `call_ids` 返回 `false`，`Value` 一个字节没动。
+
+其余线协议（Responses / Anthropic / Gemini / Completions）在 `normalize_wire_payload` 的各自分支里已经翻译成 Chat 或原样返回，本轮不动它们——Go 那边 `chatCallIDs` 也只对 Chat 体跑。
+
+#### 4.247.7 门禁与改动清单
+
+```text
+cargo check --workspace                                       RC=0 (41.40s)
+cargo test --workspace                                        RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34
+    gw-protocol 56（47 + 9），0 failed
+    gw-runtime 136
+cargo clippy -p gw-protocol -p gw-api --all-targets           CLIPPY_DONE（新代码无 chat.rs/call_ids 警告，无 error）
+rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs FMT=0
+```
+
+9 个单测：`placed_call_id_is_deterministic_and_twenty_nine_chars` / `a_body_whose_calls_all_carry_ids_is_left_byte_for_byte` / `an_assistant_call_without_an_id_gets_one_and_its_tool_reply_the_same` / `a_missing_or_null_id_is_minted_too` / `two_open_calls_pair_with_the_two_tool_replies_in_order` / `the_message_index_counts_every_parsed_message_and_a_later_turn_clears_open` / `a_turn_with_all_ids_set_does_not_patch_the_tool_replies_after_it` / `a_chat_request_with_no_tool_calls_is_left_alone` / `bodies_that_are_not_chat_objects_do_nothing`。
+
+写测试时踩到并修掉的坑：Chat 体的 `arguments` 是**字符串**（`"{}"`），不是对象；`serde_json::to_string(&value)` 得到的是带引号的 JSON 字面量（`"\"{}\""`），期望 id 必须按这个文本算。
+
+改动文件清单（4 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/Cargo.toml` | LF（416 B） | `[dependencies]` 末尾加 `sha2.workspace = true` |
+| `crates/gw-protocol/src/chat.rs` | LF（34109 B / 862 行） | 新增 `call_ids` / `call_ids_set` / `placed_call_id` / `call_id_of` + 9 单测，已 rustfmt |
+| `crates/gw-api/src/relay.rs` | LF（103278 B / 2446 行） | `normalize_wire_payload` Chat 分支加 `chat::call_ids` 调用 |
+| `Cargo.lock` | LF（152853 B） | `gw-protocol` 的 dependencies 加 `"sha2 0.10.9"`（cargo 自动写） |
+
+#### 4.247.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（四条）：
+
+1. **全部 call 已有 id → 一个字节都不改**：`call_ids_set` 先过一遍，返回 `true` 时 `call_ids` 直接 `false`，`Value` 未被触碰；re-serialize 后与原体逐字节相同。
+2. **无 `messages` / 非对象 / `messages` 非数组 → 不动**：`as_object_mut` 与 `Array` 匹配失败即返回 `false`，不写任何字段。
+3. **全有 id 的 call 轮次不补后续 tool 结果**：assistant 的 call 都有 id 时 `open` 为空，其后的空 `tool_call_id` 的 tool 消息保持原样（单测 7 钉住）。
+4. **非 assistant/tool 消息不碰**：system/user 等消息原样保留，但仍计入 `at` 下标（与 Go 一致）。
+
+**已知取舍**（三项）：
+
+- **`arguments` 用紧凑重序列化而非原始字节**：与 Go 的 `string(fn.Arguments)` 在带空白的体上会算出不同 id；本进程内稳定、确定性不变，且 Rust 侧没有保留原始字节的途径（Value 已解析）。只影响「id 的具体十六进制」，不影响「有无 id / 同一轮配对」。
+- **只做请求体，不做流式片段**：`streamCallIDs` 等依赖 chatTidy 流式层，本地无对应物；流式回复里上游自己漏 id 的场景不在本轮范围内。
+- **`sha2` 新进 gw-protocol**：已在 workspace 与 `Cargo.lock`（`0.10.9`），不引入新 crate；代价是 `Cargo.toml` + `Cargo.lock` 两个额外改动进本轮发布。
+
+与最近几节的接续：§4.242 管「tools 形状不对就归一」，本节管「tool call 没 id 就补确定性 id」——两者同在 `normalize_wire_payload` 的 Chat 分支、同一份「没命中就不动」的纪律；§4.243/4.244 管上游失败与压缩熔断，§4.245/4.246 管请求路径的性能与内存上限。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
