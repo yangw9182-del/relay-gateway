@@ -28238,6 +28238,141 @@ npm run build      9.61s
   像素，但按钮宽度是内容撑的，一旦跨过舍入点，整排会重排。改这一类激活态时
   必须量两态 rect。
 
+### 4.224 省电模式下栅格过渡照跑 —— 四态守护只覆盖了 animation
+
+首页栅格（`react-grid-layout`）那一层有三处过渡：
+
+```
+.rg-size-bubble                      opacity 140ms + transform 140ms   缩放时右上角的「3 × 5」气泡
+.rg-dash .react-grid-item.rg-settled transform 180ms + box-shadow 220ms  松手后重阴影淡出
+.rg-dash .react-grid-item            transform 180ms                   邻居重排补间
+```
+
+这四条 `transition` 在 `data-power-save='1'` 和 `data-fx='off'` 下**一条都没有被守护**。
+
+#### 4.224.1 缺陷实测
+
+`pages/Overview.tsx` 内嵌 `<style>` 里（L77..1024）四态标记一共只出现 4 次，全部针对 `animation`：
+
+```css
+html[data-power-save='1'] .rg-dash .react-grid-item,
+html[data-reduce-motion='1'] .rg-dash .react-grid-item,
+html[data-fx='off'] .rg-dash .react-grid-item { animation: none; }
+html[data-hidden='1'] .rg-dash .react-grid-item { animation-play-state: paused; }
+```
+
+也就是说，**入场动画（`rgEnter`）停了，但缩放/重排的所有补间都还在跑**。省电模式下拖一张卡缩放一下，仍然有：140ms 气泡淡入、松手 220ms 重阴影淡出、邻居 180ms 滑到新位置 —— 三处都在合成线程上。
+
+用户的原话是「优化功耗」，这里恰好是唯一一处「省电模式没有真的省电」的地方。
+
+#### 4.224.2 为什么「减少动效」不受影响
+
+`index.css` L316-357 有一条全局兜底：
+
+```css
+html[data-reduce-motion='1'] *, html[data-reduce-motion='1'] *::before, *::after {
+  animation-duration: .001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: .001ms !important;
+  scroll-behavior: auto !important;
+}
+@media (prefers-reduced-motion: reduce) { html:not([data-reduce-motion='0']) 同上四条 }
+```
+
+所以 `data-reduce-motion='1'` 与系统 `prefers-reduced-motion: reduce` 下，所有过渡都被压到 1e-06s，**本来就没问题**。
+
+但这条兜底只挂了那两个状态。省电（`data-power-save='1'`）与关动效（`data-fx='off'`）走的是散落在 `index.css` 与内嵌 CSS 里的「组件级 `animation: none`」，一条也没管 `transition`。
+
+语义上这是倒挂的：省电是比「减少动效」更强的诉求，没道理保留更多过渡。
+
+#### 4.224.3 特异性：按 §4.147 的教训对齐
+
+`index.css` L2568-2576 记录过一次真实的翻车：
+
+> 基础规则是 `html[data-fx='on'] main#rg-main .apple-card:not(.fx-layer *):where(...)::after`，总特异性 (1,3,3)；而 `html[data-power-save='1'] main#rg-main .apple-card::after` 只有 (1,2,3) —— 实测就是这条输了，环照转。
+
+所以这次不给「状态前缀 + 短选择器」，而是**把基础选择器原样抄过来再加状态前缀**：
+
+| 基础规则 | 特异性 | 守护规则 | 特异性 |
+|---|---|---|---|
+| `.rg-size-bubble` | (0,1,0) | `html[data-power-save='1'] .rg-size-bubble` | (1,2,0) |
+| `.rg-dash .react-grid-item` | (0,2,0) | `html[data-power-save='1'] .rg-dash .react-grid-item` | (1,3,0) |
+| `.rg-dash .react-grid-item.rg-settled` | (0,3,0) | `html[data-power-save='1'] .rg-dash .react-grid-item.rg-settled` | (1,4,0) |
+
+#### 4.224.4 落点与 CSS 全文
+
+唯一改动文件 `desktop/src/pages/Overview.tsx`，插在 `.rg-dash .react-grid-item.rg-settled { … }` 之后、「悬停时把卡片抬到邻居之上」注释之前：
+
+```css
+/* —— 省电 / 关动效时，栅格这一层的过渡全部停掉 ——
+   本段 CSS 里原先只有「入场动画」做了四态守护（html[data-power-save='1']
+   .rg-dash .react-grid-item { animation: none }），**transition 一个都没管**。
+   ……（见源码，含为什么 reduce-motion 不动、特异性对齐 §4.147、只改时长不改终态） */
+html[data-power-save='1'] .rg-size-bubble,
+html[data-fx='off'] .rg-size-bubble {
+  transition: none;
+}
+html[data-power-save='1'] .rg-dash .react-grid-item.rg-settled,
+html[data-fx='off'] .rg-dash .react-grid-item.rg-settled {
+  transition: none;
+}
+html[data-power-save='1'] .rg-dash .react-grid-item,
+html[data-fx='off'] .rg-dash .react-grid-item {
+  transition: none;
+}
+```
+
+**只改时长，不改任何几何与终态**：气泡该出现时还是出现（只是当场出现）、松手后阴影还是会消失（只是当场消失）、邻居还是会落到最终位置（只是不补间）。
+
+`data-reduce-motion` 刻意不动 —— 1e-06s 是全局兜底的原意，再加一条 `transition: none` 只是重复。
+
+#### 4.224.5 实测四态 transitionDuration
+
+`reload({ignoreCache: true})` 后在首页切 `<html>` 的状态属性，读 `getComputedStyle`：
+
+```
+状态                     .react-grid-item            .rg-size-bubble
+基线（四态 0 / on）      transform, box-shadow       opacity, transform
+                         0.18s, 0.22s                0.14s, 0.14s
+data-power-save='1'      none, 0s                    none, 0s
+data-fx='off'            none, 0s                    none, 0s
+data-reduce-motion='1'   （不变，1e-06s）            （不变，1e-06s）
+还原                     transform 0.18s             opacity, transform 0.14s
+```
+
+探针为量 `.rg-settled` 临时给第一张卡加过该 class，已移除；随后 reload 收尾。四态最终 `on / 0 / 0 / 0`。
+
+#### 4.224.6 门禁
+
+```
+npx tsc --noEmit   exit 0
+chkcss.py          3257 行 / 158745 B / braces 301=301 / unclosed 0 / max depth>3 行 0（index.css 未动）
+chkbt.py           css block 77 .. 1024   issues 0   total 1997 行   ← 新基线（旧 77..990 / 1963）
+npm run build      7.82s
+                   CSS index-Bj_5MCxO.css 102.03 kB（gzip 18.57，hash 未变 —— 改的是内嵌样式）
+                   JS  index-BIHyDGDs.js 421.36 kB（gzip 132.07，旧 index-DT-MyhQt.js 420.09）
+```
+
+#### 4.224.7 踩坑
+
+**本段 CSS 在 TS 模板字符串里，注释中不能出现反引号。**
+
+第一版注释里用反引号包了四个选择器名，结果 `style.textContent = \`` 那个模板串被提前闭合：
+
+```
+tsc   src/pages/Overview.tsx(277,50): error TS1005: ';' expected.
+      （后接 1024 / 1026 / 1027 一串连锁报错，看着像是别处的语法问题）
+chkbt BACKTICK 277 ... issues 3
+```
+
+`pages/Overview.tsx` L268 早就写着「注意：本段 CSS 在 TS 模板字符串里，注释中不能出现反引号。」—— 那条注释就是为此存在的，这次是真踩到了。
+
+改成裸标识符（`index.css L316-357 有一条 * 加 !important 的`）后 `tsc exit=0` / `chkbt issues 0`。
+
+第二次修的时候还犯了个小错：删反引号时把紧随其后的「首屏入场」小标题连注释一起删了，回读源码才发现，已补回。**往内嵌模板串里插内容，改完必须回读插入点上下 20 行。**
+
+另一个记录点：**「有守护」不等于「守护对了属性」**。这里四态选择器写得整整齐齐，一眼看过去像已经照顾到了；但它们管的是 `animation`，而这层真正会动的三处全是 `transition`。查引脚时按「属性名」逐个对照，比按「状态名」扫一遍更可靠。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
