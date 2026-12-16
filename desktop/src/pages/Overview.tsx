@@ -252,11 +252,10 @@ function useGridStyles() {
   border-color: rgb(var(--c-border) / 0.6);
 }
 /* 松手落位的收尾：缩放中那张卡带着重阴影和描边，一松手瞬间全消失，
-   看着像"啪一下掉下来"。让阴影在 220ms 内淡出，给吸附一次收尾。 */
-.rg-dash .react-grid-item.rg-settled {
-  box-shadow: 0 10px 24px rgb(0 0 0 / 0.12);
-  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 220ms ease;
-}
+   看着像"啪一下掉下来"。让阴影在 220ms 内淡出，给吸附一次收尾。
+   §4.232：这条本身没错，但位置错了 —— 它必须排在下面「resizing 时
+   transition: none」那段的后面，否则松手那一刻 resizing 还在，同特异性下
+   后写的 none 会赢，淡出从头到尾不会发生。见下面那段的实测。 */
 /* —— 省电 / 关动效时，栅格这一层的过渡全部停掉 ——
    本段 CSS 里原先只有「入场动画」做了四态守护（html[data-power-save='1']
    .rg-dash .react-grid-item { animation: none }），**transition 一个都没管**。
@@ -311,10 +310,14 @@ html[data-fx='off'] .rg-dash .react-grid-item {
 .rg-dash .react-grid-item.react-draggable-dragging { z-index: 31; }
 /* 邻居重排时只过渡 transform（位置），宽高立刻生效。
    RGL 默认 transition 会连 width/height 一起补间，每帧都要重新布局卡内的图表，
-   卡顿时看得见；只补 transform 则又顺又便宜。 */
+   卡顿时看得见；只补 transform 则又顺又便宜。
+   §4.232：额外补一条 box-shadow。原来这里只有 transform，于是「松手后重阴影
+   消失」这一步没有任何过渡可用 —— 无论 rg-settled 那条怎么写，最后回到基础
+   规则时都是瞬断。transform 仍然只补位置，宽高不参与补间，性质没变。 */
 .rg-dash .react-grid-item {
-  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
-  transition-property: transform;
+  transition:
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 220ms ease;
   container-type: inline-size;
 }
 /* 正在被拖/被缩的那块必须跟手，任何补间都会让它"漂"。
@@ -323,6 +326,32 @@ html[data-fx='off'] .rg-dash .react-grid-item {
 .rg-dash .react-grid-item.resizing,
 .rg-dash .react-grid-item.react-resizable-resizing {
   transition: none;
+}
+/* §4.232 松手落位的收尾 —— 这一条**必须**排在上面那段 transition: none 之后。
+   原先它在 L256，也就是排在 resizing 之前。而 onResizeStop 里是先
+   classList.add('rg-settled')、RGL 稍后才摘掉 resizing（实测：add 在
+   mouseup 同帧，resizing 在 ~270ms 后被摘；rg-settled 自己 260ms 后被 setTimeout
+   摘掉）。于是松手那一刻两个类同时在：两条规则特异性都是 (0,3,0)，后写的
+   transition: none 赢 → 220ms 的阴影淡出一次都没播过。
+
+   实测（逐 20ms 采样 boxShadow，v0.2.128 修前）：
+     t=  1ms  resizing+settled  td 0s    rgba(0,0,0,0.18) 0 12px 32px
+     t= 23ms  两个都已摘       td 0.18s none              ← 直接从 0.18 跳到 none
+     t= 47..329ms              td 0.18s none              ← 没有任何中间值
+   阳性对照（临时给基础规则补 box-shadow 220ms）立刻出现
+   0.114 / 0.01 这类中间帧 → 证明链路与因果判断都成立。
+
+   阴影终值仍是 0 10px 24px /0.12（比缩放中的 0 12px 32px /0.18 更轻），
+   两段式：0.18 → 0.12（resizing 摘除后 220ms），再到 none（rg-settled 摘除后
+   220ms），合计约 480ms，收尾有落感而不是"啪一下"。
+   四态兜底 html[data-...='1'] 前缀是 (0,3,1) / (0,4,1)，仍高于本条 (0,3,0)，
+   省电与关动效下依然是瞬断，不会被这条抢回来。
+   注意：本段 CSS 在 TS 模板字符串里，注释中不能出现反引号。 */
+.rg-dash .react-grid-item.rg-settled {
+  box-shadow: 0 10px 24px rgb(0 0 0 / 0.12);
+  transition:
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 220ms ease;
 }
 /* 卡内密度按自身宽度连续缩放：同一份内容在 232px 和 354px 之间是渐变，
    而不是在某个断点上突然从「两行大字」跳到「一行小字」。 */
