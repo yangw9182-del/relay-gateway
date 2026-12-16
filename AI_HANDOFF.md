@@ -34788,6 +34788,169 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
 
 与最近几节的接续：§4.242 管 tools 形状归一、§4.258 管空 tools 删掉、§4.257 管顶层 `options` 删掉、**本节管 tools 上等默认值的 `strict: false` 删掉** —— 都在 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律，把各家客户端塞进 Chat 请求里的怪字段一个个接住。
 
+### 4.261 magpie undeclared_tools 历史调用过却未声明的工具补占位声明（chat::with_history_tools）—— 按需加载工具的 agent 不再被严格上游拒
+
+#### 4.261.1 本轮范围与结论
+
+按需加载工具的 agent（pi 与 T3 Code 的 `tool_search`、Gearclickist 在 Discord 上反馈的那个）每一轮只声明少数几个工具加 `tool_search`，而它的历史里留着**上一轮搜出来、这一轮已经不再声明**的工具的调用记录；什么都没得提供的请求还会发 `"tools": []` 配一段调用历史。OpenAI 的 Chat API 收这种历史，但更严格的上游——Kiro 或 Bedrock 前面的中继、逐个核对调用名的厂商——会指出那个工具名并拒掉整个请求。
+
+本轮把 magpie `internal/gateway/undeclared_tools.go`（pin `7eb2342`，8061 B）里的 Chat 一半移植成 `chat::with_history_tools`：给历史上调用过、而 `tools` 没声明的每个名字补一个占位声明（`stubTool` 的 Chat 形状），原本一个工具都没声明的请求再补一个 `tool_choice: "none"`。
+
+| 场景 | 旧行为 | 新行为 |
+|---|---|---|
+| 历史调用了 `tools` 已声明过的工具 | 原样 | 原样（`false`，一字不动） |
+| 历史调用了 `tools` 没声明的工具 | 原样 → 被严格上游拒 | 追加一个 `function` 占位声明 |
+| 同一名字在历史里出现多次 | 原样 | 只补**一次** |
+| `tools` 缺失 / `null` / `[]`，历史里有调用 | 原样 → 被 "must define tools" 拒 | 补占位声明 + `tool_choice: "none"` |
+| `tools` 为空但客户端**自己**给了 `tool_choice` | 原样 | 补占位声明，`tool_choice` 保持客户端给的值 |
+| 历史里没有工具调用 | 原样 | 原样（`false`） |
+| `tools` 存在但不是数组（`"none"` / `{}`） | 原样 | 原样（不去猜它的形状） |
+| `messages` 缺失 / 不是数组 / 调用项没有 `function.name` | 原样 | 原样（`false`） |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs`：`pub const STUB_TOOL_DESCRIPTION`、`pub fn with_history_tools(&mut Value) -> bool`、私有 `declare_tool_names` / `stub_tool` + 10 个单测 |
+| 挂点 | `crates/gw-api/src/relay.rs` 的 `normalize_wire_payload`：`Wire::Chat` 分支在 `shape_tools`（§4.242）之后、`without_tool_strict`（§4.260）之前 |
+| 依赖 | 新增 `use std::collections::HashSet`（同文件已有 `HashMap`），无新 crate |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 158 → **168**）；clippy 零新 warning；`rustfmt --check chat.rs` RC=0 |
+
+**明确不移植**：同文件里的 `refusesHistoryTools`（正则识别 4xx 体里的 "must define tools" / "not found"+"工具名"，含 `toolsMissing` 与 `toolNotDeclared` 两个正则）、`historyToolsRefused` 这个 unfit 记忆键，以及上游「先照原样发一次、被拒了再补」的重试状态机。本地没有 unfit 记忆层（`s.fits` / `s.markUnfit`），因此取**无条件**分支：补占位声明对能接受这种历史的上游完全无害——模型本来就不会去调一个「不可用」的工具，而它对不能接受的上游是唯一活路。Anthropic 的一半（`anthropicToolName` 名字正则、`input_schema`、`{"type":"none"}` 的 `tool_choice`）与 Responses 的一半（`namespace` 嵌套递归、`input[].type=="function_call"` 取名字、平铺 `name`）也不在本节。
+
+#### 4.261.2 契约一：`declare_tool_names` 认定「已声明」
+
+```rust
+fn declare_tool_names(tool: &Value, into: &mut HashSet<String>)
+```
+
+- 工具必须**是对象**，否则直接返回（数组里混字符串 / `null` 不影响其它项）；
+- 顶层 `name` 是非空字符串 → 收；
+- `function` 与 `custom` 两层的 `name` 是非空字符串 → 也收（Chat 的 `{"type":"function","function":{"name":…}}` 与 `{"type":"custom","custom":{"name":…}}`）；
+- 与上游 `declaredNames` 的差异：上游只在 `proto == Responses` 时递归 `namespace` 的 `tools`，Chat 一半本来就没有这一支，所以本地不实现；上游用 `tm["type"] == "namespace"` 比对，本地无此形状。
+
+#### 4.261.3 契约二：`stub_tool` 与常量
+
+```rust
+pub const STUB_TOOL_DESCRIPTION: &str = "Called earlier in this conversation; not available now.";
+
+fn stub_tool(name: &str) -> Value
+```
+
+产出（与上游 `stubTool` 的 `provider.Chat` 分支逐字段一致）：
+
+```json
+{"type":"function","function":{"name":"<name>","description":"Called earlier in this conversation; not available now.","parameters":{"type":"object","properties":{}}}}
+```
+
+`parameters` 是「收任何对象」的宽松 schema，与上游同一个 `map[string]any{"type":"object","properties": map[string]any{}}`。描述文案原样照抄上游常量，不改措辞。
+
+#### 4.261.4 契约三：`with_history_tools` 的六步
+
+```rust
+pub fn with_history_tools(payload: &mut Value) -> bool
+```
+
+1. `payload.as_object_mut()` 失败 → `false`；
+2. 先判定 `toolless`：`tools` 缺失或 `null` → true；`Value::Array` 且为空 → true；`Value::Array` 非空 → false；**其它任何形状**（字符串、对象、数字）→ 直接 `false` 返回（不去猜、不覆盖）；
+3. 用 `declare_tool_names` 把已声明的名字收进 `declared: HashSet<String>`；
+4. 遍历 `messages[]`（不是数组就跳过这一整步）：每条消息取 `tool_calls`（不是数组就跳过），每个调用取 `function.name`（不是字符串、或为空则跳过）；
+   - 若 `declared` 里有、或 `seen` 里已有（同一名字只补一次）→ 跳过；
+   - 否则 `seen.insert(n)` 并 `add.push(n)`——**保持首次出现的顺序**，与上游 `calledNames` 的 `seen` 语义一致；
+5. `add` 为空 → `false`（一个字节都不动）；
+6. 把 `add` 逐个 `stub_tool` 后写回：`tools` 是数组就 `extend`，否则（缺失 / `null`）插入新数组；若 `toolless` 且 `tool_choice` 键**不存在**，插入 `"none"`。返回 `true`。
+
+注意第 6 步的两个分支：`tools: []` 走 `Some(Value::Array(t))` 的 `extend`，空数组会直接长成 1 个 stub，不留空壳；`tools` 缺失或 `null` 则新建数组。两种情况都会因为 `toolless == true` 而补 `tool_choice`。
+
+#### 4.261.5 与同族函数的关系与辅助规则
+
+| 本文件已有函数 | 顺序 | 交互 |
+|---|---|---|
+| `shape_tools`（§4.242） | **必须在前** | 它会把各家的工具形状归一成 `{"type":"function","function":{…}}`；先归一，占位声明才能与之同形，`declare_tool_names` 也才能读到 `function.name` |
+| `without_tool_strict`（§4.260） | **必须在后** | 本节插进来的 stub 不带 `strict`，但客户端可能给别的工具带 `strict:false`；让它扫一遍更省心，也保证形状统一 |
+| `call_ids`（§4.247） | 无关 | 它补 `tool_calls[].id`，不改 `function.name`；但**排在本节之后**意味着本节读到的调用可能已经有 id——不影响名字提取 |
+| `tool_pairs_out`（§4.253） | 无关 | 它在更后面重排 tool 消息；stub 只动 `tools`，不动 `messages` |
+| `without_empty_tools`（§4.258） | 顺序相反 | §4.258 会删掉空 `tools` 与旁边的 `tool_choice`；本节若先跑就会把 `tools` 填满，于是 §4.258 不再命中。两者要的是互斥结果，本轮把本节排在前面（补 stub 优先于删空 tools）——见 .8 的取舍说明 |
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 只认 Chat 的调用形状 | `messages[].tool_calls[].function.name` | 本节只覆盖 `Wire::Chat`；Responses 的 `input[].type=="function_call"` 与 Anthropic 的 `content[].type=="tool_use"` 各有自己的块形状 |
+| 一个名字只补一次 | `HashSet` + `Vec` 双集合 | 上游同款；重复 stub 会让上游报「工具重名」 |
+| 补的顺序跟历史首次出现 | `add.push` 时按遍历序 | 上游 `calledNames` 就是「按顺序、每个一次」，保持可对比 |
+| 空名字不算 | `n.is_empty()` 跳过 | 上游 `if n != ""` |
+| 不猜 `tools` 的怪形状 | 非数组即整体 `false` | 覆盖一个 `"tools": "none"` 会让上游更困惑；宁可不作为 |
+| `tool_choice` 不覆盖客户端 | 只在键不存在时插入 | 客户端显式给 `"auto"` / `"required"` 是它的意图 |
+
+#### 4.261.6 接入点与出口分发
+
+`crates/gw-api/src/relay.rs` 的 `normalize_wire_payload` 的 `Wire::Chat` 分支，插在 `shape_tools` 的 `if` 之后、`without_tool_strict` 的 `if` 之前：
+
+```rust
+if chat::shape_tools(&mut v) { … §4.242 }
+if chat::with_history_tools(&mut v) {
+    tracing::info!("已给 Chat 请求里历史调用过但未声明的工具补上占位声明（§4.261）");
+}
+if chat::without_tool_strict(&mut v) { … §4.260 }
+if chat::call_ids(&mut v) { … §4.247 }
+…
+```
+
+**为什么必须在这一层**：`relay_any` 后面有一段重编码（插 `model`、`extra_body_for`），但 `cap_body` 缓存命中会**绕过**那段重编码；只在重编码处补，命中缓存的请求就漏了。`normalize_wire_payload` 在任何缓存 / 重编码之前对 `Value` 生效。
+
+**为什么在 `shape_tools` 之后**：`shape_tools` 负责把 `{"type":"function","name":…}` 这类平铺形状折成 `{"type":"function","function":{"name":…}}`，并把名字搬到 `function` 里。本节既要把 stub 造成同一种形状，又要靠 `function.name` 认出「已声明」，所以必须让归一先跑。
+
+**覆盖范围**：凡经 `normalize_wire_payload(Wire::Chat, …)` 的 Chat 入口——`chat_completions` / `global_chat` / `responses` / `messages` / `legacy_completions` / `gemini` 等——都被这一层覆盖。**不经过**它的原样转发路径（`relay_passthrough_core` 与 `passthrough_for_group`）不享受本条，与 §4.242~§4.260 同样边界。
+
+出口侧不需要改动：只是请求体在 `Value` 层被改，后面照旧选号、转发、编码。
+
+#### 4.261.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0 (14.70s)
+cargo test --workspace                                         RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 168（158 + 10），0 failed
+cargo clippy -p gw-protocol -p gw-api --all-targets             CLIPPY_DONE（新代码零 warning）
+rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
+```
+
+10 个单测（追加在 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_history_call_to_an_undeclared_tool_gets_a_stub` | 已声明的 `read_file` 不动、未声明的 `searched_tool` 补 stub（描述 / `parameters.type` / `type` 三个字段都对）、已有工具时不补 `tool_choice`；再跑一次 `false` 且不变 |
+| `a_request_with_no_tools_gets_stubs_and_a_none_choice` | 没有任何 `tools` 键 → 新建数组 + `tool_choice: "none"` |
+| `an_empty_tools_list_counts_as_toolless` | `"tools": []` → 长成 1 个 stub + `"none"` |
+| `a_tool_choice_the_client_sent_is_kept` | 客户端给的 `"auto"` 不被覆盖 |
+| `a_custom_tool_and_a_flat_name_both_count_as_declared` | `custom.name` 与平铺 `name` 都算已声明 → `false` 不变 |
+| `a_name_called_twice_is_stubbed_once` | 两轮都调 `dup` → 只 1 个 stub；空名字与没有 `function` 的调用不算 |
+| `a_body_without_history_calls_is_left_alone_for_history_tools` | 无调用 → `false`；`tool_calls` 不是数组也跳过 |
+| `tools_of_an_unknown_shape_are_left_alone_for_history_tools` | `"tools": "none"` → `false` 不变 |
+| `bodies_that_are_not_objects_are_left_alone_for_history_tools` | 数组体 / 无 messages / 字符串 messages 三种 |
+| `other_top_level_fields_survive_the_history_tool_stubs` | `model` / `temperature` / `messages` 原样保留 |
+
+改动文件清单（2 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/chat.rs` | LF | **144084 → 154928 B，3616 → 3894 行**：`use` 改为 `{HashMap, HashSet}`；在 `without_tool_strict` 之后新增 `STUB_TOOL_DESCRIPTION` / `with_history_tools` / `declare_tool_names` / `stub_tool` + 10 测；已 rustfmt |
+| `crates/gw-api/src/relay.rs` | LF | **111929 → 112532 B，2561 → 2568 行**：`normalize_wire_payload` Chat 分支在 `shape_tools` 之后加 4 行中文注释 + `with_history_tools` 调用 |
+
+#### 4.261.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（五条）：
+
+1. **没有可补的名字就不动**：`add` 为空即返回 `false`，`Value` 一字节没碰——这是绝大多数请求的路径。
+2. **不猜 `tools` 的怪形状**：`tools` 存在但不是 `Value::Array`（也不是 `null`）→ `false`。不会把 `"tools": "none"` 覆盖成数组。
+3. **`tool_choice` 不覆盖客户端**：只在键**不存在**时插入 `"none"`。
+4. **`messages` 的形状不合法就不补**：缺失 / 非数组 → 没有名字可补 → `false`；`tool_calls` 非数组、`function` 不是对象、`name` 不是非空字符串都只是跳过该项。
+5. **已声明的名字绝不重复补**：`declared` 与 `seen` 两个集合同时挡，重复 stub 不可能出现。
+
+**已知取舍**（四项）：
+
+- **不移植「被拒后重试」**：上游先照原样发、被 4xx 拒了才 `markUnfit(historyToolsRefused)` 并补 stub。本地没有 unfit 记忆层（键是 `providerID\x00model\x00proto`），也没有「按拒绝重译请求」的通道，所以改为**无条件补**。代价是对本来就不介意这种历史的上游也会多几个 stub 工具声明（少量字节 + 模型可能看到几个「不可用」的工具名）；收益是不必先吃一次 4xx。
+- **不动 Anthropic / Responses**：本节的三个函数只实现 Chat 形状。Anthropic 的 `{"name":…,"description":…,"input_schema":…}`、`{"type":"none"}` 的 `tool_choice`、`^[a-zA-Z0-9_-]+$` 的名字限制，以及 Responses 的平铺 `name` 与 `namespace` 递归都是另一套块形状，留给以后单独一节。
+- **与 §4.258 的顺序**：本节排在 `without_empty_tools` 之前（因为整段 `Wire::Chat` 的顺序里 `without_empty_tools` 是倒数第二步）——注意看 .6 列出的实际顺序：`with_history_tools` 在 `shape_tools` 之后立刻跑，`without_empty_tools` 在最后。所以历史上调用过工具、又发 `"tools": []` 的请求，本节会先把 `tools` 填上 stub，§4.258 便不再命中；反之历史里没有调用时，§4.258 照旧删空 tools。两者不冲突：前者需要 stub 才活得下去，后者只是清掉无用的空壳。
+- **每轮都补同一个 stub**：占位声明不是「一次性」的，下一轮如果历史里还留着那个调用、`tools` 还没声明它，就再补一次。这与上游一致（上游也是每轮按当前 `tools` 重算），也是唯一正确的做法——上游不认识这个工具，只有每轮都说一遍才不会被拒。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
