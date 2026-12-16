@@ -22,6 +22,7 @@ use gw_core::model::model_key;
 use gw_protocol::sse::{frame, SseBuffer, SseEvent};
 use gw_protocol::{anthropic, bodyfix, chat, completions, gemini, responses, StreamEncoder, Wire};
 use gw_runtime::bodycap::{self, Shape};
+use gw_runtime::farreset;
 use gw_runtime::picker::{self, PickCtx};
 use serde_json::{json, Map, Value};
 
@@ -848,6 +849,9 @@ pub async fn relay_any(
     let shape = body_shape(wire);
     let mut cap_refits = 0usize;
     let mut cap_body: Option<Bytes> = None;
+    // §4.243：最后一跳的「远 429」等待秒数与该跳上游的原始错误体；None 时最终出口
+    // 走原来的 wire_error，逐字节不变。
+    let mut far: Option<(u64, Vec<u8>)> = None;
     let client_key_label = gate.scoped_id.clone().unwrap_or_else(|| "root".into());
 
     let is_trae = headers
@@ -1464,6 +1468,16 @@ pub async fn relay_any(
                     }
                 }
                 last_kind = kind;
+                // §4.243：这一跳是 429 且「要等很久」（> 300s）时，记下等待与这一跳
+                // 的原始错误体，最终失败出口按「额度用完了」的措辞回，避免客户端
+                // 照着 Retry-After 睡几个小时。非远 429 与其它错误一概不记
+                // （同一请求里后一跳换了种错误时必须清掉，否则会改错响应体）。
+                far = if matches!(kind, ErrKind::Rate) {
+                    farreset::far_wait(retry_after)
+                        .map(|w| (w, raw.as_deref().unwrap_or(&[]).to_vec()))
+                } else {
+                    None
+                };
                 let note = match retry_after {
                     Some(secs) => format!("{}#{}: {detail}（Retry-After {secs}s）", picked.gid, picked.acct_name),
                     None => format!("{}#{}: {detail}", picked.gid, picked.acct_name),
@@ -1844,6 +1858,29 @@ pub async fn relay_any(
             err_kind: last_kind.as_str().into(),
             ..Default::default()
         });
+    }
+    // §4.243：最后一次失败是「要等几小时」的 429 时，按各客户端会停下的措辞把这个
+    // 拒绝说出来（`x-should-retry: false` + 按线协议改好的错误体），这一轮立刻结束，
+    // 而不是让客户端照着 Retry-After 干等（Codex 真会睡满）。没有这种证据时走原来的
+    // `wire_error`，响应体与头逐字节不变。
+    if let Some((wait, body)) = far {
+        let codex_header = headers
+            .keys()
+            .any(|k| k.as_str().to_ascii_lowercase().starts_with("x-codex-"));
+        let now_unix = (gw_runtime::state::now_millis() / 1000) as i64;
+        let said = farreset::end_turn_said(shape, &body, wait, now_unix, codex_header);
+        tracing::warn!(
+            wait, wire = wire.as_str(), "远 429（额度耗尽）：按结束本轮的说法回，不再让客户端按 Retry-After 干等"
+        );
+        let mut b = Response::builder()
+            .status(status)
+            .header("content-type", "application/json");
+        for (k, v) in &said.headers {
+            b = b.header(*k, v);
+        }
+        return b
+            .body(Body::from(said.body))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
     wire_error(
         wire,

@@ -11,6 +11,7 @@ pub mod checkin;
 pub mod cli_bridge;
 pub mod compact;
 pub mod extra_providers;
+pub mod farreset;
 pub mod harness_sanitize;
 pub mod local_proxy;
 pub mod memprof;
