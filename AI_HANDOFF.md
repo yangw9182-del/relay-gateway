@@ -35120,6 +35120,181 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
 
 与最近几节的接续：§4.242 管「tools 形状归一」、§4.260 管「删掉等于默认值的 `strict: false`」、§4.261 管「给历史调用的工具补 stub」、本节管「把工具参数根上的 union 折成 object」——四节都在 `normalize_wire_payload` 的 `Wire::Chat` 分支，同一份「没命中就逐字节不动」的纪律，共同让越来越挑剔的上游都能接住客户端发来的工具声明。
 
+### 4.263 magpie xai_body 的 toolsRequiredFilled 给每个 object 工具 schema 补空 required（chat::tools_required_filled）—— 不带参数的工具也能过 xAI 的 schema 校验
+
+#### 4.263.1 本轮范围与结论
+
+JSON Schema 里「没有 `required`」和「`required: []`」完全等价：都表示没有必填字段。但有的上游把两者当成不同形状。xAI 的接口就是如此：
+
+```text
+Invalid request content: Schema validation failed:
+[standard_violation] /required: null is not of type "array"
+```
+
+同一个 `{"type":"object","properties":{}}` 被拒，写成 `{"type":"object","properties":{},"required":[]}` 就收（#3392）。触发面很宽：Claude Code 的 `CronList`、`TaskStop`、`ListAgents`、`Workflow` 这些**不带参数**的工具根本不说 `required`，MCP 服务器生成的 schema 还可能把它写成 `"required": null`。
+
+本轮把 magpie `internal/gateway/xai_body.go`（pin `7eb2342`，9223 B）里的 `toolsRequiredFilled` / `fillRequired` / `ofTypeObject` 移植成 `chat::tools_required_filled`：给工具 schema 里**每一个 object 节点**补上 `required: []`。
+
+| 场景 | 旧行为 | 新行为 |
+|---|---|---|
+| object 节点没有 `required` | 原样（xAI 拒） | 补 `"required": []` |
+| object 节点 `required: null` | 原样（xAI 拒） | 换成 `"required": []` |
+| 非 object 节点 `required: null` | 原样（无意义的键） | 删掉该键 |
+| `required` 已经是数组 | 原样 | 原样（一个字节不动） |
+| `type: ["object","null"]` | 原样（xAI 拒） | 当作 object，补 `[]` |
+| `type` 是 `"string"` / `"array"` 等 | 原样 | 原样（不凭空加 `required`） |
+| 工具根本没有 schema（`parameters` / `input_schema` 都缺） | 原样 | 原样 |
+| 没有 `tools` / `tools` 不是数组 | 原样 | 原样（`false`） |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs`：`pub fn tools_required_filled(&mut Value) -> bool`、私有 `of_type_object` / `fill_required` + 两个常量表 + 10 个单测 |
+| 挂点 | `crates/gw-api/src/relay.rs` 的 `normalize_wire_payload`：`Wire::Chat` 分支在 `without_tool_strict`（§4.260）之后 |
+| 依赖 | 无新增（纯 `serde_json`，`Cargo.toml` / `Cargo.lock` 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 179 → **189**）；clippy 零 warning；`rustfmt --check chat.rs` RC=0 |
+
+**明确不做**：`mag_xai_body.go` 里还有三件事，本轮一条都不碰 —— `xaiBody` 本体（xAI 专用的整体改写装配）、`withoutStop`（xAI 拒 `stop`，需厂商门控）、`withoutNullReasoningContent`（xAI 拒 `reasoning_content: null`，需厂商门控）、`systemTurnsFolded`（把多条 system 折成一条，语义有争议）。它们都依赖「这个上游是不是 xAI」的判定，而本地的 `Group` 配置只有 `base_url` / `request_url`，没有厂商 preset 层；只有 `required: []` 这一条是**语义上完全等价**、任何上游都不吃亏的，所以单独摘出来做。
+
+#### 4.263.2 契约一：`of_type_object` 与 `fill_required`
+
+```rust
+fn of_type_object(s: &Map<String, Value>) -> bool
+```
+
+`s.get("type")` 是字符串时比 `== "object"`；是数组时看有没有元素等于 `"object"`；其它（缺失、数字、对象）一律 false。这与 JSON Schema 的 `type` 允许写成数组一致，也是上游 `ofTypeObject` 的形状。
+
+```rust
+fn fill_required(v: &mut Value) -> bool
+```
+
+1. 非对象 → `false`；
+2. `is_object = of_type_object(s)`；
+3. 看 `s.get("required")`：
+   - `Some(Value::Null)`：`is_object` 就写 `required: []`，否则 `remove("required")`；`changed = true`；
+   - `None`：`is_object` 就写 `required: []`、`changed = true`；否则什么都不做；
+   - 其它（已经是数组、或是个怪值）：**不动**（`_ => {}`）；
+4. 递归到子 schema：
+   - `SUBSCHEMA_KEYS`（15 个：`items` / `prefixItems` / `additionalItems` / `additionalProperties` / `unevaluatedItems` / `unevaluatedProperties` / `contains` / `propertyNames` / `not` / `if` / `then` / `else` / `anyOf` / `oneOf` / `allOf`）：值是对象就递归这个值，是数组就逐个元素递归；
+   - `SUBSCHEMA_MAP_KEYS`（5 个：`properties` / `patternProperties` / `$defs` / `definitions` / `dependentSchemas`）：值是对象就取 `values_mut()` 逐个递归；
+   - 其它键名忽略（`description` / `x-...` 等不影响）。
+5. 返回累计的 `changed`。
+
+**注意 `allOf` 在 `SUBSCHEMA_KEYS` 里**：`allOf` 的分支是并集语义，每个分支都是独立的 schema，各自的 object 节点都要补；漏了它，`allOf` 里的 object 就没补上。§4.262 的 `object_roots` 会把根上的 `allOf` 折掉，但那个函数只处理工具参数的**根**，嵌套的 `allOf` 原样留着，所以这里必须收。
+
+#### 4.263.3 契约二：`tools_required_filled` 的主体
+
+```rust
+pub fn tools_required_filled(payload: &mut Value) -> bool
+```
+
+1. `payload.as_object_mut()` 失败 → `false`；
+2. `tools` 缺失或不是 `Value::Array` → `false`；
+3. 逐个工具 `t.as_object_mut()`，失败 `continue`；
+4. 三条路径都试：
+   - `tm.get_mut("parameters")` → `fill_required`（Responses 的平铺形状）；
+   - `tm.get_mut("input_schema")` → `fill_required`（Anthropic 的形状）；
+   - `tm.get_mut("function")` 是对象时，`func.get_mut("parameters")` → `fill_required`（Chat 的形状）；
+5. 任一条真的改了 `changed = true`；返回 `changed`。
+
+与上游的差异：Go 的 `fillTools` 按 `proto` 分三路走（Chat 只走 `function.parameters`、Responses 只走平铺 `parameters`、Anthropic 只走 `input_schema`）。本地这一层是 `Wire::Chat` 分支，理论上只会遇到 Chat 形状；但同一个 `chat.rs` 里的其他函数（§4.242 `shape_tools`）也见过平铺形状，而且三种路径**互不干扰**（工具里同时有 `parameters` 和 `function.parameters` 时两边都补，语义一致）。所以这里三条都试，比按 proto 门控更省事，也不会多改：不存在的键就是 `None`，一次判断就跳过。
+
+#### 4.263.4 与同族工具改写函数的关系
+
+| 同轮/前轮函数 | 顺序 | 分工 |
+|---|---|---|
+| `shape_tools`（§4.242） | 在前 | 把平铺工具折成 `{"type":"function","function":{...}}`；**它搬 `parameters` 进 `function`**，所以必须排在它之后，否则这里补的 `required` 会跟着搬家但路径判断错位 |
+| `object_roots`（§4.262） | 在前 | 把参数**根**上的 `anyOf`/`oneOf`/`allOf` 折成 object；折完才可能出现「新生成的 object 节点没有 `required`」，本条正好补齐 |
+| `with_history_tools`（§4.261） | 在前 | 补 stub 工具；stub 的 `parameters` 是 `{"type":"object","properties":{}}` —— **没有 `required`**，本条会给它补上 `[]`（这是期望行为：stub 也要能过 xAI） |
+| `without_tool_strict`（§4.260） | 在前 | 删 `strict: false`；与 `required` 无交集 |
+| `without_empty_tools`（§4.258） | 在后 | 删空的 `tools`；如果本条刚补了 stub 或 required，`tools` 就非空了，不会被误删 |
+
+五条纪律一致：全是 `&mut Value -> bool`、无相关输入返回 `false` 且不写任何字段、在 `normalize_wire_payload` 的 Chat 分支里按顺序调用。
+
+#### 4.263.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 只补「语义上的空」 | 只在 `required` 缺失或 `null` 时写 `[]` | `[]` 与「没有」在 JSON Schema 里等价，对任何上游都不改语义 |
+| 已是数组不动 | `_ => {}` | 客户端明确写了必填字段，改写会改变校验行为 |
+| 非 object 节点的 `null` 直接删 | `remove("required")` | `required` 在非 object 节点上本来什么也不表示，留着只会被挑剔的上游拒 |
+| 递归覆盖 15 + 5 个关键字 | 两张常量表 | JSON Schema 里所有「值是 schema」的位置都要走，漏一个就漏一个 object 节点 |
+| `allOf` 也算子 schema | 放进 `SUBSCHEMA_KEYS` | `allOf` 的每个分支都是独立 schema，各有各的 object 节点 |
+| 不新建依赖 | 纯 `serde_json` | 无哈希、无编解码 |
+
+#### 4.263.6 接入点与出口分发
+
+`crates/gw-api/src/relay.rs` 的 `normalize_wire_payload` 的 `Wire::Chat` 分支现在这一段是：
+
+```rust
+if chat::without_tool_strict(&mut v) { ... §4.260 }
+// §4.263：不带参数的工具（Claude Code 的 CronList / TaskStop 等）的 object schema
+// 可以没有 required，MCP 的 schema 还可能写成 required: null；两者在 JSON Schema
+// 里都表示"没有必填"，但 xAI 的接口两种都拒（/required: null is not of type
+// "array"）。这里给每个 object 节点补 required: []，已是数组的节点不动。
+if chat::tools_required_filled(&mut v) {
+    tracing::info!("已给 Chat 请求里工具 schema 的 object 节点补上 required: []（§4.263）");
+}
+```
+
+**为什么必须在这一层**：`relay_any` 后面有一段重编码（插 `model`、`extra_body_for`），但 `cap_body` 缓存命中会**绕过**那段重编码；若只在重编码处补，命中缓存的请求就漏了。`normalize_wire_payload` 在任何缓存/重编码之前对 `Value` 生效。
+
+**覆盖范围**：`relay_any` 消费的 Chat 入口 —— `chat_completions`、`global_chat`、`responses`、`messages`、`legacy_completions`、`gemini` 等，凡经 `normalize_wire_payload(Wire::Chat, …)` 的请求都被这一层覆盖。**不经过** `normalize_wire_payload` 的原样转发路径（`relay_passthrough_core` 及其 `passthrough_for_group` 等）不享受本条 —— 与 §4.242 / §4.247 / §4.248 / §4.250–§4.262 同样的边界。
+
+出口侧不需要改动：只是请求体在 `Value` 层被改，后面照旧选号、转发、编码。
+
+#### 4.263.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0
+cargo test --workspace                                         RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 189（179 + 10），0 failed
+cargo test -p gw-protocol                                      189 passed / 0 failed
+cargo clippy -p gw-protocol -p gw-api --all-targets             CLIPPY_DONE（新代码零 warning，无 error）
+rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
+```
+
+10 个单测（追加在 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `an_object_tool_schema_without_required_gets_an_empty_one` | `{"type":"object","properties":{}}` → `required: []`；再跑 false 不变 |
+| `a_required_that_is_already_a_list_is_left_alone` | `required: ["a"]` → false 且不变 |
+| `a_null_required_becomes_an_empty_list_on_an_object_and_goes_elsewhere` | object 上 `null` → `[]`；`type:"string"` 上 `null` → 键被删 |
+| `a_type_list_that_has_object_counts_as_an_object` | `type:["object","null"]` → 补 `[]`；`type:["string","null"]` → false 不变 |
+| `nested_schemas_get_their_required_too` | `properties.deep`、`deep.properties.inner`、`items`、`oneOf[]`、`allOf[]` 全部补上 |
+| `every_schema_shape_a_tool_can_come_in_is_filled` | 平铺 `parameters` / `input_schema` / `function.parameters` 三条路径都补 |
+| `tools_that_are_not_objects_or_have_no_schema_are_skipped` | 字符串工具、无 schema 的工具跳过，其余仍被改 |
+| `a_schema_without_any_object_node_is_left_alone` | 只有 `string` / `integer` 属性 → false 不变 |
+| `bodies_without_a_tools_array_are_left_alone_for_required` | 无 tools / `tools:"none"` / 数组体 / `tools: []` 全 false |
+| `other_fields_of_a_tool_survive_the_required_fill` | `description` / `strict` / `additionalProperties` 都留着 |
+
+改动文件清单（2 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/chat.rs` | LF | **170176 B → 181790 B**：在 `fill_required` 之前新增 `tools_required_filled` + `SUBSCHEMA_KEYS` + `SUBSCHEMA_MAP_KEYS` + `of_type_object` + `fill_required` + 10 测；已 rustfmt |
+| `crates/gw-api/src/relay.rs` | LF | **113328 B → 113947 B**：`normalize_wire_payload` Chat 分支在 `without_tool_strict` 之后加 5 行中文注释 + `tools_required_filled` 调用 |
+
+#### 4.263.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（五条）：
+
+1. **`required` 已是数组不动**：`_ => {}` 分支不写任何字节，`changed` 保持原值 → 返回 `false`（若整棵树都没有可补的）。
+2. **没有 object 节点不动**：`of_type_object` 为 false 又没 `required` 的节点什么都不写；全是 `string` 属性的 schema 返回 `false` 且 `Value` 不变。
+3. **非对象工具 / 非数组 `tools` 不动**：`as_object_mut()` 与 `Value::Array` 匹配失败即返回 `false`。
+4. **一个字段都不删（除了无意义的 `required: null`）**：`properties` / `description` / `strict` / `additionalProperties` 全部保留。
+5. **同轮顺序不干扰**：`shape_tools`（折形状）→ `object_roots`（折根 union）→ `with_history_tools`（补 stub）→ `without_tool_strict`（删 strict）→ `tools_required_filled`（补 required）→ `without_empty_tools`（删空 tools）五者改的字段互不重叠。
+
+**已知取舍**（四项）：
+
+- **无条件补，不等被拒**：上游是「先照原样发、被拒后 `markUnfit` 才补」。本地没有 unfit 记忆层，取无条件分支。代价是「本来就不挑剔的上游也会收到 `required: []`」—— 但因为语义等价，这是安全的；上游的注释也明说「`required: []` 与没有 `required` 是一回事」。
+- **只覆盖 `normalize_wire_payload` 的 Chat 分支**：`relay_passthrough*` 原样转发路径不改 body。真要走原样转发又遇到 xAI 这种上游，需要单独在 passthrough 层加钩子（不在本轮）。
+- **`xaiBody` 的其余三步未移植**：`withoutStop`（xAI 拒 `stop`）、`withoutNullReasoningContent`（xAI 拒 `reasoning_content: null`）、`systemTurnsFolded`（多条 system 折一条）都要「这个上游是不是 xAI」的判定，本地没有厂商 preset 层；而这些改动**不是语义等价**的（删 `stop` 会改变停止条件、折 system 会改变消息结构），不能无条件做。
+- **`allOf` 既在 `SUBSCHEMA_KEYS` 里，也可能被 §4.262 折掉**：两条互不冲突 —— §4.262 只折**工具参数根**上的 union，嵌套的 `allOf` 仍由本条递归处理。
+
+与最近几节的接续：§4.242 管「tools 形状归一」、§4.260 管「删 `strict: false`」、§4.261 管「历史调用补 stub」、§4.262 管「根 union 折成 object」、本节管「object 节点补空 `required`」—— 五节都在 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律，共同让工具声明这部分在各家严格上游面前都能过。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
