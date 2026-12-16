@@ -28634,6 +28634,187 @@ npm run build      6.76s
                    JS  index-Bg72Lpx3.js  421.36 kB（gzip 132.07，旧 index-DW0nLMpU.js 同大小）
 ```
 
+### 4.227 玻璃模式把 Hero 注色和遥测卡材质一起摘了 —— 断线琥珀态也跟着消失
+
+玻璃开关（`data-glass='1'`）下有两处材质层没接回来。两处的形状完全一样：一条规则写成 `html:not([data-glass='1'])`，而另一侧什么也没补。
+
+#### 4.227.1 实测
+
+首页「运行概览」，graphite 亮色、obsidian 暗色，手动切 `dataset.glass`：
+
+```
+.rg-hero-card   glass=0  background-image
+                radial-gradient(88% 140% at 0% -8%, rgb(56 189 248 / 0.13) …),
+                radial-gradient(80% 128% at 100% 0%, rgb(139 92 246 / 0.065) …),
+                radial-gradient(70% 120% at 50% 118%, rgb(16 185 129 / 0.05) …),
+                linear-gradient(180deg, rgb(255 255 255 / 0.42) …)
+                glass=1  background-image
+                linear-gradient(180deg, rgb(255 255 255 / 0.42) …)      ← 三色注色全丢
+
+.rg-tele        glass=0  background-image  linear-gradient(180deg, rgb(245 158 11 / 0.10) …)
+                         ::before          linear-gradient(90deg, …, rgb(2 132 199 / …))
+                glass=1  background-image  none
+                         ::before          none                              ← 双 none
+```
+
+Hero 的 `box-shadow` 在玻璃下**仍然存在**（`0 1px 2px` 内描边 + `0 18px 44px -22px` accent 光晕，那条规则从来没有 glass 排除），所以「Hero 在玻璃下完全没特征」这个说法不成立。丢的只是三色注色 —— 它只剩下 §4.225 给 `.apple-card` 补的那条通用白高光，于是**比旁边普通卡还白**。Hero 是整页唯一承载身份感的元素，玻璃模式下反而被拉平成最素的一块。
+
+`.rg-tele`（侧栏引擎遥测卡）的问题更严重，因为它的材质层不是装饰，是**状态**：
+
+```
+accent 渐变  → 引擎已连上
+amber 渐变   → 引擎未连上（断线）
+```
+
+六条材质规则（本体亮/暗、`::before` 顶光线、off 态亮/暗、off 态 `::before`）全部写成 `html:not([data-glass='1'])`，注释写的是「玻璃主题不需要」。实测结果是在玻璃下 `background-image` 与 `::before` 同时塌成 `none`，那块卡退化成一块光秃秃的 `bg-elevated/70` 方卡 —— **断线状态不再读得出是断线**。这与 §4.226 的 StatCard 属同一类缺陷，但更严重一档：那边至少左侧 3px 色条（Tailwind `bg-*-500`，不受 glass 影响）还留着色相。
+
+#### 4.227.2 为什么 alpha 要降一档
+
+补玻璃版时把每条 alpha 都降一档，而不是原值照搬。两个理由：
+
+1. 玻璃底是 `0.76` 的半透面叠在模糊画布上，本身就比不透明卡更亮（`bg-surface/0.76` 透出 24% 的环境光 + §4.225 的镜面高光）。同一个 alpha 落在更亮的底上会显脏。
+2. Hero 那段注释里已经记过一次真实的对比度事故（`L2922-2924`，4.42 读数逼着非玻璃态把 alpha 压下去）。这次不重犯。
+
+另外 §4.225 已经推翻了「玻璃卡叠注色会发灰」这条原始判断 —— 环境光在卡片**背后**，不是叠在卡面上，0.76 透出的 24% 正是毛玻璃该有的取样。两处旧注释（Hero 上方、`.rg-tele` 上方）这次一并改正了，因为它们断言的东西和现在的实测正好相反。
+
+#### 4.227.3 Hero 玻璃态
+
+```css
+html[data-glass='1'] .rg-hero-card {
+  background-image:
+    radial-gradient(88% 140% at 0% -8%, rgb(56 189 248 / 0.11) 0%, rgb(56 189 248 / 0) 58%),
+    radial-gradient(80% 128% at 100% 0%, rgb(139 92 246 / 0.055) 0%, rgb(139 92 246 / 0) 62%),
+    radial-gradient(70% 120% at 50% 118%, rgb(16 185 129 / 0.042) 0%, rgb(16 185 129 / 0) 66%),
+    linear-gradient(180deg, rgb(255 255 255 / 0.42) 0%, rgb(255 255 255 / 0) 44%);
+}
+html.dark[data-glass='1'] .rg-hero-card {
+  background-image:
+    radial-gradient(88% 140% at 0% -8%, rgb(56 189 248 / 0.17) 0%, rgb(56 189 248 / 0) 58%),
+    radial-gradient(80% 128% at 100% 0%, rgb(139 92 246 / 0.095) 0%, rgb(139 92 246 / 0) 62%),
+    radial-gradient(70% 120% at 50% 118%, rgb(16 185 129 / 0.065) 0%, rgb(16 185 129 / 0) 66%),
+    linear-gradient(180deg, rgb(255 255 255 / 0.075) 0%, rgb(255 255 255 / 0) 44%);
+}
+```
+
+对照非玻璃值：亮 `0.13 / 0.065 / 0.05` + 白 `0.42@44%`，暗 `0.2 / 0.11 / 0.075` + 白 `0.05@46%`。玻璃版把三色各降一档，白高光换成 §4.225 给 `.apple-card` 那一档（亮 `0.42`、暗 `0.075`）—— 是**叠上去**而不是替换掉，所以最终结构与非玻璃完全同构，只差一层半透明底。
+
+特异性：`html[data-glass='1'] .rg-hero-card` = `(0,2,1)`，`html.dark[data-glass='1'] .rg-hero-card` = `(0,3,1)`，都高于它们要覆盖的 `.apple-card` 玻璃规则，且源码位置在其后。
+
+#### 4.227.4 `.rg-tele` 玻璃态
+
+```css
+html[data-glass='1'] .rg-tele {
+  background-image:
+    linear-gradient(180deg, rgb(var(--c-accent) / 0.085) 0%, rgb(var(--c-accent) / 0.017) 42%, transparent 100%);
+}
+html.dark[data-glass='1'] .rg-tele,
+html[data-theme='midnight'][data-glass='1'] .rg-tele,
+html[data-theme='forest'][data-glass='1'] .rg-tele,
+html[data-theme='nord'][data-glass='1'] .rg-tele {
+  background-image:
+    linear-gradient(180deg, rgb(var(--c-accent) / 0.14) 0%, rgb(var(--c-accent) / 0.035) 46%, transparent 100%);
+}
+html[data-glass='1'] .rg-tele::before {
+  content: ''; position: absolute; inset: 0 0 auto 0; height: 1px;
+  border-radius: 12px 12px 0 0;
+  background-image: linear-gradient(90deg, transparent 0%, rgb(var(--c-accent) / 0.48) 22%, rgb(var(--c-accent) / 0.26) 56%, transparent 100%);
+  pointer-events: none;
+}
+```
+
+off（断线）态与它对称，只是把 accent 换成琥珀：
+
+```css
+html[data-glass='1'] .rg-tele.rg-tele-off       { … rgb(245 158 11 / 0.085) → 0.017 @44% … }
+html.dark[data-glass='1'] .rg-tele.rg-tele-off,
+html[data-theme='midnight'|'forest'|'nord']…   { … rgb(245 158 11 / 0.14)  → 0.035 @48% … }
+html[data-glass='1'] .rg-tele.rg-tele-off::before {
+  background-image: linear-gradient(90deg, transparent 0%, rgb(245 158 11 / 0.55) 22%, rgb(245 158 11 / 0.24) 56%, transparent 100%);
+}
+```
+
+**`::before` 必须把 `content` / `position` / `inset` / `height` / `border-radius` / `pointer-events` 全部重写一遍。** 基础那条在玻璃态根本不匹配（它带 `:not([data-glass='1'])`），若这里只写 `background-image`，伪元素会因为缺 `content` 而整个不存在 —— 看上去像「规则写了但不生效」。
+
+非玻璃原值对照：accent 亮 `0.10 / 0.02@42%`、暗 `0.16 / 0.04@46%`；`::before` 亮 `0.55 / 0.30`、暗同；off 亮 `0.10 / 0.02@44%`、暗 `0.16 / 0.04@48%`；off 的 `::before` `0.62 / 0.28`。
+
+#### 4.227.5 八套主题验收
+
+`reload({ignoreCache: true})` 两次后，逐主题切 `data-theme` + `dark` 类 + `data-glass='1'`：
+
+```
+theme      hero 首段                tele 首段         hero 底            tele 底
+porcelain  rgba(56,189,248,0.11)    rgba(245,158,11,0.086)  rgba(255,255,255,0.76)  rgba(248,250,252,0.7)
+graphite   rgba(56,189,248,0.11)    rgba(245,158,11,0.086)  rgba(249,250,251,0.76)  rgba(241,243,247,0.7)
+obsidian   rgba(56,189,248,0.17)    rgba(245,158,11,0.14)   rgba(22,22,26,0.76)     rgba(32,32,38,0.7)
+midnight   rgba(56,189,248,0.17)    rgba(245,158,11,0.14)   rgba(16,26,48,0.76)     rgba(24,38,68,0.7)
+forest     rgba(56,189,248,0.17)    rgba(245,158,11,0.14)   rgba(15,36,28,0.76)     rgba(22,51,40,0.7)
+sakura     rgba(56,189,248,0.11)    rgba(245,158,11,0.086)  rgba(255,255,255,0.76)  rgba(253,244,246,0.7)
+sand       rgba(56,189,248,0.11)    rgba(245,158,11,0.086)  rgba(255,253,248,0.76)  rgba(249,244,235,0.7)
+nord       rgba(56,189,248,0.17)    rgba(245,158,11,0.14)   rgba(59,66,82,0.76)     rgba(67,76,94,0.7)
+```
+
+八套零 `none`，亮色四主题走 0.11 / 0.086，暗色四主题走 0.17 / 0.14（midnight / forest / nord 与非 `html.dark` 的 obsidian 都靠 `html.dark` 类命中，四条选择器并列是为了不依赖 `dark` 类是否被正确挂上）。
+
+#### 4.227.6 两态语义与画面
+
+accent（连上）与 off（断线）在玻璃下必须是两种颜色，实测：
+
+```
+                本体首段                         ::before 22% 处
+accent 亮  glass=0  rgba(2,132,199,0.10)   rgba(2,132,199,0.55)
+           glass=1  rgba(2,132,199,0.086)  rgba(2,132,199,0.48)
+accent 暗  glass=0  rgba(56,189,248,0.16)  rgba(56,189,248,0.55)
+           glass=1  rgba(56,189,248,0.14)  rgba(56,189,248,0.48)
+off    亮  glass=1  rgba(245,158,11,0.086) rgba(245,158,11,0.55)
+off    暗  glass=1  rgba(245,158,11,0.14)  rgba(245,158,11,0.55)
+```
+
+`::before` 实测 `height: 1px`、`content: ""`，不再是空伪元素。
+
+截图差分（graphite，1089×848，glass=0 → glass=1）：
+
+```
+hero 左上 (221,241,252) → (194,232,251)  d=(-27,-9,-1)   sky 回来了且比不开更深
+hero 右上 (238,238,250) → (240,240,250)  d=(2,2,0)
+hero 中段 (235,242,248) → (218,236,238)  d=(-17,-6,-10)
+hero 底部 (219,239,238) → (203,232,228)  d=(-16,-7,-10)  emerald 回来了
+下方普通卡 (249,250,252) → (245,246,248) d=(-4,-4,-4)
+画布      (228,233,239) → (227,232,238)  d=(-1,-1,-1)
+遥测卡底  (234,233,229) → (232,231,229)  d=(-2,-2,0)
+```
+
+普通卡只动 4 个色阶、画布 1 个，而 Hero 动 16–27 个 —— 玻璃下 Hero 现在明显比邻居更冷更绿，不再是「比邻居还白」。
+
+对比度按 §4.226 留下的方法论重测（只取 5×5 邻域全等的平坦背景，否则会把文字笔画当成卡面）：
+
+```
+obsidian glass=1  hero 标题行    n=1894  muted 6.26  ink 14.59
+                  hero 地址行    n=729   muted 6.31  ink 14.72
+                  hero 说明行    n=467   muted 6.17  ink 14.39
+                  hero 左列整段  n=935   muted 6.51  ink 15.19
+                  hero 右侧按钮  n=4211  muted 7.08  ink 16.51
+graphite glass=1  hero 顶部条带  n=851   muted 4.90  ink 13.56
+graphite glass=1  tele          n=522   muted 5.18
+obsidian glass=1  tele          n=354   muted 7.45
+```
+
+**中间那条教训**：第一版按「hero 左列整段 y 270-470」取样，得 obsidian muted 4.43，看起来像破了 AA。那一片正好是 sky 注色最浓的左上角、也是没有文字的装饰区；改成按**真实文字行**取样（标题行 / 地址行 / 说明行）后是 6.26 / 6.31 / 6.17，全都远高于 4.5。取色必须落在文字实际所在的行带里，装饰光斑的峰值没有意义。
+
+#### 4.227.7 门禁
+
+```
+npx tsc --noEmit   exit 0
+chkcss.py          lines 3556   bytes 176064   open braces 323 = close braces 323
+                   unclosed comments 0   max depth>3 lines 0
+                   （旧基线 3433 行 / 169012 B / braces 315=315）
+chkbt.py           css block 77 .. 1024   issues 0   total lines 1997（未动 Overview.tsx）
+npm run build      7.79s
+                   CSS index-BUIU1jTG.css 106.61 kB（gzip 18.87，旧 index-B6Ky5Yb3.css 104.66）
+                   JS  index-CXN_YwGg.js   421.36 kB（gzip 132.07）
+```
+
+本次只动 `background-image` / `border-radius` / 伪元素声明，零几何变化。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
