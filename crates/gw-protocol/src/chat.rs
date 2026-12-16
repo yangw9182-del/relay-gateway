@@ -922,6 +922,294 @@ fn joined_user_content(a: &Value, b: &Value) -> Option<Value> {
     Some(Value::Array(ap))
 }
 
+/// 把 Chat 请求里配不上对的工具调用与工具结果修好（就地改，返回是否动过）。
+///
+/// 移植 magpie `internal/gateway/chat.go` 的 `pairToolMessages` 与
+/// `mag_chattidy.go` 的 `toolPairsOut` / `toolsPaired` / `joinSplitChatCalls`：
+/// Kimi 的 Chat API 与 OpenAI 一样，工具交换配不上对就整请求拒掉——有调用没有
+/// 工具消息回答（"an assistant message with 'tool_calls' must be followed by tool
+/// messages responding to each 'tool_call_id'"），或有工具消息前面没有那个调用
+/// （"tool_call_id ... is not found"）。agent 的历史里常有这种轮次：在早期轮次
+/// 分叉、回复带着调用被中断、或一次调用的两个片段分在两条 assistant 消息里，
+/// 于是这段会话后面每一轮都被拒。
+///
+/// 规则（与上游一一对应）：一轮的调用分在连续两条 assistant 消息里时先合并到前
+/// 一条；没有回答的调用补一条说明结果不可用的工具消息；回答按调用顺序排好；
+/// 配不上任何调用的工具消息改成 user 消息（紧邻的 user 消息收进去，避免两条
+/// user 相邻）；夹在调用与回答之间的 system / developer 消息挪到回答之后；调用
+/// 与回答之间的空 assistant 轮丢掉。工具交换本来就配对时返回 `false`，一个字节
+/// 不动。
+pub fn tool_pairs_out(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    let Some(Value::Array(msgs)) = obj.get("messages") else {
+        return false;
+    };
+    // 有不认识的消息形状就整条不动，与上游解码失败时原样返回一致。
+    if msgs.iter().any(|m| !m.is_object()) {
+        return false;
+    }
+    if tools_paired(msgs) {
+        return false;
+    }
+    let Some(Value::Array(msgs)) = obj.get_mut("messages") else {
+        return false;
+    };
+    let joined = join_split_chat_calls(std::mem::take(msgs));
+    let paired = Pairer::default().run(joined);
+    obj.insert("messages".to_string(), Value::Array(paired));
+    true
+}
+
+/// 一条消息的 `role`，不是字符串时当空串（与 Go 里与字符串比较等价）。
+fn role_of(m: &Value) -> &str {
+    m.get("role").and_then(Value::as_str).unwrap_or("")
+}
+
+/// 一条消息的 `tool_calls`，缺失或不是数组时当空列表。
+fn chat_calls(m: &Value) -> &[Value] {
+    m.get("tool_calls")
+        .and_then(Value::as_array)
+        .map(|a| a.as_slice())
+        .unwrap_or(&[])
+}
+
+/// 一个 tool call 的 `id`，缺失或不是字符串时当空串。
+fn call_id(c: &Value) -> String {
+    c.get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+/// 一条工具消息的 `tool_call_id`。
+fn tool_msg_id(m: &Value) -> String {
+    m.get("tool_call_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+/// 一条工具消息 content 的文字：字符串本身，或它文本 part 用换行拼起来。
+fn content_text(c: Option<&Value>) -> String {
+    match c {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => {
+            let mut texts: Vec<&str> = Vec::new();
+            for p in parts {
+                if let Some(t) = p.get("text").and_then(Value::as_str) {
+                    if !t.is_empty() {
+                        texts.push(t);
+                    }
+                }
+            }
+            texts.join("\n")
+        }
+        _ => String::new(),
+    }
+}
+
+/// 工具交换是否已经配对：每条 assistant 的调用都被紧随其后的工具消息各回答一
+/// 次，每条工具消息也都回答着这样一个调用。
+fn tools_paired(msgs: &[Value]) -> bool {
+    let mut pending: HashMap<String, bool> = HashMap::new();
+    for m in msgs {
+        if role_of(m) == "tool" {
+            let id = tool_msg_id(m);
+            if !pending.contains_key(&id) {
+                return false;
+            }
+            pending.insert(id, false);
+            continue;
+        }
+        if pending.values().any(|open| *open) {
+            return false;
+        }
+        pending.clear();
+        if role_of(m) == "assistant" {
+            let calls = chat_calls(m);
+            if !calls.is_empty() {
+                let mut fresh: HashMap<String, bool> = HashMap::new();
+                for c in calls {
+                    let id = call_id(c);
+                    if fresh.contains_key(&id) {
+                        return false;
+                    }
+                    fresh.insert(id, true);
+                }
+                pending = fresh;
+            }
+        }
+    }
+    !pending.values().any(|open| *open)
+}
+
+/// 一轮的调用分在连续两条 assistant 消息里时把它们并到前一条。
+fn join_split_chat_calls(msgs: Vec<Value>) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::with_capacity(msgs.len());
+    for m in msgs {
+        let n = out.len();
+        let prev_empty = n == 0
+            || role_of(&m) != "assistant"
+            || role_of(&out[n - 1]) != "assistant"
+            || chat_calls(&out[n - 1]).is_empty()
+            || chat_calls(&m).is_empty();
+        if prev_empty {
+            out.push(m);
+            continue;
+        }
+        let extra: Vec<Value> = chat_calls(&m).to_vec();
+        let prev = out.last_mut().expect("out is not empty");
+        if let Some(Value::Array(calls)) = prev.get_mut("tool_calls") {
+            calls.extend(extra);
+        }
+        for k in ["content", "reasoning_content"] {
+            let add = m.get(k).and_then(Value::as_str).unwrap_or("");
+            if add.trim().is_empty() {
+                continue;
+            }
+            let existing = prev.get(k);
+            // 缺失与 null 都当没有（与 Go 里 nil 一致）；有值但不是字符串则不动。
+            if existing.is_some_and(|v| !v.is_null() && !v.is_string()) {
+                continue;
+            }
+            let was = existing.and_then(Value::as_str).unwrap_or("");
+            let whole = if was.trim().is_empty() {
+                add.to_string()
+            } else {
+                format!("{was}\n\n{add}")
+            };
+            prev[k] = Value::String(whole);
+        }
+    }
+    out
+}
+
+/// `pair_tool_messages` 的工作现场：待回答的调用、回答的排序、暂存的 system。
+#[derive(Default)]
+struct Pairer {
+    out: Vec<Value>,
+    pending: Vec<String>,
+    order: HashMap<String, usize>,
+    answered: HashMap<String, bool>,
+    tools: Vec<Value>,
+    held: Vec<Value>,
+}
+
+impl Pairer {
+    fn flush_tools(&mut self) {
+        if self.tools.is_empty() {
+            return;
+        }
+        let order = &self.order;
+        self.tools
+            .sort_by_key(|t| *order.get(&tool_msg_id(t)).unwrap_or(&0));
+        self.out.append(&mut self.tools);
+    }
+
+    /// 收尾一个交换：排好回答，给没被回答的调用补说明，再接上暂存的 system。
+    fn flush_pending(&mut self) {
+        self.flush_tools();
+        let pending = std::mem::take(&mut self.pending);
+        for id in pending {
+            if !self.answered.get(&id).copied().unwrap_or(false) {
+                self.out.push(json!({
+                    "role": "tool",
+                    "tool_call_id": id,
+                    "content": "[The result of this tool call is unavailable: the turn was interrupted.]"
+                }));
+            }
+        }
+        self.order.clear();
+        self.answered.clear();
+        self.out.append(&mut self.held);
+    }
+
+    /// 配不上任何调用的工具消息改成 user 消息，紧邻的 user 消息把文字收进去。
+    fn tool_as_user(&mut self, m: &Value) {
+        let mut text = content_text(m.get("content"));
+        if text.trim().is_empty() {
+            text = "Tool result received.".to_string();
+        }
+        if let Some(Value::String(was)) = self.out.last().and_then(|l| l.get("content")) {
+            if role_of(self.out.last().expect("checked")) == "user" {
+                let whole = format!("{was}\n\n{text}");
+                let last = self.out.last_mut().expect("checked");
+                last["content"] = Value::String(whole);
+                return;
+            }
+        }
+        self.out.push(json!({"role": "user", "content": text}));
+    }
+
+    fn run(mut self, msgs: Vec<Value>) -> Vec<Value> {
+        for m in msgs {
+            match role_of(&m) {
+                "assistant" => {
+                    let ids: Vec<String> = chat_calls(&m).iter().map(call_id).collect();
+                    if ids.is_empty() {
+                        if !self.pending.is_empty() && empty_assistant(&m) {
+                            continue;
+                        }
+                        self.flush_pending();
+                        self.out.push(m);
+                        continue;
+                    }
+                    self.flush_pending();
+                    self.out.push(m);
+                    for (i, id) in ids.into_iter().enumerate() {
+                        self.pending.push(id.clone());
+                        self.order.insert(id, i);
+                    }
+                }
+                "tool" => {
+                    let id = tool_msg_id(&m);
+                    if !self.order.contains_key(&id) {
+                        self.flush_pending();
+                        self.tool_as_user(&m);
+                        continue;
+                    }
+                    if self.answered.get(&id).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    self.answered.insert(id, true);
+                    self.tools.push(m);
+                }
+                "system" | "developer" => {
+                    if !self.pending.is_empty() {
+                        self.held.push(m);
+                        continue;
+                    }
+                    self.out.push(m);
+                }
+                _ => {
+                    self.flush_pending();
+                    self.out.push(m);
+                }
+            }
+        }
+        self.flush_pending();
+        self.out
+    }
+}
+
+/// assistant 轮是否什么也没说：没有调用、没有非空 thinking、content 空白。
+fn empty_assistant(m: &Value) -> bool {
+    if !chat_calls(m).is_empty() {
+        return false;
+    }
+    if let Some(s) = m.get("reasoning_content").and_then(Value::as_str) {
+        if !s.trim().is_empty() {
+            return false;
+        }
+    }
+    match m.get("content") {
+        Some(Value::String(s)) => s.trim().is_empty(),
+        _ => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1875,5 +2163,238 @@ mod tests {
         let s0 = str_msgs.clone();
         assert!(!silent_assistants_out(&mut str_msgs));
         assert_eq!(str_msgs, s0);
+    }
+
+    #[test]
+    fn an_unanswered_call_gets_a_note_that_it_was_interrupted() {
+        let mut p = json!({"messages": [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "ls", "arguments": "{}"}}
+            ]},
+            {"role": "user", "content": "never mind"}
+        ]});
+        assert!(tool_pairs_out(&mut p));
+        assert_eq!(p["messages"][1]["role"], json!("assistant"));
+        assert_eq!(
+            p["messages"][2],
+            json!({
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": "[The result of this tool call is unavailable: the turn was interrupted.]"
+            })
+        );
+        assert_eq!(p["messages"][3]["role"], json!("user"));
+        // 再跑一遍已经配对，一个字节不动。
+        let again = p.clone();
+        assert!(!tool_pairs_out(&mut p));
+        assert_eq!(p, again);
+    }
+
+    #[test]
+    fn a_paired_exchange_is_left_alone() {
+        let mut p = json!({"messages": [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "ok", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                {"id": "c2", "type": "function", "function": {"name": "b", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c1", "content": "one"},
+            {"role": "tool", "tool_call_id": "c2", "content": "two"},
+            {"role": "assistant", "content": "done"}
+        ]});
+        let before = p.clone();
+        assert!(!tool_pairs_out(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn answers_out_of_order_still_pair_so_the_body_is_left_alone() {
+        // 配对只要求每条工具消息回答着一个待回答的调用，顺序不入判定；
+        // 已经配对的体一个字节不动（与上游 toolsPaired 一致）。
+        let mut p = json!({"messages": [
+            {"role": "assistant", "content": "ok", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                {"id": "c2", "type": "function", "function": {"name": "b", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c2", "content": "two"},
+            {"role": "tool", "tool_call_id": "c1", "content": "one"}
+        ]});
+        let before = p.clone();
+        assert!(!tool_pairs_out(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn answers_are_put_in_the_order_of_their_calls_once_something_is_unpaired() {
+        // 同一轮里少了一个回答，于是整轮重排：回答按调用顺序排好，缺的补说明。
+        let mut p = json!({"messages": [
+            {"role": "assistant", "content": "ok", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                {"id": "c2", "type": "function", "function": {"name": "b", "arguments": "{}"}},
+                {"id": "c3", "type": "function", "function": {"name": "c", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c3", "content": "three"},
+            {"role": "tool", "tool_call_id": "c1", "content": "one"}
+        ]});
+        assert!(tool_pairs_out(&mut p));
+        let ids: Vec<_> = p["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == json!("tool"))
+            .map(|m| m["tool_call_id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(ids, vec!["c1", "c3", "c2"]);
+        assert_eq!(
+            p["messages"][3]["content"],
+            json!("[The result of this tool call is unavailable: the turn was interrupted.]")
+        );
+    }
+
+    #[test]
+    fn a_stray_tool_message_becomes_a_user_message() {
+        let mut p = json!({"messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "tool", "tool_call_id": "ghost", "content": "some result"},
+            {"role": "assistant", "content": "ok"}
+        ]});
+        assert!(tool_pairs_out(&mut p));
+        assert_eq!(p["messages"][0]["content"], json!("hi\n\nsome result"));
+        assert_eq!(p["messages"][1]["role"], json!("assistant"));
+        assert_eq!(p["messages"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_stray_tool_message_after_a_non_user_turn_stands_alone() {
+        let mut p = json!({"messages": [
+            {"role": "assistant", "content": "x"},
+            {"role": "tool", "tool_call_id": "ghost", "content": "   "}
+        ]});
+        assert!(tool_pairs_out(&mut p));
+        assert_eq!(p["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            p["messages"][1],
+            json!({"role": "user", "content": "Tool result received."})
+        );
+    }
+
+    #[test]
+    fn a_system_message_between_calls_and_answers_moves_after_them() {
+        let mut p = json!({"messages": [
+            {"role": "assistant", "content": "ok", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{}"}}
+            ]},
+            {"role": "system", "content": "be careful"},
+            {"role": "tool", "tool_call_id": "c1", "content": "one"}
+        ]});
+        assert!(tool_pairs_out(&mut p));
+        let roles: Vec<_> = p["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, vec!["assistant", "tool", "system"]);
+    }
+
+    #[test]
+    fn split_calls_over_two_assistant_turns_join_into_the_first() {
+        let mut p = json!({"messages": [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "first", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{}"}}
+            ]},
+            {"role": "assistant", "content": "second", "reasoning_content": "thinking", "tool_calls": [
+                {"id": "c2", "type": "function", "function": {"name": "b", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c1", "content": "one"},
+            {"role": "tool", "tool_call_id": "c2", "content": "two"}
+        ]});
+        assert!(tool_pairs_out(&mut p));
+        let msgs = p["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[1]["content"], json!("first\n\nsecond"));
+        assert_eq!(msgs[1]["reasoning_content"], json!("thinking"));
+        assert_eq!(msgs[1]["tool_calls"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_second_tool_answer_for_the_same_call_is_left_as_it_came() {
+        // 重复回答在配对判定里也算配对（每条都回答着一个待回答的调用），
+        // 所以整条不动；真正丢重复只在重排发生时才做。
+        let mut p = json!({"messages": [
+            {"role": "assistant", "content": "ok", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c1", "content": "one"},
+            {"role": "tool", "tool_call_id": "c1", "content": "one again"}
+        ]});
+        let before = p.clone();
+        assert!(!tool_pairs_out(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn duplicate_call_ids_in_one_turn_are_left_alone() {
+        let mut p = json!({"messages": [
+            {"role": "assistant", "content": "ok", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                {"id": "c1", "type": "function", "function": {"name": "b", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c1", "content": "one"}
+        ]});
+        // 同一个 id 出现两次：tools_paired 判不配对，pairToolMessages 重排后仍不合法，
+        // 但消息数不变、调用都还在。
+        assert!(tool_pairs_out(&mut p));
+        assert_eq!(p["messages"][0]["tool_calls"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn an_empty_assistant_between_calls_and_answers_is_dropped() {
+        let mut p = json!({"messages": [
+            {"role": "assistant", "content": "ok", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{}"}}
+            ]},
+            {"role": "assistant", "content": ""},
+            {"role": "tool", "tool_call_id": "c1", "content": "one"}
+        ]});
+        assert!(tool_pairs_out(&mut p));
+        let msgs = p["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[1]["role"], json!("tool"));
+    }
+
+    #[test]
+    fn tool_content_parts_become_text_when_a_stray_tool_turns_user() {
+        let mut p = json!({"messages": [
+            {"role": "tool", "tool_call_id": "ghost", "content": [
+                {"type": "text", "text": "line one"},
+                {"type": "image_url", "image_url": {"url": "http://x/y.png"}},
+                {"type": "text", "text": "line two"}
+            ]}
+        ]});
+        assert!(tool_pairs_out(&mut p));
+        assert_eq!(
+            p["messages"][0],
+            json!({"role": "user", "content": "line one\nline two"})
+        );
+    }
+
+    #[test]
+    fn bodies_without_messages_are_left_alone_for_tool_pairs() {
+        let mut arr = json!([{"role": "assistant", "tool_calls": []}]);
+        let a0 = arr.clone();
+        assert!(!tool_pairs_out(&mut arr));
+        assert_eq!(arr, a0);
+        let mut no_msgs = json!({"model": "m"});
+        let n0 = no_msgs.clone();
+        assert!(!tool_pairs_out(&mut no_msgs));
+        assert_eq!(no_msgs, n0);
+        let mut odd =
+            json!({"messages": [{"role": "assistant", "tool_calls": []}, "not an object"]});
+        let o0 = odd.clone();
+        assert!(!tool_pairs_out(&mut odd));
+        assert_eq!(odd, o0);
     }
 }

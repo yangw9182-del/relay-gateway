@@ -510,6 +510,12 @@ fn normalize_wire_payload(
             if chat::silent_assistants_out(&mut v) {
                 tracing::info!("已丢掉 Chat 请求里空白的 assistant 轮并合并相邻的 user 消息（§4.252）");
             }
+            // §4.253：Kimi 与 OpenAI 的 Chat API 对“工具交换”配不上对就拒整个请求（有调用没回答，或有工具消息前面没那个调用）。
+            // agent 的历史里常有这种轮次（分叉、被中断、一次调用拆在两条 assistant 里），之后每一轮都被拒；
+            // 这里把它们修好。工具交换本来就配对的请求逐字节不动。
+            if chat::tool_pairs_out(&mut v) {
+                tracing::info!("已把 Chat 请求里配不上对的工具调用与工具结果修好（§4.253）");
+            }
             Ok(v)
         }
         Wire::Completions => completions::request_to_chat(raw_val),
