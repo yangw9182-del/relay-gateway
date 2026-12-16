@@ -31545,6 +31545,186 @@ rustfmt --edition 2021 --check crates/gw-runtime/src/bodycap.rs   RC=0
 
 与 §4.239 / §4.240 的接续关系：三节都来自 magpie 同一目录，遵循同一条纪律——**先识别证据、再动最小范围、无证据走旧路径**。§4.239 管「请求体太大怎么办」，§4.240 管「响应账单算错了怎么办」，本节管「这条请求是不是压缩」，并让 §4.239 的拟合在压缩场景下更彻底一格。
 
+### 4.242 magpie 请求体文本修复（body_text）与 Chat 工具形状归一（chat_tool_shape）—— 坏字节折成 U+FFFD、异形 tool 折回 function 包装，合法请求逐字节不变
+
+#### 4.242.1 本轮范围与结论
+
+前面三节都在管「这条请求该不该换号、该不该改体、该算多少钱」。本节回到最靠入口的一层：**这条请求本身能不能被读懂**。
+
+两处真实故障，都不是网关自己造出来的，而是 agent 如实转述外部世界时带进来的：
+
+1. **体里不是合法的 UTF-8 文本**。agent 的 tool result 原样携带文件字节：读一份 GBK 编码的源码或日志（`\xd6\xd0\xce\xc4` 这类双字节序列）、或者在某处按字节截断了一个多字节字符。另有一类更隐蔽的：某段文本本是孤立代理（lone surrogate），被 JSON 编码器写成 `\ud800` 这种转义，而 Anthropic 的接口会直接报 `no low surrogate in string`。上游各家对这类体的反应**不一致**——DeepSeek / OpenAI 回 400，MiniMax 回 200 但内容为空——于是「同一个请求发出去，落到哪个号决定成败」。更糟的是 400 不会让 agent 改历史：它会带着同一段历史再发一次，接下来每一轮都失败。
+2. **Chat 路由上出现了别家形状的 tool**。Chat Completions 的 tool 必须是 `{"type":"function","function":{name,description,parameters,strict}}`，但客户端在 Chat 路由上发过的形状至少有四种：MCP 的 `{name,description,inputSchema}`（ZCode #2622）、Anthropic 的 `input_schema`、裸的 `{name,parameters}`、以及 Responses 的平铺 `{type:"function",name,…}`。严格的 Chat API 会直接拒（SenseNova 报 `field Tools[0].Type invalid, should be set` 与 `function cannot be empty`）；宽松但不校验的上游则会静默忽略这个 tool。本地解析同样读不到 name，于是翻译后的请求带着一批**没有名字的工具**发出去。
+
+上游 magpie（pin `7eb2342`）对应两个文件：`internal/gateway/body_text.go`（4254 B）与 `internal/gateway/chat_tool_shape.go`（2539 B）。两者共同的纪律是**只在「进来就坏」的形状上动手，合法的东西一个字节都不碰**——这也正是本轮能安全接在入口热路径上的前提。
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约一 | `crates/gw-protocol/src/bodyfix.rs`（新文件，319 行 / 11533 B）：`text_body`、`json_body`、`needs_text`、`fix_text`、`hex4`、`low_next`、`bytes_media`，11 个单测 |
+| 契约二 | `crates/gw-protocol/src/chat.rs` 追加 `unshaped_tool` + `pub fn shape_tools`，8 个单测（chat 自有测试 7 → 15） |
+| 挂载 | `crates/gw-protocol/src/lib.rs` 加 `pub mod bodyfix;`（字母序在 `anthropic` 与 `chat` 之间，+1 行） |
+| 消费点一 | `relay.rs` 的 `relay_any`：在 `serde_json::from_slice(&raw)` **之前**调 `text_body`，修好的体才拿去做解析 |
+| 消费点二 | `relay.rs` 的 `normalize_wire_payload`：仅在 `Wire::Chat` 分支 clone 之后调 `chat::shape_tools`，其余 wire 一字不动 |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 28 → 47）；`clippy` 新代码零 warning；`rustfmt --check bodyfix.rs` RC=0 |
+
+一句话概括结论：**两个函数都返回「我这次有没有动过」，没动过就走原来的字节与原路径**。
+
+#### 4.242.2 契约一：什么算「文本体」，什么一律不碰
+
+`text_body(content_type, body)` 是三段短路：
+
+```text
+text_body = if !json_body(ct, body) || !needs_text(body) { None }   // 原样，不拷贝，不分配
+            else { Some(fix_text(body)) }
+```
+
+返回 `Option<Vec<u8>>` 而不是直接返回 `Vec<u8>`，就是为了让「合法」这条路不产生任何拷贝——入口热路径上每次请求都要过这一关，多一次全量拷贝是不可接受的。
+
+**第一关 `json_body`：先确认它是 JSON，再看是不是本就不该当文本处理的类型。**
+
+- Content-Type 若存在：先按 `;` 切出媒体类型、trim、转小写（上游用 `mime.ParseMediaType`，解析失败时退化成整串小写加 trim；两者在「参数区不合法」时结论相同，因为 `multipart/` 依然是 `multipart/` 前缀）。
+- 以下一律 false（不是文本体）：`multipart/`、`audio/`、`image/`、`video/` 四个前缀，以及 `application/octet-stream`、`application/x-www-form-urlencoded` 两个全等。真图片、真音频、文件上传、表单——这些体里的「坏字节」是内容本身，改成 U+FFFD 等于破坏载荷。
+- 过了类型关，还要看形状：跳过开头的空格 / 制表 / 回车 / 换行后，**首字节必须是 `{` 或 `[`**。这挡住的是「Content-Type 写着 application/json 但体其实是纯文本」这类误标。
+
+**第二关 `needs_text`：扫一遍，判断到底有没有坏东西。** 两件事分开做：
+
+- 先 `str::from_utf8(body)`。不是合法 UTF-8 → 直接 true，不再往下扫。
+- 是合法 UTF-8 时，体里仍可能有**孤立的代理转义**（`\ud800` 这种 6 个 ASCII 字节本身是合法 UTF-8，但交给 JSON 解码器就炸）。所以还要沿反斜杠走一趟：
+  - `\` 后面不是 `u` → 这是一个普通转义（`\\`、`\"`、`\n`），跳过 2 字节。
+  - `\u` 取 4 位十六进制值：落在 `0xD800..=0xDBFF`（高代理）→ 看紧跟其后的下一个 `\uXXXX` 是不是低代理（`0xDC00..=0xDFFF`）：是则整对合法，跳过 12 字节；不是则 true（孤立高代理）。
+  - 落在 `0xDC00..=0xDFFF`（低代理）→ true，低代理不可能单独出现。
+  - 其余值（普通码位、或 `\u` 后面不足 4 位或非十六进制）→ 跳过 2 字节。**这里必须宽容**：`\u12`、`\uZZZZ` 这种「不是代理、但也谈不上合法」的转义原样留着，交给 JSON 解码器去报它自己的错——上游同样如此，本层不越权替解码器判错。
+
+`hex4` 的入参**从反斜杠开始**（`i` 指向 `\`）。这一点在移植时踩过一次坑：最初写成「直接读接下来的 4 个字节」，结果 `hex4` 恒返回 -1，`needs_text` 对所有含代理转义的体都返回 false，问题被静默吞掉。修法是把匹配写成 `match b { [b'\\', b'u', rest @ ..] => rest, _ => return -1 }`，语义与上游「传 `&body[i..]`、`i` 指向反斜杠」对齐。
+
+#### 4.242.3 契约二：修的时候每个坏字节换一个 U+FFFD
+
+`fix_text` 逐字节重建，规则只有两条轴：**遇到 `\` 看转义，遇到非 ASCII 看编码**。
+
+反斜杠分支：
+
+| 情况 | 输出 |
+|---|---|
+| `\` 后不是 `u` | 原样拷 2 字节（`\\` `\"` `\n` … 全不动） |
+| `\u` 但 4 位不合法（不足 4 位 / 非十六进制） | 只拷 `\u` 这 2 字节，后续按普通字节继续走 |
+| 高代理 + 紧跟合法低代理 | 拷 12 字节（成对代理完整保留） |
+| 高代理但无配对 | 写 6 字节 **`\ufffd`** |
+| 孤立低代理 | 写 6 字节 **`\ufffd`** |
+| 普通码位 | 拷 6 字节 |
+
+注意「写 `\ufffd` 而不是写 U+FFFD 的三个原始字节」：**这一段体的下一步就是 JSON 解码**，如果直接塞 `EF BF BD` 三个原始字节进一个转义位置，那它就是非法 JSON 了。所以转义位置写转义形式（6 个 ASCII 字节），原始字节位置才写原始形式。
+
+非反斜杠分支：ASCII 直接拷；≥0x80 时用 `str::from_utf8` 逐段解码——`Ok(s)` 取首个 `char` 拷 `len_utf8()` 字节；`Err(e)` 若 `e.valid_up_to() > 0` 就先把那段合法前缀拷走，否则写 3 字节原始 U+FFFD（`EF BF BD`）并**只前进 1 字节**。
+
+「只前进 1 字节」是本节的语义核心：**每个坏字节换一个 U+FFFD**，与 `encoding/json` 的输出一致。一个被截断的三字节汉字会变成三个 U+FFFD，而不是一个——这样长度关系可预测，也避免「一次吞掉多个字节」把后面的合法内容错位。
+
+为什么选「换 U+FFFD」而不是「拒绝这条请求」：坏字节来自 agent 如实转述的文件内容，不是客户端的错。拒绝会让那一轮之后每一轮都重发同一段历史、每一轮都被同一个理由拒掉，会话彻底卡死（这正是 §4.239 处理 413 时面对的同一种死锁形状）。折成 U+FFFD 则只损失那几个字符的可读性，对话继续。
+
+#### 4.242.4 契约三：Chat 工具形状的四种异形，与一条「什么时候才动手」
+
+`shape_tools(payload) -> bool`。动手的判据是三件事同时成立（`unshaped_tool`）：
+
+1. 这个 tool 是对象，且**没有** `function` 键（已经有 `function` 的就是标准形状，不动）；
+2. `type` 字段缺失，或等于 `"function"`（`type` 是别的东西——比如 `"web_search"`、`"computer_20241022"`——那是有意的非函数工具，不归本轮管）；
+3. 顶层 `name` 是**非空字符串**（读不到名字的 tool 无法归一：搬不出 name，硬套一个空 function 只会把问题从「形状不对」变成「形状对但名字空」）。
+
+三个判据都过才重写，且是逐 tool 判断——一个请求里混着标准 tool 与异形 tool 时，标准那些原封不动。`tools` 不存在、不是数组、或数组里一个异形都没有 → 直接 false 返回，体不动。
+
+重写一个 tool 的动作：
+
+- 从外层 `remove` 掉 `name`、`description`、`strict`，有哪个就搬进 `function` 对象哪个（`strict` 是 Responses 平铺形状会带的字段）。
+- 参数源的优先级是 **`parameters` > `inputSchema` > `input_schema`**：按这个顺序看，第一个存在的（不管它是什么类型，`null` 也算「存在」？——不算，只有键存在才取）搬进 `function.parameters`，其余两个键从外层删掉。如果外层同时有 `parameters` 与 `inputSchema`，取 `parameters`，`inputSchema` 丢弃——这正是「客户端已经按标准名字给了参数」的情形，优先信它。
+- 最后 `insert("type", "function")` 与 `insert("function", fn)`。
+- 外层剩下的字段（例如 `cache_control`）留在 `function` 旁边不动。这一点看着琐碎但要紧：某些厂商的 tool 缓存标记挂在 tool 对象外层，搬进 `function` 里它会失效。
+
+#### 4.242.5 接入点一：`relay_any` 解析请求体之前
+
+`relay::relay_any` 原本第一件事就是把 `raw` 丢给 `serde_json::from_slice`。坏了就在这里 400。改成：
+
+```rust
+let ct = headers.get("content-type").and_then(|v| v.to_str().ok());
+let fixed = bodyfix::text_body(ct, &raw);
+if let Some(b) = &fixed {
+    tracing::warn!(from = raw.len(), to = b.len(), "请求体含非 UTF-8 字节或孤立代理转义，已折成 U+FFFD（§4.242）");
+}
+let raw_val: Value = match serde_json::from_slice(fixed.as_deref().unwrap_or(&raw)) { … };
+```
+
+三个细节值得记：
+
+- **位置在解析之前**。`raw` 在这个函数里只被读这一次（全函数范围内的其他分支都用解析后的 `raw_val`），所以修好的体只要在这里替进去，下游（`normalize_wire_payload`、`model_locked`、`bun_host` hook、affinity、压缩识别、masking、上游转发、账本）看到的全是修好的版本，不需要第二处改动。
+- **`content-type` 从请求头读**。`bytes_media` 与 `json_body` 需要它区分「JSON 体」与「图片/音频/表单」。头缺失时 `ct == None`，`json_body` 退回只看首字节——这恰好覆盖了「某些客户端不带头但确实发 JSON」的情形（有单测 `a_missing_content_type_still_reads_the_first_byte` 覆盖）。
+- **日志只打长度**。坏字节本身可能包含用户数据（那正是问题所在），不能进日志。`from` / `to` 两个长度就足以说明规模，配合一条 warn 级别即可；不为此新增指标，也不节流（这类体在真实会话里本就低频）。
+
+`fixed == None`（合法体）时走 `&raw`，与原代码**逐字节相同**的输入、相同的错误分支、相同的错误文案。
+
+#### 4.242.6 接入点二：`normalize_wire_payload` 的 `Wire::Chat` 分支
+
+`normalize_wire_payload` 是「把任何 wire 的请求体折成 Chat 口径」的唯一入口。之前 `Wire::Chat` 分支只做两件事：确认是对象、clone 返回。现在多一步：
+
+```rust
+let mut v = raw_val.clone();
+if chat::shape_tools(&mut v) {
+    tracing::info!("已把 Chat 请求里非 Chat 形状的 tools 归一（§4.242）");
+}
+Ok(v)
+```
+
+为什么只有 `Wire::Chat` 需要这一步：其余四个 wire 的 `request_to_chat` 自己产出的是标准形状——`anthropic.rs` 读 `input_schema` 后重建 `function.parameters`；`gemini.rs` 从 `functionDeclarations` 重建；`responses.rs` 处理平铺 `type:"function"` 并带 `namespace_encoded`。也就是说**翻译路径早就把形状问题解决了**，缺口只在「客户端直接按 Chat 协议发、网关原样透传」这一条路上。在 `Wire::Chat` 分支补一次即可，不必在四个翻译器里各补一遍。
+
+为什么不用「凡是 tool 就重建」这种一刀切：重建意味着把 `Value` 序列化成新的 `Value`，字段顺序与数值字面量都可能变（`1.0` 与 `1`、`1e3` 与 `1000`）。而工具的 JSON Schema 里这些差别可能存在语义（虽然极少）。只在 `unshaped_tool` 命中时改，等价于「没病的 tool 一个字节不动」，这是本节不漂移的来源。
+
+#### 4.242.7 门禁与改动清单
+
+```text
+cargo check --workspace                                   RC=0
+cargo test --workspace                                    RC=0
+    gw-protocol 47（28 + bodyfix 11 + chat 8）
+    gw-runtime 88 / gw-api 55 / gw-core 34 / gw-cli 4，0 failed
+cargo test -p gw-protocol --lib                           47 passed / 0 failed
+cargo clippy -p gw-protocol -p gw-api --all-targets       RC=0
+    bodyfix.rs / chat.rs 新代码零 warning
+    （gw-protocol 历史 warning 在 responses.rs:246）
+rustfmt --edition 2021 --check crates/gw-protocol/src/bodyfix.rs   RC=0
+```
+
+`bodyfix.rs` 的 11 个单测覆盖：合法体原样返回 None；`\xff\xfe` → 两个 U+FFFD（逐字节断言，不是只数个数）；孤立高代理转义 → 6 字节 `\ufffd`；孤立低代理 → 同样替换；成对代理 `\ud83d\ude00` 完整保留；`\\ud800`（转义的反斜杠 + 字面 ud800）不被误认成代理；`\u12` / `\uZZZZ` 原样留下且与坏字节混在同一体里时各自处理各自的；七种 media type 与非 `{` `[` 首字节与非空体一律不碰；Content-Type 缺失但首字节是 `{` 仍处理；修完的体能被 `serde_json` 解析；已经是合法体的输入在修过一次之后仍然返回 None（幂等）。
+
+`chat.rs` 追加的 8 个单测覆盖：MCP 形状归一；Anthropic `input_schema` 归一；裸 `name+parameters` 与 Responses 平铺归一（同一个测试里两种形状一起验）；`parameters` 与 `inputSchema` 同时存在时取 `parameters`；已经带 `function` 的与非 `function` type 的都不动；一个请求里没有异形 tool 时整棵 `Value` 不动（用 `==` 比较前后）；没有 `name` 的 tool 原样保留；外层其他字段（`cache_control`）留在 `function` 旁边。
+
+clippy 在本轮抓到并修掉两处（都在新代码里）：
+
+- `REPLACEMENT_ESCAPE` 原本写成 `[b'\\', b'u', b'f', b'f', b'f', b'd']` 数组字面量，`clippy::byte_char_slices` 提示可写成字节串。改成 `const REPLACEMENT_ESCAPE: [u8; 6] = *b"\\ufffd";`（用 `*` 解引用是因为 `b"…"` 的类型是 `&[u8; 6]`，而调用点用的是 `extend_from_slice(&ARRAY)`）。
+- 测试里 5 处 `assert_eq!(needs_text(..), true / false)` 触发 `clippy::bool_assert_comparison`。改成 `assert!(needs_text(..))` / `assert!(!needs_text(..))`。
+
+改动文件清单（4 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/bodyfix.rs` | LF | **新增** 319 行 / 11533 B：`text_body` 三段短路 + `json_body` / `needs_text` / `fix_text` / `hex4` / `low_next` / `bytes_media` + 11 单测 |
+| `crates/gw-protocol/src/chat.rs` | LF | `unshaped_tool` + `pub fn shape_tools`，追加 8 单测（331 → 507 行，11776 → 19740 B） |
+| `crates/gw-protocol/src/lib.rs` | LF | `pub mod bodyfix;`（+1 行，2952 → 2969 B） |
+| `crates/gw-api/src/relay.rs` | LF | import 加 `bodyfix` / `chat`；`normalize_wire_payload` 的 `Wire::Chat` 分支调 `shape_tools`；`relay_any` 解析前调 `text_body`（2276 → 2316 行，95383 → 96578 B，236+/25−） |
+
+#### 4.242.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（四条，全部由内容自己决定，没有配置开关）：
+
+1. 体是合法 UTF-8、没有孤立代理转义、或根本不是 JSON/文本类型 → `text_body` 返回 `None` → `serde_json::from_slice(&raw)` 收到的是**同一个引用**，与改动前完全一致。
+2. `tools` 不存在、不是数组、或数组里没有异形 tool → `shape_tools` 返回 `false` → `raw_val.clone()` 原样成为 payload，一个字段都不动。
+3. `Wire::Completions` / `Responses` / `Anthropic` / `Gemini` 四个分支完全没有被触碰（它们的 `request_to_chat` 本来就产出标准形状）。
+4. 请求体被替换时只改「坏字节那几段」，其余字节按原顺序原样拷出——不是「重新序列化整个 `Value`」。这与 §4.239 的图像剔除同一条纪律：**改的是坏掉的那一段，不是整个体**。
+
+**已知取舍**（五项）：
+
+- **不因此拒请求，也不告知客户端**。修好之后请求照常发出，客户端收到的是正常回复。日志里有长度变化，但响应头里不加任何标记——加标记会改变响应形状，进而影响各家 agent 对响应的解析；而这类问题的恢复价值远大于可观测价值。
+- **每个坏字节一个 U+FFFD，不做更聪明的「猜测原意」**。GBK 双字节被当 UTF-8 读时会变成两个 U+FFFD，而不是还原成原本那个汉字。还原需要字符集探测（不可靠，且要额外的库与一次全量重编码），收益是把「两个占位符」变成「一个汉字」。不做。
+- **`needs_text` 的代理转义扫描是「一次线性扫 + 只在反斜杠处停下」**，不是完整 JSON 校验。它对**字符串外的** `\u`（理论上合法 JSON 里不该出现）同样会判为「有坏东西」并去修——修的动作对那一段是幂等的（合法转义原样拷贝），所以最坏结果只是多做一次拷贝，不会改坏内容。
+- **`shape_tools` 只处理 `tools`，不处理 `tool_choice` 与 `functions` 老字段**。`functions`（已废弃的 legacy 形状）本地本来就不产、也不解析；`tool_choice` 在 `responses.rs` 里另有专门映射，不属于「形状归一」的范围。若将来遇到客户端在 Chat 路由上用 `functions`，那是一个新的形状问题，需要单独一节。
+- **不做「坏 tool 就整条请求拒绝」**。没有 `name` 的 tool 原样保留，让它带着原形状发出去，由上游去报它自己的错——本层不替上游做准入判断。这与 §4.242.2 对 `\u12` / `\uZZZZ` 的态度一致：**只修自己有把握修的，其余原样交给下游**。
+
+与前三节的接续：§4.239 管「请求太大」，§4.240 管「账单算错」，§4.241 管「这条是不是压缩」，本节管「这条请求的字节本身坏没坏、工具形状认不认得出」。四节共守同一条纪律——**先识别证据、再动最小范围、无证据走旧路径**。本节是其中最靠前的一层：它在解析之前，所以它修出来的体是后面所有环节的输入。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
