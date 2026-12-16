@@ -598,6 +598,14 @@ fn normalize_wire_payload(
             if chat::without_empty_tools(&mut v) {
                 tracing::info!("已删掉 Chat 请求里空的 tools 与旁边的 tool_choice（§4.258）");
             }
+            // §4.264：xAI 自家的 /v1/chat/completions 与 /v1/messages 对任何非空的停止序列都回
+            // "Model grok-4.7 does not support parameter stop."（Claude Code 的 auto-mode
+            // 分类器带 ["</block>"]）；空的列表或空字符串它照收。这里删掉非空的 stop 与
+            // stop_sequences，回复会越过原停点一点但 max_tokens 仍兜住。只在模型名看得出是
+            // Grok 家的时候做；没有停止序列的请求逐字节不动。
+            if asked_model.as_deref().is_some_and(chat::grok_model) && chat::without_stop(&mut v) {
+                tracing::info!("已删掉 Chat 请求里 Grok 不支持的停止序列（§4.264）");
+            }
             Ok(v)
         }
         Wire::Completions => completions::request_to_chat(raw_val),

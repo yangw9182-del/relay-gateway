@@ -1894,6 +1894,50 @@ fn fill_required(v: &mut Value) -> bool {
     changed
 }
 
+/// 模型名是不是 xAI 的 Grok 家（`grok-4` / `grok-4.7` / `grok-code-fast-1` 等）。
+///
+/// 与 [`mistral_model`] / [`kimi_model`] 同一路：只按模型名判断，因为本地的
+/// `Group` 配置只有 `base_url` / `request_url`，没有厂商 preset 层。用于给
+/// xAI 自家 API 才需要的几处改写做门控。
+pub fn grok_model(model: &str) -> bool {
+    model.to_ascii_lowercase().contains("grok")
+}
+
+/// 删掉 Chat 请求顶层的 `stop`（就地改，返回是否动过）。
+///
+/// 移植 magpie `internal/gateway/xai_body.go` 的 `withoutStop` 在 Chat 一侧的语义。
+///
+/// xAI 自家的 `/v1/chat/completions` 与 `/v1/messages` 对任何非空的停止序列都回
+/// `Model grok-4.7 does not support parameter stop.`（#3392，guqing 的 Claude Code
+/// auto-mode 分类器带 `["</block>"]`）；空的列表或空字符串它照收，所以那两种原样留着。
+///
+/// 删掉之后回复会越过原本该停的位置继续一点，但 `max_tokens` 仍然兜住上限；分类器
+/// 的解析器对带不带收尾标签两种都认（上游注释原话）。`stop_sequences`（Anthropic 的
+/// 名字）一并处理，因为同一个函数也会被 Translate 之后的体碰到。
+///
+/// 非对象体、没有 `stop`、`stop` 是 `null` / 空数组 / 空字符串，都返回 `false` 且
+/// 不写任何字节。
+pub fn without_stop(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    for k in ["stop", "stop_sequences"] {
+        // 只放过 `null` / 空数组 / 空字符串：xAI 对这三种都照收，其余一律删。
+        let keep = match obj.get(k) {
+            None => true,
+            Some(Value::Null) => true,
+            Some(Value::Array(a)) => a.is_empty(),
+            Some(Value::String(s)) => s.is_empty(),
+            _ => false,
+        };
+        if !keep && obj.remove(k).is_some() {
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Mistral 一条 Chat 请求最多收几张图。
 ///
 /// 超过就回 400 `Total number of images exceeds the maximum allowed of 20.`
@@ -4576,5 +4620,107 @@ mod tests {
             p["tools"][0]["function"]["parameters"]["required"],
             json!([])
         );
+    }
+
+    #[test]
+    fn a_stop_sequence_list_is_dropped_for_grok() {
+        let mut p = json!({
+            "model": "grok-4.7",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stop": ["</block>"]
+        });
+        assert!(without_stop(&mut p));
+        assert_eq!(p.get("stop"), None);
+        assert_eq!(p["model"], json!("grok-4.7"));
+        // 再跑一遍：没有 stop 了，不动。
+        let again = p.clone();
+        assert!(!without_stop(&mut p));
+        assert_eq!(p, again);
+    }
+
+    #[test]
+    fn a_single_stop_string_and_stop_sequences_go_too() {
+        let mut p = json!({"stop": "\n\nHuman:", "model": "grok-4"});
+        assert!(without_stop(&mut p));
+        assert_eq!(p.get("stop"), None);
+        let mut q = json!({"stop_sequences": ["END"], "model": "grok-4"});
+        assert!(without_stop(&mut q));
+        assert_eq!(q.get("stop_sequences"), None);
+        // 两个都在的时候一次清掉。
+        let mut r = json!({"stop": ["a"], "stop_sequences": ["b"]});
+        assert!(without_stop(&mut r));
+        assert_eq!(r, json!({}));
+    }
+
+    #[test]
+    fn empty_and_null_stop_values_are_left_alone() {
+        for v in [json!([]), json!(""), json!(null)] {
+            let mut p = json!({"stop": v.clone(), "model": "grok-4"});
+            let before = p.clone();
+            assert!(!without_stop(&mut p), "{v}");
+            assert_eq!(p, before);
+        }
+        let mut none = json!({"model": "grok-4"});
+        assert!(!without_stop(&mut none));
+    }
+
+    #[test]
+    fn bodies_that_are_not_objects_are_left_alone_for_stop() {
+        let mut arr = json!([{"stop": ["x"]}]);
+        let a0 = arr.clone();
+        assert!(!without_stop(&mut arr));
+        assert_eq!(arr, a0);
+        let mut s = json!("stop");
+        assert!(!without_stop(&mut s));
+    }
+
+    #[test]
+    fn a_stop_of_an_unusual_shape_still_goes() {
+        // 数字、对象：xAI 一样不收，照删。
+        let mut p = json!({"stop": 3});
+        assert!(without_stop(&mut p));
+        assert_eq!(p.get("stop"), None);
+        let mut q = json!({"stop": {"weird": true}});
+        assert!(without_stop(&mut q));
+        assert_eq!(q.get("stop"), None);
+    }
+
+    #[test]
+    fn only_grok_models_ask_for_the_stop_removal() {
+        for m in ["grok-4", "grok-4.7", "GROK-code-fast-1", "x-ai/grok-3"] {
+            assert!(grok_model(m), "{m}");
+        }
+        for m in [
+            "gpt-5",
+            "claude-sonnet-4",
+            "deepseek-chat",
+            "mistral-large",
+            "gemini-2.5-pro",
+            "",
+        ] {
+            assert!(!grok_model(m), "{m}");
+        }
+    }
+
+    #[test]
+    fn other_top_level_fields_survive_the_stop_removal() {
+        let mut p = json!({
+            "model": "grok-4.7",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stop": ["</block>"],
+            "max_tokens": 256,
+            "temperature": 0.2
+        });
+        assert!(without_stop(&mut p));
+        assert_eq!(p["max_tokens"], json!(256));
+        assert_eq!(p["temperature"], json!(0.2));
+        assert_eq!(p["messages"][0]["content"], json!("hi"));
+    }
+
+    #[test]
+    fn a_message_level_stop_key_is_not_the_top_level_one() {
+        let mut p = json!({"messages": [{"role": "user", "content": "hi", "stop": ["x"]}]});
+        assert!(!without_stop(&mut p));
+        assert_eq!(p["messages"][0]["stop"], json!(["x"]));
     }
 }
