@@ -481,11 +481,6 @@ fn normalize_wire_payload(
             if chat::shape_tools(&mut v) {
                 tracing::info!("已把 Chat 请求里非 Chat 形状的 tools 归一（§4.242）");
             }
-            // §4.260：OpenCode 2 的 `@ai-sdk/openai-compatible` 给每个工具都加
-            // `strict: false`，而按白名单校验 Chat 字段的上游会为它拒整个请求
-            // （`Unsupported Chat Completions API field: tools[0].function.strict`）。
-            // `false` 就是这个字段的默认值，删掉对任何上游都不改语义，
-            // `strict: true` 则一律保留。没有 `strict: false` 的请求逐字节不动。
             // §4.262：Codex 桌面端的工具（如 codex_app 的 automation_update）parameters 根上是
             // anyOf/oneOf/allOf；xAI 的模型回 "tool parameter root must be an object type"，
             // Anthropic 的模型回 "input_schema does not support oneOf, allOf, or anyOf at the
@@ -502,8 +497,20 @@ fn normalize_wire_payload(
             if chat::with_history_tools(&mut v) {
                 tracing::info!("已给 Chat 请求里历史调用过但未声明的工具补上占位声明（§4.261）");
             }
+            // §4.260：OpenCode 2 的 `@ai-sdk/openai-compatible` 给每个工具都加
+            // `strict: false`，而按白名单校验 Chat 字段的上游会为它拒整个请求
+            // （`Unsupported Chat Completions API field: tools[0].function.strict`）。
+            // `false` 就是这个字段的默认值，删掉对任何上游都不改语义，
+            // `strict: true` 则一律保留。没有 `strict: false` 的请求逐字节不动。
             if chat::without_tool_strict(&mut v) {
                 tracing::info!("已删掉 Chat 请求里工具上等于默认值的 strict: false（§4.260）");
+            }
+            // §4.263：不带参数的工具（Claude Code 的 CronList / TaskStop 等）的 object schema
+            // 可以没有 required，MCP 的 schema 还可能写成 required: null；两者在 JSON Schema
+            // 里都表示"没有必填"，但 xAI 的接口两种都拒（/required: null is not of type
+            // "array"）。这里给每个 object 节点补 required: []，已是数组的节点不动。
+            if chat::tools_required_filled(&mut v) {
+                tracing::info!("已给 Chat 请求里工具 schema 的 object 节点补上 required: []（§4.263）");
             }
             // §4.247：上游流式回复漏掉 call id 时，客户端会把那一轮记成 id:""；
             // 严格的上游（WorkBuddy AI 400 code 11133）之后每轮都拒。这里给没有

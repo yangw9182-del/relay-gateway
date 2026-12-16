@@ -1765,6 +1765,135 @@ fn object_root_in(root: &Map<String, Value>, ps: &mut Map<String, Value>, depth:
     true
 }
 
+/// 给 Chat 请求里每个工具 schema 的 object 节点补上 `required`（就地改，返回是否动过）。
+///
+/// 移植 magpie `internal/gateway/xai_body.go` 的 `toolsRequiredFilled` / `fillRequired` /
+/// `ofTypeObject`。
+///
+/// 场景：一个工具的 object schema 可以完全不说 `required`（Claude Code 的 `CronList`、
+/// `TaskStop`、`ListAgents`、`Workflow` 这些不带参数的工具就不说），MCP 服务器的 schema
+/// 还可能把它写成 `"required": null`。两者在 JSON Schema 里一个意思（没有必填字段），但
+/// xAI 的接口两种都拒：`Invalid request content: Schema validation failed:
+/// [standard_violation] /required: null is not of type "array"`（#3392，
+/// `{"type":"object","properties":{}}` 被拒、同样内容带 `"required":[]` 就收）。
+///
+/// 补的是**语义上的空**：`required: []` 与「没有 required」在 JSON Schema 里等价，所以对
+/// 任何上游都不改语义。`required` 已经是真数组的节点一字不动；`required: null` 出现在
+/// 不是 object 的节点上时，那里本来什么也不表示，直接删掉。
+///
+/// schema 在三种形状里都能找到：`parameters`（Responses 的平铺）、`input_schema`
+/// （Anthropic）、以及 `function.parameters`（Chat）。
+pub fn tools_required_filled(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    let Some(Value::Array(tools)) = obj.get_mut("tools") else {
+        return false;
+    };
+    let mut changed = false;
+    for t in tools.iter_mut() {
+        let Some(tm) = t.as_object_mut() else {
+            continue;
+        };
+        for k in ["parameters", "input_schema"] {
+            if let Some(sch) = tm.get_mut(k) {
+                changed |= fill_required(sch);
+            }
+        }
+        if let Some(func) = tm.get_mut("function").and_then(Value::as_object_mut) {
+            if let Some(sch) = func.get_mut("parameters") {
+                changed |= fill_required(sch);
+            }
+        }
+    }
+    changed
+}
+
+/// JSON Schema 里「值本身是 schema」的关键字（一个，或一个数组）。
+const SUBSCHEMA_KEYS: [&str; 15] = [
+    "items",
+    "prefixItems",
+    "additionalItems",
+    "additionalProperties",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+    "contains",
+    "propertyNames",
+    "not",
+    "if",
+    "then",
+    "else",
+    "anyOf",
+    "oneOf",
+    "allOf",
+];
+
+/// JSON Schema 里「值是名字到 schema 的映射」的关键字。
+const SUBSCHEMA_MAP_KEYS: [&str; 5] = [
+    "properties",
+    "patternProperties",
+    "$defs",
+    "definitions",
+    "dependentSchemas",
+];
+
+/// schema 是不是 object：`type: "object"`，或类型列表里有 `"object"`。
+fn of_type_object(s: &Map<String, Value>) -> bool {
+    match s.get("type") {
+        Some(Value::String(t)) => t == "object",
+        Some(Value::Array(a)) => a.iter().any(|e| e.as_str() == Some("object")),
+        _ => false,
+    }
+}
+
+/// 给 schema 的每个 object 节点补上 `required: []`（它没有、或是 `null` 时），递归到它
+/// 自己带的子 schema；返回是否动过。`required` 已经是数组的节点不动。
+fn fill_required(v: &mut Value) -> bool {
+    let Some(s) = v.as_object_mut() else {
+        return false;
+    };
+    let is_object = of_type_object(s);
+    let mut changed = false;
+    match s.get("required") {
+        Some(Value::Null) => {
+            if is_object {
+                s.insert("required".to_string(), Value::Array(Vec::new()));
+            } else {
+                s.remove("required");
+            }
+            changed = true;
+        }
+        None => {
+            if is_object {
+                s.insert("required".to_string(), Value::Array(Vec::new()));
+                changed = true;
+            }
+        }
+        _ => {}
+    }
+    for k in SUBSCHEMA_KEYS {
+        match s.get_mut(k) {
+            Some(Value::Object(_)) => {
+                changed |= fill_required(&mut s[k]);
+            }
+            Some(Value::Array(a)) => {
+                for e in a.iter_mut() {
+                    changed |= fill_required(e);
+                }
+            }
+            _ => {}
+        }
+    }
+    for k in SUBSCHEMA_MAP_KEYS {
+        if let Some(Value::Object(m)) = s.get_mut(k) {
+            for e in m.values_mut() {
+                changed |= fill_required(e);
+            }
+        }
+    }
+    changed
+}
+
 /// Mistral 一条 Chat 请求最多收几张图。
 ///
 /// 超过就回 400 `Total number of images exceeds the maximum allowed of 20.`
@@ -4268,6 +4397,184 @@ mod tests {
         assert_eq!(
             p["tools"][1]["function"]["parameters"]["properties"]["b"],
             json!({"type": "string"})
+        );
+    }
+
+    #[test]
+    fn an_object_tool_schema_without_required_gets_an_empty_one() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "cron_list",
+            "parameters": {"type": "object", "properties": {}}
+        }}]});
+        assert!(tools_required_filled(&mut p));
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"]["required"],
+            json!([])
+        );
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"]["properties"],
+            json!({})
+        );
+        // 再跑一遍：required 已经是数组，不动。
+        let again = p.clone();
+        assert!(!tools_required_filled(&mut p));
+        assert_eq!(p, again);
+    }
+
+    #[test]
+    fn a_required_that_is_already_a_list_is_left_alone() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]}
+        }}]});
+        let before = p.clone();
+        assert!(!tools_required_filled(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn a_null_required_becomes_an_empty_list_on_an_object_and_goes_elsewhere() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {
+                "obj": {"type": "object", "properties": {}, "required": null},
+                "str": {"type": "string", "required": null}
+            }, "required": null}
+        }}]});
+        assert!(tools_required_filled(&mut p));
+        let ps = &p["tools"][0]["function"]["parameters"];
+        assert_eq!(ps["required"], json!([]));
+        assert_eq!(ps["properties"]["obj"]["required"], json!([]));
+        // 不是 object 的节点上，null 的 required 什么也不表示，删掉。
+        assert_eq!(ps["properties"]["str"].get("required"), None);
+    }
+
+    #[test]
+    fn a_type_list_that_has_object_counts_as_an_object() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": ["object", "null"], "properties": {"a": {"type": "string"}}}
+        }}]});
+        assert!(tools_required_filled(&mut p));
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"]["required"],
+            json!([])
+        );
+        // 类型列表里没有 object 的节点不动，也不凭空加 required。
+        let mut q = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": ["string", "null"]}
+        }}]});
+        let q0 = q.clone();
+        assert!(!tools_required_filled(&mut q));
+        assert_eq!(q, q0);
+    }
+
+    #[test]
+    fn nested_schemas_get_their_required_too() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {
+                "deep": {"type": "object", "properties": {"inner": {"type": "object"}}},
+                "list": {"type": "array", "items": {"type": "object", "properties": {}}},
+                "one": {"oneOf": [{"type": "object"}, {"type": "object"}]},
+                "all": {"allOf": [{"type": "object"}]}
+            }}
+        }}]});
+        assert!(tools_required_filled(&mut p));
+        let ps = &p["tools"][0]["function"]["parameters"];
+        assert_eq!(ps["required"], json!([]));
+        assert_eq!(ps["properties"]["deep"]["required"], json!([]));
+        assert_eq!(
+            ps["properties"]["deep"]["properties"]["inner"]["required"],
+            json!([])
+        );
+        assert_eq!(ps["properties"]["list"]["items"]["required"], json!([]));
+        assert_eq!(ps["properties"]["one"]["oneOf"][0]["required"], json!([]));
+        assert_eq!(ps["properties"]["one"]["oneOf"][1]["required"], json!([]));
+        assert_eq!(ps["properties"]["all"]["allOf"][0]["required"], json!([]));
+    }
+
+    #[test]
+    fn every_schema_shape_a_tool_can_come_in_is_filled() {
+        let mut p = json!({"tools": [
+            {"name": "flat", "parameters": {"type": "object", "properties": {}}},
+            {"name": "claude", "input_schema": {"type": "object", "properties": {}}},
+            {"type": "function", "function": {"name": "chat", "parameters": {"type": "object"}}}
+        ]});
+        assert!(tools_required_filled(&mut p));
+        assert_eq!(p["tools"][0]["parameters"]["required"], json!([]));
+        assert_eq!(p["tools"][1]["input_schema"]["required"], json!([]));
+        assert_eq!(
+            p["tools"][2]["function"]["parameters"]["required"],
+            json!([])
+        );
+    }
+
+    #[test]
+    fn tools_that_are_not_objects_or_have_no_schema_are_skipped() {
+        let mut p = json!({"tools": [
+            "not a tool",
+            {"type": "function", "function": {"name": "plain"}},
+            {"type": "function", "function": {"name": "ok", "parameters": {"type": "object"}}}
+        ]});
+        assert!(tools_required_filled(&mut p));
+        assert_eq!(
+            p["tools"][2]["function"]["parameters"]["required"],
+            json!([])
+        );
+        assert_eq!(
+            p["tools"][1],
+            json!({"type": "function", "function": {"name": "plain"}})
+        );
+    }
+
+    #[test]
+    fn a_schema_without_any_object_node_is_left_alone() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"properties": {"a": {"type": "string"}, "b": {"type": "integer"}}}
+        }}]});
+        let before = p.clone();
+        assert!(!tools_required_filled(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn bodies_without_a_tools_array_are_left_alone_for_required() {
+        let mut no_tools = json!({"model": "m", "messages": []});
+        let n0 = no_tools.clone();
+        assert!(!tools_required_filled(&mut no_tools));
+        assert_eq!(no_tools, n0);
+        let mut bad = json!({"tools": "none"});
+        assert!(!tools_required_filled(&mut bad));
+        let mut arr = json!([{"type": "object"}]);
+        assert!(!tools_required_filled(&mut arr));
+        let mut empty = json!({"tools": []});
+        assert!(!tools_required_filled(&mut empty));
+    }
+
+    #[test]
+    fn other_fields_of_a_tool_survive_the_required_fill() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "description": "does things",
+            "parameters": {"type": "object", "properties": {"a": {"type": "string"}}, "additionalProperties": false},
+            "strict": true
+        }}]});
+        assert!(tools_required_filled(&mut p));
+        assert_eq!(
+            p["tools"][0]["function"]["description"],
+            json!("does things")
+        );
+        assert_eq!(p["tools"][0]["function"]["strict"], json!(true));
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"]["additionalProperties"],
+            json!(false)
+        );
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"]["required"],
+            json!([])
         );
     }
 }
