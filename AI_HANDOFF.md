@@ -32823,6 +32823,178 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
 
 与最近几节的接续：§4.242 管「tools 形状归一」、§4.247 管「tool call 缺 id 补确定性 id」、本节管「纯文本 part 列表拼成字符串」——三节都在 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律，共同让 Chat 路由上的各家「怪体」都能被上游接住。
 
+### 4.249 magpie base64_input 内联 base64 统一写成标准字母表（base64fix::std_base64_body）—— 只认标准字母表的 relay / 厂商也能接住 Gemini 图片
+
+#### 4.249.1 本轮范围与结论
+
+Google 的 Python SDK（`google-genai`）用 `base64.urlsafe_b64encode` 写 part 的字节：`-`/`_` 代替标准字母表的 `+`/`/`。Google 自己的 API 两种字母表都收，但厂商或中间的 relay 可能只认标准字母表——dludream 经 Gemini provider 发的图片回 400 `Failed to base64-decode image data`，同一请求换成 `+`/`/` 就正常（#5697）。magpie 里所有读图像字节的地方（HEIC / webp 转换、缩放、描述、token 计数）也都按标准 base64 读，遇到 URL-safe 的直接跳过。
+
+本轮把 magpie `internal/gateway/base64_input.go`（pin `7eb2342`，5925 B）移植成 `crates/gw-runtime/src/base64fix.rs`：在任何代码读请求体之前，把字符串内部那段内联 base64 写成标准、带 `=` 补齐的形式（`std_base64` / `may_hold_odd_base64` / `std_base64_body`）。
+
+| 场景 | 旧行为 | 新行为 |
+|---|---|---|
+| base64 用 URL-safe 字母表（`-`/`_`） | 原样（只认标准字母表的 downstream 400） | 写成标准 `+`/`/` + `=` 补齐 |
+| base64 是标准字母表但没补齐（缺 `=`） | 原样 | 补上 `=` |
+| base64 已是标准且补齐 | 原样 | 原样（`None`，逐字节不变） |
+| 两种字母表混着的串 | 原样 | 原样（谁都不是，不猜） |
+| 不是 base64 的字符串 / 散文 / 短串（< 64） | 原样 | 原样（`None`） |
+| `data:image/png;base64,…` 数据 URL（`url` / `image_url` 字段） | 原样 | 只换 `base64,` 后面那段，前缀与引号不动 |
+| Anthropic `source.data` | 原样 | `data` 值写成标准 |
+| Gemini `inlineData.data` / `inline_data.data`（任意深度，含 `functionResponse.parts` / `systemInstruction.parts`） | 原样 | `data` 值写成标准 |
+| 别的键上的 `data`（不是 `source`/`inlineData`/`inline_data`） | 原样 | 原样 |
+| 不是 JSON 对象 / 被截断 / 嵌套超过 32 层 | 原样 | 原样（`None`） |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-runtime/src/base64fix.rs`（新文件）：`std_base64` / `may_hold_odd_base64` / `std_base64_body` + 私有 `walk` / `apply` / `data_url_fix` / `is_inline_object` + 10 个单测 |
+| 挂点一 | `crates/gw-api/src/relay.rs` 的 `relay_any`：`bodyfix::text_body` 之后、`serde_json::from_slice` 之前 |
+| 挂点二 | `crates/gw-api/src/relay.rs` 的 `relay_passthrough_core`：函数体前部对 `raw` 的 `Bytes` 改一次（multipart 预筛即 `None`，逐字节原样） |
+| 依赖 | 无新增（`base64 = { workspace = true }` 早已在 `crates/gw-runtime/Cargo.toml`；`Cargo.toml` / `Cargo.lock` 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-runtime 136 → **146**）；clippy 新文件零 warning；`rustfmt --check base64fix.rs` RC=0 |
+
+**与上游的差异**：上游按线协议分 `walkImages(proto, …)`（Chat / Responses / Anthropic 走图像块形状）与 `geminiStdBase64`（只改 `contents[].parts[]`、`systemInstruction.parts`、`functionResponse.parts` 里的 `inlineData`/`inline_data`）两条路径；本地 `gw-api` 在 `relay_any` 这一层还没定线协议（`Wire` 只是入口概念，Gemini 的字面体也可能从 Chat 入口来），所以这里用**一次字节级扫描按「键名 + 形态」判定**：不依赖 `Shape`/`proto`，两者合一；Gemini 的 `inlineData`/`inline_data` 这一半**也覆盖了**（任何对象键下的 `inlineData`/`inline_data` 对象里的 `data` 字符串都算），比只走 `data:` URL 更宽。
+
+#### 4.249.2 契约一：`std_base64`
+
+```rust
+pub fn std_base64(s: &str) -> Option<String>
+```
+
+- `s` 为空 → `None`；
+- `url_safe = s.contains(['-', '_'])`；`!url_safe && s.len() % 4 == 0` → `None`（已是标准且对齐）；
+- `url_safe && s.contains(['+', '/'])` → `None`（两种字母表混着：谁都不是）；
+- 按 `url_safe` 选 `URL_SAFE_NO_PAD` 或 `STANDARD_NO_PAD` 解码 `s.trim_end_matches('=')`，解码失败 → `None`；
+- 成功 → `STANDARD.encode(raw)`（标准字母表、带 `=` 补齐）；结果与 `s` 相同也返回 `None`。
+
+与上游逐行同构：Go 的 `enc := base64.RawStdEncoding; if urlSafe { enc = base64.RawURLEncoding }` 对应 Rust 的 `STANDARD_NO_PAD` / `URL_SAFE_NO_PAD`；Go 的 `DecodeString(strings.TrimRight(s, "="))` 对应 `trim_end_matches('=')`。
+
+#### 4.249.3 契约二：`may_hold_odd_base64`
+
+```rust
+pub fn may_hold_odd_base64(body: &[u8]) -> bool
+```
+
+- 从 `i = 0` 起找下一个 `"`；找不到 → `false`；
+- 从该引号往回扫，用 `base64_class` 判定：标准字母表（含 `=`）→ 1，`-`/`_` → 2，其余 → 0，遇 0 停；
+- 连续长度 ≥ `BASE64_LEAST`（64）且（出现过 `-`/`_` 或长度不是 4 的倍数）→ `true`；否则继续找下一个引号。
+- 只看引号、不逐字节起扫：一段 base64 只在引号处结束，散文一句就停；判据与上游同一个 `const least = 64`。
+
+**这是唯一的便宜预筛**：`std_base64_body` 第一行就调用它，没通过直接 `None`，一个字节都不碰。
+
+#### 4.249.4 契约三：`std_base64_body` 与字节级扫描
+
+```rust
+pub fn std_base64_body(body: &[u8]) -> Option<Vec<u8>>
+```
+
+1. `!may_hold_odd_base64(body)` → `None`；
+2. `skip_ws` 后首字节不是 `{` → `None`（数组体、纯文本、multipart 一律不看）；
+3. `walk(body, start, None, None, 0, &mut edits)?`：
+   - 字符串：`scan_string` 拿到内容区间 `[at, till)`，UTF-8 合法才能看；
+     - 若键名是 `url` / `image_url` 且内容是 `data:…;base64,<b64>` → `std_base64` 成功则把 `<b64>` 那一段记进 `edits`（前缀、引号不动）；
+     - 否则若键名是 `data` 且父对象键名是 `source` / `inlineData` / `inline_data` → `std_base64` 成功则记 `edits`（整个值区间换掉）；
+   - 对象：逐键 `key: value` 递归，子值收到自己的键名与父键名；畸形分隔符 → `None`；
+   - 数组：逐项递归（项不带键名、父键名沿用数组所在的键——Gemini 的 `parts[]` 项里的 `inlineData.data` 就靠这层传下去）；
+   - 字面量：扫到分隔符；
+   - 深度超 `MAX_DEPTH`（32）→ `None`。
+4. 无 `edits` → `None`；否则 `apply` 按区间拼接，`e.at < last || e.end > len || e.end <= e.at` 任一成立 → `None`（重叠 / 错位就整体原样）。
+
+**为什么不用 `serde_json` 解析**：Value 层重序列化会把整个体（十几 MB 的 base64）重排、改键序、改转义；这里只换 base64 段内的字节，且替换内容全是 base64 字母表字节，原本合法的 JSON 改完仍然合法，不需要再做 `json.Valid`。`scan_string` / `walk` 是本文件自带的（`bodycap.rs` 里同类扫描器是私有的，不跨模块借用）。
+
+#### 4.249.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 只换字符串内部那么一段 | `Edit { at, end, with }` 只覆盖 base64 段 | 前缀、键名、引号、空白、其余字节一个不变 |
+| 键名白名单 | `url` / `image_url` 的数据 URL；`source` / `inlineData` / `inline_data` 下的 `data` | 正文或别的字段里出现 `data:` / 长 base64 字样不会被误改 |
+| 重叠/错位整体放弃 | `apply` 返回 `None` | 宁可原样，也不拼坏（上游 `e.at < last … return body` 同义） |
+| `MAX_DEPTH = 32` | 超深返回 `None` | 防病态嵌套；正常 Gemini / Chat 体远不到 |
+| 不依赖 `Shape` / `proto` | 一次扫描覆盖两套上游路径 | `relay_any` 层还没定线协议；也顺带覆盖透传入口 |
+| 不引新依赖 | 用 `base64` 0.22 的引擎常量 | `gw-runtime/Cargo.toml` 已有 |
+
+#### 4.249.6 接入点与出口分发
+
+**挂点一**：`crates/gw-api/src/relay.rs` 的 `relay_any`，在 §4.242 的 `bodyfix::text_body` 之后、`serde_json::from_slice` 之前：
+
+```rust
+let b64 = gw_runtime::base64fix::std_base64_body(fixed.as_deref().unwrap_or(&raw));
+if b64.is_some() {
+    tracing::info!("已把请求体里非标准字母表的内联 base64 写成标准基64（§4.249）");
+}
+let raw_val: Value = match serde_json::from_slice(
+    b64.as_deref()
+        .or(fixed.as_deref())
+        .unwrap_or(raw.as_ref()),
+) { … }
+```
+
+顺序很重要：先 `bodyfix`（非 UTF-8 折 U+FFFD）再 `base64fix`（字节扫描），最后才解析。`base64fix` 产出的 `Vec<u8>` 若存在就用它解析，否则退回 `fixed`、再退回 `raw`——没有改动时还是原来那份字节。
+
+**挂点二**：`relay_passthrough_core`（embeddings / rerank / 图像透传）在 `check_model_and_consume` 之后、`ctx.registry.snapshot()` 之前：
+
+```rust
+let raw = match gw_runtime::base64fix::std_base64_body(&raw) {
+    Some(b) => { tracing::info!("…(§4.249)"); Bytes::from(b) }
+    None => raw,
+};
+```
+
+后面 `.body(raw.clone())` 每轮重试都发新字节；multipart 体在 `may_hold_odd_base64` / 首字节检查处就 `None`，原样转发。
+
+**覆盖范围与顺序**：`relay_any` 的所有入口（Chat / Completions / Responses / Messages / count_tokens / Gemini / Gemini for group）都经过 `relay_any`，所以一条挂点覆盖；`relay_passthrough*` 走第二条。**不在** `normalize_wire_payload`：那是 `Wire` 分支（`Wire::Chat` 等）挂的，而 Chat / Gemini 都可能带 base64，且值层会被重序列化；本轮选在字节层、解析前。
+
+#### 4.249.7 门禁与改动清单
+
+```text
+cargo check --workspace                                          RC=0
+cargo test --workspace                                           RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-protocol 64 / gw-runtime 146（136 + 10）
+cargo test -p gw-runtime                                         146 passed / 0 failed
+cargo clippy -p gw-runtime -p gw-api --all-targets               CLIPPY_DONE（新文件零 warning，无 error）
+rustfmt --edition 2021 --check crates/gw-runtime/src/base64fix.rs  FMT=0
+```
+
+10 个单测（`mod tests` 内）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_url_safe_string_becomes_standard` | 96 字节 URL-safe → 标准 |
+| `unpadded_base64_gets_its_padding_back` | `"++8"` → `"++8="`、`"--8"` → `"++8="` |
+| `standard_padded_mixed_and_empty_are_left_alone` | 已标准补齐 / 混合 `+/8-_w` / 空 / 非 base64 → `None` |
+| `may_hold_odd_base64_looks_at_long_runs_only` | 短串 / 散文 → false；长 URL-safe → true；长标准补齐 4 倍数 → false；长标准缺补齐（95 字节载荷）→ true |
+| `a_data_url_image_is_written_as_standard` | `image_url` 的 `data:image/png;base64,<urlsafe>` 只换 base64 段 |
+| `every_data_url_in_the_body_is_written_as_standard` | `url` 与 `image_url` 两处都换；键名前缀与 `image_url` 里的 `_` 不动 |
+| `a_body_without_a_fixable_string_is_left_alone` | 无 base64 / 已标准 / 非 data URL / 非对象 / 截断 → `None` |
+| `an_anthropic_source_data_is_written_as_standard` | `source.data` 换；别处 `data` 不动 |
+| `a_gemini_inline_data_is_written_as_standard` | `inlineData.data` 与 `inline_data.data` 都换、`mimeType` 留在 |
+| `a_deeply_nested_body_is_left_alone` | 嵌套超 `MAX_DEPTH` → `None` |
+
+改动文件清单（3 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-runtime/src/base64fix.rs` | LF | **新文件，16670 B / 454 行**：`std_base64` / `may_hold_odd_base64` / `std_base64_body` + 私有扫描器 + 10 测；已 rustfmt |
+| `crates/gw-runtime/src/lib.rs` | CRLF | **833 → 853 B，35 → 36 行 CRLF**：`pub mod bodycap;` 之前加 `pub mod base64fix;` |
+| `crates/gw-api/src/relay.rs` | LF | **103856 → 105139 B，2453 → 2475 行**：`relay_any` 加 9 行中文注释 + `b64` 调用并接进 `from_slice`；`relay_passthrough_core` 加 9 行中文注释 + `raw` 改写 |
+
+#### 4.249.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（五条）：
+
+1. **无相关输入逐字节不变**：`may_hold_odd_base64` 在预筛就 `false`（无 ≥64 连续 base64 字符的串）→ `std_base64_body` 返回 `None`；`relay_any` 退回原 `fixed`/`raw`，`relay_passthrough_core` 保留原 `Bytes`。不重序列化、不修改任何字节。
+2. **已标准且补齐的串不动**：`std_base64` 的 `!url_safe && len%4==0` → `None`；`url_safe && 含 +/` → `None`。
+3. **非 JSON 体与畸形体不动**：首字节不是 `{`、`scan_string`/`walk` 失败、`apply` 重叠 → 全部 `None`。
+4. **只改白名单位置**：仅 `url`/`image_url` 的数据 URL 段，及 `source`/`inlineData`/`inline_data` 下的 `data`；别的 `url`（非 `data:`）、别的 `data`、别的长串都不碰。
+5. **`bodyfix` 与本节互不重叠**：`bodyfix` 只在非 UTF-8/孤立代理转义时改（合法体 `None`）；`base64fix` 只在 base64 段改；两者都不命中时 `raw` 原样进 `from_slice`。
+
+**已知取舍**（三项）：
+
+- **只认白名单键名**：上游 `walkImages` 按各家协议图像块形状找（Chat 的 `image_url.url`、Responses 的 `input_image`、Anthropic 的 `source`）；本地按键名白名单，覆盖这三家 + Gemini 的 `inlineData`/`inline_data`（任何位置）。若将来出现新的图像字段名（如 `file_data` 里的 `data:` URL），需要往 `data_url_fix` / `is_inline_object` 加白名单项——不会误改，只会漏改。
+- **不校验整份 JSON**：上游 Gemini 路径最后有 `json.Valid(out)` 兜底；本地用「字符串扫描 + 仅替换 base64 字母表字节」来保证合法性（原本合法的 JSON 改完必合法），若原体本来就不合法，后续 `serde_json::from_slice` 照旧回 400，不会把坏体改成「看着能过」的体。
+- **multipart 透传不处理**：图像 multipart 里的文件字段不是 JSON 字符串，靠 `may_hold_odd_base64` 预筛自然跳过（不是 JSON，也不该改）；这与「只改 JSON 字符串内联 base64」的范围一致。
+
+与最近几节的接续：§4.242 管「非 UTF-8 字节折 U+FFFD」（`bodyfix`）、§4.248 管「Chat 纯文本 part 列表拼成字符串」（`normalize_wire_payload`）、本节管「内联 base64 改标准字母表」（字节层、解析前）——同一条「没命中就逐字节不动」的纪律，一路铺在请求体进入上游之前的路上。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
