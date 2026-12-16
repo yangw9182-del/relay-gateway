@@ -5,6 +5,7 @@
 //! 各协议的编解码只写自己那份差异，避免四份代码各抄一遍再各自跑偏。
 
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 
 /// 一条工具调用（已解码成结构，避免各协议反复 `as_str`）。
 #[derive(Debug, Clone, PartialEq)]
@@ -527,6 +528,178 @@ fn plain_text_parts(parts: &[Value]) -> Option<String> {
     Some(texts.join("\n"))
 }
 
+// ---- §4.250：toolImagesFollowToolMessages ----
+
+/// 把一个 tool 消息里的 `image_url` part 搬到它后面那条 user 消息的开头（就地改，返回是否动过）。
+///
+/// 移植 magpie `internal/gateway/chat_text_parts.go` 的 `toolImagesFollowToolMessages`：
+/// OpenAI 的 Chat API 接受 tool 消息里只放文本，但某些兼容后端会把它卡住——OpenCode Go
+/// 后面的后端对一个工具返回的截图报 `422 string_type at messages.N.tool.content.str`，
+/// 整轮失败并切到别的模型、丢掉缓存（#8457）。
+///
+/// 做法：`role:"tool"` 消息的 content 如果**只**由精确的 `type:"text"` 与 `type:"image_url"`
+/// part 组成（每个 part 恰好 2 个键），就把文字拼成字符串（多个 text 用 `\n` 连接）并追加
+/// 一行「图片在下一消息里」的说明，把图片 part 原样搬到紧跟这串 tool 消息之后的那条 user
+/// 消息开头；没有 user 消息就在这串 tool 消息后面插入一条新的 `{"role":"user","content":[…]}`。
+/// 每个被搬走的图片组前加一个 `{"type":"text","text":"[From the result of <tool> (tool call <id>):]"}`
+/// part，`<tool>` 取自前面 assistant 消息 `tool_calls[].function.name`，查不到就只用 tool call id。
+///
+/// 列表里出现任何别的 part（`image` / `file` / `thinking` …）、任何 part 多了别的键
+/// （`cache_control` …）、或 tool 消息的 `tool_call_id` 不是字符串，都让这条消息原样跳过；
+/// 没有任何图片被搬走时不动（返回 false，逐字节不动）。
+pub fn tool_images_follow_tool_messages(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    let Some(Value::Array(msgs)) = obj.get_mut("messages") else {
+        return false;
+    };
+    let mut names: HashMap<String, String> = HashMap::new();
+    for m in msgs.iter() {
+        if m.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        if let Some(Value::Array(calls)) = m.get("tool_calls") {
+            for c in calls {
+                if let Some(id) = c.get("id").and_then(Value::as_str) {
+                    let name = c
+                        .get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(Value::as_str);
+                    if !id.is_empty() {
+                        names.insert(id.to_string(), name.unwrap_or("").to_string());
+                    }
+                }
+            }
+        }
+    }
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < msgs.len() {
+        if msgs[i].get("role").and_then(Value::as_str) != Some("tool") {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        let mut moved: Vec<Value> = Vec::new();
+        let mut tool_edits: Vec<(usize, String)> = Vec::new();
+        while j < msgs.len() && msgs[j].get("role").and_then(Value::as_str) == Some("tool") {
+            let call = msgs[j]
+                .get("tool_call_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let moved_parts = msgs[j]
+                .get("content")
+                .and_then(Value::as_array)
+                .and_then(|c| movable_tool_images(c));
+            if let (Some((text, images)), Some(call)) = (moved_parts, call) {
+                if !images.is_empty() {
+                    let note = if images.len() > 1 {
+                        format!(
+                            "[The tool returned {} images; they follow in the next message.]",
+                            images.len()
+                        )
+                    } else {
+                        "[The tool returned an image; it follows in the next message.]".to_string()
+                    };
+                    let mut body = text;
+                    if !body.trim().is_empty() {
+                        body.push_str("\n\n");
+                    }
+                    body.push_str(&note);
+                    let of = if names
+                        .get(&call)
+                        .map(String::as_str)
+                        .unwrap_or("")
+                        .is_empty()
+                    {
+                        format!("tool call {}", call)
+                    } else {
+                        format!("{} (tool call {})", names[&call], call)
+                    };
+                    moved.push(json!({
+                        "type": "text",
+                        "text": format!("[From the result of {}:]", of)
+                    }));
+                    moved.extend(images);
+                    tool_edits.push((j, body));
+                }
+            }
+            j += 1;
+        }
+        if moved.is_empty() {
+            i = j;
+            continue;
+        }
+        let mut applied = false;
+        if j < msgs.len() && msgs[j].get("role").and_then(Value::as_str) == Some("user") {
+            if let Some(parts) = append_user_content(&moved, msgs[j].get("content")) {
+                msgs[j]["content"] = parts;
+                for (idx, body) in &tool_edits {
+                    msgs[*idx]["content"] = Value::String(body.clone());
+                }
+                changed = true;
+                applied = true;
+            }
+        }
+        if !applied {
+            let new_msg = json!({"role": "user", "content": moved});
+            for (idx, body) in &tool_edits {
+                msgs[*idx]["content"] = Value::String(body.clone());
+            }
+            msgs.insert(j, new_msg);
+            changed = true;
+        }
+        i = j + 1;
+    }
+    changed
+}
+
+/// 一个 tool 消息的 content 列表里全是精确的 `type:"text"` 与 `type:"image_url"`
+/// part 时，返回拼好的文本与要搬走的图片 part 的深拷贝；否则 `None`。
+fn movable_tool_images(c: &[Value]) -> Option<(String, Vec<Value>)> {
+    let mut texts: Vec<&str> = Vec::new();
+    let mut images: Vec<Value> = Vec::new();
+    for p in c {
+        let o = p.as_object()?;
+        if o.len() != 2 {
+            return None;
+        }
+        let kind = o.get("type").and_then(Value::as_str)?;
+        match kind {
+            "text" => {
+                let t = o.get("text").and_then(Value::as_str)?;
+                texts.push(t);
+            }
+            "image_url" => {
+                if !o.contains_key("image_url") {
+                    return None;
+                }
+                images.push(p.clone());
+            }
+            _ => return None,
+        }
+    }
+    Some((texts.join("\n"), images))
+}
+
+/// 把要搬走的图片 part 放在 user 消息已有内容的前面；内容形态认不出返回 `None`。
+fn append_user_content(moved: &[Value], c: Option<&Value>) -> Option<Value> {
+    let mut parts: Vec<Value> = moved.to_vec();
+    match c {
+        None | Some(Value::Null) => Some(Value::Array(parts)),
+        Some(Value::String(s)) => {
+            parts.push(json!({"type": "text", "text": s}));
+            Some(Value::Array(parts))
+        }
+        Some(Value::Array(items)) => {
+            parts.extend(items.iter().cloned());
+            Some(Value::Array(parts))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1046,5 +1219,160 @@ mod tests {
                 {"type": "image_url", "image_url": {"url": "http://x/y.png"}}
             ])
         );
+    }
+
+    #[test]
+    fn a_tool_image_follows_in_the_user_message_after_it() {
+        let mut p = json!({
+            "model": "m",
+            "messages": [
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_1", "type": "function",
+                     "function": {"name": "screenshot", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call_1", "content": [
+                    {"type": "text", "text": "done"},
+                    {"type": "image_url", "image_url": {"url": "http://x/y.png"}}
+                ]},
+                {"role": "user", "content": "what is this"}
+            ]
+        });
+        assert!(tool_images_follow_tool_messages(&mut p));
+        assert_eq!(
+            p["messages"][1]["content"],
+            json!("done\n\n[The tool returned an image; it follows in the next message.]")
+        );
+        assert_eq!(
+            p["messages"][2]["content"],
+            json!([
+                {"type": "text", "text": "[From the result of screenshot (tool call call_1):]"},
+                {"type": "image_url", "image_url": {"url": "http://x/y.png"}},
+                {"type": "text", "text": "what is this"}
+            ])
+        );
+        assert_eq!(p["messages"].as_array().unwrap().len(), 3);
+        // 再跑一遍：tool 消息已经是字符串，没有可搬的图片。
+        let again = p.clone();
+        assert!(!tool_images_follow_tool_messages(&mut p));
+        assert_eq!(p, again);
+    }
+
+    #[test]
+    fn several_images_say_how_many() {
+        let mut p = json!({"messages": [
+            {"role": "tool", "tool_call_id": "c9", "content": [
+                {"type": "image_url", "image_url": {"url": "http://x/1.png"}},
+                {"type": "image_url", "image_url": {"url": "http://x/2.png"}}
+            ]},
+            {"role": "user", "content": null}
+        ]});
+        assert!(tool_images_follow_tool_messages(&mut p));
+        assert_eq!(
+            p["messages"][0]["content"],
+            json!("[The tool returned 2 images; they follow in the next message.]")
+        );
+        // 没有已知的工具名，就只说 tool call id。
+        assert_eq!(
+            p["messages"][1]["content"],
+            json!([
+                {"type": "text", "text": "[From the result of tool call c9:]"},
+                {"type": "image_url", "image_url": {"url": "http://x/1.png"}},
+                {"type": "image_url", "image_url": {"url": "http://x/2.png"}}
+            ])
+        );
+    }
+
+    #[test]
+    fn a_user_message_is_added_when_none_follows() {
+        let mut p = json!({"messages": [
+            {"role": "tool", "tool_call_id": "c1", "content": [
+                {"type": "image_url", "image_url": {"url": "http://x/y.png"}}
+            ]},
+            {"role": "assistant", "content": "ok"}
+        ]});
+        assert!(tool_images_follow_tool_messages(&mut p));
+        assert_eq!(p["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(p["messages"][1]["role"], json!("user"));
+        assert_eq!(p["messages"][1]["content"][0]["type"], json!("text"));
+        assert_eq!(p["messages"][2]["role"], json!("assistant"));
+    }
+
+    #[test]
+    fn a_user_list_gets_the_images_first() {
+        let mut p = json!({"messages": [
+            {"role": "tool", "tool_call_id": "c1", "content": [
+                {"type": "text", "text": "see"},
+                {"type": "image_url", "image_url": {"url": "http://x/y.png"}}
+            ]},
+            {"role": "user", "content": [{"type": "text", "text": "and now"}]}
+        ]});
+        assert!(tool_images_follow_tool_messages(&mut p));
+        assert_eq!(
+            p["messages"][1]["content"],
+            json!([
+                {"type": "text", "text": "[From the result of tool call c1:]"},
+                {"type": "image_url", "image_url": {"url": "http://x/y.png"}},
+                {"type": "text", "text": "and now"}
+            ])
+        );
+    }
+
+    #[test]
+    fn tool_messages_without_images_or_with_other_parts_are_left_alone() {
+        // 只有文本 part：没有要搬的图片。
+        let mut only_text = json!({"messages": [
+            {"role": "tool", "tool_call_id": "c1", "content": [{"type": "text", "text": "x"}]},
+            {"role": "user", "content": "hi"}
+        ]});
+        let o0 = only_text.clone();
+        assert!(!tool_images_follow_tool_messages(&mut only_text));
+        assert_eq!(only_text, o0);
+        // 带 cache_control：键数不是 2，整条保持原样。
+        let mut marked = json!({"messages": [
+            {"role": "tool", "tool_call_id": "c1", "content": [
+                {"type": "text", "text": "x", "cache_control": {"type": "ephemeral"}},
+                {"type": "image_url", "image_url": {"url": "http://x/y.png"}}
+            ]},
+            {"role": "user", "content": "hi"}
+        ]});
+        let m0 = marked.clone();
+        assert!(!tool_images_follow_tool_messages(&mut marked));
+        assert_eq!(marked, m0);
+        // image_url part 少了 image_url 键、或 type 不认识，都不动。
+        let mut odd = json!({"messages": [
+            {"role": "tool", "tool_call_id": "c1", "content": [
+                {"type": "image_url", "url": "http://x/y.png"}
+            ]},
+            {"role": "user", "content": "hi"}
+        ]});
+        let d0 = odd.clone();
+        assert!(!tool_images_follow_tool_messages(&mut odd));
+        assert_eq!(odd, d0);
+        // tool_call_id 不是字符串，也不动。
+        let mut no_id = json!({"messages": [
+            {"role": "tool", "content": [
+                {"type": "image_url", "image_url": {"url": "http://x/y.png"}}
+            ]},
+            {"role": "user", "content": "hi"}
+        ]});
+        let n0 = no_id.clone();
+        assert!(!tool_images_follow_tool_messages(&mut no_id));
+        assert_eq!(no_id, n0);
+    }
+
+    #[test]
+    fn bodies_without_messages_are_left_alone_for_tool_images() {
+        let mut arr = json!([{"role": "tool", "content": []}]);
+        let a0 = arr.clone();
+        assert!(!tool_images_follow_tool_messages(&mut arr));
+        assert_eq!(arr, a0);
+        let mut none = json!({"model": "m"});
+        let n0 = none.clone();
+        assert!(!tool_images_follow_tool_messages(&mut none));
+        assert_eq!(none, n0);
+        let mut not_arr = json!({"messages": {"role": "tool"}});
+        let s0 = not_arr.clone();
+        assert!(!tool_images_follow_tool_messages(&mut not_arr));
+        assert_eq!(not_arr, s0);
     }
 }

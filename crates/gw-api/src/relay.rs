@@ -489,6 +489,14 @@ fn normalize_wire_payload(
             if chat::text_parts_as_string(&mut v) {
                 tracing::info!("已把 Chat 请求里纯文本 part 列表的 content 拼成字符串（§4.248）");
             }
+            // §4.250：OpenAI 的 Chat API 接受 tool 消息里只放文本，但某些兼容后端会卡住
+            // （OpenCode Go 后面的后端对工具返回的截图报 422 string_type at
+            // messages.N.tool.content.str），整轮就失败并切模型、丢缓存。这里把 tool 消息里
+            // 的图片 part 搬到紧随其后的 user 消息开头，tool 消息只留文字加一行说明；
+            // 没有工具图片的请求逐字节不动。
+            if chat::tool_images_follow_tool_messages(&mut v) {
+                tracing::info!("已把 Chat 请求里 tool 消息的图片搬到后面的 user 消息（§4.250）");
+            }
             Ok(v)
         }
         Wire::Completions => completions::request_to_chat(raw_val),
