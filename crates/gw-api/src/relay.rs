@@ -504,6 +504,12 @@ fn normalize_wire_payload(
             if chat::with_reasoning_on_tool_turns(&mut v) {
                 tracing::info!("已把 Chat 请求里 assistant 轮的思考搬到 reasoning_content（§4.251）");
             }
+            // §4.252：agent 会把用户打断的那一轮留在历史里（空 content 的
+            // assistant），DeepSeek/Kimi 对这种空轮直接拒整个请求；这里把空轮丢掉，并把
+            // 被它隔开的两条 user 消息合成一条。没有这种轮的请求逐字节不动。
+            if chat::silent_assistants_out(&mut v) {
+                tracing::info!("已丢掉 Chat 请求里空白的 assistant 轮并合并相邻的 user 消息（§4.252）");
+            }
             Ok(v)
         }
         Wire::Completions => completions::request_to_chat(raw_val),

@@ -791,6 +791,137 @@ fn reasoning_text(m: &Map<String, Value>) -> Option<String> {
     }
 }
 
+/// 丢掉 Chat 请求里「一句话都没说」的 assistant 轮，并把被它隔开的相邻
+/// user 消息合成一条（就地改，返回是否动过）。
+///
+/// 移植 magpie `internal/gateway/chat.go` 的 `silentAssistantsOut` /
+/// `withoutSilentAssistants` / `silentAssistant` / `joinedUserContent`
+/// （pin `7eb2342`）。agent 会把用户中途打断的那一轮原样留在历史里——
+/// `{"role":"assistant","content":""}`（或 `null`，只带
+/// `reasoning_content`）——之后每一轮都重发；DeepSeek、Kimi 这类上游对
+/// 这种空轮直接拒整请求（`Invalid assistant message: content or tool_calls
+/// must be set`），于是对话彻底走不动。`reasoning_content` 对它们不算内容。
+///
+/// 前填（`prefix` / `partial`）、拒答（`refusal`）、语音回复（`audio`）、
+/// 带 `function_call` 的轮、以及任何带 tool call 或非空白文本的轮都会说话，
+/// 一律保留。删掉一条后紧跟的 user 消息若与上一条 user 消息相邻，就合起来
+/// （两个字符串之间空一行，part 列表则首尾相接，字符串变成 text part）——
+/// 有些模型的 chat template 不收连续两条 user 消息。没有这种轮时逐字节不动。
+pub fn silent_assistants_out(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    {
+        let Some(Value::Array(msgs)) = obj.get("messages") else {
+            return false;
+        };
+        if !msgs
+            .iter()
+            .any(|m| m.as_object().is_some_and(silent_assistant))
+        {
+            return false;
+        }
+    }
+    let Some(Value::Array(msgs)) = obj.remove("messages") else {
+        return false;
+    };
+    let mut out: Vec<Value> = Vec::with_capacity(msgs.len());
+    let mut dropped = false;
+    for m in msgs {
+        if m.as_object().is_some_and(silent_assistant) {
+            dropped = true;
+            continue;
+        }
+        if dropped && !out.is_empty() {
+            let joined = {
+                let prev = out.last().expect("non-empty");
+                let both_user = prev.get("role").and_then(Value::as_str) == Some("user")
+                    && m.get("role").and_then(Value::as_str) == Some("user");
+                match (both_user, prev.get("content"), m.get("content")) {
+                    (true, Some(a), Some(b)) => joined_user_content(a, b),
+                    _ => None,
+                }
+            };
+            if let Some(c) = joined {
+                if let Some(prev) = out.last_mut().and_then(Value::as_object_mut) {
+                    prev.insert("content".to_string(), c);
+                }
+                continue;
+            }
+        }
+        dropped = false;
+        out.push(m);
+    }
+    obj.insert("messages".to_string(), Value::Array(out));
+    true
+}
+
+/// 一条消息是不是「说了什么」。只有 `role:"assistant"` 且内容全空、
+/// 没有 tool call、没有前填/拒答/语音的轮才算空轮。
+fn silent_assistant(m: &Map<String, Value>) -> bool {
+    if m.get("role").and_then(Value::as_str) != Some("assistant") {
+        return false;
+    }
+    if matches!(m.get("prefix"), Some(Value::Bool(true)))
+        || matches!(m.get("partial"), Some(Value::Bool(true)))
+    {
+        return false;
+    }
+    if m.get("function_call").is_some_and(|v| !v.is_null())
+        || m.get("audio").is_some_and(|v| !v.is_null())
+    {
+        return false;
+    }
+    if matches!(m.get("refusal"), Some(Value::String(s)) if !s.is_empty()) {
+        return false;
+    }
+    match m.get("tool_calls") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(a)) => {
+            if !a.is_empty() {
+                return false;
+            }
+        }
+        Some(_) => return false,
+    }
+    match m.get("content") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.trim().is_empty(),
+        Some(Value::Array(items)) => items.iter().all(|p| match p.as_object() {
+            Some(o) => {
+                o.get("type").and_then(Value::as_str) == Some("text")
+                    && o.get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .is_empty()
+            }
+            None => false,
+        }),
+        Some(_) => false,
+    }
+}
+
+/// 两条 user 消息的 `content` 合成一条：两个字符串之间空一行，否则把两边
+/// 的 part 首尾相接（字符串变成 `{"type":"text","text":…}`；空白字符串当作
+/// 没有 part）。有一边不是字符串也不是列表时返回 `None`，这条就不合。
+fn joined_user_content(a: &Value, b: &Value) -> Option<Value> {
+    if let (Value::String(x), Value::String(y)) = (a, b) {
+        return Some(Value::String(format!("{x}\n\n{y}")));
+    }
+    fn parts(v: &Value) -> Option<Vec<Value>> {
+        match v {
+            Value::String(s) if s.trim().is_empty() => Some(Vec::new()),
+            Value::String(s) => Some(vec![serde_json::json!({"type": "text", "text": s})]),
+            Value::Array(items) => Some(items.clone()),
+            _ => None,
+        }
+    }
+    let mut ap = parts(a)?;
+    ap.extend(parts(b)?);
+    Some(Value::Array(ap))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1604,5 +1735,145 @@ mod tests {
         let s0 = not_arr.clone();
         assert!(!with_reasoning_on_tool_turns(&mut not_arr));
         assert_eq!(not_arr, s0);
+    }
+
+    #[test]
+    fn a_silent_assistant_turn_is_left_out() {
+        let mut q = json!({"messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": ""},
+            {"role": "user", "content": "hi again"}
+        ]});
+        assert!(silent_assistants_out(&mut q));
+        // the two user turns stood next to each other: joined with a blank line
+        assert_eq!(q["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(q["messages"][0]["content"], json!("hi\n\nhi again"));
+        // and a second pass changes nothing
+        let again = q.clone();
+        assert!(!silent_assistants_out(&mut q));
+        assert_eq!(q, again);
+    }
+
+    #[test]
+    fn the_cut_turn_kept_only_thinking_is_left_out_too() {
+        let mut q = json!({"messages": [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": null, "reasoning_content": "hmm"},
+            {"role": "user", "content": [{"type": "text", "text": "ok"}]}
+        ]});
+        assert!(silent_assistants_out(&mut q));
+        let msgs = q["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(
+            msgs[0]["content"],
+            json!([
+                {"type": "text", "text": "go"},
+                {"type": "text", "text": "ok"}
+            ])
+        );
+    }
+
+    #[test]
+    fn a_blank_text_part_is_silent_but_a_word_is_not() {
+        let mut blank = json!({"messages": [
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": [{"type": "text", "text": "   "}]},
+            {"role": "user", "content": "b"}
+        ]});
+        assert!(silent_assistants_out(&mut blank));
+        assert_eq!(blank["messages"].as_array().unwrap().len(), 1);
+
+        let mut said = json!({"messages": [
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": [{"type": "text", "text": "word"}]},
+            {"role": "user", "content": "b"}
+        ]});
+        let before = said.clone();
+        assert!(!silent_assistants_out(&mut said));
+        assert_eq!(said, before);
+    }
+
+    #[test]
+    fn turns_that_say_something_are_kept() {
+        let mut q = json!({"messages": [
+            {"role": "assistant", "content": ""},
+            {"role": "user", "content": "x"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "f"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "r"}
+        ]});
+        assert!(silent_assistants_out(&mut q));
+        let msgs = q["messages"].as_array().unwrap();
+        // the tool call turn stays, the first silent one goes
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[1]["tool_calls"][0]["id"], json!("c1"));
+    }
+
+    #[test]
+    fn an_empty_tool_call_list_is_still_silent() {
+        let mut q = json!({"messages": [
+            {"role": "user", "content": "x"},
+            {"role": "assistant", "content": "", "tool_calls": []}
+        ]});
+        assert!(silent_assistants_out(&mut q));
+        assert_eq!(q["messages"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_prefill_a_refusal_or_an_audio_reply_stays() {
+        for keep in [
+            json!({"role": "assistant", "content": "", "prefix": true}),
+            json!({"role": "assistant", "content": "", "partial": true}),
+            json!({"role": "assistant", "content": "", "refusal": "no"}),
+            json!({"role": "assistant", "content": "", "audio": {"id": "a1"}}),
+            json!({"role": "assistant", "content": "", "function_call": {"name": "f"}}),
+        ] {
+            let mut q = json!({"messages": [{"role": "user", "content": "x"}, keep]});
+            let before = q.clone();
+            assert!(!silent_assistants_out(&mut q));
+            assert_eq!(q, before);
+        }
+    }
+
+    #[test]
+    fn a_non_assistant_turn_is_never_silent() {
+        let mut q = json!({"messages": [
+            {"role": "user", "content": ""},
+            {"role": "system", "content": ""},
+            {"role": "tool", "tool_call_id": "c", "content": ""}
+        ]});
+        let before = q.clone();
+        assert!(!silent_assistants_out(&mut q));
+        assert_eq!(q, before);
+    }
+
+    #[test]
+    fn user_turns_that_do_not_stand_together_are_left_apart() {
+        let mut q = json!({"messages": [
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": ""},
+            {"role": "system", "content": "note"},
+            {"role": "user", "content": "b"}
+        ]});
+        assert!(silent_assistants_out(&mut q));
+        let msgs = q["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[1]["role"], json!("system"));
+        assert_eq!(msgs[2]["content"], json!("b"));
+    }
+
+    #[test]
+    fn bodies_without_messages_are_left_alone_for_silent_assistants() {
+        let mut arr = json!([{"role": "assistant", "content": ""}]);
+        let a0 = arr.clone();
+        assert!(!silent_assistants_out(&mut arr));
+        assert_eq!(arr, a0);
+        let mut none = json!({"model": "m"});
+        let n0 = none.clone();
+        assert!(!silent_assistants_out(&mut none));
+        assert_eq!(none, n0);
+        let mut str_msgs = json!({"messages": "nope"});
+        let s0 = str_msgs.clone();
+        assert!(!silent_assistants_out(&mut str_msgs));
+        assert_eq!(str_msgs, s0);
     }
 }
