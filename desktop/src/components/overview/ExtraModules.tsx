@@ -317,8 +317,10 @@ export function CheckinCalModule({ ctx }: { ctx: OverviewCtx }) {
               </Pill>
             </div>
             <div className="h-1.5 overflow-hidden rounded-full bg-elevated">
+              {/* §4.237：`rg-bar` 只供 index.css 做省电/关动效门控（transition: none），
+                  正常态仍走 duration-300；width 是 layout 属性，补间每帧重排。 */}
               <div
-                className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-sky-500 transition-[width] duration-300 ease-out"
+                className="rg-bar h-full rounded-full bg-gradient-to-r from-emerald-500 to-sky-500 transition-[width] duration-300 ease-out"
                 style={{ width: `${Math.min(100, rate)}%` }}
               />
             </div>

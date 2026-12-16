@@ -335,6 +335,15 @@ html[data-power-save='1'] .rg-dash .react-grid-item,
 html[data-fx='off'] .rg-dash .react-grid-item {
   transition: none;
 }
+/* §4.237：RGL 的**容器**（.react-grid-layout）自己还有一条
+   transition: height 200ms ease（react-grid-layout/css/styles.css L3）。
+   上面三条只覆盖了 .react-grid-item（子卡），容器高度在省电下仍会补间
+   —— 实测运行概览 1 个 DIV | height | 0.2s | react-grid-layout。
+   容器高度是 layout 属性，补间每帧重排整块栅格，正是省电该停的东西。 */
+html[data-power-save='1'] .rg-dash .react-grid-layout,
+html[data-fx='off'] .rg-dash .react-grid-layout {
+  transition: none;
+}
 /* 悬停时把卡片抬到邻居之上：hoverLift 会向上位移 4px 并投一层大阴影，
    如果没有 z-index，下面那个兄弟节点会把阴影和位移压住。
    这条必须写在拖拽/缩放规则**之前**，让 z-index 30/31 在同样优先级下后置覆盖。 */

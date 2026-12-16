@@ -1773,6 +1773,173 @@ html[data-reduce-motion='1'] .fx-hoverLift:hover .fx-body {
   scale: none;
 }
 
+/**
+ * §4.237 省电/关动效时把卡片的几何过渡从 `transition-property` 里摘掉。
+ *
+ * `.apple-card` 的基线在 `@layer components`（L976）写的是
+ * `transition-[box-shadow,border-color,translate,scale,transform] duration-200`。
+ * 上面那两条规则只把 `translate`/`scale` 的值钉回 none，**没有摘 property 本身**，
+ * 于是省电模式下每张卡仍然挂着一个含 `translate, scale, transform` 的 200ms 过渡：
+ * 值不再变化 → 看不到位移，但浏览器照样要为这三个属性预留过渡通道、在布局/合成
+ * 阶段做一次可比性检查，纯属白花钱。`data-fx='off'` 更彻底——`resolveFx` 返回空
+ * 数组、`fxClasses()` 不再输出 `fx-hoverLift`，悬停规则一条都不匹配，这三条 property
+ * 永远是死重。
+ *
+ * 实测（dev 5178，登录反代页，`main section.apple-card` 第一张）：
+ *   fx=on  ps=0 rm=0  → transition-property: box-shadow, border-color, translate, scale, transform
+ *   fx=off ps=0 rm=0  → 同上（死重）
+ *   fx=on  ps=1 rm=0  → 同上（死重）
+ *
+ * 改法只动 property 列表，保留 box-shadow / border-color 两条——它们不改几何、
+ * 不产生位移动画，是「浮起」的静态表达（同 L1744 的约定）。
+ *
+ * 特异性：L1708 那条 `html[data-fx='on'] .apple-card:not(.fx-layer *)` 是
+ * (0,3,1)，比裸的 `html[data-power-save='1'] .apple-card` (0,2,1) 高一档。
+ * 省电态下 `data-fx` 仍然是 `'on'`（两个开关彼此独立），所以这里必须原样
+ * 带上 `:not(.fx-layer *)`，拼出同样的 (0,3,1)，再靠源码后置取胜。
+ * 实测（dev 5178，12 页 ps=1）：只写裸选择器时 12 页仍残留 1~12 张
+ * `.apple-card` 带 `translate, scale | 0.18s`（正是 L1708 那条），补上
+ * `:not()` 后归零。
+ *
+ * `data-reduce-motion='1'` 有意不写进来：那一族靠 `html[data-reduce-motion='1'] *`
+ * 把 duration 压到 1e-06s，property 列表留着也不会真的跑动画，且已有 §4.230 处理
+ * 位移语义，这里不再叠一条口径。
+ */
+html[data-power-save='1'] .apple-card:not(.fx-layer *),
+html[data-fx='off'] .apple-card:not(.fx-layer *),
+html[data-power-save='1'] .apple-card,
+html[data-fx='off'] .apple-card {
+  transition-property: box-shadow, border-color;
+}
+
+/**
+ * §4.237 同一条思路推广到 FxCard 的三层壳。
+ *
+ * 这三层的基线 transition 分别是：
+ *   .fx-body        L1229-1232  box-shadow 160ms + translate 160ms + scale 160ms
+ *   .fx-tilt        L1245       transform var(--fx-tilt-time)（默认 320ms）
+ *   .fx-scrollReveal L1312-1315 opacity 260ms + translate 260ms
+ *
+ * 省电/关动效时它们的**值**都已经被别的规则钉死了：
+ *   .fx-body   ← L1770-1774 `translate: none; scale: none`
+ *   .fx-tilt   ← FxCard 在 off/powerSave 下根本不 holdLayer，也不写行内 transform
+ *   .fx-pre    ← L1328-1334 `opacity: 1; translate: none`
+ * 但 property 一条都没摘。实测（dev 5178，运行概览，ps=1 且已派发 rg:motion）：
+ *   14 个 DIV | opacity, translate | 0.26s | fx-layer fx-hoverLift fx-easing fx-scrollReveal
+ *   14 个 DIV | box-shadow, translate, scale | 0.16s | fx-body relative z-[1]
+ *   14 个 DIV | transform | 0.32s | fx-tilt h-full w-full
+ * —— 值不会变，浏览器仍要为每条 property 保留过渡通道，并在每次样式重算时
+ * 做可比性检查。`.fx-tilt` 的 320ms 尤其白搭：它是全站最长的过渡时长，
+ * 却永远等不到 transform 变化。
+ *
+ * `.fx-scrollReveal` 直接整个 `transition: none`（两条都是几何+透明度），
+ * `.fx-body` 保留 box-shadow（同 .apple-card 的约定：静态「浮起」表达），
+ * `.fx-tilt` 整个 none（它只承载 transform，没有别的属性）。
+ *
+ * 特异性 (0,2,1) 均高于各自基线 (0,1,0)，且源码后置，不需要 !important。
+ */
+html[data-power-save='1'] .fx-body,
+html[data-fx='off'] .fx-body {
+  transition-property: box-shadow;
+}
+
+html[data-power-save='1'] .fx-tilt,
+html[data-fx='off'] .fx-tilt,
+html[data-power-save='1'] .fx-scrollReveal,
+html[data-fx='off'] .fx-scrollReveal {
+  transition: none;
+}
+
+/**
+ * §4.237 `.rg-bar`：进度条填充块。
+ *
+ * 全站两条真实进度条（`pages/Checkin.tsx` L405 与 `components/overview/
+ * ExtraModules.tsx` L321）都写成 `transition-[width] duration-300 ease-out`。
+ * `width` 是 layout 属性 —— 补间期间每一帧都要重新布局整行，比
+ * transform/opacity 贵一个量级，而且省电模式的意义正是「不要这种持续重排」。
+ *
+ * 这里只加一条安静态门控，不用改那两处 TSX 的时长声明：类名 `rg-bar` 挂在
+ * 填充块上，正常态仍走 Tailwind 的 300ms（§4.119 已把 transition-all 收窄到
+ * width），省电/关动效时整体 none —— 宽度直接跳到终值，视觉上就是「已经完成」。
+ *
+ * `.rg-switch-thumb` 同理：`Controls.tsx` L135 的 AppleSwitch 滑块是
+ * `transition-transform duration-200` + `translate-x-[18px]`，属位移。
+ * 省电语义（L1744「省电模式不做位移与缩放」）与它直接冲突 —— 实测登录反代
+ * 10 个、账号运维 100 个、设置 6 个、调用历史 1 个开关在 ps=1 下仍会滑 200ms。
+ *
+ * 两条都只改过渡时长，不动任何终值与几何。
+ */
+html[data-power-save='1'] .rg-bar,
+html[data-fx='off'] .rg-bar {
+  transition: none;
+}
+
+html[data-power-save='1'] .rg-switch-thumb,
+html[data-fx='off'] .rg-switch-thumb {
+  transition: none;
+}
+
+/**
+ * §4.237 省电 / 关动效时，把交互元素过渡里的三个几何属性摘掉。
+ *
+ * `index.css` L405 的 §4.151 默认过渡给所有交互元素挂了
+ * `transform, translate, scale` 的 150ms 通道；`.btn-apple-*` 底座又把
+ * `transform` 写进显式工具类。它们是**每元素**成本：浏览器每次样式重算
+ * 都要为这三个属性做一次可比性检查，即使值永远不变。省电模式下值确实
+ * 永远不变 —— 按下反馈 `active:scale-*`（§4.167）只挂在
+ * `html[data-fx='on']:not([data-power-save='1']):not([data-reduce-motion='1'])`
+ * 之下，关动效时 `resolveFx` 也不输出指针类效果。
+ *
+ * 实测（dev 5178，运行概览，ps=1 且已派发 rg:motion，按
+ * `transitionProperty` 含 transform/translate/scale/width/height 统计）：
+ *   130 个节点仍挂着几何过渡通道 —— 41 个形态切换器按钮、14 个重命名铅笔、
+ *   13 个拖拽把手、13 个复制、13 个移除、6 个 rg-navbtn、6 个 rg-no-press、
+ *   6 个 ops-btn、4 个 h-8 分段按钮、3 个 btn-apple-secondary、2 个 h-8 图标按钮。
+ * 全站按钮基数更大（可用模型页单页 500+ 行，每行至少 2 个按钮）。
+ *
+ * 只摘 property，不动 duration / easing：颜色、背景、边框、阴影、透明度的
+ * 150ms 过渡全部保留 —— 悬停变色的观感与标准态完全一致。
+ *
+ * 选择器写 `:where()` 压掉结构特异性、只留 `html[data-...]` 的属性特异性，
+ * 并且**不进 @layer**（无层规则优先于 base / components / utilities），
+ * 所以连带 `.btn-apple-*` 那类显式 `transition-[…transform]` 工具类一起覆盖。
+ * 逐一列举五个交互元素（而不是 `*`）：进度条填充块、`.fx-body`、`.fx-tilt`
+ * 这些非交互元素的过渡由上面各自的规则单独处理，互不干扰。
+ *
+ * `.drag-handle` 也列进来：首页 15 个模块的头部（`ModuleShell.tsx` L135 的
+ * `<header class="rg-mhead drag-handle …">`）与 Hero（`HeroModule.tsx` L25）
+ * 都是 drag-handle，但它们是 `<header>/<div>` 不是 button —— 实测残留的
+ * 最后 1 个节点正是 Hero 里那颗 `GripVertical`（svg，0.15s，含 transform）。
+ */
+html[data-power-save='1'] :where(button, a[href], [role='button'], summary, label, select, .drag-handle),
+html[data-fx='off'] :where(button, a[href], [role='button'], summary, label, select, .drag-handle) {
+  transition-property: color, background-color, border-color, box-shadow, opacity;
+}
+
+/**
+ * §4.237 续：按钮**内部**的图标也要摘。
+ *
+ * 上面那条只命中外层 `<button>`，但图标自己常常挂着
+ * `transition-[color,...,transform]`（例如 `ModuleShell.tsx` 的
+ * `GripVertical` L175 / L180、`Settings.tsx` L1071 与 L1164 的
+ * `chevron-down transition-transform duration-200 rotate-180`、
+ * `TitleBar.tsx` L174-243 的五个窗口按钮图标）。
+ *
+ * 实测（dev 5178，ps=1 + 已派发 rg:motion，12 页扫 `main *`）：
+ *   运行概览 残留 1 个 svg | …box-shadow, transform | 0.15s | lucide-grip-vertical（拖拽把手图标）
+ *   设置与调试 残留 2 个 svg | transform | 0.2s | lucide-chevron-down（折叠面板箭头）
+ * 补上这条后代规则后两页均归零，全 12 页几何过渡残留 = 0。
+ *
+ * 用 `*` 而不是逐个标签列举：交互元素内部的一切都只承载「颜色/背景/边框/
+ * 阴影/透明度」这五类静态表达，几何类过渡在省电下没有存在意义。
+ * 特异性 (0,1,1)（`:where()` 与 `*` 都不贡献），低于 `.rg-switch-thumb`
+ * 与 `.rg-seg-thumb` 的 (0,2,1)，那两条 `transition: none` 仍然赢。
+ */
+html[data-power-save='1'] :where(button, a[href], [role='button'], summary, label, select, .drag-handle) *,
+html[data-fx='off'] :where(button, a[href], [role='button'], summary, label, select, .drag-handle) * {
+  transition-property: color, background-color, border-color, box-shadow, opacity;
+}
+
 /* 极光底纹（Hero 卡片装饰）：三团低透明度渐变漂移，纯 transform 动画
    §4.73：22/26/30s 的漂移在 250px 高的卡内折算成每分钟不到 3% 的位移，
    属于「放着不动」的量级；alpha 0.34 在亮色卡面上又被 blur(46px) 稀释。

@@ -329,7 +329,9 @@ export function SubscriptionsPage({
                     void navigator.clipboard?.writeText(m);
                     onToast(`已复制模型名 ${m}`);
                   }}
-                  className="rounded-md border border-hairline/70 px-1.5 py-0.5 font-mono text-[10.5px] text-muted hover:text-ink"
+                  /* §4.237：模型名芯片视觉只有 21px 高，命中区纵向撑到 24px。
+                     只纵向扩 —— 同一组里芯片横向是 gap-1（4px），扩横会互相抢点击。 */
+                  className="rg-hit24 rounded-md border border-hairline/70 px-1.5 py-0.5 font-mono text-[10.5px] text-muted hover:text-ink"
                 >
                   {m}
                 </button>

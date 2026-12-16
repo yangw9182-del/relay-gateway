@@ -132,7 +132,9 @@ export function AppleSwitch({
       } ${disabled ? 'cursor-not-allowed opacity-50' : ''}`}
     >
       <span
-        className={`absolute left-[2px] top-[2px] h-[19px] w-[19px] rounded-full bg-white shadow-[0_2px_5px_rgba(0,0,0,0.22)] transition-transform duration-200 ${
+        /* §4.237：`rg-switch-thumb` 供 index.css 在省电/关动效下把这条 200ms
+           位移过渡整个摘掉（translate-x 是位移，按 L1744 的省电语义应停）。 */
+        className={`rg-switch-thumb absolute left-[2px] top-[2px] h-[19px] w-[19px] rounded-full bg-white shadow-[0_2px_5px_rgba(0,0,0,0.22)] transition-transform duration-200 ${
           checked ? 'translate-x-[18px]' : 'translate-x-0'
         }`}
       />

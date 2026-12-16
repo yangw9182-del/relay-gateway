@@ -401,8 +401,10 @@ export function CheckinPage({
               {/* §4.119：进度条只有 width 会变，`transition-all` 会把 background/gradient
                   之类无关属性也一并补间。收窄到 width。 */}
               <div className="h-2 w-48 overflow-hidden rounded-full bg-elevated sm:w-64">
+                {/* §4.237：`rg-bar` 只供 index.css 做省电/关动效门控（transition: none），
+                    正常态仍走这里的 duration-300；width 是 layout 属性，补间每帧重排。 */}
                 <div
-                  className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-teal-400 transition-[width] duration-300 ease-out"
+                  className="rg-bar h-full rounded-full bg-gradient-to-r from-emerald-500 to-teal-400 transition-[width] duration-300 ease-out"
                   style={{ width: `${completionPct}%` }}
                 />
               </div>
