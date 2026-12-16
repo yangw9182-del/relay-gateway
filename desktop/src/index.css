@@ -2145,6 +2145,118 @@ html.dark:not([data-glass='1']) .rg-fluid-card[data-tone='slate'] {
     linear-gradient(180deg, rgb(255 255 255 / 0.055) 0%, rgb(255 255 255 / 0) 46%);
 }
 
+/* §4.226：玻璃模式把上面这 12 条注色**整批**废掉了。
+ *
+ * 它们全部写成 `html:not([data-glass='1'])`（§4.115 当时的判断是「半透明 +
+ * backdrop-blur 的卡上叠注色会发灰」），而 §4.225 又给玻璃卡加了一条
+ * `html[data-glass='1'] .apple-card { background: linear-gradient(镜面高光…),
+ * rgb(var(--c-surface) / 0.76) }` —— 那是 **background 简写**，会把
+ * background-image 整体重置成那条白高光。StatCard 的根节点同时挂着
+ * `apple-card` 与 `rg-fluid-card`（components/Controls.tsx L294），于是
+ * 玻璃模式下 13 张统计卡的 blue / green / amber / red / slate / violet
+ * 注色全部消失，只剩一模一样的白高光。
+ *
+ * 实测（Account / Checkin / Pool 三页，切 dataset.glass）：
+ *
+ *   glass='0'  每张各不相同 radial-gradient(250% 320% at -10% -22%,
+ *              rgba(14,165,233,0.16) / rgba(16,185,129,…) / rgba(245,158,11,…) …)
+ *   glass='1'  13/13 全部 linear-gradient(rgba(255,255,255,0.42) 0%, …)
+ *
+ * 左边那条 3px 色条（.rg-fluid-bar，Tailwind bg-*-500）不受影响，所以
+ * 「一点颜色都没有」不至于，但卡面那层体型化的对角注色才是这排卡在
+ * 扫视时能被区分开的东西 —— 六张同色的白卡并排，正是用户说的「像搭积木」。
+ *
+ * 为什么 alpha 直接沿用上面的原值、不做折减：复合结构完全一样。
+ * 上面每条都是「radial(色) + linear(白 0.42 / 暗 0.055) 叠在 surface 上」，
+ * 玻璃卡是「radial(色) + linear(白 0.42) 叠在 surface/0.76 上」，只差最底下
+ * 那层 surface 由不透明变成 0.76（透出 canvas + accent 环境光）。实测卡面
+ * 亮度差 ≤3 个色阶（graphite 249,250,251 → 246,246,248；obsidian
+ * 22,22,26 → 19,20,24），对 ΔE 的影响在 1% 量级。§4.115 的六档 alpha 本来就是
+ * 逐 tone 按「整卡平均 Δ 对齐」反解出来的，重算一遍不如原样复用 —— 但必须实测
+ * muted 在最浓处的对比度（见下，八套主题最差 5.51，仍过 AA）。
+ *
+ * 暗色玻璃卡的白高光 §4.225 用了 0.075（比非玻璃的 0.055 高一档，因为
+ * 半透明面本身更暗、需要更强的高光才读得出「上亮下暗」），所以下面暗色
+ * 六条也统一跟 0.075，不再用 0.055。
+ *
+ * 特异度：基础 glass 规则是 `html[data-glass='1'] .apple-card` (0,2,1)，
+ * 暗色是 `html.dark[data-glass='1'] .apple-card` (0,3,1)；这里
+ * `html[data-glass='1'] .rg-fluid-card[data-tone='…']` = (0,3,1) 与暗色基础
+ * 持平、靠源码顺序在后取胜（glass 段落在 L1603，本段在 L2148 之后）；
+ * 暗色版 `html.dark[data-glass='1'] …` = (0,4,1) 直接压过。
+ * Hero 卡是 .rg-hero-card，不是 .rg-fluid-card，互不影响。 */
+html[data-glass='1'] .rg-fluid-card[data-tone='green'] {
+  background-image:
+    radial-gradient(250% 320% at -10% -22%, rgb(16 185 129 / 0.165) 0%, rgb(16 185 129 / 0) 100%),
+    linear-gradient(180deg, rgb(255 255 255 / 0.42) 0%, rgb(255 255 255 / 0) 40%);
+}
+
+html[data-glass='1'] .rg-fluid-card[data-tone='blue'] {
+  background-image:
+    radial-gradient(250% 320% at -10% -22%, rgb(14 165 233 / 0.160) 0%, rgb(14 165 233 / 0) 100%),
+    linear-gradient(180deg, rgb(255 255 255 / 0.42) 0%, rgb(255 255 255 / 0) 40%);
+}
+
+html[data-glass='1'] .rg-fluid-card[data-tone='violet'] {
+  background-image:
+    radial-gradient(250% 320% at -10% -22%, rgb(139 92 246 / 0.132) 0%, rgb(139 92 246 / 0) 100%),
+    linear-gradient(180deg, rgb(255 255 255 / 0.42) 0%, rgb(255 255 255 / 0) 40%);
+}
+
+html[data-glass='1'] .rg-fluid-card[data-tone='amber'] {
+  background-image:
+    radial-gradient(250% 320% at -10% -22%, rgb(245 158 11 / 0.136) 0%, rgb(245 158 11 / 0) 100%),
+    linear-gradient(180deg, rgb(255 255 255 / 0.42) 0%, rgb(255 255 255 / 0) 40%);
+}
+
+html[data-glass='1'] .rg-fluid-card[data-tone='red'] {
+  background-image:
+    radial-gradient(250% 320% at -10% -22%, rgb(244 63 94 / 0.140) 0%, rgb(244 63 94 / 0) 100%),
+    linear-gradient(180deg, rgb(255 255 255 / 0.42) 0%, rgb(255 255 255 / 0) 40%);
+}
+
+html[data-glass='1'] .rg-fluid-card[data-tone='slate'] {
+  background-image:
+    radial-gradient(250% 320% at -10% -22%, rgb(113 113 122 / 0.143) 0%, rgb(113 113 122 / 0) 100%),
+    linear-gradient(180deg, rgb(255 255 255 / 0.42) 0%, rgb(255 255 255 / 0) 40%);
+}
+
+html.dark[data-glass='1'] .rg-fluid-card[data-tone='green'] {
+  background-image:
+    radial-gradient(250% 320% at -10% -22%, rgb(52 211 153 / 0.079) 0%, rgb(52 211 153 / 0) 100%),
+    linear-gradient(180deg, rgb(255 255 255 / 0.075) 0%, rgb(255 255 255 / 0) 44%);
+}
+
+html.dark[data-glass='1'] .rg-fluid-card[data-tone='blue'] {
+  background-image:
+    radial-gradient(250% 320% at -10% -22%, rgb(56 189 248 / 0.083) 0%, rgb(56 189 248 / 0) 100%),
+    linear-gradient(180deg, rgb(255 255 255 / 0.075) 0%, rgb(255 255 255 / 0) 44%);
+}
+
+html.dark[data-glass='1'] .rg-fluid-card[data-tone='violet'] {
+  background-image:
+    radial-gradient(250% 320% at -10% -22%, rgb(167 139 250 / 0.094) 0%, rgb(167 139 250 / 0) 100%),
+    linear-gradient(180deg, rgb(255 255 255 / 0.075) 0%, rgb(255 255 255 / 0) 44%);
+}
+
+html.dark[data-glass='1'] .rg-fluid-card[data-tone='amber'] {
+  background-image:
+    radial-gradient(250% 320% at -10% -22%, rgb(251 191 36 / 0.068) 0%, rgb(251 191 36 / 0) 100%),
+    linear-gradient(180deg, rgb(255 255 255 / 0.075) 0%, rgb(255 255 255 / 0) 44%);
+}
+
+html.dark[data-glass='1'] .rg-fluid-card[data-tone='red'] {
+  background-image:
+    radial-gradient(250% 320% at -10% -22%, rgb(251 113 133 / 0.097) 0%, rgb(251 113 133 / 0) 100%),
+    linear-gradient(180deg, rgb(255 255 255 / 0.075) 0%, rgb(255 255 255 / 0) 44%);
+}
+
+html.dark[data-glass='1'] .rg-fluid-card[data-tone='slate'] {
+  background-image:
+    radial-gradient(250% 320% at -10% -22%, rgb(161 161 170 / 0.090) 0%, rgb(161 161 170 / 0) 100%),
+    linear-gradient(180deg, rgb(255 255 255 / 0.075) 0%, rgb(255 255 255 / 0) 44%);
+}
+
 /**
  * §4.94 暗色主题下的卡片「离开底面」。
  *
