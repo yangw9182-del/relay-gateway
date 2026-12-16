@@ -482,6 +482,13 @@ fn normalize_wire_payload(
             if chat::call_ids(&mut v) {
                 tracing::info!("已给 Chat 请求里没有 id 的 tool call 补上确定性 id（§4.247）");
             }
+            // §4.248：有些厂商自己的 OpenAI 兼容服务端只接受字符串 content（Intern
+            // discovery API 对每条消息报 `Input should be a valid string`），而
+            // pi-ai 把每条 user 消息都发成纯文本 part 列表。这里把这种
+            // 列表拼成字符串；带图片/文件/思考/cache_control 的列表一个字节不动。
+            if chat::text_parts_as_string(&mut v) {
+                tracing::info!("已把 Chat 请求里纯文本 part 列表的 content 拼成字符串（§4.248）");
+            }
             Ok(v)
         }
         Wire::Completions => completions::request_to_chat(raw_val),

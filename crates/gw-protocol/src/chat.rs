@@ -471,6 +471,62 @@ fn call_id_of(v: Option<&Value>) -> &str {
     v.and_then(Value::as_str).unwrap_or("")
 }
 
+/// 把 Chat 请求里「纯文本 part 列表」的 `content` 拼成字符串（就地改，返回是否动过）。
+///
+/// 移植 magpie `internal/gateway/chat_text_parts.go` 的 `textPartsAsString`：
+/// OpenAI Chat API 对文本来说字符串和 part 列表等价，但某些厂商自己的兼容服务端只接受
+/// 字符串（Intern discovery API 每条消息都报 `Input should be a valid string`）。
+///
+/// 只合并「每个 part 都**恰好**只有 `type:"text"` 与 `text` 两个键」的列表，多个 part
+/// 用一个换行连接（同 vLLM chat template 的渲染）。带 image / file / thinking /
+/// cache_control 等任何别的键的 part 会让整条列表保持原样；`content` 不是数组、空列表、
+/// 没有 `messages` 等都不动。
+pub fn text_parts_as_string(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    let Some(Value::Array(msgs)) = obj.get_mut("messages") else {
+        return false;
+    };
+    let mut changed = false;
+    for m in msgs.iter_mut() {
+        let Some(o) = m.as_object_mut() else {
+            continue;
+        };
+        let Some(Value::Array(parts)) = o.get("content") else {
+            continue;
+        };
+        if let Some(joined) = plain_text_parts(parts) {
+            o.insert("content".to_string(), Value::String(joined));
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// 一条 `content` 列表全是纯文本 part 时返回用 `\n` 连接后的文本。
+///
+/// 每个 part 必须是对象且**只有** `type`（字符串，值必须 `text`）与 `text`（字符串）
+/// 两个键；空列表、非对象 part、多一个键、类型不对都返回 `None`。
+fn plain_text_parts(parts: &[Value]) -> Option<String> {
+    if parts.is_empty() {
+        return None;
+    }
+    let mut texts: Vec<&str> = Vec::with_capacity(parts.len());
+    for p in parts {
+        let o = p.as_object()?;
+        if o.len() != 2 {
+            return None;
+        }
+        if o.get("type").and_then(Value::as_str) != Some("text") {
+            return None;
+        }
+        let t = o.get("text").and_then(Value::as_str)?;
+        texts.push(t);
+    }
+    Some(texts.join("\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -858,5 +914,137 @@ mod tests {
         let mut not_arr = json!({"messages": "nope"});
         assert!(!call_ids(&mut not_arr));
         assert_eq!(not_arr, json!({"messages": "nope"}));
+    }
+
+    #[test]
+    fn plain_text_parts_are_joined_by_a_newline() {
+        let mut p = json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "first"},
+                    {"type": "text", "text": "second"}
+                ]}
+            ]
+        });
+        assert!(text_parts_as_string(&mut p));
+        assert_eq!(p["messages"][0]["content"], json!("first\nsecond"));
+        // 再跑一遍：已经是字符串，没有可改的。
+        let again = p.clone();
+        assert!(!text_parts_as_string(&mut p));
+        assert_eq!(p, again);
+    }
+
+    #[test]
+    fn a_single_text_part_becomes_that_text() {
+        let mut p = json!({"messages": [
+            {"role": "user", "content": [{"type": "text", "text": "only"}]}
+        ]});
+        assert!(text_parts_as_string(&mut p));
+        assert_eq!(p["messages"][0]["content"], json!("only"));
+    }
+
+    #[test]
+    fn an_empty_text_part_is_kept_as_an_empty_string() {
+        let mut p = json!({"messages": [
+            {"role": "user", "content": [{"type": "text", "text": ""}]}
+        ]});
+        assert!(text_parts_as_string(&mut p));
+        assert_eq!(p["messages"][0]["content"], json!(""));
+    }
+
+    #[test]
+    fn a_list_with_an_image_part_is_left_alone() {
+        let mut p = json!({"messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": "look"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}
+            ]}
+        ]});
+        let before = p.clone();
+        assert!(!text_parts_as_string(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn a_part_with_an_extra_key_keeps_the_whole_list() {
+        let mut p = json!({"messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": "cached", "cache_control": {"type": "ephemeral"}}
+            ]}
+        ]});
+        let before = p.clone();
+        assert!(!text_parts_as_string(&mut p));
+        assert_eq!(p, before);
+        // 只有 text、没有 type 的 part 也不算纯文本。
+        let mut q = json!({"messages": [
+            {"role": "user", "content": [{"text": "no type"}]}
+        ]});
+        let q0 = q.clone();
+        assert!(!text_parts_as_string(&mut q));
+        assert_eq!(q, q0);
+        // type 不是 text 的 part 也不算。
+        let mut r = json!({"messages": [
+            {"role": "user", "content": [{"type": "input_text", "text": "x"}]}
+        ]});
+        let r0 = r.clone();
+        assert!(!text_parts_as_string(&mut r));
+        assert_eq!(r, r0);
+    }
+
+    #[test]
+    fn string_content_and_empty_lists_are_left_alone() {
+        let mut p = json!({"messages": [{"role": "user", "content": "already a string"}]});
+        let before = p.clone();
+        assert!(!text_parts_as_string(&mut p));
+        assert_eq!(p, before);
+        let mut e = json!({"messages": [{"role": "user", "content": []}]});
+        let e0 = e.clone();
+        assert!(!text_parts_as_string(&mut e));
+        assert_eq!(e, e0);
+    }
+
+    #[test]
+    fn bodies_that_are_not_chat_objects_are_left_alone_for_text_parts() {
+        let mut arr = json!([{"role": "user", "content": [{"type": "text", "text": "x"}]}]);
+        let a0 = arr.clone();
+        assert!(!text_parts_as_string(&mut arr));
+        assert_eq!(arr, a0);
+        let mut no_msgs = json!({"model": "m"});
+        let n0 = no_msgs.clone();
+        assert!(!text_parts_as_string(&mut no_msgs));
+        assert_eq!(no_msgs, n0);
+        let mut not_arr = json!({"messages": "nope"});
+        let s0 = not_arr.clone();
+        assert!(!text_parts_as_string(&mut not_arr));
+        assert_eq!(not_arr, s0);
+    }
+
+    #[test]
+    fn only_the_messages_that_qualify_are_rewritten() {
+        let mut p = json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": "be brief"},
+                {"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]},
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "with image"},
+                    {"type": "image_url", "image_url": {"url": "http://x/y.png"}}
+                ]}
+            ]
+        });
+        assert!(text_parts_as_string(&mut p));
+        assert_eq!(p["messages"][0]["content"], json!("be brief"));
+        assert_eq!(p["messages"][1]["content"], json!("a\nb"));
+        assert_eq!(p["messages"][2]["content"], json!("ok"));
+        // 第二条 user 的列表里还有图片，保持原样。
+        assert_eq!(
+            p["messages"][3]["content"],
+            json!([
+                {"type": "text", "text": "with image"},
+                {"type": "image_url", "image_url": {"url": "http://x/y.png"}}
+            ])
+        );
     }
 }
