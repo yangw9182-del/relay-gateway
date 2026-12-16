@@ -469,6 +469,14 @@ fn normalize_wire_payload(
                 return Err("请求体必须是 JSON 对象".into());
             }
             let mut v = raw_val.clone();
+            // §4.265：Pi 1.2.0 在对话中途加工具时把它加在一条消息里（
+            // `{"role":"system","tools":[…]}`），请求顶层的 tools 保持会话开头的样子；
+            // 没有任何 Chat API 读消息里的 tools（没有 content 的 system 还会被整条丢掉），
+            // 模型于是永远调不到那个工具（#2322）。这里把它搬进请求的 tools、按名字去重，
+            // 只带工具没有内容的消息整条丢掉。没有消息级工具的请求逐字节不动。
+            if chat::lift_message_tools(&mut v) {
+                tracing::info!("已把 Chat 请求里消息自带的工具搬进请求的 tools（§4.265）");
+            }
             // §4.254：Pi 之类的 agent 给推理模型发 `role:"developer"`，OpenAI 收，但
             // DeepSeek 等别的 Chat Completions 后端会因这一条拒整个请求；system 所有
             // 后端都收。没有 developer 角色的请求逐字节不动。

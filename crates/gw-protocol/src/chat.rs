@@ -2011,6 +2011,132 @@ pub fn mistral_image_limit(payload: &mut Value) -> bool {
     true
 }
 
+/// 一条消息自己带的工具（Pi 1.2.0 的 `supportsMidConvoToolAdditions`）搬到请求的
+/// `tools` 里（就地改，返回是否动过）。
+///
+/// 移植 magpie `internal/gateway/message_tools.go` 的 `liftMessageTools`。
+///
+/// 场景：Pi 在对话中途加工具时，把它加在**一条消息**里而不是请求的 `tools` 里（请求的
+/// `tools` 保持会话开头的样子）：
+///
+/// ```text
+/// {"role":"system","tools":[{"type":"function","function":{…}}]}
+/// ```
+///
+/// 没有任何 Chat Completions API 会读消息里的 `tools`（OpenAI 会把没有 content 的
+/// system 消息整个丢掉），于是模型在任何路由上都永远调不到那个工具（#2322）。
+///
+/// 语义：
+/// - 按名字（`function.name`，其次顶层 `name`，都没有就用 `#` + `type`，与托管工具一致）
+///   去重，**先出现的定义留下**：请求 `tools` 里已有的、或更早一条消息给过的，都不再追加；
+/// - 只带了工具、没有内容的 `system` / `developer` 消息整条丢掉，而不是当成空的 system
+///   发出去；有内容的那条留在原位，只去掉 `tools` 键；
+/// - 没有消息级工具、`messages` 不是数组、体不是对象、一个都没动，都返回 `false` 且不写
+///   任何字节。
+pub fn lift_message_tools(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    let has_message_tools = obj
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|msgs| {
+            msgs.iter()
+                .any(|m| m.as_object().is_some_and(|o| o.contains_key("tools")))
+        });
+    if !has_message_tools {
+        return false;
+    }
+    let mut have: HashSet<String> = HashSet::new();
+    let mut tools: Vec<Value> = match obj.get("tools") {
+        Some(Value::Array(t)) => {
+            for tool in t {
+                have.insert(chat_tool_key(tool));
+            }
+            t.clone()
+        }
+        _ => Vec::new(),
+    };
+    let Some(Value::Array(msgs)) = obj.get_mut("messages") else {
+        return false;
+    };
+    let mut kept: Vec<Value> = Vec::with_capacity(msgs.len());
+    for m in msgs.iter() {
+        let Some(o) = m.as_object() else {
+            kept.push(m.clone());
+            continue;
+        };
+        let Some(carried) = o.get("tools") else {
+            kept.push(m.clone());
+            continue;
+        };
+        // `tools` 键在、值却不是数组：一个工具也搬不出来，键照样摘掉（与上游
+        // `m.Get("tools").Exists()` 为真时走空数组再 delete 一致）。
+        if let Value::Array(more) = carried {
+            for tool in more {
+                if !tool.is_object() {
+                    continue;
+                }
+                let key = chat_tool_key(tool);
+                if have.insert(key) {
+                    tools.push(tool.clone());
+                }
+            }
+        }
+        let role = o.get("role").and_then(Value::as_str).unwrap_or("");
+        if (role == "system" || role == "developer") && empty_content(o.get("content")) {
+            continue;
+        }
+        let mut stripped = o.clone();
+        stripped.remove("tools");
+        kept.push(Value::Object(stripped));
+    }
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    obj.insert("messages".to_string(), Value::Array(kept));
+    if !tools.is_empty() {
+        obj.insert("tools".to_string(), Value::Array(tools));
+    }
+    true
+}
+
+/// 一条 Chat 工具在去重时用的键：`function.name`，其次顶层 `name`，都没有就用
+/// `#` + `type`（托管的 `web_search` 一类工具没有名字，靠类型区分）。
+fn chat_tool_key(tool: &Value) -> String {
+    if let Some(n) = tool
+        .get("function")
+        .and_then(|f| f.get("name"))
+        .and_then(Value::as_str)
+        .filter(|n| !n.is_empty())
+    {
+        return n.to_string();
+    }
+    if let Some(n) = tool
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|n| !n.is_empty())
+    {
+        return n.to_string();
+    }
+    let t = tool.get("type").and_then(Value::as_str).unwrap_or("");
+    format!("#{t}")
+}
+
+/// 消息内容是不是「什么都没说」：缺失或 `null`、空字符串、或者只由 `text` 为空串的
+/// part 组成（空列表也算）。
+fn empty_content(c: Option<&Value>) -> bool {
+    match c {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.is_empty(),
+        Some(Value::Array(parts)) => parts.iter().all(|p| {
+            p.get("type").and_then(Value::as_str) == Some("text")
+                && p.get("text").and_then(Value::as_str) == Some("")
+        }),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4722,5 +4848,240 @@ mod tests {
         let mut p = json!({"messages": [{"role": "user", "content": "hi", "stop": ["x"]}]});
         assert!(!without_stop(&mut p));
         assert_eq!(p["messages"][0]["stop"], json!(["x"]));
+    }
+
+    #[test]
+    fn a_tool_carried_by_a_system_message_joins_the_request_tools() {
+        let mut p = json!({
+            "tools": [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}],
+            "messages": [
+                {"role": "system", "content": "be brief"},
+                {"role": "system", "tools": [
+                    {"type": "function", "function": {"name": "read_file", "description": "second copy"}},
+                    {"type": "function", "function": {"name": "grep", "description": "search files"}}
+                ]},
+                {"role": "user", "content": "hi"}
+            ]
+        });
+        assert!(lift_message_tools(&mut p));
+        let names: Vec<&str> = p["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["read_file", "grep"]);
+        // 先出现的定义留下：请求 tools 里那份 read_file 没被消息里的第二份覆盖。
+        assert_eq!(p["tools"][0]["function"].get("description"), None);
+        // 只带工具、没有内容的 system 消息整条丢掉。
+        assert_eq!(p["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(p["messages"][0]["content"], json!("be brief"));
+        // 再跑一遍：消息里已经没有 tools 了。
+        let again = p.clone();
+        assert!(!lift_message_tools(&mut p));
+        assert_eq!(p, again);
+    }
+
+    #[test]
+    fn a_message_with_content_keeps_its_place_without_its_tools() {
+        let mut p = json!({"messages": [
+            {"role": "system", "content": "you are helpful", "tools": [
+                {"type": "function", "function": {"name": "grep"}}
+            ]},
+            {"role": "developer", "content": [{"type": "text", "text": "be careful"}], "tools": [
+                {"type": "function", "function": {"name": "glob"}}
+            ]},
+            {"role": "developer", "content": "", "tools": [
+                {"type": "function", "function": {"name": "ls"}}
+            ]},
+            {"role": "user", "content": "hi"}
+        ]});
+        assert!(lift_message_tools(&mut p));
+        let msgs = p["messages"].as_array().unwrap();
+        // 带内容的 system 与 developer 留下，只去掉 tools；空内容的 developer 丢掉。
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0]["content"], json!("you are helpful"));
+        assert_eq!(msgs[0].get("tools"), None);
+        assert_eq!(
+            msgs[1]["content"],
+            json!([{"type": "text", "text": "be careful"}])
+        );
+        assert_eq!(msgs[1].get("tools"), None);
+        assert_eq!(msgs[2]["role"], json!("user"));
+        let names: Vec<&str> = p["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["grep", "glob", "ls"]);
+    }
+
+    #[test]
+    fn tools_from_several_messages_are_added_once_each() {
+        let mut p = json!({"messages": [
+            {"role": "system", "tools": [{"type": "function", "function": {"name": "a"}}], "content": "x"},
+            {"role": "user", "content": "hi"},
+            {"role": "developer", "content": null, "tools": [
+                {"type": "function", "function": {"name": "a"}},
+                {"type": "function", "function": {"name": "b"}}
+            ]}
+        ]});
+        assert!(lift_message_tools(&mut p));
+        let names: Vec<&str> = p["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["a", "b"]);
+        // developer 的 content 是 null，算「什么都没说」，整条丢掉。
+        assert_eq!(p["messages"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_hosted_tool_is_known_by_its_type() {
+        let mut p = json!({
+            "tools": [{"type": "web_search"}],
+            "messages": [
+                {"role": "developer", "content": "x", "tools": [
+                    {"type": "web_search"},
+                    {"type": "file_search"}
+                ]}
+            ]
+        });
+        assert!(lift_message_tools(&mut p));
+        let types: Vec<&str> = p["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(types, vec!["web_search", "file_search"]);
+    }
+
+    #[test]
+    fn a_flat_tool_name_counts_for_dedup_too() {
+        let mut p = json!({
+            "tools": [{"type": "function", "name": "flat"}],
+            "messages": [
+                {"role": "system", "content": "x", "tools": [
+                    {"type": "function", "name": "flat"},
+                    {"type": "function", "name": "other"}
+                ]}
+            ]
+        });
+        assert!(lift_message_tools(&mut p));
+        let names: Vec<&str> = p["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["flat", "other"]);
+    }
+
+    #[test]
+    fn a_request_with_no_message_tools_is_left_alone() {
+        let mut p = json!({
+            "tools": [{"type": "function", "function": {"name": "a"}}],
+            "messages": [{"role": "system", "content": "x"}, {"role": "user", "content": "hi"}]
+        });
+        let before = p.clone();
+        assert!(!lift_message_tools(&mut p));
+        assert_eq!(p, before);
+        // 消息里有 `tools` 键但值不是数组：一个工具也搬不出来，键本身照样被摘掉
+        // （上游 `m.Get("tools").Exists()` 同样为真，遍历空数组后 delete）。
+        let mut odd = json!({"messages": [{"role": "system", "content": "x", "tools": "none"}]});
+        assert!(lift_message_tools(&mut odd));
+        assert_eq!(odd["messages"][0].get("tools"), None);
+        assert_eq!(odd["messages"][0]["content"], json!("x"));
+    }
+
+    #[test]
+    fn bodies_without_a_messages_list_are_left_alone_for_message_tools() {
+        let mut no_msgs = json!({"tools": [{"type": "function", "function": {"name": "a"}}]});
+        let n0 = no_msgs.clone();
+        assert!(!lift_message_tools(&mut no_msgs));
+        assert_eq!(no_msgs, n0);
+        let mut arr = json!([{"role": "system", "tools": []}]);
+        let a0 = arr.clone();
+        assert!(!lift_message_tools(&mut arr));
+        assert_eq!(arr, a0);
+        let mut str_msgs = json!({"messages": "nope"});
+        let s0 = str_msgs.clone();
+        assert!(!lift_message_tools(&mut str_msgs));
+        assert_eq!(str_msgs, s0);
+    }
+
+    #[test]
+    fn a_message_tool_that_is_not_an_object_is_skipped() {
+        let mut p = json!({"messages": [
+            {"role": "system", "content": "x", "tools": [
+                "not a tool",
+                {"type": "function", "function": {"name": "ok"}}
+            ]}
+        ]});
+        assert!(lift_message_tools(&mut p));
+        assert_eq!(p["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(p["tools"][0]["function"]["name"], json!("ok"));
+    }
+
+    #[test]
+    fn a_message_tool_key_with_function_name_beats_a_top_level_one() {
+        let mut p = json!({"messages": [
+            {"role": "system", "content": "x", "tools": [
+                {"type": "function", "name": "outer", "function": {"name": "inner"}}
+            ]}
+        ]});
+        assert!(lift_message_tools(&mut p));
+        // 键取 function.name（inner），不是顶层 name（outer）。
+        let mut q = json!({
+            "tools": [{"type": "function", "function": {"name": "inner"}}],
+            "messages": [
+                {"role": "system", "content": "x", "tools": [
+                    {"type": "function", "name": "outer", "function": {"name": "inner"}}
+                ]}
+            ]
+        });
+        assert!(lift_message_tools(&mut q));
+        assert_eq!(q["tools"].as_array().unwrap().len(), 1);
+        // p 里没有已有工具，所以 inner 被加进来，且保留原样。
+        assert_eq!(p["tools"][0]["name"], json!("outer"));
+    }
+
+    #[test]
+    fn content_parts_with_an_empty_text_list_count_as_empty() {
+        let mut p = json!({"messages": [
+            {"role": "system", "content": [{"type": "text", "text": ""}], "tools": [
+                {"type": "function", "function": {"name": "a"}}
+            ]},
+            {"role": "user", "content": "hi"}
+        ]});
+        assert!(lift_message_tools(&mut p));
+        // 只有空 text part 的 system 也当「只带工具」，整条丢掉。
+        assert_eq!(p["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(p["messages"][0]["role"], json!("user"));
+        assert_eq!(p["tools"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn other_fields_of_a_message_survive_when_its_tools_are_lifted() {
+        let mut p = json!({"messages": [
+            {"role": "system", "name": "sys", "content": "x", "tools": [
+                {"type": "function", "function": {"name": "a"}}
+            ]},
+            {"role": "user", "content": "hi", "tools": [
+                {"type": "function", "function": {"name": "b"}}
+            ]}
+        ]});
+        assert!(lift_message_tools(&mut p));
+        let msgs = p["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["name"], json!("sys"));
+        assert_eq!(msgs[0]["tools"], Value::Null);
+        // user 消息里的 tools 也搬走（只有 system/developer 只带工具时整条丢）。
+        assert_eq!(msgs[1]["content"], json!("hi"));
+        assert_eq!(msgs[1].get("tools"), None);
+        assert_eq!(p["tools"].as_array().unwrap().len(), 2);
     }
 }
