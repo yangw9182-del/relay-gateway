@@ -39,7 +39,10 @@ export function HealthModule({ ctx }: { ctx: OverviewCtx }) {
     <ModuleShell
       title="健康度与出口分布"
       sub={totalReq > 0 ? '基于实时调用成功率' : '基于站池存活与出口地域'}
-      bodyClass="flex h-full flex-col justify-between gap-3 p-4"
+      /* §4.220：`p-4` → `p-3`。这张卡的内容是弹性图表 + justify-between，
+         纵向从 16 收到 12 只会让图表更高一点，不会有溢出风险；横向与
+         首页其余卡统一到 12，左右缘才能和上下邻卡对齐。 */
+      bodyClass="flex h-full flex-col justify-between gap-3 p-3"
       actions={
         <>
           <ViewModeSwitch mode={mode} onChange={setMode} modes={['bar', 'column', 'donut']} />

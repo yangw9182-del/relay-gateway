@@ -55,8 +55,13 @@ export function KpiModule({ ctx }: { ctx: OverviewCtx }) {
          圆环本身 clamp 到 104px、图例 106px，p-3 的 24px 内边距在当前
          卡高（h=10，正文 123px）里差 7px 会被顶出滚动条 —— 这里收到 p-2。
          改 padding 而不是改共享组件的圆环上限，是因为 DonutView 还被
-         7 个模块 + 签到页复用，动它会影响那些高层足够的地方。 */
-      bodyClass={view === 'detail' ? 'p-2.5' : 'p-2'}
+         7 个模块 + 签到页复用，动它会影响那些高层足够的地方。
+
+         §4.220：纵向 10/8 保持不变（上面那条高度预算仍然成立），只把
+         **水平** 从 10/8 放到 12 —— 首页其余十二张卡的正文都是左右 12，
+         只有这张是 10，同一列里正文左缘比上下邻卡缩进 2px，肉眼可见。
+         `px-3 py-2.5` / `px-3 py-2` 拆开写就是为了这个：横向对齐、纵向不动。 */
+      bodyClass={view === 'detail' ? 'px-3 py-2.5' : 'px-3 py-2'}
       actions={<ViewModeSwitch mode={view} onChange={setView} modes={['detail', 'bar', 'column', 'donut']} />}
     >
       {view === 'bar' ? (

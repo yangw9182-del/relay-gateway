@@ -19,7 +19,10 @@ export function ConnectModule({ ctx }: { ctx: OverviewCtx }) {
     <ModuleShell
       title="客户端接入凭证"
       sub="适用于 Cherry Studio / Cursor / OpenAI SDK"
-      bodyClass="p-4 pt-2"
+      /* §4.220：`p-4 pt-2` → `px-3 pt-2 pb-3`。上边 8 是刻意的（二维码
+         要紧贴卡头，不然后面 cURL 那行会被顶下去），保留；左右 16→12、
+         下 16→12 与首页其余卡统一，左缘才能对齐。 */
+      bodyClass="px-3 pt-2 pb-3"
       actions={
         <CopyChip
           text={curlSnippet}

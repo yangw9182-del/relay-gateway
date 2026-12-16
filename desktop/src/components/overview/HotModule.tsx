@@ -158,7 +158,10 @@ export function HotModule({ ctx, mode }: { ctx: OverviewCtx; mode?: 'hot' | 'sit
     <ModuleShell
       title={showHot ? '热门调度模型 Top 6' : '高速主力站点 Top 6'}
       sub={showHot ? '按实际尝试路由次数排序' : '点击任意站点可打开详情抽屉'}
-      bodyClass="p-2.5"
+      /* §4.220：纵向 10 保留（这张卡装 6 行站点，纵向预算紧），只把水平
+         放到 12 与全站其余卡对齐 —— 原来左右 10 让它的正文左缘比同一列
+         下的「成本估算」缩进 6px，两张卡上下贴在一起时看得很明显。 */
+      bodyClass="px-3 py-2.5"
       actions={
         <>
           <ViewModeSwitch mode={view} onChange={setView} />

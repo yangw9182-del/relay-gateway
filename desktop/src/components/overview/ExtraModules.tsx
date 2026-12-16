@@ -280,7 +280,8 @@ export function CheckinCalModule({ ctx }: { ctx: OverviewCtx }) {
     <ModuleShell
       title="签到概览"
       sub={ck?.running ? '正在后台分批执行…' : '今日自动签到进度'}
-      bodyClass="p-4"
+      /* §4.220：`p-4` → `p-3`，与首页其余卡统一 12px 内边距。 */
+      bodyClass="p-3"
       actions={
         <>
           <ViewModeSwitch mode={mode} onChange={setMode} modes={['detail', 'donut', 'bar']} />
@@ -474,14 +475,17 @@ export function CostModule({ ctx }: { ctx: OverviewCtx }) {
   // §4.86：正文高度预算刚好差 3~5px。
   // 这张卡在 1340~1520 窗口下模块高 294px、正文 237px，内容实测却是 240~242px
   // （33px 大数字 + 15.7px 汇率行 + 12px 间距 + 107px 四宫格 + 12px 间距 +
-  // 25px 页脚 + 上下各 16px 内边距），只差 4px 就够让 .rg-mbody 露出滚动条，
+  // 25px 页脚 + 上下内边距），只差 4px 就够让 .rg-mbody 露出滚动条，
   // 整张卡看着像被裁了一刀。把纵向内边距 16 → 12 省出 8px，余量变 4~6px；
   // .rg-mbody 的首尾子元素 margin:auto 会把这点余量上下均分，反而更居中。
+  // §4.220：横向也从 16 收到 12 —— 原来这张卡左右比上下各宽 4px，
+  // 与首页其余十二张（全 12）并排时左缘多缩进 4px。纵向本来已经是 12，
+  // 所以 §4.86 的高度预算一分钱没变，直接写成 p-3。
   return (
     <ModuleShell
       title="成本估算"
       sub={data?.enabled ? '基于用量账本与内置价目表' : '账本未启用，仅为估算'}
-      bodyClass="px-4 py-3"
+      bodyClass="p-3"
       actions={
         <>
           <ViewModeSwitch mode={mode} onChange={setMode} />
