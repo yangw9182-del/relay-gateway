@@ -1659,7 +1659,41 @@ html[data-fx='on'] .apple-card:not(.fx-layer *) {
 }
 
 /* 省电模式不做位移与缩放，只留边框/阴影，减少合成层重绘 */
-html[data-power-save='1'] .apple-card:hover:not(.fx-layer *) {
+html[data-power-save='1'] .apple-card:hover:not(.fx-layer *),
+/* §4.230：减少动效也走同一条。这一条以前只挡了省电模式，减少动效靠上面
+   那套 `html[data-reduce-motion='1'] *` 的 `transition-duration: 1e-06s`
+   把动画「压成瞬移」——位移并没有取消，卡片仍会瞬间跳起 4px。对前庭功能
+   敏感的用户，瞬变和动画同样不适，而文件里 L1883 那组 role=button 按下的
+   反馈是用 `:not([data-reduce-motion='1'])` **彻底禁用**的，两处标准不一致。
+   这里补齐，让它和「按下」那一族看齐。
+   阴影与边框照留：那两样不改几何、不产生位移动画，是「浮起」的静态表达，
+   去掉反而会让悬停完全失去反馈（省电模式本来就是这个约定，见上面注释）。 */
+html[data-reduce-motion='1'] .apple-card:hover:not(.fx-layer *) {
+  translate: none;
+  scale: none;
+}
+
+/* §4.230 首页那 14 张卡不在上面这条的覆盖面里 —— 它们的悬停位移由
+   `.fx-hoverLift:hover .fx-body`（L1471，特异性 (0,3,0)）负责，而上面两条
+   都带 `:not(.fx-layer *)`，首页每张卡都嵌在 `.fx-layer` 里，全部漏网。
+
+   实测（v0.2.126，class 探针 `.rg-hv-probe`，首页首张非 hero 卡）：
+     fx=on ps=0 rm=0  →  body translate 0px -6px / scale 1.008
+     fx=on ps=1 rm=0  →  body translate 0px -6px / scale 1.008   ← 省电没拦住
+     fx=on ps=0 rm=1  →  body translate 0px -6px / scale 1.008   ← 减少动效也没拦住
+   也就是说 L1661 那条注释「省电模式不做位移与缩放」在首页整页是空话。
+
+   位置放在这里而不是贴到 L1471 旁边：这两条要压在 `.fx-hoverLift:hover
+   .fx-body` 之上，靠的是特异性和源码后置两个条件，放在全站悬停规则簇里
+   跟省电/减少动效的另外几条挨在一起更好读；特异性 (0,4,1) > (0,3,0)，
+   顺序无关。
+
+   `data-fx='off'` 有意不写进来：关掉总开关时 `resolveFx` 返回空数组，
+   `fxClasses()` 不再输出 `fx-hoverLift`，这条规则自动失去匹配对象 ——
+   位移与阴影一起回落，不需要再补一条（实测：fx=off 时 `.fx-hoverLift`
+   命中数 0，`.fx-body` 的 translate/scale 与阴影全部回到静态值）。 */
+html[data-power-save='1'] .fx-hoverLift:hover .fx-body,
+html[data-reduce-motion='1'] .fx-hoverLift:hover .fx-body {
   translate: none;
   scale: none;
 }
