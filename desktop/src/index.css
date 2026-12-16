@@ -781,6 +781,45 @@ html[data-fx='off'] .rg-skip {
   transition: none;
 }
 
+/* §4.233 两块「绝对定位滑块」的四态门控。
+
+   到 v0.2.129 为止，全站只有两处仍在省电模式下滑动：
+
+   (a) 侧栏激活态滑块（Sidebar.tsx，§4.125）—— 一块躺在导航按钮之下的
+       绝对定位色块，切页时用 translateY 滑到新位置，300ms ease-out。
+   (b) SegmentedControl 选中块（Controls.tsx，§4.123）—— 同样形状，
+       用 translate(x, y) 滑，200ms ease-out。
+
+   实测（v0.2.129，账号运维页，直接读 computed）：
+     base      tp transform, height   td 0.3s    ← 侧栏 pill
+               tp transform, width    td 0.2s    ← seg 选中块
+     ps=1      两者均为 0.3s / 0.2s              ← 省电一条都没拦
+     fx=off    两者均为 0.3s / 0.2s              ← 关动效也没拦
+     rm=1      td 1e-06s                          ← 只有全局兜底生效
+
+   这跟上一条注释（省电模式不做位移与缩放，只留边框/阴影）以及 `.rg-skip`
+   的三态门控直接矛盾 —— 同一份文件里同一类「绝对定位滑动块」，一个守了，
+   两个没守。省电模式的语义就是「不产生位移动画、不新建合成层」，滑块每次
+   切页都位移一次，正是它该拦的对象。
+
+   data-hidden='1' 有意不写：窗口不可见时没有观察者，留着不产生额外开销，
+   而且 hidden 那一族现在只暂停 animation、不动 transition（见 L1990 区）。
+
+   选择器用 `.rg-pill` / `.rg-seg-thumb` 两个类名，都在 TSX 里挂着。
+   `.rg-pill` 是本节新加的（Sidebar.tsx L210），原来那个 span 没有任何
+   可钩的类名，只能靠 `nav[aria-label='主导航'] > div.relative > span`
+   这种结构选择器，一改 DOM 就失效。
+
+   这两条规则写在 index.css 顶层、不进 @layer，所以对 Tailwind 的
+   `transition-[transform,height]` / `transition-[transform,width]` 工具类
+   （都在 utilities 层）天然有优先级优势，不需要再抬特异性。 */
+html[data-power-save='1'] .rg-pill,
+html[data-fx='off'] .rg-pill,
+html[data-power-save='1'] .rg-seg-thumb,
+html[data-fx='off'] .rg-seg-thumb {
+  transition: none;
+}
+
 /* §4.137 模块头小图标的点击热区：WCAG 2.5.8 要求可点目标至少 24×24，
    但这两处都卡在 `.rg-dash .rg-actions { --rg-ctl-h: 22px }` 这个 12 页共用的
    卡头对齐基准上，外框一动整站卡头就错位（见 Overview.tsx 里 §4.113 / §4.126

@@ -207,7 +207,7 @@ export function Sidebar({ view, onSelect, stats, listen, themeId, onCycleTheme }
           {pill && (
             <span
               aria-hidden
-              className={`pointer-events-none absolute left-0 top-0 w-full rounded-[10px] bg-sky-500/[0.09] ring-1 ring-inset ring-sky-500/25 dark:bg-sky-400/[0.14] dark:ring-sky-400/25 ${
+              className={`rg-pill pointer-events-none absolute left-0 top-0 w-full rounded-[10px] bg-sky-500/[0.09] ring-1 ring-inset ring-sky-500/25 dark:bg-sky-400/[0.14] dark:ring-sky-400/25 ${
                 pillReady ? 'transition-[transform,height] duration-300 ease-out' : ''
               }`}
               style={{ transform: `translateY(${pill.y}px)`, height: pill.h }}
