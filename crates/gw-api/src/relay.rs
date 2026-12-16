@@ -614,6 +614,21 @@ fn normalize_wire_payload(
             if asked_model.as_deref().is_some_and(chat::grok_model) && chat::without_stop(&mut v) {
                 tracing::info!("已删掉 Chat 请求里 Grok 不支持的停止序列（§4.264）");
             }
+            // §4.266：DeepSeek 的 Chat API 只认 max_tokens、不认 max_completion_tokens（收到
+            // 后者当没看见，按默认长度回），它的 schema 校验器也用不了正则里的 \0。这里只在
+            // 模型名看得出是 DeepSeek 家的时候改：把 max_completion_tokens 改名成 max_tokens、
+            // 把工具 pattern 里的 \0 写成 \u0000（同为语义等价）。没有相关字段的请求逐字节不动。
+            if asked_model
+                .as_deref()
+                .is_some_and(chat::deepseek_model)
+            {
+                if chat::deepseek_token_field(&mut v) {
+                    tracing::info!("已把 Chat 请求里的 max_completion_tokens 改名成 max_tokens（§4.266）");
+                }
+                if chat::deepseek_pattern_nulls(&mut v) {
+                    tracing::info!("已把 Chat 请求里工具 schema 的 pattern \\0 写成 \\u0000（§4.266）");
+                }
+            }
             Ok(v)
         }
         Wire::Completions => completions::request_to_chat(raw_val),

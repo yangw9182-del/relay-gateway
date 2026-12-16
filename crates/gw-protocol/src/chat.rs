@@ -1810,11 +1810,12 @@ pub fn tools_required_filled(payload: &mut Value) -> bool {
 }
 
 /// JSON Schema 里「值本身是 schema」的关键字（一个，或一个数组）。
-const SUBSCHEMA_KEYS: [&str; 15] = [
+const SUBSCHEMA_KEYS: [&str; 16] = [
     "items",
     "prefixItems",
     "additionalItems",
     "additionalProperties",
+    "contentSchema",
     "unevaluatedItems",
     "unevaluatedProperties",
     "contains",
@@ -2135,6 +2136,154 @@ fn empty_content(c: Option<&Value>) -> bool {
         }),
         _ => false,
     }
+}
+
+/// 模型名是不是 DeepSeek 家的（`deepseek-chat` / `deepseek-v4.1`，也认中继加的前缀
+/// `deepseek/…`）。
+///
+/// 移植 magpie `internal/gateway/deepseek_schema.go` 的 `deepseekModel`：取最后一个
+/// `/` 之后的部分，再比小写前缀 `deepseek`。与 [`mistral_model`] / [`kimi_model`] /
+/// [`grok_model`] 同一路（只按模型名判断，本地没有厂商 preset 层），但比它们严一点：
+/// 上游只在模型名**开头**是 deepseek 时认，因为 `my-deepseek-clone` 这种名字不是它。
+pub fn deepseek_model(model: &str) -> bool {
+    let id = match model.rfind('/') {
+        Some(i) => &model[i + 1..],
+        None => model,
+    };
+    id.to_ascii_lowercase().starts_with("deepseek")
+}
+
+/// 把 Chat 请求的 `max_completion_tokens` 改名成 `max_tokens`（就地改，返回是否动过）。
+///
+/// 移植 magpie `internal/gateway/deepseek_schema.go` 的 `deepseekTokenField`。
+///
+/// 场景：DeepSeek 的 Chat API 只认 `max_tokens`，**没有** `max_completion_tokens`，
+/// 收到后者当没看见 —— 于是按 OpenAI 形状发请求的客户端（DSH 的 pi-ai 带自定义
+/// provider）拿到的是 DeepSeek 的默认长度，不开思考时 8K（#2355）。它的接口是它自己的：
+/// 中继用自己的域名伺候 DeepSeek 模型时，靠请求体里的模型名判断（#5030）。
+///
+/// 只改键名、不动值，其余字节的位置也不动。已经带 `max_tokens` 的请求原样退回（DeepSeek
+/// 读的就是那个）。体的顶层不是对象、没有 `max_completion_tokens` 时返回 `false` 且不写
+/// 任何字节。
+///
+/// **注意**：本函数不问模型，调用方负责门控（见 [`deepseek_model`]）。
+pub fn deepseek_token_field(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    if obj.contains_key("max_tokens") {
+        return false;
+    }
+    match obj.remove("max_completion_tokens") {
+        Some(v) => {
+            obj.insert("max_tokens".to_string(), v);
+            true
+        }
+        None => false,
+    }
+}
+
+/// 把 Chat 请求里工具 schema 的 `pattern` 中 ECMAScript 的空字符转义 `\0` 写成
+/// `\u0000`（就地改，返回是否动过）。
+///
+/// 移植 magpie `internal/gateway/deepseek_schema.go` 的 `unicodeNullEscape` 与
+/// `toolPatterns` / `collectPatterns` 的遍历规则。
+///
+/// 场景：DeepSeek 的 schema 校验器用不了 `\0`，回
+/// `Invalid schema for function … is not a 'regex'`；`\u0000` 是同一个字符，它收。
+/// 这与 [`tools_required_filled`] 同一类：**语义等价**的修补，任何上游都不吃亏。
+///
+/// 只动 pattern 字符串本身；`\0` 后面紧跟数字时是八进制转义（有别的含义），不碰。
+/// 没有 `tools`、没有 pattern、或 pattern 里没有可改的 `\0` 时返回 `false` 且不写任何字节。
+///
+/// **注意**：本函数不问模型，调用方负责门控（见 [`deepseek_model`]）。
+pub fn deepseek_pattern_nulls(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    let Some(Value::Array(tools)) = obj.get_mut("tools") else {
+        return false;
+    };
+    let mut changed = false;
+    for t in tools.iter_mut() {
+        let Some(tm) = t.as_object_mut() else {
+            continue;
+        };
+        for k in ["parameters", "input_schema"] {
+            if let Some(sch) = tm.get_mut(k) {
+                changed |= fix_patterns(sch);
+            }
+        }
+        if let Some(func) = tm.get_mut("function").and_then(Value::as_object_mut) {
+            if let Some(sch) = func.get_mut("parameters") {
+                changed |= fix_patterns(sch);
+            }
+        }
+    }
+    changed
+}
+
+/// 在一个 schema 里递归找 `pattern` 字符串并就地修，按 JSON Schema 的子 schema 关键字
+/// 往下走。返回是否动过。
+fn fix_patterns(v: &mut Value) -> bool {
+    match v {
+        Value::Array(a) => {
+            let mut changed = false;
+            for e in a.iter_mut() {
+                changed |= fix_patterns(e);
+            }
+            changed
+        }
+        Value::Object(m) => {
+            let mut changed = false;
+            if let Some(Value::String(pat)) = m.get("pattern") {
+                let fixed = unicode_null_escape(pat);
+                if fixed != *pat {
+                    m.insert("pattern".to_string(), Value::String(fixed));
+                    changed = true;
+                }
+            }
+            for k in SUBSCHEMA_MAP_KEYS {
+                if let Some(Value::Object(mm)) = m.get_mut(k) {
+                    for e in mm.values_mut() {
+                        changed |= fix_patterns(e);
+                    }
+                }
+            }
+            for k in SUBSCHEMA_KEYS {
+                if let Some(e) = m.get_mut(k) {
+                    changed |= fix_patterns(e);
+                }
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+/// 一个正则里 ECMAScript 读作空字符的 `\0`，改写成 `\u0000`（同上，`\0` 后紧跟数字
+/// 时是八进制转义，整对原样保留）。
+fn unicode_null_escape(pat: &str) -> String {
+    let cs: Vec<char> = pat.chars().collect();
+    let mut out = String::with_capacity(pat.len() + 4);
+    let mut i = 0;
+    while i < cs.len() {
+        let c = cs[i];
+        if c != '\\' || i + 1 == cs.len() {
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        let next = cs[i + 1];
+        if next == '0' && (i + 2 == cs.len() || !cs[i + 2].is_ascii_digit()) {
+            out.push_str("\\u0000");
+        } else {
+            out.push('\\');
+            out.push(next);
+        }
+        i += 2;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -5083,5 +5232,260 @@ mod tests {
         assert_eq!(msgs[1]["content"], json!("hi"));
         assert_eq!(msgs[1].get("tools"), None);
         assert_eq!(p["tools"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_deepseek_body_gets_its_token_field_renamed() {
+        let mut p =
+            json!({"model": "deepseek-chat", "max_completion_tokens": 8192, "messages": []});
+        assert!(deepseek_token_field(&mut p));
+        assert_eq!(p["max_tokens"], json!(8192));
+        assert_eq!(p.get("max_completion_tokens"), None);
+        assert_eq!(p["model"], json!("deepseek-chat"));
+        // 再跑一遍：已经有 max_tokens 了，不动。
+        let again = p.clone();
+        assert!(!deepseek_token_field(&mut p));
+        assert_eq!(p, again);
+    }
+
+    #[test]
+    fn a_body_that_already_has_max_tokens_is_left_alone() {
+        let mut p = json!({"max_tokens": 4096, "max_completion_tokens": 8192});
+        let before = p.clone();
+        assert!(!deepseek_token_field(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn a_token_field_body_without_either_key_is_left_alone() {
+        let mut p = json!({"model": "deepseek-chat", "messages": []});
+        let before = p.clone();
+        assert!(!deepseek_token_field(&mut p));
+        assert_eq!(p, before);
+        let mut arr = json!([{"max_completion_tokens": 1}]);
+        let a0 = arr.clone();
+        assert!(!deepseek_token_field(&mut arr));
+        assert_eq!(arr, a0);
+    }
+
+    #[test]
+    fn a_zero_or_null_token_field_still_moves() {
+        let mut p = json!({"max_completion_tokens": 0});
+        assert!(deepseek_token_field(&mut p));
+        assert_eq!(p["max_tokens"], json!(0));
+        let mut q = json!({"max_completion_tokens": null});
+        assert!(deepseek_token_field(&mut q));
+        assert_eq!(q["max_tokens"], Value::Null);
+    }
+
+    #[test]
+    fn a_pattern_null_escape_becomes_a_unicode_one() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {
+                "s": {"type": "string", "pattern": "a\\0b"}
+            }}
+        }}]});
+        assert!(deepseek_pattern_nulls(&mut p));
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"]["properties"]["s"]["pattern"],
+            json!("a\\u0000b")
+        );
+        // 再跑一遍：已经没有 \0 了，不动。
+        let again = p.clone();
+        assert!(!deepseek_pattern_nulls(&mut p));
+        assert_eq!(p, again);
+    }
+
+    #[test]
+    fn an_octal_escape_and_a_doubled_backslash_are_left_alone() {
+        // \012 是八进制换行，不是空字符，整对保留。
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {
+                "a": {"type": "string", "pattern": "x\\012y"},
+                "b": {"type": "string", "pattern": "c\\\\0d"}
+            }}
+        }}]});
+        let before = p.clone();
+        assert!(!deepseek_pattern_nulls(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn a_trailing_octal_zero_at_the_end_is_an_empty_char() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {
+                "s": {"type": "string", "pattern": "end\\0"}
+            }}
+        }}]});
+        assert!(deepseek_pattern_nulls(&mut p));
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"]["properties"]["s"]["pattern"],
+            json!("end\\u0000")
+        );
+    }
+
+    #[test]
+    fn every_schema_shape_a_pattern_can_hide_in_is_fixed() {
+        let mut p = json!({"tools": [
+            {"name": "flat", "parameters": {"type": "object", "properties": {
+                "s": {"type": "string", "pattern": "\\0"}
+            }}},
+            {"name": "claude", "input_schema": {"type": "object", "properties": {
+                "s": {"type": "string", "pattern": "\\0"}
+            }}},
+            {"type": "function", "function": {"name": "chat", "parameters": {"type": "object", "properties": {
+                "s": {"type": "string", "pattern": "\\0"}
+            }}}}
+        ]});
+        assert!(deepseek_pattern_nulls(&mut p));
+        assert_eq!(
+            p["tools"][0]["parameters"]["properties"]["s"]["pattern"],
+            json!("\\u0000")
+        );
+        assert_eq!(
+            p["tools"][1]["input_schema"]["properties"]["s"]["pattern"],
+            json!("\\u0000")
+        );
+        assert_eq!(
+            p["tools"][2]["function"]["parameters"]["properties"]["s"]["pattern"],
+            json!("\\u0000")
+        );
+    }
+
+    #[test]
+    fn patterns_nested_under_subschema_keywords_are_fixed_too() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {
+                "list": {"type": "array", "items": {"type": "object", "properties": {
+                    "s": {"type": "string", "pattern": "\\0"}
+                }}},
+                "one": {"oneOf": [{"type": "object", "properties": {
+                    "s": {"type": "string", "pattern": "\\0"}
+                }}]},
+                "any": {"anyOf": [{"type": "string", "pattern": "\\0"}]},
+                "content": {"type": "object", "contentSchema": {"type": "object", "properties": {
+                    "s": {"type": "string", "pattern": "\\0"}
+                }}},
+                "defs": {"$defs": {"inner": {"type": "string", "pattern": "\\0"}}}
+            }}
+        }}]});
+        assert!(deepseek_pattern_nulls(&mut p));
+        let ps = &p["tools"][0]["function"]["parameters"]["properties"];
+        assert_eq!(
+            ps["list"]["items"]["properties"]["s"]["pattern"],
+            json!("\\u0000")
+        );
+        assert_eq!(
+            ps["one"]["oneOf"][0]["properties"]["s"]["pattern"],
+            json!("\\u0000")
+        );
+        assert_eq!(ps["any"]["anyOf"][0]["pattern"], json!("\\u0000"));
+        assert_eq!(
+            ps["content"]["contentSchema"]["properties"]["s"]["pattern"],
+            json!("\\u0000")
+        );
+        assert_eq!(ps["defs"]["$defs"]["inner"]["pattern"], json!("\\u0000"));
+    }
+
+    #[test]
+    fn non_string_or_absent_patterns_are_left_alone() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {
+                "a": {"type": "string", "pattern": 3},
+                "b": {"type": "string"},
+                "c": {"type": "string", "pattern": "clean-pattern"}
+            }}
+        }}]});
+        let before = p.clone();
+        assert!(!deepseek_pattern_nulls(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn bodies_without_tools_are_left_alone_for_patterns() {
+        let mut no_tools = json!({"model": "deepseek-chat", "messages": []});
+        let n0 = no_tools.clone();
+        assert!(!deepseek_pattern_nulls(&mut no_tools));
+        assert_eq!(no_tools, n0);
+        let mut bad = json!({"tools": "none"});
+        let b0 = bad.clone();
+        assert!(!deepseek_pattern_nulls(&mut bad));
+        assert_eq!(bad, b0);
+        let mut arr = json!([{"parameters": {"pattern": "\\0"}}]);
+        let a0 = arr.clone();
+        assert!(!deepseek_pattern_nulls(&mut arr));
+        assert_eq!(arr, a0);
+        let mut empty = json!({"tools": []});
+        assert!(!deepseek_pattern_nulls(&mut empty));
+    }
+
+    #[test]
+    fn other_fields_of_a_tool_survive_the_pattern_fix() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "description": "keeps its words",
+            "strict": true,
+            "parameters": {"type": "object", "properties": {
+                "s": {"type": "string", "pattern": "\\0", "description": "null-ish"}
+            }, "additionalProperties": false}
+        }}]});
+        assert!(deepseek_pattern_nulls(&mut p));
+        assert_eq!(
+            p["tools"][0]["function"]["description"],
+            json!("keeps its words")
+        );
+        assert_eq!(p["tools"][0]["function"]["strict"], json!(true));
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"]["properties"]["s"]["description"],
+            json!("null-ish")
+        );
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"]["additionalProperties"],
+            json!(false)
+        );
+    }
+
+    #[test]
+    fn only_deepseek_models_ask_for_the_token_and_pattern_fixes() {
+        for m in [
+            "deepseek-chat",
+            "deepseek-v4.1",
+            "deepseek/deepseek-reasoner",
+            "openrouter/deepseek/deepseek-chat",
+            "DEEPSEEK-chat",
+        ] {
+            assert!(deepseek_model(m), "{m}");
+        }
+        for m in [
+            "my-deepseek-clone",
+            "gpt-5",
+            "claude-sonnet-4",
+            "mistral-large",
+            "grok-4",
+            "",
+            "deep",
+        ] {
+            assert!(!deepseek_model(m), "{m}");
+        }
+    }
+
+    #[test]
+    fn a_bare_null_escape_in_the_middle_of_a_class_is_fixed() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {
+                "s": {"type": "string", "pattern": "[a-z\\0]"}
+            }}
+        }}]});
+        assert!(deepseek_pattern_nulls(&mut p));
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"]["properties"]["s"]["pattern"],
+            json!("[a-z\\u0000]")
+        );
     }
 }
