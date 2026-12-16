@@ -86,8 +86,16 @@ export function FxPicker({
   if (!inst) return null;
   const def = MODULE_MAP.get(inst.id);
 
+  /* §4.223：一键组合那三颗按钮也要能显示「当前是哪一套」。
+     判等用的是**声明配置** rawFx（inst.fx ?? DEFAULT_FX），不是上面那个
+     chosen —— chosen 过了 resolveFx 的省电过滤，会把 cost 3 的常驻动画
+     （borderBeam / shimmer / marquee）剔掉。要是拿 chosen 去比，「科技」
+     这套在省电模式下永远匹配不上，按钮就会熄灭，用户会以为自己没点过。
+     这里只反映「配置里存了什么」，和右上角那句话的语义一致。 */
+  const rawFx = inst.fx ?? DEFAULT_FX;
+
   const toggle = (id: FxId) => {
-    const raw = inst.fx ?? DEFAULT_FX;
+    const raw = rawFx;
     const next = raw.includes(id) ? raw.filter((x) => x !== id) : [...raw, id];
     onSetFx(inst.key, next.length ? next : undefined);
   };
@@ -161,17 +169,32 @@ export function FxPicker({
 
           <div className="mb-2 flex flex-wrap items-center gap-1.5">
             <span className="text-[10.5px] text-muted">一键组合</span>
-            {FX_PRESETS.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                title={p.desc}
-                onClick={() => onSetFx(inst.key, p.fx)}
-                className="rounded-lg border border-hairline/70 bg-elevated/60 px-2 py-0.5 text-[11px] font-medium text-muted transition-[color,background-color,border-color] hover:border-sky-400/50 hover:bg-sky-500/[0.06] hover:text-sky-600 dark:hover:text-sky-400"
-              >
-                {p.name}
-              </button>
-            ))}
+            {FX_PRESETS.map((p) => {
+              /* §4.223：三颗预设原来点下去自身一点变化都没有 —— 只有下方的
+                 FX 卡片在动，回头看不出当前生效的是哪一套，读屏器也只能读到
+                 三个普通按钮。同一个面板里「选哪一块」（L135）和 16 颗 FX 卡片
+                 （L199）都写了 aria-pressed + 天蓝激活态，只有这一排没有。
+                 这里补齐：集合完全相等才算「就是这一套」，手动改过任何一个
+                 开关就三颗全灭，正好对应右上角那句「（已自定义）」。 */
+              const on =
+                p.fx.length === rawFx.length && p.fx.every((x) => rawFx.includes(x));
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  title={p.desc}
+                  aria-pressed={on}
+                  onClick={() => onSetFx(inst.key, p.fx)}
+                  className={`rounded-lg border px-2 py-0.5 text-[11px] font-medium transition-[color,background-color,border-color,opacity,box-shadow,transform] ${
+                    on
+                      ? 'border-sky-400/70 bg-sky-500/10 font-semibold text-sky-600 dark:text-sky-400'
+                      : 'border-hairline/70 bg-elevated/60 text-muted hover:border-sky-400/50 hover:bg-sky-500/[0.06] hover:text-sky-600 dark:hover:text-sky-400'
+                  }`}
+                >
+                  {p.name}
+                </button>
+              );
+            })}
             <button
               type="button"
               title="把当前这块的组合套到所有积木上"
