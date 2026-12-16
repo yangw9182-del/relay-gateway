@@ -5,7 +5,7 @@
 //! 各协议的编解码只写自己那份差异，避免四份代码各抄一遍再各自跑偏。
 
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// 一条工具调用（已解码成结构，避免各协议反复 `as_str`）。
 #[derive(Debug, Clone, PartialEq)]
@@ -1467,6 +1467,115 @@ pub fn without_tool_strict(payload: &mut Value) -> bool {
         }
     }
     changed
+}
+
+/// 给「历史里调用过、但这次请求没声明」的工具补一个占位声明。
+pub const STUB_TOOL_DESCRIPTION: &str = "Called earlier in this conversation; not available now.";
+
+/// 给 Chat 请求里「历史调用过、`tools` 却没声明」的工具补一个占位声明（就地改，
+/// 返回是否动过）。
+///
+/// 移植 magpie `internal/gateway/undeclared_tools.go` 的 `withHistoryTools` 的 Chat 一半
+/// （`declaredNames` / `calledNames` 的 Chat 分支 / `stubTool` 的 Chat 形状）。
+///
+/// 场景：按需加载工具的 agent（pi 与 T3 Code 的 `tool_search`）每轮只声明几个工具加
+/// `tool_search`，而它的历史里留着上一轮搜出来、这一轮已经不再声明的工具的调用记录；
+/// 什么都没得提供的请求还会发 `"tools": []` 配一段调用历史。OpenAI 的 Chat / Responses
+/// 都收这种历史，但更严格的上游（Kiro 或 Bedrock 前面的中继、逐个核对调用名的厂商）会
+/// 指出那个工具名并拒掉整个请求。
+///
+/// 做法：把历史上调用过的名字收集起来，凡是 `tools` 没声明的（顶层 `name`，或
+/// `function` / `custom` 里的 `name`）就追加一个
+/// `{"type":"function","function":{"name":…,"description":…,"parameters":{"type":"object","properties":{}}}}`。
+/// 原本一个工具都没有声明时，再补一个 `tool_choice: "none"`（客户端本来就没提供可调用的
+/// 东西）。没有可补的名字就返回 `false`，一个字节都不动；`tools` 存在但不是数组时也原样
+/// 返回（不去猜它的形状）。
+pub fn with_history_tools(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    let toolless = match obj.get("tools") {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(t)) => t.is_empty(),
+        Some(_) => return false,
+    };
+    let mut declared: HashSet<String> = HashSet::new();
+    if let Some(Value::Array(tools)) = obj.get("tools") {
+        for t in tools {
+            declare_tool_names(t, &mut declared);
+        }
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut add: Vec<String> = Vec::new();
+    if let Some(Value::Array(msgs)) = obj.get("messages") {
+        for m in msgs {
+            let Some(calls) = m.get("tool_calls").and_then(Value::as_array) else {
+                continue;
+            };
+            for c in calls {
+                let Some(n) = c
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                if n.is_empty() || declared.contains(n) || !seen.insert(n.to_string()) {
+                    continue;
+                }
+                add.push(n.to_string());
+            }
+        }
+    }
+    if add.is_empty() {
+        return false;
+    }
+    let stubs: Vec<Value> = add.iter().map(|n| stub_tool(n)).collect();
+    match obj.get_mut("tools") {
+        Some(Value::Array(t)) => t.extend(stubs),
+        _ => {
+            obj.insert("tools".to_string(), Value::Array(stubs));
+        }
+    }
+    if toolless && !obj.contains_key("tool_choice") {
+        obj.insert("tool_choice".to_string(), Value::String("none".to_string()));
+    }
+    true
+}
+
+/// 一个工具声明给出的名字：顶层的 `name`，以及 `function` / `custom` 里的 `name`。
+fn declare_tool_names(tool: &Value, into: &mut HashSet<String>) {
+    let Some(tm) = tool.as_object() else {
+        return;
+    };
+    if let Some(n) = tm.get("name").and_then(Value::as_str) {
+        if !n.is_empty() {
+            into.insert(n.to_string());
+        }
+    }
+    for k in ["function", "custom"] {
+        if let Some(n) = tm
+            .get(k)
+            .and_then(|f| f.get("name"))
+            .and_then(Value::as_str)
+        {
+            if !n.is_empty() {
+                into.insert(n.to_string());
+            }
+        }
+    }
+}
+
+/// 一个名为 `name` 的占位工具：收任何对象参数，说它是早先调用过的。
+fn stub_tool(name: &str) -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": STUB_TOOL_DESCRIPTION,
+            "parameters": {"type": "object", "properties": {}}
+        }
+    })
 }
 
 /// Mistral 一条 Chat 请求最多收几张图。
@@ -3612,5 +3721,174 @@ mod tests {
         assert_eq!(p["tools"][1]["function"].get("strict"), None);
         // 名字里带 strict 的别的字段不动。
         assert_eq!(p["tools"][1]["function"]["strict_note"], json!(1));
+    }
+
+    #[test]
+    fn a_history_call_to_an_undeclared_tool_gets_a_stub() {
+        let mut p = json!({
+            "model": "m",
+            "tools": [{"type": "function", "function": {"name": "read_file"}}],
+            "messages": [
+                {"role": "assistant", "tool_calls": [
+                    {"id": "c1", "function": {"name": "read_file", "arguments": "{}"}},
+                    {"id": "c2", "function": {"name": "searched_tool", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+                {"role": "tool", "tool_call_id": "c2", "content": "ok"}
+            ]
+        });
+        assert!(with_history_tools(&mut p));
+        let tools = p["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["function"]["name"], json!("read_file"));
+        assert_eq!(tools[1]["function"]["name"], json!("searched_tool"));
+        assert_eq!(
+            tools[1]["function"]["description"],
+            json!(STUB_TOOL_DESCRIPTION)
+        );
+        assert_eq!(tools[1]["function"]["parameters"]["type"], json!("object"));
+        assert_eq!(tools[1]["type"], json!("function"));
+        // 本来就声明了工具，所以不补 tool_choice。
+        assert!(!p.as_object().unwrap().contains_key("tool_choice"));
+        // 再跑一遍：已经声明齐了，不动。
+        let again = p.clone();
+        assert!(!with_history_tools(&mut p));
+        assert_eq!(p, again);
+    }
+
+    #[test]
+    fn a_request_with_no_tools_gets_stubs_and_a_none_choice() {
+        let mut p = json!({
+            "messages": [
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "search", "arguments": "{}"}}]}
+            ]
+        });
+        assert!(with_history_tools(&mut p));
+        let tools = p["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["function"]["name"], json!("search"));
+        assert_eq!(p["tool_choice"], json!("none"));
+    }
+
+    #[test]
+    fn an_empty_tools_list_counts_as_toolless() {
+        let mut p = json!({
+            "tools": [],
+            "messages": [{"role": "assistant", "tool_calls": [{"function": {"name": "gone"}}]}]
+        });
+        assert!(with_history_tools(&mut p));
+        assert_eq!(p["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(p["tool_choice"], json!("none"));
+    }
+
+    #[test]
+    fn a_tool_choice_the_client_sent_is_kept() {
+        let mut p = json!({
+            "tools": [],
+            "tool_choice": "auto",
+            "messages": [{"role": "assistant", "tool_calls": [{"function": {"name": "gone"}}]}]
+        });
+        assert!(with_history_tools(&mut p));
+        assert_eq!(p["tool_choice"], json!("auto"));
+    }
+
+    #[test]
+    fn a_custom_tool_and_a_flat_name_both_count_as_declared() {
+        let mut p = json!({
+            "tools": [
+                {"type": "custom", "custom": {"name": "shell"}},
+                {"type": "function", "name": "flat"}
+            ],
+            "messages": [{"role": "assistant", "tool_calls": [
+                {"function": {"name": "shell"}},
+                {"function": {"name": "flat"}}
+            ]}]
+        });
+        let before = p.clone();
+        assert!(!with_history_tools(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn a_name_called_twice_is_stubbed_once() {
+        let mut p = json!({
+            "messages": [
+                {"role": "assistant", "tool_calls": [{"function": {"name": "dup"}}]},
+                {"role": "assistant", "tool_calls": [{"function": {"name": "dup"}}]}
+            ]
+        });
+        assert!(with_history_tools(&mut p));
+        assert_eq!(p["tools"].as_array().unwrap().len(), 1);
+        // 名字为空或没有 function 的调用不算。
+        let mut q = json!({"messages": [{"role": "assistant", "tool_calls": [
+            {"function": {"name": ""}}, {"id": "no-name"}
+        ]}]});
+        let q0 = q.clone();
+        assert!(!with_history_tools(&mut q));
+        assert_eq!(q, q0);
+    }
+
+    #[test]
+    fn a_body_without_history_calls_is_left_alone_for_history_tools() {
+        let mut p = json!({
+            "tools": [{"type": "function", "function": {"name": "read_file"}}],
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+                {"role": "tool", "tool_call_id": "c1", "content": "ok"}
+            ]
+        });
+        let before = p.clone();
+        assert!(!with_history_tools(&mut p));
+        assert_eq!(p, before);
+        // tool_calls 不是数组也跳过。
+        let mut q = json!({"messages": [{"role": "assistant", "tool_calls": "nope"}]});
+        let q0 = q.clone();
+        assert!(!with_history_tools(&mut q));
+        assert_eq!(q, q0);
+    }
+
+    #[test]
+    fn tools_of_an_unknown_shape_are_left_alone_for_history_tools() {
+        let mut p = json!({
+            "tools": "none",
+            "messages": [{"role": "assistant", "tool_calls": [{"function": {"name": "gone"}}]}]
+        });
+        let before = p.clone();
+        assert!(!with_history_tools(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn bodies_that_are_not_objects_are_left_alone_for_history_tools() {
+        let mut arr =
+            json!([{"role": "assistant", "tool_calls": [{"function": {"name": "gone"}}]}]);
+        let a0 = arr.clone();
+        assert!(!with_history_tools(&mut arr));
+        assert_eq!(arr, a0);
+        let mut no_msgs = json!({"model": "m", "tools": []});
+        let n0 = no_msgs.clone();
+        assert!(!with_history_tools(&mut no_msgs));
+        assert_eq!(no_msgs, n0);
+        let mut str_msgs = json!({"messages": "nope"});
+        let s0 = str_msgs.clone();
+        assert!(!with_history_tools(&mut str_msgs));
+        assert_eq!(str_msgs, s0);
+    }
+
+    #[test]
+    fn other_top_level_fields_survive_the_history_tool_stubs() {
+        let mut p = json!({
+            "model": "m",
+            "temperature": 0.3,
+            "messages": [
+                {"role": "assistant", "tool_calls": [{"function": {"name": "gone"}}]}
+            ]
+        });
+        assert!(with_history_tools(&mut p));
+        assert_eq!(p["model"], json!("m"));
+        assert_eq!(p["temperature"], json!(0.3));
+        assert_eq!(p["messages"].as_array().unwrap().len(), 1);
     }
 }

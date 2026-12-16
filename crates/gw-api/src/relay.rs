@@ -486,6 +486,13 @@ fn normalize_wire_payload(
             // （`Unsupported Chat Completions API field: tools[0].function.strict`）。
             // `false` 就是这个字段的默认值，删掉对任何上游都不改语义，
             // `strict: true` 则一律保留。没有 `strict: false` 的请求逐字节不动。
+            // §4.261：按需加载工具的 agent（pi / T3 Code 的 tool_search）每轮只声明几个工具，
+            // 历史里却留着上一轮搜出来、这一轮已经不再声明的工具的调用记录；严格的上游
+            // 会指出那个工具名并拒掉整个请求。这里给它补一个占位声明；什么都没声明的
+            // 请求再补 `tool_choice: "none"`。
+            if chat::with_history_tools(&mut v) {
+                tracing::info!("已给 Chat 请求里历史调用过但未声明的工具补上占位声明（§4.261）");
+            }
             if chat::without_tool_strict(&mut v) {
                 tracing::info!("已删掉 Chat 请求里工具上等于默认值的 strict: false（§4.260）");
             }
