@@ -29145,6 +29145,152 @@ npm run build      6.85s（旧 7.77s）
 
 本次只新增 `box-shadow` 声明，零几何变化、零新增合成层。
 
+### 4.230 省电模式和「减少动效」都没能拦住首页卡片的悬停上浮 —— 注释写着不做，实际照做
+
+上一节修好了悬停阴影，这一节检查同一批悬停规则里剩下的两个偏好开关。结论是：非首页生效一个、漏两个；首页 14 张卡**三个全漏**。
+
+#### 4.230.1 实测
+
+用 `.rg-hv-probe` 类探针（把全站 70 条 `:hover` 规则改写成等价类，见 4.229 的方法论），首页首张非 hero 卡，读 `.fx-body` 的 computed：
+
+```
+fx=on ps=0 rm=0   translate 0px -6px   scale 1.008   阴影 0.5 / 0.22
+fx=on ps=1 rm=0   translate 0px -6px   scale 1.008   阴影 0.5 / 0.22   ← 省电模式无效
+fx=on ps=0 rm=1   translate 0px -6px   scale 1.008   阴影 0.5 / 0.22   ← 减少动效无效
+fx=on ps=1 rm=1   translate 0px -6px   scale 1.008   阴影 0.5 / 0.22   ← 两个都开也没用
+static（不悬停）  translate none        scale none    阴影 static
+```
+
+非首页（账号运维 5 张）同一套探针，对照关系是：
+
+```
+ps=0 hover   translate 0px -4px  scale 1.005  阴影 0.26 / 0.1
+ps=1 hover   translate none      scale none    阴影 0.26 / 0.1   ← 省电生效（只禁位移）
+rm=1 hover   translate 0px -4px  scale 1.005  阴影 0.26 / 0.1   ← 减少动效仍然无效
+```
+
+也就是说省电模式只在非首页管用，减少动效两处都管不住。
+
+#### 4.230.2 根因
+
+三处规则各漏一块，形状不一样。
+
+**（a）位移规则本身没有任何 `data-*` 前缀**（`index.css` L1471）：
+
+```css
+.fx-hoverLift:hover .fx-body {    /* (0,3,0) */
+  translate: 0 -6px;
+  scale: 1.008;
+}
+```
+
+首页 14 张 `.apple-card`（1 张 hero + 13 张）全部嵌在 `.fx-layer` 里，悬停位移由这一条负责。它不认任何偏好标记。
+
+**（b）省电那条带了 `:not(.fx-layer *)`**（L1662）：
+
+```css
+html[data-power-save='1'] .apple-card:hover:not(.fx-layer *) {
+  translate: none; scale: none;
+}
+```
+
+`html[data-power-save='1']` 里有 1 个类选择器、`.apple-card` 1 个、`:hover` 1 个、`:not(.fx-layer *)` 里的 `.fx-layer` 1 个 —— 特异性 (0,4,1)，数值上足够压过 L1471 的 (0,3,0)。问题出在 `:not(.fx-layer *)` 上：这个伪类的含义是「本身以及所有祖先都不是 `.fx-layer`」。首页每张卡都在这层里，**这条规则在首页一个元素都不匹配**。注释里写着「省电模式不做位移与缩放，只留边框/阴影」，实际在首页整页是空话。
+
+**（c）减少动效只有一条"压时长"的兜底**（L322）：
+
+```css
+html[data-reduce-motion='1'] * {
+  transition-duration: 1e-06s !important;
+  animation-duration: 1e-06s !important;
+}
+```
+
+它把过渡压成瞬间完成，**但不取消终态**。悬停时卡片不是"不动"，而是"瞬移 6px"。对前庭功能敏感的用户，瞬移和滑动同样会造成不适；而同一份文件里 L1883 那组 `role=button` 的按下反馈是用 `:not([data-reduce-motion='1'])` **彻底禁用**的 —— 同一个偏好，两套标准。
+
+#### 4.230.3 落盘的两条规则
+
+替换掉原来那条只有省电的模式，变成并列的两组：
+
+```css
+html[data-power-save='1'] .apple-card:hover:not(.fx-layer *),
+html[data-reduce-motion='1'] .apple-card:hover:not(.fx-layer *) {
+  translate: none;
+  scale: none;
+}
+
+html[data-power-save='1'] .fx-hoverLift:hover .fx-body,
+html[data-reduce-motion='1'] .fx-hoverLift:hover .fx-body {
+  translate: none;
+  scale: none;
+}
+```
+
+第二组是补首页那 14 张卡的。特异性 `html[data-power-save='1'] .fx-hoverLift:hover .fx-body` = html(0,0,1) + `[data-power-save]`(0,1,0) + `.fx-hoverLift`(0,1,0) + `:hover`(0,1,0) + `.fx-body`(0,1,0) = **(0,4,1)**，高于被覆盖的 (0,3,0)，且源码在后，两个条件都满足。
+
+位置放在 L1661 原来那条省电规则处、和全站悬停规则簇挨在一起，而不是贴到 L1471 旁边 —— 这里读起来是"三个偏好开关怎么拦悬停"，散开反而更难查。
+
+#### 4.230.4 为什么没有加 `[data-fx='on']` 门控
+
+按 4.229 的思路，悬停阴影那几条都该带 `[data-fx='on']`，否则关掉动效总开关后阴影还会加深。这次先做真实场景验证：
+
+把 `rg.motion.v1` 的 `enabled` 改成 `false`，然后 **reload**（必须 reload —— 只 `dispatchEvent(new Event('rg:motion'))` 不会让 `useMotion()` 重算，`Overview.tsx` 的 motion 值是在渲染期取的）：
+
+```
+fx 属性         off
+layer 类名      fx-layer h-full w-full          ← fx-hoverLift 消失
+layer 总量      14
+.fx-hoverLift   0
+```
+
+类名一消失，L1492 / L1500 / L2558 / L2564 这些靠 `.fx-hoverLift` 匹配的悬停阴影规则就全部失去目标，阴影自动回落到 §4.141 亮色 / §4.228 玻璃 / §4.94 暗色的静态值。实测 `data-fx='off'` 下 static 与 hover 完全一致（translate none / scale none / 静态阴影）。
+
+所以原计划的「改动 B：给 4 处选择器补 `[data-fx='on']`」是多余的，已否决 —— 这也解释了为什么 4.229 落地后 `data-fx='off'` 从来没有暴露过问题：那条路径本来就走不通。
+
+#### 4.230.5 为什么只禁位移、保留阴影和边框
+
+省电模式和减少动效这两个偏好，共同诉求是「别动，别重绘」。落影（`box-shadow`）与边框色是**静态表达**：它们不改变几何、不触发布局、不产生逐帧合成，去掉反而让悬停完全失去反馈 —— 鼠标压上去什么也不发生，比过冲还糟。
+
+L1661 原来的注释已经定了这个口径（「只留边框/阴影」），本次只是把同一个口径补到首页那 14 张卡和减少动效上，没有引入新约定。
+
+#### 4.230.6 验收
+
+首页首张非 hero 卡，`.fx-layer` 加 `.rg-hv-probe` 进入悬停：
+
+```
+static-ps0rm0   translate none       scale none     静态阴影
+hover-ps0rm0    translate 0px -6px  scale 1.008    0.5 / 0.22        正常
+hover-ps1       translate none       scale none     0.5 / 0.22        省电拦住位移
+hover-rm1       translate none       scale none     0.5 / 0.22        减少动效拦住位移
+hover-ps1rm1    translate none       scale none     0.5 / 0.22        两者都开
+hover-restored  translate 0px -6px  scale 1.008    0.5 / 0.22        还原后仍正常
+```
+
+补测其它组合，确认没有回归：
+
+```
+obsidian dark glass=0  hover  0px -6px / 1.008  accent 薄雾 0.75 + 0.18 + 0.28
+obsidian dark glass=1  hover  同上（未变）
+graphite light glass=1 hover  0px -6px / 1.008  0.46 / 0.2
+graphite light glass=1 ps=1     none / none      0.46 / 0.2      ← 玻璃态同样被拦住
+```
+
+收尾还原：`graphite` / 无 `dark` / `glass='0'` / `fx='on'` / `ps='0'` / `rm='0'`，reload 后探针样式与 `.rg-hv-probe` 类全部清零（`probe:false / hv:0 / cards:14`）。
+
+#### 4.230.7 门禁
+
+```
+npx tsc --noEmit   exit 0（未动 tsx）
+chkcss.py          lines 3730   bytes 186520   open braces 332 = close braces 332
+                   unclosed comments 0   max depth>3 lines 0
+                   （旧基线 3696 行 / 184159 B / 331=331）
+chkbt.py           css block lines 77 .. 1024   issues 0   total lines 1997（未动 Overview.tsx）
+npm run build      7.76s（旧 6.85s）
+                   CSS index-DVVHKfPJ.css 107.98 kB（gzip 18.99，旧 index-0trVT6H4.css 107.48）
+                   JS  index-DQAiGGNx.js  421.36 kB（gzip 132.07，字节数不变仅 hash 变）
+```
+
+本次只改 `translate` / `scale` 的终态，零几何、零布局变化。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
