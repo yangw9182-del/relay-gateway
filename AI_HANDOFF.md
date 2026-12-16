@@ -33158,6 +33158,163 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
 
 与最近几节的接续：§4.242 管「tools 形状归一」、§4.247 管「tool call 缺 id 补确定性 id」、§4.248 管「user 的纯文本 part 列表拼成字符串」、本节管「tool 消息的图片搬到后面的 user 消息」——四节都在 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律，合起来把 Chat 路由上各家「怪体」都修成上游能接住的标准形状。
 
+### 4.251 magpie chattidy 把 assistant 轮的思考搬到 reasoning_content（chat::with_reasoning_on_tool_turns）—— DeepSeek thinking 模式不再拒整轮
+
+#### 4.251.1 本轮范围与结论
+
+DeepSeek 的 thinking 模式要求客户端把上一轮的思考原样带回来。带 tool call 的 assistant 轮、以及 tool 结果之后的那条回复，只要缺 `reasoning_content`，DeepSeek 就拒整个请求（`The `reasoning_content` in the thinking mode must be passed back to the API`，上游 #1462 / #1822 两处记录）。而客户端（OpenCode、pi 等）常常把同一份思考放在 `reasoning`（OpenRouter 的）、`reasoning_text`（GitHub Copilot 的 Gemini 模型）或 `reasoning_details`（OpenRouter 的结构化条目）里发回来。
+
+本轮把 magpie `internal/gateway/chattidy.go`（pin `7eb2342`，45185 B）里三个**请求侧**函数移植成 `chat::with_reasoning_on_tool_turns` + 私有 `reasoning_text`：把 assistant 轮已有的思考搬进 `reasoning_content`，并删掉 `reasoning`（同一份思考两个名字会被读成一个字段的服务端当成 `duplicate field reasoning` 拒掉）。
+
+| 场景 | 旧行为 | 新行为 |
+|---|---|---|
+| assistant 有 `tool_calls`，思考在 `reasoning` | 原样（DeepSeek 拒整轮） | `reasoning_content` = 该思考，`reasoning` 被删 |
+| assistant 有 `tool_calls`，思考只在 `reasoning_details` | 原样 | `reasoning_content` = 各条 `text`（无则 `summary`）顺序拼接 |
+| assistant 紧跟 tool 消息（无 tool_calls） | 原样 | 同上（`after_tool` 生效） |
+| 已有非空 `reasoning_content` | 原样 | 原样（`false`） |
+| `reasoning_content` 是 `null` | 原样 | 视为没有 → 从别的字段搬 |
+| assistant 有 tool_calls 但一个思考字段都没有 | 原样 | **原样**（不塞空格占位，取舍见 .8） |
+| 普通 assistant 回复（无 tool_calls，前面不是 tool） | 原样 | 原样 |
+| 非 assistant 消息带 `tool_calls` | 原样 | 原样 |
+| `tool_calls` 存在但不是数组 | 原样 | 该条消息跳过 |
+| 无 `messages` / 非对象 / `messages` 非数组 | 原样 | 原样（`false`） |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs`：`pub fn with_reasoning_on_tool_turns(payload: &mut Value) -> bool`、私有 `reasoning_text(m: &Map<String, Value>) -> Option<String>` + 10 个单测 |
+| 挂点 | `crates/gw-api/src/relay.rs` 的 `normalize_wire_payload`：`Wire::Chat` 分支在 `tool_images_follow_tool_messages`（§4.250）之后调用 |
+| 依赖 | 无新增（纯 `serde_json`，`Cargo.toml` / `Cargo.lock` 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 70 → **80**）；clippy 新代码零 warning；`rustfmt --check chat.rs` RC=0 |
+
+**明确不移植**（同文件其余部分）：`chatTidy` 的整条流式修补（空 `reasoning_content` 丢弃、`finish_reason:""` → null、空 `tool_calls:[]` 丢弃、无 id 的 tool call 片段补 id、`finish_reason:"tool_calls"` 却无 call → `stop`…）全部作用在流式行或响应侧，本地没有同构的流式修补层；`silentAssistantsOut` / `toolPairsOut` / `mistralThinking` / `reasoningDetailsAsContent` / `withoutMessageReasoning` 需要上游名单、消息剪枝或供应商门控，留待以后单独一节。
+
+#### 4.251.2 契约一：`reasoning_text` 的取值顺序
+
+```rust
+fn reasoning_text(m: &Map<String, Value>) -> Option<String>
+```
+
+1. 依次看 `reasoning_content`、`reasoning`、`reasoning_text`，取**第一个非空字符串**返回；
+2. 都没有则看 `reasoning_details`：必须是数组，逐项取对象的 `text`（非空时用），否则取 `summary`，按顺序 `push_str` 拼起来；
+3. 拼接结果为空（或 `reasoning_details` 不是数组）→ `None`。
+
+与上游 `reasoningText`（L804-825）逐句对应：Go 版也是先扫前三字段再拼 `reasoning_details`，`decodeJSON` 失败即视为没有。一个细节差异：Go 里 `reasoning_details` 的元素用 `struct{Text, Summary string}` 解码，非对象或字段类型不对会整体解码失败返回空串；Rust 里非对象元素直接 `continue`，其余照拼——对合法输入等价，对畸形输入 Rust 更宽容（宁可拼出可用的部分，也不整段放弃）。
+
+#### 4.251.3 契约二：`with_reasoning_on_tool_turns` 的主体
+
+```rust
+pub fn with_reasoning_on_tool_turns(payload: &mut Value) -> bool
+```
+
+1. `payload.as_object_mut()` 失败 → `false`；`messages` 不是 `Value::Array` → `false`；
+2. `let mut after_tool = false;` 逐条消息走：
+   - 先按 `role` 更新 `after_tool`：`"tool"` → `true`，`"user"` → `false`，其它不变（与上游 `switch role` 一致，**assistant 不清零**）；
+   - 读 `tool_calls`：缺失 → `0`；是数组 → 长度；存在但不是数组 → `continue`（这条消息整条跳过，与上游 `decodeJSON(raw, &calls) != nil` → `return false` 等价）；
+   - `role != "assistant"` 或（`calls == 0 && !after_tool`）→ `continue`；
+   - `reasoning_content` 已是字符串 → `continue`（`null`、缺失、非字符串都不算「有」）；
+   - `reasoning_text(o)` 为 `None` → `continue`（这是本轮与上游的差异，见 .8）；
+   - 通过 → `o.insert("reasoning_content", Value::String(think))` + `o.remove("reasoning")` + `changed = true`；
+3. 返回 `changed`。
+
+#### 4.251.4 措辞与同轮新函数的边界对齐
+
+| 本文件已有函数 | 是否相关 | 行为差异 |
+|---|---|---|
+| `thinking_of`（L52） | 只读 | 它读 `reasoning_content` 给翻译层用；本节是**写** `reasoning_content`，让上游接住 |
+| `shape_tools`（§4.242） | 同轮先跑 | 只改 `tools[]`；不动 `messages[]` |
+| `call_ids`（§4.247） | 同轮先跑 | 只补 `tool_calls[].id` / `tool_call_id`；不动思考字段 |
+| `text_parts_as_string`（§4.248） | 同轮先跑 | 只把纯文本 part 列表变字符串；`reasoning_*` 是消息级字段，不受影响 |
+| `tool_images_follow_tool_messages`（§4.250） | 同轮先跑 | 会把 tool 消息的图片搬到后面的 user 消息，并**插入**新 user 消息；正因为它会插入消息，本节必须排在它之后（否则 `after_tool` 的判定会看到刚插进来的 user 而清零） |
+
+四条同级纪律：都是 `&mut Value -> bool`、无相关输入返回 `false` 且不写任何字段、在 `normalize_wire_payload` 的 Chat 分支里按固定顺序调用。
+
+#### 4.251.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 只搬「已有」的思考 | `reasoning_text` 返回 `None` 就不动 | 上游只在 `chatWantsReasoning` 名单命中的上游才塞空格占位，本地没有该名单（见 .8） |
+| 三种单值字段优先级固定 | `reasoning_content` → `reasoning` → `reasoning_text` | 与上游 `messageReasoning[:3]` 顺序一致 |
+| `reasoning_details` 最后才用 | 前三个都没有才拼 | 上游同理；它可能含加密条目，能拼出的只有文本部分 |
+| 删 `reasoning` 但保留 `reasoning_details` | `o.remove("reasoning")` | 上游注释：读这两个为一个字段的服务端会报 `duplicate field reasoning`；`reasoning_details` 是带类型的条目列表，不是同一份文本的别名 |
+| 不新建 `Cargo.toml` 依赖 | 纯 `serde_json` | 无哈希、无编解码 |
+
+#### 4.251.6 接入点与出口分发
+
+`crates/gw-api/src/relay.rs` 的 `normalize_wire_payload` 的 `Wire::Chat` 分支现在按顺序做五件事：
+
+```rust
+let mut v = raw_val.clone();
+if chat::shape_tools(&mut v) { ... }                            // §4.242
+if chat::call_ids(&mut v) { ... }                               // §4.247
+if chat::text_parts_as_string(&mut v) { ... }                   // §4.248
+if chat::tool_images_follow_tool_messages(&mut v) { ... }        // §4.250
+if chat::with_reasoning_on_tool_turns(&mut v) {
+    tracing::info!("已把 Chat 请求里 assistant 轮的思考搬到 reasoning_content（§4.251）");
+}
+Ok(v)
+```
+
+**为什么必须在这一层**：`relay_any` 后面有一段重编码（插 `model`、`extra_body_for`），但 `cap_body` 缓存命中会**绕过**那段重编码；若只在重编码处补，命中缓存的请求就漏了。`normalize_wire_payload` 在任何缓存/重编码之前对 `Value` 生效。
+
+**为什么排在 §4.250 之后**：§4.250 可能往 `messages` 里**插入**一条新的 user 消息。若本节先跑，`after_tool` 会在插入位置之前就判定完毕，搬移结果虽然不差，但「tool 之后那条 assistant」的语义会被新插入的 user 打乱；排在后面，看到的是 §4.250 处理完的最终消息序列，判定稳定。
+
+**覆盖范围**：`relay_any` 消费的 Chat 入口——`chat_completions`、`global_chat`、`responses`、`messages`、`legacy_completions`、`gemini` 等，凡经 `normalize_wire_payload(Wire::Chat, …)` 的请求都被这一层覆盖。**不经过**它的原样转发路径（`relay_passthrough_core` 及其 `passthrough_for_group` 等）不享受本条 —— 与 §4.242 / §4.247 / §4.248 / §4.250 同样的边界。
+
+出口侧不需要改动：只是请求体在 `Value` 层被改，后面照旧选号、转发、编码。
+
+#### 4.251.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0 (16.31s)
+cargo test --workspace                                         RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 80（70 + 10），0 failed
+cargo test -p gw-protocol                                      80 passed / 0 failed
+cargo clippy -p gw-protocol -p gw-api --all-targets            新代码零 warning，无 error
+rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs    FMT=0
+```
+
+10 个单测（追加在 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `reasoning_moves_into_reasoning_content_on_a_tool_call_turn` | `reasoning` → `reasoning_content` 且 `reasoning` 被删；再跑一次 false 且不变 |
+| `reasoning_details_are_joined_with_their_summaries` | `text` 优先、`summary` 补位、加密条目被跳过；`reasoning_details` 保留 |
+| `a_reply_after_a_tool_message_gets_reasoning_too` | tool 之后那条 assistant（无 tool_calls）也搬 |
+| `a_plain_reply_without_thinking_is_left_alone` | 无 tool_calls 且前面不是 tool → 不动 |
+| `an_existing_reasoning_content_keeps_its_thinking` | 已有 `reasoning_content` → 一字不动 |
+| `a_null_reasoning_content_counts_as_missing` | `null` 视为没有 → 搬 |
+| `a_tool_call_turn_with_no_thinking_at_all_is_left_alone` | 不塞空格占位（本轮与上游的差异） |
+| `a_non_assistant_turn_with_tool_calls_is_left_alone` | user 带 tool_calls → 不动 |
+| `string_content_and_odd_tool_calls_are_left_alone` | 无 tool_calls 的 assistant / `tool_calls` 非数组 |
+| `bodies_without_messages_are_left_alone_for_reasoning` | 数组体 / 无 messages / messages 非数组 |
+
+改动文件清单（2 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/chat.rs` | LF | **55050 B → 64601 B，1378 → 1608 行**：`append_user_content` 之后、`#[cfg(test)]` 之前新增 `with_reasoning_on_tool_turns` / `reasoning_text` + 10 测；已 rustfmt |
+| `crates/gw-api/src/relay.rs` | LF | **105829 B → 106435 B，2483 → 2490 行**：`normalize_wire_payload` Chat 分支在 §4.250 之后加 4 行中文注释 + `with_reasoning_on_tool_turns` 调用 |
+
+#### 4.251.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（五条）：
+
+1. **没有思考的轮不动**：`reasoning_text` 返回 `None` 即 `continue`，绝不写字段。这是本轮最重要的一条：它保证「普通 Chat 请求」、「不带思考的 tool 轮」和「不支持 thinking 的上游」看到的字节完全不变。
+2. **已有 `reasoning_content` 的轮不动**：`matches!(o.get("reasoning_content"), Some(Value::String(_)))` 为真即跳过；`null` / 缺失 / 非字符串都算「没有」。
+3. **非 assistant 轮不动**：`role != "assistant"` 直接跳过，哪怕它带 `tool_calls` 或思考字段。
+4. **`tool_calls` 畸形时整条跳过**：存在但不是数组 → `continue`，不猜、不修。
+5. **同轮顺序不干扰**：`shape_tools`（tools[]）→ `call_ids`（tool_calls [].id / tool_call_id）→ `text_parts_as_string`（content 列表）→ `tool_images_follow_tool_messages`（content 图片 / 插入 user）→ `with_reasoning_on_tool_turns`（reasoning_*）五者改的字段互不重叠；每条都是「没命中就不写」。
+
+**已知取舍**（四项）：
+
+- **不加空格占位（与上游不同）**：上游对「要 reasoning 的上游」（`chatWantsReasoning(host, model)` 名单：DeepSeek / Kimi 官方 host 等）会给完全没有思考的 tool 轮塞一个单空格 `noReasoning`，因为 DeepSeek 的 Chat API 接受空的 `reasoning_content`、但某些 relay 会把空字段省掉、Responses API 又拒空 `reasoning_text`。本地没有这份上游名单（`gw-runtime/src/upstream.rs` 里的 3 处 `reasoning_content` 都是响应侧适配，不是「这个上游要不要 thinking 回来」的判定），无条件塞会给不认识 `reasoning_content` 的上游加一个未知字段，风险大于收益。因此本条只在客户端**确实发过**思考时搬移；对「客户端没保留思考」的 DeepSeek 轮，仍然会被上游拒 —— 要彻底解决需要先引入上游能力标记（单列一节）。
+- **只覆盖 `normalize_wire_payload` 的 Chat 分支**：`relay_passthrough*` 原样转发路径不改 body，因此这类请求不享受本条 —— 与 §4.242 / §4.247 / §4.248 / §4.250 同样边界。
+- **`reasoning_details` 不删除**：上游 `asReasoningContent` 也只删 `reasoning`，`reasoning_details` 留着（它是带类型的条目列表，可能含加密条目或签名）。对拒收 `reasoning_details` 的上游（Kimi 的 API、Mistral 的 422 `extra_forbidden`），上游另有 `reasoningDetailsAsContent` / `mistralThinking` 处理，本轮未移植。
+- **畸形 `reasoning_details` 更宽容**：Go 版用结构体整体解码，任一条目类型不对就整段为空；Rust 版跳过坏条目、其余照拼。对合法输入完全等价。
+
+与最近几节的接续：§4.242 管「tools 形状归一」、§4.247 管「tool call 缺 id 补确定性 id」、§4.248 管「纯文本 part 列表拼成字符串」、§4.250 管「tool 消息的图片搬到后面的 user 消息」、本节管「assistant 轮的思考搬到 reasoning_content」——五节都在 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律，共同让 Chat 路由上的各家「怪体」都能被上游接住。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
