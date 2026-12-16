@@ -118,7 +118,7 @@ export function ClientsPage({
           </div>
         ) : null}
         {(data?.clients || []).map((c) => (
-          <div key={c.id} className="glass flex flex-col justify-between gap-3 rounded-2xl p-4">
+          <div key={c.id} className="apple-card flex flex-col justify-between gap-3 rounded-2xl p-4">
             <div className="space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">

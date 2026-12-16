@@ -296,7 +296,7 @@ export function SubscriptionsPage({
           </div>
         ) : null}
         {(data?.providers || []).map((p) => (
-          <section key={p.id} className="glass flex flex-col gap-3 rounded-2xl p-4">
+          <section key={p.id} className="apple-card flex flex-col gap-3 rounded-2xl p-4">
             <div className="flex items-start justify-between gap-3">
               <div>
                 <div className="flex items-center gap-2">
@@ -529,7 +529,7 @@ export function SubscriptionsPage({
           <div
             ref={oauthPanelRef}
             tabIndex={-1}
-            className="glass w-full max-w-lg rounded-2xl p-5 shadow-2xl outline-none [animation:sheetIn_220ms_cubic-bezier(0.33,1,0.68,1)]"
+            className="apple-glass w-full max-w-lg rounded-2xl p-5 shadow-2xl outline-none [animation:sheetIn_220ms_cubic-bezier(0.33,1,0.68,1)]"
           >
             <div className="flex items-center justify-between">
               <h2 id="rg-oauth-title" className="text-[15px] font-semibold text-ink">
@@ -639,7 +639,7 @@ export function SubscriptionsPage({
           <div
             ref={tokenPanelRef}
             tabIndex={-1}
-            className="glass w-full max-w-md rounded-2xl p-5 shadow-2xl outline-none [animation:sheetIn_220ms_cubic-bezier(0.33,1,0.68,1)]"
+            className="apple-glass w-full max-w-md rounded-2xl p-5 shadow-2xl outline-none [animation:sheetIn_220ms_cubic-bezier(0.33,1,0.68,1)]"
           >
             <div className="flex items-center justify-between">
               <h2 id="rg-token-title" className="text-[15px] font-semibold text-ink">
