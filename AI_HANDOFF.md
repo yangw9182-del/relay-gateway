@@ -31725,6 +31725,211 @@ clippy 在本轮抓到并修掉两处（都在新代码里）：
 
 与前三节的接续：§4.239 管「请求太大」，§4.240 管「账单算错」，§4.241 管「这条是不是压缩」，本节管「这条请求的字节本身坏没坏、工具形状认不认得出」。四节共守同一条纪律——**先识别证据、再动最小范围、无证据走旧路径**。本节是其中最靠前的一层：它在解析之前，所以它修出来的体是后面所有环节的输入。
 
+### 4.243 magpie 远 429 当额度耗尽（far_reset）—— `Retry-After` 超过 300 秒就按「额度用完」说，让客户端立刻结束本轮而不是睡满几小时
+
+#### 4.243.1 本轮范围与结论
+
+先看一个真实事故的形状：上游回 429，`Retry-After` 是 `221106`（约 2.6 天）。这不是「你发太快了，缓一下」，而是**这个账号这一周的额度花光了**。但 429 这个状态码本身说不出这个区别——于是各家客户端按自己的理解去等：
+
+| 客户端 | 遇到 429 的行为 |
+|---|---|
+| Codex | 认不出 `type` 的 429 一律当 `RetryLimit`，**真的按 Retry-After 睡满**：界面停在 "Thinking"，既没有报错也没有在飞的请求，一停就是几天 |
+| Claude Code / Anthropic SDK / OpenAI SDK | 认 `Retry-After` 到「周」级，同样睡 |
+| Gemini CLI | 对没带 `RetryInfo` 的 429 也会重试 |
+
+也就是说：**网关把「额度耗尽」如实转述成 429 的那一刻，就把用户的一天交给了客户端的重试逻辑**。而上游 magpie（pin `7eb2342`，`internal/gateway/far_reset.go`，6023 B）的做法是把这个拒绝**按各客户端会停下的措辞**重新说一遍，让这一轮立刻结束，并把原因显示给用户。
+
+本轮把这份契约移植成 `crates/gw-runtime/src/farreset.rs`（纯函数模块，无 IO），并接在 `relay_any` **唯一的失败出口**上——不新增路由、不改选号、不改重试策略。
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-runtime/src/farreset.rs`（新文件，400 行 / 16226 B）：`FAR_WAIT_SECS`、`FAR_BODY_MOST`、`PROMO_MOST`、`CODEX_OUT_TYPES`、`GEMINI_RETRY_INFO`、`far_wait`、`quota_code`、`promo_words`、`Said`、`end_turn_said`，13 个单测 |
+| 挂载 | `pub mod farreset;` 挂进 `gw-runtime`（字母序在 `extra_providers` 与 `harness_sanitize` 之间） |
+| 消费点一 | `relay.rs` 的 `relay_any` loop 外新增 `let mut far: Option<(u64, Vec<u8>)> = None;`；`UpstreamOutcome::Fail` 分支里只在 `kind == ErrKind::Rate` 且等待 > 300s 时记下（等待秒数 + 该跳上游原始错误体） |
+| 消费点二 | `relay_any` 尾部失败出口：`far` 有值时按 wire 重说这份 429 并补头；`far == None` 时**原 `wire_error` 一行不动** |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-runtime 88 → 101）；`clippy` 新代码零 warning；`rustfmt --check farreset.rs` RC=0 |
+
+一句话概括结论：**只有「等待超过 5 分钟的 429」才被改写；其余一切错误（含 ≤5 分钟的普通限速）走原路径，逐字节不变。**
+
+#### 4.243.2 契约一：什么算「远」429，以及三个常量
+
+```
+FAR_WAIT_SECS  = 300      // 超过这个秒数才算「远」
+FAR_BODY_MOST  = 64 << 10 // 体超过 64 KiB 就只加头、不改体
+PROMO_MOST     = 600      // 塞进 x-codex-promo-message 的话最多这么长
+```
+
+`FAR_WAIT_SECS = 300` 不是随手取的：它正是 Gemini CLI 的 `MAX_RETRYABLE_DELAY_SECONDS`——**再长它也会停下**。所以 300 秒是「所有客户端都还愿意等」的上界，越过它就该按额度耗尽来说。
+
+`far_wait` 是这一层唯一的入口判据：
+
+```rust
+pub fn far_wait(wait: Option<u64>) -> Option<u64> {
+    match wait {
+        Some(secs) if secs > FAR_WAIT_SECS => Some(secs),
+        _ => None,
+    }
+}
+```
+
+入参是 `upstream::parse_retry_after` 已经折成秒的结果（本地那份解析同时吃「秒数」与「HTTP-date」两种形式，见 §4.241 之前的上游层改动）。**没有 `Retry-After` 头 → `None`**：这种情况客户端本来也不会睡，不需要改。**恰好 300 秒 → `None`**：边界取开区间，与上游 `wait > farWait` 一致。
+
+`FAR_BODY_MOST` 的存在理由很实际：重说一份 429 需要先把它当 JSON 解析再序列化。体越大，这一步越像「为了一条错误信息付一次全量解析」。超过 64 KiB 就直接原样发（头照样加，而**头才是客户端先读到的东西**），效果不打折。
+
+#### 4.243.3 契约二：每种协议各自的「停下」措辞
+
+`end_turn_said(shape, body, wait_secs, now_unix, codex_header) -> Said` 是主函数。它先做三件无条件的事，再按协议分流。
+
+**无条件的三件**：
+
+1. 恒带 `("x-should-retry", "false")`。这个头是 Anthropic / OpenAI 两家 SDK（Claude Code 也在内）**先于状态码**读取的开关，比状态码更早生效。
+2. `body.len() > FAR_BODY_MOST` → 原体返回，只留在头。
+3. 顶层 `error` 不是 object（不是 JSON、`error` 是字符串、根本没有 `error`、空体）→ 原体返回，只留在头。**本层不替上游判断「这条错误长什么样」**，认不出就只加头。
+
+**分流**（与上游逐条对齐）：
+
+| wire | 动作 |
+|---|---|
+| Anthropic | **只加头，体不动**。Anthropic 只认状态码与 `error.type`；它自己的 SDK 读到 `x-should-retry: false` 就够了 |
+| Gemini | `error.details` 里若已有 `@type == "type.googleapis.com/google.rpc.RetryInfo"` → 体不动（幂等）；否则往 `details` 追加一条 `{"@type": …, "retryDelay": "<secs>s"}`。Gemini CLI 见到超过 300s 的 `RetryInfo` 就会结束这一轮 |
+| Responses | `error.type` 若是 `usage_limit_reached` / `usage_not_included`（`CODEX_OUT_TYPES`）→ **原体只加头**：那是 ChatGPT 后端自己的措辞，Codex 本来就认，改写反而丢信息。否则：`type = "usage_limit_reached"`、`resets_at = now + wait`、`resets_in_seconds = wait`、`plan_type` 不是字符串就删掉（Codex 把 `plan_type` 与 `code` 都当字符串读，有一个不是就把整条错误当 `RetryLimit` 去重试，等于白做）、`quota_code(e)` |
+| Chat / Completions | `quota_code(e)`：`code` 缺失或空串时补 `insufficient_quota` |
+
+`CODEX_OUT_TYPES` 这两个名字来自 magpie 的 `internal/gateway/codex_out_reply.go` L35（已下载核实）：
+
+```go
+var codexOutTypes = []string{"usage_limit_reached", "usage_not_included"}
+```
+
+Responses 分支还有一条**额外的头**：当 `error.message` 非空、且进来的请求自己**没有** `x-codex-*` 头时，把这句话折成可见 ASCII 放进 `x-codex-promo-message`。Codex 会把它显示成「You've hit your usage limit. <这句话>, or try again at <时间>」。反过来，如果请求本身就带 `x-codex-*`（说明调用方自己就是 Codex，它显示的是自己的话），就不塞——避免同一句话显示两遍。
+
+#### 4.243.4 契约三：`promo_words` 为什么要把话「折」一遍
+
+HTTP 头只能承载可见 ASCII。而 `error.message` 来自上游，可能是中文、可能带弯引号、可能带破折号、可能有换行。直接塞进去会让整个响应头非法（或者被客户端截断成乱码）。`promo_words` 的规则：
+
+| 输入 | 输出 | 理由 |
+|---|---|---|
+| `—` `–` `−` | `-` | 三种破折号统一 |
+| `'` `'` | `'` | 弯单引号 |
+| `"` `"` | `"` | 弯双引号 |
+| `…` | `...` | 省略号 |
+| 连续空白（含换行/制表） | 单个空格，且不在开头 | 头里的空白必须规整 |
+| 其它非 `0x21..=0x7e` 字符 | **丢弃** | 头只能有可见 ASCII；中文整段丢弃 |
+| 长度 > `PROMO_MOST` | 先截到 600 字节，再回退到最后一个空格（仅当那个位置在后半段，否则不截） | 宁可截短也不给出半句话；后半段判断避免截成极短一段 |
+| 末尾 ` ` `.` `,` `;` `:` | 去掉 | 头里不该以标点收尾 |
+
+有一个地方与直觉不同、单测已经固定下来：`promo_words("You've hit \"your\" limit…")` 的结果是 `You've hit "your" limit`——**没有 `...`**。因为 `…` 折成 `...` 之后，末尾的 `.` 又被 `trim_end_matches` 去掉了，剩下 `..`，再去掉 `.`，最后 `.` 也被去掉。这与 Go 侧 `TrimRight(" .,;:")` 的行为一致：末尾那串点号整段消失。测试里按实现断言（`You've hit "your" limit`），不是按「看起来应该有的样子」断言。
+
+#### 4.243.5 接入点一：`relay_any` 里记下「最后一跳的远 429」
+
+```rust
+// §4.243：最后一跳的「远 429」等待秒数与该跳上游的原始错误体；None 时最终出口
+// 走原来的 wire_error，逐字节不变。
+let mut far: Option<(u64, Vec<u8>)> = None;
+```
+
+放在 loop 之外（与 `attempts`、`last_kind`、`cap_body` 同一层），因为这个状态要活到循环结束之后——最终响应是在 loop 外面组装的。
+
+记录点在 `UpstreamOutcome::Fail` 分支里，紧跟 `last_kind = kind;`：
+
+```rust
+far = if matches!(kind, ErrKind::Rate) {
+    farreset::far_wait(retry_after)
+        .map(|w| (w, raw.as_deref().unwrap_or(&[]).to_vec()))
+} else {
+    None
+};
+```
+
+三个细节：
+
+- **`else { None }` 是必需的，不是保险**。一个请求里可能打了多跳：第一跳 429 远、第二跳换了种错误（或者第二跳是个 ≤300s 的普通限速）。如果只在命中时赋值、不命中时不动，那么第一跳的旧值会留到最后，导致「明明最后一跳不是远 429，却按额度耗尽回」——这会把一个本该正常重试的请求说成「你没额度了」。所以每一跳失败都**整体重写**这个状态。
+- **只认 `ErrKind::Rate`**。远 429 说的是「限速/额度」这一类；`Auth`、`NoBalance`、`Refusal`、`Net`、`Upstream`、`Model` 各有各的出口语义，不能被这条规则吞掉。
+- **带上该跳的原始错误体**。`raw` 是 `upstream` 在非 2xx 时读下（限长 64 KiB）的响应正文。留着它，`end_turn_said` 才能拿到上游那句 `message`，进而生成有内容的 promo 头——否则只剩一个 `usage_limit_reached` 类型、没有原因，用户看到的是「额度用完了」却不知道为什么。
+
+实现时踩过一个类型坑：`raw` 是 `Option<Bytes>`，`raw.clone()` 得到的是 `Bytes`，而 `far` 声明为 `Option<(u64, Vec<u8>)>`，直接赋值是 `E0308`。改用 `raw.as_deref().unwrap_or(&[]).to_vec()`：`as_deref` 借出 `&[u8]`，缺失时给空切片，再拷贝成 `Vec<u8>`。
+
+#### 4.243.6 接入点二：唯一的失败出口分两路
+
+`relay_any` 走到循环之外只可能是「所有尝试都失败」。那里原本是一句 `wire_error(...)`，`status` 由 `last_kind` 映射（`Rate → 429`、`Auth → 401`、`NoBalance → 402`、`Refusal → 422`、其余 `502`）。改成：
+
+```rust
+if let Some((wait, body)) = far {
+    let codex_header = headers.keys().any(|k| k.as_str().to_ascii_lowercase().starts_with("x-codex-"));
+    let now_unix = (gw_runtime::state::now_millis() / 1000) as i64;
+    let said = farreset::end_turn_said(shape, &body, wait, now_unix, codex_header);
+    tracing::warn!(wait, wire = wire.as_str(), "远 429（额度耗尽）：按结束本轮的说法回，不再让客户端按 Retry-After 干等");
+    let mut b = Response::builder().status(status).header("content-type", "application/json");
+    for (k, v) in &said.headers { b = b.header(*k, v); }
+    return b.body(Body::from(said.body)).unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+}
+wire_error(wire, status, last_kind.as_str(), format!(...))
+```
+
+要点：
+
+- **`far == None` 时走的还是原来那一句**，参数、文案、`status` 全不变。这是本节「默认不漂移」的最直接保证：普通限速、鉴权失败、拒答、网络错误，一条都不受影响。
+- **`shape` 复用 loop 外已有的那个**（`body_shape(wire)`，§4.239 为图像拟合算出来的）。同一个 wire 到形状的映射在两处用同一个值，不需要第二次计算。
+- **`codex_header` 由请求头判定**，不是响应头：`headers.keys()` 里任一 key 小写后以 `x-codex-` 开头即为真。这意味着「调用方是 Codex」这件事在被判断时，请求还没发出去——它是入站信息。
+- **`now_unix` 用 `gw_runtime::state::now_millis() / 1000`**。这是本文件里已经在用的时钟（`last_client_ts` 就写它），不引入第二套时间源。
+- **`Response::builder()` 失败才兜 `500`**。`said.headers` 全是静态名 + 已净化的 ASCII 值（`promo_words` 保证），正常不会失败；但 `unwrap` 在请求路径上不可接受，所以给一个 `INTERNAL_SERVER_ERROR` 的 `unwrap_or_else`。
+
+#### 4.243.7 门禁与改动清单
+
+```text
+cargo check -p gw-api                                    RC=0
+cargo check --workspace                                  RC=0
+cargo test --workspace                                   RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-protocol 47
+    gw-runtime 101（88 + farreset 13），0 failed
+cargo test -p gw-runtime --lib farreset                  13 passed / 0 failed
+cargo clippy -p gw-runtime -p gw-api --all-targets       CLIPPY_RC=0
+    farreset.rs 零 warning；relay.rs 残余 warning 全在历史代码
+rustfmt --edition 2021 --check crates/gw-runtime/src/farreset.rs   RC=0
+```
+
+`farreset.rs` 的 13 个单测覆盖：
+
+- `only_waits_past_five_minutes_are_far`：`None` / `0` / `60` / 恰好 `300` 全是 `None`；`301` 与 `221106` 是 `Some`。
+- `chat_gains_insufficient_quota_and_should_not_retry`：Chat 体补 `code`，`message` 保留，头只有 `x-should-retry`。
+- `an_existing_code_is_kept`：上游已给 `rate_limit_exceeded` 时不覆盖。
+- `responses_says_usage_limit_reached_with_a_reset_time`：`type` / `resets_at` / `resets_in_seconds` / `code` 四项齐全，且给了 promo 头。
+- `a_codex_type_is_left_exactly_as_it_came`：`usage_limit_reached` 原体逐字节不动，只加头。
+- `a_codex_caller_gets_no_promo_message`：`codex_header == true` 时不出 promo 头。
+- `responses_drops_a_non_string_plan_type`：`plan_type: 42` 被删掉。
+- `gemini_gains_a_retry_info_once`：第一次追加一条，第二次不再追加（幂等）。
+- `anthropic_only_gains_the_header`：体逐字节不变。
+- `a_body_without_an_error_object_is_kept_whole`：四种体（无 `error`、非 JSON、`error` 是字符串、空体）全部原样。
+- `a_huge_body_is_sent_as_it_came`：超 `FAR_BODY_MOST` 的体原样。
+- `promo_words_keeps_only_visible_ascii` / `promo_words_cuts_a_long_message_at_a_space`：折写规则与截断。
+
+改动文件清单（3 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-runtime/src/farreset.rs` | LF | **新增** 400 行 / 16226 B：三个常量 + 两个类型常量 + `far_wait` / `quota_code` / `promo_words` / `Said` / `end_turn_said` + 13 单测 |
+| `crates/gw-runtime/src/lib.rs` | CRLF | `pub mod farreset;`（+1 行，754 → 773 B / 31 → 32 CRLF） |
+| `crates/gw-api/src/relay.rs` | LF | import 加 `farreset`；loop 外新增 `far` 状态；`Fail` 分支记录；尾部失败出口分 far / 原路径两路（2317 → 2353 行，96578 → 98762 B，273+/25−） |
+
+#### 4.243.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（四条）：
+
+1. `Retry-After` 缺失、≤300 秒、或最后一跳不是 `ErrKind::Rate` → `far == None` → 尾部走原 `wire_error`，参数与文案逐字节不变。
+2. `far` 有值但体超过 64 KiB、或顶层没有 `error` 对象 → `end_turn_said` 原体返回，只加 `x-should-retry: false`；**这仍然是「多了一个头」，不会静默改内容**。
+3. Anthropic 与「上游已经说了 `usage_limit_reached` / `usage_not_included`」的 Responses 一律体不动，只加头。
+4. `far` 状态在每一跳失败时**整体重写**，不残留上一跳的值——这保证了「最后一跳是什么，响应就说是什么」。
+
+**已知取舍**（五项）：
+
+- **只处理 429（`ErrKind::Rate`）**。`402 NoBalance` 也有「额度用完」的语义，但它的状态码本身就够明确，各家客户端都不会为它睡几小时；把 402 也改写成 `usage_limit_reached` 会让「账号欠费」和「上游限流」在日志与账本里混成一种。不做。
+- **不做计时器，也不记住「这个号还有多久恢复」**。`resets_at` 只是个展示值（`now + wait`），它的用途是让 Codex 显示「try again at 几点」。真正的账号冷却仍由已有的 `cool_until` 负责，两套东西不互相取代。
+- **`promo_words` 丢弃非 ASCII，等于丢弃中文错误信息**。head 里放不了中文；而且 Codex 的显示位本来就很窄。真要读原文，日志里有完整的 `detail`。
+- **改写让错误体不再是上游原样**。这在「上游错误体本身有机器可读字段，而某个客户端依赖它」的场景下是风险。缓解手段是 `CODEX_OUT_TYPES` 白名单：上游自己说了 Codex 认的措辞，就一个字节都不动。剩下的情况，上游说的是通用限速话术，改写只会让它更准确。
+- **`far` 只记最后一跳**。如果一个请求的三跳都是远 429（每跳不同账号、都额度耗尽），最终只显示最后一跳的等待与消息。汇总成一个区间需要在 loop 里累加，收益是一句更完整的错误文案，成本是一个新的状态机。不做。
+
+与前三节的接续：§4.239 管「请求太大」，§4.240 管「账单算错」，§4.241 管「这条是不是压缩」，§4.242 管「字节本身坏没坏」，本节管「**这条 429 到底是不是『等一会儿再来』**」。五节共守同一条纪律——**先识别证据、再动最小范围、无证据走旧路径**。本节是其中最靠后的一层：它只在所有尝试都已失败、响应即将发出的那一刻生效。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
