@@ -30249,6 +30249,175 @@ npm run build                6.85s
 
 ---
 
+### 4.236 静默直连变成可查数字、500 处命中区补齐与 trae pin 前进 —— 把上轮指出的三处残留逐个关掉
+
+#### 4.236.1 这一节要关掉的三处残留
+
+§4.235 末尾留了三件事：代理构建失败会静默回退直连、可用模型页 500 个 19px 的模型名按钮、trae 上游 pin 能不能前进。这一节一件一件收掉，并附 12 页 UI 的第二轮真实浏览器审计。
+
+| 项 | 上轮发现 | 这一节的处理 |
+|---|---|---|
+| 代理回退直连不可观测 | `HttpPool::client` 构建失败只打一条 `tracing::warn!`，用户与接口都看不见 | 增 `fallback_direct: AtomicU64` 计数 + `fallback_direct_count()` + `/api/sys/status` 新字段 + 新单测 |
+| 可用模型页命中区过小 | 500 行模型名按钮只有文字行高 18.75px，无 `rg-hit24` | 类名加 `rg-hit24`，`::after` 命中区撑到 24px |
+| 设置页 vault 键名按钮 | 12 个 20px 按钮、无 `rg-hit24` | 同上补 `rg-hit24`，实测 `smallNoHit24 = 0` |
+| trae 上游 pin | 三个 contract 文件未核完，pin 停在 `3d5e423` | 逐文件核对结论落 `drift-2026-12-16.md`，`PINS.json` 前进到 `7352287` |
+
+#### 4.236.2 代理构建失败被迫直连：一条 warn 日志不够
+
+`crates/gw-runtime/src/upstream.rs` 的 `HttpPool::client` 原实现：
+
+```rust
+let c = Arc::new(build_client(Some(p)).unwrap_or_else(|e| {
+    tracing::warn!(proxy = %p, error = %e, "代理客户端构建失败，回退直连");
+    build_client(None).expect("直连客户端必然可建")
+}));
+```
+
+回退本身是对的——代理地址写坏了不能把整条请求打挂。问题在于它是**静默**的：代理地址非法、协议不支持、解析失败都会走进这条分支，从此这个代理客户端就是直连客户端，请求带着账号密钥从**本机出口 IP** 发到上游。对一个以「每个账号有自己的出口 IP」为防风控卖点的网关来说，这是最容易被连坐封号的那种暴露，而旧代码只有一条默认 WARN 级别的日志，前端、`/api/sys/status` 全都看不见。
+
+改法不动回退本身（避免把可用性打没），只让它**留下一个能查的累计数字**：
+
+```rust
+pub struct HttpPool {
+    direct: Arc<reqwest::Client>,
+    by_proxy: RwLock<HashMap<String, Arc<reqwest::Client>>>,
+    /// §4.236：代理 URL 非法/构建失败时被迫回退直连的累计次数。
+    fallback_direct: AtomicU64,
+}
+
+impl HttpPool {
+    pub fn fallback_direct_count(&self) -> u64 {
+        self.fallback_direct.load(Ordering::Relaxed)
+    }
+
+    pub fn client(&self, proxy: Option<&str>) -> Arc<reqwest::Client> {
+        // ...
+        let c = Arc::new(build_client(Some(p)).unwrap_or_else(|e| {
+            self.fallback_direct.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(proxy = %p, error = %e, "代理客户端构建失败，回退直连（本机出口 IP 将暴露给上游）");
+            build_client(None).expect("直连客户端必然可建")
+        }));
+```
+
+warn 文案也改成把后果说清楚，不再只写「回退直连」四个字。
+
+#### 4.236.3 把计数暴露到 `/api/sys/status`
+
+计数只有接口看得见才有用。`crates/gw-api/src/admin.rs` 的 `sys_status` 返回体加一个字段：
+
+```rust
+Json(json!({
+    "ok": true,
+    "autostart": crate::sys_utils::get_autostart_status(),
+    "awake": crate::sys_utils::is_awake_guard_enabled(),
+    "version": env!("CARGO_PKG_VERSION"),
+    // §4.236：代理客户端构建失败被迫直连的次数。非零说明有账号的出口 IP
+    // 实际是本机 IP（上游会看到真实来源），应当去「代理出口池」检查该代理地址。
+    "proxy_fallback_direct": ctx.http.fallback_direct_count(),
+}))
+```
+
+这个字段的语义写清楚：**非零 = 有账号的出口 IP 实际是本机 IP**，该去「代理出口池」检查代理地址。运行中的 8788 仍是 0.2.14 旧二进制，所以浏览器里暂时看不到这个字段，需等 CI 产出 v0.2.133 后才生效；Rust 侧已由门禁与单测验证。
+
+#### 4.236.4 新测试：回退必须被计数
+
+在 `upstream.rs` 的 `#[cfg(test)] mod tests` 里加了 `proxy_build_failure_falls_back_and_is_counted`：
+
+```rust
+#[test]
+fn proxy_build_failure_falls_back_and_is_counted() {
+    let pool = HttpPool::new().expect("direct client");
+    assert_eq!(pool.fallback_direct_count(), 0, "new pool starts at zero");
+    // 非法代理 URL（无 scheme/主机）→ build_client(Some) 返回 Err → 回退直连并计数。
+    let _c = pool.client(Some("not a valid proxy url"));
+    assert_eq!(pool.fallback_direct_count(), 1, "fallback must be observable");
+    // 合法直连请求不增加计数。
+    let _d = pool.client(None);
+    assert_eq!(pool.fallback_direct_count(), 1);
+}
+```
+
+`cargo test -p gw-runtime upstream` 结果 5 passed 0 failed（原有 4 个 + 新增 1 个）：流中错误事件能被识别 / 空壳正文被识别 / 错误壳被识别 / retry_after_支持秒数与日期两种形式 / proxy_build_failure_falls_back_and_is_counted。
+
+#### 4.236.5 两处命中区补齐
+
+`rg-hit24` 的机制（`desktop/src/index.css` L877-893）是给按钮加 `position: relative`，在 `::after` 上铺一层 `height: 24px` 的透明伪元素，不改布局高度、只把可点区域纵向撑到 24px。上轮 12 页审计发现两处漏了：
+
+**可用模型页**（`desktop/src/pages/Models.tsx` L219）500 行模型名复制按钮：
+
+```tsx
+<button
+  type="button"
+  onClick={() => copyModel(id)}
+  className="rg-hit24 group inline-flex min-w-0 items-center gap-1.5 font-mono font-semibold text-ink hover:text-sky-500"
+>
+```
+
+浏览器实测：`tbody tr` 500 行，`button.rg-hit24` 500 个；`::after` computed 为 `content: ""` / `height: 24px` / `position: absolute` / `left: 0` / `right: 0` / `translate: 0px -50%`。按钮盒子高度仍是 18.75px（只扩伪元素命中区、不改行高），DOM 尺寸不变属于预期。
+
+**设置与调试页**（`desktop/src/pages/Settings.tsx` L767）vault 键名提示按钮：
+
+```tsx
+<button
+  key={n.name}
+  type="button"
+  title={n.desc}
+  className="rg-hit24 btn-apple-ghost px-1.5 py-0.5 font-mono text-[10.5px] text-muted"
+  onClick={() => setVName(n.name)}
+>
+```
+
+浏览器实测：该页 `button.rg-hit24` 12 个、`smallNoHit24 = 0`（无任何小于 22px 且未带 `rg-hit24` 的可见按钮）。
+
+#### 4.236.6 trae pin 前进：三个 contract 文件的契约核对
+
+§4.235 已给出 trae 的 trees 全量数据：watch 命中仅 4 项（3 contract + CHANGELOG.md），这一节把三个 contract 文件逐个对完：
+
+- **`src-tauri/src/tasks/random_checkin.rs` +97/−10**：上游给 `TodayStatus.today_outcomes` 的 `time` 补日期（新 helper `full_ts_or_prepend_date`），并给 `is_risk_control_failure` 加 `PLAT_CODEARTS` 平台级二分（`fail_kind.contains("blocked")` 时只有含「限流」才算风控终态）。本仓库 `crates/gw-runtime/src/random_checkin.rs` 已是三态（ok / risk_skip / failed）+ `fail_kind = "permanent_auth"` + `at` 全时间戳与 `hhmm` 短时间双字段；`checkin.rs` 另有 `is_transient` / `is_captcha` / `is_hopeless` 三档语义。**等价语义已在，无需移植。**
+- **`src-tauri/src/api_server/routes.rs` +47/−7**：issue #251 的 `session_id` 嗅探对账旁路，读流里带的 `session_id` 后 `spawn_reconcile` 调 `get_session_usage` 按 session 差值对账，**依赖同批新增的 `src-tauri/src/api_server/trae_reconcile.rs`（749 行，watch 之外，不移植）**。本仓库无对应模块，**不移植。**
+- **`src-tauri/src/api_server/pool.rs` +8/−0**：`ApiPool::creds_of(uid) -> Option<(jwt, device_id, machine_id)>` 是订阅账号池读凭据的 helper，本仓库订阅池走 `subscriptions.rs` 的 `SubAccount` 结构，**无对应物。**
+
+判定：三个文件都不需要改本仓库代码；`upstream/PINS.json` 的 trae `commit` 由 `3d5e423` 前进到 `7352287`，`version` 保持 `3.9.11`，`latest_seen` 原样不动（仍记录 `7352287 / ahead 6 / hit contract 3 docs 1`）。`upstream/notes/drift-2026-12-16.md` 的结论段同步改写为上述核对结论，长度 6946 → 7331 chars。
+
+#### 4.236.7 12 页 UI 第二轮真实浏览器审计与门禁
+
+用 dev 5178 + 8788（rg.key 已设）逐页点导航统计，**12 页全部 `overflowX = 0`、`btnNoName = 0`、`inputsUnlabeled = 0`，零网络级错误**（正则 `加载失败|请求失败|HTTP [45]\d\d` 全部无命中）：
+
+```
+页           overflowEls(越界元素)  tables/rows   smallTargets
+运行概览      2 (装饰层 fx-aurora)    0 / 0         60
+接入站点      256 (滚动盒内)          1 / 50        0
+账号运维      305 (滚动盒内)          1 / 100       0
+登录反代      0                       0 / 0         0
+接入客户端    0                       0 / 0         0
+可用模型      2005 (滚动盒内)         1 / 500       500 -> 已补 rg-hit24
+监控与流水    0                       1 / 300       0
+调用历史      0                       0 / 0         1 (已有 rg-hit24)
+签到中心      368                     2 / 420       0
+代理出口池    185                     1 / 60        1 (已有 rg-hit24)
+生态与账本    0                       0 / 0         0
+设置与调试    0                       0 / 0         4~5 -> 已补 rg-hit24 后为 0
+```
+
+- 表格越界元素全部位于 `rg-fill-body`（`overflow-x: auto`）滚动盒内，`overflowX = 0` 证明无横向滚动条泄漏，不是布局 bug。
+- 运行概览的 60 个「小目标」明细：16×16 `rg-hoverbtn`（重命名按钮，本就靠 group-hover 显形）、18×18 `rg-grip`（§4.234 已定 18px 占位）、24×16 图表模式按钮（父容器实高 22px）。
+- 上轮遗留的两处（可用模型 500 / 设置 4~5）本轮已补，补后实测分别 500 个全部带 `rg-hit24`、设置页 `smallNoHit24 = 0`。
+
+**门禁**：
+
+```
+cargo check -p gw-runtime -p gw-api   Finished dev profile in 16.45s  零 warning
+cargo test  -p gw-runtime upstream     5 passed 0 failed (42 filtered out)
+npx tsc --noEmit                       exit 0
+npm run build                          6.70s
+  index-CcXbzwL4.css  108.08 kB (gzip 19.01)   ← 未动（无 CSS 改动）
+  index-DQjCISK1.js   425.00 kB (gzip 133.48)  ← 旧 424.98 kB（+0.02，两处 className）
+```
+
+**本轮改动文件（6 个）**：`crates/gw-runtime/src/upstream.rs`、`crates/gw-api/src/admin.rs`、`desktop/src/pages/Models.tsx`、`desktop/src/pages/Settings.tsx`、`upstream/PINS.json`、`upstream/notes/drift-2026-12-16.md`。`desktop/src/index.css` 190660 B / 3805 行未动，`Overview.tsx` 2071 行未动。
+
+---
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
