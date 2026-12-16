@@ -436,8 +436,11 @@ fn walk_images(
 
 /// 便宜的预筛：原文里根本没有 image 相关字段就不必解析。
 fn looks_like_image_object(raw: &[u8]) -> bool {
-    let has = |pat: &[u8]| raw.windows(pat.len()).any(|w| w == pat);
-    has(b"image") || has(b"inlineData") || has(b"inline_data")
+    // §4.245：以前是逐字节 windows 扫描；换成只在最稀有字节处比对的
+    // `bodyhas::has`，答案逐字节相同。
+    crate::bodyhas::has(raw, b"image")
+        || crate::bodyhas::has(raw, b"inlineData")
+        || crate::bodyhas::has(raw, b"inline_data")
 }
 
 // ---------------------------------------------------------------------------

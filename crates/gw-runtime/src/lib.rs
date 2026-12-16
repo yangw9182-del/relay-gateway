@@ -5,6 +5,7 @@
 
 pub mod affinity;
 pub mod bodycap;
+pub mod bodyhas;
 pub mod bun_host;
 pub mod caps;
 pub mod checkin;

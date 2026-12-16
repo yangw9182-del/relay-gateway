@@ -2112,7 +2112,8 @@ fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || hay.len() < needle.len() {
         return None;
     }
-    hay.windows(needle.len()).position(|w| w == needle)
+    // §4.245：与逐字节搜索答案相同，只是只在最稀有的字节处比对。
+    gw_runtime::bodyhas::find(hay, needle)
 }
 
 #[allow(clippy::too_many_arguments)]
