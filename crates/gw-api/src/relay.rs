@@ -486,6 +486,15 @@ fn normalize_wire_payload(
             // （`Unsupported Chat Completions API field: tools[0].function.strict`）。
             // `false` 就是这个字段的默认值，删掉对任何上游都不改语义，
             // `strict: true` 则一律保留。没有 `strict: false` 的请求逐字节不动。
+            // §4.262：Codex 桌面端的工具（如 codex_app 的 automation_update）parameters 根上是
+            // anyOf/oneOf/allOf；xAI 的模型回 "tool parameter root must be an object type"，
+            // Anthropic 的模型回 "input_schema does not support oneOf, allOf, or anyOf at the
+            // top level"，按 OpenAI 校验的接口回 "schema must have type 'object' ..."，
+            // 整轮被拒。这里把根折成 object（属性并起来、每个分支都要求的字段留 required），
+            // 已经是 object 根且没有 union 的工具一个字节不动。
+            if chat::object_roots(&mut v) {
+                tracing::info!("已把 Chat 请求里工具参数根上的 oneOf/anyOf/allOf 折成 object（§4.262）");
+            }
             // §4.261：按需加载工具的 agent（pi / T3 Code 的 tool_search）每轮只声明几个工具，
             // 历史里却留着上一轮搜出来、这一轮已经不再声明的工具的调用记录；严格的上游
             // 会指出那个工具名并拒掉整个请求。这里给它补一个占位声明；什么都没声明的

@@ -1578,6 +1578,193 @@ fn stub_tool(name: &str) -> Value {
     })
 }
 
+/// 把 Chat 请求里工具参数 schema 根上的 `anyOf` / `oneOf` / `allOf` 折成 object 根（就地改，
+/// 返回是否动过）。
+///
+/// 移植 magpie `internal/gateway/object_root.go` 的 `objectRootsBody` / `foldTools`（Chat 一半）
+/// 与 `internal/provider/grok.go` 的 `ObjectRoot` / `objectRootIn` / `nestedUnion` /
+/// `appendDistinct` / `grokRef`。
+///
+/// 场景：Codex 桌面端的 `codex_app automation_update` 这类工具，parameters 根上是
+/// `anyOf` / `oneOf` / `allOf`。xAI 的模型（不论放在哪里都拒，`tool parameter root must be
+/// an object type`，#1271）、Anthropic 的模型（`input_schema does not support oneOf, allOf,
+/// or anyOf at the top level`，#646）、以及按 OpenAI 的样子校验工具的上游（`schema must
+/// have type 'object' and not have 'oneOf'/'anyOf'/'allOf'...`，#1493；没有 type 的则是
+/// `schema must be a JSON Schema of 'type: "object"', got 'type: "None"'`）都会拒整个请求。
+///
+/// 上游只在 xAI 自家 API 与 Messages 上一律折，其余厂商是「被拒后重试」才折；本地没有
+/// unfit 层，所以对 Chat 一律折——已经是 object 根且没有 union 的工具一个字节不动。
+pub fn object_roots(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    let Some(Value::Array(tools)) = obj.get_mut("tools") else {
+        return false;
+    };
+    let mut changed = false;
+    for t in tools.iter_mut() {
+        let Some(tm) = t.as_object_mut() else {
+            continue;
+        };
+        let Some(Value::Object(func)) = tm.get_mut("function") else {
+            continue;
+        };
+        let Some(Value::Object(ps)) = func.get_mut("parameters") else {
+            continue;
+        };
+        let root = ps.clone();
+        if object_root_in(&root, ps, 0) {
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// 一个 schema 分支；若它是 `{"$ref":"#/$defs/…"}` 或 `#/definitions/…` 就换成定义本身。
+/// 不是对象、`$ref` 指不到东西、或指到的不是对象，都返回 `None`（整个分支丢掉）。
+fn schema_branch<'a>(root: &'a Map<String, Value>, b: &'a Value) -> Option<&'a Map<String, Value>> {
+    let bm = b.as_object()?;
+    let Some(r) = bm.get("$ref").and_then(Value::as_str) else {
+        return Some(bm);
+    };
+    if r.is_empty() {
+        return Some(bm);
+    }
+    for k in ["$defs", "definitions"] {
+        if let Some(name) = r.strip_prefix(&format!("#/{k}/")) {
+            return root.get(k)?.as_object()?.get(name)?.as_object();
+        }
+    }
+    None
+}
+
+/// 一个分支自己也是 union（`anyOf` / `oneOf` / `allOf`）时，先把它也折成 object 根。
+fn nested_union(b: &Map<String, Value>) -> bool {
+    b.contains_key("anyOf") || b.contains_key("oneOf") || b.contains_key("allOf")
+}
+
+/// 往列表里加一个 schema，除非已有一个完全相同的。
+fn append_distinct(vs: &mut Vec<Value>, v: Value) {
+    if vs.iter().any(|w| *w == v) {
+        return;
+    }
+    vs.push(v);
+}
+
+/// 把一个 schema 的根从 union 折成 `type: "object"`（递归处理嵌套 union，最多 8 层）。
+fn object_root_in(root: &Map<String, Value>, ps: &mut Map<String, Value>, depth: usize) -> bool {
+    let union = ps.contains_key("anyOf") || ps.contains_key("oneOf") || ps.contains_key("allOf");
+    if ps.get("type").and_then(Value::as_str) == Some("object") && !union {
+        return false;
+    }
+    let mut props: Map<String, Value> = match ps.remove("properties") {
+        Some(Value::Object(m)) => m,
+        _ => Map::new(),
+    };
+    let mut required: Vec<Value> = match ps.get("required") {
+        Some(Value::Array(a)) => a.clone(),
+        _ => Vec::new(),
+    };
+    let all_list = match ps.get("allOf") {
+        Some(Value::Array(a)) => a.clone(),
+        _ => Vec::new(),
+    };
+    for b in &all_list {
+        let Some(bm) = schema_branch(root, b) else {
+            continue;
+        };
+        if let Some(Value::Object(bp)) = bm.get("properties") {
+            for (k, v) in bp {
+                props.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+        if let Some(Value::Array(br)) = bm.get("required") {
+            required.extend(br.iter().cloned());
+        }
+    }
+    ps.remove("allOf");
+    let mut branches: Vec<Map<String, Value>> = Vec::new();
+    for k in ["anyOf", "oneOf"] {
+        let list = match ps.get(k) {
+            Some(Value::Array(a)) => a.clone(),
+            _ => Vec::new(),
+        };
+        for b in &list {
+            let Some(resolved) = schema_branch(root, b) else {
+                continue;
+            };
+            let mut bm = resolved.clone();
+            if nested_union(&bm) && depth < 8 {
+                object_root_in(root, &mut bm, depth + 1);
+            }
+            let is_object = bm.get("type").and_then(Value::as_str) == Some("object");
+            if !is_object && !bm.contains_key("properties") {
+                continue;
+            }
+            branches.push(bm);
+        }
+        ps.remove(k);
+    }
+    // 每个分支都要求的字段才留在 required 里，和根自己 / allOf 的要求并列（分支不能丢掉它们）。
+    let mut common: Vec<Value> = Vec::new();
+    let mut from: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    for (i, b) in branches.iter().enumerate() {
+        let mut keys: Vec<&String> = match b.get("properties") {
+            Some(Value::Object(bp)) => bp.keys().collect(),
+            _ => Vec::new(),
+        };
+        keys.sort();
+        if let Some(Value::Object(bp)) = b.get("properties") {
+            for k in keys {
+                if props.contains_key(k) {
+                    continue;
+                }
+                if !from.contains_key(k) {
+                    order.push(k.clone());
+                }
+                append_distinct(from.entry(k.clone()).or_default(), bp[k].clone());
+            }
+        }
+        let br: &[Value] = match b.get("required") {
+            Some(Value::Array(a)) => a.as_slice(),
+            _ => &[],
+        };
+        if i == 0 {
+            common.extend(br.iter().cloned());
+            continue;
+        }
+        common.retain(|r| br.contains(r));
+    }
+    for k in order {
+        let vs = from.remove(&k).unwrap_or_default();
+        let v = if vs.len() == 1 {
+            vs.into_iter().next().unwrap_or(Value::Null)
+        } else {
+            Value::Object(Map::from_iter([("anyOf".to_string(), Value::Array(vs))]))
+        };
+        props.insert(k, v);
+    }
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut merged: Vec<Value> = Vec::new();
+    for r in required.iter().chain(common.iter()) {
+        if let Some(name) = r.as_str() {
+            if !seen.insert(name.to_string()) {
+                continue;
+            }
+        }
+        merged.push(r.clone());
+    }
+    ps.insert("type".to_string(), Value::String("object".to_string()));
+    ps.insert("properties".to_string(), Value::Object(props));
+    if merged.is_empty() {
+        ps.remove("required");
+    } else {
+        ps.insert("required".to_string(), Value::Array(merged));
+    }
+    true
+}
+
 /// Mistral 一条 Chat 请求最多收几张图。
 ///
 /// 超过就回 400 `Total number of images exceeds the maximum allowed of 20.`
@@ -3890,5 +4077,197 @@ mod tests {
         assert_eq!(p["model"], json!("m"));
         assert_eq!(p["temperature"], json!(0.3));
         assert_eq!(p["messages"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_root_any_of_of_objects_is_folded_into_one_object() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "automation_update",
+            "parameters": {"anyOf": [
+                {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]},
+                {"type": "object", "properties": {"b": {"type": "integer"}}, "required": ["b"]}
+            ]}
+        }}]});
+        assert!(object_roots(&mut p));
+        let ps = &p["tools"][0]["function"]["parameters"];
+        assert_eq!(ps["type"], json!("object"));
+        assert_eq!(ps["properties"]["a"], json!({"type": "string"}));
+        assert_eq!(ps["properties"]["b"], json!({"type": "integer"}));
+        // 两个分支没有共同的必填字段。
+        assert_eq!(ps.get("required"), None);
+        assert_eq!(ps.get("anyOf"), None);
+        // 再跑一遍：已经是 object 根且没有 union，不动。
+        let again = p.clone();
+        assert!(!object_roots(&mut p));
+        assert_eq!(p, again);
+    }
+
+    #[test]
+    fn a_field_every_branch_requires_stays_required() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"oneOf": [
+                {"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x", "k"]},
+                {"type": "object", "properties": {"y": {"type": "string"}}, "required": ["y", "k"]}
+            ]}
+        }}]});
+        assert!(object_roots(&mut p));
+        let ps = &p["tools"][0]["function"]["parameters"];
+        assert_eq!(ps["required"], json!(["k"]));
+        assert_eq!(ps["properties"]["x"], json!({"type": "string"}));
+        assert_eq!(ps["properties"]["y"], json!({"type": "string"}));
+    }
+
+    #[test]
+    fn all_of_branches_are_all_merged() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"allOf": [
+                {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]},
+                {"type": "object", "properties": {"b": {"type": "boolean"}}, "required": ["b"]}
+            ]}
+        }}]});
+        assert!(object_roots(&mut p));
+        let ps = &p["tools"][0]["function"]["parameters"];
+        assert_eq!(ps["properties"]["a"], json!({"type": "string"}));
+        assert_eq!(ps["properties"]["b"], json!({"type": "boolean"}));
+        assert_eq!(ps["required"], json!(["a", "b"]));
+        assert_eq!(ps.get("allOf"), None);
+    }
+
+    #[test]
+    fn a_field_the_branches_give_different_schemas_takes_any_of_them() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"anyOf": [
+                {"type": "object", "properties": {"v": {"type": "string"}}},
+                {"type": "object", "properties": {"v": {"type": "integer"}}}
+            ]}
+        }}]});
+        assert!(object_roots(&mut p));
+        let ps = &p["tools"][0]["function"]["parameters"];
+        assert_eq!(
+            ps["properties"]["v"]["anyOf"],
+            json!([{"type": "string"}, {"type": "integer"}])
+        );
+    }
+
+    #[test]
+    fn a_schema_already_an_object_without_a_union_is_left_alone() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}
+        }}]});
+        let before = p.clone();
+        assert!(!object_roots(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn a_root_without_a_type_gains_one() {
+        // 没有 type、只有 properties 的 schema 也算 union 以外要补 type 的情形吗？上游只在
+        // 有 union 或 type 不是 object 时才动；这里没有 union 且 type 缺失 —— 上游会补。
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"properties": {"a": {"type": "string"}}}
+        }}]});
+        assert!(object_roots(&mut p));
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"]["type"],
+            json!("object")
+        );
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"]["properties"]["a"],
+            json!({"type": "string"})
+        );
+    }
+
+    #[test]
+    fn branches_that_are_not_objects_are_left_out() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"anyOf": [
+                {"type": "string"},
+                {"type": "object", "properties": {"a": {"type": "string"}}}
+            ]}
+        }}]});
+        assert!(object_roots(&mut p));
+        let ps = &p["tools"][0]["function"]["parameters"];
+        assert_eq!(ps["type"], json!("object"));
+        assert_eq!(ps["properties"]["a"], json!({"type": "string"}));
+        assert!(ps.get("anyOf").is_none());
+    }
+
+    #[test]
+    fn a_local_ref_branch_is_read_from_the_defs() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {
+                "anyOf": [{"$ref": "#/$defs/a"}],
+                "$defs": {"a": {"type": "object", "properties": {"deep": {"type": "string"}}}}
+            }
+        }}]});
+        assert!(object_roots(&mut p));
+        let ps = &p["tools"][0]["function"]["parameters"];
+        assert_eq!(ps["type"], json!("object"));
+        assert_eq!(ps["properties"]["deep"], json!({"type": "string"}));
+    }
+
+    #[test]
+    fn nested_unions_are_folded_first_so_their_fields_survive() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"anyOf": [
+                {"anyOf": [
+                    {"type": "object", "properties": {"inner": {"type": "string"}}}
+                ]},
+                {"type": "object", "properties": {"outer": {"type": "boolean"}}}
+            ]}
+        }}]});
+        assert!(object_roots(&mut p));
+        let ps = &p["tools"][0]["function"]["parameters"];
+        assert_eq!(ps["properties"]["inner"], json!({"type": "string"}));
+        assert_eq!(ps["properties"]["outer"], json!({"type": "boolean"}));
+    }
+
+    #[test]
+    fn tools_of_other_shapes_and_bodies_without_tools_are_left_alone() {
+        // Anthropic 的 input_schema、平铺的 name、非对象工具都不碰。
+        let mut p = json!({"tools": [
+            {"name": "flat", "input_schema": {"anyOf": [{"type": "object"}]}},
+            "not a tool",
+            {"type": "function", "function": {"name": "ok", "parameters": {"type": "object"}}}
+        ]});
+        let before = p.clone();
+        assert!(!object_roots(&mut p));
+        assert_eq!(p, before);
+        // 没有 tools / tools 不是数组 / 不是对象体。
+        let mut no_tools = json!({"model": "m"});
+        assert!(!object_roots(&mut no_tools));
+        let mut bad = json!({"tools": "none"});
+        assert!(!object_roots(&mut bad));
+        let mut arr = json!([1, 2]);
+        assert!(!object_roots(&mut arr));
+    }
+
+    #[test]
+    fn only_the_tools_that_have_a_union_are_rewritten() {
+        let mut p = json!({"tools": [
+            {"type": "function", "function": {"name": "plain", "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}}},
+            {"type": "function", "function": {"name": "unioned", "parameters": {"anyOf": [{"type": "object", "properties": {"b": {"type": "string"}}}]}}}
+        ]});
+        assert!(object_roots(&mut p));
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"]["properties"]["a"],
+            json!({"type": "string"})
+        );
+        assert_eq!(
+            p["tools"][1]["function"]["parameters"]["type"],
+            json!("object")
+        );
+        assert_eq!(
+            p["tools"][1]["function"]["parameters"]["properties"]["b"],
+            json!({"type": "string"})
+        );
     }
 }
