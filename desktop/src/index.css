@@ -1838,6 +1838,29 @@ label:has(> input.sr-only:focus-visible) > input.sr-only:focus-visible {
   }
 }
 
+/* §4.219：`role="button"` 的元素没有按下反馈。
+ *
+ * 上面那条只把 `translate` 收回 0 —— 它抵消的是 §4.120 那条
+ * `.apple-card:hover { translate: 0 -4px }`。但全站 9 张可点 StatCard
+ * （首页 5 张 106×102 + 账号运维 4 张 289×100）的上浮其实来自组件里的
+ * Tailwind 工具类 `hover:-translate-y-0.5`，走的是 `transform` 而不是
+ * `translate` longhand，所以 `translate: 0 0` 对它们一点作用都没有：
+ * 指针按下去，卡片既不缩也不落，和悬停时一模一样。
+ *
+ * 而 §4.167 给全站 `<button>` 铺的那条 `scale: 0.97`（L454-457）在
+ * `:where()` 里只写了 `button` 标签，`[role='button']` 的 DIV 不在其中
+ * —— 焦点环那边（L1782）是写了的，按下缩放这边漏了。
+ *
+ * 这里补一条同构规则，但缩得更克制：0.985 而不是 0.97。理由和 `.rg-no-press`
+ * 存在的原因一致 —— 卡片面积大，0.97 会让数值、标签、色条整块跟着缩 3%
+ * （289px 宽就是 8.7px），读起来像「整块在抖」；0.985 在 106px 卡上是
+ * 1.6px、289px 卡上是 4.3px，够看出「按下去了」又不会晃眼。四态门控与
+ * L454 完全对齐（省电 / 减少动效时不缩），`[aria-disabled='true']` 跳过。 */
+html[data-fx='on']:not([data-power-save='1']):not([data-reduce-motion='1'])
+  :where([role='button']:not([aria-disabled='true']):not(.rg-no-press)):active {
+  scale: 0.985;
+}
+
 /* 输入框聚焦时轻微抬起，暗示"正在编辑" */
 input:not([type='checkbox']):not([type='radio']):focus,
 select:focus,
