@@ -28373,6 +28373,138 @@ chkbt BACKTICK 277 ... issues 3
 
 另一个记录点：**「有守护」不等于「守护对了属性」**。这里四态选择器写得整整齐齐，一眼看过去像已经照顾到了；但它们管的是 `animation`，而这层真正会动的三处全是 `transition`。查引脚时按「属性名」逐个对照，比按「状态名」扫一遍更可靠。
 
+### 4.225 玻璃模式把材质层全清了 —— 开玻璃反而更平，backdrop-filter 白耗 GPU
+
+玻璃拟态开关（`data-glass='1'`）打开后，界面**比不开时更平**。这不是观感问题，是材质层被一次性清零。
+
+#### 4.225.1 四件事实测
+
+在「运行概览」页手动切 `document.documentElement.dataset.glass`，量每一层的 `background-image`：
+
+```
+                       cards  cards-with-bg-image  heads  heads-with-bg-image  #root
+  data-glass='0'        14          14/14           13         13/13          gradient
+  data-glass='1'        14           0/14           13          0/13            none
+```
+
+14 张卡、13 条头部带、整个画布的 `#root` 环境光 —— **全部变成 `none`**。
+
+原因有两层，叠在一起：
+
+1. `index.css` 里 glass 卡片那条简写 `background: rgb(var(--c-surface) / 0.76)` 是**全文件唯一会重置 `background-image` 的地方**；
+2. 全站材质层一律写成 `html:not([data-glass='1']) …` 排除：§4.73 卡片顶光、§4.115 StatCard 六色角落注色（12 条）、§4.141 头部带 accent 冷调、§4.74 画布两层 radial 环境光。
+
+于是「开玻璃」= 把全站唯一那点材质细节删干净，只留一层半透明平色。
+
+#### 4.225.2 为什么「叠光会发灰」这条原始判断是错的
+
+清掉环境光的那条规则上写着理由：
+
+> 玻璃本身就有模糊底，再叠光会发灰。
+
+这条把几何关系说反了。**环境光在卡片背后，不是叠在卡面上。**卡片 76% 不透明，恰好透出背后 24% —— 那 24% 的环境光梯度正是毛玻璃该有的取样内容。把环境光删掉，`backdrop-filter: blur(14px)` 面对的就是一块纯常量底色（graphite 下 `rgb(232,234,239)`），**对常量做模糊在数学上恒等**。
+
+代价是真实的：14 张卡各自起一次 backdrop 采样 + blur pass，视觉收益为 0。这是「优化功耗」的直接命中项 —— 这个开关的描述自己都写着「GPU 开销较大，低配机器建议关闭」，而它开销最大的那条路径什么也没换来。
+
+#### 4.225.3 改动一：`#root` 玻璃态保留并略强化环境光
+
+```css
+html[data-glass='1'] #root {
+  background-image:
+    radial-gradient(1100px 640px at 14% -10%, rgb(var(--c-accent) / 0.11), transparent 62%),
+    radial-gradient(900px 560px at 100% 112%, rgb(var(--c-accent) / 0.085), transparent 60%);
+}
+```
+
+档位关系：非玻璃 `0.085 / 0.065`，暗色 `0.1 / 0.07`，玻璃 `0.11 / 0.085`。玻璃取最高一档是有理由的 —— 它要多穿透一层 0.76 的半透明面，源头不够亮透出来就看不见。同特异性后置覆盖，八套主题统一走 `0.11 / 0.085`。
+
+#### 4.225.4 改动二：镜面高光并进同一处简写
+
+```css
+html[data-glass='1'] .apple-card {
+  background: linear-gradient(180deg, rgb(255 255 255 / 0.42) 0%, rgb(255 255 255 / 0) 40%),
+              rgb(var(--c-surface) / 0.76);
+  backdrop-filter: blur(14px) saturate(150%);
+}
+html.dark[data-glass='1'] .apple-card {
+  background: linear-gradient(180deg, rgb(255 255 255 / 0.075) 0%, rgb(255 255 255 / 0) 44%),
+              rgb(var(--c-surface) / 0.76);
+}
+```
+
+为什么必须并进**同一处简写**而不是另起一条 `background-image`：这条简写是全文件唯一会重置 `background-image` 的声明，分开写就会打架（简写后置就把长写抹掉，长写后置又要抬特异性）。并进来之后既不用争顺序，也不必给 §4.73 那批 `:not([data-glass='1'])` 排除规则开后门。
+
+亮度：亮色 `0.42`，不是不透明卡用的 `0.55`。卡底下已经透出 24% 环境光，再压 `0.55` 会糊成一张白片。暗色 `0.075`，44% 渐隐。
+
+#### 4.225.5 改动三：头部带回归，但要降档
+
+改动一和二落盘后，卡片和画布都回来了，**头部带还是 0/13**。`.rg-mhead` 的基础规则同样被 `html:not([data-glass='1'])` 排除，标题直接浮在模糊层上，缺少分区感。
+
+但也不能把基础规则原样搬过来 —— 基础规则是「`elevated` 白带 0.7 + accent 冷调 0.085」，而玻璃卡自己已经带镜面高光，0.7 的白叠上去会糊成一片无特征的 smear。
+
+```css
+html[data-glass='1'] .apple-card > .rg-mhead {
+  background-image: linear-gradient(180deg, rgb(var(--c-accent) / 0.075) 0%, rgb(var(--c-accent) / 0.01) 100%);
+  border-bottom-color: rgb(var(--c-accent) / 0.14);
+}
+```
+
+只留 accent 冷调，且三处降档：`0.085 → 0.075`、渐隐终点 `0.012 → 0.01`、底边 hairline `0.16 → 0.14`。理由统一：**玻璃底比白卡亮**，同样数值落在更亮的底上会显脏。特异性 `(2,2,1)` 高于基础规则的 `(1,2,1)`，同位后置，稳定生效。
+
+#### 4.225.6 八套主题验收 + 真实取色对比度
+
+`reload({ignoreCache: true})` 两次后，逐主题切 `data-theme`（暗色四主题额外加 `dark` 类），各等 130ms：
+
+```
+theme      dark  rootBg  cardsImg  headsImg  cardBg
+porcelain  n     grad    14/14     13/13     rgba(255,255,255,0.76)
+graphite   n     grad    14/14     13/13     rgba(249,250,251,0.76)
+obsidian   y     grad    14/14     13/13     rgba(22,22,26,0.76)
+midnight   y     grad    14/14     13/13     rgba(16,26,48,0.76)
+forest     y     grad    14/14     13/13     rgba(15,36,28,0.76)
+sakura     n     grad    14/14     13/13     rgba(255,255,255,0.76)
+sand       n     grad    14/14     13/13     rgba(255,253,248,0.76)
+nord       y     grad    14/14     13/13     rgba(59,66,82,0.76)
+```
+
+八张截图肉眼确认：暗色四主题不再发灰、亮色四主题不糊白；sakura 偏粉、sand 偏暖、forest 偏绿，各随自身 accent。
+
+对比度用**截图真实取色**，不用合成算法（四个采样点取对 muted 最不利者）：
+
+```
+theme      最不利卡面取样         ink对比   muted对比
+porcelain  (251,251,253)        17.14     5.51
+graphite   (246,246,248)        16.41     5.92
+obsidian   (19,20,24)           16.75     7.18
+midnight   (12,23,41)           15.27     7.00
+forest     (15,32,26)           14.90     7.06
+sakura     (254,250,251)        16.16     5.97
+sand       (249,248,243)        14.95     5.76
+nord       (56,63,79)            9.15     6.58
+```
+
+ink ≥ 9.15:1、muted ≥ 5.51:1，八套全过 AA。
+
+**这里有个方法论教训**：用「0.76 surface 叠 canvas+0.11 accent 再叠满 0.42 镜面高光」的纯合成算式会算出 obsidian muted 只有 3.76 的告警 —— 它把 accent 光当成对该点 100% 覆盖，而实际渲染里 accent 只在渐变边缘贡献少量。**半透明叠加后的对比度以渲染像素为准，合成算式只能用来排除明显不可行的配色。**
+
+#### 4.225.7 门禁
+
+```
+npx tsc --noEmit   exit 0
+chkcss.py          3321 行 / 162985 B / braces 303=303 / unclosed 0 / max depth>3 行 0
+                   （4 条 sec 4.141 提示是历史注释命中，非 issues）
+chkbt.py           css block 77 .. 1024   issues 0   1997 行（未动 Overview.tsx）
+npm run build      8.24s
+                   CSS index-C3VVIzf7.css 102.54 kB（gzip 18.61，旧 index-Bj_5MCxO.css 102.03）
+                   JS  index-DW0nLMpU.js 421.36 kB（gzip 132.07）
+                   grid grid-DF1d5gB5.js 211.66 / charts charts-MsGQ6f4i.js 449.09
+                   icons icons-CSwAANmv.js 42.51 / react 0.06
+```
+
+`index.css` 从 3257 行 / 158745 B 变为 3321 行 / 162985 B。零几何变化、零时长变化，改的全是 `background-image` 与 `border-bottom-color`。
+
+收尾把 `data-glass` 还原 `'0'`、`data-theme` 还原 `graphite`、去掉 `dark` 类后 reload，页面回到干净状态。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
