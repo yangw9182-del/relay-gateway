@@ -34488,6 +34488,156 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
 
 与最近几节的接续：§4.254 归一 `role`、§4.255/§4.256 按厂商归拢思考字段、§4.257 删掉 Ollama 的顶层 `options`、本节删掉没有工具时无意义的 `tools`/`tool_choice`/`parallel_tool_calls` —— 四节都在 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律。
 
+### 4.259 magpie mistral_images 超过二十张图时一次删十张（chat::mistral_image_limit）—— 长截图会话不再被 20 张上限卡死
+
+#### 4.259.1 本轮范围与结论
+
+Mistral 对单请求的图像数量有硬上限 20 张，超过就回 400 `Total number of images exceeds the maximum allowed of 20.`。截图密集的会话一旦越过二十张，之后每一轮都会被同一个上限拒绝，会话彻底走不动——压缩也救不了，因为压缩请求本身也带图。
+
+本轮把 magpie `internal/gateway/mistral_images.go`（pin `7eb2342`，3074 B）的 `mistralImageLimit` 移植成 `chat::mistral_image_limit`：数完 `messages[].content[]` 里 `type:"image_url"` 的 part，超过 20 就取**最老的**若干张换成一行中性说明 `[An earlier image is left out in this request.]`。
+
+| 场景 | 旧行为 | 新行为 |
+|---|---|---|
+| 图像 ≤ 20 张 | 原样 | 原样（`false`，零字节） |
+| 21 张 | 400 | 换掉 10 张（剩 11 张图 + 10 条说明） |
+| 30 张 | 400 | 换掉 10 张（剩 20 张） |
+| 40 张 | 400 | 换掉 20 张（剩 20 张） |
+| `content` 是字符串 | 原样 | 原样（不数、不动） |
+| part 的 `type` 不是字符串（缺键 / `3` / 对象） | 原样 | 该 part 不计入图像数，也不被替换 |
+| 无 `messages` / 非对象 / `messages` 非数组 | 原样 | 原样（`false`） |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs`：`pub const MISTRAL_MAX_IMAGES` / `MISTRAL_IMAGE_STEP` / `MISTRAL_IMAGES_LEFT`、`pub fn mistral_image_limit(&mut Value) -> bool` + 8 个单测 |
+| 挂点 | `crates/gw-api/src/relay.rs` 的 `normalize_wire_payload`：`Wire::Chat` 分支在 `mistral_thinking`（§4.256）之后、`without_ollama_options`（§4.257）之前，复用 `chat::mistral_model` 门控 |
+| 依赖 | 无新增（纯 `serde_json`，`Cargo.toml` / `Cargo.lock` 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 142 → **150**）；clippy 零新 warning；`rustfmt --check chat.rs` RC=0 |
+
+**为什么一次删十张而不是删一张**：这是本条与「按需剔除最老图」这类朴素做法的关键差别。删一张后剩下的前缀与「刚好在 20 张以内并成功答过」的那次请求不同，上游的前缀缓存（DeepSeek / Anthropic / OpenAI / Gemini 都有，Mistral 也有 prefix cache）就命中不了；而按 10 张一步删，说明 part 落在一个固定的位置集合上，腾出的空间足够后续几轮增长，不必每轮都改前缀。上游注释写的就是这个理由，本地照搬。
+
+#### 4.259.2 契约一：三个常量
+
+```rust
+pub const MISTRAL_MAX_IMAGES: usize = 20;
+pub const MISTRAL_IMAGE_STEP: usize = 10;
+pub const MISTRAL_IMAGES_LEFT: &str = "[An earlier image is left out in this request.]";
+```
+
+- `MISTRAL_MAX_IMAGES = 20` 对齐厂商文档里的 `maximum allowed of 20`，也是上游 `mistralMaxImages`；
+- `MISTRAL_IMAGE_STEP = 10` 是上游 `mistralImageStep`，一次让出的张数，等于单次上限的一半——既腾出足够余量，又不会把还需要的图删掉；
+- `MISTRAL_IMAGES_LEFT` 是上游 `mistralImagesLeft`，措辞刻意中性：不提网关、不提厂商、不说「太大」，只说这张更早的图本次被省掉了。用「is left out in this request」而不是「was removed」，是因为模型看到这句话时该图确实不在本次请求里。
+
+#### 4.259.3 契约二：`mistral_image_limit` 的主体
+
+```rust
+pub fn mistral_image_limit(payload: &mut Value) -> bool
+```
+
+1. `payload.as_object_mut()` 失败 → `false`；
+2. `messages` 缺失 / 不是 `Value::Array` → `false`；
+3. 遍历 `(i, m)`：`m.as_object()` 失败 → 跳过；`m["content"]` 不是 `Value::Array(parts)` → 跳过；`(j, p)` 里 `p.as_object()?.get("type")?.as_str() == Some("image_url")` → `slots.push((i, j))`；
+4. `slots.len() <= MISTRAL_MAX_IMAGES` → `false`（**此时还没写过任何字节**）；
+5. `over = slots.len() - MISTRAL_MAX_IMAGES`，`drop = over.div_ceil(MISTRAL_IMAGE_STEP) * MISTRAL_IMAGE_STEP`；
+6. `text = json!({"type": "text", "text": MISTRAL_IMAGES_LEFT})`；
+7. 按 `slots` 顺序取前 `drop.min(slots.len())` 个 `(i, j)`，把 `msgs[i]["content"][j]` 整体替换成 `text.clone()`；
+8. `true`。
+
+`slots` 的顺序就是扫描顺序，也就等于「消息从早到晚、消息内 part 从左到右」，所以前 `drop` 个天然是最老的。第 7 步的 `j < parts.len()` 判断只是防御（`slots` 是从同一份数组扫出来的，理论上不会越界），写成 `if let Some(slot) = parts.get_mut(j)` 即可。
+
+#### 4.259.4 与同族函数的关系
+
+| 本文件已有函数 | 是否相关 | 行为边界 |
+|---|---|---|
+| `mistral_model`（§4.256） | **门控** | 认 `mistral` / `ministral` / `magistral` / `codestral` / `pixtral`；非 Mistral 家族一律不进本条 |
+| `mistral_thinking`（§4.256） | 同轮先跑 | 把 `reasoning*` 搬成 typed thinking part；它可能**往 content 前插 part**，但那不影响本条的 `type:"image_url"` 计数 |
+| `without_ollama_options`（§4.257） | 同轮后跑 | 只删顶层 `options`；与本条字段不重叠 |
+| `without_empty_tools`（§4.258） | 同轮后跑 | 只删空的 `tools` 与旁边的 `tool_choice`；与本条不重叠 |
+| `bodycap::collect_images` / `without_old_images`（§4.239） | 不同层 | 那是**字节上限**驱动的历史图剔除（全局字节预算，跨协议，按 `cap_room` 拟合）；本条是**厂商张数上限**驱动的剔除（只 Mistral、只数张数、固定 20）。两者都改 `image_url` part，但触发条件、目标、替换文案都不同，互不替代 |
+
+顺序上的唯一约束：**必须在 `mistral_thinking` 之后**。`mistral_thinking` 会把 content 从字符串变成数组（或往已有数组前插 thinking part），若本条先跑就看不到那些还藏在字符串里的图——不过字符串 content 里本来也不会有 `image_url` part，所以这个约束严格说是「无所谓」，但保持与上游 `mistralThinking` → `mistralImageLimit` 的相邻顺序，便于对照。
+
+#### 4.259.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 只数 `type == "image_url"` | `as_str() == Some("image_url")` | 上游用 gjson 的 `part.Get("type").String() == "image_url"`；`type` 非字符串时 gjson 也返回空串不等，Rust 的 `as_str()` 同理 |
+| 说明是 text part 而非删掉 | 整 part 换成 `{"type":"text","text":…}` | 保留 part 数量与位置，后面 part 的索引不变；模型也能读到「这里原本有张图」 |
+| 替换而非重排 | 原地 `parts[j] = text` | 上游只重编码 touched 的消息，其余字节原样；本地在 `Value` 层原地改，语义一致 |
+| 一次删到 10 的整数倍 | `over.div_ceil(10) * 10` | 见 4.259.1 的前缀缓存说明 |
+| 不新增依赖 | 纯 `serde_json` | 无编解码、无哈希 |
+
+#### 4.259.6 接入点与出口分发
+
+`crates/gw-api/src/relay.rs` 的 `normalize_wire_payload` 的 `Wire::Chat` 分支现在是这样（节选相邻三步）：
+
+```rust
+if asked_model.as_deref().is_some_and(chat::mistral_model) && chat::mistral_thinking(&mut v) {
+    tracing::info!("已把 Chat 请求里的思考改成 Mistral 的 typed thinking part（§4.256）");
+}
+if asked_model.as_deref().is_some_and(chat::mistral_model) && chat::mistral_image_limit(&mut v) {
+    tracing::info!("已把 Chat 请求里超过 Mistral 上限的最老的图换成了文本说明（§4.259）");
+}
+if chat::without_ollama_options(&mut v) { … §4.257 }
+if chat::without_empty_tools(&mut v) { … §4.258 }
+```
+
+**为什么在这一层**：`relay_any` 后面有重编码（插 `model` / `extra_body_for`），但 `cap_body` 缓存命中会**绕过**它；放在 `normalize_wire_payload` 里，命中缓存的请求也会被修。
+
+**为什么带 `mistral_model` 门控**：非 Mistral 上游对张数没有 20 的限制（OpenAI 上限 500，Anthropic 100，Gemini 3600），无条件删图会平白丢信息。上游也正是把它放在 `VendorPreset()=="mistral" || VendorHost()=="api.mistral.ai"` 的分支里。
+
+**覆盖范围**：凡经 `normalize_wire_payload(Wire::Chat, …)` 的 Chat 入口都被覆盖（`chat_completions` / `global_chat` / `responses` / `messages` / `legacy_completions` / `gemini` 等）。**不经过**该函数的 `relay_passthrough*` 原样转发路径不享受本条——与 §4.242 起各节同样边界。
+
+**出口侧不需要改动**：只是请求体在 `Value` 层被改，后面照旧选号、转发、编码。
+
+#### 4.259.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0 (57.02s)
+cargo test --workspace (CARGO_INCREMENTAL=0)                   RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 150（142 + 8），0 failed
+cargo clippy -p gw-protocol -p gw-api --all-targets            CLIPPY_DONE（新代码零命中）
+rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs  FMT=0
+```
+
+8 个单测（追加在 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `images_past_the_mistral_limit_go_ten_at_a_time` | 21 张 → 11 图 + 10 说明；前 10 是说明、第 11 个还是图；再跑一次 `false` 且不变 |
+| `a_request_at_the_limit_is_left_alone` | 20 张 → `false`，`Value` 一字不动 |
+| `thirty_and_forty_images_drop_ten_and_twenty` | 30 → 20 图 + 10 说明；40 → 20 图 + 20 说明 |
+| `the_oldest_images_across_messages_go_first` | 2 图不动；22 图跨两条消息时更早消息里的先被换（剩 12 图 + 10 说明） |
+| `string_content_and_other_parts_are_left_alone` | `content` 是字符串 / 只有 text part → `false` |
+| `a_part_without_a_string_type_is_not_an_image` | `type: 3` 与缺 `type` 的 `image_url` part 不计数、不被替换 |
+| `bodies_without_messages_are_left_alone_for_mistral_images` | 数组体 / 无 `messages` / `messages` 是字符串 / `messages: []` |
+| `only_mistral_models_ask_for_the_image_limit` | 7 个 Mistral 家族名 `true`；`gpt-4o` / `claude-*` / `deepseek-chat` / `gemini-*` / 空串 `false` |
+
+改动文件清单（2 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/chat.rs` | LF | **126425 B → 137392 B，3174 → 3451 行**：在 `without_empty_tools` 之后、`#[cfg(test)]` 之前新增三个常量、`mistral_image_limit` 与 8 测；已 rustfmt |
+| `crates/gw-api/src/relay.rs` | LF | **110559 B → 111274 B，2544 → 2553 行**：`normalize_wire_payload` Chat 分支在 `mistral_thinking` 之后加 3 行中文注释 + `mistral_image_limit` 调用 |
+
+#### 4.259.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（五条）：
+
+1. **≤ 20 张不动**：第 4 步先判 `slots.len() <= 20` 就返回 `false`，此时一个 part 都没写过。
+2. **非 Mistral 模型不动**：`mistral_model` 门控在最外层，`asked_model` 为 `None`（取不到 model 也取不到 `model_hint`）时 `is_some_and` 为 false，整条跳过。
+3. **字符串 content 不动**：`o.get("content")` 不是数组即 `continue`，这类消息既不计数也不被改。
+4. **`type` 非字符串的 part 不参与**：既不进 `slots`，也不会被替换——即使它确实带着 `image_url` 键。
+5. **无消息结构不动**：非对象体 / 无 `messages` / `messages` 非数组 / 空 `messages` 全部 `false`。
+
+**已知取舍**（三项）：
+
+- **只覆盖 `normalize_wire_payload` 的 Chat 分支**：`relay_passthrough*` 原样转发路径不改 body，这类请求仍可能撞 20 张上限——与 §4.242 起各节同样的边界。
+- **门控靠模型名而非厂商配置**：上游用 `VendorPreset()=="mistral" || VendorHost()=="api.mistral.ai"`，本地 `Group` 没有厂商预设层（只有 `base_url` / `request_url`），因此退化成看请求里的 `model`（或 `model_hint`）是否落在 Mistral 家族名上。第三方中转把 Mistral 模型改名成 `gpt-4o` 这类时本条不会触发，属于已知的不覆盖面。
+- **只处理 `image_url` part**：Anthropic 的 `source.data`、Gemini 的 `inlineData` 形状不在本条范围（那是 §4.249 的 base64 改写所覆盖的字段，张数限制另论）。上游 `mistralImageLimit` 同样只认 `image_url`。
+
+与最近几节的接续：§4.256 管「Mistral 不认 `reasoning*`，改成 typed thinking part」、§4.259 管「Mistral 只认 20 张图」——两节都挂在同一个 `mistral_model` 门控之后，一前一后；再往前 §4.242 / §4.247 / §4.248 / §4.250 / §4.251 / §4.252 / §4.253 管 Chat 请求里各种「怪形状」，§4.254 / §4.255 / §4.257 / §4.258 管顶层与角色层的小修补。它们共享同一条纪律：**没命中就写零字节、返回 false**。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
