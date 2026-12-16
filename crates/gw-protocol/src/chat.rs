@@ -1294,6 +1294,84 @@ pub fn kimi_model(model: &str) -> bool {
     m.contains("kimi") || m.contains("moonshot")
 }
 
+/// 这个模型名是不是 Mistral 家的（`mistral` / `ministral` /
+/// `magistral` / `codestral` 都含同一个词根，不分大小写，可带厂商前缀）。
+///
+/// 用于给 [`mistral_thinking`] 定门：只有 Mistral 不认
+/// `reasoning_content` / `reasoning` / `reasoning_text` / `reasoning_details`（它会回
+/// 422 `extra_forbidden`）而只认 typed thinking part。
+pub fn mistral_model(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    m.contains("mistral")
+        || m.contains("ministral")
+        || m.contains("magistral")
+        || m.contains("codestral")
+        || m.contains("pixtral")
+}
+
+/// 把 Chat 请求里 assistant 轮的思考从几个 reasoning 字段改成 Mistral
+/// 自己的 typed thinking part（就地改，返回是否动过）。
+///
+/// 移植 magpie `internal/gateway/chattidy.go` 的 `mistralThinking`：Mistral 对
+/// `reasoning_content` / `reasoning` / `reasoning_text` / `reasoning_details` 四个字段
+/// 一律回 422 `extra_forbidden`（#494），只认 shape 为
+/// `{"type":"thinking","thinking":[{"type":"text","text":…}]}` 的 part。把思考
+/// 放进这个 part 并插在 content 之前，思考就能留在上下文里。
+///
+/// 对每条带任一 reasoning 字段的消息：先取出思考（[`reasoning_text`]），
+/// 四个字段全部删掉；若思考为空（只有空白也算）或角色不是
+/// `assistant`，到此为止（只剩删字段）；否则把思考 part 放在 content 之前：
+/// content 是非空字符串就变成一个 text part，是列表就原样接在后面，
+/// 其它情况（null、缺失、空串）则 content 只剩思考 part。
+pub fn mistral_thinking(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    let Some(Value::Array(msgs)) = obj.get_mut("messages") else {
+        return false;
+    };
+    let mut changed = false;
+    for m in msgs.iter_mut() {
+        let Some(o) = m.as_object_mut() else {
+            continue;
+        };
+        const FIELDS: [&str; 4] = [
+            "reasoning_content",
+            "reasoning",
+            "reasoning_text",
+            "reasoning_details",
+        ];
+        if !FIELDS.iter().any(|f| o.contains_key(*f)) {
+            continue;
+        }
+        let think = reasoning_text(o);
+        for f in FIELDS {
+            o.remove(f);
+        }
+        let role = o.get("role").and_then(Value::as_str);
+        let blank = think.as_deref().is_none_or(|t| t.trim().is_empty());
+        if blank || role != Some("assistant") {
+            changed = true;
+            continue;
+        }
+        let text = think.unwrap_or_default();
+        let mut parts = vec![json!({
+            "type": "thinking",
+            "thinking": [{"type": "text", "text": text}]
+        })];
+        match o.get("content") {
+            Some(Value::Array(items)) => parts.extend(items.iter().cloned()),
+            Some(Value::String(s)) if !s.is_empty() => {
+                parts.push(json!({"type": "text", "text": s}));
+            }
+            _ => {}
+        }
+        o.insert("content".to_string(), Value::Array(parts));
+        changed = true;
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2705,6 +2783,129 @@ mod tests {
             "",
         ] {
             assert!(!kimi_model(m), "{m}");
+        }
+    }
+
+    #[test]
+    fn a_reasoning_content_becomes_a_typed_thinking_part() {
+        let mut p = json!({"messages": [
+            {"role": "assistant", "content": "the answer", "reasoning_content": "why"}
+        ]});
+        assert!(mistral_thinking(&mut p));
+        assert_eq!(
+            p["messages"][0]["content"],
+            json!([
+                {"type": "thinking", "thinking": [{"type": "text", "text": "why"}]},
+                {"type": "text", "text": "the answer"}
+            ])
+        );
+        assert!(p["messages"][0].get("reasoning_content").is_none());
+        // 再跑一遍：字段已没了，一字不动。
+        let again = p.clone();
+        assert!(!mistral_thinking(&mut p));
+        assert_eq!(p, again);
+    }
+
+    #[test]
+    fn a_content_list_keeps_its_parts_after_the_thinking() {
+        let mut p = json!({"messages": [
+            {"role": "assistant", "reasoning": "why",
+             "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}
+        ]});
+        assert!(mistral_thinking(&mut p));
+        let c = p["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(c.len(), 3);
+        assert_eq!(c[0]["type"], json!("thinking"));
+        assert_eq!(c[1]["text"], json!("a"));
+        assert_eq!(c[2]["text"], json!("b"));
+        assert!(p["messages"][0].get("reasoning").is_none());
+    }
+
+    #[test]
+    fn a_tool_call_turn_with_no_text_has_the_thinking_part_alone() {
+        let mut p = json!({"messages": [
+            {"role": "assistant", "content": null, "reasoning_content": "why",
+             "tool_calls": [{"id": "c1", "type": "function",
+                             "function": {"name": "f", "arguments": "{}"}}]}
+        ]});
+        assert!(mistral_thinking(&mut p));
+        let c = p["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0]["thinking"][0]["text"], json!("why"));
+        assert_eq!(p["messages"][0]["tool_calls"][0]["id"], json!("c1"));
+    }
+
+    #[test]
+    fn reasoning_details_are_folded_in_too() {
+        let mut p = json!({"messages": [
+            {"role": "assistant", "content": "",
+             "reasoning_details": [{"text": "step"}, {"summary": "two"}]}
+        ]});
+        assert!(mistral_thinking(&mut p));
+        let c = p["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0]["thinking"][0]["text"], json!("steptwo"));
+        assert!(p["messages"][0].get("reasoning_details").is_none());
+    }
+
+    #[test]
+    fn a_blank_thinking_only_loses_its_fields() {
+        let mut p = json!({"messages": [
+            {"role": "assistant", "content": "keep", "reasoning_content": "   "}
+        ]});
+        assert!(mistral_thinking(&mut p));
+        assert_eq!(p["messages"][0]["content"], json!("keep"));
+        assert!(p["messages"][0].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn a_non_assistant_turn_only_loses_its_fields() {
+        let mut p = json!({"messages": [
+            {"role": "user", "content": "hi", "reasoning_content": "stray"}
+        ]});
+        assert!(mistral_thinking(&mut p));
+        assert_eq!(p["messages"][0]["content"], json!("hi"));
+        assert!(p["messages"][0].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn messages_without_reasoning_are_left_alone() {
+        let mut p = json!({"messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "ok"}
+        ]});
+        let before = p.clone();
+        assert!(!mistral_thinking(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn bodies_without_messages_are_left_alone_for_mistral_thinking() {
+        let mut arr = json!([{"role": "assistant", "reasoning_content": "x"}]);
+        let a0 = arr.clone();
+        assert!(!mistral_thinking(&mut arr));
+        assert_eq!(arr, a0);
+        let mut no_msgs = json!({"model": "m", "reasoning_content": "x"});
+        let n0 = no_msgs.clone();
+        assert!(!mistral_thinking(&mut no_msgs));
+        assert_eq!(no_msgs, n0);
+    }
+
+    #[test]
+    fn only_mistral_models_ask_for_the_thinking_part() {
+        for m in [
+            "mistral-large-latest",
+            "Mistral-Small-3.2",
+            "ministral-8b",
+            "magistral-medium",
+            "codestral-2508",
+            "pixtral-12b",
+            "mistralai/mistral-nemo",
+        ] {
+            assert!(mistral_model(m), "{m}");
+        }
+        for m in ["gpt-5", "kimi-k2", "deepseek-chat", "claude-sonnet-4-5", ""] {
+            assert!(!mistral_model(m), "{m}");
         }
     }
 }

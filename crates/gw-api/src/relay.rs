@@ -526,15 +526,23 @@ fn normalize_wire_payload(
             // OpenRouter 形状带流式 index 的项），会拒整个请求；它只认
             // `reasoning_content`。只在模型名看得出是 Kimi 家的时候收拢，因为别的
             // 上游（自己收这个字段的 OpenRouter 一类）删它会丢信息。
-            let kimi_model = v
+            let asked_model = v
                 .get("model")
                 .and_then(Value::as_str)
                 .or(model_hint)
                 .map(str::to_string);
-            if kimi_model.as_deref().is_some_and(chat::kimi_model)
+            if asked_model.as_deref().is_some_and(chat::kimi_model)
                 && chat::reasoning_details_as_content(&mut v)
             {
                 tracing::info!("已把 Chat 请求里的 reasoning_details 收进 reasoning_content（§4.255）");
+            }
+            // §4.256：Mistral 对 reasoning_content / reasoning / reasoning_text / reasoning_details
+            // 一律回 422 extra_forbidden，只认 typed thinking part。把思考改成那个
+            // part 插在 content 之前，只在模型名看得出是 Mistral 家的时候做。
+            if asked_model.as_deref().is_some_and(chat::mistral_model)
+                && chat::mistral_thinking(&mut v)
+            {
+                tracing::info!("已把 Chat 请求里的思考改成 Mistral 的 typed thinking part（§4.256）");
             }
             Ok(v)
         }
