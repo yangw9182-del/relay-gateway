@@ -32676,6 +32676,153 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs FMT=0
 
 与最近几节的接续：§4.242 管「tools 形状不对就归一」，本节管「tool call 没 id 就补确定性 id」——两者同在 `normalize_wire_payload` 的 Chat 分支、同一份「没命中就不动」的纪律；§4.243/4.244 管上游失败与压缩熔断，§4.245/4.246 管请求路径的性能与内存上限。
 
+### 4.248 magpie chat_text_parts 纯文本 part 列表拼成字符串（chat::text_parts_as_string）—— 只接受字符串 content 的兼容服务端也能接住
+
+#### 4.248.1 本轮范围与结论
+
+OpenAI 的 Chat API 对文本来说两种 `content` 等价：一个字符串，或 `[{"type":"text","text":"…"}]` 这样的 part 列表。但厂商自己的 OpenAI 兼容服务端可能只接受字符串：Shanghai AI Lab 的 Intern discovery API（自定义 provider）对 DeepSeek Harness 发出的每条 user 消息都回一个 validation error（`Input should be a valid string`，238 条），而 pi-ai 把每条 user 消息都发成纯文本 part 列表，于是每一轮都全失败。
+
+本轮把 magpie `internal/gateway/chat_text_parts.go`（pin `7eb2342`，10123 B）里的 `textPartsAsString` 移植成 `chat::text_parts_as_string`：把「每个 part 都恰好只有 `type:"text"` 与 `text` 两个键」的 `content` 列表拼成它说的那个字符串，多个 part 之间用一个换行连接（与 vLLM chat template 的渲染一致）。
+
+| 场景 | 旧行为 | 新行为 |
+|---|---|---|
+| `content` 是字符串 | 原样 | 原样（`false`，一字不动） |
+| 纯文本 part 列表 | 原样 | 拼成 `text` 们用 `\n` 连接的字符串 |
+| 只有 1 个 part | 原样 | 拼成该 part 的 `text` |
+| 空列表 `[]` | 原样 | 原样（`false`） |
+| 列表里有 `image_url` / `file` / `thinking` / `cache_control` 等 | 原样 | **整条列表原样**（不拆不丢） |
+| part 缺 `type`、`type` 不是 `text`、`text` 不是字符串 | 原样 | 整条列表原样 |
+| 无 `messages` / 非对象 / `messages` 非数组 | 原样 | 原样（`false`） |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs`：`pub fn text_parts_as_string(payload: &mut Value) -> bool`、私有 `plain_text_parts(parts: &[Value]) -> Option<String>` + 8 个单测 |
+| 挂点 | `crates/gw-api/src/relay.rs` 的 `normalize_wire_payload`：`Wire::Chat` 分支在 `shape_tools`（§4.242）与 `call_ids`（§4.247）之后调用 |
+| 依赖 | 无新增（纯 `serde_json`，`Cargo.toml` / `Cargo.lock` 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 56 → **64**）；clippy 零 warning；`rustfmt --check chat.rs` RC=0 |
+
+**明确不移植**：同文件里的 `toolImagesFollowToolMessages`（把 Chat `role:"tool"` 消息的 `image_url` part 跨消息搬到其后 user 消息里，涉及 `movableToolImages` / `appendUserContent` / tool 名映射与三条英文说明文案）。它跨消息改写、复杂度高，本轮只做纯文本列表这一段；留待以后单独一节。
+
+#### 4.248.2 契约一：`plain_text_parts` 的形状判定
+
+```rust
+fn plain_text_parts(parts: &[Value]) -> Option<String>
+```
+
+- `parts` 为空 → `None`；
+- 每个 part 必须**是对象**、**键数恰好为 2**（`o.len() != 2` 即 `None`）；
+- `type` 必须是字符串且等于 `"text"`；
+- `text` 必须是字符串；
+- 全部通过 → `Some(texts.join("\n"))`。
+
+与上游 `plainTextParts` 一一对应：Go 里遍历每个 part 的成员、只认 `type` 与 `text`、任何第三个键都让 `isText` 变 false 并整条列表放弃；空列表（`len(texts)==0`）同样放弃。一个差异：Go 里「同时缺 `type` 或缺 `text`」走 `ok = isText && hasText` 也是 false，Rust 的 `o.len() != 2` + 两次 `?` 等价。
+
+#### 4.248.3 契约二：`text_parts_as_string` 的主体
+
+```rust
+pub fn text_parts_as_string(payload: &mut Value) -> bool
+```
+
+1. `payload.as_object_mut()` 失败 → `false`（不动，**不**像 `as_obj_mut` 那样把非对象改成 `{}`）；
+2. `messages` 缺失或不是 `Value::Array` → `false`（不动）；
+3. 逐条消息 `m.as_object_mut()`：
+   - `content` 必须是 `Value::Array(parts)`，否则 `continue`；长度 0 由 `plain_text_parts` 返回 `None` → 不动；
+   - `plain_text_parts(parts)` 为 `Some(joined)` → `o.insert("content", Value::String(joined))`，`changed = true`；
+   - 为 `None` → 这条消息一字不动；
+4. 返回 `changed`。
+
+注意第 3 步只借用不可变 `o.get("content")` 判定，判定通过才 `insert` 覆盖。
+
+#### 4.248.4 措辞与同轮新函数的边界对齐
+
+| 本文件已有函数 | 是否要求 | 行为差异 |
+|---|---|---|
+| `as_obj_mut`（L259） | 不用 | 它把非对象置成 `{}`，会改坏非法体；`text_parts_as_string` 用 `as_object_mut()` 返回 `Option` |
+| `shape_tools`（§4.242） | 同轮先跑 | 只改 `tools[]`；对 `messages[]` 不碰 |
+| `call_ids`（§4.247） | 同轮先跑 | 只改 `tool_calls[].id` 与 `tool_call_id`；对 `content` 不碰 |
+| `text_of`（L22） | 读出用 | 它把 `content` 列表读成文本给翻译层用；`text_parts_as_string` 是**改写请求体本身**，让只收字符串的上游能接住 |
+
+三条同级纪律：全部是 `&mut Value -> bool`、无相关输入返回 `false` 且不写任何字段、在 `normalize_wire_payload` 的 Chat 分支里按顺序调用。
+
+#### 4.248.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 只拼「纯」文本列表 | 键数必须恰为 2 且 `type=="text"` | 带 image/file/thinking/cache_control 的列表混入字符串会丢信息，整条保持原样才是上游语义 |
+| 连接符用 `\n` | `texts.join("\n")` | 与 vLLM chat template 渲染列表的方式一致；上游同理 |
+| 空列表不动 | `parts.is_empty() → None` | 上游 `len(texts)==0 → false` |
+| 单 part 不加换行 | `join` 对 1 个元素就是它本身 | 同上 |
+| 不新建 `Cargo.toml` 依赖 | 纯 `serde_json` | 无哈希、无编解码 |
+
+#### 4.248.6 接入点与出口分发
+
+`crates/gw-api/src/relay.rs` 的 `normalize_wire_payload` 的 `Wire::Chat` 分支现在按顺序做三件事：
+
+```rust
+let mut v = raw_val.clone();
+if chat::shape_tools(&mut v) { ... §4.242 }
+if chat::call_ids(&mut v) { ... §4.247 }
+if chat::text_parts_as_string(&mut v) {
+    tracing::info!("已把 Chat 请求里纯文本 part 列表的 content 拼成字符串（§4.248）");
+}
+Ok(v)
+```
+
+**为什么必须在这一层**：`relay_any` 后面有一段重编码（插 `model`、`extra_body_for`），但 `cap_body` 缓存命中会**绕过**那段重编码；若只在重编码处拼，命中缓存的请求就漏了。`normalize_wire_payload` 在任何缓存/重编码之前对 `Value` 生效。
+
+**覆盖范围**：`relay_any` 消费的 Chat 入口——`chat_completions`、`global_chat`、`responses`、`messages`、`legacy_completions`、`gemini` 等，凡经 `normalize_wire_payload(Wire::Chat, …)` 的请求都被这一层覆盖。**不经过** `normalize_wire_payload` 的原样转发路径（`relay_passthrough_core` 及其 `passthrough_for_group` 等）不享受本条 —— 与 §4.242 / §4.247 同样的边界。
+
+出口侧不需要改动：只是请求体在 `Value` 层被改，后面照旧选号、转发、编码。
+
+#### 4.248.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0 (40.14s)
+cargo test --workspace                                         RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-runtime 136
+    gw-protocol 64（56 + 8），0 failed
+cargo test -p gw-protocol                                      64 passed / 0 failed
+cargo clippy -p gw-protocol -p gw-api --all-targets             CLIPPY_DONE（新代码零 warning，无 error）
+rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
+```
+
+8 个单测（追加在 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `plain_text_parts_are_joined_by_a_newline` | 两个 text part → `"first\nsecond"`；再跑一次 false 且不变 |
+| `a_single_text_part_becomes_that_text` | 单 part → `"only"`（无换行） |
+| `an_empty_text_part_is_kept_as_an_empty_string` | `text:""` → `""`（空串也是字符串） |
+| `a_list_with_an_image_part_is_left_alone` | 含 `image_url` → false 且 Value 不变 |
+| `a_part_with_an_extra_key_keeps_the_whole_list` | 带 `cache_control`、缺 `type`、`type:"input_text"` 三种都不动 |
+| `string_content_and_empty_lists_are_left_alone` | 已是字符串、空列表都不动 |
+| `bodies_that_are_not_chat_objects_are_left_alone_for_text_parts` | 数组体 / 无 messages / messages 非数组 |
+| `only_the_messages_that_qualify_are_rewritten` | 多消息里只改合格那条，system/assistant/带图列表原样 |
+
+改动文件清单（2 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/chat.rs` | LF | **34109 B → 41262 B，862 → 1050 行**：在 `call_id_of` 之后、`#[cfg(test)]` 之前新增 `text_parts_as_string` / `plain_text_parts` + 8 测；已 rustfmt |
+| `crates/gw-api/src/relay.rs` | LF | **103278 B → 103856 B，2446 → 2453 行**：`normalize_wire_payload` Chat 分支在 `call_ids` 之后加 4 行中文注释 + `text_parts_as_string` 调用 |
+
+#### 4.248.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（四条）：
+
+1. **字符串 content 不动**：`o.get("content")` 不是 `Value::Array` 即 `continue`，`changed` 保持 false，`Value` 一字节没碰。
+2. **带非文本 part 的列表不动**：`plain_text_parts` 键数 ≠ 2 / `type` 不符 / `text` 非字符串任一 → `None`，整条列表原样。
+3. **无 messages / 非对象 / messages 非数组不动**：`as_object_mut()` 与 `Value::Array` 匹配失败即返回 `false`。
+4. **同轮顺序不干扰**：`shape_tools`（tools[]）→ `call_ids`（tool_calls [].id / tool_call_id）→ `text_parts_as_string`（content）三者改的字段互不重叠；每条都是「没命中就不写」。
+
+**已知取舍**（三项）：
+
+- **只覆盖 `normalize_wire_payload` 的 Chat 分支**：`relay_passthrough*` 原样转发路径不改 body，因此这类请求不会享受拼接 —— 与 §4.242 / §4.247 同样边界。真要走原样转发又遇到只收字符串的上游，需要单独在 passthrough 层加钩子（不在本轮）。
+- **`toolImagesFollowToolMessages` 未移植**：同文件中另一半（把 tool 消息里的 `image_url` 搬到 user 消息）涉及跨消息改写与 tool 名映射，本轮不做。
+- **空 text 串算合格**：`text:""` 的 part 也是非空字符串检查之外的正常情况（`as_str()` 成功），所以单 part 空串会被拼成 `""`；只会出现在「列表全是空文本 part」这种退化输入里，与上游 `hasText = v.Type == gjson.String` 一致。
+
+与最近几节的接续：§4.242 管「tools 形状归一」、§4.247 管「tool call 缺 id 补确定性 id」、本节管「纯文本 part 列表拼成字符串」——三节都在 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律，共同让 Chat 路由上的各家「怪体」都能被上游接住。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
