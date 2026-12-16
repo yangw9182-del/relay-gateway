@@ -31360,6 +31360,191 @@ cargo clippy -p gw-protocol --all-targets                 RC=0
 
 与 §4.239 的接续关系：两节都来自 magpie 同一目录下的两个文件，都遵循「先识别证据、再动最小范围、无证据走旧路径」的同一条纪律。§4.239 的拟合作用于**请求体**，本节的修正作用于**响应里的账单**，两者在 relay 的同一跳里互不影响。
 
+### 4.241 magpie 压缩请求识别（compacting）—— 9 条 system 开场白 + 7 条 user 指令 + 2048 字节前导边界，接账本分账与压缩期全量剔图
+
+#### 4.241.1 本轮范围与结论
+
+上下文快满时，每个 agent 都会发一条「把这段对话总结成摘要」的请求。这条请求和普通对话**形状完全一致**：同一个模型、同一个接口、同一套 system/messages。不看内容，网关根本分不出哪条是压缩请求。
+
+分不出来就有两个真实损失：
+
+1. **账目说不清**。压缩请求动辄把整段对话重发一遍，token 消耗往往是一次普通轮次的几十倍，却在用量账本里和普通对话混在一起，事后无法回答「这个号的钱花在哪了」。
+2. **最容易撑爆上限的那条请求，恰好最不需要图像**。压缩请求的产物是一段文字摘要，历史里的截图对摘要毫无信息增益；而 §4.239 的图像拟合为了保护「最新一条用户消息里的图」会保留最新那张，压缩请求里这张恰好是纯重量。
+
+上游 magpie（pin `7eb2342`，`internal/gateway/compacting.go`，5088 B）的识别办法是**只认各家 agent 自己写死的那几句开场白**，不做任何语义猜测：system 前 2048 字节里的 9 条固定开头，或最后一条 user 消息前 2048 字节里的 7 条固定指令。命中即认定，不命中一律当普通对话。
+
+本轮把这份契约移植成 `crates/gw-runtime/src/compact.rs`（纯函数模块），并接在两处已有机制上——不新增路由、不改模型选择：
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-runtime/src/compact.rs`（新文件，469 行 / 18350 B）：`KIND_COMPACT`、`COMPACT_LEAD = 2048`、`COMPACT_SYSTEMS`（9 条）、`COMPACT_ASKS`（7 条，1 条带 `opens` 引子）、`leads`、`compacting`、三种 Chat 形状的适配器、12 个单测 |
+| 适配器 | `pub mod compact;` 挂进 `gw-runtime`（字母序在 `cli_bridge` 与 `extra_providers` 之间） |
+| 消费点一 | `relay.rs` 的 `ledger_extra` 新增 `purpose` 形参：命中时 `extra.purpose = "compact"`，**不命中时不加这个键**，旧记录逐字节不变 |
+| 消费点二 | `relay.rs` 的 `within_cap` 新增 `compact` 形参：命中且该站上限已知、请求体超 `cap_near(n)` 时，走 `bodycap::without_images(.., all = true)`，连最新一条用户消息里的图也剔 |
+| 门禁 | `cargo check` / `cargo test --workspace` 全绿（gw-runtime 75 → 88）、`clippy` 零新增 warning、`rustfmt --check` 对 `compact.rs` 与 `bodycap.rs` RC=0 |
+
+一句话概括结论：**识别只在命中时才产生行为差异，不命中时这条链路逐字节等价于改动前**。
+
+#### 4.241.2 契约一：system 前 2048 字节里的 9 条开场白
+
+`COMPACT_SYSTEMS` 按上游顺序逐字照搬，长度固定为 9（顺序不能乱，测试按下标断言）：
+
+| # | agent | 开场白 |
+|---|---|---|
+| 1 | Claude Code 2.1（旧版） | `You are a helpful AI assistant tasked with summarizing conversations.` |
+| 2 | OpenCode | `You are a context summarization agent.` |
+| 3 | Pi | `You are a context summarization assistant.` |
+| 4 | Gemini CLI | `You are a specialized system component responsible for distilling chat history into a structured XML <state_snapshot>` |
+| 5 | Qwen Code | `You are the component that summarizes a conversation when its context window is about to overflow.` |
+| 6 | Minis | `You are a context compaction engine. Your summary will REPLACE the original messages in the conversation context window.` |
+| 7 | Kimi Code | `You are a helpful assistant that compacts conversation context.` |
+| 8 | Alma 首次压缩 | `You are compacting a long conversation so it can continue WITHOUT losing context.` |
+| 9 | Alma 二次合并 | `You are UPDATING an existing conversation summary with new activity so the conversation can continue WITHOUT losing context.` |
+
+这 9 条只覆盖「压缩指令写在 system 里」的 agent。判据是 `leads(system, p)`——**只要这 9 条里任一出现在 system 前 2048 字节内，直接认定是压缩请求**，不再看 messages。这也是上游的优先级顺序：system 命中优先于 user 命中，因为 system 里的开场白是 agent 框架写死的，几乎不可能被用户内容污染。
+
+注意第 4 条的结尾是 `<state_snapshot>`，它本身就是「指令里嵌了一个 XML 标签名」的形状；字符串比较不含正则，所以尖括号不构成元字符风险。
+
+#### 4.241.3 契约二：最后一条 user 消息里的 7 条指令与 `opens` 引子模式
+
+`COMPACT_ASKS` 是 `{ask, opens}` 结构，长度固定 7：
+
+| # | agent | `ask` | `opens` |
+|---|---|---|---|
+| 1 | Claude Code `/compact` 与自动压缩 | `Your task is to create a detailed summary of the conversation so far` | 空 |
+| 2 | Codex | `You are performing a CONTEXT CHECKPOINT COMPACTION.` | 空 |
+| 3 | Kimi Code | `You are now given a task to compact this conversation context` | 空 |
+| 4 | Minis | `END OF CONVERSATION TO COMPACT.` | `Compact this conversation into a context summary:` |
+| 5 | Alma 二次合并 | `Merge the previous summary with the new conversation.` | 空 |
+| 6 | Alma 首次压缩 | `Here is the full conversation to compact.` | 空 |
+| 7 | DeepSeek Harness | `You are now acting as a compaction engine for this AI coding assistant.` | 空 |
+
+两种判据不同，这个差别是上游刻意的：
+
+- `opens` 为空（6 条）：`leads(text, ask)` 即可，指令只要出现在前 2048 字节内就算；
+- `opens` 非空（Minis）：`text.trim_start().starts_with(opens) && text.contains(ask)`——**引子必须在（去空白后的）开头**，而指令本身不要求在 2048 字节内。原因很直白：Minis 的形状是「先给一句固定引子 → 贴整段要压缩的对话（可能几百 KB）→ 最后才给指令」，指令必然远在 2048 字节之后。若也套 2048 字节约束，Minis 永远识别不到。
+
+Codex 那条与 `bodycap::CODEX_COMPACT_PROMPT` 是同一句字符串（`You are performing a CONTEXT CHECKPOINT COMPACTION.`）。两处各有一份常量、互不依赖：`bodycap` 用它判断「这条消息不是用户真的在说话」（画像剔除的 `latest_user_index` 会跳过它），`compact` 用它判断「这条请求是压缩」。同一个字符串服务两个不同判据，不希望一方改动牵动另一方，所以没有强行合并。
+
+#### 4.241.4 契约三：为什么边界是 2048 字节，且必须是字节
+
+`leads(text, p)` 的实现是 `text.find(p).map(|i| i <= COMPACT_LEAD).unwrap_or(false)`。这里有三层意思：
+
+1. **不是 `starts_with`**。指令前可以有前导：Claude Code 的 billing header / 身份行、一句 `CRITICAL: Respond with TEXT ONLY` 之类的开场白，上游实测约 420 字节。所以判据是「命中位置在前 2048 字节内」而不是「开头就是」。
+2. **不能更远**。再往里就是**引用**了：agent 每轮会把自己的记忆、笔记、或用户正在谈论的内容塞进 system；用户把一段长日志贴进 user 消息时，日志里也可能恰好含这句话。这些情况下找到「把对话总结一下」只是在**谈论**压缩，不是压缩请求本身。2048 字节是上游给出的量化边界。
+3. **必须是字节下标，不是字符下标**。Rust 的 `str::find` 天然返回字节偏移，与 Go `strings.Index` 同口径。中文前导在 UTF-8 里每字 3 字节，因此中文前导会更快耗尽这 2048 字节预算——这也是上游的真实意图：它按传输体积算，不按「看起来多长」算。`leads_uses_byte_offsets` 这个测试就是钉死这一点：683 个「中」= 2049 字节，末尾的 `X` 不算命中；682 个「中」+`ab` = 2048 字节，`b` 在 2047 处算命中。
+
+`lead_boundary_is_2048_bytes` 进一步在 `compacting` 层面复验：2048 个 `x` 之后跟指令 → 命中（`i == 2048`，边界闭区间）；2049 个 `x` → 不命中。
+
+#### 4.241.5 适配层：Chat 口径的三种 system 形状与两种 content 形状
+
+上游 `Request.System` 是单个 Go 字符串，`Messages[].Text` 只有一种文本形状。本地不同：`relay_any` 拿到的是 `normalize_wire_payload` 折过的 **Chat 口径**，同一份语义会有三种 system 落位、两种 content 形状，适配层必须全吃：
+
+- **system 落位**：① 顶层 `system` 字段（字符串）；② 顶层 `system` 字段是 `[{type:"text",text}]` 或 `["..."]` 数组；③ Chat 口径把 system 折进 `messages` 开头那几条 `role == "system"` 的消息里——**这是 relay 实际拿到的主要形状**。
+- **content 形状**：① 字符串（整段就是一条文本）；② part 数组（Anthropic 形状的 `{type:"text",text}` 与 `{type:"tool_result",...}` 混排）。
+
+`system_text` 递归吃 String / Array / 带 `text` 的 Object，逐块用换行拼接；`compacting` 先把顶层 `system`（若有）折进去，再把 `messages` 里所有 `role == "system"` 的 content 追加进去，最后对这**一整段**跑 9 条 `leads`。
+
+`user_content_is_compact` 只看 `type` 缺失或 `== "text"` 的 part 的 `text` 字段：`tool_result` 是工具回灌，不是用户在说话，即便它的 `content` 里带了指令串也不算——`tool_result_password_is_not_a_user_ask` 把这条钉死（同一测试还反向断言「同一条 user 消息里，tool_result 块旁边的 text 块命中则算」）。
+
+倒序扫描的早退也与上游一致：从 `messages` 末尾往前找，**遇到第一条 `role == "user"` 就 `return`**，无论命中与否。所以「倒数第二条 user 带压缩指令、最后一条 user 是普通提问」不会被误判——`only_the_latest_user_message_counts` 就是这个反例。最后一条 user 没有 `content` 字段时返回 `false`，不继续往前找。
+
+#### 4.241.6 消费点一：账本分账 `purpose = "compact"`
+
+改动落在 `relay.rs` 的 `ledger_extra(...)`：它在末尾新增形参 `purpose: &str`，返回体从单个 `json!({...})` 改成「先建 11 字段对象，再条件插键」：
+
+```rust
+let mut v = serde_json::json!({ /* req_model … finish_reason，共 11 字段，与改动前一致 */ });
+// §4.241：只在识别出压缩请求时加这个字段，普通对话的 extra 逐字节不变。
+if !purpose.is_empty() {
+    v["purpose"] = json!(purpose);
+}
+v
+```
+
+`relay_any` 在拿到 Chat 口径 `payload` **之后、`as_object_mut` 之前**算一次：
+
+```rust
+let compact = gw_runtime::compact::compacting(&payload);
+let purpose = if compact { gw_runtime::compact::KIND_COMPACT } else { "" };
+```
+
+选择「命中才插键、不命中不插键」而不是「永远插一个空字符串」，是为了守住不漂移：`extra` 会被写进 `UsageEntry`、再被面板与导出读到，永远插键会让**所有**历史形态的 extra 多出一个字段，属于无谓的 schema 变更。三处 `ledger_extra(` 调用点（cli 成功、非流式成功、流式成功）各补一个末位实参。
+
+`purpose` 只进 `extra`，**不进 `CallRecord`**。给 `CallRecord` 加字段会动 `state.rs` 的记录结构与面板侧读取路径，而面板代码（`desktop/src/**`）本轮不在可推范围内；`extra` 已经能表达这个语义，先不扩散。
+
+#### 4.241.7 消费点二：压缩请求在超上限时剔掉**所有**图像
+
+`bodycap::without_old_images(shape, body, most)` 原本只剔「非最新用户消息」的图（§4.239 的保护：最新那条消息里的图是用户刚发的，必须留）。本轮把它的主体抽成新函数：
+
+```rust
+pub fn without_images(shape: Shape, body: &[u8], most: usize, all: bool)
+    -> (Vec<u8>, usize, bool)
+```
+
+唯一差别是传给 `collect_images` 的 `all` 参数——`collect_images` 在本轮之前就已经有 `all: bool` 形参（`let keep = if all { None } else { latest_user_index(..) }`），只是一直只有 `false` 的调用者。旧函数变成一行：
+
+```rust
+pub fn without_old_images(shape, body, most) -> ... { without_images(shape, body, most, false) }
+```
+
+所以 §4.239 那 13 个 bodycap 单测的语义**一字未变**，新增的只有一条 `without_images_all_also_drops_the_latest_user_image`。
+
+`relay.rs` 的 `within_cap` 新增 `compact: bool` 末位形参，把 `compact` 直接当 `all` 传下去：
+
+```rust
+let (out, left, ok) = bodycap::without_images(shape, &body, bodycap::cap_room(n), compact);
+```
+
+语义边界很关键：**`compact` 只改变「剔哪些图」，不改变「什么时候动手」**。动手的前提仍是 §4.239 那两条——该站上限已知（`n > 0`）、且请求体超过 `cap_near(n) = 9/10 n`。没有已知上限时一行都不执行，压缩请求的字节与改动前完全一致。
+
+新增单测里的坑值得记一笔：最初用 `most = body.len() - (1 << 10)` 要求「剔掉两张图」，断言 `left == 2` 却失败——因为只需要省 1 KiB，第一张图就够，`left` 是 1。改成 `body.len() - 3000` 让「一张不够」才成立。同一测试还反向断言旧入口（`all = false`）在同样需求下压不下来：`!ok_old`、`left_old == 0`、输出与输入逐字节相同。
+
+#### 4.241.8 门禁、改动清单与默认不漂移的边界
+
+本轮门禁（全部实跑）：
+
+```text
+cargo check -p gw-api                                    RC=0
+cargo test --workspace                                   RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-protocol 28
+    gw-runtime 88（75 + compact 12 + bodycap 1），0 failed
+cargo test -p gw-runtime --lib compact                   12 passed / 0 failed
+cargo test -p gw-runtime --lib bodycap                   14 passed / 0 failed
+cargo clippy -p gw-runtime -p gw-api --all-targets       RC=0
+    compact.rs / bodycap.rs 零 warning
+    relay.rs 残余 warning 全在历史代码（L35 / L1331 / L2072）
+rustfmt --edition 2021 --check crates/gw-runtime/src/compact.rs   RC=0
+rustfmt --edition 2021 --check crates/gw-runtime/src/bodycap.rs   RC=0
+```
+
+`lib.rs` 的 `rustfmt --check` 会连 `bun_host.rs:150` 一起报（仓库历史格式本就不干净），本轮新增的 `pub mod compact;` 那一行没有格式问题，按既有约定不重排无关行。
+
+改动文件清单（4 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-runtime/src/compact.rs` | LF | **新增** 469 行 / 18350 B：契约常量 + `leads` + 三种形状适配器 + `compacting` + 12 单测 |
+| `crates/gw-runtime/src/lib.rs` | CRLF | `pub mod compact;` 按字母序插在 `cli_bridge` 与 `extra_providers` 之间（+3 行，736 → 754 B） |
+| `crates/gw-runtime/src/bodycap.rs` | LF | `without_old_images` 主体抽成 `without_images(.., all)`，旧函数变一行转发；新增 1 个单测（833 → 860 行，29625 → 30892 B） |
+| `crates/gw-api/src/relay.rs` | LF | `ledger_extra` 加 `purpose` 形参 + 条件插键；`within_cap` 加 `compact` 形参；`relay_any` 算 `compact` / `purpose`；3 处调用点补实参（2276 → 2297 行，94399 → 95383 B） |
+
+**不漂移的边界**（四条，全部由内容决定，不是配置开关）：
+
+1. 既没有 9 条 system 开场白、最后一条 user 消息里也没有 7 条 ask → `compact == false` → `extra` 里没有 `purpose` 键，图像拟合仍走「保留最新用户消息图像」的旧路径。这一条覆盖了绝大多数、也就是 100% 的普通对话。
+2. 命中压缩但仍无已知字节上限 → `within_cap` 在 `n == 0` 处早退，一个字节都不动。
+3. 命中压缩、上限已知但请求体没超过 `9/10 n` → 同样早退，一个字节都不动。
+4. `opens` 非空的 Minis 形状要求「引子严格开头」且「正文含指令」，两者缺一不算——不会因为正文里恰好出现 `END OF CONVERSATION TO COMPACT.` 就误判。
+
+**已知取舍**（四项）：
+
+- **只识别、不分流**。上游拿 `KindCompact` 去做模型规则分流（把压缩请求送到便宜号或长上下文号）。本地没有「模型规则表」这个概念，强行造一套等于新开一条路由子系统，超出一次移植的范围。本轮只把它接在账本与图像剔除两个已有机制上，识别结果也留在 `extra` 里供将来使用。
+- **不做「压缩请求专用模型」**。压缩请求往往整段重发、对模型能力要求却不高（只要会写摘要），理论上适合便宜号。但换号会改变会话粘滞（§4.238）与配额分配行为，属于策略变更而非能力补齐，不动。
+- **`purpose` 不进 `CallRecord`**。理由见 4.241.6：会牵动 `state.rs` 与面板读取路径，而面板侧文件本轮不可推。若将来要做事后面板筛选，再加字段并同步面板。
+- **`compact` 复用为 `all` 形参，没有新增开关**。`without_images(.., all)` 的 `all` 语义就是「连最新用户消息的图也剔」，与「压缩请求该剔所有图」完全重合，所以没有再包一层 `enum` 或第二个 bool。代价是可读性略降（调用点要读文档才知道 `all = true` 意味着「连最新那条也剔」），由 `within_cap` 的 doc 注释承担说明。
+
+与 §4.239 / §4.240 的接续关系：三节都来自 magpie 同一目录，遵循同一条纪律——**先识别证据、再动最小范围、无证据走旧路径**。§4.239 管「请求体太大怎么办」，§4.240 管「响应账单算错了怎么办」，本节管「这条请求是不是压缩」，并让 §4.239 的拟合在压缩场景下更彻底一格。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
