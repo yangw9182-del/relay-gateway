@@ -31166,6 +31166,200 @@ clippy 在本轮抓出并修掉三个真问题：
 4. **`too_long` 恒传 `false`**：`byte_cap_refusal(status, err_body, false)` 之所以恒为假，是因为它**外层已经**用 `!matches!(kind, ErrKind::Model)` 挡掉了窗口满那一类。保留这个形参是为了与上游签名同构、也为了将来真需要更细的窗口判定时不用改调用点。
 5. **JSON 扫描器不追求通用**：它只保证「在合法 JSON 上给出正确的值区间」，不做 schema 校验、不处理 `NaN`/`Infinity` 这类非法字面量。输入是本地刚序列化出来的 body，合法性有保证；真遇到解析失败时 `collect_images` 返回空 vec，`without_old_images` 退回 `(body, 0, false)`，行为等价于「没有可剔的图」，不会 panic。
 
+### 4.240 magpie 缓存输入去重计费（cache_in_input）—— Anthropic `usage.input_tokens` 不再把缓存算两次
+
+#### 4.240.1 本轮范围与结论
+
+同一种错误有两个方向，§4.239 处理的是「请求体太大」，本轮处理的是「账单太高」。上游 magpie（pin `7eb2342`，`internal/gateway/cache_in_input.go`，5082 B）修的是这样一个口径错位：
+
+> Anthropic Messages 的 `usage.input_tokens` 是**不含缓存**的那一部分，整段 prompt 等于 `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`。而 OpenAI Chat Completions 的 `usage.prompt_tokens` 是**含缓存**的总量。反代把 `prompt_tokens` 原样抄进 `input_tokens`，同时又老老实实填了 `cache_read_input_tokens`，同一个 token 就被计了两次：一次按输入价、一次按缓存读取价。
+
+上游实测账单（336 次 Claude Code 调用）被记成 13M input + 12.9M read，合计 $2.29；按 Anthropic 口径真实应只值 $0.35——**虚高 6.5 倍**。这不是展示问题，是反代直接改写了用户看到的额度消耗，Claude Code 会据此提前触发「上下文快满了」的提示。
+
+本轮的结论：**只在证据充分时动手**。缓存必须占输入的大多数（≥ 3/4）才认为「这份 `prompt_tokens` 是含缓存的口径」；缓存只是零头时说明上游本来就是 Anthropic 口径（`input` 与 `cache_read` 天然互斥），此时两个字段都原样保留。字段缺失、缓存为零、输入不大于缓存、估算输入与实际输入差距超过 6/5——任一情况都不猜，走旧路径。
+
+| 位置 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/anthropic.rs` 新增 `cache_read_of` + `cache_taken_out` 两个纯函数与四个常量 |
+| 非流式 | `response_from_chat` 的 usage 组装：先减 `input_tokens`、再填 `cache_read_input_tokens` |
+| 流式 | `AnthropicStreamEncoder::on_event` 的 usage 解析走同一口径，`message_start` 报净额 |
+| 门禁 | `cargo test --workspace` 全绿；`anthropic` 单测 4 → 9 |
+| 行为 | 没有 `cache_read` 字段时**逐字节等价旧输出**（天然不漂移） |
+
+#### 4.240.2 契约：四个常量与两道判据
+
+常量逐字取自上游：
+
+```rust
+/// 缓存占输入「大多数」的阈值：3/4，取自 magpie `cache_in_input.go`。
+const CACHE_MOST_NUM: u64 = 3;
+const CACHE_MOST_DEN: u64 = 4;
+/// 估算输入与实际输入之间允许的松紧：6/5。
+const ESTIMATE_SLACK_NUM: u64 = 6;
+const ESTIMATE_SLACK_DEN: u64 = 5;
+```
+
+用整数交叉相乘比较，不做浮点除法（`3/4` 与 `0.75` 在边界上不等价，且 `u64` 乘 4 不会溢出到 `u64::MAX` 的量级）。
+
+`cache_read_of(usage)` 把「缓存命中数」的读取收敛成一条路径，顺序与旧代码完全一致：先 `usage.prompt_tokens_details.cached_tokens`，再退回 `usage.cache_read_input_tokens`：
+
+```rust
+fn cache_read_of(usage: &Value) -> Option<u64> {
+    usage
+        .pointer("/prompt_tokens_details/cached_tokens")
+        .and_then(Value::as_u64)
+        .or_else(|| usage_num(usage, &["cache_read_input_tokens"]))
+}
+```
+
+`cache_taken_out(input, cache, estimate) -> Option<u64>` 是全部语义所在，四道关：
+
+```rust
+fn cache_taken_out(input: u64, cache: u64, estimate: u64) -> Option<u64> {
+    if cache == 0 || input == 0 || input <= cache {
+        return None;
+    }
+    if cache * CACHE_MOST_DEN < input * CACHE_MOST_NUM {
+        return None;
+    }
+    if estimate > 0 && estimate * ESTIMATE_SLACK_DEN > input * ESTIMATE_SLACK_NUM {
+        return None;
+    }
+    Some(input - cache)
+}
+```
+
+逐条解释为什么每一关都必须存在：
+
+- `cache == 0` —— 没有缓存字段或缓存为 0，旧口径就对，动它是纯粹的猜测。
+- `input <= cache` —— Anthropic 口径下 `input < cache_read` 是**不可能状态**（两个字段互补）。出现这种值只有两种解释：上游给的是含缓存总量（于是 `input` 实际 ≥ cache），或者这份 usage 根本是别处拼出来的。**上游 magpie 在这里做的是相反的处置**：它把这个 model 记进 `cacheApart` 表，此后永不改动（因为一旦发现口径已经错乱，再减就是二次伤害）。本地选择更简单的等价处置——直接放行、不记忆状态，下一轮如果形状恢复正常仍然会正确动手。
+- `cache * 4 < input * 3` —— 缓存不足输入的 3/4，说明这不是「含缓存总量」的形状，放行。这一条也是**绝大多数 Anthropic 原生上游会走的分支**，因此热路径上根本不需要解析请求体。
+- `estimate * 5 > input * 6` —— 估算输入比实际输入大了 20% 以上，说明手里这份估算和这份 usage 描述的不是同一个请求（例如缓存命中的那一轮估算里包含了已经被裁掉的历史）。此时宁可不动。
+- `estimate == 0` —— 表示调用方没有请求体（流式路径就属于这种），**跳过**估算这一关，只靠 3/4 判据。这是本轮相对上游的一处收紧：上游总是能拿到请求体，本地流式状态机拿不到，于是用「0 表示未知」显式建模，而不是伪造一个估算值。
+
+#### 4.240.3 非流式：先减输入、再填缓存
+
+`response_from_chat` 的 usage 组装从四行变成九行，顺序是关键：
+
+```rust
+let cache_read = cache_read_of(usage);
+
+let mut uobj = json!({"input_tokens": in_tok, "output_tokens": out_tok});
+if let Some(cr) = cache_read {
+    // 先减输入、再填缓存：OpenAI 的 prompt_tokens 含缓存，Anthropic 的
+    // input_tokens 不含，两个字段同时照抄就是把缓存算两次。
+    if let Some(net) = cache_taken_out(in_tok, cr, 0) {
+        uobj["input_tokens"] = json!(net);
+    }
+    uobj["cache_read_input_tokens"] = json!(cr);
+}
+```
+
+三点注意：
+
+1. `uobj` 先按旧值构造，命中判据才覆盖 `input_tokens`——因此**未命中时对象内容与旧代码逐字节相同**，连键的插入顺序都不变（`serde_json` 的 `Map` 在默认特性下保持插入序，先覆盖已存在的 `input_tokens` 不会改变位置）。
+2. `cache_read_input_tokens` 无论是否减了输入都照填——它是真实发生的缓存读取，必须报给用户。改变的只是 `input_tokens` 不再重复包含它。
+3. 传入的 `estimate` 是 `0`。`response_from_chat` 只有响应、没有请求体（签名是 `(chat: &Value, req_model: &str)`），要在这一层拿到请求体就得改签名、进而改 `relay.rs` 三处调用点与 `encode_nonstream_response` 的分发。本轮的取舍是**不改签名**：3/4 判据本身已经足够强（缓存占多数才动手），把估算这一关留成「未知即跳过」。这一点写进 4.240.8 的取舍清单。
+
+#### 4.240.4 流式：`message_start` 报净额
+
+流式路径的问题形状略有不同：`AnthropicStreamEncoder` 从来**没有**输出过 `cache_read_input_tokens`（`message_start` 只给 `input_tokens` 与 `output_tokens`，`message_delta` 只给 `output_tokens`），所以不存在「同一 token 报两次」的双写；但 `input_tokens` 的数值同样偏高，Claude Code 用它算上下文余量，偏高会让它过早认为上下文将满。
+
+改动落在 `on_event` 的 usage 解析：
+
+```rust
+if let Some(u) = v.get("usage") {
+    if let Some(n) = usage_num(u, &["prompt_tokens", "input_tokens"]) {
+        // 与非流式同一口径：prompt_tokens 含缓存，input_tokens 不含。
+        // 命中 3/4 判据才减掉缓存，否则原样保留。
+        self.in_tokens = match cache_read_of(u) {
+            Some(c) => cache_taken_out(n, c, 0).unwrap_or(n),
+            None => n,
+        };
+    }
+    if let Some(n) = usage_num(u, &["completion_tokens", "output_tokens"]) {
+        self.out_tokens = n;
+    }
+}
+```
+
+`unwrap_or(n)` 是关键：`cache_taken_out` 返回 `None` 时保留原值，因此没有缓存字段、或缓存不足 3/4 的流式响应，`in_tokens` 与旧代码完全相同。`ensure_started` / `emit_finish` 一个字没动——`message_start` 读的仍是 `self.in_tokens`，只是这个值现在可能是净额。
+
+流式不输出 `cache_read_input_tokens` 是既有行为，本轮**没有顺手加**：加字段会改变 Anthropic 事件序列的形状，属于另一件事（上游 magpie 也不在流式里加），留给后续轮次单独立项。
+
+#### 4.240.5 为什么不动 `relay.rs`
+
+候选实现里曾考虑把 `estimate` 真正接上：`response_from_chat` 与 `AnthropicStreamEncoder` 都多收一个「请求体」参数，由 `relay.rs` 的 `encode_nonstream_response` / `make_encoder` 传进来，估算用现成的 `count_tokens_estimate`。查过调用图后放弃：
+
+- `encode_nonstream_response(wire, chat_json, req_model)` 有两个调用点（`relay.rs` L1122 / L1656），`make_encoder(wire, model, mask)` 有三个（L1091 / L1623 / L1730），其中 L1730 那处在一个「失败后重放」的分支里，请求体对象未必还在作用域内。
+- 为了让 5 个调用点都能拿到请求体，要么给两条分发链各加一个 `Option<&Value>` 参数（穿透 3 层），要么把请求体塞进 `Ctx`——前者污染签名、后者引入隐式状态。
+- 收益有限：`estimate` 这一关只在「`cache_read` 占 3/4 到 6/5 之间」的窄带里起作用，而这一带里 `cache_taken_out` 的处置与跳过估算的处置只在极端形状下不同。
+
+于是本轮把改动收在一个文件里。代价是估算这一关在两条路径上都等于「跳过」，写进取舍。
+
+#### 4.240.6 数值口径：改前 vs 改后
+
+用上游实测的那份 usage 走一遍（`prompt_tokens = 1000`，`cached_tokens = 900`，`completion_tokens = 20`）：
+
+| 字段 | 改前 | 改后 |
+|---|---|---|
+| `usage.input_tokens` | 1000 | **100** |
+| `usage.cache_read_input_tokens` | 900 | 900 |
+| `usage.output_tokens` | 20 | 20 |
+| 按 Anthropic 计价的输入费用 | input 1000 + read 900 = 1900 单位 | input 100 + read 900 = 1000 单位 |
+
+缓存只占 10% 的那份（`prompt_tokens = 1000`，`cached_tokens = 100`）走的是「不足 3/4」分支，四个字段全部原样：`input_tokens = 1000`、`cache_read_input_tokens = 100`。这是有意为之——若上游本来就是 Anthropic 口径，`input` 与 `cache_read` 是两个不重叠的量，减掉就是凭空少报 100 个 token。
+
+五个新单测把这些数值写死：`cache_taken_out_needs_every_gate`（10 条断言覆盖四道关的边界）、`response_takes_cache_out_of_input`（上表第一行）、`response_keeps_input_when_cache_is_a_minority`（第二行）、`response_without_cache_is_unchanged`（完全没有缓存字段时 `input_tokens = 1234` 且 `cache_read_input_tokens` 键不存在）、`stream_input_tokens_also_lose_the_cache`（流式 `message_start` 里出现 `"input_tokens":100` 且不再出现 `"input_tokens":1000`）。
+
+#### 4.240.7 门禁与改动清单
+
+本轮门禁（全部实跑）：
+
+```text
+cargo check --workspace                                   RC=0
+cargo test --workspace                                    RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-protocol 28
+    gw-runtime 75 / relay_gateway 0，0 failed
+cargo test -p gw-protocol --lib                           28 passed / 0 failed
+                                                        （原 23 + 本轮 5；其中 anthropic 9）
+cargo test -p gw-protocol --lib anthropic                  9 passed / 0 failed
+cargo clippy -p gw-protocol --all-targets                 RC=0
+    anthropic.rs 零 warning
+    （唯一 warning 在 responses.rs:246，历史遗留的 collapsible_match）
+```
+
+一处**测试自己写错**的过程记录：`cache_taken_out` 的估算判据第一版写成 `estimate * ESTIMATE_SLACK_NUM > input * ESTIMATE_SLACK_DEN`（6/5 写反成 5/6），`cargo test -p gw-protocol --lib anthropic` 立刻在 `assert_eq!(cache_taken_out(1000, 900, 1200), Some(100))` 上失败。改成 `estimate * ESTIMATE_SLACK_DEN > input * ESTIMATE_SLACK_NUM` 后 9 个测试全绿。这正是单测的价值：把 6/5 与 5/6 的差别钉死在断言里。
+
+`rustfmt --edition 2021 --check crates/gw-protocol/src/anthropic.rs` **不干净**，但差异全部落在本轮没碰的历史代码上（L103 的 `tool_use_id` 链式调用、L255 的 `budget_tokens` 链式调用等，都是历史上手写的换行宽度与 rustfmt 不一致）。本轮新增的代码本身是 rustfmt 风格；按仓库既有约定（`cargo fmt --check` 本来就不干净、只对单文件核验），不为了过 fmt 去重排无关行，否则 diff 会从 143 行膨胀到上百行的纯格式噪音。
+
+改动文件清单（1 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/anthropic.rs` | LF | 新增 4 常量 + `cache_read_of` + `cache_taken_out`（44 行）；`response_from_chat` usage 组装 6+/5−；`on_event` usage 解析 6+/1−；追加 5 个单测（88 行）。合计 **143+/5−**，文件 27716 → 34519 B，707 → 845 行 |
+
+只动一个文件是刻意的：本轮是纯口径修正，没有跨 crate 的状态需要共享，`gw-api` 与 `gw-runtime` 都不必跟着动。
+
+#### 4.240.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（三条，全部由数据形状决定，不是配置开关）：
+
+1. 上游 usage 里**没有** `prompt_tokens_details.cached_tokens` 且**没有** `cache_read_input_tokens` → `cache_read_of` 返回 `None` → usage 对象与旧代码逐字节相同。
+2. 有缓存字段但 `cache < 3/4 * input`（含 `cache == 0`）→ `cache_taken_out` 返回 `None` → `input_tokens` 保持原值，`cache_read_input_tokens` 照填（与旧代码相同）。
+3. `input <= cache`（不可能状态）→ 同上，两个字段都原样。
+
+只有「缓存占输入多数」这一种形状会改变输出，而这正是上游认定「口径是 OpenAI 含缓存总量」的形状。
+
+**已知取舍**（四项）：
+
+- **估算关未接**：`estimate` 恒为 0，`cache_taken_out` 的 6/5 判据在两条路径上都不生效。宁可少减（漏掉极端形状）、不轻易多减。若要接上，需要改 `response_from_chat` / `AnthropicStreamEncoder` 的签名并穿透 5 个调用点，见 4.240.5。
+- **不做 `cacheApart` 记忆**：上游一旦发现 `input < cache` 就把该 model 永久排除，本地改为「每次单独判定、放行即不改」。差别在于：如果某上游间歇性地发出错乱 usage，上游会永久放弃该 model 的修正，本地会在形状恢复正常的那些轮次继续修正。本地行为更接近「逐条证据判定」，也更简单（无跨请求状态、无进程级表、无并发同步）。
+- **流式不补 `cache_read_input_tokens`**：流式响应里仍不出现这个字段。补上会改变 Anthropic 事件序列形状，属于独立变更。
+- **不覆盖 `cache_creation`**：本地整条链路上没有 `cache_creation_input_tokens` 的概念（上游 OpenAI 兼容层不提供）。若将来接入带写入缓存的供应商，`cache_taken_out` 需要同步把 `cache_write` 计入 `cache` 总量，届时按上游 `CacheRead + CacheWrite` 的口径调整。
+
+与 §4.239 的接续关系：两节都来自 magpie 同一目录下的两个文件，都遵循「先识别证据、再动最小范围、无证据走旧路径」的同一条纪律。§4.239 的拟合作用于**请求体**，本节的修正作用于**响应里的账单**，两者在 relay 的同一跳里互不影响。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
