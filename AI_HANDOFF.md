@@ -32356,6 +32356,167 @@ rustfmt --edition 2021 --check crates/gw-runtime/src/bodyhas.rs   RC=0
 
 与最近几节的接续：§4.243 管「这条 429 是不是『等一会儿再来』」，§4.244 管「这条压缩是不是一直在失败」，本节管「**在 8 MiB 的体里找这个键，要扫几遍**」。它们共守同一条纪律——先识别证据、再动最小范围、无证据走旧路径。
 
+### 4.246 magpie body_room 请求体字节预算（bodyroom）—— 单请求有上限，同时持有的总量也要有上限
+
+#### 4.246.1 本轮范围与结论
+
+`MAX_PAYLOAD`（8 MiB）这样的**单请求上限**管不住**总和**。每个请求体在被服务期间一直被持有，还会被放大若干倍——模型名重写、翻译成 Chat、插件里的一行 base64、压缩后的重读。上游 magpie 在 2 GiB 的机器上被 Codex 那些约 45 MiB 的回合**并排、接续**地顶着：Go 堆约 500 MiB、插件宿主另约 500 MiB，最后进了 swap（#4004）。单看每一个请求都在上限之内，合起来才是问题。
+
+本轮把 magpie 的 `internal/gateway/body_room.go`（pin `7eb2342`，5472 B）移植成 `crates/gw-runtime/src/bodyroom.rs`，并把它接到所有拿到请求体字节的入口上。
+
+| 场景 | 旧行为 | 新行为 |
+|---|---|---|
+| 小体（< 1 MiB） | 直接过 | 直接过，**不计量、不测量内存** |
+| 1 MiB 以上的体 | 直接过 | 按自身大小占房，直到本次处理结束自动归还 |
+| 房间不够 | — | 先来先等（FIFO），最多 100 秒；等到就占房放行 |
+| 等满 100 秒仍没房 | — | 回 **503**（`service_unavailable`），**不选号、不扣配额、不请求上游**，并说清楚谁占了多少、没请求上游 |
+| 比整个房间还大的体 | — | 在没人占房时**独占放行** |
+| 内存大小未知 | — | 不设上限（不知道限量不等于限量很小） |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-runtime/src/bodyroom.rs`（新文件，568 行 / 18740 B）：常量、`room_size`、`mem_total`、`BodyFull`、`BodyRoom::take`、`BodyRoomGuard`，12 个单测 |
+| 挂载 | `pub mod bodyroom;` 挂进 `gw-runtime`（字母序在 `bodyhas` 之后） |
+| 状态 | `crates/gw-api/src/app.rs`：`App` 加 `body_room: Arc<BodyRoom>` 与 `req_seq: AtomicU64` |
+| 接入 | `crates/gw-api/src/relay.rs`：`take_body_room` 辅助 + `relay_any` / `relay_passthrough_core` 各一处，覆盖 chat / completions / responses / messages / gemini / embeddings / rerank / images·edits |
+| 门禁 | gw-runtime 124 → **136**，gw-api 55 / gw-protocol 47 / gw-core 34 / gw-cli 4 全绿；clippy 新模块零警告；`rustfmt --check` RC=0 |
+
+#### 4.246.2 契约一：房间大小与「内存多少」
+
+```rust
+pub const BODY_ROOM_FREE: u64 = 1 << 20;      // 1 MiB：小于它不计量
+pub const BODY_ROOM_WAIT_MS: u64 = 100 * 1000; // 等房上限 100 秒
+pub const BODY_ROOM_FLOOR: u64 = 64 << 20;    // 房间下限 64 MiB
+```
+
+`room_size(total: Option<u64>) -> (u64, String)`：
+
+- `None` 或 `Some(0)` → `(0, String::new())`，**不设上限**；
+- 否则 `room = max(total / 32, BODY_ROOM_FLOOR)`，依据说明是 `a thirty-second of {total >> 20} MiB (the computer's memory)`。
+
+也就是说：2 GiB 的机器房间正好 64 MiB（下限）；16 GiB 是 512 MiB；1 GiB 算出来 32 MiB 低于下限，仍取 64 MiB。这条「三十二分之一 + 64 MiB 下限」是上游的原规则，一个字没改。
+
+`mem_total() -> Option<u64>` 负责去问「本机内存总量」：
+
+- **Windows**：直接声明 `#[repr(C)] struct MemoryStatusEx`（`dw_length`、`dw_memory_load`、七个 `u64`）和 `#[link(name = "kernel32")] extern "system" { fn GlobalMemoryStatusEx(&mut MemoryStatusEx) -> i32; }`，**不额外引入 `windows-sys` 依赖**，`Cargo.lock` 因此一个字节都不动。这与 `app.rs` 里 `trim_working_set` 已有的内联 kernel32 先例是同一做法。
+- **Unix**：读 `/proc/meminfo` 的 `MemTotal:` 行，kB × 1024。
+- 其它平台：`None`（不设上限）。
+
+#### 4.246.3 契约二：`take(id, n)` 与 `BodyRoomGuard`
+
+```rust
+pub async fn take(self: &Arc<Self>, id: u64, n: u64)
+    -> Result<Option<BodyRoomGuard>, BodyFull>
+```
+
+- `n < BODY_ROOM_FREE` → `Ok(None)`：小体直接过，**连内存都不去测量**（`sized` 仍为 false）。
+- 第一次有 1 MiB 以上的体来时，才 `sized = true` 并调用 `room_size(mem_total())` 定下房间，只测这一次。
+- `room == 0`（内存未知）→ `Ok(None)`：不设上限，不记账。
+- 同一个 `id` 已经在 `by` 里（同一个请求第二次读体，比如压缩过的体）：`n` 比原来大就把差额补进 `held`，返回 `Ok(None)`，由原来的 guard 在丢弃时整笔归还。
+- 否则新建 waiter 入队尾、调用 `let_in`；已经当场放行 → 直接返回 `Ok(Some(guard))`。
+- 没当场放行 → 记一条 `tracing::info!`（「请求体在等房间：先来先等，最多 100 秒」），`tokio::time::timeout(wait_ms, rx)` 等放行。
+- 等到了 → `Ok(Some(guard))`。
+- 等超时（或发送端被丢）→ 再锁一次，若 `admitted` 已置位（放弃的那一刻刚好被放行）→ 仍返回 `Ok(Some(guard))`，由 guard 负责归还；否则 `queue.retain(|w| w.id != id)` 把它从队伍里摘掉，再调 `let_in`（前面走掉的可能放行后面的人），回 `Err(BodyFull { n, held, room, why, waited_ms })`。
+
+`BodyRoomGuard` 的 `Drop` 把 `id` 占的房还回去并再次 `let_in`。因为 Rust 的 RAII，调用方只要把 guard 绑定到一个活到函数结束的局部变量，任何出口（包括 `return`、panic 展开）都会自动归还。
+
+#### 4.246.4 排队规则、超房独跑与文案
+
+`let_in(&mut Inner)`（持锁）：
+
+1. 看队首 `w`；若 `held > 0 && held + w.n > room` → **停下**（后面的也不能越过它，这就是 FIFO）。
+2. 否则出队，`held += w.n`，`by.insert(w.id, w.n)`，`admitted.store(true)`，`tx.send(())`。
+
+注意 `held == 0` 时**无条件放行**：这是上游「比整个房间还大的体在没人占房时独占放行」的写法——一个 200 MiB 的体在 64 MiB 的房间里，前面 2 MiB 的持有者一结束（`held` 归零），它就能进来独跑，尽管 `200 > 64`。这是有意为之：如果不这么做，超过房间的体永远进不来。
+
+`BodyFull` 的 `Display` 逐字复用上游英文文案：
+
+```text
+magpie is serving {held>>20} MiB of request bodies at once, as much as it holds ({room>>20} MiB, {why}), and none of them ended within {waited} to make room for this {n>>20} MiB one; the provider was not asked
+```
+
+`waited` 用 `dur(ms)` 渲染成 Go `time.Duration` 的样子：`50ms` / `12s` / `1m40s`。文案里两件关键事实：别人占了多少（`60 MiB`），以及 **`the provider was not asked`**——这是给上游看门狗/监控读的那一句。
+
+#### 4.246.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 小体不计量 | `n < 1 MiB` 直接 `Ok(None)`，不测量、不入队 | agent 的普通回合都小于 1 MiB，不该为它付锁与队列的代价 |
+| 内存只测一次 | `sized` 标志；第一次真有 1 MiB 以上的体时才测 | 与上游一致；小体流量下根本不碰 `GlobalMemoryStatusEx` |
+| 同一请求只按最大一次记 | `by: HashMap<u64, u64>`；同 id 补差额 | 同一个请求重读体（压缩后的体更大）不该按两次计 |
+| 请求 id | `App.req_seq: AtomicU64`，每次 `take_body_room` 自增取号 | 本地没有现成的 per-request id；用自增序号就够「同一请求重读」的语义 |
+| 超时后的竞态 | 先查 `admitted` 再决定摘队还是交 guard | 放弃的那一刻刚好被放行时不能既丢房又丢 guard |
+| 不引新依赖 | Windows 走内联 `extern "system"`，同步用 `tokio::sync::oneshot` + `parking_lot::Mutex` | 依赖已经全在 `Cargo.toml` 里，`Cargo.lock` 不动 |
+
+#### 4.246.6 接入点与出口分发
+
+**状态（`crates/gw-api/src/app.rs`，CRLF）**
+
+- 导入 `use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};`。
+- `App` 上新增 `pub body_room: Arc<gw_runtime::bodyroom::BodyRoom>` 与 `pub req_seq: AtomicU64`（带 §4.246 文档注释，说明 1 MiB 以下不计、等满 100 秒回 503、内存未知不设上限）。
+- `App::new` 里初始化 `body_room: Arc::new(gw_runtime::bodyroom::BodyRoom::new())` 与 `req_seq: AtomicU64::new(1)`。
+
+**接入辅助（`crates/gw-api/src/relay.rs`，LF）**
+
+```rust
+async fn take_body_room(ctx: &Ctx, wire: Wire, n: usize)
+    -> Result<Option<BodyRoomGuard>, Response>
+```
+
+取号 → `ctx.body_room.take(id, n as u64).await` → `Ok(g)` 透传；`Err(full)` 记 `tracing::warn!`（`mib`、`held_mib`）并 `ctx.state.req_fail.fetch_add(1)` + `ctx.state.bump_series(false)`，再 `wire_error(wire, StatusCode::SERVICE_UNAVAILABLE, "service_unavailable", full.to_string())`。线协议用调用方传入的 `wire`，所以 Anthropic 入口收到的是 Anthropic 形状的 503 体，Gemini 入口是 Gemini 形状，其余是 OpenAI 形状（`Wire::error_body` 已有分派）。
+
+**两处调用**
+
+| 位置 | 代码 | 覆盖 |
+|---|---|---|
+| `relay_any`（`gate_request` 之后、`last_client_ts` 之前） | `let _room = match take_body_room(ctx, wire, raw.len()).await { Ok(g) => g, Err(resp) => return resp };` | chat_completions、global_chat、responses、responses_for_group、messages、legacy_completions、gemini、gemini_for_group、entry_fallback 的 completions 分支 |
+| `relay_passthrough_core`（函数体最前，`check_model_and_consume` 之前） | 同上，`wire` 写 `Wire::Chat` | embeddings、rerank、passthrough_for_group、relay_multipart_passthrough（含 `/v1/images/edits` 的 multipart 与 JSON 两条） |
+
+**未占房的入口（有意）**：`count_tokens` / `gemini_count_tokens` 是本地估算、不转发上游，不持有请求体做放大；`models` 等没有请求体。出口侧不需要额外逻辑：guard 是一个局部 `_room`，在 handler 返回时 `Drop` 自动归还。
+
+**为什么在选号之前**：等不到房间就在此处直接回 503，不 `check_model_and_consume`（不扣配额）、不选号、不碰上游——这也正是 `the provider was not asked` 这句文案要保证的事实。无命中的路径（小体 / 内存未知 / 同请求重读）`take` 返回 `Ok(None)`，后续代码与引入本模块之前完全一致。
+
+#### 4.246.7 门禁与改动清单
+
+```text
+cargo check --workspace                                  RC=0（Finished dev profile）
+cargo test --workspace                                   RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-protocol 47
+    gw-runtime 136（124 + bodyroom 12），0 failed
+cargo test -p gw-runtime --lib bodyroom                  12 passed / 0 failed
+cargo clippy -p gw-runtime -p gw-api --all-targets       CLIPPY_DONE（bodyroom 零 warning，无 error）
+rustfmt --edition 2021 --check crates/gw-runtime/src/bodyroom.rs   RC=0
+```
+
+12 个单测：`an_unknown_machine_has_no_bound` / `the_room_is_a_thirty_second_of_memory_with_a_floor` / `a_body_under_a_mebibyte_takes_nothing` / `bodies_that_fit_are_let_in_and_given_back` / `a_third_body_waits_for_one_to_end` / `a_body_bigger_than_the_room_runs_alone` / `a_small_body_does_not_pass_the_big_one_waiting_before_it` / `a_body_that_waits_the_whole_time_is_refused` / `one_request_reading_twice_takes_its_room_once` / `an_unknown_room_lets_everything_through` / `the_room_is_measured_once` / `a_duration_reads_like_go`。
+
+改动文件清单（4 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-runtime/src/bodyroom.rs` | LF | **新增** 568 行 / 18740 B：常量、`room_size`、`mem_total`、`BodyFull`、`BodyRoom`、`BodyRoomGuard`、`let_in` + 12 单测 |
+| `crates/gw-runtime/src/lib.rs` | CRLF | `pub mod bodyroom;`（+1 行，814 → 833 B / 34 → 35 CRLF） |
+| `crates/gw-api/src/app.rs` | CRLF | `AtomicU64` 导入、`App.body_room` + `App.req_seq` 字段与初始化（21685 → 22285 B / 555 → 563 CRLF） |
+| `crates/gw-api/src/relay.rs` | LF | `use gw_runtime::bodyroom::BodyRoomGuard;`、`take_body_room` 辅助、`relay_any` 与 `relay_passthrough_core` 各一处调用（100803 → 102711 B / 2396 → 2439 行） |
+
+#### 4.246.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（四条）：
+
+1. **小体不漂移**：`n < 1 MiB` 时 `take` 立刻 `Ok(None)`，返回的 `_room` 是 `None`，后续代码逐字节走旧路径，且不触发内存测量。
+2. **无上限不漂移**：内存未知（`room == 0`）时一切直接过，等价于没有本模块。
+3. **同上限之外不新增拒绝**：唯一新增的失败出口是「等满 100 秒仍没房」的 503；单个请求超过 `MAX_PAYLOAD` 仍是原来的 413，顺序不变（413 在进入 `relay_any` 之前就判完）。
+4. **不扣配额**：等不到房间的请求在 `check_model_and_consume` 之前就返回，不选号、不记账到上游；`req_fail` 与 `bump_series(false)` 只是本地计数。
+
+**已知取舍**（四项）：
+
+- **房间大小只看本机内存总量，不看容器限额**。上游用 `memLimit` 取 Linux 进程内存上限（cgroup）优先、整机内存兜底；本地进程是桌面/网关一体的 Windows 部署为主，直接取整机物理内存，Unix 下读 `/proc/meminfo`。容器里若内存被限额，房间会按整机内存算，属于偏宽松的取舍——宁可不误挡正常的超房请求。
+- **100 秒的等待上限写死为常量**。生产用 `BODY_ROOM_WAIT_MS`；测试通过 `BodyRoom::with_wait_ms(50)` 调短。没有做成可配置项：上游也只是包级 `var`，没暴露给用户。
+- **不把房间占用量暴露到管理 API**。`held()` / `queued()` / `sized()` 已有，但本轮没有接 `/stats`；等房超时的告警走 `tracing::warn!` 与本地 `req_fail` 计数。
+- **多了一个 `req_seq` 自增**。每个走 `relay_any` / `relay_passthrough_core` 的请求有一次 `fetch_add(Relaxed)`，成本可忽略；它的唯一用途是让同一请求的两次 `take` 能被认出。
+
+与最近几节的接续：§4.243 管「这条 429 是不是『等一会儿再来』」，§4.244 管「这条压缩是不是一直在失败」，§4.245 管「在 8 MiB 的体里找这个键要扫几遍」，本节管「**同一时刻网关一共抱着多少字节的请求体**」。四节共守同一条纪律——先识别证据、再动最小范围、无证据走旧路径。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
