@@ -200,6 +200,51 @@ function useGridStyles() {
 .rg-dash .react-grid-item > .react-resizable-handle-e::after { right: 3px; }
 .rg-dash .react-grid-item > .react-resizable-handle-w::after { left: 3px; }
 /*
+ * §4.234：四边中点的 accent 亮条从「悬停即亮」改成「只在真正缩放中才亮」。
+ *
+ * 实测（v0.2.130，运行概览默认 14 块）：112 个 .react-resizable-handle 的
+ * 父盒子全部 opacity 0，但悬停时父盒子淡入（L115-118）会连带把 n/s/e/w
+ * 四根 3x26 / 26x3 的蓝条一起点亮。鼠标在卡片间扫过时，14 张卡左右两侧
+ * 共 28 根竖蓝条不停冒出来 —— 这就是「可以左右拖动的那个显示，很碍眼」。
+ * 亮条本身是 ::after 伪元素，和父盒子的可见性绑在同一档上，没法只关一边。
+ *
+ * 修法：亮条自己再单独加一层 opacity。基态（含 hover，因为父盒子 opacity 1
+ * 只负责「让手柄盒子参与可见」）是 0；只有处于 .resizing（RGL 2.4 真实类名）
+ * 或 legacy .react-resizable-resizing 的那一块才变 1。缩放时仍然一眼看得出
+ * 正在往哪个方向拉，松手即灭。
+ * 四角 12x12 的小三角（muted / 0.55）不动：它们只在四个角，不在边中点，
+ * 视觉上不像「左右拖动的把手」；命中区（§4.149 的 12px 截面）也全部不动，
+ * 缩放能力不受影响，只是亮条不再平时碍眼。
+ * 本段 CSS 在 TS 模板字符串里，注释中不能出现反引号。
+ */
+.rg-dash .react-grid-item > .react-resizable-handle-n::after,
+.rg-dash .react-grid-item > .react-resizable-handle-s::after,
+.rg-dash .react-grid-item > .react-resizable-handle-e::after,
+.rg-dash .react-grid-item > .react-resizable-handle-w::after {
+  opacity: 0;
+  transition: opacity 140ms ease;
+}
+.rg-dash .react-grid-item.resizing > .react-resizable-handle-n::after,
+.rg-dash .react-grid-item.resizing > .react-resizable-handle-s::after,
+.rg-dash .react-grid-item.resizing > .react-resizable-handle-e::after,
+.rg-dash .react-grid-item.resizing > .react-resizable-handle-w::after,
+.rg-dash .react-grid-item.react-resizable-resizing > .react-resizable-handle-n::after,
+.rg-dash .react-grid-item.react-resizable-resizing > .react-resizable-handle-s::after,
+.rg-dash .react-grid-item.react-resizable-resizing > .react-resizable-handle-e::after,
+.rg-dash .react-grid-item.react-resizable-resizing > .react-resizable-handle-w::after {
+  opacity: 1;
+}
+html[data-power-save='1'] .rg-dash .react-grid-item > .react-resizable-handle-n::after,
+html[data-power-save='1'] .rg-dash .react-grid-item > .react-resizable-handle-s::after,
+html[data-power-save='1'] .rg-dash .react-grid-item > .react-resizable-handle-e::after,
+html[data-power-save='1'] .rg-dash .react-grid-item > .react-resizable-handle-w::after,
+html[data-fx='off'] .rg-dash .react-grid-item > .react-resizable-handle-n::after,
+html[data-fx='off'] .rg-dash .react-grid-item > .react-resizable-handle-s::after,
+html[data-fx='off'] .rg-dash .react-grid-item > .react-resizable-handle-e::after,
+html[data-fx='off'] .rg-dash .react-grid-item > .react-resizable-handle-w::after {
+  transition: none;
+}
+/*
  * 四边中点必须显式取消旋转。
  * RGL 自带样式给 n/e/s/w 各转了 45/135/225/315 度，目的是让那个 5px 小三角
  * "尖朝卡片外"。我们已经把四边中点改成了长条亮线，继承来的旋转会让 26px 的

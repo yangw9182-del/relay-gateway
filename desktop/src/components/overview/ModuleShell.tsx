@@ -170,14 +170,14 @@ export function ModuleShell({
               aria-disabled={scope.locked || undefined}
               aria-label={`调整「${scope.title?.trim() || title}」位置与大小：方向键移动，Shift+方向键改尺寸`}
               title="方向键移动这一块，Shift+方向键改尺寸"
-              className="rg-grip no-drag grid h-[18px] w-[18px] shrink-0 place-items-center rounded-[5px] text-muted/35 transition-[color,background-color,border-color,opacity,box-shadow,transform] hover:bg-elevated hover:text-ink focus-visible:bg-elevated focus-visible:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/70 group-hover:text-muted/80"
+              className="rg-grip no-drag grid h-[18px] w-[18px] shrink-0 place-items-center rounded-[5px] text-muted/35 opacity-0 transition-[color,background-color,border-color,opacity,box-shadow,transform] hover:bg-elevated hover:text-ink focus-visible:bg-elevated focus-visible:text-ink focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/70 group-hover:text-muted/80 group-hover:opacity-100"
             >
               <GripVertical size={13} aria-hidden />
             </button>
           ) : (
             <GripVertical
               size={13}
-              className="shrink-0 text-muted/35 transition-[color,background-color,border-color,opacity,box-shadow,transform] group-hover:text-muted/80"
+              className="shrink-0 text-muted/35 opacity-0 transition-[color,background-color,border-color,opacity,box-shadow,transform] group-hover:text-muted/80 group-hover:opacity-100"
             />
           )}
           {/* 副标题与标题**同一行**（尾随、可截断）。
