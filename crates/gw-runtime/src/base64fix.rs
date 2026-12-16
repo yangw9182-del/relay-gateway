@@ -1,0 +1,454 @@
+//! 把客户端发来的内联 base64 统一写成标准、带 `=` 补齐的字母表。
+//!
+//! 上游语义来自 magpie `internal/gateway/base64_input.go`（pin `7eb2342`）。
+//!
+//! 场景：Google 的 Python SDK（`google-genai`）用 `base64.urlsafe_b64encode`
+//! 写 part 的字节，`-`/`_` 代替标准字母表的 `+`/`/`；Google 自己的 API 两种都
+//! 收，但厂商或中间的 relay 可能只认标准字母表——dludream 经 Gemini provider 的
+//! 图片回 400 `Failed to base64-decode image data`，同一请求换成 `+`/`/` 就正常
+//! （#5697）。magpie 里所有读图像字节的地方（HEIC/webp 转换、缩放、描述、token
+//! 计数）也都按标准 base64 读，遇到 URL-safe 的会直接跳过。
+//!
+//! 所以在任何人读请求体之前把它写成标准形式：数据 URL
+//! （`"url": "data:image/png;base64,…"`）、Anthropic 图像
+//! （`"source": {"type":"base64","data":"…"}`）、Gemini 的
+//! `inlineData.data` / `inline_data.data`（含 `functionResponse.parts` 与
+//! `systemInstruction.parts` 里的）。已经是标准且补齐的、两种字母表混用的、
+//! 不是 base64 的，都逐字节原样返回。
+//!
+//! 与上游的差异见 §4.249.8：上游按线协议分 `walkImages` 与 `geminiStdBase64`
+//! 两套路径，这里用一次字节级扫描按「键名 + 形态」判定，不改任何别的字节，也
+//! 不需要调用方告知是哪种线协议。
+
+use base64::Engine as _;
+
+/// 只有这么长的连续 base64 字符才值得看一眼（链接、占位符都不会有 64 个）。
+pub const BASE64_LEAST: usize = 64;
+
+/// 扫描 JSON 的最大递归深度；超过就当「看不懂」，整条体原样返回。
+pub const MAX_DEPTH: usize = 32;
+
+/// 标准字母表（含 `=`）里的字节记 1，只有 URL-safe 字母表才有的 `-`/`_` 记 2，
+/// 其余记 0。
+fn base64_class(b: u8) -> u8 {
+    match b {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' | b'=' => 1,
+        b'-' | b'_' => 2,
+        _ => 0,
+    }
+}
+
+/// `s` 写成标准、带 `=` 补齐的 base64（RFC 4648 §4）。
+///
+/// `s` 已经是标准且补齐的、两种字母表混着的、空串、或者压根不是 base64 时返回
+/// `None`（调用方据此原样保留：厂家自己会说它哪里不对）。
+pub fn std_base64(s: &str) -> Option<String> {
+    if s.is_empty() {
+        return None;
+    }
+    let url_safe = s.contains(['-', '_']);
+    if !url_safe && s.len().is_multiple_of(4) {
+        return None;
+    }
+    if url_safe && s.contains(['+', '/']) {
+        // 两种字母表混着：谁都不是，别猜。
+        return None;
+    }
+    let bare = s.trim_end_matches('=');
+    let raw = if url_safe {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(bare)
+    } else {
+        base64::engine::general_purpose::STANDARD_NO_PAD.decode(bare)
+    };
+    let Ok(raw) = raw else {
+        return None;
+    };
+    let out = base64::engine::general_purpose::STANDARD.encode(raw);
+    if out == s {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// `body` 里可能有 [`std_base64`] 会重写的 base64 吗？原地读，不复制。
+///
+/// 判据与上游一致：从一个 JSON 字符串的结束引号往回看，连续 base64 字符
+/// （两种字母表都算）至少 [`BASE64_LEAST`] 个，且其中出现 `-`/`_`，或长度不是 4
+/// 的倍数。图像的标准 base64 每几十个字符就有 `+`/`/`，URL-safe 的连续段到那里
+/// 就断了；散文里有空格，一句话就停。说「有」而其实没有，只是白扫一遍。
+///
+/// 只看每个引号、不从每个字节起扫：一段 base64 只在引号处结束。
+pub fn may_hold_odd_base64(body: &[u8]) -> bool {
+    let mut i = 0usize;
+    loop {
+        let Some(q) = body
+            .get(i..)
+            .and_then(|s| s.iter().position(|&b| b == b'"'))
+        else {
+            return false;
+        };
+        i += q;
+        let mut start = i;
+        let mut odd = false;
+        while start > 0 {
+            let k = base64_class(body[start - 1]);
+            if k == 0 {
+                break;
+            }
+            odd = odd || k == 2;
+            start -= 1;
+        }
+        let run = i - start;
+        if run >= BASE64_LEAST && (odd || !run.is_multiple_of(4)) {
+            return true;
+        }
+        i += 1;
+    }
+}
+
+/// 体内所有内联 base64 都写成标准字母表后的字节；没有可改的返回 `None`。
+///
+/// 只动字符串**内部**那一段 base64：前缀（`data:image/png;base64,`）、键名、引号、
+/// 其余字节一个不变。替换内容全是 base64 字母表里的字节，所以原本合法的 JSON
+/// 改完仍然合法，不需要重新校验。
+pub fn std_base64_body(body: &[u8]) -> Option<Vec<u8>> {
+    if !may_hold_odd_base64(body) {
+        return None;
+    }
+    let start = skip_ws(body, 0);
+    if body.get(start) != Some(&b'{') {
+        return None;
+    }
+    let mut edits: Vec<Edit> = Vec::new();
+    walk(body, start, None, None, 0, &mut edits)?;
+    if edits.is_empty() {
+        return None;
+    }
+    apply(body, &edits)
+}
+
+/// 一处待替换的字节区间：`body[at..end]` 换成 `with`。
+struct Edit {
+    at: usize,
+    end: usize,
+    with: String,
+}
+
+fn apply(body: &[u8], edits: &[Edit]) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::with_capacity(body.len());
+    let mut last = 0usize;
+    for e in edits {
+        // 区间必须递进且落在体内，否则整体原样（宁可不动，也不拼坏）。
+        if e.at < last || e.end > body.len() || e.end <= e.at {
+            return None;
+        }
+        out.extend_from_slice(&body[last..e.at]);
+        out.extend_from_slice(e.with.as_bytes());
+        last = e.end;
+    }
+    out.extend_from_slice(&body[last..]);
+    Some(out)
+}
+
+fn skip_ws(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
+        i += 1;
+    }
+    i
+}
+
+/// 从 `b[i]`（必须是 `"`）起跳过一个 JSON 字符串，返回结束引号之后的下标。
+fn scan_string(b: &[u8], i: usize) -> Option<usize> {
+    if b.get(i) != Some(&b'"') {
+        return None;
+    }
+    let mut j = i + 1;
+    while j < b.len() {
+        match b[j] {
+            b'\\' => j += 2,
+            b'"' => return Some(j + 1),
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+/// `b[i..]` 这个值里所有该改的内联 base64，`key` 是它挂的键名、`parent` 是装它的
+/// 那个对象的键名。返回该值结束后的下标；结构看不懂就返回 `None`。
+fn walk(
+    b: &[u8],
+    i: usize,
+    key: Option<&[u8]>,
+    parent: Option<&[u8]>,
+    depth: usize,
+    edits: &mut Vec<Edit>,
+) -> Option<usize> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    let i = skip_ws(b, i);
+    match *b.get(i)? {
+        b'"' => {
+            let end = scan_string(b, i)?;
+            let (at, till) = (i + 1, end - 1);
+            if at < till {
+                if let Ok(inner) = std::str::from_utf8(&b[at..till]) {
+                    if let Some((off, with)) = data_url_fix(key, inner) {
+                        edits.push(Edit {
+                            at: at + off,
+                            end: till,
+                            with,
+                        });
+                    } else if key == Some(b"data") && is_inline_object(parent) {
+                        if let Some(with) = std_base64(inner) {
+                            edits.push(Edit {
+                                at,
+                                end: till,
+                                with,
+                            });
+                        }
+                    }
+                }
+            }
+            Some(end)
+        }
+        b'{' => {
+            let mut j = i + 1;
+            loop {
+                j = skip_ws(b, j);
+                if b.get(j) == Some(&b'}') {
+                    return Some(j + 1);
+                }
+                let ke = scan_string(b, j)?;
+                let k = &b[j + 1..ke - 1];
+                j = skip_ws(b, ke);
+                if b.get(j) != Some(&b':') {
+                    return None;
+                }
+                let vs = skip_ws(b, j + 1);
+                let ve = walk(b, vs, Some(k), key, depth + 1, edits)?;
+                j = skip_ws(b, ve);
+                match b.get(j)? {
+                    b',' => j += 1,
+                    b'}' => return Some(j + 1),
+                    _ => return None,
+                }
+            }
+        }
+        b'[' => {
+            let mut j = i + 1;
+            loop {
+                j = skip_ws(b, j);
+                if b.get(j) == Some(&b']') {
+                    return Some(j + 1);
+                }
+                let ve = walk(b, j, None, key, depth + 1, edits)?;
+                j = skip_ws(b, ve);
+                match b.get(j)? {
+                    b',' => j += 1,
+                    b']' => return Some(j + 1),
+                    _ => return None,
+                }
+            }
+        }
+        _ => {
+            // 数字、true / false / null：扫到分隔符为止。
+            let mut j = i;
+            while j < b.len() && !matches!(b[j], b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r')
+            {
+                j += 1;
+            }
+            if j == i {
+                None
+            } else {
+                Some(j)
+            }
+        }
+    }
+}
+
+/// `data:` URL 里的 base64 段返回 `(段在 `inner` 里的偏移, 标准形式)`。
+///
+/// 只认图像字段（`url` / `image_url`）——正文里出现的 `data:` 字样不动。
+fn data_url_fix(key: Option<&[u8]>, inner: &str) -> Option<(usize, String)> {
+    if key != Some(b"url") && key != Some(b"image_url") {
+        return None;
+    }
+    let rest = inner.strip_prefix("data:")?;
+    let at = rest.find(";base64,")?;
+    let start = "data:".len() + at + ";base64,".len();
+    std_base64(&inner[start..]).map(|s| (start, s))
+}
+
+/// 装 `data` 的对象是不是一个内联字节块：Anthropic 的 `source`、Gemini 的
+/// `inlineData` / `inline_data`。
+fn is_inline_object(parent: Option<&[u8]>) -> bool {
+    matches!(
+        parent,
+        Some(b"source") | Some(b"inlineData") | Some(b"inline_data")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 96 字节的载荷：标准形式每几个字符就有 `+`/`/`，URL-safe 的是 `-`/`_`。
+    fn payload() -> Vec<u8> {
+        vec![0xfb; 96]
+    }
+
+    fn std() -> String {
+        base64::engine::general_purpose::STANDARD.encode(payload())
+    }
+
+    fn url_safe() -> String {
+        base64::engine::general_purpose::URL_SAFE.encode(payload())
+    }
+
+    #[test]
+    fn a_url_safe_string_becomes_standard() {
+        let want = std();
+        assert_eq!(std_base64(&url_safe()).as_deref(), Some(want.as_str()));
+    }
+
+    #[test]
+    fn unpadded_base64_gets_its_padding_back() {
+        // 两个字节 -> 三字符 + 一个 '='；去掉 '=' 也要能改回带补齐的形式。
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD.encode([0xfb, 0xef]),
+            "++8="
+        );
+        assert_eq!(std_base64("++8").as_deref(), Some("++8="));
+        assert_eq!(std_base64("--8").as_deref(), Some("++8="));
+    }
+
+    #[test]
+    fn standard_padded_mixed_and_empty_are_left_alone() {
+        // 已经是标准且补齐。
+        assert_eq!(std_base64(&std()), None);
+        // 两种字母表混着。
+        assert_eq!(std_base64("+/8-_w"), None);
+        // 空串。
+        assert_eq!(std_base64(""), None);
+        // 不是 base64。
+        assert_eq!(std_base64("not base64 at all!"), None);
+    }
+
+    #[test]
+    fn may_hold_odd_base64_looks_at_long_runs_only() {
+        // 短串不值得看。
+        assert!(!may_hold_odd_base64(br#"{"a":"abc"}"#));
+        // 散文。
+        assert!(!may_hold_odd_base64(
+            br#"{"messages":[{"content":"hello there, this is prose and not base64 at all"}]}"#
+        ));
+        // 长 URL-safe 串。
+        let body = format!("{{\"url\":\"{}\"}}", url_safe());
+        assert!(may_hold_odd_base64(body.as_bytes()));
+        // 长标准补齐串：长度是 4 的倍数又没有 '-'/'_'，不值得看。
+        let body = format!("{{\"url\":\"{}\"}}", std());
+        assert!(!may_hold_odd_base64(body.as_bytes()));
+        // 长标准但没补齐（95 字节的载荷才带 '='）。
+        let odd_std = base64::engine::general_purpose::STANDARD.encode(vec![0xfb; 95]);
+        assert!(odd_std.ends_with('='));
+        let body = format!("{{\"url\":\"{}\"}}", odd_std.trim_end_matches('='));
+        assert!(may_hold_odd_base64(body.as_bytes()));
+    }
+
+    #[test]
+    fn a_data_url_image_is_written_as_standard() {
+        let body = format!(
+            "{{\"model\":\"m\",\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"data:image/png;base64,{}\"}}}}]}}]}}",
+            url_safe()
+        )
+        .into_bytes();
+        let out = std_base64_body(&body).expect("应该被改写");
+        let want = format!(
+            "{{\"model\":\"m\",\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"data:image/png;base64,{}\"}}}}]}}]}}",
+            std()
+        );
+        assert_eq!(String::from_utf8(out).unwrap(), want);
+    }
+
+    #[test]
+    fn every_data_url_in_the_body_is_written_as_standard() {
+        let body = format!(
+            "{{\"url\":\"data:image/png;base64,{0}\",\"b\":[{{\"image_url\":\"data:image/jpeg;base64,{0}\"}}]}}",
+            url_safe()
+        )
+        .into_bytes();
+        let out = std_base64_body(&body).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        // 两段都换成标准字母表；键名里的 '_'（`image_url`）与 `data:image/jpeg;base64,`
+        // 前缀一个字节不变。
+        assert_eq!(text.matches(&std()).count(), 2);
+        assert!(!text.contains(&url_safe()));
+        assert!(text.contains("\"image_url\":\"data:image/jpeg;base64,"));
+    }
+
+    #[test]
+    fn a_body_without_a_fixable_string_is_left_alone() {
+        // 没有 base64 的体。
+        assert_eq!(std_base64_body(b"{\"model\":\"m\"}"), None);
+        // 已经是标准字母表的数据 URL。
+        let body = format!("{{\"url\":\"data:image/png;base64,{}\"}}", std()).into_bytes();
+        assert_eq!(std_base64_body(&body), None);
+        // `url` 不是数据 URL。
+        let body = format!("{{\"url\":\"https://x/{}\"}}", url_safe()).into_bytes();
+        assert_eq!(std_base64_body(&body), None);
+        // 不是 JSON 对象。
+        let body = format!("data:image/png;base64,{}", url_safe()).into_bytes();
+        assert_eq!(std_base64_body(&body), None);
+        // 截断的 JSON。
+        let body = format!("{{\"url\":\"data:image/png;base64,{}\"", url_safe()).into_bytes();
+        assert_eq!(std_base64_body(&body), None);
+    }
+
+    #[test]
+    fn an_anthropic_source_data_is_written_as_standard() {
+        let body = format!(
+            "{{\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"{}\"}}}}]}}]}}",
+            url_safe()
+        )
+        .into_bytes();
+        let out = std_base64_body(&body).expect("应该被改写");
+        assert!(String::from_utf8(out).unwrap().contains(&std()));
+        // 别的键上的 `data` 不动：不是内联字节块。
+        let body = format!("{{\"meta\":{{\"data\":\"{}\"}}}}", url_safe()).into_bytes();
+        assert_eq!(std_base64_body(&body), None);
+    }
+
+    #[test]
+    fn a_gemini_inline_data_is_written_as_standard() {
+        for key in ["inlineData", "inline_data"] {
+            let body = format!(
+                "{{\"contents\":[{{\"parts\":[{{\"{key}\":{{\"mimeType\":\"image/png\",\"data\":\"{}\"}}}}]}}]}}",
+                url_safe()
+            )
+            .into_bytes();
+            let out = std_base64_body(&body).expect("应该被改写");
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.contains(&std()), "{key}");
+            assert!(text.contains("image/png"), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_deeply_nested_body_is_left_alone() {
+        let mut body = String::from("{\"a\":");
+        for _ in 0..(MAX_DEPTH + 4) {
+            body.push('[');
+        }
+        body.push_str(&format!(
+            "{{\"url\":\"data:image/png;base64,{}\"}}",
+            url_safe()
+        ));
+        for _ in 0..(MAX_DEPTH + 4) {
+            body.push(']');
+        }
+        body.push('}');
+        assert_eq!(std_base64_body(body.as_bytes()), None);
+    }
+}

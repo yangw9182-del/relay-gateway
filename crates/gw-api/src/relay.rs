@@ -661,7 +661,20 @@ pub async fn relay_any(
             "请求体含非 UTF-8 字节或孤立代理转义，已折成 U+FFFD（§4.242）"
         );
     }
-    let raw_val: Value = match serde_json::from_slice(fixed.as_deref().unwrap_or(&raw)) {
+    // §4.249：客户端可能用 URL-safe 字母表（`-`/`_`）写内联 base64（google-genai 的
+    // `base64.urlsafe_b64encode` 就是这样），而厂商或中间的 relay 可能只认标准字母表
+    // （dludream 经 Gemini provider 的图片回 400 `Failed to base64-decode image data`；
+    // #5697）。这里在任何人读体之前把字符串内部那段 base64 写成标准、带 `=` 补齐的
+    // 形式；没有可改的（含不是 JSON 对象的体）逐字节原样。
+    let b64 = gw_runtime::base64fix::std_base64_body(fixed.as_deref().unwrap_or(&raw));
+    if b64.is_some() {
+        tracing::info!("已把请求体里非标准字母表的内联 base64 写成标准基64（§4.249）");
+    }
+    let raw_val: Value = match serde_json::from_slice(
+        b64.as_deref()
+            .or(fixed.as_deref())
+            .unwrap_or(raw.as_ref()),
+    ) {
         Ok(v) => v,
         Err(e) => {
             return wire_error(
@@ -2187,6 +2200,15 @@ async fn relay_passthrough_core(
         return resp;
     }
     let model = model.to_string();
+    // §4.249：透传端点（embeddings / rerank 及图像 multipart）同样把内联 base64 写成
+    // 标准字母表；非 JSON 体（multipart）在预筛处就返回 None，逐字节原样转发。
+    let raw = match gw_runtime::base64fix::std_base64_body(&raw) {
+        Some(b) => {
+            tracing::info!("已把透传请求体里非标准字母表的内联 base64 写成标准基64（§4.249）");
+            Bytes::from(b)
+        }
+        None => raw,
+    };
 
     let snap = ctx.registry.snapshot();
     let effective_gid = gid.or_else(|| (gate.scoped_groups.len() == 1).then(|| gate.scoped_groups[0].as_str()));
