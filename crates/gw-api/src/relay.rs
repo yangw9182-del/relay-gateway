@@ -22,6 +22,7 @@ use gw_core::model::model_key;
 use gw_protocol::sse::{frame, SseBuffer, SseEvent};
 use gw_protocol::{anthropic, bodyfix, chat, completions, gemini, responses, StreamEncoder, Wire};
 use gw_runtime::bodycap::{self, Shape};
+use gw_runtime::compactguard;
 use gw_runtime::farreset;
 use gw_runtime::picker::{self, PickCtx};
 use serde_json::{json, Map, Value};
@@ -684,6 +685,16 @@ pub async fn relay_any(
         .unwrap_or("")
         .trim()
         .to_string();
+    // §4.244：这条压缩属于哪条对话。Codex 会给每条对话带一个 `prompt_cache_key`，
+    // 用它把「同一条对话的压缩」认出来；没有它的请求不计数、不熔断。
+    let cache_key = if compact {
+        obj.get("prompt_cache_key")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    } else {
+        String::new()
+    };
 
     let snap = ctx.registry.snapshot();
     let effective_gid = gid.or_else(|| (scoped_groups.len() == 1).then(|| scoped_groups[0].as_str()));
@@ -700,6 +711,23 @@ pub async fn relay_any(
             "invalid_request_error",
             "缺少 model 字段，且该入口没有配置默认模型",
         );
+    }
+
+    // §4.244：同一条对话的压缩连续失败到第 3 次，就立刻回 400 说清楚（Codex 遇 4xx 不再
+    // 重问），这一次不选号、不扣配额、不请求任何模型。窗口过了自然放行一次。
+    let compact_key = if compact {
+        compactguard::compact_key(&model, &cache_key)
+    } else {
+        String::new()
+    };
+    if !compact_key.is_empty() {
+        if let Some(msg) = ctx
+            .compact_guard
+            .held(&compact_key, &model, gw_runtime::state::now_millis())
+        {
+            tracing::warn!(model = %model, "压缩连续失败，熔断中（§4.244）");
+            return wire_error(wire, StatusCode::BAD_REQUEST, "invalid_request_error", msg);
+        }
     }
 
     if let Err(resp) = check_model_and_consume(ctx, &gate, &model, wire) {
@@ -1468,6 +1496,16 @@ pub async fn relay_any(
                     }
                 }
                 last_kind = kind;
+                // §4.244：压缩失败记一次（401/403 由模块内部跳过：那是登录问题，
+                // 没花钱，换好凭据就该放行）。连续 3 次/5 分钟内就会拦住下一次。
+                if !compact_key.is_empty() {
+                    ctx.compact_guard.failed(
+                        &compact_key,
+                        status,
+                        &detail,
+                        gw_runtime::state::now_millis(),
+                    );
+                }
                 // §4.243：这一跳是 429 且「要等很久」（> 300s）时，记下等待与这一跳
                 // 的原始错误体，最终失败出口按「额度用完了」的措辞回，避免客户端
                 // 照着 Retry-After 睡几个小时。非远 429 与其它错误一概不记
@@ -1536,6 +1574,8 @@ pub async fn relay_any(
                 attempts.push(note);
             }
             gw_runtime::upstream::UpstreamOutcome::Json { body, status, ms, .. } => {
+                // §4.244：摘要真的回来了，清掉这条对话的失败计数。
+                ctx.compact_guard.done(&compact_key);
                 picker::report_ok(&ctx.state, &ctxp, &picked, ms);
                 ctx.hist.record(&picked.gid, &ctxp.model, true);
                 ctx.hist.record_route(&ctxp.model, is_primary, true, ms);
@@ -1722,6 +1762,8 @@ pub async fn relay_any(
                     .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
             }
             gw_runtime::upstream::UpstreamOutcome::Stream { head, rest, ms, .. } => {
+                // §4.244：流式摘要同样算成功，清掉失败计数。
+                ctx.compact_guard.done(&compact_key);
                 picker::report_ok(&ctx.state, &ctxp, &picked, ms);
                 ctx.hist.record(&picked.gid, &ctxp.model, true);
                 ctx.hist.record_route(&ctxp.model, is_primary, true, ms);

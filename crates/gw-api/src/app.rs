@@ -81,6 +81,8 @@ pub struct App {
     /// 只记「某个站一次最多吃多少字节」这一件事，进程存活期有效；没学到上限
     /// 时读到的永远是 0，整条 body-cap 路径一次都不会触发。
     pub body_caps: Arc<gw_runtime::bodycap::BodyCaps>,
+    /// Codex 会话压缩连续失败熔断（§4.244）。没有 prompt_cache_key 的请求不计数。
+    pub compact_guard: Arc<gw_runtime::compactguard::CompactGuard>,
     /// 后台自动抢救 / 浏览器接管任务状态
     pub failover_job: Mutex<BgJobState>,
     pub rescue_job: Mutex<BgJobState>,
@@ -215,6 +217,7 @@ impl App {
             privacy_masking: AtomicBool::new(masking_on),
             mask_stats: Arc::new(MaskStats::default()),
             body_caps: Arc::new(gw_runtime::bodycap::BodyCaps::default()),
+            compact_guard: Arc::new(gw_runtime::compactguard::CompactGuard::default()),
             failover_job: Mutex::new(BgJobState::default()),
             rescue_job: Mutex::new(BgJobState::default()),
             last_selftest: Mutex::new(None),

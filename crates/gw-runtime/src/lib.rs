@@ -10,6 +10,7 @@ pub mod caps;
 pub mod checkin;
 pub mod cli_bridge;
 pub mod compact;
+pub mod compactguard;
 pub mod extra_providers;
 pub mod farreset;
 pub mod harness_sanitize;
