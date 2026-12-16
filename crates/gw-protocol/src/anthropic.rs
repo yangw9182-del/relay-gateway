@@ -275,6 +275,49 @@ pub fn request_to_chat(body: &Value) -> Result<Value, String> {
     Ok(Value::Object(out))
 }
 
+/// 缓存占输入「大多数」的阈值：3/4，取自 magpie `cache_in_input.go`。
+const CACHE_MOST_NUM: u64 = 3;
+const CACHE_MOST_DEN: u64 = 4;
+/// 估算输入与实际输入之间允许的松紧：6/5。
+const ESTIMATE_SLACK_NUM: u64 = 6;
+const ESTIMATE_SLACK_DEN: u64 = 5;
+
+/// 从一份 usage 里读出缓存命中数。
+///
+/// 先看 OpenAI 的 `usage.prompt_tokens_details.cached_tokens`，再退回 Anthropic
+/// 自己的 `usage.cache_read_input_tokens`。
+fn cache_read_of(usage: &Value) -> Option<u64> {
+    usage
+        .pointer("/prompt_tokens_details/cached_tokens")
+        .and_then(Value::as_u64)
+        .or_else(|| usage_num(usage, &["cache_read_input_tokens"]))
+}
+
+/// 把「含缓存的输入」折成 Anthropic 口径的净输入。
+///
+/// Anthropic 的 `input_tokens` 是**不含缓存**的那部分，整段 prompt 等于
+/// `input + cache_read + cache_creation`；OpenAI 风格的 `prompt_tokens` 却**含缓存**。
+/// 反代若照抄，缓存就被算两次：一次按输入价、一次按读取价。上游实测 336 次调用被记成
+/// 13M input + 12.9M read（按 Anthropic 口径计价 $2.29），真实应只值 $0.35。
+///
+/// 四道关全过才动手，任一不成立就返回 `None`（调用方原样保留，绝不猜）：
+/// 缓存不为零；输入严格大于缓存（Anthropic 口径下 `input < cache` 是不可能状态）；
+/// 缓存至少占输入的 3/4；估算输入与实际输入的差距不超过 6/5。
+///
+/// `estimate` 传 0 表示手上没有请求体、跳过估算这一关（流式路径就是这种情况）。
+fn cache_taken_out(input: u64, cache: u64, estimate: u64) -> Option<u64> {
+    if cache == 0 || input == 0 || input <= cache {
+        return None;
+    }
+    if cache * CACHE_MOST_DEN < input * CACHE_MOST_NUM {
+        return None;
+    }
+    if estimate > 0 && estimate * ESTIMATE_SLACK_DEN > input * ESTIMATE_SLACK_NUM {
+        return None;
+    }
+    Some(input - cache)
+}
+
 /// OpenAI Chat Completions JSON 响应 → Anthropic Messages 响应。
 pub fn response_from_chat(chat: &Value, req_model: &str) -> Value {
     let model = resp_model(chat, req_model);
@@ -307,13 +350,15 @@ pub fn response_from_chat(chat: &Value, req_model: &str) -> Value {
     let usage = chat.get("usage").unwrap_or(&Value::Null);
     let in_tok = usage_num(usage, &["prompt_tokens", "input_tokens"]).unwrap_or(0);
     let out_tok = usage_num(usage, &["completion_tokens", "output_tokens"]).unwrap_or(0);
-    let cache_read = usage
-        .pointer("/prompt_tokens_details/cached_tokens")
-        .and_then(Value::as_u64)
-        .or_else(|| usage_num(usage, &["cache_read_input_tokens"]));
+    let cache_read = cache_read_of(usage);
 
     let mut uobj = json!({"input_tokens": in_tok, "output_tokens": out_tok});
     if let Some(cr) = cache_read {
+        // 先减输入、再填缓存：OpenAI 的 prompt_tokens 含缓存，Anthropic 的
+        // input_tokens 不含，两个字段同时照抄就是把缓存算两次。
+        if let Some(net) = cache_taken_out(in_tok, cr, 0) {
+            uobj["input_tokens"] = json!(net);
+        }
         uobj["cache_read_input_tokens"] = json!(cr);
     }
 
@@ -480,7 +525,12 @@ impl StreamEncoder for AnthropicStreamEncoder {
         }
         if let Some(u) = v.get("usage") {
             if let Some(n) = usage_num(u, &["prompt_tokens", "input_tokens"]) {
-                self.in_tokens = n;
+                // 与非流式同一口径：prompt_tokens 含缓存，input_tokens 不含。
+                // 命中 3/4 判据才减掉缓存，否则原样保留。
+                self.in_tokens = match cache_read_of(u) {
+                    Some(c) => cache_taken_out(n, c, 0).unwrap_or(n),
+                    None => n,
+                };
             }
             if let Some(n) = usage_num(u, &["completion_tokens", "output_tokens"]) {
                 self.out_tokens = n;
@@ -696,6 +746,94 @@ mod tests {
             let found = all[pos..].find(marker).unwrap_or_else(|| panic!("missing {marker} in {all}"));
             pos += found;
         }
+    }
+
+    #[test]
+    fn cache_taken_out_needs_every_gate() {
+        // 缓存为零：不动
+        assert_eq!(cache_taken_out(1000, 0, 0), None);
+        // 输入为零：不动
+        assert_eq!(cache_taken_out(0, 0, 0), None);
+        // 输入等于缓存（Anthropic 口径不可能）：不动
+        assert_eq!(cache_taken_out(1000, 1000, 0), None);
+        // 输入小于缓存（不可能状态）：不动
+        assert_eq!(cache_taken_out(900, 1000, 0), None);
+        // 缓存不足输入的 3/4：不动（典型的 OpenAI 口径，缓存只是零头）
+        assert_eq!(cache_taken_out(1000, 700, 0), None);
+        // 缓存恰好 3/4：动手
+        assert_eq!(cache_taken_out(1000, 750, 0), Some(250));
+        // 缓存几乎全中：动手
+        assert_eq!(cache_taken_out(1000, 900, 0), Some(100));
+        // 估算远大于输入（说明这份输入压根不是这次的 prompt）：不动
+        assert_eq!(cache_taken_out(1000, 900, 2000), None);
+        // 估算在 6/5 之内：动手
+        assert_eq!(cache_taken_out(1000, 900, 1200), Some(100));
+        assert_eq!(cache_taken_out(1000, 900, 1100), Some(100));
+    }
+
+    #[test]
+    fn response_takes_cache_out_of_input() {
+        // 上游实测形状：prompt_tokens 含缓存 900，Anthropic 口径应报 100 + 900 缓存
+        let chat = json!({
+            "model": "claude-sonnet-4-5",
+            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "hi"}}],
+            "usage": {"prompt_tokens": 1000, "completion_tokens": 20,
+                      "prompt_tokens_details": {"cached_tokens": 900}}
+        });
+        let resp = response_from_chat(&chat, "fallback");
+        assert_eq!(resp["usage"]["input_tokens"], 100);
+        assert_eq!(resp["usage"]["cache_read_input_tokens"], 900);
+        assert_eq!(resp["usage"]["output_tokens"], 20);
+    }
+
+    #[test]
+    fn response_keeps_input_when_cache_is_a_minority() {
+        // 缓存只占 10%：不是「input 含缓存」的形状，两个字段都原样保留
+        let chat = json!({
+            "model": "claude-sonnet-4-5",
+            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "hi"}}],
+            "usage": {"prompt_tokens": 1000, "completion_tokens": 20,
+                      "prompt_tokens_details": {"cached_tokens": 100}}
+        });
+        let resp = response_from_chat(&chat, "fallback");
+        assert_eq!(resp["usage"]["input_tokens"], 1000);
+        assert_eq!(resp["usage"]["cache_read_input_tokens"], 100);
+    }
+
+    #[test]
+    fn response_without_cache_is_unchanged() {
+        let chat = json!({
+            "model": "claude-sonnet-4-5",
+            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "hi"}}],
+            "usage": {"prompt_tokens": 1234, "completion_tokens": 5}
+        });
+        let resp = response_from_chat(&chat, "fallback");
+        assert_eq!(resp["usage"]["input_tokens"], 1234);
+        assert_eq!(resp["usage"]["output_tokens"], 5);
+        assert!(resp["usage"].get("cache_read_input_tokens").is_none());
+    }
+
+    #[test]
+    fn stream_input_tokens_also_lose_the_cache() {
+        let mut enc = AnthropicStreamEncoder::new("claude-test");
+        let chunks = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0}],",
+            "\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":1,",
+            "\"prompt_tokens_details\":{\"cached_tokens\":900}}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let mut buf = SseBuffer::new();
+        buf.push(chunks.as_bytes());
+        let mut produced = String::new();
+        while let Some(ev) = buf.next_event() {
+            for b in enc.on_event(ev) {
+                produced.push_str(&String::from_utf8_lossy(&b));
+            }
+        }
+        assert!(produced.contains("event: message_start"), "{produced}");
+        // message_start 里的 input_tokens 必须是净额 100，而不是含缓存的 1000
+        assert!(produced.contains("\"input_tokens\":100"), "{produced}");
+        assert!(!produced.contains("\"input_tokens\":1000"), "{produced}");
     }
 
     #[test]
