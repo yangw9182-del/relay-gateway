@@ -33806,6 +33806,174 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
 
 与最近几节的接续：§4.242 管「tools 形状归一」、§4.247 管「tool call 缺 id 补确定性 id」、§4.248 管「纯文本 part 列表拼成字符串」、§4.250 管「tool 消息的图片搬到后面的 user 消息」、§4.251 管「assistant 轮的思考搬进 reasoning_content」、§4.252 管「丢掉空白 assistant 轮」、§4.253 管「配不上对的工具调用与结果」、本节管「developer 角色改成 system」—— 八节都在 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律，共同把各家「怪体」挡在到达上游之前。
 
+### 4.255 magpie reasoningDetailsAsContent 把 reasoning_details 收进 reasoning_content（chat::reasoning_details_as_content / kimi_model）—— Kimi 只认 reasoning_content
+
+#### 4.255.1 本轮范围与结论
+
+`reasoning_details` 是 OpenRouter 一系发明、被若干 agent 照抄的思考字段，形状是 `[{"type":"reasoning.text","text":"…","index":0}]`。Kimi 与 Moonshot 自己的 Chat API **只认 `reasoning_content`**，收到 `reasoning_details` 会拒掉整个请求：带流式 `index` 的项报 `the reasoning_details at position 2 entry 0 must not contain streaming index`，类型不对的项报 `… has an invalid type`（magpie #1765）。于是 agent 只要把思考按 `reasoning_details` 回放，之后每一轮都被拒。
+
+本轮把 magpie `internal/gateway/chattidy.go`（pin `7eb2342`）里的 `reasoningDetailsAsContent` 移植成 `chat::reasoning_details_as_content`，并补一个 `chat::kimi_model` 做门控：把每条带 `reasoning_details` 的消息的思考收进 `reasoning_content`，然后把 `reasoning_details` 删掉。
+
+**为什么需要门控**：`reasoning_details` 对 OpenRouter 一类上游是**合法且被自己接收**的字段，无条件删掉会丢信息。所以只在「模型名看得出是 Kimi / Moonshot 家」时才收拢 —— 这也是与 §4.254（无条件改 `role`）不同的地方，本条**有模型门控**。
+
+| 场景 | 旧行为 | 新行为（Kimi 模型） | 新行为（其它模型） |
+|---|---|---|---|
+| 消息带 `reasoning_details`，无 `reasoning_content` | 原样 | 思考写进 `reasoning_content`，删 `reasoning_details` | 原样（一字不动） |
+| 带 `reasoning_details`，`reasoning_content` 非空字符串 | 原样 | 保留原 `reasoning_content`，删 `reasoning_details` | 原样 |
+| 带 `reasoning_details`，`reasoning_content` 是 `""` | 原样 | 用 `reasoning_details` 填 `reasoning_content`，删 `reasoning_details` | 原样 |
+| 带 `reasoning_details`，`reasoning_content` 是 null | 原样 | 视为缺失，填上 | 原样 |
+| `reasoning_details: []`（空列表） | 原样 | 删掉该键，不写 `reasoning_content` | 原样 |
+| `reasoning_details` 项只有 `summary` 没有 `text` | 原样 | 用 `summary` 顶上 | 原样 |
+| 消息没有 `reasoning_details` | 原样 | 原样（`false`） | 原样 |
+| 无 `messages` / 非对象 / `messages` 非数组 | 原样 | 原样（`false`） | 原样 |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs`：`pub fn reasoning_details_as_content(&mut Value) -> bool`、`pub fn kimi_model(&str) -> bool` + 8 个单测 |
+| 挂点 | `crates/gw-api/src/relay.rs` 的 `normalize_wire_payload`：`Wire::Chat` 分支，在 `tool_pairs_out`（§4.253）之后、`Ok(v)` 之前，带 `kimi_model` 门控 |
+| 依赖 | 无新增（纯 `serde_json`，`Cargo.toml` / `Cargo.lock` 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 110 → **118**）；clippy 无新 warning；`rustfmt --check chat.rs` RC=0 |
+
+**同文件里明确不移植的三个**（写进 .8）：`mistralThinking`（Mistral 专属，要把思考塞成 typed thinking part 并重建 `content`，需要 `editMessages` 的字节区间框架）、`withoutMessageReasoning` / `withoutMessageFields`（依赖上游「拒了哪个字段」的**运行时反馈**，本地没有这一层）。
+
+#### 4.255.2 契约一：`kimi_model` 的模型名判定
+
+```rust
+pub fn kimi_model(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    m.contains("kimi") || m.contains("moonshot")
+}
+```
+
+- **`to_ascii_lowercase`**：只折 ASCII 大小写，不做 Unicode 归一（模型名都是 ASCII）。
+- **`contains` 而非相等**：厂商与聚合商的命名千奇百怪 —— `kimi-k2`、`Kimi-K2-0905-Preview`、`moonshot-v1-8k`、`moonshotai/kimi-k2-instruct`、`accounts/fireworks/models/kimi-k2` 都在同一家。子串匹配一次覆盖全部，不需要维护名单。
+- 上游在 `mag_gateway.go` 里用 `isKimi`（要看 host），本地在 `normalize_wire_payload` 拿不到 host，改看**模型名**：这是本条唯一的门控来源，写进 .8 的取舍。
+
+#### 4.255.3 契约二：`reasoning_details_as_content` 的主体
+
+```rust
+pub fn reasoning_details_as_content(payload: &mut Value) -> bool
+```
+
+1. `payload.as_object_mut()` 失败 → `false`（不动，**不**像 `as_obj_mut` 那样把非对象改成 `{}`）；
+2. `messages` 缺失或不是 `Value::Array` → `false`（不动）；
+3. 逐条 `msgs.iter_mut()`：
+   - 非对象 → `continue`；
+   - **没有 `reasoning_details` 键** → `continue`（这是本条唯一的「命中」判据，与上游 `if _, ok := m["reasoning_details"]; !ok { return false }` 一致）；
+   - 取 `own = reasoning_content`（`as_str`）。若 `own.is_none_or(str::is_empty)`（缺失 / 不是字符串 / 空串三者都算「没有」）：
+     - `reasoning_text(o)` 取思考；`Some(think)` 且非空 → `insert("reasoning_content", think)` + `remove("reasoning")`；
+     - 取不到 → 什么都不写（**不塞空串**）；
+   - 无论上面是否写入，`remove("reasoning_details")`，`changed = true`；
+4. 返回 `changed`。
+
+**注意两个不对称**：`reasoning_details` **一定会被删**（只要有这个键），而 `reasoning_content` **只在有思考可搬时才写**。这是上游语义：Kimi 拒的是字段本身，哪怕它的内容是空的或全是非法项，只要键在就拒；而 `reasoning_content` 写空串反而会制造一条空思考。
+
+`reasoning_text` 是 §4.251 就有的私有函数：先扫 `reasoning_content` / `reasoning` / `reasoning_text` 里第一个非空字符串，否则把 `reasoning_details[]` 每项的 `text`（没有则 `summary`）按顺序拼接。这里复用它会顺带把 `reasoning` / `reasoning_text` 也当思考来源 —— 与上游 `reasoningText` 完全相同，不是新行为。
+
+#### 4.255.4 措辞与同轮新函数的边界对齐
+
+| 本文件已有函数 | 是否要求 | 行为差异 |
+|---|---|---|
+| `as_obj_mut`（L259） | 不用 | 它把非对象置成 `{}`，会改坏非法体；本条用 `as_object_mut()` 返回 `Option` |
+| `reasoning_text`（§4.251） | **复用** | 取值顺序与拼接规则完全复用，不另写一份 |
+| `with_reasoning_on_tool_turns`（§4.251） | 同轮先跑 | 它把 `reasoning` / `reasoning_details` 搬进 `reasoning_content` **且不删 `reasoning_details`**；本条随后把 `reasoning_details` 删掉 —— 两者叠加后 Kimi 收到的是干净的 `reasoning_content` |
+| `developer_as_system`（§4.254） | 同轮先跑 | 只改 `role`，与本条字段不重叠 |
+| `tool_pairs_out`（§4.253） | 同轮先跑 | 可能插入/重排消息，但不动 `reasoning_details`；本条在它之后处理**最终**消息列表，顺序正确 |
+
+三条同级纪律：`&mut Value -> bool`、无相关输入返回 `false` 且不写任何字段、在 `normalize_wire_payload` 的 Chat 分支里按顺序调用。
+
+#### 4.255.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 门控按模型名 | `kimi_model`（`kimi` / `moonshot` 子串，不区分大小写） | 本地拿不到 host；模型名是唯一稳定信号，聚合商前缀不影响子串匹配 |
+| 只删 `reasoning_details`，不删 `reasoning_content` | `remove("reasoning_details")` | 后者是 Kimi 唯一认的字段，删了就丢思考 |
+| 搬思考时删 `reasoning` | `remove("reasoning")` | 同一份思考两个名字会被上游当 `duplicate field reasoning` 拒（§4.251 已确认的坑） |
+| 空 `reasoning_details` 也删 | 无条件 `remove` | Kimi 拒字段存在本身；空数组同样触发 |
+| 不新增依赖 | 纯 `serde_json` | 无哈希、无编解码 |
+
+#### 4.255.6 接入点与出口分发
+
+`crates/gw-api/src/relay.rs` 的 `normalize_wire_payload` 的 `Wire::Chat` 分支现在是九步，本条是最后一步：
+
+```rust
+let mut v = raw_val.clone();
+if chat::developer_as_system(&mut v) { ... §4.254 }
+if chat::shape_tools(&mut v) { ... §4.242 }
+if chat::call_ids(&mut v) { ... §4.247 }
+if chat::text_parts_as_string(&mut v) { ... §4.248 }
+if chat::tool_images_follow_tool_messages(&mut v) { ... §4.250 }
+if chat::with_reasoning_on_tool_turns(&mut v) { ... §4.251 }
+if chat::silent_assistants_out(&mut v) { ... §4.252 }
+if chat::tool_pairs_out(&mut v) { ... §4.253 }
+let kimi_model = v.get("model").and_then(Value::as_str).or(model_hint).map(str::to_string);
+if kimi_model.as_deref().is_some_and(chat::kimi_model)
+    && chat::reasoning_details_as_content(&mut v)
+{
+    tracing::info!("已把 Chat 请求里的 reasoning_details 收进 reasoning_content（§4.255）");
+}
+Ok(v)
+```
+
+**为什么取 `model` 再退 `model_hint`**：`relay_any` 在 `normalize_wire_payload` **之后**才把 `model` 插进 `v`（L1279-1300 的重编码），而客户端有时只在 URL 或路由参数里给模型（`model_hint`）。先读 `v["model"]`、没有再用 `model_hint`，两条来源都覆盖；两个都没有就 `None`，门控为假，一字不动。
+
+**为什么必须在这一层**：`cap_body` 缓存命中会**绕过**后面那段重编码，只在重编码处改会漏；`normalize_wire_payload` 在任何缓存/重编码之前生效。
+
+**覆盖范围**：`relay_any` 消费的 Chat 入口 —— `chat_completions`、`global_chat`、`responses`、`messages`、`legacy_completions`、`gemini` 等，凡经 `normalize_wire_payload(Wire::Chat, …)` 的请求都被覆盖。**不经过**的原样转发路径（`relay_passthrough_core` 及其 `passthrough_for_group`）不享受本条 —— 与前面各节同样边界。
+
+出口侧不需要改动。
+
+#### 4.255.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0 (55.02s)
+cargo test --workspace                                         RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 118（110 + 8），0 failed
+cargo test -p gw-protocol                                      118 passed / 0 failed
+cargo clippy -p gw-protocol -p gw-api --all-targets             CLIPPY_DONE（修掉一处新 warning：`map_or(true, …)` → `is_none_or(…)`）
+rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
+```
+
+8 个单测（追加在 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `reasoning_details_move_into_reasoning_content` | 两项 `reasoning.text` → `reasoning_content`（拼接）、`reasoning_details` 被删、`content` 不动；再跑一次 false 且不变 |
+| `a_summary_stands_in_for_missing_detail_text` | 无 `text` 的项用 `summary` 顶上 |
+| `an_existing_reasoning_content_is_kept_while_details_go` | 已有非空 `reasoning_content` → 保留它，`reasoning_details` 仍被删，`reasoning` 不删（没搬思考） |
+| `an_empty_reasoning_content_is_filled_from_details` | `reasoning_content: ""` → 从 `reasoning` 搬（§4.251 的取值顺序）；`reasoning` 被删 |
+| `details_with_nothing_to_say_are_dropped_without_a_reasoning_content` | `reasoning_details: []` → 键被删、不写 `reasoning_content`、`content` 不动 |
+| `messages_without_reasoning_details_are_left_alone` | 无该键的消息 → false 且 Value 不变 |
+| `bodies_without_messages_are_left_alone_for_reasoning_details` | 数组体 / 无 messages → false 且不变 |
+| `only_kimi_and_moonshot_models_ask_for_the_reasoning_details_fix` | 5 个 Kimi/Moonshot 名（含聚合商前缀、大小写混合）为真；`gpt-5` / `deepseek-chat` / `claude-sonnet-4-5` / `gemini-2.5-pro` / 空串为假 |
+
+改动文件清单（2 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/chat.rs` | LF | **101339 B → 108376 B，2538 → 2710 行**：在 `empty_assistant` 之后、`#[cfg(test)]` 之前新增 `reasoning_details_as_content` + `kimi_model` + 8 测；已 rustfmt |
+| `crates/gw-api/src/relay.rs` | LF | **107997 B → 108821 B，2508 → 2522 行**：`normalize_wire_payload` Chat 分支在 `tool_pairs_out` 之后加 5 行中文注释 + `kimi_model` 读取 + 门控调用 |
+
+#### 4.255.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（五条）：
+
+1. **非 Kimi 模型一字不动**：门控为假时 `reasoning_details_as_content` 根本不被调用，`Value` 与调用前逐字节相同。
+2. **没有 `reasoning_details` 键就不写任何字节**：连函数都返回 `false`；`reasoning_content` / `reasoning` / `content` 全不碰。
+3. **已有的非空 `reasoning_content` 不被覆盖**：只在缺失 / 非字符串 / 空串时才填。
+4. **取不到思考就只删不加**：`reasoning_text` 返回 `None`（如 `reasoning_details` 全是非法项）时 `reasoning_content` 保持原样，只 `remove("reasoning_details")` —— 绝不塞空串制造「空思考」。
+5. **九步顺序不互相干扰**：本条只删 `reasoning_details`、必要时写 `reasoning_content`；前面八步改的字段（`role` / `tools[]` / `tool_calls[].id` / `content` / 插入的 user 与 tool 消息）都不与它重叠，且本条排在最后，看到的是**最终**消息列表。
+
+**已知取舍**（四项）：
+
+- **门控靠模型名而非 host**：上游 `isKimi(host)` 看的是上游主机名；本地 `normalize_wire_payload` 没有 host（选号还没发生），只能看 `model` / `model_hint`。后果：一个自建的上游若把模型别名成不含 `kimi` / `moonshot` 的名字，本条不会生效；反之一个非 Kimi 上游若模型名里带 `kimi`，`reasoning_details` 会被收拢（对不认这个字段的上游是净收益，对 OpenRouter 一类会丢字段）。文档在此写明，不改既有评分与路由语义。
+- **只覆盖 `normalize_wire_payload` 的 Chat 分支**：`relay_passthrough*` 原样转发路径不改 body —— 与 §4.242 / §4.247 / §4.248 / §4.250 / §4.251 / §4.252 / §4.253 / §4.254 同样边界。
+- **`mistralThinking` 未移植**：Mistral 要把思考塞成 `{"type":"thinking","thinking":[{"type":"text","text":…}]}` 并插到 `content` 之前、tool-call-only 的轮还要把 `content` 变成只含 thinking part；这需要 `editMessages` 那种「只重编码命中的消息、其余字节原样」的框架，本轮不做。
+- **`withoutMessageReasoning` / `withoutMessageFields` 未移植**：它们要按上游**运行时反馈**（「这个字段被拒了」）决定删哪些字段，本地没有这层反馈回路；硬做只能靠静态名单猜，容易删错。
+
+与最近几节的接续：§4.242 tools 形状、§4.247 tool call id、§4.248 纯文本 part、§4.250 tool 图片搬运、§4.251 思考进 `reasoning_content`、§4.252 空白 assistant 轮、§4.253 工具配对、§4.254 developer 角色、本节 `reasoning_details` 收拢 —— 九节同在一个 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
