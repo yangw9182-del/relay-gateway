@@ -1392,6 +1392,41 @@ pub fn without_ollama_options(payload: &mut Value) -> bool {
     obj.remove("options").is_some()
 }
 
+/// 把 Chat 请求里**没有声明任何工具**时的 `tools` / `tool_choice` /
+/// `parallel_tool_calls` 去掉（就地改，返回是否动过）。
+///
+/// 移植 magpie `internal/gateway/opendesign_tools.go` 的 `withoutEmptyTools`：Codex
+/// 压缩上下文时发出的那一轮请求是它唯一不带工具的请求（`"tools": []`），而中继会
+/// 补上 `tool_choice` 与 `parallel_tool_calls` 让 ChatGPT 后端认形状（#292）；
+/// Open Design Cloud 的 amr-link 对这轮一律回 400 `[code=upstream_error]`，周边带工具
+/// 的轮次却都通过（Mugenrikka on X）。没有工具时这三个字段什么也表达不了，而 Chat API
+/// （OpenAI 自己的）会直接拒空 `tools` 与旁边孤零零的 `tool_choice`，所以都不发给上游。
+///
+/// 判定只看 `tools`：缺失或 `null` 视为没声明；空数组视为没声明；**非空数组原样不动**；
+/// `tools` 不是数组（形状不认识）也原样不动。命中时三个键**有就删**，一个都不存在则
+/// 返回 `false` 且不写任何字节。
+pub fn without_empty_tools(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    match obj.get("tools") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(t)) => {
+            if !t.is_empty() {
+                return false;
+            }
+        }
+        Some(_) => return false,
+    }
+    let mut changed = false;
+    for k in ["tools", "tool_choice", "parallel_tool_calls"] {
+        if obj.remove(k).is_some() {
+            changed = true;
+        }
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3038,5 +3073,102 @@ mod tests {
         assert_eq!(p["stream"], json!(true));
         assert_eq!(p["max_tokens"], json!(128));
         assert_eq!(p["extra_body"], json!({"a": [1, 2]}));
+    }
+
+    #[test]
+    fn empty_tools_and_the_choice_beside_them_are_dropped() {
+        let mut p = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "summarise"}],
+            "tools": [],
+            "tool_choice": "auto",
+            "parallel_tool_calls": true
+        });
+        assert!(without_empty_tools(&mut p));
+        let o = p.as_object().unwrap();
+        assert!(!o.contains_key("tools"));
+        assert!(!o.contains_key("tool_choice"));
+        assert!(!o.contains_key("parallel_tool_calls"));
+        assert_eq!(p["model"], json!("m"));
+        assert_eq!(p["messages"][0]["content"], json!("summarise"));
+        // 再跑一次：三个键都没了，不动。
+        let again = p.clone();
+        assert!(!without_empty_tools(&mut p));
+        assert_eq!(p, again);
+    }
+
+    #[test]
+    fn a_declared_tool_keeps_the_whole_body() {
+        let mut p = json!({
+            "tools": [{"type": "function", "function": {"name": "f"}}],
+            "tool_choice": "auto",
+            "parallel_tool_calls": false
+        });
+        let before = p.clone();
+        assert!(!without_empty_tools(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn empty_tools_alone_are_dropped_without_the_choice() {
+        let mut p = json!({"tools": [], "temperature": 0.5});
+        assert!(without_empty_tools(&mut p));
+        assert_eq!(p, json!({"temperature": 0.5}));
+    }
+
+    #[test]
+    fn a_body_with_no_tools_at_all_is_left_alone() {
+        let mut p = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+        let before = p.clone();
+        assert!(!without_empty_tools(&mut p));
+        assert_eq!(p, before);
+        // 只有 tool_choice、连 tools 键都没有的体：三个键里只删存在的那个，
+        // 但 tools 缺失算「没声明工具」，所以 tool_choice 也要走。
+        let mut choice = json!({"model": "m", "tool_choice": "none"});
+        assert!(without_empty_tools(&mut choice));
+        assert_eq!(choice, json!({"model": "m"}));
+    }
+
+    #[test]
+    fn null_tools_count_as_nothing_declared() {
+        let mut p = json!({"tools": null, "tool_choice": "auto"});
+        assert!(without_empty_tools(&mut p));
+        assert_eq!(p, json!({}));
+    }
+
+    #[test]
+    fn tools_of_an_unknown_shape_are_left_alone() {
+        let mut p = json!({"tools": {"a": 1}, "tool_choice": "auto"});
+        let before = p.clone();
+        assert!(!without_empty_tools(&mut p));
+        assert_eq!(p, before);
+        let mut s = json!({"tools": "none", "tool_choice": "auto"});
+        let s0 = s.clone();
+        assert!(!without_empty_tools(&mut s));
+        assert_eq!(s, s0);
+    }
+
+    #[test]
+    fn other_top_level_fields_survive_the_empty_tools_removal() {
+        let mut p = json!({
+            "model": "m",
+            "stream": true,
+            "max_tokens": 64,
+            "extra_body": {"a": 1},
+            "tools": []
+        });
+        assert!(without_empty_tools(&mut p));
+        assert_eq!(p["stream"], json!(true));
+        assert_eq!(p["max_tokens"], json!(64));
+        assert_eq!(p["extra_body"], json!({"a": 1}));
+        assert!(p.get("tools").is_none());
+    }
+
+    #[test]
+    fn bodies_that_are_not_objects_are_left_alone_for_empty_tools() {
+        let mut arr = json!([{"tools": []}]);
+        let a0 = arr.clone();
+        assert!(!without_empty_tools(&mut arr));
+        assert_eq!(arr, a0);
     }
 }

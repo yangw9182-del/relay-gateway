@@ -551,6 +551,13 @@ fn normalize_wire_payload(
             if chat::without_ollama_options(&mut v) {
                 tracing::info!("已删掉 Chat 请求体顶层的 Ollama options（§4.257）");
             }
+            // §4.258：Codex 压缩上下文那一轮是它唯一不带工具的请求（`"tools": []`），
+            // 而中继会补 `tool_choice` / `parallel_tool_calls` 去对齐 ChatGPT 后端的形状。
+            // 没有工具时这三个字段什么也表达不了，Chat API 却会直接拒空 tools 与旁边
+            // 孤零零的 tool_choice（Open Design 的 amr-link 回 400 upstream_error）。
+            if chat::without_empty_tools(&mut v) {
+                tracing::info!("已删掉 Chat 请求里空的 tools 与旁边的 tool_choice（§4.258）");
+            }
             Ok(v)
         }
         Wire::Completions => completions::request_to_chat(raw_val),
