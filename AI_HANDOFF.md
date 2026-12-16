@@ -29646,6 +29646,191 @@ npm run build      12.75s（旧 9.18s）
 
 本次只改 `transition` 与规则顺序，零几何变化、零新增合成层。注解里不能出现反引号（文件内嵌在 TS 模板字符串里），这条在本轮踩了两次，`chkbt.py` 会直接报 `BACKTICK <line>`。
 
+### 4.233 两块滑块在省电模式下还在滑 —— 全站只剩这两处没做四态门控
+
+#### 4.233.1 为什么这一节从「横向比」拐到了滑块
+
+上一节收尾时把 11 个非首页页面横向过了一遍，本来打算写「非首页交互一致性」这一章。实测下来横向比基本是干净的：9 个有卡页面 × 前 3 张 `.apple-card` 的 `transitionProperty` 全是 `box-shadow, border-color, translate, scale`、`transitionDuration` 全是四臂 `0.18s`，`账号运维` 页用 CSSOM 递归 patches 了 26 条 `:hover` 规则后加探针实测，悬停四要素（translate -4px / scale 1.005 / accent 边框 / 加深阴影）全部生效。§4.229 抬特异性的修法在非首页也站住了。
+
+横向比查不出问题，就换了个角度：**按 transition 臂的类型做统计**，把每页所有带 `transform / translate / scale` 臂且 `duration > 5ms` 的元素数出来。结果是这样：
+
+```
+运行概览      base 251  →  ps1 ？  fx=off ？
+账号运维      base  50  →  ps1 49  fx=off 49
+其余非首页    同上量级，省电往往只少 1 个
+```
+
+**省电模式在非首页几乎什么都没停。** 一开始以为是大面积漏门控，翻到 `index.css` L1697-1710 才明白这是有意设计——那条注释写得很清楚：省电模式只停位移与缩放，颜色与阴影过渡照留（因为它们不产生合成层、不逐帧重绘）。所以 348 个残留 transition 里绝大多数是合法的。
+
+剩下该停却没停的，只有两块。它们都不是普通的「元素自己变色」，而是**绝对定位的滑块用 `transform` 做位移**——正是省电模式语义里最该停的那一类。
+
+#### 4.233.2 实测：两块滑块在省电与关动效下照滑
+
+两块滑块的源码位置：
+
+| 名称 | 文件 | 行 | 打断位移动画 |
+| --- | --- | --- | --- |
+| 侧栏激活滑块（§4.125） | `components/Sidebar.tsx` | L207-219 | `transition-[transform,height] duration-300 ease-out` |
+| SegmentedControl 选中块（§4.123） | `components/Controls.tsx` | L67-73 | `transition-[transform,width] duration-200 ease-out` |
+
+两者同型：一个 `absolute` 的 `<span>`，靠 React 算出的 `translate`（pill 是 `translateY`，seg 是 `translate(x, y)`）在父容器里移动。切页时那块高亮会从旧位置滑到新位置。
+
+在 `账号运维` 页读 computed（同一个元素，class 字符串恒定，只让四态标记变化）：
+
+```
+base       pill  tp "transform, height"  td 0.3s     tf cubic-bezier(0, 0, 0.2, 1)
+           seg   tp "transform, width"   td 0.2s
+ps1        pill  tp "transform, height"  td 0.3s     ← 省电一条都没拦
+           seg   tp "transform, width"   td 0.2s
+fx off     pill  tp "transform, height"  td 0.3s     ← 关动效也没拦
+           seg   tp "transform, width"   td 0.2s
+rm1        pill  tp "transform, height"  td 1e-06s   ← 只有全局兜底碰巧生效
+           seg   tp "transform, width"   td 1e-06s
+hidden=1   pill  td 0.3s
+           seg  td 0.2s
+```
+
+四态里只有 `data-reduce-motion='1'` 是「碰巧」被拦住的——它靠的是 `index.css` L322-334 那条全局兜底：
+
+```css
+html[data-reduce-motion='1'] * {
+  animation-duration: 0.001ms !important;
+  transition-duration: 0.001ms !important;
+}
+```
+
+`0.001ms` 计算下来读作 `1e-06s`，视觉上等于瞬断，但它是**广播式的**，不是针对性门控。省电与关动效两条完全没有兜底。
+
+**这是省电模式下全站唯一还在跑的真位移过渡。** 语义上直接打架：`index.css` L1697 那段注释明说「省电模式不做位移与缩放，只留边框/阴影」；`data-fx='off'` 的现有约定是整个动效族一起停（`.animate-fade-in`、弹层 `sheetIn`、`.rg-skip` 全关）。
+
+#### 4.233.3 同一个文件里的对照：`.rg-skip` 守了三态，滑块没守
+
+`index.css` L749-780 的 `.rg-skip`（跳到主内容链接）是同类物——它也在视口外用 `transform` 位移，`:focus-visible` 时滑回左上角。它的门控是这样的：
+
+```css
+html[data-reduce-motion='1'] .rg-skip,
+html[data-power-save='1'] .rg-skip,
+html[data-fx='off'] .rg-skip {
+  transition: none;
+}
+```
+
+三条齐全。而滑块两条都没有。同一份文件、同一类东西、两种待遇——这是最直接的证据，说明缺的是**遗漏**而不是**取舍**。
+
+#### 4.233.4 落盘的两处改动
+
+**改动 1：给侧栏滑块一个可钩的类名（`components/Sidebar.tsx` L210）。**
+
+原来那个 span 长这样：
+
+```jsx
+<span
+  aria-hidden
+  className={`pointer-events-none absolute left-0 top-0 w-full rounded-[10px] bg-sky-500/[0.09] ring-1 ring-inset ring-sky-500/25 dark:bg-sky-400/[0.14] dark:ring-sky-400/25 ${
+    pillReady ? 'transition-[transform,height] duration-300 ease-out' : ''
+  }`}
+  style={{ transform: `translateY(${pill.y}px)`, height: pill.h }}
+>
+```
+
+全是 Tailwind 工具类，**没有一个可钩的自定义类名**。CSS 里想命中它只能写结构选择器 `nav[aria-label='主导航'] > div.relative > span`——这种选择器一改 DOM 层级就失效，而且 `nav > div.relative > span` 这层结构在侧栏里并不唯一。
+
+只加了一个词：
+
+```jsx
+className={`rg-pill pointer-events-none absolute left-0 top-0 w-full rounded-[10px] bg-sky-500/[0.09] ring-1 ring-inset ring-sky-500/25 dark:bg-sky-400/[0.14] dark:ring-sky-400/25 ${
+  pillReady ? 'transition-[transform,height] duration-300 ease-out' : ''
+}`}
+```
+
+（`rg-pill` 这个名字在改动前的 CSS 里零命中，只在注释里被提到过「§4.125 激活态滑块」。`rg-seg-thumb` 同理——它虽然作为类名写在 `Controls.tsx` 里，但 `index.css` 里也没有任何规则用到它，属于「只存在于 JSX 的类名」。所以两块滑块此前在 CSS 侧都是**完全不可达**的。）
+
+**改动 2：`index.css` 在 `.rg-skip` 三态门控之后插一条规则（+约 40 行注释）。**
+
+```css
+html[data-power-save='1'] .rg-pill,
+html[data-fx='off'] .rg-pill,
+html[data-power-save='1'] .rg-seg-thumb,
+html[data-fx='off'] .rg-seg-thumb {
+  transition: none;
+}
+```
+
+三个技术判断：
+
+**（a）位置在 `@layer` 之外，不需要抬特异性。** Tailwind 的 `transition-[transform,height]` 会编译成 `transition-property: transform, height`，落在 `utilities` 层里。`index.css` 里裸写的规则不在任何 layer 中，而**未分层样式永远胜过分层样式**（CSS Cascade Layers 规范：unlayered 优先级高于任何 layer，与特异性无关）。所以这四条选择器虽然是 `(1,1,0)`/`(1,2,0)` 级别，实际已经是稳赢。这一点和之前修悬停阴影时的情况不同——那时是两条都在无分层区，只能靠抬特异性硬拼。
+
+**（b）`data-hidden='1'` 有意不写。** 窗口不可见时没有任何观察者，动画停不停都不影响功耗，而且 hidden 那一族的现有做法是只暂停 animation（`animation-play-state: paused`），不动 transition——保持一致性比补全矩阵更重要。
+
+**（c）`data-reduce-motion='1'` 也没写。** 全局 `1e-06s` 兜底已经覆盖到了（实测 `td 1e-06s`），再写一条 `transition: none` 属于重复表达，而且会掩盖「这条兜底在哪」这个信息。将来若要动全局兜底，滑块这里会跟着一起暴露出问题——这是好事，说明兜底是真在起作用。
+
+注释里把两块滑块的源码行号、修前四态实测表、`.rg-skip` 的不一致对照、以及上面三条判断都写了进去，避免下一个人看到「为什么这里有两条缺项」时误以为是漏改。
+
+#### 4.233.5 为什么用类名而不是结构选择器
+
+这条值得单独写，因为它决定了以后同类问题能不能被顺手修掉。
+
+结构选择器 `nav[aria-label='主导航'] > div.relative > span` 有三个问题：
+
+1. **脆。** 侧栏里加一层 wrapper、把 `div.relative` 换成 `div.relative.flex`、或者把 `<span>` 换个标签，选择器立刻静默失效——CSS 不会报错，只是不再命中，而这种失效**没有任何测试能发现**，只能靠人眼看出「滑块又开始滑了」。
+2. **不可复用。** 同样的门控要给 `rg-seg-thumb` 写一份，就得再发明一个结构选择器，两份都得各自维护。
+3. **读不懂。** 半年后看到 `nav[aria-label='主导航'] > div.relative > span` 这个选择器，没人能立刻说出它指代的是「那个高亮滑块」。
+
+一个类名的成本是一个词，收益是「以后所有门控都能一行命中」。`rg-pill` / `rg-seg-thumb` 现在成了这两个组件的**语义锚点**——注释里也记了这一点。
+
+#### 4.233.6 验收
+
+`reload({ignoreCache:true})` 两次（Vite dev 缓存顽固，一次常常不生效），在 `账号运维` 页读两块滑块的 computed：
+
+```
+状态             pill                                       seg (n = 2)
+base  ps=0 fx=on  rm=0   tp "transform, height"  td 0.3s    tp "transform, width"  td 0.2s
+ps1   ps=1 fx=on  rm=0   tp "none"               td 0s      tp "none"              td 0s
+fxoff ps=0 fx=off rm=0   tp "none"               td 0s      tp "none"              td 0s
+rm1   ps=0 fx=on  rm=1   tp "transform, height"  td 1e-06s  tp "transform, width"  td 1e-06s
+reset ps=0 fx=on  rm=0   tp "transform, height"  td 0.3s    tp "transform, width"  td 0.2s
+```
+
+四条全部符合预期：
+
+- 省电与关动效：`0.3s` / `0.2s` → `none` / `0s`，视觉上瞬移。
+- 减少动效：维持 `1e-06s`（全局兜底仍在起作用，没有被新规则抢走）。
+- 拨回 base：立刻恢复 `0.3s` / `0.2s`，说明门控是纯声明式的、不残留状态。
+
+**落位本身没受影响。** 切回「运行概览」后量 `.rg-pill`：
+
+```
+rect       [12, 82, 190, 36]
+transform  matrix(1, 0, 0, 1, 0, 21.75)
+td         0.3s
+```
+
+`translateY(21.75px)` 仍然正确落在第 2 个导航项上。门控只是去掉了「从 A 滑到 B」这段插值，终点位置仍由 JS 算出的 `translate` 决定。
+
+收尾状态：`{ t:'graphite', d:false, g:'0', fx:'on', ps:'0', rm:'0', hid:'0' }`，停在「运行概览」，`.rg-dash .react-grid-item` 14 个，无探针残留。
+
+#### 4.233.7 门禁
+
+```
+npx tsc --noEmit   exit 0
+chkbt.py           css block lines 77 .. 1053   issues 0   total lines 2026
+                   （Overview.tsx 一个字节没动，基线不变）
+chkcss.py          lines 3805   bytes 190660   open braces 334 = close braces 334
+                   unclosed comments 0   max depth>3 lines 0
+                   （旧基线 3766 行 / 188475 B / 333=333 → +39 行 / +2185 B）
+npm run build      11.85s
+                   CSS index-DB7SZ-Kr.css  108.32 kB（gzip 19.04）
+                   旧 index-BQRfPn_o.css   108.19 kB / 19.02  → +0.13 kB
+                   这次 CSS 产物的 hash 变了，因为 index.css 真的改了
+                   （§4.232 那次 hash 不变，是因为改的是内嵌 <style>，它跟着 JS 走）
+                   JS  index-CBmmP5gR.js   422.59 kB（gzip 132.85）
+                   旧 index-DaZpjm94.js    422.58 kB / 132.85  → +0.01 kB
+                   （Sidebar.tsx 只是多了一个类名词，压缩后几乎不涨）
+                   react 0.06 / icons 42.51 / grid 211.66 / charts 449.09 均不变
+```
+
+改动文件两个：`desktop/src/index.css`（+39 行）与 `desktop/src/components/Sidebar.tsx`（+1 个类名）。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
