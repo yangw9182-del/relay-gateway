@@ -35295,6 +35295,175 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
 
 与最近几节的接续：§4.242 管「tools 形状归一」、§4.260 管「删 `strict: false`」、§4.261 管「历史调用补 stub」、§4.262 管「根 union 折成 object」、本节管「object 节点补空 `required`」—— 五节都在 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律，共同让工具声明这部分在各家严格上游面前都能过。
 
+### 4.264 magpie xai_body 的 withoutStop 删掉 Chat 请求顶层 Grok 不收的停止序列（chat::without_stop）
+
+#### 4.264.1 本轮范围与结论
+
+xAI 自家的 `/v1/chat/completions` 与 `/v1/messages` 不接受任何**非空**的停止序列，直接回：
+
+```text
+Model grok-4.7 does not support parameter stop.
+```
+
+（#3392，guqing：Claude Code 的 auto-mode 分类器请求里带 `["</block>"]`。）同一组对照实验里，**空的** `stop: []` 与 `stop: ""` 它照收，`/v1/responses` 也照收 —— 收不了的是那个非空的值。
+
+本轮把 magpie `internal/gateway/xai_body.go`（pin `7eb2342`，9223 B）里的 `withoutStop` 在 Chat 一侧的语义移植成 `chat::without_stop`，并加一个只用模型名判断的 `chat::grok_model` 做门控。
+
+| 场景 | 旧行为 | 新行为 |
+|---|---|---|
+| `stop: ["</block>"]` | 原样（xAI 400） | 删掉 `stop` |
+| `stop: "\n\nHuman:"`（单个字符串） | 原样（xAI 400） | 删掉 `stop` |
+| `stop_sequences: ["END"]`（Anthropic 名字） | 原样 | 删掉 `stop_sequences` |
+| `stop: []` | 原样（xAI 收） | 原样（`false`，一个字节不动） |
+| `stop: ""` | 原样（xAI 收） | 原样（`false`） |
+| `stop: null` | 原样 | 原样（`false`） |
+| 没有 `stop` / `stop_sequences` | 原样 | 原样（`false`） |
+| 模型名不含 `grok` | 原样 | 原样（门控不进，`false`） |
+| 消息里的 `stop`（不是顶层） | 原样 | 原样 |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs`：`pub fn without_stop(&mut Value) -> bool`、`pub fn grok_model(&str) -> bool` + 8 个单测 |
+| 挂点 | `crates/gw-api/src/relay.rs` 的 `normalize_wire_payload`：`Wire::Chat` 分支最末（`without_empty_tools` 之后、`Ok(v)` 之前），带 `asked_model` 门控 |
+| 依赖 | 无新增（纯 `serde_json`，`Cargo.toml` / `Cargo.lock` 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 189 → **197**）；clippy 零 warning；`rustfmt --check chat.rs` RC=0 |
+
+**明确不做**：同文件的 `withoutNullReasoningContent`（Responses 的 `input[]` 里 `type:"reasoning"` 项删 `content: null`）与 `systemTurnsFolded`（把 Messages 里中途出现的 `system` 轮折进顶层 `system`）本轮都不做 —— 前者要走 `Wire::Responses` 分支、后者要走 `Wire::Anthropic` 分支，而两个分支现在都是直接 `request_to_chat(...)` 转成 Chat 体、**没有** Chat 分支这套逐条修补的挂点；要做得先给那两条路径也建同样的管线，工作量与本轮不成比例。
+
+#### 4.264.2 契约一：`grok_model` 门控
+
+```rust
+pub fn grok_model(model: &str) -> bool {
+    model.to_ascii_lowercase().contains("grok")
+}
+```
+
+与 [`mistral_model`]、[`kimi_model`] 同一路：只按模型名判断。原因还是本地的 `Group` 配置只有 `base_url` / `request_url`，没有厂商 preset 层，拿不到「这个上游是不是 xAI 自家 API」。
+
+上游用的是 `p.VendorHost() != "api.x.ai"` 直接返回，比这里严（只有 `api.x.ai` 这一个 host 才改）。本地的门控更宽：Grok 模型经第三方中继（OpenRouter 的 `x-ai/grok-3`、各家代理）时，最终打的往往还是 xAI 的 API，停止序列一样会被拒，所以按模型名放行更实用。代价是「某个自建 Grok 兼容服务端其实支持 `stop`」时它也会被删 —— 写进 §4.264.8 取舍。
+
+#### 4.264.3 契约二：`without_stop` 的主体
+
+```rust
+pub fn without_stop(payload: &mut Value) -> bool
+```
+
+1. `payload.as_object_mut()` 失败 → `false`；
+2. 对 `["stop", "stop_sequences"]` 两个键各判一次「要不要留」：
+
+   ```rust
+   let keep = match obj.get(k) {
+       None => true,
+       Some(Value::Null) => true,
+       Some(Value::Array(a)) => a.is_empty(),
+       Some(Value::String(s)) => s.is_empty(),
+       _ => false,
+   };
+   ```
+
+3. `!keep && obj.remove(k).is_some()` → `changed = true`；
+4. 返回 `changed`。
+
+「留」的四种情形与上游一一对应：键不在、`null`、空数组、空字符串都是 xAI 照收的形状；其余（非空数组、非空字符串、数字、对象、布尔）一律删。
+
+**与上游的一处实现差异**：Go 的 `withoutStop` 先做 `bodyHas` 预筛、再 `topGet` 判形状、最后整体解码 + `marshalPlain` 重序列化整个体。本地在 `Value` 层直接 `remove`，其余字段（`messages` 数组的元素顺序、数字的表示）由 `serde_json` 自己保持原值，比 Go 的「整体 map 重编码」更保险 —— Go 那边用 `dec.UseNumber()` 才不掉精度，本地 `Value::Number` 本来就保原样。
+
+#### 4.264.4 与同族顶层字段清理函数的关系
+
+| 函数 | 位置 | 分工 |
+|---|---|---|
+| `without_ollama_options`（§4.257） | 在前 | 删 `options`；与 `stop` 无交集 |
+| `without_empty_tools`（§4.258） | 在前 | 删空 `tools` 与旁边的 `tool_choice`；若它删空了 `tools`，本条仍照常看 `stop` |
+| `without_tool_strict`（§4.260） | 在前 | 删工具上的 `strict: false`；在 `tools[]` 里，与顶层无关 |
+| `tools_required_filled`（§4.263） | 在前 | 补 `required: []`；在 schema 里，与顶层无关 |
+| `without_stop`（本节） | 最末 | 只动顶层 `stop` / `stop_sequences` |
+
+五条纪律一致：全是 `&mut Value -> bool`、无相关输入返回 `false` 且不写任何字段、在 `normalize_wire_payload` 的 Chat 分支里按顺序调用。排在最末的理由：它带**模型门控**，而 `asked_model` 是 §4.255 处算好的局部值；放在最后可以保证前面所有改写都完成后再判，也不会因为前面某步插了 `model` 而让门控读到不同的值。
+
+#### 4.264.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 空值放过 | `null` / `[]` / `""` 都算「留」 | xAI 的对照实验里这三种都收 |
+| 只删顶层 | `obj.remove(k)`，不递归 | 消息里的同名键不属于 Chat 的契约字段，删了是误伤 |
+| 两个键都管 | `stop` 与 `stop_sequences` | 同一个函数也会被 Translate 之后的体碰到（Anthropic 名字） |
+| 门控靠模型名 | `grok_model` | 本地无厂商 preset 层，见 §4.264.2 |
+| 不新建依赖 | 纯 `serde_json` | 无哈希、无编解码 |
+
+#### 4.264.6 接入点与出口分发
+
+`crates/gw-api/src/relay.rs` 的 `normalize_wire_payload` 的 `Wire::Chat` 分支最末：
+
+```rust
+if chat::without_empty_tools(&mut v) { ... §4.258 }
+// §4.264：xAI 自家的 /v1/chat/completions 与 /v1/messages 对任何非空的停止序列都回
+// "Model grok-4.7 does not support parameter stop."（Claude Code 的 auto-mode
+// 分类器带 ["</block>"]）；空的列表或空字符串它照收。这里删掉非空的 stop 与
+// stop_sequences，回复会越过原停点一点但 max_tokens 仍兜住。只在模型名看得出是
+// Grok 家的时候做；没有停止序列的请求逐字节不动。
+if asked_model.as_deref().is_some_and(chat::grok_model) && chat::without_stop(&mut v) {
+    tracing::info!("已删掉 Chat 请求里 Grok 不支持的停止序列（§4.264）");
+}
+Ok(v)
+```
+
+**为什么必须在这一层**：`relay_any` 后面有一段重编码（插 `model`、`extra_body_for`），但 `cap_body` 缓存命中会**绕过**那段重编码；若只在重编码处删，命中缓存的请求就漏了。`normalize_wire_payload` 在任何缓存/重编码之前对 `Value` 生效。
+
+**覆盖范围**：`relay_any` 消费的 Chat 入口 —— `chat_completions`、`global_chat`、`responses`、`messages`、`legacy_completions`、`gemini` 等，凡经 `normalize_wire_payload(Wire::Chat, …)` 的请求都被这一层覆盖（Responses / Anthropic / Gemini 入口的请求体被转成 Chat 之后同样经过这里，所以 `stop_sequences` 也管得住）。**不经过** `normalize_wire_payload` 的原样转发路径（`relay_passthrough_core` 及其 `passthrough_for_group` 等）不享受本条 —— 与前面各节同样的边界。
+
+出口侧不需要改动：只是请求体在 `Value` 层被改，后面照旧选号、转发、编码。
+
+#### 4.264.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0
+cargo test --workspace                                         RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 197（189 + 8），0 failed
+cargo test -p gw-protocol                                      197 passed / 0 failed
+cargo clippy -p gw-protocol -p gw-api --all-targets             CLIPPY_DONE（新代码零 warning，无 error）
+rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
+```
+
+8 个单测（追加在 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_stop_sequence_list_is_dropped_for_grok` | `stop: ["</block>"]` → 键消失、`model` 留着；再跑 false 不变 |
+| `a_single_stop_string_and_stop_sequences_go_too` | 单字符串 `stop`、`stop_sequences`、两者同在一次清掉 |
+| `empty_and_null_stop_values_are_left_alone` | `[]` / `""` / `null` 三种都 false 且不变；无键也 false |
+| `bodies_that_are_not_objects_are_left_alone_for_stop` | 数组体、字符串体 → false 不变 |
+| `a_stop_of_an_unusual_shape_still_goes` | `stop: 3` 与 `stop: {...}` 都删（xAI 一样不收） |
+| `only_grok_models_ask_for_the_stop_removal` | `grok-4` / `grok-4.7` / `GROK-code-fast-1` / `x-ai/grok-3` true；gpt / claude / deepseek / mistral / gemini / 空 false |
+| `other_top_level_fields_survive_the_stop_removal` | `max_tokens` / `temperature` / `messages` 都留着 |
+| `a_message_level_stop_key_is_not_the_top_level_one` | 消息里的 `stop` 不动、返回 false |
+
+改动文件清单（2 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/chat.rs` | LF | **181790 B → 187252 B**：在 `MISTRAL_*` 常量之前新增 `grok_model` + `without_stop` + 8 测；已 rustfmt |
+| `crates/gw-api/src/relay.rs` | LF | **113947 B → 114688 B**：`normalize_wire_payload` Chat 分支最末加 6 行中文注释 + 门控调用 |
+
+#### 4.264.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（五条）：
+
+1. **空值一个字节不动**：`null` / `[]` / `""` 三种都由 `keep = true` 分支挡掉，`remove` 不会被调用。
+2. **没有停止序列不动**：两个键都不在时 `keep` 全为 true，函数返回 `false`，`Value` 不变。
+3. **非 Grok 模型不动**：`asked_model.as_deref().is_some_and(chat::grok_model)` 为 false 时整个 `&&` 短路，`without_stop` 根本不被调用。
+4. **非对象体不动**：`as_object_mut()` 失败即返回 `false`。
+5. **只删两个顶层键，不碰别的**：`messages` / `max_tokens` / `temperature` / `tools` / `tool_choice` 全部原样，测试里逐项钉住。
+
+**已知取舍**（四项）：
+
+- **门控比上游宽**：上游只在 `VendorHost() == "api.x.ai"` 时改；本地按模型名放行，因为拿不到 host 层。好处是经中继的 Grok 请求也被覆盖，坏处是「自建的、其实支持 `stop` 的 Grok 兼容服务端」也会被删掉停止序列 —— 回复会继续到 `max_tokens` 为止，而不是在停止序列处截断。
+- **删停止序列会改变输出长度**：这是本条唯一真正的语义改动（不是等价变换）。上游的论证是「分类器的解析器对带不带收尾标签两种都认，且 `max_tokens` 仍然兜住」，本地沿用；对把 `stop` 当**硬边界**用的调用方（例如要求输出必须停在某个标记）会有影响 —— 但这类调用方在 xAI 上本来就是 400，删掉至少让它能跑。
+- **`withoutNullReasoningContent` / `systemTurnsFolded` 未移植**：它们在 `Wire::Responses` / `Wire::Anthropic` 分支上，那两条分支现在是 `request_to_chat(...)` 一次转换，没有 Chat 这套逐条修补管线；要做得先给它们建管线（见 §4.264.1）。
+- **只覆盖 `normalize_wire_payload` 的 Chat 分支**：`relay_passthrough*` 原样转发路径不改 body，因此这类请求不会享受本条。
+
+与最近几节的接续：§4.260 管「删工具上的 `strict: false`」、§4.263 管「object 节点补空 `required`」、本节管「删顶层 Grok 不收的停止序列」—— 三节都源自 magpie 的 `xai_body.go` 家族，都在 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律。前两节是**语义等价**的修补，本节是唯一一处真正的行为改动，已在上面写明。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
