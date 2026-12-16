@@ -34951,6 +34951,175 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
 - **与 §4.258 的顺序**：本节排在 `without_empty_tools` 之前（因为整段 `Wire::Chat` 的顺序里 `without_empty_tools` 是倒数第二步）——注意看 .6 列出的实际顺序：`with_history_tools` 在 `shape_tools` 之后立刻跑，`without_empty_tools` 在最后。所以历史上调用过工具、又发 `"tools": []` 的请求，本节会先把 `tools` 填上 stub，§4.258 便不再命中；反之历史里没有调用时，§4.258 照旧删空 tools。两者不冲突：前者需要 stub 才活得下去，后者只是清掉无用的空壳。
 - **每轮都补同一个 stub**：占位声明不是「一次性」的，下一轮如果历史里还留着那个调用、`tools` 还没声明它，就再补一次。这与上游一致（上游也是每轮按当前 `tools` 重算），也是唯一正确的做法——上游不认识这个工具，只有每轮都说一遍才不会被拒。
 
+### 4.262 magpie object_root 把工具参数根上的 oneOf/anyOf/allOf 折成 object（chat::object_roots）—— 只认 object 根的上游也能接住 Codex 的工具
+
+#### 4.262.1 本轮范围与结论
+
+Codex 桌面端的 `codex_app automation_update` 这类工具，在 `parameters` 的**根**上放的是 `anyOf`（而不是 `type: "object"`）。这在 JSON Schema 里完全合法，但好几家的接口只认 object 根：
+
+| 上游 | 原文报错 | 编号 |
+|---|---|---|
+| xAI | `tool parameter root must be an object type` | #1271 |
+| Anthropic | `input_schema does not support oneOf, allOf, or anyOf at the top level` | #646 |
+| 按 OpenAI 的样子校验收 | `schema must have type 'object' and not have 'oneOf'/'anyOf'/'allOf'/...` | #1493 |
+| 同上，且根上没有 `type` | `schema must be a JSON Schema of 'type: "object"', got 'type: "None"'` | #1493 |
+
+只要命中一条，整个请求被拒、整轮走不动。本轮把 magpie `internal/gateway/object_root.go`（pin `7eb2342`，4417 B）的 `objectRootsBody` / `foldTools` 的 **Chat 一半**，连同它依赖的 `internal/provider/grok.go` 里的 `ObjectRoot` / `objectRootIn` / `nestedUnion` / `appendDistinct` / `grokRef`，移植成 `chat::object_roots`：把根上的 union 折成一个 `type: "object"`，各分支的字段并起来。
+
+| 场景 | 旧行为 | 新行为 |
+|---|---|---|
+| 根是 `anyOf` / `oneOf` 的若干 object 分支 | 原样（上游拒） | 折成 object，字段并集，只有各分支都要求的字段留 `required` |
+| 根是 `allOf` | 原样（上游拒） | 各分支字段与 `required` 全部并进来，删 `allOf` |
+| 根已经是 `type: "object"` 且没有 union | 原样 | 原样（`false`，一字不动） |
+| 根没有 `type`、只有 `properties` | 原样（上游按 `type: "None"` 拒） | 补 `type: "object"`，其余字段保留 |
+| 分支不是 object 也没有 `properties`（如 `{"type":"string"}`） | 原样 | 该分支丢掉，其余照折 |
+| 分支是 `{"$ref":"#/$defs/x"}` 或 `#/definitions/x` | 原样 | 解引用后当分支用 |
+| 分支自己也是 union | 原样 | 先递归折它（最多 8 层），再并字段 |
+| 两个分支给同一个字段不同 schema | 原样 | 该字段变成 `{"anyOf":[分支1的, 分支2的]}` |
+| `tools` 缺失 / 非数组 / 工具没有 `function.parameters` | 原样 | 原样（`false`） |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs`：`pub fn object_roots(&mut Value) -> bool` + 私有 `schema_branch` / `nested_union` / `append_distinct` / `object_root_in` + 11 个单测 |
+| 挂点 | `crates/gw-api/src/relay.rs` 的 `normalize_wire_payload`：`Wire::Chat` 分支，`shape_tools`（§4.242）之后、`with_history_tools`（§4.261）之前 |
+| 依赖 | 无新增（纯 `serde_json` + `HashMap`/`HashSet`，`Cargo.toml` / `Cargo.lock` 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 168 → **179**）；clippy 零新 warning；`rustfmt --check chat.rs` RC=0 |
+
+**明确不移植**：`foldTools` 的另外两种协议形状——Responses 的平铺 `parameters`（以及 `type: "namespace"` 时递归它的 `tools`）、Anthropic 的 `input_schema`。本地的 `object_roots` 只走 Chat 形状 `tools[].function.parameters`；这两条留待以后按协议分别落地（写进 .8 取舍）。同时上游的「被拒后重试才折」（`s.fits(rootUnionRefused)` / `markUnfit`）、以及 xAI 自家 API 与 Messages 上的**一律折**，在本地无 unfit 记忆层的情况下统一取「无条件折」：已经是 object 根且没有 union 的工具一个字节不动，所以对能接受的厂商无害。
+
+#### 4.262.2 契约一：`schema_branch` 解引用
+
+```rust
+fn schema_branch<'a>(root: &'a Map<String, Value>, b: &'a Value) -> Option<&'a Map<String, Value>>
+```
+
+- 分支不是对象 → `None`（整个分支丢掉）；
+- 没有 `$ref`，或 `$ref` 是空字符串 → 就是它自己；
+- `$ref` 以 `#/$defs/` 开头 → 取 `root["$defs"][名字]`；以 `#/definitions/` 开头 → 取 `root["definitions"][名字]`；
+- 取到的东西必须是对象，否则 `None`；
+- 其它形态的 `$ref`（远程引用、`#/properties/x` 之类）→ `None`。
+
+对应上游 `grokRef`：它只认 `#/$defs/` 与 `#/definitions/` 两个前缀，取不到就返回 `nil`，调用方把 `nil` 当「这个分支不要」。
+
+#### 4.262.3 契约二：`object_root_in` 的折法
+
+```rust
+fn object_root_in(root: &Map<String, Value>, ps: &mut Map<String, Value>, depth: usize) -> bool
+```
+
+1. **判定要不要动**：`type == "object"` 且 `anyOf`/`oneOf`/`allOf` 一个都没有 → `false`（一字节不动）。反之（有 union，或 `type` 不是 `object` / 缺失）继续。
+2. **取出根自己的东西**：`properties`（缺失或非对象 → 空 Map）、`required`（非数组 → 空）、`allOf`（非数组 → 空）。
+3. **`allOf`**：每个分支经 `schema_branch` 解引用，其 `properties` **只在根还没有这个键时**补进去（根自己写的优先），其 `required` 全部追加。之后删 `allOf`。
+4. **`anyOf` / `oneOf`**：逐个分支解引用；分支若自己也是 union 且 `depth < 8`，先递归折它；折完既不是 `type: "object"` 也没有 `properties` 的分支丢掉；剩下的收进 `branches`。之后删这两个键。
+5. **字段并集**：按「各分支内 key 排序、首次出现序」遍历每个分支的 `properties`，根已有的键跳过；同一个键在多个分支出现 → 收进 `from[键]` 列表，用 `append_distinct` 去重（完全相同的 schema 不重复加）。一个 schema 直接用，多个变成 `{"anyOf":[...]}`。
+6. **`required` 交集**：第一个分支的 `required` 全收，之后每个分支 `retain` 一次（只留大家都要的），最后与步骤 3 追加的 `required` 合并、按字符串去重。
+7. **写回**：`type = "object"`、`properties` = 并集；`required` 为空则**删键**（不写空数组），否则写回。
+
+与上游逐项一致，唯一的实现差异是上游用 `gjson` 读、`sjson` 写，本地直接操作 `serde_json::Map`；语义等价。
+
+#### 4.262.4 与同族函数的关系
+
+| 本文件函数 | 是否要求 | 关系 |
+|---|---|---|
+| `shape_tools`（§4.242） | **必须在前** | 它会把 `{"type":"function","name","parameters"}` 这种平铺形状搬进 `function` 对象；`object_roots` 只认 `function.parameters` |
+| `with_history_tools`（§4.261） | 在本条**之后** | 它补的 stub 是 `parameters: {"type":"object","properties":{}}`，本来就是 object 根，不会被折；排在后面还能让 `declare_tool_names` 读到已折好的工具 |
+| `without_tool_strict`（§4.260） | 在更后面 | 删 `strict: false`，与 schema 无关 |
+| `without_empty_tools`（§4.258） | 在最后 | 空 `tools` 直接删掉，折之前跑也无意义（没有工具可折），但排在后面可保证「补了 stub 之后才判空」 |
+
+四条同级纪律：都是 `&mut Value -> bool`、无相关输入返回 `false` 且不写任何字段、在 `normalize_wire_payload` 的 Chat 分支按顺序调用。
+
+#### 4.262.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 不重复同一个 schema | `append_distinct` 只加「没有完全相同的」 | 上游 `appendDistinct` 同理；避免 `{"anyOf":[{"type":"string"},{"type":"string"}]}` 这种膨胀 |
+| 嵌套 union 最多 8 层 | `depth < 8` 才递归 | 上游 `objectRootIn(…, depth+1)` 有同一个上限，防病态 schema |
+| 根自己的 `properties` 优先 | `allOf` 分支 `or_insert`、`anyOf` 分支 `props.contains_key` 跳过 | 上游先取根的 `properties` 再让分支补 |
+| `required` 为空就删键 | `ps.remove("required")` | 与上游 `sjson.Delete(ps, "required")` 一致；空数组会被某些校验器当成「无必填」之外的东西 |
+| 只重编码命中的工具 | 每个工具单独判定，没改动就不写 | 折的结果与原工具其它字段（`description`、`strict`）无关，不碰 |
+| 不引新依赖 | 纯 `serde_json` + `HashMap`/`HashSet` | 无哈希算法、无编解码 |
+
+#### 4.262.6 接入点与出口分发
+
+`crates/gw-api/src/relay.rs` 的 `normalize_wire_payload` 的 `Wire::Chat` 分支现在是这样排序的：
+
+```rust
+let mut v = raw_val.clone();
+if chat::developer_as_system(&mut v) { … §4.254 }
+if chat::shape_tools(&mut v) { … §4.242 }
+if chat::object_roots(&mut v) {
+    tracing::info!("已把 Chat 请求里工具参数根上的 oneOf/anyOf/allOf 折成 object（§4.262）");
+}
+if chat::with_history_tools(&mut v) { … §4.261 }
+if chat::without_tool_strict(&mut v) { … §4.260 }
+if chat::call_ids(&mut v) { … §4.247 }
+// … §4.248 / §4.250 / §4.251 / §4.252 / §4.253 / §4.255 / §4.256 / §4.259 / §4.257 / §4.258
+Ok(v)
+```
+
+**为什么必须排在 `shape_tools` 之后**：`shape_tools` 才把平铺的工具搬进 `function`，`object_roots` 只认 `tools[].function.parameters`；排在前面就会漏掉这类工具。
+
+**为什么排在 `with_history_tools` 之前**：先折真工具的根，再补 stub；stub 的 `parameters` 本来就合法，顺序不影响，但「先真后补」让 tracing 的顺序与上游一致。
+
+**为什么在 Value 层**：`relay_any` 后面有一段重编码（插 `model`、`extra_body_for`），但 `cap_body` 缓存命中会**绕过**它；只在重编码处折，命中缓存的请求就漏了。`normalize_wire_payload` 在任何缓存/重编码之前对 `Value` 生效。
+
+**覆盖范围**：凡经 `normalize_wire_payload(Wire::Chat, …)` 的 Chat 入口（`chat_completions`、`global_chat`、`responses`、`messages`、`legacy_completions`、`gemini` 等）都覆盖。**不经过**的原样转发路径（`relay_passthrough_core` 及其 `passthrough_for_group`）不享受本条 —— 与 §4.242 – §4.261 同样的边界。
+
+出口侧不需要改动：只是请求体在 `Value` 层被改，后面照旧选号、转发、编码。
+
+#### 4.262.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0 (18.79s)
+cargo test --workspace                                         RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 179（168 + 11），0 failed
+cargo test -p gw-protocol                                      179 passed / 0 failed
+cargo clippy -p gw-protocol -p gw-api --all-targets             CLIPPY_DONE（新代码零 warning，无 error）
+rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
+```
+
+11 个单测（追加在 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_root_any_of_of_objects_is_folded_into_one_object` | 两个无共同必填的分支 → 字段并集、`required` 键消失、`anyOf` 消失；再跑一次 false 且不变 |
+| `a_field_every_branch_requires_stays_required` | 两分支都要 `k` → `required: ["k"]`，各自独有的不留下 |
+| `all_of_branches_are_all_merged` | `allOf` 两分支字段与 `required` 全部并入、`allOf` 删掉 |
+| `a_field_the_branches_give_different_schemas_takes_any_of_them` | 同名字段 `v` 两种 schema → `{"anyOf":[{"type":"string"},{"type":"integer"}]}` |
+| `a_schema_already_an_object_without_a_union_is_left_alone` | 已是 object 且无 union → false 且 Value 不变 |
+| `a_root_without_a_type_gains_one` | 只有 `properties` 没有 `type` → 补 `type:"object"`，返回 true |
+| `branches_that_are_not_objects_are_left_out` | `{"type":"string"}` 分支丢掉，object 分支留下 |
+| `a_local_ref_branch_is_read_from_the_defs` | `{"$ref":"#/$defs/a"}` 从 `$defs` 解引用后并字段 |
+| `nested_unions_are_folded_first_so_their_fields_survive` | 分支自身是 anyOf → 内层字段 `inner` 与兄弟分支的 `outer` 都在 |
+| `tools_of_other_shapes_and_bodies_without_tools_are_left_alone` | `input_schema` / 平铺 `name` / 字符串工具 / 无 tools / `tools:"none"` / 数组体 → false 不变 |
+| `only_the_tools_that_have_a_union_are_rewritten` | 一个 plain 一个 unioned → 只改后者，前者一字节不动 |
+
+改动文件清单（2 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/chat.rs` | LF | **154928 B → 170176 B，3894 → 4273 行**：在 `without_tool_strict` 之后、`/// Mistral 一条 Chat 请求最多收几张图。` 之前新增 `object_roots` / `schema_branch` / `nested_union` / `append_distinct` / `object_root_in` + 11 测；已 rustfmt |
+| `crates/gw-api/src/relay.rs` | LF | **112532 B → 113328 B，2568 → 2577 行**：`normalize_wire_payload` Chat 分支在 `shape_tools` 之后、`with_history_tools` 之前加 6 行中文注释 + `object_roots` 调用 |
+
+#### 4.262.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（五条）：
+
+1. **object 根且无 union 不动**：`type == "object"` 且三个 union 键都不存在 → `object_root_in` 立刻 `false`，工具一字节没碰。
+2. **`tools` 形状不认识就不动**：`tools` 缺失 / `null` / 非数组 → `false`；工具不是对象、没有 `function`、`function.parameters` 不是对象 → 该工具跳过，其余照常。
+3. **分支认不出就丢它，不动别的**：分支非对象、`$ref` 指不到、折完不是 object 也没有 `properties` → 该分支不进并集，其它分支照折。
+4. **`required` 只留交集**：分支特有的必填字段不会被误升成根的必填，避免「必须有但其实这分支不需要」的假约束。
+5. **同轮顺序不干扰**：`shape_tools`（把平铺工具搬进 `function`）→ `object_roots`（只改 `function.parameters` 的根）→ `with_history_tools`（在 `tools[]` 末尾追加 stub）→ `without_tool_strict`（删 `strict: false`）四条改的字段互不重叠；每条都是「没命中就不写」。
+
+**已知取舍**（三项）：
+
+- **只做 Chat 形状**：Responses 的平铺 `parameters`、`type: "namespace"` 的递归 `tools`、Anthropic 的 `input_schema` 都不折。它们的协议各自有自己的入口（`responses.rs`、`anthropic.rs` 的请求侧），需要单独一节；本地先把最常见的 Chat 路由覆盖住。
+- **无条件折，不等被拒**：上游先照原样发、吃到 4xx 才 `markUnfit` 并重试。本地没有 unfit 记忆层，改为一律折。对已经是 object 根的工具零影响，所以对能接受的厂商无副作用；代价是每轮都会扫一遍 `tools`（纯内存、成本线性于工具数与 schema 大小）。
+- **`$ref` 只认本地 `#/$defs/` 与 `#/definitions/`**：远程引用、`#/properties/x` 这类不算分支。上游 `grokRef` 同样只认这两个前缀；远程引用的 schema 本来就不该在工具参数里出现。
+
+与最近几节的接续：§4.242 管「tools 形状归一」、§4.260 管「删掉等于默认值的 `strict: false`」、§4.261 管「给历史调用的工具补 stub」、本节管「把工具参数根上的 union 折成 object」——四节都在 `normalize_wire_payload` 的 `Wire::Chat` 分支，同一份「没命中就逐字节不动」的纪律，共同让越来越挑剔的上游都能接住客户端发来的工具声明。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
