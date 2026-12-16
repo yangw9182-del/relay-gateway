@@ -76,6 +76,11 @@ pub struct App {
     pub bun_host: Arc<gw_runtime::bun_host::BunPluginHost>,
     pub privacy_masking: AtomicBool,
     pub mask_stats: Arc<MaskStats>,
+    /// 进程内的「上游单请求字节上限」记忆（§4.239 请求体拟合与拒绝后重发用）。
+    ///
+    /// 只记「某个站一次最多吃多少字节」这一件事，进程存活期有效；没学到上限
+    /// 时读到的永远是 0，整条 body-cap 路径一次都不会触发。
+    pub body_caps: Arc<gw_runtime::bodycap::BodyCaps>,
     /// 后台自动抢救 / 浏览器接管任务状态
     pub failover_job: Mutex<BgJobState>,
     pub rescue_job: Mutex<BgJobState>,
@@ -209,6 +214,7 @@ impl App {
             bun_host,
             privacy_masking: AtomicBool::new(masking_on),
             mask_stats: Arc::new(MaskStats::default()),
+            body_caps: Arc::new(gw_runtime::bodycap::BodyCaps::default()),
             failover_job: Mutex::new(BgJobState::default()),
             rescue_job: Mutex::new(BgJobState::default()),
             last_selftest: Mutex::new(None),

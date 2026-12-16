@@ -4,6 +4,7 @@
 //! 管代理、跑签到。所有副作用都收敛在这里，`gw-api` 只做协议适配。
 
 pub mod affinity;
+pub mod bodycap;
 pub mod bun_host;
 pub mod caps;
 pub mod checkin;

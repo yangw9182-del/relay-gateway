@@ -21,6 +21,7 @@ use gw_core::error::ErrKind;
 use gw_core::model::model_key;
 use gw_protocol::sse::{frame, SseBuffer, SseEvent};
 use gw_protocol::{anthropic, completions, gemini, responses, StreamEncoder, Wire};
+use gw_runtime::bodycap::{self, Shape};
 use gw_runtime::picker::{self, PickCtx};
 use serde_json::{json, Map, Value};
 
@@ -101,6 +102,76 @@ pub fn wire_error(wire: Wire, status: StatusCode, kind: &str, message: impl Into
 /// 默认 OpenAI 错误响应体。
 pub fn api_error(status: StatusCode, kind: &str, message: impl Into<String>) -> Response {
     wire_error(Wire::Chat, status, kind, message)
+}
+
+/// 线协议 → 历史数组/图像 part 的形状（§4.239）。
+fn body_shape(wire: Wire) -> Shape {
+    match wire {
+        Wire::Responses => Shape::Responses,
+        Wire::Anthropic => Shape::Anthropic,
+        Wire::Gemini => Shape::Gemini,
+        _ => Shape::Chat,
+    }
+}
+
+/// 请求期拟合：这个站的一次上限已知、且本请求已到上限的 9/10 时，把最老的
+/// **历史**图像换成一行说明。没有已知上限时原样返回（零行为变化）。
+fn within_cap(ctx: &Ctx, id: &str, shape: Shape, body: Bytes) -> Bytes {
+    let n = ctx.body_caps.of(id);
+    if n == 0 || body.len() <= bodycap::cap_near(n) {
+        return body;
+    }
+    let (out, left, ok) = bodycap::without_old_images(shape, &body, bodycap::cap_room(n));
+    if !ok || left == 0 {
+        return body;
+    }
+    tracing::info!(
+        gid = %id, from = body.len(), to = out.len(), left, cap = n,
+        "请求体接近该站的单请求上限，剔除最老的历史图像后发出"
+    );
+    Bytes::from(out)
+}
+
+/// 拟合也压不下去时的回答：HTTP 413 + `request_too_large`。
+///
+/// 必须是 413 而不是 502：Codex 只把 413 当成「上下文太大」的信号，收到后才会
+/// 转去要一份文本摘要，会话因此还能继续。
+fn body_cap_error(
+    status: u16,
+    id: &str,
+    sent: usize,
+    cap: usize,
+    shape: Shape,
+    body: &[u8],
+    page: bool,
+) -> Response {
+    let limit = if cap > 0 {
+        format!("the {} {id} takes in one request", bodycap::mb(cap))
+    } else {
+        format!("what {id} takes in one request")
+    };
+    let why = if bodycap::count_images(shape, body) > 0 {
+        "even with its earlier images left out; the latest message's images and every text, tool output included, are kept"
+    } else {
+        "it has no earlier image to leave out"
+    };
+    let head = if page {
+        format!("{id} answered an HTML page for this request, as a proxy in front of it does for one larger than it takes")
+    } else {
+        format!("{id} refused this request for its bytes")
+    };
+    let msg = format!(
+        "{head} (HTTP {status}: the request is {}, over {limit}, {why})",
+        bodycap::mb(sent)
+    );
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        axum::Json(json!({
+            "type": "error",
+            "error": { "type": "request_too_large", "message": msg }
+        })),
+    )
+        .into_response()
 }
 
 fn wire_for_group_hint(wire: Wire) -> &'static str {
@@ -734,6 +805,11 @@ pub async fn relay_any(
     let mut last_kind = ErrKind::Upstream;
     let mut tried_alias = 0usize;
     let mut pushed_call = false;
+    // §4.239：本请求的身体形状、已经因为「太大」重发过几轮、以及拟合后的字节
+    // （命中上限后要跨 loop 迭代带下去，不能每轮从 obj 重新序列化）。
+    let shape = body_shape(wire);
+    let mut cap_refits = 0usize;
+    let mut cap_body: Option<Bytes> = None;
     let client_key_label = gate.scoped_id.clone().unwrap_or_else(|| "root".into());
 
     let is_trae = headers
@@ -1091,23 +1167,31 @@ pub async fn relay_any(
             }
         };
 
-        let mut body_obj: Map<String, Value> = obj.clone();
-        body_obj.insert("model".into(), Value::String(picked.real_model.clone()));
-        for (k, v) in g.cfg.extra_body_for(&picked.real_model) {
-            body_obj.insert(k, v);
-        }
-        let body_bytes = match serde_json::to_vec(&Value::Object(body_obj)) {
-            Ok(b) => Bytes::from(b),
-            Err(e) => {
-                picker::release(&ctx.state, &picked.gid, &picked.acct_name);
-                return wire_error(
-                    wire,
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    format!("请求体无法重新序列化：{e}"),
-                );
+        let body_bytes = match cap_body.take() {
+            Some(b) => b,
+            None => {
+                let mut body_obj: Map<String, Value> = obj.clone();
+                body_obj.insert("model".into(), Value::String(picked.real_model.clone()));
+                for (k, v) in g.cfg.extra_body_for(&picked.real_model) {
+                    body_obj.insert(k, v);
+                }
+                match serde_json::to_vec(&Value::Object(body_obj)) {
+                    Ok(b) => Bytes::from(b),
+                    Err(e) => {
+                        picker::release(&ctx.state, &picked.gid, &picked.acct_name);
+                        return wire_error(
+                            wire,
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request_error",
+                            format!("请求体无法重新序列化：{e}"),
+                        );
+                    }
+                }
             }
         };
+        let body_bytes = within_cap(ctx, &picked.gid, shape, body_bytes);
+        // 拒绝后要拿同一份字节重新拟合，`Bytes` 克隆是引用计数，不复制正文。
+        let cap_sent_body = body_bytes.clone();
 
         let mut proxy = if acct.direct.unwrap_or(false) || g.cfg.use_proxy == Some(false) {
             None
@@ -1282,7 +1366,64 @@ pub async fn relay_any(
                 detail,
                 ms,
                 retry_after,
+                raw,
             } => {
+                // §4.239：上游拒的是「这一份请求的字节数」时，先拟合重发，不惩罚账号。
+                // 模型上下文窗口满（ErrKind::Model）不算字节上限，直接走原路径。
+                if !matches!(kind, ErrKind::Model) {
+                    let sent = cap_sent_body.len();
+                    let err_body = raw.as_deref().unwrap_or(&[]);
+                    let refusal = bodycap::byte_cap_refusal(status, err_body, false);
+                    let page = !refusal && bodycap::page_over_size(status, err_body, sent);
+                    if refusal || page {
+                        let mut cap = bodycap::stated_cap(err_body, sent);
+                        if cap == 0 {
+                            cap = bodycap::cap_room(sent);
+                        }
+                        if page {
+                            // 页面只说「这个请求太大」，没给数字；若已经学到更小的
+                            // 上限，就按小的那个拟合。
+                            let known = ctx.body_caps.of(&picked.gid);
+                            if known > 0 && known < cap {
+                                cap = known;
+                            }
+                        } else {
+                            cap = ctx.body_caps.learn(&picked.gid, cap);
+                        }
+                        if cap_refits < bodycap::REFIT_ROUNDS {
+                            let (fitted, left, ok) = bodycap::without_old_images(
+                                shape,
+                                &cap_sent_body,
+                                bodycap::cap_room(cap),
+                            );
+                            if ok && left > 0 && fitted.len() < sent {
+                                cap_refits += 1;
+                                tracing::warn!(
+                                    gid = %picked.gid, status, sent, fitted = fitted.len(),
+                                    left, cap, page,
+                                    "上游按字节数拒绝了这个请求，剔除最老的历史图像后重发"
+                                );
+                                picker::release(&ctx.state, &picked.gid, &picked.acct_name);
+                                cap_body = Some(Bytes::from(fitted));
+                                continue;
+                            }
+                        }
+                        tracing::warn!(
+                            gid = %picked.gid, status, sent, cap, page, refits = cap_refits,
+                            "请求体拟合后仍超上限，改为 413 让客户端压缩"
+                        );
+                        picker::release(&ctx.state, &picked.gid, &picked.acct_name);
+                        return body_cap_error(
+                            status,
+                            &picked.gid,
+                            sent,
+                            cap,
+                            shape,
+                            &cap_sent_body,
+                            page,
+                        );
+                    }
+                }
                 last_kind = kind;
                 let note = match retry_after {
                     Some(secs) => format!("{}#{}: {detail}（Retry-After {secs}s）", picked.gid, picked.acct_name),

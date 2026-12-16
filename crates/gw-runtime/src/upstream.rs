@@ -201,6 +201,11 @@ pub enum UpstreamOutcome {
         ms: u64,
         /// 上游 `Retry-After` 头解析出的秒数（429/503 时用于决定冷却时长）。
         retry_after: Option<u64>,
+        /// 非 2xx 时的原始错误体（限 64 KiB）。
+        ///
+        /// §4.239 用：报文里写着「一次最多收多少字节」时，要靠原始字节才读得准
+        /// （`detail` 已被截断成人读文本）。流式/连接层失败没有可读正文，一律 `None`。
+        raw: Option<Bytes>,
     },
 }
 
@@ -321,6 +326,7 @@ pub async fn call(pool: &HttpPool, req: &UpstreamRequest<'_>) -> UpstreamOutcome
                 detail: "密钥含非法字符，无法放进请求头".into(),
                 ms: t0.elapsed().as_millis() as u64,
                 retry_after: None,
+                raw: None,
             }
         }
     }
@@ -339,6 +345,7 @@ pub async fn call(pool: &HttpPool, req: &UpstreamRequest<'_>) -> UpstreamOutcome
                 detail: format!("上游 {} 秒内无响应（首字节超时）", req.first_byte_timeout.as_secs()),
                 ms: t0.elapsed().as_millis() as u64,
                 retry_after: None,
+                raw: None,
             }
         }
         Ok(Err(e)) => {
@@ -350,6 +357,7 @@ pub async fn call(pool: &HttpPool, req: &UpstreamRequest<'_>) -> UpstreamOutcome
                 detail: format!("连接上游失败：{e}"),
                 ms: t0.elapsed().as_millis() as u64,
                 retry_after: None,
+                raw: None,
             }
         }
         Ok(Ok(r)) => r,
@@ -384,6 +392,7 @@ pub async fn call(pool: &HttpPool, req: &UpstreamRequest<'_>) -> UpstreamOutcome
             detail,
             ms: t0.elapsed().as_millis() as u64,
             retry_after,
+            raw: Some(body),
         };
     }
 
@@ -411,6 +420,7 @@ pub async fn call(pool: &HttpPool, req: &UpstreamRequest<'_>) -> UpstreamOutcome
                 detail: "上游返回空流（200 但没有任何 SSE 事件）".into(),
                 ms,
                 retry_after: None,
+                raw: None,
             };
         }
         if let Some(reason) = detect_bad_upstream(&content_type, &head, true) {
@@ -420,6 +430,7 @@ pub async fn call(pool: &HttpPool, req: &UpstreamRequest<'_>) -> UpstreamOutcome
                 detail: format!("假成功：{reason}"),
                 ms,
                 retry_after: None,
+                raw: None,
             };
         }
         let head_text = String::from_utf8_lossy(&head).into_owned();
@@ -430,6 +441,7 @@ pub async fn call(pool: &HttpPool, req: &UpstreamRequest<'_>) -> UpstreamOutcome
                 detail: format!("上游在流中返回错误：{}", truncate_chars(head_text.trim(), 300)),
                 ms,
                 retry_after: None,
+                raw: None,
             };
         }
         UpstreamOutcome::Stream {
@@ -449,6 +461,7 @@ pub async fn call(pool: &HttpPool, req: &UpstreamRequest<'_>) -> UpstreamOutcome
                 detail: format!("假成功：{reason}"),
                 ms,
                 retry_after: None,
+                raw: None,
             };
         }
         let text = String::from_utf8_lossy(&body);
@@ -463,6 +476,7 @@ pub async fn call(pool: &HttpPool, req: &UpstreamRequest<'_>) -> UpstreamOutcome
                     ),
                     ms,
                     retry_after: None,
+                    raw: None,
                 };
             }
             Ok(v) => {
@@ -476,6 +490,7 @@ pub async fn call(pool: &HttpPool, req: &UpstreamRequest<'_>) -> UpstreamOutcome
                         ),
                         ms,
                         retry_after: None,
+                        raw: None,
                     };
                 }
                 // 空壳正文：结构合法但正文只是站点话术
@@ -486,6 +501,7 @@ pub async fn call(pool: &HttpPool, req: &UpstreamRequest<'_>) -> UpstreamOutcome
                         detail: reason,
                         ms,
                         retry_after: None,
+                        raw: None,
                     };
                 }
             }
