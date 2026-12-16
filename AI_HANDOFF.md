@@ -28971,6 +28971,180 @@ npm run build      7.77s
 
 本次只新增两条 `box-shadow` 规则 + 一段注释，外加改正 §4.94 上方那条「玻璃会发脏」的旧注释。零几何变化、零 JS 变化（JS 仅 hash 变化，字节数 421.36 kB 不变）。
 
+### 4.229 亮色主题下卡片悬停只抬起来、影子一点没加深
+
+鼠标划过一张卡：卡体抬起 4px、边框亮成 accent、缩放 1.005 —— 只有影子一动不动。三种反馈里两种生效、一种失效，看起来比「什么都没发生」更别扭，因为眼睛拿到的信号是矛盾的。
+
+#### 4.229.1 实测
+
+账号运维页（5 张 `.apple-card`，**0 张在 `.fx-layer` 内**，首张 rect `[248,172.35,289.2,99.76]`），用真实指针 hover 复核：
+
+```
+static        border rgba(226,232,240,0.75)  translate none     scale none
+              shadow rgba(255,255,255,0.9) 0 1px 0 inset,
+                     rgba(15,23,42,0.055) 0 1px 2px,
+                     rgba(15,23,42,0.16) 0 12px 30px -14px
+
+hover         border rgba(2,132,199,0.34)    translate 0 -4px   scale 1.005
+              shadow 与static逐字节相同                                ← 没变
+```
+
+阴性对照先排掉环境因素：`matchMedia('(hover: hover)')` = true、`(any-hover)` = true、`(pointer: fine)` = true、`data-fx='on'`。不是媒体查询、也不是动效开关被关掉。
+
+那么为什么 `border-color` / `translate` / `scale` 变了而 `box-shadow` 没变？因为**只有 `box-shadow` 这两个值被另外一条静态规则也声明了一遍**，而那条规则赢了。见下一节。
+
+#### 4.229.2 特异性算术
+
+```
+html[data-fx='on'] .apple-card:hover:not(.fx-layer *)              →  (0,4,1)   L1642
+html:not([data-glass='1']):not(.dark) .apple-card
+     :not(.rg-hero-card):not(:where(.apple-card .apple-card))       →  (0,4,1)   L2426 §4.141
+```
+
+两条**完全打平**，于是由源码顺序决定胜负 —— §4.141 在 L2426，比 L1642 晚了一千多行，所以**静止阴影覆盖悬停阴影**。而 `border-color` / `translate` / `scale` 这三样，L2426 那条静态规则一个字都没写，`@layer` 里的 `.apple-card` 也没有，所以悬停声明顺利生效。
+
+这就是「抬了、亮了、影子没动」的全部原因。它不是漏写规则，而是**两条规则恰好同为 (0,4,1)**。
+
+暗色主题从来没有这个问题：
+
+```
+html.dark[data-fx='on'] .apple-card:hover:not(.fx-layer *)          →  (0,5,1)   L1653
+```
+
+多一个 `.dark`(0,1,0) → 高于 §4.94 暗色重影 (0,4,1) 与 §4.228 暗色玻璃 (0,3,1)，所以暗色悬停的重影一直正常。§4.228 把亮色玻璃态的阴影也补上之后，亮色这一侧被压得更死了（玻璃=0 的亮色从 §4.141 时代起就一直如此，只是没人注意到玻璃也没逃掉）。
+
+#### 4.229.3 首页也中了同一个坑（本轮新发现）
+
+首页（运行概览）13 张非 hero 卡全部在 `.fx-layer` 内，链路：
+
+```
+section.apple-card
+  └ div.fx-tilt
+      └ div.fx-body.relative.z-[1]          ← 承载 translate 0 -6px / scale 1.008
+          └ div.fx-layer.fx-hoverLift.fx-easing.fx-scrollReveal
+              └ div.react-grid-item …
+```
+
+（注意 `.fx-layer` 是 `.fx-body` 的**子**元素，和旧笔记里记的层级顺序相反。）位移与缩放正常，阴影同样停在静止态，因为承载它的那条规则更弱：
+
+```
+.fx-hoverLift:hover .fx-body .apple-card                            →  (0,4,0)   L1492
+```
+
+只有 (0,4,0)，连静态阴影的 (0,4,1) 都比不过，靠顺序也救不回来。
+
+**因果验证（声明摘除对照）**：在 CSSOM 里把新增规则的 `box-shadow` 声明 `removeProperty`，悬停阴影立刻回落到
+
+```
+rgba(255,255,255,0.9) 0 1px 0 inset, rgba(15,23,42,0.055) 0 1px 2px, rgba(15,23,42,0.16) 0 12px 30px -14px
+```
+
+= 静止态；把声明恢复，立刻回到 `rgba(0,0,0,0.5) 0 22px 48px -20px, rgba(0,0,0,0.22) 0 6px 16px -8px`。一摘一还之间只有阴影变化，其余不动 —— 因果关系锁死。
+
+#### 4.229.4 非首页两条规则
+
+```css
+@media (hover: hover) {
+  html:not(.dark):not([data-glass='1'])[data-fx='on']
+    .apple-card:hover:not(.fx-layer *):not(.rg-hero-card):not(:where(.apple-card .apple-card)) {
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 0.9),
+      0 18px 40px -18px rgb(15 23 42 / 0.26),
+      0 4px 12px -4px rgb(15 23 42 / 0.1);
+  }
+
+  html:not(.dark)[data-glass='1'][data-fx='on']
+    .apple-card:hover:not(.fx-layer *):not(.rg-hero-card):not(:where(.apple-card .apple-card)) {
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 0.62),
+      0 20px 44px -18px rgb(15 23 42 / 0.24),
+      0 4px 12px -4px rgb(15 23 42 / 0.09);
+  }
+}
+```
+
+特异性各 **(0,7,1)**：html(0,0,1) + `.dark`/`:not(...)` 合计(0,6,0) + `.apple-card`/`:hover` 计入 `:not()` 内 …… 逐项数下来是 1 个类型 + 7 个类/属性/伪类，稳定压过 (0,4,1) 与 (0,4,0)。
+
+`:not(.fx-layer *)` **这一条必须带**。首页那 13 张卡也是 `.apple-card`，如果这条规则不排除它们，就会用 slate 薄雾抢掉首页 fx-hoverLift 那套带 accent 外圈的意图重影 —— 首页的悬停语义是「模块被拿起」，带品牌色外圈；账号运维页这类静态卡是「卡被抬起」，用中性落影。两者不是同一件事。
+
+#### 4.229.5 首页两条规则
+
+```css
+@media (hover: hover) {
+  html:not(.dark):not([data-glass='1']) .fx-hoverLift:hover .fx-body .apple-card {
+    box-shadow:
+      0 22px 48px -20px rgba(0, 0, 0, 0.5),
+      0 6px 16px -8px rgba(0, 0, 0, 0.22);
+  }
+  html:not(.dark)[data-glass='1'] .fx-hoverLift:hover .fx-body .apple-card {
+    box-shadow:
+      0 22px 48px -20px rgba(0, 0, 0, 0.46),
+      0 6px 16px -8px rgba(0, 0, 0, 0.2);
+  }
+}
+```
+
+特异性各 **(0,6,1)**，高于 (0,4,1) 与 (0,4,0)。
+
+数值不是新定的 —— 直接沿用 L1492 那条原有悬停阴影（纯黑 `0.5` + 近影 `0.22`）。那是 §4.73 给首页有意做的重影，与全站静态阴影的 slate 色系不同，**不要替换**，否则首页悬停会突然变成和别处一样的淡影，丢掉「模块被拿起」的分量。玻璃态各收一档（`0.5 → 0.46`、`0.22 → 0.2`），理由与 §4.228 一致：玻璃底更亮更透，同 alpha 会显脏。
+
+#### 4.229.6 数值取法
+
+非首页两条是新写的，取法：
+
+1. **保留 1px 内高光**（亮 `0.9` / 玻璃 `0.62`，与各自静止态同值）。抬起来的卡如果比静止时更平，物理上讲不通 —— 顶棱高光是「卡顶被照亮」的意思，卡浮起来只会更亮。
+2. **纯黑换成 slate `15 23 42`**。全站亮色阴影一直用这个偏蓝的黑（`tailwind.config.js` 的 `soft` 也是它），悬停突然用纯黑会显得脏。
+3. **两层结构**：远影给"浮起高度"、近影给"贴合感"，比例沿用 L1646 的原有悬停阴影（`0 18px 40px -18px` + `0 4px 12px -4px`），只换颜色与 alpha。
+4. 玻璃态同样只降 alpha、不动几何：远影 `-18px` 扩散不变，alpha `0.26 → 0.24`、`0.1 → 0.09`。
+
+#### 4.229.7 验收
+
+用 `.rg-hv-probe` class 探针进入 hover 态（遍历全部 styleSheet，**递归进 `@media`**，把 66 条含 `:hover` 的规则改写成 `.rg-hv-probe` 后 `insertRule`；给目标元素加类即确定性进入 hover，不依赖鼠标坐标与 ref）：
+
+```
+首页（运行概览）
+glass=0 static   translate none      rgba(255,255,255,0.9) inset | 15 23 42 .055 0 1px 2px | 15 23 42 .16 0 12px 30px -14px
+glass=0 HOVER    translate 0 -6px    rgba(0,0,0,0.5) 0 22px 48px -20px | rgba(0,0,0,0.22) 0 6px 16px -8px
+glass=1 static                        rgba(255,255,255,0.62) inset | 15 23 42 .05 | 15 23 42 .14
+glass=1 HOVER                         rgba(0,0,0,0.46) 0 22px 48px -20px | rgba(0,0,0,0.2) 0 6px 16px -8px
+
+账号运维
+static           translate none      rgba(255,255,255,0.9) inset | 15 23 42 .055 | 15 23 42 .16
+glass=0 HOVER    translate 0 -4px    rgba(255,255,255,0.9) inset | 15 23 42 .26 0 18px 40px -18px | 15 23 42 .1 0 4px 12px -4px
+glass=1 HOVER                         rgba(255,255,255,0.62) inset | 15 23 42 .24 0 20px 44px -18px | 15 23 42 .09 0 4px 12px -4px
+```
+
+暗色四态（obsidian，g0/g1）悬停影子与修前完全一致，未回归。
+
+截图差分取「卡下沿外侧的缝隙带」，**两帧各自对自己那条底边对齐**（悬停时卡上移，device 底边从 y=721 变 y=714）：
+
+```
+首页 graphite glass=0   232.64 (min 174.00)  →  195.49 (min 163.00)   d = -37.2
+首页 graphite glass=1   234.26 (min 175.00)  →  198.81 (min 168.33)   d = -35.5
+账号运维 glass=0        236.02 (min 229.67)  →  224.38 (min 211.00)   d = -11.6
+远场对照（离卡 20px 以上）   244.10 → 244.02 (d=-0.08) / 237.07 → 237.08 (d=+0.01)
+```
+
+远场几乎不动说明加深只发生在卡边缘附近，没有把整块画布压暗。首页的差值比账号运维页大，是因为首页原本的悬停阴影就是重影（`0.5` 黑 + `0 22px 48px`）。
+
+**一处方法论教训**：第一版差分全部 `d≈0`，误判成「修复无效」。真实原因是两次截图都拍在悬停态 —— 用来移开指针的 `browser.hover` 用了 `reload` 之前的 ref，而 ref 每次 reload 都会重新编号，旧 ref 静默失败、指针仍停在卡上。这也是本轮改走 `.rg-hv-probe` class 探针的原因：**悬停验收不该依赖 ref**。
+
+#### 4.229.8 门禁
+
+```
+npx tsc --noEmit   exit 0
+chkcss.py          lines 3696   bytes 184159   open braces 331 = close braces 331
+                   unclosed comments 0   max depth>3 lines 0
+                   （旧基线 3610 行 / 179399 B / 325=325）
+chkbt.py           css block 77 .. 1024   issues 0   total lines 1997（未动 Overview.tsx）
+npm run build      6.85s（旧 7.77s）
+                   CSS index-0trVT6H4.css 107.48 kB（gzip 18.96，旧 index-7uzAvxRE.css 107.00）
+                   JS  index-C9fcRDZQ.js  421.36 kB（gzip 132.07，字节数不变仅 hash 变）
+                   react 0.06 / icons 42.51 / grid 211.66 / charts 449.09 均不变
+```
+
+本次只新增 `box-shadow` 声明，零几何变化、零新增合成层。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
