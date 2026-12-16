@@ -1372,6 +1372,26 @@ pub fn mistral_thinking(payload: &mut Value) -> bool {
     changed
 }
 
+/// 把 Chat 请求体顶层的 Ollama `options` 成员去掉（就地改，返回是否动过）。
+///
+/// 移植 magpie `internal/gateway/ollama_chat.go` 的 `withoutOllamaOptions`（落地在
+/// `fastjson.go` 的 `withoutTopMember` 上）：把网关当成 Ollama 服务器的客户端
+/// （Hermes Agent 从 `/api/show` 抄来 `{"num_ctx": …}`）会把自己的 per-request
+/// options 放在 Chat 字段旁边。没有任何 Chat API 读它们（Ollama 自己的 `/v1` 也不读，
+/// 它的 `ChatCompletionRequest` 没有 options 字段），严格的后端会因此拒整个请求：
+/// Gemini 的 OpenAI 兼容层遇到不认识的参数直接拒（#3097），Mistral 回 422
+/// `extra_forbidden`。它们的 runner 设置在那里没有位置，所以哪个上游都不发。
+///
+/// 只动**顶层**那一个成员（与上游 `withoutTopMember` 一致）：工具参数里名叫
+/// `options` 的属性、某条消息里出现 "options" 字样的文本都一个字节不动。没有顶层
+/// `options` 的体同样一个字节不改（返回 `false`）。
+pub fn without_ollama_options(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    obj.remove("options").is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2907,5 +2927,116 @@ mod tests {
         for m in ["gpt-5", "kimi-k2", "deepseek-chat", "claude-sonnet-4-5", ""] {
             assert!(!mistral_model(m), "{m}");
         }
+    }
+
+    #[test]
+    fn ollama_options_are_dropped_from_the_top_of_a_chat_body() {
+        let mut p = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "options": {"num_ctx": 65536, "temperature": 0.2},
+            "temperature": 1
+        });
+        assert!(without_ollama_options(&mut p));
+        assert!(p.get("options").is_none());
+        assert_eq!(p["model"], json!("m"));
+        assert_eq!(p["temperature"], json!(1));
+        assert_eq!(p["messages"][0]["content"], json!("hi"));
+        // 再跑一次：没有 options，不动。
+        let again = p.clone();
+        assert!(!without_ollama_options(&mut p));
+        assert_eq!(p, again);
+    }
+
+    #[test]
+    fn an_options_value_of_any_shape_is_dropped() {
+        let mut null = json!({"model": "m", "options": null});
+        assert!(without_ollama_options(&mut null));
+        assert_eq!(null, json!({"model": "m"}));
+        let mut empty = json!({"options": {}});
+        assert!(without_ollama_options(&mut empty));
+        assert_eq!(empty, json!({}));
+    }
+
+    #[test]
+    fn a_body_without_top_level_options_is_left_alone() {
+        let mut p = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "options"}],
+            "temperature": 1
+        });
+        let before = p.clone();
+        assert!(!without_ollama_options(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn a_tools_options_parameter_is_not_the_top_level_one() {
+        let mut p = json!({
+            "model": "m",
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "f",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"options": {"type": "object"}}
+                    }
+                }
+            }]
+        });
+        let before = p.clone();
+        assert!(!without_ollama_options(&mut p));
+        assert_eq!(p, before);
+        // 顶层与工具参数各有一个 options：只删顶层那个。
+        let mut both = json!({
+            "options": {"num_ctx": 8},
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {"properties": {"options": {"type": "string"}}}}}]
+        });
+        assert!(without_ollama_options(&mut both));
+        assert!(both.get("options").is_none());
+        assert!(both["tools"][0]["function"]["parameters"]["properties"]
+            .get("options")
+            .is_some());
+    }
+
+    #[test]
+    fn a_message_that_mentions_options_keeps_it() {
+        let mut p = json!({
+            "messages": [{"role": "user", "content": {"options": 1}}]
+        });
+        let before = p.clone();
+        assert!(!without_ollama_options(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn bodies_that_are_not_objects_are_left_alone_for_ollama_options() {
+        let mut arr = json!([{"options": {"num_ctx": 8}}]);
+        let a0 = arr.clone();
+        assert!(!without_ollama_options(&mut arr));
+        assert_eq!(arr, a0);
+        let mut s = json!("options");
+        let s0 = s.clone();
+        assert!(!without_ollama_options(&mut s));
+        assert_eq!(s, s0);
+    }
+
+    #[test]
+    fn other_top_level_fields_survive_the_options_removal() {
+        let mut p = json!({
+            "model": "m",
+            "stream": true,
+            "max_tokens": 128,
+            "extra_body": {"a": [1, 2]},
+            "messages": [],
+            "options": {"num_predict": 64}
+        });
+        assert!(without_ollama_options(&mut p));
+        let keys: Vec<&str> = p.as_object().unwrap().keys().map(String::as_str).collect();
+        assert!(!keys.contains(&"options"));
+        assert_eq!(p["stream"], json!(true));
+        assert_eq!(p["max_tokens"], json!(128));
+        assert_eq!(p["extra_body"], json!({"a": [1, 2]}));
     }
 }

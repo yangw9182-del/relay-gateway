@@ -544,6 +544,13 @@ fn normalize_wire_payload(
             {
                 tracing::info!("已把 Chat 请求里的思考改成 Mistral 的 typed thinking part（§4.256）");
             }
+            // §4.257：把网关当 Ollama 服务器的客户端（Hermes Agent）会在 Chat 字段旁边
+            // 带上 Ollama 的 per-request `options`（num_ctx 之类）。没有 Chat API 读它，
+            // 严格后端（Gemini 的 OpenAI 兼容层、Mistral 422 extra_forbidden）直接拒；
+            // 这里只删顶层 options，工具参数/消息里的 options 不动。
+            if chat::without_ollama_options(&mut v) {
+                tracing::info!("已删掉 Chat 请求体顶层的 Ollama options（§4.257）");
+            }
             Ok(v)
         }
         Wire::Completions => completions::request_to_chat(raw_val),
