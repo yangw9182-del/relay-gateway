@@ -33653,6 +33653,159 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
 
 与最近几节的接续：§4.242 管 tools 形状、§4.247 补调用 id、§4.248 拼纯文本 content、§4.250 搬工具图片、§4.251 搬思考、§4.252 丢空白轮，本节管「工具交换配对」。七层都在 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律，共同把 agent 历史里各种「怪体」修成上游能接住的样子。
 
+### 4.254 magpie developerAsSystem 把 developer 角色改成 system（chat::developer_as_system）—— DeepSeek 等只收 system 的后端也能接住
+
+#### 4.254.1 本轮范围与结论
+
+OpenAI 的 Chat API 有第四个角色 `developer`（2024 年底随 o1 系列引入，取代早期的 `system` 语义）。OpenAI 自己完全接受，但**别的 Chat Completions 后端不一定**：DeepSeek 等实现只认 `system` / `user` / `assistant` / `tool` 四个角色，遇到 `developer` 会以「未知角色」拒掉**整个请求**。而 Pi 之类的 agent 会给推理模型发 developer 角色（它认为 OpenAI 兼容就等于 OpenAI），于是一整轮对话直接失败。
+
+本轮把 magpie `internal/gateway/gateway.go`（pin `7eb2342`）里的 `developerAsSystem` 移植成 `chat::developer_as_system`：把每条 `role` 恰好是字符串 `"developer"` 的消息的角色就地改成 `"system"`，其余字段与其余消息一个字节不动。`system` 是所有后端（含 OpenAI）都收的角色，所以对 OpenAI 是无损的。
+
+| 场景 | 旧行为 | 新行为 |
+|---|---|---|
+| `role: "developer"` | 原样 | 改成 `role: "system"`，同一消息其它字段全留 |
+| 多条 developer 消息 | 原样 | 全部改 |
+| developer 消息带 `tool_calls` / `name` / `content: null` | 原样 | 只改 `role`，别的字段一个字不动 |
+| `role: "system"` / `"user"` / `"assistant"` | 原样 | 原样（`false`，一字不动） |
+| `role: 7`（非字符串）/ 消息没有 `role` | 原样 | 原样（`false`） |
+| `role: "developer_notes"` / `"Developer"` | 原样 | 原样（**只认完全相等的小写**） |
+| content 里出现「developer」这个词 | 原样 | 原样（只看 `role` 字段） |
+| 无 `messages` / 非对象 / `messages` 非数组 | 原样 | 原样（`false`） |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs`：`pub fn developer_as_system(payload: &mut Value) -> bool` + 8 个单测 |
+| 挂点 | `crates/gw-api/src/relay.rs` 的 `normalize_wire_payload`：`Wire::Chat` 分支，在 `shape_tools`（§4.242）**之前**调用 |
+| 依赖 | 无新增（纯 `serde_json`，`Cargo.toml` / `Cargo.lock` 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 102 → **110**）；clippy 无新 warning；`rustfmt --check chat.rs` RC=0 |
+
+**为什么排在最前**：与上游一致 —— magpie 在 `provider.Chat` 分支的第一件事就是 `body = developerAsSystem(body)`，因为后面所有修补（`shape_tools`、`call_ids`、`tool_pairs_out` 等）都在看「哪些消息是 assistant / tool」，而 developer 是**前缀角色**、改它不影响任何以 assistant 为锚点的逻辑，先改后改语义等价，但先改能让日志里的「已把 … 改成 system」出现在最前面，也保证上游的 `bodyHas(body, "\"developer\"")` 预筛在最早处生效。
+
+#### 4.254.2 契约一：只看 `role` 的完全相等
+
+```rust
+if o.get("role").and_then(Value::as_str) != Some("developer") {
+    continue;
+}
+o.insert("role".to_string(), Value::String("system".to_string()));
+changed = true;
+```
+
+三个细节：
+
+1. **`and_then(Value::as_str)`**：`role` 不是字符串（数字、null、对象）一律 `None`，与 `Some("developer")` 不等 → 跳过。上游用 `msg["role"] == "developer"`（Go 里 `any` 与 `string` 比较），语义相同：非字符串不相等。
+2. **完全相等**：不做 `to_lowercase()`、不做前缀匹配 —— `"Developer"`、`"developer_notes"` 都不改。上游同样只比较字面量。
+3. **`insert` 而非重建消息**：`serde_json::Map` 是 `BTreeMap`（默认 `preserve_order` 未开启），`insert` 对已存在的键**原位替换值**，键序不变。所以同一消息的其它键一个不丢。
+
+#### 4.254.3 契约二：`developer_as_system` 的主体
+
+```rust
+pub fn developer_as_system(payload: &mut Value) -> bool
+```
+
+1. `payload.as_object_mut()` 失败 → `false`（不动；**不**像 `as_obj_mut` 那样把非对象改写成 `{}`）；
+2. `messages` 缺失或不是 `Value::Array` → `false`（不动）；
+3. 逐条 `msgs.iter_mut()`：
+   - 非对象 → `continue`（跳过但不中止，后面的消息照改）；
+   - `role` 不是字符串或不等于 `"developer"` → `continue`；
+   - 否则 `insert("role", "system")`，`changed = true`；
+4. 返回 `changed`。
+
+与其它同族函数一致：**没有命中也返回 `false` 且一个字段都不写**，`Value` 与调用前逐字节相同。
+
+#### 4.254.4 措辞与同轮新函数的边界对齐
+
+| 本文件已有函数 | 是否要求 | 行为差异 |
+|---|---|---|
+| `as_obj_mut`（L259） | 不用 | 它把非对象置成 `{}`，会改坏非法体；本条用 `as_object_mut()` 返回 `Option` |
+| `shape_tools`（§4.242） | 同轮后跑 | 只改 `tools[]`，且**不看 role** —— 排在本条之后不影响 |
+| `silent_assistants_out`（§4.252） | 同轮后跑 | 只看 `role == "assistant"` 的轮；developer 已在上一步变 system，不会被误判成静默轮丢弃 —— 这是排在本条之后的**额外收益** |
+| `tool_pairs_out`（§4.253） | 同轮后跑 | 它的 `system \| developer` 分支会把 system/developer 消息在 pending 打开时暂存（held）；两边都覆盖，语义一致 |
+
+三条同级纪律：全部是 `&mut Value -> bool`、无相关输入返回 `false` 且不写任何字段、在 `normalize_wire_payload` 的 Chat 分支里按顺序调用。
+
+#### 4.254.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 只改 `role` 的值 | `insert("role", ...)` | 消息的 `content` / `tool_calls` / `name` / `reasoning_content` 全部原样；developer 轮常带 `content: null`（纯工具调用），不能因为 content 空就丢 |
+| 不做大小写归一 | 只比 `"developer"` | 上游同样只比字面量；`"Developer"` 是非法角色，改它属于猜 |
+| 不改 `content` 里的词 | 只看 `role` 字段 | 有用户真的在正文里写「developer tools」，动它会改坏内容 |
+| 不新增依赖 | 纯 `serde_json` | 无哈希、无编解码 |
+
+#### 4.254.6 接入点与出口分发
+
+`crates/gw-api/src/relay.rs` 的 `normalize_wire_payload` 的 `Wire::Chat` 分支现在按顺序做八件事，第一件是本条：
+
+```rust
+let mut v = raw_val.clone();
+if chat::developer_as_system(&mut v) { ... §4.254 }   // 最先
+if chat::shape_tools(&mut v) { ... §4.242 }
+if chat::call_ids(&mut v) { ... §4.247 }
+if chat::text_parts_as_string(&mut v) { ... §4.248 }
+if chat::tool_images_follow_tool_messages(&mut v) { ... §4.250 }
+if chat::with_reasoning_on_tool_turns(&mut v) { ... §4.251 }
+if chat::silent_assistants_out(&mut v) { ... §4.252 }
+if chat::tool_pairs_out(&mut v) { ... §4.253 }
+Ok(v)
+```
+
+**为什么必须在这一层**：`relay_any` 后面有一段重编码（插 `model`、`extra_body_for`），但 `cap_body` 缓存命中会**绕过**那段重编码；若只在重编码处改 role，命中缓存的请求就漏了。`normalize_wire_payload` 在任何缓存/重编码之前对 `Value` 生效。
+
+**覆盖范围**：`relay_any` 消费的 Chat 入口 —— `chat_completions`、`global_chat`、`responses`、`messages`、`legacy_completions`、`gemini` 等，凡经 `normalize_wire_payload(Wire::Chat, …)` 的请求都被这一层覆盖。**不经过** `normalize_wire_payload` 的原样转发路径（`relay_passthrough_core` 及其 `passthrough_for_group` 等）不享受本条 —— 与 §4.242 / §4.247 / §4.248 / §4.250 / §4.251 / §4.252 / §4.253 同样的边界。
+
+出口侧不需要改动：`role` 只是请求体的一个字段，改完照旧选号、转发、编码。
+
+#### 4.254.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0 (1m 31s)
+cargo test --workspace                                         RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 110（102 + 8），0 failed
+cargo test -p gw-protocol                                      110 passed / 0 failed
+cargo clippy -p gw-protocol -p gw-api --all-targets             CLIPPY_DONE（新代码零命中）
+rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
+```
+
+8 个单测（追加在 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_developer_turn_becomes_a_system_one` | 单条 developer → system，content 保留，其它消息不动；再跑一次 false 且不变 |
+| `every_developer_turn_is_rewritten_and_its_other_fields_kept` | 两条 developer 全改；`name` 保留；part 列表 content 原样 |
+| `system_and_user_turns_are_left_alone` | system / user / assistant 三种都不动；user 正文里写「developer tools」不动 |
+| `a_role_that_is_not_a_string_is_left_alone` | `role: 7` 与完全没有 `role` 的消息都不动 |
+| `a_developer_turn_with_tool_calls_keeps_them` | developer + `content: null` + `tool_calls` → 只改 role，`content` 仍是 null，`tool_calls[0].id` 保留 |
+| `a_role_that_merely_contains_the_word_is_left_alone` | `"developer_notes"` / `"Developer"` 都不动（只认完全相等的小写） |
+| `a_non_object_message_is_skipped_but_the_rest_is_still_rewritten` | 数组里夹一个非对象：跳过它，**后面的 developer 照改** |
+| `bodies_without_messages_are_left_alone_for_developer_roles` | 数组体 / 无 messages / messages 是对象 三种都 false 且不变 |
+
+改动文件清单（2 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/chat.rs` | LF | **95994 B → 101339 B，2400 → 2538 行**：在 `empty_assistant` 之后、`#[cfg(test)]` 之前新增 `developer_as_system` + 8 测；已 rustfmt |
+| `crates/gw-api/src/relay.rs` | LF | **107537 B → 107997 B，2502 → 2508 行**：`normalize_wire_payload` Chat 分支在 `raw_val.clone()` 之后、`shape_tools` 之前加 3 行中文注释 + `developer_as_system` 调用 |
+
+#### 4.254.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（五条）：
+
+1. **没有 developer 角色就不写任何字节**：`role` 不是字符串或不等于 `"developer"` 即 `continue`，`changed` 保持 false，返回 `false`。
+2. **只看 `role` 字段**：`content` 是字符串还是 part 列表、有没有 `tool_calls`、有没有 `reasoning_content`，都不参与判定，也都不被修改。
+3. **不做大小写与前缀归一**：`"Developer"`、`"developer_notes"` 保持原样 —— 与上游一致，也不去猜非法角色。
+4. **非对象消息只跳过、不放弃整条**：数组里夹一个字符串 / 数字时，它自己不动，后面的 developer 照改（与 `silent_assistant` 系列的「非对象即跳过」一致）。
+5. **九步顺序不互相干扰**：本条只改 `role`；`shape_tools` 改 `tools[]`；`call_ids` 改 `tool_calls[].id` / `tool_call_id`；`text_parts_as_string` 改 `content`；`tool_images_follow_tool_messages` 搬图片；`with_reasoning_on_tool_turns` 改 `reasoning_content`；`silent_assistants_out` 删空 assistant 轮；`tool_pairs_out` 补/并工具交换。字段互不重叠，且每条都是「没命中就不写」。
+
+**已知取舍**（三项）：
+
+- **只覆盖 `normalize_wire_payload` 的 Chat 分支**：`relay_passthrough*` 原样转发路径不改 body，因此这类请求不会把 developer 改成 system —— 与前面各节同样边界。真要走原样转发又遇到只收 system 的后端，需要单独在 passthrough 层加钩子（不在本轮）。
+- **不做反向映射**：不改 `system` → `developer`（有些 OpenAI 新模型更喜欢 developer 语义），只做「让老后端能收」这一个方向，与上游一致。
+- **`role` 键序可能变化**：`serde_json::Map` 是 `BTreeMap`，`insert` 对已存在的键原位替换值、键序不变；但若原消息里 `role` 键不存在（不可能命中本函数），则不会发生插入。因此**命中时键序恒定**，不引入重排。
+
+与最近几节的接续：§4.242 管「tools 形状归一」、§4.247 管「tool call 缺 id 补确定性 id」、§4.248 管「纯文本 part 列表拼成字符串」、§4.250 管「tool 消息的图片搬到后面的 user 消息」、§4.251 管「assistant 轮的思考搬进 reasoning_content」、§4.252 管「丢掉空白 assistant 轮」、§4.253 管「配不上对的工具调用与结果」、本节管「developer 角色改成 system」—— 八节都在 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律，共同把各家「怪体」挡在到达上游之前。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
