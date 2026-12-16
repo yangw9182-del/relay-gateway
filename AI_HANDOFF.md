@@ -28505,6 +28505,135 @@ npm run build      8.24s
 
 收尾把 `data-glass` 还原 `'0'`、`data-theme` 还原 `graphite`、去掉 `dark` 类后 reload，页面回到干净状态。
 
+### 4.226 玻璃模式把 StatCard 的 tone 注色全洗白了 —— 13 张统计卡变成同一种白
+
+玻璃开关（`data-glass='1'`）一开，屏幕上所有统计卡都变成同一张白卡，`tone` 形同虚设。
+
+#### 4.226.1 三页实测
+
+全仓 `StatCard` 共声明 34 处，但运行时真有实例的只有三页（首页 / 日志 / 生态 当前是空态）：
+
+```
+页面            实例   glass=0（每张各不相同）                        glass=1（修复前）
+账号运维          4    blue / green / amber / red，各自             4/4 同一条
+                       radial-gradient(250% 320% at -10% -22%,      linear-gradient(
+                       rgba(..., 0.14~0.16))                        rgba(255,255,255,0.42)…)
+签到中心          4    blue / green / violet / green                4/4 同上
+代理出口池        5    slate / amber / amber / blue / violet        5/5 同上
+```
+
+探的是 `.rg-fluid-card` 的 computed `backgroundImage`，13 张全部命中同一条白高光，`tone` 完全读不出来。
+
+#### 4.226.2 两条根因叠在一起
+
+**第一条**：`index.css` L2072-2146 那 12 条 `.rg-fluid-card[data-tone='*']` 全部写成 `html:not([data-glass='1'])` 前缀。这是 §4.115 当时的判断 —— 「半透明 + backdrop-blur 的卡上再叠一层对角注色会发灰」—— 于是玻璃下整批直接失效。
+
+**第二条**：§4.225 给玻璃卡加的镜面高光是 **background 简写**：
+
+```css
+html[data-glass='1'] .apple-card {
+  background: linear-gradient(180deg, rgb(255 255 255 / 0.42) 0%,
+              rgb(255 255 255 / 0) 40%), rgb(var(--c-surface) / 0.76);
+}
+```
+
+简写会把 `background-image` 整体重置。而 `StatCard` 根节点的 className 是
+`apple-card rg-fluid-card …`（`components/Controls.tsx` L294），两个类都在身上 —— 于是白高光把 tone 那条规则本该画的东西整个替换掉了。§4.225 不是排除规则的始作俑者，但它替换了替补。
+
+顺带确认：左侧 3px 色条 `.rg-fluid-bar` 走的是 Tailwind `bg-*-500`，不受玻璃影响，所以「一点颜色都没有」并不成立；但扫视一排卡时，撑起色相区分度的是卡面那层对角注色，不是 3px 的边。
+
+#### 4.226.3 修法：12 条玻璃态注色
+
+在 L2146（暗色 tone 块之后）插入 12 条，每个 tone 每个明暗一支。每条都**先画 tone 的 radial，再把 §4.225 的镜面高光接在下面** —— 两者组合而不是互相覆盖：
+
+```css
+html[data-glass='1'] .rg-fluid-card[data-tone='green'] {
+  background-image:
+    radial-gradient(250% 320% at -10% -22%,
+      rgb(16 185 129 / 0.165) 0%, rgb(16 185 129 / 0) 100%),
+    linear-gradient(180deg, rgb(255 255 255 / 0.42) 0%,
+      rgb(255 255 255 / 0) 40%);
+}
+```
+
+亮色六支：green 0.165 / blue 0.160 / violet 0.132 / amber 0.136 / red 0.140 / slate 0.143，高光统一 `0.42 @ 0% → 0 @ 40%`。
+
+暗色六支（`html.dark[data-glass='1'] …`）：green `52 211 153 / 0.079`、blue `56 189 248 / 0.083`、violet `167 139 250 / 0.094`、amber `251 191 36 / 0.068`、red `251 113 133 / 0.097`、slate `161 161 170 / 0.090`，高光用 §4.225 给暗色的那档 `0.075 @ 0% → 0 @ 44%`。
+
+**alpha 沿用原值、不做折减**。§4.115 那六个数字是逐 tone 反解出来的；这里复合结构与非玻璃版完全一样，唯一的差别是最底 surface 从 100% 变成 0.76 —— 实测卡面亮度差最多 3 个色阶（见 4.226.5），不足以重新解一遍。
+
+**收紧的一点**：亮色渐变的收尾位置从非玻璃版的 46% 改成 40%，好与玻璃卡自身高光的 40% 对齐，避免两层白在同一段区间里叠加出硬边。
+
+#### 4.226.4 特异性核算
+
+| 规则 | 特异性 |
+|---|---|
+| `html[data-glass='1'] .apple-card`（基础玻璃） | (0,2,1) |
+| `html.dark[data-glass='1'] .apple-card`（暗色基础） | (0,3,1) |
+| 新增亮色 `html[data-glass='1'] .rg-fluid-card[data-tone='…']` | (0,3,1) |
+| 新增暗色 `html.dark[data-glass='1'] .rg-fluid-card[data-tone='…']` | (0,4,1) |
+
+亮色与暗色基础持平（0,3,1），但**源码顺序在后**（玻璃段在 L1603，本段从 L2148 起），同特异性后置胜出。暗色版直接高一档压过。Hero 卡不是 `.rg-fluid-card`，两边互不影响。
+
+#### 4.226.5 验收：八套主题 × computed
+
+`reload({ignoreCache: true})` 后逐页切 `dataset.glass`：
+
+```
+账号运维   blue 0.16 / green 0.165 / amber 0.137 / red 0.14
+签到中心   blue 0.16 / green 0.165 / violet 0.133 / green 0.165
+代理出口池 slate 0.14 / amber 0.137 / blue 0.16 / violet 0.133 / amber 0.137
+暗色四主题 blue 0.082 / green 0.08 / amber 0.067 / red 0.098
+亮色四主题 即上面六个亮色值
+```
+
+`glass=0` 与改动前逐字节一致 —— 非玻璃态没有被顺手改坏。13 张卡零 `none`。
+
+截图差分（graphite，1089×848）显示玻璃只是整体暗 3 个色阶，色相分离完整保留：
+
+```
+卡      glass=0 均值   glass=1 均值   delta
+blue       234.8          231.3        -3.4
+green      232.1          229.2        -2.9
+amber      236.3          233.5        -2.8
+red        235.6          232.7        -2.9
+
+左上角取样  glass=0 [(219,239,250),(219,242,234),(248,241,225),(249,228,235)]
+            glass=1 [(213,235,248),(214,239,233),(247,238,221),(248,225,231)]
+```
+
+#### 4.226.6 对比度：只取「平坦背景」像素
+
+用 PIL 从真实截图取色。**第一版取网格里全部像素，结果把文字和图标笔画也当成卡面**，算出 amber 卡 muted 1.09:1、blue 卡 1.11:1 这种明显不成立的数。判定平坦的办法是「5×5 邻域内每个像素都相等」，然后取对 muted 最不利的那个：
+
+```
+graphite glass=1   最不利平坦背景      muted    ink
+  blue             (214,233,247)      5.13
+  green            (199,235,225)      4.99
+  amber            (244,237,227)      5.50
+  red              (246,225,230)      5.13
+
+obsidian glass=1
+  blue             (36,46,55)         5.39    12.56
+  green            (36,42,42)         5.69    13.27
+  amber            (42,39,34)         5.80    13.53
+  red              (50,39,45)         5.60    13.05
+```
+
+最差 muted 4.99（graphite green），仍过 AA 的 4.5。**半透明叠加后的对比度必须以渲染像素为准；拿合成算式算，会把注色光当成对该点 100% 覆盖，凭空造出告警。**
+
+#### 4.226.7 门禁
+
+```
+npx tsc --noEmit   exit 0
+chkcss.py          3433 行 / 169012 B / braces 315=315 / unclosed 0 / max depth>3 行 0
+                   （旧 3321 行 / 162985 B / braces 303=303）
+chkbt.py           css block 77 .. 1024   issues 0   1997 行（未动 Overview.tsx，不变）
+npm run build      6.76s
+                   CSS index-B6Ky5Yb3.css 104.66 kB（gzip 18.71，旧 index-C3VVIzf7.css 102.54）
+                   JS  index-Bg72Lpx3.js  421.36 kB（gzip 132.07，旧 index-DW0nLMpU.js 同大小）
+```
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
