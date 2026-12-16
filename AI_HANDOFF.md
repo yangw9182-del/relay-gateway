@@ -35464,6 +35464,199 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
 
 与最近几节的接续：§4.260 管「删工具上的 `strict: false`」、§4.263 管「object 节点补空 `required`」、本节管「删顶层 Grok 不收的停止序列」—— 三节都源自 magpie 的 `xai_body.go` 家族，都在 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律。前两节是**语义等价**的修补，本节是唯一一处真正的行为改动，已在上面写明。
 
+### 4.265 magpie message_tools 的 liftMessageTools 把消息自带的工具搬进请求的 tools（chat::lift_message_tools）—— Pi 1.2.0 中途加的工具模型终于调得到
+
+#### 4.265.1 本轮范围与结论
+
+Pi 1.2.0 打开 `supportsMidConvoToolAdditions` 时，会在**对话中途**加一个工具，而它把工具放在**一条消息**里，不出现在请求顶层的 `tools` 里（请求的 `tools` 保持会话开始时的样子）：
+
+```json
+{"role":"system","tools":[{"type":"function","function":{...}}]}
+```
+
+没有任何 Chat Completions API 会读消息里的 `tools`；OpenAI 对一条没有 `content` 的 `system` 消息甚至会整条丢掉。结果就是：模型在任何路由上都**永远调不到那个中途加的工具**（#2322）。
+
+本轮把 magpie `internal/gateway/message_tools.go`（pin `7eb2342`，3075 B）里的 `liftMessageTools` 移植成 `chat::lift_message_tools`，并把 `emptyContent`（来自 `anthropic_shapes.go`）做成 `empty_content`。
+
+| 场景 | 旧行为 | 新行为 |
+|---|---|---|
+| `system` 消息带 `tools` 且无 `content` | 原样（上游不读，还可能整条被丢） | 工具搬进顶层 `tools`，该消息整条丢掉 |
+| `system` / `developer` 带 `tools` 且有内容 | 原样 | 工具搬进顶层 `tools`，消息留在原位、只去掉 `tools` 键 |
+| `user` / `assistant` 消息带 `tools` | 原样 | 工具同样搬走、去掉 `tools`；**不**整条丢 |
+| 消息里的工具与顶层已有同名 | 原样（两份都不读） | 顶层那份留下，**先出现的定义赢** |
+| 托管工具（`web_search` 等，无 `name`） | 原样 | 以 `#` + `type` 为键去重，同类型的只留一份 |
+| 请求里根本没有 `tools` | 原样 | 新建 `tools` 数组，放搬来的工具 |
+| 没有任何消息带 `tools` | 原样 | 原样（`false`，一个字节不动） |
+| `messages` 不是数组 / 体不是对象 | 原样 | 原样（`false`） |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs`：`pub fn lift_message_tools(&mut Value) -> bool`、私有 `chat_tool_key` / `empty_content` + 11 个单测 |
+| 挂点 | `crates/gw-api/src/relay.rs` 的 `normalize_wire_payload`：`Wire::Chat` 分支**最前面**（`raw_val.clone()` 之后、§4.254 `developer_as_system` 之前） |
+| 依赖 | 无新增（纯 `serde_json`，`Cargo.toml` / `Cargo.lock` 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 197 → **208**）；clippy 零 warning；`rustfmt --check chat.rs` RC=0 |
+
+**明确不做**：`message_tools.go` 里只有 `liftMessageTools` 这一个函数（上游整份 3075 B 就为它），所以本轮**整份移植**，没有留下同家族的半件。
+
+#### 4.265.2 契约一：`chat_tool_key` 与 `empty_content`
+
+```rust
+fn chat_tool_key(tool: &Value) -> String
+```
+
+一个 Chat 工具在去重时用的键，按优先级取：
+
+1. `tool.function.name` 是非空字符串 → 用它；
+2. 否则顶层 `tool.name` 是非空字符串 → 用它；
+3. 否则用 `format!("#{type}", type = tool.type 或 "")` —— 托管的 `web_search` / `file_search` 一类工具没有名字，靠 `type` 区分，`#web_search` 与 `#file_search` 互不相等。
+
+之所以不是「只认 `function.name`」：同一个 `chat.rs` 里的其他函数（§4.242 `shape_tools`）见过平铺形状（裸 `name` + `parameters`），而**本条挂在 `shape_tools` 之前**——顶层 `tools` 里可能还躺着平铺形状的工具。三种键路径让任何形状都能被认出来。
+
+```rust
+fn empty_content(c: Option<&Value>) -> bool
+```
+
+消息内容是不是「什么都没说」：
+
+| 形状 | 结果 |
+|---|---|
+| 键不在，或 `null` | true |
+| 字符串 `""` | true |
+| 数组，**每个** part 都是 `type: "text"` 且 `text: ""`（空数组也算） | true |
+| 数组里只要有一个非空 text part、或有 image/非 text part | false |
+| 有内容的字符串 | false |
+| 数字 / 对象 / 布尔 | false |
+
+用 `Option<&Value>` 是因为「键不在」和「值是 `null`」在上游用 `!c.Exists() || c.Type == gjson.Null` 合在一起判。
+
+#### 4.265.3 契约二：`lift_message_tools` 的主体
+
+```rust
+pub fn lift_message_tools(payload: &mut Value) -> bool
+```
+
+1. `payload.as_object_mut()` 失败 → `false`；
+2. 预筛：`messages` 是数组、且**至少一条**消息是对象并 `contains_key("tools")` —— 不满足 → `false`（一个字节不写）。
+3. 把现有顶层 `tools`（若是数组）克隆进 `tools`，同时把每个工具的 `chat_tool_key` 放进 `have: HashSet<String>`；
+4. 逐条消息重建 `kept: Vec<Value>`：
+   - 不是对象、或没有 `tools` 键 → 原样进 `kept`；
+   - `tools` 键在：值**是数组**就逐个工具（对象且 `have.insert(key)` 为真）克隆进 `tools`；值不是数组则一个也搬不出来，但**键照样摘掉**（与上游 `m.Get("tools").Exists()` 为真时走空数组再 delete 一致）；
+   - `role` 是 `"system"` 或 `"developer"` 且 `empty_content(o.get("content"))` → **整条不进 `kept`**；
+   - 否则克隆对象、`remove("tools")`、进 `kept`（其余字段如 `name` / `content` / `role` 全留）；
+5. `obj.insert("messages", Value::Array(kept))`；`tools` 非空时 `obj.insert("tools", Value::Array(tools))`；
+6. 返回 `true`。
+
+**三条与上游对齐的细节**：
+
+- 顶层 `tools` 若是非数组（如 `"none"`），这里当作「没有」从空开始；但**只有**存在消息级工具时才会走到第 5 步，所以不会凭空把怪形状的 `tools` 换掉（真走到时 `tools` 已被搬来的工具填充）。
+- `messages` 的重建只在「有消息带 `tools`」时才发生，**没有消息带 `tools` 的请求一个字节不动**。
+- 有消息带 `tools` 但一个合法工具都没搬出来（例如 `tools: "none"`、或全是 `read_file` 这类已在顶层有的名字）时仍返回 `true`、仍摘掉 `tools` 键、可能有 system 消息被丢 —— 与上游「`body` 被改写」的判定一致。
+
+#### 4.265.4 与同族工具改写函数的关系
+
+| 函数 | 顺序 | 分工 |
+|---|---|---|
+| `lift_message_tools`（本节） | **最前** | 从消息里搬工具到顶层 `tools`；上游 `body = liftMessageTools(body)` 也在 `shapeChatTools` 之前 |
+| `shape_tools`（§4.242） | 在后 | 把平铺工具折成 `{"type":"function","function":{...}}`；**必须在本条之后**，搬来的平铺工具才有机会被归一 |
+| `developer_as_system`（§4.254） | 在后 | 把 `role:"developer"` 改成 `system`；本条先判 developer 是否「只带工具」，判完改不改名都行 |
+| `object_roots`（§4.262） | 在后 | 折参数根 union；**必须在本条之后**，搬来的工具根上的 union 才被折 |
+| `with_history_tools`（§4.261） | 在后 | 给历史里的调用补 stub 工具；本条搬来的同名工具先入 `have`，stub 不会重复 |
+| `without_tool_strict`（§4.260） | 在后 | 删 `strict: false`；搬来的工具同样享受 |
+| `tools_required_filled`（§4.263） | 在后 | 补 `required: []`；搬来的工具同样享受 |
+| `without_empty_tools`（§4.258） | 在后 | 删空 `tools`；本条已经填了 `tools`，不会被误删 |
+
+**为什么排最前**：它是唯一一个**从 `messages` 里取东西存到顶层**的步骤；后面所有步骤都假定「工具都在顶层 `tools` 里」。若排在 `shape_tools` 之后，消息里搬来的平铺工具就绕过了归一；若排在 `without_empty_tools` 之后，搬来的工具可能被当成「空的」的时机错位。排最前一次性把工具放到正确位置，余下步骤依次处理即可。
+
+#### 4.265.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 先出现的定义赢 | `have.insert(key)` 为真才 push | 「请求 tools 里已有的」与「更早消息给过的」都不覆盖：客户端显式声明的那份优先 |
+| 托管工具按 `#type` 去重 | `chat_tool_key` 第三条路径 | 没有名字的工具只能靠类型区分 |
+| 只带工具的 `system`/`developer` 整条丢 | `continue` | 留着就是一条没有 content 的 system，上游一样会丢，还会多占一个消息位 |
+| 有内容的只删 `tools` 键 | `remove("tools")` | 内容是用户/系统真正要发的话，一个字不能丢 |
+| 非 system/developer 消息不整条丢 | 只 `remove("tools")` | `user` 带 tools 虽怪，但内容必须留着 |
+| 不新建依赖 | 纯 `serde_json` | 无哈希、无编解码 |
+
+#### 4.265.6 接入点与出口分发
+
+`crates/gw-api/src/relay.rs` 的 `normalize_wire_payload` 的 `Wire::Chat` 分支现在开头是：
+
+```rust
+let mut v = raw_val.clone();
+// §4.265：Pi 1.2.0 在对话中途加工具时把它加在一条消息里（
+// `{"role":"system","tools":[…]}`），请求顶层的 tools 保持会话开头的样子；
+// 没有任何 Chat API 读消息里的 tools（没有 content 的 system 还会被整条丢掉），
+// 模型于是永远调不到那个工具（#2322）。这里把它搬进请求的 tools、按名字去重，
+// 只带工具没有内容的消息整条丢掉。没有消息级工具的请求逐字节不动。
+if chat::lift_message_tools(&mut v) {
+    tracing::info!("已把 Chat 请求里消息自带的工具搬进请求的 tools（§4.265）");
+}
+// §4.254：Pi 之类的 agent 给推理模型发 `role:"developer"` …
+if chat::developer_as_system(&mut v) { ... }
+```
+
+**为什么必须在这一层**：`relay_any` 后面有一段重编码（插 `model`、`extra_body_for`），但 `cap_body` 缓存命中会**绕过**那段重编码；若只在重编码处搬，命中缓存的请求就漏了。`normalize_wire_payload` 在任何缓存/重编码之前对 `Value` 生效。
+
+**覆盖范围**：`relay_any` 消费的 Chat 入口 —— `chat_completions`、`global_chat`、`responses`、`messages`、`legacy_completions`、`gemini` 等，凡经 `normalize_wire_payload(Wire::Chat, …)` 的请求都被这一层覆盖（Responses / Anthropic / Gemini 的请求体先被转成 Chat，其中的消息 `tools` 同样会被搬）。**不经过** `normalize_wire_payload` 的原样转发路径（`relay_passthrough_core` 及其 `passthrough_for_group` 等）不享受本条 —— 与前面各节同样的边界。
+
+出口侧不需要改动：只是请求体在 `Value` 层被改，后面照旧选号、转发、编码。
+
+#### 4.265.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0
+cargo test --workspace                                         RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 208（197 + 11），0 failed
+cargo test -p gw-protocol                                      208 passed / 0 failed
+cargo test -p gw-runtime                                       146 passed / 0 failed
+cargo clippy -p gw-protocol -p gw-api --all-targets             CLIPPY_DONE（新代码零 warning，无 error）
+rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
+```
+
+11 个单测（追加在 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_tool_carried_by_a_system_message_joins_the_request_tools` | 顶层 `read_file` 不重复、`grep` 追加、先定义赢（无 description）、只带工具的 system 整条丢、再跑 false 不变 |
+| `a_message_with_content_keeps_its_place_without_its_tools` | 带内容的 system/developer 留原位只去 `tools`；空串 content 的 developer 丢；三条工具名按序入列 |
+| `tools_from_several_messages_are_added_once_each` | 两条消息都带 `a`：只加一次；`content: null` 的 developer 丢掉 |
+| `a_hosted_tool_is_known_by_its_type` | `web_search` 已声明 → 不重复；`file_search` 追加 |
+| `a_flat_tool_name_counts_for_dedup_too` | 顶层平铺 `name:"flat"` 与消息里 `function.name:"flat"` 同键，只留顶层那份 |
+| `a_request_with_no_message_tools_is_left_alone` | 无消息级工具 → false 且不变；`tools:"none"` → true、键被摘、内容留着 |
+| `bodies_without_a_messages_list_are_left_alone_for_message_tools` | 无 `messages` / 数组体 / `messages:"nope"` 全 false 不变 |
+| `a_message_tool_that_is_not_an_object_is_skipped` | 字符串工具跳过、对象工具照搬 |
+| `a_message_tool_key_with_function_name_beats_a_top_level_one` | `function.name` 优先于顶层 `name`：`inner` 被认作已有，`outer`-named 的那份不重复 |
+| `content_parts_with_an_empty_text_list_count_as_empty` | 只有空 text part 的 system 也算「只带工具」，整条丢 |
+| `other_fields_of_a_message_survive_when_its_tools_are_lifted` | `name` 等字段留着；`user` 消息里的 `tools` 也搬走但不整条丢 |
+
+改动文件清单（2 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/chat.rs` | LF | **187252 B → 201834 B**（4726 → 5087 行）：在 `mistral_image_limit` 之后、`#[cfg(test)] mod tests` 之前新增 `lift_message_tools` + `chat_tool_key` + `empty_content` + 11 测；已 rustfmt |
+| `crates/gw-api/src/relay.rs` | LF | **114688 B → 115413 B**（2592 → 2600 行）：`normalize_wire_payload` Chat 分支最前加 7 行中文注释 + `lift_message_tools` 调用 |
+
+#### 4.265.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（五条）：
+
+1. **没有消息级 `tools` 不动**：预筛 `has_message_tools` 为 false 直接 `return false`，`messages` / `tools` 都未被触碰，`Value` 逐字节不变。
+2. **非对象体 / `messages` 非数组不动**：`as_object_mut()` 与 `Value::as_array()` 失败即 `false`。
+3. **已有工具不重复、不被覆盖**：`have.insert(key)` 为 false 时不 push；顶层那份的定义原封不动（测试里 `description` 未出现即为证）。
+4. **消息的其余字段全保留**：`role` / `content` / `name` 原样；只有 `tools` 键被摘（对带内容的），或整条丢弃（对只带工具的空 system/developer）。
+5. **`shape_tools` 之前先搬**：搬来的平铺形状随后由 §4.242 归一、搬来的工具参数随后由 §4.262 / §4.263 修补，全程同一份「没命中就逐字节不动」纪律。
+
+**已知取舍**（四项）：
+
+- **无条件搬，不等任何拒绝**：上游也是 `body = liftMessageTools(body)` 无条件做。理由：消息里的 `tools` 是 Chat 协议里根本不存在的字段，任何上游都不会因为它消失而报错，只会因为它原本被忽略而丢工具。
+- **`user` 消息带 `tools` 也搬**：上游不限于 system/developer（只对那两种做「空就整条丢」）。这里照搬 —— `user` 消息上的 `tools` 同样没有 API 读，搬走无害。
+- **`tools` 键值不是数组时仍摘键并返回 `true`**：这是上游 `Exists()` 行为的一致复刻（第一版测试误以为应原样返回 false，已按上游语义改正）。
+- **只覆盖 `normalize_wire_payload` 的 Chat 分支**：`relay_passthrough*` 原样转发路径不改 body，因此这类请求不会享受本条；Responses / Anthropic / Gemini 入口转成 Chat 之后同受覆盖。
+
+与最近几节的接续：§4.242 管「tools 形状归一」、§4.260 管「删 `strict: false`」、§4.261 管「历史调用补 stub」、§4.262 管「根 union 折成 object」、§4.263 管「object 节点补空 `required`」、§4.264 管「删 Grok 不收的停止序列」、本节管「把消息自带的工具搬进请求」—— 七节都在 `normalize_wire_payload` 的 `Wire::Chat` 分支，共同让工具声明这部分在各家严格上游面前都能过。本节是唯一**从 `messages` 改动 `tools`** 的一步，因此排在最前。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
