@@ -29291,6 +29291,134 @@ npm run build      7.76s（旧 6.85s）
 
 本次只改 `translate` / `scale` 的终态，零几何、零布局变化。
 
+### 4.231 Spring 的悬停放大没守四态 —— §4.230 只补了 hoverLift，把 spring 漏了
+
+`index.css` 里三处「悬停就动几何」的规则，§4.230 补了两处，第三处漏掉了：
+
+```
+L1471  .fx-hoverLift:hover .fx-body  { translate: 0 -6px; scale: 1.008 }   §4.230 已补四态
+L1556  .fx-spring:hover   .fx-body  { scale: 1.012 }                       没有任何门控  ← 本节
+L1642  html[data-fx='on'] .apple-card:hover …                             本来就有 fx 门控
+```
+
+`.fx-spring` 那条连一个 `data-*` 前缀都没有，省电、减少动效、隐藏三个开关全拦不住它。
+
+#### 4.231.1 为什么得先手动挂一个 spring
+
+首页默认没有任何模块带 `spring`：`document.querySelectorAll('.fx-spring')` 数出来是 **0**。`DEFAULT_FX` 是 `['hoverLift','easing','countUp','scrollReveal']`，`spring` 只在用户从动效面板里手动挑模块时才出现。所以这条缺陷在默认布局下**不可见，也就一直没被发现**。
+
+要现场验收就得先把它挂上。`localStorage['rg.dashboard.v5']` 的结构是 `{instances: [...], layouts: {...}}`（不是 `modules` / `blocks`，早先按老结构取键会拿到 0 项），`instances` 14 项，`hero` 带完整 fx 列表、其余多数只有 `{key, id}` 走默认值。做法：
+
+```js
+const raw = localStorage.getItem('rg.dashboard.v5');
+localStorage.setItem('rg.dash.bak.tmp', raw);       // 备份，验收后必须还原
+const cfg = JSON.parse(raw);
+cfg.instances.find(i => i.key === 'kpi').fx = ['spring'];   // 只留 spring，把 hoverLift 摘掉
+localStorage.setItem('rg.dashboard.v5', JSON.stringify(cfg));
+```
+
+**改完必须 `reload`。** 只 `dispatchEvent(new Event('rg:motion'))` 不会让 React 重算类名 —— `useMotion()` 是在渲染期读值的。reload 之后 `.fx-spring` 命中 1 个，类名是 `fx-layer fx-spring h-full w-full`。
+
+注意这个元素的 `closest('.apple-card')` 是 `null` —— 它挂在 `react-grid-item` 里面，本身就是栅格容器（卡片本体是它的祖先 `section.apple-card`），验收时读它内部的 `.fx-body` 才对。
+
+刻意只留 `['spring']` 而不带 `hoverLift`：这样 `translate` 恒为 `none`，读数里出现的任何 `scale` 都只能是 `.fx-spring` 给的，隔离干净。
+
+#### 4.231.2 四态实测（修前）
+
+`.rg-hv-probe` class 探针（遍历全部 styleSheet、**递归进 `@media`**，把每条含 `:hover` 的选择器 `split(':hover').join('.rg-hv-probe')` 后 `insertRule`，再给目标元素加类）读 `.fx-body` 的 computed：
+
+```
+static              translate none   scale none
+hover  ps=0 rm=0    translate none   scale 1.012    ← 正常
+hover  ps=1 rm=0    translate none   scale 1.012    ← 省电没拦住
+hover  ps=0 rm=1    translate none   scale 1.012    ← 减少动效没拦住
+hover  ps=1 rm=1    translate none   scale 1.012
+hover  hidden=1     translate none   scale 1.012    ← 隐藏态也没拦住
+```
+
+四态全漏。这不是「特效不够」而是「特效该停的时候停不下来」—— 用户开省电本来就是想省合成层重绘，减少动效是前庭敏感场景，隐藏窗口更不该继续跑。
+
+#### 4.231.3 落盘的那条规则
+
+插在 `.fx-spring:hover .fx-body` 之后、`/* 16. Easing … */` 之前：
+
+```css
+html[data-power-save='1'] .fx-spring:hover .fx-body,
+html[data-reduce-motion='1'] .fx-spring:hover .fx-body,
+html[data-fx='off'] .fx-spring:hover .fx-body,
+html[data-hidden='1'] .fx-spring:hover .fx-body {
+  scale: none;
+}
+```
+
+特异性每条 `(0,3,0)`（html + 1 个属性 + `.fx-spring` + `:hover` + `.fx-body` 里按需计），高于被覆盖的 `.fx-spring:hover .fx-body` `(0,2,0)`，四条并列互不冲突。
+
+只取消 `scale`。`--fx-scale-time`（260ms）与 `--fx-scale-ease`（`cubic-bezier(0.34,1.56,0.64,1)` 那条带过冲的弹簧曲线）两个变量照留 —— 安静态下没有 scale 变化，时间轴写不写都一样，但留着能保证用户中途把开关拨回来时过渡参数仍然正确。
+
+#### 4.231.4 为什么按这个形状写（对齐 §4.147）
+
+这个文件里「安静态兜底」本来就有固定形状，都是四态齐写：
+
+```css
+/* L1540-1545 */
+html[data-reduce-motion='1'] .fx-stagger,
+html[data-power-save='1']   .fx-stagger,
+html[data-fx='off']         .fx-stagger,
+html[data-hidden='1']       .fx-stagger { animation: none; }
+
+/* L1289-1295 */
+html[data-reduce-motion='1'] .fx-scrollReveal.fx-pre,
+html[data-power-save='1']   .fx-scrollReveal.fx-pre,
+html[data-fx='off']         .fx-scrollReveal.fx-pre,
+html[data-hidden='1']       .fx-scrollReveal.fx-pre { opacity: 1; translate: none; }
+```
+
+`.fx-spring` 是唯一漏网的一处。按同一形状补齐，比「只补省电和减少动效两条」更好：少一种写法，以后再加安静态（比如某个新的省电档）只需在四处各加一行，而不用重新判断每条规则该不该跟。
+
+#### 4.231.5 `data-fx='off'` 那一臂为什么写着
+
+技术上冗余：关掉总开关时 `resolveFx` 返回空数组，`fxClasses()` 不再输出 `fx-spring`，类名消失后这条规则自动没有匹配对象。§4.230 当时就是因为想通这点**否决**了给首页阴影规则加 `[data-fx='on']`。
+
+这里仍然写进来，两个理由：
+1. 让「四态兜底」在这个文件里有唯一形状，和上面 `fx-stagger` / `fx-scrollReveal` 完全同构，读的人不必判断哪一臂是冗余的。
+2. 兜住首帧：`applyMotionAttrs` 在 `useState` 初始化器里跑，但样式表可能先于脚本生效一帧；那一帧 `<html>` 上若已经是 `data-fx='off'` 而类名还在，CSS 得自己拦住。
+
+#### 4.231.6 验收
+
+修后（graphite 亮色 glass=0，同一探针）：
+
+```
+hover ps=0 rm=0   scale 1.012   transition-duration 0.16s, 0.16s, 0.26s
+hover ps=1        scale none    transition-duration 不变
+hover rm=1        scale none    1e-06s（全局减少动效把时长压平）
+hover ps=1 rm=1   scale none    1e-06s
+hover hidden=1    scale none
+回到 ps=0         scale 1.012   ← 拨回来能正常恢复
+static            scale none
+```
+
+暗色 obsidian 也验过：glass=1 时 hover 1.012 / ps=1 时 none；glass=0 时 hover 1.012 / rm=1 时 none。
+
+第一版读数出现 `0.998808` / `1.01317` 这种非整值，是因为等待只给了 150ms 而弹簧曲线是 260ms —— 读到的是过渡中间态。改成每态等 900ms 后全部落在精确的 `1.012` / `none`。**带过冲的曲线验收必须等满整个 `--fx-scale-time`，否则读数是动画帧而不是终态。**
+
+#### 4.231.7 门禁
+
+```
+npx tsc --noEmit   exit 0
+chkcss.py          lines 3766   bytes 188475   open braces 333 = close braces 333
+                   unclosed comments 0   max depth>3 lines 0
+                   （旧基线 3730 行 / 186520 B / braces 332=332）
+chkbt.py           css block lines 77 .. 1024   issues 0   total lines 1997（未动 Overview.tsx）
+npm run build      9.18s
+                   CSS index-BQRfPn_o.css 108.19 kB（gzip 19.02，旧 index-DVVHKfPJ.css 107.98）
+                   JS  index-oUosJVBn.js  421.36 kB（gzip 132.07，字节数不变仅 hash 变）
+                   react 0.06 / icons 42.51 / grid 211.66 / charts 449.09 均不变
+```
+
+本次只加一条 `scale: none` 的兜底，零几何变化、零新增合成层。
+
+验收后 `rg.dashboard.v5` 已从 `rg.dash.bak.tmp` 还原（4795 B，`instances` 14 项），临时键与探针 `<style id="rg-hv">` 均已清除，页面回到 `graphite` / 无 `dark` / `glass=0` / `fx=on` / `ps=0` / `rm=0` / `hidden=0`，`.fx-spring` 归零。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
