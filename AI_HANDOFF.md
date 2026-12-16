@@ -33315,6 +33315,176 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs    FMT=0
 
 与最近几节的接续：§4.242 管「tools 形状归一」、§4.247 管「tool call 缺 id 补确定性 id」、§4.248 管「纯文本 part 列表拼成字符串」、§4.250 管「tool 消息的图片搬到后面的 user 消息」、本节管「assistant 轮的思考搬到 reasoning_content」——五节都在 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律，共同让 Chat 路由上的各家「怪体」都能被上游接住。
 
+### 4.252 magpie silentAssistantsOut 丢掉空白 assistant 轮（chat::silent_assistants_out）—— 被掐掉的空回轮不再挡住整段会话
+
+#### 4.252.1 本轮范围与结论
+
+代理式客户端会把「用户打断在模型开口之前」的那一轮留在历史里：`{"role":"assistant","content":""}`，或者 `content` 是 `null` 而只有 `reasoning_content`（thinking 模式截断的典型形态）。之后每一轮请求都会把它再发一遍。DeepSeek、Kimi 这类上游对这种轮直接整请求拒掉（`Invalid assistant message: content or tool_calls must be set`），于是会话就此走不动。
+
+本轮把 magpie `internal/gateway/chat.go`（pin `7eb2342`，73369 B）的 `silentAssistant` / `withoutSilentAssistants` / `joinedUserContent`（L991-1105）与 `mag_chattidy.go` 的 `silentAssistantsOut`（L897-921）移植成 `chat::silent_assistants_out`：丢掉所有「什么都没说」的 assistant 轮；被丢掉那轮两侧本来各自站着 user 消息时，把两条 user 的 content 合成一条（字符串之间空一行，part 列表首尾相接）。
+
+| 场景 | 旧行为 | 新行为 |
+|---|---|---|
+| `{"role":"assistant","content":""}` | 原样 | 整轮删掉 |
+| `content` 是 `null` 或缺失 | 原样 | 整轮删掉 |
+| `content` 是 `[{"type":"text","text":"  "}]` | 原样 | 整轮删掉（全空白 part） |
+| `content` 是 `[{"type":"text","text":"ok"}]` | 原样 | 保留 |
+| `tool_calls: []`（空列表） | 原样 | 仍算静默 → 删掉 |
+| `tool_calls` 非空 | 原样 | 保留 |
+| `function_call` / `audio` 非 null | 原样 | 保留 |
+| `refusal` 非空字符串 | 原样 | 保留 |
+| `prefix: true`（预填）或 `partial: true` | 原样 | 保留 |
+| `reasoning_content` 有内容但 content 空 | 原样 | 删掉（思考不算内容） |
+| 删除后两侧都是 user 消息 | 原样 | 合成一条（`\n\n` 或 parts 相接） |
+| 删除后两侧之间隔着 system | 原样 | 不合并，各自保留 |
+| 非 assistant 轮 | 原样 | 一律不删 |
+| 没有 messages / 非对象 / `messages` 非数组 | 原样 | 原样（`false`） |
+| 没有任何静默轮 | 原样 | 原样（`false`，一个字节不写） |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs`：`pub fn silent_assistants_out(&mut Value) -> bool`、私有 `silent_assistant(&Map) -> bool` / `joined_user_content(&Value, &Value) -> Option<Value>` + 9 个单测 |
+| 挂点 | `crates/gw-api/src/relay.rs` 的 `normalize_wire_payload`：`Wire::Chat` 分支在 `with_reasoning_on_tool_turns`（§4.251）之后 |
+| 依赖 | 无新增（纯 `serde_json`，`Cargo.toml` / `Cargo.lock` 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 80 → **89**）；clippy 新代码零 warning；`rustfmt --check chat.rs` RC=0 |
+
+**明确不移植**：同批 `mag_chattidy.go` 里的流式修补（`chatTidy` 的 `t.line` 分支、`finish_reason:""` → null、重复空 `function.name` 丢弃、Mistral typed thinking parts、Gemini 兼容层补 `index`、`openAIUsage` 缓存名归一…）——本地没有同构流式修补层；`reasoningDetailsAsContent`（Kimi 专用）、`withoutMessageReasoning`、`withoutMessageFields`、`mistralThinking` 也各依赖 provider 分支，留待以后。
+
+#### 4.252.2 契约一：`silent_assistant` 的六个判定
+
+```rust
+fn silent_assistant(m: &Map<String, Value>) -> bool
+```
+
+按顺序，任一不满足即 `false`：
+
+1. `role` 必须是字符串 `"assistant"`（非 assistant 永远不静默）。
+2. `prefix` 与 `partial` 不能是 `true`（预填与半截回复都是客户端有意在说的话）。
+3. `function_call` 与 `audio` 不能是非 `null` 的值（legacy 函数调用与语音回复都算说了东西）。
+4. `refusal` 若是字符串，不能非空。
+5. `tool_calls`：缺失或 `null` → 继续；`Value::Array` 且**为空** → 继续（空列表仍静默）；非空数组或任何其它类型 → `false`。
+6. `content`：缺失或 `null` → `true`；`Value::String(s)` → `s.trim().is_empty()`；`Value::Array(parts)` → 每个 part 都是对象、`type == "text"`、`text` trim 后为空 → `true`（空数组也是 `true`）；其它类型 → `false`。
+
+第 6 步对齐上游「`content` 是字符串就 trim，是列表就逐 part 看 `type`+`text`」；`reasoning_content` 完全不参与 —— 上游注释明确「thinking 不算内容」。
+
+#### 4.252.3 契约二：`joined_user_content` 的合并
+
+```rust
+fn joined_user_content(a: &Value, b: &Value) -> Option<Value>
+```
+
+- 两边都是 `Value::String` → `Some(Value::String(format!("{x}\n\n{y}")))`（空一行，同上游 `a + "\n\n" + b`）。
+- 否则走内部 `parts(v)`：字符串且 trim 后为空 → 空 `Vec`；字符串非空 → `vec![json!({"type":"text","text":s})]`；`Value::Array(items)` → `items.clone()`；其它 → `None`。
+- 两边都拿到 parts → `ap.extend(parts(b)?)` → `Some(Value::Array(ap))`。
+- 任何一边拿不到 → `None`（此时**不合并**，两条 user 各自保留）。
+
+与上游的唯一差别在宽容度：Go 里 `[]any` 与 `[]map` 两条分支分别处理，Rust 里 `Value::Array` 一种即可，语义相同。
+
+#### 4.252.4 契约三：`silent_assistants_out` 的主体
+
+```rust
+pub fn silent_assistants_out(payload: &mut Value) -> bool
+```
+
+1. `payload.as_object_mut()` 失败 → `false`；
+2. 先**只读**判断：`obj.get("messages")` 是 `Value::Array` 且 `msgs.iter().any(|m| m.as_object().is_some_and(silent_assistant))` 为假 → 直接 `false`。**这一步保证没有静默轮时一个字节都不写**（连 `remove` 都不做）。
+3. `obj.remove("messages")` 取走所有权（`Vec<Value>`），`out: Vec<Value>` 与 `dropped: bool` 清零；
+4. 逐条：
+   - `silent_assistant` → `dropped = true; continue`；
+   - `dropped && !out.is_empty()` 且当前与 `out.last()` 都是 `role:"user"` 且 `joined_user_content` 成功 → 写进 `out.last_mut()` 的 `content`、`continue`（`dropped` 保持 true，连续删两轮也能继续合）；
+   - 否则 `dropped = false`，`out.push(m)`；
+5. `obj.insert("messages", Value::Array(out))` → `true`。
+
+`dropped` 保持 true 这点与上游一致：中间隔着 `system`/`tool` 时，`out.last()` 不是 user 就自然走进「`dropped = false` + push」分支，不会误把两条隔着别的消息的 user 合起来。
+
+#### 4.252.5 措辞与同族函数的边界对齐
+
+| 本文件已有函数 | 是否要求 | 行为差异 |
+|---|---|---|
+| `text_parts_as_string`（§4.248） | 同轮先跑 | 它把纯文本 part 列表拼成字符串；本函数**看起来**相似，但它只判定「是否全空白」，从不动非静默轮的 content |
+| `tool_images_follow_tool_messages`（§4.250） | 同轮先跑 | 它**插入**新 user 消息；本函数只**删除** assistant 轮 |
+| `with_reasoning_on_tool_turns`（§4.251） | 同轮先跑 | 它给 assistant 轮补 `reasoning_content`；本函数判定静默**不看** `reasoning_content`，所以顺序无冲突（既使被补了思考，空 content 的轮照样被删） |
+| `shape_tools`（§4.242） / `call_ids`（§4.247） | 同轮先跑 | 改 `tools[]` 与 `tool_calls[].id`；本函数把整条消息删除，故必须排在它们之后（见 .8） |
+
+四条同级纪律：全部是 `&mut Value -> bool`、无相关输入返回 `false` 且不写任何字段、在 `normalize_wire_payload` 的 Chat 分支里按顺序调用。
+
+#### 4.252.6 接入点与出口分发
+
+`crates/gw-api/src/relay.rs` 的 `normalize_wire_payload` 的 `Wire::Chat` 分支现在按顺序做六件事：
+
+```rust
+let mut v = raw_val.clone();
+if chat::shape_tools(&mut v) { ... }                    // §4.242
+if chat::call_ids(&mut v) { ... }                       // §4.247
+if chat::text_parts_as_string(&mut v) { ... }           // §4.248
+if chat::tool_images_follow_tool_messages(&mut v) { ... } // §4.250
+if chat::with_reasoning_on_tool_turns(&mut v) { ... }   // §4.251
+if chat::silent_assistants_out(&mut v) {
+    tracing::info!("已丢掉 Chat 请求里空白的 assistant 轮并合并相邻的 user 消息（§4.252）");
+}
+Ok(v)
+```
+
+**为什么必须在这一层**：`relay_any` 后面有一段重编码（插 `model`、`extra_body_for`），但 `cap_body` 缓存命中会**绕过**那段重编码；若只在重编码处剪，命中缓存的请求就漏了。`normalize_wire_payload` 在任何缓存/重编码之前对 `Value` 生效。
+
+**为什么排最后**：`silent_assistants_out` 会**删除消息**并可能**改写相邻 user 的 content**。若排在 `text_parts_as_string` 之前，那些空 part 列表会先被拼成 `""` 再删（结果相同，但中间状态不同）；若排在 `tool_images_follow_tool_messages` 之前，那个函数新插入的 user 消息位置会被本函数的下标假设打乱。排最后让前五步都在「原始消息数」上工作，本步只在最终形态上做一次收尾。
+
+**覆盖范围**：`relay_any` 消费的 Chat 入口——`chat_completions`、`global_chat`、`responses`、`messages`、`legacy_completions`、`gemini` 等，凡经 `normalize_wire_payload(Wire::Chat, …)` 的请求都被这一层覆盖。**不经过**的原样转发路径（`relay_passthrough_core` 及 `passthrough_for_group`）不享受本条 —— 与 §4.242 / §4.247 / §4.248 / §4.250 / §4.251 同样的边界。
+
+出口侧不需要改动：只是请求体在 `Value` 层被改，后面照旧选号、转发、编码。
+
+#### 4.252.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0 (42.62s)
+cargo test --workspace                                         RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 89（80 + 9），0 failed
+cargo test -p gw-protocol                                      89 passed / 0 failed
+cargo clippy -p gw-protocol -p gw-api --all-targets             CLIPPY_DONE（新代码零 warning）
+rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
+```
+
+9 个单测（追加在 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_silent_assistant_turn_is_left_out` | 空轮删除后两条 user 合成 `"hi\n\nhi again"`；长度 1；再跑一次 `false` 且不变 |
+| `the_cut_turn_kept_only_thinking_is_left_out_too` | `content: null` + `reasoning_content` → 删；user 的字符串与 part 列表合成为 `[{type:text,text:go},{type:text,text:ok}]` |
+| `a_blank_text_part_is_silent_but_a_word_is_not` | 空白 part 算静默、有字不算 |
+| `turns_that_say_something_are_kept` | 空轮删、带 `tool_calls` 的轮保留 |
+| `an_empty_tool_call_list_is_still_silent` | `tool_calls: []` 仍静默 |
+| `a_prefill_a_refusal_or_an_audio_reply_stays` | `prefix`/`partial`/`refusal`/`audio`/`function_call` 五种逐一保留 |
+| `a_non_assistant_turn_is_never_silent` | 非 assistant 轮从不删 |
+| `user_turns_that_do_not_stand_together_are_left_apart` | 中间隔 `system` 不合 |
+| `bodies_without_messages_are_left_alone_for_silent_assistants` | 数组体 / 无 messages / `messages` 是字符串三种都不动 |
+
+改动文件清单（2 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/chat.rs` | LF | **64601 B → 75311 B，1608 → 1879 行**：在 `reasoning_text` 之后、`#[cfg(test)]` 之前新增 `silent_assistants_out` / `silent_assistant` / `joined_user_content` + 9 测；已 rustfmt |
+| `crates/gw-api/src/relay.rs` | LF | **106435 B → 106943 B，2490 → 2496 行**：`normalize_wire_payload` Chat 分支在 `with_reasoning_on_tool_turns` 之后加 3 行中文注释 + 调用 |
+
+#### 4.252.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（五条）：
+
+1. **没有静默轮就不写**：第 2 步只读预检（`any(silent_assistant)`）为假即 `false`，`messages` 连 `remove` 都不会被调用，`Value` 一字不动。
+2. **非 assistant 轮不删**：`role` 判定第一条就挡住。
+3. **有话说就不删**：`prefix`/`partial`/`function_call`/`audio`/`refusal`/非空 `tool_calls`/有字 content 任一成立即保留。
+4. **合并失败就不合并**：`joined_user_content` 返回 `None`（某边 content 不是字符串也不是数组）时，两条 user 各自原样保留，绝不丢内容。
+5. **删除只发生在本函数**：它不改 `tools[]`、不改 `tool_calls`、不改非删除轮的 content（除合并那一步，且合并只在「被删轮两侧都是 user」时发生）。
+
+**已知取舍**（四项）：
+
+- **只覆盖 `normalize_wire_payload` 的 Chat 分支**：`relay_passthrough*` 原样转发路径不改 body，因此这类请求不会享受裁剪 —— 与 §4.242 / §4.247 / §4.248 / §4.250 / §4.251 同样边界。真要走原样转发又遇到会拒空轮的上游，需要在 passthrough 层单独加钩子（不在本轮）。
+- **没有上游名单门控**：magpie 在 `silentAssistantsOut` 之后还按 `chatWantsReasoning(host, model)` 决定是否补 `reasoning_content`，但**裁剪本身是无条件**的（`silentAssistantsOut` 在每个 Chat 请求上都跑）。本地同样无条件执行：空 assistant 轮对所有上游都是无用负载，删掉不会改变任何能正常工作的上游的行为。
+- **`reasoning_content` 不算内容**：与上游一致。thinking 模式的截断轮会因此被整轮删除 —— 这正是要的效果（上游不认只有思考的 assistant 轮）。
+- **连续删多轮只合并一次边界**：`dropped` 保持 true 直到遇到非 user 消息，所以「user / 空 assistant / 空 assistant / user」会合成一条；但「user / 空 assistant / system / user」不合并（`out.last()` 是 system）。这与上游逐条循环的语义一致，不做跨 `system` 的智能合并。
+
+与最近几节的接续：§4.242 管「tools 形状归一」、§4.247 管「tool call 缺 id 补确定性 id」、§4.248 管「纯文本 part 列表拼成字符串」、§4.250 管「tool 消息的图片搬到后面的 user 消息」、§4.251 管「assistant 轮的思考搬进 `reasoning_content`」、本节管「丢掉空白 assistant 轮并合并相邻 user」——六节都在 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
