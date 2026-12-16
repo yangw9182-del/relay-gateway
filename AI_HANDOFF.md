@@ -34144,6 +34144,166 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
 
 与最近几节的接续：§4.251 把思考搬进 `reasoning_content`、§4.255 把 `reasoning_details` 收进 `reasoning_content`（Kimi）、本节把 `reasoning_content` 等改写成 Mistral 的 thinking part —— 三条都在「不同上游认不同思考字段」这条线上，各自按模型名门控、没命中就逐字节不动。
 
+### 4.257 magpie 去掉 Chat 请求体顶层的 Ollama options（chat::without_ollama_options）—— 只认自家字段的严格后端不再整请求被拒
+
+#### 4.257.1 本轮范围与结论
+
+把网关当成 Ollama 服务器的客户端（Hermes Agent 从 `/api/show` 抄来上下文长度）会把自己的 **per-request options** 放在 Chat 字段旁边：`{"model": …, "messages": […], "options": {"num_ctx": 65536}}`。没有任何 Chat API 读它 —— Ollama 自己的 `/v1`（`ChatCompletionRequest`）也没有 options 字段 —— 而严格的后端会因此拒整个请求：Gemini 的 OpenAI 兼容层遇到不认识的参数直接拒（#3097），Mistral 回 `422 extra_forbidden`。它们的 runner 设置在那里没有位置，所以哪个上游都不该收到。
+
+本轮把 magpie `internal/gateway/ollama_chat.go`（pin `7eb2342`）里的 `withoutOllamaOptions` 移植成 `chat::without_ollama_options`，语义对齐它落地的 `fastjson.go::withoutTopMember`：**只删顶层那一个成员**，其余字节原样。
+
+| 场景 | 旧行为 | 新行为 |
+|---|---|---|
+| 顶层有 `options`（对象/`null`/空对象） | 原样发给上游 | 删掉该成员，其余字段全保留 |
+| 工具参数里名叫 `options` 的属性 | 原样 | 原样（不是顶层） |
+| 某条消息的 content 里出现 `options` 字样 | 原样 | 原样 |
+| 顶层没有 `options` | 原样 | 原样（`false`，一字不动） |
+| 请求体不是 JSON 对象 | 原样 | 原样（`false`） |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs`：`pub fn without_ollama_options(payload: &mut Value) -> bool` + 7 个单测 |
+| 挂点 | `crates/gw-api/src/relay.rs` 的 `normalize_wire_payload`：`Wire::Chat` 分支在 `mistral_thinking`（§4.256）之后、`Ok(v)` 之前，即 Chat 分支的**第十一步** |
+| 依赖 | 无新增（纯 `serde_json`，`Cargo.toml` / `Cargo.lock` 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 127 → **134**）；clippy 零新 warning；`rustfmt --check chat.rs` RC=0 |
+
+**与上游实现形态的差异**（写进 4.257.8）：上游用字节级 `withoutTopMember`（`eachMemberAt` 记成员区间、把重复同名成员成段切掉，其余字节一个不动）；本地在 `Value` 层用 `Map::remove`。差别只在「body 里同一个 `options` 键重复出现」这种非法输入上 —— 上游会全切掉，本地 serde 解析时后者已覆盖前者、删一次即净。本层 `normalize_wire_payload` 的其余九步（§4.242–§4.256）本来也是 `Value` 层重编码，一致。
+
+#### 4.257.2 契约一：只动顶层一个键
+
+```rust
+pub fn without_ollama_options(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    obj.remove("options").is_some()
+}
+```
+
+三条判定：
+
+1. `as_object_mut()` 失败 → `false`。**不用** `as_obj_mut`（后者把非对象置成 `{}`，会改坏非法体）。
+2. `remove("options")` 返回值是 `Option<Value>`：`Some` 说明真有这个成员，删掉并返回 `true`；`None` 说明顶层没有 → `false`，**一个字节都没碰**。
+3. 删的是**顶层**这一个键。工具定义里的 `function.parameters.properties.options`、消息 `content` 里的文本或对象都是更深层的值，`remove` 到不了。
+
+#### 4.257.3 契约二：为什么值形状无关
+
+`options` 的值**不做任何形状判断**：`{"num_ctx": 65536}`、`null`、`{}`、甚至字符串，只要键在顶层就删。理由：
+
+- Ollama 的 options 是一个自由的键值袋（`num_ctx` / `num_predict` / `temperature` / `top_k` / `repeat_penalty`…），逐个认反而会漏；
+- 上游 `withoutOllamaOptions` 同样只看键名（`keyIs(raw[k0:k1], "options")`），不看值；
+- 值形状不对时留着才是风险 —— 严格后端照样按「不认识的参数」拒。
+
+#### 4.257.4 与同族十步的关系
+
+| 同轮函数 | 触发 | 改什么 | 与本节关系 |
+|---|---|---|---|
+| `developer_as_system`（§4.254） | `role` 恰为 `"developer"` | 改 `role` 的值 | 都改请求体，字段不重叠 |
+| `shape_tools`（§4.242） | `tools[]` 有非 Chat 形状 | 搬 `name`/`parameters` 等 | 读 `tools[]` 内部，**不碰**顶层 |
+| `call_ids`（§4.247） | `tool_calls[].id` 缺失 | 补确定性 id | 不碰顶层 |
+| `text_parts_as_string`（§4.248） | `content` 是纯文本 part 列表 | 拼成字符串 | 不碰顶层 |
+| `tool_images_follow_tool_messages`（§4.250） | tool 消息带图片 | 搬图片、可能插新 user | 不碰顶层 |
+| `with_reasoning_on_tool_turns`（§4.251） | assistant 轮缺 `reasoning_content` | 搬思考进该字段 | 不碰顶层 |
+| `silent_assistants_out`（§4.252） | 有空白 assistant 轮 | 删轮、合并 user | 不碰顶层 |
+| `tool_pairs_out`（§4.253） | 工具交换配不上对 | 重排/补/降级 | 不碰顶层 |
+| `reasoning_details_as_content`（§4.255，kimi 门控） | 消息里有 `reasoning_details` | 收进 `reasoning_content` | 不碰顶层 |
+| `mistral_thinking`（§4.256，mistral 门控） | 消息里有思考字段 | 改 typed thinking part | 不碰顶层 |
+| **`without_ollama_options`（§4.257）** | **顶层有 `options`** | **删这一个成员** | 唯一动 **顶层** 的一步 |
+
+十一条同级纪律：全部 `&mut Value -> bool`、无相关输入返回 `false` 且不写任何字节、在 `normalize_wire_payload` 的 Chat 分支按序调用。
+
+#### 4.257.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 只看键名不看值 | `obj.remove("options")` | Ollama options 是自由键值袋；上游同样只比键名 |
+| 只删顶层 | `Map::remove` 天然只在顶层 | 工具参数里的同名属性是合法 schema，删了会改坏工具定义 |
+| 无 `options` 不重编码 | 先 `as_object_mut` 再 `remove`，`None` 直接 `false` | 与其余十步同样的「没命中就逐字节等价旧路径」 |
+| 不新增依赖 | 纯 `serde_json` | 无字节扫描、无正则 |
+| 不做「白名单式」保留 | 不判断 `options` 里有什么再决定 | 严格后端拒的是键本身，不是值 |
+
+#### 4.257.6 接入点与出口分发
+
+`crates/gw-api/src/relay.rs` 的 `normalize_wire_payload` 的 `Wire::Chat` 分支现在是**十一步**：
+
+```rust
+let mut v = raw_val.clone();
+if chat::developer_as_system(&mut v) { … §4.254 }
+if chat::shape_tools(&mut v) { … §4.242 }
+if chat::call_ids(&mut v) { … §4.247 }
+if chat::text_parts_as_string(&mut v) { … §4.248 }
+if chat::tool_images_follow_tool_messages(&mut v) { … §4.250 }
+if chat::with_reasoning_on_tool_turns(&mut v) { … §4.251 }
+if chat::silent_assistants_out(&mut v) { … §4.252 }
+if chat::tool_pairs_out(&mut v) { … §4.253 }
+if asked_model.as_deref().is_some_and(chat::kimi_model)
+    && chat::reasoning_details_as_content(&mut v) { … §4.255 }
+if asked_model.as_deref().is_some_and(chat::mistral_model)
+    && chat::mistral_thinking(&mut v) { … §4.256 }
+if chat::without_ollama_options(&mut v) {
+    tracing::info!("已删掉 Chat 请求体顶层的 Ollama options（§4.257）");
+}
+Ok(v)
+```
+
+**为什么排在最后**：上游在 Chat 分支里也是 `withoutOllamaOptions` 靠着最后（`body = withoutOllamaOptions(body)` 在 `mistralThinking` / `reasoningDetailsAsContent` / `withoutFields` / `asCompletionTokens` 之间）。本节只删顶层一个键，与前面十步改的字段（`messages[]`、`tools[]`、`role`、`reasoning_*`）完全不重叠，排哪里结果相同；放最后与上游顺序一致，也便于以后加「按 vendor 门控的删字段」时把无条件步骤集中在前面。
+
+**为什么必须在这一层**：`relay_any` 后面有一段重编码（插 `model`、`extra_body_for`），但 `cap_body` 缓存命中会**绕过**那段重编码；只在重编码处删就漏了命中缓存的请求。`normalize_wire_payload` 在任何缓存/重编码之前对 `Value` 生效。
+
+**覆盖范围**：`relay_any` 消费的 Chat 入口 —— `chat_completions`、`global_chat`、`responses`、`messages`、`legacy_completions`、`gemini` 等，凡经 `normalize_wire_payload(Wire::Chat, …)` 的请求都被这一层覆盖。**不经过**它的原样转发路径（`relay_passthrough_core` 及其 `passthrough_for_group` 等）不享受本条 —— 与 §4.242–§4.256 同样的边界。
+
+出口侧不需要改动：只是请求体在 `Value` 层少一个成员，后面照旧选号、转发、编码。
+
+#### 4.257.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0 (52.33s)
+cargo test --workspace                                         RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 134（127 + 7），0 failed
+cargo test -p gw-protocol                                      134 passed / 0 failed
+cargo clippy -p gw-protocol -p gw-api --all-targets             CLIPPY_DONE（新代码零 warning，无 error）
+rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
+```
+
+7 个单测（追加在 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `ollama_options_are_dropped_from_the_top_of_a_chat_body` | 顶层 options 被删；`model`/`temperature`/`messages` 全保留；再跑一次 `false` 且不变 |
+| `an_options_value_of_any_shape_is_dropped` | `null` 与 `{}` 两种值形状都删，删后体分别为 `{"model":"m"}` 与 `{}` |
+| `a_body_without_top_level_options_is_left_alone` | 消息文本里含 `options` 字样仍 `false` 且不变 |
+| `a_tools_options_parameter_is_not_the_top_level_one` | 工具 `parameters.properties.options` 不动；顶层与工具参数各有一个时只删顶层 |
+| `a_message_that_mentions_options_keeps_it` | 消息 `content` 是对象且含 `options` 键 → `false` 不变 |
+| `bodies_that_are_not_objects_are_left_alone_for_ollama_options` | 数组体 / 字符串体 → `false` 不变 |
+| `other_top_level_fields_survive_the_options_removal` | `stream`/`max_tokens`/`extra_body`/`messages` 全留，只少 `options` |
+
+改动文件清单（2 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/chat.rs` | LF | **116188 B → 121347 B，2911 → 3042 行**：在 `mistral_thinking` 之后、`#[cfg(test)]` 之前新增 `without_ollama_options` + 7 测；已 rustfmt |
+| `crates/gw-api/src/relay.rs` | LF | **109390 B → 109958 B，2530 → 2537 行**：`normalize_wire_payload` Chat 分支在 `mistral_thinking` 之后加 4 行中文注释 + 调用 |
+
+#### 4.257.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（四条）：
+
+1. **没有顶层 `options` 就不动**：`remove` 返回 `None` → `false`，`Value` 一个字节没碰（`serde_json::Map` 未被改动，后续重编码字节一致）。
+2. **非对象体不动**：`as_object_mut()` 失败即 `false`（不用会写 `{}` 的 `as_obj_mut`）。
+3. **只动顶层**：工具 schema 里的 `options` 属性、消息 `content` 里的 `options` 都是深层值，`remove` 无法到达；有专门单测钉住。
+4. **与十步互不干扰**：本节只看 `payload["options"]`，前面十步只改 `messages[]` / `tools[]` / `role`，字段集不重叠，顺序无关（排最后只为与上游一致）。
+
+**已知取舍**（三项）：
+
+- **`Value` 层 `remove` vs 上游字节级 `withoutTopMember`**：上游按成员区间切片，能处理「顶层 `options` 重复出现」的非法 JSON（全切）；本地 serde 解析时重复键后者胜前者，删一次即净，且整条链路本来就是 serde 重编码。非法 JSON（缺引号、尾逗号）在本地早在 `serde_json::from_slice` 就失败并回 400，走不到这一步。
+- **只覆盖 `normalize_wire_payload` 的 Chat 分支**：`relay_passthrough*` 原样转发路径不改 body，这类请求不会享受删除 —— 与 §4.242–§4.256 同样边界。真要走原样转发又遇到只认自家字段的上游，需要单独在 passthrough 层加钩子（不在本轮）。
+- **不做 vendor 门控**：上游同样无条件删（`options` 不是任何 Chat API 的合法字段），所以本节对所有上游一视同仁。若将来出现「某上游真读 options」的案例，再加 `asked_model` 门控即可，函数签名不用改。
+
+**同文件未移植**（`mag_ollama_chat.go` 其余部分）：`ollamaChatBody`（把 Chat 请求翻成 Ollama `/api/chat` 的体）、`ollamaMessages`、`ollamaContent`（文本 + `images[]`）、`ollamaImageType`、`ollamaNow` 以及整个 Ollama 流式应答层（`o.part` / `o.chunk` / `o.toolCalls` / `o.sseLine`）。这些属于「网关冒充 Ollama 服务端」的整条路由（`/api/chat`、`/api/tags`、`/api/show`、`/api/ps`），本地 `gw-api` 目前只做 OpenAI / Anthropic / Gemini / Responses 四族入站，没有 Ollama 入站路由，移植过来无处挂载。
+
+与最近几节的接续：§4.254 归一 `role`、§4.255/§4.256 按厂商归拢思考字段、本节删掉不属于任何 Chat API 的顶层 `options` —— 四节都在 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
