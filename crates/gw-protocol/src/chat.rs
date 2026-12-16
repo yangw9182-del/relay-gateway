@@ -263,6 +263,78 @@ pub fn as_obj_mut(v: &mut Value) -> &mut Map<String, Value> {
     v.as_object_mut().expect("刚置为对象")
 }
 
+/// 一个 Chat 工具是不是「名字写在顶层、而不是在 function 对象里」（移植 magpie
+/// `internal/gateway/chat_tool_shape.go`）。
+///
+/// 条件与上游一致：必须是对象、**没有** `function` 键、`type` 为空或正是 `"function"`、
+/// 且顶层 `name` 是非空字符串。带别的 `type`（hosted tool）、没名字、已经不是 Chat
+/// 形状的，都不算。
+fn unshaped_tool(t: &Value) -> bool {
+    let Some(m) = t.as_object() else {
+        return false;
+    };
+    if m.contains_key("function") {
+        return false;
+    }
+    match m.get("type") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) if s == "function" => {}
+        _ => return false,
+    }
+    matches!(m.get("name"), Some(Value::String(s)) if !s.is_empty())
+}
+
+/// 把 Chat 请求里形状不对的工具改成 Chat 形状（就地改，返回是否动过）。
+///
+/// Chat Completions 的 tool 是 `{"type":"function","function":{name,description,
+/// parameters,strict}}`，但客户端常把别家 API 的形状发到 Chat 路由上：MCP 的
+/// `{"name","description","inputSchema"}`（ZCode #2622）、Anthropic 的 `input_schema`、
+/// 裸的 `{"name","parameters"}`，或 Responses 的平铺 `{"type":"function","name",…}`。
+/// OpenAI 与严格的 Chat 实现会直接拒（SenseNova 报 `field Tools[0].Type invalid,
+/// should be set`、`function cannot be empty`），本地解析也从这些形状里读不到 name，
+/// 翻译出去的请求于是带了一个**没有名字的工具**。
+///
+/// 迁移规则与上游逐条一致：`name` / `description` / `strict` 搬到 `function` 里并从外层
+/// 删掉；`parameters` / `inputSchema` / `input_schema` 里**第一个**存在的成为
+/// `function.parameters`（已有就不再覆盖），两个键都从外层删掉；`type` 置为
+/// `"function"`；其余字段（如 `cache_control`）留在 `function` 旁边。没有 `tools`、
+/// `tools` 不是数组、或所有工具都已是 Chat 形状时**一个字节都不改**。
+pub fn shape_tools(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    let Some(Value::Array(tools)) = obj.get_mut("tools") else {
+        return false;
+    };
+    if !tools.iter().any(unshaped_tool) {
+        return false;
+    }
+    for t in tools.iter_mut() {
+        if !unshaped_tool(t) {
+            continue;
+        }
+        let Some(m) = t.as_object_mut() else {
+            continue;
+        };
+        let mut f = Map::new();
+        for k in ["name", "description", "strict"] {
+            if let Some(v) = m.remove(k) {
+                f.insert(k.to_string(), v);
+            }
+        }
+        for k in ["parameters", "inputSchema", "input_schema"] {
+            if let Some(v) = m.remove(k) {
+                if !f.contains_key("parameters") {
+                    f.insert("parameters".to_string(), v);
+                }
+            }
+        }
+        m.insert("type".to_string(), json!("function"));
+        m.insert("function".to_string(), Value::Object(f));
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,5 +399,109 @@ mod tests {
             openai_tool_choice(&json!({"type":"function","function":{"name":"f"}})),
             Some(json!({"type":"tool","name":"f"}))
         );
+    }
+
+    #[test]
+    fn mcp_tools_are_reshaped_to_chat() {
+        let mut p = json!({"tools": [{"name": "read", "description": "read a file",
+                                      "inputSchema": {"type": "object"}}]});
+        assert!(shape_tools(&mut p));
+        assert_eq!(p["tools"][0]["type"], "function");
+        assert_eq!(p["tools"][0]["function"]["name"], "read");
+        assert_eq!(p["tools"][0]["function"]["description"], "read a file");
+        assert_eq!(p["tools"][0]["function"]["parameters"], json!({"type": "object"}));
+        assert!(p["tools"][0].get("inputSchema").is_none());
+        assert!(p["tools"][0].get("name").is_none());
+    }
+
+    #[test]
+    fn anthropic_tools_are_reshaped_to_chat() {
+        let mut p = json!({"tools": [{"name": "grep", "input_schema": {"type": "object"}}]});
+        assert!(shape_tools(&mut p));
+        assert_eq!(p["tools"][0]["function"]["name"], "grep");
+        assert_eq!(p["tools"][0]["function"]["parameters"], json!({"type": "object"}));
+        assert!(p["tools"][0].get("input_schema").is_none());
+    }
+
+    #[test]
+    fn bare_and_flat_function_tools_are_reshaped_to_chat() {
+        // 裸 {"name","parameters"}
+        let mut p = json!({"tools": [{"name": "f", "parameters": {"type": "object"}}]});
+        assert!(shape_tools(&mut p));
+        assert_eq!(p["tools"][0]["type"], "function");
+        assert_eq!(p["tools"][0]["function"]["parameters"], json!({"type": "object"}));
+        // Responses 平铺 {"type":"function","name":…,"strict":true}
+        let mut q = json!({"tools": [{"type": "function", "name": "g", "strict": true}]});
+        assert!(shape_tools(&mut q));
+        assert_eq!(q["tools"][0]["type"], "function");
+        assert_eq!(q["tools"][0]["function"]["name"], "g");
+        assert_eq!(q["tools"][0]["function"]["strict"], true);
+        assert!(q["tools"][0].get("strict").is_none());
+    }
+
+    #[test]
+    fn a_parameters_key_wins_over_input_schema() {
+        let mut p = json!({"tools": [{"name": "f",
+                                      "parameters": {"a": 1},
+                                      "inputSchema": {"b": 2},
+                                      "input_schema": {"c": 3}}]});
+        assert!(shape_tools(&mut p));
+        assert_eq!(p["tools"][0]["function"]["parameters"], json!({"a": 1}));
+        // 三个键都从外层删掉，且都不留在 function 里。
+        assert!(p["tools"][0].get("parameters").is_none());
+        assert!(p["tools"][0].get("inputSchema").is_none());
+        assert!(p["tools"][0].get("input_schema").is_none());
+        assert!(p["tools"][0]["function"].get("inputSchema").is_none());
+    }
+
+    #[test]
+    fn already_shaped_and_non_function_tools_are_left_alone() {
+        let mut p = json!({"tools": [
+            {"type": "function", "function": {"name": "ok", "parameters": {}}},
+            {"type": "web_search"},
+            {"name": "nameless", "description": "no type but has name"},
+        ]});
+        // 第三个是裸形状（type 缺、有 name），会被补成 function；前两个不动。
+        assert!(shape_tools(&mut p));
+        assert_eq!(p["tools"][0], json!({"type": "function", "function": {"name": "ok", "parameters": {}}}));
+        assert_eq!(p["tools"][1], json!({"type": "web_search"}));
+        assert_eq!(p["tools"][2]["function"]["name"], "nameless");
+    }
+
+    #[test]
+    fn a_request_without_unshaped_tools_is_not_touched() {
+        let mut p = json!({"tools": [{"type": "function", "function": {"name": "ok"}}]});
+        let before = p.clone();
+        assert!(!shape_tools(&mut p));
+        assert_eq!(p, before);
+        // 没有 tools 字段、tools 不是数组、顶层不是对象：都不动。
+        let mut a = json!({"messages": []});
+        assert!(!shape_tools(&mut a));
+        let mut b = json!({"tools": "nope"});
+        assert!(!shape_tools(&mut b));
+        let mut c = json!("str");
+        assert!(!shape_tools(&mut c));
+        assert_eq!(c, json!("str"));
+    }
+
+    #[test]
+    fn a_tool_without_a_name_is_left_as_it_came() {
+        let mut p = json!({"tools": [{"type": "function", "description": "nameless"}]});
+        let before = p.clone();
+        assert!(!shape_tools(&mut p));
+        assert_eq!(p, before);
+        // 空字符串 name 也不算。
+        let mut q = json!({"tools": [{"name": ""}]});
+        assert!(!shape_tools(&mut q));
+        assert_eq!(q["tools"][0], json!({"name": ""}));
+    }
+
+    #[test]
+    fn extra_fields_stay_beside_the_function() {
+        let mut p = json!({"tools": [{"name": "f", "cache_control": {"type": "ephemeral"}}]});
+        assert!(shape_tools(&mut p));
+        assert_eq!(p["tools"][0]["cache_control"], json!({"type": "ephemeral"}));
+        assert_eq!(p["tools"][0]["function"], json!({"name": "f"}));
+        assert_eq!(p["tools"][0]["type"], "function");
     }
 }

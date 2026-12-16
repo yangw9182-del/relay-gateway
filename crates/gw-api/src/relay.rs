@@ -20,7 +20,7 @@ use futures_util::{Stream, StreamExt};
 use gw_core::error::ErrKind;
 use gw_core::model::model_key;
 use gw_protocol::sse::{frame, SseBuffer, SseEvent};
-use gw_protocol::{anthropic, completions, gemini, responses, StreamEncoder, Wire};
+use gw_protocol::{anthropic, bodyfix, chat, completions, gemini, responses, StreamEncoder, Wire};
 use gw_runtime::bodycap::{self, Shape};
 use gw_runtime::picker::{self, PickCtx};
 use serde_json::{json, Map, Value};
@@ -435,7 +435,14 @@ fn normalize_wire_payload(
             if !raw_val.is_object() {
                 return Err("请求体必须是 JSON 对象".into());
             }
-            Ok(raw_val.clone())
+            let mut v = raw_val.clone();
+            // §4.242：Chat 路由上常有别家形状的 tool（MCP 的 inputSchema、Anthropic 的
+            // input_schema、裸 name+parameters、Responses 平铺）。归一成 Chat 形状，
+            // 否则上游会拒（`field Tools[0].Type invalid`）或翻译后带无名工具。
+            if chat::shape_tools(&mut v) {
+                tracing::info!("已把 Chat 请求里非 Chat 形状的 tools 归一（§4.242）");
+            }
+            Ok(v)
         }
         Wire::Completions => completions::request_to_chat(raw_val),
         Wire::Responses => {
@@ -588,7 +595,19 @@ pub async fn relay_any(
         .last_client_ts
         .store(gw_runtime::state::now_millis(), Ordering::Relaxed);
 
-    let raw_val: Value = match serde_json::from_slice(&raw) {
+    // §4.242：体里若有非 UTF-8 字节或孤立代理转义，先折成 U+FFFD 再解析。上游各家
+    // 对这类体的反应不一致（DeepSeek/OpenAI 400、MiniMax 200 空内容），而 400 会让
+    // agent 那一轮之后每一轮重发同一段历史都失败。合法体走 None，逐字节不变。
+    let ct = headers.get("content-type").and_then(|v| v.to_str().ok());
+    let fixed = bodyfix::text_body(ct, &raw);
+    if let Some(b) = &fixed {
+        tracing::warn!(
+            from = raw.len(),
+            to = b.len(),
+            "请求体含非 UTF-8 字节或孤立代理转义，已折成 U+FFFD（§4.242）"
+        );
+    }
+    let raw_val: Value = match serde_json::from_slice(fixed.as_deref().unwrap_or(&raw)) {
         Ok(v) => v,
         Err(e) => {
             return wire_error(

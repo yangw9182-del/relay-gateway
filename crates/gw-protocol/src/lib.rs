@@ -7,6 +7,7 @@ use bytes::Bytes;
 use serde_json::Value;
 
 pub mod anthropic;
+pub mod bodyfix;
 pub mod chat;
 pub mod completions;
 pub mod gemini;
