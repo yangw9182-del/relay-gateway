@@ -34304,6 +34304,190 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
 
 与最近几节的接续：§4.254 归一 `role`、§4.255/§4.256 按厂商归拢思考字段、本节删掉不属于任何 Chat API 的顶层 `options` —— 四节都在 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律。
 
+### 4.258 magpie 空 tools 与旁边的 tool_choice 一起去掉（chat::without_empty_tools）—— Codex 压缩那一轮不再被 amr-link 回 400
+
+#### 4.258.1 本轮范围与结论
+
+Codex 压缩上下文时发出的那一轮是它**唯一不带工具**的请求（`"tools": []`）。给 ChatGPT 后端做中继的实现会在这类请求上补 `tool_choice` 与 `parallel_tool_calls`，让后端认得出「Codex 的形状」（#292）。问题在于没有工具时这两个字段什么也表达不了，而 Chat API（OpenAI 自己的也算）会直接拒一个空 `tools` 列表、以及旁边孤零零的 `tool_choice`：Open Design Cloud 的 amr-link 对这轮一律回 `400 [code=upstream_error]`，而它前后带工具的轮次全部通过（Mugenrikka on X）。
+
+本轮把 magpie `internal/gateway/opendesign_tools.go`（pin `7eb2342`，2198 B）里的 `withoutEmptyTools` 移植成 `chat::without_empty_tools`：**没声明工具时**把 `tools` / `tool_choice` / `parallel_tool_calls` 三个键一起删掉。
+
+| 场景 | 旧行为 | 新行为 |
+|---|---|---|
+| `tools: []` + `tool_choice` + `parallel_tool_calls` | 原样发上游 | 三个键全删，其余字段不动 |
+| `tools: []` 单独存在 | 原样 | 只删 `tools` |
+| 没有 `tools` 键但有 `tool_choice` | 原样 | 删 `tool_choice`（视为没声明工具） |
+| `tools: null` | 原样 | 视为没声明，按上面删 |
+| `tools` 是非空数组 | 原样 | **原样**（`false`，一字不动） |
+| `tools` 不是数组（字符串/对象） | 原样 | 原样（`false`） |
+| 三个键都不在 | 原样 | 原样（`false`） |
+| 请求体不是 JSON 对象 | 原样 | 原样（`false`） |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs`：`pub fn without_empty_tools(payload: &mut Value) -> bool` + 8 个单测 |
+| 挂点 | `crates/gw-api/src/relay.rs` 的 `normalize_wire_payload`：`Wire::Chat` 分支在 `without_ollama_options`（§4.257）之后、`Ok(v)` 之前，即 Chat 分支的**第十二步** |
+| 依赖 | 无新增（纯 `serde_json`，`Cargo.toml` / `Cargo.lock` 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 134 → **142**）；clippy 零新 warning；`rustfmt --check chat.rs` RC=0 |
+
+**与上游触发条件的差异**（写进 4.258.8）：上游由 `openDesign(p)` 门控（插件名 `opendesign` 或 `amr-link.open-design.ai` 的 Responses/Chat/Anthropic 三种 base），只有那个站才删。本地 `gw-core` 的 `Group` 只有 `base_url` / `request_url`，没有「插件预设」这一层，做等价的 host 门控需要新增配置语义；而**没有任何 Chat API 接受空 `tools` 与旁边的 `tool_choice`**（这是 OpenAI 自己的契约），所以本节无条件执行 —— 比上游多覆盖的只是那些本来就会拒这种形状的后端。
+
+#### 4.258.2 契约一：工具声明的三种「没有」
+
+```rust
+match obj.get("tools") {
+    None | Some(Value::Null) => {}
+    Some(Value::Array(t)) => {
+        if !t.is_empty() {
+            return false;
+        }
+    }
+    Some(_) => return false,
+}
+```
+
+- **键缺失** → 没有声明工具。
+- **`null`** → 没有声明工具（上游 `Tools []json.RawMessage` 对 `null` 解码成功且长度为 0，同义）。
+- **空数组** → 没有声明工具，命中。
+- **非空数组** → 有工具，**整条请求立刻返回 `false`**，后面三个 `remove` 一个都不执行。
+- **其它形状**（字符串、对象、数字）→ 返回 `false`。上游对这种情况是 `decodeJSON(body, &q) != nil` 直接返回原体，等价。
+
+#### 4.258.3 契约二：删的是哪三个键
+
+```rust
+let mut changed = false;
+for k in ["tools", "tool_choice", "parallel_tool_calls"] {
+    if obj.remove(k).is_some() {
+        changed = true;
+    }
+}
+changed
+```
+
+三个键**有就删**：
+
+| 键 | 上游理由 |
+|---|---|
+| `tools` | 空列表本身就会被拒（OpenAI：`tools` 必须是「至少一个」的工具数组） |
+| `tool_choice` | 没有工具时「选哪个/必须选」无意义；OpenAI 拒孤立的 `tool_choice` |
+| `parallel_tool_calls` | 同上，它只描述「同时调多个工具」，没有工具时无意义 |
+
+返回 `changed`：一个键都不存在时 `changed` 保持 `false`，`Value` 一个字节没碰。这也覆盖了「没有 `tools` 也没有另外两个键」的最常见情况 —— 绝大多数 Chat 请求走的仍是逐字节等价旧路径。
+
+#### 4.258.4 与同族十一步的关系
+
+| 同轮函数 | 触发 | 改什么 | 与本节关系 |
+|---|---|---|---|
+| `developer_as_system`（§4.254） | `role == "developer"` | 改 `role` 值 | 不碰顶层工具字段 |
+| `shape_tools`（§4.242） | `tools[]` 有非 Chat 形状 | 把 `name`/`parameters` 搬进 `function` | **会改 `tools[]`**：本节只看 `tools` 的**长度**，形状归一后长度不变（`shape_tools` 从不增删工具），所以两节顺序无关 |
+| `call_ids`（§4.247） | `tool_calls[].id` 缺失 | 补确定性 id | 改 `messages[]`，不碰顶层 |
+| `text_parts_as_string`（§4.248） | `content` 是纯文本 part 列表 | 拼成字符串 | 同上 |
+| `tool_images_follow_tool_messages`（§4.250） | tool 消息带图片 | 搬图片、可能插 user | 同上 |
+| `with_reasoning_on_tool_turns`（§4.251） | assistant 轮缺 `reasoning_content` | 搬思考 | 同上 |
+| `silent_assistants_out`（§4.252） | 有空白 assistant 轮 | 删轮、合并 user | 同上 |
+| `tool_pairs_out`（§4.253） | 工具交换配不上对 | 重排/补/降级 | 同上 |
+| `reasoning_details_as_content`（§4.255，kimi 门控） | 有 `reasoning_details` | 收进 `reasoning_content` | 同上 |
+| `mistral_thinking`（§4.256，mistral 门控） | 有思考字段 | 改 typed thinking part | 同上 |
+| `without_ollama_options`（§4.257） | 顶层有 `options` | 删顶层 `options` | 都动顶层，但键集不重叠（`options` vs `tools`/`tool_choice`/`parallel_tool_calls`） |
+| **`without_empty_tools`（§4.258）** | **没声明工具** | **删三个工具相关键** | — |
+
+有一条**语义上值得留意**的接续：`tool_pairs_out`（§4.253）会把「无对应调用的 tool 消息」降级成 user 消息，理论上可能让最后一条 tool 交换消失，但它**从不删 `tools` 声明**。反过来本节删了 `tools` 声明后，历史里仍可能有 `tool_calls` / `tool` 消息（这是合法历史：OpenAI 允许历史里有工具调用而本轮不再声明工具），所以两节不冲突。
+
+#### 4.258.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 先判工具声明再删 | `match obj.get("tools")` 三分支 | 有工具时**一个 `remove` 都不执行**，最省也最安全 |
+| `null` 与缺失同义 | `None \| Some(Value::Null)` 合一支 | 上游 `[]json.RawMessage` 对两者都得到长度 0 |
+| 非数组形状不动 | `Some(_) => return false` | 上游解码失败即返回原体；猜形状去删才是风险 |
+| 三个键一起删 | 循环 `remove` | 上游 `withoutFields(body, "tools", "tool_choice", "parallel_tool_calls")` |
+| 无命中不重编码 | `changed` 汇总，全 `None` 就 `false` | 与其余十一步同样的「没命中就逐字节等价旧路径」 |
+| 不新增依赖 | 纯 `serde_json` | 无字节扫描、无正则 |
+
+#### 4.258.6 接入点与出口分发
+
+`crates/gw-api/src/relay.rs` 的 `normalize_wire_payload` 的 `Wire::Chat` 分支现在是**十二步**：
+
+```rust
+let mut v = raw_val.clone();
+if chat::developer_as_system(&mut v) { … §4.254 }
+if chat::shape_tools(&mut v) { … §4.242 }
+if chat::call_ids(&mut v) { … §4.247 }
+if chat::text_parts_as_string(&mut v) { … §4.248 }
+if chat::tool_images_follow_tool_messages(&mut v) { … §4.250 }
+if chat::with_reasoning_on_tool_turns(&mut v) { … §4.251 }
+if chat::silent_assistants_out(&mut v) { … §4.252 }
+if chat::tool_pairs_out(&mut v) { … §4.253 }
+if asked_model.as_deref().is_some_and(chat::kimi_model)
+    && chat::reasoning_details_as_content(&mut v) { … §4.255 }
+if asked_model.as_deref().is_some_and(chat::mistral_model)
+    && chat::mistral_thinking(&mut v) { … §4.256 }
+if chat::without_ollama_options(&mut v) { … §4.257 }
+if chat::without_empty_tools(&mut v) {
+    tracing::info!("已删掉 Chat 请求里空的 tools 与旁边的 tool_choice（§4.258）");
+}
+Ok(v)
+```
+
+**为什么排在最后**：本节只读 `tools` 的**长度**、只删顶层三个键，与前面十一步改的 `messages[]` / `role` / `reasoning_*` / `options` 都不重叠；`shape_tools`（§4.242）虽然改 `tools[]` 但从不增删工具，长度不变。放在 §4.257 之后，把两条「删不属于任何 Chat API 的顶层字段」的无条件步骤收在一起，便于以后扩展。
+
+**为什么必须在这一层**：`relay_any` 后面有一段重编码（插 `model`、`extra_body_for`），但 `cap_body` 缓存命中会**绕过**那段重编码；只在重编码处删就漏了命中缓存的请求。`normalize_wire_payload` 在任何缓存/重编码之前对 `Value` 生效。
+
+**覆盖范围**：`relay_any` 消费的 Chat 入口 —— `chat_completions`、`global_chat`、`responses`、`messages`、`legacy_completions`、`gemini` 等，凡经 `normalize_wire_payload(Wire::Chat, …)` 的请求都被这一层覆盖。**不经过**它的原样转发路径（`relay_passthrough_core` 及其 `passthrough_for_group` 等）不享受本条 —— 与 §4.242–§4.257 同样的边界。
+
+出口侧不需要改动：只是请求体在 `Value` 层少几个成员，后面照旧选号、转发、编码。
+
+#### 4.258.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0 (38.88s)
+cargo test --workspace                                         RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 142（134 + 8），0 failed
+cargo test -p gw-protocol                                      142 passed / 0 failed
+cargo clippy -p gw-protocol -p gw-api --all-targets             CLIPPY_DONE（新代码零 warning，无 error）
+rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
+```
+
+8 个单测（追加在 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `empty_tools_and_the_choice_beside_them_are_dropped` | 三个键全删；`model`/`messages` 保留；再跑一次 `false` 不变 |
+| `a_declared_tool_keeps_the_whole_body` | 非空 `tools` → `false`，`tool_choice`/`parallel_tool_calls` 都留着 |
+| `empty_tools_alone_are_dropped_without_the_choice` | `{tools: [], temperature: 0.5}` → `{temperature: 0.5}` |
+| `a_body_with_no_tools_at_all_is_left_alone` | 三个键都没有 → `false` 不变；只有 `tool_choice` → 删掉它 |
+| `null_tools_count_as_nothing_declared` | `tools: null` + `tool_choice` → `{}` |
+| `tools_of_an_unknown_shape_are_left_alone` | `tools` 是对象、是字符串都不动 |
+| `other_top_level_fields_survive_the_empty_tools_removal` | `stream`/`max_tokens`/`extra_body` 全留，只少 `tools` |
+| `bodies_that_are_not_objects_are_left_alone_for_empty_tools` | 数组体 → `false` 不变 |
+
+改动文件清单（2 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/chat.rs` | LF | **121347 B → 126425 B，3042 → 3174 行**：在 `without_ollama_options` 之后、`#[cfg(test)]` 之前新增 `without_empty_tools` + 8 测；已 rustfmt |
+| `crates/gw-api/src/relay.rs` | LF | **109958 B → 110559 B，2537 → 2544 行**：`normalize_wire_payload` Chat 分支在 `without_ollama_options` 之后加 5 行中文注释 + 调用 |
+
+#### 4.258.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（四条）：
+
+1. **有工具就完全不动**：`tools` 是非空数组即 `return false`，三个 `remove` 一次都不执行 —— 这是绝大多数请求。
+2. **三个键都没有就不动**：`changed` 保持 `false`，`Value` 一个字节没碰。
+3. **非数组 `tools` 不动**：`Some(_) => return false`，不猜形状、不删任何键。
+4. **非对象体不动**：`as_object_mut()` 失败即 `false`（不用会写 `{}` 的 `as_obj_mut`）。
+
+**已知取舍**（三项）：
+
+- **无 vendor 门控（比上游宽）**：上游只在 `openDesign(p)` 为真（插件 `opendesign` 或 `amr-link.open-design.ai` 的任一 base）时才删。本地 `Group` 没有插件预设层，做等价门控需要新增配置语义；而空 `tools` 与孤立 `tool_choice` 是 OpenAI 契约本身拒绝的形状，所以无条件执行。若将来要收窄，可按 `picked` 的 `base_url` host 加门控，函数签名不用改。
+- **只覆盖 `normalize_wire_payload` 的 Chat 分支**：`relay_passthrough*` 原样转发路径不改 body —— 与 §4.242–§4.257 同样边界。上游对 Responses 也做同一件事（`withoutEmptyTools` 注释写的是「Responses or Chat body」），本地 Responses 入口是转换成 Chat 后再走本分支，`tools` 已由翻译层处理，不在本轮范围。
+- **`tool_choice` 的单键删除不受门控**：`{"tool_choice": "none"}` 这种「只关工具、不声明工具」的请求也会被删掉 `tool_choice`。这与上游一致（`tool_choice` 在删除清单里），也正是那个后端的需要：它拒的就是孤立的 `tool_choice`。若某上游确实读「none」表示「这轮别调工具」，删掉后语义退化成「没声明工具」，效果相同（都不会调）。
+
+**同文件未移植**（`mag_opendesign_tools.go` 其余部分）：`openDesign(p)`（插件/host 判定，见上）、`vendorUnsaidWords`（`[code=upstream_error]` 正则，用于压缩失败的二次尝试链）。前者缺配置层，后者属于「压缩失败重试」整条链路（`codexCompact` / `dshCompact`），本地压缩链路不同构，均不在本轮。
+
+与最近几节的接续：§4.254 归一 `role`、§4.255/§4.256 按厂商归拢思考字段、§4.257 删掉 Ollama 的顶层 `options`、本节删掉没有工具时无意义的 `tools`/`tool_choice`/`parallel_tool_calls` —— 四节都在 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
