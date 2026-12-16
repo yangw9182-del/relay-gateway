@@ -1557,6 +1557,42 @@ html[data-hidden='1'] .fx-stagger {
   scale: 1.012;
 }
 
+/**
+ * §4.231 Spring 的悬停放大没有守四态 —— 与 §4.230 是同一个漏洞的同族。
+ *
+ * §4.230 只给 `.fx-hoverLift:hover .fx-body` 补了省电与减少动效两条，
+ * `.fx-spring:hover .fx-body`（上面 L1556）被漏掉了。它同样是**零门控**的
+ * 裸声明，任何一态都拦不住。
+ *
+ * 实测（v0.2.127，把 `spring` 挂到首页「核心指标」模块的 fx 列表后，
+ * class 探针 `.rg-hv-probe` 读该卡 `.fx-body` 的 computed `scale`）：
+ *
+ *   static              scale none
+ *   hover  ps=0 rm=0    scale 1.012      ← 正常
+ *   hover  ps=1 rm=0    scale 1.012      ← 省电没拦住
+ *   hover  ps=0 rm=1    scale 1.012      ← 减少动效没拦住
+ *   hover  ps=1 rm=1    scale 1.012
+ *   hover  hidden=1     scale 1.012      ← 隐藏态也没拦住
+ *
+ * 所以这里按 §4.147 那套「安静态兜底」的完整四态写法补齐，和文件里
+ * `.fx-stagger`（L1540-1545）、`.fx-scrollReveal.fx-pre`（L1289-1295）
+ * 保持同一形状 —— 它们都写了四态，只有 Spring 这一处漏了。
+ *
+ * `data-fx='off'` 其实不需要（关掉总开关时 `resolveFx` 返回空数组，
+ * `fxClasses()` 不再输出 `fx-spring`，这条规则自动失去匹配对象），但写进来
+ * 没有代价，而且能让「四态兜底」在这个文件里有唯一的形状可循 ——
+ * 首帧脚本还没跑、或有人直接改 `<html>` 属性时，类还在，CSS 必须自己兜住。
+ *
+ * 只取消 `scale`，`--fx-scale-time` / `--fx-scale-ease` 两个变量照留：
+ * 安静态下没有 scale 变化，时间轴写不写都一样，但留着能保证用户在
+ * 回合中途把开关拨回来时过渡参数是正确的。 */
+html[data-power-save='1'] .fx-spring:hover .fx-body,
+html[data-reduce-motion='1'] .fx-spring:hover .fx-body,
+html[data-fx='off'] .fx-spring:hover .fx-body,
+html[data-hidden='1'] .fx-spring:hover .fx-body {
+  scale: none;
+}
+
 /* 16. Easing：把卡内交互件统一到 ease-out 曲线 */
 .fx-easing .fx-body button,
 .fx-easing .fx-body a,
