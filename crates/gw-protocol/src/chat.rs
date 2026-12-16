@@ -1426,6 +1426,78 @@ pub fn without_empty_tools(payload: &mut Value) -> bool {
     }
     changed
 }
+/// Mistral 一条 Chat 请求最多收几张图。
+///
+/// 超过就回 400 `Total number of images exceeds the maximum allowed of 20.`
+/// （regain4125 on X，Codex 攒了 20 多张截图之后）。Mistral 文档只说这个数跟模型
+/// 有关，所以取它错误里说的那个数。
+pub const MISTRAL_MAX_IMAGES: usize = 20;
+
+/// 一旦超过上限，一次删掉多少张最老的图。
+///
+/// 只删到刚好卡上限的话，每多一张截图切割点就挪一格，被保留的最老那张图之后的整个
+/// 提示词每轮都变，Mistral 的提示词缓存从那里起全部落空：400K token、很多截图的
+/// Codex 会话每轮几乎全文重读（regain4125 on X）。按 10 张一步走，切割点每 10 张图
+/// 才挪一次，中间的轮次发的是同一个前缀。
+pub const MISTRAL_IMAGE_STEP: usize = 10;
+
+/// 图被删掉之后留在原处的说明文字。
+pub const MISTRAL_IMAGES_LEFT: &str = "[An earlier image is left out in this request.]";
+
+/// 把要发给 Mistral 的 Chat 请求压回它的图片上限之内（就地改，返回是否动过）。
+///
+/// 移植 magpie `internal/gateway/mistral_images.go` 的 `mistralImageLimit`：从**最老
+/// 的**图开始，按 [`MISTRAL_IMAGE_STEP`] 张一步删，直到剩下的不超过
+/// [`MISTRAL_MAX_IMAGES`] 张；每张被删的图原地换成一个文本 part
+/// （[`MISTRAL_IMAGES_LEFT`]），消息本身与其余 part 都留着。
+///
+/// 只数 `content` 数组里 `type:"image_url"` 的 part；`content` 是字符串、消息不是对象、
+/// `messages` 不是数组、没有 `messages` 都不动。没超上限时返回 `false` 且一个字节不写。
+pub fn mistral_image_limit(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    let Some(Value::Array(msgs)) = obj.get_mut("messages") else {
+        return false;
+    };
+    // 先扫一遍位置，不动任何东西。
+    let mut slots: Vec<(usize, usize)> = Vec::new();
+    for (i, m) in msgs.iter().enumerate() {
+        let Some(o) = m.as_object() else {
+            continue;
+        };
+        let Some(Value::Array(parts)) = o.get("content") else {
+            continue;
+        };
+        for (j, part) in parts.iter().enumerate() {
+            let is_image = part
+                .as_object()
+                .and_then(|p| p.get("type"))
+                .and_then(Value::as_str)
+                == Some("image_url");
+            if is_image {
+                slots.push((i, j));
+            }
+        }
+    }
+    if slots.len() <= MISTRAL_MAX_IMAGES {
+        return false;
+    }
+    // 向上取整到 MISTRAL_IMAGE_STEP 的倍数，保证删完不超上限且不会只删一张。
+    let over = slots.len() - MISTRAL_MAX_IMAGES;
+    let drop = over.div_ceil(MISTRAL_IMAGE_STEP) * MISTRAL_IMAGE_STEP;
+    let text = json!({ "type": "text", "text": MISTRAL_IMAGES_LEFT });
+    for &(i, j) in slots.iter().take(drop.min(slots.len())) {
+        let Some(Value::Array(parts)) = msgs[i].as_object_mut().and_then(|o| o.get_mut("content"))
+        else {
+            continue;
+        };
+        if j < parts.len() {
+            parts[j] = text.clone();
+        }
+    }
+    true
+}
 
 #[cfg(test)]
 mod tests {
@@ -3170,5 +3242,210 @@ mod tests {
         let a0 = arr.clone();
         assert!(!without_empty_tools(&mut arr));
         assert_eq!(arr, a0);
+    }
+
+    fn image_body(n: usize) -> Value {
+        let mut parts: Vec<Value> = Vec::new();
+        for i in 0..n {
+            parts.push(json!({
+                "type": "image_url",
+                "image_url": {"url": format!("data:image/png;base64,AAAA{i}")}
+            }));
+        }
+        json!({"model": "m", "messages": [{"role": "user", "content": parts}]})
+    }
+
+    fn images_in(p: &Value) -> usize {
+        p["messages"]
+            .as_array()
+            .map(|msgs| {
+                msgs.iter()
+                    .filter_map(|m| m.get("content").and_then(Value::as_array))
+                    .flatten()
+                    .filter(|part| part.get("type").and_then(Value::as_str) == Some("image_url"))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    fn notes_in(p: &Value) -> usize {
+        p["messages"]
+            .as_array()
+            .map(|msgs| {
+                msgs.iter()
+                    .filter_map(|m| m.get("content").and_then(Value::as_array))
+                    .flatten()
+                    .filter(|part| {
+                        part.get("text").and_then(Value::as_str) == Some(MISTRAL_IMAGES_LEFT)
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn images_past_the_mistral_limit_go_ten_at_a_time() {
+        // 21 张：超出 1，向上取整到 10，删掉最老的 10 张。
+        let mut p = image_body(21);
+        assert!(mistral_image_limit(&mut p));
+        assert_eq!(images_in(&p), 11);
+        assert_eq!(notes_in(&p), 10);
+        // 前 10 个 part 换成了说明，第 11 个还是图。
+        let parts = p["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(parts[0]["type"], json!("text"));
+        assert_eq!(parts[9]["text"], json!(MISTRAL_IMAGES_LEFT));
+        assert_eq!(parts[10]["type"], json!("image_url"));
+        // 再跑一遍只剩 11 张，没超上限，一个字节不动。
+        let again = p.clone();
+        assert!(!mistral_image_limit(&mut p));
+        assert_eq!(p, again);
+    }
+
+    #[test]
+    fn a_request_at_the_limit_is_left_alone() {
+        let mut p = image_body(20);
+        let before = p.clone();
+        assert!(!mistral_image_limit(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn thirty_and_forty_images_drop_ten_and_twenty() {
+        let mut thirty = image_body(30);
+        assert!(mistral_image_limit(&mut thirty));
+        assert_eq!(images_in(&thirty), 20);
+        assert_eq!(notes_in(&thirty), 10);
+
+        let mut forty = image_body(40);
+        assert!(mistral_image_limit(&mut forty));
+        assert_eq!(images_in(&forty), 20);
+        assert_eq!(notes_in(&forty), 20);
+    }
+
+    #[test]
+    fn the_oldest_images_across_messages_go_first() {
+        let mut p = json!({"model": "m", "messages": [
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "a"}},
+                {"type": "text", "text": "first turn"}
+            ]},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "second turn"},
+                {"type": "image_url", "image_url": {"url": "b"}}
+            ]}
+        ]});
+        // 两张图没超上限，不动。
+        let before = p.clone();
+        assert!(!mistral_image_limit(&mut p));
+        assert_eq!(p, before);
+        // 同一份两条消息的形状，塞够 21 张图之后第一个消息里的图先被换掉。
+        let mut parts: Vec<Value> = (0..20)
+            .map(|i| json!({"type": "image_url", "image_url": {"url": format!("u{i}")}}))
+            .collect();
+        parts.push(json!({"type": "image_url", "image_url": {"url": "last"}}));
+        let mut q = json!({"model": "m", "messages": [
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "a"}},
+                {"type": "text", "text": "first turn"}
+            ]},
+            {"role": "user", "content": parts}
+        ]});
+        assert!(mistral_image_limit(&mut q));
+        // 删除按从上到下、从前到后的顺序，所以第一条消息里的那张图先变文字。
+        assert_eq!(q["messages"][0]["content"][0]["type"], json!("text"));
+        assert_eq!(q["messages"][0]["content"][1]["text"], json!("first turn"));
+        // 一共 22 张图，超出 2 张，按 10 张一步删掉 10 张，剩 12 张。
+        assert_eq!(images_in(&q), 12);
+        assert_eq!(notes_in(&q), 10);
+    }
+
+    #[test]
+    fn string_content_and_other_parts_are_left_alone() {
+        let mut p = json!({"model": "m", "messages": [
+            {"role": "user", "content": "a plain string"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "no image at all"},
+                {"type": "file", "file": {"file_id": "f1"}}
+            ]},
+            {"role": "assistant"}
+        ]});
+        let before = p.clone();
+        assert!(!mistral_image_limit(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn a_part_without_a_string_type_is_not_an_image() {
+        let mut parts: Vec<Value> = (0..20)
+            .map(|i| json!({"type": "image_url", "image_url": {"url": format!("u{i}")}}))
+            .collect();
+        // 这两个 part 有 image_url 键但 type 不是字符串 "image_url"。
+        parts.push(json!({"type": 3, "image_url": {"url": "x"}}));
+        parts.push(json!({"image_url": {"url": "y"}}));
+        let mut p = json!({"messages": [{"role": "user", "content": parts}]});
+        let before = p.clone();
+        // 只有 20 个合格 part，没超上限。
+        assert!(!mistral_image_limit(&mut p));
+        assert_eq!(p, before);
+        // 再加一张合格的就有 21 个，删掉最老的 10 张。
+        p["messages"][0]["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": "image_url", "image_url": {"url": "z"}}));
+        assert!(mistral_image_limit(&mut p));
+        assert_eq!(images_in(&p), 11);
+        assert_eq!(notes_in(&p), 10);
+        // 那两个奇怪的 part 一直原样留在尾部。
+        let parts = p["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(parts[20]["type"], json!(3));
+        assert_eq!(parts[21]["image_url"]["url"], json!("y"));
+    }
+
+    #[test]
+    fn bodies_without_messages_are_left_alone_for_mistral_images() {
+        let mut arr = json!([{"role": "user", "content": []}]);
+        let a0 = arr.clone();
+        assert!(!mistral_image_limit(&mut arr));
+        assert_eq!(arr, a0);
+
+        let mut no_msgs = json!({"model": "m"});
+        let n0 = no_msgs.clone();
+        assert!(!mistral_image_limit(&mut no_msgs));
+        assert_eq!(no_msgs, n0);
+
+        let mut not_arr = json!({"messages": "nope"});
+        let s0 = not_arr.clone();
+        assert!(!mistral_image_limit(&mut not_arr));
+        assert_eq!(not_arr, s0);
+
+        let mut empty = json!({"messages": []});
+        let e0 = empty.clone();
+        assert!(!mistral_image_limit(&mut empty));
+        assert_eq!(empty, e0);
+    }
+
+    #[test]
+    fn only_mistral_models_ask_for_the_image_limit() {
+        for m in [
+            "mistral-large-latest",
+            "open-mistral-nemo",
+            "pixtral-12b-2409",
+            "codestral-2501",
+            "Magistral-Medium-2506",
+            "ministral-8b-latest",
+            "MISTRAL-SMALL",
+        ] {
+            assert!(mistral_model(m), "{m}");
+        }
+        for m in [
+            "gpt-4o",
+            "claude-sonnet-4",
+            "deepseek-chat",
+            "gemini-2.5-pro",
+            "",
+        ] {
+            assert!(!mistral_model(m), "{m}");
+        }
     }
 }

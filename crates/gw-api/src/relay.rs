@@ -544,6 +544,15 @@ fn normalize_wire_payload(
             {
                 tracing::info!("已把 Chat 请求里的思考改成 Mistral 的 typed thinking part（§4.256）");
             }
+            // §4.259：Mistral 一条请求最多收 20 张图，超了回 400 “Total number of images
+            // exceeds the maximum allowed of 20.”；这里从最老的图起按 10 张一步删、原地换成
+            // 一句说明，保证中间的轮次发的是同一个前缀（提示词缓存命中）。只在模型名
+            // 看得出是 Mistral 家的时候做；没超上限的请求逐字节不动。
+            if asked_model.as_deref().is_some_and(chat::mistral_model)
+                && chat::mistral_image_limit(&mut v)
+            {
+                tracing::info!("已把 Chat 请求里超过 Mistral 上限的最老的图换成了文本说明（§4.259）");
+            }
             // §4.257：把网关当 Ollama 服务器的客户端（Hermes Agent）会在 Chat 字段旁边
             // 带上 Ollama 的 per-request `options`（num_ctx 之类）。没有 Chat API 读它，
             // 严格后端（Gemini 的 OpenAI 兼容层、Mistral 422 extra_forbidden）直接拒；
