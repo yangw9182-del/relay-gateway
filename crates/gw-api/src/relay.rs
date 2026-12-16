@@ -481,6 +481,14 @@ fn normalize_wire_payload(
             if chat::shape_tools(&mut v) {
                 tracing::info!("已把 Chat 请求里非 Chat 形状的 tools 归一（§4.242）");
             }
+            // §4.260：OpenCode 2 的 `@ai-sdk/openai-compatible` 给每个工具都加
+            // `strict: false`，而按白名单校验 Chat 字段的上游会为它拒整个请求
+            // （`Unsupported Chat Completions API field: tools[0].function.strict`）。
+            // `false` 就是这个字段的默认值，删掉对任何上游都不改语义，
+            // `strict: true` 则一律保留。没有 `strict: false` 的请求逐字节不动。
+            if chat::without_tool_strict(&mut v) {
+                tracing::info!("已删掉 Chat 请求里工具上等于默认值的 strict: false（§4.260）");
+            }
             // §4.247：上游流式回复漏掉 call id 时，客户端会把那一轮记成 id:""；
             // 严格的上游（WorkBuddy AI 400 code 11133）之后每轮都拒。这里给没有
             // id 的 tool call 补一个按位置+内容算出的确定性 id，让其后的 tool

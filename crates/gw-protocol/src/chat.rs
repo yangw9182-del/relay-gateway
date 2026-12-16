@@ -1426,6 +1426,49 @@ pub fn without_empty_tools(payload: &mut Value) -> bool {
     }
     changed
 }
+/// 把 Chat 请求里工具上**等于默认值**的 `strict: false` 删掉（就地改，返回是否动过）。
+///
+/// 移植 magpie `internal/gateway/strict_refused.go` 的 `dropToolStrict` 里「坚决不把
+/// `strict` 发给不认识它的上游」这一半语义，但只删**值为 `false` 的**：`false` 本来就是
+/// 这个字段的默认值，删掉它对任何上游都不改变语义；而 `strict: true` 是客户端真的要求
+/// 严格模式，必须留着。
+///
+/// 场景：OpenCode 2 的 `@ai-sdk/openai-compatible` 给它提供的每一个 function 工具都加
+/// `"strict": false`，Codex 与 AI SDK 的 Responses 客户端在 Responses 上也加。上游若按
+/// 白名单校验 Chat 字段，会为这个字段拒整个请求（`Unsupported Chat Completions API
+/// field: tools[0].function.strict`，#1980，thonatos 的自定义 provider）。
+///
+/// 只在 `tools` 数组里动手：工具对象的顶层 `strict`、以及 `function` / `custom` 两层的
+/// `strict`，值为 `false` 才删。`strict: true` / 非布尔值 / 没有 `tools` / `tools` 不是
+/// 数组 / 一个都没删，都返回 `false` 且不写任何字节。
+pub fn without_tool_strict(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    let Some(Value::Array(tools)) = obj.get_mut("tools") else {
+        return false;
+    };
+    let mut changed = false;
+    for t in tools.iter_mut() {
+        let Some(tm) = t.as_object_mut() else {
+            continue;
+        };
+        if tm.get("strict") == Some(&Value::Bool(false)) {
+            tm.remove("strict");
+            changed = true;
+        }
+        for k in ["function", "custom"] {
+            if let Some(Value::Object(f)) = tm.get_mut(k) {
+                if f.get("strict") == Some(&Value::Bool(false)) {
+                    f.remove("strict");
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
 /// Mistral 一条 Chat 请求最多收几张图。
 ///
 /// 超过就回 400 `Total number of images exceeds the maximum allowed of 20.`
@@ -3447,5 +3490,127 @@ mod tests {
         ] {
             assert!(!mistral_model(m), "{m}");
         }
+    }
+
+    #[test]
+    fn a_false_strict_is_dropped_from_a_function_tool() {
+        let mut p = json!({
+            "model": "m",
+            "tools": [{
+                "type": "function",
+                "function": {"name": "f", "description": "d", "strict": false,
+                             "parameters": {"type": "object", "properties": {}}}
+            }]
+        });
+        assert!(without_tool_strict(&mut p));
+        assert_eq!(p["tools"][0]["function"].get("strict"), None);
+        // 其余字段一个不少。
+        assert_eq!(p["tools"][0]["function"]["name"], json!("f"));
+        assert_eq!(p["tools"][0]["function"]["description"], json!("d"));
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"],
+            json!({"type": "object", "properties": {}})
+        );
+        let again = p.clone();
+        assert!(!without_tool_strict(&mut p));
+        assert_eq!(p, again);
+    }
+
+    #[test]
+    fn a_strict_true_is_kept() {
+        let mut p = json!({"tools": [
+            {"type": "function", "function": {"name": "f", "strict": true}}
+        ]});
+        let before = p.clone();
+        assert!(!without_tool_strict(&mut p));
+        assert_eq!(p, before);
+        assert_eq!(p["tools"][0]["function"]["strict"], json!(true));
+    }
+
+    #[test]
+    fn a_strict_at_the_top_of_a_flat_tool_is_dropped() {
+        let mut p = json!({"tools": [
+            {"type": "function", "name": "g", "strict": false,
+             "parameters": {"type": "object", "properties": {}}}
+        ]});
+        assert!(without_tool_strict(&mut p));
+        assert_eq!(p["tools"][0].get("strict"), None);
+        assert_eq!(p["tools"][0]["name"], json!("g"));
+    }
+
+    #[test]
+    fn a_custom_tool_loses_its_false_strict() {
+        let mut p = json!({"tools": [
+            {"type": "custom", "custom": {"name": "c", "strict": false, "format": {"type": "text"}}}
+        ]});
+        assert!(without_tool_strict(&mut p));
+        assert_eq!(p["tools"][0]["custom"].get("strict"), None);
+        assert_eq!(p["tools"][0]["custom"]["name"], json!("c"));
+    }
+
+    #[test]
+    fn a_strict_that_is_not_a_boolean_is_left_alone() {
+        for odd in [json!("no"), json!(1), json!(null), json!([])] {
+            let mut p = json!({"tools": [
+                {"type": "function", "function": {"name": "f", "strict": odd}}
+            ]});
+            let before = p.clone();
+            assert!(!without_tool_strict(&mut p), "{odd}");
+            assert_eq!(p, before, "{odd}");
+        }
+    }
+
+    #[test]
+    fn tools_that_are_not_objects_are_skipped() {
+        let mut p = json!({"tools": [
+            "nope",
+            null,
+            {"type": "function", "function": {"name": "f", "strict": false}}
+        ]});
+        assert!(without_tool_strict(&mut p));
+        assert_eq!(p["tools"][0], json!("nope"));
+        assert_eq!(p["tools"][1], json!(null));
+        assert_eq!(p["tools"][2]["function"].get("strict"), None);
+    }
+
+    #[test]
+    fn a_body_without_a_tools_array_is_left_alone_for_tool_strict() {
+        let mut no_tools = json!({"model": "m", "tool_choice": "auto"});
+        let n0 = no_tools.clone();
+        assert!(!without_tool_strict(&mut no_tools));
+        assert_eq!(no_tools, n0);
+        let mut str_tools = json!({"tools": "none"});
+        let s0 = str_tools.clone();
+        assert!(!without_tool_strict(&mut str_tools));
+        assert_eq!(str_tools, s0);
+        let mut obj_tools = json!({"tools": {"type": "function"}});
+        let o0 = obj_tools.clone();
+        assert!(!without_tool_strict(&mut obj_tools));
+        assert_eq!(obj_tools, o0);
+        let mut arr = json!([{"tools": [{"strict": false}]}]);
+        let a0 = arr.clone();
+        assert!(!without_tool_strict(&mut arr));
+        assert_eq!(arr, a0);
+    }
+
+    #[test]
+    fn other_fields_survive_the_tool_strict_removal() {
+        let mut p = json!({
+            "model": "m",
+            "temperature": 0.3,
+            "tools": [
+                {"type": "function", "function": {"name": "a", "strict": false}},
+                {"type": "function", "function": {"name": "b", "strict": false, "strict_note": 1}}
+            ],
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        assert!(without_tool_strict(&mut p));
+        assert_eq!(p["model"], json!("m"));
+        assert_eq!(p["temperature"], json!(0.3));
+        assert_eq!(p["messages"][0]["content"], json!("hi"));
+        assert_eq!(p["tools"][0]["function"].get("strict"), None);
+        assert_eq!(p["tools"][1]["function"].get("strict"), None);
+        // 名字里带 strict 的别的字段不动。
+        assert_eq!(p["tools"][1]["function"]["strict_note"], json!(1));
     }
 }
