@@ -220,11 +220,7 @@ pub fn has_tool_calls(choice: &Value) -> bool {
     choice
         .get("message")
         .map(|m| !tool_calls_of(m).is_empty())
-        .or_else(|| {
-            choice
-                .get("delta")
-                .map(|d| d.get("tool_calls").is_some())
-        })
+        .or_else(|| choice.get("delta").map(|d| d.get("tool_calls").is_some()))
         .unwrap_or(false)
 }
 
@@ -335,6 +331,146 @@ pub fn shape_tools(payload: &mut Value) -> bool {
     true
 }
 
+/// 给 Chat 请求里**没有 id** 的 tool call 补一个确定性 id（就地改，返回是否动过）。
+///
+/// 移植 magpie `internal/gateway/chat_call_ids.go`（#2611）。上游有时在流式回复里
+/// 漏掉 call 的 id（OpenCode Zen 的免费 DeepSeek），agent 于是把那一轮记成 `id: ""`；
+/// 严格的上游（WorkBuddy AI，流式请求回 400 code 11133）会让这条会话之后**每一轮**
+/// 都失败。给这类 call 补 id，并让其后的 `role=="tool"` 结果消息（`tool_call_id`
+/// 为空）拿到**同一个** id，按 call 的顺序配对。
+///
+/// id 只由 call 在请求里的位置与它说的内容决定（见 [`placed_call_id`]），**绝不随机**：
+/// 下一轮客户端发回同一段历史时算出的 id 逐个相同，上游的 prompt cache 仍然命中。
+///
+/// 与上游一致的短路：没有 `messages`、`messages` 不是数组、或每条 call 都已有非空
+/// id 时**一个字节都不改**（返回 `false`）；assistant 消息里一个 call 都没补到 id 时
+/// 也只清空待配对队列、不动这条消息。
+pub fn call_ids(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    let Some(Value::Array(msgs)) = obj.get_mut("messages") else {
+        return false;
+    };
+    if call_ids_set(msgs) {
+        return false;
+    }
+    // `at` 是消息下标（只数能解析成对象的那些，与上游 `editMessages` 的回调次数一致），
+    // `open` 是最近一个 assistant call 轮次里造出来、还没有结果取走的 id。
+    let mut at = 0usize;
+    let mut open: Vec<String> = Vec::new();
+    let mut changed = false;
+    for m in msgs.iter_mut() {
+        let Some(o) = m.as_object_mut() else {
+            continue;
+        };
+        let role = o.get("role").and_then(Value::as_str).unwrap_or("");
+        match role {
+            "assistant" => {
+                if let Some(Value::Array(calls)) = o.get_mut("tool_calls") {
+                    if !calls.is_empty() {
+                        // 新的一轮 call：上一轮的待配对 id 全部作废（上游无条件清空）。
+                        open.clear();
+                        for (i, c) in calls.iter_mut().enumerate() {
+                            let Some(co) = c.as_object_mut() else {
+                                continue;
+                            };
+                            if !call_id_of(co.get("id")).is_empty() {
+                                continue;
+                            }
+                            let name = co
+                                .get("function")
+                                .and_then(|f| f.get("name"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let args = match co.get("function").and_then(|f| f.get("arguments")) {
+                                None => String::new(),
+                                Some(v) => serde_json::to_string(v).unwrap_or_default(),
+                            };
+                            let id = placed_call_id(at, i, &name, &args);
+                            co.insert("id".to_string(), Value::String(id.clone()));
+                            open.push(id);
+                        }
+                        if !open.is_empty() {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            "tool" => {
+                let take = !open.is_empty() && call_id_of(o.get("tool_call_id")).is_empty();
+                if take {
+                    let id = open.remove(0);
+                    o.insert("tool_call_id".to_string(), Value::String(id));
+                    changed = true;
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    changed
+}
+
+/// 每条消息里的每个 call 都已有非空 `id` 吗（不是就更可能要补）。
+///
+/// 与上游 `callIDsSet` 同义：`tool_calls` 缺失、是 `null`、或空数组的消息算通过；
+/// 不是数组、call 不是对象、`id` 不是非空字符串都算「要补」。
+fn call_ids_set(msgs: &[Value]) -> bool {
+    for m in msgs {
+        let Some(o) = m.as_object() else {
+            return false;
+        };
+        match o.get("tool_calls") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(calls)) => {
+                for c in calls {
+                    let Some(co) = c.as_object() else {
+                        return false;
+                    };
+                    if call_id_of(co.get("id")).is_empty() {
+                        return false;
+                    }
+                }
+            }
+            Some(_) => return false,
+        }
+    }
+    true
+}
+
+/// 补出来的 id：`call_` + `sha256("{msg}.{i}\0{name}\0{args}")` 前 12 字节的小写 hex。
+///
+/// 总长 29（`call_` 5 + 24）。同一个位置、同一段内容永远得到同一个 id，所以客户端
+/// 把历史原样发回来时上游看到的仍是同一串 id。
+///
+/// 与上游的一处差异：上游把 `arguments` 的**原始 JSON 文本**喂进哈希，这里用的是
+/// 已解析后重新紧凑序列化的文本（空白与键序按 serde 归一）。落在本进程内的 id 依旧
+/// 确定，只是不保证与 magpie 生成的 id 逐字相同。
+pub fn placed_call_id(msg: usize, i: usize, name: &str, args: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(format!("{msg}.{i}").as_bytes());
+    h.update([0u8]);
+    h.update(name.as_bytes());
+    h.update([0u8]);
+    h.update(args.as_bytes());
+    let sum = h.finalize();
+    let mut s = String::with_capacity(29);
+    s.push_str("call_");
+    for b in &sum[..12] {
+        use std::fmt::Write as _;
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+/// 一个 `id` 字段的值：非字符串、`null`、缺失都当作空串（也就是「要补」）。
+fn call_id_of(v: Option<&Value>) -> &str {
+    v.and_then(Value::as_str).unwrap_or("")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,7 +526,10 @@ mod tests {
 
     #[test]
     fn tool_choice_both_ways() {
-        assert_eq!(anthropic_tool_choice(&json!({"type":"any"})), Some(json!("required")));
+        assert_eq!(
+            anthropic_tool_choice(&json!({"type":"any"})),
+            Some(json!("required"))
+        );
         assert_eq!(
             openai_tool_choice(&json!("required")),
             Some(json!({"type":"any"}))
@@ -409,7 +548,10 @@ mod tests {
         assert_eq!(p["tools"][0]["type"], "function");
         assert_eq!(p["tools"][0]["function"]["name"], "read");
         assert_eq!(p["tools"][0]["function"]["description"], "read a file");
-        assert_eq!(p["tools"][0]["function"]["parameters"], json!({"type": "object"}));
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"],
+            json!({"type": "object"})
+        );
         assert!(p["tools"][0].get("inputSchema").is_none());
         assert!(p["tools"][0].get("name").is_none());
     }
@@ -419,7 +561,10 @@ mod tests {
         let mut p = json!({"tools": [{"name": "grep", "input_schema": {"type": "object"}}]});
         assert!(shape_tools(&mut p));
         assert_eq!(p["tools"][0]["function"]["name"], "grep");
-        assert_eq!(p["tools"][0]["function"]["parameters"], json!({"type": "object"}));
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"],
+            json!({"type": "object"})
+        );
         assert!(p["tools"][0].get("input_schema").is_none());
     }
 
@@ -429,7 +574,10 @@ mod tests {
         let mut p = json!({"tools": [{"name": "f", "parameters": {"type": "object"}}]});
         assert!(shape_tools(&mut p));
         assert_eq!(p["tools"][0]["type"], "function");
-        assert_eq!(p["tools"][0]["function"]["parameters"], json!({"type": "object"}));
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"],
+            json!({"type": "object"})
+        );
         // Responses 平铺 {"type":"function","name":…,"strict":true}
         let mut q = json!({"tools": [{"type": "function", "name": "g", "strict": true}]});
         assert!(shape_tools(&mut q));
@@ -463,7 +611,10 @@ mod tests {
         ]});
         // 第三个是裸形状（type 缺、有 name），会被补成 function；前两个不动。
         assert!(shape_tools(&mut p));
-        assert_eq!(p["tools"][0], json!({"type": "function", "function": {"name": "ok", "parameters": {}}}));
+        assert_eq!(
+            p["tools"][0],
+            json!({"type": "function", "function": {"name": "ok", "parameters": {}}})
+        );
         assert_eq!(p["tools"][1], json!({"type": "web_search"}));
         assert_eq!(p["tools"][2]["function"]["name"], "nameless");
     }
@@ -503,5 +654,209 @@ mod tests {
         assert_eq!(p["tools"][0]["cache_control"], json!({"type": "ephemeral"}));
         assert_eq!(p["tools"][0]["function"], json!({"name": "f"}));
         assert_eq!(p["tools"][0]["type"], "function");
+    }
+
+    #[test]
+    fn placed_call_id_is_deterministic_and_twenty_nine_chars() {
+        let a = placed_call_id(3, 1, "run", "{}");
+        let b = placed_call_id(3, 1, "run", "{}");
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 29, "id = {a}");
+        assert!(a.starts_with("call_"), "id = {a}");
+        assert!(a[5..]
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        // 位置或内容变了 → id 也变。
+        assert_ne!(a, placed_call_id(3, 2, "run", "{}"));
+        assert_ne!(a, placed_call_id(4, 1, "run", "{}"));
+        assert_ne!(a, placed_call_id(3, 1, "run", "{\"k\":1}"));
+        // 已知向量：sha256("0.0\0f\0{}") 的前 12 字节。
+        let known = {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(b"0.0\0f\0{}");
+            let s = h.finalize();
+            let mut out = String::from("call_");
+            for x in &s[..12] {
+                out.push_str(&format!("{x:02x}"));
+            }
+            out
+        };
+        assert_eq!(placed_call_id(0, 0, "f", "{}"), known);
+    }
+
+    #[test]
+    fn a_body_whose_calls_all_carry_ids_is_left_byte_for_byte() {
+        let mut p = json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_keep", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call_keep", "content": "ok"}
+            ]
+        });
+        let before = p.clone();
+        assert!(!call_ids(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn an_assistant_call_without_an_id_gets_one_and_its_tool_reply_the_same() {
+        let mut p = json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"a\"}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "", "content": "done"}
+            ]
+        });
+        assert!(call_ids(&mut p));
+        let id = p["messages"][1]["tool_calls"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(id.len(), 29);
+        assert!(id.starts_with("call_"));
+        // 上游把 arguments 的**原始 JSON 文本**（这里是一个带引号的字符串字面量）喂进哈希。
+        let args =
+            serde_json::to_string(&p["messages"][1]["tool_calls"][0]["function"]["arguments"])
+                .unwrap();
+        assert_eq!(args, "\"{\\\"path\\\":\\\"a\\\"}\"");
+        assert_eq!(id, placed_call_id(1, 0, "read", &args));
+        assert_eq!(p["messages"][2]["tool_call_id"], Value::String(id));
+        // 再跑一遍没有任何要补的：返回 false。
+        let again = p.clone();
+        assert!(!call_ids(&mut p));
+        assert_eq!(p, again);
+    }
+
+    #[test]
+    fn a_missing_or_null_id_is_minted_too() {
+        let mut p = json!({
+            "messages": [
+                {"role": "assistant", "tool_calls": [
+                    {"type": "function", "function": {"name": "a", "arguments": "{}"}},
+                    {"id": null, "type": "function", "function": {"name": "b", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "content": "1"},
+                {"role": "tool", "tool_call_id": null, "content": "2"}
+            ]
+        });
+        assert!(call_ids(&mut p));
+        let ids: Vec<String> = p["messages"][0]["tool_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(ids.len(), 2);
+        // arguments 在体里是字符串 "{}"，原始 JSON 文本因此是 "\"{}\""。
+        let args = serde_json::to_string(&json!("{}")).unwrap();
+        assert_eq!(args, "\"{}\"");
+        assert_eq!(ids[0], placed_call_id(0, 0, "a", &args));
+        assert_eq!(ids[1], placed_call_id(0, 1, "b", &args));
+        assert_eq!(
+            p["messages"][1]["tool_call_id"],
+            Value::String(ids[0].clone())
+        );
+        assert_eq!(
+            p["messages"][2]["tool_call_id"],
+            Value::String(ids[1].clone())
+        );
+    }
+
+    #[test]
+    fn two_open_calls_pair_with_the_two_tool_replies_in_order() {
+        let mut p = json!({
+            "messages": [
+                {"role": "assistant", "tool_calls": [
+                    {"id": "", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                    {"id": "", "type": "function", "function": {"name": "b", "arguments": "{\"x\":1}"}}
+                ]},
+                {"role": "tool", "content": "r1"},
+                {"role": "tool", "content": "r2"},
+                {"role": "tool", "content": "r3"}
+            ]
+        });
+        assert!(call_ids(&mut p));
+        assert_eq!(
+            p["messages"][1]["tool_call_id"],
+            p["messages"][0]["tool_calls"][0]["id"]
+        );
+        assert_eq!(
+            p["messages"][2]["tool_call_id"],
+            p["messages"][0]["tool_calls"][1]["id"]
+        );
+        // 第三个结果没有待配对的 id：保持没有 tool_call_id。
+        assert!(p["messages"][3].get("tool_call_id").is_none());
+    }
+
+    #[test]
+    fn the_message_index_counts_every_parsed_message_and_a_later_turn_clears_open() {
+        let mut p = json!({
+            "messages": [
+                {"role": "user", "content": "one"},
+                {"role": "assistant", "tool_calls": [
+                    {"id": "", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                ]},
+                {"role": "user", "content": "two"},
+                {"role": "assistant", "tool_calls": [
+                    {"id": "", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                ]}
+            ]
+        });
+        assert!(call_ids(&mut p));
+        // 第一条 assistant 在消息下标 1，第二条在 3 → 内容相同但 id 不同。
+        let args = serde_json::to_string(&json!("{}")).unwrap();
+        assert_eq!(
+            p["messages"][1]["tool_calls"][0]["id"],
+            Value::String(placed_call_id(1, 0, "f", &args))
+        );
+        assert_eq!(
+            p["messages"][3]["tool_calls"][0]["id"],
+            Value::String(placed_call_id(3, 0, "f", &args))
+        );
+    }
+
+    #[test]
+    fn a_turn_with_all_ids_set_does_not_patch_the_tool_replies_after_it() {
+        // 上游语义：assistant 的 call 全有 id → open 被清空但不产 id → 后续
+        // 空 tool_call_id 的 tool 消息（哪怕看起来该配对）也不补。
+        let mut p = json!({
+            "messages": [
+                {"role": "assistant", "tool_calls": [
+                    {"id": "call_keep", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "", "content": "x"}
+            ]
+        });
+        let before = p.clone();
+        assert!(!call_ids(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn a_chat_request_with_no_tool_calls_is_left_alone() {
+        let mut p = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+        let before = p.clone();
+        assert!(!call_ids(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn bodies_that_are_not_chat_objects_do_nothing() {
+        let mut arr = json!([{"messages": []}]);
+        assert!(!call_ids(&mut arr));
+        assert_eq!(arr, json!([{"messages": []}]));
+        let mut no_msgs = json!({"model": "m"});
+        assert!(!call_ids(&mut no_msgs));
+        assert_eq!(no_msgs, json!({"model": "m"}));
+        let mut not_arr = json!({"messages": "nope"});
+        assert!(!call_ids(&mut not_arr));
+        assert_eq!(not_arr, json!({"messages": "nope"}));
     }
 }

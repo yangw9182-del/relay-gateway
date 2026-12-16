@@ -475,6 +475,13 @@ fn normalize_wire_payload(
             if chat::shape_tools(&mut v) {
                 tracing::info!("已把 Chat 请求里非 Chat 形状的 tools 归一（§4.242）");
             }
+            // §4.247：上游流式回复漏掉 call id 时，客户端会把那一轮记成 id:""；
+            // 严格的上游（WorkBuddy AI 400 code 11133）之后每轮都拒。这里给没有
+            // id 的 tool call 补一个按位置+内容算出的确定性 id，让其后的 tool
+            // 结果消息拿到同一个 id；每条 call 都已有 id 的体逐字节不变。
+            if chat::call_ids(&mut v) {
+                tracing::info!("已给 Chat 请求里没有 id 的 tool call 补上确定性 id（§4.247）");
+            }
             Ok(v)
         }
         Wire::Completions => completions::request_to_chat(raw_val),

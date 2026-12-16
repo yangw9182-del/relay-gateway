@@ -10,6 +10,7 @@ description = "协议层：Anthropic Messages / Gemini / legacy completions 与 
 serde_json.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
