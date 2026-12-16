@@ -27417,6 +27417,104 @@ rounded-xl          12px     1 处   签到中心 Cookie 弹层 textarea
 
 - **滚动条槽位是布局的一部分，不是装饰。** 9px 相对 589px 的内容区是 1.5%，肉眼单独看没问题；但它是**会动的** 1.5%，表格一刷新就整体横移一下，那才是用户能感觉到的东西。
 
+### 4.218 禁用态：五个按钮底座里有三个是对的，两个是坏的
+
+`.btn-apple-*` 五个类是全站最高频的按钮底座（64 处）。禁用态的写法却参差不齐：
+
+```css
+.btn-apple-primary    disabled:cursor-not-allowed disabled:opacity-45   完整
+.btn-apple-accent     disabled:cursor-not-allowed disabled:opacity-45   完整
+.btn-apple-secondary  disabled:cursor-not-allowed disabled:opacity-45   完整
+.btn-apple-ghost      disabled:opacity-40                              缺 cursor
+.btn-apple-danger     （一个都没有）                                     全缺
+```
+
+#### 4.218.1 同一行两张按钮，一张变灰一张不变
+
+`账号运维` 页有两个批量按钮，同一行、同一个 `disabled` 条件：
+
+```tsx
+{/* pages/Accounts.tsx:213-219 */}
+<button disabled={busyBatch || !rows.length} className="btn-apple-primary">
+  <Power size={13.5} /> 启用当前页
+</button>
+{/* pages/Accounts.tsx:220-228 */}
+<button disabled={busyBatch || !rows.length} className="btn-apple-danger">
+  <PowerOff size={13.5} /> 停用当前页
+</button>
+```
+
+网关离线时 `!rows.length` 天然为真，两张都真的禁用。实测：
+
+```
+修复前   启用当前页  primary  opacity 0.45  cursor not-allowed
+         停用当前页  danger   opacity 1.00  cursor default      ← 看起来完全可点
+修复后   启用当前页  primary  opacity 0.45  cursor not-allowed
+         停用当前页  danger   opacity 0.45  cursor not-allowed
+```
+
+变灰的那张是「启用」，不变灰的那张是**破坏性操作**。用户会去点一个明显可用、实际毫无响应的按钮 —— 这正是「界面像搭积木」的直接来源之一：两个孪生按钮长得一样、行为却不一样，中间没有任何理由。
+
+#### 4.218.2 注入反证：四族各自的禁用表现
+
+在 `设置与调试` 页取真实按钮，`el.disabled = true`，等 200ms 读 computed，再还原：
+
+```
+btn-apple-ghost      opacity 1 → 0.4    cursor pointer → default       ← 灰了，光标没变
+btn-apple-secondary  opacity 1 → 0.45   cursor pointer → not-allowed
+btn-apple-primary    opacity 1 → 0.45   cursor pointer → not-allowed
+btn-apple-danger     opacity 1 → 1      cursor pointer → default       ← 什么都没变
+```
+
+ghost 的 `opacity-40` 是有效的，只是缺 cursor；danger 是完全空白。
+
+#### 4.218.3 danger 的三个使用点，两个是真需求
+
+```
+components/SheetModal.tsx:159   config.danger ? 'btn-apple-danger' : 'btn-apple-primary'
+components/SheetModal.tsx:161   disabled={busy}
+components/TitleBar.tsx:300     onClick={() => void quitApp()}        （无 disabled）
+pages/Accounts.tsx:224          disabled={busyBatch || !rows.length}
+```
+
+`SheetModal` 的 danger 分支是删除类操作的确认按钮，`busy` 期间同样不变灰 —— 用户可以在请求飞行中重复点「删除」，每点一次发一次请求。所以这不是只影响一个页面的视觉问题。
+
+#### 4.218.4 修法：只改两个底座，不动任何 tsx
+
+```css
+/* L1138 */
+.btn-apple-ghost   … active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-40 …
+
+/* L1142 */
+.btn-apple-danger  … active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 …
+```
+
+danger 对齐 primary/secondary 的 45；ghost 保留 40 —— 它是小号弱化按钮（`rounded-[8px] px-2.5 py-1 text-[12px]`，26px 高），比标准按钮更淡是刻意设计，错的只是光标。
+
+和前几轮同一思路：§4.215 `.rg-hit24` 改一个类覆盖八处热区、§4.216 统一半径改一处覆盖 27+70 个字段、§4.217 gutter 对齐改两条规则覆盖三条容器。**共享底座改一处，全站继承**，而不是去补 N 个调用点。
+
+#### 4.218.5 改后复测
+
+```
+账号运维 启用当前页  primary  disabled  op0.45  not-allowed
+账号运维 停用当前页  danger   disabled  op0.45  not-allowed
+注入 danger          disabled           op0.45  not-allowed
+注入 ghost           disabled           op0.40  not-allowed
+
+12 页页头高度   92/92/92/92/92/94/94/48/48/92/94/48 —— 一像素未动
+首页 13 张卡头  全部 56.8 —— 未动
+```
+
+#### 4.218.6 踩坑
+
+- **禁用态不只是「变灰」。** 灰度和光标是两件事，缺一半都会让人误判。ghost 灰了但不换光标，用户鼠标移上去仍然看到手形；danger 两者都缺，禁用与启用视觉上完全等价。
+
+- **透明度取值要跟视觉层级走，不能一刀切。** 标准按钮 45、ghost 40 —— 差值只有 5%，但那是「同一族里小号更弱」的既有约定。统一成 45 会让 ghost 在一堆中性文字旁边显得比文字还重。改这类底座要先看它所在家族的相对权重。
+
+- **「光标普查」抓不到这种缺陷。** 之前做过一轮 12 页 538 个可点控件的光标普查，结果是 0 个 offender —— 因为那轮扫的是**当前实际状态**，而禁用按钮只在数据为空的瞬间才出现。**必须主动把控件切到 disabled 再读 computed**，静态扫描永远看到的是启用态。
+
+- **同一个 `disabled` 变量驱动的孪生按钮是最好的检测点。** 一处对一个错，差异立刻暴露，不需要怀疑是不是别的原因（尺寸、对齐、主题）。找这类缺陷最快的办法就是：找 `disabled={` 出现两次以上的相邻块。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
