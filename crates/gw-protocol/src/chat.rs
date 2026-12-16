@@ -1239,6 +1239,61 @@ pub fn developer_as_system(payload: &mut Value) -> bool {
     changed
 }
 
+/// 把 Chat 请求里每条带 `reasoning_details` 的消息的思考收进
+/// `reasoning_content` 并删掉 `reasoning_details`（就地改，返回是否动过）。
+///
+/// 移植 magpie `internal/gateway/chattidy.go` 的 `reasoningDetailsAsContent`：Kimi
+/// 的 Chat API 不认 `reasoning_details`（尤其是 OpenRouter 形状带流式
+/// index 的 reasoning.text 项）——它会回 `the reasoning_details at
+/// position 2 entry 0 must not contain streaming index` / `… has an invalid type`
+/// ——只认 `reasoning_content`。
+///
+/// 对每条有 `reasoning_details` 键的消息：若 `reasoning_content` 缺失、不是
+/// 字符串或为空，用 [`reasoning_text`] 取出思考并写回
+/// `reasoning_content`（同时删掉 `reasoning`）；最后删掉 `reasoning_details`。
+/// 没有这个键的消息逐字节不动。
+pub fn reasoning_details_as_content(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    let Some(Value::Array(msgs)) = obj.get_mut("messages") else {
+        return false;
+    };
+    let mut changed = false;
+    for m in msgs.iter_mut() {
+        let Some(o) = m.as_object_mut() else {
+            continue;
+        };
+        if !o.contains_key("reasoning_details") {
+            continue;
+        }
+        let own = o.get("reasoning_content").and_then(Value::as_str);
+        if own.is_none_or(str::is_empty) {
+            if let Some(think) = reasoning_text(o) {
+                if !think.is_empty() {
+                    o.insert("reasoning_content".to_string(), Value::String(think));
+                    o.remove("reasoning");
+                }
+            }
+        }
+        o.remove("reasoning_details");
+        changed = true;
+    }
+    changed
+}
+
+/// 这个模型名是不是 Kimi / Moonshot 家的（宝岛两个官方名都含
+/// `kimi` 或 `moonshot`，不分大小写，可带厂商前缀如
+/// `moonshotai/kimi-k2`）。
+///
+/// 用于给 [`reasoning_details_as_content`] 定门：只有 Kimi 不认
+/// `reasoning_details`，对其它上游（尤其是自己收这个字段的
+/// OpenRouter 一类）删它会丢信息，所以不能无条件执行。
+pub fn kimi_model(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    m.contains("kimi") || m.contains("moonshot")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2534,5 +2589,122 @@ mod tests {
         let s0 = not_arr.clone();
         assert!(!developer_as_system(&mut not_arr));
         assert_eq!(not_arr, s0);
+    }
+
+    #[test]
+    fn reasoning_details_move_into_reasoning_content() {
+        let mut p = json!({"model": "m", "messages": [
+            {"role": "assistant", "content": "hi", "reasoning_details": [
+                {"type": "reasoning.text", "text": "step one"},
+                {"type": "reasoning.text", "text": "step two"}
+            ]}
+        ]});
+        assert!(reasoning_details_as_content(&mut p));
+        assert_eq!(
+            p["messages"][0]["reasoning_content"],
+            json!("step onestep two")
+        );
+        assert!(p["messages"][0].get("reasoning_details").is_none());
+        assert_eq!(p["messages"][0]["content"], json!("hi"));
+        // 再跑一遍：字段已经没了，一字不动。
+        let again = p.clone();
+        assert!(!reasoning_details_as_content(&mut p));
+        assert_eq!(p, again);
+    }
+
+    #[test]
+    fn a_summary_stands_in_for_missing_detail_text() {
+        let mut p = json!({"messages": [
+            {"role": "assistant", "content": null, "reasoning_details": [
+                {"type": "reasoning.summary", "summary": "short"},
+                {"type": "reasoning.text", "text": "long"}
+            ]}
+        ]});
+        assert!(reasoning_details_as_content(&mut p));
+        assert_eq!(p["messages"][0]["reasoning_content"], json!("shortlong"));
+        assert!(p["messages"][0].get("reasoning_details").is_none());
+    }
+
+    #[test]
+    fn an_existing_reasoning_content_is_kept_while_details_go() {
+        let mut p = json!({"messages": [
+            {"role": "assistant", "content": "x", "reasoning_content": "mine",
+             "reasoning": "other", "reasoning_details": [{"text": "theirs"}]}
+        ]});
+        assert!(reasoning_details_as_content(&mut p));
+        assert_eq!(p["messages"][0]["reasoning_content"], json!("mine"));
+        // 已有的 reasoning 只在真的搬思考时才删，这里不删。
+        assert_eq!(p["messages"][0]["reasoning"], json!("other"));
+        assert!(p["messages"][0].get("reasoning_details").is_none());
+    }
+
+    #[test]
+    fn an_empty_reasoning_content_is_filled_from_details() {
+        let mut p = json!({"messages": [
+            {"role": "assistant", "content": "x", "reasoning_content": "",
+             "reasoning": "old", "reasoning_details": [{"text": "new"}]}
+        ]});
+        assert!(reasoning_details_as_content(&mut p));
+        // reasoning 里已有思考（20 字节以上的文字优先于 details），所以拿它；随后
+        // reasoning 被删（同一份思考两个名字会被当 duplicate field 拒）。
+        assert_eq!(p["messages"][0]["reasoning_content"], json!("old"));
+        assert!(p["messages"][0].get("reasoning").is_none());
+        assert!(p["messages"][0].get("reasoning_details").is_none());
+    }
+
+    #[test]
+    fn details_with_nothing_to_say_are_dropped_without_a_reasoning_content() {
+        let mut p = json!({"messages": [
+            {"role": "assistant", "content": "x", "reasoning_details": []}
+        ]});
+        assert!(reasoning_details_as_content(&mut p));
+        assert!(p["messages"][0].get("reasoning_details").is_none());
+        assert!(p["messages"][0].get("reasoning_content").is_none());
+        assert_eq!(p["messages"][0]["content"], json!("x"));
+    }
+
+    #[test]
+    fn messages_without_reasoning_details_are_left_alone() {
+        let mut p = json!({"messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "ok", "reasoning_content": "t"}
+        ]});
+        let before = p.clone();
+        assert!(!reasoning_details_as_content(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn bodies_without_messages_are_left_alone_for_reasoning_details() {
+        let mut arr = json!([{"role": "assistant", "reasoning_details": [{"text": "a"}]}]);
+        let a0 = arr.clone();
+        assert!(!reasoning_details_as_content(&mut arr));
+        assert_eq!(arr, a0);
+        let mut no_msgs = json!({"model": "m", "reasoning_details": []});
+        let n0 = no_msgs.clone();
+        assert!(!reasoning_details_as_content(&mut no_msgs));
+        assert_eq!(no_msgs, n0);
+    }
+
+    #[test]
+    fn only_kimi_and_moonshot_models_ask_for_the_reasoning_details_fix() {
+        for m in [
+            "kimi-k2",
+            "Kimi-K2-0905-Preview",
+            "moonshot-v1-8k",
+            "moonshotai/kimi-k2-instruct",
+            "accounts/fireworks/models/kimi-k2",
+        ] {
+            assert!(kimi_model(m), "{m}");
+        }
+        for m in [
+            "gpt-5",
+            "deepseek-chat",
+            "claude-sonnet-4-5",
+            "gemini-2.5-pro",
+            "",
+        ] {
+            assert!(!kimi_model(m), "{m}");
+        }
     }
 }

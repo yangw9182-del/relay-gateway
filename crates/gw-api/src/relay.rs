@@ -522,6 +522,20 @@ fn normalize_wire_payload(
             if chat::tool_pairs_out(&mut v) {
                 tracing::info!("已把 Chat 请求里配不上对的工具调用与工具结果修好（§4.253）");
             }
+            // §4.255：Kimi / Moonshot 的 Chat API 不认 `reasoning_details`（尤其是
+            // OpenRouter 形状带流式 index 的项），会拒整个请求；它只认
+            // `reasoning_content`。只在模型名看得出是 Kimi 家的时候收拢，因为别的
+            // 上游（自己收这个字段的 OpenRouter 一类）删它会丢信息。
+            let kimi_model = v
+                .get("model")
+                .and_then(Value::as_str)
+                .or(model_hint)
+                .map(str::to_string);
+            if kimi_model.as_deref().is_some_and(chat::kimi_model)
+                && chat::reasoning_details_as_content(&mut v)
+            {
+                tracing::info!("已把 Chat 请求里的 reasoning_details 收进 reasoning_content（§4.255）");
+            }
             Ok(v)
         }
         Wire::Completions => completions::request_to_chat(raw_val),
