@@ -34638,6 +34638,156 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs  FMT=0
 
 与最近几节的接续：§4.256 管「Mistral 不认 `reasoning*`，改成 typed thinking part」、§4.259 管「Mistral 只认 20 张图」——两节都挂在同一个 `mistral_model` 门控之后，一前一后；再往前 §4.242 / §4.247 / §4.248 / §4.250 / §4.251 / §4.252 / §4.253 管 Chat 请求里各种「怪形状」，§4.254 / §4.255 / §4.257 / §4.258 管顶层与角色层的小修补。它们共享同一条纪律：**没命中就写零字节、返回 false**。
 
+### 4.260 magpie strict_refused 工具上等于默认值的 strict:false 删掉（chat::without_tool_strict）—— 白名单校验 Chat 字段的上游不再为它拒整个请求
+
+#### 4.260.1 本轮范围与结论
+
+OpenCode 2 用的 `@ai-sdk/openai-compatible` 给它提供的每一个 function 工具都写上一句 `"strict": false`，Codex 与 AI SDK 的 Responses 客户端在 Responses 上也这么加。多数上游根本不在意这个字段，但有些厂商自己的 OpenAI 兼容服务端会按白名单校验 Chat 字段，见到 `tools[0].function.strict` 就回 400 拒掉**整个请求**（`Unsupported Chat Completions API field: tools[0].function.strict`，#1980，thonatos 的自定义 provider）。
+
+`strict: false` 本来就是 OpenAI Chat 工具里这个字段的默认值 —— 删掉它，对任何上游都不改变语义；真正要求严格模式的 `strict: true` 必须保留。
+
+本轮把 magpie `internal/gateway/strict_refused.go`（pin `7eb2342`，3259 B）里 `dropToolStrict` 这一半移植成 `chat::without_tool_strict`。上游的完整做法是「先照发，被拒了 `markUnfit(toolStrictRefused)`，再重试时删 `strict`」；本地网关没有 `s.fits(provider, model, proto)` 那套 unfit 记忆层（键 `providerID\x00model\x00proto`），因此**取无条件分支**：凡值为 `false` 的 `strict` 一律删。
+
+| 场景 | 旧行为 | 新行为 |
+|---|---|---|
+| `tools[].function.strict == false` | 原样发 | 删掉 `strict` 键，`function` 其余字段不动 |
+| `tools[].strict == false`（Responses 平铺形状） | 原样发 | 删掉顶层 `strict` |
+| `tools[].custom.strict == false` | 原样发 | 删掉 `custom` 里的 `strict` |
+| `strict: true` | 原样 | **原样**（`false`，`strict: true` 保留） |
+| `strict: "no"` / `1` / `null` / `[]` | 原样 | 原样（非布尔值不碰） |
+| `tools` 数组里混了字符串 / null | 原样 | 跳过它们，对象工具照常处理 |
+| 没有 `tools` / `tools` 不是数组 | 原样 | 原样（`false`，零字节写入） |
+| 无 `strict: false` 的请求 | 原样 | 原样（`false`） |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs`：`pub fn without_tool_strict(payload: &mut Value) -> bool` + 8 个单测 |
+| 挂点 | `crates/gw-api/src/relay.rs` 的 `normalize_wire_payload`：`Wire::Chat` 分支在 `shape_tools`（§4.242）之后、`call_ids`（§4.247）之前调用 |
+| 依赖 | 无新增（纯 `serde_json`，`Cargo.toml` / `Cargo.lock` 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 150 → **158**）；clippy 零新 warning；`rustfmt --check chat.rs` RC=0 |
+
+**明确不移植**：`strict_refused.go` 的「被拒后才删」状态机（`s.fits` / `markUnfit` / 拒绝识别）。本地没有 unfit 层；而且删 `false` 本身无副作用，没必要先挨一次 400。
+
+#### 4.260.2 契约一：只认 `strict: false` 这一个值
+
+```rust
+if tm.get("strict") == Some(&Value::Bool(false)) { tm.remove("strict"); changed = true; }
+```
+
+- 只有**恰好** `Value::Bool(false)` 命中；
+- `Value::Bool(true)` 是客户端真要严格模式 —— 留着；
+- `Value::String("no")`、`Value::Number(1)`、`Value::Null`、`Value::Array` 等一律不算（上游 `strict` 是 `*bool`，非布尔在它眼里是「没写」或「写错了」，本地不去替它猜）；
+- 判断用 `get(...) == Some(&Value::Bool(false))`，不改写别的类型。
+
+#### 4.260.3 契约二：`without_tool_strict` 的主体
+
+```rust
+pub fn without_tool_strict(payload: &mut Value) -> bool
+```
+
+1. `payload.as_object_mut()` 失败 → `false`（不动，**不**像 `as_obj_mut` 那样把非对象置成 `{}`）；
+2. `obj.get_mut("tools")` 不是 `Value::Array` → `false`（`tools` 缺失 / 字符串 / 对象都不动）；
+3. 逐工具 `t.as_object_mut()`：非对象 `continue`（字符串 / null 跳过，后面的照常处理）；
+4. 顶层 `tm.get("strict") == Bool(false)` → `tm.remove("strict")`；
+5. 对 `"function"` 与 `"custom"` 两个键：若是对象且里面 `strict == Bool(false)` → 删掉；
+6. 返回 `changed`（一个都没删 → `false`，零写入）。
+
+#### 4.260.4 与同族工具类函数的关系
+
+| 本文件已有函数 | 是否要求 | 行为差异 |
+|---|---|---|
+| `shape_tools`（§4.242） | **必在前** | 它会把裸 `name+parameters` / MCP 的 `inputSchema` 搬进新建的 `"function"` 对象，`strict` 也被它一并搬进去 —— 先让它把工具摆成 Chat 形状，再删 `strict: false` |
+| `call_ids`（§4.247） | 同轮在其后 | 改 `messages[].tool_calls[].id`，与 `tools[]` 不重叠 |
+| `without_empty_tools`（§4.258） | 无直接依赖 | 它删的是**空** `tools` 及旁边的 `tool_choice`；本节改的是**非空** `tools` 里的一个键；两步先后无影响，当前顺序是 `without_tool_strict` 在前 |
+| `without_ollama_options`（§4.257） | 同轮更后 | 删顶层 `options`，与 `tools[]` 不重叠 |
+| `as_obj_mut`（L259） | 不用 | 它把非对象改成 `{}`，会改坏非法体 |
+
+三条同级纪律：`&mut Value -> bool`、无相关输入返回 `false` 且不写任何字节、在 `normalize_wire_payload` 的 `Wire::Chat` 分支里顺序调用。
+
+#### 4.260.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 只删 `false` | `== Some(&Value::Bool(false))` | `false` 是默认值，删掉不改任何上游的语义；`true` 是客户端意图 |
+| 三处都看 | 工具顶层 + `function` + `custom` | Chat 的 function 工具把 `strict` 放在 `function` 里；Responses 的平铺形状把它放在工具顶层；`custom` 是同一族的另一层 |
+| 非对象工具跳过 | `as_object_mut()` 失败 `continue` | 数组里混进怪元素不该让整批放弃 |
+| 不新建 `Cargo.toml` 依赖 | 纯 `serde_json` | 无哈希、无编解码 |
+| 不做拒绝重试状态机 | 无条件删 | 本地无 `unfit` 记忆层，且删 `false` 无副作用 |
+
+#### 4.260.6 接入点与出口分发
+
+`crates/gw-api/src/relay.rs` 的 `normalize_wire_payload` 的 `Wire::Chat` 分支现在按顺序做：
+
+```rust
+if chat::developer_as_system(&mut v) { ... §4.254 }
+if chat::shape_tools(&mut v) { ... §4.242 }
+if chat::without_tool_strict(&mut v) {
+    tracing::info!("已删掉 Chat 请求里工具上等于默认值的 strict: false（§4.260）");
+}
+if chat::call_ids(&mut v) { ... §4.247 }
+if chat::text_parts_as_string(&mut v) { ... §4.248 }
+// … §4.250 / §4.251 / §4.252 / §4.253 / §4.255 / §4.256 / §4.259 / §4.257 / §4.258
+Ok(v)
+```
+
+**为什么排在 `shape_tools` 之后**：`shape_tools` 是唯一新建 `function` 对象、并把工具原字段（含 `strict`）搬进去的函数。如果先删 `strict: false` 再 `shape_tools`，平铺工具没删成、形状归一后又冒出来一个 `strict: false` 带到上游 —— 顺序反了就等于没做。
+
+**为什么必须留在 Value 层**：`relay_any` 后面那段重编码（插 `model`、`extra_body_for`）在 `cap_body` 命中时会被**绕过**；在 `normalize_wire_payload` 里改的是 `Value`，任何缓存/重编码路径都带着这个结果。
+
+**覆盖范围**：凡经 `normalize_wire_payload(Wire::Chat, …)` 的 Chat 入口（`chat_completions`、`global_chat`、`responses`、`messages`、`legacy_completions`、`gemini` 等）均覆盖。**不经过** `normalize_wire_payload` 的原样转发路径（`relay_passthrough_core` 及 `passthrough_for_group` 等）不享受本条 —— 与 §4.242–§4.259 的边界一致。
+
+出口侧不需要改动：只是请求体在 `Value` 层少了一个键，后面照旧选号、转发、编码。
+
+#### 4.260.7 门禁与改动清单
+
+```text
+cargo check --workspace                                   RC=0 (14.18s)
+cargo test --workspace                                    RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 158（150 + 8），0 failed
+cargo test -p gw-protocol                                 158 passed / 0 failed
+cargo clippy -p gw-protocol -p gw-api --all-targets        CLIPPY_DONE（新代码零命中，无 error）
+rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
+```
+
+8 个新单测（追加在 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_false_strict_is_dropped_from_a_function_tool` | `function.strict:false` 被删，`name`/`description`/`parameters` 原样，再跑一次 `false` |
+| `a_strict_true_is_kept` | `strict:true` 不动、返回 `false` |
+| `a_strict_at_the_top_of_a_flat_tool_is_dropped` | 平铺 `{"type":"function","name":"g","strict":false}` 的顶层 `strict` 被删 |
+| `a_custom_tool_loses_its_false_strict` | `custom.strict:false` 被删，`custom.name`/`format` 原样 |
+| `a_strict_that_is_not_a_boolean_is_left_alone` | `"no"` / `1` / `null` / `[]` 四种都 `false` 且不变 |
+| `tools_that_are_not_objects_are_skipped` | 字符串、null 跳过，后面的对象工具仍被删 |
+| `a_body_without_a_tools_array_is_left_alone_for_tool_strict` | 无 `tools` / `tools:"none"` / `tools:{}` / 数组体四种 |
+| `other_fields_survive_the_tool_strict_removal` | 顶层 `model`/`temperature`/`messages` 与 `strict_note` 等别的字段不动 |
+
+改动文件清单（2 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/chat.rs` | LF | **137392 B → 144084 B，3451 → 3616 行**：在 `without_empty_tools` 之后、Mistral 常量之前新增 `without_tool_strict` + 8 测；已 rustfmt |
+| `crates/gw-api/src/relay.rs` | LF | **111274 B → 111929 B，2553 → 2561 行**：`normalize_wire_payload` Chat 分支 `shape_tools` 之后加 5 行中文注释 + `without_tool_strict` 调用 |
+
+#### 4.260.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（五条）：
+
+1. **`strict: true` 不动**：删的是 `Value::Bool(false)`，`true` 原样保留。
+2. **非布尔 `strict` 不动**：字符串 / 数字 / null / 数组都不命中。
+3. **没有 `tools` 或 `tools` 不是数组不动**：`get_mut("tools")` + `Value::Array` 匹配失败即 `false`，零写入。
+4. **非对象工具跳过**：字符串 / null 元素不导致放弃，也不被改。
+5. **别处同名键不动**：只看 `tools[].strict`、`tools[].function.strict`、`tools[].custom.strict`；`tools[]` 里带 `strict` 字样的其它字段（如 `strict_note`）以及 `messages`/`tool_choice` 一概不碰。
+
+**已知取舍**（三项）：
+
+- **无条件删而非「被拒后重试」**：上游 `strict_refused.go` 是先发、挨 400、`markUnfit`，下次才删。本地没有 unfit 记忆层；`false` 是默认值，删掉对能接受它的上游也不改语义，所以取无条件分支 —— 代价是「客户端**故意**写 `strict: false` 想让服务端注意」这种极端情形也会被删，但 `false` 本就等于不写。
+- **只看这三种位置**：工具顶层、`function`、`custom`。若某个厂商把 `strict` 藏在更深的自定义嵌套里（本地未见），本轮不覆盖。
+- **只覆盖 `normalize_wire_payload` 的 Chat 分支**：`relay_passthrough*` 原样转发路径不改 body，不享受本条 —— 与 §4.242–§4.259 同样的边界。
+
+与最近几节的接续：§4.242 管 tools 形状归一、§4.258 管空 tools 删掉、§4.257 管顶层 `options` 删掉、**本节管 tools 上等默认值的 `strict: false` 删掉** —— 都在 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律，把各家客户端塞进 Chat 请求里的怪字段一个个接住。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
