@@ -30636,6 +30636,264 @@ chkbt.py                       css block lines 77..1107 / issues 0 / total lines
 
 ---
 
+### 4.238 magpie 会话粘滞（affinity）分层移植 —— 契约 + 常量 + 适配器 + Golden 对拍，四档亲和模式可配置且默认不漂移
+
+#### 4.238.1 本轮范围与结论
+
+上游 magpie（pin `7eb2342`，本地 `upstream/PINS.json` 记录 ahead 766、contract 97 / constant 1 / docs 5 / test 74 命中）在 `internal/gateway/affinity.go` 里做了一套「同一会话尽量落回同一上游账号」的机制：会话标识优先取 header / 请求体会话 id，缺失时退化为**首轮问答的哈希**；子代理（agent id）单独分键，避免抢走主会话的粘滞；严格模式再维护一张 history 哈希 → 旧粘滞键的 fork 表，对话被分叉或改名后还能找回原账号；记录落盘、保留 30 天、上限 4096 条。
+
+本轮按「契约 + 常量 + 适配器 + Golden 对拍」四层把它移植进 `gw-runtime`，并接到 `gw-api` 的 relay 入口与前端路由策略卡片上：
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-runtime/src/affinity.rs`（新文件 765 行 / 27527 B）：`AffinityMode{Off,Session,Strict}`、`Stick{gid,who,model,at}`、`StickyTable`、`stick_key`、`history_id_value`、`resolve_strict`、`global_with`/`global` |
+| 常量 | `STICK_KEEP_MS = 30 天`、`STICKS_KEPT = 4096`、`FORKS_KEPT = 4096`，与 magpie `stickKeep` / `sticksKept` 同口径 |
+| 适配器 | `routing_policy.rs` 新增 `affinity: String`；`relay.rs` 把 HeaderMap 摊平成小写对并算粘滞键、Strict 走 `resolve_strict`；`picker.rs` 粘滞分支与 `take()` 落表改走全局表；`app.rs` 设落盘路径；`tasks.rs` 每 60s 定时 `save()`；`state.rs` 删掉旧的纯内存 `GroupState.sticky` 一族 |
+| Golden 对拍 | `affinity.rs` 8 个单测 + `picker.rs` 7 个集成测试（本轮新增 `#[cfg(test)] mod tests`），共 15 个；`cargo test --workspace` 全绿 |
+
+**默认不漂移**：`affinity` 默认空串 = `off`，此时 `stick_key` 只认请求体 `prompt_cache_key`、不扫 header、不加子代理后缀，且 `picker` 保持旧的「主力组还有活号就丢弃粘滞回主力」（由 `affinity_session` 开关控制）。只有用户显式把 `affinity` 开成 `session` / `strict` 才启用新语义。
+
+#### 4.238.2 契约：`AffinityMode` / `Stick` / `StickyTable` 与落盘语义
+
+`crates/gw-runtime/src/affinity.rs` 的公开 API：
+
+```rust
+pub const STICK_KEEP_MS: u64 = 30 * 24 * 3600 * 1000;
+pub const STICKS_KEPT: usize = 4096;
+pub const FORKS_KEPT: usize = 4096;
+
+pub enum AffinityMode { Off, Session, Strict }   // Default = Off
+impl AffinityMode { pub fn as_str(&self) -> &'static str; pub fn parse(s: &str) -> Self; }
+
+pub struct Stick { pub gid: String, pub who: String, pub model: String, pub at: u64 }
+impl Stick { pub fn new(...) -> Self; pub fn alive(&self, now: u64) -> bool; }
+
+pub struct StickyTable { /* Mutex<StickyInner{sticks,forks,from_mtime,mod_mtime}> + Option<PathBuf> */ }
+impl StickyTable {
+    pub fn memory() -> Self;
+    pub fn with_path(path: PathBuf) -> Self;
+    pub fn get(&self, key: &str, now: u64) -> Option<Stick>;
+    pub fn put(&self, key: &str, stick: Stick);
+    pub fn fork_get(&self, at: &str, now: u64) -> Option<String>;
+    pub fn fork_note(&self, at: &str, from: &str, now: u64);
+    pub fn save(&self) -> std::io::Result<()>;
+    pub fn len(&self, now: u64) -> (usize, usize);
+}
+
+pub fn global_with(path: Option<PathBuf>) -> Arc<StickyTable>;
+pub fn global() -> Arc<StickyTable>;               // 本轮新增：无参，懒建内存表
+```
+
+与 magpie 对拍的关键设计取舍：
+
+- **`Stick` 比 magpie 轻**：只存 `gid / who / model / at` 四个字段，足够「下次同会话落回同组同账号」；不存完整请求指纹或缓存统计。
+- **落盘同口径**：`StickyTable::save()` 按 `at` 降序保留前 4096 条 + 完整 fork 表，`create_dir_all` 后走 `crate::registry::atomic_write`（先写 `.tmp<pid>` 再改名，Windows 失败先删后改名）；写完同步 `mod_mtime` 与 `from_mtime`。
+- **mtime 懒加载**：`get()` 内存命中即返回（命中但已过期直接 None，**不回落读盘**）；未命中才 `reload_if_changed(now)`，磁盘 mtime 为 0 / 等于 `from_mtime` / 等于 `mod_mtime` 时跳过；合并时同 key 只取 `at` 更新的一条，fork 表 `entry().or_insert()`。
+- **TTL 30 天**：`Stick::alive(now) = at <= now && now - at <= STICK_KEEP_MS`；`put()` 插入后按真实 `crate::state::now_ms()` 调 `trim_sticks`。
+- **fork 保护**：`fork_note(at, from, now)` 同值跳过；新旧不同时仅当旧来源已失效才覆盖；`trim_forks` 在超 4096 时保留来源仍 `alive` 的项。
+
+#### 4.238.3 `historyID` 精确口径与对拍用例
+
+magpie 的 `historyID(body)` 不是对整段对话做哈希，而是对「对话开头」做哈希——这样后续轮次不断追加内容时哈希不变，只有开头被改写（截断/换开场）才会变。本地 `history_id_value(&Value) -> Option<String>` 逐条忠实复刻：
+
+- 取 `messages` 数组（为空则取 `input`，兼容 Responses 协议）；
+- 跳过 `role` 为 `system` / `developer` 的条目；
+- 写到**第一条非 `user` 条目为止（含它）**；条目之间以 `\n` 连接；
+- 首条非 user（客户端把历史截断）→ `None`；全是 user 或空数组 → `None`；
+- 摘要取 sha256 前 **12 字节** hex（24 字符），前缀 `magpie-history-`。
+
+`entry_text` 取条目文本的顺序：`text` 字段字符串 → `content` 纯字符串 → `content` 数组第一个 `text` part → 空串。
+
+**踩过的两个坑**（都已修，测试锁住）：
+
+1. `entry_text` 最初只认 `content` 数组，漏了「`content` 是纯字符串」这种最常见的写法 → 所有条目都算出空串，sha256 全部撞成同一个 `e3b0c442…`。加 `if let Some(Value::String(s)) = v.get("content") { return s.clone() }` 后恢复。
+2. 落盘测试最初用假时钟 `now = 2_000_000` → `save()` 按 30 天 TTL 过滤时相对真实时钟全部过期，读回 `sticks: {}`。测试改用真实 `crate::state::now_ms()`。
+
+`affinity.rs` 的 8 个单测（全绿）：
+
+```
+history_id_skips_system_and_hashes_opening_up_to_first_answer
+history_id_none_for_truncated_history_and_unanswered
+history_id_accepts_responses_input_array
+stick_key_separates_subagent_from_main_session
+strict_fork_finds_original_stick_after_branch
+subagent_keys_never_use_history_fork
+sticks_expire_after_thirty_days_and_trim_over_cap
+table_roundtrips_through_disk_with_mtime_reload
+```
+
+其中 `history_id_skips_system_and_hashes_opening_up_to_first_answer` 断言 `starts_with("magpie-history-")` 且长度为前缀 + 24；并把「换掉第二问第二答」的请求与原请求比对，证明**同一历史前缀**哈希不变（与 magpie 语义一致）。
+
+#### 4.238.4 `stick_key` 与 `resolve_strict`：三档模式、子代理分键、fork 回找
+
+`stick_key(scope, headers, body, mode) -> String`：
+
+| 模式 | 会话标识来源 | 无会话标识时 | 子代理后缀 |
+|---|---|---|---|
+| `off`（默认） | 只读 body `prompt_cache_key` | 空串（不粘滞） | **不加**（与旧行为完全一致） |
+| `session` | header 依序 `x-claude-code-session-id` / `x-magpie-session` / `x-session-id` / `session-id` / `x-codex-session-id`，其次 body `prompt_cache_key` / `session_id` | 退化为 `scope|magpie-history-<24hex>` | header `x-claude-code-agent-id` / `x-agent-id` / `x-subagent-id` 非空则追加 `|agent:<id>` |
+| `strict` | 同 `session` | 同 `session` | 同 `session` |
+
+键形如 `relay|<id>` 或 `relay|<id>|agent:<agent-id>`。
+
+`resolve_strict(table, scope, headers, body, key, now) -> (Option<Stick>, bool forked)`：
+
+- 键含 `|agent:` 或请求没有显式会话名（`session_named == false`）→ 直接返回 `(table.get(key), false)`，**不参与 history fork**（子代理绝不走 fork 表，防止子代理把主会话的历史映射抢走）；
+- `history_id_value` 为 `None` → 直接返回；
+- direct 命中 → `fork_note(scope|hid, key, now)` 登记，返回 `(Some(direct), false)`；
+- direct 未命中 → `fork_get(scope|hid, now)` 得旧键，若旧键 ≠ 当前键且旧键对应的 Stick 还在 → 返回 `(Some(prev), true)`。
+
+对应两个单测：`strict_fork_finds_original_stick_after_branch`（先登记原会话、再改会话名/分叉后仍能回找）与 `subagent_keys_never_use_history_fork`（带 `|agent:` 的键不会命中 fork 表）。
+
+#### 4.238.5 接入层一：`routing_policy` / `app` / `tasks` / `relay`
+
+**`crates/gw-api/src/routing_policy.rs`**（379 行）`RoutingPolicyConfig` 新增字段（在 `free_first` 之后）：
+
+```rust
+/// 会话粘滞强度：`""`（默认，关闭——只认 `prompt_cache_key`）、
+/// `"session"`（按会话头 / 请求体会话 id 粘滞，主代理与子代理分开键）、
+/// `"strict"`（在 session 基础上，会话被分叉/改名后沿 history 哈希找回原账号）。
+/// 语义对齐 magpie `affinity.go` 的 `mode`。
+#[serde(default)]
+pub affinity: String,
+```
+
+`Default` 实现补 `affinity: String::new()`；`is_non_default()` 补 `|| self.affinity != d.affinity`。`get/set_routing_policy` 与 `routing_explain` 走的是 `RoutingPolicyStore`，自动带出新字段，无需改 `admin.rs`。
+
+**`crates/gw-api/src/app.rs`**（547 行）：在 `RoutingPolicyStore::open_lazy(cfg_dir)` 之后一行 `gw_runtime::affinity::global_with(Some(cfg_dir.join("affinity.json")));`——落盘路径只在进程启动装配阶段设定一次。
+
+**`crates/gw-api/src/tasks.rs`**（341 行）：`spawn_all` 里新增 `spawn_affinity_save()`：`tokio::time::interval(Duration::from_secs(60))` + `MissedTickBehavior::Delay`，先 `tick().await` 跳过立即触发，循环里 `table.save()` 失败仅 `tracing::debug!`。取舍：magpie 每次写表就落盘，本地改成「最多丢 60 秒粘滞记录」，避免把 IO 塞进请求热路径；`save()` 没改动时只是 stat，代价可忽略。
+
+**`crates/gw-api/src/relay.rs`**（2135 行）：原 L546-550 只读 `prompt_cache_key` 的 `sticky_key` 删除，替换为（放在 `payload.as_object_mut()` 之前）：
+
+```rust
+let policy_for_affinity = ctx.routing_policy.get();
+let affinity_mode = gw_runtime::affinity::AffinityMode::parse(&policy_for_affinity.affinity);
+let affinity_hdrs: Vec<(String, String)> = headers
+    .iter()
+    .map(|(k, v)| (k.as_str().to_ascii_lowercase(), v.to_str().unwrap_or("").to_string()))
+    .collect();
+let sticky_key = gw_runtime::affinity::stick_key("relay", &affinity_hdrs, &payload, affinity_mode);
+let strict_affinity_hint: Option<gw_runtime::affinity::Stick> =
+    if affinity_mode == AffinityMode::Strict && !sticky_key.is_empty() {
+        gw_runtime::affinity::resolve_strict(&table, "relay", &affinity_hdrs, &payload, &sticky_key, now).0
+    } else { None };
+```
+
+随后在 `PickCtx::new(model_for_try, sticky_key)` 之后：
+
+```rust
+ctxp.affinity_hint = strict_affinity_hint.clone();
+ctxp.affinity_session = affinity_mode != gw_runtime::affinity::AffinityMode::Off;
+```
+
+（relay 里 L746 原有的 `let rp = Some(ctx.routing_policy.get());` 未动，一次请求多一次 policy 快照 clone，可忽略。）
+
+#### 4.238.6 接入层二：`picker` 的三档语义与一个只有集成测试才暴露的真实缺陷
+
+**`PickCtx` 新增两个字段**：
+
+- `pub affinity_hint: Option<crate::affinity::Stick>`——严格模式 fork 回找下发的整条记录；
+- `pub affinity_session: bool`——是否用户显式开了 `session`/`strict`（默认 `false`）。
+
+**粘滞分支**（`picker.rs` 原 L501-517 整段重写）：
+
+```rust
+let primary_live = cands.iter().any(|c| c.primary && !c.soft);
+let sticky_allowed = ctx.affinity_session || !primary_live;
+if sticky_allowed {
+    if let Some(hint) = ctx.affinity_hint.clone() {
+        if let Some(c) = cands.iter().find(|c| c.gid == hint.gid && c.name == hint.who && !c.soft) {
+            return Ok(Some(take(c, state, ctx)));
+        }
+    }
+    if !ctx.sticky_key.is_empty() {
+        let now = now_millis();
+        if let Some(st) = crate::affinity::global().get(&ctx.sticky_key, now) {
+            if let Some(c) = cands.iter().find(|c| c.gid == st.gid && c.name == st.who && !c.soft) {
+                return Ok(Some(take(c, state, ctx)));
+            }
+        }
+    }
+}
+```
+
+三档语义：`off`（默认）在主力有活号时丢弃粘滞回主力，完全保持旧行为；`session` / `strict` 时会话优先于主力，不再看 `primary_live`。`take()` 末尾把 `Stick::new(&c.gid, &c.name, &c.real_model, now_millis())` 写进 `affinity::global()`，**不再写** `GroupState.sticky`。
+
+**只有集成测试才暴露的真实缺陷**：`picker::pick` 扫组时有一条早退 `if pos > 0 && pos == pri_cnt && cands.iter().any(|c| c.primary) { break; }`——主力段扫完就收工，不再往上百家签到站里跑。可是粘滞目标组（上次落到的那个慢站/签到站）通常排在几千个「声明了同模型」的站之后，根本进不了 `cands`，跨组粘滞在真实大配置下**永远命不中**。第一次跑集成测试时 `session_mode_keeps_stick_even_when_primary_is_live` 与 `affinity_hint_wins_over_primary_group` 两条直接 FAILED（返回 sensenova 而不是 zz_slow）。
+
+修法：
+
+1. `affinity_hint` 从 `Option<String>`（账号名）改成 `Option<Stick>`（带 `gid`），因为只有账号名无法把目标组提到最前；
+2. 在 `let mut cands` 之前新增 `sticky_target_idx: Option<usize>`：来自 `affinity_hint.gid` 或 `affinity::global().get(&sticky_key, now).gid`，经 `snap.path_index` 查到组下标 `ti` → `group_ids.retain(|x| *x != ti); group_ids.insert(0, ti);`；
+3. 早退条件在有 `sticky_target` 时多一个条件：`pos > 0 && pri_seen >= pri_cnt && cands.iter().any(|c| c.primary) && sticky_scanned`（循环里维护 `pri_seen` 与 `sticky_scanned`），没有目标时保持旧条件不变；
+4. 粘滞分支的 hint 匹配改为 `c.gid == hint.gid && c.name == hint.who && !c.soft`。
+
+**`crates/gw-runtime/src/picker.rs` 新增 `#[cfg(test)] mod tests`，7 个用例全绿**：
+
+```
+session_mode_keeps_stick_even_when_primary_is_live
+off_mode_drops_stick_when_primary_is_live
+off_mode_still_honours_stick_without_primary_candidates
+affinity_hint_wins_over_primary_group
+stale_affinity_hint_falls_back_to_normal_pick
+take_writes_stick_back_to_global_table
+empty_sticky_key_writes_nothing
+```
+
+构造方式（`Snapshot::load` 读临时 `gateway_config.json`）：两个组 `sensenova`（`tier=fast`，账号 a1/a2，models 仅 m1）+ `zz_slow`（`tier=slow`，账号 b1，models m1+m2），`wildcard_fallback:false`；每个用例的 `sticky_key` 前缀互不相同（`affinity::global()` 是进程级单表，避免互相污染）；`preseed(key, gid, who, model)` 用真实 `crate::state::now_ms()`（假时钟会被 30 天 TTL 过滤）。
+
+**`state.rs` 清理**：删除 `ttl::STICKY = 3600`、`GroupState.sticky` 字段（`Mutex<HashMap<String,(String,u64)>>`）、`GroupState::new` 里的初始化、`sticky_get` / `sticky_set` 两个方法——旧的纯内存 1 小时 TTL 粘滞（进程重启即丢）整体被 `affinity::StickyTable` 取代。全仓 grep 确认无其它调用点。
+
+#### 4.238.7 前端：路由策略卡片补「会话粘滞（亲和）」下拉
+
+`desktop/src/components/AdvancedPanels.tsx`（1566 行）的 `SystemAdvancedSettingsCard`「弹性多策略路由」卡片：
+
+- 初始 state 加 `affinity: ''`；
+- 在「同模型免费优先」开关之后、「保存路由策略」按钮之前，新增 `<select aria-label="会话粘滞模式">`，三个选项：
+  - `""` → `off (关闭, 仅认 prompt_cache_key)`
+  - `session` → `session (按会话标识粘滞)`
+  - `strict` → `strict (严格, 分叉会话也回找原账号)`
+- 下方 4 行中文说明：关闭保持旧行为（主力有活号回主力）；开成 session / strict 后会话优先——按 `prompt_cache_key` / 会话 header 粘滞，都没有时退化为「首轮问答的哈希」，strict 额外维护分叉表；子代理（agent id）自动与主会话分键。
+
+后端 `GET/POST /api/settings/routing` 走 `RoutingPolicyConfig` 的 serde，`affinity` 字段自动读写，前端无需额外接口。
+
+#### 4.238.8 门禁与改动清单
+
+```text
+cargo check -p gw-runtime -p gw-api          Finished (CHECK_RC=0)
+cargo test --workspace                      全部 ok，0 failed：
+  gw-api lib        55 passed（不变）
+  gw-core lib        4 passed（不变）
+  gw-protocol lib   34 passed（不变）
+  gw-runtime lib    62 passed（上版 55 + 新增 picker 7 个集成测试）
+cargo test -p gw-runtime --lib affinity      8 passed; 0 failed; 47 filtered out
+cargo test -p gw-runtime --lib picker       7 passed; 0 failed; 55 filtered out
+cargo clippy -p gw-runtime -p gw-api --all-targets   CLIPPY_RC=0，affinity/picker 新代码无 warning
+rustfmt --edition 2021 crates/gw-runtime/src/affinity.rs   RC=0（765 行 / 27527 B，无超长行）
+npx tsc --noEmit                             TSC_EXIT=0
+npm run build                                17.78s
+  index-DBJjMSb4.js  426.40 kB (gzip 134.17)  ← 上版 index-bnka1CKc.js 425.43 kB（+0.97）
+  index-D1Pzht78.css 109.20 kB (gzip 19.14)   ← 未变
+chkbt.py                                     css block lines 77..1107 / issues 0 / total lines 2080 / RC 0
+```
+
+**本轮改动文件（9 个）**：
+
+- `crates/gw-runtime/src/affinity.rs`（新文件，765 行 / 27527 B）
+- `crates/gw-runtime/src/lib.rs`（+1 行 `pub mod affinity;`）
+- `crates/gw-runtime/src/picker.rs`（1068 → 1294 行；`affinity_hint`/`affinity_session` 两字段、粘滞分支重写、`sticky_target_idx` 提前目标组、`take()` 落表、新增 7 个测试）
+- `crates/gw-runtime/src/state.rs`（617 行；删旧 sticky 一族 34 行）
+- `crates/gw-api/src/routing_policy.rs`（+8 行 `affinity` 字段 + doc）
+- `crates/gw-api/src/app.rs`（+3 行 `global_with`）
+- `crates/gw-api/src/tasks.rs`（+25 行 `spawn_affinity_save`）
+- `crates/gw-api/src/relay.rs`（2135 行；+34/−5 亲和键与 strict 解析）
+- `desktop/src/components/AdvancedPanels.tsx`（1566 行；+22 行会话粘滞下拉与说明）
+
+`crates/gw-api/src/admin.rs`、`crates/gw-api/src/https_mitm.rs`、`crates/gw-runtime/src/upstream.rs`、`desktop/src/components/overview/ModuleViews.tsx` 属历史已发布残余或回滚文件，**未随本轮发布**。
+
+---
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
