@@ -1589,10 +1589,34 @@ html[data-power-save='1'] .fx-parallax .fx-bg {
 /* 玻璃拟态：吃掉 GPU 预算，所以默认关、只在用户显式开启时生效。
    同样不能用 color-mix 包 `var(--c-surface)`：那是空格三元组（`255 255 255`），
    不是合法颜色，声明会在计算值阶段整条作废 —— 卡片背景直接变全透明，
-   玻璃模式下卡片只剩一团模糊、没有底色。用 rgb() 的斜杠语法。 */
+   玻璃模式下卡片只剩一团模糊、没有底色。用 rgb() 的斜杠语法。
+
+   §4.225：这条简写是**唯一**会重置 background-image 的地方，而全站的卡片材质
+   （§4.73 顶部高光 / §4.115 角落注色 / §4.141 头部带与卡棱 / §4.74 画布环境光）
+   原本一律写成 `html:not([data-glass='1'])`，于是开玻璃后卡片只剩一层
+   rgba(249,250,251,.76) 的均匀半透明 —— 比不开时**更平**，与「玻璃 = 更有质感」
+   完全相反。真实毛玻璃的标志恰恰是表面那层镜面高光，所以把它并进这条简写里：
+   不再有长短写打架的问题（同一处声明，梯度在前、底色在后），也不需要给
+   §4.73 那条排除规则开后门。
+   亮色 0.42 而不是非玻璃态的 0.55 —— 底下已经透出 24% 的环境光，再叠 0.55 会糊成白片。
+   暗色 0.075：深色玻璃的镜面本来就该很弱，超过 0.1 整张卡会发灰。 */
 html[data-glass='1'] .apple-card {
-  background: rgb(var(--c-surface) / 0.76);
+  background: linear-gradient(
+      180deg,
+      rgb(255 255 255 / 0.42) 0%,
+      rgb(255 255 255 / 0) 40%
+    ),
+    rgb(var(--c-surface) / 0.76);
   backdrop-filter: blur(14px) saturate(150%);
+}
+
+html.dark[data-glass='1'] .apple-card {
+  background: linear-gradient(
+      180deg,
+      rgb(255 255 255 / 0.075) 0%,
+      rgb(255 255 255 / 0) 44%
+    ),
+    rgb(var(--c-surface) / 0.76);
 }
 
 /* 全站悬停上浮（不只是首页）：卡片轻微抬起 + 阴影加深。
@@ -2190,7 +2214,8 @@ html.dark:not([data-glass='1']) .apple-card:where(.apple-card .apple-card) {
    只改 background-image，不动 background-color：主题切换依旧靠 `--c-canvas`。
    亮度控制在 4~6%，只作为「环境暗示」，不能压过卡片内容；
    暗色主题（obsidian/midnight/forest/nord）反过来要更高一点，否则深色底上完全看不见。
-   玻璃模式（data-glass='1'）本身就有模糊底，再叠光会发灰，显式排除。 */
+   §4.225：玻璃模式（data-glass='1'）原先在这里被显式清零（background-image: none），
+   理由是「玻璃本身就有模糊底，再叠光会发灰」。实测是反过来的，见下方规则。 */
 #root {
   background-color: rgb(var(--c-canvas));
   background-image:
@@ -2207,8 +2232,30 @@ html[data-theme='nord'] #root {
     radial-gradient(900px 560px at 100% 112%, rgb(var(--c-accent) / 0.07), transparent 60%);
 }
 
+/* §4.225 玻璃模式不再摘掉画布环境光 —— 原来这条是 `background-image: none`。
+   后果实测：开玻璃后 #root 只剩一块平色的 `--c-canvas`（graphite 下 232 234 239），
+   而玻璃卡片在同一时刻把材质层也全清了（14/14 张卡的顶部高光、13/13 条头部带注色、
+   角落注色、卡棱内高光，全走 `html:not([data-glass='1'])` 排除），于是
+   `backdrop-filter: blur(14px) saturate(150%)` 的取样源是一块**没有任何像素差异
+   的纯色**——对常量做模糊，数学上恒等于自己。14 张卡各起一次 backdrop 采样 +
+   blur pass，视觉收益恰好为零，纯烧 GPU。
+   同时这也让「玻璃」变成了「更平」：用户的原话是界面太普通，而玻璃模式的语义恰恰是
+   「更有质感」，结果材质层比不开时少了 14 层，越开越素。
+
+   现在的分工是反过来的：环境光**留在卡片背后**，玻璃卡片 0.76 的透明度正好透出那
+   24% 的径向冷光，blur(14px) 终于有渐变可采样 —— 开销这才换回了真实质感；
+   而叠加在卡面**之上**的材质层（顶部高光 / 头部带 / 角落注色 / 卡棱）继续按玻璃模式
+   排除，那几条留在玻璃下会真的发脏。
+
+   对比度已按 graphite 最暗处核算：#root 赤道偏右下最暗约 (212,225,236)，
+   叠 0.76 × surface(249,250,251) → 卡面 ≈ (240,241,243)；
+   ink(24,24,27) 约 13:1、muted(82,96,116) 约 5.57:1，均过 AA。
+   暗色主题下面的 0.1/0.07 配方会被这条再抬到 0.11/0.085（同一特异性、后置覆盖），
+   因为浅色下的 0.085 在深色底上几乎看不见，而玻璃卡在深色下透出的比例更高。 */
 html[data-glass='1'] #root {
-  background-image: none;
+  background-image:
+    radial-gradient(1100px 640px at 14% -10%, rgb(var(--c-accent) / 0.11), transparent 62%),
+    radial-gradient(900px 560px at 100% 112%, rgb(var(--c-accent) / 0.085), transparent 60%);
 }
 
 /* §4.74 模块头部带：卡片正文是纯白，头部区给一层极淡的 canvas 色渐隐带，
@@ -2237,6 +2284,23 @@ html:not([data-glass='1']) .apple-card > .rg-mhead {
       rgb(var(--c-elevated) / 0) 100%
     );
   border-bottom-color: rgb(var(--c-accent) / 0.16);
+}
+
+/* §4.225：玻璃模式下头部带原先被上面那条 :not([data-glass='1']) 整条排除，
+   实测 13 张卡的 .rg-mhead 全变成 background-image: none —— 卡面已经半透明，
+   头部带再没有分层，标题就直接浮在模糊层上，「像搭积木」的观感反而更重。
+   玻璃卡现在自带镜面高光（见本文件 glass 简写那条），所以头部带也该跟着回来。
+   但不能再叠那层 elevated 白带（0.7 的白在 0.76 半透明面上会糊成一片），
+   只留 accent 冷调，而且从 0.085 降到 0.075、渐隐到 0.01、底边 hairline 从
+   0.16 降到 0.14：玻璃本身已经比白卡亮，同样的数值会显得脏。
+   特异性 (2,2,1) 高于基础规则 (1,2,1)，同位置后置，稳定生效。 */
+html[data-glass='1'] .apple-card > .rg-mhead {
+  background-image: linear-gradient(
+    180deg,
+    rgb(var(--c-accent) / 0.075) 0%,
+    rgb(var(--c-accent) / 0.01) 100%
+  );
+  border-bottom-color: rgb(var(--c-accent) / 0.14);
 }
 
 /* §4.141 卡片顶棱：light 主题下白卡顶边是一条 0.8px 的 hairline，
