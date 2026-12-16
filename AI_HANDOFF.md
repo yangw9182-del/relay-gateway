@@ -35657,6 +35657,203 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
 
 与最近几节的接续：§4.242 管「tools 形状归一」、§4.260 管「删 `strict: false`」、§4.261 管「历史调用补 stub」、§4.262 管「根 union 折成 object」、§4.263 管「object 节点补空 `required`」、§4.264 管「删 Grok 不收的停止序列」、本节管「把消息自带的工具搬进请求」—— 七节都在 `normalize_wire_payload` 的 `Wire::Chat` 分支，共同让工具声明这部分在各家严格上游面前都能过。本节是唯一**从 `messages` 改动 `tools`** 的一步，因此排在最前。
 
+### 4.266 magpie deepseek_schema 的 token 字段改名与 pattern 空字符写回（chat::deepseek_token_field / chat::deepseek_pattern_nulls）
+
+#### 4.266.1 本轮范围与结论
+
+DeepSeek 的 Chat API 有两处和 OpenAI 形状对不上，而且都不报错 —— 一处静默忽略，一处用一句看不出来源的错误拒掉整个请求：
+
+```text
+Invalid schema for function 'shell': '[a-z\0]' is not a 'regex'.
+```
+
+| 场景 | 旧行为 | 新行为 |
+|---|---|---|
+| 请求带 `max_completion_tokens`、不带 `max_tokens` | 原样（DeepSeek 当没看见，按默认长度回） | 键名改成 `max_tokens`，值不动 |
+| 请求同时带 `max_tokens` 与 `max_completion_tokens` | 原样（`max_tokens` 生效） | 原样（`false`，一个字节不动） |
+| 顶层是 `max_completion_tokens: 0` / `null` | 原样 | 照样改名（值原样搬过去） |
+| 工具 `pattern` 里有 `\0` | 原样（DeepSeek 400 `is not a 'regex'`） | 写成 `\u0000` |
+| 工具 `pattern` 里有 `\012`（八进制换行） | 原样 | 原样（整对保留） |
+| 工具 `pattern` 里有 `\\0`（转义反斜杠 + `0`） | 原样 | 原样 |
+| 工具 `pattern` 已是 `\u0000` / 普通字符串 | 原样 | 原样（`false`） |
+| 模型名不含 deepseek 家 | 原样 | 原样（门控不进，两条都不调） |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs`：`pub fn deepseek_model`、`pub fn deepseek_token_field`、`pub fn deepseek_pattern_nulls`，私有 `fix_patterns` / `unicode_null_escape`，`SUBSCHEMA_KEYS` 15 → 16（加 `contentSchema`）+ 14 个单测 |
+| 挂点 | `crates/gw-api/src/relay.rs` 的 `normalize_wire_payload`：`Wire::Chat` 分支最末（§4.264 `without_stop` 之后、`Ok(v)` 之前），统一 `asked_model` 门控 |
+| 依赖 | 无新增（纯 `serde_json`，`Cargo.toml` / `Cargo.lock` 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 208 → **222**）；clippy 零 warning；`rustfmt --check chat.rs` RC=0 |
+
+**与上游的两处刻意差异**：上游在**字节层**做原地 splice（`deepseekTokenField` 用 `bytes.LastIndex` 找键、校验键与值之间只有 ` \t\r\n:`；`deepseekToolPatterns` 从后往前替换以保住前缀缓存）。本地一律在 `Value` 层改 —— 键名换掉、字符串换掉，其余字段的表示由 `serde_json` 自己保持。代价是不再保证「其余字节逐字节相同」，收益是不用自己写一个 JSON 词法器（`\0` 出现在字符串里时，字节扫描要先判「这个位置是不是在字符串内」，那才是真正会写错的活）。本地已有的 `base64fix` 之所以做字节级，是因为它要找的东西跨字段；这里只改两个已知键的值，`Value` 层的表达力够用。
+
+#### 4.266.2 契约一：`deepseek_model` 门控
+
+```rust
+pub fn deepseek_model(model: &str) -> bool {
+    let id = match model.rfind('/') {
+        Some(i) => &model[i + 1..],
+        None => model,
+    };
+    id.to_ascii_lowercase().starts_with("deepseek")
+}
+```
+
+与 [`mistral_model`] / [`kimi_model`] / [`grok_model`] 同一路（只按模型名判断，因为本地 `Group` 配置只有 `base_url` / `request_url`，没有厂商 preset 层），但**比它们严**：那三个用 `contains`，这里按上游 `deepseekModel` 的规则取最后一个 `/` 之后的部分再比**前缀**。理由直接照抄上游：`my-deepseek-clone` 这种名字不是 DeepSeek 的服务，`contains("deepseek")` 会误伤；而 `deepseek/deepseek-reasoner` 与 `openrouter/deepseek/deepseek-chat` 这类中继前缀，取最后一段之后都对。
+
+上游门控还有三条「这个上游就是 api.deepseek.com」的分支（`VendorPreset()` / `HostOf(p.Base(to))` / `VendorHost()`），本地拿不到，只保留模型名这一条 —— 写进 §4.266.8 取舍。
+
+#### 4.266.3 契约二：`deepseek_token_field`
+
+```rust
+pub fn deepseek_token_field(payload: &mut Value) -> bool
+```
+
+1. `payload.as_object_mut()` 失败 → `false`；
+2. 已有 `max_tokens` → `false`（DeepSeek 读的就是它，再改名只会把两个键并成一个、丢掉客户端显式给的值）；
+3. `remove("max_completion_tokens")`：拿到值就 `insert("max_tokens", v)` 并返回 `true`；没有这个键返回 `false`。
+
+只改键名，值原样搬（`0` 与 `null` 也照搬 —— 上游是字节层换名字，值是什么都留着）。这不是语义等价变换吗？是：DeepSeek 上 `max_completion_tokens` **本来就什么都不表示**，改名只是把客户端已经表达的意思接到它读的字段上；对其它上游，门控挡住了。
+
+#### 4.266.4 契约三：`deepseek_pattern_nulls` 与两个辅助函数
+
+```rust
+pub fn deepseek_pattern_nulls(payload: &mut Value) -> bool
+```
+
+1. `payload.as_object_mut()` 失败 → `false`；
+2. `tools` 缺失或不是 `Value::Array` → `false`；
+3. 每个工具 `as_object_mut`，失败 `continue`；
+4. 三条路径都试（与 §4.263 同一套）：`parameters`、`input_schema`、`function.parameters`，各调 `fix_patterns(sch)`；
+5. 返回累计的 `changed`。
+
+```rust
+fn fix_patterns(v: &mut Value) -> bool
+```
+
+- `Value::Array`：逐个递归；
+- `Value::Object`：
+  1. `pattern` 是字符串时 `unicode_null_escape` 一遍，与原文不同才写回并 `changed = true`；
+  2. 遍历 `SUBSCHEMA_MAP_KEYS`（`properties` / `patternProperties` / `$defs` / `definitions` / `dependentSchemas`）的每个值递归；
+  3. 遍历 `SUBSCHEMA_KEYS`（现在 16 个）的每个值递归；
+- 其它 → `false`。
+
+**首版写错过一次**：最初给 `fix_patterns` 加了个 `in_schema: bool`，入口传 `false` 表示「这是工具对象，先找 schema 位置」，进 schema 后传 `true`。但 `deepseek_pattern_nulls` 三条路径拿到的**已经是 schema 本身**（`parameters` 的值就是 schema 对象），传 `false` 会让它在 schema 里找 `parameters` / `function` 这些键，一个都找不到 —— 六个 `pattern` 测试全挂。上游的 `collectPatterns` 是「先定位 tools[i].parameters，再从那里往下」，本地这三条路径已经完成了定位那一步，所以递归只需要一种模式：**给我一个 schema，我在里面找 pattern**。改成一参版本后 222 全绿。
+
+```rust
+fn unicode_null_escape(pat: &str) -> String
+```
+
+按 `Vec<char>` 走，`i` 为游标：
+
+- 当前字符不是 `\`，或者已是最后一个字符 → 原样 push，`i += 1`；
+- 是 `\` 且后面还有字符 `next`：
+  - `next == '0'` 且（`i + 2` 已到末尾 **或** 后面那个字符不是 ASCII 数字）→ push `"\\u0000"`；
+  - 否则 → push `'\\'` 与 `next` 两个字符（`\012` 这种八进制转义、`\\` 这种成对反斜杠都走这条）；
+  - `i += 2`。
+
+`\0` 后跟数字在 ECMAScript 里是**八进制转义**（`\012` 是换行），不是空字符；把它们改成 `\u0000` 会改变正则的含义。这正是上游 `unicodeNullEscape` 的那条判断，也是本地 `an_octal_escape_and_a_doubled_backslash_are_left_alone` 钉住的东西。
+
+`[a-z\0]` 这种字符类里的 `\0` 同样处理（测试 `a_bare_null_escape_in_the_middle_of_a_class_is_fixed`）—— 转义在字符类内外含义一致。
+
+#### 4.266.5 `SUBSCHEMA_KEYS` 加了 `contentSchema`
+
+`contentSchema` 是 JSON Schema 里 `type: "content"`（附在 `contentMediaType` 旁边）携带的子 schema，位置和其它「值是 schema」的关键字一样。§4.263 的 `fill_required` 与本节 `fix_patterns` 共用这张表，所以两处同时获得这条递归面。
+
+| 表 | 数量变化 | 副作用 |
+|---|---|---|
+| `SUBSCHEMA_KEYS` | 15 → **16**（`contentSchema` 落在 `additionalProperties` 与 `unevaluatedItems` 之间，保持字母序） | §4.263 `fill_required` 也会进 `contentSchema` 补 `required: []`；这是正确的（那里也是 object 节点） |
+| `SUBSCHEMA_MAP_KEYS` | 5 → 5（不变） | 无 |
+
+没有 `contentSchema` 的 schema 一个字节都不多写（`get_mut` 返回 `None` 就跳过），所以这条扩充对既有的 §4.263 测试零影响（208 → 208 那 10 个测试仍全绿）。
+
+#### 4.266.6 接入点与出口分发
+
+`crates/gw-api/src/relay.rs` 的 `normalize_wire_payload` 的 `Wire::Chat` 分支最末：
+
+```rust
+if asked_model.as_deref().is_some_and(chat::grok_model) && chat::without_stop(&mut v) { ... §4.264 }
+// §4.266：DeepSeek 的 Chat API 只认 max_tokens、不认 max_completion_tokens（收到
+// 后者当没看见，按默认长度回），它的 schema 校验器也用不了正则里的 \0。这里只在
+// 模型名看得出是 DeepSeek 家的时候改：把 max_completion_tokens 改名成 max_tokens、
+// 把工具 pattern 里的 \0 写成 \u0000（同为语义等价）。没有相关字段的请求逐字节不动。
+if asked_model
+    .as_deref()
+    .is_some_and(chat::deepseek_model)
+{
+    if chat::deepseek_token_field(&mut v) {
+        tracing::info!("已把 Chat 请求里的 max_completion_tokens 改名成 max_tokens（§4.266）");
+    }
+    if chat::deepseek_pattern_nulls(&mut v) {
+        tracing::info!("已把 Chat 请求里工具 schema 的 pattern \\0 写成 \\u0000（§4.266）");
+    }
+}
+Ok(v)
+```
+
+**为什么排在最后**：`asked_model` 是 §4.255 处算好的局部值（`v["model"]` 再退 `model_hint`），放在最后能保证前面每一步（尤其 §4.254 的 `developer_as_system`、§4.265 的 `lift_message_tools`）都完成后再判，门控读到的一定是最终模型名。两条调用**共用一个门控**，避免出现「token 改了、pattern 没改」的半状态。
+
+**为什么必须在这一层**：`relay_any` 后面那段重编码（插 `model`、`extra_body_for`）会被 `cap_body` 缓存命中绕过；`normalize_wire_payload` 在任何缓存/重编码之前对 `Value` 生效。
+
+**覆盖范围**：凡经 `normalize_wire_payload(Wire::Chat, …)` 的入口（`chat_completions` / `global_chat` / `responses` / `messages` / `legacy_completions` / `gemini`）都被覆盖 —— 后四个入口的请求体先被转成 Chat 形状，所以 `max_completion_tokens` 与工具 pattern 同样管得住。**不经过**的 `relay_passthrough*` 原样转发路径不享受本条。
+
+#### 4.266.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0
+cargo test --workspace                                         RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 222（208 + 14），0 failed
+cargo clippy -p gw-protocol -p gw-api --all-targets             CLIPPY_DONE（新代码零 warning，无 error）
+rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
+```
+
+14 个单测（追加在 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_deepseek_body_gets_its_token_field_renamed` | `max_completion_tokens: 8192` → `max_tokens: 8192`，旧键消失，`model` 留着；再跑 false 不变 |
+| `a_body_that_already_has_max_tokens_is_left_alone` | 两个键都在 → false 且不变 |
+| `a_token_field_body_without_either_key_is_left_alone` | 无键、数组体 → false 不变 |
+| `a_zero_or_null_token_field_still_moves` | `0` 与 `null` 都照搬 |
+| `a_pattern_null_escape_becomes_a_unicode_one` | `a\0b` → `a\u0000b`；再跑 false 不变 |
+| `an_octal_escape_and_a_doubled_backslash_are_left_alone` | `\012` 与 `\\0` 都不动 |
+| `a_trailing_octal_zero_at_the_end_is_an_empty_char` | 末尾的 `\0`（后面没有字符）算空字符，改 |
+| `every_schema_shape_a_pattern_can_hide_in_is_fixed` | 平铺 `parameters` / `input_schema` / `function.parameters` 三条路径都改 |
+| `patterns_nested_under_subschema_keywords_are_fixed_too` | `items`、`oneOf[]`、`anyOf[]`、`contentSchema`、`$defs` 里的 pattern 都改 |
+| `non_string_or_absent_patterns_are_left_alone` | 数字 pattern、无 pattern、干净 pattern → false 不变 |
+| `bodies_without_tools_are_left_alone_for_patterns` | 无 tools / `tools:"none"` / 数组体 / `tools: []` 全 false |
+| `other_fields_of_a_tool_survive_the_pattern_fix` | `description` / `strict` / `additionalProperties` / 属性自己的 `description` 都留着 |
+| `only_deepseek_models_ask_for_the_token_and_pattern_fixes` | 5 个真名（含中继前缀与大写）true；`my-deepseek-clone` / gpt / claude / mistral / grok / 空 / `deep` false |
+| `a_bare_null_escape_in_the_middle_of_a_class_is_fixed` | `[a-z\0]` → `[a-z\u0000]` |
+
+改动文件清单（2 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/chat.rs` | LF | **201834 → 217150 B / 5087 → 5491 行**：新增 `deepseek_model` / `deepseek_token_field` / `deepseek_pattern_nulls` / `fix_patterns` / `unicode_null_escape` + 14 测；`SUBSCHEMA_KEYS` 15 → 16；已 rustfmt |
+| `crates/gw-api/src/relay.rs` | LF | **115413 → 116409 B / 2600 → 2615 行**：Chat 分支最末加 4 行中文注释 + 一个门控内的两次调用 |
+
+#### 4.266.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（六条）：
+
+1. **已有 `max_tokens` 不动**：`contains_key` 为真直接 `false`，两个键都原样留着。
+2. **没有 `max_completion_tokens` 不动**：`remove` 返回 `None` 即 `false`，不写任何字段。
+3. **pattern 干净不动**：`unicode_null_escape` 的结果与原串比较，相同就不 `insert`。
+4. **非字符串 pattern 不动**：`Some(Value::String(..))` 才进改写分支，`pattern: 3` 之类原样留着。
+5. **没有 `tools` / `tools` 不是数组不动**：`as_object_mut` 与 `Value::Array` 匹配失败即 `false`。
+6. **非 DeepSeek 模型不动**：`is_some_and(chat::deepseek_model)` 为 false 时两条调用都不执行。
+
+**已知取舍**（四项）：
+
+- **门控比上游窄**：上游还有「这个上游就是 `api.deepseek.com`」的三条分支（vendor preset / base host / vendor host），本地只有模型名一条。好处是一个纯模型名的判断不会误伤自建的兼容服务；坏处是「自建服务给 DeepSeek 模型起了别的名字」时不会被改。真正的补救点在 `Group` 配置加厂商 preset 层，不在这一层。
+- **`Value` 层改，不做字节级 splice**：上游保证「其余字节一字不改、前缀缓存不失效」。本地 `serde_json` 会重新序列化整棵树，键序保持（`Map` 默认保插入序），数字表示保持（`Number` 存原文），但**空白与转义形式**可能与请求原文不同。实际上 `normalize_wire_payload` 的返回值本来就要被重编码一次（插 `model`、`extra_body_for`），所以这一层再谈「逐字节」没有意义 —— 真正逐字节的保证在「不命中就返回原 `Value`」这一条上，那条是严的。
+- **`\0` 后跟数字整对保留**：`\012` 是八进制转义，改成 `\u0000` 会把「换行」变成「空字符」。代价是「真的想表达空字符 + 数字 1 2」的 pattern（写成 `\0` 紧跟 `12`）不会被修，仍然被 DeepSeek 拒 —— 但这种 pattern 在 ECMAScript 里本来就歧义，写的人应当写 `\u0000` 或 `\x00`。
+- **只覆盖 `normalize_wire_payload` 的 Chat 分支**：`relay_passthrough*` 原样转发路径不改 body。
+
+与同族的接续：§4.260 删 `strict: false`、§4.263 补 `required: []`、§4.264 删 Grok 不收的 `stop`、本节改 `max_completion_tokens` 与 `\0` —— 四节都是「上游挑剔某个形状、而客户端按 OpenAI 形状发」这一类，全部在 `normalize_wire_payload` 的 `Wire::Chat` 分支，同一份「没命中就逐字节不动」的纪律。§4.263 与本节还共用 `SUBSCHEMA_KEYS` / `SUBSCHEMA_MAP_KEYS` 两张表，本节给前者补了 `contentSchema`。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
