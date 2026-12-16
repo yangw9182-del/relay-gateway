@@ -257,6 +257,40 @@ function useGridStyles() {
   box-shadow: 0 10px 24px rgb(0 0 0 / 0.12);
   transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 220ms ease;
 }
+/* —— 省电 / 关动效时，栅格这一层的过渡全部停掉 ——
+   本段 CSS 里原先只有「入场动画」做了四态守护（html[data-power-save='1']
+   .rg-dash .react-grid-item { animation: none }），**transition 一个都没管**。
+   于是省电模式下：缩放时右上角那个「3 × 5」气泡照样 140ms 淡入淡出、松手后
+   卡片照样 220ms 淡出重阴影、邻居重排照样 180ms 补间 —— 三处全在合成线程上
+   跑，正是省电模式该省掉的东西。
+
+   为什么「减少动效」没这问题：index.css L316-357 有一条 * 加 !important 的
+   全局兜底，把 transition-duration 压到 0.001ms；但它只挂在
+   data-reduce-motion='1' 和系统 prefers-reduced-motion 上，省电与关动效
+   这两态走的是散落的组件级 animation: none，覆盖不到 transition。
+
+   语义上也该一致：省电是「我只要省电」的更强诉求，没道理比「减少动效」保留
+   更多过渡。两者在这里收敛到同一结果。
+
+   选择器特异性按 §4.147 的教训办（index.css L2568-2576）：基础规则
+   .rg-dash .react-grid-item 是 (0,2,0)、.rg-dash .react-grid-item.rg-settled
+   是 (0,3,0)、.rg-size-bubble 是 (0,1,0)，这里逐条加上 html[data-...='1']
+   前缀各抬一档（(1,3,0) / (1,4,0) / (1,2,0)），不会输。
+   只改时长，不改任何几何与终态：气泡该出现时还是出现（只是不再淡入淡出）、
+   松手后阴影还是会消失（只是当场消失）、邻居还是会落到最终位置（只是不补间）。
+   本段 CSS 在 TS 模板字符串里，注释中不能出现反引号。 */
+html[data-power-save='1'] .rg-size-bubble,
+html[data-fx='off'] .rg-size-bubble {
+  transition: none;
+}
+html[data-power-save='1'] .rg-dash .react-grid-item.rg-settled,
+html[data-fx='off'] .rg-dash .react-grid-item.rg-settled {
+  transition: none;
+}
+html[data-power-save='1'] .rg-dash .react-grid-item,
+html[data-fx='off'] .rg-dash .react-grid-item {
+  transition: none;
+}
 /* 悬停时把卡片抬到邻居之上：hoverLift 会向上位移 4px 并投一层大阴影，
    如果没有 z-index，下面那个兄弟节点会把阴影和位移压住。
    这条必须写在拖拽/缩放规则**之前**，让 z-index 30/31 在同样优先级下后置覆盖。 */
