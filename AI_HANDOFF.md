@@ -30894,6 +30894,278 @@ chkbt.py                                     css block lines 77..1107 / issues 0
 
 ---
 
+### 4.239 magpie 单请求字节上限拟合（body_cap）分层移植 —— 拒绝识别 + 上限记忆 + 历史图像剔除 + 413 收口，无上限时零行为变化
+
+#### 4.239.1 本轮范围与结论
+
+上游 magpie（pin `7eb2342`，`internal/gateway/body_cap.go`，462 行 / 17548 B）处理的是这样一个死锁：
+
+> Codex 每一轮都会把整段对话重发一遍，截图以 base64 内联在历史里；压缩（compaction）请求本身又是整段对话。一旦某轮的请求体突破了厂商的单请求字节上限（Command Code 报 `Request body is 40.1 MB, over the 32 MB limit for one request (33554432 bytes)`、Anthropic 报 `request_too_large`、DeepSeek 报 413），**之后每一轮都被同一个上限拒绝**：压缩也超限，所以既压不下去也继续不了。
+
+magpie 的解法不是「截断对话」，而是**只把历史里最老的图像整块换成一行中性说明**，其余字节一个不动；最新一条用户消息里的图像、所有文本与工具输出全部保留。拟合目标不是刚好卡在上限，而是上限的 3/4，给后面几轮的增长留出空间。仍压不下去时，**主动改写成 HTTP 413 + `request_too_large`**——因为 Codex 把 413 当压缩信号，会改问文本摘要，会话因此能自己走出来。
+
+本轮按「契约 + 常量 + 适配器 + 门禁对拍」四层把它移植进 `gw-runtime`，并接到 `gw-api` 的 relay 热路径：
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-runtime/src/bodycap.rs`（新文件，rustfmt 后 833 行 / 29609 B）：`Shape`、`byte_cap_refusal`、`page_over_size`、`stated_cap`、`BodyCaps`、`image_replacement`、`collect_images`、`count_images`、`without_old_images`、自带最小 JSON 区间扫描器 |
+| 常量 | `PAGE_CAP_LEAST = 4 MiB`、`IMAGE_LEAST = 1 KiB`、`MAX_DEPTH = 6`、`REFIT_ROUNDS = 3`、`cap_room(n) = n/4*3`、`cap_near(n) = n/10*9`，与 magpie `pageCapLeast` / `capRoom` / `capNear` 同口径 |
+| 适配器 | `UpstreamOutcome::Fail` 新增 `raw: Option<Bytes>`（原始错误体）；`Ctx` 新增 `body_caps: Arc<BodyCaps>`；`relay.rs` 新增 `body_shape` / `within_cap` / `body_cap_error` 三函数 + 请求期拟合 + 拒绝后 refit 循环 |
+| 门禁对拍 | `bodycap.rs` 13 个单测（`cargo test -p gw-runtime --lib bodycap` → 13 passed） |
+
+**默认不漂移**：没有已知上限、也没收到字节上限拒绝时，`within_cap` 立刻原样返回（`n == 0` 首次判断就退出），`Fail` 分支里的 bodycap 块整段不触发。也就是说，**任何站点在被字节上限拒绝过一次之前，行为与 v0.2.135 完全一致**；图像剔除只在「这个站确实拒绝过、我知道它吃不下」时才发生。
+
+#### 4.239.2 契约：`Shape` / `byte_cap_refusal` / `page_over_size` / `stated_cap`
+
+`crates/gw-runtime/src/bodycap.rs` 的公开 API：
+
+```rust
+pub const PAGE_CAP_LEAST: usize = 4 << 20;
+pub const IMAGE_LEFT_OUT: &str =
+    "[An earlier image was left out here to keep this request under its size limit.]";
+pub const IMAGE_LEAST: usize = 1 << 10;
+pub const MAX_DEPTH: usize = 6;
+pub const REFIT_ROUNDS: usize = 3;
+pub const CODEX_COMPACT_PROMPT: &str = "You are performing a CONTEXT CHECKPOINT COMPACTION.";
+
+pub fn cap_room(n: usize) -> usize;   // n / 4 * 3
+pub fn cap_near(n: usize) -> usize;   // n / 10 * 9
+
+pub enum Shape { Chat, Responses, Anthropic, Gemini }
+impl Shape { pub fn history_key(self) -> &'static str; }  // messages / input / contents
+
+pub fn byte_cap_refusal(status: u16, err_body: &[u8], too_long: bool) -> bool;
+pub fn page_over_size(status: u16, err_body: &[u8], sent: usize) -> bool;
+pub fn stated_cap(err_body: &[u8], sent: usize) -> usize;
+
+pub struct BodyCaps { /* parking_lot::Mutex<HashMap<String, usize>> */ }
+impl BodyCaps {
+    pub fn of(&self, id: &str) -> usize;          // 0 = 还不知道
+    pub fn learn(&self, id: &str, n: usize) -> usize;  // 保留更小的值
+}
+
+pub fn mb(n: usize) -> String;    // 8.2 MB / 32 MB
+
+pub struct CapImage { pub at: usize, pub end: usize, pub with: String }
+
+pub fn image_replacement(shape: Shape, part: &Value, said: &str) -> Option<String>;
+pub fn collect_images(shape: Shape, body: &[u8], least: usize, all: bool, said: &str) -> Vec<CapImage>;
+pub fn count_images(shape: Shape, body: &[u8]) -> usize;
+pub fn without_old_images(shape: Shape, body: &[u8], most: usize) -> (Vec<u8>, usize, bool);
+```
+
+三条拒绝识别规则，与上游逐条对齐：
+
+- **`byte_cap_refusal`**：`status < 400`（成功）、`401`（鉴权）、`403`（第三方应用/权限）、`429`（限流）一律**不算**——这些都不是「你的请求太大」。`too_long` 为真也不算（那是模型上下文窗口满，与字节上限是两码事，由调用方判断）。其余情况：`413` 一定算，其它状态码看报文里有没有 `body_cap_words()` 那套措辞（`request body is too large` / `payload too large` / `entity too large` / `request_too_large` / `maximum allowed number of bytes` / `limit for one request` / `max request size exceeded` 等 14 组分支，与上游正则逐字一致）。
+- **`page_over_size`**：这是「**反代**用 HTML 页面拒绝了大请求」的识别。事故原型：某 OpenAI 兼容 DeepSeek 反代对一个 8.2 MB 的 Claude Code turn 直接回 nginx 502 页，Claude Code 连重发 9 次、每次 `--resume` 都撞同一面墙。规则是三条同时满足：请求体 ≥ `PAGE_CAP_LEAST`（4 MiB）、状态码 ∈ {413, 500, 502, 503, 504, 520..=524}、报文确实是网页（`trim_start()` 后以 `<!doctype` / `<html` 开头，或含 `<html`）。**空 body 不算**——上游掉线时分片对大请求也回空，若当成「太大」会让 Codex 去压缩一个根本没超限的会话（上游 #9084 就是这么踩的）；小请求撞页也不算，那是反代自己的故障，重发只会更糟。
+- **`stated_cap`**：从报文里读「一次最多收多少字节」。用 `(?i)(\d+(?:\.\d+)?)\s*(bytes|b|kb|kib|mb|mib|gb|gib)\b` 扫全部匹配，单位按 2 的幂（1 MB = 2^20，所以 `32 MB (33554432 bytes)` 两边算出来一致），**只认比 `sent` 小、且不小于 1 KiB 的数**（报文里常把 body 自身大小与上限并列写出，body 自身不小于 sent 因此天然被排除；几百字节的数字不是请求上限），取其中最小值。`0` 表示报文没写数字。
+
+`BodyCaps` 是进程级记忆，`learn` **保留更小的值**（上限不会自己变大；变大的那次通常是报文里带了别的数字），`0` 表示未知。它不落盘——重启后重新学一次即可，代价只是最多多撞一次上限。
+
+#### 4.239.3 图像剔除：字节保真 + 最新用户消息保护
+
+这是本轮最需要小心的地方。上游用 gjson 的 `Result.Index` / `Result.Raw` 拿到原文字节偏移，直接做字节切片替换；Rust 侧没有等价物，如果改成「解析成 `Value` → 修改 → 重新序列化」，key 顺序、空白、数字字面量全都会变，不但 diff 巨大，还会把上游的 prompt cache 全打掉（缓存键是按字节算的）。
+
+所以 `bodycap.rs` 自带一个**最小 JSON 区间扫描器**（约 120 行）：`scan_value` / `scan_string` / `arr_items` / `obj_members` / `history_region`，只做一件事——给出每个值在原始字节里的 `(start, end)`。它正确处理字符串里的 `\\` 与 `"`（`scanner_survives_braces_inside_strings` 这个测试就是拿 `"a {\"nested\": [1,2]} b"` 打它），因此字符串里的大括号不会打乱深度计数。
+
+`without_old_images(shape, body, most)` 的算法：
+
+1. `body.len() <= most` → 原样返回 `(body, 0, true)`。
+2. `collect_images(..)` 取全部可剔除的历史图像（最老在前）。
+3. `need = body.len() - most`，从最老的开始把 `(end - at) - with.len()` 逐张累减，直到 `need <= 0`；仍 `need > 0` → `(body, 0, false)`（图像不够多，压不下去）。
+4. 拼接：依次 `body[last..im.at] + im.with`，最后补 `body[last..]`。**除了被替换的那几块，其余字节一个不变**——测试 `without_old_images_rewrites_only_the_image` 用 `out.starts_with(&body[..first.at])` 与 `out.ends_with(&body[first.end..])` 双向断言了这一点。
+
+`collect_images` 里的三个保护：
+
+- **最新一条用户消息的图像不动**（`latest_user_index`）。从后往前找，`role == "user"`；`Shape::Responses` 还要求 `type` 不存在或为 `"message"`（Responses 的 `input` 里混着 `function_call` 等非消息条目）。内容是数组时，全是 `tool_result` / `functionResponse` / `function_response` 的消息不算「用户自己写的」（那是工具回灌），`own` 保持假、继续往前找。整条内容 `trim()` 后以 `CODEX_COMPACT_PROMPT` 开头的也不算（那是压缩请求，不是用户的话）。
+- **小于 1 KiB 的不管**（`IMAGE_LEAST`）：1 KiB 以下的多半是链接或占位符，剔了不省空间还丢信息。
+- **命中图像就不再往下钻**：图像的 `image_url.url` 里就是几百 KB 的 base64，继续递归既没意义也慢。深度上限 `MAX_DEPTH = 6`（从数组元素自身算 0 层），超出直接返回；另有一个 `looks_like_image_object` 的字节预筛（原文里根本没有 `image` / `inlineData` / `inline_data` 就不解析），把绝大多数普通对象挡在 `serde_json::from_slice` 之前。
+
+替换串与上游输出逐字节一致（`image_replacement`）：`said` 先过 `serde_json::to_string` 变成带引号的 JSON 字符串，再拼成紧凑无空格的 part 对象——Responses 用 `{"type":"input_text","text":…}`，Chat 用 `{"type":"text","text":…}`，Anthropic 用 `{"type":"text","text":…}`，Gemini 用 `{"text":…}`。Gemini 的判定是 `inlineData` / `inline_data` 是对象且 `mimeType` / `mime_type` 以 `image/` 开头（所以 `application/pdf` 不会被当成图像剔掉，测试里专门断言了这条）。
+
+#### 4.239.4 适配器一：`UpstreamOutcome::Fail` 带上原始错误体
+
+`byte_cap_refusal` 与 `stated_cap` 都要读**原始错误字节**，但 `crates/gw-runtime/src/upstream.rs` 原来只把非 2xx 的正文压成人读字符串 `detail`（`truncate_chars(text.trim(), 300)`）就丢掉了。所以 `Fail` 加了一个字段：
+
+```rust
+    Fail {
+        kind: ErrKind,
+        status: u16,
+        detail: String,
+        ms: u64,
+        retry_after: Option<u64>,
+        /// 非 2xx 时的原始错误体（限 64 KiB）。
+        raw: Option<Bytes>,
+    },
+```
+
+只有「非 2xx」那一处构造点填 `raw: Some(body)`（`body` 本来就是 `read_limited(resp, 64 * 1024)` 读出来的 `Bytes`，直接移动，不复制）；其余 10 处（密钥非法、首字节超时、连接失败、流式空响应、流式假成功、流内错误、非流式假成功、非流式非法 JSON、200 但带错误体、200 但空内容）一律 `raw: None`——它们没有「上游拒绝了这个体积」的语义。全仓只有两处 match 这个枚举（`relay.rs` 的 `Fail` 分支与一处带 `..` 的 `matches!`，`probe.rs` 那处也带 `..`），因此新增字段的波及面是一处。
+
+#### 4.239.5 适配器二：`relay.rs` 的请求期拟合 `within_cap`
+
+`Ctx` 新增 `pub body_caps: Arc<gw_runtime::bodycap::BodyCaps>`（`app.rs` 里 `Arc::new(BodyCaps::default())`，与 `mask_stats` 并列）。
+
+`relay.rs` 新增三个函数：
+
+```rust
+fn body_shape(wire: Wire) -> Shape;   // Responses / Anthropic / Gemini / 其余按 Chat
+fn within_cap(ctx: &Ctx, id: &str, shape: Shape, body: Bytes) -> Bytes;
+fn body_cap_error(status: u16, id: &str, sent: usize, cap: usize,
+                  shape: Shape, body: &[u8], page: bool) -> Response;
+```
+
+`within_cap` 就是上游 `capFit`：
+
+```rust
+let n = ctx.body_caps.of(id);
+if n == 0 || body.len() <= bodycap::cap_near(n) { return body; }
+let (out, left, ok) = bodycap::without_old_images(shape, &body, bodycap::cap_room(n));
+if !ok || left == 0 { return body; }
+tracing::info!(gid = id, from = body.len(), to = out.len(), left, cap = n,
+    "请求体接近该站的单请求上限，剔除最老的历史图像后发出");
+Bytes::from(out)
+```
+
+两个门槛保证「不白干」：`cap_near(n)`（上限的 9/10）之前**完全不动**，避免了「每轮都在边界上抖」；拟合目标是 `cap_room(n)`（3/4），留出后续几轮的增长余量。
+
+接入点是请求体序列化之后。这里有个细节：`relay.rs` 原来把 `body_obj` 序列化成 `body_bytes` 之后直接移动进 `UpstreamRequest::new`，而 `hedge_eligible(hedge_max_bytes, body_bytes.len())` 与 `body_for_alt = hedge_plan.then(|| body_bytes.clone())` 也在中间读它。所以拟合必须在 `hedge_plan` 之前完成，让长度判断与大包不打双份的策略都看到**实际要发出去的大小**：
+
+```rust
+let body_bytes = within_cap(ctx, &picked.gid, shape, body_bytes);
+// 拒绝后要拿同一份字节重新拟合；Bytes 克隆是引用计数，不复制正文。
+let cap_sent_body = body_bytes.clone();
+```
+
+`cap_sent_body` 是后半段 refit 的基准——它必须等同于「这一次真的发出去的字节」，否则 `stated_cap(err_body, sent)` 里的 `sent` 会把「报文里的上限」误判成「比 body 还大」而丢弃。
+
+#### 4.239.6 适配器三：拒绝后 refit 与 413 收口
+
+`relay_any` 的重试循环外新增三个状态（`pushed_call = false;` 之后）：
+
+```rust
+let shape = body_shape(wire);
+let mut cap_refits = 0usize;            // 本请求已经因为「太大」重发过几轮
+let mut cap_body: Option<Bytes> = None; // 拟合后的字节，跨 loop 迭代带下去
+```
+
+`cap_body` 是关键设计：拟合必须发生在「同一个已经序列化好的 body 上」，不能每轮都从 `obj` 重新序列化（那会把上一轮剔掉的图像又装回来）。所以请求体构造改成「优先吃 `cap_body`」：
+
+```rust
+let body_bytes = match cap_body.take() {
+    Some(b) => b,
+    None => { /* 原路径：obj.clone() + insert model + extra_body_for → serde_json::to_vec */ }
+};
+```
+
+`Fail` 分支里的 bodycap 块插在 `last_kind = kind;` **之前**，与账号惩罚完全隔离：
+
+```rust
+if !matches!(kind, ErrKind::Model) {
+    let sent = cap_sent_body.len();
+    let err_body = raw.as_deref().unwrap_or(&[]);
+    let refusal = bodycap::byte_cap_refusal(status, err_body, false);
+    let page = !refusal && bodycap::page_over_size(status, err_body, sent);
+    if refusal || page {
+        let mut cap = bodycap::stated_cap(err_body, sent);
+        if cap == 0 { cap = bodycap::cap_room(sent); }
+        if page {
+            let known = ctx.body_caps.of(&picked.gid);
+            if known > 0 && known < cap { cap = known; }
+        } else {
+            cap = ctx.body_caps.learn(&picked.gid, cap);
+        }
+        if cap_refits < bodycap::REFIT_ROUNDS {
+            let (fitted, left, ok) =
+                bodycap::without_old_images(shape, &cap_sent_body, bodycap::cap_room(cap));
+            if ok && left > 0 && fitted.len() < sent {
+                cap_refits += 1;
+                tracing::warn!(gid = %picked.gid, status, sent, fitted = fitted.len(),
+                    left, cap, page, "上游按字节数拒绝了这个请求，剔除最老的历史图像后重发");
+                picker::release(&ctx.state, &picked.gid, &picked.acct_name);
+                cap_body = Some(Bytes::from(fitted));
+                continue;
+            }
+        }
+        tracing::warn!(gid = %picked.gid, status, sent, cap, page, refits = cap_refits,
+            "请求体拟合后仍超上限，改为 413 让客户端压缩");
+        picker::release(&ctx.state, &picked.gid, &picked.acct_name);
+        return body_cap_error(status, &picked.gid, sent, cap, shape, &cap_sent_body, page);
+    }
+}
+last_kind = kind;
+```
+
+四条语义要点：
+
+1. **不消耗账号惩罚**。字节上限拒绝**不**调 `picker::report_fail`、**不**走 Retry-After 冷却、**不** `pool.mark_bad(proxy)`——是请求太大，不是号坏了。只调 `picker::release`（与 `pick` 配对的占用计数），然后 `continue`。
+2. **`kind == ErrKind::Model` 直接跳过**。上游 `byteCapRefusal` 先判 `tooLong`（模型窗口满）再判字节；本地 `ErrKind::Model` 正好覆盖那一类，因此整个 bodycap 块不进入——上下文窗口满时剔图像毫无意义，反而会把用户的截图扔掉。
+3. **page 情况不 learn**。HTML 页只能说明「它前面有个反代吃不下」，不能当作这个站自己的上限；这时只借用已有更小的已知值（`known < cap` 才覆盖），不写入新值。非 page 才是站自己说的上限，`learn` 记下来（保留更小值）。这条与上游一致，理由也一致：宁可不记，也别记错，记错会让后续正常请求被无谓剔除图像。
+4. **3 轮上限**。`REFIT_ROUNDS = 3`；每轮必须真的变小（`fitted.len() < sent`）且真的剔了图（`left > 0`）才重发，否则立刻收口——避免在「报文里读不出上限、拟合也省不下」的情况下空转。
+
+收口就是 `body_cap_error`：**HTTP 413** + `{"type":"error","error":{"type":"request_too_large","message":msg}}`，`msg` 形如
+
+```
+<id> refused this request for its bytes (HTTP 413: the request is 40.1 MB,
+over the 32 MB <id> takes in one request, even with its earlier images left
+out; the latest message's images and every text, tool output included, are kept)
+```
+
+`limit` 在已知上限时是 `the 32 MB <id> takes in one request`，未知时退化成 `what <id> takes in one request`；`why` 看历史里是否真的有图（`count_images > 0`）——有图说明「连图像都剔了还是不行」，没图说明「它压根没有早先的图可剔」。page 情况的 `head` 改写成 `… answered an HTML page for this request, as a proxy in front of it does for one larger than it takes`，把「这不是站本身的错」讲清楚。
+
+**为什么要主动给 413**：Codex 把 413 当压缩信号（服务端拒绝 → 触发 `codexCompact` → 摘要请求改用纯文本）。原样把这个站的拒绝透传回去，客户端可能只当成一次普通 5xx 反复重试；而换成一个明确的 413 + `request_too_large`，会话能自己压到文本摘要继续走。这正是上游 `overCap` 存在的唯一理由。
+
+#### 4.239.7 门禁与改动清单
+
+本轮门禁（全部实跑）：
+
+```text
+cargo check --workspace                                   RC=0
+cargo test --workspace                                    RC=0
+    gw-api 55 / gw-core 4 / gw-protocol 34 / 另一 crate 23
+    gw-runtime 75 passed（62 + bodycap 13），0 failed
+cargo test -p gw-runtime --lib bodycap                    13 passed / 0 failed
+rustfmt --edition 2021 crates/gw-runtime/src/bodycap.rs   RC=0
+rustfmt --edition 2021 --check crates/gw-runtime/src/bodycap.rs
+                                                          RC=0
+cargo clippy -p gw-runtime -p gw-api --all-targets        RC=0
+    bodycap.rs / upstream.rs 新代码零 warning
+    （gw-core 3 / gw-runtime 12 / gw-api 23 条全是历史遗留）
+```
+
+`bodycap.rs` 的 13 个单测覆盖：整数口径（`cap_room` / `cap_near`）、上限解析（40 MB 报文里挑出 32 MB、无数字、数字比 sent 大、数字过小）、拒绝识别（413 裸码、400 带辞、422 带 `request_too_large`、401/403/429/200 不算、too_long 不算）、页判定（4 MiB 门槛、空 body、状态码名单、非网页）、`BodyCaps.learn` 保留更小值、四种 wire 形状的替换串、最新用户消息保护、只带 tool_result 的消息不算、Codex 压缩提示词不算、字节保真（前缀/后缀双向断言）、1 KiB 门槛、字符串内大括号不打乱扫描、Gemini 与 Responses 形状。
+
+clippy 在本轮抓出并修掉三个真问题：
+
+- `relay.rs` 的 `within_cap` 里写成 `if n <= 0`——`n` 是 `usize`，`<= 0` 恒等，clippy `absurd_extreme_comparisons` 是 deny 级，直接编译失败。改成 `n == 0`。
+- `upstream.rs` 里 `raw: Some(Bytes::from(body))`——`body` 本来就是 `Bytes`（`read_limited` 返回它），`useless_conversion`。改成 `raw: Some(body)`。
+- `bodycap.rs` 的 `stated_cap` 里 `if !(f > 0.0)` 触发 `neg_cmp_op_on_partial_ord`。改成 `if !f.is_finite() || f <= 0.0 { continue; }`，顺带把 NaN / Inf 也挡掉（语义比原来更强）。
+
+改动文件清单（5 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-runtime/src/bodycap.rs` | LF | **新增** 833 行 / 29609 B：契约 + 常量 + 扫描器 + 13 单测 |
+| `crates/gw-runtime/src/lib.rs` | CRLF | `pub mod bodycap;` 按字母序插在 `bun_host` 之前（+2 行） |
+| `crates/gw-runtime/src/upstream.rs` | CRLF | `Fail` 加 `raw: Option<Bytes>`；1 处填 `Some`、10 处填 `None`（41+/1−） |
+| `crates/gw-api/src/app.rs` | CRLF | `Ctx.body_caps` 字段 + `Arc::new(BodyCaps::default())`（+9 行） |
+| `crates/gw-api/src/relay.rs` | LF | import + `body_shape` / `within_cap` / `body_cap_error` + loop 外三状态 + body 构造改吃 `cap_body` + `Fail` 分支 bodycap 块（190+/20−） |
+
+#### 4.239.8 默认不漂移的边界与已知取舍
+
+**零介入条件**（升级后老用户完全看不出差别）：
+
+- `BodyCaps` 进程内初始为空，`of()` 返回 0 → `within_cap` 第一行就返回原 body，**不做任何解析**（连 `without_old_images` 都不调）。
+- `Fail` 分支的 bodycap 块先判 `byte_cap_refusal` 与 `page_over_size`；没收到字节上限拒绝就整段不进，`last_kind` / `report_fail` / 冷却 / `mark_bad` 全部走原路径。
+- `kind == ErrKind::Model` 时块被整体跳过——上下文窗口满的处理与 v0.2.135 一模一样。
+
+**已知取舍**（有意为之，写在这里免得下次误改）：
+
+1. **`sent` 的来源**：本地用 `cap_sent_body.len()`（实际发出去的字节），上游用 `capSent(...)`（还要叠加 `codexImagesFit` 的一次预拟合）。本地没有 `codexImagesFit` 那层，所以直接用实发字节；结论方向一致（`stated_cap` 只接受 `< sent` 的数），差异只可能让上限判断更保守一点。
+2. **重发时可能换号**：`continue` 会让外层重新 `pick`。上游是「同一个 provider 再发一次」，本地是多账号池，重发落回同号并非必然。这对上限学习影响有限——`BodyCaps` 的键是 `gid`（站），同一站的不同账号共用同一条上限记忆，正好匹配「上限属于站点」的事实。代价是重发可能花一次别的账号的额度，换来的是一条能自己走出来的会话。
+3. **不落盘**：`BodyCaps` 只在进程内，重启后重新学。落盘会让「反代临时抽风报的错」被永久记住，风险大于收益。
+4. **`too_long` 恒传 `false`**：`byte_cap_refusal(status, err_body, false)` 之所以恒为假，是因为它**外层已经**用 `!matches!(kind, ErrKind::Model)` 挡掉了窗口满那一类。保留这个形参是为了与上游签名同构、也为了将来真需要更细的窗口判定时不用改调用点。
+5. **JSON 扫描器不追求通用**：它只保证「在合法 JSON 上给出正确的值区间」，不做 schema 校验、不处理 `NaN`/`Infinity` 这类非法字面量。输入是本地刚序列化出来的 body，合法性有保证；真遇到解析失败时 `collect_images` 返回空 vec，`without_old_images` 退回 `(body, 0, false)`，行为等价于「没有可剔的图」，不会 panic。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
