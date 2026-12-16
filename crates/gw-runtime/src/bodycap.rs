@@ -300,10 +300,18 @@ pub fn count_images(shape: Shape, body: &[u8]) -> usize {
 /// 返回 `(新字节, 剔除张数, 是否成功)`。压不下来（图像不够多）时原样返回、`ok`
 /// 为假——调用方据此决定是继续重发还是直接报错。
 pub fn without_old_images(shape: Shape, body: &[u8], most: usize) -> (Vec<u8>, usize, bool) {
+    without_images(shape, body, most, false)
+}
+
+/// 同 [`without_old_images`]，但 `all` 为真时连**最新一条用户消息**里的图像也剔。
+///
+/// 压缩请求（把整段对话缩成文字摘要）用它：截图对摘要没有信息增益，却最容易
+/// 撑爆单请求上限。
+pub fn without_images(shape: Shape, body: &[u8], most: usize, all: bool) -> (Vec<u8>, usize, bool) {
     if body.len() <= most {
         return (body.to_vec(), 0, true);
     }
-    let imgs = collect_images(shape, body, IMAGE_LEAST, false, IMAGE_LEFT_OUT);
+    let imgs = collect_images(shape, body, IMAGE_LEAST, all, IMAGE_LEFT_OUT);
     let mut need = body.len() - most;
     let mut n = 0;
     while n < imgs.len() && need > 0 {
@@ -779,6 +787,25 @@ mod tests {
         let (_, left2, ok2) = without_old_images(Shape::Chat, &out, out.len() - (1 << 10));
         assert!(!ok2);
         assert_eq!(left2, 0);
+    }
+
+    #[test]
+    fn without_images_all_also_drops_the_latest_user_image() {
+        let body = chat_body();
+        // all=true 时两张图都在候选里：要求省下 3 KB，一张约 2 KB 不够，必须两张都剔
+        let most = body.len() - 3000;
+        let (out, left, ok) = without_images(Shape::Chat, &body, most, true);
+        assert!(ok);
+        assert_eq!(left, 2);
+        assert!(out.len() <= most);
+        let text = String::from_utf8_lossy(&out);
+        assert_eq!(text.matches(&"A".repeat(2048)).count(), 0);
+        assert!(text.contains("and now?"));
+        // 旧入口不受影响：只有最老的一张可剔，省不下 3 KB → 原样返回、ok=false
+        let (old, left_old, ok_old) = without_old_images(Shape::Chat, &body, most);
+        assert!(!ok_old);
+        assert_eq!(left_old, 0);
+        assert_eq!(old, body);
     }
 
     #[test]

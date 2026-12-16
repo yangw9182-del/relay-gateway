@@ -54,8 +54,9 @@ fn ledger_extra(
     status: u16,
     hedge_winner: bool,
     finish_reason: &str,
+    purpose: &str,
 ) -> Value {
-    serde_json::json!({
+    let mut v = serde_json::json!({
         "req_model": req_model,
         "real_model": real_model,
         "client_key": client_key,
@@ -67,7 +68,12 @@ fn ledger_extra(
         "status": status,
         "hedge": hedge_winner,
         "finish_reason": finish_reason,
-    })
+    });
+    // §4.241：只在识别出压缩请求时加这个字段，普通对话的 extra 逐字节不变。
+    if !purpose.is_empty() {
+        v["purpose"] = json!(purpose);
+    }
+    v
 }
 
 /// 从请求头取 Bearer（同时兼容 Anthropic `x-api-key` 与 Gemini `x-goog-api-key`）。
@@ -116,18 +122,22 @@ fn body_shape(wire: Wire) -> Shape {
 
 /// 请求期拟合：这个站的一次上限已知、且本请求已到上限的 9/10 时，把最老的
 /// **历史**图像换成一行说明。没有已知上限时原样返回（零行为变化）。
-fn within_cap(ctx: &Ctx, id: &str, shape: Shape, body: Bytes) -> Bytes {
+///
+/// `compact` 为真时（§4.241 识别出的压缩请求）连最新一条用户消息里的图像也剔：
+/// 压缩请求的产物是一段文字摘要，截图为它贡献不了信息，却是最容易撑爆单请求
+/// 上限的那一块。
+fn within_cap(ctx: &Ctx, id: &str, shape: Shape, body: Bytes, compact: bool) -> Bytes {
     let n = ctx.body_caps.of(id);
     if n == 0 || body.len() <= bodycap::cap_near(n) {
         return body;
     }
-    let (out, left, ok) = bodycap::without_old_images(shape, &body, bodycap::cap_room(n));
+    let (out, left, ok) = bodycap::without_images(shape, &body, bodycap::cap_room(n), compact);
     if !ok || left == 0 {
         return body;
     }
     tracing::info!(
-        gid = %id, from = body.len(), to = out.len(), left, cap = n,
-        "请求体接近该站的单请求上限，剔除最老的历史图像后发出"
+        gid = %id, from = body.len(), to = out.len(), left, cap = n, compact,
+        "请求体接近该站的单请求上限，剔除历史图像后发出"
     );
     Bytes::from(out)
 }
@@ -633,6 +643,15 @@ pub async fn relay_any(
     } else {
         None
     };
+    // §4.241：这条请求是不是某个 agent 的「压缩（compaction）」请求。只认各家
+    // 写死的开场白（system 前 2 KiB / 最后一条 user 消息），命中才有下游行为变化。
+    let compact = gw_runtime::compact::compacting(&payload);
+    let purpose = if compact {
+        gw_runtime::compact::KIND_COMPACT
+    } else {
+        ""
+    };
+
     let Some(obj) = payload.as_object_mut() else {
         return wire_error(wire, StatusCode::BAD_REQUEST, "invalid_request_error", "请求体必须是 JSON 对象");
     };
@@ -1067,6 +1086,7 @@ pub async fn relay_any(
                             200,
                             false,
                             "",
+                            purpose,
                         )),
                     });
                     if stream {
@@ -1189,7 +1209,7 @@ pub async fn relay_any(
                 }
             }
         };
-        let body_bytes = within_cap(ctx, &picked.gid, shape, body_bytes);
+        let body_bytes = within_cap(ctx, &picked.gid, shape, body_bytes, compact);
         // 拒绝后要拿同一份字节重新拟合，`Bytes` 克隆是引用计数，不复制正文。
         let cap_sent_body = body_bytes.clone();
 
@@ -1533,6 +1553,7 @@ pub async fn relay_any(
                         status,
                         hedge_used,
                         finish_reason,
+                        purpose,
                     )),
                 });
                 picker::release(&ctx.state, &picked.gid, &picked.acct_name);
@@ -1697,6 +1718,7 @@ pub async fn relay_any(
                         200,
                         hedge_used,
                         "",
+                        purpose,
                     )),
                 });
                 ctx.state.req_ok.fetch_add(1, Ordering::Relaxed);

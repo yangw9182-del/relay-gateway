@@ -9,6 +9,7 @@ pub mod bun_host;
 pub mod caps;
 pub mod checkin;
 pub mod cli_bridge;
+pub mod compact;
 pub mod extra_providers;
 pub mod harness_sanitize;
 pub mod local_proxy;
