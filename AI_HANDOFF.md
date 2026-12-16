@@ -29419,6 +29419,233 @@ npm run build      9.18s
 
 验收后 `rg.dashboard.v5` 已从 `rg.dash.bak.tmp` 还原（4795 B，`instances` 14 项），临时键与探针 `<style id="rg-hv">` 均已清除，页面回到 `graphite` / 无 `dark` / `glass=0` / `fx=on` / `ps=0` / `rm=0` / `hidden=0`，`.fx-spring` 归零。
 
+### 4.232 缩放松手后那层重阴影从未淡出过 —— `.rg-settled` 排在了 `transition: none` 前面
+
+上一节修了悬停缩放的四态门控，这一节检查栅格缩放本身的观感。用户原话里的「有些模块缩小放大，看着很别扭」，几何层面其实是干净的（下文 4.232.6 的 delta 全 0 就是证据），真正别扭的是**松手那一帧**：缩放中卡片带着一层 18% 的重阴影和 accent 描边，一松手全部消失，中间没有任何过渡，读起来像卡片"啪一下掉到地上"。
+
+`Overview.tsx` 里其实早就有一条专门处理这件事的规则，注释写着「让阴影在 220ms 内淡出，给吸附一次收尾」。但它从上线起一次都没生效过。
+
+#### 4.232.1 实测时序
+
+先把松手前后 `rg-settled` 与 `resizing` 两个类的真实生命周期测出来。做法是劫持 `DOMTokenList.prototype.add/remove`，只记录这两个类：
+
+```js
+const origAdd = DOMTokenList.prototype.add;
+const origRemove = DOMTokenList.prototype.remove;
+DOMTokenList.prototype.add = function () {
+  if (Array.from(arguments).includes('rg-settled')) log.push(['add', t, this.value]);
+  return origAdd.apply(this, arguments);
+};
+// remove 同理
+```
+
+一次真实 resize（mousedown 到 `.react-resizable-handle-e`，mousemove 70px，mouseup）得到：
+
+```
+t=  0  mousedown  → class += resizing
+t=300  mouseup    → onResizeStop 调 classList.add('rg-settled')    ← 此刻 resizing 还在
+t=565  setTimeout(260) → classList.remove('rg-settled')            ← add 之后 265ms
+（resizing 由 RGL 自己摘，实测在 add 之后约 270ms）
+```
+
+**松手那一刻两个类同时存在**（`resizing` 与 `rg-settled`），这是根因的前置条件。
+
+然后逐 20ms 采样 `getComputedStyle(item).boxShadow`，16 帧：
+
+```
+t=  1ms  resizing+settled  transition-duration 0s    rgba(0,0,0,0.18) 0 12px 32px
+t= 23ms  两个类都已摘      transition-duration 0.18s  none
+t= 47ms                                                 none
+...
+t=329ms                                                 none
+```
+
+**23ms 起直接是 `none`，没有任何中间值**（0.17 / 0.11 / 0.05 一个都没有）。220ms 的淡出从头到尾没播过，两轮独立实测结果一致。
+
+#### 4.232.2 三个叠加的根因
+
+单个原因都足以让淡出失效，实际是三个叠在一起：
+
+**（a）`.rg-settled` 的源码位置排在前面。** 它原来在 L256，而「缩放中把过渡全停掉」那条在 L322：
+
+```css
+/* L256，先出现 */
+.rg-dash .react-grid-item.rg-settled {
+  box-shadow: 0 10px 24px rgb(0 0 0 / 0.12);
+  transition: transform 180ms …, box-shadow 220ms ease;
+}
+
+/* L322，后出现 */
+.rg-dash .react-grid-item.resizing {
+  transition: none;
+}
+```
+
+两条特异性都是 `(0,3,0)`（`html` 不算，两个类选择器 + 一个类选择器）。同特异性下**后写的赢**，而松手时 `.resizing` 还在 → `transition: none` 把淡出直接掐死。
+
+**（b）两个类的存活时间重叠。** （a）之所以成立，是因为 `onResizeStop` 是在 RGL 摘 `resizing` **之前**跑的 —— 4.232.1 的时序里 `add('rg-settled')` 与 `mouseup` 同帧，`resizing` 要再等 270ms 才消失。如果 `resizing` 先摘，这条规则的位置就不是问题。
+
+**（c）基础规则根本没有 box-shadow 过渡。** 这一条比（a）更致命 —— 它让**第二段**回落也失效：
+
+```css
+/* 原 L315 区 */
+.rg-dash .react-grid-item {
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition-property: transform;      ← 这一行还把简写覆盖成只有 transform
+}
+```
+
+`rg-settled` 260ms 后被 JS 摘掉，阴影要从 `0.12` 回落到静止态的 `none`。但基础规则只声明了 `transform` 一条过渡臂，`box-shadow` 不在其中 —— 于是这次变化是瞬时的。所以**即使（a）（b）都修好，收尾仍然是"啪"的一下**，只是从两段跳变成一次跳。
+
+#### 4.232.3 阳性对照
+
+为了确认因果链没判错，先做一次注入式验证：临时插一条 `<style>`，只把基础规则的 `transition` 补上 box-shadow 臂，其它什么都不改，走同一套 add/remove 流程：
+
+```css
+.rg-dash .react-grid-item {
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 220ms ease;
+}
+```
+
+结果立刻出现中间帧：
+
+```
+resizing 态       rgba(0,0,0,0.18) 0 12px 32px
+settled 280ms 后  rgba(0,0,0,0.12) 0 10px 24px
+移除后 +40ms      rgba(0,0,0,0.114) 0 9.39px 22.53px    ← 中间帧
+移除后 +140ms     rgba(0,0,0,0.01)  0 1.11px 2.65px
+移除后 +260ms     none
+```
+
+中间帧一出现，就说明探针读数可靠、`rg-settled` 规则本身也没写错，问题纯粹在**顺序**与**缺失的过渡臂**上。注入的 style 已 remove。
+
+#### 4.232.4 落盘的三处改动
+
+只改 `desktop/src/pages/Overview.tsx` 的内嵌 `<style>`，`index.css` 一个字节没动。
+
+**改动 1：删掉 L254 区那条规则，只留一句位置声明。** 保留注释是因为"为什么它必须在后面"这件事本身值得写下来，否则下一个人整理 CSS 时很可能又把它挪回原处：
+
+```
+/* 松手落位的收尾：缩放中那张卡带着重阴影和描边，一松手瞬间全消失，
+   看着像"啪一下掉下来"。让阴影在 220ms 内淡出，给吸附一次收尾。
+   §4.232：这条本身没错，但位置错了 —— 它必须排在下面「resizing 时
+   transition: none」那段的后面，否则松手那一刻 resizing 还在，同特异性下
+   后写的 none 会赢，淡出从头到尾不会发生。见下面那段的实测。 */
+```
+
+**改动 2：基础规则补 box-shadow 过渡，同时删掉 `transition-property` 那一行。**
+
+```css
+.rg-dash .react-grid-item {
+  transition:
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 220ms ease;
+  container-type: inline-size;
+}
+```
+
+`transition-property: transform;` 必须删 —— 它写在 `transition` 简写之后，会把简写里的两条臂压回一条。这是本次最容易漏的一步：只加简写而不删那一行，`transitionProperty` 读出来仍是 `transform`。
+
+**width/height 仍然不参与补间**，这一点没变：邻居重排时只过渡 `transform`（位置），宽高立刻生效，避免每帧重新布局卡内图表。补一条 `box-shadow` 不改这个性质。
+
+**改动 3：`.rg-settled` 整块移到 `transition: none` 那段**之后**，加约 30 行注释说明原因与实测数据。** 特异性不变（仍是 `(0,3,0)`），靠源码顺序取胜：
+
+```css
+.rg-dash .react-grid-item.rg-settled {
+  box-shadow: 0 10px 24px rgb(0 0 0 / 0.12);
+  transition:
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 220ms ease;
+}
+```
+
+四态兜底不受影响：`html[data-power-save='1'] .rg-dash .react-grid-item.rg-settled` 是 `(1,3,0)`，`html[data-fx='off'] …` 是 `(1,4,0)`（多一个 `[data-fx]` 属性），都高于本条，省电与关动效下依然是瞬断。
+
+#### 4.232.5 为什么保留 0.12 的终值，走两段式
+
+`.rg-settled` 的那层 `0 10px 24px / 0.12` 比缩放中的 `0 12px 32px / 0.18` 更轻，但不为零。所以完整链路是三段：
+
+```
+resizing 中     0.18 / 0.18 / 32px
+resizing 摘除后  0.12 / 10px / 24px   （220ms 淡出，这是 .rg-settled 的值）
+rg-settled 摘除后  none               （再 220ms）
+```
+
+合计约 480ms。也可以把 `.rg-settled` 的 `box-shadow` 去掉、只留 `transition`，变成一次 0.18 → none 的 220ms 淡出。实际落盘选了保留终值的两段式，理由：
+
+1. **有落感。** 240ms 的单段淡出在 60cm 外读起来仍是"影子慢慢没了"；两段则先收到 0.12 停在卡片轮廓上（这一步对应"卡片已经落位"），再散掉，层次更接近真实物体的接触阴影变化。
+2. **终值有意义。** `0 10px 24px / 0.12` 与静态卡片阴影（`0 12px 30px -14px /0.16`）量级相近，卡在中间那一瞬并不突兀，反而像"阴影从重到轻收拢"。
+3. 真要嫌拖，480ms 也不是问题 —— 它发生在用户主动松手之后，不是悬停这种高频动作，不占用交互响应预算。
+
+#### 4.232.6 验收
+
+`reload({ignoreCache:true})` 两次后，先确认基础规则真的生效：
+
+```
+items[2]  transitionProperty = transform, box-shadow
+          transitionDuration = 0.18s, 0.22s
+```
+
+真实 resize（`.react-resizable-handle-e` 向左拖 120px），mouseup 后逐 25ms 采样：
+
+```
+ t=   2ms  S R  td 0.18s,0.22s  0.18
+ t=  72ms  - -   td 0.18s,0.22s  0.18
+ t=  98ms                        0.17    ← 中间帧
+ t= 128ms                        0.114
+ t= 156ms                        0.063
+ t= 183ms                        0.043
+ t= 209ms                        0.02
+ t= 235ms                        0.01
+ t= 265ms                        0.004
+ t= 297ms                        0
+ t= 324ms                        none    ← 淡出完成
+```
+
+两轮独立实测（左拖 / 右拖各一次）都出现完整的中间帧序列，无一帧瞬断。
+
+四态（i=3 向右拖 60px，每 30ms 采 8 帧）：
+
+```
+ps0 fx on   td 0.18s, 0.22s   0.18 → 0.18 → 0.145 → 0.086 → 0.043 → 0.02 → 0.008 → 0   ✓ 淡出
+ps1         td 0s             0.12 → none                                              ✓ 瞬断
+fx off      td 0s             0.12 → none                                              ✓ 瞬断
+fx=on rm1   td 1e-06s         0.12 → none                                              ✓ 瞬断
+```
+
+四个安静态（省电 / 关动效 / 减少动效 / 窗口隐藏）全部瞬断，没有被这次的顺序调整抢回来。
+
+顺带记录了缩放几何本身，确认这轮改动没有引入新问题：
+
+```
+static          item 389×370  card delta L0 T0 R0 B0
+mousedown 后    item 389×370  td none/0s（.resizing 跟手）
++60px           item 389×430  同步，无滞后
++120px          item 389×490  同步，无滞后
+mouseup 后      item 389×484  （RGL 吸附）
+```
+
+item 与 card 四向 delta 全程为 0，说明缩放过程内容没有被挤压或溢出 —— 用户说的"别扭"确实只来自收尾阴影。
+
+#### 4.232.7 门禁
+
+```
+npx tsc --noEmit   exit 0
+chkbt.py           css block lines 77 .. 1053   issues 0   total lines 2026
+                   （旧基线 css block 77..1024 / issues 0 / total 1997）
+chkcss.py          lines 3766   bytes 188475   open braces 333 = close braces 333
+                   unclosed comments 0   max depth>3 lines 0   （index.css 未动）
+npm run build      12.75s（旧 9.18s）
+                   CSS index-BQRfPn_o.css 108.19 kB（gzip 19.02）—— hash 未变
+                   （改的是内嵌 style，CSS 产物里没有它，它跟着 JS 走）
+                   JS  index-DaZpjm94.js 422.58 kB（gzip 132.85，旧 421.36 / 132.07，+1.22 kB）
+                   react 0.06 / icons 42.51 / grid 211.66 / charts 449.09 均不变
+```
+
+`chkbt.py` 的 css block 范围从 77..1024 变成 77..1053，是因为注释与规则本身多了行 —— 这个数字会随 `Overview.tsx` 行数变动，每次改这个文件都要重跑记新值。
+
+本次只改 `transition` 与规则顺序，零几何变化、零新增合成层。注解里不能出现反引号（文件内嵌在 TS 模板字符串里），这条在本轮踩了两次，`chkbt.py` 会直接报 `BACKTICK <line>`。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
