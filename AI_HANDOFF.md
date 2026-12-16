@@ -27515,6 +27515,119 @@ danger 对齐 primary/secondary 的 45；ghost 保留 40 —— 它是小号弱�
 
 - **同一个 `disabled` 变量驱动的孪生按钮是最好的检测点。** 一处对一个错，差异立刻暴露，不需要怀疑是不是别的原因（尺寸、对齐、主题）。找这类缺陷最快的办法就是：找 `disabled={` 出现两次以上的相邻块。
 
+### 4.219 按下反馈漏了 `[role='button']`
+
+全站有两套「这是个控件」的视觉体系：
+
+```css
+/* L1782 焦点环 */
+:where(button, [role='button'], a, input, select, textarea):focus-visible
+  { outline: 2px solid rgb(var(--c-accent)); outline-offset: 2px }
+
+/* L454 按下缩放 */
+html[data-fx='on']:not([data-power-save='1']):not([data-reduce-motion='1'])
+  :where(button:not(:disabled):not([aria-disabled='true']):not(.rg-no-press)):active
+  { scale: 0.97 }
+```
+
+焦点环知道有 `[role='button']` 这回事，按下缩放不知道。
+
+#### 4.219.1 九个实例，全是 StatCard
+
+`components/Controls.tsx` L274-296：`StatCard` 收到 `onClick` 时才补语义，
+变成 `<div role="button" tabIndex={0} onKeyDown={…}>`（§4.129）。它们同时是
+「点一下切筛选」的入口。
+
+```
+运行概览  5 张 106×102   活跃站点 / 托管账号 / 可用模型 / 代理出口 / 今日签到
+账号运维  4 张 289×100   全池账号总数 / 健康在线 / 冷却暂避 / 已停用密钥
+```
+
+全站 `[role='button']` 只有这 9 个，别无他处。
+
+#### 4.219.2 按下与悬停像素级相同
+
+用 `browser.hover` 停在「活跃站点」上 400ms 后读 computed：
+
+```
+transform: matrix(1, 0, 0, 1, 0, -2)      ← 上浮 2px（Tailwind hover:-translate-y-0.5）
+box-shadow: rgba(0,0,0,0.5) 0 22px 48px -20px, rgba(0,0,0,0.22) 0 6px 16px -8px
+translate: none    scale: none
+```
+
+悬停的三条反馈（位移、阴影、边框）都在。但能作用到按下的规则只有一条：
+
+```css
+html[data-fx='on'] .apple-card:active:not(.fx-layer *) { translate: 0 0 }
+```
+
+它收回的是 §4.120 那条 `.apple-card:hover { translate: 0 -4px }` —— 那是 `translate` longhand。而这九张卡的上浮来自组件里的 Tailwind 类 `hover:-translate-y-0.5`，走的是 `transform`。`translate: 0 0` 对 `transform` 毫无作用。
+
+于是：**按下去和悬停一模一样。** 既不缩也不落。
+
+#### 4.219.3 修法：同构的第二条规则
+
+```css
+html[data-fx='on']:not([data-power-save='1']):not([data-reduce-motion='1'])
+  :where([role='button']:not([aria-disabled='true']):not(.rg-no-press)):active {
+  scale: 0.985;
+}
+```
+
+与 L454 结构完全一致：同样的四态门控、同样的 `:where()` 把特异性压到 0、同样放在 `@layer base` 里所以任何显式 `active:` 工具类都完整覆盖它。只是把 `button` 换成了 `[role='button']`。
+
+#### 4.219.4 为什么是 0.985，不是 0.97
+
+按钮的 0.97 是给 24~32px 高的元件定的。搬到 289px 宽的卡上，0.97 会让左右边缘各收 4.3px、总共 8.7px，把数值、标签、色条整块拖着一起缩 —— 读起来是「整块在抖」，这正是 `.rg-no-press` 当初存在的原因（`w-full` 整行按钮全部跳过缩放）。
+
+0.985 的量级：
+
+```
+106px 卡  →  收 1.59px（注入声明实测 105.68 → 104.09）
+289px 卡  →  收 4.3px
+```
+
+够看出「按下去了」，不够看出「在动」。
+
+#### 4.219.5 过渡是现成的，只缺终值
+
+`[role='button']` 从 §4.167 起就在 L405 那条 150ms 过渡白名单里：
+
+```css
+:where(button, a[href], [role='button'], summary, label, select) {
+  transition-property: color, background-color, border-color, box-shadow,
+                       opacity, transform, translate, scale;
+  transition-duration: 150ms;
+}
+```
+
+所以这次只补了缺失的 end state，没写任何 `transition`。时长落在微交互 100–200ms 档内。
+
+#### 4.219.6 复测
+
+```
+服务端规则读回：
+  html[data-fx="on"]:not([data-power-save="1"]):not([data-reduce-motion="1"])
+    :where([role="button"]:not([aria-disabled="true"]):not(.rg-no-press)):active
+    => scale: 0.985
+
+四态门控：data-power-save='1' 时 cards[0].matches(selector) === false   ← 省电下完全不缩
+缩放量：注入 scale:0.985 → 105.68 → 104.09（−1.59px），移除后回到 105.68
+
+12 页页头   92/92/92/92/92/94/94/48/48/92/94/48   一像素未动
+首页 13 卡头  全部 56.8                          未动
+```
+
+#### 4.219.7 踩坑
+
+- **`translate: 0 0` 收不回 `transform`。** 这两条是互相独立的 CSS 属性，同时生效时会叠加。§4.120 那条 `:active` 写的时候，可点卡片还没接 `hover:-translate-y-0.5` 这个工具类，所以当时是对的；后来组件加了 Tailwind 位移，那条规则就静默失效了。这类「两套机制同名不同源」的坑，只有真的把指针按下去量 computed 才能发现 —— 只读 CSS 会觉得「按下有规则啊」。
+
+- **焦点环和按下反馈必须同步覆盖。** 两者都是「这东西可点」的信号。只要一边加了 `[role='button']`、另一边没加，就会出现「Tab 得到它、点亮它，但鼠标点它没反应」的割裂感。以后凡是给交互元件加新语义（`role`、`tabIndex`、`aria-*`），都要顺手过一遍 L405 过渡白名单、L454 按下缩放、L1782 焦点环这三处。
+
+- **卡片类控件的缩放幅度不能用按钮的。** 元件面积差一个数量级时，同一个 scale 值的视觉位移也差一个数量级。24px 高的按钮缩 3% 是 0.7px，289px 宽的卡缩 3% 是 8.7px。面积越大越要保守 —— 这不是审美偏好，是「整块在抖」的物理来源。
+
+- **hover 生效不代表 active 生效。** 悬停是从组件自己的 className 来的（`hover:-translate-y-0.5`），按下是从全局底座来的。两条来源不同的路径，一条在工作不代表另一条也在。判定时必须分别测。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
