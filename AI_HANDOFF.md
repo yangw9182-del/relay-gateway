@@ -32202,6 +32202,160 @@ rustfmt --edition 2021 --check crates/gw-runtime/src/compactguard.rs   RC=0
 
 与前三节的接续：§4.241 管「这条是不是压缩请求」，§4.242 管「字节本身坏没坏」，§4.243 管「这条 429 到底是不是『等一会儿再来』」，本节管「**同一条对话的压缩一直没成，还要不要再问一次**」。四节同一条纪律——**先识别证据、再动最小范围、无证据走旧路径**；本节是唯一一节**会主动拒绝请求**的：它把「一直失败」从静默变成一眼可见的 400。
 
+### 4.245 magpie body_has 子串查找优化（bodyhas）—— 不在每个引号处起比对，只在 needle 里最稀有的那个字节处比
+
+#### 4.245.1 本轮范围与结论
+
+请求路径上有好几处「这个键在不在请求体里」的判断。它们的 needle 大多以引号开头，而**引号是 JSON 里最常见的字节**。逐字节 `windows()` 的写法在每一个引号处都要起一次比对，等于对这具 2 MiB 的体做了整整一遍逐字节比较：
+
+| 场景 | 旧写法 | 实测代价 |
+|---|---|---|
+| `looks_like_image_object` | 三条 `raw.windows(pat.len()).any(...)`，扫 `image` / `inlineData` / `inline_data` | 每请求 3 遍全量扫描，体最大 8 MiB |
+| `relay::find_sub` | `hay.windows(needle.len()).position(...)`，用在 multipart 字段定位与分隔符查找 | 每请求若干遍 |
+| magpie `bodyHas`（pin `7eb2342`，`body_has.go` 2766 B）基准 | `bytes.Index` 停在每一个引号处很快就放弃，退化成逐字节比较 | 2 MB 体每请求约 9 ms，占网关 CPU 三分之一 |
+
+本轮把 magpie 的 `body_has.go` 移植成 `crates/gw-runtime/src/bodyhas.rs`（纯函数模块，无 IO、无状态），并把请求路径上两处逐字节扫描换成它。**返回的答案与逐字节搜索完全相同**（同一个 `Option<usize>` / `bool`），所以这是一次纯等价替换：没有命中时旧路径与新的结果逐字节一致。
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-runtime/src/bodyhas.rs`（新文件，275 行 / 9527 B）：`COMMON_BYTES`、`byte_rank`、`rarest_byte`、`find`、`has`，12 个单测 |
+| 挂载 | `pub mod bodyhas;` 挂进 `gw-runtime`（字母序在 `bodycap` 之后） |
+| 消费点一 | `crates/gw-runtime/src/bodycap.rs` 的 `looks_like_image_object`：三条 `windows()` 扫描换成 `crate::bodyhas::has` |
+| 消费点二 | `crates/gw-api/src/relay.rs` 的 `find_sub`：`windows().position()` 换成 `gw_runtime::bodyhas::find` |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-runtime 112 → 124）；`clippy` 新模块零 warning；`rustfmt --check bodyhas.rs` RC=0 |
+
+#### 4.245.2 契约一：常见字节表与「最稀有」的那个字节
+
+规则只有两张表：一张列出 JSON、英文与代码里最常用的字节，越靠前越常见；另一张给出每个字节的「常见度」：
+
+```text
+COMMON_BYTES = " \"etaoinsrhldcu:,mpf{}gy_wb.\nv/k-x0123456789TISACE\\"
+```
+
+- 表里越靠前，常见度越高；**不在这张表里的字节常见度为 0**，比表里所有字节都稀有。
+- `byte_rank(b)` 直接查那张 256 项的表（`const fn` 生成，编译期完成）。
+- `rarest_byte(needle)` 返回 needle 里常见度**最低**那个字节的**下标**；并列时取**最后一个**（与 Go 的 `<=` 一致）。空 needle 返回 0，但调用方在此之前已经处理过空 needle。
+
+一个常被想反的细节（单测已固定）：`rarest_byte(b"\"a\"")` 的结果是 **1**，不是 2。引号在表里排第 2 位（很常见），而 `a` 比它稀有得多；所以 needle `"a"` 的稀有字节是 `a`，出现在下标 1。同一个字节出现两次才是并列，例如 `rarest_byte(b"tet") == 2`。
+
+#### 4.245.3 契约二：`find` 的两段路
+
+```rust
+pub fn find(hay: &[u8], needle: &[u8]) -> Option<usize>
+```
+
+**短路**：空 needle → `Some(0)`。needle 短于 2 字节、或 hay 短于 1024 字节 → 直接走普通搜索（构造稀有字节的开销会盖过收益）。普通搜索即原来的写法：
+
+```rust
+fn plain(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+```
+
+**主循环**：
+
+1. `k = rarest_byte(needle)`，`rare = needle[k]`；`i` 从 `k` 开始（保证候选起点 `at = i + j - k` 不下溢）。
+2. 在 `hay[i..]` 里找第一个 `rare`，找不到 → `None`。
+3. 候选起点 `at = i + j - k`；若 `at + needle.len() > hay.len()` → `None`（后面只会更装不下）。
+4. `if &hay[at..at + needle.len()] == needle { return Some(at) }`。
+5. 否则 `i += j + 1`，`misses += 1`。
+
+**退路**：`misses > 64 && misses * 64 > i` 时，在 `hay[at + 1..]` 上调用 `plain`，命中则返回 `at + 1 + n`。这是给「needle 全是常见字节」准备的：那种 needle 的候选点太密，主循环会比原来还慢；退回去之后速度不会比改动之前差。
+
+#### 4.245.4 为什么是等价替换：答案一个字节都不变
+
+这条算法没有改任何语义：它只是在**候选点更少**的情况下逐个检验，检验的仍是完整的 `needle`。因此：
+
+- 命中时返回的 `at` 与 `windows().position()` 是同一个**首次出现位置**；
+- 未命中时返回 `None`；
+- 空 needle、needle 比 hay 长、hay 恰好等于 needle 等边界全部沿用原有处理。
+
+单测里拿原来的 `naive` 实现当参照物逐项对照：伪随机 8 KiB 正文（只有 `{"abc :,}[]0123456789\n` 这类字符）上六条 needle 逐一相等；needle 放在 0/1/2/3/1000/1023/1024/1025/2000 这些偏移上逐一相等；全是常见字节的 needle 撞进 64 次 miss 退路后与 `naive` 相等；实际请求路径用的三条 needle（`image`/`inlineData`/`inline_data`）在 6 KiB 大体上相等。
+
+#### 4.245.5 消费点一：`looks_like_image_object`
+
+`bodycap.rs` 的预筛原本是：
+
+```rust
+let has = |pat: &[u8]| raw.windows(pat.len()).any(|w| w == pat);
+has(b"image") || has(b"inlineData") || has(b"inline_data")
+```
+
+改成：
+
+```rust
+crate::bodyhas::has(raw, b"image")
+    || crate::bodyhas::has(raw, b"inlineData")
+    || crate::bodyhas::has(raw, b"inline_data")
+```
+
+`has` 就是 `find(...).is_some()`。三条 needle 都以常见字节开头（`i`/`n`），各自最稀有的字节是 `g` / `D` / `_` 之类：候选点少了，且短路顺序完全不变——第一条命中就不再扫后两条。
+
+#### 4.245.6 消费点二：`relay::find_sub`
+
+`relay.rs` 里的 `find_sub` 原本是：
+
+```rust
+fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+```
+
+只把最后一行换成：
+
+```rust
+    // §4.245：与逐字节搜索答案相同，只是只在最稀有的字节处比对。
+    gw_runtime::bodyhas::find(hay, needle)
+```
+
+前面两个提前返回保留（空 needle 与超长 needle）。调用方是 `multipart_field` ——它从 multipart 原始字节里取字段名、头结束空行、下一个分隔符，hay 最大可以是一个 8 MiB 的上传体。空 needle 在这里只会被提前返回拦下，`find` 自己的 `Some(0)` 行为到不了调用方。
+
+#### 4.245.7 门禁与改动清单
+
+```text
+cargo check --workspace                                  RC=0
+cargo test --workspace                                   RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-protocol 47
+    gw-runtime 124（112 + bodyhas 12），0 failed
+cargo test -p gw-runtime --lib bodyhas                   12 passed / 0 failed
+cargo clippy -p gw-runtime -p gw-api --all-targets       CLIPPY_RC=0
+    bodyhas.rs 零 warning；relay.rs 残余 warning 全在历史代码
+rustfmt --edition 2021 --check crates/gw-runtime/src/bodyhas.rs   RC=0
+```
+
+12 个单测：`the_common_table_is_ranked_from_the_end` / `the_rarest_byte_is_the_last_of_equals` / `a_short_needle_goes_straight_to_the_plain_search` / `a_small_hay_goes_straight_to_the_plain_search` / `an_empty_needle_is_found_at_the_start` / `a_needle_longer_than_the_hay_is_nowhere` / `agrees_with_the_plain_search_on_a_large_body` / `agrees_with_the_plain_search_wherever_the_needle_sits` / `a_needle_of_common_bytes_still_finds_the_first_one` / `a_near_the_end_match_is_found` / `has_agrees_with_find` / `every_needle_of_the_request_path_is_answered_the_same_way`。
+
+写代码时清掉的三条 clippy：主循环 `let Some(j) = ... else { return None }` 改为 `?`；测试里两处 `repeat().take()` 改为 `repeat_n()`。
+
+改动文件清单（4 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-runtime/src/bodyhas.rs` | LF | **新增** 275 行 / 9527 B：`COMMON_BYTES` / `byte_rank` / `rarest_byte` / `find` / `has` + 12 单测 |
+| `crates/gw-runtime/src/lib.rs` | CRLF | `pub mod bodyhas;`（+1 行，796 → 814 B / 33 → 34 CRLF） |
+| `crates/gw-runtime/src/bodycap.rs` | LF | `looks_like_image_object` 三条 `windows()` 改为 `bodyhas::has`（30892 → 31044 B / 860 → 863 行） |
+| `crates/gw-api/src/relay.rs` | LF | `find_sub` 最后一行改为 `bodyhas::find`（100723 → 100803 B / 2395 → 2396 行） |
+
+#### 4.245.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（三条）：
+
+1. **语义不漂移**：`find`/`has` 的返回值与原 `windows()` 写法逐个相等，单测已对伪随机体、偏移边界、实际三条 needle 全部对照。没有命中时结果就是 `None`，与旧路径无异。
+2. **短路顺序不漂移**：`looks_like_image_object` 仍按 `image` → `inlineData` → `inline_data` 短路，第一次命中即停。
+3. **提前返回不漂移**：`find_sub` 的空 needle 与 needle 长于 hay 两个 `return None` 原样保留，调用方看到的输入范围不变。
+
+**已知取舍**（四项）：
+
+- **只在两处热路径上替换**。仓库里其它 `windows(` 命中（`local_proxy.rs` 的 4 字节 CRLFCRLF、`bodyfix.rs` 的 `\u` 转义检查等）都是固定极短模式或只扫小段，收益不等，不动它们——改动面越小越容易证明等价。
+- **不足 1024 字节的体走老路**。构造稀有字节要查表找一次 needle 里的最稀有位置，对短体来说纯属额外开销；短体本来就便宜，不优化。
+- **一个字节的 needle 不做稀有字节优化**。单字节全由 CPU 原生的搜索完成，绕一圈没有意义。
+- **不做 SIMD/内存对齐级别的优化**。magpie 靠的是「挑稀有字节」这一个算法性质；本地实现忠实保留它（含 64 次 miss 的退路），不引入 `unsafe` 或平台特定指令。纯函数、可在任意平台编译，是这里更重要的性质。
+
+与最近几节的接续：§4.243 管「这条 429 是不是『等一会儿再来』」，§4.244 管「这条压缩是不是一直在失败」，本节管「**在 8 MiB 的体里找这个键，要扫几遍**」。它们共守同一条纪律——先识别证据、再动最小范围、无证据走旧路径。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
