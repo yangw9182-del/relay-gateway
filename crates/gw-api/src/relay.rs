@@ -497,6 +497,13 @@ fn normalize_wire_payload(
             if chat::tool_images_follow_tool_messages(&mut v) {
                 tracing::info!("已把 Chat 请求里 tool 消息的图片搬到后面的 user 消息（§4.250）");
             }
+            // §4.251：DeepSeek 的 thinking 模式要求把上一轮的思考原样带回来，缺了就拒整个请求；
+            // 客户端常把它放在 reasoning / reasoning_text / reasoning_details 里，
+            // 这里搬进 reasoning_content 并删掉 reasoning（同一份思考两个名字会被当
+            // duplicate field reasoning 拒掉）。没发过思考的轮一字不动。
+            if chat::with_reasoning_on_tool_turns(&mut v) {
+                tracing::info!("已把 Chat 请求里 assistant 轮的思考搬到 reasoning_content（§4.251）");
+            }
             Ok(v)
         }
         Wire::Completions => completions::request_to_chat(raw_val),

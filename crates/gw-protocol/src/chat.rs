@@ -700,6 +700,97 @@ fn append_user_content(moved: &[Value], c: Option<&Value>) -> Option<Value> {
     }
 }
 
+/// 给 Chat 请求里「带 tool call」或「紧跟 tool 消息」的 assistant 轮补上
+/// `reasoning_content`（就地改，返回是否动过）。
+///
+/// 移植 magpie `internal/gateway/chattidy.go` 的 `withReasoningOnToolTurns`：
+/// DeepSeek 的 thinking 模式要求把上一轮的思考原样带回来，缺了就直接拒整个
+/// 请求（`The `reasoning_content` in the thinking mode must be passed back to
+/// the API`），tool 结果之后的那条回复也一样。客户端（OpenCode、pi 等）会把
+/// 思考放在 `reasoning` / `reasoning_text` / `reasoning_details` 里发回来，
+/// 这里把它搬进 `reasoning_content` 并删掉 `reasoning`（同一份思考两个名字，
+/// 上游会把 `duplicate field reasoning` 当错误）。
+///
+/// 与上游的差异（有意）：**不**给完全没有思考的 tool 轮塞一个空格占位。上游
+/// 只对「要 reasoning 的上游」（`chatWantsReasoning` 名单）才这么做，本地没有
+/// 同等的上游名单，无条件塞会给不认识 `reasoning_content` 的上游加未知字段，
+/// 所以只在客户端确实发过思考时搬移；没有思考的轮一字不动。
+pub fn with_reasoning_on_tool_turns(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    let Some(Value::Array(msgs)) = obj.get_mut("messages") else {
+        return false;
+    };
+    let mut after_tool = false;
+    let mut changed = false;
+    for m in msgs.iter_mut() {
+        let Some(o) = m.as_object_mut() else {
+            continue;
+        };
+        let role = o.get("role").and_then(Value::as_str).unwrap_or("");
+        match role {
+            "tool" => after_tool = true,
+            "user" => after_tool = false,
+            _ => {}
+        }
+        // `tool_calls` 存在但不是数组：上游解码失败就跳过这条消息。
+        let calls = match o.get("tool_calls") {
+            None => 0,
+            Some(Value::Array(a)) => a.len(),
+            Some(_) => continue,
+        };
+        if role != "assistant" || (calls == 0 && !after_tool) {
+            continue;
+        }
+        if matches!(o.get("reasoning_content"), Some(Value::String(_))) {
+            continue;
+        }
+        let Some(think) = reasoning_text(o) else {
+            continue;
+        };
+        o.insert("reasoning_content".to_string(), Value::String(think));
+        o.remove("reasoning");
+        changed = true;
+    }
+    changed
+}
+
+/// 一条消息里带的思考：`reasoning_content` / `reasoning` / `reasoning_text`
+/// 里第一个非空字符串，否则把 `reasoning_details[]` 每项的 `text`（没有则
+/// `summary`）按顺序拼起来。
+fn reasoning_text(m: &Map<String, Value>) -> Option<String> {
+    for f in ["reasoning_content", "reasoning", "reasoning_text"] {
+        if let Some(Value::String(s)) = m.get(f) {
+            if !s.is_empty() {
+                return Some(s.clone());
+            }
+        }
+    }
+    let Some(Value::Array(details)) = m.get("reasoning_details") else {
+        return None;
+    };
+    let mut out = String::new();
+    for d in details {
+        let Some(o) = d.as_object() else {
+            continue;
+        };
+        match o.get("text").and_then(Value::as_str) {
+            Some(t) if !t.is_empty() => out.push_str(t),
+            _ => {
+                if let Some(s) = o.get("summary").and_then(Value::as_str) {
+                    out.push_str(s);
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1373,6 +1464,145 @@ mod tests {
         let mut not_arr = json!({"messages": {"role": "tool"}});
         let s0 = not_arr.clone();
         assert!(!tool_images_follow_tool_messages(&mut not_arr));
+        assert_eq!(not_arr, s0);
+    }
+
+    #[test]
+    fn reasoning_moves_into_reasoning_content_on_a_tool_call_turn() {
+        let mut p = json!({"messages": [
+            {"role": "assistant", "content": null,
+             "reasoning": "I should look first",
+             "tool_calls": [{"id": "c1", "type": "function",
+                             "function": {"name": "f", "arguments": "{}"}}]}
+        ]});
+        assert!(with_reasoning_on_tool_turns(&mut p));
+        let m = &p["messages"][0];
+        assert_eq!(m["reasoning_content"], json!("I should look first"));
+        assert!(m.get("reasoning").is_none());
+        // 再跑一遍：已经有 reasoning_content，不动。
+        let again = p.clone();
+        assert!(!with_reasoning_on_tool_turns(&mut p));
+        assert_eq!(p, again);
+    }
+
+    #[test]
+    fn reasoning_details_are_joined_with_their_summaries() {
+        let mut p = json!({"messages": [
+            {"role": "assistant", "content": "done",
+             "tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": "{}"}}],
+             "reasoning_details": [
+                {"type": "reasoning.text", "text": "first "},
+                {"type": "reasoning.summary", "summary": "second"},
+                {"type": "reasoning.encrypted", "data": "xx"}
+             ]}
+        ]});
+        assert!(with_reasoning_on_tool_turns(&mut p));
+        assert_eq!(p["messages"][0]["reasoning_content"], json!("first second"));
+        // reasoning_details 留着：它是带类型的条目，不是同一份文本的别名。
+        assert!(p["messages"][0].get("reasoning_details").is_some());
+    }
+
+    #[test]
+    fn a_reply_after_a_tool_message_gets_reasoning_too() {
+        let mut p = json!({"messages": [
+            {"role": "assistant", "content": null, "reasoning_text": "think",
+             "tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "42"},
+            {"role": "assistant", "content": "the answer is 42", "reasoning": "read it"}
+        ]});
+        assert!(with_reasoning_on_tool_turns(&mut p));
+        assert_eq!(p["messages"][0]["reasoning_content"], json!("think"));
+        assert_eq!(p["messages"][2]["reasoning_content"], json!("read it"));
+        assert!(p["messages"][2].get("reasoning").is_none());
+    }
+
+    #[test]
+    fn a_plain_reply_without_thinking_is_left_alone() {
+        let mut p = json!({"messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello", "reasoning": "greet"}
+        ]});
+        let before = p.clone();
+        assert!(!with_reasoning_on_tool_turns(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn an_existing_reasoning_content_keeps_its_thinking() {
+        let mut p = json!({"messages": [
+            {"role": "assistant", "content": null,
+             "reasoning_content": "mine", "reasoning": "other",
+             "tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": "{}"}}]}
+        ]});
+        let before = p.clone();
+        assert!(!with_reasoning_on_tool_turns(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn a_null_reasoning_content_counts_as_missing() {
+        let mut p = json!({"messages": [
+            {"role": "assistant", "content": null, "reasoning_content": null,
+             "reasoning": "kept", "tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": "{}"}}]}
+        ]});
+        assert!(with_reasoning_on_tool_turns(&mut p));
+        assert_eq!(p["messages"][0]["reasoning_content"], json!("kept"));
+    }
+
+    #[test]
+    fn a_tool_call_turn_with_no_thinking_at_all_is_left_alone() {
+        let mut p = json!({"messages": [
+            {"role": "assistant", "content": null,
+             "tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "42"},
+            {"role": "assistant", "content": "ok"}
+        ]});
+        let before = p.clone();
+        // 不塞空格占位：本地没有「这个上游要 reasoning」的名单。
+        assert!(!with_reasoning_on_tool_turns(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn a_non_assistant_turn_with_tool_calls_is_left_alone() {
+        let mut p = json!({"messages": [
+            {"role": "user", "content": "x", "reasoning": "y",
+             "tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": "{}"}}]}
+        ]});
+        let before = p.clone();
+        assert!(!with_reasoning_on_tool_turns(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn string_content_and_odd_tool_calls_are_left_alone() {
+        let mut p = json!({"messages": [{"role": "assistant", "content": "hi", "reasoning": "r"}]});
+        let before = p.clone();
+        assert!(!with_reasoning_on_tool_turns(&mut p));
+        assert_eq!(p, before);
+        // tool_calls 存在但不是数组：这条消息整条跳过（上游也会解码失败）。
+        let mut q = json!({"messages": [
+            {"role": "assistant", "content": null, "reasoning": "r", "tool_calls": "nope"}
+        ]});
+        let q0 = q.clone();
+        assert!(!with_reasoning_on_tool_turns(&mut q));
+        assert_eq!(q, q0);
+    }
+
+    #[test]
+    fn bodies_without_messages_are_left_alone_for_reasoning() {
+        let mut arr = json!([{"role": "assistant", "reasoning": "r",
+                              "tool_calls": [{"id": "c1"}]}]);
+        let a0 = arr.clone();
+        assert!(!with_reasoning_on_tool_turns(&mut arr));
+        assert_eq!(arr, a0);
+        let mut no_msgs = json!({"model": "m"});
+        let n0 = no_msgs.clone();
+        assert!(!with_reasoning_on_tool_turns(&mut no_msgs));
+        assert_eq!(no_msgs, n0);
+        let mut not_arr = json!({"messages": "nope"});
+        let s0 = not_arr.clone();
+        assert!(!with_reasoning_on_tool_turns(&mut not_arr));
         assert_eq!(not_arr, s0);
     }
 }
