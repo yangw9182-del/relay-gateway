@@ -30418,6 +30418,224 @@ npm run build                          6.70s
 
 ---
 
+### 4.237 省电与关动效的「摘属性」门控 + 登录反代 62 处命中区补齐 —— 四态实测从 12 页残留归零，同时证明动效真的在跑
+
+#### 4.237.1 本轮范围与结论
+
+用户上一轮追问「动效不生效」「优化功耗」。这一节先把「动效到底有没有跑」用真实浏览器数据回答清楚，再把「省电 / 关动效时还有哪些几何过渡没停」逐页查到底并关掉，最后补上本轮唯一一处命中区缺口。
+
+| 问题 | 实测取证 | 本轮处理 |
+|---|---|---|
+| 动效有没有生效 | 12 页逐页点导航，`data-fx=on / ps=0 / rm=0`：每页带 transition 节点 13~2515 个，最长 0.32s，`animationName` 全部 none | 确认在跑，无需改；0.32s 来自 14 张卡的 `.fx-tilt`（3D 倾斜回弹，仅指针离开时用） |
+| 省电 / 关动效时还有几何过渡 | 正确派发 `rg:motion` 后，12 页仍有 1~12 个节点挂着 `transform/translate/scale/width/height` 过渡（顺序递减到 1 个 svg） | 新增 4 组无层门控规则 + `Overview.tsx` 一条 RGL 容器规则，12 页实测 **total = 0** |
+| 四态动画门控 | `data-fx='off'` 与 `data-power-save='1'` 下 `main *` 的 `animationName` 均为空；`data-hidden='1'` 下 16 个在跑的动画全部 `animation-play-state: paused`；`data-reduce-motion='1'` 下过渡时长 0.000001s | 复测通过，未改 |
+| 命中区 | 12 页扫 `rect.height < 24` 且无 24px 伪元素命中区：仅**登录反代** 51 个（归并 16 类）不达标，其余 10 页 0、运行概览 29 个全是设计如此 | `Subscriptions.tsx` 模型名芯片加 `rg-hit24`，实测该页 62 个 `rg-hit24`、`smallNoHit = 0` |
+
+#### 4.237.2 命中区唯一真缺口：登录反代页模型名芯片
+
+`desktop/src/pages/Subscriptions.tsx` L323-336 每个 provider 最多 6 个「模型名芯片」按钮，点击复制模型名。原类名：
+
+```tsx
+className="rounded-md border border-hairline/70 px-1.5 py-0.5 font-mono text-[10.5px] text-muted hover:text-ink"
+```
+
+`py-0.5`（2px×2）+ `text-[10.5px]` 行高，实测视觉盒 **135×22px**（部分更短），既无 `rg-hit24` 类，`::after` computed 也为空。改为在类名前加 `rg-hit24` 并补三行 §4.237 注释放进 JSX（说明芯片视觉 22px 高、命中区纵向撑到 24px、只纵向扩 —— 同一组横向 `gap-1`（4px），扩横会互相抢点击）。
+
+`rg-hit24` 的定义（`index.css` L862-893，§4.215）是 `position: relative` + `::after { position:absolute; left:0; right:0; top:50%; height:24px; translate: 0 -50% }`，只扩纵向、不动布局高度。
+
+浏览器实测（dev 5178 → 登录反代，viewport 871×678）：
+
+```
+button.rg-hit24              62
+smallNoHit（<24 且无 24px 伪元素）  0
+首个芯片 rect                  [135, 22]
+::after content               ""
+::after height                24px
+::after top                   10.25px
+::after position              absolute
+::after translate             0px -50%
+```
+
+#### 4.237.3 为什么「只把值钉回 none」不够：过渡通道本身也是成本
+
+上一版 §4.230 给省电态做了 `html[data-power-save='1'] .fx-hoverLift:hover .fx-body { translate: none; scale: none }`，但这只钉**值**、没摘 `transition-property`。实测（dev 5178，登录反代页第一张 `main section.apple-card`）：
+
+```
+fx=on  ps=0 rm=0  → box-shadow, border-color, translate, scale, transform / 0.2s
+fx=off ps=0 rm=0  → box-shadow, border-color, translate, scale, transform / 0.2s   ← 死重
+fx=on  ps=1 rm=0  → box-shadow, border-color, translate, scale, transform / 0.2s   ← 死重
+```
+
+值不再变化 → 看不到位移，但浏览器仍要为 `translate / scale / transform` 三个几何属性预留过渡通道、在样式更新/合成阶段做可比性检查。省电模式的语义是「不产生位移动画、不新建合成层」，这些死重应该摘掉。
+
+`.apple-card` 基线在 `@layer components`（`index.css` L976）：`transition-[box-shadow,border-color,translate,scale,transform] duration-200`。
+
+**踩过的坑**：`html[data-fx='on'] .apple-card:not(.fx-layer *)`（L1708，悬停上浮 180ms）特异性是 `(0,3,1)`，而省电态下 `data-fx` 仍是 `'on'`（两个开关独立）。只写裸 `html[data-power-save='1'] .apple-card` 是 `(0,2,1)`，会输。实测未带 `:not(.fx-layer *)` 时 12 页仍有 1~12 张卡残留 `translate, scale | 0.18s`。最终把 `:not(.fx-layer *)` 原样拼进选择器，靠同特异性 + 源码后置取胜：
+
+```css
+html[data-power-save='1'] .apple-card:not(.fx-layer *),
+html[data-fx='off'] .apple-card:not(.fx-layer *),
+html[data-power-save='1'] .apple-card,
+html[data-fx='off'] .apple-card {
+  transition-property: box-shadow, border-color;
+}
+```
+
+保留 `box-shadow / border-color` 两条 —— 它们不改几何、不产生位移动画，是「浮起」的静态表达（同 L1744 约定）。`data-reduce-motion='1'` 有意不写进来：那一族靠 `html[data-reduce-motion='1'] *` 把 duration 压到 1e-06s，property 列表留着也不会真的跑动画。
+
+#### 4.237.4 新增的四组无层门控（`index.css`，紧跟 §4.230 规则之后）
+
+```css
+html[data-power-save='1'] .fx-body,
+html[data-fx='off'] .fx-body {
+  transition-property: box-shadow;
+}
+
+html[data-power-save='1'] .fx-tilt,
+html[data-fx='off'] .fx-tilt,
+html[data-power-save='1'] .fx-scrollReveal,
+html[data-fx='off'] .fx-scrollReveal {
+  transition: none;
+}
+
+html[data-power-save='1'] .rg-bar,
+html[data-fx='off'] .rg-bar {
+  transition: none;
+}
+
+html[data-power-save='1'] .rg-switch-thumb,
+html[data-fx='off'] .rg-switch-thumb {
+  transition: none;
+}
+```
+
+对应来源与原因：
+
+| 选择器 | 来源 | 原 transition |
+|---|---|---|
+| `.fx-body` | `index.css` L1208-1233（`box-shadow, translate, scale` 160ms） | 同 `.apple-card` 一类：只留 `box-shadow`，摘掉 `translate, scale` |
+| `.fx-tilt` | L1240-1245（`transform var(--fx-tilt-time)`，默认 320ms） | 指针类动效在省电/关动效下已被 JS 关掉，property 是死重 |
+| `.fx-scrollReveal` | L1311-1315（`opacity, translate` 260ms） | §4.230 只钉了 `.fx-pre` 的值，没摘 property |
+| `.rg-bar` | `desktop/src/pages/Checkin.tsx` L404-406 与 `desktop/src/components/overview/ExtraModules.tsx` L320-322 两条进度条填充块（`transition-[width] duration-300 ease-out`，宽度是 layout 属性） | 两处 className 首加 `rg-bar` + 两行注释；`ExtraModules.tsx` L391 同结构静态条本来无 transition，不动 |
+| `.rg-switch-thumb` | `desktop/src/components/Controls.tsx` L134-138 `AppleSwitch` 滑块（`transition-transform duration-200` + `translate-x-[18px]`） | 省电下开关滑块不应再滑 200ms；className 首加 `rg-switch-thumb` + 三行注释 |
+
+规则全部**不进 `@layer`**（无层规则优先于 base / components / utilities），无需 `!important`。
+
+#### 4.237.5 交互元素默认过渡摘掉几何属性（`index.css` 无层规则）
+
+`index.css` L405-411（§4.151）给 `:where(button, a[href], [role='button'], summary, label, select)` 写了统一的默认过渡（含 `transform, translate, scale`），来源是按下反馈 `active:scale-*`（§4.167 已只在 `html[data-fx='on']:not([data-power-save='1']):not([data-reduce-motion='1'])` 下生效 —— 省电下值永不变，但过渡通道还在）。这一族量最大：账号运维 100+100、可用模型 500+294+206、签到中心 120、代理出口池 60+60、登录反代 51+10+10+7+3。
+
+新增两条无层规则（紧跟 `.rg-switch-thumb` 规则之后）：
+
+```css
+html[data-power-save='1'] :where(button, a[href], [role='button'], summary, label, select, .drag-handle),
+html[data-fx='off'] :where(button, a[href], [role='button'], summary, label, select, .drag-handle) {
+  transition-property: color, background-color, border-color, box-shadow, opacity;
+}
+
+html[data-power-save='1'] :where(button, a[href], [role='button'], summary, label, select, .drag-handle) *,
+html[data-fx='off'] :where(button, a[href], [role='button'], summary, label, select, .drag-handle) * {
+  transition-property: color, background-color, border-color, box-shadow, opacity;
+}
+```
+
+三点说明都写进了源码注释：
+
+- 用 `:where()` 把结构特异性压到 0，只留 `html[data-...]` 的属性特异性，且不进 `@layer`，所以连 `.btn-apple-*` 那种显式 `transition-[…transform]` 工具类一起覆盖；而 `.btn-apple-*` 的 `active:scale` 在省电/关动效下本来就不生效，摘掉不损失任何可见反馈。
+- 第二条带 `*` 后代：按钮内部图标（`GripVertical` svg、`chevron-down` svg 的 `transition-transform rotate-180` 等）自身也写着带 `transform` 的过渡。实测只剩这些 svg。
+- `.drag-handle` 也列进来：首页 15 个模块头部（`ModuleShell.tsx` L135 `<header class="rg-mhead drag-handle …">`）与 Hero（`HeroModule.tsx` L25 `<div class="drag-handle …">`）是 header/div 不是 button —— 实测最后一颗残留节点正是 Hero 里那颗 `GripVertical`（svg，0.15s，含 transform）。
+
+#### 4.237.6 RGL 容器高度过渡门控（`Overview.tsx` 内嵌 style）
+
+`node_modules/react-grid-layout/css/styles.css` L3 给 `.react-grid-layout` 自身写了 `transition: height 200ms ease`。`Overview.tsx` 内嵌样式 L300-337（§4.232）只门控了 `.rg-size-bubble` 与 `.react-grid-item`，漏了容器本身。在 §4.232 段之后补：
+
+```css
+html[data-power-save='1'] .rg-dash .react-grid-layout,
+html[data-fx='off'] .rg-dash .react-grid-layout {
+  transition: none;
+}
+```
+
+#### 4.237.7 四态门控实测：12 页几何过渡全归零
+
+**关键方法**：只改 `<html>` 上的 `data-fx` / `data-power-save` 属性不足以测 JS 驱动的动效 —— 不会触发 `rg:motion` 事件，`usePointerFxOff()` / `usePowerSaver()` 的 React state 不更新，`fx-layer` 上仍留着 `fx-hoverLift / fx-scrollReveal / fx-tilt`。必须先 `setAttribute` 再 `window.dispatchEvent(new Event('rg:motion'))`（`saveMotion` 才 `applyMotionAttrs` + `emit()`）。
+
+扫描口径：逐页点导航 → await 1200ms → 设 `data-power-save='1'` + `data-fx='on'` + `dispatchEvent('rg:motion')` → await 700ms → 扫 `main *` 的 computed `transitionProperty` 拆项、`transitionDuration > 0` 且属性在 `transform / translate / scale / width / height / left / top` 中任一。
+
+修复过程逐步归零记录：
+
+```
+第 1 轮（只加 §4.151 摘属性，还没加图标 * 与 :not(.fx-layer *)）
+  运行概览 1 / 接入站点 2 / 账号运维 5 / 登录反代 12 / 接入客户端 8 / 可用模型 1
+  监控与流水 6 / 调用历史 3 / 签到中心 9 / 代理出口池 9 / 生态与账本 2 / 设置与调试 10（含 2 个 chevron-down svg）
+第 2 轮（补 .apple-card :not(.fx-layer *) + 图标 * 后代规则）
+  运行概览 1（只剩 Hero 里 GripVertical svg）/ 其余 11 页 0
+第 3 轮（把 .drag-handle 加进 :where 列表）
+  运行概览 0 / 接入站点 0 / 账号运维 0 / 登录反代 0 / 接入客户端 0 / 可用模型 0
+  监控与流水 0 / 调用历史 0 / 签到中心 0 / 代理出口池 0 / 生态与账本 0 / 设置与调试 0
+```
+
+另一态同样复测：设 `data-fx='off'` + `dispatchEvent('rg:motion')` → 12 页 `total` 全部 **0**。
+
+四态其余三条复测（运行概览页）：
+
+| 态 | 测法 | 结果 |
+|---|---|---|
+| `data-fx='off'` | dispatch `rg:motion` 后扫 `main *` 的 `animationName` | 0 个在跑 |
+| `data-power-save='1'` | 同上 | 0 个在跑 |
+| `data-hidden='1'` | 设属性后扫 `animationName != none` 的 `animationPlayState` | 16 个 paused / 0 个 running |
+| `data-reduce-motion='1'` | 设属性后读 `main section` 的 `transitionDuration` | 0.000001s |
+
+#### 4.237.8 「动效确实在跑」的复核数据与门禁
+
+**动效有效性**（dev 5178 + 8788，`data-fx=on / ps=0 / rm=0`，逐页点导航后统计 `main *`）：
+
+| 页 | nodes | 带 transition | maxDur(s) | animationName |
+|---|---|---|---|---|
+| 运行概览 | 1344 | 346 | 0.32 | none |
+| 接入站点 | 1136 | 68 | 0.2 | none |
+| 账号运维 | 3632 | 826 | 0.2 | none |
+| 登录反代 | 443 | 133 | 0.2 | none |
+| 接入客户端 | 240 | 26 | 0.18 | none |
+| 可用模型 | 12549 | 2515 | 0.2 | none |
+| 监控与流水 | 2284 | 319 | 0.2 | none |
+| 调用历史 | 84 | 19 | 0.2 | none |
+| 签到中心 | 4557 | 588 | 0.3 | none |
+| 代理出口池 | 1044 | 210 | 0.2 | none |
+| 生态与账本 | 80 | 13 | 0.2 | none |
+| 设置与调试 | 543 | 79 | 0.2 | none |
+
+- 时长全部落在 100–300ms 规范内；唯一 0.32s 是 14 张卡的 `.fx-tilt`（`--fx-tilt-time: 320ms`，仅指针离开时用，移入 0ms），属 3D 倾斜回弹而非微交互，保留。
+- 运行概览页实跑后（等待动画结束）仍在循环的动画只有极光 5 个（`fxAuroraA/B/C`，11/14/17s）与 `rgOrbPing` 1 个（2.6s，§4.99 明确豁免），其余 `rgEnter`/`fadeIn` 播放一次即结束；`data-fx='off'` 与 `data-power-save='1'` 下全部归零。
+
+**门禁**：
+
+```
+npx tsc --noEmit                exit 0
+npm run build                   6.80s
+  index-D1Pzht78.css            109.20 kB (gzip 19.14)   ← 上版 index-CcXbzwL4.css 108.08 kB（+1.12）
+  index-bnka1CKc.js             425.43 kB (gzip 133.68)  ← 上版 index-DQjCISK1.js 425.00 kB（+0.43）
+  grid-DF1d5gB5.js              211.66 kB  不变
+  charts-MsGQ6f4i.js            449.09 kB  不变
+  icons-CSwAANmv.js             42.51 kB   不变
+  react-DTtNQ85Q.js             0.06 kB    不变
+chkcss.py                      braces 341/341 / unclosed comments 0 / RC 0
+chkbt.py                       css block lines 77..1107 / issues 0 / total lines 2080 / RC 0
+```
+
+**本轮改动文件（6 个，均为桌面端前端，无 Rust 改动）**：
+
+- `desktop/src/index.css`（136136 chars → 200209 B / 3972 行；新增 §4.237 注释与 4 组无层门控规则）
+- `desktop/src/pages/Subscriptions.tsx`（模型名芯片加 `rg-hit24`）
+- `desktop/src/pages/Checkin.tsx`（进度条填充块加 `rg-bar`）
+- `desktop/src/components/overview/ExtraModules.tsx`（同族进度条加 `rg-bar`）
+- `desktop/src/components/Controls.tsx`（`AppleSwitch` 滑块加 `rg-switch-thumb`）
+- `desktop/src/pages/Overview.tsx`（内嵌 style 补 `.react-grid-layout` 门控；2080 行）
+
+`desktop/src/components/overview/ModuleViews.tsx` 曾试加 `rg-hit24` 后回滚（形态切换器已有 §4.182 的 `::after` 24.4px 命中区，再加冗余），**未随本轮发布**。
+
+---
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
