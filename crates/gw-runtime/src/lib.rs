@@ -3,6 +3,7 @@
 //! 负责把 `gw-core` 的纯逻辑接到真实世界上：读配置、挑账号、发 HTTP、
 //! 管代理、跑签到。所有副作用都收敛在这里，`gw-api` 只做协议适配。
 
+pub mod affinity;
 pub mod bun_host;
 pub mod caps;
 pub mod checkin;

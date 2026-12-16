@@ -884,7 +884,7 @@ export function RoutingExplainCard({
 }
 
 export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: ToastFn; onAskKey: () => void }) {
-  const [routing, setRouting] = useState<any>({ strategy: 'smart', pseudo_stream: false, ttft_fallback_secs: 10, hedge_max_bytes: 128 * 1024, hedge_delay_ms: 800, free_first: true, nodes: [] });
+  const [routing, setRouting] = useState<any>({ strategy: 'smart', affinity: '', pseudo_stream: false, ttft_fallback_secs: 10, hedge_max_bytes: 128 * 1024, hedge_delay_ms: 800, free_first: true, nodes: [] });
   const [bunStatus, setBunStatus] = useState<any>(null);
   const [pluginCode, setPluginCode] = useState(
     'exports.onRequest = (payload) => {\n  return payload;\n};'
@@ -1035,6 +1035,28 @@ export function SystemAdvancedSettingsCard({ onToast, onAskKey }: { onToast: Toa
               checked={!!routing.free_first}
               onChange={(v) => setRouting({ ...routing, free_first: v })}
             />
+          </div>
+          <div className="flex items-center justify-between text-[12px]">
+            <span className="text-ink">
+              会话粘滞（亲和）
+              <span className="ml-1 text-[11px] text-muted">（同一会话尽量落回同一账号，保住上游 prompt 缓存）</span>
+            </span>
+            <select
+              aria-label="会话粘滞模式"
+              value={routing.affinity || ''}
+              onChange={(e) => setRouting({ ...routing, affinity: e.target.value })}
+              className="h-8 rounded-[10px] border border-hairline bg-elevated px-2 text-ink"
+            >
+              <option value="">off (关闭, 仅认 prompt_cache_key)</option>
+              <option value="session">session (按会话标识粘滞)</option>
+              <option value="strict">strict (严格, 分叉会话也回找原账号)</option>
+            </select>
+          </div>
+          <div className="text-[11px] leading-relaxed text-muted">
+            关闭时保持旧行为：主力组还有活号就回主力。开成 session / strict 后会话优先——
+            客户端带 <span className="font-mono">prompt_cache_key</span> / 会话 header 时按它粘；
+            都没有时退化为「首轮问答的哈希」，strict 额外维护一张分叉表（对话被改名/分叉后
+            仍能回找原账号，避免整段缓存写到另一个账号上重建）。子代理（agent id）自动与主会话分键。
           </div>
           <button
             type="button"

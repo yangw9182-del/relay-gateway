@@ -531,6 +531,37 @@ pub async fn relay_any(
             .await
             .unwrap_or(payload);
     }
+    // §4.238 会话粘滞键：按亲和模式取会话标识（header / 会话 id / history 哈希），
+    // 子代理自动分键；Off 模式退化为只认 prompt_cache_key（与旧行为一致）。
+    let policy_for_affinity = ctx.routing_policy.get();
+    let affinity_mode = gw_runtime::affinity::AffinityMode::parse(&policy_for_affinity.affinity);
+    let affinity_hdrs: Vec<(String, String)> = headers
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.as_str().to_ascii_lowercase(),
+                v.to_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect();
+    let sticky_key = gw_runtime::affinity::stick_key("relay", &affinity_hdrs, &payload, affinity_mode);
+    // Strict 模式：会话被分叉/改名后，沿 history 哈希去 fork 表找回原账号。
+    let strict_affinity_hint: Option<gw_runtime::affinity::Stick> = if affinity_mode == gw_runtime::affinity::AffinityMode::Strict
+        && !sticky_key.is_empty()
+    {
+        let table = gw_runtime::affinity::global();
+        gw_runtime::affinity::resolve_strict(
+            &table,
+            "relay",
+            &affinity_hdrs,
+            &payload,
+            &sticky_key,
+            gw_runtime::state::now_millis(),
+        )
+        .0
+    } else {
+        None
+    };
     let Some(obj) = payload.as_object_mut() else {
         return wire_error(wire, StatusCode::BAD_REQUEST, "invalid_request_error", "请求体必须是 JSON 对象");
     };
@@ -542,11 +573,6 @@ pub async fn relay_any(
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim()
-        .to_string();
-    let sticky_key = obj
-        .get("prompt_cache_key")
-        .and_then(Value::as_str)
-        .unwrap_or("")
         .to_string();
 
     let snap = ctx.registry.snapshot();
@@ -688,6 +714,9 @@ pub async fn relay_any(
 
     let model_for_try = candidates.first().cloned().unwrap_or_else(|| model.clone());
     let mut ctxp = PickCtx::new(model_for_try, sticky_key);
+    ctxp.affinity_hint = strict_affinity_hint.clone();
+    // 亲和 `session` / `strict` 时粘滞优先于主力；`off` 保持旧语义（主力优先）。
+    ctxp.affinity_session = affinity_mode != gw_runtime::affinity::AffinityMode::Off;
     ctxp.caps = caps.clone();
     ctxp.restrict_gid = effective_gid.map(str::to_string);
     if let Some(pool) = snap.cfg.balance_pool.as_deref() {

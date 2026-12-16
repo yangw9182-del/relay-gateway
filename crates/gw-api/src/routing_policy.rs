@@ -60,6 +60,12 @@ pub struct RoutingPolicyConfig {
     /// 默认开启：厂商给的免费额度会过期，不优先用等于白扔。
     /// 只看"组里确实声明了 `:free`/`-free` 模型"的组，付费组不受影响。
     pub free_first: bool,
+    /// 会话粘滞强度：`""`（默认，关闭——只认 `prompt_cache_key`）、
+    /// `"session"`（按会话头 / 请求体会话 id 粘滞，主代理与子代理分开键）、
+    /// `"strict"`（在 session 基础上，会话被分叉/改名后沿 history 哈希找回原账号）。
+    /// 语义对齐 magpie `affinity.go` 的 `mode`。
+    #[serde(default)]
+    pub affinity: String,
 }
 
 impl Default for RoutingPolicyConfig {
@@ -73,6 +79,7 @@ impl Default for RoutingPolicyConfig {
             hedge_max_bytes: 128 * 1024,
             hedge_delay_ms: 800,
             free_first: true,
+            affinity: String::new(),
         }
     }
 }
@@ -93,6 +100,7 @@ impl RoutingPolicyConfig {
             || self.hedge_max_bytes != d.hedge_max_bytes
             || self.hedge_delay_ms != d.hedge_delay_ms
             || self.free_first != d.free_first
+            || self.affinity != d.affinity
     }
 }
 

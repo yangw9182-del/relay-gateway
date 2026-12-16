@@ -165,6 +165,9 @@ impl App {
         let subkeys = Arc::new(KeyStore::open(cfg_dir));
         let subs = Arc::new(gw_runtime::subscriptions::SubStore::open_lazy(cfg_dir));
         let routing_policy = Arc::new(crate::routing_policy::RoutingPolicyStore::open_lazy(cfg_dir));
+        // 会话粘滞表（§4.238）：路径只在这里设定一次，`picker` 里通过
+        // `gw_runtime::affinity::global()` 取用；落盘由 `tasks.rs` 的 60s 定时任务负责。
+        gw_runtime::affinity::global_with(Some(cfg_dir.join("affinity.json")));
         let random_checkin = Arc::new(gw_runtime::random_checkin::RandomCheckinStore::open_lazy(cfg_dir));
         let local_forward = Arc::new(gw_runtime::local_proxy::LocalForwardProxy::new_stopped());
         let ledger = crate::ledger::LedgerStore::open_lazy(cfg_dir);

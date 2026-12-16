@@ -46,6 +46,7 @@ pub fn spawn_all(ctx: Ctx) {
     spawn_proxy(ctx.clone());
     spawn_caps(ctx.clone());
     spawn_sub_refresh(ctx.clone());
+    spawn_affinity_save();
     if checkin_auto_on() {
         spawn_checkin(ctx.clone());
     }
@@ -63,6 +64,30 @@ fn rescue_auto_on() -> bool {
         std::env::var("GW_RESCUE_AUTO").ok().as_deref(),
         Some("1") | Some("true") | Some("on")
     )
+}
+
+/// 会话粘滞表落盘（§4.238）：60s 一次，只在表真的改过时写。
+///
+/// 为什么要有：粘滞记录决定「同一会话下一次落到哪个账号」，进程重启后如果全靠
+/// 内存，用户第二天打开同一段对话就会被重新摊到别的账号上——上游缓存重建一次
+/// 几十万 token，等于白扔。magpie 那边是每次写表就落盘，我们用定时任务换成
+/// 「最多丢 60 秒的粘滞记录」，避免把 IO 塞进请求路径。
+///
+/// `save()` 内部按 mtime 判断，没改动时是纯 stat，代价可忽略。
+fn spawn_affinity_save() {
+    tokio::spawn(async move {
+        let table = gw_runtime::affinity::global();
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // 第一次 tick 立刻返回，跳过，让它等满一个周期再写。
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            if let Err(e) = table.save() {
+                tracing::debug!(error = %e, "会话粘滞表落盘失败（内存态不受影响）");
+            }
+        }
+    });
 }
 
 /// 订阅池令牌后台续期：仅在 `ctx.subs.any_enabled()` 为 `true` 时触发，关闭状态零成本跳过。

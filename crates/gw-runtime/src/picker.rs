@@ -102,6 +102,17 @@ pub struct PickCtx {
     /// 本次选号见到的最短"回血"时间（毫秒，0 = 没有节流账号）。
     /// 上层据此原地等一小会儿再重选，而不是去别的站乱撞。
     pub pace_wait_ms: u64,
+    /// §4.238 严格模式 fork 回找出的粘滞记录（`Strict` 命中 fork 表时下发）。
+    /// 优先于通用粘滞表：分叉/改名后的会话必须落回原账号，否则上游缓存全部重建。
+    /// 为什么带整条 `Stick` 而不只带账号名：跨组粘滞时目标组可能排在几千个声明了同模型的站之后，
+    /// 而组扫描在主段扫完就收工——拿到 `gid` 才能把它提到最前。
+    pub affinity_hint: Option<crate::affinity::Stick>,
+    /// §4.238 是否处于用户显式开启的会话粘滞（`session` / `strict`）。
+    ///
+    /// 默认配置（亲和 `off`）保持旧行为：主力组还有活号时丢弃粘滞回主力，
+    /// 免得一次粘到慢站之后整条会话长期绕过主力。用户显式开了会话粘滞，
+    /// 才是「会话优先于主力」，此时 primary 有活号也让粘滞胜出。
+    pub affinity_session: bool,
 }
 
 impl PickCtx {
@@ -126,6 +137,8 @@ impl PickCtx {
             pool_shared: true,
             pace_tries: Default::default(),
             pace_wait_ms: 0,
+            affinity_hint: None,
+            affinity_session: false,
         }
     }
 
@@ -271,6 +284,27 @@ pub fn pick(
         );
     }
 
+    // §4.238 跨组粘滞目标组提前：上一轮落在哪个组，这一轮就得能把那个组的候选收进来。
+    // （组扫描是有早退的：主力段一扫完就不再往上万签到站里跑了。）
+    let sticky_target_idx: Option<usize> = if ctx.restrict_gid.is_some() {
+        None
+    } else {
+        let gid = match ctx.affinity_hint.as_ref() {
+            Some(h) => Some(h.gid.clone()),
+            None if !ctx.sticky_key.is_empty() => crate::affinity::global()
+                .get(&ctx.sticky_key, now)
+                .map(|s| s.gid),
+            None => None,
+        };
+        gid.and_then(|g| snap.path_index.get(&g).copied())
+    };
+    if let Some(ti) = sticky_target_idx {
+        group_ids.retain(|x| *x != ti);
+        group_ids.insert(0, ti);
+    }
+    let mut sticky_scanned = sticky_target_idx.is_none();
+    let mut pri_seen = 0usize;
+
     let mut cands: Vec<Cand> = Vec::with_capacity(64);
     let mut seen_groups = 0usize;
     let mut rate_cooled = 0usize;
@@ -281,9 +315,21 @@ pub fn pick(
 
     'grp: for (pos, gi) in group_ids.iter().enumerate() {
         let gi = *gi;
-        // 主力集扫完且已有候选 → 收工，不再扫上万个签到站
-        if pos > 0 && pos == pri_cnt && cands.iter().any(|c| c.primary) {
+        // 主力集扫完且已有候选 → 收工，不再扫上万个签到站。
+        // 有跨组粘滞目标时多一个条件：目标组还没扫到就不能收工。
+        let done = if sticky_target_idx.is_some() {
+            pos > 0 && pri_seen >= pri_cnt && cands.iter().any(|c| c.primary) && sticky_scanned
+        } else {
+            pos > 0 && pos == pri_cnt && cands.iter().any(|c| c.primary)
+        };
+        if done {
             break;
+        }
+        if snap.is_primary(gi) {
+            pri_seen += 1;
+        }
+        if Some(gi) == sticky_target_idx {
+            sticky_scanned = true;
         }
         let Some(g) = snap.group_by_idx(gi) else {
             continue;
@@ -498,19 +544,33 @@ pub fn pick(
         return Err(PickError::new(msg, true).wait(wait_ms));
     }
 
-    // 粘滞：同 prompt_cache_key 尽量落回上次的账号，省掉上游重建缓存。
-    // 但主力还有活号时丢弃粘滞回主力——否则一次粘到慢站就长期绕过商汤。
-    if !ctx.sticky_key.is_empty() {
-        let primary_live = cands.iter().any(|c| c.primary && !c.soft);
-        if !primary_live {
-            for g in group_ids.iter().filter_map(|i| snap.group_by_idx(*i)) {
-                if let Some(name) = state.group(&g.id).sticky_get(&ctx.sticky_key) {
-                    if let Some(c) = cands
-                        .iter()
-                        .find(|c| c.gid == g.id && c.name == name && !c.soft)
-                    {
-                        return Ok(Some(take(c, state, ctx)));
-                    }
+    // §4.238 会话粘滞：命中同一会话上次的账号时直接落回，保住上游 prompt 缓存。
+    //
+    // 三档语义：
+    // - 亲和 `off`（默认，`affinity_session == false`）：完全保持旧行为 —— 主力组
+    //   还有活号时丢弃粘滞回主力，免得一次粘到慢站之后整条会话长期绕过主力。
+    // - 亲和 `session` / `strict`：用户显式要会话粘滞，此时 session 优先于主力，
+    //   不再看 primary_live；strict 还会通过 `affinity_hint` 下发 fork 回找的账号名。
+    // - 记录自带 `gid + who`，跨组也认（旧实现只在同一组里找账号名）。
+    let primary_live = cands.iter().any(|c| c.primary && !c.soft);
+    let sticky_allowed = ctx.affinity_session || !primary_live;
+    if sticky_allowed {
+        if let Some(hint) = ctx.affinity_hint.clone() {
+            if let Some(c) = cands
+                .iter()
+                .find(|c| c.gid == hint.gid && c.name == hint.who && !c.soft)
+            {
+                return Ok(Some(take(c, state, ctx)));
+            }
+        }
+        if !ctx.sticky_key.is_empty() {
+            let now = now_millis();
+            if let Some(st) = crate::affinity::global().get(&ctx.sticky_key, now) {
+                if let Some(c) = cands
+                    .iter()
+                    .find(|c| c.gid == st.gid && c.name == st.who && !c.soft)
+                {
+                    return Ok(Some(take(c, state, ctx)));
                 }
             }
         }
@@ -600,7 +660,11 @@ fn take(c: &Cand, state: &State, ctx: &mut PickCtx) -> Pick {
         0
     };
     if !ctx.sticky_key.is_empty() {
-        gs.sticky_set(&ctx.sticky_key, &c.name);
+        // §4.238 落表：带上 gid 与真实模型，供下一次同会话请求落回同一账号。
+        crate::affinity::global().put(
+            &ctx.sticky_key,
+            crate::affinity::Stick::new(&c.gid, &c.name, &c.real_model, now_millis()),
+        );
     }
     Pick {
         gid: c.gid.clone(),
@@ -1038,4 +1102,193 @@ pub fn active_groups(snap: &Snapshot) -> Vec<Arc<GroupView>> {
         .filter(|g| g.enabled && g.n_enabled_accounts() > 0)
         .cloned()
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// 每个用例必须用互不相同的临时目录；`affinity::global()` 是**进程级单表**，
+    /// 所以粘滞键也各自加前缀，避免用例之间互相串味。
+    static DIR_SEQ: AtomicU32 = AtomicU32::new(0);
+
+    /// 最小可路由配置：一个入口主力组（`tier=fast`，同时也是 `entry_gid`）+ 一个慢站。
+    /// 用 `sensenova` 当键名是为了让 `entry_gid` 可预测（`build_snapshot` 优先认它）。
+    const CFG: &str = r#"{
+      "wildcard_fallback": false,
+      "groups": {
+        "sensenova": {
+          "path": "/sen",
+          "tier": "fast",
+          "base_url": "http://127.0.0.1:1",
+          "accounts": [
+            {"name": "a1", "key": "k1", "models": ["m1"]},
+            {"name": "a2", "key": "k2", "models": ["m1"]}
+          ]
+        },
+        "zz_slow": {
+          "path": "/zz",
+          "tier": "slow",
+          "base_url": "http://127.0.0.1:1",
+          "accounts": [
+            {"name": "b1", "key": "k3", "models": ["m1", "m2"]}
+          ]
+        }
+      }
+    }"#;
+
+    fn snapshot_for(tag: &str) -> (std::path::PathBuf, Snapshot) {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!(
+            "gw_picker_4238_{}_{}_{tag}",
+            std::process::id(),
+            DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let path = dir.join("gateway_config.json");
+        std::fs::write(&path, CFG).expect("写测试配置");
+        let snap = Snapshot::load(&path).expect("快照应可加载");
+        (dir, snap)
+    }
+
+    fn preseed(key: &str, gid: &str, who: &str, model: &str) {
+        crate::affinity::global().put(
+            key,
+            crate::affinity::Stick::new(gid, who, model, crate::state::now_ms()),
+        );
+    }
+
+    /// 亲和 `session`：主力组还有活号时，粘滞依然胜出（这是与旧行为的唯一分界点）。
+    #[test]
+    fn session_mode_keeps_stick_even_when_primary_is_live() {
+        let (dir, snap) = snapshot_for("session");
+        let state = State::new();
+        let key = "t238|session|primary-live";
+        preseed(key, "zz_slow", "b1", "m1");
+        let mut ctx = PickCtx::new("m1", key);
+        ctx.affinity_session = true;
+        let picked = pick(&snap, &state, &mut ctx)
+            .expect("应能选号")
+            .expect("应有候选");
+        assert_eq!(picked.gid, "zz_slow");
+        assert_eq!(picked.acct_name, "b1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 亲和 `off`（默认）：完全保持旧行为 —— 主力有活号就丢弃粘滞回主力。
+    /// 这条是回归保护：默认配置升级后选号结果不许变。
+    #[test]
+    fn off_mode_drops_stick_when_primary_is_live() {
+        let (dir, snap) = snapshot_for("off");
+        let state = State::new();
+        let key = "t238|off|primary-live";
+        preseed(key, "zz_slow", "b1", "m1");
+        let mut ctx = PickCtx::new("m1", key);
+        assert!(!ctx.affinity_session, "默认必须是 off");
+        let picked = pick(&snap, &state, &mut ctx)
+            .expect("应能选号")
+            .expect("应有候选");
+        assert_eq!(picked.gid, "sensenova", "off 模式应回主力组");
+        assert_ne!(picked.acct_name, "b1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `off` 但主力没有活号时仍然吃粘滞（旧行为本来就允许），跨组也认。
+    #[test]
+    fn off_mode_still_honours_stick_without_primary_candidates() {
+        let (dir, snap) = snapshot_for("off-noprimary");
+        let state = State::new();
+        // m2 只有慢站声明 → 主力组一个候选都没有 → primary_live == false
+        let key = "t238|off|no-primary";
+        preseed(key, "zz_slow", "b1", "m2");
+        let mut ctx = PickCtx::new("m2", key);
+        let picked = pick(&snap, &state, &mut ctx)
+            .expect("应能选号")
+            .expect("应有候选");
+        assert_eq!(picked.gid, "zz_slow");
+        assert_eq!(picked.acct_name, "b1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 严格模式的 fork 回找：上层通过 `affinity_hint` 下发账号名，优先于通用表。
+    #[test]
+    fn affinity_hint_wins_over_primary_group() {
+        let (dir, snap) = snapshot_for("hint");
+        let state = State::new();
+        let mut ctx = PickCtx::new("m1", "t238|strict|fork");
+        ctx.affinity_session = true;
+        ctx.affinity_hint = Some(crate::affinity::Stick::new(
+            "zz_slow",
+            "b1",
+            "m1",
+            crate::state::now_ms(),
+        ));
+        let picked = pick(&snap, &state, &mut ctx)
+            .expect("应能选号")
+            .expect("应有候选");
+        assert_eq!(picked.gid, "zz_slow");
+        assert_eq!(picked.acct_name, "b1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// hint 指向的账号已被摘除/不在候选里时必须安全退让，不能选空。
+    #[test]
+    fn stale_affinity_hint_falls_back_to_normal_pick() {
+        let (dir, snap) = snapshot_for("stale-hint");
+        let state = State::new();
+        let mut ctx = PickCtx::new("m1", "t238|strict|stale");
+        ctx.affinity_session = true;
+        ctx.affinity_hint = Some(crate::affinity::Stick::new(
+            "zz_slow",
+            "no-such-account",
+            "m1",
+            crate::state::now_ms(),
+        ));
+        let picked = pick(&snap, &state, &mut ctx)
+            .expect("应能选号")
+            .expect("应有候选");
+        assert_eq!(picked.gid, "sensenova");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `take()` 必须把选中结果写回全局表，下一次同会话请求才能落回同一个号。
+    #[test]
+    fn take_writes_stick_back_to_global_table() {
+        let (dir, snap) = snapshot_for("put");
+        let state = State::new();
+        let key = "t238|session|put-back";
+        assert!(
+            crate::affinity::global()
+                .get(key, crate::state::now_ms())
+                .is_none(),
+            "测试起点必须没有粘滞记录"
+        );
+        let mut ctx = PickCtx::new("m1", key);
+        ctx.affinity_session = true;
+        let picked = pick(&snap, &state, &mut ctx)
+            .expect("应能选号")
+            .expect("应有候选");
+        let st = crate::affinity::global()
+            .get(key, crate::state::now_ms())
+            .expect("选号后应落表");
+        assert_eq!(st.who, picked.acct_name);
+        assert_eq!(st.gid, picked.gid);
+        assert_eq!(st.model, "m1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 空粘滞键（亲和 off 且客户端没带 `prompt_cache_key`）时绝不能落表，
+    /// 否则所有匿名请求会被塞进同一条键、互相踩。
+    #[test]
+    fn empty_sticky_key_writes_nothing() {
+        let (dir, snap) = snapshot_for("empty-key");
+        let state = State::new();
+        let mut ctx = PickCtx::new("m1", "");
+        let picked = pick(&snap, &state, &mut ctx)
+            .expect("应能选号")
+            .expect("应有候选");
+        assert_eq!(picked.gid, "sensenova");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

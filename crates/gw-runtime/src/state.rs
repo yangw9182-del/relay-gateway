@@ -42,8 +42,6 @@ pub mod ttl {
     pub const QUARANTINE_HARD: u64 = 6 * 3600;
     /// 主力组"冷却中仍可垫底接棒"的窗口
     pub const FUNNEL_SOFT: u64 = 10;
-    /// 粘滞会话（同 prompt_cache_key 尽量同账号）时长
-    pub const STICKY: u64 = 3600;
 }
 
 /// 单账号运行时状态。
@@ -299,8 +297,6 @@ pub struct GroupState {
     pub rate_win: Mutex<std::collections::VecDeque<u64>>,
     /// 组×模型 熔断：模型 key → 截止毫秒
     pub gm_dead: Mutex<HashMap<String, u64>>,
-    /// 粘滞会话：prompt_cache_key → (账号名, 过期毫秒)
-    pub sticky: Mutex<HashMap<String, (String, u64)>>,
 }
 
 impl GroupState {
@@ -312,7 +308,6 @@ impl GroupState {
             fail: AtomicU64::new(0),
             rate_win: Mutex::new(Default::default()),
             gm_dead: Mutex::new(HashMap::new()),
-            sticky: Mutex::new(HashMap::new()),
         }
     }
 
@@ -360,35 +355,6 @@ impl GroupState {
         }
     }
 
-    pub fn sticky_get(&self, key: &str) -> Option<String> {
-        if key.is_empty() {
-            return None;
-        }
-        let now = now_ms();
-        let g = self.sticky.lock();
-        g.get(key).and_then(|(n, until)| {
-            if *until > now {
-                Some(n.clone())
-            } else {
-                None
-            }
-        })
-    }
-
-    pub fn sticky_set(&self, key: &str, acct: &str) {
-        if key.is_empty() {
-            return;
-        }
-        let now = now_ms();
-        let mut g = self.sticky.lock();
-        if g.len() > 4096 {
-            g.retain(|_, (_, until)| *until > now);
-        }
-        g.insert(
-            key.to_string(),
-            (acct.to_string(), now + ttl::STICKY * 1000),
-        );
-    }
 }
 
 /// 模型路由计数（面板"哪个模型被谁用过"）。
