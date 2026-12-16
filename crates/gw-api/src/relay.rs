@@ -22,6 +22,7 @@ use gw_core::model::model_key;
 use gw_protocol::sse::{frame, SseBuffer, SseEvent};
 use gw_protocol::{anthropic, bodyfix, chat, completions, gemini, responses, StreamEncoder, Wire};
 use gw_runtime::bodycap::{self, Shape};
+use gw_runtime::bodyroom::BodyRoomGuard;
 use gw_runtime::compactguard;
 use gw_runtime::farreset;
 use gw_runtime::picker::{self, PickCtx};
@@ -102,6 +103,36 @@ pub fn bearer(headers: &HeaderMap) -> String {
 }
 
 /// 错误响应体（按目标线协议构造 SDK 兼容错误结构）。
+/// §4.246：为这一次请求体占房（移植 magpie `body_room.go`）。
+///
+/// 单请求上限（`MAX_PAYLOAD`）管不住总和：每个体在请求被服务期间一直被持有，还会被
+/// 放大若干倍（模型名重写、译成 Chat、插件里的一行 base64）。这里按体大小占房，
+/// 等满 `BODY_ROOM_WAIT_MS`（100 秒）仍不够就回 503，且**这一次不请求上游**。
+///
+/// 返回的凭据要活到本次处理结束；没有占房（小体 / 内存未知 / 同一请求重读）时是 `None`，
+/// 此时整条路径与引入本模块之前完全一致。
+async fn take_body_room(
+    ctx: &Ctx,
+    wire: Wire,
+    n: usize,
+) -> Result<Option<BodyRoomGuard>, Response> {
+    let id = ctx.req_seq.fetch_add(1, Ordering::Relaxed);
+    match ctx.body_room.take(id, n as u64).await {
+        Ok(g) => Ok(g),
+        Err(full) => {
+            tracing::warn!(mib = n >> 20, held_mib = full.held >> 20, "请求体等房超时，回 503（§4.246）");
+            ctx.state.req_fail.fetch_add(1, Ordering::Relaxed);
+            ctx.state.bump_series(false);
+            Err(wire_error(
+                wire,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+                full.to_string(),
+            ))
+        }
+    }
+}
+
 pub fn wire_error(wire: Wire, status: StatusCode, kind: &str, message: impl Into<String>) -> Response {
     let msg = message.into();
     (status, axum::Json(wire.error_body(&msg, kind))).into_response()
@@ -592,6 +623,13 @@ pub async fn relay_any(
         Err(resp) => return resp,
     };
     let scoped_groups = &gate.scoped_groups;
+
+    // §4.246：先按体大小占房（1 MiB 以下不计量）。等不到房间就在此处回 503，
+    // 不选号、不扣配额、不请求上游；凭据活到本次处理结束自动归还。
+    let _room = match take_body_room(ctx, wire, raw.len()).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
 
     ctx.state
         .last_client_ts
@@ -2126,6 +2164,11 @@ async fn relay_passthrough_core(
     content_type: &str,
     model: &str,
 ) -> Response {
+    // §4.246：透传端点（embeddings / rerank / images）同样按体大小占房。
+    let _room = match take_body_room(ctx, Wire::Chat, raw.len()).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
     if let Err(resp) = check_model_and_consume(ctx, gate, model, Wire::Chat) {
         return resp;
     }
