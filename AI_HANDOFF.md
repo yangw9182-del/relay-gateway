@@ -27773,6 +27773,135 @@ npm run build      9.01s
   但 `<td>` 自己带 `px-3`，内容仍然起在 260。判断对齐要看**文字实际落在哪**，
   不是看容器 padding 是多少。差点因为「`p-0` 和其它都不一样」去改它。
 
+### 4.221 `glass` 是死类名 —— 四个卡片/弹层没有材质
+
+这一节的缺陷很安静：代码里写了 `className="glass …"`，看着像是某种玻璃卡片底座，
+但这个类从来不存在。于是那四个元素既没有背景、也没有边框和阴影，只剩下旁边顺手
+写的 `rounded-2xl` / `p-4` / `shadow-2xl` 还在生效。
+
+#### 4.221.1 三重验证：`.glass` 确实不存在
+
+第一重，看样式表。前端只有 `desktop/src/index.css` 一个 CSS 文件，里面没有任何
+`.glass` 选择器。容易混淆的是 `.apple-glass`，名字不同：
+
+```
+index.css L1088  .apple-glass {
+                   @apply border border-hairline/80 bg-surface/90 backdrop-blur-2xl
+                          backdrop-saturate-150 shadow-[0_24px_60px_rgba(0,0,0,0.2)]
+                          dark:bg-surface/90 dark:shadow-[0_28px_70px_rgba(0,0,0,0.65)];
+                 }
+```
+
+按「属性选择器之外的独立类名」扫 `(^|[ ,>\]\)])\.glass\b`，全文唯一命中就是这条
+`.apple-glass`。`.glass` 本体零处。
+
+第二重，看 Tailwind。`desktop/tailwind.config.js` 只扩展了 `colors` / `boxShadow` /
+`fontFamily`，`plugins: []`，所以也不会凭空生成一个 `glass` 工具类。
+
+第三重，看构建产物。`desktop/dist/assets/index-Bj_5MCxO.css`（102026 B）搜 `.glass{`
+与 `.glass:` 都是零命中，而 `.apple-glass{` 在。三层独立证据，同一个答案。
+
+#### 4.221.2 四个使用点，与七处正确写法的对照
+
+```
+✗ pages/Clients.tsx        L121  "glass flex flex-col justify-between gap-3 rounded-2xl p-4"
+✗ pages/Subscriptions.tsx  L299  "glass flex flex-col gap-3 rounded-2xl p-4"
+✗ pages/Subscriptions.tsx  L532  "glass w-full max-w-lg rounded-2xl p-5 shadow-2xl outline-none [animation:sheetIn_220ms…]"
+✗ pages/Subscriptions.tsx  L642  "glass w-full max-w-md rounded-2xl p-5 shadow-2xl outline-none [animation:sheetIn_220ms…]"
+```
+
+同仓里还有七处写得是对的（`apple-glass`），正好说明本意是什么：
+
+```
+✓ components/CommandPalette.tsx  L105  "rg-cmdk-panel apple-glass w-[min(580px,92vw)] …"
+✓ components/InspectorDrawer.tsx L267  "apple-glass flex h-full w-[min(540px,100%)] …"
+✓ components/SheetModal.tsx      L91   "apple-glass w-full max-w-[420px] rounded-2xl p-5 …"
+✓ components/TitleBar.tsx        L277  "apple-glass w-full max-w-[380px] rounded-2xl p-5 …"
+✓ components/Toaster.tsx         L54   "rg-toast apple-glass flex max-w-[360px] …"
+✓ pages/Checkin.tsx              L1085 "apple-glass w-full max-w-[480px] rounded-2xl p-5 …"
+```
+
+代价有多大：
+
+- `Clients.tsx` 的本机客户端卡、`Subscriptions.tsx` 的订阅池卡 —— **透明无边框的裸盒子**，
+  直接透出画布底色。全站其余卡片都有 surface 底 + hairline 边 + soft 阴影，只有这两处是
+  空的，并排看就像漏了一层。
+- `Subscriptions.tsx` 的两个弹层（OAuth 授权、Token 导入）—— 有 `shadow-2xl` 但没有
+  `bg-surface`，**面板本体全透明**，背后页面内容直接透出来，压在文字上，可读性受损。
+
+#### 4.221.3 为什么以前的 DOM 探针一次都没抓到
+
+本地开发环境里网关 `127.0.0.1:8788` 没有监听，所以 `data.clients` / `data.providers`
+都是空数组，两个页面的 `.map()` 一行都不渲染；两个弹层也是条件挂载，不点按钮不出现。
+
+于是 `document.querySelectorAll('.glass')` 在「接入客户端」和「登录反代」上返回 `[]`。
+连续几轮的空白态普查都记录「这两页没有卡片」，实际上是**空态把缺陷整个遮住了**。
+这一轮是靠读源码加扫构建产物才定位到的 —— 教训是：空态环境的 DOM 普查有盲区，
+数据驱动的列表必须回源码核。
+
+#### 4.221.4 修法：各归其位
+
+```
+两个列表卡   glass → apple-card
+两个弹层     glass → apple-glass
+```
+
+`.apple-card`（`index.css` L937）是全站十二页统一的卡片底座：
+
+```
+rounded-2xl border border-hairline/75 bg-surface shadow-soft
+transition-[box-shadow,border-color,translate,scale,transform] duration-200
+dark:border-hairline/80 dark:bg-surface/95
+```
+
+`.apple-glass`（L1088）是弹层面板底座，与上面七个弹层完全同款。注意它**不含 radius**，
+所以两个弹层的 `rounded-2xl` 必须留着。
+
+`rounded-2xl` 与 `p-4` / `p-5` 一律不动：`.apple-card` 自带 16px 圆角，重复写不冲突；
+16px 内边距本来就和别处内容卡一致。
+
+#### 4.221.5 复测
+
+```
+npx tsc --noEmit             exit 0
+reload({ignoreCache:true}) 后
+  接入客户端  .glass 元素 0，.apple-card 0（仍空态）
+  登录反代    .glass 元素 0，.apple-card 0（仍空态）
+四态未变    data-fx='on' / data-power-save='0' / data-reduce-motion='0' / data-hidden='0'
+```
+
+改完再全仓扫裸 `glass` 词（排除 `apple-glass` 与 `data-glass`），剩七处，全部合法：
+`index.css:935` 的注释、`MotionPanel.tsx:72-73` 的开关、`lib/motion.ts:82/172/184/201`
+的配置与 `root.dataset.glass = cfg.glass ? '1' : '0'`。**零死类名残留。**
+
+因为网关不通，卡片和弹层依旧渲染不出来，所以这一节是**结构性验证**（源码 + 构建产物
++ 类型检查），不是视觉验证。这一点必须记诚实，不能写成「眼见为实」。
+
+#### 4.221.6 门禁
+
+```
+npx tsc --noEmit   exit 0
+chkcss.py          3257 行 / 158745 B / braces 301=301 / unclosed 0（未动 CSS）
+chkbt.py           issues 0 / 1936 行（未动 pages/Overview.tsx）
+npm run build      7.74s
+                   CSS index-Bj_5MCxO.css 102.03 kB（hash 未变 —— 删的是一个从来不存在
+                       的类，样式表本来就没为它产生任何字节）
+                   JS  index-BYBCQ3Ca.js 418.87 kB
+```
+
+#### 4.221.7 踩坑
+
+- **空态会让 DOM 普查说谎。** 列表为空时 `querySelectorAll` 返回 `[]`，看着像「这里没东西
+  要查」，其实是「无法查」。凡是数据驱动的组件，DOM 探针只能当补充，主证据得回源码。
+
+- **类名长得像就以为存在。** `apple-glass` 太接近 `glass`，前面几轮扫到 `apple-glass`
+  就顺手过了，没有对裸 `glass` 做单独断言。以后核类名要连**前缀**一起看，别被相似名
+  带过去。
+
+- **删掉一个不存在的类，构建产物一分钱不变。** 这一轮 CSS hash 与体积完全没动 ——
+  这不是「改动没生效」，恰恰是「改的就是一个零字节的东西」。判断改动有没有落地要看
+  源码与 `tsc`，不能只看 build 尺寸。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
