@@ -33974,6 +33974,176 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
 
 与最近几节的接续：§4.242 tools 形状、§4.247 tool call id、§4.248 纯文本 part、§4.250 tool 图片搬运、§4.251 思考进 `reasoning_content`、§4.252 空白 assistant 轮、§4.253 工具配对、§4.254 developer 角色、本节 `reasoning_details` 收拢 —— 九节同在一个 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律。
 
+### 4.256 magpie mistralThinking 把 reasoning 字段改成 Mistral 的 typed thinking part（chat::mistral_thinking / mistral_model）—— Mistral 只认 thinking part
+
+#### 4.256.1 本轮范围与结论
+
+Mistral 的 Chat API 对 `reasoning_content` / `reasoning` / `reasoning_text` / `reasoning_details` 四个思考字段**一律回 422 `extra_forbidden`**（magpie #494），它只认自己返还思考用的形状：`content` 里一个 `{"type":"thinking","thinking":[{"type":"text","text":"…"}]}` 的 part。于是 agent 把思考按 OpenCode / OpenRouter 的字段回放，Mistral 就整轮拒绝。
+
+本轮把 magpie `internal/gateway/chattidy.go`（pin `7eb2342`）里的 `mistralThinking` 移植成 `chat::mistral_thinking`，并补 `chat::mistral_model` 做模型门控：对每条带任一 reasoning 字段的消息，先取思考、把四个字段全删掉，再把思考做成 typed thinking part **插在 `content` 之前的首位**。
+
+**为什么还需要门控**：`reasoning_content` 等字段对 DeepSeek / Kimi 等上游是**必须**的（§4.251 / §4.255 写入与保留的正是它们），无条件改写成 part 会让那些上游丢掉思考甚至拒收。所以只在「模型名看得出是 Mistral 家」时才做 —— 与 §4.255 同一套路。
+
+| 场景 | 旧行为 | 新行为（Mistral 模型） | 新行为（其它模型） |
+|---|---|---|---|
+| assistant + 非空 `reasoning_content` + 字符串 `content` | 原样 | `content` 变 `[thinking part, {"type":"text","text":<原 content>}]`，字段被删 | 原样（一字不动） |
+| assistant + `content` 是 part 列表 | 原样 | `[thinking part, …原 part]` | 原样 |
+| assistant + `content` 是 null（纯 tool call 轮） | 原样 | `content` 只剩 `[thinking part]` | 原样 |
+| assistant + `content` 是空串 `""` | 原样 | `content` 只剩 `[thinking part]` | 原样 |
+| 思考只有空白（含 DeepSeek 占位空格） | 原样 | **只删字段**，`content` 不碰 | 原样 |
+| 非 assistant 轮带 reasoning 字段 | 原样 | **只删字段**，`content` 不碰 | 原样 |
+| `reasoning_details` 多个项 | 原样 | 走 `reasoning_text` 拼接（`text` 优先，无则 `summary`）变一个 thinking part | 原样 |
+| 消息不带四个字段之一 | 原样 | 原样（`false`） | 原样 |
+| 无 `messages` / 非对象 / `messages` 非数组 | 原样 | 原样（`false`） | 原样 |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs`：`pub fn mistral_thinking(&mut Value) -> bool`、`pub fn mistral_model(&str) -> bool` + 9 个单测 |
+| 挂点 | `crates/gw-api/src/relay.rs` 的 `normalize_wire_payload`：`Wire::Chat` 分支，在 `reasoning_details_as_content`（§4.255）之后、`Ok(v)` 之前，带 `mistral_model` 门控 |
+| 依赖 | 无新增（纯 `serde_json`，`Cargo.toml` / `Cargo.lock` 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 118 → **127**）；clippy 无新 warning；`rustfmt --check chat.rs` RC=0 |
+
+**与 §4.255 的关系**：两条都按模型门控、都排在最末；`kimi_model` 与 `mistral_model` 互斥（Kimi/Moonshot vs Mistral 系），所以同一个请求最多只会命中其中一条。§4.255 把 `reasoning_details` 收进 `reasoning_content`；本条把 `reasoning_content` 变成 thinking part。
+
+#### 4.256.2 契约一：`mistral_model` 的模型名判定
+
+```rust
+pub fn mistral_model(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    m.contains("mistral")
+        || m.contains("ministral")
+        || m.contains("magistral")
+        || m.contains("codestral")
+        || m.contains("pixtral")
+}
+```
+
+- 五个词根覆盖 Mistral 全系：`mistral-large-latest` / `Mistral-Small-3.2`、`ministral-8b`、`magistral-medium`、`codestral-2508`、`pixtral-12b`，聚合商前缀如 `mistralai/mistral-nemo` 也因 `contains("mistral")` 命中。
+- 只折 ASCII 大小写（模型名都是 ASCII），不做 Unicode 归一。
+- 与 `kimi_model` 一样，门控看的是**模型名**：本地 `normalize_wire_payload` 拿不到 host / vendor preset，这是唯一的稳定信号。
+
+#### 4.256.3 契约二：`mistral_thinking` 的主体
+
+```rust
+pub fn mistral_thinking(payload: &mut Value) -> bool
+```
+
+对 `messages` 里每条**对象**消息：
+
+1. **命中判据**：四个字段 `reasoning_content` / `reasoning` / `reasoning_text` / `reasoning_details` 至少有一个键在 → 否则 `continue`（一字不动）。
+2. `let think = reasoning_text(o)` —— 复用 §4.251 的私有函数（顺序：前三个里第一个非空字符串，否则 `reasoning_details[]` 的 `text`（空则 `summary`）逐项拼接）。
+3. 四个字段**全部 `remove`**（不管后面的分支走哪条）。
+4. `role` 必须是 `assistant` 且 `think` **trim 后非空**，否则 `changed = true; continue`（只删字段、不碰 `content`）。
+5. 组装新的 `content`（`Vec<Value>`）：
+   - 第一项固定：`{"type":"thinking","thinking":[{"type":"text","text":think}]}`；
+   - 原 `content` 是数组 → 原有 part 依序接在后面；
+   - 原 `content` 是非空字符串 → 接一项 `{"type":"text","text":<原字符串>}`；
+   - 其它（`null` / 缺失 / 空串）→ 什么都不接；
+   - `o.insert("content", Value::Array(parts))`，`changed = true`。
+6. 返回 `changed`。
+
+**三处细节**：
+
+- **思考优先于 `content`**：thinking part 永远在首位，文本 / part 列表都往后排（上游 `parts := []json.RawMessage{thinking}` 同样）。
+- **`content` 是空串时不补 text part**：上游 `case decodeJSON(c, &s) == nil && s != ""` 只接非空串；空串不产生多余的 `{"type":"text","text":""}`。
+- **`tool_calls` 不动**：纯 tool call 轮（`content: null`）变成「只有 thinking part 的 content」+ 原 `tool_calls`，与上游一致。
+
+#### 4.256.4 措辞与同轮新函数的边界对齐
+
+| 本文件已有函数 | 是否要求 | 行为差异 |
+|---|---|---|
+| `reasoning_text`（§4.251） | **复用** | 取值与拼接规则一字不改，四条函数共用同一判据 |
+| `with_reasoning_on_tool_turns`（§4.251） | 同轮先跑 | 往 `reasoning_content` 写；其后若命中本条（Mistral）会被转成 part —— 结果正确（思考保留、字段删净） |
+| `reasoning_details_as_content`（§4.255） | 同轮先跑 | 只在 Kimi 模型触发，与本条门控互斥 |
+| `kimi_model`（§4.255） | 同族 | 同样按模型名子串判定；本条多列五个词根 |
+| `tool_pairs_out`（§4.253） | 同轮先跑 | 不动 reasoning 字段；本条在它之后，改写的是**最终**消息的 `content` |
+
+三条同级纪律：`&mut Value -> bool`、无相关输入返回 `false` 且不写任何字段、在 `normalize_wire_payload` 的 Chat 分支里按顺序调用。
+
+#### 4.256.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 门控按模型名 | `mistral_model`（`mistral`/`ministral`/`magistral`/`codestral`/`pixtral` 子串） | 本地拿不到 host / vendor preset；模型名是唯一稳定信号 |
+| 四个字段一律删 | 不管走哪条分支先 `remove` | Mistral 拒的是字段存在本身；空思考占位也拒 |
+| 空白思考只删不加 part | `trim().is_empty()` 即 `continue` | DeepSeek 重放的单个空格占位（§4.251 提过）不该变成空的 thinking part（上游 #4906） |
+| 非 assistant 轮只删字段 | `role != Some("assistant")` 即 `continue` | 只有 assistant 轮有「思考」语义；别处出现该字段是垃圾 |
+| 思考 part 形状固定 | `{"type":"thinking","thinking":[{"type":"text","text":…}]}` | 与上游 `marshalPlain` 的字面量完全一致 |
+| 不新增依赖 | 纯 `serde_json` | 无哈希、无编解码 |
+
+#### 4.256.6 接入点与出口分发
+
+`crates/gw-api/src/relay.rs` 的 `normalize_wire_payload` 的 `Wire::Chat` 分支现在是十步，本条是最后一步：
+
+```rust
+let asked_model = v.get("model").and_then(Value::as_str).or(model_hint).map(str::to_string);
+if asked_model.as_deref().is_some_and(chat::kimi_model)
+    && chat::reasoning_details_as_content(&mut v) { ... §4.255 }
+if asked_model.as_deref().is_some_and(chat::mistral_model)
+    && chat::mistral_thinking(&mut v) { ... §4.256 }
+Ok(v)
+```
+
+**为什么取 `model` 再退 `model_hint`**：与 §4.255 相同 —— `relay_any` 在 `normalize_wire_payload` 之后才把 `model` 插进 `v`，而客户端有时只在路径 / 路由参数里给模型。先读 `v["model"]`、没有再用 `model_hint`；两个都没有则门控为假，一字不动。变量由 `kimi_model` 改名为 `asked_model`（同一个值供两条门控使用，避免名字误导）。
+
+**为什么必须在这一层**：`cap_body` 缓存命中会**绕过**后面那段重编码，只在重编码处改会漏；`normalize_wire_payload` 在任何缓存/重编码之前生效。
+
+**覆盖范围**：`relay_any` 消费的 Chat 入口（`chat_completions`、`global_chat`、`responses`、`messages`、`legacy_completions`、`gemini` 等）凡经 `normalize_wire_payload(Wire::Chat, …)` 的都被覆盖。**不经过**的原样转发路径（`relay_passthrough_core` 及其 `passthrough_for_group`）不享受本条 —— 与前面各节同样边界。
+
+出口侧不需要改动。
+
+#### 4.256.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0 (1m 26s)
+cargo test --workspace                                         RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 127（118 + 9），0 failed
+cargo test -p gw-protocol                                      127 passed / 0 failed
+cargo clippy -p gw-protocol -p gw-api --all-targets             CLIPPY_DONE（修掉一处新 warning：`map_or(true, …)` → `is_none_or(…)`）
+rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
+```
+
+9 个单测（追加在 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_reasoning_content_becomes_a_typed_thinking_part` | 字符串 content → `[thinking, text]`，`reasoning_content` 被删；再跑一次 false 且不变 |
+| `a_content_list_keeps_its_parts_after_the_thinking` | 列表 content → `[thinking, a, b]`，`reasoning` 被删 |
+| `a_tool_call_turn_with_no_text_has_the_thinking_part_alone` | `content: null` + `tool_calls` → content 只有 thinking part，`tool_calls[0].id` 保留 |
+| `reasoning_details_are_folded_in_too` | 两项 details（text + summary）拼成一个 thinking part，`reasoning_details` 被删 |
+| `a_blank_thinking_only_loses_its_fields` | `reasoning_content: "   "` → 字段删、content 不变 |
+| `a_non_assistant_turn_only_loses_its_fields` | user 轮的 `reasoning_content` → 字段删、content 不变 |
+| `messages_without_reasoning_are_left_alone` | 无 reasoning 字段 → false 且 Value 不变 |
+| `bodies_without_messages_are_left_alone_for_mistral_thinking` | 数组体 / 无 messages → false 且不变 |
+| `only_mistral_models_ask_for_the_thinking_part` | 7 个 Mistral 系名（含大小写混合、聚合商前缀、五个词根）为真；`gpt-5` / `kimi-k2` / `deepseek-chat` / `claude-sonnet-4-5` / 空串为假 |
+
+改动文件清单（2 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/chat.rs` | LF | **108376 B → 116188 B，2710 → 2911 行**：在 `kimi_model` 之后、`#[cfg(test)]` 之前新增 `mistral_model` + `mistral_thinking` + 9 测；已 rustfmt |
+| `crates/gw-api/src/relay.rs` | LF | **108821 B → 109390 B，2522 → 2530 行**：`kimi_model` 局部变量改名 `asked_model`，在 `reasoning_details_as_content` 之后加 4 行中文注释 + `mistral_model` 门控调用 |
+
+#### 4.256.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（五条）：
+
+1. **非 Mistral 模型一字不动**：门控为假时 `mistral_thinking` 不被调用，`Value` 与调用前逐字节相同。
+2. **没有四个 reasoning 字段之一就不写任何字节**：函数直接返回 `false`，连 `content` 都不看。
+3. **空白思考与非 assistant 轮只删字段**：不产生空的 / 无意义的 thinking part，也不改 `content`。
+4. **`content` 只在 assistant + 非空思考时改写**：列表保留原有 part 顺序；字符串变 `{"type":"text","text":s}`；`null` / 缺失 / 空串不补多余 part。
+5. **十步顺序不互相干扰**：本条只碰四个 reasoning 字段与 `content`（且只在 `mistral_model` 时）；前面各步改的 `role` / `tools[]` / `tool_calls[].id` / `reasoning_content` / 消息增删都不与它冲突，且本条排最后，看到的是**最终**消息列表。
+
+**已知取舍**（四项）：
+
+- **门控靠模型名而非 host / vendor preset**：上游条件是 `p.VendorPreset() == "mistral" || p.VendorHost() == "api.mistral.ai"`；本地 `normalize_wire_payload` 没有选号信息，只能看模型名。后果：模型别名不含五个词根的自建 Mistral 上游不会命中；模型名里带 `mistral` 的非 Mistral 上游会被改写（思考变成它可能不认识的 thinking part，字段被删）。
+- **只覆盖 `normalize_wire_payload` 的 Chat 分支**：`relay_passthrough*` 原样转发路径不改 body —— 与前面各节同样边界。
+- **`mistralImageLimit` 未移植**：上游在 `mistralThinking` 之后还有 `body = mistralImageLimit(body)`（Mistral 的图像数量上限），那是另一套按图片计数的逻辑，本轮不做。
+- **不改 Responses 侧**：上游对 Responses 请求另有 `mistralResponsesFit` / `mistralToolsOff` / `withoutClaudeSeals` 等多处适配，本轮只做 Chat 请求里的这一条。
+
+与最近几节的接续：§4.251 把思考搬进 `reasoning_content`、§4.255 把 `reasoning_details` 收进 `reasoning_content`（Kimi）、本节把 `reasoning_content` 等改写成 Mistral 的 thinking part —— 三条都在「不同上游认不同思考字段」这条线上，各自按模型名门控、没命中就逐字节不动。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
