@@ -860,6 +860,21 @@ fn normalize_translated_payload(
 /// §4.289：回复侧去代码围栏的接线。请求要求了结构化输出（`response_format` 是
 /// json_schema / json_object）才把整段回复外面的围栏去掉，移植 magpie
 /// `format_fence.go` 的 `unfencedResult`；识别与去围栏在 `chat::unfenced_reply`。
+/// §4.292：只有在这次请求真的产生了占位符（`masked`）时才把占位符说明放进指令区，
+/// 接续已存储的 Responses 回合（`previous_response_id` 非空）不加 —— 那类请求每一轮
+/// 都会带着同一段说明往上游堆。识别与安放在 `chat::with_placeholder_note`。
+fn note_placeholders(obj: &mut serde_json::Map<String, Value>, masked: bool) -> bool {
+    if !masked
+        || obj
+            .get("previous_response_id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+    {
+        return false;
+    }
+    chat::with_placeholder_note(obj, chat::PLACEHOLDER_NOTE)
+}
+
 fn unfence_reply_when_asked(reply: &mut Value, wants_json: bool) -> bool {
     chat::unfenced_reply(reply, wants_json)
 }
@@ -1220,6 +1235,14 @@ pub async fn relay_any(
     } else {
         None
     };
+
+    // §4.292：这次真产生了占位符，就把「它们是替身、会还原、别改写」这句说明放进指令区。
+    // 移植 magpie `placeholder_note.go` 的 `withNoteChat`（`notesPlaceholders` 的两条门控
+    // 在本地只剩一条：接续已存储的 Responses 回合不加，因为说明每轮都说会堆叠）。没有
+    // 命中占位符的请求一个字节不动 —— 脱敏默认关闭、且 shape 模式不产花括号占位符。
+    if note_placeholders(obj, mask_map.is_some()) {
+        tracing::info!("已把占位符说明放进指令区（§4.292）");
+    }
 
     // 订阅反向代理池直通（WorkBuddy / Trae / Codex / Copilot / Gemini / Claude）：
     // 关闭时 any_enabled() 为 false，仅一次 AtomicBool 读即跳过，零锁零分配。
@@ -2805,7 +2828,7 @@ mod tests {
     use super::{
         anthropic_output_effort, anthropic_output_format, chat_to_responses_json,
         encode_nonstream_response, hedge_eligible, max_attempts, names_thread,
-        normalize_translated_payload, normalize_wire_payload, responses_to_chat,
+        note_placeholders, normalize_translated_payload, normalize_wire_payload, responses_to_chat,
         thread_unsupported_body, unfence_reply_when_asked,
     };
     use gw_protocol::Wire;
@@ -3628,5 +3651,44 @@ mod tests {
         });
         let chat_both = normalize_translated_payload(Wire::Anthropic, &both, None, None).unwrap();
         assert_eq!(chat_both["reasoning_effort"], "low");
+    }
+
+    #[test]
+    fn a_masked_request_gets_the_placeholder_note_in_its_instruction_area() {
+        let mut body = json!({"model": "m", "messages": [
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "content": "use {{EMAIL_ab12cd34}}"}
+        ]});
+        let obj = body.as_object_mut().unwrap();
+        assert!(note_placeholders(obj, true));
+        let want = format!("be brief\n\n{}", gw_protocol::chat::PLACEHOLDER_NOTE);
+        assert_eq!(body["messages"][0]["content"], json!(want));
+        assert_eq!(body["messages"][1]["content"], "use {{EMAIL_ab12cd34}}");
+    }
+
+    #[test]
+    fn an_unmasked_request_is_untouched_by_the_placeholder_note_rule() {
+        let mut body = json!({"model": "m", "messages": [
+            {"role": "user", "content": "use {{EMAIL_ab12cd34}}"}
+        ]});
+        let before = serde_json::to_string(&body).unwrap();
+        let obj = body.as_object_mut().unwrap();
+        assert!(!note_placeholders(obj, false));
+        assert_eq!(serde_json::to_string(&body).unwrap(), before);
+    }
+
+    #[test]
+    fn a_continued_response_request_gets_no_placeholder_note() {
+        let mut body = json!({"model": "m", "previous_response_id": "resp_1", "messages": [
+            {"role": "user", "content": "use {{EMAIL_ab12cd34}}"}
+        ]});
+        let before = serde_json::to_string(&body).unwrap();
+        let obj = body.as_object_mut().unwrap();
+        assert!(!note_placeholders(obj, true));
+        assert_eq!(serde_json::to_string(&body).unwrap(), before);
+        let mut empty = json!({"model": "m", "previous_response_id": "", "messages": []});
+        let obj = empty.as_object_mut().unwrap();
+        assert!(note_placeholders(obj, true));
+        assert_eq!(empty["messages"].as_array().unwrap().len(), 1);
     }
 }

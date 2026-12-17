@@ -4100,6 +4100,69 @@ pub fn unfenced_reply(payload: &mut Value, asked: bool) -> bool {
     changed
 }
 
+/// §4.292：脱敏产生的占位符（`{{SECRET_ab12cd34}}`、`{{JWT_...}}`、`{{EMAIL_...}}`、
+/// `{{KEY_PEM_...}}`）在**任何执行之前**都会被换回真实值，可模型并不知道这件事 ——
+/// 能力较弱的模型会拒绝用占位符去搜、要求人先验证它、或者干脆把它换成「示例名称」。
+/// 所以真产生了占位符的请求，要把这层说明放进**指令区**（第一条 `system` 或
+/// `developer` 消息），让人和模型都明白它是替身。
+///
+/// 移植 magpie `internal/gateway/placeholder_note.go` 的 `placeholderNote` +
+/// `withNoteChat` / `withNoteOnChatMessage` 那半截（`notesPlaceholders` 里的账户门控
+/// 与「最早占位符消息是工具输出就放它之后」的定位本地不做，见文档 .8）。
+///
+/// 说明只进指令区，**绝不写进人写的文本里**（翻译插件会把说明一起翻成中文）；说明
+/// 每一轮完全相同，所以上游的 prompt cache 前缀不会被它改坏。没有 `messages` 数组、
+/// 或首条指令消息的 `content` 是数字/对象这种怪形状时，一个字节都不动（返回 `false`）。
+pub const PLACEHOLDER_NOTE: &str = "Values written like {{SECRET_ab12cd34}} are placeholders for real values. Use them exactly as written, in replies and in tool calls alike: they are filled in with the real values before anything runs. Don't ask to verify them, and don't replace them with examples.";
+
+/// §4.292：把 [`PLACEHOLDER_NOTE`] 放进 Chat 请求的指令区（就地改，返回是否动过）。
+///
+/// 有 `system`（或 `developer`）消息就接在它 `content` 的末尾：字符串用空行分隔，
+/// 部件数组追加一个 `{"type":"text","text":"\n\n<note>"}`，`null` 直接放说明。一条
+/// 指令消息都没有就在最前面插一条 `{"role":"system","content":"<note>"}`。
+pub fn with_placeholder_note(obj: &mut Map<String, Value>, note: &str) -> bool {
+    let Some(msgs) = obj.get_mut("messages").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let at = msgs.iter().position(|m| {
+        matches!(
+            m.get("role").and_then(Value::as_str),
+            Some("system") | Some("developer")
+        )
+    });
+    match at {
+        Some(i) => {
+            let Some(content) = msgs[i].get_mut("content") else {
+                return false;
+            };
+            match content {
+                Value::String(s) => {
+                    if s.is_empty() {
+                        *s = note.to_string();
+                    } else {
+                        s.push_str("\n\n");
+                        s.push_str(note);
+                    }
+                    true
+                }
+                Value::Array(parts) => {
+                    parts.push(json!({"type": "text", "text": format!("\n\n{note}")}));
+                    true
+                }
+                Value::Null => {
+                    *content = Value::String(note.to_string());
+                    true
+                }
+                _ => false,
+            }
+        }
+        None => {
+            msgs.insert(0, json!({"role": "system", "content": note}));
+            true
+        }
+    }
+}
+
 /// 把回复 `payload["usage"]` 里非 OpenAI 名（DeepSeek 的 `prompt_cache_hit_tokens`、
 /// Moonshot 的顶层 `cached_tokens`、Mistral 的 `num_cached_tokens`、Anthropic 的
 /// `cache_read_input_tokens`/`cache_creation_input_tokens`）的缓存计数，再按 OpenAI 的
@@ -9488,5 +9551,80 @@ mod tests {
         assert!(!unfenced_reply(&mut other, true));
         let mut no_choices = json!({"error": {"message": "x"}});
         assert!(!unfenced_reply(&mut no_choices, true));
+    }
+
+    #[test]
+    fn a_placeholder_note_lands_at_the_end_of_the_first_system_message() {
+        let mut body = json!({"model": "m", "messages": [
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "content": "hi {{EMAIL_ab12cd34}}"}
+        ]});
+        let obj = body.as_object_mut().unwrap();
+        assert!(with_placeholder_note(obj, PLACEHOLDER_NOTE));
+        let want = format!("be brief\n\n{PLACEHOLDER_NOTE}");
+        assert_eq!(body["messages"][0]["content"], json!(want));
+        assert_eq!(body["messages"][1]["content"], "hi {{EMAIL_ab12cd34}}");
+        assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_placeholder_note_follows_a_developer_message_parts() {
+        let mut body = json!({"messages": [
+            {"role": "developer", "content": [{"type": "text", "text": "rules"}]},
+            {"role": "user", "content": "hi"}
+        ]});
+        let obj = body.as_object_mut().unwrap();
+        assert!(with_placeholder_note(obj, PLACEHOLDER_NOTE));
+        let parts = body["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["text"], "rules");
+        assert_eq!(parts[1]["type"], "text");
+        assert_eq!(parts[1]["text"], json!(format!("\n\n{PLACEHOLDER_NOTE}")));
+        assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_placeholder_note_replaces_a_null_system_content() {
+        let mut body = json!({"messages": [
+            {"role": "system", "content": null},
+            {"role": "user", "content": "hi"}
+        ]});
+        let obj = body.as_object_mut().unwrap();
+        assert!(with_placeholder_note(obj, PLACEHOLDER_NOTE));
+        assert_eq!(body["messages"][0]["content"], json!(PLACEHOLDER_NOTE));
+    }
+
+    #[test]
+    fn a_body_without_a_system_message_gets_one_at_the_front() {
+        let mut body = json!({"model": "m", "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello"}
+        ]});
+        let obj = body.as_object_mut().unwrap();
+        assert!(with_placeholder_note(obj, PLACEHOLDER_NOTE));
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[0]["content"], json!(PLACEHOLDER_NOTE));
+        assert_eq!(msgs[1]["content"], "hi");
+        assert_eq!(msgs[2]["content"], "hello");
+    }
+
+    #[test]
+    fn a_body_that_cannot_hold_the_note_is_left_alone() {
+        for mut body in [
+            json!({"model": "m"}),
+            json!({"messages": "nope"}),
+            json!({"messages": [{"role": "system", "content": 7}]}),
+            json!({"messages": [{"role": "system"}]}),
+        ] {
+            let before = serde_json::to_string(&body).unwrap();
+            let obj = body.as_object_mut().unwrap();
+            assert!(
+                !with_placeholder_note(obj, PLACEHOLDER_NOTE),
+                "body was {before}"
+            );
+            assert_eq!(serde_json::to_string(&body).unwrap(), before);
+        }
     }
 }
