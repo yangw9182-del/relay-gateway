@@ -237,9 +237,66 @@ fn search_found(tools: &[Value]) -> String {
     }
 }
 
+/// §4.298：Codex 的 custom 工具（`type:"custom"` —— 代码模式里的 exec、apply_patch）
+/// 的调用带的是自由形式的文本，Responses 里由 `format` 描述它（`text`，或某种语法
+/// 的 `grammar`）。翻译成 Chat 时没有 custom 这个形状，只能当成一个只收 `input`
+/// 字符串的函数交给上游：参数 schema 固定（上游 `customSchema`），说明由工具自己的
+/// 描述、这段交代与语法拼起来（上游 `customDescription`）。
+const CUSTOM_TOOL: &str = "custom";
+
+const CUSTOM_INPUT_DESCRIPTION: &str =
+    "The tool's free-form input, the whole of it, exactly as it is to be run.";
+
+const CUSTOM_INPUT_NOTE: &str = "Put the tool's whole free-form input, as it is to be run, \
+in the `input` string; it is passed on as written, so it is not itself JSON.";
+
+fn custom_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {"input": {"type": "string", "description": CUSTOM_INPUT_DESCRIPTION}},
+        "required": ["input"],
+        "additionalProperties": false
+    })
+}
+
+fn custom_description(tl: &Value) -> String {
+    let mut d = tl
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if !d.is_empty() {
+        d.push_str("\n\n");
+    }
+    d.push_str(CUSTOM_INPUT_NOTE);
+    if let Some(f) = tl.get("format").and_then(Value::as_object) {
+        let def = f
+            .get("definition")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if f.get("type").and_then(Value::as_str) == Some("grammar") && !def.is_empty() {
+            let syntax = f.get("syntax").and_then(Value::as_str).unwrap_or("").trim();
+            let syntax = if syntax.is_empty() { "the" } else { syntax };
+            d.push_str(&format!(
+                "\n\nThe input follows this {syntax} grammar:\n{def}"
+            ));
+        }
+    }
+    d
+}
+
 fn chat_function_from_responses(name: &str, tl: &Value) -> Value {
     let mut fn_obj = Map::new();
     fn_obj.insert("name".into(), json!(name));
+    if tl.get("type").and_then(Value::as_str) == Some(CUSTOM_TOOL) {
+        // §4.298：custom 工具没有 `parameters`，交上去的是只收 `input` 的固定 schema；
+        // 也没有 `strict`（上游 `offer` 对 custom 不传 Strict）。
+        fn_obj.insert("parameters".into(), custom_schema());
+        fn_obj.insert("description".into(), json!(custom_description(tl)));
+        return json!({"type": "function", "function": Value::Object(fn_obj)});
+    }
     fn_obj.insert(
         "parameters".into(),
         tl.get("parameters")
@@ -414,6 +471,42 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
                             }]
                         }));
                     }
+                    Some("custom_tool_call") => {
+                        // §4.298：custom 工具（exec / apply_patch）的调用带 `input` 自由
+                        // 文本而不是 `arguments`；交上去的函数只收 `input`，所以历史里
+                        // 的调用把文本包成 `{"input": …}`（上游 `json.Marshal` 那一步）。
+                        let cid = obj
+                            .get("call_id")
+                            .or_else(|| obj.get("id"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("call_1");
+                        let name = obj.get("name").and_then(Value::as_str).unwrap_or("");
+                        let input = obj.get("input").and_then(Value::as_str).unwrap_or("");
+                        let args = json!({"input": input}).to_string();
+                        messages.push(json!({
+                            "role": "assistant",
+                            "content": Value::Null,
+                            "tool_calls": [{
+                                "id": cid,
+                                "type": "function",
+                                "function": {"name": name, "arguments": args}
+                            }]
+                        }));
+                    }
+                    Some("custom_tool_call_output") => {
+                        // §4.298：custom 调用的结果与 `function_call_output` 同一形状。
+                        let cid = obj.get("call_id").and_then(Value::as_str).unwrap_or("");
+                        let content = match obj.get("output") {
+                            Some(Value::String(s)) => s.clone(),
+                            Some(other) => other.to_string(),
+                            None => String::new(),
+                        };
+                        messages.push(json!({
+                            "role": "tool",
+                            "tool_call_id": cid,
+                            "content": content,
+                        }));
+                    }
                     Some("function_call_output") => {
                         let cid = obj.get("call_id").and_then(Value::as_str).unwrap_or("");
                         let content = match obj.get("output") {
@@ -522,9 +615,11 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
     let mut ct = Vec::new();
     for tl in tools {
         let kind = tl.get("type").and_then(Value::as_str).unwrap_or("");
-        if kind == "function" {
+        if kind == "function" || kind == CUSTOM_TOOL {
+            // §4.298：custom 工具（Codex 的 exec / apply_patch）也当普通函数交给上游，
+            // 否则这个工具到不了模型 —— 模型永远不会写 patch、不会跑代码。
             if let Some(name) = tl.get("name").and_then(Value::as_str) {
-                ct.push(chat_function_from_responses(name, tl));
+                push_unique_tool(&mut ct, name, tl);
             }
         } else if kind == TOOL_SEARCH && search_offered {
             // §4.297：检索工具本身也当普通函数交给上游，名字就是 `tool_search`。
@@ -1642,5 +1737,107 @@ mod tests {
             .map(|t| t["function"]["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, vec!["lookup"]);
+    }
+
+    #[test]
+    fn a_custom_tool_is_offered_as_a_function_taking_its_input() {
+        let req = json!({
+            "model": "gpt-5",
+            "tools": [{"type": "custom", "name": "apply_patch", "description": "Apply a patch.",
+                "format": {"type": "grammar", "syntax": "lark", "definition": "start: /.+/"}}],
+            "input": []
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let f = &chat["tools"][0]["function"];
+        assert_eq!(f["name"], "apply_patch");
+        assert_eq!(f["parameters"]["type"], "object");
+        assert_eq!(f["parameters"]["properties"]["input"]["type"], "string");
+        assert_eq!(f["parameters"]["required"][0], "input");
+        assert_eq!(f["parameters"]["additionalProperties"], false);
+        let d = f["description"].as_str().unwrap();
+        assert!(d.starts_with("Apply a patch."), "{d}");
+        assert!(d.contains("in the `input` string"), "{d}");
+        assert!(d.contains("this lark grammar"), "{d}");
+        assert!(d.contains("start: /.+/"), "{d}");
+        // custom 工具不带 strict。
+        assert!(f.get("strict").is_none());
+    }
+
+    #[test]
+    fn a_custom_tool_without_a_description_still_says_what_its_input_is() {
+        let req = json!({
+            "model": "gpt-5",
+            "tools": [{"type": "custom", "name": "exec", "format": {"type": "text"}}],
+            "input": []
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let d = chat["tools"][0]["function"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(d.starts_with("Put the tool's whole free-form input"), "{d}");
+        assert!(!d.contains("grammar"), "{d}");
+    }
+
+    #[test]
+    fn a_custom_call_and_its_output_become_a_call_and_a_tool_message() {
+        let req = json!({
+            "model": "gpt-5",
+            "tools": [{"type": "custom", "name": "apply_patch"}],
+            "input": [
+                {"type": "custom_tool_call", "call_id": "call_p1", "name": "apply_patch",
+                    "input": "*** Begin Patch\n*** End Patch"},
+                {"type": "custom_tool_call_output", "call_id": "call_p1", "output": "Done"}
+            ]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let call = &chat["messages"][0];
+        assert_eq!(call["role"], "assistant");
+        assert_eq!(call["tool_calls"][0]["id"], "call_p1");
+        assert_eq!(call["tool_calls"][0]["function"]["name"], "apply_patch");
+        let args: serde_json::Value = serde_json::from_str(
+            call["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(args["input"], "*** Begin Patch\n*** End Patch");
+        let out = &chat["messages"][1];
+        assert_eq!(out["role"], "tool");
+        assert_eq!(out["tool_call_id"], "call_p1");
+        assert_eq!(out["content"], "Done");
+    }
+
+    #[test]
+    fn a_custom_tool_beside_a_function_is_kept_apart_by_name() {
+        let req = json!({
+            "model": "gpt-5",
+            "tools": [
+                {"type": "function", "name": "lookup", "parameters": {"type": "object"}},
+                {"type": "custom", "name": "lookup"}
+            ],
+            "input": []
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let names: Vec<&str> = chat["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        // 同名只留先到的那个（上游 `addTool` / `toolKey` 同一条）。
+        assert_eq!(names, vec!["lookup"]);
+    }
+
+    #[test]
+    fn a_request_without_custom_tools_is_untouched() {
+        let req = json!({
+            "model": "gpt-5",
+            "tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}],
+            "input": [{"type": "message", "role": "user", "content": "hi"}]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        assert_eq!(chat["tools"][0]["function"]["name"], "lookup");
+        assert!(chat["tools"][0]["function"].get("description").is_none());
+        assert_eq!(chat["messages"][0]["content"], "hi");
     }
 }
