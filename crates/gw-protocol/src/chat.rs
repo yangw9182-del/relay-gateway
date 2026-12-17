@@ -3087,6 +3087,351 @@ pub fn kimi_locked_sampling(payload: &mut Value) -> bool {
     changed
 }
 
+/// 模型名是不是 Gemini 家（`gemini-3.8-flash`、中继写的 `google/gemini-…`、
+/// `vertex_ai/gemini-…`）。
+///
+/// 移植 magpie `internal/gateway/gemini_schema.go` 的 `geminiNamed`：取最后一个 `/`
+/// 之后、小写、`starts_with("gemini")`。与 [`deepseek_model`] 同形，而不是
+/// [`kimi_model`] 那种 `contains` —— 名字里带 gemini 的别家模型（自建的
+/// `my-gemini-proxy` 之类）不该被改。
+pub fn gemini_model(model: &str) -> bool {
+    let id = match model.rfind('/') {
+        Some(i) => &model[i + 1..],
+        None => model,
+    };
+    id.to_ascii_lowercase().starts_with("gemini")
+}
+
+/// schema 里「值是名字到 schema 的映射」的关键字（Gemini 那份表，与
+/// [`SUBSCHEMA_MAP_KEYS`] 同五个）。
+const GEMINI_SHAPE_MAPS: [&str; 5] = [
+    "properties",
+    "patternProperties",
+    "$defs",
+    "definitions",
+    "dependentSchemas",
+];
+
+/// 整形（剔布尔 schema 与 `x-` 关键字）时需要走进去的单值关键字。**含 `not` 与 `if`**：
+/// 它们的位置上也可能是布尔 schema，同样装不进 Schema 对象。
+const GEMINI_SHAPE_ONES: [&str; 8] = [
+    "items",
+    "contains",
+    "propertyNames",
+    "not",
+    "if",
+    "then",
+    "else",
+    "contentSchema",
+];
+
+/// 整形时需要逐个走进去的列表关键字。
+const GEMINI_SHAPE_LISTS: [&str; 4] = ["anyOf", "oneOf", "allOf", "prefixItems"];
+
+/// 补类型时需要走进去的单值关键字（Gemini 那份表）。**没有 `not` 与 `if`**：在它们
+/// 上面写 `type` 会把规则反过来（`not: {"type":"string"}` 从「不是字符串」变成
+/// 「不是字符串且是字符串」一样自相矛盾），上游因此跳过这两个。
+const GEMINI_WALK_ONES: [&str; 13] = [
+    "items",
+    "additionalProperties",
+    "contains",
+    "propertyNames",
+    "then",
+    "else",
+    "allOf",
+    "anyOf",
+    "oneOf",
+    "prefixItems",
+    "unevaluatedProperties",
+    "unevaluatedItems",
+    "contentSchema",
+];
+
+/// 把要发给 Gemini 的工具 schema 改成 Vertex 的 `Schema` 形状（就地改，返回是否动过）。
+///
+/// 移植 magpie `internal/gateway/gemini_schema.go` 的 `geminiToolTypes`：先是
+/// `geminiSchemaShapes`（剔掉 Vertex 装不下的布尔 schema 与 `x-` 关键字），再给每个
+/// 没有 `type` 的 schema 补上它的值 / 关键字 / 分支说出来的那一个类型。
+///
+/// 为什么需要：Vertex AI 把函数声明里的 `parameters` 当成自己的 `Schema` 对象，`type`
+/// 是必填字段，一个 schema 缺它就整轮拒掉（那个工具根本不会被调用也一样）：
+///
+/// ```text
+/// 400 Unable to submit request because `mcp__cua-driver__drag`
+///     functionDeclaration `parameters.target` schema didn't specify
+///     the schema type field.
+/// ```
+///
+/// 谁把 Chat / Responses / Messages 的请求体中继给 Vertex（插件的网关、路由器、反代）
+/// 都会把 schema 转成 Vertex 的形状，缺 `type` 的节点原样缺着 —— 所以这一条按**模型
+/// 名**门控，不看上游是谁。Google 自己的 Gemini API 与 Code Assist 收
+/// `parametersJsonSchema`（整份 JSON Schema），Antigravity 收自己那份 cut-down 的
+/// `plainSchema`，都不走这条路径。
+///
+/// 补的规则（[`gemini_schema_type`]）：关键字说 object / array 的先听关键字；`enum` /
+/// `const` 的值同型就用那个；否则看 `$ref` 目标与 `oneOf`/`anyOf`/`allOf` 分支，只剩
+/// 一个类型就用它，多于一个是「没有哪一个对」→ 不动；什么都没说的节点是 `string`
+/// （能装任何东西的那个），工具的最外层根是 `object`。`null` 一律不写：Vertex 一个节点
+/// 只有一个类型（nullable 另外说）。
+///
+/// 已经全是 `type` 的体、没有 `tools` 数组的体、工具不是对象的体，都返回 `false` 且
+/// 一个字节不写。
+pub fn gemini_tool_types(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    let Some(Value::Array(tools)) = obj.get_mut("tools") else {
+        return false;
+    };
+    let mut changed = false;
+    for t in tools.iter_mut() {
+        let Some(tm) = t.as_object_mut() else {
+            continue;
+        };
+        // 三条路都试：Responses 的平铺 `parameters`、Anthropic 的 `input_schema`、
+        // Chat 的 `function.parameters`。
+        for k in ["parameters", "input_schema"] {
+            if let Some(root) = tm.get_mut(k) {
+                changed |= gemini_fix_root(root);
+            }
+        }
+        if let Some(func) = tm.get_mut("function").and_then(Value::as_object_mut) {
+            if let Some(root) = func.get_mut("parameters") {
+                changed |= gemini_fix_root(root);
+            }
+        }
+    }
+    changed
+}
+
+/// 一个 schema 根：先整形，再补类型；返回是否动过。
+fn gemini_fix_root(root: &mut Value) -> bool {
+    let mut changed = false;
+    if gemini_needs_shape(root, true) {
+        // 根本身是对象（调用方已确认），`gemini_shape_schema` 对它总是返回 true。
+        gemini_shape_schema(root);
+        changed = true;
+    }
+    let mut ins: Vec<(Vec<String>, Value)> = Vec::new();
+    gemini_collect(root, root, &mut Vec::new(), true, &mut ins);
+    for (path, t) in ins {
+        let Some(node) = node_at_mut(root, &path) else {
+            continue;
+        };
+        let Some(m) = node.as_object_mut() else {
+            continue;
+        };
+        if !m.contains_key("type") {
+            m.insert("type".to_string(), t);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// schema 树里有没有装不进 Vertex `Schema` 的东西：布尔 schema（`items: true`、某个
+/// 属性写 `true`/`false`）或 `x-` 关键字（MCP 的 `x-mcp-header` 一类厂商注解）。
+fn gemini_needs_shape(v: &Value, is_schema: bool) -> bool {
+    if !is_schema {
+        return false;
+    }
+    if v.is_boolean() {
+        return true;
+    }
+    let Some(s) = v.as_object() else {
+        return false;
+    };
+    if s.keys().any(|k| k.starts_with("x-")) {
+        return true;
+    }
+    for k in GEMINI_SHAPE_MAPS {
+        if let Some(Value::Object(m)) = s.get(k) {
+            if m.values().any(|sub| gemini_needs_shape(sub, true)) {
+                return true;
+            }
+        }
+    }
+    for k in GEMINI_SHAPE_ONES {
+        if let Some(sub) = s.get(k) {
+            if gemini_needs_shape(sub, true) {
+                return true;
+            }
+        }
+    }
+    for k in GEMINI_SHAPE_LISTS {
+        if let Some(Value::Array(a)) = s.get(k) {
+            if a.iter().any(|sub| gemini_needs_shape(sub, true)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 就地整形：`true` → `{}`（任何值），`false` → 从所在位置删掉（没有值），`x-` 键删掉。
+/// 返回 `false` 表示这个位置整个不该留（调用方删掉它）。
+///
+/// `additionalProperties` / `unevaluatedProperties` / `unevaluatedItems` 的 `false`
+/// **保留**：那是常见的「别的都不要」，每个转换器都懂。
+fn gemini_shape_schema(v: &mut Value) -> bool {
+    match v {
+        Value::Bool(true) => {
+            *v = Value::Object(Map::new());
+            true
+        }
+        Value::Bool(false) => false,
+        Value::Object(s) => {
+            let keys: Vec<String> = s.keys().filter(|k| k.starts_with("x-")).cloned().collect();
+            for k in keys {
+                s.remove(&k);
+            }
+            for k in GEMINI_SHAPE_MAPS {
+                if let Some(Value::Object(m)) = s.get_mut(k) {
+                    let names: Vec<String> = m.keys().cloned().collect();
+                    for n in names {
+                        let keep = match m.get_mut(&n) {
+                            Some(sub) => gemini_shape_schema(sub),
+                            None => true,
+                        };
+                        if !keep {
+                            m.remove(&n);
+                        }
+                    }
+                }
+            }
+            for k in GEMINI_SHAPE_ONES {
+                let keep = match s.get_mut(k) {
+                    Some(sub) => gemini_shape_schema(sub),
+                    None => true,
+                };
+                if !keep {
+                    s.remove(k);
+                }
+            }
+            for k in GEMINI_SHAPE_LISTS {
+                if let Some(Value::Array(a)) = s.get_mut(k) {
+                    let mut i = 0;
+                    while i < a.len() {
+                        if gemini_shape_schema(&mut a[i]) {
+                            i += 1;
+                        } else {
+                            a.remove(i);
+                        }
+                    }
+                }
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+/// 收集「哪个位置该补什么类型」，位置是相对根的键路径。父节点先于子节点，先算出的先写
+/// —— 与上游「先全收集、再统一写入」一致：写入本身会改变 `$ref` 目标的类型，边算边写会
+/// 让后面的节点看到不一样的世界。
+fn gemini_collect(
+    root: &Value,
+    node: &Value,
+    path: &mut Vec<String>,
+    is_root: bool,
+    out: &mut Vec<(Vec<String>, Value)>,
+) {
+    match node {
+        Value::Array(a) => {
+            for (i, v) in a.iter().enumerate() {
+                path.push(i.to_string());
+                gemini_collect(root, v, path, false, out);
+                path.pop();
+            }
+        }
+        Value::Object(s) => {
+            if !s.contains_key("type") {
+                if let Some(t) = gemini_schema_type(root, node, is_root) {
+                    out.push((path.clone(), t));
+                }
+            }
+            for k in GEMINI_SHAPE_MAPS {
+                if let Some(Value::Object(m)) = s.get(k) {
+                    path.push((*k).to_string());
+                    for (name, sub) in m {
+                        path.push(name.clone());
+                        gemini_collect(root, sub, path, false, out);
+                        path.pop();
+                    }
+                    path.pop();
+                }
+            }
+            for k in GEMINI_WALK_ONES {
+                if let Some(sub) = s.get(k) {
+                    path.push((*k).to_string());
+                    gemini_collect(root, sub, path, false, out);
+                    path.pop();
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 一个没有 `type` 的 schema 该补哪个类型；`None` 表示「没有哪一个类型是对的，别写」。
+///
+/// 顺序：关键字（object / array）→ `enum` / `const` 的值 → `$ref` 目标与
+/// `oneOf`/`anyOf`/`allOf` 分支（[`schema_types`]）→ 兜底。
+fn gemini_schema_type(root: &Value, s: &Value, is_root: bool) -> Option<Value> {
+    // 关键字先于值：一个带 `items` 的 string enum 必须是 array，否则 Antigravity 整轮
+    // 拒掉（`properties[display].items: field predicate failed: $type == Type.ARRAY`）。
+    if let Some(k @ ("object" | "array")) = keyword_type_of(s) {
+        return Some(Value::String(k.to_string()));
+    }
+    if let Some(m) = s.as_object() {
+        let has_enum = m.get("enum").is_some_and(Value::is_array);
+        if has_enum || m.contains_key("const") {
+            let vals: Vec<Value> = match m.get("const") {
+                Some(c) => vec![c.clone()],
+                None => enum_values(m),
+            };
+            // Vertex 一个节点只有一个类型，`null` 一律不写（nullable 另外说）。
+            let rest: Vec<&Value> = vals.iter().filter(|v| !v.is_null()).collect();
+            return values_type(&rest).map(|t| Value::String(t.to_string()));
+        }
+    }
+    let mut ts = schema_types(root, s, 0);
+    ts.remove("null");
+    if ts.contains("integer") && ts.contains("number") {
+        ts.remove("integer");
+    }
+    if ts.len() == 1 {
+        return ts.iter().next().map(|t| Value::String((*t).to_string()));
+    }
+    if ts.len() > 1 {
+        return None;
+    }
+    if is_root {
+        return Some(Value::String("object".to_string()));
+    }
+    if let Some(m) = s.as_object() {
+        for k in ["$ref", "anyOf", "oneOf", "allOf"] {
+            if m.contains_key(k) {
+                return None;
+            }
+        }
+        if let Some(d) = m.get("default") {
+            if !d.is_null() {
+                match d {
+                    Value::Object(_) => return Some(Value::String("object".to_string())),
+                    Value::Array(_) => return Some(Value::String("array".to_string())),
+                    _ => {
+                        if let Some(t) = values_type(&[d]) {
+                            return Some(Value::String(t.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(Value::String("string".to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7154,5 +7499,262 @@ mod tests {
         assert_eq!(leading_int("3"), Some((3, "")));
         assert_eq!(leading_int("-3"), None);
         assert_eq!(leading_int(""), None);
+    }
+
+    #[test]
+    fn an_untyped_property_gets_the_type_its_default_says_for_gemini() {
+        // #2317 同族的 Vertex 报错：`parameters.target` schema didn't specify the
+        // schema type field。根没有 type → object；`target` 什么都没有 → string。
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "drag",
+            "parameters": {"properties": {"target": {"description": "the window"}}}
+        }}]});
+        assert!(gemini_tool_types(&mut p));
+        let ps = &p["tools"][0]["function"]["parameters"];
+        assert_eq!(ps["type"], json!("object"));
+        assert_eq!(ps["properties"]["target"]["type"], json!("string"));
+        // 再跑一遍：都已有 type，不动。
+        let again = p.clone();
+        assert!(!gemini_tool_types(&mut p));
+        assert_eq!(p, again);
+    }
+
+    #[test]
+    fn items_beside_a_string_enum_make_it_an_array_for_gemini() {
+        // 上游原话：带 items 和 string enum 的 schema 补成 string 送出去后，
+        // Antigravity 回 `properties[display].items: field predicate failed:
+        // $type == Type.ARRAY`。
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {
+                "display": {"enum": ["text", "icon"], "items": {"type": "string"}},
+                "plain": {"enum": ["a", "b"]}
+            }}
+        }}]});
+        assert!(gemini_tool_types(&mut p));
+        let props = &p["tools"][0]["function"]["parameters"]["properties"];
+        assert_eq!(props["display"]["type"], json!("array"));
+        assert_eq!(props["plain"]["type"], json!("string"));
+    }
+
+    #[test]
+    fn properties_make_a_node_an_object_and_a_lone_number_is_a_number_for_gemini() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {
+                "cfg": {"properties": {"a": {"const": 3}}},
+                "count": {"enum": [1, 2, 3]},
+                "ratio": {"enum": [1, 2.5]}
+            }}
+        }}]});
+        assert!(gemini_tool_types(&mut p));
+        let props = &p["tools"][0]["function"]["parameters"]["properties"];
+        assert_eq!(props["cfg"]["type"], json!("object"));
+        assert_eq!(props["count"]["type"], json!("integer"));
+        assert_eq!(props["ratio"]["type"], json!("number"));
+    }
+
+    #[test]
+    fn a_branch_list_with_one_type_is_written_and_two_are_left_alone_for_gemini() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {
+                "one": {"anyOf": [{"type": "string"}, {"type": "string"}]},
+                "many": {"oneOf": [{"type": "string"}, {"type": "integer"}]},
+                "ref": {"$ref": "#/$defs/name"},
+                "all": {"allOf": [{"type": "number"}, {"description": "x"}]}
+            }, "$defs": {"name": {"description": "a name"}}}
+        }}]});
+        assert!(gemini_tool_types(&mut p));
+        let ps = &p["tools"][0]["function"]["parameters"];
+        assert_eq!(ps["properties"]["one"]["type"], json!("string"));
+        // 多于一个类型时没有哪一个是对的：一个字节都不写。
+        assert_eq!(ps["properties"]["many"].get("type"), None);
+        // `$ref` 指向的 def 什么都没说 → 那一支说不出类型，节点留白。
+        assert_eq!(ps["properties"]["ref"].get("type"), None);
+        // `allOf` 只剩一个类型时写出来；空话的分支自己也补成 string。
+        assert_eq!(
+            ps["properties"]["all"],
+            json!({"allOf": [{"type": "number"}, {"description": "x", "type": "string"}],
+                   "type": "number"})
+        );
+        // 被引用的 def 补上了它自己的类型。
+        assert_eq!(ps["$defs"]["name"]["type"], json!("string"));
+    }
+
+    #[test]
+    fn null_is_never_written_and_integer_gives_way_to_number_for_gemini() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {
+                "maybe": {"enum": ["a", null]},
+                "num": {"enum": [1, 2.5, null]}
+            }}
+        }}]});
+        assert!(gemini_tool_types(&mut p));
+        let props = &p["tools"][0]["function"]["parameters"]["properties"];
+        // Vertex 一个节点只有一个类型：`["string","null"]` 不行，只写 string。
+        assert_eq!(props["maybe"]["type"], json!("string"));
+        assert_eq!(props["num"]["type"], json!("number"));
+    }
+
+    #[test]
+    fn a_boolean_schema_becomes_an_empty_object_and_a_false_one_is_dropped_for_gemini() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {
+                "anything": true,
+                "nothing": false,
+                "list": {"type": "array", "items": {"items": true}},
+                "guarded": {"not": {"properties": {"a": {"type": "string"}}}}
+            }}
+        }}]});
+        assert!(gemini_tool_types(&mut p));
+        let ps = &p["tools"][0]["function"]["parameters"];
+        let props = &ps["properties"];
+        // `true` 是「任何值」，写成 `{}` 之后再补类型 → string。
+        assert_eq!(props["anything"]["type"], json!("string"));
+        // `false` 是「没有值」，整条删掉。
+        assert!(props.get("nothing").is_none());
+        assert_eq!(props["list"]["items"]["items"]["type"], json!("string"));
+        // `not` 与 `if` 下的节点补类型会把规则反过来：那个子节点不动，父节点照常补。
+        assert_eq!(
+            props["guarded"],
+            json!({"not": {"properties": {"a": {"type": "string"}}}, "type": "string"})
+        );
+    }
+
+    #[test]
+    fn additional_properties_keep_their_false_for_gemini() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {"a": {"type": "string"}},
+                           "additionalProperties": false}
+        }}]});
+        let before = p.clone();
+        // 没有布尔 schema 需要整形、也全都已有 type：一个字节不动。
+        assert!(!gemini_tool_types(&mut p));
+        assert_eq!(p, before);
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"]["additionalProperties"],
+            json!(false)
+        );
+    }
+
+    #[test]
+    fn an_x_keyword_is_dropped_from_a_schema_for_gemini() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {
+                "value": {"type": "string", "x-mcp-header": "X-Value"}
+            }}
+        }}]});
+        assert!(gemini_tool_types(&mut p));
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"]["properties"]["value"],
+            json!({"type": "string"})
+        );
+        // 名字以 x- 开头的**属性**不是关键字，留着。
+        let mut q = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {
+                "x-real": {"type": "string"}
+            }}
+        }}]});
+        assert!(!gemini_tool_types(&mut q));
+    }
+
+    #[test]
+    fn every_schema_shape_a_tool_can_come_in_is_filled_for_gemini() {
+        let mut p = json!({"tools": [
+            {"name": "flat", "parameters": {"properties": {"a": {"description": "x"}}}},
+            {"name": "claude", "input_schema": {"properties": {"b": {"description": "y"}}}},
+            {"type": "function", "function": {"name": "chat", "parameters": {"properties": {"c": {}}}}}
+        ]});
+        assert!(gemini_tool_types(&mut p));
+        assert_eq!(p["tools"][0]["parameters"]["type"], json!("object"));
+        assert_eq!(
+            p["tools"][0]["parameters"]["properties"]["a"]["type"],
+            json!("string")
+        );
+        assert_eq!(p["tools"][1]["input_schema"]["type"], json!("object"));
+        assert_eq!(
+            p["tools"][1]["input_schema"]["properties"]["b"]["type"],
+            json!("string")
+        );
+        assert_eq!(
+            p["tools"][2]["function"]["parameters"]["properties"]["c"]["type"],
+            json!("string")
+        );
+    }
+
+    #[test]
+    fn a_body_with_every_type_already_written_is_left_alone_for_gemini() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}
+        }}]});
+        let before = p.clone();
+        assert!(!gemini_tool_types(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn bodies_without_a_tools_array_are_left_alone_for_gemini() {
+        let mut no_tools = json!({"model": "gemini-3.8-flash", "messages": []});
+        let n0 = no_tools.clone();
+        assert!(!gemini_tool_types(&mut no_tools));
+        assert_eq!(no_tools, n0);
+        let mut bad = json!({"tools": "none"});
+        assert!(!gemini_tool_types(&mut bad));
+        let mut arr = json!([{"type": "object"}]);
+        assert!(!gemini_tool_types(&mut arr));
+        let mut empty = json!({"tools": []});
+        assert!(!gemini_tool_types(&mut empty));
+        let mut odd = json!({"tools": ["not a tool", {"function": {"name": "plain"}}]});
+        assert!(!gemini_tool_types(&mut odd));
+    }
+
+    #[test]
+    fn only_gemini_models_ask_for_the_vertex_types() {
+        for m in [
+            "gemini-3.8-flash",
+            "gemini-2.5-pro",
+            "GEMINI-3-pro",
+            "google/gemini-3.8-flash",
+            "vertex_ai/gemini-2.5-pro",
+        ] {
+            assert!(gemini_model(m), "{m}");
+        }
+        for m in [
+            "gpt-5",
+            "claude-sonnet-4",
+            "deepseek-chat",
+            "kimi-k2.5",
+            "my-gemini-proxy",
+            "",
+        ] {
+            assert!(!gemini_model(m), "{m}");
+        }
+    }
+
+    #[test]
+    fn other_fields_of_a_tool_survive_the_vertex_typing() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "description": "does things",
+            "strict": true,
+            "parameters": {"properties": {"a": {"description": "x", "default": 3}}, "required": []}
+        }}]});
+        assert!(gemini_tool_types(&mut p));
+        let func = &p["tools"][0]["function"];
+        assert_eq!(func["description"], json!("does things"));
+        assert_eq!(func["strict"], json!(true));
+        assert_eq!(func["parameters"]["required"], json!([]));
+        let a = &func["parameters"]["properties"]["a"];
+        assert_eq!(a["description"], json!("x"));
+        assert_eq!(a["default"], json!(3));
+        // default 是数字，类型跟着 default 走。
+        assert_eq!(a["type"], json!("integer"));
     }
 }

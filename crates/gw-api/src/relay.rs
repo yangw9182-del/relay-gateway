@@ -673,6 +673,16 @@ fn normalize_wire_payload(
             {
                 tracing::info!("已删掉 Chat 请求里 Kimi 锁死的 temperature 与 top_p（§4.271）");
             }
+            // §4.272：Vertex AI 把函数声明的 parameters 当成自己的 Schema 对象，type 是
+            // 必填字段，一个节点缺它就整轮拒（那个工具不被调用也一样）；布尔 schema
+            // 与 x- 开头的厂商注解它也装不下。谁把 Chat / Responses / Messages 中继给
+            // Vertex 都会把 schema 转成 Vertex 的形状，所以这一条按模型名门控（看不出是
+            // Gemini 家就不动）。已经全是 type、没有 tools 或没有不型节点的请求逐字节不动。
+            if asked_model.as_deref().is_some_and(chat::gemini_model)
+                && chat::gemini_tool_types(&mut v)
+            {
+                tracing::info!("已给 Chat 请求里 Gemini 工具 schema 缺 type 的节点补上类型并剔掉布尔 schema 与 x- 关键字（§4.272）");
+            }
             Ok(v)
         }
         Wire::Completions => completions::request_to_chat(raw_val),
