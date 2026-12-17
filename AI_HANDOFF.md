@@ -41989,6 +41989,313 @@ rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs  RC=0
 
 与最近几节的接续：§4.292–§4.295 都在 **Chat** 这一头（占位符说明、回复侧修补、`finish_reason` 收尾）；本节第一次回到 **Responses 入口**，补的是「翻译丢掉整类工具」这个结构性缺口 —— 与 §4.281 的 `withoutEmptyTools` 是一对：那节保证「没有工具就别写 `tool_choice`」，本节保证「有工具就别当成没有工具」。
 
+### 4.297 Responses 翻译侧：Codex tool search 的工具、调用与结果翻成普通函数调用（responses::TOOL_SEARCH / search_found）
+
+#### 4.297.1 本轮范围与结论
+
+Codex 的 **tool search**（按需加载工具）在 Responses 协议里有四件东西：① 顶层 `tools` 里一个 `type` 为 `tool_search` 的工具（`execution` 为 `"client"`，检索由客户端执行）；② 输入项 `tool_search_call`（模型发起的一次检索调用）；③ 输入项 `tool_search_output`（客户端把搜索结果交回来：一个 `tools` 数组，里面是这一轮检索出来的工具，通常带 `defer_loading: true`）；④ 这些「被检索出来」的工具本身，之后可以像普通工具一样被调用。只有 OpenAI 自家后端懂这套协议；本地一律把 Responses 翻译成 Chat，而 Chat 只认 `function` 工具与「一行函数调用 + 一条 `role:"tool"` 结果」。
+
+本地 `responses.rs::request_to_chat` 原本对这套协议**完全无面**（全仓 grep `tool_search` 零命中）：`tool_search_call` / `tool_search_output` 两个输入项落到 `_ => {}` 被整项丢掉，顶层 `tool_search` 工具因为收集循环只认 `type=="function"` 也被丢掉。结果是一段包含检索的会话经本地翻译后，检索调用、检索结果、以及检索到的工具**全部消失** —— 模型既看不到自己搜过什么，也调不到搜出来的工具。
+
+| 输入（Responses 请求） | 旧行为 | 新行为 |
+|---|---|---|
+| 顶层 `tools: [{type:"tool_search", execution:"client", description, parameters}]` | 因 `type != "function"` 被丢 | 收成普通 Chat 函数 `tool_search`（`description` / `parameters` 原样，`execution` 不带） |
+| 顶层 `tool_search` 但 `execution` 不是 `"client"`（或缺失） | 丢弃 | 仍然丢弃（`search_offered=false`，客户端不执行检索的声明本地不认） |
+| `input: [{type:"tool_search_call", call_id:"call_s1", arguments:{query:"repl"}}]` | 整项丢 | 一条 `role:"assistant"` 的 `tool_calls`：`id:"call_s1"`、`function.name:"tool_search"`、`arguments` 是 JSON 字符串（对象 → `to_string()`，字符串原样，缺省 `"{}"`） |
+| `tool_search_call` 没有 `call_id` | 丢弃 | 取 `id`，再没有就用 `"call_1"` |
+| `input: [{type:"tool_search_output", call_id:"call_s1", tools:[{type:"function", name:"run_js", …}]}]` | 整项丢 | 一条 `role:"tool", tool_call_id:"call_s1"` 内容为 `These tools are now available to call: run_js`；且请求声明了 `tool_search`（client）时，`run_js` 也并进 `tools` |
+| `tool_search_output` 的 `tools: []` | 丢弃 | 内容为 `No tools matched the search.` |
+| `tool_search_output` 找到的是 namespace 里的工具 | 丢弃 | 内容里名字用展平名 `mcp__repl`（`<ns>__<inner>`）；升进 `tools` 时同样按 `push_lifted_tool` 展平成 `mcp__repl__js` |
+| 请求里**没有**声明 client 的 `tool_search`，但输入里有 `tool_search_output` | 丢弃 | 结果仍翻成一条 `tool` 文本消息，但找到的工具**不**升进 `tools`（没声明检索的请求只带它自己声明的工具） |
+| 没有 `tool_search` 相关任何东西的请求 | 原样 | 原样（`search_offered=false`、`lifted_tools` 为空，与 §4.296 之后逐字节相同） |
+
+**依据**（移植 magpie `internal/gateway/toolsearch.go`（pin `7eb2342`，11911 B）的 `searchAsFunction` / `searchFound` / `foundNames`）：
+
+- `searchAsFunction`：把 `tool_search` 工具当成普通函数交上去（`name: "tool_search"`）；把 `tool_search_call` 改成一条 `function_call`（`name: "tool_search"`、`arguments` 原样、`call_id` 原样）；把 `tool_search_output` 改成一条 `function_call_output`，`output` 是 `searchFound(tools)`（有结果 `These tools are now available to call: <names>`，空结果 `No tools matched the search.`）；`search` 为真（请求声明了 client 执行的检索）时把找到的工具升进 `tools`，否则只把结果当文本（`case !search:`）。
+- `foundNames`：function / custom 工具取 `name`；namespace 里的工具取 `flatName(ns, name)` 即 `<ns>__<inner>`（ns 为空只取 inner）。
+- 上游 `searchTidy` / `searchCall` / `searchCallArgs` 是 **Responses 回复侧**（把 `function_call` 还原成 `tool_search_call`、重新分组），本地不向 Codex 回 Responses 流，本轮不做（见 .8）；unfit 记忆层（`clientSearchRefused`）不做（规则禁做）；`searchesAsSent`（DeepSeek 自家 host 直通）本地无直通面。
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/responses.rs` 新增 `TOOL_SEARCH`（L190）、`found_names`（L193）、`search_found`（L228）；`request_to_chat` 内加 `search_offered`（L372）、两个输入项分支（L430 / L453）、顶层工具收集加 `tool_search`（L529）；5 个单测 |
+| 接线 | **不需要改 `relay.rs`**：`normalize_translated_payload` 的 `Wire::Responses` 分支本来就调 `responses::request_to_chat`（relay.rs L765–771） |
+| 入口 | 只影响 Responses → Chat 的翻译；Chat 原生请求、Anthropic 入口、Gemini 入口一字未动 |
+| 出口 | 回复侧（`response_from_chat` / `ResponsesStreamEncoder`）一字未改；`tool_search` 调用回给客户端时是普通 `function_call`（见 .8） |
+| 依赖 | 无新增（Cargo.toml / Cargo.lock 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 381 → **386**）；`rustfmt --check` RC=0；clippy 无新 warning |
+
+#### 4.297.2 契约一：`search_offered` 与两个输入项分支（`request_to_chat` 内）
+
+```rust
+    // §4.297：请求里声明了 Codex 的 tool search（`type:"tool_search"` 且由客户端
+    // 执行）时，搜索结果里找到的工具也一起升进 `tools`；没有声明就只把结果当文本
+    // 交上去（上游 `searchAsFunction` 的 `case !search:` 同一条：没声明检索的请求
+    // 只带它这一轮真正声明的工具）。
+    let search_offered = src
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|ts| {
+            ts.iter().any(|t| {
+                t.get("type").and_then(Value::as_str) == Some(TOOL_SEARCH)
+                    && t.get("execution").and_then(Value::as_str) == Some("client")
+            })
+        });
+```
+
+```rust
+                    Some("tool_search_call") => {
+                        // §4.297：检索的调用当成普通函数调用（上游 `searchAsFunction`
+                        // 把 `tool_search_call` 换成名叫 `tool_search` 的 `function_call`）。
+                        let cid = obj
+                            .get("call_id")
+                            .or_else(|| obj.get("id"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("call_1");
+                        let args = match obj.get("arguments") {
+                            Some(Value::String(s)) => s.clone(),
+                            Some(other) => other.to_string(),
+                            None => "{}".to_string(),
+                        };
+                        messages.push(json!({
+                            "role": "assistant",
+                            "content": Value::Null,
+                            "tool_calls": [{
+                                "id": cid,
+                                "type": "function",
+                                "function": {"name": TOOL_SEARCH, "arguments": args}
+                            }]
+                        }));
+                    }
+```
+
+```rust
+                    Some("tool_search_output") => {
+                        // §4.297：结果成了那次调用的工具输出；找到了哪些工具写进文字里
+                        // （上游 `searchFound`），声明了检索时那些工具本身也进 `tools`。
+                        let cid = obj.get("call_id").and_then(Value::as_str).unwrap_or("");
+                        let found: &[Value] = obj
+                            .get("tools")
+                            .and_then(Value::as_array)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        messages.push(json!({
+                            "role": "tool",
+                            "tool_call_id": cid,
+                            "content": search_found(found),
+                        }));
+                        if search_offered {
+                            lifted_tools.extend(found.iter().cloned());
+                        }
+                    }
+```
+
+1. **`search_offered` 只看顶层 `tools`**：`type == "tool_search"` 且 `execution == "client"` 至少一个 → 真。`execution` 缺失或别家值（server 执行、内置检索）不认 —— 本地没有服务端检索那套宿主工具，认了也跑不动。
+2. **`tool_search_call` 的 `call_id` 三级兜底**：`call_id` → `id` → `"call_1"`。上游同样有兜底（缺 id 时造一个），本地固定字面量 `"call_1"` 而非随机，与整仓的确定性口径一致；只有畸形请求（既无 `call_id` 也无 `id`）才会走到这里。
+3. **`arguments` 的形状容错**：标准 Responses 的 `tool_search_call.arguments` 是一个 **JSON 字符串**（像 `function_call` 一样）→ 原样克隆；有些客户端给已解好的对象 → `to_string()` 重新序列化成字符串；缺失 → `"{}"`。与 §4.294 `reply_call_args` 同一口径。
+4. **`tool_search_output` 的 `call_id` 缺省空串**：不像调用那侧造 id，结果这侧没有 `call_id` 就给 `""` —— 上游 `function_call_output.call_id` 也只是原样搬。真正的 Codex 请求总带 `call_id`，畸形请求隔着一条 `tool_call_id:""` 让上游报错，暴露问题比偷偷造 id 好。
+5. **结果文字两种固定句**：由 `search_found`（下一节）产出，空结果 `No tools matched the search.`；本地是英文原文，没有翻译。
+6. **只有 `search_offered` 才升工具**：`tool_search_output` 永远翻成一条 `tool` 文本消息（模型能看到「搜过、没搜到/搜到哪些」），但 `found` 并入 `lifted_tools` 只在请求声明了 client 检索时发生。用的是 §4.296 的 `push_lifted_tool`，所以 function 直接收、`functions` namespace 就地展开、别的 namespace 编成 `<ns>__<inner>`、按 `function.name` 去重（先到者胜）。
+7. **§4.297 的注释留在 `lifted_tools` 下方**：`lifted_tools`（L367）的注释是 §4.296 的；`search_offered` 紧挨着它之后声明，因为两者同属「先扫顶层工具声明，再扫输入项」这一前置阶段。
+
+#### 4.297.3 契约二：`TOOL_SEARCH` / `found_names` / `search_found` 与顶层收集
+
+```rust
+/// §4.297：Codex 的 tool search 在 Responses 里是一个 `type:"tool_search"` 的工具
+/// （`execution:"client"`，检索由客户端执行），它的调用与结果各是一个输入项
+/// （`tool_search_call` / `tool_search_output`）。翻译成 Chat 时这三样都没有对应
+/// 形状，只认 model 写的一行函数调用，所以上面那个工具当普通函数交给上游，历史里
+/// 的调用与结果按函数调用 / 工具结果翻，找到的工具并进 `tools`。
+/// 移植 magpie `toolsearch.go` 的 `searchAsFunction` / `searchFound` / `foundNames`。
+const TOOL_SEARCH: &str = "tool_search";
+
+/// 搜索结果里找到的工具的名字，namespace 里的用展平名（`<ns>__<inner>`）。
+fn found_names(tools: &[Value]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for t in tools {
+        match t.get("type").and_then(Value::as_str) {
+            Some("function") | Some("custom") => {
+                if let Some(n) = t.get("name").and_then(Value::as_str) {
+                    names.push(n.to_string());
+                }
+            }
+            Some("namespace") => {
+                let ns = t.get("name").and_then(Value::as_str).unwrap_or("");
+                let Some(inner) = t.get("tools").and_then(Value::as_array) else {
+                    continue;
+                };
+                for it in inner {
+                    let kind = it.get("type").and_then(Value::as_str);
+                    if kind != Some("function") && kind != Some("custom") {
+                        continue;
+                    }
+                    if let Some(n) = it.get("name").and_then(Value::as_str) {
+                        if ns.is_empty() {
+                            names.push(n.to_string());
+                        } else {
+                            names.push(format!("{ns}__{n}"));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+/// 一条 `tool_search_output` 交给模型的话：找到了哪些工具（上游 `searchFound`）。
+fn search_found(tools: &[Value]) -> String {
+    let names = found_names(tools);
+    if names.is_empty() {
+        "No tools matched the search.".to_string()
+    } else {
+        format!(
+            "These tools are now available to call: {}",
+            names.join(", ")
+        )
+    }
+}
+```
+
+```rust
+    let mut ct = Vec::new();
+    for tl in tools {
+        let kind = tl.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind == "function" {
+            if let Some(name) = tl.get("name").and_then(Value::as_str) {
+                ct.push(chat_function_from_responses(name, tl));
+            }
+        } else if kind == TOOL_SEARCH && search_offered {
+            // §4.297：检索工具本身也当普通函数交给上游，名字就是 `tool_search`。
+            push_unique_tool(&mut ct, TOOL_SEARCH, tl);
+        }
+    }
+```
+
+1. **`TOOL_SEARCH` 是常量 `"tool_search"`**：出现在三处（`search_offered` 判据、工具收集、`tool_search_call` 的 `function.name`），抽常量避免漂移。它在 Chat 侧就是函数名，客户端若原请求里恰好也叫 `tool_search` 的普通函数，`push_unique_tool` 会把第二个定义跳掉（先到者胜）—— 上游同样用这个名字，冲突面一致。
+2. **`tool_search` 工具只走 `push_unique_tool`**：与 `additional_tools` 升上来的工具同一个去重入口，所以如果客户端同时顶层声明了同名函数，不会出现第二个。
+3. **`execution` / `type` 不进 Chat**：`push_unique_tool` 最终调 `chat_function_from_responses`（L240），只取 `name` / `parameters` / `description` / `strict`，`execution: "client"` 与 `type: "tool_search"` 自动消失，结果就是 `{type:"function", function:{name:"tool_search", …}}`。
+4. **`found_names` 的三种项**：`function` / `custom` 直接取 `name`；`namespace` 取内部每个 `function` / `custom` 的 `name`，namespace 名非空就 `format!("{ns}__{n}")`，空就只取 `n`。其它类型（`web_search` 之类宿主工具）在搜索结果里不报名字 —— 它们在 Chat 里本来就没有形状（`push_lifted_tool` 也只收有 `name` 的普通项与 namespace）。
+5. **语句格式与上游 `searchFound` 逐字一致**：`"These tools are now available to call: "` 后接 `", ".join(names)`；空时 `"No tools matched the search."`。模型在预训练里见过这句，换成别的措辞可能不认。
+6. **`found_names` 保留出现顺序与重复**：不排序、不去重 —— 上游 `foundNames` 也是按序遍历 append；工具名重复在 `tools` 收集那侧由 `push_unique_tool` 去重，文字消息里重复出现不影响语义。
+7. **结果里的工具不处理 `defer_loading`**：与 §4.296 一样，`chat_function_from_responses` 只取 4 个成员，`defer_loading: true` 自然不进 Chat。上游 `liftTools(..., withFound=true)` 会显式 `undefer`，本地是「不搬」。
+
+#### 4.297.4 与同族函数关系表
+
+| 函数 | 位置 | 方向 | 做什么 |
+|---|---|---|---|
+| `responses::request_to_chat`（既有，L327） | Responses 入口 | 翻译 | 本轮在它内部加 `search_offered` 与两个输入项分支 |
+| `responses::push_lifted_tool`（§4.296，L140） | Lite 工具提升 | 工具声明 | `functions` namespace 就地展开；别的 namespace 编码；普通工具直接收 |
+| `responses::push_unique_tool`（§4.296，L169） | Lite 工具提升 | 去重 | 按 `function.name` 判重后 push；本轮 `tool_search` 工具也走它 |
+| `responses::chat_function_from_responses`（既有，L240） | 两边共用 | 形状转换 | `{name, parameters, description, strict}` → Chat `tools[]` 项 |
+| **`responses::TOOL_SEARCH`（本节，L190）** | **常量** | — | **`"tool_search"`** |
+| **`responses::found_names`（本节，L193）** | **检索结果** | **名字集合** | **function/custom 取 `name`；namespace 展平成 `<ns>__<inner>`** |
+| **`responses::search_found`（本节，L228）** | **检索结果** | **结果文字** | **`These tools are now available to call: …` / `No tools matched the search.`** |
+| `responses::namespace_encoded`（既有，L79） | Responses 请求 | 工具声明 | 顶层 `namespace` 分组 → `<ns>__<inner>` 平铺 |
+| `responses::split_namespaced`（既有，L117） | 回复侧 | 名字还原 | `rfind("__")` 切回 `(ns, inner)` |
+| `chat::with_history_tools`（§4.261 / §4.287） | 翻译后 | 工具声明 | 历史里被调用过但没声明的名字补 stub（`tool_search` 已在 `tools` 里，不会被补 stub） |
+
+**为什么把 `tool_search` 翻成普通函数而不是单开一条 Chat 协议**：Chat 没有「按需加载工具」的原生形状 —— 唯一能让模型调到一个工具的办法就是把它写在 `tools` 里，并在历史里给出一行 `function` 调用。上游 `searchAsFunction` 的整个思路就是「把检索降格成一次普通函数调用」：模型调 `tool_search` → 客户端执行检索 → 把结果写成 `role:"tool"` 文本 → 把搜到的工具声明补进 `tools`。这样任何 Chat 上游都能跑通 Codex 的检索会话。
+
+**为什么 `tool_search_output` 里找到的工具要并进 `lifted_tools` 而不是单独收集**：它们本来就是「额外工具」，和 Lite 的 `additional_tools` 升上来之后要经过同一套 `functions` 展开 / `namespace` 编码 / 名字去重 —— 复用 §4.296 的两个函数，零新增去重代码。
+
+#### 4.297.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| `search_offered` 看顶层 `type=="tool_search" && execution=="client"` | `is_some_and` | 没声明检索的请求不该凭空多出工具 |
+| `tool_search_call` 缺 id 固定 `"call_1"` | 三级兜底 | 确定性，只有畸形请求才走到 |
+| `arguments` 非字符串 → `to_string()` | 与 §4.294 `reply_call_args` 同口径 | 有些客户端给已解好的对象 |
+| 结果文字用英文原句 | 逐字照上游 `searchFound` | 模型预训练见过；本地不做翻译 |
+| 结果永远翻成 `role:"tool"` | 即使没声明检索 | 让模型看到自己搜过什么 |
+| 找到的工具只在 `search_offered` 时升 | `if search_offered` | 上游 `case !search:` 同一条 |
+| 升上来的工具走 `push_lifted_tool` | 复用 §4.296 | `functions` / namespace / 去重一次解决 |
+| `tool_search` 工具走 `push_unique_tool` | 与 lifted 同入口 | 同名不重复 |
+| 不动 `relay.rs` | 接线本来就在 `request_to_chat` | 翻译入口只有一个 |
+
+#### 4.297.6 接入点与出口分发
+
+```text
+relay_any (L944)
+  └─ normalize_translated_payload (L757)
+       └─ Wire::Responses 分支 (L765–771)
+            └─ responses::request_to_chat(raw_val)                ← 本节在这里
+                 ├─ search_offered ← 顶层 tools 里 type=="tool_search" && execution=="client"  (L372)
+                 ├─ input[] 逐项：
+                 │    ├─ function_call → assistant + tool_calls
+                 │    ├─ function_call_output → tool 消息
+                 │    ├─ tool_search_call → assistant + tool_calls(name:"tool_search")  ← 本节 (L430)
+                 │    ├─ tool_search_output → tool 消息(search_found)；offered 时 found → lifted_tools  ← 本节 (L453)
+                 │    ├─ additional_tools → lifted_tools.extend(tools)   (§4.296)
+                 │    └─ message / agent_message / 无 type → 普通消息
+                 └─ tools 段：
+                      ├─ 顶层 type=="function" → ct
+                      ├─ 顶层 type=="tool_search" && search_offered → push_unique_tool("tool_search")  ← 本节 (L529)
+                      ├─ 顶层 namespace → namespace_encoded → ct
+                      └─ lifted_tools 逐个 push_lifted_tool          (§4.296)
+       └─ 之后照旧：nameless_calls_out (L810) → tool_pairs_out (L813)
+            → without_tool_strict → without_empty_tools
+            → object_roots → tools_required_filled → with_history_tools
+```
+
+**覆盖范围**：
+
+| 路径 | 是否覆盖 | 说明 |
+|---|---|---|
+| Responses → Chat（`Wire::Responses` 入口） | ✅ | 唯一入口，集中在这一处 |
+| Responses → Chat 后转投 Anthropic / Gemini | ✅ | 先翻成 Chat 的函数调用 / 工具消息 / 工具列表，再由各出口编码 |
+| Chat 原生请求 | — | 没有 `tool_search` 概念 |
+| Anthropic 入口 | — | 不经 `request_to_chat` |
+| Responses 回复侧（把 `function_call` 还原成 `tool_search_call`） | ❌ | 本地不向 Codex 回 Responses 流（见 .8） |
+| 流式 | — | 请求侧翻译与流不流式无关；输出走既有编码器，一字未改 |
+
+**为什么 `tool_search_output` 不按「相邻的 `tool_search_call`」配对**：Codex 的 `call_id` 本来就是 Couple 两侧的键，`role:"tool"` 的 `tool_call_id` 与 `assistant.tool_calls[].id` 逐字相同；本地翻译出的 Chat 历史就靠这个键，不需要额外配对。`tool_pairs_out`（§4.284）在后面跑，看到的是已完整配对的一对消息，不会误伤。
+
+#### 4.297.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0
+cargo test --workspace                                         RC=0
+    gw-api 99 / gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 386（381 + 5）
+cargo clippy -p gw-protocol -p gw-api --all-targets            无新 warning
+rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs  RC=0
+```
+
+`responses.rs` 的 5 个新测（`mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_tool_search_tool_becomes_a_plain_function`（L1537） | 顶层 `tool_search`（execution client）收成 `type:"function", function.name:"tool_search"`，`parameters` 原样，`execution` 不带 |
+| `a_tool_search_call_and_its_output_become_a_call_and_a_tool_message`（L1558） | `tool_search_call` + `tool_search_output` 翻成一对 assistant `tool_calls`（id `call_s1`、name `tool_search`、arguments 是 `"{\"query\":\"repl\"}"`）与 `role:"tool"`（`tool_call_id:"call_s1"`、内容 `These tools are now available to call: run_js`） |
+| `a_search_that_found_nothing_says_so`（L1587） | `tools: []` 的结果内容是 `No tools matched the search.` |
+| `the_tools_a_search_found_join_the_tools_when_a_search_is_offered`（L1602） | 声明了 client 检索时，找到的 `run_js` 与 `namespace mcp` 里的 `repl`（展平 `mcp__repl`）并进 `tools`，名字序 `["tool_search","run_js","mcp__repl"]` |
+| `a_search_output_without_an_offered_search_adds_no_tools`（L1627） | 请求只有普通 `lookup` 工具、没有 `tool_search` 时，结果仍翻成 `tool` 消息但不升工具：`tools` 仍只有 `lookup` |
+
+改动文件清单（1 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/responses.rs` | LF | **56232 → 66154 B / 1421 → 1646 行 / 0 CRLF**：新增 `TOOL_SEARCH`（L190）、`found_names`（L193）、`search_found`（L228）；`chat_function_from_responses` 漂到 L240；`request_to_chat` 漂到 L327，内部加 `search_offered`（L372）、`tool_search_call` 分支（L430）、`tool_search_output` 分支（L453）、顶层收 `tool_search`（L529）；`mod tests` 漂到 L1000；5 个新测（L1537–1625）；已 rustfmt |
+
+#### 4.297.8 不漂移的边界与已知取舍
+
+**不漂移的边界**（四条）：
+
+1. **没有 `tool_search` 相关声明的请求一个字节都不变**：`search_offered=false`（顶层没有 `type:"tool_search" && execution:"client"`），顶层收集循环里 `else if` 不触发，输入项里没有那两个 type 就照旧走 `_ => {}`，`lifted_tools` 与 §4.296 后逐项相同（§4.296 的六个测试全绿、无改动）。
+2. **`tool_search_output` 不改 `has_tools` 以外的任何门控**：找到的工具只进 `lifted_tools`，`has_tools` 仍由最终 `ct.is_empty()` 决定（与 §4.296 同一条），`tool_choice` / `parallel_tool_calls` 的写法没动。
+3. **顶层 `tool_search` 工具只有在 client 执行时才收**：`execution` 缺失或不是 `"client"` 的 `tool_search` 仍被丢弃，与旧行为一致。
+4. **其它分支与出口不受影响**：`function_call` / `function_call_output` / `message` / `agent_message` / `additional_tools` 的分派、`instructions`、`reasoning.effort`、`text.format`、`max_output_tokens`、`stream`、以及回复侧 `response_from_chat` / `ResponsesStreamEncoder` 全部一字未改；`relay.rs` 本轮**未修改**。
+
+**已知取舍**（四项）：
+
+- **不做回复侧的 `searchTidy` / `searchCall` / `searchCallArgs`**：上游在**回复**里看到模型调了 `tool_search` 时，会把它还原成 Responses 的 `tool_search_call` 项（并把参数收拢成 `tool_search_call` 的形状）。本地的 `Wire::Responses` 请求经翻译后由 `ResponsesStreamEncoder` 编回 Responses，出的调用是 `function_call`（名字 `tool_search`、arguments 是 JSON 字符串）而不是 `tool_search_call`。**实际影响**：一个真正按 `tool_search_call` 形状认回复的 Codex 客户端可能不把 `function_call {"name":"tool_search"}` 当检索调用；但 Codex 自己把检索当普通函数调用执行（`searchAsFunction` 的前提就是 client 端认这个名字），且本地原本连请求侧都整项丢掉，本轮先把工具与历史救回来，回复侧留作后续（要做就得动 `ResponsesStreamEncoder`，属回复侧流式）。
+- **`searchesAsSent` 不做**：上游对 DeepSeek 自家 host（`api.deepseek.com`）整段直通 `tool_search` 项。本地没有 Responses 直通路径（一律翻译成 Chat），无面。
+- **缺 id 的 `tool_search_call` 用固定 `"call_1"` 而不是上游式随机 id**：本地整仓的确定性口径（见 §4.247 / §4.294）；畸形请求才走到，正常 Codex 总带 `call_id`。
+- **`tool_search_output` 的 `call_id` 缺省空串不造 id**：与上游「`function_call_output.call_id` 原样搬」一致；正常请求总带 `call_id`。
+
+与最近几节的接续：§4.292–§4.295 都在 Chat 这一头，§4.296–§4.297 回到 **Responses 入口**，连着补了两类「翻译丢掉整类工具」的结构性缺口 —— §4.296 补的是 Lite 的 `additional_tools`（工具声明在输入项里），本节补的是 Codex tool search（工具声明在检索结果里 + 检索调用/结果本身）；两者共用同一个 `lifted_tools` 收集槽与 `push_lifted_tool` / `push_unique_tool` 两个合并件。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
