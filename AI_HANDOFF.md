@@ -38894,6 +38894,178 @@ cargo clippy -p gw-api --all-targets                            names_thread / t
 - **`count_tokens` 不拒**：它不请求上游、不回答对话，thread 对 token 估算无影响；拒绝它只会让客户端在估算阶段就失败。上游没有对应 count_tokens 路径，这是本地自己的边界。
 - **`anthropic-beta` 头不参与判定**：只按体里的 `thread` 判。若某个客户端在头里声明了 `message-threads-…` 却不在体里带 `thread`，那一轮本来就是无状态可服务的；反过来，体里有 `thread` 而头里没声明也会被拒（客户端确实在要求服务端记 thread，无论头如何）。
 
+### 4.283 翻译进来的请求也删掉名字为空的工具调用（relay.rs::normalize_translated_payload）
+
+#### 4.283.1 本轮范围与结论
+
+上游一次自己回出来的坏回复就能造出一个**名字是空串**的工具调用：GLM-5.3 经 Command Code 回给 Claude Code 一个 `name: ""` 的 `tool_use`（#7565）。它进了历史之后，下一轮作为 Responses 的 `function_call`（`"name":""`）连同回答它的那条 output 一起发出去，Command Code 回 `function_call is missing name` 拒掉整轮 —— 而且这条坏调用留在历史里，此后每一轮、每一次重试都一样被拒。
+
+本地 §4.274 已经把这条规则的 **Chat 历史侧**移植进来（`chat::nameless_calls_out`），但它只挂在 `normalize_wire_payload` 的 `Wire::Chat` 分支上。客户端用 **Responses / Anthropic / Gemini / Completions** 发的请求会被翻译成 Chat 形状，**从不进那个分支**，于是它的无名调用照样发出去。本轮把这半条补齐：
+
+| 输入 | 旧行为 | 新行为 |
+|---|---|---|
+| Responses 请求，`input` 里 `function_call` 的 `name: ""`（或 `null`/缺失/非字符串）+ 回答它的 `function_call_output` | 翻成 Chat 后原样发出去 → `function_call is missing name` | 调用与它的 output 一起删掉 |
+| Anthropic 请求，`tool_use` 的 `name: ""` + 回答它的 `tool_result` | 翻成 Chat 后原样发出去 | 调用与它的 tool 消息一起删掉 |
+| Gemini 请求，`functionCall` 的 `name: ""` + 它对应的 `functionResponse` | 翻成 Chat 后原样发出去 | 调用与它的 tool 消息一起删掉 |
+| Completions 请求（只有一条 user 消息，没有工具） | 旧路径 | 逐字节等价（没有 `tool_calls`，`false`） |
+| 有任何一次具名工具调用的翻译请求 | 旧路径 | **逐字节等价旧路径**（`nameless_calls_out` 一个字节都不写） |
+| `Wire::Chat` 请求 | §4.274 的旧路径 | **不变**（本节不碰那个分支） |
+
+**为什么放在 `relay.rs` 而不是翻译层**：上游 `withoutNamelessCalls` 是在**解析后的统一 Request** 上做的（`afterParse`），四条线协议共用一份历史修理；本地没有那个统一 Request，但有 `normalize_wire_payload` 这个唯一入口 —— 把四条翻译分支收进一个辅助函数、在翻译完成后调用同一个 `chat::nameless_calls_out`，等价于「解析后统一修理」。
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-api/src/relay.rs`：新增 `fn normalize_translated_payload(wire, raw_val, model_hint, force_stream) -> Result<Value, String>`；`normalize_wire_payload` 的四个翻译分支收进去，`Wire::Chat` 分支一字未改 |
+| 挂点 | 无需新增挂点：`normalize_wire_payload` 本来就是 `relay_any` / `relay_passthrough` 之外的唯一请求归一入口 |
+| 复用 | 直接调 §4.274 的 `chat::nameless_calls_out`（gw-protocol，一个字节没改） |
+| 依赖 | 无新增（Cargo.toml / Cargo.lock 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-api 56 → **61**）；`rustfmt --check` RC=0；clippy 新函数零命中 |
+
+#### 4.283.2 契约一：`normalize_translated_payload` 的签名与分派
+
+```rust
+fn normalize_translated_payload(
+    wire: Wire,
+    raw_val: &Value,
+    model_hint: Option<&str>,
+    force_stream: Option<bool>,
+) -> Result<Value, String> {
+    let mut v = match wire {
+        Wire::Completions => completions::request_to_chat(raw_val)?,
+        Wire::Responses => {
+            let (mut chat, _) = responses::request_to_chat(raw_val)?;
+            if let Some(m) = model_hint.filter(|s| !s.is_empty()) {
+                chat["model"] = json!(m);
+            }
+            chat
+        }
+        Wire::Anthropic => anthropic::request_to_chat(raw_val)?,
+        Wire::Gemini => {
+            let m = model_hint
+                .filter(|s| !s.is_empty())
+                .or_else(|| raw_val.get("model").and_then(Value::as_str))
+                .unwrap_or("");
+            gemini::request_to_chat(raw_val, m, force_stream.unwrap_or(false))?
+        }
+        Wire::Chat => return Err("内部错误：Chat 不走翻译分支".into()),
+    };
+    if chat::nameless_calls_out(&mut v) {
+        tracing::info!("已删掉翻译后的 Chat 请求里名字为空的工具调用与它的工具结果（§4.283）");
+    }
+    Ok(v)
+}
+```
+
+1. 四个翻译分支的**函数、参数、`model_hint` 覆盖规则、`force_stream` 默认值**与旧代码逐字相同：`completions::request_to_chat(raw_val)`、`responses::request_to_chat(raw_val)` + `model_hint` 非空时覆盖 `model`、`anthropic::request_to_chat(raw_val)`、`gemini::request_to_chat(raw_val, m, force_stream.unwrap_or(false))`。
+2. 翻译结果先落进 `let mut v`，**只有翻译成功之后**才调 `chat::nameless_calls_out`；翻译失败仍然 `?` 直接返回同一个 `Err`，错误文本一字未变。
+3. `Wire::Chat` 分支进不来（`normalize_wire_payload` 先匹配它），这里给一行 `return Err(...)` 让它成为穷尽匹配 —— 不会被执行。
+4. `nameless_calls_out` 返回 `true` 才打日志（与 §4.242–§4.276 那 28 条调用同一写法）。
+
+#### 4.283.3 契约二：`normalize_wire_payload` 的分派改动
+
+改动只在尾部：四个翻译分支收成一行 `other => normalize_translated_payload(other, raw_val, model_hint, force_stream)`，其余分支（`Wire::Chat` 那 28 条调用与 `Ok(v)`、`Wire::Completions`/`Responses`/`Anthropic`/`Gemini` 的旧体）在语义上完整搬进辅助函数。
+
+```rust
+        Wire::Chat => {
+            /* …§4.265 / §4.254 / §4.242 / … / §4.276 共 28 条调用，一字未改… */
+            Ok(v)
+        }
+        other => normalize_translated_payload(other, raw_val, model_hint, force_stream),
+    }
+}
+```
+
+要点：
+
+1. `Wire::Chat` 分支的 28 条调用顺序、日志文本、`asked_model` 的位置**全部未动**（§4.283 只在 `other` 这一支上工作）。
+2. 匹配臂从原来的四个具名分支变成 `other`，`match` 仍然穷尽（`Wire::Chat` + `other`）。
+3. `normalize_wire_payload` 的签名与返回值类型未变（`Result<Value, String>`），所有调用点零改动。
+
+#### 4.283.4 与同族函数关系表
+
+| 函数 | 位置 | 分工 |
+|---|---|---|
+| `chat::nameless_calls_out`（§4.274） | Chat **请求**（`Wire::Chat` 分支） | 删历史里 `function.name` 为空的 `tool_calls` 项与回答它的 `role:"tool"` 消息 |
+| `chat::tool_pairs_out`（§4.253） | Chat **请求** | 修**配不上对**的工具交换（补回答、改 user、挪 system） |
+| `chat::call_ids`（§4.247） | Chat **请求** | 给**没有 id** 的调用补确定性 id |
+| `responses::request_to_chat`（§4.277/§4.278/§4.281） | Responses 入口 | 翻译请求体 |
+| **`normalize_translated_payload`（本节）** | 四条翻译线之后 | 把 §4.274 的同一条规则套在**翻译出来的** Chat 体上 |
+
+**与 §4.274 的关系**：同一规则的两侧。§4.274 管「客户端直接发 Chat 形状」，本节管「客户端发 Responses / Anthropic / Gemini / Completions、由本机翻成 Chat 的形状」。两者不重叠：翻译出来的体不进 `Wire::Chat` 分支，所以不会双重触发；同一个体也不会被删两次（第一次删干净后 `nameless_calls_out` 返回 `false`）。
+
+**与 §4.253 的关系**：`tool_pairs_out` 处理「有调用没回答」和「有回答没调用」，判据是 **id 配对**；本节处理「调用自己没名字」，判据是 **`function.name`**。一个无名调用如果同时缺回答，会被本节先删掉（翻译后立刻执行），不会留给配对器去补一条无意义的结果 —— 这正是上游 `withoutNamelessCalls` 在 `afterParse` 里先于其他修理跑的顺序。
+
+#### 4.283.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 判据沿用 §4.274 的 `name_nothing` | `function.name` 缺失、`null`、非字符串、空串都算无名 | 与上游 `namesNothing` 一致，一处实现两处用 |
+| 调用与它的结果**一起**删 | 先收集无名调用的 `id`，再删 `tool_call_id` 命中的工具消息 | 只剩一半会让下一轮变成「有回答没调用」，被 §4.253 改成 user 消息，反而把坏内容留下 |
+| 一条消息删空就整条删 | `tool_calls` 删空且 `content` 也空（`empty_content`）时整条丢 | 上游同名规则；空 assistant 轮本身还会被 §4.252 丢 |
+| 翻译失败**不**做修理 | `?` 先返回 `Err` | 翻译失败本来就回 400，没有体可修 |
+| 不对翻译结果做其它归一 | 只调 `nameless_calls_out` | 其余 Chat 侧修复（§4.242–§4.276）都是**形状归一**，对已翻译的体重复执行会改变 `ct` 之外的语义，超出本节范围 |
+
+#### 4.283.6 接入点与出口分发
+
+```text
+relay_any(ctx, gid, headers, raw, wire, model_hint, force_stream)   // relay.rs L875
+  └─ gate_request → take_body_room → bodyfix/base64fix → raw_val 解析
+     └─ §4.282 names_thread 护栏（仅 Wire::Anthropic）
+        └─ normalize_wire_payload(wire, &raw_val, model_hint, force_stream)   // L483
+             ├─ Wire::Chat   → 28 条 Chat 修复（§4.242…§4.276）
+             └─ other        → normalize_translated_payload(...)              // L744 → L754
+                                  ├─ completions / responses / anthropic / gemini 翻译
+                                  └─ chat::nameless_calls_out(&mut v)          // L779
+```
+
+**覆盖范围**：所有 `Wire::Responses` / `Wire::Anthropic` / `Wire::Gemini` / `Wire::Completions` 请求 —— 流式与非流式都在同一处（门控在**请求翻译**层，与流无关）；`relay_any` 与所有走它的入口（`messages`、`responses_for_group`、`global_chat` 的翻译分支、`legacy_completions`、Gemini 路由）一并受益。
+
+**不覆盖**：`relay_passthrough*` 原样转发的路径（与前几节同边界）；`Wire::Chat` 由 §4.274 负责。
+
+#### 4.283.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0
+cargo test --workspace                                         RC=0
+    gw-api 61（56 + 5）/ gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 351，0 failed
+cargo clippy -p gw-api --all-targets                           新函数零命中
+rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs  FMT=0（relay.rs 不跑 rustfmt）
+```
+
+5 个单测（全在 `relay.rs` 的 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_translated_responses_nameless_call_is_dropped_with_its_output` | Responses `input` 里 `name:""` 的 `function_call` + 它的 `function_call_output` 都被删，前后两条 user 消息留下（`messages.len() == 2`） |
+| `a_translated_anthropic_nameless_tool_use_is_dropped_with_its_result` | Anthropic `tool_use` `name:""` + 它的 `tool_result` 都被删，只剩 user（`messages.len() == 1`） |
+| `a_translated_gemini_nameless_function_call_is_dropped_with_its_response` | Gemini `functionCall` `name:""` + `functionResponse` 都被删（`messages.len() == 1`） |
+| `a_translated_request_without_nameless_calls_keeps_its_chat_body_byte_for_byte` | 只有具名调用的 Responses 请求，经 `normalize_translated_payload` 与直接 `responses_to_chat` 的结果**序列化后完全相等** |
+| `the_chat_wire_still_strips_a_nameless_call_through_its_own_branch` | `Wire::Chat` 走 §4.274 的旧分支仍然删得掉（不回归） |
+
+改动文件清单（1 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-api/src/relay.rs` | LF | **126552 → 131736 B / 2765 → 2879 行 / 0 CRLF**：新增 `normalize_translated_payload`（L754，含 6 行中文注释）、`normalize_wire_payload` 尾部改 `other =>` 分派（L744）、`mod tests` 的 `use super::` 加两项并引入 `gw_protocol::Wire`、5 个新测（L2790/2808/2828/2843/2861） |
+
+#### 4.283.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（四条）：
+
+1. **有具名调用的翻译请求逐字节不变**：`chat::nameless_calls_out` 在扫描阶段就返回 `false`（`messages` 里没有任何 `function.name` 为空的项），一个字节都不写；单测用「序列化后字符串相等」把它钉住。
+2. **`Wire::Chat` 路径零改动**：那 28 条调用的顺序与日志一字未动，§4.274 的行为由第 5 个测试守住。
+3. **翻译本身零改动**：四个 `*::request_to_chat` 的调用参数、`model_hint` 覆盖、`force_stream` 默认值都与旧代码逐字相同，`Err` 文本也未变。
+4. **无工具请求零改动**：Completions 请求根本没有 `tool_calls`，`nameless_calls_out` 在预检就返回 `false`。
+
+**已知取舍**（三项）：
+
+- **没移植 Gemini thought signature 的转交**：上游 `withoutNamelessCalls` 会把被删调用的 Gemini 签名转给同一步里后面那个具名调用（`signatureTail` / `handedSignature`），否则 Gemini 会因为第一步的调用缺 `thought_signature` 拒整轮。本地**没有** Gemini 签名的编解码层（`sigMark`/`signedID`/`unsignedID` 全无对应实现，`gemini.rs` 的 `request_to_chat` 给 `functionCall` 现造 `make_id("call", name)`，不读也写不写签名），所以这一段无物可转交。若将来引入签名层，需要补这一半。
+- **`extra_content` 上的签名也没转交**：同上，本地 Chat 形状的调用不携带 `extra_content` 里的 Gemini 签名。
+- **JetBrains 之外的「调用与结果同时缺 id」情形**：`gone` 表只收**有 id** 的无名调用；一个既无名又无 id 的调用会被删掉，但它的结果（`tool_call_id` 也是空串）不会命中 `gone`，会留下一条孤立的工具消息 —— 与上游一致（上游 `if bl.ID != ""` 同样不收空 id）。这类体的下一轮由 `Wire::Chat` 侧的 §4.253 `tool_pairs_out` 收尾，翻译侧不重复处理。
+
+与最近几节的接续：§4.280 在 Responses 出口补 `annotations`、§4.281 在 Responses 入口清「无工具旁的 `tool_choice`」、§4.282 在 Anthropic 入口拒带 `thread` 的请求 —— 三节都是**单条线协议、单侧**的规则。本节是**跨四条翻译线**的同一条历史修理，把 §4.274 在 Chat 侧立下的规则补齐到翻译侧。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
