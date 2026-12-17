@@ -37055,6 +37055,195 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
 
 与最近几节的接续：§4.242 归一 tool 形状、§4.260 删 `strict: false`、§4.261 补历史 stub、§4.262 折根 union、§4.263 补空 `required`、§4.266 修 DeepSeek 的 token 字段与 `pattern` 空字符、§4.267 修 Grok 的字符类转义、§4.268 给 Kimi 的纯枚举节点补 `type`、§4.270 给 Kimi 的 `$ref` 链末端补 `type`、§4.271 删 Kimi 锁死的采样参数、本节给 Gemini 工具 schema 整形并补 `type` —— 十一节都在同一份 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律，让各家严格上游的 schema 校验都能过。
 
+### 4.273 magpie gemini_free_objects 的 geminiFreeObjects 把「任意字段的 object」写成 JSON 文本字符串（chat::gemini_free_objects）
+
+#### 4.273.1 本轮范围与结论
+
+Gemini 的 `Schema` 对象（Vertex AI / Google function declarations）里**没有**「任意字段的 object」这种形式。客户端把这种 schema 写成 `{"type": "object"}`（没有 `properties`）发出去，Gemini 模型会拿它乱填（#7363：Hermes Agent 的 `tool_call` bridge，其 `calls[].arguments` 就是这种 object；到 Hermes 时嵌套对象已被切成字符串 `"boundary":"{strategy:"` 或布尔 `"workspace":true`，经中继到 `gemini-4-hydrogen`）。Copilot 的 Gemini 拿到 `properties: {}` 则每次回 `"arguments": {}`（live 探测 `gemini-4-hydrogen` / `gemini-4-argon`）。
+
+本轮把 magpie `internal/gateway/gemini_free_objects.go`（pin `7eb2342`，22313 B）请求侧的 `geminiFreeObjects` / `freeObject` / `freeObjectSpots` 移植成 `chat::gemini_free_objects` + `free_object` + `gemini_free_walk` / `gemini_free_visit` / `replace_free_object`：把「任意字段的 object」那个节点整个替换成 `{"type":"string","description":"A JSON object, written as JSON text. (…)"}`（有 `title` 就带过来），让模型把整个对象当一段 JSON 文本写。
+
+| 节点 | 旧行为 | 新行为 |
+|---|---|---|
+| `{"type":"object"}`（无 `properties`） | 原样（Gemini 乱填 / 拒） | `{"type":"string","description":"A JSON object, written as JSON text."}` |
+| 同上但有 `description: "calls arguments"` | 原样 | description = `calls arguments (A JSON object, written as JSON text.)` |
+| 同上但有 `title: "Args"` | 原样 | 带 `"title":"Args"` |
+| 同上但 `description` 只有空白 | 原样 | description 就是纯 hint（空白不算描述） |
+| `{"type":"object","properties":{}}` | 原样（算 free） | 同上写成 JSON 文本字符串 |
+| `{"type":"object","properties":{"a":{"type":"string"}}}` | 原样 | 原样（有字段、说了形状） |
+| `{"type":"object","additionalProperties":false}` | 原样 | 原样（「别的都不要」不是任意字段） |
+| `{"type":"object","additionalProperties":{…}}` | 原样 | `additionalProperties` 不在排除表 → 算 free，写成字符串 |
+| 含 `patternProperties` / `anyOf` / `oneOf` / `allOf` / `$ref` / `enum` / `const` / `not` / `if` 任一 | 原样 | 原样（这些说了约束） |
+| `type` 是数组或缺失 | 原样 | 原样（只认字符串 `"object"`） |
+| free object 在 `items` 下 | 原样 | 递归进去，替换 |
+| free object 在 `anyOf` / `oneOf` / `allOf` 分支下 | 原样 | **不进去**（上游的 walk 只走 `properties` 与 `items`） |
+| 根 schema 自己就是 free object | 原样 | 原样（根不是 spot：walk 从它的 `properties` / `items` 开始） |
+| `description` 里其余键（`default` / `examples` 等） | 原样 | 丢弃（只保留 `type` / `description` / `title`） |
+| 没有 `tools` / `tools` 非数组 / 工具不是对象 | 原样 | 原样（`false`） |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs`：`const FREE_OBJECT_HINT` + `free_object` + `gemini_free_objects` + `gemini_free_walk` / `gemini_free_visit` / `replace_free_object` + 12 个单测 |
+| 挂点 | `crates/gw-api/src/relay.rs` 的 `normalize_wire_payload`：`Wire::Chat` 分支里 **§4.272 `gemini_tool_types` 块之前** |
+| 依赖 | 无新增（纯 `serde_json` + `std`，`Cargo.toml` / `Cargo.lock` 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 283 → **295**）；clippy 新代码零 warning；`rustfmt --check chat.rs` RC=0 |
+
+**为什么这一条要在 `gemini_tool_types` 之前**：free object 自己已有 `"type":"object"`，§4.272 的补型不会碰它（有 type 就跳过）；而替换出来的节点自带 `"type":"string"`，若先补型、后替换，新写的 `type` 又要被重算一遍（且 §4.272 的 `gemini_schema_type` 看到 `type` 就返回原值，不会覆盖）。先替换、后补型：替换完的 `type: string` 已有，§4.272 的收集器看到 `contains_key("type")` 直接跳过，不会去改它的 description。
+
+**这是行为改动，不是等价变换**：schema 的形状变了 —— 模型看到的是一个 `string` 参数而非 `object`。但 Gemini 的 `Schema` 根本表达不了「任意字段的 object」，原样发出去只会被乱填；把整个对象当 JSON 文本写是上游验证过的绕法。响应侧（`freeArgs`）把模型写回来的那段字符串再读回对象 —— 本地暂未移植（见 §4.273.8）。
+
+#### 4.273.2 契约一：`free_object` 的五条判据
+
+```rust
+const FREE_OBJECT_HINT: &str = "A JSON object, written as JSON text.";
+
+fn free_object(s: &Value) -> bool
+```
+
+返回 `true` 当且仅当：
+
+1. `s` 是对象；
+2. `s["type"]` 是**字符串**且等于 `"object"`（数组 `["object","null"]`、缺失、别的类型都不算）；
+3. `properties` 若存在，必须是对象且**是空的**（`{}` 算任意字段，非空 `{"a":…}` 已经说了形状 → 不算）；
+4. `additionalProperties` 若是布尔 `false` → 不算（「别的都不要」把字段全排除了）；
+5. 以下九个键任一存在 → 不算：`patternProperties`、`anyOf`、`oneOf`、`allOf`、`$ref`、`enum`、`const`、`not`、`if`。
+
+`title` / `description` / `default` / `examples` 都不影响判定：它们只说这个参数是什么，没说它的形状。
+
+#### 4.273.3 契约二：`gemini_free_walk` / `gemini_free_visit` / `replace_free_object`
+
+```rust
+fn gemini_free_walk(s: &mut Value, depth: usize, changed: &mut bool)
+fn gemini_free_visit(s: &mut Value, depth: usize, changed: &mut bool)
+fn replace_free_object(s: &mut Value)
+```
+
+- `gemini_free_walk`：`depth > 32` 直接返回（防环，与上游一致）；对象则对 `properties` 的每个子值、以及 `items`（若是对象）各调 `gemini_free_visit(sub, depth, changed)`。
+- `gemini_free_visit`：`free_object(s)` 为真 → `replace_free_object(s)` 并 `*changed = true`，**不再往下**；否则 `gemini_free_walk(s, depth + 1, changed)`。
+- `replace_free_object`：
+  - `description` 取原值的字符串并 `trim()`：非空 → `format!("{d} ({FREE_OBJECT_HINT})")`；空白或没有 → 纯 `FREE_OBJECT_HINT`；
+  - `title` 若原值是字符串 → 带过来；
+  - 其余键全部丢弃；新对象按 `type` → `description` → 可选 `title` 写入（`Map::new()` 保持插入序）。
+
+`FREE_OBJECT_HINT` 逐字：`A JSON object, written as JSON text.`（末尾有句点，前面有 `a`）。
+
+**本地在 `Value` 层做**：上游用 `cuts` 按字节位置拼回（`{"type":"string","description":<json>…}`），本地直接重建 `Value::Object`。语义等价；输出键序与上游一致（`type`、`description`、`title`）。
+
+**不做的事**：不递归进 `anyOf` / `oneOf` / `allOf` / `$ref`（上游 `freeObjectSpots` 也只走 `properties` 与 `items`）；不改根 schema 自己（根上的 free object 是「整份参数是任意对象」，上游同样不 done）；`additionalProperties` / `unevaluatedProperties` 不是 walk 入口。
+
+#### 4.273.4 与同族 schema 改写函数的关系
+
+| 函数 | 顺序 | 分工 |
+|---|---|---|
+| **`gemini_free_objects`（本节）** | **在 `gemini_tool_types` 之前** | 把任意字段 object 换成 JSON 文本字符串（`type: string`） |
+| `gemini_tool_types`（§4.272） | 在其后 | 先剔布尔 schema / `x-` 键，再给缺 type 的节点补 type；被本节换过的节点已有 type，跳过 |
+| `kimi_tool_enum_types`（§4.268）/ `kimi_tool_ref_types`（§4.270） | — | kimi 门控，独立；`gemini_model` 下不跑 |
+| `shape_tools`（§4.242） | 在前（全局管） | 把平铺工具折成 `function` 包裹；本节三条路径都试，所以排前后都行 |
+| `tools_required_filled`（§4.263） | 在前（全局） | 给 object 节点补 `required: []`；本节把 free object 换成 string 后，那个节点不再是 object |
+| `deepseek_pattern_nulls`（§4.266）/ `grok_pattern_escapes`（§4.267） | 在前 | 都改 `pattern`；本节不改 `pattern` |
+
+与 §4.272 的接续：§4.272 管「缺 `type` 的节点补上它的类型」，本节管「`type: object` 却没有任何约束的节点 —— 在 Gemini 那里根本不该是 object」。两者都从 `gemini_model` 门控，都在 `normalize_wire_payload` 的 Chat 分支最末。
+
+#### 4.273.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| free 只认 `type: "object"` 字符串 | `as_str() != Some("object")` | 数组 `["object","null"]` 不是 Vertex 的 free object 形状 |
+| `properties: {}` 算 free | 空 map 放行 | Copilot 的 Gemini 拿到 `properties {}` 每次回 `"arguments":{}` |
+| `additionalProperties: false` 排除 | 显式判 `Value::Bool(false)` | 「别的都不要」不是任意字段；`{}`（全部）与 schema 值仍算 free |
+| 九键排除表 | `contains_key` 逐个 | `patternProperties`/`anyOf`/`oneOf`/`allOf`/`$ref`/`enum`/`const`/`not`/`if` 已经说了约束 |
+| 只走 `properties` + `items` | `gemini_free_walk` 两个入口 | 与上游 `freeObjectSpots` 一致；union 分支里的 free object 不碰 |
+| depth 32 | `gemini_free_walk` 计数 | 成环时必然终止 |
+| 空白 description 不算描述 | `trim().is_empty()` | 纯空白跟没有一样，输出纯 hint |
+| 只留 `type`/`description`/`title` | 重建新对象 | 上游的 `cuts` 也是整个换掉，其余键不活 |
+| 逐子 `&mut` 遍历不借路径 | 直接 `values_mut` | 既是就地改写又是树的天然序，不用 `node_at_mut` |
+
+#### 4.273.6 接入点与出口分发
+
+`crates/gw-api/src/relay.rs` 的 `normalize_wire_payload` 的 `Wire::Chat` 分支，**§4.272 `gemini_tool_types` 块之前**：
+
+```rust
+// §4.273：Gemini 的 Schema 对象没有「任意字段的 object」这种形式（#7363：Hermes
+// Agent 的 tool_call bridge 把 calls[].arguments 写成 {"type":"object"}，Gemini
+// 模型把它乱填，到本端时嵌套对象被切成字符串或布尔）。把这个节点整个换成
+// {"type":"string","description":"A JSON object, written as JSON text."}，让模型
+// 整段写成 JSON 文本。换出来的节点已有 type，后面的 §4.272 不会再碰它；接它而
+// 来的对象（有 properties 或 additionalProperties:false）与别的模型逐字节不动。
+if asked_model.as_deref().is_some_and(chat::gemini_model)
+    && chat::gemini_free_objects(&mut v)
+{
+    tracing::info!("已把 Chat 请求里 Gemini 工具 schema 的任意字段 object 改写成 JSON 文本字符串（§4.273）");
+}
+// §4.272 的 gemini_tool_types 块紧随其后…
+```
+
+**为什么必须在这一层**：`relay_any` 后面有一段重编码（插 `model`、`extra_body_for`），但 `cap_body` 缓存命中会**绕过**那段重编码；若只在重编码处改，命中缓存的请求就漏了。`normalize_wire_payload` 在任何缓存/重编码之前对 `Value` 生效。
+
+**为什么最末**：`asked_model` 在 §4.255 处算好（`v["model"]` 再退 `model_hint`）；放最后能保证前面各步（尤其 §4.242 `shape_tools`）都完成、`tools` 已是三形状之一时才判。
+
+**覆盖范围**：凡经 `normalize_wire_payload(Wire::Chat, …)` 的请求（`chat_completions`、`global_chat`、`responses`、`messages`、`legacy_completions`、`gemini` 等）都被覆盖。**不经过**该函数的原样转发路径（`relay_passthrough_core` 及 `passthrough_for_group`）不享受本条 —— 与前面各节同样的边界。
+
+**三条路径**：每工具试 `function.parameters`、`parameters`、`input_schema`（与 §4.272 相同的三形状），值不是对象就跳过。
+
+出口侧不需要改动（响应侧的 `freeArgs` 未移植，见 §4.273.8）。
+
+#### 4.273.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0（13.37s）
+cargo test --workspace                                         RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 295（283 + 12），0 failed
+cargo test -p gw-protocol                                      295 passed / 0 failed
+cargo clippy -p gw-protocol -p gw-api --all-targets             CLIPPY_DONE（新代码零 warning）
+rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
+```
+
+12 个单测（追加在 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_free_object_becomes_json_text_for_gemini` | `{"type":"object"}` → `{"type":"string","description":"A JSON object, written as JSON text."}` |
+| `a_free_object_without_a_description_still_says_what_to_write_for_gemini` | description 原样 = hint，不带括号 |
+| `an_empty_properties_map_is_still_a_free_object_for_gemini` | `properties: {}` 也算 free |
+| `an_object_with_fields_says_its_shape_and_is_left_alone_for_gemini` | 有 `properties.a` → 原样、`false` |
+| `an_object_that_rules_fields_out_is_not_free_for_gemini` | 循环 10 种排除键（`patternProperties`/`anyOf`/`oneOf`/`allOf`/`$ref`/`enum`/`const`/`not`/`if`/`additionalProperties:false`）全部原样 |
+| `a_free_object_below_an_array_of_items_is_reached_for_gemini` | `items` 下 free object 被替换 |
+| `a_title_carries_over_but_other_keys_do_not_for_gemini` | `title` 带过来；`description: "  "` → 纯 hint；`default`/`examples` 丢掉 |
+| `every_schema_shape_a_tool_can_come_in_is_rewritten_for_gemini` | 平铺 `parameters` / `input_schema` / `function.parameters` 三形状都覆盖 |
+| `a_union_and_a_ref_are_not_walked_into_for_gemini` | `anyOf` / `oneOf` / `allOf` / `$ref` 分支下的 free object 不碰 |
+| `bodies_without_tools_are_left_alone_for_free_objects` | 无 tools / `tools:"none"` / 数组体 / `tools:[]` / 工具不是对象 → `false` |
+| `the_root_schema_itself_is_never_rewritten_for_gemini` | 根 `{"type":"object"}` 自己不动（properties 里没有东西） |
+| `free_objects_are_rewritten_before_the_types_are_filled_for_gemini` | 先 `gemini_free_objects` 再 `gemini_tool_types`：根补 object、note 补 string、free 节点保持 string |
+
+改动文件清单（2 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/chat.rs` | LF | **303337 B → 318066 B / 7760 行 → 8132 行**：在 `gemini_schema_type` 之后新增 `FREE_OBJECT_HINT` + `free_object` + `gemini_free_objects` + `gemini_free_walk` / `gemini_free_visit` / `replace_free_object` + 12 测；已 rustfmt |
+| `crates/gw-api/src/relay.rs` | LF | **120629 B → 121481 B / 2669 行 → 2679 行**：`normalize_wire_payload` Chat 分支里 `gemini_tool_types` 块之前加 7 行中文注释 + 门控调用 |
+
+#### 4.273.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（六条）：
+
+1. **不是 free object 的节点一个字节不动**：`free_object` 判否就不替换、`changed` 保持 false；`properties` 有字段、`additionalProperties: false`、九键任一存在都算「不是 free」。
+2. **没有 free object 的请求不动**：所有节点都判否 → `gemini_free_objects` 返回 `false` 且 `Value` 一字不改。
+3. **`anyOf` / `oneOf` / `allOf` / `$ref` 分支不进去**：上游 walk 只走 `properties` 与 `items`，分支里的 free object 原样留存。
+4. **根 schema 自己不替换**：walk 从根的子值开始（上游同）。
+5. **非对象体 / 非数组 `tools` / 工具不是对象不动**：`as_object_mut()` 与 `Value::Array` 匹配失败即返回 `false`。
+6. **与 §4.272 不互相覆盖**：替换出来的 `type: string` 已有 type，§4.272 的收集器看到 `contains_key("type")` 直接跳过；没替换的节点才由 §4.272 补型。
+
+**已知取舍**（五项）：
+
+- **整形是行为改动，不是等价变换**：schema 的形状从 `object` 变成 `string`。理由与 §4.272 同：Gemini 的 `Schema` 表达不了「任意字段的 object」，原样发只会被乱填；替成 JSON 文本字符串是上游验证过的绕法。
+- **响应侧未移植**：上游同一文件里还有 `freeArgs` / `freeTidy` / `freeEncoder` / `freeResult` / `freeObjectPathsOf` / `geminiServed`（把模型写回来的那段字符串按 `freeObjectPaths` 读回成 JSON 对象；以及 Chat/Responses/Anthropic 三种 proto 的流式拦截器）。本地没有 `streamEncoder` / `freeTidy` 那套回复拦截层，本轮只做请求侧。**直接后果**：模型把参数写成 JSON 文本后，本端把它当普通字符串交给客户端，不回读成对象 —— 想完整复刻 #7363 的修法，需要在回复侧另起一节加拦截层。
+- **门控比上游宽**：上游 `geminiServed` 还看 provider 的 `UpstreamNameIn`；本地按模型名 `gemini_model`（末段小写 `starts_with("gemini")`），`Group` 配置没有 provider 上层。好处是经中继的 Gemini 也被覆盖，坏处是「模型名带 gemini 但后端不是 Gemini」时也换形状 —— 但换出来的 schema 任何校验器都认（就是一个带 description 的 string）。
+- **深度上限 32 / 只走两入口**：与上游 `freeObjectSpots` 一致；将来若上游加上 `additionalProperties` 或 `prefixItems` 的 walk，按上游同步即可。
+- **只覆盖 `normalize_wire_payload` 的 Chat 分支**：`relay_passthrough*` 原样转发路径不改 body。
+
+与最近几节的接续：§4.242 归一 tool 形状、§4.260 删 `strict: false`、§4.261 补历史 stub、§4.262 折根 union、§4.263 补空 `required`、§4.266 修 DeepSeek 的 token 字段与 `pattern` 空字符、§4.267 修 Grok 的字符类转义、§4.268 / §4.270 修 Kimi 的 enum / `$ref` schema、§4.271 删 Kimi 锁死的采样参数、§4.272 给 Gemini 工具 schema 补 type 并整形、本节把 Gemini 的任意字段 object 写成 JSON 文本字符串 —— 十一节都在同一份 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
