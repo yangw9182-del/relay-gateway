@@ -36279,6 +36279,139 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
 
 与最近几节的接续：§4.263 补 `required`、§4.266 改 deepseek 的 token 字段与 `pattern`、§4.267 改 grok 的 `pattern` 字符类、本节补 Kimi 的 `type` —— 四节都在 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律，都是「让工具声明在各家严格校验器面前能过」这一件事的不同侧面。
 
+### 4.269 把 bodyroom 的测试等房预算与断言分开（room_of 60 秒 / room_of_impatient 50 ms）—— 修掉 CI 上唯一偶发的 bodyroom 失败
+
+#### 4.269.1 本轮范围与结论
+
+`gw-runtime` 的 `bodyroom::tests::a_small_body_does_not_pass_the_big_one_waiting_before_it` 是 CI 上唯一偶发失败的测试（tag `v0.2.164` 的 run **#626**：`gw-runtime 145 passed; 1 failed`，`panicked at crates\gw-runtime\src\bodyroom.rs:480:42`，其余 crate 全过）。本地重跑必绿，所以它不是队列规则错了，而是**测试的等房预算与断言撞在一起**。
+
+十二个测试原本共用一个 `room_of(room)`，它把房间造成 `BodyRoom::with_wait_ms(50)`。对靠 `drop` 推进队列的那十一个测试，50 ms 只是「永远不该用到的上限」；但它同时是 `wait_queued` 轮询（最多 2000 × 1 ms）与 `tokio::spawn` 任务落地的总预算。CI 的共享 runner 在负载高时，等待中的 `take` 可能还没被调度到 `admitted.load()` 之前就撞上 50 ms，`timeout` 返回 `Err`、走超时分支、把 `big` 从队列里摘掉并返回 `BodyFull`，于是 `big.await.unwrap().unwrap().unwrap()` 的**第一个** `unwrap()` 就 panic 了（`Err(BodyFull)`），与「2 MiB 不该插队」毫无关系。
+
+| 场景 | 旧行为 | 新行为 |
+|---|---|---|
+| 队列规则（`let_in` 放行顺序） | 40 MiB 先入，2 MiB 排在后面 | **一字未改**（同一份 `let_in`） |
+| 靠 `drop` 推进的 11 个测试 | 等房预算 50 ms | 等房预算 **60_000 ms**（`room_of` → `room_waiting(room, 60_000)`） |
+| 断言超时的那个测试 | 等房预算 50 ms | 等房预算 **50 ms**（`room_of_impatient` → `room_waiting(room, 50)`） |
+| 生产 `BODY_ROOM_WAIT_MS` | 100_000 | **100_000**（未改） |
+| 房间大小 / 门槛 / 记账 | — | 全部未改 |
+
+| 层 | 本轮落地 |
+|---|---|
+| 代码 | `crates/gw-runtime/src/bodyroom.rs`：`#[cfg(test)] mod tests` 里拆出 `room_of` / `room_of_impatient` / `room_waiting` 三个构造函数 |
+| 依赖 | 无（`Cargo.toml` / `Cargo.lock` 不动） |
+| 门禁 | `cargo test -p gw-runtime` 146 passed；`bodyroom` 12 passed 连跑 15 轮零失败；`cargo test --workspace` RC=0；`cargo clippy -p gw-runtime --all-targets` 干净；`rustfmt --check bodyroom.rs` RC=0 |
+
+**这不是行为改动**：`bodyroom.rs` 的非测试代码一个字节都没动，生产路径上唯一的超时仍是 `BODY_ROOM_WAIT_MS = 100 * 1000`。
+
+#### 4.269.2 契约一：三个构造函数的分工
+
+```rust
+fn room_of(room: u64) -> Arc<BodyRoom> {
+    room_waiting(room, 60_000)
+}
+
+fn room_of_impatient(room: u64) -> Arc<BodyRoom> {
+    room_waiting(room, 50)
+}
+
+fn room_waiting(room: u64, wait_ms: u64) -> Arc<BodyRoom> {
+    let b = BodyRoom::with_wait_ms(wait_ms);
+    {
+        let mut g = b.inner.lock();
+        g.sized = true;
+        g.room = room;
+        g.why = "test".into();
+    }
+    Arc::new(b)
+}
+```
+
+- `room_waiting` 是唯一真正造房间的地方：写 `sized = true` 让 `take` 不去问本机内存，写 `room` / `why` 让 503 文案可读。这一份逻辑原来只在 `room_of` 里，现在抽出来给两个入口共用，避免同一段初始化写两遍。
+- `room_of`（十一个测试用）：60 秒。这些测试的推进力全部来自 `drop(guard)` / `drop(first)` / `drop(small)`，以及 `wait_queued` 观察到队列长度；**没有一个**依赖超时发生。预算给到 60 秒后，即使 CI 上调度延迟到秒级，被放行的任务也一定能在预算内落地。
+- `room_of_impatient`（一个测试用）：50 ms。`a_body_that_waits_the_whole_time_is_refused` 断言的就是「等满预算仍等不到 → 拿 503，且文案说明「没请求上游」、被拒者已离开队列且没占房」。它必须有一个**短到能在测试里等完**的预算，所以保留 50 ms。
+
+#### 4.269.3 契约二：为什么问题出在预算而不是规则
+
+`let_in`（非测试代码）的放行条件是：
+
+```rust
+while let Some(w) = g.queue.front() {
+    if g.held > 0 && g.held + w.n > g.room {
+        return;
+    }
+    // …pop_front / held += n / by.insert / admitted.store(true) / tx.send(())
+}
+```
+
+`drop(first)` → `give(1)` → `held = 0` → `let_in` 依次看队首：40 MiB 的 `big` 满足 `0 + 40 <= 64`，放行（`held = 40`）；接着 2 MiB 的 `later` 满足 `40 + 2 <= 64`，**也放行**（`held = 42`）。所以「2 MiB 不插队」这条断言是在 `drop(first)` **之前**验的（`sleep(20ms)` 后 `!later.is_finished()`），它测的是「`held = 40` 时 `40 + 40 > 64` 拦住了 `big`，`held = 40` 时 `40 + 2 <= 64` 也拦不住 `later`，但 `later` 排在 `big` **后面**，队首 `big` 不放行，`later` 就轮不到」—— 这是 `let_in` 的 FIFO 语义，与超时无关。`drop(first)` 之后两条都该被放行、`held` 应为 42 MiB。
+
+旧测试里唯一可能破坏这个期望的就是超时。`wait_queued(&b, 2)` 会轮询最多 2 秒（2000 × 1 ms），而房间的等房预算只有 50 ms —— 两个数字本来就不匹配：**观察队列的耐心比等房的耐心长 40 倍**。在 `wait_queued` 还没看到 `queued() == 2` 之前，先入队的 `big` 可能已经等超时走了。CI 上就是这样挂的。
+
+因此修复方向只能是「把观察耐心与等房预算解耦」：靠 `drop` 推进的测试不再受一个与它们无关的短预算约束；要测超时的那个测试继续用短预算。
+
+#### 4.269.4 与同族测试基础设施的关系
+
+| 项 | 本轮处置 |
+|---|---|
+| `room_of` | 保留名字（十一个测试的调用点一字不改），语义从「50 ms」变成「60 s」 |
+| `room_of_impatient` | 新增，只服务 `a_body_that_waits_the_whole_time_is_refused` |
+| `room_waiting` | 新增，两个入口共用的房间构造 |
+| `wait_queued` | **未改**（轮询 2000 × 1 ms）；改完后它与 60 s 预算不再冲突，超时测试也不经过它 |
+| `MIB` | 未改 |
+| `BodyRoom::with_wait_ms` | 未改（生产代码，测试构造器） |
+
+#### 4.269.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 只动测试 | 改动全部落在 `#[cfg(test)] mod tests` | 生产超时是 `BODY_ROOM_WAIT_MS`，与测试预算无关 |
+| 一个测试一个预算 | `room_of` 长、`room_of_impatient` 短 | 同一个预算同时服务「靠 drop 推进」和「靠超时断言」两种测试，必然有一边选错 |
+| 长预算仍有限 | 60 秒，不是 `u64::MAX` | 万一真出死锁，测试会在 60 秒后失败而不是挂住 CI 六小时 |
+| 不引入 tokio 的 paused time | 用真实时间 + 长预算 | `enable_time()` 已开，但 `start_paused` 会让 `tokio::spawn` 的落地顺序更难推理；长预算更朴素 |
+| 不动 `wait_queued` | 保持 2000 × 1 ms | 它只在「队列长度」上做观察，改它反而扩大改动面 |
+
+#### 4.269.6 接入点与出口分发
+
+改动在 `crates/gw-runtime/src/bodyroom.rs` 的测试模块内，**不产生任何运行时挂点**：
+
+- 非测试代码：`BODY_ROOM_FREE` / `BODY_ROOM_WAIT_MS` / `BODY_ROOM_FLOOR` / `room_size` / `mem_total` / `BodyFull` / `dur` / `Waiter` / `Inner` / `BodyRoom` / `take` / `give` / `BodyRoomGuard` / `let_in` —— **零改动**。
+- 测试代码：`room_of` 改为转调 `room_waiting(room, 60_000)`；`room_of_impatient` 与 `room_waiting` 新增；`a_body_that_waits_the_whole_time_is_refused` 的 `room_of` 换成 `room_of_impatient`；flaky 测试加三行注释说明预算为什么大。
+- 出口：不涉及请求/响应路径，`relay.rs` 与 `chat.rs` 一字未改。
+
+#### 4.269.7 门禁与改动清单
+
+```text
+cargo test -p gw-runtime                                        146 passed / 0 failed
+cargo test -p gw-runtime --lib bodyroom                          12 passed（连跑 15 轮，FAILS=0）
+cargo test --workspace                                           RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-protocol 246 / gw-runtime 146
+cargo clippy -p gw-runtime --all-targets                          CLIPPY_DONE（零命中）
+rustfmt --edition 2021 --check crates/gw-runtime/src/bodyroom.rs  FMT=0
+```
+
+改动文件清单（1 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-runtime/src/bodyroom.rs` | LF | **18740 B / 568 行 → 19607 B / 583 行**：测试模块内拆出 `room_of` / `room_of_impatient` / `room_waiting`，超时测试改用短预算，flaky 测试加注释 |
+
+#### 4.269.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（四条）：
+
+1. **生产超时未改**：`BODY_ROOM_WAIT_MS = 100 * 1000` 仍是唯一的运行时超时；`take` 的 `timeout` 调用一行未动。
+2. **队列规则未改**：`let_in` 的 `held > 0 && held + n > room` 判断、FIFO 顺序、`admitted` 先于 `tx.send` 置真 —— 全部原样。
+3. **房间大小与门槛未改**：`room_size` 的 `/32` 与 `BODY_ROOM_FLOOR`、`BODY_ROOM_FREE = 1 MiB` 未动。
+4. **十一个测试的调用点未改**：`room_of(...)` 的调用形式不变，只有名字背后指向的预算变长。
+
+**已知取舍**（三项）：
+
+- **测试变慢了一点点**：60 秒预算只在真出问题时才被用到，正常路径没有 `sleep`，所以墙钟时间不变；但如果将来有人把队列规则改坏，失败会晚 60 秒出现而不是 50 ms。用「不挂住 CI」换「快速失败」。
+- **仍是时间敏感测试**：这套测试靠真实时间与 `drop` 推进，理论上仍有极端调度延迟的可能。彻底确定化需要把 `let_in` 的放行做成可注入的同步点（例如测试里用 `tokio::sync::Barrier` 或 `start_paused`），那会改动生产签名的可测试性，本轮不做。
+- **没有覆盖「超时与放行同时发生」**：`take` 的超时分支里有一段「放弃那一刻被放行则仍返回 guard」的逻辑（`admitted.load` 二次检查），本轮没有专门测试它。它是 `drop` 与 `timeout` 竞争时的正确性保护，写确定性测试需要控制 `tokio::time` 的推进，留待将来。
+
+与最近几节的接续：§4.262–§4.268 都在 `normalize_wire_payload` 的请求体改写链上（工具形状、schema 关键字、厂商门控），本节是**测试稳定性**，与请求路径无关；它唯一的目的是让 tag 的 CI 不再需要人工重跑。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
