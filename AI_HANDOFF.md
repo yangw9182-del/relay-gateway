@@ -40751,6 +40751,263 @@ rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs  FMT=0
 
 与最近几节的接续：§4.288 补上 Anthropic 的 `output_config.format`（结构化输出），§4.289 补上回复侧去围栏（结构化输出的最后一步），§4.290 补上 Gemini 的 `thinkingConfig`（推理强度），本节补上 Anthropic 的 `output_config.effort`（推理强度）—— 到这一节，**四家线协议的「要什么形状」与「要多用力想」在本地全部齐了**。
 
+### 4.292 脱敏侧：把「占位符是替身」这句说明放进指令区（chat::with_placeholder_note）
+
+#### 4.292.1 本轮范围与结论
+
+本地脱敏层（`crates/gw-api/src/mask.rs`）有两类产出：
+
+| 脱敏路径 | 产出形状 | 会不会告诉模型 |
+|---|---|---|
+| Shape 同态伪密钥（`sk-ant-api03-…` → 同前缀同长度的假密钥） | 假密钥本身，**没有花括号** | 不需要 —— 形状与真密钥一致，模型照用 |
+| 其余（PEM 私钥、JWT、邮箱、裸 `sk-` 密钥在被显式关掉 shape 时） | `{{KEY_PEM_ab12cd34}}` / `{{JWT_ab12cd34}}` / `{{EMAIL_ab12cd34}}` | **从来没有告诉过模型** |
+
+真实故障形状（上游 `placeholder_note.go` 注释原句）：能力较弱的模型看到 `{{EMAIL_ab12cd34}}` 会**拒绝用它去搜**、**要求人先验证它**、或者干脆把它**改写成「示例名称」** —— 于是工具调用带着一个永远命中不了的值回来。实际上占位符在**任何执行之前**就会被换回真实值，模型完全不需要知道真值。
+
+| 输入 | 旧行为 | 新行为 |
+|---|---|---|
+| 本次请求命中了占位符，且首条 `system` 的 `content` 是字符串 | 说明缺失 | `"<原文>\n\n<说明>"` |
+| 同上，`content` 是部件数组 | 说明缺失 | 数组末尾追加 `{"type":"text","text":"\n\n<说明>"}` |
+| 同上，`content` 是 `null` | 说明缺失 | `content` 直接变成说明本身 |
+| 同上，但一条 `system`/`developer` 都没有 | 说明缺失 | 最前面插一条 `{"role":"system","content":"<说明>"}` |
+| 本次请求**没有**命中任何占位符 | —— | **一个字节不动** |
+| 接续已存储的 Responses 回合（`previous_response_id` 非空） | —— | **一个字节不动**（每轮都说会堆叠） |
+| 命中占位符，但 `messages` 不是数组 / 指令内容既非字符串也非数组也非 null | —— | 一个字节不动（返回 `false`） |
+
+**依据**（移植 magpie `internal/gateway/placeholder_note.go`（pin `7eb2342`，12326 B）的 `placeholderNote` + `withNoteChat` / `withNoteOnChatMessage`）：
+
+```go
+const placeholderNote = "Values written like {{NAME_ab12cd34}} are placeholders for real values. " +
+	"Use them exactly as written, in replies and in tool calls alike: they are filled in with the real values before anything runs. " +
+	"Don't ask to verify them, and don't replace them with examples."
+const noteBlock = "\n\n" + placeholderNote
+```
+
+三段设计理由（上游注释）都必须在本地成立：
+
+1. **说明里既不提网关也不提任何厂商/客户端** —— 模型不该从系统提示里得知自己在被中转。
+2. **每一轮完全相同** —— 同一个客户端反复发同一段历史时，上游的 prompt cache 前缀一个字节都不变。
+3. **示例里的 `ab12cd34` 含 `1`**，而 `1` 不在占位符字母表里，所以说明文本自己**永不会被当成占位符或还原** —— 说明里带花括号是安全的。
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs`：`pub const PLACEHOLDER_NOTE`（L4116）、`pub fn with_placeholder_note(obj, note) -> bool`（L4123）、5 个单测 |
+| 接线 | `crates/gw-api/src/relay.rs`：`fn note_placeholders(obj, masked) -> bool`（L866）与调用点（L1243）、3 个单测 |
+| 时机 | 在脱敏步骤（`mask_map` 构造，L1208–1222）**之后**、订阅直通分派（L1247）**之前** |
+| `mask.rs` | **一行未改** |
+| 依赖 | 无新增（Cargo.toml / Cargo.lock 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 360 → **365**、gw-api 94 → **97**）；`rustfmt --check` FMT=0；clippy 无新 warning |
+
+#### 4.292.2 契约一：`chat::PLACEHOLDER_NOTE` 与 `chat::with_placeholder_note`
+
+```rust
+pub const PLACEHOLDER_NOTE: &str = "Values written like {{SECRET_ab12cd34}} are placeholders for real values. Use them exactly as written, in replies and in tool calls alike: they are filled in with the real values before anything runs. Don't ask to verify them, and don't replace them with examples.";
+
+pub fn with_placeholder_note(obj: &mut Map<String, Value>, note: &str) -> bool {
+    let Some(msgs) = obj.get_mut("messages").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let at = msgs.iter().position(|m| {
+        matches!(
+            m.get("role").and_then(Value::as_str),
+            Some("system") | Some("developer")
+        )
+    });
+    match at {
+        Some(i) => {
+            let Some(content) = msgs[i].get_mut("content") else {
+                return false;
+            };
+            match content {
+                Value::String(s) => {
+                    if s.is_empty() {
+                        *s = note.to_string();
+                    } else {
+                        s.push_str("\n\n");
+                        s.push_str(note);
+                    }
+                    true
+                }
+                Value::Array(parts) => {
+                    parts.push(json!({"type": "text", "text": format!("\n\n{note}")}));
+                    true
+                }
+                Value::Null => {
+                    *content = Value::String(note.to_string());
+                    true
+                }
+                _ => false,
+            }
+        }
+        None => {
+            msgs.insert(0, json!({"role": "system", "content": note}));
+            true
+        }
+    }
+}
+```
+
+1. **`messages` 必须是数组**：`get_mut("messages")` 缺失、是字符串、是对象 —— 一律 `None` → 返回 `false`。
+2. **只认 `system` / `developer`**：与上游 `isSystemRole` 一致。`developer` 在 Chat API 里就是指令区，Anthropic/Gemini 翻译出来的体不会带它，但 Chat 原生与 Responses 翻译都可能有。
+3. **找的是第一条**：`position` 取最先命中的那条，与上游「放进指令区」而不是「塞进人写的文本里」的口径一致。
+4. **字符串 content**：空串直接放说明（不加多余空行），非空则 `"\n\n" + note` —— 与上游 `withLine(s, placeholderNote)` 同一效果（上游 `withLine` 也是两行拼接）。
+5. **数组 content**：追加 `{"type":"text","text":"\n\n<note>"}`（前导空行在这里面）。上游 `textPart("text")` 用的就是 `noteBlock`（带前导 `\n\n` 的常量）。
+6. **`null` content**：直接替换成说明字符串。上游 `noteQuoted(placeholderNote)` 同一个意思。
+7. **其它类型（数字、对象、布尔）**：返回 `false` 且**不写任何字节**。上游在 `withNoteOnChatMessage` 里对这类形状也是原样跳过。
+8. **一条指令消息都没有**：在最前面 `insert(0, ...)`，原有消息顺序不变、下标整体后移一位。上游 `prepended(msgs, {"role":"system","content":placeholderNote})`。
+9. **常量里用 `{{SECRET_ab12cd34}}` 而不是上游的 `{{NAME_ab12cd34}}`**：本地脱敏器生产的标签就是 `SECRET` / `JWT` / `EMAIL` / `KEY_PEM` / `TOKEN`（`mask.rs::short_tag` 的 `format!("{{{{{kind}_{hex_tag:08x}}}}}")`），说明里举本地真实会出现的例子更有用；`ab12cd34` 里那个 `1` 依旧保证说明文本不会被自身当成占位符。
+
+#### 4.292.3 契约二：`relay::note_placeholders` 与调用时机
+
+```rust
+/// §4.292：只有在这次请求真的产生了占位符（`masked`）时才把占位符说明放进指令区，
+/// 接续已存储的 Responses 回合（`previous_response_id` 非空）不加 —— 那类请求每一轮
+/// 都会带着同一段说明往上游堆。识别与安放在 `chat::with_placeholder_note`。
+fn note_placeholders(obj: &mut serde_json::Map<String, Value>, masked: bool) -> bool {
+    if !masked
+        || obj
+            .get("previous_response_id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+    {
+        return false;
+    }
+    chat::with_placeholder_note(obj, chat::PLACEHOLDER_NOTE)
+}
+```
+
+调用点在脱敏块之后（`relay.rs` L1238–1246）：
+
+```rust
+    // §4.292：这次真产生了占位符，就把「它们是替身、会还原、别改写」这句说明放进指令区。
+    // 移植 magpie `placeholder_note.go` 的 `withNoteChat`（`notesPlaceholders` 的两条门控
+    // 在本地只剩一条：接续已存储的 Responses 回合不加，因为说明每轮都说会堆叠）。没有
+    // 命中占位符的请求一个字节不动 —— 脱敏默认关闭、且 shape 模式不产花括号占位符。
+    if note_placeholders(obj, mask_map.is_some()) {
+        tracing::info!("已把占位符说明放进指令区（§4.292）");
+    }
+```
+
+1. **`masked` 取自 `mask_map.is_some()`**：`mask_map` 只在 `mm.hits > 0` 时才被设为 `Some`（L1213–1219），所以「有 mask map」就等于「这次真写了占位符」。这一点很关键 —— 脱敏开启但一个都没命中时 `mask_map` 是 `None`，说明不会加。
+2. **顺序：脱敏之后**：说明文本本身不含任何敏感值，但它必须**在**脱敏跑完之后加，否则 `mask_value` 会把说明里的 `{{SECRET_ab12cd34}}` 当成一个真密钥去脱敏（虽然 `{{` 开头不匹配任何 `re_*`，但这条依赖不该靠巧合成立）。更重要的是：`mask_value` 在 L1210–1212 只处理 `messages`，而说明要写进 `messages` 的第一条 system —— 所以必须是「先脱敏、后加说明」。
+3. **`previous_response_id` 非空就跳过**：与上游 `notesPlaceholders` 的第二条门控一致。Responses 接续请求每轮都会带同一段前缀，说明每轮都插一遍会无限堆叠。
+4. **上游第一条门控（Claude/Codex 订阅账户不加）本地不做**：本地没有「账户 → 客户端二进制」这层判定，脱敏对所有请求一视同仁；如果以后要按账号跳过，加在这个函数里最省事。
+5. **`is_some_and(|s| !s.is_empty())`**：`previous_response_id` 是空字符串等于没接续，照常加说明（第三个测试钉了这一条）。
+6. **返回值被丢弃但保留 `if` 结构**：只有真的写入了才打 `tracing::info!`，日志量与改动量严格对齐。
+
+#### 4.292.4 与同族函数关系表
+
+| 函数 | 位置 | 做的事 |
+|---|---|---|
+| `mask::MaskMap::mask_value` | `relay.rs` L1211 | 递归脱敏 `messages`，产出占位符/伪密钥并累加 `hits` |
+| **`relay::note_placeholders`（本节）** | 脱敏之后 | 门控 + 把说明写进指令区 |
+| **`chat::with_placeholder_note`（本节）** | `chat.rs` | 纯 `Value` 层安放：字符串 / 数组 / null / 自建 |
+| `chat::with_history_tools`（§4.287） | `normalize_translated_payload` 末尾 | 给未声明的历史工具补占位**声明**（不是文本） |
+| `mask::unmask_value` | 回复出口（L2243 等） | 把占位符换回真实值 |
+
+**与 §4.287 的区别**（容易混淆）：§4.287 补的是**工具声明**占位（`stub_tool` 造一个空的 tools 条目），本节补的是**给人/模型看的说明文本**。两者都叫「placeholder」，但一个在 `tools` 数组里、一个在 `messages` 里，互不相干。
+
+**为什么安放逻辑放 `chat.rs` 而不是 `relay.rs`**：安放是纯 `Value` 形状操作（找第一条 system、按 content 类型分派），与 HTTP、脱敏器、路由都无关；`chat.rs` 里已经有一整族「就地改请求体」的函数（`developer_as_system`、`text_parts_as_string`、`without_empty_tools`），形状完全一致，且能被单测直接覆盖。`relay.rs` 只保留一行门控。
+
+**为什么说明不能写进人写的文本**：客户端可能挂了翻译插件（把英文说明翻成中文后再发），也可能把用户消息原样显示在 UI 上。写进 `system`/`developer` 是唯一不会污染人可见内容的位置 —— 这也是上游注释里写明的要求。
+
+#### 4.292.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 说明只进指令区 | 只找 `system`/`developer` | 写进用户/助手文本会污染 UI 与翻译 |
+| 没有指令消息就自建一条 | `insert(0, ...)` | 所有上游都把「第 0 条 system」视为指令区 |
+| 每一轮文本完全相同 | 常量拼接，无变量 | 上游 prompt cache 前缀不变 |
+| 说明含花括号 | `{{SECRET_ab12cd34}}` | 举本地真实标签形状；`1` 保证永不误还原 |
+| 只在 `mask_map.is_some()` 时加 | 由 `hits > 0` 派生 | 脱敏开但没命中时零改动 |
+| 接续回合不加 | `previous_response_id` 非空跳过 | 否则每轮堆一段 |
+| `messages` 非数组就不动 | 早退 false | 与上游一致 |
+| 不改 `mask.rs` | 只读它的 `PLACEHOLDER_NOTE` 口径 | `mask.rs` 不在可推清单，改动风险大 |
+
+#### 4.292.6 接入点与出口分发
+
+```text
+relay_any (L944)
+  ├─ normalize_wire_payload (L1053) → payload
+  ├─ L1203 check_model_and_consume
+  ├─ L1208–1222 脱敏：mm.mask_value(msgs)；hits > 0 → mask_map = Some(mm)
+  ├─ L1243 §4.292  if note_placeholders(obj, mask_map.is_some()) { info! }   ← 本节新增
+  ├─ L1247 订阅直通分派 try_dispatch_subscription(..., mask_map)
+  └─ 主循环：选号 → 上游 → 回复
+       ├─ 非流式：L2243 mask_map.unmask_value(&mut chat_val)（把占位符换回真值）
+       └─ 流式：make_encoder(wire, &model, mask_map.take()) → ChatUnmaskEncoder
+                 / SseDeltaUnmasker 逐 delta 还原
+```
+
+**覆盖范围**：
+
+| 路径 | 是否加说明 | 说明 |
+|---|---|---|
+| 任意线协议（Chat / Responses / Anthropic / Gemini / Completions） | ✅ | 说明加在**归一后的 Chat 体**上，四家都要经过这次归一 |
+| 流式与非流式 | ✅ 都覆盖 | 门控在请求侧，与回复形态无关 |
+| 订阅直通（`try_dispatch_subscription`） | ✅ | 调用点在分派之前 |
+| 脱敏关闭 / 开启但零命中 | ❌ 零改动 | `mask_map` 为 `None` |
+| 接续 Responses 回合 | ❌ 零改动 | `previous_response_id` 非空 |
+| `relay_passthrough*`（embeddings / rerank） | — | 不走这条路径，也没有脱敏 |
+
+**为什么放在订阅分派之前**：订阅直通（WorkBuddy / Trae / Codex / Copilot 等）同样要读 `obj`，它拿到的体必须已经是「带说明」的最终形状；放在分派之后等于对订阅路径漏掉这一段。
+
+**与脱敏器的关系**：说明里出现的 `{{SECRET_ab12cd34}}` 是**说明文本的一部分**，不是待还原的占位符。它不在 `MaskMap.reverse` 表里，所以 `unmask_str` 不会碰它 —— 上游注释里「示例里的 `1` 保证永不被当成占位符」说的就是这件事，本地靠同一机制天然成立。
+
+#### 4.292.7 门禁与改动清单
+
+```text
+cargo check --workspace                                       RC=0
+cargo test --workspace                                        RC=0
+    gw-api 97（94 + 3） / gw-cli 4 / gw-core 34
+    gw-protocol 365（360 + 5） / gw-runtime 146
+cargo clippy -p gw-protocol -p gw-api --all-targets           无新 warning
+rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs FMT=0（relay.rs 不跑 rustfmt）
+```
+
+`chat.rs` 的 5 个新测：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_placeholder_note_lands_at_the_end_of_the_first_system_message` | 首条 system 的字符串 content 变成 `"be brief\n\n<note>"`；用户消息一字未改；消息数不变（2 → 2） |
+| `a_placeholder_note_follows_a_developer_message_parts` | `developer` 的数组 content 末尾追加 text 部件（长度 1 → 2），前导 `\n\n` 在部件文本里；首个部件原样 |
+| `a_placeholder_note_replaces_a_null_system_content` | `content: null` → 直接是说明字符串 |
+| `a_body_without_a_system_message_gets_one_at_the_front` | 新建一条 `system` 在最前，原两条消息顺序不变（2 → 3） |
+| `a_body_that_cannot_hold_the_note_is_left_alone` | 无 `messages` / `messages` 是字符串 / `content` 是数字 / 无 `content` —— 四种都返回 false 且 `serde_json::to_string` 前后逐字节相等 |
+
+`relay.rs` 的 3 个新测：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_masked_request_gets_the_placeholder_note_in_its_instruction_area` | `masked == true` 时首条 system 末尾接上 `gw_protocol::chat::PLACEHOLDER_NOTE`；用户消息不动 |
+| `an_unmasked_request_is_untouched_by_the_placeholder_note_rule` | `masked == false` 且体里**明明有** `{{EMAIL_...}}` 字样 → 仍返回 false、逐字节相等（说明只看 `mask_map`，不看文本） |
+| `a_continued_response_request_gets_no_placeholder_note` | `previous_response_id: "resp_1"` → 不加且逐字节相等；`previous_response_id: ""` → 照常加（空消息数组变成一条 system） |
+
+改动文件清单（2 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/chat.rs` | LF | **374371 → 380712 B / 9492 → 9630 行 / 0 CRLF**：`PLACEHOLDER_NOTE`（L4116）、`with_placeholder_note`（L4123）、5 个单测；已 rustfmt |
+| `crates/gw-api/src/relay.rs` | LF | **167727 → 170815 B / 3632 → 3694 行 / 0 CRLF**：`note_placeholders`（L866）、调用点（L1243）、`use super::{…}` 加 `note_placeholders`、3 个单测；未跑 rustfmt |
+
+#### 4.292.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（四条）：
+
+1. **脱敏关闭时一个字节不动**：`mask_map` 为 `None`，`note_placeholders` 第一行 `!masked` 就返回 false（第二个接线测试钉住这一条）。
+2. **脱敏开但零命中时也不动**：`mask_map` 只在 `hits > 0` 时才是 `Some`，零命中时与关闭时走同一条路。
+3. **接续 Responses 回合不动**：`previous_response_id` 非空即跳过（第三个接线测试）。
+4. **形状不合适的体不动**：`messages` 缺失/非数组、指令 content 是数字或对象、消息没有 `content` 键 —— 四种都在 `chat.rs` 的单测里钉成「返回 false 且逐字节相等」。
+
+**已知取舍**（四项）：
+
+- **上游「最早占位符消息是工具输出就放在它之后」的定位本地没做**。上游那样做是为了「值第一次在任务中途出现时，它之前的对话及其缓存前缀不变」（`TestMaskedConversationKeepsItsCachedPrefix`）。本地一律放指令区，理由：① 本地 `mask_value` 只脱敏 `messages` 数组、且一次调用就处理整段历史，占位符几乎总是从第一条用户消息就开始出现；② 指令区的说明在**最前**，缓存前缀本来就是「system + 说明」，跨轮稳定；③ 「放到工具输出之后」需要按四条线各写一套定位逻辑（Anthropic `tool_result`、Chat `role:tool`、Gemini `functionResponse`、Responses `*_call_output`），收益与复杂度不匹配。
+- **上游第一条门控（Claude / Codex 订阅账户不加说明）本地不做**。本地没有「账户 → 客户端二进制」的判定，且本地的说明文本用的是本地标签形状，对订阅路径也无害。若以后发现订阅上游拒这段说明，加在 `note_placeholders` 里最省事。
+- **`instructions` 与 `tools` 里的占位符不参与定位**。上游 `withNoteChat` 会把「`tools` 里有占位符」也算作「需要说明」，本地只看 `mask_map.hits > 0`（而 `mask.rs` 的 `mask_value` 只处理 `messages`，所以 `tools` 里本来就不会产生占位符）。这是「上游可能更宽、本地更窄」的一处，效果上不会漏：`hits > 0` 必然意味着 `messages` 里有占位符。
+- **说明文本用 `SECRET` 而非上游的 `NAME`**。本地脱敏器的标签类型是 `SECRET`/`JWT`/`EMAIL`/`KEY_PEM`/`TOKEN`，举本地真会出现的例子更有效；`ab12cd34` 里的 `1` 保证说明文本自身永不被当成占位符（与上游同一手法）。
+
+与最近几节的接续：§4.279 把回复侧的用量字段按 OpenAI 名字报一遍、§4.289 只对「要了 JSON」的请求去围栏、§4.290/§4.291 把两份 effort 声明搬进 `reasoning_effort` —— 本节第一次处理**脱敏层与模型认知之间的鸿沟**：占了位就要说清楚，否则占位符本身成了故障源。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
