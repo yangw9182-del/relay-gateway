@@ -79,34 +79,46 @@ pub async fn ollama_chat_or_generate(
     let Ok(v) = serde_json::from_slice::<Value>(&body) else {
         return api_error(StatusCode::BAD_REQUEST, "ollama", "请求体非有效 JSON");
     };
-    let model = v.get("model").and_then(Value::as_str).unwrap_or("default");
     let is_generate = uri.path().ends_with("/generate");
-    let messages = if is_generate {
-        let prompt = v.get("prompt").and_then(Value::as_str).unwrap_or("");
-        let sys = v.get("system").and_then(Value::as_str).unwrap_or("");
-        let mut arr = Vec::new();
-        if !sys.is_empty() {
-            arr.push(json!({"role": "system", "content": sys}));
-        }
-        arr.push(json!({"role": "user", "content": prompt}));
-        json!(arr)
-    } else {
-        v.get("messages").cloned().unwrap_or_else(|| json!([]))
+    // §4.300：Ollama 的请求按它的形状逐项换算成 Chat Completions（工具、图片
+    // data URL、format、options 白名单、think、工具结果配对），移植 magpie
+    // `ollama_chat.go` 的 `ollamaChatBody` / `ollamaMessages`。
+    let oai = match gw_protocol::completions::ollama_request_to_chat(&v, is_generate) {
+        Ok(o) => o,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, "ollama", &e),
     };
-
-    let want_stream = v.get("stream").and_then(Value::as_bool).unwrap_or(false);
-    let mut oai = json!({
-        "model": model,
-        "messages": messages,
-        "stream": false,
-    });
-    if let Some(opts) = v.get("options").and_then(Value::as_object) {
-        if let Some(t) = opts.get("temperature") {
-            oai["temperature"] = t.clone();
+    let model = oai
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("default")
+        .to_string();
+    // 空请求是客户端在预热模型（Ollama 自己回 done_reason "load"），不必打到上游
+    let warming = if is_generate {
+        v.get("prompt").and_then(Value::as_str).unwrap_or("").is_empty()
+            && v.get("images")
+                .and_then(Value::as_array)
+                .is_none_or(|a| a.is_empty())
+    } else {
+        v.get("messages")
+            .and_then(Value::as_array)
+            .is_none_or(|a| a.is_empty())
+    };
+    // Ollama 的 stream 缺省是 true
+    let want_stream = v.get("stream").and_then(Value::as_bool).unwrap_or(true);
+    if warming {
+        let now = Utc::now().to_rfc3339();
+        let mut obj = json!({
+            "model": model,
+            "created_at": now,
+            "done": true,
+            "done_reason": "load",
+        });
+        if is_generate {
+            obj["response"] = json!("");
+        } else {
+            obj["message"] = json!({"role": "assistant", "content": ""});
         }
-        if let Some(mt) = opts.get("num_predict") {
-            oai["max_tokens"] = mt.clone();
-        }
+        return ollama_reply(obj, want_stream, StatusCode::OK);
     }
     let oai_bytes = Bytes::from(serde_json::to_vec(&oai).unwrap_or_default());
     let resp = chat_completions(&ctx, None, &headers, oai_bytes).await;
@@ -118,38 +130,25 @@ pub async fn ollama_chat_or_generate(
         return api_error(StatusCode::BAD_GATEWAY, "ollama", "读取响应失败");
     };
     let parsed: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
-    let content = parsed
-        .pointer("/choices/0/message/content")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
     let now = Utc::now().to_rfc3339();
-    let ollama_obj = if is_generate {
-        json!({
-            "model": model,
-            "created_at": now,
-            "response": content,
-            "done": true,
-            "done_reason": "stop",
-        })
-    } else {
-        json!({
-            "model": model,
-            "created_at": now,
-            "message": { "role": "assistant", "content": content },
-            "done": true,
-            "done_reason": "stop",
-        })
-    };
-    if want_stream {
-        let ndjson = format!("{}\n", ollama_obj);
+    // §4.300：回复按 Ollama 的形状给出 —— 工具调用的参数是对象，done_reason
+    // 跟 finish_reason 走，token 计数照 usage 报（移植 `part` / `toolCalls`）。
+    let obj = gw_protocol::completions::ollama_response_from_chat(&parsed, &model, &now, is_generate);
+    ollama_reply(obj, want_stream, status)
+}
+
+/// §4.300：Ollama 的回复。客户端要流式时把整包拆成「内容一行 + done 一行」
+/// 两行 NDJSON（本地是整包取回，没有逐块读数，见 §4.300 文档 .8）。
+fn ollama_reply(obj: Value, stream: bool, status: StatusCode) -> Response {
+    if stream {
+        let ndjson = gw_protocol::completions::ollama_stream_frames(&obj);
         return Response::builder()
             .status(status)
             .header("content-type", "application/x-ndjson")
             .body(Body::from(ndjson))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
-    Json_resp(ollama_obj)
+    Json_resp(obj)
 }
 
 /// `POST /api/show` —— Ollama 模型详情。
