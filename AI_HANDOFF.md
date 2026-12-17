@@ -43083,6 +43083,227 @@ rustfmt --edition 2021 --check completions.rs chat.rs responses.rs gemini.rs sse
 
 与最近几节的接续：§4.294–§4.299 全部在 Chat / Responses 的**字段级**修补（工具调用 id、`finish_reason`、`additional_tools`、tool search、custom 工具、`allowed_tools`）；本节是第一次补**另一套客户端协议整体**的换算缺口，把 `completions.rs`（原本只有 legacy `/v1/completions`）扩成「两套老协议 → Chat」。到这一节，本地支持的五条入站协议（Chat / Responses / Anthropic / Gemini / Completions）之外，两个 Ollama 入口也都走完整换算而不是近似透传。
 
+### 4.301 Responses 翻译侧：会话中途的 `configuration_update` 输入项改推理档位（responses::request_to_chat）
+
+#### 4.301.1 本轮范围与结论
+
+Codex 的智能体会话中途会改推理档位：它往 `input[]` 里放一条 `{"type":"configuration_update","reasoning":{"effort":"high"}}` 输入项（后面的覆盖前面的，最后一个生效），而不改顶层的 `reasoning.effort`。本地 `responses::request_to_chat` 只读顶层 `reasoning.effort` → 中途改档被**完全忽略**：模型一直按开头的档位思考，用户拉高/拉低 effort 没反应。此前输入项分派里没有 `configuration_update` 分支，它落到 `_ => {}` 连消息都不是，整项丢掉。
+
+| 输入（Responses `input[]` 里的项） | 旧行为 | 新行为 |
+|---|---|---|
+| `{"type":"configuration_update","reasoning":{"effort":"high"}}` 且顶层有 `reasoning` 对象 | 整项丢掉，`reasoning_effort` 仍取顶层 `reasoning.effort` | `reasoning_effort` 改成 `"high"`；该项不产生消息 |
+| 连续两条 `configuration_update`（`"high"` 再 `"medium"`） | 同上 | 取**最后一条** → `"medium"` |
+| `configuration_update` 的 `effort` 是空串 / 空白 / 缺失 | 原样 | 忽略这一条（不覆盖此前已记下的），与上游 `it.Reasoning.Effort != ""` 一致 |
+| 顶层**没有** `reasoning` 对象（或不是对象） | 原样 | `configuration_update` 一律不算数（上游 `q.Reasoning != nil && it.Reasoning != nil`） |
+| 请求里没有任何 `configuration_update` | 顶层 `reasoning.effort` → `reasoning_effort` | **逐字节相同**（旧路径不变） |
+| 顶层 `reasoning.effort` 是空白串、后面有 `configuration_update` | 不写 `reasoning_effort` | 写 `configuration_update` 给的档位 |
+
+**依据**（移植 magpie `internal/gateway/responses.go`（pin `7eb2342`，99711 B / 2779 行）里 `readResponses` 的 `configuration_update` 分支，L455–461，以及 `effortOf`（`mag_ir.go` L1209）与 `r.ThinkOff`）：
+
+```go
+case it.Type == "configuration_update":
+    // the agent changed its effort mid-thread: the last
+    // change is the one the turn is asked at (effortUpdated)
+    if q.Reasoning != nil && it.Reasoning != nil && it.Reasoning.Effort != "" {
+        r.Effort = effortOf(it.Reasoning.Effort)
+        r.ThinkOff = strings.EqualFold(strings.TrimSpace(it.Reasoning.Effort), "none")
+    }
+```
+
+上游还有 `effortOf` 把 `minimal`/`none` 折成 `low`、`ultra` 折成 `max`、未知词折成空串并把 `none` 记为 `ThinkOff` —— 这些是 magpie 自己的思考预算/供应商词表层（`catalog.EffortAliases` / 下游 `fitEffort`），本地 `responses.rs` 一律把 `effort` trim 后原样写进 `reasoning_effort`，**不折档、不设 `ThinkOff`**（写进 .8）。
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/responses.rs`：`request_to_chat` 里加 `top_reasoning` / `updated_effort` 两个局部；输入项分派新增 `configuration_update` 分支；`reasoning_effort` 写出改为「更新优先、否则顶层」；4 个单测 |
+| 接线 | 无单独接线：`relay.rs::normalize_translated_payload` 的 `Wire::Responses` 分支本来就调 `responses::request_to_chat`（L766 附近） |
+| 回复侧 | 不动（`configuration_update` 只出现在请求 `input[]`） |
+| 出口 | `response_from_chat` 一字未改 |
+| 依赖 | 无新增（Cargo.toml / Cargo.lock 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 403 → **407**）；`rustfmt --check` RC=0；clippy 无新 warning |
+
+#### 4.301.2 契约一：`configuration_update` 分支与两个局部
+
+```rust
+    // §4.301：Codex 会在会话中途用 `configuration_update` 输入项改推理档位（最后一个
+    // 生效，移植 magpie `responses.go` 的 `readResponses` / `effortUpdated`）；只有顶层
+    // 带了 `reasoning` 对象时这一项才算数（上游 `q.Reasoning != nil && it.Reasoning != nil`）。
+    let top_reasoning = src.get("reasoning").is_some_and(Value::is_object);
+    let mut updated_effort: Option<String> = None;
+    match src.get("input") {
+```
+
+```rust
+                    Some("configuration_update") => {
+                        // §4.301：这一步不是一条消息；它把顶层的 `reasoning.effort` 换掉。
+                        // 没有顶层 `reasoning`、或这一项没有非空 effort 时一动不动（上游
+                        // 只认 `q.Reasoning != nil && it.Reasoning != nil && effort != ""`）。
+                        if top_reasoning {
+                            if let Some(e) = obj
+                                .get("reasoning")
+                                .and_then(|r| r.get("effort"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|e| !e.is_empty())
+                            {
+                                updated_effort = Some(e.to_string());
+                            }
+                        }
+                    }
+```
+
+1. **`top_reasoning`**：`src.get("reasoning").is_some_and(Value::is_object)` —— 顶层 `reasoning` 必须是个对象才开门。上游 Go 里 `q.Reasoning` 是 `*struct`：JSON `reasoning` 是对象才非 nil（`null` / 缺失 / 字符串都是 nil）。本地原 L730 的写法是 `src.get("reasoning").and_then(|r| r.get("effort"))`，对 `reasoning: null` 也自然得 `None`；这里额外用 `is_object` 更贴上游。
+2. **`updated_effort`**：`Option<String>`，位于 `match src.get("input")` 之前，只在 `Array` 输入项里被赋值；`String` 输入的 `input` 不可能有这一项。
+3. **为什么放在输入项分派里而不是事后扫一遍 `input`**：分派循环已经拿到了每项的 `obj` 与 `kind`，加一个分支零成本；事后扫要再走一遍数组、再判一次 `type`。
+4. **分支不产消息**：与上游 `case it.Type == "configuration_update"` 一样只改状态、不 append；因此在 `messages` 里看不到它。
+5. **`effort` 取 `/reasoning/effort`**：上游是 `it.Reasoning.Effort`（输入项自己的 `reasoning` 对象里的 `effort`）；本地用 `obj.get("reasoning").and_then(|r| r.get("effort"))`（注意 `obj` 已是 `&Map`，**没有** `Value::pointer` 方法 —— 第一版写成 `obj.pointer("/reasoning/effort")` 编译报 E0599，已改）。
+6. **trim + 非空过滤**：上游 `it.Reasoning.Effort != ""` 只判空串；本地再 `trim()` 后过滤空白串（更严一点，空白档位不是合法档位；普通非空档位行为与上游逐字一致）。
+7. **「最后一条生效」**：循环顺序赋值，后面的覆盖前面的 `Option<String>`；中间夹的空档位走 `filter` 不赋值，保留前一条。
+
+#### 4.301.3 契约二：`reasoning_effort` 的写出
+
+旧（L730–739）：
+
+```rust
+    if let Some(effort) = src
+        .get("reasoning")
+        .and_then(|r| r.get("effort"))
+        .and_then(Value::as_str)
+    {
+        let e = effort.trim();
+        if !e.is_empty() {
+            out.insert("reasoning_effort".into(), json!(e));
+        }
+    }
+```
+
+新（L751–764）：
+
+```rust
+    // §4.301：会话中途的 `configuration_update` 改的档位优先于顶层 `reasoning.effort`
+    // （上游 `effortUpdated`：最后一个 `configuration_update` 是这一轮要的档位）。
+    let effort = match updated_effort {
+        Some(e) => Some(e),
+        None => src
+            .get("reasoning")
+            .and_then(|r| r.get("effort"))
+            .and_then(Value::as_str)
+            .map(|e| e.trim().to_string())
+            .filter(|e| !e.is_empty()),
+    };
+    if let Some(e) = effort {
+        out.insert("reasoning_effort".into(), json!(e));
+    }
+```
+
+1. **更新优先**：`updated_effort` 是 `Some` 就用它，根本不再读顶层 `reasoning.effort`（上游 `r.Effort = effortOf(it.Reasoning.Effort)` 直接覆盖）。
+2. **无更新时与旧代码等价**：`None` 分支就是原来的「取顶层 → trim → 非空才写」，只是用 `map(...).filter(...)` 重排；输出键与值不变（第四个测试钉住）。
+3. **顶层 effort 与更新都是空**：`effort` 为 `None`，不写 `reasoning_effort` 键（与旧代码一致）。
+4. **写出位置不变**：在 `messages` / `tools` / `tool_choice` / `parallel_tool_calls` 之前（与旧代码同一处，仍在 `max_tokens` 之前），既有键序不变。
+
+#### 4.301.4 与同族函数关系表
+
+| 件 | 位置 | 管什么 | 与本节关系 |
+|---|---|---|---|
+| `responses::request_to_chat`（本节） | L430 起 | Responses 请求 → Chat 请求 | `configuration_update` 分支 + `reasoning_effort` 写出都在这里 |
+| `responses::request_to_chat` 的顶层 `reasoning.effort`（既有） | L753–761 | 顶层档位 → `reasoning_effort` | 没有更新时的旧路径，一字未改 |
+| `responses::request_to_chat` 的 `reasoning` 输入项 | 无分支 | 本地 Responses 入口不读历史 reasoning item | 与 `configuration_update` 不同：后者只改档位 |
+| 上游 `effortOf`（§4.301 不移植） | `mag_ir.go` L1209 | 折档（minimal/none→low、ultra→max） | 本地无词表层，原样写 |
+| 上游 `r.ThinkOff`（§4.301 不移植） | `mag_responses_base.go` L373/L460 | `effort == "none"` 时关思考 | 本地 Chat 形状靠 `reasoning_effort` 原样表达 |
+| `chat::without_stop` / `grok_*` / `deepseek_*`（§4.258–§4.268） | Chat 分支 | 供应商门控 | `responses.rs` 是翻译侧，没有上游模型门控 |
+| §4.296 / §4.297 / §4.298 / §4.299 | 同一 `request_to_chat` | Lite 工具 / tool search / custom 工具 / allowed_tools | 同一条输入项分派里的邻居；本节新增的是第 8 个分支 |
+
+**为什么要把 `top_reasoning` 抽成局部而不是在分支里再 `src.get(...)`**：分支里拿不到 `src` 的引用（`match src.get("input")` 的借用已经让 `obj`/`kind` 从 `item` 来，`src` 仍可读但每项都查一次顶层没必要），且语义上「顶层有没有 reasoning」是**整个请求**的属性、不是单个输入项的。两个局部放在 `match` 前一次算好。
+
+**为什么不动 `response_from_chat`**：`configuration_update` 是请求侧的东西；回复侧的 `reasoning_effort` 不写回任何地方。
+
+#### 4.301.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 顶层无 `reasoning` 对象 → 更新不算数 | `top_reasoning` | 上游 `q.Reasoning != nil` |
+| 空 / 空白 effort 不覆盖 | `trim` + `filter(!is_empty)` | 上游 `!= ""`；空白不是合法档位 |
+| 最后一条生效 | 循环顺序覆盖 `updated_effort` | 上游「the last change is the one the turn is asked at」 |
+| 更新项不产消息 | 分支只赋值 | 上游同 |
+| 更新优先于顶层 | `match updated_effort` | 上游 `r.Effort = effortOf(...)` 直接覆盖 |
+| 折档 / `ThinkOff` 不做 | 原样写 trim 后的字 | 本地无词表、无思考开关面（写进 .8） |
+| 不碰 `input` 里的其它项 | `configuration_update` 只检 type | 与 `additional_tools` / `tool_search_*` 分支同样只认自己的 type |
+| 不写 `reasoning` 对象 | 只写 `reasoning_effort` 字符串 | 本地 Chat 侧既往口径（§4.271 起） |
+
+#### 4.301.6 接入点与出口分发
+
+```text
+relay_any → normalize_wire_payload (L483)
+  └─ Wire::Responses → normalize_translated_payload (L766)
+       └─ responses::request_to_chat (responses.rs L430)
+            ├─ L484–488   §4.301 top_reasoning / updated_effort               ← 本节
+            ├─ L489        match src.get("input")
+            │    ├─ function_call / custom_tool_call / custom_tool_call_output
+            │    ├─ function_call_output / tool_search_call / tool_search_output
+            │    ├─ additional_tools
+            │    ├─ L624–639 §4.301 configuration_update ⇒ updated_effort    ← 本节
+            │    └─ _ ⇒ message / agent_message / 无 type
+            ├─ L675–750    messages / tools / tool_choice / parallel_tool_calls
+            ├─ L751–764    §4.301 reasoning_effort（更新优先）                ← 本节
+            ├─ L765–...    max_tokens / response_format / stream
+            └─ Ok((Value::Object(out), is_stream))
+```
+
+**覆盖范围**：
+
+| 路径 | 是否覆盖 | 说明 |
+|---|---|---|
+| Responses 入口（`POST /v1/responses`）翻译成 Chat | ✅ | 唯一走 `request_to_chat` 的地方；`configuration_update` 生效 |
+| Responses 入口 `stream: true` | ✅ | 请求翻译同一条路；流式回复不影响请求侧 |
+| Anthropic / Gemini / Completions 入口 | — | 各自的翻译器不认 `configuration_update`（它们没有这个概念） |
+| Chat 直通（`Wire::Chat`） | — | Chat 请求里没有 `configuration_update` 输入项 |
+| Codex 子代理 `agent_message`（§4.278） | — | 与本节互不相干；同在 `_ =>` 附近但各管各的 |
+
+#### 4.301.7 门禁与改动清单
+
+```text
+cargo check --workspace                                          RC=0
+cargo test --workspace                                           RC=0
+    gw-api 99 / gw-cli 4 / gw-core 34 / gw-protocol 407（403 + 4） / gw-runtime 146
+cargo clippy -p gw-protocol -p gw-api --all-targets              无新 warning
+rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs
+                              completions.rs sse.rs              RC=0
+```
+
+4 个新测（`mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_configuration_update_changes_the_reasoning_effort_mid_thread`（L2020） | 顶层 `reasoning.effort="low"`；`input` 两条 `configuration_update`（`"high"` 再 `"medium"`）→ `reasoning_effort=="medium"`；`messages.len()==1`（更新项不成消息） |
+| `a_configuration_update_without_reasoning_moves_nothing`（L2036） | 顶层无 `reasoning` → 带 `configuration_update` 也不写 `reasoning_effort` |
+| `a_configuration_update_with_an_empty_effort_keeps_the_earlier_one`（L2049） | 先 `"high"` 再 `"  "` → 保留 `"high"` |
+| `a_request_without_configuration_update_keeps_its_effort`（L2063） | 顶层 `reasoning.effort="medium"`、无更新 → `"medium"`（旧路径） |
+
+改动文件清单（1 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/responses.rs` | LF | **81467 → 85146 B / 1994 → 2072 行 / 0 CRLF**：L484–488（两个局部）、L624–639（`configuration_update` 分支）、L751–764（`reasoning_effort` 更新优先）、4 个新测（L2020 / L2036 / L2049 / L2063）；`mod tests` 漂到 L1182；已 rustfmt |
+
+`relay.rs`、`chat.rs`、`gemini.rs`、`completions.rs`、`sse.rs` 本轮**一个字节未改**。
+
+#### 4.301.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（四条）：
+
+1. **没有 `configuration_update` 的请求逐字节等价旧输出**：`updated_effort` 保持 `None`，`effort` 走旧顶层分支；`out` 的键序、键集、值与改动前完全一致（第四个测试）。
+2. **顶层 `reasoning` 不是对象时路径也不变**：`top_reasoning` 为 `false`，`configuration_update` 只被忽略；顶层读法对 `null`/字符串本来就返回 `None`（与旧代码相同）。
+3. **其它输入项与非 `Array` 的 `input` 不受影响**：`String` 输入不经过分派循环；`function_call` / `tool_search_*` / `additional_tools` / `message` 等分支一行未动。
+4. **`stream` / `text.format` / `max_output_tokens` 等后续写出不受影响**：`reasoning_effort` 的写出位置与旧代码同一处（`messages`/`tools`/`tool_choice`/`parallel_tool_calls` 之后、`max_tokens` 之前）。
+
+**已知取舍**（四项）：
+
+- **`effortOf` 不移植**：上游把 `minimal`/`none` 折成 `low`、`ultra` 折成 `max`、不认识的词折成空串，并把 `none` 同时置 `ThinkOff`（关思考）。本地 `reasoning_effort` 是「原样传」口径（顶层也是原样 trim），没有供应商词表（`catalog.EffortAliases`）也没有「关思考」开关；若在这里折档，顶层与更新两条路会不一致。**实际影响**：发 `"minimal"`/`"none"` 的 Codex 请求在本地照原样写上 `reasoning_effort`，由上游按自己的词表处理；大多数上游认 `low|medium|high`，`none` 可能被拒 —— 这是既有行为（顶层 `none` 也一样），本节不改变。
+- **`effort` 空白串的过滤比上游严一点**：上游只判 `!= ""`（`"  "` 会被当成一个档位写下去）；本地 trim 后为空就不算数。空白档位在任何上游都是非法的，忽略它更安全。
+- **`top_reasoning` 用 `is_object` 而不是「存在即可」**：JSON `"reasoning": null` 在 Go 里解出来是 `nil` 指针，所以上游那一条会假；本地用 `is_object` 与之对齐（而不是 `get("reasoning").is_some()`）。
+- **不处理 `input_file` / 中途 system-reminder / `web_search_call`**：`mag_responses_base.go` 的 `readResponses` 里还有 `input_file`（转 file/video part）、`replied` 之后把中途 developer 改成 `<system-reminder>` 的 user 消息、`web_search_call` 转 Search part 三块；本地 Chat 形状没有 file part / Search part 面，中途 developer 改形会影响 prompt cache 前缀与既有 §4.287 行为 —— 都留待后续单独评估，与本节无关。
+
+与最近几节的接续：§4.296–§4.299 都在**工具**这一面（Lite `additional_tools`、tool search、custom 工具、`allowed_tools` 的 `tool_choice`）；本节转向 **推理参数** 一面，补上 Responses 入口对 `input[]` 里 `configuration_update` 的读取。`request_to_chat` 的输入项分派现在共 8 个 `Some(...)` 分支：`function_call`、`custom_tool_call`、`custom_tool_call_output`、`function_call_output`、`tool_search_call`、`tool_search_output`、`additional_tools`、`configuration_update`，外加 `_ =>` 里的 `message`/`agent_message`/无 type。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
