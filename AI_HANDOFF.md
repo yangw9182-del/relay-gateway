@@ -43908,6 +43908,342 @@ rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs
 
 与最近几节的接续：§4.296–§4.299 补 Responses Lite 的工具三件（`additional_tools` / tool search / custom 工具 / `allowed_tools`），§4.301 补 `configuration_update` 改推理档位，§4.302 补 `replied` 与中途 system/developer 的 system-reminder 改写，§4.303 补 `reasoning` 输入项 —— `readResponsesFor` 里对 L505–540 这一段的文字面已移植完。`mag_responses_base.go` 的 `readResponses` 余下未移植的还有 `input_file` 输入项（L401–411）与 `web_search_call` 输入项（L541–551），本地 Chat 形状无 file part / Search part 面，留待后续单独评估。
 
+### 4.304 Responses 回复侧：把 Chat 回复的思考变成 `type:"reasoning"` 输出项（responses::response_from_chat / ResponsesStreamEncoder）
+
+#### 4.304.1 本轮范围与结论
+
+前两节（§4.302 / §4.303）都在 Responses 的**请求**侧：中途 system/developer 消息改写成 system-reminder、`reasoning` 输入项的文字接到相邻 assistant 回合的 `reasoning_content`。这一节转到**回复**侧，补上反向的缺口：Chat 上游（DeepSeek-R1、Kimi thinking 等）回的思考字段（`reasoning_content` 等）在翻回 Responses API 时被**整段丢掉**——`response_from_chat` 只读 `message.content` 和 `tool_calls`，`ResponsesStreamEncoder` 只读 `delta.content` 与 `delta.tool_calls`，客户端拿不到任何 `type:"reasoning"` 输出项，也收不到 reasoning summary 事件。
+
+上游 magpie（`mag_responses_base.go`）的做法是：`renderResponses` 按回复 Parts 顺序，`Thinking` part 产一条 `{"id":"rs_"+newID(),"type":"reasoning","status":"completed","summary":[{"type":"summary_text","text":p.Text}]}`，排在文本 message 之前；流式 `responsesEncoder` 收到 `KThink` 时开一个 `reasoning` item，发 `response.reasoning_summary_part.added` 与 `response.reasoning_summary_text.delta`，关闭时发 `response.reasoning_summary_text.done` / `response.reasoning_summary_part.done` / `response.output_item.done`。
+
+本轮在本地按同样口径落地：**有思考才有 reasoning 项，没有思考的回复一个字节不变**。
+
+| 入口（本地） | 之前 | 之后 |
+|---|---|---|
+| 非流式 `response_from_chat`，Chat `message` 带 `reasoning_content`（或 `reasoning` / `thinking`） | 思考被丢弃，`output` 只有 message / function_call | `output[0]` 是 `type:"reasoning"`（`id` 以 `rs_` 开头，`status:"completed"`，`summary:[{type:"summary_text",text:…}]`），message 排在其后 |
+| 非流式 `response_from_chat`，`message` 无思考字段 | 原样 | **逐字节等价**（不加 reasoning 项） |
+| 流式 `ResponsesStreamEncoder`，`delta` 带 `reasoning_content`（或 `reasoning` / `reasoning_text`） | 思考被忽略 | 发 `output_item.added`（reasoning in_progress）+ `reasoning_summary_part.added` + `reasoning_summary_text.delta`；切到正文/tool 或 `[DONE]` 时发 `reasoning_summary_text.done` / `reasoning_summary_part.done` / `output_item.done`；`response.completed` 的 `output[0]` 是 reasoning 项 |
+| 流式 `ResponsesStreamEncoder`，delta 无思考字段 | 原样 8 事件 | **逐字节等价**（不出现任何 `reasoning` 事件） |
+
+**依据**（上游 `mag_responses_base.go`，pin 7eb2342）：
+
+```go
+// renderResponses：按 Parts 顺序，Thinking 先于 Text
+case Thinking:
+    ...
+    if p.Text == "" && !claude { continue }
+    ...
+    item = map[string]any{"id": "rs_" + newID(), "type": "reasoning", "status": "completed", "summary": summary}
+    // summary = []any{map[string]any{"type": "summary_text", "text": p.Text}}（p.Text != "" 时）
+```
+
+```go
+// responsesEncoder.closeAs：case Thinking
+t := e.text.String()
+summary := []any{}
+if !e.bare {
+    // response.reasoning_summary_text.done {item_id, output_index, summary_index:0, text:t}
+    // response.reasoning_summary_part.done {…, part:{"type":"summary_text","text":t}}
+    summary = append(summary, map[string]any{"type": "summary_text", "text": t})
+}
+m := map[string]any{"id": e.itemID, "type": "reasoning", "status": "completed", "summary": summary}
+// 统一发 response.output_item.done {output_index, item} 并 append 到 output
+
+// event：case KThink
+// openItem(Thinking, "rs_", {"type":"reasoning","summary":[]})
+// response.reasoning_summary_part.added {item_id, output_index, summary_index:0, part:{"type":"summary_text","text":""}}
+// response.reasoning_summary_text.delta {item_id, output_index, summary_index:0, delta:ev.Text}
+```
+
+```go
+// chatDecoder.decode：Chat 流 delta 的思考取键顺序
+t := c.Delta.ReasoningContent
+if t == "" { t = c.Delta.Reasoning }
+if t == "" { t = c.Delta.ReasoningText }
+if t != "" { emit(Event{Kind: KThink, Text: t}) }
+```
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/responses.rs`：`use crate::chat::…` 加 `thinking_of`；`response_from_chat` 在 message 之前插入 reasoning item；新增 `delta_thinking`；`ResponsesStreamEncoder` 加 `think_item_id / think_output_idx / think_acc / think_closed` 四个字段与 `ensure_think_started` / `close_think_if_open` 两个方法；`on_event` 读思考并接线；`emit_completed` 按 `output_index` 排 reasoning 与 message；4 个单测 |
+| 接线 | 无单独接线：`relay.rs::encode_nonstream_response` 的 `Wire::Responses` 分支本来就调 `responses::response_from_chat`；`relay.rs::make_encoder` 的 `Wire::Responses` 分支本来就造 `ResponsesStreamEncoder::new(model)` |
+| 请求侧 | 不动（§4.301 / §4.302 / §4.303 的 `request_to_chat` 一行未改） |
+| 出口 | 流式事件全部走 `sse::frame(Some(事件名), &json.to_string())`，与既有 `output_text.*` / `function_call_arguments.*` 同一写法；非流式走 `encode_nonstream_response` 原路返回 |
+| 依赖 | 无新增（Cargo.toml / Cargo.lock 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 419 → **423**）；`rustfmt --check` RC=0；clippy 无新 warning |
+
+#### 4.304.2 契约一：非流式 `response_from_chat` 的思考项
+
+```rust
+let text = msg.get("content").map(text_of).unwrap_or_default();
+// §4.304：Chat 回复带的思考（reasoning_content 等，经 thinking_of 取）变成排在
+// 文本消息前面的 type:"reasoning" 输出项（对应上游 renderResponses 的 case
+// Thinking：rs_ 前缀的 id、completed、summary 里一条 summary_text）。没有思考时
+// 一项不加，旧输出逐字节不变。
+let think = thinking_of(msg);
+if !think.is_empty() {
+    output.push(json!({
+        "type": "reasoning",
+        "id": make_id("rs", "resp"),
+        "status": "completed",
+        "summary": [{"type": "summary_text", "text": think}]
+    }));
+}
+if !text.is_empty() || msg.get("tool_calls").is_none() {
+    output.push(json!({"type": "message", …}));
+}
+```
+
+1. **思考来源是 `chat::thinking_of(msg)`**：按序 `reasoning_content` → `reasoning` → `thinking`，取第一个 `text_of` 非空的字段（`chat.rs` L53–63）。这是本地既有的「Chat 回复的思考在哪」口径（§4.251 等回复侧都在用），流式则不取 `thinking` 键而是 `reasoning_text`（见契约二与 .8 取舍）。
+2. **`think` 为空串就不产项**：`if !think.is_empty()` 不成立时 `output` 的构建路径与改动前完全一致（第一个旧测 `a_whole_replys_output_text_parts_carry_their_annotations_for_responses` 仍断言 `output[0]` 是 message；新增的对照测试 `a_whole_reply_without_reasoning_gets_no_reasoning_item` 断言 `output.len()==1`）。
+3. **位置：reasoning 在 message 之前**：对应上游 `renderResponses` 按 Parts 顺序输出（Thinking part 在 Text part 前面）。tool_calls 的 `function_call` 项本来就在 message 之后循环 push，仍然最后。
+4. **id 用 `make_id("rs", "resp")`**：`rs_` 前缀对应上游 `"rs_" + newID()`；seed 是常量 `"resp"`（与同函数里 message 的 `make_id("msg", "resp")`、顶层 id 的 `make_id("resp", "r")` 同一风格，每次调用生成不同的时间 Mix id）。
+5. **`summary` 只有一条 `summary_text`**：`{"type":"summary_text","text":think}`；没有 `encrypted_content`，也没有 `content[]` 的 `reasoning_text` 数组（本地不产密封体，见 .8）。
+6. **`status:"completed"`**：与本地 message / function_call 项的 `status:"completed"` 一致（上游 `renderResponses` 同）。
+7. **不改 `usage` / 顶层字段**：顶层 `{id, object, created_at, model, status, output, usage}` 的取法与改动前相同（`usage` 仍原样搬 Chat 的 `usage`）。
+
+#### 4.304.3 契约二：流式 `ResponsesStreamEncoder` 的 reasoning item 与 summary 事件
+
+**取思考文字的键序**：
+
+```rust
+/// 流式 Chat delta 里的思考文字：按上游 `chatDecoder.decode` 的顺序取
+/// `reasoning_content` → `reasoning` → `reasoning_text` 第一个非空字符串。
+fn delta_thinking(delta: &Value) -> &str {
+    for k in ["reasoning_content", "reasoning", "reasoning_text"] {
+        if let Some(s) = delta.get(k).and_then(Value::as_str) {
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    ""
+}
+```
+
+**新字段**（`ResponsesStreamEncoder`，`msg_closed` 之后、`tools` 之前）：
+
+```rust
+think_item_id: String,          // make_id("rs", model)，整个流固定一个 reasoning item id
+think_output_idx: Option<usize>,// 已开的 reasoning item 的 output_index；None = 还没开过
+think_acc: String,              // summary 文本累加
+think_closed: bool,             // 已发过 done 事件
+```
+
+**开项的 `ensure_think_started`**（在 `ensure_msg_started` 之后新增，L1147–1180）：
+
+```rust
+fn ensure_think_started(&mut self, out: &mut Vec<Bytes>) -> usize {
+    if let Some(oi) = self.think_output_idx { return oi; }
+    let oi = self.next_output_index;
+    self.next_output_index += 1;
+    self.think_output_idx = Some(oi);
+    // response.output_item.added {type, output_index: oi,
+    //   item: {"type":"reasoning","id":think_item_id,"status":"in_progress","summary":[]}}
+    // response.reasoning_summary_part.added {type, item_id: think_item_id,
+    //   output_index: oi, summary_index: 0, part: {"type":"summary_text","text":""}}
+    oi
+}
+```
+
+**关项的 `close_think_if_open`**（L1182–1226）：
+
+```rust
+fn close_think_if_open(&mut self, out: &mut Vec<Bytes>) {
+    let Some(oi) = self.think_output_idx else { return; };
+    if self.think_closed { return; }
+    self.think_closed = true;
+    // response.reasoning_summary_text.done {type, item_id, output_index: oi, summary_index: 0, text: think_acc}
+    // response.reasoning_summary_part.done {type, item_id, output_index: oi, summary_index: 0,
+    //   part: {"type":"summary_text","text":think_acc}}
+    // response.output_item.done {type, output_index: oi,
+    //   item: {"type":"reasoning","id":think_item_id,"status":"completed",
+    //          "summary":[{"type":"summary_text","text":think_acc}]}}
+}
+```
+
+**`on_event` 里的接线**：
+
+```rust
+let think = delta_thinking(delta);
+if !think.is_empty() {
+    self.ensure_created(&mut out);
+    self.close_msg_if_open(&mut out);
+    let oi = self.ensure_think_started(&mut out);
+    self.think_acc.push_str(think);
+    let td = json!({
+        "type": "response.reasoning_summary_text.delta",
+        "item_id": self.think_item_id,
+        "output_index": oi,
+        "summary_index": 0,
+        "delta": think
+    });
+    out.push(frame(Some("response.reasoning_summary_text.delta"), &td.to_string()));
+}
+```
+
+- **正文分支**（`delta.content` 非空）在 `ensure_created` 之后加一行 `self.close_think_if_open(&mut out);`，再 `ensure_msg_started` / 发 `output_text.delta`。
+- **工具分支**（`delta.tool_calls` 数组）在 `close_msg_if_open` 之后加 `self.close_think_if_open(&mut out);`，再处理各 `tc`。
+
+**`emit_completed`**（`response.completed` 前）：
+
+1. 依次 `close_msg_if_open(out)`、`close_think_if_open(out)`（两个都幂等）。
+2. 构造 `think_item`（`think_output_idx` 为 Some 时）：`{"type":"reasoning","id":think_item_id,"status":"completed","summary":[{"type":"summary_text","text":think_acc}]}`。
+3. 按 `output_index` 决定先后：`think_first = match (think_output_idx, msg_output_idx) { (Some(t), Some(m)) => t < m, (Some(_), None) => true, _ => false }`；`think_first` 时先 push `think_item` 再 message，否则先 message 再 `think_item`；没有 message 时只 push reasoning。
+4. tools 循环（`function_call_arguments.done` + `output_item.done` + push 到 `final_output`）保持原样，仍排在这两者之后。
+
+**事件序列**（有思考的流，完整 14 个事件，新增测试 `the_reasoning_of_a_streamed_reply_becomes_reasoning_summary_events` 逐项断言）：
+
+```text
+response.created                          （沿用：in_progress，output []）
+response.output_item.added                reasoning, output_index 0, in_progress, summary []
+response.reasoning_summary_part.added     summary_index 0, summary_text ""
+response.reasoning_summary_text.delta     delta "why"
+response.reasoning_summary_text.done      text "why"
+response.reasoning_summary_part.done      summary_text "why"
+response.output_item.done                 reasoning, output_index 0, completed, summary [why]
+response.output_item.added                message, output_index 1, in_progress, content []
+response.content_part.added               content_index 0, output_text ""
+response.output_text.delta                delta "Hi"
+response.output_text.done                 text "Hi"
+response.content_part.done                output_text "Hi"
+response.output_item.done                 message, output_index 1, completed, content [Hi]
+response.completed                        output: [reasoning, message]
+```
+
+1. **没有思考的流不触发任何 reasoning 分支**：`delta_thinking` 返回空串 → 不调 `ensure_created` / `close_msg_if_open` / `ensure_think_started`；正文与工具分支多出来的 `close_think_if_open` 在 `think_output_idx == None` 时第一行就返回（不发任何事件）；`emit_completed` 里 `think_item` 是 `None`、`think_first` 是 `false`，`final_output` 与改动前完全一致。既有 `stream_encoder_emits_eight_responses_events_without_done` 与 `every_streamed_output_text_part_carries_their_annotations_for_responses` 均不改断言通过；新增 `a_streamed_reply_without_reasoning_has_no_reasoning_events` 断言全文不含 `"reasoning"`。
+2. **先 `response.created` 再任何 `output_item.added`**：`ensure_created` 在思考、正文、工具三个分支各自开头都调用，幂等。
+3. **reasoning 与 message 的 `output_index`**：谁先出现谁拿 `next_output_index` 的较小值（思考在正文之前到达 → reasoning 0、message 1）；`final_output` 按这个大小决定先谁后谁，和事件到达顺序一致。
+4. **`summary_index` 恒为 0**：每个 reasoning item 只有一条 summary，对应上游 `summary_index:0` 与 `summary:[summary_text]`。
+5. **`output_item.added` 与 `output_item.done` 的 item 形状**：added 是 `{"type":"reasoning","id":…,"status":"in_progress","summary":[]}`，done 是 `{"type":"reasoning","id":…,"status":"completed","summary":[{"type":"summary_text","text":…}]}`（上游 `openItem` 加 `status:"in_progress"`，`closeAs` 置 `completed` 并给 summary）。
+6. **`part.added` 的 part 是 `{"type":"summary_text","text":""}`**（空文本），`part.done` 的 part 是 `{"type":"summary_text","text":think_acc}`（完整文本）——与上游 `KThink` / `closeAs` 相同。
+7. **思考为空串的 delta 不发 delta 事件**：`delta_thinking` 过滤空串（`if !s.is_empty()`），不会发 `delta:""`；整条流只有空 `reasoning_content:""` 的块时等同没有思考。
+8. **`delta.reasoning_content` 与 `delta.content` 同块出现**：先处理思考（开 reasoning item，发 delta），再处理正文——正文分支立刻 `close_think_if_open` 关 reasoning item 再开 message item，结果与分两块到达相同。
+9. **`delta.tool_calls` 与思考同块**：同理，先 reasoning（若到）再 tools 分支 `close_think_if_open` + `close_msg_if_open`。
+10. **`finish` 时未发 `[DONE]` 的流**：`if !completed && created_sent { emit_completed }` 原样；`emit_completed` 内部会先 `close_think_if_open`，所以只发了思考就断流的流也能收尾（reasoning_summary_text.done / part.done / output_item.done / response.completed）。
+
+#### 4.304.4 与同族函数的关系
+
+| 函数 | 位置 | 关系 |
+|---|---|---|
+| `response_from_chat` | `responses.rs` L969 | 本轮改：读 `thinking_of(msg)`，非空则在 message 前 push reasoning item |
+| `ResponsesStreamEncoder` | `responses.rs` L1053 | 本轮改：加四个 think 字段、`ensure_think_started`、`close_think_if_open`、`on_event` 三段接线、`emit_completed` 排序 |
+| `delta_thinking` | `responses.rs` L1029 | 本轮新增：按 `reasoning_content` → `reasoning` → `reasoning_text` 取流式思考 |
+| `chat::thinking_of` | `chat.rs` L53 | 既有：非流式取思考（`reasoning_content` → `reasoning` → `thinking`）；系统一签，不传 `reasoning_text` |
+| `chat::text_of` | `chat.rs` L23 | 既有：`thinking_of` 内部用它把字符串/数组/对象折成文字 |
+| `text_part` | `responses.rs` L964 | 既有：`output_text` + `annotations: []`；本轮未动（reasoning item 不用 `text_part`，summary 用内联 JSON） |
+| `request_to_chat` | `responses.rs` L506 | 不动（请求侧）；§4.303 的 `reasoning` 输入项 ↔ 本轮的 reasoning 输出项正好是往返的上下行 |
+| `chat::with_reasoning_on_tool_turns` | `chat.rs` L718 | 不动：Chat 直通请求侧的 `reasoning_content` 搬运 |
+| `anthropic.rs` 的 thinking 输出 | `anthropic.rs` L330–336 / L549–560 | 同族先例：`response_from_chat` 用 `thinking_of(msg)` 产 `{"type":"thinking","thinking":…}`，流式用 `thinking_of(delta)` 产 `thinking_delta`——本轮 Responses 侧照同一思路补齐 |
+| `completions.rs` / Ollama 侧 | `completions.rs` L476–496 | 同族先例：用 `thinking_of(msg)` 产 `thinking` 字段；不涉及 Responses |
+
+#### 4.304.5 辅助规则与取舍
+
+| 规则 | 本轮做法 | 说明 |
+|---|---|---|
+| 非流式思考取哪个键 | `thinking_of(msg)`：`reasoning_content` → `reasoning` → `thinking` | 与 Anthropic / completions 回复侧同一口径；没有 `reasoning_text` |
+| 流式思考取哪个键 | `delta_thinking(delta)`：`reasoning_content` → `reasoning` → `reasoning_text` | 照上游 `chatDecoder.decode` 的三键顺序；没有 `thinking` |
+| 非流式思考为空 | 不产 reasoning 项 | 旧输出逐字节等价 |
+| 流式思考为空串 | 不发任何 reasoning 事件 | `if !s.is_empty()` 过滤 |
+| reasoning item 的 id | `make_id("rs", …)`：非流式 seed `"resp"`，流式 seed `model` | 与 message（`msg_`）、function_call（`fc_`/`call_`）同风格 |
+| reasoning item 的 `summary` | `[{"type":"summary_text","text":think}]` | 上游 `renderResponses` / `closeAs` 同；不做多 part 分段 |
+| reasoning item 的 `status` | added 时 `"in_progress"`，done / completed 时 `"completed"` | 与 message / function_call 的流式生命周期一致 |
+| 事件顺序 | `output_item.added` → `reasoning_summary_part.added` → 若干 `reasoning_summary_text.delta` → `reasoning_summary_text.done` → `reasoning_summary_part.done` → `output_item.done` | 照上游 `KThink` → `closeAs` |
+| `summary_index` / `content_index` | 恒 0 | 每个 item 只有一条 summary / 一个文本 part |
+| `encrypted_content` / sealed | 不产 | 本地无密封体往返面 |
+| 无思考的旧流 | 不出现 `reasoning` 字样的事件 | 既有 8 事件断言不变 |
+| 工具仍在最后 | `emit_completed` 先把 reasoning/message 排好，再走 tools 循环 | 既有行为，本轮不改；见 .8 |
+
+#### 4.304.6 接入点与出口分发
+
+```text
+relay.rs（本轮 0 字节改动）
+├─ 非流式出口（L922–930）
+│  fn encode_nonstream_response(wire, chat_json, req_model) -> Value
+│  └─ Wire::Responses => responses::response_from_chat(chat_json)
+│        └─ 本轮：thinking_of(msg) 非空 → output[0] = reasoning item
+│                 message → function_call…
+├─ 流式出口（L932–949）
+│  fn make_encoder(wire, model, mask)
+│  ├─ Wire::Chat        => ChatUnmaskEncoder（仅 mask 时；无 mask 零拷贝直通）
+│  ├─ Wire::Responses   => Some((Box::new(responses::ResponsesStreamEncoder::new(model)), mask))
+│  │      └─ 本轮：on_event 读 delta_thinking(delta) → reasoning item + summary 事件
+│  └─ Wire::Anthropic / Wire::Gemini / Wire::Completions => 各自 encoder（未动）
+└─ 导出别名（L2771）
+   pub use gw_protocol::responses::{request_to_chat as responses_to_chat,
+                                     response_from_chat as chat_to_responses_json};
+```
+
+| 覆盖范围 | 状态 |
+|---|---|
+| `/v1/responses` 非流式（Chat 上游） | 本轮覆盖：`reasoning_content` / `reasoning` / `thinking` → 前置 reasoning item |
+| `/v1/responses` 流式（Chat 上游） | 本轮覆盖：`reasoning_content` / `reasoning` / `reasoning_text` → reasoning item + 4 种 summary 事件 |
+| `/v1/messages`（Anthropic） | 不动（anthropic.rs 自己的 thinking 块） |
+| `/v1/completions` / Ollama | 不动 |
+| Chat 直通（`Wire::Chat`） | 不动：零拷贝或 ChatUnmaskEncoder，不重排上游 JSON |
+| 请求侧 `request_to_chat` | 不动（§4.301–§4.303 的路径） |
+
+#### 4.304.7 门禁与改动清单
+
+```text
+cargo check --workspace                                   RC=0
+cargo test --workspace                                    RC=0
+  gw-protocol  423 passed  （419 → 423：+4）
+  gw-api        99 passed
+  gw-runtime   146 passed
+  gw-core       34 passed
+  gw-cli         4 passed
+cargo clippy -p gw-protocol --all-targets                 既有 5 warning，responses.rs 无新 warning
+rustfmt --edition 2021 --check …/chat.rs …/responses.rs …/gemini.rs …/completions.rs …/sse.rs   RC=0
+```
+
+新增测试（`crates/gw-protocol/src/responses.rs`，`mod tests` 末尾，§4.303 六测之后）：
+
+| 测试 | 断言 |
+|---|---|
+| `the_reasoning_of_a_whole_reply_becomes_a_reasoning_item`（L2612） | `reasoning_content:"why"` 的整包回复：`output.len()==2`；`output[0]` 是 `type:"reasoning"`、`status:"completed"`、`id` 以 `rs_` 开头、`summary==[{"type":"summary_text","text":"why"}]`；`output[1]` 是 message、`content[0].text=="Hi"` |
+| `a_whole_reply_without_reasoning_gets_no_reasoning_item`（L2641） | 无思考字段的整包回复：`output.len()==1`，`output[0].type=="message"` |
+| `the_reasoning_of_a_streamed_reply_becomes_reasoning_summary_events`（L2654） | 思考 "why" → 正文 "Hi" → `[DONE]`：事件名序列 14 个（见 .3）；reasoning 的 `output_item.added`/`done`、`reasoning_summary_part.added`/`done`、`reasoning_summary_text.delta`/`done` 的内容；message `output_index==1`；`response.completed` 的 `output[0].type=="reasoning"`、`output[1].type=="message"` |
+| `a_streamed_reply_without_reasoning_has_no_reasoning_events`（L2725） | 纯正文流：整段输出不含 `"reasoning"` |
+
+改动文件：
+
+| 文件 | 改动 |
+|---|---|
+| `crates/gw-protocol/src/responses.rs` | 113305 B / 2743 行（原 102283 B / 2447 行）：L8 import；L974–986 非流式 reasoning 项；L1029–1040 `delta_thinking`；L1053–1091 字段与 `new`；L1147–1226 两个新方法；L1274–1360 `emit_completed` 排序；L1383–1402 / L1403–1418 / L1419–1487 `on_event` 三段接线；L2612–2743 四个新测 |
+| 其它文件 | 无（`relay.rs`、`chat.rs`、`anthropic.rs`、`completions.rs`、`gemini.rs`、`sse.rs` 一行未动） |
+
+推送（REST，`push_api2.py`）：
+
+```text
+tip d741a327378b → 代码 commit 6074c6fa06decd07d86f4a8dfb55ac81aa67d7ba
+blob responses.rs 8108f1cd  113305 B
+base_tree 46e9eb10 → tree 752a86a4c997a6f2c6efbdaef8ca3f01e9df466c
+```
+
+#### 4.304.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（六条）：
+
+1. **没有思考的整包回复逐字节等价旧输出**：`thinking_of(msg)` 为空时不 push reasoning 项，`output` 的 message / function_call 与顶层字段取法一行未改（`a_whole_reply_without_reasoning_gets_no_reasoning_item` 以及既有的 annotations 两个整包测试）。
+2. **没有思考的流逐字节等价旧事件流**：`delta_thinking` 返回空 → 不调 `ensure_created` / `close_msg_if_open` / `ensure_think_started`；正文与工具分支新增的 `close_think_if_open` 在没开过 thinking 时首行 `return`；`emit_completed` 里 `think_item` 为 `None`、`think_first` 为 `false`（既有 `stream_encoder_emits_eight_responses_events_without_done` / `every_streamed_output_text_part_carries_their_annotations_for_responses` 不改断言通过，新测 `a_streamed_reply_without_reasoning_has_no_reasoning_events`）。
+3. **请求侧完全不变**：`request_to_chat`、§4.301–§4.303 的输入项分支、`pending_reasoning` 等一行未动；gw-protocol 旧 419 测全部原样通过。
+4. **其它线协议完全不变**：`anthropic.rs` / `completions.rs` / `gemini.rs` / `sse.rs` / `chat.rs` / `relay.rs` 一行未动。
+5. **`text_part` 与 message item 形状不变**：reasoning item 独立构造，不经过 `text_part`；message 的 `content:[text_part(&text)]`、function_call 的 `id/call_id/name/arguments/status` 全部原样。
+6. **`output_index` 仍从 0 起**：本地 encoder 的既有计数（`next_output_index: 0` 起，message 0、tool 1…）未改；reasoning 项只是在最先到达时拿到 0。
+
+**已知取舍**（七项）：
+
+- **非流式与流式的思考键集不一致**：非流式走 `chat::thinking_of`，键序 `reasoning_content` → `reasoning` → `thinking`；流式走 `delta_thinking`，键序 `reasoning_content` → `reasoning` → `reasoning_text`（照上游 `chatDecoder.decode`）。两边都认 `reasoning_content` / `reasoning`，差异只在第三键（非流式 `thinking`、流式 `reasoning_text`）。不为此另造一套：非流式沿用 Anthropic 等回复侧的统一入口，流式照上游 Chat 流解码的三键；若要完全统一，得另开一节把 `thinking_of` 的键集也加上 `reasoning_text`（会牵动 Anthropic / completions 的既有行为，本轮不做）。
+- **`encrypted_content` / sealed（`KSig` / `KSealed` / `claudeseal`）不移植**：上游在 thinking item 上可带 `encrypted_content`（Claude 密封块）、流式有 `KSig` 签名与 `KSealed` sealed 原样回传；本地没有密封体往返面（§4.303 同口径），只产纯文本 summary。
+- **上游 `KThinkStart`（`thinkNew` / 新 item id）不移植**：本地整个流固定一个 `think_item_id` 与一个 `think_output_idx`；思考 → 正文的切换只是关闭 reasoning item 再开 message item。
+- **交错多轮 thinking → text → thinking 只保留一个 reasoning item**：本地 `msg_output_idx` / `think_output_idx` 都是「一次性槽位」——`ensure_msg_started` 在 message 已开过后不再开新 item、`ensure_think_started` 在 reasoning 已开过后直接返回旧 `output_index`。从正文切回思考时，`on_event` 的思考分支会 `close_msg_if_open`（message 已 `msg_closed=true` 幂等返回）并继续往同一个 reasoning item 发 `reasoning_summary_text.delta`（`think_closed` 若已关也仍会发 delta——`ensure_think_started` 只检查 `think_output_idx` 不检查 `think_closed`）。上游 `openItem` 换 kind 时会关旧项、开带新 id 的新项；本地按上轮 `ResponsesStreamEncoder` 的单槽结构没有做多 item 重开，正常聊天流（思考先于正文，且思考只出现一次）不受影响。这一差异写在 .8 留待后续若要支持多轮思考交错时再拆。
+- **`emit_completed` 的 tools 仍排在 reasoning / message 之后**：既有实现就是「message 在前、tools 按 `BTreeMap<usize>` 顺序在后」，本轮只把 reasoning 项按 `output_index` 插到 message 前或后，没有重排 tools（`function_call` 的 `output_index` 可能大于 message，但 `final_output` 里仍在最后——既有计数/顺序行为不改）。
+- **`output_index` 本地从 0 起，上游从 1 起**：上游 `openItem` 先 `e.item++` 再发（从 1 起）；本地 `next_output_index` 从 0 起是既有约定（`stream_encoder_emits_eight_responses_events_without_done` 等旧测都按 0 起），本轮沿用本地约定。
+- **非流式 thinking 用 `make_id("rs", "resp")` 固定 seed**：与本地 message 的 `make_id("msg", "resp")` 相同——id 的随机部分由 `make_id` 内部时间混入，两次调用不会撞；只是 seed 不取内容（上游 `newID()` 也是随机）。
+
+**与最近几节的接续**：§4.301 的 `configuration_update` 改 effort、§4.302 的中途 system/developer → system-reminder、§4.303 的 `reasoning` 输入项 → `reasoning_content` 都在 Responses 的**请求侧**（`request_to_chat`）；本节补的是 Responses 的**回复侧**（`response_from_chat` / `ResponsesStreamEncoder`），与 §4.303 构成「读回 reasoning、写出 reasoning」的一对。`request_to_chat` 其余未移植项（`input_file` 输入项、`web_search_call` 输入项）仍留待后续单独评估；本节的流式多轮 thinking 交错（上游 `openItem` 换 kind 开新 item）与 `encrypted_content` 密封体面也一并留待后续。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
