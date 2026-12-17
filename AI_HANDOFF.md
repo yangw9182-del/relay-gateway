@@ -35854,6 +35854,202 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
 
 与同族的接续：§4.260 删 `strict: false`、§4.263 补 `required: []`、§4.264 删 Grok 不收的 `stop`、本节改 `max_completion_tokens` 与 `\0` —— 四节都是「上游挑剔某个形状、而客户端按 OpenAI 形状发」这一类，全部在 `normalize_wire_payload` 的 `Wire::Chat` 分支，同一份「没命中就逐字节不动」的纪律。§4.263 与本节还共用 `SUBSCHEMA_KEYS` / `SUBSCHEMA_MAP_KEYS` 两张表，本节给前者补了 `contentSchema`。
 
+### 4.267 magpie grok_schema 的 ecmaClassForRust 把 pattern 里 Rust 读不懂的字符类写法改成等价形状（chat::grok_pattern_escapes）
+
+#### 4.267.1 本轮范围与结论
+
+JSON Schema 的 `pattern` 是 **ECMAScript 正则**，但 xAI 用 Rust 的 `regex` crate 解析它。两者在**字符类内部**对几个字符的读法不同，于是同一份 schema 在一边合法、在另一边直接被拒：
+
+```text
+Invalid request content: Schema validation failed:
+[standard_violation] pattern: "^[^\\s[\\]]+$" is not a "regex"
+```
+
+（#2317：Claude Code 在 Windows 上给断点工具写的 `^[^\s[\]]+$`，grok-4.6 走中继时每轮都 400。）
+
+差异只有两处，但都是**字符类内**才发生：
+
+| 写法 | ECMAScript 里 | Rust `regex` 里 |
+|---|---|---|
+| 类内的 `[` | 普通字符（匹配左方括号） | 嵌套类的开头 → 括号不配平就报「not a regex」 |
+| 类内的 `&&` | 两个普通 `&` | 集合交集运算符 |
+| 类内的 `--` | 两个普通 `-` | 集合差运算符 |
+| 类内的 `~~` | 两个普通 `~` | 集合对称差运算符 |
+
+本轮把 magpie `internal/gateway/grok_schema.go`（pin `7eb2342`，2296 B）里的 `grokToolPatterns` / `ecmaClassForRust` 移植成 `chat::grok_pattern_escapes` + 私有 `ecma_class_for_rust`，并顺手把 §4.266 的 `fix_patterns` 从一参改成两参（接受「怎么改一个 pattern」的函数），让两节共用同一份「遍历 schema 里所有 `pattern`」的代码。
+
+| 场景 | 旧行为 | 新行为 |
+|---|---|---|
+| 类内 `[`（`^[^\s[\]]+$`） | 原样（Grok 400） | `[` → `\[` |
+| 类内 `&&` / `--` / `~~` | 原样（Grok 可能读成集合运算） | 第二个字符转义：`&\&` / `-\-` / `~\~` |
+| 类内单个 `&` / `-` / `~` | 原样 | 原样（`a-b` 是范围，不能动） |
+| 类外 `[` | 原样 | 原样（类外的 `[` 本来就是类开头） |
+| 类外 `&&` / `--` / `~~` | 原样 | 原样（类外它们只是普通字符，Rust 也这么读） |
+| 已有转义 `\]` / `\\` | 原样 | 整对原样（不重复转义） |
+| 末尾单个 `\` | 原样 | 原样（不 panic、不越界） |
+| 未闭合的类 `^[a[b` | 原样 | `^[a\[b`（按上游同样处理） |
+| `pattern` 不是字符串 | 原样 | 原样 |
+| 没有 `tools` / 工具没有 schema | 原样 | 原样（`false`） |
+| 模型名不含 `grok` | 原样 | 原样（门控不进，`false`） |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs`：`pub fn grok_pattern_escapes(&mut Value) -> bool`、私有 `ecma_class_for_rust`；`fix_patterns` 改两参 + 11 个单测 |
+| 挂点 | `crates/gw-api/src/relay.rs` 的 `normalize_wire_payload`：`Wire::Chat` 分支最末，`without_stop`（§4.264）之后、§4.266 的 deepseek 两条之前，带 `grok_model` 门控 |
+| 依赖 | 无新增（纯 `serde_json`，`Cargo.toml` / `Cargo.lock` 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 222 → **233**）；clippy 本轮新代码零 warning；`rustfmt --check chat.rs` RC=0 |
+
+**明确不做**：`grok_schema.go` 只有这两个函数，其余（`xaiBody` 的另外三步）已在 §4.263 / §4.264 里分别说明为什么不移植。`oneof_schema.go` 的 `toolOneOfAsAnyOf` 把 `oneOf` 改名成 `anyOf` 是另一件事（需要 Cline/Kilo/openrouter 的 host 门控），不在本节。
+
+#### 4.267.2 契约一：`fix_patterns` 从一参变两参
+
+§4.266 里它是：
+
+```rust
+fn fix_patterns(v: &mut Value) -> bool          // 只做 unicode_null_escape
+```
+
+这一步改成：
+
+```rust
+fn fix_patterns(v: &mut Value, fix: fn(&str) -> String) -> bool
+```
+
+遍历逻辑完全不动 —— 先看本节点的 `pattern`（是字符串就 `fix` 后写回），再递归 `SUBSCHEMA_MAP_KEYS`（16 个，含 `properties` / `$defs` / `definitions` …）与 `SUBSCHEMA_KEYS`（`items` / `anyOf` / `oneOf` / `allOf` …）。`fix` 返回的字符串与输入相同就**不写**（保持「没改就逐字节不动」）。
+
+三处 §4.266 的调用改为：
+
+```rust
+changed |= fix_patterns(sch, unicode_null_escape);
+```
+
+为什么值得抽这一层：`pattern` 在 schema 里出现的位置是同一张表（根、`properties.*`、`items`、`$defs.*`、`anyOf[]` …）。两节各写一份遍历，只要有一节漏了某个关键字，就会在**只有那一节需要修**的 schema 上留洞。抽成一份之后，「哪里能找到 pattern」只有一个答案。
+
+#### 4.267.3 契约二：`ecma_class_for_rust`
+
+```rust
+fn ecma_class_for_rust(pat: &str) -> String
+```
+
+`let cs: Vec<char> = pat.chars().collect();` 用 `i` 游标走一遍，`inside: bool` 记「当前在类里」：
+
+1. `c == '\\'` 且 `i + 1 < cs.len()`：把这一对**原样** push，`i += 2`。转义优先于一切，`\]` 里的 `]` 不会关类。
+2. `!inside && c == '['`：`inside = true`，push `[`，`i += 1`（类外的 `[` 是类开头，不动）。
+3. `inside && c == ']'`：`inside = false`，push `]`，`i += 1`。
+4. `inside && c == '['`：push `"\\["`（两个字符），`i += 1`。这就是本轮的核心：类内的 `[` 在 ECMAScript 里是普通字符，在 Rust 里是嵌套类，转义后两边都读成「一个左方括号」。
+5. `inside && (c == '&' || c == '-' || c == '~') && cs[i + 1] == c`：push `c`，再 push `'\\'`，再 push `c`，`i += 2`。`&&` → `&\&`：ECMAScript 读「两个 &」（因为 `\&` 就是 `&`），Rust 读「字面 & 加字面 &」而不是交集。
+6. 其余：push `c`，`i += 1`。
+
+**为什么第 5 步只转义第二个字符**：`\&\&` 与 `&\&` 在两边都等价，但上游选了后者 —— 输出比输入只多一个 `\`，缓存前缀被打断的字节最少；且 `[a&&b]` 与 `[a&\&b]` 在 Rust 里都是「a、&、b」三个字符的集合。单字符 `&` / `-` / `~` 一律不动：`[a-z]` 必须留成范围，`[a&b]` 里的单个 `&` 在 Rust 里也只是普通字符。
+
+**没有闭合类时不补 `]`**：`^[a[b` 输出 `^[a\[b`，与上游一致 —— 补一个 `]` 会改变语义（原本报错的 pattern 变成另一个合法 pattern），而转义 `[` 至少让它按「未闭合」原样报错，不会变成别的东西。
+
+**长度会变**（比上游的 `oneOf`→`anyOf` 那种同长度改名不同）：多出的 `\` 会打断 prompt 缓存前缀。这是必然代价 —— 不改就是 400，改了只是缓存失效一次。
+
+#### 4.267.4 与同族 schema 修补函数的关系
+
+| 函数 | 顺序 | 分工 |
+|---|---|---|
+| `object_roots`（§4.262） | 在前 | 把参数**根**的 `anyOf`/`oneOf`/`allOf` 折成 object；折出来的新 object 节点可能带 `pattern`，所以必须排在它之后 |
+| `tools_required_filled`（§4.263） | 在前 | 给每个 object 节点补 `required: []`；与 `pattern` 无交集 |
+| `deepseek_pattern_nulls`（§4.266） | 在后 | 同一个 `fix_patterns` 遍历，但 fixer 是 `unicode_null_escape`（把 ECMAScript 不合法的 `\0` 改成 `\u0000`）；两节**门控互斥**（grok vs deepseek），同一份请求不会两条都跑 |
+| `deepseek_token_field`（§4.266） | 在后 | 改 `max_completion_tokens`；与 schema 无交集 |
+| `without_stop`（§4.264） | 在前 | 删顶层 `stop`；与 schema 无交集 |
+
+`fix_patterns` 现在是两节共用的底座：**遍历是共享的，改写规则是各自传进来的**。这也是本轮唯一的重构 —— 它让 §4.266 的三处 `fix_patterns(sch)` 变成 `fix_patterns(sch, unicode_null_escape)`，语义完全不变（§4.266 的 14 个单测全绿）。
+
+#### 4.267.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 只在类内动手 | `inside` 标志 | 类外的 `[` / `&&` 在 Rust 里本来就读对，改了是白改 |
+| 转义优先 | `'\\'` 分支在其它判断之前，整对跳过 | `\]` 里的 `]` 不能关类、`\\[` 里的 `[` 不能再转义 |
+| 集合运算只转第二个 | push `c` + `'\\'` + `c` | 输出增量最小；`&\&` 与 `\&\&` 两边等价 |
+| 单字符不动 | 只在 `cs[i+1] == c` 时进第 5 步 | `[a-z]` 是范围，`[a&b]` 的 `&` 是字面字符 |
+| 不补缺失的 `]` | 不写闭合逻辑 | 补了会把「报错」变成「另一个合法 pattern」，语义漂移 |
+| 模式串为空/无变化 | fixer 返回原串 → 不写 | 保持「没改就逐字节不动」 |
+| 不新建依赖 | 纯 `serde_json` + `Vec<char>` | 无正则库、无编解码 |
+
+#### 4.267.6 接入点与出口分发
+
+`crates/gw-api/src/relay.rs` 的 `normalize_wire_payload` 的 `Wire::Chat` 分支最末：
+
+```rust
+if asked_model.as_deref().is_some_and(chat::grok_model) && chat::without_stop(&mut v) { ... §4.264 }
+// §4.267：JSON Schema 的 pattern 是 ECMAScript 正则，xAI 用 Rust regex 解析；两者在字符类内
+// 对 `[` 与 `&&`/`--`/`~~` 的读法不同（`[` 在内层是嵌套类），Claude Code 的
+// `^[^\s[\]]+$` 因此每轮被拒（"is not a regex"）。这里把类内的 `[` 转义、集合运算符的
+// 第二个字符转义。只在模型名看得出是 Grok 家的时候做；已经是 Rust 能读的形状不动。
+if asked_model.as_deref().is_some_and(chat::grok_model)
+    && chat::grok_pattern_escapes(&mut v)
+{
+    tracing::info!("已把 Chat 请求里工具 schema 的 pattern 改成 Rust 正则等价形状（§4.267）");
+}
+```
+
+**为什么必须在这一层**：`relay_any` 后面有一段重编码（插 `model`、`extra_body_for`），但 `cap_body` 缓存命中会**绕过**那段重编码；若只在重编码处改，命中缓存的请求就漏了。`normalize_wire_payload` 在任何缓存/重编码之前对 `Value` 生效。
+
+**为什么放在 §4.266 之前**：两条门控互斥，顺序其实无影响；放在前面只是让「grok 的两条」（§4.264 / §4.267）连在一起，读代码时厂商分组清楚。
+
+**覆盖范围**：`relay_any` 消费的 Chat 入口 —— `chat_completions`、`global_chat`、`responses`、`messages`、`legacy_completions`、`gemini` 等，凡经 `normalize_wire_payload(Wire::Chat, …)` 的请求都被这一层覆盖。**不经过** `normalize_wire_payload` 的原样转发路径（`relay_passthrough_core` 及其 `passthrough_for_group` 等）不享受本条 —— 与前面各节同样的边界。
+
+出口侧不需要改动：只是请求体在 `Value` 层被改，后面照旧选号、转发、编码。
+
+#### 4.267.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0
+cargo test --workspace                                         RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 233（222 + 11），0 failed
+cargo clippy -p gw-protocol -p gw-api --all-targets             无本轮新 warning
+rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
+```
+
+11 个单测（追加在 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_bracket_inside_a_class_is_escaped_for_grok` | `^[^\s[\]]+$` → `^[^\s\[\]]+$`；再跑 false 不变 |
+| `a_differently_named_top_level_bracket_is_escaped` | 顶层 `pattern` 与 `properties.*.pattern` 都处理（`class_name`） |
+| `set_operators_inside_a_class_get_their_second_char_escaped` | `[a&&b]`→`[a&\&b]`、`[a--b]`→`[a-\-b]`、`[a~~b]`→`[a~\~b]` |
+| `a_single_set_character_and_outside_a_class_are_left_alone` | `^[a&b-c~d]$` 不动、类外 `a&&b--c~~d` 不动 → false 且不变 |
+| `escapes_and_a_closing_class_are_kept_where_they_were` | `^[\]\[a[b]$` → `^[\]\[a\[b]$`（已有转义不重复） |
+| `a_trailing_backslash_and_an_unclosed_class_do_not_panic` | `abc\` 不变；`^[a[b` → `^[a\[b` |
+| `patterns_in_every_schema_shape_and_nested_keyword_are_fixed_for_grok` | 平铺 `input_schema`、`items`、根 `oneOf[]`、根 `$defs.*` 里的 pattern 全改 |
+| `clean_and_non_string_patterns_are_left_alone_for_grok` | 已合法的 pattern、`pattern: 42`、`pattern: null` 都 false |
+| `bodies_without_a_tools_array_are_left_alone_for_grok_patterns` | 无 tools / `tools:"none"` / 数组体 → false |
+| `other_fields_of_a_tool_survive_the_grok_pattern_fix` | `description` / `required` / `additionalProperties` / type 列表都留着 |
+| `a_body_whose_objects_carry_their_required_is_not_touched_elsewhere_for_grok` | 与 §4.263 不互相干扰：没 pattern 的体返回 false、`required` 仍为 `null` |
+
+改动文件清单（2 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/chat.rs` | LF | **217150 B → 228378 B**：`fix_patterns` 改两参（§4.266 三处调用同步），新增 `grok_pattern_escapes` + `ecma_class_for_rust` + 11 测；已 rustfmt |
+| `crates/gw-api/src/relay.rs` | LF | **116409 B → 117218 B**：Chat 分支最末、§4.266 之前加 5 行中文注释 + `grok_model` 门控调用 |
+
+#### 4.267.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（六条）：
+
+1. **类外一个字节不动**：`inside` 为 false 时只 push 原字符；`a&&b--c~~d` 与 `^[a&b-c~d]$` 的测试逐字节钉住。
+2. **已有转义不动**：`'\\'` 分支整对跳过，`^[\]\[a[b]$` 只剩类内那个未转义的 `[` 被改。
+3. **单字符不动**：`cs[i+1] != c` 时不进第 5 步，`[a-z]` 的范围语义保留。
+4. **非对象/非数组/无 tools 不动**：`as_object_mut()`、`Value::Array`、工具 `as_object_mut()` 任一失败就跳过或返回 `false`。
+5. **非 Grok 模型不动**：门控在调用方，`is_some_and(chat::grok_model)` 为 false 时 `grok_pattern_escapes` 根本不被调用。
+6. **§4.266 语义不变**：`fix_patterns` 的遍历逻辑一字未改，只把 fixer 变成参数；§4.266 的 14 个单测仍全绿。
+
+**已知取舍**（五项）：
+
+- **门控比上游宽**：上游按 `IsCline()` / `VendorHost()` 判 xAI；本地按模型名 `contains("grok")`。好处是经中继的 Grok 请求也覆盖，坏处是「自建 Grok 兼容服务端其实能读 ECMAScript 原样」时也会被改 —— 但改动后的形状在 ECMAScript 里同样合法（`\[` / `&\&` 都是普通字符），所以不会反向破。
+- **未闭合类只转义 `[`**：与上游一致；不补 `]`，所以原本报错的 pattern 仍然报错（只是错误信息变了），不会悄悄变成另一个 pattern。
+- **不处理类内其它 Rust 特有语法**：Rust 的 `[[:alpha:]]` POSIX 类、`\p{...}` 等不在本轮 —— 它们在 ECMAScript 里要么不合法、要么要 `u` 标志，上游也没管。
+- **长度会变**：多出的 `\` 打断 prompt 缓存前缀，是一次性的缓存失效；换来的是请求能过。
+- **只覆盖 `normalize_wire_payload` 的 Chat 分支**：`relay_passthrough*` 原样转发路径不改 body，因此这类请求不会享受本条。
+
+与最近几节的接续：§4.263 管「object 节点补 `required`」、§4.264 管「删顶层 Grok 不收的停止序列」、§4.266 管「DeepSeek token 字段与 `\0`」、本节管「pattern 的字符类写法」—— 四节都在 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律；§4.266 与本节还共用 `fix_patterns` 这一份遍历。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
