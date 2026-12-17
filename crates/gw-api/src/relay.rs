@@ -618,6 +618,16 @@ fn normalize_wire_payload(
             // 后者当没看见，按默认长度回），它的 schema 校验器也用不了正则里的 \0。这里只在
             // 模型名看得出是 DeepSeek 家的时候改：把 max_completion_tokens 改名成 max_tokens、
             // 把工具 pattern 里的 \0 写成 \u0000（同为语义等价）。没有相关字段的请求逐字节不动。
+            // §4.267：JSON Schema 的 pattern 是 ECMAScript 正则，xAI 却用 Rust 的 regex
+            // 解析：字符类里的 `[` 在 Rust 里开嵌套类、`&&`/`--`/`~~` 是集合运算。Claude
+            // Code 给断点的 pattern 是 ^[^\s[\]]+$，Grok 每轮都回 `pattern ... is not a
+            // "regex"`（#2317）。转义之后 ECMAScript 读到的还是同一个字符，属形状改写。
+            // 只在模型名看得出是 Grok 家的时候做；pattern 干净的请求一个字节不动。
+            if asked_model.as_deref().is_some_and(chat::grok_model)
+                && chat::grok_pattern_escapes(&mut v)
+            {
+                tracing::info!("已把 Chat 请求里工具 schema 的 pattern 改成 Rust 正则等价形状（§4.267）");
+            }
             if asked_model
                 .as_deref()
                 .is_some_and(chat::deepseek_model)

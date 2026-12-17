@@ -2211,33 +2211,37 @@ pub fn deepseek_pattern_nulls(payload: &mut Value) -> bool {
         };
         for k in ["parameters", "input_schema"] {
             if let Some(sch) = tm.get_mut(k) {
-                changed |= fix_patterns(sch);
+                changed |= fix_patterns(sch, unicode_null_escape);
             }
         }
         if let Some(func) = tm.get_mut("function").and_then(Value::as_object_mut) {
             if let Some(sch) = func.get_mut("parameters") {
-                changed |= fix_patterns(sch);
+                changed |= fix_patterns(sch, unicode_null_escape);
             }
         }
     }
     changed
 }
 
-/// 在一个 schema 里递归找 `pattern` 字符串并就地修，按 JSON Schema 的子 schema 关键字
-/// 往下走。返回是否动过。
-fn fix_patterns(v: &mut Value) -> bool {
+/// 在一个 schema 里递归找 `pattern` 字符串、用 `fix` 改写它，按 JSON Schema 的子
+/// schema 关键字往下走。返回是否动过。
+///
+/// `fix` 是「把一个 ECMAScript 正则改写成某个更窄的正则引擎也能读的等价形状」这一族
+/// 函数：§4.266 的 [`unicode_null_escape`]、§4.267 的 [`ecma_class_for_rust`]。两者共用
+/// 这一份遍历，免得同一张子 schema 表写两遍、各自漏一个关键字。
+fn fix_patterns(v: &mut Value, fix: fn(&str) -> String) -> bool {
     match v {
         Value::Array(a) => {
             let mut changed = false;
             for e in a.iter_mut() {
-                changed |= fix_patterns(e);
+                changed |= fix_patterns(e, fix);
             }
             changed
         }
         Value::Object(m) => {
             let mut changed = false;
             if let Some(Value::String(pat)) = m.get("pattern") {
-                let fixed = unicode_null_escape(pat);
+                let fixed = fix(pat);
                 if fixed != *pat {
                     m.insert("pattern".to_string(), Value::String(fixed));
                     changed = true;
@@ -2246,13 +2250,13 @@ fn fix_patterns(v: &mut Value) -> bool {
             for k in SUBSCHEMA_MAP_KEYS {
                 if let Some(Value::Object(mm)) = m.get_mut(k) {
                     for e in mm.values_mut() {
-                        changed |= fix_patterns(e);
+                        changed |= fix_patterns(e, fix);
                     }
                 }
             }
             for k in SUBSCHEMA_KEYS {
                 if let Some(e) = m.get_mut(k) {
-                    changed |= fix_patterns(e);
+                    changed |= fix_patterns(e, fix);
                 }
             }
             changed
@@ -2282,6 +2286,86 @@ fn unicode_null_escape(pat: &str) -> String {
             out.push(next);
         }
         i += 2;
+    }
+    out
+}
+
+/// 把工具 schema 的 `pattern` 改写成 Rust 正则引擎也能读的等价形状（就地改，返回是否
+/// 动过）。
+///
+/// 移植 magpie `internal/gateway/grok_schema.go` 的 `grokToolPatterns` /
+/// `ecmaClassForRust`。
+///
+/// 场景：JSON Schema 的 `pattern` 是 ECMAScript 正则，而 xAI 用 Rust 的 `regex` 解析。
+/// 两套语法在**字符类里**不一致：ECMAScript 把 `[` 当普通字符，Rust 把它当嵌套类；
+/// `&&` / `--` / `~~` 在 ECMAScript 是两个普通字符，Rust 读成集合运算。Claude Code 在
+/// Windows 上给断点的 `class_name` / `selector` 用 `^[^\s[\]]+$`，于是 Grok 每一轮都被
+/// 回 `Invalid request content: Schema validation failed: … pattern: "^[^\\s[\\]]+$" is
+/// not a "regex"`（#2317，grok-4.6 走中继）。转义之后 ECMAScript 读到的还是同一个字符，
+/// 所以这是纯形状改写。
+///
+/// 只看 `tools[].parameters` / `input_schema` / `function.parameters`；pattern 干净、
+/// 没有 tools、不是对象体，一律返回 `false` 且一个字节不写。模型门控在调用方。
+pub fn grok_pattern_escapes(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    let Some(Value::Array(tools)) = obj.get_mut("tools") else {
+        return false;
+    };
+    let mut changed = false;
+    for t in tools.iter_mut() {
+        let Some(tm) = t.as_object_mut() else {
+            continue;
+        };
+        for k in ["parameters", "input_schema"] {
+            if let Some(sch) = tm.get_mut(k) {
+                changed |= fix_patterns(sch, ecma_class_for_rust);
+            }
+        }
+        if let Some(func) = tm.get_mut("function").and_then(Value::as_object_mut) {
+            if let Some(sch) = func.get_mut("parameters") {
+                changed |= fix_patterns(sch, ecma_class_for_rust);
+            }
+        }
+    }
+    changed
+}
+
+/// 一个 ECMAScript 正则里的字符类，改写成 Rust 的 `regex` 读作同一语言时的样子：
+/// 类内的 `[` 转义成 `\[`，`&&` / `--` / `~~` 的第二字符前插一个 `\`（成为 `&\&` 一类，
+/// 即两个普通字符）。已有的转义原样保留，类外一个字符都不动。
+fn ecma_class_for_rust(pat: &str) -> String {
+    let cs: Vec<char> = pat.chars().collect();
+    let mut out = String::with_capacity(pat.len() + 4);
+    let mut inside = false;
+    let mut i = 0;
+    while i < cs.len() {
+        let c = cs[i];
+        if c == '\\' && i + 1 < cs.len() {
+            out.push(c);
+            out.push(cs[i + 1]);
+            i += 2;
+            continue;
+        }
+        if !inside && c == '[' {
+            inside = true;
+        } else if inside && c == ']' {
+            inside = false;
+        } else if inside && c == '[' {
+            out.push_str("\\[");
+            i += 1;
+            continue;
+        } else if inside && (c == '&' || c == '-' || c == '~') && i + 1 < cs.len() && cs[i + 1] == c
+        {
+            out.push(c);
+            out.push('\\');
+            out.push(c);
+            i += 2;
+            continue;
+        }
+        out.push(c);
+        i += 1;
     }
     out
 }
@@ -5486,6 +5570,197 @@ mod tests {
         assert_eq!(
             p["tools"][0]["function"]["parameters"]["properties"]["s"]["pattern"],
             json!("[a-z\\u0000]")
+        );
+    }
+
+    #[test]
+    fn a_bracket_inside_a_class_is_escaped_for_grok() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {
+                "selector": {"type": "string", "pattern": "^[^\\s[\\]]+$"}
+            }}
+        }}]});
+        assert!(grok_pattern_escapes(&mut p));
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"]["properties"]["selector"]["pattern"],
+            json!("^[^\\s\\[\\]]+$")
+        );
+        // 再跑一遍：已是转义形状，不动。
+        let again = p.clone();
+        assert!(!grok_pattern_escapes(&mut p));
+        assert_eq!(p, again);
+    }
+
+    #[test]
+    fn a_differently_named_top_level_bracket_is_escaped() {
+        // 顶层就是那个 Claude Code 的 pattern：^[^\s[\]]+$
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {
+                "class_name": {"type": "string", "pattern": "^[^\\s[\\]]+$"}
+            }}
+        }}]});
+        assert!(grok_pattern_escapes(&mut p));
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"]["properties"]["class_name"]["pattern"],
+            json!("^[^\\s\\[\\]]+$")
+        );
+    }
+
+    #[test]
+    fn set_operators_inside_a_class_get_their_second_char_escaped() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"properties": {
+                "a": {"type": "string", "pattern": "^[a&&b]$"},
+                "b": {"type": "string", "pattern": "^[a--b]$"},
+                "c": {"type": "string", "pattern": "^[a~~b]$"}
+            }}
+        }}]});
+        assert!(grok_pattern_escapes(&mut p));
+        let props = &p["tools"][0]["function"]["parameters"]["properties"];
+        assert_eq!(props["a"]["pattern"], json!("^[a&\\&b]$"));
+        assert_eq!(props["b"]["pattern"], json!("^[a-\\-b]$"));
+        assert_eq!(props["c"]["pattern"], json!("^[a~\\~b]$"));
+    }
+
+    #[test]
+    fn a_single_set_character_and_outside_a_class_are_left_alone() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"properties": {
+                "single": {"type": "string", "pattern": "^[a&b-c~d]$"},
+                "outside": {"type": "string", "pattern": "a&&b--c~~d"}
+            }}
+        }}]});
+        let before = p.clone();
+        assert!(!grok_pattern_escapes(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn escapes_and_a_closing_class_are_kept_where_they_were() {
+        // `\]` 不关类、`\[` 已转过；两者原样，后面的 `[` 才被转义。
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"properties": {
+                "x": {"type": "string", "pattern": "^[\\]\\[a[b]$"}
+            }}
+        }}]});
+        assert!(grok_pattern_escapes(&mut p));
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"]["properties"]["x"]["pattern"],
+            json!("^[\\]\\[a\\[b]$")
+        );
+    }
+
+    #[test]
+    fn a_trailing_backslash_and_an_unclosed_class_do_not_panic() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"properties": {
+                "a": {"type": "string", "pattern": "abc\\"},
+                "b": {"type": "string", "pattern": "^[a[b"}
+            }}
+        }}]});
+        assert!(grok_pattern_escapes(&mut p));
+        let props = &p["tools"][0]["function"]["parameters"]["properties"];
+        assert_eq!(props["a"]["pattern"], json!("abc\\"));
+        assert_eq!(props["b"]["pattern"], json!("^[a\\[b"));
+    }
+
+    #[test]
+    fn patterns_in_every_schema_shape_and_nested_keyword_are_fixed_for_grok() {
+        let mut p = json!({"tools": [
+            {"name": "flat", "input_schema": {"properties": {"a": {"pattern": "[x[y]"}}}},
+            {"type": "function", "function": {"name": "chat", "parameters": {
+                "type": "object",
+                "properties": {"a": {"type": "string", "pattern": "[a&&b]"}},
+                "items": {"type": "array", "items": {"type": "string", "pattern": "[a[b]"}},
+                "oneOf": [{"type": "string", "pattern": "[a~~b]"}],
+                "$defs": {"d": {"type": "string", "pattern": "[a--b]"}}
+            }}}
+        ]});
+        assert!(grok_pattern_escapes(&mut p));
+        assert_eq!(
+            p["tools"][0]["input_schema"]["properties"]["a"]["pattern"],
+            json!("[x\\[y]")
+        );
+        let ps = &p["tools"][1]["function"]["parameters"];
+        assert_eq!(ps["properties"]["a"]["pattern"], json!("[a&\\&b]"));
+        assert_eq!(ps["items"]["items"]["pattern"], json!("[a\\[b]"));
+        assert_eq!(ps["oneOf"][0]["pattern"], json!("[a~\\~b]"));
+        assert_eq!(ps["$defs"]["d"]["pattern"], json!("[a-\\-b]"));
+    }
+
+    #[test]
+    fn clean_and_non_string_patterns_are_left_alone_for_grok() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"properties": {
+                "clean": {"type": "string", "pattern": "^[a-z]+$"},
+                "num": {"type": "string", "pattern": 3}
+            }}
+        }}]});
+        let before = p.clone();
+        assert!(!grok_pattern_escapes(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn bodies_without_a_tools_array_are_left_alone_for_grok_patterns() {
+        let mut no_tools = json!({"model": "grok-4"});
+        let n0 = no_tools.clone();
+        assert!(!grok_pattern_escapes(&mut no_tools));
+        assert_eq!(no_tools, n0);
+        let mut bad = json!({"tools": "none"});
+        assert!(!grok_pattern_escapes(&mut bad));
+        let mut arr = json!([{"pattern": "[a[b]"}]);
+        assert!(!grok_pattern_escapes(&mut arr));
+        let mut empty = json!({"tools": []});
+        assert!(!grok_pattern_escapes(&mut empty));
+    }
+
+    #[test]
+    fn other_fields_of_a_tool_survive_the_grok_pattern_fix() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "description": "does things",
+            "strict": true,
+            "parameters": {"type": "object", "properties": {
+                "x": {"type": "string", "description": "a field", "pattern": "[a[b]"}
+            }}
+        }}]});
+        assert!(grok_pattern_escapes(&mut p));
+        let f = &p["tools"][0]["function"];
+        assert_eq!(f["description"], json!("does things"));
+        assert_eq!(f["strict"], json!(true));
+        assert_eq!(
+            f["parameters"]["properties"]["x"]["description"],
+            json!("a field")
+        );
+        assert_eq!(
+            f["parameters"]["properties"]["x"]["pattern"],
+            json!("[a\\[b]")
+        );
+    }
+
+    #[test]
+    fn a_body_whose_objects_carry_their_required_is_not_touched_elsewhere_for_grok() {
+        // 与 §4.263 不互相干扰：只对 pattern 生效，别的 schema 字段一个字节不动。
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {"x": {"type": "string", "pattern": "[a[b]"}}}
+        }}]});
+        assert!(grok_pattern_escapes(&mut p));
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"]["required"],
+            Value::Null
+        );
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"]["type"],
+            json!("object")
         );
     }
 }
