@@ -43585,6 +43585,329 @@ rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs
 
 与最近几节的接续：§4.296–§4.299 补 Responses Lite 的工具三件（`additional_tools` / tool search / custom 工具 / `allowed_tools`），§4.301 补 `configuration_update` 改推理档位（在输入项循环前算 `top_reasoning` / `updated_effort`），§4.302 补上输入项循环里同样的「整段会话」属性 `replied` 与中途 system/developer 的 system-reminder 改写。`request_to_chat` 的输入项分派仍是 8 个 `Some(...)` 分支，外加 `_ =>` 里的 `message` / `agent_message` / 无 type（本节改写发生在这个 `_ =>` 分支内部）。`mag_responses_base.go` 的 `readResponses` 余下未移植的还有 `input_file` 输入项与 `web_search_call` 输入项（本地 Chat 形状无 file part / Search part 面），留待后续单独评估。
 
+### 4.303 Responses 翻译侧：`reasoning` 输入项的文字接到相邻 assistant 回合的 `reasoning_content`（responses::request_to_chat）
+
+#### 4.303.1 本轮范围与结论
+
+Codex 这类客户端会把上一轮的思考作为 `type:"reasoning"` 的输入项放回 `input[]`：正文在 `content[]` 的 `reasoning_text` part，或退而求其次在 `summary[].text`；带 `encrypted_content` 的密封体是另一套回传面。本地 `responses::request_to_chat` 对这个类型**完全没有分支**：它落进 `_ =>`，又因为没有 `message` / `role` / `content` 特征被丢掉——上一轮的思考于是整段消失。需要 `reasoning_content` 才能续上 thinking 模式的上游（DeepSeek 等，见 §4.251 `with_reasoning_on_tool_turns`）在 Chat 翻译路径上就看不到这段思考。
+
+上游 magpie 把它变成一条带 Thinking part 的 assistant 回合（`readResponsesFor` 的 `case it.Type == "reasoning"`，L505–540），随后 `mergeTurns`（L1166–1180）把相邻同 role 的回合并进同一条。本地 Chat 形状里 assistant 回合的思考只有一个落点：**`reasoning_content` 字符串**。所以本节把 `reasoning` 项的文字接到相邻的 assistant 回合上：
+
+| 输入（Responses `input[]` 里的项） | 旧行为 | 新行为 |
+|---|---|---|
+| `reasoning` 项紧跟在一条 assistant 消息后面（`role:"assistant"` 的普通消息 / `function_call` / `custom_tool_call` / `tool_search_call`） | 整项被丢 | 文字接到那条 assistant 消息的 `reasoning_content`；连续多个 `reasoning` 项按顺序拼接 |
+| `reasoning` 项后面才来 assistant 回合（前面是 user / tool / 开头） | 整项被丢 | 文字先攒着，写到接下来的 assistant 回合的 `reasoning_content`（message / `function_call` / `custom_tool_call` / `tool_search_call`） |
+| `reasoning` 项的 `content[]` 里有 `type:"reasoning_text"` 的 part | 整项被丢 | 只拼这些 part 的 `text`；其它 type 的 part 不算 |
+| `content[]` 里没有 `reasoning_text`（或没有 `content`），只有 `summary[]` | 整项被丢 | 拼 `summary[].text`（不检查 `summary` 项的 type，与上游 `for _, s := range it.Summary` 一致） |
+| `reasoning` 项只有 `encrypted_content` 或什么文字都没有 | 整项被丢 | **仍然整项丢掉**（本地无密封体回传面） |
+| 请求里没有任何 `reasoning` 项 | 旧映射 | **逐字节相同**（旧路径不变） |
+
+**依据**（移植 magpie `internal/gateway/responses.go`（pin `7eb2342`，2779 行）里 `readResponsesFor` 的 `case it.Type == "reasoning"`，L505–540，以及 `mergeTurns`，L1166–1180）：
+
+```go
+case it.Type == "reasoning":
+    // the reasoning itself when the item carries it, else its
+    // summary (all magpie gives a client of a translated reply)
+    var b strings.Builder
+    var content []rText
+    _ = decodeJSON(it.Content, &content)
+    for _, c := range content {
+        if c.Type == "reasoning_text" {
+            b.WriteString(c.Text)
+        }
+    }
+    if b.Len() == 0 {
+        for _, s := range it.Summary {
+            b.WriteString(s.Text)
+        }
+    }
+    part := Part{Kind: Thinking, Text: b.String()}
+    if block, ours := claudeseal.Open(it.EncryptedContent); ours {
+        // Claude's block, which magpie gave the client to carry
+        // back: as Claude wrote it, and never to a Responses API
+        ...
+    } else if it.EncryptedContent != "" {
+        part.Sealed = rawItems[i]
+    }
+    if part.Text != "" || part.Sealed != nil || part.Signature != "" {
+        r.Messages = append(r.Messages, Message{Role: "assistant", Parts: []Part{part}})
+    }
+```
+
+```go
+func mergeTurns(msgs []Message) []Message {
+    var out []Message
+    for _, m := range msgs {
+        if n := len(out); n > 0 && out[n-1].Role == m.Role && (m.Role == "user" || m.Role == "assistant") {
+            at := len(out[n-1].Parts)
+            out[n-1].Parts = append(out[n-1].Parts, m.Parts...)
+            ...
+            continue
+        }
+        out = append(out, m)
+    }
+    return out
+}
+```
+
+上游还有 `claudeseal` 密封体（`claudePart` / `part.Sealed`）与 `withReasoningText` / `replaysReasoning`（给 DeepSeek Responses 上游补 `reasoning_text` 或 `noReasoning` 占位）两条面，本地没有密封体往返，也没有 `replaysReasoning` 那份 host 名单 / `noReasoning` 占位（与 §4.251 同口径：不无条件塞占位），**均不移植**（写进 .8）。
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/responses.rs`：新增 `reasoning_item_text` / `attach_reasoning_content` / `push_assistant` 三个辅助函数；`request_to_chat` 加 `pending_reasoning` 局部；四个产出 assistant 回合的分支改走 `push_assistant`；新增 `Some("reasoning") =>` 分支；6 个单测 |
+| 接线 | 无单独接线：`relay.rs::normalize_translated_payload` 的 `Wire::Responses` 分支本来就调 `responses::request_to_chat` |
+| 回复侧 | 不动（`response_from_chat` / `ResponsesStreamEncoder` 不产 reasoning 输出项，本轮不做） |
+| 出口 | `request_to_chat` 之后 `chat::nameless_calls_out` / `chat::tool_pairs_out` 照常跑；`reasoning_content` 是字符串字段，两者都不认识它、不会动它 |
+| 依赖 | 无新增（Cargo.toml / Cargo.lock 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 413 → **419**）；`rustfmt --check` RC=0；clippy 无新 warning |
+
+#### 4.303.2 契约一：`reasoning_item_text` 的文字取法
+
+```rust
+/// 一条 `reasoning` 输入项里的思考文字：`content[]` 里 `type:"reasoning_text"` 的
+/// `text` 依次拼起来；空的话退到 `summary[].text`（对应上游 `readResponsesFor` 里
+/// `case it.Type == "reasoning"` 对 `content` / `summary` 的取法）。
+fn reasoning_item_text(obj: &Map<String, Value>) -> String {
+    let mut out = String::new();
+    if let Some(Value::Array(parts)) = obj.get("content") {
+        for p in parts {
+            if p.get("type").and_then(Value::as_str) == Some("reasoning_text") {
+                if let Some(t) = p.get("text").and_then(Value::as_str) {
+                    out.push_str(t);
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Some(Value::Array(summary)) = obj.get("summary") {
+            for s in summary {
+                if let Some(t) = s.get("text").and_then(Value::as_str) {
+                    out.push_str(t);
+                }
+            }
+        }
+    }
+    out
+}
+```
+
+1. **`content[]` 只认 `type:"reasoning_text"`**：其它 type（`summary_text`、`text` 等）在 `content` 里一律不算——与上游 `if c.Type == "reasoning_text"` 同。
+2. **直接拼接、不加分隔符**：上游 `b.WriteString(c.Text)`，本地 `out.push_str(t)`；多个 part 首尾相连（第三个测试只放一个 `reasoning_text` part，另有一个 `type:"other"` 被跳过）。
+3. **`content` 为空串结果时才退到 `summary[]`**：上游 `if b.Len() == 0`。`summary[]` 的项**不查 type**，只取 `text` 字符串（第二个测试的 `summary_text` 两项拼成 `"planmore"`）。
+4. **不认识的形状返回空串**：`content` 不是数组、`text` 不是字符串 → 忽略；`summary` 不是数组 → 忽略。结果为空时调用方整项丢掉（第五个测试）。
+5. **`encrypted_content` 完全不读**：本地没有密封体往返面；只有密封体没有文字的项产空串 → 丢掉（第五个测试）。
+6. **不做 trim**：与上游同，只有 `is_empty()` 才算没有。
+
+#### 4.303.3 契约二：文字落到哪个 assistant 回合（`pending_reasoning` / `attach_reasoning_content` / `push_assistant`）
+
+```rust
+let mut pending_reasoning = String::new();
+```
+
+```rust
+/// 把思考文字接到一条 assistant 消息的 `reasoning_content` 上：已有字符串就接在
+/// 后面（上游 `think += p.Text`），缺失或 null 就写上；别的形状不动。
+fn attach_reasoning_content(msg: &mut Value, text: &str) {
+    let Some(o) = msg.as_object_mut() else {
+        return;
+    };
+    match o.get("reasoning_content") {
+        Some(Value::String(was)) => {
+            let mut whole = was.clone();
+            whole.push_str(text);
+            o.insert("reasoning_content".into(), Value::String(whole));
+        }
+        None | Some(Value::Null) => {
+            o.insert("reasoning_content".into(), Value::String(text.to_string()));
+        }
+        Some(_) => {}
+    }
+}
+
+/// 推一条 assistant 消息；前面攒着还没主的思考文字时一并写进它的
+/// `reasoning_content`（上游 `mergeTurns` 把相邻的 Thinking 与 assistant 项合进
+/// 同一条 assistant 回合）。
+fn push_assistant(messages: &mut Vec<Value>, mut msg: Value, pending: &mut String) {
+    if !pending.is_empty() {
+        attach_reasoning_content(&mut msg, pending);
+        pending.clear();
+    }
+    messages.push(msg);
+}
+```
+
+`match kind` 里的新分支：
+
+```rust
+Some("reasoning") => {
+    // §4.303：`reasoning` 输入项（Codex 这类客户端把上一轮的思考带
+    // 回来）不是一条消息，它的思考文字接到相邻的 assistant 回合上：
+    // 紧跟在 assistant 消息后面就接进那一条，否则攒给接下来的
+    // assistant 消息（上游 `readResponsesFor` 把它变成 assistant 的
+    // Thinking part，`mergeTurns` 再并进相邻的 assistant 回合）。
+    // 带 `encrypted_content` 的密封体本地没有对应的回传面，只取文字；
+    // 一点文字都没有时整项丢掉。
+    let text = reasoning_item_text(obj);
+    if !text.is_empty() {
+        let after_assistant = messages.last().is_some_and(|m| {
+            m.get("role").and_then(Value::as_str) == Some("assistant")
+        });
+        if after_assistant {
+            if let Some(last) = messages.last_mut() {
+                attach_reasoning_content(last, &text);
+            }
+        } else {
+            pending_reasoning.push_str(&text);
+        }
+    }
+}
+```
+
+四个产 assistant 回合的分支改走 `push_assistant`（`function_call` L614、`custom_tool_call` L640、`tool_search_call` L694、`_ =>` 里 `role == "assistant"` 的 L815）：
+
+```rust
+if role == "assistant" {
+    push_assistant(
+        &mut messages,
+        json!({"role": role, "content": content}),
+        &mut pending_reasoning,
+    );
+} else {
+    messages.push(json!({"role": role, "content": content}));
+}
+```
+
+1. **「紧跟 assistant」看 `messages.last()` 的 role**：最后一条已是 `assistant`（不管是普通消息还是带 `tool_calls` 的调用回合）就直接接上，对应上游 `mergeTurns` 把相邻 assistant 回合的 Thinking part 并进同一条。
+2. **否则先攒**：上游的 `reasoning` 项变成一条独立的 assistant 回合（只有 Thinking part），`mergeTurns` 会把它与**后面**的 assistant 回合合并；本地先放进 `pending_reasoning`，等 `push_assistant` 推下一条 assistant 回合时写进去——两者等价的只是「思考归到下一条 assistant 回合」。
+3. **攒着的文字遇到非 assistant 消息不清空**：`user` / `tool` 消息走原来的 `messages.push`，`pending_reasoning` 原样保留到下一个 assistant 回合。上游 `mergeTurns` 里 `reasoning` 变成 assistant 回合后，若中间夹一条 user 或 tool 消息就不会再合并——本地这里与上游**略有差异**（本地会跨过夹在中间的 user/tool 把思考挂到更后面的 assistant 回合）。实际 Responses 请求里 `reasoning` 项总是紧邻它所属的 assistant 回合，这条差异只在畸形历史里可见。
+4. **写在哪一个键**：`reasoning_content`；已有字符串就追加（同一回合多个 reasoning 项 / 紧邻的 reasoning 项，第四个测试 `"ab"`）；`None` 或 `null` 写入；别的形状（比如已有非字符串值）不动。
+5. **键序**：`attach_reasoning_content` 对没有该键的 assistant 消息做 `insert`，`reasoning_content` 加在该消息的末尾（`serde_json::Map` 是 IndexMap，新键追加）；已有键的原地替换不挪位置。
+6. **不处理 `role:"assistant"` 之外的回合**：`tool` / `user` / `system` 消息永远不会被挂 `reasoning_content`。
+7. **空文字不产任何东西**：`text.is_empty()` 时什么也不做——不推空 assistant 消息、也不清 `pending_reasoning`。这与上游 `if part.Text != "" || part.Sealed != nil || part.Signature != ""` 对「只有空文字」的情形一致（上游不会 append 一个空 Thinking 回合）。
+8. **`pending_reasoning` 在循环结束时不落任何残留**：请求尾部孤零零的 `reasoning` 项（后面没有 assistant 回合）不产消息——上游会留下一条只有 Thinking part 的 assistant 回合，但本地 Chat 形状里「只有思考、没有内容也没有调用」的 assistant 消息没有意义（且会被 §4.279 `silent_assistants_out` / 上游拒），所以直接丢；第五个测试覆盖。
+9. **四个调用点都包在 `push_assistant` 里**：`function_call` / `custom_tool_call` / `tool_search_call` / `role:"assistant"` 的消息；`developer` / `system` / `user` / `tool` 消息与 `custom_tool_call_output` / `function_call_output` / `tool_search_output` / `additional_tools` / `configuration_update` 不经过 `push_assistant`。
+
+#### 4.303.4 与同族函数关系表
+
+| 件 | 位置 | 管什么 | 与本节关系 |
+|---|---|---|---|
+| `responses::request_to_chat`（本节） | L506 起 | Responses 请求 → Chat 请求 | `Some("reasoning")` 分支与 `pending_reasoning` 都在这里 |
+| `responses::reasoning_item_text`（本节新增） | L102 | 从 `reasoning` 项取思考文字 | 只给 `reasoning` 分支用 |
+| `responses::attach_reasoning_content`（本节新增） | L127 | 把文字接到 assistant 消息的 `reasoning_content` | 被 `Some("reasoning")` 与 `push_assistant` 调用 |
+| `responses::push_assistant`（本节新增） | L147 | 推 assistant 回合时把攒着的思考写进去 | 四个 assistant 产出点统一走它 |
+| `chat::with_reasoning_on_tool_turns`（§4.251，`chat.rs` L718） | Chat 直通侧 | 给带 tool call 的 assistant 轮搬 `reasoning` / `reasoning_text` / `reasoning_details` → `reasoning_content` | 只管 `Wire::Chat` 分支、且只搬客户端**已经发在 assistant 消息上**的思考；本节管 **Responses 翻译侧**的 `reasoning` 输入项，两者不重叠。翻译侧 `normalize_translated_payload` 不挂 `with_reasoning_on_tool_turns` |
+| `chat::developer_as_system`（§4.254） | Chat 直通侧 | `developer` → `system` | 不碰 `reasoning` |
+| `chat::silent_assistants_out`（`chat.rs` L810） | 翻译后 / 直通 | 丢掉全空的 assistant 轮 | 本节产出的 assistant 回合都带 tool_calls 或内容，且尾部孤立的 reasoning 不产消息，所以不依赖它兜底 |
+| `chat::tool_pairs_out`（`chat.rs` L942） | 翻译后 | 配对工具消息 | 只动 `tool_calls` / `role:"tool"` / system，`reasoning_content` 原样保留 |
+| `responses::replied`（§4.302） | L569 / 循环开头 | 会话是否已有回答 | 本地 §4.302 已把 `k == "reasoning"` 计为 replied；与本节同一循环，互不影响 |
+| `responses::configuration_update`（§4.301） | L757 | 中途改推理档位 | 同一条输入项循环里的邻居，不产消息、不影响 `pending_reasoning` |
+| 上游 `claudeseal` 密封体（`part.Sealed` / `claudePart`） | `mag_responses_base.go` L522–540 | Claude 密封思考块原样回传 | 本地无密封体往返面，**不移植** |
+| 上游 `replaysReasoning` / `withReasoningText` / `noReasoningItem` | `mag_responses_base.go` L1273–1410 | 给 DeepSeek Responses 上游补 `reasoning_text` / 补 `noReasoning` 占位 | 需要 host 名单与占位策略；本地没有对应层，**不移植**（写进 .8） |
+
+**为什么落 `reasoning_content` 而不是推一条独立的 assistant 消息**：Chat Completions 的 assistant 消息只有 `content` / `tool_calls` / `reasoning_content` 等字段，没有「这一条只说思考」的合法形态；和 §4.251 同一口径，思考在本地的统一落点是 `reasoning_content`。
+
+#### 4.303.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 文字取法 | `content[].type=="reasoning_text"` 拼接，空则退 `summary[].text` | 上游同顺序同判据 |
+| 直接拼接 | 无分隔符、不 trim | 上游 `b.WriteString` |
+| 落点 | assistant 消息的 `reasoning_content` | Chat 形状里思考唯一的落点 |
+| 紧跟 assistant 就接上 | `messages.last()` 的 role 是 assistant | 对应上游 `mergeTurns` 并入相邻 assistant 回合 |
+| 否则攒着 | `pending_reasoning`，`push_assistant` 写进去 | 对应上游「reasoning 是独立 assistant 回合、与后面的 assistant 合并」 |
+| 多个 reasoning 项 | 相接（`attach_reasoning_content` 已有字符串则追加） | 同一回合多段思考 |
+| 已有非字符串 `reasoning_content` | 不动 | Go 的 `think += p.Text` 不会遇到非字符串；本地保守不覆盖 |
+| 只有密封体 / 无文字 | 整项丢 | 本地无密封体往返面 |
+| 尾部孤立 reasoning | 不产消息 | Chat 不接受「只有思考」的 assistant 回合 |
+| 不移植 `noReasoning` 占位 | — | 需要 `chatWantsReasoning` 名单与 host，本地没有（§4.251 既定取舍） |
+| 不改 `relay.rs` / `chat.rs` | 只在 `responses.rs` | 翻译侧规则，不进直通分支 |
+
+#### 4.303.6 接入点与出口分发
+
+```text
+relay_any → normalize_wire_payload (relay.rs L483)
+  └─ Wire::Responses → normalize_translated_payload (L766)
+       └─ responses::request_to_chat (responses.rs L506)
+            ├─ L566–569   replied = false（§4.302）
+            ├─ L570–574   §4.303 pending_reasoning = String::new()              ← 本节
+            ├─ L575        match src.get("input")
+            │    ├─ Array 循环
+            │    │    ├─ L588–600 §4.302 每项开头算 replied（含 k == "reasoning"）
+            │    │    ├─ function_call / custom_tool_call / custom_tool_call_output
+            │    │    │    └─ L614 / L640 push_assistant(…) 把攒着的思考写进去     ← 本节
+            │    │    ├─ function_call_output / tool_search_call（L694 push_assistant）
+            │    │    ├─ tool_search_output / additional_tools
+            │    │    ├─ L735–756 Some("reasoning") 取文字并挂到 assistant 回合      ← 本节
+            │    │    ├─ L757 configuration_update（§4.301）
+            │    │    └─ _ ⇒ message / agent_message / 无 type
+            │    │         ├─ L804–813 §4.302 system-reminder 改写
+            │    │         └─ L814–822 role==assistant 走 push_assistant，其余原 push ← 本节
+            │    └─ String → 一条 user 消息
+            ├─ L831 起     messages / tools / tool_choice / parallel_tool_calls / reasoning_effort
+            └─ Ok((Value::Object(out), is_stream))
+  └─ 之后 chat::nameless_calls_out (L810) / chat::tool_pairs_out (L813) 照常跑
+```
+
+**覆盖范围**：
+
+| 路径 | 是否覆盖 | 说明 |
+|---|---|---|
+| Responses 入口（`POST /v1/responses`）翻译成 Chat | ✅ | 唯一走 `request_to_chat` 的地方 |
+| Responses 入口 `stream: true` | ✅ | 请求翻译同一条路 |
+| Responses 回复侧（`response_from_chat` / `ResponsesStreamEncoder`） | — | 不产 `type:"reasoning"` 输出项（既有行为，本轮不变） |
+| Anthropic / Gemini / Completions 入口 | — | 各自翻译器不读 Responses 的 `input[]` |
+| Chat 直通（`Wire::Chat`） | — | `chat::with_reasoning_on_tool_turns`（§4.251）照旧管 assistant 消息上已有的 `reasoning*` 字段；本节不碰它 |
+
+#### 4.303.7 门禁与改动清单
+
+```text
+cargo check --workspace                                          RC=0
+cargo test --workspace                                           RC=0
+    gw-api 99 / gw-cli 4 / gw-core 34 / gw-protocol 419（413 + 6） / gw-runtime 146
+cargo clippy -p gw-protocol                                      responses.rs 无 warning
+rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs
+                              completions.rs sse.rs              RC=0
+```
+
+6 个新测（`mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_reasoning_item_after_an_assistant_reply_attaches_its_text`（L2341） | user → assistant `"hello"` → `reasoning`（`content[].type=="reasoning_text"`）：消息仍两条，第二条多出 `reasoning_content:"why"` |
+| `a_reasoning_item_before_a_tool_call_lands_on_that_assistant_turn`（L2360） | user → `reasoning`（两个 `summary_text`）→ `function_call` → `function_call_output`：assistant 调用回合带 `reasoning_content:"planmore"`，工具结果在第三条 |
+| `a_reasoning_item_prefers_reasoning_text_over_the_summary`（L2380） | `reasoning` 同时带 `reasoning_text`（`"full"`）与 `summary`（`"short"`），另有一个 `type:"other"` part：取 `"full"`，挂在随后的 `custom_tool_call` 回合上 |
+| `a_second_reasoning_item_joins_the_assistant_turns_thinking`（L2399） | assistant 之后连来两个只带 `summary` 的 `reasoning` 项：`reasoning_content` 为 `"ab"` |
+| `a_reasoning_item_with_no_text_and_no_following_assistant_adds_nothing`（L2416） | 只有 `encrypted_content` 的 `reasoning` 项，后面没有 assistant：两条 user 消息原样，不产任何额外消息 |
+| `a_request_without_reasoning_items_is_untouched_by_the_reasoning_rule`（L2433） | user / assistant / user → 三条消息，且没有任何消息带 `reasoning_content` |
+
+改动文件清单（1 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/responses.rs` | LF | **92664 → 102283 B / 2236 → 2447 行 / 0 CRLF**：L99–153（`reasoning_item_text` / `attach_reasoning_content` / `push_assistant`）、L570–574（`pending_reasoning` 局部）、L614–626 / L640–652 / L694–706（三处 `push_assistant`）、L735–756（`Some("reasoning")` 分支）、L814–822（`role == "assistant"` 走 `push_assistant`）、6 个新测（L2341 / L2360 / L2380 / L2399 / L2416 / L2433）；`request_to_chat` 移到 L506（上方新增 55 行辅助函数），`mod tests` 漂到 L1338；已 rustfmt |
+
+`relay.rs`、`chat.rs`、`gemini.rs`、`completions.rs`、`sse.rs` 本轮**一个字节未改**。
+
+#### 4.303.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（五条）：
+
+1. **没有 `reasoning` 项的请求逐字节等价旧输出**：`pending_reasoning` 始终为空，`push_assistant` 退化为原来的 `messages.push`（不改键、不改值）；`Some("reasoning")` 分支不触发（第六个测试）。
+2. **没有文字的 `reasoning` 项等同于不存在**：`text.is_empty()` 时什么也不做，与旧行为（落 `_ =>` 被丢）一致（第五个测试）。
+3. **非 assistant 消息路径不变**：`_ =>` 里 `role != "assistant"` 仍走原 `messages.push`；`user` / `system` / `tool` 消息及其键序一字未改。
+4. **§4.302 system-reminder 改写仍在 `role == "assistant"` 分支之前**：`role == "system"` 的改写 `continue` 先发生，不会经过 `push_assistant`。
+5. **四个 assistant 回合的 JSON 内容未改**：`push_assistant` 只推原来那个 `json!({...})` 值，只是当 `pending_reasoning` 非空时多 `insert` 一个 `reasoning_content` 键（追加在键序末尾）；`pending_reasoning` 为空时对象逐字节等于旧值。
+
+**已知取舍**（五项）：
+
+- **不移植 `claudeseal` 密封体**：上游对 `encrypted_content` 有三种处理：能解成自家密封块（`claudeseal.Open`）就还原成 Claude 的 thinking 块（`claudePart`）；是别家的密封体就 `part.Sealed = rawItems[i]` 原样带回；都没有就只留文字。本地没有密封体往返面（`responses.rs` 不产 `encrypted_content`，Chat 上游也不认这种回传），所以只取文字，密封体部分整段忽略；只有密封体没有文字的项丢掉。
+- **`pending_reasoning` 会跨过夹在中间的 user / tool 消息**：上游 `reasoning` 离成一条 assistant 回合，`mergeTurns` 只合并**相邻**同 role 回合；若 `reasoning` 与下一条 assistant 之间夹着 user / tool，上游不会合并（那条孤立的 Thinking 回合后面由 `buildChat` 决定怎么落）。本地若前面不是 assistant、后面也不是紧邻 assistant（例如 user → reasoning → user → assistant），会把思考挂到更后面的那个 assistant 上。实际 Responses 客户端不会这么排，文档写明即可，不为此加「中途 user/tool 清空 pending」的规则（加了会让「reasoning → tool → assistant」这类上游本来就不存在的畸形序列行为更不可预测）。
+- **尾部孤立的 `reasoning`（后面没有任何 assistant 回合）不产消息**：上游会留一条只含 Thinking part 的 assistant 回合；本地 Chat 形状下这种 assistant 消息没有合法形态（`content:null` 且无 `tool_calls`），且可能被上游拒，因此丢弃。
+- **`replaysReasoning` / `withReasoningText` / `noReasoning` 占位不移植**：上游在「模型是 DeepSeek 且 host 不是 OpenAI/xAI/Copilot/Azure」时，给没有文字的 `reasoning` 项补 `summary` 为 `reasoning_text`、给缺 reasoning 的 tool 步骤前导补一条 `noReasoningItem()` 占位（`"no reasoning"`）。这需要 model/host 名单与占位策略，本地的做法与 §4.251 一致：**客户端确实带了文字才挂，没带就什么都不加**。
+- **回复侧仍不产 `reasoning` 输出项**：上游 `renderResponses` 会把思考渲染成 `{"type":"reasoning","summary":[…]}` 输出项（以及流式的 `response.reasoning_summary_*` 事件）；本地 `response_from_chat` / `ResponsesStreamEncoder` 只产 `message` 与 `function_call`。本节只补请求翻译侧（客户端把思考带回来能被上游看到），输出侧是另一节。
+
+与最近几节的接续：§4.296–§4.299 补 Responses Lite 的工具三件（`additional_tools` / tool search / custom 工具 / `allowed_tools`），§4.301 补 `configuration_update` 改推理档位，§4.302 补 `replied` 与中途 system/developer 的 system-reminder 改写，§4.303 补 `reasoning` 输入项 —— `readResponsesFor` 里对 L505–540 这一段的文字面已移植完。`mag_responses_base.go` 的 `readResponses` 余下未移植的还有 `input_file` 输入项（L401–411）与 `web_search_call` 输入项（L541–551），本地 Chat 形状无 file part / Search part 面，留待后续单独评估。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
