@@ -481,6 +481,11 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
                     && t.get("execution").and_then(Value::as_str) == Some("client")
             })
         });
+    // §4.301：Codex 会在会话中途用 `configuration_update` 输入项改推理档位（最后一个
+    // 生效，移植 magpie `responses.go` 的 `readResponses` / `effortUpdated`）；只有顶层
+    // 带了 `reasoning` 对象时这一项才算数（上游 `q.Reasoning != nil && it.Reasoning != nil`）。
+    let top_reasoning = src.get("reasoning").is_some_and(Value::is_object);
+    let mut updated_effort: Option<String> = None;
     match src.get("input") {
         Some(Value::String(s)) => {
             messages.push(json!({"role": "user", "content": s}));
@@ -616,6 +621,22 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
                             lifted_tools.extend(tools.iter().cloned());
                         }
                     }
+                    Some("configuration_update") => {
+                        // §4.301：这一步不是一条消息；它把顶层的 `reasoning.effort` 换掉。
+                        // 没有顶层 `reasoning`、或这一项没有非空 effort 时一动不动（上游
+                        // 只认 `q.Reasoning != nil && it.Reasoning != nil && effort != ""`）。
+                        if top_reasoning {
+                            if let Some(e) = obj
+                                .get("reasoning")
+                                .and_then(|r| r.get("effort"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|e| !e.is_empty())
+                            {
+                                updated_effort = Some(e.to_string());
+                            }
+                        }
+                    }
                     _ => {
                         // §4.278：`agent_message` 是 Codex 子代理交任务用的输入项，role 缺省当
                         // 用户回合；它的 content 里可以有 `encrypted_content` 这种 Chat API 不认的
@@ -727,15 +748,19 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
             }
         }
     }
-    if let Some(effort) = src
-        .get("reasoning")
-        .and_then(|r| r.get("effort"))
-        .and_then(Value::as_str)
-    {
-        let e = effort.trim();
-        if !e.is_empty() {
-            out.insert("reasoning_effort".into(), json!(e));
-        }
+    // §4.301：会话中途的 `configuration_update` 改的档位优先于顶层 `reasoning.effort`
+    // （上游 `effortUpdated`：最后一个 `configuration_update` 是这一轮要的档位）。
+    let effort = match updated_effort {
+        Some(e) => Some(e),
+        None => src
+            .get("reasoning")
+            .and_then(|r| r.get("effort"))
+            .and_then(Value::as_str)
+            .map(|e| e.trim().to_string())
+            .filter(|e| !e.is_empty()),
+    };
+    if let Some(e) = effort {
+        out.insert("reasoning_effort".into(), json!(e));
     }
     // `parallel_tool_calls` 与 `tool_choice` 同一条规则（§4.281）：没有工具就没有它。
     if has_tools {
@@ -1989,5 +2014,59 @@ mod tests {
         let (chat, _) = request_to_chat(&req).unwrap();
         assert_eq!(chat["tools"].as_array().unwrap().len(), 2);
         assert_eq!(chat["tool_choice"], "auto");
+    }
+
+    #[test]
+    fn a_configuration_update_changes_the_reasoning_effort_mid_thread() {
+        let req = json!({
+            "model": "gpt-5",
+            "reasoning": {"effort": "low"},
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "configuration_update", "reasoning": {"effort": "high"}},
+                {"type": "configuration_update", "reasoning": {"effort": "medium"}}
+            ]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        assert_eq!(chat["reasoning_effort"], "medium");
+        assert_eq!(chat["messages"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_configuration_update_without_reasoning_moves_nothing() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "configuration_update", "reasoning": {"effort": "high"}}
+            ]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        assert!(chat.get("reasoning_effort").is_none(), "chat was {chat}");
+    }
+
+    #[test]
+    fn a_configuration_update_with_an_empty_effort_keeps_the_earlier_one() {
+        let req = json!({
+            "model": "gpt-5",
+            "reasoning": {"effort": "low"},
+            "input": [
+                {"type": "configuration_update", "reasoning": {"effort": "high"}},
+                {"type": "configuration_update", "reasoning": {"effort": "  "}}
+            ]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        assert_eq!(chat["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn a_request_without_configuration_update_keeps_its_effort() {
+        let req = json!({
+            "model": "gpt-5",
+            "reasoning": {"effort": "medium"},
+            "input": "hi"
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        assert_eq!(chat["reasoning_effort"], "medium");
     }
 }
