@@ -38375,6 +38375,163 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs crates/gw-protocol
 
 与最近几节的接续：§4.276 修请求的 `response_format` 形状、§4.277 把 Responses 的 `text.format` 翻成 Chat 的 `response_format`、§4.278 把 Responses 的 `agent_message` 读成用户回合 —— 三节都在**入口/请求侧**；本节是这一串里第一处动**回复体**的移植，把「缓存命中在别家叫什么」这件事统一成 OpenAI 的名字，让账本与客户端都能看见。
 
+### 4.280 Responses 回复的 `output_text` 部件总是带 `annotations`（responses::text_part）
+
+#### 4.280.1 本轮范围与结论
+
+OpenAI 自己的 Responses 回复里，每个 `output_text` 内容部件都带一个 `annotations` 列表（可能是空表 `[]`，也可能非空）。本地 `responses::response_from_chat` 与 `ResponsesStreamEncoder` 生成的部件只有 `{"type":"output_text","text":...}`，**没有** `annotations`。
+
+AI SDK 的 `openaiResponsesResponseSchema`（`@ai-sdk/openai`）把 `annotations` 声明为**必填**：整包回复里任何一个 `output_text` 部件缺了它，整条回复就被判成 `Invalid JSON response`，客户端拿不到任何文本。它的流式 schema 不逐个读部件，所以同一份回复走流式反而不炸 —— 于是症状是「非流式全废、流式正常」，很容易被误判成上游问题。
+
+本轮移植 magpie `internal/gateway/output_text_shape.go`（3616 B）的 `annotatePart` / `bareTextPart` 所保的形状，落成一个私有小构造函数 `responses::text_part`：**每一个** `output_text` 部件都写 `annotations`（空表），五处构造点全部换成它。
+
+| 场景 | 旧行为 | 新行为 |
+|---|---|---|
+| `response_from_chat` 的 message 部件 | 无 `annotations` | `annotations: []` |
+| 流式 `content_part.added` 的空部件 | 无 `annotations` | `annotations: []` |
+| 流式 `content_part.done` 的部件 | 无 `annotations` | `annotations: []` |
+| 流式 `output_item.done` 的 message 内容 | 无 `annotations` | `annotations: []` |
+| 流式 `response.completed` 的 `response.output` | 无 `annotations` | `annotations: []` |
+| `function_call` 项、`usage`、`id`/`model`/`created_at` | 原样 | 原样（一个字节不变） |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/responses.rs`：私有 `fn text_part(text: &str) -> Value` + 5 个构造点改用它 + 4 个单测 |
+| 挂点 | 无（`response_from_chat` 与 `ResponsesStreamEncoder` 都在 `responses.rs` 内，改完两条出口同时受益） |
+| 依赖 | 无新增（纯 `serde_json`） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 342 → **346**）；clippy 对本节零命中；`rustfmt --check responses.rs` RC=0 |
+
+**与上游的差异（主动收窄）**：上游 `annotatePart`/`annotatedEvent` 是**转发别人的 Responses 回复时按需补**（`bareTextPart` 判断缺了才补，`annotatedEvent` 只处理 `output_item.added/done` 与 `content_part.added/done` 四种事件）。本地不做「转发别人的 Responses 回复」这件事 —— Responses 回复一律由本地从 Chat 形状**生成**，所以不需要「判断缺不缺」，直接恒写即可：更简单，且不可能漏。上游 `annotateOutput`（对 `response.completed` 的 `output` 逐个补）本地也不需要，因为本地是**先**造部件（已带 `annotations`）**再**拼进 `response.completed`。
+
+#### 4.280.2 契约一：`responses::text_part`
+
+```rust
+fn text_part(text: &str) -> Value
+```
+
+产出**恰好三个键**的对象：
+
+```json
+{"type": "output_text", "text": "<text>", "annotations": []}
+```
+
+1. `type` 恒为 `"output_text"`（不参数化 —— 只有这一种部件需要它）。
+2. `text` 按传入值写，**空串也写**（`text: ""` 与 OpenAI 一致；不能因为空就省掉 `text` 键）。
+3. `annotations` 恒为空数组。上游在补的时候也只写 `[]`（`p["annotations"] = []any{}`），从不去构造非空注释 —— 非空注释来自上游自己的引用/文件检索结果，本层没有那个信息来源。
+4. 不写 `id`/`item_id`/`output_index`/`content_index`：那些属于**事件外层**，由 `ensure_msg_started` / `close_msg_if_open` 的 `frame(...)` 一并写，与部件本身无关。
+
+**为什么是私有函数**：它只是 `responses.rs` 内部的一个 JSON 字面量工厂，没有跨 crate 的语义；`gw-protocol` 的公开面已经足够大，不需要为「三个键的对象」再开一个 `pub fn`。
+
+#### 4.280.3 契约二：五个构造点
+
+| 位置 | 原来的字面量 | 现在 | 说明 |
+|---|---|---|---|
+| `response_from_chat`（L431 起的 `output.push`） | `"content": [{"type": "output_text", "text": text}]` | `"content": [text_part(&text)]` | 非流式整包回复 |
+| `ensure_msg_started` 的 `part_added` | `"part": {"type": "output_text", "text": ""}` | `"part": text_part("")` | 流式：部件刚开，空文本 |
+| `close_msg_if_open` 的 `part_done` | `"part": {"type": "output_text", "text": self.text_acc}` | `"part": text_part(&self.text_acc)` | 流式：部件收尾，累计文本 |
+| `close_msg_if_open` 的 `item_done` | `"content": [{"type": "output_text", "text": self.text_acc}]` | `"content": [text_part(&self.text_acc)]` | 流式：整项收尾 |
+| `emit_completed` 的 `final_output` | `"content": [{"type": "output_text", "text": self.text_acc}]` | `"content": [text_part(&self.text_acc)]` | 流式：`response.completed.response.output` |
+
+**五个点必须一起改**：`response.content_part.added` 与 `content_part.done` 是「同一个部件的开头与结尾」，客户端可能只保留其中一个（AI SDK 保留 `done`）；`output_item.done` 与 `response.completed` 里的 `output` 是「同一份回复的两种表达」，客户端按实现读其中一个。少改任何一处，就有一类客户端仍然炸。
+
+**为什么 `text` 要按引用传**：`self.text_acc` 在 `close_msg_if_open` / `emit_completed` 里都是 `&mut self` 上的字段，`text_part(&self.text_acc)` 只读，不会与同一处的其它 `self.` 借用冲突；`response_from_chat` 里 `text` 是本地 `String`，传 `&text`。
+
+#### 4.280.4 与同族函数关系表
+
+| 函数 | 位置 | 分工 |
+|---|---|---|
+| `text_of`（早于本节） | `chat.rs` | 把 Chat 的 `content`（字符串或部件数组）读成一段文本 |
+| `first_choice` / `make_id` / `resp_model` | `chat.rs` | Responses 出口复用的 Chat 底座 |
+| `response_from_chat`（早于本节） | `responses.rs` | Chat 整包 → Responses 整包；本轮只把部件换成 `text_part` |
+| **`text_part`（本节）** | `responses.rs` | 造一个带 `annotations` 的 `output_text` 部件 |
+| `ResponsesStreamEncoder`（早于本节） | `responses.rs` | Chat 流 → Responses 8 事件流；本轮只把三处部件换成 `text_part` |
+| `responses::request_to_chat` | `responses.rs` | 反向（Responses 请求 → Chat），本节不碰 |
+
+**与 §4.279 的关系**：§4.279 修的是「上游用别家名字报缓存，账本与客户端看不见」；本节修的是「本地自己写出来的 Responses 回复少一个必填键」。两者都在回复侧，但 §4.279 改 `usage`、本节改 `output[].content[]`；互不相交，也不共享代码。
+
+**为什么不需要动 `relay.rs`**：`relay.rs` 的 `encode_nonstream_response` 对 `Wire::Responses` 调 `responses::response_from_chat`，`make_encoder` 对 `Wire::Responses` 给 `ResponsesStreamEncoder`。两条出口都在本节覆盖面内，`relay.rs` 一行不改。
+
+#### 4.280.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 恒写不判 | 不做「缺了才补」的判断 | 本地生成的部件**本来**都没有，判断是白做 |
+| 空 `annotations` | 永远 `[]` | 上游补的也是 `[]`；非空注释没有数据来源 |
+| 空文本也写 `text` | `text: ""` | 与 OpenAI 一致；省掉键会让 schema 校验再挂一次 |
+| 只改 `output_text` | 其它部件类型（`input_text`、`refusal`、`input_image`）不经过 `text_part` | 它们的 `annotations` 语义不同，本轮不动 |
+| 不动 `function_call` 项 | 只换 message 的内容部件 | 工具调用项没有 `content` 数组 |
+| 不动 `usage` | §4.279 已单独处理 | 两节正交 |
+
+#### 4.280.6 接入点与出口分发
+
+`crates/gw-protocol/src/responses.rs` 里只多一个私有工厂：
+
+```rust
+/// 一个 `output_text` 内容部件：`annotations` 列表**总是**写出来（空表也行），与 OpenAI
+/// 自己的回复一致。
+fn text_part(text: &str) -> Value {
+    json!({"type": "output_text", "text": text, "annotations": []})
+}
+```
+
+五个构造点（实测行号，rustfmt 后）：
+
+- L436 `response_from_chat` → `"content": [text_part(&text)]`
+- L560 `ensure_msg_started` → `"part": text_part("")`
+- L591 `close_msg_if_open` → `"part": text_part(&self.text_acc)`
+- L605 `close_msg_if_open` → `"content": [text_part(&self.text_acc)]`
+- L630 `emit_completed` → `"content": [text_part(&self.text_acc)]`
+
+**出口分发**：`relay.rs` 的 `encode_nonstream_response`（`Wire::Responses => responses::response_from_chat(...)`，L746）与 `make_encoder`（`Wire::Responses => Some(Box::new(responses::ResponsesStreamEncoder::new(model)))`，L765）自动吃到。
+
+**覆盖范围**：所有走 `relay_any` 且目标协议是 Responses 的请求 —— `/v1/responses`、`/responses`、`global_responses`，无论流式还是非流式。**不覆盖**：`relay_passthrough*` 原样转发（不是 Responses 协议出口）。
+
+**为什么放在 `responses.rs` 而不是 `relay.rs`**：部件形状是「Responses 协议长什么样」的一部分，属于 `gw-protocol` 的职责；`relay.rs` 只做协议选择与转发。把它塞进 `relay.rs` 就得在 HTTP 层重新遍历一次 JSON，白花一次全树扫描。
+
+#### 4.280.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0
+cargo test --workspace                                         RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 346（342 + 4），0 failed
+cargo clippy -p gw-protocol -p gw-api --all-targets             本节零命中（新增只有 text_part 与 4 个测试）
+rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs   FMT=0
+```
+
+4 个单测（全在 `responses.rs` 的 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_whole_replys_output_text_parts_carry_their_annotations_for_responses` | `response_from_chat` 的部件带 `annotations: []`，`type`/`text` 不变 |
+| `an_empty_whole_reply_still_carries_an_empty_annotations_list_for_responses` | 空文本回复也有 `text: ""` 与 `annotations: []` |
+| `every_streamed_output_text_part_carries_its_annotations_for_responses` | 流式全部事件里每个 `output_text` 部件（`part` / `item.content[0]` / `response.output[0].content[0]`）都带 `annotations`，且至少 4 个 |
+| `text_part_keeps_its_text_and_an_empty_annotations_list` | 工厂本身：三个键、空串照写 |
+
+改动文件清单（1 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/responses.rs` | LF | **39388 → 42898 B / 1028 → 1117 行**：新增私有 `text_part` + 5 个构造点改用 + 4 测；已 rustfmt |
+
+#### 4.280.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（四条）：
+
+1. **只有 `output_text` 部件多一个键**：`function_call` 项、`usage`、`id`/`object`/`model`/`created_at`/`status`、事件名与帧格式全部原样。
+2. **事件数量与顺序不变**：`ResponsesStreamEncoder` 的 8 个事件、`[DONE]` 不发、工具调用的 `output_item.added`/`function_call_arguments.delta`/`done` 顺序都不受影响 —— 只改部件内容。
+3. **文本内容逐字不变**：`text` 只是从字面量搬进函数参数，`self.text_acc` 的累计逻辑一行未动。
+4. **请求侧一个字节不改**：`request_to_chat` 与 `chat_response_format`（§4.277）不在本轮范围。
+
+**已知取舍**（四项）：
+
+- **恒写而非按需补**：上游在**转发**别人的 Responses 回复时要判 `bareTextPart`（缺了才补，因为不能无谓改写别人的字节）；本地是**生成**回复，部件由自己造，判断只会永远为真。代价是：如果将来本地开始转发上游 Responses 回复，需要另写一遍「按需补」的路径（上游的 `annotatedEvent` 只覆盖 4 种事件，`response.completed` 走 `phaseTidy.ended` 的 `annotateOutput`）。
+- **不构造非空 `annotations`**：`annotations` 的内容是文件引用/检索结果的标注，本层没有那份数据；上游补的也只是 `[]`。
+- **`refusal` / `input_text` / `input_image` 部件不动**：它们的 schema 里 `annotations` 不是必填（或者语义不同），本轮不扩大范围。
+- **不做流式事件的「枚举过滤」**：上游 `responses_enum.go` 的另一半（把 `response.metadata`、`codex.rate_limits`、`keepalive` 等非枚举事件挡在 Responses 客户端之外）本轮不移植 —— 本地 `ResponsesStreamEncoder` 是**从 Chat 事件重新生成** Responses 事件，本来就不会产生那些名字，问题不存在。
+
+与最近几节的接续：§4.276 修 Chat 请求的 `response_format` 形状、§4.277 把 Responses 的 `text.format` 翻成 Chat 的 `response_format`、§4.278 把 Responses 的 `agent_message` 读成用户回合、§4.279 把别家的缓存计数按 OpenAI 名字重说一遍 —— 本节回到 Responses **出口**，补上一个 AI SDK 判为必填的键，让「非流式整包回复」不再被判成非法 JSON。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
