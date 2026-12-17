@@ -331,6 +331,7 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
     }
 
     out.insert("messages".into(), Value::Array(messages));
+    let mut has_tools = false;
     if let Some(Value::Array(tools)) = src.get("tools") {
         let mut ct = Vec::new();
         for tl in tools {
@@ -345,28 +346,36 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
         }
         if !ct.is_empty() {
             out.insert("tools".into(), Value::Array(ct));
+            has_tools = true;
         }
     }
-    if let Some(tc) = src.get("tool_choice") {
-        match tc {
-            Value::String(s) => {
-                out.insert("tool_choice".into(), Value::String(s.clone()));
-            }
-            Value::Object(o) => {
-                if o.get("type").and_then(Value::as_str) == Some("function") {
-                    if let Some(name) = o
-                        .get("name")
-                        .or_else(|| o.get("function").and_then(|f| f.get("name")))
-                        .and_then(Value::as_str)
-                    {
-                        out.insert(
-                            "tool_choice".into(),
-                            json!({"type": "function", "function": {"name": name}}),
-                        );
+    // §4.281：没有发出 `tools` 的请求不该带 `tool_choice` 与 `parallel_tool_calls`——
+    // 那两样只有在声明了工具时才有意义，OpenAI 自己的 Chat API 对没有 tools 的
+    // `tool_choice` 会直接 400（移植 magpie `opendesign_tools.go` 的 `withoutEmptyTools`）。
+    // Responses 的 `tools: []` 是 Codex 做摘要时唯一会发的无工具请求，旁边却还带着
+    // 这两样；空 tools 本身上面就已不写出，这里补上旁边两样的同一条规则。
+    if has_tools {
+        if let Some(tc) = src.get("tool_choice") {
+            match tc {
+                Value::String(s) => {
+                    out.insert("tool_choice".into(), Value::String(s.clone()));
+                }
+                Value::Object(o) => {
+                    if o.get("type").and_then(Value::as_str) == Some("function") {
+                        if let Some(name) = o
+                            .get("name")
+                            .or_else(|| o.get("function").and_then(|f| f.get("name")))
+                            .and_then(Value::as_str)
+                        {
+                            out.insert(
+                                "tool_choice".into(),
+                                json!({"type": "function", "function": {"name": name}}),
+                            );
+                        }
                     }
                 }
+                _ => {}
             }
-            _ => {}
         }
     }
     if let Some(effort) = src
@@ -379,8 +388,13 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
             out.insert("reasoning_effort".into(), json!(e));
         }
     }
+    // `parallel_tool_calls` 与 `tool_choice` 同一条规则（§4.281）：没有工具就没有它。
+    if has_tools {
+        if let Some(ptc) = src.get("parallel_tool_calls") {
+            out.insert("parallel_tool_calls".into(), ptc.clone());
+        }
+    }
     for k in [
-        "parallel_tool_calls",
         "prompt_cache_key",
         "temperature",
         "top_p",
@@ -1113,5 +1127,97 @@ mod tests {
             json!({"type": "output_text", "text": "hey", "annotations": []})
         );
         assert_eq!(text_part("")["text"], "");
+    }
+
+    #[test]
+    fn a_responses_request_with_no_tools_sends_no_tool_choice_for_responses() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": "summarize the conversation",
+            "tools": [],
+            "tool_choice": "auto",
+            "parallel_tool_calls": true
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        assert!(chat.get("tools").is_none(), "chat was {chat}");
+        assert!(chat.get("tool_choice").is_none(), "chat was {chat}");
+        assert!(chat.get("parallel_tool_calls").is_none(), "chat was {chat}");
+        assert_eq!(chat["model"], "gpt-5");
+        assert_eq!(chat["messages"][0]["content"], "summarize the conversation");
+    }
+
+    #[test]
+    fn a_responses_request_with_tools_keeps_its_tool_choice_and_parallel_calls_for_responses() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": "run tool",
+            "tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}],
+            "tool_choice": "auto",
+            "parallel_tool_calls": false
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        assert_eq!(chat["tools"][0]["function"]["name"], "lookup");
+        assert_eq!(chat["tool_choice"], "auto");
+        assert_eq!(chat["parallel_tool_calls"], false);
+
+        let req2 = json!({
+            "model": "gpt-5",
+            "input": "run tool",
+            "tools": [{"type": "namespace", "name": "mcp__repl", "tools": [{"name": "js", "parameters": {"type": "object"}}]}],
+            "tool_choice": {"type": "function", "name": "mcp__repl__js"},
+            "parallel_tool_calls": true
+        });
+        let (chat2, _) = request_to_chat(&req2).unwrap();
+        assert_eq!(chat2["tool_choice"]["function"]["name"], "mcp__repl__js");
+        assert_eq!(chat2["parallel_tool_calls"], true);
+    }
+
+    #[test]
+    fn a_responses_request_without_a_tools_list_keeps_no_dangling_tool_choice_for_responses() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": "hello",
+            "tool_choice": {"type": "function", "name": "lookup"},
+            "parallel_tool_calls": true
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        assert!(chat.get("tools").is_none(), "chat was {chat}");
+        assert!(chat.get("tool_choice").is_none(), "chat was {chat}");
+        assert!(chat.get("parallel_tool_calls").is_none(), "chat was {chat}");
+        assert_eq!(chat["messages"][0]["content"], "hello");
+    }
+
+    #[test]
+    fn a_responses_request_with_only_unknown_tools_sends_no_tool_choice_for_responses() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": "search",
+            "tools": [{"type": "web_search"}],
+            "tool_choice": "auto",
+            "parallel_tool_calls": true
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        assert!(chat.get("tools").is_none(), "chat was {chat}");
+        assert!(chat.get("tool_choice").is_none(), "chat was {chat}");
+        assert!(chat.get("parallel_tool_calls").is_none(), "chat was {chat}");
+    }
+
+    #[test]
+    fn the_empty_tools_rule_leaves_other_members_alone_for_responses() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": "hello",
+            "tools": [],
+            "temperature": 0.25,
+            "max_output_tokens": 800,
+            "prompt_cache_key": "cache-key",
+            "text": {"format": {"type": "json_object"}}
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        assert!(chat.get("tools").is_none());
+        assert_eq!(chat["temperature"], 0.25);
+        assert_eq!(chat["max_tokens"], 800);
+        assert_eq!(chat["prompt_cache_key"], "cache-key");
+        assert_eq!(chat["response_format"]["type"], "json_object");
     }
 }
