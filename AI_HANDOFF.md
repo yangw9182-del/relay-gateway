@@ -41509,6 +41509,223 @@ rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs  RC=0（relay.rs �
 
 与最近几节的接续：§4.289–§4.293 都在**请求**这一头（去围栏是回复侧但由请求的 `response_format` 门控、占位符说明是请求侧）；本节是第一个**无条件、无门控**的回复侧结构修补 —— 与 §4.279 `openai_usage`（回复侧 `usage` 重报）同级，且它与 §4.247 `call_ids` 构成请求侧 / 回复侧的一对。到这一节，Chat 线协议的整包回复侧已经有三道修补：围栏（§4.289）、用量（§4.279）、工具调用（本节）。
 
+### 4.295 回复侧收尾：工具调用全被丢光时 `finish_reason` 改回 `stop`（chat::stop_instead_of_tools）
+
+#### 4.295.1 本轮范围与结论
+
+§4.294 把整包回复里 `function.name` 不是非空字符串的调用整项丢掉，一个都不剩时连 `tool_calls` 键一起删。**但 choice 上的 `finish_reason` 还停在 `"tool_calls"`**：客户端被告知「模型为工具停下了」，可回复里一个工具都没有 —— 一个按 `finish_reason` 决定下一步的 agent（Claude Code、Codex、OpenCode 都这样）会去等一个永远不会来的工具结果，那一轮就这么挂住。上游 `magpie internal/gateway/nameless_calls.go` 的 `namelessResult` 在丢完之后有这一句收尾：`if res.Stop == "tool" && !named { res.Stop = "stop" }`（注释写得很直白：*told it stopped for tools with none to run, an agent waits on nothing*）。§4.294 只移植了「丢」和「补 id」，这句没跟过来。
+
+| 输入（一个 choice） | 旧行为（§4.294 之后） | 新行为 |
+|---|---|---|
+| 唯一的调用无名 → 被丢、`tool_calls` 删掉，`finish_reason: "tool_calls"` | 回 `finish_reason: "tool_calls"` 且没有工具可跑（agent 挂住） | `finish_reason` 改成 `"stop"` |
+| 同上但 `finish_reason: "function_call"`（旧式命名） | 原样 | 改成 `"stop"` |
+| 同上但 `finish_reason: "stop"` / `"length"` / `"content_filter"` / 缺失 | 原样 | 原样（只在它还写着「为工具停下」时才改） |
+| 混合：一个无名 + 一个具名 → 只丢无名，`tool_calls` 还在 | `"tool_calls"` | `"tool_calls"`（还有工具要跑，不能改） |
+| 全部调用具名且有 id | `"tool_calls"` | 原样，返回 `false`，体逐字节不变 |
+| 回复没有 `tool_calls` | 原样 | 原样（`repair_message_calls` 返回 `false`，收尾这一步根本不跑） |
+
+**依据**：`mag_nameless_calls.go`（pin `7eb2342`，15863 B / 533 行）的 `namelessResult`：
+
+```go
+func namelessResult(res Result) Result {
+	dropped, named := false, false
+	sig := ""
+	var parts []Part
+	for _, p := range res.Parts {
+		if p.Kind == ToolCall {
+			if p.Name == "" {
+				dropped = true
+				if sig == "" {
+					sig = callSignature(p.ID)
+				}
+				continue
+			}
+			named = true
+			...
+		}
+		parts = append(parts, p)
+	}
+	if !dropped {
+		return res
+	}
+	res.Parts = parts
+	if res.Stop == "tool" && !named {
+		res.Stop = "stop"
+	}
+	return res
+}
+```
+
+上游同一个文件里另外几块**本地不做**，逐条说明见 .8：`withoutNamelessCalls`（请求历史里连调用带结果一起丢，本地 §4.283 `nameless_calls_out` 已覆盖调用那一半）、`namelessEncoder`（流式侧的同一件事，本地 Chat 流式是零拷贝逐字透传）、`callSignature` / `handedSignature` / `signatureTail`（Gemini thought signature 转移 —— 本地 id 上**从不**带签名标记，无面）、`namelessBlocksOut` / `namelessItemsOut` / `namelessChatCallsOut`（中继侧历史清理，见 .8 逐条判定）。
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs`：`whole_calls_repaired` 里逐 choice 记录「丢完还剩没剩调用」，一个不剩时调新私有 `stop_instead_of_tools(ch)`；1 个单测 |
+| 接线 | 无。`relay.rs` 的 `reply_calls_fixed` 标志已经把「改过就退出零拷贝快通道」这件事做完了（§4.294），本节改的 `finish_reason` 也在同一个 `chat_val` 里，跟着一起重编码 |
+| 流式 | **本节不动**（与 §4.294 同一边界）：`namelessEncoder` 要逐 chunk 扫 delta，见 .8 |
+| 出口 | `encode_nonstream_response` 一字未改；Anthropic 出口的 `anthropic_stop(finish_reason, saw_any_tool)`（`anthropic.rs:497`）本来就同时看 `saw_any_tool`，`"stop"` 与「没有工具」一致 |
+| 依赖 | 无新增（Cargo.toml / Cargo.lock 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 374 → **375**，其余不变）；`rustfmt --check` RC=0；clippy 无新 warning |
+
+#### 4.295.2 契约一：`whole_calls_repaired` 的新循环形状
+
+```rust
+pub fn whole_calls_repaired(payload: &mut Value) -> bool {
+    let Some(choices) = payload.get_mut("choices").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for ch in choices {
+        let mut calls_left = true;
+        if let Some(msg) = ch.get_mut("message") {
+            if repair_message_calls(msg) {
+                changed = true;
+                calls_left = msg.get("tool_calls").is_some();
+            }
+        }
+        if !calls_left && stop_instead_of_tools(ch) {
+            changed = true;
+        }
+    }
+    changed
+}
+```
+
+1. **`calls_left` 默认 `true`**：`repair_message_calls` 返回 `false`（这一条消息什么都没改）时，收尾这一步必须**不跑**。默认 `true` 就是「没有丢东西 → 一定还有调用（或本来就没有调用，那也不需要改 `finish_reason`）」。这一点很关键：一条 `finish_reason: "tool_calls"` 但消息里 `tool_calls` 缺失的畸形回复，旧代码本来就原样放过（上游 `namelessResult` 的 `!dropped` 早返回同理），现在也一样。
+2. **只在 `repair_message_calls` 返回 `true` 时才看 `tool_calls` 还在不在**：`false` 意味着「没丢没补」，那 `finish_reason` 一定不能动。
+3. **判据是「`tool_calls` 键不存在」而不是「数组为空」**：`repair_message_calls` 在丢空时会把键整个 `remove` 掉（§4.294 契约一第 4 条）；它不会留下空数组。用 `is_some()` 判断与上游 `len(parts)==0` 等价，且不受「上游本来就给了 `"tool_calls": []`」这种形状干扰（那种情况下 `retain` 一项没删、`dropped == false`、根本进不到这里）。
+4. **借用顺序**：`ch.get_mut("message")` 的可变借用必须在 `stop_instead_of_tools(ch)` 之前结束 —— `if let Some(msg) = ... { ... }` 的花括号就是它的作用域，出了花括号再拿整个 `ch`，借用检查器不会报错（这也是为什么要先把 `calls_left` 存进局部变量，而不是在花括号里直接改 `ch`）。
+5. **多候选一起变**：`n>1` 时每个 choice 独立判断，一个改成 `stop`、另一个仍是 `tool_calls` 是合法的 —— 上游 `namelessResult` 一次只处理一个 `Result`（一条候选），逐条搬到 choice 上语义一致。
+6. **返回值**：只要有一条 choice 改了 `finish_reason`，`changed` 就是 `true`，`relay.rs` 的快通道条件（`&& !reply_calls_fixed`）随之失效、回复被重新编码。**这条路径本来就要重编码**（`tool_calls` 已经被删了），所以收尾不引入任何新的重编码。
+
+#### 4.295.3 契约二：`stop_instead_of_tools`
+
+```rust
+/// §4.295：工具调用全被丢掉之后，choice 的 `finish_reason` 不能还写着「为工具停下」。
+/// 上游 `namelessResult` 的 `if res.Stop == "tool" && !named { res.Stop = "stop" }`。
+fn stop_instead_of_tools(ch: &mut Value) -> bool {
+    let Some(obj) = ch.as_object_mut() else {
+        return false;
+    };
+    match obj.get("finish_reason").and_then(Value::as_str) {
+        Some("tool_calls") | Some("function_call") => {
+            obj.insert("finish_reason".into(), Value::String("stop".into()));
+            true
+        }
+        _ => false,
+    }
+}
+```
+
+1. **只认两个值**：`"tool_calls"`（OpenAI 现行）与 `"function_call"`（2023 年的老命名，少数老上游与自建中转还在用）。上游判的是它自己的 `Stop == "tool"`，到 Chat 形状就是这两个 —— 本地从来不会自己产生 `"function_call"`，但**上游会给**，所以照收。
+2. **`"stop"` / `"length"` / `"content_filter"` / 缺失 / 非字符串一律不动**：`"length"` 是「被 max_tokens 截断」，改成 `"stop"` 会把「截断」说成「正常结束」，客户端就不会续写；`"content_filter"` 同理。上游 `res.Stop == "tool"` 的精确相等也是这个意思。
+3. **`Value::String("stop".into())` 新键不移动**：`obj.insert` 对**已存在**的键是原地替换（`serde_json` 开 `preserve_order`，底层是 IndexMap），`finish_reason` 在 choice 里的位置不变 —— 与 `chat.rs` 里其它 `insert` 改已有键的地方同一口径。
+4. **非对象 choice 直接 `false`**：`choices` 里理论上只能是对象，这里防御性返回，不 panic。
+5. **为什么不塞进 `repair_message_calls`**：那个函数只拿得到 `message`，`finish_reason` 是 choice 的兄弟字段。要么给它多传一个 `&mut Value`（把「消息修补」和「choice 收尾」混在一个函数里），要么像现在这样单独一个小助手 —— 后者在 .4 的家族表里读起来是一条清楚的线：`repair_message_calls` 管消息内部，`stop_instead_of_tools` 管消息外面那一格。
+6. **上游还有第三件事，本地没有**：`namelessResult` 里 `sig` / `callSignature` / `handedSignature` 那一套是**Gemini thought signature 的转移**（无名调用被丢时，它 id 上带的签名要转给同一步里后面那个具名调用，否则下一轮 Gemini 回 400 `Function call is missing a thought_signature`）。本地的 id **从不携带签名**（`placed_call_id` 只产 `call_ + 12 hex`，`make_id("toolu", …)` 同理，全仓没有 `sigMark` 那种标记），没有可转移的东西 → 整块跳过，写进 .8。
+
+#### 4.295.4 与同族函数关系表
+
+| 函数 | 位置 | 方向 | 做什么 |
+|---|---|---|---|
+| `chat::repair_message_calls`（§4.294） | `message` 内 | 回复侧 | 丢无名调用、给无 id 的补 `placed_call_id` |
+| **`chat::stop_instead_of_tools`（本节）** | **choice 上** | **回复侧** | **调用被丢光后把 `finish_reason` 从 `tool_calls`/`function_call` 改回 `stop`** |
+| `chat::whole_calls_repaired`（§4.294 + 本节） | `choices[]` | 回复侧 | 逐 choice 调上面两个；返回是否改过 |
+| `anthropic_stop(finish_reason, saw_any_tool)`（`anthropic.rs:497`） | Anthropic 出口 | 回复侧 | `finish_reason` + 「是否见过 tool call」→ Anthropic `stop_reason`；本节把 `finish_reason` 说成 `stop` 后它与 `saw_any_tool == false` 一致 |
+| `chat::nameless_calls_out`（§4.283） | 请求历史 | 请求侧 | 丢掉历史里 `name: ""` 的调用（**不**碰 `finish_reason`：历史消息没有这个字段） |
+| `routing_policy::rescue_antml_text_tool_calls` | 回复侧窗口 | 回复侧 | 本节之后跑；它从正文里救回调用时**不**改 `finish_reason` |
+| `chat::openai_usage`（§4.279） | 回复侧窗口 | 回复侧 | 重报 `usage`；与本节改的是不同字段 |
+
+**为什么 `rescue_antml_text_tool_calls` 那边不用跟着改回 `tool_calls`**：它只在 `tool_calls` 缺失或为空时把正文里的 `<invoke>` 变成调用。极端情况下顺序是「本节把 `finish_reason` 改成 `stop`」→「rescue 又从正文里救回了一个调用」，于是回复变成「有工具调用但 `finish_reason: stop`」。看代码，`rescue` 的产出会命中 `rescued_antml = true`，`relay.rs` 会重编码；而客户端拿到「有 `tool_calls` 却 `stop`」时仍然会去跑工具（OpenAI 协议里 `tool_calls` 数组本身就是指令，`finish_reason` 是提示）。上游也没有在这个顺序上做补偿 —— `namelessResult` 在翻译管线里比 rescue 那条路更靠后，两者在 magpie 里根本不同时出现。**取舍**：不为了一个理论上才出现的组合去动 rescue（它是禁推文件 `routing_policy.rs`），写进 .8。
+
+#### 4.295.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 只有「丢干净」才收尾 | `calls_left == false` | 还剩具名调用时 `finish_reason: tool_calls` 是对的 |
+| `"function_call"` 也算「为工具停下」 | 与 `"tool_calls"` 同支 | 老上游与自建中转仍在用这个值 |
+| `"length"` / `"content_filter"` 不动 | `_ => false` | 改成 `stop` 会把「被截断」说成「正常结束」 |
+| `finish_reason` 缺失不动 | `and_then(as_str)` 为 `None` | 没有这个字段的回复本来就没人读它 |
+| 非对象 choice 返回 `false` | `let Some(obj) = ... else` | 防御，不 panic |
+| 原地替换不改键序 | `insert` 已存在键 | `preserve_order` 下 IndexMap 原地写 |
+| 不处理 Gemini 签名转移 | 本地 id 无签名标记 | 无面（见 .8） |
+| 流式不做 | 零拷贝透传，见 .8 | 与 §4.294 同一边界 |
+
+#### 4.295.6 接入点与出口分发
+
+本节**没有新的接入点** —— 它长在 §4.294 已经接好的那根线上：
+
+```text
+relay_any (L944)
+  └─ … 上游回复体到达（非流式成功）
+       ├─ L2080–2085  §4.279 chat::may_mend_usage / chat::openai_usage → usage_mended
+       ├─ L2167        let mut normalized_opt = parsed_opt;
+       ├─ L2168–2176   §4.289 unfence_reply_when_asked → reply_unfenced
+       ├─ L2177–2187   §4.294 chat::whole_calls_repaired → reply_calls_fixed
+       │                 └─ §4.295：调用全丢光时顺带把 finish_reason 改回 stop
+       ├─ L2188–2191   rescue_antml_text_tool_calls → rescued_antml
+       ├─ L2192–       bun host onResponse → bun_modified
+       ├─ L2267–2274   零拷贝快通道条件（含 !reply_calls_fixed）
+       └─ L2276–       else if let Some(mut chat_val) = normalized_opt
+              └─ mask 解敏 → encode_nonstream_response(wire, &chat_val, &model)
+```
+
+**覆盖范围**：
+
+| 路径 | 是否覆盖 | 说明 |
+|---|---|---|
+| 非流式 `Wire::Chat` | ✅ | 与 §4.294 同一条重编码路径 |
+| 非流式 `Wire::Responses` / `Anthropic` / `Gemini` / `Completions` | ✅（同一窗口） | `finish_reason` 在 Chat 形状里改好之后，各出口自己把它翻成 `stop_reason` / `status` |
+| codearts-cli 非流式 / 伪流式 | — | `bridge::chat_response_json` 只产文本，没有 `tool_calls`，也从不写 `"tool_calls"` 这个 `finish_reason` |
+| Chat 真流式（零拷贝 / `ChatUnmaskEncoder`） | ❌ | `namelessEncoder` 的流式版（见 .8） |
+| `relay_passthrough*` | — | 不开聊天回复 |
+
+**为什么 `reply_calls_fixed` 不需要拆成两个标志**：`relay.rs` 只关心「回复体改过没有」，改 `tool_calls` 和改 `finish_reason` 都落在同一个 `chat_val` 上，退出快通道的理由完全一样。拆成 `reply_calls_fixed` / `reply_stop_fixed` 会让快通道条件多一项、收益为零 —— 而且两者永远同时为真或只有在「只改 id」时为真（那时 `finish_reason` 本来就不该动）。
+
+#### 4.295.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0
+cargo test --workspace                                         RC=0
+    gw-api 99 / gw-cli 4 / gw-core 34
+    gw-protocol 375（374 + 1） / gw-runtime 146
+cargo clippy -p gw-protocol -p gw-api --all-targets            无新 warning（历史若干条不变）
+rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs  RC=0（relay.rs 不跑 rustfmt）
+```
+
+`chat.rs` 的 1 个新测（`mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_reply_whose_only_calls_were_nameless_stops_instead_of_calling_tools`（L9972） | 唯一的调用无名 → `tool_calls` 键被删且 `finish_reason` 变 `"stop"`；混合回复（一个具名 + 一个无名）→ 仍是 `"tool_calls"`；本来没有工具调用的回复 → 返回 `false` 且体逐字节不变 |
+
+改动文件清单（1 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/chat.rs` | LF | **394701 → 397600 B / 9943 → 9999 行 / 0 CRLF**：`whole_calls_repaired`（L4119）改成带 `calls_left` 的循环、新增 `stop_instead_of_tools`（L4195）、文档注释补 §4.295 段落；`PLACEHOLDER_NOTE` 漂到 L4228；1 个新测；已 rustfmt |
+
+**`relay.rs` 本轮一个字节没改** —— §4.294 的接线已经覆盖（`whole_calls_repaired` 的返回值就是「改没改」，`finish_reason` 的改动不需要额外标志）。
+
+#### 4.295.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（四条）：
+
+1. **没有工具调用的回复一个字节不动**：`repair_message_calls` 返回 `false` → `calls_left` 保持 `true` → 收尾不跑；`finish_reason` 是 `"stop"` / `"length"` 都原样（第三个 chat 测试的第三段）。
+2. **还剩具名调用时 `finish_reason` 不动**：混合回复里 `tool_calls` 键还在，`calls_left == true`，收尾不跑（同一测试的第二段）。
+3. **`finish_reason` 不是「为工具停下」时不动**：只认 `"tool_calls"` / `"function_call"`，其余一律 `false`。
+4. **其它字段与其它路径不受影响**：`content` / `usage` / `role` / `index` / `id` 一字未改；`§4.283–§4.294` 的所有挂点、`Wire::*` 的请求侧修复、`anthropic.rs` 出口全未动。
+
+**已知取舍**（五项）：
+
+- **流式 `namelessEncoder` 仍缺**：上游在流式 delta 里做同一件事（无名调用连参数一起不转发、`KStop` 时 `Stop == "tool" && nameless && !named` 改成 `"stop"`）。本地 Chat 流式无脱敏是**零拷贝逐字透传**，要做就得改成逐 chunk 扫 delta 的编码器 —— 与 §4.289（流式去围栏）、§4.294（流式 `mend`）留的是同一个缺口，三节一起等一次「Chat 流式接管」的专门改造。**实际影响**：走流式的客户端若收到无名调用，它自己那一轮可能挂住；但它把这轮记进历史后，下一轮请求侧 §4.283 `nameless_calls_out` 会把调用与结果一起丢掉，不会污染上游。
+- **Gemini thought signature 转移不做**：上游 `callSignature` / `handedSignature` / `signatureTail` 依赖「id 里带 `sigMark` + 签名」这套本地不存在的表示。本地 `placed_call_id` 与 `make_id` 产出的 id 都是纯派生的短串，Gemini 出口（`gemini.rs::response_from_chat`）也不往 id 上贴签名 —— 没有签名可丢、也没有签名可转。若将来本地真的开始保留 Gemini 的 `thought_signature`，这块要作为**那一节**的一部分补上，而不是挂在这里。
+- **`withoutNamelessCalls` 的「结果一起丢」本地只做了一半**：上游请求侧丢无名调用时，按 id 把它对应的 `tool_result` 一起丢。本地 §4.283 `nameless_calls_out` 丢的是调用本身，被丢掉调用的 `role: "tool"` 结果随后由 §4.284 `tool_pairs_out`（孤儿结果）处理 —— 两道合起来效果相同，但**分散在两个函数**里。合并会把两个各自的触发条件（一个看名字、一个看配对）搅在一处，不划算。
+- **`rescue` 之后可能出现「有 `tool_calls` 却 `stop`」**：见 .4 末尾。只在「这条回复既有无名调用、正文里又恰好有 `<invoke>` 文本」时出现；客户端仍会执行 `tool_calls`（数组即指令），上游也没有为这个顺序做补偿。为了它去改禁推的 `routing_policy.rs` 不划算。
+- **只改 `finish_reason` 的表面值，不推断真实结束原因**：`"stop"` 是「正常结束」的最中性说法，也是上游的选择。不去猜「是不是该 `length`」—— 上游已经因为 `max_tokens` 给了 `"length"`，走到这里的只可能是「模型自己要调工具但名字丢了」。
+
+与最近几节的接续：§4.294 是「回复侧把坏掉的工具调用修好」，本节是那条修补的**收尾一格**（修完之后告诉客户端「这轮没有工具要跑」）。到此为止 Chat 整包回复侧的四道修补是：围栏（§4.289）、用量（§4.279）、工具调用本体（§4.294）、工具调用的结束语（本节）。三节都遵守同一条边界：**没有相关输入就一个字节不动**，并且都只在非流式窗口落地，流式等一次统一的改造。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
