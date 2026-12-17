@@ -68,6 +68,14 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
             let mut tool_responses: Vec<Value> = Vec::new();
 
             for p in parts {
+                // §4.309：Gemini 的思考 part（`"thought": true`）是模型内部推理，
+                // 不是正文也不是用户说的话（上游 `userOpens` 只在 `!b.Thought`
+                // 时才把 text 算作用户文字；同 Anthropic 请求侧对 thinking 块的
+                // 处理，这里直接跳过，不喂给 Chat 上游）。`"thought": false`
+                // 的 part 照旧当普通 text。
+                if p.get("thought").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
                 if let Some(t) = p.get("text").and_then(Value::as_str) {
                     content_parts.push(json!({"type": "text", "text": t}));
                 } else if let Some(inl) = p.get("inlineData").or_else(|| p.get("inline_data")) {
@@ -797,5 +805,80 @@ mod tests {
                 "key {key}"
             );
         }
+    }
+
+    #[test]
+    fn a_thought_part_in_a_user_turn_is_not_fed_to_chat() {
+        let req = json!({
+            "contents": [{
+                "role": "user",
+                "parts": [
+                    {"text": "real question"},
+                    {"thought": true, "text": "hidden reasoning"}
+                ]
+            }]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(chat["messages"][0]["role"], "user");
+        assert_eq!(chat["messages"][0]["content"], "real question");
+        assert!(!chat.to_string().contains("hidden reasoning"));
+    }
+
+    #[test]
+    fn a_model_turn_thought_part_is_dropped_and_its_answer_kept() {
+        let req = json!({
+            "contents": [{
+                "role": "model",
+                "parts": [
+                    {"text": "internal plan", "thought": true},
+                    {"text": "the answer"}
+                ]
+            }]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["messages"][0]["role"], "assistant");
+        assert_eq!(chat["messages"][0]["content"], "the answer");
+        assert!(!chat.to_string().contains("internal plan"));
+    }
+
+    #[test]
+    fn a_turn_with_only_a_thought_part_produces_no_message() {
+        let req = json!({
+            "contents": [
+                {"role": "user", "parts": [{"thought": true, "text": "only thinking"}]},
+                {"role": "model", "parts": [{"thought": true, "text": "also thinking"}]}
+            ]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["messages"], json!([]));
+    }
+
+    #[test]
+    fn a_thought_part_between_text_parts_does_not_break_their_order() {
+        let req = json!({
+            "contents": [{
+                "role": "user",
+                "parts": [
+                    {"text": "a"},
+                    {"thought": true, "text": "skip"},
+                    {"text": "b"}
+                ]
+            }]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["messages"][0]["content"], "ab");
+    }
+
+    #[test]
+    fn a_part_with_thought_false_stays_a_plain_text_part() {
+        let req = json!({
+            "contents": [{
+                "role": "user",
+                "parts": [{"thought": false, "text": "still here"}]
+            }]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["messages"][0]["content"], "still here");
     }
 }
