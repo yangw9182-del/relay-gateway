@@ -25,10 +25,9 @@ fn content_parts_to_chat(v: &Value) -> Value {
                         parts.push(json!({"type": "text", "text": t}));
                     }
                     "input_image" => {
-                        if let Some(url) = obj
-                            .get("image_url")
-                            .and_then(|u| u.as_str().or_else(|| u.get("url").and_then(Value::as_str)))
-                        {
+                        if let Some(url) = obj.get("image_url").and_then(|u| {
+                            u.as_str().or_else(|| u.get("url").and_then(Value::as_str))
+                        }) {
                             parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
                         }
                     }
@@ -61,7 +60,11 @@ fn namespace_encoded(tools: &[Value]) -> Vec<(String, Value)> {
         if t.get("type").and_then(Value::as_str) != Some("namespace") {
             continue;
         }
-        let Some(ns) = t.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        let Some(ns) = t
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
         if let Some(inner) = t.get("tools").and_then(Value::as_array) {
@@ -79,7 +82,12 @@ fn namespace_encoded(tools: &[Value]) -> Vec<(String, Value)> {
 pub fn encoded_tool_names(body: &Value) -> HashSet<String> {
     body.get("tools")
         .and_then(Value::as_array)
-        .map(|tools| namespace_encoded(tools).into_iter().map(|(n, _)| n).collect())
+        .map(|tools| {
+            namespace_encoded(tools)
+                .into_iter()
+                .map(|(n, _)| n)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -113,6 +121,74 @@ fn chat_function_from_responses(name: &str, tl: &Value) -> Value {
     json!({"type": "function", "function": Value::Object(fn_obj)})
 }
 
+/// 把 Responses 的 `text.format` 翻成 Chat API 认的 `response_format`；不该写时返回 `None`。
+///
+/// 移植 magpie `internal/gateway/format.go` 的 `openAIFormat`（Responses 一侧，
+/// `topGet(body,"text").Get("format")`）加 `Format.chat()`。
+///
+/// Responses 客户端用 `text: {"format": {"type":"json_schema","name":…,"schema":…}}`
+/// 要求结构化输出，而 Chat API 只认
+/// `response_format: {"type":"json_schema","json_schema":{…}}` —— 不翻就等于根本
+/// 没要求 JSON，模型自由发挥。
+///
+/// 规则与 §4.276 `chat::structured_output` 同一套：
+/// - `type` 缺失、`"text"` 或其它不认的值 → 不写；
+/// - `json_object` → `{"type":"json_object"}`；
+/// - `json_schema` → 嵌套 `json_schema` 存在时用它覆盖名字 / 描述 / schema / strict，
+///   schema 缺失或 `null` 时降成 `{"type":"json_object"}`；名字空则用
+///   `"response"`（与上游 `formatName` 一致）。
+fn chat_response_format(format: Option<&Value>) -> Option<Value> {
+    let f = format?.as_object()?;
+    match f.get("type").and_then(Value::as_str)? {
+        "json_object" => Some(json!({"type": "json_object"})),
+        "json_schema" => {
+            // \u5d4c\u5957 `json_schema` \u5b58\u5728\uff08\u4e14\u4e0d\u662f null\uff09\u65f6\u5fc5\u987b\u662f\u5bf9\u8c61\uff0c\u5426\u5219\u4e0e\u4e0a\u6e38\u89e3\u7801\u5931\u8d25\u4e00\u6837\u6574\u6761\u4e0d\u52a8\u3002
+            let nested = match f.get("json_schema") {
+                None | Some(Value::Null) => None,
+                Some(Value::Object(m)) => Some(m),
+                Some(_) => return None,
+            };
+            let src = nested.unwrap_or(f);
+            let name = match src.get("name") {
+                None | Some(Value::Null) => "",
+                Some(Value::String(s)) => s.as_str(),
+                Some(_) => return None,
+            };
+            let description = match src.get("description") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(_) => return None,
+            };
+            let strict = match src.get("strict") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(b)) => Some(*b),
+                Some(_) => return None,
+            };
+            let Some(schema) = src.get("schema").filter(|v| !v.is_null()) else {
+                return Some(json!({"type": "json_object"}));
+            };
+            let mut inner = Map::new();
+            inner.insert(
+                "name".to_string(),
+                Value::String(if name.is_empty() {
+                    "response".to_string()
+                } else {
+                    name.to_string()
+                }),
+            );
+            if let Some(d) = description {
+                inner.insert("description".to_string(), Value::String(d));
+            }
+            inner.insert("schema".to_string(), schema.clone());
+            if let Some(b) = strict {
+                inner.insert("strict".to_string(), Value::Bool(b));
+            }
+            Some(json!({"type": "json_schema", "json_schema": Value::Object(inner)}))
+        }
+        _ => None,
+    }
+}
+
 /// Responses API 请求体 → OpenAI Chat Completions 请求体 + 是否流式。
 pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
     let Some(src) = v.as_object() else {
@@ -131,7 +207,12 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
         Some(Value::Array(arr)) if !arr.is_empty() => {
             let txt: String = arr
                 .iter()
-                .filter_map(|p| p.get("text").or_else(|| p.get("content")).and_then(Value::as_str).or_else(|| p.as_str()))
+                .filter_map(|p| {
+                    p.get("text")
+                        .or_else(|| p.get("content"))
+                        .and_then(Value::as_str)
+                        .or_else(|| p.as_str())
+                })
                 .collect::<Vec<_>>()
                 .join("\n");
             if !txt.trim().is_empty() {
@@ -168,10 +249,7 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
                             .and_then(Value::as_str)
                             .unwrap_or("call_1");
                         let name = obj.get("name").and_then(Value::as_str).unwrap_or("");
-                        let args = obj
-                            .get("arguments")
-                            .and_then(Value::as_str)
-                            .unwrap_or("{}");
+                        let args = obj.get("arguments").and_then(Value::as_str).unwrap_or("{}");
                         messages.push(json!({
                             "role": "assistant",
                             "content": Value::Null,
@@ -200,7 +278,8 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
                             || (kind.is_none()
                                 && (obj.contains_key("role") || obj.contains_key("content")))
                         {
-                            let mut role = obj.get("role").and_then(Value::as_str).unwrap_or("user");
+                            let mut role =
+                                obj.get("role").and_then(Value::as_str).unwrap_or("user");
                             if role == "developer" {
                                 role = "system";
                             }
@@ -259,7 +338,11 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
             _ => {}
         }
     }
-    if let Some(effort) = src.get("reasoning").and_then(|r| r.get("effort")).and_then(Value::as_str) {
+    if let Some(effort) = src
+        .get("reasoning")
+        .and_then(|r| r.get("effort"))
+        .and_then(Value::as_str)
+    {
         let e = effort.trim();
         if !e.is_empty() {
             out.insert("reasoning_effort".into(), json!(e));
@@ -280,8 +363,16 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
             out.insert(k.into(), val.clone());
         }
     }
-    if let Some(mot) = src.get("max_output_tokens").or_else(|| src.get("max_tokens")) {
+    if let Some(mot) = src
+        .get("max_output_tokens")
+        .or_else(|| src.get("max_tokens"))
+    {
         out.insert("max_tokens".into(), mot.clone());
+    }
+    // §4.277：Responses 用的是 `text.format`，Chat 用的是 `response_format`。
+    // 不翻过去，客户端要的结构化输出到上游就完全丢了。
+    if let Some(rf) = chat_response_format(src.get("text").and_then(|t| t.get("format"))) {
+        out.insert("response_format".into(), rf);
     }
     let is_stream = src.get("stream").and_then(Value::as_bool).unwrap_or(false);
     out.insert("stream".into(), Value::Bool(is_stream));
@@ -415,7 +506,10 @@ impl ResponsesStreamEncoder {
                 "content": []
             }
         });
-        out.push(frame(Some("response.output_item.added"), &item_added.to_string()));
+        out.push(frame(
+            Some("response.output_item.added"),
+            &item_added.to_string(),
+        ));
         let part_added = json!({
             "type": "response.content_part.added",
             "item_id": self.msg_item_id,
@@ -423,7 +517,10 @@ impl ResponsesStreamEncoder {
             "content_index": 0,
             "part": {"type": "output_text", "text": ""}
         });
-        out.push(frame(Some("response.content_part.added"), &part_added.to_string()));
+        out.push(frame(
+            Some("response.content_part.added"),
+            &part_added.to_string(),
+        ));
         oi
     }
 
@@ -440,7 +537,10 @@ impl ResponsesStreamEncoder {
                 "content_index": 0,
                 "text": self.text_acc,
             });
-            out.push(frame(Some("response.output_text.done"), &text_done.to_string()));
+            out.push(frame(
+                Some("response.output_text.done"),
+                &text_done.to_string(),
+            ));
             let part_done = json!({
                 "type": "response.content_part.done",
                 "item_id": self.msg_item_id,
@@ -448,7 +548,10 @@ impl ResponsesStreamEncoder {
                 "content_index": 0,
                 "part": {"type": "output_text", "text": self.text_acc},
             });
-            out.push(frame(Some("response.content_part.done"), &part_done.to_string()));
+            out.push(frame(
+                Some("response.content_part.done"),
+                &part_done.to_string(),
+            ));
             let item_done = json!({
                 "type": "response.output_item.done",
                 "output_index": oi,
@@ -460,7 +563,10 @@ impl ResponsesStreamEncoder {
                     "content": [{"type": "output_text", "text": self.text_acc}],
                 }
             });
-            out.push(frame(Some("response.output_item.done"), &item_done.to_string()));
+            out.push(frame(
+                Some("response.output_item.done"),
+                &item_done.to_string(),
+            ));
         }
     }
 
@@ -491,7 +597,10 @@ impl ResponsesStreamEncoder {
                     "output_index": t.output_index,
                     "arguments": t.args,
                 });
-                out.push(frame(Some("response.function_call_arguments.done"), &ad.to_string()));
+                out.push(frame(
+                    Some("response.function_call_arguments.done"),
+                    &ad.to_string(),
+                ));
                 let item = json!({
                     "type": "function_call",
                     "id": t.item_id,
@@ -619,7 +728,10 @@ impl StreamEncoder for ResponsesStreamEncoder {
                             "output_index": t.output_index,
                             "delta": part,
                         });
-                        out.push(frame(Some("response.function_call_arguments.delta"), &fd.to_string()));
+                        out.push(frame(
+                            Some("response.function_call_arguments.delta"),
+                            &fd.to_string(),
+                        ));
                     }
                 }
             }
@@ -695,5 +807,127 @@ mod tests {
             split_namespaced("mcp__repl__js"),
             Some(("mcp__repl".into(), "js".into()))
         );
+    }
+    #[test]
+    fn text_format_json_schema_becomes_the_chat_response_format_for_responses() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": "give json",
+            "text": {"format": {
+                "type": "json_schema",
+                "name": "answer",
+                "description": "the answer",
+                "strict": true,
+                "schema": {"type": "object", "properties": {"a": {"type": "string"}}}
+            }}
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        assert_eq!(chat["response_format"]["type"], "json_schema");
+        assert_eq!(chat["response_format"]["json_schema"]["name"], "answer");
+        assert_eq!(
+            chat["response_format"]["json_schema"]["description"],
+            "the answer"
+        );
+        assert_eq!(chat["response_format"]["json_schema"]["strict"], true);
+        assert_eq!(
+            chat["response_format"]["json_schema"]["schema"],
+            json!({"type": "object", "properties": {"a": {"type": "string"}}})
+        );
+        assert!(chat.get("text").is_none());
+    }
+
+    #[test]
+    fn a_nested_json_schema_overrides_the_flat_fields_for_responses_text_format() {
+        let req = json!({
+            "input": "hi",
+            "text": {"format": {
+                "type": "json_schema",
+                "name": "outer",
+                "schema": {"type": "object", "properties": {"outer": {"type": "string"}}},
+                "json_schema": {"name": "inner", "strict": false, "schema": {"type": "object"}}
+            }}
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        assert_eq!(chat["response_format"]["json_schema"]["name"], "inner");
+        assert_eq!(chat["response_format"]["json_schema"]["strict"], false);
+        assert_eq!(
+            chat["response_format"]["json_schema"]["schema"],
+            json!({"type": "object"})
+        );
+    }
+
+    #[test]
+    fn a_missing_or_null_schema_becomes_json_object_for_responses_text_format() {
+        for req in [
+            json!({"input": "hi", "text": {"format": {"type": "json_schema", "name": "x"}}}),
+            json!({"input": "hi", "text": {"format": {"type": "json_schema", "schema": null}}}),
+            json!({"input": "hi", "text": {"format": {"type": "json_schema", "json_schema": {"name": "x"}}}}),
+        ] {
+            let (chat, _) = request_to_chat(&req).unwrap();
+            assert_eq!(chat["response_format"], json!({"type": "json_object"}));
+        }
+    }
+
+    #[test]
+    fn a_name_of_nothing_becomes_response_for_responses_text_format() {
+        let req = json!({"input": "hi", "text": {"format": {"type": "json_schema", "schema": {"type": "object"}}}});
+        let (chat, _) = request_to_chat(&req).unwrap();
+        assert_eq!(chat["response_format"]["json_schema"]["name"], "response");
+        assert!(chat["response_format"]["json_schema"]
+            .get("description")
+            .is_none());
+        assert!(chat["response_format"]["json_schema"]
+            .get("strict")
+            .is_none());
+    }
+
+    #[test]
+    fn a_json_object_format_is_kept_and_other_types_are_dropped_for_responses() {
+        let req = json!({"input": "hi", "text": {"format": {"type": "json_object"}}});
+        let (chat, _) = request_to_chat(&req).unwrap();
+        assert_eq!(chat["response_format"], json!({"type": "json_object"}));
+        for req in [
+            json!({"input": "hi", "text": {"format": {"type": "text"}}}),
+            json!({"input": "hi", "text": {"format": {"schema": {"type": "object"}}}}),
+            json!({"input": "hi", "text": {"format": {"type": "json_schema", "name": 7, "schema": {"type": "object"}}}}),
+            json!({"input": "hi", "text": {"format": {"type": "json_schema", "strict": "yes", "schema": {"type": "object"}}}}),
+            json!({"input": "hi", "text": {"format": {"type": "json_schema", "json_schema": "x"}}}),
+            json!({"input": "hi", "text": {"format": "json_schema"}}),
+            json!({"input": "hi", "text": {}}),
+            json!({"input": "hi", "text": "json"}),
+            json!({"input": "hi"}),
+        ] {
+            let (chat, _) = request_to_chat(&req).unwrap();
+            assert!(
+                chat.get("response_format").is_none(),
+                "unexpected for {req}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_fields_beside_text_format_survive_for_responses() {
+        let req = json!({
+            "model": "gpt-5",
+            "instructions": "be brief",
+            "input": "hi",
+            "temperature": 0.2,
+            "max_output_tokens": 99,
+            "text": {"verbosity": "low", "format": {"type": "json_object"}}
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        assert_eq!(chat["model"], "gpt-5");
+        assert_eq!(
+            chat["messages"][0],
+            json!({"role": "system", "content": "be brief"})
+        );
+        assert_eq!(
+            chat["messages"][1],
+            json!({"role": "user", "content": "hi"})
+        );
+        assert_eq!(chat["temperature"], 0.2);
+        assert_eq!(chat["max_tokens"], 99);
+        assert_eq!(chat["response_format"], json!({"type": "json_object"}));
+        assert!(chat.get("text").is_none());
     }
 }
