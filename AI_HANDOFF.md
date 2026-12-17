@@ -42567,6 +42567,265 @@ rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs  RC=0（relay.rs �
 
 与最近几节的接续：§4.296 把 Lite 的 `additional_tools` 升进 `tools`，§4.297 把 Codex 的 tool search（工具 + 调用 + 结果）翻成普通函数，本节把 custom 工具（工具 + 调用 + 结果）也翻成普通函数 —— 三节合起来，Codex 在 Responses 上声明工具的**四种形状**（平铺 function、namespace、tool_search、custom）现在都会落进 Chat 的 `tools`，历史里的**五类调用/结果项**（function_call / custom_tool_call / tool_search_call 及其结果、additional_tools）也都翻成了 Chat 消息。Responses 入口的「工具面」到本节为止基本补齐；仍缺的是回复侧的 Responses 形状（namespaced 调用还原、`custom_tool_call` 输出、流式 `custom_tool_call_input` delta），它们共同卡在「本地不向 Codex 回 Responses 流」这一条上。
 
+### 4.299 Responses 翻译侧：`allowed_tools` 形式的 `tool_choice` 收窄工具名单（responses::allowed_tool_names）
+
+#### 4.299.1 本轮范围与结论
+
+Codex 的 Responses 请求偶尔把「这一轮只能用哪些工具」写在 `tool_choice` 里：
+
+```json
+"tool_choice": {"type": "allowed_tools", "mode": "required",
+                "tools": [{"type": "function", "name": "lookup"}]}
+```
+
+`type: "allowed_tools"` 是 Responses API 独有的 `tool_choice` 形状：`tools` 里的名单是这一轮**唯一允许调用**的工具，`mode` 说明是「必须调一个」（`required`）还是「可以只回文字」（`auto`）。本地翻译此前对 `tool_choice` 只认字符串与 `{"type":"function", …}` 两种（§4.281 之后的那段），其余形状一律落到 `_ => {}` 丢掉 —— 于是 `allowed_tools` 到了 Chat 上游**等于没写 `tool_choice`**，顶层 `tools` 里被客户排除的工具仍然全部可用：模型可以调用一个客户端刚刚排除掉的工具，客户端拿到一个它没允许的调用只能自己拒绝，整轮白跑。
+
+| 输入（Responses `tool_choice` + `tools`） | 旧行为 | 新行为 |
+|---|---|---|
+| `{"type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"lookup"}]}`，顶层有 `lookup` 与 `search_kb` | 两个工具都交上去；`tool_choice` 丢掉 | 只交 `lookup`；`tool_choice` 写成 `"required"` |
+| 同上但 `mode: "auto"` | 同上 | 只交名单内的；`tool_choice` 写成 `"auto"` |
+| 名单里带 `namespace`（`{"type":"function","name":"js","namespace":"mcp__repl"}`） | — | 按展平后的 `mcp__repl__js` 记账，能匹配上 `namespace` 组展平出来的工具 |
+| 名单里是 `custom`（Codex 的 exec / apply_patch） | — | 与 `function` 同等收（§4.298 已把 custom 工具当函数交上去） |
+| 名单里是 `web_search` / `file_search` 等非函数工具 | `tool_choice` 丢掉 | 忽略该项（本地不把检索类工具当函数交出去）；`tool_choice` 仍按 `mode` 写出 |
+| `mode` 是 `auto` / `required` 之外的任何值 | `tool_choice` 丢掉 | 整个名单当没写：工具全留，`tool_choice` 不写（上游会直接报 `invalid allowed_tools mode`，本地不拦，见 .8） |
+| 名单为空数组 `tools: []` | `tool_choice` 丢掉，工具全留 | 工具全被筛掉、`tools` 不写出；§4.281 连带丢掉 `tool_choice` 与 `parallel_tool_calls` |
+| 字符串 `"auto"` / `{"type":"function","name":"…"}` / 没有 `tool_choice` | 原样 | 原样，一个字节不动 |
+
+**依据**（移植 magpie `internal/gateway/responses.go`（pin `7eb2342`）`parseResponses` 里的 `tool_choice` 分支，L606–660）：
+
+```go
+switch o.Type {
+case "allowed_tools":
+    if o.Mode != "auto" && o.Mode != "required" {
+        return nil, fmt.Errorf("invalid allowed_tools mode %q", o.Mode)
+    }
+    r.ToolChoice = o.Mode
+    allowed := make(map[string]bool, len(o.Tools))
+    for _, tool := range o.Tools {
+        switch {
+        case (tool.Type == "function" || tool.Type == "custom") && tool.Name != "":
+            if tool.Namespace != "" {
+                allowed[flatName(tool.Namespace, tool.Name)] = true
+            } else {
+                allowed[tool.Name] = true
+            }
+        case strings.HasPrefix(tool.Type, "web_search"):
+            webSearch = true
+        }
+    }
+    r.WebSearch = r.WebSearch && webSearch
+    var tools []Tool
+    for _, tool := range r.Tools {
+        if allowed[tool.Name] { tools = append(tools, tool) }
+    }
+    r.Tools = tools
+    for name := range r.Namespaced {
+        if !allowed[name] { delete(r.Namespaced, name) }
+    }
+case "function":
+    if o.Name != "" { r.ToolChoice = "name:" + o.Name }
+}
+```
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/responses.rs` 新增 `allowed_tool_names`（L389）；5 个单测（L1907–1979） |
+| 接线 | 同文件 `request_to_chat`：`let allowed = src.get("tool_choice").and_then(allowed_tool_names);`（L662）→ 工具收齐后 `ct.retain(...)`（L685）→ `tool_choice` 的 `allowed_tools` 分支写成 `mode` 字符串（L708） |
+| 出口 | 一字未改（`response_from_chat` / 编码器不动） |
+| 依赖 | 无新增（`HashSet` 本来就在 `use std::collections::{BTreeMap, HashSet};` 里） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 391 → **396**）；`rustfmt --check` FMT=0；clippy 无新 warning |
+
+#### 4.299.2 契约一：`allowed_tool_names` 的判定与取名
+
+```rust
+fn allowed_tool_names(tc: &Value) -> Option<(String, HashSet<String>)> {
+    let o = tc.as_object()?;
+    if o.get("type").and_then(Value::as_str) != Some("allowed_tools") {
+        return None;
+    }
+    let mode = o.get("mode").and_then(Value::as_str).unwrap_or("");
+    if mode != "auto" && mode != "required" {
+        return None;
+    }
+    let mut names = HashSet::new();
+    if let Some(list) = o.get("tools").and_then(Value::as_array) {
+        for t in list {
+            let kind = t.get("type").and_then(Value::as_str).unwrap_or("");
+            if kind != "function" && kind != CUSTOM_TOOL {
+                continue;
+            }
+            let Some(name) = t.get("name").and_then(Value::as_str).filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            match t.get("namespace").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                Some(ns) => { names.insert(format!("{ns}__{name}")); }
+                None => { names.insert(name.to_string()); }
+            }
+        }
+    }
+    Some((mode.to_string(), names))
+}
+```
+
+1. **只有 `type: "allowed_tools"` 的**才返回 `Some`：`None` 就是「这条 `tool_choice` 与名单无关」，下游一个字节都不动 —— 字符串 `"auto"` / `"required"` / `"none"`、`{"type":"function", …}`、根本没有 `tool_choice` 的请求全走这条，与旧路径逐字节等价（第五个测试）。
+2. **`mode` 只认 `auto` 与 `required`**：上游对别的值直接 `return nil, fmt.Errorf("invalid allowed_tools mode %q", o.Mode)` 把整轮拒掉；本地不拦请求（这一层是翻译，不是校验器），把整条 `tool_choice` 当没写 —— 工具全留、`tool_choice` 不写，让上游自己去判（见 .8 的取舍）。
+3. **名单里只认 `function` 与 `custom`**：`CUSTOM_TOOL` 是 §4.298 的常量 `"custom"`。这两种正是本地会当函数交给上游的工具；`web_search*` / `file_search*` / `mcp` 之类本地不收（不写进 `tools`），就算记进名单也匹配不上任何东西，直接跳过。上游对应位置写的是 `strings.HasPrefix(tool.Type, "web_search")` 置 `webSearch` 标记（它会把检索当 Claude 的 `Search` part 处理），本地没有这个面。
+4. **空名字跳过**：`filter(|s| !s.is_empty())`。上游 `(tool.Type == "function" || tool.Type == "custom") && tool.Name != ""` 同一条；空名字永远匹配不到工具，记进去只会浪费一次 `HashSet` 查找。
+5. **带 `namespace` 的名字先展平**：`format!("{ns}__{name}")` 与 `namespace_encoded`（L79）把 `type: "namespace"` 组里的工具展平成 `<ns>__<inner>` 的口径一致 —— 名单里写的是 `{namespace: "mcp__repl", name: "js"}`，本地 `tools` 里那个工具叫 `mcp__repl__js`，不展平就对不上（第二个测试）。
+6. **`HashSet` 而不是 `Vec`**：名单只用于「这个名字在不在里面」，`retain` 要对每个工具各查一次；上游用的也是 `map[string]bool`。工具的先后顺序由 `ct` 自己的顺序决定（即请求里 `tools` 的写法顺序），不是名单顺序。
+
+#### 4.299.3 契约二：`request_to_chat` 里的三处接线
+
+```rust
+    // §4.299：`allowed_tools` 这种 `tool_choice` 同时是工具名单。
+    let allowed = src.get("tool_choice").and_then(allowed_tool_names);
+    let mut ct = Vec::new();
+    for tl in tools { … }
+    for (enc_name, inner) in namespace_encoded(tools) { … }
+    for lt in &lifted_tools { push_lifted_tool(&mut ct, lt); }
+    if let Some((_, names)) = &allowed {
+        // §4.299：名单之外的调用不给模型看。顺序仍是 `tools` 里写的顺序。
+        ct.retain(|t| {
+            t.get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .is_some_and(|n| names.contains(n))
+        });
+    }
+    if !ct.is_empty() {
+        out.insert("tools".into(), Value::Array(ct));
+        has_tools = true;
+    }
+```
+
+```rust
+                Value::Object(o) => {
+                    if o.get("type").and_then(Value::as_str) == Some("allowed_tools") {
+                        // §4.299：名单对应的 `tool_choice` 就是它的 `mode`。
+                        if let Some((mode, _)) = &allowed {
+                            out.insert("tool_choice".into(), json!(mode));
+                        }
+                    } else if o.get("type").and_then(Value::as_str) == Some("function") {
+                        … 原样 …
+                    }
+                }
+```
+
+1. **`allowed` 只算一次**：放在工具收集循环之前（L662），`allowed_tool_names` 内部要遍历名单并建 `HashSet`，没必要收集完再算。
+2. **`retain` 放在所有工具来源之后**：`ct` 的填充有四个来源 —— 顶层 `function` / `custom`（L616–628）、`namespace` 展平（L629–631）、`additional_tools` 升上来的 Lite 工具（L632–634）、以及 §4.297 的 `tool_search` 本身。只筛「顶层声明的工具」会漏掉后三种；放在 `if !ct.is_empty()` 之前一次筛干净，顺序与上游「先把 `r.Tools` 全部攒好、再按 `allowed` 过滤」一致。
+3. **`retain` 用 `function.name` 取名字**：`ct` 里每项都已经是 `{"type":"function","function":{"name":…}}` 这个形状（`push_unique_tool` / `push_lifted_tool` / `chat_function_from_responses` 的产物），所以取名字只有一条路径；取不到名字的项 `is_some_and` 为 false，被筛掉（理论上不会出现）。
+4. **`tool_choice` 写成 `mode` 字符串**：Chat 只有一个工具时必须用 `{"type":"function","function":{"name":…}}` 才叫「强制调它」，而 `allowed_tools` 的 `mode: "required"` 语义是「必须调其中一个」，正好等于 Chat 的 `"required"`；`"auto"` 同理。名单已经收窄到 Chat 能看见的那几个工具，所以不需要枚举。
+5. **`allowed` 为 `None` 时两条 `if let` 都不进**：`retain` 不执行、`tool_choice` 的 `allowed_tools` 分支也不执行 —— 走的是原来的 `else if type == "function"` 或 `_ => {}`，与 §4.281 之后的旧路径逐字节相同。
+6. **名单筛空 → `has_tools` 保持 false**：`ct` 空则 `tools` 不写出（`if !ct.is_empty()`），§4.281 那条 `if has_tools` 的守卫连带不写 `tool_choice` 与 `parallel_tool_calls` —— 第四个测试钉的就是这条：一个允许名单为空的请求，最后不带 `tools`、不带 `tool_choice`、不带 `parallel_tool_calls`。
+
+#### 4.299.4 与同族函数关系表
+
+| 函数 | 位置 | 方向 | 做什么 |
+|---|---|---|---|
+| `responses::namespace_encoded` | responses.rs L79 | 请求侧 | 把 `type: "namespace"` 组展平成 `<ns>__<inner>`；本节的名单取名与它同一口径 |
+| `responses::chat_function_from_responses` | responses.rs L290 | 请求侧 | 单个工具 → Chat 的 `{type:function, function:{…}}`；本章名单里的 `function` / `custom` 都走它 |
+| `responses::push_unique_tool` | responses.rs L169 | 请求侧 | 按函数名去重后推进 `ct`；本节 `retain` 之后仍然保持它定的顺序 |
+| `responses::push_lifted_tool` | responses.rs L140 | 请求侧 | §4.296 Lite `additional_tools` 与 §4.297 检索找到的工具升进 `ct`；本节的筛选在它之后 |
+| **`responses::allowed_tool_names`（本节）** | **responses.rs L389** | **请求侧** | **`tool_choice.allowed_tools` → (`mode`, 允许的名字集合)** |
+| `chat::without_empty_tools`（§4.281） | chat.rs L1408 | 请求侧（Chat 路由） | 没有 `tools` 时丢掉 `tool_choice` 与 `parallel_tool_calls`；本节筛空时靠它收尾 |
+| `chat::openai_tool_choice` / `anthropic_tool_choice` | chat.rs L199 / L184 | 出口侧 | 把 Chat 形状的 `tool_choice` 翻成各线协议的写法；本节产物就是 Chat 字符串，不经它们 |
+
+**为什么不放在 `chat::without_empty_tools` 里**：那个函数只判「有没有工具」，不看名单；它挂在 `Wire::Chat` 分支（relay.rs L636）与 `normalize_translated_payload` 里，拿到的是**已经是 Chat 形状**的请求 —— 而 `allowed_tools` 是 Responses 专有的 `tool_choice` 形状，翻译成 Chat 之后那份名单已经不存在了（`tool_choice` 早被写成字符串或被丢掉）。所以必须在 `request_to_chat` 里、在 `tool_choice` 被改写之前处理。
+
+**为什么不复用 `encoded_tool_names`**：`encoded_tool_names`（L104）返回的是「这个请求里存在哪些展平后的工具名」，用于回复侧判断一个调用该不该拆回 `namespace`；它读的是 `tools` 数组本身。本节要读的是 `tool_choice.tools` 名单 —— 两个数组不同源、用途也不同（一个是「存在」、一个是「允许」），合并只会让两边都多出分支。
+
+#### 4.299.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 只认 `type: "allowed_tools"` | 其余形状返回 `None` | 字符串与 `type:function` 两条旧路径必须逐字节不变 |
+| `mode` 只认 `auto` / `required` | 别的值当没写 | 上游会拒整轮；本地是翻译层，不替客户端校验，见 .8 |
+| `function` 与 `custom` 都收 | `kind != "function" && kind != CUSTOM_TOOL` 跳过 | §4.298 之后 custom 也是当函数交上去的 |
+| 带 `namespace` 先展平 | `format!("{ns}__{name}")` | 与 `namespace_encoded` 的口径一致，否则对不上 |
+| 检索类工具忽略 | 只收两种 kind | 本地不把 `web_search` / `file_search` 当函数交出去 |
+| 筛选在所有来源之后 | `retain` 放在 `if !ct.is_empty()` 之前 | `namespace` 展平与 `lifted_tools` 也是工具来源 |
+| 筛空则不写 `tools` | 沿用 `if !ct.is_empty()` | §4.281 的守卫会连带丢掉 `tool_choice` 与 `parallel_tool_calls` |
+| `tool_choice` 写 `mode` 字符串 | `json!(mode)` | Chat 的 `auto` / `required` 与 `mode` 语义同一 |
+
+#### 4.299.6 接入点与出口分发
+
+```text
+relay_any (relay.rs L944)
+  └─ … 请求进入，Wire::Responses
+       ├─ normalize_wire_payload → other =>
+       │    └─ normalize_translated_payload (L757)
+       │         └─ Wire::Responses 分支 (L766)
+       │              └─ responses::request_to_chat (L430)
+       │                   ├─ L662  §4.299 allowed_tool_names → allowed      ← 本节
+       │                   ├─ L616–634 收工具（function / custom / tool_search / namespace / lifted）
+       │                   ├─ L685  §4.299 ct.retain(名单)                    ← 本节
+       │                   ├─ L635–638  if !ct.is_empty() → tools / has_tools
+       │                   ├─ L644–667  tool_choice（allowed_tools → mode）   ← 本节
+       │                   └─ L679–683  parallel_tool_calls（has_tools 守卫）
+       └─ 之后照旧：nameless_calls_out / tool_pairs_out / object_roots / … → 上游
+```
+
+**覆盖范围**：
+
+| 路径 | 是否覆盖 | 说明 |
+|---|---|---|
+| Responses 请求 → Chat 上游（非流式） | ✅ | `request_to_chat` 是两条流式/非流式共用的唯一入口 |
+| Responses 请求 → Chat 上游（流式） | ✅ | 同上；`request_to_chat` 返回的 `bool` 只是「要不要流」 |
+| Codex 带 `allowed_tools` 的窄化轮 | ✅ | 名单收窄 + `mode` 保留 |
+| `tool_choice` 为字符串 / `type:function` / 缺失 | ✅（等价） | `allowed_tool_names` 返回 `None`，旧路径逐字节不变 |
+| Chat 路由直连（`Wire::Chat`） | — | 不走 `request_to_chat`；Chat 自己的 `tool_choice` 是标准形状，没有 `allowed_tools` |
+| Anthropic / Gemini / Completions 入口 | — | 各自的转换函数里没有 `allowed_tools` 概念 |
+| codearts-cli | — | 不经 Responses 翻译 |
+
+**为什么 `tool_choice` 的改写放在 `if has_tools` 里面**：`allowed_tools` 的请求若名单把工具筛空，写一个 `tool_choice: "required"` 而没有任何工具，OpenAI 会直接 400 —— 这与 §4.281 的既有规则同因。放在 `has_tools` 守卫内部，空名单的请求自动落到「不带 `tool_choice`」，不需要再判一次。
+
+#### 4.299.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0
+cargo test --workspace                                         RC=0
+    gw-api 99 / gw-cli 4 / gw-core 34 / gw-protocol 396（391 + 5）/ gw-runtime 146
+cargo clippy -p gw-protocol -p gw-api --all-targets            无新 warning
+rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs  FMT=0
+```
+
+`responses.rs` 的 5 个新测（`mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `an_allowed_tools_choice_keeps_only_the_tools_it_names`（L1907） | 顶层两个工具、名单只要 `lookup` → `tools` 里只剩 `lookup`；`tool_choice` 写成 `"required"`；`parallel_tool_calls` 保留 |
+| `an_allowed_tools_name_is_flattened_for_a_namespace`（L1932） | 名单写 `{namespace:"mcp__repl", name:"js"}` → 匹配上展平后的 `mcp__repl__js`；`tool_choice` 为 `"auto"` |
+| `an_allowed_tools_choice_with_an_unknown_mode_is_left_out`（L1947） | `mode: "none"` → 两个工具都留、`tool_choice` 不写 |
+| `an_allowed_tools_choice_that_allows_nothing_leaves_no_tools`（L1964） | 空名单 → 无 `tools`、无 `tool_choice`、无 `parallel_tool_calls` |
+| `a_plain_tool_choice_keeps_every_offered_tool`（L1979） | 字符串 `"auto"` → 两个工具都留、`tool_choice` 原样 |
+
+改动文件清单（1 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/responses.rs` | LF | **75129 → 81467 B / 1843 → 1994 行 / 0 CRLF**：`allowed_tool_names`（L389）、`request_to_chat` 三处接线（L662 / L685 / L708）、5 个新测（L1907–1979）；已 rustfmt |
+
+`relay.rs` 本轮一个字节未改（接线在 `normalize_translated_payload` 的 `Wire::Responses` 分支里，早已存在）。
+
+#### 4.299.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（四条）：
+
+1. **不是 `allowed_tools` 的 `tool_choice` 一个字节不动**：`allowed_tool_names` 第一行就判 `type`，返回 `None` 后 `retain` 与 `allowed_tools` 分支都不进；字符串 `"auto"` / `{"type":"function"}` 走的是原有分支（第五个测试）。
+2. **没有 `tool_choice` 的请求一个字节不动**：`src.get("tool_choice")` 为 `None` → `allowed` 为 `None` → 工具全留、`tool_choice` 那整段 `if let Some(tc)` 不进。
+3. **名单里的名字不改工具本身**：`retain` 只做取舍，工具对象（`parameters` / `description` / `strict`）一字未动；被保留的工具在 `tools` 数组里的相对顺序也不变。
+4. **其它路径不受影响**：`response_from_chat` 与全部三个流式编码器未改；Chat 路由的 `without_empty_tools`、Anthropic / Gemini / Completions 的转换函数、§4.281–§4.298 的所有挂点均未动。
+
+**已知取舍**（四项）：
+
+- **`mode` 非法时本地不拒请求**：上游 `parseResponses` 直接 `return nil, fmt.Errorf("invalid allowed_tools mode %q", …)`，把整轮挡在翻译之前。本地是「翻译层不校验」的既有口径（`request_to_chat` 只在请求体不是对象时返回 `Err`），所以把非法 `mode` 当「这条 `tool_choice` 没写」：工具全留、`tool_choice` 不写，让上游按自己的规则判。结果是一个上游本来会 400 的请求会被翻译后正常发出去 —— 这意味着「客户端写错了也得自己发现」，而不是靠本地回 400 提醒它。**代价**：这类请求的错误信息会来自 Chat 上游而不是本地，排查时少一层线索；换来的是一条 `tool_choice` 写错不会让整轮在翻译层就失败。
+- **`web_search` 名单项被忽略而不是收紧检索**：上游借 `webSearch` 标记决定「这轮要不要真的执行检索」，本地把检索类工具整类不交给上游（`tools` 里根本没有它们），所以名单里出现 `web_search` 时既不能收窄也不能保留 —— 忽略是最小偏离。**实际影响**：一个「只允许 web_search」的 `allowed_tools` 请求会被筛成空工具列表（`has_tools` 为 false，`tool_choice` 丢掉），与「这轮要求必须检索但本地不提供服务」的语义基本一致。
+- **`HashSet` 是无序的**：名单的顺序不参与任何输出，输出顺序永远是请求 `tools` 的写法顺序。上游也是 `map[string]bool`，但它后面还有一步 `for name := range r.Namespaced`（删掉不在名单里的 namespace 条目）依赖 Go 的 map 迭代 —— 本地没有 `Namespaced` 这一层（展开后的工具直接进 `ct`），那一步在本地等价于已经包含在 `retain` 里。**这一条是本地比上游更确定的地方**：同名工具被两次声明时，本地按 §4.298 的「先到者胜」稳定保留，而上游那一步的先后取决于 map 遍历顺序。
+- **`custom` 工具不做 `parameters` 校验**：名单里的 `custom` 只看 `name`，不看它有没有 `format` / `description`；§4.298 的 `custom_schema()` 会给它补一个只收 `input` 的 schema。若名单里写了一个顶层 `tools` 里不存在的 custom 名字，`retain` 后自然匹配不上，与 `function` 同名时的行为一致。
+
+与最近几节的接续：§4.296 把 Lite 的 `additional_tools` 升进 `tools`、§4.297 把检索工具与调用翻成普通函数、§4.298 把 custom 工具当函数交上去 —— 这三节都在**扩充**本地能交给上游的工具集合；本节是这条线上第一个**收窄**的动作，且它收窄的判据直接来自客户端的 `tool_choice`，而不是本地对供应商的猜测。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
