@@ -9,6 +9,109 @@ use crate::chat::{first_choice, make_id, text_of, thinking_of};
 use crate::sse::{frame, SseEvent};
 use crate::StreamEncoder;
 
+/// §4.305：按文件名后缀推 MIME（移植 Go `mime.TypeByExtension` 的常用内置表；
+/// 未知后缀返回 `None`，调用方退回 `application/octet-stream`）。
+fn file_media_type(name: &str) -> Option<&'static str> {
+    let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
+    match ext.as_str() {
+        "avif" => Some("image/avif"),
+        "bmp" => Some("image/bmp"),
+        "css" => Some("text/css"),
+        "csv" => Some("text/csv"),
+        "doc" => Some("application/msword"),
+        "docx" => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        "gif" => Some("image/gif"),
+        "gz" => Some("application/gzip"),
+        "htm" | "html" => Some("text/html"),
+        "ico" => Some("image/vnd.microsoft.icon"),
+        "jpeg" | "jpg" => Some("image/jpeg"),
+        "js" | "mjs" => Some("text/javascript"),
+        "json" => Some("application/json"),
+        "md" => Some("text/markdown"),
+        "mp3" => Some("audio/mpeg"),
+        "mp4" => Some("video/mp4"),
+        "pdf" => Some("application/pdf"),
+        "png" => Some("image/png"),
+        "ppt" => Some("application/vnd.ms-powerpoint"),
+        "pptx" => Some("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+        "svg" => Some("image/svg+xml"),
+        "tar" => Some("application/x-tar"),
+        "tif" | "tiff" => Some("image/tiff"),
+        "txt" => Some("text/plain"),
+        "wasm" => Some("application/wasm"),
+        "wav" => Some("audio/wav"),
+        "webp" => Some("image/webp"),
+        "xls" => Some("application/vnd.ms-excel"),
+        "xlsx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        "xml" => Some("text/xml"),
+        "zip" => Some("application/zip"),
+        _ => None,
+    }
+}
+
+/// §4.305：把 Responses 的 `input_file`（`file_data` / `file_id` / `filename`）折成
+/// Chat 能收的一条 `[attachment …]` 文字（移植上游 `chatFile` + `attachmentText`：
+/// Chat 上游对文件支持不齐，`buildChat` 的 `case File` 只告诉模型有这么一个附件）。
+///
+/// 规则照上游 `chatFile`：`data:` URL 取其媒体类型（去 `;base64`，空则退
+/// `application/octet-stream`）；裸 base64 用文件名后缀推类型、推不出退
+/// `application/octet-stream`；只有 `file_id` 时带上 id（`[attachment <类型>: <id>]`）。
+/// 三者都没有返回 `None`（整项丢掉）。视频面本地没有，不单独处理。
+fn chat_attachment(data: &str, id: &str, name: &str) -> Option<String> {
+    let by_name = file_media_type(name);
+    if let Some(rest) = data.strip_prefix("data:") {
+        if let Some((meta, body)) = rest.split_once(',') {
+            if !body.is_empty() {
+                let mt = meta.strip_suffix(";base64").unwrap_or(meta);
+                let mt = if mt.is_empty() {
+                    "application/octet-stream"
+                } else {
+                    mt
+                };
+                return Some(format!("[attachment {mt}]"));
+            }
+        }
+    } else if !data.is_empty() {
+        let mt = by_name.unwrap_or("application/octet-stream");
+        return Some(format!("[attachment {mt}]"));
+    }
+    if !id.is_empty() {
+        let mt = by_name.unwrap_or("application/octet-stream");
+        return Some(format!("[attachment {mt}: {id}]"));
+    }
+    None
+}
+
+/// §4.305：一个 `input_file` 部件（或独立输入项）里的三段文字字段：
+/// `file_data` / `file_url` / 嵌套 `file.file_data`、`file_id` / `file.file_id`、
+/// `filename` / `file.filename`（上游 `responsesParts` 与 `rItem` 的取法）。
+/// `allow_file_url` 对应上游 `responsesParts` 的 `cmp.Or(it.FileData, it.FileURL, …)`；
+/// 独立的 `input_file` 项上游 `rItem` 只解码 `file_data`（不看 `file_url`），传 `false`。
+fn input_file_fields(obj: &Map<String, Value>, allow_file_url: bool) -> (String, String, String) {
+    let s = |o: &Map<String, Value>, k: &str| {
+        o.get(k).and_then(Value::as_str).unwrap_or("").to_string()
+    };
+    let nested = obj.get("file").and_then(Value::as_object);
+    let pick = |k: &str| -> String {
+        let flat = s(obj, k);
+        if !flat.is_empty() {
+            return flat;
+        }
+        nested.map(|n| s(n, k)).unwrap_or_default()
+    };
+    let data = {
+        let d = pick("file_data");
+        if !d.is_empty() {
+            d
+        } else if allow_file_url {
+            s(obj, "file_url")
+        } else {
+            String::new()
+        }
+    };
+    (data, pick("file_id"), pick("filename"))
+}
+
 fn content_parts_to_chat(v: &Value) -> Value {
     let Some(arr) = v.as_array() else {
         return v.clone();
@@ -29,6 +132,15 @@ fn content_parts_to_chat(v: &Value) -> Value {
                             u.as_str().or_else(|| u.get("url").and_then(Value::as_str))
                         }) {
                             parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
+                        }
+                    }
+                    "input_file" => {
+                        // §4.305：content 里的 `input_file` 部件折成文字 part（上游
+                        // `responsesParts` L1251–1264 → `chatFile` → `attachmentText`）。
+                        // 既没数据也没 id 的部件整条丢掉。
+                        let (data, id, name) = input_file_fields(obj, true);
+                        if let Some(t) = chat_attachment(&data, &id, &name) {
+                            parts.push(json!({"type": "text", "text": t}));
                         }
                     }
                     _ => parts.push(item.clone()),
@@ -752,6 +864,17 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
                             } else {
                                 pending_reasoning.push_str(&text);
                             }
+                        }
+                    }
+                    Some("input_file") => {
+                        // §4.305：独立的 `input_file` 输入项（Codex 把 PDF 直接丢进
+                        // `input[]`，上游 #5452）。`file_data` / `file_id` / `filename`
+                        // 平铺在项上；有内容就折成一条 `role:"user"` 的文字回合
+                        // （上游 `readResponsesFor` L401–411 → `chatFile` → 一个 user
+                        // Message），没有内容整项丢掉。视频面本地没有。
+                        let (data, id, name) = input_file_fields(obj, false);
+                        if let Some(t) = chat_attachment(&data, &id, &name) {
+                            messages.push(json!({"role": "user", "content": t}));
                         }
                     }
                     Some("configuration_update") => {
@@ -2739,5 +2862,130 @@ mod tests {
             }
         }
         assert!(!all.contains("reasoning"));
+    }
+
+    #[test]
+    fn an_input_file_part_in_a_message_becomes_an_attachment_text() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "read this"},
+                    {"type": "input_file", "filename": "a.pdf", "file_data": "data:application/pdf;base64,AAA"}
+                ]
+            }]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["content"], "read this[attachment application/pdf]");
+    }
+
+    #[test]
+    fn a_bare_base64_input_file_uses_the_filename_extension() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_file", "filename": "shot.PNG", "file_data": "AAAA"}
+                ]
+            }]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["content"], "[attachment image/png]");
+    }
+
+    #[test]
+    fn a_file_id_only_input_file_keeps_the_id() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_file", "file_id": "file-123", "filename": "report.pdf"}
+                ]
+            }]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["content"], "[attachment application/pdf: file-123]");
+    }
+
+    #[test]
+    fn a_nested_file_object_in_an_input_file_part_is_read() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_file",
+                     "file": {"file_data": "data:text/plain;base64,QQ==", "filename": "n.txt"}}
+                ]
+            }]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["content"], "[attachment text/plain]");
+    }
+
+    #[test]
+    fn an_input_file_part_with_no_data_or_id_adds_nothing() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "hi"},
+                    {"type": "input_file", "filename": "empty.pdf"}
+                ]
+            }]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["content"], "hi");
+    }
+
+    #[test]
+    fn a_standalone_input_file_item_becomes_a_user_attachment_turn() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "input_file", "filename": "document.pdf", "file_data": "data:application/pdf;base64,AAA"}
+            ]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0], json!({"role": "user", "content": "hi"}));
+        assert_eq!(
+            msgs[1],
+            json!({"role": "user", "content": "[attachment application/pdf]"})
+        );
+    }
+
+    #[test]
+    fn a_request_without_input_file_is_untouched_by_the_file_rule() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+                {"type": "message", "role": "assistant", "content": "hello"}
+            ]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0], json!({"role": "user", "content": "hi"}));
+        assert_eq!(msgs[1], json!({"role": "assistant", "content": "hello"}));
     }
 }
