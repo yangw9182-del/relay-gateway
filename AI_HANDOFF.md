@@ -38725,6 +38725,175 @@ rustfmt --edition 2021 --check responses.rs chat.rs gemini.rs  FMT=0
 
 与最近几节的接续：§4.277 翻 `text.format`、§4.278 读 `agent_message`、本节清「无工具旁的 `tool_choice`/`parallel_tool_calls`」—— 三节都在 **Responses 入口**；§4.280 在 Responses 出口。入口侧这一串补齐后，`responses::request_to_chat` 对「Codex compaction 形状」的翻译已与 Chat 原生路径的 §4.258 对齐。
 
+### 4.282 Anthropic Messages 入口：带 `thread` 的请求在路由前按 Anthropic 口径回 400 `thread_unsupported_request`（relay.rs::names_thread / thread_unsupported）
+
+#### 4.282.1 本轮范围与结论
+
+Claude Code 的 **Message Threads**（beta `message-threads-2026-08-12`）把一个会话命名为一个 `thread`：首轮在请求顶层带 `{"type":"create"}`，之后的轮带 `{"type":"continue","previous_message_id":…}`，而 **continue 只带那条消息之后的内容** —— 更早的历史、system prompt、tools 都由服务端「记住」的那份 thread 补上。本地网关不保存 thread，每个请求独立路由，常常路由到从没见过首轮的另一个上游账号：continue 被当成「对话刚开始」的一轮来答。移植 magpie `internal/gateway/message_threads.go`（pin `7eb2342`，2061 B）的做法：
+
+| 输入（Anthropic Messages） | 旧行为 | 新行为 |
+|---|---|---|
+| 顶层 `thread: {"type":"create"}` | 透传给上游（被当成未知字段或 400，无法预料） | 路由前 400 `thread_unsupported_request` |
+| 顶层 `thread: {"type":"continue",…}` | 透传给上游 → 只看最后一轮、像对话刚开 | 路由前 400 `thread_unsupported_request` |
+| 顶层 `thread` 是任何非 null 值（字符串/数字/数组…） | 透传 | 同上 400 |
+| 没有 `thread` 键 / `thread: null` | 旧路径 | **逐字节等价旧路径** |
+| 非 `Wire::Anthropic`（Chat/Responses/Gemini/Completions）带同名 `thread` | 旧路径 | **不处理**，旧路径 |
+
+**上游注释原文**（`message_threads.go`）：「Claude Code's Message Threads (the message-threads-2026-08-12 beta): a turn names a thread, `{"type":"create"}` on its first and `{"type":"continue","previous_message_id":…}` after, and a continue carries only what came after that message, leaving the earlier history, the system prompt and the tools to the server. magpie keeps no thread: it routes each request on its own, often to an upstream that never saw the first, and a continue it passed on reached the model as the latest turn alone, which answered as if the conversation had just begun (#2480, zane668; Vincentzyx's 50,381 input tokens one turn and 2,034 the next). So a request that names a thread is refused before it is routed, as Anthropic refuses one a thread can't serve: HTTP 400 with error.details.error_code thread_unsupported_request. Claude Code (2.1.316, its tether's "unsupported_request") then sends the same turn again stateless, with the whole history, system and tools, and keeps that thread stateless on that model for the rest of the session」。
+
+**为什么是 400 而不是自己实现 thread**：本地没有 thread 存储，也没有跨请求的历史裁剪状态；客户端本来就带着整段历史（它是在知道上游拒绝后改发无状态请求的），网关只需要**告诉它这个上游不服务 thread**。拒绝由 Anthropic 自己的错误码驱动客户端自动重试，不需要客户端升级逻辑。
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-api/src/relay.rs`：`names_thread(&Value) -> bool`、`thread_unsupported_body() -> Value`、`thread_unsupported() -> Response` 三个函数 + 入口护栏 + 1 个单测 |
+| 挂点 | `relay_any` 的 `raw_val` JSON 解析之后、`model_locked` / `normalize_wire_payload` 之前（L939–945） |
+| 其它层 | **一行未改**：`gw-protocol` 的 `anthropic.rs` 不看 `thread`；`Wire::error_body` 无 `details`，故不走 `wire_error` |
+| 依赖 | 无新增（无新 crate、无 Cargo.toml/lock 改动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-api 55 → **56**）；`rustfmt --check` 对 `chat.rs`/`responses.rs`/`gemini.rs` FMT=0；clippy 对新函数零命中 |
+
+**与上游挂点的差异**：上游在 `handle` 里做完 `requestModel` 之后、路由之前判 `from == provider.Anthropic && namesThread(body)` 并 `refuseThread(w)`；本地在 `relay_any` 解析完 JSON 之后、**`normalize_wire_payload` 翻译之前**就判 —— 因为本地所有协议入口都先过这一个 `relay_any`，放在翻译前意味着带 `thread` 的 Anthropic 请求连翻译都不做，避免先翻译出一份 Chat 体再丢弃。
+
+#### 4.282.2 契约一：`names_thread`
+
+```rust
+/// §4.282：请求体顶层有没有一个非 null 的 `thread`（迁移 magpie `message_threads.go` 的
+/// `namesThread`：任何类型都算，create 与 continue 一样）。
+fn names_thread(payload: &Value) -> bool {
+    payload.get("thread").is_some_and(|t| !t.is_null())
+}
+```
+
+1. 只看**顶层**：`Value::Object` 才有 `.get("thread")`；`payload` 是数组、字符串、数字、布尔、null 时 `.get` 走 serde_json 的 `Value::get(&str)` → 返回 `None` → `false`（与上游 `topGet(body,"thread")` 只认顶层对象一致）。
+2. 值是 **任何非 null**：对象（`create` / `continue`）、字符串、数字、数组、布尔都算。上游 `Type != gjson.Null` 正是这个口径 —— 不需要认得 `type` 字段，因为客户端发什么形状的 thread 都在要求服务端记住它。
+3. `thread: null` 不算：gjson 对 `{"thread":null}` 的 `Type` 就是 `Null`，本地用 `!t.is_null()` 精确对齐。
+4. 缺键不算；只有 `thread` 之外其它键的对象不算。
+5. 纯函数，无副作用、无状态、不分配（只读一个键）。
+
+#### 4.282.3 契约二：`thread_unsupported_body` / `thread_unsupported` 与入口护栏
+
+```rust
+fn thread_unsupported_body() -> Value {
+    json!({
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": "Message Threads are not supported by this gateway; send the full conversation without thread.",
+            "details": {"error_code": "thread_unsupported_request"},
+        }
+    })
+}
+
+fn thread_unsupported() -> Response {
+    (StatusCode::BAD_REQUEST, axum::Json(thread_unsupported_body())).into_response()
+}
+```
+
+入口护栏（`relay_any` 内 L939–945）：
+
+```rust
+    if wire == Wire::Anthropic && names_thread(&raw_val) {
+        return thread_unsupported();
+    }
+    let locked_model = model_locked(headers, &raw_val);
+```
+
+1. **错误体逐键对齐上游 `refuseThread`**：`type: "error"`（Anthropic 顶层信封）、`error.type: "invalid_request_error"`、`error.message` 是上游原文、`error.details.error_code: "thread_unsupported_request"`（上游常量 `threadUnsupportedCode`）。
+2. **为什么不走 `wire_error(Wire::Anthropic, …)`**：`gw_protocol::Wire::error_body` 的 Anthropic 分支只产 `{"type":"error","error":{"type":…,"message":…}}` —— **没有 `details`**。Claude Code 靠 `error.details.error_code == "thread_unsupported_request"` 识别「此上游不服务 thread，改发无状态整段历史」，缺了它客户端只会把 400 当普通错误、整轮失败。所以这里直接构造带 `details` 的 JSON 体，`(StatusCode::BAD_REQUEST, axum::Json(...)).into_response()`。
+3. **`thread_unsupported_body` 单独拆出**只为单测可读 JSON（`Response` 在单测里拿不到 body）；`thread_unsupported` 是生产路径的一行封装。这与上游无对应拆分，纯本地测试便利。
+4. **包装返回 `Response`**：`axum::Json` 自动设 `content-type: application/json`，状态码 `400 Bad Request`。
+5. **函数可见性**：`fn`（模块私有），单测在 `relay.rs` 的 `mod tests` 内 `use super::{… names_thread, thread_unsupported_body}` —— 不外泄成 `pub`。
+
+#### 4.282.4 与同族函数关系表
+
+| 函数/路径 | 位置 | 分工 | 与本节的关系 |
+|---|---|---|---|
+| `relay_any`（入口统一） | `relay.rs` L875 | 所有五种线协议的请求都过它 | 本节护栏只在 `wire == Wire::Anthropic` 分支起作用 |
+| `normalize_wire_payload` | `relay.rs` L460 | 把响应体翻成 Chat 形状 | 护栏在它**之前**，带 `thread` 的 Anthropic 请求不进翻译 |
+| `gate_request` / `take_body_room` / `bodyfix::text_body` / `base64fix::std_base64_body` | `relay.rs` L862–937 | 鉴权/配额/体大小/编码修复/JSON 解析 | 护栏在它们之后：坏 JSON、超大体积、非法编码仍先走既有 400/503 |
+| `model_locked` | `relay.rs` L470 | 请求指定模型时是否锁号 | 护栏在它之前：被拒请求不进入选号/锁号判定 |
+| `wire_error` / `Wire::error_body` | `relay.rs` L4233 / `gw-protocol/src/lib.rs` | 通用错误体（无 `details`） | 本节**不用**它（见 .3 第 2 条），其它 400 仍用它 |
+| `anthropic::request_to_chat` | `crates/gw-protocol/src/anthropic.rs` | Anthropic → Chat 翻译 | 不看 `thread`（0 命中）；被本节护栏挡在前面 |
+| 上游 `namesThread` / `refuseThread` | magpie `message_threads.go` | 同名同义 | 直移植；上游 `handle` 里判 `from == provider.Anthropic && namesThread(body)` |
+
+**为什么不是在 `anthropic.rs` 里拒**：`request_to_chat` 返回 `Result<Value, String>`，调用方（`normalize_wire_payload` 的 `Wire::Anthropic` 分支）只会把它包成通用 `wire_error(..., "invalid_request_error", msg)` → 没有 `details.error_code`。要带自定义错误体只能在 `relay.rs` 层返回 `Response`，所以护栏和错误体都在 `relay.rs`。
+
+**为什么不是在 `relay_any` 最早处（`gate_request` 前）**：那时还没解析 JSON（体要先过 `bodyfix` + `base64fix` 才是合法 JSON）；且非法 JSON 应先得到既有的「请求体不是合法 JSON」错误，而不是被误认成 thread 请求。上游同样是在读体并解析模型之后才判。
+
+#### 4.282.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 只在 `wire == Wire::Anthropic` 判 | 其它协议即使有 `thread` 也不管 | 上游只在 Anthropic 入口拒；Chat/Responses 的同名字段语义不同（如 OpenAI 的 `thread` 概念属 Assistants API，此处不在线协议体里约定） |
+| `thread` 任何非 null 值都拒 | `is_some_and(|t| !t.is_null())` | 上游 `Type != gjson.Null`；客户端无论 create/continue/字符串都表示「依赖服务端 store」 |
+| 不看 `thread.type` | 不做 `create`/`continue` 分派 | 两种都要靠服务端保存，本地都不保存，同样拒；也免于「未知 type」漏放 |
+| 不读 `anthropic-beta` 头 | 头里即便声明了 `message-threads-…` beta，只要体里没有 `thread` 就不拒 | 上游 `namesThread(body)` 只看体；无 `thread` 的请求作用域本就无状态，透传无害 |
+| 不写 unfit 记忆 | 每次都拒 | 本地无需要「下次不再发」的 provider 状态；Claude Code 收到该错误码自己会改发无状态请求 |
+| 不把 `thread` 从体里删掉再透传 | 直接拒，不「修」体 | 删掉 `thread` 后的 continue 仍只有最后一轮内容，缺历史/system/tools，修不了 |
+| 不实现 thread 存储 | —— | 网关逐请求路由、多账号轮换，无法保证 continue 落到同一账号；存了也是错的 |
+
+#### 4.282.6 接入点与出口分发
+
+```text
+/v1/messages ──► relay::messages ──► relay_any(..., Wire::Anthropic, ...)
+                                          │
+                                          ├─ gate_request（鉴权/配额）
+                                          ├─ take_body_room（体房间）
+                                          ├─ bodyfix::text_body / base64fix::std_base64_body
+                                          ├─ serde_json::from_slice → raw_val
+                                          ├─ §4.282：wire==Anthropic && names_thread(&raw_val)
+                                          │        └─ thread_unsupported() → 400 JSON（含 details）
+                                          ├─ model_locked / normalize_wire_payload
+                                          ├─ 选号/重试/上游请求 …
+```
+
+**覆盖范围**：所有走 `relay_any` 的 Anthropic Messages 请求 —— 包括 `/v1/messages`（`relay::messages`）、任何 `relay_passthrough` 以外的主入口、`count_tokens`（**不走** `relay_any`，只算 token，不涉及上游，故**不**拒绝：它不把请求转发给任何模型，thread 对估算无意义）。流式与非流式都被护栏在前面统一挡住（与流无关）。
+
+**不覆盖**：
+- `relay_passthrough*` 原样转发路径（本地没有把 Anthropic 请求直接透传的分支；若将来有，需重新评估）。
+- `count_tokens`：它只做 `anthropic::count_tokens_estimate`，不调上游，不拒。
+- 其它线协议里同名字段。
+
+**副作用边界**：护栏位于 `take_body_room` 之后（房间 guard 随返回自动释放）、`check_model_and_consume` 之前 —— 所以被拒的请求**不扣配额、不选号、不请求上游**，仅短暂占用体房间。上游同样是「refused before it is routed」。
+
+#### 4.282.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0
+cargo test --workspace                                         RC=0
+    gw-api 56（55 + 1）/ gw-cli 4 / gw-core 34
+    gw-protocol 351 / gw-runtime 146，0 failed
+rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs  FMT=0（relay.rs 按纪律不跑 rustfmt）
+cargo clippy -p gw-api --all-targets                            names_thread / thread_unsupported 零命中、无新 warning
+```
+
+1 个新测（`relay.rs` 的 `mod tests` 末尾，`use super::{…}` 扩为多行并加 `names_thread`、`thread_unsupported_body`）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `names_thread_reads_only_a_non_null_top_level_thread` | `create` 对象、`continue` 对象、字符串 `"t-1"` → `true`；`thread:null`、无 `thread` 键、数组 `[{"thread":1}]`、字符串体 `"thread"` → `false`；`thread_unsupported_body()` 的 `type`、`error.type`、`error.details.error_code`、`error.message` 含 `"without thread"` |
+
+改动文件清单（1 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-api/src/relay.rs` | LF | **124149 → 126552 B / 2715 → 2765 行 / 0 CRLF**：新增 `names_thread`（L449）、`thread_unsupported_body`（L455）、`thread_unsupported`（L466）；`relay_any` 加 6 行护栏与注释（L939–945）；`mod tests` 的 import 扩为多行并追加 1 个单测（L2645–2764）；未跑 rustfmt |
+
+#### 4.282.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（四条）：
+
+1. **没有 `thread`（或 `thread: null`）的 Anthropic 请求逐字节等价旧路径**：`names_thread` 返回 `false`，护栏不触发，后面的 `model_locked` / `normalize_wire_payload` / 选号 / 上游请求与旧代码完全一致。这是绝大多数 Messages 请求。
+2. **非 Anthropic 线协议零改动**：`wire == Wire::Anthropic` 短路，Chat/Responses/Gemini/Completions 即便带 `thread` 也不受影响。
+3. **错误之前的既有顺序不变**：鉴权失败 401、配额/房间 503、非法 JSON 400、base64 修复等全部仍在护栏之前按旧顺序发生。
+4. **`gw-protocol` 一行未改**：`anthropic.rs`、`lib.rs`、`chat.rs`、`responses.rs`、`gemini.rs` 全部未动；`Wire::error_body` 对其它错误的行为不变。
+
+**已知取舍**（四项）：
+
+- **拒绝而非「剥掉 `thread` 透传」**：剥掉 `thread` 后 continue 只剩最后一轮，对上游来说上下文残缺，答出来的东西是错的；上游 magpie 同样选择拒绝，让客户端自动改发整段历史的无状态请求。本机的拒绝正是为了触发客户端那一个恢复路径。
+- **`thread: null` 放行**：上游 `gjson.Type != Null` 对显式 null 也是不拒，本地对齐；若将来客户端用 `null` 表示「显式无 thread」，放行是正确的。
+- **`count_tokens` 不拒**：它不请求上游、不回答对话，thread 对 token 估算无影响；拒绝它只会让客户端在估算阶段就失败。上游没有对应 count_tokens 路径，这是本地自己的边界。
+- **`anthropic-beta` 头不参与判定**：只按体里的 `thread` 判。若某个客户端在头里声明了 `message-threads-…` 却不在体里带 `thread`，那一轮本来就是无状态可服务的；反过来，体里有 `thread` 而头里没声明也会被拒（客户端确实在要求服务端记 thread，无论头如何）。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
