@@ -798,6 +798,22 @@ fn normalize_translated_payload(
     if chat::without_empty_tools(&mut v) {
         tracing::info!("已删掉翻译后的 Chat 请求里没有工具时的 tools/tool_choice/parallel_tool_calls（§4.285）");
     }
+    // §4.286：§4.262 `object_roots` 与 §4.263 `tools_required_filled` 也只在 `Wire::Chat`
+    // 分支里跑。翻译出的 Chat 体带着工具的 `function.parameters`，它们的根上同样可能是
+    // union（Responses 的 parameters 平铺、Anthropic 的 input_schema、Gemini 的
+    // functionDeclarations.parameters 都是原样搬进来的），对象节点同样可能没有 `required`
+    // 或写成 null。前者在上游是「tool parameter root must be an object type」
+    // 「input_schema does not support oneOf/allOf/anyOf at the top level」「schema must
+    // have type object」，后者是「/required: null is not of type array」——两条都拒整轮，
+    // 而且之后每一轮都拒。两条规则在 Chat 体上无条件成立，搬到翻译侧同样安全：已经是
+    // object 根且没有 union 的、`required` 已是数组的工具一个字节不动。顺序与 `Wire::Chat`
+    // 分支一致：先折 union 根，再补 required（折出来的 object 节点也会被补上）。
+    if chat::object_roots(&mut v) {
+        tracing::info!("已把翻译后的 Chat 请求里工具参数根上的 oneOf/anyOf/allOf 折成 object（§4.286）");
+    }
+    if chat::tools_required_filled(&mut v) {
+        tracing::info!("已给翻译后的 Chat 请求里工具 schema 的 object 节点补上 required: []（§4.286）");
+    }
     Ok(v)
 }
 
@@ -3049,7 +3065,7 @@ mod tests {
             "tools": [{
                 "name": "lookup",
                 "description": "look things up",
-                "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}}
+                "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}, "required": []}
             }],
             "tool_choice": {"type": "any"},
             "messages": [{"role": "user", "content": "hi"}]
@@ -3061,5 +3077,112 @@ mod tests {
             serde_json::to_string(&via).unwrap()
         );
         assert_eq!(via["tool_choice"], "required");
+    }
+
+    #[test]
+    fn a_translated_responses_tool_root_union_becomes_an_object() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": "go",
+            "tools": [{
+                "type": "function",
+                "name": "update",
+                "parameters": {
+                    "anyOf": [
+                        {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+                        {"type": "object", "properties": {"name": {"type": "string"}}}
+                    ]
+                }
+            }]
+        });
+        let chat = normalize_wire_payload(Wire::Responses, &req, None, None).expect("valid");
+        let ps = &chat["tools"][0]["function"]["parameters"];
+        assert_eq!(ps["type"], "object", "chat was {chat}");
+        assert!(ps.get("anyOf").is_none(), "chat was {chat}");
+        assert_eq!(ps["properties"]["id"]["type"], "string");
+        assert_eq!(ps["properties"]["name"]["type"], "string");
+        // 只有两个分支共有的必填字段才留下；第二个分支不要求 id，所以 required 为空。
+        assert_eq!(ps["required"], json!([]));
+    }
+
+    #[test]
+    fn a_translated_anthropic_tool_root_union_becomes_an_object() {
+        let req = json!({
+            "model": "claude",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "go"}],
+            "tools": [{
+                "name": "lookup",
+                "input_schema": {
+                    "oneOf": [
+                        {"type": "object", "properties": {"q": {"type": "string"}}},
+                        {"type": "object", "properties": {"n": {"type": "integer"}}}
+                    ]
+                }
+            }]
+        });
+        let chat = normalize_wire_payload(Wire::Anthropic, &req, None, None).expect("valid");
+        let ps = &chat["tools"][0]["function"]["parameters"];
+        assert_eq!(ps["type"], "object", "chat was {chat}");
+        assert!(ps.get("oneOf").is_none(), "chat was {chat}");
+        assert_eq!(ps["properties"]["q"]["type"], "string");
+        assert_eq!(ps["properties"]["n"]["type"], "integer");
+    }
+
+    #[test]
+    fn a_translated_gemini_tool_without_required_gets_an_empty_list() {
+        let req = json!({
+            "contents": [{"role": "user", "parts": [{"text": "go"}]}],
+            "tools": [{"functionDeclarations": [{
+                "name": "cron_list",
+                "parameters": {"type": "object", "properties": {}}
+            }]}]
+        });
+        let chat = normalize_wire_payload(Wire::Gemini, &req, Some("gemini-2"), None).expect("valid");
+        let ps = &chat["tools"][0]["function"]["parameters"];
+        assert_eq!(ps["type"], "object", "chat was {chat}");
+        assert_eq!(ps["required"], json!([]), "chat was {chat}");
+    }
+
+    #[test]
+    fn a_translated_null_required_on_an_object_node_becomes_an_empty_list() {
+        let req = json!({
+            "model": "claude",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "go"}],
+            "tools": [{
+                "name": "noargs",
+                "input_schema": {"type": "object", "properties": {}, "required": null}
+            }]
+        });
+        let chat = normalize_wire_payload(Wire::Anthropic, &req, None, None).expect("valid");
+        assert_eq!(
+            chat["tools"][0]["function"]["parameters"]["required"],
+            json!([]),
+            "chat was {chat}"
+        );
+    }
+
+    #[test]
+    fn a_translated_tool_with_an_object_root_and_a_required_list_is_untouched() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": "go",
+            "tools": [{
+                "type": "function",
+                "name": "lookup",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"q": {"type": "string"}},
+                    "required": ["q"]
+                }
+            }]
+        });
+        let direct = responses_to_chat(&req).unwrap().0;
+        let via = normalize_translated_payload(Wire::Responses, &req, None, None).unwrap();
+        assert_eq!(
+            serde_json::to_string(&direct).unwrap(),
+            serde_json::to_string(&via).unwrap()
+        );
     }
 }
