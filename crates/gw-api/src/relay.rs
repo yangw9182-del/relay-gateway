@@ -650,6 +650,16 @@ fn normalize_wire_payload(
             {
                 tracing::info!("已给 Chat 请求里只有 enum/const 的 Kimi 工具 schema 补上 type（§4.268）");
             }
+            // §4.270：Kimi 的校验器会展开 $ref，展开后的目标没有 type 就回 400
+            // "detected infinite recursion without termination condition"（#3205）；Codex 的
+            // zod $defs 给带 properties/enum 的 def 写了 type，却把 oneOf/allOf 的 def 留着。
+            // type 只能写在 $ref 链末端（写在带 $ref 的那层 Kimi 也拒）。只在模型名看得出是
+            // Kimi 家的时候做；没有 $ref 的请求逐字节不动。
+            if asked_model.as_deref().is_some_and(chat::kimi_model)
+                && chat::kimi_tool_ref_types(&mut v)
+            {
+                tracing::info!("已给 Chat 请求里 Kimi 工具 $ref 链末端无 type 的 schema 补上 type（§4.270）");
+            }
             Ok(v)
         }
         Wire::Completions => completions::request_to_chat(raw_val),

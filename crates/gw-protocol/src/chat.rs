@@ -2586,6 +2586,416 @@ fn keyword_type(s: &Map<String, Value>) -> Option<&'static str> {
     None
 }
 
+/// Kimi / Moonshot 展开 `$ref` 之后，给它落到的那个 schema 补上 `type`（就地改，返回是否
+/// 动过）。
+///
+/// 移植 magpie `internal/gateway/kimi_schema.go` 的 `kimiToolRefTypes` / `collectRefTargets` /
+/// `walkSchema` / `refTarget` / `untypedForKimi` / `kimiSchemaType` / `schemaTypes`。
+///
+/// 场景：Kimi 的校验器会**展开** `$ref`，展开后的目标没有 `type` 就回 400
+/// `not a valid moonshot flavored json schema ... At path 'properties.b': detected infinite
+/// recursion without termination condition`（#3205），整轮被拒，而同一个 schema 写成内联就
+/// 收。Codex 的 MCP 与 Codex App 工具是 zod 生成的 `$defs`（`__schema0` / `__schema1` …），
+/// 它会给带 `properties` 或 `enum` 的 def 写 `type`，但把 `oneOf` / `allOf` 的 def 原样留
+/// 着。补的类型按那个目标自己的关键字、值、分支来算：说不出来就写成全部七种类型（Kimi 当
+/// 作 any）；目标本身是 `anyOf`（Kimi 在 `anyOf` 旁边看到 `type` 也拒）或 `{}` 就不动。
+///
+/// `type` 只能写在 `$ref` 链的**末端**：写在带 `$ref` 的那一层上 Kimi 也拒（`when using
+/// $ref, type should be defined in the referenced schema instead of the parent schema`），
+/// 所以沿链最多走 16 步，链断了或成环就整条放弃。
+///
+/// 递归只在工具的 schema 里做（`parameters` / `input_schema` / `function.parameters`）；
+/// 没有任何 `$ref`、或者每个目标本来就有 `type`，都返回 `false` 且一个字节不写。
+pub fn kimi_tool_ref_types(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    let Some(Value::Array(tools)) = obj.get_mut("tools") else {
+        return false;
+    };
+    let mut changed = false;
+    for t in tools.iter_mut() {
+        let Some(tm) = t.as_object() else {
+            continue;
+        };
+        // schema 在三种形状里的位置，记成工具对象内部的键路径。
+        let mut roots: Vec<Vec<String>> = Vec::new();
+        for k in ["parameters", "input_schema"] {
+            if tm.get(k).is_some_and(Value::is_object) {
+                roots.push(vec![k.to_string()]);
+            }
+        }
+        if tm
+            .get("function")
+            .and_then(|f| f.get("parameters"))
+            .is_some_and(Value::is_object)
+        {
+            roots.push(vec!["function".to_string(), "parameters".to_string()]);
+        }
+        for rp in roots {
+            // 先只读地算出「哪个位置该写什么类型」，再回头写：目标可能与引用者互相嵌套，
+            // 同时持有读与写的借用是不行的。
+            let Some(root) = node_at(t, &rp) else {
+                continue;
+            };
+            let ins = ref_type_inserts(root);
+            if ins.is_empty() {
+                continue;
+            }
+            let Some(root) = node_at_mut(t, &rp) else {
+                continue;
+            };
+            for (path, ty) in ins {
+                let Some(target) = node_at_mut(root, &path) else {
+                    continue;
+                };
+                let Some(target) = target.as_object_mut() else {
+                    continue;
+                };
+                if target.contains_key("type") {
+                    continue;
+                }
+                target.insert("type".to_string(), ty);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// 按一串键（对象键名 / 数组下标）走下一层，读用。
+fn node_at<'a>(root: &'a Value, path: &[String]) -> Option<&'a Value> {
+    let mut cur = root;
+    for k in path {
+        cur = child(cur, k)?;
+    }
+    Some(cur)
+}
+
+/// 按一串键走下一层，写用。
+fn node_at_mut<'a>(root: &'a mut Value, path: &[String]) -> Option<&'a mut Value> {
+    let mut cur = root;
+    for k in path {
+        cur = child_mut(cur, k)?;
+    }
+    Some(cur)
+}
+
+fn child<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
+    match v {
+        Value::Object(m) => m.get(k),
+        Value::Array(a) => a.get(k.parse::<usize>().ok()?),
+        _ => None,
+    }
+}
+
+fn child_mut<'a>(v: &'a mut Value, k: &str) -> Option<&'a mut Value> {
+    match v {
+        Value::Object(m) => m.get_mut(k),
+        Value::Array(a) => {
+            let i = k.parse::<usize>().ok()?;
+            a.get_mut(i)
+        }
+        _ => None,
+    }
+}
+
+/// 一个 schema 根里所有「`$ref` 链末端该补的类型」：位置（相对根）与类型，同一位置只留第
+/// 一个算出来的。
+fn ref_type_inserts(root: &Value) -> Vec<(Vec<String>, Value)> {
+    let mut refs: Vec<Vec<String>> = Vec::new();
+    walk_ref_paths(root, &mut Vec::new(), &mut refs);
+    let mut out: Vec<(Vec<String>, Value)> = Vec::new();
+    for at in refs {
+        let Some(holder) = node_at(root, &at) else {
+            continue;
+        };
+        let Some(r) = holder.get("$ref").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some((target, path)) = ref_chain_end(root, r) else {
+            continue;
+        };
+        if !untyped_for_kimi(&target) {
+            continue;
+        }
+        let Some(ty) = kimi_schema_type(root, &target) else {
+            continue;
+        };
+        if out.iter().any(|(p, _)| *p == path) {
+            continue;
+        }
+        out.push((path, ty));
+    }
+    out
+}
+
+/// 收集根下每个带 `$ref` 的 schema 的位置（按 `walkSchema` 的键表递归）。
+fn walk_ref_paths(node: &Value, path: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+    match node {
+        Value::Array(a) => {
+            for (i, v) in a.iter().enumerate() {
+                path.push(i.to_string());
+                walk_ref_paths(v, path, out);
+                path.pop();
+            }
+        }
+        Value::Object(s) => {
+            if s.get("$ref").is_some_and(Value::is_string) {
+                out.push(path.clone());
+            }
+            for k in SUBSCHEMA_MAP_KEYS {
+                if let Some(Value::Object(m)) = s.get(k) {
+                    path.push((*k).to_string());
+                    for (name, v) in m {
+                        path.push(name.clone());
+                        walk_ref_paths(v, path, out);
+                        path.pop();
+                    }
+                    path.pop();
+                }
+            }
+            for k in SUBSCHEMA_KEYS {
+                if let Some(v) = s.get(k) {
+                    path.push((*k).to_string());
+                    walk_ref_paths(v, path, out);
+                    path.pop();
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 沿 `$ref` 链走到末端（最多 16 步），返回末端的 schema 与它相对根的位置。
+fn ref_chain_end(root: &Value, first: &str) -> Option<(Value, Vec<String>)> {
+    let (mut target, mut path) = ref_target(root, first)?;
+    for i in 0.. {
+        let next = target.get("$ref").and_then(Value::as_str);
+        let Some(next) = next else {
+            return Some((target, path));
+        };
+        if i > 16 {
+            return None;
+        }
+        let (t, p) = ref_target(root, next)?;
+        target = t;
+        path = p;
+    }
+    None
+}
+
+/// 本地 `$ref`（`#`、`#/$defs/x`）在根里指向的 schema，以及它相对根的位置。
+fn ref_target(root: &Value, r: &str) -> Option<(Value, Vec<String>)> {
+    if r != "#" && !r.starts_with("#/") {
+        return None;
+    }
+    let mut cur = root;
+    let mut path: Vec<String> = Vec::new();
+    for tok in r.split("/").skip(1) {
+        let tok = tok.replace("~1", "/").replace("~0", "~");
+        let tok = percent_decode(&tok);
+        cur = child(cur, &tok)?;
+        path.push(tok);
+    }
+    Some((cur.clone(), path))
+}
+
+/// 百分号解码（`url.PathUnescape` 的等价物）：不是合法转义就原样留着。
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hi = (b[i + 1] as char).to_digit(16);
+            let lo = (b[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+/// Kimi 会不会拒这个 `$ref` 目标：没有 `type`、不是 `anyOf`、不是「只有 `$ref` 加几个注
+/// 释字段」，也不是空对象。
+fn untyped_for_kimi(s: &Value) -> bool {
+    let Some(m) = s.as_object() else {
+        return false;
+    };
+    if m.contains_key("type") || m.contains_key("anyOf") {
+        return false;
+    }
+    if m.is_empty() {
+        return false;
+    }
+    let only_notes = m.keys().all(|k| {
+        matches!(
+            k.as_str(),
+            "$ref" | "description" | "title" | "default" | "examples" | "$comment"
+        )
+    });
+    !(only_notes && m.contains_key("$ref"))
+}
+
+/// 给没有 `type` 的目标算它该写什么：关键字（object / array）→ `enum` / `const` 的值 →
+/// 它自己的 `type`、`$ref`、值、分支；都说不出来就写全部七种类型。
+fn kimi_schema_type(root: &Value, s: &Value) -> Option<Value> {
+    if let Some(k @ ("object" | "array")) = keyword_type_of(s) {
+        return Some(Value::String(k.to_string()));
+    }
+    if let Some(Value::Array(a)) = s.get("enum") {
+        return enum_type(a);
+    }
+    if let Some(c) = s.get("const") {
+        return enum_type(std::slice::from_ref(c));
+    }
+    let ts = schema_types(root, s, 0);
+    let names: Vec<&str> = [
+        "string", "number", "integer", "boolean", "object", "array", "null",
+    ]
+    .into_iter()
+    .filter(|t| ts.contains(t))
+    .filter(|t| !(*t == "integer" && ts.contains("number")))
+    .collect();
+    match names.len() {
+        0 => Some(Value::Array(
+            [
+                "string", "number", "integer", "boolean", "object", "array", "null",
+            ]
+            .into_iter()
+            .map(|t| Value::String(t.to_string()))
+            .collect(),
+        )),
+        1 => Some(Value::String(names[0].to_string())),
+        _ => Some(Value::Array(
+            names
+                .into_iter()
+                .map(|t| Value::String(t.to_string()))
+                .collect(),
+        )),
+    }
+}
+
+/// 一个 schema 能有哪几种类型：它自己的 `type`、`$ref` 目标、`enum` / `const` 的值、或它
+/// 的 `oneOf` / `anyOf` / `allOf` 分支；说不出来就是空集。
+fn schema_types(root: &Value, s: &Value, depth: usize) -> HashSet<&'static str> {
+    let mut ts: HashSet<&'static str> = HashSet::new();
+    if depth > 16 {
+        return ts;
+    }
+    let Some(m) = s.as_object() else {
+        return ts;
+    };
+    if let Some(t) = m.get("type") {
+        match t {
+            Value::String(t) => {
+                if let Some(t) = known_type(t) {
+                    ts.insert(t);
+                }
+            }
+            Value::Array(a) => {
+                for v in a {
+                    if let Some(t) = v.as_str().and_then(known_type) {
+                        ts.insert(t);
+                    }
+                }
+            }
+            _ => {}
+        }
+        return ts;
+    }
+    if let Some(r) = m.get("$ref").and_then(Value::as_str) {
+        return match ref_target(root, r) {
+            Some((t, _)) => schema_types(root, &t, depth + 1),
+            None => ts,
+        };
+    }
+    let values = enum_values(m);
+    if !values.is_empty() {
+        for v in &values {
+            match v {
+                Value::String(_) => {
+                    ts.insert("string");
+                }
+                Value::Bool(_) => {
+                    ts.insert("boolean");
+                }
+                Value::Null => {
+                    ts.insert("null");
+                }
+                Value::Number(n) => {
+                    if n.is_f64() {
+                        ts.insert("number");
+                    } else {
+                        ts.insert("integer");
+                    }
+                }
+                Value::Array(_) => {
+                    ts.insert("array");
+                }
+                Value::Object(_) => {
+                    ts.insert("object");
+                }
+            }
+        }
+        return ts;
+    }
+    // 分支说不出来时 oneOf / anyOf 就是「什么都能」；allOf 只取说了话的分支。
+    for k in ["oneOf", "anyOf", "allOf"] {
+        let Some(Value::Array(bs)) = m.get(k) else {
+            continue;
+        };
+        let mut all: HashSet<&'static str> = HashSet::new();
+        let mut said = false;
+        for b in bs {
+            let bt = schema_types(root, b, depth + 1);
+            if bt.is_empty() && k != "allOf" {
+                return HashSet::new();
+            }
+            for t in bt {
+                all.insert(t);
+                said = true;
+            }
+        }
+        if said {
+            return all;
+        }
+    }
+    match keyword_type_of(s) {
+        Some(t) => {
+            ts.insert(t);
+            ts
+        }
+        None => ts,
+    }
+}
+
+/// 关键字说出来的类型，转成静态名（不认识的就当说不出）。
+fn keyword_type_of(s: &Value) -> Option<&'static str> {
+    let m = s.as_object()?;
+    keyword_type(m)
+}
+
+/// 七种 JSON Schema 类型里认得的那个。
+fn known_type(t: &str) -> Option<&'static str> {
+    Some(match t {
+        "string" => "string",
+        "number" => "number",
+        "integer" => "integer",
+        "boolean" => "boolean",
+        "object" => "object",
+        "array" => "array",
+        "null" => "null",
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6221,5 +6631,319 @@ mod tests {
         // string / number 的关键字不盖掉值自身的类型（只有 object / array 会）。
         assert_eq!(ps["s"]["type"], json!("string"));
         assert_eq!(ps["n"]["type"], json!("string"));
+    }
+
+    /// §4.270 的 Codex / zod 形状：`$defs` 里一个 `oneOf` 的 def 没有 `type`。
+    fn zod_body(def: Value) -> Value {
+        json!({
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "automation_update",
+                    "parameters": {
+                        "$defs": {"__schema0": def},
+                        "type": "object",
+                        "properties": {"mode": {"$ref": "#/$defs/__schema0"}},
+                        "required": ["mode"]
+                    }
+                }
+            }]
+        })
+    }
+
+    #[test]
+    fn a_union_def_a_ref_reaches_gets_its_type_for_kimi() {
+        let mut p = zod_body(json!({
+            "oneOf": [
+                {"type": "object", "properties": {"id": {"type": "string"}}},
+                {"type": "string"}
+            ]
+        }));
+        assert!(kimi_tool_ref_types(&mut p));
+        // 分支说的是 object / string，写成类型数组（类型名按 JSON Schema 的固定顺序排）。
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"]["$defs"]["__schema0"]["type"],
+            json!(["string", "object"])
+        );
+        // 再跑一遍：type 已在，不动。
+        let again = p.clone();
+        assert!(!kimi_tool_ref_types(&mut p));
+        assert_eq!(p, again);
+    }
+
+    #[test]
+    fn a_def_that_already_says_its_type_is_left_alone_for_kimi() {
+        let mut p = zod_body(json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}}
+        }));
+        let before = p.clone();
+        assert!(!kimi_tool_ref_types(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn an_any_of_target_and_an_empty_object_are_left_alone_for_kimi() {
+        // Kimi 在 anyOf 旁边看到 type 也拒，所以 anyOf 的目标一句都不写。
+        let mut p = zod_body(json!({
+            "anyOf": [{"type": "string"}, {"type": "integer"}]
+        }));
+        let before = p.clone();
+        assert!(!kimi_tool_ref_types(&mut p));
+        assert_eq!(p, before);
+        // {} 什么也不说，也不写。
+        let mut q = zod_body(json!({}));
+        let q0 = q.clone();
+        assert!(!kimi_tool_ref_types(&mut q));
+        assert_eq!(q, q0);
+    }
+
+    #[test]
+    fn the_type_goes_to_the_end_of_a_ref_chain_for_kimi() {
+        let mut p = json!({
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {
+                "$defs": {
+                    "__schema0": {"$ref": "#/$defs/__schema1"},
+                    "__schema1": {"$ref": "#/$defs/__schema2"},
+                    "__schema2": {"properties": {"x": {"type": "string"}}}
+                },
+                "type": "object",
+                "properties": {"a": {"$ref": "#/$defs/__schema0"}}
+            }}}]
+        });
+        assert!(kimi_tool_ref_types(&mut p));
+        let d = &p["tools"][0]["function"]["parameters"]["$defs"];
+        // 只有链末端拿到 type：写在中间那层 Kimi 也拒。
+        assert_eq!(d["__schema2"]["type"], json!("object"));
+        assert_eq!(d["__schema0"].get("type"), None);
+        assert_eq!(d["__schema1"].get("type"), None);
+    }
+
+    #[test]
+    fn a_chain_that_ends_at_nothing_or_never_ends_writes_nothing_for_kimi() {
+        // 指到不存在的 def。
+        let mut p = json!({
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {
+                "$defs": {"__schema0": {"$ref": "#/$defs/missing"}},
+                "type": "object"
+            }}}]
+        });
+        let before = p.clone();
+        assert!(!kimi_tool_ref_types(&mut p));
+        assert_eq!(p, before);
+        // 两个 def 互指，链永远不到头。
+        let mut q = json!({
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {
+                "$defs": {
+                    "__schema0": {"$ref": "#/$defs/__schema1"},
+                    "__schema1": {"$ref": "#/$defs/__schema0"}
+                },
+                "type": "object"
+            }}}]
+        });
+        let q0 = q.clone();
+        assert!(!kimi_tool_ref_types(&mut q));
+        assert_eq!(q, q0);
+    }
+
+    #[test]
+    fn a_target_that_is_only_a_ref_plus_notes_is_left_alone_for_kimi() {
+        let mut p = json!({
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {
+                "$defs": {"__schema0": {"$ref": "#/$defs/__schema1", "description": "x"}},
+                "type": "object",
+                "properties": {"a": {"$ref": "#/$defs/__schema0"}}
+            }}}]
+        });
+        let before = p.clone();
+        assert!(!kimi_tool_ref_types(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn a_target_with_no_saying_gets_every_type_for_kimi() {
+        let mut p = zod_body(json!({"description": "anything"}));
+        assert!(kimi_tool_ref_types(&mut p));
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"]["$defs"]["__schema0"]["type"],
+            json!(["string", "number", "integer", "boolean", "object", "array", "null"])
+        );
+    }
+
+    #[test]
+    fn an_enum_target_takes_the_type_its_values_share_for_kimi() {
+        let mut p = zod_body(json!({"enum": ["text", "icon"]}));
+        assert!(kimi_tool_ref_types(&mut p));
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"]["$defs"]["__schema0"]["type"],
+            json!("string")
+        );
+        // 整数与小数混着 → number；带 null → 类型数组。
+        let mut q = zod_body(json!({"enum": [1, 2.5, null]}));
+        assert!(kimi_tool_ref_types(&mut q));
+        assert_eq!(
+            q["tools"][0]["function"]["parameters"]["$defs"]["__schema0"]["type"],
+            json!(["number", "null"])
+        );
+        // 值类型混着、一个类型数组都装不下 → 不写。
+        let mut r = zod_body(json!({"enum": ["a", 1]}));
+        let r0 = r.clone();
+        assert!(!kimi_tool_ref_types(&mut r));
+        assert_eq!(r, r0);
+    }
+
+    #[test]
+    fn an_all_of_target_keeps_only_the_branches_that_say_something_for_kimi() {
+        let mut p = zod_body(json!({
+            "allOf": [{"type": "object"}, {"properties": {"a": {"type": "string"}}}]
+        }));
+        assert!(kimi_tool_ref_types(&mut p));
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"]["$defs"]["__schema0"]["type"],
+            json!("object")
+        );
+    }
+
+    #[test]
+    fn a_ref_below_a_nested_schema_keyword_is_reached_for_kimi() {
+        let mut p = json!({
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {
+                "$defs": {
+                    "__schema0": {"items": {"type": "string"}},
+                    "__schema1": {"oneOf": [{"type": "integer"}]}
+                },
+                "type": "object",
+                "properties": {
+                    "a": {"type": "array", "items": {"$ref": "#/$defs/__schema0"}},
+                    "b": {"allOf": [{"$ref": "#/$defs/__schema1"}]}
+                }
+            }}}]
+        });
+        assert!(kimi_tool_ref_types(&mut p));
+        let d = &p["tools"][0]["function"]["parameters"]["$defs"];
+        // items 在：按关键字算成 array；oneOf 分支说 integer。
+        assert_eq!(d["__schema0"]["type"], json!("array"));
+        assert_eq!(d["__schema1"]["type"], json!("integer"));
+    }
+
+    #[test]
+    fn escaped_pointer_tokens_are_decoded_for_kimi() {
+        let mut p = json!({
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {
+                "$defs": {"a/b": {"properties": {"x": {"type": "string"}}}},
+                "type": "object",
+                "properties": {"a": {"$ref": "#/$defs/a~1b"}}
+            }}}]
+        });
+        assert!(kimi_tool_ref_types(&mut p));
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"]["$defs"]["a/b"]["type"],
+            json!("object")
+        );
+    }
+
+    #[test]
+    fn a_ref_outside_the_document_is_not_followed_for_kimi() {
+        let mut p = json!({
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {
+                "type": "object",
+                "properties": {"a": {"$ref": "https://example.com/s.json#/x"}}
+            }}}]
+        });
+        let before = p.clone();
+        assert!(!kimi_tool_ref_types(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn every_schema_shape_gets_its_ref_targets_typed_for_kimi() {
+        let mut p = json!({"tools": [
+            {"name": "flat", "parameters": {
+                "$defs": {"d0": {"properties": {"a": {"type": "string"}}}},
+                "type": "object", "properties": {"a": {"$ref": "#/$defs/d0"}}
+            }},
+            {"name": "claude", "input_schema": {
+                "$defs": {"d1": {"items": {"type": "string"}}},
+                "type": "object", "properties": {"a": {"$ref": "#/$defs/d1"}}
+            }},
+            {"type": "function", "function": {"name": "chat", "parameters": {
+                "$defs": {"d2": {"enum": ["x"]}},
+                "type": "object", "properties": {"a": {"$ref": "#/$defs/d2"}}
+            }}}
+        ]});
+        assert!(kimi_tool_ref_types(&mut p));
+        assert_eq!(
+            p["tools"][0]["parameters"]["$defs"]["d0"]["type"],
+            json!("object")
+        );
+        assert_eq!(
+            p["tools"][1]["input_schema"]["$defs"]["d1"]["type"],
+            json!("array")
+        );
+        assert_eq!(
+            p["tools"][2]["function"]["parameters"]["$defs"]["d2"]["type"],
+            json!("string")
+        );
+    }
+
+    #[test]
+    fn bodies_without_tools_are_left_alone_for_kimi_refs() {
+        let mut no_tools = json!({"model": "kimi-k2", "messages": []});
+        let n0 = no_tools.clone();
+        assert!(!kimi_tool_ref_types(&mut no_tools));
+        assert_eq!(no_tools, n0);
+        let mut bad = json!({"tools": "none"});
+        assert!(!kimi_tool_ref_types(&mut bad));
+        let mut arr = json!([{"$ref": "#/$defs/x"}]);
+        assert!(!kimi_tool_ref_types(&mut arr));
+        let mut empty = json!({"tools": []});
+        assert!(!kimi_tool_ref_types(&mut empty));
+        // 有 tools 但一个 $ref 也没有。
+        let mut no_ref = json!({"tools": [{"type": "function", "function": {
+            "name": "f", "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}
+        }}]});
+        let r0 = no_ref.clone();
+        assert!(!kimi_tool_ref_types(&mut no_ref));
+        assert_eq!(no_ref, r0);
+    }
+
+    #[test]
+    fn other_fields_of_a_ref_target_survive_for_kimi() {
+        let mut p = zod_body(json!({
+            "description": "the mode",
+            "title": "Mode",
+            "oneOf": [{"type": "string"}]
+        }));
+        assert!(kimi_tool_ref_types(&mut p));
+        let d = &p["tools"][0]["function"]["parameters"]["$defs"]["__schema0"];
+        assert_eq!(d["type"], json!("string"));
+        assert_eq!(d["description"], json!("the mode"));
+        assert_eq!(d["title"], json!("Mode"));
+        assert_eq!(d["oneOf"], json!([{"type": "string"}]));
+        // 引用者的 $ref 一个字节不动。
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"]["properties"]["mode"]["$ref"],
+            json!("#/$defs/__schema0")
+        );
+    }
+
+    #[test]
+    fn a_position_said_twice_is_written_once_for_kimi() {
+        // 两个引用者指同一个 def：只写一次、值相同。
+        let mut p = json!({
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {
+                "$defs": {"d0": {"items": {"type": "string"}}},
+                "type": "object",
+                "properties": {
+                    "a": {"$ref": "#/$defs/d0"},
+                    "b": {"$ref": "#/$defs/d0"}
+                }
+            }}}]
+        });
+        assert!(kimi_tool_ref_types(&mut p));
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"]["$defs"]["d0"]["type"],
+            json!("array")
+        );
     }
 }
