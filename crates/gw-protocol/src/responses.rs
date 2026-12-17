@@ -181,6 +181,62 @@ fn push_unique_tool(ct: &mut Vec<Value>, name: &str, tool: &Value) {
     }
 }
 
+/// §4.297：Codex 的 tool search 在 Responses 里是一个 `type:"tool_search"` 的工具
+/// （`execution:"client"`，检索由客户端执行），它的调用与结果各是一个输入项
+/// （`tool_search_call` / `tool_search_output`）。翻译成 Chat 时这三样都没有对应
+/// 形状，只认 model 写的一行函数调用，所以上面那个工具当普通函数交给上游，历史里
+/// 的调用与结果按函数调用 / 工具结果翻，找到的工具并进 `tools`。
+/// 移植 magpie `toolsearch.go` 的 `searchAsFunction` / `searchFound` / `foundNames`。
+const TOOL_SEARCH: &str = "tool_search";
+
+/// 搜索结果里找到的工具的名字，namespace 里的用展平名（`<ns>__<inner>`）。
+fn found_names(tools: &[Value]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for t in tools {
+        match t.get("type").and_then(Value::as_str) {
+            Some("function") | Some("custom") => {
+                if let Some(n) = t.get("name").and_then(Value::as_str) {
+                    names.push(n.to_string());
+                }
+            }
+            Some("namespace") => {
+                let ns = t.get("name").and_then(Value::as_str).unwrap_or("");
+                let Some(inner) = t.get("tools").and_then(Value::as_array) else {
+                    continue;
+                };
+                for it in inner {
+                    let kind = it.get("type").and_then(Value::as_str);
+                    if kind != Some("function") && kind != Some("custom") {
+                        continue;
+                    }
+                    if let Some(n) = it.get("name").and_then(Value::as_str) {
+                        if ns.is_empty() {
+                            names.push(n.to_string());
+                        } else {
+                            names.push(format!("{ns}__{n}"));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+/// 一条 `tool_search_output` 交给模型的话：找到了哪些工具（上游 `searchFound`）。
+fn search_found(tools: &[Value]) -> String {
+    let names = found_names(tools);
+    if names.is_empty() {
+        "No tools matched the search.".to_string()
+    } else {
+        format!(
+            "These tools are now available to call: {}",
+            names.join(", ")
+        )
+    }
+}
+
 fn chat_function_from_responses(name: &str, tl: &Value) -> Value {
     let mut fn_obj = Map::new();
     fn_obj.insert("name".into(), json!(name));
@@ -309,6 +365,19 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
     // §4.296：Codex 的 Responses Lite 把工具放在 `input` 的 `additional_tools` 项里
     // （顶层 `tools` 为空），下面处理输入项时把它们捡到这里，最后并进 `tools`。
     let mut lifted_tools: Vec<Value> = Vec::new();
+    // §4.297：请求里声明了 Codex 的 tool search（`type:"tool_search"` 且由客户端
+    // 执行）时，搜索结果里找到的工具也一起升进 `tools`；没有声明就只把结果当文本
+    // 交上去（上游 `searchAsFunction` 的 `case !search:` 同一条：没声明检索的请求
+    // 只带它这一轮真正声明的工具）。
+    let search_offered = src
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|ts| {
+            ts.iter().any(|t| {
+                t.get("type").and_then(Value::as_str) == Some(TOOL_SEARCH)
+                    && t.get("execution").and_then(Value::as_str) == Some("client")
+            })
+        });
     match src.get("input") {
         Some(Value::String(s)) => {
             messages.push(json!({"role": "user", "content": s}));
@@ -357,6 +426,47 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
                             "tool_call_id": cid,
                             "content": content,
                         }));
+                    }
+                    Some("tool_search_call") => {
+                        // §4.297：检索的调用当成普通函数调用（上游 `searchAsFunction`
+                        // 把 `tool_search_call` 换成名叫 `tool_search` 的 `function_call`）。
+                        let cid = obj
+                            .get("call_id")
+                            .or_else(|| obj.get("id"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("call_1");
+                        let args = match obj.get("arguments") {
+                            Some(Value::String(s)) => s.clone(),
+                            Some(other) => other.to_string(),
+                            None => "{}".to_string(),
+                        };
+                        messages.push(json!({
+                            "role": "assistant",
+                            "content": Value::Null,
+                            "tool_calls": [{
+                                "id": cid,
+                                "type": "function",
+                                "function": {"name": TOOL_SEARCH, "arguments": args}
+                            }]
+                        }));
+                    }
+                    Some("tool_search_output") => {
+                        // §4.297：结果成了那次调用的工具输出；找到了哪些工具写进文字里
+                        // （上游 `searchFound`），声明了检索时那些工具本身也进 `tools`。
+                        let cid = obj.get("call_id").and_then(Value::as_str).unwrap_or("");
+                        let found: &[Value] = obj
+                            .get("tools")
+                            .and_then(Value::as_array)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        messages.push(json!({
+                            "role": "tool",
+                            "tool_call_id": cid,
+                            "content": search_found(found),
+                        }));
+                        if search_offered {
+                            lifted_tools.extend(found.iter().cloned());
+                        }
                     }
                     Some("additional_tools") => {
                         // §4.296：Lite 的工具项本身不是一条消息，里面的工具并进顶层
@@ -411,10 +521,14 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
     };
     let mut ct = Vec::new();
     for tl in tools {
-        if tl.get("type").and_then(Value::as_str) == Some("function") {
+        let kind = tl.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind == "function" {
             if let Some(name) = tl.get("name").and_then(Value::as_str) {
                 ct.push(chat_function_from_responses(name, tl));
             }
+        } else if kind == TOOL_SEARCH && search_offered {
+            // §4.297：检索工具本身也当普通函数交给上游，名字就是 `tool_search`。
+            push_unique_tool(&mut ct, TOOL_SEARCH, tl);
         }
     }
     for (enc_name, inner) in namespace_encoded(tools) {
@@ -1417,5 +1531,116 @@ mod tests {
         assert_eq!(chat["tools"][0]["function"]["name"], "lookup");
         assert_eq!(chat["messages"].as_array().unwrap().len(), 1);
         assert_eq!(chat["messages"][0]["content"], "hi");
+    }
+
+    #[test]
+    fn a_tool_search_tool_becomes_a_plain_function() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [{"role": "user", "content": "find a tool"}],
+            "tools": [{"type": "tool_search", "execution": "client",
+                       "description": "search the tools",
+                       "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}}]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let tools = chat["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["type"], "function");
+        assert_eq!(tools[0]["function"]["name"], "tool_search");
+        assert_eq!(
+            tools[0]["function"]["parameters"]["properties"]["query"]["type"],
+            "string"
+        );
+        assert!(tools[0]["function"].get("execution").is_none());
+    }
+
+    #[test]
+    fn a_tool_search_call_and_its_output_become_a_call_and_a_tool_message() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [
+                {"type": "tool_search_call", "call_id": "call_s1", "arguments": {"query": "repl"}},
+                {"type": "tool_search_output", "call_id": "call_s1", "tools": [
+                    {"type": "function", "name": "run_js", "parameters": {"type": "object"}}
+                ]}
+            ]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["role"], "assistant");
+        assert_eq!(msgs[0]["tool_calls"][0]["id"], "call_s1");
+        assert_eq!(msgs[0]["tool_calls"][0]["function"]["name"], "tool_search");
+        assert_eq!(
+            msgs[0]["tool_calls"][0]["function"]["arguments"],
+            json!("{\"query\":\"repl\"}")
+        );
+        assert_eq!(msgs[1]["role"], "tool");
+        assert_eq!(msgs[1]["tool_call_id"], "call_s1");
+        assert_eq!(
+            msgs[1]["content"],
+            json!("These tools are now available to call: run_js")
+        );
+    }
+
+    #[test]
+    fn a_search_that_found_nothing_says_so() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [
+                {"type": "tool_search_output", "call_id": "call_s1", "tools": []}
+            ]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        assert_eq!(
+            chat["messages"][0]["content"],
+            json!("No tools matched the search.")
+        );
+    }
+
+    #[test]
+    fn the_tools_a_search_found_join_the_tools_when_a_search_is_offered() {
+        let req = json!({
+            "model": "gpt-5",
+            "tools": [{"type": "tool_search", "execution": "client",
+                       "parameters": {"type": "object", "properties": {}}}],
+            "input": [
+                {"type": "tool_search_output", "call_id": "call_s1", "tools": [
+                    {"type": "function", "name": "run_js", "parameters": {"type": "object"}},
+                    {"type": "namespace", "name": "mcp", "tools": [
+                        {"type": "function", "name": "repl", "parameters": {"type": "object"}}
+                    ]}
+                ]}
+            ]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let names: Vec<&str> = chat["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["tool_search", "run_js", "mcp__repl"]);
+    }
+
+    #[test]
+    fn a_search_output_without_an_offered_search_adds_no_tools() {
+        let req = json!({
+            "model": "gpt-5",
+            "tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}],
+            "input": [
+                {"type": "tool_search_output", "call_id": "call_s1", "tools": [
+                    {"type": "function", "name": "run_js", "parameters": {"type": "object"}}
+                ]}
+            ]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let names: Vec<&str> = chat["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["lookup"]);
     }
 }
