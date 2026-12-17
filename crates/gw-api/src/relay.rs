@@ -444,6 +444,29 @@ fn has_live(
     false
 }
 
+/// §4.282：请求体顶层有没有一个非 null 的 `thread`（迁移 magpie `message_threads.go` 的
+/// `namesThread`：任何类型都算，create 与 continue 一样）。
+fn names_thread(payload: &Value) -> bool {
+    payload.get("thread").is_some_and(|t| !t.is_null())
+}
+
+/// §4.282：按 Anthropic 的口径拒绝一个带 `thread` 的 Messages 请求（400，
+/// `error.details.error_code = thread_unsupported_request`）。
+fn thread_unsupported_body() -> Value {
+    json!({
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": "Message Threads are not supported by this gateway; send the full conversation without thread.",
+            "details": {"error_code": "thread_unsupported_request"},
+        }
+    })
+}
+
+fn thread_unsupported() -> Response {
+    (StatusCode::BAD_REQUEST, axum::Json(thread_unsupported_body())).into_response()
+}
+
 fn model_locked(headers: &HeaderMap, payload: &Value) -> bool {
     if let Some(v) = headers.get("x-aiwork-model-lock").and_then(|x| x.to_str().ok()) {
         let t = v.trim();
@@ -913,6 +936,13 @@ pub async fn relay_any(
         }
     };
 
+    // §4.282：Claude Code 的 Message Threads（message-threads 2026-08-12 beta）在请求顶层带
+    // `thread`（create 或 continue，continue 只带那之后的内容）。本地不保存 thread，每个请求
+    // 独立路由，直接把 continue 转出去只会让模型看到最后一轮、像对话刚开始。按 Anthropic 的
+    // 口径回 400 `thread_unsupported_request`，Claude Code 会改发带整段历史的无状态请求。
+    if wire == Wire::Anthropic && names_thread(&raw_val) {
+        return thread_unsupported();
+    }
     let locked_model = model_locked(headers, &raw_val);
     let mut payload = match normalize_wire_payload(wire, &raw_val, model_hint, force_stream) {
         Ok(v) => v,
@@ -2612,7 +2642,10 @@ pub type SharedApp = Arc<App>;
 
 #[cfg(test)]
 mod tests {
-    use super::{chat_to_responses_json, hedge_eligible, max_attempts, responses_to_chat};
+    use super::{
+        chat_to_responses_json, hedge_eligible, max_attempts, names_thread, responses_to_chat,
+        thread_unsupported_body,
+    };
     use serde_json::json;
 
     #[test]
@@ -2711,5 +2744,22 @@ mod tests {
         assert_eq!(out["output"][1]["type"], "function_call");
         assert_eq!(out["output"][1]["call_id"], "call_abc");
         assert_eq!(out["output"][1]["name"], "search");
+    }
+
+    #[test]
+    fn names_thread_reads_only_a_non_null_top_level_thread() {
+        assert!(names_thread(&json!({"thread": {"type": "create"}})));
+        assert!(names_thread(&json!({"thread": {"type": "continue", "previous_message_id": "m1"}})));
+        assert!(names_thread(&json!({"thread": "t-1"})));
+        assert!(!names_thread(&json!({"thread": null})));
+        assert!(!names_thread(&json!({"messages": []})));
+        assert!(!names_thread(&json!([{"thread": 1}])));
+        assert!(!names_thread(&json!("thread")));
+
+        let err = thread_unsupported_body();
+        assert_eq!(err["type"], "error");
+        assert_eq!(err["error"]["type"], "invalid_request_error");
+        assert_eq!(err["error"]["details"]["error_code"], "thread_unsupported_request");
+        assert!(err["error"]["message"].as_str().unwrap().contains("without thread"));
     }
 }
