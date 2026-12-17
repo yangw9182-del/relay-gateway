@@ -39276,6 +39276,195 @@ rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs  FMT=0（relay.rs 
 
 与 §4.283 的接续：§4.283 让翻译后的体不再带无名调用，本节让它不再带配不上对的工具交换 —— 两节都在 `normalize_translated_payload`，一起把「翻译进来的请求」与「原生 Chat 请求」的修理面对齐。
 
+### 4.285 翻译侧：工具上的默认 `strict: false` 与无工具时的 `tool_choice`（relay::normalize_translated_payload）
+
+#### 4.285.1 本轮范围与结论
+
+§4.283 与 §4.284 在 `normalize_translated_payload`（Responses / Anthropic / Gemini / Completions 翻译成 Chat 体之后）补挂了 `chat::nameless_calls_out` 与 `chat::tool_pairs_out`。本节把 `Wire::Chat` 分支里已经无条件成立、但在翻译侧被绕过的另外两条规则补上：§4.260 `chat::without_tool_strict` 与 §4.258 `chat::without_empty_tools`。
+
+| 输入（翻译侧） | 旧 Chat 体 | 新 Chat 体 |
+|---|---|---|
+| Responses 工具 `{"type":"function","name":"lookup","strict":false,…}` | `function.strict: false` 发出去 | `strict` 键被删掉 |
+| Responses 工具 `strict: true` + `tool_choice` + `parallel_tool_calls` | 三样都在 | 逐字节相同 |
+| Anthropic `tools: []` + `tool_choice: {"type":"auto"}` | 无 `tools`，有 `tool_choice: "auto"` | 无 `tools`、无 `tool_choice` |
+| Gemini `toolConfig…mode: "AUTO"` + 无 `functionDeclarations` | 无 `tools`，有 `tool_choice: "auto"` | 无 `tools`、无 `tool_choice` |
+| Anthropic 有工具 + `tool_choice: {"type":"any"}`（完整形状） | `tools` + `tool_choice: "required"` | 逐字节相同 |
+
+**两个缺口各自的病因**：
+
+1. **`strict: false`**：Responses 的工具定义在自己的对象上带 `strict` 成员，`responses.rs::chat_function_from_responses` 原样把它搬进 Chat 的 `function` 对象（`if let Some(s) = tl.get("strict") { fn_obj.insert("strict", …) }`）。客户端发 `"strict": false`（这个字段的默认值）时，上游收到一个带 `strict: false` 的 function —— 这正是 §4.260 在 Chat 线上拒绝发出去的东西（magpie `strict_refused.go` 的 `dropToolStrict`，白名单校验 Chat 字段的上游会为它拒整个请求，#1980）。同一个工具写在 Chat 线上从 §4.260 起就已删掉。
+2. **空工具旁的 `tool_choice`**：Anthropic 体 `"tools": []` 旁还带着 `tool_choice`（`anthropic::request_to_chat` 只在 `chat_tools` 非空时写 `tools`，却无条件写 `tool_choice`）；Gemini 体 `toolConfig.functionCallingConfig.mode` 给了 `AUTO`/`ANY`/`NONE` 而 `functionDeclarations` 为空（`gemini::request_to_chat` 只在 `ct` 非空时写 `tools`，却无条件按 `mode` 写 `tool_choice`）。翻出来的 Chat 体没有 `tools` 却有 `tool_choice`，OpenAI 自己的 Chat API 直接拒（#292）—— §4.258 在 Chat 线上已经处理过同一条。
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-api/src/relay.rs`：`normalize_translated_payload` 在 `tool_pairs_out` 之后追加两段 `if chat::… { tracing::info!(…) }` + 5 个单测 |
+| 挂点 | 无需新增挂点：`normalize_wire_payload` 的 `other =>` 分支（L744）已把四种翻译协议全部送进 `normalize_translated_payload` |
+| `relay.rs` | 135255 → **139881 B / 2962 → 3065 行 / 0 CRLF** |
+| 依赖 | 无新增（Cargo.toml / Cargo.lock 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-api 65 → **70**）；`rustfmt --check` RC=0；clippy 仅历史 warning |
+
+**没有改 `chat.rs` / `responses.rs` / `gemini.rs` / `anthropic.rs`**：两个函数早已存在且语义完整，本节只把它们接到翻译侧的同一个出口上。`anthropic.rs` 又是禁推的历史残余，不改它也是唯一合规的落点。
+
+#### 4.285.2 契约一：挂在 `normalize_translated_payload` 尾部的两段护栏
+
+```rust
+    if chat::nameless_calls_out(&mut v) {
+        tracing::info!("已删掉翻译后的 Chat 请求里名字为空的工具调用与它的工具结果（§4.283）");
+    }
+    if chat::tool_pairs_out(&mut v) {
+        tracing::info!("已给翻译后的 Chat 请求补齐工具调用与工具结果的配对（§4.284）");
+    }
+    // §4.285：§4.260 `without_tool_strict` 与 §4.258 `without_empty_tools` 此前也只挂在
+    // `Wire::Chat` 分支。翻译出来的 Chat 体同样可能带 `strict: false`（Responses 的工具把
+    // Responses 的 `strict` 原样搬进了 `function`）或带着 `tool_choice` 却没有任何工具
+    // （Anthropic 的 `tools: []` 旁仍有 `tool_choice`；Gemini 的 `toolConfig` 给了 mode 却
+    // 没有 `functionDeclarations`）。这两条规则在 Chat 体上无条件成立，搬到翻译侧同样安全：
+    // 无相关输入时两个函数都返回 false 且一个字节不动。顺序与 `Wire::Chat` 分支一致：先
+    // strict，再空工具。
+    if chat::without_tool_strict(&mut v) {
+        tracing::info!("已删掉翻译后的 Chat 请求里工具上等于默认值的 strict: false（§4.285）");
+    }
+    if chat::without_empty_tools(&mut v) {
+        tracing::info!("已删掉翻译后的 Chat 请求里没有工具时的 tools/tool_choice/parallel_tool_calls（§4.285）");
+    }
+    Ok(v)
+```
+
+1. 两段都在 `tool_pairs_out` 之后（§4.283 → §4.284 → §4.285 的固定顺序）。
+2. 顺序与 `Wire::Chat` 分支一致：`without_tool_strict` 在 `without_empty_tools` 之前（Chat 分支里是 L536 → L636）；但两者操作的对象（`tools[]` 元素里的 `strict` 与顶层三个键）互不相交，先后不影响结果。
+3. 两个函数都返回 `bool`，只有真的改过才记一条 `tracing::info!`。
+
+#### 4.285.3 契约二：被调用的两个函数（未改，只在此列契约）
+
+`chat::without_tool_strict`（§4.260，chat.rs L1444）：
+
+```rust
+pub fn without_tool_strict(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else { return false; };
+    let Some(Value::Array(tools)) = obj.get_mut("tools") else { return false; };
+    let mut changed = false;
+    for t in tools.iter_mut() {
+        let Some(tm) = t.as_object_mut() else { continue; };
+        if tm.get("strict") == Some(&Value::Bool(false)) { tm.remove("strict"); changed = true; }
+        for k in ["function", "custom"] {
+            if let Some(Value::Object(f)) = tm.get_mut(k) {
+                if f.get("strict") == Some(&Value::Bool(false)) { f.remove("strict"); changed = true; }
+            }
+        }
+    }
+    changed
+}
+```
+
+- 只删**值恰为 `false`** 的 `strict`（顶层 / `function` / `custom` 三层）；`strict: true`、非布尔、没有 `tools`、`tools` 不是数组 → 返回 `false` 且一个字节不动。
+- 翻译侧产出的工具形状是 `{"type":"function","function":{…}}`，所以实际命中的是 `function.strict`。
+
+`chat::without_empty_tools`（§4.258，chat.rs L1408）：
+
+```rust
+pub fn without_empty_tools(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else { return false; };
+    match obj.get("tools") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(t)) => { if !t.is_empty() { return false; } }
+        Some(_) => return false,
+    }
+    let mut changed = false;
+    for k in ["tools", "tool_choice", "parallel_tool_calls"] {
+        if obj.remove(k).is_some() { changed = true; }
+    }
+    changed
+}
+```
+
+- 判定只看 `tools`：缺失 / `null` / 空数组 → 删三个键（存在才删）；**非空数组原样不动**；`tools` 不是数组 → 原样不动。
+- 翻译层在 `ct` 为空时本来就不写 `tools`，所以 `obj.get("tools")` 多半是 `None`，此时只删 `tool_choice`（与可能残留的 `parallel_tool_calls`）；若体里根本没有这三样 → 返回 `false`。
+
+#### 4.285.4 与同族函数关系表
+
+| 函数 | 位置 | 分工 |
+|---|---|---|
+| `chat::without_tool_strict`（§4.260） | Chat 请求 / `Wire::Chat` 分支 | 删 `tools[].strict == false` |
+| `chat::without_empty_tools`（§4.258） | Chat 请求 / `Wire::Chat` 分支 | 空 `tools` 时删 `tools`/`tool_choice`/`parallel_tool_calls` |
+| `chat::nameless_calls_out`（§4.274） | 两处：`Wire::Chat` 与翻译侧（§4.283） | 删无名 `tool_calls` 与其结果 |
+| `chat::tool_pairs_out`（§4.253） | 两处：`Wire::Chat` 与翻译侧（§4.284） | 补齐工具调用与结果的配对 |
+| `responses::request_to_chat` 的 `has_tools` 护栏（§4.281） | Responses 翻译内部 | 无工具时不搬 `tool_choice`/`parallel_tool_calls` |
+| **翻译侧追加的 `without_tool_strict` + `without_empty_tools`（本节）** | `normalize_translated_payload` 尾部 | 把 §4.260 / §4.258 接到四种翻译协议上 |
+
+**与 §4.281 的关系**：§4.281 在 Responses 翻译**内部**修掉了「无工具还搬 `tool_choice`」；本节是**出口**的统一护栏，覆盖 Anthropic（`tools: []` + `tool_choice`）、Gemini（`toolConfig` mode 无声明）以及任何翻译后仍残留 `tool_choice` 且没有工具的情形。Responses 体经 §4.281 后已无该问题，本节对它通常是空过（不写字节）。
+
+**为什么不再往翻译函数里搬**：`anthropic.rs` 禁推；Gemini `request_to_chat` 的 `tools`/`tool_choice` 分派有自己形状，逐家改要重复三段规则。出口上一次挂好，规则永远一致。
+
+#### 4.285.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 只删 `strict: false`，不删 `strict: true` | 沿用 §4.260 的既有语义 | `true` 是客户端真的要求严格模式；删 `false` 不改变语义 |
+| 空工具判定以翻译后的 Chat 体为准 | 调 `chat::without_empty_tools(&mut v)` | `tools` 是翻译层写出的 `ct`，没写出就是无工具 |
+| 不碰 `Wire::Chat` 分支 | 原挂点原样 | Chat 线早已有这两条；本节只在翻译侧补挂 |
+| 不引入字节预筛 | 输入已是 `Value` | 与 §4.283/§4.284 相同理由 |
+| 不改 `chat.rs` / `anthropic.rs` | —— | 函数已存在且语义完整；`anthropic.rs` 禁推 |
+| 顺序 strict → empty | 与 `Wire::Chat` 分支一致 | 维护时对照一处即可 |
+
+#### 4.285.6 接入点与出口分发
+
+```text
+relay_any (relay.rs L897)
+  └─ normalize_wire_payload (L483)
+       ├─ Wire::Chat        → 28 条调用（含 without_tool_strict L536 / without_empty_tools L636）
+       └─ other => normalize_translated_payload (L744 → L757)
+            ├─ Completions / Responses / Anthropic / Gemini 翻译
+            ├─ chat::nameless_calls_out      (§4.283)
+            ├─ chat::tool_pairs_out          (§4.284)
+            ├─ chat::without_tool_strict     (§4.285)
+            └─ chat::without_empty_tools     (§4.285)
+```
+
+**覆盖范围**：`Wire::Completions`、`Wire::Responses`、`Wire::Anthropic`、`Wire::Gemini` 四种翻译入口（`relay_any` 的请求归一），流式与非流式共用（门控在请求翻译层，与流无关）。**不覆盖**：`relay_passthrough*` 原样转发（仅 embeddings/rerank，同前几节边界）。
+
+#### 4.285.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0
+cargo test --workspace                                         RC=0
+    gw-api 70（65 + 5）/ gw-cli 4 / gw-core 34 / gw-protocol 351 / gw-runtime 146
+rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs  FMT=0
+cargo clippy -p gw-api --all-targets                           仅历史 warning（relay.rs L38 / L1745 / L1746 / L2561）
+```
+
+5 个单测（全在 `relay.rs` 的 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_translated_responses_tool_loses_its_default_strict` | Responses 工具 `strict: false` → 翻译后 `function.strict` 不存在；`name` 仍在；无 `tool_choice` |
+| `a_translated_responses_tool_keeps_strict_true` | `strict: true` 保留；`tool_choice: "auto"` 与 `parallel_tool_calls: false` 保留 |
+| `a_translated_anthropic_empty_tools_loses_its_tool_choice` | Anthropic `tools: []` + `tool_choice: {"type":"auto"}` → 无 `tools`/`tool_choice`/`parallel_tool_calls`，`messages[0].content` 仍是 `"hi"` |
+| `a_translated_gemini_mode_without_declarations_loses_its_tool_choice` | Gemini `toolConfig…mode: "AUTO"` + 无 `functionDeclarations` → 无 `tools`/`tool_choice` |
+| `a_translated_anthropic_tool_keeps_its_tool_choice_free_body_byte_for_byte` | Anthropic 完整工具 + `tool_choice: {"type":"any"}` → 归一后 `serde_json::to_string` 与直译逐字节相等，且 `tool_choice == "required"` |
+
+改动文件清单（1 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-api/src/relay.rs` | LF | **135255 → 139881 B / 2962 → 3065 行 / 0 CRLF**：`normalize_translated_payload` 尾部追加两段护栏 + 7 行中文注释；5 个单测；**未跑 rustfmt**（按纪律） |
+
+#### 4.285.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（四条）：
+
+1. **无相关输入逐字节不变**：`without_tool_strict` 与 `without_empty_tools` 在无命中时都返回 `false` 且不写任何键；`a_translated_anthropic_tool_keeps_its_tool_choice_free_body_byte_for_byte` 以 `serde_json::to_string` 逐字节比对直译与归一。
+2. **`strict: true` 不动**：只删 `strict == false`，客户端明确要求严格模式的工具原样发给上游。
+3. **非空 `tools` 不动**：`without_empty_tools` 对 `tools` 非空数组直接返回 `false`，不会误删工具旁的 `tool_choice`/`parallel_tool_calls`。
+4. **`Wire::Chat` 路径零改动**：28 条调用顺序与先后不变；本节只影响 `normalize_translated_payload` 的出口。
+
+**已知取舍**（三项）：
+
+- **Anthropic / Gemini 的 `tool_choice` 映射不在这里**：`anthropic_tool_choice`（`auto`→`"auto"`、`any`→`"required"`、`none`→`"none"`、`tool`→`{"type":"function","function":{"name":…}}`）与 Gemini mode 映射（`AUTO`/`ANY`/`NONE`）都在翻译函数内，本节只管「无工具时三键一起去掉」；有工具时映射结果与旧代码逐字节一致。
+- **Responses 的 `strict: false` 是 §4.281 之后的新缺口**：§4.281 处理的是无工具时的 `tool_choice`/`parallel_tool_calls`，`chat_function_from_responses` 搬 `strict` 的行为没变（现在由本节在出口删 `false`）；将来若有人改 `chat_function_from_responses` 只搬 `strict: true`，本节仍兜底，两处不冲突。
+- **Gemini 的 `toolConfig` 在无声明时仍会产出 `tool_choice` 再被删**：翻译层先写、出口再删，多一步但保持「翻译层不改」与「规则只在出口定义一次」；输出与直接不写等价（`serde_json::Map` 键顺序、删除后无残留）。
+
+与最近几节的接续：§4.283 无名调用、§4.284 工具配对、本节 strict 与空工具 —— 三节都是把 `Wire::Chat` 分支里已有的无条件修理挂到 `normalize_translated_payload` 同一个出口上；`normalize_translated_payload` 现在的调用顺序是「无名 → 配对 → strict → 空工具」。翻译侧剩余尚未搬运的同型规则是 `chat::call_ids`（§4.247；翻译层通常已自造 id，价值较低）与 `chat::object_roots`（§4.262；Responses/Anthropic 工具的 schema 根 union 在翻译侧同样会触发 Anthropic 的 `input_schema does not support oneOf…`，属未来可做的下一节）。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
