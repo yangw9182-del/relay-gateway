@@ -784,6 +784,18 @@ fn normalize_translated_payload(
                     obj.insert("response_format".into(), fmt);
                 }
             }
+            // §4.291：Anthropic 的推理强度写在顶层 `output_config.effort`（Claude Desktop 用
+            // low…max 四级），`anthropic::request_to_chat` 同样零命中，翻译出来的 Chat 体
+            // 因此没有 `reasoning_effort`，上游不知道要多想。与 §4.290 的 Gemini 翻译一致：
+            // 只把 `low` / `medium` / `high` 三档原样搬成 Chat 的 `reasoning_effort`；
+            // `anthropic.rs` 已有的 `thinking.budget_tokens` 三档映射（L256–270）不动 ——
+            // 那条是 `thinking` 字段的口径，这条是 `output_config.effort` 的口径，二者都带时
+            // `output_config.effort` 更明确，优先用它。缺字段或不是三档之一时一个字节不动。
+            if let Some(effort) = anthropic_output_effort(raw_val) {
+                if let Some(obj) = chat.as_object_mut() {
+                    obj.insert("reasoning_effort".into(), json!(effort));
+                }
+            }
             chat
         }
         Wire::Gemini => {
@@ -871,6 +883,25 @@ fn anthropic_output_format(payload: &Value) -> Option<Value> {
         "type": "json_schema",
         "json_schema": {"name": "response", "schema": schema.clone()},
     }))
+}
+
+/// §4.291：读 Anthropic 请求顶层 `output_config.effort`，只认 `low` / `medium` / `high`
+/// 三档（上游 `bodyEffort` 的 Anthropic 分支读的就是这个字段；Claude Desktop 的
+/// `low…max` 四级里更细的档位 Chat API 没有对应词）。别的值、缺字段、不是对象一律
+/// 返回 `None`，调用方一个字节不动。
+fn anthropic_output_effort(payload: &Value) -> Option<&'static str> {
+    let e = payload
+        .get("output_config")?
+        .get("effort")?
+        .as_str()?
+        .trim()
+        .to_ascii_lowercase();
+    match e.as_str() {
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        _ => None,
+    }
 }
 
 pub(crate) fn encode_nonstream_response(wire: Wire, chat_json: &Value, req_model: &str) -> Value {
@@ -2772,9 +2803,10 @@ pub type SharedApp = Arc<App>;
 #[cfg(test)]
 mod tests {
     use super::{
-        anthropic_output_format, chat_to_responses_json, encode_nonstream_response, hedge_eligible,
-        max_attempts, names_thread, normalize_translated_payload, normalize_wire_payload,
-        responses_to_chat, thread_unsupported_body, unfence_reply_when_asked,
+        anthropic_output_effort, anthropic_output_format, chat_to_responses_json,
+        encode_nonstream_response, hedge_eligible, max_attempts, names_thread,
+        normalize_translated_payload, normalize_wire_payload, responses_to_chat,
+        thread_unsupported_body, unfence_reply_when_asked,
     };
     use gw_protocol::Wire;
     use serde_json::json;
@@ -3512,5 +3544,89 @@ mod tests {
         let before = serde_json::to_string(&reply).unwrap();
         assert!(!unfence_reply_when_asked(&mut reply, true));
         assert_eq!(serde_json::to_string(&reply).unwrap(), before);
+    }
+
+    #[test]
+    fn an_anthropic_output_config_effort_becomes_chat_reasoning_effort() {
+        for (asked, want) in [("low", "low"), ("medium", "medium"), ("high", "high")] {
+            let req = json!({
+                "model": "claude",
+                "max_tokens": 64,
+                "output_config": {"effort": asked},
+                "messages": [{"role": "user", "content": "hi"}]
+            });
+            let chat = normalize_translated_payload(Wire::Anthropic, &req, None, None).unwrap();
+            assert_eq!(chat["reasoning_effort"], want, "chat was {chat}");
+            assert_eq!(chat["model"], "claude");
+            assert_eq!(chat["messages"][0]["content"], "hi");
+        }
+    }
+
+    #[test]
+    fn an_anthropic_output_config_effort_is_case_insensitive_and_trimmed() {
+        let req = json!({
+            "model": "claude",
+            "max_tokens": 64,
+            "output_config": {"effort": "  HIGH "},
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let chat = normalize_translated_payload(Wire::Anthropic, &req, None, None).unwrap();
+        assert_eq!(chat["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn an_anthropic_output_config_effort_outside_the_three_levels_adds_nothing() {
+        for effort in [json!("none"), json!("minimal"), json!("xhigh"), json!("max"), json!(3), json!(null), json!("")] {
+            let req = json!({
+                "model": "claude",
+                "max_tokens": 64,
+                "output_config": {"effort": effort},
+                "messages": [{"role": "user", "content": "hi"}]
+            });
+            let chat = normalize_translated_payload(Wire::Anthropic, &req, None, None).unwrap();
+            assert!(chat.get("reasoning_effort").is_none(), "chat was {chat}");
+        }
+    }
+
+    #[test]
+    fn an_anthropic_body_without_output_config_effort_is_untouched_by_the_effort_rule() {
+        let req = json!({
+            "model": "claude",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let direct = super::anthropic::request_to_chat(&req).unwrap();
+        let via = normalize_translated_payload(Wire::Anthropic, &req, None, None).unwrap();
+        assert_eq!(
+            serde_json::to_string(&direct).unwrap(),
+            serde_json::to_string(&via).unwrap()
+        );
+        assert!(via.get("reasoning_effort").is_none());
+        assert!(anthropic_output_effort(&req).is_none());
+        assert!(anthropic_output_effort(&json!({"output_config": null})).is_none());
+        assert!(anthropic_output_effort(&json!({"output_config": {"effort": null}})).is_none());
+        assert!(anthropic_output_effort(&json!({"output_config": "high"})).is_none());
+        assert!(anthropic_output_effort(&json!({"messages": []})).is_none());
+    }
+
+    #[test]
+    fn an_anthropic_thinking_budget_still_maps_through_the_existing_rule() {
+        let req = json!({
+            "model": "claude",
+            "max_tokens": 64,
+            "thinking": {"type": "enabled", "budget_tokens": 20000},
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let chat = normalize_translated_payload(Wire::Anthropic, &req, None, None).unwrap();
+        assert_eq!(chat["reasoning_effort"], "high");
+        let both = json!({
+            "model": "claude",
+            "max_tokens": 64,
+            "thinking": {"type": "enabled", "budget_tokens": 20000},
+            "output_config": {"effort": "low"},
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let chat_both = normalize_translated_payload(Wire::Anthropic, &both, None, None).unwrap();
+        assert_eq!(chat_both["reasoning_effort"], "low");
     }
 }
