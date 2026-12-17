@@ -851,6 +851,13 @@ fn normalize_translated_payload(
 /// 移植 magpie `internal/gateway/format.go` 的 `bodyFormat` 之 Anthropic 分支：只有
 /// `type == "json_schema"` 且 `schema` 是对象时才产出形状，名字固定 `response`
 /// （上游 `formatName`）。别的一律返回 `None`，调用方一个字节不动。
+/// §4.289：回复侧去代码围栏的接线。请求要求了结构化输出（`response_format` 是
+/// json_schema / json_object）才把整段回复外面的围栏去掉，移植 magpie
+/// `format_fence.go` 的 `unfencedResult`；识别与去围栏在 `chat::unfenced_reply`。
+fn unfence_reply_when_asked(reply: &mut Value, wants_json: bool) -> bool {
+    chat::unfenced_reply(reply, wants_json)
+}
+
 fn anthropic_output_format(payload: &Value) -> Option<Value> {
     let fmt = payload.get("output_config")?.get("format")?;
     if fmt.get("type").and_then(Value::as_str) != Some("json_schema") {
@@ -1100,6 +1107,10 @@ pub async fn relay_any(
     } else {
         ""
     };
+
+    // §4.289：这个请求是不是要结构化输出（`response_format` 是 json_schema / json_object）。
+    // 回复侧去代码围栏只在这种请求上做 —— 用户只让模型「给个 JSON 例子」时，围栏就是答案本身。
+    let wants_json = chat::asks_json(&payload);
 
     let Some(obj) = payload.as_object_mut() else {
         return wire_error(wire, StatusCode::BAD_REQUEST, "invalid_request_error", "请求体必须是 JSON 对象");
@@ -1516,6 +1527,8 @@ pub async fn relay_any(
                     if let Some(m) = mask_map.as_ref() {
                         m.unmask_value(&mut chat_json);
                     }
+                    // §4.289：codearts 这条出口同样是纯文本答案，围栏规则一并适用。
+                    unfence_reply_when_asked(&mut chat_json, wants_json);
                     let cli_ms = t_req.elapsed().as_millis() as u64;
                     picker::report_ok(&ctx.state, &ctxp, &picked, cli_ms);
                     picker::release(&ctx.state, &picked.gid, &picked.acct_name);
@@ -2098,6 +2111,15 @@ pub async fn relay_any(
                 });
 
                 let mut normalized_opt = parsed_opt;
+                // §4.289：要求了结构化输出的请求，回复若整段被代码围栏包住，去掉围栏再交给
+                // 出口编码（移植 magpie `format_fence.go` 的 `unfencedResult`）。没有围栏时
+                // 不写一个字节，下面的快通道照旧原样透传。
+                let mut reply_unfenced = false;
+                if wants_json {
+                    if let Some(v) = normalized_opt.as_mut() {
+                        reply_unfenced = unfence_reply_when_asked(v, wants_json);
+                    }
+                }
                 let mut rescued_antml = false;
                 if let Some(ref mut chat_val) = normalized_opt {
                     rescued_antml = crate::routing_policy::rescue_antml_text_tool_calls(chat_val);
@@ -2182,6 +2204,7 @@ pub async fn relay_any(
                     && !rescued_antml
                     && !bun_modified
                     && !usage_mended
+                    && !reply_unfenced
                 {
                     body
                 } else if let Some(mut chat_val) = normalized_opt {
@@ -2749,9 +2772,9 @@ pub type SharedApp = Arc<App>;
 #[cfg(test)]
 mod tests {
     use super::{
-        anthropic_output_format, chat_to_responses_json, hedge_eligible, max_attempts, names_thread,
-        normalize_translated_payload, normalize_wire_payload, responses_to_chat,
-        thread_unsupported_body,
+        anthropic_output_format, chat_to_responses_json, encode_nonstream_response, hedge_eligible,
+        max_attempts, names_thread, normalize_translated_payload, normalize_wire_payload,
+        responses_to_chat, thread_unsupported_body, unfence_reply_when_asked,
     };
     use gw_protocol::Wire;
     use serde_json::json;
@@ -3430,5 +3453,64 @@ mod tests {
         assert!(anthropic_output_format(&json!({"output_config": null})).is_none());
         assert!(anthropic_output_format(&json!({"output_config": {"format": null}})).is_none());
         assert!(anthropic_output_format(&json!({"messages": []})).is_none());
+    }
+
+    #[test]
+    fn a_json_request_is_recognized_before_the_reply_fence_rule_runs() {
+        let req = json!({
+            "model": "claude",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "give me json"}],
+            "output_config": {"format": {"type": "json_schema", "schema": {"type": "object"}}}
+        });
+        let chat = normalize_translated_payload(Wire::Anthropic, &req, None, None).unwrap();
+        assert!(gw_protocol::chat::asks_json(&chat));
+        let plain = json!({"model": "claude", "messages": [{"role": "user", "content": "hi"}]});
+        let plain_chat = normalize_translated_payload(Wire::Anthropic, &plain, None, None).unwrap();
+        assert!(!gw_protocol::chat::asks_json(&plain_chat));
+    }
+
+    #[test]
+    fn a_fenced_reply_to_a_json_request_is_unfenced_before_encoding() {
+        let mut reply = json!({
+            "id": "chatcmpl-1", "object": "chat.completion", "model": "gpt-5",
+            "choices": [{"index": 0, "message": {"role": "assistant",
+                "content": "```json\n{\"answer\":42}\n```"}, "finish_reason": "stop"}]
+        });
+        assert!(unfence_reply_when_asked(&mut reply, true));
+        let chat_out = encode_nonstream_response(Wire::Chat, &reply, "gpt-5");
+        assert_eq!(chat_out["choices"][0]["message"]["content"], "{\"answer\":42}");
+    }
+
+    #[test]
+    fn a_fenced_reply_to_a_plain_request_keeps_its_fence_byte_for_byte() {
+        let mut reply = json!({
+            "id": "chatcmpl-1", "object": "chat.completion", "model": "gpt-5",
+            "choices": [{"index": 0, "message": {"role": "assistant",
+                "content": "```json\n{\"answer\":42}\n```"}, "finish_reason": "stop"}]
+        });
+        let before = serde_json::to_string(&reply).unwrap();
+        assert!(!unfence_reply_when_asked(&mut reply, false));
+        assert_eq!(serde_json::to_string(&reply).unwrap(), before);
+    }
+
+    #[test]
+    fn an_unfenced_reply_is_left_alone_by_the_fence_rule() {
+        let mut reply = json!({
+            "choices": [{"message": {"role": "assistant", "content": "{\"answer\":42}"}}]
+        });
+        let before = serde_json::to_string(&reply).unwrap();
+        assert!(!unfence_reply_when_asked(&mut reply, true));
+        assert_eq!(serde_json::to_string(&reply).unwrap(), before);
+    }
+
+    #[test]
+    fn a_non_json_fence_is_left_alone_by_the_reply_fence_rule() {
+        let mut reply = json!({
+            "choices": [{"message": {"role": "assistant", "content": "```sql\nSELECT 1\n```"}}]
+        });
+        let before = serde_json::to_string(&reply).unwrap();
+        assert!(!unfence_reply_when_asked(&mut reply, true));
+        assert_eq!(serde_json::to_string(&reply).unwrap(), before);
     }
 }

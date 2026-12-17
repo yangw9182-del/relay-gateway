@@ -4025,6 +4025,81 @@ pub fn may_mend_usage(body: &[u8]) -> bool {
     body.windows(CACHED.len()).filter(|w| *w == CACHED).count() > 1
 }
 
+/// §4.289：去掉包住整段回复的代码围栏，移植 magpie `internal/gateway/format_fence.go`
+/// 的 `unfence`。只有当整段 trim 后以 ``` 开头**且**以 ``` 结尾、长度至少 6、第一行标记
+/// 为空或 `json`（不分大小写）、围栏内部是合法 JSON 时才去掉；其它一律原样（返回 None）。
+pub fn unfence(said: &str) -> Option<String> {
+    let t = said.trim();
+    if t.len() < 6 || !t.starts_with("```") || !t.ends_with("```") {
+        return None;
+    }
+    let nl = t.find('\n')?;
+    let tag = t[3..nl].trim();
+    if !tag.is_empty() && !tag.eq_ignore_ascii_case("json") {
+        return None;
+    }
+    let inner = t[nl + 1..t.len() - 3].trim();
+    if serde_json::from_str::<Value>(inner).is_err() {
+        return None;
+    }
+    Some(inner.to_string())
+}
+
+/// §4.289：请求有没有要求结构化输出（`response_format.type` 是 `json_schema` 或
+/// `json_object`）。对应上游 `wantsJSON()` 的 `Format != nil` 那半截。
+pub fn asks_json(payload: &Value) -> bool {
+    matches!(
+        payload
+            .get("response_format")
+            .and_then(|f| f.get("type"))
+            .and_then(Value::as_str),
+        Some("json_schema") | Some("json_object")
+    )
+}
+
+/// §4.289：回复侧去围栏，移植 magpie `format_fence.go` 的 `unfencedResult`：只有请求
+/// 要求了结构化输出（`asked` 为真）时才动，把每个 `choices[].message.content` 里包住
+/// 整段 JSON 的代码围栏去掉（content 是字符串，或 text parts 数组里的 `type=="text"`
+/// 项）。没有可去围栏的文本返回 false 且不写一个字节。
+pub fn unfenced_reply(payload: &mut Value, asked: bool) -> bool {
+    if !asked {
+        return false;
+    }
+    let Some(choices) = payload.get_mut("choices").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for ch in choices {
+        let Some(msg) = ch.get_mut("message") else {
+            continue;
+        };
+        match msg.get_mut("content") {
+            Some(Value::String(s)) => {
+                if let Some(u) = unfence(s) {
+                    *s = u;
+                    changed = true;
+                }
+            }
+            Some(Value::Array(parts)) => {
+                for p in parts {
+                    if p.get("type").and_then(Value::as_str) != Some("text") {
+                        continue;
+                    }
+                    let text = p.get("text").and_then(Value::as_str).map(str::to_string);
+                    if let Some(u) = text.as_deref().and_then(unfence) {
+                        if let Some(obj) = p.as_object_mut() {
+                            obj.insert("text".into(), Value::String(u));
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
 /// 把回复 `payload["usage"]` 里非 OpenAI 名（DeepSeek 的 `prompt_cache_hit_tokens`、
 /// Moonshot 的顶层 `cached_tokens`、Mistral 的 `num_cached_tokens`、Anthropic 的
 /// `cache_read_input_tokens`/`cache_creation_input_tokens`）的缓存计数，再按 OpenAI 的
@@ -9337,5 +9412,81 @@ mod tests {
             reply["usage"]["prompt_tokens_details"],
             json!({"cached_tokens": 4, "cache_write_tokens": 0})
         );
+    }
+
+    #[test]
+    fn unfence_strips_a_json_fence_around_a_whole_value() {
+        assert_eq!(
+            unfence("```json\n{\"a\":1}\n```").as_deref(),
+            Some("{\"a\":1}")
+        );
+        assert_eq!(unfence("```\n[1,2]\n```").as_deref(), Some("[1,2]"));
+        assert_eq!(
+            unfence("  ```JSON\n  {\"a\": 1}\n  ```  ").as_deref(),
+            Some("{\"a\": 1}")
+        );
+        assert_eq!(unfence("``` json\n\"x\"\n```").as_deref(), Some("\"x\""));
+    }
+
+    #[test]
+    fn unfence_keeps_other_fences_and_invalid_text() {
+        assert_eq!(unfence("```python\n{\"a\":1}\n```"), None);
+        assert_eq!(unfence("```json\nnot json\n```"), None);
+        assert_eq!(unfence("```json\n{\"a\":1}\n``` trailing"), None);
+        assert_eq!(unfence("{\"a\":1}"), None);
+        assert_eq!(unfence("```"), None);
+        assert_eq!(unfence("```json\n```"), None);
+        assert_eq!(unfence("```json {\"a\":1}```"), None);
+    }
+
+    #[test]
+    fn asks_json_reads_only_json_response_formats() {
+        assert!(asks_json(
+            &json!({"response_format": {"type": "json_schema"}})
+        ));
+        assert!(asks_json(
+            &json!({"response_format": {"type": "json_object"}})
+        ));
+        assert!(!asks_json(&json!({"response_format": {"type": "text"}})));
+        assert!(!asks_json(&json!({"response_format": {}})));
+        assert!(!asks_json(&json!({"messages": []})));
+        assert!(!asks_json(&json!("response_format")));
+    }
+
+    #[test]
+    fn unfenced_reply_unwraps_string_and_text_parts_only_when_asked() {
+        let mut reply = json!({"choices": [{"message": {"role": "assistant",
+            "content": "```json\n{\"ok\":true}\n```"}}]});
+        assert!(unfenced_reply(&mut reply, true));
+        assert_eq!(reply["choices"][0]["message"]["content"], "{\"ok\":true}");
+
+        let mut parts = json!({"choices": [{"message": {"content": [
+            {"type": "text", "text": "```json\n[1]\n```"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}
+        ]}}]});
+        assert!(unfenced_reply(&mut parts, true));
+        assert_eq!(parts["choices"][0]["message"]["content"][0]["text"], "[1]");
+        assert_eq!(
+            parts["choices"][0]["message"]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,AA"
+        );
+
+        let mut unasked =
+            json!({"choices": [{"message": {"content": "```json\n{\"ok\":true}\n```"}}]});
+        assert!(!unfenced_reply(&mut unasked, false));
+        assert_eq!(
+            unasked["choices"][0]["message"]["content"],
+            "```json\n{\"ok\":true}\n```"
+        );
+    }
+
+    #[test]
+    fn unfenced_reply_leaves_a_plain_answer_untouched() {
+        let mut plain = json!({"choices": [{"message": {"content": "{\"ok\":true}"}}]});
+        assert!(!unfenced_reply(&mut plain, true));
+        let mut other = json!({"choices": [{"message": {"content": "```python\nx=1\n```"}}]});
+        assert!(!unfenced_reply(&mut other, true));
+        let mut no_choices = json!({"error": {"message": "x"}});
+        assert!(!unfenced_reply(&mut no_choices, true));
     }
 }
