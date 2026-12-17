@@ -36624,6 +36624,190 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
 
 与最近几节的接续：§4.242 归一 tool 形状、§4.260 删 `strict: false`、§4.261 补历史 stub、§4.262 折根 union、§4.263 补空 `required`、§4.266 修 DeepSeek 的 token 字段与 `pattern` 空字符、§4.267 修 Grok 的字符类转义、**§4.268 给 Kimi 的纯枚举节点补 `type`**、本节给 Kimi 的 `$ref` 链末端补 `type` —— 九节都在同一份 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律，让各家严格上游的 schema 校验都能过。
 
+### 4.271 magpie kimi_schema 的 kimiLockedSampling 删掉 Kimi 锁死的 temperature 与 top_p（chat::kimi_locked_sampling）
+
+#### 4.271.1 本轮范围与结论
+
+从 `kimi-k2.5` 起，凡是这一批模型，服务端都把采样参数**锁死在某一个值**上，客户端带自己的默认值就被拒：
+
+```text
+Volcengine Ark: `temperature` only 1 is allowed for this model
+invalid temperature: only 1 is allowed for this model
+```
+
+（#4495。VS Code Copilot 的 chat 请求带 `temperature: 0.1` 与 `top_p: 1`；关掉 thinking 的 K2.5/K2.6 还只收 `0.6`。）拒绝发生在任何一个 token 被读之前，整轮失败。
+
+本轮把 magpie `internal/gateway/kimi_schema.go`（pin `7eb2342`，18612 B）里的 `kimiLockedSampling` / `kimiLockedSamplingModel` / `leadingInt` 移植成 `chat::kimi_locked_sampling` + `chat::kimi_locked_sampling_model` + `leading_int`：命中时把**顶层**的 `temperature` 和 `top_p` 删掉，让服务端按模型与模式自己填。
+
+| 模型名 | 是否删 | 理由 |
+|---|---|---|
+| `kimi-k2.5` / `kimi-k2.6` | 删 | K2.5 起锁定 |
+| `kimi-k3` / `kimi-k3-agent` | 删 | major ≥ 3 |
+| `kimi-for-coding` / `kimi-for-coding-2026` | 删 | Kimi Code 自己的模型 |
+| `k2d8-preview` / `k3d1-agent` | 删 | Kimi Work 把版本点写成 `d`（K2.8 / K3.1） |
+| `moonshotai/kimi-k2.5` / `KIMI-K2.5` | 删 | 忽略 `vendor/` 前缀，大小写不敏感 |
+| `moonshot-v1-8k` | 不删 | 收范围 |
+| `kimi-k2-0905-preview` | 不删 | 收范围 |
+| `kimi-k2-thinking` | 不删 | 收范围 |
+| `kimi-latest` | 不删 | 收范围 |
+| `kimi-k2.4` / `kimi-k1.5` / `kimi-k2` | 不删 | minor < 5 / 形状不对 |
+| 别的厂商（gpt / claude / deepseek / 空串） | 不删 | 门控不进 |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs`：`pub fn kimi_locked_sampling_model(&str) -> bool`、`pub fn kimi_locked_sampling(&mut Value) -> bool`、私有 `leading_int` + 8 个单测 |
+| 挂点 | `crates/gw-api/src/relay.rs` 的 `normalize_wire_payload`：`Wire::Chat` 分支最末（§4.270 之后、`Ok(v)` 之前），带 `asked_model` 门控 |
+| 依赖 | 无新增（纯 `serde_json` + `std`，`Cargo.toml` / `Cargo.lock` 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 262 → **270**）；clippy 零 warning；`rustfmt --check chat.rs` RC=0 |
+
+**这是行为改动，不是等价变换**：删掉 `temperature` / `top_p` 会改变输出的随机性 —— 但那些值本来就被上游拒掉整轮，删掉至少让请求能跑。这与 §4.264（删 Grok 不收的停止序列）同类，已写进 §4.271.8。
+
+**明确不做**：同文件的 `kimiToolEnumTypes`（§4.268 已落）、`kimiToolRefTypes`（§4.270 已落）之外没有别的。`isArk` / `PluginProvider() == "kimi-work"` 这两个上游门控本地不做 —— 本地 `Group` 配置没有厂商 preset 层也没有插件概念，只按模型名判断（见 §4.271.8 取舍）。
+
+#### 4.271.2 契约一：`kimi_locked_sampling_model`
+
+```rust
+pub fn kimi_locked_sampling_model(model: &str) -> bool
+```
+
+1. `to_ascii_lowercase()`，取**最后一个** `/` 之后的那截（`moonshotai/kimi-k2.5` → `kimi-k2.5`）；
+2. 以 `kimi-for-coding` 开头 → `true`；
+3. 去前缀：先试 `kimi-k`，没有再试单个 `k`；都不匹配 → `false`（`moonshot-v1-8k`、`kimi-latest` 在这里就出局）；
+4. `leading_int(v)`：开头没有十进制数字 → `false`；
+5. `major != 2` → 返回 `major >= 3`（`k3` → true，`k1` → false）；
+6. `major == 2` → 后面必须紧跟 `.` 或 `d`，否则 `false`（`kimi-k2-thinking`、`kimi-k2-0905-preview` 在这里出局）；
+7. 读紧跟的整数 `minor`，返回 `minor >= 5`。
+
+**`d` 这个怪形状的来源**：Kimi Work 的菜单把版本点写成 `d` —— `k2d8-preview` 是 K2.8、`k3d1-agent` 是 K3.1。上游注释原话（"Kimi Work writes the version's dot as a d"）。
+
+#### 4.271.3 契约二：`kimi_locked_sampling` 与 `leading_int`
+
+```rust
+pub fn kimi_locked_sampling(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else { return false };
+    let mut changed = false;
+    for k in ["temperature", "top_p"] {
+        if obj.remove(k).is_some() { changed = true; }
+    }
+    changed
+}
+```
+
+只动**顶层**两个键。工具参数里名叫 `temperature` 的属性、消息里出现这个词的文本都一个字节不动（测试 `a_sampling_key_below_the_top_level_is_not_the_one_removed` 钉住）。两个键都不存在 → `false` 且不写任何字节。
+
+```rust
+fn leading_int(s: &str) -> Option<(i64, &str)>
+```
+
+数 `s` 开头的 ASCII 十进制位，没有就是 `None`；有就 `s[..i].parse::<i64>()`，返回 `(值, 剩下的那截)`。与 Go 的 `leadingInt` 一致：`"25-preview"` → `(25, "-preview")`，`"-3"` → `None`，`""` → `None`。
+
+**为什么不删 `max_tokens` / `seed` / `stream`**：上游也没删。锁的只有那两个采样参数，其余字段是各上游都认的 Chat 字段。
+
+#### 4.271.4 与同族模型门控函数的关系
+
+| 函数 | 判别方式 | 本轮关系 |
+|---|---|---|
+| `kimi_model`（§4.255） | 小写 `contains("kimi")` 或 `contains("moonshot")` | 更宽：`moonshot-v1-8k`、`kimi-latest` 也算 Kimi。本轮的 `kimi_locked_sampling_model` 是它的**真子集**（除 `k3*` / `k2d8-preview` 这两种不含 "kimi" 的字面） |
+| `kimi_locked_sampling_model`（本节） | 版本号解析 | 更严：只认锁定采样参数的那批 |
+| `mistral_model`（§4.256） | `contains` mistral/ministral/magistral/codestral/pixtral | 无关 |
+| `grok_model`（§4.264） | `contains("grok")` | 无关 |
+| `deepseek_model`（§4.266） | 最后一个 `/` 之后 `starts_with("deepseek")` | 同一种「取末段再判前缀」的形状，本节再多一层版本号 |
+
+注意 `k3d1-agent` / `k2d8-preview` 不含 "kimi" 字样，所以**不能**复用 `kimi_model` 做门控 —— 必须用本节这个按版本号判的函数。这是本轮唯一不能用既有门控的地方。
+
+#### 4.271.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 只动顶层两个键 | `obj.remove(k)`，不递归 | 工具 schema 里的 `temperature` 属性是参数名，删了是误伤 |
+| 门控靠模型名 | `kimi_locked_sampling_model` | 本地无厂商 preset 层 / 无插件概念 |
+| 不写回默认值 | 只删不加 | 上游明说「删掉之后由服务端按模型与模式自己填，所以这里不写任何数字」 |
+| 两个键独立判 | 各自 `remove().is_some()` | 只带 `top_p` 的请求也要修 |
+| 不新建依赖 | 纯 `std` + `serde_json` | 版本号解析手写，不引 regex |
+
+#### 4.271.6 接入点与出口分发
+
+`crates/gw-api/src/relay.rs` 的 `normalize_wire_payload` 的 `Wire::Chat` 分支最末：
+
+```rust
+if asked_model.as_deref().is_some_and(chat::kimi_model)
+    && chat::kimi_tool_ref_types(&mut v)
+{ ... §4.270 }
+// §4.271：从 kimi-k2.5 起，Moonshot / Kimi Code / 火山 Ark 上的这批模型把
+// temperature 与 top_p 锁死在某一个值，客户端带自己的默认值（VS Code Copilot
+// 带 0.1 与 1）就被 400 "invalid temperature: only 1 is allowed for this model"
+// 拒掉整轮（#4495），关掉 thinking 的 K2.5/K2.6 还只收 0.6。删掉这两个键由
+// 服务端按模型与模式自己填；收范围的那些（moonshot-v1-*、kimi-k2-thinking 等）
+// 与别的模型都逐字节不动。
+if asked_model
+    .as_deref()
+    .is_some_and(chat::kimi_locked_sampling_model)
+    && chat::kimi_locked_sampling(&mut v)
+{
+    tracing::info!("已删掉 Chat 请求里 Kimi 锁死的 temperature 与 top_p（§4.271）");
+}
+Ok(v)
+```
+
+**为什么必须在这一层**：`relay_any` 后面有一段重编码（插 `model`、`extra_body_for`），但 `cap_body` 缓存命中会**绕过**那段重编码；若只在重编码处删，命中缓存的请求就漏了。`normalize_wire_payload` 在任何缓存/重编码之前对 `Value` 生效。
+
+**放在最末**：`asked_model` 是 §4.255 处算好的局部值；放到最后可以保证前面各步（尤其 §4.242 `shape_tools` 会改 `tools`）都完成后才判，也不会因为前面某步动了 `model` 而让门控读到不同的值。
+
+**覆盖范围**：凡经 `normalize_wire_payload(Wire::Chat, …)` 的请求（`chat_completions`、`global_chat`、`responses`、`messages`、`legacy_completions`、`gemini` 等）都被覆盖。**不经过**该函数的原样转发路径（`relay_passthrough_core` 及 `passthrough_for_group`）不享受本条 —— 与前面各节同样的边界。
+
+出口侧不需要改动。
+
+#### 4.271.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0
+cargo test --workspace                                         RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 270（262 + 8），0 failed
+cargo test -p gw-protocol                                      270 passed / 0 failed
+cargo clippy -p gw-protocol -p gw-api --all-targets             CLIPPY_DONE（新代码零 warning）
+rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
+```
+
+8 个单测（追加在 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `kimi_k2_5_and_later_lock_their_sampling` | 10 个锁定名全 `true`（含 `k2d8-preview`、`k3d1-agent`、`moonshotai/kimi-k2.5`、`KIMI-K2.5`） |
+| `kimi_models_that_take_a_range_are_left_alone` | 11 个非锁定名全 `false`（`moonshot-v1-8k` / `kimi-k2-thinking` / `kimi-k2.4` / `kimi-k2` / 空串 …） |
+| `a_locked_kimi_request_loses_its_sampling_fields` | 两个键都删、`messages` 留着；再跑 `false` 不变 |
+| `only_the_sampling_field_that_is_there_goes` | 只有 `temperature` / 只有 `top_p` / 都没有（`false` 不变） |
+| `bodies_that_are_not_objects_are_left_alone_for_sampling` | 数组体、字符串体 → `false` 不变 |
+| `a_sampling_key_below_the_top_level_is_not_the_one_removed` | 消息里的 `temperature` 与工具参数里的 `temperature` 属性都不动 |
+| `other_top_level_fields_survive_the_sampling_removal` | `max_tokens` / `stream` / `seed` 都留着 |
+| `leading_int_reads_the_digits_a_name_begins_with` | `"25-preview"` → `(25,"-preview")`、`"3"` → `(3,"")`、`"-3"` / `""` → `None` |
+
+改动文件清单（2 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/chat.rs` | LF | **271769 B → 279292 B**：在 `known_type` 之后、`mod tests` 之前新增 `kimi_locked_sampling_model` + `leading_int` + `kimi_locked_sampling` + 8 测；已 rustfmt |
+| `crates/gw-api/src/relay.rs` | LF | **118860 B → 119755 B**：`normalize_wire_payload` Chat 分支最末加 8 行中文注释 + 门控调用 |
+
+#### 4.271.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（五条）：
+
+1. **不锁定的模型一个字节不动**：`asked_model.as_deref().is_some_and(chat::kimi_locked_sampling_model)` 为 false 时整个 `&&` 短路，`kimi_locked_sampling` 不被调用。
+2. **没有采样字段不动**：两个键都不在时 `changed` 保持 false，`Value` 不变。
+3. **非对象体不动**：`as_object_mut()` 失败即 `false`。
+4. **只删两个顶层键**：`messages` / `max_tokens` / `stream` / `seed` / `tools` 全部原样，测试逐项钉住。
+5. **与前面的 Kimi 两步互不干扰**：§4.268 补 `type`、§4.270 补 `$ref` 链末端 `type`、本节删采样字段，改的是三处不同的键。
+
+**已知取舍**（四项）：
+
+- **这是行为改动**：删掉 `temperature` / `top_p` 会改变输出的随机性。理由与 §4.264 同：这些值在上游本来就被 400 拒掉整轮，删掉至少让请求能跑；服务端会按模型与模式填它唯一接受的那个值。
+- **门控比上游宽**：上游还要求 `isKimi(p,to) || isArk(p) || p.PluginProvider() == "kimi-work"`（只有 Kimi 两个平台、火山 Ark、Kimi Work 插件才改）。本地没有厂商 host 层也没有插件概念，只按模型名判断 —— 好处是经中继的 Kimi 请求也被覆盖，坏处是「某个自建的、其实收自定义 `temperature` 的 Kimi 兼容服务端」也会被删掉这两个键。
+- **版本号解析只认 `kX.Y` / `kXdY` 两种写法**：上游也只认这两种（`leadingInt` 之后紧跟 `.` 或 `d`）。将来若出现 `kimi-k2-5` 这种用连字符写版本的名字，会被当成「不锁定」放过 —— 届时按上游同步即可。
+- **只覆盖 `normalize_wire_payload` 的 Chat 分支**：`relay_passthrough*` 原样转发路径不改 body。
+
+与最近几节的接续：§4.268 管「只有 enum/const 的 Kimi 工具 schema 补 type」、§4.270 管「`$ref` 链末端补 type」、本节管「删 Kimi 锁死的采样参数」—— 三节都出自 magpie 的 `kimi_schema.go`，都在 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律。前两节是**语义等价**的 schema 修补，本节与 §4.264 一样是真正的行为改动，已在上方写明。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
