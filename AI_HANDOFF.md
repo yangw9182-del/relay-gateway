@@ -44553,6 +44553,299 @@ base_tree 8f2d02f5 → tree a13ead4543984991f8811b553063c68fa2eedf19
 
 **与最近几节的接续**：§4.301（`configuration_update`）、§4.302（system-reminder）、§4.303（`reasoning` 输入项）、§4.304（回复侧 reasoning 输出项）之后，本节补的是 Responses 翻译侧剩下的输入项之一——**文件附件 `input_file`**（`request_to_chat` 的 content 部件与独立项两路）。`readResponsesFor` 里仍未移植的输入项还有 `web_search_call`（L541–551，本地 Chat 形状无 Search part 面，语义弱）；§4.304 的已记录取舍（流式多轮 thinking 交错、`encrypted_content` 密封体面）也继续留待后续。
 
+### 4.306 Responses 流式编码器：thinking/text 交错时另开新的 reasoning/message 输出项（responses::ResponsesStreamEncoder）
+
+#### 4.306.1 本轮范围与结论
+
+§4.304 给 `ResponsesStreamEncoder` 加了 reasoning 输出项，但只留了**单槽**：一个 `think_item_id/think_output_idx/think_acc/think_closed` 和一个 `msg_item_id/msg_output_idx/text_acc/msg_closed`。`close_think_if_open` / `close_msg_if_open` 只关不重开。如果一条 Chat 流是 **thinking → text → thinking**（或 text → thinking → text）交错，第二段思考再来时 `ensure_think_started` 看到 `think_output_idx` 已 `Some`，直接返回旧的 `output_index`，`on_event` 就往**已关闭的第一项**里继续追加 `reasoning_summary_text.delta`（`item_id` 仍是旧 id）；最终 `response.completed` 的 `output` 里那一项还是第一段的 summary（`think_acc` 是旧值加新段，也没发第二次 `summary_text.done`），客户端永远看不到第二个 `output_item.added`。
+
+上游 magpie（`mag_responses_base.go`）的 `responsesEncoder` 是按需换项的：`openItem` 先关旧项再开新项，`KText` / `KThink` 发现 `e.open` 不是当前 kind 就 `openItem`（新的 `e.item++`、新 id、`response.output_item.added`、`content_part.added` / `reasoning_summary_part.added`）；关闭时 `closeAs(Text/Thinking)` 发 done 事件并把完成项交给最终 output。
+
+本轮在本地按同样口径落地：**槽已关闭再遇同类 delta 就另开一个新项（新 id、新 output_index、空累积）**；**没有交错（思考后接正文、或只有正文）的流事件与 `output` 一个字节不变**。
+
+| 场景（Chat 流 delta 序列） | 之前 | 之后 |
+|---|---|---|
+| `reasoning_content:"why"` → `content:"Hi"` | 14 事件，`output=[reasoning, message]` | **逐字节不变**（14 事件，[reasoning, message]） |
+| `reasoning_content:"first"` → `content:"Hi"` → `reasoning_content:"second"` | 第二段思考 delta 仍发在 `output_index 0` 的旧 reasoning 项下（不产新 `output_item.added`，不发第二次 done）；`completed.output` 仍 2 项 | 20 事件：第二段思考另开 `output_index 2` 的**新** reasoning 项（新 id），`output=[reasoning "first", message "Hi", reasoning "second"]` |
+| `content:"Hello"` → `reasoning_content:"hmm"` → `content:" again"` | 第三段正文 delta 仍发在 `output_index 0` 的旧 message 项下；`output` 只有 [message "Hello again", reasoning "hmm"] 两项 | 3 个 `output_item.added`：message(0) / reasoning(1) / **新** message(2，新 id)；`output=[message "Hello", reasoning "hmm", message " again"]` |
+| 无正文只有思考 / 只有正文 | 既有行为 | 不变 |
+| 工具调用（`tool_calls`） | 关掉开着的 think/msg，工具各自 `output_index`；`output` 里工具在最末 | 不变（`finished` 先取已关闭的 think/msg，工具仍循环追加在最后） |
+
+**依据**（上游 `mag_responses_base.go`，pin 7eb2342）：
+
+```go
+// openItem（L2473–2487）：换项就关旧项、e.item++、新 id、发 output_item.added
+e.closeItem()
+if k != Thinking { e.release(phaseCommentary) }
+e.item++
+e.open, e.itemID = k, prefix+newID()
+if k == Thinking && e.thinkID != "" { e.itemID = e.thinkID }
+item["id"] = e.itemID; item["status"] = "in_progress"
+e.send("response.output_item.added", map[string]any{"output_index": e.item, "item": item})
+
+// event KText（L2496–2506）：kind 变了就开一个新的 message item + content_part.added
+if e.open != Text {
+    e.openItem(Text, "msg_", map[string]any{"type": "message", "role": "assistant", "content": []any{}})
+    e.send("response.content_part.added", ... part: output_text "", annotations: [], logprobs: [])
+}
+e.text.WriteString(s); e.send("response.output_text.delta", ...)
+
+// event KThink（L2507–2520）：kind 变了（或 thinkNew/bare）就开新的 reasoning item
+if e.open != Thinking || e.thinkNew || e.bare {
+    if e.open != Thinking || e.thinkNew {
+        e.openItem(Thinking, "rs_", map[string]any{"type": "reasoning", "summary": []any{}})
+    }
+    e.bare = false
+    e.send("response.reasoning_summary_part.added", ... part: summary_text "")
+}
+e.think.WriteString(s); e.send("response.reasoning_summary_text.delta", ...)
+
+// closeAs（L2417–2464）：Text 发 output_text.done + content_part.done + item done；
+// Thinking 发 reasoning_summary_text.done / reasoning_summary_part.done / item done {status:"completed", summary}
+```
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/responses.rs`：`ResponsesStreamEncoder` 新增 `finished: Vec<Value>`；`ensure_msg_started` / `ensure_think_started` 增加「已关闭则重开一个新项」分支；`close_think_if_open` / `close_msg_if_open` 末尾把完成项 `finished.push(item)`；`emit_completed` 用 `std::mem::take(&mut self.finished)` 取代旧的 `think_first` + 两段固定 push；3 个单测 + 1 个 `collect_sse_events` helper |
+| 接线 | 无单独接线：`relay.rs::make_encoder` 本来就用 `ResponsesStreamEncoder::new(model)`；`on_event` 一行未改（think/content/tool_calls 三支本来就先 `close_*` 再 `ensure_*`，新的重开逻辑在 `ensure_*` 里生效） |
+| 依赖 | 无新增（Cargo.toml / Cargo.lock 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 430 → **433**）；`rustfmt --check` RC=0；clippy 无新 warning |
+
+#### 4.306.2 契约一：`finished` 与 `emit_completed` 的最终 `output`
+
+**字段**（`ResponsesStreamEncoder`，L1190–1192）：
+
+```rust
+    // §4.306：已关闭的输出项（reasoning / message），按关闭顺序（即 output_index
+    // 顺序）累积；思考与正文交错时每段各产一个新项，emit_completed 用它拼 output。
+    finished: Vec<Value>,
+```
+
+`new()` 里 `finished: Vec::new()`（在 `tools: BTreeMap::new()` 之前）。
+
+**`emit_completed`**（L1424–1479）：
+
+```rust
+    fn emit_completed(&mut self, out: &mut Vec<Bytes>) {
+        if self.completed { return; }
+        self.completed = true;
+        self.ensure_created(out);
+        self.close_msg_if_open(out);
+        self.close_think_if_open(out);
+
+        // §4.304 / §4.306：已关闭的 reasoning / message 项在 close_* 里按关闭顺序
+        // 进 finished（就是 output_index 顺序）；这里先关掉仍开着的，再拿 finished。
+        // 没有交错时与旧输出完全一致（思考在文本前 = 它先开先关）。
+        let mut final_output = std::mem::take(&mut self.finished);
+        for t in self.tools.values_mut() {
+            // …既有：function_call_arguments.done + output_item.done + item
+            final_output.push(item);
+        }
+        let comp = json!({
+            "type": "response.completed",
+            "response": { "id": self.resp_id, "object": "response", "model": self.model,
+                          "status": "completed", "output": final_output, "usage": self.usage }
+        });
+        out.push(frame(Some("response.completed"), &comp.to_string()));
+    }
+```
+
+1. **`output` 的顺序 = 关闭顺序 = `output_index` 顺序**：每个 `close_*` 在发完 `output_item.done` 后把完成项 `push` 进 `finished`；`next_output_index` 只在开新项时递增，所以「先开先关」的项按 `output_index` 0,1,2… 入列，`finished` 本身就是按 `output_index` 排好的。
+2. **`close_msg_if_open` 仍先于 `close_think_if_open` 调用**：这是 §4.304 的既有顺序；同一个 delta 不会同时带非空 content 与 thinking，所以 `emit_completed` 时最多只有一个槽还开着，顺序不影响结果。
+3. **非交错流与旧实现逐字节一致**：旧的 `emit_completed` 先构造一个 `Vec`，然后若 `think_output_idx.is_some()` push think item、若 `msg_output_idx.is_some()` push message item，最后 `if think_first` 交换顺序（reasoning 在 message 前）。
+   - 只有正文：`finished` = [message]，旧 = [message]；
+   - 常规「思考 → 正文」：think 项在 `on_event` 的 content 分支里先关（先 push），message 在 `emit_completed` 关（后 push）→ `finished` = [reasoning, message]，旧 = [reasoning, message]；
+   - 只有思考：`finished` = [reasoning]，旧 = [reasoning]。
+   所以旧测试 `stream_encoder_emits_eight_responses_events_without_done`、`the_reasoning_of_a_streamed_reply_becomes_reasoning_summary_events`（14 事件序列）、`every_streamed_output_text_part_carries_its_annotations_for_responses` 等原样通过。
+4. **工具仍在最后**：`tools` 不进 `finished`，`emit_completed` 里在 `std::mem::take` 之后遍历 `self.tools.values_mut()` 追加（既有行为），所以「中间开了 reasoning/message，之后又有 tool_calls」时工具项的 `output` 位置仍在所有已关闭 reasoning/message 项之后——与 §4.304 起的既有取舍一致（见 .8）。
+5. **`std::mem::take` 清空 `finished`**：`emit_completed` 有 `self.completed` 守卫，重复调用直接返回；`finish()` 在 `completed` 为真时也不会再调，所以 `finished` 只被取用一次。
+6. **`completed.output` 里的项字段不变**：reasoning 项 `{type:"reasoning", id, status:"completed", summary:[{type:"summary_text", text}]}`、message 项 `{type:"message", id, role:"assistant", status:"completed", content:[text_part(text)]}`，与 §4.304 的 `close_*` 完全相同（本轮只多了一次 `.clone()` 给 `item_done` 和 `finished`）。
+
+#### 4.306.3 契约二：`ensure_msg_started` / `ensure_think_started` 的已关闭重开
+
+**`ensure_msg_started`**（L1238–1282）：
+
+```rust
+    fn ensure_msg_started(&mut self, out: &mut Vec<Bytes>) -> usize {
+        // §4.306：已关闭的文本项（之后的 thinking / tool_calls 把它关了）遇到新的
+        // 正文，按上游 openItem 的语义另开一个新的 message item（新 id / 新
+        // output_index / 空累积），不再往旧的已关闭项里追加 delta。
+        if self.msg_closed {
+            self.msg_item_id =
+                make_id("msg", &format!("{}:{}", self.model, self.next_output_index));
+            self.text_acc.clear();
+            self.msg_closed = false;
+            self.msg_output_idx = None;
+        }
+        if let Some(i) = self.msg_output_idx {
+            return i;
+        }
+        let oi = self.next_output_index;
+        self.next_output_index += 1;
+        self.msg_output_idx = Some(oi);
+        // …既有：response.output_item.added（message / in_progress / content: []）
+        //       + response.content_part.added（part = text_part("")）
+        oi
+    }
+```
+
+**`ensure_think_started`**（L1284–1325）同构：`if self.think_closed { think_item_id = make_id("rs", &format!("{}:{}", self.model, self.next_output_index)); think_acc.clear(); think_closed = false; think_output_idx = None; }`，然后既有分配 `oi`、发 `response.output_item.added`（reasoning / in_progress / summary: []）与 `response.reasoning_summary_part.added`（summary_text ""）。
+
+1. **触发条件**：`msg_closed == true`（或 `think_closed == true`）。这两个标志只在对应的 `close_*_if_open` 里置真（被另一 kind 的 delta 或 tool_calls 关掉时）；`emit_completed` 置真后 `completed` 守卫会挡住后续 `on_event`（`if self.completed { return out; }`），所以重开不会发生在流结束之后。
+2. **新 id**：`make_id("msg", "<model>:<next_output_index>")` / `make_id("rs", "<model>:<next_output_index>")`。`chat::make_id` 用 `DefaultHasher` 混入 seed 与 `SystemTime::now().as_nanos()`，加 `next_output_index` 作 seed 后缀保证同一次流内不同项 id 不同（测试 `assert_ne!(first_id, second_id)` / `m0 != m2`）。`new()` 里首个项的 id 仍用 `make_id("msg", model)` / `make_id("rs", model)`，**未改**（旧行为）。
+3. **清空累积**：`text_acc.clear()` / `think_acc.clear()`——新项的 done 事件与 summary/content 只含本段文字（测试里第二 reasoning 的 summary 是 `"second"` 而不是 `"firstsecond"`）。
+4. **重置关闭标志与槽**：`msg_closed = false`（或 `think_closed = false`）、`msg_output_idx = None`（或 `think_output_idx = None`），于是紧跟的「已分配就返回」判断不命中，往下分配新的 `oi = next_output_index` 并 `next_output_index += 1`。
+5. **事件照旧**：新项发出的 `response.output_item.added` 的 `output_index` 是新 `oi`，`id` 是新 `item_id`；`response.content_part.added` / `response.reasoning_summary_part.added` 的 `item_id` 与 `output_index` 也用新值（两处发的都是 `self.msg_item_id` / `self.think_item_id` 和 `oi`）。
+6. **同一 kind 连续 delta 不重开**：`msg_closed` 为假且 `msg_output_idx == Some(i)` 时直接返回 `i`，与旧实现一致——一个段内的多个 delta 累积在同一个 `text_acc` / `think_acc`。
+7. **`on_event` 一行未改**：think 分支（L1504–1521）先 `close_msg_if_open` 再 `ensure_think_started` 再 `think_acc.push_str` 再发 delta（`item_id: self.think_item_id`, `output_index: oi`）；content 分支（L1522–1537）先 `close_think_if_open` 再 `ensure_msg_started`；tool_calls 分支（L1538–1541）两 `close_*`。交错时的换项全部由这两个 `ensure_*` 的重开分支完成。
+8. **tool_calls 之后的正文**：tool_calls 分支关掉开着的 msg/think；若之后又来 content/thinking，`ensure_*` 同样重开新项（新 `oi` 在工具 `output_index` 之后），且 `tool_calls` 每项只在 `!self.tools.contains_key(&idx)` 时分配 `oi`——既有行为未动。
+9. **`close_*_if_open` 的守卫**：两函数开头 `let Some(oi) = … else { return; }; if self.…_closed { return; }` 未改；重开时 `…_closed` 已置回 false、`…_output_idx` 已置回 `None` 再由 `ensure_*` 赋新值，所以新项能被正常关闭（第二次 `output_item.done`）。
+10. **`item_done` 用 `item.clone()`**：`close_think_if_open` / `close_msg_if_open` 把 `item` 放进局部变量，`item_done` 的 `"item"` 用 `item.clone()`，末尾 `self.finished.push(item)`——事件里的 JSON 与 `completed.output` 里的 JSON 内容相同，只是不共享所有权。
+
+**新项事件序列**（测试 `thinking_text_thinking_opens_a_second_reasoning_item_for_responses`，共 20 个事件）：
+
+```text
+response.created
+response.output_item.added          item.type=reasoning  output_index=0  id=rs_…
+response.reasoning_summary_part.added
+response.reasoning_summary_text.delta   delta="first"
+response.reasoning_summary_text.done    text="first"
+response.reasoning_summary_part.done
+response.output_item.done           output_index=0
+response.output_item.added          item.type=message    output_index=1  id=msg_…
+response.content_part.added
+response.output_text.delta          delta="Hi"
+response.output_text.done           text="Hi"
+response.content_part.done
+response.output_item.done           output_index=1
+response.output_item.added          item.type=reasoning  output_index=2  id=rs_…（新）
+response.reasoning_summary_part.added
+response.reasoning_summary_text.delta   delta="second"  item_id=新 id
+response.reasoning_summary_text.done    text="second"
+response.reasoning_summary_part.done
+response.output_item.done           output_index=2
+response.completed                  output=[reasoning "first", message "Hi", reasoning "second"]
+```
+
+#### 4.306.4 与同族函数的关系
+
+| 函数 / 字段 | 位置 | 关系 |
+|---|---|---|
+| `ResponsesStreamEncoder` | `responses.rs` L1177 | 本轮改：加 `finished: Vec<Value>`（L1192 / `new` L1213） |
+| `ensure_msg_started` | `responses.rs` L1238 | 本轮改：开头加 `if self.msg_closed { … }` 重开分支（L1242–1248） |
+| `ensure_think_started` | `responses.rs` L1284 | 本轮改：开头加 `if self.think_closed { … }` 重开分支（L1286–1292） |
+| `close_think_if_open` | `responses.rs` L1327 | 本轮改：`item` 局部 + `item_done` 用 `item.clone()` + 末尾 `self.finished.push(item)`（L1357–1373） |
+| `close_msg_if_open` | `responses.rs` L1376 | 本轮改：同样 `self.finished.push(item)`（L1404–1420） |
+| `emit_completed` | `responses.rs` L1424 | 本轮改：`let mut final_output = std::mem::take(&mut self.finished);`（L1436），删除旧 `think_first` 逻辑 |
+| `on_event` | `responses.rs` L1483 | **不动**：三支原有 `close_*` / `ensure_*` 调用顺序不变 |
+| `finish` | `responses.rs` L1610 | 不动 |
+| `ensure_created` | `responses.rs` L1220 | 不动 |
+| `delta_thinking` | `responses.rs` L1154 | 不动（§4.304） |
+| `text_part` | `responses.rs` L1087 | 不动（`content_part.done` 的 part 仍带 `annotations: []`） |
+| `chat::make_id` | `chat.rs` L242 | 既有：`prefix_{:x}{:x}`，seed 混入模型与 `next_output_index` |
+| `relay.rs::make_encoder` | `relay.rs` L932–949 | 接线点，本轮 0 字节改动（`Wire::Responses => ResponsesStreamEncoder::new(model)`） |
+| 上游 `openItem` / `event` KText/KThink / `closeAs` | `mag_responses_base.go` L2473 / L2496 / L2507 / L2417 | 移植对象（换项开新 item 的语义）；`e.thinkID` 复用、`phaseCommentary`/`release`、heldMsg 延迟不移植 |
+
+#### 4.306.5 辅助规则与取舍
+
+| 规则 | 本轮做法 | 说明 |
+|---|---|---|
+| 何时重开 | 槽 `closed == true` 且再来同类非空 delta | 一个段内多次 delta 不重开；空 delta 不进分支 |
+| 新 id 种子 | `format!("{}:{}", self.model, self.next_output_index)` | `self.model` 与即将分配的 `oi`；与首项种子 `model` 不同 |
+| 新 id 前缀 | `msg` / `rs` | 与首项相同 |
+| 新项 `oi` | `next_output_index` 自增 | 交错时就是 0,1,2…（测试断言 0/1/2） |
+| 新项初始状态 | `output_item.added`（in_progress、`content: []` / `summary: []`）+ part.added（空） | 复用原 `ensure_*` 的既有 code |
+| 完成项进 `output` | `close_*` 里 `finished.push(item)` | 按关闭序 = output_index 序 |
+| `completed.output` 来源 | `std::mem::take(&mut self.finished)` + 工具追加 | 不再有 `think_first` 交换 |
+| 工具项 | 不进 `finished`；仍在 `emit_completed` 里 `values_mut()` 追加在最后 | 既有行为 |
+| 事件顺序 | 交错时：旧项 done → 新项 added → part.added → delta | 由 `on_event` 的 `close_*` 在前、`ensure_*` 在后决定 |
+| `completed` 之后 | 不处理新 delta | `on_event` 开头 `if self.completed { return out; }` 既有 |
+| `finish()` | 仅当 `!self.completed && self.created_sent` 调 `emit_completed` | 不动 |
+
+#### 4.306.6 接入点与出口分发
+
+```text
+relay.rs（本轮 0 字节改动）
+├─ make_encoder（L932–949）
+│  └─ Wire::Responses => ResponsesStreamEncoder::new(model)
+├─ 流式出口逐事件：StreamEncoder::on_event(ev)
+│  ├─ delta_thinking(delta) 非空 ──► close_msg_if_open → ensure_think_started（可能重开）
+│  │                                   → think_acc += → reasoning_summary_text.delta
+│  ├─ delta.content 非空        ──► close_think_if_open → ensure_msg_started（可能重开）
+│  │                                   → text_acc += → output_text.delta
+│  └─ delta.tool_calls 数组     ──► close_msg_if_open + close_think_if_open
+│                                      → 每个 tool idx：RspToolAcc（output_index 从 next_output_index 取）
+├─ 流结束 on_event(is_done) → emit_completed
+│  ├─ ensure_created
+│  ├─ close_msg_if_open / close_think_if_open（各自把项 push 进 finished）
+│  ├─ final_output = take(finished)
+│  ├─ 未关的工具：arguments.done + output_item.done + push 到 final_output
+│  └─ response.completed { output: final_output, usage }
+└─ finish()（EOF 兜底，同上）
+```
+
+| 覆盖范围 | 状态 |
+|---|---|
+| Responses 流式翻译：单段 reasoning → 单段 text | 不动：14 事件、`output=[reasoning, message]` 逐字节不变 |
+| Responses 流式翻译：thinking → text → thinking | 本轮覆盖：第二个 reasoning 新项（新 id / output_index 2 / 新 summary） |
+| Responses 流式翻译：text → thinking → text | 本轮覆盖：第二个 message 新项（新 id / output_index 2 / 新 content） |
+| Responses 流式翻译：无思考的流 | 不动 |
+| Responses 非流式 `response_from_chat` | 不动（一个 message 的 `reasoning_content` 只产一个 reasoning 项，§4.304） |
+| Responses 请求侧 `request_to_chat` | 不动（§4.302 / §4.303 / §4.305） |
+| Chat / Anthropic / Gemini / Completions 流式编码器 | 不动 |
+
+#### 4.306.7 门禁与改动清单
+
+```text
+cargo check --workspace                                   RC=0
+cargo test --workspace                                    RC=0
+  gw-protocol  433 passed  （430 → 433：+3）
+  gw-api        99 passed
+  gw-runtime   146 passed
+  gw-core       34 passed
+  gw-cli         4 passed
+cargo clippy -p gw-protocol --all-targets                 既有 5 warning，responses.rs 无新 warning
+rustfmt --edition 2021 --check …/chat.rs …/responses.rs …/gemini.rs …/completions.rs …/sse.rs   RC=0
+```
+
+新增测试（`crates/gw-protocol/src/responses.rs`，`mod tests` 末尾，§4.305 七测之前；另加 helper）：
+
+| 测试 | 断言 |
+|---|---|
+| `collect_sse_events(raw: &str) -> Vec<(String, Value)>`（L2863） | 从 SSE 文本逐行取 `data: ` 前缀的 JSON，配成 `(type, value)` 数组（后面三测共用） |
+| `thinking_text_thinking_opens_a_second_reasoning_item_for_responses`（L2877） | 模型 deepseek-r1；reasoning "first" → content "Hi" → reasoning "second" → finish → `[DONE]`：事件名序列 20 个（见 .3）；`evs[1]` item.type=reasoning / output_index=0 / id `first_id`；`evs[3]` delta="first"；`evs[6]` summary=`[{"type":"summary_text","text":"first"}]`；`evs[7]` message / output_index=1；`evs[9]` delta="Hi"；`evs[13]` reasoning / output_index=2 / `second_id != first_id`；`evs[15]` delta="second" 且 `item_id == second_id`；`completed.output` 3 项：[reasoning "first", message "Hi", reasoning "second"]，id 分别对齐 first/msg/second |
+| `a_text_after_a_reasoning_item_still_gets_one_message_for_responses`（L2961） | 常规 reasoning "why" → content "Hi"：`evs.len()==14`；`completed.output` 2 项 [reasoning, message]——对照证明旧行为逐字节不变 |
+| `a_second_text_segment_after_an_interleaved_reasoning_opens_a_new_message`（L2989） | content "Hello" → reasoning "hmm" → content " again"：3 个 `response.output_item.added`：message(0) / reasoning(1) / message(2)，`m0 != m2`；`completed.output` 3 项：message "Hello"、reasoning "hmm"、message " again"，id 对齐 m0 / m2 |
+
+改动文件：
+
+| 文件 | 改动 |
+|---|---|
+| `crates/gw-protocol/src/responses.rs` | 123805 B / 2991 行 → **132269 B / 3160 行**：L1190–1192 `finished: Vec<Value>` 字段 + 注释；L1213 `finished: Vec::new()`；L1242–1248 `ensure_msg_started` 重开分支；L1286–1292 `ensure_think_started` 重开分支；L1357–1373 `close_think_if_open` 局部 item + `item.clone()` + `finished.push`；L1404–1420 `close_msg_if_open` 同；L1433–1436 `emit_completed` 改用 `std::mem::take(&mut self.finished)`；L2863–3035 新 helper + 3 新测 |
+| 其它文件 | 无（`relay.rs`、`chat.rs`、`anthropic.rs`、`completions.rs`、`gemini.rs`、`sse.rs` 一行未动） |
+
+#### 4.306.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（六条）：
+
+1. **无交错的流逐字节等价旧输出**：`msg_closed` / `think_closed` 在常规流里要么从未被另一 kind 关掉、要么已经流结束——`ensure_*` 的重开分支不命中；`finished` 的组装与旧 `think_first` 交换结果相同（`a_text_after_a_reasoning_item_still_gets_one_message_for_responses` 与旧 14 事件测试都过）。
+2. **旧 430 个测试原样通过**：`stream_encoder_emits_eight_responses_events_without_done`（无 reasoning 的 8 事件）、`every_streamed_output_text_part_carries_its_annotations_for_responses`、`the_reasoning_of_a_streamed_reply_becomes_reasoning_summary_events`、`a_streamed_reply_without_reasoning_has_no_reasoning_events` 均未改动断言。
+3. **`on_event` 与 `finish` 一行未改**：本次只在 `ensure_*` 的前置分支、`close_*` 的收尾 push、`emit_completed` 的 final_output 来源三处动手。
+4. **单段内的 delta 合并行为不变**：同一个 kind 的连续 delta 仍累积进一个 `text_acc` / `think_acc`，只发一个 `delta` 序列与一组 done/part.done。
+5. **工具路径不变**：`tool_calls` 分支、`RspToolAcc` 字段、每个工具的 `output_index` 分配、`emit_completed` 的工具循环（`function_call_arguments.done` → `output_item.done` → `final_output.push`）一行未动。
+6. **`completed` / `created` 守卫不变**：`ensure_created` 只在首个有效 delta 前发一次 `response.created`；`on_event` 在 `self.completed` 后直接返回空；`finish()` 只在从未收过 `[DONE]` 且已创建时补 `emit_completed`。
+
+**已知取舍**（六项）：
+
+- **上游 `e.thinkID` 复用不移植**：上游 `openItem` 在开 reasoning 项时若 `e.thinkID != ""`（加密 reasoning 的 id）沿用那个 id；本地没有密封体/签名面，reasoning 新项一律 `make_id("rs", "<model>:<index>")`。
+- **`phaseCommentary` / `release` 不移植**：上游 `openItem` 在离 Thinking 时释放 commentary phase 的钩子；本地没有 phase 概念。
+- **heldMsg 延迟不移植**：上游 `closeAs(Text)` 把 message 的 done 事件押后到下一次开新项/`cancel` 时再发（避免单 message 流的 done 与 completed 抖动）；本地仍按 §4.304 在关项时就发 `output_text.done` / `content_part.done` / `output_item.done`——所以本文测试的事件序列是「旧项 done → 新项 added」。
+- **KSealed / KSign / KThinkStart 不移植**：上游思考/签名/密封体相关的其它 kind 事件本地没有对应物，`delta_thinking` 只认 `reasoning_content` → `reasoning` → `reasoning_text`。
+- **不合并相邻同 kind 段**：上游 `openItem` 也换 item，不把后续同 kind 段并回已关闭项；本地同理——每段（被另一 kind 或 tool_calls 打断的）各自成项，即使两段思考语义上连续。反过来，同一段内被拆成多个 delta 的思考仍只有一个项。
+- **工具项在 `completed.output` 里仍排在最后**：若流是「思考/正文 → tool_calls → 再正文」或「tool_calls 后直接结束」，工具项的 `output_index` 可能大于之后新开的 reasoning/message 项，但 `completed.output` 里它仍由 `emit_completed` 的循环追加在已关闭项之后（`finished` 在前、工具在后），与 §4.304 起的既有行为一致；`output_item.done` 事件按 `output_index` 各自的 `oi` 发。
+
+**与最近几节的接续**：§4.304 给 Responses 回复侧补了 reasoning 输出项（请求侧 §4.303 读回），§4.305 补了请求侧 `input_file` 的 `[attachment …]` 文字；本节的 §4.306 把 §4.304 在 .8 里记下的第一个已知取舍——「流式单 thinking 槽不重开（交错多轮不产新 reasoning item）」——补上：thinking/text 交错时各段另开新项、`completed.output` 按 `output_index` 排列。仍留待后续的：`agent_message` 里的 `input_file`、`request_to_chat` 的 `web_search_call` 输入项（语义弱）、Reply 侧的 `File` → `input_file`、以及 §4.304 选的密封体面。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
