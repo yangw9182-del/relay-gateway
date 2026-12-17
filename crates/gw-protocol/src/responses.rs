@@ -96,6 +96,62 @@ fn reminder_text(content: &Value) -> String {
     }
 }
 
+/// 一条 `reasoning` 输入项里的思考文字：`content[]` 里 `type:"reasoning_text"` 的
+/// `text` 依次拼起来；空的话退到 `summary[].text`（对应上游 `readResponsesFor` 里
+/// `case it.Type == "reasoning"` 对 `content` / `summary` 的取法）。
+fn reasoning_item_text(obj: &Map<String, Value>) -> String {
+    let mut out = String::new();
+    if let Some(Value::Array(parts)) = obj.get("content") {
+        for p in parts {
+            if p.get("type").and_then(Value::as_str) == Some("reasoning_text") {
+                if let Some(t) = p.get("text").and_then(Value::as_str) {
+                    out.push_str(t);
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Some(Value::Array(summary)) = obj.get("summary") {
+            for s in summary {
+                if let Some(t) = s.get("text").and_then(Value::as_str) {
+                    out.push_str(t);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 把思考文字接到一条 assistant 消息的 `reasoning_content` 上：已有字符串就接在
+/// 后面（上游 `think += p.Text`），缺失或 null 就写上；别的形状不动。
+fn attach_reasoning_content(msg: &mut Value, text: &str) {
+    let Some(o) = msg.as_object_mut() else {
+        return;
+    };
+    match o.get("reasoning_content") {
+        Some(Value::String(was)) => {
+            let mut whole = was.clone();
+            whole.push_str(text);
+            o.insert("reasoning_content".into(), Value::String(whole));
+        }
+        None | Some(Value::Null) => {
+            o.insert("reasoning_content".into(), Value::String(text.to_string()));
+        }
+        Some(_) => {}
+    }
+}
+
+/// 推一条 assistant 消息；前面攒着还没主的思考文字时一并写进它的
+/// `reasoning_content`（上游 `mergeTurns` 把相邻的 Thinking 与 assistant 项合进
+/// 同一条 assistant 回合）。
+fn push_assistant(messages: &mut Vec<Value>, mut msg: Value, pending: &mut String) {
+    if !pending.is_empty() {
+        attach_reasoning_content(&mut msg, pending);
+        pending.clear();
+    }
+    messages.push(msg);
+}
+
 fn namespace_encoded(tools: &[Value]) -> Vec<(String, Value)> {
     let mut pairs = Vec::new();
     for t in tools {
@@ -511,6 +567,11 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
     // magpie `responses.go` 的 `readResponsesFor` 的 `replied`）；回答之前的仍然照旧合并
     // 成 system 消息。
     let mut replied = false;
+    // §4.303：`reasoning` 输入项带来的思考文字。紧跟在 assistant 消息后面就直接
+    // 接进那一条的 `reasoning_content`，否则先攒着，等接下来的 assistant 消息
+    // （function_call / custom_tool_call / tool_search_call / assistant message）
+    // 落位时写进去——Chat 里的 assistant 轮不能只说思考不说内容。
+    let mut pending_reasoning = String::new();
     match src.get("input") {
         Some(Value::String(s)) => {
             messages.push(json!({"role": "user", "content": s}));
@@ -550,15 +611,19 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
                         // （上游 `liftTools` 里 `withoutTopMember(it, "namespace")`）。
                         let name = obj.get("name").and_then(Value::as_str).unwrap_or("");
                         let args = obj.get("arguments").and_then(Value::as_str).unwrap_or("{}");
-                        messages.push(json!({
-                            "role": "assistant",
-                            "content": Value::Null,
-                            "tool_calls": [{
-                                "id": cid,
-                                "type": "function",
-                                "function": {"name": name, "arguments": args}
-                            }]
-                        }));
+                        push_assistant(
+                            &mut messages,
+                            json!({
+                                "role": "assistant",
+                                "content": Value::Null,
+                                "tool_calls": [{
+                                    "id": cid,
+                                    "type": "function",
+                                    "function": {"name": name, "arguments": args}
+                                }]
+                            }),
+                            &mut pending_reasoning,
+                        );
                     }
                     Some("custom_tool_call") => {
                         // §4.298：custom 工具（exec / apply_patch）的调用带 `input` 自由
@@ -572,15 +637,19 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
                         let name = obj.get("name").and_then(Value::as_str).unwrap_or("");
                         let input = obj.get("input").and_then(Value::as_str).unwrap_or("");
                         let args = json!({"input": input}).to_string();
-                        messages.push(json!({
-                            "role": "assistant",
-                            "content": Value::Null,
-                            "tool_calls": [{
-                                "id": cid,
-                                "type": "function",
-                                "function": {"name": name, "arguments": args}
-                            }]
-                        }));
+                        push_assistant(
+                            &mut messages,
+                            json!({
+                                "role": "assistant",
+                                "content": Value::Null,
+                                "tool_calls": [{
+                                    "id": cid,
+                                    "type": "function",
+                                    "function": {"name": name, "arguments": args}
+                                }]
+                            }),
+                            &mut pending_reasoning,
+                        );
                     }
                     Some("custom_tool_call_output") => {
                         // §4.298：custom 调用的结果与 `function_call_output` 同一形状。
@@ -622,15 +691,19 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
                             Some(other) => other.to_string(),
                             None => "{}".to_string(),
                         };
-                        messages.push(json!({
-                            "role": "assistant",
-                            "content": Value::Null,
-                            "tool_calls": [{
-                                "id": cid,
-                                "type": "function",
-                                "function": {"name": TOOL_SEARCH, "arguments": args}
-                            }]
-                        }));
+                        push_assistant(
+                            &mut messages,
+                            json!({
+                                "role": "assistant",
+                                "content": Value::Null,
+                                "tool_calls": [{
+                                    "id": cid,
+                                    "type": "function",
+                                    "function": {"name": TOOL_SEARCH, "arguments": args}
+                                }]
+                            }),
+                            &mut pending_reasoning,
+                        );
                     }
                     Some("tool_search_output") => {
                         // §4.297：结果成了那次调用的工具输出；找到了哪些工具写进文字里
@@ -657,6 +730,28 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
                         // 一起丢掉，翻译成 Chat 后一个工具都不剩。
                         if let Some(tools) = obj.get("tools").and_then(Value::as_array) {
                             lifted_tools.extend(tools.iter().cloned());
+                        }
+                    }
+                    Some("reasoning") => {
+                        // §4.303：`reasoning` 输入项（Codex 这类客户端把上一轮的思考带
+                        // 回来）不是一条消息，它的思考文字接到相邻的 assistant 回合上：
+                        // 紧跟在 assistant 消息后面就接进那一条，否则攒给接下来的
+                        // assistant 消息（上游 `readResponsesFor` 把它变成 assistant 的
+                        // Thinking part，`mergeTurns` 再并进相邻的 assistant 回合）。
+                        // 带 `encrypted_content` 的密封体本地没有对应的回传面，只取文字；
+                        // 一点文字都没有时整项丢掉。
+                        let text = reasoning_item_text(obj);
+                        if !text.is_empty() {
+                            let after_assistant = messages.last().is_some_and(|m| {
+                                m.get("role").and_then(Value::as_str) == Some("assistant")
+                            });
+                            if after_assistant {
+                                if let Some(last) = messages.last_mut() {
+                                    attach_reasoning_content(last, &text);
+                                }
+                            } else {
+                                pending_reasoning.push_str(&text);
+                            }
                         }
                     }
                     Some("configuration_update") => {
@@ -716,7 +811,15 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
                                 }
                                 continue;
                             }
-                            messages.push(json!({"role": role, "content": content}));
+                            if role == "assistant" {
+                                push_assistant(
+                                    &mut messages,
+                                    json!({"role": role, "content": content}),
+                                    &mut pending_reasoning,
+                                );
+                            } else {
+                                messages.push(json!({"role": role, "content": content}));
+                            }
                         }
                     }
                 }
@@ -2232,5 +2335,113 @@ mod tests {
         assert_eq!(msgs[0], json!({"role": "user", "content": "hi"}));
         assert_eq!(msgs[1], json!({"role": "assistant", "content": "hello"}));
         assert_eq!(msgs[2], json!({"role": "user", "content": "bye"}));
+    }
+
+    #[test]
+    fn a_reasoning_item_after_an_assistant_reply_attaches_its_text() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "message", "role": "assistant", "content": "hello"},
+                {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "why"}]}
+            ]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(
+            msgs[1],
+            json!({"role": "assistant", "content": "hello", "reasoning_content": "why"})
+        );
+    }
+
+    #[test]
+    fn a_reasoning_item_before_a_tool_call_lands_on_that_assistant_turn() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [
+                {"type": "message", "role": "user", "content": "go"},
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "plan"}, {"type": "summary_text", "text": "more"}]},
+                {"type": "function_call", "call_id": "c1", "name": "lookup", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "done"}
+            ]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[1]["role"], "assistant");
+        assert_eq!(msgs[1]["reasoning_content"], "planmore");
+        assert_eq!(msgs[1]["tool_calls"][0]["function"]["name"], "lookup");
+        assert_eq!(msgs[2]["role"], "tool");
+    }
+
+    #[test]
+    fn a_reasoning_item_prefers_reasoning_text_over_the_summary() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [
+                {"type": "message", "role": "user", "content": "go"},
+                {"type": "reasoning",
+                 "content": [{"type": "reasoning_text", "text": "full"}, {"type": "other", "text": "no"}],
+                 "summary": [{"type": "summary_text", "text": "short"}]},
+                {"type": "custom_tool_call", "call_id": "c1", "name": "exec", "input": "ls"}
+            ]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[1]["reasoning_content"], "full");
+        assert_eq!(msgs[1]["tool_calls"][0]["function"]["name"], "exec");
+    }
+
+    #[test]
+    fn a_second_reasoning_item_joins_the_assistant_turns_thinking() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "message", "role": "assistant", "content": "hello"},
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "a"}]},
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "b"}]}
+            ]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[1]["reasoning_content"], "ab");
+    }
+
+    #[test]
+    fn a_reasoning_item_with_no_text_and_no_following_assistant_adds_nothing() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "reasoning", "encrypted_content": "sealed"},
+                {"type": "message", "role": "user", "content": "again"}
+            ]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0], json!({"role": "user", "content": "hi"}));
+        assert_eq!(msgs[1], json!({"role": "user", "content": "again"}));
+    }
+
+    #[test]
+    fn a_request_without_reasoning_items_is_untouched_by_the_reasoning_rule() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "message", "role": "assistant", "content": "hello"},
+                {"type": "message", "role": "user", "content": "bye"}
+            ]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert!(msgs.iter().all(|m| m.get("reasoning_content").is_none()));
     }
 }
