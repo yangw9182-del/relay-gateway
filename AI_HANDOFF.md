@@ -40536,6 +40536,221 @@ rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs  FMT=0（relay.rs 
 
 与最近几节的接续：§4.276 把 Gemini 的 `responseSchema` 搬成 `response_format`、§4.288 把 Anthropic 的 `output_config.format` 搬过来、§4.289 在回复侧去掉多余围栏 —— 那是结构化输出的整条链；本节补上「思考量」这条链在 Gemini 入口的最后一块缺口，让 `reasoning_effort` 在四条线协议上都能从客户端的原话到达上游。
 
+### 4.291 Anthropic 入口：`output_config.effort` 搬成 Chat 的 `reasoning_effort`（anthropic_output_effort）
+
+#### 4.291.1 本轮范围与结论
+
+§4.290 把 Gemini 的 `generationConfig.thinkingConfig` 搬成了 Chat 的 `reasoning_effort`。这一节补上同一族里剩下的那一条：**Anthropic 客户端的推理强度**。
+
+Claude Desktop / Claude Code 的新一代请求把推理强度写在顶层的 `output_config.effort` 里：
+
+```json
+{"output_config": {"effort": "high"}}
+```
+
+`anthropic::request_to_chat` **一个字节都不读它**（实测 `anthropic.rs` 里 `output_config` 0 命中），翻译出来的 Chat 体因此没有 `reasoning_effort`。上游完全不知道这条请求要多想，回答的深度与客户端预期不匹配 —— 而且不是一次性的：客户端每一轮都带同一个 `output_config`，所以整段对话都低配。
+
+| 输入（Anthropic） | 旧 Chat 体 | 新 Chat 体 |
+|---|---|---|
+| `output_config.effort = "low"` | 无 `reasoning_effort` | `reasoning_effort = "low"` |
+| `output_config.effort = "medium"` | 无 | `reasoning_effort = "medium"` |
+| `output_config.effort = "high"` | 无 | `reasoning_effort = "high"` |
+| `"  HIGH "`（大小写 + 空白） | 无 | `reasoning_effort = "high"` |
+| `"none"` / `"minimal"` / `"xhigh"` / `"max"` | 无 | 无（不动） |
+| 数字 / `null` / 空串 / 非字符串 | 无 | 无（不动） |
+| 缺 `output_config` / `output_config: null` / 缺 `effort` | 无 | 无，体逐字节等价 |
+| `thinking: {type:"enabled", budget_tokens: 20000}` | `reasoning_effort = "high"`（§既有） | 同（不受影响） |
+| 同时带 `thinking.budget_tokens: 20000` 与 `output_config.effort: "low"` | `high` | **`low`**（后者更明确，优先） |
+| 其它线协议（Chat / Responses / Gemini / Completions） | —— | 完全不受影响 |
+
+**依据**（移植 magpie `internal/gateway` 的 `bodyEffort`（pin `7eb2342`）之 Anthropic 分支）：
+
+- `mag_gateway.go` L13420–13424 的注释写明口径：「bodyEffort is the reasoning effort a Chat or Responses request asks for, or an Anthropic one in its `output_config`, or a Gemini one in its `generationConfig`'s `thinkingConfig`。」
+- `bodyEffort(proto, body)` 的 `Anthropic && v.OutputConfig != nil` 分支返回 `v.OutputConfig.Effort`，struct tag 就是顶层 `output_config.effort`。
+- 对称的 `withBodyEffort(proto, body, effort)` 里，Anthropic 侧也是写回 `output_config.effort`（本地不写回 —— 本地是把 Anthropic 翻译成 Chat，出口只有 Chat 的 `reasoning_effort`）。
+
+**为什么这条必须落在 `relay.rs` 而不是 `anthropic.rs`**：`crates/gw-protocol/src/anthropic.rs` 在**禁推名单**（历史残余），推它会带出无关 diff；而 §4.288 已经用同样的办法把 `output_config.format` 在 `relay.rs` 侧补上了，本节是同一位置的同一族字段，落点完全一致。
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-api/src/relay.rs`：新函数 `anthropic_output_effort(&Value) -> Option<&'static str>`；`normalize_translated_payload` 的 `Wire::Anthropic` 分支把它插进 Chat 体；5 个单测 |
+| 挂点 | `normalize_translated_payload` 的 `Wire::Anthropic` arm（L794），所有 Anthropic 请求（流式与非流式）自动受益 |
+| `anthropic.rs` | **一行未改**（禁推文件） |
+| `gemini.rs` / `chat.rs` / `responses.rs` | **一行未改** |
+| 依赖 | 无新增（Cargo.toml / Cargo.lock 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-api 89 → **94**）；`rustfmt --check` FMT=0；clippy 无新 warning |
+
+#### 4.291.2 契约一：`anthropic_output_effort`
+
+```rust
+/// §4.291：读 Anthropic 请求顶层 `output_config.effort`，只认 `low` / `medium` / `high`
+/// 三档（上游 `bodyEffort` 的 Anthropic 分支读的就是这个字段；Claude Desktop 的
+/// `low…max` 四级里更细的档位 Chat API 没有对应词）。别的值、缺字段、不是对象一律
+/// 返回 `None`，调用方一个字节不动。
+fn anthropic_output_effort(payload: &Value) -> Option<&'static str> {
+    let e = payload
+        .get("output_config")?
+        .get("effort")?
+        .as_str()?
+        .trim()
+        .to_ascii_lowercase();
+    match e.as_str() {
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        _ => None,
+    }
+}
+```
+
+1. **三级 `?`**：`output_config` 缺失 / 不是对象 / 是 `null` → `None`；`effort` 缺失 / 是 `null` → `None`；`effort` 不是字符串（数字、布尔、数组、对象）→ `None`。`Value::get` 对非对象与 `null` 都返回 `None`，所以这三处不需要额外判型。
+2. **`trim` + `to_ascii_lowercase`**：`"  HIGH "` → `"high"`。上游 `effortOf` 同样是 `strings.ToLower(strings.TrimSpace(s))` 起手，口径一致。
+3. **只认三档**：`low` / `medium` / `high`。`none` / `minimal` / `xhigh` / `max` 全部 `None` —— Chat API 的 `reasoning_effort` 只认这三档（各家上游对 `xhigh`/`max` 的接受度不一），而 `none`/`minimal` 用 `reasoning_effort` 表达「别想了」并不可靠（会与「显式关思考」的语义混淆）；不发字段时上游按自己的默认走，等于「没提要求」，比送一个对方不认的值安全。
+4. **返回 `&'static str`**：三个返回值都是字面量，调用方 `json!(effort)` 直接放进 Chat 体，零分配、零克隆。
+5. **不读 `output_config.format`**：那一条由 §4.288 的 `anthropic_output_format` 负责。两个函数读同一个 `output_config` 的两个不同键，互不影响；两个键同时存在时两个值各自生效。
+
+#### 4.291.3 契约二：插进 Chat 体的那几行
+
+`normalize_translated_payload` 的 `Wire::Anthropic` arm（本节改动后 L772–800）：
+
+```rust
+        Wire::Anthropic => {
+            let mut chat = anthropic::request_to_chat(raw_val)?;
+            // §4.288：……（8 行注释，见 §4.288.3）
+            if let Some(fmt) = anthropic_output_format(raw_val) {
+                if let Some(obj) = chat.as_object_mut() {
+                    obj.insert("response_format".into(), fmt);
+                }
+            }
+            // §4.291：……（7 行注释，见 .1）
+            if let Some(effort) = anthropic_output_effort(raw_val) {
+                if let Some(obj) = chat.as_object_mut() {
+                    obj.insert("reasoning_effort".into(), json!(effort));
+                }
+            }
+            chat
+        }
+```
+
+1. **放在 §4.288 的 `response_format` 插入之后**：两个字段互不依赖，顺序只为可读 —— 先「要什么形状」，再「要多用力想」。两者都走「有值才插」的模式，无值时 `chat` 一次 `as_object_mut()` 都不会发生。
+2. **`as_object_mut()` 而不是 `chat["reasoning_effort"] = …`**：`request_to_chat` 返回的必是对象（从 `Map::new()` 起建），但用 `if let Some(obj)` 避免任何 panic 面，与 §4.288 的写法保持一致。
+3. **与 `anthropic.rs` 已有的 `thinking.budget_tokens` 映射并存**：那是 `request_to_chat` **内部**写的（L256–270：`budget >= 16000` → `high`、`>= 4000` → `medium`、否则 `low`；`thinking.type == "adaptive"` → `high`）。本节在翻译**出口**写，所以 `obj.insert` 会**覆盖**它 —— 这正是我们要的：`output_config.effort` 是更明确的表达（客户端直接说了档位，而不是给一个 token 预算让网关猜）。
+4. **成员顺序不影响字节**：`out` 是 `serde_json::Map`（BTreeMap，按 key 排序），`reasoning_effort` 会落在 `model` / `messages` / `response_format` 之间的字典序位置 —— 与直接构造的结果一致。
+5. **只在 `Wire::Anthropic` arm 里做**：`Responses` 的 `reasoning.effort` 由 `responses.rs` L381–390 在翻译内部处理，`Gemini` 的 `thinkingConfig` 由 §4.290 在 `gemini.rs` 内部处理，`Chat` 原生请求的 `reasoning_effort` 本来就直通 —— 四条入口互不重叠。
+
+#### 4.291.4 与同族函数关系表
+
+| 入口 | 源字段 | 本地位置 | 产出 |
+|---|---|---|---|
+| Chat 原生 | `reasoning_effort` | 直通（`chat.rs` 无 effort 逻辑，也不该有） | 原样 |
+| Responses | `reasoning.effort` | `responses.rs` L381–390（`trim` 非空才写） | `reasoning_effort` |
+| Gemini | `generationConfig.thinkingConfig` | §4.290 `gemini.rs::thinking_effort`（L261–294） | `reasoning_effort`（三档） |
+| Anthropic | `thinking.budget_tokens` / `thinking.type` | `anthropic.rs` L256–270（**翻译内部**，禁推不改） | `reasoning_effort`（三档，`enabled` 才发；`adaptive`→high） |
+| **Anthropic** | **`output_config.effort`** | **本节 `relay.rs::anthropic_output_effort`（L892，翻译出口）** | **`reasoning_effort`（三档）** |
+
+**为什么三档阈值必须与 `anthropic.rs` 一致**：同一个客户端可能这一轮只带 `thinking.budget_tokens`、下一轮带 `output_config.effort`（新版客户端逐步迁移）。若两条路算出不同档位，同一段对话里上游看到的是忽高忽低的推理强度，prompt cache 的收益也会被削弱。`budget >= 16000 → high` 与「客户端直接说 high」在多轮里应当落到同一个值 —— 本节只搬客户端亲口说的档位，不去猜预算，因此天然与 `anthropic.rs` 的三档同构。
+
+**与 §4.288 / §4.290 / §4.289 的关系**：
+
+- §4.288 把 `output_config.format` 搬成 `response_format`（**要什么形状**）；本节把 `output_config.effort` 搬成 `reasoning_effort`（**要多用力想**）。两者读同一个 `output_config` 对象，是同一族字段的两半。
+- §4.290 把 Gemini 的 `thinkingConfig` 搬成 `reasoning_effort`；本节是同一目标（Chat 的 `reasoning_effort`）的 Anthropic 版本。到本节，**四条线协议的推理强度声明在本地全部能落到 Chat 的 `reasoning_effort`**（Chat 直通、Responses 翻译内、Gemini §4.290、Anthropic 本节 + `thinking` 既有）。
+- §4.289 的回复侧去围栏与本节无关（一个改请求、一个改回复），但两者都以「Chat 体」为共同枢纽：请求侧把各协议的声明收进 Chat，回复侧在 Chat 形状上做修理，最后再由 `encode_nonstream_response` 分发回四家。
+
+#### 4.291.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 只认 `low`/`medium`/`high` | `match` 三个字面量 | Chat API 的 `reasoning_effort` 就这三档；更细档位送出去会被拒或静默忽略 |
+| `none`/`minimal` 不发字段 | 返回 `None` | 「不发」等于「没提要求」，比送一个上游不认的值安全；`anthropic.rs` 对 `thinking` 也只发三档 |
+| `xhigh`/`max` 不发 | 返回 `None` | Chat API 无对应词；降成 `high` 会悄悄削弱客户端明确要求的强度，不如让上游按默认走 |
+| 大小写与空白容错 | `trim` + `to_ascii_lowercase` | 与上游 `effortOf` 的 `ToLower(TrimSpace())` 一致 |
+| 覆盖 `thinking.budget_tokens` 的映射 | `insert` 在翻译出口 | 客户端直接说档位比给预算让网关猜更明确 |
+| 不动 `anthropic.rs` | 在 `relay.rs` 补 | 该文件在禁推名单（历史残余） |
+| 不写回 `output_config` | 只产出 Chat 的 `reasoning_effort` | 本地出口只有 Chat 形状；上游 `withBodyEffort` 的「写回原协议」在本地没有对应场景 |
+| 不引入 provider/model 门控 | 无条件 | 推理强度是协议级字段，与上游是哪家无关；无该字段时零改动 |
+
+#### 4.291.6 接入点与出口分发
+
+```text
+relay_any (L944)
+  └─ normalize_wire_payload (L483)
+       └─ match wire { Chat => …28 条…, other => normalize_translated_payload(other, …) }  (L744)
+            └─ let mut v = match wire {
+                   Wire::Anthropic => {                              ← L772
+                       let mut chat = anthropic::request_to_chat(raw_val)?;
+                       if let Some(fmt) = anthropic_output_format(raw_val) { … }   ← L782（§4.288）
+                       if let Some(effort) = anthropic_output_effort(raw_val) {    ← L794（本节）
+                           obj.insert("reasoning_effort", json!(effort));
+                       }
+                       chat
+                   }
+                   …（Completions / Responses / Gemini / Chat）
+               }
+            └─ §4.283 nameless_calls_out (L798) … §4.287 with_history_tools (L842)
+            └─ Ok(v)                                              (L857)
+```
+
+**覆盖范围**：所有 Anthropic Messages 请求 —— `relay.rs` 的 `/v1/messages` 路径、`count_tokens` 之外的 Messages 变体、以及 `sub_relay` 里走 `Wire::Anthropic` 的分支。流式与非流式**都覆盖**，因为门控在**请求翻译**层，与回复形态无关。
+
+**不覆盖**：`relay_passthrough*`（只用于 embeddings / rerank，不走 `normalize_wire_payload`）；Chat 原生请求的 `reasoning_effort`（本来就直通）。
+
+**与回复侧的关系**：本节只保证**请求**带着 `reasoning_effort` 出去。上游是否真按这个强度思考、是否在回复里给出 reasoning 内容，是上游的事 —— 本地不校验、不改写回复。
+
+#### 4.291.7 门禁与改动清单
+
+```text
+cargo check --workspace                                       RC=0
+cargo test --workspace                                        RC=0
+    gw-api 94（89 + 5）/ gw-cli 4 / gw-core 34 / gw-protocol 360 / gw-runtime 146
+cargo clippy -p gw-api --all-targets                          无新 warning（历史若干条不变）
+rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs  FMT=0
+```
+
+5 个单测（全在 `relay.rs` 的 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `an_anthropic_output_config_effort_becomes_chat_reasoning_effort`（L3550） | `low`/`medium`/`high` 三档逐一搬成 `chat["reasoning_effort"]`；`model` 与 `messages[0].content` 仍在 |
+| `an_anthropic_output_config_effort_is_case_insensitive_and_trimmed`（L3566） | `"  HIGH "` → `"high"` |
+| `an_anthropic_output_config_effort_outside_the_three_levels_adds_nothing`（L3578） | `none`/`minimal`/`xhigh`/`max`/数字/`null`/空串 七种 → Chat 体**无** `reasoning_effort` |
+| `an_anthropic_body_without_output_config_effort_is_untouched_by_the_effort_rule`（L3592） | 无 `output_config` 的体：直译 vs 归一 `serde_json::to_string` **逐字节相等**；且 `anthropic_output_effort` 对 `{output_config: null}` / `{output_config:{effort:null}}` / `{output_config:"high"}` / `{messages:[]}` 都返回 `None` |
+| `an_anthropic_thinking_budget_still_maps_through_the_existing_rule`（L3613） | `thinking.budget_tokens: 20000` 仍 → `high`（既有规则未破）；两者同时出现时 `output_config.effort: "low"` **覆盖**成 `low` |
+
+改动文件清单（1 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-api/src/relay.rs` | LF | **162234 → 167727 B / 3516 → 3632 行 / 0 CRLF**：`Wire::Anthropic` arm 加 12 行（7 行中文注释 + 5 行插入）；新函数 `anthropic_output_effort`（L888–905，含 4 行文档注释）；5 个单测。**未跑 rustfmt**（该文件不是 rustfmt 干净文件） |
+
+`mod tests` 的 `use super::{…}` 现为 5 行、含 `anthropic_output_effort`：
+
+```rust
+    use super::{
+        anthropic_output_effort, anthropic_output_format, chat_to_responses_json,
+        encode_nonstream_response, hedge_eligible, max_attempts, names_thread,
+        normalize_translated_payload, normalize_wire_payload, responses_to_chat,
+        thread_unsupported_body, unfence_reply_when_asked,
+    };
+```
+
+#### 4.291.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（四条）：
+
+1. **没有 `output_config.effort` 的 Anthropic 请求逐字节不变**：`anthropic_output_effort` 返回 `None`，`chat` 连一次 `as_object_mut()` 都不会发生 —— 第四个测试用 `serde_json::to_string` 比对直译与归一的结果来钉这一条。
+2. **`effort` 不是三档之一时也不变**：`none`/`minimal`/`xhigh`/`max`/数字/`null`/空串全部 `None`（第三个测试逐个断言）。
+3. **`thinking.budget_tokens` 的既有映射不破**：`anthropic.rs` L256–270 一行未改，第五个测试同时钉「只带 thinking 时仍是 high」与「两者都带时后者覆盖」。
+4. **其它三种翻译入口零改动**：`Wire::Completions` / `Wire::Responses` / `Wire::Gemini` 的 arm 一个字都没动；`Wire::Chat` 分支不受影响；`gemini.rs` / `chat.rs` / `responses.rs` / `anthropic.rs` 本轮全部零改动。
+
+**已知取舍**（四项）：
+
+- **`xhigh` / `max` 不降级成 `high`**：客户端明确要 `max` 时，网关悄悄按 `high` 送等于替它做了决定。上游 `fitEffort`（`mag_ir.go` L1253）确实有「就近拟合」的能力，但那依赖上游自己的能力清单（`catalog.NearestEffort`），本地没有这份清单，硬编码降级会在支持 `xhigh` 的上游上造成损失。保持不发，由上游按自己的默认处理。
+- **`none` / `minimal` 不映射成「关思考」**：Chat API 没有可靠的「关闭推理」字段（各家上游的写法不一：`reasoning_effort: "none"`、`thinking: {type: "disabled"}`、`enable_thinking: false`），发错反而会让上游 400 拒整轮。不发字段时上游按默认走，最多是「多想了一点」，不会失败。
+- **`output_config.effort` 与 `thinking.budget_tokens` 都带时以后者优先覆盖**：这一点与上游 `bodyEffort`「Anthropic 只看 `output_config.effort`」的读法略有差异 —— 上游是把它读出来再按上游能力写回 `output_config.effort`，而本地是把两条来源都翻成 Chat 的 `reasoning_effort`，所以必须挑一个。挑 `output_config.effort` 的理由是它更明确（客户端亲口说的档位）；若将来发现新版客户端同时带两者且语义冲突，改一行优先级即可。
+- **不校验上游是否真按这个强度作答**：本地不做「上游没按 effort 想 → 重试」这类记忆层（上游 `mag_gateway.go` L9367/L9396/L9415/L9433/L9440 的 `offEffort` / `hasReasoningDisabled` / `refuseEnabledThinking` 全是被拒后重试的记忆 + 按上游拒绝改写，本地一律不做）。
+
+与最近几节的接续：§4.288 补上 Anthropic 的 `output_config.format`（结构化输出），§4.289 补上回复侧去围栏（结构化输出的最后一步），§4.290 补上 Gemini 的 `thinkingConfig`（推理强度），本节补上 Anthropic 的 `output_config.effort`（推理强度）—— 到这一节，**四家线协议的「要什么形状」与「要多用力想」在本地全部齐了**。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
