@@ -125,6 +125,62 @@ pub fn split_namespaced(name: &str) -> Option<(String, String)> {
     }
 }
 
+/// Responses Lite 把 Codex 自己的 plain function / freeform 工具归进这个 namespace
+/// （上游 `liteNamespace`，即 `codex_protocol::DEFAULT_FUNCTION_NAMESPACE`）。
+const LITE_NAMESPACE: &str = "functions";
+
+/// §4.296：把一个从 `additional_tools` 项里升上来的工具并进 Chat 的 `tools`。
+///
+/// 移植 magpie `additional_tools.go` 的 `liftTools` 的 `add` 一半：`namespace`
+/// 名为 [`LITE_NAMESPACE`] 的分组就地展开成它的每个工具；别的 namespace 照本地
+/// `namespace_encoded` 的口径展平成 `<ns>__<inner>`；其余工具直接收。名字已经在
+/// `ct` 里的不再加（上游 `addTool` / `toolKey` 同一条：有 `name` 用名字，没有用
+/// `type`）。`defer_loading` 这类 Responses 专有成员不会被带出来 ——
+/// [`chat_function_from_responses`] 只取 name / parameters / description / strict。
+fn push_lifted_tool(ct: &mut Vec<Value>, tool: &Value) {
+    let kind = tool.get("type").and_then(Value::as_str).unwrap_or("");
+    if kind == "namespace" {
+        let ns = tool.get("name").and_then(Value::as_str).unwrap_or("");
+        let Some(inner) = tool.get("tools").and_then(Value::as_array) else {
+            return;
+        };
+        if ns == LITE_NAMESPACE {
+            for it in inner {
+                if let Some(name) = it.get("name").and_then(Value::as_str) {
+                    push_unique_tool(ct, name, it);
+                }
+            }
+            return;
+        }
+        if !ns.is_empty() {
+            for it in inner {
+                if let Some(name) = it.get("name").and_then(Value::as_str) {
+                    push_unique_tool(ct, &format!("{ns}__{name}"), it);
+                }
+            }
+        }
+        return;
+    }
+    if let Some(name) = tool.get("name").and_then(Value::as_str) {
+        push_unique_tool(ct, name, tool);
+    }
+}
+
+fn push_unique_tool(ct: &mut Vec<Value>, name: &str, tool: &Value) {
+    if name.is_empty() {
+        return;
+    }
+    let seen = ct.iter().any(|t| {
+        t.get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(Value::as_str)
+            == Some(name)
+    });
+    if !seen {
+        ct.push(chat_function_from_responses(name, tool));
+    }
+}
+
 fn chat_function_from_responses(name: &str, tl: &Value) -> Value {
     let mut fn_obj = Map::new();
     fn_obj.insert("name".into(), json!(name));
@@ -250,6 +306,9 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
         _ => {}
     }
 
+    // §4.296：Codex 的 Responses Lite 把工具放在 `input` 的 `additional_tools` 项里
+    // （顶层 `tools` 为空），下面处理输入项时把它们捡到这里，最后并进 `tools`。
+    let mut lifted_tools: Vec<Value> = Vec::new();
     match src.get("input") {
         Some(Value::String(s)) => {
             messages.push(json!({"role": "user", "content": s}));
@@ -270,6 +329,10 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
                             .or_else(|| obj.get("id"))
                             .and_then(Value::as_str)
                             .unwrap_or("call_1");
+                        // §4.296：Lite 把 Codex 自家工具的调用归在 `functions` 这个
+                        // namespace 下（`{"name":"spawn_agent","namespace":"functions"}`）；
+                        // 展开成平铺工具后，历史里的调用也是普通调用，只取 `name`
+                        // （上游 `liftTools` 里 `withoutTopMember(it, "namespace")`）。
                         let name = obj.get("name").and_then(Value::as_str).unwrap_or("");
                         let args = obj.get("arguments").and_then(Value::as_str).unwrap_or("{}");
                         messages.push(json!({
@@ -294,6 +357,15 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
                             "tool_call_id": cid,
                             "content": content,
                         }));
+                    }
+                    Some("additional_tools") => {
+                        // §4.296：Lite 的工具项本身不是一条消息，里面的工具并进顶层
+                        // `tools`（移植 magpie `additional_tools.go` 的
+                        // `liftAdditionalTools`）。以前这里落到 `_ => {}`，整项连同工具
+                        // 一起丢掉，翻译成 Chat 后一个工具都不剩。
+                        if let Some(tools) = obj.get("tools").and_then(Value::as_array) {
+                            lifted_tools.extend(tools.iter().cloned());
+                        }
                     }
                     _ => {
                         // §4.278：`agent_message` 是 Codex 子代理交任务用的输入项，role 缺省当
@@ -332,22 +404,28 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
 
     out.insert("messages".into(), Value::Array(messages));
     let mut has_tools = false;
-    if let Some(Value::Array(tools)) = src.get("tools") {
-        let mut ct = Vec::new();
-        for tl in tools {
-            if tl.get("type").and_then(Value::as_str) == Some("function") {
-                if let Some(name) = tl.get("name").and_then(Value::as_str) {
-                    ct.push(chat_function_from_responses(name, tl));
-                }
+    let empty_tools: Vec<Value> = Vec::new();
+    let tools: &[Value] = match src.get("tools") {
+        Some(Value::Array(t)) => t,
+        _ => &empty_tools,
+    };
+    let mut ct = Vec::new();
+    for tl in tools {
+        if tl.get("type").and_then(Value::as_str) == Some("function") {
+            if let Some(name) = tl.get("name").and_then(Value::as_str) {
+                ct.push(chat_function_from_responses(name, tl));
             }
         }
-        for (enc_name, inner) in namespace_encoded(tools) {
-            ct.push(chat_function_from_responses(&enc_name, &inner));
-        }
-        if !ct.is_empty() {
-            out.insert("tools".into(), Value::Array(ct));
-            has_tools = true;
-        }
+    }
+    for (enc_name, inner) in namespace_encoded(tools) {
+        ct.push(chat_function_from_responses(&enc_name, &inner));
+    }
+    for lt in &lifted_tools {
+        push_lifted_tool(&mut ct, lt);
+    }
+    if !ct.is_empty() {
+        out.insert("tools".into(), Value::Array(ct));
+        has_tools = true;
     }
     // §4.281：没有发出 `tools` 的请求不该带 `tool_choice` 与 `parallel_tool_calls`——
     // 那两样只有在声明了工具时才有意义，OpenAI 自己的 Chat API 对没有 tools 的
@@ -1219,5 +1297,125 @@ mod tests {
         assert_eq!(chat["max_tokens"], 800);
         assert_eq!(chat["prompt_cache_key"], "cache-key");
         assert_eq!(chat["response_format"]["type"], "json_object");
+    }
+
+    #[test]
+    fn a_lite_additional_tools_item_becomes_chat_tools() {
+        let req = json!({
+            "model": "gpt-6",
+            "input": [
+                {"type": "additional_tools", "tools": [
+                    {"type": "function", "name": "lookup",
+                     "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
+                     "defer_loading": true}
+                ]},
+                {"type": "message", "role": "developer", "content": "be brief"}
+            ],
+            "tool_choice": "auto",
+            "parallel_tool_calls": true
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        assert_eq!(chat["tools"][0]["function"]["name"], "lookup");
+        assert_eq!(
+            chat["tools"][0]["function"]["parameters"]["properties"]["q"]["type"],
+            "string"
+        );
+        assert!(chat["tools"][0]["function"].get("defer_loading").is_none());
+        assert_eq!(chat["tool_choice"], "auto");
+        assert_eq!(chat["parallel_tool_calls"], true);
+        assert_eq!(chat["messages"][0]["role"], "system");
+        assert_eq!(chat["messages"][0]["content"], "be brief");
+    }
+
+    #[test]
+    fn the_functions_namespace_is_opened_into_tools_for_responses() {
+        let req = json!({
+            "model": "gpt-6",
+            "input": [{"type": "additional_tools", "tools": [
+                {"type": "namespace", "name": "functions", "tools": [
+                    {"name": "spawn_agent", "parameters": {"type": "object"}}
+                ]}
+            ]}]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        assert_eq!(chat["tools"][0]["function"]["name"], "spawn_agent");
+    }
+
+    #[test]
+    fn another_namespace_in_additional_tools_is_encoded_by_its_name() {
+        let req = json!({
+            "model": "gpt-6",
+            "input": [{"type": "additional_tools", "tools": [
+                {"type": "namespace", "name": "mcp__repl", "tools": [
+                    {"name": "js", "parameters": {"type": "object"}}
+                ]}
+            ]}]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        assert_eq!(chat["tools"][0]["function"]["name"], "mcp__repl__js");
+    }
+
+    #[test]
+    fn additional_tools_beside_declared_tools_are_merged_by_name() {
+        let req = json!({
+            "model": "gpt-6",
+            "tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}],
+            "input": [
+                {"type": "additional_tools", "tools": [
+                    {"type": "function", "name": "lookup", "parameters": {"type": "object"}},
+                    {"type": "function", "name": "other", "parameters": {"type": "object"}}
+                ]},
+                {"role": "user", "content": "go"}
+            ]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let names: Vec<&str> = chat["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["lookup", "other"]);
+    }
+
+    #[test]
+    fn a_lite_call_to_a_functions_namespace_tool_is_a_plain_call() {
+        let req = json!({
+            "model": "gpt-6",
+            "input": [
+                {"type": "additional_tools", "tools": [
+                    {"type": "namespace", "name": "functions", "tools": [
+                        {"name": "spawn_agent", "parameters": {"type": "object"}}
+                    ]}
+                ]},
+                {"type": "function_call", "call_id": "call_1",
+                 "name": "spawn_agent", "namespace": "functions", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "ok"}
+            ]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["role"], "assistant");
+        assert_eq!(msgs[0]["tool_calls"][0]["function"]["name"], "spawn_agent");
+        assert!(msgs[0]["tool_calls"][0]["function"]
+            .get("namespace")
+            .is_none());
+        assert_eq!(msgs[1]["role"], "tool");
+    }
+
+    #[test]
+    fn a_request_without_additional_tools_is_untouched_for_responses() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}]
+        });
+        let (chat, stream) = request_to_chat(&req).unwrap();
+        assert!(!stream);
+        assert_eq!(chat["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(chat["tools"][0]["function"]["name"], "lookup");
+        assert_eq!(chat["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(chat["messages"][0]["content"], "hi");
     }
 }
