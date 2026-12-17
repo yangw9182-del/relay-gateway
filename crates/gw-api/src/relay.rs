@@ -785,6 +785,19 @@ fn normalize_translated_payload(
     if chat::tool_pairs_out(&mut v) {
         tracing::info!("已给翻译后的 Chat 请求补齐工具调用与工具结果的配对（§4.284）");
     }
+    // §4.285：§4.260 `without_tool_strict` 与 §4.258 `without_empty_tools` 此前也只挂在
+    // `Wire::Chat` 分支。翻译出来的 Chat 体同样可能带 `strict: false`（Responses 的工具把
+    // Responses 的 `strict` 原样搬进了 `function`）或带着 `tool_choice` 却没有任何工具
+    // （Anthropic 的 `tools: []` 旁仍有 `tool_choice`；Gemini 的 `toolConfig` 给了 mode 却
+    // 没有 `functionDeclarations`）。这两条规则在 Chat 体上无条件成立，搬到翻译侧同样安全：
+    // 无相关输入时两个函数都返回 false 且一个字节不动。顺序与 `Wire::Chat` 分支一致：先
+    // strict，再空工具。
+    if chat::without_tool_strict(&mut v) {
+        tracing::info!("已删掉翻译后的 Chat 请求里工具上等于默认值的 strict: false（§4.285）");
+    }
+    if chat::without_empty_tools(&mut v) {
+        tracing::info!("已删掉翻译后的 Chat 请求里没有工具时的 tools/tool_choice/parallel_tool_calls（§4.285）");
+    }
     Ok(v)
 }
 
@@ -2958,5 +2971,95 @@ mod tests {
         assert_eq!(msgs.len(), 2, "chat was {chat}");
         assert_eq!(msgs[0]["content"], "hi");
         assert_eq!(msgs[1]["content"], "bye");
+    }
+
+    #[test]
+    fn a_translated_responses_tool_loses_its_default_strict() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": "run tool",
+            "tools": [{
+                "type": "function",
+                "name": "lookup",
+                "strict": false,
+                "parameters": {"type": "object", "properties": {}}
+            }]
+        });
+        let chat = normalize_wire_payload(Wire::Responses, &req, None, None).expect("valid");
+        let f = &chat["tools"][0]["function"];
+        assert_eq!(f["name"], "lookup");
+        assert!(f.get("strict").is_none(), "chat was {chat}");
+        assert!(chat.get("tool_choice").is_none(), "chat was {chat}");
+    }
+
+    #[test]
+    fn a_translated_responses_tool_keeps_strict_true() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": "run tool",
+            "tools": [{
+                "type": "function",
+                "name": "lookup",
+                "strict": true,
+                "parameters": {"type": "object", "properties": {}}
+            }],
+            "tool_choice": "auto",
+            "parallel_tool_calls": false
+        });
+        let chat = normalize_wire_payload(Wire::Responses, &req, None, None).expect("valid");
+        assert_eq!(chat["tools"][0]["function"]["strict"], true);
+        assert_eq!(chat["tool_choice"], "auto");
+        assert_eq!(chat["parallel_tool_calls"], false);
+    }
+
+    #[test]
+    fn a_translated_anthropic_empty_tools_loses_its_tool_choice() {
+        let req = json!({
+            "model": "claude",
+            "max_tokens": 64,
+            "tools": [],
+            "tool_choice": {"type": "auto"},
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let chat = normalize_wire_payload(Wire::Anthropic, &req, None, None).expect("valid");
+        assert!(chat.get("tools").is_none(), "chat was {chat}");
+        assert!(chat.get("tool_choice").is_none(), "chat was {chat}");
+        assert!(chat.get("parallel_tool_calls").is_none(), "chat was {chat}");
+        assert_eq!(chat["messages"][0]["content"], "hi");
+    }
+
+    #[test]
+    fn a_translated_gemini_mode_without_declarations_loses_its_tool_choice() {
+        let req = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "toolConfig": {"functionCallingConfig": {"mode": "AUTO"}},
+            "tools": []
+        });
+        let chat = normalize_wire_payload(Wire::Gemini, &req, Some("gemini-2"), None).expect("valid");
+        assert!(chat.get("tools").is_none(), "chat was {chat}");
+        assert!(chat.get("tool_choice").is_none(), "chat was {chat}");
+        assert_eq!(chat["messages"][0]["content"], "hi");
+    }
+
+    #[test]
+    fn a_translated_anthropic_tool_keeps_its_tool_choice_free_body_byte_for_byte() {
+        let req = json!({
+            "model": "claude",
+            "max_tokens": 64,
+            "tools": [{
+                "name": "lookup",
+                "description": "look things up",
+                "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}}
+            }],
+            "tool_choice": {"type": "any"},
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let direct = super::anthropic::request_to_chat(&req).unwrap();
+        let via = normalize_translated_payload(Wire::Anthropic, &req, None, None).unwrap();
+        assert_eq!(
+            serde_json::to_string(&direct).unwrap(),
+            serde_json::to_string(&via).unwrap()
+        );
+        assert_eq!(via["tool_choice"], "required");
     }
 }
