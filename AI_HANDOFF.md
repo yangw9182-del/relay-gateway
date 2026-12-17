@@ -41008,6 +41008,252 @@ rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs FMT=0（relay.rs �
 
 与最近几节的接续：§4.279 把回复侧的用量字段按 OpenAI 名字报一遍、§4.289 只对「要了 JSON」的请求去围栏、§4.290/§4.291 把两份 effort 声明搬进 `reasoning_effort` —— 本节第一次处理**脱敏层与模型认知之间的鸿沟**：占了位就要说清楚，否则占位符本身成了故障源。
 
+### 4.293 占位符说明跟着最早那条被脱敏的工具输出走，而不是无条件改指令区（chat::with_placeholder_note）
+
+#### 4.293.1 本轮范围与结论
+
+§4.292 把「`{{SECRET_ab12cd34}}` 这类是替身、会还原、别改写」这句话放进了指令区。但上游 `magpie` 的定位规则还有另一半：**最早含占位符的那条消息若是工具输出，说明就跟着它**，指令区一个字节不动。
+
+为什么这条重要：本地脱敏只改 `messages`（`relay.rs` L1225–1227 `mm.mask_value(msgs)`），所以一段对话里第一个占位符通常出现在**任务中途的一条工具结果**里 —— 模型第一次读到被打码的密钥，是在它自己调用的工具输出里，而不是在用户开场那句话里。§4.292 无条件把说明塞进首条 system 消息，等于在「值第一次出现」那一刻把整段对话的**缓存前缀**改写了一遍；上游 `TestMaskedConversationKeepsItsCachedPrefix` 钉的正是相反的规则：那条工具输出之前的任何字节都不许动。
+
+| `messages` 形状 | §4.292 旧行为 | §4.293 新行为 |
+|---|---|---|
+| 最早占位符在 `role:"tool"` 的 `content`（字符串） | 改首条 system | **接在该工具输出末尾**（`"\n\n"+note`），system 原样 |
+| 最早占位符在 `role:"function"` 的 `content`（parts 数组，含图片） | 改首条 system | **该消息 parts 末尾追加 text 部件**，图片项与 system 原样 |
+| 最早占位符在 `role:"tool"` 的 `content`（`null`） | 改首条 system | 该工具输出没有占位符可认 → 落回指令区 |
+| 最早占位符在**用户/助手文本**里 | 改首条 system | 改首条 system（与旧一致） |
+| `tools` 里带占位符（无论消息如何） | 改首条 system | **强制**改首条 system（工具声明在所有消息之前，放哪儿都改前缀） |
+| 一条 system/developer 都没有 | 最前面插一条 | 最早占位符是工具输出时**不插**，接在它后面 |
+| 完全没有脱敏命中（`mask_map` 为 `None`） | 不进函数 | 不进函数，逐字节等价 |
+
+**依据**（移植 magpie `internal/gateway/placeholder_note.go`（pin `7eb2342`，12326 B）的 `withNoteChat`）：上游先算 `tools = holdsPlaceholder(tools)` 与 `i = earliest(msgs)`；`i >= 0 && !tools` 且 `msgs[i].role` 是 `tool`/`function` 时才走 `withNoteOnChatMessage(body, i)`，否则才去找第一条 `isSystemRole` 消息，都没有才 `prepended`。也就是说「工具输出先行」是**优先分支**，指令区是兜底。
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs`：`with_placeholder_note` 增加定位分支；抽出 `append_note`；新增 `holds_placeholder` / `str_holds_placeholder` |
+| 接线 | **零改动**：`relay.rs` L866 `note_placeholders` 与 L1243 调用点一行未动 |
+| `relay.rs` | 本轮不推（无改动） |
+| `mask.rs` | 一行未改 |
+| 依赖 | 无新增（Cargo.toml / Cargo.lock 不动） |
+| 门禁 | `cargo test --workspace` RC=0（gw-protocol 365 → **370**）；`clippy -p gw-protocol --all-targets` 无新 warning；`rustfmt --check` RC=0 |
+
+#### 4.293.2 契约一：定位分支（`with_placeholder_note`）
+
+```rust
+pub fn with_placeholder_note(obj: &mut Map<String, Value>, note: &str) -> bool {
+    // §4.293：`tools` 里带占位符时说明一定进指令区（上游 `withNoteChat` 的 `tools` 门控）。
+    let tools_hold = obj.get("tools").is_some_and(holds_placeholder);
+    let Some(msgs) = obj.get_mut("messages").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    // §4.293：最早含占位符的那条消息若是工具输出，说明跟着它，指令区与它之前的消息全不动。
+    if !tools_hold {
+        if let Some(i) = msgs.iter().position(holds_placeholder) {
+            let tool_output = matches!(
+                msgs[i].get("role").and_then(Value::as_str),
+                Some("tool") | Some("function")
+            );
+            if tool_output {
+                return append_note(&mut msgs[i], note);
+            }
+        }
+    }
+    let at = msgs.iter().position(|m| {
+        matches!(
+            m.get("role").and_then(Value::as_str),
+            Some("system") | Some("developer")
+        )
+    });
+    match at {
+        Some(i) => append_note(&mut msgs[i], note),
+        None => {
+            msgs.insert(0, json!({"role": "system", "content": note}));
+            true
+        }
+    }
+}
+```
+
+1. **`tools_hold` 先算**：`obj.get("tools").is_some_and(holds_placeholder)`。工具的 `description` / `parameters` 里出现占位符时（脱敏对 `tools` 目前不改，但上游的口径是「声明里有占位符就必须在指令区说明」，因为声明位置在最前），**跳过**工具输出分支。这与上游 `tools = holdsPlaceholder(tools)` 的同一条优先级一致。
+2. **`!tools_hold` 才找最早占位符消息**：`msgs.iter().position(holds_placeholder)` —— 按消息顺序取**第一条**带占位符的。上游 `earliest(msgs)` 同义。
+3. **只认 `tool` / `function` 两种角色**：`Some("tool") | Some("function")`。上游 `isSystemRole` 的对立面里，工具输出正是这两个名字（Chat 的 `role:"tool"` 与旧式 `role:"function"`）。
+4. **命中就 `return append_note(...)`**：直接返回，**不**继续走指令区 —— 这是「它之前的缓存前缀不许动」的落地方式：函数在返回前只碰了 `msgs[i]` 一处。
+5. **`position` 用 `holds_placeholder`（整条消息递归）**：不止看 `content`，也看 `tool_calls` / `name` 等成员 —— 与上游 `holdsPlaceholder` 对整个消息值做 `HasPlaceholder(string(body))` 的粗筛口径一致（只是本地在 `Value` 层逐值判，省一次序列化）。
+6. **指令区兜底不变**：`position` 找首条 `system`/`developer`，有就 `append_note`，没有就 `insert(0, {"role":"system","content":note})` —— 与 §4.292 完全相同，只是把内容追加逻辑抽成了 `append_note`。
+
+#### 4.293.3 契约二：`append_note` 与 `holds_placeholder` / `str_holds_placeholder`
+
+```rust
+fn append_note(msg: &mut Value, note: &str) -> bool {
+    let Some(content) = msg.get_mut("content") else {
+        return false;
+    };
+    match content {
+        Value::String(s) => {
+            if s.is_empty() {
+                *s = note.to_string();
+            } else {
+                s.push_str("\n\n");
+                s.push_str(note);
+            }
+            true
+        }
+        Value::Array(parts) => {
+            parts.push(json!({"type": "text", "text": format!("\n\n{note}")}));
+            true
+        }
+        Value::Null => {
+            *content = Value::String(note.to_string());
+            true
+        }
+        _ => false,
+    }
+}
+```
+
+1. **三条形状**：字符串（空串直接放说明，非空用空行分隔）、部件数组（末尾追加 `{"type":"text","text":"\n\n<note>"}`，前导空行在**文本里**而不是在 JSON 里）、`null`（直接放说明）。这三条就是 §4.292 的原文，只是从 `with_placeholder_note` 里搬出来，让工具输出分支与指令区分支共用一份。
+2. **`_ => false`**：`content` 是数字 / 对象 / 布尔时不动（与 §4.292 一致）。
+3. **没有 `content` 键也 `false`**：`msg.get_mut("content")` 返回 `None` 时直接返回 —— 注意这**不**会一路回退到指令区：工具输出分支里 `return append_note(...)` 已经把结果交出去了，一条「有占位符但 content 缺失」的怪消息会让函数返回 false（一个字节不动），比去改指令区更保守。
+
+```rust
+fn holds_placeholder(v: &Value) -> bool {
+    match v {
+        Value::String(s) => str_holds_placeholder(s),
+        Value::Array(items) => items.iter().any(holds_placeholder),
+        Value::Object(map) => map.values().any(holds_placeholder),
+        _ => false,
+    }
+}
+
+fn str_holds_placeholder(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i + 3 < b.len() {
+        if b[i] == b'{' && b[i + 1] == b'{' {
+            let mut j = i + 2;
+            while j < b.len() && (b[j].is_ascii_uppercase() || b[j] == b'_') {
+                j += 1;
+            }
+            let end = j + 8;
+            if j > i + 2
+                && end + 1 < b.len()
+                && b[j..end]
+                    .iter()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+                && b[end] == b'}'
+                && b[end + 1] == b'}'
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+```
+
+1. **只在字符串上判**：占位符只可能是字符串里的文本；数字/布尔/null 一律不认。
+2. **形状与 `mask.rs::short_tag` 严格同形**：`{{` + 种类名 + `_` + 8 位小写十六进制 + `}}`，其中种类名只由**大写字母或下划线**构成（`SECRET` / `EMAIL` / `JWT` / `KEY_PEM`）。这条判据来自 `mask.rs` L130 `format!("{{{{{kind}_{hex_tag:08x}}}}}")` —— `kind` 全大写、`hex_tag` 是 `{:08x}`。
+3. **种类名至少一个字符**（`j > i + 2`）：`{{_ab12cd34}}` 不算。
+4. **十六进制只认小写与数字**：`{:08x}` 只产小写，所以 `{{SECRET_AB12CD34}}`（大写）不认 —— 这是刻意的：宁可漏认一条怪胎消息（退回指令区），也不要让任意的 `{{...}}` 手写模板被误认为脱敏占位符。
+5. **整段扫描而非前缀**：占位符可能埋在文本中间（`"token {{SECRET_ab12cd34}} is valid"`），所以逐字节找 `{{` 再往后核形状；不合法就 `i += 1` 继续，不做回溯优化。
+6. **不还原、不改字节**：两个函数都是只读判据，真正把 `{{...}}` 换回真实值的仍是 `mask.rs` 的 `unmask_str` / `unmask_value`（回复侧）。
+
+#### 4.293.4 与同族函数关系表
+
+| 函数 | 位置 | 作用 |
+|---|---|---|
+| `mask::MaskMap::mask_value`（§4.292 前） | `relay.rs` L1225–1227 | 把 `messages` 里敏感值换成 `{{SECRET_xxx}}` / 同态伪密钥，`hits` 计数 |
+| `relay::note_placeholders`（§4.292） | `relay.rs` L866 | 门控：`masked` 为真且不是接续 Responses 回合才调 `chat::with_placeholder_note` |
+| **`chat::with_placeholder_note`（本节改）** | `chat.rs` L4130 | **定位**：工具输出先行 → 接在它末尾；否则指令区 |
+| **`chat::append_note`（本节新）** | `chat.rs` L4165 | 三种 `content` 形状的追加动作 |
+| **`chat::holds_placeholder` / `str_holds_placeholder`（本节新）** | `chat.rs` L4195 / L4204 | 判断一条消息/一个值里有没有 `short_tag` 形状的占位符 |
+| `chat::with_history_tools`（§4.287） | `chat.rs` L1493 | 给历史调用过却未声明的工具补占位声明 —— 同为「按历史消息内容做决定」的翻译侧函数，但那个改 `tools`，本节只读消息 |
+
+**为什么定位判据不放在 `relay.rs`**：`relay.rs` 只拿得到「这次脱敏命中了没有」这一个布尔（`mask_map.is_some()`），拿不到「第一条被改的是哪条消息」。若要在 `relay.rs` 判，就得让 `MaskMap` 额外记录首个命中位置 —— 那要改 `mask.rs`（既非禁推也非可推，且是脱敏核心），代价远大于在 `chat.rs` 里再扫一遍 `Value`。而 `chat.rs` 侧扫描是**纯内存、无分配**（`holds_placeholder` 只借用），且与「说明该放哪儿」这件事同属 Chat 体整形逻辑，放这里更自然。
+
+**与 §4.292 的关系**：本节**不推翻** §4.292，只补它明确写在 .8 里的那条取舍（「最早占位符消息是工具输出就放它之后」当时标记为未做）。§4.292 的五个测试全部继续通过（指令区路径保持原样），本节只新增五条针对工具输出路径的测试。
+
+#### 4.293.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| `tools` 带占位符 → 一律指令区 | `tools_hold` 短路 | 工具声明在所有消息之前，接在任何一条消息后都会改前缀 |
+| 只认 `tool` / `function` 角色 | `matches!(role, Some("tool") \| Some("function"))` | 这两个就是 Chat 线的工具输出角色 |
+| 最早占位符在用户/助手文本 → 指令区 | 保持 §4.292 行为 | 上游同样只对工具输出做「跟着它」 |
+| 占位符形状严格按 `short_tag` | 大写种类 + 8 位小写 hex | 避免把 `{{name}}` 这类模板误判成脱敏占位符 |
+| `content` 缺失 → 整函数返回 false | `append_note` 的 `?`-式早退 | 「有占位符但形状不认识」时改指令区反而更坏 |
+| 只扫一遍消息数组 | `position(holds_placeholder)` | 首次命中的位置就够，不收集全部 |
+| 不改 `relay.rs` / `mask.rs` | 纯 `chat.rs` 内改动 | 接线面与脱敏核心都不动，风险最小 |
+| 说明文本不变 | 复用 `PLACEHOLDER_NOTE` | 每轮完全相同，缓存前缀友好 |
+
+#### 4.293.6 接入点与出口分发
+
+```text
+relay_any (L944)
+  ├─ normalize_wire_payload (L1053) → payload（Chat 形状）
+  ├─ 脱敏块 (L1222–1237)
+  │    └─ mm.mask_value(msgs)            ← 只动 messages，占位符在这里产生
+  │    └─ hits > 0 → Some(mm)
+  ├─ note_placeholders(obj, mask_map.is_some())  (L1243)
+  │    └─ chat::with_placeholder_note(obj, chat::PLACEHOLDER_NOTE)  (L4130)
+  │         ├─ tools 带占位符        → 指令区
+  │         ├─ 最早占位符在 tool/function → 该消息末尾（本节新）
+  │         └─ 否则                  → 指令区
+  └─ 订阅分派 (L1247) → 上游
+```
+
+**覆盖范围**：所有走 `relay_any` 的请求（四条线协议翻译后都是 Chat 形状），只要脱敏真的改了东西。脱敏默认关闭，且 `from_config_salt(..., true)` 的 shape 模式不产花括号占位符 —— 所以**只有 PEM / JWT / EMAIL 这几类走 `intern(..., false)` 的项**才会让 `hits > 0` 且带 `{{...}}`。
+
+**不覆盖**：`relay_passthrough*`（embeddings / rerank，无消息体整形）；`sub_relay::try_dispatch_subscription` 的订阅直通路径 —— 它拿得到 `mask_map`，但 `note_placeholders` 在它**之前**已经跑过（L1243 早于 L1247），所以订阅路径同样受益。
+
+**与回复侧的关系**：本节只碰**请求**；`{{...}}` 换回真实值的还原仍在回复侧（`mask_map.unmask_value` L2242–2243、`SseDeltaUnmasker`、`ChatUnmaskEncoder`），一行未改。
+
+#### 4.293.7 门禁与改动清单
+
+```text
+cargo test --workspace                                          RC=0
+    gw-protocol 370（365 + 5） / gw-api 97 / gw-runtime 146 / gw-core 34 / gw-cli 4
+cargo clippy -p gw-protocol --all-targets                        无新 warning
+rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs   FMT=0
+```
+
+5 个新测（`chat.rs` 的 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_placeholder_note_follows_the_earliest_masked_tool_output`（L9696） | system → user → assistant(带 tool_calls) → `role:"tool"` 带 `{{SECRET_...}}`：说明接在该工具输出末尾，**system 与 user 逐字节不变**，消息条数不变 |
+| `a_placeholder_note_goes_to_the_instruction_area_when_tools_hold_one`（L9716） | `tools[0].function.description` 里带占位符 + 工具输出也带：说明进 system，工具输出原样 |
+| `a_placeholder_note_stays_in_the_instruction_area_when_the_earliest_mask_is_a_user_turn`（L9733） | 用户消息里 `{{EMAIL_...}}` + 后面的工具输出也带：说明进 system，两条消息都原样 |
+| `a_placeholder_note_fills_a_null_tool_output_and_ignores_other_braces`（L9751） | `content: null` 的 tool 消息 + `{{secret_ab12cd34}}`（小写种类）都不算占位符 → 说明进 system，两条消息原样 |
+| `a_placeholder_note_follows_a_tool_output_with_parts`（L9782） | `role:"function"` 的 parts 数组（text + image_url）：说明作为**第三个** text 部件追加，图片部件原样 |
+
+改动文件清单（1 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/chat.rs` | LF | **380712 → 388422 B / 9630 → 9799 行 / 0 CRLF**：`PLACEHOLDER_NOTE`（L4123）文档注释改写；`with_placeholder_note`（L4130）加定位分支；新增 `append_note`（L4165）、`holds_placeholder`（L4195）、`str_holds_placeholder`（L4204）；5 个新测。已跑 rustfmt |
+
+`relay.rs` **未改**：`note_placeholders`（L866）签名与调用点（L1243）都不变。
+
+#### 4.293.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（四条）：
+
+1. **没有脱敏命中时完全不进函数**：`relay.rs` L1243 的门控仍是 `mask_map.is_some()`，而 `mask_map` 只在 `hits > 0` 时是 `Some` —— 占位符都没产生，函数不会被调用，请求体逐字节等价。
+2. **最早占位符不在工具输出时行为与 §4.292 完全一致**：只有「最早那条是 `tool`/`function`」才走新分支；其它一切（用户文本、助手文本、`developer`、`tools` 带占位符）仍走指令区，§4.292 的五个老测试全部继续通过。
+3. **工具输出被追加说明时，它之前的所有消息逐字节不变**：这是本节的全部意义，第一条新测试直接用 `assert_eq!` 钉住 system 与 user 两条原文。
+4. **脱敏、还原、`relay.rs`、`mask.rs` 零改动**：`mm.mask_value` 的调用、`mask_map.unmask_value` / `SseDeltaUnmasker` / `ChatUnmaskEncoder` 一行未动；`{{...}}` 的语义仍是「还原前是替身，还原后是真值」。
+
+**已知取舍**（四项）：
+
+- **`tools` 里带占位符时仍走指令区**：与上游一致（工具声明在所有消息之前）。但如果脱敏将来开始改 `tools`，说明文本就会在每轮都出现在指令区 —— 那是上游接受的代价，本地跟随。
+- **不移植上游的账户门控**（`p.Account.Agent == "claude" || "codex"` 时不加）：本地没有「订阅账户 = Claude Code 二进制 / Codex ChatGPT 登录」这一层，且这类请求走 `sub_relay` 直通，本来就不该由本地改体。已在 §4.292 .8 记录，本节不再展开。
+- **不移植上游的 `previous_response_id` 门控到 `chat.rs`**：那条门控留在 `relay.rs::note_placeholders` 里（§4.292 已做），本轮不动。**注意**：各线协议翻译成 Chat 之后 `previous_response_id` 已不存在，所以该门控实际只在 `Wire::Chat` 直接带该字段时生效 —— 这是 §4.292 留下的既有状态，本节不改。
+- **占位符形状严格按 `short_tag`**：只认「大写种类 + 下划线 + 8 位小写 hex」。这比上游 `redact.HasPlaceholder` 的粗筛更严（上游只判有没有 `{{` 出现），所以本地可能漏认某些手工构造的占位符文本 —— 后果只是退回指令区（§4.292 的行为），不会漏加说明本身。
+
+与最近几节的接续：§4.289 让回复侧的围栏不再骗过解析器、§4.291 让 Anthropic 的 effort 不再被丢、§4.292 让占位符有了解释、本节把那句解释放到**真正该在的位置** —— 这一串都在同一条线上：**让客户端与上游之间那层翻译既不丢语义，也不无谓地改动缓存前缀**。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
