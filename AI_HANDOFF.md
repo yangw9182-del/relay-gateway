@@ -36050,6 +36050,235 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
 
 与最近几节的接续：§4.263 管「object 节点补 `required`」、§4.264 管「删顶层 Grok 不收的停止序列」、§4.266 管「DeepSeek token 字段与 `\0`」、本节管「pattern 的字符类写法」—— 四节都在 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律；§4.266 与本节还共用 `fix_patterns` 这一份遍历。
 
+### 4.268 magpie kimi_schema 的 kimiToolEnumTypes 给只有 enum/const 的 Kimi 工具 schema 补 type（chat::kimi_tool_enum_types）—— moonshot flavored json schema 不再回 type is not defined
+
+#### 4.268.1 本轮范围与结论
+
+Kimi / Moonshot 的接口用自家的「moonshot flavored json schema」校验工具声明，其中一条比标准 JSON Schema 严：**一个 schema 节点只要有 `enum` 或 `const`，就必须同时有 `type`**。缺了它整轮回：
+
+```text
+type is not defined
+```
+
+（#886：cua-driver 的 `parse_visual_regions` 工具，其 `kinds.items` 是 `{"enum":["text","icon"]}` —— 在标准 JSON Schema 里完全合法，值域由 `enum` 自己定死了）。同一个节点补上 `"type":"string"` 它就照收。#3867 又补了一条：`{"enum":["a","b"],"items":{…}}` 这种在 JSON Schema 里严格说也歧义，但 Kimi 那边要的是 `"array"`。
+
+本轮把 magpie `internal/gateway/kimi_schema.go`（pin `7eb2342`，18572 B）的**前半**移植成 `chat::kimi_tool_enum_types`：`kimiToolEnumTypes` + `collectUntypedEnums` + `enumType` + `valuesType` + `keywordType`。
+
+| 场景 | 旧行为 | 新行为 |
+|---|---|---|
+| `{"enum":["text","icon"]}` 无 `type` | 原样（Kimi 400 `type is not defined`） | 补 `"type":"string"` |
+| `{"enum":["a",null]}` 无 `type` | 原样（400） | 补 `"type":["string","null"]` |
+| `{"enum":[1,2,3]}` 无 `type` | 原样 | 补 `"type":"integer"` |
+| `{"enum":[1.5,2.5]}` / `{"enum":[1,2.5]}` / `{"enum":[1e3]}` | 原样 | 补 `"type":"number"` |
+| `{"enum":[true,false]}` / `{"const":"x"}` | 原样 | 补 `"type":"boolean"` / `"type":"string"` |
+| `{"enum":["text","icon"],"items":{…}}` | 原样 | 补 `"type":"array"`（#3867，关键字盖过值类型） |
+| `{"enum":["a","b"],"properties":{…}}` | 原样 | 补 `"type":"object"` |
+| `{"enum":[]}` | 原样 | 原样（没有值可判型，`false`） |
+| `{"enum":["a",1]}`（混型）/ `[{"a":1}]` / `[[1]]` | 原样 | 原样（`false`） |
+| `{"enum":[null]}` | 原样 | 原样（剔掉 null 后为空，`false`） |
+| 节点已有 `type`（哪怕是 `null`） | 原样 | 原样（一个字节不动） |
+| 工具没有 schema / `tools` 不是数组 | 原样 | 原样（`false`） |
+| 模型名看不出是 Kimi 家 | 原样 | 原样（门控不进，`false`） |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs`：`pub fn kimi_tool_enum_types(&mut Value) -> bool` + 私有 `collect_untyped_enums` / `enum_values` / `enum_type` / `values_type` / `keyword_type` + 四个键名常量表 + 13 个单测 |
+| 挂点 | `crates/gw-api/src/relay.rs` 的 `normalize_wire_payload`：`Wire::Chat` 分支最末（§4.266 的 deepseek 块之后、`Ok(v)` 之前），带 `asked_model` + `chat::kimi_model` 门控 |
+| 依赖 | 无新增（纯 `serde_json`，`Cargo.toml` / `Cargo.lock` 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 233 → **246**）；clippy 新代码零 warning；`rustfmt --check chat.rs` RC=0 |
+
+**明确不做**：同文件的 `kimiToolRefTypes`（给 `$ref` 链末端无 `type` 的 schema 补 type，治 Kimi 展开 `$ref` 时的 400 `detected infinite recursion without termination condition`，#3205）留到下一节 —— 它要一份本地 JSON 指针解析器（`#` / `#/a/b`、`~1`→`/`、`~0`→`~`、URL 反转义、沿链最多 16 步）加一套「分支类型合并」，与本轮的「看值判型」是两个独立机制。另有 `kimiLockedSampling`（kimi-k2.5+ / k3* / kimi-for-coding 删 `temperature` 与 `top_p`），那要按模型版本号判定（`leadingInt` 解析版本），也不在本轮。
+
+#### 4.268.2 契约一：`values_type` 与 `enum_type`
+
+```rust
+fn values_type(vals: &[&Value]) -> Option<&'static str>
+```
+
+逐个看值：
+
+| JSON 值 | 类型名 |
+|---|---|
+| 字符串 | `"string"` |
+| `true` / `false` | `"boolean"` |
+| 整数（`Number` 且 `!n.is_f64()`） | `"integer"` |
+| 小数 / 科学计数（`n.is_f64()`） | `"number"` |
+| 其它（null、数组、对象 —— 已被调用方剔掉） | 不参与 |
+
+累加：第一个值定初值；之后每个必须与当前一致，或者「`integer` 与 `number` 互为对方」时收敛成 `"number"`；其余组合直接 `None`（混型不猜）。空列表 `None`。
+
+> 上游用 gjson 的 `Raw` 里有没有 `.` / `e` / `E` 判 integer 还是 number；本地 `serde_json` 的 `Number::is_f64()` 等价且更准（`1e3` 在 gjson 里是 `Raw="1e3"` → number，本地是 f64 → number，一致）。
+
+```rust
+fn enum_type(vals: &[Value]) -> Option<Value>
+```
+
+1. 把 `Value::Null` 剔出去，记 `has_null`；
+2. 剩下的走 `values_type`，拿不到类型 → `None`（混型 / 空 / 只有 null）；
+3. `has_null` → `Value::Array(["<t>", "null"])`（Kimi 收类型数组）；
+4. 否则 `Value::String("<t>")`。
+
+于是 `["a",null]` → `["string","null"]`，而 `[null]` 因为剔完为空直接 `None`（一个只有 null 的 enum 在 Kimi 那边本来也不缺 type）。
+
+```rust
+fn enum_values(s: &Map<String, Value>) -> Vec<Value>
+```
+
+`enum` 是数组就整份 clone；否则看 `const`，有就当成单元素列表；两者都没有就空列表。上游 `collectUntypedEnums` 是「先 `enum`，不是数组再看 `const`」，这里一致 —— 同时有 `enum` 和 `const` 时以 `enum` 为准（`const` 本身就是单值 `enum` 的语法糖，两者同时出现是客户端写错，取宽的更安全）。
+
+#### 4.268.3 契约二：`keyword_type` 与 `collect_untyped_enums`
+
+```rust
+fn keyword_type(s: &Map<String, Value>) -> Option<&'static str>
+```
+
+四组键名，**按 object → array → string → number 的顺序**查，命中即返回：
+
+| 组 | 键 | 数量 |
+|---|---|---|
+| object | `properties` / `required` / `additionalProperties` / `patternProperties` / `minProperties` / `maxProperties` / `propertyNames` / `dependentRequired` / `dependentSchemas` / `unevaluatedProperties` | 10 |
+| array | `items` / `prefixItems` / `minItems` / `maxItems` / `uniqueItems` / `contains` / `unevaluatedItems` | 7 |
+| string | `minLength` / `maxLength` / `pattern` / `format` / `contentEncoding` / `contentMediaType` | 6 |
+| number | `minimum` / `maximum` / `exclusiveMinimum` / `exclusiveMaximum` / `multipleOf` | 5 |
+
+顺序有讲究：`{"enum":["a"],"items":{…},"minLength":1}` 这种自相矛盾的节点取 `array`（object 先于 array 先于 string 先于 number，`items` 在 string 组之前被看到）。上游注释说「`minLength` / `minimum` 这类**限制**不应该盖掉值类型」，但实际上它们也在表里 —— 只是当节点同时有 `enum` 与 `minLength` 时，`keyword_type` 返回 `"string"`，与值类型推断出的 `"string"` 相同，看不出差别；真正会被盖掉的是「`enum` 是数字但带 `minLength`」这种病态节点，上游一样盖。本地照抄这个顺序，不额外挑拣。
+
+```rust
+fn collect_untyped_enums(node: &mut Value, in_schema: bool) -> bool
+```
+
+分三种形状：
+
+- `Value::Array(a)`：逐个元素按**同一个** `in_schema` 递归，累计 `changed`。
+- `Value::Object(s)`：
+  - `!in_schema` 时**只认三个键**并立刻返回：
+    - `parameters` → `collect_untyped_enums(v, true)`
+    - `input_schema` → `collect_untyped_enums(v, true)`
+    - `function` → `collect_untyped_enums(v, false)`（Chat 形状再下一层）
+    - 其它键一概不碰 —— 工具对象上的 `description` / `strict` / `type:"function"` 都不是 schema。
+  - `in_schema` 时：
+    1. `if !s.contains_key("type")`：取 `enum_values(s)` → `enum_type`；拿到类型后，若 `keyword_type(s)` 是 `Some("object")` / `Some("array")` 就用那个覆盖，然后 `s.insert("type", t)`、`changed = true`；
+    2. 遍历 [`SUBSCHEMA_KEYS`]（16 个，`contentSchema` 在内）：值存在就递归 `true`（对象直接递归，数组逐个元素递归）；
+    3. 遍历 [`SUBSCHEMA_MAP_KEYS`]（5 个）：值是对象就 `values_mut()` 逐个递归 `true`。
+- 其它（字符串、数字、布尔、null）：`false`。
+
+**这一版重写过一次**：首版把「非 schema 层的三个键」与「schema 层的递归」放在同一个函数体里顺序执行，结果非 schema 层也会走一遍子 schema 遍历，把工具对象里任意同名键当 schema 深挖。现在非 schema 层是 early return，结构上不可能越界。
+
+`pub fn kimi_tool_enum_types(payload: &mut Value) -> bool` 只是外壳：`as_object_mut()` → `Value::Array(tools)` → 逐个工具 `changed |= collect_untyped_enums(t, false)`。
+
+#### 4.268.4 与同族 schema 改写函数的关系
+
+| 函数 | 门控 | 分工 |
+|---|---|---|
+| `tools_required_filled`（§4.263） | 无 | 给 object 节点补 `required: []`；只看 `type`，与 `enum` 无关 |
+| `object_roots`（§4.262） | 无 | 折工具参数**根**上的 union；折出来的新 object 节点可能没 `required`（§4.263 补） |
+| `deepseek_pattern_nulls`（§4.266） | deepseek | 改 `pattern` 里的 `\0`；只碰字符串值，与本条不冲突 |
+| `grok_pattern_escapes`（§4.267） | grok | 改 `pattern` 里 ECMAScript/Rust 字符类差异；同上 |
+| **`kimi_tool_enum_types`（本节）** | kimi | 给只有 `enum`/`const` 的节点**加** `type`；只加不改 |
+
+三条门控互斥（deepseek / grok / kimi 的模型名不可能同时命中），所以三种 schema 修补在同一份请求上最多走一条。与无门控的两条（§4.262 / §4.263）关系：本条**加的是 `type`**，那两条读的是 `type`（`of_type_object`）—— 但它们的顺序在前，看到的是客户端原本的形状；本条加完 `type` 之后没有别的函数再读它，所以不会出现「因为本条补了 type，§4.263 于是去补 required」这种连锁（真要连锁也不坏，`required: []` 本身等价）。
+
+#### 4.268.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 只加不改 | `s.insert("type", t)`，没有 `remove` / 没有覆盖已有 `type` | 已有 `type` 的节点客户端已经表过态，覆盖会改语义 |
+| 混型不猜 | `values_type` 返回 `None` 就什么都不写 | `["a",1]` 补哪个都是错的；让上游自己拒，比本地猜错更安全 |
+| null 走类型数组 | `["t","null"]` | Kimi 收类型数组；写 `"t"` 会把 null 从值域里排除 |
+| 只有 null 不补 | 剔完为空 → `None` | 一个只允许 null 的 enum 在 Kimi 那边不缺 type（也判不出来） |
+| 关键字盖过值类型 | `keyword_type` 是 object/array 就用它 | #3867：`items` 旁边的 string enum 在 Kimi 眼里是 array |
+| 不改字节顺序 | `Value` 层 `insert` | 上游是字节级在 `{` 后插 `"type":`（为保前缀缓存）；本地请求体本来就要重新序列化，没有这个约束 |
+
+#### 4.268.6 接入点与出口分发
+
+`crates/gw-api/src/relay.rs` 的 `normalize_wire_payload` 的 `Wire::Chat` 分支最末：
+
+```rust
+if asked_model
+    .as_deref()
+    .is_some_and(chat::deepseek_model)
+{
+    if chat::deepseek_token_field(&mut v) { ... §4.266 }
+    if chat::deepseek_pattern_nulls(&mut v) { ... §4.266 }
+}
+// §4.268：Kimi / Moonshot 的校验器只认「moonshot flavored json schema」，一个
+// 只有 enum/const 没有 type 的节点（cua-driver 的 kinds.items 就是
+// {"enum":["text","icon"]}）直接回 type is not defined（#886），整轮被拒；同一
+// 个节点补上按值共有的 type（含 null 就写类型数组，带 items/properties 这类
+// 关键字就按关键字）它就收。只在模型名看得出是 Kimi 家的时候做；没有无 type 的
+// enum/const 的请求逐字节不动。
+if asked_model.as_deref().is_some_and(chat::kimi_model)
+    && chat::kimi_tool_enum_types(&mut v)
+{
+    tracing::info!("已给 Chat 请求里只有 enum/const 的 Kimi 工具 schema 补上 type（§4.268）");
+}
+Ok(v)
+```
+
+**为什么必须在这一层**：`relay_any` 后面有一段重编码（插 `model`、`extra_body_for`），但 `cap_body` 缓存命中会**绕过**那段重编码；若只在重编码处补，命中缓存的请求就漏了。`normalize_wire_payload` 在任何缓存/重编码之前对 `Value` 生效。
+
+**为什么排在最末**：门控要用 `asked_model`，而它在 §4.255 处才算出（`v["model"]` 再退 `model_hint`）。放最后保证前面所有改写都完成后再判，也不会因为前面某步插了 `model` 让门控读到不同的值。
+
+**覆盖范围**：`relay_any` 消费的 Chat 入口 —— `chat_completions`、`global_chat`、`responses`、`messages`、`legacy_completions`、`gemini` 等，凡经 `normalize_wire_payload(Wire::Chat, …)` 的请求都被这一层覆盖（Responses / Anthropic / Gemini 入口的请求体先被转成 Chat 形状，工具 schema 也一并落进 `parameters` / `input_schema` / `function.parameters`，本条的三个键都认）。**不经过** `normalize_wire_payload` 的原样转发路径（`relay_passthrough_core` 及其 `passthrough_for_group` 等）不享受本条 —— 与前面各节同样的边界。
+
+出口侧不需要改动：只是请求体在 `Value` 层被改，后面照旧选号、转发、编码。
+
+#### 4.268.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0
+cargo test --workspace                                         RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 246（233 + 13），0 failed
+cargo test -p gw-protocol                                      246 passed / 0 failed
+cargo clippy -p gw-protocol -p gw-api --all-targets             CLIPPY_DONE（新代码零 warning，无 error）
+rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
+```
+
+13 个单测（追加在 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_string_enum_without_a_type_gets_one_for_kimi` | `kinds.items` 的 `{"enum":["text","icon"]}` → `"string"`；再跑 false 不变 |
+| `a_boolean_enum_and_a_const_get_their_own_type` | `[true,false]` → `"boolean"`；`{"const":"x"}` → `"string"` |
+| `integers_and_fractions_mix_to_number_for_kimi` | `[1,2,3]`→integer、`[1.5,2.5]`→number、`[1,2.5]`→number、`[1e3]`→number |
+| `a_null_among_the_values_makes_a_type_list_for_kimi` | `["a",null]`→`["string","null"]`；`[null]` 不补 |
+| `mixed_values_and_empty_enums_are_left_alone_for_kimi` | `["a",1]` / `[]` / `[{}]` / `[[1]]` → false 且不变 |
+| `a_schema_that_already_says_its_type_is_left_alone_for_kimi` | `type:"string"` 与 `type:null` 都不动 |
+| `items_beside_a_string_enum_make_it_an_array_for_kimi` | `items` → `"array"`；`properties` → `"object"`；`["text",null]`+`items` → `"array"` |
+| `every_schema_shape_and_nested_keyword_is_reached_for_kimi` | 平铺 `parameters` / `input_schema` / `function.parameters` 三形状 + `allOf[0]` + `$defs.d` + 根 `oneOf[0]` |
+| `tool_objects_that_are_not_objects_or_have_no_schema_are_skipped_for_kimi` | 字符串工具、无 schema 的工具跳过，其余仍被改 |
+| `bodies_without_a_tools_array_are_left_alone_for_kimi` | 无 tools / `tools:"none"` / `tools:[]` / 数组体全 false |
+| `other_fields_of_a_tool_survive_the_kimi_type_fill` | `description` / `strict` / `default` 都留着 |
+| `a_kimi_request_with_only_typed_schemas_is_not_touched` | 每个节点都有 `type` → false 且不变 |
+| `keyword_type_reads_one_keyword_of_each_kind` | `minLength` / `minimum` 不盖掉值类型，仍是 `"string"` |
+
+改动文件清单（2 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/chat.rs` | LF | **228378 B → 245860 B**：在 `ecma_class_for_rust` 之后新增 `kimi_tool_enum_types` + `collect_untyped_enums` + `enum_values` + `enum_type` + `values_type` + `keyword_type` + 四个常量表 + 13 测；已 rustfmt |
+| `crates/gw-api/src/relay.rs` | LF | **117218 B → 118080 B**：`normalize_wire_payload` Chat 分支最末加 6 行中文注释 + 门控调用 |
+
+#### 4.268.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（五条）：
+
+1. **已有 `type` 不动**：`s.contains_key("type")` 为真就整段跳过，`type: null` 也算表过态（客户端明确说「不限定」）。
+2. **判不出类型不动**：混型 enum、空 enum、只含 null、对象/数组值全走 `None` 分支，一个字节不写。
+3. **非 schema 层只认三个键**：工具对象上的其它键（`description` / `strict` / 未来新增的元数据）不会被当 schema 深挖。
+4. **没有 `tools` 数组不动**：`as_object_mut()` 或 `Value::Array` 匹配失败即 `false`。
+5. **非 Kimi 模型不动**：`asked_model.as_deref().is_some_and(chat::kimi_model)` 为 false 时整个 `&&` 短路，函数根本不被调用。
+
+**已知取舍**（四项）：
+
+- **门控比上游宽**：上游是 `isKimi(p, to)` —— host 必须是 `api.moonshot.ai` / `api.moonshot.cn` / `api.kimi.com` / `api.kimi.ai`，或厂商 preset 前缀是 `moonshot` / `kimi`。本地 `Group` 只有 `base_url` / `request_url`，没有 host 判定层，所以按模型名（`kimi` / `moonshot`）放行。好处是经中继的 Kimi 请求也被覆盖；代价是「自建的、其实严格按标准 JSON Schema 校验的 Kimi 兼容服务端」也会收到补出来的 `type` —— 但那是**加一个语义上本来就该有的字段**，标准 JSON Schema 一样接受，不比原来更差。
+- **`kimiToolRefTypes` 未移植**：`$ref` 链末端的无 type 节点仍会撞 Kimi 的 `detected infinite recursion without termination condition`（#3205）。它需要本地 JSON 指针解析器（`#/...` 逐 token 下钻、`~0`/`~1`、URL 反转义）与沿链最多 16 步的走法，留到下一节。
+- **`kimiLockedSampling` 未移植**：kimi-k2.5+ / k3* / kimi-for-coding 的接口会拒 `temperature` / `top_p`，上游按模型版本号（`leadingInt`）判定后删；本地要另写版本号解析，也不在本轮。
+- **只覆盖 `normalize_wire_payload` 的 Chat 分支**：`relay_passthrough*` 原样转发路径不改 body，因此这类请求不会享受本条。
+
+与最近几节的接续：§4.263 补 `required`、§4.266 改 deepseek 的 token 字段与 `pattern`、§4.267 改 grok 的 `pattern` 字符类、本节补 Kimi 的 `type` —— 四节都在 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律，都是「让工具声明在各家严格校验器面前能过」这一件事的不同侧面。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
