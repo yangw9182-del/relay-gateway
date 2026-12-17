@@ -44846,6 +44846,255 @@ rustfmt --edition 2021 --check …/chat.rs …/responses.rs …/gemini.rs …/co
 
 **与最近几节的接续**：§4.304 给 Responses 回复侧补了 reasoning 输出项（请求侧 §4.303 读回），§4.305 补了请求侧 `input_file` 的 `[attachment …]` 文字；本节的 §4.306 把 §4.304 在 .8 里记下的第一个已知取舍——「流式单 thinking 槽不重开（交错多轮不产新 reasoning item）」——补上：thinking/text 交错时各段另开新项、`completed.output` 按 `output_index` 排列。仍留待后续的：`agent_message` 里的 `input_file`、`request_to_chat` 的 `web_search_call` 输入项（语义弱）、Reply 侧的 `File` → `input_file`、以及 §4.304 选的密封体面。
 
+### 4.307 Gemini 回复侧：把 Chat 回复的思考变成带 `thought:true` 的 Gemini part（gemini::response_from_chat / GeminiStreamEncoder）
+
+#### 4.307.1 本轮范围与结论
+
+§4.290 把 Gemini 请求侧的 `generationConfig.thinkingConfig` 折算成了 Chat 的 `reasoning_effort`，但**回复侧**一直只有正文与工具调用：`gemini::response_from_chat` 只读 `msg.content` / `msg.tool_calls`，`GeminiStreamEncoder::on_event` 只读 `delta.content` / `delta.tool_calls`——Chat 上游带回来的思考（`reasoning_content` / `reasoning` / `thinking`）在 Gemini 协议上**整段丢失**。客户端要了 `includeThoughts: true`、上游也真给了思考，但 Gemini 响应里一个 `thought` part 都没有。同族的 Anthropic（`anthropic.rs` L330 / L549）与 Responses（§4.304）都已把思考输出成各自协议的思考块 / reasoning 项，Gemini 是最后一个没接的出口。
+
+本轮把 Gemini 回复侧的思考补上：**整包回复**里 `thinking_of(msg)` 非空就产一个 `{"thought": true, "text": <思考>}` part 排在正文前；**流式**里每个带思考的 delta 发一个独立的 `{"thought": true, "text": <本块>}` candidate 负载；无思考的输入逐字节等价旧输出。
+
+| 场景（Chat 回复 / delta 序列） | 之前 | 之后 |
+|---|---|---|
+| 整包 `message.reasoning_content:"why"`, `content:"Hi"` | parts = `[{"text":"Hi"}]` | **`[{"thought":true,"text":"why"}, {"text":"Hi"}]`** |
+| 整包只有思考（`reasoning_content`/`reasoning`/`thinking` 任一），无 content、无 tool_calls | parts = `[{"text":""}]` | **`[{"thought":true,"text":"why"}]`（不再补空文本 part）** |
+| 整包无思考（只有正文 / 正文+工具 / 只有工具） | 旧 parts | **逐字节不变** |
+| 流 `reasoning_content:"why"` → `content:"Hello"` → `finish_reason:"stop"` + `[DONE]` | 2 个负载：text "Hello"、final（STOP + usage） | **3 个负载：`thought:true` "why"、text "Hello"、final（parts `[]` + STOP + usage）** |
+| 流里 `reasoning` / `reasoning_text` 键 | 同上丢弃 | 同样产 thought 负载 |
+| 流无思考 | 旧事件序列 | **逐字节不变** |
+| 请求侧 `request_to_chat` | parts 里 `thought:true` 的 `text` 照当普通 text | 不动（见 .8） |
+
+**依据**：上游 `geminiEncoder` / `renderGemini` 的源码不在本地缓存（`mag_gateway.go` L12586 / L12610–12612 只有调用点；`mag_fallback.go` L5447 / L5455–5457 的 `geminiPartSays` 注释只说明 Gemini part 有 text / thought signatures），因此本轮按 **Gemini API 公开语义**（thought part = `{"thought": true, "text": ...}`，与正文 text part 同形多一个 `thought` 布尔；`includeThoughts: true` 时由模型 / 网关在 parts 里带出）与本地同族实现（§4.304 Responses、`anthropic.rs` 思考块）的口径落地，而不是逐行移植：
+
+```text
+上游仅有的线索（mag_ir.go L296–300 hideThoughts 注释）
+“marks a Gemini client that didn't ask includeThoughts: its whole reply goes without
+ thought parts, as Google's does (render). A stream still carries them: the loop guard
+ reads a stream as the client is sent it, and would miss a loop it isn't sent.”
+
+mag_gateway.go L12609–12612（非流式渲染前）
+if r.hideThoughts {
+    res.Parts = slices.DeleteFunc(slices.Clone(res.Parts), func(p Part) bool { return p.Kind == Thinking })
+}
+return renderGemini(res, model)
+```
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/gemini.rs`：`use` 加 `thinking_of`；新增 `delta_thinking(delta)`（三键 `reasoning_content` → `reasoning` → `reasoning_text`）；`response_from_chat` 在正文前 push 一个 `{"thought": true, "text": think}` part，并把「补空文本 part」的守卫从 `calls.is_empty()` 改为 `think.is_empty() && calls.is_empty()`；`on_event` 在正文分支之前处理 `delta_thinking(delta)`，发独立 thought 负载；5 个新单测 + 1 个 `stream_payloads` helper |
+| 接线 | 无改动：`relay.rs` L927 `Wire::Gemini => gemini::response_from_chat(chat_json, req_model)`、L946 `GeminiStreamEncoder::new(model)` 签名与调用一字未动 |
+| 依赖 | 无新增（Cargo.toml / Cargo.lock 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 433 → **438**）；`rustfmt --check` RC=0；clippy 无新 warning |
+
+#### 4.307.2 契约一：非流式 `response_from_chat` 的 thought part
+
+**改动后**（`gemini.rs` L313–366，关键段）：
+
+```rust
+    let think = thinking_of(msg);
+    let text = msg.get("content").map(text_of).unwrap_or_default();
+    let calls = tool_calls_of(msg);
+
+    let mut parts: Vec<Value> = Vec::new();
+    if !think.is_empty() {
+        parts.push(json!({"thought": true, "text": think}));
+    }
+    // 只有思考、没有正文也没有工具调用时不补空文本 part；没有思考时与旧条件
+    // `!text.is_empty() || calls.is_empty()` 完全等价。
+    if !text.is_empty() || (think.is_empty() && calls.is_empty()) {
+        parts.push(json!({"text": text}));
+    }
+    for c in &calls {
+        parts.push(json!({
+            "functionCall": {
+                "name": c.name,
+                "args": args_object(&c.arguments),
+            }
+        }));
+    }
+```
+
+1. **思考来源**：`chat::thinking_of(msg)`（`chat.rs` L53–63）——依次试 `reasoning_content`、`reasoning`、`thinking` 三个键，每个键经 `text_of` 取值（字符串 / 数组取 `text` 段 / Null → 空串），返回第一个非空思考。所以非流式三个键都认（含 `thinking`），流式 `delta_thinking` 只认 `reasoning_content` / `reasoning` / `reasoning_text` 三个字符串键（与 `responses.rs` L1154–1163 的 §4.304 口径一致）。
+2. **part 形状**：`{"thought": true, "text": think}`——与 Gemini 公开的 thought part 一致，字段顺序 `thought` 在前、`text` 在后（`serde_json` 的 `Map` 是 IndexMap / preserve_order；`json!` 字面量按书写顺序插入）。
+3. **顺序**：thought part 在最前，其次 text part（若该发），再次每个 `functionCall`（既有循环）。与 Anthropic 的 `[thinking, text, tool_use…]` 同序。
+4. **空文本 part 守卫**：旧条件是 `if !text.is_empty() || calls.is_empty()`——整包只有思考时 `text == ""` 且 `calls.is_empty()`，旧代码会 push 一个 `{"text": ""}`；现在取 `!text.is_empty() || (think.is_empty() && calls.is_empty())`：
+   - `think` 为空：退化成旧条件，**逐字节等价**（`a_whole_reply_without_thinking_keeps_its_single_text_part`）。
+   - `think` 非空、`text` 空、有工具：不 push text（thought + functionCall）。
+   - `think` 非空、`text` 空、无工具：不 push text（只有 thought；`a_whole_reply_with_only_thinking_has_no_empty_text_part`）。
+   - `think` 非空、`text` 非空：thought 在前、text 在后（`a_whole_reply_with_thinking_gets_a_thought_part_before_the_text`）。
+5. **`finishReason` 不变**：仍是 `gemini_finish(finish, !calls.is_empty())`——只有 thought、无工具时是 `STOP`（与「没有正文的 stop」一致）。
+6. **usage / modelVersion 不变**：`usageMetadata` 三个数与 `modelVersion` 一字未动。
+7. **不读请求上下文**：`response_from_chat(chat, req_model)` 签名未改（`relay.rs` L927 不可动），所以没有 `hideThoughts`——不论请求是否 `includeThoughts`，非流式有思考就输出 thought part。取舍见 .8。
+
+#### 4.307.3 契约二：流式 `GeminiStreamEncoder::on_event` 的 thought 负载
+
+**新增 helper**（L300–309）：
+
+```rust
+fn delta_thinking(delta: &Value) -> &str {
+    for k in ["reasoning_content", "reasoning", "reasoning_text"] {
+        if let Some(s) = delta.get(k).and_then(Value::as_str) {
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    ""
+}
+```
+
+**`on_event`（L431–504）里新增的块**——在 `let delta = c0.get("delta").unwrap_or(&Value::Null);` 之后、`delta.content` 分支（L471）之前：
+
+```rust
+        let think = delta_thinking(delta);
+        if !think.is_empty() {
+            let payload = json!({
+                "candidates": [{
+                    "content": {"role": "model", "parts": [{"thought": true, "text": think}]},
+                    "index": 0
+                }],
+                "modelVersion": self.model,
+            });
+            out.push(frame(None, &payload.to_string()));
+        }
+```
+
+1. **负载形状与正文逐项对齐**：正文块（L471–482）是 `{"candidates":[{"content":{"role":"model","parts":[{"text":txt}]},"index":0}],"modelVersion":...}`，没有 `finishReason`、没有 `usageMetadata`；thought 块同形，仅把 part 换成 `{"thought": true, "text": think}`。字段书写顺序、`frame(None, ...)`（无 `event:` 行）都一致。
+2. **与正文同 delta 的先后**：一个 delta 同时带思考与正文时，thought 块先发、正文块后发——与整包 `parts` 的 `[thought, text]` 顺序一致。
+3. **不累积进 final**：`GeminiStreamEncoder` 字段（L375–383）与 `flush_final`（L398–427）**一行未改**；final 块仍只有 `functionCall` parts（若累积了工具）+ `finishReason` + `usageMetadata`。流式的思考已经逐块发过（与非流式整包只读一个思考串不同），final 块不再重复。这是本地有意的取舍（见 .8「流式 final 不带 thought」）。
+4. **`finished` 守卫与空 delta**：`delta_thinking` 返回 `""` 时不进分支——没有思考的流事件序列、事件数、字节一个不变；`finish_reason` 到达后 `flush_final` 置 `finished=true`，之后的 `[DONE]` 与事件全部被 `if self.finished { return out; }` 挡住（既有行为）。
+5. **`tool_calls` 与 `usage` 顺序不变**：usage 累积在 `first_choice` 之前（L443–453），工具增量攒在 `tools: BTreeMap<usize, GToolAcc>`（L483–496），`finish_reason` 非空触发 `flush_final`（L497–502）——全部未动。
+6. **多块思考各自成负载**：流里 `reasoning_content` 分 3 个 delta（"wh"、"y"、"!"）就是 3 个 thought 负载，每块 `text` 是该 delta 原值（不拼接、不合并），与正文的逐块 text 负载同口径。
+7. **三键优先级**：`reasoning_content` → `reasoning` → `reasoning_text`，第一个非空字符串；空串视作没有该键（`if !s.is_empty()`），所以 `{"reasoning_content":"","reasoning":"hmm"}` 能读到 `reasoning`。
+
+**新流事件序列**（测试 `the_reasoning_of_a_streamed_reply_becomes_a_thought_part`，3 个负载）：
+
+```text
+负载 0  candidates[0].content.parts = [{"thought":true,"text":"why"}]   （无 finishReason）
+负载 1  candidates[0].content.parts = [{"text":"Hello"}]
+负载 2  candidates[0].finishReason  = "STOP"
+        candidates[0].content.parts = []                                （final 块，无 thought）
+        usageMetadata = {promptTokenCount:3, candidatesTokenCount:2, totalTokenCount:5}
+```
+
+#### 4.307.4 与同族函数的关系
+
+| 函数 / 字段 | 位置 | 关系 |
+|---|---|---|
+| `gemini::response_from_chat` | `gemini.rs` L313 | 本轮改：`thinking_of(msg)` + 前置 thought part + 空文本守卫（L326–338） |
+| `gemini::delta_thinking` | `gemini.rs` L300 | **本轮新增**：流式三键思考（与 `responses.rs` L1154 同形） |
+| `GeminiStreamEncoder::on_event` | `gemini.rs` L431 | 本轮改：L458–470 插 thought 负载块（正文/工具/finish 分支未动） |
+| `GeminiStreamEncoder::new` / 字段 | `gemini.rs` L375–396 | **不动**（无 `think_acc` 字段） |
+| `GeminiStreamEncoder::flush_final` | `gemini.rs` L398 | **不动**（final 只带 tools + finishReason + usage） |
+| `GeminiStreamEncoder::finish` | `gemini.rs` L506 | 不动（空 Vec） |
+| `request_to_chat` | `gemini.rs` L26 | **不动**：parts 循环里 `text` 字段照旧当普通 text（`thought:true` 的 part 不单独处理，见 .8） |
+| `thinking_effort` | `gemini.rs` L274 | 不动（§4.290 请求侧 `thinkingConfig` → `reasoning_effort`） |
+| `chat::thinking_of` | `chat.rs` L53 | 既有：`reasoning_content` / `reasoning` / `thinking` → 思考串（非流式用） |
+| `chat::text_of` / `gemini_finish` / `usage_num` | `chat.rs` L23 / L162 / L174 | 既有，未改 |
+| `anthropic::response_from_chat` / `AnthropicStreamEncoder::on_event` | `anthropic.rs` L322 / L549 | 同族参照：同样用 `thinking_of`，非流式 `[thinking, text, tool_use…]`，流式逐 delta 发 `thinking_delta` |
+| `responses::response_from_chat` / `delta_thinking` | `responses.rs` L1092 / L1154 | 同族参照（§4.304）：`thinking_of` 产 reasoning 输出项；流式三键 `delta_thinking` |
+| `relay.rs::encode_nonstream_response` / `make_encoder` | `relay.rs` L922–949 | 接线点，本轮 0 字节改动（L927 / L946） |
+
+#### 4.307.5 辅助规则与取舍
+
+| 规则 | 本轮做法 | 说明 |
+|---|---|---|
+| 非流式思考键 | `reasoning_content` → `reasoning` → `thinking` | 经 `thinking_of`（`text_of` 取值，数组也能取） |
+| 流式思考键 | `reasoning_content` → `reasoning` → `reasoning_text` | `delta_thinking`，只认非空字符串；与 §4.304 同口径 |
+| 非流式 part 形状 | `{"thought": true, "text": think}` | 思想在前，text 在后，functionCall 最后 |
+| 非流式空文本守卫 | `!text.is_empty() \|\| (think.is_empty() && calls.is_empty())` | 只有 thought 不补空 text part |
+| 流式负载形状 | 与正文块同形，只有 part 多 `"thought": true` | 无 finishReason、无 usage |
+| 流式块顺序 | thought 块先于同一 delta 的正文块 | 与整包 parts 序一致 |
+| 流式 final | 仍只带 `functionCall` + `finishReason` + usage | 思考已逐块发过，不重复 |
+| 流式多块 | 每个非空 delta 一块，不拼接不合并 | 与正文逐块 text 同口径 |
+| 请求侧 `thought:true` | 不处理（`text` 照当普通 text） | 见 .8 |
+| `relay.rs` | 不改签名、不改调用 | `response_from_chat(chat_json, req_model)` 保持 |
+
+#### 4.307.6 接入点与出口分发
+
+```text
+relay.rs（本轮 0 字节改动）
+├─ Wire::Gemini 请求：gemini::request_to_chat(raw_val, m, force_stream)（L806，不动）
+├─ 非流式出口 encode_nonstream_response（L922–930）
+│  └─ Wire::Gemini => gemini::response_from_chat(chat_json, req_model)（L927）
+│       ├─ think = thinking_of(msg)  ─► 非空：parts[0] = {"thought":true,"text":think}
+│       ├─ text  ─► parts 追加 {"text": text}（守卫 !text.is_empty() || (think.is_empty() && calls.is_empty())）
+│       └─ calls ─► 每个 functionCall part（既有）
+└─ 流式出口 make_encoder（L932–949）
+   └─ Wire::Gemini => GeminiStreamEncoder::new(model)（L946）
+      └─ on_event(ev)
+         ├─ ev.is_done()              ─► flush_final（既有，最终负载）
+         ├─ usage 累积（既有）
+         ├─ delta_thinking(delta)     ─► 非空：thought:true 负载（本轮新增）
+         ├─ delta.content 非空        ─► text 负载（既有）
+         ├─ delta.tool_calls          ─► GToolAcc 按 index 攒（既有）
+         └─ finish_reason 非空        ─► flush_final（既有）
+```
+
+| 覆盖范围 | 状态 |
+|---|---|
+| Gemini 非流式回复：思考 + 正文 / 思考 + 工具 / 只有思考 | 本轮覆盖（5 新测里的 3 个非流式） |
+| Gemini 流式回复：思考 + 正文 | 本轮覆盖（thought 负载 + text 负载 + final） |
+| Gemini 流式回复：`reasoning` / `reasoning_text` 键 | 本轮覆盖 |
+| Gemini 无思考的非流式 / 流式 | 不动（旧 10 测 + 对照新测 `a_whole_reply_without_thinking_keeps_its_single_text_part`） |
+| Gemini 请求侧（`thought:true` part、`thinkingConfig`） | 不动（`thinking_effort` 是 §4.290） |
+| Anthropic / Responses / Chat / Completions | 不动 |
+| `relay.rs` | 不动 |
+
+#### 4.307.7 门禁与改动清单
+
+```text
+cargo check --workspace                                   RC=0
+cargo test --workspace                                    RC=0
+  gw-protocol  438 passed  （433 → 438：+5）
+  gw-api        99 passed
+  gw-runtime   146 passed
+  gw-core       34 passed
+  gw-cli         4 passed
+cargo clippy -p gw-protocol --all-targets                 既有 5 warning，gemini.rs 无新 warning
+rustfmt --edition 2021 --check …/chat.rs …/responses.rs …/gemini.rs …/completions.rs …/sse.rs   RC=0
+```
+
+新增测试（`crates/gw-protocol/src/gemini.rs`，`mod tests` 末尾，旧末测 `a_zero_budget_or_missing_thinking_config_adds_no_effort` L648 之后；另加 helper）：
+
+| 测试 | 断言 |
+|---|---|
+| `stream_payloads(enc: &mut GeminiStreamEncoder, raw: &str) -> Vec<Value>`（L687） | 把 SSE 文本推进 `SseBuffer`，逐事件喂 `on_event`，取每个输出字节串 `data: ` 行解析成 JSON 负载（3 个流式新测共用） |
+| `a_whole_reply_with_thinking_gets_a_thought_part_before_the_text`（L705） | `message: {content:"Hi", reasoning_content:"why"}` → `parts == [{"thought":true,"text":"why"}, {"text":"Hi"}]`，`finishReason == "STOP"` |
+| `a_whole_reply_with_only_thinking_has_no_empty_text_part`（L726） | 循环 `reasoning_content` / `reasoning` / `thinking` 三键：`content:""`、无工具 → `parts == [{"thought":true,"text":"why"}]`（无空 text part） |
+| `a_whole_reply_without_thinking_keeps_its_single_text_part`（L745） | 对照：`content:"Hi"` 无思考 → `parts == [{"text":"Hi"}]` |
+| `the_reasoning_of_a_streamed_reply_becomes_a_thought_part`（L761） | `reasoning_content:"why"` → `content:"Hello"` → `finish_reason:"stop"`+usage → `[DONE]`：3 个负载；负载 0 parts `[{"thought":true,"text":"why"}]` 且无 `finishReason`；负载 1 parts `[{"text":"Hello"}]`；负载 2 `finishReason:"STOP"`、parts `[]` |
+| `streamed_reasoning_under_the_reasoning_or_reasoning_text_key_also_counts`（L787） | 循环 `reasoning` / `reasoning_text` 键：`delta` 带 `"hmm"` → 负载 0 parts `[{"thought":true,"text":"hmm"}]` |
+
+改动文件：
+
+| 文件 | 改动 |
+|---|---|
+| `crates/gw-protocol/src/gemini.rs` | 25204 B / 649 行 → **31299 B / 801 行**：L8–11 `use` 加 `thinking_of`；L300–309 新 `delta_thinking`；L311–312 注释 + L326–338 `response_from_chat` 的 thought part 与空文本守卫；L458–470 `on_event` thought 负载块；L687–801 新 helper + 5 新测 |
+| 其它文件 | 无（`relay.rs`、`chat.rs`、`responses.rs`、`anthropic.rs`、`completions.rs`、`sse.rs` 一行未动） |
+
+#### 4.307.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（六条）：
+
+1. **无思考的回复逐字节等价旧输出**：`think` 为空串时 `response_from_chat` 的 `parts` 构造退化成旧条件（`!text.is_empty() || calls.is_empty()`），thought part 分支不命中；流式 `delta_thinking` 返回 `""` 时一个负载都不多发。旧 10 测原样通过（含 `stream_encoder_emits_text_and_final_finish_without_done` 的 `Hello` / `"finishReason":"STOP"` / 无 `[DONE]` 断言，与新增对照测 `a_whole_reply_without_thinking_keeps_its_single_text_part`）。
+2. **`request_to_chat` / `thinking_effort` / `flush_final` / `finish` 一行未改**：请求侧、请求侧思考档位、final 负载、EOF 兜底全部保持既有行为。
+3. **字段与键顺序不变**：非流式响应顶层仍是 `candidates` / `usageMetadata` / `modelVersion`；`GeminiStreamEncoder` 字段一个没加，`new()` 的初始化列表未动。
+4. **`relay.rs` 一行未改**：`response_from_chat` 的 `(chat, req_model)` 签名、`GeminiStreamEncoder::new(model)` 的构造、以及 `make_encoder` / `encode_nonstream_response` 的分发都不动。
+5. **工具路径不变**：`functionCall` part（非流式）与 `GToolAcc` 累积 + `flush_final`（流式）一字未动，thought part 只排在其前面。
+6. **`finished` / `completed` 守卫不变**：流结束后不再发任何负载（既有 `if self.finished { return out; }`）。
+
+**已知取舍**（六项）：
+
+- **上游 `hideThoughts` 不移植**：上游在**非流式**渲染前，若客户端没要 `includeThoughts` 就把 Thinking parts 删掉（`mag_ir.go` L296–300、`mag_gateway.go` L12609–12612）。本地 `response_from_chat(chat, req_model)` 拿不到请求体（签名由不可改的 `relay.rs` L927 调用；`thinking_effort` 只在请求侧 `request_to_chat` 里用，不入 Chat 体），所以**非流式有思考就总输出 thought part**，不按 `includeThoughts` 隐藏。上游流式本来就照发 thought parts，本地流式与此一致。
+- **上游渲染器源码缺失**：`geminiEncoder` / `renderGemini` 定义不在缓存，无法逐行比对；part 形状、负载形状与顺序按 Gemini API 公开语义与同族实现（Anthropic §4.13x / Responses §4.304）落地，可能与上游在细节（例如 final 块是否重复带思考、thought 是否带 signature）上有出入。
+- **`thoughtSignature` 不移植**：Gemini 3 的 thought part 可带 `thoughtSignature`、工具调用可带 `thought_signature`（`mag_ir.go` L79 / L519、`mag_fallback.go` 注释提到）；本地 Chat 协议里没有该字段（Chat 侧 `extra_content.google.thought_signature` 在 Chat 直通里保留，但 Garage 回复侧不产签名），因此输出的 thought part 不带签名；请求侧 `thought:true` 的 part 仍走既有 `text` 分支当普通 text（**不**过滤），因为 `request_to_chat` 本轮未动。
+- **流式 final 不带累积思考**：本地流式思考是「逐块发 thought 负载」而不是像非流式那样整包一段；`flush_final` 保持只带 `functionCall` + `finishReason` + usage，不把整段思考再塞进 final parts（避免同一段思考在流里出现两次）。若某个客户端只读「带 finishReason 的最后一块」而不读中间 delta，就拿不到思考——这是流式协议的正常读法（正文也是逐块 delta 发的）。
+- **流式思考三键 vs 非流式三键的差别**：非流式 `thinking_of` 认 `reasoning_content` / `reasoning` / `thinking`；流式 `delta_thinking` 认 `reasoning_content` / `reasoning` / `reasoning_text`（对齐 §4.304 的 `responses.rs`）。流里只带 `thinking` 字符串键的站点不会出 thought 负载；反之整包 `msg.thinking` 会被认。
+- **多块思考不合并**：与正文逐块 text 相同，每个带非空思考的 delta 各自成一个 thought 负载（不带 `thoughtSignature`、不合并相邻块）；同一 delta 同时带思考与正文时先 thought 后 text。
+
+**与最近几节的接续**：§4.290 做了 Gemini 请求侧 `thinkingConfig` → `reasoning_effort`；§4.304 给 Responses 回复侧补了 reasoning 输出项（含流式三键 `delta_thinking`）、§4.306 补了交错换项；本节 §4.307 把同一条「Chat 回复的思考 → 各协议自己的思考出口」补到 Gemini 这最后一家：非流式 `thought:true` part、流式逐块 `thought:true` 负载，把 §4.304 .8 里列的「Gemini 回复侧不产 thought part」这一空缺填上。仍留待后续的：请求侧 `thought:true` part 的处理（是否过滤 / 是否折进 `reasoning_content`）、`thoughtSignature` 面、Completions（legacy `/v1/completions`）回复侧的思考字段、以及 `responses.rs` 的 `agent_message` 里 `input_file` / Reply 侧 `File` → `input_file`。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
