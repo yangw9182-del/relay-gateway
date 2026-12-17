@@ -42296,6 +42296,277 @@ rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs  RC=0
 
 与最近几节的接续：§4.292–§4.295 都在 Chat 这一头，§4.296–§4.297 回到 **Responses 入口**，连着补了两类「翻译丢掉整类工具」的结构性缺口 —— §4.296 补的是 Lite 的 `additional_tools`（工具声明在输入项里），本节补的是 Codex tool search（工具声明在检索结果里 + 检索调用/结果本身）；两者共用同一个 `lifted_tools` 收集槽与 `push_lifted_tool` / `push_unique_tool` 两个合并件。
 
+### 4.298 Responses 翻译侧：Codex 的 custom 工具（exec / apply_patch）按只收 `input` 的函数交上去，调用与结果翻成函数调用与工具结果（responses::CUSTOM_TOOL）
+
+#### 4.298.1 本轮范围与结论
+
+Codex 在 Responses 上提供 **custom 工具**：`{"type":"custom","name":"apply_patch","description":…,"format":{"type":"text"|"grammar","syntax":…,"definition":…}}`。它的调用不带 `arguments`，带的是 `input` —— 一整段自由形式的文本（一份补丁、一段脚本）。Responses Lite 把 Codex 自家的 freeform 工具归在 `functions` 这个 namespace 里（§4.296），namespace 内的 custom 工具一样是 `type:"custom"`。
+
+上游的 Responses API 对这些工具的态度分三档：认（OpenAI 自己）、只认一部分（DeepSeek 回 400 `Unsupported custom tool: 'exec'. Only 'apply_patch' is supported.`，[#2656]）、一个都不认（xAI 回 422 `unknown variant \`custom\``，[#3392]）。magpie 的对策是**把这些请求改走翻译**：把每个 custom 工具当成一个只收 `input` 字符串的函数交上去（`customSchema`），把模型的调用还原成 Codex 要跑的 `custom_tool_call`、文本填进 `input`（`callTo` 里 `q.Custom` 那一支）。
+
+本地架构本来就是「一律翻译成 Chat 形状再交给上游」，所以**只有前半截缺**：`request_to_chat` 的工具收集只认 `type == "function"`（§4.297 后又加了 `tool_search`），`type == "custom"` 的项一个字节都不产出；输入项分派只认 `function_call` / `function_call_output` / `message` / `agent_message` / `tool_search_*` / `additional_tools`，**`custom_tool_call` 与 `custom_tool_call_output` 落到 `_ => {}` 被整项丢掉**。后果是 Codex 的 `exec` / `apply_patch` 既到不了模型，历史里已经发生过的补丁调用也从上下文里消失。
+
+| 输入（Responses 请求） | 旧行为 | 新行为 |
+|---|---|---|
+| 顶层 `tools: [{"type":"custom","name":"apply_patch",…}]` | 整项丢掉，`tools` 里什么都不剩；`has_tools=false` 让 `tool_choice` / `parallel_tool_calls` 一起被丢（§4.281） | 变成 `{"type":"function","function":{"name":"apply_patch","description":<拼好的说明>,"parameters":<只收 input 的 object schema>}}` |
+| custom 工具带 `format:{"type":"grammar","syntax":"lark","definition":"…"}` | 丢掉 | 语法与定义拼进函数说明（`\n\nThe input follows this lark grammar:\n…`） |
+| custom 工具带 `format:{"type":"text"}` / 没有 `format` | 丢掉 | 只有「把整段输入放进 `input` 字符串」那段说明，不提语法 |
+| custom 工具没有 `description` | 丢掉 | 说明以那段固定交代开头（上游 `customDescription` 同样只拼交代） |
+| namespace 里的 custom 工具（`functions` 或其他 namespace） | 由 `namespace_encoded` 收进，但 `parameters` 从 `parameters` 取 → 空 object | 与顶层 custom 同一条：只收 `input` 的 schema + 拼好的说明（`push_unique_tool` → `chat_function_from_responses` 里的 custom 分支） |
+| 输入项 `{"type":"custom_tool_call","call_id":"call_p1","name":"apply_patch","input":"*** Begin Patch…"}` | 整项丢掉 | 一条 assistant 消息，`tool_calls:[{id:"call_p1",type:"function",function:{name:"apply_patch",arguments:"{\"input\":\"…\"}"}}]` |
+| 输入项 `{"type":"custom_tool_call_output","call_id":"call_p1","output":"Done"}` | 整项丢掉 | 一条 `role:"tool"`、`tool_call_id:"call_p1"`、`content:"Done"` 的消息 |
+| 同名 custom 与 function 并列 | function 收、custom 丢 | 只留先到的那个（`push_unique_tool` 按名字去重，与上游 `addTool` / `toolKey` 同一条） |
+| 请求里没有任何 custom 工具与 custom 调用 | 原样 | 原样：`tools` 里 function 的 `description` / `strict` 一个字节不改，`messages` 一条不变 |
+
+**依据**（移植 magpie `internal/gateway/custom_tool.go`（pin `7eb2342`，6731 B）与 `internal/gateway/responses.go`（`mag_responses_base.go`，99711 B）里的 `customSchema` / `customDescription` / `customInput` / `offer` 的 custom 支 / `rRequest.Input` 的 `custom_tool_call` 支）：
+- `customSchema`：`{"type":"object","properties":{"input":{"type":"string","description":"The tool's free-form input, the whole of it, exactly as it is to be run."}},"required":["input"],"additionalProperties":false}`。
+- `customDescription(t)`：自己 `description` 的 trim 后加 `"\n\n"`，再拼 `"Put the tool's whole free-form input, as it is to be run, in the `input` string; it is passed on as written, so it is not itself JSON."`；`format.type == "grammar"` 且 `definition` 非空时再拼 `"\n\nThe input follows this <syntax> grammar:\n<definition>"`，`syntax` 为空用 `"the"`。
+- `customInput(args)`：取 `args` 解析出的 `input` 字段；不是对象就取整串；都读不出就原样返回。
+- `offer` 的 `case "custom"`：`Tool{Name, Description: customDescription(t), Schema: customSchema}`（**不带 Strict**），并列进 `nsTool{Name: t.Name, Custom: true}`。
+- `rRequest.Input` 的 `case it.Type == "custom_tool_call"`：`json.Marshal(map[string]string{"input": it.Input})` 当 `Args`、`Name` 取 `flatName(namespace, name)`。
+- 上游还有三段本地**不做**的面（见 .8）：`hasCustomTool` / `customIn`（重试判据）、`customToolRefusal` / `customToolRefused`（被拒后的记忆层）、`customStream` / `take` / `highSurrogate`（把流式 delta 的 `{"input":"…"}` 拆成 `custom_tool_call_input` 增量）。
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/responses.rs` 新增 `const CUSTOM_TOOL` / `const CUSTOM_INPUT_DESCRIPTION` / `const CUSTOM_INPUT_NOTE` / `fn custom_schema` / `fn custom_description`；`chat_function_from_responses` 加 custom 分支；`request_to_chat` 的输入项分派加 `custom_tool_call` 与 `custom_tool_call_output`；工具收集循环改成 `kind == "function" \|\| kind == CUSTOM_TOOL` 走 `push_unique_tool`；5 个单测 |
+| 接线 | **零接线改动**：`relay.rs` `normalize_translated_payload` 的 `Wire::Responses` 分支本来就在调 `responses::request_to_chat`（L766），工具与消息的形状全在这一层决定 |
+| 回复侧 | **本轮不动**：本地不向 Codex 回 Responses 流，也不回 `custom_tool_call` 项（见 .8） |
+| 出口 | `response_from_chat` 一字未改 |
+| 依赖 | 无新增（Cargo.toml / Cargo.lock 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 386 → **391**）；`rustfmt --check` RC=0；clippy 无新 warning（`responses.rs:651` 那条 `collapsible_match` 是 §4.281 的旧代码） |
+
+#### 4.298.2 契约一：`custom_schema` / `custom_description` 与 `chat_function_from_responses` 的 custom 分支
+
+```rust
+const CUSTOM_TOOL: &str = "custom";
+
+const CUSTOM_INPUT_DESCRIPTION: &str =
+    "The tool's free-form input, the whole of it, exactly as it is to be run.";
+
+const CUSTOM_INPUT_NOTE: &str = "Put the tool's whole free-form input, as it is to be run, \
+in the `input` string; it is passed on as written, so it is not itself JSON.";
+
+fn custom_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {"input": {"type": "string", "description": CUSTOM_INPUT_DESCRIPTION}},
+        "required": ["input"],
+        "additionalProperties": false
+    })
+}
+```
+
+```rust
+fn custom_description(tl: &Value) -> String {
+    let mut d = tl
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if !d.is_empty() {
+        d.push_str("\n\n");
+    }
+    d.push_str(CUSTOM_INPUT_NOTE);
+    if let Some(f) = tl.get("format").and_then(Value::as_object) {
+        let def = f.get("definition").and_then(Value::as_str).unwrap_or("").trim();
+        if f.get("type").and_then(Value::as_str) == Some("grammar") && !def.is_empty() {
+            let syntax = f.get("syntax").and_then(Value::as_str).unwrap_or("").trim();
+            let syntax = if syntax.is_empty() { "the" } else { syntax };
+            d.push_str(&format!("\n\nThe input follows this {syntax} grammar:\n{def}"));
+        }
+    }
+    d
+}
+```
+
+1. **schema 是常量形状、每次新建**：`custom_schema()` 返回一个新 `Value`（不是 `static`），因为 `serde_json::Value` 不是 `Copy`，且每个工具要独立的 `parameters`。上游 `customSchema` 是同一个 `json.RawMessage`，解码时才各自复制。
+2. **`additionalProperties: false` 与 `required: ["input"]`**：与上游逐字相同。不加它们，模型会自己发明参数名，翻译回来的 `customInput` 就读不到那一段文本。
+3. **说明的拼接顺序**：自己的描述（trim）→ 空行 → 固定交代 → 空行 → 语法段。上游同一顺序；`description` 只有空白时**不留**那两行空行（`d.is_empty()` 判在 trim 之后）。
+4. **语法的三件判定**：`format.type == "grammar"`、`definition.trim()` 非空、`syntax` 空则写 `"the"`（读起来是 `this the grammar` —— 上游原文如此，照抄不美化）。
+5. **不做 `format.type == "text"` 的分支**：上游对 `text` 什么都不拼（只有固定交代），这里同样不写任何东西。
+
+```rust
+fn chat_function_from_responses(name: &str, tl: &Value) -> Value {
+    let mut fn_obj = Map::new();
+    fn_obj.insert("name".into(), json!(name));
+    if tl.get("type").and_then(Value::as_str) == Some(CUSTOM_TOOL) {
+        fn_obj.insert("parameters".into(), custom_schema());
+        fn_obj.insert("description".into(), json!(custom_description(tl)));
+        return json!({"type": "function", "function": Value::Object(fn_obj)});
+    }
+    fn_obj.insert("parameters".into(), tl.get("parameters").cloned()
+        .unwrap_or_else(|| json!({"type": "object", "properties": {}})));
+    …
+}
+```
+
+6. **custom 分支提前 return**：它不接受 `strict`（上游 `offer` 对 custom 不传 `Strict`），也不读 `parameters`（custom 工具没有这个成员）。提前 return 让下面 `if let Some(s) = tl.get("strict")` 那段完全不经过 custom。
+7. **键顺序是 `name` → `parameters` → `description`**：`serde_json::Map` 是 IndexMap（`preserve_order`），插入顺序即输出顺序。上游 Go 结构体的字段顺序是 `name, description, parameters, strict`，本地不是逐字节复制上游 JSON，只保证形状等价。
+8. **namespace 里的 custom 工具也走这条路**：`namespace_encoded`（L79）把 namespace 的每个内部工具连同原始 `Value` 交给 `chat_function_from_responses`，内部的 `type:"custom"` 因此命中了同一个分支 —— 这是**顺带修好的第二个缺口**：以前它们拿到的是空 `parameters`（`tl.get("parameters")` 为 `None`），模型以为这些工具不收参数。
+
+#### 4.298.3 契约二：`custom_tool_call` / `custom_tool_call_output` 两个输入项与工具收集
+
+```rust
+                    Some("custom_tool_call") => {
+                        let cid = obj.get("call_id").or_else(|| obj.get("id"))
+                            .and_then(Value::as_str).unwrap_or("call_1");
+                        let name = obj.get("name").and_then(Value::as_str).unwrap_or("");
+                        let input = obj.get("input").and_then(Value::as_str).unwrap_or("");
+                        let args = json!({"input": input}).to_string();
+                        messages.push(json!({
+                            "role": "assistant",
+                            "content": Value::Null,
+                            "tool_calls": [{
+                                "id": cid, "type": "function",
+                                "function": {"name": name, "arguments": args}
+                            }]
+                        }));
+                    }
+```
+
+```rust
+                    Some("custom_tool_call_output") => {
+                        let cid = obj.get("call_id").and_then(Value::as_str).unwrap_or("");
+                        let content = match obj.get("output") {
+                            Some(Value::String(s)) => s.clone(),
+                            Some(other) => other.to_string(),
+                            None => String::new(),
+                        };
+                        messages.push(json!({
+                            "role": "tool",
+                            "tool_call_id": cid,
+                            "content": content,
+                        }));
+                    }
+```
+
+1. **参数是 `{"input": "…"}` 的重序列化**：与上游 `json.Marshal(map[string]string{"input": it.Input})` 同一件事 —— 模型这一轮写下的是「把 `input` 字段填成整段文本」，历史里的调用必须是同一个形状，否则下一轮模型看到的历史与它自己遵循的 schema 不一致。
+2. **`id` 的取法**：`call_id` 优先，退 `id`，都没有用 `"call_1"`（与 `function_call` 分支同一套兜底）。
+3. **`name` 单取、不带 namespace**：上游写的是 `flatName(it.Namespace, it.Name)`，本地 §4.296 把 `functions` namespace 就地展开成平铺工具，其他 namespace 展平成 `<ns>__<inner>`；这里的 `name` 已由 Codex 写成最终名字，取平铺值即可（与 `function_call` 分支 L405 的口径一致）。
+4. **结果的形状与 `function_call_output` 完全相同**：`output` 是字符串就原样、其它值 `to_string()`、缺省空串。上游把两者并成一条 `case it.Type == "function_call_output" || it.Type == "custom_tool_call_output"`，本地写成两个分支，是因为 `function_call_output` 那段已经存在、合并会动到旧行的上下文（无行为差异）。
+5. **工具收集用 `push_unique_tool` 而不是直接 `ct.push`**：`function` 与 `custom` 可能同名（Codex 的 `functions` namespace 里 `apply_patch` 可能既是 function 又是 custom），按名字去重只留先到的那个 —— 与上游 `addTool` / `toolKey` 同一条。**副作用**：`function` 分支的行为了 `push_unique_tool`，因此顶层两个同名 function 也从「都收」变成「只收第一个」。这是同一条上游规则（`toolsByName` 是 map，同名后到者覆盖前到者之前就已经只有一份），本地取「先到者胜」，并写进 .8。
+6. **不改 `has_tools` 的判定逻辑**：`ct` 非空即 `has_tools = true`，custom 工具进了 `ct`，所以 `tool_choice` / `parallel_tool_calls` 不再被 §4.281 丢掉 —— 这正是旧行为里「custom-only 请求连 `tool_choice` 都没了」的根源。
+
+#### 4.298.4 与同族函数关系表
+
+| 函数 | 位置 | 方向 | 做什么 |
+|---|---|---|---|
+| `chat_function_from_responses`（既有） | `responses.rs` L290 | Responses → Chat | 一个 Responses 工具 → `{type:"function",function:{name,parameters,description?,strict?}}` |
+| **`custom_schema`（本节）** | L253 | Responses → Chat | custom 工具的参数 schema：只收一个 `input` 字符串 |
+| **`custom_description`（本节）** | L262 | Responses → Chat | custom 工具的说明：自己的描述 + 固定交代 + 可选语法段 |
+| **`CUSTOM_TOOL` / `CUSTOM_INPUT_*`（本节）** | L245 / L247 / L250 | 常量 | `"custom"`、schema 里那句、交代那句 |
+| `push_unique_tool`（§4.296） | L169 | 两处共用 | 按名字去重后 `chat_function_from_responses` |
+| `push_lifted_tool`（§4.296） | L140 | Lite 升工具 | `additional_tools` / 搜索找到的工具并进 `tools` |
+| `namespace_encoded`（既有） | L79 | Responses → Chat | namespace 内工具展平成 `<ns>__<inner>` |
+| `found_names`（§4.297） | L193 | 搜索结果 | 找到的工具名（**已含 custom**，见下） |
+| `TOOL_SEARCH` / `search_found`（§4.297） | L190 / L228 | 检索 | `tool_search` 当普通函数 |
+| `routing_policy::rescue_antml_text_tool_calls` | `gw-api` | 回复侧 | 从正文救 `<invoke>` 调用（与本节无关） |
+
+**为什么 `found_names`（§4.297）早就把 `custom` 算进去了、本节才补上工具本身**：§4.297 写 `found_names` 时照上游 `foundNames` 把 `function` / `custom` / `namespace` 三类都算作「找到的工具名」，但当时 `tools` 收集里只有 `function` 与 `tool_search` 会被交出，于是「搜索找到的 custom 工具」只进了文字说明、没进 `tools`。本节补上 `kind == CUSTOM_TOOL` 之后这两处才自洽（`grep custom` 在 `responses.rs` 原本只有 L197/L209 两处，现在多出本节的一组）。
+
+**为什么 custom 的翻译落在 `chat_function_from_responses` 而不是 `push_unique_tool`**：`namespace_encoded` 那条路不经过 `push_unique_tool`，直接调 `chat_function_from_responses`；把 custom 判定放在底层函数里，顶层 tools、namespace 内部、Lite 升上来的、搜索找到的**四条来源**就都覆盖到了，不会漏一条。
+
+#### 4.298.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| custom 的 `parameters` 是固定 schema | `custom_schema()` | 上游 `customSchema`；custom 工具本就没有 `parameters` |
+| custom 不带 `strict` | 提前 return，不读 `strict` | 上游 `offer` 对 custom 不传 `Strict` |
+| 同名工具只留先到者 | `push_unique_tool` | 上游 `addTool` / `toolKey` 的 map 语义 |
+| `id` 兜底 `"call_1"` | `call_id.or(id).unwrap_or("call_1")` | 与 `function_call` 分支同一套 |
+| 结果的形状走 `function_call_output` 同一套 | 字符串原样 / 其他 `to_string()` / 缺省空串 | 上游并成一条 `case` |
+| 不读 custom 的 `defer_loading` | `chat_function_from_responses` 只取 name / parameters / description | Responses 专有成员，Chat 没有对应形状 |
+| namespace 里的 custom 也走同一分支 | 判定放在 `chat_function_from_responses` | 四条工具来源一次覆盖 |
+| 不动 `response_from_chat` | 本地不回 Responses 流 | 见 .8 |
+
+#### 4.298.6 接入点与出口分发
+
+```text
+relay_any
+  └─ normalize_wire_payload (L483)
+       └─ Wire::Responses → normalize_translated_payload (L757, L766)
+            └─ responses::request_to_chat (L384)
+                 ├─ src["tools"] 收集（L618 起）
+                 │    ├─ kind == "function" || kind == CUSTOM_TOOL → push_unique_tool   ← 本节
+                 │    │      └─ chat_function_from_responses (L290)
+                 │    │           └─ custom 分支 → custom_schema / custom_description  ← 本节
+                 │    ├─ kind == TOOL_SEARCH && search_offered → push_unique_tool（§4.297）
+                 │    ├─ namespace_encoded → chat_function_from_responses
+                 │    └─ lifted_tools（§4.296 / §4.297）→ push_lifted_tool
+                 └─ src["input"] 输入项分派（L394 起）
+                      ├─ function_call          → assistant + tool_calls
+                      ├─ custom_tool_call       → assistant + tool_calls{input}      ← 本节 L474
+                      ├─ custom_tool_call_output→ role:"tool"                       ← 本节 L496
+                      ├─ function_call_output    → role:"tool"
+                      ├─ tool_search_call        → assistant + tool_calls（§4.297）
+                      ├─ tool_search_output      → role:"tool" + lifted_tools（§4.297）
+                      ├─ additional_tools        → lifted_tools（§4.296）
+                      ├─ message / agent_message → role + content
+                      └─ _                       → 丢掉
+```
+
+**覆盖范围**：
+
+| 路径 | 是否覆盖 | 说明 |
+|---|---|---|
+| `/v1/responses` 请求带 custom 工具 | ✅ | 变成只收 `input` 的函数 |
+| namespace（含 Lite 的 `functions`）里的 custom 工具 | ✅ | `namespace_encoded` → `chat_function_from_responses` 的 custom 分支 |
+| `additional_tools` / 搜索找到的 custom 工具 | ✅ | `push_lifted_tool` → `push_unique_tool` → 同一分支 |
+| 历史里的 `custom_tool_call` / `custom_tool_call_output` | ✅ | 变成函数调用 + 工具结果 |
+| 已经在 Chat 形状里的请求（`Wire::Chat`） | — | 不经过本节（`normalize_wire_payload` 的 Chat 分支） |
+| 回复侧的 `custom_tool_call` | ❌ | 本地不回 Responses 流，见 .8 |
+| 流式把 `{"input":"…"}` 拆成 `custom_tool_call_input` 增量 | ❌ | 同上 |
+
+**为什么不需要改 `relay.rs`**：`normalize_translated_payload` 的 `Wire::Responses` 分支只有一句 `responses::request_to_chat(raw_val)`（L766），工具与消息的形状全在被调函数里决定；本节改的全是那一层内部的判定。`relay.rs` 因此本轮一个字节没动（也就不用担心它不能跑 rustfmt）。
+
+#### 4.298.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0
+cargo test --workspace                                         RC=0
+    gw-api 99 / gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 391（386 + 5）
+cargo clippy -p gw-protocol -p gw-api --all-targets            无新 warning
+    （responses.rs:651 的 collapsible_match 是 §4.281 旧代码）
+rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs  RC=0（relay.rs 未改动、不跑）
+```
+
+5 个新测（`mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_custom_tool_is_offered_as_a_function_taking_its_input`（L1743） | 名字、`parameters.type == "object"`、`properties.input.type == "string"`、`required == ["input"]`、`additionalProperties == false`、说明以自己描述开头并含固定交代与 `this lark grammar` + 定义、**没有 `strict`** |
+| `a_custom_tool_without_a_description_still_says_what_its_input_is`（L1767） | 无 `description` 时说明以固定交代开头，且 `format.type == "text"` 不提语法 |
+| `a_custom_call_and_its_output_become_a_call_and_a_tool_message`（L1782） | `custom_tool_call` → assistant 的 `tool_calls[0]`（`id` / `name` / `arguments` 解出来 `input` 是原文）；`custom_tool_call_output` → `role:"tool"` + `tool_call_id` + `content` |
+| `a_custom_tool_beside_a_function_is_kept_apart_by_name`（L1811） | 同名 function + custom 只留先到的那个 |
+| `a_request_without_custom_tools_is_untouched`（L1832） | 普通 function 的工具不带 `description`（没被 custom 分支改写）、消息一字不改 |
+
+改动文件清单（1 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/responses.rs` | LF | **66154 → 75129 B / 1646 → 1843 行 / 0 CRLF**：`CUSTOM_TOOL` L245 / `CUSTOM_INPUT_DESCRIPTION` L247 / `CUSTOM_INPUT_NOTE` L250 / `custom_schema` L253 / `custom_description` L262；`chat_function_from_responses` L290 加 custom 分支；`request_to_chat` L474 `custom_tool_call`、L496 `custom_tool_call_output`、L618 工具收集；5 个新测；已 rustfmt |
+
+#### 4.298.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（四条）：
+
+1. **请求里没有 custom 工具、也没有 custom 调用时一个字节不动**：`chat_function_from_responses` 的 custom 分支与 `request_to_chat` 的新分支都不命中，`tools` 里 function 的 `name` / `parameters` / `description` / `strict` 与旧路径逐键相同，`messages` 一条不变（第五个测试）。
+2. **`function` 工具的 `parameters` 缺省值不变**：仍是 `{"type":"object","properties":{}}`，custom 分支只对 `type == "custom"` 生效。
+3. **namespace 展平名不变**：`namespace_encoded` 一字未改，`<ns>__<inner>` 的键法不变；变化只在「namespace 内部的 custom 项现在带正确 schema」。
+4. **`has_tools` 的规则不变**：`ct` 非空即真，`tool_choice` / `parallel_tool_calls` 的 §4.281 门控条件一字未改 —— 只是 custom 工具现在会进 `ct`，从而**不再**被误判成「没有工具」。
+
+**已知取舍**（五项）：
+
+- **`function` 分支从 `ct.push` 改成 `push_unique_tool`（顶层同名 function 由「都收」变「只收先到者」）**：这是本节唯一影响既有输入的改动。上游 `toolsByName` 是 `map[string]…`，同名本来就只剩一份（后到者覆盖）。本地取**先到者胜**而不是后到者胜 —— 与 `push_lifted_tool`（§4.296）的行为一致（那里也是先到者胜），同一份请求里两个同名 function 本来就该是客户端的 bug。测试 `a_custom_tool_beside_a_function_is_kept_apart_by_name` 钉住这一条。
+- **不移植 `hasCustomTool` / `customIn`**：上游用它做**重试判据**（这一轮到底有没有 custom 工具，好决定被拒时要不要改走翻译）。本地没有「被拒后重试」这条路 —— 本地**永远**走翻译，天然不需要判据，也就不需要 `customToolScans` 那个计数器。
+- **不移植 `customToolRefusal` / `customToolRefused`**：那条超长正则是「上游回 400/422 说 custom 不收」→ 记进 `unfit` → 下一轮改走翻译。本地一律翻译，没有「被拒」这个状态可记；且会话规则明确禁止移植上游的记忆层。
+- **不移植 `customStream` / `feed` / `take` / `highSurrogate`**：那是**流式回复侧**把 `{"input":"…"}` 的字符串增量（可能截断在转义或 UTF-8 中间）拆成 `custom_tool_call_input` delta。本地不向 Codex 回 Responses 流（§4.297 .8 已记录同一取舍），模型这一轮写的调用以 Chat 形状回给客户端由客户端的 `ResponsesStreamEncoder` 负责，本条无面。
+- **`customInput` 的「从 arguments 里读回 input」不做**：那是**回复侧**把模型给的 `{"input":"…"}` 解回文本填进 `custom_tool_call.input`。本地回复走 Chat 形状，不做这一步；等到将来真要做「回 Responses 的 custom_tool_call」时再补，届时要同时补 `itemPrefix`（`custom_tool_call` 的 id 必须以 `ctc` 开头，OpenAI 会校验）。
+
+与最近几节的接续：§4.296 把 Lite 的 `additional_tools` 升进 `tools`，§4.297 把 Codex 的 tool search（工具 + 调用 + 结果）翻成普通函数，本节把 custom 工具（工具 + 调用 + 结果）也翻成普通函数 —— 三节合起来，Codex 在 Responses 上声明工具的**四种形状**（平铺 function、namespace、tool_search、custom）现在都会落进 Chat 的 `tools`，历史里的**五类调用/结果项**（function_call / custom_tool_call / tool_search_call 及其结果、additional_tools）也都翻成了 Chat 消息。Responses 入口的「工具面」到本节为止基本补齐；仍缺的是回复侧的 Responses 形状（namespaced 调用还原、`custom_tool_call` 输出、流式 `custom_tool_call_input` delta），它们共同卡在「本地不向 Codex 回 Responses 流」这一条上。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
