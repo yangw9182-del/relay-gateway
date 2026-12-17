@@ -339,8 +339,20 @@ mod tests {
 
     const MIB: u64 = 1 << 20;
 
+    /// 一个测试房间。等房上限给得足够大：这些测试靠 `drop` 推进队列，不靠超时，
+    /// 而 CI 负载高时 50 ms 的预算会在 `wait_queued` 轮询期间就用光（见
+    /// `a_small_body_does_not_pass_the_big_one_waiting_before_it` 的注释）。
     fn room_of(room: u64) -> Arc<BodyRoom> {
-        let b = BodyRoom::with_wait_ms(50);
+        room_waiting(room, 60_000)
+    }
+
+    /// 只把超时测短的那个测试用的房间：50 ms 一到就该拒。
+    fn room_of_impatient(room: u64) -> Arc<BodyRoom> {
+        room_waiting(room, 50)
+    }
+
+    fn room_waiting(room: u64, wait_ms: u64) -> Arc<BodyRoom> {
+        let b = BodyRoom::with_wait_ms(wait_ms);
         {
             let mut g = b.inner.lock();
             g.sized = true;
@@ -466,6 +478,9 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
+            // 房间 64 MiB：先来的 40 MiB 占着，后面 40 MiB 进不来，只能等。
+            // `room_of` 的超时给得很大，因为这里靠 `drop(first)` 推进队列；超时只
+            // 会让本该被放行的 `big` 拿到 503，与队列规则无关。
             let b = room_of(64 * MIB);
             let first = b.take(1, 40 * MIB).await.unwrap().unwrap();
             let b2 = b.clone();
@@ -493,7 +508,7 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
-            let b = room_of(64 * MIB);
+            let b = room_of_impatient(64 * MIB);
             let _held = b.take(1, 60 * MIB).await.unwrap().unwrap();
             let err = b.take(2, 30 * MIB).await.unwrap_err();
             let text = err.to_string();
