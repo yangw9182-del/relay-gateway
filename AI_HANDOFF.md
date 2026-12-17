@@ -38532,6 +38532,199 @@ rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs   FMT=0
 
 与最近几节的接续：§4.276 修 Chat 请求的 `response_format` 形状、§4.277 把 Responses 的 `text.format` 翻成 Chat 的 `response_format`、§4.278 把 Responses 的 `agent_message` 读成用户回合、§4.279 把别家的缓存计数按 OpenAI 名字重说一遍 —— 本节回到 Responses **出口**，补上一个 AI SDK 判为必填的键，让「非流式整包回复」不再被判成非法 JSON。
 
+### 4.281 Responses 入口：没有发出 `tools` 就不带 `tool_choice` 与 `parallel_tool_calls`（responses::request_to_chat）
+
+#### 4.281.1 本轮范围与结论
+
+Responses 请求 `{"tools": [], "tool_choice": "auto", "parallel_tool_calls": true}` 是本地上游（Codex）做整段对话摘要时**唯一**会发的「无工具」请求。`responses::request_to_chat` 一直把空工具列表挡在 Chat 体外（不写 `tools`），这本来是对的，但 `tool_choice` 与 `parallel_tool_calls` 是**无条件**搬过去的：
+
+| 输入（Responses） | 旧 Chat 体 | 新 Chat 体 |
+|---|---|---|
+| `tools: []` + `tool_choice` | 无 `tools`，有 `tool_choice` → OpenAI 400 | 无三者 |
+| `tools: []` + `parallel_tool_calls` | 无 `tools`，有 `parallel_tool_calls` | 无三者 |
+| 缺 `tools` 键 + `tool_choice` | 无 `tools`，有 `tool_choice` | 无三者 |
+| `tools: [{"type":"web_search"}]`（本地不翻的类型）+ `tool_choice` | 无 `tools`，有 `tool_choice` | 无三者 |
+| `tools: [函数工具]` + `tool_choice` + `parallel_tool_calls` | 三个键都在，值原样 | 逐字节相同 |
+| `tools: [namespace 工具]` + `tool_choice` + `parallel_tool_calls` | 三个键都在，值原样 | 逐字节相同 |
+
+**病因**（移植 magpie `internal/gateway/opendesign_tools.go`（pin `7eb2342`，2198 B）的 `withoutEmptyTools` 注释原文）：「Codex's compaction is the one request Codex makes with no tools (`"tools": []`), and magpie's summary ask for it adds the tool_choice and parallel_tool_calls a relay of the ChatGPT backend checks for (#292): every model of the plan answered that summary 400 upstream_error while the turns around it, tools declared, went through. With no tools those two ask nothing, and a Chat API (OpenAI's own) refuses them, and an empty tools list, outright」。
+
+**为什么现在才补**：Chat 线上这条早已由 §4.258 `chat::without_empty_tools` 修好 —— 但那 28 条修复**只挂在 `Wire::Chat` 分支**（见 §4.279.4 的「关键结论」）；从 Responses 翻译进来的 Chat 形状体完全绕过它们。上游的 `withoutEmptyTools` 也是在**翻译后的体**上做的，正对应本地这一段缺口。
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/responses.rs` 的 `request_to_chat`：`has_tools` 标志（`ct` 写进 `out` 时置真）+ 两段 `if has_tools { … }` 护栏 + 4 个单测 |
+| 挂点 | 无需新增挂点：`Wire::Responses` 的 `normalize_wire_payload` 分支调 `responses::request_to_chat`（relay.rs L722），所有 Responses 入口自动受益 |
+| `relay.rs` | **一行未改** |
+| 依赖 | 无新增（Cargo.toml / Cargo.lock 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 346 → **351**）；`rustfmt --check` RC=0；clippy 仅历史 6 条 warning |
+
+**与上游的差异**：上游 `withoutEmptyTools` 在**字节层**先预筛 `"tools"`/`"tool_choice"`/`"parallel_tool_calls"`，再解 `struct{ Tools []json.RawMessage }`、解不开或 `len(Tools) > 0` 就原样，最后 `withoutFields(body, "tools", "tool_choice", "parallel_tool_calls")` —— 它对**所有** `tools` 非空都原样，连「本地不翻的 `web_search`」也算「有工具」所以不动。本地在 `request_to_chat` 里已经有 `ct`（真正写进 Chat 体的工具清单），直接以 `ct.is_empty()` 为准，比字节层的 `len(Tools)` 更贴近「Chat 体里到底有没有 tools」：`web_search` 不写进 Chat 体，所以它旁边的 `tool_choice` 也一并去掉。这是**有意收窄**，理由见 .8。
+
+#### 4.281.2 契约一：`has_tools` 标志
+
+```rust
+    out.insert("messages".into(), Value::Array(messages));
+    let mut has_tools = false;
+    if let Some(Value::Array(tools)) = src.get("tools") {
+        let mut ct = Vec::new();
+        for tl in tools {
+            if tl.get("type").and_then(Value::as_str) == Some("function") {
+                if let Some(name) = tl.get("name").and_then(Value::as_str) {
+                    ct.push(chat_function_from_responses(name, tl));
+                }
+            }
+        }
+        for (enc_name, inner) in namespace_encoded(tools) {
+            ct.push(chat_function_from_responses(&enc_name, &inner));
+        }
+        if !ct.is_empty() {
+            out.insert("tools".into(), Value::Array(ct));
+            has_tools = true;
+        }
+    }
+```
+
+1. `has_tools` 初值 `false`：缺 `tools` 键、`tools` 不是数组、`tools` 是空数组、以及 `tools` 里全是本地不翻的类型 —— 都是 `false`。
+2. 只有在 `ct` 非空、**并且**把 `tools` 写进了 `out` 时才置 `true`。`ct` 同时收 `type=="function"` 的函数工具与 `namespace_encoded(tools)` 产出的命名空间工具（§4.277 起的行为，未变）。
+3. 这一段的**输出**与旧代码完全一致：`out["tools"]` 还是那一个 `ct`，位置与值都不变；只是多了一个局部布尔。
+
+#### 4.281.3 契约二：两段护栏
+
+`tool_choice`（整段包进 `if has_tools { … }`，内层分派逻辑一字未改）：
+
+```rust
+    if has_tools {
+        if let Some(tc) = src.get("tool_choice") {
+            match tc {
+                Value::String(s) => { out.insert("tool_choice".into(), Value::String(s.clone())); }
+                Value::Object(o) => { /* type=="function" 且找得到 name → {"type":"function","function":{"name":name}} */ }
+                _ => {}
+            }
+        }
+    }
+```
+
+`parallel_tool_calls` 从共享的选项循环里**搬出来**，单独一段：
+
+```rust
+    // `parallel_tool_calls` 与 `tool_choice` 同一条规则（§4.281）：没有工具就没有它。
+    if has_tools {
+        if let Some(ptc) = src.get("parallel_tool_calls") {
+            out.insert("parallel_tool_calls".into(), ptc.clone());
+        }
+    }
+    for k in [
+        "prompt_cache_key",
+        "temperature",
+        "top_p",
+        "presence_penalty",
+        "frequency_penalty",
+        "seed",
+        "user",
+        "stop",
+    ] {
+        if let Some(val) = src.get(k) {
+            out.insert(k.into(), val.clone());
+        }
+    }
+```
+
+1. `tool_choice` 的三种形状（字符串、`{"type":"function",...}`、其它）仍走原来的分派；只是 `has_tools == false` 时整体跳过。
+2. `parallel_tool_calls` 的值（`true`/`false`）原样克隆；`has_tools == false` 时整体跳过。
+3. 同循环的其余 8 个成员与 `parallel_tool_calls` 无关，**不受护栏影响**，照旧写。
+4. `out` 是 `serde_json::Map`（BTreeMap，按 key 排序），所以成员**顺序**与旧代码相同 —— `parallel_tool_calls` 从循环里搬出来不会改变输出字节。
+
+#### 4.281.4 与同族函数关系表
+
+| 函数 | 位置 | 分工 |
+|---|---|---|
+| `chat::without_empty_tools`（§4.258） | Chat **请求**（`Wire::Chat` 分支） | 删空 `tools` 及其旁边的 `tool_choice`；**只对原生 Chat 请求** |
+| `chat::structured_output`（§4.276） | Chat **请求** | 改 `response_format` 形状 |
+| `responses::chat_response_format`（§4.277） | Responses 入口 | 翻 `text.format` → `response_format` |
+| `responses::agent_message_content`（§4.278） | Responses 入口 | `agent_message` 输入项读成用户回合 |
+| `responses::text_part`（§4.280） | Responses **出口** | `output_text` 补 `annotations: []` |
+| **`request_to_chat` 的 `has_tools` 护栏（本节）** | Responses 入口 | 无工具就不搬 `tool_choice`/`parallel_tool_calls` |
+
+**与 §4.258 的关系**：同一条规则的「Wire 翻译侧对应物」。§4.258 管的是客户端直接发 Chat 形状；本节管的是客户端发 Responses、由本机翻成 Chat 的形状。两者不重叠：Responses 翻译出来的体从不进 `Wire::Chat` 分支，所以不会双重触发。
+
+**为什么放在 `request_to_chat` 而不是 `relay.rs`**：`request_to_chat` 里已经算出了 `ct`；在 `relay.rs` 层再判断「有没有 tools」要么重新扫一遍、要么与 `ct` 的过滤逻辑分叉。放在产出 `ct` 的同一处，规则和工具清单永远一致。
+
+#### 4.281.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 判据是 `ct` 而不是输入 `tools` 的长度 | `ct` 写进 `out` 才置 `has_tools` | Chat 体里没有 tools，旁边的 `tool_choice` 就是悬空的 |
+| 不翻的工具类型（`web_search` 等）视为无工具 | 它们不进 `ct` | 同上；上游用输入长度判定，本地有意收窄（见 .8） |
+| `tool_choice` 内层分派不动 | 只外包一层 `if has_tools` | 有工具时逐字节等价 |
+| `parallel_tool_calls` 独立成段 | 从共享循环搬出 | 循环其余 8 个成员不能跟着被门控 |
+| 不引入字节预筛 | 输入已是 `Value` | `normalize_wire_payload` 先解析再调翻译，此处没有字节层可预筛 |
+| 不改 `relay.rs` | —— | 翻译入口唯一，挂点天然覆盖 |
+
+#### 4.281.6 接入点与出口分发
+
+`crates/gw-api/src/relay.rs` 的 `normalize_wire_payload`：
+
+```rust
+        Wire::Responses => {
+            let (mut chat, _) = responses::request_to_chat(raw_val)?;
+            if let Some(m) = model_hint {
+                chat["model"] = Value::String(m.to_string());
+            }
+            Ok(chat)
+        }
+```
+
+（`request_to_chat` 返回 `(Value, bool)`，本地只取 Chat 体；`model_hint` 覆盖 `model` 是 §4.277 之前的既有行为。）
+
+**覆盖范围**：所有 Responses 请求（`relay_any` 的 `responses` 入口与 `global_chat` 里 `wire == Wire::Responses` 的路径），以及流式与非流式 —— 因为门控在**请求翻译**层，与流无关。
+
+**不覆盖**：`relay_passthrough*` 原样转发（与前几节同边界）；`Wire::Chat` 的同类问题由 §4.258 负责。
+
+#### 4.281.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0
+cargo test --workspace                                         RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 351（346 + 5），0 failed
+cargo clippy -p gw-protocol -p gw-api --all-targets           仅历史 6 条 warning（chat.rs 5 条 + responses.rs 364 collapsible if，均非本轮引入）
+rustfmt --edition 2021 --check responses.rs chat.rs gemini.rs  FMT=0
+```
+
+5 个单测（全在 `responses.rs` 的 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_responses_request_with_no_tools_sends_no_tool_choice_for_responses` | `tools: []` + `tool_choice: "auto"` + `parallel_tool_calls: true` → Chat 体无三者；`model` 与 `messages[0].content` 仍在 |
+| `a_responses_request_with_tools_keeps_its_tool_choice_and_parallel_calls_for_responses` | 函数工具保留 `tools`/`tool_choice`/`parallel_tool_calls:false`；namespace 工具保留 `tool_choice.function.name == "mcp__repl__js"` 与 `parallel_tool_calls:true` |
+| `a_responses_request_without_a_tools_list_keeps_no_dangling_tool_choice_for_responses` | 缺 `tools` 键但带 `tool_choice` 对象与 `parallel_tool_calls` → 三者全丢 |
+| `a_responses_request_with_only_unknown_tools_sends_no_tool_choice_for_responses` | `tools: [{"type":"web_search"}]`（不翻的类型）→ 无 `tools`、无 `tool_choice`、无 `parallel_tool_calls` |
+| `the_empty_tools_rule_leaves_other_members_alone_for_responses` | `temperature:0.25`、`max_output_tokens:800→max_tokens`、`prompt_cache_key`、`text.format json_object→response_format` 全保留 |
+
+改动文件清单（1 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/responses.rs` | LF | **42898 → 47664 B / 1117 → 1223 行 / 0 CRLF**：`request_to_chat` 加 `has_tools` 标志与两段护栏（含 3 行中文注释），`parallel_tool_calls` 从选项循环搬出；5 个单测；已 rustfmt |
+
+#### 4.281.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（四条）：
+
+1. **有工具的 Responses 请求逐字节不变**：`has_tools == true` 时 `tool_choice` 与 `parallel_tool_calls` 写出的键与值和旧代码完全一致；`serde_json::Map` 排序保证成员顺序也一致。
+2. **其它成员不受护栏影响**：`prompt_cache_key`/`temperature`/`top_p`/`penalty`/`seed`/`user`/`stop`/`reasoning_effort`/`max_output_tokens`/`text.format` 的翻译路径没动。
+3. **`tools` 本身的翻译不变**：`ct` 的收集逻辑（函数工具 + namespace）一字未改，只是额外记一个布尔。
+4. **`Wire::Chat` 路径零改动**：§4.258 的 `without_empty_tools` 与那 28 条调用顺序不动；本节只影响 `Wire::Responses` 的翻译产物。
+
+**已知取舍**（三项）：
+
+- **比上游的判据更严**：上游 `withoutEmptyTools` 用输入 `tools` 的**长度**判断（`len(Tools) > 0` 就原样），所以 `tools: [{"type":"web_search"}]` 在上游算「有工具」、`tool_choice` 保留。本地以「写出的 `ct`」为准：不翻的工具类型不进 Chat 体，其旁边的 `tool_choice` 在 Chat 体里就是悬空的 —— 去掉更安全。若将来本地开始翻译托管工具类型，这条判据会自动把它们计入 `ct`，无需再改。
+- **不删输入 `tools` 本身**：上游 `withoutFields` 还会把 `tools`（空数组）从字节体里删掉；本地翻译层本来就不写空 `tools`（§4.258 的等价行为），所以无需删。原生 Responses 的 `tools: []` 在 Chat 体里不存在，上游担心的「空 tools 列表也照拒」在本地翻译路径上不存在。
+- **`tool_choice: "none"` 也在无工具时去掉**：本地护栏不区分 `tool_choice` 的值 —— 没有工具时 `"none"` 同样「问不到任何东西」，且保留 `"none"` 一样会被 OpenAI 拒（它要求 `tools` 非空）。上游同样整键去掉。
+
+与最近几节的接续：§4.277 翻 `text.format`、§4.278 读 `agent_message`、本节清「无工具旁的 `tool_choice`/`parallel_tool_calls`」—— 三节都在 **Responses 入口**；§4.280 在 Responses 出口。入口侧这一串补齐后，`responses::request_to_chat` 对「Codex compaction 形状」的翻译已与 Chat 原生路径的 §4.258 对齐。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
