@@ -40325,6 +40325,217 @@ rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs  RC=0（relay.rs �
 
 与最近几节的接续：§4.276 `structured_output` 收形状、§4.277 翻 Responses 的 `text.format`、§4.288 翻 Anthropic 的 `output_config.format` —— 三节把「客户端要 JSON」这件事带到了 Chat 请求上；本节是这条链的最后一环：**既然请求真要求了 JSON，就别让回复带着围栏回来**。
 
+### 4.290 Gemini 入口：`generationConfig.thinkingConfig` 折算成 Chat 的 `reasoning_effort`（thinking_effort）
+
+#### 4.290.1 本轮范围与结论
+
+Gemini 客户端要「多想一点」时，写在 `generationConfig.thinkingConfig` 里：
+
+```json
+{"generationConfig": {"thinkingConfig": {"thinkingBudget": 24576, "includeThoughts": true}}}
+```
+
+`gemini::request_to_chat` 对 `generationConfig` 只读四个采样字段（`temperature` / `topP` / `maxOutputTokens` / `stopSequences`）加一个 `responseMimeType`+`responseSchema`，**`thinkingConfig` 整段被静默丢弃**（改动前 `gemini.rs` 里 `thinkingConfig` 零命中）。翻译出的 Chat 体没有 `reasoning_effort`，上游完全不知道客户端要多想 —— 客户端按「高预算」期待一个深思的答案，拿到的却是默认档位。
+
+| 输入（Gemini `generationConfig.thinkingConfig`） | 旧 Chat 体 | 新 Chat 体 |
+|---|---|---|
+| `{thinkingBudget: 24576, includeThoughts: true}` | 无 `reasoning_effort` | `"high"` |
+| `{thinkingBudget: 16000}` | 无 | `"high"`（阈值含等号） |
+| `{thinkingBudget: 4000}` | 无 | `"medium"` |
+| `{thinkingBudget: 1024}` | 无 | `"low"` |
+| `{thinkingLevel: "minimal"}` | 无 | `"low"` |
+| `{thinkingLevel: "medium"}` | 无 | `"medium"` |
+| `{thinkingLevel: "high"}` / `"xhigh"` / `"max"` | 无 | `"high"` |
+| `{thinkingBudget: 24576, thinkingLevel: "low"}` | 无 | `"low"`（档位优先） |
+| `{thinkingBudget: 0}` | 无 | 无（Gemini 用它表示关思考） |
+| `{thinkingBudget: 8192, includeThoughts: false}` | 无 | 无（客户端明确不要思考） |
+| `{thinkingLevel: "extreme"}`（未知档位） | 无 | 无（不猜） |
+| `generationConfig` 里没有 `thinkingConfig` / 它是字符串 / 是 null / 是空对象 | 无 | 无，**逐字节等价** |
+| 其它线协议（Chat / Responses / Anthropic / Completions） | —— | 完全不受影响 |
+
+**依据**：移植 magpie `internal/gateway/chat.go`（pin `7eb2342`，73299 B）的 `aiStudioThinking(r, model)`（L1272–1301）想表达的那件事 —— 客户端要思考时要给上游一个「思考量」信号，且 Gemini 2.x 用 `thinking_budget` 数字、3.x 用 `thinking_level` 档位。本地 Chat 侧**只有一个**对应字段 `reasoning_effort`（Chat API 没有 `thinking_budget`），所以只能折算成档位。
+
+**三档阈值的来源不是新发明**：本地 `anthropic.rs` 处理 `thinking.budget_tokens` 时已经是这套口径 ——
+
+```rust
+let effort = if budget >= 16_000 { "high" } else if budget >= 4_000 { "medium" } else { "low" };
+```
+
+本节直接复用同一组阈值，于是「Anthropic 客户端要 budget 8000」和「Gemini 客户端要 budget 8000」在网关后面得到的是同一个 `"medium"`。这是有意的：两条入口的「多想一点」必须是同一件事，否则同一个上游在两个客户端下表现不同。
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/gemini.rs`：新函数 `thinking_effort(&Value) -> Option<&'static str>`；`request_to_chat` 的 `generationConfig` 块里一行调用；4 个单测 |
+| 挂点 | `request_to_chat` 的 `generationConfig` 读取块（L169–202），插在 `stopSequences` 之后、`responseMimeType` 之前 |
+| 注释修复 | `crates/gw-api/src/relay.rs`：把 §4.289 误拼在一起的两段文档注释各归各位（**零字节代码改动**） |
+| `anthropic.rs` | **一行未改**（禁推文件；它的三档阈值只是被复用口径，没有被修改） |
+| `chat.rs` | **一行未改** |
+| 依赖 | 无新增（Cargo.toml / Cargo.lock 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 356 → **360**）；`rustfmt --check` RC=0；clippy 无新 warning |
+
+#### 4.290.2 契约一：`thinking_effort`
+
+```rust
+fn thinking_effort(gc: &Value) -> Option<&'static str> {
+    let tc = gc.get("thinkingConfig").filter(|v| v.is_object())?;
+    if tc.get("includeThoughts").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    // 3.x 的档位优先：它比预算数字更直接地表达了客户端想要的思考量。
+    if let Some(level) = tc.get("thinkingLevel").and_then(Value::as_str) {
+        match level.trim().to_ascii_lowercase().as_str() {
+            "minimal" | "low" => return Some("low"),
+            "medium" => return Some("medium"),
+            "high" | "xhigh" | "max" => return Some("high"),
+            _ => {}
+        }
+    }
+    // 2.x 走预算数字；0 是「关思考」，不发。
+    match tc.get("thinkingBudget").and_then(Value::as_u64) {
+        Some(b) if b >= 16_000 => Some("high"),
+        Some(b) if b >= 4_000 => Some("medium"),
+        Some(b) if b >= 1 => Some("low"),
+        _ => None,
+    }
+}
+```
+
+1. **`filter(|v| v.is_object())` 与 `?`**：`thinkingConfig` 缺失、是 `null`、是字符串（`"on"`）、是数组 —— 全部 `None`。用 `filter` 而不是 `if let Some(tc)` + 内层判型，是为了让「不是对象」和「不存在」走同一条短路。
+2. **`includeThoughts` 显式 `false` 就整条放弃**：`as_bool()` 对缺失、`null`、非布尔都返回 `None`，所以只有**真的写了 `false`** 才短路。这对应上游 `aiStudioThinking` 里 `include_thoughts: true` 是「要思考」的默认要求 —— 客户端说不要思考过程，就不要替它要。
+3. **档位优先于预算**：`thinkingLevel` 能认出（`minimal`/`low`/`medium`/`high`/`xhigh`/`max`）就直接返回，不再看 `thinkingBudget`。Gemini 3.x 的同名请求里两个字段可能同时出现，档位比数字更直接地表达了意图。
+4. **档位先 `trim` 再 `to_ascii_lowercase`**：`" High "`、`"XHIGH"` 都认。用 `as_str()` 取，所以 `thinkingLevel: 3` 这种非字符串走 `None`，落到预算分支。
+5. **未知档位不猜**：`"extreme"` 之类落到 `_ => {}`，继续看预算 —— 预算有值就用预算，没有就 `None`。绝不把不认识的档位硬映射成某一档。
+6. **三档阈值**：`>= 16_000` → `high`、`>= 4_000` → `medium`、`>= 1` → `low`，与 `anthropic.rs` 完全一致（含等号边界，所以 16000 / 4000 分别落在 high / medium）。
+7. **`thinkingBudget == 0` 不发**：Gemini 用 0 表示「关思考」，而 Chat 的 `reasoning_effort` 没有「none」这一档的通用语义（只有部分上游认 `"minimal"`）。与 `anthropic.rs` 的口径统一：只发 `low`/`medium`/`high` 三档，不发「关」。
+8. **返回 `&'static str` 而不是 `String`**：三个值是编译期常量，调用方只需 `json!(effort)`，省一次分配。
+
+#### 4.290.3 契约二：`request_to_chat` 里那一行
+
+插在 `generationConfig` 块的 `stopSequences` 之后、`responseMimeType` 之前：
+
+```rust
+        if let Some(st) = gc.get("stopSequences") {
+            out.insert("stop".into(), st.clone());
+        }
+        // §4.290：……（4 行中文注释，见 .1）
+        if let Some(effort) = thinking_effort(gc) {
+            out.insert("reasoning_effort".into(), json!(effort));
+        }
+        if gc.get("responseMimeType").and_then(Value::as_str) == Some("application/json") {
+```
+
+1. **在 `generationConfig` 块内部**：`thinkingConfig` 是 `generationConfig` 的成员，出了这个 `if let Some(gc)` 就拿不到 `gc` 了。放在块内也保证了「没有 `generationConfig` 的请求连读都不读」。
+2. **`gc` 而不是 `src`**：`thinking_effort` 的入参是 `generationConfig` 的值，函数内部自己取 `thinkingConfig`；这样函数是纯的、可单测（不需要造完整的 Gemini 请求）。
+3. **`if let Some(effort)`**：返回 `None` 时一次 `insert` 都不会发生，`out` 里不会出现 `reasoning_effort` 键 —— 这是「逐字节等价」的实现方式，而不是先写再删。
+4. **位置在 `stopSequences` 之后不影响字节**：`out` 是 `serde_json::Map`（BTreeMap，按 key 排序），插入顺序只影响可读性，不影响序列化结果。选这个位置是因为它读起来是「采样参数 → 思考量 → 输出格式」的自然顺序。
+5. **不碰 `responseMimeType` 分支**：结构化输出与思考量是两件事，那个分支一个字都没动。
+
+#### 4.290.4 与同族函数关系表
+
+| 入口 | 源字段 | 落到 Chat 的 | 位置 |
+|---|---|---|---|
+| `anthropic.rs`（既有，禁推） | `thinking.type == "enabled"` 的 `budget_tokens`（缺省 8192）；`type == "adaptive"` | `reasoning_effort` = high/medium/low；`adaptive` → high | `anthropic.rs` L256–270 |
+| `responses.rs`（既有） | `reasoning.effort`（字符串） | `reasoning_effort`（trim 非空才写） | `responses.rs` L381–390 |
+| **`gemini.rs::thinking_effort`（本节）** | `generationConfig.thinkingConfig` 的 `thinkingLevel` / `thinkingBudget` | `reasoning_effort` = high/medium/low | `gemini.rs` L273 |
+| `chat.rs` | —— | **零命中**（Chat 原生请求的 `reasoning_effort` 原样透传，无需整形） | —— |
+
+**为什么阈值必须与 `anthropic.rs` 一致**：三条入口的中游都是同一个 Chat 体、同一批上游。如果 Anthropic 的 8192 换成 `medium` 而 Gemini 的 8192 换成 `high`，那么同一个客户端在两条入口上问同一句话会得到两种思考强度，而用户看不出原因。本节把这种不一致当成缺陷来避免。
+
+**与 §4.276 的关系**：两者都在同一个 `generationConfig` 块里、都由本节之前的 `responseMimeType` 分支负责的另一半。`§4.276` 管「输出什么形状」，本节管「想多深」，互不交叉 —— 一个请求可以同时要 `json_schema` 和 `thinkingLevel: high`，两个键都会出现在 Chat 体里。
+
+**与 §4.288 / §4.289 的关系**：§4.288 把 Anthropic 的 `output_config.format` 搬成 `response_format`、§4.289 在回复侧去围栏 —— 那是「结构化输出」链。本节是「思考量」链的一环，与那条链没有交集，但它让 `reasoning_effort` 在四条线协议里第一次全部可达（Chat 原生透传、Responses 既有、Anthropic 既有、Gemini 本节）。
+
+#### 4.290.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 只映射三档 | 只产出 `low`/`medium`/`high` | Chat 的 `reasoning_effort` 没有通用「关」档；与 `anthropic.rs` 统一 |
+| 档位优先于预算 | 先看 `thinkingLevel` | 3.x 同时带两个字段时，档位更直接 |
+| 未知档位落回预算 | `_ => {}` 继续 | 不把不认识的字符串硬映射 |
+| `minimal` 折成 `low` | 合并到同一分支 | Chat 侧没有比 `low` 更细的档；`minimal` 的实际效果就是「少想一点」 |
+| `xhigh`/`max` 折成 `high` | 合并到同一分支 | 同上，Chat 侧 `high` 是最高档 |
+| `includeThoughts: false` 整条放弃 | 提前 `return None` | 客户端明确不要思考过程 |
+| `thinkingBudget: 0` 不发 | 落在 `_ => None` | Gemini 用 0 表示关思考 |
+| 不改 `anthropic.rs` | 只复用其阈值口径 | 禁推文件，且它的实现是对的 |
+| 不动 `responseModalities` / `mediaResolution` / `speechConfig` / `seed` / `topK` / 惩罚项 | 继续静默丢弃 | 这些在 Chat 侧**没有**对应字段，硬塞会造出上游不认的键（见 .8） |
+
+#### 4.290.6 接入点与出口分发
+
+```text
+relay_any (L944)
+  └─ normalize_wire_payload (L483)
+       └─ other => normalize_translated_payload(other, …)  (L744)
+            └─ Wire::Gemini => gemini::request_to_chat(&raw_val, m, stream)  (L789 起)
+                 ├─ contents[] → messages（text / inlineData / functionCall / functionResponse）
+                 ├─ generationConfig:
+                 │    ├─ temperature / topP / maxOutputTokens / stopSequences
+                 │    ├─ §4.290 if let Some(effort) = thinking_effort(gc)   ← L186–188
+                 │    │         → out["reasoning_effort"] = effort
+                 │    └─ responseMimeType + responseSchema → response_format（§4.276）
+                 ├─ tools[].functionDeclarations[] → tools
+                 └─ toolConfig.functionCallingConfig.mode → tool_choice
+            └─ §4.283 nameless_calls_out … §4.287 with_history_tools（Chat 形状，不碰 reasoning_effort）
+```
+
+**覆盖范围**：所有 Gemini 线协议请求 —— `relay.rs` 里走 `relay_any(…, Wire::Gemini, …)` 的 `/v1beta/models/{model}:generateContent` 与 `:streamGenerateContent`。流式与非流式**都覆盖**，因为门控在**请求翻译**层，与回复形态无关。
+
+**不覆盖**：`relay_passthrough*`（只用于 embeddings / rerank，不走 `normalize_wire_payload`）；Chat / Responses / Anthropic 三条入口各自有自己的 effort 处理（见 .4 表）。
+
+**`relay.rs` 本轮的注释修复**：§4.289 插入 `unfence_reply_when_asked` 时，把 §4.288 的 6 行文档注释留在了它上方，导致 `anthropic_output_format` 丢掉了自己的注释、而 `unfence_reply_when_asked` 顶着别人的。本轮把两段注释各归各位：
+
+| 函数 | 注释 |
+|---|---|
+| `unfence_reply_when_asked`（L851） | §4.289 三行（回复侧去围栏） |
+| `anthropic_output_format`（L861） | §4.288 六行（Anthropic `output_config.format`） |
+
+文件字节数**仍是 162234**（只移动注释，代码零改动）—— 这也是它能和本节一起推的原因：不引入任何行为变化，只把文档放回它该在的位置。
+
+#### 4.290.7 门禁与改动清单
+
+```text
+cargo check --workspace                                       RC=0
+cargo test --workspace                                        RC=0
+    gw-api 89 / gw-cli 4 / gw-core 34
+    gw-protocol 360（356 + 4） / gw-runtime 146
+cargo clippy -p gw-protocol --all-targets                     无新 warning
+rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs  FMT=0（relay.rs 不跑 rustfmt）
+```
+
+`gemini.rs` 的 4 个新测（`mod tests` 现 L476 起）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `thinking_config_budget_becomes_reasoning_effort`（L567） | `24576`/`16000` → `high`、`4000` → `medium`、`1024` → `low`，四处阈值边界全覆盖 |
+| `thinking_config_level_is_carried_as_asked`（L585） | `minimal`/`low` → `low`、`medium` → `medium`、`high`/`xhigh` → `high` |
+| `a_level_wins_over_a_budget_in_thinking_config`（L600） | `{thinkingBudget:24576, thinkingLevel:"low"}` → `low`（档位优先） |
+| `a_zero_budget_or_missing_thinking_config_adds_no_effort`（L613） | 八种残缺（budget 0、budget 0 + includeThoughts、budget 8192 + `includeThoughts:false`、未知档位、`thinkingConfig` 是字符串 / null / 空对象、只有 `temperature`）→ 无 `reasoning_effort`；且普通请求的 `serde_json::to_string` 与手写期望体**逐字节相等** |
+
+改动文件清单（2 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/gemini.rs` | LF | **19668 → 25204 B / 523 → 649 行 / 0 CRLF**：新函数 `thinking_effort`（L261–294，含 13 行文档注释）、`request_to_chat` 的 5 行调用（L182–188）、4 个单测（L567–640）；已 rustfmt |
+| `crates/gw-api/src/relay.rs` | LF | **162234 B 不变 / 3516 行 / 0 CRLF**：仅把 §4.288 与 §4.289 两段文档注释各归各位（L848–874）；未跑 rustfmt |
+
+#### 4.290.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（四条）：
+
+1. **没有 `thinkingConfig` 的 Gemini 请求逐字节不变**：`thinking_effort` 返回 `None`，一次 `insert` 都不发生。第四个测试用 `serde_json::to_string` 与手写期望体比对来钉这一条。
+2. **`thinkingConfig` 残缺时也不变**：不是对象、是字符串、是 null、是空对象、预算为 0、`includeThoughts:false`、未知档位 —— 一律 `None`（同上测试的八种输入）。
+3. **其它三种翻译入口零改动**：`Wire::Chat` / `Wire::Responses` / `Wire::Anthropic` / `Wire::Completions` 的 arm 一个字都没动。
+4. **`chat.rs` 与 `anthropic.rs` 一行未改**：本节的阈值只是**复用** `anthropic.rs` 已有的口径，没有修改它；`chat.rs` 的 `reasoning_effort` 依然零命中（Chat 原生请求的该字段原样透传）。
+
+**已知取舍**（五项）：
+
+- **`thinkingBudget == 0` 不发 `reasoning_effort`**：Gemini 用它表示关思考，而 Chat 的 `reasoning_effort` 只有 `low`/`medium`/`high` 在主流上游上稳定被认（`"minimal"` 只有部分上游认、`"none"` 几乎没人认）。发一个上游不认识的值可能让整轮被拒 —— 那比「思考量仍是默认档」糟得多。与 `anthropic.rs` 的处理完全一致。
+- **`xhigh` / `max` 折成 `high`**：Chat 侧的 `high` 就是最高档；本地没有能力把「比高更高」表达出来，硬造一个新字符串只会让上游 400。上游 `aiStudioThinking` 对 `xhigh`/`max` 在 Gemini 3 上是保留 `xhigh`、在 4 以下降 `high` —— 那是 Gemini 侧的字段（`thinking_level`），本地落的是 Chat 字段，没有 `xhigh`。
+- **档位优先于预算**：两者的语义在 Gemini 里是重叠的（都是「想多深」），客户端同时给时上游以档位为准；本地跟随。若将来发现某些客户端只在预算里表达意图而档位字段是残留的空串，`as_str()` 拿到空串会落到 `_ => {}` 继续看预算，行为仍然正确。
+- **`responseModalities` 等字段继续丢弃**：`responseModalities`（多模态输出）、`mediaResolution`、`speechConfig`、`seed`、`topK`、`presencePenalty`、`frequencyPenalty` 在 Chat 侧没有对应字段。硬塞（例如把 `seed` 塞进 `extra_body`）会造出只有特定上游认的键，一旦上游不认就整轮被拒 —— 而丢掉它们的结果只是「上游用默认值」，与本节之前的行为一致。`responseModalities` 尤其明确：本地 `response_from_chat` 只产出文本候选，要它也没处消费。
+- **`includeThoughts` 只在 `false` 时短路**：Gemini 的 `includeThoughts` 意思是「回复里要不要带思考过程」，不是「要不要思考」。严格说它与思考量是两件事，但上游 `aiStudioThinking` 把它与 `include_thoughts:true` 绑在一起作为「这个请求真的要思考」的判据。本节跟随上游：显式 `false` 时不当它是思考请求。`.8` 这里的取舍是「宁可少发一个 effort，不替客户端决定它不要的东西」。
+
+与最近几节的接续：§4.276 把 Gemini 的 `responseSchema` 搬成 `response_format`、§4.288 把 Anthropic 的 `output_config.format` 搬过来、§4.289 在回复侧去掉多余围栏 —— 那是结构化输出的整条链；本节补上「思考量」这条链在 Gemini 入口的最后一块缺口，让 `reasoning_effort` 在四条线协议上都能从客户端的原话到达上游。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
