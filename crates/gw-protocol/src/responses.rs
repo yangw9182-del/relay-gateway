@@ -380,6 +380,52 @@ fn chat_response_format(format: Option<&Value>) -> Option<Value> {
     }
 }
 
+/// §4.299：`tool_choice` 写成 `{"type":"allowed_tools","mode":"required","tools":[……]}`
+/// 时，这一轮只有名单里的工具可用，并且「必须调工具」/「随便」由 `mode` 说。
+/// 移植 magpie `internal/gateway/responses.go` 的 `allowed_tools` 分支：名单里
+/// `type` 为 `function` 或 `custom` 的名字才收，带 `namespace` 的按本地展平后的
+/// `<ns>__<name>` 记账。`mode` 不是 `auto` / `required` 时上游直接报错
+/// （`invalid allowed_tools mode`）；本地不拦请求，当它没写（见文档 .8）。
+fn allowed_tool_names(tc: &Value) -> Option<(String, HashSet<String>)> {
+    let o = tc.as_object()?;
+    if o.get("type").and_then(Value::as_str) != Some("allowed_tools") {
+        return None;
+    }
+    let mode = o.get("mode").and_then(Value::as_str).unwrap_or("");
+    if mode != "auto" && mode != "required" {
+        return None;
+    }
+    let mut names = HashSet::new();
+    if let Some(list) = o.get("tools").and_then(Value::as_array) {
+        for t in list {
+            let kind = t.get("type").and_then(Value::as_str).unwrap_or("");
+            if kind != "function" && kind != CUSTOM_TOOL {
+                continue;
+            }
+            let Some(name) = t
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            match t
+                .get("namespace")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                Some(ns) => {
+                    names.insert(format!("{ns}__{name}"));
+                }
+                None => {
+                    names.insert(name.to_string());
+                }
+            }
+        }
+    }
+    Some((mode.to_string(), names))
+}
+
 /// Responses API 请求体 → OpenAI Chat Completions 请求体 + 是否流式。
 pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
     let Some(src) = v.as_object() else {
@@ -612,6 +658,8 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
         Some(Value::Array(t)) => t,
         _ => &empty_tools,
     };
+    // §4.299：`allowed_tools` 这种 `tool_choice` 同时是工具名单。
+    let allowed = src.get("tool_choice").and_then(allowed_tool_names);
     let mut ct = Vec::new();
     for tl in tools {
         let kind = tl.get("type").and_then(Value::as_str).unwrap_or("");
@@ -632,6 +680,15 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
     for lt in &lifted_tools {
         push_lifted_tool(&mut ct, lt);
     }
+    if let Some((_, names)) = &allowed {
+        // §4.299：名单之外的调用不给模型看。顺序仍是 `tools` 里写的顺序。
+        ct.retain(|t| {
+            t.get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .is_some_and(|n| names.contains(n))
+        });
+    }
     if !ct.is_empty() {
         out.insert("tools".into(), Value::Array(ct));
         has_tools = true;
@@ -648,7 +705,12 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
                     out.insert("tool_choice".into(), Value::String(s.clone()));
                 }
                 Value::Object(o) => {
-                    if o.get("type").and_then(Value::as_str) == Some("function") {
+                    if o.get("type").and_then(Value::as_str) == Some("allowed_tools") {
+                        // §4.299：名单对应的 `tool_choice` 就是它的 `mode`。
+                        if let Some((mode, _)) = &allowed {
+                            out.insert("tool_choice".into(), json!(mode));
+                        }
+                    } else if o.get("type").and_then(Value::as_str) == Some("function") {
                         if let Some(name) = o
                             .get("name")
                             .or_else(|| o.get("function").and_then(|f| f.get("name")))
@@ -1839,5 +1901,93 @@ mod tests {
         assert_eq!(chat["tools"][0]["function"]["name"], "lookup");
         assert!(chat["tools"][0]["function"].get("description").is_none());
         assert_eq!(chat["messages"][0]["content"], "hi");
+    }
+
+    #[test]
+    fn an_allowed_tools_choice_keeps_only_the_tools_it_names() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": "run",
+            "tools": [
+                {"type": "function", "name": "lookup", "parameters": {"type": "object"}},
+                {"type": "function", "name": "search_kb", "parameters": {"type": "object"}}
+            ],
+            "tool_choice": {"type": "allowed_tools", "mode": "required",
+                "tools": [{"type": "function", "name": "lookup"}]},
+            "parallel_tool_calls": true
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let names: Vec<&str> = chat["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["lookup"]);
+        assert_eq!(chat["tool_choice"], "required");
+        assert_eq!(chat["parallel_tool_calls"], true);
+    }
+
+    #[test]
+    fn an_allowed_tools_name_is_flattened_for_a_namespace() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": "run",
+            "tools": [{"type": "namespace", "name": "mcp__repl",
+                "tools": [{"name": "js", "parameters": {"type": "object"}}]}],
+            "tool_choice": {"type": "allowed_tools", "mode": "auto",
+                "tools": [{"type": "function", "name": "js", "namespace": "mcp__repl"}]}
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        assert_eq!(chat["tools"][0]["function"]["name"], "mcp__repl__js");
+        assert_eq!(chat["tool_choice"], "auto");
+    }
+
+    #[test]
+    fn an_allowed_tools_choice_with_an_unknown_mode_is_left_out() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": "run",
+            "tools": [
+                {"type": "function", "name": "lookup", "parameters": {"type": "object"}},
+                {"type": "function", "name": "search_kb", "parameters": {"type": "object"}}
+            ],
+            "tool_choice": {"type": "allowed_tools", "mode": "none",
+                "tools": [{"type": "function", "name": "lookup"}]}
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        assert_eq!(chat["tools"].as_array().unwrap().len(), 2);
+        assert!(chat.get("tool_choice").is_none(), "chat was {chat}");
+    }
+
+    #[test]
+    fn an_allowed_tools_choice_that_allows_nothing_leaves_no_tools() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": "run",
+            "tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}],
+            "tool_choice": {"type": "allowed_tools", "mode": "auto", "tools": []},
+            "parallel_tool_calls": true
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        assert!(chat.get("tools").is_none(), "chat was {chat}");
+        assert!(chat.get("tool_choice").is_none(), "chat was {chat}");
+        assert!(chat.get("parallel_tool_calls").is_none(), "chat was {chat}");
+    }
+
+    #[test]
+    fn a_plain_tool_choice_keeps_every_offered_tool() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": "run",
+            "tools": [
+                {"type": "function", "name": "lookup", "parameters": {"type": "object"}},
+                {"type": "function", "name": "search_kb", "parameters": {"type": "object"}}
+            ],
+            "tool_choice": "auto"
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        assert_eq!(chat["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(chat["tool_choice"], "auto");
     }
 }
