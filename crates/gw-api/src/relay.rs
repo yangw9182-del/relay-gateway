@@ -769,7 +769,23 @@ fn normalize_translated_payload(
             }
             chat
         }
-        Wire::Anthropic => anthropic::request_to_chat(raw_val)?,
+        Wire::Anthropic => {
+            let mut chat = anthropic::request_to_chat(raw_val)?;
+            // §4.288：Anthropic 的结构化输出写在顶层 `output_config.format` 里，而
+            // `anthropic::request_to_chat` 一个字节都不读它（`output_config` 在那份翻译里
+            // 零命中），于是翻译出来的 Chat 体没有 `response_format`，上游按自己的意愿作答，
+            // 客户端按 schema 解析整条失败。Chat 侧的同一条已经由 §4.276 的
+            // `chat::structured_output` 规范好，这里只把 Anthropic 的那一份搬成同一形状：
+            // 上游 `format.go` 的 `bodyFormat` 对 Anthropic 只认 `type == "json_schema"`
+            // 且 `schema` 是对象，名字固定 `response`；其它形状（`text`、`json_object`、
+            // 缺 schema）一律不动 —— 与上游一致，不做降级。
+            if let Some(fmt) = anthropic_output_format(raw_val) {
+                if let Some(obj) = chat.as_object_mut() {
+                    obj.insert("response_format".into(), fmt);
+                }
+            }
+            chat
+        }
         Wire::Gemini => {
             let m = model_hint
                 .filter(|s| !s.is_empty())
@@ -827,6 +843,27 @@ fn normalize_translated_payload(
         tracing::info!("已给翻译后的 Chat 请求里历史上调用过却没声明的工具补上占位声明（§4.287）");
     }
     Ok(v)
+}
+
+/// §4.288：把 Anthropic 请求顶层 `output_config.format` 里的 JSON schema 搬成 Chat 的
+/// `response_format`（`{"type":"json_schema","json_schema":{"name":"response","schema":...}}`）。
+///
+/// 移植 magpie `internal/gateway/format.go` 的 `bodyFormat` 之 Anthropic 分支：只有
+/// `type == "json_schema"` 且 `schema` 是对象时才产出形状，名字固定 `response`
+/// （上游 `formatName`）。别的一律返回 `None`，调用方一个字节不动。
+fn anthropic_output_format(payload: &Value) -> Option<Value> {
+    let fmt = payload.get("output_config")?.get("format")?;
+    if fmt.get("type").and_then(Value::as_str) != Some("json_schema") {
+        return None;
+    }
+    let schema = fmt.get("schema")?;
+    if !schema.is_object() {
+        return None;
+    }
+    Some(json!({
+        "type": "json_schema",
+        "json_schema": {"name": "response", "schema": schema.clone()},
+    }))
 }
 
 pub(crate) fn encode_nonstream_response(wire: Wire, chat_json: &Value, req_model: &str) -> Value {
@@ -2712,8 +2749,9 @@ pub type SharedApp = Arc<App>;
 #[cfg(test)]
 mod tests {
     use super::{
-        chat_to_responses_json, hedge_eligible, max_attempts, names_thread, normalize_translated_payload,
-        normalize_wire_payload, responses_to_chat, thread_unsupported_body,
+        anthropic_output_format, chat_to_responses_json, hedge_eligible, max_attempts, names_thread,
+        normalize_translated_payload, normalize_wire_payload, responses_to_chat,
+        thread_unsupported_body,
     };
     use gw_protocol::Wire;
     use serde_json::json;
@@ -3301,5 +3339,96 @@ mod tests {
         assert_eq!(tools.len(), 1, "chat was {chat}");
         assert_eq!(tools[0]["function"]["name"], "searched_tool");
         assert_eq!(chat["tool_choice"], "none", "chat was {chat}");
+    }
+
+    #[test]
+    fn a_translated_anthropic_json_schema_becomes_the_chat_response_format() {
+        let req = json!({
+            "model": "claude",
+            "max_tokens": 64,
+            "output_config": {
+                "format": {
+                    "type": "json_schema",
+                    "schema": {
+                        "type": "object",
+                        "properties": {"name": {"type": "string"}},
+                        "required": ["name"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let chat = normalize_translated_payload(Wire::Anthropic, &req, None, None).unwrap();
+        assert_eq!(chat["response_format"]["type"], "json_schema", "chat was {chat}");
+        assert_eq!(chat["response_format"]["json_schema"]["name"], "response");
+        assert_eq!(
+            chat["response_format"]["json_schema"]["schema"],
+            req["output_config"]["format"]["schema"]
+        );
+        // 其余成员照旧
+        assert_eq!(chat["model"], "claude");
+        assert_eq!(chat["max_tokens"], 64);
+        assert_eq!(chat["messages"][0]["content"], "hi");
+    }
+
+    #[test]
+    fn a_translated_anthropic_output_config_without_a_schema_adds_no_format() {
+        for fmt in [
+            json!({"type": "json_schema"}),
+            json!({"type": "json_schema", "schema": null}),
+            json!({"type": "json_schema", "schema": "not an object"}),
+            json!({"type": "json_schema", "schema": [1, 2]}),
+        ] {
+            let req = json!({
+                "model": "claude",
+                "max_tokens": 64,
+                "output_config": {"format": fmt},
+                "messages": [{"role": "user", "content": "hi"}]
+            });
+            let chat = normalize_translated_payload(Wire::Anthropic, &req, None, None).unwrap();
+            assert!(chat.get("response_format").is_none(), "chat was {chat}");
+        }
+    }
+
+    #[test]
+    fn a_translated_anthropic_output_config_of_other_types_adds_no_format() {
+        for fmt in [
+            json!({"type": "text"}),
+            json!({"type": "json_object"}),
+            json!({"schema": {"type": "object"}}),
+            json!("json_schema"),
+        ] {
+            let req = json!({
+                "model": "claude",
+                "max_tokens": 64,
+                "output_config": {"format": fmt},
+                "messages": [{"role": "user", "content": "hi"}]
+            });
+            let chat = normalize_translated_payload(Wire::Anthropic, &req, None, None).unwrap();
+            assert!(chat.get("response_format").is_none(), "chat was {chat}");
+            assert_eq!(chat["messages"][0]["content"], "hi");
+        }
+    }
+
+    #[test]
+    fn an_anthropic_body_without_output_config_is_untouched_by_the_format_rule() {
+        let req = json!({
+            "model": "claude",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let direct = super::anthropic::request_to_chat(&req).unwrap();
+        let via = normalize_translated_payload(Wire::Anthropic, &req, None, None).unwrap();
+        assert_eq!(
+            serde_json::to_string(&direct).unwrap(),
+            serde_json::to_string(&via).unwrap()
+        );
+        assert!(via.get("response_format").is_none());
+        // 形状别的协议里的同名字段也没被误读
+        assert!(anthropic_output_format(&req).is_none());
+        assert!(anthropic_output_format(&json!({"output_config": null})).is_none());
+        assert!(anthropic_output_format(&json!({"output_config": {"format": null}})).is_none());
+        assert!(anthropic_output_format(&json!({"messages": []})).is_none());
     }
 }
