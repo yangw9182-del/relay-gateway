@@ -40086,6 +40086,245 @@ rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs  FMT=0
 
 与最近几节的接续：§4.277 把 Responses 的 `text.format` 搬过来、§4.281 清掉 Responses 无工具时的悬空 `tool_choice`、§4.283–§4.287 在翻译出口补齐历史修理、本节把 Anthropic 的 `output_config.format` 补上 —— 到这一节，**四家线协议的结构化输出声明在本地全部都能落到 Chat 的 `response_format`**（Chat 原生 §4.276、Responses §4.277、Gemini §4.276、Anthropic 本节）。
 
+### 4.289 回复侧：请求要了 JSON 就把包住整段答案的代码围栏去掉（chat::unfence / chat::unfenced_reply）
+
+#### 4.289.1 本轮范围与结论
+
+客户端要结构化输出（`response_format.type` 为 `json_schema` 或 `json_object`）时，模型仍常常把整段 JSON 答案包进 ```` ```json … ``` ```` 围栏里。模型没做错什么 —— 它只是按聊天习惯回答；但按 schema 解析答案的客户端拿到的是「以 ``` 开头的字符串」，整条回复被判定为非法 JSON，用户看到的是「解析失败」而不是答案。
+
+| 输入（上游回复 `choices[].message.content`） | 请求要了 JSON | 请求没要 JSON |
+|---|---|---|
+| ```` ```json\n{"a":1}\n``` ```` | **`{"a":1}`** | 原样保留围栏 |
+| ```` ```\n[1,2]\n``` ```` | **`[1,2]`** | 原样保留围栏 |
+| ```` ```JSON\n {"a": 1} \n``` ````（大小写 + 空白） | **`{"a": 1}`** | 原样保留围栏 |
+| ```` ```python\nx=1\n``` ```` | 原样（非 json 标记） | 原样 |
+| ```` ```json\nnot json\n``` ```` | 原样（里面不是合法 JSON） | 原样 |
+| ```` ```json\n{"a":1}\n``` 后缀 ```` | 原样（不整段） | 原样 |
+| `{"a":1}`（没有围栏） | 原样 | 原样 |
+| content 是 parts 数组里的 `{"type":"text","text":"```json…```"}` | **该 part 去围栏，其余 part 不动** | 原样 |
+| content 是 parts 数组里的 `image_url` 项 | 原样 | 原样 |
+| 回复没有 `choices` / 是错误体 | 原样 | 原样 |
+
+**病因**（移植 magpie `internal/gateway/format_fence.go`（pin `7eb2342`，2609 B）的 `unfence` / `unfencedResult`）：上游的做法是「只在请求要了结构化输出时才去围栏」，注释写明「Only a whole JSON value inside an unlabelled or json-labelled fence is unwrapped; invalid and truncated answers stay intact」—— 也就是说**去围栏这个动作必须有请求侧的授权**，否则「给我一段 JSON 例子」这种正常提问里的围栏本身就是答案，无条件去掉会改坏它。
+
+**为什么本轮做、且只做非流式**：
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs` 新增 `unfence`（识别 + 去围栏）、`asks_json`（请求判据）、`unfenced_reply`（回复侧施加） |
+| 接线 | `crates/gw-api/src/relay.rs`：归一请求后算 `wants_json`；非流式成功路径在 rescue / bun / 编码之前施加；codearts CLI 出口同样施加；`!reply_unfenced` 加进 Chat 零拷贝快通道条件 |
+| 流式 | **本节不动**：Chat 流式无脱敏时仍是零拷贝逐字透传，围栏会跨多个 chunk 到来，需要「先扣住开头、结束时整体去围栏」，属独立一格（见 .8） |
+| `chat.rs` 之外 | `relay.rs` 之外的四个协议翻译层一字未改（`anthropic.rs` 禁推，也不该改） |
+| 依赖 | 无新增（Cargo.toml / Cargo.lock 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 351 → **356**、gw-api 84 → **89**）；`rustfmt --check` RC=0；clippy 无新 warning |
+
+#### 4.289.2 契约一：`chat::unfence`（识别与去围栏）
+
+```rust
+pub fn unfence(said: &str) -> Option<String> {
+    let t = said.trim();
+    if t.len() < 6 || !t.starts_with("```") || !t.ends_with("```") {
+        return None;
+    }
+    let nl = t.find('\n')?;
+    let tag = t[3..nl].trim();
+    if !tag.is_empty() && !tag.eq_ignore_ascii_case("json") {
+        return None;
+    }
+    let inner = t[nl + 1..t.len() - 3].trim();
+    if serde_json::from_str::<Value>(inner).is_err() {
+        return None;
+    }
+    Some(inner.to_string())
+}
+```
+
+1. **`trim` 之后才判断**：前后空白（含换行）先削掉，与上游 `strings.TrimSpace` 一致。这样「答案前面被模型加了空行」也能认出围栏。
+2. **长度至少 6**：六个反引号就是最短的「``` + ```」；更短的串不可能同时以两段三个反引号开头和结尾。
+3. **必须同时以 ``` 开头和结尾**：只有开头没有结尾（流式被截断、或者答案后面还有解释文字）一律不去 —— 这是上游 `HasPrefix` + `HasSuffix` 两条一起要的原因。
+4. **第一行标记为空或 `json`**（`eq_ignore_ascii_case`）：```` ``` ````、```` ```json ````、```` ```JSON ```` 都通过；```` ```python ````、```` ```sql ```` 等一律不去（那是代码块，不是被围栏的 JSON 值）。
+5. **围栏内部必须是合法 JSON**：用 `serde_json::from_str::<Value>` 判，等价上游 `json.Valid`。不合法（截断、夹带解释、多段 JSON）就原样 —— 去掉围栏只会把「明显不合法」变成「看起来合法但解析不了」，更糟。
+6. **返回 `Some(inner)`**：`inner` 已经 `trim` 过，`to_string()` 产出的是原文本（不重新格式化）—— 值与排版逐字符保留，只是少了围栏和两侧空白。
+7. **没有换行就返回 `None`**：```` ```json {"a":1}``` ```` 这种单行围栏不去，与上游 `IndexByte('\n') < 0` 一致。
+
+#### 4.289.3 契约二：`chat::asks_json` 与 `chat::unfenced_reply`（请求判据 + 回复侧施加）
+
+请求判据（对应上游 `wantsJSON()` 的 `Format != nil` 那半截）：
+
+```rust
+pub fn asks_json(payload: &Value) -> bool {
+    matches!(
+        payload.get("response_format")
+            .and_then(|f| f.get("type"))
+            .and_then(Value::as_str),
+        Some("json_schema") | Some("json_object")
+    )
+}
+```
+
+1. 只看归一后 Chat 请求的 `response_format.type`，值是 `json_schema` 或 `json_object` 才算「要了 JSON」。
+2. 只看这两个值：`text`、缺 `type`、`response_format` 不是对象、体不是对象 → 全部 false。上游 `Format` 也只有结构化输出两种形状会让 `wantsJSON()` 为真。
+3. 因为它是读**归一后**的请求，四家线协议都自动覆盖：Chat 直接带 `response_format`；Responses 的 `text.format` 已由 §4.277 翻成 `response_format`；Anthropic 的 `output_config.format` 已由 §4.288 翻成 `response_format`；Gemini 的 `responseMimeType`/`responseSchema` 已由 §4.276 翻成 `response_format`。
+
+回复侧施加：
+
+```rust
+pub fn unfenced_reply(payload: &mut Value, asked: bool) -> bool {
+    if !asked {
+        return false;
+    }
+    let Some(choices) = payload.get_mut("choices").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for ch in choices {
+        let Some(msg) = ch.get_mut("message") else { continue };
+        match msg.get_mut("content") {
+            Some(Value::String(s)) => {
+                if let Some(u) = unfence(s) { *s = u; changed = true; }
+            }
+            Some(Value::Array(parts)) => {
+                for p in parts {
+                    if p.get("type").and_then(Value::as_str) != Some("text") { continue; }
+                    let text = p.get("text").and_then(Value::as_str).map(str::to_string);
+                    if let Some(u) = text.as_deref().and_then(unfence) {
+                        if let Some(obj) = p.as_object_mut() {
+                            obj.insert("text".into(), Value::String(u));
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+```
+
+1. **`asked` 为假时立刻返回**：一个字节都不读，这是「用户只想看 JSON 例子」那条边界的第一道闸。
+2. **所有 `choices` 都过一遍**：`n>1` 的回复（多候选）里每条都可能被围栏包住，逐条处理与上游「对每个 Text part 去围栏」口径一致。
+3. **字符串 content 直接去围栏**：这是绝大多数回复的形状，用 `*s = u` 就地替换。
+4. **parts 数组只动 `type=="text"` 的项**：`image_url`、`input_audio` 等非文本项一个字节不碰；`text` 不是字符串的项也跳过（不 panic、不改）。
+5. **没有任何改动就返回 false**：上面的 `changed` 只在实际替换过才置真，调用方据此决定要不要重编码。
+
+#### 4.289.4 与同族函数关系表
+
+| 函数 | 位置 | 分工 |
+|---|---|---|
+| `chat::structured_output`（§4.276） | Chat **请求** | 把平铺的 `response_format` 收成嵌套规范形状 |
+| `responses::chat_response_format`（§4.277） | Responses 入口 | `text.format` → `response_format` |
+| `anthropic_output_format`（§4.288） | Anthropic 入口 | `output_config.format` → `response_format` |
+| `chat::asks_json`（本节） | 归一后请求 | 用 `response_format.type` 判「要了 JSON」 |
+| **`chat::unfence` / `chat::unfenced_reply`（本节）** | **回复侧** | **把包住整段答案的围栏去掉** |
+| `chat::openai_usage`（§4.279） | 回复侧 | 把非 OpenAI 名字的缓存计数按 OpenAI 名字报一遍 |
+
+**与 §4.276/§4.277/§4.288 的关系**：那三节都在把「客户端想要的输出形状」搬进 Chat 请求的 `response_format`；本节是它们的**下游消费者** —— 没有那三节，Anthropic 与 Responses 客户端要求的 JSON 根本到不了 `wants_json` 的判断点。四节串起来是一条完整的「结构化输出」链：请求侧翻译 → 形状归一 → 请求判据 → 回复侧去围栏。
+
+**与 §4.279 的关系**：两者都作用于同一个上游回复体、同一段「解析后、编码前」的窗口，且顺序无冲突（一个改 `usage`，一个改 `choices[].message.content`）。它们共享同一个「改过就要重编码」的机制：§4.279 用 `usage_mended`，本节用 `reply_unfenced`，两者都进 Chat 快通道的 `&&` 条件。
+
+**为什么去围栏的识别放在 `chat.rs` 而不是 `relay.rs`**：`unfence` 是纯字符串逻辑（trim / 前后缀 / 首行标记 / JSON 合法性），与 HTTP、线协议、路由都无关，放在 `chat.rs` 与 `may_mend_usage`/`openai_usage` 这些「回复侧文本规则」同层，才能被单测直接覆盖；`relay.rs` 只保留一行接线。
+
+#### 4.289.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 只在请求要了 JSON 时才去围栏 | `asks_json` 门控 | 「给我一段 JSON 示例」的正常答案就是围栏 JSON，无条件去会改坏它 |
+| 判据是归一后的 `response_format` | 读 `payload` 而不是原始体 | 四家协议的写法各不相同，归一后才有共同形状 |
+| 围栏内部必须是合法 JSON | `serde_json::from_str` | 截断/夹带解释的答案去掉围栏只会更糟 |
+| 首行标记只认空与 `json` | `eq_ignore_ascii_case` | `python`/`sql` 等是代码块，不是被围栏的 JSON |
+| 不重新格式化 JSON | `inner.to_string()` | 客户端可能对比原文；只去围栏，不重排 |
+| parts 数组只动 text 项 | 显式判 `type` | 图片/音频 part 不该被碰 |
+| 改过就退出零拷贝快通道 | `!reply_unfenced` | 改了体就必须重编码，否则改动丢失 |
+| 流式不处理 | 留给后续小节 | 围栏跨 chunk，需要「扣住开头 + 结束时整体去」的独立编码器 |
+
+#### 4.289.6 接入点与出口分发
+
+```text
+relay_any (L944)
+  └─ normalize_wire_payload → payload（归一后的 Chat 请求）
+       └─ L1113  let wants_json = chat::asks_json(&payload);        ← 本节新增
+  ├─ 非流式成功（UpstreamOutcome::Json）
+  │    ├─ L2026–2029  §4.279 chat::may_mend_usage / chat::openai_usage
+  │    ├─ L2117–2121  §4.289 if wants_json { unfence_reply_when_asked(&mut v, wants_json) }
+  │    ├─ rescue_antml_text_tool_calls / bun onResponse
+  │    └─ L2200–2208  快通道条件：wire==Chat && mask 无 && !rescued_antml && !bun_modified
+  │                   && !usage_mended && !reply_unfenced
+  │        └─ encode_nonstream_response(wire, &chat_val, &model) → 四家线协议的出口
+  └─ codearts-cli 分支（L1531）
+       └─ bridge::chat_response_json → §4.289 unfence_reply_when_asked(&mut chat_json, wants_json)
+```
+
+**覆盖范围**：
+
+| 路径 | 是否覆盖 | 说明 |
+|---|---|---|
+| 非流式 `Wire::Chat` | ✅ | 快通道不再原样透传时重编码 |
+| 非流式 `Wire::Responses` / `Anthropic` / `Gemini` / `Completions` | ✅ | 它们本来就要重编码，改动直接进各自编码器 |
+| codearts-cli 驱动的非流式回复 | ✅ | 与上面同一套规则 |
+| 非流式 codearts-cli **伪流式**（`stream=true` 但驱动是 CLI） | ❌ | 伪流式从 `chat_json` 取文本切成两个 chunk，本节未接（见 .8） |
+| Chat 真流式（无脱敏，零拷贝透传） | ❌ | 需要流式去围栏编码器 |
+| Chat 真流式（有脱敏，已有 encoder） | ❌ | 同上 |
+| `relay_passthrough*`（仅 embeddings / rerank） | — | 与聊天回复无关 |
+
+**为什么不放在 `encode_nonstream_response` 里**：那个函数是纯编码（Chat → 各线协议形状），把「要不要去围栏」塞进去要么得多传一个布尔，要么得在函数内部重新解析一次请求 —— 它拿不到请求。放在 `relay_any` 的回复处理窗口里，请求体 `wants_json` 正好在作用域内，且能一次覆盖所有线协议的出口。
+
+#### 4.289.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0
+cargo test --workspace                                         RC=0
+    gw-api 89（84 + 5） / gw-cli 4 / gw-core 34
+    gw-protocol 356（351 + 5） / gw-runtime 146
+cargo clippy -p gw-protocol -p gw-api --all-targets            无新 warning（历史若干条不变）
+rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs  RC=0（relay.rs 不跑 rustfmt）
+```
+
+`chat.rs` 的 5 个新测：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `unfence_strips_a_json_fence_around_a_whole_value` | ```` ```json ```` / ```` ``` ````（无标记）/ ```` ```JSON ```` 带两侧空白 / ```` ``` json ```` 四种都去掉围栏，内部原样 |
+| `unfence_keeps_other_fences_and_invalid_text` | ```` ```python ````、内部非 JSON、后面还有后缀、纯 JSON 无围栏、单个 ```` ``` ````、空围栏、单行围栏 → 全部 `None` |
+| `asks_json_reads_only_json_response_formats` | `json_schema`/`json_object` 为真；`text`、空对象、无 `response_format`、非对象体 → 假 |
+| `unfenced_reply_unwraps_string_and_text_parts_only_when_asked` | 字符串 content 去围栏；parts 数组只动 text 项（图片项逐字节保留）；`asked=false` 时原样 |
+| `unfenced_reply_leaves_a_plain_answer_untouched` | 无围栏的 JSON、`sql` 围栏、无 `choices` 的错误体 → 不改（返回 false） |
+
+`relay.rs` 的 5 个新测：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_json_request_is_recognized_before_the_reply_fence_rule_runs` | Anthropic `output_config.format` 经 §4.288 归一后 `asks_json` 为真；普通请求为假 |
+| `a_fenced_reply_to_a_json_request_is_unfenced_before_encoding` | 去围栏后过 `encode_nonstream_response`，Chat 出口的 `content` 就是 `{"answer":42}` |
+| `a_fenced_reply_to_a_plain_request_keeps_its_fence_byte_for_byte` | `asked=false` 时 `serde_json::to_string` 前后逐字节相等 |
+| `an_unfenced_reply_is_left_alone_by_the_fence_rule` | 本来就无围栏 → 返回 false 且体不变 |
+| `a_non_json_fence_is_left_alone_by_the_reply_fence_rule` | `sql` 围栏 → 返回 false 且体不变 |
+
+改动文件清单（2 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/chat.rs` | LF | **368315 → 374371 B / 9341 → 9492 行 / 0 CRLF**：新增 `unfence`（L4031）、`asks_json`（L4050）、`unfenced_reply`（L4064）与 5 个单测；已 rustfmt |
+| `crates/gw-api/src/relay.rs` | LF | **157925 → 162234 B / 3434 → 3516 行 / 0 CRLF**：`wants_json`（L1113）、`unfence_reply_when_asked` 接线函数（L857）、codearts 出口（L1531）、非流式窗口（L2117–2121）、快通道条件（L2206–2207）、5 个新测与 `use super::{…}` 扩展；未跑 rustfmt |
+
+#### 4.289.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（四条）：
+
+1. **请求没要 JSON 时一个字节不动**：`asked == false` 时 `unfenced_reply` 立刻返回 false，回复体不进任何改写；`wants_json` 也只是读一次请求体。
+2. **没有围栏的回复一个字节不动**：即使请求要了 JSON，`unfence` 对「不以 ``` 开头/结尾」的答案返回 `None`，`changed` 保持 false，快通道条件不变、仍走零拷贝透传 —— 这是绝大多数回复的实际路径。
+3. **非 JSON 围栏与非法 JSON 都原样**：`python`/`sql` 代码块、截断的 JSON、后面还有解释文字的答案，全部保持原样，与上游「invalid and truncated answers stay intact」一致。
+4. **非文本 part 与其它成员不受影响**：`image_url`/`input_audio` 等 part、`usage`/`finish_reason`/`tool_calls`/`id`/`model` 全部一字未改；`Wire::Chat` 的 28 条请求侧修复与 §4.283–§4.288 的翻译侧挂点也未动。
+
+**已知取舍**（四项）：
+
+- **流式回复不处理**：Chat 流式无脱敏时是零拷贝逐字透传，围栏会分散在多个 chunk（```` ``` ````、```` json\n ````、内容……、```` ``` ````）。上游为此专门写了 `fenceEncoder`（开头先扣住，一旦确认不是围栏就整段放行，结束时整体去围栏）。本地要做就得把 Chat 流式从零拷贝改成逐行/逐块扫描，属独立一格，本轮不做。**实际影响有限**：结构化输出场景里客户端多用非流式（SDK 要一次拿到完整 JSON 才解析），且流式下客户端本来就需自己拼完再解析。
+- **codearts-cli 伪流式不处理**：`stream=true` 但走 CLI 驱动的路径会把答复切成两个 chunk，本节只在非流式出口接；伪流式需要同样的「扣住 + 结尾去」，与上一条同因。
+- **不降级 `json_object`**：`asks_json` 只认 `json_schema`/`json_object` 两种 `type`；上游 `wantsJSON()` 也只看 `Format` 是否存在，口径一致。若将来出现第三种「要 JSON」的写法（例如 Responses 的 `text.format.type == "json_object"` 已被 §4.277 翻成 `response_format.type == "json_object"`，仍在本节判据内），加进 `matches!` 即可。
+- **不去「部分围栏」**：答案形如「解释文字 + ```` ```json … ``` ```` + 更多解释」时不动 —— 那种回复本来就不是纯 JSON，去围栏也不会让它可解析，去掉反而破坏排版。上游同样只处理「整段就是一个被围栏的 JSON 值」。
+
+与最近几节的接续：§4.276 `structured_output` 收形状、§4.277 翻 Responses 的 `text.format`、§4.288 翻 Anthropic 的 `output_config.format` —— 三节把「客户端要 JSON」这件事带到了 Chat 请求上；本节是这条链的最后一环：**既然请求真要求了 JSON，就别让回复带着围栏回来**。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
