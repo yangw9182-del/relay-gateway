@@ -37832,6 +37832,174 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs crates/gw-protocol
 
 与最近几节的接续：§4.272 / §4.273 修 Gemini 的**请求 schema**（补 `type`、任意 object 改字符串），§4.274 删历史里的无名工具调用，§4.275 修内联图片的 base64 写法，本节修 `response_format` 的形状与 Gemini 入口丢掉的 `responseSchema` —— 五节都在同一份 `normalize_wire_payload` 的 `Wire::Chat` 分支（或喂给它的转换入口）、同一份「没命中就逐字节不动」的纪律。
 
+### 4.277 magpie format 的 Responses 入口把 text.format 翻成 Chat 的 response_format（responses::chat_response_format）
+
+#### 4.277.1 本轮范围与结论
+
+Responses API 的结构化输出写在 `text.format` 里（`{"type":"json_schema","name":…,"schema":…}` 或 `{"type":"json_object"}`），而 Chat API 用的是顶层 `response_format`。本地 `crates/gw-protocol/src/responses.rs` 的 `request_to_chat` 此前**完全没有**读 `text.format`（`grep` 实测只有 content part 里的 `"text"`、`instructions`、`output_text` 拼装），于是 Responses 客户端要的结构化输出在翻译成 Chat 请求时**整条消失** —— 对上游等于没要求 JSON，模型自由发挥，客户端再按 schema 解就解不出来。
+
+本轮把 magpie `internal/gateway/format.go`（pin `7eb2342`，9940 B）里 `openAIFormat` 的 **Responses 一侧**（`topGet(body,"text").Get("format")`）加 `Format.chat()` 的输出形状，落成 `responses.rs` 的私有函数 `chat_response_format`，并在 `request_to_chat` 里接上。
+
+| 输入 `text.format` | 旧行为 | 新行为 |
+|---|---|---|
+| `{"type":"json_schema","name":"answer","description":…,"strict":true,"schema":{…}}` | 整条丢掉（无 `response_format`） | `{"type":"json_schema","json_schema":{"name":"answer","description":…,"strict":true,"schema":{…}}}` |
+| 平铺字段 + 嵌套 `json_schema:{"name":"inner",…}` | 整条丢掉 | 嵌套覆盖平铺：用 `inner` 的 name/strict/schema |
+| `json_schema` 缺 `schema` / `schema:null` / 嵌套里缺 schema | 整条丢掉 | 降成 `{"type":"json_object"}`（上游同一降级） |
+| `json_schema` 无 `name` | 整条丢掉 | `name` 补 `"response"`（上游 `formatName`） |
+| `{"type":"json_object"}` | 整条丢掉 | `{"type":"json_object"}` |
+| `{"type":"text"}` / 无 `type` / `format` 不是对象 / 非字符串 `type` | 整条丢掉 | 仍然不写 `response_format`（`None`） |
+| `name:7` / `strict:"yes"` / `description:[]` / 嵌套 `json_schema:"x"` | 整条丢掉 | 仍然不写（字段类型对不上就整条不动） |
+| 无 `text` / `text:{}` / `text:"json"` | 无 `response_format` | 无 `response_format`（逐字节等价旧路径） |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/responses.rs`：私有 `fn chat_response_format(format: Option<&Value>) -> Option<Value>` + 6 个单测 |
+| 挂点 | `request_to_chat` 里 `max_output_tokens` 之后、`stream` 之前，一次 `if let Some(rf) = … { out.insert("response_format", rf) }` |
+| 依赖 | 无新增（`Cargo.toml` / `Cargo.lock` 不动；纯 `serde_json` 的 `Map`/`Value`/`json!`） |
+| 门禁 | `cargo check -p gw-protocol` RC=0；`cargo test --workspace` RC=0（gw-protocol 321 → **327**）；clippy 新代码零命中；`rustfmt --edition 2021 --check responses.rs` RC=0 |
+
+**与 §4.276 的关系**：§4.276 修的是「Chat 请求里 `response_format` 的形状」，本节修的是「Responses 请求里 `text.format` 根本没被搬到 Chat 请求上」。两节是**同一条链的前后两段**：本节把 `text.format` 翻成 Chat 形状（已经是嵌套形状，避免下游二次改写），随后请求若走 `normalize_wire_payload` 的 Chat 分支，§4.276 的 `structured_output` 会看到已是规范的嵌套形状而判 `false` 不动 —— 幂等，不会互相打架。
+
+**为什么是 Responses 入口而不是 Chat 分支**：`text` 是 Responses 独有的字段，Chat 分支看到的是翻译后的请求体，`text.format` 到那里早就不存在了；必须在 `request_to_chat` 里翻。
+
+#### 4.277.2 契约一：`responses::chat_response_format`
+
+```rust
+fn chat_response_format(format: Option<&Value>) -> Option<Value>
+```
+
+`format` 是 `text.format` 的值（`src.get("text").and_then(|t| t.get("format"))`）。
+
+1. `format` 缺失 / 不是 JSON 对象 → `None`（不写）。
+2. `type` 缺失 / 不是字符串 → `None`。
+3. `"json_object"` → `Some({"type":"json_object"})`。
+4. `"json_schema"`：
+   1. 嵌套 `json_schema`：缺失或 `null` → `None`（表示「没有嵌套，读平铺」）；是对象 → `Some(m)`；其它类型 → 返回 `None`（与 Go 把 `Format` 结构体解失败同义，整条不动）。
+   2. `src = nested.unwrap_or(f)`：有嵌套优先读嵌套，没有就读平铺那条。
+   3. 字段类型校验（**对不上就整条 `None`**）：`name` 缺/`null`→`""`、字符串→值；`description` 缺/`null`→`None`、字符串→`Some`；`strict` 缺/`null`→`None`、布尔→`Some`；`schema = src.get("schema").filter(|v| !v.is_null())`。
+   4. `schema` 不存在 → `Some({"type":"json_object"})`（上游 `len(sentRaw(Schema))==0` → `json_object`）。
+   5. 否则重建 `inner`（`Map`，插入序 `name` / `description` / `schema` / `strict`）：`name` 空则 `"response"`；`description`/`strict` 只在存在时插入；写回 `{"type":"json_schema","json_schema":Value::Object(inner)}`。
+5. 其它 `type`（含 `"text"`）→ `None`。
+
+与 §4.276 的 `chat::structured_output` **规则完全相同**，区别只有两点：输入端是 `text.format` 而不是 `response_format`；输出走 `Option`（不写就什么都不做）而不是就地改 + `bool`。没有复用同一个函数，是因为 `chat.rs` 的私有解析半截不能跨模块用，且这两处语义方向相反（一个是「已存在则规范化」，一个是「不存在则新建」）—— 各自写一份比抽公共 helper 更小、更清楚。
+
+#### 4.277.3 契约二：挂点与 `request_to_chat` 的其余行为
+
+`crates/gw-protocol/src/responses.rs` 的 `request_to_chat`（`pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String>`）：
+
+```rust
+    if let Some(mot) = src
+        .get("max_output_tokens")
+        .or_else(|| src.get("max_tokens"))
+    {
+        out.insert("max_tokens".into(), mot.clone());
+    }
+    // §4.277：Responses 用的是 `text.format`，Chat 用的是 `response_format`。
+    // 不翻过去，客户端要的结构化输出到上游就完全丢了。
+    if let Some(rf) = chat_response_format(src.get("text").and_then(|t| t.get("format"))) {
+        out.insert("response_format".into(), rf);
+    }
+    let is_stream = src.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    out.insert("stream".into(), Value::Bool(is_stream));
+    Ok((Value::Object(out), is_stream))
+```
+
+**只加一个键，别的照旧**：`text` 本身**不往 `out` 里搬**（本来也没搬）；`instructions`→`{role:"system"}`、`input`→`messages`、`tools`/`tool_choice`/`parallel_tool_calls`/`prompt_cache_key`/`reasoning.effort`→`reasoning_effort`、`max_output_tokens`→`max_tokens`、`stream` 都在原位不动。
+
+**为什么放弃 `text` 里其它字段**：`text.verbosity` 之类不属于本轮范围（Chat 没有对应字段，硬搬会被上游拒）；本轮只取 `format`。
+
+**返回值不变**：`Ok((Value::Object(out), is_stream))`；`is_stream` 仍只由 `stream` 决定，与 `text.format` 无关（结构化输出不等于流式）。
+
+#### 4.277.4 与同族函数关系表
+
+| 函数 | 位置 | 分工 |
+|---|---|---|
+| `gemini.rs request_to_chat`（§4.276） | Gemini 入口 | `generationConfig.responseMimeType`/`responseSchema` → Chat `response_format` |
+| **`chat_response_format`（本节）** | Responses 入口 | `text.format` → Chat `response_format` |
+| `chat::structured_output`（§4.276） | Chat 分支最末 | Chat 请求里已有的 `response_format` 就地规范成 Chat 形状；已规范则 `false` |
+| `chat::gemini_tool_types`（§4.272）/ `gemini_free_objects`（§4.273） | Chat 分支（gemini 门控） | 只改 `tools[].function.parameters` |
+| `chat::text_parts_as_string`（§4.248） | Chat 分支 | 只改 `messages[].content` |
+| `chat::std_base64_inputs`（§4.275） | Chat 分支最末前 | 只改内联图片 `base64` |
+
+**接续关系**：三个转换入口（Responses / Gemini / Anthropic 旁的 Chat 直连）各自把自己的格式字段翻成 Chat 的 `response_format`，最后统一由 §4.276 在 Chat 分支做一次幂等规范化 —— 入口负责「译」，分支末尾负责「兜底规范」。本节产出的形状已经是规范嵌套形状，所以 §4.276 对它会判 `false`。
+
+**与上游的关系**：上游 `bodyFormat(proto, body)` 正是按协议分流：Responses 读 `text.format`、Chat 读 `response_format`、Anthropic 读 `output_config.format`，三路共用一个 `Format` 结构体，再由 `.responses()` / `.chat()` / `.instruction()` 输出。本地只搬了 Responses→Chat 与（§4.276）Chat 就地规范这两段；`instruction()`/`inSystem()`/`asObject()`/`formatInBody()` 与 `format_fence` 都没搬（见 .8）。
+
+#### 4.277.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| `format` 必须是对象 | `format?.as_object()?` | 字符串 / 数组 / 数字都当「没给格式」，不猜 |
+| `type` 必须是字符串 | `f.get("type").and_then(Value::as_str)?` | 与上游解 `Format.Type` 同义 |
+| 嵌套优先于平铺 | `src = nested.unwrap_or(f)` | 与上游「`json_schema` 子对象非空则覆盖外层」同 |
+| 字段类型错就整条不写 | `name`/`description`/`strict` 的 `match` 返回 `None` | 与 Go `Unmarshal` 到结构体失败同义，不「尽量解」 |
+| `schema` 只有「缺失 / `null`」算无形状 | `.filter(|v| !v.is_null())` | `{}`、`false` 都算有形状（`json.RawMessage` 的 `{}` 长度 2 ≠ 0） |
+| `name` 缺省 `"response"` | 与 `formatName` 一致 | 部分上游要求 `json_schema.name` 必填 |
+| `strict:false` 保留 | `Option<bool>` 的 `Some(false)` 写回 `false` | 不能把 `false` 当缺省丢掉 |
+| 只产出嵌套 Chat 形状 | 与 §4.276 输出一致 | 下游 `structured_output` 见已规范即 `false`，幂等 |
+| 无门控 | 直接按 `text.format` 决定 | `text.format` 是协议字段，与厂商无关 |
+
+**取舍：`text` 不整体搬**。上游 `formatInBody` 会**改写** `text`（删 `format`、必要时连 `text` 一起删）；本地是翻译，`out` 里本来就只搬 Chat 认得的字段，`text` 不进 `out` 等价于「删掉 `text`」，与上游 `formatInBody` 的删字段效果方向一致，只是不需要显式删。
+
+#### 4.277.6 接入点与出口分发
+
+**入口**：`request_to_chat` 是 Responses 协议翻译的唯一入口；调用它的路径有 `relay_any` 里 Responses 分支、以及所有「客户端用 Responses 协议、上游是 Chat」的组合。凡经过这里的请求都享受本节。
+
+**出口**：`response_from_chat`（Chat JSON → Responses JSON）与 `ResponsesStreamEncoder`（Chat SSE → Responses 事件）**不改**。`response_format` 是请求侧字段；回复侧是否带 ``` 围栏是上游行为，上游 `fenceEncoder`（`format_fence.go`）本地没搬（见 .8）。
+
+**不覆盖的路径**：`relay_passthrough_core` / `passthrough_for_group` 这类原样转发不经过 `request_to_chat`，与前几节同边界。同一份 `out` 后续若被 `normalize_wire_payload(Wire::Chat, …)` 处理，§4.276 会再检查一遍并判 `false`（不改）。
+
+#### 4.277.7 门禁与改动清单
+
+```text
+cargo check -p gw-protocol              RC=0
+cargo test --workspace                  RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 327（321 + 6），0 failed
+cargo clippy -p gw-protocol -p gw-api --all-targets    CLIPPY_DONE（新代码零命中）
+rustfmt --edition 2021 --check crates/gw-protocol/src/responses.rs    FMT=0
+```
+
+6 个单测（全部追加在 `responses.rs` 的 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `text_format_json_schema_becomes_the_chat_response_format_for_responses` | 平铺五字段全带 → 嵌套 `json_schema` 四字段齐全；`out` 里没有 `text` |
+| `a_nested_json_schema_overrides_the_flat_fields_for_responses_text_format` | 嵌套 `name:"inner"`/`strict:false`/`schema` 覆盖平铺的三个字段 |
+| `a_missing_or_null_schema_becomes_json_object_for_responses_text_format` | 三种（平铺无 schema / 平铺 `schema:null` / 嵌套无 schema）都降 `{"type":"json_object"}` |
+| `a_name_of_nothing_becomes_response_for_responses_text_format` | 无 `name` → `"response"`；无 `description`/`strict` 键 |
+| `a_json_object_format_is_kept_and_other_types_are_dropped_for_responses` | `json_object` 保留；`text` / 无 type / `name:7` / `strict:"yes"` / 嵌套 `"x"` / `format:"json_schema"` / `text:{}` / `text:"json"` / 无 `text` 共 9 种都不写 |
+| `other_fields_beside_text_format_survive_for_responses` | `model`/`instructions`→system/`input`→user/`temperature`/`max_output_tokens`→`max_tokens` 都在；`text.verbosity` 不搬；`text` 键消失 |
+
+改动文件清单（1 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/responses.rs` | LF | **25865 B → 35230 B / 700 → 933 行**：新增 `chat_response_format`（含 16 行中文 `///`）插在 `request_to_chat` 之前；`request_to_chat` 里 `max_output_tokens` 之后加 2 行注释 + 3 行调用；`mod tests` 末尾加 6 测；已 rustfmt |
+
+#### 4.277.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（六条）：
+
+1. **没有 `text` / `text` 不是对象 / `text` 里没有 `format`** → 不写 `response_format`，输出逐字节等价旧路径（测试覆盖 `无 text`、`text:{}`、`text:"json"`）。
+2. **`type` 缺失、`"text"`、其它未知值** → 不写。
+3. **字段类型对不上** → 不写（`name:7`、`strict:"yes"`、`description:[]`、嵌套 `json_schema:"x"`、`format:"json_schema"` 全覆盖）。
+4. **`format` 不是对象** → 不写。
+5. **`json_object` 原样**：`{"type":"json_object"}` 进 `{"type":"json_object"}` 出，不多加字段。
+6. **`text.format` 之外的字段不动**：`model`/`instructions`/`input`/`temperature`/`tools`/`tool_choice`/`max_output_tokens`/`stream` 的一个字节都不改（测试钉住 5 个）。
+
+**已知取舍**（五项）：
+
+- **`text.verbosity` 等其它 `text` 子字段不搬**：Chat 没有对应字段，硬搬会被上游拒。上游 `formatInBody` 也不处理 `verbosity`。
+- **`instruction()`/`withLine`/`withSystemLine`/`inSystem`/`asObject`/`formatInBody` 未移植**：这些是「把 schema 说进 system prompt / instructions」的降级路径，上游只在**该厂商拒过 `response_format`** 之后才走（`formatRefused` 门控）。本地无 unfit 重试记忆层，无条件走它会让所有结构化输出退化成提示词约束 —— 行为回退。
+- **`formatRefused`/`schemaRefused`/`refusesFormat`/`formatRefusal` 未被移植**：同属 unfit 重试层。
+- **回复侧 `fenceEncoder`（`format_fence.go`）未移植**：本地无回复拦截层；上游在 `wantsJSON()` 时为回复剥 ``` 围栏。
+- **Anthropic 的 `output_config.format` 未接**：`crates/gw-protocol/src/anthropic.rs` 是禁推历史残余，本轮不碰；本地 Anthropic 入口不产出 `response_format`，所以不受影响也不享受本节。
+
+**一处小口径差异**：上游 `Format.Schema` 是 `json.RawMessage`，`schema:null` 的 raw 是字符串 `"null"`（长度 4 ≠ 0），上游会把它当「有形状」；本地 `.filter(|v| !v.is_null())` 把 `null` 当**没有形状**，降成 `json_object`。有意取更保守的一侧：`null` 的语义就是「没有 schema」，不把 `"null"` 当 schema 发给上游。与 §4.276 完全一致，测试 `a_missing_or_null_schema_becomes_json_object_for_responses_text_format` 钉住。
+
+与最近几节的接续：§4.272 / §4.273 修 Gemini 的请求 schema，§4.274 删历史里的无名工具调用，§4.275 修内联图片的 base64 写法，§4.276 修 Chat `response_format` 的形状并接回 Gemini 的 `responseSchema`，本节把 Responses 的 `text.format` 接到 Chat 的 `response_format` 上 —— 六节都在同一条「客户端要的结构化输出必须真的传到上游」的线上，同一份「没命中就逐字节不动」的纪律。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
