@@ -39894,6 +39894,198 @@ rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs  FMT=0（relay.rs 
 
 接续：§4.283（无名调用）、§4.284（配对）、§4.285（`strict` / 空工具）、§4.286（schema 根与 `required`）、本节（未声明工具的占位声明）—— 五节都在把 `Wire::Chat` 分支里已有、而翻译侧绕过的**无条件历史修理**补到 `normalize_translated_payload` 上；至此那 28 条调用里与「历史形状」相关的部分，翻译侧已全部对齐。
 
+### 4.288 Anthropic 入口：`output_config.format` 搬成 Chat 的 `response_format`（anthropic_output_format）
+
+#### 4.288.1 本轮范围与结论
+
+Anthropic 客户端要结构化输出时，写在请求顶层的 `output_config.format` 里：
+
+```json
+{"output_config": {"format": {"type": "json_schema", "schema": {"type": "object", …}}}}
+```
+
+`anthropic::request_to_chat` **一个字节都不读它**（实测 `anthropic.rs` 里 `output_config` 0 命中、`response_format` 0 命中），翻译出来的 Chat 体因此没有 `response_format`。上游于是按自己的意愿作答，客户端拿 schema 去解析整条失败 —— 而且之后每一轮都失败（客户端会一直带着同一个 `output_config`）。
+
+| 输入（Anthropic） | 旧 Chat 体 | 新 Chat 体 |
+|---|---|---|
+| `output_config.format = {type:"json_schema", schema:{…}}` | 无 `response_format` | `response_format = {"type":"json_schema","json_schema":{"name":"response","schema":{…}}}` |
+| 同一 schema，另带 `name`/`description`/`strict` | 同上 | 一律 `name: "response"`，其余键不进 Chat 体 |
+| `format.type = "text"` | 无 | 无（不动） |
+| `format.type = "json_object"` | 无 | 无（不动） |
+| `type: "json_schema"` 但缺 `schema` / `schema: null` / `schema` 非对象 | 无 | 无（不动，**不降级**） |
+| 缺 `output_config` / `output_config: null` / `format: null` | 无 | 无，体逐字节等价 |
+| 其它线协议（Chat / Responses / Gemini / Completions） | —— | 完全不受影响 |
+
+**依据**（移植 magpie `internal/gateway/format.go`（pin `7eb2342`，9940 B）的 `bodyFormat` 之 Anthropic 分支）：`bodyFormat(proto, body)` 对 Responses 读 `text.format`、对 Chat 读 `response_format`、对 **Anthropic 读 `output_config.format`**，且 Anthropic 分支的条件是 `type == "json_schema" && schema.IsObject()`，名字固定 `formatName = "response"`；随后 `Format.chat()` 产出嵌套形状 `{"type":"json_schema","json_schema":{"name","schema"}}`。
+
+**为什么这条缺口在本机存在**：`responses::chat_response_format`（§4.277）已经把 Responses 的 `text.format` 搬成 Chat 的 `response_format`；`chat::structured_output`（§4.276）把 Chat 侧形状规范好。**只有 Anthropic 那一条一直是断的**，因为它的源字段叫 `output_config`，而 `anthropic.rs` 在**禁推名单**里（历史残余），改不了翻译层 —— 只能在 `relay.rs` 的翻译出口补。
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-api/src/relay.rs`：新函数 `anthropic_output_format(&Value) -> Option<Value>`；`normalize_translated_payload` 的 `Wire::Anthropic` 分支把它插进 Chat 体；4 个单测 |
+| 挂点 | `normalize_translated_payload` 的 `Wire::Anthropic` arm（L772），所有 Anthropic 请求（流式与非流式）自动受益 |
+| `anthropic.rs` | **一行未改**（禁推文件） |
+| `chat.rs` | **一行未改** |
+| 依赖 | 无新增（Cargo.toml / Cargo.lock 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-api 80 → **84**）；`rustfmt --check` FMT=0；clippy 仅历史 warning |
+
+#### 4.288.2 契约一：`anthropic_output_format`
+
+```rust
+/// §4.288：把 Anthropic 请求顶层 `output_config.format` 里的 JSON schema 搬成 Chat 的
+/// `response_format`（`{"type":"json_schema","json_schema":{"name":"response","schema":...}}`）。
+///
+/// 移植 magpie `internal/gateway/format.go` 的 `bodyFormat` 之 Anthropic 分支：只有
+/// `type == "json_schema"` 且 `schema` 是对象时才产出形状，名字固定 `response`
+/// （上游 `formatName`）。别的一律返回 `None`，调用方一个字节不动。
+fn anthropic_output_format(payload: &Value) -> Option<Value> {
+    let fmt = payload.get("output_config")?.get("format")?;
+    if fmt.get("type").and_then(Value::as_str) != Some("json_schema") {
+        return None;
+    }
+    let schema = fmt.get("schema")?;
+    if !schema.is_object() {
+        return None;
+    }
+    Some(json!({
+        "type": "json_schema",
+        "json_schema": {"name": "response", "schema": schema.clone()},
+    }))
+}
+```
+
+1. **两级 `?`**：`output_config` 缺失、不是对象、`format` 缺失 —— 全部 `None`。`Value::get` 对非对象、对 `null` 都返回 `None`，所以这两处无需额外判型。
+2. **`type` 必须精确是 `"json_schema"`**：`"text"`、`"json_object"`、缺失、非字符串一律 `None`（`as_str()` 对非字符串返回 `None`，与缺失同一条路）。
+3. **`schema` 必须是对象**：缺失、`null`、字符串、数组都是 `None`。**不做降级** —— 上游 `bodyFormat` 的 Anthropic 分支在 schema 不是对象时直接返回 nil（降成 `json_object` 的是 `openAIFormat`，那是**回复侧**读 Chat/Responses 体时的口径，不是 Anthropic 请求侧）。
+4. **名字恒为 `"response"`**：客户端写在 `format` 里的 `name` / `description` / `strict` **不进 Chat 体**。上游 `Format.Name` 在 Anthropic 分支里就没从请求读过，即 `formatName`。
+5. **`schema.clone()` 原样搬**：不递归、不改写、不补 `required`（`required` 的补齐由 §4.263/§4.286 的 `tools_required_filled` 负责，而那只管工具 schema，不管 `response_format`）。
+
+#### 4.288.3 契约二：插进 Chat 体的那三行
+
+`normalize_translated_payload` 的 `Wire::Anthropic` arm（改动前是一行 `Wire::Anthropic => anthropic::request_to_chat(raw_val)?,`）：
+
+```rust
+        Wire::Anthropic => {
+            let mut chat = anthropic::request_to_chat(raw_val)?;
+            // §4.288：……（9 行中文注释，见 .1）
+            if let Some(fmt) = anthropic_output_format(raw_val) {
+                if let Some(obj) = chat.as_object_mut() {
+                    obj.insert("response_format".into(), fmt);
+                }
+            }
+            chat
+        }
+```
+
+1. **只在 `Wire::Anthropic` arm 里做**：`responses` 的 `text.format` 由 §4.277 在 `responses::request_to_chat` 内部处理，`gemini` 的 `responseSchema` 由 §4.276 在 `gemini::request_to_chat` 内部处理 —— 三个入口互不重叠，这里不碰它们。
+2. **`as_object_mut()` 而不是 `chat["response_format"] = …`**：`request_to_chat` 返回的必是对象（它从 `Map::new()` 起建），但用 `if let Some(obj)` 而不是 `IndexMut` 可以避免任何 `panic` 面；`None` 时静默跳过（不会发生，仅作防御）。
+3. **`insert` 的时机**：在任何归一函数（§4.283 `nameless_calls_out` 起的一串）**之前**插入。这一点重要：`chat::structured_output`（§4.276）**不在**翻译侧序列里（它只在 `Wire::Chat` 分支），而我们产出的是它认的规范形状，所以后面那一串（无名调用、配对、strict、空工具、object 根、required、历史占位）都不会动 `response_format` —— 它们只看 `tools` / `messages` / `tool_choice` / `parallel_tool_calls`。
+4. **成员顺序不影响字节**：`out` 是 `serde_json::Map`（BTreeMap，按 key 排序），`response_format` 会按字典序落在 `model` 之后、`stream` 之前 —— 与直接构造的结果一致。
+
+#### 4.288.4 与同族函数关系表
+
+| 函数 | 位置 | 源字段 | 出口形状 |
+|---|---|---|---|
+| `chat::structured_output`（§4.276） | Chat 请求（`Wire::Chat` 分支） | Chat 的 `response_format` | 规范成嵌套 `{"type":"json_schema","json_schema":{name,schema,…}}` |
+| `responses::chat_response_format`（§4.277） | Responses 入口（翻译内） | Responses 的 `text.format` | 同上 |
+| `gemini` 的 `responseMimeType`+`responseSchema`（§4.276） | Gemini 入口（翻译内） | `generationConfig` | `json_object` 或 `json_schema` |
+| **`relay::anthropic_output_format`（本节）** | Anthropic 入口（翻译出口） | Anthropic 的 `output_config.format` | `{"type":"json_schema","json_schema":{"name":"response","schema":…}}` |
+| `chat::tools_required_filled`（§4.263/§4.286） | Chat + 翻译侧 | 工具 schema 的 `required` | 只补工具，**不碰** `response_format` |
+
+**为什么不放进 `chat.rs` 做成 `chat::anthropic_output_format(&mut v, &raw)`**：那个函数需要**两个**体（翻译前的 Anthropic 原始体 + 翻译后的 Chat 体），`chat.rs` 的既有形状全是「一个 `&mut Value` 进来、返回 `bool` 表示改没改」。做成 `relay.rs` 的纯取值函数（`&Value -> Option<Value>`）+ 一行 `insert` 更贴合两侧的数据流，也让单测能直接调它（不需要造一个完整的 Anthropic 请求）。
+
+**与 §4.287 的次序关系**：本节在**最前**（翻译一结束就插），§4.283–§4.287 在**其后**跟着跑。之所以放在最前而不是最后：`response_format` 与那些函数的关注点完全不交叉（它们只看 `messages`/`tools`/`tool_choice`），放最前反而让「Chat 体一诞生就带着结构化输出声明」这件事更直观，也避免以后再加函数时要维护「必须在 X 之后」的隐式次序。
+
+#### 4.288.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 名字恒 `"response"` | 硬编码字符串 | 上游 `formatName` 就是常量；Anthropic 请求里也没有等价于 Responses `text.format.name` 的字段 |
+| 不搬 `description` / `strict` | 只取 `schema` | 上游 Anthropic 分支只填 `Type`/`Name`/`Schema` 三项 |
+| schema 非对象时不降级 | 返回 `None` | 与上游 `bodyFormat` 的 Anthropic 分支一致（降级只在 `openAIFormat` 读 Chat/Responses 时发生） |
+| 不递归改 schema | `schema.clone()` | 客户端给的 schema 是它自己解析的依据，改形状会让它认不出自己的输出 |
+| 不改 `anthropic.rs` | 在 `relay.rs` 补 | `anthropic.rs` 在禁推名单（历史残余），推它会带来无关 diff |
+| 不引入 provider/model 门控 | 无条件 | 结构化输出是协议级字段，与上游是哪家无关；无该字段时零改动 |
+
+#### 4.288.6 接入点与出口分发
+
+```text
+relay_any (L944)
+  └─ normalize_wire_payload (L483)
+       └─ match wire { Chat => …28 条…, other => normalize_translated_payload(other, …) }  (L744)
+            └─ let mut v = match wire {
+                   Wire::Anthropic => {                      ← L772
+                       let mut chat = anthropic::request_to_chat(raw_val)?;
+                       if let Some(fmt) = anthropic_output_format(raw_val) {   ← L782
+                           obj.insert("response_format", fmt);
+                       }
+                       chat
+                   }
+                   …
+               }
+            └─ §4.283 nameless_calls_out (L798) … §4.287 with_history_tools (L842)
+            └─ Ok(v)                                          (L845)
+```
+
+**覆盖范围**：所有 Anthropic Messages 请求 —— `relay.rs` 的 `pub async fn messages`（`relay_any(…, Wire::Anthropic, …)`）、`count_tokens` 之外的 `/v1/messages` 路径、以及 `sub_relay` 里走 `Wire::Anthropic` 的分支。流式与非流式**都覆盖**，因为门控在**请求翻译**层，与回复形态无关。
+
+**不覆盖**：`relay_passthrough*`（只用于 embeddings / rerank，不走 `normalize_wire_payload`）；Chat 原生请求的 `response_format` 由 §4.276 管。
+
+**与回复侧的关系**：本节只保证**请求**带着 `response_format` 出去；上游遵守时回复就是 JSON。上游不遵守（返回带 ``` 围栏或多余文字）是另一件事 —— `mag_format_fence.go` 的 `unfence` 属回复侧改写，本轮**未做**，见 .8。
+
+#### 4.288.7 门禁与改动清单
+
+```text
+cargo check --workspace                                       RC=0
+cargo test --workspace                                        RC=0
+    gw-api 84（80 + 4）/ gw-cli 4 / gw-core 34 / gw-protocol 351 / gw-runtime 146
+cargo clippy -p gw-api --all-targets                          仅历史 warning（relay.rs L38 未用 import、L1810/1811 hedge Pin、L2626）
+rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs  FMT=0
+```
+
+4 个单测（全在 `relay.rs` 的 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_translated_anthropic_json_schema_becomes_the_chat_response_format`（L3345） | `output_config.format = {type:"json_schema", schema:{…}}` → Chat 体 `response_format.type == "json_schema"`、`.json_schema.name == "response"`、`.json_schema.schema` 与输入**逐值相等**；`model` / `max_tokens` / `messages[0].content` 仍在 |
+| `a_translated_anthropic_output_config_without_a_schema_adds_no_format`（L3376） | 四种残缺（缺 `schema`、`schema: null`、字符串、数组）→ Chat 体**无** `response_format` |
+| `a_translated_anthropic_output_config_of_other_types_adds_no_format`（L3395） | `type:"text"` / `"json_object"` / 缺 `type` / `format` 是字符串 → 无 `response_format`，且 `messages[0].content` 原样 |
+| `an_anthropic_body_without_output_config_is_untouched_by_the_format_rule`（L3415） | 无 `output_config` 的体：直译 vs 归一 `serde_json::to_string` **逐字节相等**，且 `anthropic_output_format` 对 `{output_config: null}` / `{output_config:{format:null}}` / `{messages:[]}` 都返回 `None` |
+
+改动文件清单（1 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-api/src/relay.rs` | LF | **152079 → 157925 B / 3305 → 3434 行 / 0 CRLF**：`normalize_translated_payload` 的 `Wire::Anthropic` arm 由 1 行变 17 行（含 9 行中文注释）；新函数 `anthropic_output_format`（含 6 行文档注释）；4 个单测。**未跑 rustfmt**（该文件不是 rustfmt 干净文件） |
+
+`mod tests` 的 `use super::{…}` 加入了 `anthropic_output_format`（现在是 4 行）：
+
+```rust
+    use super::{
+        anthropic_output_format, chat_to_responses_json, hedge_eligible, max_attempts, names_thread,
+        normalize_translated_payload, normalize_wire_payload, responses_to_chat,
+        thread_unsupported_body,
+    };
+```
+
+#### 4.288.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（四条）：
+
+1. **没有 `output_config.format` 的 Anthropic 请求逐字节不变**：`anthropic_output_format` 返回 `None`，`chat` 连一次 `as_object_mut()` 都不会发生 —— 第四个测试用 `serde_json::to_string` 比对直译与归一的结果来钉这一条。
+2. **schema 残缺时也不变**：缺 `schema`、`schema: null`、非对象 —— 一律 `None`（第二个测试）。
+3. **非 `json_schema` 的类型不变**：`text` / `json_object` / 缺 type / `format` 不是对象 —— 一律 `None`（第三个测试）。
+4. **其它三种翻译入口零改动**：`Wire::Completions` / `Wire::Responses` / `Wire::Gemini` 的 arm 一个字都没动；`Wire::Chat` 分支不受影响。
+
+**已知取舍**（四项）：
+
+- **schema 非对象时不降级成 `json_object`**：上游 `openAIFormat`（读 Chat/Responses 体时）会把「`json_schema` 但没 schema」降成 `json_object`，但 `bodyFormat` 的 Anthropic 分支不降。本地跟随 Anthropic 分支。理由：Anthropic 客户端写 `json_schema` 却给不出对象 schema 属自相矛盾的请求，静默降级成「任意 JSON」反而让它的解析器拿到不合 schema 的输出；保持原样（不带 `response_format`）至少让它看到上游自由发挥的结果，错误位置更明确。
+- **不搬 `format.name` / `description` / `strict`**：上游 Anthropic 分支也不搬。若将来 Anthropic 真给 `name`，改一行即可（`json!` 里换成读到的值）。
+- **回复侧去围栏（`mag_format_fence.go`）本轮未做**：那需要在非流式出口（`encode_nonstream_response` 之后的 `Body::from(encoded.to_string())`）或流式 `make_encoder` 里插一层，且流式那条会把 Chat 的零拷贝透传变成逐行扫描 —— 风险与本节不同量级，留作后续单独一节。本节只保证请求侧把 schema 送到上游。
+- **不校验 schema 合法性**：`schema.clone()` 原样搬，哪怕它是 `{"type":"object"}` 以外的怪形状。上游 `Schema.IsObject()` 也只判「是不是 JSON 对象」，不校验内部。
+
+与最近几节的接续：§4.277 把 Responses 的 `text.format` 搬过来、§4.281 清掉 Responses 无工具时的悬空 `tool_choice`、§4.283–§4.287 在翻译出口补齐历史修理、本节把 Anthropic 的 `output_config.format` 补上 —— 到这一节，**四家线协议的结构化输出声明在本地全部都能落到 Chat 的 `response_format`**（Chat 原生 §4.276、Responses §4.277、Gemini §4.276、Anthropic 本节）。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
