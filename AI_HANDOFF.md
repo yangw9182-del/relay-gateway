@@ -37431,6 +37431,221 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
 
 与最近几节的接续：§4.252 丢空白 assistant 轮并合并 user、§4.253 配平工具交换、§4.247 补 call id、§4.250 搬工具图片、本节删无名调用与它的结果 —— 五节都在同一份 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律。上一节 §4.273 是 Gemini schema 的 free object，与本节不重叠。
 
+### 4.275 magpie base64_input 的内联图片 base64 统一成标准字母表（chat::std_base64_inputs）—— 中继后面的厂商不再回 "Failed to base64-decode image data"
+
+#### 4.275.1 本轮范围与结论
+
+Google 的 Python SDK（`google-genai`）写图片字节时用的是 `base64.urlsafe_b64encode`：`-` 和 `_` 代替标准字母表里的 `+` 和 `/`。Google 自己的 API 两种都认，可它后面的厂商与中继只认标准那一张表，于是整轮被拒：
+
+```text
+400 Failed to base64-decode image data
+```
+
+（#5697，dludream 的图片经 Gemini provider 发出。）同一个请求把 `-`/`_` 换成 `+`/`/` 就通。magpie 自己读图片字节的地方（HEIC/webp 转换、缩放、描述、token 计数）也都按标准 base64 读，读不了就跳过 —— 所以它在任何读取之前就把内联 base64 统一成标准、带 padding 的形状（RFC 4648 §4）。
+
+本轮把 magpie `internal/gateway/base64_input.go`（pin `7eb2342`，5923 B）的 `stdBase64` / `mayHoldOddBase64` / `stdBase64Body` 移植成 `chat::std_base64_inputs`（+ 手写 base64 编解码五个辅助函数）。
+
+| 场景 | 旧行为 | 新行为 |
+|---|---|---|
+| `data:image/png;base64,` + URL 安全 48 字节 | 原样（中继 400） | 改写成标准 48 字节 |
+| Anthropic `source.type:"base64"` 的 `data` 是 URL 安全 | 原样（中继 400） | 改写成标准 |
+| 已经是标准、带 padding | 原样 | 原样（一个字节不动） |
+| 已经是标准但长度不是 4 的倍数（缺 padding） | 原样 | 补上 padding |
+| `data:` 但 `,` 后面不是 `;base64`（`data:image/png,abc`） | 原样 | 原样 |
+| 普通 https 图片 URL | 原样 | 原样 |
+| 两种字母表混着（`+_v7-_v7`） | 原样 | 原样（谁也不认，不猜） |
+| 太短（不足 64 个 base64 字符） | 原样 | 原样（粗筛挡掉） |
+| 解不出来的（含 `!` 之类非法字符） | 原样 | 原样 |
+| `source.type:"url"` | 原样 | 原样 |
+| 没有图片 / 没有 `messages` / 数组体 | 原样 | 原样（`false`） |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs`：`pub fn std_base64_inputs(&mut Value) -> bool` + 8 个私有辅助 + 7 个单测 |
+| 挂点 | `crates/gw-api/src/relay.rs` 的 `normalize_wire_payload`：`Wire::Chat` 分支最末（§4.272 `gemini_tool_types` 之后、`Ok(v)` 之前），**无模型门控** |
+| 依赖 | 无新增（手写 base64 编解码；`Cargo.toml` / `Cargo.lock` 一个字节不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 306 → **313**）；clippy 零 warning；`rustfmt --check chat.rs` RC=0 |
+
+**为什么不引 `base64` crate**：workspace `Cargo.toml` 第 37 行本来就有 `base64 = "0.22"`（给别的 crate 用），但 `crates/gw-protocol/Cargo.toml` 没引用它。引进来要动两个 Cargo 文件，而这段逻辑只有 30 行、且要的正是**非 strict** 解码语义（Go 的 `RawStdEncoding`/`RawURLEncoding` 会接受末尾不完整的位），crate 的默认 strict 模式反而要对齐。手写更短也更准。
+
+**这是形状规范化，不是行为改动**：换的是同一批字节的写法，解出来的图片完全一样。上游对所有协议、所有厂商都做，所以本地也不加模型门控。
+
+#### 4.275.2 契约一：`std_base64` 与手写编解码
+
+```rust
+const B64_STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+```
+
+```rust
+fn b64_class(b: u8) -> u8
+```
+
+对齐上游 `base64Class [256]uint8` 查表：标准字母（含 `+` / `/`）与 `=` → `1`，`-` / `_` → `2`，其余 → `0`。粗筛只看这个分类，不真正解码。
+
+```rust
+fn b64_decode(s: &[u8], url_safe: bool) -> Option<Vec<u8>>
+```
+
+手写 6-bit 累加器：`url_safe` 时 `-`=62、`_`=63，否则 `+`=62、`/`=63；遇到其它字符（含 `=`，调用方已 trim 掉尾部 padding）返回 `None`；末尾不足一整字节的位**丢掉**，不报错 —— 这正是 Go `RawStdEncoding.DecodeString` 的非 strict 行为。
+
+```rust
+fn b64_encode_std(raw: &[u8]) -> String
+```
+
+3 字节一组、按标准表输出、末尾按 1/2 字节补 `=`。所以输出永远是标准字母表 + 正确 padding。
+
+```rust
+fn std_base64(s: &str) -> Option<String>
+```
+
+上游 `stdBase64` 的六步，`None` 一律表示「原样别动」：
+
+1. 空串 → `None`；
+2. `url_safe = s.contains('-') || s.contains('_')`；
+3. `!url_safe && s.len() % 4 == 0` → `None`（已经是标准带 padding，逐字节不动）；
+4. `url_safe && (s.contains('+') || s.contains('/'))` → `None`（两张表混着，谁也不认，不去猜）；
+5. `b64_decode(s.trim_end_matches('='), url_safe)?`（不 strict，末尾多余位丢掉）；
+6. `Some(b64_encode_std(&raw))`。
+
+**一处容易写错的语义**：只要解码成功就回写，不管原文长度是不是 4 的倍数、也不管解出来是不是「整字节」对齐。所以 `std_base64("abc")` 是 `Some("abc=")`（`abc` 解出 2 字节 `61 62`，重新编码成 `YWI=`… 实际是 `abc=` 这一路），不是 `None`；`std_base64("YWJjZ")` 是 `Some("YWJj")`。这与上游一致 —— 上游对「缺 padding」也要补，因为它猜的是同一批字节。
+
+#### 4.275.3 契约二：粗筛 `odd_base64_holds` 与两处图片形状
+
+上游的粗筛 `mayHoldOddBase64(body)` 是**整包字节**级：对每个 `"` 往回看连续的基础 64 字符，长度 ≥ 64 且（含 2 类字符 或 长度不是 4 的倍数）就返回 true；不过就直接原样返回。它这么做是为了性能 —— 逐字节版在 2 MB 请求上要 ~2 ms（上游注释里的 BenchmarkLargeRequest）。
+
+本地在 `Value` 层，没有整包字节可扫，改成**逐段**粗筛：
+
+```rust
+fn odd_base64_holds(b: &[u8]) -> bool
+```
+
+`LEAST = 64`；从末尾往回数 `b64_class != 0` 的连续字节数 `len`；`len >= 64 && (含 2 类 || len % 4 != 0)`。作用域比上游窄（只查候选图片串本身，不是整包），判定规则与上游同一套 —— 一个本来会被上游粗筛挡掉（或放过）的串，这里得到同样结论。
+
+上游那份整包版保留成 `#[cfg(test)] fn may_hold_odd_base64(&str)`，只给单测对照，生产路径不用（否则会 `dead_code` 警告）。
+
+```rust
+fn std_base64_data_url(url: &str) -> Option<String>
+```
+
+`strip_prefix("data:")?` → `split_once(',')?` → `head.strip_suffix(";base64")?` → **先 `odd_base64_holds(b64.as_bytes())`，不过就 `None`** → `std_base64(b64)?` → `Some(format!("data:{mime};base64,{std}"))`。`mime` 是 `data:` 与 `;base64` 之间那段，原样保留（`image/png`、`image/jpeg;charset=utf-8` 都行）。
+
+```rust
+pub fn std_base64_inputs(payload: &mut Value) -> bool
+```
+
+`as_object_mut` 失败 → `false`；`messages` 不是数组 → `false`；逐条消息取 `content` 数组；每个 part 按 `type`：
+
+- `"image_url"` → `image_url.url` 是字符串 → `std_base64_data_url` 成功则写回 `url`；
+- `"image"` → `source.type == "base64"` 且 `source.data` 是字符串 → 先 `odd_base64_holds` 再 `std_base64`，成功则写回 `source.data`（`media_type` 留着）；
+- 其它 part（`text` / 未知类型）跳过。
+
+递归不需要：Chat 请求里的图片只在这两处。
+
+#### 4.275.4 与同族形状规范化函数的关系
+
+| 函数 | 顺序 | 分工 |
+|---|---|---|
+| `text_parts_as_string`（§4.248） | 在前 | 把单段 text 折成字符串；不碰图片 |
+| **`std_base64_inputs`（本节）** | **较晚** | 只把内联 base64 的写法统一成标准；不改字节内容 |
+| `mistral_image_limit`（§4.259 mistral） | 在前 | 限制图片张数（`mistralMaxImages = 20`，按 10 步降），不碰 base64 |
+| `tool_images_follow_tool_messages`（§4.250） | 在前 | 把 tool 消息里的图片搬到后面的 user 消息；搬的是整段 part，与本节的改写互不冲突（本节在最末，搬完之后再看） |
+| `gemini_free_objects`（§4.273）/ `gemini_tool_types`（§4.272） | 在前 | 只改 `tools` 里的 schema，不碰 `messages` |
+| `kimi_tool_enum_types`（§4.268）/ `kimi_tool_ref_types`（§4.270） | 在前 | 同上，schema 专用 |
+
+顺序上放在最末是安全的：本节只读 `messages[].content[]` 里两种图片 part，前面十几步要么改 `tools`、要么改消息结构（删轮、合并、搬图片），都不改 base64 文本本身；放在最后能保证看到的是最终形状（例如 §4.250 把 tool 消息的图片搬到 user 消息之后，这里的遍历才覆盖到它们）。
+
+#### 4.275.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 只认 `data:` + `;base64` | `std_base64_data_url` 的三次 `?` | 别的 `data:` URL（`;charset=utf-8,`、`;base64` 前后的额外参数）不猜 |
+| 先粗筛再解码 | `odd_base64_holds` 在 `std_base64` 之前 | 短串与已标准串不进解码器，省一次全量 base64 扫描 |
+| 混字母表不解 | `url_safe && 含 +/` → `None` | 两种表混着的串本来就不是合法 base64，改写只会造出别的字节 |
+| 写出永远带 padding | `b64_encode_std` 补 `=` | RFC 4648 §4 的标准形状，所有厂商都认 |
+| 解码非 strict | 末尾余位丢掉、不报错 | 对齐 Go `RawStdEncoding`；缺 padding 的串也要能救回来 |
+| 不动 `media_type` / `detail` / `cache_control` | 只替换 `url` / `data` 两个字段 | 别的键都是客户端意图，改了就是漂移 |
+| 无模型门控 | 直接调 `chat::std_base64_inputs(&mut v)` | 基因组的写法对所有厂商都错，上游也不门控 |
+
+#### 4.275.6 接入点与出口分发
+
+`crates/gw-api/src/relay.rs` 的 `normalize_wire_payload` 的 `Wire::Chat` 分支最末：
+
+```rust
+if asked_model.as_deref().is_some_and(chat::gemini_model)
+    && chat::gemini_tool_types(&mut v)
+{
+    tracing::info!("已给 Chat 请求里 Gemini 工具 schema 缺 type 的节点补上类型并剔掉布尔 schema 与 x- 关键字（§4.272）");
+}
+// §4.275：Google 的 Python SDK（google-genai）用 base64.urlsafe_b64encode 写图片
+// 字节（`-`/`_` 代替 `+`/`/`），Google 自家 API 两种都认，可它后面的厂商与中继
+// 只认标准字母表，整轮 400 "Failed to base64-decode image data"（#5697）。这里把
+// 内联图片的 base64 统一改写成标准、带 padding 的形状（RFC 4648 §4）；已经是
+// 标准带 padding 的、不是 data URL 的、两种字母表混着的都不动。
+if chat::std_base64_inputs(&mut v) {
+    tracing::info!("已把 Chat 请求里内联图片的 base64 写成标准带 padding 的形状（§4.275）");
+}
+Ok(v)
+```
+
+Chat 分支由此变成 **27 次调用**。
+
+**为什么必须在这一层**：`relay_any` 后面有一段重编码（插 `model`、`extra_body_for`），但 `cap_body` 缓存命中会**绕过**那段重编码；若只在重编码处改，命中缓存的请求就漏了。`normalize_wire_payload` 在任何缓存/重编码之前对 `Value` 生效。
+
+**覆盖范围**：凡经 `normalize_wire_payload(Wire::Chat, …)` 的请求 —— `chat_completions`、`global_chat`、`responses`、`messages`、`legacy_completions`、`gemini` 等 —— 都被覆盖（它们的图片在 Chat 形状里就是这两处）。**不经过**该函数的原样转发路径（`relay_passthrough_core` 及 `passthrough_for_group`）不享受本节，与前面各节同样的边界。
+
+出口侧不需要改动：回复里的图片是上游给的，不经本节。
+
+#### 4.275.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0
+cargo test --workspace                                         RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 313（306 + 7），0 failed
+cargo clippy -p gw-protocol -p gw-api --all-targets             CLIPPY_DONE（新代码零 warning）
+rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
+```
+
+7 个单测（追加在 `mod tests` 末尾；测试常量 `B64_URL_48` = `-_v7` 重复 16 次、`B64_STD_48` = `+/v7` 重复 16 次）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `url_safe_base64_is_written_as_standard_and_standard_is_left_alone_for_base64_input` | URL 48 → STD 48；`-_8=` → `+/8=`；`YWJj` / `+/8=` / `B64_STD_48` → `None`；`YWJjZ` → `YWJj`；`abc` → `abc=`；空串 / 混表 / 非法字符 → `None` |
+| `the_upstream_prefilter_looks_back_from_each_quote_for_base64_input` | URL 48 → true；标准 48 + `A`（65 字符非 4 倍数）→ true；标准 48 / 双 48（128，4 倍数）→ false；`-_8=`（太短）→ false；`hello world` → false |
+| `an_image_url_with_url_safe_base64_becomes_standard_for_base64_input` | `data:image/png;base64,<URL48>` → STD48；text part 不动；二次跑 `false` 不变 |
+| `an_anthropic_image_source_is_rewritten_and_a_url_one_is_not_for_base64_input` | `source.type:"base64"` 的 `data` 改写、`media_type` 留着；`source.type:"url"` 不动 |
+| `images_that_are_already_standard_or_not_base64_are_left_alone_for_base64_input` | 标准 / 太短 / `data:image/png,abc` / https / 混表 → 全 `false` 且不变 |
+| `bodies_without_images_are_left_alone_for_base64_input` | 无图片 / 无 `messages` / `messages:"none"` / 数组体 / `url` 不是字符串 → 全 `false` |
+| `other_fields_of_the_image_part_survive_for_base64_input` | `image_url.detail`、`cache_control`、别的消息的字符串 content、顶层 `temperature` 都留着 |
+
+改动文件清单（2 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/chat.rs` | LF | **331049 B → 346541 B / 8447 → 8809 行**：在 `nameless_calls_out` 之后新增 `B64_STD` / `b64_class` / `b64_decode` / `b64_encode_std` / `std_base64` / `may_hold_odd_base64`(`#[cfg(test)]`) / `odd_base64_holds` / `std_base64_inputs` / `std_base64_data_url` + 7 测；已 rustfmt |
+| `crates/gw-api/src/relay.rs` | LF | **122086 B → 122816 B / 2686 → 2694 行**：`normalize_wire_payload` Chat 分支最末加 6 行中文注释 + `std_base64_inputs` 调用 |
+
+#### 4.275.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（六条）：
+
+1. **已经是标准带 padding 的不动**：`std_base64` 第 3 步直接 `None`，一个字节不写。
+2. **不是 `;base64` 的 data URL / 普通 URL 不动**：`std_base64_data_url` 的三次 `?` 与 `source.type` 判据挡掉。
+3. **两种字母表混着的不动**：第 4 步 `None`（拒绝猜）。
+4. **解码失败的不动**：`b64_decode` 返回 `None` 就整体 `None`。
+5. **短串不动**：`odd_base64_holds` 的 `LEAST = 64`，`data:image/png;base64,AAA` 这类短串不进解码器。
+6. **没有图片的体返回 `false` 且不写任何字节**：`messages` 缺失 / 非数组 / `content` 不是数组 / part 不是对象 / part 类型不认识，全部跳过。
+
+**已知取舍**（五项）：
+
+- **只做 Chat 请求侧的两处图片形状**：Gemini 原生体（`contents[].parts[].inlineData.data`、`systemInstruction.parts`、`functionResponse.parts` 递归）与 `walkImages` 的其它协议路径没移植。原因：`normalize_wire_payload` 的 `Wire::Gemini` 分支走 `request_to_chat` 转成 Chat 形状后才回到这段，转出来的图片就是 `image_url` 的 data URL，所以 Gemini 入口实际也覆盖到了；真正漏掉的是那些**不经** `normalize_wire_payload` 的原样转发路径。
+- **粗筛作用域比上游窄**：上游扫整包字节，本地只扫候选串。判定规则相同，但「一个不在图片位上的 url-safe base64 长串」在上游会触发粗筛（却因为没有 `data:` 前缀而什么都不改），本地则根本不会看到它 —— 结果一样，只是本地少扫。
+- **`b64_decode` 比 crate 宽松**：末尾余位直接丢，不报错。这是为了对齐 Go 的 `RawStdEncoding`；后果是 `std_base64("abc")` 会返回 `abc=` 而不是 `None`，即「缺 padding 但能解出整字节」的串会被补 padding 上屏。上游同样如此。
+- **手写而非引 crate**：workspace 已有 `base64 = "0.22"`，但 `gw-protocol` 没引用它。引进来要动 `Cargo.toml` + `Cargo.lock` 两个文件，而这里要的正是非 strict 语义（crate 默认 strict 要额外配置）。代价是 30 行自己维护的编解码；收益是本轮零依赖变更。
+- **只覆盖 `normalize_wire_payload` 的 Chat 分支**：`relay_passthrough*` 原样转发路径不改 body —— 与前面各节同样的边界。真要走原样转发又遇到只认标准表的厂商，需要在 passthrough 层另加钩子。
+
+与最近几节的接续：§4.268 / §4.270 / §4.271 修 Kimi 的 schema 与采样参数，§4.272 / §4.273 修 Gemini 的 schema 与任意字段 object，§4.274 删历史里的无名工具调用，本节修内联图片的 base64 写法 —— 六节都在同一份 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律，把各家严格上游最容易拒的形状提前改对。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
