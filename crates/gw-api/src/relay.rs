@@ -639,6 +639,17 @@ fn normalize_wire_payload(
                     tracing::info!("已把 Chat 请求里工具 schema 的 pattern \\0 写成 \\u0000（§4.266）");
                 }
             }
+            // §4.268：Kimi / Moonshot 的校验器只认「moonshot flavored json schema」，一个
+            // 只有 enum/const 没有 type 的节点（cua-driver 的 kinds.items 就是
+            // {"enum":["text","icon"]}）直接回 type is not defined（#886），整轮被拒；同一
+            // 个节点补上按值共有的 type（含 null 就写类型数组，带 items/properties 这类
+            // 关键字就按关键字）它就收。只在模型名看得出是 Kimi 家的时候做；没有无 type 的
+            // enum/const 的请求逐字节不动。
+            if asked_model.as_deref().is_some_and(chat::kimi_model)
+                && chat::kimi_tool_enum_types(&mut v)
+            {
+                tracing::info!("已给 Chat 请求里只有 enum/const 的 Kimi 工具 schema 补上 type（§4.268）");
+            }
             Ok(v)
         }
         Wire::Completions => completions::request_to_chat(raw_val),

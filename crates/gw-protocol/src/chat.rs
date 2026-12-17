@@ -2370,6 +2370,222 @@ fn ecma_class_for_rust(pat: &str) -> String {
     out
 }
 
+/// 给 Kimi / Moonshot 的工具 schema 里只写了 `enum` / `const`、没写 `type` 的节点补上
+/// `type`（就地改，返回是否动过）。
+///
+/// 移植 magpie `internal/gateway/kimi_schema.go` 的 `kimiToolEnumTypes` /
+/// `collectUntypedEnums` / `enumType` / `valuesType` / `keywordType` 的语义（不采用它字节级
+/// 插入 `"type":` 的 `withTypes` / `emptyObjectAt`：本地在 `Value` 层直接写键）。
+///
+/// 场景：Kimi 的校验器只认「moonshot flavored json schema」，一个节点有 `enum` 却没有
+/// `type` 它直接回 `type is not defined`（#886，cua-driver 的 `parse_visual_regions` 的
+/// `kinds.items` 就是 `{"enum":["text","icon"]}`），整轮被拒。同一个 schema 补上
+/// `"type":"string"` 它就收。
+///
+/// 补的是 `enum` / `const` 里那些值**本来就共有**的类型：全部字符串 → `"string"`、全部
+/// 布尔 → `"boolean"`、全是整数 → `"integer"`（有小数或整数与小数混着 → `"number"`）、
+/// 混了别的类型或者一个值都没有 → 不补（一个字节不动）。里面含 `null` 时写成
+/// `["string","null"]` 这种类型数组。
+///
+/// 有一处按**关键字**优先于按值：节点带 `properties` / `items` 这类只属于 object / array
+/// 的关键字时（#3867，一个 `items` 旁边的字符串 `enum` 其实是数组），用关键字的类型，
+/// 而不是值的类型。
+///
+/// schema 在三种形状里都能找到：`parameters`（Responses 的平铺）、`input_schema`
+/// （Anthropic）、以及 `function.parameters`（Chat）。`type` 键已经存在（哪怕是 `null`）
+/// 的节点不动。
+pub fn kimi_tool_enum_types(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    let Some(Value::Array(tools)) = obj.get_mut("tools") else {
+        return false;
+    };
+    let mut changed = false;
+    for t in tools.iter_mut() {
+        changed |= collect_untyped_enums(t, false);
+    }
+    changed
+}
+
+/// 递归找「有 enum/const、没有 type」的 schema 节点并补 type；返回是否动过。
+///
+/// `in_schema` 为 false 时只在**工具对象**这一层：`parameters` / `input_schema` 下面是
+/// schema，`function` 下面是又一个工具对象。为 true 时已经在 schema 里，按 JSON Schema 的
+/// 关键字往下走。
+fn collect_untyped_enums(node: &mut Value, in_schema: bool) -> bool {
+    match node {
+        Value::Array(a) => {
+            let mut changed = false;
+            for v in a.iter_mut() {
+                changed |= collect_untyped_enums(v, in_schema);
+            }
+            changed
+        }
+        Value::Object(s) => {
+            let mut changed = false;
+            // 还没进 schema（工具对象这一层）：只有 parameters / input_schema 下面是
+            // schema，function 下面是又一个工具对象，别的一概不碰。
+            if !in_schema {
+                for k in ["parameters", "input_schema"] {
+                    if let Some(v) = s.get_mut(k) {
+                        changed |= collect_untyped_enums(v, true);
+                    }
+                }
+                if let Some(v) = s.get_mut("function") {
+                    changed |= collect_untyped_enums(v, false);
+                }
+                return changed;
+            }
+            if !s.contains_key("type") {
+                let vals = enum_values(s);
+                if let Some(t) = enum_type(&vals) {
+                    // properties / items 这类关键字先说话：`items` 旁边的字符串 `enum`
+                    // 是数组而不是字符串（#3867）。
+                    let t = match keyword_type(s) {
+                        Some(k @ ("object" | "array")) => Value::String(k.to_string()),
+                        _ => t,
+                    };
+                    s.insert("type".to_string(), t);
+                    changed = true;
+                }
+            }
+            for k in SUBSCHEMA_KEYS {
+                if let Some(v) = s.get_mut(k) {
+                    changed |= collect_untyped_enums(v, true);
+                }
+            }
+            for k in SUBSCHEMA_MAP_KEYS {
+                if let Some(Value::Object(m)) = s.get_mut(k) {
+                    for v in m.values_mut() {
+                        changed |= collect_untyped_enums(v, true);
+                    }
+                }
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+/// schema 的 `enum`（必须是数组）或 `const` 里的值；两者都没有就是一个空列表。
+fn enum_values(s: &Map<String, Value>) -> Vec<Value> {
+    match s.get("enum") {
+        Some(Value::Array(a)) => a.clone(),
+        _ => match s.get("const") {
+            Some(c) => vec![c.clone()],
+            None => Vec::new(),
+        },
+    }
+}
+
+/// `enum` / `const` 的值该补什么 `type`：全部同型就是那个类型（含 `null` 时写成类型
+/// 数组），一个值都没有或类型混着就是 `None`。
+fn enum_type(vals: &[Value]) -> Option<Value> {
+    let mut rest: Vec<&Value> = Vec::with_capacity(vals.len());
+    let mut has_null = false;
+    for v in vals {
+        match v {
+            Value::Null => has_null = true,
+            other => rest.push(other),
+        }
+    }
+    let t = values_type(&rest)?;
+    if has_null {
+        return Some(Value::Array(vec![
+            Value::String(t.to_string()),
+            Value::String("null".to_string()),
+        ]));
+    }
+    Some(Value::String(t.to_string()))
+}
+
+/// 一组 JSON 值共有的 JSON Schema 类型；空列表或类型混着就是 `None`。整数与小数混着
+/// 算 `number`。
+fn values_type(vals: &[&Value]) -> Option<&'static str> {
+    let mut t = "";
+    for v in vals {
+        let vt = match v {
+            Value::String(_) => "string",
+            Value::Bool(_) => "boolean",
+            Value::Number(n) => {
+                if n.is_f64() {
+                    "number"
+                } else {
+                    "integer"
+                }
+            }
+            _ => return None,
+        };
+        t = match t {
+            "" => vt,
+            x if x == vt => vt,
+            "integer" | "number" if vt == "number" || vt == "integer" => "number",
+            _ => return None,
+        };
+    }
+    if t.is_empty() {
+        None
+    } else {
+        Some(t)
+    }
+}
+
+/// schema 的关键字说它是 object / array / string / number 中的哪一个，`None` 表示这些
+/// 关键字一个都没有。object 与 array 的关键字先查：它们自己的值是 schema，校验器只在那
+/// 个类型下读它们。
+fn keyword_type(s: &Map<String, Value>) -> Option<&'static str> {
+    const OBJECT: [&str; 10] = [
+        "properties",
+        "required",
+        "additionalProperties",
+        "patternProperties",
+        "minProperties",
+        "maxProperties",
+        "propertyNames",
+        "dependentRequired",
+        "dependentSchemas",
+        "unevaluatedProperties",
+    ];
+    const ARRAY: [&str; 7] = [
+        "items",
+        "prefixItems",
+        "minItems",
+        "maxItems",
+        "uniqueItems",
+        "contains",
+        "unevaluatedItems",
+    ];
+    const STRING: [&str; 6] = [
+        "minLength",
+        "maxLength",
+        "pattern",
+        "format",
+        "contentEncoding",
+        "contentMediaType",
+    ];
+    const NUMBER: [&str; 5] = [
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+    ];
+    if OBJECT.iter().any(|k| s.contains_key(*k)) {
+        return Some("object");
+    }
+    if ARRAY.iter().any(|k| s.contains_key(*k)) {
+        return Some("array");
+    }
+    if STRING.iter().any(|k| s.contains_key(*k)) {
+        return Some("string");
+    }
+    if NUMBER.iter().any(|k| s.contains_key(*k)) {
+        return Some("number");
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5762,5 +5978,248 @@ mod tests {
             p["tools"][0]["function"]["parameters"]["type"],
             json!("object")
         );
+    }
+
+    #[test]
+    fn a_string_enum_without_a_type_gets_one_for_kimi() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "parse_visual_regions",
+            "parameters": {"type": "object", "properties": {
+                "kinds": {"type": "array", "items": {"enum": ["text", "icon"]}}
+            }}
+        }}]});
+        assert!(kimi_tool_enum_types(&mut p));
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"]["properties"]["kinds"]["items"]["type"],
+            json!("string")
+        );
+        // 再跑一遍：type 已经在，不动。
+        let again = p.clone();
+        assert!(!kimi_tool_enum_types(&mut p));
+        assert_eq!(p, again);
+    }
+
+    #[test]
+    fn a_boolean_enum_and_a_const_get_their_own_type() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {
+                "flag": {"enum": [true, false]},
+                "one": {"const": "only"}
+            }}
+        }}]});
+        assert!(kimi_tool_enum_types(&mut p));
+        let ps = &p["tools"][0]["function"]["parameters"]["properties"];
+        assert_eq!(ps["flag"]["type"], json!("boolean"));
+        assert_eq!(ps["one"]["type"], json!("string"));
+    }
+
+    #[test]
+    fn integers_and_fractions_mix_to_number_for_kimi() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {
+                "whole": {"enum": [1, 2, 3]},
+                "frac": {"enum": [1.5, 2.5]},
+                "mixed": {"enum": [1, 2.5]},
+                "exp": {"enum": [1e3]}
+            }}
+        }}]});
+        assert!(kimi_tool_enum_types(&mut p));
+        let ps = &p["tools"][0]["function"]["parameters"]["properties"];
+        assert_eq!(ps["whole"]["type"], json!("integer"));
+        assert_eq!(ps["frac"]["type"], json!("number"));
+        assert_eq!(ps["mixed"]["type"], json!("number"));
+        assert_eq!(ps["exp"]["type"], json!("number"));
+    }
+
+    #[test]
+    fn a_null_among_the_values_makes_a_type_list_for_kimi() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {
+                "maybe": {"enum": ["a", null]},
+                "only_null": {"enum": [null]}
+            }}
+        }}]});
+        assert!(kimi_tool_enum_types(&mut p));
+        let ps = &p["tools"][0]["function"]["parameters"]["properties"];
+        assert_eq!(ps["maybe"]["type"], json!(["string", "null"]));
+        // 只有 null：没有非空类型可用，一个字节不动。
+        assert_eq!(ps["only_null"].get("type"), None);
+    }
+
+    #[test]
+    fn mixed_values_and_empty_enums_are_left_alone_for_kimi() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {
+                "mixed": {"enum": ["a", 1]},
+                "empty": {"enum": []},
+                "objects": {"enum": [{"a": 1}]},
+                "arrays": {"enum": [[1]]}
+            }}
+        }}]});
+        let before = p.clone();
+        assert!(!kimi_tool_enum_types(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn a_schema_that_already_says_its_type_is_left_alone_for_kimi() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {
+                "typed": {"type": "string", "enum": ["a", "b"]},
+                "null_typed": {"type": null, "enum": ["a"]}
+            }}
+        }}]});
+        let before = p.clone();
+        assert!(!kimi_tool_enum_types(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn items_beside_a_string_enum_make_it_an_array_for_kimi() {
+        // #3867：`items` 旁边的字符串 enum 其实是数组，不是字符串。
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {
+                "odd": {"enum": ["text", "icon"], "items": {"type": "string"}},
+                "props": {"enum": ["x"], "properties": {"a": {"type": "string"}}}
+            }}
+        }}]});
+        assert!(kimi_tool_enum_types(&mut p));
+        let ps = &p["tools"][0]["function"]["parameters"]["properties"];
+        assert_eq!(ps["odd"]["type"], json!("array"));
+        assert_eq!(ps["props"]["type"], json!("object"));
+        // 值自身的类型被关键字盖掉时，null 也不再拼成类型数组。
+        let mut q = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {
+                "odd": {"enum": ["text", null], "items": {"type": "string"}}
+            }}
+        }}]});
+        assert!(kimi_tool_enum_types(&mut q));
+        assert_eq!(
+            q["tools"][0]["function"]["parameters"]["properties"]["odd"]["type"],
+            json!("array")
+        );
+    }
+
+    #[test]
+    fn every_schema_shape_and_nested_keyword_is_reached_for_kimi() {
+        let mut p = json!({"tools": [
+            {"name": "flat", "parameters": {"type": "object", "properties": {
+                "a": {"enum": ["x"]}
+            }}},
+            {"name": "claude", "input_schema": {"type": "object", "properties": {
+                "b": {"enum": [1]}
+            }}},
+            {"type": "function", "function": {"name": "chat", "parameters": {
+                "type": "object",
+                "properties": {"c": {"allOf": [{"enum": [true]}]}},
+                "$defs": {"d": {"enum": ["y"]}},
+                "oneOf": [{"enum": [2.5]}]
+            }}}
+        ]});
+        assert!(kimi_tool_enum_types(&mut p));
+        assert_eq!(
+            p["tools"][0]["parameters"]["properties"]["a"]["type"],
+            json!("string")
+        );
+        assert_eq!(
+            p["tools"][1]["input_schema"]["properties"]["b"]["type"],
+            json!("integer")
+        );
+        let cp = &p["tools"][2]["function"]["parameters"];
+        assert_eq!(cp["properties"]["c"]["allOf"][0]["type"], json!("boolean"));
+        assert_eq!(cp["$defs"]["d"]["type"], json!("string"));
+        assert_eq!(cp["oneOf"][0]["type"], json!("number"));
+    }
+
+    #[test]
+    fn tool_objects_that_are_not_objects_or_have_no_schema_are_skipped_for_kimi() {
+        let mut p = json!({"tools": [
+            "not a tool",
+            {"type": "function", "function": {"name": "plain"}},
+            {"type": "function", "function": {"name": "ok", "parameters": {
+                "type": "object", "properties": {"a": {"enum": ["x"]}}
+            }}}
+        ]});
+        assert!(kimi_tool_enum_types(&mut p));
+        assert_eq!(
+            p["tools"][2]["function"]["parameters"]["properties"]["a"]["type"],
+            json!("string")
+        );
+        assert_eq!(
+            p["tools"][1],
+            json!({"type": "function", "function": {"name": "plain"}})
+        );
+    }
+
+    #[test]
+    fn bodies_without_a_tools_array_are_left_alone_for_kimi() {
+        for body in [
+            json!({"model": "kimi-k2", "messages": []}),
+            json!({"tools": "none"}),
+            json!({"tools": []}),
+            json!([{"type": "object"}]),
+        ] {
+            let mut b = body.clone();
+            assert!(!kimi_tool_enum_types(&mut b), "{body}");
+            assert_eq!(b, body);
+        }
+    }
+
+    #[test]
+    fn other_fields_of_a_tool_survive_the_kimi_type_fill() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "description": "does things",
+            "parameters": {"type": "object", "properties": {
+                "a": {"enum": ["x"], "description": "pick one", "default": "x"}
+            }},
+            "strict": true
+        }}]});
+        assert!(kimi_tool_enum_types(&mut p));
+        assert_eq!(
+            p["tools"][0]["function"]["description"],
+            json!("does things")
+        );
+        assert_eq!(p["tools"][0]["function"]["strict"], json!(true));
+        let a = &p["tools"][0]["function"]["parameters"]["properties"]["a"];
+        assert_eq!(a["type"], json!("string"));
+        assert_eq!(a["description"], json!("pick one"));
+        assert_eq!(a["default"], json!("x"));
+    }
+
+    #[test]
+    fn a_kimi_request_with_only_typed_schemas_is_not_touched() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {
+                "a": {"type": "string", "enum": ["x"]}
+            }, "required": []}
+        }}]});
+        let before = p.clone();
+        assert!(!kimi_tool_enum_types(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn keyword_type_reads_one_keyword_of_each_kind() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {
+                "s": {"enum": ["a"], "minLength": 1},
+                "n": {"enum": ["a"], "minimum": 0}
+            }}
+        }}]});
+        assert!(kimi_tool_enum_types(&mut p));
+        let ps = &p["tools"][0]["function"]["parameters"]["properties"];
+        // string / number 的关键字不盖掉值自身的类型（只有 object / array 会）。
+        assert_eq!(ps["s"]["type"], json!("string"));
+        assert_eq!(ps["n"]["type"], json!("string"));
     }
 }
