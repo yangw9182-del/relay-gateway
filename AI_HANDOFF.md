@@ -45095,6 +45095,211 @@ rustfmt --edition 2021 --check …/chat.rs …/responses.rs …/gemini.rs …/co
 
 **与最近几节的接续**：§4.290 做了 Gemini 请求侧 `thinkingConfig` → `reasoning_effort`；§4.304 给 Responses 回复侧补了 reasoning 输出项（含流式三键 `delta_thinking`）、§4.306 补了交错换项；本节 §4.307 把同一条「Chat 回复的思考 → 各协议自己的思考出口」补到 Gemini 这最后一家：非流式 `thought:true` part、流式逐块 `thought:true` 负载，把 §4.304 .8 里列的「Gemini 回复侧不产 thought part」这一空缺填上。仍留待后续的：请求侧 `thought:true` part 的处理（是否过滤 / 是否折进 `reasoning_content`）、`thoughtSignature` 面、Completions（legacy `/v1/completions`）回复侧的思考字段、以及 `responses.rs` 的 `agent_message` 里 `input_file` / Reply 侧 `File` → `input_file`。
 
+### 4.308 Responses 请求侧：`agent_message` 里的 `input_file` 折成 `[attachment …]` 文字（responses::agent_message_content）
+
+#### 4.308.1 本轮范围与结论
+
+§4.305 把 Responses 请求里的 `input_file`（`file_data` / `file_url` / `file_id` / `filename`）折成了 Chat 能收的 `[attachment …]` 文字 part，但 Codex 子代理交任务的 `agent_message` 输入项走的是另一条白名单：`agent_message_content` 只留 `input_text` / `output_text` / `text` / `input_image`，于是 `agent_message` 里的 `input_file` 被静默丢掉，§4.305 的文件规则根本没机会看到它。
+
+本轮把 `input_file` 放行：**`agent_message_content` 的白名单加 `"input_file"`**，放行后的 part 照旧交给 `content_parts_to_chat`（§4.305 的 `input_file` 分支：`input_file_fields(obj, true)` + `chat_attachment`）折成 `{"type": "text", "text": "[attachment <媒体类型>]"} ` 或 `"[attachment <媒体类型>: <id>]"`；密封体 `encrypted_content` 与认不得的 kind 仍被滤掉，不带 `input_file` 的 `agent_message` 与普通 `message` 逐字节不变。
+
+| 场景（`agent_message.content`） | 之前 | 之后 |
+|---|---|---|
+| `[input_text "read this", input_file filename:a.pdf file_data:data:application/pdf;base64,AAA]` | `"read this"`（文件被白名单滤掉） | **`"read this[attachment application/pdf]"`** |
+| `[input_file file_id:file-123 filename:report.pdf]` | `""`（整项变空 user 回合） | **`"[attachment application/pdf: file-123]"`** |
+| `[input_text "look", encrypted_content:"SECRET", input_file a.pdf]` | `"look"`；无 SECRET | **`"look[attachment application/pdf]"`；仍无 SECRET** |
+| `[input_text "do the task", input_image data:image/png;base64,AAA]`（无 input_file） | 数组 2 项（text + image_url） | **逐字节不变** |
+| 普通 `message`（非 `agent_message`）带 `input_file` | §4.305 已折 attachment | 不动（§4.305 七测原样全过） |
+| 普通 `message` 带 `encrypted_content` | 原样保留（§4.302 口径） | 不动（`a_plain_message_keeps_other_content_parts_as_it_came_for_responses`） |
+
+**依据**：上游 `mag_responses_base.go` L462–468 的 `case it.Type == "agent_message"`：
+`if parts := responsesParts(it.Content); len(parts) > 0 { r.Messages = append(r.Messages, Message{Role: "user", Parts: parts}) }`
+——上游的 `agent_message` 走的是与普通消息同一个 `responsesParts` 读取器，而 `responsesParts` 的 `input_file` 分支（L1251–1264）把 `input_file` 交给 `chatFile(src, file_id, filename)` 产 file part；Chat 侧 `mag_chat.go` L678–687 对非视频 File 写 `{"type":"text","text":attachmentText(p)}`（注释 “told of, not carried…a 400 here loses the whole turn (#934)”）。本地 §4.305 的既有取舍是「`agent_message` 白名单滤掉 `input_file`」，本轮按上游这条路径推翻该取舍（见 .8）。
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/responses.rs`：`agent_message_content` 白名单加 `"input_file"`（L186）；两处注释（L169–176 函数注释 + L900–903 `request_to_chat` 分支注释）同步改成「只留文字、图片与 `input_file`」并标 §4.308 |
+| 接线 | 无改动：`agent_message_content` 仍由 `request_to_chat` 的 `agent_message` 分支调用（L914–917），结果照旧送 `content_parts_to_chat` |
+| 依赖 | 无新增（Cargo.toml / Cargo.lock 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 438 → **442**）；`rustfmt --check` RC=0；clippy 无新 warning |
+
+#### 4.308.2 契约一：`agent_message_content` 的白名单放行
+
+改动前（§4.278 移植 magpie `input_kinds.go` 口径）：
+
+```rust
+fn agent_message_content(v: &Value) -> Value {
+    let Value::Array(arr) = v else {
+        return content_parts_to_chat(v);
+    };
+    let kept: Vec<Value> = arr
+        .iter()
+        .filter(|it| {
+            matches!(
+                it.get("type").and_then(Value::as_str),
+                Some("input_text" | "output_text" | "text" | "input_image")
+            )
+        })
+        .cloned()
+        .collect();
+    content_parts_to_chat(&Value::Array(kept))
+}
+```
+
+改动后：白名单多一个 `"input_file"`（`responses.rs` L186），其余结构一字未改：
+
+```rust
+Some("input_text" | "output_text" | "text" | "input_image" | "input_file")
+```
+
+语义要点：
+
+1. **只影响数组形式**：`v` 不是数组时仍回落 `content_parts_to_chat(v)`（字符串 content 原样通过），与旧行为一致。
+2. **放行 ≠ 一定产出**：`input_file` 放行后进入 `content_parts_to_chat`（L137–145）的 `"input_file"` 分支——`input_file_fields(obj, true)` 取 `file_data`（或 `file_url`）与 `file_id`/`filename`，`chat_attachment(data, id, name)` 折文字；三样都没有（`None`）时该 part 仍被丢（`content_parts_to_chat` 的 `if let Some(t) = ... { parts.push(...) }`）。
+3. **媒体类型判定沿用 §4.305**：`data:` URL 取元数据段（去 `;base64`，空则 `application/octet-stream`）；裸 base64 用文件名后缀推（`.pdf` → `application/pdf`，推不出退 `application/octet-stream`）；只有 `file_id` 时带 id：`[attachment <类型>: <id>]`，其中类型同样先看文件名后缀。
+4. **`encrypted_content` 仍被滤掉**：白名单只多了 `"input_file"`，`Some("encrypted_content")` 不在名单里，照旧在 `kept` 之前被丢。
+5. **拼串口径不变**：`kept` 全是文字 part（`input_text`/`output_text`/`text` 以及 `input_file` 折出的 text）时 `content_parts_to_chat` 拼成一个字符串；有 `input_image` 时保持 parts 数组（image_url）。新测 4 与旧测 `an_agent_message_keeps_only_text_and_images_for_responses` 各自覆盖一侧。
+
+#### 4.308.3 契约二：`input_file` 经 §4.305 折叠后的三种结果
+
+`content_parts_to_chat`（L115–167）的 `"input_file"` 分支（§4.305，本轮 0 改动）：
+
+```rust
+"input_file" => {
+    // §4.305：content 里的 `input_file` 部件折成文字 part（上游
+    // `responsesParts` 把 input_file 交给 chatFile；Chat 侧不传文件本体，只告知）
+    let (data, id, name) = input_file_fields(obj, true);
+    if let Some(t) = chat_attachment(&data, &id, &name) {
+        parts.push(json!({"type": "text", "text": t}));
+    }
+}
+```
+
+| 输入 part（在 `agent_message.content` 里） | `input_file_fields(obj, true)` | `chat_attachment` | 结果 part |
+|---|---|---|---|
+| `{"type":"input_file","filename":"a.pdf","file_data":"data:application/pdf;base64,AAA"}` | `("data:application/pdf;base64,AAA", "", "a.pdf")` | data URL 分支，meta `application/pdf` 非空 | `{"type":"text","text":"[attachment application/pdf]"}` |
+| `{"type":"input_file","file_id":"file-123","filename":"report.pdf"}` | `("", "file-123", "report.pdf")` | data 空，id 非空 → `by_name` 推 `application/pdf` | `{"type":"text","text":"[attachment application/pdf: file-123]"}` |
+| `{"type":"input_file","filename":"doc.pdf","file_url":"data:application/pdf;base64,AAA"}` | `allow_file_url=true` 读 `file_url` → data 非空 | data URL 分支 | `{"type":"text","text":"[attachment application/pdf]"}`（与普通 message 同口径，§4.305 既有） |
+| `{"type":"input_file"}`（三样都没有） | `("","","")` | `None` | 该 part 丢弃（不产生空 text） |
+| 嵌套 `{"type":"input_file","file":{"file_id":"f1","filename":"x.pdf"}}` | `pick("file_id")`/`pick("filename")` 回落嵌套 → `("","f1","x.pdf")` | `by_name = application/pdf` | `{"type":"text","text":"[attachment application/pdf: f1]"}` |
+
+> 注：`input_file_fields(obj, true)` 的 `file_url` 只在 `file_data` 为空时读、且只读扁平的 `obj.file_url`（不读嵌套 `file.file_url`）；`chat_attachment` 的 data URL 分支不校验 base64 解码结果（空 body 退到 id 分支）。这些都是 §4.305 的既有取舍，本轮不动。
+
+#### 4.308.4 与同族函数的关系
+
+| 函数 / 字段 | 位置（`responses.rs`） | 关系 |
+|---|---|---|
+| `agent_message_content` | L177（白名单 L186） | **本轮改**：白名单加 `"input_file"`；过滤与回落结构未动 |
+| `content_parts_to_chat` | L115–167 | 不动（§4.305 的 `"input_file"` 分支 L137–145 本轮被 `agent_message` 路径命中） |
+| `input_file_fields(obj, allow_file_url)` | L90–113 | 不动；`agent_message` 路径传 `true`（与普通 message 相同） |
+| `chat_attachment(data, id, name)` | L60–83 | 不动（§4.305：`[attachment <mt>]` / `[attachment <mt>: <id>]`） |
+| `request_to_chat` agent_message 分支 | L899–951（`_ =>` 分支内） | **只改注释**（L900–903）；`content` 仍 `obj.get("content").map(agent_message_content)`（L914–917），`kind == Some("agent_message")` 仍不包 system-reminder（L931 的 `&& kind != Some("agent_message")` 未动） |
+| `request_to_chat` 独立 `input_file` 输入项 | L872–882 | 不动（§4.305：`input_file_fields(obj, false)`，不读 `file_url`） |
+| 普通 `message` 的 content | L918–922（`content_parts_to_chat`） | 不动；`a_plain_message_keeps_other_content_parts_as_it_came_for_responses` 仍过 |
+| `file_media_type` / `chat_attachment` | L14–50 / L52–83 | 既有 §4.305，未改 |
+| 其它协议（gemini / chat / anthropic / completions / sse） | — | 不动 |
+| `relay.rs` | — | 不动（`responses::request_to_chat` 调用签名 `request_to_chat(v)` 未变） |
+
+#### 4.308.5 辅助规则与取舍
+
+| 规则 | 本轮做法 | 说明 |
+|---|---|---|
+| `agent_message` 白名单 | `input_text` / `output_text` / `text` / `input_image` / **`input_file`** | 只加一项，其余顺序不变 |
+| `encrypted_content` | 仍滤掉（不在白名单） | 新测 `an_agent_message_still_drops_encrypted_content_beside_an_input_file` 断言 `!chat.to_string().contains("SECRET")` |
+| 不知名 kind | 仍滤掉 | 无白名单通配，行为不变 |
+| 非数组 content（字符串） | 回落 `content_parts_to_chat(v)` | 旧行为，未动 |
+| `file_data` / `file_url` | 扁平优先，`file_data` 空时 `file_url`（`allow_file_url=true`） | 沿用 §4.305 的 `agent_message` 既有调用（`content_parts_to_chat` 内传 `true`） |
+| 嵌套 `file.{file_data,file_id,filename}` | 扁平为空时回落嵌套 | `input_file_fields` 既有 `pick` |
+| 视频 `input_file` | 不移植（上游 `videoPart`） | 本地无视频面；与 §4.305 同取舍 |
+| 文件本体 | 不传本体，只传 `[attachment …]` 文字 | 上游 Chat 侧 `attachmentText` 口径；避免 Chat 上游 400 |
+| 独立 `input_file` 输入项 | 不动（§4.305 已有） | `allow_file_url=false` 保持 |
+| `agent_message` 的 system role | 仍当 user 回合（`agent_message` 不包 system-reminder） | 旧行为，未动 |
+
+#### 4.308.6 接入点与出口分发
+
+```text
+relay.rs（本轮 0 字节改动）
+└─ responses::request_to_chat(raw)                           （签名未变）
+   └─ input[] 循环
+      ├─ Some("input_file") 独立输入项  L872–882            → 既有（§4.305，allow_file_url=false）
+      ├─ Some("agent_message")          L899–951
+      │  ├─ role: 缺省 "user"（developer/system → system，既有）
+      │  ├─ content = obj.get("content").map(agent_message_content)   ← 本轮改的白名单在这里
+      │  │     └─ kept 过滤：input_text | output_text | text | input_image | input_file  ← 新增 input_file
+      │  │     └─ content_parts_to_chat(&Value::Array(kept))
+      │  │           ├─ "input_text"|"output_text"|"text" → {"type":"text","text":…}
+      │  │           ├─ "input_image"                  → {"type":"image_url","image_url":{"url":…}}
+      │  │           ├─ "input_file"  L137–145          ← 本轮命中的分支（§4.305）
+      │  │           │     ├─ input_file_fields(obj, true)（L90–113）
+      │  │           │     └─ chat_attachment(&data,&id,&name)（L60–83）→ text part
+      │  │           └─ 全 text → 拼成一个字符串；否则 parts 数组
+      │  └─ role == "assistant" && content == "" → 丢弃（既有 L923–925）
+      └─ 其余（message / function_call / reasoning / …）    不动
+```
+
+| 覆盖范围 | 状态 |
+|---|---|
+| `agent_message` + `input_file`（data URL + filename） | 本轮覆盖（新测 1） |
+| `agent_message` + `input_file`（只有 `file_id` + filename） | 本轮覆盖（新测 2） |
+| `agent_message` + `encrypted_content` + `input_file` | 本轮覆盖（新测 3） |
+| `agent_message` 无 `input_file`（text + image） | 不动（新测 4 对照 + 旧测 `an_agent_message_keeps_only_text_and_images_for_responses`） |
+| 普通 `message` 的 `input_file` / 无 `input_file` | 不动（§4.305 七测） |
+| 普通 `message` 的 `encrypted_content` | 不动（`a_plain_message_keeps_other_content_parts_as_it_came_for_responses`） |
+| 独立 `input_file` 输入项 | 不动（§4.305） |
+| 视频 `input_file` / `chatFile` 本体 | 不移植（见 .8） |
+| 其它协议 / `relay.rs` | 不动 |
+
+#### 4.308.7 门禁与改动清单
+
+```text
+cargo check --workspace                                   RC=0
+cargo test --workspace                                    RC=0
+  gw-protocol  442 passed  （438 → 442：+4）
+  gw-api        99 passed
+  gw-runtime   146 passed
+  gw-core       34 passed
+  gw-cli         4 passed
+cargo clippy --workspace --all-targets                    既有 5 warning，responses.rs 无新 warning
+rustfmt --edition 2021 --check …/chat.rs …/responses.rs …/gemini.rs …/completions.rs …/sse.rs   RC=0
+```
+
+新增测试（`crates/gw-protocol/src/responses.rs`，`mod tests` 末尾，旧末测 `a_request_without_input_file_is_untouched_by_the_file_rule` L3150 之后）：
+
+| 测试 | 断言 |
+|---|---|
+| `an_input_file_in_an_agent_message_becomes_an_attachment_text`（L3166） | `input_text "read this"` + `input_file`（`filename:"a.pdf"`, `file_data:"data:application/pdf;base64,AAA"`）→ 一条 user 消息，`content == "read this[attachment application/pdf]"` |
+| `a_file_id_only_input_file_in_an_agent_message_keeps_the_id`（L3187） | `input_file`（`file_id:"file-123"`, `filename:"report.pdf"`）→ `content == "[attachment application/pdf: file-123]"` |
+| `an_agent_message_still_drops_encrypted_content_beside_an_input_file`（L3203） | `input_text "look"` + `encrypted_content:"SECRET"` + `input_file a.pdf` → `content == "look[attachment application/pdf]"`，且 `!chat.to_string().contains("SECRET")` |
+| `an_agent_message_without_an_input_file_is_untouched_by_the_file_rule`（L3222） | `input_text "do the task"` + `input_image data:image/png;base64,AAA` → content 数组 2 项：`{"type":"text","text":"do the task"}`、`{"type":"image_url","image_url":{"url":"data:image/png;base64,AAA"}}` |
+
+改动文件：
+
+| 文件 | 改动 |
+|---|---|
+| `crates/gw-protocol/src/responses.rs` | 132269 B / 3160 行 → **135746 B / 3242 行**：L169–176 `agent_message_content` 注释（只留文字、图片与 `input_file` + §4.308 说明段）；L186 白名单加 `"input_file"`；L900–903 `request_to_chat` 分支注释；L3162–3242 新增 4 测（`#[test]` L3165 起） |
+| 其它文件 | 无（`relay.rs`、`gemini.rs`、`chat.rs`、`anthropic.rs`、`completions.rs`、`sse.rs`、`Cargo.toml` 一行未动） |
+
+#### 4.308.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（五条）：
+
+1. **无 `input_file` 的 `agent_message` 逐字节等价旧输出**：白名单只是多了一个 kind，`input_text` / `output_text` / `text` / `input_image` 的过滤与 `content_parts_to_chat` 的拼串/数组口径一字未动（`an_agent_message_without_an_input_file_is_untouched_by_the_file_rule` + `an_agent_message_keeps_only_text_and_images_for_responses` 对照）。
+2. **`encrypted_content` 仍被滤掉**：`agent_message` 路径不把密封体或认不得的 kind 透传给 Chat（新测 3 断言无 SECRET）。
+3. **普通 `message` 路径一行未改**：`content_parts_to_chat` 仍是 `agent_message` 与普通 message 的公用函数；§4.305 的 `input_file` 分支（L137–145）、`input_file_fields`、`chat_attachment` 均未改，§4.305 七测与 `a_plain_message_keeps_other_content_parts_as_it_came_for_responses` 原样通过。
+4. **独立 `input_file` 输入项与 `agent_message` 的 role/system-reminder 规则未动**：`request_to_chat` L872–882 的独立项分支、L931 的 `kind != Some("agent_message")` 守卫都保持原样。
+5. **`relay.rs` 一行未改、`request_to_chat(v)` 签名不变**：`agent_message_content` 是 `responses.rs` 内部私有函数，调用方只有 `request_to_chat` 的 `agent_message` 分支。
+
+**已知取舍**（六项）：
+
+- **推翻 §4.305 的旧取舍**：§4.305 在 4.305.8 写明「`agent_message` 白名单滤掉 `input_file`（只留文字与图片）」；上游 `responsesParts` 对 `agent_message` 与普通消息一视同仁地读 `input_file` → `chatFile`（`mag_responses_base.go` L462–468 / L1251–1264），所以本轮按上游口径把 `input_file` 放行；§4.305 的该条取舍在本节起作废。
+- **视频 `input_file` 不移植**：上游 `responsesParts` L1251+ 对视频走 `videoPart` 并保留本体；本地没有视频面，`chat_attachment` 对任何 `input_file` 都只折 `[attachment …]` 文字（与 §4.305 同）。
+- **Chat 不传文件本体**：只传 `[attachment <类型>]` 文字（上游 Chat 侧 `attachmentText` 的「told of, not carried」口径，避免 Chat 上游 400）；需要模型真正读文件内容的场景不适用。
+- **嵌套 `file.file_url` 不读**：`input_file_fields(obj, true)` 只在扁平 `file_data` 为空时读扁平的 `file_url`；嵌套对象的 `file.file_url` 不读（§4.305 既有取舍，未动）。
+- **密封体整体丢弃**：`agent_message` 里的 `encrypted_content` 直接被滤掉（不同于普通 message 保留原样）；上游对 sealed agent_message（`hasSealedAgentMessage`，`mag_gateway.go` L7481）有专门的路由/记忆层处理（`inputKindsRefused`、`customToolRefused`、`streamOnlyRefused` 等），本地按总纪律不做记忆层。
+- **`agent_message` 里的 `input_file` 三样皆空时整项丢**：`chat_attachment` 返回 `None`（`data`/`id`/`name` 都没有）时该 part 静默消失（不产生空 text），与 §4.305 的普通 message 路径完全一致。
+
+**与最近几节的接续**：§4.305 给 Responses 请求侧补了 `input_file` → `[attachment …]` 文字（但 `agent_message` 白名单把它滤掉）；§4.306 修流式交错换项；§4.307 给 Gemini 回复侧补了 `thought:true` part；本节 §4.308 把 Responses 请求侧 `agent_message` 里的 `input_file` 也接到 §4.305 的文件规则上，填上 Codex 子代理带附件的最后一个漏口。下一节候选：Gemini 请求侧 `thought:true` part 处理（`request_to_chat` L71 现把 thought part 的 text 当普通 text；上游 `mag_gateway.go` L13235 判用户文字时用 `!b.Thought`）、`completions.rs` legacy `/v1/completions` 回复侧思考面、Ollama 请求侧 `messages[].thinking`、Responses 回复侧 `File`→`input_file` / 密封体 `encrypted_content`。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
