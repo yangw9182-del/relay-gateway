@@ -39662,6 +39662,238 @@ rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs   FMT=0
 
 与最近几节的接续：§4.283（无名调用）→ §4.284（配对）→ §4.285（`strict` 与空工具）→ 本节（schema 根与 `required`）—— 四节都在 `normalize_translated_payload` 出口，把 `Wire::Chat` 分支里「无条件在 Chat 体上成立」的请求修理逐组接上。至此翻译侧在**历史修理**（无名/配对）、**工具声明形状**（`strict`/空工具/union 根/`required`）两层都与原生 Chat 路径对齐；仍未接的是**模型专属**那一族（§4.255/§4.256/§4.259/§4.264/§4.266–§4.273），它们需要 `asked_model`，而翻译出口目前没有那个变量。
 
+### 4.287 翻译侧再挂 `chat::with_history_tools`：历史调用过却没声明的工具补占位声明（§4.261 的翻译侧对应物）
+
+#### 4.287.1 本轮范围与结论
+
+按需加载工具的 agent（pi 与 T3 Code 的 `tool_search`、Gearclickist 在 Discord 上反馈的那个）每一轮只声明少数几个工具加一个搜索器，而它的历史里留着**上一轮搜出来、这一轮已经不再声明**的工具的调用记录；什么都没得提供的请求还会发 `"tools": []` 配一段调用历史。OpenAI 的 Chat API 收这种历史，但更严格的上游——Kiro 或 Bedrock 前面的中继、逐个核对调用名的厂商——会指出那个工具名并拒掉整个请求，而且之后每一轮都拒。
+
+§4.261 已经把 magpie `internal/gateway/undeclared_tools.go`（pin `7eb2342`，8061 B）的 Chat 一半移植成 `chat::with_history_tools`，但它**只挂在 `normalize_wire_payload` 的 `Wire::Chat` 分支**（L528，28 条调用里的第 5 条）。从 Responses / Anthropic / Gemini / Completions 翻译进来的 Chat 体完全不进那个分支 —— 上游的 `historyCallNames` / `stubTool` 是对**解析后的统一请求**做的，本地翻译侧这一段一直是缺口。
+
+| 输入（翻译前） | 旧 Chat 体 | 新 Chat 体 |
+|---|---|---|
+| Anthropic 历史调用了未声明的工具 | 无占位声明 → 严格上游拒 | 追加一个 `function` 占位声明 |
+| Responses `tools: []` + 历史里的 `function_call` | 无 `tools`、无 `tool_choice` → "must define tools" 拒 | 占位声明 + `tool_choice: "none"` |
+| Gemini 历史 `functionCall` 的 name 未声明 | 无占位声明 | 追加占位声明 |
+| 历史只调用了 `tools` 已声明的工具 | 原样 | 逐字节相同 |
+| 历史里没有工具调用 | 原样 | 逐字节相同 |
+| 已有 `tools` 但客户端自己给了 `tool_choice` | 原样 | 只补占位声明，`tool_choice` 保持客户端的值 |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs` 的 `chat::with_history_tools` / `declare_tool_names` / `stub_tool` / `STUB_TOOL_DESCRIPTION`（§4.261 已有，**一字未改**） |
+| 挂点 | `crates/gw-api/src/relay.rs::normalize_translated_payload` 尾部（L826），紧接 §4.286 的 `tools_required_filled` 之后 |
+| `relay.rs` | 一段 10 行中文注释（L817–825）+ 一个 `if chat::with_history_tools(&mut v)` 护栏 + 5 个单测 |
+| 依赖 | 无新增（`HashSet` 早已在 `chat.rs` 里 `use`） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-api 75 → **80**）；`rustfmt --check` RC=0；clippy 仅历史 warning |
+
+**为什么放在最后一步**：占位声明的 `parameters` 是 `{"type":"object","properties":{}}` —— 一个没有 `required` 的 object 节点。如果它先于 §4.286 的 `tools_required_filled` 出现，那个函数会给它补 `required: []`（无害但改变字节形状）；放在最后，占位声明就是 `check` 与 `tools_required_filled` 之后的原样产物，与 §4.261 在 `Wire::Chat` 分支里的次序（`with_history_tools` 在第 5 位、`tools_required_filled` 在第 7 位，即「先补声明、后补 required」）保持同样的**声明先于整形**语义下的稳定结果：翻译侧没有第 7 位之后的整形步骤会再碰它。
+
+**与上游的差异**：上游 `undeclared_tools.go` 分三份（Chat 的 `stubTool` 走 `{"type":"function","function":…}`、Anthropic 的走 `input_schema`、Responses 的走平铺 `name` / `namespace` 嵌套）。本地翻译侧**只有一种形状要修** —— 翻译的输出永远是 Chat 形状 —— 所以一份就够，不需要按 `from` 协议分派。上游的 `refusesHistoryTools`（正则认 4xx 体里的 "must define tools" / "not found" + 工具名）、`historyToolsRefused` 这个 unfit 记忆键、以及「先原样发一次、被拒了再补」的重试状态机，本地一律不移植：本地没有 unfit 记忆层，取**无条件**分支 —— 补占位声明对能接受这种历史的上游完全无害（模型本来就不会去调一个「不可用」的工具），而它对不能接受的上游是唯一活路。
+
+#### 4.287.2 契约一：`with_history_tools` 的三段提前返回
+
+```rust
+pub fn with_history_tools(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    let toolless = match obj.get("tools") {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(t)) => t.is_empty(),
+        Some(_) => return false,
+    };
+    let mut declared: HashSet<String> = HashSet::new();
+    if let Some(Value::Array(tools)) = obj.get("tools") {
+        for t in tools {
+            declare_tool_names(t, &mut declared);
+        }
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut add: Vec<String> = Vec::new();
+    if let Some(Value::Array(msgs)) = obj.get("messages") {
+        for m in msgs {
+            let Some(calls) = m.get("tool_calls").and_then(Value::as_array) else {
+                continue;
+            };
+            for c in calls {
+                let Some(n) = c.get("function").and_then(|f| f.get("name")).and_then(Value::as_str) else {
+                    continue;
+                };
+                if n.is_empty() || declared.contains(n) || !seen.insert(n.to_string()) {
+                    continue;
+                }
+                add.push(n.to_string());
+            }
+        }
+    }
+    if add.is_empty() {
+        return false;
+    }
+    let stubs: Vec<Value> = add.iter().map(|n| stub_tool(n)).collect();
+    match obj.get_mut("tools") {
+        Some(Value::Array(t)) => t.extend(stubs),
+        _ => {
+            obj.insert("tools".to_string(), Value::Array(stubs));
+        }
+    }
+    if toolless && !obj.contains_key("tool_choice") {
+        obj.insert("tool_choice".to_string(), Value::String("none".to_string()));
+    }
+    true
+}
+```
+
+1. **体不是对象** → `false`。
+2. **`tools` 存在但不是数组**（`"none"`、`{}`）→ `false`：不去猜它的形状，与 §4.261 的边界一致。
+3. **`add` 为空**（历史里没有调用、调用都已被声明、或名字是空串）→ `false`，**一个字节不动**。这是本节「无相关输入逐字节等价」的实现处。
+4. 名字去重靠 `seen`：同一个名字在历史里出现多次只补**一次**。
+5. `toolless` 只在请求本来就没有任何工具时才为真；`tool_choice: "none"` 只在 `toolless` **且**客户端没自己给 `tool_choice` 时插入。
+
+#### 4.287.3 契约二：`declare_tool_names` 与 `stub_tool`
+
+```rust
+fn declare_tool_names(tool: &Value, into: &mut HashSet<String>) {
+    let Some(tm) = tool.as_object() else {
+        return;
+    };
+    if let Some(n) = tm.get("name").and_then(Value::as_str) {
+        if !n.is_empty() {
+            into.insert(n.to_string());
+        }
+    }
+    for k in ["function", "custom"] {
+        if let Some(n) = tm.get(k).and_then(|f| f.get("name")).and_then(Value::as_str) {
+            if !n.is_empty() {
+                into.insert(n.to_string());
+            }
+        }
+    }
+}
+
+pub const STUB_TOOL_DESCRIPTION: &str = "Called earlier in this conversation; not available now.";
+
+fn stub_tool(name: &str) -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": STUB_TOOL_DESCRIPTION,
+            "parameters": {"type": "object", "properties": {}}
+        }
+    })
+}
+```
+
+1. 「已声明」认三个位置：工具对象的顶层 `name`，以及 `function.name` / `custom.name`。翻译侧产出的是 `{"type":"function","function":{…}}`，所以真正起作用的是第二处；顶层那一路为原生 Chat 请求留存。
+2. 工具项不是对象（数组里混了字符串 / `null`）→ 跳过，不影响其它项。
+3. 占位声明与上游 `stubTool` 的 `provider.Chat` 分支逐字段一致：`type: "function"`、`function.name`、`function.description` 为固定常量、`function.parameters` 是空的 object schema。
+4. **`parameters` 不带 `required`**：这与 §4.286 的行为差异是有意的 —— 占位声明不走 `tools_required_filled`（它排在本节之前），所以它就是字面上的 `{"type":"object","properties":{}}`；上游同样不补。
+
+#### 4.287.4 与同族函数关系表
+
+| 函数 | 挂点 | 分工 |
+|---|---|---|
+| `chat::with_history_tools`（§4.261） | **`Wire::Chat` 分支** L528 | 原生 Chat 请求的占位声明 |
+| **`chat::with_history_tools`（本节）** | **`normalize_translated_payload`** L826 | 翻译出来的 Chat 体的同一件事 |
+| `chat::nameless_calls_out`（§4.283） | 翻译侧 L782 | 删掉名字为空的调用与它的工具结果 |
+| `chat::tool_pairs_out`（§4.284） | 翻译侧 L785 | 补齐调用与结果的配对 |
+| `chat::without_tool_strict`（§4.285） | 翻译侧 L795 | 删 `strict: false` |
+| `chat::without_empty_tools`（§4.285） | 翻译侧 L798 | 无工具时删 `tools`/`tool_choice`/`parallel_tool_calls` |
+| `chat::object_roots`（§4.286） | 翻译侧 L811 | 工具参数根上的 union 折成 object |
+| `chat::tools_required_filled`（§4.286） | 翻译侧 L814 | object 节点补 `required: []` |
+
+**与 `without_empty_tools`（§4.285）的次序关系**：翻译侧 `without_empty_tools` 在 L798，会把「`tools` 缺失 / `null` / `[]`」的请求上的 `tool_choice` / `parallel_tool_calls` 删掉；本节在 L826 之后补 `tools` 与 `tool_choice: "none"`。两者不冲突：前者管「本来没有工具、也不该有 tool_choice」，后者管「历史里有调用，所以必须声明点什么」。反过来说，**如果顺序反过来**（先补占位声明、再跑 `without_empty_tools`），`without_empty_tools` 会因为 `tools` 现在非空而不动手，`tool_choice: "none"` 也就插不进来 —— 所以这个次序不是任意的。
+
+**与 `nameless_calls_out`（§4.283）的次序关系**：`nameless_calls_out` 在 L782，删的是 `name: ""` 的调用；本节跳过空名字（`if n.is_empty()`），两者对「无名调用」的处理一致：先删掉，不补声明。
+
+**为什么不再按协议分派**：翻译的输出永远是 Chat 形状，工具都是 `{"type":"function","function":{…}}`，历史里的调用都是 `messages[].tool_calls[].function.name`。上游之所以有三份，是因为它在**翻译之前**动手（`from == Anthropic` 时改 `input_schema`、`from == Responses` 时改 `input[].name`）；本地在翻译之后动手，一份就覆盖四种入口。
+
+#### 4.287.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 判「已声明」看 `name` / `function.name` / `custom.name` | `declare_tool_names` | 翻译侧只有 `function.name`，另两处给原生 Chat 与将来留门 |
+| 空名字不补声明 | `if n.is_empty() { continue; }` | 它在 L782 已被删；补一个 `name: ""` 的声明只会招来 `function_call is missing name` |
+| 同名只补一次 | `seen.insert` | 上游同样只补一次；重复声明会被严格上游当成冲突 |
+| `tool_choice: "none"` 只在 `toolless` 且客户端未给时插 | `toolless && !obj.contains_key("tool_choice")` | 客户端自己给的值有语义（`required` / 指定函数），不能覆盖 |
+| 放在 `tools_required_filled` 之后 | 本节在 L826 | 占位声明的 `parameters` 保持字面形状，不被补 `required: []` |
+| 不做 unfit 记忆 / 不重试 | 无条件补 | 本地无记忆层；补声明对宽松上游无害 |
+| 不改 `chat.rs` | —— | §4.261 的实现已完整，本节只是把它挂到第二个出口 |
+
+#### 4.287.6 接入点与出口分发
+
+```text
+relay_any (L897)
+  └─ normalize_wire_payload (L483)
+       ├─ Wire::Chat  ─────────────→ 28 条调用，其中 with_history_tools L528
+       └─ other => normalize_translated_payload(other, …)   (L744)
+            ├─ 翻译（Completions / Responses / Anthropic / Gemini）→ Chat 体
+            ├─ L782 nameless_calls_out        (§4.283)
+            ├─ L785 tool_pairs_out            (§4.284)
+            ├─ L795 without_tool_strict       (§4.285)
+            ├─ L798 without_empty_tools       (§4.285)
+            ├─ L811 object_roots              (§4.286)
+            ├─ L814 tools_required_filled     (§4.286)
+            ├─ L826 with_history_tools        (§4.287)  ← 本节
+            └─ Ok(v)
+```
+
+**覆盖范围**：所有翻译入口（Responses / Anthropic / Gemini / Completions）的**每一个**请求，流式与非流式都一样 —— 门控在请求翻译层，与流无关。
+
+**不覆盖**：`relay_passthrough*` 原样转发（仅用于 embeddings / rerank，L2580/2584/2594）；`Wire::Chat` 的同类问题由 §4.261 自己的挂点负责。
+
+#### 4.287.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0
+cargo test --workspace                                         RC=0
+    gw-api 80（75 + 5）/ gw-cli 4 / gw-core 34 / gw-protocol 351 / gw-runtime 146
+cargo clippy -p gw-api --all-targets                           仅历史 warning
+rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs  FMT=0（relay.rs 不跑 rustfmt）
+```
+
+5 个单测（全在 `relay.rs` 的 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_translated_request_calling_an_undeclared_tool_gets_a_stub_declaration`（L3204） | Anthropic 历史调用 `searched_tool`、`tools` 只声明 `lookup` → `tools` 变 2 项，第 2 项是 `function` 形状、`description` 含 `Called earlier`，且**不**插 `tool_choice`（客户端没给 `tools: []`） |
+| `a_translated_toolless_request_with_history_gets_a_stub_and_tool_choice_none`（L3230） | Responses `tools: []` + 历史 `function_call` → `tools` 1 项占位声明 + `tool_choice == "none"` |
+| `a_translated_request_calling_only_declared_tools_is_untouched_by_history_tools`（L3247） | Responses 只调用已声明的 `lookup` → 直译与归一 `serde_json::to_string` 相等，`tools` 仍 1 项、无 `tool_choice` |
+| `a_gemini_history_call_gets_a_stub_for_its_undeclared_function_name`（L3270） | Gemini 历史 `functionCall` 的 `searched_tool` → 占位声明追加，`parameters` 恰为 `{"type":"object","properties":{}}`（**没有** `required`） |
+| `the_chat_wire_still_adds_history_stubs_through_its_own_branch`（L3287） | 原生 Chat `tools` 缺失 + 历史调用 → §4.261 的挂点仍在，`tools` 1 项 + `tool_choice: "none"` |
+
+**测试期间修正的两处旧输入**（不回退语义，只是让「无相关输入」的前提成立）：
+
+- `a_translated_request_without_nameless_calls_keeps_its_chat_body_byte_for_byte`（L2890）：输入补 `"tools": [{"type":"function","name":"lookup","parameters":{"type":"object","properties":{},"required":[]}}]` —— 它的历史调用了 `lookup` 却没声明，现在**正确**会成为占位声明用例；补上声明后它才回到「无名调用」这个原本要测的点上。
+- `a_paired_translated_body_is_untouched_by_the_pairing_rule`（L2966）：同上，补同一个 `tools` 声明。
+
+改动文件清单（1 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-api/src/relay.rs` | LF | **145545 → 152079 B / 3188 → 3305 行 / 0 CRLF**：L817–825 十行注释 + L826–828 护栏；5 个新测（L3204 / 3230 / 3247 / 3270 / 3287）；两处旧测试输入补 `tools` |
+
+`crates/gw-protocol/src/chat.rs` **一字未改**（368315 B / 9341 行）。
+
+#### 4.287.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（四条）：
+
+1. **没有未声明调用的请求逐字节不变**：`with_history_tools` 在 `add` 为空时返回 `false`，不写任何字节；`normalize_translated_payload` 的其余步骤一个都没动。
+2. **已声明工具的名字与形状不变**：占位声明只 `extend` 到 `tools` 尾部，原有工具项的键与值原样。
+3. **客户端自己的 `tool_choice` 不被覆盖**：`tool_choice: "none"` 只在 `toolless` 且 `tool_choice` 键不存在时插入。
+4. **`Wire::Chat` 路径零改动**：§4.261 的挂点与那 28 条调用顺序不动，本节只影响翻译产物。
+
+**已知取舍**（四项）：
+
+- **占位声明没有 `required`**：`parameters` 是 `{"type":"object","properties":{}}`。§4.286 的 `tools_required_filled` 排在本节之前，因此不会给占位声明补 `required: []`。这是有意的：占位工具永远不该被调用，形状越简越好，上游也不会因为它缺 `required` 而拒（缺 `required` 的 object 在 OpenAI / Anthropic / Vertex 上都是合法的）。如果将来把本节挪到 `tools_required_filled` 之前，那个补 `required` 的行为会一并生效，届时这两条测试的期望要一起改。
+- **只补声明、不补历史**：历史里那个未声明工具的调用与结果原样留着，模型看到的是「调用过、现在不可用」。这与 §4.261 完全一致；上游也一样（`stubTool` 的 description 原文就是「Called earlier in this conversation; not available now.」）。
+- **`tools` 非数组时整节跳过**：`{"tools": "none"}` 这类请求不会被修。上游同样不猜形状；而翻译层产出的 `tools` 只可能是数组或不存在，所以本地实际不会走到这条边界。
+- **不做「被拒后重试」**：本节无条件补声明。对宽松上游这多了一个从不被调用的工具声明（几十个 token），对严格上游它是唯一活路 —— 与 §4.261 的取舍同源。
+
+接续：§4.283（无名调用）、§4.284（配对）、§4.285（`strict` / 空工具）、§4.286（schema 根与 `required`）、本节（未声明工具的占位声明）—— 五节都在把 `Wire::Chat` 分支里已有、而翻译侧绕过的**无条件历史修理**补到 `normalize_translated_payload` 上；至此那 28 条调用里与「历史形状」相关的部分，翻译侧已全部对齐。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
