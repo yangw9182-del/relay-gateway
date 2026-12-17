@@ -38182,6 +38182,199 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/responses.rs   FMT=0
 
 与最近几节的接续：§4.275 修 Chat 请求里内联图片的 base64 写法，§4.276 修 Chat 的 `response_format` 形状 + Gemini 入口的 `responseSchema`，§4.277 把 Responses 的 `text.format` 翻成 `response_format`，本节把 Responses 的 `agent_message` 输入项读成用户回合 —— 四节都在「把客户端的形状翻成上游认的形状」，且都在没命中时逐字节不动。
 
+### 4.279 magpie chatTidy 的缓存计数改名：`may_mend_usage` + `openai_usage`（chat::openai_usage）
+
+#### 4.279.1 本轮范围与结论
+
+各家上游在 Chat 回复里报缓存命中用的名字都不一样：DeepSeek 用 `prompt_cache_hit_tokens`，Moonshot 在顶层再报一个 `cached_tokens`，Mistral 用 `num_cached_tokens`，走 Anthropic 名字的中转用 `cache_read_input_tokens` / `cache_creation_input_tokens`。而本地的账本只读**一个**名字 —— `usage.prompt_tokens_details.cached_tokens` —— 于是上面四种来源的缓存命中**全部被记账为 0**：仪表盘的缓存命中率永远是 0%，按缓存计价的分组算出来的钱也是错的。
+
+客户端侧同样只认 OpenAI 的那个名字：AI SDK 只读 `prompt_tokens_details`，pi-ai（DeepSeek Harness）甚至**优先信任那里的 0** 而不是 DeepSeek 自己的 `prompt_cache_hit_tokens`，于是缓存明明命中了，客户端看到的却是「全价输入」。
+
+本轮移植 magpie `internal/gateway/chattidy.go`（pin `7eb2342`，45139 B）的 `mayMendUsage` + `openAIUsage`（以及 `mag_chat.go` 的 `cUsage.usage()` / `counted()` 里与缓存计数相关的那半截），成为 `chat::may_mend_usage` / `chat::openai_usage`，挂在非流式成功路径上：**把别家的名字再按 OpenAI 的名字说一遍，上游原有字段一个不删**。
+
+| 上游来源 | 它报缓存用的字段 | 旧行为 | 新行为 |
+|---|---|---|---|
+| OpenAI 自己 | `prompt_tokens_details.cached_tokens` | 记账正确 | 原样（预筛直接 `false`，一个字节不读） |
+| DeepSeek | `prompt_cache_hit_tokens` | 记账 0 | 补 `prompt_tokens_details.cached_tokens` |
+| Moonshot | 顶层 `cached_tokens`（与 details 里的一起出现） | 记账 0 | 补 details 里的 `cached_tokens` |
+| Mistral | `num_cached_tokens` | 记账 0 | 补 details 里的 `cached_tokens` |
+| Anthropic 名字的中转 | `cache_read_input_tokens` / `cache_creation_input_tokens` | 记账 0 | 补 `cached_tokens` / `cache_write_tokens`，并把 `prompt_tokens` 补成含缓存的口径 |
+| 任何没有缓存的回复 | —— | 原样 | 原样（`false`） |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs`：`pub fn may_mend_usage(&[u8]) -> bool` + `pub fn openai_usage(&mut Value) -> bool` + 私有 `has_bytes`；11 个单测 |
+| 挂点 | `crates/gw-api/src/relay.rs` 非流式 `UpstreamOutcome::Json` 分支：解析之后、记 ledger 之前；并把 `Wire::Chat` 的**原样返回快速通道**在「usage 被改过」时让开 |
+| 账本 | 只读一处的地方自动受益：`cached_tokens` 现在来自归一后的 `prompt_tokens_details.cached_tokens` |
+| 依赖 | 无新增（纯 `serde_json`；Cargo.toml / Cargo.lock 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 331 → **342**）；clippy 零 warning；`rustfmt --check chat.rs` RC=0 |
+
+**为什么先做「廉价预筛」**：`openai_usage` 要把整个回复解成 `Value` 才能看 `usage`，而标准 OpenAI 回复（绝大多数流量）都是自己名字。上游用 `mayMendUsage` 在**字节层**先看一眼：没有 `"usage"` 就直接否决；有 `"usage"` 但只有 OpenAI 自己名字也否决。本地照搬同样的两层判据，因此正常回复一个字节都不解析、一个字节都不改。
+
+**为什么保留上游原字段**：`openai_usage` 只**加** OpenAI 的名字，不删 DeepSeek/Mistral/Anthropic 的那些。上游也是这么做的（`m` 是 `map[string]json.RawMessage`，只覆盖 `prompt_tokens_details` / `prompt_tokens` / `total_tokens` 三个键）。这样即使某个客户端或某个日志消费者读的是厂商原名，也不会因为本层而看不见。
+
+#### 4.279.2 契约一：`chat::may_mend_usage`
+
+```rust
+pub fn may_mend_usage(body: &[u8]) -> bool
+```
+
+1. 体里没有 `"usage"` 这一段 → `false`（不是 Chat 回复、或回复里没报用量）。
+2. 命中四个「别家缓存名」之一 → `true`：
+   - `"prompt_cache_hit_tokens"`（DeepSeek）
+   - `"num_cached_tokens"`（Mistral、部分中转）
+   - `"cache_read_input_tokens"`（Anthropic 名字）
+   - `"cache_creation_input_tokens"`（Anthropic 名字）
+3. 否则数 `"cached_tokens"` 出现的次数：**大于 1** → `true`（Moonshot 顶层一个 + `prompt_tokens_details` 里一个）。
+4. 其余（只有 OpenAI 自己名字、或根本没缓存字段）→ `false`。
+
+**这是纯字节判断，不做 JSON 解析**：`has_bytes` 用 `windows(needle.len())` 逐窗口比较，与上游 `bodyHasBytes`（`strings.Index` 家族）同义。命中与否只影响「要不要花一次解析」，不影响结果正确性。
+
+**与上游的差异**：上游 `mayMendUsage` 的 `bytes.Count(b, cachedTokensField) > 1` 用的是同一份 `"cached_tokens"` 字面量，本地的计数方式一致；上游没有额外的「已解码判断」，本地也没有。
+
+#### 4.279.3 契约二：`chat::openai_usage`
+
+```rust
+pub fn openai_usage(payload: &mut Value) -> bool
+```
+
+1. `payload` 不是对象、或没有 `usage` 对象 → `false`（原样）。
+2. 读出 `prompt_tokens` / `total_tokens`（缺省 0）、`prompt_tokens_details`（是否存在、`cached_tokens`、`cache_write_tokens`）。
+3. **缓存读**：先取 `prompt_tokens_details.cached_tokens`；仍为 0 时按 `prompt_cache_hit_tokens` → 顶层 `cached_tokens` → `num_cached_tokens` 的顺序补（与上游 `counted()` 的循环顺序一致）。
+4. **缓存写**：先取 `prompt_tokens_details.cache_write_tokens`。
+5. 读与写**都还是 0** 时，才退到 Anthropic 的两个名字：`cache_read_input_tokens` / `cache_creation_input_tokens`，并判 `whole = prompt_tokens >= 读 + 写`。Anthropic 的 `prompt_tokens` 只是**未命中**的那部分，所以 `whole` 为假时要补成 `prompt_tokens + 读 + 写`；`whole` 为真说明这个中转已经按 OpenAI 口径报了，`prompt_tokens` 原样。
+6. 读与写都为 0（没有任何缓存信息）→ `false`。
+7. **已经是 OpenAI 名字说清** → `false`：`prompt_tokens_details` 本来就有、`cached_tokens` 与 `cache_write_tokens` 都等于算出来的值、且 `prompt_tokens` 不用改。这是幂等闸门 —— 跑第二次一定 `false`。
+8. 否则就地改三处：写 `prompt_tokens_details`（原 details 里的其它键**保留**，`cached_tokens` 覆盖；`cache_write_tokens` 在「原来有这个键」或「值 > 0」时写）；`prompt_tokens` 与算出来的不同时改它、并在 `total_tokens` 原本存在时按差值同步；返回 `true`。
+
+**`prompt_tokens_details` 不是对象怎么办**：上游解 `m["prompt_tokens_details"]` 失败或得到 `nil` 时用一张空表继续 —— 也就是**整块换掉**。本地同样：只有 `Some(Value::Object)` 才当成要保留的底，其它（字符串、数组、`null`、缺失）一律从空表重建。测试 `openai_usage_replaces_a_non_object_prompt_tokens_details_with_a_fresh_one` 钉住。
+
+**`cache_write_tokens` 的写入条件**：上游是 `if _, had := details["cache_write_tokens"]; had || u.CacheWrite > 0`。本地同义：原来有这个键就写（哪怕值是 0），或者算出来大于 0 才写。这样「本来就在报 0 写」的回复不会被本地悄悄删掉一个键。
+
+**`total_tokens` 只在原本存在时改**：上游 `if _, had := m["total_tokens"]; had`。本地同义。缺 `total_tokens` 的回复不会凭空多出一个 —— 那属于上游该报的字段。
+
+#### 4.279.4 与同族函数关系表
+
+| 函数 | 位置 | 分工 |
+|---|---|---|
+| `chat::usage_num`（早于本节） | 库内通用 | 按优先级从 usage 里取一个数，不改任何东西 |
+| `structured_output`（§4.276） | Chat **请求** | 改 `response_format` 的形状 |
+| `std_base64_inputs`（§4.275） | Chat **请求** | 改内联图片的 base64 写法 |
+| `nameless_calls_out`（§4.274） | Chat **请求** | 删无名的工具调用 |
+| **`may_mend_usage`（本节）** | Chat **回复** | 字节层预筛：值不值得解析 |
+| **`openai_usage`（本节）** | Chat **回复** | 改 `usage`：补齐 OpenAI 名字 |
+| `responses::response_from_chat` / `gemini::response_from_chat` / `completions::response_from_chat` | 出口编码 | 从 Chat 形状读 `usage`，因此**自动**受益于本节 |
+
+**与 §4.276–§4.278 的接续**：那三节都在**请求侧**（`normalize_wire_payload` 的 Chat 分支、Gemini 入口、Responses 入口），本节是**第一处动回复体**的移植。它不改请求，因此不与那串 28 次调用冲突；它改的是回复的 `usage` 字段。
+
+**为什么放在 `relay_any` 而不是各个 `response_from_chat`**：`response_from_chat` 只在**需要重编码**时才跑；`Wire::Chat` 在无脱敏、无 AntML 救回、无 Bun 钩子时走**原样返回上游字节**的快速通道（§4.237 一类性能路径），根本不会进编码器。若把归一塞进编码器，Chat 客户端就永远看不到 OpenAI 名字。所以本层放在解析之后、快速通道判断之前。
+
+#### 4.279.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 先字节预筛再解析 | `may_mend_usage(&body)` 为真才 `openai_usage` | 标准 OpenAI 回复零开销；与上游 `chatTidy.needs` 同构 |
+| 只加不删 | 厂商原字段保留 | 上游同；避免打断读原名的消费者 |
+| 读的四级回退 | details → `prompt_cache_hit_tokens` → 顶层 `cached_tokens` → `num_cached_tokens` | 与上游 `counted()` 的顺序一致 |
+| Anthropic 名字只作最后回退 | 读写都不是 0 时不看 Anthropic 的键 | 上游同：先信 OpenAI 口径，再信自家别名 |
+| `whole` 判定 | `prompt_tokens >= 读 + 写` | Anthropic 的 `prompt_tokens` 不含缓存；中转若已按 OpenAI 口径报过，这个不等式成立 |
+| 幂等 | 已等价 → `false` | 让「无其它改动」的路径仍可走原样返回 |
+| `prompt_tokens_details` 非对象则重建 | 只认 `Value::Object` | 与上游解码失败后退空表同义 |
+| `total_tokens` 只在原本存在时改 | `contains_key` 判断 | 不凭空造上游没报的字段 |
+| `has_bytes` 用 `windows` | 逐窗口比较 | 与上游 `strings.Index` 同义，且不引入新依赖（`gw-protocol` 只有 `serde_json`/`bytes`/`futures-util`/`sha2`） |
+
+#### 4.279.6 接入点与出口分发
+
+`crates/gw-api/src/relay.rs` 的非流式 `UpstreamOutcome::Json` 分支：
+
+```rust
+                let mut parsed_opt = serde_json::from_slice::<Value>(&body).ok();
+                // §4.279：DeepSeek / Moonshot / Mistral / Anthropic 名字报的缓存计数先按 OpenAI
+                // 的名字说一遍，账本与客户端（只读 prompt_tokens_details.cached_tokens）才看得见。
+                let mut usage_mended = false;
+                if chat::may_mend_usage(&body) {
+                    if let Some(v) = parsed_opt.as_mut() {
+                        usage_mended = chat::openai_usage(v);
+                    }
+                }
+```
+
+账本随后读的就是**已归一**的 `parsed_opt`（L1883–1898 那段 `prompt_tokens` / `completion_tokens` / `prompt_tokens_details.cached_tokens` / `total_tokens`），无需另改读取逻辑。
+
+返回时的快速通道让开一格：
+
+```rust
+                let final_bytes = if wire == Wire::Chat
+                    && mask_map.is_none()
+                    && !rescued_antml
+                    && !bun_modified
+                    && !usage_mended
+                {
+                    body
+                } else if let Some(mut chat_val) = normalized_opt {
+                    ...
+```
+
+**为什么快速通道必须让开**：那条通道是「上游字节原样转发」，一旦 `usage` 被本地改过，原样转发就会把**没改的**字节送给客户端 —— 账本看见了缓存、客户端看不见，等于只修了一半。`usage_mended` 为假时行为与旧路径**逐字节相同**。
+
+**覆盖范围**：所有走 `relay_any` 非流式成功的请求（`chat_completions`、`global_chat`、`responses`、`messages`、`legacy_completions`、`gemini` 等）。这些请求的回复都是 Chat 形状（非 Chat 协议由 `encode_nonstream_response` 从 Chat 形状翻出去，因此同样受益）。
+
+**不覆盖**：流式（`UpstreamOutcome::Stream`）—— 见 .8；`relay_passthrough*` 原样转发 —— 与前几节同边界。
+
+#### 4.279.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0
+cargo test --workspace                                         RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 342（331 + 11），0 failed
+cargo clippy -p gw-protocol -p gw-api --all-targets             clean（may_mend_usage / openai_usage / has_bytes 零命中）
+rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs crates/gw-protocol/src/responses.rs   FMT=0
+```
+
+11 个单测（全在 `chat.rs` 的 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `may_mend_usage_reads_only_bodies_with_non_openai_cache_names` | 四个别家名字各命中；`cached_tokens` 出现两次命中；只有 OpenAI 名字 / 无 `usage` / 单个 `cached_tokens` 都不命中 |
+| `openai_usage_tells_deepseek_cache_hit_tokens_in_openai_names` | `prompt_cache_hit_tokens` → details 的 `cached_tokens`，`prompt_tokens`/`total_tokens` 不动，原字段保留，`id` 不动 |
+| `openai_usage_tells_moonshot_top_level_cached_tokens_in_openai_names` | 顶层 `cached_tokens`（details 里是 0）→ details 改 4；顶层值也保留；不造 `cache_write_tokens` |
+| `openai_usage_tells_mistral_num_cached_tokens_in_openai_names` | `num_cached_tokens` → details 的 `cached_tokens` |
+| `openai_usage_makes_anthropic_names_whole_and_writes_cache_write_tokens` | `prompt_tokens:5` + 读 100 + 写 20 → `prompt_tokens:125`、`total_tokens:130→250`、details 两个键都写 |
+| `openai_usage_keeps_prompt_tokens_when_anthropic_usage_is_already_whole` | `prompt_tokens:200` ≥ 100+20 → 不改 `prompt_tokens`；无 `total_tokens` 就不造 |
+| `openai_usage_leaves_openai_names_and_cacheless_usage_alone` | 已规范 → `false` 逐字节不变；无缓存 → `false`；无 `usage` → `false`；Anthropic 名与 details 一致 → `false` |
+| `openai_usage_leaves_non_object_usage_and_bodies_alone` | 字符串体 / 数组体 / `usage:"n/a"` / `usage:null` / `usage:[1]` 全 `false` |
+| `openai_usage_keeps_every_other_usage_field_and_existing_details` | `completion_tokens_details.reasoning_tokens`、`credit`、`prompt_cache_hit_tokens` 保留；details 里的 `audio_tokens` 与新的 `cached_tokens` 并存 |
+| `openai_usage_replaces_a_non_object_prompt_tokens_details_with_a_fresh_one` | `prompt_tokens_details:"n/a"` → 重建成只含 `cached_tokens` 的对象 |
+| `openai_usage_writes_cache_write_tokens_when_the_details_already_had_the_key` | details 里已有 `cache_write_tokens:0` → 改成算出来的值（保留这个键） |
+
+改动文件清单（2 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/chat.rs` | LF | **355861 → 368315 B / 9029 → 9341 行**：新增 `has_bytes` + `may_mend_usage` + `openai_usage`（插在 `structured_output` 之后、`mod tests` 之前）+ 11 测；已 rustfmt |
+| `crates/gw-api/src/relay.rs` | LF | **123545 → 124149 B / 2702 → 2715 行**：`UpstreamOutcome::Json` 分支解析后加 6 行预筛与归一；快速通道条件加 `&& !usage_mended` |
+
+#### 4.279.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（五条）：
+
+1. **OpenAI 自己名字的回复逐字节不变**：`may_mend_usage` 返回假，连 JSON 都不解析，`body` 原样返回（快速通道照旧命中）。
+2. **没有 `usage` / `usage` 不是对象 / 回复不是对象 → 原样**：`openai_usage` 三个早退，`usage_mended` 保持假。
+3. **已归一的回复不动**：第 7 步的等价判定让第二次调用返回 `false`，不会重复改 `total_tokens`。
+4. **没有缓存信息的回复不动**：读写都是 0 时 `false`，不会凭空写一个 `cached_tokens: 0`。
+5. **请求侧一个字节不改**：本节只在回复侧，`normalize_wire_payload` 的 28 次调用与 §4.276 的顺序完全不变。
+
+**已知取舍**（五项）：
+
+- **流式回复不归一**：`Wire::Chat` 的流式在无脱敏时走**零拷贝透传**（`make_encoder` 返回 `None`），根本不解析事件；要改就得给 Chat 造一个「usage 修补编码器」，那会把所有 Chat 流从零拷贝变成逐事件解析 —— 代价远大于收益。`chatTidy.line` 上游是在流式行上做同样的事，本地留待将来真有需求时再开。**因此流式请求的账本缓存计数仍是 0**（与今天一致，不是回归）。
+- **`credit` / `quota` / `magpie_deferred` / `magpie_estimated` / `magpie_cache_unknown` 不移植**：这些是 magpie 自家计费与插件层的字段（`cUsage` 里的 `Credit *float64` 等），本地没有对应概念；它们在回复里即使出现也被**原样保留**（因为本节只写三处），不会丢。
+- **`reasoning_tokens` 不归一**：上游 `Usage.chat()` 会同时写 `completion_tokens_details.reasoning_tokens`；本地不写 —— 那属于「把上游字段重排成标准形状」，与「补缓存名字」是两件事，且 `reasoning` 全族历史上已否决（见各节 .8）。注意上游把 `ReasoningTokens` 从顶层搬到 details 是**有损**的，本地不动它们反而更保守。
+- **`streamed` / `promptCount` 不移植**：上游 `cUsage.streamed(p *promptCount)` 处理「流里多个 chunk 都报 prompt_tokens」的去重；本地流式不解析，没有这个场景。
+- **`prompt_tokens` 的 `whole` 口径可能与个别中转不符**：`whole = prompt_tokens >= 读 + 写` 是从 Anthropic 口径推出来的充分条件。若某个中转既用 Anthropic 的名字、又已经按 OpenAI 口径把缓存算进了 `prompt_tokens`，本地会判 `whole` 为真、不改 `prompt_tokens` —— 那正是对的。若某个中转用 Anthropic 名字但报的数字连读写都包不住（`prompt_tokens < 读+写`），本地按 Anthropic 口径补成 `prompt_tokens + 读 + 写`；这与上游 `counted()` 的判断完全一致。
+
+与最近几节的接续：§4.276 修请求的 `response_format` 形状、§4.277 把 Responses 的 `text.format` 翻成 Chat 的 `response_format`、§4.278 把 Responses 的 `agent_message` 读成用户回合 —— 三节都在**入口/请求侧**；本节是这一串里第一处动**回复体**的移植，把「缓存命中在别家叫什么」这件事统一成 OpenAI 的名字，让账本与客户端都能看见。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
