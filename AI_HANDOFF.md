@@ -36412,6 +36412,218 @@ rustfmt --edition 2021 --check crates/gw-runtime/src/bodyroom.rs  FMT=0
 
 与最近几节的接续：§4.262–§4.268 都在 `normalize_wire_payload` 的请求体改写链上（工具形状、schema 关键字、厂商门控），本节是**测试稳定性**，与请求路径无关；它唯一的目的是让 tag 的 CI 不再需要人工重跑。
 
+### 4.270 magpie kimi_schema 的 kimiToolRefTypes 给工具 $ref 链末端补 type（chat::kimi_tool_ref_types）—— Kimi 展开引用后不再「无终止条件的无限递归」
+
+#### 4.270.1 本轮范围与结论
+
+Kimi / Moonshot 的校验器**展开** `$ref` 再校验展开后的形状。展开目标没有 `type` 时整轮回 400：
+
+```text
+not a valid moonshot flavored json schema: At path 'properties.b':
+detected infinite recursion without termination condition
+```
+
+（#3205）同一个 schema 内联进去就收。触发面很宽：Codex 的 zod 工具会给 `$defs` 下带 `properties` / `enum` 的 def 写上 `type`，但 `oneOf` / `allOf` 组成的 def 一个类型都不说，`properties.x.$ref` 一引用就炸。
+
+本轮把 magpie `internal/gateway/kimi_schema.go`（pin `7eb2342`，18612 B）后半的 `kimiToolRefTypes` / `collectRefTargets` / `walkSchema` / `refTarget` / `untypedForKimi` / `kimiSchemaType` / `schemaTypes` 移植成 `chat::kimi_tool_ref_types`（`keywordType` 复用 §4.268 已有的那份）。
+
+| 场景 | 旧行为 | 新行为 |
+|---|---|---|
+| `$ref` 链末端是 `oneOf:[object,string]` | 原样（Kimi 400） | 末端补 `"type":["string","object"]` |
+| 末端已有 `type` | 原样 | 原样（一个字节不动） |
+| 末端是 `anyOf` | 原样 | 原样（分支各自带类型，Kimi 认） |
+| 末端是空 `{}` | 原样 | 原样（空 schema 本来就表示任意） |
+| 末端只有 `$ref` + `description` / `title` / `default` / `examples` / `$comment` | 原样 | 原样（这层自己什么都没说） |
+| 末端只有 `description` | 原样（Kimi 400） | 补全部七种类型（Kimi 当 any） |
+| 末端是 `enum: ["text","icon"]` | 原样 | 补 `"type":"string"` |
+| 末端是 `enum: [1, 2.5, null]` | 原样 | 补 `"type":["number","null"]` |
+| 三层 `$ref` 链 | 原样 | **只有末端**拿 `type`，前两层仍只有 `$ref` |
+| 链断 / 指到不存在的 def / 互指成环 | 原样 | 原样（整条放弃） |
+| `$ref` 指到文档外（`https://…`） | 原样 | 原样（不跟出去） |
+| 同一位置被两条链说到 | 原样 | 只写一次（第一个赢） |
+| 没有 `tools` / `tools` 不是数组 / 没有 `$ref` | 原样 | 原样（`false`） |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs`：`pub fn kimi_tool_ref_types(&mut Value) -> bool` + 14 个私有辅助函数 + 16 个单测 |
+| 挂点 | `crates/gw-api/src/relay.rs` 的 `normalize_wire_payload`：`Wire::Chat` 分支最末，§4.268 `kimi_tool_enum_types` 块之后 |
+| 依赖 | 无新增（纯 `serde_json` + `std::collections`，`Cargo.toml` / `Cargo.lock` 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 246 → **262**）；clippy 零 warning；`rustfmt --check chat.rs` RC=0 |
+
+**为什么 `type` 只能写在链末端**：写在带 `$ref` 的那一层，Kimi 也拒 —— `when using $ref, type should be defined in the referenced schema instead of the parent schema`。所以本函数只往**链末端**写，引用者（`properties.x` 那个只有 `$ref` 的对象）一个字节都不动。
+
+#### 4.270.2 契约一：找引用位置 `walk_ref_paths` 与解析链 `ref_target` / `ref_chain_end`
+
+```rust
+fn walk_ref_paths(node: &Value, path: &mut Vec<String>, out: &mut Vec<Vec<String>>)
+```
+
+- `Value::Array(a)`：对每个下标 `i` push `i.to_string()`，递归，再 pop；
+- `Value::Object(m)`：**先看自己**有没有 `$ref`（字符串）→ 把当前 `path` 克隆进 `out`；然后走 `SUBSCHEMA_MAP_KEYS`（`properties` / `patternProperties` / `$defs` / `definitions` / `dependentSchemas`）：`path.push(键名)`，`values_mut` 逐个 push 子键名再递归、两层 pop；最后走 `SUBSCHEMA_KEYS`（16 个）：对象 push 键名递归、数组 push 键名 + 下标递归。
+- **踩坑**：首版遍历 `SUBSCHEMA_MAP_KEYS` 时漏了 push 键名（`$defs` 那一层），路径变成 `["__schema0"]` 而不是 `["$defs","__schema0"]`，`node_at` 找不到节点，10 个测试一起挂。诊断时临时加了个打印 `REFS` / `HOLDER` / `CHAIN` / `INS` 的调试测试，看到 `REFS = [["mode"]]` 立刻定位，之后把该调试测试删掉。
+
+```rust
+fn ref_target(root: &Value, r: &str) -> Option<(Value, Vec<String>)>
+```
+
+只认本地指针：`#` 是整份文档；`#/...` 逐 token 向下；token 先 `~1` → `/`、`~0` → `~`，再 `percent_decode`（`%XX` 解字节，非法转义原样，`String::from_utf8` 失败则回原串）。其它形态（`https://…`、`file:`）一律 `None`，即**不跟出文档**。返回的是 `(克隆值, 路径)` —— 上游只读所以不带路径，本地要在 `Value` 层写回，必须记路径。
+
+```rust
+fn ref_chain_end(root: &Value, first: &str) -> Option<(Value, Vec<String>)>
+```
+
+沿 `$ref` 走，**最多 16 步**（与上游一致）；任一步 `ref_target` 返回 `None` 就整条放弃；末端如果自己也是 `$ref` 就继续（不写 `type` 到中间层）；走满 16 步还在指 → `None`（成环的典型形态）。
+
+#### 4.270.3 契约二：末端要不要补 `untyped_for_kimi`、补什么 `kimi_schema_type`
+
+```rust
+fn untyped_for_kimi(s: &Value) -> bool
+```
+
+返回 `false`（**不动**）的四类：
+
+1. 有 `type` 键（任何值，包括 `null`）—— 客户端说过了；
+2. 有 `anyOf` —— 分支各自带类型，Kimi 展开后能逐个看到；
+3. 空对象 `{}` —— 「什么约束都没有」本来就是这个意思；
+4. 除了 `$ref` 加 notes（`description` / `title` / `default` / `examples` / `$comment`）之外没有别的键 —— 这层自己什么都没说，补 `type` 反而会和下一层冲突（而且它是链中间那层，写了会被 Kimi 拒）。
+
+```rust
+fn kimi_schema_type(root: &Value, s: &Value) -> Option<Value>
+```
+
+按序：
+
+1. `keyword_type_of(s)` 是 `Some(k @ ("object" | "array"))` → 直接 `k`。**理由**（#3867）：带 `items` 的节点通常是个数组，光看 `enum` 里的字符串值会误判成 `"string"`；
+2. `enum` 是数组 → `enum_type(那批值)`（§4.268 那份）；
+3. `const` 有值 → `enum_type(&[单值])`；
+4. 否则 `schema_types(root, s, 0)` 得到类型集，按 `["string","number","integer","boolean","object","array","null"]` 的**固定顺序**筛出已知类型名；同时有 `integer` 与 `number` 时删掉 `integer`（integer 是 number 的子集）；0 个 → **七种全写**（Kimi 把「七种都行」读成 any）；1 个 → `Value::String`；多个 → `Value::Array`。
+
+```rust
+fn schema_types(root: &Value, s: &Value, depth: usize) -> HashSet<&'static str>
+```
+
+- `depth > 16` 或非对象 → 空集；
+- 自己就有 `type`（字符串或数组）→ 收集后**直接返回**，不再往里看；
+- 有 `$ref` → 递归目标合并；
+- `enum` / `const` → 每个值映射类型（`String`→string、`Bool`→boolean、`Null`→null、`Number` 看 `is_f64()` 分 number / integer、`Array`→array、`Object`→object）；
+- `oneOf` / `anyOf` / `allOf`：逐分支递归；**非 `allOf` 出现空分支就返回空集**（「说不上来」比说错好，`allOf` 是交集，可以只留说话的那几支）；
+- 最后看 `keyword_type_of(s)`，有就并入。与上游的收尾一致。
+
+#### 4.270.4 与同族 schema 改写函数的关系
+
+| 函数 | 顺序 | 分工 |
+|---|---|---|
+| `shape_tools`（§4.242） | 在前 | 把平铺工具折成 `{"type":"function","function":{…}}`；本条三形状都试，所以排前后都行，但排在后能少走一遍错误形状 |
+| `object_roots`（§4.262） | 在前 | 折根 union；折出来的 object 可能没有 `required`，由 §4.263 补 |
+| `tools_required_filled`（§4.263） | 在前 | 给每个 object 节点补 `required: []`；与本条的 `type` 不重叠 |
+| `deepseek_pattern_nulls`（§4.266）/ `grok_pattern_escapes`（§4.267） | 在前 | 都改 `pattern`；本条不改 `pattern` |
+| **`kimi_tool_enum_types`（§4.268）** | **在前** | 给「有 `enum`/`const` 但没 `type`」的节点补 `type`；与上游同样的先后 —— 先补完枚举类型，再看 `$ref` 链末端，这样末端若是 `enum` 已经被 §4.268 填过 `type`，本条的 `untyped_for_kimi` 会直接判 `false` 跳过（不会写出两种类型） |
+| **`kimi_tool_ref_types`（本节）** | 最末 | 只动 `$ref` 链末端 |
+| `kimiLockedSampling`（未移植） | — | 上游同一文件里的另一件事：`kimi-k2.5+` / `k3*` / `kimi-for-coding` 拒 `temperature` / `top_p`，见 §4.270.8 |
+
+与 §4.268 的接续不是重复劳动：§4.268 处理「节点自己有 `enum` 却没有 `type`」，本条处理「节点自己只有 `$ref`，指向的 def 没有 `type`」——两者可以同时出现在同一个 schema 里（`kinds.items` 是前者，`properties.x` 是后者）。
+
+#### 4.270.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 只写链末端 | `ref_chain_end` 走到头再写 | Kimi 拒 `$ref` 旁边的 `type` |
+| 本地指针才跟 | `ref_target` 只认 `#` / `#/…` | 出文档的引用拿不到、也不该猜 |
+| 最多 16 步 | `ref_chain_end` 的计数上限 | 成环时必然终止；与上游一致 |
+| 空集写七种 | `kimi_schema_type` 的第 4 步 | Kimi 把七种全列读成 any，与「什么都没说」等价 |
+| integer 让位 number | 同时存在时删 integer | integer ⊂ number，写两个是噪音 |
+| 类型顺序固定 | 按七种名的常量顺序输出 | 输出稳定，测试可比；也便于缓存前缀 |
+| 一次只写一遍 | `ref_type_inserts` 里同位置去重 | 两条链指到同一个 def 时不写两遍 |
+
+#### 4.270.6 接入点与出口分发
+
+`crates/gw-api/src/relay.rs` 的 `normalize_wire_payload` 的 `Wire::Chat` 分支最末：
+
+```rust
+if asked_model.as_deref().is_some_and(chat::kimi_model)
+    && chat::kimi_tool_enum_types(&mut v)
+{
+    tracing::info!("已给 Chat 请求里只有 enum/const 的 Kimi 工具 schema 补上 type（§4.268）");
+}
+// §4.270：Kimi 的校验器展开 $ref 后若目标没有 type，整轮回 "not a valid moonshot
+// flavored json schema ... detected infinite recursion without termination condition"
+// （#3205）。这里沿每条 $ref 链走到末端，给什么都没说的末端补上它能说的类型；
+// type 只写在末端（写在 $ref 旁边 Kimi 也拒）。没有 tools 或没有 $ref 的请求逐字节不动。
+if asked_model.as_deref().is_some_and(chat::kimi_model)
+    && chat::kimi_tool_ref_types(&mut v)
+{
+    tracing::info!("已给 Chat 请求里 Kimi 工具 $ref 链末端无 type 的 schema 补上 type（§4.270）");
+}
+Ok(v)
+```
+
+**为什么必须在这一层**：`relay_any` 后面有一段重编码（插 `model`、`extra_body_for`），但 `cap_body` 缓存命中会**绕过**那段重编码；若只在重编码处补，命中缓存的请求就漏了。`normalize_wire_payload` 在任何缓存/重编码之前对 `Value` 生效。
+
+**覆盖范围**：`relay_any` 消费的 Chat 入口 —— `chat_completions`、`global_chat`、`responses`、`messages`、`legacy_completions`、`gemini` 等，凡经 `normalize_wire_payload(Wire::Chat, …)` 的请求都被这一层覆盖。**不经过** `normalize_wire_payload` 的原样转发路径（`relay_passthrough_core` 及其 `passthrough_for_group` 等）不享受本条 —— 与前面各节同样的边界。
+
+出口侧不需要改动：只是请求体在 `Value` 层被改，后面照旧选号、转发、编码。
+
+#### 4.270.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0
+cargo test --workspace                                         RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 262（246 + 16），0 failed
+cargo test -p gw-protocol                                      262 passed / 0 failed
+cargo clippy -p gw-protocol -p gw-api --all-targets             CLIPPY_DONE（新代码零 warning）
+rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
+```
+
+16 个单测（追加在 `mod tests` 末尾，`zod_body(def)` 辅助函数构造 Codex 形状的 `$defs.__schema0` + `properties.mode.$ref`）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_union_def_a_ref_reaches_gets_its_type_for_kimi` | `oneOf:[object,string]` → `["string","object"]`；再跑 false 不变 |
+| `a_def_that_already_says_its_type_is_left_alone_for_kimi` | 末端有 `type` → false 不变 |
+| `an_any_of_target_and_an_empty_object_are_left_alone_for_kimi` | `anyOf` 与 `{}` 都跳过 |
+| `the_type_goes_to_the_end_of_a_ref_chain_for_kimi` | 三层链只有末端拿 `type`，前两层仍只有 `$ref` |
+| `a_chain_that_ends_at_nothing_or_never_ends_writes_nothing_for_kimi` | 缺 def / 互指成环 → false 不变 |
+| `a_target_that_is_only_a_ref_plus_notes_is_left_alone_for_kimi` | `$ref` + `description` → 不写 |
+| `a_target_with_no_saying_gets_every_type_for_kimi` | 只有 `description` → 七种全写 |
+| `an_enum_target_takes_the_type_its_values_share_for_kimi` | `["text","icon"]`→string；`[1,2.5,null]`→`["number","null"]`；`["a",1]`→不写 |
+| `an_all_of_target_keeps_only_the_branches_that_say_something_for_kimi` | `allOf` 里空分支被忽略，其余合并 |
+| `a_ref_below_a_nested_schema_keyword_is_reached_for_kimi` | `items.$ref` → array；`allOf[0].$ref` → integer |
+| `escaped_pointer_tokens_are_decoded_for_kimi` | `#/$defs/a~1b` → `$defs["a/b"]` |
+| `a_ref_outside_the_document_is_not_followed_for_kimi` | `https://…` 不跟 |
+| `every_schema_shape_gets_its_ref_targets_typed_for_kimi` | 平铺 `parameters` / `input_schema` / `function.parameters` 三形状都覆盖 |
+| `bodies_without_tools_are_left_alone_for_kimi_refs` | 无 tools / `tools:"none"` / 数组体 / `tools:[]` / 有 tools 但无 `$ref` 全 false |
+| `other_fields_of_a_ref_target_survive_for_kimi` | `description` / `title` / `oneOf` 留着；引用者的 `$ref` 不动 |
+| `a_position_said_twice_is_written_once_for_kimi` | 两条链指到同一个 def 时只写一次 |
+
+改动文件清单（2 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/chat.rs` | LF | **245860 B → 271769 B**：在 `keyword_type` 之后新增 `kimi_tool_ref_types` + `node_at` / `node_at_mut` / `child` / `child_mut` / `ref_type_inserts` / `walk_ref_paths` / `ref_chain_end` / `ref_target` / `percent_decode` / `untyped_for_kimi` / `kimi_schema_type` / `schema_types` / `keyword_type_of` / `known_type` + 16 测；已 rustfmt |
+| `crates/gw-api/src/relay.rs` | LF | **118080 B → 118860 B**：`normalize_wire_payload` Chat 分支最末加 5 行中文注释 + `kimi_tool_ref_types` 调用 |
+
+#### 4.270.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（六条）：
+
+1. **末端已有 `type` 不动**：`untyped_for_kimi` 第一句就返回 `false`，一个字节不写。
+2. **`anyOf` / 空 `{}` / 只有 `$ref`+notes 的末端不动**：三种都由 `untyped_for_kimi` 挡掉；空集情形下也不写。
+3. **没有 `$ref` 的请求不动**：`walk_ref_paths` 收集到空，`ref_type_inserts` 返回空，函数返回 `false`。
+4. **非对象体 / 非数组 `tools` 不动**：`as_object_mut()` 与 `Value::Array` 匹配失败即返回 `false`。
+5. **引用者一个字节不动**：写回只发生在链末端那个节点上（`node_at_mut` 走的是 `ref_target` 给的路径），`properties.x` 那份 `$ref` 原样留着。
+6. **同轮不互相覆盖**：§4.268 先把「自己有 `enum` 没 `type`」的节点填好，本条到时 `untyped_for_kimi` 已判 `false`，不会写出第二种类型；§4.263 补的 `required` 与本条的 `type` 是不同键。
+
+**已知取舍**（五项）：
+
+- **无条件补，不等被拒**：上游是「先照原样发、被拒后 `markUnfit` 才补」。本地没有 unfit 记忆层，取无条件分支。代价是「不挑剔的上游也会收到多出来的 `type`」—— 但这些 `type` 都是从 schema 自己说的东西推出来的（`keywordType`、`enum` 值、分支类型），对任何校验器都是同一含义；只有「七种全写」这一种是宽松化（Kimi 当 any，别的校验器当联合类型，同样收）。
+- **门控比上游宽**：上游 `isKimi` 看 host（`api.moonshot.ai` / `.cn` / `api.kimi.com` / `api.kimi.ai`）或 `VendorPreset` 前缀；本地按模型名 `contains("kimi") || contains("moonshot")`，因为 `Group` 配置没有 host 层。好处是经中继的 Kimi 也被覆盖，坏处是「模型名带 kimi 但后端不是 Kimi」时也补 `type` —— 由于补的是从 schema 自身推出的类型，对别的后端基本无害。
+- **`kimiLockedSampling` 未移植**：同一文件里上游还有一条 —— `kimi-k2.5` 及以上、`k3*`、`kimi-for-coding` 这几个模型拒 `temperature` 与 `top_p`（要按模型版本号解析，`kimiLockedSamplingModel` / `leadingInt`）。那是**行为改动**（删采样参数会改变输出分布），与本节「从 schema 推出它自己说的类型」性质不同，留作单独一节。
+- **类型顺序固定**：输出按 `["string","number","integer","boolean","object","array","null"]` 顺序，不保留原 schema 里的出现顺序。好处是稳定可比；坏处是与上游字节级写回的顺序可能不同 —— 但两边都只是 JSON 值，顺序不影响语义。
+- **只覆盖 `normalize_wire_payload` 的 Chat 分支**：`relay_passthrough*` 原样转发路径不改 body。真要走原样转发又遇到 Kimi 这种上游，需要单独在 passthrough 层加钩子（不在本轮）。
+
+与最近几节的接续：§4.242 归一 tool 形状、§4.260 删 `strict: false`、§4.261 补历史 stub、§4.262 折根 union、§4.263 补空 `required`、§4.266 修 DeepSeek 的 token 字段与 `pattern` 空字符、§4.267 修 Grok 的字符类转义、**§4.268 给 Kimi 的纯枚举节点补 `type`**、本节给 Kimi 的 `$ref` 链末端补 `type` —— 九节都在同一份 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律，让各家严格上游的 schema 校验都能过。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
