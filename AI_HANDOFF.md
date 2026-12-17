@@ -36808,6 +36808,253 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
 
 与最近几节的接续：§4.268 管「只有 enum/const 的 Kimi 工具 schema 补 type」、§4.270 管「`$ref` 链末端补 type」、本节管「删 Kimi 锁死的采样参数」—— 三节都出自 magpie 的 `kimi_schema.go`，都在 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律。前两节是**语义等价**的 schema 修补，本节与 §4.264 一样是真正的行为改动，已在上方写明。
 
+### 4.272 magpie gemini_schema 的 geminiToolTypes 给 Gemini 工具 schema 补 type 并剔掉 Vertex 装不下的形状（chat::gemini_tool_types）
+
+#### 4.272.1 本轮范围与结论
+
+Vertex AI 把函数声明里的 `parameters` 当成自己的 `Schema` 对象，`type` 是**必填**字段。一个 schema 缺它，整轮请求被拒 —— 那个工具根本不会被调用也一样：
+
+```text
+400 Unable to submit request because `mcp__cua-driver__drag`
+    functionDeclaration `parameters.target` schema didn't specify
+    the schema type field.
+```
+
+（Discord 上的 kthink：dsh 带 cua-driver 的 MCP 工具，Command Code 的 `google/gemini-3.8-flash` 由它的网关在 Vertex 上服务。）凡把 Chat / Responses / Messages 的请求体中继给 Vertex 的（插件的网关、路由器、反代）都会把 schema 转成 Vertex 的形状，缺 `type` 的节点原样缺着 —— 所以这条按**模型名**门控，不看上游是谁。
+
+本轮把 magpie `internal/gateway/gemini_schema.go`（pin `7eb2342`，11714 B）的 `geminiToolTypes` / `geminiTypes` / `collectGeminiUntyped` / `geminiSchemaType` / `geminiSchemaShapes` / `schemaNeedsShape` / `shapeSchema` / `geminiNamed` 移植成 `chat::gemini_tool_types`（复用既有的 `keyword_type_of` / `enum_values` / `values_type` / `schema_types` / `node_at_mut`）。
+
+| 场景 | 旧行为 | 新行为 |
+|---|---|---|
+| 根 schema 无 `type` | 原样（Vertex 400） | 补 `"type":"object"` |
+| 属性只有 `description` | 原样 | 补 `"type":"string"` |
+| 属性有 `items` + string `enum` | 原样 | 补 `"type":"array"`（不是 string） |
+| 属性有 `properties` | 原样 | 补 `"type":"object"` |
+| `enum:[1,2,3]` | 原样 | 补 `"type":"integer"` |
+| `enum:[1,2.5]` | 原样 | 补 `"type":"number"`（integer 让位） |
+| `enum:["a", null]` | 原样 | 补 `"type":"string"`（null 不写） |
+| `anyOf:[string,string]` | 原样 | 补 `"type":"string"` |
+| `oneOf:[string,integer]` | 原样 | 原样（多类型留白） |
+| 节点只有 `$ref` / `anyOf` / `oneOf` / `allOf` 且类型说不出来 | 原样 | 原样（不猜） |
+| `default: 3` 而别的不说 | 原样 | 补 `"type":"integer"`（跟 default 走） |
+| 属性写 `true`（布尔 schema） | 原样（Vertex 拒） | 变成 `{}` 再补 `"type":"string"` |
+| 属性写 `false` | 原样 | 整条删掉 |
+| `x-mcp-header` 一类 `x-` 关键字 | 原样（Vertex 拒） | 删掉 |
+| 属性**名**以 `x-` 开头（`x-real`） | 原样 | 原样（不是关键字） |
+| `additionalProperties: false` | 原样 | 原样（「别的都不要」是常用写法） |
+| `not` / `if` 下的子 schema | 原样 | 原样（补类型会把规则反过来） |
+| 全都已有 `type` 的体 | 原样 | 原样（`false`） |
+| 没有 `tools` 数组 / `tools` 不是数组 | 原样 | 原样（`false`） |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs`：`pub fn gemini_tool_types(&mut Value) -> bool` + `pub fn gemini_model(&str) -> bool` + 四组常量表 + 5 个私有辅助函数 + 13 个单测 |
+| 挂点 | `crates/gw-api/src/relay.rs` 的 `normalize_wire_payload`：`Wire::Chat` 分支最末，§4.271 `kimi_locked_sampling` 之后 |
+| 依赖 | 无新增（纯 `serde_json` + `std`，`Cargo.toml` / `Cargo.lock` 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 270 → **283**）；clippy 零 warning；`rustfmt --check chat.rs` RC=0 |
+
+**为什么按模型名而不按上游**：Google 自己的 Gemini API 与 Code Assist 收 `parametersJsonSchema`（整份 JSON Schema，不吃 Vertex 的 `Schema`），Antigravity 收自己那份 cut-down 的 `plainSchema`，两者都不需要这条。但**谁中继到 Vertex** 都会踩，而中继方在本地的配置里只是一个 `base_url` —— 没有厂商 host 层可判。按模型名门控（`gemini-*`）能覆盖全部中继情形，代价是「自建的、其实直连 Google 的 gemini 名字服务端」也会被整形。
+
+#### 4.272.2 契约一：整形 `gemini_needs_shape` / `gemini_shape_schema`
+
+Vertex 的 `Schema` 是 protobuf 消息，装不下两种 JSON Schema 写法：**布尔 schema**（`true` / `false` 当整份 schema）与 **`x-` 前缀的厂商注解**（MCP 的 `x-mcp-header`）。
+
+```rust
+fn gemini_needs_shape(v: &Value, is_schema: bool) -> bool
+```
+
+只在**可能的位置**上判（`is_schema` 为真时）：布尔值 → 需要整形；对象任一键以 `x-` 开头 → 需要整形；然后沿三张表递归。返回 `false` 时调用方**整根跳过**，一个字节不动（`gemini_fix_root` 只在需要时才整形）。这是上游 `schemaNeedsShape` 的「先探一遍、不脏就不改」结构 —— 保证「没有布尔 schema、没有 `x-` 关键字」的请求在整形阶段零改动。
+
+三张表（与补类型那两张**故意不同**）：
+
+| 表 | 长度 | 成员 | 为什么 |
+|---|---|---|---|
+| `GEMINI_SHAPE_MAPS` | 5 | `properties` / `patternProperties` / `$defs` / `definitions` / `dependentSchemas` | 值是「名字 → schema」 |
+| `GEMINI_SHAPE_ONES` | 8 | `items` / `contains` / `propertyNames` / **`not`** / **`if`** / `then` / `else` / `contentSchema` | 值是单个 schema；**`not` 与 `if` 在这里必须走** —— 它们的位置上也可能写布尔 schema，同样装不进 protobuf |
+| `GEMINI_SHAPE_LISTS` | 4 | `anyOf` / `oneOf` / `allOf` / `prefixItems` | 值是 schema 列表 |
+
+```rust
+fn gemini_shape_schema(v: &mut Value) -> bool
+```
+
+返回 `false` 表示「这个位置整个不该留」（调用方删掉它）：
+
+- `Value::Bool(true)` —— 「任何值」→ 替换成 `Value::Object(Map::new())`（空对象），返回 `true`。空 `{}` 之后再走补类型会得到 `"string"`。
+- `Value::Bool(false)` —— 「没有值」→ 返回 `false`，从所在位置删掉。
+- `Value::Object(s)` —— 先删所有 `x-` 开头的**键**（属性名不受影响）；再走 MAPS（子项返回 `false` 就 `remove` 掉那个名字）、ONES（子项返回 `false` 就删掉那个关键字）、LISTS（`while i < a.len()` 逐个判，`true` 则 `i += 1`、`false` 则 `a.remove(i)`）。返回 `true`。
+- 其它（字符串 / 数字 / 数组等）→ `true`，不动。
+
+**`additionalProperties` / `unevaluatedProperties` / `unevaluatedItems` 故意不在任何一张表里**：它们的 `false` 是「别的属性都不要」这个常见意思，每个转换器都懂，删掉反而会放开。同理 `additionalItems` 上游也没列。
+
+**`x-` 是键不是名字**：删的是 `{"type":"string","x-mcp-header":"X-Value"}` 里的 `x-mcp-header`；`properties` 下一个叫 `x-real` 的**属性**一个字节不动（测试钉住）。`starts_with("x-")` 只在 schema 对象自己的键集合上跑，不进 `properties` 的键名。
+
+#### 4.272.3 契约二：补类型 `gemini_collect` / `gemini_schema_type`
+
+```rust
+fn gemini_collect(root: &Value, node: &Value, path: &mut Vec<String>,
+                  is_root: bool, out: &mut Vec<(Vec<String>, Value)>)
+```
+
+**先全收集、再统一写入**（与上游 `collectGeminiUntyped` + `withTypes` 两段式一致）：边算边写会让后面的节点看到被前面改动过的世界，`$ref` 目标尤其会串。
+
+- `Value::Array(a)`：逐下标 push `i.to_string()`，递归（`is_root = false`），pop。
+- `Value::Object(s)`：
+  1. 自己**没有** `type` 键时 → `gemini_schema_type(root, node, is_root)` 非空就 push `(path.clone(), t)`；
+  2. 走 `GEMINI_SHAPE_MAPS`：push 键名 → 每个 `(name, sub)` push name → 递归 → pop → pop；
+  3. 走 `GEMINI_WALK_ONES`（13 个）。
+- 其它 → 什么都不做。
+
+`GEMINI_WALK_ONES`（**13 个，与整形表不同：没有 `not` 与 `if`**）：
+
+`items` / `additionalProperties` / `contains` / `propertyNames` / `then` / `else` / `allOf` / `anyOf` / `oneOf` / `prefixItems` / `unevaluatedProperties` / `unevaluatedItems` / `contentSchema`。
+
+**为什么补类型时不走 `not` / `if`**：给 `not` 的子节点写 `type` 会把规则反过来 —— `not: {"type":"string"}` 原意是「不是字符串」，若在子节点上再叠一层类型判断就自相矛盾；`if` 是条件不是值。上游同样跳过这两个。**父节点自己照常补**（`{"not":{...}}` 这个对象自己还是会被补上 `"string"`）。
+
+```rust
+fn gemini_schema_type(root: &Value, s: &Value, is_root: bool) -> Option<Value>
+```
+
+按序，第一个说得出话的赢：
+
+1. **关键字先于值**：`keyword_type_of(s)` 是 `Some(k @ ("object" | "array"))` → 直接 `k`。
+   - `object` 来自 `properties` / `patternProperties` / `required` / `additionalProperties` 等；`array` 来自 `items` / `prefixItems` 等。
+   - **理由**（#3867）：一个带 `items` 却只有 string `enum` 的节点通常是个数组；只看 `enum` 的值会误判成 `"string"`，送出去后 Antigravity 回 `properties[display].items: field predicate failed: $type == Type.ARRAY`。
+2. **`enum` / `const` 的值**：`enum` 须是数组，或 `const` 存在（`const` 优先，取单值）。`vals` 剔掉所有 `null` 后 `values_type(&rest)` —— 全部同型就是那个类型，混型（非 integer+number）就是 `None` → **不写**。
+3. **`schema_types(root, s, 0)` 的类型集**：`ts.remove("null")`（Vertex 一个节点只有一个类型，nullable 另外说）；同时有 `integer` 与 `number` 时删 `integer`（integer ⊂ number）。只剩一个 → 写它；多于一个 → `None`（「没有哪一个类型是对的」）。
+4. **什么都没说**：
+   - `is_root` → `"object"`（工具参数的最外层永远是个对象）；
+   - 否则节点有 `$ref` / `anyOf` / `oneOf` / `allOf` 任一 → `None`（这些是「让别处决定」的写法，不猜；`$ref` 的目标由它自己那一轮补）；
+   - 否则 `default` 非 null：`Object` → `"object"`、`Array` → `"array"`、标量走 `values_type(&[d])`（数字 → integer / number）。
+5. **兜底**：`"string"`。能装任何东西的那个类型 —— 「什么都没说的节点」按 string 送出去 Vertex 会收。
+
+#### 4.272.4 与同族 schema 改写函数的关系
+
+| 函数 | 顺序 | 分工 |
+|---|---|---|
+| `shape_tools`（§4.242） | 在前 | 把平铺工具折成 `{"type":"function","function":{…}}`；本条三形状都试，所以排前后都行 |
+| `object_roots`（§4.262） | 在前 | 折根 union |
+| `tools_required_filled`（§4.263） | 在前 | 给 object 节点补 `required: []`；与本条的 `type` 不同键 |
+| `deepseek_pattern_nulls`（§4.266）/ `grok_pattern_escapes`（§4.267） | 在前 | 都改 `pattern`；本条不动 `pattern` |
+| `kimi_tool_enum_types`（§4.268） | 在前 | 给「有 `enum`/`const` 但没 `type`」补 `type`；**只补枚举的，且只对 kimi 模型** |
+| `kimi_tool_ref_types`（§4.270） | 在前 | 给 Kimi 的 `$ref` 链**末端**补 `type`；只对 kimi 模型 |
+| **`gemini_tool_types`（本节）** | 最末 | 先整形（布尔 schema / `x-`）、再给**每个**缺 `type` 的节点补；只对 gemini 模型 |
+
+与 §4.268 / §4.270 的差别（不是重复劳动）：
+
+| | `kimi_tool_enum_types` | `kimi_tool_ref_types` | `gemini_tool_types` |
+|---|---|---|---|
+| 动谁 | 只有 `enum`/`const` 的节点 | 只有 `$ref` 链末端 | 所有缺 `type` 的节点 |
+| 改形状 | 否 | 否 | **是**（布尔 schema、`x-` 关键字） |
+| 多类型 | 写类型数组 | 写类型数组 | **留白**（Vertex 一个节点一个类型） |
+| `null` | 保留（写进数组） | 保留 | **一律不写** |
+| 根兜底 | 七种全写 | 七种全写 | **`object`** |
+| 其它兜底 | 七种全写 | 七种全写 | **`string`** |
+| 门控 | `kimi_model` | `kimi_model` | `gemini_model` |
+
+三个函数各管一家，`asked_model` 一般只命中一个，所以互不干扰；即便模型名里同时出现（不现实）也只多补一层已有的键，不会冲突（都先查 `contains_key("type")`）。
+
+#### 4.272.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 先探后改 | `gemini_needs_shape` 为假就整根跳过 | 「没有布尔 schema、没有 `x-`」的请求在整形阶段逐字节不动 |
+| 先全收集再写 | `gemini_collect` 返回 `Vec<(path, type)>` | 写入会改 `$ref` 目标，边算边写会让后面看到不同世界 |
+| 关键字先于值 | `keyword_type_of` 第一步 | `items` + string `enum` 必须 array（#3867） |
+| `null` 一律不写 | `ts.remove("null")` / `enum` 剔 null | Vertex 一个节点一个类型，nullable 是另一个字段 |
+| integer 让位 number | 同存时删 integer | integer ⊂ number |
+| 多类型留白 | `ts.len() > 1` → `None` | 猜错比不写更糟（Vertex 会按错的类型校验） |
+| `not`/`if` 只整形不补型 | 两张表故意不同 | 补类型会把规则反过来 |
+| `additionalProperties:false` 保留 | 不在任何表里 | 「别的都不要」是常用且被理解的写法 |
+| 三条路径都试 | `parameters` / `input_schema` / `function.parameters` | Chat / Responses / Anthropic 三种工具形状 |
+
+#### 4.272.6 接入点与出口分发
+
+`crates/gw-api/src/relay.rs` 的 `normalize_wire_payload` 的 `Wire::Chat` 分支最末：
+
+```rust
+if asked_model
+    .as_deref()
+    .is_some_and(chat::kimi_locked_sampling_model)
+    && chat::kimi_locked_sampling(&mut v)
+{ ... §4.271 }
+// §4.272：Vertex AI 把函数声明的 parameters 当成自己的 Schema，type 必填，缺一个就整轮
+// 400 "functionDeclaration `parameters.target` schema didn't specify the schema type
+// field."（工具根本不会被调用也一样）。谁把请求体中继给 Vertex 都会踩，所以按模型名
+// 门控。这里先剔掉 Vertex 装不下的布尔 schema 与 x- 关键字，再给每个缺 type 的节点
+// 补上它的关键字 / enum / default / 分支说出来的那一个类型。没有 tools 的请求不动。
+if asked_model.as_deref().is_some_and(chat::gemini_model)
+    && chat::gemini_tool_types(&mut v)
+{
+    tracing::info!("已给 Chat 请求里 Gemini 工具 schema 缺 type 的节点补上类型并剔掉布尔 schema 与 x- 关键字（§4.272）");
+}
+Ok(v)
+```
+
+**为什么必须在这一层**：`relay_any` 后面有一段重编码（插 `model`、`extra_body_for`），但 `cap_body` 缓存命中会**绕过**那段重编码；若只在重编码处补，命中缓存的请求就漏了。`normalize_wire_payload` 在任何缓存/重编码之前对 `Value` 生效。
+
+**放在最末**：`asked_model` 是 §4.255 处算好的局部值；放最后保证前面各步（尤其 §4.242 `shape_tools` 会改 `tools`）都完成后才判，也不会因为前面某步动了 `model` 而让门控读到不同的值。
+
+**覆盖范围**：凡经 `normalize_wire_payload(Wire::Chat, …)` 的请求（`chat_completions`、`global_chat`、`responses`、`messages`、`legacy_completions`、`gemini` 等）都被覆盖。**不经过**该函数的原样转发路径（`relay_passthrough_core` 及 `passthrough_for_group`）不享受本条 —— 与前面各节同样的边界。
+
+出口侧不需要改动。整形与补型都发生在请求体上；响应体不碰。
+
+#### 4.272.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0
+cargo test --workspace                                         RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 283（270 + 13），0 failed
+cargo clippy -p gw-protocol -p gw-api --all-targets             新代码零命中
+rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
+```
+
+13 个单测（追加在 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `an_untyped_property_gets_the_type_its_default_says_for_gemini` | 根补 `object`、`target` 补 `string`；再跑 `false` 不变 |
+| `items_beside_a_string_enum_make_it_an_array_for_gemini` | `items` + string enum → `array`；纯 enum → `string` |
+| `properties_make_a_node_an_object_and_a_lone_number_is_a_number_for_gemini` | `properties` → object；`[1,2,3]` → integer；`[1,2.5]` → number |
+| `a_branch_list_with_one_type_is_written_and_two_are_left_alone_for_gemini` | `anyOf` 同类 → 写；`oneOf` 混型 → 留白；`$ref` 目标空话 → 留白；`allOf` 一支 → 写 number，空话分支自己也补 string |
+| `null_is_never_written_and_integer_gives_way_to_number_for_gemini` | `["a",null]` → `string`；`[1,2.5,null]` → `number` |
+| `a_boolean_schema_becomes_an_empty_object_and_a_false_one_is_dropped_for_gemini` | `true` → `{}` → `string`；`false` 整条删；嵌套 `items.items:true`；`not` 子节点不动而父节点补 |
+| `additional_properties_keep_their_false_for_gemini` | 全已 typed 且 `additionalProperties:false` → 一个字节不动 |
+| `an_x_keyword_is_dropped_from_a_schema_for_gemini` | `x-mcp-header` 删；叫 `x-real` 的**属性**留下 |
+| `every_schema_shape_a_tool_can_come_in_is_filled_for_gemini` | 平铺 `parameters` / `input_schema` / `function.parameters` 三形状都覆盖 |
+| `a_body_with_every_type_already_written_is_left_alone_for_gemini` | 全 typed → `false` 不变 |
+| `bodies_without_a_tools_array_are_left_alone_for_gemini` | 无 tools / `tools:"none"` / 数组体 / `tools:[]` / 混入非对象工具 → 全 `false` |
+| `only_gemini_models_ask_for_the_vertex_types` | 5 个 gemini 名 `true`；gpt/claude/deepseek/kimi/`my-gemini-proxy`/空串 `false` |
+| `other_fields_of_a_tool_survive_the_vertex_typing` | `description` / `strict` / `required:[]` / `default:3` 都留着，且类型跟 default 走成 integer |
+
+改动文件清单（2 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/chat.rs` | LF | **279534 B → 303337 B**（7163 → 7760 行）：在 `known_type` 之后新增 `gemini_model` + 四组常量表 + `gemini_tool_types` / `gemini_fix_root` / `gemini_needs_shape` / `gemini_shape_schema` / `gemini_collect` / `gemini_schema_type` + 13 测；已 rustfmt |
+| `crates/gw-api/src/relay.rs` | LF | **119755 B → 120629 B**（2659 → 2669 行）：`normalize_wire_payload` Chat 分支最末加 7 行中文注释 + 门控调用 |
+
+#### 4.272.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（六条）：
+
+1. **非 gemini 模型一个字节不动**：`asked_model.as_deref().is_some_and(chat::gemini_model)` 为 false 时 `&&` 短路，`gemini_tool_types` 不被调用。
+2. **没有 `tools` 数组不动**：`as_object_mut()` 或 `Value::Array` 匹配失败即返回 `false`。
+3. **没有布尔 schema 也没有 `x-` 关键字时整形阶段零改动**：`gemini_needs_shape` 为假就整根跳过（`gemini_shape_schema` 根本没跑）。
+4. **全都已有 `type` 时补型阶段零改动**：`gemini_collect` 收集到空 `Vec`，函数返回 `false`。
+5. **`additionalProperties` / `unevaluated*` 的 `false` 保留**：不在任何一张表里，测试钉住。
+6. **`not` / `if` 下的子节点不被补类型**：`GEMINI_WALK_ONES` 故意不含这两个；父节点自己仍按规则补（测试钉住这一对行为）。
+
+**已知取舍**（五项）：
+
+- **整形是行为改动，不是等价变换**：删掉 `x-` 关键字、把 `true` 换成 `{}`、把 `false` 整条删掉 —— 这些在原 schema 里是有语义的。理由是 Vertex 的 protobuf `Schema` **装不下**它们，留着就整轮 400；换成 `{}` / 删掉是「退到最宽松」的保守取法（`true` = 任何值 → `{}` = 任何值；`false` = 无值 → 删掉该约束）。只对 gemini 模型门控，别的模型完全不受影响。
+- **门控按模型名，比上游宽**：上游除了 `geminiNamed` 还有 host / `VendorPreset` 层的判断。本地 `Group` 只有 `base_url` / `request_url`，没有厂商 preset，所以只按模型名 —— 好处是经中继的 Gemini 请求也被覆盖，坏处是「自建的、其实直连 Google 的 gemini 名字服务端」也会被整形（对直连方无害：它本来就吃整份 JSON Schema，多出来的 `type` 只是同一个意思的显式写法；`x-` 键被删也无妨，因为直连方也不认）。
+- **`geminiFreeObjects` 未移植**：同一份上游还调 `geminiFreeObjects`（`gemini_free_objects.go`，22317 B），把「任意字段的 object」（`additionalProperties: true` 一类）写成 JSON 文本字符串，绕过 Vertex 对自由对象的限制（#7363）。那是**改变参数值形状**的改动，比本节更重，留作单独一节。
+- **`geminiTypes(keepUnions=true)` 未移植**：#4374 里 Copilot 的 Gemini 需要保留 union（不折成单类型）。本地只有 `keepUnions = false` 这一条路径，即「多类型留白」。若将来要支持，只需在 `gemini_schema_type` 的第 3 步加一个开关。
+- **字节级 `withTypes` 换成 `Value` 层 `insert`**：上游在原始 JSON 文本的 `{` 之后插 `"type":"…",` 以保证零重排；本地直接在 `serde_json::Value` 上加键，输出顺序由 `serde_json` 的 Map 决定（默认 `BTreeMap` 或 `preserve_order` 视特性）。**语义完全一致**，只是键的排列位置与上游不同；所有测试按值比较，不依赖顺序。
+
+与最近几节的接续：§4.242 归一 tool 形状、§4.260 删 `strict: false`、§4.261 补历史 stub、§4.262 折根 union、§4.263 补空 `required`、§4.266 修 DeepSeek 的 token 字段与 `pattern` 空字符、§4.267 修 Grok 的字符类转义、§4.268 给 Kimi 的纯枚举节点补 `type`、§4.270 给 Kimi 的 `$ref` 链末端补 `type`、§4.271 删 Kimi 锁死的采样参数、本节给 Gemini 工具 schema 整形并补 `type` —— 十一节都在同一份 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律，让各家严格上游的 schema 校验都能过。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
