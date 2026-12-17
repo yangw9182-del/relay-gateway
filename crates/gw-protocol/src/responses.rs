@@ -166,11 +166,14 @@ fn content_parts_to_chat(v: &Value) -> Value {
     }
 }
 
-/// `agent_message` 项的 content 只留文字与图片；别的部分（密封体
+/// `agent_message` 项的 content 只留文字、图片与 `input_file`；别的部分（密封体
 /// `encrypted_content`、认不得的 kind）一律丢掉。
 ///
 /// 移植 magpie `internal/gateway/input_kinds.go` 里「agent_message 的 text 与 images
 /// 单独取出」的口径：Chat API 不认 `encrypted_content` 这种 part，原样送上去会被拒。
+/// §4.308：`input_file` 也放行，经 `content_parts_to_chat` 的 `input_file` 分支（§4.305）
+/// 折成 `[attachment …]` 文字——上游 `responsesParts` 对 `agent_message` 同样把
+/// `input_file` 交给 `chatFile`（`mag_responses_base.go` L462–468 / L1251–1264）。
 fn agent_message_content(v: &Value) -> Value {
     let Value::Array(arr) = v else {
         return content_parts_to_chat(v);
@@ -180,7 +183,7 @@ fn agent_message_content(v: &Value) -> Value {
         .filter(|it| {
             matches!(
                 it.get("type").and_then(Value::as_str),
-                Some("input_text" | "output_text" | "text" | "input_image")
+                Some("input_text" | "output_text" | "text" | "input_image" | "input_file")
             )
         })
         .cloned()
@@ -896,7 +899,8 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
                     _ => {
                         // §4.278：`agent_message` 是 Codex 子代理交任务用的输入项，role 缺省当
                         // 用户回合；它的 content 里可以有 `encrypted_content` 这种 Chat API 不认的
-                        // 部分，只留文字与图片（移植 magpie `input_kinds.go` 的口径）。
+                        // 部分，只留文字、图片与 `input_file`（§4.308；移植 magpie
+                        // `input_kinds.go` 的口径）。
                         if kind == Some("message")
                             || kind == Some("agent_message")
                             || (kind.is_none()
@@ -3156,5 +3160,83 @@ mod tests {
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0], json!({"role": "user", "content": "hi"}));
         assert_eq!(msgs[1], json!({"role": "assistant", "content": "hello"}));
+    }
+
+    #[test]
+    fn an_input_file_in_an_agent_message_becomes_an_attachment_text() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [{
+                "type": "agent_message",
+                "content": [
+                    {"type": "input_text", "text": "read this"},
+                    {"type": "input_file", "filename": "a.pdf", "file_data": "data:application/pdf;base64,AAA"}
+                ]
+            }]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["role"], "user");
+        // 全是文字 part（含折出来的 attachment 文字）→ 拼成一个字符串，与
+        // `content_parts_to_chat` 的既有口径一致。
+        assert_eq!(msgs[0]["content"], "read this[attachment application/pdf]");
+    }
+
+    #[test]
+    fn a_file_id_only_input_file_in_an_agent_message_keeps_the_id() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [{
+                "type": "agent_message",
+                "content": [
+                    {"type": "input_file", "file_id": "file-123", "filename": "report.pdf"}
+                ]
+            }]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["content"], "[attachment application/pdf: file-123]");
+    }
+
+    #[test]
+    fn an_agent_message_still_drops_encrypted_content_beside_an_input_file() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [{
+                "type": "agent_message",
+                "content": [
+                    {"type": "input_text", "text": "look"},
+                    {"type": "encrypted_content", "encrypted_content": "SECRET"},
+                    {"type": "input_file", "filename": "a.pdf", "file_data": "data:application/pdf;base64,AAA"}
+                ]
+            }]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["content"], "look[attachment application/pdf]");
+        assert!(!chat.to_string().contains("SECRET"));
+    }
+
+    #[test]
+    fn an_agent_message_without_an_input_file_is_untouched_by_the_file_rule() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [{
+                "type": "agent_message",
+                "content": [
+                    {"type": "input_text", "text": "do the task"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,AAA"}
+                ]
+            }]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let content = chat["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0], json!({"type": "text", "text": "do the task"}));
+        assert_eq!(
+            content[1],
+            json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}})
+        );
     }
 }
