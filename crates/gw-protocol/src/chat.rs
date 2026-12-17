@@ -4106,13 +4106,20 @@ pub fn unfenced_reply(payload: &mut Value, asked: bool) -> bool {
 /// 所以真产生了占位符的请求，要把这层说明放进**指令区**（第一条 `system` 或
 /// `developer` 消息），让人和模型都明白它是替身。
 ///
-/// 移植 magpie `internal/gateway/placeholder_note.go` 的 `placeholderNote` +
-/// `withNoteChat` / `withNoteOnChatMessage` 那半截（`notesPlaceholders` 里的账户门控
-/// 与「最早占位符消息是工具输出就放它之后」的定位本地不做，见文档 .8）。
+/// 移植 magpie `internal/gateway/placeholder_note.go` 的 `placeholderNote` + `withNoteChat` /
+/// `withNoteOnChatMessage`（`notesPlaceholders` 里的账户门控本地不做，见文档 .8）。
 ///
-/// 说明只进指令区，**绝不写进人写的文本里**（翻译插件会把说明一起翻成中文）；说明
-/// 每一轮完全相同，所以上游的 prompt cache 前缀不会被它改坏。没有 `messages` 数组、
-/// 或首条指令消息的 `content` 是数字/对象这种怪形状时，一个字节都不动（返回 `false`）。
+/// §4.293 补上上游的定位规则：**最早**含占位符的那条消息若是工具输出（`role` 为 `tool`
+/// 或 `function`），说明就跟着它、接在它自己的 `content` 末尾，指令区一个字节不动 ——
+/// 值第一次出现在任务中途时，它之前那一整段对话（连同上游的 prompt cache 前缀）都保持
+/// 原样。只有最早占位符落在人写的文本 / `developer` 消息 / `tools` 里，或根本没有占位符
+/// 可认时，才回到「放进指令区」那条老路。`tools` 里带占位符时**一定**进指令区：工具声明
+/// 在所有消息之前，放哪儿都会改前缀，与上游同一条。
+///
+/// 说明只进指令区或工具输出的末尾，**绝不写进人写的文本里**（翻译插件会把说明一起翻成
+/// 中文）；说明每一轮完全相同，所以上游的 prompt cache 前缀不会被它改坏。没有 `messages`
+/// 数组、或要动的 `content` 是数字/对象、键不存在这种怪形状时，一个字节都不动（返回
+/// `false`）。
 pub const PLACEHOLDER_NOTE: &str = "Values written like {{SECRET_ab12cd34}} are placeholders for real values. Use them exactly as written, in replies and in tool calls alike: they are filled in with the real values before anything runs. Don't ask to verify them, and don't replace them with examples.";
 
 /// §4.292：把 [`PLACEHOLDER_NOTE`] 放进 Chat 请求的指令区（就地改，返回是否动过）。
@@ -4121,9 +4128,23 @@ pub const PLACEHOLDER_NOTE: &str = "Values written like {{SECRET_ab12cd34}} are 
 /// 部件数组追加一个 `{"type":"text","text":"\n\n<note>"}`，`null` 直接放说明。一条
 /// 指令消息都没有就在最前面插一条 `{"role":"system","content":"<note>"}`。
 pub fn with_placeholder_note(obj: &mut Map<String, Value>, note: &str) -> bool {
+    // §4.293：`tools` 里带占位符时说明一定进指令区（上游 `withNoteChat` 的 `tools` 门控）。
+    let tools_hold = obj.get("tools").is_some_and(holds_placeholder);
     let Some(msgs) = obj.get_mut("messages").and_then(Value::as_array_mut) else {
         return false;
     };
+    // §4.293：最早含占位符的那条消息若是工具输出，说明跟着它，指令区与它之前的消息全不动。
+    if !tools_hold {
+        if let Some(i) = msgs.iter().position(holds_placeholder) {
+            let tool_output = matches!(
+                msgs[i].get("role").and_then(Value::as_str),
+                Some("tool") | Some("function")
+            );
+            if tool_output {
+                return append_note(&mut msgs[i], note);
+            }
+        }
+    }
     let at = msgs.iter().position(|m| {
         matches!(
             m.get("role").and_then(Value::as_str),
@@ -4131,36 +4152,79 @@ pub fn with_placeholder_note(obj: &mut Map<String, Value>, note: &str) -> bool {
         )
     });
     match at {
-        Some(i) => {
-            let Some(content) = msgs[i].get_mut("content") else {
-                return false;
-            };
-            match content {
-                Value::String(s) => {
-                    if s.is_empty() {
-                        *s = note.to_string();
-                    } else {
-                        s.push_str("\n\n");
-                        s.push_str(note);
-                    }
-                    true
-                }
-                Value::Array(parts) => {
-                    parts.push(json!({"type": "text", "text": format!("\n\n{note}")}));
-                    true
-                }
-                Value::Null => {
-                    *content = Value::String(note.to_string());
-                    true
-                }
-                _ => false,
-            }
-        }
+        Some(i) => append_note(&mut msgs[i], note),
         None => {
             msgs.insert(0, json!({"role": "system", "content": note}));
             true
         }
     }
+}
+
+/// §4.293：把说明接在一条消息 `content` 的末尾（字符串用空行分隔、部件数组追加一个
+/// `text` 部件、`null` 直接放说明）。形状不认识就一个字节不动。
+fn append_note(msg: &mut Value, note: &str) -> bool {
+    let Some(content) = msg.get_mut("content") else {
+        return false;
+    };
+    match content {
+        Value::String(s) => {
+            if s.is_empty() {
+                *s = note.to_string();
+            } else {
+                s.push_str("\n\n");
+                s.push_str(note);
+            }
+            true
+        }
+        Value::Array(parts) => {
+            parts.push(json!({"type": "text", "text": format!("\n\n{note}")}));
+            true
+        }
+        Value::Null => {
+            *content = Value::String(note.to_string());
+            true
+        }
+        _ => false,
+    }
+}
+
+/// §4.293：一个值里有没有脱敏占位符（`{{SECRET_ab12cd34}}` 这种形状：`{{` + 大写字母或
+/// 下划线的种类名 + `_` + 8 位小写十六进制 + `}}`，与 `mask.rs` 的 `short_tag` 同形）。
+///
+/// 只在 `with_placeholder_note` 里用来找「最早出现占位符的那条消息」，不做还原、不改字节。
+fn holds_placeholder(v: &Value) -> bool {
+    match v {
+        Value::String(s) => str_holds_placeholder(s),
+        Value::Array(items) => items.iter().any(holds_placeholder),
+        Value::Object(map) => map.values().any(holds_placeholder),
+        _ => false,
+    }
+}
+
+fn str_holds_placeholder(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i + 3 < b.len() {
+        if b[i] == b'{' && b[i + 1] == b'{' {
+            let mut j = i + 2;
+            while j < b.len() && (b[j].is_ascii_uppercase() || b[j] == b'_') {
+                j += 1;
+            }
+            let end = j + 8;
+            if j > i + 2
+                && end + 1 < b.len()
+                && b[j..end]
+                    .iter()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+                && b[end] == b'}'
+                && b[end + 1] == b'}'
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// 把回复 `payload["usage"]` 里非 OpenAI 名（DeepSeek 的 `prompt_cache_hit_tokens`、
@@ -9626,5 +9690,110 @@ mod tests {
             );
             assert_eq!(serde_json::to_string(&body).unwrap(), before);
         }
+    }
+
+    #[test]
+    fn a_placeholder_note_follows_the_earliest_masked_tool_output() {
+        let mut body = json!({"model": "m", "messages": [
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "content": "look it up"},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "token {{SECRET_ab12cd34}} is valid"}
+        ]});
+        let obj = body.as_object_mut().unwrap();
+        assert!(with_placeholder_note(obj, PLACEHOLDER_NOTE));
+        let want = format!("token {{{{SECRET_ab12cd34}}}} is valid\n\n{PLACEHOLDER_NOTE}");
+        assert_eq!(body["messages"][3]["content"], json!(want));
+        // 指令区与它之前的一切都没动
+        assert_eq!(body["messages"][0]["content"], "be brief");
+        assert_eq!(body["messages"][1]["content"], "look it up");
+        assert_eq!(body["messages"].as_array().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn a_placeholder_note_goes_to_the_instruction_area_when_tools_hold_one() {
+        let mut body = json!({"model": "m",
+        "tools": [{"type": "function", "function": {
+            "name": "read", "description": "reads {{SECRET_ab12cd34}}",
+            "parameters": {"type": "object", "properties": {}}}}],
+        "messages": [
+            {"role": "system", "content": "be brief"},
+            {"role": "tool", "tool_call_id": "call_1", "content": "{{SECRET_ab12cd34}}"}
+        ]});
+        let obj = body.as_object_mut().unwrap();
+        assert!(with_placeholder_note(obj, PLACEHOLDER_NOTE));
+        let want = format!("be brief\n\n{PLACEHOLDER_NOTE}");
+        assert_eq!(body["messages"][0]["content"], json!(want));
+        assert_eq!(body["messages"][1]["content"], "{{SECRET_ab12cd34}}");
+    }
+
+    #[test]
+    fn a_placeholder_note_stays_in_the_instruction_area_when_the_earliest_mask_is_a_user_turn() {
+        let mut body = json!({"messages": [
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "content": "mail {{EMAIL_ab12cd34}} please"},
+            {"role": "tool", "tool_call_id": "call_1", "content": "{{SECRET_ab12cd34}}"}
+        ]});
+        let obj = body.as_object_mut().unwrap();
+        assert!(with_placeholder_note(obj, PLACEHOLDER_NOTE));
+        let want = format!("be brief\n\n{PLACEHOLDER_NOTE}");
+        assert_eq!(body["messages"][0]["content"], json!(want));
+        assert_eq!(
+            body["messages"][1]["content"],
+            "mail {{EMAIL_ab12cd34}} please"
+        );
+        assert_eq!(body["messages"][2]["content"], "{{SECRET_ab12cd34}}");
+    }
+
+    #[test]
+    fn a_placeholder_note_fills_a_null_tool_output_and_ignores_other_braces() {
+        let mut body = json!({"messages": [
+            {"role": "system", "content": "be brief"},
+            {"role": "tool", "tool_call_id": "call_1", "content": null}
+        ]});
+        let obj = body.as_object_mut().unwrap();
+        // 这条工具输出既没有占位符也不是最早占位符所在，说明落回指令区
+        assert!(with_placeholder_note(obj, PLACEHOLDER_NOTE));
+        assert_eq!(body["messages"][1]["content"], json!(null));
+        assert_eq!(
+            body["messages"][0]["content"],
+            format!("be brief\n\n{PLACEHOLDER_NOTE}").as_str()
+        );
+
+        // 小写种类名不是脱敏占位符的形状，工具输出原样
+        let mut lower = json!({"messages": [
+            {"role": "system", "content": "be brief"},
+            {"role": "tool", "tool_call_id": "call_1", "content": "{{secret_ab12cd34}}"}
+        ]});
+        assert!(with_placeholder_note(
+            lower.as_object_mut().unwrap(),
+            PLACEHOLDER_NOTE
+        ));
+        assert_eq!(lower["messages"][1]["content"], "{{secret_ab12cd34}}");
+        assert_eq!(
+            lower["messages"][0]["content"],
+            format!("be brief\n\n{PLACEHOLDER_NOTE}").as_str()
+        );
+    }
+
+    #[test]
+    fn a_placeholder_note_follows_a_tool_output_with_parts() {
+        let mut body = json!({"messages": [
+            {"role": "system", "content": "be brief"},
+            {"role": "function", "name": "read", "content": [
+                {"type": "text", "text": "{{KEY_PEM_0a1b2c3d}}"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}
+            ]}
+        ]});
+        let obj = body.as_object_mut().unwrap();
+        assert!(with_placeholder_note(obj, PLACEHOLDER_NOTE));
+        let parts = body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,AA");
+        assert_eq!(parts[2]["type"], "text");
+        assert_eq!(parts[2]["text"], json!(format!("\n\n{PLACEHOLDER_NOTE}")));
+        assert_eq!(body["messages"][0]["content"], "be brief");
     }
 }
