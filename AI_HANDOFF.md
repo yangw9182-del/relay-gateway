@@ -37244,6 +37244,193 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
 
 与最近几节的接续：§4.242 归一 tool 形状、§4.260 删 `strict: false`、§4.261 补历史 stub、§4.262 折根 union、§4.263 补空 `required`、§4.266 修 DeepSeek 的 token 字段与 `pattern` 空字符、§4.267 修 Grok 的字符类转义、§4.268 / §4.270 修 Kimi 的 enum / `$ref` schema、§4.271 删 Kimi 锁死的采样参数、§4.272 给 Gemini 工具 schema 补 type 并整形、本节把 Gemini 的任意字段 object 写成 JSON 文本字符串 —— 十一节都在同一份 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律。
 
+### 4.274 magpie nameless_calls 的 namelessChatCallsOut 把历史里名字为空的工具调用与它的结果一起删掉（chat::nameless_calls_out）
+
+#### 4.274.1 本轮范围与结论
+
+上游自己回过一个 `function.name` 为空的 tool call（GLM-5.3 经 Command Code 给 Claude Code，#7565）。它在历史里留了下来，下一轮被当成 Responses 的 `function_call` 发出去，Command Code 回：
+
+```text
+function_call is missing name
+```
+
+整轮被拒，而且**此后每一轮都拒**（历史没变）。Chat 流的无名调用早已在回复侧被剔除（`chattidy.go` #1475），请求侧的各协议现在补齐。
+
+本轮把 magpie `internal/gateway/nameless_calls.go`（pin `7eb2342`，15863 B）请求侧的 `namelessChatCallsOut` 移植成 `chat::nameless_calls_out`：找到 `tool_calls[].function.name` 为缺失 / `null` / 非字符串 / 空串的调用，把它**以及它的工具结果**一起从历史里删掉。
+
+| 形状 | 旧行为 | 新行为 |
+|---|---|---|
+| assistant 有一条 `name: ""` 的 call，`content` 为空 | 原样（下一轮被拒） | 无名 call 删；`tool_calls` 清空后 `content` 也空 → **整条 assistant 删**；对应 `role:"tool"` 的结果也删 |
+| assistant 有 `name: ""` 的 call + 一条 `name: "a"` 的具名 call | 原样 | 只删无名那条；具名 call 与它的结果原样 |
+| assistant 有 `content: "hi"` + 一条无名 call | 原样 | 删 `tool_calls` 键，**消息留着**（它还说了话） |
+| assistant 有 `content: ""` + `name: null` | 原样 | 整条连 `tool_calls` 删；它的结果也删 |
+| `function` 里没有 `name`；`content` 只有 `{"type":"text","text":""}` | 原样 | 两样都算空 → 整条删 |
+| 无名 call 没有 `id` | 原样 | 只删调用本身；`tool_call_id: ""` 与别的工具消息都留 |
+| `role:"tool"` 的 `tool_call_id` 不在被删集合里 | 原样 | 留着 |
+| `function.name` 是 `"  "`（两个空格） | 原样 | 原样（不算无名，`false`） |
+| 没有 `tool_calls` / 全是有名调用 | 原样 | 原样（`false`） |
+| 非对象体 / `messages` 非数组 / 有非对象消息 | 原样 | 原样（`false`） |
+| 第二次跑已清理过的体 | — | `false` 不变 |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs`：`pub fn nameless_calls_out(&mut Value) -> bool` + 私有 `name_nothing` + 11 个单测 |
+| 挂点 | `crates/gw-api/src/relay.rs` 的 `normalize_wire_payload`：`Wire::Chat` 分支里 `tool_pairs_out`（§4.253）之后、`asked_model` 之前，**无模型门控** |
+| 依赖 | 无新增（纯 `serde_json` + `std::collections::HashSet`，`Cargo.toml` / `Cargo.lock` 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 295 → **306**）；clippy 新代码零 warning；`rustfmt --check chat.rs` RC=0 |
+
+**为什么对所有上游都做**：这是客户端历史里的坏形状，不是某一家上游的怪癖 —— 上游（GLM 经 Command Code）会吐出它，下游（Command Code 的 Responses）会拒它。上游 magpie 同样对所有上游都做、没有门控。
+
+**没移植的部分**：上游同一文件里的 Gemini thought-signature 转交（`sigMark` / `signedID` / `unsignedID` / `callSignature` / `handedSignature` / `signatureTail` / `googleSignature`）—— 本地 `chat.rs` 没有 thought signature 编解码层；以及 IR / Messages / Responses 三个入口的 `withoutNamelessCalls` / `namelessBlocksOut` / `namelessItemsOut` 与回复侧的 `namelessEncoder` / `namelessResult`。见 §4.274.8。
+
+#### 4.274.2 契约一：什么叫无名调用 `name_nothing`
+
+```rust
+fn name_nothing(c: &Value) -> bool
+```
+
+取 `c["function"]["name"]`，再 `Value::as_str`：
+
+- `Some(s)` → `s.is_empty()`（只有**真空串**算无名；`"  "` 两个空格不算 —— 上游 `namesNothing` 也是 `s == ""`）；
+- `None` → `true`（`function` 缺失、`name` 缺失、`null`、数字 / 布尔 / 对象 / 数组都算）。
+
+上游 `namesNothing(raw json.RawMessage)` 的写法是 `var s string; return decodeJSON(raw, &s) != nil || s == ""` —— 解不成 string 或解成空串。本地的 `as_str` 为 `None` 正是「解不成 string」，逐条对齐。
+
+粗筛：上游先跑 `emptyName = "\"name\"\s*:\s*(\"\"|null)"` 与 `bodyHas(body, "\"tool_calls\"")` 两个正则，未命中直接返回原字节（省解码）。本地在 `Value` 层已经解好，等价的做法是：`messages` 不是数组 → `false`；有非对象消息 → `false`；`messages` 里**没有任何**无名 call → `false`。这三种情况都不写一个字节。
+
+#### 4.274.3 契约二：两遍扫描与删消息的判据
+
+```rust
+pub fn nameless_calls_out(payload: &mut Value) -> bool
+```
+
+**第一遍**（只读）：逐消息取 `chat_calls(m)`（复用的既有函数），对每条 call 判 `name_nothing`；命中就取它的 `call_id(c)`（复用既有函数：缺失或非字符串时为空串），**非空**才放进 `HashSet<String> gone`。空 id 不入集合 —— 不然会把所有 `tool_call_id: ""` 的工具消息都误删（测试 `a_nameless_call_without_an_id_takes_nothing_else_with_it`）。
+
+**第二遍**（重建 `messages` 数组）：
+
+1. `role_of(&m) == "tool" && gone.contains(&tool_msg_id(&m))` → 整条丢（`continue`）；
+2. 取 `calls = chat_calls(&m)`，`kept` = 过滤掉 `name_nothing` 的；
+3. `kept.len() == calls.len()` → 这条消息没有无名 call，**原样**放回（一个字节不动）；
+4. 否则（有东西被删）：
+   - `kept.is_empty()` → `mm.remove("tool_calls")`；然后 `empty_content(mm.get("content"))` 为真 → 整条消息丢（`continue`），否则放回只少了 `tool_calls` 的消息；
+   - `kept` 非空 → `mm.insert("tool_calls", Value::Array(kept))` 放回消息。
+
+`empty_content`（§4.252 已落，L2129）的判据：缺失 / `null` / 空串 / 只由 `text` 为空串的 part 组成的数组 / 空列表 → `true`。它是上游 `contentHolds` 的反面（上游：解成 string 则 `s != ""`；解成数组则 `len > 0`；否则 `len(raw) > 0 && string(raw) != "null"`）。
+
+最后 `obj.insert("messages", Value::Array(out))`，返回 `true`。
+
+**为什么先 `obj.remove("messages")` 再重建**：要在遍历 `messages` 的同时往同一个 `Value` 里写 —— 先把数组摘出来、改完再放回去，避开读写借用冲突（与 §4.270 `node_at_mut` 的「先读后写」是同一个思路）。
+
+**为什么在 `tool_pairs_out`（§4.253）之后**：§4.253 先把配不上对的工具交换修好（补 stub、配平），再让本条删掉无名 call 及其结果 —— 若反序，§4.253 可能先给无名 call 补出别的形状，或者留下一条答不出对的结果。条后删完，剩下的具名调用与结果仍是配对的（测试 `a_nameless_call_beside_a_named_one_leaves_the_named_one_alone` 钉住）。
+
+#### 4.274.4 与同族历史清理函数的关系
+
+| 函数 | 顺序 | 分工 |
+|---|---|---|
+| `call_ids`（§4.247） | 在前 | 给缺 `id` 的调用补 id、规范化 id 集合；本条不依赖 |
+| `tool_images_follow_tool_messages`（§4.250） | 在前 | 把 tool 消息里的图片搬到后面的 user；本条在它之后删工具消息时不会再动图片 |
+| `with_reasoning_on_tool_turns`（§4.251） | 在前 | 搬思考内容；本条不碰 |
+| `silent_assistants_out`（§4.252） | 在前 | 丢**空白** assistant 轮并合并相邻 user —— 它与本条互补：§4.252 看的是「assistant 缺内容」，本条看的是「call 缺名字」。某条只带无名 call 的 assistant 在 §4.252 眼里**不空**（有 `tool_calls`），留在历史里；到了本条才连同它的结果一起删掉 |
+| **`tool_pairs_out`（§4.253）** | **在前** | 配平工具交换（stub / 合并拆分调用） |
+| **`nameless_calls_out`（本节）** | — | 删无名调用与它的工具结果 |
+| `shape_tools` / `tools_required_filled` / `gemini_*` / `kimi_*` / `deepseek_*` / `grok_*`（工具与模型侧） | 前后都有 | 只碰 `tools` / 顶层键，不碰 `messages` 的 call 名 —— 与本节不重叠 |
+
+与 §4.252 的分界是本轮最值得记的一条：**客户端「打断后留下的空轮」与「上游吐出的无名调用」是两种坏形状**，一个要删 assistant，一个要删 call + 它的结果，两节各管一种，顺序上 §4.252 在前。
+
+#### 4.274.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 真空串才算无名 | `as_str` 为 `None` 或 `""` | 与上游 `namesNothing` 一致；`"  "` 是合法的具名工具（如名字恰是空格）的边界，不越权删 |
+| 空 id 不进 `gone` | `if !id.is_empty()` | 不入集合就不会把所有 `tool_call_id: ""` 误删；无名无 id 的调用仍被删 |
+| 只删被删调用的结果 | `tool_call_id ∈ gone` | 别的工具结果不受牵连 |
+| 有内容的消息留着 | `empty_content` 判否 → 只删 `tool_calls` 键 | assistant 还说了话（或被中断前有输出），删整条会丢上下文 |
+| 空内容才删整条 | `empty_content` 判真 → 丢消息 | 与上游 `delete(whole,"tool_calls"); if !contentHolds(...) continue` 同 |
+| 一次只扫两遍 | 先收集 `gone`、再重建 | 结果消息可能出现在调用消息**之前**（本地历史按时间序，但上游也这么写），一遍扫会漏 |
+| 不改具名调用 | `kept` 直接 clone 原值 | `arguments` / `extra_content` / `thought_signature` 全留着（测试钉住） |
+
+#### 4.274.6 接入点与出口分发
+
+`crates/gw-api/src/relay.rs` 的 `normalize_wire_payload` 的 `Wire::Chat` 分支里，`tool_pairs_out`（§4.253）之后、`asked_model` 计算与 §4.255 注释之前：
+
+```rust
+if chat::tool_pairs_out(&mut v) {
+    tracing::info!("已把 Chat 请求里配不上对的工具调用与工具结果修好（§4.253）");
+}
+// §4.274：上游自己回过 name 为空的 tool call（GLM-5.3 经 Command Code 给
+// Claude Code，#7565），进了历史后下一轮被 Command Code 回
+// "function_call is missing name" 拒整轮。无名调用和它的工具结果一起删掉，
+// 具名调用与配对关系不动；没有这种调用的请求逐字节不动。对所有上游都做。
+if chat::nameless_calls_out(&mut v) {
+    tracing::info!("已删掉 Chat 请求历史里名字为空的工具调用与它的工具结果（§4.274）");
+}
+// §4.255：…
+```
+
+**为什么必须在这一层**：`relay_any` 后面有一段重编码（插 `model`、`extra_body_for`），但 `cap_body` 缓存命中会**绕过**那段重编码；若只在重编码处删，命中缓存的请求就漏了。`normalize_wire_payload` 在任何缓存/重编码之前对 `Value` 生效。
+
+**为什么没有模型门控**：参见 §4.274.1。这是历史里的坏形状，对所有上游都做；未命中（没有无名 call）的函数第一遍就返回 `false`，零写入。
+
+**覆盖范围**：凡经 `normalize_wire_payload(Wire::Chat, …)` 的请求（`chat_completions`、`global_chat`、`responses`、`messages`、`legacy_completions`、`gemini` 等）都被覆盖。**不经过**该函数的原样转发路径（`relay_passthrough_core` 及 `passthrough_for_group`）不享受本条 —— 与前面各节同样的边界。
+
+出口侧不需要改动：`messages` 数组在 `Value` 层被改，后面照旧选号、转发、编码。Chat 分支因此变成 **26 次调用**。
+
+#### 4.274.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0
+cargo test --workspace                                         RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 306（295 + 11），0 failed
+cargo test -p gw-protocol                                      306 passed / 0 failed
+cargo clippy -p gw-protocol -p gw-api --all-targets             CLIPPY_DONE（新代码零 warning）
+rustfmt --edition 2021 --check crates/gw-protocol/src/chat.rs   FMT=0
+```
+
+11 个单测（追加在 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_nameless_call_and_its_result_go_together` | 无名 call + 内容空的 assistant 与它的工具结果一起删，只剩两条 user |
+| `a_nameless_call_beside_a_named_one_leaves_the_named_one_alone` | 只删无名那条；具名 call 与它的结果留着 |
+| `an_assistant_that_still_says_something_keeps_its_message` | 有 `content` 就只删 `tool_calls` 键，消息留着 |
+| `an_assistant_that_said_nothing_but_the_nameless_call_goes_whole` | `content: ""` + `name: null` → 整条含结果都删 |
+| `a_missing_name_and_a_lone_blank_text_part_count_as_empty_for_nameless` | `function` 里没有 `name`、`content` 只有空 text part → 整条删 |
+| `a_nameless_call_without_an_id_takes_nothing_else_with_it` | 无名无 id：只删调用本身；`tool_call_id: ""` 与具名的工具消息都留 |
+| `a_tool_message_whose_call_is_gone_leaves_but_its_neighbours_do_not` | `tool_call_id` 不在 `gone` 的 tool 消息留 |
+| `named_calls_are_left_byte_for_byte_alone` | `name: "  "` 两个空格不算无名，`false` 不变 |
+| `bodies_without_tool_calls_are_left_alone_for_nameless` | 无 `tool_calls` / 无 `messages` / `messages: "none"` / 数组体 / 有非对象消息 → 全 `false` |
+| `a_second_pass_over_a_cleaned_body_writes_nothing` | 二次跑 `false` 不变 |
+| `other_fields_of_the_kept_calls_survive_for_nameless` | `model` / `temperature` / 具名 call 的 `arguments` 与 `extra_content.google.thought_signature` 都留着 |
+
+改动文件清单（2 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/chat.rs` | LF | **318066 B → 331049 B / 8132 → 8447 行**：在 `replace_free_object` 之后、`mod tests` 之前新增 `name_nothing` + `nameless_calls_out` + 11 测；已 rustfmt |
+| `crates/gw-api/src/relay.rs` | LF | **121481 B → 122086 B / 2679 → 2686 行**：`normalize_wire_payload` Chat 分支 `tool_pairs_out` 块之后加 6 行中文注释 + 调用 |
+
+#### 4.274.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（六条）：
+
+1. **没有无名调用的请求不动**：第一遍 `msgs.iter().any(|m| chat_calls(m).iter().any(name_nothing))` 为假即返回 `false`，一个字节不写。
+2. **非对象体 / `messages` 非数组 / 有非对象消息不动**：三种都在入口处返回 `false`。
+3. **具名调用与其字段不动**：`kept` 是原值的 clone，`arguments`、`extra_content`、`google.thought_signature` 一个字节不改（测试钉住）。
+4. **名字是空白但不是空串的不算无名**：`name: "  "` 判否，`false` 不变。
+5. **空 id 不牵连工具消息**：无名调用没有 `id` 时 `gone` 为空，`tool_call_id: ""` 的 tool 消息留着。
+6. **有无名的消息里若已无内容不会只丢一半**：删完 `tool_calls` 后 `empty_content` 判真才丢整条；有内容则只丢 `tool_calls` 键。
+
+**已知取舍**（五项）：
+
+- **Gemini thought-signature 转交未移植**：上游在删无名 call 后，会把它身上的 Gemini 签名尾巴（`signatureTail(cl.ID)` 或 `googleSignature(cl.Extra)` 里的 `extra_content`）交给同一条消息里**后面**的具名调用 —— 改它的 `id`（`cl.ID + tail`，并在 `renamed` 记下，工具消息的 `tool_call_id` 随之改写）或把 `extra` 写进它的 `extra_content`。本地 `chat.rs` 没有 `sigMark`/`signedID`/`callSignature` 层；删掉带上签名的无名调用后再发别的调用，Gemini 侧可能报签名不匹配。**这条在本地只做到了「删」**，签名转交留待将来建签名层时再做。
+- **只做了 Chat 请求侧入口**：上游还有内部 IR 的 `withoutNamelessCalls`、Messages/Anthropic 的 `namelessBlocksOut`、Responses items 的 `namelessItemsOut`，以及回复侧的 `namelessEncoder` / `namelessResult`（只有无名 call 时把 `stop` 从 `"tool"` 改成 `"stop"`，否则 agent 会等一个不存在的工具结果）。本地 `relay.rs` 只有 `normalize_wire_payload` 的请求体管线；Chat 流的无名调用在回复侧早已另有处理（上游 #1475）。
+- **在 `Value` 层重建 `messages`**：上游是字节级 `[]json.RawMessage` 解码再写回，本地是 `Value::Array` 重建。语义一致；JSON 键序在 `serde_json` 的 `Map` 里保持插入序，未改的消息原样搬用，所以字节层面也不漂移。
+- **`empty_content` 的判据比上游 `contentHolds` 宽松一点**：本地把「只由空 text part 组成的数组」也算空（§4.252 的口径），上游只认 `len > 0`。取的是同一份「空」的语义，让 §4.252 与本节对「一条空 assistant」的判断一致。
+- **只覆盖 `normalize_wire_payload` 的 Chat 分支**：`relay_passthrough*` 原样转发路径不改 body。
+
+与最近几节的接续：§4.252 丢空白 assistant 轮并合并 user、§4.253 配平工具交换、§4.247 补 call id、§4.250 搬工具图片、本节删无名调用与它的结果 —— 五节都在同一份 `normalize_wire_payload` 的 `Wire::Chat` 分支、同一份「没命中就逐字节不动」的纪律。上一节 §4.273 是 Gemini schema 的 free object，与本节不重叠。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
