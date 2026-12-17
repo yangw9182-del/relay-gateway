@@ -4111,14 +4111,26 @@ pub fn unfenced_reply(payload: &mut Value, asked: bool) -> bool {
 ///
 /// 没有 `choices`、回复没有 `tool_calls`、或每个调用都已有非空 id 且 `function.name`
 /// 是非空字符串时，一个字节都不动（返回 `false`）。
+///
+/// §4.295 补上上游 `namelessResult` 的收尾：一个 choice 的工具调用**全**是无名调用、
+/// 因此被丢干净时（`tool_calls` 键随之删掉），它的 `finish_reason` 若还停在
+/// `tool_calls` / `function_call`，就改成 `stop` —— 告诉 agent「为工具停下了」却一个
+/// 工具都没有可跑，agent 会一直等着那个不会来的结果。混合回复（还剩具名调用）不动。
 pub fn whole_calls_repaired(payload: &mut Value) -> bool {
     let Some(choices) = payload.get_mut("choices").and_then(Value::as_array_mut) else {
         return false;
     };
     let mut changed = false;
     for ch in choices {
+        let mut calls_left = true;
         if let Some(msg) = ch.get_mut("message") {
-            changed |= repair_message_calls(msg);
+            if repair_message_calls(msg) {
+                changed = true;
+                calls_left = msg.get("tool_calls").is_some();
+            }
+        }
+        if !calls_left && stop_instead_of_tools(ch) {
+            changed = true;
         }
     }
     changed
@@ -4176,6 +4188,21 @@ fn repair_message_calls(msg: &mut Value) -> bool {
         }
     }
     changed
+}
+
+/// §4.295：工具调用全被丢掉之后，choice 的 `finish_reason` 不能还写着「为工具停下」。
+/// 上游 `namelessResult` 的 `if res.Stop == "tool" && !named { res.Stop = "stop" }`。
+fn stop_instead_of_tools(ch: &mut Value) -> bool {
+    let Some(obj) = ch.as_object_mut() else {
+        return false;
+    };
+    match obj.get("finish_reason").and_then(Value::as_str) {
+        Some("tool_calls") | Some("function_call") => {
+            obj.insert("finish_reason".into(), Value::String("stop".into()));
+            true
+        }
+        _ => false,
+    }
 }
 
 /// §4.292：脱敏产生的占位符（`{{SECRET_ab12cd34}}`、`{{JWT_...}}`、`{{EMAIL_...}}`、
@@ -9939,5 +9966,34 @@ mod tests {
         let before = serde_json::to_string(&err).unwrap();
         assert!(!whole_calls_repaired(&mut err));
         assert_eq!(serde_json::to_string(&err).unwrap(), before);
+    }
+
+    #[test]
+    fn a_reply_whose_only_calls_were_nameless_stops_instead_of_calling_tools() {
+        let mut reply = json!({"choices": [{"index": 0, "finish_reason": "tool_calls",
+            "message": {"role": "assistant", "content": null,
+                "tool_calls": [{"id": "", "type": "function",
+                    "function": {"name": "", "arguments": "{}"}}]}}]});
+        assert!(whole_calls_repaired(&mut reply));
+        assert!(reply["choices"][0]["message"].get("tool_calls").is_none());
+        assert_eq!(reply["choices"][0]["finish_reason"], "stop");
+
+        // 混合回复：还剩一个具名调用，finish_reason 仍是 tool_calls。
+        let mut mixed = json!({"choices": [{"index": 0, "finish_reason": "tool_calls",
+            "message": {"role": "assistant", "content": null,
+                "tool_calls": [
+                    {"id": "call_keep", "type": "function",
+                        "function": {"name": "lookup", "arguments": "{}"}},
+                    {"id": "call_gone", "type": "function",
+                        "function": {"name": "", "arguments": "{}"}}]}}]});
+        assert!(whole_calls_repaired(&mut mixed));
+        assert_eq!(mixed["choices"][0]["finish_reason"], "tool_calls");
+
+        // 本来就没有工具调用：finish_reason 一个字节不动。
+        let mut plain = json!({"choices": [{"index": 0, "finish_reason": "stop",
+            "message": {"role": "assistant", "content": "hi"}}]});
+        let before = serde_json::to_string(&plain).unwrap();
+        assert!(!whole_calls_repaired(&mut plain));
+        assert_eq!(serde_json::to_string(&plain).unwrap(), before);
     }
 }
