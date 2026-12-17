@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use bytes::Bytes;
 use serde_json::{json, Map, Value};
 
-use crate::chat::{first_choice, make_id, text_of};
+use crate::chat::{first_choice, make_id, text_of, thinking_of};
 use crate::sse::{frame, SseEvent};
 use crate::StreamEncoder;
 
@@ -971,6 +971,19 @@ pub fn response_from_chat(val: &Value) -> Option<Value> {
     let msg = choice.get("message")?;
     let mut output: Vec<Value> = Vec::new();
     let text = msg.get("content").map(text_of).unwrap_or_default();
+    // §4.304：Chat 回复带的思考（`reasoning_content` 等，经 `thinking_of` 取）变成
+    // 排在文本消息前面的 `type:"reasoning"` 输出项（对应上游 `renderResponses`
+    // 的 `case Thinking`：`rs_` 前缀的 id、completed、`summary` 里一条
+    // `summary_text`）。没有思考时一项不加，旧输出逐字节不变。
+    let think = thinking_of(msg);
+    if !think.is_empty() {
+        output.push(json!({
+            "type": "reasoning",
+            "id": make_id("rs", "resp"),
+            "status": "completed",
+            "summary": [{"type": "summary_text", "text": think}]
+        }));
+    }
     if !text.is_empty() || msg.get("tool_calls").is_none() {
         output.push(json!({
             "type": "message",
@@ -1013,6 +1026,19 @@ pub fn response_from_chat(val: &Value) -> Option<Value> {
     }))
 }
 
+/// 流式 Chat delta 里的思考文字：按上游 `chatDecoder.decode` 的顺序取
+/// `reasoning_content` → `reasoning` → `reasoning_text` 第一个非空字符串。
+fn delta_thinking(delta: &Value) -> &str {
+    for k in ["reasoning_content", "reasoning", "reasoning_text"] {
+        if let Some(s) = delta.get(k).and_then(Value::as_str) {
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    ""
+}
+
 #[derive(Default)]
 struct RspToolAcc {
     output_index: usize,
@@ -1034,6 +1060,10 @@ pub struct ResponsesStreamEncoder {
     msg_output_idx: Option<usize>,
     text_acc: String,
     msg_closed: bool,
+    think_item_id: String,
+    think_output_idx: Option<usize>,
+    think_acc: String,
+    think_closed: bool,
     tools: BTreeMap<usize, RspToolAcc>,
     usage: Value,
     completed: bool,
@@ -1050,6 +1080,10 @@ impl ResponsesStreamEncoder {
             msg_output_idx: None,
             text_acc: String::new(),
             msg_closed: false,
+            think_item_id: make_id("rs", model),
+            think_output_idx: None,
+            think_acc: String::new(),
+            think_closed: false,
             tools: BTreeMap::new(),
             usage: json!({}),
             completed: false,
@@ -1110,6 +1144,87 @@ impl ResponsesStreamEncoder {
         oi
     }
 
+    fn ensure_think_started(&mut self, out: &mut Vec<Bytes>) -> usize {
+        if let Some(i) = self.think_output_idx {
+            return i;
+        }
+        let oi = self.next_output_index;
+        self.next_output_index += 1;
+        self.think_output_idx = Some(oi);
+        let item_added = json!({
+            "type": "response.output_item.added",
+            "output_index": oi,
+            "item": {
+                "type": "reasoning",
+                "id": self.think_item_id,
+                "status": "in_progress",
+                "summary": []
+            }
+        });
+        out.push(frame(
+            Some("response.output_item.added"),
+            &item_added.to_string(),
+        ));
+        let part_added = json!({
+            "type": "response.reasoning_summary_part.added",
+            "item_id": self.think_item_id,
+            "output_index": oi,
+            "summary_index": 0,
+            "part": {"type": "summary_text", "text": ""}
+        });
+        out.push(frame(
+            Some("response.reasoning_summary_part.added"),
+            &part_added.to_string(),
+        ));
+        oi
+    }
+
+    fn close_think_if_open(&mut self, out: &mut Vec<Bytes>) {
+        let Some(oi) = self.think_output_idx else {
+            return;
+        };
+        if self.think_closed {
+            return;
+        }
+        self.think_closed = true;
+        let text_done = json!({
+            "type": "response.reasoning_summary_text.done",
+            "item_id": self.think_item_id,
+            "output_index": oi,
+            "summary_index": 0,
+            "text": self.think_acc,
+        });
+        out.push(frame(
+            Some("response.reasoning_summary_text.done"),
+            &text_done.to_string(),
+        ));
+        let part_done = json!({
+            "type": "response.reasoning_summary_part.done",
+            "item_id": self.think_item_id,
+            "output_index": oi,
+            "summary_index": 0,
+            "part": {"type": "summary_text", "text": self.think_acc},
+        });
+        out.push(frame(
+            Some("response.reasoning_summary_part.done"),
+            &part_done.to_string(),
+        ));
+        let item_done = json!({
+            "type": "response.output_item.done",
+            "output_index": oi,
+            "item": {
+                "type": "reasoning",
+                "id": self.think_item_id,
+                "status": "completed",
+                "summary": [{"type": "summary_text", "text": self.think_acc}],
+            }
+        });
+        out.push(frame(
+            Some("response.output_item.done"),
+            &item_done.to_string(),
+        ));
+    }
+
     fn close_msg_if_open(&mut self, out: &mut Vec<Bytes>) {
         if let Some(oi) = self.msg_output_idx {
             if self.msg_closed {
@@ -1163,8 +1278,29 @@ impl ResponsesStreamEncoder {
         self.completed = true;
         self.ensure_created(out);
         self.close_msg_if_open(out);
+        self.close_think_if_open(out);
 
         let mut final_output = Vec::new();
+        // §4.304：思考项按 output_index 排在文本消息之前（通常 reasoning 先开、
+        // 文本消息后开）；没有思考项时与旧输出完全一致。
+        let think_item = self.think_output_idx.map(|_| {
+            json!({
+                "type": "reasoning",
+                "id": self.think_item_id,
+                "status": "completed",
+                "summary": [{"type": "summary_text", "text": self.think_acc}],
+            })
+        });
+        let think_first = match (self.think_output_idx, self.msg_output_idx) {
+            (Some(t), Some(m)) => t < m,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if think_first {
+            if let Some(it) = &think_item {
+                final_output.push(it.clone());
+            }
+        }
         if self.msg_output_idx.is_some() {
             final_output.push(json!({
                 "type": "message",
@@ -1173,6 +1309,11 @@ impl ResponsesStreamEncoder {
                 "status": "completed",
                 "content": [text_part(&self.text_acc)],
             }));
+        }
+        if !think_first {
+            if let Some(it) = &think_item {
+                final_output.push(it.clone());
+            }
         }
         for t in self.tools.values_mut() {
             if t.added && !t.closed {
@@ -1239,9 +1380,30 @@ impl StreamEncoder for ResponsesStreamEncoder {
             return out;
         };
         let delta = c0.get("delta").unwrap_or(&Value::Null);
+        // §4.304：Chat 流里的思考（`reasoning_content` 等）变成 Responses 的
+        // reasoning 输出项及其 summary 事件。没有思考文字的流一个字节不变。
+        let think = delta_thinking(delta);
+        if !think.is_empty() {
+            self.ensure_created(&mut out);
+            self.close_msg_if_open(&mut out);
+            let oi = self.ensure_think_started(&mut out);
+            self.think_acc.push_str(think);
+            let td = json!({
+                "type": "response.reasoning_summary_text.delta",
+                "item_id": self.think_item_id,
+                "output_index": oi,
+                "summary_index": 0,
+                "delta": think,
+            });
+            out.push(frame(
+                Some("response.reasoning_summary_text.delta"),
+                &td.to_string(),
+            ));
+        }
         if let Some(txt) = delta.get("content").and_then(Value::as_str) {
             if !txt.is_empty() {
                 self.ensure_created(&mut out);
+                self.close_think_if_open(&mut out);
                 let oi = self.ensure_msg_started(&mut out);
                 self.text_acc.push_str(txt);
                 let td = json!({
@@ -1257,6 +1419,7 @@ impl StreamEncoder for ResponsesStreamEncoder {
         if let Some(Value::Array(tcs)) = delta.get("tool_calls") {
             self.ensure_created(&mut out);
             self.close_msg_if_open(&mut out);
+            self.close_think_if_open(&mut out);
             for tc in tcs {
                 let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                 let id_opt = tc.get("id").and_then(Value::as_str);
@@ -2443,5 +2606,138 @@ mod tests {
         let msgs = chat["messages"].as_array().unwrap();
         assert_eq!(msgs.len(), 3);
         assert!(msgs.iter().all(|m| m.get("reasoning_content").is_none()));
+    }
+
+    #[test]
+    fn the_reasoning_of_a_whole_reply_becomes_a_reasoning_item() {
+        let reply = json!({
+            "id": "chatcmpl_1",
+            "created": 7,
+            "model": "deepseek-r1",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "Hi",
+                    "reasoning_content": "why"
+                }
+            }]
+        });
+        let out = response_from_chat(&reply).unwrap();
+        let output = out["output"].as_array().unwrap();
+        assert_eq!(output.len(), 2);
+        assert_eq!(output[0]["type"], "reasoning");
+        assert_eq!(output[0]["status"], "completed");
+        assert!(output[0]["id"].as_str().unwrap().starts_with("rs_"));
+        assert_eq!(
+            output[0]["summary"],
+            json!([{"type": "summary_text", "text": "why"}])
+        );
+        assert_eq!(output[1]["type"], "message");
+        assert_eq!(output[1]["content"][0]["text"], "Hi");
+    }
+
+    #[test]
+    fn a_whole_reply_without_reasoning_gets_no_reasoning_item() {
+        let reply = json!({
+            "id": "chatcmpl_1",
+            "model": "gpt-5",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hi"}}]
+        });
+        let out = response_from_chat(&reply).unwrap();
+        let output = out["output"].as_array().unwrap();
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0]["type"], "message");
+    }
+
+    #[test]
+    fn the_reasoning_of_a_streamed_reply_becomes_reasoning_summary_events() {
+        let mut enc = ResponsesStreamEncoder::new("deepseek-r1");
+        let mut buf = SseBuffer::new();
+        buf.push(
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"why\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .as_bytes(),
+        );
+        let mut names: Vec<String> = Vec::new();
+        let mut events: Vec<Value> = Vec::new();
+        while let Some(ev) = buf.next_event() {
+            for b in enc.on_event(ev) {
+                let s = String::from_utf8_lossy(&b).to_string();
+                for line in s.lines() {
+                    if let Some(data) = line.strip_prefix("data: ") {
+                        let v: Value = serde_json::from_str(data).unwrap();
+                        names.push(v["type"].as_str().unwrap().to_string());
+                        events.push(v);
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            names,
+            vec![
+                "response.created",
+                "response.output_item.added",
+                "response.reasoning_summary_part.added",
+                "response.reasoning_summary_text.delta",
+                "response.reasoning_summary_text.done",
+                "response.reasoning_summary_part.done",
+                "response.output_item.done",
+                "response.output_item.added",
+                "response.content_part.added",
+                "response.output_text.delta",
+                "response.output_text.done",
+                "response.content_part.done",
+                "response.output_item.done",
+                "response.completed",
+            ]
+        );
+        assert_eq!(events[1]["item"]["type"], "reasoning");
+        assert_eq!(events[1]["item"]["status"], "in_progress");
+        assert_eq!(events[1]["output_index"], 0);
+        assert_eq!(
+            events[2]["part"],
+            json!({"type": "summary_text", "text": ""})
+        );
+        assert_eq!(events[3]["delta"], "why");
+        assert_eq!(events[4]["text"], "why");
+        assert_eq!(
+            events[5]["part"],
+            json!({"type": "summary_text", "text": "why"})
+        );
+        assert_eq!(events[6]["item"]["type"], "reasoning");
+        assert_eq!(
+            events[6]["item"]["summary"],
+            json!([{"type": "summary_text", "text": "why"}])
+        );
+        assert_eq!(events[7]["item"]["type"], "message");
+        assert_eq!(events[7]["output_index"], 1);
+        let comp = &events[13]["response"]["output"];
+        assert_eq!(comp[0]["type"], "reasoning");
+        assert_eq!(comp[1]["type"], "message");
+    }
+
+    #[test]
+    fn a_streamed_reply_without_reasoning_has_no_reasoning_events() {
+        let mut enc = ResponsesStreamEncoder::new("gpt-5");
+        let mut buf = SseBuffer::new();
+        buf.push(
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .as_bytes(),
+        );
+        let mut all = String::new();
+        while let Some(ev) = buf.next_event() {
+            for b in enc.on_event(ev) {
+                all.push_str(&String::from_utf8_lossy(&b));
+            }
+        }
+        assert!(!all.contains("reasoning"));
     }
 }
