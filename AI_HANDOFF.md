@@ -41726,6 +41726,269 @@ rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs  RC=0（relay.rs �
 
 与最近几节的接续：§4.294 是「回复侧把坏掉的工具调用修好」，本节是那条修补的**收尾一格**（修完之后告诉客户端「这轮没有工具要跑」）。到此为止 Chat 整包回复侧的四道修补是：围栏（§4.289）、用量（§4.279）、工具调用本体（§4.294）、工具调用的结束语（本节）。三节都遵守同一条边界：**没有相关输入就一个字节不动**，并且都只在非流式窗口落地，流式等一次统一的改造。
 
+### 4.296 Responses 翻译侧：把 Lite 的 `additional_tools` 输入项升进 Chat 的 `tools`，`functions` namespace 就地展开（responses::push_lifted_tool）
+
+#### 4.296.1 本轮范围与结论
+
+Codex 的 **Responses Lite** 不发顶层 `tools`：它把工具放在 `input` 的**第一项**，一个 `type` 为 `additional_tools` 的输入项里，并且把自家每一个 plain function 都归进一个名为 `"functions"` 的 `namespace` 分组。只有 OpenAI 自家的后端认识这个输入项 —— xAI 的网关会为它把整个请求打回（#350，`422 unknown item type additional_tools`）。所以一个被翻译到别家上游的请求，工具必须在**普通的 `tools` 里**。
+
+本地 `responses.rs::request_to_chat` 的输入项分派原本只有 `function_call` / `function_call_output` / `message` / `agent_message` / 无 type 但有 `role` 或 `content` 的几条分支，`additional_tools` 落到 `_ => {}`，**整项连同里面的工具一起被丢掉**。加上顶层 `tools` 为空，翻译出来的 Chat 请求**一个工具都不剩**，模型完全调不到工具；而 §4.281 的 `tool_choice` / `parallel_tool_calls` 又因为有「没有工具就不写」的门控被一并丢掉 —— 一个 Lite 请求经过本地就是纯文本补全。
+
+| 输入（Responses 请求） | 旧行为 | 新行为 |
+|---|---|---|
+| `input: [{type:"additional_tools", tools:[{type:"function", name:"lookup", parameters:{…}}]}]`，无顶层 `tools` | 整项丢弃，Chat 没有 `tools` | `tools: [{type:"function", function:{name:"lookup", …}}]` |
+| 同一请求还带 `tool_choice: "auto"` / `parallel_tool_calls: true` | 因 `has_tools=false` 一并丢掉 | 照原样写出（`has_tools` 现在为真） |
+| `additional_tools` 里的 `{type:"namespace", name:"functions", tools:[{name:"spawn_agent"}]}` | 丢弃 | 展开成普通工具 `spawn_agent` |
+| `additional_tools` 里的 `{type:"namespace", name:"mcp__repl", tools:[{name:"js"}]}` | 丢弃 | 按既有口径编码成 `mcp__repl__js` |
+| `additional_tools` 里的工具带 `defer_loading` / `strict` 之外的 Responses 专有成员 | 丢弃 | 只取 `name` / `parameters` / `description` / `strict`（`chat_function_from_responses`），其余不带到 Chat |
+| 顶层 `tools` 已声明 `lookup`，`additional_tools` 里又有 `lookup` + `other` | 只有 `lookup` | `lookup` 不重复，`other` 补上 |
+| `function_call` 项带 `namespace:"functions"` | 只取 `name`（本来就忽略 namespace） | 同旧行为，显式保证（`.1` 的 `a_lite_call_to_a_functions_namespace_tool_is_a_plain_call` 钉住） |
+| 没有 `additional_tools` 的请求 | 原样 | 原样：`lifted_tools` 为空，`ct` 与旧代码逐个相同 |
+
+**依据**（移植 magpie `internal/gateway/additional_tools.go`（pin `7eb2342`，11607 B / 348 行）的核心 `liftTools` / `liftAdditionalTools` / `addTool` / `toolKey` / `containsNamed`）：
+- `liftTools(body, withFound)`：把每个 `additional_tools` 项的 `tools` 搬到顶层 `tools`；`type == "namespace" && name == liteNamespace`（`"functions"`）的分组**就地展开**成它的每个工具；工具按 `toolKey`（有 `name` 用名字，没有用 `"#"+type`）去重，`addTool` 对同名 namespace 只做并集。
+- 同一函数里对**非** `additional_tools` 的输入项，`namespace == liteNamespace` 的调用被 `withoutTopMember(it, "namespace")` 去掉这个成员。
+- `withoutLiteMetadata`（删 `client_metadata` 里的 `ws_request_header_x_openai_internal_codex_responses_lite`）与 `withoutReasoningContext`（删 `reasoning.context`）是 **Responses 直通**侧的元数据层：本地把请求翻译成 Chat 之后既没有 `client_metadata` 也没有 `reasoning.context` 可言，本轮不做（见 .8）。
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/responses.rs` 新增 `LITE_NAMESPACE`（L130）、`push_lifted_tool`（L140）、`push_unique_tool`（L169）；`request_to_chat` 收集 / 合并；5 个单测 |
+| 接线 | **不需要改 `relay.rs`**：`normalize_translated_payload` 的 `Wire::Responses` 分支本来就调 `responses::request_to_chat`（relay.rs L765–771） |
+| 入口 | 只影响 Responses → Chat 的翻译；Chat 原生请求、Anthropic 入口、Gemini 入口一字未动 |
+| 出口 | 回复侧（`response_from_chat` / `ResponsesStreamEncoder`）一字未改 |
+| 依赖 | 无新增（Cargo.toml / Cargo.lock 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 375 → **381**）；`rustfmt --check` RC=0；clippy 无新 warning |
+
+#### 4.296.2 契约一：收集与合并（`lifted_tools` / `push_lifted_tool`）
+
+```rust
+    // §4.296：Codex 的 Responses Lite 把工具放在 `input` 的 `additional_tools` 项里
+    // （顶层 `tools` 为空），下面处理输入项时把它们捡到这里，最后并进 `tools`。
+    let mut lifted_tools: Vec<Value> = Vec::new();
+    match src.get("input") {
+```
+
+```rust
+                    Some("additional_tools") => {
+                        // §4.296：Lite 的工具项本身不是一条消息，里面的工具并进顶层
+                        // `tools`（移植 magpie `additional_tools.go` 的
+                        // `liftAdditionalTools`）。以前这里落到 `_ => {}`，整项连同工具
+                        // 一起丢掉，翻译成 Chat 后一个工具都不剩。
+                        if let Some(tools) = obj.get("tools").and_then(Value::as_array) {
+                            lifted_tools.extend(tools.iter().cloned());
+                        }
+                    }
+```
+
+```rust
+    let mut has_tools = false;
+    let empty_tools: Vec<Value> = Vec::new();
+    let tools: &[Value] = match src.get("tools") {
+        Some(Value::Array(t)) => t,
+        _ => &empty_tools,
+    };
+    let mut ct = Vec::new();
+    for tl in tools {
+        if tl.get("type").and_then(Value::as_str) == Some("function") {
+            if let Some(name) = tl.get("name").and_then(Value::as_str) {
+                ct.push(chat_function_from_responses(name, tl));
+            }
+        }
+    }
+    for (enc_name, inner) in namespace_encoded(tools) {
+        ct.push(chat_function_from_responses(&enc_name, &inner));
+    }
+    for lt in &lifted_tools {
+        push_lifted_tool(&mut ct, lt);
+    }
+    if !ct.is_empty() {
+        out.insert("tools".into(), Value::Array(ct));
+        has_tools = true;
+    }
+```
+
+```rust
+fn push_lifted_tool(ct: &mut Vec<Value>, tool: &Value) {
+    let kind = tool.get("type").and_then(Value::as_str).unwrap_or("");
+    if kind == "namespace" {
+        let ns = tool.get("name").and_then(Value::as_str).unwrap_or("");
+        let Some(inner) = tool.get("tools").and_then(Value::as_array) else {
+            return;
+        };
+        if ns == LITE_NAMESPACE {
+            for it in inner {
+                if let Some(name) = it.get("name").and_then(Value::as_str) {
+                    push_unique_tool(ct, name, it);
+                }
+            }
+            return;
+        }
+        if !ns.is_empty() {
+            for it in inner {
+                if let Some(name) = it.get("name").and_then(Value::as_str) {
+                    push_unique_tool(ct, &format!("{ns}__{name}"), it);
+                }
+            }
+        }
+        return;
+    }
+    if let Some(name) = tool.get("name").and_then(Value::as_str) {
+        push_unique_tool(ct, name, tool);
+    }
+}
+```
+
+1. **`additional_tools` 项本身仍然不产生消息**：`obj` 里有 `tools` 就克隆进 `lifted_tools`，然后这一项就结束了 —— 与旧行为在「不出消息」上一致，只是工具不再丢。
+2. **顶层 `tools` 缺失时也要能补**：旧代码整段包在 `if let Some(Value::Array(tools)) = src.get("tools")` 里，顶层没有 `tools` 就连 `ct` 都不存在。现在改成统一取一个 `&[Value]` 切片（缺失时指向空切片），再合并 `lifted_tools`，最后统一写 `out["tools"]`。
+3. **`has_tools` 跟着最终结果走**：它决定 §4.281 的 `tool_choice` 与 `parallel_tool_calls` 写不写。Lite 请求只有 `additional_tools` 时，`ct` 非空 → `has_tools = true` → 那两样不再被丢。
+4. **`functions` namespace 就地展开**：`ns == LITE_NAMESPACE` 时把内部每个具名工具直接收进 `ct`，**不加前缀** —— Codex 自己把这层 namespace 当「没有 namespace」读（上游注释 `Codex reads as no namespace at all when a call comes back`）。
+5. **别的 namespace 走既有编码**：`ns != "functions"` 且非空时编成 `<ns>__<inner>`，与顶层 `namespace_encoded`（L79）同一口径 —— 这样 `split_namespaced`（L117）与 `encoded_tool_names`（L104）对回复侧仍然认得出同一个名字。
+6. **空名字跳过**：`push_unique_tool` 里 `name.is_empty()` 直接返回；无 `name` 的顶层工具（`web_search` 之类宿主工具）不进 `ct` —— Chat 侧没有它们的形状。
+7. **顺序稳定**：先顶层 `function`，再顶层 `namespace` 展平，最后 `additional_tools` 升上来的（按项内顺序）。同一名字第一次出现的那份定义胜出，后面的跳过。
+
+#### 4.296.3 契约二：按名字去重（`push_unique_tool`）与 `LITE_NAMESPACE`
+
+```rust
+/// Responses Lite 把 Codex 自己的 plain function / freeform 工具归进这个 namespace
+/// （上游 `liteNamespace`，即 `codex_protocol::DEFAULT_FUNCTION_NAMESPACE`）。
+const LITE_NAMESPACE: &str = "functions";
+```
+
+```rust
+fn push_unique_tool(ct: &mut Vec<Value>, name: &str, tool: &Value) {
+    if name.is_empty() {
+        return;
+    }
+    let seen = ct.iter().any(|t| {
+        t.get("function").and_then(|f| f.get("name")).and_then(Value::as_str) == Some(name)
+    });
+    if !seen {
+        ct.push(chat_function_from_responses(name, tool));
+    }
+}
+```
+
+1. **按最终 Chat 名字去重**：`ct` 里每一项都是 `{type:"function", function:{name:…}}`，所以判据就是 `function.name`。这等价于上游 `addTool` / `toolKey` 的「有 `name` 用名字」那一半 —— 上游还要处理没有 `name` 的宿主工具（用 `"#"+type` 当键），本地既不收这类工具，也就不需要那个分支。
+2. **先到者胜**：顶层已声明的 `lookup` 定义保留原样（可能带 `strict`、`description`），`additional_tools` 里同名的定义被跳过。上游 `addTool` 在 `withFound=false`（`liftAdditionalTools` 这条路径）时也是「已在就不动」。
+3. **`namespace` 分组同理**：上游 `addTool` 对同名 namespace 做并集、补上它还没见过的内部工具；本地已经在 `push_lifted_tool` 里直接展平成平铺工具了，展平后逐个 `push_unique_tool` 自然得到同一个效果。
+4. **`LITE_NAMESPACE` 是常量而不是字面量**：`"functions"` 在这个文件里出现两次（展开工具时、`function_call` 项判断时），抽成常量避免两处漂移；上游同样是 `liteNamespace` 常量。
+5. **`defer_loading` 不进 Chat**：`chat_function_from_responses`（L184）只取 `name` / `parameters` / `description` / `strict`，所以 `additional_tools` 里常见的 `"defer_loading": true` 自动消失 —— 这正是上游 `undefer` 想达到的效果，只是本地是「不搬」而不是「删」。
+
+#### 4.296.4 与同族函数关系表
+
+| 函数 | 位置 | 方向 | 做什么 |
+|---|---|---|---|
+| `responses::namespace_encoded`（既有，L79） | Responses 请求 | 工具声明 | 顶层 `namespace` 分组 → `<ns>__<inner>` 平铺 |
+| `responses::encoded_tool_names`（既有，L104） | Responses 请求 | 名字集合 | 给回复侧用：哪些名字是编码过的 flat 名 |
+| `responses::split_namespaced`（既有，L117） | 回复侧 | 名字还原 | `rfind("__")` 切回 `(ns, inner)` |
+| `responses::chat_function_from_responses`（既有，L184） | 两边共用 | 形状转换 | `{name, parameters, description, strict}` → Chat `tools[]` 项 |
+| `responses::request_to_chat`（既有，L271） | Responses 入口 | 翻译 | 本轮在它内部收集 / 合并 Lite 工具 |
+| **`responses::push_lifted_tool`（本节，L140）** | **Lite 工具提升** | **工具声明** | **`functions` namespace 就地展开；别的 namespace 编码；普通工具直接收** |
+| **`responses::push_unique_tool`（本节，L169）** | **Lite 工具提升** | **去重** | **按 `function.name` 判重后 push** |
+| **`responses::LITE_NAMESPACE`（本节，L130）** | **常量** | — | **`"functions"`** |
+| `chat::with_history_tools`（§4.261 / §4.287） | 翻译后 | 工具声明 | 历史里被调用过但没声明的名字补 stub |
+| `chat::object_roots`（§4.262） | 翻译后 | 工具 schema | 根上的 union 折成 object |
+| `chat::tools_required_filled`（既有） | 翻译后 | 工具 schema | 补 `required` |
+
+**为什么不做成 `lift_tools(payload: &mut Value)` 这种请求体级函数**：上游 `liftTools` 是**字节级**改写（它要避免把 4 MB 会话整段解码成 map —— 注释里算过 ~7.5 倍内存），本地 `request_to_chat` 本来就整段解码成 `Value` 再重新组装，没有那个问题，所以在组装过程中顺手收集即可；反过来，硬造一个返回 `Vec<Value>` 的公共函数会让人误以为它能独立用在 Chat 请求上（Chat 请求没有 `additional_tools`）。
+
+**为什么 `function_call` 项那边不改代码**：`request_to_chat` 的 `Some("function_call")` 分支本来就只读 `obj["name"]`，`namespace` 成员从来没被带进 Chat。本轮只加了一个注释说明这一点，并用一个测试钉住 —— 这样以后若有人想「顺手把 namespace 也搬过去」，测试会拦。
+
+#### 4.296.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| `additional_tools` 项不产生消息 | 只克隆 `tools`，不 push message | 它是工具声明，不是对话回合 |
+| 顶层 `tools` 缺失也继续 | `empty_tools` 空切片兜底 | Lite 请求顶层本来就没有 `tools` |
+| `has_tools` 按最终 `ct` 判 | `!ct.is_empty()` | 让 §4.281 的两样门控跟着真实工具走 |
+| `functions` 展开不加前缀 | 直接收内部工具名 | Codex 把这一层当「无 namespace」 |
+| 其它 namespace 加 `<ns>__` 前缀 | 与 `namespace_encoded` 同口径 | 回复侧 `split_namespaced` 仍认得出 |
+| 名字为空跳过 | `push_unique_tool` 里提前返回 | Chat 不允许无名工具 |
+| 同名先到者胜 | `ct.iter().any(...)` | 不覆盖客户端已给的正式定义 |
+| 只取 4 个成员 | `chat_function_from_responses` | `defer_loading` 等是 Responses 专有 |
+| 不动 `relay.rs` | 接线本来就在 `request_to_chat` | 翻译入口只有一个 |
+
+#### 4.296.6 接入点与出口分发
+
+```text
+relay_any (L944)
+  └─ normalize_translated_payload (L757)
+       └─ Wire::Responses 分支 (L765–771)
+            └─ responses::request_to_chat(raw_val)          ← 本节在这里
+                 ├─ instructions → system 消息
+                 ├─ input[] 逐项：
+                 │    ├─ function_call → assistant + tool_calls
+                 │    ├─ function_call_output → tool 消息
+                 │    ├─ additional_tools → lifted_tools.extend(tools)   ← 本节
+                 │    └─ message / agent_message / 无 type → 普通消息
+                 └─ tools 段：
+                      ├─ 顶层 type=="function" → ct
+                      ├─ 顶层 namespace → namespace_encoded → ct
+                      └─ lifted_tools 逐个 push_lifted_tool          ← 本节
+       └─ 之后照旧：nameless_calls_out (L810) → tool_pairs_out (L813)
+            → without_tool_strict → without_empty_tools
+            → object_roots → tools_required_filled → with_history_tools
+```
+
+**覆盖范围**：
+
+| 路径 | 是否覆盖 | 说明 |
+|---|---|---|
+| Responses → Chat（`Wire::Responses` 入口） | ✅ | 唯一入口，集中在这一处 |
+| Responses → Chat 后转投 Anthropic / Gemini | ✅ | 先翻成 Chat 的工具列表，再由各出口编码 |
+| Chat 原生请求 | — | 没有 `additional_tools` 概念 |
+| Anthropic 入口 | — | 不经 `request_to_chat` |
+| Responses 直通（未翻译） | ❌ | 本地的 `Wire::Responses` 一律翻译成 Chat，不存在直通路径；上游 `withoutLiteMetadata` 那部分因此无面（见 .8） |
+| 回复侧 / 流式 | — | 一字未改 |
+
+**为什么在 `request_to_chat` 里而不是 `relay.rs` 里**：`additional_tools` 是 **Responses 专有**的输入项类型，`relay.rs` 的其它分支（Chat 原生、Anthropic、Gemini）都没有这个概念；放进 `request_to_chat` 后，凡是把 Responses 翻成 Chat 的调用者都自动受益，也不会在非 Responses 请求上多做一次扫描。
+
+#### 4.296.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0
+cargo test --workspace                                         RC=0
+    gw-api 99 / gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 381（375 + 6）
+cargo clippy -p gw-protocol -p gw-api --all-targets            无新 warning
+rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs  RC=0
+```
+
+`responses.rs` 的 6 个新测（`mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_lite_additional_tools_item_becomes_chat_tools`（L1303） | `additional_tools` 里的工具进 `tools`、`parameters` 保留、`defer_loading` 不带出、`tool_choice` 与 `parallel_tool_calls` 不再被丢、后面的 `developer` 消息翻成 `system` |
+| `the_functions_namespace_is_opened_into_tools_for_responses`（L1331） | `namespace:"functions"` 就地展平成 `spawn_agent`，不加前缀 |
+| `another_namespace_in_additional_tools_is_encoded_by_its_name`（L1345） | 其它 namespace 编成 `mcp__repl__js` |
+| `additional_tools_beside_declared_tools_are_merged_by_name`（L1359） | 顶层已有的 `lookup` 不重复，`other` 补在它后面（顺序 `["lookup","other"]`） |
+| `a_lite_call_to_a_functions_namespace_tool_is_a_plain_call`（L1382） | 带 `namespace:"functions"` 的 `function_call` 翻成普通调用，`function` 里没有 `namespace` |
+| `a_request_without_additional_tools_is_untouched_for_responses`（L1408） | 没有 `additional_tools` 的请求：`tools` 仍是一项 `lookup`、消息仍是一条、`stream` 仍 false |
+
+改动文件清单（1 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/responses.rs` | LF | **47664 → 56232 B / 1223 → 1421 行 / 0 CRLF**：新增 `LITE_NAMESPACE`（L130）+ `push_lifted_tool`（L140）+ `push_unique_tool`（L169）；`chat_function_from_responses` 漂到 L184；`request_to_chat` 漂到 L271，内部加 `lifted_tools`（L311）、`additional_tools` 分支（L361）、统一 `tools` 切片（L407）与合并循环（L423）；`response_from_chat` 漂到 L517；6 个新测；已 rustfmt |
+
+#### 4.296.8 不漂移的边界与已知取舍
+
+**不漂移的边界**（四条）：
+
+1. **没有 `additional_tools` 的请求一个字节都不变**：`lifted_tools` 为空，`ct` 的构造与旧代码逐项相同（顶层 `function` 先、`namespace_encoded` 后），`has_tools` 判据也没变。第六个测试钉住（`tools` 仍一项、消息仍一条）。
+2. **`additional_tools` 项仍然不产生消息**：这一点与旧行为一致 —— 旧代码把它落进 `_ => {}`，新代码只把它的 `tools` 捡走，`messages` 里同样没有它。
+3. **顶层同名工具的定义优先**：`push_unique_tool` 只在名字没出现过时 push，客户端写的 `description` / `strict` / `parameters` 不会被 Lite 里的同名定义覆盖。
+4. **其它分支与出口不受影响**：`function_call` / `function_call_output` / `message` / `agent_message` 的分派、`tool_choice` 的两种形状、`reasoning.effort`、`text.format`、`max_output_tokens`、`stream`、以及回复侧 `response_from_chat` / `ResponsesStreamEncoder` 全部一字未改；`relay.rs` 本轮**未修改**。
+
+**已知取舍**（四项）：
+
+- **不做 `withoutLiteMetadata` 与 `withoutReasoningContext`**：上游在把 Lite 请求**发出去**之前会删掉 `client_metadata` 里的 `ws_request_header_x_openai_internal_codex_responses_lite` 与 `reasoning.context`。本地把 Responses 请求翻译成 Chat 之后，`client_metadata` 本来就不会被翻译（`request_to_chat` 的白名单里没有它），`reasoning.context` 同样不存在（只取 `reasoning.effort`）。所以这两件事在本地**没有面**，不是遗漏。
+- **不做 `tool_search_output` 里的工具提升**：上游 `liftTools(body, withFound=true)`（`fromLite` 那条路径）会把之前 `tool_search_output` 搜出来的工具也一并升上来，并删掉它们的 `defer_loading`。本地没有「按需加载 + 搜索输出」这条链 —— `tool_search_output` 在 `request_to_chat` 的输入项分派里同样落到 `_ => {}`，且本地从未向客户端提供过 `tool_search` 这个宿主工具（`chat.rs` 里也没有对应形状）。**实际影响**：一个真正按需加载的 Codex 会话若只靠 `tool_search_output` 补工具，本地仍然看不到那些工具；但这类会话在我们的部署里从没出现过（宿主工具由上游提供，客户端拿不到），先留作后续。
+- **`defer_loading` 是「不搬」而不是「删」**：上游走字节级改写，需要显式 `undefer` 去删那个成员；本地 `chat_function_from_responses` 只取 4 个成员，`defer_loading` 自然进不来。两边结果相同，路径不同。
+- **`functions` 展开时不做 namespace 名冲突检查**：若 Lite 的 `functions` 分组里有个 `spawn_agent`，同时另一个真 namespace 也叫 `mcp__repl` 且内部有 `spawn_agent`，两者在 Chat 里是两个不同的名字（`spawn_agent` 与 `mcp__repl__spawn_agent`），不会撞；反过来若顶层已经声明了平铺的 `spawn_agent`，先到者胜。这与上游 `addTool` 的行为一致，没有额外加权。
+
+与最近几节的接续：§4.292–§4.295 都在 **Chat** 这一头（占位符说明、回复侧修补、`finish_reason` 收尾）；本节第一次回到 **Responses 入口**，补的是「翻译丢掉整类工具」这个结构性缺口 —— 与 §4.281 的 `withoutEmptyTools` 是一对：那节保证「没有工具就别写 `tool_choice`」，本节保证「有工具就别当成没有工具」。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
