@@ -2996,6 +2996,97 @@ fn known_type(t: &str) -> Option<&'static str> {
     })
 }
 
+/// 模型名是不是「服务端把 sampling 参数锁死」的那批 Kimi：`kimi-for-coding*`、`k3*`，
+/// 以及 `kimi-k2.5` 和比它新的（`kimi-k2.6`、`kimi-k3` …）。
+///
+/// 移植 magpie `internal/gateway/kimi_schema.go` 的 `kimiLockedSamplingModel`。
+///
+/// 判法：先取最后一个 `/` 之后的短名（忽略 `vendor/` 前缀），小写后：
+/// - `kimi-for-coding` 开头 → 锁定；
+/// - 去掉 `kimi-k` 前缀（没有就再试单个 `k`），读开头十进制整数 `major`；
+/// - `major != 2` → 只有 `major >= 3` 才算锁定（`k3`、`k3d1-agent`）；
+/// - `major == 2` → 后面必须紧跟 `.` 或 `d`（Kimi Work 把版本点写成 `d`：`k2d8-preview`
+///   是 K2.8），再读紧跟的整数 `minor`，`minor >= 5` 才算锁定；`kimi-k2-thinking`、
+///   `kimi-k2-0905-preview` 这种其余形状一律不算。
+pub fn kimi_locked_sampling_model(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    let m = match lower.rfind('/') {
+        Some(i) => &lower[i + 1..],
+        None => lower.as_str(),
+    };
+    if m.starts_with("kimi-for-coding") {
+        return true;
+    }
+    let v = if let Some(v) = m.strip_prefix("kimi-k") {
+        v
+    } else if let Some(v) = m.strip_prefix('k') {
+        v
+    } else {
+        return false;
+    };
+    let Some((major, rest)) = leading_int(v) else {
+        return false;
+    };
+    if major != 2 {
+        return major >= 3;
+    }
+    if !(rest.starts_with('.') || rest.starts_with('d')) {
+        return false;
+    }
+    match leading_int(&rest[1..]) {
+        Some((minor, _)) => minor >= 5,
+        None => false,
+    }
+}
+
+/// `s` 开头的十进制整数，以及它后面剩下的那截；开头没有数字就是 `None`。
+fn leading_int(s: &str) -> Option<(i64, &str)> {
+    let mut i = 0;
+    for b in s.bytes() {
+        if b.is_ascii_digit() {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if i == 0 {
+        return None;
+    }
+    let n: i64 = s[..i].parse().ok()?;
+    Some((n, &s[i..]))
+}
+
+/// 去掉 Chat 请求顶层的 `temperature` 与 `top_p`（就地改，返回是否动过）。
+///
+/// 移植 magpie `internal/gateway/kimi_schema.go` 的 `kimiLockedSampling`。
+///
+/// 场景：从 `kimi-k2.5` 起，Kimi 两个平台（Moonshot 的 API、Kimi Code 会员）上的
+/// `kimi-kX.Y`、Kimi Code 自己的 `kimi-for-coding` 与 `k3*`，以及火山 Ark 编码套餐里
+/// 同一批模型，都把采样参数**锁死在某一个值**（#4495：400 "Volcengine Ark:
+/// `temperature` only 1 is allowed for this model"）。客户端带自己的默认值 —— VS Code
+/// Copilot 的 chat 带 `temperature: 0.1` 与 `top_p: 1` —— 在任何 token 被读之前就被
+/// 400 `invalid temperature: only 1 is allowed for this model`（关掉 thinking 的
+/// K2.5/K2.6 还只收 0.6），整轮失败。删掉之后由服务端按模型与模式自己填，所以这里
+/// **不写任何数字**。
+///
+/// 收范围的那些（`moonshot-v1-*`、`kimi-k2-0905-preview`、`kimi-k2-thinking`、
+/// `kimi-latest`）留着用户设的值 —— 见 [`kimi_locked_sampling_model`]。
+///
+/// 只动**顶层**两个键：工具参数里叫 `temperature` 的属性、消息里出现这个词的文本都
+/// 一个字节不动。两个键都不在时返回 `false` 且不写任何字节。
+pub fn kimi_locked_sampling(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    for k in ["temperature", "top_p"] {
+        if obj.remove(k).is_some() {
+            changed = true;
+        }
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6945,5 +7036,123 @@ mod tests {
             p["tools"][0]["function"]["parameters"]["$defs"]["d0"]["type"],
             json!("array")
         );
+    }
+
+    #[test]
+    fn kimi_k2_5_and_later_lock_their_sampling() {
+        for m in [
+            "kimi-k2.5",
+            "kimi-k2.6",
+            "kimi-k3",
+            "kimi-k3-agent",
+            "kimi-for-coding",
+            "kimi-for-coding-2026",
+            "k2d8-preview",
+            "k3d1-agent",
+            "moonshotai/kimi-k2.5",
+            "KIMI-K2.5",
+        ] {
+            assert!(kimi_locked_sampling_model(m), "{m}");
+        }
+    }
+
+    #[test]
+    fn kimi_models_that_take_a_range_are_left_alone() {
+        for m in [
+            "moonshot-v1-8k",
+            "kimi-k2-0905-preview",
+            "kimi-k2-thinking",
+            "kimi-latest",
+            "kimi-k2.4",
+            "kimi-k1.5",
+            "kimi-k2",
+            "gpt-5",
+            "claude-sonnet-4",
+            "deepseek-chat",
+            "",
+        ] {
+            assert!(!kimi_locked_sampling_model(m), "{m}");
+        }
+    }
+
+    #[test]
+    fn a_locked_kimi_request_loses_its_sampling_fields() {
+        let mut p = json!({
+            "model": "kimi-k2.5",
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0.1,
+            "top_p": 1
+        });
+        assert!(kimi_locked_sampling(&mut p));
+        assert_eq!(p.get("temperature"), None);
+        assert_eq!(p.get("top_p"), None);
+        assert_eq!(p["messages"][0]["content"], json!("hi"));
+        // 再跑一遍：两个键都没了，不动。
+        let again = p.clone();
+        assert!(!kimi_locked_sampling(&mut p));
+        assert_eq!(p, again);
+    }
+
+    #[test]
+    fn only_the_sampling_field_that_is_there_goes() {
+        let mut t = json!({"model": "kimi-k2.6", "temperature": 0.6});
+        assert!(kimi_locked_sampling(&mut t));
+        assert_eq!(t, json!({"model": "kimi-k2.6"}));
+        let mut p = json!({"model": "kimi-k3", "top_p": 1});
+        assert!(kimi_locked_sampling(&mut p));
+        assert_eq!(p, json!({"model": "kimi-k3"}));
+        let mut none = json!({"model": "kimi-k3", "max_tokens": 256});
+        let n0 = none.clone();
+        assert!(!kimi_locked_sampling(&mut none));
+        assert_eq!(none, n0);
+    }
+
+    #[test]
+    fn bodies_that_are_not_objects_are_left_alone_for_sampling() {
+        let mut arr = json!([{"temperature": 1}]);
+        let a0 = arr.clone();
+        assert!(!kimi_locked_sampling(&mut arr));
+        assert_eq!(arr, a0);
+        let mut s = json!("temperature");
+        assert!(!kimi_locked_sampling(&mut s));
+    }
+
+    #[test]
+    fn a_sampling_key_below_the_top_level_is_not_the_one_removed() {
+        let mut p = json!({
+            "model": "kimi-k2.5",
+            "messages": [{"role": "user", "content": "hi", "temperature": 0.1}],
+            "tools": [{"type": "function", "function": {"name": "set_temp", "parameters": {
+                "type": "object", "properties": {"temperature": {"type": "number"}}
+            }}}]
+        });
+        let before = p.clone();
+        assert!(!kimi_locked_sampling(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn other_top_level_fields_survive_the_sampling_removal() {
+        let mut p = json!({
+            "model": "kimi-k2.5",
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0.1,
+            "top_p": 1,
+            "max_tokens": 1024,
+            "stream": true,
+            "seed": 7
+        });
+        assert!(kimi_locked_sampling(&mut p));
+        assert_eq!(p["max_tokens"], json!(1024));
+        assert_eq!(p["stream"], json!(true));
+        assert_eq!(p["seed"], json!(7));
+    }
+
+    #[test]
+    fn leading_int_reads_the_digits_a_name_begins_with() {
+        assert_eq!(leading_int("25-preview"), Some((25, "-preview")));
+        assert_eq!(leading_int("3"), Some((3, "")));
+        assert_eq!(leading_int("-3"), None);
+        assert_eq!(leading_int(""), None);
     }
 }

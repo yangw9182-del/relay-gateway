@@ -660,6 +660,19 @@ fn normalize_wire_payload(
             {
                 tracing::info!("已给 Chat 请求里 Kimi 工具 $ref 链末端无 type 的 schema 补上 type（§4.270）");
             }
+            // §4.271：从 kimi-k2.5 起，Moonshot / Kimi Code / 火山 Ark 上的这批模型把
+            // temperature 与 top_p 锁死在某一个值，客户端带自己的默认值（VS Code Copilot
+            // 带 0.1 与 1）就被 400 "invalid temperature: only 1 is allowed for this model"
+            // 拒掉整轮（#4495），关掉 thinking 的 K2.5/K2.6 还只收 0.6。删掉这两个键由
+            // 服务端按模型与模式自己填；收范围的那些（moonshot-v1-*、kimi-k2-thinking 等）
+            // 与别的模型都逐字节不动。
+            if asked_model
+                .as_deref()
+                .is_some_and(chat::kimi_locked_sampling_model)
+                && chat::kimi_locked_sampling(&mut v)
+            {
+                tracing::info!("已删掉 Chat 请求里 Kimi 锁死的 temperature 与 top_p（§4.271）");
+            }
             Ok(v)
         }
         Wire::Completions => completions::request_to_chat(raw_val),
