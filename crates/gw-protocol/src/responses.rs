@@ -76,6 +76,26 @@ fn agent_message_content(v: &Value) -> Value {
     content_parts_to_chat(&Value::Array(kept))
 }
 
+/// 一条消息内容里的纯文字：字符串本身，或文本 part（`type:"text"`）按顺序拼起来。
+/// 图片等别的 part 不算（对应上游 `text(parts)` 只拼 `Kind == Text` 的 part）。
+fn reminder_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => {
+            let mut out = String::new();
+            for p in parts {
+                if p.get("type").and_then(Value::as_str) == Some("text") {
+                    if let Some(t) = p.get("text").and_then(Value::as_str) {
+                        out.push_str(t);
+                    }
+                }
+            }
+            out
+        }
+        _ => String::new(),
+    }
+}
+
 fn namespace_encoded(tools: &[Value]) -> Vec<(String, Value)> {
     let mut pairs = Vec::new();
     for t in tools {
@@ -486,6 +506,11 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
     // 带了 `reasoning` 对象时这一项才算数（上游 `q.Reasoning != nil && it.Reasoning != nil`）。
     let top_reasoning = src.get("reasoning").is_some_and(Value::is_object);
     let mut updated_effort: Option<String> = None;
+    // §4.302：会话有没有过一轮回答。Codex 会在会话中途插一条 developer / system 消息
+    // （世界状态变了、换了设置、换了模型），上游把它留在原位当成 system 的提醒（移植
+    // magpie `responses.go` 的 `readResponsesFor` 的 `replied`）；回答之前的仍然照旧合并
+    // 成 system 消息。
+    let mut replied = false;
     match src.get("input") {
         Some(Value::String(s)) => {
             messages.push(json!({"role": "user", "content": s}));
@@ -499,6 +524,19 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
                     continue;
                 };
                 let kind = obj.get("type").and_then(Value::as_str);
+                // §4.302：上游在每一项前面算 `replied`：出现 assistant 角色的项、调用或
+                // 结果的项（`function_call*` / `custom_tool_call*` / `tool_search*` 前缀）
+                // 或 reasoning 项都算这一轮已经回答过。
+                if obj.get("role").and_then(Value::as_str) == Some("assistant")
+                    || kind.is_some_and(|k| {
+                        k.starts_with("function_call")
+                            || k.starts_with("custom_tool_call")
+                            || k.starts_with("tool_search")
+                            || k == "reasoning"
+                    })
+                {
+                    replied = true;
+                }
                 match kind {
                     Some("function_call") => {
                         let cid = obj
@@ -661,6 +699,21 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
                                     .unwrap_or_else(|| Value::String(String::new()))
                             };
                             if role == "assistant" && content == json!("") {
+                                continue;
+                            }
+                            // §4.302：会话已被回答过之后才来的 system / developer 消息
+                            // 留在原位，包成 system-reminder 的 user 回合交给模型
+                            // （上游 `readResponsesFor` 的 `(it.Role == "system" ||
+                            // it.Role == "developer") && replied`）；没有文字可说的
+                            // 整条丢掉。回答之前的仍照旧是一条 system 消息。
+                            if role == "system" && replied && kind != Some("agent_message") {
+                                let t = reminder_text(&content);
+                                if !t.is_empty() {
+                                    messages.push(json!({
+                                        "role": "user",
+                                        "content": format!("<system-reminder>\n{t}\n</system-reminder>")
+                                    }));
+                                }
                                 continue;
                             }
                             messages.push(json!({"role": role, "content": content}));
@@ -2068,5 +2121,116 @@ mod tests {
         });
         let (chat, _) = request_to_chat(&req).unwrap();
         assert_eq!(chat["reasoning_effort"], "medium");
+    }
+
+    #[test]
+    fn a_developer_message_after_a_reply_becomes_a_system_reminder() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "message", "role": "assistant", "content": "hello"},
+                {"type": "message", "role": "developer", "content": "world state changed"}
+            ]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0], json!({"role": "user", "content": "hi"}));
+        assert_eq!(msgs[1], json!({"role": "assistant", "content": "hello"}));
+        assert_eq!(
+            msgs[2],
+            json!({"role": "user", "content": "<system-reminder>\nworld state changed\n</system-reminder>"})
+        );
+    }
+
+    #[test]
+    fn a_system_message_after_a_tool_call_becomes_a_system_reminder() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [
+                {"type": "message", "role": "user", "content": "go"},
+                {"type": "function_call", "call_id": "c1", "name": "lookup", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "done"},
+                {"type": "message", "role": "system", "content": [{"type": "input_text", "text": "note"}]}
+            ]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[3]["role"], "user");
+        assert_eq!(
+            msgs[3]["content"],
+            "<system-reminder>\nnote\n</system-reminder>"
+        );
+    }
+
+    #[test]
+    fn a_developer_message_before_any_reply_stays_a_system_message() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [
+                {"type": "message", "role": "developer", "content": "be brief"},
+                {"type": "message", "role": "user", "content": "hi"}
+            ]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs[0], json!({"role": "system", "content": "be brief"}));
+        assert_eq!(msgs[1], json!({"role": "user", "content": "hi"}));
+    }
+
+    #[test]
+    fn a_reasoning_item_counts_as_a_reply_for_a_system_reminder() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "thought"}]},
+                {"type": "message", "role": "developer", "content": "later"}
+            ]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(
+            msgs[1],
+            json!({"role": "user", "content": "<system-reminder>\nlater\n</system-reminder>"})
+        );
+    }
+
+    #[test]
+    fn an_empty_system_message_after_a_reply_adds_no_reminder() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "message", "role": "assistant", "content": "ok"},
+                {"type": "message", "role": "developer", "content": ""},
+                {"type": "agent_message", "role": "developer", "content": "task"}
+            ]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[2], json!({"role": "system", "content": "task"}));
+    }
+
+    #[test]
+    fn a_request_without_mid_thread_messages_is_untouched_by_the_reminder_rule() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "message", "role": "assistant", "content": "hello"},
+                {"type": "message", "role": "user", "content": "bye"}
+            ]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0], json!({"role": "user", "content": "hi"}));
+        assert_eq!(msgs[1], json!({"role": "assistant", "content": "hello"}));
+        assert_eq!(msgs[2], json!({"role": "user", "content": "bye"}));
     }
 }
