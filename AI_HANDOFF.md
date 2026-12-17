@@ -39066,6 +39066,216 @@ rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs  FMT=0（relay.rs 
 
 与最近几节的接续：§4.280 在 Responses 出口补 `annotations`、§4.281 在 Responses 入口清「无工具旁的 `tool_choice`」、§4.282 在 Anthropic 入口拒带 `thread` 的请求 —— 三节都是**单条线协议、单侧**的规则。本节是**跨四条翻译线**的同一条历史修理，把 §4.274 在 Chat 侧立下的规则补齐到翻译侧。
 
+### 4.284 翻译进来的请求补齐工具调用与工具结果配对（relay::normalize_translated_payload）
+
+#### 4.284.1 本轮范围与结论
+
+§4.283 把 `chat::nameless_calls_out` 接到了翻译后的 Chat 体上，但同一处还少另一半：**工具交换配对**。上游对三种线协议各有一份历史修理，全都在解析后的统一请求上做：
+
+| 线协议 | 上游函数 | 上游挂点 |
+|---|---|---|
+| Anthropic Messages | `toolBlocksPaired(namelessBlocksOut(body))` | `mag_gateway.go` L8814（`saltedCallIDsBack` / `ownCallIDsOut` 之后、`advisorTools` 之前） |
+| Responses | `pairToolItems(body)` | `mag_gateway.go` L7406（Codex 自己的请求例外） |
+| Chat | `toolPairsOut(body)` | `mag_gateway.go` L8730（`silentAssistantsOut` 之后） |
+| countTokens | `toolBlocksPaired(namelessBlocksOut(body))` | `mag_gateway.go` L2685 |
+
+本地 §4.253 的 `chat::tool_pairs_out` 与 §4.274 的 `chat::nameless_calls_out` 都只挂在 `normalize_wire_payload` 的 **`Wire::Chat`** 分支上（28 条调用的第 13、14 条）。从 Anthropic / Responses / Gemini / Completions 翻译进来的 Chat 形状体走的是 §4.283 新开的 `normalize_translated_payload`，那里只调了 `nameless_calls_out`。
+
+| 输入（翻译后） | 旧结果 | 新结果 |
+|---|---|---|
+| 已配对（每个调用都被紧随的工具消息各答一次） | 原样 | **逐字节相同** |
+| 有一个调用没被回答（分叉、被中断的回复留下的） | 原样发出 → OpenAI / Anthropic 拒整轮，且之后每轮都拒 | 补一条 `role:"tool"` 的说明结果 |
+| 有一条工具结果配不上任何调用 | 原样发出 → 同上 | 改成 `role:"user"` 消息 |
+| 一轮的调用被拆在连续两条 assistant 里 | 原样 | 并到前一条 |
+| 调用与回答之间夹着 system / developer | 原样 | 挪到回答之后 |
+| 调用与回答之间的空 assistant 轮 | 原样 | 丢掉 |
+| 消息不是全部对象（形状不认识） | 原样 | 原样（预检失败即返回） |
+
+**与 §4.283 的顺序**：上游是 `toolBlocksPaired(namelessBlocksOut(body))` —— **先删无名调用，再配对**。本节照抄这个顺序：`nameless_calls_out` 在前，`tool_pairs_out` 在后。这个顺序有实质意义：无名调用被删掉后，回答它的工具结果就成了孤儿，正好由紧随其后的配对补偿（改成 user 消息），而不是留下一条指不到调用的 `role:"tool"`。
+
+**为什么不用新写一套 Anthropic 版**：上游 `toolBlocksPaired` 与 `toolPairsOut` 是同一套语义的两种线协议实现（前者在 block 层，后者在 message 层），本地 `chat::tool_pairs_out` 已经完整实现了 message 层的全部规则（`Pairer`：补说明结果、孤儿结果转 user、按调用顺序排结果、暂存 system、丢空 assistant、合并相邻 user）。翻译后的体本来就是 Chat 形状，直接用现成实现即可，无需为 Anthropic 再写一份 block 版。
+
+#### 4.284.2 契约一：`normalize_translated_payload` 的第二遍修理
+
+```rust
+fn normalize_translated_payload(
+    wire: Wire,
+    raw_val: &Value,
+    model_hint: Option<&str>,
+    force_stream: Option<bool>,
+) -> Result<Value, String> {
+    let mut v = match wire {
+        Wire::Completions => completions::request_to_chat(raw_val)?,
+        Wire::Responses => { /* … model_hint 覆盖 model … */ }
+        Wire::Anthropic => anthropic::request_to_chat(raw_val)?,
+        Wire::Gemini => { /* … model_hint 或 body.model … */ }
+        Wire::Chat => return Err("内部错误：Chat 不走翻译分支".into()),
+    };
+    if chat::nameless_calls_out(&mut v) {
+        tracing::info!("已删掉翻译后的 Chat 请求里名字为空的工具调用与它的工具结果（§4.283）");
+    }
+    if chat::tool_pairs_out(&mut v) {
+        tracing::info!("已给翻译后的 Chat 请求补齐工具调用与工具结果的配对（§4.284）");
+    }
+    Ok(v)
+}
+```
+
+1. 翻译段的 `match` 一字未改（§4.283 已定）。
+2. 新增的是第二段 `if`：`chat::tool_pairs_out(&mut v)` 返回 `bool`，只在真的动过时记日志。与 §4.283 的写法完全对称。
+3. 两段都在同一个 `&mut Value` 上依次作用 —— 前一段的结果（删掉无名调用、留下孤儿结果）就是后一段的输入，这正是上游 `toolBlocksPaired(namelessBlocksOut(body))` 的嵌套关系。
+
+`chat::tool_pairs_out`（`crates/gw-protocol/src/chat.rs` L942）：
+
+```rust
+pub fn tool_pairs_out(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else { return false };
+    let Some(Value::Array(msgs)) = obj.get("messages") else { return false };
+    if msgs.iter().any(|m| !m.is_object()) { return false }
+    if tools_paired(msgs) { return false }
+    let Some(Value::Array(msgs)) = obj.get_mut("messages") else { return false };
+    let joined = join_split_chat_calls(std::mem::take(msgs));
+    let paired = Pairer::default().run(joined);
+    obj.insert("messages".to_string(), Value::Array(paired));
+    true
+}
+```
+
+**三个提前返回都是「不动」**：体不是对象、没有 `messages` 数组、`messages` 里有非对象项、或者 `tools_paired(msgs)` 判定已配对 —— 全部 `false` 且一个字节不写。
+
+#### 4.284.3 契约二：`tools_paired` 的判定与 `Pairer` 的补偿
+
+`tools_paired`（L1015）一次线性扫描判定「是否已经配好」：
+
+```rust
+fn tools_paired(msgs: &[Value]) -> bool {
+    let mut pending: HashMap<String, bool> = HashMap::new();
+    for m in msgs {
+        if role_of(m) == "tool" {
+            let id = tool_msg_id(m);
+            if !pending.contains_key(&id) { return false }   // 结果配不上调用
+            pending.insert(id, false);                        // 已回答
+            continue;
+        }
+        if pending.values().any(|open| *open) { return false } // 有调用没被回答
+        pending.clear();
+        if role_of(m) == "assistant" {
+            let calls = chat_calls(m);
+            if !calls.is_empty() {
+                let mut fresh: HashMap<String, bool> = HashMap::new();
+                for c in calls {
+                    let id = call_id(c);
+                    if fresh.contains_key(&id) { return false }  // 同一轮里 id 重复
+                    fresh.insert(id, true);
+                }
+                pending = fresh;
+            }
+        }
+    }
+    !pending.values().any(|open| *open)
+}
+```
+
+关键在「非 tool 角色出现时若还有未回答的调用就判未配对」—— 也就是说**只有紧跟在 assistant 调用之后的那一段工具消息才有效**，中间隔了任何其它消息都算断链（这正是各家 API 的实际要求：`tool` 消息必须紧接）。
+
+`Pairer`（L1091）的补偿动作：
+
+| 场景 | 动作 |
+|---|---|
+| 调用没被回答 | `flush_pending` 补 `{"role":"tool","tool_call_id":id,"content":"[The result of this tool call is unavailable: the turn was interrupted.]"}` |
+| 结果配不上调用 | `tool_as_user`：改成 `{"role":"user","content":…}`，文字为空时用 `"Tool result received."`，紧邻的上一条 user 若是字符串则合并成 `"{was}\n\n{text}"` |
+| 回答顺序与调用顺序不同 | `flush_tools` 按 `order`（调用在轮内的下标）排序后接上 |
+| 调用与回答之间夹 system / developer | 压进 `held`，在 `flush_pending` 末尾追到回答之后 |
+| 调用与回答之间的空 assistant 轮 | `empty_assistant` 为真则 `continue`（丢掉） |
+| 一轮的调用拆在连续两条 assistant | `join_split_chat_calls` 先把后一条的 `tool_calls` 并进前一条，`content` / `reasoning_content` 用 `\n\n` 拼 |
+
+`content_text`（L995）兼容字符串与 typed parts 数组（拼各 part 的 `text`），所以 Anthropic 的 `tool_result.content` 无论是字符串还是 block 数组都不会丢文字。
+
+#### 4.284.4 与同族函数关系表
+
+| 函数 | 位置 | 触发的线协议 |
+|---|---|---|
+| `chat::tool_pairs_out`（§4.253） | `normalize_wire_payload` 的 `Wire::Chat` 分支 | **只有原生 Chat 请求** |
+| `chat::nameless_calls_out`（§4.274） | 同上 | **只有原生 Chat 请求** |
+| `chat::nameless_calls_out`（§4.283） | `normalize_translated_payload` | 翻译后的 Requests / Anthropic / Gemini / Completions |
+| **`chat::tool_pairs_out`（本节）** | `normalize_translated_payload` | 翻译后的 Requests / Anthropic / Gemini / Completions |
+| `chat::call_ids`（§4.247） | `Wire::Chat` 分支 | 补空 id |
+| `chat::lift_message_tools`（§4.265）等 | `Wire::Chat` 分支 | 历史形状整理 |
+
+**与 §4.253 的关系**：同一条规则的两个入口。§4.253 管客户端直接发 Chat 形状，本节管客户端发别的协议、由本机翻成 Chat 的形状。两者不重叠 —— 翻译出来的体从不进 `Wire::Chat` 分支，所以不会双重触发。
+
+**与 §4.283 的关系**：同一个函数、同一次落地，只是修的两样东西不同。§4.283 删无名调用（上游 `namelessBlocksOut` / `namelessItemsOut` / `namelessChatCallsOut`），本节补配对（上游 `toolBlocksPaired` / `pairToolItems` / `toolPairsOut`）。上游把两者嵌套在一起，本地也嵌套在同一处。
+
+#### 4.284.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 顺序 | 先 `nameless_calls_out`，后 `tool_pairs_out` | 上游 `toolBlocksPaired(namelessBlocksOut(body))` |
+| 已配对的体不动 | `tools_paired` 预检为真直接 `false` | 「无相关输入逐字节等价」 |
+| 形状不认识就不动 | 体非对象 / 无 `messages` 数组 / 有非对象项 → `false` | 与上游解码失败原样返回一致 |
+| 不区分线协议 | 四种翻译体一律走同一条规则 | 翻译后的体都是 Chat 形状，规则对任意 Chat 体成立 |
+| 不移植 Gemini thought signature 转交 | 只做配对 | 本地无签名层（§4.283 已记） |
+| 不新增挂点 | 复用 §4.283 的 `normalize_translated_payload` | 翻译入口唯一 |
+
+#### 4.284.6 接入点与出口分发
+
+```text
+relay_any (L897)
+  └─ normalize_wire_payload (L483)
+       ├─ Wire::Chat      → 28 条调用（含 §4.253 tool_pairs_out / §4.274 nameless_calls_out）
+       └─ other           → normalize_translated_payload (L757)
+                              ├─ 翻译（completions / responses / anthropic / gemini）
+                              ├─ chat::nameless_calls_out  (§4.283, L782)
+                              └─ chat::tool_pairs_out      (§4.284, L785)
+```
+
+**覆盖范围**：所有 Responses / Anthropic / Gemini / Completions 请求的翻译路径，流式与非流式都一样 —— 门控在**请求翻译**层，与流无关。
+
+**不覆盖**：`relay_passthrough*`（只用于 embeddings / rerank，无 messages 概念）；`Wire::Chat` 的同类问题归 §4.253。
+
+#### 4.284.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0
+cargo test --workspace                                         RC=0
+    gw-api 65（61 + 4）/ gw-cli 4 / gw-core 34
+    gw-protocol 351 / gw-runtime 146
+cargo clippy -p gw-api --all-targets                           新函数与新增调用零 warning
+rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs  FMT=0（relay.rs 不跑 rustfmt）
+```
+
+4 个单测（全在 `relay.rs` 的 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `an_unanswered_anthropic_tool_use_gets_a_synthetic_result` | tool_use 无 tool_result → 补 `role:"tool"`、`tool_call_id == "tu_1"`、内容含 `the turn was interrupted` |
+| `an_unanswered_responses_function_call_gets_a_synthetic_result` | `function_call` 无 `function_call_output` → 补 `role:"tool"`、`tool_call_id == "call_1"` |
+| `an_anthropic_tool_result_without_its_call_becomes_a_user_turn` | 孤儿 `tool_result` → 无 `role:"tool"`，改成 user 且 `content == "ok"` |
+| `a_paired_translated_body_is_untouched_by_the_pairing_rule` | 已配对的 Responses 翻译体：`serde_json::to_string(direct) == to_string(via)` |
+
+改动文件清单（1 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-api/src/relay.rs` | LF | **131736 → 135255 B / 2879 → 2962 行 / 0 CRLF**：`normalize_translated_payload` 文档注释扩写 + 第二段 `if chat::tool_pairs_out(&mut v)`（L785–787）；4 个新测 |
+
+#### 4.284.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（四条）：
+
+1. **已配对的翻译体逐字节不变**：`tools_paired` 预检为真时 `tool_pairs_out` 返回 `false`，`v` 一个字节没动；`serde_json::to_string` 相等由测试钉住。
+2. **`Wire::Chat` 路径零改动**：那 28 条调用的顺序与内容一字未改；本节只影响 `normalize_translated_payload`。
+3. **翻译本身不变**：`completions` / `responses` / `anthropic` / `gemini` 四家的 `request_to_chat` 没碰；`anthropic.rs` 属禁推文件，未改。
+4. **`nameless_calls_out` 的语义不变**：§4.283 那一段原样保留，只是后面多了一段。
+
+**已知取舍**（三项）：
+
+- **补的说明结果是一句英文**：`"[The result of this tool call is unavailable: the turn was interrupted.]"` 与上游 `syntheticResult` 逐字一致；模型看到它就知道那一次调用没有结果，而不是被删掉后当成「历史里从没发生」。
+- **孤儿结果改成 user 而不是删除**：上游 `resultsMessage` / `rawResultSaid` 的口径 —— 那段文字是模型或工具真正产出过的内容，删掉会丢信息；改成 user 回合后对话仍成立。
+- **只做 message 层**：上游 Anthropic 侧是在 block 层做的（`toolBlocksPaired` 直接改 `content` 数组），本地统一在翻译后的 Chat message 层做。差别只在「Anthropic 请求里一个 content 数组内 tool_use 与 tool_result 的顺序」这种情形：本地已由 `anthropic.rs::request_to_chat` 把 tool_results 提到 normal blocks 之前，翻译成 Chat 后本质上是消息级顺序问题，message 层的规则足够。
+
+与 §4.283 的接续：§4.283 让翻译后的体不再带无名调用，本节让它不再带配不上对的工具交换 —— 两节都在 `normalize_translated_payload`，一起把「翻译进来的请求」与「原生 Chat 请求」的修理面对齐。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
