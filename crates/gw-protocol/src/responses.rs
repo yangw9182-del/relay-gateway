@@ -54,6 +54,28 @@ fn content_parts_to_chat(v: &Value) -> Value {
     }
 }
 
+/// `agent_message` 项的 content 只留文字与图片；别的部分（密封体
+/// `encrypted_content`、认不得的 kind）一律丢掉。
+///
+/// 移植 magpie `internal/gateway/input_kinds.go` 里「agent_message 的 text 与 images
+/// 单独取出」的口径：Chat API 不认 `encrypted_content` 这种 part，原样送上去会被拒。
+fn agent_message_content(v: &Value) -> Value {
+    let Value::Array(arr) = v else {
+        return content_parts_to_chat(v);
+    };
+    let kept: Vec<Value> = arr
+        .iter()
+        .filter(|it| {
+            matches!(
+                it.get("type").and_then(Value::as_str),
+                Some("input_text" | "output_text" | "text" | "input_image")
+            )
+        })
+        .cloned()
+        .collect();
+    content_parts_to_chat(&Value::Array(kept))
+}
+
 fn namespace_encoded(tools: &[Value]) -> Vec<(String, Value)> {
     let mut pairs = Vec::new();
     for t in tools {
@@ -274,7 +296,11 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
                         }));
                     }
                     _ => {
+                        // §4.278：`agent_message` 是 Codex 子代理交任务用的输入项，role 缺省当
+                        // 用户回合；它的 content 里可以有 `encrypted_content` 这种 Chat API 不认的
+                        // 部分，只留文字与图片（移植 magpie `input_kinds.go` 的口径）。
                         if kind == Some("message")
+                            || kind == Some("agent_message")
                             || (kind.is_none()
                                 && (obj.contains_key("role") || obj.contains_key("content")))
                         {
@@ -283,10 +309,15 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
                             if role == "developer" {
                                 role = "system";
                             }
-                            let content = obj
-                                .get("content")
-                                .map(content_parts_to_chat)
-                                .unwrap_or_else(|| Value::String(String::new()));
+                            let content = if kind == Some("agent_message") {
+                                obj.get("content")
+                                    .map(agent_message_content)
+                                    .unwrap_or_else(|| Value::String(String::new()))
+                            } else {
+                                obj.get("content")
+                                    .map(content_parts_to_chat)
+                                    .unwrap_or_else(|| Value::String(String::new()))
+                            };
                             if role == "assistant" && content == json!("") {
                                 continue;
                             }
@@ -929,5 +960,69 @@ mod tests {
         assert_eq!(chat["max_tokens"], 99);
         assert_eq!(chat["response_format"], json!({"type": "json_object"}));
         assert!(chat.get("text").is_none());
+    }
+
+    #[test]
+    fn an_agent_message_becomes_a_user_turn_for_responses() {
+        let req = json!({
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+                {"type": "agent_message", "content": [{"type": "input_text", "text": "do the task"}]}
+            ]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        assert_eq!(
+            chat["messages"][0],
+            json!({"role": "user", "content": "hi"})
+        );
+        assert_eq!(
+            chat["messages"][1],
+            json!({"role": "user", "content": "do the task"})
+        );
+    }
+
+    #[test]
+    fn an_agent_message_keeps_only_text_and_images_for_responses() {
+        let req = json!({"input": [{"type": "agent_message", "content": [
+            {"type": "input_text", "text": "look"},
+            {"type": "encrypted_content", "encrypted_content": "SECRET"},
+            {"type": "input_image", "image_url": "data:image/png;base64,AAA"}
+        ]}]});
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let content = chat["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0], json!({"type": "text", "text": "look"}));
+        assert_eq!(
+            content[1],
+            json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}})
+        );
+        assert!(!chat.to_string().contains("SECRET"));
+    }
+
+    #[test]
+    fn an_agent_message_reads_its_role_and_survives_a_missing_content_for_responses() {
+        let req = json!({"input": [
+            {"type": "agent_message", "role": "developer", "content": "be brief"},
+            {"type": "agent_message"}
+        ]});
+        let (chat, _) = request_to_chat(&req).unwrap();
+        assert_eq!(
+            chat["messages"][0],
+            json!({"role": "system", "content": "be brief"})
+        );
+        assert_eq!(chat["messages"][1], json!({"role": "user", "content": ""}));
+    }
+
+    #[test]
+    fn a_plain_message_keeps_other_content_parts_as_it_came_for_responses() {
+        let req = json!({"input": [{"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "hi"},
+            {"type": "encrypted_content", "encrypted_content": "KEPT"}
+        ]}]});
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let content = chat["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[1]["type"], "encrypted_content");
+        assert_eq!(content[1]["encrypted_content"], "KEPT");
     }
 }
