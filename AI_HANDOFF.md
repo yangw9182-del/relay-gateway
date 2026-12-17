@@ -41254,6 +41254,261 @@ rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs   FMT=0
 
 与最近几节的接续：§4.289 让回复侧的围栏不再骗过解析器、§4.291 让 Anthropic 的 effort 不再被丢、§4.292 让占位符有了解释、本节把那句解释放到**真正该在的位置** —— 这一串都在同一条线上：**让客户端与上游之间那层翻译既不丢语义，也不无谓地改动缓存前缀**。
 
+### 4.294 回复侧：整包回复里的工具调用丢掉无名的、给无 id 的补确定性 id（chat::whole_calls_repaired）
+
+#### 4.294.1 本轮范围与结论
+
+Chat 上游偶尔会在**整包回复**里给出一个有缺陷的工具调用：要么 `id` 是空串 / `null` / 缺失（OpenCode Zen 的免费 DeepSeek 曾经这样），要么 `function.name` 是空串（GLM 经某些中转回过）。空 id 会被客户端原样记进下一轮历史（`id: ""`），严格的上游（WorkBuddy AI，流式请求回 400 code 11133）于是**此后每一轮都拒**整段会话（#2611）；无名的调用则会被上游回 `function_call is missing name`。请求侧的同一族修补早已在 §4.247 以 `chat::call_ids` 落地（下一轮客户端把空 id 历史发回来时补上）；**回复侧一直空缺**。
+
+| 输入（回复 `choices[].message`） | 旧行为 | 新行为 |
+|---|---|---|
+| `tool_calls: [{id:"", type:"function", function:{name:"lookup", arguments:"{\"q\":\"hi\"}"}}]` | `id` 原样空串透传给客户端 | `id` 改成 `call_<12 hex>`（29 字符确定性 id） |
+| `tool_calls: [{id:null, …}]` / `{…}` 无 `id` 键 | 原样 | 同上补 id |
+| `tool_calls: [{id:"call_x", function:{name:""}}]` 或 `function:{name:null}` 或没有 `function.name` | 原样（无名调用） | 整项丢掉；若一个都不剩 → 连 `tool_calls` 键一起删 |
+| 混合：一个无名 + 一个具名带 id | 原样 | 无名丢掉，具名的 `id` 一个字节不改 |
+| 混合：一个无名 + 一个具名无 id | 原样 | 无名丢掉，具名补 id（下标按丢弃后的数组重排） |
+| 全部调用都已有非空 `id` 且 `function.name` 是非空字符串 | 原样 | 原样，返回 `false`，体逐字节不变 |
+| 回复没有 `tool_calls` / 没有 `choices` / 是错误体 | 原样 | 原样，返回 `false` |
+| codearts-cli 回复（`bridge::chat_response_json` 只产文本） | 原样 | 原样（没有 `tool_calls`，不进这里） |
+
+**依据**（移植 magpie `internal/gateway/chat_call_ids.go`（pin `7eb2342`，6877 B）的 `wholeCallIDs` 与 `wholeNameless`）：
+- `wholeNameless(msg)`：整包回复里 `function.name` 不是非空 JSON 字符串的调用**整项丢弃**；kept 为空 → `delete(msg, "tool_calls")`；全部保留 → 返回 `false`。
+- `wholeCallIDs(msg)`：整包回复里每个 `callID(c["id"]) == ""` 的调用补 `"call_" + newID()`（上游是**随机** id），返回是否改过。
+- 上游同文件还有请求侧的 `chatCallIDs` / `giveCallIDs` / `placedCallID`（§4.247 已做，`placed_call_id` = `"call_" + sha256("{msg}.{i}\0{name}\0{args}")[:12]`）与**流式**的 `mend` / `streamCallIDs`（首次见空 id 补随机 id、之后同 key 再带空 id 删掉 `id` 键）—— 后者需要改 Chat 流式零拷贝透传，本轮不做（见 .8）。
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/chat.rs` 新增 `whole_calls_repaired` + 私有 `reply_call_name` / `reply_call_args` / `repair_message_calls`；4 个单测 |
+| 接线 | `crates/gw-api/src/relay.rs` 非流式回复窗口（`reply_unfenced` 之后、`rescue_antml_text_tool_calls` 之前）调用，结果进 `reply_calls_fixed`；快通道条件加 `&& !reply_calls_fixed`；2 个单测 |
+| 流式 | **本节不动**：Chat 流式无脱敏时是零拷贝逐字透传，流式的 `mend` 需要逐 chunk 扫 delta（见 .8） |
+| 出口 | `encode_nonstream_response` 一字未改；`Wire::Chat` 出口拿到修复后的 `chat_val` 后重编码；Anthropic 出口本来就有 `make_id("toolu", &c.name)` 的等价面 |
+| 依赖 | 无新增（Cargo.toml / Cargo.lock 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 370 → **374**、gw-api 97 → **99**）；`rustfmt --check` RC=0；clippy 无新 warning |
+
+#### 4.294.2 契约一：`whole_calls_repaired` 与 `repair_message_calls`
+
+```rust
+pub fn whole_calls_repaired(payload: &mut Value) -> bool {
+    let Some(choices) = payload.get_mut("choices").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for ch in choices {
+        if let Some(msg) = ch.get_mut("message") {
+            changed |= repair_message_calls(msg);
+        }
+    }
+    changed
+}
+```
+
+```rust
+fn repair_message_calls(msg: &mut Value) -> bool {
+    // 1) 无名调用整项丢掉（上游 wholeNameless）。
+    let mut dropped = false;
+    if let Some(calls) = msg.get_mut("tool_calls").and_then(Value::as_array_mut) {
+        let before = calls.len();
+        calls.retain(|c| reply_call_name(c).is_some_and(|n| !n.is_empty()));
+        dropped = calls.len() != before;
+    }
+    if dropped
+        && msg
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.is_empty())
+    {
+        if let Some(o) = msg.as_object_mut() {
+            o.remove("tool_calls");
+        }
+        return true;
+    }
+    // 2) 给剩下的每个无 id 调用补确定性 id（上游 wholeCallIDs，本地改走 placed_call_id）。
+    let mut changed = dropped;
+    if let Some(calls) = msg.get_mut("tool_calls").and_then(Value::as_array_mut) {
+        for (i, c) in calls.iter_mut().enumerate() {
+            if !call_id_of(c.get("id")).is_empty() {
+                continue;
+            }
+            let Some(name) = reply_call_name(c).map(str::to_string) else {
+                continue;
+            };
+            let args = reply_call_args(c);
+            let id = placed_call_id(0, i, &name, &args);
+            if let Some(obj) = c.as_object_mut() {
+                obj.insert("id".into(), Value::String(id));
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+```
+
+1. **`choices` 逐条过**：`n>1` 的多候选回复里每条 `message` 都可能带 `tool_calls`，逐条处理；缺 `message` 的 choice 跳过。
+2. **先丢无名、再补 id**：顺序与上游 `wholeCallIDs`/`wholeNameless` 在回复窗口里的次序一致 —— 无名调用若先补了 id 再被丢掉，白算一个哈希；先丢后补也让补出来的 id 下标 `i` 对应**丢弃后**的数组（与客户端下一轮发回的历史一致）。
+3. **「无名」的判据是 `function.name` 不是非空字符串**：`reply_call_name` 只走 `function.name -> as_str`，`null` / 缺失 / 数字 / 空串全部 `None` / 空 → 丢掉。与上游 `aName(fn["name"])` 一致。
+4. **全丢干净时删 `tool_calls` 键**：上游 `delete(msg, "tool_calls")`。留着 `"tool_calls": []` 会让部分客户端以为「这一轮有工具调用」；删键后 `relay.rs` 里紧接着的 `rescue_antml_text_tool_calls` 看到 `tool_calls` 缺失才有机会从正文里把 `<invoke>` 救回来。
+5. **有名字但无 id → 补 `placed_call_id(0, i, &name, &args)`**：与 §4.247 `call_ids` 的请求侧同一函数、同一 29 字符形状（`call_` + sha256 前 12 字节 hex）。`msg` 位固定传 `0`（整包回复只有一条消息，上游 `wholeCallIDs` 根本没传位次），`i` 是调用在 `tool_calls` 里的下标 —— 下一轮客户端把历史发回来时，`call_ids` 对同一条 assistant 消息用的是 `at`（assistant 消息在历史里的下标）与 `i`，**两者并不相同**；本地选 `0` 只保证「本轮回复内确定性」，不强求与下一轮请求侧算出的 id 相同（请求侧只看 `id` 是否非空，已是 `call_…` 就不会重算）。
+6. **保留位 / 非对象调用跳过**：`c.as_object_mut()` 为 `None` 时 `continue`；`reply_call_name` 为 `None` 的调用在前一步已被丢掉，这里 `else { continue }` 只是防御。
+7. **`changed` 的三种真**：丢了无名（`dropped`）、补了 id、或全丢后删了键。返回 `false` 时**一个字节都没写**。
+
+#### 4.294.3 契约二：`reply_call_name` / `reply_call_args` 与插入点
+
+```rust
+fn reply_call_name(c: &Value) -> Option<&str> {
+    c.get("function")
+        .and_then(|f| f.get("name"))
+        .and_then(Value::as_str)
+}
+
+fn reply_call_args(c: &Value) -> String {
+    match c.get("function").and_then(|f| f.get("arguments")) {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Null) | None => "{}".to_string(),
+        Some(other) => other.to_string(),
+    }
+}
+```
+
+1. **`arguments` 的形状容错**：标准 Chat 回复里是 JSON **字符串**（`"{\"q\":\"hi\"}"`）→ 原样克隆；`null` / 缺失 → `"{}"`；有些上游给的是已解好的对象/数组 → `to_string()` 重新序列化（与 §4.247 `placed_call_id` 的文档注释「与上游差异是用重序列化后的 args」同一口径）。
+2. **`relay.rs` 的插入点**：非流式成功路径里 `reply_unfenced`（§4.289）之后、`rescued_antml` 之前：
+
+```rust
+                let mut reply_unfenced = false;
+                if wants_json {
+                    if let Some(v) = normalized_opt.as_mut() {
+                        reply_unfenced = unfence_reply_when_asked(v, wants_json);
+                    }
+                }
+                // §4.294：……（7 行中文注释，见 .6）
+                let mut reply_calls_fixed = false;
+                if let Some(v) = normalized_opt.as_mut() {
+                    reply_calls_fixed = chat::whole_calls_repaired(v);
+                }
+                let mut rescued_antml = false;
+```
+
+3. **为什么在 rescue 之前**：`rescue_antml_text_tool_calls` 只在 `tool_calls` 缺失或为空时，从 `message.content` 文本里抓 `<invoke>` / `<antml:invoke>` 转成调用。一段「有 tool_calls 但全是无名调用」的回复，先丢干净（删 `tool_calls` 键）→ rescue 才有机会从正文里救回真正的调用；反过来把 rescue 放前面，无名调用还占着 `tool_calls`，rescue 什么也不做。
+4. **为什么在 `reply_unfenced` 之后**：两者改的字段不重叠（`content` vs `tool_calls`），次序无实质影响；接在已有窗口末尾、紧挨着同族的回复侧修补，读起来是一条线。
+5. **快通道退出**：`let final_bytes = if wire == Wire::Chat && mask_map.is_none() && !rescued_antml && !bun_modified && !usage_mended && !reply_unfenced && !reply_calls_fixed` —— 修复过就必须重编码，否则改动留在 `chat_val` 里而客户端拿到的是原始 `body`。未修复（`false`）时条件与旧代码逐项相同。
+6. **只挂在非流式成功窗口**：流式回复不走这个窗口（走 `make_encoder` 或零拷贝透传），codearts-cli 分支不走这个窗口（它只产文本）。两处都不需要接。
+
+#### 4.294.4 与同族函数关系表
+
+| 函数 | 位置 | 方向 | 做什么 |
+|---|---|---|---|
+| `chat::call_ids`（§4.247） | Chat 请求 | 请求侧 | 历史里 `role=="assistant"` 的无 id 调用补 `placed_call_id(at, i, name, args)`；之后无 `tool_call_id` 的 `role=="tool"` 取走同一个 id |
+| `chat::call_ids_set`（§4.247） | Chat 请求 | 预检 | 纯遍历：每条 `tool_calls` 的每个 call 都有非空字符串 `id` → true（一个都不用补） |
+| `chat::placed_call_id`（§4.247） | 两处共用 | 派生 | `"call_" + sha256("{msg}.{i}\0{name}\0{args}")[:12]`，总长 29 |
+| `chat::nameless_calls_out`（§4.283） | 翻译侧请求 | 请求侧 | 丢掉 `name: ""` 的历史调用（对**请求**里的 `tool_calls`，与本节方向相反） |
+| **`chat::whole_calls_repaired`（本节）** | **回复侧窗口** | **回复侧** | **丢掉无名调用；给无 id 调用补 `placed_call_id(0, i, name, args)`** |
+| `chat::unfenced_reply`（§4.289） | 回复侧窗口 | 回复侧 | 去代码围栏（改 `content`） |
+| `chat::openai_usage`（§4.279） | 回复侧窗口 | 回复侧 | 把非 OpenAI 名缓存计数按 OpenAI 名重报（改 `usage`） |
+| `anthropic::response_from_chat`（既有，禁推） | Anthropic 出口 | 回复侧 | 空 id 的 `tool_use` 用 `make_id("toolu", &c.name)` 补（等价面，**不经过本节**） |
+| `routing_policy::rescue_antml_text_tool_calls` | 回复侧窗口 | 回复侧 | 从正文里救 `<invoke>` 调用（本节之后跑） |
+
+**为什么回复侧的 `wholeCallIDs` 与请求侧的 `call_ids` 不能合成一个函数**：一个作用在 `choices[].message`（没有 `role` 字段、位次无意义），一个作用在 `messages[]`（按 `role` 配对 `tool` 消息、按 `at` 计消息下标）；两者的触发点也在请求处理的两头（翻译之后 vs 回复回来之后），合并只会让两边都多出一堆分支。共享的只有 `placed_call_id` 与 `call_id_of` 两个小件 —— 这正是它们被抽成独立函数的原因。
+
+**为什么「丢无名调用」与国家翻译侧的 `nameless_calls_out` 是两件事**：后者丢的是**请求历史**里模型上一轮留下的无名调用（它发给上游会回 `function_call is missing name`）；本节丢的是**回复**里新来的无名调用（它被客户端记进历史后，下一轮**由请求侧的 `nameless_calls_out` 处理**）。两道各管一头，缺哪道都会让那一段历史在下一轮被拒。
+
+#### 4.294.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| id 用确定性生成 | `placed_call_id(0, i, …)` | 上游用随机 `newID()`；本地为保 prompt cache 稳定与可测，用与请求侧同一派生（写进 .8） |
+| 「无名」= `function.name` 非非空字符串 | `reply_call_name` 只认字符串 | `null` / 数字 / 缺失都算无名，与上游 `aName` 一致 |
+| 全丢干净就删 `tool_calls` 键 | `o.remove("tool_calls")` | 上游 `delete`；且给 rescue 让路 |
+| `arguments` 非字符串容错 | `"{}"` / `to_string()` | 有些上游给已解好的对象；与 `placed_call_id` 文档口径一致 |
+| 已有 id 的调用不重算 | `call_id_of(...).is_empty()` 才补 | 客户端发回的历史 id 要原样保留 |
+| 只在非流式窗口接 | `relay.rs` 非流式成功路径 | 流式是零拷贝逐字透传，见 .8 |
+| 修复过退出零拷贝快通道 | `&& !reply_calls_fixed` | 改了体就必须重编码 |
+| 不动 `anthropic.rs` 出口 | 本来就有 `make_id("toolu", …)` | 禁推文件，且已等价；`Wire::Chat` 才是缺口 |
+
+#### 4.294.6 接入点与出口分发
+
+```text
+relay_any (L944)
+  └─ … 上游回复体到达（非流式成功）
+       ├─ L2080–2085  §4.279 chat::may_mend_usage / chat::openai_usage → usage_mended
+       ├─ L2167        let mut normalized_opt = parsed_opt;
+       ├─ L2168–2176   §4.289 unfence_reply_when_asked → reply_unfenced
+       ├─ L2177–2187   §4.294 chat::whole_calls_repaired → reply_calls_fixed   ← 本节
+       ├─ L2188–2191   rescue_antml_text_tool_calls → rescued_antml
+       ├─ L2192–       bun host onResponse → bun_modified
+       ├─ L2267–2274   零拷贝快通道条件：
+       │                wire==Chat && mask_map.is_none() && !rescued_antml && !bun_modified
+       │                && !usage_mended && !reply_unfenced && !reply_calls_fixed
+       └─ L2276–       else if let Some(mut chat_val) = normalized_opt
+              └─ mask 解敏 → encode_nonstream_response(wire, &chat_val, &model)
+```
+
+**覆盖范围**：
+
+| 路径 | 是否覆盖 | 说明 |
+|---|---|---|
+| 非流式 `Wire::Chat` | ✅ | 快通道不再零拷贝时重编码后交给客户端 |
+| 非流式 `Wire::Responses` / `Anthropic` / `Gemini` / `Completions` | ✅（同一窗口） | 它们本来就要重编码；Chat 形状的回复体先被本节修复，再进各自编码器（Anthropic 出口自己还会对空 id 再补一次，非空 id 不再动） |
+| codearts-cli 非流式 / 伪流式 | — | `bridge::chat_response_json` 只产文本，没有 `tool_calls` |
+| Chat 真流式（无脱敏，零拷贝透传） | ❌ | 需要流式的 `mend` / `streamCallIDs`（见 .8） |
+| Chat 真流式（有脱敏，`ChatUnmaskEncoder`） | ❌ | 同上 |
+| `relay_passthrough*`（embeddings / rerank） | — | 不开聊天回复 |
+
+**为什么不放进 `encode_nonstream_response`**：那是纯编码（Chat → 各线协议形状），拿到的是 `&Value`（不可变）；把回复侧修补塞进去要么改签名成 `&mut`、要么在编码前复制一份。放在 `relay_any` 的回复窗口里，`normalized_opt` 正好是可变的 `Option<Value>`，且这个窗口里已有 `usage_mended` / `reply_unfenced` / `rescued_antml` 三个同族标志与同一条快通道退出条件，沿用即可。
+
+**为什么「先丢无名再补 id」的顺序不能反**：`repair_message_calls` 里补 id 时的下标 `i` 是**数组下标**。先补后丢会让保留下来的调用带着「丢掉的那项占过的下标」算出来的 id；客户端下一轮发回历史时 `call_ids` 会按**发回来的数组下标**重算（不过它只看 id 是否非空，已有 `call_…` 就不重算 —— 于是那个错位的 id 会一直留在历史里）。先丢后补让 id 与最终数组位置一致。
+
+#### 4.294.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0
+cargo test --workspace                                         RC=0
+    gw-api 99（97 + 2） / gw-cli 4 / gw-core 34
+    gw-protocol 374（370 + 4） / gw-runtime 146
+cargo clippy -p gw-protocol -p gw-api --all-targets            无新 warning（历史若干条不变）
+rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs  RC=0（relay.rs 不跑 rustfmt）
+```
+
+`chat.rs` 的 4 个新测（`mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `an_idless_reply_call_gets_a_deterministic_id`（L9878） | `id:""` 的调用补出 29 字符 `call_` 开头的 id；同一个输入第二次调用得到**同一个** id；`name` 原样 |
+| `a_nameless_reply_call_is_dropped_and_the_rest_keeps_its_ids`（L9896） | 无名调用被丢、具名带 id 的原样；全是无名时 `tool_calls` 键被删 |
+| `a_reply_whose_calls_are_named_and_identified_is_untouched`（L9922） | 返回 `false`，`serde_json::to_string` 前后逐字节相等 |
+| `a_reply_without_tool_calls_is_untouched`（L9932） | 无 `tool_calls` / 无 `choices` 的回复返回 `false` 且体不变 |
+
+`relay.rs` 的 2 个新测（`mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_reply_call_without_an_id_is_repaired_before_encoding`（L3708） | 带空 id 调用的 Chat 回复经 `whole_calls_repaired` + `encode_nonstream_response(Wire::Chat, …)` 出来 id 以 `call_` 开头、长 29、`function.name` 仍是 `lookup` |
+| `a_reply_with_named_identified_calls_is_left_alone`（L3733） | id 非空、name 非空 → 返回 `false`，`serde_json::to_string` 前后逐字节相等 |
+
+改动文件清单（2 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/chat.rs` | LF | **388422 → 394701 B / 9799 → 9943 行 / 0 CRLF**：`whole_calls_repaired`（L4114）+ `reply_call_name`（L4127）+ `reply_call_args`（L4133）+ `repair_message_calls`（L4141）；`PLACEHOLDER_NOTE` 漂到 L4201；4 个新测；已 rustfmt |
+| `crates/gw-api/src/relay.rs` | LF | **170815 → 173520 B / 3694 → 3746 行 / 0 CRLF**：L2177–2187 注释 + 调用（`reply_calls_fixed`）、L2273 快通道条件加 `&& !reply_calls_fixed`、2 个新测（L3708 / L3733）；未跑 rustfmt |
+
+#### 4.294.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（四条）：
+
+1. **回复里没有 `tool_calls` 时一个字节不动**：`whole_calls_repaired` 对每条 `message` 调 `repair_message_calls`，后者 `get_mut("tool_calls")` 为 `None` 时两步都空过，返回 `false`（第四个 chat 测试）。
+2. **每个调用都有非空 id 且 name 非空时一个字节不动**：`retain` 不删任何项、补 id 循环全部 `continue`，`changed` 保持 `false`，快通道条件与旧代码逐项相同（第三个 chat 测试、第二个 relay 测试）。
+3. **已有 id 不重写**：只对 `call_id_of(c.get("id")).is_empty()` 的调用动 `id`；客户端发回的历史 id 与上游给的 id 原样保留。
+4. **其它字段与其它路径不受影响**：`content` / `finish_reason` / `usage` / `role` / `index` 一字未改；`Wire::Responses` / `Anthropic` / `Gemini` / `Completions` 的请求侧、`Wire::Chat` 的 28 条请求侧修复、§4.283–§4.293 的所有挂点均未动。
+
+**已知取舍**（四项）：
+
+- **id 用确定性派生而不是随机**：上游 `wholeCallIDs` 用 `newID()`（随机）。本地用 `placed_call_id(0, i, &name, &args)`：同一回复重复处理得到同一 id、单测可断言、下一轮客户端把这段历史发回时 prompt cache 的前缀更稳定。代价：两个内容完全相同的调用（同 name、同 args、同下标）在不同回复里会得到相同 id —— 但同一轮里同下标不会撞，跨轮也无所谓（客户端只在一个会话里用 id）。
+- **流式 `mend`（`streamCallIDs`）本轮不做**：上游在流式工具调用里首次见到空 `id` 就补一个随机 `"call_"+newID()`、之后同一 `(choice, index)` 再带空 `id` 就删掉 `id` 键（避免客户端用空串覆盖已补的）。本地 Chat 流式无脱敏是**零拷贝逐字透传**，要做就得改成逐 chunk 解析 SSE delta 的编码器，与 §4.289 .8 留的流式去围栏同风险，留作后续单独一节。**实际影响**：走流式的客户端大多自己累积 delta，空 id 的首 delta 仍会被拼成 `id:""`，但它**下一轮**把历史发回来时会走请求侧 §4.247 `call_ids`（已补），所以严格上游那侧的拒绝仍被挡住 —— 流式缺口只影响客户端本地看到的这一轮。
+- **`placed_call_id` 的第一位固定 `0`**：整包回复只有一条消息，上游 `wholeCallIDs` 也没有消息位次。这个 `0` 只参与哈希，不影响正确性；若将来想把回复侧 id 与下一轮请求侧 `call_ids`（用 `at`）对齐成同一个值，需要把 `at` 传进来 —— 目前不必要（请求侧见非空 id 就跳过）。
+- **不校验 `arguments` 是不是合法 JSON**：`reply_call_args` 对字符串原样克隆、对非字符串 `to_string()`。上游 `wholeCallIDs` 也只把 `string(fn.Arguments)` 拿去哈希，不解析。畸形 `arguments`（截断的 JSON 等）不在这里修 —— 那是另一个问题，且客户端自己会报。
+
+与最近几节的接续：§4.289–§4.293 都在**请求**这一头（去围栏是回复侧但由请求的 `response_format` 门控、占位符说明是请求侧）；本节是第一个**无条件、无门控**的回复侧结构修补 —— 与 §4.279 `openai_usage`（回复侧 `usage` 重报）同级，且它与 §4.247 `call_ids` 构成请求侧 / 回复侧的一对。到这一节，Chat 线协议的整包回复侧已经有三道修补：围栏（§4.289）、用量（§4.279）、工具调用（本节）。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
