@@ -42804,7 +42804,7 @@ rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs  FMT=0
 
 | 文件 | 行尾 | 变更 |
 |---|---|---|
-| `crates/gw-protocol/src/responses.rs` | LF | **75129 → 81467 B / 1843 → 1994 行 / 0 CRLF**：`allowed_tool_names`（L389）、`request_to_chat` 三处接线（L662 / L685 / L708）、5 个新测（L1907–1979）；已 rustfmt |
+| `crates/gw-protocol/src/responses.rs` | LF | **75129 → 81467 B / 1843 → 1993 行 / 0 CRLF**：`allowed_tool_names`（L389）、`request_to_chat` 三处接线（L662 / L685 / L708）、5 个新测（L1907–1979）；已 rustfmt |
 
 `relay.rs` 本轮一个字节未改（接线在 `normalize_translated_payload` 的 `Wire::Responses` 分支里，早已存在）。
 
