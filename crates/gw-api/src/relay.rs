@@ -814,6 +814,18 @@ fn normalize_translated_payload(
     if chat::tools_required_filled(&mut v) {
         tracing::info!("已给翻译后的 Chat 请求里工具 schema 的 object 节点补上 required: []（§4.286）");
     }
+    // §4.287：§4.261 `with_history_tools` 同样只挂在 `Wire::Chat` 分支。按需加载工具的 agent
+    // （pi 与 T3 Code 的 `tool_search`）每一轮只声明少数几个工具，历史里却留着上一轮搜出来、
+    // 这一轮已不再声明的工具的调用记录；翻译成 Chat 体之后，那个名字既不在 `tools` 里，也
+    // 没有任何占位声明，逐个核对调用名的上游（Kiro / Bedrock 前面的中继）就指着它拒整轮。
+    // 上游对三种线协议各有一份（`undeclared_tools.go` 的 Chat / Anthropic / Responses 分支），
+    // 本地翻译侧只有一份 Chat 形状要走，所以一个函数就够：给历史调用过、`tools` 没声明过的
+    // 每个名字补一个占位声明；本来一个工具都没声明、客户端也没给 `tool_choice` 的请求再补
+    // `tool_choice: "none"`。放在最后一步，占位声明才不会被前面的整形规则再动一遍；没有
+    // 未声明调用的体一个字节不动。
+    if chat::with_history_tools(&mut v) {
+        tracing::info!("已给翻译后的 Chat 请求里历史上调用过却没声明的工具补上占位声明（§4.287）");
+    }
     Ok(v)
 }
 
@@ -2882,7 +2894,8 @@ mod tests {
                 {"type": "message", "role": "user", "content": "hi"},
                 {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
                 {"type": "function_call_output", "call_id": "call_1", "output": "ok"}
-            ]
+            ],
+            "tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}, "required": []}}]
         });
         let direct = responses_to_chat(&req).unwrap().0;
         let via = normalize_translated_payload(Wire::Responses, &req, None, None).unwrap();
@@ -2959,7 +2972,8 @@ mod tests {
                 {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
                 {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
                 {"type": "message", "role": "user", "content": "bye"}
-            ]
+            ],
+            "tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}, "required": []}}]
         });
         let direct = responses_to_chat(&req).unwrap().0;
         let via = normalize_translated_payload(Wire::Responses, &req, None, None).unwrap();
@@ -3184,5 +3198,108 @@ mod tests {
             serde_json::to_string(&direct).unwrap(),
             serde_json::to_string(&via).unwrap()
         );
+    }
+
+    #[test]
+    fn a_translated_request_calling_an_undeclared_tool_gets_a_stub_declaration() {
+        let req = json!({
+            "model": "claude",
+            "max_tokens": 64,
+            "messages": [
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu_1", "name": "searched_tool", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_1", "content": "ok"}
+                ]},
+                {"role": "user", "content": "next"}
+            ],
+            "tools": [{"name": "lookup", "description": "d", "input_schema": {"type": "object", "properties": {}, "required": []}}]
+        });
+        let chat = normalize_wire_payload(Wire::Anthropic, &req, None, None).expect("valid");
+        let tools = chat["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2, "chat was {chat}");
+        assert_eq!(tools[1]["function"]["name"], "searched_tool");
+        assert_eq!(tools[1]["type"], "function");
+        assert!(tools[1]["function"]["description"].as_str().unwrap().contains("Called earlier"));
+        assert!(chat.get("tool_choice").is_none(), "chat was {chat}");
+    }
+
+    #[test]
+    fn a_translated_toolless_request_with_history_gets_a_stub_and_tool_choice_none() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [
+                {"type": "message", "role": "user", "content": "go"},
+                {"type": "function_call", "call_id": "call_1", "name": "searched_tool", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+                {"type": "message", "role": "user", "content": "next"}
+            ],
+            "tools": []
+        });
+        let chat = normalize_wire_payload(Wire::Responses, &req, None, None).expect("valid");
+        let tools = chat["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1, "chat was {chat}");
+        assert_eq!(tools[0]["function"]["name"], "searched_tool");
+        assert_eq!(chat["tool_choice"], "none", "chat was {chat}");
+    }
+
+    #[test]
+    fn a_translated_request_calling_only_declared_tools_is_untouched_by_history_tools() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [
+                {"type": "message", "role": "user", "content": "go"},
+                {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "ok"}
+            ],
+            "tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}, "required": []}}]
+        });
+        let direct = responses_to_chat(&req).unwrap().0;
+        let via = normalize_translated_payload(Wire::Responses, &req, None, None).unwrap();
+        assert_eq!(
+            serde_json::to_string(&direct).unwrap(),
+            serde_json::to_string(&via).unwrap()
+        );
+        assert_eq!(via["tools"].as_array().unwrap().len(), 1);
+        assert!(via.get("tool_choice").is_none(), "via was {via}");
+    }
+
+    #[test]
+    fn a_gemini_history_call_gets_a_stub_for_its_undeclared_function_name() {
+        let req = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "go"}]},
+                {"role": "model", "parts": [{"functionCall": {"name": "searched_tool", "args": {}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "searched_tool", "response": {}}}]}
+            ],
+            "tools": [{"functionDeclarations": [{"name": "lookup", "parameters": {"type": "object", "properties": {}}}]}]
+        });
+        let chat = normalize_wire_payload(Wire::Gemini, &req, Some("gemini-2"), None).expect("valid");
+        let tools = chat["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2, "chat was {chat}");
+        assert_eq!(tools[1]["function"]["name"], "searched_tool");
+        assert_eq!(tools[1]["function"]["parameters"], json!({"type": "object", "properties": {}}));
+    }
+
+    #[test]
+    fn the_chat_wire_still_adds_history_stubs_through_its_own_branch() {
+        let req = json!({
+            "model": "gpt-5",
+            "messages": [
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "searched_tool", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+                {"role": "user", "content": "next"}
+            ]
+        });
+        let chat = normalize_wire_payload(Wire::Chat, &req, None, None).expect("valid");
+        let tools = chat["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1, "chat was {chat}");
+        assert_eq!(tools[0]["function"]["name"], "searched_tool");
+        assert_eq!(chat["tool_choice"], "none", "chat was {chat}");
     }
 }
