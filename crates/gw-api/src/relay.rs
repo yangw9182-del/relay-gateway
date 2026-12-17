@@ -708,6 +708,14 @@ fn normalize_wire_payload(
             if chat::std_base64_inputs(&mut v) {
                 tracing::info!("已把 Chat 请求里内联图片的 base64 写成标准带 padding 的形状（§4.275）");
             }
+            // §4.276：客户端有时把 Responses 形状的 `response_format` 平铺在 Chat 路由上
+            // 发出来（`{"type":"json_schema","name":…,"schema":…}`），Chat API 只认嵌套在
+            // `json_schema` 里的那种；也有给了 json_schema 却缺 schema 的。这里把平铺的
+            // 规范成嵌套形状、缺 schema 的降成 json_object（schemeless 的 json_schema 等于
+            // 只要求「任意 JSON」），名字缺省 "response"。已经是 Chat 形状的逐字节不动。
+            if chat::structured_output(&mut v) {
+                tracing::info!("已把 Chat 请求里的 response_format 规范成 Chat API 认的形状（§4.276）");
+            }
             Ok(v)
         }
         Wire::Completions => completions::request_to_chat(raw_val),

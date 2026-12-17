@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, VecDeque};
 use bytes::Bytes;
 use serde_json::{json, Map, Value};
 
-use crate::chat::{args_object, first_choice, gemini_finish, make_id, text_of, tool_calls_of, usage_num};
+use crate::chat::{
+    args_object, first_choice, gemini_finish, make_id, text_of, tool_calls_of, usage_num,
+};
 use crate::sse::{frame, SseEvent};
 use crate::StreamEncoder;
 
@@ -51,7 +53,11 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
     if let Some(Value::Array(contents)) = src.get("contents") {
         for item in contents {
             let role_raw = item.get("role").and_then(Value::as_str).unwrap_or("user");
-            let role = if role_raw == "model" { "assistant" } else { "user" };
+            let role = if role_raw == "model" {
+                "assistant"
+            } else {
+                "user"
+            };
             let Some(parts) = item.get("parts").and_then(Value::as_array) else {
                 continue;
             };
@@ -90,7 +96,10 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
                         "type": "function",
                         "function": {"name": name, "arguments": args},
                     }));
-                } else if let Some(fr) = p.get("functionResponse").or_else(|| p.get("function_response")) {
+                } else if let Some(fr) = p
+                    .get("functionResponse")
+                    .or_else(|| p.get("function_response"))
+                {
                     let name = fr.get("name").and_then(Value::as_str).unwrap_or("");
                     let cid = pending_calls
                         .get_mut(name)
@@ -171,7 +180,24 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
             out.insert("stop".into(), st.clone());
         }
         if gc.get("responseMimeType").and_then(Value::as_str) == Some("application/json") {
-            out.insert("response_format".into(), json!({"type": "json_object"}));
+            // §4.276：`responseSchema` 与 `responseMimeType` 是同一件事的两半 ——
+            // 只要「JSON」而丢掉 schema，模型只能瞎猜字段名（magpie 的 `parseGemini`
+            // 把两者一起收进 `Format`）。有 schema 就发 Chat 的 json_schema 形状，
+            // 没有就仍是原来的 `{"type":"json_object"}`，一个字节不差。
+            match gc.get("responseSchema") {
+                Some(schema @ Value::Object(_)) => {
+                    out.insert(
+                        "response_format".into(),
+                        json!({
+                            "type": "json_schema",
+                            "json_schema": {"name": "response", "schema": schema},
+                        }),
+                    );
+                }
+                _ => {
+                    out.insert("response_format".into(), json!({"type": "json_object"}));
+                }
+            }
         }
     }
 
@@ -231,7 +257,9 @@ pub fn response_from_chat(chat: &Value, req_model: &str) -> Value {
         .and_then(Value::as_str)
         .unwrap_or(req_model);
     let choice = first_choice(chat);
-    let msg = choice.and_then(|c| c.get("message")).unwrap_or(&Value::Null);
+    let msg = choice
+        .and_then(|c| c.get("message"))
+        .unwrap_or(&Value::Null);
     let finish = choice
         .and_then(|c| c.get("finish_reason"))
         .and_then(Value::as_str);
@@ -427,9 +455,27 @@ mod tests {
         let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
         assert_eq!(chat["messages"][0]["role"], "system");
         assert_eq!(chat["messages"][1]["role"], "assistant");
-        assert_eq!(chat["messages"][2]["content"][1]["image_url"]["url"], "data:image/jpeg;base64,AA==");
-        assert_eq!(chat["response_format"]["type"], "json_object");
+        assert_eq!(
+            chat["messages"][2]["content"][1]["image_url"]["url"],
+            "data:image/jpeg;base64,AA=="
+        );
+        // §4.276：带 responseSchema 的生成配置发 json_schema 形状（不再丢 schema）。
+        assert_eq!(chat["response_format"]["type"], "json_schema");
+        assert_eq!(
+            chat["response_format"]["json_schema"],
+            json!({"name": "response", "schema": {"type": "object"}})
+        );
         assert_eq!(chat["tool_choice"], "required");
+    }
+
+    #[test]
+    fn without_a_response_schema_json_still_means_json_object() {
+        let req = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generationConfig": {"responseMimeType": "application/json"}
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["response_format"], json!({"type": "json_object"}));
     }
 
     #[test]

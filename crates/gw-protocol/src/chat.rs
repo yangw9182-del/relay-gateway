@@ -3901,6 +3901,97 @@ fn std_base64_data_url(url: &str) -> Option<String> {
     Some(format!("data:{mime};base64,{std}"))
 }
 
+/// 把 Chat 请求里的 `response_format` 规范成 Chat API 认的形状（就地改，返回是否动过）。
+///
+/// 移植 magpie `internal/gateway/format.go` 里 `openAIFormat` + `Format.chat()` 与形状
+/// 有关的那半截（`formatInBody` 的「删字段改说 system prompt」那半截没有移植，见文档 .8）。
+///
+/// 客户端有时把 Responses 形状的 `{"type":"json_schema","name":…,"schema":…}` 平铺在
+/// Chat 路由上发出来，而 Chat API 只认 `{"type":"json_schema","json_schema":{…}}`；
+/// 也有给了 `json_schema` 却缺 `schema` 的（等于只要求「任意 JSON」）。上游把后一种
+/// 降成 `{"type":"json_object"}`（schema 无形状就是任意 JSON 对象），名字缺省为
+/// `"response"`。
+///
+/// 已经是 Chat 形状（嵌套 `json_schema` 有非空 `name` 与存在的 `schema`）的请求逐字节
+/// 不动；`json_object`、其它类型、没有 `response_format`、非对象体都返回 `false`；
+/// `name` / `description` / `strict` 类型不对（与 Go 解成 `Format` 结构体失败同义）也
+/// 整条不动。
+pub fn structured_output(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    let Some(rf) = obj.get("response_format").and_then(Value::as_object) else {
+        return false;
+    };
+    if rf.get("type").and_then(Value::as_str) != Some("json_schema") {
+        return false;
+    }
+    // 嵌套 `json_schema` 存在（且不是 null）时必须是对象，否则与上游解码失败一样整条不动。
+    let nested = match rf.get("json_schema") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(m)) => Some(m),
+        Some(_) => return false,
+    };
+    let src = nested.unwrap_or(rf);
+    // 字段类型校验：Go 把 `Format` 解成结构体，类型对不上就整个 nil（原样返回）。
+    let name = match src.get("name") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(s)) => s.as_str(),
+        Some(_) => return false,
+    };
+    let description = match src.get("description") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return false,
+    };
+    let strict = match src.get("strict") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return false,
+    };
+    let schema = src.get("schema").filter(|v| !v.is_null());
+    // 已经规范的形状：嵌套 json_schema 里已有非空名字与 schema，且外层没有平铺字段。
+    let flat_present = ["name", "description", "schema", "strict"]
+        .iter()
+        .any(|k| rf.contains_key(*k));
+    let nested_extras = nested.is_some_and(|m| {
+        m.keys()
+            .any(|k| !matches!(k.as_str(), "name" | "description" | "schema" | "strict"))
+    });
+    if nested.is_some() && !name.is_empty() && schema.is_some() && !flat_present && !nested_extras {
+        return false;
+    }
+    // schema 无形状 → 降成 json_object（上游 `openAIFormat` 的同一条）。
+    if schema.is_none() {
+        obj.insert(
+            "response_format".to_string(),
+            json!({"type": "json_object"}),
+        );
+        return true;
+    }
+    let mut inner = Map::new();
+    inner.insert(
+        "name".to_string(),
+        Value::String(if name.is_empty() {
+            "response".to_string()
+        } else {
+            name.to_string()
+        }),
+    );
+    if let Some(d) = description {
+        inner.insert("description".to_string(), Value::String(d));
+    }
+    inner.insert("schema".to_string(), schema.cloned().unwrap_or(Value::Null));
+    if let Some(b) = strict {
+        inner.insert("strict".to_string(), Value::Bool(b));
+    }
+    obj.insert(
+        "response_format".to_string(),
+        json!({"type": "json_schema", "json_schema": Value::Object(inner)}),
+    );
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8805,5 +8896,134 @@ mod tests {
         assert_eq!(part["cache_control"], json!({"type": "ephemeral"}));
         assert_eq!(p["messages"][0]["content"], json!("a text-only turn"));
         assert_eq!(p["temperature"], json!(0.5));
+    }
+
+    #[test]
+    fn a_flat_responses_shape_becomes_the_nested_chat_shape_for_structured_output() {
+        let mut p = json!({"messages": [], "response_format": {
+            "type": "json_schema", "name": "person", "description": "a person",
+            "schema": {"type": "object", "properties": {"n": {"type": "string"}}},
+            "strict": true
+        }});
+        assert!(structured_output(&mut p));
+        assert_eq!(
+            p["response_format"],
+            json!({"type": "json_schema", "json_schema": {
+                "name": "person", "description": "a person",
+                "schema": {"type": "object", "properties": {"n": {"type": "string"}}},
+                "strict": true
+            }})
+        );
+        let again = p.clone();
+        assert!(!structured_output(&mut p));
+        assert_eq!(p, again);
+    }
+
+    #[test]
+    fn a_name_of_nothing_becomes_response_for_structured_output() {
+        let mut p = json!({"messages": [], "response_format": {
+            "type": "json_schema", "schema": {"type": "object"}
+        }});
+        assert!(structured_output(&mut p));
+        assert_eq!(
+            p["response_format"]["json_schema"]["name"],
+            json!("response")
+        );
+        assert!(p["response_format"]["json_schema"]
+            .get("description")
+            .is_none());
+        assert!(p["response_format"]["json_schema"].get("strict").is_none());
+    }
+
+    #[test]
+    fn a_schema_that_is_missing_or_null_becomes_json_object_for_structured_output() {
+        for rf in [
+            json!({"type": "json_schema"}),
+            json!({"type": "json_schema", "json_schema": {"name": "x"}}),
+            json!({"type": "json_schema", "schema": null}),
+            json!({"type": "json_schema", "name": "x", "schema": null}),
+        ] {
+            let mut p = json!({"messages": [], "response_format": rf});
+            assert!(structured_output(&mut p));
+            assert_eq!(p["response_format"], json!({"type": "json_object"}));
+        }
+    }
+
+    #[test]
+    fn an_already_nested_chat_shape_is_left_alone_for_structured_output() {
+        let mut p = json!({"messages": [], "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "person", "schema": {"type": "object"}}
+        }});
+        let before = p.clone();
+        assert!(!structured_output(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn json_object_and_unknown_types_are_left_alone_for_structured_output() {
+        let mut obj = json!({"messages": [], "response_format": {"type": "json_object"}});
+        let o0 = obj.clone();
+        assert!(!structured_output(&mut obj));
+        assert_eq!(obj, o0);
+        let mut text = json!({"messages": [], "response_format": {"type": "text"}});
+        let t0 = text.clone();
+        assert!(!structured_output(&mut text));
+        assert_eq!(text, t0);
+        let mut no_type = json!({"messages": [], "response_format": {"name": "x"}});
+        let n0 = no_type.clone();
+        assert!(!structured_output(&mut no_type));
+        assert_eq!(no_type, n0);
+    }
+
+    #[test]
+    fn bodies_without_a_usable_response_format_are_left_alone_for_structured_output() {
+        let mut plain = json!({"messages": [{"role": "user", "content": "hi"}]});
+        let p0 = plain.clone();
+        assert!(!structured_output(&mut plain));
+        assert_eq!(plain, p0);
+        // `response_format` 不是对象。
+        let mut bad = json!({"messages": [], "response_format": "json_object"});
+        let b0 = bad.clone();
+        assert!(!structured_output(&mut bad));
+        assert_eq!(bad, b0);
+        let mut arr = json!([{"response_format": {"type": "json_schema"}}]);
+        assert!(!structured_output(&mut arr));
+        // 嵌套 `json_schema` 不是对象。
+        let mut bad_nested = json!({"messages": [], "response_format": {
+            "type": "json_schema", "json_schema": "x"
+        }});
+        let bn = bad_nested.clone();
+        assert!(!structured_output(&mut bad_nested));
+        assert_eq!(bad_nested, bn);
+        // 字段类型不对：与上游把 Format 解成结构体失败一样整条不动。
+        for rf in [
+            json!({"type": "json_schema", "schema": {"type": "object"}, "name": 7}),
+            json!({"type": "json_schema", "schema": {"type": "object"}, "strict": "yes"}),
+            json!({"type": "json_schema", "schema": {"type": "object"}, "description": []}),
+        ] {
+            let mut p = json!({"messages": [], "response_format": rf});
+            let before = p.clone();
+            assert!(!structured_output(&mut p));
+            assert_eq!(p, before);
+        }
+    }
+
+    #[test]
+    fn other_fields_beside_response_format_survive_for_structured_output() {
+        let mut p = json!({
+            "model": "glm-5.3",
+            "temperature": 0.2,
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {
+                "type": "json_schema", "name": "person",
+                "schema": {"type": "object"}, "strict": false
+            }
+        });
+        assert!(structured_output(&mut p));
+        assert_eq!(p["model"], json!("glm-5.3"));
+        assert_eq!(p["temperature"], json!(0.2));
+        assert_eq!(p["messages"], json!([{"role": "user", "content": "hi"}]));
+        assert_eq!(p["response_format"]["json_schema"]["strict"], json!(false));
     }
 }
