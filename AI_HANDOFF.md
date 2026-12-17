@@ -38000,6 +38000,188 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/responses.rs    FMT=0
 
 与最近几节的接续：§4.272 / §4.273 修 Gemini 的请求 schema，§4.274 删历史里的无名工具调用，§4.275 修内联图片的 base64 写法，§4.276 修 Chat `response_format` 的形状并接回 Gemini 的 `responseSchema`，本节把 Responses 的 `text.format` 接到 Chat 的 `response_format` 上 —— 六节都在同一条「客户端要的结构化输出必须真的传到上游」的线上，同一份「没命中就逐字节不动」的纪律。
 
+### 4.278 Responses 入口把 agent_message 输入项读成用户回合（responses::agent_message_content）
+
+#### 4.278.1 本轮范围与结论
+
+Codex 的子代理机制（MultiAgentV2）用 Responses 的 `input` 项 `{"type":"agent_message", …}` 把任务交给子代理。本地 `request_to_chat`（`crates/gw-protocol/src/responses.rs`）**整个丢掉**它：`input` 的 `match kind` 只认 `function_call`/`function_call_output`/`message`/无 type，`agent_message` 落到 `_` 分支的条件判断里不成立 —— 任务文本一个字都不进 `messages`，子代理拿到的是空对话。另一侧，只认 OpenAI 头几种输入项的 Responses 后端（Qwen 本地服务、Command Code）会直接 400 `Unsupported input item: agent_message`（上游 #5181 / #5259 的现场）。
+
+本轮移植 magpie `internal/gateway/input_kinds.go`（pin `7eb2342`，1800 B）里**与该项语义有关**的那半截：「agent_message 读成用户回合，它的 text 与 images 单独取出」；成为 `responses::agent_message_content` 加 `request_to_chat` 里 `_` 分支的两处小改。
+
+| 输入项 | 旧行为 | 新行为 |
+|---|---|---|
+| `{"type":"agent_message","content":[{"type":"input_text","text":"do the task"}]}` | **整项丢弃**（子代理拿不到任务） | 变成 `{"role":"user","content":"do the task"}` |
+| `agent_message` 带 `role:"developer"` | 整项丢弃 | 同 `message`：翻成 `system` |
+| `agent_message` 带 `role:"assistant"` + 空 content | 整项丢弃 | 同 `message`：空 assistant 也丢（不产生空回合） |
+| `agent_message` 无 `role` | 整项丢弃 | 缺省 `user` |
+| `agent_message` 无 `content` | 整项丢弃 | `{"role":"user","content":""}` |
+| `agent_message` 的 content 含 `{"type":"encrypted_content","encrypted_content":"…"}` | 整项丢弃 | 该 part 丢掉，文字与图片留着 |
+| `agent_message` 的 content 含 `input_image`（`image_url` 字符串或 `{url}` 对象） | 整项丢弃 | 变成 `{"type":"image_url","image_url":{"url":…}}` |
+| `message`（或无 type 但带 `role`/`content`）的 content 含未知 part | 原样透传（`content_parts_to_chat` 的 `_ => parts.push(item.clone())`） | **不变**，仍原样透传 |
+| `{"type":"custom_tool_call"}` 等其它项 | 整项丢弃 | 不变，仍整项丢弃 |
+| 无 `input` / `input` 是字符串 / 数组里混裸字符串 | 原样 | 不变 |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/responses.rs`：私有 `fn agent_message_content(v: &Value) -> Value` + `request_to_chat` 的 `_` 分支认 `agent_message` + 4 个新测 |
+| 挂点 | `request_to_chat` 的 `input` 数组循环（Chat 请求体构造期，不是 `normalize_wire_payload`） |
+| 依赖 | 无新增（`Cargo.toml` / `Cargo.lock` 不动；纯 `serde_json`） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 327 → **331**）；clippy 零 warning；`rustfmt --check responses.rs` RC=0 |
+
+**只做「读进来」，不做上游那半边「被拒后重译」**：上游 `input_kinds.go` 的价值全在 `hasOtherItem` → `inputKindsRefused(model)` → `markUnfit` → 下一次同模型请求改走转译；本地没有 unfit 重试记忆层（历来不做，见 §4.274/.275/.276/.277 的取舍）。所以本轮把「转译」**无条件做掉**：`agent_message` 一律读成用户回合 —— 对能认它的后端，它本来就是这个意思；对不认它的后端，改成用户回合正好是它们要的。副作用是没有「先按原样发一次」的试探，但原样发的那次本地从来就没成功过（被 `_` 分支丢掉）。
+
+**与 `.8` 的关系**：`custom_tool_call` / `local_shell_call` / `web_search_call` 等项仍是整项丢弃 —— 它们要「把 custom tool 当 function 发、把结果包回 `custom_tool_call`」才是完整转译，属 `mag_custom_tool.go` 的 unfit 层 + 流式事件，本轮不做（见 .8）。
+
+#### 4.278.2 契约一：`agent_message_content`
+
+```rust
+fn agent_message_content(v: &Value) -> Value
+```
+
+1. 不是数组（字符串 / 对象 / `null` / 缺失时由调用点兜住）→ 直接交 `content_parts_to_chat(v)`，与旧路径逐字节一致。
+2. 是数组 → 只留 `type` ∈ {`input_text`, `output_text`, `text`, `input_image`} 的 part（其余如 `encrypted_content`、`reasoning_text`、认不得的 kind 全丢），**保持原顺序**。
+3. 把留下的数组交 `content_parts_to_chat` —— 于是文字折叠成一个字符串（全是文字时）、带图片时变成 `{"type":"text"…}` + `{"type":"image_url"…}` 的数组、空数组变成 `json!("")`。这三条都是复用既有函数，不另写一遍折叠逻辑。
+
+**为什么复用 `content_parts_to_chat`**：`agent_message` 的文字/图片语义与 `message` 完全一样（`input_text` → `text`、`input_image` → `image_url`、全文字折叠）；差别只在「别的 part 怎么处理」。所以只在**过滤**这一步分叉。
+
+**为什么丢弃而不是透传**：`encrypted_content` 是 Responses 自家的密封体，Chat API 不认；透传会让严格后端 400，而它承载的是「原文重放」用的密文，对上游模型没有任何语义价值。`message` 项仍透传未知 part，是因为那条路径历来如此（不动旧行为）。
+
+#### 4.278.3 契约二：`request_to_chat` 的 `_` 分支
+
+原条件（`crates/gw-protocol/src/responses.rs`，`input` 数组循环内）：
+
+```rust
+_ => {
+    if kind == Some("message")
+        || (kind.is_none() && (obj.contains_key("role") || obj.contains_key("content")))
+    { … }
+}
+```
+
+改为：
+
+```rust
+_ => {
+    // §4.278：`agent_message` 是 Codex 子代理交任务用的输入项，role 缺省当
+    // 用户回合；它的 content 里可以有 `encrypted_content` 这种 Chat API 不认的
+    // 部分，只留文字与图片（移植 magpie `input_kinds.go` 的口径）。
+    if kind == Some("message")
+        || kind == Some("agent_message")
+        || (kind.is_none()
+            && (obj.contains_key("role") || obj.contains_key("content")))
+    {
+        let mut role = obj.get("role").and_then(Value::as_str).unwrap_or("user");
+        if role == "developer" {
+            role = "system";
+        }
+        let content = if kind == Some("agent_message") {
+            obj.get("content")
+                .map(agent_message_content)
+                .unwrap_or_else(|| Value::String(String::new()))
+        } else {
+            obj.get("content")
+                .map(content_parts_to_chat)
+                .unwrap_or_else(|| Value::String(String::new()))
+        };
+        if role == "assistant" && content == json!("") {
+            continue;
+        }
+        messages.push(json!({"role": role, "content": content}));
+    }
+}
+```
+
+要点：
+
+- **只多一个 `|| kind == Some("agent_message")`** 和 content 的三元；`role` 归一（`developer` → `system`）、空 assistant 跳过、状态码与返回值全不变。
+- `agent_message` 走**同一套** role 处理：它本来就没有 role，缺省 `user` 正确；若客户端带了 `role:"developer"`（多代理编排里确实有）也跟着翻成 `system`，与 `message` 一致。
+- `content` 缺失 → `""`；`content` 是字符串 → `content_parts_to_chat` 原样返回该字符串（`agent_message_content` 的早退分支）。
+
+#### 4.278.4 与同族函数关系表
+
+| 函数 / 章节 | 顺序 | 分工 |
+|---|---|---|
+| `content_parts_to_chat`（既有） | 内层 | 把 Responses 的 content part 折成 Chat 的 `content`（字符串或 `text`/`image_url` 数组）；本节复用它 |
+| `agent_message_content`（**本节**） | 内层 | 先滤掉 Chat 不认的 part，再交上一行 |
+| `chat_response_format`（§4.277） | 稍后（同函数内） | 只把 `text.format` 翻成 `response_format`；不动 `input` |
+| `gemini.rs request_to_chat`（§4.276） | 另一入口 | Gemini → Chat 的转换；不经过本节 |
+| `coding` 侧 `normalize_wire_payload` 的 Chat 分支（§4.242–§4.276） | 更后 | 那一串在 **Chat 请求已成形之后**跑；本节在它之前（Responses → Chat 的转换期）就把项读对 |
+| `nameless_calls_out`（§4.274） | 更后 | 删历史里名字为空的工具调用；`agent_message` 不是 `function_call`，不相交 |
+
+**为什么在转换入口而不是 `normalize_wire_payload`**：`agent_message` 是 **Responses** 的形状，Chat 侧没有这个概念。一旦进了 `messages`，信息就只剩 `role`/`content`；过了这一站就再也认不出「这原本是个 agent_message」。所以必须在 `request_to_chat` 里处理。
+
+#### 4.278.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 只留四个 kind | `input_text`/`output_text`/`text`/`input_image` 白名单 | 与 `content_parts_to_chat` 认识的输入 part 同一套；其余对 Chat 无意义 |
+| 保持原顺序 | `filter` + `cloned`（不重排） | 文字与图片的相对位置是语义的一部分 |
+| 全文字折叠成字符串 | 复用 `content_parts_to_chat` | 与 `message` 完全同一条路，测试钉住 |
+| 空数组 → `""` | 复用同上 | 不留 `content:[]` 让后端拒 |
+| 非数组原样 | `let Value::Array(arr) = v else { return content_parts_to_chat(v) }` | 字符串 content 一个字不丢 |
+| `role` 缺省 `user` | `.unwrap_or("user")` | 上游文档口径：agent_message 读作 user 的回合 |
+| `role:"developer"` → `system` | 与 `message` 共用那段 | 不引入第二套角色映射 |
+| 空 assistant 仍跳过 | `role == "assistant" && content == json!("")` | 旧规则；不影响 user/system |
+| 无门控 | 直接认 `agent_message` | 形状问题对所有后端一样；上游也不按厂商分 |
+| 不透传未知 part | 只对 `agent_message` 生效 | Chat API 不认 `encrypted_content`；`message` 的旧透传行为保持不动 |
+
+#### 4.278.6 接入点与出口分发
+
+代码位置：`crates/gw-protocol/src/responses.rs`
+- `agent_message_content`：L57–77（`content_parts_to_chat` 之后、`namespace_encoded` 之前）。
+- 调用点：`request_to_chat` 的 `input` 数组循环、`_` 分支内（L298–326）。
+
+调用链（真实运行路径）：`relay.rs` 的 Responses 入口 → `responses::request_to_chat(&body)` → 本节（`input` 项读成 `messages`）→ `parse` → `relay_any`（发上游）→ 回复侧 `responses::response_from_chat`。本轮**不动**回复侧：`custom_tool_call` 之类的回包形状（上游要「把 function 调用变回 `custom_tool_call`」）属 `mag_custom_tool.go`，见 .8。
+
+**覆盖范围**：凡走 Responses 入口的请求都被覆盖（`responses` 路由、以及任何把 Responses 体交给 `request_to_chat` 的调用点）。**不经过**该函数的原样转发路径（`relay_passthrough*`）不享受本节 —— 与前几节同边界。
+
+**不覆盖**：`input` 是字符串时（无项可读）；`input` 数组里 `agent_message` 之外的非头几种项（`custom_tool_call`、`local_shell_call`、`web_search_call`、`mcp_call`…）仍整项丢弃。
+
+#### 4.278.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0
+cargo test --workspace                                         RC=0
+    gw-api 55 / gw-cli 4 / gw-core 34 / gw-runtime 146
+    gw-protocol 331（327 + 4），0 failed
+cargo clippy -p gw-protocol -p gw-api --all-targets             CLIPPY_DONE（新代码零 warning）
+rustfmt --edition 2021 --check crates/gw-protocol/src/responses.rs   FMT=0
+```
+
+4 个单测（`mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `an_agent_message_becomes_a_user_turn_for_responses` | `agent_message` 变 `{"role":"user","content":"do the task"}`，与前面的普通 `message` 并列 |
+| `an_agent_message_keeps_only_text_and_images_for_responses` | `input_text` + `encrypted_content` + `input_image` → 只剩两个 part（`text` 与 `image_url`）；整个 Chat 体里不含密文串 |
+| `an_agent_message_reads_its_role_and_survives_a_missing_content_for_responses` | `role:"developer"` → `system`；无 `content` → `""` |
+| `a_plain_message_keeps_other_content_parts_as_it_came_for_responses` | 普通 `message` 的 `encrypted_content` **仍原样透传**（本节没改旧行为） |
+
+改动文件清单（1 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/responses.rs` | LF | **35230 B → 39388 B / 933 → 1028 行**：新增 `agent_message_content`（21 行含中文 `///`）+ `request_to_chat` 的 `_` 分支两处小改 + 4 个测；已 rustfmt |
+
+#### 4.278.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（五条）：
+
+1. **`message` 项一个字节不变**：`content` 仍走 `content_parts_to_chat`，未知 part 仍透传（新测 `a_plain_message_keeps_other_content_parts_as_it_came_for_responses` 钉住）。
+2. **无 type 但带 `role`/`content` 的项不变**：旧条件原样保留。
+3. **`function_call` / `function_call_output` 不变**：走各自分支，本节不碰。
+4. **`input` 是字符串 / 无 `input` / 数组里裸字符串不变**：那几条旧分支没动。
+5. **`role` 归一与空 assistant 跳过规则不变**：`developer` → `system` 那段逐字保留，空 assistant 照样不产生回合。
+
+**已知取舍**（四项）：
+
+- **unfit 层未移植**：上游 `hasOtherItem` + `inputKindsRefused(model)` + `markUnfit` 是「被 400 拒 → 记住 → 下次转译」的记忆层。本地无重试层，所以转译无条件做 —— 见 .1 末段的理由。
+- **`custom_tool_call` 等项仍整项丢弃**：完整转译要「把 `type:"custom"` 的工具当 function 发出去、把回来的 function 调用包成 `custom_tool_call` / `custom_tool_call_output`」，还得支持 `response.custom_tool_call_input.delta` 流式事件（`mag_custom_tool.go` 的 `customSchema` + `customStream`）。本地回复侧与流式编码器都没有对应逻辑，本轮不碰。
+- **`local_shell_call` / `web_search_call` / `mcp_call` / `compaction` 等仍丢弃**：上游对这些各有另一半（本地 shell 结果、搜索命中、MCP 结果、压缩摘要），不是「换个 type 就能读」的事。
+- **`agent_message` 的 `id` / 其它顶层字段不搬**：Chat 的 `messages` 项只认 `role`/`content`（工具回合另算），多带字段会被严格后端拒。
+
+与最近几节的接续：§4.275 修 Chat 请求里内联图片的 base64 写法，§4.276 修 Chat 的 `response_format` 形状 + Gemini 入口的 `responseSchema`，§4.277 把 Responses 的 `text.format` 翻成 `response_format`，本节把 Responses 的 `agent_message` 输入项读成用户回合 —— 四节都在「把客户端的形状翻成上游认的形状」，且都在没命中时逐字节不动。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
