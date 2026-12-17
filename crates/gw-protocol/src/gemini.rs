@@ -6,7 +6,8 @@ use bytes::Bytes;
 use serde_json::{json, Map, Value};
 
 use crate::chat::{
-    args_object, first_choice, gemini_finish, make_id, text_of, tool_calls_of, usage_num,
+    args_object, first_choice, gemini_finish, make_id, text_of, thinking_of, tool_calls_of,
+    usage_num,
 };
 use crate::sse::{frame, SseEvent};
 use crate::StreamEncoder;
@@ -293,6 +294,22 @@ fn thinking_effort(gc: &Value) -> Option<&'static str> {
     }
 }
 
+/// 流式增量里的思考：`reasoning_content` → `reasoning` → `reasoning_text` 第一个非空字符串。
+/// §4.307：与 `responses.rs` 的 `delta_thinking` 同口径（流式三个键；非流式的
+/// `thinking` 键仍由 `thinking_of` 读）。
+fn delta_thinking(delta: &Value) -> &str {
+    for k in ["reasoning_content", "reasoning", "reasoning_text"] {
+        if let Some(s) = delta.get(k).and_then(Value::as_str) {
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    ""
+}
+
+/// §4.307：Chat 回复带的思考（经 `thinking_of` 取）变成排在文本前面的
+/// `{"thought": true, "text": ...}` part（Gemini 的 thought part）。
 pub fn response_from_chat(chat: &Value, req_model: &str) -> Value {
     let model = chat
         .get("model")
@@ -306,11 +323,17 @@ pub fn response_from_chat(chat: &Value, req_model: &str) -> Value {
         .and_then(|c| c.get("finish_reason"))
         .and_then(Value::as_str);
 
+    let think = thinking_of(msg);
     let text = msg.get("content").map(text_of).unwrap_or_default();
     let calls = tool_calls_of(msg);
 
     let mut parts: Vec<Value> = Vec::new();
-    if !text.is_empty() || calls.is_empty() {
+    if !think.is_empty() {
+        parts.push(json!({"thought": true, "text": think}));
+    }
+    // 只有思考、没有正文也没有工具调用时不补空文本 part；没有思考时与旧条件
+    // `!text.is_empty() || calls.is_empty()` 完全等价。
+    if !text.is_empty() || (think.is_empty() && calls.is_empty()) {
         parts.push(json!({"text": text}));
     }
     for c in &calls {
@@ -432,6 +455,19 @@ impl StreamEncoder for GeminiStreamEncoder {
             return out;
         };
         let delta = c0.get("delta").unwrap_or(&Value::Null);
+        // §4.307：流式思考逐块发成带 `thought: true` 的 part（与正文 text 同口径），
+        // final 块只带 tools 与 finishReason，不重复累积思考。
+        let think = delta_thinking(delta);
+        if !think.is_empty() {
+            let payload = json!({
+                "candidates": [{
+                    "content": {"role": "model", "parts": [{"thought": true, "text": think}]},
+                    "index": 0
+                }],
+                "modelVersion": self.model,
+            });
+            out.push(frame(None, &payload.to_string()));
+        }
         if let Some(txt) = delta.get("content").and_then(Value::as_str) {
             if !txt.is_empty() {
                 let payload = json!({
@@ -645,5 +681,121 @@ mod tests {
             serde_json::to_string(&chat).unwrap(),
             serde_json::to_string(&direct).unwrap()
         );
+    }
+
+    /// 把流式编码器吐出的字节按 SSE 事件解析成 JSON 负载列表。
+    fn stream_payloads(enc: &mut GeminiStreamEncoder, raw: &str) -> Vec<Value> {
+        let mut buf = SseBuffer::new();
+        buf.push(raw.as_bytes());
+        let mut out = Vec::new();
+        while let Some(ev) = buf.next_event() {
+            for b in enc.on_event(ev) {
+                let text = String::from_utf8_lossy(&b).to_string();
+                let body = text
+                    .lines()
+                    .find_map(|l| l.strip_prefix("data: "))
+                    .expect("data line");
+                out.push(serde_json::from_str(body).expect("json payload"));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_whole_reply_with_thinking_gets_a_thought_part_before_the_text() {
+        let chat = json!({
+            "model": "gemini-2.5-flash",
+            "choices": [{
+                "message": {"role": "assistant", "content": "Hi", "reasoning_content": "why"},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+        });
+        let res = response_from_chat(&chat, "gemini-2.5-flash");
+        assert_eq!(
+            res["candidates"][0]["content"]["parts"],
+            json!([
+                {"thought": true, "text": "why"},
+                {"text": "Hi"}
+            ])
+        );
+        assert_eq!(res["candidates"][0]["finishReason"], "STOP");
+    }
+
+    #[test]
+    fn a_whole_reply_with_only_thinking_has_no_empty_text_part() {
+        for key in ["reasoning_content", "reasoning", "thinking"] {
+            let chat = json!({
+                "model": "gemini-2.5-flash",
+                "choices": [{
+                    "message": {"role": "assistant", "content": "", key: "why"},
+                    "finish_reason": "stop"
+                }]
+            });
+            let res = response_from_chat(&chat, "gemini-2.5-flash");
+            assert_eq!(
+                res["candidates"][0]["content"]["parts"],
+                json!([{"thought": true, "text": "why"}]),
+                "key {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_whole_reply_without_thinking_keeps_its_single_text_part() {
+        let chat = json!({
+            "model": "gemini-2.5-flash",
+            "choices": [{
+                "message": {"role": "assistant", "content": "Hi"},
+                "finish_reason": "stop"
+            }]
+        });
+        let res = response_from_chat(&chat, "gemini-2.5-flash");
+        assert_eq!(
+            res["candidates"][0]["content"]["parts"],
+            json!([{"text": "Hi"}])
+        );
+    }
+
+    #[test]
+    fn the_reasoning_of_a_streamed_reply_becomes_a_thought_part() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"why\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "why"}])
+        );
+        assert!(events[0]["candidates"][0].get("finishReason").is_none());
+        assert_eq!(
+            events[1]["candidates"][0]["content"]["parts"],
+            json!([{"text": "Hello"}])
+        );
+        assert_eq!(events[2]["candidates"][0]["finishReason"], "STOP");
+        assert_eq!(events[2]["candidates"][0]["content"]["parts"], json!([]));
+    }
+
+    #[test]
+    fn streamed_reasoning_under_the_reasoning_or_reasoning_text_key_also_counts() {
+        for key in ["reasoning", "reasoning_text"] {
+            let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+            let raw = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"{key}\":\"hmm\"}}}}]}}\n\ndata: [DONE]\n\n"
+            );
+            let events = stream_payloads(&mut enc, &raw);
+            assert_eq!(
+                events[0]["candidates"][0]["content"]["parts"],
+                json!([{"thought": true, "text": "hmm"}]),
+                "key {key}"
+            );
+        }
     }
 }
