@@ -410,6 +410,17 @@ pub fn request_to_chat(v: &Value) -> Result<(Value, bool), String> {
     Ok((Value::Object(out), is_stream))
 }
 
+/// 一个 `output_text` 内容部件：`annotations` 列表**总是**写出来（空表也行），与 OpenAI
+/// 自己的回复一致。
+///
+/// 移植 magpie `internal/gateway/output_text_shape.go` 的 `annotatePart` 想保住的形状：
+/// AI SDK 的 `openaiResponsesResponseSchema` 要求整包回复里每个 `output_text` 部件都带
+/// `annotations`，缺了就整条回复判成「Invalid JSON response」；流式 schema 不读部件，
+/// 所以只有非流式会炸。
+fn text_part(text: &str) -> Value {
+    json!({"type": "output_text", "text": text, "annotations": []})
+}
+
 /// Chat Completions JSON 响应 → Responses API JSON（含文本与 `tool_calls`）。
 pub fn response_from_chat(val: &Value) -> Option<Value> {
     let choice = first_choice(val)?;
@@ -422,7 +433,7 @@ pub fn response_from_chat(val: &Value) -> Option<Value> {
             "id": make_id("msg", "resp"),
             "role": "assistant",
             "status": "completed",
-            "content": [{"type": "output_text", "text": text}]
+            "content": [text_part(&text)]
         }));
     }
     if let Some(Value::Array(tcs)) = msg.get("tool_calls") {
@@ -546,7 +557,7 @@ impl ResponsesStreamEncoder {
             "item_id": self.msg_item_id,
             "output_index": oi,
             "content_index": 0,
-            "part": {"type": "output_text", "text": ""}
+            "part": text_part("")
         });
         out.push(frame(
             Some("response.content_part.added"),
@@ -577,7 +588,7 @@ impl ResponsesStreamEncoder {
                 "item_id": self.msg_item_id,
                 "output_index": oi,
                 "content_index": 0,
-                "part": {"type": "output_text", "text": self.text_acc},
+                "part": text_part(&self.text_acc),
             });
             out.push(frame(
                 Some("response.content_part.done"),
@@ -591,7 +602,7 @@ impl ResponsesStreamEncoder {
                     "id": self.msg_item_id,
                     "role": "assistant",
                     "status": "completed",
-                    "content": [{"type": "output_text", "text": self.text_acc}],
+                    "content": [text_part(&self.text_acc)],
                 }
             });
             out.push(frame(
@@ -616,7 +627,7 @@ impl ResponsesStreamEncoder {
                 "id": self.msg_item_id,
                 "role": "assistant",
                 "status": "completed",
-                "content": [{"type": "output_text", "text": self.text_acc}],
+                "content": [text_part(&self.text_acc)],
             }));
         }
         for t in self.tools.values_mut() {
@@ -1024,5 +1035,83 @@ mod tests {
         assert_eq!(content.len(), 2);
         assert_eq!(content[1]["type"], "encrypted_content");
         assert_eq!(content[1]["encrypted_content"], "KEPT");
+    }
+
+    #[test]
+    fn a_whole_replys_output_text_parts_carry_their_annotations_for_responses() {
+        let chat = json!({
+            "id": "chatcmpl_1",
+            "created": 7,
+            "model": "gpt-5",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hi"}}]
+        });
+        let out = response_from_chat(&chat).expect("converted");
+        assert_eq!(out["output"][0]["content"][0]["type"], "output_text");
+        assert_eq!(out["output"][0]["content"][0]["text"], "Hi");
+        assert_eq!(out["output"][0]["content"][0]["annotations"], json!([]));
+    }
+
+    #[test]
+    fn an_empty_whole_reply_still_carries_an_empty_annotations_list_for_responses() {
+        let chat = json!({
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": ""}}]
+        });
+        let out = response_from_chat(&chat).expect("converted");
+        assert_eq!(out["output"][0]["content"][0]["text"], "");
+        assert_eq!(out["output"][0]["content"][0]["annotations"], json!([]));
+    }
+
+    #[test]
+    fn every_streamed_output_text_part_carries_its_annotations_for_responses() {
+        let mut enc = ResponsesStreamEncoder::new("gpt-5");
+        let mut buf = SseBuffer::new();
+        buf.push(
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .as_bytes(),
+        );
+        let mut parts = 0;
+        while let Some(ev) = buf.next_event() {
+            for b in enc.on_event(ev) {
+                let text = String::from_utf8_lossy(&b).to_string();
+                for line in text.lines() {
+                    let Some(data) = line.strip_prefix("data: ") else {
+                        continue;
+                    };
+                    let Ok(v) = serde_json::from_str::<Value>(data) else {
+                        continue;
+                    };
+                    for holder in [
+                        v.get("part"),
+                        v.pointer("/item/content/0"),
+                        v.pointer("/response/output/0/content/0"),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        if holder.get("type").and_then(Value::as_str) == Some("output_text") {
+                            parts += 1;
+                            assert_eq!(holder["annotations"], json!([]), "part {holder}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            parts >= 4,
+            "only {parts} output_text parts carried annotations"
+        );
+    }
+
+    #[test]
+    fn text_part_keeps_its_text_and_an_empty_annotations_list() {
+        assert_eq!(
+            text_part("hey"),
+            json!({"type": "output_text", "text": "hey", "annotations": []})
+        );
+        assert_eq!(text_part("")["text"], "");
     }
 }
