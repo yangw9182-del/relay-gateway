@@ -44244,6 +44244,315 @@ base_tree 46e9eb10 → tree 752a86a4c997a6f2c6efbdaef8ca3f01e9df466c
 
 **与最近几节的接续**：§4.301 的 `configuration_update` 改 effort、§4.302 的中途 system/developer → system-reminder、§4.303 的 `reasoning` 输入项 → `reasoning_content` 都在 Responses 的**请求侧**（`request_to_chat`）；本节补的是 Responses 的**回复侧**（`response_from_chat` / `ResponsesStreamEncoder`），与 §4.303 构成「读回 reasoning、写出 reasoning」的一对。`request_to_chat` 其余未移植项（`input_file` 输入项、`web_search_call` 输入项）仍留待后续单独评估；本节的流式多轮 thinking 交错（上游 `openItem` 换 kind 开新 item）与 `encrypted_content` 密封体面也一并留待后续。
 
+### 4.305 Responses 翻译侧：`input_file` 输入项与 content 里的 `input_file` 部件折成 `[attachment …]` 文字（responses::request_to_chat）
+
+#### 4.305.1 本轮范围与结论
+
+§4.302 / §4.303 在 Responses 的请求侧补了 system-reminder 与 `reasoning` 输入项，§4.304 补了回复侧的 reasoning 输出项。这一节回到 `request_to_chat` 的输入项循环，补上**文件附件**这一路：Codex 会把 PDF（或任意文件）直接丢进 Responses 请求——要么是 `input[]` 里一个独立的 `{"type":"input_file", "file_data": …, "filename": …}` 项，要么是 message 的 `content[]` 里一个 `{"type":"input_file", …}` 部件。
+
+改动前本地两条路都不完整：`content_parts_to_chat` 的 `_ =>` 分支把 `input_file` 部件**原样克隆**进 Chat 的 `content` 数组（Chat 上游不认 `input_file` 这种 part，会被拒或报错），而独立的 `input_file` 输入项落进 `_ => {}` 整项丢掉。上游 magpie（`mag_responses_base.go`）的做法是：`readResponsesFor` 对 `it.Type == "input_file"` 调 `chatFile(it.FileData, it.FileID, it.Filename)` 得一个 `File` part 并产一条 user 消息（视频走 `videoFileType` → `videoPart`，本地无）。`responsesParts` 对 content 里的 `input_file` 部件取 `cmp.Or(it.FileData, it.FileURL, it.File.FileData)` 等三段字段调 `chatFile`。到 Chat 上游时 `buildChat` 的 `case File:` 对非视频文件只产 `{"type":"text","text":attachmentText(p)}`——也就是 `[attachment <MediaType>]`（有 URL/id 时 `[attachment <MediaType>: <URL>]`），**文件本体不上行，只告诉模型有这么一个附件**。
+
+本轮按同样口径落地：**`input_file` 折成一条 `[attachment …]` 文字**（content 部件 → text part，独立项 → user 消息），**没有 `input_file` 的请求一个字节不变**。
+
+| 入口（本地） | 之前 | 之后 |
+|---|---|---|
+| message 的 `content[]` 里有 `{"type":"input_file","file_data":"data:application/pdf;base64,…","filename":"a.pdf"}` | 原样克隆进 `content` 数组（Chat 不认） | 折成 `{"type":"text","text":"[attachment application/pdf]"}`；整条 content 全是 text 时再被拼成字符串 |
+| content 里的 `input_file` 带裸 base64 `file_data` + `filename:"shot.PNG"` | 原样克隆 | `[attachment image/png]`（后缀推 MIME） |
+| content 里的 `input_file` 只有 `file_id:"file-123"` + `filename:"report.pdf"` | 原样克隆 | `[attachment application/pdf: file-123]` |
+| 独立输入项 `{"type":"input_file","filename":"document.pdf","file_data":"data:…"}` | 落 `_ => {}` 整项丢掉 | 追加一条 `{"role":"user","content":"[attachment application/pdf]"}` |
+| `input_file` 既无 `file_data`/`file_url` 也无 `file_id`（只有 `filename`） | content 里原样克隆 / 独立项丢掉 | **整条丢弃**（不产 text part / 不产 user 消息） |
+| 请求里没有 `input_file` | 原样 | **逐字节等价** |
+
+**依据**（上游 `mag_responses_base.go` / `mag_chat.go` / `mag_ir.go`，pin 7eb2342）：
+
+```go
+// readResponsesFor：独立的 input_file 输入项（L401–411）
+case it.Type == "input_file":
+    if videoFileType(it.FileData, it.Filename) {
+        r.Messages = append(r.Messages, Message{Role: "user", Parts: []Part{videoPart(...)}})
+    } else if p, ok := chatFile(it.FileData, it.FileID, it.Filename); ok {
+        r.Messages = append(r.Messages, Message{Role: "user", Parts: []Part{p}})
+    }
+
+// responsesParts：content 里的 input_file 部件（L1251–1264）
+case "input_file":
+    src := cmp.Or(it.FileData, it.FileURL, it.File.FileData)
+    // video 分支略
+    p, ok := chatFile(src, cmp.Or(it.FileID, it.File.FileID), cmp.Or(it.Filename, it.File.Filename))
+```
+
+```go
+// mag_chat.go chatFile（L356–370）：文字化之前先把三段字段归一成 File part
+func chatFile(data, id, name string) (Part, bool) {
+    mt, _, _ := strings.Cut(mime.TypeByExtension(strings.ToLower(path.Ext(name))), ";")
+    switch {
+    case strings.HasPrefix(data, "data:"):
+        if p := imagePart(data); p.Data != "" {
+            return Part{Kind: File, MediaType: cmp.Or(p.MediaType, mt, "application/octet-stream"), Data: p.Data}, true
+        }
+    case data != "":
+        return Part{Kind: File, MediaType: cmp.Or(mt, "application/octet-stream"), Data: data}, true
+    }
+    if id != "" {
+        return Part{Kind: File, MediaType: cmp.Or(mt, "application/octet-stream"), URL: id}, true
+    }
+    return Part{}, false
+}
+
+// mag_ir.go attachmentText（L134–139）
+if p.URL != "" { return "[attachment " + p.MediaType + ": " + p.URL + "]" }
+return "[attachment " + p.MediaType + "]"
+
+// mag_chat.go buildChat：case File（L678–687），非视频只写一条 text part
+content = append(content, map[string]any{"type": "text", "text": attachmentText(p)})
+```
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/responses.rs`：新增 `file_media_type`（后缀→MIME 表）、`chat_attachment`（折 `[attachment …]`）、`input_file_fields`（flat/嵌套取三段字段）；`content_parts_to_chat` 加 `"input_file"` 分支；`request_to_chat` 加 `Some("input_file")` 分支；7 个单测 |
+| 接线 | 无单独接线：`relay.rs::normalize_translated_payload` 的 `Wire::Responses` 分支本来就调 `responses::request_to_chat(raw_val)`；`chat.rs` / `relay.rs` 一行未动 |
+| 其它输入项 | 不动（§4.296–§4.303 的 `additional_tools` / `tool_search` / `custom_tool_call` / `configuration_update` / `reasoning` / system-reminder 分支一行未改） |
+| 依赖 | 无新增（Cargo.toml / Cargo.lock 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 423 → **430**）；`rustfmt --check` RC=0；clippy 无新 warning |
+
+#### 4.305.2 契约一：后缀 → MIME 的内置表（`file_media_type`）
+
+```rust
+/// §4.305：按文件名后缀推 MIME（移植 Go `mime.TypeByExtension` 的常用内置表；
+/// 未知后缀返回 `None`，调用方退回 `application/octet-stream`）。
+fn file_media_type(name: &str) -> Option<&'static str> {
+    let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
+    match ext.as_str() {
+        "pdf" => Some("application/pdf"),
+        "png" => Some("image/png"),
+        // …共 34 个后缀分支（见下）
+        _ => None,
+    }
+}
+```
+
+1. **取后缀**：`name.rsplit_once('.')?.1`，最后一个点之后的部分，再 `to_ascii_lowercase()`（`shot.PNG` → `png`）。没有点的文件名在 `?` 处返回 `None`。
+2. **表的内容**（常用内置表，非完整 IANA）：`avif image/avif`、`bmp image/bmp`、`css text/css`、`csv text/csv`、`doc application/msword`、`docx application/vnd.openxmlformats-officedocument.wordprocessingml.document`、`gif image/gif`、`gz application/gzip`、`htm|html text/html`、`ico image/vnd.microsoft.icon`、`jpeg|jpg image/jpeg`、`js|mjs text/javascript`、`json application/json`、`md text/markdown`、`mp3 audio/mpeg`、`mp4 video/mp4`、`pdf application/pdf`、`png image/png`、`ppt application/vnd.ms-powerpoint`、`pptx application/vnd.openxmlformats-officedocument.presentationml.presentation`、`svg image/svg+xml`、`tar application/x-tar`、`tif|tiff image/tiff`、`txt text/plain`、`wasm application/wasm`、`wav audio/wav`、`webp image/webp`、`xls application/vnd.ms-excel`、`xlsx application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`、`xml text/xml`、`zip application/zip`。
+3. **未知后缀返回 `None`**：调用方 `by_name.unwrap_or("application/octet-stream")` 兜底，不会因为后缀不认识而丢附件。
+4. **只用于裸数据与 `file_id` 两路**：`data:` URL 的 MIME 直接从 URL 头取（见契约二），文件名后缀不参与。
+5. **大小写不敏感**：`to_ascii_lowercase()` 只处理 ASCII，文件名里的非 ASCII 字节原样保留（查表必然落 `_`）。
+
+#### 4.305.3 契约二：`chat_attachment` 与 `input_file_fields`
+
+**`chat_attachment(data, id, name) -> Option<String>`**（移植 `chatFile` 的三段判断 + `attachmentText` 的两条输出）：
+
+```rust
+fn chat_attachment(data: &str, id: &str, name: &str) -> Option<String> {
+    let by_name = file_media_type(name);
+    if let Some(rest) = data.strip_prefix("data:") {
+        if let Some((meta, body)) = rest.split_once(',') {
+            if !body.is_empty() {
+                let mt = meta.strip_suffix(";base64").unwrap_or(meta);
+                let mt = if mt.is_empty() { "application/octet-stream" } else { mt };
+                return Some(format!("[attachment {mt}]"));
+            }
+        }
+    } else if !data.is_empty() {
+        let mt = by_name.unwrap_or("application/octet-stream");
+        return Some(format!("[attachment {mt}]"));
+    }
+    if !id.is_empty() {
+        let mt = by_name.unwrap_or("application/octet-stream");
+        return Some(format!("[attachment {mt}: {id}]"));
+    }
+    None
+}
+```
+
+1. **`data:` URL 优先**：`data.strip_prefix("data:")` 成功后再 `rest.split_once(',')` 取 `(meta, body)`；`body` 非空才算有效（`data:application/pdf;base64,` 后面什么都没有时不算，往下落到 `id` 分支——与 Go 的 `switch` fallthrough 一致）。
+2. **MIME 从 URL 头取**：`meta.strip_suffix(";base64")` 去掉 `;base64`；`meta` 为空（如 `data:,abc`）退 `application/octet-stream`（上游此处是 `cmp.Or(p.MediaType, mt, "application/octet-stream")` 还会用文件名后缀兜底，本地不兜，见 .8）；输出 `[attachment <mt>]`。
+3. **裸 base64 / 裸数据**：`data` 不以 `data:` 开头且非空 → MIME 用文件名后缀推（`by_name`），推不出退 `application/octet-stream`；输出 `[attachment <mt>]`。
+4. **只有 `file_id`**：前两路都不成立（没有 data，或 data URL 无效）且 `id` 非空 → `[attachment <mt>: <id>]`（带上 id，`<mt>` 仍由文件名后缀推）。
+5. **三者都没有**：返回 `None`，调用方不产任何 part / 消息。
+6. **文件本体不上行**：与上游 `buildChat` 的 `case File` 一致，只给一段文字，不把 base64 塞进 Chat 的 `content`。
+
+**`input_file_fields(obj, allow_file_url) -> (String, String, String)`**（取 flat 或嵌套 `file{}` 的三段字段）：
+
+```rust
+fn input_file_fields(obj: &Map<String, Value>, allow_file_url: bool) -> (String, String, String) {
+    let nested = obj.get("file").and_then(Value::as_object);
+    let pick = |k: &str| -> String {
+        let flat = s(obj, k);
+        if !flat.is_empty() { return flat; }
+        nested.map(|n| s(n, k)).unwrap_or_default()
+    };
+    let data = {
+        let d = pick("file_data");
+        if !d.is_empty() { d }
+        else if allow_file_url { s(obj, "file_url") }
+        else { String::new() }
+    };
+    (data, pick("file_id"), pick("filename"))
+}
+```
+
+7. **flat 优先、嵌套兜底**：`file_data` / `file_id` / `filename` 都先看项本身（或 part 本身），为空再看嵌套的 `file.{同名}`（上游 `responsesParts` 里 `it.File.FileData` 等，以及 `cmp.Or` 的顺序）。
+8. **`file_url` 只给 content 部件**：`allow_file_url` 为真时 `file_data` 为空退到 `obj["file_url"]`（上游 `responsesParts` 的 `cmp.Or(it.FileData, it.FileURL, it.File.FileData)` 本地简化为 `file_data → file_url`，不读 `file.file_url`）；独立 `input_file` 项传 `false`——上游 `rItem` 这个结构体只解码 `file_data`/`file_id`/`filename`，根本没有 `file_url` 字段。
+9. **`pick` 的「空」是空串**：不是 `null` 也不是 `"   "`；非字符串值（数字、null、对象）一律当空串（`as_str().unwrap_or("")`）。
+10. **`file_id` 与 `filename` 不被 `allow_file_url` 影响**：两条路都取。
+
+**两处接入**：
+
+```rust
+// content_parts_to_chat（L137–145）：部件 → text part
+"input_file" => {
+    let (data, id, name) = input_file_fields(obj, true);
+    if let Some(t) = chat_attachment(&data, &id, &name) {
+        parts.push(json!({"type": "text", "text": t}));
+    }
+}
+_ => parts.push(item.clone()),   // 其它 kind 仍原样克隆
+
+// request_to_chat（L869–879）：独立输入项 → user 消息
+Some("input_file") => {
+    let (data, id, name) = input_file_fields(obj, false);
+    if let Some(t) = chat_attachment(&data, &id, &name) {
+        messages.push(json!({"role": "user", "content": t}));
+    }
+}
+```
+
+11. **content 部件的连锁效果**：`content_parts_to_chat` 末尾有两条收口——`parts` 为空 → `""`；`parts` 全是 `type:"text"` → 拼成一个字符串（`join("")`）；否则保持数组。所以「`input_text` + `input_file`」的 content 会变成 `"read this[attachment application/pdf]"` 一个字符串（测试 `an_input_file_part_in_a_message_becomes_an_attachment_text`），只带 `input_image` 与 `input_file` 时则是 `[image_url, text]` 数组。
+12. **独立项产的是新的一条 `role:"user"` 消息**：不并入相邻 user 消息（与上游 `Message{Role:"user", Parts:[]Part{p}}` 一致，`mergeTurns` 的合并在本地翻译里没有对应步骤，见 .8 取舍）。
+13. **`agent_message` 路径不经过 `content_parts_to_chat`**：`agent_message_content` 只留 `input_text` / `output_text` / `text` / `input_image` 四种 part 再交给 `content_parts_to_chat`，`input_file` 在那一步就被滤掉了——`agent_message` 里的文件附件仍不产文字（见 .8）。
+
+#### 4.305.4 与同族函数的关系
+
+| 函数 | 位置 | 关系 |
+|---|---|---|
+| `file_media_type` | `responses.rs` L14 | 本轮新增：后缀 → MIME 内置表 |
+| `chat_attachment` | `responses.rs` L60 | 本轮新增：`data:` URL / 裸数据 / 仅 id 三路 → `[attachment …]` |
+| `input_file_fields` | `responses.rs` L90 | 本轮新增：flat 与嵌套 `file{}` 三段字段 |
+| `content_parts_to_chat` | `responses.rs` L115 | 本轮改：加 `"input_file"` 分支 → text part；`_ =>` 原样克隆只留给别的 kind |
+| `request_to_chat` | `responses.rs` L618 | 本轮改：加 `Some("input_file")` 分支 → user 消息（在 `Some("reasoning")` 之后、`Some("configuration_update")` 之前） |
+| `agent_message_content` | `responses.rs` L174 | 不动：白名单只留 text/image 四种，`input_file` 在进入 `content_parts_to_chat` 前已被滤掉 |
+| `reminder_text` | `responses.rs` L193 | 不动：只拼 `type:"text"` 的 part；§4.302 的 system-reminder 不把附件文字当提醒 |
+| `chat::thinking_of` / `text_part` | `chat.rs` L53 / `responses.rs` L1087 | 不动 |
+| `relay.rs::normalize_translated_payload` | `relay.rs` L757–771 | 接线点（`Wire::Responses => responses::request_to_chat(raw_val)`），本轮 0 字节改动 |
+| `relay.rs` 导出别名 | `relay.rs` L2771 | `pub use gw_protocol::responses::{request_to_chat as responses_to_chat, response_from_chat as chat_to_responses_json};` 不变 |
+| 上游 `chatFile` / `imagePart` | `mag_chat.go` L356–370 / L373–381 | 移植对象（`imagePart` 的 data URL 拆 MIME 逻辑折进 `chat_attachment` 第一路） |
+| 上游 `attachmentText` | `mag_ir.go` L134–139 | 移植对象（`[attachment <mt>]` / `[attachment <mt>: <id>]`） |
+| 上游 `videoFileType` / `videoPart` / `isVideo` / `chatVideo` | 缓存里未找到定义 | 本地不移植（无视频面） |
+
+#### 4.305.5 辅助规则与取舍
+
+| 规则 | 本轮做法 | 说明 |
+|---|---|---|
+| 后缀哪里来 | `name.rsplit_once('.')?.1` 小写 | 取最后一个点；无点 → `None` |
+| 未知后缀 | `application/octet-stream` | 与上游 `cmp.Or(mt, "application/octet-stream")` 同 |
+| `data:` URL 的 MIME | `meta.strip_suffix(";base64")`，空则 `application/octet-stream` | 不看文件名后缀 |
+| `data:` URL 无逗号 / body 空 | 不走 URL 路，落 `id` 路（再没有就丢） | 对齐 Go `switch` fallthrough |
+| 裸数据 MIME | 文件名后缀 → `application/octet-stream` | 测试 `a_bare_base64_input_file_uses_the_filename_extension` |
+| 只有 `file_id` | `[attachment <mt>: <id>]` | 对应上游 `Part{URL: id}` → `attachmentText` 的 URL 分支 |
+| 三段字段的位置 | flat 优先，空则嵌套 `file{…}` | 上游 `responsesParts` 有 `it.File.*`；本地统一用一个 `pick` |
+| `file_url` | 仅 content 部件读（`allow_file_url=true`） | 上游 `rItem` 无 `file_url` 字段（独立项传 `false`） |
+| 无 data 无 id | 返回 `None`：部件不 push、独立项不产消息 | 测试 `an_input_file_part_with_no_data_or_id_adds_nothing` |
+| 输出形状 | 恒 `{"type":"text","text":"[attachment …]"}` 或 `{"role":"user","content":"[attachment …]"}` | 不产 image / file part |
+| 文件本体 | 不上行（不把 base64 给 Chat 上游） | 上游 `buildChat` 的 `case File` 同 |
+| 视频 | 不移植 | 本地 Chat 形状无视频面，上游 `videoPart` 定义也不在缓存里 |
+| 回复侧 `File` → `input_file` | 不做 | 上游 `mag_responses_base.go` L1530–1545 在 Responses 回复侧对非 assistant 的 PDF 回 `input_file`；本地 `response_from_chat` 只产 reasoning/message/function_call（§4.304），见 .8 |
+
+#### 4.305.6 接入点与出口分发
+
+```text
+relay.rs（本轮 0 字节改动）
+├─ 翻译入口（L757–771）
+│  fn normalize_translated_payload(wire, raw_val, model_hint, force_stream)
+│  ├─ Wire::Responses => { let (mut chat, _) = responses::request_to_chat(raw_val)?; … }
+│  │      ├─ instructions → system
+│  │      ├─ input[]：function_call / custom_tool_call / tool_search_* / additional_tools
+│  │      │           / configuration_update / reasoning / input_file（本轮）/ _ => 消息
+│  │      │        └─ 本轮：input_file → {"role":"user","content":"[attachment …]"}
+│  │      └─ 消息的 content[] → content_parts_to_chat
+│  │             ├─ input_text/output_text/text → text part
+│  │             ├─ input_image → image_url part
+│  │             ├─ input_file（本轮）→ text part "[attachment …]"
+│  │             └─ _ => 原样克隆
+│  ├─ Wire::Chat        => 直通分支（chat.rs 的一串规则，不经过 responses.rs）
+│  └─ Wire::Anthropic / Wire::Gemini / Wire::Completions => 各自翻译
+└─ 导出别名（L2771）
+   pub use gw_protocol::responses::{request_to_chat as responses_to_chat,
+                                     response_from_chat as chat_to_responses_json};
+```
+
+| 覆盖范围 | 状态 |
+|---|---|
+| `/v1/responses` 请求（message 的 `content[]` 里 `input_file` 部件） | 本轮覆盖：→ `[attachment …]` text part |
+| `/v1/responses` 请求（独立 `input_file` 输入项） | 本轮覆盖：→ 一条 `role:"user"` 消息 |
+| `/v1/responses` 请求（无 `input_file`） | 不动：逐字节等价旧输出 |
+| `/v1/responses` 的 `agent_message` 项里的 `input_file` | 不动：`agent_message_content` 白名单先滤掉（见 .8） |
+| Responses 回复侧（`response_from_chat` / `ResponsesStreamEncoder`） | 不动（§4.304 的 reasoning item 路径） |
+| Chat 直通（`Wire::Chat`） | 不动：`chat.rs` 有 `file_id` 测试但请求侧没有 `input_file` 概念 |
+| Anthropic / Gemini / Completions 入口 | 不动 |
+
+#### 4.305.7 门禁与改动清单
+
+```text
+cargo check --workspace                                   RC=0
+cargo test --workspace                                    RC=0
+  gw-protocol  430 passed  （423 → 430：+7）
+  gw-api        99 passed
+  gw-runtime   146 passed
+  gw-core       34 passed
+  gw-cli         4 passed
+cargo clippy -p gw-protocol --all-targets                 既有 5 warning，responses.rs 无新 warning
+rustfmt --edition 2021 --check …/chat.rs …/responses.rs …/gemini.rs …/completions.rs …/sse.rs   RC=0
+```
+
+新增测试（`crates/gw-protocol/src/responses.rs`，`mod tests` 末尾，§4.304 四测之后）：
+
+| 测试 | 断言 |
+|---|---|
+| `an_input_file_part_in_a_message_becomes_an_attachment_text`（L2868） | `input_text:"read this"` + `input_file`（`a.pdf`，`data:application/pdf;base64,AAA`）→ 一条消息，`content == "read this[attachment application/pdf]"`（全 text 拼成字符串） |
+| `a_bare_base64_input_file_uses_the_filename_extension`（L2887） | `shot.PNG` + 裸 `"AAAA"` → `content == "[attachment image/png]"` |
+| `a_file_id_only_input_file_keeps_the_id`（L2904） | `file_id:"file-123"` + `report.pdf` → `content == "[attachment application/pdf: file-123]"` |
+| `a_nested_file_object_in_an_input_file_part_is_read`（L2921） | `file.file_data:"data:text/plain;base64,QQ=="` + `file.filename:"n.txt"` → `content == "[attachment text/plain]"` |
+| `an_input_file_part_with_no_data_or_id_adds_nothing`（L2939） | `input_text:"hi"` + 只有 `filename:"empty.pdf"` 的 `input_file` → 仍只有一条，`content == "hi"` |
+| `a_standalone_input_file_item_becomes_a_user_attachment_turn`（L2958） | user "hi" + 独立 `input_file`（`document.pdf`，data URL）→ 两条消息，第二条 `{"role":"user","content":"[attachment application/pdf]"}` |
+| `a_request_without_input_file_is_untouched_by_the_file_rule`（L2977） | 无 `input_file` 的普通对话 → 两条消息原样（user "hi" / assistant "hello"） |
+
+改动文件：
+
+| 文件 | 改动 |
+|---|---|
+| `crates/gw-protocol/src/responses.rs` | 113305 B / 2743 行 → **123805 B / 2991 行**：L12–50 `file_media_type`；L52–83 `chat_attachment`；L85–113 `input_file_fields`；L137–145 `content_parts_to_chat` 的 `"input_file"` 分支；L869–879 `request_to_chat` 的 `Some("input_file")` 分支；L2868–2991 七个新测 |
+| 其它文件 | 无（`relay.rs`、`chat.rs`、`anthropic.rs`、`completions.rs`、`gemini.rs`、`sse.rs` 一行未动） |
+
+推送（REST，`push_api2.py`）：
+
+```text
+tip df41bf1d4f08 → 代码 commit aeed09ed7246fd9672f4d6ff47c301fea6bee36a
+blob responses.rs 6ef3ad88  123805 B
+base_tree 8f2d02f5 → tree a13ead4543984991f8811b553063c68fa2eedf19
+```
+
+#### 4.305.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（六条）：
+
+1. **没有 `input_file` 的请求逐字节等价旧输出**：`content_parts_to_chat` 的新分支只在 `kind == "input_file"` 时命中，`request_to_chat` 的新分支只在 `type == "input_file"` 时命中；其余 part / 项走原分支（第七个测试与旧 423 测全部原样通过）。
+2. **其它 part 仍原样克隆**：`content_parts_to_chat` 的 `_ => parts.push(item.clone())` 一行未改；`input_text`/`output_text`/`text`/`input_image` 三条既有分支也未改。
+3. **`agent_message` 路径不变**：`agent_message_content` 的过滤白名单（`input_text|output_text|text|input_image`）一行未动，所以 `agent_message` 里的 `input_file` 仍在过滤阶段就被丢掉、不会进 `content_parts_to_chat`（见取舍第一条）。
+4. **`push_assistant` / `pending_reasoning` / `replied` 不受影响**：新的 `Some("input_file")` 分支只 `messages.push` 一条 user 消息，不调 `push_assistant`、不读 `pending_reasoning`、不改 `replied`（`input_file` 不置 `replied`，因此它不会把后续 system 消息推进 system-reminder，也不会阻止前面的 system 留作 system）。
+5. **翻译层其它规则不变**：`relay.rs::normalize_translated_payload` 在 `request_to_chat` 之后仍挂 `nameless_calls_out` / `tool_pairs_out` / `without_tool_strict` / `without_empty_tools` / `object_roots` / `tools_required_filled` / `with_history_tools`，一行未动；新产出的 user 消息与既有消息一样过这些规则。
+6. **`[attachment …]` 的格式精确**：`[attachment ` + MIME + `]` 或 `[attachment ` + MIME + `: ` + id + `]`——冒号后一个空格、方括号内无多余空格，与上游 `attachmentText` 的字符串拼接逐字节一致。
+
+**已知取舍**（六项）：
+
+- **`agent_message` 里的 `input_file` 不折文字**：上游 `responsesParts` 是 message 内容的通用解析，`agent_message` 也走它；本地 `agent_message_content` 先按白名单只留 text/image 四种再交 `content_parts_to_chat`（§4.278 的口径：`agent_message` 只留文字与图片），`input_file` 在这一步被丢。要补得改 `agent_message_content` 的白名单，会把附件文字塞进 `agent_message` 的 user 回合——本轮不改既有 `agent_message` 行为（第 1858 行既有测试 `a_plain_message_keeps_other_content_parts_as_it_came_for_responses` 仍按原样断言）。
+- **视频面不移植**：上游 `videoFileType` / `videoPart` / `isVideo` / `chatVideo` 本地没有对应物（定义也不在缓存的 `mag_*.go` 里，只有 `mag_chat.go` L311/L319 两处调用点）；本地 Chat 形状没有视频 part，`mp4` 等视频文件走普通文件路（`[attachment video/mp4]`，或 data URL 头里的类型）。
+- **上游 `imagePart` 的形状不搬**：`imagePart(data)` 在 Go 里产 `Part{Kind: Image, MediaType, Data}`，`chatFile` 拿它的 `MediaType`/`Data` 再包成 `File`；本地没有 Part 这个中间层，`chat_attachment` 直接从 `data:` 头拆 MIME，等价于「`data:` URL 非空 body → 用其媒体类型」。与上游的字节级差异有三处：(a) data URL 头里的 MIME 为空（`data:,abc`）时，上游退到文件名后缀推的 `mt` 再退 `application/octet-stream`，本地直接 `application/octet-stream`；(b) data URL 头里非 `;base64` 的参数（如 `data:text/plain;charset=utf-8,abc`）不会像 Go 那样去掉 `;charset=…`，本地只剥 `;base64` 后缀；(c) 上游 `mime.TypeByExtension` 的表比本地 `file_media_type` 大，本地表外的后缀（如 `.rar`、`.yaml`）落 `application/octet-stream`。正常 Codex 发的 `data:application/pdf;base64,`、`.pdf`/`.png`/`.jpg` 等不受影响。
+- **`file_url` 的嵌套形式不读**：上游 `responsesParts` 的 `cmp.Or(it.FileData, it.FileURL, it.File.FileData)` 只看平铺的 `file_url`；本地 `input_file_fields` 同样只在平铺位置读 `file_url`，`file.file_url` 不读；且独立项不读 `file_url`（上游 `rItem` 无此字段）。
+- **独立项不与相邻 user 消息合并**：上游 `readResponsesFor` 每个 `input_file` 项产一条 `Message{Role:"user"}`，是否合并是之后 `mergeTurns`（L1166–1180）的事——本地 `request_to_chat` 没有合并相邻 user 消息的步骤（历史上就是一项一条消息）。所以「user 文本 + 独立 `input_file`」得到两条连续 user 消息（测试 `a_standalone_input_file_item_becomes_a_user_attachment_turn` 正是断言两条）。
+- **回复侧的 `File` → `input_file` 不做**：上游 Responses 回复侧（`mag_responses_base.go` L1530–1545）对非 assistant 的 `application/pdf` 会回 `{"type":"input_file","filename":"document.pdf","file_data":"data:application/pdf;base64,…"}`、其余文件回 `attachmentText`；本地 `response_from_chat`（§4.304）只产 reasoning / message / function_call，没有 File part 的入料口，自然也不产 `input_file` 输出项。
+
+**与最近几节的接续**：§4.301（`configuration_update`）、§4.302（system-reminder）、§4.303（`reasoning` 输入项）、§4.304（回复侧 reasoning 输出项）之后，本节补的是 Responses 翻译侧剩下的输入项之一——**文件附件 `input_file`**（`request_to_chat` 的 content 部件与独立项两路）。`readResponsesFor` 里仍未移植的输入项还有 `web_search_call`（L541–551，本地 Chat 形状无 Search part 面，语义弱）；§4.304 的已记录取舍（流式多轮 thinking 交错、`encrypted_content` 密封体面）也继续留待后续。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
