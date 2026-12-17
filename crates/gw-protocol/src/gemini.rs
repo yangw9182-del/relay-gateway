@@ -89,6 +89,29 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
                         "type": "image_url",
                         "image_url": {"url": format!("data:{mt};base64,{data}")}
                     }));
+                } else if let Some(fd) = p.get("fileData").or_else(|| p.get("file_data")) {
+                    // §4.310：Gemini 的 fileData（fileUri 引用，不是内联字节）在 Chat
+                    // 上游接不住：上游把 Gemini 文件引用折成 `[attachment 类型: uri]`
+                    // 文字告知模型（`attachmentText`；mag_chat.go buildChat 的
+                    // "told of, not carried"），这里照做，免得整段被静默丢掉。
+                    // 无 uri 只留类型；mimeType 缺省 application/octet-stream。
+                    let mt = fd
+                        .get("mimeType")
+                        .or_else(|| fd.get("mime_type"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("application/octet-stream");
+                    let uri = fd
+                        .get("fileUri")
+                        .or_else(|| fd.get("file_uri"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let text = if uri.is_empty() {
+                        format!("[attachment {mt}]")
+                    } else {
+                        format!("[attachment {mt}: {uri}]")
+                    };
+                    content_parts.push(json!({"type": "text", "text": text}));
                 } else if let Some(fc) = p.get("functionCall").or_else(|| p.get("function_call")) {
                     let name = fc.get("name").and_then(Value::as_str).unwrap_or("");
                     let cid = make_id("call", name);
@@ -880,5 +903,96 @@ mod tests {
         });
         let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
         assert_eq!(chat["messages"][0]["content"], "still here");
+    }
+
+    #[test]
+    fn a_file_data_part_tells_the_model_the_file_by_type_and_uri() {
+        let req = json!({
+            "contents": [{
+                "role": "user",
+                "parts": [{
+                    "fileData": {
+                        "mimeType": "application/pdf",
+                        "fileUri": "https://generativelanguage.googleapis.com/v1beta/files/abc"
+                    }
+                }]
+            }]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(
+            chat["messages"][0]["content"],
+            "[attachment application/pdf: https://generativelanguage.googleapis.com/v1beta/files/abc]"
+        );
+    }
+
+    #[test]
+    fn snake_case_file_data_and_text_before_it_stay_in_order() {
+        let req = json!({
+            "contents": [{
+                "role": "user",
+                "parts": [
+                    {"text": "read this"},
+                    {"file_data": {"mime_type": "text/plain", "file_uri": "gs://bucket/notes.txt"}}
+                ]
+            }]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            chat["messages"][0]["content"],
+            "read this[attachment text/plain: gs://bucket/notes.txt]"
+        );
+    }
+
+    #[test]
+    fn a_file_data_part_without_a_mime_type_falls_back_to_octet_stream() {
+        let req = json!({
+            "contents": [{
+                "role": "user",
+                "parts": [{"fileData": {"fileUri": "files/xyz"}}]
+            }]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(
+            chat["messages"][0]["content"],
+            "[attachment application/octet-stream: files/xyz]"
+        );
+    }
+
+    #[test]
+    fn a_file_data_part_without_a_uri_keeps_only_the_type() {
+        let req = json!({
+            "contents": [{
+                "role": "user",
+                "parts": [{"fileData": {"mimeType": "image/png", "fileUri": ""}}]
+            }]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["messages"][0]["content"], "[attachment image/png]");
+    }
+
+    #[test]
+    fn a_model_turn_file_data_part_survives_alongside_an_inline_image() {
+        let req = json!({
+            "contents": [{
+                "role": "model",
+                "parts": [
+                    {"inlineData": {"mimeType": "image/jpeg", "data": "AA=="}},
+                    {"fileData": {"mimeType": "video/mp4", "fileUri": "https://example.test/v.mp4"}}
+                ]
+            }]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        let content = &chat["messages"][0]["content"];
+        assert_eq!(content[0]["type"], "image_url");
+        assert_eq!(
+            content[0]["image_url"]["url"],
+            "data:image/jpeg;base64,AA=="
+        );
+        assert_eq!(content[1]["type"], "text");
+        assert_eq!(
+            content[1]["text"],
+            "[attachment video/mp4: https://example.test/v.mp4]"
+        );
     }
 }
