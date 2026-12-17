@@ -561,6 +561,13 @@ fn normalize_wire_payload(
             if chat::tool_pairs_out(&mut v) {
                 tracing::info!("已把 Chat 请求里配不上对的工具调用与工具结果修好（§4.253）");
             }
+            // §4.274：上游自己回过 name 为空的 tool call（GLM-5.3 经 Command Code 给
+            // Claude Code，#7565），进了历史后下一轮被 Command Code 回
+            // "function_call is missing name" 拒整轮。无名调用和它的工具结果一起删掉，
+            // 具名调用与配对关系不动；没有这种调用的请求逐字节不动。对所有上游都做。
+            if chat::nameless_calls_out(&mut v) {
+                tracing::info!("已删掉 Chat 请求历史里名字为空的工具调用与它的工具结果（§4.274）");
+            }
             // §4.255：Kimi / Moonshot 的 Chat API 不认 `reasoning_details`（尤其是
             // OpenRouter 形状带流式 index 的项），会拒整个请求；它只认
             // `reasoning_content`。只在模型名看得出是 Kimi 家的时候收拢，因为别的

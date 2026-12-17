@@ -3589,6 +3589,107 @@ fn replace_free_object(s: &mut Value) {
     *s = Value::Object(out);
 }
 
+/// 一个 tool call 的 `function.name` 是不是「什么都没说」：缺失、`null`、不是字符串、
+/// 或者空串都算。
+///
+/// 移植 magpie `internal/gateway/nameless_calls.go` 的 `namesNothing`：它把
+/// `function.name` 解成字符串，解失败（非字符串 / `null`）或解出来是空串都算无名。
+fn name_nothing(c: &Value) -> bool {
+    match c
+        .get("function")
+        .and_then(|f| f.get("name"))
+        .and_then(Value::as_str)
+    {
+        Some(s) => s.is_empty(),
+        None => true,
+    }
+}
+
+/// 把 Chat 请求历史里**名字为空的 tool call** 连同它那条工具结果一起删掉（就地改，
+/// 返回是否动过）。
+///
+/// 移植 magpie `internal/gateway/nameless_calls.go` 的 `namelessChatCallsOut`（#7565）。
+///
+/// 场景：上游自己回了个 `name: ""` 的 tool call（GLM-5.3 经 Command Code 给 Claude
+/// Code），它进了历史之后，下一轮作为 Responses 的 `function_call` 发出去，上游回
+/// `function_call is missing name` 拒掉整轮 —— 而且这条坏调用留在历史里，此后每一轮
+/// 都拒。Chat 流的无名调用早就在回复侧被剔过（chattidy #1475），请求侧这一层补齐。
+///
+/// 规则：
+/// 1. 第一遍收集所有无名 call 的 `id`（没有 `id` 的只删调用本身，删不到结果）；
+/// 2. 第二遍逐条消息：`role:"tool"` 且 `tool_call_id` 在收集表里 → 整条删；
+///    其余消息的 `tool_calls` 过滤掉无名项 —— 一项都没删的保持原样，删空了就删
+///    `tool_calls` 键，若此时 `content` 也什么都没说（[`empty_content`]）就整条消息删。
+///
+/// 上游还会把无名 call 的 Gemini thought signature 转交给同一条消息里后面的具名 call
+/// （`signatureTail` / `googleSignature` 那套）。本地没有 Gemini 签名的编解码层，这一
+/// 部分没有移植 —— 见文档 .8。
+///
+/// 没有 `tool_calls`、没有无名调用、`messages` 不是数组、或消息不是对象的体，都返回
+/// `false` 且一个字节不写。
+pub fn nameless_calls_out(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    {
+        let Some(Value::Array(msgs)) = obj.get("messages") else {
+            return false;
+        };
+        // 有不认识的消息形状就整条不动，与 [`tool_pairs_out`] 一致。
+        if msgs.iter().any(|m| !m.is_object()) {
+            return false;
+        }
+        let nameless = msgs.iter().any(|m| chat_calls(m).iter().any(name_nothing));
+        if !nameless {
+            return false;
+        }
+    }
+    let Some(Value::Array(msgs)) = obj.remove("messages") else {
+        return false;
+    };
+    let mut gone: HashSet<String> = HashSet::new();
+    for m in &msgs {
+        for c in chat_calls(m) {
+            if name_nothing(c) {
+                let id = call_id(c);
+                if !id.is_empty() {
+                    gone.insert(id);
+                }
+            }
+        }
+    }
+    let mut out: Vec<Value> = Vec::with_capacity(msgs.len());
+    for m in msgs {
+        if role_of(&m) == "tool" && gone.contains(&tool_msg_id(&m)) {
+            continue;
+        }
+        let calls = chat_calls(&m);
+        let kept: Vec<Value> = calls.iter().filter(|c| !name_nothing(c)).cloned().collect();
+        if kept.len() == calls.len() {
+            out.push(m);
+            continue;
+        }
+        let mut mm = match m {
+            Value::Object(mm) => mm,
+            other => {
+                out.push(other);
+                continue;
+            }
+        };
+        if kept.is_empty() {
+            mm.remove("tool_calls");
+            if empty_content(mm.get("content")) {
+                continue;
+            }
+        } else {
+            mm.insert("tool_calls".to_string(), Value::Array(kept));
+        }
+        out.push(Value::Object(mm));
+    }
+    obj.insert("messages".to_string(), Value::Array(out));
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8128,5 +8229,219 @@ mod tests {
         assert_eq!(ps["type"], json!("object"));
         assert_eq!(ps["properties"]["arguments"]["type"], json!("string"));
         assert_eq!(ps["properties"]["note"]["type"], json!("string"));
+    }
+
+    #[test]
+    fn a_nameless_call_and_its_result_go_together() {
+        let mut p = json!({"messages": [
+            {"role": "user", "content": "do it"},
+            {"role": "assistant", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c1", "content": "done"},
+            {"role": "user", "content": "thanks"}
+        ]});
+        assert!(nameless_calls_out(&mut p));
+        // 无名 call 删掉后那一轮 assistant 什么都没说，整条走；它的工具结果也一起走。
+        assert_eq!(
+            p["messages"],
+            json!([
+                {"role": "user", "content": "do it"},
+                {"role": "user", "content": "thanks"}
+            ])
+        );
+    }
+
+    #[test]
+    fn a_nameless_call_beside_a_named_one_leaves_the_named_one_alone() {
+        let mut p = json!({"messages": [
+            {"role": "assistant", "content": "two things", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                {"id": "c2", "type": "function", "function": {"name": "", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c1", "content": "a done"}
+        ]});
+        assert!(nameless_calls_out(&mut p));
+        let msgs = &p["messages"];
+        assert_eq!(msgs.as_array().unwrap().len(), 2);
+        assert_eq!(msgs[0]["content"], json!("two things"));
+        assert_eq!(msgs[0]["tool_calls"].as_array().unwrap().len(), 1);
+        assert_eq!(msgs[0]["tool_calls"][0]["id"], json!("c1"));
+        assert_eq!(msgs[0]["tool_calls"][0]["function"]["name"], json!("a"));
+        assert_eq!(msgs[1]["tool_call_id"], json!("c1"));
+    }
+
+    #[test]
+    fn an_assistant_that_still_says_something_keeps_its_message() {
+        let mut p = json!({"messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "let me", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "", "arguments": "{}"}}
+            ]},
+            {"role": "user", "content": "ok"}
+        ]});
+        assert!(nameless_calls_out(&mut p));
+        let msgs = &p["messages"];
+        assert_eq!(msgs.as_array().unwrap().len(), 3);
+        assert_eq!(msgs[1]["content"], json!("let me"));
+        assert!(msgs[1].get("tool_calls").is_none());
+    }
+
+    #[test]
+    fn an_assistant_that_said_nothing_but_the_nameless_call_goes_whole() {
+        let mut p = json!({"messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": null, "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c1", "content": "done"},
+            {"role": "user", "content": "ok"}
+        ]});
+        assert!(nameless_calls_out(&mut p));
+        assert_eq!(
+            p["messages"],
+            json!([
+                {"role": "user", "content": "hi"},
+                {"role": "user", "content": "ok"}
+            ])
+        );
+    }
+
+    #[test]
+    fn a_missing_name_and_a_lone_blank_text_part_count_as_empty_for_nameless() {
+        let mut p = json!({"messages": [
+            {"role": "assistant", "content": [{"type": "text", "text": ""}], "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"arguments": "{}"}}
+            ]},
+            {"role": "user", "content": "ok"}
+        ]});
+        assert!(nameless_calls_out(&mut p));
+        assert_eq!(p["messages"], json!([{"role": "user", "content": "ok"}]));
+    }
+
+    #[test]
+    fn a_nameless_call_without_an_id_takes_nothing_else_with_it() {
+        let mut p = json!({"messages": [
+            {"role": "assistant", "tool_calls": [
+                {"type": "function", "function": {"name": "", "arguments": "{}"}},
+                {"id": "c2", "type": "function", "function": {"name": "b", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "", "content": "who"},
+            {"role": "tool", "tool_call_id": "c2", "content": "b done"}
+        ]});
+        assert!(nameless_calls_out(&mut p));
+        let msgs = &p["messages"];
+        assert_eq!(msgs.as_array().unwrap().len(), 3);
+        // 空 id 不在收集表里，那条空 id 的工具消息留着。
+        assert_eq!(msgs[1]["tool_call_id"], json!(""));
+        assert_eq!(msgs[2]["tool_call_id"], json!("c2"));
+        // assistant 只剩具名那个 call。
+        assert_eq!(msgs[0]["tool_calls"].as_array().unwrap().len(), 1);
+        assert_eq!(msgs[0]["tool_calls"][0]["id"], json!("c2"));
+    }
+
+    #[test]
+    fn a_tool_message_whose_call_is_gone_leaves_but_its_neighbours_do_not() {
+        let mut p = json!({"messages": [
+            {"role": "tool", "tool_call_id": "keep", "content": "kept"},
+            {"role": "assistant", "tool_calls": [
+                {"id": "gone", "type": "function", "function": {"name": "", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "gone", "content": "dropped"}
+        ]});
+        assert!(nameless_calls_out(&mut p));
+        assert_eq!(
+            p["messages"],
+            json!([
+                {"role": "tool", "tool_call_id": "keep", "content": "kept"}
+            ])
+        );
+    }
+
+    #[test]
+    fn named_calls_are_left_byte_for_byte_alone() {
+        let mut p = json!({"messages": [
+            {"role": "assistant", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{\"x\":1}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c1", "content": "done"}
+        ]});
+        let before = p.clone();
+        assert!(!nameless_calls_out(&mut p));
+        assert_eq!(p, before);
+        // 名字是两个空格不算空名：上游只认 null / 非字符串 / 空串。
+        let mut spaces = json!({"messages": [
+            {"role": "assistant", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "  ", "arguments": "{}"}}
+            ]}
+        ]});
+        let s0 = spaces.clone();
+        assert!(!nameless_calls_out(&mut spaces));
+        assert_eq!(spaces, s0);
+    }
+
+    #[test]
+    fn bodies_without_tool_calls_are_left_alone_for_nameless() {
+        let mut plain = json!({"messages": [{"role": "user", "content": "hi"}]});
+        let p0 = plain.clone();
+        assert!(!nameless_calls_out(&mut plain));
+        assert_eq!(plain, p0);
+        let mut no_msgs = json!({"model": "glm-5.3"});
+        let n0 = no_msgs.clone();
+        assert!(!nameless_calls_out(&mut no_msgs));
+        assert_eq!(no_msgs, n0);
+        let mut bad = json!({"messages": "none"});
+        assert!(!nameless_calls_out(&mut bad));
+        let mut arr = json!([{"role": "assistant"}]);
+        assert!(!nameless_calls_out(&mut arr));
+        // 有一条消息不是对象：整条不动。
+        let mut mixed = json!({"messages": [
+            "nope",
+            {"role": "assistant", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "", "arguments": "{}"}}
+            ]}
+        ]});
+        let m0 = mixed.clone();
+        assert!(!nameless_calls_out(&mut mixed));
+        assert_eq!(mixed, m0);
+    }
+
+    #[test]
+    fn a_second_pass_over_a_cleaned_body_writes_nothing() {
+        let mut p = json!({"messages": [
+            {"role": "assistant", "content": "ok", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c1", "content": "gone"}
+        ]});
+        assert!(nameless_calls_out(&mut p));
+        let once = p.clone();
+        assert!(!nameless_calls_out(&mut p));
+        assert_eq!(p, once);
+        assert_eq!(
+            p["messages"],
+            json!([{"role": "assistant", "content": "ok"}])
+        );
+    }
+
+    #[test]
+    fn other_fields_of_the_kept_calls_survive_for_nameless() {
+        let mut p = json!({"model": "glm-5.3", "temperature": 0.3, "messages": [
+            {"role": "assistant", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "", "arguments": "{}"}},
+                {"id": "c2", "type": "function", "function": {"name": "b", "arguments": "{\"k\":true}"},
+                 "extra_content": {"google": {"thought_signature": "sig"}}}
+            ]}
+        ]});
+        assert!(nameless_calls_out(&mut p));
+        assert_eq!(p["model"], json!("glm-5.3"));
+        assert_eq!(p["temperature"], json!(0.3));
+        let calls = &p["messages"][0]["tool_calls"];
+        assert_eq!(calls.as_array().unwrap().len(), 1);
+        assert_eq!(calls[0]["function"]["arguments"], json!("{\"k\":true}"));
+        assert_eq!(
+            calls[0]["extra_content"]["google"]["thought_signature"],
+            json!("sig")
+        );
     }
 }
