@@ -39465,6 +39465,203 @@ cargo clippy -p gw-api --all-targets                           仅历史 warning
 
 与最近几节的接续：§4.283 无名调用、§4.284 工具配对、本节 strict 与空工具 —— 三节都是把 `Wire::Chat` 分支里已有的无条件修理挂到 `normalize_translated_payload` 同一个出口上；`normalize_translated_payload` 现在的调用顺序是「无名 → 配对 → strict → 空工具」。翻译侧剩余尚未搬运的同型规则是 `chat::call_ids`（§4.247；翻译层通常已自造 id，价值较低）与 `chat::object_roots`（§4.262；Responses/Anthropic 工具的 schema 根 union 在翻译侧同样会触发 Anthropic 的 `input_schema does not support oneOf…`，属未来可做的下一节）。
 
+### 4.286 翻译入口：工具 schema 的 union 根折成 object、object 节点补 `required: []`（relay::normalize_translated_payload）
+
+#### 4.286.1 本轮范围与结论
+
+§4.262 `chat::object_roots` 与 §4.263 `chat::tools_required_filled` 从落地起就只挂在 `normalize_wire_payload` 的 `Wire::Chat` 分支里（L521 / L543，28 条调用的第 4 条与第 7 条）。凡是客户端发 Responses / Anthropic Messages / Gemini 的请求，都由 `normalize_translated_payload`（L757）翻成 Chat 形状 —— 它**不经过**那个分支，于是三个翻译 crate 把工具 schema 原样搬进 `function.parameters` 之后，这两条规则一条都没跑。
+
+| 输入（翻译前） | 翻译后、旧路径的 `function.parameters` | 上游的反应 | 本轮之后 |
+|---|---|---|---|
+| Responses `parameters: {"anyOf":[…]}` | 根上就是 `anyOf` | xAI `tool parameter root must be an object type`；Anthropic `input_schema does not support oneOf, allOf, or anyOf at the top level`；OpenAI 形状校验 `schema must have type 'object' ...`（#646/#1493） | 折成 `type: "object"`，属性并起来，只有全部分支都要求的字段留在 `required` |
+| Anthropic `input_schema: {"oneOf":[…]}` | 同上 | 同上 | 同上 |
+| Gemini `functionDeclarations[].parameters` 的 union 根 | 同上 | 同上 | 同上 |
+| 任一家 `{"type":"object","properties":{}}`（无 `required`） | 无 `required` | xAI `/required: null is not of type "array"`（#3392） | 补 `required: []` |
+| 任一家 `"required": null` | `required: null` | 同上 | 在同一 object 节点上改成 `[]`；不在 object 上则删掉该键 |
+| 已经是 object 根、无 union、`required` 是数组 | 不变 | —— | **逐字节不变** |
+
+**为什么必须现在补**：这两种拒绝都属于「一次落地、之后每轮都拒」—— 工具声明留在历史的每一轮请求里，agent 会连续几十轮拿到同一个 400，直到它自己删工具。§4.283 / §4.284 / §4.285 三节把 `nameless_calls_out`、`tool_pairs_out`、`without_tool_strict`、`without_empty_tools` 接到了翻译出口；本节把同一批「无条件在 Chat 体上成立」的 schema 修理也接上，翻译侧与 `Wire::Chat` 分支至此在**工具声明**这一层完全对齐。
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-api/src/relay.rs` 的 `normalize_translated_payload` 尾部两段 `if chat::…{ tracing::info!(…) }` + 10 行中文注释（L801–816） |
+| 被调函数 | `chat::object_roots`（§4.262，L1597）与 `chat::tools_required_filled`（§4.263，L1786）—— **一行未改** |
+| 挂点 | 无需新增：所有非 Chat 线协议都要经过 `normalize_translated_payload`（`normalize_wire_payload` 的 `other =>` 分支，L744） |
+| `chat.rs` / `responses.rs` / `gemini.rs` / `anthropic.rs` | **全部未改** |
+| 依赖 | 无新增（Cargo.toml / Cargo.lock 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-api 70 → **75**）；`rustfmt --check` RC=0；clippy 仅历史 warning |
+
+#### 4.286.2 契约一：`normalize_translated_payload` 尾部的两段
+
+```rust
+    // §4.286：§4.262 `object_roots` 与 §4.263 `tools_required_filled` 也只在 `Wire::Chat`
+    // 分支里跑。翻译出的 Chat 体带着工具的 `function.parameters`，它们的根上同样可能是
+    // union（Responses 的 parameters 平铺、Anthropic 的 input_schema、Gemini 的
+    // functionDeclarations.parameters 都是原样搬进来的），对象节点同样可能没有 `required`
+    // 或写成 null。前者在上游是「tool parameter root must be an object type」
+    // 「input_schema does not support oneOf/allOf/anyOf at the top level」「schema must
+    // have type object」，后者是「/required: null is not of type array」——两条都拒整轮，
+    // 而且之后每一轮都拒。两条规则在 Chat 体上无条件成立，搬到翻译侧同样安全：已经是
+    // object 根且没有 union 的、`required` 已是数组的工具一个字节不动。顺序与 `Wire::Chat`
+    // 分支一致：先折 union 根，再补 required（折出来的 object 节点也会被补上）。
+    if chat::object_roots(&mut v) {
+        tracing::info!("已把翻译后的 Chat 请求里工具参数根上的 oneOf/anyOf/allOf 折成 object（§4.286）");
+    }
+    if chat::tools_required_filled(&mut v) {
+        tracing::info!("已给翻译后的 Chat 请求里工具 schema 的 object 节点补上 required: []（§4.286）");
+    }
+    Ok(v)
+```
+
+1. **位置**：紧接 §4.285 的 `without_empty_tools`，`Ok(v)` 之前 —— 即翻译出口的最后两步。
+2. **顺序**：先 `object_roots` 再 `tools_required_filled`，与 `Wire::Chat` 分支里 L521 → L543 的相对顺序一致。反过来会让折出来的 object 节点这一轮拿不到 `required: []`（要等下一轮），而 §4.263 的病因正是「这一次请求就被拒」。
+3. **两段都是无条件调用**，不分模型、不分协议 —— 与两函数自己的文档一致（「本地没有 unfit 层，所以对 Chat 一律折」）。
+4. 返回值只用来决定要不要记一条 `tracing::info!`，不影响体。
+
+#### 4.286.3 契约二：两个被调函数的判据
+
+`chat::object_roots`（§4.262，L1597）逐工具取 `function.parameters`，交给 `object_root_in`（L1655）：
+
+```rust
+fn object_root_in(root: &Map<String, Value>, ps: &mut Map<String, Value>, depth: usize) -> bool {
+    let union = ps.contains_key("anyOf") || ps.contains_key("oneOf") || ps.contains_key("allOf");
+    if ps.get("type").and_then(Value::as_str) == Some("object") && !union {
+        return false;          // 已经是干净的 object 根：一个字节不动
+    }
+    …
+    ps.insert("type".to_string(), Value::String("object".to_string()));
+    ps.insert("properties".to_string(), Value::Object(props));
+    …
+    true
+}
+```
+
+- **提前返回**：`type == "object"` 且无 union → `false`，不写任何字节。这是本节「无相关输入逐字节等价」的第一道保证。
+- **提前跳过**：`payload` 不是对象、没有 `tools` 数组、某个工具不是对象、没有 `function` 对象、没有 `parameters` 对象 → `continue` / `return false`。
+- **折法**：`allOf` 的属性并进 `properties`、其 `required` 并进 `required`（L1668–1685）；`anyOf`/`oneOf` 的每个分支先经 `schema_branch`（L1625，`$ref` 就地解引用到 `$defs`/`definitions`）解析、分支自己也是 union 时递归折（`depth < 8`），只留「是 object 或有 properties」的分支（L1686–1707）；分支里**每个分支都要求**的字段才留在 `required`（L1708–1738，第 1 个分支的 required 起头，后续逐个 `retain`）；同名字段在不同分支里类型不同 → `{"anyOf":[…]}`（L1739–1747）。
+- **上限**：嵌套深度最多 8 层（`depth < 8`），避免自引用 schema 无限递归。
+
+`chat::tools_required_filled`（§4.263，L1786）逐工具在**三个位置**找 schema —— `parameters`（Responses 平铺）、`input_schema`（Anthropic）、`function.parameters`（Chat）—— 交给 `fill_required`（L1852）：
+
+```rust
+fn fill_required(v: &mut Value) -> bool {
+    let Some(s) = v.as_object_mut() else { return false; };
+    let is_object = of_type_object(s);
+    match s.get("required") {
+        Some(Value::Null) => { if is_object { s.insert("required", Array(vec![])) } else { s.remove("required") } ; true }
+        None            => { if is_object { s.insert("required", Array(vec![])) ; true } else { false } }
+        _               => {}
+    }
+    … 递归 SUBSCHEMA_KEYS（16 个，含 items / anyOf / oneOf / allOf / not / if / then / else …）
+    … 递归 SUBSCHEMA_MAP_KEYS（5 个：properties / patternProperties / $defs / definitions / dependentSchemas）
+}
+```
+
+- `required` 已是数组 → 该节点不动（第二道「逐字节等价」保证）。
+- `required: null` 在 object 节点上 → `[]`；在非 object 节点上 → 删键（那里本来什么也不表示）。
+- 递归走完整棵 schema：`SUBSCHEMA_KEYS`（L1813，16 个「值是 schema 或 schema 数组」的关键字）与 `SUBSCHEMA_MAP_KEYS`（L1833，5 个「值是名字→schema 映射」的关键字）。
+- `of_type_object`（L1842）认 `type: "object"` 与 `type: ["object", …]`（类型列表）。
+
+#### 4.286.4 与同族函数关系表
+
+| 函数 | 挂点 | 分工 |
+|---|---|---|
+| `chat::object_roots`（§4.262） | `Wire::Chat` L521 + **本节 L811** | 工具 schema 根上的 `anyOf`/`oneOf`/`allOf` 折成 `type: "object"` |
+| `chat::tools_required_filled`（§4.263） | `Wire::Chat` L543 + **本节 L814** | object 节点补 `required: []`、清 `required: null` |
+| `chat::without_tool_strict`（§4.260） | `Wire::Chat` L536 + §4.285 L795 | 删 `strict: false` |
+| `chat::without_empty_tools`（§4.258） | `Wire::Chat` L636 + §4.285 L798 | 无工具时删 `tools`/`tool_choice`/`parallel_tool_calls` |
+| `chat::nameless_calls_out`（§4.274） | `Wire::Chat` L591 + §4.283 L782 | 删无名调用及其结果 |
+| `chat::tool_pairs_out`（§4.253） | `Wire::Chat` L584 + §4.284 L785 | 补齐工具调用与结果的配对 |
+| `chat::gemini_tool_types`（§4.272）/ `kimi_tool_*`（§4.268/§4.270） | 仅 `Wire::Chat`，模型名门控 | 按厂商补 `type` —— 与本节不重叠 |
+| `chat::gemini_free_objects`（§4.273） | 仅 `Wire::Chat`，`gemini_model` 门控 | 无 `properties` 的 object 改写成 JSON 文本字符串 |
+
+**与 §4.272/§4.273 的边界**：那两个是**模型专属**的形状改写（Vertex 的 `type` 必填、Gemini 装不下任意字段 object），要按 `asked_model` 门控；本节这两条是**通用**的 —— 任何 Chat 形状的上游都拒 union 根与 `required: null`，所以不分模型。也因此本节不引入 `asked_model` 依赖（`normalize_translated_payload` 里连 `asked_model` 都没有）。
+
+**与 §4.276 的关系**：`structured_output`（L739）只动 `response_format`，与工具 schema 无关；本节不动 `response_format`。
+
+#### 4.286.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 判据放在「翻成 Chat 之后」 | 复用 `Wire::Chat` 分支同两个函数 | 三家的 schema 已统一在 `function.parameters`，不需要三份翻译 |
+| 只在翻译出口调用，不进 `Wire::Chat` 分支 | 该分支已各调一次 | 不会重复执行；两个函数幂等，即使重复也无害 |
+| 不按模型门控 | 无条件 | 病因是所有上游（xAI / Anthropic / OpenAI 形状校验）共有，不是某家特有 |
+| 不引入字节预筛 | 入参已是 `Value` | 翻译层没有原始字节可比；两函数自身已是最便宜的早退 |
+| 不改 `chat.rs` | 复用既有实现 | §4.262/§4.263 的语义已在 `Wire::Chat` 上验证过 300+ 测试 |
+| 先折 union 再补 required | 顺序固定 | 折出来的 object 节点当轮就要有 `required: []` |
+
+#### 4.286.6 接入点与出口分发
+
+```text
+relay_any (L897)
+  └─ normalize_wire_payload (L483)
+       ├─ Wire::Chat          → 28 条调用（object_roots L521、tools_required_filled L543 在其中）
+       └─ other =>            → normalize_translated_payload (L757, 分派点 L744)
+            ├─ Completions    → completions::request_to_chat
+            ├─ Responses      → responses::request_to_chat（+ model_hint 覆盖 model）
+            ├─ Anthropic      → anthropic::request_to_chat
+            ├─ Gemini         → gemini::request_to_chat(raw, m, stream)
+            ├─ §4.283 nameless_calls_out (L782)
+            ├─ §4.284 tool_pairs_out     (L785)
+            ├─ §4.285 without_tool_strict (L795)
+            ├─ §4.285 without_empty_tools (L798)
+            ├─ §4.286 object_roots        (L811)   ← 本节
+            ├─ §4.286 tools_required_filled (L814) ← 本节
+            └─ Ok(v)
+```
+
+**覆盖范围**：`Wire::Completions`（无工具，白跑两次早退）、`Wire::Responses`、`Wire::Anthropic`、`Wire::Gemini` 的全部请求，流式与非流式都一样 —— 门控在**请求翻译**层，与流无关。`count_tokens` 走 `anthropic::count_tokens_estimate`，不经过此处（与 §4.282/§4.283 同边界）。
+
+**不覆盖**：`relay_passthrough*`（仅用于 embeddings / rerank，无工具 schema）；`Wire::Chat` 的同类问题由 §4.262/§4.263 负责。
+
+#### 4.286.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0
+cargo test --workspace                                         RC=0
+    gw-api 75（70 + 5）/ gw-cli 4 / gw-core 34 / gw-protocol 351 / gw-runtime 146
+cargo clippy -p gw-api --all-targets                           仅历史 warning（gw-core 3 条、chat.rs 5 条、responses.rs 1 条，均非本轮引入）
+rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs   FMT=0
+```
+
+5 个单测（全在 `relay.rs` 的 `mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_translated_responses_tool_root_union_becomes_an_object` | Responses 工具 `parameters: {"anyOf":[两个 object 分支]}` → `type: "object"`、无 `anyOf`、两个分支的属性都在、`required` 为空（第二个分支不要求 `id`，只有全分支共有的才留） |
+| `a_translated_anthropic_tool_root_union_becomes_an_object` | Anthropic `input_schema: {"oneOf":[…]}` → `type: "object"`、无 `oneOf`、`q: string` 与 `n: integer` 都在 |
+| `a_translated_gemini_tool_without_required_gets_an_empty_list` | Gemini `functionDeclarations[].parameters` `{"type":"object","properties":{}}` → `required: []` |
+| `a_translated_null_required_on_an_object_node_becomes_an_empty_list` | Anthropic `input_schema` 上 `required: null` → `[]` |
+| `a_translated_tool_with_an_object_root_and_a_required_list_is_untouched` | 已 object 根 + `required: ["q"]` 的 Responses 工具：直译体与归一体的 `serde_json::to_string` 逐字节相等 |
+
+**测试过程中发现并修正的两处**（记录以免下次重犯）：
+
+1. `object_root_in` 的 `required` 取的是**各分支共有**的字段。第一个测试最初断言 `required == ["id"]`，实测是 `[]` —— 因为第二个分支不要求 `id`。这不是 bug，是 §4.262 的既定语义（只留全分支都要求的）。断言与注释都已按实际语义改。
+2. `a_translated_anthropic_tool_keeps_its_tool_choice_free_body_byte_for_byte` 是 §4.285 的「逐字节等价」测试，其工具 `input_schema` 是 `{"type":"object","properties":{…}}` 且**没有 `required`** —— 本节落地后它会被补上 `required: []`，所以该测试的左值（直译体）也必须带 `"required": []` 才继续成立。已在测试输入里补上（语义等价，`required: []` 与「无 required」在 JSON Schema 里同义）。
+
+改动文件清单（1 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-api/src/relay.rs` | LF | **139881 → 145545 B / 3065 → 3188 行 / 0 CRLF**：`normalize_translated_payload` 尾部两段调用 + 10 行注释（L801–816）、5 个单测；`relay.rs` 按纪律**未跑 rustfmt** |
+
+#### 4.286.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（四条）：
+
+1. **干净的 schema 逐字节不变**：`type: "object"` 且无 union 的根由 `object_root_in` 第一行返回 `false`；`required` 已是数组的节点由 `fill_required` 的 `_ => {}` 跳过。两函数都返回 `false` 时不写任何字节，`v` 与直译产物 `serde_json::to_string` 相等（第五个测试钉住）。
+2. **`Wire::Chat` 路径零改动**：L521 / L543 两条调用与那 28 条的顺序一字未动；本节只加在翻译出口。
+3. **翻译 crate 零改动**：`responses.rs` / `gemini.rs` / `anthropic.rs` / `completions.rs` 一个字节没改 —— 修理发生在它们产出 Chat 体之后。
+4. **其它成员不受影响**：`tools` 本身的增删（§4.258/§4.285）、`tool_choice`、`response_format`、`messages` 全不碰；两函数只递归 `tools[].function.parameters` 内的 schema 树。
+
+**已知取舍**（三项）：
+
+- **`required` 只留全分支共有的字段**：这是 §4.262 的既有语义，不是本节新增。它会把「只在第一个分支必填」的字段从 `required` 里去掉 —— 对上游是放宽（少拒一次调用），代价是模型可能漏填。上游 magpie 同一套逻辑，本地沿用。
+- **嵌套深度止于 8 层**：`depth < 8` 之外的嵌套 union 不再递归折。自引用 schema（`$ref` 回到自身）在 8 层内会被 `schema_branch` 解引用成实体，继续折；超过 8 层的 pathological schema 会留一层 union，仍可能被拒，但那种 schema 在真实 agent 里没有出现过。
+- **`object_roots` 不处理 `$ref` 到非对象的情况**：`schema_branch` 在 `$ref` 指不到东西或指到的不是对象时返回 `None`，该分支被 `continue` 丢掉（L1673/1693）。语义上这是「这个分支什么也不表达」，丢掉与上游一致。
+
+与最近几节的接续：§4.283（无名调用）→ §4.284（配对）→ §4.285（`strict` 与空工具）→ 本节（schema 根与 `required`）—— 四节都在 `normalize_translated_payload` 出口，把 `Wire::Chat` 分支里「无条件在 Chat 体上成立」的请求修理逐组接上。至此翻译侧在**历史修理**（无名/配对）、**工具声明形状**（`strict`/空工具/union 根/`required`）两层都与原生 Chat 路径对齐；仍未接的是**模型专属**那一族（§4.255/§4.256/§4.259/§4.264/§4.266–§4.273），它们需要 `asked_model`，而翻译出口目前没有那个变量。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
