@@ -3432,6 +3432,163 @@ fn gemini_schema_type(root: &Value, s: &Value, is_root: bool) -> Option<Value> {
     Some(Value::String("string".to_string()))
 }
 
+/// 任意字段的 object 被改写成字符串时，补在那段说明里的提示语（逐字照上游）。
+const FREE_OBJECT_HINT: &str = "A JSON object, written as JSON text.";
+
+/// 这个 schema 是不是「任意字段的 object」：`type` 是 `"object"`、没有承重字段的
+/// `properties`、也没排除别的字段。
+///
+/// 移植 magpie `internal/gateway/gemini_free_objects.go` 的 `freeObject`：
+/// - 必须对象、`type` 是**字符串** `"object"`；
+/// - `properties` 若在，必须是对象且**空**（非对象或非空 → 不是）；
+/// - `additionalProperties` 是布尔 `false` → 不是（一个字段都不许，只能是 `{}`）；
+/// - 有 `patternProperties` / `anyOf` / `oneOf` / `allOf` / `$ref` / `enum` / `const` /
+///   `not` / `if` 任一 → 不是（它们在说字段长什么样，不是「随便」）。
+fn free_object(s: &Value) -> bool {
+    let Some(m) = s.as_object() else {
+        return false;
+    };
+    if m.get("type").and_then(Value::as_str) != Some("object") {
+        return false;
+    }
+    if let Some(p) = m.get("properties") {
+        match p.as_object() {
+            Some(pm) if pm.is_empty() => {}
+            _ => return false,
+        }
+    }
+    if m.get("additionalProperties") == Some(&Value::Bool(false)) {
+        return false;
+    }
+    for k in [
+        "patternProperties",
+        "anyOf",
+        "oneOf",
+        "allOf",
+        "$ref",
+        "enum",
+        "const",
+        "not",
+        "if",
+    ] {
+        if m.contains_key(k) {
+            return false;
+        }
+    }
+    true
+}
+
+/// 把 schema 树上每个「任意字段的 object」就地换成一段字符串（就地改，返回是否动过）。
+///
+/// 移植 magpie `internal/gateway/gemini_free_objects.go` 的 `geminiFreeObjects`（请求
+/// 侧）：Google function declarations 的 `Schema` 对象里没有「任意字段的 object」的
+/// 形式，Gemini 模型经这类 schema 会把它乱填 —— Hermes Agent 的 tool_call bridge 里
+/// `calls[].arguments` 就是这种 object，经中继到 `gemini-4-hydrogen` 时嵌套对象被切成
+/// 字符串（`"boundary":"{strategy:"`）或布尔（`"workspace":true`）（#7363）；Copilot
+/// 的 Gemini 拿到 `properties {}` 则每次都回 `"arguments":{}`（live 探测
+/// `gemini-4-hydrogen` / `gemini-4-argon`）。
+///
+/// 做法：每个工具的三条 schema 路径（`function.parameters` / `parameters` /
+/// `input_schema`）下，沿 `properties` 的子项与 `items`（若是对象）往下走（最多 32
+/// 层），碰到 free object 就把那个节点换成一个字符串 schema：
+///
+/// ```json
+/// {"type":"string","description":"A JSON object, written as JSON text."}
+/// ```
+///
+/// 原节点若已有非空 `description`，写成 `<原说明> (A JSON object, written as JSON text.)`；
+/// `title` 若是字符串就原样留着；别的键全丢。换掉之后不再往下走（它已是字符串）。
+/// union / `$ref` 及其下原样不动；根自己是什么都不动。没有 `tools` 数组、没有 free
+/// object 的请求一个字节不写（返回 `false`）。
+///
+/// 模型把它写成 JSON 文本（`"{\"a\":1}"`）之后，回复侧要把那段字符串读回成对象
+/// （上游 `freeArgs`）；本地还没有回复侧那条拦截层，见 §4.273.8。
+pub fn gemini_free_objects(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    let Some(Value::Array(tools)) = obj.get_mut("tools") else {
+        return false;
+    };
+    let mut changed = false;
+    for t in tools.iter_mut() {
+        let Some(tm) = t.as_object_mut() else {
+            continue;
+        };
+        if let Some(func) = tm.get_mut("function").and_then(Value::as_object_mut) {
+            if let Some(root) = func.get_mut("parameters") {
+                if root.is_object() {
+                    gemini_free_walk(root, 0, &mut changed);
+                }
+            }
+        }
+        for k in ["parameters", "input_schema"] {
+            if let Some(root) = tm.get_mut(k) {
+                if root.is_object() {
+                    gemini_free_walk(root, 0, &mut changed);
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// 走一层 schema：`properties` 的每个子项与 `items`（对象时）各 `visit` 一次；深度上限
+/// 32（与上游 `depth > 32` 返回一致）。
+fn gemini_free_walk(s: &mut Value, depth: usize, changed: &mut bool) {
+    if depth > 32 {
+        return;
+    }
+    let Some(m) = s.as_object_mut() else {
+        return;
+    };
+    if let Some(Value::Object(props)) = m.get_mut("properties") {
+        for sub in props.values_mut() {
+            gemini_free_visit(sub, depth, changed);
+        }
+    }
+    if let Some(items) = m.get_mut("items") {
+        if items.is_object() {
+            gemini_free_visit(items, depth, changed);
+        }
+    }
+}
+
+/// 一个子项：是 free object 就换掉（不再往下），否则再走一层。
+fn gemini_free_visit(s: &mut Value, depth: usize, changed: &mut bool) {
+    if free_object(s) {
+        replace_free_object(s);
+        *changed = true;
+        return;
+    }
+    gemini_free_walk(s, depth + 1, changed);
+}
+
+/// 把 free object 那一个节点换成字符串 schema：`type` / `description` / 可选的 `title`。
+fn replace_free_object(s: &mut Value) {
+    let Some(m) = s.as_object() else {
+        return;
+    };
+    let mut desc = FREE_OBJECT_HINT.to_string();
+    if let Some(d) = m.get("description").and_then(Value::as_str) {
+        let d = d.trim();
+        if !d.is_empty() {
+            desc = format!("{d} ({FREE_OBJECT_HINT})");
+        }
+    }
+    let title = m
+        .get("title")
+        .and_then(Value::as_str)
+        .map(|t| t.to_string());
+    let mut out = Map::new();
+    out.insert("type".to_string(), Value::String("string".to_string()));
+    out.insert("description".to_string(), Value::String(desc));
+    if let Some(t) = title {
+        out.insert("title".to_string(), Value::String(t));
+    }
+    *s = Value::Object(out);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7756,5 +7913,220 @@ mod tests {
         assert_eq!(a["default"], json!(3));
         // default 是数字，类型跟着 default 走。
         assert_eq!(a["type"], json!("integer"));
+    }
+
+    #[test]
+    fn a_free_object_becomes_json_text_for_gemini() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "call",
+            "parameters": {"type": "object", "properties": {
+                "tool": {"type": "string"},
+                "arguments": {"type": "object", "description": "the arguments"}
+            }}
+        }}]});
+        assert!(gemini_free_objects(&mut p));
+        let props = &p["tools"][0]["function"]["parameters"]["properties"];
+        assert_eq!(props["tool"], json!({"type": "string"}));
+        assert_eq!(
+            props["arguments"],
+            json!({"type": "string",
+                   "description": "the arguments (A JSON object, written as JSON text.)"})
+        );
+    }
+
+    #[test]
+    fn a_free_object_without_a_description_still_says_what_to_write_for_gemini() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {"free": {"type": "object"}}}
+        }}]});
+        assert!(gemini_free_objects(&mut p));
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"]["properties"]["free"],
+            json!({"type": "string", "description": "A JSON object, written as JSON text."})
+        );
+    }
+
+    #[test]
+    fn an_empty_properties_map_is_still_a_free_object_for_gemini() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {
+                "free": {"type": "object", "properties": {}}
+            }}
+        }}]});
+        assert!(gemini_free_objects(&mut p));
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"]["properties"]["free"]["type"],
+            json!("string")
+        );
+    }
+
+    #[test]
+    fn an_object_with_fields_says_its_shape_and_is_left_alone_for_gemini() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {
+                "shaped": {"type": "object", "properties": {"a": {"type": "string"}}}
+            }}
+        }}]});
+        let before = p.clone();
+        assert!(!gemini_free_objects(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn an_object_that_rules_fields_out_is_not_free_for_gemini() {
+        for extra in [
+            json!({"additionalProperties": false}),
+            json!({"patternProperties": {}}),
+            json!({"anyOf": [{"type": "object"}]}),
+            json!({"oneOf": [{"type": "object"}]}),
+            json!({"allOf": [{"type": "object"}]}),
+            json!({"$ref": "#/$defs/x"}),
+            json!({"enum": [{}]}),
+            json!({"const": {}}),
+            json!({"not": {"type": "string"}}),
+            json!({"if": {"type": "string"}}),
+        ] {
+            let mut node = json!({"type": "object"});
+            let om = node.as_object_mut().unwrap();
+            for (k, v) in extra.as_object().unwrap() {
+                om.insert(k.clone(), v.clone());
+            }
+            let mut p = json!({"tools": [{"type": "function", "function": {
+                "name": "f",
+                "parameters": {"type": "object", "properties": {"x": node.clone()}}
+            }}]});
+            let before = p.clone();
+            assert!(!gemini_free_objects(&mut p), "{extra}");
+            assert_eq!(p, before, "{extra}");
+        }
+    }
+
+    #[test]
+    fn a_free_object_below_an_array_of_items_is_reached_for_gemini() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {
+                "calls": {"type": "array", "items": {
+                    "type": "object",
+                    "properties": {"arguments": {"type": "object"}}
+                }},
+                "weird": {"type": "array", "items": {"type": "object"}}
+            }}
+        }}]});
+        assert!(gemini_free_objects(&mut p));
+        let props = &p["tools"][0]["function"]["parameters"]["properties"];
+        assert_eq!(
+            props["calls"]["items"]["properties"]["arguments"]["type"],
+            json!("string")
+        );
+        assert_eq!(props["weird"]["items"]["type"], json!("string"));
+    }
+
+    #[test]
+    fn a_title_carries_over_but_other_keys_do_not_for_gemini() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {
+                "free": {"type": "object", "title": "Args", "description": "  ",
+                         "default": {}, "examples": [{"a": 1}]}
+            }}
+        }}]});
+        assert!(gemini_free_objects(&mut p));
+        assert_eq!(
+            p["tools"][0]["function"]["parameters"]["properties"]["free"],
+            json!({"type": "string",
+                   "description": "A JSON object, written as JSON text.",
+                   "title": "Args"})
+        );
+    }
+
+    #[test]
+    fn every_schema_shape_a_tool_can_come_in_is_rewritten_for_gemini() {
+        let mut p = json!({"tools": [
+            {"name": "flat", "parameters": {"type": "object", "properties": {"a": {"type": "object"}}}},
+            {"name": "claude", "input_schema": {"type": "object", "properties": {"b": {"type": "object"}}}},
+            {"type": "function", "function": {"name": "chat",
+                "parameters": {"type": "object", "properties": {"c": {"type": "object"}}}}}
+        ]});
+        assert!(gemini_free_objects(&mut p));
+        assert_eq!(
+            p["tools"][0]["parameters"]["properties"]["a"]["type"],
+            json!("string")
+        );
+        assert_eq!(
+            p["tools"][1]["input_schema"]["properties"]["b"]["type"],
+            json!("string")
+        );
+        assert_eq!(
+            p["tools"][2]["function"]["parameters"]["properties"]["c"]["type"],
+            json!("string")
+        );
+        // 再跑一遍：都是字符串 schema 了，不动。
+        let again = p.clone();
+        assert!(!gemini_free_objects(&mut p));
+        assert_eq!(p, again);
+    }
+
+    #[test]
+    fn a_union_and_a_ref_are_not_walked_into_for_gemini() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {
+                "either": {"anyOf": [{"type": "object"}, {"type": "string"}]},
+                "both": {"allOf": [{"type": "object"}]},
+                "ref": {"$ref": "#/$defs/x"}
+            }, "$defs": {"x": {"type": "object"}}}
+        }}]});
+        let before = p.clone();
+        assert!(!gemini_free_objects(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn bodies_without_tools_are_left_alone_for_free_objects() {
+        let mut no_tools = json!({"model": "gemini-3.8-flash", "messages": []});
+        let n0 = no_tools.clone();
+        assert!(!gemini_free_objects(&mut no_tools));
+        assert_eq!(no_tools, n0);
+        let mut bad = json!({"tools": "none"});
+        assert!(!gemini_free_objects(&mut bad));
+        let mut arr = json!([{"type": "object"}]);
+        assert!(!gemini_free_objects(&mut arr));
+        let mut empty = json!({"tools": []});
+        assert!(!gemini_free_objects(&mut empty));
+        let mut odd = json!({"tools": ["not a tool", {"function": {"name": "plain"}}]});
+        assert!(!gemini_free_objects(&mut odd));
+    }
+
+    #[test]
+    fn the_root_schema_itself_is_never_rewritten_for_gemini() {
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"type": "object"}
+        }}]});
+        let before = p.clone();
+        assert!(!gemini_free_objects(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn free_objects_are_rewritten_before_the_types_are_filled_for_gemini() {
+        // 顺序：先把 free object 换成字符串 schema，再由 gemini_tool_types 补别的节点。
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"properties": {
+                "arguments": {"type": "object"},
+                "note": {"description": "a note"}
+            }}
+        }}]});
+        assert!(gemini_free_objects(&mut p));
+        assert!(gemini_tool_types(&mut p));
+        let ps = &p["tools"][0]["function"]["parameters"];
+        assert_eq!(ps["type"], json!("object"));
+        assert_eq!(ps["properties"]["arguments"]["type"], json!("string"));
+        assert_eq!(ps["properties"]["note"]["type"], json!("string"));
     }
 }

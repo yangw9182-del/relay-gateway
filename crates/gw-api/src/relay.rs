@@ -673,6 +673,16 @@ fn normalize_wire_payload(
             {
                 tracing::info!("已删掉 Chat 请求里 Kimi 锁死的 temperature 与 top_p（§4.271）");
             }
+            // §4.273：Google function declarations 的 Schema 里没有「任意字段的 object」
+            // 的形式，Gemini 模型遇到 {"type":"object"}（无 properties）会乱填：嵌套对象
+            // 被切成字符串或布尔（#7363），Copilot 的 Gemini 每次都回 "arguments":{}。
+            // 先把每个这样的参数改写成「写成 JSON 文本的字符串」，再由 §4.272 补别的节点；
+            // 顺序不能反（换出来的节点已有 type）。没有这种参数的请求逐字节不动。
+            if asked_model.as_deref().is_some_and(chat::gemini_model)
+                && chat::gemini_free_objects(&mut v)
+            {
+                tracing::info!("已把 Chat 请求里 Gemini 工具 schema 的任意字段 object 改写成 JSON 文本字符串（§4.273）");
+            }
             // §4.272：Vertex AI 把函数声明的 parameters 当成自己的 Schema 对象，type 是
             // 必填字段，一个节点缺它就整轮拒（那个工具不被调用也一样）；布尔 schema
             // 与 x- 开头的厂商注解它也装不下。谁把 Chat / Responses / Messages 中继给
