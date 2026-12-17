@@ -1187,6 +1187,9 @@ pub struct ResponsesStreamEncoder {
     think_output_idx: Option<usize>,
     think_acc: String,
     think_closed: bool,
+    // §4.306：已关闭的输出项（reasoning / message），按关闭顺序（即 output_index
+    // 顺序）累积；思考与正文交错时每段各产一个新项，emit_completed 用它拼 output。
+    finished: Vec<Value>,
     tools: BTreeMap<usize, RspToolAcc>,
     usage: Value,
     completed: bool,
@@ -1207,6 +1210,7 @@ impl ResponsesStreamEncoder {
             think_output_idx: None,
             think_acc: String::new(),
             think_closed: false,
+            finished: Vec::new(),
             tools: BTreeMap::new(),
             usage: json!({}),
             completed: false,
@@ -1232,6 +1236,16 @@ impl ResponsesStreamEncoder {
     }
 
     fn ensure_msg_started(&mut self, out: &mut Vec<Bytes>) -> usize {
+        // §4.306：已关闭的文本项（之后的 thinking / tool_calls 把它关了）遇到新的
+        // 正文，按上游 openItem 的语义另开一个新的 message item（新 id / 新
+        // output_index / 空累积），不再往旧的已关闭项里追加 delta。
+        if self.msg_closed {
+            self.msg_item_id =
+                make_id("msg", &format!("{}:{}", self.model, self.next_output_index));
+            self.text_acc.clear();
+            self.msg_closed = false;
+            self.msg_output_idx = None;
+        }
         if let Some(i) = self.msg_output_idx {
             return i;
         }
@@ -1268,6 +1282,14 @@ impl ResponsesStreamEncoder {
     }
 
     fn ensure_think_started(&mut self, out: &mut Vec<Bytes>) -> usize {
+        // §4.306：已关闭的 reasoning 项（之后正文/工具关了它）再遇思考，另开新项。
+        if self.think_closed {
+            self.think_item_id =
+                make_id("rs", &format!("{}:{}", self.model, self.next_output_index));
+            self.think_acc.clear();
+            self.think_closed = false;
+            self.think_output_idx = None;
+        }
         if let Some(i) = self.think_output_idx {
             return i;
         }
@@ -1332,20 +1354,23 @@ impl ResponsesStreamEncoder {
             Some("response.reasoning_summary_part.done"),
             &part_done.to_string(),
         ));
+        let item = json!({
+            "type": "reasoning",
+            "id": self.think_item_id,
+            "status": "completed",
+            "summary": [{"type": "summary_text", "text": self.think_acc}],
+        });
         let item_done = json!({
             "type": "response.output_item.done",
             "output_index": oi,
-            "item": {
-                "type": "reasoning",
-                "id": self.think_item_id,
-                "status": "completed",
-                "summary": [{"type": "summary_text", "text": self.think_acc}],
-            }
+            "item": item.clone(),
         });
         out.push(frame(
             Some("response.output_item.done"),
             &item_done.to_string(),
         ));
+        // §4.306：关闭即入 finished，最终 output 按此顺序拼（就是 output_index 顺序）。
+        self.finished.push(item);
     }
 
     fn close_msg_if_open(&mut self, out: &mut Vec<Bytes>) {
@@ -1376,21 +1401,23 @@ impl ResponsesStreamEncoder {
                 Some("response.content_part.done"),
                 &part_done.to_string(),
             ));
+            let item = json!({
+                "type": "message",
+                "id": self.msg_item_id,
+                "role": "assistant",
+                "status": "completed",
+                "content": [text_part(&self.text_acc)],
+            });
             let item_done = json!({
                 "type": "response.output_item.done",
                 "output_index": oi,
-                "item": {
-                    "type": "message",
-                    "id": self.msg_item_id,
-                    "role": "assistant",
-                    "status": "completed",
-                    "content": [text_part(&self.text_acc)],
-                }
+                "item": item.clone(),
             });
             out.push(frame(
                 Some("response.output_item.done"),
                 &item_done.to_string(),
             ));
+            self.finished.push(item);
         }
     }
 
@@ -1403,41 +1430,10 @@ impl ResponsesStreamEncoder {
         self.close_msg_if_open(out);
         self.close_think_if_open(out);
 
-        let mut final_output = Vec::new();
-        // §4.304：思考项按 output_index 排在文本消息之前（通常 reasoning 先开、
-        // 文本消息后开）；没有思考项时与旧输出完全一致。
-        let think_item = self.think_output_idx.map(|_| {
-            json!({
-                "type": "reasoning",
-                "id": self.think_item_id,
-                "status": "completed",
-                "summary": [{"type": "summary_text", "text": self.think_acc}],
-            })
-        });
-        let think_first = match (self.think_output_idx, self.msg_output_idx) {
-            (Some(t), Some(m)) => t < m,
-            (Some(_), None) => true,
-            _ => false,
-        };
-        if think_first {
-            if let Some(it) = &think_item {
-                final_output.push(it.clone());
-            }
-        }
-        if self.msg_output_idx.is_some() {
-            final_output.push(json!({
-                "type": "message",
-                "id": self.msg_item_id,
-                "role": "assistant",
-                "status": "completed",
-                "content": [text_part(&self.text_acc)],
-            }));
-        }
-        if !think_first {
-            if let Some(it) = &think_item {
-                final_output.push(it.clone());
-            }
-        }
+        // §4.304 / §4.306：已关闭的 reasoning / message 项在 close_* 里按关闭顺序
+        // 进 finished（就是 output_index 顺序）；这里先关掉仍开着的，再拿 finished。
+        // 没有交错时与旧输出完全一致（思考在文本前 = 它先开先关）。
+        let mut final_output = std::mem::take(&mut self.finished);
         for t in self.tools.values_mut() {
             if t.added && !t.closed {
                 t.closed = true;
@@ -2862,6 +2858,179 @@ mod tests {
             }
         }
         assert!(!all.contains("reasoning"));
+    }
+
+    fn collect_sse_events(raw: &str) -> Vec<(String, Value)> {
+        let mut names: Vec<String> = Vec::new();
+        let mut events: Vec<Value> = Vec::new();
+        for line in raw.lines() {
+            if let Some(data) = line.strip_prefix("data: ") {
+                let v: Value = serde_json::from_str(data).unwrap();
+                names.push(v["type"].as_str().unwrap().to_string());
+                events.push(v);
+            }
+        }
+        names.into_iter().zip(events).collect()
+    }
+
+    #[test]
+    fn thinking_text_thinking_opens_a_second_reasoning_item_for_responses() {
+        // §4.306：thinking → text → thinking 交错，第二段思考另开一个新 reasoning
+        // 项（新 id / 新 output_index），不再往已关闭的第一项里追加 delta。
+        let mut enc = ResponsesStreamEncoder::new("deepseek-r1");
+        let mut buf = SseBuffer::new();
+        buf.push(
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"first\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"second\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .as_bytes(),
+        );
+        let mut all = String::new();
+        while let Some(ev) = buf.next_event() {
+            for b in enc.on_event(ev) {
+                all.push_str(&String::from_utf8_lossy(&b));
+            }
+        }
+        let evs = collect_sse_events(&all);
+        let names: Vec<&str> = evs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "response.created",
+                "response.output_item.added",
+                "response.reasoning_summary_part.added",
+                "response.reasoning_summary_text.delta",
+                "response.reasoning_summary_text.done",
+                "response.reasoning_summary_part.done",
+                "response.output_item.done",
+                "response.output_item.added",
+                "response.content_part.added",
+                "response.output_text.delta",
+                "response.output_text.done",
+                "response.content_part.done",
+                "response.output_item.done",
+                "response.output_item.added",
+                "response.reasoning_summary_part.added",
+                "response.reasoning_summary_text.delta",
+                "response.reasoning_summary_text.done",
+                "response.reasoning_summary_part.done",
+                "response.output_item.done",
+                "response.completed",
+            ]
+        );
+        // 第一个 reasoning 项：output_index 0，id 以 rs_ 开头，文字 "first"
+        assert_eq!(evs[1].1["item"]["type"], "reasoning");
+        assert_eq!(evs[1].1["output_index"], 0);
+        assert_eq!(evs[3].1["delta"], "first");
+        assert_eq!(
+            evs[6].1["item"]["summary"],
+            json!([{"type": "summary_text", "text": "first"}])
+        );
+        let first_id = evs[1].1["item"]["id"].as_str().unwrap().to_string();
+        // 文本项：output_index 1，文字 "Hi"
+        assert_eq!(evs[7].1["item"]["type"], "message");
+        assert_eq!(evs[7].1["output_index"], 1);
+        assert_eq!(evs[9].1["delta"], "Hi");
+        // 第二个 reasoning 项：新 id、output_index 2、文字 "second"
+        assert_eq!(evs[13].1["item"]["type"], "reasoning");
+        assert_eq!(evs[13].1["output_index"], 2);
+        let second_id = evs[13].1["item"]["id"].as_str().unwrap().to_string();
+        assert_ne!(first_id, second_id);
+        assert_eq!(evs[15].1["delta"], "second");
+        assert_eq!(evs[15].1["item_id"], second_id);
+        // completed.output：reasoning("first") → message("Hi") → reasoning("second")，顺序同 output_index
+        let comp = &evs[19].1["response"]["output"];
+        assert_eq!(comp.as_array().unwrap().len(), 3);
+        assert_eq!(comp[0]["type"], "reasoning");
+        assert_eq!(comp[0]["summary"][0]["text"], "first");
+        assert_eq!(comp[1]["type"], "message");
+        assert_eq!(comp[1]["content"][0]["text"], "Hi");
+        assert_eq!(comp[2]["type"], "reasoning");
+        assert_eq!(comp[2]["summary"][0]["text"], "second");
+        let msg_id = evs[7].1["item"]["id"].as_str().unwrap();
+        assert_eq!(comp[1]["id"], msg_id);
+        assert_eq!(comp[0]["id"], first_id);
+        assert_eq!(comp[2]["id"], second_id);
+    }
+
+    #[test]
+    fn a_text_after_a_reasoning_item_still_gets_one_message_for_responses() {
+        // §4.306 对照：常规「思考后接正文」只产一个 message 项，事件序列与 §4.304 一致。
+        let mut enc = ResponsesStreamEncoder::new("deepseek-r1");
+        let mut buf = SseBuffer::new();
+        buf.push(
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"why\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .as_bytes(),
+        );
+        let mut all = String::new();
+        while let Some(ev) = buf.next_event() {
+            for b in enc.on_event(ev) {
+                all.push_str(&String::from_utf8_lossy(&b));
+            }
+        }
+        let evs = collect_sse_events(&all);
+        assert_eq!(evs.len(), 14);
+        let comp = &evs[13].1["response"]["output"];
+        assert_eq!(comp.as_array().unwrap().len(), 2);
+        assert_eq!(comp[0]["type"], "reasoning");
+        assert_eq!(comp[1]["type"], "message");
+    }
+
+    #[test]
+    fn a_second_text_segment_after_an_interleaved_reasoning_opens_a_new_message() {
+        // §4.306：text → thinking → text 也各开一个 message 项（第二个新 id / 新 index）。
+        let mut enc = ResponsesStreamEncoder::new("deepseek-r1");
+        let mut buf = SseBuffer::new();
+        buf.push(
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hmm\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\" again\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .as_bytes(),
+        );
+        let mut all = String::new();
+        while let Some(ev) = buf.next_event() {
+            for b in enc.on_event(ev) {
+                all.push_str(&String::from_utf8_lossy(&b));
+            }
+        }
+        let evs = collect_sse_events(&all);
+        let added: Vec<&Value> = evs
+            .iter()
+            .filter(|(n, _)| n == "response.output_item.added")
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(added.len(), 3);
+        assert_eq!(added[0]["item"]["type"], "message");
+        assert_eq!(added[0]["output_index"], 0);
+        assert_eq!(added[1]["item"]["type"], "reasoning");
+        assert_eq!(added[1]["output_index"], 1);
+        assert_eq!(added[2]["item"]["type"], "message");
+        assert_eq!(added[2]["output_index"], 2);
+        let m0 = added[0]["item"]["id"].as_str().unwrap();
+        let m2 = added[2]["item"]["id"].as_str().unwrap();
+        assert_ne!(m0, m2);
+        let comp = &evs.last().unwrap().1["response"]["output"];
+        assert_eq!(comp[0]["type"], "message");
+        assert_eq!(comp[0]["content"][0]["text"], "Hello");
+        assert_eq!(comp[1]["type"], "reasoning");
+        assert_eq!(comp[1]["summary"][0]["text"], "hmm");
+        assert_eq!(comp[2]["type"], "message");
+        assert_eq!(comp[2]["content"][0]["text"], " again");
+        assert_eq!(comp[0]["id"], m0);
+        assert_eq!(comp[2]["id"], m2);
     }
 
     #[test]
