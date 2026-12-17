@@ -741,23 +741,45 @@ fn normalize_wire_payload(
             }
             Ok(v)
         }
-        Wire::Completions => completions::request_to_chat(raw_val),
+        other => normalize_translated_payload(other, raw_val, model_hint, force_stream),
+    }
+}
+
+/// §4.283：翻译进来的请求（Responses / Anthropic / Gemini / Completions）落成 Chat 形状后，
+/// 再走一遍 [`chat::nameless_calls_out`]。上游 `withoutNamelessCalls` 是在解析后的统一
+/// Request 上做的（每条 API 一样）；本地 §4.274 只挂在 `Wire::Chat` 分支，翻译出来的体绕过
+/// 了它 —— 历史里一个 `name: ""` 的调用（GLM-5.3 经 Command Code 回给 Claude Code 的那种）
+/// 照样会作为 `function_call` / `tool_call` 发出去，上游回 "function_call is missing name"
+/// 拒整轮（#7565）。没有无名调用的体一个字节不动。
+fn normalize_translated_payload(
+    wire: Wire,
+    raw_val: &Value,
+    model_hint: Option<&str>,
+    force_stream: Option<bool>,
+) -> Result<Value, String> {
+    let mut v = match wire {
+        Wire::Completions => completions::request_to_chat(raw_val)?,
         Wire::Responses => {
             let (mut chat, _) = responses::request_to_chat(raw_val)?;
             if let Some(m) = model_hint.filter(|s| !s.is_empty()) {
                 chat["model"] = json!(m);
             }
-            Ok(chat)
+            chat
         }
-        Wire::Anthropic => anthropic::request_to_chat(raw_val),
+        Wire::Anthropic => anthropic::request_to_chat(raw_val)?,
         Wire::Gemini => {
             let m = model_hint
                 .filter(|s| !s.is_empty())
                 .or_else(|| raw_val.get("model").and_then(Value::as_str))
                 .unwrap_or("");
-            gemini::request_to_chat(raw_val, m, force_stream.unwrap_or(false))
+            gemini::request_to_chat(raw_val, m, force_stream.unwrap_or(false))?
         }
+        Wire::Chat => return Err("内部错误：Chat 不走翻译分支".into()),
+    };
+    if chat::nameless_calls_out(&mut v) {
+        tracing::info!("已删掉翻译后的 Chat 请求里名字为空的工具调用与它的工具结果（§4.283）");
     }
+    Ok(v)
 }
 
 pub(crate) fn encode_nonstream_response(wire: Wire, chat_json: &Value, req_model: &str) -> Value {
@@ -2643,9 +2665,10 @@ pub type SharedApp = Arc<App>;
 #[cfg(test)]
 mod tests {
     use super::{
-        chat_to_responses_json, hedge_eligible, max_attempts, names_thread, responses_to_chat,
-        thread_unsupported_body,
+        chat_to_responses_json, hedge_eligible, max_attempts, names_thread, normalize_translated_payload,
+        normalize_wire_payload, responses_to_chat, thread_unsupported_body,
     };
+    use gw_protocol::Wire;
     use serde_json::json;
 
     #[test]
@@ -2761,5 +2784,96 @@ mod tests {
         assert_eq!(err["error"]["type"], "invalid_request_error");
         assert_eq!(err["error"]["details"]["error_code"], "thread_unsupported_request");
         assert!(err["error"]["message"].as_str().unwrap().contains("without thread"));
+    }
+
+    #[test]
+    fn a_translated_responses_nameless_call_is_dropped_with_its_output() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "function_call", "call_id": "call_1", "name": "", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+                {"type": "message", "role": "user", "content": "bye"}
+            ]
+        });
+        let chat = normalize_wire_payload(Wire::Responses, &req, None, None).expect("valid");
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2, "chat was {chat}");
+        assert_eq!(msgs[0]["content"], "hi");
+        assert_eq!(msgs[1]["content"], "bye");
+    }
+
+    #[test]
+    fn a_translated_anthropic_nameless_tool_use_is_dropped_with_its_result() {
+        let req = json!({
+            "model": "claude",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu_1", "name": "", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_1", "content": "ok"}
+                ]}
+            ]
+        });
+        let chat = normalize_wire_payload(Wire::Anthropic, &req, None, None).expect("valid");
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1, "chat was {chat}");
+        assert_eq!(msgs[0]["role"], "user");
+    }
+
+    #[test]
+    fn a_translated_gemini_nameless_function_call_is_dropped_with_its_response() {
+        let req = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "hi"}]},
+                {"role": "model", "parts": [{"functionCall": {"name": "", "args": {}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "", "response": {}}}]}
+            ]
+        });
+        let chat = normalize_wire_payload(Wire::Gemini, &req, Some("gemini-2"), None).expect("valid");
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1, "chat was {chat}");
+        assert_eq!(msgs[0]["role"], "user");
+    }
+
+    #[test]
+    fn a_translated_request_without_nameless_calls_keeps_its_chat_body_byte_for_byte() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "ok"}
+            ]
+        });
+        let direct = responses_to_chat(&req).unwrap().0;
+        let via = normalize_translated_payload(Wire::Responses, &req, None, None).unwrap();
+        assert_eq!(
+            serde_json::to_string(&direct).unwrap(),
+            serde_json::to_string(&via).unwrap()
+        );
+    }
+
+    #[test]
+    fn the_chat_wire_still_strips_a_nameless_call_through_its_own_branch() {
+        let req = json!({
+            "model": "gpt-5",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+                {"role": "user", "content": "bye"}
+            ]
+        });
+        let chat = normalize_wire_payload(Wire::Chat, &req, None, None).expect("valid");
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2, "chat was {chat}");
+        assert_eq!(msgs[0]["content"], "hi");
+        assert_eq!(msgs[1]["content"], "bye");
     }
 }
