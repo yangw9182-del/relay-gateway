@@ -42826,6 +42826,263 @@ rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs  FMT=0
 
 与最近几节的接续：§4.296 把 Lite 的 `additional_tools` 升进 `tools`、§4.297 把检索工具与调用翻成普通函数、§4.298 把 custom 工具当函数交上去 —— 这三节都在**扩充**本地能交给上游的工具集合；本节是这条线上第一个**收窄**的动作，且它收窄的判据直接来自客户端的 `tool_choice`，而不是本地对供应商的猜测。
 
+### 4.300 Ollama 入口：`/api/chat` 与 `/api/generate` 完整换算——工具调用、图片、format、think、工具结果配对、NDJSON 出口（completions::ollama_request_to_chat）
+
+#### 4.300.1 本轮范围与结论
+
+Ollama 自己的两个聊天入口（`POST /api/chat`、`POST /api/generate`）此前只是「把 messages 几乎原样塞进 `/v1/chat/completions`」：只搬 `options.temperature` 与 `options.num_predict`，**`tools` / `format` / `think` / `images` / `options.stop` 全部丢掉**；assistant 历史里的工具调用**不补 id**（Ollama 0.12 之前的调用本来就没有 id），`arguments` 保持 **JSON 字符串**（Ollama 的形状是**对象**）；`role: "tool"` 的结果**不与任何调用配对**；回复只取 `choices[0].message.content`，**`tool_calls` 整个丢掉**，`done_reason` 恒为 `"stop"`，无 token 计数。结果是走 Ollama 路由的客户端（Zed 的 Ollama provider、`ollama` CLI）根本调不到工具，结构化输出与图片输入也拿不到。
+
+本轮把上游 `internal/gateway/ollama_chat.go`（pin `7eb2342`，17204 B / 581 行）的请求侧与回复侧换算完整移植到 `crates/gw-protocol/src/completions.rs`（纯逻辑、无 IO、可单测），`crates/gw-api/src/protocols_ext.rs` 的处理器只留「调函数 + 发响应」。
+
+| 输入 | 旧行为 | 新行为 |
+|---|---|---|
+| `/api/generate` 的 `system` + `prompt` + `images` | 拼 system/user 两条消息，图片丢弃 | system 在前、user 在后，图片变 `data:<type>;base64,…` 的 `image_url` part |
+| `/api/chat` 的 `messages[].images` | 原样透传（Chat 侧不认） | 同上变 content parts |
+| `tools`（非空数组） | 丢弃 | 原样搬进 Chat `tools`（Ollama 的工具就是 Chat 形状） |
+| `format: "json"` | 丢弃 | `response_format: {type:"json_object"}` |
+| `format: {…schema…}` 或 `"{…}"` 字符串 | 丢弃 | `response_format: {type:"json_schema", json_schema:{name:"response", schema:…}}` |
+| `format` 是别的字符串（如 `"xml"`） | 丢弃 | 400 `invalid format: …` |
+| `options.temperature/top_p/seed/presence_penalty/frequency_penalty/stop` | 只搬 temperature | 全部搬 |
+| `options.num_ctx` / `top_k` / `repeat_penalty` … | 丢弃 | 仍然丢弃（Chat API 没有这些） |
+| `options.num_predict` = 64 / -1 / -2 | **任何值都搬成 `max_tokens`** | `> 0` 才搬（-1 不限、-2 填满窗口 = 不写） |
+| `think: "high"` | 丢弃 | `reasoning_effort: "high"` |
+| `think: false` / `think: null` | 丢弃 | 不写 `reasoning_effort` |
+| `think` 是数字/对象 | 丢弃 | 400 `invalid think value: …` |
+| assistant 历史的工具调用**无 id** | 原样（Chat 侧空 id） | 补 `call_<消息下标>_<调用下标>` |
+| assistant 历史的 `arguments` 是对象 / `""` / `"null"` | 原样（对象进 Chat 变成非法形状） | 对象 → JSON 字符串；空 / null → `"{}"`；已是 JSON 字符串 → 解出来重序列化 |
+| assistant 有 `tool_calls` 且 `content` 为空 | `content: ""` | `content: null`（OpenAI 校验器要求） |
+| `role: "tool"` 的结果 | 原样，"配对" 不存在 | 按 `tool_call_id` → `tool_name` → 顺序 配回调用并取走那个 id |
+| `role: "tool"` 配不上任何调用且没有 id | 原样（上游 400） | 400 `messages[N]: a tool result with no tool call before it` |
+| `role` 不是 system/developer/user/assistant/tool | 原样 | 400 `messages[N]: unknown role "…"` |
+| 回复里的工具调用 | **整个丢掉** | 变成 Ollama 的 `tool_calls`（`arguments` 是**对象**、带 `function.index`、无 id 补 `call_<i>`、无名调用跳过） |
+| 回复里 `finish_reason: "length"` | `done_reason` 恒 `"stop"` | `done_reason: "length"` |
+| `usage.prompt_tokens` / `completion_tokens` | 丢弃 | `prompt_eval_count` / `eval_count` |
+| `stream` 缺省 | 视为 `false`（整包 JSON） | 视为 **`true`**（Ollama 的缺省），拆成两行 NDJSON |
+| 空 `messages` / 空 `prompt`（客户端预热） | 打上游、拿不到东西 | 直接回 `done_reason: "load"`，不打上游 |
+| `model` 缺失或空白 | 用 `"default"` | 400 `model is required` |
+| 回复里的 `thinking` / `reasoning_content` | 丢弃 | chat 放 `message.thinking`、generate 放顶层 `thinking` |
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/completions.rs` 新增 `ollama_request_to_chat`、`ollama_response_from_chat`、`ollama_stream_frames` + 私有 `ollama_response_format` / `ollama_images` / `ollama_content` / `ollama_image_type` / `ollama_messages` / `ollama_call_args` / `ollama_tool_calls` / `ollama_call_args_obj`；7 个单测 |
+| 接线 | `crates/gw-api/src/protocols_ext.rs::ollama_chat_or_generate` 改成调这三个函数；新增私有 `ollama_reply`（流式拆行 / 整包二选一）；预热短路 |
+| 流式 | **不逐块转**：上游一律按整包取回，客户端要流式时把整包拆成「内容一行 `done:false` + 收尾一行 `done:true`」两行 NDJSON（见 .8） |
+| 出口 | 不改 `relay` 的任何 `make_encoder` 分支；Ollama 仍是「先取整包再整形」 |
+| 依赖 | 无新增（Cargo.toml / Cargo.lock 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 396 → **403**、gw-api 99）；`rustfmt --check completions.rs chat.rs responses.rs gemini.rs sse.rs` RC=0；clippy 无新 warning |
+
+**依据**（移植 magpie `internal/gateway/ollama_chat.go`（pin `7eb2342`，17204 B））：
+- `ollamaChatBody`（L124–182）：generate 拼 `system` + `user(prompt, images)`；`stream_options.include_usage`；工具原样；`format` 三态；`options` 白名单；`num_predict > 0` 才写 `max_tokens`；`think` 三态。
+- `ollamaMessages`（L188–261）：role 分派、`thinking` → `reasoning_content`、无 id 调用补 `call_<i>_<j>`、arguments 归一、`open` 列表配对（id → name → 顺序）、孤儿结果报错、tool 带图另起 user 消息。
+- `ollamaContent` / `ollamaImageType`（L265–295）：裸 base64 → `data:` URL。
+- `ollamaWriter.chunk` / `part` / `toolCalls`（L395–513）：累 content/thinking/usage/finish_reason，工具调用按 `index` 归并、`arguments` 累加；`part` 出 Ollama 的一行；`toolCalls` 对象化参数、补 id、非法 JSON 包成字符串。
+- 未移植：`ollamaWriter` 的逐块 SSE → NDJSON 转发（本地不这么走）、`total_duration` / `prompt_eval_duration` / `eval_duration` 三个真实耗时、`ollamaName` / `ollamaEntry` / `ollamaError` 的注册表与错误体（本地已有等价面）。
+
+#### 4.300.2 契约一：`ollama_request_to_chat`
+
+```rust
+pub fn ollama_request_to_chat(body: &Value, generate: bool) -> Result<Value, String> {
+    let Some(src) = body.as_object() else {
+        return Err("请求体必须是 JSON 对象".into());
+    };
+    let model = src.get("model").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    if model.is_empty() {
+        return Err("model is required".into());
+    }
+    let mut out = Map::new();
+    out.insert("model".into(), Value::String(model));
+    let msgs = if generate {
+        /* system 一条 + user(prompt, images) 一条 */
+    } else {
+        let empty: Vec<Value> = Vec::new();
+        let list = src.get("messages").and_then(Value::as_array).unwrap_or(&empty);
+        ollama_messages(list)?
+    };
+    out.insert("messages".into(), Value::Array(msgs));
+    out.insert("stream".into(), Value::Bool(false));
+    /* tools / format / options 白名单 / num_predict / think */
+    Ok(Value::Object(out))
+}
+```
+
+1. **`model` 必填**：trim 后为空即 `Err("model is required")`；调用方翻成 400。上游同理（`strings.TrimSpace` 后判空）。
+2. **`stream` 恒写 `false`**：本地一律按整包取回，流式由 [`ollama_stream_frames`] 在出口拆行。位置固定（model → messages → stream → tools → response_format → 采样参数 → reasoning_effort），跟上游 `map` 的写出顺序一致，便于读档时对照。
+3. **generate 的分支**：`system` 非空才加（空串不加，避免一条空的 system 把上游的 prompt 前缀搅乱），随后恒加一条 `user`。
+4. **`tools` 只搬非空数组**：`null`、缺失、空数组都不写；上游条件同样是 `len(req.Tools) > 0 && !bytes.Equal(trim, "null")`。
+5. **`format` 三态**：`"json"` → `json_object`；对象或 `"{…}"` 字符串 → `json_schema`（`name` 固定 `"response"`，与上游一致）；其余非空字符串 → `Err("invalid format: …")`；`null` / 空串 → 不写。
+6. **`options` 白名单**：`temperature` / `top_p` / `seed` / `presence_penalty` / `frequency_penalty` 逐个搬（`null` 跳过），`stop` 单独搬（它可以是字符串或数组，原样）。`num_ctx` / `top_k` / `repeat_penalty` 等**一律不搬** —— 它们是本地 runner 的参数，Chat API 没有对应字段，搬过去只会被上游当未知键或报错。
+7. **`num_predict` 只在 `> 0` 时搬**：上游注释写明 `-1` 是不限、`-2` 是填满窗口，两者都由「不写 `max_tokens`」表达。旧代码 `if let Some(mt) = opts.get("num_predict")` 会把 `-1` 当上限交上去 —— 这是本轮顺手修掉的一处实质 bug。
+8. **`think` 三态**：字符串非空 → `reasoning_effort`；`null` / 布尔 / 缺失 → 不写；其它（数字、对象、数组）→ `Err`。布尔为 `false` 时上游还会在回复侧压掉思考（`noThinking`），本地在 `ollama_response_from_chat` 之前不额外处理（见 .8）。
+
+#### 4.300.3 契约二：`ollama_messages` 与回复侧
+
+```rust
+fn ollama_messages(list: &[Value]) -> Result<Vec<Value>, String> {
+    let mut open: Vec<(String, String)> = Vec::new();   // (id, 工具名)
+    let mut out: Vec<Value> = Vec::with_capacity(list.len());
+    for (i, m) in list.iter().enumerate() {
+        match role(m).as_str() {
+            "system" | "developer" => /* 原样，role 保留 */,
+            "user" => /* content + images → ollama_content */,
+            "assistant" => {
+                /* content、thinking → reasoning_content */
+                /* 有 tool_calls：open.clear()；逐个补 id / 归一 arguments；
+                   收进 open；(content 空 → null) */
+            }
+            "tool" => {
+                /* 按 id → tool_name → 顺序 挑 open 里的一项并取走 id */
+                /* 挑不到且 id 仍空 → Err("messages[N]: a tool result with no tool call before it") */
+                /* 带图 → 之后追加一条 role:user 的纯图消息 */
+            }
+            other => return Err(format!("messages[{i}]: unknown role {other:?}")),
+        }
+    }
+    Ok(out)
+}
+```
+
+1. **`open` 的语义是「还没被结果认领的调用」**：assistant 出现工具调用时**整批换新**（`open.clear()`），因为上一轮的调用到这里就该配完了；每认领一条就从 `open` 里**移除**，所以两个同名调用不会被同一个结果配两次。
+2. **id 的补法 `call_<i>_<j>`**：`i` 是消息下标、`j` 是调用下标。这两个数只在本函数里可见 —— 与 §4.294/§4.295 回复侧的 `placed_call_id` 是不同用途（那边要跨轮稳定、这边只要一轮内唯一），所以不复用。
+3. **`arguments` 的四种输入**：对象/数组 → `to_string()`；`""` / 空白 → `"{}"`；`"null"` 字面量 → `"{}"`；JSON 字符串 → 原样保留（上游会先解成字符串再用，本地直接 `trim` 后保留，效果一致）。
+4. **`content: null` 的条件**：只有「有 tool_calls 且 content 为空」才置 null。有文本的 assistant 调用保留文本（有些模型会把说明写在 content 里）。
+5. **`tool` 的三级配对**：先按 `tool_call_id` 精确匹配；id 为空则按 `tool_name`；都不可用且 `open` 非空则取第一条（Ollama 0.12 之前的客户端不发 id 也不发名字，只能按顺序）。匹配成功后**用调用那边的 id 覆盖**结果消息的 `tool_call_id`，保证 Chat 侧能对上。
+6. **孤儿结果是错误而不是原样透传**：上游回 400，本地同样回 400（错误文案逐字一致）。这比「原样透传」好 —— 透传上去上游也是 400，只是错误信息离真正的原因很远。
+7. **tool 消息带图另起一条 user**：Chat 的 `role: "tool"` 只装文本，图片没有位置。上游的做法是紧跟一条 `user`，本地照做（这样图片仍然进了上下文）。
+
+回复侧：
+
+```rust
+pub fn ollama_response_from_chat(chat: &Value, model: &str, created_at: &str, generate: bool) -> Value
+pub fn ollama_stream_frames(reply: &Value) -> Bytes
+```
+
+8. **`generate` 决定外形**：`/api/generate` 用顶层 `response` + 可选 `thinking`；`/api/chat` 用 `message: {role:"assistant", content, thinking?, tool_calls?}`。
+9. **`created_at` 由调用方给**：`gw-protocol` 不引时间库（`chrono` 只在 `gw-api` 里），所以整包与流式两条路都把时间字符串传进来。`gw-api` 用 `Utc::now().to_rfc3339()`（上游是 `time.RFC3339Nano`，本地到秒/毫秒都无妨，客户端只用它排序）。
+10. **`done_reason` 只认 `length`**：`finish_reason == "length"` → `"length"`，其余（`stop` / `tool_calls` / `function_call` / 缺失）一律 `"stop"`。上游 `part()` 同。
+11. **`prompt_eval_count` / `eval_count` 照 `usage` 报**：`prompt_tokens` / `completion_tokens` 直接搬。三个 `*_duration` 字段不报（整包取回没有首 token 时刻，见 .8）。
+12. **`ollama_stream_frames` 拆两行**：第一行是整包内容但 `done:false` 且去掉 `done_reason` / 计数；第二行只带 `model` / `created_at` / `done:true` / `done_reason` / 计数，`content` 为空串。两行都各带一个 `\n`。
+13. **工具调用的参数对象化**：`ollama_tool_calls` 把 `function.arguments` 字符串解析成 JSON 值；解析失败的非空文本**包成 JSON 字符串**（`json!(t)`），空的成 `{}`。上游 `json.Marshal(args)` 同义。
+14. **无名调用跳过**：`function.name` 为空的调用不输出 —— Ollama 的客户端（Zed）拿无名调用会崩，且这种调用本来也跑不了。
+
+#### 4.300.4 与同族函数关系表
+
+| 函数 | 位置 | 方向 | 做什么 |
+|---|---|---|---|
+| `completions::request_to_chat` | 同文件 L11 | 请求 | legacy `/v1/completions` 的 `prompt` → 一条 user 消息 |
+| `completions::response_from_chat` | 同文件 L55 | 回复 | Chat → `text_completion`（`choices[].text`） |
+| `completions::CompletionsStreamEncoder` | 同文件 L84 | 流式 | SSE → `text_completion` 帧 + `[DONE]` |
+| **`completions::ollama_request_to_chat`（本节）** | **同文件 L166** | **请求** | **Ollama `/api/chat`、`/api/generate` → Chat 请求** |
+| **`completions::ollama_response_from_chat`（本节）** | **同文件 L464** | **回复** | **Chat 整包 → Ollama 回复对象** |
+| **`completions::ollama_stream_frames`（本节）** | **同文件 L571** | **出口** | **Ollama 回复对象 → 两行 NDJSON** |
+| `chat::text_of` / `chat::thinking_of` | `chat.rs` L23 / L53 | 取值 | content parts / 思考字段 → 字符串（本节复用） |
+| `chat::without_ollama_options` | `chat.rs` L1388（§4.257） | 请求 | Chat 体去掉顶层 `options`（上游 `withoutOllamaOptions` 的等价面，本节不需要） |
+| `protocols_ext::ollama_tags` / `ollama_show` | `protocols_ext.rs` L27 / L160 | 元数据 | `/api/tags`、`/api/show`（本节未动） |
+| `relay::chat_completions` | `relay.rs` | 转发 | Ollama 换算完仍走这条同一个 handler（选号、重试、脱敏、用量全复用） |
+
+**为什么换算不放在 `protocols_ext.rs`**：那个文件是 axum handler 层，里面已经有 868 行的 WebSocket / Bedrock / Vertex 逻辑，且**不是 rustfmt 干净文件**。把这些逐字段的换算写进去，既不能跑格式化、也无法单元测试（要起 handler）。放进 `gw-protocol` 的 `completions.rs` 后全部是纯函数，7 个单测直接在 `cargo test -p gw-protocol` 里跑。
+
+**为什么与 legacy `/v1/completions` 同文件而不是新模块**：两者都是「老客户端的小协议 → Chat」的换算，都无 IO、都只有几十行，合起来仍是 818 行。新开一个 `ollama.rs` 会让 `gw-protocol` 的模块数与「协议数」不再一一对应（现在一个文件一个协议），而 Ollama 的两个入口本来也只是 Chat 的另一种说法。
+
+**为什么请求侧复用 `ollama_content` 而回复侧重新写 `ollama_tool_calls`**：请求侧要把 Ollama 的「文本 + 图片数组」变成 Chat 的 parts；回复侧要把 Chat 的「工具调用数组」变成 Ollama 的对象参数调用。方向相反、字段名不同，没有可共用的中间形状。
+
+#### 4.300.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 图片类型靠 base64 前缀比对 | `ollama_image_type` 比 `iVBORw0KGgo` / `/9j/` / `R0lGOD` / `UklGR` / `Qk` / `SUkq` / `TU0A` | 上游解前 64 字符走 `http.DetectContentType`；本地不解码（省一次分配），覆盖 png/jpeg/gif/webp/bmp/tiff，认不出的兜底 `image/png` —— 与上游兜底相同 |
+| `data:` 开头的图片原样 | `if img.starts_with("data:")` | 有些客户端已经带前缀，再加一次会变成 `data:image/png;base64,data:…` |
+| 工具结果配不上就报错 | `Err("messages[N]: a tool result with no tool call before it")` | 与上游文案逐字一致；透传上去也是 400，只是错误位置离谱 |
+| 未知 role 报错 | `Err("messages[N]: unknown role \"…\"")` | 上游同；静默丢弃会让上下文断链 |
+| 预热短路不打上游 | `done_reason: "load"` | 上游要查注册表判存在（`ollamaEntry`），本地没有「模型是否存在」这一层，直接回成功 |
+| `stream` 缺省 `true` | `unwrap_or(true)` | Ollama 的 API 缺省就是流式；旧代码缺省 `false` 会让 `ollama run` 这类客户端拿到整包 JSON 却按 NDJSON 解析 |
+| 空 `prompt` 但带图片不算预热 | `prompt.is_empty() && images.is_empty()` | 只发图片让模型看图是合法请求，不能被当预热吞掉 |
+| 整包当一个流式块 | `ollama_stream_frames` 拆两行 | 见 .8 |
+
+#### 4.300.6 接入点与出口分发
+
+```text
+POST /api/chat 或 /api/generate
+  └─ protocols_ext::ollama_chat_or_generate
+       ├─ serde_json::from_slice → Value
+       ├─ completions::ollama_request_to_chat(&v, is_generate)     ← §4.300 请求侧
+       │    ├─ generate: system + user(prompt, images)
+       │    └─ chat:     ollama_messages(messages)（工具补 id、arguments 归一、结果配对）
+       ├─ 预热短路：prompt / messages 都空 → done_reason "load"，不打上游
+       ├─ relay::chat_completions(ctx, None, headers, oai_bytes)   ← 选号 / 重试 / 脱敏 / 用量全复用
+       ├─ 取整包 JSON
+       └─ completions::ollama_response_from_chat(...)              ← §4.300 回复侧
+            ├─ 客户端要整包 → Json_resp(obj)
+            └─ 客户端要流式 → completions::ollama_stream_frames(obj) → application/x-ndjson
+```
+
+**覆盖范围**：
+
+| 路径 | 是否覆盖 | 说明 |
+|---|---|---|
+| `/api/chat` 非流式 | ✅ | 完整换算，工具调用与 usage 都在 |
+| `/api/chat` 流式 | ✅（形状对，粒度不是逐 token） | 两行 NDJSON：内容 + 收尾 |
+| `/api/generate` 非流式 | ✅ | `response` / `thinking` / `done_reason` / 计数 |
+| `/api/generate` 流式 | ✅（同上） | 同上 |
+| `/api/tags`、`/api/show` | — | 本节未动（`ollama_tags` / `ollama_show` 保持原样） |
+| `/api/version` | ❌ | 本地一直没有这个端点（见 .8 的后续项） |
+| 上游报错（非 2xx） | 原样返回 | `if !resp.status().is_success() { return resp; }` 一字未改 |
+| 上游返回的 SSE 流 | — | 本地对 Ollama 一律 `stream: false` 取整包，不会拿到 SSE |
+
+**为什么不由 `make_encoder` 生成 Ollama 编码器**：`relay::make_encoder` 是**按 `Wire` 分发**的，而 Ollama 不是一种 `Wire` —— 它是「在 Chat 之上再包一层客户端协议」。走 `make_encoder` 要把 `Wire` 加一个变体、把 `chat_completions` 的返回值改成流、把 `protocols_ext` 的整包读取整段删掉，改动面远大于收益。选择「取整包 + 出口拆行」后，`relay` 一行未改。
+
+**为什么预热短路放在换算之后**：`model` 必填的校验在换算函数里（要 400 就必须先过它），所以顺序是「换算 → 判预热 → 调上游」。反过来「先判预热」会让缺 `model` 的预热请求拿到 200，与上游不一致。
+
+#### 4.300.7 门禁与改动清单
+
+```text
+cargo check --workspace                                        RC=0
+cargo test --workspace                                         RC=0
+    gw-api 99 / gw-cli 4 / gw-core 34
+    gw-protocol 403（396 + 7） / gw-runtime 146
+cargo clippy -p gw-protocol -p gw-api --all-targets            无新 warning
+rustfmt --edition 2021 --check completions.rs chat.rs responses.rs gemini.rs sse.rs   RC=0
+（relay.rs 与 protocols_ext.rs 不是 rustfmt 干净文件，未格式化）
+```
+
+`completions.rs` 的 7 个新测（`mod tests` 末尾，L659 起）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `an_ollama_generate_request_puts_system_before_the_prompt`（L659） | system 在前、user 在后；`num_ctx` / `top_k` 不出现；`num_predict: 64` → `max_tokens: 64`；`stop` 搬；`stream: false` |
+| `ollama_format_json_and_schema_become_a_response_format`（L680） | `"json"` → `json_object`；schema 对象 → `json_schema` 且 `name == "response"`；`"xml"` → `Err` 含 `invalid format` |
+| `ollama_tool_results_match_calls_by_id_name_and_order`（L706） | 无 id 调用补 `call_1_0`、对象参数变 JSON 字符串、有 id 的原样；结果按 name 与按 id 各配一次；`content` 空变 `null`；孤儿结果 `Err` 含 `no tool call before it` |
+| `ollama_images_become_data_urls`（L743） | 文本 + 图片 → 两个 part；`data:image/png;base64,…` 前缀 |
+| `a_whole_chat_reply_becomes_an_ollama_reply_with_object_arguments`（L761） | `done: true`、`done_reason: "stop"`、`function.index == 0`、`arguments.q == "x"`；generate 形态用 `response` 且无 `message` |
+| `a_streamed_ollama_reply_sends_content_then_a_done_line`（L785） | 两行；第一行 `done:false`、第二行 `done:true` 且 `done_reason: "length"`、`eval_count`、`message.content == ""` |
+| `a_request_without_ollama_fields_is_still_a_plain_chat_request`（L807） | 只有 messages 时 `tools` / `response_format` / `reasoning_effort` 都不出现（不凭空写字） |
+
+改动文件清单（2 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/completions.rs` | LF | **5588 → 30460 B / 185 → 818 行 / 0 CRLF**：`ollama_request_to_chat`（L166）、`ollama_response_format`（L258）、`ollama_images`（L286）、`ollama_content`（L298）、`ollama_image_type`（L322）、`ollama_messages`（L341）、`ollama_call_args`（L443）、`ollama_response_from_chat`（L464）、`ollama_tool_calls`（L520）、`ollama_call_args_obj`（L553）、`ollama_stream_frames`（L571）；`mod tests` 漂到 L621；7 个新测；已 rustfmt |
+| `crates/gw-api/src/protocols_ext.rs` | LF | **38590 → 39183 B / 868 → 867 行 / 0 CRLF**：`ollama_chat_or_generate`（L73）改写成「换算 → 预热短路 → 转发 → 回复换算」；新增 `ollama_reply`（流式 / 整包二选一）；**未跑 rustfmt**（该文件本就不是干净文件） |
+
+#### 4.300.8 不漂移的边界与已知取舍
+
+**不漂移的边界**（四条）：
+
+1. **非 Ollama 路径完全不受影响**：改动只在 `protocols_ext::ollama_chat_or_generate` 与 `completions.rs` 的新函数里。`relay` 一行未改，`/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/v1beta`、`/v1/completions` 的请求与回复路径逐字节不变。
+2. **上游报错原样返回**：`if !resp.status().is_success() { return resp; }` 保留在原处，错误体、状态码、头都由 relay 决定，不再被 Ollama 层改写（旧代码也是原样返回）。
+3. **`/api/tags` / `/api/show` 未动**：`ollama_tags`（L27）与 `ollama_show`（L160）一个字节未改。
+4. **只有「有 Ollama 字段」的请求才变形状**：一个只有 `model` + `messages` 的请求，换算后仍然只有 `model` / `messages` / `stream`（第七个测试逐字段确认没有凭空多出 `tools` / `response_format` / `reasoning_effort`）。
+
+**已知取舍**（六项）：
+
+- **流式是「整包拆两行」而不是逐 token**：上游 `ollamaWriter` 逐块把 SSE 的一个 delta 写一行 NDJSON，客户端能看到 token 一个个出来。本地对 Ollama 走 `stream: false` 取整包，所以只能事后拆成「全部内容一行 + done 一行」。**实际影响**：`ollama run` / Zed 这类客户端能正确拿到全文、工具调用、`done_reason` 与计数（它们都是累加/取最后一行的语义），只是没有逐字打字机效果。要真逐块，需要让 `chat_completions` 返回流并在 `protocols_ext` 里接一个 Ollama 编码器 —— 那要动 `relay` 的返回值类型，风险与收益不成比例，本节不做。
+- **三个耗时字段不报**：上游 `part()` 报 `total_duration` / `prompt_eval_duration` / `eval_duration`（真实纳秒），本地是整包取回，没有首 token 时刻，也就无法算出有意义的 `prompt_eval_duration`。只报 `prompt_eval_count` / `eval_count` 两个计数。客户端少一个「tokens/s」数字，不影响任何行为。
+- **`think: false` 不压思考**：上游在 `ollamaWriter` 里用 `noThinking` 把思考整段丢掉。本地换算时 `think: false` 只是不写 `reasoning_effort`（不请求思考），但**如果上游自己回了 `reasoning_content`，本地仍会把它放进 `message.thinking`**。理由：客户端明确说了「不要思考」，却收到 thinking 字段略怪，但把内容删掉更糟（丢信息）；且拿到 thinking 的客户端本来就会忽略它。若将来要严格对齐，在 `ollama_response_from_chat` 加一个 `no_thinking: bool` 参数即可。
+- **图片类型靠前缀比对而非真嗅探**：上游解 base64 前 64 字符走 `http.DetectContentType`（能认出十几种格式）。本地比 7 个前缀，认不出的兜底 `image/png`。覆盖 png / jpeg / gif / webp / bmp / tiff 这六种实际会出现的格式；若某个客户端发了 avif/heic，会被标成 png —— **上游 `DetectContentType` 也认不出 avif/heic**（Go 的嗅探表只到 webp/bmp/tiff 一带），所以偏差为零。
+- **没有 `/api/version`**：本地一直没有这个端点（`ollama --version` 与部分 GUI 会探它）。它不参与聊天，属元数据面，本节不做；将来可加一条 `{"version": "0.x.y"}` 的常量响应。
+- **`ollamaName` 的模型名归一无对应**：上游把 `llama3.2:latest` 之类的名字归一到注册表里的键。本地直接把 `model` 原样交给 relay 的选号（relay 自己认 `:latest` 之类的后缀），所以不需要这一层；模型不存在时的错误来自 relay 的选号失败，文案与上游的 `model '…' not found` 不同（状态码同为 4xx/5xx，客户端只看状态）。
+
+与最近几节的接续：§4.294–§4.299 全部在 Chat / Responses 的**字段级**修补（工具调用 id、`finish_reason`、`additional_tools`、tool search、custom 工具、`allowed_tools`）；本节是第一次补**另一套客户端协议整体**的换算缺口，把 `completions.rs`（原本只有 legacy `/v1/completions`）扩成「两套老协议 → Chat」。到这一节，本地支持的五条入站协议（Chat / Responses / Anthropic / Gemini / Completions）之外，两个 Ollama 入口也都走完整换算而不是近似透传。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
