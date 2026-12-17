@@ -43304,6 +43304,287 @@ rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs
 
 与最近几节的接续：§4.296–§4.299 都在**工具**这一面（Lite `additional_tools`、tool search、custom 工具、`allowed_tools` 的 `tool_choice`）；本节转向 **推理参数** 一面，补上 Responses 入口对 `input[]` 里 `configuration_update` 的读取。`request_to_chat` 的输入项分派现在共 8 个 `Some(...)` 分支：`function_call`、`custom_tool_call`、`custom_tool_call_output`、`function_call_output`、`tool_search_call`、`tool_search_output`、`additional_tools`、`configuration_update`，外加 `_ =>` 里的 `message`/`agent_message`/无 type。
 
+### 4.302 Responses 翻译侧：会话中途的 system / developer 消息改写成 `<system-reminder>` user 回合（responses::request_to_chat）
+
+#### 4.302.1 本轮范围与结论
+
+Codex 的智能体会话中途会在 `input[]` 里插一条 developer / system 消息（世界状态变了、换了设置、换了模型），而且希望它留在原位。本地 `responses::request_to_chat` 把**所有** developer / system 消息一律压成 `role:"system"` 的普通消息——先是一条 system 消息塞在会话中间（有些上游 Chat 模板不收中途 system，或者把它当新一轮指令），而且提示词前缀从最开始就变了（上游注释：Anthropic 的 system 在最前，缓存整段重写）。上游 magpie 的做法是：**会话已经被回答过之后**才来的 system / developer 消息，留在原位改写成一条 user 回合，内容包在 `<system-reminder>…</system-reminder>` 里；回答之前的仍照旧并入 system 提示词。
+
+| 输入（Responses `input[]` 里的项） | 旧行为 | 新行为 |
+|---|---|---|
+| 回答之前的 `developer` / `system` 消息（之前没有任何 assistant / 调用 / 结果 / reasoning 项） | `developer` → `system` 消息 | **一字不变**（还是 `role:"system"` 的普通消息） |
+| 已有 assistant 消息 / `function_call*` / `custom_tool_call*` / `tool_search*` / `reasoning` 项之后来的 `developer` / `system` 消息 | `role:"system"` 的普通消息 | `{"role":"user","content":"<system-reminder>\n<文字>\n</system-reminder>"}`，留在原位 |
+| 上述消息的文字是 part 数组（`input_text` 等文本 part + 图片） | 文本 part 拼成字符串或保持数组 | 只拼 `type:"text"` 的 part；图片等非文本 part 不算 |
+| 上述消息没有任何文字（空串 / 只有图片 / `content` 是空数组） | 一条空 `system` 消息 | **整条丢掉**（上游 `if t := text(parts); t != ""`） |
+| `agent_message` 项带 `role:"developer"`（§4.278） | `role:"system"` | **保持原样**（上游 `agent_message` 是独立分支，不走 system-reminder） |
+| 请求里没有任何中途 system / developer 消息 | 旧映射 | **逐字节相同**（旧路径不变） |
+
+**依据**（移植 magpie `internal/gateway/responses.go`（pin `7eb2342`，2779 行）里 `readResponsesFor` 的 `replied` 与 system-reminder 分支，L384–453）：
+
+```go
+replied := false
+for i, it := range items {
+    if it.Role == "assistant" || strings.HasPrefix(it.Type, "function_call") || strings.HasPrefix(it.Type, "custom_tool_call") || strings.HasPrefix(it.Type, "tool_search") || it.Type == "reasoning" {
+        replied = true
+    }
+    switch {
+    case it.Type == "message" || (it.Type == "" && it.Role != ""):
+        ...
+        if keepInstructions && (it.Role == "system" || it.Role == "developer") { ... }
+        if (it.Role == "system" || it.Role == "developer") && replied {
+            // in place, told as the system's, not the user's words
+            if t := text(parts); t != "" {
+                r.Messages = append(r.Messages, Message{Role: "user", Parts: []Part{{Kind: Text, Text: "<system-reminder>\n" + t + "\n</system-reminder>"}}})
+            }
+            continue
+        }
+        ...
+    }
+}
+```
+
+上游 `replied` 只在 `role == "assistant"` 或那四类 `type` 前缀 / `reasoning` 项上置真；`text(parts)`（`mag_ir.go` L1045）只拼 `Kind == Text` 的 part。上游另有 `keepInstructions`（Responses→Responses 直通时才保留原 role）与 `latestModeInSystem`（Codex collaboration mode 块）两小块，本地 Responses 一律翻译成 Chat，没有 Responses→Responses 直通，也没有 collaboration mode 面，**均不移植**（写进 .8）。
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `crates/gw-protocol/src/responses.rs`：新增 `reminder_text` 辅助函数；`request_to_chat` 里加 `replied` 局部；循环每项开头算 `replied`；`_ =>` 消息分支在 `role == "system"` 且 `replied`（且不是 `agent_message`）时改写成 system-reminder；6 个单测 |
+| 接线 | 无单独接线：`relay.rs::normalize_translated_payload` 的 `Wire::Responses` 分支本来就调 `responses::request_to_chat` |
+| 回复侧 | 不动（system-reminder 只出现在请求 `input[]`） |
+| 出口 | `response_from_chat` 一字未改 |
+| 依赖 | 无新增（Cargo.toml / Cargo.lock 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 407 → **413**）；`rustfmt --check` RC=0；clippy 无新 warning |
+
+#### 4.302.2 契约一：`replied` 与 `reminder_text`
+
+```rust
+    // §4.302：会话有没有过一轮回答。Codex 会在会话中途插一条 developer / system 消息
+    // （世界状态变了、换了设置、换了模型），上游把它留在原位当成 system 的提醒（移植
+    // magpie `responses.go` 的 `readResponsesFor` 的 `replied`）；回答之前的仍然照旧合并
+    // 成 system 消息。
+    let mut replied = false;
+    match src.get("input") {
+```
+
+循环体内、分派 `match kind` 之前：
+
+```rust
+                let kind = obj.get("type").and_then(Value::as_str);
+                // §4.302：上游在每一项前面算 `replied`：出现 assistant 角色的项、调用或
+                // 结果的项（`function_call*` / `custom_tool_call*` / `tool_search*` 前缀）
+                // 或 reasoning 项都算这一轮已经回答过。
+                if obj.get("role").and_then(Value::as_str) == Some("assistant")
+                    || kind.is_some_and(|k| {
+                        k.starts_with("function_call")
+                            || k.starts_with("custom_tool_call")
+                            || k.starts_with("tool_search")
+                            || k == "reasoning"
+                    })
+                {
+                    replied = true;
+                }
+                match kind {
+```
+
+新增辅助函数（顶层，`content_parts_to_chat` / `agent_message_content` 之后）：
+
+```rust
+/// 一条消息内容里的纯文字：字符串本身，或文本 part（`type:"text"`）按顺序拼起来。
+/// 图片等别的 part 不算（对应上游 `text(parts)` 只拼 `Kind == Text` 的 part）。
+fn reminder_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => {
+            let mut out = String::new();
+            for p in parts {
+                if p.get("type").and_then(Value::as_str) == Some("text") {
+                    if let Some(t) = p.get("text").and_then(Value::as_str) {
+                        out.push_str(t);
+                    }
+                }
+            }
+            out
+        }
+        _ => String::new(),
+    }
+}
+```
+
+1. **`replied` 判定在 `match kind` 之前**：与上游循环开头那一条 `if` 同位置；因为它在处理任何项之前就置位，当项本身是 assistant / 调用 / reasoning 时，之后的 developer 消息已经看得到 `replied == true`。
+2. **`function_call*` / `custom_tool_call*` / `tool_search*` 是前缀匹配**（`starts_with`），对应上游 `strings.HasPrefix`：既包括 `function_call`、`function_call_output`，也包括 `custom_tool_call` / `custom_tool_call_output`，以及 `tool_search_call` / `tool_search_output`。
+3. **`reasoning` 整词匹配**：上游 `it.Type == "reasoning"`，本地 `k == "reasoning"`（本地尚未处理 reasoning 输入项，该项当前落 `_ =>` 被丢；但 `replied` 照样先置位，与上游一致）。
+4. **`role == "assistant"` 不看 type**：上游 `it.Role == "assistant"`，本地同样只看 `obj.get("role")`；`{"type":"agent_message","role":"assistant"}` 也算回答过（与上游同，上游 `agent_message` 也有 role 字段）。
+5. **`kind` 为 `None` 且 `role == "assistant"`** 也算，因为 Rolle 判定不依赖 `kind`。
+6. **`reminder_text` 只认已转成 Chat 形状的文本 part**：`content_parts_to_chat` 已把 `input_text` / `output_text` / `text` 统一成 `{"type":"text","text":…}`；纯文本数组会被折叠成字符串；混合数组里的非文本 part（`input_image` → `image_url`、未知 kind 原样）都被 `reminder_text` 跳过。于是与上游 `text(parts)` 拼 `Kind == Text` 的口径等价。
+7. **不做 trim**：上游 `text(parts)` 也不 trim；只有全空（`is_empty()`）才丢。仅含空白字符的消息会包成 system-reminder（与上游同）。
+
+#### 4.302.3 契约二：`_ =>` 消息分支里的改写
+
+旧（L640–667）：
+
+```rust
+                    _ => {
+                        // §4.278：...
+                        if kind == Some("message")
+                            || kind == Some("agent_message")
+                            || (kind.is_none()
+                                && (obj.contains_key("role") || obj.contains_key("content")))
+                        {
+                            let mut role = obj.get("role").and_then(Value::as_str).unwrap_or("user");
+                            if role == "developer" {
+                                role = "system";
+                            }
+                            let content = ...;
+                            if role == "assistant" && content == json!("") {
+                                continue;
+                            }
+                            messages.push(json!({"role": role, "content": content}));
+                        }
+                    }
+```
+
+新（L678–721，插在 `push(json!({"role": role, "content": content}))` 之前）：
+
+```rust
+                            // §4.302：会话已被回答过之后才来的 system / developer 消息
+                            // 留在原位，包成 system-reminder 的 user 回合交给模型
+                            // （上游 `readResponsesFor` 的 `(it.Role == "system" ||
+                            // it.Role == "developer") && replied`）；没有文字可说的
+                            // 整条丢掉。回答之前的仍照旧是一条 system 消息。
+                            if role == "system" && replied && kind != Some("agent_message") {
+                                let t = reminder_text(&content);
+                                if !t.is_empty() {
+                                    messages.push(json!({
+                                        "role": "user",
+                                        "content": format!("<system-reminder>\n{t}\n</system-reminder>")
+                                    }));
+                                }
+                                continue;
+                            }
+                            messages.push(json!({"role": role, "content": content}));
+```
+
+1. **改写条件**：`role == "system"`（`developer` 之前已映射成 `system`）且 `replied` 且该项不是 `agent_message`。上游 `agent_message` 是独立 case（`if parts := responsesParts(it.Content); len(parts) > 0`），不会进 system-reminder 分支，所以本地显式排除它；`agent_message` 的旧路径（§4.278，含 `role:"developer"` 映射）一字未动。
+2. **位置就地**：`messages.push` 就在原来 push 的那一点，前后项顺序不变。
+3. **内容模板**：`format!("<system-reminder>\n{t}\n</system-reminder>")`，与上游 `"<system-reminder>\n" + t + "\n</system-reminder>"` 逐字节一致（下同：无尾随空格、无额外换行）。
+4. **空文字整条丢掉**：`t.is_empty()` 时不 push 直接 `continue`，与上游 `if t != ""` 一致（上游 `continue` 在 `if` 外面，文字为空也一样不进消息）。
+5. **回答之前的保持旧路**：`replied == false` 时 `if` 不成立，走到原来的 `messages.push({"role":"system","content":…})`，与改动前逐字节相同（第三个测试）。
+6. **只改 `system` 角色**：`user` / `assistant` 消息不进这个 `if`；空 assistant 照旧 `continue`（§4.278 既有行为）。
+7. **动态内容不影响 key 序**：新 push 的消息是 `{"role","content"}` 两个键，键序与旧 push 相同（只是 role 值从 `"system"` 换成 `"user"`、content 多包一层标签）。
+
+#### 4.302.4 与同族函数关系表
+
+| 件 | 位置 | 管什么 | 与本节关系 |
+|---|---|---|---|
+| `responses::request_to_chat`（本节） | L450 起 | Responses 请求 → Chat 请求 | `replied` 计算、`_ =>` 分支里的 system-reminder 改写都在这里 |
+| `responses::reminder_text`（本节新增） | L81 | 从 Chat 形状 content 里取纯文字 | 只给 system-reminder 用；别处没有调用 |
+| `chat::developer_as_system`（§4.254，`chat.rs` L1221） | Chat 直通 | `developer` → `system` | Chat 直通侧的另一条规则；本节在 **Responses 翻译侧**（`request_to_chat` 内部），不进 `relay.rs` 的 Chat 分支 |
+| `chat::tool_pairs_out`（`chat.rs` L942） | 翻译后 | 配对工具消息、调用的 system 挪到回答之后 | `relay.rs::normalize_translated_payload` 在 `request_to_chat` 之后跑；system-reminder 已经是 `user` 角色，不会被它当 system 挪走 |
+| `responses::request_to_chat` 的 `instructions`（L460–486） | 输入项之前 | 顶层 `instructions` → 最前面的 system 消息 | 不受影响：它不在 `input[]` 里，本节只动 `input[]` 里的项 |
+| `agent_message`（§4.278，L682/L692） | 同分支 | 子代理任务 → user 回合 | 保留旧路；`kind != Some("agent_message")` 把它排除在改写之外 |
+| 上游 `keepInstructions` / `latestModeInSystem` / `isCollaborationMode` | `mag_responses_base.go` L412–554 | Responses→Responses 直通保留原 role；Codex collaboration mode 块 | 本地无 Responses→Responses 直通、无 collaboration mode 面，**不移植**（写进 .8） |
+| `responses::configuration_update`（§4.301） | L504–508 / 分支 | 中途改推理档位 | 同一条输入项循环里的邻居；`configuration_update` 不产消息，不影响 `replied` |
+
+**为什么不做 Responses→Responses 直通分支**：本地网关的路由是「客户端线 → 统一翻译成 Chat → 上游」，没有把 Responses 请求原样转给另一个 Responses 上游的通道（`relay.rs::normalize_translated_payload` 对 `Wire::Responses` 无条件 `responses::request_to_chat`）。上游 `keepInstructions` 只在 `readResponsesFor(..., true)`（直通）时有意义，本地没有对应入口。
+
+#### 4.302.5 辅助规则与取舍
+
+| 规则 | 做法 | 理由 |
+|---|---|---|
+| 什么时候算「回答过」 | 循环每项开头查 role/type 前缀 | 上游同一位置同一条件 |
+| 只改写「回答过之后」 | `role == "system" && replied` | 上游 `(system \|\| developer) && replied`；回答前保持旧 system 消息 |
+| `developer` 先映射成 `system` | 沿用原有 L689–691 | 改写条件只判 `role == "system"` 一处即可 |
+| `agent_message` 不改写 | `kind != Some("agent_message")` | 上游独立 case，§4.278 旧路不动 |
+| 文本只取 `type:"text"` part | `reminder_text` | 对齐上游 `text(parts)`；图片不算文字 |
+| 文字为空整条丢 | `if !t.is_empty()` | 上游 `if t != ""` |
+| 模板逐字节对齐 | `<system-reminder>\n…\n</system-reminder>` | 上游字符串拼接原样 |
+| 不做 trim | 只判 `is_empty` | 上游也不 trim |
+| 不做 `latestModeInSystem` | 不引入 | 本地无 collaboration mode 面 |
+| 不改 `relay.rs` / `chat.rs` | 只在 `responses.rs` | 翻译侧规则，不动直通分支 |
+
+#### 4.302.6 接入点与出口分发
+
+```text
+relay_any → normalize_wire_payload (relay.rs L483)
+  └─ Wire::Responses → normalize_translated_payload (L766)
+       └─ responses::request_to_chat (responses.rs L450)
+            ├─ L460–486   instructions → 首条 system 消息
+            ├─ L504–508   top_reasoning / updated_effort（§4.301）
+            ├─ L509–513   §4.302 replied = false                                  ← 本节
+            ├─ L514        match src.get("input")
+            │    ├─ Array 循环
+            │    │    ├─ L526–539 §4.302 每项开头算 replied（assistant/调用/结果/reasoning）← 本节
+            │    │    ├─ function_call / custom_tool_call / custom_tool_call_output
+            │    │    ├─ function_call_output / tool_search_call / tool_search_output
+            │    │    ├─ additional_tools / configuration_update
+            │    │    └─ _ ⇒ message / agent_message / 无 type
+            │    │         └─ L704–718 §4.302 system-reminder 改写 / 空文字丢弃       ← 本节
+            │    └─ String → 一条 user 消息
+            ├─ L730–...    messages / tools / tool_choice / parallel_tool_calls / reasoning_effort
+            └─ Ok((Value::Object(out), is_stream))
+  └─ 之后 chat::nameless_calls_out (L810) / chat::tool_pairs_out (L813) 照常跑
+```
+
+**覆盖范围**：
+
+| 路径 | 是否覆盖 | 说明 |
+|---|---|---|
+| Responses 入口（`POST /v1/responses`）翻译成 Chat | ✅ | 唯一走 `request_to_chat` 的地方 |
+| Responses 入口 `stream: true` | ✅ | 请求翻译同一条路 |
+| Responses 的 `instructions` 顶层字段 | — | 本来就不在 `input[]`，不受影响 |
+| Anthropic / Gemini / Completions 入口 | — | 各自翻译器不读 Responses 的 `input[]`（Completions 的 `ollama` 路径是另一套） |
+| Chat 直通（`Wire::Chat`） | — | `chat::developer_as_system` 继续把 `role:"developer"` 改 `role:"system"`（§4.254）；本节不碰它 |
+| Codex 子代理 `agent_message`（§4.278） | — | 显式排除在改写之外，旧行为不变 |
+
+#### 4.302.7 门禁与改动清单
+
+```text
+cargo check --workspace                                          RC=0
+cargo test --workspace                                           RC=0
+    gw-api 99 / gw-cli 4 / gw-core 34 / gw-protocol 413（407 + 6） / gw-runtime 146
+cargo clippy -p gw-protocol                                      responses.rs 无 warning
+rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs
+                              completions.rs sse.rs              RC=0
+```
+
+6 个新测（`mod tests` 末尾）：
+
+| 测试 | 钉住的行为 |
+|---|---|
+| `a_developer_message_after_a_reply_becomes_a_system_reminder`（L2127） | user → assistant → developer：第三条变成 `{"role":"user","content":"<system-reminder>\nworld state changed\n</system-reminder>"}`，原位 |
+| `a_system_message_after_a_tool_call_becomes_a_system_reminder`（L2148） | `function_call` + `function_call_output` 之后的 `role:"system"` 消息（`input_text` part）变成 system-reminder，文字 `note` |
+| `a_developer_message_before_any_reply_stays_a_system_message`（L2169） | developer 在 user 之前（还没有回答）→ 仍是 `role:"system"` 普通消息 |
+| `a_reasoning_item_counts_as_a_reply_for_a_system_reminder`（L2184） | `reasoning` 输入项（即使本地不产消息）之后来的 developer → 变成 system-reminder |
+| `an_empty_system_message_after_a_reply_adds_no_reminder`（L2203） | 空 developer 消息整条丢掉；同一请求里的 `agent_message`（`role:"developer"`）仍是 `role:"system"` 普通消息 |
+| `a_request_without_mid_thread_messages_is_untouched_by_the_reminder_rule`（L2220） | user / assistant / user 无中途系统消息 → 三条消息原样 |
+
+改动文件清单（1 个）：
+
+| 文件 | 行尾 | 变更 |
+|---|---|---|
+| `crates/gw-protocol/src/responses.rs` | LF | **85146 → 92664 B / 2072 → 2236 行 / 0 CRLF**：L79–97（`reminder_text`）、L509–513（`replied` 局部）、L527–539（每项开头算 `replied`）、L704–718（system-reminder 改写 / 空文字丢弃）、6 个新测（L2127 / L2148 / L2169 / L2184 / L2203 / L2220）；`request_to_chat` 移到 L450（上方新增 18 行函数），`mod tests` 漂到 L1235；已 rustfmt |
+
+`relay.rs`、`chat.rs`、`gemini.rs`、`completions.rs`、`sse.rs` 本轮**一个字节未改**。
+
+#### 4.302.8 默认不漂移的边界与已知取舍
+
+**不漂移的边界**（五条）：
+
+1. **没有中途 system / developer 消息的请求逐字节等价旧输出**：`replied` 为真与否都只在 `role == "system"` 的项上分支；没有这类项时 `messages` 与改动前完全一致（第六个测试）。
+2. **回答之前来的 developer / system 消息路径不变**：`replied == false` 时 `if` 不成立，仍走原来的 `role:"system"` push（第三个测试，也与既有 `a_lite_additional_tools_item_becomes_chat_tools` / `responses_to_chat_handles_tools_and_function_calls` 断言的 system 消息一致）。
+3. **`agent_message` 路径不变**：`kind != Some("agent_message")` 显式排除；`role:"developer"` 的 `agent_message` 仍是 `system`（第五个测试后半）。
+4. **`replied` 计算不动任何项的处理**：只是在循环开头多读一次 `role` / `type`，`match kind` 各分支一行未改；`function_call` / `tool_search_*` / `additional_tools` / `configuration_update` 的行为与之前相同。
+5. **顶层 `instructions`、`tools`、`tool_choice`、`reasoning_effort` 等后续写出不受影响**：`replied` 不参与这些字段的生成。
+
+**已知取舍**（五项）：
+
+- **`keepInstructions` 不移植**：上游在 Responses→Responses 直通时把 system / developer 消息原样留在 `Messages` 里（`keepInstructions && (system || developer)` 直接 `continue`），让指令角色「站着原来的位置」回去。本地网关没有 Responses→Responses 直通路径（全部翻译成 Chat），该分支永不触发；因此本地**所有**中途 system / developer 消息都变成 system-reminder 的 user 回合，而不是保留 `role:"system"`。
+- **`latestModeInSystem` / collaboration mode 块不移植**：上游识别 `isCollaborationMode(p)` 的文本 part 并把它提到 system 提示词末尾（`latestModeInSystem`）。本地 `responses.rs` 没有这个识别面，collaboration mode 文本就按普通 system / developer 文本处理（回答前 → system 消息，回答后 → system-reminder）。
+- **`agent_message` 带 `role:"developer"` 的回答后行为与上游有差**：上游 `agent_message` 独立 case，总是作为 user 回合（`responsesParts` 的文本+图片），不看 `replied`；本地 `agent_message` 保留 §4.278 旧路：`role` 为 `developer` 时仍是 `role:"system"` 普通消息（不是 system-reminder，也不是 user）。这是为了不推翻 §4.278 与第五个测试的既定行为；普通的 user `agent_message` 是 user 回合，与上游一致。
+- **纯文本 part 拼接口径**：本地先经 `content_parts_to_chat` 把 `input_text` / `output_text` / `text` 规整成 `{"type":"text",…}`；`reminder_text` 只拼 `type:"text"` 的 part。若原 content 数组里有裸字符串 part，`content_parts_to_chat` 也已经包成 text part。上游 `responsesParts` 对裸字符串数组的解码不同（`[]struct{Type string}`，字符串元素解出 Type 为空、被忽略），**这一处本地比上游宽**：裸字符串在本地算文字（且 `content_parts_to_chat` 本来就把它转成 text）。实际 Responses 客户端不这么发，影响可忽略。
+- **本机 `cargo fmt -- --check` 会带出禁推文件**：`cargo fmt -- --check` 全仓跑会报 `admin.rs` 等禁推文件（它们本来就不干净）；门禁只用 `rustfmt --edition 2021 --check chat.rs responses.rs gemini.rs completions.rs sse.rs`，本轮 RC=0。
+
+与最近几节的接续：§4.296–§4.299 补 Responses Lite 的工具三件（`additional_tools` / tool search / custom 工具 / `allowed_tools`），§4.301 补 `configuration_update` 改推理档位（在输入项循环前算 `top_reasoning` / `updated_effort`），§4.302 补上输入项循环里同样的「整段会话」属性 `replied` 与中途 system/developer 的 system-reminder 改写。`request_to_chat` 的输入项分派仍是 8 个 `Some(...)` 分支，外加 `_ =>` 里的 `message` / `agent_message` / 无 type（本节改写发生在这个 `_ =>` 分支内部）。`mag_responses_base.go` 的 `readResponses` 余下未移植的还有 `input_file` 输入项与 `web_search_call` 输入项（本地 Chat 形状无 file part / Search part 面），留待后续单独评估。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
