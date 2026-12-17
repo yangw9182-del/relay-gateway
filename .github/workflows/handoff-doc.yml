@@ -1,0 +1,52 @@
+name: handoff-doc
+
+# Applies a pending handoff section (docs/handoff_pending/sections/<section>.md)
+# into AI_HANDOFF.md on the runner and pushes the resulting commit with
+# GITHUB_TOKEN. Keeps the 3MB AI_HANDOFF.md blob off the local API upload path.
+
+on:
+  workflow_dispatch:
+    inputs:
+      section:
+        description: 'Section number, e.g. 4.309 (reads docs/handoff_pending/sections/<section>.md)'
+        required: true
+        type: string
+      title:
+        description: 'Commit title'
+        required: true
+        type: string
+      body:
+        description: 'Commit body (optional)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  PYTHONUTF8: '1'
+
+jobs:
+  apply:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Apply pending handoff section
+        shell: pwsh
+        env:
+          SECTION: ${{ inputs.section }}
+          COMMIT_TITLE: ${{ inputs.title }}
+          COMMIT_BODY: ${{ inputs.body }}
+        run: |
+          python .github/scripts/apply_handoff_section.py
+
+      - name: Show result
+        shell: pwsh
+        run: |
+          git log -1 --stat --format='%H %s'
