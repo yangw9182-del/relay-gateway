@@ -2174,6 +2174,17 @@ pub async fn relay_any(
                         reply_unfenced = unfence_reply_when_asked(v, wants_json);
                     }
                 }
+                // §4.294：上游偶尔回一个没有 id 的工具调用（OpenCode Zen 的免费 DeepSeek），
+                // 客户端把那一轮记成 id:""，下一轮发给严格上游（WorkBuddy AI 等）就整轮拒、
+                // 此后每轮都拒；也有 function.name 为空的调用。移植 magpie `chat_call_ids.go`
+                // 的 `wholeCallIDs` + `wholeNameless`：无名调用整项丢掉，剩下无 id 的补一个
+                // 确定性 id（与请求侧 §4.247 `call_ids` 同一套 placed_call_id）。放在下面
+                // 的 rescue 之前：丢掉无名调用后 tool_calls 被删干净时，rescue 才有机会从
+                // 正文里把调用救回来。没有这类调用的回复一个字节不动。
+                let mut reply_calls_fixed = false;
+                if let Some(v) = normalized_opt.as_mut() {
+                    reply_calls_fixed = chat::whole_calls_repaired(v);
+                }
                 let mut rescued_antml = false;
                 if let Some(ref mut chat_val) = normalized_opt {
                     rescued_antml = crate::routing_policy::rescue_antml_text_tool_calls(chat_val);
@@ -2259,6 +2270,7 @@ pub async fn relay_any(
                     && !bun_modified
                     && !usage_mended
                     && !reply_unfenced
+                    && !reply_calls_fixed
                 {
                     body
                 } else if let Some(mut chat_val) = normalized_opt {
@@ -3690,5 +3702,45 @@ mod tests {
         let obj = empty.as_object_mut().unwrap();
         assert!(note_placeholders(obj, true));
         assert_eq!(empty["messages"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_reply_call_without_an_id_is_repaired_before_encoding() {
+        let mut reply = json!({
+            "id": "chatcmpl-1", "object": "chat.completion", "model": "gpt-5",
+            "choices": [{"index": 0, "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{"id": "", "type": "function",
+                    "function": {"name": "lookup", "arguments": "{\"q\":\"hi\"}"}}]
+            }, "finish_reason": "tool_calls"}]
+        });
+        assert!(gw_protocol::chat::whole_calls_repaired(&mut reply));
+        let encoded = encode_nonstream_response(Wire::Chat, &reply, "gpt-5");
+        let id = encoded["choices"][0]["message"]["tool_calls"][0]["id"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        assert!(id.starts_with("call_"), "id was {id}");
+        assert_eq!(id.len(), 29);
+        assert_eq!(
+            encoded["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            "lookup"
+        );
+    }
+
+    #[test]
+    fn a_reply_with_named_identified_calls_is_left_alone() {
+        let mut reply = json!({
+            "choices": [{"index": 0, "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{"id": "call_abc123456789", "type": "function",
+                    "function": {"name": "lookup", "arguments": "{}"}}]
+            }, "finish_reason": "tool_calls"}]
+        });
+        let before = serde_json::to_string(&reply).unwrap();
+        assert!(!gw_protocol::chat::whole_calls_repaired(&mut reply));
+        assert_eq!(serde_json::to_string(&reply).unwrap(), before);
     }
 }

@@ -4100,6 +4100,84 @@ pub fn unfenced_reply(payload: &mut Value, asked: bool) -> bool {
     changed
 }
 
+/// §4.294：回复侧修补工具调用 —— 丢掉没有名字的整项，给没有 id 的调用补一个确定性 id。
+///
+/// 移植 magpie `internal/gateway/chat_call_ids.go` 的 `wholeNameless` 与 `wholeCallIDs`：
+/// 整包回复里 `function.name` 不是非空字符串的调用整项丢掉（kept 为空就连 `tool_calls`
+/// 键一起删），剩下的每个调用若 `id` 不是非空字符串就补一个 id。上游用随机 id；本地
+/// 改用 [`placed_call_id`]（`0` 为消息位、调用在 `tool_calls` 里的下标为位），这样下一轮
+/// 客户端把同一段历史发回、请求侧 [`call_ids`] 补出来的 id 与本轮回复里的逐个相同，
+/// 上游的 prompt cache 仍然命中。
+///
+/// 没有 `choices`、回复没有 `tool_calls`、或每个调用都已有非空 id 且 `function.name`
+/// 是非空字符串时，一个字节都不动（返回 `false`）。
+pub fn whole_calls_repaired(payload: &mut Value) -> bool {
+    let Some(choices) = payload.get_mut("choices").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for ch in choices {
+        if let Some(msg) = ch.get_mut("message") {
+            changed |= repair_message_calls(msg);
+        }
+    }
+    changed
+}
+
+fn reply_call_name(c: &Value) -> Option<&str> {
+    c.get("function")
+        .and_then(|f| f.get("name"))
+        .and_then(Value::as_str)
+}
+
+fn reply_call_args(c: &Value) -> String {
+    match c.get("function").and_then(|f| f.get("arguments")) {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Null) | None => "{}".to_string(),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn repair_message_calls(msg: &mut Value) -> bool {
+    // 1) 无名调用整项丢掉（上游 wholeNameless）。
+    let mut dropped = false;
+    if let Some(calls) = msg.get_mut("tool_calls").and_then(Value::as_array_mut) {
+        let before = calls.len();
+        calls.retain(|c| reply_call_name(c).is_some_and(|n| !n.is_empty()));
+        dropped = calls.len() != before;
+    }
+    if dropped
+        && msg
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.is_empty())
+    {
+        if let Some(o) = msg.as_object_mut() {
+            o.remove("tool_calls");
+        }
+        return true;
+    }
+    // 2) 给剩下的每个无 id 调用补确定性 id（上游 wholeCallIDs，本地改走 placed_call_id）。
+    let mut changed = dropped;
+    if let Some(calls) = msg.get_mut("tool_calls").and_then(Value::as_array_mut) {
+        for (i, c) in calls.iter_mut().enumerate() {
+            if !call_id_of(c.get("id")).is_empty() {
+                continue;
+            }
+            let Some(name) = reply_call_name(c).map(str::to_string) else {
+                continue;
+            };
+            let args = reply_call_args(c);
+            let id = placed_call_id(0, i, &name, &args);
+            if let Some(obj) = c.as_object_mut() {
+                obj.insert("id".into(), Value::String(id));
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 /// §4.292：脱敏产生的占位符（`{{SECRET_ab12cd34}}`、`{{JWT_...}}`、`{{EMAIL_...}}`、
 /// `{{KEY_PEM_...}}`）在**任何执行之前**都会被换回真实值，可模型并不知道这件事 ——
 /// 能力较弱的模型会拒绝用占位符去搜、要求人先验证它、或者干脆把它换成「示例名称」。
@@ -9795,5 +9873,71 @@ mod tests {
         assert_eq!(parts[2]["type"], "text");
         assert_eq!(parts[2]["text"], json!(format!("\n\n{PLACEHOLDER_NOTE}")));
         assert_eq!(body["messages"][0]["content"], "be brief");
+    }
+    #[test]
+    fn an_idless_reply_call_gets_a_deterministic_id() {
+        let mut reply = json!({"choices": [{"message": {"role": "assistant", "content": null,
+            "tool_calls": [{"id": "", "type": "function",
+                "function": {"name": "lookup", "arguments": "{\"q\":\"x\"}"}}]}}]});
+        assert!(whole_calls_repaired(&mut reply));
+        let id = reply["choices"][0]["message"]["tool_calls"][0]["id"]
+            .as_str()
+            .unwrap();
+        assert_eq!(id.len(), 29);
+        assert!(id.starts_with("call_"));
+        assert_eq!(id, placed_call_id(0, 0, "lookup", "{\"q\":\"x\"}").as_str());
+        // 同一段回复再跑一遍：已有非空 id，不再改。
+        let before = serde_json::to_string(&reply).unwrap();
+        assert!(!whole_calls_repaired(&mut reply));
+        assert_eq!(serde_json::to_string(&reply).unwrap(), before);
+    }
+
+    #[test]
+    fn a_nameless_reply_call_is_dropped_and_the_rest_keeps_its_ids() {
+        let mut reply = json!({"choices": [{"message": {"role": "assistant", "content": null,
+        "tool_calls": [
+            {"id": "call_keep", "type": "function",
+                "function": {"name": "lookup", "arguments": "{}"}},
+            {"id": "call_gone", "type": "function",
+                "function": {"name": "", "arguments": "{}"}},
+            {"id": "call_gone2", "type": "function", "function": {"arguments": "{}"}}
+        ]}}]});
+        assert!(whole_calls_repaired(&mut reply));
+        let calls = reply["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["id"], "call_keep");
+
+        let mut all_nameless = json!({"choices": [{"message": {"role": "assistant",
+            "content": null, "tool_calls": [{"id": "", "type": "function",
+                "function": {"name": "", "arguments": "{}"}}]}}]});
+        assert!(whole_calls_repaired(&mut all_nameless));
+        assert!(all_nameless["choices"][0]["message"]
+            .get("tool_calls")
+            .is_none());
+    }
+
+    #[test]
+    fn a_reply_whose_calls_are_named_and_identified_is_untouched() {
+        let mut reply = json!({"choices": [{"message": {"role": "assistant", "content": null,
+            "tool_calls": [{"id": "call_abc", "type": "function",
+                "function": {"name": "lookup", "arguments": "{\"q\":\"x\"}"}}]}}]});
+        let before = serde_json::to_string(&reply).unwrap();
+        assert!(!whole_calls_repaired(&mut reply));
+        assert_eq!(serde_json::to_string(&reply).unwrap(), before);
+    }
+
+    #[test]
+    fn a_reply_without_tool_calls_is_untouched() {
+        let mut plain = json!({"choices": [{"message": {"role": "assistant", "content": "hi"}}]});
+        let before = serde_json::to_string(&plain).unwrap();
+        assert!(!whole_calls_repaired(&mut plain));
+        assert_eq!(serde_json::to_string(&plain).unwrap(), before);
+
+        let mut err = json!({"error": {"message": "x"}});
+        let before = serde_json::to_string(&err).unwrap();
+        assert!(!whole_calls_repaired(&mut err));
+        assert_eq!(serde_json::to_string(&err).unwrap(), before);
     }
 }
