@@ -845,12 +845,6 @@ fn normalize_translated_payload(
     Ok(v)
 }
 
-/// §4.288：把 Anthropic 请求顶层 `output_config.format` 里的 JSON schema 搬成 Chat 的
-/// `response_format`（`{"type":"json_schema","json_schema":{"name":"response","schema":...}}`）。
-///
-/// 移植 magpie `internal/gateway/format.go` 的 `bodyFormat` 之 Anthropic 分支：只有
-/// `type == "json_schema"` 且 `schema` 是对象时才产出形状，名字固定 `response`
-/// （上游 `formatName`）。别的一律返回 `None`，调用方一个字节不动。
 /// §4.289：回复侧去代码围栏的接线。请求要求了结构化输出（`response_format` 是
 /// json_schema / json_object）才把整段回复外面的围栏去掉，移植 magpie
 /// `format_fence.go` 的 `unfencedResult`；识别与去围栏在 `chat::unfenced_reply`。
@@ -858,6 +852,12 @@ fn unfence_reply_when_asked(reply: &mut Value, wants_json: bool) -> bool {
     chat::unfenced_reply(reply, wants_json)
 }
 
+/// §4.288：把 Anthropic 请求顶层 `output_config.format` 里的 JSON schema 搬成 Chat 的
+/// `response_format`（`{"type":"json_schema","json_schema":{"name":"response","schema":...}}`）。
+///
+/// 移植 magpie `internal/gateway/format.go` 的 `bodyFormat` 之 Anthropic 分支：只有
+/// `type == "json_schema"` 且 `schema` 是对象时才产出形状，名字固定 `response`
+/// （上游 `formatName`）。别的一律返回 `None`，调用方一个字节不动。
 fn anthropic_output_format(payload: &Value) -> Option<Value> {
     let fmt = payload.get("output_config")?.get("format")?;
     if fmt.get("type").and_then(Value::as_str) != Some("json_schema") {

@@ -179,6 +179,13 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
         if let Some(st) = gc.get("stopSequences") {
             out.insert("stop".into(), st.clone());
         }
+        // §4.290：`thinkingConfig` 是 Gemini 要思考的地方，Chat 侧只有 `reasoning_effort`
+        // 一个对应字段，所以按档位折算（与 `anthropic.rs` 里 `thinking.budget_tokens`
+        // 的三档阈值完全一致）。关思考（budget 为 0、或 includeThoughts:false）以及
+        // 没有 thinkingConfig 的请求一个字节都不动。
+        if let Some(effort) = thinking_effort(gc) {
+            out.insert("reasoning_effort".into(), json!(effort));
+        }
         if gc.get("responseMimeType").and_then(Value::as_str) == Some("application/json") {
             // §4.276：`responseSchema` 与 `responseMimeType` 是同一件事的两半 ——
             // 只要「JSON」而丢掉 schema，模型只能瞎猜字段名（magpie 的 `parseGemini`
@@ -251,6 +258,41 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
 }
 
 /// OpenAI Chat JSON 响应 → Gemini `GenerateContentResponse`。
+/// §4.290：把 `generationConfig.thinkingConfig` 折算成 Chat 的 `reasoning_effort`。
+///
+/// 移植 magpie `internal/gateway/chat.go` 的 `aiStudioThinking` 想表达的那件事（客户端要
+/// 思考、要几档），落到本地唯一的 Chat 侧字段上。三档阈值与 `anthropic.rs` 处理
+/// `thinking.budget_tokens` 时用的完全相同（>=16000 高、>=4000 中、其余低），两家的
+/// 「多想一点」在网关后面因此是同一件事。
+///
+/// 返回 `None` 的四种情形（调用方一个字节都不写）：
+/// - 没有 `thinkingConfig`，或它不是对象；
+/// - `includeThoughts` 显式为 `false`（客户端明确不要思考过程）；
+/// - `thinkingBudget` 为 0 且没有可用的 `thinkingLevel`（Gemini 用它表示关思考）；
+/// - 两个字段都没有可用的值。
+fn thinking_effort(gc: &Value) -> Option<&'static str> {
+    let tc = gc.get("thinkingConfig").filter(|v| v.is_object())?;
+    if tc.get("includeThoughts").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    // 3.x 的档位优先：它比预算数字更直接地表达了客户端想要的思考量。
+    if let Some(level) = tc.get("thinkingLevel").and_then(Value::as_str) {
+        match level.trim().to_ascii_lowercase().as_str() {
+            "minimal" | "low" => return Some("low"),
+            "medium" => return Some("medium"),
+            "high" | "xhigh" | "max" => return Some("high"),
+            _ => {}
+        }
+    }
+    // 2.x 走预算数字；0 是「关思考」，不发。
+    match tc.get("thinkingBudget").and_then(Value::as_u64) {
+        Some(b) if b >= 16_000 => Some("high"),
+        Some(b) if b >= 4_000 => Some("medium"),
+        Some(b) if b >= 1 => Some("low"),
+        _ => None,
+    }
+}
+
 pub fn response_from_chat(chat: &Value, req_model: &str) -> Value {
     let model = chat
         .get("model")
@@ -519,5 +561,89 @@ mod tests {
     fn rejects_multiple_candidates() {
         let req = json!({"contents": [], "generationConfig": {"candidateCount": 2}});
         assert!(request_to_chat(&req, "gemini", false).is_err());
+    }
+
+    #[test]
+    fn thinking_config_budget_becomes_reasoning_effort() {
+        for (budget, want) in [
+            (24576, "high"),
+            (16_000, "high"),
+            (4_000, "medium"),
+            (1024, "low"),
+        ] {
+            let req = json!({
+                "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                "generationConfig": {"thinkingConfig": {"thinkingBudget": budget, "includeThoughts": true}}
+            });
+            let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+            assert_eq!(chat["reasoning_effort"], want, "budget {budget}");
+        }
+    }
+
+    #[test]
+    fn thinking_config_level_is_carried_as_asked() {
+        for (level, want) in [
+            ("minimal", "low"),
+            ("low", "low"),
+            ("medium", "medium"),
+            ("high", "high"),
+            ("xhigh", "high"),
+        ] {
+            let req = json!({
+                "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                "generationConfig": {"thinkingConfig": {"thinkingLevel": level}}
+            });
+            let chat = request_to_chat(&req, "gemini-3-pro", false).unwrap();
+            assert_eq!(chat["reasoning_effort"], want, "level {level}");
+        }
+    }
+
+    #[test]
+    fn a_level_wins_over_a_budget_in_thinking_config() {
+        let req = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generationConfig": {"thinkingConfig": {"thinkingBudget": 24576, "thinkingLevel": "low"}}
+        });
+        let chat = request_to_chat(&req, "gemini-3-pro", false).unwrap();
+        assert_eq!(chat["reasoning_effort"], "low");
+    }
+
+    #[test]
+    fn a_zero_budget_or_missing_thinking_config_adds_no_effort() {
+        let plain = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generationConfig": {"temperature": 0.2}
+        });
+        for gc in [
+            json!({"thinkingConfig": {"thinkingBudget": 0}}),
+            json!({"thinkingConfig": {"thinkingBudget": 0, "includeThoughts": true}}),
+            json!({"thinkingConfig": {"thinkingBudget": 8192, "includeThoughts": false}}),
+            json!({"thinkingConfig": {"thinkingLevel": "extreme"}}),
+            json!({"thinkingConfig": "on"}),
+            json!({"thinkingConfig": null}),
+            json!({"thinkingConfig": {}}),
+            json!({"temperature": 0.2}),
+        ] {
+            let req = json!({
+                "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                "generationConfig": gc
+            });
+            let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+            assert!(
+                chat.get("reasoning_effort").is_none(),
+                "gc {gc} gave {chat}"
+            );
+        }
+        let chat = request_to_chat(&plain, "gemini-2.5-flash", false).unwrap();
+        let direct = json!({
+            "model": "gemini-2.5-flash",
+            "stream": false,
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0.2
+        });
+        assert_eq!(
+            serde_json::to_string(&chat).unwrap(),
+            serde_json::to_string(&direct).unwrap()
+        );
     }
 }
