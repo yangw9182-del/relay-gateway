@@ -745,12 +745,15 @@ fn normalize_wire_payload(
     }
 }
 
-/// §4.283：翻译进来的请求（Responses / Anthropic / Gemini / Completions）落成 Chat 形状后，
-/// 再走一遍 [`chat::nameless_calls_out`]。上游 `withoutNamelessCalls` 是在解析后的统一
-/// Request 上做的（每条 API 一样）；本地 §4.274 只挂在 `Wire::Chat` 分支，翻译出来的体绕过
-/// 了它 —— 历史里一个 `name: ""` 的调用（GLM-5.3 经 Command Code 回给 Claude Code 的那种）
-/// 照样会作为 `function_call` / `tool_call` 发出去，上游回 "function_call is missing name"
-/// 拒整轮（#7565）。没有无名调用的体一个字节不动。
+/// §4.283 / §4.284：翻译进来的请求（Responses / Anthropic / Gemini / Completions）落成 Chat
+/// 形状后，再走一遍 [`chat::nameless_calls_out`] 与 [`chat::tool_pairs_out`]。上游对这三种线
+/// 协议各有一份历史修理（`withoutNamelessCalls` 与 `toolBlocksPaired` / `pairToolItems` /
+/// `toolPairsOut`），都做在解析后的统一请求上；本地 §4.274 与 §4.253 只挂在 `Wire::Chat`
+/// 分支，翻译出来的体绕过了它们 —— 历史里一个 `name: ""` 的调用（GLM-5.3 经 Command Code
+/// 回给 Claude Code 的那种）照样会作为 `function_call` / `tool_call` 发出去，上游回
+/// "function_call is missing name" 拒整轮（#7565）；一个没有结果回答的调用（分叉、被中断的
+/// 回复留下的）也会让 OpenAI 与 Anthropic 拒整轮，且之后每一轮都拒。顺序与上游一致：先无名
+/// 调用，再配对。两样都不命中的体一个字节不动。
 fn normalize_translated_payload(
     wire: Wire,
     raw_val: &Value,
@@ -778,6 +781,9 @@ fn normalize_translated_payload(
     };
     if chat::nameless_calls_out(&mut v) {
         tracing::info!("已删掉翻译后的 Chat 请求里名字为空的工具调用与它的工具结果（§4.283）");
+    }
+    if chat::tool_pairs_out(&mut v) {
+        tracing::info!("已给翻译后的 Chat 请求补齐工具调用与工具结果的配对（§4.284）");
     }
     Ok(v)
 }
@@ -2847,6 +2853,83 @@ mod tests {
                 {"type": "message", "role": "user", "content": "hi"},
                 {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
                 {"type": "function_call_output", "call_id": "call_1", "output": "ok"}
+            ]
+        });
+        let direct = responses_to_chat(&req).unwrap().0;
+        let via = normalize_translated_payload(Wire::Responses, &req, None, None).unwrap();
+        assert_eq!(
+            serde_json::to_string(&direct).unwrap(),
+            serde_json::to_string(&via).unwrap()
+        );
+    }
+
+    #[test]
+    fn an_unanswered_anthropic_tool_use_gets_a_synthetic_result() {
+        let req = json!({
+            "model": "claude",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu_1", "name": "lookup", "input": {}}
+                ]}
+            ]
+        });
+        let chat = normalize_wire_payload(Wire::Anthropic, &req, None, None).expect("valid");
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3, "chat was {chat}");
+        assert_eq!(msgs[2]["role"], "tool");
+        assert_eq!(msgs[2]["tool_call_id"], "tu_1");
+        assert!(msgs[2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("the turn was interrupted"));
+    }
+
+    #[test]
+    fn an_unanswered_responses_function_call_gets_a_synthetic_result() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"}
+            ]
+        });
+        let chat = normalize_wire_payload(Wire::Responses, &req, None, None).expect("valid");
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3, "chat was {chat}");
+        assert_eq!(msgs[2]["role"], "tool");
+        assert_eq!(msgs[2]["tool_call_id"], "call_1");
+    }
+
+    #[test]
+    fn an_anthropic_tool_result_without_its_call_becomes_a_user_turn() {
+        let req = json!({
+            "model": "claude",
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_9", "content": "ok"}
+                ]}
+            ]
+        });
+        let chat = normalize_wire_payload(Wire::Anthropic, &req, None, None).expect("valid");
+        let msgs = chat["messages"].as_array().unwrap();
+        assert!(
+            msgs.iter().all(|m| m["role"] != "tool"),
+            "chat was {chat}"
+        );
+        assert_eq!(msgs[0]["role"], "user");
+        assert_eq!(msgs[0]["content"], "ok");
+    }
+
+    #[test]
+    fn a_paired_translated_body_is_untouched_by_the_pairing_rule() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+                {"type": "message", "role": "user", "content": "bye"}
             ]
         });
         let direct = responses_to_chat(&req).unwrap().0;
