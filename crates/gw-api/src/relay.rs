@@ -700,6 +700,14 @@ fn normalize_wire_payload(
             {
                 tracing::info!("已给 Chat 请求里 Gemini 工具 schema 缺 type 的节点补上类型并剔掉布尔 schema 与 x- 关键字（§4.272）");
             }
+            // §4.275：Google 的 Python SDK（google-genai）用 base64.urlsafe_b64encode 写图片
+            // 字节（`-`/`_` 代替 `+`/`/`），Google 自家 API 两种都认，可它后面的厂商与中继
+            // 只认标准字母表，整轮 400 "Failed to base64-decode image data"（#5697）。这里把
+            // 内联图片的 base64 统一改写成标准、带 padding 的形状（RFC 4648 §4）；已经是
+            // 标准带 padding 的、不是 data URL 的、两种字母表混着的都不动。
+            if chat::std_base64_inputs(&mut v) {
+                tracing::info!("已把 Chat 请求里内联图片的 base64 写成标准带 padding 的形状（§4.275）");
+            }
             Ok(v)
         }
         Wire::Completions => completions::request_to_chat(raw_val),

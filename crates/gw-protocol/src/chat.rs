@@ -3690,6 +3690,217 @@ pub fn nameless_calls_out(payload: &mut Value) -> bool {
     true
 }
 
+/// 标准 base64 字母表（RFC 4648 §4），解码与编码共用。
+const B64_STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// 粗筛时一个字节属于哪一类：标准字母与 `=` 是 1，URL 安全字母表独有的 `-` / `_` 是 2，
+/// 其余（含 `+` / `/` … 之外的任何字符）是 0。与上游 `base64Class` 表一致。
+fn b64_class(b: u8) -> u8 {
+    match b {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' | b'=' => 1,
+        b'-' | b'_' => 2,
+        _ => 0,
+    }
+}
+
+/// 按 `url_safe` 选的字母表解一段**无 padding** 的 base64；有非法字符就 `None`。
+///
+/// 与 Go 的非 strict 解码一致：末尾不足一个字节的多余位直接丢掉（不要求为零）。
+fn b64_decode(s: &[u8], url_safe: bool) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::with_capacity(s.len() / 4 * 3 + 3);
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    for &b in s {
+        let v: u32 = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a') as u32 + 26,
+            b'0'..=b'9' => (b - b'0') as u32 + 52,
+            b'+' if !url_safe => 62,
+            b'/' if !url_safe => 63,
+            b'-' if url_safe => 62,
+            b'_' if url_safe => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1u32 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+/// 把字节写成**标准字母表、带 padding** 的 base64。
+fn b64_encode_std(raw: &[u8]) -> String {
+    let mut s = String::with_capacity((raw.len() + 2) / 3 * 4);
+    for chunk in raw.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = *chunk.get(1).unwrap_or(&0) as usize;
+        let b2 = *chunk.get(2).unwrap_or(&0) as usize;
+        s.push(B64_STD[b0 >> 2] as char);
+        s.push(B64_STD[((b0 & 0b11) << 4) | (b1 >> 4)] as char);
+        if chunk.len() > 1 {
+            s.push(B64_STD[((b1 & 0b1111) << 2) | (b2 >> 6)] as char);
+        } else {
+            s.push('=');
+        }
+        if chunk.len() > 2 {
+            s.push(B64_STD[b2 & 0b11_1111] as char);
+        } else {
+            s.push('=');
+        }
+    }
+    s
+}
+
+/// 把一段内联 base64 写成标准字母表带 padding 的形状；不用说「不动」时返回 `None`。
+///
+/// 移植 magpie `internal/gateway/base64_input.go` 的 `stdBase64`：
+///
+/// 1. 空串 → 不动；
+/// 2. 有 `-` / `_` 就是 URL 安全字母表（`google-genai` 的 `base64.urlsafe_b64encode`）；
+/// 3. 不是 URL 安全、长度又是 4 的倍数 → 已经是标准带 padding 的形状，逐字节不动；
+/// 4. 两种字母表混着（既有 `-_` 又有 `+/`）→ 谁也不认，不动；
+/// 5. 按对应字母表解（先去掉尾部 `=`），解不开 → 不动；
+/// 6. 成功 → 标准字母表重写，带 padding。
+fn std_base64(s: &str) -> Option<String> {
+    if s.is_empty() {
+        return None;
+    }
+    let url_safe = s.contains('-') || s.contains('_');
+    if !url_safe && s.len() % 4 == 0 {
+        return None;
+    }
+    if url_safe && (s.contains('+') || s.contains('/')) {
+        return None;
+    }
+    let raw = b64_decode(s.trim_end_matches('=').as_bytes(), url_safe)?;
+    Some(b64_encode_std(&raw))
+}
+
+/// 体里有没有「像内联 base64 却又不是标准形状」的一段：从每个 `"` 往回数连续的 base64
+/// 字符，够长（≥ 64）且（含 URL 安全字母 或 长度不是 4 的倍数）就算有。
+///
+/// 与上游 `mayHoldOddBase64` 一致：只从引号往回看，不逐字节扫（逐字节在 2 MB 的请求上
+/// 要 ~2 ms，见上游 BenchmarkLargeRequest）。本地生产路径在 `Value` 层逐段用
+/// `odd_base64_holds` 判；这个整包版本留给单测对照上游。
+#[cfg(test)]
+fn may_hold_odd_base64(body: &str) -> bool {
+    let b = body.as_bytes();
+    for i in 0..b.len() {
+        if b[i] == b'"' && odd_base64_holds(&b[..i]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 从一段候选 base64 的末尾往回数：够长（≥ 64）且（含 URL 安全字母 或 长度不是 4 的
+/// 倍数）才值得改写 —— 就是上游整包粗筛 `may_hold_odd_base64` 的逐段版本。本地在
+/// `Value` 层逐段判，省掉把整包再序列化一遍。
+fn odd_base64_holds(b: &[u8]) -> bool {
+    const LEAST: usize = 64;
+    let mut len = 0usize;
+    let mut odd = false;
+    while len < b.len() {
+        match b64_class(b[b.len() - 1 - len]) {
+            1 => {}
+            2 => odd = true,
+            _ => break,
+        }
+        len += 1;
+    }
+    len >= LEAST && (odd || len % 4 != 0)
+}
+
+/// 把 Chat 请求里内联图片的 base64 统一成**标准字母表、带 padding** 的形状（就地改，
+/// 返回是否动过）。
+///
+/// 移植 magpie `internal/gateway/base64_input.go` 的请求侧（`stdBase64Body` 在 Chat /
+/// Anthropic 两条 `walkImages` 路径上的效果；本地 Chat 分支里图片就是这两形状）。
+///
+/// 为什么需要（#5697）：Google 的 Python SDK `google-genai` 用
+/// `base64.urlsafe_b64encode`（`-` / `_` 顶替 `+` / `/`）写图片字节。Google 自家 API 两种
+/// 字母表都认，可中继后面的厂商只认标准那张，于是整轮回
+/// `400 Failed to base64-decode image data`；同一个请求把 `-`/`_` 换回 `+`/`/` 就通。
+/// 网关自己读图片字节的地方（转码、缩放、描述、数 token）也都按标准 base64 读，读不了就
+/// 只能跳过 —— 所以在任何读取之前先写成标准形状。
+///
+/// 只动两处内联图片：
+/// - Chat 形状 `{"type":"image_url","image_url":{"url":"data:<mime>;base64,<b64>"}}` 的 `url`；
+/// - Anthropic 形状 `{"type":"image","source":{"type":"base64","data":"<b64>"}}` 的 `data`。
+///
+/// 已经是标准带 padding 的、`data:` 后面不是 `;base64` 的（比如直接给 https 链接）、
+/// 两种字母表混着的、解不开的，全都一个字节不动。没有图片的体返回 `false`。
+pub fn std_base64_inputs(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    let Some(Value::Array(msgs)) = obj.get_mut("messages") else {
+        return false;
+    };
+    let mut changed = false;
+    for m in msgs.iter_mut() {
+        let Some(parts) = m.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for part in parts.iter_mut() {
+            let Some(pm) = part.as_object_mut() else {
+                continue;
+            };
+            match pm.get("type").and_then(Value::as_str) {
+                Some("image_url") => {
+                    let Some(url_obj) = pm.get_mut("image_url").and_then(Value::as_object_mut)
+                    else {
+                        continue;
+                    };
+                    let Some(url) = url_obj.get("url").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if let Some(new_url) = std_base64_data_url(url) {
+                        url_obj.insert("url".to_string(), Value::String(new_url));
+                        changed = true;
+                    }
+                }
+                Some("image") => {
+                    let Some(src) = pm.get_mut("source").and_then(Value::as_object_mut) else {
+                        continue;
+                    };
+                    if src.get("type").and_then(Value::as_str) != Some("base64") {
+                        continue;
+                    }
+                    let Some(data) = src.get("data").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if odd_base64_holds(data.as_bytes()) {
+                        if let Some(new_data) = std_base64(data) {
+                            src.insert("data".to_string(), Value::String(new_data));
+                            changed = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    changed
+}
+
+/// 把一个 `data:<mime>;base64,<b64>` 形状的 URL 重写成标准 base64；不是这种形状、
+/// 或 base64 已经标准，返回 `None`。
+fn std_base64_data_url(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("data:")?;
+    let (head, b64) = rest.split_once(',')?;
+    let mime = head.strip_suffix(";base64")?;
+    if !odd_base64_holds(b64.as_bytes()) {
+        return None;
+    }
+    let std = std_base64(b64)?;
+    Some(format!("data:{mime};base64,{std}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8443,5 +8654,156 @@ mod tests {
             calls[0]["extra_content"]["google"]["thought_signature"],
             json!("sig")
         );
+    }
+
+    const B64_URL_48: &str = "-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7";
+    const B64_STD_48: &str = "+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7";
+
+    #[test]
+    fn url_safe_base64_is_written_as_standard_and_standard_is_left_alone_for_base64_input() {
+        // 64 个字符的 URL 安全字母表（48 字节，无 padding）→ 标准字母表。
+        assert_eq!(std_base64(B64_URL_48), Some(B64_STD_48.to_string()));
+        // 2 字节的短串（带 padding 的 URL 安全）→ 标准带 padding。
+        assert_eq!(std_base64("-_8="), Some("+/8=".to_string()));
+        // 已经是标准、长度是 4 的倍数 → 不动。
+        assert_eq!(std_base64(B64_STD_48), None);
+        assert_eq!(std_base64("YWJj"), None);
+        assert_eq!(std_base64("+/8="), None);
+        // 标准字母表但长度不是 4 的倍数（缺 padding）→ 补上 padding。
+        assert_eq!(std_base64("YWJjZ"), Some("YWJj".to_string()));
+        // 空串、两种字母表混着、解不开 → 不动。
+        assert_eq!(std_base64(""), None);
+        assert_eq!(std_base64("+_v7-_v7"), None);
+        assert_eq!(std_base64("-_8!"), None);
+        // 三个标准字符能解成两个字节，回写成四个字符（补 padding）—— 与上游一致。
+        assert_eq!(std_base64("abc"), Some("abc=".to_string()));
+    }
+
+    #[test]
+    fn the_upstream_prefilter_looks_back_from_each_quote_for_base64_input() {
+        assert!(may_hold_odd_base64(
+            format!("{{\"x\":\"{B64_URL_48}\"}}").as_str()
+        ));
+        // 标准字母表但长度不是 4 的倍数、且够长（65 个字符）→ 也算。
+        let std65 = format!("{B64_STD_48}A");
+        assert!(may_hold_odd_base64(
+            format!("{{\"x\":\"{std65}\"}}").as_str()
+        ));
+        // 够长但长度正好是 4 的倍数、又没有 URL 安全字母 → 不算（已经是标准形状）。
+        assert!(!may_hold_odd_base64(
+            format!("{{\"x\":\"{B64_STD_48}{B64_STD_48}\"}}").as_str()
+        ));
+        assert!(!may_hold_odd_base64(
+            format!("{{\"x\":\"{B64_STD_48}\"}}").as_str()
+        ));
+        // 太短的不算（上游 least = 64）。
+        assert!(!may_hold_odd_base64("{\"x\":\"-_8=\"}"));
+        assert!(!may_hold_odd_base64("{\"x\":\"hello world\"}"));
+    }
+
+    #[test]
+    fn an_image_url_with_url_safe_base64_becomes_standard_for_base64_input() {
+        let url = format!("data:image/png;base64,{B64_URL_48}");
+        let mut p = json!({"messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": "look"},
+                {"type": "image_url", "image_url": {"url": url}}
+            ]}
+        ]});
+        assert!(std_base64_inputs(&mut p));
+        let want = format!("data:image/png;base64,{B64_STD_48}");
+        assert_eq!(
+            p["messages"][0]["content"][1]["image_url"]["url"],
+            json!(want)
+        );
+        assert_eq!(
+            p["messages"][0]["content"][0],
+            json!({"type": "text", "text": "look"})
+        );
+        let again = p.clone();
+        assert!(!std_base64_inputs(&mut p));
+        assert_eq!(p, again);
+    }
+
+    #[test]
+    fn an_anthropic_image_source_is_rewritten_and_a_url_one_is_not_for_base64_input() {
+        let mut p = json!({"messages": [
+            {"role": "user", "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": B64_URL_48}},
+                {"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}}
+            ]}
+        ]});
+        assert!(std_base64_inputs(&mut p));
+        assert_eq!(
+            p["messages"][0]["content"][0]["source"]["data"],
+            json!(B64_STD_48)
+        );
+        assert_eq!(
+            p["messages"][0]["content"][0]["source"]["media_type"],
+            json!("image/png")
+        );
+        assert_eq!(
+            p["messages"][0]["content"][1],
+            json!({"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}})
+        );
+    }
+
+    #[test]
+    fn images_that_are_already_standard_or_not_base64_are_left_alone_for_base64_input() {
+        let std = format!("data:image/png;base64,{B64_STD_48}");
+        let short = "data:image/png;base64,-_8=".to_string();
+        let plain = "data:image/png,abc".to_string();
+        let mixed = "data:image/png;base64,+_v7-_v7".to_string();
+        let mut p = json!({"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": std}},
+            {"type": "image_url", "image_url": {"url": short}},
+            {"type": "image_url", "image_url": {"url": plain}},
+            {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+            {"type": "image_url", "image_url": {"url": mixed}}
+        ]}]});
+        let before = p.clone();
+        assert!(!std_base64_inputs(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn bodies_without_images_are_left_alone_for_base64_input() {
+        let mut none = json!({"messages": [{"role": "user", "content": "hi"}]});
+        let n0 = none.clone();
+        assert!(!std_base64_inputs(&mut none));
+        assert_eq!(none, n0);
+        let mut no_msgs = json!({"model": "gemini-3.8-flash"});
+        assert!(!std_base64_inputs(&mut no_msgs));
+        let mut bad = json!({"messages": "none"});
+        assert!(!std_base64_inputs(&mut bad));
+        let mut arr = json!([{"type": "image_url"}]);
+        assert!(!std_base64_inputs(&mut arr));
+        let mut no_url = json!({"messages": [{"role": "user", "content": [
+            {"type": "image_url"}, {"type": "image_url", "image_url": {"url": 7}}
+        ]}]});
+        let u0 = no_url.clone();
+        assert!(!std_base64_inputs(&mut no_url));
+        assert_eq!(no_url, u0);
+    }
+
+    #[test]
+    fn other_fields_of_the_image_part_survive_for_base64_input() {
+        let url = format!("data:image/jpeg;base64,{B64_URL_48}");
+        let mut p = json!({"messages": [
+            {"role": "user", "content": "a text-only turn"},
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": url, "detail": "high"}, "cache_control": {"type": "ephemeral"}}
+            ]}
+        ], "temperature": 0.5});
+        assert!(std_base64_inputs(&mut p));
+        let part = &p["messages"][1]["content"][0];
+        assert_eq!(
+            part["image_url"]["url"],
+            json!(format!("data:image/jpeg;base64,{B64_STD_48}"))
+        );
+        assert_eq!(part["image_url"]["detail"], json!("high"));
+        assert_eq!(part["cache_control"], json!({"type": "ephemeral"}));
+        assert_eq!(p["messages"][0]["content"], json!("a text-only turn"));
+        assert_eq!(p["temperature"], json!(0.5));
     }
 }
