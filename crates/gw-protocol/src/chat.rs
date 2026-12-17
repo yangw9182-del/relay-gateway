@@ -3992,6 +3992,123 @@ pub fn structured_output(payload: &mut Value) -> bool {
     true
 }
 
+/// 字节里有没有 `needle` 这一段（廉价预筛用，不做解码）。
+fn has_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// 这段回复体的 `usage` 会不会用非 OpenAI 的名字报缓存：必须带 `"usage"`，
+/// 且命中 `prompt_cache_hit_tokens` / `num_cached_tokens` / `cache_read_input_tokens` /
+/// `cache_creation_input_tokens` 之一，或 `"cached_tokens"` 出现不止一次（Moonshot 的
+/// 顶层 `cached_tokens` 与 `prompt_tokens_details` 里的一起出现）。
+///
+/// 移植 magpie `internal/gateway/chattidy.go` 的 `mayMendUsage`：只用 OpenAI 自己名字
+/// 报缓存的回复（所有标准 OpenAI 回复）在此一律返回 `false`，一个字节都不读。
+pub fn may_mend_usage(body: &[u8]) -> bool {
+    if !has_bytes(body, b"\"usage\"") {
+        return false;
+    }
+    for f in [
+        &b"\"prompt_cache_hit_tokens\""[..],
+        &b"\"num_cached_tokens\""[..],
+        &b"\"cache_read_input_tokens\""[..],
+        &b"\"cache_creation_input_tokens\""[..],
+    ] {
+        if has_bytes(body, f) {
+            return true;
+        }
+    }
+    const CACHED: &[u8] = b"\"cached_tokens\"";
+    body.windows(CACHED.len()).filter(|w| *w == CACHED).count() > 1
+}
+
+/// 把回复 `payload["usage"]` 里非 OpenAI 名（DeepSeek 的 `prompt_cache_hit_tokens`、
+/// Moonshot 的顶层 `cached_tokens`、Mistral 的 `num_cached_tokens`、Anthropic 的
+/// `cache_read_input_tokens`/`cache_creation_input_tokens`）的缓存计数，再按 OpenAI 的
+/// 名字报一遍；上游其它字段全保留，就地改，返回是否动过。
+///
+/// 移植 magpie `internal/gateway/chattidy.go` 的 `openAIUsage`（加 `mag_chat.go` 的
+/// `cUsage.usage()` / `counted()` 里与缓存计数有关的那半截）：
+/// - 缓存读 / 写先从 `prompt_tokens_details` 取；读为 0 时按 `prompt_cache_hit_tokens`
+///   → 顶层 `cached_tokens` → `num_cached_tokens` 的顺序补；
+/// - 读与写都还是 0 时，才退到 Anthropic 的两个名字，且只有 `prompt_tokens` 足以
+///   包住读写（`whole`）时 `prompt_tokens` 才含缓存，否则（Anthropic 口径）
+///   `prompt_tokens` 只是未命中的那部分，要补成 `max(prompt-读-写,0)+读+写`；
+/// - 读与写都为 0、已经用 OpenAI 名字说清、`usage` 不是对象 → 返回 `false` 原样不动。
+pub fn openai_usage(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    let Some(usage) = obj.get_mut("usage").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let num =
+        |m: &Map<String, Value>, k: &str| -> u64 { m.get(k).and_then(Value::as_u64).unwrap_or(0) };
+    let prompt_tokens = num(usage, "prompt_tokens");
+    let total_tokens = num(usage, "total_tokens");
+    let (had_details, d_cached, d_write) = match usage
+        .get("prompt_tokens_details")
+        .and_then(Value::as_object)
+    {
+        Some(d) => (true, num(d, "cached_tokens"), num(d, "cache_write_tokens")),
+        None => (false, 0, 0),
+    };
+    let mut cache_read = d_cached;
+    let mut cache_write = d_write;
+    for k in [
+        "prompt_cache_hit_tokens",
+        "cached_tokens",
+        "num_cached_tokens",
+    ] {
+        if cache_read == 0 {
+            cache_read = num(usage, k);
+        }
+    }
+    let mut whole = true;
+    if cache_read == 0 && cache_write == 0 {
+        cache_read = num(usage, "cache_read_input_tokens");
+        cache_write = num(usage, "cache_creation_input_tokens");
+        whole = prompt_tokens >= cache_read.saturating_add(cache_write);
+    }
+    if cache_read == 0 && cache_write == 0 {
+        return false;
+    }
+    // `whole` 时 `prompt_tokens` 本来就含缓存（OpenAI 口径），补完就是原值；
+    // 否则它是 Anthropic 口径的「未命中部分」，要加上读与写。
+    let in_tokens = if whole {
+        prompt_tokens
+    } else {
+        prompt_tokens
+            .saturating_add(cache_read)
+            .saturating_add(cache_write)
+    };
+    if had_details && d_cached == cache_read && d_write == cache_write && prompt_tokens == in_tokens
+    {
+        return false;
+    }
+    let mut details = match usage.get("prompt_tokens_details") {
+        Some(Value::Object(m)) => m.clone(),
+        _ => Map::new(),
+    };
+    details.insert("cached_tokens".to_string(), json!(cache_read));
+    if details.contains_key("cache_write_tokens") || cache_write > 0 {
+        details.insert("cache_write_tokens".to_string(), json!(cache_write));
+    }
+    usage.insert("prompt_tokens_details".to_string(), Value::Object(details));
+    if prompt_tokens != in_tokens {
+        usage.insert("prompt_tokens".to_string(), json!(in_tokens));
+        if usage.contains_key("total_tokens") {
+            let total =
+                (total_tokens as i64 + in_tokens as i64 - prompt_tokens as i64).max(0) as u64;
+            usage.insert("total_tokens".to_string(), json!(total));
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9025,5 +9142,200 @@ mod tests {
         assert_eq!(p["temperature"], json!(0.2));
         assert_eq!(p["messages"], json!([{"role": "user", "content": "hi"}]));
         assert_eq!(p["response_format"]["json_schema"]["strict"], json!(false));
+    }
+
+    #[test]
+    fn may_mend_usage_reads_only_bodies_with_non_openai_cache_names() {
+        assert!(may_mend_usage(
+            br#"{"usage":{"prompt_tokens":5,"prompt_cache_hit_tokens":2}}"#
+        ));
+        assert!(may_mend_usage(br#"{"usage":{"num_cached_tokens":2}}"#));
+        assert!(may_mend_usage(
+            br#"{"usage":{"cache_read_input_tokens":2}}"#
+        ));
+        assert!(may_mend_usage(
+            br#"{"usage":{"cache_creation_input_tokens":2}}"#
+        ));
+        assert!(may_mend_usage(
+            br#"{"usage":{"cached_tokens":2,"prompt_tokens_details":{"cached_tokens":0}}}"#
+        ));
+        assert!(!may_mend_usage(
+            br#"{"usage":{"prompt_tokens":5,"prompt_tokens_details":{"cached_tokens":2}}}"#
+        ));
+        assert!(!may_mend_usage(br#"{"prompt_tokens":5}"#));
+        assert!(!may_mend_usage(br#"{"usage":{"cached_tokens":2}}"#));
+    }
+
+    #[test]
+    fn openai_usage_tells_deepseek_cache_hit_tokens_in_openai_names() {
+        let mut reply = json!({
+            "id": "x",
+            "usage": {"prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15, "prompt_cache_hit_tokens": 8}
+        });
+        assert!(openai_usage(&mut reply));
+        assert_eq!(
+            reply["usage"],
+            json!({
+                "prompt_tokens": 12,
+                "completion_tokens": 3,
+                "total_tokens": 15,
+                "prompt_cache_hit_tokens": 8,
+                "prompt_tokens_details": {"cached_tokens": 8}
+            })
+        );
+        assert_eq!(reply["id"], "x");
+    }
+
+    #[test]
+    fn openai_usage_tells_moonshot_top_level_cached_tokens_in_openai_names() {
+        let mut reply = json!({"usage": {
+            "prompt_tokens": 10,
+            "cached_tokens": 4,
+            "prompt_tokens_details": {"cached_tokens": 0}
+        }});
+        assert!(openai_usage(&mut reply));
+        assert_eq!(reply["usage"]["prompt_tokens"], 10);
+        assert_eq!(reply["usage"]["prompt_tokens_details"]["cached_tokens"], 4);
+        assert_eq!(reply["usage"]["cached_tokens"], 4);
+        assert!(reply["usage"]["prompt_tokens_details"]
+            .get("cache_write_tokens")
+            .is_none());
+    }
+
+    #[test]
+    fn openai_usage_tells_mistral_num_cached_tokens_in_openai_names() {
+        let mut reply = json!({"usage": {"prompt_tokens": 9, "num_cached_tokens": 6}});
+        assert!(openai_usage(&mut reply));
+        assert_eq!(reply["usage"]["prompt_tokens_details"]["cached_tokens"], 6);
+        assert_eq!(reply["usage"]["num_cached_tokens"], 6);
+    }
+
+    #[test]
+    fn openai_usage_makes_anthropic_names_whole_and_writes_cache_write_tokens() {
+        let mut reply = json!({"usage": {
+            "prompt_tokens": 5,
+            "completion_tokens": 2,
+            "total_tokens": 130,
+            "cache_read_input_tokens": 100,
+            "cache_creation_input_tokens": 20
+        }});
+        assert!(openai_usage(&mut reply));
+        assert_eq!(reply["usage"]["prompt_tokens"], 125);
+        assert_eq!(reply["usage"]["total_tokens"], 250);
+        assert_eq!(reply["usage"]["completion_tokens"], 2);
+        assert_eq!(
+            reply["usage"]["prompt_tokens_details"],
+            json!({"cached_tokens": 100, "cache_write_tokens": 20})
+        );
+    }
+
+    #[test]
+    fn openai_usage_keeps_prompt_tokens_when_anthropic_usage_is_already_whole() {
+        let mut reply = json!({"usage": {
+            "prompt_tokens": 200,
+            "cache_read_input_tokens": 100,
+            "cache_creation_input_tokens": 20
+        }});
+        assert!(openai_usage(&mut reply));
+        assert_eq!(reply["usage"]["prompt_tokens"], 200);
+        assert_eq!(
+            reply["usage"]["prompt_tokens_details"]["cached_tokens"],
+            100
+        );
+        assert_eq!(
+            reply["usage"]["prompt_tokens_details"]["cache_write_tokens"],
+            20
+        );
+        assert!(reply["usage"].get("total_tokens").is_none());
+    }
+
+    #[test]
+    fn openai_usage_leaves_openai_names_and_cacheless_usage_alone() {
+        let already = json!({"usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12,
+            "prompt_tokens_details": {"cached_tokens": 4}}});
+        let mut reply = already.clone();
+        assert!(!openai_usage(&mut reply));
+        assert_eq!(reply, already);
+
+        let no_cache =
+            json!({"usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}});
+        let mut reply = no_cache.clone();
+        assert!(!openai_usage(&mut reply));
+        assert_eq!(reply, no_cache);
+
+        let mut reply = json!({"id": "x"});
+        assert!(!openai_usage(&mut reply));
+        assert_eq!(reply, json!({"id": "x"}));
+
+        let mut reply = json!({"usage": {"prompt_tokens": 10, "cache_read_input_tokens": 4,
+            "prompt_tokens_details": {"cached_tokens": 4}}});
+        let same = reply.clone();
+        assert!(!openai_usage(&mut reply));
+        assert_eq!(reply, same);
+    }
+
+    #[test]
+    fn openai_usage_leaves_non_object_usage_and_bodies_alone() {
+        for mut reply in [
+            json!("text"),
+            json!([1, 2]),
+            json!({"usage": "n/a"}),
+            json!({"usage": null}),
+            json!({"usage": [1]}),
+        ] {
+            let same = reply.clone();
+            assert!(!openai_usage(&mut reply), "for {reply}");
+            assert_eq!(reply, same);
+        }
+    }
+
+    #[test]
+    fn openai_usage_keeps_every_other_usage_field_and_existing_details() {
+        let mut reply = json!({"usage": {
+            "prompt_tokens": 10,
+            "completion_tokens": 7,
+            "total_tokens": 17,
+            "prompt_cache_hit_tokens": 3,
+            "completion_tokens_details": {"reasoning_tokens": 5},
+            "prompt_tokens_details": {"audio_tokens": 1, "cached_tokens": 0},
+            "credit": 0.25
+        }});
+        assert!(openai_usage(&mut reply));
+        assert_eq!(reply["usage"]["prompt_tokens"], 10);
+        assert_eq!(reply["usage"]["completion_tokens"], 7);
+        assert_eq!(reply["usage"]["total_tokens"], 17);
+        assert_eq!(reply["usage"]["prompt_cache_hit_tokens"], 3);
+        assert_eq!(
+            reply["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            5
+        );
+        assert_eq!(reply["usage"]["credit"], 0.25);
+        assert_eq!(
+            reply["usage"]["prompt_tokens_details"],
+            json!({"audio_tokens": 1, "cached_tokens": 3})
+        );
+    }
+
+    #[test]
+    fn openai_usage_replaces_a_non_object_prompt_tokens_details_with_a_fresh_one() {
+        let mut reply = json!({"usage": {"prompt_tokens": 6, "num_cached_tokens": 2,
+            "prompt_tokens_details": "n/a"}});
+        assert!(openai_usage(&mut reply));
+        assert_eq!(
+            reply["usage"]["prompt_tokens_details"],
+            json!({"cached_tokens": 2})
+        );
+    }
+
+    #[test]
+    fn openai_usage_writes_cache_write_tokens_when_the_details_already_had_the_key() {
+        let mut reply = json!({"usage": {"prompt_tokens": 10,
+            "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+            "prompt_cache_hit_tokens": 4}});
+        assert!(openai_usage(&mut reply));
+        assert_eq!(
+            reply["usage"]["prompt_tokens_details"],
+            json!({"cached_tokens": 4, "cache_write_tokens": 0})
+        );
     }
 }

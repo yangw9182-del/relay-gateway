@@ -1871,7 +1871,15 @@ pub async fn relay_any(
                 picker::report_ok(&ctx.state, &ctxp, &picked, ms);
                 ctx.hist.record(&picked.gid, &ctxp.model, true);
                 ctx.hist.record_route(&ctxp.model, is_primary, true, ms);
-                let parsed_opt = serde_json::from_slice::<Value>(&body).ok();
+                let mut parsed_opt = serde_json::from_slice::<Value>(&body).ok();
+                // §4.279：DeepSeek / Moonshot / Mistral / Anthropic 名字报的缓存计数先按 OpenAI
+                // 的名字说一遍，账本与客户端（只读 prompt_tokens_details.cached_tokens）才看得见。
+                let mut usage_mended = false;
+                if chat::may_mend_usage(&body) {
+                    if let Some(v) = parsed_opt.as_mut() {
+                        usage_mended = chat::openai_usage(v);
+                    }
+                }
                 let (pt, ct, cached_t) = if let Some(parsed) = parsed_opt.as_ref() {
                     let pt = parsed.pointer("/usage/prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
                     let ct = parsed.pointer("/usage/completion_tokens").and_then(Value::as_u64).unwrap_or(0);
@@ -2033,7 +2041,12 @@ pub async fn relay_any(
                         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
                 }
 
-                let final_bytes = if wire == Wire::Chat && mask_map.is_none() && !rescued_antml && !bun_modified {
+                let final_bytes = if wire == Wire::Chat
+                    && mask_map.is_none()
+                    && !rescued_antml
+                    && !bun_modified
+                    && !usage_mended
+                {
                     body
                 } else if let Some(mut chat_val) = normalized_opt {
                     if let Some(m) = mask_map.as_ref() {
