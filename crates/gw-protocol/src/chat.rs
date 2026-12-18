@@ -10880,4 +10880,160 @@ mod tests {
         assert!(!call_ids(&mut empty));
         assert_eq!(empty, before);
     }
+
+    // ---- §4.361：shape_tools / whole_calls_repaired / unfenced_reply 细边界（null 参数占位、function 键存在、丢无名后下标重排、非字符串 arguments、多 choice 收尾、CRLF 围栏与 parts 忽略非文本） ----
+
+    #[test]
+    fn null_parameters_still_occupy_the_slot_and_mixed_tools_only_shape_the_unshaped() {
+        let mut p = json!({"tools": [
+            "not-a-tool",
+            null,
+            {"type": "web_search"},
+            {"type": "function", "function": {"name": "ok", "parameters": {}}},
+            {"name": "f", "parameters": null, "input_schema": {"b": 2}},
+            {"name": "g", "inputSchema": null, "input_schema": {"c": 3}}
+        ]});
+        assert!(shape_tools(&mut p));
+        assert_eq!(p["tools"][0], "not-a-tool");
+        assert_eq!(p["tools"][1], json!(null));
+        assert_eq!(p["tools"][2], json!({"type": "web_search"}));
+        assert_eq!(
+            p["tools"][3],
+            json!({"type": "function", "function": {"name": "ok", "parameters": {}}})
+        );
+        assert_eq!(p["tools"][4]["type"], "function");
+        assert_eq!(
+            p["tools"][4]["function"],
+            json!({"name": "f", "parameters": null})
+        );
+        assert!(p["tools"][4].get("parameters").is_none());
+        assert!(p["tools"][4].get("input_schema").is_none());
+        assert_eq!(p["tools"][5]["type"], "function");
+        assert_eq!(
+            p["tools"][5]["function"],
+            json!({"name": "g", "parameters": null})
+        );
+        assert!(p["tools"][5].get("inputSchema").is_none());
+        assert!(p["tools"][5].get("input_schema").is_none());
+        let before = serde_json::to_string(&p).unwrap();
+        assert!(!shape_tools(&mut p));
+        assert_eq!(serde_json::to_string(&p).unwrap(), before);
+    }
+
+    #[test]
+    fn an_existing_function_key_or_non_function_type_or_non_string_name_is_left_alone() {
+        for tool in [
+            json!({"name": "f", "function": null}),
+            json!({"name": "f", "function": {}}),
+            json!({"type": "custom", "name": "f"}),
+            json!({"type": 7, "name": "f"}),
+            json!({"name": 12}),
+        ] {
+            let mut p = json!({"tools": [tool.clone()]});
+            let before = p.clone();
+            assert!(!shape_tools(&mut p), "{tool}");
+            assert_eq!(p, before, "{tool}");
+        }
+    }
+
+    #[test]
+    fn dropping_nameless_calls_renumbers_the_remaining_ids_by_their_new_index() {
+        let mut reply = json!({"choices": [{"index": 0, "finish_reason": "function_call",
+        "message": {"role": "assistant", "content": null, "tool_calls": [
+            {"id": "call_gone", "type": "function", "function": {"name": "", "arguments": "{}"}},
+            {"id": "", "type": "function", "function": {"name": "first", "arguments": "{\"a\":1}"}},
+            {"type": "function", "function": {"name": "second", "arguments": "{}"}}
+        ]}}]});
+        assert!(whole_calls_repaired(&mut reply));
+        let calls = reply["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["id"], placed_call_id(0, 0, "first", "{\"a\":1}"));
+        assert_eq!(calls[1]["id"], placed_call_id(0, 1, "second", "{}"));
+        assert_eq!(reply["choices"][0]["finish_reason"], "function_call");
+        let before = serde_json::to_string(&reply).unwrap();
+        assert!(!whole_calls_repaired(&mut reply));
+        assert_eq!(serde_json::to_string(&reply).unwrap(), before);
+    }
+
+    #[test]
+    fn non_string_arguments_and_blank_ids_shape_the_id_hash_and_multi_choice_stops_independently() {
+        let mut reply = json!({"choices": [
+            {"index": 0, "finish_reason": "tool_calls",
+                "message": {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": " ", "type": "function", "function": {"name": "keep", "arguments": "{}"}},
+                    {"id": "", "type": "function", "function": {"name": "obj", "arguments": {"z": 1, "a": 2}}},
+                    {"type": "function", "function": {"name": "num", "arguments": 7}},
+                    {"id": "", "type": "function", "function": {"name": "nil", "arguments": null}}
+                ]}},
+            {"index": 1, "finish_reason": "tool_calls",
+                "message": {"role": "assistant", "content": null, "tool_calls": [
+                    null,
+                    {"id": "x", "type": "function", "function": {"name": "", "arguments": "{}"}}
+                ]}},
+            {"index": 2, "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "hm", "tool_calls": [
+                    {"id": "y", "type": "function", "function": {"name": "", "arguments": "{}"}}
+                ]}}
+        ]});
+        assert!(whole_calls_repaired(&mut reply));
+        let c0 = reply["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .unwrap();
+        assert_eq!(c0.len(), 4);
+        assert_eq!(c0[0]["id"], " ");
+        assert_eq!(
+            c0[1]["id"],
+            placed_call_id(0, 1, "obj", "{\"z\":1,\"a\":2}")
+        );
+        assert_eq!(c0[2]["id"], placed_call_id(0, 2, "num", "7"));
+        assert_eq!(c0[3]["id"], placed_call_id(0, 3, "nil", "{}"));
+        assert_eq!(reply["choices"][0]["finish_reason"], "tool_calls");
+        let c1 = &reply["choices"][1];
+        assert!(c1["message"].get("tool_calls").is_none());
+        assert_eq!(c1["finish_reason"], "stop");
+        let c2 = &reply["choices"][2];
+        assert!(c2["message"].get("tool_calls").is_none());
+        assert_eq!(c2["finish_reason"], "stop");
+    }
+
+    #[test]
+    fn unfence_handles_crlf_blank_tags_inner_backticks_and_non_json_fences() {
+        assert_eq!(
+            unfence("```json\r\n{\"a\":1}\r\n```").as_deref(),
+            Some("{\"a\":1}")
+        );
+        assert_eq!(
+            unfence("```\r\n{\"a\":\"```\"}\r\n```").as_deref(),
+            Some("{\"a\":\"```\"}")
+        );
+        assert_eq!(unfence("```json\nnull\n```").as_deref(), Some("null"));
+        assert_eq!(unfence("```json\n\n```"), None);
+        assert_eq!(unfence("``````"), None);
+        assert_eq!(unfence("```json\n{\"a\":1}\n````"), None);
+        assert_eq!(unfence(" ``` \n 1 \n ``` ").as_deref(), Some("1"));
+
+        let mut reply = json!({"choices": [
+            {"message": {"content": "plain", "tool_calls": []}},
+            {"message": {"content": [
+                {"type": "text", "text": 7},
+                "not-a-part",
+                {"type": "text", "text": "```json\n[1]\n```"},
+                {"type": "output_text", "text": "```json\n[2]\n```"}
+            ]}},
+            {"message": {"content": "```json\n{\"ok\":true}\n```"}}
+        ]});
+        assert!(unfenced_reply(&mut reply, true));
+        assert_eq!(reply["choices"][0]["message"]["content"], "plain");
+        assert_eq!(reply["choices"][1]["message"]["content"][2]["text"], "[1]");
+        assert_eq!(
+            reply["choices"][1]["message"]["content"][3]["text"],
+            "```json\n[2]\n```"
+        );
+        assert_eq!(reply["choices"][2]["message"]["content"], "{\"ok\":true}");
+        let before = serde_json::to_string(&reply).unwrap();
+        assert!(!unfenced_reply(&mut reply, true));
+        assert_eq!(serde_json::to_string(&reply).unwrap(), before);
+    }
 }
