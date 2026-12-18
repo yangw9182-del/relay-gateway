@@ -259,6 +259,20 @@ impl GeminiSynthId {
     }
 }
 
+/// §4.339：functionCall.args 转成 Chat 的 `function.arguments` 字符串，对齐上游
+/// `parseArgs(string(fc.Args))`（mag_ir.go L1030–1042，mag_gemini.go L421）：
+/// - `args` 缺失 → `{}`；
+/// - 对象（绝大多数真实请求）→ JSON 文本原样（本地经 serde 重排成无空格文本）；
+/// - 其它任何值（null / 字符串 / 数组 / 数字 / 布尔）→ 包成 `{"input": <该值的
+///   JSON 文本>}`，不丢信息（上游对非 `{` 开头的 raw 文本同样包一层）。
+fn gemini_call_args(fc: &Value) -> String {
+    match fc.get("args") {
+        None => "{}".into(),
+        Some(a) if a.is_object() => a.to_string(),
+        Some(a) => json!({"input": a.to_string()}).to_string(),
+    }
+}
+
 /// Gemini `generateContent` 请求体 → OpenAI Chat 请求体。
 pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value, String> {
     // §4.335：上游 `parseGemini` 开头 `body = geminiCamel(body)`（mag_gemini.go
@@ -470,10 +484,8 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
                         .entry(name.to_string())
                         .or_default()
                         .push_back(cid.clone());
-                    let args = fc
-                        .get("args")
-                        .map(|a| a.to_string())
-                        .unwrap_or_else(|| "{}".into());
+                    // §4.339：对齐上游 parseArgs（非对象值包成 {"input": ...}）。
+                    let args = gemini_call_args(fc);
                     tool_calls.push(json!({
                         "id": cid,
                         "type": "function",
@@ -5105,6 +5117,63 @@ mod tests {
                 chat.get("response_format").is_none(),
                 "mime {mt:?} gave {chat}"
             );
+        }
+    }
+
+    // ---- §4.339：functionCall.args 对齐上游 parseArgs（非对象包 {"input": ...}） ----
+
+    #[test]
+    fn function_call_object_and_missing_args_are_kept_like_before() {
+        let req = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "go"}]},
+                {"role": "model", "parts": [
+                    {"functionCall": {"id": "c1", "name": "f", "args": {"path": "a.rs", "n": 2}}},
+                    {"functionCall": {"id": "c2", "name": "g"}},
+                    {"functionCall": {"id": "c3", "name": "h", "args": {}}}
+                ]}
+            ]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        let args: Vec<&str> = chat["messages"][1]["tool_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["function"]["arguments"].as_str().unwrap())
+            .collect();
+        assert_eq!(args, vec![r#"{"path":"a.rs","n":2}"#, "{}", "{}"]);
+    }
+
+    #[test]
+    fn non_object_function_call_args_are_wrapped_as_input_like_parse_args() {
+        let req = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "go"}]},
+                {"role": "model", "parts": [
+                    {"functionCall": {"id": "c1", "name": "f", "args": null}},
+                    {"functionCall": {"id": "c2", "name": "f", "args": "foo"}},
+                    {"functionCall": {"id": "c3", "name": "f", "args": [1, 2]}},
+                    {"functionCall": {"id": "c4", "name": "f", "args": 42}},
+                    {"functionCall": {"id": "c5", "name": "f", "args": true}},
+                    {"functionCall": {"id": "c6", "name": "f", "args": "{\"q\":1}"}}
+                ]}
+            ]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        let calls = chat["messages"][1]["tool_calls"].as_array().unwrap();
+        let get = |i: usize| calls[i]["function"]["arguments"].as_str().unwrap();
+        assert_eq!(get(0), r#"{"input":"null"}"#);
+        assert_eq!(get(1), r#"{"input":"\"foo\""}"#);
+        assert_eq!(get(2), r#"{"input":"[1,2]"}"#);
+        assert_eq!(get(3), r#"{"input":"42"}"#);
+        assert_eq!(get(4), r#"{"input":"true"}"#);
+        // 字符串里恰好是对象文本：上游看的是 raw 文本（以引号开头），仍包一层。
+        assert_eq!(get(5), r#"{"input":"\"{\\\"q\\\":1}\""}"#);
+        // 参数值都仍是合法 JSON 对象（下游按 arguments 字符串解析不会炸）。
+        for c in calls {
+            let raw = c["function"]["arguments"].as_str().unwrap();
+            let v: Value = serde_json::from_str(raw).unwrap();
+            assert!(v.is_object(), "not an object: {raw}");
         }
     }
 }
