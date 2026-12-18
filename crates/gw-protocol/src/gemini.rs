@@ -125,7 +125,13 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
                     content_parts.push(json!({"type": "text", "text": text}));
                 } else if let Some(fc) = p.get("functionCall").or_else(|| p.get("function_call")) {
                     let name = fc.get("name").and_then(Value::as_str).unwrap_or("");
-                    let cid = make_id("call", name);
+                    // §4.322：调用方显式给出的 id 原样保留，供后续 functionResponse 对上；无 id 仍走 make_id
+                    let cid = fc
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| make_id("call", name));
                     pending_calls
                         .entry(name.to_string())
                         .or_default()
@@ -144,10 +150,25 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
                     .or_else(|| p.get("function_response"))
                 {
                     let name = fr.get("name").and_then(Value::as_str).unwrap_or("");
-                    let cid = pending_calls
-                        .get_mut(name)
-                        .and_then(|q| q.pop_front())
-                        .unwrap_or_else(|| make_id("call", name));
+                    // §4.322：响应带显式 id 时按 id 回配并从队列摘掉，否则沿用按 name 的 FIFO
+                    let cid = match fr
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(id) => {
+                            if let Some(q) = pending_calls.get_mut(name) {
+                                if let Some(pos) = q.iter().position(|x| x == id) {
+                                    q.remove(pos);
+                                }
+                            }
+                            id.to_string()
+                        }
+                        None => pending_calls
+                            .get_mut(name)
+                            .and_then(|q| q.pop_front())
+                            .unwrap_or_else(|| make_id("call", name)),
+                    };
                     let resp_str = fr
                         .get("response")
                         .map(|r| match r {
@@ -2905,5 +2926,84 @@ mod tests {
             json!([{"text": "end"}])
         );
         assert_eq!(events[3]["candidates"][0]["finishReason"], "STOP");
+    }
+
+    // ---- §4.322：functionCall / functionResponse 显式 id 保留与配对 ----
+
+    #[test]
+    fn explicit_call_id_is_kept_and_matched_by_an_idless_response() {
+        let req = json!({
+            "contents": [
+                {"role": "model", "parts": [{"functionCall": {"id": "call_462432", "name": "view_file", "args": {"path": "a.rs"}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "view_file", "response": {"output": "ok"}}}]}
+            ]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["messages"][0]["role"], "assistant");
+        assert_eq!(chat["messages"][0]["tool_calls"][0]["id"], "call_462432");
+        assert_eq!(chat["messages"][1]["role"], "tool");
+        assert_eq!(chat["messages"][1]["tool_call_id"], "call_462432");
+    }
+
+    #[test]
+    fn an_explicit_response_id_is_used_as_given() {
+        let req = json!({
+            "contents": [
+                {"role": "model", "parts": [{"functionCall": {"id": "c1", "name": "a"}}]},
+                {"role": "user", "parts": [{"functionResponse": {"id": "c1", "name": "a", "response": {"ok": true}}}]}
+            ]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["messages"][0]["tool_calls"][0]["id"], "c1");
+        assert_eq!(chat["messages"][1]["tool_call_id"], "c1");
+    }
+
+    #[test]
+    fn an_explicit_response_id_is_not_replaced_by_name_fifo() {
+        let req = json!({
+            "contents": [
+                {"role": "model", "parts": [
+                    {"functionCall": {"id": "c1", "name": "f"}},
+                    {"functionCall": {"id": "c2", "name": "f"}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"id": "c2", "name": "f", "response": {"n": 2}}},
+                    {"functionResponse": {"name": "f", "response": {"n": 1}}}
+                ]}
+            ]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["messages"][0]["tool_calls"][0]["id"], "c1");
+        assert_eq!(chat["messages"][0]["tool_calls"][1]["id"], "c2");
+        assert_eq!(chat["messages"][1]["tool_call_id"], "c2");
+        assert_eq!(chat["messages"][2]["tool_call_id"], "c1");
+    }
+
+    #[test]
+    fn two_idless_calls_of_one_name_pair_in_order() {
+        let req = json!({
+            "contents": [
+                {"role": "model", "parts": [
+                    {"functionCall": {"name": "f"}},
+                    {"functionCall": {"name": "f"}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"name": "f", "response": {"n": 1}}},
+                    {"functionResponse": {"name": "f", "response": {"n": 2}}}
+                ]}
+            ]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        let first = chat["messages"][0]["tool_calls"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let second = chat["messages"][0]["tool_calls"][1]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(first, second);
+        assert_eq!(chat["messages"][1]["tool_call_id"], first);
+        assert_eq!(chat["messages"][2]["tool_call_id"], second);
     }
 }
