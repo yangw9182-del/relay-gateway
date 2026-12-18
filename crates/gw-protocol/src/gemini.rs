@@ -613,6 +613,36 @@ impl GeminiStreamEncoder {
     /// `\r\n` 去掉（`trim`），其余发成 `{"text": …}` part。开头确定不是标签时，攒着的
     /// 原文（含前导空白，不 trim）原样发成 text part，并且从此不再找标签（`past`）。
     fn text(&mut self, s_in: &str, out: &mut Vec<Bytes>) {
+        self.text_as(s_in, out, false);
+    }
+
+    /// §4.313：一段被上游标成思考的增量（`delta.extra_content.google.thought == true`），
+    /// 移植上游 `mag_chat.go` L1612–1640 的 `markedThought`：AI Studio 的 OpenAI 兼容 API
+    /// 会把标注过的思考仍包在 `<thought>` 标签里、但只标带开标签的那一块——「`<thought>…`
+    /// 被标，`</thought>接下来我将调用 probe` 不被标」(#2098)。标签按 `text` 的读法读，
+    /// 闭标签落在未标块里、从答案里去掉；被标块若可能不是任何标签的开头，整块直接算思考。
+    fn marked_thought(&mut self, s: &str, out: &mut Vec<Bytes>) {
+        if s.is_empty() {
+            return;
+        }
+        let mut tagged = self.thought || !self.lead.is_empty();
+        if !tagged && !self.past {
+            let lead = trim_lead_space(s);
+            tagged = lead.is_empty()
+                || THOUGHT_TAGS
+                    .iter()
+                    .any(|(open, _)| lead.starts_with(open) || open.starts_with(lead));
+        }
+        if !tagged {
+            self.emit_thought(s, out);
+            return;
+        }
+        self.text_as(s, out, true);
+    }
+
+    /// `text` 的实现；`as_thought` 为真时把这次 text 会发成正文的帧改发成思考帧
+    /// （上游 `markedThought` 里把 `KText` 事件改 `KThink` 的包装）。
+    fn text_as(&mut self, s_in: &str, out: &mut Vec<Bytes>, as_thought: bool) {
         let mut s: String = s_in.to_string();
         if !self.past && !self.thought {
             self.lead.push_str(&s);
@@ -630,7 +660,11 @@ impl GeminiStreamEncoder {
             let Some((open, close)) = found else {
                 self.past = true;
                 let raw = std::mem::take(&mut self.lead);
-                self.emit_text(&raw, out);
+                if as_thought {
+                    self.emit_thought(&raw, out);
+                } else {
+                    self.emit_text(&raw, out);
+                }
                 return;
             };
             let rest = trim_lead_space(&self.lead);
@@ -669,7 +703,11 @@ impl GeminiStreamEncoder {
             s = t;
         }
         if !s.is_empty() {
-            self.emit_text(&s, out);
+            if as_thought {
+                self.emit_thought(&s, out);
+            } else {
+                self.emit_text(&s, out);
+            }
         }
     }
 
@@ -758,7 +796,20 @@ impl StreamEncoder for GeminiStreamEncoder {
                 self.past = true;
             }
         }
-        if let Some(txt) = delta.get("content").and_then(Value::as_str) {
+        // §4.313：`delta.extra_content.google.thought == true` 的块是被上游标成思考的
+        // （上游 decode L1752–1756）；否则才是普通正文。
+        let marked = delta
+            .get("extra_content")
+            .and_then(|e| e.get("google"))
+            .and_then(|g| g.get("thought"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        let content = delta.get("content").and_then(Value::as_str);
+        if marked {
+            if let Some(txt) = content {
+                self.marked_thought(txt, &mut out);
+            }
+        } else if let Some(txt) = content {
             if !txt.is_empty() {
                 self.text(txt, &mut out);
             }
@@ -1612,5 +1663,100 @@ mod tests {
         });
         let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
         assert_eq!(chat["messages"][0]["content"], "[attachment video/mp4]");
+    }
+
+    // ---- §4.313：`delta.extra_content.google.thought` 标记的思考块（上游 markedThought） ----
+
+    #[test]
+    fn a_marked_thought_chunk_goes_out_as_a_thought_frame() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"weighing it\",\"extra_content\":{\"google\":{\"thought\":true}}}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "weighing it"}])
+        );
+        assert_eq!(
+            events[1]["candidates"][0]["content"]["parts"],
+            json!([{"text": "Hi"}])
+        );
+    }
+
+    #[test]
+    fn a_marked_opening_tag_and_its_unmarked_close_leave_the_answer_as_text() {
+        // 上游 #2098：AI Studio 只标带开标签的那一块，闭标签落在未标块里。
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"<thought>plan\",\"extra_content\":{\"google\":{\"thought\":true}}}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"</thought>call probe next\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "plan"}])
+        );
+        assert_eq!(
+            events[1]["candidates"][0]["content"]["parts"],
+            json!([{"text": "call probe next"}])
+        );
+    }
+
+    #[test]
+    fn a_marked_thought_after_the_answer_began_is_still_a_thought_frame() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"<thought>not a tag now\",\"extra_content\":{\"google\":{\"thought\":true}}}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"text": "Hello"}])
+        );
+        assert_eq!(
+            events[1]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "<thought>not a tag now"}])
+        );
+    }
+
+    #[test]
+    fn a_marked_half_tag_at_the_start_waits_for_the_next_chunk() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"<thi\",\"extra_content\":{\"google\":{\"thought\":true}}}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"nk>secret</think>Hi\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "secret"}])
+        );
+        assert_eq!(
+            events[1]["candidates"][0]["content"]["parts"],
+            json!([{"text": "Hi"}])
+        );
     }
 }
