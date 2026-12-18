@@ -135,8 +135,92 @@ fn gemini_json_schema(v: &Value) -> Value {
     }
 }
 
+/// §4.335：上游 `geminiCamel`（mag_gemini.go L198–269）里「调用方自己的值」的键：
+/// 这些值里的键是用户数据（工具参数、工具返回、JSON Schema、标签），不转。
+fn gemini_own_key(k: &str) -> bool {
+    matches!(
+        k,
+        "args"
+            | "response"
+            | "parameters"
+            | "parametersJsonSchema"
+            | "responseSchema"
+            | "responseJsonSchema"
+            | "labels"
+    )
+}
+
+/// §4.335：上游 `snakeToCamel`（mag_gemini.go L261–269）：按 `_` 切开，后续每段
+/// 首字符（非空段）改成大写再拼回去；空段原样保留，所以尾随 `_` 会掉。
+fn snake_to_camel_key(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for (i, part) in s.split('_').enumerate() {
+        if i == 0 {
+            out.push_str(part);
+        } else if let Some(first) = part.chars().next() {
+            out.extend(first.to_uppercase());
+            out.push_str(&part[first.len_utf8()..]);
+        }
+    }
+    out
+}
+
+/// §4.335：上游 `camelKeys`（mag_gemini.go L232–259）：递归把对象键里的 snake_case
+/// 拼法转成 camelCase，数组逐项递归；`geminiOwn` 键的值不递归。两种拼法同时
+/// 出现时保留 camelCase 的值（上游 `if _, both := t[nk]; !both`），只丢掉 snake
+/// 那个键。
+fn camel_keys(v: &Value, changed: &mut bool) -> Value {
+    match v {
+        Value::Array(a) => Value::Array(a.iter().map(|x| camel_keys(x, changed)).collect()),
+        Value::Object(m) => {
+            let mut out = Map::new();
+            for (k, val) in m {
+                let nk = if k.contains('_') {
+                    snake_to_camel_key(k)
+                } else {
+                    k.clone()
+                };
+                let val = if gemini_own_key(&nk) {
+                    val.clone()
+                } else {
+                    camel_keys(val, changed)
+                };
+                if nk == *k {
+                    out.insert(k.clone(), val);
+                    continue;
+                }
+                *changed = true;
+                // camelCase 版本已经在原对象里（或先前的 snake 键已占了位）：
+                // 保留 camelCase 的值，这个 snake 键丢弃。
+                if m.contains_key(&nk) || out.contains_key(&nk) {
+                    continue;
+                }
+                out.insert(nk, val);
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+/// §4.335：整请求的 `geminiCamel`：凡是把某个带下划线的键改了拼法，就返回重写
+/// 后的请求体；一个键都没改（或根本没有下划线键）时返回 `None`，调用方沿用原
+/// 请求体，旧路径逐字节不变。
+fn gemini_camel(body: &Value) -> Option<Value> {
+    let mut changed = false;
+    let v = camel_keys(body, &mut changed);
+    changed.then_some(v)
+}
+
 /// Gemini `generateContent` 请求体 → OpenAI Chat 请求体。
 pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value, String> {
+    // §4.335：上游 `parseGemini` 开头 `body = geminiCamel(body)`（mag_gemini.go
+    // L284）：Google 的 proto JSON 两种拼法都收，客户端（agy、Python SDK 裸调）
+    // 会发 `inline_data` / `generation_config` / `tool_config` / `function_call`
+    // 这些 snake_case 键。这里先做同样的键改写，之后的解析只认 camelCase；没有
+    // 下划线键的请求沿用原体，旧路径一个字节不动。
+    let camel = gemini_camel(body);
+    let body = camel.as_ref().unwrap_or(body);
     let Some(src) = body.as_object() else {
         return Err("请求体必须是 JSON 对象".into());
     };
@@ -4562,5 +4646,100 @@ mod tests {
             assert_eq!(msgs.len(), 1, "{chat}");
             assert_eq!(msgs[0]["role"], "user");
         }
+    }
+
+    // ---- §4.335：geminiCamel —— 请求里 snake_case 的键转成 camelCase（上游 geminiCamel） ----
+
+    #[test]
+    fn snake_case_request_keys_are_spelled_camel_case() {
+        let req = json!({
+            "system_instruction": "Be brief.",
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generation_config": {
+                "max_output_tokens": 77,
+                "top_p": 0.9,
+                "stop_sequences": ["END"],
+                "thinking_config": {"thinking_budget": 8000},
+                "response_mime_type": "application/json",
+                "response_schema": {"type": "object", "properties": {"user_name": {"type": "string"}}}
+            },
+            "tools": [{"function_declarations": [{
+                "name": "lookup",
+                "parameters_json_schema": {"type": "object", "properties": {"user_id": {"type": "string"}}}
+            }]}],
+            "tool_config": {"function_calling_config": {"mode": "ANY", "allowed_function_names": ["lookup"]}}
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(
+            chat["messages"][0],
+            json!({"role": "system", "content": "Be brief."})
+        );
+        assert_eq!(chat["max_tokens"], 77);
+        assert_eq!(chat["top_p"], 0.9);
+        assert_eq!(chat["stop"], json!(["END"]));
+        assert_eq!(chat["reasoning_effort"], "medium");
+        assert_eq!(chat["response_format"]["type"], "json_schema");
+        assert_eq!(
+            chat["response_format"]["json_schema"]["schema"]["properties"]["user_name"],
+            json!({"type": "string"})
+        );
+        assert_eq!(chat["tools"][0]["function"]["name"], "lookup");
+        assert_eq!(
+            chat["tools"][0]["function"]["parameters"]["properties"]["user_id"],
+            json!({"type": "string"})
+        );
+        assert_eq!(chat["tool_choice"], "name:lookup");
+
+        let multi = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generation_config": {"candidate_count": 2}
+        });
+        assert!(request_to_chat(&multi, "gemini-2.5-flash", false).is_err());
+    }
+
+    #[test]
+    fn camel_case_keys_win_when_both_spellings_are_sent() {
+        let snake_first = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generation_config": {"max_output_tokens": 10, "maxOutputTokens": 20}
+        });
+        let chat = request_to_chat(&snake_first, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["max_tokens"], 20);
+
+        let camel_first = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generation_config": {"maxOutputTokens": 30, "max_output_tokens": 40}
+        });
+        let chat = request_to_chat(&camel_first, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["max_tokens"], 30);
+    }
+
+    #[test]
+    fn own_valued_fields_keep_their_snake_case_keys() {
+        let req = json!({
+            "contents": [
+                {"role": "model", "parts": [{"function_call": {"name": "lookup", "args": {"user_id": 7}}}]},
+                {"role": "user", "parts": [{"function_response": {
+                    "name": "lookup",
+                    "response": {"user_name": "ada", "nested_key": {"inner_one": 1}}
+                }}]}
+            ],
+            "tools": [{"function_declarations": [{
+                "name": "lookup",
+                "parameters": {"type": "object", "properties": {"user_id": {"type": "string"}}}
+            }]}]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        let calls = chat["messages"][0]["tool_calls"].as_array().unwrap();
+        assert_eq!(calls[0]["function"]["name"], "lookup");
+        assert_eq!(calls[0]["function"]["arguments"], "{\"user_id\":7}");
+        assert_eq!(chat["messages"][1]["role"], "tool");
+        let content = chat["messages"][1]["content"].as_str().unwrap_or("");
+        assert!(content.contains("user_name"), "{content}");
+        assert!(content.contains("inner_one"), "{content}");
+        assert_eq!(
+            chat["tools"][0]["function"]["parameters"]["properties"]["user_id"],
+            json!({"type": "string"})
+        );
     }
 }
