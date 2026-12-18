@@ -350,6 +350,39 @@ fn delta_thinking(delta: &Value) -> &str {
     ""
 }
 
+/// §4.319：流式 choice 的 `index` 读法（上游 `mag_chat.go` L1863–1887 `chatChoiceIndex`）：
+/// 缺、null、畸形（非数字字符串、负数、非整数、bool/数组/对象）都返回 `None`——这块不
+/// 说明自己属于哪个 choice，既不能锁定也不能拒绝；数字 `1.0` 与 `1` 是同一个 choice，
+/// 字符串 `"0"` 与数字 `0` 也是同一个（字符串按 JSON 数字再解一次）。返回规范化的十进制串。
+fn chat_choice_index(raw: Option<&Value>) -> Option<String> {
+    let parsed: Value;
+    let raw = match raw? {
+        Value::String(s) => {
+            parsed = serde_json::from_str::<Value>(s).ok()?;
+            &parsed
+        }
+        other => other,
+    };
+    let Value::Number(num) = raw else {
+        return None;
+    };
+    let i = if let Some(i) = num.as_i64() {
+        i
+    } else if let Some(u) = num.as_u64() {
+        i64::try_from(u).ok()?
+    } else {
+        let f = num.as_f64()?;
+        if f < 0.0 || f.fract() != 0.0 || f > i64::MAX as f64 {
+            return None;
+        }
+        f as i64
+    };
+    if i < 0 {
+        return None;
+    }
+    Some(i.to_string())
+}
+
 /// §4.314：流式 `delta.content` 是 typed parts 数组时的读法（上游 `mag_chattidy.go`
 /// L640–678 的 `partsText`）：`type: "text"` 的 `text` 拼成正文；`type: "thinking"`
 /// 的 `thinking`（字符串，或 Mistral 式的 `[{"text": …}]` 数组）拼成思考。返回
@@ -623,6 +656,9 @@ pub struct GeminiStreamEncoder {
     /// §4.316：已经给客户端发过至少一帧（流结束却没见 finish_reason / `[DONE]` 时
     /// 是否补发 final 块据此判断，空流不补）。
     sent: bool,
+    /// §4.319：已锁定的 choice index（上游 `chatDecoder.choice`）：这一流里第一个可读的
+    /// `index`；之后其它 index 的 choice 跳过，缺/畸形 index 的块不锁也不拒。
+    choice: Option<String>,
 }
 
 impl GeminiStreamEncoder {
@@ -642,6 +678,7 @@ impl GeminiStreamEncoder {
             past: false,
             trim: false,
             sent: false,
+            choice: None,
         }
     }
 
@@ -845,99 +882,112 @@ impl StreamEncoder for GeminiStreamEncoder {
                 self.tt = n;
             }
         }
-        let Some(c0) = first_choice(&v) else {
+        let Some(choices) = v.get("choices").and_then(Value::as_array) else {
             return out;
         };
-        let delta = c0.get("delta").unwrap_or(&Value::Null);
-        // §4.307：流式思考逐块发成带 `thought: true` 的 part（与正文 text 同口径），
-        // final 块只带 tools 与 finishReason，不重复累积思考。
-        // §4.314：`delta.content` 是 typed parts 数组时（上游 decode L1736–1742 的
-        // `partsText`），`type:"thinking"` 的部分并进思考、`type:"text"` 的部分当正文；
-        // 字符串 / null / 缺 content 照旧走 `as_str()`，一个字节不变。
-        let mut think = delta_thinking(delta).to_string();
-        let raw_content = delta.get("content");
-        let parts = raw_content.and_then(parts_text);
-        let content: Option<&str> = match &parts {
-            Some((text, think_part)) => {
-                think.push_str(think_part);
-                Some(text.as_str())
-            }
-            None => raw_content.and_then(Value::as_str),
-        };
-        if !think.is_empty() {
-            self.emit_thought(&think, &mut out);
-            // §4.311：有自己思考字段的回复不再把正文当标签读（上游 decode L1745–1750）。
-            if !self.thought && self.lead.is_empty() {
-                self.past = true;
-            }
-        }
-        // §4.313：`delta.extra_content.google.thought == true` 的块是被上游标成思考的
-        // （上游 decode L1752–1756）；否则才是普通正文。
-        let marked = delta
-            .get("extra_content")
-            .and_then(|e| e.get("google"))
-            .and_then(|g| g.get("thought"))
-            .and_then(Value::as_bool)
-            == Some(true);
-        if marked {
-            if let Some(txt) = content {
-                self.marked_thought(txt, &mut out);
-            }
-        } else if let Some(txt) = content {
-            if !txt.is_empty() {
-                self.text(txt, &mut out);
-            }
-        }
-        if let Some(Value::Array(tcs)) = delta.get("tool_calls") {
-            if !tcs.is_empty() {
-                self.end(&mut out);
-            }
-            for tc in tcs {
-                let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                let id = tc.get("id").and_then(Value::as_str).unwrap_or("");
-                let name = tc.pointer("/function/name").and_then(Value::as_str);
-                let arg = tc.pointer("/function/arguments").and_then(Value::as_str);
-                // §4.318：一个分片带的 id 和该 index 正在攒的那条一样、或者没带 id，
-                // 接着攒；带了不同的 id 就是同一 index 上的下一条调用（上游 `toolCall`：
-                // "a new id or a new index starts the next one"）。以前同一 index 换了 id
-                // 也会被并进上一条，两条调用的参数拼成一串坏 JSON。
-                let calls = self.tools.entry(idx).or_default();
-                let continues = match calls.last() {
-                    Some(cur) => id.is_empty() || id == cur.id,
-                    None => false,
-                };
-                if continues {
-                    let cur = calls.last_mut().expect("non-empty");
-                    if let Some(nm) = name {
-                        if !nm.is_empty() {
-                            cur.name = nm.to_string();
-                        }
-                    }
-                    if let Some(a) = arg {
-                        cur.args.push_str(a);
-                    }
-                } else {
-                    let mut cur = GToolAcc {
-                        id: id.to_string(),
-                        ..GToolAcc::default()
-                    };
-                    if let Some(nm) = name {
-                        if !nm.is_empty() {
-                            cur.name = nm.to_string();
-                        }
-                    }
-                    if let Some(a) = arg {
-                        cur.args.push_str(a);
-                    }
-                    calls.push(cur);
+        // §4.319：上游 `decode`（`mag_chat.go` L1714–1725）——一次翻译只有一个回复：
+        // 锁定这一流里第一个可读的 choice `index`，其它 index 的 choice 跳过。缺、null、
+        // 畸形的 index 不说明这块属于哪个 choice，既不能锁定也不能拒绝（照样处理）；
+        // 单 choice 流（index 0 或没有 index）逐字节不变。
+        for c0 in choices {
+            if let Some(index) = chat_choice_index(c0.get("index")) {
+                match &self.choice {
+                    Some(locked) if *locked != index => continue,
+                    Some(_) => {}
+                    None => self.choice = Some(index),
                 }
             }
-        }
-        if let Some(fr) = c0.get("finish_reason").and_then(Value::as_str) {
-            if !fr.is_empty() {
-                self.end(&mut out);
-                self.finish_reason = Some(fr.to_string());
-                self.flush_final(&mut out);
+            let delta = c0.get("delta").unwrap_or(&Value::Null);
+            // §4.307：流式思考逐块发成带 `thought: true` 的 part（与正文 text 同口径），
+            // final 块只带 tools 与 finishReason，不重复累积思考。
+            // §4.314：`delta.content` 是 typed parts 数组时（上游 decode L1736–1742 的
+            // `partsText`），`type:"thinking"` 的部分并进思考、`type:"text"` 的部分当正文；
+            // 字符串 / null / 缺 content 照旧走 `as_str()`，一个字节不变。
+            let mut think = delta_thinking(delta).to_string();
+            let raw_content = delta.get("content");
+            let parts = raw_content.and_then(parts_text);
+            let content: Option<&str> = match &parts {
+                Some((text, think_part)) => {
+                    think.push_str(think_part);
+                    Some(text.as_str())
+                }
+                None => raw_content.and_then(Value::as_str),
+            };
+            if !think.is_empty() {
+                self.emit_thought(&think, &mut out);
+                // §4.311：有自己思考字段的回复不再把正文当标签读（上游 decode L1745–1750）。
+                if !self.thought && self.lead.is_empty() {
+                    self.past = true;
+                }
+            }
+            // §4.313：`delta.extra_content.google.thought == true` 的块是被上游标成思考的
+            // （上游 decode L1752–1756）；否则才是普通正文。
+            let marked = delta
+                .get("extra_content")
+                .and_then(|e| e.get("google"))
+                .and_then(|g| g.get("thought"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            if marked {
+                if let Some(txt) = content {
+                    self.marked_thought(txt, &mut out);
+                }
+            } else if let Some(txt) = content {
+                if !txt.is_empty() {
+                    self.text(txt, &mut out);
+                }
+            }
+            if let Some(Value::Array(tcs)) = delta.get("tool_calls") {
+                if !tcs.is_empty() {
+                    self.end(&mut out);
+                }
+                for tc in tcs {
+                    let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let id = tc.get("id").and_then(Value::as_str).unwrap_or("");
+                    let name = tc.pointer("/function/name").and_then(Value::as_str);
+                    let arg = tc.pointer("/function/arguments").and_then(Value::as_str);
+                    // §4.318：一个分片带的 id 和该 index 正在攒的那条一样、或者没带 id，
+                    // 接着攒；带了不同的 id 就是同一 index 上的下一条调用（上游 `toolCall`：
+                    // "a new id or a new index starts the next one"）。以前同一 index 换了 id
+                    // 也会被并进上一条，两条调用的参数拼成一串坏 JSON。
+                    let calls = self.tools.entry(idx).or_default();
+                    let continues = match calls.last() {
+                        Some(cur) => id.is_empty() || id == cur.id,
+                        None => false,
+                    };
+                    if continues {
+                        let cur = calls.last_mut().expect("non-empty");
+                        if let Some(nm) = name {
+                            if !nm.is_empty() {
+                                cur.name = nm.to_string();
+                            }
+                        }
+                        if let Some(a) = arg {
+                            cur.args.push_str(a);
+                        }
+                    } else {
+                        let mut cur = GToolAcc {
+                            id: id.to_string(),
+                            ..GToolAcc::default()
+                        };
+                        if let Some(nm) = name {
+                            if !nm.is_empty() {
+                                cur.name = nm.to_string();
+                            }
+                        }
+                        if let Some(a) = arg {
+                            cur.args.push_str(a);
+                        }
+                        calls.push(cur);
+                    }
+                }
+            }
+            if let Some(fr) = c0.get("finish_reason").and_then(Value::as_str) {
+                if !fr.is_empty() {
+                    self.end(&mut out);
+                    self.finish_reason = Some(fr.to_string());
+                    self.flush_final(&mut out);
+                }
             }
         }
         if !out.is_empty() {
@@ -2518,5 +2568,87 @@ mod tests {
             parts[2]["functionCall"],
             json!({"name": "c", "args": {"k": 3}})
         );
+    }
+
+    // ---- §4.319：流式 choice index 锁定（上游 decode L1714–1725 / chatChoiceIndex） ----
+
+    #[test]
+    fn stream_locks_onto_the_first_readable_choice_index() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let (events, end) = frames(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"other\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"!\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":1,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        // index 1 的正文与 finish_reason 都被跳过；final 只在 index 0 那一块发一次。
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert!(end.is_empty(), "{end:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"text": "Hi"}])
+        );
+        assert_eq!(
+            events[1]["candidates"][0]["content"]["parts"],
+            json!([{"text": "!"}])
+        );
+        assert_eq!(events[2]["candidates"][0]["finishReason"], "STOP");
+    }
+
+    #[test]
+    fn a_missing_or_malformed_index_neither_selects_nor_rejects_a_choice() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let (events, end) = frames(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"index\":null,\"delta\":{\"content\":\"A\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":\"x\",\"delta\":{\"content\":\"B\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"C\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":-1,\"delta\":{\"content\":\"D\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":true,\"delta\":{\"content\":\"E\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"F\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"skip\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+            ),
+        );
+        // null / 非数字串 / 缺 / 负 / bool 都读不出 index：不锁定也不拒绝，照样产出；
+        // 直到 index 0 才锁定，随后 index 1 被跳过。
+        assert_eq!(events.len(), 7, "{events:?}");
+        assert!(end.is_empty(), "{end:?}");
+        for (k, t) in ["A", "B", "C", "D", "E", "F"].iter().enumerate() {
+            assert_eq!(
+                events[k]["candidates"][0]["content"]["parts"],
+                json!([{"text": t}]),
+                "frame {k}"
+            );
+        }
+        assert_eq!(events[6]["candidates"][0]["finishReason"], "STOP");
+    }
+
+    #[test]
+    fn a_numeric_string_index_locks_like_the_number() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let (events, end) = frames(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"index\":\"0\",\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"skip\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":\"1.0\",\"delta\":{\"content\":\"skip\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+            ),
+        );
+        // 字符串 "0" 锁成 0；1 与 "1.0" 都规范成 1，被跳过。
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(end.is_empty(), "{end:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"text": "Hi"}])
+        );
+        assert_eq!(events[1]["candidates"][0]["finishReason"], "STOP");
     }
 }
