@@ -50045,6 +50045,119 @@ let Some(src) = body.as_object() else {
 5. **未移植**（同 §4.331.8 / §4.332.8 / §4.333.8 / §4.334.8）：google 原生工具、响应侧 `functionCall.id` / `thoughtSignature`、§4.327.4 的系统提示词 JSON 追加。
 6. **接续候选**：(a) `geminiCamel` 与 `request_to_chat` 的整请求端到端回归（`inline_data` 图片走 camel 后的 `inlineData` 路径、`response_turn` 分段、`function_call` 带 `id` 与 `function_response` 的配对、`generation_config.thinking_config.thinking_level`）；(b) `gemini_text` / `unwrap_function_response` 在 camel 后的字段名一致性核对；(c) `snake_to_camel_key` 边界纯测（`a__b`、尾随 `_`、前导 `_`）；(d) google 原生工具（仍需先定 `chat.rs` 托管工具口径）；(e) 响应侧 `functionCall.id` / `thoughtSignature`（不移植）。
 
+### 4.336 Gemini 请求侧：无 id 的 functionCall / functionResponse 使用确定性序号 id（gemini::GeminiSynthId，上游 `nextSynthID`）
+
+#### 4.336.1 本轮范围与依据
+
+§4.335.8 接续之前发现的新候选：上游 `parseGemini`（`mag_gemini.go` L341–375）给没有 `id` 的 functionCall 合成**确定性**的序号 id（`call_g_1`、`call_g_2`……），并跳过请求 `contents` 里已经显式出现过的 id，使同一段历史在后续轮次重放时翻译出的前缀逐字节一致（上游注释原文）：
+
+```go
+// function results carry the call's id when the client kept it; older
+// clients send only the name, matched to the first call of that name
+// still unanswered, as Gemini lists a turn's responses in its calls'
+// order (two calls of one function each get their own answer), else to
+// the latest call of that name.
+//
+// Id-less calls get deterministic per-request ordinal IDs (call_g_1,
+// call_g_2, …) skipping any explicit IDs in g.Contents, so replaying the
+// same history on later turns produces byte-identical translated prefixes
+// for upstream prompt caching and agy-tui continuation (#10257).
+var usedIDs map[string]bool
+synthSeq := 0
+nextSynthID := func() string {
+	if usedIDs == nil {
+		usedIDs = map[string]bool{}
+		for _, c := range g.Contents {
+			for _, p := range c.Parts {
+				if p.FunctionCall != nil && p.FunctionCall.ID != "" {
+					usedIDs[p.FunctionCall.ID] = true
+				}
+				if p.FunctionResponse != nil && p.FunctionResponse.ID != "" {
+					usedIDs[p.FunctionResponse.ID] = true
+				}
+			}
+		}
+	}
+	for {
+		synthSeq++
+		cand := "call_g_" + strconv.Itoa(synthSeq)
+		if !usedIDs[cand] {
+			usedIDs[cand] = true
+			return cand
+		}
+	}
+}
+```
+
+调用点（L412–419）：`id := fc.ID; if id == "" { id = nextSynthID() }`。上游测试文件 `gemini_call_id_stable_test.go`（5878 B，本轮新拉，已缓存 `mag_gemini_call_id_stable_test.go`）两个用例：`TestGeminiIdlessCallIDsDeterministicPrefix`（两轮前缀 `call_g_1` / `res:call_g_1` / `call_g_2` / `call_g_3` / `res:call_g_2` / `res:call_g_3`，且 Chat 的合成图片 user 消息 `[From the result of read_file (tool call call_g_1):]` 一致）与 `TestGeminiIdlessCallIDsSkipExplicitCollisions`（`call_g_1`、`call_g_3` 显式出现 → 无 id 调用拿 `call_g_2` / `call_g_4`）。
+
+本地 §4.336 之前（§4.322 引入显式 id 保留后）：`functionCall` 没有 `id` 时走 `make_id("call", name)`（`chat.rs` L242：`DefaultHasher` + `SystemTime::now()` 纳秒低 16 位），**每次请求都不一样**；没有可配对调用的孤立 `functionResponse` 同样走 `make_id`。于是同一段历史每翻译一次（每一轮请求，或同一请求重试）无 id 调用的 `tool_calls[].id` 与 `tool_call_id` 都在变：上游提示词缓存的前缀对不上，agy-tui 续写也拿不到稳定前缀。
+
+#### 4.336.2 规则表
+
+新增私有结构（`gemini.rs` L214–261，`request_to_chat` 之前）：
+
+- `struct GeminiSynthId { used: BTreeSet<String>, seq: usize }`；
+- `GeminiSynthId::new(contents: &[Value])`：扫描**全部** `contents` 的 `parts`，对每个 part 的 `functionCall` / `function_call` / `functionResponse` / `function_response` 四个键（兼容 camel 与 snake 两种拼法——§4.335 的 `gemini_camel` 之后只剩 camel，但 `new` 直接看改写后的 body，保留 `or_else` 无害）取 `id` 为非空字符串的插入 `used`；
+- `GeminiSynthId::next(&mut self) -> String`：循环 `seq += 1`，`cand = format!("call_g_{}", seq)`，`used.insert(cand.clone())` 成功（此前未被占用）就返回它；被占用则继续下一个序号；
+- `request_to_chat` 的 `contents` 循环开头（L299–300）`let mut synth = GeminiSynthId::new(contents);`；
+- `functionCall` 分支（L455–468）：显式 `id`（非空字符串）原样保留（§4.322）；否则 `unwrap_or_else(|| synth.next())`，即 `call_g_N`；
+- `functionResponse` 分支（L495–505）：带显式 `id` 按 id 回配并从 `pending_calls[name]` 摘掉（§4.322 不变）；没有 `id` 时仍先按 name FIFO 取 `pending_calls[name].pop_front()`，队列空（孤立结果，没有对应调用）时 `unwrap_or_else(|| synth.next())` 取下一个序号。
+
+`make_id` 从 `use crate::chat::{...}` 移除（`gemini.rs` 不再调用它；`chat.rs` 本身不动）。
+
+#### 4.336.3 契约与逐字节等价范围
+
+- **旧路径等价**：请求里没有任何「无 id 的 functionCall」也没有「孤立 functionResponse」时，`synth.next()` 一次都不会被调用：所有显式 id 原样保留，配对输出与 §4.335 逐字节一致；无 `contents`、空 `contents` 同样不变。
+- **顺序**：序号从 1 起按 `contents` 顺序、在 `parts` 遍历中遇到无 id 调用的先后递增；孤立结果出现在调用之后时占用下一个序号（例如显式 `c1` + 两个无 id 调用 + 一个 `call_g_3` 显式结果 → 调用 id 为 `c1` / `call_g_2` / `call_g_4`……见测试）。
+- **跳过显式 id**：显式 id 无论出现在调用还是结果、无论在历史里靠前还是靠后（`new` 预扫描全部 `contents`）都会进 `used`，序号循环跳过它们；显式 id 本身不消耗序号（`c1` 不影响 `call_g_1`）。
+- **`call_g_N` 的形状**：与上游完全一致（`call_g_` + 十进制序号，无前导零、无时间戳、不依赖 name）。
+- **`responseTurn` 分段、图片注记**（§4.324/§4.328）里的 `tool call <id>` 文字现在也带确定性 id（`[From the result of read_file (tool call call_g_1):]`）。
+- **与 §4.335 的关系**：`gemini_camel` 先跑，snake 的 `function_call` / `function_response` 已转 camel；`GeminiSynthId::new` 同时认两种拼写只是防御性写法，不改变结果。
+
+#### 4.336.4 与上游的差异 / 未移植
+
+- **孤立 functionResponse**：上游 L424–430 无 id 时先取 `names[fr.Name]`（最近一次同名调用的 id），若 `open[fr.Name]` 非空取队首；从未有同名调用时 `names[fr.Name]` 为空串（`CallID=""`）。本地保持 §4.322 以来的口径（按 name FIFO，队列空则补新 id），本轮把补齐值从 `make_id` 换成 `synth.next()`——确定性且非空。属本地既有配对口径的延续，不改上游 `names` 回退。
+- **`open` 队列删除**：上游 `slices.DeleteFunc` 删掉同名队列里所有等于该 id 的项；本地 §4.322 用 `position` 只删首个（队列里 id 由 `used` 保证唯一，结果相同）。
+- **`usedIDs` 懒初始化**：上游在第一次 `nextSynthID` 调用时才扫描 `g.Contents`；本地在循环前一次扫描，集合内容相同。
+- **未移植**（同前）：google 原生工具（`googleTools` / `WebSearch` / `GoogleTools`）、响应侧 `functionCall.id` / `thoughtSignature`（`mag_gemini_signature.go`）、§4.327.4 的系统提示词 JSON 追加、`generationConfig` 其余字段直传。
+- 上游 `nextSynthID` 只给 functionCall 用；本轮把同一序号生成器也用于孤立 functionResponse，保证同一请求里所有合成 id 互不碰撞（见第 3 个测试的 `call_g_3`）。
+
+#### 4.336.5 新增测试（3 个，`mod tests` L4798–4963）
+
+| 测试（L） | 输入 | 断言 |
+|---|---|---|
+| `idless_calls_get_deterministic_ordinal_ids_across_turns`（L4801） | 与上游 `TestGeminiIdlessCallIDsDeterministicPrefix` 相同的前缀：text → 无 id `read_file` → 带图片 `functionResponse`（无 id）→ 同一 model 轮两个无 id `read_file` 调用 → 两个无 id 结果（pkg a / pkg b）；turn2 在末尾追加 model text + user text | turn1 调用 id 依次 `call_g_1` / `call_g_2` / `call_g_3`；tool 结果 `tool_call_id` 依次 `call_g_1` / `call_g_2` / `call_g_3`；图片合成 user 消息首段文字 `[From the result of read_file (tool call call_g_1):]`；turn2 的 `messages` 以前缀逐条 == turn1（`assert_eq!` 整条 JSON）；再独立翻译一次 turn1 结果与第一次完全相等（id 不随时间变） |
+| `idless_call_ids_skip_explicit_collisions`（L4876） | 与上游 `TestGeminiIdlessCallIDsSkipExplicitCollisions` 相同：调用 `a`（无 id）、`b`（显式 `call_g_1`）、`c`（无 id）；结果 `a`（无 id）、`b`（显式 `call_g_1`）、`c`（无 id）、`d`（显式 `call_g_3`） | 调用 `a=call_g_2` / `b=call_g_1` / `c=call_g_4`；结果 `a=call_g_2` / `b=call_g_1` / `c=call_g_4` / `d=call_g_3`（显式 `call_g_1` / `call_g_3` 被跳过且不耗序号） |
+| `explicit_ids_do_not_consume_ordinals_and_orphan_responses_get_the_next_one`（L4929） | 调用 `c1`（显式）、两个无 id `f`；结果 `c1`（显式，排最前）、两个无 id `f`、一个无对应调用的 `nope`（无 id） | 调用 id `c1` / `call_g_1` / `call_g_2`；显式 `c1` 先被摘掉，两个无 id 结果按 FIFO 拿 `call_g_1` / `call_g_2`；孤立结果 `tool_call_id` = `call_g_3` |
+
+既有 §4.322 / §4.324 等测试（含 `request_pairs_function_response_with_prior_call_id`、`two_idless_calls_of_one_name_pair_in_order`）不改仍过（它们只断言配对相等或互不相等）；gw-protocol 567 → **570 passed**。
+
+#### 4.336.6 变更文件、门禁与提交
+
+- `crates/gw-protocol/src/gemini.rs`：§4.336 前 203980 B / 4745 行 → **213414 B / 4964 行 / 0 CR**（split("\n") 4965 元素），blob `ac811ae9a054a9795c3a24795e28950d1ffc10a8`。
+- 改动：L3 `use std::collections::{BTreeMap, BTreeSet, VecDeque};`；L8–10 import 去掉 `make_id`；L214–261 新增 `GeminiSynthId`（注释 L214–218、`struct` L219、`impl` L224、`new` L225、`next` L251）；`request_to_chat` L263（原 L216，插入 47 行）；L299–300 `let mut synth = GeminiSynthId::new(contents);`；L455–468 functionCall 无 id 取 `synth.next()`（§4.336 注释 L461–463）；L495–505 孤立 functionResponse 取 `synth.next()`（注释 L501）；`mod tests` 末尾 L4798–4963 三个新测试（§4.336 注释 L4798，末 `}` L4964）。
+- 提交：`feat(gemini): deterministic call_g_N ids for id-less function calls and responses (§4.336)`，父 `622bb977d96dc19f3ad3aa94977481ffb5d32236`（bump 0.2.232），commit `c31b44a51e6a3bbb4b2de4f43d8bea4193739176`，tree `f87dae642c5b5c6180c316d783cad49835e778b0`（base_tree `ea6c65642cd6e094d1b9bc716add0e01a8592dda`）。
+- 门禁（`CARGO_INCREMENTAL=0`）：`rustfmt --edition 2021 crates/gw-protocol/src/gemini.rs` RC=0；`rustfmt --check` gemini.rs RC=0；`cargo test -p gw-protocol` **570 passed**（567 + 3）RC=0；`cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-api 99 / gw-cli 4 / gw-core 34 / gw-protocol 570 / gw-runtime 146 / Doc-tests 0）；`cargo clippy -p gw-protocol --all-targets` RC=0（5 条既有 warning 全在 `chat.rs` L1648 / L1868 / L3737 / L3773 / L3815；gemini.rs 0 条——补丁初版测试里 `let mut turn1_contents` 多余的 `mut` 触发 1 条 `unused_mut`，改成 `let turn1_contents` 后消掉）。
+- 上游代码：`mag_gemini.go` L341–375（`nextSynthID`）、L412–419（functionCall 调用点）、L422–431（functionResponse 配对）；上游测试 `mag_gemini_call_id_stable_test.go`（5878 B）。
+- 脚本：`patch_4336.py`、`gen_4336_docs.py`（脚本目录）。
+
+#### 4.336.7 行号对照（§4.336 后 `gemini.rs`：213414 B / 4964 行 / 0 CR）
+
+- L1–13 模块头与 import（L3 加 `BTreeSet`，L8–10 去掉 `make_id`）；
+- L15–36 `extract_gemini_system`（§4.334，未动）；L38–62 `unwrap_function_response`（未动）；L64–136 `gemini_json_schema`（未动）；L138–212 §4.335 四个 helper（未动）；
+- **L214–261 新 `GeminiSynthId`**：L214–218 注释、L219–222 struct、L224–261 impl（`new` L225、`next` L251）；
+- **L263 `pub fn request_to_chat`**（原 L216；`contents` 循环开头 L299–300 初始化 `synth`）；`generationConfig` 检查 L274 附近；system 段；`functionCall` 分支 L455–491（cid L459–468）；`functionResponse` 分支 L492 起（cid 配对 L495–505）；`push_gemini_segment` L794（原 L742）；`thinking_effort` L881 附近；`delta_thinking` L907 附近；`chat_choice_index` L922 附近；`parts_text` L956 附近；`trim_lead_space` L1003 附近；`struct MdCode` L1012；`split_leading_thought` L1087；`usage_nested_num` L1105；`response_from_chat` L1173 附近；`struct GToolAcc` L1277；`pub struct GeminiStreamEncoder` L1285；`flush_final` L1482；`gemini_status_name` L1527；`pub(crate) stream_error_status` L1547；`pub(crate) stream_error_message` L1560；`impl StreamEncoder` L1572 / `on_event` L1573；`finish` L1742；`mod tests` L1763；`stream_payloads` L1938；
+- 测试注释行（均顺延 48 行，相对 §4.335）：§4.311 L2219、§4.312 L2514、§4.313 L2577、§4.314 L2672、§4.315 L2808、§4.316 L2948、§4.317 L3070、§4.318 L3213、§4.319 L3316、§4.320 L3398、§4.321 L3579、§4.322 L3653、§4.323 L3732、§4.324 L3797、§4.325 L3913、§4.326 L4070、§4.327 L4158、§4.328 L4297、§4.329 L4396、§4.330 L4467、§4.331 L4533、§4.334 L4624、§4.335 L4703；**§4.336 注释 L4798，三测 L4801 / L4876 / L4929，末 `}` L4964**。
+
+#### 4.336.8 已知取舍与接续
+
+1. **确定性 id 覆盖范围**：只在请求翻译（`request_to_chat`）里生效；响应侧 `functionCall.id`（模型新发起的调用）仍由上游返回或本地 `flush_final` 按既有形状输出，本轮不动。
+2. **孤立结果补序号**：上游给空串或最近同名调用 id，本地沿用「按 name FIFO + 队列空补新 id」的既有语义并把补的值确定化；在文档与测试里明确记录。
+3. **`used` 用 `BTreeSet`**：成员判断与插入都是对数级；请求内 id 数量小，无性能顾虑。
+4. **未移植**（同 §4.331.8 / §4.332.8 / §4.333.8 / §4.334.8 / §4.335.8）：google 原生工具、响应侧 `functionCall.id` / `thoughtSignature`、§4.327.4 的系统提示词 JSON 追加。
+5. **接续候选**：(a) `geminiCamel` 与 `request_to_chat` 的整请求端到端回归（`inline_data` 图片走 camel 后的 `inlineData` 路径、`response_turn` 分段、`function_call` 带 `id` 与 `function_response` 的配对、`generation_config.thinking_config.thinking_level`）；(b) `snake_to_camel_key` 边界纯测（`a__b`、尾随 `_`、前导 `_`）；(c) google 原生工具（仍需先定 `chat.rs` 托管工具口径）；(d) 响应侧 `functionCall.id` / `thoughtSignature`（不移植）。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
