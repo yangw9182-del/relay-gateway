@@ -10493,4 +10493,213 @@ mod tests {
         assert_eq!(openai_tool_choice(&json!(12)), None);
         assert_eq!(openai_tool_choice(&Value::Null), None);
     }
+
+    // ---- §4.359：占位符说明与 openai_usage 的细边界（占位符形状、tools/null 门控、不可写的最早工具输出/首条指令、details 优先与非 Anthropic 整段、只写缓存与缺 total） ----
+
+    #[test]
+    fn placeholder_note_kind_and_hex_shapes_are_recognized_by_str_holds_placeholder() {
+        // 种类名：大写字母或下划线的非空串；单字母、带下划线都认。
+        assert!(str_holds_placeholder("{{A_00000000}}"));
+        assert!(str_holds_placeholder("{{_00000000}}"));
+        assert!(str_holds_placeholder("x {{EMAIL_ab12cd34}} y"));
+        // 前导 `{` 可以多（从后一个 `{{` 起算）。
+        assert!(str_holds_placeholder("{{{A_00000000}}}"));
+        // 种类名含数字/小写不认。
+        assert!(!str_holds_placeholder("{{A1_00000000}}"));
+        assert!(!str_holds_placeholder("{{a_00000000}}"));
+        // 十六进制必须正好 8 位小写。
+        assert!(!str_holds_placeholder("{{A_0000000}}"));
+        assert!(!str_holds_placeholder("{{A_000000000}}"));
+        assert!(!str_holds_placeholder("{{A_0000000A}}"));
+        // 缺花括号不认。
+        assert!(!str_holds_placeholder("{{A_00000000}"));
+        assert!(!str_holds_placeholder("{A_00000000}}"));
+        // 空种类名不认。
+        assert!(!str_holds_placeholder("{{_}}"));
+        // holds_placeholder：字符串、数组、对象值里任意一层命中；其它类型不认。
+        assert!(!holds_placeholder(&json!(null)));
+        assert!(!holds_placeholder(&json!(12)));
+        assert!(!holds_placeholder(&json!(true)));
+        assert!(!holds_placeholder(&json!({"a": 1, "b": [1, "plain"]})));
+        assert!(holds_placeholder(&json!({"a": [{"b": "{{K_0123abcd}}"}]})));
+    }
+
+    #[test]
+    fn placeholder_note_falls_back_to_instruction_area_when_tools_hold_one_without_a_system() {
+        // tools 是字符串也走 holds_placeholder；没有 system 时在开头插一条。
+        let mut body = json!({"model": "m",
+        "tools": "use {{K_0123abcd}}",
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "tool", "tool_call_id": "call_1", "content": "{{SECRET_ab12cd34}}"}
+        ]});
+        assert!(with_placeholder_note(
+            body.as_object_mut().unwrap(),
+            PLACEHOLDER_NOTE
+        ));
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[0]["content"], json!(PLACEHOLDER_NOTE));
+        // tools 带占位符时指令区优先，最早占位的工具输出不接说明。
+        assert_eq!(msgs[2]["content"], "{{SECRET_ab12cd34}}");
+
+        // tools 不带占位符（null / 数字 / 无占位符数组）不触发 tools 门控，照旧跟最早的函数输出。
+        for tools in [json!(null), json!(7), json!([{"type": "function"}])] {
+            let mut b = json!({"tools": tools, "messages": [
+                {"role": "system", "content": "be brief"},
+                {"role": "user", "content": "call it"},
+                {"role": "function", "name": "read", "content": "val {{A_00000000}}"}
+            ]});
+            assert!(with_placeholder_note(b.as_object_mut().unwrap(), "N"));
+            assert_eq!(
+                b["messages"][2]["content"], "val {{A_00000000}}\n\nN",
+                "tools {tools}"
+            );
+            assert_eq!(b["messages"][0]["content"], "be brief");
+        }
+    }
+
+    #[test]
+    fn placeholder_note_leaves_an_unwritable_earliest_tool_output_alone() {
+        // 最早占位符在工具输出的对象里：holds_placeholder 认得，但对象 content 不可写，
+        // append_note 返回 false，不再回落到指令区。
+        let mut body = json!({"messages": [
+            {"role": "system", "content": "be brief"},
+            {"role": "tool", "tool_call_id": "call_1",
+             "content": {"nested": "{{SECRET_ab12cd34}}"}},
+            {"role": "user", "content": "{{EMAIL_ab12cd34}}"}
+        ]});
+        let before = serde_json::to_string(&body).unwrap();
+        assert!(!with_placeholder_note(
+            body.as_object_mut().unwrap(),
+            PLACEHOLDER_NOTE
+        ));
+        assert_eq!(serde_json::to_string(&body).unwrap(), before);
+
+        // 数字 content 的消息也不算有占位符（数字不是字符串），落回指令区。
+        let mut num = json!({"messages": [
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "content": 42}
+        ]});
+        assert!(with_placeholder_note(
+            num.as_object_mut().unwrap(),
+            PLACEHOLDER_NOTE
+        ));
+        assert_eq!(num["messages"][1]["content"], 42);
+        assert_eq!(
+            num["messages"][0]["content"],
+            format!("be brief\n\n{PLACEHOLDER_NOTE}").as_str()
+        );
+    }
+
+    #[test]
+    fn placeholder_note_stops_at_an_unwritable_first_system_message() {
+        // 第一条 system 没有 content：append_note 失败直接返回，后面的 system 与用户消息不动。
+        let mut body = json!({"messages": [
+            {"role": "system"},
+            {"role": "system", "content": "second"},
+            {"role": "user", "content": "mail {{EMAIL_ab12cd34}}"}
+        ]});
+        let before = serde_json::to_string(&body).unwrap();
+        assert!(!with_placeholder_note(
+            body.as_object_mut().unwrap(),
+            PLACEHOLDER_NOTE
+        ));
+        assert_eq!(serde_json::to_string(&body).unwrap(), before);
+
+        // system 的 content 是空串时直接放说明，不补前导空行。
+        let mut empty = json!({"messages": [
+            {"role": "system", "content": ""},
+            {"role": "user", "content": "hi"}
+        ]});
+        assert!(with_placeholder_note(
+            empty.as_object_mut().unwrap(),
+            PLACEHOLDER_NOTE
+        ));
+        assert_eq!(empty["messages"][0]["content"], json!(PLACEHOLDER_NOTE));
+    }
+
+    #[test]
+    fn openai_usage_keeps_details_over_top_level_and_non_anthropic_prompt_whole() {
+        // details 里已有非零 cached_tokens 时，顶层 prompt_cache_hit_tokens 不再覆盖：
+        // 早退返回 false，整段不动（若吃顶层 8 就会被改成 8）。
+        let mut reply = json!({"usage": {
+            "prompt_tokens": 10,
+            "prompt_cache_hit_tokens": 8,
+            "prompt_tokens_details": {"cached_tokens": 3}
+        }});
+        let same = reply.clone();
+        assert!(!openai_usage(&mut reply));
+        assert_eq!(reply, same);
+        assert_eq!(
+            reply["usage"]["prompt_tokens_details"],
+            json!({"cached_tokens": 3})
+        );
+
+        // 没有 details 时按 prompt_cache_hit_tokens → cached_tokens → num_cached_tokens 先到先得。
+        let mut reply = json!({"usage": {
+            "prompt_tokens": 10,
+            "prompt_cache_hit_tokens": 7,
+            "cached_tokens": 4,
+            "num_cached_tokens": 2
+        }});
+        assert!(openai_usage(&mut reply));
+        assert_eq!(
+            reply["usage"]["prompt_tokens_details"],
+            json!({"cached_tokens": 7})
+        );
+
+        // 非 Anthropic 名字不参与 whole 判断：即使 cached_tokens 大于 prompt_tokens，
+        // prompt_tokens 也原样保留。
+        let mut reply = json!({"usage": {"prompt_tokens": 5, "cached_tokens": 8}});
+        assert!(openai_usage(&mut reply));
+        assert_eq!(reply["usage"]["prompt_tokens"], 5);
+        assert_eq!(
+            reply["usage"]["prompt_tokens_details"],
+            json!({"cached_tokens": 8})
+        );
+    }
+
+    #[test]
+    fn openai_usage_handles_write_only_cache_and_missing_total() {
+        // 只写缓存（Anthropic 名、prompt 不足以包住写入）：读 0 也写进 details，prompt 补齐。
+        let mut reply = json!({"usage": {"prompt_tokens": 5, "cache_creation_input_tokens": 20}});
+        assert!(openai_usage(&mut reply));
+        assert_eq!(reply["usage"]["prompt_tokens"], 25);
+        assert_eq!(
+            reply["usage"]["prompt_tokens_details"],
+            json!({"cached_tokens": 0, "cache_write_tokens": 20})
+        );
+        // 原来没有 total_tokens 就不补。
+        assert!(reply["usage"].get("total_tokens").is_none());
+
+        // 有 total_tokens 时按同差额更新。
+        let mut reply = json!({"usage": {
+            "prompt_tokens": 5,
+            "total_tokens": 10,
+            "cache_creation_input_tokens": 20
+        }});
+        assert!(openai_usage(&mut reply));
+        assert_eq!(reply["usage"]["prompt_tokens"], 25);
+        assert_eq!(reply["usage"]["total_tokens"], 30);
+
+        // details 里只有非零 cache_write_tokens、没有读计数：原样不动。
+        let mut reply = json!({"usage": {
+            "prompt_tokens": 10,
+            "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 5}
+        }});
+        let same = reply.clone();
+        assert!(!openai_usage(&mut reply));
+        assert_eq!(reply, same);
+
+        // 字符串形式的数字不被读取：prompt_tokens 保持原值，details 仍补上顶层读计数。
+        let mut reply = json!({"usage": {"prompt_tokens": "10", "cached_tokens": 4}});
+        assert!(openai_usage(&mut reply));
+        assert_eq!(reply["usage"]["prompt_tokens"], "10");
+        assert_eq!(
+            reply["usage"]["prompt_tokens_details"],
+            json!({"cached_tokens": 4})
+        );
+    }
 }
