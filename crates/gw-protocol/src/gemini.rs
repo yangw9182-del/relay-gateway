@@ -5650,4 +5650,122 @@ mod tests {
             json!({"type": "object", "properties": {}})
         );
     }
+
+    // ---- §4.346：工具参数的边界（parametersJsonSchema 存在即原样，缺才回落 parameters）与 finishReason 整帧回归 ----
+
+    #[test]
+    fn parameters_take_parameters_json_schema_as_is_and_fallback_to_parameters() {
+        let req = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [
+                {"name": "a", "parametersJsonSchema": null, "parameters": {"type": "OBJECT", "properties": {"x": {"type": "STRING"}}}},
+                {"name": "b", "parameters": null},
+                {"name": "c", "parametersJsonSchema": {}, "parameters": {"type": "OBJECT"}},
+                {"name": "d", "parametersJsonSchema": {"type": "string", "nullable": true}, "parameters": {"type": "OBJECT"}},
+                {"name": "e"},
+                {"name": "f", "parameters": {"type": "OBJECT", "properties": {"y": {"type": "INTEGER"}}, "propertyOrdering": ["y"]}}
+            ]}]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        let tools = chat["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 6, "{chat}");
+        let params = |i: usize| tools[i]["function"]["parameters"].clone();
+        // parametersJsonSchema 存在即为 null 也不回落 parameters（上游 len(raw) > 0 判定）
+        assert!(params(0).is_null(), "{chat}");
+        assert_eq!(tools[0]["function"]["name"], "a");
+        // 缺 parametersJsonSchema、parameters 为 null：gemini_json_schema(Null) = Null
+        assert!(params(1).is_null(), "{chat}");
+        // 空对象也是一个已给出的 schema，不回落 parameters
+        assert_eq!(params(2), json!({}));
+        // parametersJsonSchema 原样直传（不规范化 nullable / 类型大小写）
+        assert_eq!(params(3), json!({"type": "string", "nullable": true}));
+        // 两者都缺：沿用既有空对象默认（与上游 Chat 不发 parameters 键的差异见 §4.327/§4.346 文档）
+        assert_eq!(params(4), json!({"type": "object", "properties": {}}));
+        // 只有 parameters：走 OpenAPI 规范化（type 小写、丢弃 propertyOrdering）
+        assert_eq!(
+            params(5),
+            json!({"type": "object", "properties": {"y": {"type": "integer"}}})
+        );
+    }
+
+    #[test]
+    fn finish_reasons_survive_whole_and_streamed_gemini_frames() {
+        for (reason, want) in [
+            ("length", "MAX_TOKENS"),
+            ("content_filter", "SAFETY"),
+            ("content-filter", "SAFETY"),
+            ("sensitive", "SAFETY"),
+            ("stop", "STOP"),
+            ("something_else", "STOP"),
+        ] {
+            let chat = json!({
+                "model": "gemini-2.5-flash",
+                "choices": [{
+                    "message": {"role": "assistant", "content": "Hi"},
+                    "finish_reason": reason
+                }]
+            });
+            let whole = response_from_chat(&chat, "gemini-2.5-flash");
+            assert_eq!(
+                whole["candidates"][0]["finishReason"], want,
+                "whole {reason}: {whole}"
+            );
+            let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+            let raw = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"Hi\"}}}}]}}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"{reason}\"}}]}}\n\n"
+            );
+            let (events, end) = frames(&mut enc, &raw);
+            assert!(end.is_empty(), "{end:?}");
+            let last = events.last().expect("final frame");
+            assert_eq!(
+                last["candidates"][0]["finishReason"], want,
+                "stream {reason}: {last}"
+            );
+        }
+
+        // 没有 finish_reason 的非流式回复按 stop 处理（STOP）
+        let chat = json!({
+            "model": "gemini-2.5-flash",
+            "choices": [{"message": {"role": "assistant", "content": "Hi"}}]
+        });
+        let whole = response_from_chat(&chat, "gemini-2.5-flash");
+        assert_eq!(whole["candidates"][0]["finishReason"], "STOP");
+
+        // 有工具调用时 finishReason 一律 STOP，即使上游给的是 length / content_filter
+        for reason in ["length", "content_filter"] {
+            let chat = json!({
+                "model": "gemini-2.5-flash",
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "c1",
+                            "type": "function",
+                            "function": {"name": "f", "arguments": "{}"}
+                        }]
+                    },
+                    "finish_reason": reason
+                }]
+            });
+            let whole = response_from_chat(&chat, "gemini-2.5-flash");
+            assert_eq!(whole["candidates"][0]["finishReason"], "STOP", "{whole}");
+            assert_eq!(
+                whole["candidates"][0]["content"]["parts"][0]["functionCall"]["name"],
+                "f"
+            );
+            let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+            let raw = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"c1\",\"function\":{{\"name\":\"f\",\"arguments\":\"{{}}\"}}}}]}}}}]}}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"{reason}\"}}]}}\n\n"
+            );
+            let (events, end) = frames(&mut enc, &raw);
+            assert!(end.is_empty(), "{end:?}");
+            let last = events.last().expect("final frame");
+            assert_eq!(last["candidates"][0]["finishReason"], "STOP", "{last}");
+            assert_eq!(
+                last["candidates"][0]["content"]["parts"][0]["functionCall"]["name"],
+                "f"
+            );
+        }
+    }
 }
