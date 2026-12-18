@@ -9996,4 +9996,117 @@ mod tests {
         assert!(!whole_calls_repaired(&mut plain));
         assert_eq!(serde_json::to_string(&plain).unwrap(), before);
     }
+
+    // ---- §4.355：tool_pairs_out 重排边界（重排时丢重复回答、developer 暂存、数组 user 不合并、带 reasoning 的空 assistant 保留） ----
+
+    #[test]
+    fn a_duplicate_tool_answer_is_dropped_only_when_the_turn_is_reordered() {
+        let mut p = json!({"messages": [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "ok", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                {"id": "c2", "type": "function", "function": {"name": "b", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c1", "content": "one"},
+            {"role": "tool", "tool_call_id": "c1", "content": "one again"},
+            {"role": "user", "content": "next"}
+        ]});
+        assert!(tool_pairs_out(&mut p));
+        let msgs = p["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 5, "{msgs:?}");
+        let tools: Vec<_> = msgs
+            .iter()
+            .filter(|m| m["role"] == json!("tool"))
+            .map(|m| {
+                (
+                    m["tool_call_id"].as_str().unwrap().to_string(),
+                    m["content"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            tools,
+            vec![
+                ("c1".to_string(), json!("one")),
+                (
+                    "c2".to_string(),
+                    json!(
+                        "[The result of this tool call is unavailable: the turn was interrupted.]"
+                    )
+                ),
+            ]
+        );
+        assert_eq!(msgs[4]["role"], json!("user"));
+        assert_eq!(msgs[4]["content"], json!("next"));
+        // 重排后的结果已经配对（重复的那条被丢掉），再跑一遍不再改动。
+        let again = p.clone();
+        assert!(!tool_pairs_out(&mut p));
+        assert_eq!(p, again);
+    }
+
+    #[test]
+    fn a_developer_turn_during_open_calls_is_held_until_they_are_answered() {
+        let mut p = json!({"messages": [
+            {"role": "assistant", "content": "ok", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{}"}}
+            ]},
+            {"role": "developer", "content": "be careful"},
+            {"role": "tool", "tool_call_id": "c1", "content": "done"},
+            {"role": "user", "content": "next"}
+        ]});
+        assert!(tool_pairs_out(&mut p));
+        let msgs = p["messages"].as_array().unwrap();
+        let roles: Vec<_> = msgs.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, vec!["assistant", "tool", "developer", "user"]);
+        assert_eq!(msgs[1]["content"], json!("done"));
+        assert_eq!(msgs[2]["content"], json!("be careful"));
+        // developer 没有改名成 system，只挪了位置。
+        assert!(msgs.iter().all(|m| m["role"] != json!("system")));
+    }
+
+    #[test]
+    fn a_stray_tool_answer_after_a_list_user_turn_opens_a_new_user_turn() {
+        let mut p = json!({"messages": [
+            {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+            {"role": "tool", "tool_call_id": "ghost", "content": "stray"}
+        ]});
+        assert!(tool_pairs_out(&mut p));
+        let msgs = p["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(
+            msgs[0],
+            json!({"role": "user", "content": [{"type": "text", "text": "hi"}]})
+        );
+        assert_eq!(msgs[1], json!({"role": "user", "content": "stray"}));
+    }
+
+    #[test]
+    fn an_assistant_turn_with_reasoning_is_not_dropped_between_calls_and_answers() {
+        let mut p = json!({"messages": [
+            {"role": "assistant", "content": "ok", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{}"}}
+            ]},
+            {"role": "assistant", "content": "", "reasoning_content": "thinking"},
+            {"role": "tool", "tool_call_id": "c1", "content": "one"}
+        ]});
+        assert!(tool_pairs_out(&mut p));
+        let msgs = p["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 4, "{msgs:?}");
+        assert_eq!(msgs[0]["role"], json!("assistant"));
+        // 第一轮 c1 没被回答：先补中断说明，再接上那条只有思考的 assistant。
+        assert_eq!(
+            msgs[1],
+            json!({
+                "role": "tool",
+                "tool_call_id": "c1",
+                "content": "[The result of this tool call is unavailable: the turn was interrupted.]"
+            })
+        );
+        assert_eq!(
+            msgs[2],
+            json!({"role": "assistant", "content": "", "reasoning_content": "thinking"})
+        );
+        // c1 的待回答已被上一轮收尾清掉，原回答成了配不上的工具消息。
+        assert_eq!(msgs[3], json!({"role": "user", "content": "one"}));
+    }
 }
