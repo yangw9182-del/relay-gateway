@@ -2651,4 +2651,185 @@ mod tests {
         );
         assert_eq!(events[1]["candidates"][0]["finishReason"], "STOP");
     }
+
+    // ---- §4.320：marked 块用 typed parts / 极角 `<thi` 收尾 / 跨块反引号 hold（§4.313 / §4.314 欠账，纯加测 6 个） ----
+
+    #[test]
+    fn a_marked_typed_parts_array_without_tags_is_thought() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let (events, end) = frames(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\"plain \"}],\"extra_content\":{\"google\":{\"thought\":true}}}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":[{\"type\":\"thinking\",\"thinking\":\"plan\"}],\"extra_content\":{\"google\":{\"thought\":true}}}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        // 无标签的 marked 数组文字整块当思考（上游 markedThought 的 `!tagged` 分支）；
+        // 数组里只有思考 part 的块也走 marked_thought("")，什么都不发。
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert!(end.is_empty(), "{end:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "plain "}])
+        );
+        assert_eq!(
+            events[1]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "plan"}])
+        );
+        assert_eq!(events[2]["candidates"][0]["finishReason"], "STOP");
+    }
+
+    #[test]
+    fn a_marked_typed_parts_array_may_open_a_thought_tag() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let (events, end) = frames(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\"<thought>\"}],\"extra_content\":{\"google\":{\"thought\":true}}}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\"inner </thought>tail\"}],\"extra_content\":{\"google\":{\"thought\":true}}}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"</thought>answer\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        // marked 块里的 `<thought>` 开标签进思考块（`text_as(as_thought=true)`）；
+        // marked 块里闭标签之后的字仍是思考，但闭标签本身不进思考；未标块里的
+        // `</thought>` 只是普通文字（thought 已关、past 已真）。
+        assert_eq!(events.len(), 4, "{events:?}");
+        assert!(end.is_empty(), "{end:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "inner "}])
+        );
+        assert_eq!(
+            events[1]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "tail"}])
+        );
+        assert_eq!(
+            events[2]["candidates"][0]["content"]["parts"],
+            json!([{"text": "</thought>answer"}])
+        );
+        assert_eq!(events[3]["candidates"][0]["finishReason"], "STOP");
+    }
+
+    #[test]
+    fn a_marked_empty_typed_parts_array_emits_nothing() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let (events, end) = frames(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":[],\"extra_content\":{\"google\":{\"thought\":true}}}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":[]}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":[{\"type\":\"thinking\",\"thinking\":\"\"}]}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        // 空数组 `[]` → parts_text 得 ("","")，content 是空串：marked 时
+        // marked_thought("") 直接返回，未标时 txt.is_empty() 不发帧；后面的
+        // 字符串 content 照旧走 text。
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(end.is_empty(), "{end:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"text": "Hi"}])
+        );
+        assert_eq!(events[1]["candidates"][0]["finishReason"], "STOP");
+    }
+
+    #[test]
+    fn a_marked_half_tag_at_the_start_ends_as_text_when_the_stream_stops() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let (events, end) = frames(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"<thi\",\"extra_content\":{\"google\":{\"thought\":true}}}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        // `<thi` 被标、可能是 `<think>` 的开头，text_as(as_thought=true) 攒在 lead 里
+        // 等下一块（不发帧）；流结束 end() 只看 self.thought（false）→ 发成 text。
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(end.is_empty(), "{end:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"text": "<thi"}])
+        );
+        assert_eq!(events[1]["candidates"][0]["finishReason"], "STOP");
+    }
+
+    #[test]
+    fn a_backtick_run_split_across_chunks_opens_a_fence() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let (events, end) = frames(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"<thought>\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"```\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\\n\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"use </thought>\\nmore\\n\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"```\\nanswer</thought>done\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        // 开标签整块在 lead 里等下一块；` ``` ` 在第二块末尾被 MdCode 整段 hold 进
+        // lead（cut=0），第三块的换行补全围栏──之后的闭标签都在围栏里，直到行首
+        // ` ``` `（上一块以换行结尾，mid 为假）闭合后 `</thought>` 才切出 text `done`。
+        assert_eq!(events.len(), 5, "{events:?}");
+        assert!(end.is_empty(), "{end:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "```\n"}])
+        );
+        assert_eq!(
+            events[1]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "use </thought>\nmore\n"}])
+        );
+        assert_eq!(
+            events[2]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "```\nanswer"}])
+        );
+        assert_eq!(
+            events[3]["candidates"][0]["content"]["parts"],
+            json!([{"text": "done"}])
+        );
+        assert_eq!(events[4]["candidates"][0]["finishReason"], "STOP");
+    }
+
+    #[test]
+    fn a_held_backtick_run_shrinks_until_the_fence_completes() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let (events, end) = frames(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"<thought>`\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"``\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\\n</thought>done\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        // 第一块 `<thought>` 后跟一个反引号：开标签被认出来后，代码扫描把末尾的
+        // 反引号 run 整段 hold（keep=1），lead = "`"；下一块 ` `` ` 拼成 ` ``` ` 还是
+        // 整段 hold（keep=3），但 `MdCode` 已开始按块读；第三块以换行开头把
+        // 围栏留在行首开起来（fence=3），`</thought>` 在围栏里不算，整块发思考；
+        // 下一个块也仍在围栏里（没闭合）。
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert!(end.is_empty(), "{end:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "```\n</thought>done"}])
+        );
+        assert_eq!(
+            events[1]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "answer"}])
+        );
+        assert_eq!(events[2]["candidates"][0]["finishReason"], "STOP");
+    }
 }
