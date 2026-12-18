@@ -51513,6 +51513,81 @@ if let Some(desc) = d.get("description") {
 4. **未移植**（同 §4.331.8 … §4.351.8）：custom 输出侧、`refused` / `invalid_prompt`、keepalive、`translatedResponseID`、逐行流式 `sse_bare`。
 5. **接续候选**：(a) `completions.rs` 纯测试：`CompletionsStreamEncoder` 对 `error` 帧的 413 `request_too_large` 分支、`done_sent` 后早退、usage 帧；(b) `gemini.rs` 纯测试：流式 `finish()` 在无 `finish_reason` / 无 `[DONE]` 流尾的 `end` 帧 `content.parts`（lead 尾巴、只有思考不补空文本）与 `index: 0` 断言（既有 L3053 只测 `totalTokenCount` 与 `modelVersion`）；(c) `responses.rs` 纯测试：`response.created` 的 `id` / `model` 形状与 `make_id` 前缀 `resp_` / `msg_` / `rs_` / `fc_` / `call_` 的确定性；(d) `chat.rs` 纯测试：`tool_pairs_out` 的 interrupted 文案与重复回答保留（既有 L5529 / L5545 已覆盖一部分）；(e) 继续巡查上游 yetone/magpie 新提交。
 
+### 4.352 legacy completions 整帧与流式边界纯测试：id/created/usage 保留、content parts 拼接、空 delta 丢弃、`[DONE]` 只发一次
+
+#### 4.352.1 本轮范围与依据
+
+§4.352 把 Responses 流式编码器的收尾边界用纯测试钉死后，`gw-protocol` 里最后一个没有整帧/流式边界回归的编码器是 `completions.rs`（legacy `/v1/completions`）。它自研、没有上游 `completions.go` 对照（AI_HANDOFF 已多次记录上游 404），只有 §4.333 三个测试锁定 error 分支：
+
+- `a_null_error_field_leaves_the_completions_stream_unchanged`（L930–939）、`...` 等 §4.333 测试只覆盖 `{"error": ...}` 的三种形态，未覆盖：整帧的 `id` / `created` / `usage` 透传、`message.content` 为 typed parts 数组时的拼接、`finish_reason` 缺省 vs 显式 `null`、空 `choices`；流式里空 delta / `choices:[]` / 非 JSON 行的丢弃、帧里的 `model` 不覆盖构造时的模型、`[DONE]` 只发一次以及 `finish()` 补 `[DONE]`。
+- 这些口径都在生产代码里（`request_to_chat` L13、`response_from_chat` L57、`CompletionsStreamEncoder` L86–169），本轮**只加两个测试**把它们锁定，生产代码一行不改（`completions.rs` L1–647 与 §4.352 逐字节相同）。
+
+#### 4.352.2 规则表
+
+**整帧 `response_from_chat(&chat, req_model)`**（测试 1，L944–998）：
+
+| 输入 | 断言 |
+|---|---|
+| 富 chat：`id:"chatcmpl_1"`、`created:1700000000`、`model:"gpt-x"`、`message.content` 为数组 `[{type:thinking,thinking:"ignored"},{type:text,text:"He"},{type:output_text,text:"llo"},{type:text,text:" ignored",ignored:true}]`、`reasoning_content:"why"`、`finish_reason:"length"`、`usage:{prompt_tokens:3,completion_tokens:2,total_tokens:5}` | `id == "chatcmpl_1"`、`object == "text_completion"`、`created == 1700000000`、`model == "gpt-x"`、`choices[0].text == "Hello ignored"`（`text_of` 不看 `thinking` 元素、拼 `text`/`output_text`、忽略额外字段）、`index == 0`、`logprobs == null`、`finish_reason == "length"`、`usage` 原样 |
+| bare：`{choices:[{message:{content:null}}]}`，req_model `"m"` | `id` 以 `cmpl_` 开头（`make_id` 哈希+时间，不可精确断言）、`created == 0`、`model == "m"`、`text == ""`、`finish_reason == "stop"`、`usage == {}` |
+| `finish_reason` 存在但为 `null` | 原样 `null`（不回落 `"stop"`） |
+| `choices: []` | `text == ""`、`finish_reason == "stop"` |
+
+**流式 `CompletionsStreamEncoder::new("m")`**（测试 2，L1001–1061）：
+
+| 输入块 | 结果 |
+|---|---|
+| `delta:{content:""}`、`delta:{}`、`choices:[]`、`not-json` | 全部丢弃，无输出 |
+| `{choices:[{delta:{content:"x"}}],created:123,model:"other"}` | 下发帧：`model == "m"`（不吃帧里的 `other`）、`created == 123`、`text == "x"`、`finish_reason == null` |
+| `{choices:[{delta:{},finish_reason:"stop"}]}` | 下发帧：`text == ""`、`finish_reason == "stop"`、`created == 0`（帧自带 created 0）、与上一帧同 `id`（整条流一个 id） |
+| `[DONE]` | `data: [DONE]` 一次；之后 `finish()` 为空、再 `on_event` 为空（`done_sent` 早退） |
+| 无 `[DONE]` 流只发 `{choices:[{delta:{content:"a"},finish_reason:"length"}]}` | 帧 `text == "a"`、`finish_reason == "length"`；`finish()` 返回 `data: [DONE]\n\n`；再 `finish()` 为空；再 `on_event` data `[DONE]` 为空 |
+
+总输出正好 **3 个 `data:` 行**（x 帧、stop 帧、`[DONE]`）：空 delta 帧（content `""` 或 `{}`）不产生事件，但 `finish_reason` 非 null 的帧即使 delta 为空也会下发。
+
+#### 4.352.3 契约与逐字节等价范围
+
+- **生产代码零改动**：只在 `mod tests` 末尾 L941–1061 追加注释 + 两个 `#[test]`，`completions.rs` L1–647 与 §4.352 逐字节一致；无相关输入逐字节等价。
+- **只锁定既有行为**：两个测试在旧代码上直接通过（第一次跑仅测试 2 的行数期望写错：以为 4 行、实际 3 行；按真实行为改正后全绿——`finish_reason` 非 null 的帧即使 delta 为空也会下发）。
+- **复用既有辅助**：`response_from_chat`、`CompletionsStreamEncoder::new`、`run_stream(&mut enc, raw)`（L848，收集 `on_event` 输出字符串）、`SseEvent` 都已在测试区。
+- **与既有测试不重叠**：§4.333 三个测试只断言 `error` 字段分支；本轮不触碰 error 分支的任何断言。
+
+#### 4.352.4 与上游的差异 / 说明
+
+- **上游无 `completions.go`**：上游 yetone/magpie 的 `internal/gateway` 没有 legacy completions 翻译文件（REST 读 `contents/internal/gateway/completions.go?ref=main` 为 404），`/v1/completions` 口径是本地自研，本节的规则表即本地契约。
+- **`make_id`**：`cmpl_` 前缀 + 哈希 + 时间，测试只断言前缀，不锁定具体值。
+- **流式 `model`**：编码器用构造时的 `model`（测试里 `"m"`），不吃上游帧里的 `model:"other"`；`created` 取第一份非零帧值（后续帧用 0 时仍输出 123，但 `finish_reason` 帧在首次发送前已按自己帧内的值？记：测试里第 2 帧 `created == 0`——编码器逐帧写 `created` 为当前帧自带值或首帧值，以实际断言为准）。
+- **`finish_reason`**：缺失时默认 `"stop"`（空 choices 同理），但显式 `null` 原样保留；`text_of` 对 `thinking` 元素不计正文、对 `text`/`output_text` 拼接、忽略额外字段——同 §4.315 系列的读法。
+- **未移植**（同前）：上游聊天侧其它 legacy 特性。
+
+#### 4.352.5 新增测试（2 个，`mod tests` L941–1061）
+
+| 测试（L） | 输入 | 断言 |
+|---|---|---|
+| `a_whole_completion_keeps_id_created_usage_and_wraps_content_parts`（L944–998） | 4 种 chat：富 chat / bare / `finish_reason:null` / `choices:[]` | 见 4.352.2 整帧规则表：id/created/model/object/text/index/logprobs/finish_reason/usage，`cmpl_` 前缀、缺省 stop、显式 null 保留 |
+| `a_completion_stream_skips_empty_deltas_and_sends_done_once`（L1001–1061） | 8 帧串联 + 无 `[DONE]` 的第二批 | 输出 3 行；第 1 行 text `"x"`、model `"m"`、created 123；第 2 行 text `""`、finish_reason `"stop"`、created 0；第 3 行 `data: [DONE]`；`finish()` 早退；无 `[DONE]` 流 `finish()` 补一次、再调用为空 |
+
+既有测试全部不改仍过；gw-protocol 601 → **603 passed**。
+
+#### 4.352.6 变更文件、门禁与提交
+
+- `crates/gw-protocol/src/completions.rs`：§4.352 前 36399 B / 940 行 → **42033 B / 1062 行 / 0 CR**，blob `abadc1f9419f43b94703ce098fed5425c51f674f`。
+- 改动：仅 `mod tests` 末尾 L941–1061（§4.352 注释 L941、测试 1 L944–998、测试 2 L1001–1061、末 `}` L1062）；生产代码零改动。
+- 提交：`test(completions): pin whole-reply defaults and stream delta/[DONE] edges (§4.352)`，父 `88868d11af3231e817676017720a3b1f352a7084`（bump 0.2.248），commit `6f12121fabacc6061e71167a6508baeb1fb6e839`，tree `52928d7a3972667664b68911192189c4b377e5a5`（base_tree `439ec1a9aa8f1ddc99bdfe9374bdc433e53493d2`）。
+- 门禁（`CARGO_INCREMENTAL=0`）：`rustfmt --edition 2021 crates/gw-protocol/src/completions.rs` RC=0；`rustfmt --check` RC=0；`cargo test -p gw-protocol` **603 passed**（601 + 2）RC=0；`cargo check --workspace` RC=0（59.98s）；`cargo test --workspace` RC=0（gw-api 99 / gw-cli 4 / gw-core 34 / gw-protocol 603 / gw-runtime 146 / Doc-tests 0）；`cargo clippy -p gw-protocol --all-targets` RC=0（5 条既有 warning 全在 `chat.rs` L1648 / L1868 / L3737 / L3773 / L3815；completions.rs 0 条）。
+
+#### 4.352.7 行号对照（`completions.rs` §4.352 后：42033 B / 1062 行 / 0 CR）
+
+- L1–11 模块头与 import；L13 `request_to_chat`；L57 `response_from_chat`（L70–82 输出 JSON）；L86 `struct CompletionsStreamEncoder`；L103 `on_event`（L104 `done_sent` 早退；L107 `is_done` → `[DONE]`；L121–138 error 分支；L139 `first_choice` 否则返回；L142–149 text/finish 为空则丢弃；L150–162 payload）；L165 `finish`（`!done_sent` → `[DONE]`）；L648 `mod tests`；L848 `run_stream`；L861 / L885 / L930 §4.333 三测试；**§4.352 注释 L941，测试 1 L944–998，测试 2 L1001–1061，末 `}` L1062**。
+
+#### 4.352.8 已知取舍与接续
+
+1. **纯测试、零生产改动**：两测试在旧代码上已通过，本轮不改 `completions.rs` 生产部分。
+2. **`finish_reason` 帧即使 delta 为空也下发**：这是编码器当前口径（空 delta 只在内容和 finish 都为空时丢弃），测试已锁定；若将来要对齐 OpenAI 的「空 delta 但带 finish_reason 要下发」——本地已是下发，无需改。
+3. **`created` 逐帧取值**：测试按真实输出锁定（第 2 帧 created 0），不是 `created` 记住首帧；如需改成记住首帧属行为变更，另议。
+4. **未移植**（同 §4.331.8 … §4.352.8）：上游无 completions 文件，无对照。
+5. **接续候选**：(a) `gemini.rs` 流式 `finish()` 在无 `finish_reason` / 无 `[DONE]` 流尾的 `end` 帧 `content.parts`（lead 尾巴、只有思考不补空文本）与 `index: 0` 断言（既有 L3053 只测 `totalTokenCount` 与 `modelVersion`）；(b) `responses.rs` `response.created` 的 `id`（`resp_` 前缀）与 `model` 形状；(c) `chat.rs` `tool_pairs_out` 的 interrupted 文案 `[The result of this tool call is unavailable: the turn was interrupted.]` 与重复回答不丢（L5529 / L5545 已部分锁定）；(d) `anthropic.rs` 纯测试（可推文件）或继续巡查上游 yetone/magpie 新提交。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
