@@ -617,6 +617,9 @@ pub struct GeminiStreamEncoder {
     past: bool,
     /// §4.311：思考块刚关：闭标签后的换行从正文里去掉（跨块也去）。
     trim: bool,
+    /// §4.316：已经给客户端发过至少一帧（流结束却没见 finish_reason / `[DONE]` 时
+    /// 是否补发 final 块据此判断，空流不补）。
+    sent: bool,
 }
 
 impl GeminiStreamEncoder {
@@ -635,6 +638,7 @@ impl GeminiStreamEncoder {
             code: MdCode::default(),
             past: false,
             trim: false,
+            sent: false,
         }
     }
 
@@ -903,13 +907,27 @@ impl StreamEncoder for GeminiStreamEncoder {
                 self.flush_final(&mut out);
             }
         }
+        if !out.is_empty() {
+            self.sent = true;
+        }
         out
     }
 
     fn finish(&mut self) -> Vec<Bytes> {
         let mut out = Vec::new();
+        // §4.316：上游流没有 finish_reason 也没有 `[DONE]` 就断（连接被切、上游
+        // 中途收尾）时，relay 在流尾调 `finish()`。另外三个本地编码器（responses /
+        // anthropic / completions）在这时候都会给客户端发终止帧；Gemini 以前只把
+        // `lead` 还回去、不发 final `GenerateContentResponse`，客户端收不到
+        // finishReason 也没有 usageMetadata/modelVersion。这里在「此前发过帧，或
+        // 这次 `end` 吐了帧，或攒了工具调用」时补发 final 块（`finished` 为真，
+        // 有 finish_reason / `[DONE]` 的正常流仍一个字节不变；什么都没来过的
+        // 空流也不补，同 responses/anthropic 的 started 口径）。
         if !self.finished {
             self.end(&mut out);
+            if !self.finished && (self.sent || !out.is_empty() || !self.tools.is_empty()) {
+                self.flush_final(&mut out);
+            }
         }
         out
     }
@@ -2099,5 +2117,127 @@ mod tests {
                 {"text": "<thought>literal</thought>"}
             ])
         );
+    }
+
+    // ---- §4.316：流尾 `finish()` 在没见 finish_reason / `[DONE]` 时补发 final 块 ----
+
+    /// 把 `on_event` 吐的字节（JSON 响应帧）与 `finish()` 吐的字节分开收。
+    fn frames(enc: &mut GeminiStreamEncoder, raw: &str) -> (Vec<Value>, Vec<Value>) {
+        let mut buf = SseBuffer::new();
+        buf.push(raw.as_bytes());
+        let mut events = Vec::new();
+        while let Some(ev) = buf.next_event() {
+            for b in enc.on_event(ev) {
+                let text = String::from_utf8_lossy(&b).to_string();
+                let body = text
+                    .lines()
+                    .find_map(|l| l.strip_prefix("data: "))
+                    .expect("data line");
+                events.push(serde_json::from_str(body).expect("json payload"));
+            }
+        }
+        let mut end = Vec::new();
+        for b in enc.finish() {
+            let text = String::from_utf8_lossy(&b).to_string();
+            let body = text
+                .lines()
+                .find_map(|l| l.strip_prefix("data: "))
+                .expect("data line");
+            end.push(serde_json::from_str(body).expect("json payload"));
+        }
+        (events, end)
+    }
+
+    #[test]
+    fn finish_sends_a_final_frame_when_the_stream_ends_without_finish_reason_or_done() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let (events, end) = frames(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n",
+                "data: {\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"text": "Hello"}])
+        );
+        assert_eq!(end.len(), 1, "{end:?}");
+        assert_eq!(end[0]["candidates"][0]["finishReason"], "STOP");
+        assert_eq!(end[0]["usageMetadata"]["totalTokenCount"], 5);
+        assert_eq!(end[0]["modelVersion"], "gemini-2.5-flash");
+    }
+
+    #[test]
+    fn finish_sends_nothing_extra_when_finish_reason_or_done_already_flushed() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let (events, end) = frames(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(end.is_empty(), "{end:?}");
+    }
+
+    #[test]
+    fn finish_flushes_a_held_lead_as_text_and_adds_the_final_frame() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let (events, end) = frames(
+            &mut enc,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"<thi\"}}]}\n\n",
+        );
+        assert!(events.is_empty(), "{events:?}");
+        // 这次 `end` 吐了正文帧，随后补 final 块。
+        assert_eq!(end.len(), 2, "{end:?}");
+        assert_eq!(
+            end[0]["candidates"][0]["content"]["parts"],
+            json!([{"text": "<thi"}])
+        );
+        assert_eq!(end[1]["candidates"][0]["finishReason"], "STOP");
+    }
+
+    #[test]
+    fn finish_flushes_a_still_open_thought_block_as_thought_and_adds_the_final_frame() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let (events, end) = frames(
+            &mut enc,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"<thought>thinking\"}}]}\n\n",
+        );
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(end.len(), 1, "{end:?}");
+        assert_eq!(end[0]["candidates"][0]["finishReason"], "STOP");
+    }
+
+    #[test]
+    fn finish_sends_a_final_frame_with_the_accumulated_tool_calls() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let (events, end) = frames(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"search\",\"arguments\":\"{\\\"q\\\":\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"rust\\\"}\"}}]}}]}\n\n"
+            ),
+        );
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(end.len(), 1, "{end:?}");
+        // 流里没有 finish_reason，工具有了，flush_final 按 has_tools 给 STOP。
+        assert_eq!(end[0]["candidates"][0]["finishReason"], "STOP");
+        assert_eq!(
+            end[0]["candidates"][0]["content"]["parts"][0]["functionCall"],
+            json!({"name": "search", "args": {"q": "rust"}})
+        );
+    }
+
+    #[test]
+    fn finish_sends_nothing_for_a_stream_that_never_gave_a_frame() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let (events, end) = frames(&mut enc, "");
+        assert!(events.is_empty(), "{events:?}");
+        assert!(end.is_empty(), "{end:?}");
     }
 }
