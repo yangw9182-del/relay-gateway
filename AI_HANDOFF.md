@@ -48485,6 +48485,212 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/gemini.rs    RC=0
 4. **`ch.Error` → Gemini 错误帧**、**响应侧 `functionCall.id` / `thoughtSignature` 输出**、**usage 别名（cache/reasoning → cachedContentTokenCount / thoughtsTokenCount）**：均需先定与现有输出/字节等价约束的取舍，暂缓。
 5. **纯测可选补**：`id: ""`/非字符串回落、snake_case `function_response` 带 id、显式 id 不在队列、同 id 重复入队。
 
+### 4.323 Gemini 请求侧：`functionResponse.response` 单键 `{output}` / `{error}` 拆包（gemini::unwrap_function_response）
+
+#### 4.323.1 本轮范围与结论
+
+§4.323 接 §4.322 的「已知取舍与接续」第 1 条：把 `request_to_chat` 里 `functionResponse.response` 的 **单键 `{"output": ...}` / `{"error": ...}` 拆包** 落地（行为级，最小面）：
+
+- 之前：`resp_str = fr.response` 是字符串原样，否则整个值 `to_string()`——Gemini CLI 把工具输出包成 `{"output":"ok"}` 时，Chat 侧工具消息的 `content` 是字面量 `{"output":"ok"}`（带花括号和键名），`{"error":"boom"}` 同理。
+- 现在：`response` 是**只含一个键** `output` 或 `error` 的对象时，拆出内层值：字符串原样、`null` 变成空串（上游 `json.Unmarshal` 把 `null` 解成字符串零值）、其余（对象/数组/数字/布尔）取紧凑 JSON 文本；多键对象、非对象、缺失、空 `response` 仍走旧逻辑逐字节不变。
+- 新增辅助函数 `unwrap_function_response(r: &Value) -> String`（gemini.rs L25–49），`functionResponse` 分支只改 `resp_str` 那一行（L198–204）。
+- gw-protocol 518 → **520**（+2 个新测），其余套件不变（gw-api 99 / gw-core 34 / gw-cli 4 / gw-runtime 146）。只改 `crates/gw-protocol/src/gemini.rs`。
+
+| 输入 `functionResponse.response` | 之前（Chat `tool.content`） | 本轮之后 |
+|---|---|---|
+| `{"output":"ok"}` | `{"output":"ok"}` | `ok` |
+| `{"output":{"a":1}}` | `{"output":{"a":1}}` | `{"a":1}` |
+| `{"error":"boom"}` | `{"error":"boom"}` | `boom` |
+| `{"error":{"code":7}}` | `{"error":{"code":7}}` | `{"code":7}` |
+| `{"output":null}` / `{"error":null}` | `{"output":null}` / `{"error":null}` | `""`（空串） |
+| `{"output":"ok","error":"no"}`（多键） | `{"error":"no","output":"ok"}`（对象整体） | 完全同旧 |
+| `"plain"`（字符串） | `plain` | 完全同旧 |
+| `[1,2]`（数组） | `[1,2]` | 完全同旧 |
+| `{"ok":true}`（单键但非 output/error） | `{"ok":true}` | 完全同旧 |
+| 缺失 `response` | `""` | 完全同旧 |
+| 空对象 `{}` | `{}` | 完全同旧 |
+
+**依据**：本地 `gemini.rs` `request_to_chat` L52–348（functionResponse 分支 L174–210，`resp_str` L198–204）；上游 `yetone/magpie` `internal/gateway/gemini.go` `functionResponseText` L630–656；`mag_chat.go` `ToolResult` L691–706 与 `failedAsText` L443（`{"devin": true, "qoder": true, "qoder-cn": true}`）；上游测试 `gemini_function_parts_test.go`（`functionResponse.response` 形状样例）、`gemini_call_id_stable_test.go`（`{"output":"ok"}` 样例）。
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `unwrap_function_response`：`r` 是对象且 `len()==1` 且该键为 `output` 或 `error` → 内层字符串原样 / `null` → `""` / 其余 `to_string()`；否则 `r` 字符串原样、其余 `to_string()`（与旧 `resp_str` 的 `match` 完全相同） |
+| 接线 | `gemini.rs` L201–204：`fr.get("response").map(unwrap_function_response).unwrap_or_default()`；`relay.rs` L806 仍调 `gemini::request_to_chat(raw_val, m, ...)`，一行未动 |
+| 依赖 | 无新增（Cargo.toml / Cargo.lock 不动） |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 518 → **520**）；`rustfmt --edition 2021 --check crates/gw-protocol/src/gemini.rs` RC=0；`cargo clippy -p gw-protocol --all-targets` RC=0；gemini.rs 0 warning |
+
+#### 4.323.2 契约一：单键 `{output}` / `{error}` 拆出内层值
+
+`unwrap_function_response`（L32–49）：
+
+| 步骤 | 代码 | 说明 |
+|---|---|---|
+| 只认单键对象 | `if let Some(map) = r.as_object() { if map.len() == 1 { ... } }` | 多键对象（如 `{output, error}` 同时出现）不拆，避免猜该取哪个键；非对象（字符串/数组/数字/布尔/null）不进 |
+| 键名 | `map.get("output").or_else(|| map.get("error"))` | 与上游 `functionResponseText` 同序：先 `output` 后 `error`（单键对象里两者互斥） |
+| 字符串 | `Value::String(s) => s.clone()` | 上游 `json.Unmarshal(e, &s) == nil` → `return s, ...` |
+| null | `Value::Null => String::new()` | 上游 `json.Unmarshal(null, &s)` 返回 `nil` 且 `s` 保持 `""`（Go 的 `encoding/json` 对 `null` 不报错）——所以 `{"output":null}` 与 `{"error":null}` 在上游都是空串，而不是 `"null"` |
+| 其余 | `other => other.to_string()` | 上游 `return string(o), ...`（对象/数组/数字/布尔的紧凑 JSON 原文，如 `{"a":1}`、`[1,2]`、`7`、`true`） |
+| 不拆时 | `match r { Value::String(s) => s.clone(), other => other.to_string() }` | 与改前 `resp_str` 的 `match` 逐字相同：字符串原样、其余紧凑 JSON |
+
+要点：
+
+1. **`error` 单键不带 `Error: ` 前缀**：上游 `functionResponseText` 对单键 `error` 返回 `isErr=true`，但 `mag_chat.go` `ToolResult` L703–705 只在 `p.IsError && failedAsText[host]` 时加 `"Error: "` 前缀，`failedAsText` 只有 `devin` / `qoder` / `qoder-cn` 三家（mag_chat.go L443）；本地 Chat 转换器没有 vendor 概念、也没有 `failedAsText`，所以 `{"error":"boom"}` 与 `{"output":"boom"}` 一样只拆值成 `"boom"`。这一口径写进 L25–31 注释与本节 4.323.4。
+2. **空 `response` 与缺失 `response` 仍是 `""`**：`.map(unwrap_function_response).unwrap_or_default()`——`response` 缺失时 `unwrap_or_default()` 给空串，与旧代码 `unwrap_or_default()` 一致；`response: null` 走 `unwrap_function_response(&Value::Null)` → `Null.to_string()` = `"null"`（旧代码也是 `"null"`，未改）。
+3. **紧凑 JSON**：`serde_json::Value::to_string()` 对对象/数组输出无空格的紧凑文本，与上游 `string(raw)` 里 `encoding/json` 解出的原文等价（上游 `functionResponseText` 的 `raw` 来自 `json.RawMessage`，保留请求体里的原文形式；本地 `serde_json` 解析后重排成紧凑形式——与本地旧行为、与 §4.312/§4.322 的 `args.to_string()`/`response.to_string()` 口径一致）。
+
+#### 4.323.3 契约二：`functionResponse` 只替换 `resp_str` 的来源
+
+`request_to_chat` 的 functionResponse 分支（L174–210）：
+
+| 步骤 | 代码 | 说明 |
+|---|---|---|
+| 取 name | `let name = fr.get("name").and_then(Value::as_str).unwrap_or("");` | 未变 |
+| 读 id | L180–197（§4.322 的显式 id 回配 / name FIFO） | 未变 |
+| response 文本 | 旧：`fr.get("response").map(\|r\| match r { Value::String(s) => s.clone(), other => other.to_string() }).unwrap_or_default()`；新：`fr.get("response").map(unwrap_function_response).unwrap_or_default()` | **唯一改动点**（L198–204 含 §4.323 注释） |
+| 产出 | `tool_responses.push({"role": "tool", "tool_call_id": cid, "content": resp_str})` | 未变 |
+
+要点：
+
+1. **两段逻辑完全等价于旧 `match` 的「非单键 output/error」分支**：`unwrap_function_response` 的末尾 `match r` 与旧内联闭包逐字相同，所有不满足「单键对象且键名是 output/error」的输入走到这里逐字节相同——无相关输入逐字节等价旧路径（无 `{output}`/`{error}` 包装的客户端一个字节不变）。
+2. **不读 `fr.parts`、不读 `response` 里的其它形状**：`functionResponse.parts`（上游 `functionResponseParts`，工具结果附带的 inlineData/fileData/text）仍未做；多键对象仍整体 JSON 化；`response` 缺失 / 非字符串非对象的旧行为不变（见 4.323.7）。
+3. **`function_response`（snake_case）同样生效**：分支开头 `p.get("functionResponse").or_else(|| p.get("function_response"))`，`resp_str` 的拆包对两种键名一样（上游 `geminiCamel` 把 snake_case 统一成 camel）。
+
+#### 4.323.4 上游对照
+
+| 本地点 | 上游对应（`yetone/magpie` `internal/gateway/gemini.go` / `chat.go`） | 是否同口径 |
+|---|---|---|
+| 单键 `{"output": s}` → 字符串原样 | `functionResponseText` L643–648：`if o, ok := m["output"]; ok && len(m) == 1 { var s string; if json.Unmarshal(o, &s) == nil { return s, false } return string(o), false }` | 一致（含 `null`→`""`：`json.Unmarshal(null, &s)` 返回 `nil` 且 `s==""`） |
+| 单键 `{"error": s}` → 字符串原样、无 `Error: ` 前缀 | `functionResponseText` L636–641 返回 `s, true`（`isErr=true`）；`mag_chat.go` `ToolResult` L691–706 只在 `p.IsError && failedAsText[host]` 时 `out = "Error: " + out`，`failedAsText` 仅 `devin`/`qoder`/`qoder-cn`（L443） | 拆值一致；**置 `isErr` 与 `failedAsText` 前缀未移植**（本地无 vendor 映射） |
+| 单键 `output`/`error` 内层为非字符串 → 紧凑 JSON | `return string(o), ...`（`json.RawMessage` 原文） | 语义一致（本地 `to_string()` 重新紧凑序列化） |
+| 多键对象 / 非对象 → 旧 `to_string` / 字符串原样 | `if json.Unmarshal(raw, &m) == nil { ... }` 不满足单键 → `if json.Unmarshal(raw, &s) == nil { return s, false }` → `return string(raw), false` | 一致 |
+| `response` 缺失 → `""` | `if len(raw) == 0 { return "", false }`（本地 `unwrap_or_default()`） | 一致 |
+| `functionResponse.parts` | `functionResponseParts` L599–625：inlineData/fileData 图片进 `Images`、其它进 `files`、`p.Text != "" && !p.Thought` 以 `\n\n` 拼到 text | **未移植**（4.323.7） |
+| 工具结果附带图片的注记 `[The tool returned N images; ...]` | `mag_chat.go` `ToolResult` L693–702 | **未移植**（本地 Chat 转换器无工具结果图片模型） |
+
+#### 4.323.5 新增 2 个测试（`mod tests` 末尾，§4.322 之后）
+
+注释行 `// ---- §4.323：functionResponse.response 的 {output} / {error} 单键拆包 ----` 在 L3036，2 个 `#[test]` 在 L3039–3099：
+
+| # | 测试（`fn` 行） | 输入 | 断言要点 |
+|---|---|---|---|
+| 1 | `function_response_single_key_output_and_error_are_unwrapped`（L3039） | model 4 个 `functionCall{name:"f"}`（id-less）；user 4 个 `functionResponse{name:"f"}`，`response` 依次 `{"output":"ok"}`、`{"output":{"a":1}}`、`{"error":"boom"}`、`{"error":{"code":7}}` | `messages[1].content=="ok"`；`messages[2].content=="{\"a\":1}"`；`messages[3].content=="boom"`；`messages[4].content=="{\"code\":7}"` |
+| 2 | `function_response_other_shapes_keep_the_old_json_or_string`（L3064） | model 6 个 id-less `functionCall{name:"f"}`；user 6 个响应：`{"output":"ok","error":"no"}`（多键）、`"plain"`、`[1,2]`、无 `response`、`{"output":null}`、`{"error":null}` | 多键 `content` 同时含 `"output"` 与 `"error"`；`"plain"` → `"plain"`；`[1,2]` → `"[1,2]"`；无 response → `""`；`{"output":null}` → `""`；`{"error":null}` → `""` |
+
+测试 1 覆盖「单键 output/error × 字符串/非字符串」四种组合——旧代码下 `messages[1].content` 是 `{"output":"ok"}`，直接打红；测试 2 覆盖「不拆」的六种回归面（含 `null` 内层——这是我们与上游 `json.Unmarshal` 对齐后的口径，旧代码 `null` 会输出 `{"output":null}`）。旧测 `request_pairs_function_response_with_prior_call_id`（L1115，`response:{"ok":true}`）不受影响：单键但键名不是 output/error → 旧路径 `{"ok":true}`；§4.322 四个新测（L2960–3032）只断言 id，不依赖 `content` 文本。
+
+#### 4.323.6 接入点与门禁 / 改动清单
+
+```text
+gemini.rs（本轮：新增 unwrap_function_response + functionResponse 分支 resp_str 一行 + mod tests 末尾注释 + 2 个新测）
+├─ extract_gemini_system（L15–23）                                      ← 未改
+├─ unwrap_function_response（L25–49）                                   ← 新增
+├─ request_to_chat（L52–348）
+│  ├─ functionCall 分支（L152–173：§4.322 显式 id）                      ← 未改
+│  ├─ functionResponse 分支（L174–210）
+│  │  ├─ id 配对（L180–197：§4.322）                                      ← 未改
+│  │  └─ resp_str（L198–204）：fr.get("response").map(unwrap_function_response) ← 改
+│  └─ 其余（inlineData / fileData / generationConfig / tools / toolConfig）← 未改
+├─ thinking_effort / delta_thinking（L363–398）                           ← 未改
+├─ chat_choice_index（L404） / parts_text（L438） / MdCode（L494–563）     ← 未改
+├─ split_leading_thought（L569） / response_from_chat（L588–670）          ← 未改
+├─ GeminiStreamEncoder（L681–1064）                                        ← 未改
+└─ mod tests（L1067）
+   ├─ request_pairs_function_response_with_prior_call_id（L1115）           ← 未改（仍过）
+   ├─ …§4.311–§4.322 各段（L1523–3032）                                    ← 未改
+   └─ L3036 注释 + 新测 1–2（L3039 / L3064）；文件末 `}` L3100
+```
+
+| 覆盖范围 | 状态 |
+|---|---|
+| 单键 `{output}` / `{error}` × 字符串 / 非字符串内层 | 本轮覆盖（新测 1） |
+| `{output:null}` / `{error:null}` → `""` | 本轮覆盖（新测 2） |
+| 多键对象、纯字符串、数组、无 response、单键非 output/error（旧测） | 本轮覆盖（新测 2 + 旧测 L1115） |
+| `function_response` snake_case 拆包、`response:null`、`functionResponse.parts`、`isErr`/`failedAsText`、工具结果图片注记 | 按代码口径未单测或不移植（见 4.323.7） |
+
+```text
+cargo check --workspace                                            RC=0
+cargo test --workspace                                             RC=0
+  gw-protocol  520 passed  （518 → 520：+2）
+  gw-api        99 passed
+  gw-runtime   146 passed
+  gw-core       34 passed
+  gw-cli         4 passed
+cargo clippy -p gw-protocol --all-targets                          RC=0；gemini.rs 0 warning
+rustfmt --edition 2021 --check crates/gw-protocol/src/gemini.rs    RC=0
+```
+
+改动文件：
+
+| 文件 | 改动 |
+|---|---|
+| `crates/gw-protocol/src/gemini.rs` | 127305 B / 3009 行 → **131626 B / 3100 行**（+4321 B / +91 行）：新增 `unwrap_function_response` 25 行（含 7 行注释）+ 尾部函数 `request_to_chat` 整体后移 25 行；`resp_str` 3 行替换（含 §4.323 注释 3 行）；测试区 L3036–3099 注释 + 2 测 + 59 行（含 null 边界） |
+| 其它文件 | 无（`relay.rs`、`chat.rs`、`responses.rs`、`anthropic.rs`、`completions.rs`、`sse.rs`、`Cargo.toml` 一行未动） |
+
+#### 4.323.7 行号对照（§4.323 后 `gemini.rs`，131626 B / 3100 行 / 0 CR）
+
+| 函数 / 段 | 行 |
+|---|---|
+| `extract_gemini_system` | L15–23 |
+| `unwrap_function_response`（§4.323） | L25–49（注释 L25–31、`fn` L32） |
+| `request_to_chat` | L52–348（functionCall L152–173；functionResponse L174–210：id 读 L180–197、`resp_str` L198–204、tool 消息 L205–209） |
+| `thinking_effort` / `delta_thinking` | L363–384 / L389–398 |
+| `chat_choice_index` | L404–431 |
+| `parts_text` | L438–472 |
+| `THOUGHT_TAGS` / `trim_lead_space` | L475 / L485–487 |
+| `MdCode` / `impl MdCode`（含 `find`） | L494–501 / L503–563 |
+| `split_leading_thought` | L569–584 |
+| `response_from_chat` | L588–670 |
+| `GToolAcc` | L673–678 |
+| `GeminiStreamEncoder` 字段 / `impl` / `impl StreamEncoder` | L681–709 / L711–905 / L907–1064 |
+| `mod tests` / `stream_payloads` | L1067 / L1242 |
+| §4.311 注释 | L1523 |
+| §4.312 注释 | L1818 |
+| §4.313 注释 | L1881 |
+| §4.314 注释 | L1976 |
+| §4.315 注释 | L2112 |
+| §4.316 注释 | L2252 |
+| §4.317 注释 | L2374 |
+| §4.318 注释 | L2517 |
+| §4.319 注释 | L2620 |
+| §4.320 注释 | L2702 |
+| §4.321 注释 | L2883 |
+| §4.322 注释 + 新测 1–4 | L2957 / L2960 / L2975 / L2988 / L3009 |
+| §4.323 注释 + 新测 1–2 | L3036 / L3039 / L3064；文件末 `}` L3100 |
+
+#### 4.323.8 已知取舍与接续
+
+**不漂移的边界**：
+
+1. **无 `{output}`/`{error}` 单键包装的输入逐字节等价旧代码**：`unwrap_function_response` 末尾 `match r` 与旧内联闭包逐字相同；多键对象、纯字符串、数组、缺失 `response`、单键非 output/error（旧测 L1115 的 `{"ok":true}`）全部走同一路径，§4.311–§4.322 的 518 测 + 2 个逻辑不变的旧测全部不变。
+2. **只碰 `request_to_chat` 的 `resp_str`**：响应侧（`response_from_chat`、`GeminiStreamEncoder`）一行未动。
+
+**未移植的上游行为（留作后续节候选）**：
+
+- **`functionResponse.parts`（上游 `functionResponseParts` L599–625）**：工具结果里附带的 `parts[].inlineData` / `fileData`（图片进工具结果图片、其它文件跟进本轮）与 `parts[].text`（`!thought` 时以 `\n\n` 追加到 response 文本，且只有 `TrimSpace(text) != ""` 时才加分隔符）——本地 `functionResponse` 分支只看 `response`/`name`/`id`，`parts` 不读。接 §4.312/§4.310 的 inlineData/fileData 口径。
+- **`isErr` 与 `failedAsText` 前缀（上游 `mag_chat.go` L443 / L691–706）**：上游单键 `{"error": ...}` 标 `IsError=true`，仅 `devin`/`qoder`/`qoder-cn` 三家（`failedAsText[host]`）在 Chat 工具消息前加 `"Error: "`；本地 Chat 转换器无 vendor 维度（`host` 在 relay 层），未移植。若以后要做，需要 `request_to_chat` 能拿到 host/vendor。
+- **工具结果图片注记**：上游 `ToolResult` L693–702 当 `len(p.Images) > 0` 时在文本尾部追加 `[The tool returned an image; it follows in the next message.]`（N 张用复数句）；本地无工具结果图片模型（依赖 `functionResponse.parts` 先落地）。
+- **响应轮 role 修正（上游 `responseTurn`）**：上游遇到 `functionResponse` 把当前消息 role 切到 `"user"`（哪怕客户端把它放在 `role:"model"` 下，否则 Vertex 拒绝尾轮），且同一 content 里 `functionResponse` 之后的非 functionCall part 也归 user 轮；本地只看 content 顶层的 `role`（model→assistant，其它→user），不按 part 类型切 role。
+- **`call_g_N` 确定性合成 id**（上游 `nextSynthID`，§4.322.8 已记）：本地保持 `make_id` 带时间戳。
+- **`thoughtSignature`**：本地既定「无签名层」口径（§4.283/§4.274/§4.307/§4.309/§4.310 各自 .8），不读不写。
+- **`ch.Error` → Gemini 错误帧**、**响应侧 `functionCall.id` / `thoughtSignature` 输出**、**usage 别名（cache/reasoning → cachedContentTokenCount / thoughtsTokenCount）**：均需先定与现有输出/字节等价约束的取舍，暂缓。
+
+**与新测相关的未单测边界**：
+
+- `function_response`（snake_case）的 `{output}`/`{error}` 拆包未单测（代码同分支）；
+- `response: null` 保持旧 `"null"` 字符串，未单测；
+- 单键 `output` 内层为数字/布尔（`7` / `true`）走 `other.to_string()`，未单测（与对象同分支）。
+
+**与最近几节的接续**：§4.311 流式/整段思考标签块 + `MdCode`；§4.313 流式 `extra_content.google.thought` 标记块；§4.314 流式 typed parts 数组；§4.315 非流式 typed parts 数组；§4.316 流式 `finish()` 断流补 final；§4.317 `MdCode` 边界补测；§4.318 同一 index 新 id 开新调用；§4.319 流式 choice index 锁定；§4.320 marked 块 typed parts / 极角 `<thi` 收尾 / 跨块反引号 hold；§4.321 被标极角 `<thi` 断流收尾 / 跨块 hold 的行内 span 与行中反引号 run；§4.322 请求侧 functionCall / functionResponse 显式 id 保留与配对；§4.323（本节）`functionResponse.response` 单键 `{output}`/`{error}` 拆包。
+
+**下一节优先候选**：
+
+1. **`functionResponse.parts`（工具结果文本/图片/文件）**：接 §4.312/§4.310 的 inlineData/fileData 口径，拆 `parts[].text`（`!thought`，`\n\n` 拼接）进 response 文本；图片/文件部分需先定本地 Chat 工具消息的承载形状（Chat 的 `role:tool` 只放文本，图片本地是追加成下一条 user 的 `image_url` 还是沿用 `[attachment ...]` 文字）。
+2. **响应轮 role 修正（`responseTurn`）**：`functionResponse` 所在 content 顶层的 role 若是 `model`，把该 content 的响应轮按 `"user"` 处理（以及同一 content 里 `functionResponse` 之后的非 functionCall part 归 user 轮）——纯请求侧 role 口径，影响 `messages` 的角色分配。
+3. **`ch.Error` → Gemini 错误帧**：上游 `geminiEncoder.event` 的 `KError`（`code := cmp.Or(ev.Status, 502)`、`{code, message, status: geminiStatus(code)}`、可选 `details`）——需先看本地 `relay.rs` 流内错误事件有没有传递到 `StreamEncoder`（`on_event` 只收 `SseEvent`，无 error 分支）。
+4. **响应侧 `functionCall.id` 输出 / `thoughtSignature`**：`response_from_chat` 与流式 `flush_final`/`end` 的 `functionCall` 现在 `{name, args}` 无 `id`；要输出 id 需连同签名层口径一起定。
+5. **usage 别名（cache/reasoning → `cachedContentTokenCount` / `thoughtsTokenCount`，上游 `Usage.gemini()` L761–771）**：本地 `usage_num` 只认 `prompt_tokens`/`completion_tokens`/`total_tokens`，未映射 cache/reasoning 字段。
+6. **纯测可选补**：`id: ""`/非字符串回落、snake_case `function_response` 带 id、显式 id 不在队列、同 id 重复入队；`function_response` snake_case 的 `{output}` 拆包。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
