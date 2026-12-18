@@ -5,7 +5,7 @@ members = [
     "crates/gw-protocol"]
 
 [workspace.package]
-version = "0.2.234"
+version = "0.2.235"
 edition = "2021"
 authors = ["relay gateway"]
 license = "MIT"
