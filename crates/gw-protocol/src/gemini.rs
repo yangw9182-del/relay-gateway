@@ -692,6 +692,73 @@ fn split_leading_thought(t: &str) -> Option<(String, String)> {
     None
 }
 
+/// §4.325：`usage` 里一份嵌套对象的数字（不是对象 / 缺键 → 0）。
+fn usage_nested_num(usage: &Value, obj_key: &str, key: &str) -> u64 {
+    usage
+        .get(obj_key)
+        .and_then(|v| v.get(key))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
+/// §4.325：Chat `usage` 里的缓存读 / 写与推理计数，对齐上游 `mag_chat.go`
+/// `cUsage.counted()` 的读法：
+/// - 缓存读 / 写先取 `prompt_tokens_details.{cached_tokens,cache_write_tokens}`；
+///   读为 0 时按 `prompt_cache_hit_tokens`（DeepSeek）→ 顶层 `cached_tokens`
+///   （Moonshot）→ `num_cached_tokens`（Mistral）补；
+/// - 读与写都还是 0 时，才退到 Anthropic 的 `cache_read_input_tokens` /
+///   `cache_creation_input_tokens`；
+/// - `whole`：`prompt_tokens` 本来就把缓存算在里面（OpenAI 口径，也是默认）；
+///   Anthropic 名字下且 `prompt_tokens` 包不住读写之和时是 false，`prompt_tokens`
+///   只是未命中的那部分，要补成 `未命中 + 读 + 写`（上游 `Usage.prompt()`）；
+/// - 推理计数取 `completion_tokens_details.reasoning_tokens`，为 0 时取顶层
+///   `reasoning_tokens`（Copilot）。
+///
+/// 没有任何缓存 / 推理字段时读、写、推理都是 0，调用方按旧公式输出。
+/// 返回 `(cache_read, cache_write, whole)`。
+fn usage_cache_split(usage: &Value) -> (u64, u64, bool) {
+    let mut cache_read = usage_nested_num(usage, "prompt_tokens_details", "cached_tokens");
+    let mut cache_write = usage_nested_num(usage, "prompt_tokens_details", "cache_write_tokens");
+    for k in [
+        "prompt_cache_hit_tokens",
+        "cached_tokens",
+        "num_cached_tokens",
+    ] {
+        if cache_read == 0 {
+            cache_read = usage_num(usage, &[k]).unwrap_or(0);
+        }
+    }
+    let mut whole = true;
+    if cache_read == 0 && cache_write == 0 {
+        cache_read = usage_num(usage, &["cache_read_input_tokens"]).unwrap_or(0);
+        cache_write = usage_num(usage, &["cache_creation_input_tokens"]).unwrap_or(0);
+        let base = usage_num(usage, &["prompt_tokens"]).unwrap_or(0);
+        whole = base >= cache_read.saturating_add(cache_write);
+    }
+    (cache_read, cache_write, whole)
+}
+
+fn usage_reasoning(usage: &Value) -> u64 {
+    let nested = usage_nested_num(usage, "completion_tokens_details", "reasoning_tokens");
+    if nested > 0 {
+        nested
+    } else {
+        usage_num(usage, &["reasoning_tokens"]).unwrap_or(0)
+    }
+}
+
+/// §4.325：给 `usageMetadata` 的 `cachedContentTokenCount` / `thoughtsTokenCount`
+/// 与减过思考的 `candidatesTokenCount`。只在确有缓存读或推理计数时加这两个键；
+/// 没有相关输入时只写回原来的三个键，一个字节不变。
+fn usage_metadata(meta: &mut Map<String, Value>, cached: u64, reasoning: u64) {
+    if cached > 0 {
+        meta.insert("cachedContentTokenCount".to_string(), json!(cached));
+    }
+    if reasoning > 0 {
+        meta.insert("thoughtsTokenCount".to_string(), json!(reasoning));
+    }
+}
+
 /// §4.307：Chat 回复带的思考（经 `thinking_of` 取）变成排在文本前面的
 /// `{"thought": true, "text": ...}` part（Gemini 的 thought part）。
 pub fn response_from_chat(chat: &Value, req_model: &str) -> Value {
@@ -759,9 +826,32 @@ pub fn response_from_chat(chat: &Value, req_model: &str) -> Value {
     }
 
     let usage = chat.get("usage").unwrap_or(&Value::Null);
-    let pt = usage_num(usage, &["prompt_tokens"]).unwrap_or(0);
+    // §4.325：无缓存 / 推理字段时 `pt`/`ct`/`tt` 与旧公式逐字节相同。有缓存读时
+    // `promptTokenCount` 是上游 `Usage.prompt()` = 输入（不含缓存）+ 读 + 写；有推理
+    // 计数时 `candidatesTokenCount` 是 `max(completion_tokens - reasoning, 0)`，
+    // 两者分别追加 `cachedContentTokenCount` / `thoughtsTokenCount`（上游
+    // `Usage.gemini()`，mag_gemini.go L761–771）。
+    let raw_pt = usage_num(usage, &["prompt_tokens"]).unwrap_or(0);
     let ct = usage_num(usage, &["completion_tokens"]).unwrap_or(0);
-    let tt = usage_num(usage, &["total_tokens"]).unwrap_or(pt + ct);
+    let (cache_read, cache_write, whole) = usage_cache_split(usage);
+    let pt = if whole {
+        raw_pt
+    } else {
+        raw_pt
+            .saturating_add(cache_read)
+            .saturating_add(cache_write)
+    };
+    let reasoning = usage_reasoning(usage);
+    let cand = ct.saturating_sub(reasoning);
+    let mut tt = usage_num(usage, &["total_tokens"]).unwrap_or(pt + ct);
+    if pt != raw_pt || cand != ct {
+        tt = tt.max(pt.saturating_add(ct));
+    }
+    let mut meta = Map::new();
+    meta.insert("promptTokenCount".to_string(), json!(pt));
+    meta.insert("candidatesTokenCount".to_string(), json!(cand));
+    meta.insert("totalTokenCount".to_string(), json!(tt));
+    usage_metadata(&mut meta, cache_read, reasoning);
 
     json!({
         "candidates": [{
@@ -769,11 +859,7 @@ pub fn response_from_chat(chat: &Value, req_model: &str) -> Value {
             "finishReason": gemini_finish(finish, !calls.is_empty()),
             "index": 0
         }],
-        "usageMetadata": {
-            "promptTokenCount": pt,
-            "candidatesTokenCount": ct,
-            "totalTokenCount": tt
-        },
+        "usageMetadata": meta,
         "modelVersion": model,
     })
 }
@@ -795,6 +881,9 @@ pub struct GeminiStreamEncoder {
     pt: u64,
     ct: u64,
     tt: u64,
+    /// §4.325：最近一个 usage 上的缓存读 / 推理计数（0 = 没说）。
+    cache_read: u64,
+    reasoning: u64,
     finished: bool,
     /// §4.311：开头攒着的正文（可能是思考标签的开头，或者还在思考块里待续的尾巴），
     /// 对应上游 `chatDecoder` 的 `lead`。
@@ -826,6 +915,8 @@ impl GeminiStreamEncoder {
             pt: 0,
             ct: 0,
             tt: 0,
+            cache_read: 0,
+            reasoning: 0,
             finished: false,
             lead: String::new(),
             thought: false,
@@ -996,17 +1087,26 @@ impl GeminiStreamEncoder {
                 }));
             }
         }
+        // §4.325：与 response_from_chat 同一套 usage 读法（缓存读 / 写、推理计数）；
+        // 没有相关字段时 `candidatesTokenCount`/`totalTokenCount` 与旧公式相同。
+        let mut meta = Map::new();
+        meta.insert("promptTokenCount".to_string(), json!(self.pt));
+        meta.insert(
+            "candidatesTokenCount".to_string(),
+            json!(self.ct.saturating_sub(self.reasoning)),
+        );
+        meta.insert(
+            "totalTokenCount".to_string(),
+            json!(self.tt.max(self.pt + self.ct)),
+        );
+        usage_metadata(&mut meta, self.cache_read, self.reasoning);
         let payload = json!({
             "candidates": [{
                 "content": {"role": "model", "parts": parts},
                 "finishReason": gemini_finish(self.finish_reason.as_deref(), has_tools),
                 "index": 0
             }],
-            "usageMetadata": {
-                "promptTokenCount": self.pt,
-                "candidatesTokenCount": self.ct,
-                "totalTokenCount": self.tt.max(self.pt + self.ct)
-            },
+            "usageMetadata": meta,
             "modelVersion": self.model,
         });
         out.push(frame(None, &payload.to_string()));
@@ -1037,6 +1137,17 @@ impl StreamEncoder for GeminiStreamEncoder {
             if let Some(n) = usage_num(u, &["total_tokens"]) {
                 self.tt = n;
             }
+            // §4.325：流式里没有 relay 的 `openai_usage` 补名，别名在这里按同一套读法取；
+            // 缓存读 / 推理计数为 0 时不改旧字段。
+            let (cache_read, cache_write, whole) = usage_cache_split(u);
+            if !whole {
+                self.pt = self
+                    .pt
+                    .saturating_add(cache_read)
+                    .saturating_add(cache_write);
+            }
+            self.cache_read = cache_read;
+            self.reasoning = usage_reasoning(u);
         }
         let Some(choices) = v.get("choices").and_then(Value::as_array) else {
             return out;
@@ -3320,6 +3431,163 @@ mod tests {
         assert_eq!(
             chat["messages"][2]["content"],
             "[attachment application/pdf][attachment text/plain: https://x/a.txt]"
+        );
+    }
+
+    // ---- §4.325：usageMetadata 的缓存 / 推理计数 ----
+
+    fn whole_reply_with_usage(usage: Value) -> Value {
+        let chat = json!({
+            "model": "gemini-2.5-flash",
+            "choices": [{"message": {"role": "assistant", "content": "Hi"}, "finish_reason": "stop"}],
+            "usage": usage
+        });
+        response_from_chat(&chat, "gemini-2.5-flash")["usageMetadata"].clone()
+    }
+
+    #[test]
+    fn usage_metadata_reports_cached_and_thought_counts_from_details() {
+        let meta = whole_reply_with_usage(json!({
+            "prompt_tokens": 120,
+            "completion_tokens": 30,
+            "total_tokens": 150,
+            "prompt_tokens_details": {"cached_tokens": 100, "cache_write_tokens": 5},
+            "completion_tokens_details": {"reasoning_tokens": 12}
+        }));
+        assert_eq!(
+            meta,
+            json!({
+                "promptTokenCount": 120,
+                "candidatesTokenCount": 18,
+                "totalTokenCount": 150,
+                "cachedContentTokenCount": 100,
+                "thoughtsTokenCount": 12
+            })
+        );
+    }
+
+    #[test]
+    fn usage_metadata_reads_the_cache_and_reasoning_alias_fields() {
+        for (usage, cached, reasoning) in [
+            (
+                json!({"prompt_tokens": 50, "completion_tokens": 9, "prompt_cache_hit_tokens": 40}),
+                40u64,
+                0u64,
+            ),
+            (
+                json!({"prompt_tokens": 50, "completion_tokens": 9, "cached_tokens": 30}),
+                30,
+                0,
+            ),
+            (
+                json!({"prompt_tokens": 50, "completion_tokens": 9, "num_cached_tokens": 20}),
+                20,
+                0,
+            ),
+            (
+                json!({"prompt_tokens": 50, "completion_tokens": 9, "reasoning_tokens": 4}),
+                0,
+                4,
+            ),
+        ] {
+            let meta = whole_reply_with_usage(usage);
+            assert_eq!(meta["promptTokenCount"], 50);
+            assert_eq!(meta["candidatesTokenCount"], 9 - reasoning, "{meta}");
+            assert_eq!(meta["totalTokenCount"], 59, "{meta}");
+            if cached > 0 {
+                assert_eq!(meta["cachedContentTokenCount"], cached, "{meta}");
+            } else {
+                assert!(meta.get("cachedContentTokenCount").is_none(), "{meta}");
+            }
+            if reasoning > 0 {
+                assert_eq!(meta["thoughtsTokenCount"], reasoning, "{meta}");
+            } else {
+                assert!(meta.get("thoughtsTokenCount").is_none(), "{meta}");
+            }
+        }
+    }
+
+    #[test]
+    fn usage_metadata_anthropic_cache_names_join_the_prompt_count() {
+        let meta = whole_reply_with_usage(json!({
+            "prompt_tokens": 5,
+            "completion_tokens": 7,
+            "total_tokens": 12,
+            "cache_read_input_tokens": 100,
+            "cache_creation_input_tokens": 20
+        }));
+        assert_eq!(meta["promptTokenCount"], 125);
+        assert_eq!(meta["candidatesTokenCount"], 7);
+        assert_eq!(meta["totalTokenCount"], 132);
+        assert_eq!(meta["cachedContentTokenCount"], 100);
+        assert!(meta.get("thoughtsTokenCount").is_none());
+    }
+
+    #[test]
+    fn usage_metadata_without_cache_or_reasoning_keeps_the_three_keys() {
+        let meta = whole_reply_with_usage(json!({
+            "prompt_tokens": 3,
+            "completion_tokens": 2,
+            "total_tokens": 5
+        }));
+        assert_eq!(
+            meta,
+            json!({
+                "promptTokenCount": 3,
+                "candidatesTokenCount": 2,
+                "totalTokenCount": 5
+            })
+        );
+        assert_eq!(
+            serde_json::to_string(&meta).unwrap(),
+            r#"{"promptTokenCount":3,"candidatesTokenCount":2,"totalTokenCount":5}"#
+        );
+    }
+
+    #[test]
+    fn streamed_usage_reports_cached_and_thought_counts_in_the_final_frame() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":30,\"total_tokens\":150,\"prompt_tokens_details\":{\"cached_tokens\":100},\"completion_tokens_details\":{\"reasoning_tokens\":12}}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 2, "{events:?}");
+        let end = &events[1];
+        assert_eq!(end["candidates"][0]["finishReason"], "STOP");
+        assert_eq!(
+            end["usageMetadata"],
+            json!({
+                "promptTokenCount": 120,
+                "candidatesTokenCount": 18,
+                "totalTokenCount": 150,
+                "cachedContentTokenCount": 100,
+                "thoughtsTokenCount": 12
+            })
+        );
+    }
+
+    #[test]
+    fn streamed_usage_without_cache_or_reasoning_is_unchanged() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            concat!(
+                "data: {\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(
+            events[0]["usageMetadata"],
+            json!({
+                "promptTokenCount": 3,
+                "candidatesTokenCount": 2,
+                "totalTokenCount": 5
+            })
         );
     }
 }
