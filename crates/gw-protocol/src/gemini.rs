@@ -92,6 +92,7 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
             let mut content_parts: Vec<Value> = Vec::new();
             let mut tool_calls: Vec<Value> = Vec::new();
             let mut tool_responses: Vec<Value> = Vec::new();
+            let mut seen_parts: Vec<Value> = Vec::new();
 
             for p in parts {
                 // §4.309：Gemini 的思考 part（`"thought": true`）是模型内部推理，
@@ -198,10 +199,110 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
                     // §4.323：Gemini CLI 把工具输出包成单键 {"output": ...} 或
                     // {"error": ...}，拆出内层（字符串原样，其余取 JSON 文本）；
                     // 其余形状照旧（字符串原样、对象/数组整体 JSON 化、缺失为空串）。
-                    let resp_str = fr
+                    // §4.324：`functionResponse.parts` 与上游 `functionResponseParts`
+                    // 对应：非 thought 的 text 以空行接在结果文字后面；image/* 的
+                    // inlineData / fileData 记成工具返回的图片（工具消息文字末尾加
+                    // `[The tool returned N images; ...]` 注记，图片本身放进紧随的
+                    // user 消息，前缀 `[From the result of <name> (tool call <id>):]`）；
+                    // 其余类型折成 `[attachment 类型]` 文字，留在同一轮 user 内容里。
+                    // 没有 parts 时一个字节不变。
+                    let mut resp_str = fr
                         .get("response")
                         .map(unwrap_function_response)
                         .unwrap_or_default();
+                    let mut images: Vec<Value> = Vec::new();
+                    if let Some(Value::Array(fr_parts)) = fr.get("parts") {
+                        for fp in fr_parts {
+                            if fp.get("thought").and_then(Value::as_bool) == Some(true) {
+                                continue;
+                            }
+                            if let Some(t) = fp.get("text").and_then(Value::as_str) {
+                                if !t.is_empty() {
+                                    if !resp_str.trim().is_empty() {
+                                        resp_str.push_str("\n\n");
+                                    }
+                                    resp_str.push_str(t);
+                                }
+                            } else if let Some(inl) =
+                                fp.get("inlineData").or_else(|| fp.get("inline_data"))
+                            {
+                                let mt = inl
+                                    .get("mimeType")
+                                    .or_else(|| inl.get("mime_type"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                if mt.starts_with("image/") {
+                                    let data =
+                                        inl.get("data").and_then(Value::as_str).unwrap_or("");
+                                    images.push(json!({
+                                        "type": "image_url",
+                                        "image_url": {"url": format!("data:{mt};base64,{data}")}
+                                    }));
+                                } else {
+                                    content_parts.push(json!({
+                                        "type": "text",
+                                        "text": format!("[attachment {mt}]")
+                                    }));
+                                }
+                            } else if let Some(fd) =
+                                fp.get("fileData").or_else(|| fp.get("file_data"))
+                            {
+                                let mt = fd
+                                    .get("mimeType")
+                                    .or_else(|| fd.get("mime_type"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                let uri = fd
+                                    .get("fileUri")
+                                    .or_else(|| fd.get("file_uri"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                if mt.starts_with("image/") {
+                                    let url = if uri.is_empty() {
+                                        format!("data:{mt};base64,")
+                                    } else {
+                                        uri.to_string()
+                                    };
+                                    images.push(json!({
+                                        "type": "image_url",
+                                        "image_url": {"url": url}
+                                    }));
+                                } else {
+                                    let text = if uri.is_empty() {
+                                        format!("[attachment {mt}]")
+                                    } else {
+                                        format!("[attachment {mt}: {uri}]")
+                                    };
+                                    content_parts.push(json!({"type": "text", "text": text}));
+                                }
+                            }
+                        }
+                    }
+                    if !images.is_empty() {
+                        let note = if images.len() > 1 {
+                            format!(
+                                "[The tool returned {} images; they follow in the next message.]",
+                                images.len()
+                            )
+                        } else {
+                            "[The tool returned an image; it follows in the next message.]"
+                                .to_string()
+                        };
+                        if !resp_str.trim().is_empty() {
+                            resp_str.push_str("\n\n");
+                        }
+                        resp_str.push_str(&note);
+                        let of = if name.is_empty() {
+                            format!("tool call {cid}")
+                        } else {
+                            format!("{name} (tool call {cid})")
+                        };
+                        seen_parts.push(json!({
+                            "type": "text",
+                            "text": format!("[From the result of {of}:]")
+                        }));
+                        seen_parts.extend(images);
+                    }
                     tool_responses.push(json!({
                         "role": "tool",
                         "tool_call_id": cid,
@@ -212,6 +313,14 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
 
             if !tool_responses.is_empty() {
                 messages.extend(tool_responses);
+            }
+            if !seen_parts.is_empty() {
+                if role == "user" && !content_parts.is_empty() {
+                    seen_parts.extend(content_parts);
+                    content_parts = seen_parts;
+                } else {
+                    messages.push(json!({"role": "user", "content": seen_parts}));
+                }
             }
             if role == "assistant" {
                 if !tool_calls.is_empty() || !content_parts.is_empty() {
@@ -3096,5 +3205,121 @@ mod tests {
         assert_eq!(chat["messages"][4]["content"], "");
         assert_eq!(chat["messages"][5]["content"], "");
         assert_eq!(chat["messages"][6]["content"], "");
+    }
+
+    // ---- §4.324：functionResponse.parts 的文字、图片与文件 ----
+
+    #[test]
+    fn function_response_parts_text_appends_after_a_blank_line() {
+        let req = json!({
+            "contents": [
+                {"role": "model", "parts": [
+                    {"functionCall": {"id": "c1", "name": "f"}},
+                    {"functionCall": {"id": "c2", "name": "f"}},
+                    {"functionCall": {"id": "c3", "name": "f"}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"id": "c1", "name": "f", "response": {"output": "ok"}, "parts": [
+                        {"text": "extra"},
+                        {"thought": true, "text": "hidden"}
+                    ]}},
+                    {"functionResponse": {"id": "c2", "name": "f", "response": {"output": ""}, "parts": [
+                        {"text": "only"}
+                    ]}},
+                    {"functionResponse": {"id": "c3", "name": "f", "parts": [
+                        {"text": "t1"},
+                        {"text": "t2"}
+                    ]}}
+                ]}
+            ]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["messages"][1]["content"], "ok\n\nextra");
+        assert_eq!(chat["messages"][2]["content"], "only");
+        assert_eq!(chat["messages"][3]["content"], "t1\n\nt2");
+    }
+
+    #[test]
+    fn function_response_parts_images_add_note_and_follow_in_a_user_message() {
+        let req = json!({
+            "contents": [
+                {"role": "model", "parts": [
+                    {"functionCall": {"id": "call_1", "name": "shot"}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"id": "call_1", "name": "shot", "response": {"output": "ok"}, "parts": [
+                        {"inlineData": {"mimeType": "image/png", "data": "AAAA"}},
+                        {"fileData": {"mimeType": "image/jpeg", "fileUri": "https://x/i.jpg"}}
+                    ]}}
+                ]}
+            ]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(chat["messages"][1]["role"], "tool");
+        assert_eq!(
+            chat["messages"][1]["content"],
+            "ok\n\n[The tool returned 2 images; they follow in the next message.]"
+        );
+        assert_eq!(chat["messages"][2]["role"], "user");
+        assert_eq!(
+            chat["messages"][2]["content"],
+            json!([
+                {"type": "text", "text": "[From the result of shot (tool call call_1):]"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                {"type": "image_url", "image_url": {"url": "https://x/i.jpg"}}
+            ])
+        );
+    }
+
+    #[test]
+    fn function_response_parts_image_prefixes_the_same_turn_user_content() {
+        let req = json!({
+            "contents": [
+                {"role": "model", "parts": [{"functionCall": {"id": "c9", "name": "view"}}]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"id": "c9", "name": "view", "parts": [
+                        {"inlineData": {"mimeType": "image/png", "data": "BBBB"}}
+                    ]}},
+                    {"text": "now explain"}
+                ]}
+            ]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(
+            chat["messages"][1]["content"],
+            "[The tool returned an image; it follows in the next message.]"
+        );
+        assert_eq!(
+            chat["messages"][2]["content"],
+            json!([
+                {"type": "text", "text": "[From the result of view (tool call c9):]"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,BBBB"}},
+                {"type": "text", "text": "now explain"}
+            ])
+        );
+    }
+
+    #[test]
+    fn function_response_parts_non_image_files_become_attachment_texts() {
+        let req = json!({
+            "contents": [
+                {"role": "model", "parts": [{"functionCall": {"id": "c7", "name": "read"}}]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"id": "c7", "name": "read", "response": {"output": "done"}, "parts": [
+                        {"inlineData": {"mimeType": "application/pdf", "data": "JVBERi0="}},
+                        {"fileData": {"mimeType": "text/plain", "fileUri": "https://x/a.txt"}},
+                        {"text": "see above"}
+                    ]}}
+                ]}
+            ]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["messages"][1]["content"], "done\n\nsee above");
+        assert_eq!(chat["messages"][2]["role"], "user");
+        assert_eq!(
+            chat["messages"][2]["content"],
+            "[attachment application/pdf][attachment text/plain: https://x/a.txt]"
+        );
     }
 }
