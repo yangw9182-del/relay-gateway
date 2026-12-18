@@ -10267,4 +10267,230 @@ mod tests {
         assert!(!tool_pairs_out(&mut p));
         assert_eq!(p, once);
     }
+
+    // ---- §4.358：基础读值助手边界（thinking_of、tool_calls_of、args_object、has_tool_calls、usage_num、first_choice/resp_model、tool_choice 两个方向） ----
+
+    #[test]
+    fn thinking_of_takes_the_first_non_empty_reasoning_field() {
+        assert_eq!(
+            thinking_of(&json!({"reasoning_content": "why", "reasoning": "r", "thinking": "t"})),
+            "why"
+        );
+        // 第一个字段为空串（或解析不出文字）就退到下一个。
+        assert_eq!(
+            thinking_of(&json!({"reasoning_content": "", "reasoning": "r", "thinking": "t"})),
+            "r"
+        );
+        assert_eq!(
+            thinking_of(
+                &json!({"reasoning_content": [{"type": "thinking", "thinking": "x"}], "thinking": "t"})
+            ),
+            "t"
+        );
+        // 数组形状走 text_of：thinking 块没有 text 字段→空，text/output_text 才拼接。
+        assert_eq!(
+            thinking_of(&json!({
+                "reasoning_content": [
+                    {"type": "thinking", "text": "ignored-type"},
+                    {"type": "text", "text": "a"},
+                    {"type": "summary_text", "text": "b"},
+                    {"type": "output_text", "text": "c"}
+                ]
+            })),
+            "abc"
+        );
+        assert_eq!(
+            thinking_of(&json!({"reasoning_content": null, "reasoning": "only"})),
+            "only"
+        );
+        assert_eq!(thinking_of(&json!({"reasoning_content": " "})), " ");
+        assert_eq!(thinking_of(&json!({})), "");
+    }
+
+    #[test]
+    fn tool_calls_of_prefers_tool_calls_and_reads_content_blocks() {
+        // tool_calls 是数组（哪怕空的）就不看 content 里的块。
+        let empty =
+            json!({"tool_calls": [], "content": [{"type": "tool_use", "id": "t1", "name": "g"}]});
+        assert!(tool_calls_of(&empty).is_empty());
+        // 顶层 name/arguments 兜底，非字符串 arguments 转成 JSON 文本，缺省 "{}"。
+        let m = json!({"tool_calls": [
+            {"id": "c1", "function": {"name": "f", "arguments": "{\"x\":1}"}},
+            {"name": "top", "arguments": {"a": 1}},
+            {"function": {"name": "bare"}},
+            {"function": {"name": "weird", "arguments": null}, "id": 7}
+        ]});
+        let calls = tool_calls_of(&m);
+        assert_eq!(calls.len(), 4, "{calls:?}");
+        assert_eq!(calls[0].name, "f");
+        assert_eq!(calls[0].arguments, "{\"x\":1}");
+        assert_eq!(calls[1].name, "top");
+        assert_eq!(calls[1].arguments, "{\"a\":1}");
+        assert_eq!(calls[1].id, "");
+        assert_eq!(calls[2].arguments, "{}");
+        assert_eq!(calls[3].arguments, "null");
+        assert_eq!(calls[3].id, "");
+        // content 块里只看 tool_use / function_call；input 优先于 arguments（input:null 也算存在）。
+        let blocks = json!({"content": [
+            {"type": "text", "text": "hi"},
+            {"type": "tool_use", "id": "t1", "name": "g", "input": {"y": 2}, "arguments": "{\"z\":3}"},
+            {"type": "function_call", "name": "h", "arguments": {"k": true}},
+            {"type": "tool_use", "name": "n", "input": null, "arguments": {"ignored": 1}},
+            {"type": "tool_use", "name": "none"}
+        ]});
+        let c = tool_calls_of(&blocks);
+        assert_eq!(c.len(), 4, "{c:?}");
+        assert_eq!(
+            (
+                c[0].id.as_str(),
+                c[0].name.as_str(),
+                c[0].arguments.as_str()
+            ),
+            ("t1", "g", "{\"y\":2}")
+        );
+        assert_eq!(
+            (
+                c[1].id.as_str(),
+                c[1].name.as_str(),
+                c[1].arguments.as_str()
+            ),
+            ("", "h", "{\"k\":true}")
+        );
+        assert_eq!((c[2].name.as_str(), c[2].arguments.as_str()), ("n", "null"));
+        assert_eq!(
+            (c[3].name.as_str(), c[3].arguments.as_str()),
+            ("none", "{}")
+        );
+        // tool_calls 不是数组且没有 content 数组：空。
+        assert!(tool_calls_of(&json!({"tool_calls": "nope", "content": "text"})).is_empty());
+        assert!(tool_calls_of(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn args_object_keeps_objects_and_hollows_everything_else() {
+        assert_eq!(args_object(" {} "), json!({}));
+        assert_eq!(args_object("{\"a\":{\"b\":1}}"), json!({"a": {"b": 1}}));
+        assert_eq!(args_object(""), json!({}));
+        assert_eq!(args_object("   "), json!({}));
+        assert_eq!(args_object("[1,2]"), json!({}));
+        assert_eq!(args_object("\"str\""), json!({}));
+        assert_eq!(args_object("null"), json!({}));
+        assert_eq!(args_object("12"), json!({}));
+        assert_eq!(args_object("{bad"), json!({}));
+    }
+
+    #[test]
+    fn has_tool_calls_checks_message_then_delta() {
+        assert!(has_tool_calls(
+            &json!({"message": {"tool_calls": [{"function": {"name": "f"}}]}})
+        ));
+        // content 里的 tool_use 块也算（经 tool_calls_of）。
+        assert!(has_tool_calls(
+            &json!({"message": {"content": [{"type": "tool_use", "name": "f"}]}})
+        ));
+        assert!(!has_tool_calls(
+            &json!({"message": {"tool_calls": [], "content": "hi"}})
+        ));
+        assert!(!has_tool_calls(&json!({"message": {"content": "hi"}})));
+        // 有 message 时不看 delta；没有 message 才看 delta.tool_calls 键是否存在（null 也算）。
+        assert!(!has_tool_calls(
+            &json!({"message": {"content": "hi"}, "delta": {"tool_calls": []}})
+        ));
+        assert!(has_tool_calls(&json!({"delta": {"tool_calls": []}})));
+        assert!(has_tool_calls(&json!({"delta": {"tool_calls": null}})));
+        assert!(!has_tool_calls(&json!({"delta": {"content": "hi"}})));
+        assert!(!has_tool_calls(&json!({})));
+    }
+
+    #[test]
+    fn usage_num_reads_the_first_numeric_key_only() {
+        assert_eq!(usage_num(&json!({"a": 1, "b": 2}), &["b", "a"]), Some(2));
+        assert_eq!(usage_num(&json!({"a": 1, "b": 2}), &["a", "b"]), Some(1));
+        // 非 u64（字符串、负数、浮点、null）跳过，继续试后面的键。
+        assert_eq!(
+            usage_num(
+                &json!({"a": "5", "b": -1, "c": 1.5, "d": null, "e": 7}),
+                &["a", "b", "c", "d", "e"]
+            ),
+            Some(7)
+        );
+        assert_eq!(usage_num(&json!({"a": "5"}), &["a", "missing"]), None);
+        assert_eq!(usage_num(&json!({"a": 0}), &["a"]), Some(0));
+        assert_eq!(usage_num(&json!("not an object"), &["a"]), None);
+    }
+
+    #[test]
+    fn first_choice_and_resp_model_handle_missing_or_odd_shapes() {
+        let resp = json!({"model": "up-1", "choices": [{"index": 0}, {"index": 1}]});
+        assert_eq!(first_choice(&resp), Some(&json!({"index": 0})));
+        assert_eq!(first_choice(&json!({"choices": []})), None);
+        assert_eq!(first_choice(&json!({"choices": "nope"})), None);
+        assert_eq!(first_choice(&json!({})), None);
+        assert_eq!(first_choice(&json!("str")), None);
+        // model 是非空字符串就用它；缺失、null、非字符串（数字/对象）都退回 fallback。
+        assert_eq!(resp_model(&resp, "fallback"), "up-1");
+        assert_eq!(resp_model(&json!({"model": ""}), "fallback"), "");
+        for odd in [
+            json!({}),
+            json!({"model": null}),
+            json!({"model": 7}),
+            json!({"model": {"x": 1}}),
+            json!("str"),
+        ] {
+            assert_eq!(resp_model(&odd, "fallback"), "fallback", "{odd}");
+        }
+    }
+
+    #[test]
+    fn tool_choice_converters_return_none_for_unknown_shapes() {
+        assert_eq!(
+            anthropic_tool_choice(&json!({"type": "auto"})),
+            Some(json!("auto"))
+        );
+        assert_eq!(
+            anthropic_tool_choice(&json!({"type": "none"})),
+            Some(json!("none"))
+        );
+        assert_eq!(
+            anthropic_tool_choice(&json!({"type": "tool"})),
+            Some(json!({"type": "function", "function": {"name": ""}}))
+        );
+        assert_eq!(
+            anthropic_tool_choice(&json!({"type": "tool", "name": "f"})),
+            Some(json!({"type": "function", "function": {"name": "f"}}))
+        );
+        assert_eq!(anthropic_tool_choice(&json!({"type": "other"})), None);
+        assert_eq!(anthropic_tool_choice(&json!({})), None);
+        assert_eq!(anthropic_tool_choice(&json!("auto")), None);
+        assert_eq!(
+            openai_tool_choice(&json!("auto")),
+            Some(json!({"type": "auto"}))
+        );
+        assert_eq!(
+            openai_tool_choice(&json!("any")),
+            Some(json!({"type": "any"}))
+        );
+        assert_eq!(
+            openai_tool_choice(&json!("none")),
+            Some(json!({"type": "none"}))
+        );
+        assert_eq!(openai_tool_choice(&json!("bogus")), None);
+        // 对象：function.name 优先，否则顶层 name；都没有就 None。
+        assert_eq!(
+            openai_tool_choice(
+                &json!({"type": "function", "function": {"name": "f"}, "name": "top"})
+            ),
+            Some(json!({"type": "tool", "name": "f"}))
+        );
+        assert_eq!(
+            openai_tool_choice(&json!({"name": "top"})),
+            Some(json!({"type": "tool", "name": "top"}))
+        );
+        assert_eq!(
+            openai_tool_choice(&json!({"type": "function", "function": {}})),
+            None
+        );
+        assert_eq!(openai_tool_choice(&json!(12)), None);
+        assert_eq!(openai_tool_choice(&Value::Null), None);
+    }
 }
