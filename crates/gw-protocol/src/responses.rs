@@ -6,6 +6,7 @@ use bytes::Bytes;
 use serde_json::{json, Map, Value};
 
 use crate::chat::{first_choice, make_id, text_of, thinking_of};
+use crate::gemini::{stream_error_message, stream_error_status};
 use crate::sse::{frame, SseEvent};
 use crate::StreamEncoder;
 
@@ -1177,6 +1178,236 @@ struct RspToolAcc {
     closed: bool,
 }
 
+/// §4.332：上游 `streamErrorCode`（mag_upstream.go L346–361）：错误事件里厂商自己的
+/// 字符串 code——非空、不超过 128 字节、不含空白的“词”才算（`error.code`，顶层
+/// `type:"error"` 时也看顶层 `code`）；否则交给 `responsesCodeFor` 归类。
+fn stream_error_vendor_code(v: &Value, err: &Value) -> Option<String> {
+    fn word(x: &Value) -> Option<String> {
+        let s = x.as_str()?;
+        if s.is_empty() || s.len() > 128 || s.chars().any(char::is_whitespace) {
+            return None;
+        }
+        Some(s.to_string())
+    }
+    if let Some(c) = err.get("code").and_then(word) {
+        return Some(c);
+    }
+    if v.get("type").and_then(Value::as_str) == Some("error") {
+        if let Some(c) = v.get("code").and_then(word) {
+            return Some(c);
+        }
+    }
+    None
+}
+
+/// §4.332：上游 `saidOverloaded`（mag_gateway.go L15001–15003）：529 一律算过载；
+/// 5xx 且文字里有 "overloaded" 也算（上游先用 `originGuess` 去掉 CDN 猜源站的那句，
+/// 这里没有 regex 依赖，不做这层剔除）。
+fn responses_error_overloaded(status: u64, msg: &str) -> bool {
+    status == 529 || (status >= 500 && msg.to_lowercase().contains("overloaded"))
+}
+
+/// §4.332：上游 `tooLong`（mag_gateway.go L15253–15265）：只有 4xx（不含 429）里
+/// 说「上下文 / 提示词塞不下」才算；`max_tokens` 一类说的是回复的额度，`paceWords`
+/// 说的是速率 / 额度限制，都不算。上游用正则 `tooLongRe` + `paceWords`，本仓库没有
+/// regex 依赖，这里用小写关键字做等价判断（只影响 Responses 错误码归类）。
+fn responses_error_too_long(status: u64, msg: &str) -> bool {
+    if !(400..500).contains(&status) || status == 429 {
+        return false;
+    }
+    let m = msg.to_lowercase();
+    if m.contains("max_tokens")
+        || m.contains("max_output_tokens")
+        || m.contains("max_completion_tokens")
+    {
+        return false;
+    }
+    const PACE: &[&str] = &[
+        "rate limit",
+        "rate_limit",
+        "rate-limit",
+        "ratelimit",
+        "per minute",
+        "per hour",
+        "per day",
+        "please wait",
+        "try again later",
+        "throttl",
+        "速率",
+        "频繁",
+        "频率",
+        "限流",
+        "并发",
+        "稍后",
+        "每秒",
+        "每分钟",
+        "每小时",
+        "每天",
+        "每日",
+    ];
+    if PACE.iter().any(|p| m.contains(p)) {
+        return false;
+    }
+    for w in ["tpm", "tpd"] {
+        if m.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|t| t == w)
+        {
+            return false;
+        }
+    }
+    const LONG: &[&str] = &[
+        "context_length_exceeded",
+        "context_window_exceeded",
+        "prompt is too long",
+        "input is too long",
+        "prompt too long",
+        "maximum context length",
+        "exceeded model token limit",
+        "exceeded context length",
+        "exceeded max context length",
+        "exceeded maximum context length",
+        "context length exceeded",
+        "context length is exceeded",
+        "context limit exceeded",
+        "context limit is exceeded",
+        "context window exceeded",
+        "context window is exceeded",
+        "context window exceeds limit",
+        "context window full",
+        "context window is full",
+        "context is full",
+        "too many tokens",
+        "too many input tokens",
+        "too many prompt tokens",
+        "maximum prompt length is ",
+        "maximum allowed input length",
+        "reduce the length of the messages",
+        "longer than the model's context length",
+        "longer than the models context length",
+        "longer than the model context length",
+        "available context size",
+        "greater than the context length",
+        "configured context size",
+        "prompt exceeds max length",
+        "range of input length should be",
+        "token limit exceeded",
+    ];
+    if LONG.iter().any(|p| m.contains(p)) {
+        return true;
+    }
+    if m.contains("input token count") && m.contains("exceeds the maximum") {
+        return true;
+    }
+    if m.contains("input token limit is ") && m.contains("(inferhub.") {
+        return true;
+    }
+    if m.contains("prompt token count of ") && m.contains("exceeds the limit") {
+        return true;
+    }
+    if m.contains("input token") {
+        for phrase in [
+            "exceeds limit",
+            "exceed limit",
+            "exceeded limit",
+            "exceeds the limit",
+            "exceed the limit",
+            "exceeded the limit",
+            "exceeds max limit",
+            "exceed max limit",
+            "exceeded max limit",
+            "exceeds maximum limit",
+            "exceed maximum limit",
+            "exceeded maximum limit",
+        ] {
+            if m.contains(phrase) {
+                return true;
+            }
+        }
+    }
+    if m.contains("prompt length")
+        && m.contains("input length")
+        && (m.contains("max")
+            || m.contains("exceed")
+            || m.contains("greater")
+            || m.contains("more")
+            || m.contains("larger")
+            || m.contains("less than"))
+    {
+        return true;
+    }
+    // 上游 `(exceeds?|exceeded|over|beyond)( the)?( model'?s?)?( maximum)? context`
+    for verb in ["exceeds", "exceed", "exceeded", "over", "beyond"] {
+        let mut from = 0;
+        while let Some(rel) = m[from..].find(verb) {
+            let pos = from + rel;
+            from = pos + verb.len();
+            let mut rest = &m[from..];
+            for opt in [" the", " model's", " models", " model", " maximum"] {
+                if let Some(r) = rest.strip_prefix(opt) {
+                    rest = r;
+                }
+            }
+            if rest.starts_with(" context") {
+                return true;
+            }
+        }
+    }
+    // 上游 tooLongRe 里的中文几条（去掉了跨字符距离限制的近似）。
+    const SUBJECT: &[&str] = &[
+        "内容",
+        "输入",
+        "文本",
+        "提示词",
+        "prompt",
+        "问题",
+        "对话",
+        "消息",
+    ];
+    const TOO: &[&str] = &["太长", "过长", "超长"];
+    if (m.contains("上下文") && (m.contains("超") || m.contains("过长")))
+        || (SUBJECT.iter().any(|s| m.contains(s)) && TOO.iter().any(|s| m.contains(s)))
+        || m.contains("字数太多")
+        || m.contains("字数过多")
+    {
+        return true;
+    }
+    if SUBJECT.iter().any(|s| m.contains(s))
+        && m.contains("超")
+        && ["长度", "token", "令牌", "字数"]
+            .iter()
+            .any(|s| m.contains(s))
+    {
+        return true;
+    }
+    if ["输入", "提示词", "prompt"].iter().any(|s| m.contains(s))
+        && ["超过", "超出"].iter().any(|s| m.contains(s))
+        && ["长度", "token", "令牌", "字数"]
+            .iter()
+            .any(|s| m.contains(s))
+    {
+        return true;
+    }
+    false
+}
+
+/// §4.332：上游 `responsesCodeFor`（mag_gateway.go L15130–15142）：上游没给 code 时
+/// Responses 客户端读的 code——上下文太长 `context_length_exceeded`、过载
+/// `server_is_overloaded`、429 `rate_limit_exceeded`、402 `insufficient_quota`，其余
+/// `server_error`。
+fn responses_error_code(status: u64, msg: &str) -> &'static str {
+    if responses_error_too_long(status, msg) {
+        "context_length_exceeded"
+    } else if responses_error_overloaded(status, msg) {
+        "server_is_overloaded"
+    } else if status == 429 {
+        "rate_limit_exceeded"
+    } else if status == 402 {
+        "insufficient_quota"
+    } else {
+        "server_error"
+    }
+}
+
 /// Responses API 真 8 事件流式编码器（不发 `data: [DONE]`）。
 pub struct ResponsesStreamEncoder {
     resp_id: String,
@@ -1425,12 +1656,10 @@ impl ResponsesStreamEncoder {
         }
     }
 
-    fn emit_completed(&mut self, out: &mut Vec<Bytes>) {
-        if self.completed {
-            return;
-        }
-        self.completed = true;
-        self.ensure_created(out);
+    /// §4.332：把还开着的正文 / 思考 / 工具调用项按 done 关掉，返回最终 output
+    /// （已关闭的 finished 项 + 刚关掉的项）。原来的 `emit_completed` 内联逻辑，
+    /// 抽出来给 `emit_completed` 和 `emit_failed` 共用；顺序与原实现逐字节一致。
+    fn close_open_items(&mut self, out: &mut Vec<Bytes>) -> Vec<Value> {
         self.close_msg_if_open(out);
         self.close_think_if_open(out);
 
@@ -1468,6 +1697,16 @@ impl ResponsesStreamEncoder {
                 final_output.push(item);
             }
         }
+        final_output
+    }
+
+    fn emit_completed(&mut self, out: &mut Vec<Bytes>) {
+        if self.completed {
+            return;
+        }
+        self.completed = true;
+        self.ensure_created(out);
+        let final_output = self.close_open_items(out);
         let comp = json!({
             "type": "response.completed",
             "response": {
@@ -1480,6 +1719,31 @@ impl ResponsesStreamEncoder {
             }
         });
         out.push(frame(Some("response.completed"), &comp.to_string()));
+    }
+
+    /// §4.332：上游 `responsesEncoder.event` 的 KError（mag_responses.go L2996–3004）：
+    /// 先把开着的项按 done 关掉（`closeItem`），再发 `response.failed`，response 为
+    /// `status:"failed"` + `output` + `error{code,message}`。`completed` 置真后
+    /// `finish()` 不再补 `response.completed`，后续事件也一律忽略。
+    fn emit_failed(&mut self, out: &mut Vec<Bytes>, code: &str, message: &str) {
+        if self.completed {
+            return;
+        }
+        self.completed = true;
+        self.ensure_created(out);
+        let final_output = self.close_open_items(out);
+        let failed = json!({
+            "type": "response.failed",
+            "response": {
+                "id": self.resp_id,
+                "object": "response",
+                "model": self.model,
+                "status": "failed",
+                "output": final_output,
+                "error": {"code": code, "message": message},
+            }
+        });
+        out.push(frame(Some("response.failed"), &failed.to_string()));
     }
 }
 
@@ -1496,6 +1760,20 @@ impl StreamEncoder for ResponsesStreamEncoder {
         let Some(v) = ev.json() else {
             return out;
         };
+        // §4.332：上游 Chat 流里的 error 事件（`data: {"error":{...}}`）以前因为
+        // 没有 `choices` 被整帧丢掉，`finish()` 还会补一帧 `response.completed`。
+        // 上游 `responsesEncoder.event` 的 KError 发 `response.failed`：code 取厂商
+        // 自己的字符串 code，否则按 `responsesCodeFor` 归类（`gateway.go`
+        // L15130–15142）。这里把错误交给客户端并结束本流；`error` 缺失或为 null
+        // 时一个字节不变。
+        if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+            let status = stream_error_status(err);
+            let msg = stream_error_message(err);
+            let code = stream_error_vendor_code(&v, err)
+                .unwrap_or_else(|| responses_error_code(status, &msg).to_string());
+            self.emit_failed(&mut out, &code, &msg);
+            return out;
+        }
         if let Some(u) = v.get("usage") {
             self.usage = u.clone();
         }
@@ -3238,5 +3516,225 @@ mod tests {
             content[1],
             json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}})
         );
+    }
+    // ---- §4.332：流内 error 事件 → response.failed（上游 responsesEncoder KError）----
+
+    #[test]
+    fn a_stream_error_event_emits_response_failed_and_ends_the_stream() {
+        let mut enc = ResponsesStreamEncoder::new("gpt-5");
+        let mut buf = SseBuffer::new();
+        buf.push(
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+                "data: {\"error\":{\"message\":\"Slow down\",\"status\":429}}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .as_bytes(),
+        );
+        let mut all = String::new();
+        while let Some(ev) = buf.next_event() {
+            for b in enc.on_event(ev) {
+                all.push_str(&String::from_utf8_lossy(&b));
+            }
+        }
+        for b in enc.finish() {
+            all.push_str(&String::from_utf8_lossy(&b));
+        }
+        let evs = collect_sse_events(&all);
+        let names: Vec<&str> = evs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "response.created",
+                "response.output_item.added",
+                "response.content_part.added",
+                "response.output_text.delta",
+                "response.output_text.done",
+                "response.content_part.done",
+                "response.output_item.done",
+                "response.failed",
+            ],
+            "{all}"
+        );
+        assert!(!all.contains("response.completed"));
+        let failed = &evs[7].1;
+        assert_eq!(failed["type"], "response.failed");
+        let resp = &failed["response"];
+        assert_eq!(resp["status"], "failed");
+        assert_eq!(
+            resp["error"],
+            json!({"code": "rate_limit_exceeded", "message": "Slow down"})
+        );
+        assert_eq!(resp["output"][0]["type"], "message");
+        assert_eq!(resp["output"][0]["content"][0]["text"], "Hi");
+    }
+
+    #[test]
+    fn responses_error_codes_follow_status_and_words() {
+        fn run(payload: &str) -> (String, String) {
+            let mut enc = ResponsesStreamEncoder::new("gpt-5");
+            let mut buf = SseBuffer::new();
+            buf.push(format!("data: {payload}\n\n").as_bytes());
+            let mut all = String::new();
+            while let Some(ev) = buf.next_event() {
+                for b in enc.on_event(ev) {
+                    all.push_str(&String::from_utf8_lossy(&b));
+                }
+            }
+            let evs = collect_sse_events(&all);
+            let (name, v) = evs.last().expect("an event");
+            assert_eq!(name, "response.failed", "{all}");
+            (
+                v["response"]["error"]["code"].as_str().unwrap().to_string(),
+                v["response"]["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            )
+        }
+        assert_eq!(
+            run("{\"error\":{\"status\":529,\"message\":\"busy\"}}"),
+            ("server_is_overloaded".to_string(), "busy".to_string())
+        );
+        assert_eq!(
+            run("{\"error\":{\"status\":503,\"message\":\"Overloaded, retry\"}}").0,
+            "server_is_overloaded"
+        );
+        assert_eq!(
+            run("{\"error\":{\"status\":402,\"message\":\"no credit\"}}").0,
+            "insufficient_quota"
+        );
+        assert_eq!(
+            run("{\"error\":{\"status\":500,\"message\":\"boom\"}}").0,
+            "server_error"
+        );
+        assert_eq!(
+            run("{\"error\":{\"message\":\"upstream gone\"}}").0,
+            "server_error"
+        );
+        assert_eq!(
+            run("{\"error\":\"boom\"}"),
+            ("server_error".to_string(), "boom".to_string())
+        );
+        // 400 / 413 / 422 里的「上下文太长」→ context_length_exceeded。
+        assert_eq!(
+            run("{\"error\":{\"status\":400,\"message\":\"This model's maximum context length is 128000 tokens.\"}}").0,
+            "context_length_exceeded"
+        );
+        assert_eq!(
+            run("{\"error\":{\"status\":422,\"message\":\"token limit exceeded\"}}").0,
+            "context_length_exceeded"
+        );
+        assert_eq!(
+            run("{\"error\":{\"status\":400,\"message\":\"内容太长了，请精简输入或开启新对话\"}}")
+                .0,
+            "context_length_exceeded"
+        );
+    }
+
+    #[test]
+    fn vendor_error_codes_are_kept_and_length_words_are_filtered() {
+        fn code_of(payload: &str) -> String {
+            let mut enc = ResponsesStreamEncoder::new("gpt-5");
+            let mut buf = SseBuffer::new();
+            buf.push(format!("data: {payload}\n\n").as_bytes());
+            let mut all = String::new();
+            while let Some(ev) = buf.next_event() {
+                for b in enc.on_event(ev) {
+                    all.push_str(&String::from_utf8_lossy(&b));
+                }
+            }
+            let evs = collect_sse_events(&all);
+            evs.last().unwrap().1["response"]["error"]["code"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+        // 厂商自己的字符串 code 是「词」就原样保留（上游 streamErrorCode）。
+        assert_eq!(
+            code_of("{\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"Waiting for an available slot.\"}}"),
+            "server_is_overloaded"
+        );
+        assert_eq!(
+            code_of("{\"type\":\"error\",\"code\":\"rate_limit_exceeded\",\"error\":{\"message\":\"wait\"}}"),
+            "rate_limit_exceeded"
+        );
+        // 带空白的句子 / 超长 code 不算词 → 回到归类。
+        assert_eq!(
+            code_of("{\"error\":{\"code\":\"server error\",\"message\":\"x\"}}"),
+            "server_error"
+        );
+        let long_code = "x".repeat(129);
+        assert_eq!(
+            code_of(&format!(
+                "{{\"error\":{{\"code\":\"{long_code}\",\"message\":\"x\"}}}}"
+            )),
+            "server_error"
+        );
+        // max_tokens 一类与速率词不算「太长」。
+        assert_eq!(
+            code_of("{\"error\":{\"status\":400,\"message\":\"max_tokens is too large\"}}"),
+            "server_error"
+        );
+        assert_eq!(
+            code_of("{\"error\":{\"status\":400,\"message\":\"Too many tokens, please wait\"}}"),
+            "server_error"
+        );
+    }
+
+    #[test]
+    fn a_null_error_field_leaves_the_responses_stream_unchanged() {
+        let mut enc = ResponsesStreamEncoder::new("gpt-5");
+        let mut buf = SseBuffer::new();
+        buf.push(
+            concat!(
+                "data: {\"error\":null}\n\n",
+                "data: {\"error\":null,\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .as_bytes(),
+        );
+        let mut all = String::new();
+        while let Some(ev) = buf.next_event() {
+            for b in enc.on_event(ev) {
+                all.push_str(&String::from_utf8_lossy(&b));
+            }
+        }
+        let evs = collect_sse_events(&all);
+        let names: Vec<&str> = evs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names.first(), Some(&"response.created"));
+        assert_eq!(names.last(), Some(&"response.completed"));
+        assert!(!all.contains("response.failed"));
+    }
+
+    #[test]
+    fn an_error_after_a_tool_call_closes_it_into_the_failed_output() {
+        let mut enc = ResponsesStreamEncoder::new("gpt-5");
+        let mut buf = SseBuffer::new();
+        buf.push(
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"calc\",\"arguments\":\"{\\\"a\\\":1\"}}]}}]}\n\n",
+                "data: {\"error\":{\"status\":529,\"message\":\"busy\"}}\n\n"
+            )
+            .as_bytes(),
+        );
+        let mut all = String::new();
+        while let Some(ev) = buf.next_event() {
+            for b in enc.on_event(ev) {
+                all.push_str(&String::from_utf8_lossy(&b));
+            }
+        }
+        let evs = collect_sse_events(&all);
+        let (name, failed) = evs.last().unwrap();
+        assert_eq!(name.as_str(), "response.failed");
+        let out = failed["response"]["output"].as_array().unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["type"], "function_call");
+        assert_eq!(out[0]["call_id"], "call_1");
+        assert_eq!(out[0]["arguments"], "{\"a\":1");
+        assert!(evs
+            .iter()
+            .any(|(n, _)| n == "response.function_call_arguments.done"));
     }
 }

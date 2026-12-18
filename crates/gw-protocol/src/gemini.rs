@@ -1395,7 +1395,7 @@ fn gemini_status_name(code: u64) -> &'static str {
 /// §4.326：从流内 error 对象里定 HTTP 码（上游 `namedStatusOf`，mag_fallback.go
 /// L5549–5595：`status` 先于 `code`，只认 400–599 的裸 JSON 数字，字符串码是
 /// 厂商自己的错误码不算状态）；都不给时 502（上游 `cmp.Or(ev.Status, 502)`）。
-fn stream_error_status(err: &Value) -> u64 {
+pub(crate) fn stream_error_status(err: &Value) -> u64 {
     for key in ["status", "code"] {
         if let Some(n) = err.get(key).and_then(Value::as_u64) {
             if (400..600).contains(&n) {
@@ -1408,7 +1408,7 @@ fn stream_error_status(err: &Value) -> u64 {
 
 /// §4.326：流内 error 对象的文字：`message` 优先，字符串形式的 error
 /// （`{"error":"..."}`）用它本身，否则整个对象的 JSON 文本。
-fn stream_error_message(err: &Value) -> String {
+pub(crate) fn stream_error_message(err: &Value) -> String {
     if let Some(s) = err.get("message").and_then(Value::as_str) {
         if !s.is_empty() {
             return s.to_string();
