@@ -5892,4 +5892,107 @@ mod tests {
             );
         }
     }
+
+    // ---- §4.349：没有可读 choice 的回复仍是一个空的 STOP candidate；responseJsonSchema 为 null/非对象时回落 responseSchema；nullable:true 配数组型 type 不追加 "null" ----
+
+    #[test]
+    fn a_reply_without_choices_is_an_empty_stop_candidate() {
+        let chats = [
+            json!({"model": "gemini-2.5-flash", "choices": []}),
+            json!({"model": "gemini-2.5-flash", "choices": {}}),
+            json!({"model": "gemini-2.5-flash", "choices": "x"}),
+            json!({"model": "gemini-2.5-flash"}),
+            json!({"choices": []}),
+            json!({"choices": [null]}),
+            json!({"model": "gemini-2.5-flash", "choices": [{"message": null}]}),
+            json!({"model": "gemini-2.5-flash", "choices": [{}]}),
+        ];
+        for chat in &chats {
+            let res = response_from_chat(chat, "gemini-2.5-flash");
+            let cand = &res["candidates"][0];
+            assert_eq!(res["candidates"].as_array().unwrap().len(), 1, "{chat}");
+            assert_eq!(cand["content"]["role"], "model", "{chat}");
+            assert_eq!(cand["content"]["parts"], json!([{"text": ""}]), "{chat}");
+            assert_eq!(cand["finishReason"], "STOP", "{chat}");
+            assert_eq!(cand["index"], 0, "{chat}");
+            assert_eq!(
+                res["usageMetadata"],
+                json!({
+                    "promptTokenCount": 0,
+                    "candidatesTokenCount": 0,
+                    "totalTokenCount": 0
+                }),
+                "{chat}"
+            );
+            let want_model = chat["model"].as_str().unwrap_or("gemini-2.5-flash");
+            assert_eq!(res["modelVersion"], want_model, "{chat}");
+        }
+        // chat 自带的 model 优先于请求模型
+        let res = response_from_chat(
+            &json!({"model": "other-model", "choices": []}),
+            "gemini-2.5-flash",
+        );
+        assert_eq!(res["modelVersion"], "other-model");
+    }
+
+    #[test]
+    fn a_null_or_non_object_response_json_schema_falls_back_to_response_schema() {
+        for bad in [json!(null), json!("x"), json!([1]), json!(true), json!(42)] {
+            let req = json!({
+                "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                "generationConfig": {
+                    "responseMimeType": "application/json",
+                    "responseJsonSchema": bad,
+                    "responseSchema": {"type": "OBJECT", "properties": {"a": {"type": "STRING"}}}
+                }
+            });
+            let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+            assert_eq!(
+                chat["response_format"],
+                json!({
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "response",
+                        "schema": {
+                            "type": "object",
+                            "properties": {"a": {"type": "string"}}
+                        }
+                    }
+                }),
+                "{bad}"
+            );
+        }
+        // responseJsonSchema 为 null 且没有 responseSchema：仍是普通 json_object
+        let req = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "responseJsonSchema": null
+            }
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["response_format"], json!({"type": "json_object"}));
+    }
+
+    #[test]
+    fn nullable_true_with_an_array_type_does_not_append_null() {
+        // type 是数组时 nullable 后处理不生效（只处理字符串 type 或缺失 type 的 anyOf 数组）
+        assert_eq!(
+            gemini_json_schema(&json!({"type": ["STRING", "INTEGER"], "nullable": true})),
+            json!({"type": ["string", "integer"]})
+        );
+        assert_eq!(
+            gemini_json_schema(&json!({
+                "type": ["STRING", "INTEGER"],
+                "nullable": true,
+                "anyOf": [{"type": "BOOLEAN"}]
+            })),
+            json!({"type": ["string", "integer"], "anyOf": [{"type": "boolean"}]})
+        );
+        // anyOf 不是数组时也不追加 "null"
+        assert_eq!(
+            gemini_json_schema(&json!({"anyOf": {"type": "STRING"}, "nullable": true})),
+            json!({"anyOf": {"type": "string"}})
+        );
+    }
 }
