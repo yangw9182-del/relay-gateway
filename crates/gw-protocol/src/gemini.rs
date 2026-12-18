@@ -8,6 +8,7 @@ use serde_json::{json, Map, Value};
 use crate::chat::{
     args_object, first_choice, gemini_finish, text_of, thinking_of, tool_calls_of, usage_num,
 };
+use crate::responses::stream_error_vendor_code;
 use crate::sse::{frame, SseEvent};
 use crate::StreamEncoder;
 
@@ -1633,13 +1634,21 @@ impl StreamEncoder for GeminiStreamEncoder {
         // `error` 缺失或为 null 时一个字节不变。
         if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
             let code = stream_error_status(err);
-            let failed = json!({
+            let mut failed = json!({
                 "error": {
                     "code": code,
                     "message": stream_error_message(err),
                     "status": gemini_status_name(code),
                 }
             });
+            // §4.340：上游 `geminiEncoder.event` KError（mag_gemini.go L905–914）在
+            // 厂商给了自己的字符串错误码（`streamErrorCode`，mag_upstream.go
+            // L346–361）时，把 google.rpc.ErrorInfo 的 `reason` 放进 `details`：
+            // insufficient_quota 是账户余额用完，而 429 只说限流（#9421）。
+            // 没有合格厂商码时 `details` 不出现，帧与 §4.326 逐字节相同。
+            if let Some(vendor) = stream_error_vendor_code(&v, err) {
+                failed["error"]["details"] = json!([{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": vendor}]);
+            }
             out.push(frame(None, &failed.to_string()));
             self.finished = true;
             self.sent = true;
@@ -4147,7 +4156,8 @@ mod tests {
             events[0]["error"],
             json!({"code": 504, "message": "cut short", "status": "DEADLINE_EXCEEDED"})
         );
-        // 字符串 code（厂商自己的错误码）不是 HTTP 状态 → 502 UNAVAILABLE，同上游 KError。
+        // 字符串 code（厂商自己的错误码）不是 HTTP 状态 → 502 UNAVAILABLE，同上游 KError；
+        // §4.340：合格厂商码以 google.rpc.ErrorInfo 的 reason 进 details。
         let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
         let events = stream_payloads(
             &mut enc,
@@ -4155,7 +4165,12 @@ mod tests {
         );
         assert_eq!(
             events[0]["error"],
-            json!({"code": 502, "message": "boom", "status": "UNAVAILABLE"})
+            json!({
+                "code": 502,
+                "message": "boom",
+                "status": "UNAVAILABLE",
+                "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "rate_limit"}]
+            })
         );
     }
 
@@ -5174,6 +5189,80 @@ mod tests {
             let raw = c["function"]["arguments"].as_str().unwrap();
             let v: Value = serde_json::from_str(raw).unwrap();
             assert!(v.is_object(), "not an object: {raw}");
+        }
+    }
+
+    // ---- §4.340：流内 error 的厂商 code 进 google.rpc.ErrorInfo details（上游 geminiEncoder KError） ----
+
+    #[test]
+    fn a_vendor_error_code_becomes_error_info_details() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            "data: {\"error\":{\"message\":\"You exceeded your current quota\",\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"type\":\"insufficient_quota\"}}\n\n",
+        );
+        // 数字 code 429 定状态；字符串 code 才算厂商码——这里 error 没有字符串 code，
+        // type 不是 code，所以不应凭空造 details。
+        assert_eq!(
+            events[0]["error"],
+            json!({"code": 429, "message": "You exceeded your current quota", "status": "RESOURCE_EXHAUSTED"})
+        );
+        // 厂商自己的字符串 code（Chat 流常见的 error.code = "insufficient_quota"）。
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            "data: {\"error\":{\"message\":\"You exceeded your current quota\",\"code\":\"insufficient_quota\"}}\n\n",
+        );
+        assert_eq!(
+            events[0]["error"],
+            json!({
+                "code": 502,
+                "message": "You exceeded your current quota",
+                "status": "UNAVAILABLE",
+                "details": [{
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": "insufficient_quota"
+                }]
+            })
+        );
+        // 之后流即结束：finish 不再补帧。
+        assert!(enc.finish().is_empty());
+    }
+
+    #[test]
+    fn top_level_error_type_code_and_unqualified_words_are_handled() {
+        // 顶层 type:"error" 事件，厂商码在顶层 code（error 对象没有字符串 code）。
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            "data: {\"type\":\"error\",\"code\":\"server_is_overloaded\",\"error\":{\"message\":\"busy\"}}\n\n",
+        );
+        assert_eq!(
+            events[0]["error"]["details"],
+            json!([{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "server_is_overloaded"}])
+        );
+        assert_eq!(events[0]["error"]["message"], "busy");
+        assert_eq!(events[0]["error"]["code"], 502);
+        // 空串、带空格的句子、超过 128 字节的长词都不算厂商码；error.code 优先于顶层 code。
+        let long = "x".repeat(129);
+        for (code, want_details) in [
+            ("", false),
+            ("two words", false),
+            (long.as_str(), false),
+            ("ok", true),
+        ] {
+            let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+            let payload = json!({"error": {"message": "m", "code": code}}).to_string();
+            let events = stream_payloads(&mut enc, &format!("data: {payload}\n\n"));
+            let has_details = events[0]["error"].get("details").is_some();
+            assert_eq!(
+                has_details, want_details,
+                "code {code:?} gave {}",
+                events[0]
+            );
+            if want_details {
+                assert_eq!(events[0]["error"]["details"][0]["reason"], "ok");
+            }
         }
     }
 }
