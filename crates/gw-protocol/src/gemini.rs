@@ -651,7 +651,16 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
         if let Some(effort) = thinking_effort(gc) {
             out.insert("reasoning_effort".into(), json!(effort));
         }
-        if gc.get("responseMimeType").and_then(Value::as_str) == Some("application/json") {
+        // §4.338：上游 `parseGemini` L309 用 `strings.HasPrefix(gc.ResponseMimeType,
+        // "application/json")`，客户端发的 `application/json; charset=utf-8` 也算要
+        // JSON；本地以前只认精确的 `"application/json"`。`json_mime` 忽略大小写与
+        // `;` 后的参数，但不认 `application/jsonp` 这类别的类型（多数情况与上游
+        // HasPrefix 等价，见 4.338.4）。
+        if gc
+            .get("responseMimeType")
+            .and_then(Value::as_str)
+            .is_some_and(json_mime)
+        {
             // §4.276：`responseSchema` 与 `responseMimeType` 是同一件事的两半 ——
             // 只要「JSON」而丢掉 schema，模型只能瞎猜字段名（magpie 的 `parseGemini`
             // 把两者一起收进 `Format`）。有 schema 就发 Chat 的 json_schema 形状，
@@ -863,6 +872,18 @@ fn push_gemini_segment(
     tool_calls.clear();
     tool_responses.clear();
     seen_parts.clear();
+}
+
+/// §4.338：`generationConfig.responseMimeType` 是不是要 JSON（上游
+/// `parseGemini` L309 `strings.HasPrefix(gc.ResponseMimeType, "application/json")`）。
+/// 媒体类型不区分大小写，`;` 后面的参数（`charset=utf-8` 等）可有可无，首尾空白忽略；
+/// `application/jsonp` 这类别名不算（上游前缀匹配会认，本地更严，见 4.338.4）。
+fn json_mime(mt: &str) -> bool {
+    mt.split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .eq_ignore_ascii_case("application/json")
 }
 
 /// OpenAI Chat JSON 响应 → Gemini `GenerateContentResponse`。
@@ -5023,6 +5044,66 @@ mod tests {
             assert!(
                 chat.get("reasoning_effort").is_none(),
                 "tc {tc} gave {chat}"
+            );
+        }
+    }
+
+    // ---- §4.338：responseMimeType 带参数（`application/json; charset=utf-8`）也认（上游 HasPrefix） ----
+
+    #[test]
+    fn response_mime_type_with_parameters_still_means_json() {
+        for mt in [
+            "application/json; charset=utf-8",
+            "application/json;charset=UTF-8",
+            "APPLICATION/JSON",
+            " application/json ; charset=utf-8 ",
+        ] {
+            let req = json!({
+                "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                "generationConfig": {"responseMimeType": mt}
+            });
+            let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+            assert_eq!(
+                chat["response_format"],
+                json!({"type": "json_object"}),
+                "mime {mt:?}"
+            );
+        }
+        // schema 仍照旧跟着发；snake_case 走 geminiCamel 后同结果
+        let req = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generation_config": {
+                "response_mime_type": "application/json; charset=utf-8",
+                "response_schema": {"type": "OBJECT"}
+            }
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(
+            chat["response_format"],
+            json!({
+                "type": "json_schema",
+                "json_schema": {"name": "response", "schema": {"type": "object"}}
+            })
+        );
+    }
+
+    #[test]
+    fn non_json_response_mime_types_are_left_alone() {
+        // 文本、别的媒体类型、application/jsonp 这类别名都不算 JSON；带参数也一样不动。
+        for mt in [
+            "text/plain",
+            "application/xml",
+            "application/jsonp",
+            "application/jsonp; charset=utf-8",
+        ] {
+            let req = json!({
+                "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                "generationConfig": {"responseMimeType": mt}
+            });
+            let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+            assert!(
+                chat.get("response_format").is_none(),
+                "mime {mt:?} gave {chat}"
             );
         }
     }
