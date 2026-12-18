@@ -167,6 +167,13 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
             let mut tool_calls: Vec<Value> = Vec::new();
             let mut tool_responses: Vec<Value> = Vec::new();
             let mut seen_parts: Vec<Value> = Vec::new();
+            // §4.328：同一 content 内按 part 类型分段（上游 parseGemini 的
+            // `responseTurn` / `turn(role)`）：出现 functionResponse 之后，
+            // 工具结果与随后的非 functionCall part 都算 user 侧（Antigravity
+            // CLI 把工具结果挂在 role=model 下，留成 model 轮会被 Vertex 拒绝）；
+            // functionCall 仍归 content 本来的 role（model → assistant）。
+            let mut seg_role = role;
+            let mut response_turn = false;
 
             for p in parts {
                 // §4.309：Gemini 的思考 part（`"thought": true`）是模型内部推理，
@@ -176,6 +183,33 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
                 // 的 part 照旧当普通 text。
                 if p.get("thought").and_then(Value::as_bool) == Some(true) {
                     continue;
+                }
+                let is_call = p
+                    .get("functionCall")
+                    .or_else(|| p.get("function_call"))
+                    .is_some();
+                let is_response = p
+                    .get("functionResponse")
+                    .or_else(|| p.get("function_response"))
+                    .is_some();
+                let part_role = if is_response {
+                    response_turn = true;
+                    "user"
+                } else if response_turn && !is_call {
+                    "user"
+                } else {
+                    role
+                };
+                if part_role != seg_role {
+                    push_gemini_segment(
+                        &mut messages,
+                        seg_role,
+                        &mut content_parts,
+                        &mut tool_calls,
+                        &mut tool_responses,
+                        &mut seen_parts,
+                    );
+                    seg_role = part_role;
                 }
                 if let Some(t) = p.get("text").and_then(Value::as_str) {
                     content_parts.push(json!({"type": "text", "text": t}));
@@ -385,56 +419,14 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
                 }
             }
 
-            if !tool_responses.is_empty() {
-                messages.extend(tool_responses);
-            }
-            if !seen_parts.is_empty() {
-                if role == "user" && !content_parts.is_empty() {
-                    seen_parts.extend(content_parts);
-                    content_parts = seen_parts;
-                } else {
-                    messages.push(json!({"role": "user", "content": seen_parts}));
-                }
-            }
-            if role == "assistant" {
-                if !tool_calls.is_empty() || !content_parts.is_empty() {
-                    let mut m = Map::new();
-                    m.insert("role".into(), json!("assistant"));
-                    if content_parts.is_empty() {
-                        m.insert("content".into(), Value::Null);
-                    } else if content_parts
-                        .iter()
-                        .all(|x| x.get("type").and_then(Value::as_str) == Some("text"))
-                    {
-                        let joined: String = content_parts
-                            .iter()
-                            .filter_map(|x| x.get("text").and_then(Value::as_str))
-                            .collect::<Vec<_>>()
-                            .join("");
-                        m.insert("content".into(), Value::String(joined));
-                    } else {
-                        m.insert("content".into(), Value::Array(content_parts));
-                    }
-                    if !tool_calls.is_empty() {
-                        m.insert("tool_calls".into(), Value::Array(tool_calls));
-                    }
-                    messages.push(Value::Object(m));
-                }
-            } else if !content_parts.is_empty() {
-                if content_parts
-                    .iter()
-                    .all(|x| x.get("type").and_then(Value::as_str) == Some("text"))
-                {
-                    let joined: String = content_parts
-                        .iter()
-                        .filter_map(|x| x.get("text").and_then(Value::as_str))
-                        .collect::<Vec<_>>()
-                        .join("");
-                    messages.push(json!({"role": role, "content": joined}));
-                } else {
-                    messages.push(json!({"role": role, "content": content_parts}));
-                }
-            }
+            push_gemini_segment(
+                &mut messages,
+                seg_role,
+                &mut content_parts,
+                &mut tool_calls,
+                &mut tool_responses,
+                &mut seen_parts,
+            );
         }
     }
     out.insert("messages".into(), Value::Array(messages));
@@ -545,6 +537,83 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
     }
 
     Ok(Value::Object(out))
+}
+
+/// §4.328：把一个 Gemini content 分段（同 role 的连续 part）落成 Chat 消息。
+/// `role` 段：`tool` 消息 → `seen_parts`（工具返回的图片）→ assistant/user 正文；
+/// 与旧内联逻辑逐字节一致，只是可以按 `responseTurn` 在同一 content 里调用多次。
+fn push_gemini_segment(
+    messages: &mut Vec<Value>,
+    role: &str,
+    content_parts: &mut Vec<Value>,
+    tool_calls: &mut Vec<Value>,
+    tool_responses: &mut Vec<Value>,
+    seen_parts: &mut Vec<Value>,
+) {
+    if !tool_responses.is_empty() {
+        messages.extend(std::mem::take(tool_responses));
+    }
+    if !seen_parts.is_empty() {
+        let mut seen = std::mem::take(seen_parts);
+        if role == "user" && !content_parts.is_empty() {
+            seen.append(content_parts);
+            *content_parts = seen;
+        } else {
+            messages.push(json!({"role": "user", "content": Value::Array(seen)}));
+        }
+    }
+    if role == "assistant" {
+        if !tool_calls.is_empty() || !content_parts.is_empty() {
+            let mut m = Map::new();
+            m.insert("role".into(), json!("assistant"));
+            if content_parts.is_empty() {
+                m.insert("content".into(), Value::Null);
+            } else if content_parts
+                .iter()
+                .all(|x| x.get("type").and_then(Value::as_str) == Some("text"))
+            {
+                let joined: String = content_parts
+                    .iter()
+                    .filter_map(|x| x.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("");
+                m.insert("content".into(), Value::String(joined));
+            } else {
+                m.insert(
+                    "content".into(),
+                    Value::Array(std::mem::take(content_parts)),
+                );
+            }
+            if !tool_calls.is_empty() {
+                m.insert(
+                    "tool_calls".into(),
+                    Value::Array(std::mem::take(tool_calls)),
+                );
+            }
+            messages.push(Value::Object(m));
+        }
+    } else if !content_parts.is_empty() {
+        if content_parts
+            .iter()
+            .all(|x| x.get("type").and_then(Value::as_str) == Some("text"))
+        {
+            let joined: String = content_parts
+                .iter()
+                .filter_map(|x| x.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("");
+            messages.push(json!({"role": role, "content": joined}));
+        } else {
+            messages.push(json!({
+                "role": role,
+                "content": Value::Array(std::mem::take(content_parts)),
+            }));
+        }
+    }
+    content_parts.clear();
+    tool_calls.clear();
+    tool_responses.clear();
+    seen_parts.clear();
 }
 
 /// OpenAI Chat JSON 响应 → Gemini `GenerateContentResponse`。
@@ -3974,5 +4043,104 @@ mod tests {
             serde_json::to_string(got).unwrap(),
             serde_json::to_string(&schema).unwrap()
         );
+    }
+
+    // ---- §4.328：responseTurn —— role=model 的 content 按 part 类型分段 ----
+
+    #[test]
+    fn model_role_function_response_trailing_text_is_a_user_turn() {
+        let req = json!({
+            "contents": [
+                {"role": "model", "parts": [
+                    {"functionCall": {"id": "c1", "name": "f", "args": {}}},
+                    {"functionResponse": {"id": "c1", "name": "f", "response": {"output": "ok"}}},
+                    {"text": "tool finished"}
+                ]}
+            ]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3, "{chat}");
+        assert_eq!(msgs[0]["role"], "assistant");
+        assert_eq!(msgs[0]["tool_calls"][0]["id"], "c1");
+        assert_eq!(msgs[1]["role"], "tool");
+        assert_eq!(msgs[1]["tool_call_id"], "c1");
+        assert_eq!(msgs[1]["content"], "ok");
+        assert_eq!(msgs[2]["role"], "user");
+        assert_eq!(msgs[2]["content"], "tool finished");
+    }
+
+    #[test]
+    fn model_role_function_response_then_function_call_returns_to_assistant() {
+        let req = json!({
+            "contents": [
+                {"role": "model", "parts": [
+                    {"functionResponse": {"id": "c1", "name": "f", "response": {"output": "ok"}}},
+                    {"text": "status text"},
+                    {"functionCall": {"id": "c2", "name": "g", "args": {"x": 1}}}
+                ]}
+            ]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3, "{chat}");
+        assert_eq!(msgs[0]["role"], "tool");
+        assert_eq!(msgs[0]["tool_call_id"], "c1");
+        assert_eq!(msgs[1]["role"], "user");
+        assert_eq!(msgs[1]["content"], "status text");
+        assert_eq!(msgs[2]["role"], "assistant");
+        assert_eq!(msgs[2]["tool_calls"][0]["id"], "c2");
+        assert_eq!(msgs[2]["tool_calls"][0]["function"]["name"], "g");
+    }
+
+    #[test]
+    fn model_role_function_response_images_merge_into_the_user_turn() {
+        let req = json!({
+            "contents": [
+                {"role": "model", "parts": [
+                    {"functionCall": {"id": "c9", "name": "view", "args": {}}},
+                    {"functionResponse": {"id": "c9", "name": "view", "parts": [
+                        {"inlineData": {"mimeType": "image/png", "data": "BBBB"}}
+                    ]}},
+                    {"text": "explain"}
+                ]}
+            ]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3, "{chat}");
+        assert_eq!(msgs[0]["role"], "assistant");
+        assert_eq!(msgs[0]["tool_calls"][0]["id"], "c9");
+        assert_eq!(msgs[1]["role"], "tool");
+        assert_eq!(
+            msgs[1]["content"],
+            "[The tool returned an image; it follows in the next message.]"
+        );
+        assert_eq!(msgs[2]["role"], "user");
+        assert_eq!(
+            msgs[2]["content"],
+            json!([
+                {"type": "text", "text": "[From the result of view (tool call c9):]"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,BBBB"}},
+                {"type": "text", "text": "explain"}
+            ])
+        );
+    }
+
+    #[test]
+    fn plain_model_and_user_turns_keep_their_roles() {
+        let req = json!({
+            "contents": [
+                {"role": "model", "parts": [{"text": "hello"}]},
+                {"role": "user", "parts": [{"text": "hi"}]}
+            ]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2, "{chat}");
+        assert_eq!(msgs[0]["role"], "assistant");
+        assert_eq!(msgs[0]["content"], "hello");
+        assert_eq!(msgs[1]["role"], "user");
+        assert_eq!(msgs[1]["content"], "hi");
     }
 }
