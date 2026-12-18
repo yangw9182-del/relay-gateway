@@ -57,6 +57,10 @@ fn unwrap_function_response(r: &Value) -> String {
     }
     match r {
         Value::String(s) => s.clone(),
+        // §4.341：上游 `functionResponseText`（mag_gemini.go L651–654）在单键
+        // 拆包之后先 `json.Unmarshal(raw, &s)`：Go 对 `null` 解到 string 不报错，
+        // 得零值 ""。以前本地顶层 `response: null` 落进 `to_string()` 变成 "null"。
+        Value::Null => String::new(),
         other => other.to_string(),
     }
 }
@@ -5264,5 +5268,32 @@ mod tests {
                 assert_eq!(events[0]["error"]["details"][0]["reason"], "ok");
             }
         }
+    }
+
+    // ---- §4.341：顶层 functionResponse.response 为 null 时与上游一样空串 ----
+
+    #[test]
+    fn a_null_top_level_function_response_becomes_an_empty_string() {
+        let req = json!({
+            "contents": [
+                {"role": "model", "parts": [
+                    {"functionCall": {"name": "f"}},
+                    {"functionCall": {"name": "f"}},
+                    {"functionCall": {"name": "f"}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"name": "f", "response": null}},
+                    {"functionResponse": {"name": "f", "response": {"output": "ok", "error": null}}},
+                    {"functionResponse": {"name": "f", "response": {"error": {"code": 7}}}}
+                ]}
+            ]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", true).unwrap();
+        assert_eq!(chat["messages"][1]["content"], "");
+        assert_eq!(
+            chat["messages"][2]["content"],
+            "{\"output\":\"ok\",\"error\":null}"
+        );
+        assert_eq!(chat["messages"][3]["content"], "{\"code\":7}");
     }
 }
