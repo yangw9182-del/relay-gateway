@@ -52018,6 +52018,103 @@ if let Some(desc) = d.get("description") {
 5. **未移植**：无（本轮纯测试）。
 6. **接续候选**：(a) `chat.rs` `call_ids`（L349 附近）/ `developer_as_system`（L1221）/ `whole_calls_repaired` 剩余边界；(b) `completions.rs` `request_to_chat` 边界（messages 数组 / 多 system / stop 序列等）；(c) `chat.rs` `request_to_chat` 其它纯函数边界；(d) 继续巡查上游 yetone/magpie 新提交（近期 d90ba57e19 live Responses 计数、c027ec755f 保留轮次 spool、d422a7e09b canned refusal、2cdd48b07e/56be849508 effort 等均属网关路由/性能/过滤线，非本地协议翻译范围）。
 
+### 4.358 chat.rs 基础读值助手边界纯测试：thinking_of 逐字段回退、tool_calls_of 两种来源与兜底、args_object/has_tool_calls/usage_num/first_choice/resp_model/tool_choice
+
+#### 4.358.1 本轮范围与依据
+
+§4.355/§4.356 钉住了 `tool_pairs_out` 与 `join_split_chat_calls` 的重排/合并边界，`sse.rs`（§4.358）钉住了缓冲层解析边界。`chat.rs` 顶部还有一批被 `gemini.rs` / `anthropic.rs` / `responses.rs` / `completions.rs` 共用的读值小助手（L23–253），它们是整条翻译链的取数入口，但测试区只在 L4424–4486 有零散的 `text_from_parts` / `tool_calls_roundtrip` / `tool_calls_in_content_blocks` / `stop_reasons` / `refusal_finish_reasons` / `tool_choice_both_ways`，以下函数与分支**完全没有测试直接钉住**：
+
+- `thinking_of`（L53）：按 `reasoning_content` → `reasoning` → `thinking` 顺序取第一个 `text_of` 非空的值，全部缺失返回空串；
+- `tool_calls_of`（L66）：`tool_calls` 是数组（哪怕空数组）就不再看 `content` 里的块；不是数组才从 `content` 的 `tool_use` / `function_call` 块里读（`input` 优先于 `arguments`，非字符串值 `to_string`，缺省 `"{}"`）；
+- `args_object`（L132）：非对象、坏 JSON、空串一律 `{}`；
+- `has_tool_calls`（L220）：先看 `message`（经 `tool_calls_of`，所以 content 里的 `tool_use` 也算），没有 `message` 才看 `delta.tool_calls` 键是否存在（`null`/空数组也算）；
+- `usage_num`（L174）：按给定键顺序取第一个 `u64`，字符串/负数/浮点/null 跳过继续试；
+- `first_choice`（L229）/ `resp_model`（L234）：缺 `choices`、`choices` 非数组、空数组都是 `None`；`model` 非字符串（含空串以外的数字/对象/null）退回 fallback；
+- `anthropic_tool_choice`（L184）/ `openai_tool_choice`（L199）：未知形状返回 `None`，`tool` 缺 `name` 时用空串，`openai_tool_choice` 对象里 `function.name` 优先于顶层 `name`。
+
+本轮**只加 7 个纯测试**锁定上述行为，`chat.rs` 生产代码一行不改（L1–10470 与 §4.358 后版本逐字节一致），无相关输入逐字节等价旧路径。
+
+#### 4.358.2 规则表
+
+| 函数 | 输入 | 断言 |
+|---|---|---|
+| `thinking_of` | `{reasoning_content:"why", reasoning:"r", thinking:"t"}` | `"why"` |
+| | `{reasoning_content:"", reasoning:"r", thinking:"t"}` | `"r"`（空串继续退） |
+| | `{reasoning_content:[{type:"thinking",thinking:"x"}], thinking:"t"}` | `"t"`（数组经 `text_of` 取不出文字→继续退） |
+| | `{reasoning_content:[{type:"thinking",text:"ignored-type"},{type:"text",text:"a"},{type:"summary_text",text:"b"},{type:"output_text",text:"c"}]}` | `"abc"`（`text_of` 拼 `text`/`summary_text`/`output_text`，不看 `thinking` 的类型名） |
+| | `{reasoning_content:null, reasoning:"only"}` | `"only"` |
+| | `{reasoning_content:" "}` | `" "`（非空即用，不 trim） |
+| | `{}` | `""` |
+| `tool_calls_of` | `{tool_calls:[], content:[{type:"tool_use",...}]}` | 空（`tool_calls` 数组存在就不落回 content 块） |
+| | `tool_calls` 四项：标准；顶层 `name`/`arguments` 对象；缺 arguments；`arguments:null` 且 `id:7` | `f`/`{"x":1}`；`top`/`{"a":1}`、id `""`；`{}`；`null`、id `""` |
+| | `content` 五块：text；`tool_use` 同时有 `input` 与 `arguments`；`function_call` `arguments` 对象；`tool_use` `input:null` 与 `arguments`；`tool_use` 无 input/arguments | 4 条：`("t1","g","{\"y\":2}")`；`("","h","{\"k\":true}")`；`("n","null")`（`input:null` 存在即占位）；`("none","{}")` |
+| | `{tool_calls:"nope", content:"text"}` / `{}` | 空 |
+| `args_object` | `" {} "`、`"{\"a\":{\"b\":1}}"`、`""`、`"   "`、`"[1,2]"`、`"\"str\""`、`"null"`、`"12"`、`"{bad"` | `{}`；`{"a":{"b":1}}`；其余全 `{}` |
+| `has_tool_calls` | `message.tool_calls` 非空数组 | true |
+| | `message.content` 含 `tool_use` 块 | true |
+| | `message.tool_calls:[]` / `message.content:"hi"` | false |
+| | 同时有 `message`（无调用）与 `delta.tool_calls:[]` | false（有 `message` 时不看 `delta`） |
+| | 无 `message`，`delta.tool_calls:[]` / `null` | true（键存在即算） |
+| | 无 `message`，`delta.content:"hi"` / `{}` | false |
+| `usage_num` | `{a:1,b:2}` 键序 `[b,a]` / `[a,b]` | `Some(2)` / `Some(1)` |
+| | `{a:"5",b:-1,c:1.5,d:null,e:7}` 全键 | `Some(7)` |
+| | `{a:"5"}` 键 `[a,missing]`、`{a:0}` 键 `[a]`、`"not an object"` | `None` / `Some(0)` / `None` |
+| `first_choice` / `resp_model` | `{model:"up-1",choices:[{index:0},{index:1}]}` | `Some({"index":0})`；model `"up-1"` |
+| | `choices:[]` / `"nope"` / 缺 / `"str"` | `None` |
+| | `{model:""}` | `""`（空串不回退） |
+| | 缺 `model` / `null` / `7` / `{"x":1}` / 顶层 `"str"` | `"fallback"` |
+| `anthropic_tool_choice` | `auto`、`none`、`tool` 缺 name、`tool` name `f` | `"auto"`、`"none"`、`{"type":"function","function":{"name":""}}`、name `f` |
+| | `other`、`{}`、`"auto"` | `None` |
+| `openai_tool_choice` | `"auto"`、`"any"`、`"none"`、`"bogus"` | `{"type":"auto"}`、`{"type":"any"}`、`{"type":"none"}`、`None` |
+| | 对象 `function.name` 与顶层 `name` 并存 / 只有顶层 `name` / `function:{}` / `12` / `null` | 前者取 `function.name`、次者取顶层 name、后三 `None` |
+
+#### 4.358.3 契约与逐字节等价范围
+
+- **生产代码零改动**：只在 `mod tests` 末尾追加 §4.358 注释 + 7 个 `#[test]`（L10271–10493），`chat.rs` L1–10470 与 §4.358 发布版本（§4.356 后 410233 B）逐字节一致；无相关输入逐字节等价。
+- **只锁定既有行为**：7 个测试首次运行全部通过（`cargo test -p gw-protocol chat::tests::` 326 → 333；全量 624 → 631），未为通过测试改动任何断言或生产逻辑。
+- **与既有测试互补**：L4424 `text_from_parts` 只测三种最简单形态；本轮补齐 `thinking_of` 的回退链、`tool_calls_of` 的两种来源与 `null`/对象 arguments、`usage_num` 的非 u64 跳过、`first_choice`/`resp_model` 的畸形输入、两个 `tool_choice` 转换器的 `None` 分支。
+
+#### 4.358.4 与上游的差异 / 说明
+
+- **口径来源**：`thinking_of` / `tool_calls_of` / `args_object` / `has_tool_calls` / `usage_num` / `tool_choice` 都是本地 `gw-protocol` 的共用读值助手（对应上游 `mag_chat.go` / `chattidy.go` 中若干内联取数逻辑的归纳），本轮不涉及上游新提交（近期 yetone/magpie 提交 d90ba57e19 live Responses 计数、c027ec755f kept Responses spool、d422a7e09b canned refusal、2cdd48b07e/56be849508 effort 等均属网关路由/性能/过滤线，非本地协议翻译范围）。
+- **`has_tool_calls` 的 `delta` 宽松判定**：只判 `delta.tool_calls` 键存在（`null` 也算有），这是流式路径的历史口径，测试把现状钉住；`message` 路径则走 `tool_calls_of` 的实数组判断，二者不对称是既有行为。
+- **`args_object` 对空串**：`raw.trim().is_empty()` 直接返回 `{}`（不报 JSON 错），测试覆盖。
+- **`text_of` 对 `summary_text`**：`text_of` 的匹配列表里有 `summary_text` 与 `""`（缺 type），`thinking_of` 数组形状的断言顺带钉住了 `summary_text` 被拼接。
+- **未移植**：无（本轮纯测试）。
+
+#### 4.358.5 新增测试（7 个，`mod tests` L10271–10493）
+
+| 测试（L） | 断言要点 |
+|---|---|
+| `thinking_of_takes_the_first_non_empty_reasoning_field`（L10274–10309） | 回退链、数组经 text_of、null、空白串保留、空对象 |
+| `tool_calls_of_prefers_tool_calls_and_reads_content_blocks`（L10311–10368） | 空数组短路、顶层 name/arguments 兜底、非字符串 arguments `to_string`、null→`"null"`、`input` 优先（含 null 占位）、缺省 `"{}"`、非数组 content 空 |
+| `args_object_keeps_objects_and_hollows_everything_else`（L10370–10381） | 对象保留、空白/空串/数组/标量/null/坏 JSON → `{}` |
+| `has_tool_calls_checks_message_then_delta`（L10383–10404） | message 路径（数组/content 块/空数组）；message 存在时忽略 delta；delta.tool_calls 存在（含 null/空数组）即 true |
+| `usage_num_reads_the_first_numeric_key_only`（L10406–10421） | 键序优先、非 u64 跳过、0 有效、非对象 None |
+| `first_choice_and_resp_model_handle_missing_or_odd_shapes`（L10423–10443） | choices 畸形返回 None；model 空串保留、非字符串/null/缺失回退 fallback |
+| `tool_choice_converters_return_none_for_unknown_shapes`（L10445–10493） | 两个方向全部映射与 None 分支、tool 缺 name 空串、function.name 优先 |
+
+既有测试全部不改仍过；gw-protocol 624 → **631 passed**。
+
+#### 4.358.6 变更文件、门禁与提交
+
+- `crates/gw-protocol/src/chat.rs`：§4.358 前 410233 B / 10270 行 → **419843 B / 10496 行 / 0 CR**，blob `53d12f33feb0bd8e9eef54a0e9f28615f320ce60`。
+- 改动：仅 `mod tests` 末尾 L10271–10493（§4.358 注释 L10271、测试 1 L10274–10309、测试 2 L10311–10368、测试 3 L10370–10381、测试 4 L10383–10404、测试 5 L10406–10421、测试 6 L10423–10443、测试 7 L10445–10493、末 `}` L10496）；生产代码零改动。
+- 门禁（`CARGO_INCREMENTAL=0`）：`rustfmt --edition 2021 crates/gw-protocol/src/chat.rs` RC=0；`rustfmt --check` RC=0；`cargo test -p gw-protocol` **631 passed**（624 + 7）RC=0；`cargo check --workspace` RC=0（51.62s）；`cargo test --workspace` RC=0（gw-api 99 / gw-cli 4 / gw-core 34 / gw-protocol 631 / gw-runtime 146 / Doc-tests 0）；`cargo clippy -p gw-protocol --all-targets` RC=0（5 条既有 warning 全在 `chat.rs` L1648 / L1868 / L3737 / L3773 / L3815，均为生产旧 warning，本轮新增零条）。
+- 提交：`test(chat): pin base-reader helper edges (§4.358)`，父 `319b7e55fb82cdde8bd5073d59a83f09431bf7c5`（bump 0.2.254），commit `72ab1bb1bea895e77632a55df677595bc93d3d66`，tree `d25af9a6ee5da206def9c6704be2e365d1bb5549`（base_tree `f1376a8ee4f33c072030586d353204a59695f595`）。
+
+#### 4.358.7 行号对照（`chat.rs` §4.358 后：419843 B / 10496 行 / 0 CR）
+
+- L23–50 `text_of`；L53–63 `thinking_of`；L66–129 `tool_calls_of`；L132–142 `args_object`；L145–159 `anthropic_stop`；L162–171 `gemini_finish`；L174–181 `usage_num`；L184–196 `anthropic_tool_choice`；L199–217 `openai_tool_choice`；L220–226 `has_tool_calls`；L229–231 `first_choice`；L234–239 `resp_model`；L242–253 `make_id`；L269 `unshaped_tool`；L299–333 `shape_tools`；L349–415 `call_ids`；L421–442 `call_ids_set`；L452–468 `placed_call_id`；L485–506 `text_parts_as_string`；L512–548 `plain_text_parts`；…L942–963 `tool_pairs_out`；L1048–1087 `join_split_chat_calls`；L1091–1195 `Pairer`；L1198–1211 `empty_assistant`；L1221–1240 `developer_as_system`；L1255–1283 `reasoning_details_as_content`；L1292–1295 `kimi_model`；L1303–1310 `mistral_model`；L1326–1373 `mistral_thinking`；L1388–1406 `without_ollama_options`；L1408–1442 `without_empty_tools`；L1444–1491 `without_tool_strict`；L1493–1545 `with_history_tools`；…L4228 `PLACEHOLDER_NOTE`；L4235–4266 `with_placeholder_note`；L4348–4417 `openai_usage`；L4420 `mod tests`；L4424 `text_from_parts`、L4434 `tool_calls_roundtrip`、L4444 `tool_calls_in_content_blocks`、L4452 `stop_reasons`、L4463 `refusal_finish_reasons`、L4473 `tool_choice_both_ways`；L10000–10111 §4.355 四测试；L10113–10269 §4.356 四测试；**§4.358 注释 L10271，测试 1 L10274–10309，测试 2 L10311–10368，测试 3 L10370–10381，测试 4 L10383–10404，测试 5 L10406–10421，测试 6 L10423–10443，测试 7 L10445–10493，末 `}` L10496**。
+
+#### 4.358.8 已知取舍与接续
+
+1. **纯测试、零生产改动**：7 个测试在旧代码上直接通过；无相关输入逐字节等价。
+2. **`has_tool_calls` 的 `delta` 宽松判定**：键存在即真（含 `null`），与 `message` 路径的实数组判断不对称——这是既有流式口径，本轮钉住现状；若将来收紧属行为变更，另议。
+3. **`thinking_of` 不 trim**：`" "` 当作非空返回；调用方自己决定怎么用。
+4. **未移植**：无（本轮纯测试）。
+5. **接续候选**：(a) `chat.rs` `openai_usage`（L4348–4417）的剩余边界——Anthropic 读写在 `prompt_tokens` 不足时 `whole=false` 的补算与 `total_tokens` 同步、`prompt_tokens_details` 非对象被重写、已有 `cache_write_tokens` 键保留、读写都为 0 时不写 details；(b) `chat.rs` `with_placeholder_note` / `holds_placeholder` / `append_note`（L4235–4333）的定位规则（最早占位符在 tool 输出→跟着它；tools 带占位符→强制指令区；无指令消息→插入 system 开头；`content` 数字/对象不动；占位符大小写/长度/非 hex 不认）；(c) `chat.rs` `developer_as_system`（L1221–1240）剩余边界或 `shape_tools` 的 `parameters:null` 占位、`inputSchema` 非对象等；(d) 继续巡查上游 yetone/magpie 新提交。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
