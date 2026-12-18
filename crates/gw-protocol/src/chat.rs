@@ -10109,4 +10109,162 @@ mod tests {
         // c1 的待回答已被上一轮收尾清掉，原回答成了配不上的工具消息。
         assert_eq!(msgs[3], json!({"role": "user", "content": "one"}));
     }
+
+    // ---- §4.356：chat.rs join_split_chat_calls 的合并边界（三条链式合入第一条、空/纯空白跳过、缺失/null 补位、非字符串字段不动、两侧都要有调用） ----
+
+    #[test]
+    fn split_calls_over_three_assistant_turns_merge_in_order_and_skip_blank_text() {
+        let joined = join_split_chat_calls(vec![
+            json!({"role": "user", "content": "go"}),
+            json!({
+                "role": "assistant", "content": "first", "reasoning_content": "r1",
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{}"}}]
+            }),
+            json!({
+                "role": "assistant", "content": "  ", "reasoning_content": "",
+                "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "b", "arguments": "{}"}}]
+            }),
+            json!({
+                "role": "assistant", "content": "third", "reasoning_content": null, "name": "extra",
+                "tool_calls": [{"id": "c3", "type": "function", "function": {"name": "c", "arguments": "{}"}}]
+            }),
+        ]);
+        assert_eq!(joined.len(), 2, "{joined:?}");
+        let first = &joined[1];
+        assert_eq!(first["content"], json!("first\n\nthird"));
+        assert_eq!(first["reasoning_content"], json!("r1"));
+        let ids: Vec<&str> = first["tool_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["c1", "c2", "c3"]);
+        // 被并掉的消息其余字段（name 等）一并丢弃，不会带进第一条。
+        assert!(first.get("name").is_none(), "{first:?}");
+    }
+
+    #[test]
+    fn split_calls_fill_missing_or_null_text_fields_but_keep_non_string_ones() {
+        // 前一条 content 缺失、reasoning_content 为 null：都当没有，后一条直接填进去，不加分隔符。
+        let joined = join_split_chat_calls(vec![
+            json!({
+                "role": "assistant", "content": null, "reasoning_content": null,
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{}"}}]
+            }),
+            json!({
+                "role": "assistant", "content": "tail", "reasoning_content": "why",
+                "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "b", "arguments": "{}"}}]
+            }),
+        ]);
+        assert_eq!(joined.len(), 1, "{joined:?}");
+        assert_eq!(joined[0]["content"], json!("tail"));
+        assert_eq!(joined[0]["reasoning_content"], json!("why"));
+        assert_eq!(joined[0]["tool_calls"].as_array().unwrap().len(), 2);
+
+        // 前一条是数组 content / 数字 reasoning_content：不是字符串就跳过不改，调用照并。
+        let joined = join_split_chat_calls(vec![
+            json!({
+                "role": "assistant",
+                "content": [{"type": "text", "text": "hi"}],
+                "reasoning_content": 7,
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{}"}}]
+            }),
+            json!({
+                "role": "assistant", "content": "tail", "reasoning_content": "why",
+                "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "b", "arguments": "{}"}}]
+            }),
+        ]);
+        assert_eq!(joined.len(), 1, "{joined:?}");
+        assert_eq!(
+            joined[0]["content"],
+            json!([{"type": "text", "text": "hi"}])
+        );
+        assert_eq!(joined[0]["reasoning_content"], json!(7));
+        assert_eq!(joined[0]["tool_calls"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn split_calls_only_join_consecutive_assistant_turns_that_both_carry_calls() {
+        let calls = |id: &str| json!([{"id": id, "type": "function", "function": {"name": "f", "arguments": "{}"}}]);
+        // 中间夹一条无调用的 assistant：两侧不并。
+        let joined = join_split_chat_calls(vec![
+            json!({"role": "assistant", "content": "a", "tool_calls": calls("c1")}),
+            json!({"role": "assistant", "content": "plain"}),
+            json!({"role": "assistant", "content": "c", "tool_calls": calls("c2")}),
+        ]);
+        assert_eq!(joined.len(), 3, "{joined:?}");
+        assert_eq!(joined[0]["content"], json!("a"));
+        assert_eq!(joined[2]["content"], json!("c"));
+
+        // tool_calls 是空数组等于没有调用：不并。
+        let joined = join_split_chat_calls(vec![
+            json!({"role": "assistant", "content": "a", "tool_calls": calls("c1")}),
+            json!({"role": "assistant", "content": "b", "tool_calls": []}),
+        ]);
+        assert_eq!(joined.len(), 2, "{joined:?}");
+        assert_eq!(joined[1]["content"], json!("b"));
+
+        // 中间夹一条 user：不并（即使两条 assistant 都带调用）。
+        let joined = join_split_chat_calls(vec![
+            json!({"role": "assistant", "content": "a", "tool_calls": calls("c1")}),
+            json!({"role": "user", "content": "hi"}),
+            json!({"role": "assistant", "content": "c", "tool_calls": calls("c2")}),
+        ]);
+        assert_eq!(joined.len(), 3, "{joined:?}");
+
+        // 第一条是 user、但后面两条 assistant 都带调用：照并。
+        let joined = join_split_chat_calls(vec![
+            json!({"role": "user", "content": "go"}),
+            json!({"role": "assistant", "content": "a", "tool_calls": calls("c1")}),
+            json!({"role": "assistant", "content": "b", "tool_calls": calls("c2")}),
+        ]);
+        assert_eq!(joined.len(), 2, "{joined:?}");
+        assert_eq!(joined[1]["content"], json!("a\n\nb"));
+    }
+
+    #[test]
+    fn reordering_after_split_calls_keeps_call_order_and_fills_missing_answers() {
+        let mut p = json!({"messages": [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "a", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{}"}}
+            ]},
+            {"role": "assistant", "content": "b", "reasoning_content": "why", "tool_calls": [
+                {"id": "c2", "type": "function", "function": {"name": "b", "arguments": "{}"}}
+            ]},
+            {"role": "assistant", "content": "c", "tool_calls": [
+                {"id": "c3", "type": "function", "function": {"name": "c", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c1", "content": "one"}
+        ]});
+        assert!(tool_pairs_out(&mut p));
+        let msgs = p["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 5, "{msgs:?}");
+        assert_eq!(msgs[1]["content"], json!("a\n\nb\n\nc"));
+        assert_eq!(msgs[1]["reasoning_content"], json!("why"));
+        let ids: Vec<&str> = msgs[1]["tool_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["c1", "c2", "c3"]);
+        assert_eq!(
+            msgs[2],
+            json!({"role": "tool", "tool_call_id": "c1", "content": "one"})
+        );
+        let note = "[The result of this tool call is unavailable: the turn was interrupted.]";
+        assert_eq!(
+            msgs[3],
+            json!({"role": "tool", "tool_call_id": "c2", "content": note})
+        );
+        assert_eq!(
+            msgs[4],
+            json!({"role": "tool", "tool_call_id": "c3", "content": note})
+        );
+        let once = p.clone();
+        assert!(!tool_pairs_out(&mut p));
+        assert_eq!(p, once);
+    }
 }
