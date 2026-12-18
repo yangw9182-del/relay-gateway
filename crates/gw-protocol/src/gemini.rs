@@ -762,8 +762,18 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
                     ct_names.push(name.to_string());
                     let mut f = Map::new();
                     f.insert("name".into(), json!(name));
+                    // §4.345：上游 `gFunctionDeclaration.Description` 是 Go `string`
+                    // （mag_gemini.go L2522）：`"description": null` 解成零值 ""，再经
+                    // Chat 侧 tools 序列化总是带 `"description": ""`（`fn := map[string]any{"name": t.Name, "description": t.Description}`）。本地旧代码把
+                    // null 原样克隆成 `"description": null` 透传给 Chat 上游（有的上游会
+                    // 400：description 必须是字符串）。键缺失仍不写（旧路径逐字节不变）；
+                    // 字符串原样；null 写成空串与上游零值一致。
                     if let Some(desc) = d.get("description") {
-                        f.insert("description".into(), desc.clone());
+                        if desc.is_null() {
+                            f.insert("description".into(), json!(""));
+                        } else {
+                            f.insert("description".into(), desc.clone());
+                        }
                     }
                     // §4.327：`parametersJsonSchema` 已是 JSON Schema，原样用
                     // （上游 `parseGemini` L496–499 先取它）；否则把 Gemini 的
@@ -5607,6 +5617,37 @@ mod tests {
         assert_eq!(
             both,
             json!({"inlineData": {"mimeType": "image/jpeg", "data": "BB"}})
+        );
+    }
+
+    // ---- §4.345：工具声明的 description: null 变空串（上游 gFunctionDeclaration.Description 是 string） ----
+
+    #[test]
+    fn a_null_tool_description_becomes_an_empty_string() {
+        let req = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [
+                {"name": "find", "description": null, "parameters": {"type": "OBJECT"}},
+                {"name": "count", "description": "count things"},
+                {"name": "plain"},
+                {"description": "no name"}
+            ]}]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        let tools = chat["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 3, "{chat}");
+        assert_eq!(tools[0]["function"]["name"], "find");
+        assert_eq!(tools[0]["function"]["description"], "");
+        assert_eq!(
+            tools[0]["function"]["parameters"],
+            json!({"type": "object"})
+        );
+        assert_eq!(tools[1]["function"]["description"], "count things");
+        assert_eq!(tools[2]["function"]["name"], "plain");
+        assert!(tools[2]["function"].get("description").is_none(), "{chat}");
+        assert_eq!(
+            tools[2]["function"]["parameters"],
+            json!({"type": "object", "properties": {}})
         );
     }
 }
