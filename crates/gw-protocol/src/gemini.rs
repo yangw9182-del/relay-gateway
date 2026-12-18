@@ -591,6 +591,8 @@ pub fn response_from_chat(chat: &Value, req_model: &str) -> Value {
 
 #[derive(Default)]
 struct GToolAcc {
+    /// §4.318：这条调用携带的 id（空 = 上游没给）；下一个分片带不同 id 就算新调用。
+    id: String,
     name: String,
     args: String,
 }
@@ -598,7 +600,8 @@ struct GToolAcc {
 /// Gemini 流式编码器：每条增量发独立 `GenerateContentResponse`，工具增量攒至 finishReason 一次性吐出，无 `[DONE]`。
 pub struct GeminiStreamEncoder {
     model: String,
-    tools: BTreeMap<usize, GToolAcc>,
+    /// §4.318：每个 index 可能有先后多条调用（id 变了就是新调用），按 index、再按出现顺序吐。
+    tools: BTreeMap<usize, Vec<GToolAcc>>,
     finish_reason: Option<String>,
     pt: u64,
     ct: u64,
@@ -790,13 +793,15 @@ impl GeminiStreamEncoder {
         self.finished = true;
         let has_tools = !self.tools.is_empty();
         let mut parts: Vec<Value> = Vec::new();
-        for t in self.tools.values() {
-            parts.push(json!({
-                "functionCall": {
-                    "name": t.name,
-                    "args": args_object(&t.args),
-                }
-            }));
+        for list in self.tools.values() {
+            for t in list {
+                parts.push(json!({
+                    "functionCall": {
+                        "name": t.name,
+                        "args": args_object(&t.args),
+                    }
+                }));
+            }
         }
         let payload = json!({
             "candidates": [{
@@ -889,14 +894,42 @@ impl StreamEncoder for GeminiStreamEncoder {
             }
             for tc in tcs {
                 let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                let e = self.tools.entry(idx).or_default();
-                if let Some(nm) = tc.pointer("/function/name").and_then(Value::as_str) {
-                    if !nm.is_empty() {
-                        e.name = nm.to_string();
+                let id = tc.get("id").and_then(Value::as_str).unwrap_or("");
+                let name = tc.pointer("/function/name").and_then(Value::as_str);
+                let arg = tc.pointer("/function/arguments").and_then(Value::as_str);
+                // §4.318：一个分片带的 id 和该 index 正在攒的那条一样、或者没带 id，
+                // 接着攒；带了不同的 id 就是同一 index 上的下一条调用（上游 `toolCall`：
+                // "a new id or a new index starts the next one"）。以前同一 index 换了 id
+                // 也会被并进上一条，两条调用的参数拼成一串坏 JSON。
+                let calls = self.tools.entry(idx).or_default();
+                let continues = match calls.last() {
+                    Some(cur) => id.is_empty() || id == cur.id,
+                    None => false,
+                };
+                if continues {
+                    let cur = calls.last_mut().expect("non-empty");
+                    if let Some(nm) = name {
+                        if !nm.is_empty() {
+                            cur.name = nm.to_string();
+                        }
                     }
-                }
-                if let Some(arg) = tc.pointer("/function/arguments").and_then(Value::as_str) {
-                    e.args.push_str(arg);
+                    if let Some(a) = arg {
+                        cur.args.push_str(a);
+                    }
+                } else {
+                    let mut cur = GToolAcc {
+                        id: id.to_string(),
+                        ..GToolAcc::default()
+                    };
+                    if let Some(nm) = name {
+                        if !nm.is_empty() {
+                            cur.name = nm.to_string();
+                        }
+                    }
+                    if let Some(a) = arg {
+                        cur.args.push_str(a);
+                    }
+                    calls.push(cur);
                 }
             }
         }
@@ -2382,5 +2415,108 @@ mod tests {
             json!([{"thought": true, "text": "```\n</thought>"}])
         );
         assert_eq!(events[1]["candidates"][0]["finishReason"], "STOP");
+    }
+
+    // ---- §4.318：同一 index 上带新 id 的 tool_call 开下一条调用（上游 `toolCall`） ----
+
+    #[test]
+    fn a_new_id_at_the_same_index_starts_a_second_tool_call() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let (events, end) = frames(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"search\",\"arguments\":\"{\\\"q\\\":\\\"ru\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"st\\\"}\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c2\",\"function\":{\"name\":\"fetch\",\"arguments\":\"{\\\"url\\\":\\\"https://x\\\"}\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        // finish_reason 那一块就经 on_event 把 final 帧发掉了；流尾 finish() 不再吐。
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(end.is_empty(), "{end:?}");
+        let f = &events[0];
+        assert_eq!(f["candidates"][0]["finishReason"], "STOP");
+        let parts = &f["candidates"][0]["content"]["parts"];
+        assert_eq!(parts.as_array().unwrap().len(), 2, "{parts:?}");
+        assert_eq!(
+            parts[0]["functionCall"],
+            json!({"name": "search", "args": {"q": "rust"}})
+        );
+        assert_eq!(
+            parts[1]["functionCall"],
+            json!({"name": "fetch", "args": {"url": "https://x"}})
+        );
+    }
+
+    #[test]
+    fn fragments_with_no_id_or_the_same_id_continue_the_current_call() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let (events, end) = frames(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"search\",\"arguments\":\"{\\\"q\\\":\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"arguments\":\"\\\"rust\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"}\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(end.is_empty(), "{end:?}");
+        let parts = &events[0]["candidates"][0]["content"]["parts"];
+        assert_eq!(parts.as_array().unwrap().len(), 1, "{parts:?}");
+        assert_eq!(
+            parts[0]["functionCall"],
+            json!({"name": "search", "args": {"q": "rust"}})
+        );
+    }
+
+    #[test]
+    fn tool_calls_are_emitted_by_index_in_order() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let (events, end) = frames(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"b\",\"function\":{\"name\":\"second\",\"arguments\":\"{}\"}},{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"first\",\"arguments\":\"{}\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(end.is_empty(), "{end:?}");
+        // 有工具调用时 finishReason 一律 STOP（gemini_finish），按 index 升序排。
+        assert_eq!(events[0]["candidates"][0]["finishReason"], "STOP");
+        let parts = &events[0]["candidates"][0]["content"]["parts"];
+        assert_eq!(parts[0]["functionCall"]["name"], "first");
+        assert_eq!(parts[1]["functionCall"]["name"], "second");
+    }
+
+    #[test]
+    fn two_calls_at_one_index_then_another_index_keep_their_order() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let (events, end) = frames(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"a\",\"arguments\":\"{\\\"k\\\":1}\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c2\",\"function\":{\"name\":\"b\",\"arguments\":\"{\\\"k\\\":2}\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"c3\",\"function\":{\"name\":\"c\",\"arguments\":\"{\\\"k\\\":3}\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(end.is_empty(), "{end:?}");
+        let parts = &events[0]["candidates"][0]["content"]["parts"];
+        assert_eq!(parts.as_array().unwrap().len(), 3, "{parts:?}");
+        assert_eq!(
+            parts[0]["functionCall"],
+            json!({"name": "a", "args": {"k": 1}})
+        );
+        assert_eq!(
+            parts[1]["functionCall"],
+            json!({"name": "b", "args": {"k": 2}})
+        );
+        assert_eq!(
+            parts[2]["functionCall"],
+            json!({"name": "c", "args": {"k": 3}})
+        );
     }
 }
