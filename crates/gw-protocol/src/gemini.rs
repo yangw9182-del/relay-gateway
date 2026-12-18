@@ -5768,4 +5768,128 @@ mod tests {
             );
         }
     }
+
+    // ---- §4.347：schema 规范化只在 schema 位置认关键字（properties / $defs / definitions / patternProperties 下的键是名字；default/const/enum/examples 是数据），对应上游 ac24902487 (#7957) 的两个测试 ----
+
+    #[test]
+    fn schema_keywords_inside_properties_are_property_names() {
+        let schema = json!({
+            "type": "OBJECT",
+            "properties": {
+                "example": {"type": "STRING", "example": "e.g. this"},
+                "nullable": {"type": "BOOLEAN"},
+                "propertyOrdering": {"type": "STRING"},
+                "type": {"type": "STRING", "enum": ["a", "b"]},
+                "note": {"type": "STRING", "nullable": true},
+                "list": {"type": "ARRAY", "items": {"type": "INTEGER"}, "nullable": true},
+                "either": {"anyOf": [{"type": "STRING"}, {"type": "INTEGER"}], "nullable": true},
+                "plain": {"type": "STRING", "nullable": false},
+                "none": {"type": "NULL", "nullable": true},
+                "pick": {"type": "STRING", "enum": ["a", "b"], "nullable": true},
+                "loose": {"description": "anything", "nullable": true}
+            },
+            "required": ["type"],
+            "propertyOrdering": ["type", "example", "nullable", "propertyOrdering", "note", "list", "either", "plain"]
+        });
+        let want = json!({
+            "type": "object",
+            "properties": {
+                "example": {"type": "string"},
+                "nullable": {"type": "boolean"},
+                "propertyOrdering": {"type": "string"},
+                "type": {"type": "string", "enum": ["a", "b"]},
+                "note": {"type": ["string", "null"]},
+                "list": {"type": ["array", "null"], "items": {"type": "integer"}},
+                "either": {"anyOf": [{"type": "string"}, {"type": "integer"}, {"type": "null"}]},
+                "plain": {"type": "string"},
+                "none": {"type": "null"},
+                "pick": {"type": ["string", "null"], "enum": ["a", "b"]},
+                "loose": {"description": "anything"}
+            },
+            "required": ["type"]
+        });
+        let req = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [{"name": "fill", "parameters": schema.clone()}]}],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "responseSchema": schema.clone()
+            }
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        let params = &chat["tools"][0]["function"]["parameters"];
+        assert_eq!(params, &want, "{params}");
+        // 键序也保持（properties 里的属性名不被小写或丢弃）
+        assert_eq!(
+            serde_json::to_string(params).unwrap(),
+            serde_json::to_string(&want).unwrap()
+        );
+        let resp_schema = &chat["response_format"]["json_schema"]["schema"];
+        assert_eq!(resp_schema, &want, "{resp_schema}");
+        assert_eq!(
+            serde_json::to_string(resp_schema).unwrap(),
+            serde_json::to_string(&want).unwrap()
+        );
+
+        // responseJsonSchema 的 $defs / definitions / patternProperties 键是名字，值照常递归
+        let defs = json!({
+            "type": "object",
+            "properties": {"e": {"$ref": "#/$defs/example"}},
+            "$defs": {
+                "example": {"type": "string"},
+                "nullable": {"type": "integer"}
+            },
+            "definitions": {"example": {"type": "string"}},
+            "patternProperties": {"nullable": {"type": "boolean"}}
+        });
+        let req = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "responseJsonSchema": defs.clone()
+            }
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        let got = &chat["response_format"]["json_schema"]["schema"];
+        assert_eq!(got, &defs, "{got}");
+    }
+
+    #[test]
+    fn schema_literal_values_stay_data() {
+        let value = json!({
+            "type": "STRING",
+            "example": "literal",
+            "nullable": true,
+            "propertyOrdering": ["type"],
+            "nested": {"type": "OBJECT"}
+        });
+        for key in ["default", "const", "enum", "examples"] {
+            // enum / examples 按 JSON Schema 是数组，default / const 是任意值
+            let data = if key == "enum" || key == "examples" {
+                json!([value.clone()])
+            } else {
+                value.clone()
+            };
+            let mut raw = json!({
+                "type": "OBJECT",
+                "properties": {"type": {"type": "STRING"}}
+            });
+            raw[key] = data.clone();
+            let mut want = json!({
+                "type": "object",
+                "properties": {"type": {"type": "string"}}
+            });
+            want[key] = data.clone();
+            assert_eq!(gemini_json_schema(&raw), want, "{key}");
+            let req = json!({
+                "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                "tools": [{"functionDeclarations": [{"name": "fill", "parameters": raw}]}]
+            });
+            let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+            assert_eq!(
+                chat["tools"][0]["function"]["parameters"], want,
+                "{key}: {chat}"
+            );
+        }
+    }
 }
