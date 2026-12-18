@@ -51361,6 +51361,84 @@ if let Some(desc) = d.get("description") {
 4. **未移植**（同 §4.331.8 … §4.349.8）：google 原生工具、`groundingMetadata` / `KSearch`、响应侧 `functionCall.id` / `thoughtSignature`、§4.327.4 系统提示词 JSON 追加、输出侧 `args_object` 对齐 `argsOf`、`responseId`、`stopToGemini`、`dropSecondAnswers`、`translatedResponseID`、custom 工具回流、`streamFunctionCallArguments` 等。
 5. **接续候选**：(a) `sse.rs` `bare_error` 边界纯测试——`{"error": ""}` / `{"error": {}}` / `{"error": 0}` / `{"error": false}` 本地 `!is_null()` 都算 carries，`{"type": "ERROR"}` 不算（大小写敏感），`{"type": "error", "error": null}` 算（type 命中），`{"error": {"nested": null}}` 算；(b) `responses.rs`：`ResponsesStreamEncoder` 在没有任何事件时 `finish()` 不产出 `response.completed`（`created_sent == false` 时兜底行为的回归断言）；多 tool index 乱序进入 `BTreeMap` 后 `close_open_items` / `response.output_item.done` 的输出顺序；(c) gemini 流式 `finish()` 在无 `finish_reason` / 无 `[DONE]` 时 `end` 帧的 `content.parts`（lead 尾巴）与 `index: 0` 断言（既有 L3053 只测 `totalTokenCount` 与 `modelVersion`）；(d) `completions.rs` / `chat.rs` 纯测试；继续巡查上游 yetone/magpie 新提交。
 
+### 4.350 SSE `bare_error` 边界纯测试：非 null 的 error 值、`type` 大小写、空白压缩与成员键序、流尾 `take_rest`、单元素数组
+
+#### 4.350.1 本轮范围与依据
+
+§4.348 把上游 `sse_bare.go` 的 `bareError` 移植进 `crates/gw-protocol/src/sse.rs` 的私有函数 `bare_error`（L144）与 `parse_block`（L104）——没有 `event:` / `data:` 字段的块，若非空非注释裸行合起来是一个 JSON 错误对象，就压成一行 `data`。随后 §4.350 又补了 gemini.rs 的纯测试。本轮继续用纯测试把 `bare_error` 的判定边界钉死，**生产代码一行不改**：
+
+- 上游 `bareError`（`mag_sse_bare.go`，`carries(v.Error)`，`mag_upstream.go` L433–437：`trim` 非空且 `!= "null"`）：`error` 字段是「非 null 且非空」才算错误；`typ == "error"`（`type` 字段精确小写）也算。
+- 本地 `bare_error`（sse.rs L144–168）：`is_error_type = obj.get("type").as_str() == Some("error")`；`carries_error = obj.get("error").map(|e| !e.is_null()).unwrap_or(false)`。即本地对 `error` 值只看 `is_null()`：`""`、`{}`、`0`、`false`、`[]`、`true` 都算 carries；`null` / 缺键不算。`type` 是大小写敏感的精确 `"error"`；`{"type":"error","error":null}` 因 `type` 命中而算错误；`{"type":"error"}` 同样算。
+- `bare_error` 用 `serde_json::Value::to_string` 输出紧凑 JSON（工作区 `serde_json` 开 `preserve_order`，成员顺序保留），前后空白与成员间空格全部压掉。
+- 单元素数组包裹（`[{...}]`）解包成里面的对象再判；非单元素 / 非错误对象 / 非对象元素一律返回 `None` → `parse_block` 回落到旧行为（首个裸行进 `data`）。
+- 没有结尾空行的块（流尾）在 `take_rest` 时才被 `parse_block`，同样走 `bare_error`；之后再 `take_rest` 因缓冲已空返回 `None`。
+
+既有 §4.348 的 4 个测试（L236/L264/L276/L319）已覆盖单行 Google / Anthropic 错误、多行 pretty、单元素数组解包、`type:error`、无字段块与严格 SSE 块不动；**没有覆盖** `error` 值的各种非 null 形状（空串、空对象、0、false、空数组、true）、`type` 大小写（`ERROR`/`Error` 不算）、前后空白与成员键序、`take_rest` 流尾的压缩、以及非错误单元素数组（`[{"error":null}]`、`[{"a":1}]`、`["x"]`、`[]`）的回落。本轮补上。
+
+#### 4.350.2 规则表（测试 1 `bare_error_treats_any_non_null_error_value_as_an_error`）
+
+`{"error": <v>}` 或带 `type` 的对象放进 `SseBuffer::push("{raw}\n\n")`，取 `next_event()`，比较 `ev.data`：
+
+| 输入（raw） | `ev.data` | 是否错误 | 依据 |
+|---|---|---|---|
+| `{"error": ""}` | `{"error":""}` | 是（本地） | `!is_null()`；上游空串不算（见 4.350.4） |
+| `{"error": {}}` | `{"error":{}}` | 是 | `!is_null()`；上游 Go map 非零值判非空 |
+| `{"error": 0}` / `{"error": false}` | 同输入压缩后 | 是（本地） | `!is_null()`；上游 JSON 零值转字符串可能不算 |
+| `{"error": []}` / `{"error": true}` | 同输入压缩后 | 是 | `!is_null()` |
+| `{"type": "error", "error": null}` | `{"type":"error","error":null}` | 是 | `type` 命中（`error` 为 null 也保留在 data 里） |
+| `{"type": "error"}` | `{"type":"error"}` | 是 | `type` 命中 |
+| `{"error": null}` | 原样 `{"error": null}` | 否 | `error` 为 null、无 `type` |
+| `{"type": "ERROR", "error": null}` / `{"type": "Error"}` | 原样 | 否 | `type` 大小写敏感，只有精确 `"error"` |
+| `{"type": "message"}` / `{"error": null, "type": "message"}` | 原样 | 否 | 都没有错误标志 |
+
+每组 carries 断言 `ev.data == want` 且 `ev.json().is_some()`（能当 JSON 事件解析）；非错误组断言 `ev.data == raw`（旧行为：首个裸行原样进 data）。
+
+#### 4.350.3 规则表（测试 2 `bare_error_compacts_padding_keeps_member_order_and_handles_tail`）
+
+| 输入 | 期望 | 断言 |
+|---|---|---|
+| `  {"type": "error", "error": {"b": 2, "a": 1}}  \n\n`（前后空白） | `{"type":"error","error":{"b":2,"a":1}}` | 空白压掉、`b` 在 `a` 前（成员键序保留） |
+| `{\n  "error": {\n    "code": 500\n  }\n}`（无结尾空行，多行） | 先 `next_event()` 为 `None`；`take_rest()` 得 `{"error":{"code":500}}`；再 `take_rest()` 得 `None` | 流尾块同样走 `bare_error` |
+| `[{"error": null}]`、`[{"a": 1}]`、`["x"]`、`[]`、两元素数组 | `ev.data == raw` | 非错误 / 非单元素 / 非对象元素不解包 |
+| `[ {"type": "error", "error": {"message": "x"}} ]\n\n` | `{"type":"error","error":{"message":"x"}}` | 单元素数组包裹的 `type:error` 对象解包并压缩 |
+
+#### 4.350.4 与上游的差异（只记录，不改）
+
+- **`error` 值的「非空」判定**：上游 `carries(raw)` 是 `trim(raw) != "" && raw != "null"`——`error: ""` 的原始值是 `""`（trim 后空）**不算** carries，`error: {}` / `error: 0` / `error: false` 的原始字节非空算 carries。本地只看 `!is_null()`，`error: ""` 也算 carries。差别只在「`error` 值为空串」这一种形状上；本地 `bare_error` 为此输出 `{"error":""}`，而上游原样透传。该形状在真实厂商错误里基本不出现，本轮按现状锁定测试，不引入原始字节判定，避免改 `parse_block` 生产路径。
+- **`type` 字段**：上游 `typ == "error"` 与本地 `.as_str() == Some("error")` 相同，都大小写敏感；`type` 非字符串（数字、null）两边都不算。
+- **块级 vs 流式**：上游 `bareErrors(r io.Reader)` 是逐行状态机，可跨 read 累积多行 pretty JSON 直到 `json.Valid`；本地是 `SseBuffer::next_event` 按空行切块后 `parse_block` 聚合整块裸行再 `bare_error`，所以多行裸错误必须等在同一个块（以空行结尾）或流尾 `take_rest`。这一点 §4.348 已记录，本轮 `take_rest` 断言把它钉住。
+- **单元素数组**：上游 `bareError` 对 `[` 开头先 `json.Unmarshal` 成 `[]RawMessage` 且 len==1 才取首元素；本地 `serde_json::from_str::<Vec<Value>>` len==1 同理，多元素数组回落旧行为（data 为整个数组），本轮测试已锁。
+
+#### 4.350.5 新增测试（2 个，`mod tests` 末尾）
+
+| 测试（L） | 输入 | 断言 |
+|---|---|---|
+| `bare_error_treats_any_non_null_error_value_as_an_error`（L356–390） | 8 个 carries 输入 + 5 个非错误输入（见 4.350.2 表） | carries：`ev.data == want` 且 `ev.json().is_some()`；非错误：`ev.data == raw` |
+| `bare_error_compacts_padding_keeps_member_order_and_handles_tail`（L393–426） | 带空白/键序对象、无结尾空行多行流尾、5 个非错误数组、带空白的单元素 `type:error` 数组（见 4.350.3 表） | 压缩且键序 `b` 前于 `a`；`next_event()` None → `take_rest()` 得压缩对象 → 再 `take_rest()` None；非错误数组 `ev.data == raw`；单元素数组解包压缩 |
+
+既有测试全部不改仍过；gw-protocol 597 → **599 passed**。
+
+#### 4.350.6 变更文件、门禁与提交
+
+- `crates/gw-protocol/src/sse.rs`：§4.350 前 13145 B / 352 行 → **16430 B / 427 行 / 0 CR**，blob `4ac80650b85a4bbd1bc34273da689a79af7e8a26`。
+- 改动：仅 `mod tests` 末尾 L353–426（§4.350 注释 L353、测试 1 L356–390、测试 2 L393–426、末 `}` L427）；生产代码 L1–187（`SseEvent` / `SseBuffer` / `find_separator` / `parse_block` / `bare_error` / `frame`）与 §4.348 逐字节一致。
+- 提交：`test(sse): pin bare_error value, casing, ordering and tail boundaries (§4.350)`，父 `108c704bde31f817b240a41cb5c4ca1b805efdd6`（bump 0.2.246），commit `cecb43da1600e11d14b932029ae40ad38e49b00f`，tree `d9b8741f5c4271b2218c3c5badd770bd8e36b5c5`（base_tree `ebaebe667d257eb772b7cec58944906e3a1195a5`）。
+- 门禁（`CARGO_INCREMENTAL=0` 全 RC=0）：`rustfmt --edition 2021 crates/gw-protocol/src/sse.rs` RC=0；`rustfmt --check` sse.rs RC=0；`cargo test -p gw-protocol` **599 passed**（597 + 2）RC=0；`cargo check --workspace` RC=0（53.38s）；`cargo test --workspace` RC=0（gw-api 99 / gw-cli 4 / gw-core 34 / gw-protocol 599 / gw-runtime 146 / Doc-tests 0）；`cargo clippy -p gw-protocol --all-targets` RC=0（5 条既有 warning 全在 `chat.rs` L1648 / L1868 / L3737 / L3773 / L3815；sse.rs 0 条）。
+- 上游代码：`mag_sse_bare.go`（`bareErrors` / `bareError` / `bareLimit`）、`mag_upstream.go` L433–437（`carries`）、`mag_sse.go`（`readSSEAlive` 入口包 `bareErrors`）。
+- 脚本：本轮用 edit 工具直接追加测试；`gen_4350_docs.py`（脚本目录）。
+
+#### 4.350.7 行号对照（§4.350 后 `sse.rs`：16430 B / 427 行 / 0 CR）
+
+- L1–7 模块注释与 import；L8–13 `SseEvent`；L15–27 `impl SseEvent`（L16 `is_done`、L21 `json`）；L29–35 `SseBuffer`；L37–81 `impl SseBuffer`（L38 `new`、L45 `push`、L49 `is_empty`（仍无调用者）、L54 `next_event`、L62 `take_rest`、L77 `overflowed`）；L83 `find_separator`；L104 `parse_block`（L107–109 §4.348 注释、L110 `saw_field`、L111 `bare`、L123–129 裸行分支 + `bare.push`、L131–135 无字段块 `bare_error`）；L139–143 `bare_error` 文档注释、L144 `fn bare_error`；L171 `frame`；L188 `mod tests`；L192 `splits_across_chunks`、L206 `handles_crlf_and_event_name`、L215 `tail_without_blank_line`、L224 `frame_roundtrip`；
+- L233 §4.348 注释、L236 `a_bare_error_object_becomes_one_data_event`、L264 `a_pretty_printed_bare_error_becomes_one_compact_data_event`、L276 `a_single_element_array_bare_error_is_unwrapped_but_other_values_are_not`、L319 `strict_sse_blocks_are_untouched_by_bare_error_detection`（到 L351）；
+- **§4.350 注释 L353，测试 1 L356–390，测试 2 L393–426，末 `}` L427**。
+
+#### 4.350.8 已知取舍与接续
+
+1. **纯测试、零生产改动**：两个测试在 §4.348 的旧代码上已通过，本轮不改 `parse_block` / `bare_error`，也不去对齐上游 `carries` 对空串的判定（4.350.4 记录差异）。
+2. **未移植**（同 §4.331.8 … §4.350.8）：上游 `bareErrors` 的逐行流式 reader 包装（跨 read 累积多行 pretty 裸 JSON、非 error 裸行透传而不当 data）、`error: ""` 不算 carries、google 原生工具 / `groundingMetadata` / `KSearch` / `reasoning_content` 隐藏 / `dropSecondAnswers` / `chatThoughtEmpty` / `chatcmpl` 占位 id / `gemini_partial` 等。
+3. **接续候选**：(a) `responses.rs` 纯测试：`ResponsesStreamEncoder` 无 `response.created` 时 `finish()` 不产出（`!completed && created_sent` 守卫）；多个 tool index 乱序进入时 `close_open_items` 按 `output_index` / BTreeMap 顺序关项的 done 顺序；`emit_failed` 输出不含 `usage` 的整帧。(b) `gemini.rs` 纯测试：流式 `finish()` 在无 `finish_reason` / 无 `[DONE]` 的流尾 `end` 帧的 `content.parts`（lead 尾巴、只有思考不补空文本）与 `index: 0` 断言（既有 L3053 只断言了 `totalTokenCount` 与 `modelVersion`）。(c) `completions.rs` / `chat.rs` 纯测试。(d) 继续巡查上游 yetone/magpie 新提交（`b665e10e76` chat_delta 性能、`0261c3e947` 占位 id、`b4269236c7` custom 往返等只记录项）。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
