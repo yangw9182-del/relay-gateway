@@ -350,6 +350,47 @@ fn delta_thinking(delta: &Value) -> &str {
     ""
 }
 
+/// §4.314：流式 `delta.content` 是 typed parts 数组时的读法（上游 `mag_chattidy.go`
+/// L640–678 的 `partsText`）：`type: "text"` 的 `text` 拼成正文；`type: "thinking"`
+/// 的 `thinking`（字符串，或 Mistral 式的 `[{"text": …}]` 数组）拼成思考。返回
+/// `None` 表示 content 不是数组（字符串 / null / 缺失），调用方走原来的字符串路。
+/// 数组里有非对象元素时也返回 `None`（Go 那边反序列化失败，同样落回旧路）。
+fn parts_text(content: &Value) -> Option<(String, String)> {
+    let Value::Array(parts) = content else {
+        return None;
+    };
+    let mut tb = String::new();
+    let mut kb = String::new();
+    for p in parts {
+        if p.is_null() {
+            continue;
+        }
+        if !p.is_object() {
+            return None;
+        }
+        match p.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(t) = p.get("text").and_then(Value::as_str) {
+                    tb.push_str(t);
+                }
+            }
+            Some("thinking") => match p.get("thinking") {
+                Some(Value::String(s)) => kb.push_str(s),
+                Some(Value::Array(inner)) => {
+                    for it in inner {
+                        if let Some(t) = it.get("text").and_then(Value::as_str) {
+                            kb.push_str(t);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    Some((tb, kb))
+}
+
 /// §4.311：前导思考块的开/闭标签，按开标签排（上游 `mag_chat.go` L1474 的
 /// `thoughtTags`：Gemini 的 OpenAI 兼容 API 要了 thought 时可能把思考写成正文
 /// 开头的 `<thought>…</thought>`，MiniMax 等模型则是开头的 `<think>…</think>`）。
@@ -788,9 +829,21 @@ impl StreamEncoder for GeminiStreamEncoder {
         let delta = c0.get("delta").unwrap_or(&Value::Null);
         // §4.307：流式思考逐块发成带 `thought: true` 的 part（与正文 text 同口径），
         // final 块只带 tools 与 finishReason，不重复累积思考。
-        let think = delta_thinking(delta);
+        // §4.314：`delta.content` 是 typed parts 数组时（上游 decode L1736–1742 的
+        // `partsText`），`type:"thinking"` 的部分并进思考、`type:"text"` 的部分当正文；
+        // 字符串 / null / 缺 content 照旧走 `as_str()`，一个字节不变。
+        let mut think = delta_thinking(delta).to_string();
+        let raw_content = delta.get("content");
+        let parts = raw_content.and_then(parts_text);
+        let content: Option<&str> = match &parts {
+            Some((text, think_part)) => {
+                think.push_str(think_part);
+                Some(text.as_str())
+            }
+            None => raw_content.and_then(Value::as_str),
+        };
         if !think.is_empty() {
-            self.emit_thought(think, &mut out);
+            self.emit_thought(&think, &mut out);
             // §4.311：有自己思考字段的回复不再把正文当标签读（上游 decode L1745–1750）。
             if !self.thought && self.lead.is_empty() {
                 self.past = true;
@@ -804,7 +857,6 @@ impl StreamEncoder for GeminiStreamEncoder {
             .and_then(|g| g.get("thought"))
             .and_then(Value::as_bool)
             == Some(true);
-        let content = delta.get("content").and_then(Value::as_str);
         if marked {
             if let Some(txt) = content {
                 self.marked_thought(txt, &mut out);
@@ -1757,6 +1809,142 @@ mod tests {
         assert_eq!(
             events[1]["candidates"][0]["content"]["parts"],
             json!([{"text": "Hi"}])
+        );
+    }
+
+    // ---- §4.314：流式 delta.content 是 typed parts 数组（上游 partsText / decode L1736–1742） ----
+
+    #[test]
+    fn a_typed_parts_content_sends_its_text_parts_as_text() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\"Hi \"},{\"type\":\"text\",\"text\":\"there\"}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"text": "Hi there"}])
+        );
+    }
+
+    #[test]
+    fn a_typed_parts_content_sends_thinking_parts_as_thoughts_before_the_text() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":[{\"type\":\"thinking\",\"thinking\":\"hmm\"},{\"type\":\"text\",\"text\":\"Hi\"}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "hmm"}])
+        );
+        assert_eq!(
+            events[1]["candidates"][0]["content"]["parts"],
+            json!([{"text": "Hi"}])
+        );
+    }
+
+    #[test]
+    fn a_thinking_part_may_be_a_list_of_text_parts() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":[{\"type\":\"thinking\",\"thinking\":[{\"text\":\"a\"},{\"text\":\"b\"}]},{\"type\":\"text\",\"text\":\"Hi\"}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "ab"}])
+        );
+        assert_eq!(
+            events[1]["candidates"][0]["content"]["parts"],
+            json!([{"text": "Hi"}])
+        );
+    }
+
+    #[test]
+    fn a_typed_parts_content_with_only_thinking_sends_no_text_frame() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":[{\"type\":\"thinking\",\"thinking\":\"only thought\"}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"<thought>not a tag\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "only thought"}])
+        );
+        // thinking part 让 `past` 为真：下一块的 <thought> 不再被当标签拆。
+        assert_eq!(
+            events[1]["candidates"][0]["content"]["parts"],
+            json!([{"text": "<thought>not a tag"}])
+        );
+    }
+
+    #[test]
+    fn typed_parts_thinking_is_appended_after_the_reasoning_field() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"first \",\"content\":[{\"type\":\"thinking\",\"thinking\":\"second\"},{\"type\":\"text\",\"text\":\"Hi\"}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "first second"}])
+        );
+        assert_eq!(
+            events[1]["candidates"][0]["content"]["parts"],
+            json!([{"text": "Hi"}])
+        );
+    }
+
+    #[test]
+    fn a_string_content_keeps_the_old_path_beside_typed_parts() {
+        // 非数组 content（字符串）逐字节旧路；数组里非对象元素按 Go 那边反序列化失败
+        // 的口径落回旧路（as_str() 为 None，不发帧）。
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"plain\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":[1,2]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"!\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"text": "plain"}])
+        );
+        assert_eq!(
+            events[1]["candidates"][0]["content"]["parts"],
+            json!([{"text": "!"}])
         );
     }
 }
