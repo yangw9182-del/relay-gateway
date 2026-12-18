@@ -601,14 +601,16 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
         }
     }
 
-    if let Some(mode) = body
-        .pointer("/toolConfig/functionCallingConfig/mode")
-        .and_then(Value::as_str)
-    {
+    // §4.331：上游 `parseGemini` L503–520 对 `functionCallingConfig` 的 mode 是
+    // switch + default：NONE → none；ANY → 唯一名单且过滤后也唯一同名声明时
+    // `name:<fn>`、否则 required；**其余一律 auto**（AUTO、VALIDATED、
+    // MODE_UNSPECIFIED、未知值与缺省 mode 都走 default）。以前只有 mode 是字符串
+    // 时才进 match，未知 mode / 无 mode 的 `_ => {}` 什么都不写。现在以 `calling`
+    // 为准（`functionCallingConfig` 不是对象时上游 `FunctionCallingConfig == nil`，
+    // 整段不生效）；AUTO 落 default 分支，输出与旧路径逐字节相同。
+    if let Some(fc) = calling {
+        let mode = fc.get("mode").and_then(Value::as_str).unwrap_or("");
         match mode.to_ascii_uppercase().as_str() {
-            "AUTO" => {
-                out.insert("tool_choice".into(), json!("auto"));
-            }
             "ANY" => {
                 // §4.329：ANY 且名单里只有一个名字、过滤后也只剩这一个声明时
                 // 强制选它（上游 `"name:" + AllowedFunctionNames[0]`）；否则
@@ -628,7 +630,9 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
             "NONE" => {
                 out.insert("tool_choice".into(), json!("none"));
             }
-            _ => {}
+            _ => {
+                out.insert("tool_choice".into(), json!("auto"));
+            }
         }
     }
 
@@ -4296,7 +4300,8 @@ mod tests {
         let chat = request_to_chat(&validated, "gemini-2.5-flash", false).unwrap();
         assert_eq!(chat["tools"].as_array().unwrap().len(), 1);
         assert_eq!(chat["tools"][0]["function"]["name"], "a");
-        assert!(chat.get("tool_choice").is_none(), "{chat}");
+        // §4.331：VALIDATED 走上游 default 分支，tool_choice 落 auto。
+        assert_eq!(chat["tool_choice"], "auto");
     }
 
     #[test]
@@ -4375,5 +4380,96 @@ mod tests {
             chat["messages"][0]["content"],
             "\n```javascript\nconsole.log(1)\n```\n\n```\n1\n```\ndone"
         );
+    }
+    // ---- §4.331：toolConfig.functionCallingConfig 缺省 / 未知 mode 落 tool_choice auto ----
+
+    #[test]
+    fn lowercase_modes_and_validated_without_names_keep_auto() {
+        let lower = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [{"name": "a"}, {"name": "b"}]}],
+            "toolConfig": {"functionCallingConfig": {"mode": "validated", "allowedFunctionNames": ["b"]}}
+        });
+        let chat = request_to_chat(&lower, "gemini-2.5-flash", false).unwrap();
+        let tools = chat["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1, "{chat}");
+        assert_eq!(tools[0]["function"]["name"], "b");
+        assert_eq!(chat["tool_choice"], "auto");
+
+        let bare = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [{"name": "a"}, {"name": "b"}]}],
+            "toolConfig": {"functionCallingConfig": {"mode": "VALIDATED"}}
+        });
+        let chat = request_to_chat(&bare, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(chat["tool_choice"], "auto");
+
+        let lower_none = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [{"name": "a"}]}],
+            "toolConfig": {"functionCallingConfig": {"mode": "none"}}
+        });
+        let chat = request_to_chat(&lower_none, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["tool_choice"], "none");
+    }
+
+    #[test]
+    fn unknown_and_missing_modes_fall_back_to_auto() {
+        let unknown = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [{"name": "a"}, {"name": "b"}]}],
+            "toolConfig": {"functionCallingConfig": {"mode": "MODE_UNSPECIFIED"}}
+        });
+        let chat = request_to_chat(&unknown, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(chat["tool_choice"], "auto");
+
+        let unknown_names = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [{"name": "a"}, {"name": "b"}]}],
+            "toolConfig": {"functionCallingConfig": {"mode": "FUTURE_MODE", "allowedFunctionNames": ["a"]}}
+        });
+        let chat = request_to_chat(&unknown_names, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(chat["tool_choice"], "auto");
+
+        let missing = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [{"name": "a"}, {"name": "b"}]}],
+            "toolConfig": {"functionCallingConfig": {}}
+        });
+        let chat = request_to_chat(&missing, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["tool_choice"], "auto");
+
+        let names_only = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [{"name": "a"}, {"name": "b"}]}],
+            "toolConfig": {"functionCallingConfig": {"allowedFunctionNames": ["a"]}}
+        });
+        let chat = request_to_chat(&names_only, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(chat["tool_choice"], "auto");
+    }
+
+    #[test]
+    fn tool_config_without_function_calling_config_sets_no_choice() {
+        let empty_cfg = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [{"name": "a"}]}],
+            "toolConfig": {}
+        });
+        let chat = request_to_chat(&empty_cfg, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["tools"].as_array().unwrap().len(), 1);
+        assert!(chat.get("tool_choice").is_none(), "{chat}");
+
+        let odd = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [{"name": "a"}]}],
+            "toolConfig": {"functionCallingConfig": "x"}
+        });
+        let chat = request_to_chat(&odd, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["tools"].as_array().unwrap().len(), 1);
+        assert!(chat.get("tool_choice").is_none(), "{chat}");
     }
 }
