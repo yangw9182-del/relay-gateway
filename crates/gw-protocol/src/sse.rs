@@ -424,4 +424,149 @@ mod tests {
         let e = b.next_event().unwrap();
         assert_eq!(e.data, "{\"type\":\"error\",\"error\":{\"message\":\"x\"}}");
     }
+
+    // ---- §4.357：SseBuffer / SseEvent 解析边界（字段去空白与多行 data、分隔符与混合换行、take_rest 清理、overflowed 阈值） ----
+
+    #[test]
+    fn event_and_data_fields_trim_and_join_multiline_data() {
+        // event 值去两端空白；data 只去掉冒号后的一个空格；其余字段与裸行在有字段的块里忽略
+        let mut b = SseBuffer::new();
+        b.push(b"event:  ping  \ndata:first\ndata:  second\nid: 7\nretry: 5\nunknown\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.event, "ping");
+        assert_eq!(e.data, "first\n second");
+        assert!(e.json().is_none(), "多行且带前导空格的 data 不是 JSON");
+
+        // 注释行与无冒号的行不产生任何字段；data 只去掉一个前导空格，其余空白保留
+        let mut b = SseBuffer::new();
+        b.push(b": keepalive\ndata:   padded  \n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.event, "");
+        assert_eq!(e.data, "  padded  ");
+
+        // frame 生成的多行 data 经缓冲区原样拼回（每行各一个 data: 前缀）
+        let f = frame(Some("e"), "a\nb");
+        assert_eq!(&f[..], b"event: e\ndata: a\ndata: b\n\n");
+        let mut b = SseBuffer::new();
+        b.push(&f);
+        let e = b.next_event().unwrap();
+        assert_eq!(e.event, "e");
+        assert_eq!(e.data, "a\nb");
+    }
+
+    #[test]
+    fn separator_accepts_lf_and_crlf_and_mixed_boundaries_across_chunks() {
+        // \r\n\r\n 与 \n\n 都切：\r\n\r\n 不会在里面的 \n 上误切成半截
+        let mut b = SseBuffer::new();
+        b.push(b"data: a\r\n\r\ndata: b\n\n");
+        assert_eq!(b.next_event().unwrap().data, "a");
+        assert_eq!(b.next_event().unwrap().data, "b");
+        assert!(b.next_event().is_none());
+
+        // 分隔符跨块：\r\n\r 先到不算，补齐 \n 才出事件
+        let mut b = SseBuffer::new();
+        b.push(b"data: x\r\n\r");
+        assert!(b.next_event().is_none());
+        b.push(b"\ndata: y\n");
+        assert_eq!(b.next_event().unwrap().data, "x");
+        assert!(b.next_event().is_none(), "y 只有单个换行还不完整");
+
+        // 混合 \r\n\n：在 \n\n 处切成两个块，块尾 \r 被行尾清理，两块各自成一个事件
+        let mut b = SseBuffer::new();
+        b.push(b"data: a\r\n\ndata: b\n\n");
+        assert_eq!(b.next_event().unwrap().data, "a");
+        assert_eq!(b.next_event().unwrap().data, "b");
+        assert!(b.next_event().is_none());
+
+        // \n\r\n 不是分隔符（既不匹配 \n\n 也不匹配 \r\n\r\n）：整块留给后面的 \n\n
+        let mut b = SseBuffer::new();
+        b.push(b"data: a\n\r\ndata: b\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.data, "a\nb");
+        assert!(b.next_event().is_none());
+    }
+
+    #[test]
+    fn take_rest_clears_whitespace_and_ignores_empty_event_fields() {
+        // 空白残留：清空缓冲并返回 None
+        let mut b = SseBuffer::new();
+        b.push(b"  \n\t\r\n");
+        assert!(b.take_rest().is_none());
+        assert!(b.is_empty());
+
+        // 空缓冲
+        let mut b = SseBuffer::new();
+        assert!(b.take_rest().is_none());
+
+        // 只有注释：没有 data 也没有 event，返回 None 但缓冲已取走
+        let mut b = SseBuffer::new();
+        b.push(b": keepalive");
+        assert!(b.take_rest().is_none());
+        assert!(b.is_empty());
+
+        // 只有 event 字段：仍交出事件（data 为空）；再取为空
+        let mut b = SseBuffer::new();
+        b.push(b"event: ping\n");
+        let e = b.take_rest().unwrap();
+        assert_eq!(e.event, "ping");
+        assert_eq!(e.data, "");
+        assert!(b.take_rest().is_none());
+
+        // 没有空行的裸 JSON 兜底成事件；取走后缓冲清空
+        let mut b = SseBuffer::new();
+        b.push(b"{\"a\":1}");
+        let e = b.take_rest().unwrap();
+        assert_eq!(e.json().unwrap()["a"], 1);
+        assert!(b.is_empty());
+        assert!(b.take_rest().is_none());
+    }
+
+    #[test]
+    fn overflowed_is_strictly_above_the_one_mebibyte_cap() {
+        let mut b = SseBuffer::new();
+        assert!(b.is_empty());
+        assert!(!b.overflowed());
+        b.push(&vec![b'x'; 1 << 20]);
+        assert!(!b.overflowed(), "恰好等于上限不算超");
+        b.push(b"x");
+        assert!(b.overflowed(), "超过上限才报");
+        assert!(!b.is_empty());
+    }
+
+    #[test]
+    fn is_done_and_json_trim_the_data_before_deciding() {
+        let done = SseEvent {
+            event: String::new(),
+            data: "  [DONE]  ".to_string(),
+        };
+        assert!(done.is_done());
+        assert!(done.json().is_none(), "[DONE] 一律不当 JSON");
+
+        let padded = SseEvent {
+            event: String::new(),
+            data: " \t{\"a\":1}\n ".to_string(),
+        };
+        assert!(!padded.is_done());
+        assert_eq!(padded.json().unwrap()["a"], 1);
+
+        let bad = SseEvent {
+            event: String::new(),
+            data: "not-json".to_string(),
+        };
+        assert!(!bad.is_done());
+        assert!(bad.json().is_none());
+
+        let empty = SseEvent::default();
+        assert!(!empty.is_done());
+        assert!(empty.json().is_none());
+
+        // [DONE] 大小写与附加文字都不算完成标记
+        for raw in ["[done]", "[DONE] x", " [DONE]"] {
+            let ev = SseEvent {
+                event: String::new(),
+                data: raw.to_string(),
+            };
+            assert_eq!(ev.is_done(), raw == " [DONE]", "{raw}");
+        }
+    }
 }
