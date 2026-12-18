@@ -380,7 +380,14 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
                     seg_role = part_role;
                 }
                 if let Some(t) = p.get("text").and_then(Value::as_str) {
-                    content_parts.push(json!({"type": "text", "text": t}));
+                    // §4.343：上游 `parseGemini` 只在 `p.Text != "" || p.Signature != ""`
+                    // 时才产生 Text part（mag_gemini.go L458–461，本地没有 signature 层）；
+                    // 空串 text part 不产生 part，单独一个空 text 的 content 也不该生出
+                    // 空消息（上游 L462 `if len(msg.Parts) > 0`）。仍留在 text 分支里
+                    // 只是不 push，不落到后面的 inlineData 等分支。
+                    if !t.is_empty() {
+                        content_parts.push(json!({"type": "text", "text": t}));
+                    }
                 } else if let Some(inl) = p.get("inlineData").or_else(|| p.get("inline_data")) {
                     // §4.312：内联字节只有 `image/*` 才是 Chat 上游能接的 image_url；
                     // 音频、视频、PDF 等别的类型不能一律改标成图片（上游 `attachmentText`
@@ -5349,5 +5356,63 @@ mod tests {
             .map(|m| m["role"].as_str().unwrap())
             .collect();
         assert_eq!(roles, vec!["user", "user", "user", "user", "assistant"]);
+    }
+
+    // ---- §4.343：空串 text part 不产生 part / 空消息（上游 parseGemini L458–462） ----
+
+    #[test]
+    fn empty_text_parts_do_not_produce_messages() {
+        let req = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": ""}]},
+                {"role": "model", "parts": [{"text": ""}]},
+                {"role": "user", "parts": [{"text": ""}, {"text": ""}]},
+                {"role": "user", "parts": [{"text": "ok"}]}
+            ]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1, "{chat}");
+        assert_eq!(msgs[0]["role"], "user");
+        assert_eq!(msgs[0]["content"], "ok");
+    }
+
+    #[test]
+    fn empty_text_part_is_ignored_beside_text_images_and_calls() {
+        let req = json!({
+            "contents": [
+                {"role": "user", "parts": [
+                    {"text": ""},
+                    {"text": "hi"}
+                ]},
+                {"role": "user", "parts": [
+                    {"inlineData": {"mimeType": "image/png", "data": "AA"}},
+                    {"text": ""}
+                ]},
+                {"role": "model", "parts": [
+                    {"text": ""},
+                    {"functionCall": {"id": "c1", "name": "f", "args": {"a": 1}}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"id": "c1", "name": "f", "response": {"output": "done"}}}
+                ]}
+            ]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 4, "{chat}");
+        assert_eq!(msgs[0]["role"], "user");
+        assert_eq!(msgs[0]["content"], "hi");
+        assert_eq!(msgs[1]["role"], "user");
+        let parts = msgs[1]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 1, "{chat}");
+        assert_eq!(parts[0]["type"], "image_url");
+        assert_eq!(msgs[2]["role"], "assistant");
+        assert!(msgs[2]["content"].is_null());
+        assert_eq!(msgs[2]["tool_calls"][0]["id"], "c1");
+        assert_eq!(msgs[2]["tool_calls"][0]["function"]["name"], "f");
+        assert_eq!(msgs[3]["role"], "tool");
+        assert_eq!(msgs[3]["tool_call_id"], "c1");
+        assert_eq!(msgs[3]["content"], "done");
     }
 }
