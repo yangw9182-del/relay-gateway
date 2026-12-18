@@ -50670,6 +50670,92 @@ match r {
 4. **未移植**（同 §4.331.8 … §4.341.8）：google 原生工具、响应侧 `functionCall.id` / `thoughtSignature`、§4.327.4 的系统提示词 JSON 追加、`generationConfig` 其余字段直传、groundingMetadata / `KSearch`。
 5. **接续候选**：(a) `firstJSON` 对 `responseJsonSchema: null` 的上游口径（上游返回 schema `"null"`，本地 `.filter(is_object)` 回落 `responseSchema`，§4.327 约定，需权衡）；(b) `geminiCamel` + `request_to_chat` 整请求端到端回归（snake_case `inline_data` 图片走 camel 后的 `inlineData` 路径、`response_turn` 分段、`function_call` 带 id 与 `function_response` 配对、`generation_config.thinking_config.thinking_level`）；(c) `snake_to_camel_key` 边界纯测（`a__b`、尾随 `_`、前导 `_`、`max_`）；(d) google 原生工具（仍需先定 `chat.rs` 托管工具口径）；(e) 输出侧 `args_object` 对齐上游 `argsOf`（面大，仅记录）；(f) groundingMetadata / `KSearch`。
 
+### 4.342 Gemini 请求侧：`role: "assistant"` 的 content 也按 assistant 轮翻译（gemini::request_to_chat，上游 `parseGemini` L379–382）
+
+#### 4.342.1 本轮范围与依据
+
+§4.341 通读上游 `parseGemini` contents 循环时顺手记下的口径差：上游在进入每个 content 之前认角色：
+
+```go
+// mag_gemini.go L378-382
+	for _, c := range g.Contents {
+		role := "user"
+		if c.Role == "model" || c.Role == "assistant" {
+			role = "assistant"
+		}
+```
+
+Gemini 自己的拼法是 `model`，但部分客户端（OpenAI 形状的封装、手写脚本、从 Chat 历史里抄角色的调用方）会发 `"role": "assistant"`。上游两种拼法都当 assistant；本地 `request_to_chat` 只认 `model`：
+
+```rust
+// 本地旧代码（gemini.rs L321-326）
+let role_raw = item.get("role").and_then(Value::as_str).unwrap_or("user");
+let role = if role_raw == "model" { "assistant" } else { "user" };
+```
+
+后果：`role: "assistant"` 的模型轮（多半带 `functionCall` 或上一段回答）被当成 user 轮发给 Chat 上游——回答变成「用户说的话」，带 `functionCall` 的轮甚至会在 user 位置出现 `tool_calls`，上游会 400 或把上下文理解错。本轮把判断改成 `role_raw == "model" || role_raw == "assistant"`，与上游一致。范围仅此一行判断（加注释）与两个测试，不动其它角色/分段逻辑。
+
+#### 4.342.2 规则表
+
+| content 的 `role` | 旧 Chat 侧 role | 新 Chat 侧 role | 依据 |
+|---|---|---|---|
+| `"model"` | `assistant` | `assistant`（不变） | 上游 `c.Role == "model"` |
+| `"assistant"` | **`user`**（错位） | **`assistant`** | 上游 `c.Role == "assistant"` |
+| `"user"` | `user` | `user`（不变） | 上游默认 |
+| 缺失 / `null` / 非字符串 | `user` | `user`（不变） | `unwrap_or("user")` |
+| 其它（`"Model"`、`"MODEL"`、`"system"`、`"tool"` …） | `user` | `user`（不变） | 上游 `==` 精确比较、大小写敏感 |
+
+细节：
+
+- **精确匹配**：与上游 Go 的 `c.Role == "model" || c.Role == "assistant"` 一样是大小写敏感、无 trim 的整串比较；`"Model"` / `" assistant "` 不算 assistant（第二个测试明确断言）。
+- **对分段的影响**（§4.328 `response_turn` / `push_gemini_segment`）：`role` 只决定本 content 的初始 `seg_role` 与 functionCall 归属。`role: "assistant"` 的 content 现在是 assistant 轮：`functionCall` part 进 `tool_calls`，随后的 text 仍是 assistant 文本；若其中出现 `functionResponse`，照 §4.328 仍切到 user 侧 tool 结果（分段逻辑不变）。
+- **`geminiCamel` 不碰值**：§4.335 只改带下划线的键，不改 `role` 的值，所以 snake 与 camel 请求行为一致。
+- **无相关输入逐字节等价**：`role` 为 `model` / `user` / 缺失 / 其它非 `assistant` 的请求，判断结果与旧代码一致，pairing（§4.322 / §4.336）、`args`（§4.339）、`response` 拆包（§4.323 / §4.341）等全部不变。
+
+#### 4.342.3 契约与逐字节等价范围
+
+- **旧路径等价**：请求的 `contents[].role` 中没有 `"assistant"` 时，输出 JSON 与 §4.341 逐字节相同（所有既有测试不改仍过，含 `model_role_function_response_trailing_text_is_a_user_turn`、`model_role_function_response_then_function_call_returns_to_assistant`、§4.328 的 responseTurn 分段测试）。
+- **新行为**：`role: "assistant"` 的 content 翻译为 `role: "assistant"` 的 Chat 消息；其 `functionCall` 成为 `tool_calls`（id 规则同 §4.322 / §4.336：显式 id 原样、无 id 取 `call_g_N`），`functionResponse` 与之配对成 `role: "tool"` 消息。
+- **顺序与分段不变**：仅 role 判定改了两个词，`push_gemini_segment`、`pending_calls` 队列、`GeminiSynthId` 等都不动。
+- **只影响 Gemini 请求翻译**：其它线协议（Chat / Responses / Anthropic / Completions）与响应侧不受影响。
+
+#### 4.342.4 与上游的差异 / 未移植
+
+- **其它角色**：上游对 `system` / `function` / 其它未知角色也一律当 `user`（只有 `model` / `assistant` 是 assistant）；本地 `else { "user" }` 一致，无差异。
+- **上游 `turn(role)` 分段**：上游按「角色变化才另起 Message」合并相邻同角色 content；本地 §4.328 的 `push_gemini_segment` 按 part 类型分段、相邻同 role 不合并（既有约定，本轮不动）。
+- **上游 `Thought` part**：上游把 `thought: true` 变成 Thinking part，本地 §4.309 直接跳过（沿用，见 §4.309 文档）。
+- **未移植**（同 §4.331.8 … §4.341.8）：google 原生工具（`googleTools` / `WebSearch` / `GoogleTools`）、响应侧 `functionCall.id` / `thoughtSignature`（`mag_gemini_signature.go`）、§4.327.4 的系统提示词 JSON 追加（`Respond with a single JSON value and nothing else...`）、`generationConfig` 其余字段直传（`topK` / `seed` / 惩罚项 / `imageConfig` 等）、`groundingMetadata` / `KSearch`、输出侧 `args_object` 对齐上游 `argsOf`。
+
+#### 4.342.5 新增测试（2 个，`mod tests` L5303–5352）
+
+| 测试（L） | 输入 | 断言 |
+|---|---|---|
+| `an_assistant_role_turn_is_kept_as_assistant`（L5306） | 4 个 content：`user` 文本 → `assistant` 带 `functionCall`（显式 id `a1`）→ `user` 带配对 `functionResponse`（id `a1`）→ `assistant` 文本 `"done"` | 共 4 条 messages；roles 依次 `user` / `assistant` / `tool` / `assistant`；第 2 条 `tool_calls[0].id == "a1"`，第 3 条 `tool_call_id == "a1"`，第 4 条 `content == "done"` |
+| `role_matching_is_exact_case_sensitive_like_upstream`（L5332） | 5 个 content：`"Model"`、`"MODEL"`、`"system"`、无 role、`"assistant"` | roles 依次 `user` / `user` / `user` / `user` / `assistant`（只有精确 `assistant` 是 assistant 轮；大小写不同或未知角色都落 user） |
+
+既有 §4.322 / §4.324 / §4.328 / §4.336 / §4.341 等测试不改仍过；gw-protocol 579 → **581 passed**。
+
+#### 4.342.6 变更文件、门禁与提交
+
+- `crates/gw-protocol/src/gemini.rs`：§4.342 前 229031 B / 5299 行 → **231602 B / 5353 行 / 0 CR**，blob `7148819cfafff545fbfe12308be94481050597a3`。
+- 改动：`request_to_chat` 的 role 判定（L321–329）：L322–324 新增 §4.342 三行注释，L325 `if role_raw == "model" || role_raw == "assistant" {`（原 `== "model"`）；`mod tests` 末尾 L5303–5352 两个新测试（§4.342 注释 L5303，末 `}` L5353）。
+- 提交：`feat(gemini): treat role=assistant contents as assistant turns like upstream (§4.342)`，父 `a7c1613cf22ba0a89e7b7699f452585fee84339c`（bump 0.2.238），commit `d90d60075eb281187b5edd44bb107645ed1cc046`，tree `2e0ef60b8cd222a2467ef5c21e5943f90e1e834b`（base_tree `887845974110a41e8199e74bdfcce94fd56b9d39`）。
+- 门禁（`CARGO_INCREMENTAL=0`）：`rustfmt --edition 2021 crates/gw-protocol/src/gemini.rs` RC=0；`rustfmt --check` gemini.rs RC=0；`cargo test -p gw-protocol` **581 passed**（579 + 2）RC=0；`cargo check --workspace` RC=0（43.85s）；`cargo test --workspace` RC=0（gw-api 99 / gw-cli 4 / gw-core 34 / gw-protocol 581 / gw-runtime 146 / Doc-tests 0）；`cargo clippy -p gw-protocol --all-targets` RC=0（5 条既有 warning 全在 `chat.rs` L1648 / L1868 / L3737 / L3773 / L3815；gemini.rs 0 条）。
+- 上游代码：`mag_gemini.go` L378–382（role 判定）、L383–465（`msg` / `turn` / `responseTurn` 分段，本地 §4.328 已对齐）。
+- 脚本：本轮用 edit 工具直接改 gemini.rs；`gen_4342_docs.py`（脚本目录）。
+
+#### 4.342.7 行号对照（§4.342 后 `gemini.rs`：231602 B / 5353 行 / 0 CR）
+
+- L1–15 模块头与 import；L21 `extract_gemini_system`；L45–67 `unwrap_function_response`（§4.341）；L78 `gemini_json_schema`；L144 `gemini_own_key`；L159 `snake_to_camel_key`；L176 `camel_keys`；L213 `gemini_camel`；L224 `GeminiSynthId`；L273 `gemini_call_args`（§4.339）；L282 `request_to_chat`；**L321–329 role 判定（§4.342 改这里，原 L321–326）**；L823 `push_gemini_segment`；L901 `json_mime`（§4.338）；L922 `thinking_effort`（§4.337）；L1327 `struct GToolAcc`；L1335 `pub struct GeminiStreamEncoder`；L1532 `flush_final`；L1577 `gemini_status_name`；L1597 `pub(crate) stream_error_status`；L1610 `pub(crate) stream_error_message`；L1622 `impl StreamEncoder` / L1623 `on_event`（§4.340 error 分支在此函数内）；L1800 `finish`；L1821 `mod tests`；L1996 `stream_payloads`；L4155 `stream_error_status_prefers_status_then_plain_number_code`（§4.340 改断言的既有测试）；
+- 测试注释行（相对 §4.341 不变，本轮只在末尾追加）：§4.311 L2261、§4.312 L2556、§4.313 L2619、§4.314 L2714、§4.315 L2850、§4.316 L2990、§4.317 L3112、§4.318 L3255、§4.319 L3358、§4.320 L3440、§4.321 L3621、§4.322 L3695、§4.323 L3774、§4.324 L3839、§4.325 L3955、§4.326 L4112、§4.327 L4200、§4.328 L4339、§4.329 L4438、§4.330 L4509、§4.331 L4575、§4.334 L4666、§4.335 L4745、§4.336 L4840、§4.337 L5007、§4.338 L5063、§4.339 L5123、§4.340 L5199、§4.341 L5273；**§4.342 注释 L5303，两测 L5306 / L5332，末 `}` L5353**。
+
+#### 4.342.8 已知取舍与接续
+
+1. **只认精确的两个词**：`model` 与 `assistant` 大小写敏感；`"Model"` / `" assistant "` 仍按 user（与上游 `==` 一致，测试锁定）。
+2. **不引 `turn()` 合并**：上游按角色变化合并相邻同角色 content，本地 §4.328 按 part 类型分段（responseTurn），本轮只改 role 判定，不分段逻辑。
+3. **未移植**（同 §4.331.8 … §4.341.8）：google 原生工具、响应侧 `functionCall.id` / `thoughtSignature`、§4.327.4 的系统提示词 JSON 追加、`generationConfig` 其余字段直传、`groundingMetadata` / `KSearch`、输出侧 `args_object` 对齐 `argsOf`。
+4. **接续候选**：(a) `geminiCamel` + `request_to_chat` 整请求端到端回归测试（snake_case `inline_data` 图片走 camel 后的 `inlineData` 路径、`response_turn` 分段、`function_call` 带 id 与 `function_response` 配对、`generation_config.thinking_config.thinking_level`）；(b) `snake_to_camel_key` 边界纯测（`a__b`、尾随 `_`、前导 `_`、`max_`）；(c) `responseJsonSchema: null` 的 firstJSON 差异（上游返回 schema `"null"`，本地 `.filter(is_object)` 回落 `responseSchema`，§4.327 既有约定需权衡）；(d) 输出侧 `GeminiStreamEncoder` 的 `responseId` / `modelVersion`（本地无 `responseId`，上游 chunk 带 `responseId` 与 `modelVersion`）；(e) `stopToGemini` 与本地 `gemini_finish` 差异（本地有 `content_filter` / `sensitive` → `SAFETY`、工具调用时 `STOP`，上游只 `length` / `filter`）。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
