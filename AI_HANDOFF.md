@@ -48814,6 +48814,118 @@ functionResponse 分支内的 parts 循环（`if let Some(Value::Array(fr_parts)
 4. **其它 Gemini 请求侧未读/未做**：`googleTools`（googleSearch / urlContext / codeExecution / googleMaps / fileSearch 等原生工具）、`allowedFunctionNames` 过滤、`jsonSchema`（OpenAPI→JSON Schema 规范化）、`parametersJsonSchema`、`toolConfig` 的 `name:<fn>` 单一 allowed 形态；响应侧 `geminiParts` 的 `functionCall.id`/`thoughtSignature`、`geminiEncoder` 的 KError → `{"error":{code,message,status}}` 错误帧、`Usage.gemini()` 的 `cachedContentTokenCount`/`thoughtsTokenCount` 别名。
 5. **`functionResponse.parts` 的 `executableCode`/`codeExecutionResult`、`functionCall` 等键**：上游 parseGemini 对顶层 part 认，函数结果 parts 里只认 inlineData/fileData/text；本地同样忽略。
 
+### 4.325 Gemini 响应侧：`usageMetadata` 的缓存 / 推理计数（gemini::response_from_chat / GeminiStreamEncoder）
+
+#### 4.325.1 本轮范围与结论
+
+§4.325 接 §4.324 的「已知取舍与接续」第 4 条：把 Chat 上游 `usage` 里的缓存读 / 写与推理计数翻译成 Gemini 的 `usageMetadata`（行为级，只动响应侧 usage）。上游 `mag_gemini.go` `Usage.gemini()`（L761–771）在三个计数之外还会按需追加 `cachedContentTokenCount` / `thoughtsTokenCount`，且 `promptTokenCount` 取 `Usage.prompt()`（输入 + 缓存读 + 缓存写）、`candidatesTokenCount` 是 `max(Output - Reasoning, 0)`。之前本地三种 `usageMetadata`（非流式 `response_from_chat`、流式 `flush_final`）只读 `prompt_tokens` / `completion_tokens` / `total_tokens` 三个 OpenAI 原生名，DeepSeek / Moonshot / Mistral / Anthropic 的缓存在哪里、Copilot 的推理计数、OpenAI 的 `prompt_tokens_details.cached_tokens` / `completion_tokens_details.reasoning_tokens` 全部被丢掉。
+
+- 之前：`usageMetadata` 永远只有三个键 `promptTokenCount` / `candidatesTokenCount` / `totalTokenCount`；流式里 `candidatesTokenCount = completion_tokens`、`totalTokenCount = max(total_tokens, prompt+completion)`；非流式 `totalTokenCount = total_tokens`（缺省 `prompt+completion`）。
+- 现在：
+  - 缓存读 / 写先取 `prompt_tokens_details.{cached_tokens,cache_write_tokens}`；读为 0 时依次 `prompt_cache_hit_tokens`（DeepSeek）→ 顶层 `cached_tokens`（Moonshot）→ `num_cached_tokens`（Mistral）；读与写都还是 0 时退到 Anthropic 的 `cache_read_input_tokens` / `cache_creation_input_tokens`；
+  - `whole`：OpenAI 口径 `prompt_tokens` 已含缓存（默认，含 DeepSeek/Moonshot/Mistral 与 `prompt_tokens_details`）；Anthropic 名字且 `prompt_tokens < 读+写` 时 `whole=false`，`prompt_tokens` 只是未命中的部分，`promptTokenCount` 补成 `未命中 + 读 + 写`（上游 `Usage.prompt()` = `Input + CacheRead + CacheWrite`）；非流式入口在 relay 里已先过 `chat::openai_usage`（把 Anthropic 口径的 `prompt_tokens` 加到读+写，并补 `prompt_tokens_details.cached_tokens`），所以那一路进来时 `whole=true`；`prompt_tokens_details` 已在场但 Anthropic 名字同时在时不会进 `whole` 判定（上游 `counted()` 同序：只有读写都为 0 才退 Anthropic 名字）；
+  - 推理计数取 `completion_tokens_details.reasoning_tokens`，为 0 时取顶层 `reasoning_tokens`（Copilot）；
+  - `candidatesTokenCount = max(completion_tokens - reasoning, 0)`；
+  - 仅当缓存读 > 0 追加 `cachedContentTokenCount`，仅当推理计数 > 0 追加 `thoughtsTokenCount`；没有相关字段时 `usageMetadata` 仍只有三个键、数值与旧公式一致，JSON 键序不变（`serde_json` `preserve_order`）；
+  - 非流式 `totalTokenCount`：无缓存 / 推理输入仍是旧的 `total_tokens`（缺省 `prompt+completion`）原样；当 `promptTokenCount` 因 Anthropic 口径变大或 `candidatesTokenCount` 被思考扣小、或 `total_tokens` 小于 `prompt+completion` 时取 `max(total_tokens, promptTokenCount + completion_tokens)`（与流式 `max(tt, pt+ct)` 同口径；注意 `candidatesTokenCount` 减的是思考，total 仍按 `prompt + completion` 计，对齐上游 `totalTokenCount = u.prompt() + u.Output`）；
+  - 流式 `on_event` 收到 `usage` 时按同一套读法取 `cache_read` / `reasoning` 并存进编码器（新增字段 `cache_read` / `reasoning`，`new()` 置 0）；`whole=false` 时把 `self.pt` 加到 `未命中 + 读 + 写`；`flush_final` 用 `self.pt`、`self.ct.saturating_sub(self.reasoning)`、`self.tt.max(self.pt + self.ct)` 与两个可选键输出。
+- 新增三个私有 helper（`gemini.rs` L696–760 区间）：`usage_nested_num(usage, obj_key, key)`（嵌套对象里的数字，不是对象 / 缺键 → 0）、`usage_cache_split(usage) -> (cache_read, cache_write, whole)`、`usage_reasoning(usage)`；`usage_metadata(&mut Map, cached, reasoning)` 负责追加两个可选键。`response_from_chat` 与 `flush_final` 共用它们。
+- 只改 `crates/gw-protocol/src/gemini.rs`。gw-protocol 524 → **530**（+6 个新测），其余套件不变（gw-api 99 / gw-core 34 / gw-cli 4 / gw-runtime 146）。
+
+| 输入 `usage` | 之前 `usageMetadata`（非流式） | 本轮之后 |
+|---|---|---|
+| `{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}` | `{pt:3, cand:2, total:5}` | 逐字节不变（三键，键序不变） |
+| `+ prompt_tokens_details:{cached_tokens:100, cache_write_tokens:5}, completion_tokens_details:{reasoning_tokens:12}`，`prompt_tokens:120, completion_tokens:30, total_tokens:150` | `{pt:120, cand:30, total:150}` | `{pt:120, cand:18, total:150, cachedContentTokenCount:100, thoughtsTokenCount:12}` |
+| `{"prompt_tokens":50,"completion_tokens":9,"prompt_cache_hit_tokens":40}` | `{pt:50, cand:9, total:59}` | `{pt:50, cand:9, total:59, cachedContentTokenCount:40}` |
+| `{"prompt_tokens":50,"completion_tokens":9,"cached_tokens":30}`（Moonshot 顶层） | `{pt:50, cand:9, total:59}` | 同上，`cachedContentTokenCount:30` |
+| `{"prompt_tokens":50,"completion_tokens":9,"num_cached_tokens":20}`（Mistral 旧名） | `{pt:50, cand:9, total:59}` | 同上，`cachedContentTokenCount:20` |
+| `{"prompt_tokens":50,"completion_tokens":9,"reasoning_tokens":4}`（Copilot 顶层） | `{pt:50, cand:9, total:59}` | `{pt:50, cand:5, total:59, thoughtsTokenCount:4}` |
+| Anthropic 口径 `{"prompt_tokens":5,"completion_tokens":7,"total_tokens":12,"cache_read_input_tokens":100,"cache_creation_input_tokens":20}` | `{pt:5, cand:7, total:12}` | `{pt:125, cand:7, total:132, cachedContentTokenCount:100}`（直接进 `response_from_chat` 时；真实非流式 relay 已先过 `openai_usage`，`prompt_tokens` 已变 125 且带 `prompt_tokens_details.cached_tokens:100`） |
+
+#### 4.325.2 契约一：缓存读 / 写的别名顺序与 `whole` 判定
+
+- `usage_cache_split(usage) -> (cache_read, cache_write, whole)`（§4.325 新 helper）逐行对齐上游 `mag_chat.go` L1370–1409 `cUsage.counted()` 的缓存半截（本地 `chat.rs` §4.289 已有同口径的 `openai_usage` L4348–4417，但 `openai_usage` 会就地改 `payload["usage"]` 且只在非流式 relay 上跑、不进流式路径，`gemini.rs` 不改 `chat.rs`，自己读）：
+  1. `prompt_tokens_details.cached_tokens` → `cache_read`，`prompt_tokens_details.cache_write_tokens` → `cache_write`；
+  2. `cache_read == 0` 时按顺序试 `prompt_cache_hit_tokens` → `cached_tokens` → `num_cached_tokens`，命中非零就停（后一个不覆盖）；
+  3. `cache_read == 0 && cache_write == 0` 时才退 Anthropic 的两个名字（`cache_read_input_tokens` / `cache_creation_input_tokens`），并算 `whole = prompt_tokens >= cache_read + cache_write`；
+  4. 非 Anthropic 路径 `whole` 恒 `true`（OpenAI 口径 `prompt_tokens` 本来就含缓存）。
+- 注意：与 `openai_usage` 的差别是这里**不改** `usage` 本身，也不返回「是否动过」，只给 `gemini.rs` 的 `usageMetadata` 用；`prompt_tokens_details` 存在但 `cached_tokens` 为 0 时不退 Anthropic 名字（`read==0 && write==0` 才退，此时 `cache_read_input_tokens` 若在场也会被读）。
+- `usage_reasoning(usage)`：`completion_tokens_details.reasoning_tokens` 非 0 直接用；为 0 时取顶层 `reasoning_tokens`（Copilot 的 `completion_tokens` 已含思考）。
+- `usage_nested_num` 只认 `Value::as_u64`（负数 / 字符串 / 浮点视为缺省 0），与 `chat::usage_num` 同口径。
+
+#### 4.325.3 契约二：`promptTokenCount` / `candidatesTokenCount` / `totalTokenCount` 与两个可选键
+
+- 非流式 `response_from_chat`（L828–865）：
+  - `raw_pt = usage_num(usage, ["prompt_tokens"])`、`ct = usage_num(usage, ["completion_tokens"])`；`pt = if whole { raw_pt } else { raw_pt + cache_read + cache_write }`（`saturating_add`）；
+  - `reasoning = usage_reasoning(usage)`；`cand = ct.saturating_sub(reasoning)`；
+  - `tt = usage_num(["total_tokens"]).unwrap_or(pt + ct)`；若 `pt != raw_pt || cand != ct` 再取 `tt.max(pt + ct)`，否则旧值原样（无相关输入时逐字节等价）；
+  - `usageMetadata` 先按序 `insert` 三个必选键，`usage_metadata` 再按序追加 `cachedContentTokenCount`（`cache_read > 0`）与 `thoughtsTokenCount`（`reasoning > 0`）；`serde_json` 开了 `preserve_order`，键序是 `promptTokenCount, candidatesTokenCount, totalTokenCount, cachedContentTokenCount, thoughtsTokenCount`。
+- 流式 `GeminiStreamEncoder`（L876–907 字段）：新增 `cache_read: u64` / `reasoning: u64`，`new()` 置 0；`on_event`（L1130–1151）在旧的三字段读完后调 `usage_cache_split(u)`，`!whole` 时 `self.pt = self.pt + cache_read + cache_write`（`saturating_add`），并记 `self.cache_read` / `self.reasoning = usage_reasoning(u)`；
+  - 注意：`self.cache_read` / `self.reasoning` 每个带 `usage` 的事件都**覆盖**（不是累加），与 `self.pt/ct/tt` 的「最近一次 usage」口径一致（上游流式 `streamed` 会用 `promptCount.fit` 只在多块重复报 prompt 时计一次；本地一直取最后一个 usage，本轮不改该语义）；
+  - `flush_final`（L1090–1112）：先建 `meta` 三键（`candidatesTokenCount = self.ct.saturating_sub(self.reasoning)`、`totalTokenCount = self.tt.max(self.pt + self.ct)`），再 `usage_metadata(&mut meta, self.cache_read, self.reasoning)`；`payload["usageMetadata"] = meta`。旧公式在没有缓存 / 推理输入时数值不变（`candidatesTokenCount` 仍 `completion_tokens`、`totalTokenCount` 仍 `max(tt, pt+ct)`）。
+- 真实 relay 路径：非流式 `relay.rs` 在 `encode_nonstream_response` 前对 `chat::may_mend_usage(&body)` 的响应跑 `chat::openai_usage(v)`（把 DeepSeek / Moonshot / Mistral / Anthropic 的缓存名补成 `prompt_tokens_details.cached_tokens`，Anthropic 口径同时把 `prompt_tokens` 加到读+写）；`gemini.rs` 这里照样能读 `prompt_tokens_details`，并能吃流式（无 `openai_usage`）的别名。推理计数（`completion_tokens_details.reasoning_tokens` / 顶层 `reasoning_tokens`）无论流式或非流式都直接读。
+
+#### 4.325.4 与上游的差异（本轮未移植）
+
+- **流式多块重复 prompt 计数（上游 `cUsage.streamed` / `promptCount.fit`）**：本地流式一律取最近一个 `usage` 块的值覆盖，不做「同一 prompt 只计一次」的合并；本轮沿用旧语义。
+- **`magpie_deferred` / `magpie_estimated` / `magpie_cache_unknown` / `credit` / `quota`**：上游 `cUsage` 里与插件相关的计数（`Deferred`/`Estimated`/`Credits`/`Counted`），本地无插件概念，不读。
+- **`cache_write_tokens` 单独在场时的 `promptTokenCount`**：上游 `prompt()` 恒为 `Input + CacheRead + CacheWrite`，`whole=true` 时 `Input = prompt_tokens - 读 - 写` 再相加恰好还原 `prompt_tokens`；本地 `whole=true` 直接取 `raw_pt`，与上游数学等价（`saturating` 边界下上游 `max(prompt-读-写,0)+读+写` 在 `prompt < 读+写` 且非 Anthropic 时可能大于 `prompt`；实际 OpenAI 口径不会出现，本轮不跟）。
+- **`totalTokenCount` 与上游的细微差**：上游 `total = prompt() + Output` 恒等于 `pt + completion_tokens`；本地保留旧的非流式 `total_tokens` 值（仅在 `pt != raw_pt || cand != ct` 时取 `max(total_tokens, pt+ct)`），流式保留旧 `max(tt, pt+ct)`。原因：§4.325 前旧测试与真实回复依赖 `total_tokens` 原样输出，无相关输入必须字节等价。
+- **`cachedContentTokenCount` / `thoughtsTokenCount` 为 0 时**：上游只在 `> 0` 时加键；本地同。
+- **`Usage.gemini()` 之外的响应侧项**（仍记接续）：`geminiParts` 的 `functionCall.id` / `thoughtSignature`、`geminiEncoder` 的 KError → `{"error":{code,message,status}}` 错误帧、`groundingMetadata`、`responseId`。
+
+#### 4.325.5 新增 6 个测试（`mod tests` 末尾，§4.324 之后，L3437 起）
+
+| 测试 | 输入 | 断言 |
+|---|---|---|
+| `usage_metadata_reports_cached_and_thought_counts_from_details` | `usage`：`prompt_tokens:120, completion_tokens:30, total_tokens:150, prompt_tokens_details:{cached_tokens:100, cache_write_tokens:5}, completion_tokens_details:{reasoning_tokens:12}`；回复 `"Hi"` / `finish_reason:"stop"` | `usageMetadata` 整对象相等：`{promptTokenCount:120, candidatesTokenCount:18, totalTokenCount:150, cachedContentTokenCount:100, thoughtsTokenCount:12}` |
+| `usage_metadata_reads_the_cache_and_reasoning_alias_fields` | 4 组 `usage`：`prompt_tokens:50, completion_tokens:9` + 分别 `prompt_cache_hit_tokens:40`、`cached_tokens:30`、`num_cached_tokens:20`、`reasoning_tokens:4` | 每组 `promptTokenCount=50`、`candidatesTokenCount=9-reasoning`、`totalTokenCount=59`；有缓存读时 `cachedContentTokenCount=对应值` 否则无该键；有推理时 `thoughtsTokenCount=4` 否则无该键 |
+| `usage_metadata_anthropic_cache_names_join_the_prompt_count` | `prompt_tokens:5, completion_tokens:7, total_tokens:12, cache_read_input_tokens:100, cache_creation_input_tokens:20` | `promptTokenCount=125`、`candidatesTokenCount=7`、`totalTokenCount=132`、`cachedContentTokenCount=100`，无 `thoughtsTokenCount` |
+| `usage_metadata_without_cache_or_reasoning_keeps_the_three_keys` | `prompt_tokens:3, completion_tokens:2, total_tokens:5` | 整对象只剩三键，且 `serde_json::to_string` 等于 `{"promptTokenCount":3,"candidatesTokenCount":2,"totalTokenCount":5}`（键序与旧逐字节相同） |
+| `streamed_usage_reports_cached_and_thought_counts_in_the_final_frame` | SSE：`delta.content:"Hi"`、`finish_reason:"stop"` + `usage{120,30,150, prompt_tokens_details:{cached_tokens:100}, completion_tokens_details:{reasoning_tokens:12}}`、`[DONE]` | 2 帧；final `finishReason=STOP`，`usageMetadata` 整对象 `{120, 18, 150, cachedContentTokenCount:100, thoughtsTokenCount:12}` |
+| `streamed_usage_without_cache_or_reasoning_is_unchanged` | SSE：`{"usage":{"prompt_tokens":3,"completion_tokens":2}}` + `[DONE]` | 1 帧；`usageMetadata` 整对象 `{3, 2, 5}` 三键（`max(tt, pt+ct)=5`） |
+
+辅助：`whole_reply_with_usage(usage)`（测试内小函数）拼最小 Chat 回复并取 `response_from_chat(...)["usageMetadata"]`。
+
+#### 4.325.6 变更文件与阅读清单
+
+- 只改 `crates/gw-protocol/src/gemini.rs`：
+  - L696–760：`usage_nested_num` / `usage_cache_split` / `usage_reasoning` / `usage_metadata` 四个私有 helper 与中文注释（`response_from_chat` 之前）；
+  - L828–865：`response_from_chat` 的 usage 段改为读 raw_pt / ct / cache / reasoning，构建 `meta` 后放进 `json!({"usageMetadata": meta, ...})`；
+  - L884–886 / L918–919：`GeminiStreamEncoder` 字段 `cache_read` / `reasoning` 与 `new()` 初值；
+  - L1090–1112：`flush_final` 改 `meta` + `usage_metadata`；
+  - L1140–1150：`on_event` 的 `usage` 段追加 `usage_cache_split` / `usage_reasoning`；
+  - L3437–3593：§4.325 注释 + 辅助函数 + 6 个测试。
+- 未改：`relay.rs`、`chat.rs`、Cargo.toml / Cargo.lock、其它任何文件。
+- 本地提交：`e1c8a3d06e37b140276d9dfa6fe6e086cc143ff9`（`feat(gemini): report cached/thought token counts in usageMetadata (§4.325)`），base_tree `3236a70d`，tree `9e16438603253b43ac66718b06f6d21a0b2dcbf0`；gemini.rs blob `3826ba71`，153678 B / 3593 行。
+- 阅读顺序：`gemini.rs` L696–760（helper）→ L828–865（非流式）→ L1073–1113（`flush_final`）→ L1130–1151（`on_event` usage）→ L3437–3593（6 个新测）。
+
+#### 4.325.7 行号对照（§4.325 后 `gemini.rs`：153678 B / 3593 行 / 0 CR）
+
+| 位置 | 行号 |
+|---|---|
+| 文件头 / `extract_gemini_system` / `unwrap_function_response` | L1–13 / L15–23 / L32 起 |
+| `request_to_chat` | L52–467；functionCall L152–174；functionResponse L175–315；`seen_parts` 落位 L321–332 |
+| `thinking_effort` L472；`delta_thinking` L498；`chat_choice_index` L513；`parts_text` L547；`trim_lead_space` L594；`MdCode` impl L612；`split_leading_thought` L678 | 同左 |
+| **§4.325 helper**：`usage_nested_num` L696；`usage_cache_split` L719；`usage_reasoning` L741；`usage_metadata` L753 | L696–760 |
+| `response_from_chat` | L764 起；usage 段 L828–854；`json!` L856–864 |
+| `GToolAcc` | L867–873 |
+| `GeminiStreamEncoder` | L876–907（`pt/ct/tt` L881–883，`cache_read` L885，`reasoning` L886）；`new()` L910 起（`cache_read: 0` L918，`reasoning: 0` L919） |
+| `impl GeminiStreamEncoder` | L909–1114；`flush_final` L1073–1113（meta L1092–1102，payload L1103–1111） |
+| `impl StreamEncoder for GeminiStreamEncoder` | L1116 起；`on_event` L1117（usage 段 L1130–1151）；`finish` L1266 起 |
+| `mod tests` / `stream_payloads` | L1287 / L1462 |
+| §4.311 注释 | L1743；§4.312 L2038；§4.313 L2101；§4.314 L2196；§4.315 L2332；§4.316 L2472；§4.317 L2594；§4.318 L2737；§4.319 L2840；§4.320 L2922；§4.321 L3103；§4.322 L3177；§4.323 L3256；§4.324 L3321；**§4.325 L3437**（6 测与 helper 至 L3592，末 `}` L3593） |
+
+
+#### 4.325.8 已知取舍与接续
+
+1. **流式多块重复 `usage`（上游 `promptCount.fit`）**：未做；仍取最后一个 usage 块覆盖。
+2. **响应轮 role 修正（上游 `responseTurn`，§4.324 第 1 条）**：仍未移植。
+3. **响应侧 `geminiParts` 的 `functionCall.id` / `thoughtSignature`、`geminiEncoder` KError → `{"error":{code,message,status}}` 错误帧、`groundingMetadata`、`responseId`**：仍未做，是下一节的首选（错误帧 + `geminiStatus` 映射已在 `mag_gemini.go` L905–914 / `mag_gemini_error_status_test.go` 有依据；本地 `Wire::error_body` 的 Gemini 映射在 `crates/gw-protocol/src/lib.rs`）。
+4. **请求侧 `googleTools` / `allowedFunctionNames` / `jsonSchema` / `parametersJsonSchema` / `toolConfig` `name:<fn>`**：仍未做。
+5. **流式 `on_event` 跨块 `pt` 语义**：`whole=false`（Anthropic 口径）时若同一流里后续块又带 `prompt_tokens` 会再次相加（因为 `self.pt = n` 先覆盖再相加，每块重新从 `n` 算，实际结果仍等于当块 `n + 读 + 写`），无跨块累加 bug；但若块里只带 `cache_*_input_tokens` 不带 `prompt_tokens`，`self.pt` 保留上一块的值并再次相加；真实 OpenAI 格式流不会出现此形状，未加保护。
+6. **`total_tokens` 缺省与 Anthropic 口径**：非流式 `total_tokens` 缺省时 `tt = pt + ct`（`pt` 已含读+写）；`total_tokens` 在场时仅在 `pt != raw_pt || cand != ct` 取 `max`，与上游 `total = prompt()+Output` 的细节差见 4.325.4。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
