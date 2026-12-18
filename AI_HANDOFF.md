@@ -47231,6 +47231,251 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/gemini.rs    RC=0
 
 **与最近几节的接续**：§4.311 流式/整段思考标签块 + `MdCode`（§4.317 补测）；§4.313 流式 `extra_content.google.thought` 标记块；§4.314 流式 typed parts 数组；§4.315 非流式 typed parts 数组；§4.316 流式 `finish()` 断流补 final。下一节候选：§4.313.8 的极角补测（被标块为开标签前缀 `<thi` + `extra_content.google.thought:true`，流结束 `finish()` → `end()` 应发 text 帧，同 §4.316 新测 3 未标路径）；§4.314.8 的两个小补测（数组 text + `extra_content.google.thought:true` → 走 `marked_thought`；空数组 `[]` → 无帧）；流式 `tool_calls` 累积的独立测试（当前只有 §4.316 新测 5 的断流 final 路径触及 `tool_calls`，没有 finish_reason 正常的 tool_calls 测试）；跨块反引号 hold 的流式测试；`chat.rs` `thinking_of` 顶层 `thinking` 数组的补测（`text_of` 已覆盖）。
 
+### 4.318 Gemini 流式工具调用：同一 index 上来新 id 时开下一条调用（gemini::GeminiStreamEncoder）
+
+#### 4.318.1 本轮范围与结论
+
+§4.316/§4.317 之后 Gemini 流式编码器唯一没被认真看过的分支是 `tool_calls` 累积（`on_event` L891–935）与 `flush_final` 的吐出（L789–820）。原来 `GeminiStreamEncoder.tools` 是 `BTreeMap<usize, GToolAcc>`，每个 `index` 只有一条 `GToolAcc { name, args }`，`on_event` 对每个 `tool_calls[]` 分片只做：`index`（缺省 0）→ `entry(idx).or_default()`，`function.name` 非空覆盖，`function.arguments` 直接 `push_str`。**`id` 从来没被读过**。
+
+问题：同一个 `index` 上先后来两条不同 id 的调用（或者一条结束后下一条又从 index 0 开始）时，两条调用的 `arguments` 被拼进同一条 `GToolAcc.args`（两个 JSON 文档首尾相接），`flush_final` 只吐一个 `functionCall`、`args_object` 解析失败回落 `{}`——调用名是后一条的、参数全丢，前一条调用也整个消失。
+
+上游 `mag_chat.go` L1779–1834 `chatDecoder.toolCall` 对这件事的口径写在注释里（L1788–1792）：
+
+> toolCall reads one fragment of a tool call, the call at index idx. A fragment carrying the id its call already goes by (some relays repeat it on every fragment, where the spec sends it only on the first) or none continues the latest call of its index; **a new id or a new index starts the next one.**
+
+本轮按这条规则落地最小改动：**`GToolAcc` 增加 `id` 字段，`tools` 变成 `BTreeMap<usize, Vec<GToolAcc>>`，同 index 分片的 `id` 为空或与当前最后一条相同 → 继续攒；带了不同的非空 id → push 一条新调用**。`flush_final` 按 index 升序、同 index 按到达顺序吐出所有 `functionCall`。
+
+| 场景 | 旧行为 | 本轮行为 |
+|---|---|---|
+| 一个 index 一条调用，分片不带 id（或每片重复同一个 id，或只第一片带 id） | 一条调用 | **逐字节不变**（仍一条 `functionCall`） |
+| 同一 index 第一条带 `id:"c1"`，第二片带 `id:"c2"`（不同 id、name 也可能不同） | 两条参数拼成坏串，只吐一个 `functionCall`，`args` 回落 `{}` | 新起第二条调用，final 块里两个 `functionCall`、各自 `args` 解析正常 |
+| 同 index 先一条调用（id 同/不带），后面另一条带不同 id 且拼完 | 同上（合并成坏串） | 按到达顺序两条调用 |
+| 多 index 乱序到达（先 index 1、后 index 0），同 index 有多条 | `BTreeMap` 按 index 升序，每 index 一条 | 按 index 升序，同 index 按到达顺序（`Vec`） |
+| `name` 分片规则 | 非空即覆盖当前这条 | 继续攒时同旧（非空覆盖当前这条）；新调用用自己的 name |
+| `arguments` 非 JSON / 空 | `args_object` → `{}` | 不变 |
+
+不改的东西：`finish_reason` 处理（L936–942，非空就 `end` + 存 `finish_reason` + `flush_final`）、`finish()` 断流补发（§4.316，L949–966）、`has_tools = !self.tools.is_empty()` 与 `gemini_finish` 映射（有工具一律 `STOP`）、不识别 `id` 的编码器行为（`id` 只用于「是不是同一 index 的同一调用」的判定，**不**写进 `functionCall`：上游 `sent := signedID(tc.ID, googleSignature(tc.ExtraContent))` 的签名 id 本地没实现，见 4.318.8）。
+
+**与上游的差别（有意缩小到最小可用集）**：上游 `toolCall` 还有 `held` 机制（多条调用分片交错、后到的先整条收着直到 `finish_reason`/`[DONE]` 才 `giveHeld`，按 index 稳定排序吐出）、Devin 特例（同 id 同 name 出现在另一个 index 时视为同一调用继续 `toolArgs`）、`jsonWhole` 完整性判断（用作「当前调用参数是否已完整」来决定是继续还是 hold）、`googleSignature`/`signedID`（把 thought signature 编进 id）。这些本地全部没有，本轮也没有引入——本地是「攒到 finish 一次性吐」，本来就等价于上游把所有调用都 hold 到结束、只是顺序按 index 而不是上游 `KToolStart` 的流式顺序；本轮只补「同 index 新 id 开新调用」这一条会造成**坏输出**的语义。详见 4.318.8。
+
+**依据**：本地 `gemini.rs` §4.317 后 96724 B / 2386 行（L592–598 `GToolAcc`、L601–604 `tools` 字段、L789–818 `flush_final`、L891–935 `tool_calls` 分支）；上游 `mag_chat.go` L1779–1834 `toolCall`、L1837–1843 `toolArgs`、L1846–1858 `giveHeld`、L1757–1771 `decode` 里 `ToolCalls` 非空先 `end` 再逐个 `toolCall(idx, tc)`、`FinishReason` 非空 `end` + `giveHeld` + `KStop`。
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | `GToolAcc` 加 `id: String`（L594–595）；`tools` 改 `BTreeMap<usize, Vec<GToolAcc>>`（L603–604）；`on_event` tool_calls 分支重写（L895–934）；`flush_final` 两层循环（L796–805） |
+| 接线 | 无改动：`relay.rs`、`chat.rs`、其它协议文件一行未动 |
+| 依赖 | 无新增 |
+| 门禁 | `cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-protocol 498 → **502**）；`rustfmt --edition 2021 --check crates/gw-protocol/src/gemini.rs` RC=0；`cargo clippy -p gw-protocol --all-targets` RC=0（gemini.rs 0 warning；5 条既存 warning 都在 chat.rs） |
+
+#### 4.318.2 契约一：「继续当前调用」与「开新调用」的判定
+
+`on_event` 里每个 `tool_calls[]` 分片（L895–934）：
+
+```rust
+let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+let id = tc.get("id").and_then(Value::as_str).unwrap_or("");
+let name = tc.pointer("/function/name").and_then(Value::as_str);
+let arg = tc.pointer("/function/arguments").and_then(Value::as_str);
+let calls = self.tools.entry(idx).or_default();
+let continues = match calls.last() {
+    Some(cur) => id.is_empty() || id == cur.id,
+    None => false,
+};
+if continues {
+    let cur = calls.last_mut().expect("non-empty");
+    if let Some(nm) = name { if !nm.is_empty() { cur.name = nm.to_string(); } }
+    if let Some(a) = arg { cur.args.push_str(a); }
+} else {
+    let mut cur = GToolAcc { id: id.to_string(), ..GToolAcc::default() };
+    if let Some(nm) = name { if !nm.is_empty() { cur.name = nm.to_string(); } }
+    if let Some(a) = arg { cur.args.push_str(a); }
+    calls.push(cur);
+}
+```
+
+判定表（`calls` 是该 index 已攒的列表，`cur = calls.last()`）：
+
+| 分片带 id | 该 index 尚无调用 | `cur.id` 非空 | `cur.id` 为空 |
+|---|---|---|---|
+| 无 / 空串 `""` | 新调用（`id=""`） | **继续** `cur` | 继续 `cur` |
+| 与 `cur.id` 相同 | —（无 cur） | **继续** `cur` | —（不会相等，除非空串，已归上） |
+| 与 `cur.id` 不同 | —（无 cur） | **新调用** | **新调用** |
+
+要点：
+
+1. **不带 id 的分片永远继续**：只有第一片带 `id`、后续只带 `arguments` 的常见流法（OpenAI 风格）照旧合并成一条——「some relays repeat it on every fragment, where the spec sends it only on the first」。
+2. **每片都重复同一个 id 的分片也继续**（很多中转站这样做）：`id == cur.id` → 合并，不会再拆成多条（新测 2 `fragments_with_no_id_or_the_same_id_continue_the_current_call` 的第 2 片就是重复 `id:"c1"`）。
+3. **带不同非空 id → 新调用**：`id` 存进新 `GToolAcc.id`，后续不带 id 或带同一 id 的分片归它。旧 `cur` 留在 `Vec` 里不动。
+4. **新调用只在自己的分片上拿 `name`**：第一条的名字不会被第二条的分片覆盖（旧代码 `entry(idx)` 只有一条，第二条的 `name` 非空时会覆盖掉第一条的）。
+5. **`index` 缺省仍是 0**：`tc.get("index").and_then(Value::as_u64).unwrap_or(0)` 未变——所有不带 index 的分片都落在 index 0，此时 id 规则负责把它们分成多条调用（旧代码会全并成一条）。
+6. **`index` 是负数 / 字符串 / 浮点**：`as_u64()` 拿不到 → 回落 0（与旧代码一致，本轮不改；上游 `tc.Index != nil { idx = *tc.Index }` 支持负 index 与 Go 指针，本地 `usize` 不表负值）。
+7. **`arguments` 缺失或非字符串**：不动 `cur.args`（新调用则 `args` 空 → `args_object("")` = `{}`）；`name` 缺失或空串：不动 `cur.name`（新调用 `name` 空 → `functionCall.name = ""`，与旧代码一致）。
+8. **`tool_calls` 非空先 `self.end(&mut out)`**（L892–894）未变：正文 `lead` 在工具调用开始前还回去（上游 `if len(c.ToolCalls) > 0 { d.end(emit) }`）。
+
+#### 4.318.3 契约二：`flush_final` 的吐出顺序与形状
+
+`flush_final`（L789–820）的唯一改动是两层循环：
+
+```rust
+let has_tools = !self.tools.is_empty();
+let mut parts: Vec<Value> = Vec::new();
+for list in self.tools.values() {
+    for t in list {
+        parts.push(json!({
+            "functionCall": {
+                "name": t.name,
+                "args": args_object(&t.args),
+            }
+        }));
+    }
+}
+```
+
+- 外层 `self.tools.values()` 是 `BTreeMap` 的 key 升序（index 0, 1, 2, …）——与旧代码一致。
+- 内层 `for t in list` 是同一 index 上的到达顺序（`Vec` push 顺序）。
+- `has_tools = !self.tools.is_empty()`：同 index 两条调用的 `Vec` 非空，仍算有工具 → `gemini_finish(reason, true)` 一律 `"STOP"`（新测 3 用 `finish_reason:"stop"`、以及旧测 5 无 finish_reason，final 都是 `STOP`）。
+- `usageMetadata`（`pt` / `ct` / `tt.max(pt+ct)`）与 `modelVersion`、`index: 0`、`role: model` 未变。
+- 多条调用的形状：`parts = [functionCall, functionCall, …]`，每个 `functionCall` 只有 `name` + `args`（`args` 是 `args_object` 解析后的 JSON 对象，解析失败或空 → `{}`）。**不写 `id`**：Gemini `functionCall` 本来没有 id 字段，上游的 `KToolStart.ID`（含 signedID 签名）在 Gemini IR 输出里映射到别处，本地编码器从来没输出过；本轮也不输出（见 4.318.8）。
+- `flush_final` 的 `finished` 守卫（L790–792）未变：只有第一次调用吐帧。
+- 只有 `finish_reason`（或 §4.316 的断流 `finish()`）触发 `flush_final`；流中间分片不吐任何帧（新测 1–4 都断言 `finish_reason` 之前 `events` 为空，除了 final 那一块本身）。
+
+#### 4.318.4 契约三：四条新测与一条旧测复核
+
+新增 4 个测试（`mod tests` 末尾、§4.317 末测 `an_unclosed_fence_keeps_the_close_tag_as_part_of_the_thought` 之后，注释行 `// ---- §4.318：同一 index 上带新 id 的 tool_call 开下一条调用（上游 \`toolCall\`） ----` 在 L2420）：
+
+**写测时踩的坑**：第一版四条新测都用 `let (events, end) = frames(&mut enc, raw)` 然后断言 `end.len()==1`，结果 4 条全失败在「`end` 为空」——因为带 `finish_reason` 的那一块是由 `on_event` 走 `flush_final` 直接把 final 帧发进 **`events`** 的（`frames` 把 `on_event` 吐的字节解进 `events`，`finish()` 吐的才进 `end`；只有 §4.316 断流不补 `finish()` 才走 `end`）。已改成断言 `events.len()==1 && end.is_empty()`，从 `events[0]` 取 final 帧。旧测 5（§4.316 `finish_sends_a_final_frame_with_the_accumulated_tool_calls`）没有 `finish_reason`、靠 `finish()` 补帧，所以 `end` 里有一帧——两者不矛盾。
+
+| # | 测试（`fn` 行） | 输入 | 断言 |
+|---|---|---|---|
+| 1 | `a_new_id_at_the_same_index_starts_a_second_tool_call`（L2423） | 3 个 delta 分片 + `finish_reason:"tool_calls"` + `[DONE]`：`index:0,id:c1,name:search,args:{\"q\":\"ru` → `index:0`（无 id）`,args:`st\"}`（收尾成 `{\"q\":\"rust\"}`）→ `index:0,id:c2,name:fetch,args:{\"url\":\"https://x\"}` | `events.len()==1`、`end` 空；`finishReason=="STOP"`；`parts.len()==2`；`parts[0].functionCall == {name:search, args:{q:rust}}`；`parts[1].functionCall == {name:fetch, args:{url:https://x}}` |
+| 2 | `fragments_with_no_id_or_the_same_id_continue_the_current_call`（L2453） | 3 个 delta：`index:0,id:c1,name:search,args:{\"q\":` → `index:0,id:c1,args:\"rust`（**重复 id**）→ `index:0`（**无 id**）`,args:\"}` → `finish_reason:"tool_calls"` | `events.len()==1`、`end` 空；`parts.len()==1`；`functionCall == {name:search, args:{q:rust}}`（三种继续写法都没拆成多条） |
+| 3 | `tool_calls_are_emitted_by_index_in_order`（L2475） | 一个 delta 带两个 `tool_calls`：`index:1,id:b,name:second,args:{}` 与 `index:0,id:a,name:first,args:{}`（**先 1 后 0**）+ `finish_reason:"stop"` | `events.len()==1`；`finishReason=="STOP"`（有工具时 `gemini_finish` 一律 STOP）；`parts[0].functionCall.name=="first"`、`parts[1].functionCall.name=="second"`（`BTreeMap` 升序） |
+| 4 | `two_calls_at_one_index_then_another_index_keep_their_order`（L2494） | `index:0,id:c1,name:a,args:{\"k\":1}` → `index:0,id:c2,name:b,args:{\"k\":2}` → `index:1,id:c3,name:c,args:{\"k\":3}` + `finish_reason:"tool_calls"` | `events.len()==1`；`parts.len()==3`；`parts[0]=={name:a,args:{k:1}}`、`parts[1]=={name:b,args:{k:2}}`、`parts[2]=={name:c,args:{k:3}}`（同 index 到达顺序、再下一个 index） |
+
+旧测复核：§4.316 测 5 `finish_sends_a_final_frame_with_the_accumulated_tool_calls`（L2217，无 `finish_reason`，两片 `index:0,id:c1,name:search` 第二片无 id → 一条调用 → `finish()` 补 STOP + `functionCall {name:search,args:{q:rust}}`）在新逻辑下仍通过：第二片无 id → `continues=true`，仍是一条 `GToolAcc`，`flush_final` 的 `Vec` 有一个元素。
+
+#### 4.318.5 上游对照：`toolCall` / `heldCall` / `giveHeld` 的全貌与本地缺哪些
+
+上游 `mag_chat.go` L1779–1858（本轮完整重读）：
+
+- `heldCall { index int; id, sent string; name string; args strings.Builder }`（L1781–1786）——「a tool call whose fragments came by turns with another's, held until the reply ends」。
+- `toolCall(idx, tc, emit)`（L1793–1834）：
+  1. `newID := func(id string) bool { return tc.ID != "" && tc.ID != id }`。
+  2. 反向扫 `d.held`：同 `h.index == idx` 的条目，`newID(h.id)` → break（要开新的 held 条目），否则 `h.args.WriteString(args); return`（继续这条 held 的）。
+  3. `d.tool >= 0 && idx == d.tool && !newID(d.toolID)` → `d.toolArgs(args, emit); return`（继续当前正在收的调用）。
+  4. Devin 特例：`d.tool >= 0 && !d.toolDone && len(d.held) == 0 && tc.ID != "" && tc.ID == d.toolID && tc.Function.Name == d.toolName` → 打日志、`d.tool = idx`、`d.toolArgs(args, emit); return`（同一个 id+name 出现在另一个 index、参数还没完整、没有 held 条目 → 当作同一调用，Devin 插件每帧换 index）。
+  5. `sent := signedID(tc.ID, googleSignature(tc.ExtraContent))`。
+  6. `d.tool >= 0 && (!d.toolDone || len(d.held) > 0)` → 新 `heldCall{index: idx, id: tc.ID, sent: sent, name: tc.Function.Name}`、`h.args.WriteString(args)`、`d.held = append(d.held, h)`、return（正在收的还没完整，或有交错 held → 先收着）。
+  7. 否则开新调用：`d.tool, d.toolID, d.toolName, d.toolWhole, d.toolDone = idx, tc.ID, tc.Function.Name, jsonWhole{}, false`；`emit(KToolStart{ID: sent, Name})`；`d.toolArgs(args, emit)`。
+- `toolArgs(args)`（L1837–1843）：`args == ""` 直接返回；`d.toolDone = d.toolWhole.feed(args)`（增量判断参数 JSON 是否已完整）；`emit(KToolArgs{Text: args})`。
+- `giveHeld(emit)`（L1846–1858）：held 空返回；按 index 稳定排序（`slices.SortStableFunc(d.held, a.index - b.index)`）；每个 `emit(KToolStart{ID: h.sent, Name: h.name})`，`h.args.Len() > 0` 时 `emit(KToolArgs{Text: h.args.String()})`；清空 `held/tool/toolID/toolName/toolWhole/toolDone`（`d.tool = -1`）。
+- `decode` 调用点（L1757–1771）：`len(c.Delta.ToolCalls) > 0` 先 `d.end(emit)`，再 `for i, tc := range c.Delta.ToolCalls { idx := i; if tc.Index != nil { idx = *tc.Index }; d.toolCall(idx, tc, emit) }`；`c.FinishReason != ""` → `d.end`、`d.giveHeld`、`KStop{stopFromChat(c.FinishReason)}`；`[DONE]` → `giveHeld`（L1656–1658）。
+
+本地与上游的差别（本轮不动，记录清楚）：
+
+| 上游机制 | 本地 | 影响 |
+|---|---|---|
+| `held`（多 index 交错/当前调用参数没完整时先收着，finish/`[DONE]` 才吐） | 无——所有调用都攒到 `flush_final` 一次性吐 | 顺序：上游先吐当前调用、held 最后按 index 吐；本地统一按 index 升序。对 Gemini 客户端（本来就在 `finishReason` 那一帧收 `functionCall`）无差别。 |
+| 同 index 新 id 开新调用 | **本轮补上**（`Vec<GToolAcc>`） | 不再把两条调用的 arguments 拼成坏 JSON。 |
+| Devin 特例（同 id+name 换 index 视为同一调用） | 无 | 同一调用换 index 会变成两条 `functionCall`（每条参数各一半）。属特定插件行为，本地不引日志与 `jsonWhole` 判断前不单独做。 |
+| `jsonWhole.feed`（参数是否完整） | 无 | 本地不需要（不决定继续/新开/held 的时机）。 |
+| `signedID` / `googleSignature`（签名编进 id） | 无（`id` 只用于判定，不输出） | Gemini `functionCall` 不带 id；但若上游是带 thoughtSignature 的 Vertex/Gemini 中转，签名在本地会丢——`thoughtSignature` 在整个 gemini.rs 里没有任何处理（grep 0 匹配）。 |
+| `Index` 为负 / 指针缺省用循环位置 `i` | `index` 非负 `u64`，缺省 0 | 上游缺 `index` 时用数组下标 `i`，本地缺 `index` 时所有分片落 0（靠 id 规则区分）。只有「同一条 delta 里多个不带 index 的 tool_calls」才会有差别（上游分成 i=0,1 两个 index，本地落同一 index 靠 id 区分后仍按到达顺序输出——结果调用集合相同）。 |
+
+#### 4.318.6 接入点与门禁 / 改动清单
+
+```text
+gemini.rs（§4.318 改动 4 处 + 4 个新测）
+├─ GToolAcc（L592–598）                                 ← 加 id: String（L594–595）
+├─ GeminiStreamEncoder.tools（L603–604）                 ← BTreeMap<usize, GToolAcc> → BTreeMap<usize, Vec<GToolAcc>>
+├─ new()（L629–646）                                     ← BTreeMap::new() 不变（类型换了）
+├─ flush_final（L789–820）                               ← 外层 values() + 内层 list 两层循环（L796–805）
+├─ on_event tool_calls 分支（L891–935）                  ← id 判定 + 继续/新调用（L895–934）
+└─ mod tests（L970）
+   ├─ L2155 §4.316 注释 / L2158–2182 frames helper / L2185–2275 §4.316 六测
+   ├─ L2277 §4.317 注释 / L2280–2418 §4.317 七测
+   └─ L2420 §4.318 注释 + 新测 1–4（L2423 / L2453 / L2475 / L2494），文件末尾 `}` L2522
+```
+
+| 覆盖范围 | 状态 |
+|---|---|
+| 同 index 新 id → 两条 `functionCall`、各自 `args` 正确 | 本轮覆盖（新测 1） |
+| 无 id / 重复同 id 分片继续当前调用（不误拆） | 本轮覆盖（新测 2） |
+| 多 index 按升序吐 | 本轮覆盖（新测 3） |
+| 同 index 多条 + 另一个 index 的顺序（index 升序 → 到达顺序） | 本轮覆盖（新测 4） |
+| 断流（无 finish_reason）走 `finish()` 补 final + 工具调用 | 旧测 §4.316 测 5 覆盖，本轮复核仍过 |
+| `name` 非空覆盖（同一调用后续分片改名 / 空名不覆盖） | 部分覆盖（新测 1/2 的 name 只在首片给；改名未单测） |
+| `args_object` 解析失败 → `{}`、空 args → `{}` | 旧路径，未新增测试 |
+| 同一 `tool_calls` 数组内多个不带 index 的分片（上游用数组下标 `i`，本地落 0 靠 id 分） | 未单测（新测 3 两个都带 index） |
+| 上游 Devin 特例 / held 交错 / `jsonWhole` / `signedID`/`googleSignature` | 未实现（见 4.318.5 表、4.318.8） |
+
+```text
+cargo check --workspace                                            RC=0（42.67s）
+cargo test --workspace                                             RC=0
+  gw-protocol  502 passed  （498 → 502：+4）
+  gw-api        99 passed
+  gw-runtime   146 passed
+  gw-core       34 passed
+  gw-cli         4 passed
+cargo clippy -p gw-protocol --all-targets                          RC=0；gemini.rs 0 warning（5 条既存 warning 全在 chat.rs L1648/1868/3737/3773/3815）
+rustfmt --edition 2021 --check crates/gw-protocol/src/gemini.rs    RC=0
+```
+
+改动文件：
+
+| 文件 | 改动 |
+|---|---|
+| `crates/gw-protocol/src/gemini.rs` | 96724 B / 2386 行 → **103777 B / 2522 行**（0 CR）：非测试代码 L593–598（+2 行注释/字段）、L603–604（字段类型 + 注释）、L796–805（flush_final 两层循环）、L895–934（tool_calls 分支，约 +30 行）；测试区 L2277 起的 §4.317 部分随之下移，§4.318 注释 + 4 测在 L2420–2521（约 +110 行） |
+| 其它文件 | 无（`relay.rs`、`chat.rs`、`responses.rs`、`anthropic.rs`、`completions.rs`、`sse.rs`、`Cargo.toml` 一行未动） |
+
+推送记录（spec1097.json，tip `cebd1098004d5751ba192591bc932ea9cf956e44` → blob `crates/gw-protocol/src/gemini.rs` `252bf58e` 103777 B (json 138406 B)，tree `edd1e8689f8e5cb4f9b7cfa3d94490e8fba8acd9`，**code commit = MAIN = `fe3f8f5170218de0b03cb55b180c518c2c575b73`**）。
+
+#### 4.318.7 行号对照（§4.318 后 `gemini.rs`，103777 B / 2522 行 / 0 CR）
+
+| 函数 / 段 | 行 |
+|---|---|
+| `extract_gemini_system` | L15–23 |
+| `request_to_chat` | L26–301 |
+| `thinking_effort` / `delta_thinking` / `parts_text` | L316–337 / L342–351 / L358–392 |
+| `THOUGHT_TAGS` / `trim_lead_space` | L397–401 / L405–407 |
+| `MdCode`（注释 / 结构 / impl / `find`） | L411–412 / L413–421 / L423 / L427–486 |
+| `split_leading_thought` / `response_from_chat` | L489–504 / L508–590 |
+| `GToolAcc` | L592–598（`id` L594–595） |
+| `GeminiStreamEncoder` 字段 | L601–626（`tools` L603–604、`sent` L625） |
+| `impl GeminiStreamEncoder` / `new` | L628 / L629–646 |
+| `emit_thought` / `emit_text` / `text` / `marked_thought` | L648 / L659 / L676 / L685 |
+| `text_as` / `end` / `flush_final` | L706–773 / L777–787 / L789–820 |
+| `impl StreamEncoder` / `on_event` / `finish` | L823 / L824–947（tool_calls L891–935、finish_reason L936–942、sent L943–945）/ L949–966 |
+| `mod tests` / `stream_payloads` | L970 / L1145 |
+| 旧 mdCode 两测 | L1466（整段行内 span）/ L1610（流式行内 span） |
+| `frames` helper / §4.316 六测 | L2158–2182（注释 L2155）/ L2185–2275 |
+| §4.317 注释 + 七测 | L2277 注释；七测 L2280 起至 L2418 |
+| §4.318 注释 + 新测 1–4 | L2420 / L2423 / L2453 / L2475 / L2494（文件末尾 `}` L2522） |
+
+#### 4.318.8 已知取舍与接续
+
+**不漂移的边界**：
+
+1. **常见流法逐字节不变**：一个 index 一条调用、分片不带 id 或重复同一 id 或只首片带 id 时，攒出来的 `GToolAcc`（`name`/`args`）与旧代码完全相同，`flush_final` 吐出的 `functionCall` 序列相同（每个 index 的 `Vec` 只有一个元素）。`id` 不进入输出。
+2. **只改 gemini.rs**：`chat.rs`、`relay.rs` 未动；`args_object`、`gemini_finish` 未动。
+3. **没有 `held`、没有 Devin 特例、没有 `jsonWhole`、没有 `signedID`/`googleSignature`**：这些要么依赖本地不存在的「流式吐工具调用」模型（本地攒到 finish 一次吐），要么依赖其它模块的 `jsonWhole`/thought signature 基础设施。本轮只补会产出坏 JSON 的那条（同 index 新 id）。
+
+**已知取舍 / 发现**：
+
+- **`id` 不写进 `functionCall`**：Gemini 原生 `functionCall` 只有 `name`/`args`（可选 `id` 是 v1.5+ 较新字段，本地旧代码也从未输出）；本轮把 `id` 当内部判定字段。若上游以后要支持 Gemini 端的 `functionCall.id` 回传配对，需要另开一节并且要评估「无 id 时输出不变」。
+- **`name` 被后续分片覆盖**：同一调用后续分片若带非空 `name`，会覆盖当前这条的 `name`（旧行为，本轮保留；上游 `toolCall` 不更新 `name`，只在开新调用时取 `tc.Function.Name`——但上游是流式 `KToolStart`，本地是 finish 才吐，一个调用的多个分片 name 相同或只首片有 name 时无差别；name 不一致的怪异流本地取最后一个非空值）。未加测。
+- **缺 `index` 时落 0**：上游 `idx := i`（数组下标）当 `tc.Index == nil`，本地 `unwrap_or(0)`。只有同一 delta 里多条不带 index 的调用才有差异；此时本地靠 id 规则（不同 id → 多条）仍能产出多条调用，顺序为到达顺序；若它们都不带 id，则会被视为同一条（与上游不同，上游会因下标不同分成两条）。属旧行为，本轮不改；若将来要补，可改为「缺 index 用循环下标 i」并加测。
+- **`index` 为负数**：本地 `as_u64` 拿不到 → 0（上游 `*tc.Index` 可为负，`giveHeld` 排序会把负 index 排前面）。实际上游不会发负 index，不改。
+- **`tool_calls` 是空数组 `[]`**：不 `end()`（`if !tcs.is_empty()`），与上游 `len(c.Delta.ToolCalls) > 0` 一致。
+
+**与最近几节的接续**：§4.311 思考块 + `MdCode`（§4.317 补测）；§4.313 流式 `extra_content.google.thought`；§4.314 流式 typed parts 数组；§4.315 非流式 typed parts 数组；§4.316 流式 `finish()` 断流补 final；§4.318 流式 tool_calls 同 index 新 id 开新调用。下一节候选：
+
+1. §4.313.8 极角补测：被标块为开标签前缀 `<thi` + `extra_content.google.thought:true` → `text_as(as_thought=true)` 攒在 `lead` 提前 return（无帧）；流结束 `finish_reason` → `end()` 只看 `self.thought`（false）→ `emit_text("<thi")` 再 final STOP。以及「带 `<thought>` 开标签的 marked 块 + 未标闭标签块」的边界（旧测 L1777 已覆盖开标签+正文，极角未覆盖）。
+2. §4.314.8 小补测：数组 text + `extra_content.google.thought:true` → 走 `marked_thought`（无标签字 → 直接 emit_thought；带 `<thought>` 开标签 → `text_as(as_thought=true)` 走标签状态机发的思考帧）；空数组 `[]` → 无帧（`parts_text` → `Some(("",""))`，`content=Some("")`，`txt.is_empty()` 不发；marked 时 `marked_thought("")` 直接返回）。
+3. 跨块反引号 hold 的流式测试（chunk1 末尾一个反引号、chunk2 补全 `` ``` `` 开围栏；对应 §4.317.8 的取舍）。
+4. 上游 Devin 特例 / held 交错 / `signedID`+`googleSignature`（需要先评估是否引 `jsonWhole` 与 thought signature 设施，可能跨模块）。
+5. `chat.rs` `thinking_of` 顶层 `thinking` 数组的补测（`text_of` 已覆盖），或 `response_from_chat` 的 `parts` 顺序边界（空 text part 的「无思考无正文无调用」）。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
