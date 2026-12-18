@@ -5995,4 +5995,121 @@ mod tests {
             json!({"anyOf": {"type": "string"}})
         );
     }
+
+    // ---- §4.353：流尾收尾边界（只有思考不补空文本、[DONE] 空流也补 final、仅 usage 流不补、空 / null finish_reason 不结束流、攒着的思考尾巴） ----
+
+    #[test]
+    fn finish_after_only_thought_chunks_adds_a_final_frame_with_no_parts() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let (events, end) = frames(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"why\"}}]}\n\n",
+                "data: {\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "why"}])
+        );
+        assert_eq!(events[0]["candidates"][0]["index"], 0);
+        assert!(events[0]["candidates"][0].get("finishReason").is_none());
+        assert_eq!(end.len(), 1, "{end:?}");
+        assert_eq!(end[0]["candidates"][0]["content"]["role"], "model");
+        assert_eq!(end[0]["candidates"][0]["content"]["parts"], json!([]));
+        assert_eq!(end[0]["candidates"][0]["finishReason"], "STOP");
+        assert_eq!(end[0]["candidates"][0]["index"], 0);
+        assert_eq!(
+            end[0]["usageMetadata"],
+            json!({
+                "promptTokenCount": 3,
+                "candidatesTokenCount": 2,
+                "totalTokenCount": 5
+            })
+        );
+        assert_eq!(end[0]["modelVersion"], "gemini-2.5-flash");
+    }
+
+    #[test]
+    fn done_without_any_content_still_sends_a_final_frame_once() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let (events, end) = frames(
+            &mut enc,
+            concat!(
+                "data: [DONE]\n\n",
+                "data: [DONE]\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["candidates"][0]["content"]["role"], "model");
+        assert_eq!(events[0]["candidates"][0]["content"]["parts"], json!([]));
+        assert_eq!(events[0]["candidates"][0]["finishReason"], "STOP");
+        assert_eq!(events[0]["candidates"][0]["index"], 0);
+        assert_eq!(
+            events[0]["usageMetadata"],
+            json!({
+                "promptTokenCount": 0,
+                "candidatesTokenCount": 0,
+                "totalTokenCount": 0
+            })
+        );
+        assert_eq!(events[0]["modelVersion"], "gemini-2.5-flash");
+        assert!(end.is_empty(), "{end:?}");
+    }
+
+    #[test]
+    fn a_stream_that_only_reported_usage_gets_no_final_frame_from_finish() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let (events, end) = frames(
+            &mut enc,
+            "data: {\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n",
+        );
+        assert!(events.is_empty(), "{events:?}");
+        assert!(end.is_empty(), "{end:?}");
+    }
+
+    #[test]
+    fn an_empty_or_null_finish_reason_does_not_close_the_stream() {
+        for fr in [json!(""), json!(null)] {
+            let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+            let raw = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"Hi\"}},\"finish_reason\":{fr}}}]}}\n\n"
+            );
+            let (events, end) = frames(&mut enc, &raw);
+            assert_eq!(events.len(), 1, "{fr}: {events:?}");
+            assert_eq!(
+                events[0]["candidates"][0]["content"]["parts"],
+                json!([{"text": "Hi"}]),
+                "{fr}"
+            );
+            assert!(events[0]["candidates"][0].get("finishReason").is_none());
+            assert_eq!(end.len(), 1, "{fr}: {end:?}");
+            assert_eq!(end[0]["candidates"][0]["finishReason"], "STOP", "{fr}");
+            assert_eq!(end[0]["candidates"][0]["content"]["parts"], json!([]));
+        }
+    }
+
+    #[test]
+    fn finish_flushes_a_held_partial_close_tag_as_thought_then_adds_the_final_frame() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let (events, end) = frames(
+            &mut enc,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"<thought>abc</thou\"}}]}\n\n",
+        );
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "abc"}])
+        );
+        assert_eq!(end.len(), 2, "{end:?}");
+        assert_eq!(
+            end[0]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "</thou"}])
+        );
+        assert_eq!(end[0]["candidates"][0]["index"], 0);
+        assert_eq!(end[1]["candidates"][0]["finishReason"], "STOP");
+        assert_eq!(end[1]["candidates"][0]["content"]["parts"], json!([]));
+    }
 }
