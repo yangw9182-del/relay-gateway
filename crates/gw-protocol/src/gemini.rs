@@ -1,13 +1,12 @@
 //! Google Gemini generateContent ↔ OpenAI Chat（纯逻辑，无 IO）。
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use bytes::Bytes;
 use serde_json::{json, Map, Value};
 
 use crate::chat::{
-    args_object, first_choice, gemini_finish, make_id, text_of, thinking_of, tool_calls_of,
-    usage_num,
+    args_object, first_choice, gemini_finish, text_of, thinking_of, tool_calls_of, usage_num,
 };
 use crate::sse::{frame, SseEvent};
 use crate::StreamEncoder;
@@ -212,6 +211,54 @@ fn gemini_camel(body: &Value) -> Option<Value> {
     changed.then_some(v)
 }
 
+/// §4.336：没有 id 的 functionCall 拿确定性序号 id（上游 `parseGemini` L341–375 的
+/// `nextSynthID`）：`call_g_1`、`call_g_2`…… 先收集请求 `contents` 里所有显式出现过
+/// 的 id（functionCall.id 与 functionResponse.id），序号循环跳过它们。以前无 id 走
+/// `make_id`（带 `SystemTime::now()` 纳秒），同一段历史每翻译一次 id 就变一次，
+/// 上游提示词缓存的前缀和 agy-tui 续写都对不上（上游 #10257）。
+struct GeminiSynthId {
+    used: BTreeSet<String>,
+    seq: usize,
+}
+
+impl GeminiSynthId {
+    fn new(contents: &[Value]) -> Self {
+        let mut used = BTreeSet::new();
+        for item in contents {
+            if let Some(parts) = item.get("parts").and_then(Value::as_array) {
+                for p in parts {
+                    for key in [
+                        "functionCall",
+                        "function_call",
+                        "functionResponse",
+                        "function_response",
+                    ] {
+                        if let Some(id) = p
+                            .get(key)
+                            .and_then(|x| x.get("id"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            used.insert(id.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        Self { used, seq: 0 }
+    }
+
+    fn next(&mut self) -> String {
+        loop {
+            self.seq += 1;
+            let cand = format!("call_g_{}", self.seq);
+            if self.used.insert(cand.clone()) {
+                return cand;
+            }
+        }
+    }
+}
+
 /// Gemini `generateContent` 请求体 → OpenAI Chat 请求体。
 pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value, String> {
     // §4.335：上游 `parseGemini` 开头 `body = geminiCamel(body)`（mag_gemini.go
@@ -249,6 +296,8 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
     let mut pending_calls: BTreeMap<String, VecDeque<String>> = BTreeMap::new();
 
     if let Some(Value::Array(contents)) = src.get("contents") {
+        // §4.336：确定性序号 id（上游 `nextSynthID`，跳过 contents 里已显式出现的 id）。
+        let mut synth = GeminiSynthId::new(contents);
         for item in contents {
             let role_raw = item.get("role").and_then(Value::as_str).unwrap_or("user");
             let role = if role_raw == "model" {
@@ -408,13 +457,15 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
                     }
                 } else if let Some(fc) = p.get("functionCall").or_else(|| p.get("function_call")) {
                     let name = fc.get("name").and_then(Value::as_str).unwrap_or("");
-                    // §4.322：调用方显式给出的 id 原样保留，供后续 functionResponse 对上；无 id 仍走 make_id
+                    // §4.322：调用方显式给出的 id 原样保留，供后续 functionResponse 对上；
+                    // §4.336：没有 id 时取确定性的 `call_g_N`（上游 `nextSynthID`），同一段
+                    // 历史重放时逐字节一致（以前走 make_id 带时间戳，每次请求都变）。
                     let cid = fc
                         .get("id")
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string)
-                        .unwrap_or_else(|| make_id("call", name));
+                        .unwrap_or_else(|| synth.next());
                     pending_calls
                         .entry(name.to_string())
                         .or_default()
@@ -447,10 +498,11 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
                             }
                             id.to_string()
                         }
+                        // §4.336：没有可配对的调用（孤立结果）时同样取下一个 `call_g_N`。
                         None => pending_calls
                             .get_mut(name)
                             .and_then(|q| q.pop_front())
-                            .unwrap_or_else(|| make_id("call", name)),
+                            .unwrap_or_else(|| synth.next()),
                     };
                     // §4.323：Gemini CLI 把工具输出包成单键 {"output": ...} 或
                     // {"error": ...}，拆出内层（字符串原样，其余取 JSON 文本）；
@@ -4741,5 +4793,172 @@ mod tests {
             chat["tools"][0]["function"]["parameters"]["properties"]["user_id"],
             json!({"type": "string"})
         );
+    }
+
+    // ---- §4.336：无 id 调用的确定性序号 id（上游 nextSynthID） ----
+
+    #[test]
+    fn idless_calls_get_deterministic_ordinal_ids_across_turns() {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let prefix = json!([
+            {"role": "user", "parts": [{"text": "inspect shot.png"}]},
+            {"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"path": "shot.png"}}}]},
+            {"role": "user", "parts": [{"functionResponse": {
+                "name": "read_file",
+                "response": {"output": "ok"},
+                "parts": [{"inlineData": {"mimeType": "image/png", "data": png}}]
+            }}]},
+            {"role": "model", "parts": [
+                {"functionCall": {"name": "read_file", "args": {"path": "a.go"}}},
+                {"functionCall": {"name": "read_file", "args": {"path": "b.go"}}}
+            ]},
+            {"role": "user", "parts": [
+                {"functionResponse": {"name": "read_file", "response": {"output": "pkg a"}}},
+                {"functionResponse": {"name": "read_file", "response": {"output": "pkg b"}}}
+            ]}
+        ]);
+        let turn1_contents = prefix.as_array().unwrap().clone();
+        let mut turn2_contents = turn1_contents.clone();
+        turn2_contents.push(json!({"role": "model", "parts": [{"text": "looks good"}]}));
+        turn2_contents.push(json!({"role": "user", "parts": [{"text": "now check c.go"}]}));
+        let turn1 = request_to_chat(
+            &json!({"contents": turn1_contents.clone()}),
+            "gemini-2.5-flash",
+            false,
+        )
+        .unwrap();
+        let turn2 = request_to_chat(
+            &json!({"contents": turn2_contents}),
+            "gemini-2.5-flash",
+            false,
+        )
+        .unwrap();
+        let m1 = turn1["messages"].as_array().unwrap();
+        let m2 = turn2["messages"].as_array().unwrap();
+        assert!(m2.len() > m1.len(), "{turn2}");
+        for (i, a) in m1.iter().enumerate() {
+            assert_eq!(a, &m2[i], "prefix message {i} drifted:\n{a}\n{}", m2[i]);
+        }
+        let calls: Vec<&str> = m1
+            .iter()
+            .filter_map(|m| m.get("tool_calls").and_then(Value::as_array))
+            .flatten()
+            .map(|c| c["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(calls, vec!["call_g_1", "call_g_2", "call_g_3"]);
+        let results: Vec<&str> = m1
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| m["tool_call_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(results, vec!["call_g_1", "call_g_2", "call_g_3"]);
+        // 工具返回图片的合成 user 消息里前缀也带确定性 id
+        let image_user = m1
+            .iter()
+            .filter(|m| m["role"] == "user")
+            .find(|m| m["content"].is_array())
+            .expect("image follow-up user message");
+        assert_eq!(
+            image_user["content"][0]["text"],
+            "[From the result of read_file (tool call call_g_1):]"
+        );
+        // 独立再翻译一次 turn1：id 不随调用时刻变化
+        let again = request_to_chat(
+            &json!({"contents": turn1_contents}),
+            "gemini-2.5-flash",
+            false,
+        )
+        .unwrap();
+        assert_eq!(again, turn1);
+    }
+
+    #[test]
+    fn idless_call_ids_skip_explicit_collisions() {
+        let req = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "go"}]},
+                {"role": "model", "parts": [
+                    {"functionCall": {"name": "a", "args": {}}},
+                    {"functionCall": {"id": "call_g_1", "name": "b", "args": {}}},
+                    {"functionCall": {"name": "c", "args": {}}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"name": "a", "response": {"ok": true}}},
+                    {"functionResponse": {"id": "call_g_1", "name": "b", "response": {"ok": true}}},
+                    {"functionResponse": {"name": "c", "response": {"ok": true}}},
+                    {"functionResponse": {"id": "call_g_3", "name": "d", "response": {"ok": true}}}
+                ]}
+            ]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        let calls: Vec<String> = chat["messages"][1]["tool_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                format!(
+                    "{}={}",
+                    c["function"]["name"].as_str().unwrap(),
+                    c["id"].as_str().unwrap()
+                )
+            })
+            .collect();
+        // call_g_1 与 call_g_3 已显式出现在 contents 里，两个无 id 调用只能拿 call_g_2 / call_g_4
+        assert_eq!(calls, vec!["a=call_g_2", "b=call_g_1", "c=call_g_4"]);
+        let results: Vec<String> = chat["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .enumerate()
+            .map(|(i, m)| {
+                format!(
+                    "{}={}",
+                    ["a", "b", "c", "d"][i],
+                    m["tool_call_id"].as_str().unwrap()
+                )
+            })
+            .collect();
+        assert_eq!(
+            results,
+            vec!["a=call_g_2", "b=call_g_1", "c=call_g_4", "d=call_g_3"]
+        );
+    }
+
+    #[test]
+    fn explicit_ids_do_not_consume_ordinals_and_orphan_responses_get_the_next_one() {
+        let req = json!({
+            "contents": [
+                {"role": "model", "parts": [
+                    {"functionCall": {"id": "c1", "name": "f", "args": {}}},
+                    {"functionCall": {"name": "f", "args": {}}},
+                    {"functionCall": {"name": "f", "args": {}}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"id": "c1", "name": "f", "response": {"n": 0}}},
+                    {"functionResponse": {"name": "f", "response": {"n": 1}}},
+                    {"functionResponse": {"name": "f", "response": {"n": 2}}},
+                    {"functionResponse": {"name": "nope", "response": {"n": 9}}}
+                ]}
+            ]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        let ids: Vec<&str> = chat["messages"][0]["tool_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["c1", "call_g_1", "call_g_2"]);
+        let tool_ids: Vec<&str> = chat["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| m["tool_call_id"].as_str().unwrap())
+            .collect();
+        // 显式 c1 不占序号；显式 id 的响应先从同名的待配对队列里摘掉 c1，两个
+        // 无 id 的响应按 FIFO 拿 call_g_1 / call_g_2；孤立结果拿下一个序号 call_g_3
+        assert_eq!(tool_ids, vec!["c1", "call_g_1", "call_g_2", "call_g_3"]);
     }
 }
