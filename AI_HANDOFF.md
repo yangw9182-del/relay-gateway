@@ -51588,6 +51588,76 @@ if let Some(desc) = d.get("description") {
 4. **未移植**（同 §4.331.8 … §4.352.8）：上游无 completions 文件，无对照。
 5. **接续候选**：(a) `gemini.rs` 流式 `finish()` 在无 `finish_reason` / 无 `[DONE]` 流尾的 `end` 帧 `content.parts`（lead 尾巴、只有思考不补空文本）与 `index: 0` 断言（既有 L3053 只测 `totalTokenCount` 与 `modelVersion`）；(b) `responses.rs` `response.created` 的 `id`（`resp_` 前缀）与 `model` 形状；(c) `chat.rs` `tool_pairs_out` 的 interrupted 文案 `[The result of this tool call is unavailable: the turn was interrupted.]` 与重复回答不丢（L5529 / L5545 已部分锁定）；(d) `anthropic.rs` 纯测试（可推文件）或继续巡查上游 yetone/magpie 新提交。
 
+### 4.353 Gemini 流尾收尾边界纯测试：只有思考不补空文本、`[DONE]` 空流也补 final、仅 usage 流不补、空/null finish_reason 不结束流、攒着的思考尾巴
+
+#### 4.353.1 本轮范围与依据
+
+§4.316 用 `finish_sends_a_final_frame_when_the_stream_ends_without_finish_reason_or_done`（L3053）等六个测试把 `GeminiStreamEncoder::finish()` 的主路径钉住了，但 `flush_final`（L1549–1589）的帧形状与 `on_event`（L1640–1815）的**不结束**边界还缺断言：
+
+- 既有 L3053 只断言了 `finishReason` / `totalTokenCount` / `modelVersion`，没有断言 `end` 帧的 `content.role == "model"`、`content.parts == []`、`index == 0`、`usageMetadata` 三键全貌，也没有覆盖「整条流只有被实时下发的 thought 增量」时 `finish()` 补出的 final 帧。
+- 既有 L3138 只测了「什么帧都没来过的空流」，没有测「只收到 `[DONE]`（之后再来任何块都被 `finished` 拦住、`finish()` 为空）」这一条。
+- 既有 L4118 `streamed_usage_without_cache_or_reasoning_is_unchanged` 用的是 `[DONE]` 触发 final，没有测「只带 usage、从不带 choices」的流 `finish()` **不补** final 帧（`on_event` 在 `let Some(choices) = v.get("choices")… else { return out; }` 之后才语 `if !out.is_empty() { self.sent = true; }`，所以 `sent` 仍为假）。
+- 既有 L5692 只测了合法 `finish_reason` 字符串；`finish_reason` 为空串或 `null` 时 `on_event` 里 `as_str()` 分支不进入（L1803–1809），流不结束，留给 `finish()` 补 final——这条没锁定。
+- 既有 L3106 测了流尾仍在 `<thought>` 块内且没有半截闭标签；没有测「半截闭标签 `</thou` 被 `lead` 攒着」时 `finish()` 先把它当思考吐出来、再补 final 两帧的顺序。
+
+本轮**只在 `mod tests` 末尾追加 5 个纯测试**，生产代码（L1–1835）一行不改，`gemini.rs` 纯测试数 5998 → 6115 行。
+
+#### 4.353.2 规则表（`GeminiStreamEncoder` + 既有 `frames(enc, raw) -> (events, end)` 辅助）
+
+| 测试 | 输入 | 断言 |
+|---|---|---|
+| 只有思考增量 | `delta.reasoning_content:"why"`，然后只带 `usage:{prompt_tokens:3,completion_tokens:2}` 的一帧 | `events.len()==1`：`parts == [{"thought":true,"text":"why"}]`、`index == 0`、无 `finishReason`；`end.len()==1`：`content.role == "model"`、`content.parts == []`（**不补空 text part**）、`finishReason == "STOP"`、`index == 0`、`usageMetadata == {promptTokenCount:3, candidatesTokenCount:2, totalTokenCount:5}`、`modelVersion == "gemini-2.5-flash"` |
+| 只收到 `[DONE]`（重复 `[DONE]` + 之后的迟到块） | `[DONE]`、`[DONE]`、`choices:[{delta:{content:"late"}}]` | `events.len()==1`（只发一次 final）：`role == "model"`、`parts == []`、`finishReason == "STOP"`、`index == 0`、`usageMetadata == {0,0,0}`、`modelVersion == "gemini-2.5-flash"`；`end` 为空（`finish()` 不再补）；迟到块被 `finished` 拦住 |
+| 只有 usage 的流 | `usage:{prompt_tokens:3,completion_tokens:2}` | `events` 为空、`end` 也为空：`sent` 未置真，`finish()` 不补 final 帧（纯 usage 流没有发过任何帧） |
+| `finish_reason` 为 `""` 或 `null` | `delta:{content:"Hi"}, finish_reason:""` / `finish_reason:null` | `events.len()==1`：`parts == [{"text":"Hi"}]`、无 `finishReason`；`end.len()==1`：`finishReason == "STOP"`、`parts == []`（流不在 on_event 里结束，由 finish 补） |
+| 攒着半截闭标签的思考块 | `delta.content:"<thought>abc</thou"` | `events.len()==1`：`parts == [{"thought":true,"text":"abc"}]`（合法闭标签部分已吐出的思考）；`end.len()==2`：`end[0]` 思考尾巴 `parts == [{"thought":true,"text":"</thou"}]`、`index == 0`；`end[1]` `finishReason == "STOP"`、`parts == []` |
+
+#### 4.353.3 契约与逐字节等价范围
+
+- **生产代码零改动**：只在 `mod tests` 末尾 L5999–6112 追加注释 + 5 个 `#[test]`，`gemini.rs` L1–5998 与 §4.353 逐字节一致；无相关输入逐字节等价。
+- **只锁定既有行为**：5 个测试在旧代码上直接通过（`#[test]` 第一次跑全绿，无修正）。
+- **复用既有辅助**：`frames`（L3026：`SseBuffer` + `on_event` → `events`；`enc.finish()` → `end`）、`GeminiStreamEncoder::new("gemini-2.5-flash")` 都已在测试区。
+- **与既有测试不重叠**：既有 L3053 / L3074 / L3089 / L3106 / L3118 / L3138 与 L4099 / L4125 保持原样，本轮只是把它们的断言缺口补全。
+
+#### 4.353.4 与上游的差异 / 说明
+
+- **`flush_final` 的帧口径**：`{candidates:[{content:{role:"model",parts:[…tools]},finishReason:gemini_finish(self.finish_reason, has_tools),index:0}],usageMetadata:{promptTokenCount, candidatesTokenCount: ct - reasoning, totalTokenCount: tt.max(pt+ct), …},modelVersion}`；只有思考的流 `parts` 为空数组（思考增量已经在 on_event 里逐帧发过，不在 final 里重发）；`gemini_finish(None, false)` = `"STOP"`。
+- **`[DONE]` 即收尾**：`on_event` 收到 `[DONE]` 先 `end()` 再 `flush_final()`，`out` 非空所以 `sent = true`，但 `finished` 在 `flush_final` 里已置真，之后的任何块早退、`finish()` 也早退——重复 `[DONE]` 与迟到内容都只产生一帧 final。
+- **仅 usage 流不补 final**：`on_event` 读到 usage 后会继续走 `choices`，没有 `choices` 就 `return out`（空），`sent` 仍为假，`finish()` 的 `self.sent || !out.is_empty() || !self.tools.is_empty()` 三条件都不成立，所以不补帧——与「空流不补」同一口径。
+- **空 / null `finish_reason` 不结束流**：`on_event` L1803 `and_then(Value::as_str)` 后还有 `if !fr.is_empty()`；空串或 null 既不 `end()` 也不 `flush_final()`，由 `finish()` 负责收尾（既有 L5692 覆盖的合法字符串仍照旧）。
+- **未移植**（同 §4.331.8 … §4.353.8）：上游聊天侧其它特性。
+
+#### 4.353.5 新增测试（5 个，`mod tests` L5999–6112）
+
+| 测试（L） | 输入 | 断言 |
+|---|---|---|
+| `finish_after_only_thought_chunks_adds_a_final_frame_with_no_parts`（L6002–6033） | 思考增量 + usage 帧 | events 1 帧（thought part、index 0、无 finishReason）+ end 1 帧（role model、parts []、STOP、index 0、usage 三键、modelVersion） |
+| `done_without_any_content_still_sends_a_final_frame_once`（L6035–6061） | 两个 `[DONE]` + 迟到 content 块 | events 1 帧（role model、parts []、STOP、index 0、usage 全零、modelVersion）；end 为空 |
+| `a_stream_that_only_reported_usage_gets_no_final_frame_from_finish`（L6063–6072） | 只带 usage 的流 | events 空、end 空 |
+| `an_empty_or_null_finish_reason_does_not_close_the_stream`（L6074–6093） | `finish_reason:""` 与 `finish_reason:null` 两轮 | 每轮 events 1 帧（text part、无 finishReason）、end 1 帧（STOP、parts []） |
+| `finish_flushes_a_held_partial_close_tag_as_thought_then_adds_the_final_frame`（L6095–6112） | `<thought>abc</thou` | events 1 帧（thought "abc"）；end 2 帧（end[0] 思考尾巴 "</thou"、index 0；end[1] STOP、parts []） |
+
+既有测试全部不改仍过；gw-protocol 603 → **608 passed**（+5）。
+
+#### 4.353.6 变更文件、门禁与提交
+
+- `crates/gw-protocol/src/gemini.rs`：§4.353 前 261294 B / 5998 行 → **266230 B / 6115 行 / 0 CR**，blob `7e4099ac15e7bf4b500ba7da547d9a34ac119336`。
+- 改动：仅 `mod tests` 末尾 L5999–6112（§4.353 注释 L5999、5 个测试依次 L6002 / L6035 / L6063 / L6074 / L6095、末 `}` L6115）；生产代码零改动。
+- 提交：`test(gemini): pin stream-tail finish and [DONE] boundary frames (§4.353)`，父 `6aeb10547f0a4debffc1409ba6e0ca7cc6147dd8`（bump 0.2.249），commit `2df1b36d12ad883c4f7c34ff0871daf6671d46c8`，tree `d5dbf89a3c2933d397f146a088dd140cf03b428c`（base_tree `877f130a0432ecde3e9ecd2abe6e365f4a51dd3a`）。
+- 门禁（`CARGO_INCREMENTAL=0`）：`rustfmt --edition 2021 crates/gw-protocol/src/gemini.rs` RC=0；`rustfmt --check` RC=0；`cargo test -p gw-protocol` **608 passed**（603 + 5）RC=0；`cargo check --workspace` RC=0（54.64s）；`cargo test --workspace` RC=0（gw-api 99 / gw-cli 4 / gw-core 34 / gw-protocol 608 / gw-runtime 146 / Doc-tests 0）；`cargo clippy -p gw-protocol --all-targets` RC=0（5 条既有 warning 全在 `chat.rs` L1648 / L1868 / L3737 / L3773 / L3815；gemini.rs 0 条）。
+
+#### 4.353.7 行号对照（`gemini.rs` §4.353 后：266230 B / 6115 行 / 0 CR）
+
+- L1352 `struct GeminiStreamEncoder`；L1537 `fn end`；L1549 `fn flush_final`（L1569–1578 usageMetadata；L1579–1587 帧）；L1640 `on_event`（L1645 `is_done` → `end` + `flush_final`；L1659–1679 error 分支；L1703 `choices` 缺失早退；L1803–1809 `finish_reason` 非空才收尾）；L1817 `fn finish`；L1838 `mod tests`；L3026 `fn frames`；L5999 §4.353 注释；L6002 / L6035 / L6063 / L6074 / L6095 五个测试；L6115 末 `}`。
+
+#### 4.353.8 已知取舍与接续
+
+1. **纯测试、零生产改动**：5 个测试在旧代码上直接通过，本轮不改 `gemini.rs` 生产部分。
+2. **只有思考的 final 帧 `parts: []`**：与 `response_from_chat` 的「只有思考不补空 text part」（L2052）一致；流式里思考已经在 on_event 逐个 `thought` part 发过，final 不重发。
+3. **仅 usage 流不补 final**：这是 `sent` 只在 `out` 非空时置真的现有口径，测试已锁定；若将来要像 `[DONE]` 那样给 usage 流补 final 属行为变更，另议。
+4. **未移植**（同 §4.331.8 … §4.353.8）：上游聊天侧其它特性。
+5. **接续候选**：(a) `responses.rs` `response.created` 的 `id`（`resp_` 前缀）与 `model` 形状、`response.in_progress` 是否缺（既有 L1460–1468 只有 created 带 `in_progress` 状态）；(b) `anthropic.rs` 纯测试（可推文件）；(c) `chat.rs` `tool_pairs_out` interrupted 文案与重复回答不丢（L5529 / L5545 已部分锁定）；(d) 继续巡查上游 yetone/magpie 新提交（近期 `d90ba57e19` live Responses 计数、`c027ec755f` kept Responses turn spool 逐事件读、`d422a7e09b` canned refusal 换成员、`2cdd48b07e`/`56be849508` think-off floor 与 output_config.effort——均为网关路由/性能/过滤线，非本内核协议翻译范围；`d90ba57e19` / `c027ec755f` 属性能/spool，当前本地无对应结构）。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
