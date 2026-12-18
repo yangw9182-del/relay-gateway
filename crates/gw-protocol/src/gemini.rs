@@ -2240,4 +2240,147 @@ mod tests {
         assert!(events.is_empty(), "{events:?}");
         assert!(end.is_empty(), "{end:?}");
     }
+
+    // ---- §4.317：MdCode 围栏块 / 行首缩进 / 行尾清 span / 尾部 hold 补测（§4.311 欠账，与上游 mdCode.find 逐行等价） ----
+
+    #[test]
+    fn a_fenced_block_hides_a_close_tag_in_a_whole_reply() {
+        // 围栏块里的 `</thought>` 是示例，真闭标签在围栏之后。
+        let (thought, rest) =
+            split_leading_thought("<thought>```\n</thought>\n```</thought>answer").unwrap();
+        assert_eq!(thought, "```\n</thought>\n```");
+        assert_eq!(rest, "answer");
+
+        let chat = json!({
+            "model": "gemini-2.5-flash",
+            "choices": [{"message": {
+                "role": "assistant",
+                "content": "<thought>```\n</thought>\n```</thought>answer"
+            }, "finish_reason": "stop"}]
+        });
+        let res = response_from_chat(&chat, "gemini-2.5-flash");
+        assert_eq!(
+            res["candidates"][0]["content"]["parts"],
+            json!([
+                {"thought": true, "text": "```\n</thought>\n```"},
+                {"text": "answer"}
+            ])
+        );
+    }
+
+    #[test]
+    fn a_streamed_fenced_block_hides_a_close_tag_across_chunks() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"<thought>```\\n\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"use </thought>\\n\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"```\\nstill </thought>answer\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 5, "{events:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "```\n"}])
+        );
+        assert_eq!(
+            events[1]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "use </thought>\n"}])
+        );
+        assert_eq!(
+            events[2]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "```\nstill "}])
+        );
+        assert_eq!(
+            events[3]["candidates"][0]["content"]["parts"],
+            json!([{"text": "answer"}])
+        );
+        assert_eq!(events[4]["candidates"][0]["finishReason"], "STOP");
+    }
+
+    #[test]
+    fn a_line_start_backtick_fence_closes_only_at_a_line_start() {
+        let close = "</thought>";
+        let mut code = MdCode::default();
+        // 开围栏（后面紧跟换行，不 hold）。
+        assert_eq!(code.find("```\n", close, false), (None, 0));
+        // 围栏里的闭标签不算。
+        assert_eq!(code.find("x </thought>\n", close, false), (None, 0));
+        // 行中（mid=true）的反引号 run 不闭合围栏。
+        assert_eq!(code.find("x ```\n", close, false), (None, 0));
+        // 下一行行首的闭标签仍被围栏挡住。
+        assert_eq!(code.find("\n</thought>", close, true), (None, 0));
+        // 行首带空格的围栏行仍闭合（空白不置 mid）。
+        assert_eq!(code.find("\n  ```\n", close, false), (None, 0));
+        // 闭合后闭标签可见。
+        assert_eq!(code.find("</thought>", close, true), (Some(0), 0));
+    }
+
+    #[test]
+    fn a_mid_line_backtick_run_opens_an_inline_span_not_a_fence() {
+        let close = "</thought>";
+        let mut code = MdCode::default();
+        // mid=true 时的 ``` 走行内 span 分支：到行尾就清掉，下一行闭标签可见。
+        assert_eq!(code.find("x ```\n", close, true), (None, 0));
+        assert_eq!(code.find("</thought>", close, true), (Some(0), 0));
+        // 行中开不了围栏：同一行往下读，下一行行首的闭标签照样找得到。
+        let mut code = MdCode::default();
+        assert_eq!(code.find("x ```\n</thought>", close, true), (Some(6), 0));
+    }
+
+    #[test]
+    fn an_inline_code_span_ends_with_its_line() {
+        // 未闭合的 span 到行尾就结束，下一行的闭标签是真闭标签（`foo\n` 是思考）。
+        let (thought, rest) = split_leading_thought("<thought>`foo\n</thought>answer").unwrap();
+        assert_eq!(thought, "`foo\n");
+        assert_eq!(rest, "answer");
+        // 直调：span 里的闭标签不算，行尾清掉后下一行可见。
+        let close = "</thought>";
+        let mut code = MdCode::default();
+        assert_eq!(code.find("`</thought>`\n", close, true), (None, 0));
+        assert_eq!(code.find("</thought>", close, true), (Some(0), 0));
+    }
+
+    #[test]
+    fn a_partial_close_tag_or_backtick_run_is_held_for_the_next_chunk() {
+        let close = "</thought>";
+        // !last：尾部的反引号 run 或闭标签前缀要留到下一块再判。
+        assert_eq!(MdCode::default().find("```", close, false), (None, 3));
+        assert_eq!(MdCode::default().find("x `", close, false), (None, 1));
+        assert_eq!(MdCode::default().find("x ``", close, false), (None, 2));
+        assert_eq!(MdCode::default().find("x </th", close, false), (None, 4));
+        assert_eq!(MdCode::default().find("x <", close, false), (None, 1));
+        // last=true 时不 hold：完整的闭标签直接找到，反引号与残缺的闭标签都不留。
+        assert_eq!(MdCode::default().find("x `", close, true), (None, 0));
+        assert_eq!(
+            MdCode::default().find("x </thought>tail", close, true),
+            (Some(2), 0)
+        );
+        assert_eq!(
+            MdCode::default().find("x </thought", close, true),
+            (None, 0)
+        );
+    }
+
+    #[test]
+    fn an_unclosed_fence_keeps_the_close_tag_as_part_of_the_thought() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"<thought>```\\n</thought>\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "```\n</thought>"}])
+        );
+        assert_eq!(events[1]["candidates"][0]["finishReason"], "STOP");
+    }
 }
