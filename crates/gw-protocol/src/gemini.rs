@@ -48,6 +48,80 @@ fn unwrap_function_response(r: &Value) -> String {
     }
 }
 
+/// §4.327：Gemini 的 OpenAPI 风味 schema → JSON Schema（上游 `jsonSchema`，mag_gemini.go L674–747）。
+///
+/// 只在出现这些键时改变；普通 JSON Schema 走一遍键序不变、逐字节输出相同：
+/// - `type` 字符串（或字符串数组里的字符串元素）转小写；
+/// - 丢掉 Gemini 自己的 `nullable` / `propertyOrdering` / `example`；
+/// - `default` / `const` / `enum` / `examples` 是数据，原样保留、不递归；
+/// - `properties` / `patternProperties` / `$defs` / `definitions` 的键是名字，
+///   只递归它们的值；其余键（`items` / `anyOf` / `additionalProperties` …）递归；
+/// - `nullable: true`：有字符串 `type`（且不是 `null`）就改成 `[type, "null"]`；
+///   没有 `type`（或为 null）而有 `anyOf` 数组就在末尾追加 `{"type": "null"}`。
+fn gemini_json_schema(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let nullable = map.get("nullable") == Some(&Value::Bool(true));
+            let mut out = Map::new();
+            for (k, val) in map {
+                match k.as_str() {
+                    "type" => {
+                        let norm = match val {
+                            Value::String(s) => Value::String(s.to_lowercase()),
+                            Value::Array(items) => Value::Array(
+                                items
+                                    .iter()
+                                    .map(|e| match e {
+                                        Value::String(s) => Value::String(s.to_lowercase()),
+                                        other => other.clone(),
+                                    })
+                                    .collect(),
+                            ),
+                            other => other.clone(),
+                        };
+                        out.insert(k.clone(), norm);
+                    }
+                    "nullable" | "propertyOrdering" | "example" => {}
+                    "default" | "const" | "enum" | "examples" => {
+                        out.insert(k.clone(), val.clone());
+                    }
+                    "properties" | "patternProperties" | "$defs" | "definitions" => {
+                        let schema = match val.as_object() {
+                            Some(named) => Value::Object(
+                                named
+                                    .iter()
+                                    .map(|(name, s)| (name.clone(), gemini_json_schema(s)))
+                                    .collect(),
+                            ),
+                            None => val.clone(),
+                        };
+                        out.insert(k.clone(), schema);
+                    }
+                    _ => {
+                        out.insert(k.clone(), gemini_json_schema(val));
+                    }
+                }
+            }
+            if nullable {
+                if let Some(Value::String(t)) = out.get("type") {
+                    if t != "null" {
+                        let t = t.clone();
+                        out.insert("type".into(), json!([t, "null"]));
+                    }
+                } else if matches!(out.get("type"), None | Some(Value::Null)) {
+                    if let Some(Value::Array(mut alts)) = out.get("anyOf").cloned() {
+                        alts.push(json!({"type": "null"}));
+                        out.insert("anyOf".into(), Value::Array(alts));
+                    }
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(gemini_json_schema).collect()),
+        other => other.clone(),
+    }
+}
+
 /// Gemini `generateContent` 请求体 → OpenAI Chat 请求体。
 pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value, String> {
     let Some(src) = body.as_object() else {
@@ -390,13 +464,24 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
             // 只要「JSON」而丢掉 schema，模型只能瞎猜字段名（magpie 的 `parseGemini`
             // 把两者一起收进 `Format`）。有 schema 就发 Chat 的 json_schema 形状，
             // 没有就仍是原来的 `{"type":"json_object"}`，一个字节不差。
-            match gc.get("responseSchema") {
-                Some(schema @ Value::Object(_)) => {
+            // §4.327：`responseJsonSchema` 优先于 `responseSchema`（上游
+            // `firstJSON(gc.ResponseJSONSchema, gc.ResponseSchema)`）；两者都按
+            // `gemini_json_schema` 规范成 JSON Schema 再发。都没有时仍是旧
+            // `{"type":"json_object"}`，一个字节不差。
+            let schema = gc
+                .get("responseJsonSchema")
+                .filter(|s| s.is_object())
+                .or_else(|| gc.get("responseSchema").filter(|s| s.is_object()));
+            match schema {
+                Some(schema) => {
                     out.insert(
                         "response_format".into(),
                         json!({
                             "type": "json_schema",
-                            "json_schema": {"name": "response", "schema": schema},
+                            "json_schema": {
+                                "name": "response",
+                                "schema": gemini_json_schema(schema),
+                            },
                         }),
                     );
                 }
@@ -420,12 +505,18 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
                     if let Some(desc) = d.get("description") {
                         f.insert("description".into(), desc.clone());
                     }
-                    f.insert(
-                        "parameters".into(),
-                        d.get("parameters")
-                            .cloned()
-                            .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
-                    );
+                    // §4.327：`parametersJsonSchema` 已是 JSON Schema，原样用
+                    // （上游 `parseGemini` L496–499 先取它）；否则把 Gemini 的
+                    // OpenAPI 风味 `parameters` 规范成 JSON Schema；两者都没有时
+                    // 保持原来的空对象。
+                    let params = if let Some(js) = d.get("parametersJsonSchema") {
+                        js.clone()
+                    } else if let Some(p) = d.get("parameters") {
+                        gemini_json_schema(p)
+                    } else {
+                        json!({"type": "object", "properties": {}})
+                    };
+                    f.insert("parameters".into(), params);
                     ct.push(json!({"type": "function", "function": Value::Object(f)}));
                 }
             }
@@ -3744,5 +3835,144 @@ mod tests {
             "Hi"
         );
         assert_eq!(events[1]["candidates"][0]["finishReason"], "STOP");
+    }
+
+    // ---- §4.327：Gemini OpenAPI 风味 schema → JSON Schema（tools / responseSchema） ----
+
+    #[test]
+    fn openapi_parameters_are_normalized_to_json_schema() {
+        let req = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [{
+                "name": "lookup",
+                "description": "find a record",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "mode": {"type": "STRING", "nullable": true, "propertyOrdering": ["a"], "example": "x"},
+                        "tags": {"type": "ARRAY", "items": {"type": "STRING"}}
+                    },
+                    "required": ["mode"],
+                    "propertyOrdering": ["mode", "tags"]
+                }
+            }]}]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(
+            chat["tools"][0]["function"]["parameters"],
+            json!({
+                "type": "object",
+                "properties": {
+                    "mode": {"type": ["string", "null"]},
+                    "tags": {"type": "array", "items": {"type": "string"}}
+                },
+                "required": ["mode"]
+            })
+        );
+    }
+
+    #[test]
+    fn parameters_json_schema_is_taken_as_already_json_schema() {
+        let req = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [{
+                "name": "lookup",
+                "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
+                "parametersJsonSchema": {"type": "string", "enum": ["a", "b"], "x-keep": true, "nullable": true}
+            }]}]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(
+            chat["tools"][0]["function"]["parameters"],
+            json!({"type": "string", "enum": ["a", "b"], "x-keep": true, "nullable": true})
+        );
+    }
+
+    #[test]
+    fn response_json_schema_takes_precedence_and_is_normalized() {
+        let req = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "responseJsonSchema": {
+                    "type": "OBJECT",
+                    "properties": {"a": {"type": "INTEGER", "nullable": true}},
+                    "required": ["a"]
+                },
+                "responseSchema": {"type": "string"}
+            }
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(
+            chat["response_format"],
+            json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "response",
+                    "schema": {
+                        "type": "object",
+                        "properties": {"a": {"type": ["integer", "null"]}},
+                        "required": ["a"]
+                    }
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn nullable_without_type_appends_a_null_anyof_branch_and_data_keywords_are_kept() {
+        let req = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "responseSchema": {
+                    "anyOf": [{"type": "STRING"}],
+                    "nullable": true,
+                    "default": {"type": "X", "nullable": true},
+                    "const": {"a": 1},
+                    "enum": [{"nullable": true}],
+                    "examples": [{"type": "Y"}],
+                    "$defs": {"n": {"type": "INTEGER"}},
+                    "patternProperties": {"^x": {"type": "BOOLEAN"}}
+                }
+            }
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(
+            chat["response_format"]["json_schema"]["schema"],
+            json!({
+                "anyOf": [{"type": "string"}, {"type": "null"}],
+                "default": {"type": "X", "nullable": true},
+                "const": {"a": 1},
+                "enum": [{"nullable": true}],
+                "examples": [{"type": "Y"}],
+                "$defs": {"n": {"type": "integer"}},
+                "patternProperties": {"^x": {"type": "boolean"}}
+            })
+        );
+    }
+
+    #[test]
+    fn plain_json_schema_parameters_are_byte_identical() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "q": {"type": "string", "description": "query"},
+                "n": {"type": "integer", "minimum": 1}
+            },
+            "required": ["q"],
+            "additionalProperties": false
+        });
+        let req = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [{"name": "find", "parameters": schema.clone()}]}]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        let got = &chat["tools"][0]["function"]["parameters"];
+        assert_eq!(got, &schema);
+        assert_eq!(
+            serde_json::to_string(got).unwrap(),
+            serde_json::to_string(&schema).unwrap()
+        );
     }
 }
