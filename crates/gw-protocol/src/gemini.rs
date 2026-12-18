@@ -484,6 +484,32 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
         }
     }
 
+    // §4.329：`toolConfig.functionCallingConfig.allowedFunctionNames`（上游
+    // `parseGemini` L466–477）只在 mode 为 ANY / VALIDATED 且名单非空时生效：
+    // 只保留名单里的 functionDeclarations（上游 L491–502）；ANY 且名单唯一、
+    // 过滤后也只剩这一个声明时 `tool_choice` 取 `name:<fn>`（上游 L508–516）。
+    let calling = body
+        .pointer("/toolConfig/functionCallingConfig")
+        .filter(|fc| fc.is_object());
+    let calling_mode = calling
+        .and_then(|fc| fc.get("mode"))
+        .and_then(Value::as_str)
+        .map(str::to_ascii_uppercase);
+    let allowed_names: Vec<String> = calling
+        .and_then(|fc| fc.get("allowedFunctionNames"))
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mode_limits = matches!(calling_mode.as_deref(), Some("ANY") | Some("VALIDATED"));
+    let allowed: Option<&[String]> =
+        (mode_limits && !allowed_names.is_empty()).then_some(&allowed_names);
+
+    let mut ct_names: Vec<String> = Vec::new();
     if let Some(Value::Array(tools)) = src.get("tools") {
         let mut ct = Vec::new();
         for t in tools {
@@ -492,6 +518,12 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
                     let Some(name) = d.get("name").and_then(Value::as_str) else {
                         continue;
                     };
+                    if let Some(allowed) = allowed {
+                        if !allowed.iter().any(|n| n == name) {
+                            continue;
+                        }
+                    }
+                    ct_names.push(name.to_string());
                     let mut f = Map::new();
                     f.insert("name".into(), json!(name));
                     if let Some(desc) = d.get("description") {
@@ -527,7 +559,20 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
                 out.insert("tool_choice".into(), json!("auto"));
             }
             "ANY" => {
-                out.insert("tool_choice".into(), json!("required"));
+                // §4.329：ANY 且名单里只有一个名字、过滤后也只剩这一个声明时
+                // 强制选它（上游 `"name:" + AllowedFunctionNames[0]`）；否则
+                // 仍是原来的 `required`。
+                let forced = allowed_names.len() == 1
+                    && ct_names.len() == 1
+                    && ct_names[0] == allowed_names[0];
+                if forced {
+                    out.insert(
+                        "tool_choice".into(),
+                        json!(format!("name:{}", allowed_names[0])),
+                    );
+                } else {
+                    out.insert("tool_choice".into(), json!("required"));
+                }
             }
             "NONE" => {
                 out.insert("tool_choice".into(), json!("none"));
@@ -4142,5 +4187,76 @@ mod tests {
         assert_eq!(msgs[0]["content"], "hello");
         assert_eq!(msgs[1]["role"], "user");
         assert_eq!(msgs[1]["content"], "hi");
+    }
+
+    // ---- §4.329：allowedFunctionNames 过滤与 ANY 的 name:<fn> 强制 ----
+
+    #[test]
+    fn allowed_function_names_filter_declarations_and_force_a_single_choice() {
+        let req = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [
+                {"name": "search", "parameters": {"type": "OBJECT"}},
+                {"name": "calc", "parameters": {"type": "OBJECT"}}
+            ]}],
+            "toolConfig": {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["calc"]}}
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        let tools = chat["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1, "{chat}");
+        assert_eq!(tools[0]["function"]["name"], "calc");
+        assert_eq!(chat["tool_choice"], "name:calc");
+    }
+
+    #[test]
+    fn two_allowed_names_keep_required() {
+        let req = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [{"name": "a"}, {"name": "b"}, {"name": "c"}]}],
+            "toolConfig": {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["a", "b"]}}
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        let names: Vec<&str> = chat["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["a", "b"]);
+        assert_eq!(chat["tool_choice"], "required");
+    }
+
+    #[test]
+    fn allowed_names_are_ignored_outside_any_and_validated() {
+        let auto = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [{"name": "a"}, {"name": "b"}]}],
+            "toolConfig": {"functionCallingConfig": {"mode": "AUTO", "allowedFunctionNames": ["a"]}}
+        });
+        let chat = request_to_chat(&auto, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(chat["tool_choice"], "auto");
+
+        let validated = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [{"name": "a"}, {"name": "b"}]}],
+            "toolConfig": {"functionCallingConfig": {"mode": "VALIDATED", "allowedFunctionNames": ["a"]}}
+        });
+        let chat = request_to_chat(&validated, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(chat["tools"][0]["function"]["name"], "a");
+        assert!(chat.get("tool_choice").is_none(), "{chat}");
+    }
+
+    #[test]
+    fn single_allowed_name_without_a_matching_declaration_falls_back_to_required() {
+        let req = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [{"name": "a"}, {"name": "b"}]}],
+            "toolConfig": {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["zzz"]}}
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert!(chat.get("tools").is_none(), "{chat}");
+        assert_eq!(chat["tool_choice"], "required");
     }
 }
