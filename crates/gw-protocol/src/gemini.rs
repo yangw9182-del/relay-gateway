@@ -79,16 +79,27 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
                 if let Some(t) = p.get("text").and_then(Value::as_str) {
                     content_parts.push(json!({"type": "text", "text": t}));
                 } else if let Some(inl) = p.get("inlineData").or_else(|| p.get("inline_data")) {
-                    let mt = inl
+                    // §4.312：内联字节只有 `image/*` 才是 Chat 上游能接的 image_url；
+                    // 音频、视频、PDF 等别的类型不能一律改标成图片（上游 `attachmentText`
+                    // 注释：「Inline data has no URL to show and must not be relabeled as an
+                    // image」），照 `buildChat` 的 "told of, not carried" 折成
+                    // `[attachment 类型]` 文字告知模型（内联数据没有 URL，不带 `: uri`）。
+                    // 缺 mimeType 仍按旧的 image/png 走 data URL；空串也照旧一个字节不变。
+                    let raw_mt = inl
                         .get("mimeType")
                         .or_else(|| inl.get("mime_type"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("image/png");
-                    let data = inl.get("data").and_then(Value::as_str).unwrap_or("");
-                    content_parts.push(json!({
-                        "type": "image_url",
-                        "image_url": {"url": format!("data:{mt};base64,{data}")}
-                    }));
+                        .and_then(Value::as_str);
+                    if let Some(mt) = raw_mt.filter(|s| !s.is_empty() && !s.starts_with("image/")) {
+                        content_parts
+                            .push(json!({"type": "text", "text": format!("[attachment {mt}]")}));
+                    } else {
+                        let mt = raw_mt.unwrap_or("image/png");
+                        let data = inl.get("data").and_then(Value::as_str).unwrap_or("");
+                        content_parts.push(json!({
+                            "type": "image_url",
+                            "image_url": {"url": format!("data:{mt};base64,{data}")}
+                        }));
+                    }
                 } else if let Some(fd) = p.get("fileData").or_else(|| p.get("file_data")) {
                     // §4.310：Gemini 的 fileData（fileUri 引用，不是内联字节）在 Chat
                     // 上游接不住：上游把 Gemini 文件引用折成 `[attachment 类型: uri]`
@@ -1538,5 +1549,68 @@ mod tests {
             events[1]["candidates"][0]["content"]["parts"],
             json!([{"text": "<thought>words</thought>Hi"}])
         );
+    }
+
+    // ---- §4.312：Gemini inlineData 非图片类型折成 `[attachment 类型]` 文字 ----
+
+    #[test]
+    fn an_audio_inline_part_is_told_of_as_an_attachment_not_an_image() {
+        let req = json!({
+            "contents": [{"role": "user", "parts": [
+                {"text": "listen"},
+                {"inlineData": {"mimeType": "audio/wav", "data": "UklGRg=="}}
+            ]}]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(
+            chat["messages"][0]["content"],
+            "listen[attachment audio/wav]"
+        );
+        assert!(!chat.to_string().contains("image_url"));
+    }
+
+    #[test]
+    fn a_pdf_inline_part_is_told_of_by_type_and_snake_case_inline_data_too() {
+        let req = json!({
+            "contents": [{"role": "user", "parts": [
+                {"inline_data": {"mime_type": "application/pdf", "data": "JVBERg=="}},
+                {"text": "summarize"}
+            ]}]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(
+            chat["messages"][0]["content"],
+            "[attachment application/pdf]summarize"
+        );
+    }
+
+    #[test]
+    fn an_inline_image_and_a_missing_mime_type_still_go_out_as_image_urls() {
+        let req = json!({
+            "contents": [{"role": "user", "parts": [
+                {"inlineData": {"mimeType": "image/png", "data": "iVBORw=="}},
+                {"inlineData": {"data": "AAAA"}}
+            ]}]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        let content = &chat["messages"][0]["content"];
+        assert_eq!(content[0]["type"], "image_url");
+        assert_eq!(
+            content[0]["image_url"]["url"],
+            "data:image/png;base64,iVBORw=="
+        );
+        assert_eq!(content[1]["type"], "image_url");
+        assert_eq!(content[1]["image_url"]["url"], "data:image/png;base64,AAAA");
+    }
+
+    #[test]
+    fn a_video_inline_part_without_data_still_names_its_type() {
+        let req = json!({
+            "contents": [{"role": "user", "parts": [
+                {"inlineData": {"mimeType": "video/mp4"}}
+            ]}]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["messages"][0]["content"], "[attachment video/mp4]");
     }
 }
