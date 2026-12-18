@@ -47803,6 +47803,279 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/gemini.rs    RC=0
 3. 流式 `tool_calls` 的正常路径补测：目前只有 §4.318 的新 id 分片、无 id 续接、多 index 排序；可补 `finish_reason:"tool_calls"` 的 STOP + 分片 arguments 拼成完整 JSON（已有 L2473 覆盖大部分）。
 4. 行为级候选：上游 `chatDecoder.decode` 的 `ch.Error` 错误事件（需定义 Gemini 错误帧）、`KStart`/首块 prompt usage（与 §4.316 final usage 口径冲突，暂不做）、usage 别名扩展（`usage_num` 别名表在 `chat.rs`，跨文件且 §4.3xx 已有记录）、或 `tool_calls` 的 held 交错 / Devin 特例 / `signedID`（上游 `mag_chat.go` L1779–1858 + `mag_call_id_marks.go`，跨模块且依赖 `toolCall` 的完整状态机，需单独立项）。
 
+### 4.320 Gemini 流式思考块补测：marked 块的 typed parts / 极角 `<thi` 收尾 / 跨块反引号 hold（§4.313 / §4.314 欠账，纯加测 6 个）
+
+#### 4.320.1 本轮范围与结论
+
+§4.313（流式 `delta.extra_content.google.thought == true` 的 marked 块走 `marked_thought`）、§4.314（流式 `delta.content` 是 typed parts 数组时走 `parts_text`）和 §4.311（`MdCode` 逐块读代码）各自落地时都只测了主干路径，交接时留了同一类欠账：
+
+- **marked + typed parts 数组** 的组合没有测：数组 text 无标签时 `marked_thought` 应整块发思考帧（上游 `markedThought` 的 `!tagged` 分支，L1630–1633）；数组里带 `<thought>` 开标签时应进思考块（`text_as(as_thought=true)`）；只含思考 part 的数组块和空数组 `[]` 应什么都不发。
+- **被标块的极角**：`<thi` 是 ` thinking` 的前缀，`text_as(as_thought=true)` 会把它攒在 `lead` 里等下一块；流就这么结束（`finish_reason` / `[DONE]` / `finish()`）时 `end()` 只看 `self.thought`（假）→ 应原样发成 **text** 帧（不是思考帧）。
+- **跨块反引号 hold**：一块以反引号结尾时 `MdCode::find` 把整段 run hold 进 `lead`（`!last` 时 `return (None, b.len() - j)`），下一块补全成 `` ``` `` 并在行首开围栏；§4.317 只直调 `find` 断言了 `keep` 数值，没有走完整的 `text_as` → `lead` 拼接 → `MdCode` 状态延续的流式路径。
+
+本轮**纯加测、零行为改动**：在 `crates/gw-protocol/src/gemini.rs` 的 `mod tests` 末尾（§4.319 末测之后、文件末尾 `}` L2835 之前，注释行 L2655）新增 6 个测试；非测试代码一行未改（`marked_thought` L722–739、`text_as` L743–810、`end` L814–824、`on_event` L861–997、`MdCode` L447–519 全部原样）。gw-protocol 505 → **511**（+6），其余套件数不变（gw-api 99 / gw-core 34 / gw-cli 4 / gw-runtime 146）。
+
+| 场景 | 之前 | 本轮新测 |
+|---|---|---|
+| marked 数组 text（无标签）、marked 数组 thinking part | 无测 | 新测 1（`a_marked_typed_parts_array_without_tags_is_thought`） |
+| marked 数组带 `<thought>` 开标签 + 数组里闭标签切思考 / 未标块闭标签只是正文 | 无测 | 新测 2（`a_marked_typed_parts_array_may_open_a_thought_tag`） |
+| marked `[]` / 未标 `[]` / 空 thinking part：都不发帧，后续字符串照常 | 无测 | 新测 3（`a_marked_empty_typed_parts_array_emits_nothing`） |
+| 被标块仅为开标签前缀 `<thi`，流结束 → `end()` 发 text `<thi` | 无测（旧测 L1857 只测了「等下一块补全」） | 新测 4（`a_marked_half_tag_at_the_start_ends_as_text_when_the_stream_stops`） |
+| chunk 末尾 `` ``` `` 被 hold → 换行补全，行首开围栏 → 围栏内闭标签不算 | 无测 | 新测 5（`a_backtick_run_split_across_chunks_opens_a_fence`） |
+| 反引号 run 逐块变长（`keep` 1 → 3）最后补成围栏，`MdCode` 状态跨块延续 | 无测 | 新测 6（`a_held_backtick_run_shrinks_until_the_fence_completes`） |
+
+**依据**：本地 `gemini.rs` L722–739（`marked_thought`）、L741–742（`text_as` 的 `as_thought` 注释：上游 `markedThought` 把 `KText` 事件改 `KThink` 的包装）、L743–810（`text_as`）、L812–824（`end` 注释与实现）、L861–997（`on_event`，§4.314 的 `parts_text` 分派在 L906–915，§4.313 的 `marked` 判读在 L923–939）、L447–519（`MdCode`）；上游 `mag_chat.go` L1478–1529 `text`、L1543–1590 `mdCode.find`、L1612–1640 `markedThought`（L1623 `tagged := d.thought || d.lead != ""`、L1624–1629 `strings.HasPrefix(lead, open) || strings.HasPrefix(open, lead)`、L1630–1633 `!tagged` → `emit(KThink)` 原样、L1634–1639 其余走 `d.text` 包一层把 `KText` 改 `KThink`）、L1642–1653 `end`（L1647–1650：`k := KText; if d.thought { k = KThink }`——**只看 `d.thought`，不看被标不改 `d.thought`**）；`mag_chattidy.go` L640–678 `partsText`。
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | 无代码改动：`marked_thought` / `text_as` / `end` / `on_event` / `MdCode` 一行未动；只在 `mod tests` 末尾加 6 个 `#[test]`（L2655–2835） |
+| 接线 | 无改动：`relay.rs`、`chat.rs` 及其它协议文件一行未动 |
+| 依赖 | 无新增（Cargo.toml / Cargo.lock 不动） |
+| 门禁 | `cargo check --workspace` RC=0（15.94s）；`cargo test --workspace` RC=0（gw-protocol 505 → **511**）；`rustfmt --edition 2021 --check crates/gw-protocol/src/gemini.rs` RC=0；`cargo clippy -p gw-protocol --all-targets` RC=0（gemini.rs 0 warning；chat.rs 5 条既存 warning 未动） |
+
+#### 4.320.2 契约一：marked 块走 `marked_thought` 的两个分支（数组 typed parts）
+
+`on_event` 在 L906–915 先把 `delta.content` 交给 `parts_text`（L391–425）：
+
+```rust
+let mut think = delta_thinking(delta).to_string();
+let raw_content = delta.get("content");
+let parts = raw_content.and_then(parts_text);
+let content: Option<&str> = match &parts {
+    Some((text, think_part)) => {
+        think.push_str(think_part);
+        Some(text.as_str())
+    }
+    None => raw_content.and_then(Value::as_str),
+};
+```
+
+数组在场时 `content` **一定是 `Some(text)`**（哪怕只含思考 part、text 为空串），随后：
+
+1. `think` 非空（L916–922）→ `emit_thought(&think)`（**直接发，不看 marked**）并 `if !self.thought && self.lead.is_empty() { self.past = true; }`；
+2. `marked` 为真（L925–930）→ `marked_thought(content)`；
+3. 未标（L935–938）→ `!txt.is_empty()` 才 `text(txt)`。
+
+`marked_thought(s)`（L722–739）的分支：
+
+```rust
+if s.is_empty() { return; }
+let mut tagged = self.thought || !self.lead.is_empty();
+if !tagged && !self.past {
+    let lead = trim_lead_space(s);
+    tagged = lead.is_empty()
+        || THOUGHT_TAGS.iter().any(|(open, _)| lead.starts_with(open) || open.starts_with(lead));
+}
+if !tagged {
+    self.emit_thought(s, out);   // 整块原样发思考，不经标签机
+    return;
+}
+self.text_as(s, out, true);      // 进标签机，as_thought=true 把正文帧改思考帧
+```
+
+三条与 `tagged` 判定相关的路径由新测 1–3 锁住：
+
+| 块 | 输入 | `marked_thought` 走向 | 发出的帧 |
+|---|---|---|---|
+| 新测 1 第 1 块 | marked，数组 text `"plain "` | `lead = "plain "` 不以任何 open 开头、也没有任何 open 以它开头 → `tagged=false` → `emit_thought("plain ")` | thought `"plain "` |
+| 新测 1 第 2 块 | marked，数组只含 `{"type":"thinking","thinking":"plan"}` | `parts_text` → `("","plan")`：`think` 非空先 `emit_thought("plan")` 且 `past=true`；`content=Some("")` → `marked_thought("")` 在 L723 直接 `return` | thought `"plan"` |
+| 新测 2 第 1 块 | marked，数组 text `"<thought>"` | `lead = "<thought>"` 以 open 开头 → `tagged=true` → `text_as(as_thought=true)`：`found = Some(("<thought>","</thought>"))`，`rest` 去掉开标签后为空 → `thought=true`、`thought_close="</thought>"`；思考块内 `s=""`、`find("")` → `(None, 0)`、`cut=0` → 直接 `return`（**不发帧**） | （无） |
+| 新测 2 第 2 块 | marked，数组 text `"inner </thought>tail"` | `tagged = self.thought`（真）→ `text_as(as_thought=true)`：`s = "" + "inner </thought>tail"`；`find` → `Some(6)`：`i>0` → `emit_thought("inner ")`；`thought=false; past=true; trim=true`；余下 `"tail"` 无前导 `\r\n` → `as_thought=true` → `emit_thought("tail")` | thought `"inner "`、thought `"tail"` |
+| 新测 2 第 3 块 | 未标，字符串 `"</thought>answer"` | `text` → `text_as(as_thought=false)`：`past` 已真，跳过标签机；`trim=true` 去掉前导 `\r\n`（没有）；`as_thought=false` → `emit_text("</thought>answer")`（闭标签已关，这里只是普通文字） | text `"</thought>answer"` |
+| 新测 3 第 1–3 块 | marked `[]`；未标 `[]`；未标 `[{"type":"thinking","thinking":""}]` | `parts_text` 全得 `("","")` → `content=Some("")`：marked 走 `marked_thought("")` 立即返回；未标走 `txt.is_empty()` 不发帧；thinking part 空串 `think` 为空也不发 | （无） |
+| 新测 3 第 4 块 | 未标，字符串 `"Hi"` | `text_as(as_thought=false)`：`lead="Hi"` 不是任何 open 的前缀、也不以任何 open 开头 → `past=true` → `emit_text("Hi")` | text `"Hi"` |
+
+要点：**数组里的 thinking part 不吃 marked**——它在 `parts_text` 阶段就并进 `think` 直接 `emit_thought`（上游 decode L1729–1739 同口径：`t` 先读、`ExtraContent.Google.Thought` 只决定 `content` 走 `markedThought` 还是 `text`），所以新测 1 第 2 块得到 thought `"plan"` 而不是被 `content=Some("")` 吞掉或错发 text。新测 1 共 3 帧（thought `"plain "`、thought `"plan"`、final `STOP`），新测 2 共 4 帧（thought `"inner "`、thought `"tail"`、text `"</thought>answer"`、final `STOP`），新测 3 共 2 帧（text `"Hi"`、final `STOP`），三个测试的 `end`（`finish()` 补帧）都为空。
+
+#### 4.320.3 契约二：极角 `<thi` 被标块 + 流结束 `end()` 的归属
+
+新测 4 的事件：marked 字符串 `"<thi"` → `finish_reason:"stop"` → `[DONE]`。
+
+- `marked_thought("<thi")`：`thought=false`、`lead=""` → `tagged=false`；`!past` → `lead = trim_lead_space("<thi") = "<thi"`；`"<thinking>".starts_with("<thi")` 为真 → `tagged=true` → `text_as("<thi", out, /*as_thought=*/true)`。
+- `text_as` 开头（L745–753）：`!past && !thought` → `lead = "<thi"`；`lead.len()=4 < "<thinking>".len()=10 && "<thinking>".starts_with("<thi")` → **提前 `return`**（hold，等下一块看是不是完整开标签）。这一块不发帧。
+- 下一块带 `finish_reason:"stop"`（delta 为空）：L985–990 → `self.end(&mut out)` → `flush_final(&mut out)`。
+- `end()`（L814–824）：`lead` 非空 → `take` 走 `"<thi"`；`if self.thought` → **假**（`text_as` 的 `as_thought` 是本次调用的参数，不落状态；`self.thought` 只有认出完整开标签才置真）→ `emit_text("<thi")`。
+- `flush_final`：`finished=true`、`has_tools=false`、`gemini_finish(Some("stop"), false)` = `"STOP"`。
+
+得到 2 帧：`{"text":"<thi"}` 与 final `finishReason:"STOP"`。与上游一致：`markedThought` 把 `KText` 改 `KThink` 只发生在**当次 `d.text` 的包装回调里**（L1634–1639），`d.thought` 仍是假；`decode` 的 `FinishReason` 分支 `d.end(emit)`（L1643–1653）按 `d.thought` 选 `KText`/`KThink` → `KText`。也就是说**被标的残缺开标签在流尾回到正文**，不是思考。旧的 §4.313 测 `a_marked_half_tag_at_the_start_waits_for_the_next_chunk`（L1857 附近）只测了「`<thi` 后下一块补全 `nk>secret</thinking>Hi` → 正常 3 帧」，没覆盖流就此结束的极角；新测 4 补上。
+
+#### 4.320.4 契约三：跨块反引号 hold（`keep` 1 → 3，行首补成围栏）
+
+`text_as` 的思考块里（L774–794）：
+
+```rust
+s = format!("{}{}", self.lead, s);   // 上一块 hold 的尾巴 + 本块
+self.lead.clear();
+let (at, keep) = self.code.find(&s, close, false);
+if let Some(i) = at { ... } else {
+    let cut = s.len() - keep;
+    if cut > 0 { self.emit_thought(&s[..cut], out); }
+    self.lead = s[cut..].to_string();
+    return;
+}
+```
+
+`MdCode::find` 在 `!last` 且反引号 run 一直到块尾时 `return (None, b.len() - j)`——**整段 run（连它前面的字符一起留在 `lead` 里，`cut = s.len() - keep`）**。状态机 `code` 是 `GeminiStreamEncoder` 的字段（跨块延续），所以 run 在后续块里补长时状态一直跟着走。
+
+新测 6 `a_held_backtick_run_shrinks_until_the_fence_completes`（6 个事件）：
+
+| 块 | delta.content | `s = lead + content` | `find` 结果 | 发出 | 之后 `lead` / `code` |
+|---|---|---|---|---|---|
+| 1 | `"<thought>`"` | 开标签被 `text_as` 吃掉，思考块 `s = "" + "`"` | `(None, 1)`（run 到块尾） | 无（`cut = 1 - 1 = 0`） | `lead="`"`；`fence=0, span=0, mid=false` |
+| 2 | `"``"` | `"```"`（1 + 2） | `(None, 3)`（run 到块尾，`n=3` 的判定因 hold 提前 return 还没发生） | 无（`cut = 3 - 3 = 0`） | `lead="```"`；`code` 仍未动 |
+| 3 | `"\n</thought>done"` | `"```\n</thought>done"` | `(None, 0)`：`j=0` run `n=3`，`!mid && n>=3` → `fence=3`，`mid=true`，`j=3`；`\n` → `span=0, mid=false`，`j=4`；`<` 时 `fence>0` 跳过；扫完 | thought `"```\n</thought>done"`（`cut = len`） | `lead=""`；`fence=3` |
+| 4 | `"answer"` | `"answer"` | `(None, 0)`（`fence=3` 内无闭标签） | thought `"answer"` | `lead=""`；`fence=3` 仍在 |
+| 5 | `finish_reason:"stop"` | — | — | final `STOP`（`end()`：`lead` 空，不发帧） | `finished=true` |
+| 6 | `[DONE]` | — | — | —（`finished` 守卫） | — |
+
+共 3 帧：thought `` "```\n</thought>done" ``、thought `"answer"`、final `STOP`；`end` 为空。关键点：第 3 块的 `` ``` `` 在**行首**（前一块以 `\n` 结尾让 `mid` 落回 false）且 `n >= 3` 才开 `fence=3`；如果第 2 块之后就在同一行接 `\n` 之外的字符（`mid` 会被置真），`` ``` `` 只会开行内 span 而不是围栏。第 3 块里的 `</thought>` 因此在围栏内，不算闭标签。
+
+新测 5 `a_backtick_run_split_across_chunks_opens_a_fence`（7 个事件，`<thought>` 整块 + `` ``` `` 装饰块 + 换行 + 围栏内文字 + 闭合围栏行 + finish + `[DONE]`）：
+
+| 块 | delta.content | 关键行为 | 发出 |
+|---|---|---|---|
+| 1 | `"<thought>"` | `lead="<thought>"` 认作开标签 → `thought=true`、`thought_close="</thought>"`；思考块 `s=""`、`find("")` = `(None, 0)`、`cut=0` → return | 无 |
+| 2 | `"```"` | `s="```"` → `(None, 3)` → `cut=0`、`lead="```"` | 无 |
+| 3 | `"\n"` | `s="```\n"`：`j=0` run `n=3` 行首 → `fence=3`、`mid=true`；`\n` → `mid=false`（`fence` 保持 3）；`find` 扫完 `(None, 0)` → `cut=4` → emit thought `"```\n"` | thought `` "```\n" `` |
+| 4 | `"use </thought>\nmore\n"` | `fence=3`：`<` 跳过不判闭标签；两个 `\n` 只做 `span=0, mid=false`；`(None, 0)` → 整块 emit | thought `"use </thought>\nmore\n"` |
+| 5 | `` "```\nanswer</thought>done" `` | `j=0` run `n=3`、`!mid && n>=fence` → `fence=0`；`mid=true`；`\n` → `mid=false`；`answer` → `mid=true`；`<` 时 `span==0 && fence==0` 且 `starts_with("</thought>")` → `Some(11)`：`i>0` → emit thought `"```\nanswer"`；`thought=false; past=true; trim=true`；余下 `"done"` → `as_thought=false` → emit text `"done"` | thought `` "```\nanswer" ``、text `"done"` |
+| 6 | `finish_reason:"stop"` | `end()`（`lead` 空）→ `flush_final` | final `STOP` |
+| 7 | `[DONE]` | `finished` 守卫 | — |
+
+共 5 帧，与断言一致。第 5 块开头的行首 `` ``` `` 是**闭合**围栏（`n >= fence`）——与 §4.317 新测 3 的 `find` 直调同一条规则（`a_line_start_backtick_fence_closes_only_at_a_line_start`），这里通过流式路径再走一遍。
+
+#### 4.320.5 上游对照（为什么只补测、零改动）
+
+| 上游（`mag_chat.go`） | 本地（`gemini.rs`） | 口径 |
+|---|---|---|
+| `markedThought` L1623 `tagged := d.thought \|\| d.lead != ""` | `marked_thought` L726 `let mut tagged = self.thought \|\| !self.lead.is_empty();` | 同 |
+| L1624–1629 `lead := TrimLeft(s, leadSpace)`；`tagged = lead == "" \|\| HasPrefix(lead, open) \|\| HasPrefix(open, lead)` | L728–733 `trim_lead_space(s)`；`lead.is_empty() \|\| THOUGHT_TAGS.any(open.starts_with(lead) \|\| lead.starts_with(open))` | 同（顺序无关） |
+| L1630–1633 `if !tagged { emit(KThink, s); return }` | L734–737 `emit_thought(s); return;` | 同（整块原样、不经标签机） |
+| L1634–1639 其余 `d.text` 包一层 `KText → KThink` | L738 `self.text_as(s, out, true)` | 同 |
+| `text` L1478–1529：开标签前缀 hold `lead`；`mdCode.find(rest, end, true)` 整段 | `text_as` L743–810（流式 `last=false`；整段走 `split_leading_thought`） | 同（§4.317 已逐行对照过） |
+| `mdCode.find` L1551–1553 `if k == len(s) && !last { return -1, len(s) - j }` | `find` L460–519 同分支 `return (None, b.len() - j)` | 同 |
+| `decode` L1714–1725 choice 锁定、L1729–1756 think / markedThought / text | `on_event` L885–939（§4.319 / §4.314 / §4.313） | 同 |
+| `end` L1647–1650 `k := KText; if d.thought { k = KThink }` | `end` L819–823 只看 `self.thought` | 同（`as_thought` 不落状态） |
+| `afterThought` L1596–1610（整段回复去前导思考块，`find(..., last=true)`） | `split_leading_thought` L522–537 + `response_from_chat` L541 起 | 同（§4.311 / §4.317 测过整段围栏） |
+
+结论：这 6 条都是既有行为，重读两端后确认 **无需移植任何新逻辑**，本轮不加代码、只加测试把组合路径钉住。
+
+#### 4.320.6 接入点与门禁 / 改动清单 / 推送记录
+
+```text
+gemini.rs（本轮只有 mod tests 末尾 6 个新测，+72 行含注释/空行）
+├─ marked_thought（L722–739）                 ← §4.313，未改
+├─ text_as（L743–810）← as_thought / hold      ← §4.311/§4.313，未改
+├─ end（L814–824）← 只看 self.thought          ← §4.311，未改
+├─ MdCode / find（L447–519）                   ← §4.311，未改
+├─ on_event（L861–997）← parts_text / marked   ← §4.314 / §4.313 / §4.319，未改
+└─ mod tests（L1020）
+   ├─ L1857 旧测：a_marked_half_tag_at_the_start_waits_for_the_next_chunk（等下一块补全）
+   ├─ L2233–2325 §4.316 六测（finish 补 final）
+   ├─ L2330–2468 §4.317 七测（MdCode 围栏等）
+   ├─ L2473–2568 §4.318 四测（同 index 新 id）
+   ├─ L2576/L2604/L2634 §4.319 三测（choice index 锁定）
+   └─ L2655 注释 + 新测 1–6（L2658 / L2685 / L2718 / L2744 / L2766 / L2805）
+```
+
+| 覆盖范围 | 状态 |
+|---|---|
+| marked 数组 text 无标签 → 整块思考；marked 数组 thinking part → 直接 emit_thought | 本轮覆盖（新测 1） |
+| marked 数组 `<thought>` 开标签进思考块；数组里闭标签切思考、余字仍思考 | 本轮覆盖（新测 2） |
+| 未标块字符串里已关的 `</thought>` 只是正文 | 本轮覆盖（新测 2 第 3 块） |
+| marked `[]` / 未标 `[]` / 空 thinking part：无帧；后续字符串照旧 | 本轮覆盖（新测 3） |
+| 被标 `<thi` 攒 `lead`；流结束 `end()` 发 text 而不是 thought | 本轮覆盖（新测 4） |
+| 跨块反引号 run：chunk 尾 hold、下一块补长到围栏、行首判定、围栏内闭标签不算 | 本轮覆盖（新测 5、6） |
+| 被标 `<thi` 后流**断流**（无 finish_reason / `[DONE]`，`finish()` 补帧） | 未单测：`finish()` 先 `end()` 再 `flush_final`，`end()` 同样看 `self.thought` → 结果与经 finish_reason 的路径相同（text `<thi` + final STOP），见 4.320.8 |
+| 行内 span 跨块的 hold（单反引号 `` ` `` 跨块闭合） | 未单测（§4.317 新测 6 直调了 `find`；流式跨块只测了三反引号围栏） |
+| CRLF 行尾的围栏闭合行 | 未单测（与上游同口径，见 §4.317.8） |
+
+```text
+cargo check --workspace                                            RC=0（15.94s）
+cargo test --workspace                                             RC=0
+  gw-protocol  511 passed  （505 → 511：+6）
+  gw-api        99 passed
+  gw-runtime   146 passed
+  gw-core       34 passed
+  gw-cli         4 passed
+cargo clippy -p gw-protocol --all-targets                          RC=0；gemini.rs 0 warning
+rustfmt --edition 2021 --check crates/gw-protocol/src/gemini.rs    RC=0
+```
+
+新增测试（`crates/gw-protocol/src/gemini.rs`，`mod tests` 末尾，§4.319 末测 `a_numeric_string_index_locks_like_the_number` 之后；注释行 L2655 `// ---- §4.320：marked 块用 typed parts / 极角 \`<thi\` 收尾 / 跨块反引号 hold（§4.313 / §4.314 欠账，纯加测 6 个） ----`）：
+
+| # | 测试（`fn` 行） | 输入（SSE `data:` 块） | 断言要点 |
+|---|---|---|---|
+| 1 | `a_marked_typed_parts_array_without_tags_is_thought`（L2658） | marked 数组 text `"plain "`；marked 数组 thinking `"plan"`；finish stop；`[DONE]` | 3 帧：thought `"plain "`、thought `"plan"`、`STOP`；`end` 空 |
+| 2 | `a_marked_typed_parts_array_may_open_a_thought_tag`（L2685） | marked 数组 `<thought>`；marked 数组 `"inner </thought>tail"`；未标字符串 `"</thought>answer"`；finish stop | 4 帧：thought `"inner "`、thought `"tail"`、text `"</thought>answer"`、`STOP`（第 1 块不发帧） |
+| 3 | `a_marked_empty_typed_parts_array_emits_nothing`（L2718） | marked `[]`；未标 `[]`；未标 thinking `""`；未标字符串 `"Hi"`；finish stop | 2 帧：text `"Hi"`、`STOP`；`end` 空 |
+| 4 | `a_marked_half_tag_at_the_start_ends_as_text_when_the_stream_stops`（L2744） | marked 字符串 `"<thi"`；finish stop；`[DONE]` | 2 帧：text `"<thi"`、`STOP`；`end` 空 |
+| 5 | `a_backtick_run_split_across_chunks_opens_a_fence`（L2766） | `<thought>`；`` ``` ``；`"\n"`；`"use </thought>\nmore\n"`；`` "```\nanswer</thought>done" ``；finish stop；`[DONE]` | 5 帧：thought `` "```\n" ``、thought `"use </thought>\nmore\n"`、thought `` "```\nanswer" ``、text `"done"`、`STOP` |
+| 6 | `a_held_backtick_run_shrinks_until_the_fence_completes`（L2805） | `"<thought>\`"`；`` "``" ``；`"\n</thought>done"`；`"answer"`；finish stop；`[DONE]` | 3 帧：thought `` "```\n</thought>done" ``、thought `"answer"`、`STOP`；`end` 空 |
+
+改动文件：
+
+| 文件 | 改动 |
+|---|---|
+| `crates/gw-protocol/src/gemini.rs` | 110325 B / 2654 行 → **119725 B / 2835 行（split 2836）/ 0 CR**：只加 `mod tests` 末尾注释行 + 6 个测试（L2655–2835，+72 行 / +9400 B）；非测试代码 0 行改动 |
+| 其它文件 | 无（`relay.rs`、`chat.rs`、`responses.rs`、`anthropic.rs`、`completions.rs`、`sse.rs`、`Cargo.toml` 一行未动） |
+
+推送记录（spec1103.json，PUSH_RC=0）：
+
+| 项 | 值 |
+|---|---|
+| tip | `01e62f51c917fbc56905d2233f380985461c53f3`（bump 0.2.216） |
+| base_tree | `3a6d43c4a1fa5753e1cb557726a060ee66544c8e` |
+| blob `crates/gw-protocol/src/gemini.rs` | `0c044769` 119725 B（json 159670 B） |
+| tree | `8e2b5bf2065c5f6a320dc7b7f4024520397d5f65` |
+| **code commit = MAIN** | **`a8f14252ff74bf7e810740a9cf4e8ab30c470bdc`** |
+
+#### 4.320.7 行号对照（§4.320 后 `gemini.rs`，119725 B / 2835 行 / 0 CR）
+
+| 函数 / 段 | 行 |
+|---|---|
+| `extract_gemini_system` | L15–23 |
+| `request_to_chat` | L26–301（inlineData L81–102 §4.312；fileData L103–125 §4.310） |
+| `thinking_effort` / `delta_thinking` | L316–337 / L342–351 |
+| `chat_choice_index`（§4.319） | L353–384 |
+| `parts_text`（§4.314） | L391–425 |
+| `THOUGHT_TAGS` / `trim_lead_space` | L430–434 / L438–440 |
+| `MdCode` 注释 L444–445 / 结构 L447–455 / impl L456 / `find` | L444–455 / L456 / L460–519 |
+| `split_leading_thought` | L522–537 |
+| `response_from_chat` | L541–623（`first_choice` L546） |
+| `GToolAcc` / `GeminiStreamEncoder` 字段 | L626–631（`id` L629）/ L634–662（`tools` L637、`sent` L658、`choice` L660–662） |
+| `impl GeminiStreamEncoder` / `new` | L664 / L665–683（`choice: None` L681） |
+| `emit_thought` / `emit_text` / `text` / `marked_thought` | L685 / L696 / L713 / L722–739 |
+| `text_as` / `end` / `flush_final` | L743–810 / L814–824 / L826–857 |
+| `impl StreamEncoder` / `on_event` / `finish` | L860 / L861–997 / L999–1017 |
+| `mod tests` / `stream_payloads` | L1020 / L1195 |
+| 旧测：§4.311 注释 L1476；§4.312 L1771；§4.313 L1834（`a_marked_half_tag_at_the_start_waits_for_the_next_chunk` 在 L1857 附近）；§4.314 L1929；§4.315 L2065 | — |
+| `frames` helper / §4.316 六测 / §4.317 七测 / §4.318 四测 / §4.319 三测 | L2208–2230 / L2233–2325 / L2330–2468 / L2473–2568 / L2576、L2604、L2634 |
+| §4.320 注释 + 新测 1–6 | L2655 / L2658 / L2685 / L2718 / L2744 / L2766 / L2805（文件末 `}` L2835） |
+
+#### 4.320.8 已知取舍与接续
+
+**不漂移的边界**：
+
+1. **零行为改动**：本轮只新增 `#[test]` 函数；`gemini.rs` 的 L1–2654 一个字节未动（§4.319 推送的 blob `a815c32f` 的字节全部保留，diff 只在末尾追加）。旧 505 测全过，新 6 测锁的是既有行为；无相关输入逐字节等价自然满足。
+2. **没有「顺手改」**：核对两端后 `marked_thought` / `text_as` / `end` / `MdCode` / `on_event` 与上游同口径，不改。
+
+**已知取舍 / 发现**：
+
+- **`as_thought` 不是状态**：新测 4 确认了被标块的极角 `<thi` 在流尾由 `end()` 发成 **text**（`self.thought` 假）。这是上游 `end` 的口径（只读 `d.thought`）；如果将来有人把 `end()` 改成「按最后一次 `as_thought` 发思考」，新测 4 会挂——同时也偏离上游。
+- **`end()` 不看 `as_thought` 的连带面**：被标块极角若来自 `marked_thought → text_as(as_thought=true)` 的 hold，走断流 `finish()` 路径也只 `end()` 再 `flush_final`（`finish()` L1009–1014 未改），结果与经 `finish_reason` 一致（text `<thi` + 补发 STOP）；这条没单测，属可选补测。
+- **空数组 `[]` 与空 thinking part 都不发帧**：`parts_text` 对 `[]` 返回 `Some(("",""))`（不是 `None`），所以 `content = Some("")`；未标时靠 `txt.is_empty()` 挡掉、marked 时靠 `marked_thought("")` 早退。两条不同的挡法都在新测 3 里，将来若改成 `content: Option<&str>` 只在非空时才 `Some`，新测 3 仍应通过（结果相同）。
+- **跨块 hold 的 `lead` 内容**：新测 6 锁的是流式结果（第 4 块 `"answer"` 作为第二帧 thought 单独发射），没有直调断言中间 `lead` 值；中间态由 §4.317 新测 6 的 `find` 直调覆盖（`"```"` → `(None, 3)`）。
+- **没有测「反引号 run 跨块出现在行中」**：`mid` 为真时 `` ``` `` 只开行内 span，跨块同样 hold，但 §4.317 新测 4 只直调了单块 `find`。可选补。
+- **`\r\n` 换行**：`MdCode::find` 只把 `\n` 当行重置（`\r` 走默认分支置 `mid=true`），与上游同口径，本轮不加测。
+
+**与最近几节的接续**：§4.311 思考标签块 + `MdCode`；§4.313 marked 块；§4.314 流式 typed parts；§4.315 非流式 typed parts；§4.316 `finish()` 断流补 final；§4.317 `MdCode` 补测；§4.318 同 index 新 id 开新调用；§4.319 choice index 锁定；§4.320 本轮补测。下一节候选：
+
+1. **行为级：流式 `tool_calls` 的 held 交错 / `jsonWhole` / Devin 特例 / `signedID`(googleSignature)**（上游 `mag_chat.go` L1779–1858；§4.318.8 已记录本地缺项）。风险：跨 `chat.rs`/签名模块（`mag_call_id_marks.go`），需要评估 jsonWhole 与 thought signature 的编码口径。
+2. **行为级：`ch.Error` 错误事件 → Gemini 错误帧**（上游 decode L1665–1668；本地流式无 error 帧口径，需先定义 Gemini `{"error":{...}}` 形状；其它编码器也没有，属跨文件设计）。
+3. **纯测**：被标 `<thi` + 断流 `finish()`（4.320.8 提到的可选补测）；跨块单反引号行内 span hold 的流式测；行中反引号 run 跨块 hold。
+4. **其它**：`response_from_chat` 的 `chatWhole` 类修补（`wholeCallIDs` / `wholeNameless` / `wholeTextCalls` / `openAIUsage`——多属 chat 侧 cross-cutting，先在 `chat.rs` / 上游 `mag_chattidy.go` L702–791、`mag_chat_call_ids.go` 评估）；`usage` 别名扩展（`usage_num` 在 `chat.rs`，跨文件）；Gemini `codeExecution` / `urlContext` / `googleSearch` tools 与 `thoughtSignature` 回传（上游 `mag_ir.go` L347 / L519，本地 `request_to_chat` 只认 `functionDeclarations`）。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
