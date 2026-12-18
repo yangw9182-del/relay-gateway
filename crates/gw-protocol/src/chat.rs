@@ -11036,4 +11036,183 @@ mod tests {
         assert!(!unfenced_reply(&mut reply, true));
         assert_eq!(serde_json::to_string(&reply).unwrap(), before);
     }
+
+    // ---- §4.362：nameless_calls_out / base64 输入归一 / structured_output 的剩余细边界 ----
+
+    #[test]
+    fn nameless_calls_out_treats_non_string_names_as_nameless_and_ignores_non_array_calls() {
+        // 名字是数字 / 对象（不是字符串）：与 null / 缺失同义，都算无名。
+        for name in [json!(7), json!({}), json!(true)] {
+            let mut p = json!({"messages": [
+                {"role": "assistant", "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": name, "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c1", "content": "done"}
+            ]});
+            assert!(nameless_calls_out(&mut p), "name {name}");
+            assert_eq!(p["messages"], json!([]), "name {name}");
+        }
+        // tool_calls 不是数组时 chat_calls 当空列表：不算无名，整条不动。
+        for calls in [json!("oops"), json!(7), json!({"id": "c1"}), json!(null)] {
+            let mut p = json!({"messages": [
+                {"role": "assistant", "content": "x", "tool_calls": calls},
+                {"role": "tool", "tool_call_id": "c1", "content": "done"}
+            ]});
+            let before = p.clone();
+            assert!(!nameless_calls_out(&mut p), "calls {calls}");
+            assert_eq!(p, before);
+        }
+    }
+
+    #[test]
+    fn nameless_calls_out_keeps_non_text_content_and_ignores_non_string_ids() {
+        // content 数组里是 image_url part：不算空，删掉无名调用后消息留下。
+        let mut p = json!({"messages": [
+            {"role": "assistant", "content": [{"type": "image_url", "image_url": {"url": "x"}}], "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "", "arguments": "{}"}}
+            ]}
+        ]});
+        assert!(nameless_calls_out(&mut p));
+        assert_eq!(
+            p["messages"],
+            json!([{"role": "assistant", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}])
+        );
+        // 无名调用的 id 不是字符串（数字 7）：收集表里没有它，此后 tool_call_id 不是字符串
+        // （解出来是空串）的工具消息也不在表里，都留着；只有 assistant 的调用被删。
+        let mut q = json!({"messages": [
+            {"role": "assistant", "tool_calls": [
+                {"id": 7, "type": "function", "function": {"name": 7, "arguments": "{}"}},
+                {"id": "c2", "type": "function", "function": {"name": "b", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": 7, "content": "num id"},
+            {"role": "tool", "tool_call_id": "c2", "content": "b done"}
+        ]});
+        assert!(nameless_calls_out(&mut q));
+        let msgs = q["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0]["tool_calls"].as_array().unwrap().len(), 1);
+        assert_eq!(msgs[0]["tool_calls"][0]["id"], json!("c2"));
+        assert_eq!(msgs[1]["tool_call_id"], json!(7));
+        assert_eq!(msgs[2]["tool_call_id"], json!("c2"));
+    }
+
+    #[test]
+    fn nameless_calls_out_scans_any_role_and_drops_every_result_of_a_duplicate_id() {
+        // 不按 role 过滤：user 消息上的 tool_calls 也会被查；内容非空时删调用留消息。
+        let mut p = json!({"messages": [
+            {"role": "user", "content": "hi", "tool_calls": [
+                {"id": "u1", "type": "function", "function": {"name": "", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "u1", "content": "gone"}
+        ]});
+        assert!(nameless_calls_out(&mut p));
+        assert_eq!(p["messages"], json!([{"role": "user", "content": "hi"}]));
+        // 两条无名调用共用同一个 id：两条都删，两条同 id 的工具结果也一起删。
+        let mut q = json!({"messages": [
+            {"role": "assistant", "content": "x", "tool_calls": [
+                {"id": "d1", "type": "function", "function": {"name": "", "arguments": "{}"}},
+                {"id": "d1", "type": "function", "function": {"name": "", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "d1", "content": "one"},
+            {"role": "tool", "tool_call_id": "d1", "content": "two"}
+        ]});
+        assert!(nameless_calls_out(&mut q));
+        assert_eq!(
+            q["messages"],
+            json!([{"role": "assistant", "content": "x"}])
+        );
+    }
+
+    #[test]
+    fn std_base64_inputs_skips_short_url_safe_anthropic_data_and_odd_urls() {
+        // Anthropic image source：data 太短（< 64 字符）不满足 odd_base64_holds，即使 URL 安全也不动。
+        let mut short = json!({"messages": [{"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "-_8="}}
+        ]}]});
+        let s0 = short.clone();
+        assert!(!std_base64_inputs(&mut short));
+        assert_eq!(short, s0);
+        // 63 个 URL 安全字符：还差一个到 64，不动；补成 64 才改写。
+        let u63 = "-".repeat(63);
+        assert_eq!(u63.len(), 63);
+        assert!(!odd_base64_holds(u63.as_bytes()));
+        let u64 = "-".repeat(64);
+        assert!(odd_base64_holds(u64.as_bytes()));
+        let mut p63 = json!({"messages": [{"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64", "data": u63}}
+        ]}]});
+        let p63_before = p63.clone();
+        assert!(!std_base64_inputs(&mut p63));
+        assert_eq!(p63, p63_before);
+        // image_url：不是 data: 开头 / 没有逗号 / 大写 DATA: 都不认。
+        for url in [
+            "https://example.com/a.png".to_string(),
+            format!("data:image/png;base64{}", u64),
+            format!("DATA:image/png;base64,{u64}"),
+            format!("data:image/png;base64,{u64},more"),
+        ] {
+            let mut q = json!({"messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": url}}
+            ]}]});
+            let before = q.clone();
+            assert!(!std_base64_inputs(&mut q), "{url}");
+            assert_eq!(q, before);
+        }
+        // 64 个标准字符（长度是 4 的倍数、没有 URL 安全字母）：不改。
+        let std64 = "ABCDABCDABCDABCDABCDABCDABCDABCDABCDABCDABCDABCDABCDABCDABCDABCD".to_string();
+        assert!(!odd_base64_holds(std64.as_bytes()));
+        assert_eq!(std_base64(&std64), None);
+    }
+
+    #[test]
+    fn structured_output_nested_null_extras_and_empty_description() {
+        // 嵌套 json_schema 为 null 时退回平铺字段，仍被规范成嵌套形状。
+        let mut null_nested = json!({"messages": [], "response_format": {
+            "type": "json_schema", "json_schema": null,
+            "name": "flat", "schema": {"type": "object"}
+        }});
+        assert!(structured_output(&mut null_nested));
+        assert_eq!(
+            null_nested["response_format"],
+            json!({"type": "json_schema", "json_schema": {
+                "name": "flat", "schema": {"type": "object"}
+            }})
+        );
+        // 嵌套里有额外键：不算已规范，重写成只含 name/description/schema/strict。
+        let mut extras = json!({"messages": [], "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "p", "schema": {"type": "object"}, "x_extra": 1}
+        }});
+        assert!(structured_output(&mut extras));
+        assert_eq!(
+            extras["response_format"],
+            json!({"type": "json_schema", "json_schema": {
+                "name": "p", "schema": {"type": "object"}
+            }})
+        );
+        // 外层平铺字段存在时同样重写：字段取自嵌套（平铺的忽略）。
+        let mut outer_flat = json!({"messages": [], "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "inner", "schema": {"type": "object"}},
+            "name": "outer", "description": "outer desc"
+        }});
+        assert!(structured_output(&mut outer_flat));
+        assert_eq!(
+            outer_flat["response_format"],
+            json!({"type": "json_schema", "json_schema": {
+                "name": "inner", "schema": {"type": "object"}
+            }})
+        );
+        // name 为 null 同缺失 → "response"；description 为空串保留；外层多余键不保留。
+        let mut n = json!({"messages": [], "response_format": {
+            "type": "json_schema", "name": null, "description": "", "schema": {"type": "object"}
+        }});
+        assert!(structured_output(&mut n));
+        assert_eq!(
+            n["response_format"],
+            json!({"type": "json_schema", "json_schema": {
+                "name": "response", "description": "", "schema": {"type": "object"}
+            }})
+        );
+    }
 }
