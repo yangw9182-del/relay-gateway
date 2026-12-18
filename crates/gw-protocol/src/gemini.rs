@@ -5415,4 +5415,198 @@ mod tests {
         assert_eq!(msgs[3]["tool_call_id"], "c1");
         assert_eq!(msgs[3]["content"], "done");
     }
+
+    // ---- §4.344：geminiCamel + request_to_chat 整请求端到端回归（纯测试，不改生产逻辑） ----
+
+    #[test]
+    fn a_fully_snake_case_request_matches_its_camel_case_twin() {
+        // 上游 `parseGemini` 先 `geminiCamel(body)` 再按 camelCase 解析；本地
+        // §4.335 同序。这里把一份全 snake_case 的请求（system_instruction /
+        // function_call / function_response / inline_data / generation_config /
+        // thinking_config / response_mime_type / response_schema / tools /
+        // tool_config）与手写的 camelCase 孪生请求各自过一遍 `request_to_chat`，
+        // 断言两边翻译结果完全相同、且每个字段都落在该落的地方。
+        let snake = json!({
+            "system_instruction": {"parts": [{"text": "Be brief."}]},
+            "contents": [
+                {"role": "user", "parts": [{"text": "read it"}]},
+                {"role": "model", "parts": [
+                    {"function_call": {"id": "c1", "name": "read_file", "args": {"user_id": 7}}}
+                ]},
+                {"role": "user", "parts": [
+                    {"function_response": {"id": "c1", "name": "read_file", "response": {"output": "done"}}}
+                ]},
+                {"role": "model", "parts": [
+                    {"inline_data": {"mime_type": "image/png", "data": "QUFB"}},
+                    {"text": "describe"}
+                ]},
+                {"role": "user", "parts": [{"text": "ok"}]}
+            ],
+            "generation_config": {
+                "temperature": 0.4,
+                "top_p": 0.9,
+                "max_output_tokens": 77,
+                "stop_sequences": ["END"],
+                "thinking_config": {"thinking_level": "high"},
+                "response_mime_type": "application/json; charset=utf-8",
+                "response_schema": {"type": "OBJECT", "properties": {"user_name": {"type": "STRING"}}}
+            },
+            "tools": [{"function_declarations": [{
+                "name": "read_file",
+                "description": "read",
+                "parameters": {"type": "OBJECT", "properties": {"user_id": {"type": "INTEGER"}}}
+            }]}],
+            "tool_config": {"function_calling_config": {
+                "mode": "ANY",
+                "allowed_function_names": ["read_file"]
+            }}
+        });
+        let camel = json!({
+            "systemInstruction": {"parts": [{"text": "Be brief."}]},
+            "contents": [
+                {"role": "user", "parts": [{"text": "read it"}]},
+                {"role": "model", "parts": [
+                    {"functionCall": {"id": "c1", "name": "read_file", "args": {"user_id": 7}}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"id": "c1", "name": "read_file", "response": {"output": "done"}}}
+                ]},
+                {"role": "model", "parts": [
+                    {"inlineData": {"mimeType": "image/png", "data": "QUFB"}},
+                    {"text": "describe"}
+                ]},
+                {"role": "user", "parts": [{"text": "ok"}]}
+            ],
+            "generationConfig": {
+                "temperature": 0.4,
+                "topP": 0.9,
+                "maxOutputTokens": 77,
+                "stopSequences": ["END"],
+                "thinkingConfig": {"thinkingLevel": "high"},
+                "responseMimeType": "application/json; charset=utf-8",
+                "responseSchema": {"type": "OBJECT", "properties": {"user_name": {"type": "STRING"}}}
+            },
+            "tools": [{"functionDeclarations": [{
+                "name": "read_file",
+                "description": "read",
+                "parameters": {"type": "OBJECT", "properties": {"user_id": {"type": "INTEGER"}}}
+            }]}],
+            "toolConfig": {"functionCallingConfig": {
+                "mode": "ANY",
+                "allowedFunctionNames": ["read_file"]
+            }}
+        });
+        let from_snake = request_to_chat(&snake, "gemini-2.5-flash", false).unwrap();
+        let from_camel = request_to_chat(&camel, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(from_snake, from_camel, "{from_snake}");
+
+        let msgs = from_snake["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 6, "{from_snake}");
+        assert_eq!(msgs[0], json!({"role": "system", "content": "Be brief."}));
+        assert_eq!(msgs[1], json!({"role": "user", "content": "read it"}));
+        assert_eq!(msgs[2]["role"], "assistant");
+        assert!(msgs[2]["content"].is_null());
+        assert_eq!(
+            msgs[2]["tool_calls"],
+            json!([{
+                "id": "c1",
+                "type": "function",
+                "function": {"name": "read_file", "arguments": "{\"user_id\":7}"}
+            }])
+        );
+        assert_eq!(
+            msgs[3],
+            json!({"role": "tool", "tool_call_id": "c1", "content": "done"})
+        );
+        assert_eq!(msgs[4]["role"], "assistant");
+        assert_eq!(
+            msgs[4]["content"],
+            json!([
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUFB"}},
+                {"type": "text", "text": "describe"}
+            ])
+        );
+        assert_eq!(msgs[5], json!({"role": "user", "content": "ok"}));
+
+        assert_eq!(from_snake["temperature"], 0.4);
+        assert_eq!(from_snake["top_p"], 0.9);
+        assert_eq!(from_snake["max_tokens"], 77);
+        assert_eq!(from_snake["stop"], json!(["END"]));
+        assert_eq!(from_snake["reasoning_effort"], "high");
+        assert_eq!(
+            from_snake["response_format"],
+            json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "response",
+                    "schema": {
+                        "type": "object",
+                        "properties": {"user_name": {"type": "string"}}
+                    }
+                }
+            })
+        );
+        assert_eq!(
+            from_snake["tools"],
+            json!([{
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "read",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"user_id": {"type": "integer"}}
+                    }
+                }
+            }])
+        );
+        assert_eq!(from_snake["tool_choice"], "name:read_file");
+    }
+
+    #[test]
+    fn snake_to_camel_key_edge_shapes_and_gemini_camel_noop() {
+        assert_eq!(snake_to_camel_key("user_id"), "userId");
+        assert_eq!(snake_to_camel_key("a__b"), "aB");
+        assert_eq!(snake_to_camel_key("a_b_c"), "aBC");
+        assert_eq!(snake_to_camel_key("trailing_"), "trailing");
+        assert_eq!(snake_to_camel_key("_leading"), "Leading");
+        assert_eq!(snake_to_camel_key("max_"), "max");
+        assert_eq!(snake_to_camel_key("naïve_value"), "naïveValue");
+
+        // 一个带下划线的键都没有：`gemini_camel` 返回 None，调用方沿用原请求体。
+        let plain = json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]});
+        assert!(gemini_camel(&plain).is_none());
+
+        // own 键（args / response …）的值不递归：内层 user_id / nested_key 原样；
+        // 非 own 键 inlineData 的值递归：mime_type 改成 mimeType。
+        let out = gemini_camel(&json!({
+            "inline_data": {"mime_type": "image/png", "data": "AA"},
+            "function_call": {
+                "name": "f",
+                "args": {"user_id": 1, "nested_key": {"inner_one": 2}}
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            out,
+            json!({
+                "inlineData": {"mimeType": "image/png", "data": "AA"},
+                "functionCall": {
+                    "name": "f",
+                    "args": {"user_id": 1, "nested_key": {"inner_one": 2}}
+                }
+            })
+        );
+
+        // snake 与 camel 两种拼法同时在：保留 camelCase 那份的值，snake 键丢弃。
+        let both = gemini_camel(&json!({
+            "inline_data": {"mime_type": "image/png", "data": "AA"},
+            "inlineData": {"mimeType": "image/jpeg", "data": "BB"}
+        }))
+        .unwrap();
+        assert_eq!(
+            both,
+            json!({"inlineData": {"mimeType": "image/jpeg", "data": "BB"}})
+        );
+    }
 }
