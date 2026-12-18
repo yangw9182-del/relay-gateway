@@ -3870,4 +3870,154 @@ mod tests {
         assert_eq!(out[0]["call_id"], "call_a");
         assert_eq!(out[1]["call_id"], "call_b");
     }
+
+    // ---- §4.354：ResponsesStreamEncoder 的 id/形状边界（created 的 resp_ 前缀与 model/status/output、一次性 id 一致、缺 id 工具自动 call_/fc_ 前缀） ----
+
+    #[test]
+    fn created_and_completed_frames_share_a_resp_prefixed_id_and_model() {
+        let mut enc = ResponsesStreamEncoder::new("gpt-5");
+        let mut buf = SseBuffer::new();
+        buf.push(
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .as_bytes(),
+        );
+        let mut all = String::new();
+        while let Some(ev) = buf.next_event() {
+            for b in enc.on_event(ev) {
+                all.push_str(&String::from_utf8_lossy(&b));
+            }
+        }
+        let evs = collect_sse_events(&all);
+        assert_eq!(evs[0].0, "response.created");
+        let created = &evs[0].1["response"];
+        assert!(
+            created["id"].as_str().unwrap().starts_with("resp_"),
+            "{created}"
+        );
+        assert_eq!(created["object"], "response");
+        assert_eq!(created["model"], "gpt-5");
+        assert_eq!(created["status"], "in_progress");
+        assert_eq!(created["output"], json!([]));
+        assert!(created.get("usage").is_none());
+        let (name, comp) = evs.last().unwrap();
+        assert_eq!(name, "response.completed");
+        let done = &comp["response"];
+        assert_eq!(done["id"], created["id"]);
+        assert_eq!(done["object"], "response");
+        assert_eq!(done["model"], "gpt-5");
+        assert_eq!(done["status"], "completed");
+    }
+
+    #[test]
+    fn added_and_done_message_items_keep_one_msg_id_and_content_part() {
+        let mut enc = ResponsesStreamEncoder::new("gpt-5");
+        let mut buf = SseBuffer::new();
+        buf.push(
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"He\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"llo\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .as_bytes(),
+        );
+        let mut all = String::new();
+        while let Some(ev) = buf.next_event() {
+            for b in enc.on_event(ev) {
+                all.push_str(&String::from_utf8_lossy(&b));
+            }
+        }
+        let evs = collect_sse_events(&all);
+        let items: Vec<&Value> = evs
+            .iter()
+            .filter(|(n, _)| n == "response.output_item.added" || n == "response.output_item.done")
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(items.len(), 2, "{evs:?}");
+        let msg_added = &items[0]["item"];
+        let msg_done = &items[1]["item"];
+        let id = msg_added["id"].as_str().unwrap();
+        assert!(id.starts_with("msg_"), "{id}");
+        assert_eq!(msg_done["id"], id);
+        assert_eq!(msg_added["type"], "message");
+        assert_eq!(msg_added["role"], "assistant");
+        assert_eq!(msg_added["status"], "in_progress");
+        assert_eq!(msg_added["content"], json!([]));
+        assert_eq!(msg_done["status"], "completed");
+        assert_eq!(
+            msg_done["content"][0],
+            json!({"type": "output_text", "text": "Hello", "annotations": []})
+        );
+        let added_part = evs
+            .iter()
+            .find(|(n, _)| n == "response.content_part.added")
+            .unwrap();
+        assert_eq!(added_part.1["item_id"], id);
+        assert_eq!(
+            added_part.1["part"],
+            json!({"type": "output_text", "text": "", "annotations": []})
+        );
+        let done_part = evs
+            .iter()
+            .find(|(n, _)| n == "response.content_part.done")
+            .unwrap();
+        assert_eq!(done_part.1["item_id"], id);
+        assert_eq!(
+            done_part.1["part"],
+            json!({"type": "output_text", "text": "Hello", "annotations": []})
+        );
+        let delta_names: Vec<&str> = evs
+            .iter()
+            .filter(|(n, _)| n == "response.output_text.delta")
+            .map(|(_, v)| v["delta"].as_str().unwrap())
+            .collect();
+        assert_eq!(delta_names, vec!["He", "llo"]);
+        let (name, comp) = evs.last().unwrap();
+        assert_eq!(name, "response.completed");
+        assert_eq!(comp["response"]["output"][0]["id"], id);
+    }
+
+    #[test]
+    fn a_tool_call_without_an_id_gets_resp_prefixed_call_and_fc_ids() {
+        let mut enc = ResponsesStreamEncoder::new("gpt-5");
+        let mut buf = SseBuffer::new();
+        buf.push(
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"calc\",\"arguments\":\"{}\"}}]}}]}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .as_bytes(),
+        );
+        let mut all = String::new();
+        while let Some(ev) = buf.next_event() {
+            for b in enc.on_event(ev) {
+                all.push_str(&String::from_utf8_lossy(&b));
+            }
+        }
+        let evs = collect_sse_events(&all);
+        let added = evs
+            .iter()
+            .find(|(n, _)| n == "response.output_item.added")
+            .unwrap();
+        let item = &added.1["item"];
+        let call_id = item["call_id"].as_str().unwrap();
+        let item_id = item["id"].as_str().unwrap();
+        assert!(call_id.starts_with("call_"), "{call_id}");
+        assert!(item_id.starts_with("fc_"), "{item_id}");
+        assert_eq!(item["type"], "function_call");
+        assert_eq!(item["name"], "calc");
+        assert_eq!(item["status"], "in_progress");
+        let (name, comp) = evs.last().unwrap();
+        assert_eq!(name, "response.completed");
+        let out = comp["response"]["output"].as_array().unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["call_id"], call_id);
+        assert_eq!(out[0]["id"], item_id);
+        assert_eq!(out[0]["arguments"], "{}");
+        assert_eq!(out[0]["status"], "completed");
+    }
 }
