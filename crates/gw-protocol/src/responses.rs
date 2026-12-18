@@ -1181,7 +1181,7 @@ struct RspToolAcc {
 /// §4.332：上游 `streamErrorCode`（mag_upstream.go L346–361）：错误事件里厂商自己的
 /// 字符串 code——非空、不超过 128 字节、不含空白的“词”才算（`error.code`，顶层
 /// `type:"error"` 时也看顶层 `code`）；否则交给 `responsesCodeFor` 归类。
-fn stream_error_vendor_code(v: &Value, err: &Value) -> Option<String> {
+pub(crate) fn stream_error_vendor_code(v: &Value, err: &Value) -> Option<String> {
     fn word(x: &Value) -> Option<String> {
         let s = x.as_str()?;
         if s.is_empty() || s.len() > 128 || s.chars().any(char::is_whitespace) {

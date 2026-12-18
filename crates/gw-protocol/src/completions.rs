@@ -4,6 +4,8 @@ use bytes::Bytes;
 use serde_json::{json, Map, Value};
 
 use crate::chat::{first_choice, make_id, resp_model, text_of, thinking_of};
+use crate::gemini::{stream_error_message, stream_error_status};
+use crate::responses::stream_error_vendor_code;
 use crate::sse::{frame, SseEvent};
 use crate::StreamEncoder;
 
@@ -109,6 +111,31 @@ impl StreamEncoder for CompletionsStreamEncoder {
         let Some(v) = ev.json() else {
             return Vec::new();
         };
+        // §4.333：Chat 流里的 error 事件（`data: {"error":{...}}`，上游
+        // `chatEncoder.event` 的 KError 分支，mag_chat.go L1990–2002）：以前
+        // 因为没有 `choices` 被整帧丢弃，finish 还照发 `[DONE]`。现在写一帧
+        // `data: {"error":{message,type,code?}}` 并结束流（不再发 `[DONE]`；
+        // 后续事件与 finish 都一个字节不发）。`type` 同上游：413 且 code 不是
+        // `context_length_exceeded` 时是 `request_too_large`，其余一律
+        // `api_error`；`code` 只有上游给了合格的词（streamErrorCode 口径）才写。
+        if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+            let status = stream_error_status(err);
+            let msg = stream_error_message(err);
+            let code = stream_error_vendor_code(&v, err);
+            let typ = if status == 413 && code.as_deref() != Some("context_length_exceeded") {
+                "request_too_large"
+            } else {
+                "api_error"
+            };
+            let mut failed = Map::new();
+            failed.insert("type".into(), json!(typ));
+            failed.insert("message".into(), json!(msg));
+            if let Some(c) = code {
+                failed.insert("code".into(), json!(c));
+            }
+            self.done_sent = true;
+            return vec![frame(None, &json!({"error": failed}).to_string())];
+        }
         let Some(c0) = first_choice(&v) else {
             return Vec::new();
         };
@@ -814,5 +841,100 @@ mod tests {
         assert!(chat.get("tools").is_none());
         assert!(chat.get("response_format").is_none());
         assert!(chat.get("reasoning_effort").is_none());
+    }
+
+    // ---- §4.333：流内 error 事件 → Chat 形状 error 帧并结束流（上游 chatEncoder KError） ----
+
+    fn run_stream(enc: &mut CompletionsStreamEncoder, body: &str) -> String {
+        let mut buf = SseBuffer::new();
+        buf.push(body.as_bytes());
+        let mut out = String::new();
+        while let Some(ev) = buf.next_event() {
+            for b in enc.on_event(ev) {
+                out.push_str(&String::from_utf8_lossy(&b));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_stream_error_event_emits_a_chat_error_frame_and_ends_the_stream() {
+        let mut enc = CompletionsStreamEncoder::new("m");
+        let out = run_stream(
+            &mut enc,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\ndata: {\"error\":{\"message\":\"Slow down\",\"status\":429}}\n\ndata: [DONE]\n\n",
+        );
+        let lines: Vec<&str> = out.lines().filter(|l| !l.is_empty()).collect();
+        assert_eq!(lines.len(), 2, "{out}");
+        assert!(lines[0].contains("text_completion"), "{out}");
+        let err: Value = serde_json::from_str(lines[1].strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(err["error"]["type"], "api_error");
+        assert_eq!(err["error"]["message"], "Slow down");
+        assert!(err["error"].get("code").is_none(), "{err}");
+        assert!(!out.contains("[DONE]"), "{out}");
+        assert!(enc.finish().is_empty());
+        assert!(enc
+            .on_event(SseEvent {
+                event: String::new(),
+                data: "{}".into(),
+            })
+            .is_empty());
+    }
+
+    #[test]
+    fn too_large_and_vendor_codes_follow_the_chat_encoder() {
+        let mut enc = CompletionsStreamEncoder::new("m");
+        let out = run_stream(
+            &mut enc,
+            "data: {\"error\":{\"message\":\"payload too large\",\"status\":413}}\n\n",
+        );
+        let err: Value = serde_json::from_str(out.trim().strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(err["error"]["type"], "request_too_large", "{err}");
+        assert!(err["error"].get("code").is_none(), "{err}");
+
+        let mut enc = CompletionsStreamEncoder::new("m");
+        let out = run_stream(
+            &mut enc,
+            "data: {\"error\":{\"message\":\"too long\",\"status\":413,\"code\":\"context_length_exceeded\"}}\n\n",
+        );
+        let err: Value = serde_json::from_str(out.trim().strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(err["error"]["type"], "api_error", "{err}");
+        assert_eq!(err["error"]["code"], "context_length_exceeded", "{err}");
+
+        let mut enc = CompletionsStreamEncoder::new("m");
+        let out = run_stream(
+            &mut enc,
+            "data: {\"type\":\"error\",\"code\":\"rate_limit_exceeded\",\"error\":{\"message\":\"wait\"}}\n\n",
+        );
+        let err: Value = serde_json::from_str(out.trim().strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(err["error"]["type"], "api_error", "{err}");
+        assert_eq!(err["error"]["code"], "rate_limit_exceeded", "{err}");
+
+        let mut enc = CompletionsStreamEncoder::new("m");
+        let out = run_stream(&mut enc, "data: {\"error\":\"boom\"}\n\n");
+        let err: Value = serde_json::from_str(out.trim().strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(err["error"]["message"], "boom", "{err}");
+        assert_eq!(err["error"]["type"], "api_error", "{err}");
+
+        let mut enc = CompletionsStreamEncoder::new("m");
+        let out = run_stream(
+            &mut enc,
+            "data: {\"error\":{\"message\":\"x\",\"status\":500,\"code\":\"has space\"}}\n\n",
+        );
+        let err: Value = serde_json::from_str(out.trim().strip_prefix("data: ").unwrap()).unwrap();
+        assert!(err["error"].get("code").is_none(), "{err}");
+        assert_eq!(err["error"]["type"], "api_error", "{err}");
+    }
+
+    #[test]
+    fn a_null_error_field_leaves_the_completions_stream_unchanged() {
+        let mut enc = CompletionsStreamEncoder::new("m");
+        let out = run_stream(
+            &mut enc,
+            "data: {\"error\":null}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n",
+        );
+        assert!(!out.contains("\"error\""), "{out}");
+        assert!(out.contains("text_completion"), "{out}");
+        assert!(out.ends_with("data: [DONE]\n\n"), "{out}");
     }
 }
