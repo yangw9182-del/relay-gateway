@@ -319,7 +319,10 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
         let mut synth = GeminiSynthId::new(contents);
         for item in contents {
             let role_raw = item.get("role").and_then(Value::as_str).unwrap_or("user");
-            let role = if role_raw == "model" {
+            // §4.342：上游 `parseGemini` L379–382 把 `model` 与 `assistant` 都当
+            // assistant 轮（`c.Role == "model" || c.Role == "assistant"`）；本地旧
+            // 代码只认 `model`，客户端写 `assistant` 的模型轮会被当成 user 轮。
+            let role = if role_raw == "model" || role_raw == "assistant" {
                 "assistant"
             } else {
                 "user"
@@ -5295,5 +5298,56 @@ mod tests {
             "{\"output\":\"ok\",\"error\":null}"
         );
         assert_eq!(chat["messages"][3]["content"], "{\"code\":7}");
+    }
+
+    // ---- §4.342：role=assistant 的 content 也按 assistant 轮（上游 parseGemini L379–382） ----
+
+    #[test]
+    fn an_assistant_role_turn_is_kept_as_assistant() {
+        let req = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "hello"}]},
+                {"role": "assistant", "parts": [
+                    {"functionCall": {"id": "a1", "name": "read_file", "args": {"path": "a.rs"}}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"id": "a1", "name": "read_file", "response": {"output": "fn main() {}"}}}
+                ]},
+                {"role": "assistant", "parts": [{"text": "done"}]}
+            ]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 4, "{chat}");
+        assert_eq!(msgs[0]["role"], "user");
+        assert_eq!(msgs[1]["role"], "assistant");
+        assert_eq!(msgs[1]["tool_calls"][0]["id"], "a1");
+        assert_eq!(msgs[2]["role"], "tool");
+        assert_eq!(msgs[2]["tool_call_id"], "a1");
+        assert_eq!(msgs[3]["role"], "assistant");
+        assert_eq!(msgs[3]["content"], "done");
+    }
+
+    #[test]
+    fn role_matching_is_exact_case_sensitive_like_upstream() {
+        // 上游只精确认 `model` / `assistant`；其它拼法（大小写不同、未知角色、
+        // 缺 role）一律按 user 轮，与 §4.342 之前逐字节相同。
+        let req = json!({
+            "contents": [
+                {"role": "Model", "parts": [{"text": "one"}]},
+                {"role": "MODEL", "parts": [{"text": "two"}]},
+                {"role": "system", "parts": [{"text": "three"}]},
+                {"parts": [{"text": "four"}]},
+                {"role": "assistant", "parts": [{"text": "five"}]}
+            ]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        let roles: Vec<&str> = chat["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, vec!["user", "user", "user", "user", "assistant"]);
     }
 }
