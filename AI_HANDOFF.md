@@ -49170,6 +49170,103 @@ functionResponse 分支内的 parts 循环（`if let Some(Value::Array(fr_parts)
 4. **未移植**（同 §4.327 4.327.4）：`allowedFunctionNames` 过滤、google 原生工具（googleSearch / urlContext / codeExecution / googleMaps / fileSearch …）、`ExecutableCode`/`CodeExecutionResult` → `ranCode`、`thinkingConfig.effort()` 的三段别名、其它编码器（anthropic / responses / completions）的流内 error 分支、响应侧 `functionCall.id` / `thoughtSignature`。
 5. **接续候选**：(a) `toolConfig.functionCallingConfig.allowedFunctionNames` 过滤 + `tool_choice = "name:<fn>"`；(b) google 原生工具保留 + WebSearch 映射；(c) `ExecutableCode`/`CodeExecutionResult` → `ranCode` 文本；(d) 其它编码器流内 error 事件 → 各自错误帧；(e) 响应侧 `functionCall.id` / `thoughtSignature`（已记录不移植）。
 
+### 4.329 Gemini 请求侧：`toolConfig.functionCallingConfig.allowedFunctionNames` 过滤与 ANY 的 `name:<fn>` 强制（gemini::request_to_chat）
+
+#### 4.329.1 本轮范围与依据
+
+§4.329 接 §4.328 4.328.8 接续候选 (a)：上游 `mag_gemini.go` 的 `parseGemini`（L466–522）对 `toolConfig.functionCallingConfig.allowedFunctionNames` 有三段处理：
+
+- **何时生效（L466–477）**：只有 `mode`（不区分大小写）为 `ANY` 或 `VALIDATED` 且 `allowedFunctionNames` 非空时，才把名字列表建成 `allowed` 集合（`allowed map[string]bool`）。`AUTO` / `NONE` / 缺省时名单被忽略。
+- **过滤声明（L491–502）**：遍历 `tools[].functionDeclarations[]` 时 `if allowed != nil && !allowed[f.Name] { continue }`——不在名单里的函数声明被丢弃；过滤后没有工具时 `r.Tools` 为空。
+- **强制单选（L508–516）**：`switch strings.ToUpper(fc.Mode)`：`NONE` → `tool_choice = "none"`；`ANY` → 若 `len(AllowedFunctionNames) == 1 && len(r.Tools) == 1 && r.Tools[0].Name == AllowedFunctionNames[0]` 则 `tool_choice = "name:" + AllowedFunctionNames[0]`（上游把强制调用编码成字符串 `name:<fn>`），否则 `required`；其它（含 `VALIDATED` / `AUTO`）→ default 分支 `auto`。
+
+此前本地 `request_to_chat` 的 `tools` 块把 `functionDeclarations` 全部原样翻成 `{"type":"function","function":{...}}`，`toolConfig` 块只按 mode 写 `tool_choice`（`AUTO` → `"auto"`、`ANY` → `"required"`、`NONE` → `"none"`、其它 `_ => {}` 不写），完全没有读 `allowedFunctionNames`。Gemini 客户端（尤其带 `allowedFunctionNames` 限定子集的 toolConfig）发出的「只允许这几个函数 / ANY 必须调这个函数」语义因此丢失，Chat 上游看到的是全部工具与宽泛的 `required`。
+
+本轮（只改 `crates/gw-protocol/src/gemini.rs`）：
+
+- 在 `request_to_chat` 的 tools 块之前（L487–510）读 toolConfig：
+
+| 表达式 | 取值 |
+|---|---|
+| `calling` | `body.pointer("/toolConfig/functionCallingConfig")` 且是对象；否则 `None` |
+| `calling_mode` | `calling.mode` 的字符串 → `to_ascii_uppercase()` |
+| `allowed_names: Vec<String>` | `calling.allowedFunctionNames` 数组里的字符串元素（非字符串元素忽略）；缺省为空 `Vec` |
+| `mode_limits` | `matches!(calling_mode.as_deref(), Some("ANY") \| Some("VALIDATED"))` |
+| `allowed: Option<&[String]>` | `(mode_limits && !allowed_names.is_empty()).then_some(&allowed_names)` |
+
+- tools 块（L512–551）：新增 `let mut ct_names: Vec<String> = Vec::new();`（L512，放在 `if let Some(Value::Array(tools))` 之外）。每个声明在 `let Some(name) = ... else { continue; };`（L518–520）之后：`if let Some(allowed) = allowed { if !allowed.iter().any(|n| n == name) { continue; } }`（L521–525）；通过过滤的声明先 `ct_names.push(name.to_string());`（L526）再照旧构造 `{"type":"function","function":{...}}`（§4.327 的 `parametersJsonSchema` / `parameters` 规范化不变）。`ct.is_empty()` 时不写 `tools` 键（旧行为）。
+- `toolConfig` 的 `"ANY"` 分支（L561–576）：`let forced = allowed_names.len() == 1 && ct_names.len() == 1 && ct_names[0] == allowed_names[0];`——`forced` 时写 `tool_choice = "name:<allowed_names[0]>"`，否则照旧 `"required"`。`AUTO` / `NONE` / `_`（含 `VALIDATED`）不变。
+
+#### 4.329.2 契约一：过滤规则与生效条件
+
+| 输入情形 | `allowed` | `tools` 结果 | `tool_choice` |
+|---|---|---|---|
+| mode `ANY`，`allowedFunctionNames: ["calc"]`，声明 `[search, calc]` | `Some(["calc"])` | 只剩 `calc` 一条（`type:function`） | `"name:calc"` |
+| mode `ANY`，`allowedFunctionNames: ["a","b"]`，声明 `[a,b,c]` | `Some(["a","b"])` | 只剩 `a`、`b`（保持声明顺序） | `"required"`（名单不唯一） |
+| mode `ANY`，名单 `["zzz"]`，声明 `[a,b]` | `Some(["zzz"])` | 全部被过滤 → 不写 `tools` 键 | `"required"`（`ct_names.len()==0`，`forced` 为假） |
+| mode `ANY`，没有 `allowedFunctionNames` | `None` | 全部声明 | `"required"`（旧行为） |
+| mode `ANY`，名单 `[]` | `None` | 全部声明 | `"required"`（旧行为） |
+| mode `AUTO`，`allowedFunctionNames: ["a"]` | `None`（不在 ANY/VALIDATED） | 全部声明 | `"auto"` |
+| mode `VALIDATED`，`allowedFunctionNames: ["a"]`，声明 `[a,b]` | `Some(["a"])` | 只剩 `a` | 本地不写 `tool_choice` 键（见 4.329.4） |
+| mode `NONE` / 缺省 toolConfig | `None` | 全部声明 | `"none"` / 不写 |
+| mode 小写 `"any"` / `"validated"` | `mode_limits` 用 `to_ascii_uppercase()` 判定 | 同大写 | 同大写 |
+| 名单里有非字符串元素（如 `["a", 1]`） | 只收字符串元素 | 按字符串名过滤 | 按字符串名判定 |
+| 没有 `tools` 键 / 非数组 | `allowed` 可为 `Some`，但 `ct_names` 为空 | 不写 `tools` | `ANY` 时 `forced` 为假 → `"required"`；其它 mode 照旧 |
+
+要点：
+
+- 过滤条件与上游一致：只在 `mode` 为 `ANY` 或 `VALIDATED` 且名单非空时丢声明；名单之外的 mode（`AUTO`/`NONE`/未知）即便带了名单也完全不碰声明。
+- `forced` 的三个条件同时成立才强制：名单恰好 1 个名字、过滤后的声明恰好 1 个、且那个声明的名字等于名单里那一个。上游对应 `len(AllowedFunctionNames)==1 && len(r.Tools)==1 && r.Tools[0].Name==AllowedFunctionNames[0]`。
+- `ct_names` 只在「通过过滤、即将 push 声明」时入栈，按声明顺序累积；多条 `tools[]` 元素（多个 `functionDeclarations`）里的声明也全部依次进 `ct_names`。
+
+#### 4.329.3 契约二：字节等价与边界
+
+1. **未带 `allowedFunctionNames` / mode 不在 ANY·VALIDATED / 名单为空**：`allowed = None`，过滤分支不进入，`ct_names` 只是照常收集名字；`ANY` 时 `allowed_names.len() == 0` → `forced` 为假 → 仍写 `"required"`。输出与 §4.328 旧代码逐字节相同（键序、`tool_choice` 位置不变）。
+2. **`ANY` + 名单唯一 + 只有一个声明且同名**：`tool_choice` 从 `"required"` 变为 `"name:<fn>"`（字符串）。既有测试 `request_maps_model_inline_image_and_response_format`（`toolConfig.functionCallingConfig.mode == "ANY"`、无名单）仍得 `"required"`，不受影响。
+3. **`tool_choice` 的值**：`json!(format!("name:{}", allowed_names[0]))`，即 `"name:calc"` 这样的 JSON 字符串（OpenAI Chat 的 `tool_choice: {"type":"function","function":{"name":...}}` 对象形态未移植，见 4.329.4）。
+4. **声明顺序**：同一条 `functionDeclarations` 内按原顺序保留命中的声明；过滤后 `ct` 为空则不写 `tools` 键（`if !ct.is_empty()`，旧逻辑）。
+5. **snake_case 键不认**：本地 `request_to_chat` 的 `toolConfig` / `functionCallingConfig` / `allowedFunctionNames` 只读 camelCase 指针（上游经 `geminiCamel` 两种拼法都转 camel；本地未实现 camel 化，见 4.329.4）。
+
+#### 4.329.4 与上游的差异 / 未移植
+
+- **`VALIDATED` 的 `tool_choice`**：上游 `switch strings.ToUpper(fc.Mode)` 的 default 分支对 `VALIDATED`（以及 `AUTO`、其它未知 mode）统一写 `tool_choice = "auto"`；本地 `match` 只有 `AUTO` / `ANY` / `NONE` 三个分支，`_ => {}` 不写 `tool_choice`（§4.329 之前既有行为）。本轮**保持旧 `_ => {}` 不变**以免改变无相关输入的字节布局（既有请求若带 `VALIDATED` 也不会多出一个 `tool_choice` 键）；过滤声明在 `VALIDATED` 下与上游一致（会生效）。文档此处记录差异，后续若要补齐可把 `_ => { out.insert("tool_choice", json!("auto")); }` 作为独立行为级小节。
+- **强制调用的 Chat 形状**：上游 `"name:" + name` 是其 IR 内部的 `tool_choice` 记法，写出到 OpenAI Chat 时再做转换；本地直接写 `tool_choice = "name:<fn>"`，未实现对象形态 `{"type":"function","function":{"name":"<fn>"}}`，也未按上游 IR 的其余 `ToolChoice` 字段补 `parallel_tool_calls` 之类。
+- **`allowedFunctionNames` 只影响 `functionDeclarations`**：本地 `tools` 块本来就只认 `functionDeclarations`（§4.0 以来），google 原生工具（`googleSearch` / `urlContext` / `codeExecution` 等，上游 `googleTools` L540–561 与 L478–490）未移植；因此名单对「原生工具」的交互无从谈起。
+- **snake_case**：上游 `geminiCamel` 把 `allowed_function_names`、`function_calling_config` 等转 camel 再解析；本地只读 camelCase。
+- **mode 缺省 + 名单**：上游 `g.ToolConfig.FunctionCallingConfig` 为 nil 时 `allowed` 为 nil；本地 `calling` 为 `None` 时 `calling_mode` 为 `None`、`mode_limits` 为 false → `allowed = None`，一致。
+- **`tool_choice` 的 `name:` 判定用的是 `ct_names` 而不是 `tools` 原始声明**：`ct_names` 在过滤后收集，因此 `ANY` + 名单唯一 + 声明里只有过滤后那一个 → 强制；若声明里还有别的名字被过滤掉，也仍满足「过滤后只剩一个」——与上游「`len(r.Tools)==1`（过滤后的工具列表）」口径一致。
+
+#### 4.329.5 新增 4 个测试（`mod tests` 末尾，§4.328 之后，L4192 起）
+
+| 测试（L） | 输入 | 断言 |
+|---|---|---|
+| `allowed_function_names_filter_declarations_and_force_a_single_choice`（L4195） | `tools: [functionDeclarations: [search(parameters OBJECT), calc(parameters OBJECT)]]`；`toolConfig.functionCallingConfig = {mode:"ANY", allowedFunctionNames:["calc"]}` | `chat["tools"]` 长度 1；`tools[0].function.name == "calc"`；`chat["tool_choice"] == "name:calc"` |
+| `two_allowed_names_keep_required`（L4212） | 声明 `[a,b,c]`；mode `ANY`，名单 `["a","b"]` | 声明名依次 `["a","b"]`；`tool_choice == "required"` |
+| `allowed_names_are_ignored_outside_any_and_validated`（L4230） | 两组：① mode `AUTO` + 名单 `["a"]`，声明 `[a,b]`；② mode `VALIDATED` + 名单 `["a"]`，声明 `[a,b]` | ① 两条声明都在、`tool_choice == "auto"`；② 只剩 `a`、`chat.get("tool_choice").is_none()` |
+| `single_allowed_name_without_a_matching_declaration_falls_back_to_required`（L4252） | 声明 `[a,b]`；mode `ANY`，名单 `["zzz"]` | `chat.get("tools").is_none()`；`tool_choice == "required"` |
+
+#### 4.329.6 变更文件与阅读清单
+
+- 唯一改动的文件：`crates/gw-protocol/src/gemini.rs`（§4.328 后 176450 B / 4146 行 / 0 CR → 本轮 **181910 B / 4262 行 / 0 CR**，git blob `bf884a45a456dd77156f4af13b06a71989acfd71`；gw-protocol 543 → 547）。
+- 提交：`feat(gemini): honor allowedFunctionNames and force name:<fn> choice (§4.329)`，父 `09bddf22b44f021a69e72705741a94ac8aa5ba0a`（bump 0.2.225），commit `745dd434211b288227cfa5dc4a372ce50bf81ff2`，tree `51cab07a06850f05f1925c76fbf3a7a9282a5001`（base_tree `402ca2a5d10faec45e05b26066f1d4b033230442`）。
+- 门禁（`CARGO_INCREMENTAL=0`）：`rustfmt --edition 2021 crates/gw-protocol/src/gemini.rs` RC=0（LastWriteTime 已设）；`rustfmt --check` 该文件 RC=0；`cargo test -p gw-protocol` 547 passed RC=0；`cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-api 99 / gw-cli 4 / gw-core 34 / gw-protocol 547 / gw-runtime 146 / Doc-tests 0）；`cargo clippy -p gw-protocol --all-targets` RC=0（5 条既有 warning 全在 `chat.rs` L1648/L1868/L3737/L3773/L3815，gemini.rs 0 条）。
+- 上游代码：`mag_gemini.go` L466–477（`allowed` 集合构建条件）、L491–502（声明过滤 `continue`）、L503–520（`ANY` 的 `"name:"+fn` 与 default `auto`）、L478–490 / L540–561（`googleTools`，未移植）。
+- 上游测试：`mag_gemini_native_tools_test.go`（google 原生工具形状）、`mag_gemini_call_names_test.go`（空名 functionResponse）。
+- 脚本：`patch_4329.py`（脚本目录）。
+
+#### 4.329.7 行号对照（§4.329 后 `gemini.rs`：181910 B / 4262 行 / 0 CR）
+
+- L15 `extract_gemini_system`；L32 `unwrap_function_response`；L61–122 `gemini_json_schema`；L126 `request_to_chat` 起：L170–176 §4.328 `seg_role` / `response_turn`；L178 parts 循环；L187–213 `part_role` / 段切换冲刷；L227 functionCall 分支；L249 functionResponse 分支；L422–429 §4.328 末尾 `push_gemini_segment` 调用；generationConfig L442 起；`responseMimeType` 块 L462–492；**§4.329 toolConfig 读取 L487–510**；**tools 块 L512–551**（`ct_names` L512；§4.329 过滤 L521–525；`ct_names.push` L526）；**`toolConfig` mode 块 L553–582**（`ANY` 分支 L561–576，`forced` L565–567）；`Ok` L584；**L587–664 `push_gemini_segment`**；L677 `thinking_effort`；L703 `delta_thinking`；L718 `chat_choice_index`；L752 `parts_text`；L799 `trim_lead_space`；L808 `struct MdCode` / L817 `impl MdCode`；L883 `split_leading_thought`；L901–967 §4.325 usage helper；L969–1071 `response_from_chat`；L1073 `GToolAcc`；L1081 `pub struct GeminiStreamEncoder`；L1114 `impl GeminiStreamEncoder`（`new` L1115 / `emit_thought` L1137 / `emit_text` L1148 / `text` L1165 / `marked_thought` L1174 / `text_as` L1195 / `end` L1266 / `flush_final` L1278）；L1323 `gemini_status_name`；L1343 `stream_error_status`；L1356 `stream_error_message`；L1368 `impl StreamEncoder`（`on_event` L1369，§4.326 error 分支在前；`finish` L1538）；L1559 `mod tests`；L1734 `stream_payloads`；§4.311 L2015；§4.312 L2310；§4.313 L2373；§4.314 L2468；§4.315 L2604；§4.316 L2744；§4.317 L2866；§4.318 L3009；§4.319 L3112；§4.320 L3194；§4.321 L3375；§4.322 L3449；§4.323 L3528；§4.324 L3593；§4.325 L3709；§4.326 L3866；§4.327 L3954；§4.328 L4093；**§4.329 L4192**（4 测 L4195 / L4212 / L4230 / L4252，末 `}` L4262）。
+- 说明：`splitlines()` 4262 行（文件末行为 `}`，行尾 LF）；`split("\n")` 得 4263 个元素（末尾空串）。
+
+#### 4.329.8 已知取舍与接续
+
+1. **只认 camelCase**：`toolConfig.functionCallingConfig.mode` / `allowedFunctionNames` 只读 camelCase；snake_case 拼法（上游 `geminiCamel` 会转）未移植。
+2. **`VALIDATED` 不写 `tool_choice`**：过滤照做，但 `tool_choice` 保持旧 `_ => {}`（上游 default 为 `auto`）；`ANY` + 非唯一名单仍 `required`。
+3. **`name:<fn>` 字符串形态**：未输出 OpenAI Chat 的对象形态 `{"type":"function","function":{"name":...}}`，也未按上游 IR 补 `parallel_tool_calls`。
+4. **未移植**（同 §4.327 / §4.328 4.328.8）：google 原生工具（`googleSearch` / `googleSearchRetrieval` → WebSearch 与 `urlContext` / `codeExecution` / `googleMaps` / `fileSearch` / `enterpriseWebSearch` / `computerUse` / `retrieval` 原样保留）、`ExecutableCode`/`CodeExecutionResult` → `ranCode`、`thinkingConfig.effort()` 别名、其它编码器（anthropic / responses / completions）流内 error 分支、响应侧 `functionCall.id` / `thoughtSignature`。
+5. **接续候选**：(a) google 原生工具保留 + `googleSearch`/`googleSearchRetrieval` → WebSearch 映射（`googleTools` L540–561，`googleToolNames` L531–532）；(b) `ExecutableCode`/`CodeExecutionResult` → `ranCode` 文本；(c) `VALIDATED`（及未知 mode）的 `tool_choice = "auto"` 补齐（与上游 default 分支对齐，需权衡旧字节等价）；(d) 其它编码器流内 error 事件 → 各自错误帧（`anthropic.rs` / `responses.rs` / `completions.rs`）；(e) 响应侧 `functionCall.id` / `thoughtSignature`（已记录不移植）。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
