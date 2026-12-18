@@ -49089,6 +49089,87 @@ functionResponse 分支内的 parts 循环（`if let Some(Value::Array(fr_parts)
 5. **map 键序**：Rust `serde_json` 开了 `preserve_order`（`IndexMap`），`gemini_json_schema` 重建对象时保持插入顺序；Go map 序列化按 key 排序。本地输出键序与输入一致（更利于字节等价测试），与上游的字节顺序不同但 JSON 语义相同。
 6. **接续候选**：(a) `toolConfig.functionCallingConfig.allowedFunctionNames` 过滤 + `tool_choice = name:<fn>`；(b) google 原生工具（googleSearch / urlContext / codeExecution / googleMaps / fileSearch …）与 `ExecutableCode`/`CodeExecutionResult`；(c) 响应轮 `responseTurn` role 修正（role=model 含 functionResponse → 归 user 轮）；(d) 响应侧 `functionCall.id` / `thoughtSignature`（已记为不移植）；(e) 其它编码器（anthropic / responses / completions）的流内 error 分支。
 
+### 4.328 Gemini 请求侧：`responseTurn` —— role=model 的 content 按 part 类型分段（gemini::request_to_chat / push_gemini_segment）
+
+#### 4.328.1 本轮范围与依据
+
+§4.328 接 §4.327 4.327.8 接续候选 (c)：上游 `mag_gemini.go` 的 `parseGemini`（L384–410 的 `responseTurn`、L412–436）在遇到 `functionResponse` 时把当前消息的方向切到 `"user"`（`responseTurn = true`）：Antigravity CLI 会把工具结果（`functionResponse`）连同后续 part 一起挂在 `role: "model"` 的 content 下，如果原样当成 `assistant` 轮发给 Vertex，尾轮（工具结果）不是 user 轮，会被上游拒绝；同一 content 里 `functionResponse` 之后的非 `functionCall` part（文字、图片等）也归 user 轮。此前本地 `request_to_chat` 只看 `item.role`（`model` → `assistant`，其余 `user`），把整条 `role: "model"` 的 content 都塞进 assistant 消息：`functionResponse` 先被 `messages.extend(tool_responses)` 推成 `tool` 消息，但随后的文字 part 会留在 assistant 的 `content` 里（或使 assistant 轮多出一条本属 user 的消息）。
+
+本轮（只改 `crates/gw-protocol/src/gemini.rs`）：
+
+- 新增私有 helper `push_gemini_segment(messages, role, content_parts, tool_calls, tool_responses, seen_parts)`（L542 注释 / L545–617）：把「同 role 的连续 part 段」落成 Chat 消息——即原来 content 循环结束后的那段内联出口逻辑逐字节搬入（先 `tool_responses` → 再 `seen_parts` → 再 assistant / user 正文消息；各 `Vec` 用 `std::mem::take`，末尾 `clear()`）。
+- `request_to_chat` 的 `contents` 循环里：每个 content 开始 `let mut seg_role = role; let mut response_turn = false;`（L175–176，注释 L170–174）；parts 循环里在跳过 `thought: true`（L184–186）之后计算 `is_call` / `is_response` / `part_role`（L187–202）：
+
+| part 类型 | `is_call` | `is_response` | `part_role` | 说明 |
+|---|---|---|---|---|
+| `functionCall` / `function_call` | true | false | `role`（content 原 role） | 即使 `response_turn` 已为 true，`functionCall` 仍归 content 本来的 role（model → assistant） |
+| `functionResponse` / `function_response` | false | true | `"user"` | 置 `response_turn = true`（此后本 content 内默认 user 侧） |
+| 其它（text / inlineData / fileData …） | false | false | 若 `response_turn` 已为 true → `"user"`；否则 `role` | `responseTurn` 之后跟随的文字/图片算 user 的输入 |
+| `thought: true` | — | — | — | 在算 `part_role` 之前 `continue`（§4.309 既有） |
+
+- 每当 `part_role != seg_role`（L203–213）：先 `push_gemini_segment(...)` 冲刷已累积的这一段并 `seg_role = part_role`，再处理当前 part。因此一个 content 可以拆成 `assistant → tool(+user 图片/文字) → assistant` 等多条 Chat 消息。
+- parts 循环结束后（L422–429）：调用一次 `push_gemini_segment(&mut messages, seg_role, &mut content_parts, &mut tool_calls, &mut tool_responses, &mut seen_parts)` 落盘最后一段——与旧代码「循环结束后一次性落盘」的路径完全一致；没有 `functionResponse` 的 content，`response_turn` 始终 false、`part_role` 恒等于 `role`，不会发生段切换，输出与旧路径逐字节相同。
+
+#### 4.328.2 契约一：分段规则（本地 vs 上游 `responseTurn` / `turn(role)`）
+
+| 情形 | 本地（§4.328） | 上游 `parseGemini` |
+|---|---|---|
+| `role: "model"` 纯 text | assistant | model → `c.Assistant`（一条） |
+| `role: "model"`：`functionCall` + `functionResponse` + text | `[assistant(tool_calls), tool, user(text)]` | `turn("model")` 建 assistant（ToolCall）；遇 `functionResponse` → `responseTurn` → `turn("user")` 建 user（ToolResult）；随后的 text 仍归 user 轮（同一 `msg` 或再切段） |
+| `role: "model"`：`functionResponse` + text + `functionCall` | `[tool, user(text), assistant(tool_calls)]` | 同：functionResponse 之后是 user 轮，`functionCall` 回到 model（上游 `isCall` part 归原 role） |
+| `role: "model"`：`functionCall` + `functionResponse(带 parts 图片)` + text | `[assistant, tool(图片注记), user(seen_parts 前缀 + 图片 + text)]` | 同（tool 图片随后的 user 轮；见 §4.324 的 seen 机制） |
+| `role: "user"` / 其它角色 | 原样 `user`（无 `functionResponse` 时不切换） | `turn(c.Role)`；另一套 role 映射（`c.Assistant` 专名） |
+| 普通 `role: "model"` 的 `text` + `inlineData` 混排 | 不拆，仍是一条 assistant content 数组（旧字节等价） | 上游 `turn(role)` 按 part 类型可能拆段（每类 part 新开 `msg`）——本地不复刻 |
+
+#### 4.328.3 契约二：`push_gemini_segment` 的落盘顺序（与旧内联出口逐字节一致）
+
+1. `tool_responses` 非空 → `messages.extend(std::mem::take(tool_responses))`：`tool` 消息排在当前段正文之前（与旧代码在 content 出口先 extend 的行为一致；这也是 `model` 轮 `functionCall+functionResponse` 得到 `[assistant, tool]` 的原因——assistant 段在 `functionCall` 后遇到 `functionResponse` 时先被冲刷，`tool` 消息在下一段开头才推入）。
+2. `seen_parts` 非空 → 若 `role == "user"` 且 `content_parts` 非空：把 `seen` 前置合并进 `content_parts`（`seen.append(content_parts); *content_parts = seen;`）；否则单独 `messages.push({"role":"user","content": Array(seen)})`（与 §4.324 旧逻辑相同）。
+3. `role == "assistant"`：`tool_calls` 或 `content_parts` 非空才 push 一条 assistant（content 空 → `null`；全 `type:text` → join 成字符串；否则数组；`tool_calls` 非空则带 `tool_calls`）。
+4. 否则（`user`，或其它非 assistant role）：`content_parts` 非空才 push（全 text join 成字符串，否则数组）。
+5. 四个 `Vec` 全部 `clear()`，为下一段复用。
+
+`push_gemini_segment` 的参数是 `&mut Vec<Value>`，调用点传的是循环内的 `&mut content_parts` 等局部变量；除 `role: &str` 外无其它状态，因此段切换与末尾调用走的是同一段代码。
+
+#### 4.328.4 与上游的差异 / 未移植
+
+- **只切 `responseTurn` 边界**：本地只在 `part_role` 变化时切段（`functionResponse` 触发 user 侧、随后 `functionCall` 切回原 role）；上游 `turn(role)` 是在每个 part 类型变化时都可能新开 `Message`（text / inlineData / fileData / functionCall 各成一段）。普通 `role: "model"` 的 text+inlineData 混排、`role: "user"` 里连续多类 part，本地保持旧行为不拆（避免改无相关输入的字节布局）。
+- **role 名映射**：上游 `decodeGemini` 把 `c.Role` 映射到内部 `role`（`model` → assistant，`c.Assistant` 专名等）；本地仍只认 `item.role == "model"` → assistant，其余一律 user（§4.0 以来既有），`c.Assistant` 等别名不认。
+- **`responseTurn` 与 `functions`/`googleTools`、`allowedFunctionNames`、`thoughtSignature`、`ExecutableCode`/`ranCode`**：上游这些同域特性均未在本地实现（§4.327 4.327.4 已列）；`parseGemini` 里 `responseTurn` 也影响 `functionResponseParts` 的 images/files 挂载位置——本地的对应物是 §4.324 的 `seen_parts` 与 `[attachment ...]` 文本（已随 §4.328 的段合并进入 user 轮）。
+- **`functionResponse` 后同一 content 里再出现 `functionCall` 再出现 `functionResponse`**：本地 `response_turn` 一旦为 true 不再复位，第二次 `functionResponse` 后非 call 仍归 user（与上游 `responseTurn` 同）；`functionCall` 切回原 role 后其后的纯 text 又归属 user 侧（`responseTurn && !is_call` 为真），这与上游注释「`responseTurn` 之后非 functionCall part 归 user 轮」一致。
+
+#### 4.328.5 新增 4 个测试（`mod tests` 末尾，§4.327 之后，L4048 起）
+
+| 测试（L） | 输入 | 断言 |
+|---|---|---|
+| `model_role_function_response_trailing_text_is_a_user_turn`（L4051） | `role: "model"`：`functionCall{id:"c1",name:"f",args:{}}`、`functionResponse{id:"c1",name:"f",response:{output:"ok"}}`、`text:"tool finished"` | 3 条消息（L4063）：`[0]` assistant `tool_calls[0].id == "c1"`；`[1]` tool `tool_call_id == "c1"`、`content == "ok"`；`[2]` user `content == "tool finished"` |
+| `model_role_function_response_then_function_call_returns_to_assistant`（L4074） | `role: "model"`：`functionResponse{id:"c1",name:"f",response:{output:"ok"}}`、`text:"status text"`、`functionCall{id:"c2",name:"g",args:{"x":1}}` | 3 条：`[0]` tool `tool_call_id == "c1"`；`[1]` user `content == "status text"`；`[2]` assistant `tool_calls[0].id == "c2"`、`function.name == "g"` |
+| `model_role_function_response_images_merge_into_the_user_turn`（L4097） | `role: "model"`：`functionCall{id:"c9",name:"view"}`、`functionResponse{id:"c9",name:"view",parts:[{inlineData:{mimeType:"image/png",data:"BBBB"}}]}`、`text:"explain"` | 3 条：`[0]` assistant `tool_calls[0].id == "c9"`；`[1]` tool `content == "[The tool returned an image; it follows in the next message.]"`；`[2]` user content 数组 = `[{"type":"text","text":"[From the result of view (tool call c9):]"}, {"type":"image_url","image_url":{"url":"data:image/png;base64,BBBB"}}, {"type":"text","text":"explain"}]`（§4.324 seen_parts 合并进同轮 user 内容） |
+| `plain_model_and_user_turns_keep_their_roles`（L4131） | `role: "model"` 纯 text `"hello"` + `role: "user"` 纯 text `"hi"` | 2 条：assistant `"hello"`、user `"hi"`（无 `functionResponse` 时角色不变） |
+
+既有 543 个测试中与 `request_to_chat` 消息顺序相关的用例（§4.322/§4.323/§4.324 等）全部原样通过；gw-protocol 539 → **543 passed**。
+
+#### 4.328.6 变更文件与阅读清单
+
+- 唯一改动的文件：`crates/gw-protocol/src/gemini.rs`（§4.327 后 170011 B / 3978 行 / 0 CR → 本轮 **176450 B / 4146 行 / 0 CR**，git blob `879facbadc670c5863068ebc28faac5c409aafbd`；gw-protocol 539 → 543）。
+- 提交：`feat(gemini): split functionResponse turns out of model-role contents (§4.328)`，父 `485d1e1cc512c528d43fc1c515992e5a495f30a6`（bump 0.2.224），commit `521cd407aa9ca65b377db6748a65067347af4119`，tree `0de46038e844d0e860e92c6287785e43af997f9a`（base_tree `20a3a5ab3fecfcc869c74efd89edf46c4b9d091e`）。
+- 门禁（`CARGO_INCREMENTAL=0`）：`rustfmt --edition 2021 crates/gw-protocol/src/gemini.rs` RC=0（LastWriteTime 已设）；`rustfmt --check` 该文件 RC=0；`cargo test -p gw-protocol` 543 passed RC=0；`cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-api 99 / gw-cli 4 / gw-core 34 / gw-protocol 543 / gw-runtime 146 / Doc-tests 0）；`cargo clippy -p gw-protocol --all-targets` RC=0（5 条既有 warning 全在 `chat.rs`，gemini.rs 0 条）。
+- 上游代码：`mag_gemini.go` L384–410（`responseTurn` 与 `turn(role)` 建消息、functionResponse 后切 user）、L412–436（functionCall / functionResponse 的 id 配对、`functionResponseParts` / `ranCode` 等）。
+- 脚本：`patch_4328.py`（脚本目录）。
+
+#### 4.328.7 行号对照（§4.328 后 `gemini.rs`：176450 B / 4146 行 / 0 CR）
+
+- L15 `extract_gemini_system`；L32 `unwrap_function_response`；L61–122 `gemini_json_schema`；L126 `request_to_chat` 起（L170–174 §4.328 注释；L175–176 `seg_role` / `response_turn`；L178 parts 循环；L184–186 thought 跳过；L187–202 `is_call` / `is_response` / `part_role`；L203–213 段切换冲刷；functionCall 分支 L227 起（id 读 L230–235，`pending_calls` L236–239）；functionResponse 分支 L249 起（§4.322 id L255–272；§4.323/§4.324 `resp_str` / parts L273–386；§4.324 图片注记与 `seen_parts` L389–413；`tool_responses.push` L414–418）；L420 循环结束；**L422–429 §4.328 末尾 `push_gemini_segment` 调用**；generationConfig L442 起；`responseMimeType` 块 L462–492（§4.327 L467–474）；`tools` 块 L495–527（§4.327 L508–519）；`toolConfig` L529–537；`Ok` L539）；**L542–617 `push_gemini_segment`**；L632 `thinking_effort`；L658 `delta_thinking`；L673 `chat_choice_index`；L707 `parts_text`；L754 `trim_lead_space`；L772 `impl MdCode`（`find` L776）；L838 `split_leading_thought`；L856–923 §4.325 usage helper；L924–1035 `response_from_chat`；L1036 `pub struct GeminiStreamEncoder`；L1069 `impl GeminiStreamEncoder`（`flush_final` L1233 起）；L1278 `gemini_status_name`；L1298 `stream_error_status`；L1311 `stream_error_message`；L1323 `impl StreamEncoder`（`on_event` L1324 起，§4.326 error 分支在前；`finish` L1493 起）；L1514 `mod tests`；L1689 `stream_payloads`；§4.311 L1970；§4.312 L2265；§4.313 L2328；§4.314 L2423；§4.315 L2559；§4.316 L2699；§4.317 L2821；§4.318 L2964；§4.319 L3067；§4.320 L3149；§4.321 L3330；§4.322 L3404；§4.323 L3483；§4.324 L3548；§4.325 L3664；§4.326 L3821；§4.327 L3909；**§4.328 L4048**（4 测 L4051 / L4074 / L4097 / L4131，末 `}` L4146）。
+- 说明：`splitlines()` 4146 行（文件末行为 `}`，行尾 LF）；`split("\n")` 得 4147 个元素（末尾空串）。
+
+#### 4.328.8 已知取舍与接续
+
+1. **只认 camelCase 键**：`is_call` / `is_response` 与既有分支一致，同时认 `functionCall`/`function_call`、`functionResponse`/`function_response`；`role` 仍只读 `item.role`（`"model"` → assistant，其它 → user）。
+2. **`thought: true` 的 part 不参与分段**：先 `continue` 再算 `is_call` / `is_response`（与 §4.309 跳过思考 part 一致；上游在 `hideThoughts` 下也不把它们当正文）。
+3. **段内 `seen_parts` 合并条件**：仍沿用 §4.324 的「`role == "user" && !content_parts.is_empty()` 则前置合并」，因此 `model` 轮里的 `functionResponse(图片)` 之后的 text 会进入同一个 user 轮（测试三锁定了 `[前缀, image_url, text]` 的顺序）；如果 `functionCall` 直接跟在图文之后，user 段被冲刷为独立消息，再开 assistant 段。
+4. **未移植**（同 §4.327 4.327.4）：`allowedFunctionNames` 过滤、google 原生工具（googleSearch / urlContext / codeExecution / googleMaps / fileSearch …）、`ExecutableCode`/`CodeExecutionResult` → `ranCode`、`thinkingConfig.effort()` 的三段别名、其它编码器（anthropic / responses / completions）的流内 error 分支、响应侧 `functionCall.id` / `thoughtSignature`。
+5. **接续候选**：(a) `toolConfig.functionCallingConfig.allowedFunctionNames` 过滤 + `tool_choice = "name:<fn>"`；(b) google 原生工具保留 + WebSearch 映射；(c) `ExecutableCode`/`CodeExecutionResult` → `ranCode` 文本；(d) 其它编码器流内 error 事件 → 各自错误帧；(e) 响应侧 `functionCall.id` / `thoughtSignature`（已记录不移植）。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
