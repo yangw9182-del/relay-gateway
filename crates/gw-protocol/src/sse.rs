@@ -349,4 +349,79 @@ mod tests {
         let e = b.next_event().unwrap();
         assert_eq!(e.data, "{\"error\":{\"code\":400}}");
     }
+
+    // ---- §4.350：bare_error 的边界（非 null 的 error 值都算 carries；type 大小写敏感；空白/键序/数组/流尾） ----
+
+    #[test]
+    fn bare_error_treats_any_non_null_error_value_as_an_error() {
+        for (raw, want) in [
+            ("{\"error\": \"\"}", "{\"error\":\"\"}"),
+            ("{\"error\": {}}", "{\"error\":{}}"),
+            ("{\"error\": 0}", "{\"error\":0}"),
+            ("{\"error\": false}", "{\"error\":false}"),
+            ("{\"error\": []}", "{\"error\":[]}"),
+            ("{\"error\": true}", "{\"error\":true}"),
+            (
+                "{\"type\": \"error\", \"error\": null}",
+                "{\"type\":\"error\",\"error\":null}",
+            ),
+            ("{\"type\": \"error\"}", "{\"type\":\"error\"}"),
+        ] {
+            let mut b = SseBuffer::new();
+            b.push(format!("{raw}\n\n").as_bytes());
+            let e = b.next_event().unwrap();
+            assert_eq!(e.data, want, "{raw}");
+            assert!(e.json().is_some(), "{raw}");
+        }
+        // 没有 error 字段 / error 为 null 且 type 不是小写 "error"：不是错误对象，旧行为原样
+        for raw in [
+            "{\"error\": null}",
+            "{\"type\": \"ERROR\", \"error\": null}",
+            "{\"type\": \"Error\"}",
+            "{\"type\": \"message\"}",
+            "{\"error\": null, \"type\": \"message\"}",
+        ] {
+            let mut b = SseBuffer::new();
+            b.push(format!("{raw}\n\n").as_bytes());
+            let e = b.next_event().unwrap();
+            assert_eq!(e.data, raw, "{raw}");
+        }
+    }
+
+    #[test]
+    fn bare_error_compacts_padding_keeps_member_order_and_handles_tail() {
+        // 前后空白与成员间空格的错误对象压成紧凑一行，成员顺序保留
+        let mut b = SseBuffer::new();
+        b.push(b"  {\"type\": \"error\", \"error\": {\"b\": 2, \"a\": 1}}  \n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.data, "{\"type\":\"error\",\"error\":{\"b\":2,\"a\":1}}");
+
+        // 没有结尾空行的多行错误：next_event 等不到，take_rest 后压成一行
+        let mut b = SseBuffer::new();
+        b.push(b"{\n  \"error\": {\n    \"code\": 500\n  }\n}");
+        assert!(b.next_event().is_none());
+        let e = b.take_rest().unwrap();
+        assert_eq!(e.data, "{\"error\":{\"code\":500}}");
+        assert!(b.take_rest().is_none());
+
+        // 单元素数组里不是错误对象（或元素不止一个）：保持旧行为整行原样
+        for raw in [
+            "[{\"error\": null}]",
+            "[{\"a\": 1}]",
+            "[\"x\"]",
+            "[]",
+            "[{\"error\":{\"code\":1}}, {\"error\":{\"code\":2}}]",
+        ] {
+            let mut b = SseBuffer::new();
+            b.push(format!("{raw}\n\n").as_bytes());
+            let e = b.next_event().unwrap();
+            assert_eq!(e.data, raw, "{raw}");
+        }
+
+        // 单元素数组里是错误对象（type 形式也算）：解包成紧凑对象，丢掉数组括号
+        let mut b = SseBuffer::new();
+        b.push(b"[ {\"type\": \"error\", \"error\": {\"message\": \"x\"}} ]\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.data, "{\"type\":\"error\",\"error\":{\"message\":\"x\"}}");
+    }
 }
