@@ -35,6 +35,8 @@ fn unwrap_function_response(r: &Value) -> String {
             if let Some(v) = map.get("output").or_else(|| map.get("error")) {
                 return match v {
                     Value::String(s) => s.clone(),
+                    // 上游把 null 解成 string 的零值（json.Unmarshal 对 null 不报错）
+                    Value::Null => String::new(),
                     other => other.to_string(),
                 };
             }
@@ -3066,13 +3068,17 @@ mod tests {
                     {"functionCall": {"name": "f"}},
                     {"functionCall": {"name": "f"}},
                     {"functionCall": {"name": "f"}},
+                    {"functionCall": {"name": "f"}},
+                    {"functionCall": {"name": "f"}},
                     {"functionCall": {"name": "f"}}
                 ]},
                 {"role": "user", "parts": [
                     {"functionResponse": {"name": "f", "response": {"output": "ok", "error": "no"}}},
                     {"functionResponse": {"name": "f", "response": "plain"}},
                     {"functionResponse": {"name": "f", "response": [1, 2]}},
-                    {"functionResponse": {"name": "f"}}
+                    {"functionResponse": {"name": "f"}},
+                    {"functionResponse": {"name": "f", "response": {"output": null}}},
+                    {"functionResponse": {"name": "f", "response": {"error": null}}}
                 ]}
             ]
         });
@@ -3088,5 +3094,7 @@ mod tests {
         assert_eq!(chat["messages"][2]["content"], "plain");
         assert_eq!(chat["messages"][3]["content"], "[1,2]");
         assert_eq!(chat["messages"][4]["content"], "");
+        assert_eq!(chat["messages"][5]["content"], "");
+        assert_eq!(chat["messages"][6]["content"], "");
     }
 }
