@@ -339,6 +339,118 @@ fn delta_thinking(delta: &Value) -> &str {
     ""
 }
 
+/// §4.311：前导思考块的开/闭标签，按开标签排（上游 `mag_chat.go` L1474 的
+/// `thoughtTags`：Gemini 的 OpenAI 兼容 API 要了 thought 时可能把思考写成正文
+/// 开头的 `<thought>…</thought>`，MiniMax 等模型则是开头的 `<think>…</think>`）。
+const THOUGHT_TAGS: [(&str, &str); 3] = [
+    ("<thought>", "</thought>"),
+    ("<thinking>", "</thinking>"),
+    ("<think>", "</think>"),
+];
+
+/// §4.311：前导思考块之前允许出现的空白（与上游 `leadSpace` 同：空格/制表/CR/LF，
+/// 中继把 Windows 换行写在标签前面时用得上）。
+fn trim_lead_space(s: &str) -> &str {
+    s.trim_start_matches([' ', '\t', '\r', '\n'])
+}
+
+/// §4.311：跟随「逐块读的文本是否在 Markdown 代码里」（行内 backtick span 到
+/// 该行尾为止，或 ``` 起的围栏块），移植上游 `mag_chat.go` L1533–1590 的 `mdCode`。
+/// 思考块里写在代码里的闭标签是示例、不是闭标签（上游 #2634：「使用 `<think>…</think>`
+/// 标签」曾把回复切断在示例的闭标签处）。
+#[derive(Default)]
+struct MdCode {
+    /// 开的行内 span 由几个反引号起（0 = 没有）
+    span: usize,
+    /// 开的围栏块由几个反引号起（0 = 没有）
+    fence: usize,
+    /// 过了这一行行首的空白
+    mid: bool,
+}
+
+impl MdCode {
+    /// 在 `s` 里找第一处代码之外的 `close`（接在之前读过的块之后读）；`last` 为真时
+    /// 末尾不留待续字节。返回 `(位置, 保留字节数)`：位置是 `Some(字节下标)` 时找到；
+    /// 否则末尾 `保留字节数` 字节可能是闭标签或反引号串的开头，要留到下一块再判。
+    fn find(&mut self, s: &str, close: &str, last: bool) -> (Option<usize>, usize) {
+        let b = s.as_bytes();
+        let mut j = 0usize;
+        while j < b.len() {
+            match b[j] {
+                b'`' => {
+                    let mut k = j;
+                    while k < b.len() && b[k] == b'`' {
+                        k += 1;
+                    }
+                    if k == b.len() && !last {
+                        return (None, b.len() - j);
+                    }
+                    let n = k - j;
+                    if self.fence > 0 {
+                        if !self.mid && n >= self.fence {
+                            self.fence = 0;
+                        }
+                    } else if self.span > 0 {
+                        if n == self.span {
+                            self.span = 0;
+                        }
+                    } else if !self.mid && n >= 3 {
+                        self.fence = n;
+                    } else {
+                        self.span = n;
+                    }
+                    self.mid = true;
+                    j = k;
+                }
+                b'\n' => {
+                    self.span = 0;
+                    self.mid = false;
+                    j += 1;
+                }
+                b' ' | b'\t' => {
+                    j += 1;
+                }
+                b'<' if self.span == 0 && self.fence == 0 => {
+                    if s[j..].starts_with(close) {
+                        return (Some(j), 0);
+                    }
+                    if !last && close.starts_with(&s[j..]) {
+                        return (None, b.len() - j);
+                    }
+                    self.mid = true;
+                    j += 1;
+                }
+                _ => {
+                    self.mid = true;
+                    j += 1;
+                }
+            }
+        }
+        (None, 0)
+    }
+}
+
+/// §4.311：整段回复的正文若以思考标签块开头（`<thought>…</thought>`、
+/// `<thinking>…</thinking>` 或 `<think>…</think>`），拆成 `(思考, 余下正文)`；
+/// 闭标签要在 Markdown 代码之外（`MdCode`），闭标签后的正文去掉首尾空白（上游
+/// `afterThought` 的 `TrimSpace`）。没有开标签或找不到闭标签时返回 `None`（保留原文）。
+fn split_leading_thought(t: &str) -> Option<(String, String)> {
+    let lead = trim_lead_space(t);
+    for (open, end) in THOUGHT_TAGS {
+        if let Some(rest) = lead.strip_prefix(open) {
+            let mut code = MdCode::default();
+            if let (Some(i), _) = code.find(rest, end, true) {
+                return Some((
+                    rest[..i].to_string(),
+                    rest[i + end.len()..].trim().to_string(),
+                ));
+            }
+            return None;
+        }
+    }
+    None
+}
+
 /// §4.307：Chat 回复带的思考（经 `thinking_of` 取）变成排在文本前面的
 /// `{"thought": true, "text": ...}` part（Gemini 的 thought part）。
 pub fn response_from_chat(chat: &Value, req_model: &str) -> Value {
@@ -358,13 +470,29 @@ pub fn response_from_chat(chat: &Value, req_model: &str) -> Value {
     let text = msg.get("content").map(text_of).unwrap_or_default();
     let calls = tool_calls_of(msg);
 
+    // §4.311：没有独立思考字段时，正文若以 `<thought>` / `<thinking>` / `<think>`
+    // 标签块开头（上游 `chatDecoder.text` 与 `afterThought`），该块算思考 part，
+    // 余下正文仍作 text part；有独立思考字段时不看正文标签（上游 decode L1745–1750：
+    // 有自己思考字段的回复不会再把思考写在正文里，正文里的标签是模型的话）。
+    let (tag_thought, text) = if think.is_empty() {
+        match split_leading_thought(&text) {
+            Some((t, rest)) => (t, rest),
+            None => (String::new(), text),
+        }
+    } else {
+        (String::new(), text)
+    };
+    let has_thought = !think.is_empty() || !tag_thought.is_empty();
+
     let mut parts: Vec<Value> = Vec::new();
     if !think.is_empty() {
         parts.push(json!({"thought": true, "text": think}));
+    } else if !tag_thought.is_empty() {
+        parts.push(json!({"thought": true, "text": tag_thought}));
     }
     // 只有思考、没有正文也没有工具调用时不补空文本 part；没有思考时与旧条件
     // `!text.is_empty() || calls.is_empty()` 完全等价。
-    if !text.is_empty() || (think.is_empty() && calls.is_empty()) {
+    if !text.is_empty() || (!has_thought && calls.is_empty()) {
         parts.push(json!({"text": text}));
     }
     for c in &calls {
@@ -411,6 +539,19 @@ pub struct GeminiStreamEncoder {
     ct: u64,
     tt: u64,
     finished: bool,
+    /// §4.311：开头攒着的正文（可能是思考标签的开头，或者还在思考块里待续的尾巴），
+    /// 对应上游 `chatDecoder` 的 `lead`。
+    lead: String,
+    /// §4.311：正在思考标签块里。
+    thought: bool,
+    /// §4.311：这个思考块的闭标签。
+    thought_close: &'static str,
+    /// §4.311：Markdown 代码跟踪（闭标签在代码里不算）。
+    code: MdCode,
+    /// §4.311：回复正文已经开始了，不再找标签。
+    past: bool,
+    /// §4.311：思考块刚关：闭标签后的换行从正文里去掉（跨块也去）。
+    trim: bool,
 }
 
 impl GeminiStreamEncoder {
@@ -423,6 +564,115 @@ impl GeminiStreamEncoder {
             ct: 0,
             tt: 0,
             finished: false,
+            lead: String::new(),
+            thought: false,
+            thought_close: "",
+            code: MdCode::default(),
+            past: false,
+            trim: false,
+        }
+    }
+
+    fn emit_thought(&self, text: &str, out: &mut Vec<Bytes>) {
+        let payload = json!({
+            "candidates": [{
+                "content": {"role": "model", "parts": [{"thought": true, "text": text}]},
+                "index": 0
+            }],
+            "modelVersion": self.model,
+        });
+        out.push(frame(None, &payload.to_string()));
+    }
+
+    fn emit_text(&self, text: &str, out: &mut Vec<Bytes>) {
+        let payload = json!({
+            "candidates": [{
+                "content": {"role": "model", "parts": [{"text": text}]},
+                "index": 0
+            }],
+            "modelVersion": self.model,
+        });
+        out.push(frame(None, &payload.to_string()));
+    }
+
+    /// §4.311：一段正文增量（上游 `mag_chat.go` L1478–1529 `chatDecoder.text` 的移植）。
+    /// 回复开头先把文字攒在 `lead` 里看是不是 `<thought>` / `<thinking>` / `<think>`
+    /// 的开标签（标签可以跨块，前缀也要等）；确认是标签就进思考块，块里的文字逐段发成
+    /// `{"thought": true, "text": …}` part，直到代码之外的闭标签（`MdCode`）；闭标签后的
+    /// `\r\n` 去掉（`trim`），其余发成 `{"text": …}` part。开头确定不是标签时，攒着的
+    /// 原文（含前导空白，不 trim）原样发成 text part，并且从此不再找标签（`past`）。
+    fn text(&mut self, s_in: &str, out: &mut Vec<Bytes>) {
+        let mut s: String = s_in.to_string();
+        if !self.past && !self.thought {
+            self.lead.push_str(&s);
+            let lead = trim_lead_space(&self.lead);
+            if THOUGHT_TAGS
+                .iter()
+                .any(|(open, _)| lead.len() < open.len() && open.starts_with(lead))
+            {
+                return;
+            }
+            let found = THOUGHT_TAGS
+                .iter()
+                .find(|(open, _)| lead.starts_with(open))
+                .copied();
+            let Some((open, close)) = found else {
+                self.past = true;
+                let raw = std::mem::take(&mut self.lead);
+                self.emit_text(&raw, out);
+                return;
+            };
+            let rest = trim_lead_space(&self.lead);
+            s = rest[open.len()..].to_string();
+            self.lead.clear();
+            self.thought = true;
+            self.thought_close = close;
+        }
+        if self.thought {
+            s = format!("{}{}", self.lead, s);
+            self.lead.clear();
+            let close = self.thought_close;
+            let (at, keep) = self.code.find(&s, close, false);
+            if let Some(i) = at {
+                if i > 0 {
+                    self.emit_thought(&s[..i], out);
+                }
+                self.thought = false;
+                self.past = true;
+                self.trim = true;
+                s = s[i + close.len()..].to_string();
+            } else {
+                let cut = s.len() - keep;
+                if cut > 0 {
+                    self.emit_thought(&s[..cut], out);
+                }
+                self.lead = s[cut..].to_string();
+                return;
+            }
+        }
+        if self.trim {
+            let t = s.trim_start_matches(['\r', '\n']).to_string();
+            if !t.is_empty() {
+                self.trim = false;
+            }
+            s = t;
+        }
+        if !s.is_empty() {
+            self.emit_text(&s, out);
+        }
+    }
+
+    /// §4.311：回复结束（finish_reason / `[DONE]` / 流尾）时把为看标签而攒着的开头原样
+    /// 还回去（上游 `chatDecoder.end`）：还在思考块里就算思考，否则算正文。
+    fn end(&mut self, out: &mut Vec<Bytes>) {
+        if self.lead.is_empty() {
+            return;
+        }
+        let lead = std::mem::take(&mut self.lead);
+        if self.thought {
+            self.emit_thought(&lead, out);
+        } else {
+            self.emit_text(&lead, out);
         }
     }
 
@@ -465,6 +715,7 @@ impl StreamEncoder for GeminiStreamEncoder {
             return out;
         }
         if ev.is_done() {
+            self.end(&mut out);
             self.flush_final(&mut out);
             return out;
         }
@@ -490,28 +741,21 @@ impl StreamEncoder for GeminiStreamEncoder {
         // final 块只带 tools 与 finishReason，不重复累积思考。
         let think = delta_thinking(delta);
         if !think.is_empty() {
-            let payload = json!({
-                "candidates": [{
-                    "content": {"role": "model", "parts": [{"thought": true, "text": think}]},
-                    "index": 0
-                }],
-                "modelVersion": self.model,
-            });
-            out.push(frame(None, &payload.to_string()));
+            self.emit_thought(think, &mut out);
+            // §4.311：有自己思考字段的回复不再把正文当标签读（上游 decode L1745–1750）。
+            if !self.thought && self.lead.is_empty() {
+                self.past = true;
+            }
         }
         if let Some(txt) = delta.get("content").and_then(Value::as_str) {
             if !txt.is_empty() {
-                let payload = json!({
-                    "candidates": [{
-                        "content": {"role": "model", "parts": [{"text": txt}]},
-                        "index": 0
-                    }],
-                    "modelVersion": self.model,
-                });
-                out.push(frame(None, &payload.to_string()));
+                self.text(txt, &mut out);
             }
         }
         if let Some(Value::Array(tcs)) = delta.get("tool_calls") {
+            if !tcs.is_empty() {
+                self.end(&mut out);
+            }
             for tc in tcs {
                 let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                 let e = self.tools.entry(idx).or_default();
@@ -527,6 +771,7 @@ impl StreamEncoder for GeminiStreamEncoder {
         }
         if let Some(fr) = c0.get("finish_reason").and_then(Value::as_str) {
             if !fr.is_empty() {
+                self.end(&mut out);
                 self.finish_reason = Some(fr.to_string());
                 self.flush_final(&mut out);
             }
@@ -535,7 +780,11 @@ impl StreamEncoder for GeminiStreamEncoder {
     }
 
     fn finish(&mut self) -> Vec<Bytes> {
-        Vec::new()
+        let mut out = Vec::new();
+        if !self.finished {
+            self.end(&mut out);
+        }
+        out
     }
 }
 
@@ -993,6 +1242,301 @@ mod tests {
         assert_eq!(
             content[1]["text"],
             "[attachment video/mp4: https://example.test/v.mp4]"
+        );
+    }
+
+    // ---- §4.311：回复正文开头的 `<thought>` / `<thinking>` / ` thinking` 标签块 ----
+
+    #[test]
+    fn a_wrapped_thought_block_in_a_whole_reply_becomes_a_thought_part() {
+        for (open, close) in [
+            ("<thought>", "</thought>"),
+            ("<thinking>", "</thinking>"),
+            ("<think>", "</think>"),
+        ] {
+            let content = format!("{open}why{close}Hi");
+            let chat = json!({
+                "model": "gemini-2.5-flash",
+                "choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}]
+            });
+            let res = response_from_chat(&chat, "gemini-2.5-flash");
+            assert_eq!(
+                res["candidates"][0]["content"]["parts"],
+                json!([{"thought": true, "text": "why"}, {"text": "Hi"}]),
+                "open {open}"
+            );
+        }
+    }
+
+    #[test]
+    fn leading_whitespace_and_line_breaks_around_the_tag_are_removed_in_a_whole_reply() {
+        let chat = json!({
+            "model": "gemini-2.5-flash",
+            "choices": [{"message": {
+                "role": "assistant",
+                "content": " \r\n<thinking>\nstep one\n</thinking>\r\n\r\nAnswer here"
+            }, "finish_reason": "stop"}]
+        });
+        let res = response_from_chat(&chat, "gemini-2.5-flash");
+        assert_eq!(
+            res["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "\nstep one\n"}, {"text": "Answer here"}])
+        );
+    }
+
+    #[test]
+    fn a_close_tag_inside_markdown_code_does_not_end_the_thought_block() {
+        // 闭标签写在行内 backtick span 里：是示例，不是闭标签；真正的闭标签在 span 之后。
+        let chat = json!({
+            "model": "gemini-2.5-flash",
+            "choices": [{"message": {
+                "role": "assistant",
+                "content": "<thought>use `</thought>` to close</thought>the answer"
+            }, "finish_reason": "stop"}]
+        });
+        let res = response_from_chat(&chat, "gemini-2.5-flash");
+        assert_eq!(
+            res["candidates"][0]["content"]["parts"],
+            json!([
+                {"thought": true, "text": "use `</thought>` to close"},
+                {"text": "the answer"}
+            ])
+        );
+        // 只有代码区里的闭标签、没有真闭标签：保留原文，不拆。
+        let chat = json!({
+            "model": "gemini-2.5-flash",
+            "choices": [{"message": {
+                "role": "assistant",
+                "content": "<thought>use `</thought>` only"
+            }, "finish_reason": "stop"}]
+        });
+        let res = response_from_chat(&chat, "gemini-2.5-flash");
+        assert_eq!(
+            res["candidates"][0]["content"]["parts"],
+            json!([{"text": "<thought>use `</thought>` only"}])
+        );
+    }
+
+    #[test]
+    fn a_thought_tag_that_only_wraps_thinking_gives_no_empty_text_part() {
+        let chat = json!({
+            "model": "gemini-2.5-flash",
+            "choices": [{"message": {
+                "role": "assistant",
+                "content": "<thought>why</thought>\r\n"
+            }, "finish_reason": "stop"}]
+        });
+        let res = response_from_chat(&chat, "gemini-2.5-flash");
+        assert_eq!(
+            res["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "why"}])
+        );
+    }
+
+    #[test]
+    fn a_reasoning_field_wins_over_thought_tags_in_the_text() {
+        let chat = json!({
+            "model": "gemini-2.5-flash",
+            "choices": [{"message": {
+                "role": "assistant",
+                "content": "<thought>model words</thought>Hi",
+                "reasoning_content": "why"
+            }, "finish_reason": "stop"}]
+        });
+        let res = response_from_chat(&chat, "gemini-2.5-flash");
+        assert_eq!(
+            res["candidates"][0]["content"]["parts"],
+            json!([
+                {"thought": true, "text": "why"},
+                {"text": "<thought>model words</thought>Hi"}
+            ])
+        );
+    }
+
+    #[test]
+    fn a_thought_tag_after_the_reply_text_has_begun_is_not_parsed() {
+        let chat = json!({
+            "model": "gemini-2.5-flash",
+            "choices": [{"message": {
+                "role": "assistant",
+                "content": "Hi <thought>not leading</thought>"
+            }, "finish_reason": "stop"}]
+        });
+        let res = response_from_chat(&chat, "gemini-2.5-flash");
+        assert_eq!(
+            res["candidates"][0]["content"]["parts"],
+            json!([{"text": "Hi <thought>not leading</thought>"}])
+        );
+        // 开标签前面只有一段不是空白前缀的文字时，整段都是正文。
+        let chat = json!({
+            "model": "gemini-2.5-flash",
+            "choices": [{"message": {
+                "role": "assistant",
+                "content": "Note <thought>x</thought>"
+            }, "finish_reason": "stop"}]
+        });
+        let res = response_from_chat(&chat, "gemini-2.5-flash");
+        assert_eq!(
+            res["candidates"][0]["content"]["parts"],
+            json!([{"text": "Note <thought>x</thought>"}])
+        );
+    }
+
+    #[test]
+    fn a_streamed_thought_tag_split_across_chunks_becomes_thought_then_text() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"<thou\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ght>why</thou\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ght>Hi\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "why"}])
+        );
+        assert_eq!(
+            events[1]["candidates"][0]["content"]["parts"],
+            json!([{"text": "Hi"}])
+        );
+        assert_eq!(events[2]["candidates"][0]["finishReason"], "STOP");
+        assert_eq!(events[2]["candidates"][0]["content"]["parts"], json!([]));
+    }
+
+    #[test]
+    fn a_streamed_reply_that_is_plain_text_is_flushed_as_soon_as_it_is_not_a_tag() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"<\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"div>hello\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"text": "<div>hello"}])
+        );
+        assert_eq!(events[1]["candidates"][0]["finishReason"], "STOP");
+    }
+
+    #[test]
+    fn a_streamed_close_tag_inside_an_inline_code_span_is_not_the_close() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"<thought>use `</thought>\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"` to close</thought>after\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}]\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        let joined: String = events
+            .iter()
+            .filter_map(|e| {
+                let p = e.pointer("/candidates/0/content/parts/0")?;
+                if p["thought"] == true {
+                    p["text"].as_str().map(|s| format!("[think]{s}"))
+                } else {
+                    p["text"].as_str().map(|s| format!("[text]{s}"))
+                }
+            })
+            .collect();
+        assert_eq!(
+            joined, "[think]use `</thought>[think]` to close[text]after",
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_streamed_close_tag_after_line_breaks_drops_them_from_the_answer() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"<thinking>why</thinking>\\r\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"\\n\\nanswer\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}]\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "why"}])
+        );
+        assert_eq!(
+            events[1]["candidates"][0]["content"]["parts"],
+            json!([{"text": "answer"}])
+        );
+    }
+
+    #[test]
+    fn a_streamed_incomplete_open_tag_is_flushed_as_text_when_the_reply_ends() {
+        // 只到 "<thi" 就结束：finish_reason 时把攒着的开头原样还给正文（上游 end）。
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"<thi\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}]\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"text": "<thi"}])
+        );
+        assert_eq!(events[1]["candidates"][0]["finishReason"], "STOP");
+    }
+
+    #[test]
+    fn a_streamed_thought_block_still_open_at_the_end_is_flushed_as_thought() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"<thought>still thinking\"}}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "still thinking"}])
+        );
+    }
+
+    #[test]
+    fn a_streamed_reply_with_a_reasoning_field_does_not_parse_thought_tags() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"why\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"<thought>words</thought>Hi\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}]\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "why"}])
+        );
+        assert_eq!(
+            events[1]["candidates"][0]["content"]["parts"],
+            json!([{"text": "<thought>words</thought>Hi"}])
         );
     }
 }
