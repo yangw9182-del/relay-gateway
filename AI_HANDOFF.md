@@ -51100,6 +51100,100 @@ if let Some(desc) = d.get("description") {
 4. **未移植**（同 §4.331.8 … §4.346.8）：google 原生工具、`groundingMetadata` / `KSearch`、响应侧 `functionCall.id` / `thoughtSignature`、§4.327.4 系统提示词 JSON 追加、输出侧 `args_object` 对齐 `argsOf`、`responseId`。
 5. **接续候选**：(a) `gemini_call_args`（§4.339）的 `args` 缺键 / `args: null` / 非对象标量（字符串 `"x"`、数字、布尔、数组）整请求回归——目前只有 §4.339 的单测，未过 `request_to_chat`；(b) 流式 `finish()` 在无 `finish_reason` / 无 `[DONE]` 流尾的整帧回归（`frames` 的 `end` 帧：内容/usage/STOP），既有 L3053 只测了 `totalTokenCount` 与 `modelVersion`，未断言 `content.parts` 含 lead 尾巴与 `index: 0`；(c) `response_from_chat` 在 `choices` 为空 / 非数组时的整帧行为；(d) `gemini_json_schema` 的 `nullable` + 无 `type` + `anyOf` 数组（L4322 已测单一分支，可补多分支/非数组 anyOf 原样）；(e) `allowedFunctionNames` 与 `tools` 为空/全过滤时的 `tool_choice` 交互（L4470/L4505 已测一部分）。
 
+### 4.347 Gemini schema 规范化纯测试回归：属性名不被当关键字、字面量数据不递归（上游 #7957 / ac24902487 两个测试移植）
+
+#### 4.347.1 本轮范围与依据
+
+§4.347.8 调研上游 yetone/magpie 近期提交时发现 **ac24902487 (#7957)**「a Gemini schema's property named type, example or nullable stays a property」：上游 `jsonSchema` 以前把对象里的每个键都当 schema 关键字遍历——`properties` 里名叫 `example` / `nullable` / `propertyOrdering` 的属性被丢、名叫 `type` 的属性值被小写、`default` / `const` / `enum` / `examples` 里的数据被当 schema 改写。上游把键处理拆进 `walk` 闭包后只在这些位置认关键字：
+
+- 名字位置：`properties` / `patternProperties` / `$defs` / `definitions` 下的键是属性/定义名，**不**当 `nullable` / `example` / `propertyOrdering` 丢，也不当 `type` 小写；只递归它们的值；
+- 数据位置：`default` / `const` / `enum` / `examples` 原样保留、不递归；
+- schema 位置：`type` 字符串（或字符串数组元素）小写；`nullable: true` 后处理（有字符串 `type` 且不是 `null` → `[type, "null"]`；没有 `type` 或为 `null` 且 `anyOf` 是数组 → 末尾追加 `{"type": "null"}`）。
+
+本地 `gemini_json_schema`（`gemini.rs` L78–140）在 §4.327 就是按这套规则写的，与上游改后逐分支一致；但既有 §4.327 测试（L4242 / L4274 / L4291 / L4322 / L4355）只覆盖了单层普通属性与单分支 `anyOf`，**没有**锁定「属性名恰为 `example` / `nullable` / `propertyOrdering` / `type`」「`default` / `const` / `enum` / `examples` 的值恰是长得像 schema 的对象」「`$defs` / `definitions` / `patternProperties` 的键名不被当关键字」「`oneOf` 不在处理范围」这些边界。本轮从上游两个测试（`gemini_schema_names_test.go` 85 行、`gemini_schema_values_test.go` 33 行）整移植为两个 `#[test]` 追加到 `mod tests` 末尾，**生产代码一行不改**。
+
+#### 4.347.2 测试 1：`schema_keywords_inside_properties_are_property_names` 的规则表
+
+一个 11 属性 schema 同时放进 `tools[0].functionDeclarations[0].parameters` 与 `generationConfig.responseSchema`，断言两处都等于 `want`（且 `serde_json::to_string` 字节一致，键序保留）：
+
+| 属性名 / 声明 | schema 里的写法 | 规范化结果 | 规则 |
+|---|---|---|---|
+| `example` | `{"type":"STRING","example":"e.g. this"}` | `{"type":"string"}` | 属性名不丢；`example` 是 Gemini 自己的关键字 → 丢 |
+| `nullable` | `{"type":"BOOLEAN"}` | `{"type":"boolean"}` | 属性名保留，`type` 小写 |
+| `propertyOrdering` | `{"type":"STRING"}` | `{"type":"string"}` | 属性名保留 |
+| `type` | `{"type":"STRING","enum":["a","b"]}` | `{"type":"string","enum":["a","b"]}` | 属性名 `type` 不特殊；其值里的 `type` 正常小写；`enum` 数据原样 |
+| `note` | `{"type":"STRING","nullable":true}` | `{"type":"string","nullable":true}` → `{"type":["string","null"]}` | `nullable: true` + 字符串 `type` → `[type,"null"]` |
+| `list` | `{"type":"ARRAY","items":{"type":"INTEGER"},"nullable":true}` | `{"type":["array","null"],"items":{"type":"integer"}}` | `items` 递归；`nullable` 后处理保留 `nullable` 原有键序位置 |
+| `either` | `{"anyOf":[{"type":"STRING"},{"type":"INTEGER"}],"nullable":true}` | `{"anyOf":[{"type":"string"},{"type":"integer"},{"type":"null"}]}` | 无 `type` + `anyOf` 数组 → 末尾追加 null 分支（多分支） |
+| `plain` | `{"type":"STRING","nullable":false}` | `{"type":"string"}` | `nullable: false` 也丢（不等于 true 不后处理） |
+| `none` | `{"type":"NULL","nullable":true}` | `{"type":"null"}` | `type` 是 `"null"`（小写后）→ 不再包成 `[null,"null"]` |
+| `pick` | `{"type":"STRING","enum":["a","b"],"nullable":true}` | `{"type":["string","null"],"enum":["a","b"]}` | `enum` 在 `type` 之后原样 |
+| `loose` | `{"description":"anything","nullable":true}` | `{"description":"anything"}` | 无 `type` 无 `anyOf`，`nullable` 丢弃不追加 |
+
+顶层 `required: ["type"]` 原样、顶层 `propertyOrdering` 数组丢弃；`want` 里 `properties` 的子对象键序与输入一致（`type` / `items` / `anyOf` / `enum` 的位置按原键序）。
+
+第二段：`generationConfig.responseJsonSchema`（不走 `responseSchema`）的 `$defs` / `definitions` / `patternProperties` 键是名字：
+
+```json
+{"type":"object","properties":{"e":{"$ref":"#/$defs/example"}},
+ "$defs":{"example":{"type":"string"},"nullable":{"type":"integer"}},
+ "definitions":{"example":{"type":"string"}},
+ "patternProperties":{"nullable":{"type":"boolean"}}}
+```
+
+断言 `response_format.json_schema.schema` 与输入**整体相等**（`$defs` 里名叫 `example` / `nullable` 的键保留，`patternProperties` 里名叫 `nullable` 的键保留，值里的 `type` 已是小写所以逐字节相同）。
+
+#### 4.347.3 测试 2：`schema_literal_values_stay_data` 的规则表
+
+`value = {"type":"STRING","example":"literal","nullable":true,"propertyOrdering":["type"],"nested":{"type":"OBJECT"}}`（故意长得像 schema：带 `type` 大写、`example`、`nullable`、`propertyOrdering`、嵌套 `type`）。对 `key ∈ {default, const, enum, examples}`：
+
+| `key` | 输入里的值 `data` | 输出 | 规则 |
+|---|---|---|---|
+| `default` | `value` 对象 | 原样 `value`（`type` 仍 `"STRING"`、`example`/`nullable`/`propertyOrdering`/`nested.type` 都在） | `default` 是数据，不递归、不规范化 |
+| `const` | `value` 对象 | 原样 | 同上 |
+| `enum` | `[value]` | 原样 | `enum` 数组整体原样，不递归数组元素 |
+| `examples` | `[value]` | 原样 | 同上 |
+
+每种 `key` 同时断言两路：`gemini_json_schema(&raw) == want`；以及经 `request_to_chat` 的 `tools[0].function.parameters == want`。`want` 里 `properties.type` 正常转成 `{"type":"string"}`，其余只有 `<key>` 的数据原样。
+
+#### 4.347.4 契约与逐字节等价范围
+
+- **生产代码零改动**：只在 `mod tests` 末尾 L5772–5894 追加注释 + 两个 `#[test]`，`gemini.rs` L1–1837 与 §4.347 完全一致；所有输入行为不变（无相关输入逐字节等价）。
+- **只锁定既有行为**：两个测试在 §4.347 的代码上已通过（未改一行即 590 passed）；作用是把 `gemini_json_schema`（及 `request_to_chat` 的 `tools.parameters` / `response_format` 两路）的键/值规则钉死在协议层：以后有人重写 schema 遍历（把 `properties` 键当关键字、把 `default`/`enum` 数据递归）会先在这里红。
+- **与既有测试不重叠**：§4.327 L4322 已覆盖单分支 `anyOf` + 顶层 `default`/`const`/`enum`/`examples`（无 `properties` 里的同名属性、无 `default` 值自身像 schema 的嵌套）；L4355 `plain_json_schema_parameters_are_byte_identical` 只覆盖普通属性名（`q`/`n`）与 `additionalProperties:false`；本轮补的是**关键字形状的属性名**与**像 schema 的字面量数据**两侧。
+- **测试辅助复用**：只用了 `json!`、`gemini_json_schema`、`request_to_chat`；无新增 helper。
+
+#### 4.347.5 新增测试（2 个，`mod tests` L5772–5894）
+
+| 测试（L） | 输入 | 断言 |
+|---|---|---|
+| `schema_keywords_inside_properties_are_property_names`（L5775–5855） | 11 属性 schema 同时进 `tools[0].functionDeclarations[0].parameters` 与 `generationConfig.responseSchema`；第二请求用 `responseJsonSchema` 带 `$defs`/`definitions`/`patternProperties` | 两路 `parameters` / `response_format.json_schema.schema` 都等于 `want` 且 `to_string` 字节一致；第二路 schema 与输入 `defs` 相等 |
+| `schema_literal_values_stay_data`（L5858–5894） | 4 个数据键 × 像 schema 的 `value`（`enum`/`examples` 用数组） | `gemini_json_schema(&raw) == want` 且 `request_to_chat` 的 `tools[0].function.parameters == want`，数据原样 |
+
+既有测试全部不改仍过；gw-protocol 588 → **590 passed**。
+
+#### 4.347.6 变更文件、门禁与提交
+
+- `crates/gw-protocol/src/gemini.rs`：§4.347 前 251173 B / 5771 行 → **256796 B / 5895 行 / 0 CR**，blob `ba7b96b3831519401858be6b97bb9a9dcfda9a56`。
+- 改动：仅 `mod tests` 末尾 L5772–5894（§4.347 注释 L5772、测试 1 L5775–5855、测试 2 L5858–5894、末 `}` L5895）；生产代码零改动。
+- 提交：`test(gemini): keep schema property names and literal data straight (§4.347)`，父 `380a3b17f393f4d0a0ffb16a52f857417859e739`（bump 0.2.243），commit `e8d5e60a7313e02d1f8bb435ea1f2f9f84e33072`，tree `4145818322478fdceb189bab7aa4052a1ae28e22`（base_tree `1a6d6cb338f743f2951ce3b6babfa3ad9788794c`）。
+- 门禁（`CARGO_INCREMENTAL=0`）：`rustfmt --edition 2021 crates/gw-protocol/src/gemini.rs` RC=0；`rustfmt --check` gemini.rs RC=0；`cargo test -p gw-protocol` **590 passed**（588 + 2）RC=0；`cargo check --workspace` RC=0（48.13s）；`cargo test --workspace` RC=0（gw-api 99 / gw-cli 4 / gw-core 34 / gw-protocol 590 / gw-runtime 146 / Doc-tests 0）；`cargo clippy -p gw-protocol --all-targets` RC=0（5 条既有 warning 全在 `chat.rs` L1648 / L1868 / L3737 / L3773 / L3815；gemini.rs 0 条）。
+- 上游代码：`ac24902487` patch（`internal/gateway/gemini.go` +27-5、`gemini_schema_names_test.go` +85、`gemini_schema_values_test.go` +33、`docs/subsystems/gateway-routing.md` +1，本地缓存 `mag_ac24902487.patch.txt`）；本地 `gemini.rs` L78–140 `gemini_json_schema`、L749–797 tools、L661–721 generationConfig。
+
+#### 4.347.7 行号对照（§4.347 后 `gemini.rs`：256796 B / 5895 行 / 0 CR）
+
+- L1–13 模块头与 import；L21 `extract_gemini_system`；L45–66 `unwrap_function_response`（§4.341）；L78–140 `gemini_json_schema`（§4.327 规范化，**§4.347 测试锁定，未改**）；L144 `gemini_own_key`；L159 `snake_to_camel_key`；L176 `camel_keys`；L213 `gemini_camel`；L224 `GeminiSynthId`；L273 `gemini_call_args`；L282 `request_to_chat`（L321–329 role §4.342；L382–391 text §4.343；L487–508 functionCall / L509–646 functionResponse 配对 §4.322/§4.336/§4.341；L661–721 generationConfig；L749–797 tools 其中 L765–777 description §4.345、L782–789 parameters §4.347 锁定）；L830 `push_gemini_segment`；L908 `json_mime`；L929 `thinking_effort`；L1240 `response_from_chat`；L1334 `GToolAcc`；L1342 `GeminiStreamEncoder`；L1539 `flush_final`；L1584 `gemini_status_name`；L1604 `stream_error_status`；L1617 `stream_error_message`；L1629 `impl StreamEncoder` / L1630 `on_event`；L1807 `finish`；L1838 `mod tests`；L2013 `stream_payloads`；L3026 `frames`；L3731 `explicit_call_id_is_kept_and_matched_by_an_idless_response`；L3780 `two_idless_calls_of_one_name_pair_in_order`；L4172 `stream_error_status_prefers_status_then_plain_number_code`；L4242 `openapi_parameters_are_normalized_to_json_schema`；L4291 `response_json_schema_takes_precedence_and_is_normalized`；L4322 `nullable_without_type_appends_a_null_anyof_branch_and_data_keywords_are_kept`；L4355 `plain_json_schema_parameters_are_byte_identical`；L4882 `idless_calls_get_deterministic_ordinal_ids_across_turns`；L5010 `explicit_ids_do_not_consume_ordinals_and_orphan_responses_get_the_next_one`；L5432 `a_fully_snake_case_request_matches_its_camel_case_twin`；L5577 `snake_to_camel_key_edge_shapes_and_gemini_camel_noop`；L5626 `a_null_tool_description_becomes_an_empty_string`（§4.345）；L5657 `parameters_take_parameters_json_schema_as_is_and_fallback_to_parameters`（§4.347）；L5692 `finish_reasons_survive_whole_and_streamed_gemini_frames`（§4.347）；**§4.347 注释 L5772，测试 1 L5775–5855，测试 2 L5858–5894，末 `}` L5895**。
+
+#### 4.347.8 已知取舍与接续
+
+1. **纯测试、零生产改动**：两个测试在旧代码上已通过，本轮不改 `gemini.rs` 生产部分。
+2. **上游 #7957 已如实一致**：本地 §4.327 的 `gemini_json_schema` 与上游 `ac24902487` 改后的 `walk` 逻辑逐分支一致，本轮只补回归；无「只记录不改」的差异项。
+3. **上游 919c8b934a (#2262) 已记录不改**：本地 `request_to_chat` 的 `pending_calls` 从 §4.322 起就是同名 FIFO `pop_front`（显式 id 走 `position` + `remove`），与上游新 `open` 队列 + `slices.DeleteFunc` 等价；上游新增的 `dropSecondAnswers`（Chat→Gemini/Vertex build 丢同一 call 的第二次回答，含图片）本地无该构建层，Chat 侧 `tool_pairs_out` 按既有测试 `a_second_tool_answer_for_the_same_call_is_left_as_it_came`（L5529）故意不动重复回答——只记录不移植。
+4. **上游 3484c5a475 (#10314)**：thought-only 回复带 counted usage 时的「空回复」判定（`chatThoughtEmpty` → 502）是上游网关策略，本地无该判定（且 §4.307 已记录 hideThoughts 不移植）——只记录。
+5. **上游 8c733bb362（裸 JSON 错误行）**：上游 `sse_bare.go` 把流里单独成行的 JSON 错误对象（可跨多行 pretty JSON、单元素数组包裹）改写成 `data: <compact>\n\n`；本地 `sse.rs::parse_block` 现只把**首个**非空非注释裸行当 data（不看是否 error、不 compact、不跨行）。属共享 SSE 分词改动（`relay.rs`/`protocols_ext.rs` 消费），风险中高，本轮不移植，留作后续候选。
+6. **未移植清单**（同 §4.331.8 … §4.347.8）：google 原生工具、`groundingMetadata` / `KSearch`、响应侧 `functionCall.id` / `thoughtSignature`、§4.327.4 系统提示词 JSON 追加、输出侧 `args_object` 对齐 `argsOf`、`responseId`、`stopToGemini`、`gemini_partial.go`（#9072 Chat opt-in 分片工具参数，插件层）、PDF 转发（#10443）、copilot schema 合并（#10473）。
+7. **接续候选**：(a) `sse.rs` 裸 JSON 错误行：纯测试锁定现状（单行 `{"error":{...}}` → `SseBuffer` 交 `ev.data`；非 error 裸行也交；多行 pretty 只首行；裸行在 `data:` 行之后被忽略）或按上游 `sse_bare.go` 只对「无 `data:`/`event:` 行」的块做 error 识别（需先评估对 `relay.rs` / `protocols_ext.rs` 共享路径的影响）；(b) `response_from_chat` 在 `choices` 为空 / 非数组时的整帧行为（`first_choice` → None → 空 parts + STOP？未测）；(c) `responseJsonSchema: null` + `responseSchema` 对象回落（`.filter(is_object)`，§4.327 仅代码记录）；(d) 流式 `finish()` 无 `finish_reason` / 无 `[DONE]` 流尾时 `end` 帧的 `content.parts` 与 `index:0` 断言（既有 L3053 只测 usage/modelVersion）；(e) `gemini_json_schema` `nullable:true` + `type:["STRING","null"]` 已是数组时的后处理（当前只在 `type` 为 String 时包，数组时不动——未测）。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
