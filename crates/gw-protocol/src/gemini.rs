@@ -12,10 +12,23 @@ use crate::chat::{
 use crate::sse::{frame, SseEvent};
 use crate::StreamEncoder;
 
+/// §4.334：读 `systemInstruction`（上游 `geminiText`，mag_gemini.go L563–591）。
+///
+/// 三种形态：裸字符串原样用（空串不算）；`{"parts": [...]}`（gContent）；
+/// 顶层 `[...]`（parts 数组）。每个 part 只取 `thought` 不为 true 的非空
+/// `text`，用 `\n\n` 连接；什么都没拼出来就是没有系统提示词。以前只认识
+/// 对象里的 `parts`，也不跳过 `thought: true` 的 part。
 fn extract_gemini_system(v: &Value) -> Option<String> {
-    let parts = v.get("parts").and_then(Value::as_array)?;
+    if let Value::String(s) = v {
+        return (!s.is_empty()).then(|| s.clone());
+    }
+    let parts = match v {
+        Value::Array(a) => a,
+        _ => v.get("parts").and_then(Value::as_array)?,
+    };
     let texts: Vec<&str> = parts
         .iter()
+        .filter(|p| p.get("thought").and_then(Value::as_bool) != Some(true))
         .filter_map(|p| p.get("text").and_then(Value::as_str))
         .filter(|s| !s.is_empty())
         .collect();
@@ -4471,5 +4484,83 @@ mod tests {
         let chat = request_to_chat(&odd, "gemini-2.5-flash", false).unwrap();
         assert_eq!(chat["tools"].as_array().unwrap().len(), 1);
         assert!(chat.get("tool_choice").is_none(), "{chat}");
+    }
+    // ---- §4.334：systemInstruction 的 geminiText 形态（裸字符串 / parts 数组 / 跳过 thought） ----
+
+    #[test]
+    fn system_instruction_accepts_a_bare_string_and_a_parts_array() {
+        let bare = json!({
+            "systemInstruction": "You are helpful.",
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}]
+        });
+        let chat = request_to_chat(&bare, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(
+            chat["messages"][0],
+            json!({"role": "system", "content": "You are helpful."}),
+            "{chat}"
+        );
+        assert_eq!(chat["messages"].as_array().unwrap().len(), 2);
+
+        let array = json!({
+            "system_instruction": [{"text": "first"}, {"text": "second"}],
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}]
+        });
+        let chat = request_to_chat(&array, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["messages"][0]["role"], "system");
+        assert_eq!(chat["messages"][0]["content"], "first\n\nsecond");
+
+        let content = json!({
+            "systemInstruction": {"role": "system", "parts": [
+                {"text": "only text"},
+                {"inlineData": {"mimeType": "image/png", "data": "AA=="}}
+            ]},
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}]
+        });
+        let chat = request_to_chat(&content, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["messages"][0]["content"], "only text");
+    }
+
+    #[test]
+    fn thought_parts_inside_system_instruction_are_skipped() {
+        let req = json!({
+            "systemInstruction": {"parts": [
+                {"text": "real rule"},
+                {"thought": true, "text": "hidden reasoning"},
+                {"thought": false, "text": "second rule"}
+            ]},
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["messages"][0]["role"], "system");
+        assert_eq!(chat["messages"][0]["content"], "real rule\n\nsecond rule");
+
+        let only_thought = json!({
+            "systemInstruction": [{"thought": true, "text": "hidden"}],
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}]
+        });
+        let chat = request_to_chat(&only_thought, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["messages"][0]["role"], "user");
+        assert_eq!(chat["messages"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn empty_system_instruction_adds_no_system_message() {
+        for si in [
+            json!(""),
+            json!({"parts": []}),
+            json!({"parts": [{"text": ""}]}),
+            json!([{"text": ""}]),
+            json!(null),
+            json!(42),
+        ] {
+            let req = json!({
+                "systemInstruction": si,
+                "contents": [{"role": "user", "parts": [{"text": "hi"}]}]
+            });
+            let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+            let msgs = chat["messages"].as_array().unwrap();
+            assert_eq!(msgs.len(), 1, "{chat}");
+            assert_eq!(msgs[0]["role"], "user");
+        }
     }
 }
