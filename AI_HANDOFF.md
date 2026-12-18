@@ -52566,6 +52566,139 @@ if let Some(desc) = d.get("description") {
 4. **未移植**：无新项。
 5. **接续候选**：(a) `completions.rs` `request_to_chat` 边界（messages 数组、多 system、stop 数组、stream 透传）；(b) `chat.rs` `without_ollama_options` / `without_empty_tools` / `without_tool_strict` / `with_history_tools` 剩余边界（`tools` 非数组、消息里的 `tools` 键、空 `tool_choice`）；(c) `chat.rs` `chat_delta` / `text_of` / `role_of` 等读值助手直接单测；(d) 继续巡查上游 yetone/magpie 新提交。
 
+### 4.364 completions.rs 九个纯测试：`request_to_chat` 的 prompt 各形与白名单字段，Ollama 请求侧的 model / options / format / think / messages 工具配对与图片，Ollama 回复与流帧的字段收口
+
+#### 4.364.1 本轮范围与依据
+
+§4.352 与 §4.353 一带已给 `completions.rs` 的整包回复与流式跳过空 delta 加了测试，但 Ollama 换算（§4.300 移植的 `ollama_chat.go`）与 legacy `request_to_chat` 的大半分支从来只有 15 个既有测试覆盖主路径（L653–1040：数组 prompt 取首项、字符串 prompt、流末尾 `[DONE]`、generate 的 system 在前、`format: json`/schema、工具结果按 id/名/顺序配、images 成 data URL、整包回复对象参数、流式两行、非 Ollama 字段原样、流 error 帧、too_large/vendor code、`error:null` 不动、整包 completion 保留字段、流式跳过空 delta）。读生产代码可见一批**未被任何断言锁住**的边界：
+
+- **`request_to_chat`**（L13–54）：非对象报 `请求体必须是 JSON 对象`；`prompt` 缺失 / `null` / 空数组 / 首项非串 → 空串；数字 / 布尔 / 对象走 `to_string`；只搬白名单 8 键（`max_tokens`/`temperature`/`top_p`/`stop`/`presence_penalty`/`frequency_penalty`/`seed`/`user`），`n`/`echo`/`logprobs`/`suffix` 不搬；`stream` 非布尔当 `false`；`model` 缺失不写、为 `null` 原样写 `null`。既有测试只覆盖字符串与数组 prompt、`stream` 布尔。
+- **`ollama_request_to_chat`**（L193–282）：非对象 / 缺 model / model 非串 / model 全空白都报 `model is required`（空串报错同）；model 去首尾空白；`stream` 恒 `false`（请求里给 `true` 也不理）；`tools` 只在 `/api/chat` 且是非空数组时搬，`[]`/字符串/对象/`null` 不写；generate 的 `system` 只认非空字符串，`prompt` 缺失成 `""`，`messages` 非数组当 `[]`；`options` 非对象整段忽略，`temperature`/`stop` 为 `null` 不写，`num_predict` 只在 `> 0` 时写且小数截断（`12.9` → `12`），`0`/`-1`/`-2`/字符串/`null` 不写，`num_ctx` 不搬；`think` 非空字符串 → `reasoning_effort`，空串 / `null` / 布尔忽略，数字 / 数组报 `invalid think value`。
+- **`ollama_response_format`**（L285–310）：串先 trim，`"json"` → `json_object`；空串 / 空白 / `null` 不写；以 `{` 开头就 `from_str`，坏 JSON 报 `invalid format`；`"xml"`、`" [1] "`（trim 后以 `[` 开头）、数字、数组、布尔都报 `invalid format`；对象直接成 `json_schema`，`name` 恒 `"response"`。
+- **`ollama_messages`**（L368–467）：role 转小写；`user` 非串 content 成 `""`；`system`/`developer` 保留并用各自 role；assistant 的 `thinking` 空串不写 `reasoning_content`；`tool_calls` 里 `id` 为空 / 非串 → `call_<消息下标>_<调用下标>`；`arguments` 走 `ollama_call_args`：`None`/`null`/空白串 → `"{}"`，串 trim，非串走 `to_string`（数字 `3` → `"3"`）；新 assistant 带非空 `tool_calls` 会 `open.clear()` 清掉前一条未认领的调用；`content` 为空串且带调用时写 `null`；空 `tool_calls` 数组不写 `tool_calls` 键；`tool` 结果先按 `tool_call_id` 配，空 id 且给 `tool_name` 按名字配，空 id 且没有可配时按顺序取 `open[0]`；显式给了 id 没配上原样留下（不进 `open` 也不报错）；`open` 空且 id 空报 `messages[<i>]: a tool result with no tool call before it`；tool 带图时图另起一条 `{"role":"user","content":[parts]}`；未知 role 或缺失 role 报 `messages[<i>]: unknown role "<role>"`（缺失为空串）。
+- **`ollama_tool_calls` / `ollama_call_args_obj` / `ollama_response_from_chat`**（L491–592）：无名调用跳过但 `index` 仍是原下标；缺 id / 空串 id → `call_<原下标>`；合法 JSON 串换成 JSON 值，坏的非空文本包成 JSON 字符串，空白串 / `null` / 缺失 → `{}`，对象原样、数字原样；非数组 `tool_calls` / 全是无名 → 不写 `tool_calls` 键；`finish_reason` 只 `"length"` 给 `length`，其余（`tool_calls`/`stop`/`null`/`7`/缺失）都归 `stop`；`usage` 的 `prompt_tokens`/`completion_tokens` 只认 `as_i64`（字符串、小数不写）；`usage:null` 不写计数；无 choice 时仍给空内容的 `stop` 回复；`reasoning_content` 映射成 `thinking`（generate 放顶层、chat 放 message）；generate 形状没有 `message` 键。
+- **`ollama_stream_frames`**（L598–645）：generate 判定 = 顶层有没有 `response` 键；第一行是克隆后写 `done:false` 并删 `done_reason`/`prompt_eval_count`/`eval_count`；最后一行只带 `model`（缺省 `""`）、`created_at`（有才带）、`done:true`、`done_reason`（缺省 `"stop"`）、generate 的 `response:""` 或 chat 的 `message:{role,content:""}`、`prompt_eval_count`/`eval_count`（有才带）；非对象回复直接 `to_string()` + `\n`。
+- **`ollama_image_type` / `ollama_content` / `ollama_images`**（L313–365）：九种前缀（`iVBORw0KGgo`→png、`/9j/`→jpeg、`R0lGOD`→gif、`UklGR`→webp、`Qk`→bmp、`SUkq`/`TU0A`→tiff，其余含空串 → png）；已带 `data:` 前缀原样透传；空文本只出图片 part；`images` 非数组 / `null` → 空；数组只留字符串项；generate 侧 `images` 同样过滤并进 user 的 parts。
+
+本轮**只加 9 个纯测试**直接调用公开入口（`request_to_chat`、`ollama_request_to_chat`、`ollama_response_from_chat`、`ollama_stream_frames`），并顺带调用私有助手（`ollama_tool_calls`、`ollama_image_type`、`ollama_content`、`ollama_images`），`completions.rs` 生产代码一行不改（L1–1062 与 §4.363 发布版本逐字节一致），无相关输入逐字节等价旧路径。
+
+#### 4.364.2 规则表
+
+**`request_to_chat`**（测试 1，L1066–1134）：
+
+| 输入 | 断言 |
+|---|---|
+| `[]` / `"hi"` / `7` / `null` | `Err` 含 `请求体必须是 JSON 对象` |
+| 无 `prompt` / `prompt:null` / `[]` / `[7,"b"]` | `messages == [{"role":"user","content":""}]` |
+| `prompt:7` / `true` / `{"a":1}` | content 分别 `"7"` / `"true"` / `"{\"a\":1}"` |
+| 带白名单 8 键 + `stream:"yes"` + `n`/`echo`/`logprobs`/`suffix`，无 `model` | 8 键原值搬；`stream=false`；无 `model` 键；四个多余键不出现 |
+| `stream:true` | `stream=true` |
+| `model:null` | `model` 键存在且为 `null` |
+
+**`ollama_request_to_chat`**（测试 2–4，L1137–1293）：
+
+| 输入 | 断言 |
+|---|---|
+| `[]` / `"m"` / `{}` / `{"model":7}` / `{"model":"  "}` | `Err` |
+| `{"model":"  m  ","messages":[],"stream":true,"tools":[fn]}` chat | `model=="m"`、`stream==false`、`tools[0].function.name=="f"` |
+| `tools` 为 `[]` / `"x"` / `{}` / `null` | 无 `tools` 键 |
+| generate 带 `tools:[fn]` | 无 `tools` 键 |
+| generate `{"model":"m","system":7}` / `system:""` | 分别 1 条 user（content ""）与只 1 条消息；`prompt` 缺失成 "" |
+| chat `messages:"none"` | `messages == []` |
+| `options:{temperature:null,top_p:0.9,seed:42,presence_penalty:-0.5,frequency_penalty:0.25,stop:null,num_predict:0,num_ctx:8192}` | temperature/stop/max_tokens/num_ctx 都不出现；其余四值原样 |
+| `num_predict` 为 `0`/`-1`/`-2`/`"12"`/`null` | 无 `max_tokens` |
+| `num_predict:12.9` | `max_tokens == 12` |
+| `options:"fast"` | 无 `temperature` |
+| `think:"high"` | `reasoning_effort == "high"` |
+| `think` 为 `""`/`null`/`true`/`false` | 无 `reasoning_effort` |
+| `think` 为 `5` / `["high"]` | `Err` 含 `invalid think value` |
+| `format:"  json  "` / `" json "` | `response_format == {"type":"json_object"}` |
+| `format` 为 `""`/`"   "`/`null` | 无 `response_format` |
+| `format:"  {\"type\":\"array\",\"items\":{\"type\":\"string\"}}  "` | `json_schema:{name:"response",schema:{type:"array",items:{type:"string"}}}` |
+| `format:{}` | `json_schema:{name:"response",schema:{}}` |
+| `format` 为 `"{bad"` / `"xml"` / `" [1] "` / `7` / `[]` / `true` | `Err` 含 `invalid format` |
+
+**`ollama_messages` 与工具配对**（测试 5–6，L1296–1430）：
+
+| 输入 | 断言 |
+|---|---|
+| 7 条消息：`USER content:7`；`SYSTEM "be"`；`developer "dev"`；`ASSISTANT "said"` `thinking:"plan"` 3 个调用（id "" args null；id 5 args `"  {\"k\":1}  "`；无 id args 3）；tool `tool_name:"b"` content A；tool `tool_call_id:"zzz"` content Z；tool（无 id/name）content C | 0 `user content ""`；1 `system be`；2 `developer dev`；3 content said + reasoning_content plan，调用 id 分别 `call_3_0`/`call_3_1`/`call_3_2`，args 分别 `"{}"` / `"{\"k\":1}"` / `"3"`；4 `tool_call_id:call_3_1` A；5 `zzz Z` 原样；6 `call_3_0 C`（顺序取第一个） |
+| assistant（无 content，调用 a）→ assistant `content:""` 调用 b → tool 无 id | 第二条 content 为 `null`；第三条 `tool_call_id == "call_1_0"`（前一条未认领被清） |
+| assistant `content:"x"` `thinking:""` `tool_calls:[]`；assistant `content:""` 调用 c1 f；tool `tool_call_id:"c1"` `content:"res"` `images:["iVBORw0KGgoAAA"]` | 共 4 条；0 为 `{role:"assistant",content:"x"}`（无 reasoning_content、无 tool_calls 键）；2 为 tool c1 res；3 为 `{role:"user",content:[{type:"image_url",image_url:{url:"data:image/png;base64,iVBORw0KGgoAAA"}}]}` |
+| 消息 1 为 `{"role":"wizard"}` 或 `{"content":"x"}` | `Err` 含 `messages[1]` 与 `"wizard"` / `""` |
+| 回复 6 个调用：无名；id "" 名 bad args `"not json"`；id c 名 obj args `{a:1}`；无 id 名 num args 5；id e 名 ws args `"   "`；id n 名 nil args null | 得 5 个：`call_1` index 1 args 原串；`c` index 2 args `{a:1}`；`call_3` index 3 args `5`；`e` args `{}`；`n` args `{}`；message 无 `thinking` |
+| `tool_calls` 为 `"bad"` / `7` / 全无名数组 | message 无 `tool_calls` 键 |
+
+**`ollama_response_from_chat` / `ollama_stream_frames` / 图片**（测试 7–9，L1433–1575）：
+
+| 输入 | 断言 |
+|---|---|
+| 回复 `content:"ok" reasoning_content:"why" finish_reason:"length" usage{prompt_tokens:3,completion_tokens:4}` chat | `message.thinking=="why"`、`done_reason=="length"`、`prompt_eval_count==3`、`eval_count==4` |
+| 同上 generate | `thinking` 在顶层、`response=="ok"`、`done_reason=="length"`、无 `message` 键 |
+| `finish_reason` 分别 `tool_calls`/`stop`/`null`/`7` 且无 usage | 都是 `stop`，无计数键 |
+| `usage{prompt_tokens:"3",completion_tokens:2.5}` | 两个计数都不写 |
+| `usage:null` | 不写计数 |
+| `choices:[]` | `message == {role:"assistant",content:""}`、`done==true`、`done_reason=="stop"` |
+| stream generate 回复含 `response/thinking/created_at/done_reason/prompt_eval_count/eval_count` | 两行；首行保留 response/thinking/created_at，`done:false`，无 `done_reason`/两计数；末行 model/created_at/`response:""`/`done:true`/`done_reason:"length"`/两计数，无 `message`/`thinking` |
+| stream chat 回复缺 model/created_at/done_reason | 末行 `model:""`、无 `created_at`、`done_reason:"stop"`、`message=={role:"assistant",content:""}`、无 `response` |
+| 非对象 `"raw"` / `[1,2]` | 字节分别 `"raw"\n` / `[1,2]\n` |
+| `ollama_image_type` 九个头 | png/jpeg/gif/webp/bmp/tiff/tiff/png/png |
+| `ollama_content("cap", ["data:image/jpeg;base64,QUJD","R0lGOD"])` | `[text cap, image_url data:image/jpeg;base64,QUJD, image_url data:image/gif;base64,R0lGOD]` |
+| `ollama_content("", ["Qk0e"])` / `("", [])` | 只有图 part / 纯空串 |
+| `ollama_images(["a",7,null,"b"])` / `"a"` / `None` | `["a","b"]` / 空 / 空 |
+| generate `{"model":"m","prompt":"p","images":["/9j/abc",5]}` | user content `[text p, image_url data:image/jpeg;base64,/9j/abc]` |
+
+#### 4.364.3 契约与逐字节等价范围
+
+- **生产代码零改动**：只在 `mod tests` 末尾追加 §4.364 注释 + 9 个 `#[test]`；`completions.rs` L1–1062（全部生产代码与既有 15 个测试）与 §4.363 发布版本逐字节一致。
+- **只锁定既有行为**：9 个测试一次通过，未改生产代码、未改既有测试；首跑即 667 passed（658 + 9）。
+- **既有测试不重叠**：既有 15 个测试（L653–1040）测的是「形状能走通」的典型输入；本轮锁定的是非典型输入下的报错文案、缺省值、清表、下标与门槛。
+- **额外说明**：测试 6 的 `id` 为数字 `5` 的调用 → `call_3_1`（因为 `as_str` 解失败），与 Ollama 0.12 前无 id 的调用同路。
+
+#### 4.364.4 与上游的差异 / 说明
+
+- **口径来源**：Ollama 换算移植自上游 `internal/gateway/ollama_chat.go` 的 `ollamaChatBody` / `ollamaMessages` / `ollamaContent` / `ollamaImageType` / `part` / `toolCalls`（§4.300），legacy `/v1/completions` 桥接移植自上游 `/v1/completions` → Chat 的请求/回复转换。上游近期提交（d90ba57e19 live Responses 计数、c027ec755f kept Responses spool、d422a7e09b canned refusal、2cdd48b07e / 56be849508 effort、77f9a1f0b8 Anthropic message_delta restart、6cdb542403 Gemini 首帧前 error HTTP 状态、16d72913a4 sse 缓冲复用、60335d0341 参数分片就地读）均不涉及本地 completions/Ollama 路径，本轮无上游对照变更。
+- **`ollama_image_type` 不解码**：上游解前 64 字符走 `http.DetectContentType`；本地直接比 base64 头（覆盖 png/jpeg/gif/webp/bmp/tiff），认不出兜底 `image/png`（文档 §4.300.8 已记）。
+- **`ollama_stream_frames` 整包拆行**：本地不逐块转 NDJSON（要经 relay encoder 注入），把整包当第一行 + 补一行 done（文档 §4.300 注释与 .8 已记）。
+- **`ollama_response_from_chat` 不报耗时三项**：`total_duration` / `prompt_eval_duration` / `eval_duration` 本地没有逐块读数（注释 L488–490）。
+- **未移植**：无新增（本轮纯测试）。
+
+#### 4.364.5 新增测试（9 个，`mod tests` L1063–1575）
+
+| 测试（L） | 覆盖 |
+|---|---|
+| `request_to_chat_prompt_shapes_errors_and_copied_fields`（L1066–1134） | 非对象报错；prompt 七形；白名单 8 键搬运；stream 非布尔 false；model 缺失/null |
+| `ollama_request_model_checks_stream_and_tools_gating`（L1137–1179） | model 报错/trim；stream 恒 false；tools 四种不搬与 generate 不搬；system 非串/空；prompt 缺失；messages 非数组 |
+| `ollama_options_numeric_edges_and_think_values`（L1182–1240） | options null 跳过、num_predict ≤0/非数跳过、12.9→12、options 非对象；think 各值 |
+| `ollama_format_string_schema_object_and_invalid_forms`（L1243–1293） | format 空白 trim、空/null 不写、schema 串/对象、六种 invalid format |
+| `ollama_messages_roles_tool_matching_and_image_followups`（L1296–1394） | 7 条角色与配对全形；清表；content null；tool 带图另起 user；空 tool_calls；空 thinking；未知/缺失 role 报错 |
+| `ollama_tool_calls_keep_original_indexes_and_wrap_bad_arguments`（L1397–1430） | 6 调用的 index/id/args；非数组与全无名不写键 |
+| `ollama_response_thinking_finish_reason_and_usage_fields`（L1433–1469） | thinking chat/generate；done_reason 五形；usage 坏/缺/null；无 choice |
+| `ollama_stream_frames_generate_shape_and_non_object_reply`（L1472–1519） | generate 两行字段迁移；chat 缺省；非对象裸串两形 |
+| `ollama_image_prefixes_data_url_passthrough_and_non_string_images`（L1522–1575） | 九前缀；data: 透传；空文本；images 过滤；generate 侧图片 |
+
+既有 15 个测试全部不改仍过；gw-protocol 658 → **667 passed**。
+
+#### 4.364.6 变更文件、门禁与提交
+
+- `crates/gw-protocol/src/completions.rs`：§4.364 前 40205 chars / 42033 B / 1062 行 → **65562 B / 1576 换行（split 1577 末空串）/ 0 CR**，blob `40eaef41fc255728a0556b6384edbd3756555271`。
+- 改动：仅 `mod tests` 末尾（§4.364 注释 L1063、九测试 L1066–1575、末 `}` L1576）；生产代码零改动。
+- 提交：`test(completions): pin request_to_chat and Ollama conversion edges (§4.364)`，父 `65e6236e41e976607d23e8c77c62119467305d6f`（bump 0.2.260），commit `81a9798612e99708e2b1deda046320c88439a791`，tree `292cbcb8f19f37af18cea866c6b480cb10759b7f`（base_tree `0e920777a59d0793b8a792af3c446003a4e769ea`）。
+- 门禁（`CARGO_INCREMENTAL=0`）：`rustfmt --edition 2021 crates/gw-protocol/src/completions.rs` RC=0；`rustfmt --check` RC=0；`cargo test -p gw-protocol` **667 passed**（658 + 9）RC=0；`cargo check --workspace` RC=0（50.46s）；`cargo test --workspace` RC=0（gw-api 99 / gw-cli 4 / gw-core 34 / gw-protocol 667 / gw-runtime 146 / Doc-tests 0）；`cargo clippy -p gw-protocol --all-targets` RC=0（5 条既有 warning 全在 `chat.rs` L1648 / L1868 / L3737 / L3773 / L3815，本轮新增零条）。
+
+#### 4.364.7 行号对照（`completions.rs` §4.364 后：65562 B / 1576 换行 / 0 CR）
+
+- L13–54 `request_to_chat`（L21–30 prompt 分支；L35–48 白名单；L49–52 stream 布尔收口）；L57–83 `response_from_chat`；L86–100 `CompletionsStreamEncoder`；L103–163 `on_event`（L104–106 done 之后静音；L121–138 error 帧；L139–141 无 choice 丢弃；L147–149 空 delta 且无 finish 丢弃）；L165–172 `finish`；L193–282 `ollama_request_to_chat`（L197–205 model；L209–227 generate/chat；L232–238 tools 门控；L239–243 format；L246–271 options；L272–280 think）；L285–310 `ollama_response_format`；L313–322 `ollama_images`；L325–342 `ollama_content`；L349–365 `ollama_image_type`；L368–467 `ollama_messages`（L373–377 role 小写；L398–425 assistant 调用与清表；L428–462 tool 配对与带图）；L470–483 `ollama_call_args`；L491–544 `ollama_response_from_chat`（L505–508 finish；L513–529 generate/chat；L535–542 usage）；L547–574 `ollama_tool_calls`；L580–592 `ollama_call_args_obj`；L598–645 `ollama_stream_frames`；L647 `mod tests`；L653–1040 既有 15 个测试；L1044–1061 §4.352；**§4.364 注释 L1063、九测试至 L1575、末 `}` L1576**。
+
+#### 4.364.8 已知取舍与接续
+
+1. **纯测试、零生产改动**：9 个测试在旧代码上一次通过。
+2. **`ollama_messages` 的 `<消息下标>` 用原列表下标**：被跳过的 system/user 消息也计入 `i`；新 assistant 消息会清空上一条 assistant 的未认领调用表——同一轮连续两条 assistant 工具调用时后者作废前者（测试已锁定）。
+3. **`ollama_response_from_chat` 的 usage 只认 JSON 整数**：`3.0` 这类浮点在 `serde_json` 里是 f64 不是 i64，不写计数；`prompt_tokens` 缺失时只写 `eval_count`。
+4. **`request_to_chat` 的 `prompt` 数组只取首项**：`["first","second"]` 用首项（既有测试），首项不是字符串则成空串（本轮锁定）；不做 join。
+5. **未移植**：无新项。
+6. **接续候选**：(a) `chat.rs` `without_ollama_options` / `without_empty_tools` / `without_tool_strict` / `with_history_tools` 剩余边界（`tools` 非数组、消息里的 `tools` 键、空 `tool_choice`、`tools:null`）；(b) `chat.rs` `chat_delta` / `text_of` / `role_of` / `first_choice` / `resp_model` 等读值助手直接单测；(c) `gemini.rs` / `responses.rs` 请求侧边界（多 system、工具配对、schema 分支）；(d) 继续巡查上游 yetone/magpie 新提交。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
