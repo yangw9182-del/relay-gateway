@@ -518,7 +518,20 @@ pub fn response_from_chat(chat: &Value, req_model: &str) -> Value {
         .and_then(|c| c.get("finish_reason"))
         .and_then(Value::as_str);
 
-    let think = thinking_of(msg);
+    let base_think = thinking_of(msg);
+    // §4.315：非流式回复的 `message.content` 也可能是 typed parts 数组（Mistral
+    // 的思考放在 `{"type":"thinking","thinking":…}` 元素里）；`thinking_of` 只看
+    // 顶层字段，照 §4.314 流式的读法把数组里的思考接在字段之后（上游
+    // `mag_chattidy.go` L680–700 的 `flattenContent`：整条消息数组里的 thinking
+    // 并进 `reasoning_content`，已有的在前、数组的在后）。数组之外的 content
+    // （字符串 / null / 缺失）`parts_text` 返回 None，`think` 与旧值逐字节相同。
+    let parts = msg.get("content").and_then(parts_text);
+    let think = match &parts {
+        Some((_, think_part)) if !think_part.is_empty() => format!("{base_think}{think_part}"),
+        _ => base_think,
+    };
+    // 正文仍走 `text_of`：它已按 type 认 text/output_text/input_text/summary_text/空类型，
+    // 本来就不把 `type:"thinking"` 的元素算正文，数组输入与旧输出逐字节相同。
     let text = msg.get("content").map(text_of).unwrap_or_default();
     let calls = tool_calls_of(msg);
 
@@ -1945,6 +1958,146 @@ mod tests {
         assert_eq!(
             events[1]["candidates"][0]["content"]["parts"],
             json!([{"text": "!"}])
+        );
+    }
+
+    // ---- §4.315：非流式 `message.content` 是 typed parts 数组时的 thinking 元素（上游 flattenContent whole） ----
+
+    #[test]
+    fn a_nonstream_typed_parts_message_reads_thinking_elements_as_a_thought_part() {
+        let chat = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "hmm"},
+                        {"type": "text", "text": "Hi"}
+                    ]
+                },
+                "finish_reason": "stop"
+            }]
+        });
+        let res = response_from_chat(&chat, "gemini-2.5-flash");
+        assert_eq!(
+            res["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "hmm"}, {"text": "Hi"}])
+        );
+    }
+
+    #[test]
+    fn a_nonstream_thinking_element_may_be_a_list_of_text_parts() {
+        let chat = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": [{"text": "a"}, {"text": "b"}]},
+                        {"type": "text", "text": "Hi"}
+                    ]
+                },
+                "finish_reason": "stop"
+            }]
+        });
+        let res = response_from_chat(&chat, "gemini-2.5-flash");
+        assert_eq!(
+            res["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "ab"}, {"text": "Hi"}])
+        );
+    }
+
+    #[test]
+    fn nonstream_typed_parts_thinking_is_appended_after_the_reasoning_field() {
+        let chat = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "reasoning_content": "A",
+                    "content": [
+                        {"type": "thinking", "thinking": "B"},
+                        {"type": "text", "text": "Hi"}
+                    ]
+                },
+                "finish_reason": "stop"
+            }]
+        });
+        let res = response_from_chat(&chat, "gemini-2.5-flash");
+        assert_eq!(
+            res["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "AB"}, {"text": "Hi"}])
+        );
+    }
+
+    #[test]
+    fn a_nonstream_typed_parts_message_with_only_thinking_has_no_text_part() {
+        let chat = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "thinking", "thinking": "hmm"}]
+                },
+                "finish_reason": "stop"
+            }]
+        });
+        let res = response_from_chat(&chat, "gemini-2.5-flash");
+        assert_eq!(
+            res["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "hmm"}])
+        );
+    }
+
+    #[test]
+    fn a_nonstream_typed_parts_message_without_thinking_keeps_the_plain_text_part() {
+        let chat = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Hi"}]
+                },
+                "finish_reason": "stop"
+            }]
+        });
+        let res = response_from_chat(&chat, "gemini-2.5-flash");
+        assert_eq!(
+            res["candidates"][0]["content"]["parts"],
+            json!([{"text": "Hi"}])
+        );
+        let plain = json!({
+            "choices": [{
+                "message": {"role": "assistant", "content": "Hi"},
+                "finish_reason": "stop"
+            }]
+        });
+        assert_eq!(
+            response_from_chat(&plain, "gemini-2.5-flash"),
+            response_from_chat(&plain, "gemini-2.5-flash")
+        );
+        assert_eq!(
+            response_from_chat(&plain, "gemini-2.5-flash")["candidates"][0]["content"]["parts"],
+            json!([{"text": "Hi"}])
+        );
+    }
+
+    #[test]
+    fn a_nonstream_thinking_element_keeps_the_text_tag_block_literal() {
+        let chat = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "hmm"},
+                        {"type": "text", "text": "<thought>literal</thought>"}
+                    ]
+                },
+                "finish_reason": "stop"
+            }]
+        });
+        let res = response_from_chat(&chat, "gemini-2.5-flash");
+        assert_eq!(
+            res["candidates"][0]["content"]["parts"],
+            json!([
+                {"thought": true, "text": "hmm"},
+                {"text": "<thought>literal</thought>"}
+            ])
         );
     }
 }
