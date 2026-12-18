@@ -11215,4 +11215,172 @@ mod tests {
             }})
         );
     }
+
+    // ---- §4.363：b64_decode / b64_encode_std / std_base64 直接单测、may_mend_usage 与 has_bytes 的原始字节边界、chat_tool_key / empty_content 直接单测 ----
+
+    #[test]
+    fn b64_decode_is_lenient_about_tail_bits_and_only_accepts_its_own_alphabet() {
+        assert_eq!(b64_decode(b"", false), Some(Vec::new()));
+        assert_eq!(b64_decode(b"", true), Some(Vec::new()));
+        assert_eq!(b64_decode(b"YWJj", false), Some(b"abc".to_vec()));
+        assert_eq!(b64_decode(b"YWJjZA", false), Some(b"abcd".to_vec()));
+        // 5 个字符：30 位里只够 3 个字节，末尾 6 位丢掉。
+        assert_eq!(b64_decode(b"YWJjZ", false), Some(b"abc".to_vec()));
+        // 末尾不足一字节的余位不要求为零（Go 非 strict 解码）。
+        assert_eq!(b64_decode(b"AB", false), Some(vec![0]));
+        assert_eq!(b64_decode(b"AC", false), Some(vec![0]));
+        // 两套字母表互不认对方的特有字符。
+        assert_eq!(b64_decode(b"-_8", true), Some(vec![0xfb, 0xff]));
+        assert_eq!(b64_decode(b"-_8", false), None);
+        assert_eq!(b64_decode(b"+/8", false), Some(vec![0xfb, 0xff]));
+        assert_eq!(b64_decode(b"+/8", true), None);
+        // 解码器不认 '='（std_base64 先裁掉尾部 '=' 才调用）、空白与换行也是非法字符。
+        assert_eq!(b64_decode(b"YWJj=", false), None);
+        assert_eq!(b64_decode(b"YW Jj", false), None);
+        assert_eq!(b64_decode(b"YWJj\n", false), None);
+        assert_eq!(b64_decode(b"YWJj!", true), None);
+    }
+
+    #[test]
+    fn b64_encode_std_pads_every_chunk_length_and_roundtrips_through_decode() {
+        assert_eq!(b64_encode_std(b""), "");
+        assert_eq!(b64_encode_std(b"a"), "YQ==");
+        assert_eq!(b64_encode_std(b"ab"), "YWI=");
+        assert_eq!(b64_encode_std(b"abc"), "YWJj");
+        assert_eq!(b64_encode_std(b"hello"), "aGVsbG8=");
+        assert_eq!(b64_encode_std(&[0xfb, 0xff]), "+/8=");
+        assert_eq!(b64_encode_std(&[0xff, 0xff, 0xff]), "////");
+        // 1..7 字节的各种余数：编码结果去掉 padding 再解码，能回到原字节。
+        for raw in [
+            &b""[..],
+            &b"a"[..],
+            &b"ab"[..],
+            &b"abc"[..],
+            &b"abcd"[..],
+            &b"abcde"[..],
+            &b"abcdef"[..],
+            &b"abcdefg"[..],
+        ] {
+            let enc = b64_encode_std(raw);
+            let stripped = enc.trim_end_matches('=');
+            assert_eq!(
+                b64_decode(stripped.as_bytes(), false).as_deref(),
+                Some(raw),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn std_base64_trims_any_trailing_padding_but_leaves_mid_padding_and_junk_alone() {
+        // 长度正好是 4 的倍数（标准字母表、无 URL 安全字母）先走「已对齐」分支：看着多带了 '=' 也不动。
+        assert_eq!(std_base64("YWJj===="), None);
+        // 长度不是 4 的倍数才会进解码：尾部多个 '=' 全裁掉再解，按标准重写并补标准 padding。
+        assert_eq!(std_base64("YWJj="), Some("YWJj".to_string()));
+        assert_eq!(std_base64("YQ==="), Some("YQ==".to_string()));
+        // 全是 '=' 且长度是 4 的倍数：标准字母表长度已对齐 → 不动。
+        assert_eq!(std_base64("===="), None);
+        // 长度 3 的 "==="：先裁成空串，解出空字节 → 重写成空串。
+        assert_eq!(std_base64("==="), Some(String::new()));
+        // '=' 夹在中间 / 长度不是 4 的倍数而带空格 / 非法感叹号：解码器不认 → 不动。
+        assert_eq!(std_base64("YQ==YQ"), None);
+        assert_eq!(std_base64("YW=jA"), None);
+        assert_eq!(std_base64("YW Jj"), None);
+        assert_eq!(std_base64("YWJj!"), None);
+        // URL 安全串带一个或两个尾部 '='：先裁再解，写成标准带 padding。
+        assert_eq!(std_base64("-_8="), Some("+/8=".to_string()));
+        assert_eq!(std_base64("-_8=="), Some("+/8=".to_string()));
+    }
+
+    #[test]
+    fn has_bytes_and_may_mend_usage_scan_plain_bytes_without_json_parsing() {
+        assert!(has_bytes(b"hello", b""));
+        assert!(has_bytes(b"", b""));
+        assert!(!has_bytes(b"", b"a"));
+        assert!(!has_bytes(b"abc", b"abcd"));
+        assert!(has_bytes(b"abc", b"abc"));
+        assert!(has_bytes(b"xxabcxx", b"abc"));
+        // 没有 "usage" 键时，光有缓存字段名或两个 cached_tokens 都不算。
+        assert!(!may_mend_usage(br#"{"prompt_cache_hit_tokens":2}"#));
+        assert!(!may_mend_usage(
+            br#"{"cached_tokens":1,"other":{"cached_tokens":2}}"#
+        ));
+        assert!(!may_mend_usage(
+            br#"{"cached_tokens_x":1,"xcached_tokens":2,"zzcached_tokens":3}"#
+        ));
+        // "usage" 只在字符串值里也算（原始字节查找）；两处 cached_tokens（嵌套或平铺）才 true。
+        assert!(may_mend_usage(
+            br#"{"note":"usage","prompt_cache_hit_tokens":1}"#
+        ));
+        assert!(may_mend_usage(
+            br#"{"usage":{"cached_tokens":1,"nested":{"cached_tokens":2}}}"#
+        ));
+        // 非 UTF-8 字节同样按字节切片查找。
+        let mut raw = vec![0xff, 0xfe];
+        raw.extend_from_slice(br#"{"usage":{"num_cached_tokens":2}}"#);
+        assert!(may_mend_usage(&raw));
+        assert!(!may_mend_usage(b"\xff\xfe"));
+    }
+
+    #[test]
+    fn chat_tool_key_prefers_function_name_then_top_level_name_then_hash_type() {
+        assert_eq!(
+            chat_tool_key(&json!({"type":"function","function":{"name":"f"},"name":"top"})),
+            "f"
+        );
+        assert_eq!(
+            chat_tool_key(&json!({"function":{"name":""},"name":"top"})),
+            "top"
+        );
+        assert_eq!(
+            chat_tool_key(&json!({"function":{"name":7},"name":"top"})),
+            "top"
+        );
+        assert_eq!(chat_tool_key(&json!({"function":"f","name":"top"})), "top");
+        assert_eq!(
+            chat_tool_key(&json!({"name":"top","type":"function"})),
+            "top"
+        );
+        assert_eq!(
+            chat_tool_key(&json!({"name":7,"type":"function"})),
+            "#function"
+        );
+        assert_eq!(
+            chat_tool_key(&json!({"name":"","type":"function"})),
+            "#function"
+        );
+        assert_eq!(chat_tool_key(&json!({"type":"web_search"})), "#web_search");
+        assert_eq!(chat_tool_key(&json!({"type":7})), "#");
+        assert_eq!(chat_tool_key(&json!({"type":null})), "#");
+        assert_eq!(chat_tool_key(&json!({})), "#");
+        assert_eq!(chat_tool_key(&json!("web_search")), "#");
+        assert_eq!(chat_tool_key(&json!(null)), "#");
+    }
+
+    #[test]
+    fn empty_content_accepts_only_missing_blank_text_or_blank_text_parts() {
+        assert!(empty_content(None));
+        assert!(empty_content(Some(&Value::Null)));
+        assert!(empty_content(Some(&json!(""))));
+        assert!(empty_content(Some(&json!([]))));
+        assert!(empty_content(Some(&json!([{"type":"text","text":""}]))));
+        assert!(empty_content(Some(
+            &json!([{"type":"text","text":""},{"type":"text","text":""}])
+        )));
+        // 有空白字符、非 text 类型、缺 type / 缺 text、非对象 part、非字符串 / 非数组内容都不算空。
+        assert!(!empty_content(Some(&json!(" "))));
+        assert!(!empty_content(Some(&json!("x"))));
+        assert!(!empty_content(Some(&json!([{"type":"text","text":" "}]))));
+        assert!(!empty_content(Some(&json!([{"type":"text"}]))));
+        assert!(!empty_content(Some(&json!([{"text":""}]))));
+        assert!(!empty_content(Some(
+            &json!([{"type":"input_text","text":""}])
+        )));
+        assert!(!empty_content(Some(&json!([{"type":"image_url"}]))));
+        assert!(!empty_content(Some(&json!([42]))));
+        assert!(!empty_content(Some(&json!([null]))));
+        assert!(!empty_content(Some(&json!(0))));
+        assert!(!empty_content(Some(&json!({}))));
+        assert!(!empty_content(Some(&json!(false))));
+    }
 }
