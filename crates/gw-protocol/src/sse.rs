@@ -104,21 +104,67 @@ fn find_separator(buf: &[u8]) -> Option<(usize, usize)> {
 fn parse_block(body: &[u8]) -> SseEvent {
     let text = String::from_utf8_lossy(body);
     let mut ev = SseEvent::default();
+    // §4.348：没有 SSE 字段的块可能是上游直接吐的裸 JSON（不是严格 SSE）。旧行为只收
+    // 首行，这里额外记下所有非空裸行；若整块是一个 JSON 错误对象（或只含一个元素的
+    // 数组包着它），按上游 `sse_bare.go` 的 `bareError` 压成一行 data 事件。
+    let mut saw_field = false;
+    let mut bare: Vec<&str> = Vec::new();
     for line in text.lines() {
         let line = line.trim_end_matches('\r');
         if let Some(rest) = line.strip_prefix("event:") {
+            saw_field = true;
             ev.event = rest.trim().to_string();
         } else if let Some(rest) = line.strip_prefix("data:") {
+            saw_field = true;
             if !ev.data.is_empty() {
                 ev.data.push('\n');
             }
             ev.data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
-        } else if ev.data.is_empty() && !line.trim().is_empty() && !line.starts_with(':') {
+        } else if !line.trim().is_empty() && !line.starts_with(':') {
             // 少数站直接吐裸 JSON（不是严格 SSE），当 data 收下
-            ev.data.push_str(line);
+            if ev.data.is_empty() {
+                ev.data.push_str(line);
+            }
+            bare.push(line);
+        }
+    }
+    if !saw_field && !bare.is_empty() {
+        if let Some(compact) = bare_error(&bare.join("\n")) {
+            ev.data = compact;
         }
     }
     ev
+}
+
+/// §4.348：上游 `sse_bare.go` 的 `bareError`（#8c733bb362）。单独成行的裸 JSON 若是
+/// 厂商的错误对象，压成一行 JSON 当 data 事件交出：Google `{"error":{"code",
+/// "message","status"}}`、OpenAI `{"error":{...}}`、Anthropic `{"type":"error",
+/// "error":{...}}`，或只含一个这种对象的数组（Google 的 JSON 数组流）。其它返回 None，
+/// 调用方保持旧行为逐字节不变。成员顺序保留（工作区 serde_json 开了 preserve_order）。
+fn bare_error(text: &str) -> Option<String> {
+    let t = text.trim();
+    let owned;
+    let t = if t.starts_with('[') {
+        let list: Vec<serde_json::Value> = serde_json::from_str(t).ok()?;
+        if list.len() != 1 {
+            return None;
+        }
+        owned = list.into_iter().next()?.to_string();
+        owned.as_str()
+    } else {
+        t
+    };
+    if !t.starts_with('{') {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(t).ok()?;
+    let obj = v.as_object()?;
+    let is_error_type = obj.get("type").and_then(serde_json::Value::as_str) == Some("error");
+    let carries_error = obj.get("error").map(|e| !e.is_null()).unwrap_or(false);
+    if !is_error_type && !carries_error {
+        return None;
+    }
+    Some(v.to_string())
 }
 
 /// 构造一个 SSE 事件字节串。
@@ -182,5 +228,125 @@ mod tests {
         let e = b.next_event().unwrap();
         assert_eq!(e.event, "content_block_delta");
         assert_eq!(e.data, "{\"a\":1}");
+    }
+
+    // ---- §4.348：裸 JSON 错误对象成 data 事件（上游 sse_bare.go 的 bareError） ----
+
+    #[test]
+    fn a_bare_error_object_becomes_one_data_event() {
+        // Google 的裸错误行（单行）本就当 data 收下；成员顺序保持不变
+        let mut b = SseBuffer::new();
+        b.push(b"{\"error\":{\"code\":400,\"message\":\"Request contains an invalid argument.\",\"status\":\"INVALID_ARGUMENT\"}}\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(
+            e.data,
+            "{\"error\":{\"code\":400,\"message\":\"Request contains an invalid argument.\",\"status\":\"INVALID_ARGUMENT\"}}"
+        );
+        assert_eq!(e.json().unwrap()["error"]["status"], "INVALID_ARGUMENT");
+
+        // 空行之后即使没有结尾空行，take_rest 也给出同一事件
+        let mut b = SseBuffer::new();
+        b.push(b"{\"error\":{\"code\":429,\"message\":\"slow down\"}}");
+        assert!(b.next_event().is_none());
+        let e = b.take_rest().unwrap();
+        assert_eq!(e.json().unwrap()["error"]["code"], 429);
+        assert!(b.take_rest().is_none());
+
+        // Anthropic 形状：{type:"error"} 即使没有 error 字段也算；OpenAI 形状带空白
+        let mut b = SseBuffer::new();
+        b.push(b"{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.json().unwrap()["type"], "error");
+        assert_eq!(e.data.split('\n').count(), 1);
+    }
+
+    #[test]
+    fn a_pretty_printed_bare_error_becomes_one_compact_data_event() {
+        let mut b = SseBuffer::new();
+        b.push(b"{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"bad\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(
+            e.data,
+            "{\"error\":{\"code\":400,\"message\":\"bad\",\"status\":\"INVALID_ARGUMENT\"}}"
+        );
+        assert_eq!(e.json().unwrap()["error"]["code"], 400);
+    }
+
+    #[test]
+    fn a_single_element_array_bare_error_is_unwrapped_but_other_values_are_not() {
+        let mut b = SseBuffer::new();
+        b.push(
+            b"[{\"error\":{\"code\":503,\"message\":\"later\",\"status\":\"UNAVAILABLE\"}}]\n\n",
+        );
+        let e = b.next_event().unwrap();
+        assert_eq!(
+            e.data,
+            "{\"error\":{\"code\":503,\"message\":\"later\",\"status\":\"UNAVAILABLE\"}}"
+        );
+        assert_eq!(e.json().unwrap()["error"]["status"], "UNAVAILABLE");
+
+        // 两元素的数组不是错误事件：保持旧行为（首行原样当 data）
+        let mut b = SseBuffer::new();
+        b.push(b"[{\"error\":{\"code\":1}},{\"error\":{\"code\":2}}]\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.json().unwrap().as_array().unwrap().len(), 2);
+
+        // 非错误裸 JSON 与多行非错误：旧行为逐字节不变（首行是 data，后续行忽略）
+        let mut b = SseBuffer::new();
+        b.push(b"{\"a\":1}\n\n");
+        assert_eq!(b.next_event().unwrap().data, "{\"a\":1}");
+        let mut b = SseBuffer::new();
+        b.push(b"{\n  \"a\": 1\n}\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.data, "{");
+        assert!(e.json().is_none());
+
+        // 没有 error 字段且 type 不是 error 的对象/数组/标量都不动
+        let mut b = SseBuffer::new();
+        b.push(b"{\"type\":\"message\",\"error\":null}\n\n");
+        assert_eq!(
+            b.next_event().unwrap().data,
+            "{\"type\":\"message\",\"error\":null}"
+        );
+        let mut b = SseBuffer::new();
+        b.push(b"[{\"type\":\"error\"}]\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.data, "{\"type\":\"error\"}");
+        assert_eq!(e.json().unwrap()["type"], "error");
+    }
+
+    #[test]
+    fn strict_sse_blocks_are_untouched_by_bare_error_detection() {
+        // data: 行里的错误照旧（多行 data: 用换行拼接），不 compact、不改写
+        let mut b = SseBuffer::new();
+        b.push(b"data: {\ndata:   \"error\": {\"code\":400}\ndata: }\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.data, "{\n  \"error\": {\"code\":400}\n}");
+        assert_eq!(e.json().unwrap()["error"]["code"], 400);
+
+        // 有 data: 行的块后面跟裸错误行：旧行为 unchanged（data 只来自 data: 行）
+        let mut b = SseBuffer::new();
+        b.push(b"data: {\"a\":1}\n{\"error\":{\"code\":400}}\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.data, "{\"a\":1}");
+
+        // 同块有 event: 字段时也不当裸块，data 原样
+        let mut b = SseBuffer::new();
+        b.push(b"event: error\ndata: {\"error\":{\"code\":400}}\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.event, "error");
+        assert_eq!(e.data, "{\"error\":{\"code\":400}}");
+        // event: 行后没有 data: 的裸错误对象：也保持旧行为原样交出（不 compact 也没关系）
+        let mut b = SseBuffer::new();
+        b.push(b"event: error\n{\"error\": {\"code\":400}}\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.event, "error");
+        assert_eq!(e.data, "{\"error\": {\"code\":400}}");
+
+        // 注释开头 + 裸错误行：仍当 data（上游 sseField 注释行也会释放 hold）
+        let mut b = SseBuffer::new();
+        b.push(b": keepalive\n{\"error\":{\"code\":400}}\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.data, "{\"error\":{\"code\":400}}");
     }
 }
