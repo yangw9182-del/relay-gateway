@@ -22,6 +22,30 @@ fn extract_gemini_system(v: &Value) -> Option<String> {
     (!texts.is_empty()).then(|| texts.join("\n\n"))
 }
 
+/// §4.323：`functionResponse.response` 的拆包。
+///
+/// 上游 `functionResponseText`（mag_gemini.go L630–656）：Gemini CLI 用
+/// 单键 `{"output": ...}` 或 `{"error": ...}` 包裹工具输出；拆出内层
+/// （字符串原样，其余取 JSON 文本）。`error` 单键上游还会置 isErr，
+/// 但 Chat 侧不发 `Error: ` 前缀（那只有 failedAsText 的 vendor 才加），
+/// 所以这里 error 与 output 同样只拆值。其它形状（多键、非对象）保持旧行为。
+fn unwrap_function_response(r: &Value) -> String {
+    if let Some(map) = r.as_object() {
+        if map.len() == 1 {
+            if let Some(v) = map.get("output").or_else(|| map.get("error")) {
+                return match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+            }
+        }
+    }
+    match r {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
 /// Gemini `generateContent` 请求体 → OpenAI Chat 请求体。
 pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value, String> {
     let Some(src) = body.as_object() else {
@@ -169,12 +193,12 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
                             .and_then(|q| q.pop_front())
                             .unwrap_or_else(|| make_id("call", name)),
                     };
+                    // §4.323：Gemini CLI 把工具输出包成单键 {"output": ...} 或
+                    // {"error": ...}，拆出内层（字符串原样，其余取 JSON 文本）；
+                    // 其余形状照旧（字符串原样、对象/数组整体 JSON 化、缺失为空串）。
                     let resp_str = fr
                         .get("response")
-                        .map(|r| match r {
-                            Value::String(s) => s.clone(),
-                            other => other.to_string(),
-                        })
+                        .map(unwrap_function_response)
                         .unwrap_or_default();
                     tool_responses.push(json!({
                         "role": "tool",
@@ -3005,5 +3029,64 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(chat["messages"][1]["tool_call_id"], first);
         assert_eq!(chat["messages"][2]["tool_call_id"], second);
+    }
+
+    // ---- §4.323：functionResponse.response 的 {output} / {error} 单键拆包 ----
+
+    #[test]
+    fn function_response_single_key_output_and_error_are_unwrapped() {
+        let req = json!({
+            "contents": [
+                {"role": "model", "parts": [
+                    {"functionCall": {"name": "f"}},
+                    {"functionCall": {"name": "f"}},
+                    {"functionCall": {"name": "f"}},
+                    {"functionCall": {"name": "f"}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"name": "f", "response": {"output": "ok"}}},
+                    {"functionResponse": {"name": "f", "response": {"output": {"a": 1}}}},
+                    {"functionResponse": {"name": "f", "response": {"error": "boom"}}},
+                    {"functionResponse": {"name": "f", "response": {"error": {"code": 7}}}}
+                ]}
+            ]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["messages"][1]["content"], "ok");
+        assert_eq!(chat["messages"][2]["content"], "{\"a\":1}");
+        assert_eq!(chat["messages"][3]["content"], "boom");
+        assert_eq!(chat["messages"][4]["content"], "{\"code\":7}");
+    }
+
+    #[test]
+    fn function_response_other_shapes_keep_the_old_json_or_string() {
+        let req = json!({
+            "contents": [
+                {"role": "model", "parts": [
+                    {"functionCall": {"name": "f"}},
+                    {"functionCall": {"name": "f"}},
+                    {"functionCall": {"name": "f"}},
+                    {"functionCall": {"name": "f"}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"name": "f", "response": {"output": "ok", "error": "no"}}},
+                    {"functionResponse": {"name": "f", "response": "plain"}},
+                    {"functionResponse": {"name": "f", "response": [1, 2]}},
+                    {"functionResponse": {"name": "f"}}
+                ]}
+            ]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", true).unwrap();
+        assert!(chat["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("\"output\""));
+        assert!(chat["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("\"error\""));
+        assert_eq!(chat["messages"][2]["content"], "plain");
+        assert_eq!(chat["messages"][3]["content"], "[1,2]");
+        assert_eq!(chat["messages"][4]["content"], "");
     }
 }
