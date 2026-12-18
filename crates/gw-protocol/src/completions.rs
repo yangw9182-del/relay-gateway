@@ -937,4 +937,126 @@ mod tests {
         assert!(out.contains("text_completion"), "{out}");
         assert!(out.ends_with("data: [DONE]\n\n"), "{out}");
     }
+
+    // ---- §4.352：legacy completions 的整帧与流式边界（id/created/usage 保留、content parts 拼接、空 delta 丢弃、[DONE] 只发一次） ----
+
+    #[test]
+    fn a_whole_completion_keeps_id_created_usage_and_wraps_content_parts() {
+        let chat = json!({
+            "id": "chatcmpl_1",
+            "created": 1700000000,
+            "model": "gpt-x",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "ignored"},
+                        {"type": "text", "text": "He"},
+                        {"type": "output_text", "text": "llo"},
+                        {"type": "text", "text": " ignored", "ignored": true}
+                    ],
+                    "reasoning_content": "why"
+                },
+                "finish_reason": "length"
+            }],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+        });
+        let resp = response_from_chat(&chat, "fallback");
+        assert_eq!(resp["id"], "chatcmpl_1");
+        assert_eq!(resp["object"], "text_completion");
+        assert_eq!(resp["created"], 1700000000);
+        assert_eq!(resp["model"], "gpt-x");
+        assert_eq!(resp["choices"][0]["text"], "Hello ignored");
+        assert_eq!(resp["choices"][0]["index"], 0);
+        assert!(resp["choices"][0]["logprobs"].is_null());
+        assert_eq!(resp["choices"][0]["finish_reason"], "length");
+        assert_eq!(
+            resp["usage"],
+            json!({"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5})
+        );
+
+        // 缺 id / created / model / finish_reason 时用局部默认
+        let bare = json!({"choices": [{"message": {"content": null}}]});
+        let resp = response_from_chat(&bare, "m");
+        assert!(resp["id"].as_str().unwrap().starts_with("cmpl_"), "{resp}");
+        assert_eq!(resp["created"], 0);
+        assert_eq!(resp["model"], "m");
+        assert_eq!(resp["choices"][0]["text"], "");
+        assert_eq!(resp["choices"][0]["finish_reason"], "stop");
+        assert_eq!(resp["usage"], json!({}));
+
+        // finish_reason 存在但为 null 时原样保留 null（不回落 stop）
+        let null_finish =
+            json!({"choices": [{"message": {"content": "x"}, "finish_reason": null}]});
+        let resp = response_from_chat(&null_finish, "m");
+        assert!(resp["choices"][0]["finish_reason"].is_null(), "{resp}");
+
+        // 没有可读 choice 时仍是空文本的 stop 回复
+        let empty = response_from_chat(&json!({"choices": []}), "m");
+        assert_eq!(empty["choices"][0]["text"], "");
+        assert_eq!(empty["choices"][0]["finish_reason"], "stop");
+    }
+
+    #[test]
+    fn a_completion_stream_skips_empty_deltas_and_sends_done_once() {
+        let mut enc = CompletionsStreamEncoder::new("m");
+        let out = run_stream(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{}}]}\n\n",
+                "data: {\"choices\":[]}\n\n",
+                "data: not-json\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}],\"created\":123,\"model\":\"other\"}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\n",
+            ),
+        );
+        let lines: Vec<&str> = out.lines().filter(|l| !l.is_empty()).collect();
+        assert_eq!(lines.len(), 3, "{out}");
+        let first: Value = serde_json::from_str(lines[0].strip_prefix("data: ").unwrap()).unwrap();
+        assert!(
+            first["id"].as_str().unwrap().starts_with("cmpl_"),
+            "{first}"
+        );
+        assert_eq!(first["object"], "text_completion");
+        assert_eq!(first["created"], 123);
+        assert_eq!(first["model"], "m");
+        assert_eq!(first["choices"][0]["text"], "x");
+        assert!(first["choices"][0]["finish_reason"].is_null(), "{first}");
+        let second: Value = serde_json::from_str(lines[1].strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(second["id"], first["id"]);
+        assert_eq!(second["created"], 0);
+        assert_eq!(second["choices"][0]["text"], "");
+        assert_eq!(second["choices"][0]["finish_reason"], "stop");
+        assert_eq!(lines[2], "data: [DONE]");
+        assert!(enc.finish().is_empty());
+        assert!(enc
+            .on_event(SseEvent {
+                event: String::new(),
+                data: "{\"choices\":[{\"delta\":{\"content\":\"y\"}}]}".into(),
+            })
+            .is_empty());
+
+        // 没收到 [DONE] 时 finish() 补一次 [DONE]，再调不再发
+        let mut enc = CompletionsStreamEncoder::new("m");
+        let out = run_stream(
+            &mut enc,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"a\"},\"finish_reason\":\"length\"}]}\n\n",
+        );
+        let v: Value = serde_json::from_str(out.trim().strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(v["choices"][0]["text"], "a");
+        assert_eq!(v["choices"][0]["finish_reason"], "length");
+        let tail = enc.finish();
+        assert_eq!(tail.len(), 1);
+        assert_eq!(String::from_utf8_lossy(&tail[0]), "data: [DONE]\n\n");
+        assert!(enc.finish().is_empty());
+        assert!(enc
+            .on_event(SseEvent {
+                event: String::new(),
+                data: "[DONE]".into(),
+            })
+            .is_empty());
+    }
 }
