@@ -884,20 +884,29 @@ fn thinking_effort(gc: &Value) -> Option<&'static str> {
         return None;
     }
     // 3.x 的档位优先：它比预算数字更直接地表达了客户端想要的思考量。
+    // §4.337：上游 `effortOf`（mag_ir.go L1209–1225）把 `none` 归到 low、
+    // `ultra` 归到 max；本地 Chat 只有三档，`ultra` 照 `max` 的口径落 high。
     if let Some(level) = tc.get("thinkingLevel").and_then(Value::as_str) {
         match level.trim().to_ascii_lowercase().as_str() {
-            "minimal" | "low" => return Some("low"),
+            "none" | "minimal" | "low" => return Some("low"),
             "medium" => return Some("medium"),
-            "high" | "xhigh" | "max" => return Some("high"),
+            "high" | "xhigh" | "max" | "ultra" => return Some("high"),
             _ => {}
         }
     }
-    // 2.x 走预算数字；0 是「关思考」，不发。
+    // 2.x 走预算数字；0 是「关思考」，不发。§4.337：上游 `gThinking.effort`
+    // （mag_gemini.go L114–115）把负数预算（-1 = 让模型自己决定）当作 medium。
     match tc.get("thinkingBudget").and_then(Value::as_u64) {
         Some(b) if b >= 16_000 => Some("high"),
         Some(b) if b >= 4_000 => Some("medium"),
         Some(b) if b >= 1 => Some("low"),
-        _ => None,
+        _ => {
+            let negative = matches!(
+                tc.get("thinkingBudget").and_then(Value::as_i64),
+                Some(n) if n < 0
+            );
+            negative.then_some("medium")
+        }
     }
 }
 
@@ -4960,5 +4969,61 @@ mod tests {
         // 显式 c1 不占序号；显式 id 的响应先从同名的待配对队列里摘掉 c1，两个
         // 无 id 的响应按 FIFO 拿 call_g_1 / call_g_2；孤立结果拿下一个序号 call_g_3
         assert_eq!(tool_ids, vec!["c1", "call_g_1", "call_g_2", "call_g_3"]);
+    }
+
+    // ---- §4.337：thinkingLevel 的 none / ultra 与负数 thinkingBudget（上游 effortOf / gThinking.effort） ----
+
+    #[test]
+    fn none_and_ultra_thinking_levels_map_to_chat_effort() {
+        for (level, want) in [
+            ("none", "low"),
+            ("NONE", "low"),
+            (" none ", "low"),
+            ("ultra", "high"),
+            ("ULTRA", "high"),
+            (" ultra ", "high"),
+        ] {
+            let req = json!({
+                "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                "generationConfig": {"thinkingConfig": {"thinkingLevel": level}}
+            });
+            let chat = request_to_chat(&req, "gemini-3-pro", false).unwrap();
+            assert_eq!(chat["reasoning_effort"], want, "level {level:?}");
+        }
+        // 未知档位照 §4.290 的既有口径继续看预算（不猜档位）；-1 预算落 medium。
+        let unknown = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generationConfig": {"thinkingConfig": {"thinkingLevel": "extreme", "thinkingBudget": -1}}
+        });
+        let chat = request_to_chat(&unknown, "gemini-3-pro", false).unwrap();
+        assert_eq!(chat["reasoning_effort"], "medium");
+    }
+
+    #[test]
+    fn a_negative_thinking_budget_is_medium_like_upstream() {
+        for budget in [-1, -5, -1024] {
+            let req = json!({
+                "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                "generationConfig": {"thinkingConfig": {"thinkingBudget": budget}}
+            });
+            let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+            assert_eq!(chat["reasoning_effort"], "medium", "budget {budget}");
+        }
+        // includeThoughts:false 仍整条放弃；0 仍是关思考；未知档位 + 负预算沿用
+        // §4.290 的回落顺序。
+        for tc in [
+            json!({"thinkingBudget": -1, "includeThoughts": false}),
+            json!({"thinkingBudget": 0}),
+        ] {
+            let req = json!({
+                "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                "generationConfig": {"thinkingConfig": tc}
+            });
+            let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+            assert!(
+                chat.get("reasoning_effort").is_none(),
+                "tc {tc} gave {chat}"
+            );
+        }
     }
 }
