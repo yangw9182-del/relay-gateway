@@ -3737,4 +3737,137 @@ mod tests {
             .iter()
             .any(|(n, _)| n == "response.function_call_arguments.done"));
     }
+
+    // ---- §4.351：ResponsesStreamEncoder 的收尾边界（未开流 finish 不产出、[DONE] 才补开流、乱序工具 index 按 index 关闭、failed 不带 usage） ----
+
+    #[test]
+    fn finish_without_a_started_response_emits_nothing_and_done_still_completes() {
+        // 没有任何可识别事件：created 从未发出，finish() 不该补 response.completed。
+        let mut enc = ResponsesStreamEncoder::new("gpt-5");
+        let mut buf = SseBuffer::new();
+        buf.push(
+            concat!(
+                "data: {\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\n",
+                "data: {\"foo\":1}\n\n",
+                "data: {\"choices\":[]}\n\n"
+            )
+            .as_bytes(),
+        );
+        let mut all = String::new();
+        while let Some(ev) = buf.next_event() {
+            for b in enc.on_event(ev) {
+                all.push_str(&String::from_utf8_lossy(&b));
+            }
+        }
+        for b in enc.finish() {
+            all.push_str(&String::from_utf8_lossy(&b));
+        }
+        assert!(all.is_empty(), "{all}");
+
+        // 但一个直接的 [DONE] 仍补出 created + completed（emit_completed 会 ensure_created）。
+        let mut enc = ResponsesStreamEncoder::new("gpt-5");
+        let mut buf = SseBuffer::new();
+        buf.push(b"data: [DONE]\n\n");
+        let mut all = String::new();
+        while let Some(ev) = buf.next_event() {
+            for b in enc.on_event(ev) {
+                all.push_str(&String::from_utf8_lossy(&b));
+            }
+        }
+        let evs = collect_sse_events(&all);
+        let names: Vec<&str> = evs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["response.created", "response.completed"],
+            "{all}"
+        );
+        let done = &evs[1].1;
+        assert_eq!(done["response"]["status"], "completed");
+        assert!(done["response"]["output"].as_array().unwrap().is_empty());
+        assert!(enc.finish().is_empty());
+    }
+
+    #[test]
+    fn out_of_order_tool_indexes_close_by_index_and_failed_has_no_usage() {
+        fn run(events: &str, finish: bool) -> (Vec<(String, Value)>, String) {
+            let mut enc = ResponsesStreamEncoder::new("gpt-5");
+            let mut buf = SseBuffer::new();
+            buf.push(events.as_bytes());
+            let mut all = String::new();
+            while let Some(ev) = buf.next_event() {
+                for b in enc.on_event(ev) {
+                    all.push_str(&String::from_utf8_lossy(&b));
+                }
+            }
+            if finish {
+                for b in enc.finish() {
+                    all.push_str(&String::from_utf8_lossy(&b));
+                }
+            }
+            (collect_sse_events(&all), all)
+        }
+        let tools = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_b\",\"function\":{\"name\":\"beta\",\"arguments\":\"{}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"function\":{\"name\":\"alpha\",\"arguments\":\"{}\"}}]}}]}\n\n",
+            // 只有 id 没有 name / arguments 的 index 2：插入但从不 added，关闭时也不该产出。
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":2,\"id\":\"call_c\"}]}}]}\n\n",
+            "data: {\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3,\"total_tokens\":10}}\n\n"
+        );
+        let (evs, all) = run(
+            &format!("{tools}data: {{\"error\":{{\"status\":500,\"message\":\"boom\"}}}}\n\n"),
+            true,
+        );
+        let names: Vec<&str> = evs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "response.created",
+                "response.output_item.added",
+                "response.function_call_arguments.delta",
+                "response.output_item.added",
+                "response.function_call_arguments.delta",
+                "response.function_call_arguments.done",
+                "response.output_item.done",
+                "response.function_call_arguments.done",
+                "response.output_item.done",
+                "response.failed",
+            ],
+            "{all}"
+        );
+        // output_index 仍是首次见到的顺序：index 1 得 0、index 0 得 1。
+        assert_eq!(evs[1].1["output_index"], 0);
+        assert_eq!(evs[1].1["item"]["call_id"], "call_b");
+        assert_eq!(evs[3].1["output_index"], 1);
+        assert_eq!(evs[3].1["item"]["call_id"], "call_a");
+        // 关闭（done）按工具 index 升序：index 0（call_a, output_index 1）先于 index 1（call_b, output_index 0）。
+        assert_eq!(evs[5].1["output_index"], 1);
+        assert_eq!(evs[5].1["item_id"], evs[3].1["item"]["id"]);
+        assert_eq!(evs[7].1["output_index"], 0);
+        assert_eq!(evs[7].1["item_id"], evs[1].1["item"]["id"]);
+        let failed = &evs[9].1["response"];
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(
+            failed["error"],
+            json!({"code": "server_error", "message": "boom"})
+        );
+        assert!(failed.get("usage").is_none(), "{failed}");
+        let out = failed["output"].as_array().unwrap();
+        assert_eq!(out.len(), 2, "{failed}");
+        assert_eq!(out[0]["call_id"], "call_a");
+        assert_eq!(out[1]["call_id"], "call_b");
+
+        // 同样的流以 [DONE] 收尾：completed 带 usage，output 仍是 index 升序。
+        let (evs, all) = run(&format!("{tools}data: [DONE]\n\n"), true);
+        let (name, comp) = evs.last().unwrap();
+        assert_eq!(name, "response.completed", "{all}");
+        assert_eq!(comp["response"]["status"], "completed");
+        assert_eq!(
+            comp["response"]["usage"],
+            json!({"prompt_tokens":7,"completion_tokens":3,"total_tokens":10})
+        );
+        let out = comp["response"]["output"].as_array().unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0]["call_id"], "call_a");
+        assert_eq!(out[1]["call_id"], "call_b");
+    }
 }
