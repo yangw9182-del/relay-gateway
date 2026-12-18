@@ -1113,6 +1113,53 @@ impl GeminiStreamEncoder {
     }
 }
 
+/// §4.326：流内 error 事件的 HTTP 码 → Gemini 的 google.rpc.Code 状态名
+/// （上游 `geminiStatus`，mag_gateway.go L13904–13909；未映射的码回 `UNKNOWN`）。
+fn gemini_status_name(code: u64) -> &'static str {
+    match code {
+        400 | 413 | 422 => "INVALID_ARGUMENT",
+        401 => "UNAUTHENTICATED",
+        403 => "PERMISSION_DENIED",
+        404 => "NOT_FOUND",
+        408 | 504 => "DEADLINE_EXCEEDED",
+        409 => "ABORTED",
+        429 => "RESOURCE_EXHAUSTED",
+        499 => "CANCELLED",
+        500 => "INTERNAL",
+        501 => "UNIMPLEMENTED",
+        502 | 503 | 529 => "UNAVAILABLE",
+        _ => "UNKNOWN",
+    }
+}
+
+/// §4.326：从流内 error 对象里定 HTTP 码（上游 `namedStatusOf`，mag_fallback.go
+/// L5549–5595：`status` 先于 `code`，只认 400–599 的裸 JSON 数字，字符串码是
+/// 厂商自己的错误码不算状态）；都不给时 502（上游 `cmp.Or(ev.Status, 502)`）。
+fn stream_error_status(err: &Value) -> u64 {
+    for key in ["status", "code"] {
+        if let Some(n) = err.get(key).and_then(Value::as_u64) {
+            if (400..600).contains(&n) {
+                return n;
+            }
+        }
+    }
+    502
+}
+
+/// §4.326：流内 error 对象的文字：`message` 优先，字符串形式的 error
+/// （`{"error":"..."}`）用它本身，否则整个对象的 JSON 文本。
+fn stream_error_message(err: &Value) -> String {
+    if let Some(s) = err.get("message").and_then(Value::as_str) {
+        if !s.is_empty() {
+            return s.to_string();
+        }
+    }
+    if let Some(s) = err.as_str() {
+        return s.to_string();
+    }
+    err.to_string()
+}
+
 impl StreamEncoder for GeminiStreamEncoder {
     fn on_event(&mut self, ev: SseEvent) -> Vec<Bytes> {
         let mut out = Vec::new();
@@ -1127,6 +1174,26 @@ impl StreamEncoder for GeminiStreamEncoder {
         let Some(v) = ev.json() else {
             return out;
         };
+        // §4.326：上游流内 error 事件（`data: {"error":{...}}`）以前因为没有
+        // `choices` 被直接丢掉，Gemini 客户端只看到流无声结束。上游
+        // `geminiEncoder.event` 的 KError（mag_gemini.go L905–914）把它发成一帧
+        // `{"error":{"code":..,"message":..,"status":..}}`；这里同样把错误交给客户端，
+        // 并结束本流（之后的 `[DONE]` / `finish()` 不再补 final 帧）。
+        // `error` 缺失或为 null 时一个字节不变。
+        if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+            let code = stream_error_status(err);
+            let failed = json!({
+                "error": {
+                    "code": code,
+                    "message": stream_error_message(err),
+                    "status": gemini_status_name(code),
+                }
+            });
+            out.push(frame(None, &failed.to_string()));
+            self.finished = true;
+            self.sent = true;
+            return out;
+        }
         if let Some(u) = v.get("usage") {
             if let Some(n) = usage_num(u, &["prompt_tokens"]) {
                 self.pt = n;
@@ -3589,5 +3656,93 @@ mod tests {
                 "totalTokenCount": 5
             })
         );
+    }
+
+    // ---- §4.326：流内 error 事件 → Gemini 错误帧 ----
+
+    #[test]
+    fn a_stream_error_event_becomes_a_gemini_error_frame() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+                "data: {\"error\":{\"message\":\"rate limited\",\"code\":429,\"type\":\"rate_limit_error\"}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"][0]["text"],
+            "Hi"
+        );
+        assert_eq!(
+            events[1],
+            json!({"error": {"code": 429, "message": "rate limited", "status": "RESOURCE_EXHAUSTED"}})
+        );
+        // error 帧之后流即结束：`finish()` 不再补 final 帧。
+        assert!(enc.finish().is_empty());
+    }
+
+    #[test]
+    fn stream_error_status_prefers_status_then_plain_number_code() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            "data: {\"error\":{\"message\":\"cut short\",\"status\":504,\"code\":429}}\n\n",
+        );
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(
+            events[0]["error"],
+            json!({"code": 504, "message": "cut short", "status": "DEADLINE_EXCEEDED"})
+        );
+        // 字符串 code（厂商自己的错误码）不是 HTTP 状态 → 502 UNAVAILABLE，同上游 KError。
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            "data: {\"error\":{\"message\":\"boom\",\"code\":\"rate_limit\"}}\n\n",
+        );
+        assert_eq!(
+            events[0]["error"],
+            json!({"code": 502, "message": "boom", "status": "UNAVAILABLE"})
+        );
+    }
+
+    #[test]
+    fn a_plain_string_stream_error_uses_502_and_unknown_codes_map_to_unknown() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(&mut enc, "data: {\"error\":\"upstream gone\"}\n\n");
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(
+            events[0]["error"],
+            json!({"code": 502, "message": "upstream gone", "status": "UNAVAILABLE"})
+        );
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            "data: {\"error\":{\"message\":\"teapot\",\"status\":418}}\n\n",
+        );
+        assert_eq!(
+            events[0]["error"],
+            json!({"code": 418, "message": "teapot", "status": "UNKNOWN"})
+        );
+    }
+
+    #[test]
+    fn a_null_error_field_does_not_change_the_stream() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            concat!(
+                "data: {\"error\":null,\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"][0]["text"],
+            "Hi"
+        );
+        assert_eq!(events[1]["candidates"][0]["finishReason"], "STOP");
     }
 }
