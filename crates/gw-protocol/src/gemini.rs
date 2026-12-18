@@ -258,6 +258,57 @@ pub fn request_to_chat(body: &Value, model: &str, stream: bool) -> Result<Value,
                         format!("[attachment {mt}: {uri}]")
                     };
                     content_parts.push(json!({"type": "text", "text": text}));
+                } else if let Some(ec) = p
+                    .get("executableCode")
+                    .or_else(|| p.get("executable_code"))
+                    .filter(|v| !v.is_null())
+                {
+                    // §4.330：Google codeExecution 跑过的代码 / 打印结果（上游
+                    // `ranCode`，mag_codeassist.go L1780–1796；parseGemini L450–455）：
+                    // 语言名小写写成 fence，代码去掉尾随换行；和普通 text part 一样
+                    // 折成一段文字（上游 Part{Kind: Text}）。
+                    let lang = ec
+                        .get("language")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let code = ec
+                        .get("code")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim_end_matches('\n');
+                    content_parts.push(json!({
+                        "type": "text",
+                        "text": format!("\n```{lang}\n{code}\n```\n")
+                    }));
+                } else if let Some(cer) = p
+                    .get("codeExecutionResult")
+                    .or_else(|| p.get("code_execution_result"))
+                    .filter(|v| !v.is_null())
+                {
+                    // §4.330：同上 `ranCode` 的结果分支：非 OUTCOME_OK 先写
+                    // `\n<OUTCOME>:`，再在 `output` 非空（去尾随换行）时写普通
+                    // fence；两者都没有时返回空串，不产生 part（上游 L453 `t != ""`）。
+                    let outcome = cer.get("outcome").and_then(Value::as_str).unwrap_or("");
+                    let output = cer
+                        .get("output")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim_end_matches('\n');
+                    let mut t = String::new();
+                    if !outcome.is_empty() && outcome != "OUTCOME_OK" {
+                        t.push('\n');
+                        t.push_str(outcome);
+                        t.push(':');
+                    }
+                    if !output.is_empty() {
+                        t.push_str("\n```\n");
+                        t.push_str(output);
+                        t.push_str("\n```\n");
+                    }
+                    if !t.is_empty() {
+                        content_parts.push(json!({"type": "text", "text": t}));
+                    }
                 } else if let Some(fc) = p.get("functionCall").or_else(|| p.get("function_call")) {
                     let name = fc.get("name").and_then(Value::as_str).unwrap_or("");
                     // §4.322：调用方显式给出的 id 原样保留，供后续 functionResponse 对上；无 id 仍走 make_id
@@ -4258,5 +4309,71 @@ mod tests {
         let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
         assert!(chat.get("tools").is_none(), "{chat}");
         assert_eq!(chat["tool_choice"], "required");
+    }
+    // ---- §4.330：executableCode / codeExecutionResult → 代码 fence 文本（上游 ranCode） ----
+
+    #[test]
+    fn executable_code_and_its_result_become_fenced_text_parts() {
+        let req = json!({
+            "contents": [{
+                "role": "model",
+                "parts": [
+                    {"executableCode": {"language": "PYTHON", "code": "print(6*7)\n"}},
+                    {"codeExecutionResult": {"outcome": "OUTCOME_OK", "output": "42\n"}},
+                    {"text": "It is 42."}
+                ]
+            }]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(chat["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(chat["messages"][0]["role"], "assistant");
+        assert_eq!(
+            chat["messages"][0]["content"],
+            "\n```python\nprint(6*7)\n```\n\n```\n42\n```\nIt is 42."
+        );
+    }
+
+    #[test]
+    fn non_ok_code_execution_outcomes_and_empty_outputs_are_handled() {
+        let req = json!({
+            "contents": [
+                {"role": "model", "parts": [
+                    {"codeExecutionResult": {"outcome": "OUTCOME_FAILED", "output": "Traceback: x\n\n"}}
+                ]},
+                {"role": "user", "parts": [
+                    {"codeExecutionResult": {"outcome": "OUTCOME_DEADLINE_EXCEEDED"}},
+                    {"executableCode": {"code": "x = 1"}}
+                ]}
+            ]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(
+            chat["messages"][0]["content"],
+            "\nOUTCOME_FAILED:\n```\nTraceback: x\n```\n"
+        );
+        assert_eq!(
+            chat["messages"][1]["content"],
+            "\nOUTCOME_DEADLINE_EXCEEDED:\n```\nx = 1\n```\n"
+        );
+    }
+
+    #[test]
+    fn snake_case_code_parts_and_null_values_are_accepted_safely() {
+        let req = json!({
+            "contents": [{
+                "role": "model",
+                "parts": [
+                    {"executable_code": {"language": "javascript", "code": "console.log(1)\n"}},
+                    {"code_execution_result": {"outcome": "OUTCOME_OK", "output": "1\n"}},
+                    {"executableCode": null},
+                    {"text": "done"}
+                ]
+            }]
+        });
+        let chat = request_to_chat(&req, "gemini-2.5-flash", false).unwrap();
+        assert_eq!(
+            chat["messages"][0]["content"],
+            "\n```javascript\nconsole.log(1)\n```\n\n```\n1\n```\ndone"
+        );
     }
 }
