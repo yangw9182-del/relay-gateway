@@ -47476,6 +47476,333 @@ rustfmt --edition 2021 --check crates/gw-protocol/src/gemini.rs    RC=0
 4. 上游 Devin 特例 / held 交错 / `signedID`+`googleSignature`（需要先评估是否引 `jsonWhole` 与 thought signature 设施，可能跨模块）。
 5. `chat.rs` `thinking_of` 顶层 `thinking` 数组的补测（`text_of` 已覆盖），或 `response_from_chat` 的 `parts` 顺序边界（空 text part 的「无思考无正文无调用」）。
 
+### 4.319 Gemini 流式回复：锁定第一个可读的 choice `index`，跳过其它 choice（gemini::GeminiStreamEncoder）
+
+#### 4.319.1 本轮范围与结论
+
+Gemini 流式编码器的 `on_event`（本地 `crates/gw-protocol/src/gemini.rs` L861–997）以前用 `first_choice(&v)`（`chat.rs` L229–231：`resp.get("choices")?.as_array()?.first()`）——**无条件只取 `choices[0]`，完全不看 `choice.index`**。上游 `mag_chat.go` L1714–1725 的 `decode` 明确有一条 choice 锁定规则：
+
+```go
+for _, c := range ch.Choices {
+    // Translation has one reply: lock onto the first readable choice
+    // index. A missing, null, or malformed index says nothing about
+    // which choice this chunk belongs to, so it cannot select or reject
+    // one. Passthrough still relays every choice unchanged.
+    if index, ok := chatChoiceIndex(c.Index); ok {
+        if d.choice == "" {
+            d.choice = index
+        } else if index != d.choice {
+            continue
+        }
+    }
+    ...
+}
+```
+
+也就是：`n > 1` 的上游流里每个 chunk 的 `choices` 顺序不定（可能先来 index 1 再来 index 0），翻译只认第一个「可读的」`index` 并锁定它，之后其它 index 的 choice 整块跳过（正文、思考、tool_calls、finish_reason 都不读）；缺 `index`、`null`、畸形（非数字串、负数、非整数、bool 等）的块不说明自己属于哪个 choice——**既不锁定也不拒绝**，照样处理。
+
+本地以前的后果：一个 `choices` 里 `choices[0]` 若是别的 index 的块会被当成回复内容发出去；若先来 index 1，就锁死在 1 上而真正的 index 0 反而被忽略；带 `finish_reason` 的其它 index 块会提前把 final 块发掉。本轮把这条规则搬进 Gemini 流式编码器。
+
+| 场景 | 以前 | 本轮 |
+|---|---|---|
+| 单 choice（`index: 0` 或没有 `index`） | 正常处理 | **逐字节不变**（锁 0 后唯一元素照处理；没 index 不锁不拒也照处理） |
+| `choices[0].index = 1` 先来，随后 index 0 | 锁死在 1，index 0 也被当正文 | 先锁 1；之后 index 0 跳过（与上游一致：第一个可读 index 就是这一流选中的回复） |
+| chunk 里 `choices[0].index=1`、`choices[1].index=0`，先锁 0 | `choices[0]` 被当回复发出去，index 0 的正文丢掉 | 第一个可读 index 是 0 就锁 0：index 0 处理、index 1 跳过（按 `choices` 出现顺序逐项走） |
+| `index: null` / 缺 / `"x"` / `-1` / `true` 的块 | 处理（只看首个元素） | 照旧处理、不锁不拒（与上游 `chatChoiceIndex` 返回 `ok=false` 同口径） |
+| `index: "0"`、`index: 1.0` | 不看 index | 与数字 `0` / `1` 同一个 choice（上游注释「JSON numbers such as 1.0 and 1 are the same choice」） |
+| `choices` 为空数组 | `first_choice` 返回 None → 直接 return | 循环零次 → 不发帧（`sent` 不置），逐字节等价 |
+| 同一 chunk 多 choice 且都有可读 index | 只读 `choices[0]` | 按数组顺序逐项走：匹配锁定的 index 处理，其它 `continue` |
+
+**只动 Gemini 流式编码器**：`anthropic.rs`、`responses.rs`、`completions.rs` 仍用 `first_choice` 不动；`response_from_chat`（非流式，L541 起）也仍用 `first_choice`（非流式上游 `chatWhole` 无 choice 锁定逻辑，本次未涉及）。`first_choice` 的 import 保留（`response_from_chat` L546 还在用）。
+
+| 层 | 本轮落地 |
+|---|---|
+| 契约 | 新增 `fn chat_choice_index(raw: Option<&Value>) -> Option<String>`（L353–384）；`GeminiStreamEncoder` 新增字段 `choice: Option<String>`（L660–662，`new` L681 初始化为 `None`）；`on_event` L885–992 把 `first_choice` 换成 `v.get("choices").and_then(Value::as_array)` + `for c0 in choices` 循环，循环开头做 index 锁定；`sent` 判定与 `finish()` 未动 |
+| 接线 | 无改动：`relay.rs`、`chat.rs`、其它编码器文件一行未动 |
+| 依赖 | 无新增（`Cargo.toml` / `Cargo.lock` 不动） |
+| 门禁 | `cargo check --workspace` RC=0（43.81s）；`cargo test --workspace` RC=0（gw-protocol 502 → **505**，gw-api 99 / gw-runtime 146 / gw-core 34 / gw-cli 4）；`rustfmt --edition 2021 --check crates/gw-protocol/src/gemini.rs` RC=0；`cargo clippy -p gw-protocol --all-targets` RC=0（gemini.rs 0 warning；chat.rs 5 条既存 warning 不动） |
+
+#### 4.319.2 契约一：`chat_choice_index` 的读法（移植 `mag_chat.go` L1863–1887 `chatChoiceIndex`）
+
+上游：
+
+```go
+func chatChoiceIndex(raw json.RawMessage) (string, bool) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return "", false
+	}
+	var text string
+	if decodeJSON(raw, &text) == nil {
+		raw = json.RawMessage(text)
+	}
+	var n json.Number
+	if decodeJSON(raw, &n) != nil {
+		return "", false
+	}
+	index, err := n.Int64()
+	if err != nil {
+		var f float64
+		if decodeJSON(raw, &f) != nil || f < 0 || f != float64(int64(f)) {
+			return "", false
+		}
+		index = int64(f)
+	}
+	if index < 0 {
+		return "", false
+	}
+	return fmt.Sprint(index), true
+}
+```
+
+本地 `chat_choice_index`（L353–384）逐条对应：
+
+| 输入 `index` | 上游 | 本地 | 结果 |
+|---|---|---|---|
+| 缺（`None`）、`null` | `raw` 为空 / `"null"` → `false` | `raw?` / `Value::Null` 不是 `Number` → `None` | 不锁不拒 |
+| `0`、`7` | Int64 → `"0"` / `"7"` | `as_i64()` → `Some("0")` / `Some("7")` | 合法 index |
+| `1.0`、`2.5`（非整数） | Int64 失败 → float 路径：`f != int64(f)` → `false`（1.0 则 `"1"`） | `as_f64()`：`1.0` → `fract()==0` → `Some("1")`；`2.5` → `None` | `1.0` 与 `1` 同；`2.5` 畸形 |
+| `-1` | `index < 0` → `false` | `i < 0` → `None` | 不锁不拒 |
+| `"0"`、`"1.0"` | 先解成字符串 `text`，再把 `text` 当 JSON number 解一次 | `serde_json::from_str::<Value>(s)` 解成 `Value` 再走数字路径 | `"0"` 与 `0` 同 |
+| `"x"`、`""` | 当 JSON number 解失败 → `false` | `from_str` 失败（`""` / `"x"`）→ `None` | 畸形 |
+| `true`、`[]`、`{}` | 解 `json.Number` 失败 → `false` | 不是 `Value::Number` → `None` | 畸形 |
+| 超大 `u64`（> i64::MAX） | Int64 失败、float 须 `f == int64(f)` | `i64::try_from(u).ok()?` → `None` | 畸形（上游 float 路径同样落 `false`） |
+| 超大浮点（> i64::MAX） | float 路径 `int64(f)` 溢出 | `f > i64::MAX as f64` → `None` | 畸形 |
+
+要点：
+
+- 返回的是**规范化十进制串**（`Some(i.to_string())`），所以 `0`、`"0"`、`0.0`、`"0.0"` 都得到 `"0"`，`1`、`"1"`、`1.0`、`"1.0"` 都得到 `"1"`——锁定时按字符串比对，数值等价的写法不会被误判成不同 choice。
+- 字符串解一次 JSON：`"\"0\""`（双重编码）解出 `Value::String("0")`，再走匹配时不是数字 → `None`（上游也只解一次）。`serde_json::from_str::<Value>("0")` 得到 `Value::Number(0)`，`from_str::<Value>("1.0")` 得到 `Value::Number`（`as_i64` 对 `1.0` 为 `None`，落 `as_f64` → `fract()==0` → `1`）。
+- 局部变量 `let parsed: Value;` 是为了让 `String` 分支里解析出来的临时 `Value` 活到函数末尾（借用 `&parsed`）；`match raw?` 对 `None` 直接 `?` 返回 `None`。
+- `as_i64` 优先、`as_u64` 兜底（serde_json 对 `0`/正数两者通常都能取，对 > i64::MAX 的正整数只有 `as_u64`）；`as_f64` 只用于带小数点的数字（`1.0` 的 `as_i64` 是 `None`）。
+
+#### 4.319.3 契约二：`GeminiStreamEncoder` 的 `choice` 字段与 `on_event` 的锁定循环
+
+`GeminiStreamEncoder`（L634–662）新增：
+
+```rust
+    /// §4.319：已锁定的 choice index（上游 `chatDecoder.choice`）：这一流里第一个可读的
+    /// `index`；之后其它 index 的 choice 跳过，缺/畸形 index 的块不锁也不拒。
+    choice: Option<String>,
+```
+
+`new`（L665 起）里 `choice: None`（L681）。字段在结构体末尾（`sent` 之后），`impl` 内其余方法（`emit_thought` / `emit_text` / `text` / `marked_thought` / `text_as` / `end` / `flush_final`）一行未改。
+
+`on_event`（L861–997）的变化只在取 choice 的这一段。以前：
+
+```rust
+        let Some(c0) = first_choice(&v) else {
+            return out;
+        };
+        let delta = c0.get("delta").unwrap_or(&Value::Null);
+        ...
+        if let Some(fr) = c0.get("finish_reason").and_then(Value::as_str) {
+            ...
+        }
+```
+
+现在（L885–899 与 L992 闭合）：
+
+```rust
+        let Some(choices) = v.get("choices").and_then(Value::as_array) else {
+            return out;
+        };
+        // §4.319：上游 `decode`（`mag_chat.go` L1714–1725）——一次翻译只有一个回复：
+        // 锁定这一流里第一个可读的 choice `index`，其它 index 的 choice 跳过。缺、null、
+        // 畸形的 index 不说明这块属于哪个 choice，既不能锁定也不能拒绝（照样处理）；
+        // 单 choice 流（index 0 或没有 index）逐字节不变。
+        for c0 in choices {
+            if let Some(index) = chat_choice_index(c0.get("index")) {
+                match &self.choice {
+                    Some(locked) if *locked != index => continue,
+                    Some(_) => {}
+                    None => self.choice = Some(index),
+                }
+            }
+            let delta = c0.get("delta").unwrap_or(&Value::Null);
+            ...（原 L900–991 的正文/思考/marked/tool_calls/finish_reason 处理体整体缩进 4 格）
+        }
+        if !out.is_empty() {
+            self.sent = true;
+        }
+        out
+```
+
+锁定逻辑逐条：
+
+1. `c0.get("index")` 传给 `chat_choice_index`；返回 `None`（缺/null/畸形/负）→ `if let` 不进，**该 choice 照样处理，不锁定**（与上游注释“既不能选择也不能拒绝一个 choice”同口径）。
+2. 返回 `Some(index)` 且 `self.choice` 为 `None` → 锁定 `self.choice = Some(index)`，然后照常处理这块。
+3. 返回 `Some(index)` 且已有锁定 `locked`：`index == locked` → 处理；`index != locked` → `continue`（整块跳过：delta 不读、finish_reason 不发、tool_calls 不攒、思考不发）。
+4. 循环内所有原有行为（think/parts/marked/tool_calls/finish_reason 的 `end` + `flush_final`）对**被处理的 choice** 与以前逐字节相同；`sent` 判定在循环外（L993–995），与以前一致（任一被处理的 choice 产出了帧就置真）。
+5. `choices` 为空数组 → 循环零次 → `out` 为空、`sent` 不置（等价于以前 `first_choice` 返回 `None` 直接 `return out`）。
+6. 非数组 / 缺 `choices` → `let Some(choices) = ... else { return out; }`（等价于以前的 `first_choice` 返回 `None`；usage 已先在 L874–884 读完，与以前相同）。
+
+与上游的对照：
+
+- 上游 `for _, c := range ch.Choices` 是 Go 的值拷贝循环，本地 `for c0 in choices` 是 `&Value` 借用；处理体对 `c0` 全是只读（`delta` / `finish_reason` / `tool_calls` 的读），无冲突。
+- 上游锁的是 `d.choice`（字符串，`""` 表示未锁），本地是 `Option<String>`（`None` 未锁）；等价。
+- 上游 `chatChoiceIndex` 对 `index` 缺失（`json.RawMessage` 为 nil）和 `null` 都是 `false`；本地 `c0.get("index")` 对缺失是 `None`、对 `null` 是 `Some(&Value::Null)`，两条都走 `chat_choice_index` 的 `None` 分支。
+- 上游在同一 chunk 内也是**按数组顺序逐个**判定：第一个可读 index 先锁，后续同 index 的 choice（多 choice 流同一 chunk 带两个不同 index）会被 `continue`。本地循环同序同判。
+
+#### 4.319.4 契约三：三条新测与踩坑
+
+新测在 `mod tests` 末尾（§4.318 四测之后，注释行 L2573：`// ---- §4.319：流式 choice index 锁定（上游 decode L1714–1725 / chatChoiceIndex） ----`），全部用 `frames(&mut enc, raw) -> (Vec<Value>, Vec<Value>)` helper（L2208–2230，返回 `(on_event 帧, finish() 帧)`）：
+
+| # | 测试（`fn` 行） | 输入 | 断言 |
+|---|---|---|---|
+| 1 | `stream_locks_onto_the_first_readable_choice_index`（L2576） | 6 个 SSE 事件：index 0 content `"Hi"`；index 1 content `"other"`；index 0 content `"!"`；index 1 `finish_reason:"stop"`；index 0 `finish_reason:"stop"`；`[DONE]` | `events.len()==3`、`end` 空：`events[0]` parts `[{"text":"Hi"}]`、`events[1]` parts `[{"text":"!"}]`、`events[2]` `finishReason=="STOP"`；index 1 的正文与 final 都被跳过，final 只发一次 |
+| 2 | `a_missing_or_malformed_index_neither_selects_nor_rejects_a_choice`（L2604） | 8 个事件：`index:null` `"A"`；`index:"x"` `"B"`；无 index `"C"`；`index:-1` `"D"`；`index:true` `"E"`；`index:0` `"F"`；`index:1` `"skip"`；`index:0` finish `"stop"` | `events.len()==7`、`end` 空：前 6 帧依次是 text `"A"` `"B"` `"C"` `"D"` `"E"` `"F"`（null/畸形/缺/负/bool 都不锁不拒，都产出），第 7 帧 `finishReason=="STOP"`；`"skip"` 被锁 0 后的 index 1 滤掉 |
+| 3 | `a_numeric_string_index_locks_like_the_number`（L2634） | 4 个事件：`index:"0"` content `"Hi"`；`index:1` content `"skip"`；`index:"1.0"` content `"skip"`；`index:0` `finish_reason:"stop"` | `events.len()==2`、`end` 空：`events[0]` text `"Hi"`、`events[1]` `finishReason=="STOP"`；字符串 `"0"` 锁成 0，`1` 与 `"1.0"` 都规范成 `"1"` 被跳过 |
+
+写测时的注意点：
+
+- 带 `finish_reason` 的块仍然是在 `on_event` 里经 `flush_final` 把 final 帧放进 `events`（不是 `finish()` 返回的 `end`）——与 §4.318 的踩坑一致；这里 `events.len()` 直接断言帧数。
+- 测试 2 的 6 个字符合块各发一帧 text（`emit_text` 每块一帧，Gemini 流式不合并相邻文本帧）；`index:null` 块是 `chat_choice_index(Some(&Value::Null))` → `None`；`index:"x"` → 字符串解 `Value` 失败 → `None`；`index:-1` → `i < 0` → `None`；`index:true` → 不是 `Number` → `None`。
+- 测试 3 的 `"1.0"` 在 `serde_json::from_str::<Value>("1.0")` 里是 `Number`（`as_i64()` 为 `None`、`as_f64()` 为 `1.0`、`fract()==0`）→ `Some("1")`——如果只按 `as_i64` 读会漏掉，写测时确认了这条路。
+- 旧测复核：全部 502 个旧测未改动且仍过。以前那些 `index` 缺省或为 0 的单 choice 流（`stream_payloads` 的 `data: {"choices":[{"delta":...}]}` 没写 `index`）现在走「无 index 不锁不拒」分支，逐字节不变。
+
+#### 4.319.5 上游与本地对照（为什么只做这一条）
+
+上游 `decode`（`mag_chat.go` L1655–1777）在 choice 锁定之外还有若干行为，本轮**只做 choice 锁定**：
+
+| 上游行为 | 上游位置 | 本地现状 | 本轮 |
+|---|---|---|---|
+| choice index 锁定（第一个可读 index，其它跳过，缺/畸形不锁不拒） | L1714–1725 + `chatChoiceIndex` L1863–1887 | 无（`first_choice` 只看 `choices[0]`） | **本轮移植** |
+| `ch.Error` → `KError`（carriedError、filterRefused、namedEventStatus） | decode 内 | 无（无 error 字段处理） | 未做（需定义 Gemini 错误帧形状，风险高） |
+| 首块 `KStart{MsgID, Model, Usage:prompt}` | decode 内 `!d.started` 分支 | 无（usage 只在 final `usageMetadata` 带） | 未做（§4.316 已定「final 带 usageMetadata」口径，本地其它编码器也只在 final 带用量） |
+| `toolCall` held / Devin 特例 / `jsonWhole` / `signedID`+`googleSignature` | L1779–1858 | 无（§4.318 只补了同 index 新 id 开新调用） | 未做（跨模块 ID/signature 编码，需评估） |
+| `usage` 别名（`cUsage.streamed`、cache 字段） | decode 末尾 | `usage_num` 读 `prompt_tokens` / `completion_tokens` / `total_tokens` | 未做 |
+| `[DONE]` → `giveHeld` | decode 开头 | 无 held；`[DONE]` → `end` + `flush_final`（§4.311 起） | 未做 |
+| 多 choice 的 Passthrough 透传 | 上游「Passthrough still relays every choice unchanged」（非翻译路径） | 本地无 passthrough 模式 | 不适用 |
+
+选 choice 锁定作为 §4.319 的理由：
+
+1. **上游注释把语义写得最清楚**（「Translation has one reply: lock onto the first readable choice index」，缺/畸形不锁不拒），本地旧行为是明确的偏差：`choices[0]` 若是 index 1 就会被当回复、真正 index 0 的 finish_reason 被忽略，属于会产出错误回复的缺陷。
+2. **改动面完全封闭在 `gemini.rs`**：一个 helper + 一个字段 + `on_event` 取 choice 的写法，`relay.rs`/`chat.rs`/其它编码器零改动；单 choice 流（几乎所有真实 Gemini 上游）逐字节不变。
+3. 其它编码器（anthropic / responses / completions）的 `first_choice` 是各自协议翻译，本轮不跨文件改（各自上游对应解码器的 choice 处理是另一套，未在本轮范围）。
+
+#### 4.319.6 接入点与门禁 / 改动清单 / 推送记录
+
+```text
+gemini.rs（本轮 +6548 B / +132 行；非测试代码 3 处，测试 +3）
+├─ chat_choice_index（L353–384，新）                                     ← §4.319
+├─ parts_text（L391）/ THOUGHT_TAGS（L430）/ trim_lead_space（L438）      ← 未动（行号 +33）
+├─ MdCode（L447–519）/ split_leading_thought（L522–537）                  ← 未动
+├─ response_from_chat（L541–623）← first_choice 仍在这里用               ← 未动
+├─ GToolAcc（L626–631）← §4.318 id/name/args                               ← 未动
+├─ GeminiStreamEncoder（L634–662）：choice: Option<String>（L660–662，新字段）
+├─ impl GeminiStreamEncoder（L664）
+│  ├─ new（L665–683）：choice: None（L681）
+│  ├─ emit_thought（L685）/ emit_text（L696）/ text（L713）/ marked_thought（L722）
+│  └─ text_as（L743–811）/ end（L814–824）/ flush_final（L826–857）
+├─ impl StreamEncoder（L860）
+│  ├─ on_event（L861–997）：
+│  │   L866–870 [DONE] → end + flush_final
+│  │   L871–873 ev.json None → return
+│  │   L874–884 usage pt/ct/tt
+│  │   L885–887 v.choices 数组（非数组 → return）
+│  │   L888–891 注释；L892–899 for c0 in choices + index 锁定（新）
+│  │   L900–991 原处理体（delta/think/parts/marked/tool_calls/finish_reason）缩进进循环
+│  │   L993–995 sent 判定 → L996 out
+│  └─ finish（L999–1017）← 未动
+└─ mod tests（L1020）
+   ├─ stream_payloads（L1195）
+   ├─ §4.311 注释 L1476 / §4.312 L1771 / §4.313 L1834 / §4.314 L1929 / §4.315 L2065
+   ├─ §4.316 注释 L2205 / frames L2208–2230 / 六测 L2233–2325
+   ├─ §4.317 注释 L2327 / 七测 L2330–2468
+   ├─ §4.318 注释 L2470 / 四测 L2473–2568
+   └─ §4.319 注释 L2573 / 三测 L2576 / L2604 / L2634（文件末 `}` L2654）
+```
+
+| 覆盖范围 | 状态 |
+|---|---|
+| 第一个可读 index 锁定；其它 index 的正文与 finish_reason 跳过；final 只发一次 | 本轮覆盖（新测 1） |
+| 缺/null/非数字串/负/bool index 不锁不拒；无 index 的块照旧；锁后其它 index 跳过 | 本轮覆盖（新测 2） |
+| 数字字符串 `"0"` 与 `0` 同锁；`1` 与 `"1.0"` 同属 choice 1 | 本轮覆盖（新测 3） |
+| 单 choice 流（index 0 或无 index）逐字节不变；空 choices 不生帧 | 旧 502 测全过复核（等价） |
+| 同 chunk 内多 choice 按数组顺序逐项锁定 | 逻辑覆盖（新测 2 的 `"F"` + `index:1` 同属多事件；同 chunk 双 choice 未单测） |
+| 非流式 `response_from_chat` 的 choice 锁定 | 未做（上游 `chatWhole` 无此逻辑） |
+| 其它三个流式编码器的 choice index | 未做（不在本轮） |
+
+```text
+cargo check --workspace                                            RC=0（43.81s）
+cargo test --workspace                                             RC=0
+  gw-protocol  505 passed  （502 → 505：+3）
+  gw-api        99 passed
+  gw-runtime   146 passed
+  gw-core       34 passed
+  gw-cli         4 passed
+cargo clippy -p gw-protocol --all-targets                          RC=0；gemini.rs 0 warning（chat.rs 5 条既存 warning）
+rustfmt --edition 2021 --check crates/gw-protocol/src/gemini.rs    RC=0
+```
+
+推送记录（`spec1100.json`，`push_api7.js`，PUSH_RC=0）：
+
+| 项 | 值 |
+|---|---|
+| tip（推送前 main） | `c6ae49a82dcd09fe950ec868c52d9bab44a860bf`（bump 0.2.215） |
+| base_tree | `c52249d5a54774fbba7a540adce53465eb126d65` |
+| blob `crates/gw-protocol/src/gemini.rs` | `a815c32f`，**110325 B**（json 147134 B） |
+| tree | `6ea39f6d12609dd8f794a2ad831b3ec52117a1bc` |
+| **code commit = MAIN** | **`e56d9d6b53f258570e9a94fd504bde2de0cd5dd4`** |
+
+改动文件：
+
+| 文件 | 改动 |
+|---|---|
+| `crates/gw-protocol/src/gemini.rs` | 103777 B / 2522 行 → **110325 B / 2654 行 / 0 CR**：+ `chat_choice_index`（33 行含注释）；+ 字段 `choice` + `new` 初始化（3 行）；`on_event` 取 choice 段改为 `choices` 循环 + 锁定（+15 行，原体缩进 +4 格，rustfmt 重排））；+ 3 个新测（L2573–2654） |
+| 其它文件 | 无（`relay.rs`、`chat.rs`、`responses.rs`、`anthropic.rs`、`completions.rs`、`sse.rs`、`Cargo.toml` 一行未动） |
+
+#### 4.319.7 行号对照（§4.319 后 `gemini.rs`，110325 B / 2654 行 / 0 CR）
+
+| 函数 / 段 | 行 |
+|---|---|
+| `extract_gemini_system` | L15–23 |
+| `request_to_chat` | L26–301（inlineData L81–102；fileData L103–125） |
+| `thinking_effort` / `delta_thinking` | L316–337 / L342–351 |
+| **`chat_choice_index`（§4.319 新）** | **L353–384** |
+| `parts_text` | L391–425 |
+| `THOUGHT_TAGS` / `trim_lead_space` | L430–434 / L438–440 |
+| `MdCode`（注释 L444–445、结构 L447–455）/ impl L456 / `find` | L444–455 / L456 / L460–519 |
+| `split_leading_thought` | L522–537 |
+| `response_from_chat` | L541–623（`first_choice` L546） |
+| `GToolAcc` | L626–631（`id` L629） |
+| `GeminiStreamEncoder` 字段 | L634–662（`tools` L637、`sent` L658、**`choice` L660–662**） |
+| `impl GeminiStreamEncoder` / `new` | L664 / L665–683（`choice: None` L681） |
+| `emit_thought` / `emit_text` / `text` / `marked_thought` | L685 / L696 / L713 / L722 |
+| `text_as` / `end` / `flush_final` | L743–811 / L814–824 / L826–857 |
+| `impl StreamEncoder` / `on_event` / `finish` | L860 / L861–997 / L999–1017 |
+| `mod tests` / `stream_payloads` | L1020 / L1195 |
+| §4.311 注释 / §4.313 注释 / §4.314 注释 / §4.315 注释 | L1476 / L1834 / L1929 / L2065 |
+| §4.316 注释 / `frames` / 六测 | L2205 / L2208–2230 / L2233–2325 |
+| §4.317 注释 / 七测 | L2327 / L2330–2468 |
+| §4.318 注释 / 四测 | L2470 / L2473–2568 |
+| **§4.319 注释 / 三测** | **L2573 / L2576 / L2604 / L2634**（文件末 `}` L2654） |
+
+#### 4.319.8 已知取舍与接续
+
+**不漂移的边界**：
+
+1. **单 choice 流逐字节不变**：没有 `index` 或 `index:0` 的流，`chat_choice_index` 要么返回 `None`（不锁不拒）、要么锁 `"0"`（唯一元素是 0 照处理），处理体本身未改写；所有旧测（含把 `choices` 写成单元素数组、无 index 的 `stream_payloads` 测试）一行未改全过。
+2. **改动封闭在 `gemini.rs`**：`first_choice` 在 `chat.rs` 未动，其它三个编码器与 `relay.rs` 未动；`response_from_chat` 不涉及。
+3. **只搬上游写明的这条规则**：error 事件、KStart、held/tool/signature、usage 别名都没碰（见 4.319.5 表）。
+
+**已知取舍 / 发现**：
+
+- **先来哪个可读 index 就锁哪个，即使它不是 0**：上游语义是「第一个可读 index」，所以第一个 chunk 若只带 `index:1`，这一流就选 1，之后 index 0 被跳过。这是上游原样（`if d.choice == "" { d.choice = index }`），不是只锁 0。新测 1 用 index 0 先来；若上游乱序从 1 开始，行为与上游一致而不是「修正」回 0。
+- **缺 index 的块不锁定但会被处理**：若一个流先来了缺 index 的块（处理并产出正文），再来了 index 1 的块，锁定的就是 1；之后的 index 0 被跳过。这与上游 `chatChoiceIndex` 的 `false` 语义一致（缺 index 的块「不能选择也不能拒绝一个 choice」），存在脚本/代理把 index 只放部分块的场景，行为同上游。
+- **`chat_choice_index` 与 Go 的一点细微差别**：Go 的 `decodeJSON(raw, &text)` 对 `"abc"`（非 JSON 数字文本）解出字符串后 `raw = json.RawMessage("abc")`，再 `json.Number` 解码失败 → `false`；本地字符串分支 `serde_json::from_str::<Value>(s)` 对 `"0"` 得到 `Number(0)`，对 `"abc"` 解析失败 → `None`。结果一致。对 `" 0 "`（带空格）Go 的 `json.Number` 解码多半失败；本地 `from_str` 接受前导/尾随空白（JSON 解析器宽容空白）→ 得到 `Some("0")`。极端输入上的宽容度差别，不构成风险，也不加测。
+- **`choices` 非数组（如 `null`）**：`Value::as_array` 返回 `None` → 直接 `return out`（usage 已先读），与旧 `first_choice` 返回 `None` 同；空数组 `[]` 循环零次后 `out` 空返回，`sent` 不置（空流断尾 `finish()` 不补 final，§4.316 口径）。
+- **同 chunk 内多 choice 未单测**：逻辑上与上游同序（按数组顺序逐项走过锁定判定），但现有新测都是每块单 choice；若后续要补，可加一个 `choices:[{index:1,...},{index:0,...}]` 同块、先锁 1 跳过 0 的用例。
+- **`1.0`/`1e0` 的写法**：`serde_json` 解析 `1.0` 为 `Number`（`as_i64` None、`as_f64` 1.0）；`1e0` 同理 float 1.0 → `Some("1")`。Go 端 `json.Number.Int64()` 对 `1.0` 也失败后走 float 路径，同口径。
+- **`chat.rs` 的 `first_choice` 仍是 `choices[0]`**：其它编码器（anthropic / responses / completions）的 choice 处理未在本轮，上游各自解码器是否有同样的 index 锁定规则未查（`mag_chat.go` 只有这一处 `chatChoiceIndex` 调用出现在共用的 `chatDecoder.decode`，该解码器服务于 Chat 上游翻译；其它编码器是本地独立的，不同 upstream）。
+
+**与最近几节的接续**：§4.311 流式/整段思考标签块 + `MdCode`；§4.313 流式 `extra_content.google.thought`；§4.314 流式 typed parts 数组；§4.315 非流式 typed parts 数组；§4.316 流式 `finish()` 断流补 final；§4.317 `MdCode` 补测；§4.318 同 index 新 id 开新调用；§4.319 流式 choice index 锁定。下一节候选：
+
+1. §4.314.8 / §4.313.8 的纯测欠账：数组 text + `extra_content.google.thought:true` → `marked_thought`（无标签字直接 `emit_thought`；带开标签 → `text_as(as_thought=true)`）；空数组 `[]` → 无帧；极角 `<thi` 被标块 + 流结束 `finish()` → `end()` 因 `self.thought=false` 发 text `<thi` 再 final STOP（现有 `a_marked_half_tag_at_the_start_waits_for_the_next_chunk` L1857 只测了「等下一块补全」）。
+2. 跨块反引号 hold 的流式测试（一块以反引号结尾、下一块补全围栏）。
+3. 流式 `tool_calls` 的正常路径补测：目前只有 §4.318 的新 id 分片、无 id 续接、多 index 排序；可补 `finish_reason:"tool_calls"` 的 STOP + 分片 arguments 拼成完整 JSON（已有 L2473 覆盖大部分）。
+4. 行为级候选：上游 `chatDecoder.decode` 的 `ch.Error` 错误事件（需定义 Gemini 错误帧）、`KStart`/首块 prompt usage（与 §4.316 final usage 口径冲突，暂不做）、usage 别名扩展（`usage_num` 别名表在 `chat.rs`，跨文件且 §4.3xx 已有记录）、或 `tool_calls` 的 held 交错 / Devin 特例 / `signedID`（上游 `mag_chat.go` L1779–1858 + `mag_call_id_marks.go`，跨模块且依赖 `toolCall` 的完整状态机，需单独立项）。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
