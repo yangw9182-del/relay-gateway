@@ -2832,4 +2832,78 @@ mod tests {
         );
         assert_eq!(events[2]["candidates"][0]["finishReason"], "STOP");
     }
+
+    // ---- §4.321：被标极角 `<thi` 断流收尾 / 跨块 hold 的行内 span 与行中反引号 run（纯加测 3 个） ----
+
+    #[test]
+    fn a_marked_half_tag_at_the_start_flushes_as_text_when_finish_adds_the_final_frame() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let (events, end) = frames(
+            &mut enc,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"<thi\",\"extra_content\":{\"google\":{\"thought\":true}}}}]}\n\n",
+        );
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(end.len(), 2, "{end:?}");
+        assert_eq!(
+            end[0]["candidates"][0]["content"]["parts"],
+            json!([{"text": "<thi"}])
+        );
+        assert_eq!(end[1]["candidates"][0]["finishReason"], "STOP");
+    }
+
+    #[test]
+    fn a_single_backtick_inline_span_split_across_chunks_is_not_the_close() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"<thought>x `\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"</thought>` y</thought>done\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 4, "{events:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "x "}])
+        );
+        assert_eq!(
+            events[1]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "`</thought>` y"}])
+        );
+        assert_eq!(
+            events[2]["candidates"][0]["content"]["parts"],
+            json!([{"text": "done"}])
+        );
+        assert_eq!(events[3]["candidates"][0]["finishReason"], "STOP");
+    }
+
+    #[test]
+    fn a_mid_line_backtick_run_split_across_chunks_opens_an_inline_span() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"<thought>a ``\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"`</thought>``` then</thought>end\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 4, "{events:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "a "}])
+        );
+        assert_eq!(
+            events[1]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "```</thought>``` then"}])
+        );
+        assert_eq!(
+            events[2]["candidates"][0]["content"]["parts"],
+            json!([{"text": "end"}])
+        );
+        assert_eq!(events[3]["candidates"][0]["finishReason"], "STOP");
+    }
 }
