@@ -315,4 +315,141 @@ mod tests {
         let once = fixed(None, b"{\"a\":\"\xff\",\"b\":\"\\ud800\"}");
         assert_eq!(text_body(None, &once), None);
     }
+
+    // ---- §4.374：bytes_media / json_body 的媒体类型参数、大小写与空白，Content-Type 空串；needs_text / fix_text 的代理转义截断与配对；fix_text 合法前缀 + 坏字节与幂等 ----
+
+    #[test]
+    fn bytes_media_and_json_body_content_type_and_prefix_edges() {
+        for ct in [
+            " multipart/form-data ; boundary=x ",
+            "  AUDIO/WAV ",
+            "image/PNG;charset=x",
+            "video/mp4",
+            " \tapplication/octet-stream \t",
+            "application/x-www-form-urlencoded; a=b",
+        ] {
+            assert!(bytes_media(ct), "{ct}");
+        }
+        for ct in [
+            "application/json; charset=utf-8",
+            "text/plain",
+            "multipart",
+            "",
+            "application/x-www-form-urlencodedx",
+        ] {
+            assert!(!bytes_media(ct), "{ct}");
+        }
+        // 空/空白 Content-Type 等同没类型。
+        assert!(json_body(Some("  "), b"[1]"));
+        assert!(json_body(Some(""), b"[1]"));
+        assert!(json_body(None, b" \n[1]"));
+        assert!(json_body(None, b"\t\r\n{}"));
+        assert!(!json_body(None, b"x {"));
+        assert!(!json_body(None, b"   "));
+        assert!(!json_body(None, b""));
+        // 参数不影响：application/json; charset=utf-8 仍按 JSON 体修。
+        let bad = b"{\"a\":\"\xff\"}";
+        assert_eq!(text_body(Some("APPLICATION/OCTET-STREAM; x=y"), bad), None);
+        assert!(text_body(Some("application/json; charset=utf-8"), bad).is_some());
+    }
+
+    #[test]
+    fn needs_text_and_fix_text_surrogate_sequences_and_truncated_escapes() {
+        // hex4 直接：大小写都收；不足 4 位/非 hex/不以 \u 开头都是 -1。
+        assert_eq!(hex4(b"\\u0041"), 0x41);
+        assert_eq!(hex4(b"\\uD83D"), 0xD83D);
+        assert_eq!(hex4(b"\\u12"), -1);
+        assert_eq!(hex4(b"x"), -1);
+        assert_eq!(hex4(b"\\x0041"), -1);
+        assert_eq!(hex4(b"\\u004G"), -1);
+        // low_next：越界/恰在末尾都是 false；大写 hex 的低代理也认。
+        let lowbody = b"x\\uDC00";
+        assert!(low_next(lowbody, 1));
+        assert!(!low_next(lowbody, lowbody.len()));
+        assert!(!low_next(lowbody, lowbody.len() + 1));
+        // 高代理后跟普通字符 → 替换。
+        let high = b"{\"a\":\"\\ud83dX\"}";
+        assert!(needs_text(high));
+        assert_eq!(fix_text(high), b"{\"a\":\"\\ufffdX\"}");
+        // 高代理后跟换行转义（不是 \u）→ 替换 + \n 保留。
+        let esc = b"{\"a\":\"\\ud83d\\n\"}";
+        assert!(needs_text(esc));
+        assert_eq!(fix_text(esc), b"{\"a\":\"\\ufffd\\n\"}");
+        // 大写 hex 的成对代理保留原 12 字节。
+        let pair = b"{\"a\":\"\\ud83d\\uDC00\"}";
+        assert!(!needs_text(pair));
+        assert_eq!(fix_text(pair), &pair[..]);
+        // 高代理后跟不足 4 位的 \u12 → 高代理替换，\u12 原样。
+        let short = b"\"\\ud83d\\u12\"";
+        assert!(needs_text(short));
+        assert_eq!(fix_text(short), b"\"\\ufffd\\u12\"");
+        // 体末尾截断的高代理 → 替换。
+        let cut = b"{\"a\":\"\\ud83d";
+        assert!(needs_text(cut));
+        assert_eq!(fix_text(cut), b"{\"a\":\"\\ufffd");
+        // 孤立低代理 → 替换，后跟字符保留。
+        let low = b"{\"a\":\"\\udc00X\"}";
+        assert!(needs_text(low));
+        assert_eq!(fix_text(low), b"{\"a\":\"\\ufffdX\"}");
+        // 体末尾的单个反斜杠：合法 UTF-8，needs_text false、text_body None。
+        let tail = b"{\"a\":\\";
+        assert!(!needs_text(tail));
+        assert_eq!(text_body(None, tail), None);
+        // 普通 BMP 转义保留。
+        let plain = b"{\"a\":\"\\u0041\"}";
+        assert!(!needs_text(plain));
+        assert_eq!(text_body(None, plain), None);
+    }
+
+    #[test]
+    fn fix_text_valid_prefix_bad_bytes_and_idempotence_edges() {
+        // 合法 3 字节汉字 + 坏字节：汉字原样，坏字节换一个 U+FFFD。
+        let mut mixed = Vec::new();
+        mixed.extend_from_slice(b"{\"a\":\"");
+        mixed.extend_from_slice("中".as_bytes());
+        mixed.push(0xff);
+        mixed.extend_from_slice(b"\"}");
+        let out = fix_text(&mixed);
+        assert!(out.starts_with(b"{\"a\":\""));
+        assert!(out.ends_with(b"\"}"));
+        assert!(out.windows(3).any(|w| w == REPLACEMENT));
+        assert!(out.windows(3).any(|w| w == "中".as_bytes()));
+        // 截断的多字节序列：每个坏字节一个 U+FFFD，后面的 ASCII 正常保留。
+        assert_eq!(
+            fix_text(b"{\"a\":\"\xe4\xb8A\"}"),
+            b"{\"a\":\"\xef\xbf\xbd\xef\xbf\xbdA\"}"
+        );
+        assert_eq!(
+            fix_text(b"{\"a\":\"\xe4\xb8X\"}"),
+            b"{\"a\":\"\xef\xbf\xbd\xef\xbf\xbdX\"}"
+        );
+        // 4 字节 emoji + 坏字节：emoji 原样 + 一个 U+FFFD。
+        let mut emo = Vec::new();
+        emo.extend_from_slice(b"{\"a\":\"");
+        emo.extend_from_slice("😀".as_bytes());
+        emo.push(0xff);
+        emo.extend_from_slice(b"\"}");
+        let oe = fix_text(&emo);
+        assert!(oe.windows(4).any(|w| w == "😀".as_bytes()));
+        assert!(oe.windows(3).any(|w| w == REPLACEMENT));
+        // 单个高位坏字节与两个连续坏字节。
+        assert_eq!(fix_text(b"[\x80]"), b"[\xef\xbf\xbd]");
+        assert_eq!(
+            fix_text(b"{\"a\":\"\xff\xfe\"}"),
+            b"{\"a\":\"\xef\xbf\xbd\xef\xbf\xbd\"}"
+        );
+        // 修复后幂等：再喂 text_body 返回 None。
+        assert_eq!(text_body(None, &out), None);
+        assert_eq!(text_body(None, &oe), None);
+        // 代理转义 + 坏字节混合体：修复后合法且再喂 None。
+        let mut both = Vec::new();
+        both.extend_from_slice(b"{\"a\":\"\\ud83d");
+        both.push(0xff);
+        both.extend_from_slice(b"\"}");
+        assert!(needs_text(&both));
+        let fixed = fix_text(&both);
+        assert!(fixed.windows(6).any(|w| w == b"\\ufffd"));
+        assert!(fixed.windows(3).any(|w| w == REPLACEMENT));
+        assert_eq!(text_body(None, &fixed), None);
+    }
 }
