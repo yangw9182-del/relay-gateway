@@ -55825,6 +55825,107 @@ if let Some(desc) = d.get("description") {
 3. **上游巡查**：上游 yetone/magpie 的 `GeminiStreamEncoder` / `markedThought` / `geminiEncoder.event` 近期无新增规则；本轮未发现需要移植的新上游行为。
 4. **接续候选**：(a) `gemini.rs` `response_from_chat` / `split_leading_thought` 周边剩余；(b) `responses.rs` `request_to_chat` 主体剩余分支（`call_output` / `additional_tools` / `instructions` 等）；(c) `chat.rs` `fill_required` / `SUBSCHEMA_KEYS` / `SUBSCHEMA_MAP_KEYS` 剩余分支；(d) 巡查上游 yetone/magpie 新提交。
 
+### 4.396 sse.rs 三个纯测试：find_separator 与 \n / CR 交叠的前导块、超限事件 drain 后 overflowed 复位；parse_block 无空格 event: / 空 event 值 / data 后注释与未知行、take_rest 非 ASCII 空白；bare_error 单元素数组转义与 BOM 拒绝、frame 纯换行 data
+
+#### 4.396.1 本轮范围与依据
+
+`sse.rs`（改前 35568 B / 865 换行 / 0 CR，23 个既有 `#[test]`，blob `bc877fce…`；生产代码至 L185，`mod tests` 末尾在 L865）是 SSE 分词层，§4.348 / §4.350 / §4.357 / §4.370 / §4.389 已把它测得较密，但仍有一批边角未被直接锁定：
+
+- **`find_separator` 与 `\n` / CR 交叠的切点、`overflowed` 复位**：扫描按索引顺序先查 `\n\n` 再查 `\r\n\r\n`。`\n\r\n\r\n` 前面的 `\n` 不属于分隔符，被 `\r\n\r\n` 留在上一个块里；`\r\n\r\n\n` 在 `(0,4)` 切掉后剩下的 `\n` 成为下一块开头；`\r\r\n\r\n` 从第二个 `\r` 起匹配 `\r\n\r\n`（`(1,5)`），块体只有一个 `\r`，行尾清理后是默认空事件。另外超限缓冲里的事件本身被 `next_event` 整块 drain 掉后 `overflowed()` 复位为假，`take_rest` 也会把超限缓冲整体取走并复位。§4.357 测了 `\r\n\n`、`\n\r\n` 与跨块 `\r\n\r`，§4.389 测了开头 `\n\n` / `\r\n\r\n` 与四换行，§4.370 测了超限缓冲先切前面事件后剩余仍超限，未锁这三种交叠切点与复位。
+- **`parse_block` 的 event:/data: 形态与 `take_rest` 收尾**：`event:ping` 不跟空格也收；冒号只在字段前缀处切一次（`event: first:second` → `"first:second"`）；event 值去两端空白保留内部空格；`event:   ` 与 `event:` 空值仍交出一个空 event 事件；`data:` 为空时紧随的裸行因为 `ev.data` 还空被收进 data，且 `saw_field` 已为真不再走 `bare_error` 改写；`data:` 后只剥一个空格，tab 开头的值原样保留；`data:` 行之后的注释与未知字段行不改 data；`take_rest` 只有被 trim 成空值的 `event:` 或只有空 `data:` 时清空缓冲返回 `None`；注释行 + 无空行裸错误对象压成一行交出；非 ASCII 空白 NBSP 不算 `is_ascii_whitespace`，走 `parse_block` 后被 Unicode trim 成空行返回 `None` 但缓冲照样取空。§4.357 / §4.370 测了 event 去空白、两行 event 覆盖、空块/注释/仅 event、`data:\ndata: b` 与 `data: a\ndata:`，未锁冒号二次出现、event 空值成块、空 data 后的裸行与 tab、NBSP 残留。
+- **`bare_error` 单元素数组的转义与处理、`frame` 纯换行 data、`SseEvent` 内部空白**：单元素 error 数组解包时成员顺序保留，嵌套数组与字符串里的换行/引号经重序列化归一；数组里只有 `type:"error"` 且 `error:null` 也算错误对象；尾随垃圾让 JSON 解析失败返回 `None`；`[1.0]` 不是对象；BOM 开头的对象不以 `{` 起返回 `None`（缓冲里 BOM 裸行原样首行作 data 且 json 解析失败）。`frame` 对空 data 与纯换行 data 每行各写一个空 `data: ` 行；事件名里的空格不被去掉，解析回来仍是同一个名字。`SseEvent::is_done` 对内部夹空白的 `[DO NE]` 不算完成标记且 json 为 None，前后带换行的精确 `[DONE]` 算完成标记。§4.350 测了单元素数组解包与拒绝、§4.370 测了 frame 空 data 与尾随换行、§4.389 测了 `[DONE]` 的 Unicode 空白 trim，未锁转义归一、BOM、纯换行 data 与事件名空格。
+
+本轮**只加 3 个纯测试**锁定这些既有边界（sse.rs 生产代码一行不改），无相关输入逐字节等价旧路径。
+
+#### 4.396.2 规则表
+
+**测试 1：`separator_overlaps_leading_blank_lines_and_overlong_event_drain`（L869–924）**
+
+| 输入 | 结果 |
+|---|---|
+| 一次 push `"\n\r\n\r\ndata: a\n\n"` | 第一个事件默认空（event/data 皆空），第二个 `data:"a"`，再取 None，缓冲清空 |
+| 一次 push `"\r\n\r\n\ndata: a\n\n"` | 第一事件空，第二事件 `data:"a"`，再取 None |
+| 一次 push `"\r\r\n\r\n"` | 一个默认空事件，缓冲空 |
+| `push("data: ")` + `1<<20` 个 `x` + `"\n\n"` | 切前 `overflowed()` 真；`next_event()` 交出 1 MiB 的 data 后缓冲空、`overflowed()` 假 |
+| `push` `(1<<20)+1` 个 `y` | 切前 `overflowed()` 真；`take_rest()` 交出全 `y` 后缓冲空、`overflowed()` 假，再取 None |
+
+**测试 2：`parse_block_empty_data_bare_lines_event_shapes_and_take_rest_non_ascii_edges`（L926–997）**
+
+| 输入 | 结果 |
+|---|---|
+| `event:ping\ndata: v\n\n` | event `"ping"`、data `"v"` |
+| `event: first:second\ndata: x\n\n` | event `"first:second"`、data `"x"` |
+| `event:  two words  \ndata: y\n\n` | event `"two words"`、data `"y"` |
+| `event:   \ndata: a\n\n` | event `""`、data `"a"` |
+| `event:\n\n` | 交出事件：event `""`、data `""` |
+| `data:\nfoo\n\n` | data `"foo"`、json None（不走 bare_error） |
+| `data:\t x\n\n` | data `"\t x"`（只剥空格不剥 tab） |
+| `data: a\n: comment\nunknown\n\n` | event `""`、data `"a"` |
+| `take_rest` 仅 `"event:   \n"` / 仅 `"data:\n"` | 返回 None 且缓冲清空 |
+| `take_rest` 仅 `": comment\n{\"error\":{\"b\":2,\"a\":1}}"` | Some，data 为紧凑一行 |
+| `take_rest` 仅 NBSP + `"\n"` | None 且缓冲清空 |
+
+**测试 3：`bare_error_array_member_order_escapes_bom_and_frame_newline_edges`（L999–1057）**
+
+| 输入 | 结果 |
+|---|---|
+| `bare_error(r#"[{"z": 1, "error": {"msg": "line1\nline2"}, "a": [true, null]}]"#)` | `Some(r#"{"z":1,"error":{"msg":"line1\nline2"},"a":[true,null]}"#)` |
+| `bare_error(r#"{ "error": { "quote": "\"hi\"", "line": "a\nb" } }"#)` | `Some(r#"{"error":{"quote":"\"hi\"","line":"a\nb"}}"#)` |
+| `bare_error(r#"[ {"type": "error", "error": null} ]"#)` | `Some(r#"{"type":"error","error":null}"#)` |
+| `bare_error` 对 `{"error":1} trailing` / `[{"error":1}] trailing` / `[1.0]` / `"\u{feff}{\"error\":1}"` | 均 `None` |
+| 缓冲 push BOM + `{"error":1}\n\n` | data 为 BOM 开头的原文，`json()` None |
+| `frame(None, "")` / `frame(None, "\n")` / `frame(Some("e"), "\n")` / `frame(None, "\n\n")` | 字节分别为 `"data: \n\n"` / `"data: \ndata: \n\n"` / `"event: e\ndata: \ndata: \n\n"` / `"data: \ndata: \ndata: \n\n"`；`frame(None, "\n")` 经缓冲解析 data 为 `""` |
+| `frame(Some("a b"), "x")` | 字节 `"event: a b\ndata: x\n\n"`，解析回 event `"a b"` |
+| `SseEvent{data:"[DO NE]"}` / `SseEvent{data:"\n[DONE]\r\n"}` | 前者 `is_done()` 假且 `json()` None；后者 `is_done()` 真且 `json()` None |
+
+既有 23 个测试不改仍过；gw-protocol 781 → **784 passed**（sse::tests:: 23 → 26）。
+
+#### 4.396.3 契约与逐字节等价范围
+
+- **生产代码零改动**：只在 `mod tests` 末尾（旧末 `}` L865）追加 §4.396 注释（L866）+ 3 个 `#[test]`（L868 / L925 / L998），`sse.rs` L1–865（生产代码 L1–185 与既有 23 个测试）与 v0.2.292 / §4.395 发布态逐字节一致。
+- **只锁定既有行为**：`add_4396_sse.py` 自检（无 `\r`、以 `\n}\n` 结尾、不含 `§4.396`、`fn find_separator(` / `fn parse_block(` / `fn bare_error(` / `fn take_rest(` / `fn overflowed(` / `pub fn frame(` 各唯一、三个新测试名不存在）通过；三个新测试首跑即全过，未改生产一行。
+- **既有测试不重叠**：§4.357 测了 `\r\n\n`、`\n\r\n` 与跨块 `\r\n\r`，未测 `\n\r\n\r\n` / `\r\n\r\n\n` / `\r\r\n\r\n`；§4.370 测了超限缓冲先切前面事件后剩余仍超限，未测超限事件本身被 drain 后的复位；§4.357 / §4.370 未测冒号二次出现、event 空值成块、空 data 后的裸行与 tab、NBSP 残留；§4.350 / §4.370 / §4.389 未测转义归一、BOM、纯换行 data 与事件名空格。
+
+#### 4.396.4 与上游的差异 / 说明
+
+- **分隔符扫描按索引顺序**：`find_separator` 在每个索引先看 `\n\n` 再看 `\r\n\r\n`，所以 `\n\r\n\r\n` 的 `\n` 留在块体、`\r\n\r\n\n` 的末尾 `\n` 留给下一块、`\r\r\n\r\n` 从第二个 `\r` 匹配。测试 1 前三行固化。
+- **`overflowed` 只看当前缓冲长度**：超限的那条事件被 `next_event` 整块 drain 后 `buf.len()` 归零，`overflowed()` 随即为假；`take_rest` 走 `mem::take` 同样复位。测试 1 后两行固化。
+- **`parse_block` 的 `saw_field` 与 `ev.data` 空判断**：`data:` 行把 `saw_field` 置真，即使值为空；随后裸行因为 `ev.data` 仍空被收进 data，且因 `saw_field` 为真不走 `bare_error`。测试 2 `data:\nfoo` 固化。
+- **`take_rest` 的全 ASCII 空白判断**：只清 `is_ascii_whitespace` 缓冲；NBSP 不在此列，会进入 `parse_block` 后被 Rust `str::trim`（Unicode 空白）去掉，结果是 data/event 全空返回 `None`，但缓冲仍已被取走。测试 2 末行固化。
+- **`bare_error` 对 BOM 的处理**：`t = text.trim()` 不去 BOM（U+FEFF 不是 `char::is_whitespace`），`t.starts_with('{')` 为假直接 `None`；缓冲里 BOM 裸行保持旧行为首行作 data、`json()` 解析失败。测试 3 固化。
+- **`frame` 与 `SseEvent` 的空白边界**：`frame` 对 `data.split('\n')` 每段都写一行 `data: `，纯换行 data 会多出空 data 行；事件名不做 trim，内部空格经 `event:` 解析后原样保留；`is_done` 只认 trim 后精确 `[DONE]`，`[DO NE]` 不算。测试 3 固化。
+- **未移植**：无新增（本轮纯测试）。
+
+#### 4.396.5 新增测试（3 个，`mod tests` 末尾 L866–1057，末 `}` L1058）
+
+| 测试（L） | 覆盖 |
+|---|---|
+| `separator_overlaps_leading_blank_lines_and_overlong_event_drain`（L869–924） | `\n\r\n\r\n` / `\r\n\r\n\n` / `\r\r\n\r\n` 三种交叠切点与空事件；1 MiB 超限事件本身被 `next_event` drain 后 `overflowed` 复位；`take_rest` 取走超限缓冲后复位 |
+| `parse_block_empty_data_bare_lines_event_shapes_and_take_rest_non_ascii_edges`（L926–997） | `event:ping` 无空格、值含二次冒号、内部空格保留、空 event 值仍成块；空 `data:` 后裸行进 data 不走 bare_error、tab 开头值保留、data 后注释/未知行忽略；`take_rest` 空 event / 空 data 清空、注释+裸错误 compact、NBSP 清空返回 None |
+| `bare_error_array_member_order_escapes_bom_and_frame_newline_edges`（L999–1057） | 单元素 error 数组成员序保留与换行/引号转义归一、`type:error,error:null` 数组解包、尾随垃圾/`[1.0]`/BOM 拒绝、缓冲 BOM 裸行；`frame` 空/纯换行 data 与含空格事件名；`SseEvent` `[DO NE]` 非 done 且 json None、带换行 `[DONE]` 为 done |
+
+既有测试全部不改仍过；gw-protocol 781 → **784 passed**（sse::tests:: 23 → 26）。
+
+#### 4.396.6 变更文件、门禁与提交
+
+- `crates/gw-protocol/src/sse.rs`：§4.396 前 35568 B / 865 换行 / 0 CR blob `bc877fce676e670469e5205da380aaf1e23bc65d` → **44726 B / 1058 换行（split 1059 末空串）/ 0 CR**，blob `cfd6de0b27cdbd14218488cb0f8ae5137d3febd8`。
+- 改动：仅 `mod tests` 末尾（§4.396 注释 L866、`#[test]` L868 / fn L869–924 测试 1、`#[test]` L925 / fn L926–997 测试 2、`#[test]` L998 / fn L999–1057 测试 3、末 `}` L1058）；生产代码 L1–185 与既有 23 个测试至 L865 零改动。
+- 提交：`test(sse): pin separator overlap, block parsing and bare error array edges (§4.396)`，父 `3df531ff7f8d860a03d3553015fa7dcbe46fa1d7`（bump 0.2.292），commit fdf29b8d753b6408b0a82ba5512fff2f9ce6995a，tree 92492187fe20964122dd673322f4e45b1b0364c3。
+- 门禁（`CARGO_INCREMENTAL=0`）：`rustfmt --edition 2021 crates/gw-protocol/src/sse.rs` RC=0；`rustfmt --check` RC=0；`cargo test -p gw-protocol sse::tests::` 26 passed；`cargo test -p gw-protocol` **784 passed**（781 + 3）RC=0；`cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-api 99 / gw-cli 4 / gw-core 34 / relay_gateway 0 / gw-protocol 784 / gw-runtime 146 / Doc-tests 0）；`cargo clippy -p gw-protocol --all-targets` RC=0（5 条既有 warning 全在 `chat.rs` L1648 / L1868 / L3737 / L3773 / L3815，本轮新增零条）。
+
+#### 4.396.7 行号对照（`sse.rs` §4.396 后：44726 B / 1058 换行 / 0 CR）
+
+- 生产（未动）：`SseEvent` L9–27（`is_done` L16–18、`json` L21–26）；`SseBuffer` L30–80（`new` L38–43、`push` L45–47、`is_empty` L49–51、`next_event` L54–59、`take_rest` L62–74、`overflowed` L77–79）；`find_separator` L83–102；`parse_block` L104–137；`bare_error` L144–168；`frame` L171–185。
+- 测试（未动）：`mod tests` L188 起，既有 23 个测试至 L865（§4.348 注释 L233、§4.350 注释 L353、§4.357 注释 L428、§4.370 注释 L573、§4.389 注释 L712）。
+- 新增：**§4.396 注释 L866、测试 1 L868–924、测试 2 L925–997、测试 3 L998–1057、末 `}` L1058**。
+
+#### 4.396.8 已知取舍与接续
+
+1. **纯测试、零生产改动**：3 个测试只锁既有行为，未改生产一行；三个新测试首跑全过。
+2. **易误读行为被固化**：`find_separator` 按索引顺序匹配导致 `\n\r\n\r\n` / `\r\n\r\n\n` / `\r\r\n\r\n` 的块体差异；超限事件被整块 drain 后 `overflowed` 复位；`data:` 行即使值为空也置 `saw_field`，后续裸行进 data 且不走 `bare_error`；`take_rest` 的 ASCII 空白判断不认 NBSP；`bare_error` 不剥 BOM；`frame` 纯换行 data 多出空 `data: ` 行；`is_done` 只认精确 `[DONE]`。日后若收紧实现需同步改这些测试。
+3. **上游巡查**：上游 yetone/magpie 的 `sse_bare.go` / SSE 分词近期无新增规则；本轮未发现需要移植的新上游行为。
+4. **接续候选**：(a) `chat.rs` 模型判定函数（`kimi_model` / `mistral_model` / `grok_model` / `deepseek_model`）边界组合测试；(b) `chat.rs` `whole_calls_repaired` / `reply_call_args` 剩余窄边角；(c) `responses.rs` `push_assistant` / `push_unique_tool` / `text_part` 与 `response_from_chat` 剩余边角；(d) `gemini.rs` `response_from_chat` / `split_leading_thought` 周边剩余；(e) 巡查上游 yetone/magpie 新提交。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
