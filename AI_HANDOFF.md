@@ -55065,6 +55065,93 @@ if let Some(desc) = d.get("description") {
 3. **上游巡查**：本轮未发现需要额外移植的上游行为；上游对非对象 tool_calls 项的零值输出视为上游缺陷，本地已修正。
 4. **接续候选**：(a) `chat.rs` `with_history_tools` / `declare_tool_names` / `stub_tool` 剩余边界（既有 3 测 L11506 / L11550 / L11577，L11600 之后先读）；(b) `sse.rs` 剩余边界（20 测）；(c) `gemini.rs` `push_gemini_segment` / `GeminiStreamEncoder` 的 `marked_thought` / `text_as` 跨块 hold；(d) `responses.rs` `response_from_chat` / `ResponsesStreamEncoder` 剩余分支；(e) 巡查上游 yetone/magpie 新提交。
 
+### 4.388 chat.rs 三个纯测试：with_history_tools 的非对象 payload 与 tools 非数组整包不动、tools 键缺失/坏调用项/空白名与已有 tool_choice 边界、非空 tools 追加顺序与跨 role 扫描/三层声明名
+
+#### 4.388.1 本轮范围与依据
+
+`chat.rs`（改前 552232 B / 13321 换行 / 0 CR，386 个既有 `#[test]`，blob `29a096a6…`）的 `with_history_tools`（L1493–1544）给 Chat 请求里「历史 `tool_calls` 调过、本轮 `tools` 却没声明」的工具补占位声明（上游 magpie `internal/gateway/undeclared_tools.go` 的 `withHistoryTools` Chat 一半），配套私有助手 `declare_tool_names`（L1547–1567）与 `stub_tool`（L1570–1579），常量 `STUB_TOOL_DESCRIPTION`（L1473）为 `"Called earlier in this conversation; not available now."`。§4.347 已有 3 个测试（L11506 / L11550 / L11577，L11506–11621）：`with_history_tools_null_tools_stub_order_exact_shape_and_idempotence`（`tools: null` 补 `b,a,c` 精确形状 + `tool_choice:"none"` + 幂等）、`with_history_tools_skips_non_string_names_and_non_object_calls`（坏调用项与 messages 非对象项全部跳过 → `false` 整包不变）、`with_history_tools_reads_declared_names_from_all_layers_and_keeps_null_choice`（声明名来自顶层 `name` / `function.name` / `custom.name` 三层；`tool_choice: null` 保留不覆盖）。但这 3 个测试没有直接锁住以下边界：
+
+- **非对象 payload 与 `tools` 非数组**：`payload` 为 `"x"` / `[]` / `7` / `null` / `true` → 直接 `false`；`tools` 是字符串 / 数字 / 对象 / 布尔 / 小数（非 `Array`）且 `messages` 里确有未声明调用 → 直接 `return false`，**整包逐字节不变**，既不补工具也不补 `tool_choice`。
+- **`tools` 键缺失**（不是 `null`）：`toolless` 为真，`match obj.get_mut("tools")` 的 `_` 分支插入 `tools` 数组并补 `tool_choice:"none"`，同时保留其它字段（如 `model`）；`tools: []` / `tools: null` 配 `messages` 缺失 / 非数组（`"x"` / `{}` / `null` / `7`）/ 空数组 → 没有可补的名字，`false` 且不带 `tool_choice`。
+- **坏调用项、空白名、已有 `tool_choice` 任意值**：`messages` 里 `tool_calls` 非数组（对象 / 字符串 / 数字 / `null`）或 `messages` 项非对象 → 跳过；调用项 `function` 为字符串 / 数字 / `null` / 空对象 / 缺 `name`、`name` 为 `7` / `null` / 对象 / 数组 / 空串 `""` → 跳过；调用项自带顶层 `name` 或 `custom` 不被读取（调用侧只认 `function.name`）；**空白名 `"  "` 非空照收**；`tool_choice` 已有任何值（`"auto"` / 对象 / `7` / `false` / `null`）一律不覆盖。
+- **非空 `tools` 追加顺序、跨 role 扫描、三层声明名**：`tools` 非空时 `toolless=false`，追加 stub 后**不补 `tool_choice`**（即使原来没有该键）；追加保留原有项（含非对象项 `"junk"` / `7` / `null` 与坏声明项）原顺序，stub 顺序按历史首次出现；`user` / `system` / `tool` / `assistant` 各 role 的 `tool_calls` 都会被扫描；已声明名命中的调用不补——`declare_tool_names` 同时从顶层 `name`、`function.name`、`custom.name` 收集非空字符串，`{name:7,function:{name:""}}` / `{custom:{name:7}}` 不产生声明名；只有 `tools` 是非空数组时任何情况都不加 `tool_choice`。
+
+本轮**只加 3 个纯测试**锁定这些既有边界，生产代码 L1–13321 一行不改，首跑即过，无相关输入逐字节等价旧路径。
+
+#### 4.388.2 规则表
+
+**测试 1：`with_history_tools_non_object_payload_and_non_array_tools_noop`（L13325–13385）**
+
+| 输入 | 结果 |
+|---|---|
+| `payload` 为 `"x"` / `[]` / `7` / `null` / `true` | 返回 `false`，值不变 |
+| `tools` 为 `"x"` / `7` / `{}` / `true` / `1.5`（`messages` 里有未声明调用） | 返回 `false`，整包不变，无 `tool_choice` 键 |
+| 无 `tools` 键（`{"model":"m","messages":[{"role":"assistant","tool_calls":[{"function":{"name":"x"}}]}]}`） | 返回 `true`；`tools == [{"type":"function","function":{"name":"x","description":STUB_TOOL_DESCRIPTION,"parameters":{"type":"object","properties":{}}}}]`；`tool_choice == "none"`；`model == "m"` 保留 |
+| `tools: []` 且 `messages` 缺失 / `"x"` / `{}` / `null` / `7` / `[]` | 返回 `false`，不变，无 `tool_choice` |
+| `tools: null` 且 `messages` 为 `"x"` / `7` / `{}` / `null` / `[]` | 返回 `false`，不变，无 `tool_choice` |
+
+**测试 2：`with_history_tools_bad_calls_blank_names_and_existing_tool_choice_edges`（L13388–13462）**
+
+| 输入 | 结果 |
+|---|---|
+| `messages` 含 `tool_calls` 非数组（对象 / `"x"` / `7` / `null`）或非对象项（`"plain"` / `7` / `null` / `[1]`）的混合消息 | 全部跳过不出错 |
+| 一条 assistant 的 `tool_calls` 含坏项：`"str"`、`7`、`null`、`[1]`、`true`、`{function:"oops"}`、`{function:7}`、`{function:null}`、`{function:{}}`、`{id:"x"}`、`{function:{name:7}}`、`{function:{name:null}}`、`{function:{name:{}}}`、`{function:{name:[]}}`、`{function:{name:""}}`、`{name:"outer2",function:"outer",custom:{name:"ignored_not_read_from_calls"}}` 以及两个 `{function:{name:"ok"}}` | 返回 `true`；stub 名字序列 `["  ", "ok"]`（空白名 `"  "` 非空照收；调用侧不读 `custom`、不读顶层 `name`）；`tool_choice == "none"`；二次调用返回 `false` 且不变 |
+| `tools` 为 `[{"name":"top"},{"name":""},{"name":7}]` + 历史调用 `top` 与 `new` | 返回 `true`；`tools.len() == 4`；前 3 项原样（`{"name":"top"}`、`{"name":""}`、`{"name":7}`）；第 4 项为 `new` 的精确 stub；无 `tool_choice` 键（tools 原本非空） |
+| `tools: []` + `tool_choice` 已有值 `"auto"` / `{"type":"function","function":{"name":"x"}}` / `7` / `false` / `null` + 历史调 `x` | 返回 `true`；`tools` 1 条 `x` stub；`tool_choice` 保持原值不覆盖 |
+
+**测试 3：`with_history_tools_nonempty_tools_append_order_role_agnostic_and_declared_layers`（L13465–13546）**
+
+| 输入 | 结果 |
+|---|---|
+| `tools` 8 项：`{"type":"function","function":{"name":"f","parameters":{...}}}`、`{"type":"custom","custom":{"name":"c"}}`、`{"name":"top"}`、`{"name":7,"function":{"name":""}}`、`{"custom":{"name":7}}`、`"junk"`、`7`、`null`；`messages`：user 的 `tool_calls` 调 `from_user`；system 的 `tool_calls` 调 `f`；一条 `role:"tool"` 的文本结果；assistant 调 `f`、`c`、`top`、`n1`、`n2`；assistant 调 `n1`、`n3` | 返回 `true`；`tools.len() == 12`；`tools[0..8)` 与输入逐项相等（原顺序、坏项原样）；`tools[8..]` 名字依次 `["from_user","n1","n2","n3"]`，每项为精确 stub 形状；无 `tool_choice` 键；二次调用 `false` 且不变 |
+| `tools` 非空 + `tool_choice: "auto"` + 历史调 `g` | 返回 `true`；`tool_choice` 仍 `"auto"`；`tools.len() == 2` |
+| `tools: ["junk"]`（非空数组只含非对象项）+ 历史调 `h` | 返回 `true`；`tools.len() == 2`；`tools[0] == "junk"`；`tools[1].function.name == "h"`；无 `tool_choice` 键 |
+
+既有 3 个测试不改仍过；gw-protocol 757 → **760 passed**（chat::tests:: 386 → 389）。
+
+#### 4.388.3 契约与逐字节等价范围
+
+- **生产代码零改动**：只在 `mod tests` 末尾（旧末 `}` L13321）追加 §4.388 注释 + 3 个 `#[test]`；`chat.rs` L1–13321（全部生产代码与既有测试）与 v0.2.284 / §4.388 发布态逐字节一致。
+- **只锁定既有行为**：`add_4388_chat.py` 自检（无 `\r`、以 `\n}\n` 结尾、不含 `§4.388`、`fn with_history_tools(` 唯一）通过；`rustfmt` 后 `chat::tests::with_history_tools` **6 passed**（3 + 3），`chat::tests::` 389。写入后只改测试侧两处断言（top_declared 的 `tools` 逐项形状、测试 3 的 `tools.len()` 12 = 8 原有 + 4 stub），未改生产一行。
+- **既有测试不重叠**：§4.347 的 3 测只覆盖 `tools: null`/`[]` 的常规路径、非串名跳过、`tool_choice: null` 保留；测试 1–3 覆盖 `tools` 非数组整包不动、`tools` 键缺失、`tool_calls` 非数组 / 坏调用项 / 空白名、`tool_choice` 各种非 null 已有值、非空 tools 追加顺序、跨 role 扫描与三层声明名。
+
+#### 4.388.4 与上游的差异 / 说明
+
+- **上游**：magpie `internal/gateway/undeclared_tools.go` 的 `withHistoryTools`（Chat 一半：`declaredNames` / `calledNames` / `stubTool`）。本地 `declare_tool_names` 多认一层顶层 `name`（Chat 工具声明通常为 `{"type":"function","function":{"name":...}}`，但兼容 Responses 风格扁平 `name` 也会挡 stub）；调用侧只读 `tool_calls[].function.name`，不看顶层 `name` 与 `custom`。
+- **`tools` 非数组直接不动**：生产 L1500 `Some(_) => return false`——包括 `tools: "x"` / `7` / `{}` / `true` 都不猜形状、不补工具、不补 `tool_choice`；测试 1 固化。
+- **`tool_choice:"none"` 只在 `toolless` 且 `tool_choice` 键不存在时补**：`toolless` = `tools` 缺失 / `null` / 空数组；已有键（含 `null`）不覆盖；`tools` 非空追加 stub 后永不加 `tool_choice`。
+- **空白名 `"  "` 算非空照收**：判断是 `n.is_empty()`，不 trim；测试 2 的 `["  ", "ok"]` 固化。
+- **stub 形状固定**：`{"type":"function","function":{"name":…,"description":STUB_TOOL_DESCRIPTION,"parameters":{"type":"object","properties":{}}}}`。
+- **未移植**：无新增（本轮纯测试）。
+
+#### 4.388.5 新增测试（3 个，`mod tests` 末尾 L13322–13546，末 `}` L13547）
+
+| 测试（L） | 覆盖 |
+|---|---|
+| `with_history_tools_non_object_payload_and_non_array_tools_noop`（L13325–13385） | 非对象 payload 5 种；`tools` 非数组 5 种整包不变；`tools` 键缺失补 stub + `tool_choice:"none"` 并保留 `model`；`tools: []` / `null` 配缺失/非数组/空 `messages` 全部 `false` |
+| `with_history_tools_bad_calls_blank_names_and_existing_tool_choice_edges`（L13388–13462） | `tool_calls` 非数组、非对象消息项、16 种坏调用项与 `"  "` / `"ok"`；顶层声明 `top` 挡 stub；非空 tools 追加不补 `tool_choice`；已有 `"auto"` / 对象 / `7` / `false` / `null` 不覆盖 |
+| `with_history_tools_nonempty_tools_append_order_role_agnostic_and_declared_layers`（L13465–13546） | 8 项混合 tools（function/custom/扁平 name/坏项 `"junk"` / `7` / `null`）原样保留 + 跨 user/system/assistant 扫描追加 `from_user,n1,n2,n3` 得 12 项；`tool_choice:"auto"` 保留；`["junk"]` 追加 `h`；二次调用幂等 |
+
+既有测试全部不改仍过；gw-protocol 757 → **760 passed**（chat::tests:: 386 → 389）。
+
+#### 4.388.6 变更文件、门禁与提交
+
+- `crates/gw-protocol/src/chat.rs`：§4.388 前 552232 B / 13321 换行 / 386 个 `#[test]` / blob `29a096a6…` → **563300 B / 13547 换行（split 13548 末空串）/ 0 CR / 389 个 `#[test]`**，blob `c7a5744740e5b4fe2537a241cd1e0a717e2eeba5`。
+- 改动：仅 `mod tests` 末尾（§4.388 注释 L13322、`#[test]` L13324 / fn L13325–13385 测试 1、`#[test]` L13387 / fn L13388–13462 测试 2、`#[test]` L13464 / fn L13465–13546 测试 3、末 `}` L13547）；生产代码一行未改。
+- 提交：`test(chat): pin with_history_tools edge shapes (§4.388)`，父 `e4848aff5b16f57bc370e2e018eea13a09be891f`（bump 0.2.284），commit `267e08bb51591cc2ac98ad9cdd0f9e4c27639ac7`，tree `ab92e8e4b8c6e546311287089166e7c6cf16d18e`。
+- 门禁（`CARGO_INCREMENTAL=0`）：`rustfmt --edition 2021 crates/gw-protocol/src/chat.rs` RC=0；`rustfmt --check` RC=0；`cargo test -p gw-protocol chat::tests::with_history_tools` 6 passed；`cargo test -p gw-protocol` **760 passed**（757 + 3）RC=0；`cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-api 99 / gw-cli 4 / gw-core 34 / relay_gateway 0 / gw-protocol 760 / gw-runtime 146 / Doc-tests 0）；`cargo clippy -p gw-protocol --all-targets` RC=0（5 条既有 warning 全在 `chat.rs` L1648 / L1868 / L3737 / L3773 / L3815，本轮新增零条）。
+
+#### 4.388.7 行号对照（`chat.rs` §4.388 后：563300 B / 13547 换行 / 0 CR）
+
+- 生产（未动）：L1473 `STUB_TOOL_DESCRIPTION`；L1493–1544 `pub fn with_history_tools`；L1547–1567 `fn declare_tool_names`；L1570–1579 `fn stub_tool`；L1581–1621 `object_roots` 起后续助手；`mod tests` 起点在文件前部（`#[cfg(test)] mod tests`），既有 §4.347 测试 `with_history_tools_null_tools_stub_order_exact_shape_and_idempotence` L11506、`with_history_tools_skips_non_string_names_and_non_object_calls` L11550、`with_history_tools_reads_declared_names_from_all_layers_and_keeps_null_choice` L11577（L11506–11621）；**§4.388 注释 L13322、测试 1 L13324–13385、测试 2 L13387–13462、测试 3 L13464–13546、末 `}` L13547**。
+
+#### 4.388.8 已知取舍与接续
+
+1. **纯测试、零生产改动**：3 个测试；未改生产一行，未改任何断言。
+2. **易误读行为被固化**：`tools` 非数组直接 `return false` 整包不动；`toolless` 才补 `tool_choice:"none"` 且仅在键不存在时；调用侧只读 `tool_calls[].function.name`、不看 `custom` / 顶层 `name`；空白名 `"  "` 非空照收；跨 role 扫描 `tool_calls`；非空 tools 追加 stub 永不加 `tool_choice`。
+3. **上游巡查**：上游 yetone/magpie 近期提交未触及 `undeclared_tools.go`；本轮未发现需要移植的新上游行为。
+4. **接续候选**：(a) `sse.rs` 剩余未锁边界（20 个既有测试，生产 L16–182）；(b) `gemini.rs` `push_gemini_segment` / `GeminiStreamEncoder` 的跨块 hold / `tool_responses` 边界；(c) `responses.rs` `response_from_chat` / `ResponsesStreamEncoder` 剩余分支；(d) `chat.rs` `object_roots` / `schema_branch` / `nested_union` 剩余边界；(e) 巡查上游 yetone/magpie 新提交。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
