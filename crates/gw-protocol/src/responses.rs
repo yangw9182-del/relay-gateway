@@ -7102,4 +7102,230 @@ mod tests {
         .unwrap();
         assert_eq!(deg["response_format"], json!({"type": "json_object"}));
     }
+
+    // ---- §4.391：responses.rs 三个纯测试：response_from_chat 的 id/created/model/usage 显式 null 原样透传、非数组 tool_calls 与空数组行为、tool_calls 元素空串/缺键回落；responses_error_too_long 尚未锁定的 PACE/LONG 词表条目与小写合并；tool_calls 数组里非对象元素、空 id 与空 arguments 的保留 ----
+
+    #[test]
+    fn response_from_chat_output_item_shape_and_null_field_edges() {
+        // 1) 显式 null 的顶层字段：get(...) 返回 Some(Null)，原样保留 null，不走回退值。
+        let nulls = response_from_chat(&json!({
+            "id": null,
+            "created": null,
+            "model": null,
+            "usage": null,
+            "choices": [{"message": {"content": "ok"}}]
+        }))
+        .unwrap();
+        assert_eq!(
+            nulls,
+            json!({
+                "id": null,
+                "object": "response",
+                "created_at": null,
+                "model": null,
+                "status": "completed",
+                "output": [{
+                    "type": "message",
+                    "id": nulls["output"][0]["id"],
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "ok", "annotations": []}]
+                }],
+                "usage": null
+            })
+        );
+        assert!(nulls["output"][0]["id"]
+            .as_str()
+            .unwrap()
+            .starts_with("msg_"));
+
+        // 2) 非字符串但非 null 的顶层字段也原样透传（数字 / 对象 / 数组 / 布尔）。
+        let odd = response_from_chat(&json!({
+            "id": "",
+            "created": "2000",
+            "model": {"name": "m"},
+            "usage": [1, 2],
+            "choices": [{"message": {"content": "ok"}}]
+        }))
+        .unwrap();
+        assert_eq!(odd["id"], json!(""));
+        assert_eq!(odd["created_at"], json!("2000"));
+        assert_eq!(odd["model"], json!({"name": "m"}));
+        assert_eq!(odd["usage"], json!([1, 2]));
+
+        // 3) 只有 text、tool_calls 是非数组对象/布尔/数字：照常产 message，不产 function_call。
+        for tcs in [json!({"0": {"id": "c"}}), json!(true), json!(7), json!(0)] {
+            let out = response_from_chat(
+                &json!({"choices": [{"message": {"content": "hi", "tool_calls": tcs}}]}),
+            )
+            .unwrap();
+            let arr = out["output"].as_array().unwrap();
+            assert_eq!(arr.len(), 1, "for {tcs}");
+            assert_eq!(arr[0]["type"], json!("message"), "for {tcs}");
+            assert_eq!(arr[0]["content"][0]["text"], json!("hi"), "for {tcs}");
+        }
+
+        // 4) 文本为空且 tool_calls 为空数组或非数组：output 为空数组，但顶层字段照常补齐。
+        for tcs in [json!([]), json!({}), json!(null), json!("x")] {
+            let out = response_from_chat(&json!({
+                "id": "keep",
+                "created": 9,
+                "model": "m",
+                "usage": {"k": 1},
+                "choices": [{"message": {"content": null, "tool_calls": tcs}}]
+            }))
+            .unwrap();
+            assert_eq!(
+                out,
+                json!({
+                    "id": "keep",
+                    "object": "response",
+                    "created_at": 9,
+                    "model": "m",
+                    "status": "completed",
+                    "output": [],
+                    "usage": {"k": 1}
+                }),
+                "for {tcs}"
+            );
+        }
+
+        // 5) 文本为空（缺 content）但 tool_calls 是空数组：不产 message，只产 function_call。
+        let calls_only = response_from_chat(&json!({
+            "choices": [{"message": {"tool_calls": [
+                {"id": "c1", "function": {"name": "f", "arguments": ""}}
+            ]}}]
+        }))
+        .unwrap();
+        let arr = calls_only["output"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(
+            arr[0],
+            json!({"type": "function_call", "id": "c1", "call_id": "c1",
+                   "name": "f", "arguments": "", "status": "completed"})
+        );
+    }
+
+    #[test]
+    fn responses_error_too_long_remaining_wordlist_entries_and_guards() {
+        // 1) PACE 词表里此前没锁过的条目：频繁 / 每小时 / 每日，即使同时带 LONG 词组也一票否决。
+        assert!(!responses_error_too_long(
+            400,
+            "频繁 context_length_exceeded"
+        ));
+        assert!(!responses_error_too_long(400, "每小时 prompt is too long"));
+        assert!(!responses_error_too_long(400, "每日 context window full"));
+        assert!(!responses_error_too_long(400, "请求频繁，prompt too long"));
+
+        // 2) LONG 词表里此前没锁过的条目（下划线标识符与空格短语）。
+        assert!(responses_error_too_long(400, "context_window_exceeded"));
+        assert!(responses_error_too_long(400, "context length exceeded"));
+        assert!(responses_error_too_long(400, "context limit exceeded"));
+        assert!(responses_error_too_long(400, "context window exceeded"));
+        assert!(responses_error_too_long(400, "context window is exceeded"));
+
+        // 3) 大小写合并：LONG 词表与动词前缀都先小写。
+        assert!(responses_error_too_long(400, "CONTEXT_WINDOW_EXCEEDED"));
+        assert!(responses_error_too_long(400, "Context Length Exceeded"));
+        assert!(responses_error_too_long(400, "PROMPT IS TOO LONG"));
+        assert!(responses_error_too_long(400, "EXCEEDS CONTEXT"));
+        assert!(responses_error_too_long(400, "BEYOND THE CONTEXT"));
+
+        // 4) 下划线/连字符/附加字符不命中空格短语（子串匹配的精确边界）。
+        assert!(!responses_error_too_long(400, "context_length exceeded"));
+        assert!(!responses_error_too_long(400, "context-window-exceeded"));
+        assert!(!responses_error_too_long(400, "prompt_is_too_long"));
+        assert!(!responses_error_too_long(400, "context lengths exceeded"));
+        // "context window exceeded" 不要求后缀边界：后缀字母也命中。
+        assert!(responses_error_too_long(400, "context window exceededx"));
+        // 只出现一个词、不构成词表短语时不算。
+        assert!(!responses_error_too_long(400, "context window"));
+        assert!(!responses_error_too_long(400, "context length"));
+        assert!(!responses_error_too_long(400, "window exceeded"));
+        assert!(!responses_error_too_long(400, "limit exceeded"));
+    }
+
+    #[test]
+    fn response_from_chat_tool_call_array_gate_and_field_values() {
+        // 1) 数组里非对象元素（数字 / 字符串 / null / 数组）：全按缺字段回落 call_1 / "" / "{}"。
+        let junk = response_from_chat(&json!({
+            "choices": [{"message": {"content": "", "tool_calls": [
+                7, "junk", null, [], {"id": "ok"}
+            ]}}]
+        }))
+        .unwrap();
+        let arr = junk["output"].as_array().unwrap();
+        assert_eq!(arr.len(), 5);
+        for (i, item) in arr[..4].iter().enumerate() {
+            assert_eq!(
+                *item,
+                json!({"type": "function_call", "id": "call_1", "call_id": "call_1",
+                       "name": "", "arguments": "{}", "status": "completed"}),
+                "item {i}"
+            );
+        }
+        assert_eq!(arr[4]["id"], json!("ok"));
+        assert_eq!(arr[4]["name"], json!(""));
+        assert_eq!(arr[4]["arguments"], json!("{}"));
+
+        // 2) id 为空串保留空串（不回落 call_1）；call_id 与 id 相同。
+        //    arguments 为空串保留空串（不是 "{}"）；name 为空串保留空串。
+        let blanks = response_from_chat(&json!({
+            "choices": [{"message": {"content": null, "tool_calls": [
+                {"id": "", "function": {"name": "", "arguments": ""}},
+                {"id": "c2", "function": {"name": "n", "arguments": "  "}}
+            ]}}]
+        }))
+        .unwrap();
+        let arr = blanks["output"].as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(
+            arr[0],
+            json!({"type": "function_call", "id": "", "call_id": "",
+                   "name": "", "arguments": "", "status": "completed"})
+        );
+        assert_eq!(
+            arr[1],
+            json!({"type": "function_call", "id": "c2", "call_id": "c2",
+                   "name": "n", "arguments": "  ", "status": "completed"})
+        );
+
+        // 3) function 对象里 arguments 是 null / 布尔 / 数组时回落 "{}"，name 为 null 回落 ""。
+        let muts = response_from_chat(&json!({
+            "choices": [{"message": {"content": "", "tool_calls": [
+                {"id": "a", "function": {"name": null, "arguments": null}},
+                {"id": "b", "function": {"name": "keep", "arguments": false}},
+                {"id": "c", "function": {"name": "keep2", "arguments": ["x"]}}
+            ]}}]
+        }))
+        .unwrap();
+        let arr = muts["output"].as_array().unwrap();
+        assert_eq!(arr.len(), 3);
+        assert_eq!(arr[0]["name"], json!(""));
+        assert_eq!(arr[0]["arguments"], json!("{}"));
+        assert_eq!(arr[1]["name"], json!("keep"));
+        assert_eq!(arr[1]["arguments"], json!("{}"));
+        assert_eq!(arr[2]["name"], json!("keep2"));
+        assert_eq!(arr[2]["arguments"], json!("{}"));
+
+        // 4) 文本经思考 + 工具调用混合：顺序恒为 reasoning → message → function_call，
+        //    且非对象元素与合法调用可以混排。
+        let mixed = response_from_chat(&json!({
+            "choices": [{"message": {
+                "content": [{"type": "text", "text": "hello"}, {"type": "image_url", "text": "x"}],
+                "reasoning_content": "think",
+                "tool_calls": [7, {"id": "k", "function": {"name": "f", "arguments": "{}"}}]
+            }}]
+        }))
+        .unwrap();
+        let arr = mixed["output"].as_array().unwrap();
+        assert_eq!(arr.len(), 4);
+        assert_eq!(arr[0]["type"], json!("reasoning"));
+        assert_eq!(arr[0]["summary"][0]["text"], json!("think"));
+        assert_eq!(arr[1]["type"], json!("message"));
+        assert_eq!(arr[1]["content"][0]["text"], json!("hello"));
+        assert_eq!(arr[2]["type"], json!("function_call"));
+        assert_eq!(arr[2]["id"], json!("call_1"));
+        assert_eq!(arr[3]["id"], json!("k"));
+    }
 }
