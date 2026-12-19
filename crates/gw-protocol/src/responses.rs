@@ -6670,4 +6670,436 @@ mod tests {
         assert_eq!(last_name, "response.completed", "{all}");
         assert_eq!(comp["response"]["usage"], Value::Null);
     }
+
+    // ---- §4.386：request_to_chat 的 tool_choice 对象形状（扁平 name 优先且非串阻断嵌套回落、嵌套 function.name、未知 type / 非对象值不写）、parallel_tool_calls 非布尔照抄、model:null 原样写入；tools 声明无名/空名/非串名跳过、同名去重、tool_search 的 execution:client 门槛、namespace 顶层展开（空 inner 名得 ns__、不看 inner type、不与顶层工具去重）；allowed_tools 名单项类型/名字/namespace 过滤、大小写敏感 mode、缺 tools 清空全部工具；additional_tools 升格工具形状与 text.format 坏字段不写 response_format ----
+
+    #[test]
+    fn request_to_chat_tool_choice_object_and_parallel_call_shape_edges() {
+        let with_choice = |tc: Value| -> Value {
+            let req = json!({
+                "model": "gpt-5",
+                "input": "hi",
+                "tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}],
+                "tool_choice": tc
+            });
+            request_to_chat(&req).unwrap().0
+        };
+        // 扁平 name 优先于嵌套 function.name。
+        let flat = with_choice(
+            json!({"type": "function", "name": "flat", "function": {"name": "nested"}}),
+        );
+        assert_eq!(
+            flat["tool_choice"],
+            json!({"type": "function", "function": {"name": "flat"}})
+        );
+        // 扁平 name 缺失时才回落嵌套 function.name。
+        let nested = with_choice(json!({"type": "function", "function": {"name": "lookup"}}));
+        assert_eq!(
+            nested["tool_choice"],
+            json!({"type": "function", "function": {"name": "lookup"}})
+        );
+        // 扁平 name 存在但不是字符串：or_else 不回落，整个 tool_choice 不写。
+        for tc in [
+            json!({"type": "function", "name": 7, "function": {"name": "lookup"}}),
+            json!({"type": "function", "name": null, "function": {"name": "lookup"}}),
+            json!({"type": "function"}),
+            json!({"type": "function", "function": {}}),
+            json!({"type": "function", "function": "lookup"}),
+            json!({"type": "function", "function": {"name": 7}}),
+            json!({"type": "function", "name": ["lookup"]}),
+            json!({"type": "web_search"}),
+            json!({}),
+            json!(null),
+            json!(7),
+            json!(true),
+            json!([]),
+        ] {
+            let chat = with_choice(tc.clone());
+            assert!(chat.get("tool_choice").is_none(), "{tc} gave {chat}");
+            assert_eq!(chat["tools"].as_array().unwrap().len(), 1, "{tc}");
+        }
+        // 字符串 tool_choice 原样写出（任意字符串，不校验）。
+        for s in ["auto", "none", "required", "weird"] {
+            let chat = with_choice(json!(s));
+            assert_eq!(chat["tool_choice"], json!(s));
+        }
+        // has_tools 时 parallel_tool_calls 存在即 clone（null / 非布尔照抄）。
+        for ptc in [json!(null), json!("yes"), json!(0), json!([]), json!(true)] {
+            let req = json!({
+                "model": "gpt-5",
+                "input": "hi",
+                "tools": [{"type": "function", "name": "lookup"}],
+                "parallel_tool_calls": ptc
+            });
+            let (chat, _) = request_to_chat(&req).unwrap();
+            assert!(
+                chat.as_object()
+                    .unwrap()
+                    .contains_key("parallel_tool_calls"),
+                "ptc {ptc}: {chat}"
+            );
+            assert_eq!(chat["parallel_tool_calls"], ptc, "ptc {ptc}");
+        }
+    }
+
+    #[test]
+    fn request_to_chat_tools_declarations_tool_search_and_namespace_shape_edges() {
+        // 无名或空名或非串名的声明 / type 缺失或未知的项：一律跳过，连带不写 choice 与 parallel。
+        let req = json!({
+            "model": "gpt-5",
+            "input": "hi",
+            "tools": [
+                "junk", 7, null, {}, {"name": "notype"},
+                {"type": "function"}, {"type": "function", "name": 7},
+                {"type": "function", "name": null}, {"type": "function", "name": ""},
+                {"type": "custom"}, {"type": "custom", "name": ""},
+                {"type": "web_search", "name": "w"}
+            ],
+            "tool_choice": "auto",
+            "parallel_tool_calls": true
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        assert!(chat.get("tools").is_none(), "{chat}");
+        assert!(chat.get("tool_choice").is_none(), "{chat}");
+        assert!(chat.get("parallel_tool_calls").is_none(), "{chat}");
+        // 顶层 tools 不是数组：与缺失等价。
+        for tools in [json!(null), json!({}), json!("x"), json!(7)] {
+            let (c, _) = request_to_chat(&json!({"tools": tools, "tool_choice": "auto"})).unwrap();
+            assert!(c.get("tools").is_none(), "{tools} gave {c}");
+            assert!(c.get("tool_choice").is_none(), "{tools} gave {c}");
+        }
+        // 同名声明只留第一条（先到先得）；custom 生效时用固定 input schema 与描述。
+        let req = json!({
+            "model": "gpt-5",
+            "input": "hi",
+            "tools": [
+                {"type": "function", "name": "a", "description": "first", "parameters": {"type": "object"}},
+                {"type": "function", "name": "a", "description": "second"},
+                {"type": "custom", "name": "a", "description": "custom dup"},
+                {"type": "custom", "name": "exec", "description": "  run  "}
+            ]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let tools = chat["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["a", "exec"], "{chat}");
+        assert_eq!(tools[0]["function"]["description"], "first");
+        assert_eq!(
+            tools[0]["function"]["parameters"],
+            json!({"type": "object"})
+        );
+        assert_eq!(
+            tools[1]["function"]["parameters"]["required"],
+            json!(["input"])
+        );
+        assert_eq!(
+            tools[1]["function"]["description"],
+            format!("run\n\n{CUSTOM_INPUT_NOTE}")
+        );
+
+        // tool_search：只有同数组里存在 execution == "client"（精确大小写）的 tool_search
+        // 才算 offered；其它形状不算，整条 tool_search 不进 tools 也不写 tool_choice。
+        for exec in [
+            json!("server"),
+            json!("CLIENT"),
+            json!(7),
+            json!(null),
+            json!(""),
+        ] {
+            let req = json!({
+                "model": "gpt-5",
+                "input": "hi",
+                "tools": [{"type": "tool_search", "execution": exec, "name": "ts", "parameters": {"type": "object"}}],
+                "tool_choice": "auto"
+            });
+            let (chat, _) = request_to_chat(&req).unwrap();
+            assert!(chat.get("tools").is_none(), "exec {exec}: {chat}");
+            assert!(chat.get("tool_choice").is_none(), "exec {exec}: {chat}");
+        }
+        let no_exec =
+            json!({"tools": [{"type": "tool_search", "name": "ts"}], "tool_choice": "auto"});
+        let (c, _) = request_to_chat(&no_exec).unwrap();
+        assert!(c.get("tools").is_none());
+        // client：名字固定 tool_search（忽略自身 name），多条也只留一条，execution 不带进 function。
+        let req = json!({
+            "model": "gpt-5",
+            "input": "hi",
+            "tools": [
+                {"type": "tool_search", "execution": "client", "name": "ts1", "description": "d", "parameters": {"type": "object"}},
+                {"type": "tool_search", "execution": "client", "name": "ts2"}
+            ],
+            "tool_choice": "auto"
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        assert_eq!(chat["tools"].as_array().unwrap().len(), 1, "{chat}");
+        assert_eq!(chat["tools"][0]["function"]["name"], "tool_search");
+        assert_eq!(chat["tools"][0]["function"]["description"], "d");
+        assert!(chat["tools"][0]["function"].get("execution").is_none());
+        assert_eq!(chat["tool_choice"], "auto");
+
+        // namespace 顶层展开：只认非空字符串 name + 数组 tools；inner 只看 name 是否为字符串
+        //（不看 type，空串 name 也收得 ns__）；非对象/无名/非串名跳过。
+        let req = json!({
+            "model": "gpt-5",
+            "input": "hi",
+            "tools": [
+                {"type": "namespace", "name": "ns", "tools": [
+                    {"name": "plain", "parameters": {"type": "object"}},
+                    {"name": "typed", "type": "custom", "description": "  d  "},
+                    {"name": 7}, {"name": ""}, {}, "junk", 7, null
+                ]},
+                {"type": "namespace", "name": "", "tools": [{"name": "lost"}]},
+                {"type": "namespace", "name": 7, "tools": [{"name": "lost"}]},
+                {"type": "namespace", "tools": [{"name": "lost"}]},
+                {"type": "namespace", "name": "ns2", "tools": "x"},
+                {"type": "namespace", "name": "ns3"},
+                {"type": "namespace", "name": "ns4", "tools": [{"type": "function", "name": "f4", "parameters": null}]}
+            ]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let tools = chat["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["ns__plain", "ns__typed", "ns__", "ns4__f4"],
+            "{chat}"
+        );
+        assert_eq!(
+            tools[0]["function"]["parameters"],
+            json!({"type": "object"})
+        );
+        assert_eq!(
+            tools[1]["function"]["parameters"]["required"],
+            json!(["input"])
+        );
+        assert_eq!(
+            tools[1]["function"]["description"],
+            format!("d\n\n{CUSTOM_INPUT_NOTE}")
+        );
+        assert_eq!(
+            tools[2]["function"]["parameters"],
+            json!({"type": "object", "properties": {}})
+        );
+        assert!(tools[3]["function"].get("parameters").is_some());
+        assert_eq!(tools[3]["function"]["parameters"], Value::Null);
+        // 顶层函数与 namespace 展平名相同：namespace 一对一 push 不去重，两者都在；
+        // 再经 lifted（additional_tools）同名则被 push_unique_tool 挡掉。
+        let req = json!({
+            "model": "gpt-5",
+            "input": [
+                {"type": "additional_tools", "tools": [{"type": "namespace", "name": "ns", "tools": [{"name": "x"}, {"name": "y"}]}]},
+                "hi"
+            ],
+            "tools": [
+                {"type": "function", "name": "ns__x", "description": "declared"},
+                {"type": "namespace", "name": "ns", "tools": [{"name": "x"}, {"name": "y"}]}
+            ]
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let names: Vec<&str> = chat["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["ns__x", "ns__x", "ns__y"], "{chat}");
+        assert_eq!(chat["tools"][0]["function"]["description"], "declared");
+        assert!(chat["tools"][1]["function"].get("description").is_none());
+
+        // allowed_tools：mode 只认精确小写 "auto" / "required"；大写/空/非字符串 → 当没写，
+        // 不过滤也不写 tool_choice。
+        for mode in [
+            json!("Required"),
+            json!("AUTO"),
+            json!(""),
+            json!("none"),
+            json!(null),
+            json!(7),
+        ] {
+            let req = json!({
+                "model": "gpt-5",
+                "input": "hi",
+                "tools": [{"type": "function", "name": "a"}, {"type": "function", "name": "b"}],
+                "tool_choice": {"type": "allowed_tools", "mode": mode, "tools": [{"type": "function", "name": "a"}]}
+            });
+            let (chat, _) = request_to_chat(&req).unwrap();
+            assert_eq!(
+                chat["tools"].as_array().unwrap().len(),
+                2,
+                "mode {mode}: {chat}"
+            );
+            assert!(chat.get("tool_choice").is_none(), "mode {mode}: {chat}");
+        }
+        // 缺 tools / tools 非数组 / 空数组：名单为空 → 工具全清 → 无 tools、无 choice、无 parallel。
+        for list in [None, Some(json!("x")), Some(json!({})), Some(json!([]))] {
+            let mut tc = json!({"type": "allowed_tools", "mode": "auto"});
+            if let Some(l) = &list {
+                tc["tools"] = l.clone();
+            }
+            let req = json!({
+                "model": "gpt-5",
+                "input": "hi",
+                "tools": [{"type": "function", "name": "a"}],
+                "tool_choice": tc,
+                "parallel_tool_calls": true
+            });
+            let (chat, _) = request_to_chat(&req).unwrap();
+            assert!(chat.get("tools").is_none(), "list {list:?}: {chat}");
+            assert!(chat.get("tool_choice").is_none(), "list {list:?}: {chat}");
+            assert!(
+                chat.get("parallel_tool_calls").is_none(),
+                "list {list:?}: {chat}"
+            );
+        }
+        // 名单项只认 type function/custom 且 name 为非空字符串；namespace 非空字符串记
+        // ns__name，缺失/空/非串只记裸 name；其它形状跳过。
+        let req = json!({
+            "model": "gpt-5",
+            "input": "hi",
+            "tools": [
+                {"type": "function", "name": "a", "parameters": {"type": "object"}},
+                {"type": "custom", "name": "c"},
+                {"type": "function", "name": "w"},
+                {"type": "namespace", "name": "ns", "tools": [{"name": "x"}, {"name": "y"}]},
+                {"type": "function", "name": "z"}
+            ],
+            "tool_choice": {"type": "allowed_tools", "mode": "required", "tools": [
+                {"type": "function", "name": "a"},
+                {"type": "custom", "name": "c"},
+                {"type": "web_search", "name": "w"},
+                {"type": "function", "name": "x", "namespace": "ns"},
+                {"type": "function", "name": "y", "namespace": ""},
+                {"type": "function", "name": "y", "namespace": 7},
+                {"type": "function", "name": ""},
+                {"type": "function", "name": 7},
+                {"type": 7, "name": "z"},
+                7, "junk", null, {},
+                {"type": "function"}
+            ]}
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let names: Vec<&str> = chat["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["a", "c", "ns__x"], "{chat}");
+        assert_eq!(chat["tool_choice"], "required");
+    }
+
+    #[test]
+    fn request_to_chat_lifted_tools_model_null_and_response_format_request_edges() {
+        // 顶层已声明的同名工具在前：lifted 同名被跳过，保留声明的那份。
+        let req = json!({
+            "model": "gpt-5",
+            "input": [
+                {"type": "additional_tools", "tools": [
+                    {"name": "plain"},
+                    {"type": "function", "name": "f"},
+                    {"name": "f", "description": "lifted dup"},
+                    {"type": "namespace", "name": "functions", "tools": [
+                        {"name": "fa"}, {"name": ""}, {"name": 7}, 7, "junk", {}
+                    ]},
+                    {"type": "namespace", "name": "ns", "tools": [
+                        {"name": "b"}, {"name": ""}, {"name": 7}, "junk"
+                    ]},
+                    {"type": "namespace", "name": "", "tools": [{"name": "lost"}]},
+                    {"type": "namespace", "name": 7, "tools": [{"name": "lost"}]},
+                    {"type": "namespace", "tools": [{"name": "lost"}]},
+                    {"type": "namespace", "name": "n2", "tools": "x"},
+                    {"name": ""}, {"name": 7}, 7, "junk", null,
+                    {"type": "custom", "name": "ce", "description": "  e  "}
+                ]},
+                "hi"
+            ],
+            "tools": [
+                {"type": "function", "name": "f", "description": "declared", "parameters": {"type": "object"}}
+            ],
+            "parallel_tool_calls": "yes"
+        });
+        let (chat, _) = request_to_chat(&req).unwrap();
+        let tools = chat["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["f", "plain", "fa", "ns__b", "ns__", "ce"],
+            "{chat}"
+        );
+        assert_eq!(tools[0]["function"]["description"], "declared");
+        assert!(tools[1]["function"].get("description").is_none());
+        for t in &tools[1..5] {
+            assert_eq!(
+                t["function"]["parameters"],
+                json!({"type": "object", "properties": {}}),
+                "{chat}"
+            );
+        }
+        assert_eq!(
+            tools[5]["function"]["parameters"]["required"],
+            json!(["input"])
+        );
+        assert_eq!(
+            tools[5]["function"]["description"],
+            format!("e\n\n{CUSTOM_INPUT_NOTE}")
+        );
+        assert_eq!(chat["parallel_tool_calls"], "yes");
+        assert_eq!(chat["messages"], json!([{"role": "user", "content": "hi"}]));
+
+        // model: null 也写入 model 键；缺失才没有。
+        let (null_model, _) = request_to_chat(&json!({"model": null, "input": "hi"})).unwrap();
+        assert!(null_model.as_object().unwrap().contains_key("model"));
+        assert_eq!(null_model["model"], Value::Null);
+        // text.format 的非对象或坏字段（json_schema 的 name/description/strict/嵌套对象类型不对）：
+        // 不写 response_format。
+        for text in [
+            json!(null),
+            json!(7),
+            json!("x"),
+            json!([]),
+            json!({"format": null}),
+            json!({"format": "json_object"}),
+            json!({"format": {"type": 7}}),
+            json!({"format": {"type": "json_schema", "name": 7, "schema": {"a": 1}}}),
+            json!({"format": {"type": "json_schema", "name": "p", "description": 7, "schema": {"a": 1}}}),
+            json!({"format": {"type": "json_schema", "name": "p", "strict": "yes", "schema": {"a": 1}}}),
+            json!({"format": {"type": "json_schema", "json_schema": "x", "schema": {"a": 1}}}),
+        ] {
+            let req = json!({"model": "gpt-5", "input": "hi", "text": text});
+            let (chat, _) = request_to_chat(&req).unwrap();
+            assert!(
+                chat.get("response_format").is_none(),
+                "text {text} gave {chat}"
+            );
+            assert_eq!(chat["messages"], json!([{"role": "user", "content": "hi"}]));
+        }
+        // 嵌套 json_schema 对象覆盖顶层平铺字段；嵌套 schema 为 null 时降成 json_object。
+        let (nested, _) = request_to_chat(&json!({
+            "input": "hi",
+            "text": {"format": {
+                "type": "json_schema", "name": "flat", "schema": {"flat": 1},
+                "json_schema": {"name": "inner", "schema": {"inner": 1}, "strict": true}
+            }}
+        }))
+        .unwrap();
+        assert_eq!(
+            nested["response_format"],
+            json!({"type": "json_schema", "json_schema": {"name": "inner", "schema": {"inner": 1}, "strict": true}})
+        );
+        let (deg, _) = request_to_chat(&json!({
+            "input": "hi",
+            "text": {"format": {"type": "json_schema", "json_schema": {"name": "n", "schema": null}}}
+        }))
+        .unwrap();
+        assert_eq!(deg["response_format"], json!({"type": "json_object"}));
+    }
 }
