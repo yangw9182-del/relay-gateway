@@ -569,4 +569,143 @@ mod tests {
             assert_eq!(ev.is_done(), raw == " [DONE]", "{raw}");
         }
     }
+
+    // ---- §4.370：parse_block 的 event 重复/顺序与空块、bare_error 嵌套数组与非错误多行、frame 无 event / 空 data、空 chunk 与脏换行 ----
+
+    #[test]
+    fn parse_block_event_lines_override_and_data_order_does_not_matter() {
+        // 两行 event: 后者覆盖前者；data 行累加。
+        let mut b = SseBuffer::new();
+        b.push(b"event: first\nevent: second\ndata: one\ndata: two\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.event, "second");
+        assert_eq!(e.data, "one\ntwo");
+        // data 行在 event 行之前或夹在中间都不影响：data 只按顺序拼接。
+        let mut b = SseBuffer::new();
+        b.push(b"data: x\nevent: first\nevent: second\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.event, "second");
+        assert_eq!(e.data, "x");
+        // `data:` 后没有空格也收；多个字符的空格只去掉一个。
+        let mut b = SseBuffer::new();
+        b.push(b"data:x\ndata:  y\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.event, "");
+        assert_eq!(e.data, "x\n y");
+    }
+
+    #[test]
+    fn empty_block_comment_only_and_event_without_data_are_still_events() {
+        // 空块 \n\n：交出默认事件（event 与 data 都为空），不是 None。
+        let mut b = SseBuffer::new();
+        b.push(b"\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.event, "");
+        assert_eq!(e.data, "");
+        assert!(b.is_empty());
+        // 只有注释行的块：同样交出默认事件。
+        let mut b = SseBuffer::new();
+        b.push(b": just a comment\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.event, "");
+        assert_eq!(e.data, "");
+        // 只有 event: 没有 data:：event 有值、data 为空。
+        let mut b = SseBuffer::new();
+        b.push(b"event: ping\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.event, "ping");
+        assert_eq!(e.data, "");
+        assert!(!e.is_done());
+        assert!(e.json().is_none());
+        // 空 data 行后接非空 data 行：不补前导换行（data 仍空时直接收）；非空之后空行补一个换行。
+        let mut b = SseBuffer::new();
+        b.push(b"data:\ndata: b\n\n");
+        assert_eq!(b.next_event().unwrap().data, "b");
+        let mut b = SseBuffer::new();
+        b.push(b"data: a\ndata:\n\n");
+        assert_eq!(b.next_event().unwrap().data, "a\n");
+    }
+
+    #[test]
+    fn bare_error_nested_arrays_scalars_and_multiline_non_errors() {
+        // 直接调 bare_error：嵌套数组虽只有一个元素，但元素本身是数组不是对象 → None。
+        assert_eq!(bare_error("[[{\"error\":1}]]"), None);
+        assert_eq!(bare_error("[1]"), None);
+        assert_eq!(bare_error("[{\"error\":1}]\n[{\"error\":2}]"), None);
+        // 带前后空白与空格的单元素 error 数组仍解包。
+        assert_eq!(
+            bare_error("  [ {\"type\":\"error\"} ]  "),
+            Some("{\"type\":\"error\"}".to_string())
+        );
+        // 缓冲区里：嵌套数组保持旧行为（首行原样当 data）。
+        let mut b = SseBuffer::new();
+        b.push(b"[[{\"error\":1}]]\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.data, "[[{\"error\":1}]]");
+        assert!(e.json().is_some());
+        // 两行裸错误对象拼起来不是合法 JSON：bare_error None，data 只取首行（旧行为）。
+        let mut b = SseBuffer::new();
+        b.push(b"{\"error\":1}\n{\"error\":2}\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.data, "{\"error\":1}");
+        // 多行裸非 JSON：首行当 data，与 §4.348 的旧行为一致。
+        let mut b = SseBuffer::new();
+        b.push(b"hello\nworld\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.data, "hello");
+        // 单元素数字数组：不是对象 → None，首行原样。
+        let mut b = SseBuffer::new();
+        b.push(b"[42]\n\n");
+        assert_eq!(b.next_event().unwrap().data, "[42]");
+    }
+
+    #[test]
+    fn frame_without_event_and_with_empty_or_trailing_newline_data_roundtrips() {
+        // None：不写 event 行。
+        assert_eq!(&frame(None, "hello")[..], b"data: hello\n\n");
+        // event 但 data 为空串：仍写一行空 data:（冒号后一个空格）。
+        assert_eq!(&frame(Some("e"), "")[..], b"event: e\ndata: \n\n");
+        let mut b = SseBuffer::new();
+        b.push(&frame(Some("e"), ""));
+        let e = b.next_event().unwrap();
+        assert_eq!(e.event, "e");
+        assert_eq!(e.data, "");
+        // data 末尾换行：split 出空行 → 多一行空 data:。
+        assert_eq!(&frame(None, "a\nb\n")[..], b"data: a\ndata: b\ndata: \n\n");
+        // 无 event 帧解析回来的 event 为空。
+        let mut b = SseBuffer::new();
+        b.push(&frame(None, "x"));
+        let e = b.next_event().unwrap();
+        assert_eq!(e.event, "");
+        assert_eq!(e.data, "x");
+    }
+
+    #[test]
+    fn empty_chunks_dirty_carriage_returns_and_multiple_events_per_push() {
+        // push 空 chunk 与空缓冲 next_event：什么都不变。
+        let mut b = SseBuffer::new();
+        b.push(b"");
+        assert!(b.is_empty());
+        assert!(b.next_event().is_none());
+        // 一次 push 多个事件：逐个取出直到空，且再取为 None。
+        b.push(b"data: 1\n\ndata: 2\n\ndata: 3\n\n");
+        assert_eq!(b.next_event().unwrap().data, "1");
+        assert_eq!(b.next_event().unwrap().data, "2");
+        assert_eq!(b.next_event().unwrap().data, "3");
+        assert!(b.next_event().is_none());
+        assert!(b.is_empty());
+        // \r\r\n\n：\n\n 处切开，块尾多个 \r 被 line 清理（trim_end_matches('\r')）。
+        let mut b = SseBuffer::new();
+        b.push(b"data: a\r\r\n\ndata: b\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.data, "a");
+        assert_eq!(b.next_event().unwrap().data, "b");
+        // next_event 不理会 overflowed：超上限的缓冲照样先切出前面完整的事件。
+        let mut b = SseBuffer::new();
+        b.push(b"data: ok\n\n");
+        b.push(&vec![b'x'; (1 << 20) + 1]);
+        assert!(b.overflowed());
+        assert_eq!(b.next_event().unwrap().data, "ok");
+        assert!(b.overflowed(), "剩下的大缓冲不会因切事件被清掉");
+    }
 }
