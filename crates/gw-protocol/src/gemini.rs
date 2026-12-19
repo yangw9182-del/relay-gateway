@@ -7003,4 +7003,336 @@ mod tests {
         assert_eq!(messages, vec![json!({"role": "user", "content": "hi"})]);
         assert!(tool_calls.is_empty());
     }
+
+    // ---- §4.383：usage_metadata 直测（0 不插键 / 覆盖已有 / 不动其它键）；response_from_chat 的用量饱和、totalTokenCount 下限与 Anthropic 名字回补；流式用量分片更新、后到的 usage 重置缓存/推理计数、Anthropic 名字与 finish 后忽略帧 ----
+
+    #[test]
+    fn usage_metadata_direct_positive_counts_overwrite_and_untouched_keys() {
+        // 0/0：空 map 一个键不加；已有同名键也不会被清零或删除。
+        let mut empty = Map::new();
+        usage_metadata(&mut empty, 0, 0);
+        assert!(empty.is_empty());
+        let mut kept = json!({
+            "promptTokenCount": 3,
+            "cachedContentTokenCount": 99,
+            "thoughtsTokenCount": 88,
+            "extra": "x"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        usage_metadata(&mut kept, 0, 0);
+        assert_eq!(
+            Value::Object(kept.clone()),
+            json!({
+                "promptTokenCount": 3,
+                "cachedContentTokenCount": 99,
+                "thoughtsTokenCount": 88,
+                "extra": "x"
+            })
+        );
+        // 只给读、不给推理：只加 cachedContentTokenCount。
+        let mut only_cached = Map::new();
+        usage_metadata(&mut only_cached, 5, 0);
+        assert_eq!(
+            Value::Object(only_cached.clone()),
+            json!({"cachedContentTokenCount": 5})
+        );
+        // 只给推理、不给读：只加 thoughtsTokenCount，cached 的 0 不覆盖已有值。
+        let mut only_reasoning = json!({"cachedContentTokenCount": 7})
+            .as_object()
+            .unwrap()
+            .clone();
+        usage_metadata(&mut only_reasoning, 0, 9);
+        assert_eq!(
+            Value::Object(only_reasoning.clone()),
+            json!({"cachedContentTokenCount": 7, "thoughtsTokenCount": 9})
+        );
+        // 两者都给：覆盖已有值，其它键原样保留。
+        let mut both = json!({
+            "promptTokenCount": 1,
+            "cachedContentTokenCount": 2,
+            "thoughtsTokenCount": 3,
+            "candidatesTokenCount": 4,
+            "totalTokenCount": 5
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        usage_metadata(&mut both, 30, 40);
+        assert_eq!(
+            Value::Object(both.clone()),
+            json!({
+                "promptTokenCount": 1,
+                "cachedContentTokenCount": 30,
+                "thoughtsTokenCount": 40,
+                "candidatesTokenCount": 4,
+                "totalTokenCount": 5
+            })
+        );
+        // u64 边界值按 JSON 数字写入。
+        let mut big = Map::new();
+        usage_metadata(&mut big, u64::MAX, u64::MAX);
+        assert_eq!(big["cachedContentTokenCount"], json!(u64::MAX));
+        assert_eq!(big["thoughtsTokenCount"], json!(u64::MAX));
+        assert_eq!(big.len(), 2);
+    }
+
+    #[test]
+    fn reply_usage_saturating_and_total_floor_edges() {
+        // 思考数大于 completion_tokens：candidatesTokenCount 饱和到 0；total 保留显式值或补 pt+ct。
+        let meta = whole_reply_with_usage(json!({
+            "prompt_tokens": 5,
+            "completion_tokens": 3,
+            "total_tokens": 100,
+            "reasoning_tokens": 12
+        }));
+        assert_eq!(
+            meta,
+            json!({
+                "promptTokenCount": 5,
+                "candidatesTokenCount": 0,
+                "totalTokenCount": 100,
+                "thoughtsTokenCount": 12
+            })
+        );
+        let meta = whole_reply_with_usage(json!({
+            "prompt_tokens": 5,
+            "completion_tokens": 3,
+            "reasoning_tokens": 12
+        }));
+        assert_eq!(meta["candidatesTokenCount"], 0);
+        assert_eq!(meta["totalTokenCount"], 8);
+        // 调整过后 total 以 pt+ct 为下限：显式偏小的值被抬高，偏大的保留。
+        let meta = whole_reply_with_usage(json!({
+            "completion_tokens": 30,
+            "total_tokens": 1,
+            "completion_tokens_details": {"reasoning_tokens": 12}
+        }));
+        assert_eq!(meta["candidatesTokenCount"], 18);
+        assert_eq!(meta["totalTokenCount"], 30);
+        // Anthropic 名字且 whole=false：pt 回补读+写；total 取下限与显式值的较大者。
+        let meta = whole_reply_with_usage(json!({
+            "prompt_tokens": 5,
+            "completion_tokens": 7,
+            "cache_read_input_tokens": 100,
+            "cache_creation_input_tokens": 20
+        }));
+        assert_eq!(
+            meta,
+            json!({
+                "promptTokenCount": 125,
+                "candidatesTokenCount": 7,
+                "totalTokenCount": 132,
+                "cachedContentTokenCount": 100
+            })
+        );
+        let meta = whole_reply_with_usage(json!({
+            "prompt_tokens": 5,
+            "completion_tokens": 7,
+            "total_tokens": 50,
+            "cache_read_input_tokens": 100,
+            "cache_creation_input_tokens": 20
+        }));
+        assert_eq!(meta["totalTokenCount"], 132);
+        let meta = whole_reply_with_usage(json!({
+            "prompt_tokens": 5,
+            "completion_tokens": 7,
+            "total_tokens": 500,
+            "cache_read_input_tokens": 100,
+            "cache_creation_input_tokens": 20
+        }));
+        assert_eq!(meta["totalTokenCount"], 500);
+        // Anthropic 名字但 whole=true（prompt_tokens 包得住读+写）：pt 不变、显式 total 原样保留。
+        let meta = whole_reply_with_usage(json!({
+            "prompt_tokens": 120,
+            "completion_tokens": 7,
+            "total_tokens": 10,
+            "cache_read_input_tokens": 100,
+            "cache_creation_input_tokens": 20
+        }));
+        assert_eq!(
+            meta,
+            json!({
+                "promptTokenCount": 120,
+                "candidatesTokenCount": 7,
+                "totalTokenCount": 10,
+                "cachedContentTokenCount": 100
+            })
+        );
+        // 嵌套推理为 0 时退回顶层 reasoning_tokens；缓存读来自 details（whole=true）时 pt 仍是原值。
+        let meta = whole_reply_with_usage(json!({
+            "completion_tokens": 9,
+            "completion_tokens_details": {"reasoning_tokens": 0},
+            "reasoning_tokens": 4,
+            "prompt_tokens_details": {"cached_tokens": 10}
+        }));
+        assert_eq!(
+            meta,
+            json!({
+                "promptTokenCount": 0,
+                "candidatesTokenCount": 5,
+                "totalTokenCount": 9,
+                "cachedContentTokenCount": 10,
+                "thoughtsTokenCount": 4
+            })
+        );
+        // usage 缺失 / null / 非对象 / 字段类型不对：全按 0 出三个键，不 panic。
+        for bad in [
+            json!(null),
+            json!("oops"),
+            json!([1, 2]),
+            json!(7),
+            json!({}),
+        ] {
+            let meta = whole_reply_with_usage(bad.clone());
+            assert_eq!(
+                meta,
+                json!({
+                    "promptTokenCount": 0,
+                    "candidatesTokenCount": 0,
+                    "totalTokenCount": 0
+                }),
+                "{bad}"
+            );
+        }
+        let meta = whole_reply_with_usage(json!({
+            "prompt_tokens": 1.5,
+            "completion_tokens": "7",
+            "total_tokens": -3
+        }));
+        assert_eq!(
+            meta,
+            json!({
+                "promptTokenCount": 0,
+                "candidatesTokenCount": 0,
+                "totalTokenCount": 0
+            })
+        );
+    }
+
+    #[test]
+    fn streamed_usage_partial_updates_anthropic_names_and_post_finish_frames() {
+        // 先来一条 usage-only，再来正文，最后 finish 块带新 usage（不含缓存/推理）：
+        // 后到的 usage 把 cache_read / reasoning 重置回 0，旧的两个计数键消失。
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let raw: String = [
+            json!({"usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": 4,
+                "prompt_tokens_details": {"cached_tokens": 3},
+                "completion_tokens_details": {"reasoning_tokens": 2}
+            }}),
+            json!({"choices": [{"delta": {"content": "Hi"}}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "stop"}],
+                   "usage": {"prompt_tokens": 20, "completion_tokens": 5}}),
+        ]
+        .iter()
+        .map(|v| format!("data: {v}\n\n"))
+        .collect();
+        let (events, end) = frames(&mut enc, &raw);
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(end.is_empty(), "{end:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"text": "Hi"}])
+        );
+        assert_eq!(
+            events[1]["usageMetadata"],
+            json!({
+                "promptTokenCount": 20,
+                "candidatesTokenCount": 5,
+                "totalTokenCount": 25
+            })
+        );
+        // 流式 Anthropic 名字：无 choices 的 usage-only 块也记账；whole=false 时 pt 回补读+写，
+        // total 取 max(0, pt+ct)，并把 cachedContentTokenCount 带进 final 帧。
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let raw: String = [
+            json!({"usage": {
+                "prompt_tokens": 5,
+                "completion_tokens": 7,
+                "cache_read_input_tokens": 100,
+                "cache_creation_input_tokens": 20
+            }}),
+            json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+        ]
+        .iter()
+        .map(|v| format!("data: {v}\n\n"))
+        .collect();
+        let (events, end) = frames(&mut enc, &raw);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(end.is_empty(), "{end:?}");
+        assert_eq!(
+            events[0]["usageMetadata"],
+            json!({
+                "promptTokenCount": 125,
+                "candidatesTokenCount": 7,
+                "totalTokenCount": 132,
+                "cachedContentTokenCount": 100
+            })
+        );
+        // 流式思考数大于 completion：candidates 饱和到 0，total 用 pt+ct（未给 total）；
+        // finish 块之后的正文帧与 [DONE] 都被 finished 忽略，不补帧。
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let raw: String = [
+            json!({"choices": [{"delta": {}, "finish_reason": "stop"}],
+                   "usage": {"completion_tokens": 3, "reasoning_tokens": 12}}),
+            json!({"choices": [{"delta": {"content": "late"}}]}),
+        ]
+        .iter()
+        .map(|v| format!("data: {v}\n\n"))
+        .collect::<String>()
+            + "data: [DONE]\n\n";
+        let (events, end) = frames(&mut enc, &raw);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(end.is_empty(), "{end:?}");
+        assert_eq!(
+            events[0]["usageMetadata"],
+            json!({
+                "promptTokenCount": 0,
+                "candidatesTokenCount": 0,
+                "totalTokenCount": 3,
+                "thoughtsTokenCount": 12
+            })
+        );
+        // 非 JSON 的 data 事件被跳过；错误帧之后同一编码器里的任何块（正文 / [DONE]）都不再出帧。
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let raw: String = "data: not-json\n\n".to_string()
+            + &[
+                json!({"usage": {"prompt_tokens": 8, "completion_tokens": 2}}),
+                json!({"choices": [{"delta": {"content": "ok"}}]}),
+            ]
+            .iter()
+            .map(|v| format!("data: {v}\n\n"))
+            .collect::<String>();
+        let (events, end) = frames(&mut enc, &raw);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"text": "ok"}])
+        );
+        assert_eq!(end.len(), 1, "{end:?}");
+        assert_eq!(
+            end[0]["usageMetadata"],
+            json!({
+                "promptTokenCount": 8,
+                "candidatesTokenCount": 2,
+                "totalTokenCount": 10
+            })
+        );
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let raw: String = [
+            json!({"error": {"message": "boom", "code": 500}}),
+            json!({"choices": [{"delta": {"content": "late"}}]}),
+        ]
+        .iter()
+        .map(|v| format!("data: {v}\n\n"))
+        .collect::<String>()
+            + "data: [DONE]\n\n";
+        let (events, end) = frames(&mut enc, &raw);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["error"]["code"], 500);
+        assert!(end.is_empty(), "{end:?}");
+    }
 }
