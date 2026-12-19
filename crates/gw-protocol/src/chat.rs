@@ -12141,4 +12141,206 @@ mod tests {
         assert!(!shape_tools(&mut u));
         assert_eq!(u, u0);
     }
+
+    // ---- §4.378：Pairer 的未回答调用收尾/暂存角色顺序与 tool_as_user 回退合并；join_split_chat_calls 的空白前文与双侧 reasoning 合并 ----
+
+    #[test]
+    fn tool_pairer_flushes_unanswered_call_before_the_next_call_and_holds_roles() {
+        fn run(msgs: Value) -> Vec<Value> {
+            Pairer::default().run(msgs.as_array().unwrap().clone())
+        }
+        let note = "[The result of this tool call is unavailable: the turn was interrupted.]";
+        // 新的一轮调用到来时，把上一轮没回答的调用先补上中断说明，再放新的 assistant。
+        let out = run(json!([
+            {"role": "assistant", "content": "ok", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{}"}}
+            ]},
+            {"role": "assistant", "content": "second", "reasoning_content": "r2", "tool_calls": [
+                {"id": "c2", "type": "function", "function": {"name": "b", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c2", "content": "two"}
+        ]));
+        assert_eq!(out.len(), 4, "{out:?}");
+        assert_eq!(out[0]["role"], json!("assistant"));
+        assert_eq!(out[0]["tool_calls"][0]["id"], json!("c1"));
+        assert_eq!(
+            out[1],
+            json!({"role": "tool", "tool_call_id": "c1", "content": note})
+        );
+        assert_eq!(out[2]["content"], json!("second"));
+        assert_eq!(out[2]["reasoning_content"], json!("r2"));
+        assert_eq!(
+            out[3],
+            json!({"role": "tool", "tool_call_id": "c2", "content": "two"})
+        );
+
+        // 调用未收尾期间所有 system / developer 按出现顺序暂存；回答按调用下标排好，再原序接上暂存角色。
+        let out = run(json!([
+            {"role": "assistant", "content": "ok", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                {"id": "c2", "type": "function", "function": {"name": "b", "arguments": "{}"}}
+            ]},
+            {"role": "system", "content": "s1"},
+            {"role": "developer", "content": "d1"},
+            {"role": "system", "content": "s2"},
+            {"role": "tool", "tool_call_id": "c2", "content": "two"},
+            {"role": "tool", "tool_call_id": "c1", "content": "one"},
+            {"role": "developer", "content": "d2"},
+            {"role": "user", "content": "next"}
+        ]));
+        let seen: Vec<(String, String)> = out
+            .iter()
+            .map(|m| {
+                (
+                    m["role"].as_str().unwrap_or("?").to_string(),
+                    m.get("content")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                ("assistant".to_string(), "ok".to_string()),
+                ("tool".to_string(), "one".to_string()),
+                ("tool".to_string(), "two".to_string()),
+                ("system".to_string(), "s1".to_string()),
+                ("developer".to_string(), "d1".to_string()),
+                ("system".to_string(), "s2".to_string()),
+                ("developer".to_string(), "d2".to_string()),
+                ("user".to_string(), "next".to_string()),
+            ],
+            "{out:?}"
+        );
+        assert_eq!(out[1]["tool_call_id"], json!("c1"));
+        assert_eq!(out[2]["tool_call_id"], json!("c2"));
+
+        // 调用未收尾时出现一条说了话的 assistant（无调用、非空）：先收尾上一轮，再原样接上；
+        // 随后的原工具回答已经失去待回答列表，成了配不上的工具消息（转 user 单立）。
+        let out = run(json!([
+            {"role": "assistant", "content": "ok", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{}"}}
+            ]},
+            {"role": "assistant", "content": "hi"},
+            {"role": "tool", "tool_call_id": "c1", "content": "one"}
+        ]));
+        assert_eq!(out.len(), 4, "{out:?}");
+        assert_eq!(
+            out[1],
+            json!({"role": "tool", "tool_call_id": "c1", "content": note})
+        );
+        assert_eq!(out[2], json!({"role": "assistant", "content": "hi"}));
+        assert_eq!(out[3], json!({"role": "user", "content": "one"}));
+    }
+
+    #[test]
+    fn tool_as_user_fallback_and_merge_edges() {
+        fn run(msgs: Value) -> Vec<Value> {
+            Pairer::default().run(msgs.as_array().unwrap().clone())
+        }
+        // 前面没有消息：配不上的工具消息单立成 user，文字原样搬过去。
+        let out = run(json!([{"role": "tool", "tool_call_id": "ghost", "content": "abc"}]));
+        assert_eq!(out, vec![json!({"role": "user", "content": "abc"})]);
+        // 上一条是字符串 content 的 user：空串也走合并，中间空一行。
+        let out = run(json!([
+            {"role": "user", "content": ""},
+            {"role": "tool", "tool_call_id": "ghost", "content": "abc"}
+        ]));
+        assert_eq!(out, vec![json!({"role": "user", "content": "\n\nabc"})]);
+        // 上一条 user 的 content 不是字符串（数组）：不合并，另起一条 user。
+        let out = run(json!([
+            {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+            {"role": "tool", "tool_call_id": "ghost", "content": "abc"}
+        ]));
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert_eq!(
+            out[0],
+            json!({"role": "user", "content": [{"type": "text", "text": "hi"}]})
+        );
+        assert_eq!(out[1], json!({"role": "user", "content": "abc"}));
+        // 工具消息的 part 全是空白文本：content_text 拼出空白，回退到固定说明再合并。
+        let out = run(json!([
+            {"role": "user", "content": "hi"},
+            {"role": "tool", "tool_call_id": "ghost", "content": [
+                {"type": "text", "text": "  "},
+                {"type": "image_url", "image_url": {"url": "u"}}
+            ]}
+        ]));
+        assert_eq!(
+            out,
+            vec![json!({"role": "user", "content": "hi\n\nTool result received."})]
+        );
+        // 工具消息没有 content：同样回退固定说明；前一条是 assistant 时不合并，另起 user。
+        let out = run(json!([
+            {"role": "assistant", "content": "x"},
+            {"role": "tool", "tool_call_id": "ghost"}
+        ]));
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert_eq!(
+            out[1],
+            json!({"role": "user", "content": "Tool result received."})
+        );
+        // 调用未收尾时冒出一条配不上的工具消息：先给未回答的调用补说明（role tool），
+        // 再单立 user；之后原来的回答因为待回答表已清空，也成了配不上的工具消息，并被合并进那条 user。
+        let out = run(json!([
+            {"role": "assistant", "content": "ok", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "ghost", "content": "x"},
+            {"role": "tool", "tool_call_id": "c1", "content": "one"}
+        ]));
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert_eq!(
+            out[1],
+            json!({"role": "tool", "tool_call_id": "c1",
+                   "content": "[The result of this tool call is unavailable: the turn was interrupted.]"})
+        );
+        assert_eq!(out[2], json!({"role": "user", "content": "x\n\none"}));
+    }
+
+    #[test]
+    fn split_calls_merge_reasoning_both_sides_and_blank_prev_content_edges() {
+        let calls = |id: &str| json!([{"id": id, "type": "function", "function": {"name": "f", "arguments": "{}"}}]);
+        // 两侧都有非空 content 与 reasoning_content：都各用空行拼起来。
+        let joined = join_split_chat_calls(vec![
+            json!({"role": "assistant", "content": "first", "reasoning_content": "r1", "tool_calls": calls("c1")}),
+            json!({"role": "assistant", "content": "second", "reasoning_content": "r2", "tool_calls": calls("c2")}),
+        ]);
+        assert_eq!(joined.len(), 1, "{joined:?}");
+        assert_eq!(joined[0]["content"], json!("first\n\nsecond"));
+        assert_eq!(joined[0]["reasoning_content"], json!("r1\n\nr2"));
+        assert_eq!(joined[0]["tool_calls"].as_array().unwrap().len(), 2);
+
+        // 前一条 content 只有空白、reasoning_content 有值；后一条 content 有字、reasoning_content 空白：
+        // content 直接换成后一条（不加分隔符），reasoning_content 保持前一条不动。
+        let joined = join_split_chat_calls(vec![
+            json!({"role": "assistant", "content": "   ", "reasoning_content": "r1", "tool_calls": calls("c1")}),
+            json!({"role": "assistant", "content": "tail", "reasoning_content": " \n", "tool_calls": calls("c2")}),
+        ]);
+        assert_eq!(joined.len(), 1, "{joined:?}");
+        assert_eq!(joined[0]["content"], json!("tail"));
+        assert_eq!(joined[0]["reasoning_content"], json!("r1"));
+
+        // 前一条两个字段都缺失、后一条两个字段都有值：都直接填进去，不加分隔符。
+        let joined = join_split_chat_calls(vec![
+            json!({"role": "assistant", "tool_calls": calls("c1")}),
+            json!({"role": "assistant", "content": "b", "reasoning_content": "rb", "tool_calls": calls("c2")}),
+        ]);
+        assert_eq!(joined.len(), 1, "{joined:?}");
+        assert_eq!(joined[0]["content"], json!("b"));
+        assert_eq!(joined[0]["reasoning_content"], json!("rb"));
+
+        // 后一条 content 不是字符串（数组）：add 当空串跳过，前一条 content 原样（包括 null）保留；
+        // reasoning_content 照常合并，调用照并。
+        let joined = join_split_chat_calls(vec![
+            json!({"role": "assistant", "content": null, "reasoning_content": "r1", "tool_calls": calls("c1")}),
+            json!({"role": "assistant", "content": [{"type": "text", "text": "x"}], "reasoning_content": "r2", "tool_calls": calls("c2")}),
+        ]);
+        assert_eq!(joined.len(), 1, "{joined:?}");
+        assert_eq!(joined[0]["content"], Value::Null);
+        assert_eq!(joined[0]["reasoning_content"], json!("r1\n\nr2"));
+        assert_eq!(joined[0]["tool_calls"].as_array().unwrap().len(), 2);
+    }
 }
