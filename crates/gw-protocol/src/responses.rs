@@ -4020,4 +4020,730 @@ mod tests {
         assert_eq!(out[0]["arguments"], "{}");
         assert_eq!(out[0]["status"], "completed");
     }
+
+    // ---- §4.367：responses.rs 私有助手的直接单测（文件类型 / 附件 / parts / 命名空间 / 工具升格 / 错误归类） ----
+
+    #[test]
+    fn file_media_type_covers_extensions_case_and_unknown_suffixes() {
+        assert_eq!(file_media_type("a.png"), Some("image/png"));
+        assert_eq!(file_media_type("dir/a.JPG"), Some("image/jpeg"));
+        assert_eq!(file_media_type("x.tar.gz"), Some("application/gzip"));
+        assert_eq!(file_media_type("a.htm"), Some("text/html"));
+        assert_eq!(file_media_type("a.mjs"), Some("text/javascript"));
+        assert_eq!(file_media_type("a.tif"), Some("image/tiff"));
+        assert_eq!(
+            file_media_type("a.xlsx"),
+            Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        );
+        for bad in [
+            "",
+            "noext",
+            "a.",
+            "trailingpng",
+            "a.unknownext",
+            "a.png.txt",
+        ] {
+            if bad == "a.png.txt" {
+                assert_eq!(file_media_type(bad), Some("text/plain"));
+            } else {
+                assert_eq!(file_media_type(bad), None, "{bad}");
+            }
+        }
+        // 只有最后一个点后的才算后缀；点开头的隐藏文件名也按最后一段。
+        assert_eq!(file_media_type(".png"), Some("image/png"));
+        assert_eq!(file_media_type(".hidden"), None);
+    }
+
+    #[test]
+    fn chat_attachment_data_url_colon_body_and_id_only() {
+        // data: URL：取媒体类型、去 ;base64、空则 octet-stream；body 为空不算。
+        assert_eq!(
+            chat_attachment("data:image/png;base64,AAAA", "", ""),
+            Some("[attachment image/png]".to_string())
+        );
+        assert_eq!(
+            chat_attachment("data:;base64,AAAA", "", ""),
+            Some("[attachment application/octet-stream]".to_string())
+        );
+        assert_eq!(
+            chat_attachment("data:text/plain,hi", "", "x.png"),
+            Some("[attachment text/plain]".to_string())
+        );
+        assert_eq!(
+            chat_attachment("data:image/png;base64,", "f1", ""),
+            Some("[attachment application/octet-stream: f1]".to_string())
+        );
+        assert_eq!(chat_attachment("data:image/png", "", ""), None);
+        assert_eq!(chat_attachment("data:image/png;base64,", "", ""), None);
+        // 裸 base64：按文件名后缀推 MIME，推不出退 octet-stream；只有 id 时带 id。
+        assert_eq!(
+            chat_attachment("QUJD", "", "a.pdf"),
+            Some("[attachment application/pdf]".to_string())
+        );
+        assert_eq!(
+            chat_attachment("QUJD", "", ""),
+            Some("[attachment application/octet-stream]".to_string())
+        );
+        assert_eq!(
+            chat_attachment("QUJD", "", "a.??"),
+            Some("[attachment application/octet-stream]".to_string())
+        );
+        // 只有文件名既没 data 也没 id：整项丢；id 配文件名时类型取名字后缀。
+        assert_eq!(chat_attachment("", "", "a.pdf"), None);
+        assert_eq!(
+            chat_attachment("", "file-9", "a.pdf"),
+            Some("[attachment application/pdf: file-9]".to_string())
+        );
+        assert_eq!(
+            chat_attachment("", "file-9", ""),
+            Some("[attachment application/octet-stream: file-9]".to_string())
+        );
+        assert_eq!(chat_attachment("", "", ""), None);
+    }
+
+    #[test]
+    fn input_file_fields_prefer_flat_and_only_read_file_url_when_allowed() {
+        let m = |v: Value| v.as_object().unwrap().clone();
+        let o = m(
+            json!({"file_data": "AAA", "file_id": "f1", "filename": "a.png", "file_url": "https://x/y"}),
+        );
+        assert_eq!(
+            input_file_fields(&o, false),
+            ("AAA".to_string(), "f1".to_string(), "a.png".to_string())
+        );
+        let nested = m(json!({"file": {"file_data": "BBB", "file_id": "f2", "filename": "b.txt"}}));
+        assert_eq!(
+            input_file_fields(&nested, false),
+            ("BBB".to_string(), "f2".to_string(), "b.txt".to_string())
+        );
+        // 扁平优先于嵌套；空串视为缺失。
+        let both = m(
+            json!({"file_id": "", "filename": "flat.txt", "file": {"file_id": "inner", "filename": "inner.txt", "file_data": "CCC"}}),
+        );
+        assert_eq!(
+            input_file_fields(&both, false),
+            (
+                "CCC".to_string(),
+                "inner".to_string(),
+                "flat.txt".to_string()
+            )
+        );
+        // file_url 只在 allow_file_url=true 时读，且只在 file_data 都空时读。
+        let url = m(json!({"file_url": "https://x/a", "file": {"file_url": "https://x/nested"}}));
+        assert_eq!(input_file_fields(&url, true).0, "https://x/a");
+        assert_eq!(input_file_fields(&url, false).0, "");
+        let data_and_url = m(json!({"file_data": "D", "file_url": "https://x/a"}));
+        assert_eq!(input_file_fields(&data_and_url, true).0, "D");
+        // 非字符串字段当空；file 非对象忽略。
+        let junk = m(json!({"file_data": 5, "file_id": null, "filename": 7, "file": "oops"}));
+        assert_eq!(
+            input_file_fields(&junk, true),
+            (String::new(), String::new(), String::new())
+        );
+        // 独立 input_file 项（assistant 正在发文件）空白输入也不出错。
+        assert_eq!(
+            input_file_fields(&m(json!({})), true),
+            (String::new(), String::new(), String::new())
+        );
+    }
+
+    #[test]
+    fn content_parts_to_chat_and_agent_message_keep_only_known_parts() {
+        // 非数组原样返回。
+        assert_eq!(content_parts_to_chat(&json!("plain")), json!("plain"));
+        assert_eq!(content_parts_to_chat(&json!({"a": 1})), json!({"a": 1}));
+        assert_eq!(content_parts_to_chat(&json!([])), json!(""));
+        // 字符串与 input_text/output_text/text 都并成一条串；非字符串 text 当空。
+        assert_eq!(
+            content_parts_to_chat(
+                &json!(["a", {"type": "input_text", "text": "b"}, {"type": "output_text", "text": "c"}, {"type": "text", "text": "d"}, {"type": "input_text", "text": 5}])
+            ),
+            json!("abcd")
+        );
+        // input_image：image_url 为字符串或 {"url"}；缺失/非串整条丢。
+        assert_eq!(
+            content_parts_to_chat(
+                &json!([{"type": "input_image", "image_url": "u1"}, {"type": "input_image", "image_url": {"url": "u2"}}, {"type": "input_image", "image_url": {"nope": 1}}, {"type": "input_image"}])
+            ),
+            json!([{"type": "image_url", "image_url": {"url": "u1"}}, {"type": "image_url", "image_url": {"url": "u2"}}])
+        );
+        // 未知 kind 原样留；数字/布尔/null 项丢；有非文本 part 时不拼串。
+        assert_eq!(
+            content_parts_to_chat(
+                &json!([{"type": "input_text", "text": "a"}, {"type": "input_audio", "data": "x"}, 7, true, null])
+            ),
+            json!([{"type": "text", "text": "a"}, {"type": "input_audio", "data": "x"}])
+        );
+        // 无 type 的对象：kind="" 走默认原样留。
+        assert_eq!(
+            content_parts_to_chat(&json!([{"foo": 1}])),
+            json!([{"foo": 1}])
+        );
+        // input_file 分支（allow_file_url=true）：无数据无 id 丢，有 id 留文字；全 text 拼串。
+        assert_eq!(
+            content_parts_to_chat(
+                &json!([{"type": "input_file", "file_id": "f1", "filename": "a.png"}, {"type": "input_file"}])
+            ),
+            json!("[attachment image/png: f1]")
+        );
+        assert_eq!(
+            content_parts_to_chat(&json!([{"type": "input_file", "file_url": "https://x/a"}])),
+            json!("[attachment application/octet-stream]")
+        );
+        // agent_message：数组只留 text/image/file 四类 kind，去掉 encrypted_content 与怪 kind；
+        // 非数组转给 content_parts_to_chat（字符串原样）。
+        assert_eq!(
+            agent_message_content(
+                &json!([{"type": "input_text", "text": "hi"}, {"type": "encrypted_content", "data": "xx"}, {"type": "reasoning"}, {"type": "input_text", "text": "!"}])
+            ),
+            json!("hi!")
+        );
+        assert_eq!(
+            agent_message_content(
+                &json!([{"type": "input_text", "text": "hi"}, {"type": "input_image", "image_url": "u"}, {"type": "encrypted_content"}])
+            ),
+            json!([{"type": "text", "text": "hi"}, {"type": "image_url", "image_url": {"url": "u"}}])
+        );
+        assert_eq!(agent_message_content(&json!("raw")), json!("raw"));
+        assert_eq!(
+            agent_message_content(&json!([{"type": "encrypted_content"}])),
+            json!("")
+        );
+        assert_eq!(
+            agent_message_content(&json!([{"type": "encrypted_content"}, "str"])),
+            json!("")
+        );
+    }
+
+    #[test]
+    fn reminder_text_reasoning_item_and_attach_content_edges() {
+        // reminder_text：字符串原样；数组只拼 type:"text" 的字符串 text；其它类型空。
+        assert_eq!(reminder_text(&json!("hi")), "hi");
+        assert_eq!(
+            reminder_text(
+                &json!([{"type": "text", "text": "a"}, {"type": "image", "text": "no"}, {"type": "text", "text": 5}, {"type": "text", "text": "b"}])
+            ),
+            "ab"
+        );
+        assert_eq!(reminder_text(&json!([])), "");
+        assert_eq!(reminder_text(&json!(5)), "");
+        assert_eq!(reminder_text(&json!({"type": "text", "text": "x"})), "");
+        // reasoning_item_text：content 里 reasoning_text 拼起来；空则 summary[].text。
+        let obj = |v: Value| v.as_object().unwrap().clone();
+        assert_eq!(
+            reasoning_item_text(&obj(
+                json!({"content": [{"type": "reasoning_text", "text": "a"}, {"type": "text", "text": "no"}, {"type": "reasoning_text", "text": "b"}], "summary": [{"text": "s"}]})
+            )),
+            "ab"
+        );
+        assert_eq!(
+            reasoning_item_text(&obj(
+                json!({"content": [{"type": "reasoning_text", "text": ""}], "summary": [{"text": "s1"}, {"text": "s2"}, {"text": 7}]})
+            )),
+            "s1s2"
+        );
+        assert_eq!(
+            reasoning_item_text(&obj(json!({"content": "oops", "summary": "oops"}))),
+            ""
+        );
+        assert_eq!(reasoning_item_text(&obj(json!({}))), "");
+        // attach_reasoning_content：已有串后接；缺失/null 写入；其它形状不动；非对象不动。
+        let mut m = json!({"role": "assistant", "reasoning_content": "a"});
+        attach_reasoning_content(&mut m, "b");
+        assert_eq!(m["reasoning_content"], json!("ab"));
+        let mut n = json!({"role": "assistant", "reasoning_content": null});
+        attach_reasoning_content(&mut n, "x");
+        assert_eq!(n["reasoning_content"], json!("x"));
+        let mut o = json!({"role": "assistant"});
+        attach_reasoning_content(&mut o, "y");
+        assert_eq!(o["reasoning_content"], json!("y"));
+        let mut p = json!({"role": "assistant", "reasoning_content": 7});
+        attach_reasoning_content(&mut p, "z");
+        assert_eq!(p["reasoning_content"], json!(7));
+        let mut q = json!("str");
+        attach_reasoning_content(&mut q, "w");
+        assert_eq!(q, json!("str"));
+        // push_assistant：pending 空原样推；非空写到消息并清空 pending。
+        let mut msgs: Vec<Value> = Vec::new();
+        let mut pending = String::new();
+        push_assistant(
+            &mut msgs,
+            json!({"role": "assistant", "content": "x"}),
+            &mut pending,
+        );
+        assert_eq!(msgs, vec![json!({"role": "assistant", "content": "x"})]);
+        assert!(pending.is_empty());
+        pending.push_str("think");
+        push_assistant(
+            &mut msgs,
+            json!({"role": "assistant", "content": "y"}),
+            &mut pending,
+        );
+        assert_eq!(msgs[1]["reasoning_content"], json!("think"));
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn namespace_split_found_names_and_search_found_edges() {
+        // namespace_encoded / encoded_tool_names：只收 type=namespace 且 name 非空、tools 里 name 是字符串的。
+        let tools = vec![
+            json!({"type": "namespace", "name": "fs", "tools": [{"type": "function", "name": "read"}, {"name": "write", "type": "custom"}, {"no": "name"}, {"name": 5}]}),
+            json!({"type": "namespace", "name": "", "tools": [{"name": "lost"}]}),
+            json!({"type": "namespace", "name": "empty", "tools": "oops"}),
+            json!({"type": "function", "name": "plain"}),
+        ];
+        let pairs = namespace_encoded(&tools);
+        assert_eq!(
+            pairs.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            vec!["fs__read", "fs__write"]
+        );
+        assert_eq!(pairs[0].1["name"], json!("read"));
+        let body = json!({"tools": tools});
+        let set = encoded_tool_names(&body);
+        assert!(set.contains("fs__read") && set.contains("fs__write") && set.len() == 2);
+        assert!(encoded_tool_names(&json!({"tools": "oops"})).is_empty());
+        assert!(encoded_tool_names(&json!({})).is_empty());
+        // split_namespaced：按最后一个 __ 切；前后为空都不认。
+        assert_eq!(
+            split_namespaced("a__b"),
+            Some(("a".to_string(), "b".to_string()))
+        );
+        assert_eq!(
+            split_namespaced("a__b__c"),
+            Some(("a__b".to_string(), "c".to_string()))
+        );
+        assert_eq!(split_namespaced("a__"), None);
+        assert_eq!(split_namespaced("__b"), None);
+        assert_eq!(split_namespaced("plain"), None);
+        assert_eq!(
+            split_namespaced("a___b"),
+            Some(("a_".to_string(), "b".to_string()))
+        );
+        // found_names：function/custom 顶层；namespace 里只收 function/custom 且 name 是串；ns 空不退前缀。
+        let found = found_names(&[
+            json!({"type": "function", "name": "f"}),
+            json!({"type": "custom", "name": "c"}),
+            json!({"type": "namespace", "name": "ns", "tools": [{"type": "function", "name": "g"}, {"type": "custom", "name": "h"}, {"type": "web_search", "name": "skip"}, {"type": "function", "name": 7}, {"type": "function", "name": ""}]}),
+            json!({"type": "namespace", "name": "", "tools": [{"type": "function", "name": "bare"}]}),
+            json!({"type": "namespace", "name": "noarr"}),
+            json!({"type": "web_search", "name": "skip2"}),
+        ]);
+        assert_eq!(found, vec!["f", "c", "ns__g", "ns__h", "ns__", "bare"]);
+        assert_eq!(search_found(&[]), "No tools matched the search.");
+        assert_eq!(
+            search_found(&[json!({"type": "web_search", "name": "x"})]),
+            "No tools matched the search."
+        );
+        assert_eq!(
+            search_found(&[
+                json!({"type": "function", "name": "a"}),
+                json!({"type": "custom", "name": "b"})
+            ]),
+            "These tools are now available to call: a, b"
+        );
+    }
+
+    #[test]
+    fn push_lifted_tool_opens_lite_and_other_namespaces_and_dedups() {
+        fn names(ct: &[Value]) -> Vec<String> {
+            ct.iter()
+                .map(|t| t["function"]["name"].as_str().unwrap().to_string())
+                .collect()
+        }
+        let mut ct: Vec<Value> = Vec::new();
+        push_lifted_tool(
+            &mut ct,
+            &json!({"type": "namespace", "name": "functions", "tools": [{"type": "function", "name": "a", "description": "da"}]}),
+        );
+        assert_eq!(names(&ct), vec!["a"]);
+        assert_eq!(ct[0]["function"]["description"], json!("da"));
+        // 别的 namespace 用 ns__name；再推一次与已存在的同名跳过（含顶层同名）。
+        push_lifted_tool(
+            &mut ct,
+            &json!({"type": "namespace", "name": "ns", "tools": [{"type": "function", "name": "b"}, {"name": "c", "type": "c"}]}),
+        );
+        assert_eq!(names(&ct), vec!["a", "ns__b", "ns__c"]);
+        push_lifted_tool(
+            &mut ct,
+            &json!({"type": "namespace", "name": "functions", "tools": [{"type": "function", "name": "a"}]}),
+        );
+        push_lifted_tool(
+            &mut ct,
+            &json!({"type": "namespace", "name": "ns", "tools": [{"type": "function", "name": "b"}]}),
+        );
+        // 顶层工具直接收；重名跳过；空名跳过。
+        push_lifted_tool(&mut ct, &json!({"type": "function", "name": "d"}));
+        push_lifted_tool(&mut ct, &json!({"type": "function", "name": "d"}));
+        push_lifted_tool(&mut ct, &json!({"type": "function", "name": ""}));
+        assert_eq!(names(&ct), vec!["a", "ns__b", "ns__c", "d"]);
+        // 无名/非数组 tools/空 ns 的 namespace 不产出；无名顶层不产出。
+        push_lifted_tool(
+            &mut ct,
+            &json!({"type": "namespace", "name": "", "tools": [{"name": "x"}]}),
+        );
+        push_lifted_tool(
+            &mut ct,
+            &json!({"type": "namespace", "name": "functions", "tools": "oops"}),
+        );
+        push_lifted_tool(&mut ct, &json!({"type": "namespace", "name": "functions"}));
+        assert_eq!(names(&ct), vec!["a", "ns__b", "ns__c", "d"]);
+        // push_unique_tool 只看 function.name；带降级字段进 chat_function_from_responses。
+        push_unique_tool(
+            &mut ct,
+            "e",
+            &json!({"name": "e", "description": "de", "parameters": {"type": "object"}, "strict": true, "defer_loading": true}),
+        );
+        let e = ct.last().unwrap();
+        assert_eq!(e["function"]["strict"], json!(true));
+        assert!(e["function"].get("defer_loading").is_none());
+    }
+
+    #[test]
+    fn custom_tool_schema_description_and_function_shape() {
+        // custom_schema 固定四件套。
+        assert_eq!(custom_schema()["required"], json!(["input"]));
+        assert_eq!(custom_schema()["additionalProperties"], json!(false));
+        assert_eq!(
+            custom_schema()["properties"]["input"]["type"],
+            json!("string")
+        );
+        // custom_description：无描述只有 note；有描述 trim 后空两行；grammar 加语法段。
+        assert_eq!(custom_description(&json!({})), CUSTOM_INPUT_NOTE);
+        assert_eq!(
+            custom_description(&json!({"description": "  run it  "})),
+            format!("run it\n\n{CUSTOM_INPUT_NOTE}")
+        );
+        assert_eq!(
+            custom_description(&json!({"description": "   "})),
+            CUSTOM_INPUT_NOTE
+        );
+        assert_eq!(
+            custom_description(
+                &json!({"format": {"type": "grammar", "definition": "  expr := 1  "}})
+            ),
+            format!("{CUSTOM_INPUT_NOTE}\n\nThe input follows this the grammar:\nexpr := 1")
+        );
+        assert_eq!(
+            custom_description(
+                &json!({"format": {"type": "grammar", "syntax": "lark", "definition": " start: \"a\" "}})
+            ),
+            format!("{CUSTOM_INPUT_NOTE}\n\nThe input follows this lark grammar:\nstart: \"a\"")
+        );
+        // grammar definition 为空 / format 不是 grammar / text format：只有 note。
+        assert_eq!(
+            custom_description(&json!({"format": {"type": "grammar", "definition": "   "}})),
+            CUSTOM_INPUT_NOTE
+        );
+        assert_eq!(
+            custom_description(&json!({"format": {"type": "text", "definition": "x"}})),
+            CUSTOM_INPUT_NOTE
+        );
+        assert_eq!(custom_description(&json!("oops")), CUSTOM_INPUT_NOTE);
+        // chat_function_from_responses：custom 用 custom_schema，不带 strict 也不带传入的 parameters；
+        // 普通工具缺 parameters 默认空对象；有 description/strict 才带。
+        let c = chat_function_from_responses(
+            "exec",
+            &json!({"type": "custom", "parameters": {"x": 1}, "strict": true, "description": "d"}),
+        );
+        assert_eq!(c["type"], json!("function"));
+        assert_eq!(c["function"]["name"], json!("exec"));
+        assert_eq!(c["function"]["parameters"]["required"], json!(["input"]));
+        assert!(c["function"].get("strict").is_none());
+        let f = chat_function_from_responses("f", &json!({"type": "function"}));
+        assert_eq!(
+            f,
+            json!({"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}})
+        );
+        let g = chat_function_from_responses(
+            "g",
+            &json!({"type": "function", "parameters": null, "description": null}),
+        );
+        assert_eq!(g["function"]["parameters"], json!(null));
+        assert_eq!(g["function"]["description"], json!(null));
+        let h = chat_function_from_responses(
+            "h",
+            &json!({"type": "function", "strict": false, "description": ""}),
+        );
+        assert_eq!(h["function"]["strict"], json!(false));
+        assert_eq!(h["function"]["description"], json!(""));
+        let s = chat_function_from_responses("s", &json!("oops"));
+        assert_eq!(
+            s["function"]["parameters"],
+            json!({"type": "object", "properties": {}})
+        );
+    }
+
+    #[test]
+    fn chat_response_format_types_names_and_errors() {
+        assert_eq!(chat_response_format(None), None);
+        assert_eq!(chat_response_format(Some(&json!("x"))), None);
+        assert_eq!(chat_response_format(Some(&json!({}))), None);
+        assert_eq!(chat_response_format(Some(&json!({"type": "text"}))), None);
+        assert_eq!(
+            chat_response_format(Some(&json!({"type": "json_object", "name": "ignored"}))),
+            Some(json!({"type": "json_object"}))
+        );
+        // json_schema：平铺字段。
+        assert_eq!(
+            chat_response_format(Some(
+                &json!({"type": "json_schema", "name": "p", "description": "d", "schema": {"type": "object"}, "strict": true})
+            )),
+            Some(
+                json!({"type": "json_schema", "json_schema": {"name": "p", "description": "d", "schema": {"type": "object"}, "strict": true}})
+            )
+        );
+        // 空名 / null 名 → response；null 描述/严格直接不写；schema null 或缺失 → json_object。
+        assert_eq!(
+            chat_response_format(Some(&json!({"type": "json_schema", "schema": {"a": 1}}))),
+            Some(
+                json!({"type": "json_schema", "json_schema": {"name": "response", "schema": {"a": 1}}})
+            )
+        );
+        assert_eq!(
+            chat_response_format(Some(
+                &json!({"type": "json_schema", "name": null, "description": null, "strict": null, "schema": {"a": 1}})
+            )),
+            Some(
+                json!({"type": "json_schema", "json_schema": {"name": "response", "schema": {"a": 1}}})
+            )
+        );
+        assert_eq!(
+            chat_response_format(Some(
+                &json!({"type": "json_schema", "name": "p", "schema": null})
+            )),
+            Some(json!({"type": "json_object"}))
+        );
+        assert_eq!(
+            chat_response_format(Some(&json!({"type": "json_schema", "name": "p"}))),
+            Some(json!({"type": "json_object"}))
+        );
+        // 嵌套对象覆盖平铺。
+        assert_eq!(
+            chat_response_format(Some(
+                &json!({"type": "json_schema", "name": "outer", "json_schema": {"name": "inner", "schema": {"x": 2}}})
+            )),
+            Some(
+                json!({"type": "json_schema", "json_schema": {"name": "inner", "schema": {"x": 2}}})
+            )
+        );
+        // 类型错：嵌套不是对象/名不是串/描述不是串/严格不是布尔 → None。
+        assert_eq!(
+            chat_response_format(Some(&json!({"type": "json_schema", "json_schema": "x"}))),
+            None
+        );
+        assert_eq!(
+            chat_response_format(Some(
+                &json!({"type": "json_schema", "name": 5, "schema": {}})
+            )),
+            None
+        );
+        assert_eq!(
+            chat_response_format(Some(
+                &json!({"type": "json_schema", "name": "p", "description": 5, "schema": {}})
+            )),
+            None
+        );
+        assert_eq!(
+            chat_response_format(Some(
+                &json!({"type": "json_schema", "name": "p", "strict": "yes", "schema": {}})
+            )),
+            None
+        );
+        // 显式空串名 → response；空串描述保留。
+        assert_eq!(
+            chat_response_format(Some(
+                &json!({"type": "json_schema", "name": "", "description": "", "schema": {}, "strict": false})
+            )),
+            Some(
+                json!({"type": "json_schema", "json_schema": {"name": "response", "description": "", "schema": {}, "strict": false}})
+            )
+        );
+    }
+
+    #[test]
+    fn allowed_tool_names_modes_namespaces_and_filters() {
+        assert_eq!(allowed_tool_names(&json!("allowed_tools")), None);
+        assert_eq!(
+            allowed_tool_names(&json!({"type": "function", "mode": "auto"})),
+            None
+        );
+        // mode 只认 auto / required；缺失、大写、其它 → None。
+        assert_eq!(
+            allowed_tool_names(&json!({"type": "allowed_tools", "tools": []})),
+            None
+        );
+        assert_eq!(
+            allowed_tool_names(&json!({"type": "allowed_tools", "mode": "AUTO", "tools": []})),
+            None
+        );
+        assert_eq!(
+            allowed_tool_names(&json!({"type": "allowed_tools", "mode": "any", "tools": []})),
+            None
+        );
+        let (mode, names) = allowed_tool_names(
+            &json!({"type": "allowed_tools", "mode": "required", "tools": [
+                {"type": "function", "name": "a"},
+                {"type": "custom", "name": "b"},
+                {"type": "function", "name": "c", "namespace": "ns"},
+                {"type": "custom", "name": "d", "namespace": ""},
+                {"type": "function", "name": ""},
+                {"type": "function", "name": 5},
+                {"type": "web_search", "name": "skip"},
+                {"type": "function"},
+                "junk"
+            ]}),
+        )
+        .unwrap();
+        assert_eq!(mode, "required");
+        let mut v: Vec<String> = names.into_iter().collect();
+        v.sort();
+        assert_eq!(v, vec!["a", "b", "d", "ns__c"]);
+        let (mode2, names2) =
+            allowed_tool_names(&json!({"type": "allowed_tools", "mode": "auto", "tools": "oops"}))
+                .unwrap();
+        assert_eq!(mode2, "auto");
+        assert!(names2.is_empty());
+    }
+
+    #[test]
+    fn stream_error_vendor_code_overloaded_and_too_long_edges() {
+        // word：非空、≤128 字节、不含空白；err.code 优先于顶层 type:error 的 code。
+        assert_eq!(
+            stream_error_vendor_code(&json!({}), &json!({"code": "vendor_x"})),
+            Some("vendor_x".to_string())
+        );
+        assert_eq!(
+            stream_error_vendor_code(
+                &json!({"type": "error", "code": "top"}),
+                &json!({"code": "err"})
+            ),
+            Some("err".to_string())
+        );
+        assert_eq!(
+            stream_error_vendor_code(
+                &json!({"type": "error", "code": "top"}),
+                &json!({"code": ""})
+            ),
+            Some("top".to_string())
+        );
+        assert_eq!(
+            stream_error_vendor_code(
+                &json!({"type": "error", "code": "top"}),
+                &json!({"code": 5})
+            ),
+            Some("top".to_string())
+        );
+        assert_eq!(
+            stream_error_vendor_code(&json!({"type": "other", "code": "top"}), &json!({})),
+            None
+        );
+        assert_eq!(
+            stream_error_vendor_code(&json!({"type": "error"}), &json!({})),
+            None
+        );
+        assert_eq!(
+            stream_error_vendor_code(&json!({}), &json!({"code": "has space"})),
+            None
+        );
+        assert_eq!(
+            stream_error_vendor_code(&json!({}), &json!({"code": "tab\tx"})),
+            None
+        );
+        assert_eq!(
+            stream_error_vendor_code(&json!({}), &json!({"code": "a\nb"})),
+            None
+        );
+        assert_eq!(
+            stream_error_vendor_code(&json!({}), &json!({"code": "x".repeat(128)})),
+            Some("x".repeat(128))
+        );
+        assert_eq!(
+            stream_error_vendor_code(&json!({}), &json!({"code": "x".repeat(129)})),
+            None
+        );
+        assert_eq!(
+            stream_error_vendor_code(&json!({}), &json!({"code": "ok_code"})),
+            Some("ok_code".to_string())
+        );
+        // overloaded：529 一律真；其它 5xx 看文字（忽略大小写）；4xx/2xx 假。
+        assert!(responses_error_overloaded(529, ""));
+        assert!(responses_error_overloaded(500, "OVERLOADED now"));
+        assert!(responses_error_overloaded(599, "overloaded"));
+        assert!(!responses_error_overloaded(500, "busy"));
+        assert!(!responses_error_overloaded(429, "overloaded"));
+        assert!(!responses_error_overloaded(503, ""));
+        // too_long：只 4xx 非 429；max_tokens 族与速率词不算；上下文词组算。
+        assert!(responses_error_too_long(
+            400,
+            "This model's maximum context length is 8192"
+        ));
+        assert!(responses_error_too_long(400, "context_length_exceeded"));
+        assert!(responses_error_too_long(422, "prompt is too long"));
+        assert!(responses_error_too_long(
+            400,
+            "Prompt exceeds the maximum context"
+        ));
+        assert!(responses_error_too_long(
+            400,
+            "input token count exceeds the maximum"
+        ));
+        assert!(responses_error_too_long(
+            400,
+            "input token limit is 100 (inferhub.com)"
+        ));
+        assert!(responses_error_too_long(
+            400,
+            "prompt token count of 9 exceeds the limit"
+        ));
+        assert!(responses_error_too_long(
+            400,
+            "input token exceeds the limit"
+        ));
+        assert!(responses_error_too_long(
+            400,
+            "prompt length and input length exceed max"
+        ));
+        assert!(responses_error_too_long(400, "内容太长了"));
+        assert!(responses_error_too_long(400, "上下文字符超了"));
+        assert!(responses_error_too_long(400, "输入超长度"));
+        assert!(!responses_error_too_long(429, "context_length_exceeded"));
+        assert!(!responses_error_too_long(500, "context_length_exceeded"));
+        assert!(!responses_error_too_long(400, "max_tokens is too large"));
+        assert!(!responses_error_too_long(400, "max_output_tokens too big"));
+        assert!(!responses_error_too_long(400, "rate limit exceeded"));
+        assert!(!responses_error_too_long(
+            400,
+            "Too many tokens, please wait"
+        ));
+        assert!(!responses_error_too_long(400, "throttled"));
+        assert!(!responses_error_too_long(400, "TPM quota"));
+        assert!(!responses_error_too_long(400, "tpd limit"));
+        assert!(!responses_error_too_long(400, "频率过快"));
+        assert!(!responses_error_too_long(400, "请稍后重试"));
+        assert!(!responses_error_too_long(400, "bad request"));
+        assert!(!responses_error_too_long(
+            400,
+            "prompt length and input length are ok"
+        ));
+        // code 归类顺序：太长 > 过载 > 429 > 402 > server_error。
+        assert_eq!(
+            responses_error_code(400, "context window full"),
+            "context_length_exceeded"
+        );
+        assert_eq!(
+            responses_error_code(529, "anything"),
+            "server_is_overloaded"
+        );
+        assert_eq!(
+            responses_error_code(503, "overloaded"),
+            "server_is_overloaded"
+        );
+        assert_eq!(
+            responses_error_code(429, "slow down"),
+            "rate_limit_exceeded"
+        );
+        assert_eq!(responses_error_code(402, "no credit"), "insufficient_quota");
+        assert_eq!(responses_error_code(500, "boom"), "server_error");
+        assert_eq!(responses_error_code(400, "bad"), "server_error");
+    }
 }
