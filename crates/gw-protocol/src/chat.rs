@@ -15545,4 +15545,433 @@ mod tests {
             })
         );
     }
+    // ---- §4.401：Pairer 直接 flush/empty_assistant 边角、keyword_type_of/walk_ref_paths/ref_type_inserts 直接边角、std_base64_data_url/odd_base64_holds/b64_class 直接边角 ----
+    #[test]
+    fn pairer_flush_helpers_and_empty_assistant_direct_edges() {
+        fn tool(id: &str, content: &str) -> Value {
+            json!({"role": "tool", "tool_call_id": id, "content": content})
+        }
+        let note = "[The result of this tool call is unavailable: the turn was interrupted.]";
+
+        // 空现场：flush_tools / flush_pending 都不产生消息也不留残留。
+        let mut p = Pairer::default();
+        p.flush_tools();
+        assert!(p.out.is_empty() && p.tools.is_empty());
+        p.flush_pending();
+        assert!(p.out.is_empty());
+        assert!(p.pending.is_empty() && p.order.is_empty());
+        assert!(p.answered.is_empty() && p.tools.is_empty() && p.held.is_empty());
+
+        // flush_tools：按 order 里的调用下标排序；不在表里的 id 当 0；同键保持原相对顺序（稳定排序）。
+        let mut p = Pairer::default();
+        p.order.insert("c".to_string(), 2);
+        p.order.insert("a".to_string(), 1);
+        p.tools = vec![
+            tool("c", "3"),
+            tool("u1", "0"),
+            tool("a", "2"),
+            tool("u2", "0b"),
+        ];
+        p.flush_tools();
+        let ids: Vec<&str> = p
+            .out
+            .iter()
+            .map(|m| m["tool_call_id"].as_str().unwrap_or("?"))
+            .collect();
+        assert_eq!(ids, vec!["u1", "u2", "a", "c"], "{:?}", p.out);
+        assert!(p.tools.is_empty());
+
+        // flush_pending：先排回答，再给未回答的补说明（answered=true 的不补），清空表，最后原序接上暂存的角色。
+        let mut p = Pairer {
+            pending: vec!["a".to_string(), "b".to_string(), "c".to_string()],
+            ..Pairer::default()
+        };
+        p.order.insert("b".to_string(), 0);
+        p.answered.insert("a".to_string(), true);
+        p.answered.insert("b".to_string(), true);
+        p.tools = vec![tool("b", "two")];
+        p.held = vec![
+            json!({"role": "system", "content": "s1"}),
+            json!({"role": "developer", "content": "d1"}),
+        ];
+        p.flush_pending();
+        assert_eq!(
+            p.out,
+            vec![
+                tool("b", "two"),
+                json!({"role": "tool", "tool_call_id": "c", "content": note}),
+                json!({"role": "system", "content": "s1"}),
+                json!({"role": "developer", "content": "d1"}),
+            ]
+        );
+        assert!(p.pending.is_empty() && p.order.is_empty());
+        assert!(p.answered.is_empty() && p.tools.is_empty() && p.held.is_empty());
+
+        // empty_assistant 直接分支：非空 reasoning 不算空；非数组 tool_calls 当没有调用；
+        // content 非字符串（缺失/null/数组）算空；空白字符串算空；有非空白文字不算空。
+        assert!(!empty_assistant(
+            &json!({"role": "assistant", "reasoning_content": "x"})
+        ));
+        assert!(empty_assistant(
+            &json!({"role": "assistant", "content": "  "})
+        ));
+        assert!(empty_assistant(&json!({"role": "assistant"})));
+        assert!(empty_assistant(
+            &json!({"role": "assistant", "content": null})
+        ));
+        assert!(empty_assistant(
+            &json!({"role": "assistant", "content": [{"type": "text", "text": "x"}]})
+        ));
+        assert!(!empty_assistant(
+            &json!({"role": "assistant", "content": " x "})
+        ));
+        assert!(empty_assistant(&json!({
+            "role": "assistant", "content": " \n",
+            "reasoning_content": "  ", "tool_calls": {"id": "not-array"}
+        })));
+        assert!(!empty_assistant(&json!({
+            "role": "assistant", "content": " ",
+            "tool_calls": [{"id": "c1"}]
+        })));
+
+        // run：待回答期间空白 assistant（无调用、content 空白）被跳过，不打断待回答的调用。
+        let out = Pairer::default().run(
+            json!([
+                {"role": "assistant", "content": "ok", "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{}"}}
+                ]},
+                {"role": "assistant", "content": "   "},
+                {"role": "assistant", "reasoning_content": " ", "content": null},
+                {"role": "tool", "tool_call_id": "c1", "content": "one"}
+            ])
+            .as_array()
+            .unwrap()
+            .clone(),
+        );
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert_eq!(out[0]["role"], json!("assistant"));
+        assert_eq!(out[1], tool("c1", "one"));
+
+        // run：非字符串 id 与空串 id 都折成空串；同一 assistant 里重复 id 让 order 记后一个下标，
+        // 第一条回答（tool_call_id 非字符串也折成空串）被收下，第二条同 id 回答按已回答跳过。
+        let out = Pairer::default().run(
+            json!([
+                {"role": "assistant", "content": "x", "tool_calls": [{"id": 7}, {"id": ""}]},
+                {"role": "tool", "tool_call_id": 8, "content": "num"},
+                {"role": "tool", "tool_call_id": "", "content": "dup"}
+            ])
+            .as_array()
+            .unwrap()
+            .clone(),
+        );
+        assert_eq!(out.len(), 2, "{out:?}");
+        // 收下的是原消息，tool_call_id 字段保持原值（非字符串 8）。
+        assert_eq!(
+            out[1],
+            json!({"role": "tool", "tool_call_id": 8, "content": "num"})
+        );
+
+        // run：带空 id 调用的 assistant 后没有回答：收尾补的说明用空串 tool_call_id；
+        // 非数组 tool_calls 的 assistant 当无调用直接接上；待回答为空时 developer 不进暂存。
+        let out = Pairer::default().run(
+            json!([
+                {"role": "developer", "content": "d0"},
+                {"role": "assistant", "content": "x", "tool_calls": [{"id": 9}]},
+                {"role": "assistant", "content": "next", "tool_calls": {"id": "c9"}}
+            ])
+            .as_array()
+            .unwrap()
+            .clone(),
+        );
+        assert_eq!(out.len(), 4, "{out:?}");
+        assert_eq!(out[0], json!({"role": "developer", "content": "d0"}));
+        assert_eq!(out[1]["role"], json!("assistant"));
+        assert_eq!(
+            out[2],
+            json!({"role": "tool", "tool_call_id": "", "content": note})
+        );
+        assert_eq!(
+            out[3],
+            json!({"role": "assistant", "content": "next", "tool_calls": {"id": "c9"}})
+        );
+    }
+
+    #[test]
+    fn keyword_type_of_walk_ref_paths_and_ref_type_inserts_direct_edges() {
+        // keyword_type_of：非对象一律 None；同一对象里 object > array > string > number 依次优先；
+        // 键存在即算（值哪怕是 null/false）。
+        assert_eq!(keyword_type_of(&json!("x")), None);
+        assert_eq!(keyword_type_of(&Value::Null), None);
+        assert_eq!(keyword_type_of(&json!({})), None);
+        assert_eq!(keyword_type_of(&json!({"title": "t", "x-custom": 1})), None);
+        assert_eq!(
+            keyword_type_of(&json!({"minimum": 1, "minLength": 1})),
+            Some("string")
+        );
+        assert_eq!(
+            keyword_type_of(&json!({"minLength": 1, "items": []})),
+            Some("array")
+        );
+        assert_eq!(
+            keyword_type_of(&json!({"items": [], "required": []})),
+            Some("object")
+        );
+        assert_eq!(
+            keyword_type_of(&json!({"properties": null})),
+            Some("object")
+        );
+        assert_eq!(
+            keyword_type_of(&json!({"uniqueItems": false})),
+            Some("array")
+        );
+        assert_eq!(keyword_type_of(&json!({"multipleOf": 2})), Some("number"));
+        assert_eq!(keyword_type_of(&json!({"format": "email"})), Some("string"));
+
+        let mut expect: Vec<(&str, &str)> = Vec::new();
+        for k in [
+            "properties",
+            "required",
+            "additionalProperties",
+            "patternProperties",
+            "minProperties",
+            "maxProperties",
+            "propertyNames",
+            "dependentRequired",
+            "dependentSchemas",
+            "unevaluatedProperties",
+        ] {
+            expect.push((k, "object"));
+        }
+        for k in [
+            "items",
+            "prefixItems",
+            "minItems",
+            "maxItems",
+            "uniqueItems",
+            "contains",
+            "unevaluatedItems",
+        ] {
+            expect.push((k, "array"));
+        }
+        for k in [
+            "minLength",
+            "maxLength",
+            "pattern",
+            "format",
+            "contentEncoding",
+            "contentMediaType",
+        ] {
+            expect.push((k, "string"));
+        }
+        for k in [
+            "minimum",
+            "maximum",
+            "exclusiveMinimum",
+            "exclusiveMaximum",
+            "multipleOf",
+        ] {
+            expect.push((k, "number"));
+        }
+        for (k, want) in expect {
+            let mut m = serde_json::Map::new();
+            m.insert(k.to_string(), Value::Null);
+            let v = Value::Object(m);
+            assert_eq!(keyword_type_of(&v), Some(want), "{k}");
+        }
+
+        // walk_ref_paths：跟着 SUBSCHEMA_MAP_KEYS / SUBSCHEMA_KEYS 递归，数组按下标走；
+        // 非字符串 $ref 不算；不在键表里的键（x-extra）不进入。
+        let doc = json!({
+            "$ref": "#",
+            "x-extra": {"$ref": "#/x-extra"},
+            "properties": {
+                "p": {"$ref": "#/$defs/a"},
+                "bad": "not-a-schema"
+            },
+            "patternProperties": {
+                "^x": {"items": {"$ref": "#/p1"}}
+            },
+            "$defs": {
+                "a": {"type": "string"},
+                "b": {"oneOf": [
+                    {"$ref": "#/$defs/a"},
+                    {"not": {"$ref": "#/nope"}}
+                ]}
+            },
+            "definitions": {"d": {"$ref": 5}},
+            "dependentSchemas": {"k": {"allOf": [{"$ref": "#/z"}]}},
+            "items": [
+                {"$ref": "#/arr0"},
+                {"prefixItems": [{"$ref": "#/pre1"}]}
+            ],
+            "additionalItems": {"$ref": "#/ai"},
+            "additionalProperties": false,
+            "contentSchema": {"$ref": "#/cs"},
+            "unevaluatedItems": {"$ref": "#/ui"},
+            "unevaluatedProperties": {"$ref": "#/up"},
+            "contains": {"$ref": "#/co"},
+            "propertyNames": {"$ref": "#/pn"},
+            "not": {"type": "number"},
+            "if": {"$ref": "#/if"},
+            "then": {"$ref": "#/th"},
+            "else": {"$ref": "#/el"},
+            "anyOf": [{"$ref": "#/any0"}],
+            "oneOf": [{"$ref": "#/one0"}],
+            "allOf": [{"$ref": "#/all0"}]
+        });
+        let mut got: Vec<String> = Vec::new();
+        let mut paths: Vec<Vec<String>> = Vec::new();
+        walk_ref_paths(&doc, &mut Vec::new(), &mut paths);
+        for p in &paths {
+            got.push(p.join("/"));
+        }
+        let mut want: Vec<&str> = vec![
+            "",
+            "properties/p",
+            "patternProperties/^x/items",
+            "$defs/b/oneOf/0",
+            "$defs/b/oneOf/1/not",
+            "dependentSchemas/k/allOf/0",
+            "items/0",
+            "items/1/prefixItems/0",
+            "additionalItems",
+            "contentSchema",
+            "unevaluatedItems",
+            "unevaluatedProperties",
+            "contains",
+            "propertyNames",
+            "if",
+            "then",
+            "else",
+            "anyOf/0",
+            "oneOf/0",
+            "allOf/0",
+        ];
+        want.sort();
+        got.sort();
+        assert_eq!(got, want);
+
+        // ref_type_inserts：同一目标只留第一条算出来的记录；沿 $ref 链落到末端；
+        // anyOf 目标、已有 type 的目标、链断掉的、外部引用全部跳过。
+        let root = json!({
+            "$defs": {
+                "s": {"enum": ["a"]},
+                "any": {"anyOf": [{"type": "string"}]},
+                "n": {"type": "integer"},
+                "chain": {"$ref": "#/$defs/s"}
+            },
+            "properties": {
+                "r1": {"$ref": "#/$defs/s"},
+                "r2": {"$ref": "#/$defs/chain"},
+                "r3": {"$ref": "#/$defs/any"},
+                "r4": {"$ref": "#/$defs/n"},
+                "r5": {"$ref": "#/missing"},
+                "r6": {"$ref": "https://example.com/s"}
+            }
+        });
+        let ins = ref_type_inserts(&root);
+        assert_eq!(ins.len(), 1, "{ins:?}");
+        assert_eq!(ins[0].0, vec!["$defs".to_string(), "s".to_string()]);
+        assert_eq!(ins[0].1, json!("string"));
+
+        // 常量布尔目标补 boolean；只有 properties 的目标补 object；$ref 非字符串不写记录。
+        let const_root = json!({
+            "properties": {
+                "x": {"$ref": "#/$defs/e"},
+                "y": {"$ref": "#/$defs/o"},
+                "z": {"$ref": 5},
+                "w": {"$ref": "#/$defs/e"}
+            },
+            "$defs": {
+                "e": {"const": true},
+                "o": {"properties": {"a": {}}}
+            }
+        });
+        let ins = ref_type_inserts(&const_root);
+        assert_eq!(ins.len(), 2, "{ins:?}");
+        assert_eq!(ins[0].0, vec!["$defs".to_string(), "e".to_string()]);
+        assert_eq!(ins[0].1, json!("boolean"));
+        assert_eq!(ins[1].0, vec!["$defs".to_string(), "o".to_string()]);
+        assert_eq!(ins[1].1, json!("object"));
+    }
+
+    #[test]
+    fn std_base64_data_url_and_odd_base64_backscan_direct_edges() {
+        // b64_class：标准字母与 '=' 为 1，URL 安全独有的 - / _ 为 2，其余 0。
+        for &b in b"AZaz09+/=" {
+            assert_eq!(b64_class(b), 1, "{}", b as char);
+        }
+        for &b in b"-_" {
+            assert_eq!(b64_class(b), 2, "{}", b as char);
+        }
+        for &b in b"!@ .$?,~*\"'\\\n\t\x7f\x80" {
+            assert_eq!(b64_class(b), 0, "{:?}", b as char);
+        }
+
+        // odd_base64_holds：只看末尾连续的 base64 字符；≥ 64 且（含 -/_ 或长度不是 4 的倍数）。
+        let a63 = "A".repeat(63);
+        let a64 = "A".repeat(64);
+        let a65 = "A".repeat(65);
+        let u63 = "-".repeat(63);
+        let u64 = "-".repeat(64);
+        let s64 = "A".repeat(64);
+        assert!(!odd_base64_holds(b""));
+        assert!(!odd_base64_holds(a63.as_bytes()));
+        assert!(!odd_base64_holds(a64.as_bytes()));
+        assert!(odd_base64_holds(a65.as_bytes()));
+        assert!(!odd_base64_holds(u63.as_bytes()));
+        assert!(odd_base64_holds(u64.as_bytes()));
+        assert!(odd_base64_holds(format!("{a63}-").as_bytes()));
+        assert!(odd_base64_holds(format!("!{u64}").as_bytes()));
+        assert!(!odd_base64_holds(format!("{u64}!").as_bytes()));
+        assert!(odd_base64_holds(format!("{a64}x").as_bytes()));
+        // 末尾 '=' 属标准类 1：63 个 A 加一个 = 共 64 且无奇数类 → 不算；再多一个 = 才是 65。
+        assert!(!odd_base64_holds(format!("{a63}=").as_bytes()));
+        assert!(odd_base64_holds(format!("{a64}=").as_bytes()));
+        // 标准 65 字符（无奇数类、长度不是 4 的倍数）算；64 个标准字符不算。
+        assert!(!odd_base64_holds(s64.as_bytes()));
+        assert!(!odd_base64_holds(format!("{}=", "A".repeat(63)).as_bytes()));
+
+        // std_base64_data_url：只认 data:...;base64,<b64> 且需要改写的；已经是标准带 padding 的返回 None。
+        let want_u = format!("data:image/png;base64,{}", std_base64(&u64).unwrap());
+        assert_eq!(
+            std_base64_data_url(&format!("data:image/png;base64,{u64}")),
+            Some(want_u.clone())
+        );
+        assert_eq!(
+            std_base64_data_url(&format!("data:image/png;base64,{u63}-")),
+            Some(want_u.clone())
+        );
+        assert_eq!(
+            std_base64_data_url(&format!("data:;base64,{u64}")),
+            Some(format!("data:;base64,{}", std_base64(&u64).unwrap()))
+        );
+        assert_eq!(
+            std_base64_data_url(&format!("data:image/svg+xml;charset=utf-8;base64,{u64}")),
+            Some(format!(
+                "data:image/svg+xml;charset=utf-8;base64,{}",
+                std_base64(&u64).unwrap()
+            ))
+        );
+        // 标准字母表但长度 65：解出 48 字节再重写成 64 个标准字符（末尾 6 位丢掉）。
+        let a64new = std_base64(&a65).unwrap();
+        assert_eq!(a64new.len(), 64);
+        assert_eq!(
+            std_base64_data_url(&format!("data:text/plain;base64,{a65}")),
+            Some(format!("data:text/plain;base64,{a64new}"))
+        );
+        for url in [
+            "https://example.com/a.png".to_string(),
+            "data:image/png,abc".to_string(),
+            format!("DATA:image/png;base64,{u64}"),
+            format!("data:image/png;base64{u64}"),
+            format!("data:image/png;base64,{u63}"),
+            format!("data:image/png;base64,{a64}"),
+            format!("data:image/png;base64,+{u63}"),
+            "data:image/png;base64,".to_string(),
+            format!("data:image/png;base64,{u64}!\\n"),
+        ] {
+            assert_eq!(std_base64_data_url(&url), None, "{url}");
+        }
+    }
 }
