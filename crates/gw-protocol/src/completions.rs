@@ -400,6 +400,12 @@ fn ollama_messages(list: &[Value]) -> Result<Vec<Value>, String> {
                         open.clear();
                         let mut arr: Vec<Value> = Vec::with_capacity(calls.len());
                         for (j, tc) in calls.iter().enumerate() {
+                            // §4.387：非对象项（字符串/数字/null/数组/布尔）跳过——上游 Go 里
+                            // map 断言失败后各字段取其零值，会发出一条第 0 位重复 id 的
+                            // 空名调用；这里直接不产出。
+                            if !tc.is_object() {
+                                continue;
+                            }
                             // Ollama 0.12 之前的调用没有 id，补一个稳定的
                             let id = match tc.get("id").and_then(Value::as_str) {
                                 Some(s) if !s.is_empty() => s.to_string(),
@@ -1906,5 +1912,479 @@ mod tests {
         assert!(first.get("prompt_eval_count").is_none(), "{first}");
         assert!(last.get("prompt_eval_count").is_some(), "{last}");
         assert!(last["prompt_eval_count"].is_null(), "{last}");
+    }
+
+    // ---- §4.387：completions.rs 三个纯测试：ollama_call_args_obj 合法非对象 JSON / ollama_tool_calls 非对象项边界；ollama_response_from_chat generate 丢弃 tool_calls 与 usage 计数、ollama_stream_frames 自定义键与 null 保留；legacy request_to_chat 白名单 null/怪类型照抄、stream 非 bool、model 非串，response_from_chat / CompletionsStreamEncoder 非数组 choices 与非对象 delta，ollama_request_to_chat options 任意非 null 类型照抄、num_predict 浮点截断/负数/超大饱和、format 大小写与 tools 不校验 ----
+
+    #[test]
+    fn ollama_call_args_obj_non_object_json_and_tool_calls_shape_edges() {
+        // 合法 JSON 字符串照原样换成 JSON 值：非对象标量与数组也收（null 串变 null，不再回落 {}）。
+        for (raw, want) in [
+            ("12", json!(12)),
+            ("-3.5", json!(-3.5)),
+            ("true", json!(true)),
+            ("false", json!(false)),
+            ("null", Value::Null),
+            ("\"x\"", json!("x")),
+            ("[1,2]", json!([1, 2])),
+            ("  {\"a\":1}  ", json!({"a": 1})),
+        ] {
+            assert_eq!(ollama_call_args_obj(Some(&json!(raw))), want, "{raw}");
+        }
+        // 空白串 / 缺失 / null 都成 {}；坏 JSON 串包成字符串（trim 后）；非字符串原样 clone。
+        for v in [None, Some(json!(null)), Some(json!("")), Some(json!("   "))] {
+            assert_eq!(ollama_call_args_obj(v.as_ref()), json!({}), "{v:?}");
+        }
+        assert_eq!(
+            ollama_call_args_obj(Some(&json!("  not json  "))),
+            json!("not json")
+        );
+        assert_eq!(ollama_call_args_obj(Some(&json!("{bad"))), json!("{bad"));
+        assert_eq!(ollama_call_args_obj(Some(&json!(5))), json!(5));
+        assert_eq!(ollama_call_args_obj(Some(&json!(false))), json!(false));
+        assert_eq!(ollama_call_args_obj(Some(&json!([1]))), json!([1]));
+        assert_eq!(
+            ollama_call_args_obj(Some(&json!({"k": "v"}))),
+            json!({"k": "v"})
+        );
+
+        // ollama_tool_calls：非数组一律空。
+        for bad in [None, Some(json!("x")), Some(json!({})), Some(json!(7))] {
+            assert!(ollama_tool_calls(bad.as_ref()).is_empty(), "{bad:?}");
+        }
+        // 非对象项 / function 非对象 / name 缺失或非串或空串都跳过且仍占原下标；
+        // 合法项在 function.arguments 里用 ollama_call_args_obj（非对象 JSON 串原样）。
+        let calls = json!([
+            "junk",
+            7,
+            null,
+            {"function": "x"},
+            {"function": {"name": 7}},
+            {"function": {"name": ""}},
+            {"id": "", "function": {"name": "num", "arguments": "12"}},
+            {"id": 7, "function": {"name": "nil", "arguments": "null"}},
+            {"id": "c", "function": {"name": "arr", "arguments": "[1,2]"}},
+            {"function": {"name": "obj", "arguments": {"a": 1}}},
+            {"function": {"name": "none", "arguments": null}}
+        ]);
+        let out = ollama_tool_calls(Some(&calls));
+        assert_eq!(out.len(), 5, "{out:?}");
+        assert_eq!(
+            out[0],
+            json!({"id": "call_6", "function": {"index": 6, "name": "num", "arguments": 12}})
+        );
+        assert_eq!(
+            out[1],
+            json!({"id": "call_7", "function": {"index": 7, "name": "nil", "arguments": null}})
+        );
+        assert_eq!(
+            out[2],
+            json!({"id": "c", "function": {"index": 8, "name": "arr", "arguments": [1, 2]}})
+        );
+        assert_eq!(
+            out[3],
+            json!({"id": "call_9", "function": {"index": 9, "name": "obj", "arguments": {"a": 1}}})
+        );
+        assert_eq!(
+            out[4],
+            json!({"id": "call_10", "function": {"index": 10, "name": "none", "arguments": {}}})
+        );
+    }
+
+    #[test]
+    fn ollama_response_generate_drops_tool_calls_and_stream_frames_extra_key_edges() {
+        // generate=true 时即使有 tool_calls 也不写 message/tool_calls，只出 response/thinking。
+        let chat = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "done",
+                    "reasoning_content": "why",
+                    "tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": "{}"}}]
+                },
+                "finish_reason": "length"
+            }],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0}
+        });
+        let gen = ollama_response_from_chat(&chat, "m", "t", true);
+        assert_eq!(gen["response"], "done");
+        assert_eq!(gen["thinking"], "why");
+        assert_eq!(gen["done_reason"], "length");
+        assert_eq!(gen["prompt_eval_count"], 0);
+        assert_eq!(gen["eval_count"], 0);
+        assert!(gen.get("message").is_none(), "{gen}");
+        assert!(gen.get("tool_calls").is_none(), "{gen}");
+        // 非 generate：tool_calls 照旧在 message 里。
+        let chat_side = ollama_response_from_chat(&chat, "m", "t", false);
+        assert_eq!(chat_side["message"]["tool_calls"][0]["id"], "c1");
+        // usage 空对象/负整数：{} 不写计数，负整数照写。
+        let empty_usage = ollama_response_from_chat(
+            &json!({"choices": [{"message": {"content": "x"}}], "usage": {}}),
+            "m",
+            "t",
+            false,
+        );
+        assert!(empty_usage.get("prompt_eval_count").is_none());
+        assert!(empty_usage.get("eval_count").is_none());
+        let neg = ollama_response_from_chat(
+            &json!({"choices": [{"message": {"content": "x"}}],
+                "usage": {"prompt_tokens": -3, "completion_tokens": 0}}),
+            "m",
+            "t",
+            false,
+        );
+        assert_eq!(neg["prompt_eval_count"], -3);
+        assert_eq!(neg["eval_count"], 0);
+        // choices 非数组 / 首项非对象 / message 非对象：都按无 message 处理，空内容 stop。
+        for odd in [
+            json!({"choices": {"0": {"message": {"content": "x"}}}}),
+            json!({"choices": 7}),
+            json!({"choices": [7]}),
+            json!({"choices": [{"message": 7}]}),
+            json!({"choices": [{"message": "hi"}]}),
+        ] {
+            let o = ollama_response_from_chat(&odd, "m", "t", false);
+            assert_eq!(
+                o["message"],
+                json!({"role": "assistant", "content": ""}),
+                "{odd}"
+            );
+            assert_eq!(o["done_reason"], "stop", "{odd}");
+            assert!(o["message"].get("tool_calls").is_none(), "{odd}");
+        }
+
+        // ollama_stream_frames：first 保留自定义键（thinking/tool_calls/自定义字段），
+        // 覆盖 done 为 false 并删掉 done_reason/prompt_eval_count/eval_count（含 null）；
+        // last 只带固定键：model/created_at/done/done_reason/message 或 response/两个计数。
+        let reply = json!({
+            "model": null,
+            "created_at": null,
+            "message": {"role": "assistant", "content": "hi"},
+            "thinking": "why",
+            "tool_calls": [{"id": "c1"}],
+            "custom": [1, 2],
+            "done": true,
+            "done_reason": null,
+            "prompt_eval_count": null,
+            "eval_count": 0
+        });
+        let frames = ollama_stream_frames(&reply);
+        let text = String::from_utf8(frames.to_vec()).unwrap();
+        assert!(text.ends_with('\n'), "{text}");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        let first: Value = serde_json::from_str(lines[0]).unwrap();
+        let last: Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(first["done"], false);
+        assert_eq!(first["thinking"], "why");
+        assert_eq!(first["tool_calls"], json!([{"id": "c1"}]));
+        assert_eq!(first["custom"], json!([1, 2]));
+        assert_eq!(first["model"], Value::Null);
+        assert!(first.get("done_reason").is_none(), "{first}");
+        assert!(first.get("prompt_eval_count").is_none(), "{first}");
+        assert!(first.get("eval_count").is_none(), "{first}");
+        let last_obj = last.as_object().unwrap();
+        assert_eq!(last_obj.len(), 7, "{last}");
+        for k in [
+            "model",
+            "created_at",
+            "done",
+            "done_reason",
+            "message",
+            "prompt_eval_count",
+            "eval_count",
+        ] {
+            assert!(last_obj.contains_key(k), "{k}: {last}");
+        }
+        assert!(last["model"].is_null(), "{last}");
+        assert!(last["created_at"].is_null(), "{last}");
+        assert!(last["done_reason"].is_null(), "{last}");
+        assert!(last["prompt_eval_count"].is_null(), "{last}");
+        assert_eq!(last["eval_count"], 0);
+        assert_eq!(last["message"], json!({"role": "assistant", "content": ""}));
+        assert!(last.get("thinking").is_none(), "{last}");
+        assert!(last.get("tool_calls").is_none(), "{last}");
+        // 缺 done_reason/created_at 的 generate 形状：done_reason "stop"、无 created_at、无计数键。
+        let gen_reply =
+            ollama_stream_frames(&json!({"model": "g", "response": "r", "thinking": "t"}));
+        let text = String::from_utf8(gen_reply.to_vec()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let first: Value = serde_json::from_str(lines[0]).unwrap();
+        let last: Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(first["response"], "r");
+        assert_eq!(first["thinking"], "t");
+        assert_eq!(first["done"], false);
+        assert_eq!(last["response"], "");
+        assert_eq!(last["done_reason"], "stop");
+        assert!(last.get("created_at").is_none(), "{last}");
+        assert!(last.get("prompt_eval_count").is_none(), "{last}");
+        assert!(last.get("thinking").is_none(), "{last}");
+        // 非对象回复：false 原样加换行。
+        assert_eq!(ollama_stream_frames(&json!(false)), Bytes::from("false\n"));
+    }
+
+    #[test]
+    fn legacy_request_response_encoder_and_ollama_option_shape_edges() {
+        // legacy request_to_chat：白名单字段值为 null 也照抄（键存在且为 null）；怪类型原样搬。
+        let nulls = request_to_chat(&json!({
+            "max_tokens": null, "temperature": null, "top_p": null, "stop": null,
+            "presence_penalty": null, "frequency_penalty": null, "seed": null, "user": null
+        }))
+        .unwrap();
+        for k in [
+            "max_tokens",
+            "temperature",
+            "top_p",
+            "stop",
+            "presence_penalty",
+            "frequency_penalty",
+            "seed",
+            "user",
+        ] {
+            assert!(nulls.get(k).is_some(), "{k}: {nulls}");
+            assert!(nulls[k].is_null(), "{k}: {nulls}");
+        }
+        let weird = request_to_chat(&json!({
+            "model": 7, "prompt": ["a", "b"], "temperature": "hot", "seed": "x",
+            "stop": {"a": 1}, "user": 7, "stream": 1
+        }))
+        .unwrap();
+        assert_eq!(weird["model"], 7);
+        assert_eq!(weird["messages"][0]["content"], "a");
+        assert_eq!(weird["temperature"], "hot");
+        assert_eq!(weird["seed"], "x");
+        assert_eq!(weird["stop"], json!({"a": 1}));
+        assert_eq!(weird["user"], 7);
+        assert_eq!(weird["stream"], false);
+        for st in [
+            json!(null),
+            json!(0),
+            json!(1),
+            json!([]),
+            json!({}),
+            json!("true"),
+        ] {
+            let c = request_to_chat(&json!({"stream": st})).unwrap();
+            assert_eq!(c["stream"], false, "{st}");
+        }
+        assert_eq!(
+            request_to_chat(&json!({"stream": false})).unwrap()["stream"],
+            false
+        );
+        assert_eq!(
+            request_to_chat(&json!({"prompt": [""]})).unwrap()["messages"][0]["content"],
+            ""
+        );
+        assert_eq!(
+            request_to_chat(&json!({"prompt": [null, "a"]})).unwrap()["messages"][0]["content"],
+            ""
+        );
+        assert_eq!(
+            request_to_chat(&json!({"prompt": ["a", 7]})).unwrap()["messages"][0]["content"],
+            "a"
+        );
+
+        // legacy response_from_chat：choices 非数组 / 首项非对象 / message 非对象；id/created/usage/finish_reason 怪类型照抄。
+        for odd in [
+            json!({"choices": "x"}),
+            json!({"choices": {}}),
+            json!({"choices": null}),
+            json!({"choices": [7]}),
+            json!({"choices": [{"message": "hi"}]}),
+            json!({"choices": [{"message": 7}], "finish_reason": [1]}),
+        ] {
+            let r = response_from_chat(&odd, "m");
+            assert_eq!(r["choices"][0]["text"], "", "{odd}");
+            assert_eq!(r["choices"][0]["finish_reason"], "stop", "{odd}");
+        }
+        let copied = response_from_chat(
+            &json!({
+                "id": 7,
+                "created": "2026-01-01",
+                "usage": [1, 2],
+                "model": 9,
+                "choices": [{"message": {"content": "ok"}, "finish_reason": {"a": 1}}]
+            }),
+            "fb",
+        );
+        assert_eq!(copied["id"], 7);
+        assert_eq!(copied["created"], "2026-01-01");
+        assert_eq!(copied["usage"], json!([1, 2]));
+        assert_eq!(copied["model"], "fb");
+        assert_eq!(copied["choices"][0]["finish_reason"], json!({"a": 1}));
+
+        // CompletionsStreamEncoder：created 怪类型照抄；delta 非对象/非字符串 content 且 finish null 跳过；
+        // finish_reason 对象/数组/布尔照抄；连续两个 finish 帧都发出，[DONE] 后静默。
+        let mut enc = CompletionsStreamEncoder::new("m");
+        let out = run_stream(
+            &mut enc,
+            concat!(
+                "data: {\"created\":\"t\",\"choices\":[{\"delta\":\"x\",\"finish_reason\":null}]}\n\n",
+                "data: {\"created\":7,\"choices\":[{\"delta\":[],\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":[\"a\"]},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":false},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[7]}\n\n",
+                "data: {\"created\":\"t\",\"choices\":[{\"delta\":{\"content\":\"a\"},\"finish_reason\":{\"k\":1}}]}\n\n",
+                "data: {\"created\":7,\"choices\":[{\"delta\":{\"content\":false},\"finish_reason\":true}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":[\"a\"]},\"finish_reason\":[\"done\"]}]}\n\n",
+                "data: [DONE]\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\n"
+            ),
+        );
+        let lines: Vec<&str> = out.lines().filter(|l| !l.is_empty()).collect();
+        assert_eq!(lines.len(), 4, "{out}");
+        let v0: Value = serde_json::from_str(lines[0].strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(v0["created"], "t");
+        assert_eq!(v0["choices"][0]["text"], "a");
+        assert_eq!(v0["choices"][0]["finish_reason"], json!({"k": 1}));
+        let v1: Value = serde_json::from_str(lines[1].strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(v1["created"], 7);
+        assert_eq!(v1["choices"][0]["text"], "");
+        assert_eq!(v1["choices"][0]["finish_reason"], true);
+        let v2: Value = serde_json::from_str(lines[2].strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(v2["created"], 0);
+        assert_eq!(v2["choices"][0]["text"], "");
+        assert_eq!(v2["choices"][0]["finish_reason"], json!(["done"]));
+        assert_eq!(lines[3], "data: [DONE]");
+        assert!(enc.finish().is_empty());
+
+        // ollama_request_to_chat：options 里非 null 的任意类型都照抄（温度字符串、stop 字符串/数字）；
+        // num_predict 仅 as_f64 且 > 0 才写：0.5 截成 0，-1.5 跳过，1e99 饱和成 i64::MAX，布尔跳过。
+        let c = ollama_request_to_chat(
+            &json!({"model": "m", "messages": [], "options": {
+                "temperature": "hot", "top_p": "p", "seed": "s",
+                "presence_penalty": true, "frequency_penalty": [1],
+                "stop": "STOP", "num_predict": 0.5
+            }}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(c["temperature"], "hot");
+        assert_eq!(c["top_p"], "p");
+        assert_eq!(c["seed"], "s");
+        assert_eq!(c["presence_penalty"], true);
+        assert_eq!(c["frequency_penalty"], json!([1]));
+        assert_eq!(c["stop"], "STOP");
+        assert_eq!(c["max_tokens"], 0);
+        let neg_frac = ollama_request_to_chat(
+            &json!({"model": "m", "messages": [], "options": {"stop": 3, "num_predict": -1.5}}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(neg_frac["stop"], 3);
+        assert!(neg_frac.get("max_tokens").is_none(), "{neg_frac}");
+        let huge = ollama_request_to_chat(
+            &json!({"model": "m", "messages": [], "options": {"num_predict": 1e99}}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(huge["max_tokens"], json!(i64::MAX));
+        for np in [json!(true), json!(false)] {
+            let b = ollama_request_to_chat(
+                &json!({"model": "m", "messages": [], "options": {"num_predict": np}}),
+                false,
+            )
+            .unwrap();
+            assert!(b.get("max_tokens").is_none(), "{np}");
+        }
+        // tools 只要求非空数组：元素不校验、原样搬（连字符串元素也搬）。
+        let junk_tools = ollama_request_to_chat(
+            &json!({"model": "m", "messages": [], "tools": ["junk", 7]}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(junk_tools["tools"], json!(["junk", 7]));
+        // think 非空字符串不去空白原样写；format 大小写敏感（"JSON" 报 invalid format），布尔 false 也报。
+        let think =
+            ollama_request_to_chat(&json!({"model": "m", "messages": [], "think": "  "}), false)
+                .unwrap();
+        assert_eq!(think["reasoning_effort"], "  ");
+        for bad in [json!("JSON"), json!("xml "), json!(false), json!(0)] {
+            let err = ollama_request_to_chat(
+                &json!({"model": "m", "messages": [], "format": bad}),
+                false,
+            )
+            .unwrap_err();
+            assert!(err.contains("invalid format"), "{bad}: {err}");
+        }
+        // assistant 的空 tool_calls 数组不清 open（只有非空数组才 clear）：后续 tool 仍能认领前一条调用。
+        let chat = ollama_request_to_chat(
+            &json!({"model": "m", "messages": [
+                {"role": "assistant", "tool_calls": [{"function": {"name": "a"}}]},
+                {"role": "assistant", "content": "plain", "tool_calls": []},
+                {"role": "tool", "tool_name": "a", "content": "r"}
+            ]}),
+            false,
+        )
+        .unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs[2]["tool_call_id"], "call_0_0");
+        // §4.387：非对象 tool_calls 项（字符串/数字/null/数组/布尔）跳过：不产出空名调用、
+        // 不占 open；剩余调用补 id call_<i>_<原下标>，tool 结果仍能按名认领。
+        let junk_mix = ollama_request_to_chat(
+            &json!({"model": "m", "messages": [
+                {"role": "assistant", "tool_calls": [
+                    "junk", 7, null, [1], false,
+                    {"function": {"name": "a", "arguments": "{}"}},
+                    {"id": "", "function": {"name": "b"}}
+                ]},
+                {"role": "tool", "tool_name": "b", "content": "rb"},
+                {"role": "tool", "tool_name": "a", "content": "ra"}
+            ]}),
+            false,
+        )
+        .unwrap();
+        let msgs = junk_mix["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3, "{junk_mix}");
+        let calls = msgs[0]["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 2, "{junk_mix}");
+        assert_eq!(calls[0]["id"], "call_0_5");
+        assert_eq!(calls[0]["function"]["name"], "a");
+        assert_eq!(calls[1]["id"], "call_0_6");
+        assert_eq!(calls[1]["function"]["name"], "b");
+        assert_eq!(msgs[1]["tool_call_id"], "call_0_6");
+        assert_eq!(msgs[2]["tool_call_id"], "call_0_5");
+        // 全是非对象项：tool_calls 数组本身非空，所以仍清空 open 并写一个空 tool_calls 数组，
+        // content 空串变 null。
+        let all_junk = ollama_request_to_chat(
+            &json!({"model": "m", "messages": [
+                {"role": "assistant", "content": "", "tool_calls": ["x", 1, null]},
+                {"role": "tool", "content": "r"}
+            ]}),
+            false,
+        );
+        // open 已清且没有可认领调用，后面裸 tool 报错。
+        let err = all_junk.unwrap_err();
+        assert!(
+            err.contains("messages[1]: a tool result with no tool call before it"),
+            "{err}"
+        );
+        let all_junk = ollama_request_to_chat(
+            &json!({"model": "m", "messages": [
+                {"role": "assistant", "content": "", "tool_calls": ["x", 1, null]}
+            ]}),
+            false,
+        )
+        .unwrap();
+        let m0 = &all_junk["messages"][0];
+        assert_eq!(m0["tool_calls"], json!([]), "{all_junk}");
+        assert!(m0["content"].is_null(), "{all_junk}");
+        // 显式未知 id 不消耗 open；空 id + 空 tool_name 时取 open 第一个。
+        let chat = ollama_request_to_chat(
+            &json!({"model": "m", "messages": [
+                {"role": "assistant", "tool_calls": [
+                    {"function": {"name": "a"}},
+                    {"function": {"name": "b"}}
+                ]},
+                {"role": "tool", "tool_call_id": "nope", "content": "keep"},
+                {"role": "tool", "content": "first"}
+            ]}),
+            false,
+        )
+        .unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3, "{chat}");
+        assert_eq!(msgs[1]["tool_call_id"], "nope");
+        assert_eq!(msgs[2]["tool_call_id"], "call_0_0");
     }
 }
