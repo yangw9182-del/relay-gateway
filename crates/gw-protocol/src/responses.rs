@@ -6278,4 +6278,396 @@ mod tests {
         );
         assert_eq!(responses_error_code(500, "max_tokens"), "server_error");
     }
+
+    // ---- §4.384：ResponsesStreamEncoder 的同一工具换 id/换名、多个 tool_calls 与空数组、同帧思考+正文、finished 与工具输出顺序、只有思考时 finish/error、usage 后续覆盖 ----
+
+    #[test]
+    fn responses_stream_tool_identity_changes_empty_tool_arrays_and_multi_call_shapes() {
+        fn run(events: &str) -> (Vec<(String, Value)>, String) {
+            let mut enc = ResponsesStreamEncoder::new("gpt-5");
+            let mut buf = SseBuffer::new();
+            buf.push(events.as_bytes());
+            let mut all = String::new();
+            while let Some(ev) = buf.next_event() {
+                for b in enc.on_event(ev) {
+                    all.push_str(&String::from_utf8_lossy(&b));
+                }
+            }
+            (collect_sse_events(&all), all)
+        }
+        // 同一 index 第二次带新的非空 id 与新名字：call_id / name 更新，item_id 仍是最初 fc_ 前缀的那个。
+        let e1 = json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "call_a", "function": {"name": "calc", "arguments": "{\"x\":"}}
+        ]}}]})
+        .to_string();
+        let e2 = json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "call_b", "function": {"name": "sum", "arguments": "1}"}}
+        ]}}]})
+        .to_string();
+        let (evs, all) = run(&format!("data: {e1}\n\ndata: {e2}\n\ndata: [DONE]\n\n"));
+        let names: Vec<&str> = evs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "response.created",
+                "response.output_item.added",
+                "response.function_call_arguments.delta",
+                "response.function_call_arguments.delta",
+                "response.function_call_arguments.done",
+                "response.output_item.done",
+                "response.completed",
+            ],
+            "{all}"
+        );
+        let added = &evs[1].1["item"];
+        let item_id = added["id"].as_str().unwrap();
+        assert!(item_id.starts_with("fc_"), "{item_id}");
+        assert_eq!(added["call_id"], "call_a");
+        assert_eq!(added["name"], "calc");
+        for i in [2usize, 3] {
+            assert_eq!(evs[i].1["item_id"].as_str().unwrap(), item_id);
+        }
+        assert_eq!(evs[2].1["delta"], "{\"x\":");
+        assert_eq!(evs[3].1["delta"], "1}");
+        assert_eq!(evs[4].1["arguments"], "{\"x\":1}");
+        let done = &evs[5].1["item"];
+        assert_eq!(done["id"].as_str().unwrap(), item_id);
+        assert_eq!(done["call_id"], "call_b");
+        assert_eq!(done["name"], "sum");
+        assert_eq!(done["arguments"], "{\"x\":1}");
+        assert_eq!(
+            evs[6].1["response"]["output"][0]["id"].as_str().unwrap(),
+            item_id
+        );
+        assert_eq!(evs[6].1["response"]["output"][0]["call_id"], "call_b");
+
+        // 一个 chunk 里多个 tool_calls：先 index 2 再 index 0，第三个没写 index 落到 0 上改
+        // call_id/name（item_id 不变）；close 按 index 升序（0 先于 2），与 added 顺序相反。
+        let multi = json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 2, "id": "c2", "function": {"name": "two", "arguments": "{}"}},
+            {"index": 0, "function": {"name": "zero", "arguments": "{\"z\":0}"}},
+            {"id": "cdef", "function": {"name": "def"}}
+        ]}}]})
+        .to_string();
+        let (evs, all) = run(&format!("data: {multi}\n\ndata: [DONE]\n\n"));
+        let names: Vec<&str> = evs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "response.created",
+                "response.output_item.added",
+                "response.function_call_arguments.delta",
+                "response.output_item.added",
+                "response.function_call_arguments.delta",
+                "response.function_call_arguments.done",
+                "response.output_item.done",
+                "response.function_call_arguments.done",
+                "response.output_item.done",
+                "response.completed",
+            ],
+            "{all}"
+        );
+        assert_eq!(evs[1].1["output_index"], 0);
+        assert_eq!(evs[1].1["item"]["call_id"], "c2");
+        assert_eq!(evs[3].1["output_index"], 1);
+        let zero_added_id = evs[3].1["item"]["id"].as_str().unwrap();
+        assert!(evs[3].1["item"]["call_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("call_"));
+        assert_eq!(evs[3].1["item"]["name"], "zero");
+        // 关闭：index 0 先（output_index 1），index 2 后（output_index 0）。
+        assert_eq!(evs[5].1["output_index"], 1);
+        assert_eq!(evs[6].1["output_index"], 1);
+        let zero_done = &evs[6].1["item"];
+        assert_eq!(zero_done["id"].as_str().unwrap(), zero_added_id);
+        assert_eq!(zero_done["call_id"], "cdef");
+        assert_eq!(zero_done["name"], "def");
+        assert_eq!(zero_done["arguments"], "{\"z\":0}");
+        assert_eq!(evs[7].1["output_index"], 0);
+        assert_eq!(evs[8].1["item"]["name"], "two");
+        assert_eq!(evs[8].1["item"]["call_id"], "c2");
+        let out = evs[9].1["response"]["output"].as_array().unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0]["name"], "def");
+        assert_eq!(out[1]["name"], "two");
+
+        // 空的 tool_calls 数组也会先开 created、把开着的思考项关掉（即使没有任何工具项）。
+        let think = json!({"choices": [{"delta": {"reasoning_content": "why"}}]}).to_string();
+        let empty = json!({"choices": [{"delta": {"tool_calls": []}}]}).to_string();
+        let (evs, all) = run(&format!(
+            "data: {think}\n\ndata: {empty}\n\ndata: [DONE]\n\n"
+        ));
+        let names: Vec<&str> = evs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "response.created",
+                "response.output_item.added",
+                "response.reasoning_summary_part.added",
+                "response.reasoning_summary_text.delta",
+                "response.reasoning_summary_text.done",
+                "response.reasoning_summary_part.done",
+                "response.output_item.done",
+                "response.completed",
+            ],
+            "{all}"
+        );
+        assert_eq!(evs[4].1["text"], "why");
+        let out = evs[7].1["response"]["output"].as_array().unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["type"], "reasoning");
+
+        // 正文开着时来空的 tool_calls：同样没有工具项，但正文项被关掉。
+        let said = json!({"choices": [{"delta": {"content": "hi"}}]}).to_string();
+        let (evs, all) = run(&format!(
+            "data: {said}\n\ndata: {empty}\n\ndata: [DONE]\n\n"
+        ));
+        let names: Vec<&str> = evs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "response.created",
+                "response.output_item.added",
+                "response.content_part.added",
+                "response.output_text.delta",
+                "response.output_text.done",
+                "response.content_part.done",
+                "response.output_item.done",
+                "response.completed",
+            ],
+            "{all}"
+        );
+        assert_eq!(
+            evs[7].1["response"]["output"][0]["content"][0]["text"],
+            "hi"
+        );
+
+        // function 不是对象、name 非字符串、arguments 非字符串 / null：插进表但永远不 added，
+        // 只产出 created 与空 output 的 completed。
+        let odd = json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "function": "x"},
+            {"index": 1, "function": {"name": 5, "arguments": 7}},
+            {"index": 2, "function": {"arguments": null}}
+        ]}}]})
+        .to_string();
+        let (evs, all) = run(&format!("data: {odd}\n\ndata: [DONE]\n\n"));
+        let names: Vec<&str> = evs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["response.created", "response.completed"],
+            "{all}"
+        );
+        assert!(evs[1].1["response"]["output"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn responses_stream_interleaved_reasoning_text_same_delta_and_mixed_output_order() {
+        fn run(events: &str, finish: bool) -> (Vec<(String, Value)>, String) {
+            let mut enc = ResponsesStreamEncoder::new("gpt-5");
+            let mut buf = SseBuffer::new();
+            buf.push(events.as_bytes());
+            let mut all = String::new();
+            while let Some(ev) = buf.next_event() {
+                for b in enc.on_event(ev) {
+                    all.push_str(&String::from_utf8_lossy(&b));
+                }
+            }
+            if finish {
+                for b in enc.finish() {
+                    all.push_str(&String::from_utf8_lossy(&b));
+                }
+            }
+            (collect_sse_events(&all), all)
+        }
+        // 同一个 delta 同时有 reasoning_content 与 content：先思考（开项+delta），再正文时关掉
+        // 思考项、另开 message 项，最后 completed 的 output 是 [reasoning, message]。
+        let both = json!({"choices": [{"delta": {"reasoning_content": "why", "content": "Hi"}}]})
+            .to_string();
+        let (evs, all) = run(&format!("data: {both}\n\ndata: [DONE]\n\n"), false);
+        let names: Vec<&str> = evs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "response.created",
+                "response.output_item.added",
+                "response.reasoning_summary_part.added",
+                "response.reasoning_summary_text.delta",
+                "response.reasoning_summary_text.done",
+                "response.reasoning_summary_part.done",
+                "response.output_item.done",
+                "response.output_item.added",
+                "response.content_part.added",
+                "response.output_text.delta",
+                "response.output_text.done",
+                "response.content_part.done",
+                "response.output_item.done",
+                "response.completed",
+            ],
+            "{all}"
+        );
+        assert_eq!(evs[1].1["output_index"], 0);
+        assert_eq!(evs[1].1["item"]["type"], "reasoning");
+        assert_eq!(evs[7].1["output_index"], 1);
+        assert_eq!(evs[7].1["item"]["type"], "message");
+        let out = evs[13].1["response"]["output"].as_array().unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0]["type"], "reasoning");
+        assert_eq!(out[0]["summary"][0]["text"], "why");
+        assert_eq!(out[1]["type"], "message");
+        assert_eq!(out[1]["content"][0]["text"], "Hi");
+
+        // reasoning → text → tool → reasoning 交错：最终 output 先是 finished（关闭顺序：
+        // 第一段思考 index 0、正文 index 1、最后关闭的第二段思考 index 3），工具项 index 2
+        // 在 close_open_items 里最后追加，所以 output 是 0,1,3,2 而不是按 index 排序。
+        let r1 = json!({"choices": [{"delta": {"reasoning_content": "a"}}]}).to_string();
+        let t1 = json!({"choices": [{"delta": {"content": "b"}}]}).to_string();
+        let tool = json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "call_t", "function": {"name": "f", "arguments": "{}"}}
+        ]}}]})
+        .to_string();
+        let r2 = json!({"choices": [{"delta": {"reasoning_content": "c"}}]}).to_string();
+        let (evs, all) = run(
+            &format!("data: {r1}\n\ndata: {t1}\n\ndata: {tool}\n\ndata: {r2}\n\ndata: [DONE]\n\n"),
+            false,
+        );
+        let (last_name, comp) = evs.last().unwrap();
+        assert_eq!(last_name, "response.completed", "{all}");
+        let out = comp["response"]["output"].as_array().unwrap();
+        assert_eq!(out.len(), 4, "{all}");
+        let kinds: Vec<&str> = out.iter().map(|o| o["type"].as_str().unwrap()).collect();
+        assert_eq!(
+            kinds,
+            vec!["reasoning", "message", "reasoning", "function_call"]
+        );
+        assert_eq!(out[0]["summary"][0]["text"], "a");
+        assert_eq!(out[1]["content"][0]["text"], "b");
+        assert_eq!(out[2]["summary"][0]["text"], "c");
+        assert_eq!(out[3]["name"], "f");
+        // 三个 reasoning/message added 的 output_index 依次是 0、1、2（工具），第三项思考是 3；
+        // 工具 added 在 index 2、第二段思考 added 在 index 3。
+        let added: Vec<&Value> = evs
+            .iter()
+            .filter(|(n, _)| n == "response.output_item.added")
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(added.len(), 4);
+        assert_eq!(added[0]["output_index"], 0);
+        assert_eq!(added[0]["item"]["type"], "reasoning");
+        assert_eq!(added[1]["output_index"], 1);
+        assert_eq!(added[1]["item"]["type"], "message");
+        assert_eq!(added[2]["output_index"], 2);
+        assert_eq!(added[2]["item"]["type"], "function_call");
+        assert_eq!(added[3]["output_index"], 3);
+        assert_eq!(added[3]["item"]["type"], "reasoning");
+        // 最后一段思考的 output_item.done 在 DONE 时先发（output_index 3），工具项在其后（2）。
+        let done: Vec<&Value> = evs
+            .iter()
+            .filter(|(n, _)| n == "response.output_item.done")
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(done.len(), 4);
+        assert_eq!(done[2]["output_index"], 3);
+        assert_eq!(done[2]["item"]["type"], "reasoning");
+        assert_eq!(done[3]["output_index"], 2);
+        assert_eq!(done[3]["item"]["type"], "function_call");
+        assert_eq!(out[2]["id"], done[2]["item"]["id"]);
+        assert_eq!(out[3]["id"], done[3]["item"]["id"]);
+        assert_ne!(out[0]["id"], out[2]["id"]);
+
+        // 只有思考项开着、没有 [DONE]：finish() 关掉它并补 completed（output 只有 reasoning）。
+        let only = json!({"choices": [{"delta": {"reasoning_content": "hmm"}}]}).to_string();
+        let (evs, all) = run(&format!("data: {only}\n\n"), true);
+        let names: Vec<&str> = evs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "response.created",
+                "response.output_item.added",
+                "response.reasoning_summary_part.added",
+                "response.reasoning_summary_text.delta",
+                "response.reasoning_summary_text.done",
+                "response.reasoning_summary_part.done",
+                "response.output_item.done",
+                "response.completed",
+            ],
+            "{all}"
+        );
+        assert_eq!(
+            evs[7].1["response"]["output"][0]["summary"][0]["text"],
+            "hmm"
+        );
+        assert_eq!(evs[7].1["response"]["output"][0]["status"], "completed");
+    }
+
+    #[test]
+    fn responses_failed_after_thinking_only_and_usage_replacement_details() {
+        fn run(events: &str) -> (Vec<(String, Value)>, String) {
+            let mut enc = ResponsesStreamEncoder::new("gpt-5");
+            let mut buf = SseBuffer::new();
+            buf.push(events.as_bytes());
+            let mut all = String::new();
+            while let Some(ev) = buf.next_event() {
+                for b in enc.on_event(ev) {
+                    all.push_str(&String::from_utf8_lossy(&b));
+                }
+            }
+            (collect_sse_events(&all), all)
+        }
+        // 只有思考项时来 error：failed 的 output 带着按 done 关闭的 reasoning 项；
+        // 之前发过的 usage 不会出现在 failed 里；只插了 id 从未 added 的工具不进 output。
+        let ev_usage_think = json!({"usage": {"prompt_tokens": 3}, "choices": [{"delta": {"reasoning_content": "deep"}}]}).to_string();
+        let ev_id_only =
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "only_id"}]}}]})
+                .to_string();
+        let ev_err = json!({"error": {"status": 500, "message": "kaboom"}}).to_string();
+        let (evs, all) = run(&format!(
+            "data: {ev_usage_think}\n\ndata: {ev_id_only}\n\ndata: {ev_err}\n\ndata: [DONE]\n\n"
+        ));
+        let (last_name, failed) = evs.last().unwrap();
+        assert_eq!(last_name, "response.failed", "{all}");
+        assert_eq!(failed["response"]["status"], "failed");
+        assert_eq!(
+            failed["response"]["error"],
+            json!({"code": "server_error", "message": "kaboom"})
+        );
+        assert!(failed["response"].get("usage").is_none(), "{failed}");
+        let out = failed["response"]["output"].as_array().unwrap();
+        assert_eq!(out.len(), 1, "{failed}");
+        assert_eq!(out[0]["type"], "reasoning");
+        assert_eq!(out[0]["summary"][0]["text"], "deep");
+        assert_eq!(out[0]["status"], "completed");
+        // 关闭思考项的三帧在 failed 之前，且只出现一次。
+        let done_count = evs
+            .iter()
+            .filter(|(n, _)| n == "response.reasoning_summary_text.done")
+            .count();
+        assert_eq!(done_count, 1);
+        assert!(evs
+            .iter()
+            .all(|(n, _)| n != "response.function_call_arguments.done"));
+
+        // usage 逐个事件覆盖：对象 → 对象 → 非对象字符串 → 非对象数组（最后生效）。
+        let u1 = json!({"usage": {"prompt_tokens": 1}, "choices": [{"delta": {"content": "a"}}]})
+            .to_string();
+        let u2 = json!({"usage": {"prompt_tokens": 9, "total_tokens": 10}}).to_string();
+        let u3 = json!({"usage": "oops"}).to_string();
+        let u4 = json!({"choices": [{"delta": {"content": "b"}}], "usage": [1, 2]}).to_string();
+        let (evs, all) = run(&format!(
+            "data: {u1}\n\ndata: {u2}\n\ndata: {u3}\n\ndata: {u4}\n\ndata: [DONE]\n\n"
+        ));
+        let (last_name, comp) = evs.last().unwrap();
+        assert_eq!(last_name, "response.completed", "{all}");
+        assert_eq!(comp["response"]["usage"], json!([1, 2]));
+        assert_eq!(comp["response"]["output"][0]["content"][0]["text"], "ab");
+        // usage: null 也照抄为 null。
+        let un = json!({"usage": null, "choices": [{"delta": {"content": "x"}}]}).to_string();
+        let (evs, all) = run(&format!("data: {un}\n\ndata: [DONE]\n\n"));
+        let (last_name, comp) = evs.last().unwrap();
+        assert_eq!(last_name, "response.completed", "{all}");
+        assert_eq!(comp["response"]["usage"], Value::Null);
+    }
 }
