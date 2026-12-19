@@ -52799,6 +52799,142 @@ if let Some(desc) = d.get("description") {
 4. **未移植**：无新项。
 5. **接续候选**：(a) `chat.rs` 读值助手 `chat_delta` / `text_of` / `role_of` / `first_choice` / `resp_model` / `thinking_of` 直接单测；(b) `lift_message_tools` 剩余边界（非数组 tools 键、消息 `tools:[]`、无名托管工具冲突）；(c) `gemini.rs` / `responses.rs` 请求侧边界（多 system、非对象消息、角色映射）；(d) 继续巡查上游 yetone/magpie 新提交。
 
+### 4.366 gemini.rs 七个私有助手直接单测：状态码表与流错误回落、MIME 与思考档位、delta_thinking / parts_text / trim_lead_space、choice 下标、unwrap_function_response / extract_gemini_system / own 键、用量拆分与取数、调用参数与合成 id
+
+#### 4.366.1 本轮范围与依据
+
+§4.340–§4.353 把 gemini.rs 的请求侧与流尾收尾逐个钉在端到端回归上。这一轮转向 `mod tests` 之外那些**只在 `request_to_chat` / `response_from_chat` / 流编码器里被间接踩到、此前没有任何直接断言**的私有助手。它们的边界全靠读实现才看得出来，流一改就可能悄悄漂：
+
+- **`gemini_status_name`（L1594–1609）/ `stream_error_status`（L1614–1623）/ `stream_error_message`（L1627–1637）**：状态码表只映射 400/401/403/404/408/409/413/422/429/499/500/501/502/503/504/529，其余一律 `UNKNOWN`；`stream_error_status` 先读 `status` 再读 `code`，**只认 `as_u64` 且在 400..600 内**（浮点 500.0、字符串 "500"、负数、600 都不认）否则 502；`stream_error_message` 先取非空字符串 `message`，再认 err 本身是字符串，否则 `to_string()`。
+- **`json_mime`（L918–924）/ `thinking_effort`（L939–969）**：`json_mime` 只取 `;` 前一段 trim 后忽略大小写比 `application/json`；`thinking_effort` 只在 `includeThoughts == Some(false)` 时关掉（非布尔值不屏蔽），`thinkingLevel` 必须是字符串才走档位（trim + 小写：none/minimal/low → low、medium → medium、high/xhigh/max/ultra → high，未知继续看 budget），budget 走 `as_u64`：≥16000 high、≥4000 medium、≥1 low；负数 `as_i64` 走 medium；0、浮点、字符串、缺失 → None。
+- **`delta_thinking`（L974–983）/ `parts_text`（L1023–1057）/ `trim_lead_space`（L1070–1072）**：`delta_thinking` 依次取 `reasoning_content` / `reasoning` / `reasoning_text` 第一个非空字符串；`parts_text` 非数组 None，数组里遇非对象/null 行为不同（null 跳、其它类型立即整体 None），thinking 的 `thinking` 可以是字符串或 `{text}` 数组（非字符串项跳）；`trim_lead_space` 只去 `' '`/`'\t'`/`'\r'`/`'\n'`，NBSP 不去。
+- **`chat_choice_index`（L989–1016）**：字符串先 `serde_json::from_str` 再走数字分支（`" 1 "`、`"1.0"`、`"1e2"` 都解；`"01"`、`"true"`、`"\"1\""` 不解）；数字 i64 优先、再 u64→i64、再 f64 要求 ≥0 且 `fract()==0` 且 ≤ i64::MAX；负数与布尔/对象/数组 None。
+- **`unwrap_function_response`（L45–66）/ `extract_gemini_system`（L21–36）/ `gemini_own_key`（L144–155）**：单键 `{output|error: …}` 才拆壳（Null→""、字符串原样、其它 `to_string()`），多键或空对象走整体文本；系统提示可由裸字符串或 parts 数组给出（`thought == Some(true)` 跳、`thought:"true"` 不跳、空串跳、`\n\n` 连接）；own 键恰为 `args`/`response`/`parameters`/`parametersJsonSchema`/`responseSchema`/`responseJsonSchema`/`labels` 七个。
+- **`usage_nested_num`（L1172–1178）/ `usage_cache_split`（L1195–1215）/ `usage_reasoning`（L1217–1224）**：`usage_nested_num` 只认 u64（浮点/负数/字符串都 0）；`usage_cache_split` 先看 `prompt_tokens_details.cached_tokens` / `cache_write_tokens`，`cache_read == 0` 依次补 `prompt_cache_hit_tokens` / `cached_tokens` / `num_cached_tokens`（非零即停），**只有两者都为 0 才**转看 Anthropic 的 `cache_read_input_tokens` / `cache_creation_input_tokens`，`whole = prompt_tokens >= read+write`（缺 0，saturating）；`usage_reasoning` 先看 `completion_tokens_details.reasoning_tokens` 的 u64，否则顶层 `reasoning_tokens`。
+- **`gemini_call_args`（L273–279）/ `GeminiSynthId`（L224–265）**：无 `args` → `"{}"`，对象原样 `to_string()`，其它（null/串/数组/数/布尔）变成 `{"input": <to_string>}` 文本；合成 id 收 `functionCall`/`function_call`/`functionResponse`/`function_response` 的非空字符串 `id`，`next()` 从 `call_g_1` 起跳过已占用。
+- 说明：`snake_to_camel_key` 在 L5577–5584 已有直接断言，`gemini_json_schema` 在 L5883/L5981–5995 有直测，`split_leading_thought` 在 L3151/L3238 直测，`usage_metadata` 在 L4000–4143 有 4 个直测块；**上面列的是真正 0 直接单测的助手**，本轮补齐。
+
+本轮**只加 7 个纯测试**，`gemini.rs` 生产代码一行不改（L1–1837 与 §4.366 发布版本逐字节一致），无相关输入逐字节等价旧路径。
+
+#### 4.366.2 规则表
+
+**测试 1 `gemini_status_name_maps_every_code_and_stream_error_fallbacks`（L6119–6180）**：
+
+| 输入 | 断言 |
+|---|---|
+| `gemini_status_name`：400/413/422 / 401 / 403 / 404 / 408/504 / 409 / 429 / 499 / 500 / 501 / 502/503/529 / 418/200/0/600/999 | `INVALID_ARGUMENT` / `UNAUTHENTICATED` / `PERMISSION_DENIED` / `NOT_FOUND` / `DEADLINE_EXCEEDED` / `ABORTED` / `RESOURCE_EXHAUSTED` / `CANCELLED` / `INTERNAL` / `UNIMPLEMENTED` / `UNAVAILABLE` / `UNKNOWN` |
+| `stream_error_status`：`{"status":500.0,"code":429}` / `{"status":"500","code":401}` | `429` / `401`（浮点与字符串都不算 u64，落到 `code`） |
+| `{"status":399,"code":400}` / `{"status":600,"code":599}` / `{"status":600}` / `{"code":-5}` / `{}` | `400` / `599` / `502` / `502` / `502` |
+| `stream_error_message`：`{message:"m",code:1}` / `{message:""}` / `{message:5}` / `"plain"` / `7` | `"m"` / 整对象文本 `{"message":""}` / `{"message":5}` / `"plain"` / `"7"` |
+
+**测试 2 `json_mime_and_thinking_effort_edge_forms`（L6183–6235）**：
+
+| 输入 | 断言 |
+|---|---|
+| `json_mime`："application/json" / "APPLICATION/JSON; charset=utf-8" / "  application/json  " / "application/json;" | `true` |
+| `json_mime`："" / "application/jsonp" / "text/json" / ";application/json" | `false` |
+| `thinking_effort`：`includeThoughts` 为 `"false"` / `0` / `null` 配 `thinkingLevel:"high"` | 都 `Some("high")`（非布尔不屏蔽；`includeThoughts:false` 单独为 `None`） |
+| `thinkingLevel`：" MAX " / "MEDIUM" / "None" | `high` / `medium` / `low`（trim + 大小写） |
+| `thinkingLevel:7` + budget 5000 / `null` + budget 1 / `"Shigh"` + budget 25000 / `"Shigh"` 无预算 | `medium` / `low` / `high` / `None`（非字符串档位走 budget；未知档位无预算 None） |
+| budget：1 / 3999 / 4000 / 15999 / 16000 / -1 / 0 / 4000.0 / "5000" | `low` / `low` / `medium` / `medium` / `high` / `medium` / `None` / `None` / `None` |
+| `thinkingConfig` 为数组 / `{}` | `None` / `None` |
+
+**测试 3 `delta_thinking_parts_text_and_trim_lead_space_edges`（L6238–6287）**：
+
+| 输入 | 断言 |
+|---|---|
+| `delta_thinking`：`reasoning_content:""` + `reasoning:"r"` / `reasoning_content:7` + `reasoning:null` + `reasoning_text:"t"` / `"a"` + `"b"` / `{}` | `"r"` / `"t"` / `"a"` / `""` |
+| `parts_text`："str" / `null` / `[]` | `None` / `None` / `Some(("",""))` |
+| `[null,{type:"text",text:"a"},null]` / `[{text:"a"},"x"]` / `[{…},5]` | `Some(("a",""))` / `None` / `None`（非对象元素立即整体 None） |
+| thinking 数组 `[{text:"k1"},{text:7},"str",{text:"k2"}]` 配 text `"b"`、`thinking:5`、`text:7`、`type:"image"` | `Some(("b","k1k2"))` |
+| `trim_lead_space`：" \t\r\nx " / "\u{00a0}x" / "" | `"x "` / `"\u{00a0}x"`（NBSP 不去）/ `""` |
+
+**测试 4 `chat_choice_index_strings_floats_and_bounds`（L6290–6316）**：
+
+| 输入 | 断言 |
+|---|---|
+| `None` / 字符串 "0" / " 1 " / "1.0" / "1e2" | `None` / `"0"` / `"1"` / `"1"` / `"100"` |
+| 字符串 "abc" / "01" / "true" / "\"1\"" / "-1" / "1.5" / "1e20" | 全 `None` |
+| 数字 0 / 2.0 / -0.0 / i64::MAX | `"0"` / `"2"` / `"0"` / `Some(i64::MAX)` |
+| 数字 -1 / 1.5 / 1e30 / u64::MAX / true / `[0]` / `{"0":0}` | 全 `None` |
+
+**测试 5 `unwrap_function_response_extract_system_and_own_key_edges`（L6319–6380）**：
+
+| 输入 | 断言 |
+|---|---|
+| `unwrap_function_response`：`{output:["a",1]}` / `{error:7}` / `{output:true}` / `{output:null}` / `{error:null}` / `{}` | `["a",1]` / `"7"` / `"true"` / `""` / `""` / `"{}"` |
+| `null` / `5` / `true` / `{a:1}` / `{output:"x",extra:1}` | `""` / `"5"` / `"true"` / `{"a":1}` / 整对象文本（含 `"output":"x"` 与 `"extra":1`） |
+| `extract_gemini_system`："hi" / "  " / "" / `["a"]` / `{parts:"oops"}` / `{contents:[]}` / 42 | `Some("hi")` / `Some("  ")` / `None` / `None` / `None` / `None` / `None` |
+| parts `[{text:a},{thought:true,text:skip},{thought:"true",text:b},{text:5},{text:""},{text:c}]` | `Some("a\n\nb\n\nc")` |
+| `gemini_own_key` 七个 true：args / response / parameters / parametersJsonSchema / responseSchema / responseJsonSchema / labels；false：Args / arg / parametersJSONSchema / description / "" / responses | 如列 |
+
+**测试 6 `usage_cache_split_reasoning_and_nested_num_edges`（L6383–6479）**：
+
+| 输入 | 断言 |
+|---|---|
+| `usage_nested_num`：`{a:{b:5}}` / `{a:5}` / `{a:{b:-1}}` / `{a:{b:5.0}}` / `{a:{b:"5"}}` / `null` | `5` / `0` / `0` / `0` / `0` / `0` |
+| `usage_cache_split`：`{}` / details cached 10 + write 3 + prompt 20 | `(0,0,true)` / `(10,3,true)` |
+| details 只写 3 + `prompt_cache_hit_tokens:7` / `prompt_cache_hit_tokens:0` + `cached_tokens:30` | `(7,3,true)` / `(30,0,true)` |
+| Anthropic `prompt_tokens:5` + read 100 + write 20 / `prompt_tokens:120` 同 | `(100,20,false)` / `(100,20,true)`（`whole` 阈值相等即为真） |
+| 只有 `cache_creation_input_tokens:5` / 只有 `prompt_tokens:5` | `(0,5,false)` / `(0,0,true)` |
+| details cached 10 + `cache_read_input_tokens:100` / details cached 1.5 + `num_cached_tokens:9` | `(10,0,true)` / `(9,0,true)`（非零别名补读；浮点 cached 不算） |
+| `usage_reasoning`：嵌套 0 + 顶层 4 / 嵌套 12 + 顶层 4 / 嵌套 "5" + 顶层 4 / 嵌套 2.5 / `{}` | `4` / `12` / `4` / `0` / `0` |
+
+**测试 7 `gemini_call_args_and_synth_id_edges`（L6482–6529）**：
+
+| 输入 | 断言 |
+|---|---|
+| `gemini_call_args`：`{}` / `{args:{}}` / `{args:{a:1}}` | `"{}"` / `"{}"` / `{"a":1}` |
+| `{args:null}` / `{args:"x"}` / `{args:[1]}` / `{args:0}` / `{args:false}` | `{"input":"null"}` / `{"input":"\"x\""}` / `{"input":"[1]"}` / `{"input":"0"}` / `{"input":"false"}` |
+| `GeminiSynthId::new(&[])` next ×2 | `"call_g_1"`、`"call_g_2"` |
+| contents 占用 `call_g_1`（functionCall）、`call_g_3`（functionResponse）、空串/数字/缺 id、`call_g_2`（function_call）、`call_g_5`（function_response）、parts 为字符串 / 无 parts 的条目 | next → `"call_g_4"`，再 next → `"call_g_6"`（蛇形键也收，空/非串 id 不收） |
+
+#### 4.366.3 契约与逐字节等价范围
+
+- **生产代码零改动**：只在 `mod tests` 末尾追加 §4.366 注释 + 7 个 `#[test]`；`gemini.rs` L1–6115（含全部生产代码与既有测试）与 §4.366 发布版本逐字节一致。
+- **只锁定既有行为**：7 个测试在旧代码上首跑即过（`cargo test -p gw-protocol gemini::tests::` 169 passed），没有断言修正、没有改实现。
+- **既有测试不重叠**：`usage_metadata` / `usage_cache_split` 在 L4000–4143 只经 `response_from_chat` 间接；`stream_error_status` 在 L4172–4199 只经编码器端到端；`thinking_effort` 在 L1929–2030 与 L5049/L5075 只经请求端到端；`chat_choice_index` 在 L3394–3476 只经回复端到端；`parts_text` 在 L2750–3000 只经回复端到端。本轮改为直接调用，补的是表格里的边界值。
+
+#### 4.366.4 与上游的差异 / 说明
+
+- **口径来源**：`gemini_status_name` / `stream_error_status` 对应上游 `internal/gateway/errors.go` 的命名状态映射与 `mag_gateway.go` 的 `geminiStatus`；`json_mime` / `parts_text` 对应 `internal/gateway/gemini.go` 的 `parseGemini` 与 `mag_chat.go` 的 `partsText`；`thinking_effort` 对应 `mag_ir.go` 的 effort 归一；`unwrap_function_response` / `extract_gemini_system` / `gemini_call_args` / `GeminiSynthId` 对应 `mag_gemini.go` 的 `functionResponseText` / `systemInstructionOf` / `parseArgs` / 合成 id；`usage_cache_split` / `usage_reasoning` 对应 `mag_chat.go` 的用量归一；`chat_choice_index` 对应 `chatChoiceIndex`。上游近期提交（d90ba57e19 live Responses 计数、c027ec755f kept Responses spool、d422a7e09b canned refusal、2cdd48b07e / 56be849508 effort、77f9a1f0b8 Anthropic message_delta restart、16d72913a4 sse 缓冲复用、60335d0341 参数分片就地读、6cdb542403 Gemini 首帧前 error HTTP 状态）均不属本地协议翻译范围或无对应结构，本轮无上游对照变更。
+- **`thinking_effort` 的 `includeThoughts` 非布尔**：本地只在 `Some(false)` 时屏蔽，`"false"` / `0` / `null` 都照常走档位——与上游「解布尔失败当作未设置」一致；测试 2 已锁定。
+- **`usage_cache_split` 的 Anthropic 回落**：本地只在 OpenAI 两处（details 与三个别名）都为 0 时才读 `cache_read_input_tokens` / `cache_creation_input_tokens`；`whole = prompt_tokens >= read + write`，没给 `prompt_tokens` 时 base 为 0，所以只有 `cache_creation_input_tokens:5` 得 `(0,5,false)`，而 `prompt_tokens:120` 配 100+20 得 `(100,20,true)`。
+- **未移植**：无新增（本轮纯测试）。
+
+#### 4.366.5 新增测试（7 个，`mod tests` L6116–6530）
+
+| 测试（L） | 输入 | 断言 |
+|---|---|---|
+| `gemini_status_name_maps_every_code_and_stream_error_fallbacks`（L6119–6180） | 状态码表 + `stream_error_status` / `stream_error_message` 各形 | 见 4.366.2 测试 1 |
+| `json_mime_and_thinking_effort_edge_forms`（L6183–6235） | MIME 各形；includeThoughts 非布尔；档位 trim/大小写/未知；budget 边界与坏类型 | 见测试 2 |
+| `delta_thinking_parts_text_and_trim_lead_space_edges`（L6238–6287） | 三个键回落；parts 非对象/null/thinking 数组；trim NBSP | 见测试 3 |
+| `chat_choice_index_strings_floats_and_bounds`（L6290–6316） | 字符串解析、f64 整数、极值与坏类型 | 见测试 4 |
+| `unwrap_function_response_extract_system_and_own_key_edges`（L6319–6380） | 单键拆壳 / 整对象；裸串与 parts；own 键七真六假 | 见测试 5 |
+| `usage_cache_split_reasoning_and_nested_num_edges`（L6383–6479） | 嵌套取数；details 优先/别名补读/Anthropic 回落/whole；reasoning 回落 | 见测试 6 |
+| `gemini_call_args_and_synth_id_edges`（L6482–6529） | 缺省/对象/非对象 args；Seq 跳过占用 id 含蛇形键 | 见测试 7 |
+
+既有测试全部不改仍过；gw-protocol 674 → **681 passed**。
+
+#### 4.366.6 变更文件、门禁与提交
+
+- `crates/gw-protocol/src/gemini.rs`：§4.366 前 266230 B / 6115 行 → **282925 B / 6530 换行（split 6531 末空串）/ 0 CR**，blob `b26807e1a5f116ed4548aa27200dbc40355d34bd`。
+- 改动：仅 `mod tests` 末尾（§4.366 注释 L6116、测试 1 L6119–6180、测试 2 L6183–6235、测试 3 L6238–6287、测试 4 L6290–6316、测试 5 L6319–6380、测试 6 L6383–6479、测试 7 L6482–6529、末 `}` L6530）；生产代码零改动。
+- 提交：`test(gemini): pin helper edges for status/MIME/effort/choice-index/usage/synth-id (§4.366)`，父 `76559ac3950402355f83a1597ac4fe5f6d81c7b1`（bump 0.2.262），commit `8b919ed0cc548d385a93dce5094ab2c8f686081d`，tree `38badedce157455296915a9fe9b98e85c2852eb2`（base_tree `b8e5ec441aaa457923b18ed07d712513df27e821`）。
+- 门禁（`CARGO_INCREMENTAL=0`）：`rustfmt --edition 2021 crates/gw-protocol/src/gemini.rs` RC=0；`rustfmt --check` RC=0；`cargo test -p gw-protocol` **681 passed**（674 + 7）RC=0；`cargo check --workspace` RC=0（51.38s）；`cargo test --workspace` RC=0（gw-api 99 / gw-cli 4 / gw-core 34 / gw-protocol 681 / gw-runtime 146 / Doc-tests 0）；`cargo clippy -p gw-protocol --all-targets` RC=0（5 条既有 warning 全在 `chat.rs` L1648 / L1868 / L3737 / L3773 / L3815，gemini.rs 零 warning）。
+
+#### 4.366.7 行号对照（`gemini.rs` §4.366 后：282925 B / 6530 换行 / 0 CR）
+
+- L21–36 `extract_gemini_system`；L45–66 `unwrap_function_response`；L78–140 `gemini_json_schema`；L144–155 `gemini_own_key`；L157–170 `snake_to_camel_key`；L176–208 `camel_keys`；L213–217 `gemini_camel`；L224–265 `GeminiSynthId`（L228–245 `new` 收集，L247–262 `next`）；L273–279 `gemini_call_args`；L282 `request_to_chat`；L840 `push_gemini_segment`；L918–924 `json_mime`；L939–969 `thinking_effort`（L944 includeThoughts，L949–959 thinkingLevel，L961–968 budget）；L974–983 `delta_thinking`；L989–1016 `chat_choice_index`（L992 字符串解析，L998–1012 数字分支）；L1023–1057 `parts_text`；L1062–1066 `THOUGHT_TAGS`；L1070–1072 `trim_lead_space`；L1078–1148 `MdCode`；L1154–1169 `split_leading_thought`；L1172–1178 `usage_nested_num`；L1195–1215 `usage_cache_split`；L1217–1224 `usage_reasoning`；L1229–1236 `usage_metadata`；L1240–1593 `response_from_chat`；L1594–1609 `gemini_status_name`；L1614–1623 `stream_error_status`；L1627–1637 `stream_error_message`；L1639+ `GeminiStreamEncoder`；L1838 `mod tests`；L4000–4143 既有 usage 测试；L4172–4199 既有 stream_error 测试；L4242+ schema 测试；L4708–4782 system instruction 测试；L4787–5621 camel 测试（含 L5577–5584 `snake_to_camel_key` 直断言）；§4.340–§4.353 既有测试 L5219–6115；**§4.366 注释 L6116、7 测试至 L6529、末 `}` L6530**。
+
+#### 4.366.8 已知取舍与接续
+
+1. **纯测试、零生产改动**：7 个测试在旧代码上首跑即过；169 个 gemini 测试全绿。
+2. **`stream_error_status` 的浮点**：`500.0` 不认（只 `as_u64`），落到 `code` 字段——与上游 JSON 解数字到 float64 后判整数的口径差异已在测试里锁定为本地现状。
+3. **`parts_text` 非对象元素**：遇字符串/数字立即整个 None，与 null 跳过不同——测试 3 已锁定。
+4. **未移植**：无新项。
+5. **接续候选**：(a) `responses.rs` 请求侧边界（`input` 数组/字符串、`instructions`、`previous_response_id`、`tools` 各型）；(b) `completions.rs` `CompletionsStreamEncoder` 剩余 finish/error 边界；(c) `chat.rs` 剩余 `chat_delta`/`text_of`/`role_of`/`first_choice`/`resp_model` 直接单测；(d) 继续巡查上游 yetone/magpie 新提交。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
