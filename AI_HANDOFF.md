@@ -53025,6 +53025,127 @@ if let Some(desc) = d.get("description") {
 4. **未移植**：无新项。
 5. **接续候选**：(a) `responses.rs` 其余私有助手（`delta_thinking` 与 `chat_response_format` 已覆盖，可补 `request_to_chat` 的 `tools` 升格/命名空间整链边界或 `response_from_chat` 细边界）；(b) `gemini.rs` `gemini_json_schema` / `camel_keys` 剩余边界；(c) `sse.rs` 剩余；(d) 上游 yetone/magpie 新提交巡查。
 
+### 4.368 responses.rs 五个纯测试：request_to_chat 的 instructions 各形与兜底臂、顶层直透字段与 max_tokens 优先级、input 标量/混合项、调用与结果的 id 回退链、additional_tools 非数组与 stream 布尔门槛
+
+#### 4.368.1 本轮范围与依据
+
+§4.368 把 `responses.rs` 的 11 个私有助手直接单测钉死后，`request_to_chat`（L622–1083）这条主链在测试里多是通过完整请求间接覆盖（测试数 66 处引用），但读代码才能看清的几处**入口形状判定**没有任何直测：
+
+- **`instructions`**（L632–658）：三分支匹配 `Some(Value::String(inst)) if !inst.trim().is_empty()`、`Some(Value::Array(arr)) if !arr.is_empty()`、`Some(other) if !other.is_null()`，最后 `_ => {}`。**纯空白字符串、空串、空数组**不命中前两臂的守卫，会掉进第三臂 `other.to_string()`——于是把 JSON 文本（带引号与转义的字符串、`"[]"`）当成 system 内容写出；只有 `null`/缺失被第三臂的 `!is_null()` 挡住。数组臂逐项 `get("text")` → `get("content")` → 自身字符串：`text` 键存在但不是字符串时整项跳过（不会再看 `content`）；拼完 `trim` 为空（含数组里全是非字符串/数字项）则不生成。既有测试只在 L2062 用过一次普通非空字符串。
+- **顶层直透字段**（L1055–1074）：`prompt_cache_key`、`temperature`、`top_p`、`presence_penalty`、`frequency_penalty`、`seed`、`user`、`stop` 存在即 clone（`null` 也照抄）；`max_output_tokens` 否则 `max_tokens` 都搬到 `max_tokens`（`or_else` 在 `Option` 上，`max_output_tokens: null` 也算存在、挡住 `max_tokens`）；`unknown_field` 之类不透传；没工具时 `parallel_tool_calls` / `tool_choice` 不写出。测试里 `frequency_penalty` / `seed` 此前从未出现，其它字段也只偶尔出现。
+- **`input` 标量/混合项**（L691–702，L956）：`input` 为 `null`/数字/布尔/对象/缺失 → 一条消息都没有；空字符串 `""` 照样是一条 `content:""` 的 user 消息；数组里非对象非字符串项（数字、布尔、`null`、嵌套数组）静默跳过，字符串项变成 user 消息。
+- **调用与结果的回退链**（L718–823）：`function_call` / `custom_tool_call` / `tool_search_call` 的 `id` 取 `call_id` 再 `id`，**`call_id` 存在但不是字符串时不回落 `id`** 而直接 `"call_1"`（`or_else` 挂在 `Option` 上）；`function_call` 的 `name` / `arguments` 非字符串或缺失回落 `""` / `"{}"`；`custom_tool_call` 的 `input` 非字符串或缺失回落 `""` → arguments 为 `{"input":""}`；`tool_search_call` 的 `arguments` 非字符串（含 `null`）`to_string()`、缺失 `"{}"`，name 固定 `tool_search`。`function_call_output` / `custom_tool_call_output` 的 `call_id` **只读字符串**、缺失或非字符串一律 `""`（不看 `id`）；`output` 缺失 `""`、字符串原样、其它（含 `null`、数字、对象、数组）`to_string()`。
+- **`additional_tools` 与 `stream`**（L842–850，L1080–1081）：`additional_tools` 的 `tools` 不是数组（字符串 / 对象 / 缺失）时什么都不加、也不发消息；`stream` 只认布尔：`"true"`、`1`、`null`、缺失都是 `false`，且返回值第二项与 `stream` 字段一致；顶层 `model` 非字符串也原样 clone；非对象请求体（数组 / 字符串）报错。
+
+本轮**只加 5 个纯测试**锁定这些入口形状，`responses.rs` 生产代码一行不改（L1–1901 与 §4.368 逐字节一致），无相关输入逐字节等价旧路径。
+
+#### 4.368.2 规则表
+
+**`instructions`**（测试 1，`with_instructions(v)` 返回 `chat["messages"]`，`input:"hi"`）：
+
+| `instructions` | 断言 |
+|---|---|
+| `"  \t "` | `[{"role":"system","content":"\"  \\t \""}, {"role":"user","content":"hi"}]`（守卫未命中 → 第三臂 JSON 文本） |
+| `""` | `[{"role":"system","content":"\"\""}, {"role":"user","content":"hi"}]` |
+| `[]` | `[{"role":"system","content":"[]"}, {"role":"user","content":"hi"}]` |
+| `null` | `[{"role":"user","content":"hi"}]`（`!is_null` 挡住） |
+| `[7, null, {"text":5}]` | `[{"role":"user","content":"hi"}]`（数组臂拼出空串，不生成） |
+| `" be brief "` | system content 原样 `" be brief "`（不 trim） |
+| `["a", {"text":"b"}, {"content":"c"}, {"text":5,"content":"d"}, {"text":7}, 7, null, {"content":9}]` | system content `"a\nb\nc"`（`text` 非字符串整项跳过；单换行 join） |
+| 缺 `instructions` 键 | `[{"role":"user","content":"hi"}]` |
+| `7` | system content `"7"` |
+| `{"a":1}` | system content `"{\"a\":1}"` |
+| `true` | system content `"true"` |
+
+**顶层直透与 `max_tokens`**（测试 2）：
+
+| 请求字段 | 断言 |
+|---|---|
+| `prompt_cache_key:"pk"`, `temperature:0.5`, `top_p:0.9`, `presence_penalty:0.1`, `frequency_penalty:0.2`, `seed:42`, `user:"u1"`, `stop:["a","b"]`, `max_output_tokens:99`, `max_tokens:50`, `parallel_tool_calls:true`, `tool_choice:"auto"`, `unknown_field:"drop me"` | 前九项逐一搬到同名（`max_output_tokens`→`max_tokens:99`）；`parallel_tool_calls` / `tool_choice` / `unknown_field` / `max_output_tokens` 键均不存在；`stream:false` 且返回 `false` |
+| 只有 `max_tokens:50` | `max_tokens:50` |
+| `max_output_tokens:null`, `max_tokens:50` | `max_tokens` 键存在且为 `null`（不回落） |
+| 两者都缺 | 无 `max_tokens` 键 |
+| `temperature`/`top_p`/`stop`/`user` 均为 `null` | 四个键都存在且为 `null`；`prompt_cache_key` / `seed` 不存在 |
+
+**`input` 标量/混合**（测试 3）：
+
+| `input` | 断言 `messages` |
+|---|---|
+| 缺失 / `null` / `7` / `{"role":"user","content":"x"}` / `true` | `[]` |
+| `""` | `[{"role":"user","content":""}]` |
+| `[7,"plain",true,null,{"role":"user","content":"x"},["nested"]]` | `[{"role":"user","content":"plain"},{"role":"user","content":"x"}]` |
+
+**调用与结果回退链**（测试 4）：
+
+| 输入项 | 关键断言 |
+|---|---|
+| `function_call` `{id:"fc_1",name:"lookup"}` | id `fc_1`、arguments `{}`、`content` 为 `null` |
+| `function_call` `{call_id:7,id:"fc_ignored",name:5,arguments:7}` | id `call_1`（不回落 id）、name `""`、arguments `{}` |
+| `function_call` `{}` | id `call_1`、name `""` |
+| `custom_tool_call` `{id:"ct_1",name:"apply_patch"}` | id `ct_1`、arguments `{"input":""}` |
+| `custom_tool_call` `{call_id:9,id:"ct_ignored",name:5,input:5}` | id `call_1`、name `""`、arguments `{"input":""}` |
+| `tool_search_call` `{id:"ts_1"}` | id `ts_1`、name `tool_search`、arguments `{}` |
+| `tool_search_call` `{arguments:7}` / `{arguments:null}` / `{arguments:"raw"}` | `call_1`；arguments `"7"` / `"null"` / `"raw"` |
+| `function_call_output`：`{output:"ok"}` / `{call_id:"c1"}` / `{call_id:"c2",output:7}` / `{call_id:"c3",output:null}` / `{call_id:"c4",output:{"a":1}}` / `{id:"ignored_id",call_id:5,output:[1,2]}` | `(tool_call_id, content)` 依次 `("", "ok")`、`("c1","")`、`("c2","7")`、`("c3","null")`、`("c4","{\"a\":1}")`、`("","[1,2]")` |
+| `custom_tool_call_output`：`{output:"done"}` / `{call_id:"c5",output:7}` / `{call_id:"c6",output:null}` / `{call_id:"c7"}` | `("","done")`、`("c5","7")`、`("c6","null")`、`("c7","")` |
+
+**`additional_tools` / `stream` / `model`**（测试 5）：
+
+| 请求 | 断言 |
+|---|---|
+| `input` 里三条 `additional_tools`：`tools:"oops"`、`tools:{"name":"x"}`、无 `tools` | 无 `tools` 键；`messages == []` |
+| 一条 `additional_tools`：`tools:[{"type":"function","name":"f"}]` | `tools[0].function.name == "f"`（无 parameters 时补默认 schema） |
+| `stream` 为 `true` / `false` | 字段与返回值均为 `true` / `false` |
+| `stream` 为 `"true"` / `1` / `null` / 缺失 | 字段与返回值均为 `false` |
+| `model:7` / 缺 `model` | `model == 7` / 无 `model` 键 |
+| 请求体为 `[1,2]` 或 `"hi"` | `request_to_chat` 返回 `Err` |
+
+#### 4.368.3 契约与逐字节等价范围
+
+- **生产代码零改动**：只在 `mod tests` 末尾追加 §4.368 注释 + 5 个 `#[test]`；`responses.rs` L1–4749（含全部生产代码与 §4.368 之前的测试）与 §4.368 发布版本逐字节一致。
+- **首跑发现的一处既有行为**：测试 1 最初按注释直觉期望纯空白 `instructions` 不生成 system 消息，首跑失败——实际输出是 `content:"\"  \\t \""`（守卫未命中掉到第三臂 `to_string()`）。核对 L632–658 后确认这是既有实现行为（`Some(other)` 臂只有 `!is_null()` 防护），于是把断言改成锁定真实输出，并补了 `""`、`[]` 两条同样掉入兜底臂的用例；**没有改生产代码**。其余 4 个测试首跑即过。
+- **既有测试不重叠**：L2062 仅覆盖普通非空字符串 `instructions` 与 `temperature`/`max_output_tokens`；L2407–2409 只覆盖具名 `call_id:"call_1"` 的 `functions` 命名空间调用；L2594–2596 只覆盖带完整 `call_id`/`input`/`output` 的 custom 调用。本轮补齐的是「键存在但类型不对 / 缺失 / 纯空白」这些回退分支。
+- **不变式**：5 个测试全部只调 `request_to_chat`，不碰流式编码器与回复侧。
+
+#### 4.368.4 与上游的差异 / 说明
+
+- **口径来源**：`request_to_chat` 移植上游 `internal/gateway/responses.go` 的 `readResponses` / `readResponsesFor`（instructions 合并、`input` 遍历、`function_call*` / `custom_tool_call*` / `tool_search*` / `additional_tools` 分派、顶层字段搬运）——上游是 Go 的 `topGet` / 类型断言，落到 Rust 的具体回退值是本地按「空串 / `{}` / `call_1`」写的，§4.278–§4.308 已逐条记过；本轮只是把这些回退值用测试钉住，没有改变它们。
+- **`instructions` 兜底臂**：上游 `readResponses` 把 `instructions` 为字符串/数组时归成 system prompt，其它形状不会把 JSON 文本当 system 内容；本地第三臂是 `other.to_string()` 的兜底。本轮按「只锁定既有行为」原则测试记录现状；若将来要收紧成「只认字符串与非空数组」，属生产行为变更，另立一节处理。
+- **调用 id 不回落**：`call_id` 存在但非字符串时 `or_else` 不触发而落到 `"call_1"`——这是 `Option::or_else` 的语义，与 Go 里 `str(topGet)` 失败后可能继续尝试 `id` 的实现细节未必一致；本地现状已由测试锁定。
+- **未移植**：无新增。上游 yetone/magpie 近期提交（53fb3613d3 provider 账户代理、669efbea75 `phaseTidy.event` 就地读 event 类型、7ace573e5d kept turn spool 只留读回事件）均属账户层 / 性能优化 / spool 层，本地无对应结构，不移植。
+
+#### 4.368.5 新增测试（5 个，`mod tests` L4750–5125）
+
+| 测试（L） | 输入 | 断言 |
+|---|---|---|
+| `instructions_string_array_other_and_null_shapes_for_responses`（L4753–4849） | `instructions` 12 种形状 | 见 4.368.2 第一张表 |
+| `top_level_passthrough_fields_and_max_tokens_precedence`（L4851–4920） | 全字段请求、只有 `max_tokens`、`max_output_tokens:null`、两者皆缺、四个 null 字段 | 见第二张表 |
+| `input_non_string_non_array_and_item_fallback_shapes`（L4922–4955） | 5 种非字符串/数组 input、空串、6 项混合数组 | 见第三张表 |
+| `call_output_and_call_identifier_fallback_chains`（L4957–5074） | 3 条 `function_call`、2 条 `custom_tool_call`、4 条 `tool_search_call`、6 条 `function_call_output`、4 条 `custom_tool_call_output` | 见第四张表 |
+| `additional_tools_non_array_stream_flag_and_model_edges`（L5076–5124） | 3 条非数组 `additional_tools`、1 条正常 `additional_tools`、5 种 `stream`、`model:7` / 缺 `model`、数组/字符串请求体 | 见第五张表 |
+
+既有测试全部不改仍过；gw-protocol 692 → **697 passed**（`responses::tests::` 97 → 102）。
+
+#### 4.368.6 变更文件、门禁与提交
+
+- `crates/gw-protocol/src/responses.rs`：§4.368 前 199419 B / 4749 换行 / blob `3ddde36c` → **215178 B / 5125 换行（split 5126 末空串）/ 0 CR**，blob `fe3772f792e664de4d9f952a586d9a1ff01e6c10`。
+- 改动：仅 `mod tests` 末尾（§4.368 注释 L4750、测试 1 L4753–4849、测试 2 L4851–4920、测试 3 L4922–4955、测试 4 L4957–5074、测试 5 L5076–5124、末 `}` L5125）；生产代码零改动。
+- 提交：`test(responses): pin request_to_chat instructions/passthrough/fallback/stream edges (§4.368)`，父 `5139c407be4329ba0781eba69ff78c697906d711`（bump 0.2.264），commit `27a621c028164a543f5d62f66d12dcd8ac015e6c`，tree `1e24495a744706b4b949b96a8abd4c114eeed192`（base_tree `50aad655cbff49b4c62024245c15da76d8c10d01`）。
+- 门禁（`CARGO_INCREMENTAL=0`）：`rustfmt --edition 2021 crates/gw-protocol/src/responses.rs` RC=0；`rustfmt --check` RC=0；`cargo test -p gw-protocol` **697 passed**（692 + 5）RC=0；`cargo check --workspace` RC=0（52.94s）；`cargo test --workspace` RC=0（gw-api 99 / gw-cli 4 / gw-core 34 / gw-protocol 697 / gw-runtime 146 / Doc-tests 0）；`cargo clippy -p gw-protocol --all-targets` RC=0（5 条既有 warning 全在 `chat.rs` L1648 / L1868 / L3737 / L3773 / L3815，本轮新增零条）；LastWriteTime 已设。
+
+#### 4.368.7 行号对照（`responses.rs` §4.368 后：215178 B / 5125 换行 / 0 CR）
+
+- L622–1083 `request_to_chat`：L623 非对象报错；L627–629 `model` clone；L632–658 `instructions` 三分支（L633 字符串守卫、L636–650 数组臂、L651–656 兜底 `to_string`）；L662 `lifted_tools`；L667–675 `search_offered`；L679 `top_reasoning`；L691–957 `input` 遍历（L697–702 非对象项；L718–743 `function_call`；L744–769 `custom_tool_call`；L770–783 `custom_tool_call_output`；L784–796 `function_call_output`；L797–823 `tool_search_call`；L824–841 `tool_search_output`；L842–850 `additional_tools`；L851–872 `reasoning`；L873–883 `input_file`；L884–899 `configuration_update`；L900–952 消息默认臂）；L962–965 `tools` 切片；L969–984 顶层工具转换；L985–987 `lifted_tools`；L988–999 `allowed` 过滤；L1006–1034 `tool_choice`；L1037–1048 `reasoning_effort`；L1050–1054 `parallel_tool_calls`；**L1055–1068 八个直透字段；L1069–1074 `max_output_tokens`/`max_tokens`；L1077–1079 `response_format`；L1080–1082 `stream` 布尔门槛与返回**。
+- L1159–1168 `delta_thinking`；L1412–1899 `ResponsesStreamEncoder`；L1902 `mod tests`；L2319–2438 `additional_tools` 既有测试；L2439–2549 `tool_search` 既有测试；L2550–2651 custom 工具既有测试；L3319–3519 `input_file` 既有测试；L3523–3740 流错误既有测试；L3744–3876 finish/乱序既有测试；L3877–4023 blob/id 既有测试；**L4024–4749 §4.368 十一个测试；§4.368 注释 L4750、5 测试至 L5124、末 `}` L5125**。
+
+#### 4.368.8 已知取舍与接续
+
+1. **`instructions` 纯空白字符串 / 空串 / 空数组走兜底臂**：这是本轮测出来的既有行为（`Some(other) if !other.is_null()`），已锁定为现状；是否收紧另行评估。
+2. **`call_id` 非字符串不回落 `id`**：`Option::or_else` 语义使然，`function_call` / `custom_tool_call` / `tool_search_call` 三者一致；`*_output` 项根本只读 `call_id` 字符串。
+3. **`max_output_tokens:null` 挡住 `max_tokens`**：键存在即被 `or_else` 选中，结果 `max_tokens: null`。
+4. **未移植**：无新项。
+5. **接续候选**：(a) `ResponsesStreamEncoder` 剩余细边界（只有参数分片没有名字时 `output_item.added` 带空 name；只给 id 不给 name/args 不发 added 也不进 output；args 空串触发 added 但无 delta；`emit_completed` 后事件与 `finish` 为空；`custom_tool_call_output` 之外未知 `type` 值的默认臂）；(b) `sse.rs` 未直达边界（多次 `event:` 后者覆盖、空块 `\n\n`、`data:` 空行后接非空行的拼接、`bare_error` 对嵌套数组、`frame(None, …)`、`\r\n\n` 分隔）；(c) `gemini.rs` `gemini_json_schema` 剩余（`nullable:"true"` 非布尔、`type:"null"` 不重复追加、`type:null` + `anyOf`、`properties` 为非对象/null）；(d) 继续巡查上游 yetone/magpie 新提交。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
