@@ -862,4 +862,197 @@ mod tests {
         assert_eq!(e.event, "");
         assert_eq!(e.data, "x");
     }
+
+    // ---- §4.396：sse.rs 三个纯测试：find_separator 与 \n / CR 交叠的前导块、超限事件本身被 drain 后 overflowed 复位、take_rest 清掉超限缓冲；parse_block 无空格 event: / 空 event 值 / 空 data: 后的裸行 / data 后注释与未知行 / tab 开头；take_rest 空 event / 空 data / 注释加裸错误 / 非 ASCII 空白；bare_error 单元素数组成员序与转义、BOM 与尾随垃圾拒绝、无 error 的 type:error 数组解包；frame 空/纯换行 data 与含空格事件名、SseEvent 内部空白 ----
+
+    #[test]
+    fn separator_overlaps_leading_blank_lines_and_overlong_event_drain() {
+        // \n\r\n\r\n：前面的 \n 不是分隔符的一部分，被 \r\n\r\n 留在上一个块里，
+        // 只切出一个默认空事件，后面的事件照常。
+        let mut b = SseBuffer::new();
+        b.push(b"\n\r\n\r\ndata: a\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.event, "");
+        assert_eq!(e.data, "");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.event, "");
+        assert_eq!(e.data, "a");
+        assert!(b.next_event().is_none());
+        assert!(b.is_empty());
+
+        // \r\n\r\n\n：先按 \r\n\r\n 切（(0,4)），剩下的 \n 留在缓冲区里成为下一块的开头。
+        let mut b = SseBuffer::new();
+        b.push(b"\r\n\r\n\ndata: a\n\n");
+        assert_eq!(b.next_event().unwrap().data, "");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.event, "");
+        assert_eq!(e.data, "a");
+        assert!(b.next_event().is_none());
+
+        // \r\r\n\r\n：从第二个 \r 起匹配 \r\n\r\n（(1,5)），块体只有一个 \r，
+        // 行尾清理后是空行，仍是默认空事件。
+        let mut b = SseBuffer::new();
+        b.push(b"\r\r\n\r\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.event, "");
+        assert_eq!(e.data, "");
+        assert!(b.is_empty());
+
+        // 超限缓冲里的事件本身被 next_event 整块 drain 掉后，overflowed 复位。
+        let mut b = SseBuffer::new();
+        b.push(b"data: ");
+        b.push(&vec![b'x'; 1 << 20]);
+        b.push(b"\n\n");
+        assert!(b.overflowed());
+        let e = b.next_event().unwrap();
+        assert_eq!(e.data.len(), 1 << 20);
+        assert!(e.data.bytes().all(|c| c == b'x'));
+        assert!(b.is_empty());
+        assert!(!b.overflowed());
+
+        // take_rest 同样会把超限缓冲整体取走并复位 overflowed；再取为空。
+        let mut b = SseBuffer::new();
+        b.push(&vec![b'y'; (1 << 20) + 1]);
+        assert!(b.overflowed());
+        let e = b.take_rest().unwrap();
+        assert_eq!(e.data.len(), (1 << 20) + 1);
+        assert!(e.data.bytes().all(|c| c == b'y'));
+        assert!(b.is_empty());
+        assert!(!b.overflowed());
+        assert!(b.take_rest().is_none());
+    }
+
+    #[test]
+    fn parse_block_empty_data_bare_lines_event_shapes_and_take_rest_non_ascii_edges() {
+        // event: 后不跟空格也收；冒号只在字段前缀处切一次，值里的冒号保留。
+        let mut b = SseBuffer::new();
+        b.push(b"event:ping\ndata: v\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.event, "ping");
+        assert_eq!(e.data, "v");
+        let mut b = SseBuffer::new();
+        b.push(b"event: first:second\ndata: x\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.event, "first:second");
+        assert_eq!(e.data, "x");
+        // event 值去两端空白但保留内部空格。
+        let mut b = SseBuffer::new();
+        b.push(b"event:  two words  \ndata: y\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.event, "two words");
+        assert_eq!(e.data, "y");
+        // event: 只有空白 → 空 event；event: 空值单独成块仍交出一个事件。
+        let mut b = SseBuffer::new();
+        b.push(b"event:   \ndata: a\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.event, "");
+        assert_eq!(e.data, "a");
+        let mut b = SseBuffer::new();
+        b.push(b"event:\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.event, "");
+        assert_eq!(e.data, "");
+
+        // data: 为空时，紧随的裸行因为 ev.data 还空被收进 data；saw_field 已为真，
+        // 所以不走 bare_error 改写。
+        let mut b = SseBuffer::new();
+        b.push(b"data:\nfoo\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.data, "foo");
+        assert!(e.json().is_none());
+        // data: 后只剥一个空格，tab 开头的值原样保留。
+        let mut b = SseBuffer::new();
+        b.push(b"data:\t x\n\n");
+        assert_eq!(b.next_event().unwrap().data, "\t x");
+        // data: 行之后的注释与未知字段行不改变 data。
+        let mut b = SseBuffer::new();
+        b.push(b"data: a\n: comment\nunknown\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.event, "");
+        assert_eq!(e.data, "a");
+
+        // take_rest：只有被 trim 成空值的 event: 字段 → 交不出事件但缓冲清空。
+        let mut b = SseBuffer::new();
+        b.push(b"event:   \n");
+        assert!(b.take_rest().is_none());
+        assert!(b.is_empty());
+        // take_rest：只有空 data: 字段 → 同样清空返回 None。
+        let mut b = SseBuffer::new();
+        b.push(b"data:\n");
+        assert!(b.take_rest().is_none());
+        assert!(b.is_empty());
+        // take_rest：注释行 + 无空行的裸错误对象 → 裸错误压成一行交出。
+        let mut b = SseBuffer::new();
+        b.push(b": comment\n{\"error\":{\"b\":2,\"a\":1}}");
+        let e = b.take_rest().unwrap();
+        assert_eq!(e.data, "{\"error\":{\"b\":2,\"a\":1}}");
+        assert!(b.is_empty());
+        // take_rest：非 ASCII 空白（NBSP）不算 is_ascii_whitespace，会走 parse_block，
+        // Unicode trim 后没有裸行 → None，但缓冲照样被取空。
+        let mut b = SseBuffer::new();
+        b.push("\u{a0}\n".as_bytes());
+        assert!(b.take_rest().is_none());
+        assert!(b.is_empty());
+    }
+
+    #[test]
+    fn bare_error_array_member_order_escapes_bom_and_frame_newline_edges() {
+        // 单元素数组解包：成员顺序保留，嵌套数组与字符串里的换行转义经重序列化归一。
+        assert_eq!(
+            bare_error(r#"[{"z": 1, "error": {"msg": "line1\nline2"}, "a": [true, null]}]"#),
+            Some(r#"{"z":1,"error":{"msg":"line1\nline2"},"a":[true,null]}"#.to_string())
+        );
+        // 对象里的引号与换行重新转义成紧凑 JSON。
+        assert_eq!(
+            bare_error(r#"{ "error": { "quote": "\"hi\"", "line": "a\nb" } }"#),
+            Some(r#"{"error":{"quote":"\"hi\"","line":"a\nb"}}"#.to_string())
+        );
+        // 数组里只有 type:"error" 没有 error 字段（error:null）：解包后仍算错误对象。
+        assert_eq!(
+            bare_error(r#"[ {"type": "error", "error": null} ]"#),
+            Some(r#"{"type":"error","error":null}"#.to_string())
+        );
+        // 尾随垃圾让 JSON 解析失败；单元素数字数组不是对象；BOM 开头的对象不以 '{' 起。
+        assert_eq!(bare_error(r#"{"error":1} trailing"#), None);
+        assert_eq!(bare_error(r#"[{"error":1}] trailing"#), None);
+        assert_eq!(bare_error("[1.0]"), None);
+        assert_eq!(bare_error("\u{feff}{\"error\":1}"), None);
+
+        // 缓冲区里的 BOM 裸行不当错误对象：原样首行作 data，json 解析失败。
+        let mut b = SseBuffer::new();
+        b.push("\u{feff}{\"error\":1}\n\n".as_bytes());
+        let e = b.next_event().unwrap();
+        assert_eq!(e.data, "\u{feff}{\"error\":1}");
+        assert!(e.json().is_none());
+
+        // frame：空 data 与纯换行 data 的每一行都写出一个空 data: 行。
+        assert_eq!(&frame(None, "")[..], b"data: \n\n");
+        assert_eq!(&frame(None, "\n")[..], b"data: \ndata: \n\n");
+        assert_eq!(&frame(Some("e"), "\n")[..], b"event: e\ndata: \ndata: \n\n");
+        assert_eq!(&frame(None, "\n\n")[..], b"data: \ndata: \ndata: \n\n");
+        let mut b = SseBuffer::new();
+        b.push(&frame(None, "\n"));
+        assert_eq!(b.next_event().unwrap().data, "");
+        // 事件名里的空格不被去掉，解析回来仍是同一个名字。
+        assert_eq!(&frame(Some("a b"), "x")[..], b"event: a b\ndata: x\n\n");
+        let mut b = SseBuffer::new();
+        b.push(&frame(Some("a b"), "x"));
+        let e = b.next_event().unwrap();
+        assert_eq!(e.event, "a b");
+        assert_eq!(e.data, "x");
+
+        // [DONE] 内部夹空白不算完成标记；前后带换行的精确 [DONE] 才算。
+        let spaced = SseEvent {
+            event: String::new(),
+            data: "[DO NE]".to_string(),
+        };
+        assert!(!spaced.is_done());
+        assert!(spaced.json().is_none());
+        let wrapped = SseEvent {
+            event: String::new(),
+            data: "\n[DONE]\r\n".to_string(),
+        };
+        assert!(wrapped.is_done());
+        assert!(wrapped.json().is_none());
+    }
 }
