@@ -1573,4 +1573,338 @@ mod tests {
             ])
         );
     }
+
+    // ---- §4.373：整帧字段为 null / 非对象默认、流内非对象 JSON 与非字符串 delta、数字 code 的 error 分支、未收事件直接 finish；Ollama 消息回落配对与各角色非字符串字段；Ollama 回复 thinking 来源与流帧标量输入/null 保留 ----
+
+    #[test]
+    fn response_from_chat_null_fields_and_stream_non_object_or_non_string_deltas() {
+        // response_from_chat：字段存在但为 null 时原样保留 null；model 非字符串退回请求模型；text_of 对数字/布尔取 JSON 文本。
+        let resp = response_from_chat(
+            &json!({
+                "id": null,
+                "created": null,
+                "usage": null,
+                "model": 7,
+                "choices": [{"message": {"content": 7}, "finish_reason": 7}]
+            }),
+            "fallback",
+        );
+        assert!(resp["id"].is_null(), "{resp}");
+        assert!(resp["created"].is_null(), "{resp}");
+        assert!(resp["usage"].is_null(), "{resp}");
+        assert_eq!(resp["model"], "fallback");
+        assert_eq!(resp["choices"][0]["text"], "7");
+        assert_eq!(resp["choices"][0]["finish_reason"], 7);
+        let resp = response_from_chat(
+            &json!({"choices": [{"message": {"content": false}}]}),
+            "fallback",
+        );
+        assert_eq!(resp["choices"][0]["text"], "false");
+        // chat 非对象：全部默认（id 以 cmpl_ 开头）。
+        let resp = response_from_chat(&json!("x"), "fallback");
+        let id = resp["id"].as_str().unwrap();
+        assert!(id.starts_with("cmpl_"), "{id}");
+        assert_eq!(resp["created"], 0);
+        assert_eq!(resp["usage"], json!({}));
+        assert_eq!(resp["model"], "fallback");
+        assert_eq!(resp["choices"][0]["text"], "");
+        assert_eq!(resp["choices"][0]["finish_reason"], "stop");
+
+        // 流编码：非对象 JSON（数组/数字/字符串/布尔/null）不出帧也不结束流。
+        let mut enc = CompletionsStreamEncoder::new("m");
+        let out = run_stream(
+            &mut enc,
+            "data: [1,2]\n\ndata: 5\n\ndata: \"x\"\n\ndata: true\n\ndata: null\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+        );
+        let lines: Vec<&str> = out.lines().filter(|l| !l.is_empty()).collect();
+        assert_eq!(lines.len(), 2, "{out}");
+        assert!(lines[0].contains("\"text\":\"ok\""), "{out}");
+        assert_eq!(lines[1], "data: [DONE]");
+        // delta.content 非字符串且 finish_reason 为 null → 跳过；finish_reason 非 null 仍出帧（text 空）。
+        let mut enc = CompletionsStreamEncoder::new("m");
+        let out = run_stream(
+            &mut enc,
+            "data: {\"choices\":[{\"delta\":{\"content\":5},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":null},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":[\"a\"]},\"finish_reason\":null}]}\n\n",
+        );
+        assert_eq!(out, "");
+        assert!(enc.finish().len() == 1);
+        let mut enc = CompletionsStreamEncoder::new("m");
+        let out = run_stream(
+            &mut enc,
+            "data: {\"choices\":[{\"delta\":{\"content\":5},\"finish_reason\":\"stop\"}]}\n\n",
+        );
+        let v: Value = serde_json::from_str(out.trim().strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(v["choices"][0]["text"], "");
+        assert_eq!(v["choices"][0]["finish_reason"], "stop");
+        // finish_reason 为空串（非 null）且 text 空 → 出帧 finish_reason ""；为数字 7 → 保留 7。
+        let mut enc = CompletionsStreamEncoder::new("m");
+        let out = run_stream(
+            &mut enc,
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"\"}]}\n\n",
+        );
+        let v: Value = serde_json::from_str(out.trim().strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(v["choices"][0]["finish_reason"], "");
+        let mut enc = CompletionsStreamEncoder::new("m");
+        let out = run_stream(
+            &mut enc,
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":7}]}\n\n",
+        );
+        let v: Value = serde_json::from_str(out.trim().strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(v["choices"][0]["finish_reason"], 7);
+        // 无 delta 键跳过；choices 首项非对象跳过；created 为 null 保留 null，缺失为 0；model 空串照写。
+        let mut enc = CompletionsStreamEncoder::new("");
+        assert!(run_stream(&mut enc, "data: {\"choices\":[{}]}\n\n").is_empty());
+        assert!(run_stream(&mut enc, "data: {\"choices\":[\"x\"]}\n\n").is_empty());
+        let out = run_stream(
+            &mut enc,
+            "data: {\"created\":null,\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n",
+        );
+        let v: Value = serde_json::from_str(out.trim().strip_prefix("data: ").unwrap()).unwrap();
+        assert!(v["created"].is_null(), "{v}");
+        assert_eq!(v["model"], "");
+        let out = run_stream(
+            &mut enc,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\n",
+        );
+        let v: Value = serde_json::from_str(out.trim().strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(v["created"], 0);
+
+        // error 分支：数字 code 不算厂商词（只当 status 来源）；空 message 退回整个对象文本。
+        let mut enc = CompletionsStreamEncoder::new("m");
+        let out = run_stream(
+            &mut enc,
+            "data: {\"error\":{\"message\":\"too big\",\"code\":413}}\n\n",
+        );
+        let err: Value = serde_json::from_str(out.trim().strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(err["error"]["type"], "request_too_large", "{err}");
+        assert!(err["error"].get("code").is_none(), "{err}");
+        assert_eq!(err["error"]["message"], "too big", "{err}");
+        assert!(enc.finish().is_empty());
+        let mut enc = CompletionsStreamEncoder::new("m");
+        let out = run_stream(
+            &mut enc,
+            "data: {\"error\":{\"message\":\"m\",\"code\":400}}\n\n",
+        );
+        let err: Value = serde_json::from_str(out.trim().strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(err["error"]["type"], "api_error", "{err}");
+        let mut enc = CompletionsStreamEncoder::new("m");
+        let out = run_stream(
+            &mut enc,
+            "data: {\"error\":{\"message\":\"\",\"status\":503}}\n\n",
+        );
+        let err: Value = serde_json::from_str(out.trim().strip_prefix("data: ").unwrap()).unwrap();
+        let msg = err["error"]["message"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(msg).unwrap();
+        assert_eq!(parsed["message"], "", "{err}");
+        assert_eq!(parsed["status"], 503, "{err}");
+        assert!(!out.contains("[DONE]"), "{out}");
+        assert!(enc.finish().is_empty());
+        assert!(run_stream(
+            &mut enc,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"z\"}}]}\n\n"
+        )
+        .is_empty());
+
+        // 未收任何事件直接 finish()：发一帧 [DONE]，二次空，之后 on_event 有效 chunk 也空。
+        let mut enc = CompletionsStreamEncoder::new("m");
+        let done = enc.finish();
+        assert_eq!(done.len(), 1);
+        assert_eq!(&done[0][..], b"data: [DONE]\n\n");
+        assert!(enc.finish().is_empty());
+        assert!(enc
+            .on_event(SseEvent {
+                event: String::new(),
+                data: "{\"choices\":[{\"delta\":{\"content\":\"x\"}}]}".into(),
+            })
+            .is_empty());
+    }
+
+    #[test]
+    fn ollama_message_tool_matching_fallbacks_and_role_details() {
+        // tool_name 不匹配回落 pick 0；非字符串 tool_call_id 当空串按名匹配第二个；全部认领后再来 tool 报错。
+        let chat = ollama_request_to_chat(
+            &json!({"model": "m", "messages": [
+                {"role": "assistant", "tool_calls": [
+                    {"function": {"name": "a"}},
+                    {"function": {"name": "b"}}
+                ]},
+                {"role": "tool", "tool_name": "zzz", "content": "r1"},
+                {"role": "tool", "tool_call_id": 5, "tool_name": "b", "content": "r2"}
+            ]}),
+            false,
+        )
+        .unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0]["tool_calls"][0]["id"], "call_0_0");
+        assert_eq!(msgs[0]["tool_calls"][1]["id"], "call_0_1");
+        assert_eq!(msgs[1]["tool_call_id"], "call_0_0");
+        assert_eq!(msgs[2]["tool_call_id"], "call_0_1");
+        let err = ollama_request_to_chat(
+            &json!({"model": "m", "messages": [
+                {"role": "assistant", "tool_calls": [{"function": {"name": "a"}}]},
+                {"role": "tool", "content": "r1"},
+                {"role": "tool", "content": "r2"}
+            ]}),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("messages[2]: a tool result with no tool call before it"),
+            "{err}"
+        );
+
+        // assistant 非数组 tool_calls 不写键也不清 open；thinking 非字符串不写；content 非字符串且有调用 → null。
+        let chat = ollama_request_to_chat(
+            &json!({"model": "m", "messages": [
+                {"role": "assistant", "content": 5, "thinking": 7, "tool_calls": [{"id": "c1", "function": {"name": "f"}}]},
+                {"role": "assistant", "tool_calls": "x"},
+                {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+                {"role": "system", "content": 7},
+                {"role": "DEVELOPER", "content": "dev"},
+                {"role": "user", "content": 7, "images": ["Qk0e"]}
+            ]}),
+            false,
+        )
+        .unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 6);
+        assert!(msgs[0]["content"].is_null(), "{}", msgs[0]);
+        assert!(msgs[0].get("reasoning_content").is_none(), "{}", msgs[0]);
+        assert_eq!(msgs[0]["tool_calls"][0]["id"], "c1");
+        assert_eq!(msgs[1], json!({"role": "assistant", "content": ""}));
+        assert_eq!(
+            msgs[2],
+            json!({"role": "tool", "tool_call_id": "c1", "content": "ok"})
+        );
+        assert_eq!(msgs[3], json!({"role": "system", "content": ""}));
+        assert_eq!(msgs[4], json!({"role": "developer", "content": "dev"}));
+        assert_eq!(
+            msgs[5],
+            json!({"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/bmp;base64,Qk0e"}}
+            ]})
+        );
+
+        // 非字符串 role 当空串 → 未知 role 报错带 ""。
+        let err = ollama_request_to_chat(
+            &json!({"model": "m", "messages": [{"role": 7, "content": "x"}]}),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("messages[0]: unknown role \"\""), "{err}");
+
+        // generate：空白 system 也算非空照写；数字 prompt 当空串；model 两侧 trim。
+        let g = ollama_request_to_chat(
+            &json!({"model": " m ", "system": "  ", "prompt": 7, "images": ["Qk0e"]}),
+            true,
+        )
+        .unwrap();
+        assert_eq!(g["model"], "m");
+        let m = g["messages"].as_array().unwrap();
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[0], json!({"role": "system", "content": "  "}));
+        assert_eq!(
+            m[1],
+            json!({"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/bmp;base64,Qk0e"}}
+            ]})
+        );
+    }
+
+    #[test]
+    fn ollama_response_and_stream_frames_scalars_null_and_thinking_sources() {
+        // thinking 来源顺序：reasoning_content → reasoning → thinking；空串跳过；generate 无 thinking 不写键。
+        let r = ollama_response_from_chat(
+            &json!({"choices": [{"message": {"content": "ok", "reasoning": "r1"}}]}),
+            "m",
+            "t",
+            false,
+        );
+        assert_eq!(r["message"]["thinking"], "r1");
+        assert!(r.get("thinking").is_none());
+        let r = ollama_response_from_chat(
+            &json!({"choices": [{"message": {"content": "ok", "thinking": "deep"}}]}),
+            "m",
+            "t",
+            true,
+        );
+        assert_eq!(r["thinking"], "deep");
+        assert!(r["response"].as_str().is_some());
+        let r = ollama_response_from_chat(
+            &json!({"choices": [{"message": {"content": "x", "reasoning": "", "thinking": "t"}}]}),
+            "m",
+            "t",
+            false,
+        );
+        assert_eq!(r["message"]["thinking"], "t");
+        // content 为数字 7 → text_of "7"；usage 非对象 → 无计数键。
+        let r = ollama_response_from_chat(
+            &json!({"choices": [{"message": {"content": 7}}], "usage": "x"}),
+            "m",
+            "t",
+            false,
+        );
+        assert_eq!(r["message"]["content"], "7");
+        assert!(r.get("prompt_eval_count").is_none(), "{r}");
+        assert!(r.get("eval_count").is_none(), "{r}");
+        // generate 且无 thinking → 无 thinking 键。
+        let r = ollama_response_from_chat(
+            &json!({"choices": [{"message": {"content": "g"}}]}),
+            "m",
+            "t",
+            true,
+        );
+        assert_eq!(r["response"], "g");
+        assert!(r.get("thinking").is_none(), "{r}");
+
+        // 流帧：标量入参照原样 to_string + 换行。
+        assert_eq!(&ollama_stream_frames(&json!(null))[..], b"null\n");
+        assert_eq!(&ollama_stream_frames(&json!(7))[..], b"7\n");
+        assert_eq!(&ollama_stream_frames(&json!(true))[..], b"true\n");
+        // response 键存在（即使为 null）即按 generate 形状。
+        let nd = ollama_stream_frames(&json!({"model": "g", "response": null, "done": true}));
+        let text = String::from_utf8(nd.to_vec()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let first: Value = serde_json::from_str(lines[0]).unwrap();
+        let last: Value = serde_json::from_str(lines[1]).unwrap();
+        assert!(first["response"].is_null(), "{first}");
+        assert_eq!(first["done"], false);
+        assert_eq!(last["response"], "");
+        assert!(last.get("message").is_none(), "{last}");
+        // first 去掉 done_reason/prompt_eval_count/eval_count；last 保留 created_at null、model 任意类型、计数与自定义 done_reason。
+        let nd = ollama_stream_frames(&json!({
+            "model": 7,
+            "created_at": null,
+            "message": {"role": "assistant", "content": ""},
+            "prompt_eval_count": 3,
+            "done_reason": "custom"
+        }));
+        let text = String::from_utf8(nd.to_vec()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let first: Value = serde_json::from_str(lines[0]).unwrap();
+        let last: Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(first["done"], false);
+        assert!(first.get("done_reason").is_none(), "{first}");
+        assert!(first.get("prompt_eval_count").is_none(), "{first}");
+        assert!(first["created_at"].is_null(), "{first}");
+        assert_eq!(first["model"], 7);
+        assert!(last["created_at"].is_null(), "{last}");
+        assert_eq!(last["model"], 7);
+        assert_eq!(last["prompt_eval_count"], 3);
+        assert_eq!(last["done_reason"], "custom");
+        assert_eq!(last["message"], json!({"role": "assistant", "content": ""}));
+        assert!(last.get("thinking").is_none(), "{last}");
+        assert!(last.get("tool_calls").is_none(), "{last}");
+        // prompt_eval_count 为 null：first 去键、last 原样保留 null。
+        let nd = ollama_stream_frames(&json!({"model": "m", "prompt_eval_count": null}));
+        let text = String::from_utf8(nd.to_vec()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let first: Value = serde_json::from_str(lines[0]).unwrap();
+        let last: Value = serde_json::from_str(lines[1]).unwrap();
+        assert!(first.get("prompt_eval_count").is_none(), "{first}");
+        assert!(last.get("prompt_eval_count").is_some(), "{last}");
+        assert!(last["prompt_eval_count"].is_null(), "{last}");
+    }
 }
