@@ -54660,6 +54660,97 @@ if let Some(desc) = d.get("description") {
 3. **上游巡查**：§4.382.8 记录的上游 yetone/magpie 最近提交未触及 `Usage.gemini()` / 流式 usage 记账；本轮未发现新增上游提交。
 4. **接续候选**：(a) `gemini.rs` `request_to_chat` 剩余分支（`allowedFunctionNames` / `toolConfig` / `codeExecution` 等已有覆盖较多，可挑 `functionDeclarations` 边界）或 `GeminiStreamEncoder::marked_thought` / `text_as` 跨块 hold 未锁分支；(b) `responses.rs` `ResponsesStreamEncoder::on_event` 剩余分支与 `request_to_chat` 未锁分支；(c) `chat.rs` `with_history_tools` 的 `stub_tool` / `declare_tool_names` 直测；(d) 巡查上游 yetone/magpie 新提交。
 
+### 4.384 responses.rs 三个纯测试：同一工具换 id/换名只更新 call_id/name 不改 item_id、多 tool_calls 与空数组、同帧思考+正文与交错输出的 0/1/3/2 顺序、只有思考时 failed 与 usage 逐事件覆盖
+
+#### 4.384.1 本轮范围与依据
+
+`responses.rs`（改前 265614 B / 6281 换行，112 个既有 `#[test]`；生产 L1–1899，`mod tests` 从 L1901 起）里 §4.304 / §4.306 / §4.332 引入的 `ResponsesStreamEncoder`（L1412–1899）已有大量测试（§4.351 L3741–4026、§4.354 L3874–4026、§4.369 L5126–5545、§4.377–§4.379 L5547–6281），但以下分支从未被直接断言：
+
+- **同一工具 index 的第二次分片**：已有测试只有「空 id / 空名不覆盖已有值、参数三段拼接、名字后到」（`tool_call_added_from_arguments_only_then_named_and_empty_arguments_close` B 段 L5172–5225）；从未断言同一 index 第二次带**新的非空 id 与新的非空 name** 时 `call_id` / `name` 被更新、而 `item_id`（`fc_` 前缀，按首次 `cid` 的 `make_id("fc", cid)` 生成）保持不变——因为 `RspToolAcc.item_id` 只在 `insert` 时写一次（L1840），后续只改 `t.call_id` / `t.name`（L1850–1855）。
+- **一个 chunk 里多个 tool_calls**：从未断言同一 `delta.tool_calls` 数组里多个条目按数组顺序逐个插入（`index:2` 先于 `index:0` → output_index 0 给 index 2、1 给 index 0）；第三条**缺 `index`** 时 `unwrap_or(0)` 落到 index 0 上，改掉它的 `call_id` / `name`（`item_id` 不变）且不再发第二个 added；关闭仍按工具 index 升序（0 先、2 后）与 added 顺序相反；第三个条目没有 `arguments` 键不产生 delta。
+- **空的 `delta.tool_calls: []`**：`if let Some(Value::Array(tcs)) = delta.get("tool_calls")`（L1820）对空数组也进分支，先 `ensure_created`、`close_msg_if_open`、`close_think_if_open`；从未断言「只有思考项开着时来一个空数组 → 思考项立刻被关掉（done 三帧）再 completed」「正文开着时来空数组 → 正文项被关掉」且 output 里没有任何工具项。
+- **`function` 非对象 / 字段类型不对**：`tc.pointer("/function/name")` 与 `pointer("/function/arguments")` 只在值是字符串时 `Some`；`{"index":0,"function":"x"}`、`{"index":1,"function":{"name":5,"arguments":7}}`、`{"index":2,"function":{"arguments":null}}` 只把条目插进 `tools`（分配了 output_index）但永远不 `added`，close 时 `added == false` 不关闭也不进 output → 只有 `response.created` 与空 output 的 `response.completed`。
+- **同一个 `delta` 同时带 `reasoning_content` 与 `content`**：`on_event` 先处理思考（L1786–1803）再处理正文（L1804–1819）；思考先 `ensure_created`、`close_msg_if_open`、`ensure_think_started`、delta；正文紧接着 `close_think_if_open`（发出思考项 done 三帧）、`ensure_msg_started`、delta。从未断言这一 14 帧序列与 output `[reasoning, message]`。
+- **交错输出的顺序**：reasoning(0) → text(1) → tool(index 0，output_index 2) → reasoning(3)：第一段思考被正文关闭时入 `finished`，正文被工具关闭时入 `finished`，第三段思考在 `[DONE]` 的 `close_open_items` 里先关（`close_msg_if_open` → `close_think_if_open`）入 `finished`，工具项随后按 index 升序追加 —— 最终 `response.output` 是 **0,1,3,2**（`finished` 在前、工具在后），不是按 output_index 排序；第三段思考的 `output_item.done` 先于工具项的 `output_item.done`。
+- **只有思考项时 `finish()`**：从未断言无 `[DONE]` 时 `finish()` 把开着的 reasoning 项按 done 关掉并发带 `output: [reasoning]` 的 completed。
+- **只有思考项时来 error**：`emit_failed` 同样经 `close_open_items` 关掉思考项；从未断言 failed 的 output 带着按 done 关闭的 reasoning 项（`status: "completed"`）、之前 `usage` 不出现在 failed 里、只插了 id 从未 added 的工具（index 0）不进 output、`reasoning_summary_text.done` 只出现一次且没有 `function_call_arguments.done`。
+- **`usage` 逐事件覆盖**：`if let Some(u) = v.get("usage") { self.usage = u.clone(); }`（L1777–1779）——存在即整体替换，**非对象**（字符串 / 数组 / null）也照抄；已有测试只测了对象与对象之间覆盖；从未断言对象 → 对象 → 字符串 → 数组 依次覆盖后 completed 的 `usage` 是最后的数组 `[1,2]`、正文仍正常拼接；`usage: null` 照抄为 `null`。
+
+本轮**只加 3 个纯测试**锁定这些既有边界（首跑即过，`responses.rs` 生产代码 L1–1899 一行不改），无相关输入逐字节等价旧路径。
+
+#### 4.384.2 规则表
+
+**测试 1：`responses_stream_tool_identity_changes_empty_tool_arrays_and_multi_call_shapes`（L6285–6465）**
+
+| 输入 | 结果 |
+|---|---|
+| 分片 1：`{index:0,id:"call_a",function:{name:"calc",arguments:"{\"x\":"}}`；分片 2：`{index:0,id:"call_b",function:{name:"sum",arguments:"1}"}}`；`[DONE]` | 帧：created / output_item.added / arguments.delta ×2 / arguments.done / output_item.done / completed；added：`id` 以 `fc_` 开头、`call_id:"call_a"`、`name:"calc"`；两次 delta 与 done 的 `item_id` 都是 added 的 id；两个 delta 为 `{"x":` 与 `1}`；done：`id` 不变、`call_id:"call_b"`、`name:"sum"`、`arguments:"{\"x\":1}"`；completed output[0] 同 id、`call_id:"call_b"` |
+| 一个 chunk：`{index:2,id:"c2",function:{name:"two",arguments:"{}"}}`、`{index:0,function:{name:"zero",arguments:"{\"z\":0}"}}`、`{id:"cdef",function:{name:"def"}}`；`[DONE]` | 帧：created / added / delta / added / delta / arguments.done / item.done / arguments.done / item.done / completed；added[0] `output_index:0` `call_id:"c2"`；added[1] `output_index:1` `id` 以 `fc_` 开头、`call_id` 以 `call_` 开头（缺 id 默认）、`name:"zero"`；两个 delta 分别是 `{}` 与 `{"z":0}`；关闭顺序 index 0（`output_index:1`）先：item.done `id` 同 added[1]、`call_id:"cdef"`（缺 index 第三条改的）、`name:"def"`、`arguments:"{\"z\":0}"`；index 2（`output_index:0`）后：`name:"two"`、`call_id:"c2"`；completed output = `[def, two]` |
+| 思考分片 `{reasoning_content:"why"}` 后接 `{tool_calls:[]}`；`[DONE]` | 帧：created / added / reasoning_summary_part.added / text.delta / text.done / part.done / item.done / completed；text.done `text:"why"`；completed output 只有 1 个 reasoning 项（无工具项） |
+| 正文分片 `{content:"hi"}` 后接 `{tool_calls:[]}`；`[DONE]` | 帧：created / added / content_part.added / output_text.delta / output_text.done / content_part.done / output_item.done / completed；output[0] 文本 `"hi"`（空 tool_calls 把正文关掉且无工具项） |
+| 一个 chunk：`tool_calls: [{index:0,function:"x"},{index:1,function:{name:5,arguments:7}},{index:2,function:{arguments:null}}]`；`[DONE]` | 仅 `response.created` + `response.completed`；completed output 为空数组（三条均未 added） |
+
+**测试 2：`responses_stream_interleaved_reasoning_text_same_delta_and_mixed_output_order`（L6468–6604）**
+
+| 输入 | 结果 |
+|---|---|
+| 同一 delta `{reasoning_content:"why", content:"Hi"}`；`[DONE]` | 14 帧：created / added(reasoning,idx0) / part.added / reasoning text.delta / text.done / part.done / item.done / added(message,idx1) / content_part.added / output_text.delta / text.done / content_part.done / item.done / completed；output = `[reasoning "why", message "Hi"]` |
+| reasoning "a" → content "b" → tool index 0 `{id:"call_t",function:{name:"f",arguments:"{}"}}` → reasoning "c"；`[DONE]` | 末尾 completed；output 长度 4，类型顺序 `["reasoning","message","reasoning","function_call"]`，文本 `"a"` / `"b"` / `"c"` / name `"f"`；added 四个输出 index 0(reasoning)、1(message)、2(function_call)、3(reasoning)；item.done 四个，第三个（index 3）是第二段 reasoning、第四个（index 2）是 function_call（done 顺序先思考后工具）；第二段 reasoning id 与第一段不同；output[2]/[3] 的 id 分别等于 done[2]/[3] 的 item.id |
+| 只有 `{reasoning_content:"hmm"}`（无 `[DONE]`），再 `finish()` | 8 帧：created / added / part.added / text.delta / text.done / part.done / item.done / completed；output[0] `summary[0].text:"hmm"`、`status:"completed"` |
+
+**测试 3：`responses_failed_after_thinking_only_and_usage_replacement_details`（L6607–6672）**
+
+| 输入 | 结果 |
+|---|---|
+| `{usage:{prompt_tokens:3},choices:[{delta:{reasoning_content:"deep"}}]}` → `{choices:[{delta:{tool_calls:[{index:0,id:"only_id"}]}}]}` → `{error:{status:500,message:"kaboom"}}` → `[DONE]` | 末帧 `response.failed`；`status:"failed"`；`error == {"code":"server_error","message":"kaboom"}`；`response` 无 `usage` 键；output 仅 1 项：`type:"reasoning"`、`summary[0].text:"deep"`、`status:"completed"`；`response.reasoning_summary_text.done` 只出现 1 次；全程无 `response.function_call_arguments.done`（只插 id 未 added 的工具不进 output） |
+| usage 分片 `{prompt_tokens:1}`+正文 "a" → `{usage:{prompt_tokens:9,total_tokens:10}}` → `{usage:"oops"}` → 带正文 "b" 的 `{usage:[1,2]}` → `[DONE]` | completed `usage == [1,2]`（非对象照抄、最后生效）；output[0] 文本 `"ab"` |
+| `{usage:null,choices:[{delta:{content:"x"}}]}` → `[DONE]` | completed 的 `usage` 为 JSON `null`（`usage` 存在即 clone，null 也无条件覆盖） |
+
+既有测试全部不改仍过；gw-protocol 745 → **748 passed**（responses::tests:: 112 → 115）。
+
+#### 4.384.3 契约与逐字节等价范围
+
+- **生产代码零改动**：只在 `mod tests` 末尾追加 §4.384 注释 + 3 个 `#[test]`；`responses.rs` L1–6281（全部生产代码与既有测试）与 v0.2.280 / §4.384 发布态逐字节一致。
+- **只锁定既有行为**：`add_4384_responses.py` 首跑前自检（无 `\r`、以 `\n}\n` 结尾、不含 `§4.384`、`fn response_from_chat(` / `fn collect_sse_events(` 各唯一）通过；`rustfmt` 后 `responses::tests::` **115 passed**（112 + 3）首跑即过，未改任何断言。
+- **既有测试不重叠**：§4.369 的 `tool_call_added_from_arguments_only_then_named_and_empty_arguments_close`（L5129）只覆盖空 id/空名**不覆盖**已有值、参数三段拼接与空 arguments；`out_of_order_tool_indexes_close_by_index_and_failed_has_no_usage`（L3791）只覆盖 index 1、0 两个 added 工具加一个只有 id 的 index 2 与 failed 不带 usage；`thinking_text_thinking_opens_a_second_reasoning_item_for_responses`（L3159）与 `a_second_text_segment_after_an_interleaved_reasoning_opens_a_new_message`（L3271）只覆盖思考/正文两种项交错；`usage_choice_and_delta_type_gates_on_responses_stream`（L5349）只覆盖 usage 为对象时的替换；均未触及新的 call_id/name 覆盖、多 tool_calls（含缺 index）、空 tool_calls 数组、同帧思考+正文、工具与 finished 混合输出顺序、only-thinking 的 finish/failed、usage 非对象覆盖。
+
+#### 4.384.4 与上游的差异 / 说明
+
+- **`item_id` 只在首次插入时生成**：`RspToolAcc.item_id = make_id("fc", &cid)`（L1840）用的是首次见到的 `call_id`（非空 `id` 或默认 `call_<hash>`）；同一 index 后续新 id 只改 `t.call_id`，`item_id` 不变。`arguments.done` / `output_item.done` / `function_call_arguments.delta` 的 `item_id` 全程一致。
+- **缺 `index` 落到 0**：`tc.get("index").and_then(Value::as_u64).unwrap_or(0)`（L1825）——字符串 `"zero"`、负数、浮点、缺失都当 0，改的是 index 0 那一项（已有 §4.369 测过 `"zero"` 作为唯一工具的情况；本轮测的是它在多工具 chunk 里覆盖 index 0 的 call_id/name）。
+- **空 `tool_calls` 数组也会关闭开着项**：分支只看 `delta.get("tool_calls")` 是否为数组，不判空；`ensure_created` / `close_msg_if_open` / `close_think_if_open` 无条件执行。这是与上游 `responsesEncoder.event` 一致的行为（`tool_calls` 数组存在即视为工具轮开始）。
+- **输出顺序 = 关闭顺序，工具固定在 finished 之后**：`finished` 按关闭顺序收集 reasoning/message 项；`close_open_items`（L1662–1701）先 `close_msg_if_open` 再 `close_think_if_open` 再取 `finished`，之后才按 index 升序追加工具项。交错时输出顺序不等于 output_index 排序（0,1,3,2），测试已固化。
+- **`usage` 存在即整体替换**：`v.get("usage")` 不看类型；只有 key 缺失才保留旧值。null/字符串/数组都会原样出现在 completed（或 finish 时的）`response.usage`。`emit_failed` 不带 usage。
+- **未移植**：无新增（本轮纯测试）。
+
+#### 4.384.5 新增测试（3 个，`mod tests` 末尾 L6282–6672，末 `}` L6673）
+
+| 测试（L） | 覆盖 |
+|---|---|
+| `responses_stream_tool_identity_changes_empty_tool_arrays_and_multi_call_shapes`（L6285–6465） | 同一 index 新 id/新名称只改 call_id/name 不改 item_id；多 tool_calls 含缺 index 覆盖 index 0、按 index 升序关闭；空 tool_calls 数组关思考/正文项且无工具项；非对象 `function` / 坏类型字段不 added |
+| `responses_stream_interleaved_reasoning_text_same_delta_and_mixed_output_order`（L6468–6604） | 同帧思考+正文 14 帧与 output；reasoning→text→tool→reasoning 输出 0,1,3,2 与 done 顺序；only-thinking 无 DONE 时 finish 补 done+completed |
+| `responses_failed_after_thinking_only_and_usage_replacement_details`（L6607–6672） | only-thinking + id-only 工具后 error 的 failed output/无 usage；usage 对象→对象→字符串→数组→null 逐事件覆盖；正文拼接不受影响 |
+
+既有测试全部不改仍过；gw-protocol 745 → **748 passed**（responses::tests:: 112 → 115）。
+
+#### 4.384.6 变更文件、门禁与提交
+
+- `crates/gw-protocol/src/responses.rs`：§4.384 前 265614 B / 6281 换行 / 0 CR blob `8f8d7ef2…` → **284371 B / 6673 换行（split 6674 末空串）/ 0 CR**，blob `422c2431107e5b20bcd08011b844d187816fbc4e`。
+- 改动：仅 `mod tests` 末尾（§4.384 注释 L6282、`#[test]` L6284 / fn L6285–6465 测试 1、`#[test]` L6467 / fn L6468–6604 测试 2、`#[test]` L6606 / fn L6607–6672 测试 3、末 `}` L6673）；生产代码 L1–1899 零改动。
+- 提交：`test(responses): pin stream tool identity changes, empty tool arrays, interleaved output order and usage replacement edges (§4.384)`，父 `68de0e60db19671281dc70517075373f1767ecd0`（bump 0.2.280），commit `b50fac084c1131b2a7f07aaa2f2e1ea5fbcd1653`，tree `fa124be80cf167b146d1ec1c3dbf1630d44edd28`。
+- 门禁（`CARGO_INCREMENTAL=0`）：`rustfmt --edition 2021 crates/gw-protocol/src/responses.rs` RC=0；`rustfmt --check` RC=0；`cargo test -p gw-protocol responses::tests::` 115 passed；`cargo test -p gw-protocol` **748 passed**（745 + 3）RC=0；`cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-api 99 / gw-cli 4 / gw-core 34 / gw-protocol 748 / gw-runtime 146 / Doc-tests 0）；`cargo clippy -p gw-protocol --all-targets` RC=0（5 条既有 warning 全在 `chat.rs` L1648 / L1868 / L3737 / L3773 / L3815，本轮新增零条）。
+
+#### 4.384.7 行号对照（`responses.rs` §4.384 后：284371 B / 6673 换行 / 0 CR）
+
+- 生产（未动）：L1170–1179 `RspToolAcc`；L1412–1431 `ResponsesStreamEncoder` 结构；L1434–1453 `new`；L1473–1517 `ensure_msg_started`；L1519–1560 `ensure_think_started`；L1562–1609 `close_think_if_open`；L1611–1657 `close_msg_if_open`；L1662–1701 `close_open_items`；L1703–1722 `emit_completed`；L1728–1747 `emit_failed`；L1751–1890 `on_event`（思考 L1784–1803、正文 L1804–1819、tool_calls L1820–1888）；L1892–1898 `finish`；`mod tests` L1901；**§4.384 注释 L6282、测试 1 L6284–6465、测试 2 L6467–6604、测试 3 L6606–6672、末 `}` L6673**。
+
+#### 4.384.8 已知取舍与接续
+
+1. **纯测试、零生产改动**：3 个测试首跑即过；未改生产一行，未改任何断言。
+2. **易误读行为被固化**：同一 index 新 id 不改 item_id；缺 index 当 0 且可覆盖 index 0 的 call_id/name；空 tool_calls 数组也关开着项；混合输出顺序为 finished 在前、工具按 index 升序在后；usage 非对象照抄；failed 不带 usage。日后若改实现需同步改本测试。
+3. **上游巡查**：§4.384.8 记录的上游 yetone/magpie 最近提交未触及 `responsesEncoder.event` 的 tool_calls/usage 分支；本轮未发现需要移植的新上游行为。
+4. **接续候选**：(a) `responses.rs` `request_to_chat` 剩余未锁分支（`tool_choice` 对象 type function 取 `o.function.name` 的回落、`allowed_tools` 缺 mode/未知 type 的 `tool_choice`、namespace 工具在顶层直接 `ct.push` 不去重、function_call_output 的 `id` 不回落、非字符串 `input` 项等，需先核对 §4.367/§4.377/§4.379 已覆盖）；(b) `gemini.rs` `request_to_chat` 的 `functionDeclarations` / `toolConfig` 边界与 `GeminiStreamEncoder::marked_thought` / `text_as` 跨块 hold；(c) `chat.rs` `with_history_tools` 的 `stub_tool` / `declare_tool_names` 直测；(d) 巡查上游 yetone/magpie 新提交。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
