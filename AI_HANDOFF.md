@@ -54751,6 +54751,111 @@ if let Some(desc) = d.get("description") {
 3. **上游巡查**：§4.384.8 记录的上游 yetone/magpie 最近提交未触及 `responsesEncoder.event` 的 tool_calls/usage 分支；本轮未发现需要移植的新上游行为。
 4. **接续候选**：(a) `responses.rs` `request_to_chat` 剩余未锁分支（`tool_choice` 对象 type function 取 `o.function.name` 的回落、`allowed_tools` 缺 mode/未知 type 的 `tool_choice`、namespace 工具在顶层直接 `ct.push` 不去重、function_call_output 的 `id` 不回落、非字符串 `input` 项等，需先核对 §4.367/§4.377/§4.379 已覆盖）；(b) `gemini.rs` `request_to_chat` 的 `functionDeclarations` / `toolConfig` 边界与 `GeminiStreamEncoder::marked_thought` / `text_as` 跨块 hold；(c) `chat.rs` `with_history_tools` 的 `stub_tool` / `declare_tool_names` 直测；(d) 巡查上游 yetone/magpie 新提交。
 
+### 4.385 gemini.rs 三个纯测试：request_to_chat 的请求体/ generationConfig 形状（非对象 Err、candidateCount 仅 u64、null 字段透传）、tools 与 allowedFunctionNames 的畸形声明/空名单/非字符串元素、contents 与 parts 的跳过规则及 thought 非布尔与空串 text 吞掉 inlineData
+
+#### 4.385.1 本轮范围与依据
+
+`gemini.rs`（改前 318495 B / 7338 换行，177 个既有 `#[test]`；生产 L1–1836，`mod tests` 从 L1838 起）里 `request_to_chat`（L282–835）是 Gemini `generateContent` → Chat 的翻译入口，既有测试已覆盖大量正常路径与 §4.290–§4.345 的专项规则（见下），但对**畸形/边界输入的形状容错**有整块未直接断言：
+
+- **请求体与 `generationConfig` 形状**：只有 `rejects_multiple_candidates`（L1923）测过 `candidateCount: 2`；从未断言非对象请求体一律 `Err("请求体必须是 JSON 对象")`；空对象只产出 `{model, stream, messages: []}` 且 body 里的 `model`/`stream` 不起作用；`candidateCount` 只有 **u64** 才检查（`0` / `1` 通过，`-1` / `1.5` / `"2"` / `null` / `true` 因 `as_u64` 为 None 不报错，`3` / `u64::MAX` 同样报 `candidateCount > 1 暂不支持多候选转发`）；`generationConfig` 为 `null` / `[]` / `7` / `"x"` 时不报错也不写任何采样字段（`Value::get` 对非对象返回 None）；四个采样字段 `temperature` / `topP` / `maxOutputTokens` / `stopSequences` 是**原样 clone**（`null` 也写出 `temperature: null` 等），未知键丢弃；`systemInstruction` 与 `system_instruction` 并存时 camelCase 赢（`gemini_camel` 只丢 snake 键）、只有 snake 也生效；系统提示 `extract_gemini_system` 的 `thought` 只认布尔 `true`（`1` / `"true"` 不跳过）。
+- **`tools` / `functionDeclarations` / `toolConfig`**：既有 §4.329 测试（L4480–4547）与 §4.331 测试（L4617–4704）只覆盖正常声明与已知 mode；从未断言 `tools` 为 `null` / `{}` / `"x"` / `7` / `[]` / 项里 `functionDeclarations` 为 `[]` / `null` / 对象 / 字符串时不写 `tools` 键；声明项为 `null` / `7` / `"x"` / `{}` / `name` 缺失·`null`·`7` 时跳过，但 **`name: ""`（空串）被接受**；`description` 非字符串（`7`）照抄、`parameters` 非对象（`7`）经 `gemini_json_schema(7) = 7` 照抄；`parametersJsonSchema: 7` 原样用；多 tool 条目按顺序合并、同名声明**不去重**；`allowedFunctionNames: []` 与全是非字符串元素（`[7, null, true]`）都等价空名单 → 不过滤；名单里的非字符串元素被丢弃（`["a", 7, null, true]` ≡ `["a"]`）；ANY + 名单 `[""]` + 声明 `name: ""` → `tool_choice: "name:"`；ANY + 名单唯一但过滤后同名声明有两条（`ct_names.len() == 2`）→ `required`；`toolConfig` 为 `null` / `[]` / `"x"` / `7` 或 `functionCallingConfig` 为 `null` / `[]` / `7` → 不写 `tool_choice`；`mode` 非字符串（`7` / `null` / `true` / `["ANY"]`）→ `auto` 且不过滤。
+- **`contents` / `parts`**：从未断言 `contents` 为 `null` / `{}` / `"x"` / `7` 时 `messages: []`；content 项为 `"junk"` / `7` / `null` / `{}` / 缺 `parts` / `parts: null` / `parts: "x"` 时整项跳过；`role` 非字符串或 `null` 当 `user`；part 为 `"junk"` / `7` / `null` / `{}` / 未知键 / `text: 7` 不产出内容；`thought: 1` / `"true"` / `false` 不跳过（只有布尔 `true` 跳过）；**`text` 键存在且是字符串（哪怕是空串 `""`）就留在 text 分支**——空串不产出 part，但也不会落到后面的 `inlineData` / `fileData` 分支；`inlineData` 的 `mimeType: ""` 按原值进 data URL（`data:;base64,AA`，不是回落 `image/png`），缺失或非字符串才回落 `image/png`，`data` 非字符串按空串；`inlineData` 非 `image/` 类型折成 `[attachment 类型]`；`fileData` 空对象 → `[attachment application/octet-stream]`，`mimeType: ""` 回退 `application/octet-stream`，`fileUri` 非字符串当缺失，四条全 text part 拼成一个字符串。
+
+本轮**只加 3 个纯测试**锁定这些既有边界（首跑即过，`gemini.rs` 生产代码 L1–1836 一行不改），无相关输入逐字节等价旧路径。
+
+#### 4.385.2 规则表
+
+**测试 1：`request_to_chat_body_generation_config_shapes_and_system_instruction_precedence`（L7342–7459）**
+
+| 输入 | 结果 |
+|---|---|
+| 请求体 `null` / `[]` / `"x"` / `7` / `true` | `Err("请求体必须是 JSON 对象")` |
+| `{}` | `{"model":"g","stream":false,"messages":[]}` |
+| `{"model":"ignored","stream":true,"contents":[]}` | `model:"arg-model"`、`stream:false`、`messages:[]`（参数覆盖 body） |
+| `{}` 且 `stream=true` | `stream:true` |
+| `generationConfig.candidateCount` 为 `0` / `1` / `-1` / `1.5` / `"2"` / `null` / `true` | `Ok`，`messages:[]`，输出不含 `candidate_count` / `candidateCount` 键 |
+| `candidateCount` 为 `2` / `3` / `u64::MAX` | `Err("candidateCount > 1 暂不支持多候选转发")` |
+| `generationConfig` 为 `null` / `[]` / `7` / `"x"`（带一条 user 文本 `hi`） | `Ok`，不含 `temperature` / `top_p` / `max_tokens` / `stop` / `reasoning_effort` / `response_format`；`messages[0].content == "hi"` |
+| `generationConfig: {temperature:null, topP:null, maxOutputTokens:null, stopSequences:null, unknownField:1}` | `temperature:null`、`top_p:null`、`max_tokens:null`、`stop:null`；`unknownField`/`unknown_field` 均无 |
+| `generationConfig: {temperature:"hot", topP:0, maxOutputTokens:0, stopSequences:[]}` | `temperature:"hot"`、`top_p:0`、`max_tokens:0`、`stop:[]` |
+| `systemInstruction:"camel sys"` + `system_instruction:"snake sys"` + user `hi` | `messages[0] == {"role":"system","content":"camel sys"}` |
+| 只有 `system_instruction: {parts:[{text:"s1"},{thought:true,text:"skip"},{text:"s2"}]}` | `messages[0].content == "s1\n\ns2"` |
+| `systemInstruction.parts` 含 `thought:1` 的 `"a"`、`thought:"true"` 的 `"b"`、`thought:true` 的 `"c"` | `messages[0].content == "a\n\nb"`（只有布尔 `true` 跳过） |
+
+**测试 2：`request_to_chat_tools_declarations_and_allowed_names_shape_edges`（L7462–7595）**
+
+| 输入 | 结果 |
+|---|---|
+| `tools` 为 `null` / `{}` / `"x"` / `7` / `[]` / `[{}]` / `["junk",7,null]` / `[{functionDeclarations:[]}]` / `[{functionDeclarations:null}]` / `[{functionDeclarations:{name:"x"}}]` / `[{functionDeclarations:"x"}]` | 不含 `tools` 键 |
+| 声明 `null`、`7`、`"x"`、`{}`、`{name:null}`、`{name:7}`、`{name:""}`、`{name:"a",description:7,parameters:7}`；第二 tool 项 `"junk"` 跳过；第三项 `{name:"a",parametersJsonSchema:7}`、`{name:"b",description:"bee",parameters:{type:"OBJECT",properties:{x:{type:"INTEGER",nullable:true}}}}` | `tools` 四条，名字 `["", "a", "a", "b"]`；`tools[0].function` 无 `description`；`tools[1].function.description == 7`、`parameters == 7`；`tools[2].function.parameters == 7`；`tools[3].function.parameters == {"type":"object","properties":{"x":{"type":["integer","null"]}}}`；无 `tool_choice` |
+| `tools` 声明 `a`,`b`；`functionCallingConfig {mode:"ANY", allowedFunctionNames:[]}` | 两条声明都留；`tool_choice == "required"` |
+| `mode:"any"`（小写）、名单 `["a",7,null,true]`；声明 `a`,`b` | 过滤后只剩 `a`；`tool_choice == "name:a"` |
+| `mode:"VALIDATED"`、名单 `[7,null,true]`；声明 `a`,`b` | 不过滤（名单为空）；`tool_choice == "auto"` |
+| `mode:"ANY"`、名单 `[""]`；声明 `""`,`a` | 只剩空名声明；`tool_choice == "name:"` |
+| `mode:"ANY"`、名单 `["a"]`；声明 `a`,`a` | 两条都留；`ct_names.len()==2` → `tool_choice == "required"` |
+| `toolConfig` 为 `null` / `[]` / `"x"` / `7` | 无 `tool_choice` |
+| `toolConfig.functionCallingConfig` 为 `null` / `[]` / `7` | 无 `tool_choice` |
+| `mode` 为 `7` / `null` / `true` / `["ANY"]`、名单 `["a"]`；声明 `a`,`b` | 两条都留（不过滤）；`tool_choice == "auto"` |
+
+**测试 3：`request_to_chat_contents_parts_shapes_thought_flag_and_inline_file_edges`（L7598–7684）**
+
+| 输入 | 结果 |
+|---|---|
+| `contents` 为 `null` / `{}` / `"x"` / `7` | `messages == []` |
+| `contents` 项：`"junk"`、`7`、`null`、`{}`、`{role:"model"}`、`{role:"model",parts:null}`、`{role:"model",parts:"x"}`、`{role:7,parts:[{text:"r7"}]}`、`{role:null,parts:[{text:"rn"}]}` | 前七项无消息；后两项各自成 `{"role":"user","content":"r7"}` 与 `{"role":"user","content":"rn"}`（共 2 条） |
+| user `parts`：`"junk"`、`7`、`null`、`{}`、`{foo:"bar"}`、`{text:7}`；model `parts:[{thought:true,text:"hidden"}]` | `messages == []` |
+| user `parts`：`{thought:1,text:"a"}`、`{thought:"true",text:"b"}`、`{thought:false,text:"c"}`、`{thought:true,text:"skip"}` | 一条消息 `content == "abc"` |
+| user `parts`：`{text:"",inlineData:{mimeType:"image/png",data:"AA"}}`、`{text:"",fileData:{mimeType:"image/png",fileUri:"https://x/i.png"}}`、`{text:"kept"}` | 一条消息 `content == "kept"`（空串 text 不落到 inlineData/fileData） |
+| user `parts`：`{inlineData:{mimeType:"",data:"AA"}}`、`{inlineData:{mimeType:7,data:5}}`、`{inlineData:{data:"BB"}}`、`{inlineData:{mimeType:"text/plain",data:"CC"}}` | `content == [{"type":"image_url","image_url":{"url":"data:;base64,AA"}}, {"type":"image_url","image_url":{"url":"data:image/png;base64,"}}, {"type":"image_url","image_url":{"url":"data:image/png;base64,BB"}}, {"type":"text","text":"[attachment text/plain]"}]` |
+| user `parts`：`{fileData:{}}`、`{fileData:{mimeType:"",fileUri:"gs://x/a"}}`、`{fileData:{mimeType:"text/plain",fileUri:7}}`、`{fileData:{mimeType:7,fileUri:null}}` | 四条全 text → `content == "[attachment application/octet-stream][attachment application/octet-stream: gs://x/a][attachment text/plain][attachment application/octet-stream]"` |
+
+既有测试全部不改仍过；gw-protocol 748 → **751 passed**（gemini::tests:: 177 → 180）。
+
+#### 4.385.3 契约与逐字节等价范围
+
+- **生产代码零改动**：只在 `mod tests` 末尾追加 §4.385 注释 + 3 个 `#[test]`；`gemini.rs` L1–7338（全部生产代码与既有测试）与 v0.2.281 / §4.385 发布态逐字节一致。
+- **只锁定既有行为**：`add_4385_gemini.py` 首跑前自检（无 `\r`、以 `\n}\n` 结尾、不含 `§4.385`、`fn request_to_chat(` / `fn gemini_camel(` 各唯一）通过；`rustfmt` 后 `gemini::tests::` **180 passed**（177 + 3）首跑即过，未改任何断言。
+- **既有测试不重叠**：§4.325–§4.345 的 `request_to_chat` 测试（L1923、L4242–4380、L4480–4547、L4617–4704、L5432、L5577、L5626、L5657）只覆盖 `candidateCount:2`、正常 schema / thinkingConfig / allowedFunctionNames 的 ANY·AUTO·VALIDATED 已知 mode、description:null、parametersJsonSchema 正例与 snake 端到端；均未触及非对象请求体、非 u64 candidateCount、generationConfig 非对象与 null 字段、空串声明名、`allowedFunctionNames` 空数组/非字符串元素、`toolConfig` 非对象、`mode` 非字符串、`contents`/`parts` 非数组与非对象项、`thought` 非布尔、空串 text 吞掉 inlineData/fileData、inlineData 空 mimeType 与非 image 类型。
+
+#### 4.385.4 与上游的差异 / 说明
+
+- **`candidateCount` 只查 `as_u64`**：`gc.get("candidateCount").and_then(Value::as_u64)`（L294）——JSON `2.0` 在 serde 里是 f64 不是 u64（`as_u64` 对浮点返回 None），`"2"` / `-1` / `null` 同样跳过；只有整数 u64 > 1 才 Err。上游 `parseGemini` 读 Go `int` 对小数字符串会解码失败落零，行为等价于不拒绝。
+- **非对象 `generationConfig` 不报错**：`if let Some(gc) = src.get("generationConfig")`（L661）只看键存在；`gc.get(...)` 对 `null`/数组/数字/字符串返回 None，四个字段与 thinkingConfig、responseMimeType 全部跳过，输出不带任何采样键。
+- **采样字段原样 clone**：`temperature` / `topP` / `maxOutputTokens` / `stopSequences` 的值（包括 `null`、`0`、`[]`、非数字字符串）原样写入 `temperature` / `top_p` / `max_tokens` / `stop`，不做类型校验——与上游把 proto 字段解成零值再序列化不同，这是本地既有的逐字节契约（§4.283 起的旧路径），测试已固化。
+- **`systemInstruction` 优先于 `system_instruction`**：`src.get("systemInstruction").or_else(|| src.get("system_instruction"))`（L306–308），同时存在取前者；且 `gemini_camel` 遇到 snake 键时因 `m.contains_key("systemInstruction")` 丢弃 snake 版本（L199–201），两条路径结论一致。
+- **`text` 键存在即进 text 分支**：`if let Some(t) = p.get("text").and_then(Value::as_str)`（L382）——`{"text":"","inlineData":...}` 的 `text` 是字符串（空串），进入 text 分支后 `!t.is_empty()` 为假不 push，且不会落到 `else if inlineData`。这是 §4.343 引入的行为（上游 `p.Text != "" || p.Signature != ""` 才产生 Text part，本地无 signature 层）；非字符串 `text: 7` 时 `and_then(as_str)` 为 None 才落到后续分支（测试 3 中 `text: 7` 单独无其它键，不产出）。
+- **`inlineData` 的 mimeType 空串不回退**：`raw_mt.filter(|s| !s.is_empty() && !s.starts_with("image/"))`（L402）对空串过滤失败走 else，`let mt = raw_mt.unwrap_or("image/png")`（L406）——空串是 `Some("")` 所以 `unwrap_or` 不触发，得 `data:;base64,AA`；只有缺失/非字符串才是 `image/png`。`fileData` 则不同：`filter(|s| !s.is_empty()).unwrap_or("application/octet-stream")`（L423–424）空串回退。
+- **空名声明被接受**：`d.get("name").and_then(Value::as_str)`（L754）只要求是字符串，`""` 通过并进入 `ct_names`；ANY + `allowedFunctionNames: [""]` 时 `forced` 三条件全真，得 `"name:"`。
+- **未移植**：无新增（本轮纯测试）。
+
+#### 4.385.5 新增测试（3 个，`mod tests` 末尾 L7339–7684，末 `}` L7685）
+
+| 测试（L） | 覆盖 |
+|---|---|
+| `request_to_chat_body_generation_config_shapes_and_system_instruction_precedence`（L7342–7459） | 非对象 Err 五种；空体/参数覆盖 body 的 model·stream；candidateCount 全部取值；generationConfig 四种非对象；四个采样字段 null 透传与 odd 值；未知键丢弃；systemInstruction vs snake 优先级；系统提示 thought 只认 bool |
+| `request_to_chat_tools_declarations_and_allowed_names_shape_edges`（L7462–7595） | tools 11 种不写；畸形/无名/空名声明与 `parametersJsonSchema:7`、非对象 parameters 照抄、nullable 规范化；ANY+空名单 required；小写 any+混合名单 name:a；VALIDATED 全非串名单 auto；空名+`[""]` name:；同名重复 required；toolConfig/fcc 非对象不写 choice；mode 非字符串 auto 且不过滤 |
+| `request_to_chat_contents_parts_shapes_thought_flag_and_inline_file_edges`（L7598–7684） | contents 四种非数组；7 种坏 content 项跳过；role 7/null→user；part 非对象/未知键/text 非串不产出；thought 1/"true"/false 不跳过；空串 text 吞掉 inlineData/fileData；inlineData 四种 mimeType/data；fileData 四种空 mimeType/坏 fileUri 拼成一个字符串 |
+
+既有测试全部不改仍过；gw-protocol 748 → **751 passed**（gemini::tests:: 177 → 180）。
+
+#### 4.385.6 变更文件、门禁与提交
+
+- `crates/gw-protocol/src/gemini.rs`：§4.385 前 318495 B / 7338 换行 / 0 CR blob `da65b032…` → **336545 B / 7685 换行（split 7686 末空串）/ 0 CR**，blob `a0ba570d454eb0d2bed2361d29ed182785a2b001`。
+- 改动：仅 `mod tests` 末尾（§4.385 注释 L7339、`#[test]` L7341 / fn L7342–7459 测试 1、`#[test]` L7461 / fn L7462–7595 测试 2、`#[test]` L7597 / fn L7598–7684 测试 3、末 `}` L7685）；生产代码 L1–1836 零改动。
+- 提交：`test(gemini): pin request_to_chat body/config/tools/contents shape edges (§4.385)`，父 `23951d8b108a1daf8a8af39e10ad43c922e37d8b`（bump 0.2.281），commit `PLACEHOLDER_CODE`，tree `PLACEHOLDER_TREE`。
+- 门禁（`CARGO_INCREMENTAL=0`）：`rustfmt --edition 2021 crates/gw-protocol/src/gemini.rs` RC=0；`rustfmt --check` RC=0；`cargo test -p gw-protocol gemini::tests::` 180 passed；`cargo test -p gw-protocol` **751 passed**（748 + 3）RC=0；`cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-api 99 / gw-cli 4 / gw-core 34 / gw-protocol 751 / gw-runtime 146 / Doc-tests 0）；`cargo clippy -p gw-protocol --all-targets` RC=0（5 条既有 warning 全在 `chat.rs` L1648 / L1868 / L3737 / L3773 / L3815，本轮新增零条）。
+
+#### 4.385.7 行号对照（`gemini.rs` §4.385 后：336545 B / 7685 换行 / 0 CR）
+
+- 生产（未动）：L21–36 `extract_gemini_system`；L45–66 `unwrap_function_response`；L78–140 `gemini_json_schema`；L144–155 `gemini_own_key`；L159–170 `snake_to_camel_key`；L176–208 `camel_keys`；L213–217 `gemini_camel`；L224–265 `GeminiSynthId`；L273–279 `gemini_call_args`；L282–835 `request_to_chat`（candidateCount L293–299、systemInstruction L306–312、contents L317–658、generationConfig L661–721、toolConfig L727–746、tools L748–797、tool_choice L806–832）；L840–912 `push_gemini_segment`；L918–924 `json_mime`；L939–969 `thinking_effort`；L974–983 `delta_thinking`；L989–1016 `chat_choice_index`；L1023–1057 `parts_text`；L1070–1072 `trim_lead_space`；L1079–1147 `MdCode`；L1154–1169 `split_leading_thought`；L1172–1236 usage 族；L1240–1341 `response_from_chat`；L1352–1383 `GeminiStreamEncoder`；L1385–1547 impl；L1549–1589 `flush_final`；L1594–1637 错误助手；L1639–1835 `impl StreamEncoder`；`mod tests` L1838；**§4.385 注释 L7339、测试 1 L7341–7459、测试 2 L7461–7595、测试 3 L7597–7684、末 `}` L7685**。
+
+#### 4.385.8 已知取舍与接续
+
+1. **纯测试、零生产改动**：3 个测试首跑即过；未改生产一行，未改任何断言。
+2. **易误读行为被固化**：`candidateCount` 只拒绝 u64 且 >1；非对象 `generationConfig` 静默忽略；采样字段 `null` 原样透传；`name: ""` 声明被接受且可被 ANY+`[""]` 强制成 `"name:"`；`allowedFunctionNames` 空数组/全非串与「无名单」等价（不过滤）；`mode` 非字符串落 `auto`；`text: ""` 吞掉同 part 的 `inlineData`/`fileData`；`inlineData.mimeType: ""` 不回退 `image/png` 而 `fileData.mimeType: ""` 回退 `application/octet-stream`。日后若改实现需同步改本测试。
+3. **上游巡查**：上游 yetone/magpie 近期提交未触及 `parseGemini` 的请求体/声明/part 形状容错；本轮未发现需要移植的新上游行为。
+4. **接续候选**：(a) `responses.rs` `request_to_chat` 剩余未锁分支（tool_choice 对象 type function 取 `o.function.name` 的回落、allowed_tools 缺 mode/未知 type、namespace 顶层展开不去重、function_call_output 的 `id` 不回落、非字符串 `input` 项等，先核对既有覆盖）；(b) `gemini.rs` `push_gemini_segment` 的 `tool_responses` + `seen_parts` 与 `role=="user"` 合并顺序剩余边界、`GeminiStreamEncoder::marked_thought` / `text_as` 跨块 hold；(c) `chat.rs` `with_history_tools` 的 `stub_tool` / `declare_tool_names` 直测；(d) `completions.rs` / `sse.rs` 剩余边界；(e) 巡查上游 yetone/magpie 新提交。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
