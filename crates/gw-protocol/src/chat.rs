@@ -12343,4 +12343,300 @@ mod tests {
         assert_eq!(joined[0]["reasoning_content"], json!("r1\n\nr2"));
         assert_eq!(joined[0]["tool_calls"].as_array().unwrap().len(), 2);
     }
+
+    // ---- §4.380：plain_text_parts / text_parts_as_string 的非对象与缺键 part；movable_tool_images / append_user_content 直接边界；tool_images_follow_tool_messages 的空白正文、插入位置与名字查找；with_reasoning_on_tool_turns 的 after_tool 状态与字段类型边界 ----
+
+    #[test]
+    fn plain_text_and_text_parts_non_object_missing_keys_and_other_messages_edges() {
+        // plain_text_parts：空列表 / 非对象 / 键数不是 2 / type 缺失或非串 / text 缺失或非串都 None。
+        assert_eq!(plain_text_parts(&[]), None);
+        assert_eq!(plain_text_parts(&[json!("x")]), None);
+        assert_eq!(plain_text_parts(&[json!(null)]), None);
+        assert_eq!(
+            plain_text_parts(&[json!({"type": "text", "text": "a", "extra": 1})]),
+            None
+        );
+        assert_eq!(plain_text_parts(&[json!({"text": "a"})]), None);
+        assert_eq!(plain_text_parts(&[json!({"type": 7, "text": "a"})]), None);
+        assert_eq!(plain_text_parts(&[json!({"type": "text"})]), None);
+        assert_eq!(
+            plain_text_parts(&[json!({"type": "text", "text": 5})]),
+            None
+        );
+        // 三项全合格：用单个换行拼接；空串项保留。
+        assert_eq!(
+            plain_text_parts(&[
+                json!({"type": "text", "text": "a"}),
+                json!({"type": "text", "text": ""}),
+                json!({"type": "text", "text": "b"})
+            ])
+            .as_deref(),
+            Some("a\n\nb")
+        );
+        // text_parts_as_string：非对象消息、content 缺失 / null / 数字的消息跳过；全部合格才改。
+        let mut p = json!({"messages": [
+            "junk",
+            7,
+            {"role": "user"},
+            {"role": "user", "content": null},
+            {"role": "user", "content": 5},
+            {"role": "assistant", "content": [{"type": "text"}]},
+            {"role": "user", "content": [{"type": "text", "text": "one"}]},
+            {"role": "system", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}
+        ]});
+        assert!(text_parts_as_string(&mut p));
+        assert_eq!(p["messages"][0], json!("junk"));
+        assert_eq!(p["messages"][2], json!({"role": "user"}));
+        assert_eq!(p["messages"][3]["content"], Value::Null);
+        assert_eq!(p["messages"][4]["content"], json!(5));
+        // 缺 text 键的列表不改，但后面的合格列表照改。
+        assert_eq!(p["messages"][5]["content"], json!([{"type": "text"}]));
+        assert_eq!(p["messages"][6]["content"], json!("one"));
+        assert_eq!(p["messages"][7]["content"], json!("a\nb"));
+        let again = p.clone();
+        assert!(!text_parts_as_string(&mut p));
+        assert_eq!(p, again);
+    }
+
+    #[test]
+    fn movable_tool_images_and_append_user_content_direct_edges() {
+        // 空列表 → 空正文、空图片；只有 text 时无图片。
+        assert_eq!(movable_tool_images(&[]), Some((String::new(), vec![])));
+        assert_eq!(
+            movable_tool_images(&[
+                json!({"type": "text", "text": "a"}),
+                json!({"type": "text", "text": "b"})
+            ]),
+            Some(("a\nb".to_string(), vec![]))
+        );
+        // 非对象 / 键数不是 2 / type 缺失或非串 / 未知 type / 缺 image_url 键 / text 非串 → None。
+        assert_eq!(movable_tool_images(&[json!("x")]), None);
+        assert_eq!(movable_tool_images(&[json!(7)]), None);
+        assert_eq!(
+            movable_tool_images(&[json!({"type": "text", "text": "a", "x": 1})]),
+            None
+        );
+        assert_eq!(movable_tool_images(&[json!({"text": "a", "x": 1})]), None);
+        assert_eq!(movable_tool_images(&[json!({"type": 7, "x": 1})]), None);
+        assert_eq!(
+            movable_tool_images(&[json!({"type": "image", "image_url": "u"})]),
+            None
+        );
+        assert_eq!(
+            movable_tool_images(&[json!({"type": "image_url", "url": "u"})]),
+            None
+        );
+        assert_eq!(
+            movable_tool_images(&[json!({"type": "text", "text": 7})]),
+            None
+        );
+        // image_url 的值本身不做形状校验：只要键在就整块搬走。
+        let img = json!({"type": "image_url", "image_url": "plain"});
+        assert_eq!(
+            movable_tool_images(&[json!({"type": "text", "text": "cap"}), img.clone()]),
+            Some(("cap".to_string(), vec![img]))
+        );
+        // append_user_content：缺失 / null → 只有搬来的图片；字符串 → 前面图片后面 text part；
+        // 数组 → 前面图片后接原 part；其它（数字/布尔/对象）→ None。
+        let moved = vec![json!({"type": "text", "text": "[From the result of tool call c1:]"})];
+        assert_eq!(append_user_content(&moved, None), Some(json!(moved)));
+        assert_eq!(
+            append_user_content(&moved, Some(&Value::Null)),
+            Some(json!(moved))
+        );
+        assert_eq!(
+            append_user_content(&moved, Some(&json!("hi"))),
+            Some(json!([
+                {"type": "text", "text": "[From the result of tool call c1:]"},
+                {"type": "text", "text": "hi"}
+            ]))
+        );
+        assert_eq!(
+            append_user_content(&moved, Some(&json!([{"type": "text", "text": "orig"}]))),
+            Some(json!([
+                {"type": "text", "text": "[From the result of tool call c1:]"},
+                {"type": "text", "text": "orig"}
+            ]))
+        );
+        assert_eq!(append_user_content(&moved, Some(&json!(7))), None);
+        assert_eq!(append_user_content(&moved, Some(&json!(true))), None);
+        assert_eq!(append_user_content(&moved, Some(&json!({"a": 1}))), None);
+    }
+
+    #[test]
+    fn tool_images_follow_tool_messages_blank_text_insertion_and_name_lookup_edges() {
+        // 空白正文：不追加空行，原空白保留在说明前；只有文本的同行 tool 消息原样不动。
+        // 名字在后面的 assistant 里也能查到（先扫全表），空 id / 非串 id 不收。
+        let mut p = json!({"messages": [
+            {"role": "tool", "tool_call_id": "c2", "content": [
+                {"type": "text", "text": "   "},
+                {"type": "image_url", "image_url": {"url": "u1"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c3", "content": [
+                {"type": "text", "text": "plain"}
+            ]},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "c2", "type": "function", "function": {"name": "shot", "arguments": "{}"}},
+                {"id": "", "type": "function", "function": {"name": "empty-id", "arguments": "{}"}},
+                {"id": 7, "type": "function", "function": {"name": "num-id", "arguments": "{}"}},
+                {"id": "c4", "type": "function", "function": {"name": 9, "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c4", "content": [
+                {"type": "image_url", "image_url": {"url": "u2"}}
+            ]},
+            {"role": "user", "content": "next"}
+        ]});
+        assert!(tool_images_follow_tool_messages(&mut p));
+        let msgs = p["messages"].as_array().unwrap();
+        // 第一串 tool 消息之后是 assistant：给它插一条只装搬来内容的 user（在 assistant 之前）。
+        assert_eq!(msgs.len(), 6);
+        // 空白正文不裁掉：只是不插空行，直接接在说明前面。
+        assert_eq!(
+            msgs[0]["content"],
+            json!("   [The tool returned an image; it follows in the next message.]")
+        );
+        assert_eq!(
+            msgs[1]["content"],
+            json!([{"type": "text", "text": "plain"}])
+        );
+        assert_eq!(
+            msgs[2],
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "[From the result of shot (tool call c2):]"},
+                {"type": "image_url", "image_url": {"url": "u1"}}
+            ]})
+        );
+        assert_eq!(msgs[3]["role"], json!("assistant"));
+        // c4 的函数名不是字符串：只写 tool call id。
+        assert_eq!(
+            msgs[4]["content"],
+            json!("[The tool returned an image; it follows in the next message.]")
+        );
+        assert_eq!(
+            msgs[5]["content"],
+            json!([
+                {"type": "text", "text": "[From the result of tool call c4:]"},
+                {"type": "image_url", "image_url": {"url": "u2"}},
+                {"type": "text", "text": "next"}
+            ])
+        );
+        // 后面紧跟的 user 的 content 形态认不出（数字）：不合并，另插一条只含图片的 user 在原 user 之前；
+        // tool 正文仍被改写。
+        let mut q = json!({"messages": [
+            {"role": "tool", "tool_call_id": "c1", "content": [
+                {"type": "text", "text": "cap"},
+                {"type": "image_url", "image_url": {"url": "u"}}
+            ]},
+            {"role": "user", "content": 7}
+        ]});
+        assert!(tool_images_follow_tool_messages(&mut q));
+        let msgs = q["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(
+            msgs[0]["content"],
+            json!("cap\n\n[The tool returned an image; it follows in the next message.]")
+        );
+        assert_eq!(msgs[1]["role"], json!("user"));
+        assert_eq!(
+            msgs[1]["content"],
+            json!([
+                {"type": "text", "text": "[From the result of tool call c1:]"},
+                {"type": "image_url", "image_url": {"url": "u"}}
+            ])
+        );
+        assert_eq!(msgs[2], json!({"role": "user", "content": 7}));
+        // 非对象条目、tool 消息 content 不是数组、user 后面才出现的 tool 消息都能跳过不误伤。
+        let mut r = json!({"messages": [
+            "junk",
+            {"role": "tool", "tool_call_id": "c1", "content": "plain"},
+            {"role": "user", "content": "hi"},
+            {"role": "tool", "tool_call_id": "c1", "content": null}
+        ]});
+        let r0 = r.clone();
+        assert!(!tool_images_follow_tool_messages(&mut r));
+        assert_eq!(r, r0);
+    }
+
+    #[test]
+    fn with_reasoning_on_tool_turns_after_tool_state_and_field_type_edges() {
+        // reasoning_content 是空串也算「已有字符串字段」：不补、也不删 reasoning，返回 false。
+        let mut empty = json!({"messages": [
+            {"role": "assistant", "content": null, "reasoning_content": "",
+             "reasoning": "r", "tool_calls": [{"id": "c1"}]}
+        ]});
+        let e0 = empty.clone();
+        assert!(!with_reasoning_on_tool_turns(&mut empty));
+        assert_eq!(empty, e0);
+        // reasoning_content 不是字符串（数字）视为缺失，改用下一个字段；reasoning_text 只有空白也算非空。
+        let mut typed = json!({"messages": [
+            {"role": "assistant", "content": null, "reasoning_content": 7,
+             "reasoning_text": " ", "reasoning": "r", "tool_calls": [{"id": "c1"}]}
+        ]});
+        assert!(with_reasoning_on_tool_turns(&mut typed));
+        // reasoning_content→reasoning 顺序：数字被跳过，reasoning 的 "r" 先于 reasoning_text。
+        assert_eq!(typed["messages"][0]["reasoning_content"], json!("r"));
+        assert!(typed["messages"][0].get("reasoning").is_none());
+        assert_eq!(typed["messages"][0]["reasoning_text"], json!(" "));
+        // reasoning_content 缺失、只有 reasoning_text 空白串时原样搬过去。
+        let mut only_text = json!({"messages": [
+            {"role": "assistant", "content": null, "reasoning_text": " ",
+             "tool_calls": [{"id": "c1"}]}
+        ]});
+        assert!(with_reasoning_on_tool_turns(&mut only_text));
+        assert_eq!(only_text["messages"][0]["reasoning_content"], json!(" "));
+        // reasoning_details 为 null → reasoning_text 返回 None，什么也不补。
+        let mut bad_details = json!({"messages": [
+            {"role": "assistant", "content": null, "reasoning_details": null,
+             "tool_calls": [{"id": "c1"}]}
+        ]});
+        let b0 = bad_details.clone();
+        assert!(!with_reasoning_on_tool_turns(&mut bad_details));
+        assert_eq!(bad_details, b0);
+        // tool_calls 为 null：整条消息跳过（哪怕 after_tool 为真、有 reasoning），返回 false。
+        let mut null_calls = json!({"messages": [
+            {"role": "tool", "tool_call_id": "c1", "content": "42"},
+            {"role": "assistant", "content": null, "reasoning": "r", "tool_calls": null}
+        ]});
+        let n0 = null_calls.clone();
+        assert!(!with_reasoning_on_tool_turns(&mut null_calls));
+        assert_eq!(null_calls, n0);
+        // user 重置 after_tool：tool 之后隔了 user，普通 assistant 不回填。
+        let mut reset = json!({"messages": [
+            {"role": "tool", "tool_call_id": "c1", "content": "42"},
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "ok", "reasoning": "r"}
+        ]});
+        let r0 = reset.clone();
+        assert!(!with_reasoning_on_tool_turns(&mut reset));
+        assert_eq!(reset, r0);
+        // after_tool 跨 system / 非对象条目保持，不因一条已带 reasoning_content 的轮次清掉：
+        // tool → system → 跳过项 → assistant（空 tool_calls 数组 + reasoning）→ assistant（无 tool_calls + reasoning）都回填。
+        let mut chain = json!({"messages": [
+            {"role": "tool", "tool_call_id": "c1", "content": "42"},
+            "junk",
+            {"role": "system", "content": "s"},
+            {"role": "assistant", "content": null, "tool_calls": [], "reasoning": "a"},
+            {"role": "assistant", "content": null, "reasoning": "b"}
+        ]});
+        assert!(with_reasoning_on_tool_turns(&mut chain));
+        let msgs = chain["messages"].as_array().unwrap();
+        assert_eq!(
+            msgs[0],
+            json!({"role": "tool", "tool_call_id": "c1", "content": "42"})
+        );
+        assert_eq!(msgs[1], json!("junk"));
+        assert_eq!(msgs[3]["reasoning_content"], json!("a"));
+        assert!(msgs[3].get("reasoning").is_none());
+        assert_eq!(msgs[4]["reasoning_content"], json!("b"));
+        // 非 assistant（role 缺失 / 非串）带 tool_calls 不走回填；tool 之后普通 user 不补 reasoning。
+        let mut other = json!({"messages": [
+            {"role": "tool", "tool_call_id": "c1", "content": "42"},
+            {"content": "no role", "reasoning": "r"},
+            {"role": 7, "reasoning": "r"},
+            {"role": "tool", "tool_call_id": "c1", "content": "42", "reasoning": "r"}
+        ]});
+        let o0 = other.clone();
+        assert!(!with_reasoning_on_tool_turns(&mut other));
+        assert_eq!(other, o0);
+    }
 }
