@@ -7328,4 +7328,313 @@ mod tests {
         assert_eq!(arr[2]["id"], json!("call_1"));
         assert_eq!(arr[3]["id"], json!("k"));
     }
+
+    // ---- §4.392：responses.rs 流式编码器三个纯测试：error 非 null 假值（false/0/""/[]）与厂商 code 回落优先；tool index 非整数（负数/浮点/布尔/字符串）落 0 且 item_id 保持首次回落的 call_ 前缀；空 model 下交错重开 message 的新 id / output_index 与 delta 非对象静默 ----
+
+    #[test]
+    fn responses_stream_falsy_non_null_error_values_and_vendor_code_precedence() {
+        fn run(events: &str) -> (Vec<(String, Value)>, String) {
+            let mut enc = ResponsesStreamEncoder::new("gpt-5");
+            let mut buf = SseBuffer::new();
+            buf.push(events.as_bytes());
+            let mut all = String::new();
+            while let Some(ev) = buf.next_event() {
+                for b in enc.on_event(ev) {
+                    all.push_str(&String::from_utf8_lossy(&b));
+                }
+            }
+            (collect_sse_events(&all), all)
+        }
+        // 1) error 是 false / 0 / "" / [] / {}：非 null 就当错误，状态回落 502，message 是值本身。
+        for (body, msg) in [
+            ("false", "false"),
+            ("0", "0"),
+            ("\"\"", ""),
+            ("[]", "[]"),
+            ("{}", "{}"),
+        ] {
+            let e = format!("data: {{\"error\":{body}}}\n\n");
+            let (evs, all) = run(&e);
+            let names: Vec<&str> = evs.iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(
+                names,
+                vec!["response.created", "response.failed"],
+                "{body}: {all}"
+            );
+            let resp = &evs[1].1["response"];
+            assert_eq!(resp["status"], json!("failed"), "{body}");
+            assert_eq!(
+                resp["error"],
+                json!({"code": "server_error", "message": msg}),
+                "{body}"
+            );
+            assert!(resp["output"].as_array().unwrap().is_empty(), "{body}");
+            assert!(resp.get("usage").is_none(), "{body}");
+        }
+
+        // 2) err.code 是不含空白的合法词：直接当 code，message 仍取 err.message。
+        let (evs, all) = run("data: {\"error\":{\"code\":\"vendor_x\",\"message\":\"boom\"}}\n\n");
+        assert_eq!(
+            evs.last().unwrap().1["response"]["error"],
+            json!({"code": "vendor_x", "message": "boom"}),
+            "{all}"
+        );
+
+        // 3) err.code 含空白不算词 → 顶层 type:error 的 code 顶上；message 回落到 err 的 JSON 文本。
+        let (evs, all) = run(
+            "data: {\"type\":\"error\",\"code\":\"top_vendor\",\"error\":{\"code\":\"has space\"}}\n\n",
+        );
+        let failed = &evs.last().unwrap().1["response"];
+        assert_eq!(failed["error"]["code"], json!("top_vendor"), "{all}");
+        assert_eq!(
+            failed["error"]["message"],
+            json!("{\"code\":\"has space\"}"),
+            "{all}"
+        );
+
+        // 4) status 不在 400..600（399）当没给 → 502；字符串 status 不算、数字 code 429 算。
+        let (evs, all) = run("data: {\"error\":{\"status\":399,\"message\":\"busy\"}}\n\n");
+        assert_eq!(
+            evs.last().unwrap().1["response"]["error"],
+            json!({"code": "server_error", "message": "busy"}),
+            "{all}"
+        );
+        let (evs, all) =
+            run("data: {\"error\":{\"status\":\"429\",\"code\":429,\"message\":\"too many\"}}\n\n");
+        assert_eq!(
+            evs.last().unwrap().1["response"]["error"],
+            json!({"code": "rate_limit_exceeded", "message": "too many"}),
+            "{all}"
+        );
+
+        // 5) 400 + 超长词组 → 归类 context_length_exceeded；即使同帧带 usage 也不进 failed。
+        let (evs, all) = run(
+            "data: {\"error\":{\"status\":400,\"message\":\"context_length_exceeded\"},\"usage\":{\"total_tokens\":1}}\n\n",
+        );
+        let failed = &evs.last().unwrap().1["response"];
+        assert_eq!(
+            failed["error"],
+            json!({"code": "context_length_exceeded", "message": "context_length_exceeded"}),
+            "{all}"
+        );
+        assert!(failed.get("usage").is_none());
+    }
+
+    #[test]
+    fn responses_stream_tool_index_coercions_and_item_id_stability() {
+        fn run(events: &str) -> (Vec<(String, Value)>, String) {
+            let mut enc = ResponsesStreamEncoder::new("gpt-5");
+            let mut buf = SseBuffer::new();
+            buf.push(events.as_bytes());
+            let mut all = String::new();
+            while let Some(ev) = buf.next_event() {
+                for b in enc.on_event(ev) {
+                    all.push_str(&String::from_utf8_lossy(&b));
+                }
+            }
+            (collect_sse_events(&all), all)
+        }
+        // 1) index 是 -1 / 1.5 / true：as_u64 都取不到，一律落 0，于是三段都是同一个工具项；
+        //    call_id / name 被后到的非空值覆盖，item_id 保持首次插入（由首个 call_id 派生）。
+        let e1 = json!({"choices": [{"delta": {"tool_calls": [
+            {"index": -1, "id": "call_neg", "function": {"name": "first", "arguments": "{\"a\":"}}
+        ]}}]})
+        .to_string();
+        let e2 = json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 1.5, "id": "call_flt", "function": {"name": "second"}}
+        ]}}]})
+        .to_string();
+        let e3 = json!({"choices": [{"delta": {"tool_calls": [
+            {"index": true, "function": {"arguments": "1}"}}
+        ]}}]})
+        .to_string();
+        let (evs, all) = run(&format!(
+            "data: {e1}\n\ndata: {e2}\n\ndata: {e3}\n\ndata: [DONE]\n\n"
+        ));
+        let names: Vec<&str> = evs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "response.created",
+                "response.output_item.added",
+                "response.function_call_arguments.delta",
+                "response.function_call_arguments.delta",
+                "response.function_call_arguments.done",
+                "response.output_item.done",
+                "response.completed",
+            ],
+            "{all}"
+        );
+        let added = &evs[1].1["item"];
+        let item_id = added["id"].as_str().unwrap();
+        assert!(item_id.starts_with("fc_"), "{all}");
+        assert_eq!(added["call_id"], "call_neg", "{all}");
+        assert_eq!(added["name"], "first", "{all}");
+        assert_eq!(evs[1].1["output_index"], 0);
+        assert_eq!(evs[2].1["delta"], "{\"a\":");
+        assert_eq!(evs[3].1["delta"], "1}");
+        for i in [2usize, 3, 4] {
+            assert_eq!(evs[i].1["item_id"].as_str().unwrap(), item_id);
+            assert_eq!(evs[i].1["output_index"], 0);
+        }
+        let done = &evs[5].1["item"];
+        assert_eq!(done["id"].as_str().unwrap(), item_id);
+        assert_eq!(done["call_id"], "call_flt");
+        assert_eq!(done["name"], "second");
+        assert_eq!(done["arguments"], "{\"a\":1}");
+        let out = evs[6].1["response"]["output"].as_array().unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["id"].as_str().unwrap(), item_id);
+        assert_eq!(out[0]["call_id"], "call_flt");
+
+        // 2) index 是字符串 "7" 也落 0；随后一个缺 index 且只有 id 的片段更新 call_id，
+        //    不产第二个 added，也不产 delta；名字与参数保持。
+        let s1 = json!({"choices": [{"delta": {"tool_calls": [
+            {"index": "7", "id": "str_id", "function": {"name": "strtool", "arguments": "{}"}}
+        ]}}]})
+        .to_string();
+        let s2 = json!({"choices": [{"delta": {"tool_calls": [
+            {"id": "upd_id"}
+        ]}}]})
+        .to_string();
+        let (evs, all) = run(&format!("data: {s1}\n\ndata: {s2}\n\ndata: [DONE]\n\n"));
+        let names: Vec<&str> = evs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "response.created",
+                "response.output_item.added",
+                "response.function_call_arguments.delta",
+                "response.function_call_arguments.done",
+                "response.output_item.done",
+                "response.completed",
+            ],
+            "{all}"
+        );
+        assert_eq!(evs[1].1["item"]["call_id"], "str_id", "{all}");
+        assert_eq!(evs[1].1["item"]["name"], "strtool");
+        let done = &evs[4].1["item"];
+        assert_eq!(done["call_id"], "upd_id");
+        assert_eq!(done["name"], "strtool");
+        assert_eq!(done["arguments"], "{}");
+        assert_eq!(evs[1].1["item"]["id"], done["id"]);
+    }
+
+    #[test]
+    fn responses_stream_message_reopen_ids_empty_model_and_non_object_delta() {
+        fn feed(enc: &mut ResponsesStreamEncoder, buf: &mut SseBuffer, chunk: &str) -> String {
+            buf.push(chunk.as_bytes());
+            let mut all = String::new();
+            while let Some(ev) = buf.next_event() {
+                for b in enc.on_event(ev) {
+                    all.push_str(&String::from_utf8_lossy(&b));
+                }
+            }
+            all
+        }
+        // 1) 空 model：created/completed 的 model 是 ""，id 仍有前缀；思考 → 正文 a → 空 tool_calls 关掉
+        //    message → 新正文 b 另开一个新 message id（output_index 2），最终 output 是 0,1,2。
+        let mut enc = ResponsesStreamEncoder::new("");
+        let mut buf = SseBuffer::new();
+        let mut all = String::new();
+        for e in [
+            json!({"choices": [{"delta": {"reasoning_content": "why"}}]}),
+            json!({"choices": [{"delta": {"content": "a"}}]}),
+            json!({"choices": [{"delta": {"tool_calls": []}}]}),
+            json!({"choices": [{"delta": {"content": "b"}}]}),
+        ] {
+            all.push_str(&feed(&mut enc, &mut buf, &format!("data: {e}\n\n")));
+        }
+        all.push_str(&feed(&mut enc, &mut buf, "data: [DONE]\n\n"));
+        let evs = collect_sse_events(&all);
+        assert_eq!(evs[0].0, "response.created");
+        assert_eq!(evs[0].1["response"]["model"], json!(""));
+        assert!(evs[0].1["response"]["id"]
+            .as_str()
+            .unwrap()
+            .starts_with("resp_"));
+        let added: Vec<&Value> = evs
+            .iter()
+            .filter(|(n, _)| n == "response.output_item.added")
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(added.len(), 3, "{all}");
+        let rs_id = added[0]["item"]["id"].as_str().unwrap();
+        let m1_id = added[1]["item"]["id"].as_str().unwrap();
+        let m2_id = added[2]["item"]["id"].as_str().unwrap();
+        assert!(rs_id.starts_with("rs_"), "{rs_id}");
+        assert!(m1_id.starts_with("msg_"), "{m1_id}");
+        assert!(m2_id.starts_with("msg_"), "{m2_id}");
+        assert_ne!(m1_id, m2_id);
+        assert_eq!(added[0]["output_index"], 0);
+        assert_eq!(added[1]["output_index"], 1);
+        assert_eq!(added[2]["output_index"], 2);
+        let comp = &evs.last().unwrap();
+        assert_eq!(comp.0, "response.completed", "{all}");
+        let resp = &comp.1["response"];
+        assert_eq!(resp["model"], json!(""));
+        assert_eq!(resp["status"], json!("completed"));
+        assert!(resp["id"].as_str().unwrap().starts_with("resp_"));
+        let out = resp["output"].as_array().unwrap();
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0]["type"], "reasoning");
+        assert_eq!(out[0]["id"].as_str().unwrap(), rs_id);
+        assert_eq!(out[0]["summary"][0]["text"], "why");
+        assert_eq!(out[1]["type"], "message");
+        assert_eq!(out[1]["id"].as_str().unwrap(), m1_id);
+        assert_eq!(out[1]["content"][0]["text"], "a");
+        assert_eq!(out[2]["type"], "message");
+        assert_eq!(out[2]["id"].as_str().unwrap(), m2_id);
+        assert_eq!(out[2]["content"][0]["text"], "b");
+
+        // 2) delta 是非对象（字符串 / null / 数字 / 数组）或 choices 首项缺 delta：全部静默，
+        //    finish() 也不补帧；之后正常正文仍能开流并由 finish() 收尾。
+        let mut enc = ResponsesStreamEncoder::new("m");
+        let mut buf = SseBuffer::new();
+        for e in [
+            json!({"choices": [{"delta": "x"}]}),
+            json!({"choices": [{"delta": null}]}),
+            json!({"choices": [{"delta": 5}]}),
+            json!({"choices": [{"delta": []}]}),
+            json!({"choices": [{"delta": {}}]}),
+            json!({"choices": [{"c": 1}]}),
+        ] {
+            let out = feed(&mut enc, &mut buf, &format!("data: {e}\n\n"));
+            assert!(out.is_empty(), "{e} -> {out}");
+        }
+        let fin = enc.finish();
+        assert!(fin.is_empty(), "{}", fin.len());
+        let out = feed(
+            &mut enc,
+            &mut buf,
+            &format!(
+                "data: {}\n\n",
+                json!({"choices": [{"delta": {"content": "z"}}]})
+            ),
+        );
+        let mut all = out;
+        for b in enc.finish() {
+            all.push_str(&String::from_utf8_lossy(&b));
+        }
+        let evs = collect_sse_events(&all);
+        let names: Vec<&str> = evs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "response.created",
+                "response.output_item.added",
+                "response.content_part.added",
+                "response.output_text.delta",
+                "response.output_text.done",
+                "response.content_part.done",
+                "response.output_item.done",
+                "response.completed",
+            ],
+            "{all}"
+        );
+        assert_eq!(
+            evs.last().unwrap().1["response"]["output"][0]["content"][0]["text"],
+            json!("z")
+        );
+    }
 }
