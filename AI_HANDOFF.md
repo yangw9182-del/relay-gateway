@@ -54088,6 +54088,89 @@ if let Some(desc) = d.get("description") {
 4. **上游巡查（2026-12-19，12 条最新）**：`744083c42e`（plugin 回复帧缓冲）、`f2017ea78b`（plugin 自动更新开关显示）、`a8185c36dd`（plugin 流信用不 json.Marshal）、`59e9456ef9`（gui 编辑器 Advanced）、`45ce9bcf98`（Copilot `/interactions` 路由）、`6a4edb71b9`（gui 测试）、`bd07177ee6` / `add63ed9fd` / `27a7d21c27`（plugin Discover / npm kind / host quit）、`bbdf28aa1c`（gui DeepSeek 峰时）、`6b3eeb7abd` / `a7a8aa7517`（settings 插件开关 / Privacy 页）——均不涉及 `request_to_chat` / `response_from_chat` / `delta_thinking`，本地无 `Interactions` 路由，仅登记。
 5. **接续候选**：(a) `chat.rs` `Pairer`（L1091–1195）/ `empty_assistant`（L1198–1211）/ `with_history_tools`（L1493–1545）剩余分支；(b) `responses.rs` `ResponsesStreamEncoder` 剩余分支（`on_event` L1200+ 的 usage/choice/delta 细面）；(c) `gemini.rs` 剩余私有助手（`text_as` / `marked_thought` / `usage_metadata` / `gemini_finish`）与 `request_to_chat` 未锁分支；(d) 巡查上游 yetone/magpie 新提交。
 
+### 4.378 chat.rs 三个纯测试：tool_pairs_out 内部 Pairer 的未回答调用收尾/暂存角色顺序（system/developer）、tool_as_user 回退与合并，join_split_chat_calls 的空白前文与双侧 reasoning 合并
+
+#### 4.378.1 本轮范围与依据
+
+`chat.rs`（改前 495569 B / 12144 换行；生产 L1–4418，`mod tests` 从 L4419 起）里 `tool_pairs_out` 的内部重排器 `Pairer`（L1091–1195）、它的合并助手 `join_split_chat_calls`（L1049–1087）和 `tool_as_user`（L1130–1144）还有几段未被直接锁死的分支：
+
+- **`Pairer::run` 的收尾与暂存顺序**（L1146–1194；`flush_pending` L1112–1127、`flush_tools` L1101–1109）：§4.355 锁过重复回答、developer 暂存、数组 user 不合并、带 reasoning 的空 assistant 保留；§4.356 锁过 `join_split_chat_calls` 的三链合并、空白跳过、缺失/null 补位、两侧都要有调用。本轮直调 `Pairer::default().run(...)` 补：新的一轮调用到来时先把上一轮没回答的调用补上中断说明（`[The result of this tool call is unavailable: the turn was interrupted.]`），再放新的 assistant；调用未收尾期间多条 `system` / `developer` 按出现顺序全部暂存，回答按调用下标排好后再原序接上（`flush_tools` 的稳定排序 + `held.append`），收尾之后出现的 developer 不再暂存、直接输出；调用未收尾时冒出一条**说了话**的 assistant（无调用、非空 content）先收尾上一轮（补说明）再原样接上，随后原工具回答因待回答表已清空而变成配不上的工具消息（转 user 单立）。
+- **`tool_as_user` 的回退与合并**（L1130–1144；`content_text` L995–1011）：§4.355 锁过「数组 user 不合并」；§4.356 之前只锁过固定说明 `"Tool result received."` 与 part 文本换行拼接。本轮补：前面没有消息时配不上的工具消息单立成 user；上一条是**字符串** content 的 user 时（含空串 `""`）走合并 `format!("{was}\n\n{text}")`；上一条 user 的 content 是数组时不合并、另起一条 user；工具消息的 part 全是空白文本时 `content_text` 拼出空白 → 回退固定说明再合并；工具消息没有 `content` → 回退固定说明（前一条是 assistant 不合并）；调用未收尾时冒出配不上的工具消息：先给未回答的调用补说明（role tool），再单立 user，随后原回答已被清出的待回答表拒绝、转 user 并合并进刚立的那条（`x\n\none`）。
+- **`join_split_chat_calls` 的空白前文与双侧 reasoning**（L1049–1087）：本轮补：两侧 content 与 reasoning_content 都有非空字符串时都各用空行拼起来（`first\n\nsecond`、`r1\n\nr2`）；前一条 content 只有空白、后一条 content 有字、后一条 reasoning_content 只有空白时 content 直接换成后一条（不加分隔符）、reasoning_content 保持前一条；前一条两个字段都缺失、后一条都有值时都直接填入不加分隔符；后一条 content 非字符串（数组）时 `add` 当空串跳过、前一条 content 原样（含 `null`）保留，reasoning_content 照常合并，调用照并。
+
+本轮**只加 3 个纯测试**锁定这些边界（全部首跑即过），`chat.rs` 生产代码一行不改（L1–4418 与 §4.375 发布版本逐字节一致），无相关输入逐字节等价旧路径。
+
+#### 4.378.2 规则表
+
+**测试 1：`tool_pairer_flushes_unanswered_call_before_the_next_call_and_holds_roles`（L12148–12236）**
+
+| 输入（`Pairer::run`） | 结果 |
+|---|---|
+| assistant `ok` 调用 c1（无回答）→ assistant `second`+reasoning `r2` 调用 c2 → tool c2 `two` | 4 条：assistant(c1)、tool c1 = 中断说明、assistant(`second`,`r2`,c2)、tool c2 `two` |
+| assistant 调用 c1,c2 → system s1 → developer d1 → system s2 → tool c2 `two` → tool c1 `one` → developer d2 → user `next` | 8 条依次：assistant `ok`、tool c1 `one`、tool c2 `two`、system s1、developer d1、system s2、developer d2、user `next`（回答按调用下标排序，暂存角色原序接在回答之后） |
+| assistant 调用 c1（无回答）→ assistant `hi`（无调用）→ tool c1 `one` | 4 条：assistant(c1)、tool c1 = 中断说明、assistant `hi`、user `one` |
+
+**测试 2：`tool_as_user_fallback_and_merge_edges`（L12239–12301）**
+
+| 输入（`Pairer::run`） | 结果 |
+|---|---|
+| 单独一条 tool `ghost` content `abc` | 1 条 user `abc` |
+| user content `""` → tool `ghost` `abc` | 1 条 user `"\n\nabc"` |
+| user content `[{"type":"text","text":"hi"}]` → tool `ghost` `abc` | 2 条：原数组 user、user `abc`（数组不合并） |
+| user `hi` → tool `ghost` content `[text "  ", image_url ...]` | 1 条 user `hi\n\nTool result received.`（part 全是空白文本 → 拼出空白 → 回退） |
+| assistant `x` → tool `ghost` 无 content | 2 条：assistant、user `Tool result received.` |
+| assistant 调用 c1（无回答）→ tool `ghost` `x` → tool c1 `one` | 3 条：assistant、tool c1 中断说明、user `x\n\none` |
+
+**测试 3：`split_calls_merge_reasoning_both_sides_and_blank_prev_content_edges`（L12304–12345）**
+
+| 输入（`join_split_chat_calls`） | 结果 |
+|---|---|
+| assistant `first`/`r1` 调用 c1 → assistant `second`/`r2` 调用 c2 | 1 条：content `first\n\nsecond`、reasoning_content `r1\n\nr2`、tool_calls 2 条 |
+| assistant content `"   "`/reasoning `r1` 调用 c1 → assistant `tail`/reasoning `" \n"` 调用 c2 | 1 条：content `tail`、reasoning_content `r1`（两字段的空白判定互相独立） |
+| assistant 缺 content/reasoning 调用 c1 → assistant `b`/`rb` 调用 c2 | 1 条：content `b`、reasoning_content `rb`（都不加分隔符） |
+| assistant content `null`/reasoning `r1` 调用 c1 → assistant content `[text x]`/reasoning `r2` 调用 c2 | 1 条：content 仍为 `null`（数组 add 当空串跳过）、reasoning_content `r1\n\nr2`、tool_calls 2 条 |
+
+#### 4.378.3 契约与逐字节等价范围
+
+- **生产代码零改动**：只在 `mod tests` 末尾追加 §4.378 注释 + 3 个 `#[test]`；`chat.rs` L1–12144（全部生产代码与 §4.375 的既有测试）与发布版本逐字节一致。
+- **只锁定既有行为**：3 个测试首跑 `cargo test -p gw-protocol chat::tests::` 即 376 passed（373 + 3），无失败、无改测试侧。
+- **既有测试不重叠**：§4.242 / §4.361 锁 `shape_tools`；§4.375 锁 `silent_assistant` / `silent_assistants_out` / `joined_user_content` 与 `shape_tools` null 边界；`tool_pairs_out` 公开面已由 L5235–5605 与 §4.355（L10000–10111）、§4.356（L10113–10269）覆盖，本轮新增的是 `Pairer` 直调的「新调用前的收尾」「多条 system/developer 同批暂存顺序」「非空 assistant 截断待回答」、`tool_as_user` 的空串/数组/首条/全空白 part/缺失 content/收尾后合并链，以及 `join_split_chat_calls` 的空白前文、双侧 reasoning 与非字符串后一条 content。
+
+#### 4.378.4 与上游的差异 / 说明
+
+- **口径来源**：`Pairer` 移植 magpie `internal/gateway/chat.go` 的 `pairToolMessages` 与 `internal/gateway/mag_chattidy.go` 的 `toolPairsOut` / `toolsPaired` / `joinSplitChatCalls`（§4.305 起）；`join_split_chat_calls` 合并 `content` / `reasoning_content` 时空行分隔、空白前文直接替换、缺失/null 视为没有、非字符串已有值不动（L1067–1084）。
+- **暂存角色用 `append` 保持原序**：`flush_pending` 末尾 `self.out.append(&mut self.held)`；`flush_tools` 用 `sort_by_key` 稳定排序，测试锁定 system s1 → developer d1 → system s2 的原序。
+- **`tool_as_user` 的合并不看数组**：只有 `self.out.last()` 是 user 且 `content` 是字符串才合并，数组 content 的 user 会让配不上的工具消息另起一条（与 §4.355 的数组 user 行为一致）。
+- **未移植**：无新增（本轮纯测试）。
+
+#### 4.378.5 新增测试（3 个，`mod tests` 末尾 L12145–12345，末 `}` L12346）
+
+| 测试（L） | 覆盖 |
+|---|---|
+| `tool_pairer_flushes_unanswered_call_before_the_next_call_and_holds_roles`（L12148–12236） | 新调用前未被回答的调用补中断说明；多条 system/developer 暂存顺序与回答排序；非空 assistant 在调用未收尾时截断待回答、原回答转 user |
+| `tool_as_user_fallback_and_merge_edges`（L12239–12301） | 首条工具消息单立 user；空串 user 合并加空行；数组 user 不合并；全空白 part 与缺失 content 回退固定说明；收尾后工具回答合并进刚立的 user |
+| `split_calls_merge_reasoning_both_sides_and_blank_prev_content_edges`（L12304–12345） | 双侧 content/reasoning 空行拼接；空白前文直接替换与 reasoning 独立判定；缺失字段直接填充；非字符串后一条 content 跳过保留 null |
+
+既有测试全部不改仍过；gw-protocol 726 → **729 passed**（chat::tests:: 373 → 376）。
+
+#### 4.378.6 变更文件、门禁与提交
+
+- `crates/gw-protocol/src/chat.rs`：§4.378 前 495569 B / 12144 换行 / 0 CR blob `64c1671c…` → **506167 B / 12346 换行（split 12347 末空串）/ 0 CR**，blob `7fbbef17ad7c8bbe1947802aaf91c48efb406933`。
+- 改动：仅 `mod tests` 末尾（§4.378 注释 L12145、`#[test]` L12147 / fn L12148–12236 测试 1、`#[test]` L12238 / fn L12239–12301 测试 2、`#[test]` L12303 / fn L12304–12345 测试 3、末 `}` L12346）；生产代码 L1–4418 零改动。
+- 提交：`test(chat): pin Pairer flush/held order and split-call reasoning merge edges (§4.378)`，父 `281c32173541975d06011d72f65045da542d8069`（bump 0.2.274），commit `d1b9c45faad90709725bef9bf8f641cc09086e50`，tree `b9cb95271d105b102793f7de6a326075e0c3d458`。
+- 门禁（`CARGO_INCREMENTAL=0`）：`rustfmt --edition 2021 crates/gw-protocol/src/chat.rs` RC=0；`rustfmt --check` RC=0；`cargo test -p gw-protocol chat::tests::` 376 passed；`cargo test -p gw-protocol` **729 passed**（726 + 3）RC=0；`cargo clippy -p gw-protocol --all-targets` RC=0（5 条既有 warning 全在 `chat.rs` L1648 / L1868 / L3737 / L3773 / L3815，本轮新增零条）；`cargo check --workspace` 与 `cargo test --workspace` 在后台日志（预期 gw-api 99 / gw-cli 4 / gw-core 34 / gw-protocol 729 / gw-runtime 146 / Doc-tests 0）。
+
+#### 4.378.7 行号对照（`chat.rs` §4.378 后：506167 B / 12346 换行 / 0 CR）
+
+- 生产（未动）：L269 `unshaped_tool`；L299 `shape_tools`；L810 `silent_assistants_out`；L861 `silent_assistant`；L908 `joined_user_content`；L942 `tool_pairs_out`；L966 `role_of`；L971 `chat_calls`；L979 `call_id`；L987 `tool_msg_id`；L995–1011 `content_text`；L1015 `tools_paired`；L1049–1087 `join_split_chat_calls`；L1091 `struct Pairer`；L1100 `impl Pairer`（L1101 `flush_tools`、L1112 `flush_pending`、L1130 `tool_as_user`、L1146–1194 `run`）；L1198–1211 `empty_assistant`；L1221 `developer_as_system`；L1255 `reasoning_details_as_content`；L1493–1544 `with_history_tools`；L1547 `declare_tool_names`；L1570 `stub_tool`；L1597 `object_roots`；L4419 `#[cfg(test)]`；L4420 `mod tests`；**§4.378 注释 L12145、测试 1 L12147–12236、测试 2 L12238–12301、测试 3 L12303–12345、末 `}` L12346**。
+
+#### 4.378.8 已知取舍与接续
+
+1. **纯测试、零生产改动**：3 个测试首跑全过，无需调整。
+2. **`Pairer` 直调而只从 `tool_pairs_out` 进时会被 `tools_paired` 拦下的路径**：`tool_pairs_out` 在 `tools_paired` 为真时提前返回，测试 1、2 直调 `Pairer::default().run(...)` 才能覆盖「新调用前收尾」「非空 assistant 截断」「收尾后回答转 user 合并」。
+3. **上游巡查（2026-12-19 最新 2 条新增）**：`ef7153d21d`（masking：请求只等模型有时间的文本，MoChou）、`3897d2e8ca`（usage：Overview 年度回顾）；均不涉及 `chat.rs` 的 `Pairer` / `join_split_chat_calls` / `tool_as_user` 逻辑，仅登记。之前 12 条（744083c42e / f2017ea78b / a8185c36dd / 59e9456ef9 / 45ce9bcf98 / 6a4edb71b9 / bd07177ee6 / add63ed9fd / 27a7d21c27 / bbdf28aa1c / 6b3eeb7abd / a7a8aa7517）见 §4.377.4。
+4. **接续候选**：(a) `chat.rs` `with_history_tools`（L1493–1544）/ `object_roots`（L1597 起）剩余分支或 `reasoning_details_as_content`；(b) `responses.rs` `ResponsesStreamEncoder::on_event`（L1751–1891）剩余分支；(c) `gemini.rs` 剩余私有助手与 `request_to_chat` 未锁分支；(d) 巡查上游 yetone/magpie 新提交。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
