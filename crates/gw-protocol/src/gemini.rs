@@ -6684,4 +6684,323 @@ mod tests {
         assert!(gemini_camel(&json!("a_b")).is_none());
         assert!(gemini_camel(&json!(null)).is_none());
     }
+
+    // ---- §4.376：gemini.rs 私有助手补测：split_leading_thought 的三种标签/大小写/前导空白/缺闭标签与只拆第一个块；MdCode 行内 span 长度匹配、围栏闭合 run 与残缺闭标签；push_gemini_segment 的 tool_responses 先落、seen_parts 合并/独立、assistant 空 content 与全文本拼接/混合数组/仅工具调用及状态清空 ----
+
+    #[test]
+    fn split_leading_thought_tag_pairs_case_and_first_block_edges() {
+        // 三种标签对，正文去掉首尾空白。
+        assert_eq!(
+            split_leading_thought("<thought> why </thought>  answer  "),
+            Some((" why ".to_string(), "answer".to_string()))
+        );
+        assert_eq!(
+            split_leading_thought("<thinking>\r\nstep\r\n</thinking>\r\n\r\nmore"),
+            Some(("\r\nstep\r\n".to_string(), "more".to_string()))
+        );
+        assert_eq!(
+            split_leading_thought("<think>thinking ...</think> body"),
+            Some(("thinking ...".to_string(), "body".to_string()))
+        );
+        // 前导空白（空格/制表/CR/LF）可以出现在开标签前；NBSP 不属于该集合。
+        assert_eq!(
+            split_leading_thought(" \t\r\n<thought>x</thought>y"),
+            Some(("x".to_string(), "y".to_string()))
+        );
+        assert_eq!(split_leading_thought("\u{00a0}<thought>x</thought>y"), None);
+        // 空思考块、开闭紧邻、闭标签后无正文：余下正文是空串。
+        assert_eq!(
+            split_leading_thought("<thought></thought>after"),
+            Some((String::new(), "after".to_string()))
+        );
+        assert_eq!(
+            split_leading_thought("<thought>only</thought>   \n"),
+            Some(("only".to_string(), String::new()))
+        );
+        // 标签大小写敏感；未知名与只给闭标签都不拆。
+        assert_eq!(split_leading_thought("<Thought>x</thought>y"), None);
+        assert_eq!(split_leading_thought("<thought>x</Thought>y"), None);
+        assert_eq!(split_leading_thought("</thought>x"), None);
+        assert_eq!(split_leading_thought("<thought>no close"), None);
+        // 缺闭标签的 `<thinking>` 不会回退去试别的开标签。
+        assert_eq!(split_leading_thought("<thinking>x</thought>y"), None);
+        // `<thought>` 与 ` thinking` 交叉的闭标签不算：按各自的闭标签找。
+        assert_eq!(split_leading_thought("<thought>a thinking>b"), None);
+        // 只拆第一个块：余下正文里再出现同种标签块原样留在正文。
+        assert_eq!(
+            split_leading_thought("<thought>one</thought>a<thought>two</thought>b"),
+            Some(("one".to_string(), "a<thought>two</thought>b".to_string()))
+        );
+        // 反引号未闭合的行内 span 到行尾结束，下一行的闭标签才生效。
+        assert_eq!(
+            split_leading_thought("<thought>`a\nb</thought>c"),
+            Some(("`a\nb".to_string(), "c".to_string()))
+        );
+        // 三反引号围栏里的闭标签不算，只有围栏外（行首）的闭标签生效。
+        assert_eq!(
+            split_leading_thought("<thought>```\na\n```\n</thought>z"),
+            Some(("```\na\n```\n".to_string(), "z".to_string()))
+        );
+        // 围栏从未闭合：闭标签被当作思考的一部分（find 返回 None → 不拆）。
+        assert_eq!(split_leading_thought("<thought>```\n</thought>z"), None);
+    }
+
+    #[test]
+    fn md_code_span_length_match_and_fence_close_run_edges() {
+        let close = "</thought>";
+        // 行内 span 必须用相同长度的反引号 run 才闭合：n != span 时 span 保持。
+        let mut code = MdCode::default();
+        assert_eq!(code.find("`a``b", close, true), (None, 0));
+        assert_eq!(code.find("</thought>", close, true), (None, 0));
+        assert_eq!(code.find("\n</thought>", close, true), (Some(1), 0));
+        // 行内跨行的双反引号 span：单反引号不闭合，双反引号才闭合。
+        let mut code = MdCode::default();
+        assert_eq!(code.find("``a`\n", close, true), (None, 0));
+        // 上面这行有换行，span 被清；重新开一个跨行 span 验证闭合。
+        let mut code = MdCode::default();
+        assert_eq!(code.find("x ``a", close, true), (None, 0));
+        // 同一行里紧跟的闭标签仍在 span 内（span>0 时 `<` 不进闭标签分支）。
+        assert_eq!(code.find("</thought>", close, true), (None, 0));
+        // 换行清 span；下一行开始的 `` 作为新 span，再以 `` 闭合。
+        assert_eq!(code.find("\n``", close, true), (None, 0));
+        assert_eq!(code.find("</thought>", close, true), (None, 0));
+        assert_eq!(code.find("``</thought>", close, true), (Some(2), 0));
+        assert_eq!(code.find("</thought>", close, true), (Some(0), 0));
+        // 围栏闭合只看行首（mid=false）且 run 长度 >= fence；更长 run 也闭合。
+        let mut code = MdCode::default();
+        assert_eq!(code.find("````\n", close, false), (None, 0));
+        assert_eq!(code.find("x </thought>\n", close, false), (None, 0));
+        // 行中（mid=true）的反引号 run 不闭合围栏。
+        assert_eq!(code.find("x `````\n", close, false), (None, 0));
+        assert_eq!(code.find("</thought>", close, true), (None, 0));
+        // 行首（带空格）的 run 长度不足（2 < 4）不闭合。
+        assert_eq!(code.find("\n  ``\n", close, false), (None, 0));
+        assert_eq!(code.find("</thought>", close, true), (None, 0));
+        // 行首 5 个反引号 >= 4，闭合围栏。
+        assert_eq!(code.find("\n ``\n", close, false), (None, 0));
+        assert_eq!(code.find("`````\n", close, false), (None, 0));
+        assert_eq!(code.find("</thought>", close, true), (Some(0), 0));
+        // 残缺闭标签前缀后跟了别的字符（不是闭标签）：不 hold，也不命中。
+        let mut code = MdCode::default();
+        assert_eq!(code.find("x </thoughtx", close, false), (None, 0));
+        assert_eq!(code.find("x </thinking", close, false), (None, 0));
+        // 残缺前缀在 !last 时 hold 到下一块；上一块已读过的 mid/代码状态保留。
+        let mut code = MdCode::default();
+        assert_eq!(code.find("x </thought", close, false), (None, 9));
+        // last=true 时尾部不再 hold，也不命中，且不污染状态。
+        let mut code = MdCode::default();
+        assert_eq!(code.find("</thought", close, true), (None, 0));
+        assert_eq!(code.find("</thought>", close, true), (Some(0), 0));
+    }
+
+    #[test]
+    fn push_gemini_segment_tool_responses_seen_images_and_state_reset_edges() {
+        // 1) tool_responses 先按原顺序落，再落 seen_parts 作为独立 user 消息（非 user 段）。
+        let mut messages: Vec<Value> = Vec::new();
+        let mut content_parts: Vec<Value> = Vec::new();
+        let mut tool_calls: Vec<Value> = Vec::new();
+        let mut tool_responses: Vec<Value> = vec![
+            json!({"role": "tool", "tool_call_id": "c1", "content": "ok"}),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "no"}),
+        ];
+        let mut seen_parts: Vec<Value> =
+            vec![json!({"type": "text", "text": "[From the result of f (tool call c1):]"})];
+        push_gemini_segment(
+            &mut messages,
+            "assistant",
+            &mut content_parts,
+            &mut tool_calls,
+            &mut tool_responses,
+            &mut seen_parts,
+        );
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0]["tool_call_id"], "c1");
+        assert_eq!(messages[1]["tool_call_id"], "c2");
+        assert_eq!(
+            messages[2],
+            json!({"role": "user", "content": [{"type": "text", "text": "[From the result of f (tool call c1):]"}]})
+        );
+        assert!(tool_responses.is_empty() && seen_parts.is_empty());
+
+        // 2) role=user 且 content_parts 非空：seen_parts 追加在正文 part 之前，仍合成一条 user 消息。
+        let mut messages: Vec<Value> = Vec::new();
+        let mut content_parts: Vec<Value> = vec![json!({"type": "text", "text": "explain"})];
+        let mut seen_parts: Vec<Value> =
+            vec![json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}})];
+        let (mut tool_calls, mut tool_responses) = (Vec::new(), Vec::new());
+        push_gemini_segment(
+            &mut messages,
+            "user",
+            &mut content_parts,
+            &mut tool_calls,
+            &mut tool_responses,
+            &mut seen_parts,
+        );
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            messages[0],
+            json!({"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}},
+                {"type": "text", "text": "explain"}
+            ]})
+        );
+        assert!(content_parts.is_empty());
+
+        // 3) assistant 只有工具调用：content 为 null 并带 tool_calls。
+        let mut messages: Vec<Value> = Vec::new();
+        let mut content_parts: Vec<Value> = Vec::new();
+        let mut tool_calls: Vec<Value> = vec![
+            json!({"id": "c3", "type": "function", "function": {"name": "f", "arguments": "{}"}}),
+        ];
+        let (mut tool_responses, mut seen_parts) = (Vec::new(), Vec::new());
+        push_gemini_segment(
+            &mut messages,
+            "assistant",
+            &mut content_parts,
+            &mut tool_calls,
+            &mut tool_responses,
+            &mut seen_parts,
+        );
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["role"], "assistant");
+        assert!(messages[0]["content"].is_null());
+        assert_eq!(messages[0]["tool_calls"][0]["id"], "c3");
+
+        // 4) assistant 全 text part（含非字符串 text 被跳过）拼成一个字符串并带工具调用。
+        let mut messages: Vec<Value> = Vec::new();
+        let mut content_parts: Vec<Value> = vec![
+            json!({"type": "text", "text": "a"}),
+            json!({"type": "text", "text": 5}),
+            json!({"type": "text", "text": "b"}),
+        ];
+        let mut tool_calls: Vec<Value> = vec![json!({"id": "c4"})];
+        let (mut tool_responses, mut seen_parts) = (Vec::new(), Vec::new());
+        push_gemini_segment(
+            &mut messages,
+            "assistant",
+            &mut content_parts,
+            &mut tool_calls,
+            &mut tool_responses,
+            &mut seen_parts,
+        );
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["content"], "ab");
+        assert_eq!(messages[0]["tool_calls"], json!([{"id": "c4"}]));
+
+        // 5) assistant 混合 part（text + 图片）：content 为数组原样保留，只在不空时保留 tool_calls 键（空则无该键）。
+        let mut messages: Vec<Value> = Vec::new();
+        let mut content_parts: Vec<Value> = vec![
+            json!({"type": "text", "text": "look"}),
+            json!({"type": "image_url", "image_url": {"url": "u"}}),
+        ];
+        let (mut tool_calls, mut tool_responses, mut seen_parts) =
+            (Vec::new(), Vec::new(), Vec::new());
+        push_gemini_segment(
+            &mut messages,
+            "assistant",
+            &mut content_parts,
+            &mut tool_calls,
+            &mut tool_responses,
+            &mut seen_parts,
+        );
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            messages[0]["content"],
+            json!([{"type": "text", "text": "look"}, {"type": "image_url", "image_url": {"url": "u"}}])
+        );
+        assert!(messages[0].get("tool_calls").is_none());
+
+        // 6) assistant 什么都没有：不产生消息。
+        let mut messages: Vec<Value> = Vec::new();
+        let (mut content_parts, mut tool_calls, mut tool_responses, mut seen_parts) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        push_gemini_segment(
+            &mut messages,
+            "assistant",
+            &mut content_parts,
+            &mut tool_calls,
+            &mut tool_responses,
+            &mut seen_parts,
+        );
+        assert!(messages.is_empty());
+
+        // 7) 非 assistant：全 text 拼接；空 text 集合的 content_parts（空 vec）不产生消息。
+        let mut messages: Vec<Value> = Vec::new();
+        let mut content_parts: Vec<Value> = vec![
+            json!({"type": "text", "text": "x"}),
+            json!({"type": "text", "text": "y"}),
+        ];
+        let (mut tool_calls, mut tool_responses, mut seen_parts) =
+            (Vec::new(), Vec::new(), Vec::new());
+        push_gemini_segment(
+            &mut messages,
+            "tool",
+            &mut content_parts,
+            &mut tool_calls,
+            &mut tool_responses,
+            &mut seen_parts,
+        );
+        assert_eq!(messages, vec![json!({"role": "tool", "content": "xy"})]);
+        let mut messages: Vec<Value> = Vec::new();
+        let (mut content_parts, mut tool_calls, mut tool_responses, mut seen_parts) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        push_gemini_segment(
+            &mut messages,
+            "user",
+            &mut content_parts,
+            &mut tool_calls,
+            &mut tool_responses,
+            &mut seen_parts,
+        );
+        assert!(messages.is_empty());
+
+        // 8) 非 assistant 混合 part：content 为数组；tool_calls 即使非空也被 clear。
+        let mut messages: Vec<Value> = Vec::new();
+        let mut content_parts: Vec<Value> = vec![
+            json!({"type": "text", "text": "a"}),
+            json!({"type": "image_url", "image_url": {"url": "v"}}),
+        ];
+        let mut tool_calls: Vec<Value> = vec![json!({"id": "c5"})];
+        let mut tool_responses: Vec<Value> =
+            vec![json!({"role": "tool", "tool_call_id": "c6", "content": "r"})];
+        let mut seen_parts: Vec<Value> = Vec::new();
+        push_gemini_segment(
+            &mut messages,
+            "user",
+            &mut content_parts,
+            &mut tool_calls,
+            &mut tool_responses,
+            &mut seen_parts,
+        );
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["role"], "tool");
+        assert_eq!(messages[1]["role"], "user");
+        assert_eq!(
+            messages[1]["content"],
+            json!([{"type": "text", "text": "a"}, {"type": "image_url", "image_url": {"url": "v"}}])
+        );
+        assert!(messages.iter().all(|m| m.get("tool_calls").is_none()));
+        assert!(
+            content_parts.is_empty()
+                && tool_calls.is_empty()
+                && tool_responses.is_empty()
+                && seen_parts.is_empty()
+        );
+
+        // 9) 非 assistant 段也带 tool_calls：被清掉、不写进消息。
+        let mut messages: Vec<Value> = Vec::new();
+        let mut content_parts: Vec<Value> = vec![json!({"type": "text", "text": "hi"})];
+        let mut tool_calls: Vec<Value> = vec![json!({"id": "c7"})];
+        let (mut tool_responses, mut seen_parts) = (Vec::new(), Vec::new());
+        push_gemini_segment(
+            &mut messages,
+            "user",
+            &mut content_parts,
+            &mut tool_calls,
+            &mut tool_responses,
+            &mut seen_parts,
+        );
+        assert_eq!(messages, vec![json!({"role": "user", "content": "hi"})]);
+        assert!(tool_calls.is_empty());
+    }
 }
