@@ -7941,4 +7941,308 @@ mod tests {
             "No tools matched the search."
         );
     }
+
+    // ---- §4.400：responses.rs 四个零覆盖私有辅助（ensure_msg_started / ensure_think_started / close_think_if_open / close_msg_if_open）与 ensure_created 的直接帧级边界 ----
+
+    fn frames_of(out: &[Bytes]) -> Vec<(String, Value)> {
+        let mut all = String::new();
+        for b in out {
+            all.push_str(&String::from_utf8_lossy(b));
+        }
+        let mut names: Vec<String> = Vec::new();
+        let mut vals: Vec<Value> = Vec::new();
+        let mut cur: Option<String> = None;
+        for line in all.lines() {
+            if let Some(n) = line.strip_prefix("event: ") {
+                cur = Some(n.to_string());
+            } else if let Some(d) = line.strip_prefix("data: ") {
+                names.push(cur.take().expect("event line before data"));
+                vals.push(serde_json::from_str(d).expect("frame json"));
+            }
+        }
+        names.into_iter().zip(vals).collect()
+    }
+
+    #[test]
+    fn ensure_created_and_msg_started_direct_frame_edges() {
+        let mut enc = ResponsesStreamEncoder::new("m1");
+        let mut out: Vec<Bytes> = Vec::new();
+        enc.ensure_created(&mut out);
+        assert_eq!(out.len(), 1);
+        let f = frames_of(&out);
+        assert_eq!(f[0].0, "response.created");
+        let created = &f[0].1;
+        assert_eq!(created["type"], "response.created");
+        assert_eq!(created["response"]["object"], "response");
+        assert_eq!(created["response"]["model"], "m1");
+        assert_eq!(created["response"]["status"], "in_progress");
+        assert!(created["response"]["id"]
+            .as_str()
+            .unwrap()
+            .starts_with("resp_"));
+        assert_eq!(created["response"]["output"], json!([]));
+        enc.ensure_created(&mut out);
+        assert_eq!(out.len(), 1, "created sent once");
+        assert!(enc.created_sent);
+
+        out.clear();
+        assert_eq!(enc.ensure_msg_started(&mut out), 0);
+        assert_eq!(enc.msg_output_idx, Some(0));
+        assert_eq!(enc.next_output_index, 1);
+        let first_id = enc.msg_item_id.clone();
+        assert!(first_id.starts_with("msg_"));
+        let f = frames_of(&out);
+        assert_eq!(f.len(), 2);
+        assert_eq!(f[0].0, "response.output_item.added");
+        assert_eq!(
+            f[0].1,
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {
+                    "type": "message",
+                    "id": first_id,
+                    "role": "assistant",
+                    "status": "in_progress",
+                    "content": []
+                }
+            })
+        );
+        assert_eq!(
+            f[1].1,
+            json!({
+                "type": "response.content_part.added",
+                "item_id": first_id,
+                "output_index": 0,
+                "content_index": 0,
+                "part": text_part("")
+            })
+        );
+        out.clear();
+        assert_eq!(enc.ensure_msg_started(&mut out), 0);
+        assert!(out.is_empty(), "already open message adds no frame");
+        assert_eq!(enc.next_output_index, 1);
+
+        enc.text_acc.push_str("old");
+        out.clear();
+        enc.close_msg_if_open(&mut out);
+        assert_eq!(out.len(), 3);
+        assert_eq!(enc.finished.len(), 1);
+        assert_eq!(enc.finished[0]["id"], json!(first_id));
+
+        out.clear();
+        assert_eq!(enc.ensure_msg_started(&mut out), 1);
+        let second_id = enc.msg_item_id.clone();
+        assert!(second_id.starts_with("msg_"));
+        assert_ne!(second_id, first_id);
+        assert_eq!(enc.text_acc, "");
+        assert!(!enc.msg_closed);
+        assert_eq!(enc.msg_output_idx, Some(1));
+        assert_eq!(enc.next_output_index, 2);
+        let f = frames_of(&out);
+        assert_eq!(f.len(), 2);
+        assert_eq!(f[0].1["output_index"], 1);
+        assert_eq!(f[0].1["item"]["id"], json!(second_id));
+        assert_eq!(f[1].1["item_id"], json!(second_id));
+        assert_eq!(f[1].1["output_index"], 1);
+        assert_eq!(enc.ensure_msg_started(&mut out), 1);
+        assert_eq!(out.len(), 2, "repeat call keeps frame list unchanged");
+
+        enc.text_acc.push_str("new");
+        out.clear();
+        enc.close_msg_if_open(&mut out);
+        assert_eq!(out.len(), 3);
+        let f = frames_of(&out);
+        assert_eq!(f[0].1["text"], "new");
+        assert_eq!(f[1].1["part"]["text"], "new");
+        assert_eq!(f[2].1["item"]["id"], json!(second_id));
+        assert_eq!(f[2].1["item"]["content"][0]["text"], "new");
+        assert_eq!(enc.finished.len(), 2);
+        out.clear();
+        enc.close_msg_if_open(&mut out);
+        assert!(out.is_empty(), "double close is silent");
+        assert_eq!(enc.finished.len(), 2);
+    }
+
+    #[test]
+    fn ensure_think_started_and_close_think_direct_frame_edges() {
+        let mut enc = ResponsesStreamEncoder::new("m2");
+        let mut out: Vec<Bytes> = Vec::new();
+        enc.close_think_if_open(&mut out);
+        assert!(out.is_empty(), "no reasoning item yet");
+        assert_eq!(enc.ensure_think_started(&mut out), 0);
+        let first_id = enc.think_item_id.clone();
+        assert!(first_id.starts_with("rs_"));
+        assert_eq!(enc.think_output_idx, Some(0));
+        assert_eq!(enc.next_output_index, 1);
+        let f = frames_of(&out);
+        assert_eq!(f.len(), 2);
+        assert_eq!(f[0].0, "response.output_item.added");
+        assert_eq!(
+            f[0].1,
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {
+                    "type": "reasoning",
+                    "id": first_id,
+                    "status": "in_progress",
+                    "summary": []
+                }
+            })
+        );
+        assert_eq!(
+            f[1].1,
+            json!({
+                "type": "response.reasoning_summary_part.added",
+                "item_id": first_id,
+                "output_index": 0,
+                "summary_index": 0,
+                "part": {"type": "summary_text", "text": ""}
+            })
+        );
+        out.clear();
+        assert_eq!(enc.ensure_think_started(&mut out), 0);
+        assert!(out.is_empty());
+        enc.think_acc.push_str("t1");
+        out.clear();
+        enc.close_think_if_open(&mut out);
+        let f = frames_of(&out);
+        let names: Vec<&str> = f.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "response.reasoning_summary_text.done",
+                "response.reasoning_summary_part.done",
+                "response.output_item.done"
+            ]
+        );
+        assert_eq!(f[0].1["text"], "t1");
+        assert_eq!(
+            f[1].1["part"],
+            json!({"type": "summary_text", "text": "t1"})
+        );
+        assert_eq!(
+            f[2].1["item"],
+            json!({
+                "type": "reasoning",
+                "id": first_id,
+                "status": "completed",
+                "summary": [{"type": "summary_text", "text": "t1"}]
+            })
+        );
+        assert_eq!(enc.finished.len(), 1);
+        assert_eq!(enc.finished[0], f[2].1["item"]);
+        out.clear();
+        enc.close_think_if_open(&mut out);
+        assert!(out.is_empty(), "double close is silent");
+        assert_eq!(enc.finished.len(), 1);
+
+        out.clear();
+        assert_eq!(enc.ensure_think_started(&mut out), 1);
+        let second_id = enc.think_item_id.clone();
+        assert_ne!(second_id, first_id);
+        assert!(second_id.starts_with("rs_"));
+        assert_eq!(enc.think_acc, "");
+        assert!(!enc.think_closed);
+        assert_eq!(enc.think_output_idx, Some(1));
+        assert_eq!(enc.next_output_index, 2);
+        let f = frames_of(&out);
+        assert_eq!(f.len(), 2);
+        assert_eq!(f[0].1["output_index"], 1);
+        assert_eq!(f[0].1["item"]["id"], json!(second_id));
+        assert_eq!(f[1].1["output_index"], 1);
+        enc.think_acc.push_str("t2");
+        out.clear();
+        enc.close_think_if_open(&mut out);
+        assert_eq!(out.len(), 3);
+        assert_eq!(enc.finished.len(), 2);
+        assert_eq!(enc.finished[1]["id"], json!(second_id));
+        assert_eq!(enc.finished[1]["summary"][0]["text"], "t2");
+    }
+
+    #[test]
+    fn close_msg_direct_reopen_finished_order_and_created_independence_edges() {
+        let mut enc = ResponsesStreamEncoder::new("m3");
+        let mut out: Vec<Bytes> = Vec::new();
+        enc.close_msg_if_open(&mut out);
+        assert!(out.is_empty(), "no message item yet");
+
+        assert_eq!(enc.ensure_msg_started(&mut out), 0);
+        assert!(
+            !enc.created_sent,
+            "ensure_msg_started never emits response.created"
+        );
+        let first_id = enc.msg_item_id.clone();
+        enc.text_acc.push('a');
+        out.clear();
+        enc.close_msg_if_open(&mut out);
+        let f = frames_of(&out);
+        let names: Vec<&str> = f.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "response.output_text.done",
+                "response.content_part.done",
+                "response.output_item.done"
+            ]
+        );
+        assert_eq!(f[0].1["text"], "a");
+        assert_eq!(f[0].1["content_index"], 0);
+        assert_eq!(f[0].1["item_id"], json!(first_id));
+        assert_eq!(f[1].1["part"], text_part("a"));
+        assert_eq!(
+            f[2].1["item"],
+            json!({
+                "type": "message",
+                "id": first_id,
+                "role": "assistant",
+                "status": "completed",
+                "content": [text_part("a")]
+            })
+        );
+        assert_eq!(enc.finished.len(), 1);
+        out.clear();
+        enc.close_msg_if_open(&mut out);
+        assert!(out.is_empty());
+        assert_eq!(enc.finished.len(), 1);
+
+        out.clear();
+        assert_eq!(enc.ensure_msg_started(&mut out), 1);
+        let second_id = enc.msg_item_id.clone();
+        assert_ne!(second_id, first_id);
+        assert_eq!(out.len(), 2);
+        out.clear();
+        assert_eq!(enc.ensure_think_started(&mut out), 2);
+        let rs_id = enc.think_item_id.clone();
+        enc.think_acc.push('t');
+        out.clear();
+        enc.close_think_if_open(&mut out);
+        assert_eq!(out.len(), 3);
+        assert_eq!(enc.finished.len(), 2);
+
+        enc.text_acc.push('b');
+        out.clear();
+        enc.close_msg_if_open(&mut out);
+        assert_eq!(out.len(), 3);
+        assert_eq!(enc.finished.len(), 3);
+        assert_eq!(enc.finished[0]["id"], json!(first_id));
+        assert_eq!(enc.finished[1]["id"], json!(rs_id));
+        assert_eq!(enc.finished[1]["type"], "reasoning");
+        assert_eq!(enc.finished[2]["id"], json!(second_id));
+        assert_eq!(enc.finished[2]["content"][0]["text"], "b");
+
+        out.clear();
+        assert_eq!(enc.ensure_msg_started(&mut out), 3);
+        let third_id = enc.msg_item_id.clone();
+        assert_ne!(third_id, second_id);
+        assert_eq!(out.len(), 2);
+        out.clear();
+        assert_eq!(enc.ensure_think_started(&mut out), 4);
+        let rs2_id = enc.think_item_id.clone();
+        assert_ne!(rs2_id, rs_id);
+        assert!(rs2_id.starts_with("rs_"));
+        assert_eq!(enc.think_output_idx, Some(4));
+        assert_eq!(out.len(), 2);
+    }
 }
