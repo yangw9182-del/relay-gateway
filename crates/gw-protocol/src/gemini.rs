@@ -8340,4 +8340,479 @@ mod tests {
         );
         assert_eq!(end[1]["candidates"][0]["finishReason"], "STOP");
     }
+    // ---- §4.404：gemini.rs 三个纯测试：直接调用 GeminiStreamEncoder 的 emit_thought/emit_text 帧形状与无副作用、marked_thought 的空串/空白/标签前缀/未闭合半标签/已过/已思考状态边角、flush_final 的工具参数对象化/usage 饱和与缓存推理计数/结束原因判定与 end/finish 顺序 ----
+
+    #[test]
+    fn emit_thought_text_direct_frame_shape_and_finish_preservation_edges() {
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let mut out: Vec<Bytes> = Vec::new();
+        enc.emit_thought("plan\nline", &mut out);
+        assert_eq!(out.len(), 1);
+        let raw = String::from_utf8_lossy(&out[0]).to_string();
+        assert!(raw.starts_with("data: "), "{raw:?}");
+        assert!(!raw.contains("event:"), "{raw:?}");
+        assert!(raw.ends_with("\n\n"), "{raw:?}");
+        let body = raw.strip_prefix("data: ").unwrap().trim_end_matches('\n');
+        assert!(
+            !body.contains('\n'),
+            "multiline text must stay on one data line: {raw:?}"
+        );
+        let parsed: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            parsed,
+            json!({
+                "candidates": [{
+                    "content": {"role": "model", "parts": [{"thought": true, "text": "plan\nline"}]},
+                    "index": 0
+                }],
+                "modelVersion": "gemini-2.5-flash"
+            })
+        );
+        assert!(!enc.finished);
+        assert!(!enc.sent);
+        assert!(enc.lead.is_empty());
+        assert!(!enc.thought);
+        assert!(!enc.past);
+
+        enc.emit_text("", &mut out);
+        assert_eq!(out.len(), 2);
+        let second = String::from_utf8_lossy(&out[1]).to_string();
+        let body2 = second
+            .strip_prefix("data: ")
+            .unwrap()
+            .trim_end_matches('\n');
+        let parsed2: Value = serde_json::from_str(body2).unwrap();
+        assert_eq!(
+            parsed2,
+            json!({
+                "candidates": [{
+                    "content": {"role": "model", "parts": [{"text": ""}]},
+                    "index": 0
+                }],
+                "modelVersion": "gemini-2.5-flash"
+            })
+        );
+        assert!(parsed2["candidates"][0]["content"]["parts"][0]
+            .get("thought")
+            .is_none());
+
+        enc.emit_thought("q\"\\中", &mut out);
+        enc.emit_text("tail\ttext", &mut out);
+        assert_eq!(out.len(), 4);
+        let texts: Vec<Value> = out[2..]
+            .iter()
+            .map(|b| {
+                let t = String::from_utf8_lossy(b).to_string();
+                let bd = t.strip_prefix("data: ").unwrap().trim_end_matches('\n');
+                serde_json::from_str::<Value>(bd).unwrap()["candidates"][0]["content"]["parts"][0]
+                    .clone()
+            })
+            .collect();
+        assert_eq!(texts[0], json!({"thought": true, "text": "q\"\\中"}));
+        assert_eq!(texts[1], json!({"text": "tail\ttext"}));
+
+        // `&self` 的两个直接发射方法都不动状态：空流 `finish()` 仍一个字节不吐。
+        assert!(!enc.finished);
+        assert!(!enc.sent);
+        assert!(enc.finish().is_empty());
+
+        let mut enc2 = GeminiStreamEncoder::new("");
+        enc2.lead = "pending".into();
+        let mut out2: Vec<Bytes> = Vec::new();
+        enc2.emit_text("hi", &mut out2);
+        enc2.emit_thought("by", &mut out2);
+        assert_eq!(out2.len(), 2);
+        let p0: Value = serde_json::from_str(
+            String::from_utf8_lossy(&out2[0])
+                .strip_prefix("data: ")
+                .unwrap()
+                .trim_end_matches('\n'),
+        )
+        .unwrap();
+        let p1: Value = serde_json::from_str(
+            String::from_utf8_lossy(&out2[1])
+                .strip_prefix("data: ")
+                .unwrap()
+                .trim_end_matches('\n'),
+        )
+        .unwrap();
+        assert_eq!(p0["modelVersion"], json!(""));
+        assert_eq!(
+            p0["candidates"][0]["content"]["parts"],
+            json!([{"text": "hi"}])
+        );
+        assert_eq!(p1["modelVersion"], json!(""));
+        assert_eq!(
+            p1["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "by"}])
+        );
+        assert_eq!(enc2.lead, "pending");
+        assert!(!enc2.finished);
+        assert!(!enc2.sent);
+    }
+
+    #[test]
+    fn marked_thought_direct_empty_lead_past_and_tag_prefix_edges() {
+        let parse = |out: &[Bytes]| -> Vec<Value> {
+            out.iter()
+                .map(|b| {
+                    let t = String::from_utf8_lossy(b).to_string();
+                    assert!(t.starts_with("data: "), "{t:?}");
+                    assert!(!t.contains("event:"), "{t:?}");
+                    let body = t.strip_prefix("data: ").unwrap().trim_end_matches('\n');
+                    serde_json::from_str(body).unwrap()
+                })
+                .collect()
+        };
+        let parts = |p: &Value| -> Value { p["candidates"][0]["content"]["parts"].clone() };
+
+        // 空串直接返回，状态与输出不动。
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let mut out: Vec<Bytes> = Vec::new();
+        enc.marked_thought("", &mut out);
+        assert!(out.is_empty());
+        assert!(enc.lead.is_empty());
+        assert!(!enc.past);
+        assert!(!enc.thought);
+
+        // 开头既不是标签也不可能是标签前缀：不经过 text_as，直接发思考帧，past 保持 false。
+        enc.marked_thought("plain", &mut out);
+        let f = parse(&out);
+        assert_eq!(f.len(), 1);
+        assert_eq!(parts(&f[0]), json!([{"thought": true, "text": "plain"}]));
+        assert_eq!(f[0]["modelVersion"], json!("gemini-2.5-flash"));
+        assert!(enc.lead.is_empty());
+        assert!(!enc.past);
+        assert!(!enc.thought);
+        out.clear();
+        enc.marked_thought("</thought>tail", &mut out);
+        let f = parse(&out);
+        assert_eq!(f.len(), 1);
+        assert_eq!(
+            parts(&f[0]),
+            json!([{"thought": true, "text": "</thought>tail"}])
+        );
+        assert!(!enc.past);
+
+        // 纯空白被当成可用标签开头攒进 lead；下一块确定不是标签后原文（含前导空白）发成思考帧。
+        let mut enc = GeminiStreamEncoder::new("m-ws");
+        let mut out: Vec<Bytes> = Vec::new();
+        enc.marked_thought("  ", &mut out);
+        assert!(out.is_empty());
+        assert_eq!(enc.lead, "  ");
+        assert!(!enc.past);
+        enc.marked_thought("Hi", &mut out);
+        let f = parse(&out);
+        assert_eq!(f.len(), 1);
+        assert_eq!(parts(&f[0]), json!([{"thought": true, "text": "  Hi"}]));
+        assert!(enc.lead.is_empty());
+        assert!(enc.past);
+        assert!(!enc.thought);
+        out.clear();
+        // past 已真：后续未标块一律直接发思考帧。
+        enc.marked_thought("<thought>not-read", &mut out);
+        let f = parse(&out);
+        assert_eq!(f.len(), 1);
+        assert_eq!(
+            parts(&f[0]),
+            json!([{"thought": true, "text": "<thought>not-read"}])
+        );
+        assert!(enc.lead.is_empty());
+
+        // 标签前缀 "<thi" 先攒着，下一块补成 "<thinking>..." 后闭标签把后文在同一次调用里也按思考发。
+        let mut enc = GeminiStreamEncoder::new("m-tag");
+        let mut out: Vec<Bytes> = Vec::new();
+        enc.marked_thought("<thinki", &mut out);
+        assert!(out.is_empty());
+        assert_eq!(enc.lead, "<thinki");
+        assert!(!enc.thought);
+        enc.marked_thought("ng>abc</thinking>rest", &mut out);
+        let f = parse(&out);
+        assert_eq!(f.len(), 2);
+        assert_eq!(parts(&f[0]), json!([{"thought": true, "text": "abc"}]));
+        assert_eq!(parts(&f[1]), json!([{"thought": true, "text": "rest"}]));
+        assert!(enc.lead.is_empty());
+        assert!(enc.past);
+        assert!(!enc.thought);
+
+        // 完整的 <thought>…</thought> 直接关闭并吃掉闭标签后的首段正文（as_thought 仍为思考帧）。
+        let mut enc = GeminiStreamEncoder::new("m-close");
+        let mut out: Vec<Bytes> = Vec::new();
+        enc.marked_thought("<thought>x</thought>", &mut out);
+        let f = parse(&out);
+        assert_eq!(f.len(), 1);
+        assert_eq!(parts(&f[0]), json!([{"thought": true, "text": "x"}]));
+        assert!(enc.past);
+        assert!(!enc.thought);
+
+        // 闭标签只到一半 "</thou" 被 MdCode hold 进 lead，下一块补全后闭标签前文本成思考帧。
+        let mut enc = GeminiStreamEncoder::new("m-half");
+        let mut out: Vec<Bytes> = Vec::new();
+        enc.marked_thought("<thought>abc</thou", &mut out);
+        let f = parse(&out);
+        assert_eq!(f.len(), 1);
+        assert_eq!(parts(&f[0]), json!([{"thought": true, "text": "abc"}]));
+        assert_eq!(enc.lead, "</thou");
+        assert!(enc.thought);
+        assert!(!enc.past);
+        out.clear();
+        enc.marked_thought("ght>done", &mut out);
+        let f = parse(&out);
+        assert_eq!(f.len(), 1);
+        assert_eq!(parts(&f[0]), json!([{"thought": true, "text": "done"}]));
+        assert!(enc.lead.is_empty());
+        assert!(!enc.thought);
+        assert!(enc.past);
+
+        // 已在思考块里：闭标签后的 \r\n 被 trim 掉，后面的正文仍是思考帧。
+        let mut enc = GeminiStreamEncoder::new("m-open");
+        enc.thought = true;
+        enc.thought_close = "</thought>";
+        let mut out: Vec<Bytes> = Vec::new();
+        enc.marked_thought("x</thought>\r\nrest", &mut out);
+        let f = parse(&out);
+        assert_eq!(f.len(), 2);
+        assert_eq!(parts(&f[0]), json!([{"thought": true, "text": "x"}]));
+        assert_eq!(parts(&f[1]), json!([{"thought": true, "text": "rest"}]));
+        assert!(enc.past);
+        assert!(!enc.thought);
+        out.clear();
+        // 关闭后已 past：再来直接思考帧。
+        enc.marked_thought("later", &mut out);
+        let f = parse(&out);
+        assert_eq!(f.len(), 1);
+        assert_eq!(parts(&f[0]), json!([{"thought": true, "text": "later"}]));
+    }
+
+    #[test]
+    fn flush_final_and_end_direct_tools_usage_and_idempotence_edges() {
+        let parse = |out: &[Bytes]| -> Vec<Value> {
+            out.iter()
+                .map(|b| {
+                    let t = String::from_utf8_lossy(b).to_string();
+                    let body = t
+                        .lines()
+                        .find_map(|l| l.strip_prefix("data: "))
+                        .expect("data line");
+                    serde_json::from_str(body).unwrap()
+                })
+                .collect()
+        };
+
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-pro");
+        let mut out: Vec<Bytes> = Vec::new();
+        enc.flush_final(&mut out);
+        assert!(enc.finished);
+        assert_eq!(out.len(), 1);
+        let f = parse(&out);
+        assert_eq!(f[0]["candidates"][0]["content"]["role"], json!("model"));
+        assert_eq!(f[0]["candidates"][0]["content"]["parts"], json!([]));
+        assert_eq!(f[0]["candidates"][0]["finishReason"], json!("STOP"));
+        assert_eq!(f[0]["candidates"][0]["index"], json!(0));
+        assert_eq!(
+            f[0]["usageMetadata"],
+            json!({"promptTokenCount": 0, "candidatesTokenCount": 0, "totalTokenCount": 0})
+        );
+        assert!(f[0]["usageMetadata"]
+            .get("cachedContentTokenCount")
+            .is_none());
+        assert!(f[0]["usageMetadata"].get("thoughtsTokenCount").is_none());
+        assert_eq!(f[0]["modelVersion"], json!("gemini-2.5-pro"));
+        out.clear();
+        enc.flush_final(&mut out);
+        assert!(out.is_empty());
+        assert!(enc.finish().is_empty());
+
+        // 工具：按 index 升序（BTreeMap）遍历，同一 index 内按出现顺序；args_object 只留对象，其余落 {}。
+        let mut enc2 = GeminiStreamEncoder::new("gemini-2.5-pro");
+        enc2.tools.insert(
+            0,
+            vec![GToolAcc {
+                id: String::new(),
+                name: "fn0".into(),
+                args: "   ".into(),
+            }],
+        );
+        enc2.tools.insert(
+            1,
+            vec![
+                GToolAcc {
+                    id: "id1".into(),
+                    name: String::new(),
+                    args: "{\"a\": 1}".into(),
+                },
+                GToolAcc {
+                    id: "id1b".into(),
+                    name: "fn1b".into(),
+                    args: "bad".into(),
+                },
+            ],
+        );
+        enc2.tools.insert(
+            2,
+            vec![
+                GToolAcc {
+                    id: "id2".into(),
+                    name: "fn2".into(),
+                    args: "{\"b\": 2}".into(),
+                },
+                GToolAcc {
+                    id: "id2b".into(),
+                    name: "fn2b".into(),
+                    args: "[1]".into(),
+                },
+            ],
+        );
+        enc2.pt = 10;
+        enc2.ct = 8;
+        enc2.tt = 12;
+        enc2.cache_read = 3;
+        enc2.reasoning = 2;
+        enc2.finish_reason = Some("length".into());
+        let mut out2: Vec<Bytes> = Vec::new();
+        enc2.flush_final(&mut out2);
+        let f2 = parse(&out2);
+        assert_eq!(f2.len(), 1);
+        assert_eq!(
+            f2[0]["candidates"][0]["content"]["parts"],
+            json!([
+                {"functionCall": {"name": "fn0", "args": {}}},
+                {"functionCall": {"name": "", "args": {"a": 1}}},
+                {"functionCall": {"name": "fn1b", "args": {}}},
+                {"functionCall": {"name": "fn2", "args": {"b": 2}}},
+                {"functionCall": {"name": "fn2b", "args": {}}}
+            ])
+        );
+        // 有工具调用时 finishReason 恒为 STOP，连 length 也被盖掉。
+        assert_eq!(f2[0]["candidates"][0]["finishReason"], json!("STOP"));
+        assert_eq!(
+            f2[0]["usageMetadata"],
+            json!({
+                "promptTokenCount": 10,
+                "candidatesTokenCount": 6,
+                "totalTokenCount": 18,
+                "cachedContentTokenCount": 3,
+                "thoughtsTokenCount": 2
+            })
+        );
+        assert_eq!(f2[0]["modelVersion"], json!("gemini-2.5-pro"));
+
+        // 无工具时 finish_reason 判定；reasoning 超过 ct 时 candidatesTokenCount 饱和到 0。
+        for (reason, want) in [
+            (Some("length"), "MAX_TOKENS"),
+            (Some("content_filter"), "SAFETY"),
+            (Some("content-filter"), "SAFETY"),
+            (Some("sensitive"), "SAFETY"),
+            (Some("tool_calls"), "STOP"),
+            (Some("stop"), "STOP"),
+            (Some(""), "STOP"),
+            (None, "STOP"),
+        ] {
+            let mut e = GeminiStreamEncoder::new("m");
+            e.finish_reason = reason.map(|s| s.to_string());
+            let mut o: Vec<Bytes> = Vec::new();
+            e.flush_final(&mut o);
+            let fr = parse(&o);
+            assert_eq!(fr.len(), 1);
+            assert_eq!(
+                fr[0]["candidates"][0]["finishReason"],
+                json!(want),
+                "{reason:?}"
+            );
+            assert_eq!(fr[0]["candidates"][0]["content"]["parts"], json!([]));
+        }
+        let mut enc3 = GeminiStreamEncoder::new("m3");
+        enc3.pt = 3;
+        enc3.ct = 2;
+        enc3.tt = 9;
+        enc3.reasoning = 5;
+        enc3.cache_read = 0;
+        let mut out3: Vec<Bytes> = Vec::new();
+        enc3.flush_final(&mut out3);
+        let f3 = parse(&out3);
+        assert_eq!(
+            f3[0]["usageMetadata"],
+            json!({
+                "promptTokenCount": 3,
+                "candidatesTokenCount": 0,
+                "totalTokenCount": 9,
+                "thoughtsTokenCount": 5
+            })
+        );
+        assert!(f3[0]["usageMetadata"]
+            .get("cachedContentTokenCount")
+            .is_none());
+        assert_eq!(f3[0]["candidates"][0]["finishReason"], json!("STOP"));
+
+        let mut enc4 = GeminiStreamEncoder::new("m4");
+        enc4.pt = 1;
+        enc4.ct = 1;
+        enc4.tt = 2;
+        enc4.cache_read = 4;
+        let mut out4: Vec<Bytes> = Vec::new();
+        enc4.flush_final(&mut out4);
+        let f4 = parse(&out4);
+        assert_eq!(
+            f4[0]["usageMetadata"],
+            json!({
+                "promptTokenCount": 1,
+                "candidatesTokenCount": 1,
+                "totalTokenCount": 2,
+                "cachedContentTokenCount": 4
+            })
+        );
+        assert!(f4[0]["usageMetadata"].get("thoughtsTokenCount").is_none());
+
+        // end()：空 lead 不动；有 lead 按 thought 状态发正文/思考帧并清空 lead，不改 others/finished。
+        let mut enc5 = GeminiStreamEncoder::new("m5");
+        let mut out5: Vec<Bytes> = Vec::new();
+        enc5.end(&mut out5);
+        assert!(out5.is_empty());
+        enc5.lead = "held".into();
+        enc5.end(&mut out5);
+        let f5 = parse(&out5);
+        assert_eq!(f5.len(), 1);
+        assert_eq!(
+            f5[0]["candidates"][0]["content"]["parts"],
+            json!([{"text": "held"}])
+        );
+        assert!(enc5.lead.is_empty());
+        assert!(!enc5.finished);
+        assert!(!enc5.thought);
+        out5.clear();
+        enc5.end(&mut out5);
+        assert!(out5.is_empty());
+
+        let mut enc6 = GeminiStreamEncoder::new("m6");
+        enc6.lead = "held2".into();
+        enc6.thought = true;
+        enc6.thought_close = "</thought>";
+        let mut out6: Vec<Bytes> = Vec::new();
+        enc6.end(&mut out6);
+        let f6 = parse(&out6);
+        assert_eq!(f6.len(), 1);
+        assert_eq!(
+            f6[0]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "held2"}])
+        );
+        assert!(enc6.lead.is_empty());
+        assert!(enc6.thought);
+        assert!(!enc6.finished);
+
+        // finish() 在未 finished 时先 end()（lead 发出），再因有帧吐 final 块。
+        let mut enc7 = GeminiStreamEncoder::new("m7");
+        enc7.lead = "tail".into();
+        let f7raw = enc7.finish();
+        let f7 = parse(&f7raw);
+        assert!(enc7.finished);
+        assert_eq!(f7.len(), 2);
+        assert_eq!(
+            f7[0]["candidates"][0]["content"]["parts"],
+            json!([{"text": "tail"}])
+        );
+        assert_eq!(f7[1]["candidates"][0]["content"]["parts"], json!([]));
+        assert_eq!(f7[1]["candidates"][0]["finishReason"], json!("STOP"));
+        assert_eq!(f7[1]["modelVersion"], json!("m7"));
+        assert!(enc7.finish().is_empty());
+    }
 }
