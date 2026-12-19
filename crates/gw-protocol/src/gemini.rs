@@ -8064,4 +8064,280 @@ mod tests {
         );
         assert_eq!(messages, vec![json!({"role": "system", "content": "s"})]);
     }
+
+    // ---- §4.395：gemini.rs 三个纯测试：GeminiStreamEncoder 的 error 假值非 null 字段与厂商码 128 字节/顶层回落、tool_calls 非对象元素与 index 强制归零/空名不覆盖、marked_thought 纯空白 hold 与 past 保持 false 的标签解析、仅空白 lead 收尾 ----
+
+    #[test]
+    fn stream_error_falsy_non_null_values_vendor_length_and_top_level_fallback() {
+        // error 为 false / 0 / "" / [] / {} / 7 等非 null 假值时仍发一帧 error 并结束流：
+        // message 是值的 JSON 文本，code 502 UNAVAILABLE，不带 details。
+        for (err, msg) in [
+            (json!(false), "false"),
+            (json!(0), "0"),
+            (json!(""), ""),
+            (json!([]), "[]"),
+            (json!({}), "{}"),
+            (json!(7), "7"),
+        ] {
+            let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+            let payload = json!({"error": err}).to_string();
+            let (events, end) = frames(
+                &mut enc,
+                &format!(
+                    "data: {payload}\n\ndata: {{\"choices\":[{{\"delta\":{{\"content\":\"late\"}}}}]}}\n\ndata: [DONE]\n\n"
+                ),
+            );
+            assert_eq!(events.len(), 1, "{err}: {events:?}");
+            assert_eq!(
+                events[0]["error"],
+                json!({"code": 502, "message": msg, "status": "UNAVAILABLE"}),
+                "{err}"
+            );
+            assert!(end.is_empty(), "{err}: {end:?}");
+        }
+
+        // 厂商码长度边界：128 字节整好可用，129 字节被拒。
+        let max = "y".repeat(128);
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let payload = json!({"error": {"message": "m", "code": max}}).to_string();
+        let events = stream_payloads(&mut enc, &format!("data: {payload}\n\n"));
+        assert_eq!(
+            events[0]["error"]["details"],
+            json!([{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": max}])
+        );
+        // 多字节字符按字节算长度：43 个三字节汉字 = 129 字节被拒。
+        let wide = "汉".repeat(43);
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let payload = json!({"error": {"message": "m", "code": wide}}).to_string();
+        let events = stream_payloads(&mut enc, &format!("data: {payload}\n\n"));
+        assert!(events[0]["error"].get("details").is_none(), "{events:?}");
+
+        // err.code 不合格（数字 / 带空格）而顶层 type:"error" 带合格 code 时用顶层；
+        // 顶层 type 不是 "error" 时顶层 code 一律忽略。
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            "data: {\"type\":\"error\",\"code\":\"top_vendor\",\"error\":{\"message\":\"busy\",\"code\":\"has space\"}}\n\n",
+        );
+        assert_eq!(
+            events[0]["error"],
+            json!({
+                "code": 502,
+                "message": "busy",
+                "status": "UNAVAILABLE",
+                "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "top_vendor"}]
+            })
+        );
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            "data: {\"type\":\"ok\",\"code\":\"top_vendor\",\"error\":{\"message\":\"busy\",\"code\":7}}\n\n",
+        );
+        assert!(events[0]["error"].get("details").is_none(), "{events:?}");
+        // err.code 优先于顶层：err.code 合格时顶层不覆盖它。
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            "data: {\"type\":\"error\",\"code\":\"top_vendor\",\"error\":{\"message\":\"m\",\"code\":\"err_vendor\"}}\n\n",
+        );
+        assert_eq!(events[0]["error"]["details"][0]["reason"], "err_vendor");
+
+        // message 边界：空串/非字符串回落整对象文本；err 本身是字符串时直接用其字面。
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            "data: {\"error\":{\"message\":\"\",\"status\":503}}\n\n",
+        );
+        assert_eq!(
+            events[0]["error"]["message"],
+            "{\"message\":\"\",\"status\":503}"
+        );
+        assert_eq!(events[0]["error"]["code"], 503);
+        assert_eq!(events[0]["error"]["status"], "UNAVAILABLE");
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(&mut enc, "data: {\"error\":\"\"}\n\n");
+        assert_eq!(events[0]["error"]["message"], "");
+    }
+
+    #[test]
+    fn stream_tool_calls_non_object_elements_index_coercions_and_blank_fields() {
+        // tool_calls 里的非对象元素（数字 / 字符串 / null）落 index 0 建空调用；
+        // 接着带不同非空 id 的合法分片在 index 0 另起一条；无 id 分片续在该条后面。
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let (events, end) = frames(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[7,\"junk\",null]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"k\\\":\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"1}\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(end.is_empty(), "{end:?}");
+        let calls = &events[0]["candidates"][0]["content"]["parts"];
+        assert_eq!(
+            *calls,
+            json!([
+                {"functionCall": {"name": "", "args": {}}},
+                {"functionCall": {"name": "f", "args": {"k": 1}}}
+            ]),
+            "{events:?}"
+        );
+        assert_eq!(events[0]["candidates"][0]["finishReason"], "STOP");
+
+        // index 为负数 / 浮点 / 字符串 / 布尔 / null 都当 0；空名分片不覆盖已有名字，
+        // 空串参数不改变 args；同名 id 续攒。
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let (events, end) = frames(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":-1,\"id\":\"a\",\"function\":{\"name\":\"first\",\"arguments\":\"{\\\"x\\\":\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1.5,\"id\":\"a\",\"function\":{\"name\":\"\",\"arguments\":\"2}\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":\"1\",\"id\":\"b\",\"function\":{\"name\":\"second\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":true,\"id\":\"c\",\"function\":{\"name\":\"third\",\"arguments\":\"{\\\"s\\\":\\\"ok\\\"}\"}}]}}]}\n\n"
+            ),
+        );
+        assert!(events.is_empty(), "{events:?}");
+        // finish() 在没见 finish_reason / [DONE] 时补 final 帧带上攒好的调用：
+        // index -1、1.5、\"1\"、true 全部归到 0，按出现顺序三条。
+        assert_eq!(end.len(), 1, "{end:?}");
+        assert_eq!(
+            end[0]["candidates"][0]["content"]["parts"],
+            json!([
+                {"functionCall": {"name": "first", "args": {"x": 2}}},
+                {"functionCall": {"name": "second", "args": {}}},
+                {"functionCall": {"name": "third", "args": {"s": "ok"}}}
+            ]),
+            "{end:?}"
+        );
+        assert_eq!(end[0]["candidates"][0]["finishReason"], "STOP");
+
+        // 空工具数组不触发 end：攒着的 lead 原样留到 finish 才吐出。
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let (events, end) = frames(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"<thi\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[]}}]}\n\n"
+            ),
+        );
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(end.len(), 2, "{end:?}");
+        assert_eq!(
+            end[0]["candidates"][0]["content"]["parts"],
+            json!([{"text": "<thi"}])
+        );
+        assert_eq!(end[1]["candidates"][0]["finishReason"], "STOP");
+    }
+
+    #[test]
+    fn marked_thought_whitespace_hold_past_false_and_lead_flush_edges() {
+        // past=false 时被标纯空白：trim_lead_space 为空 → tagged → text_as 把空白攒进
+        // lead 并因空前缀 hold，不发帧；后续未标正文拼上后确定不是标签，原样（含前导空白）
+        // 发成 text 且 past 置真。
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"  \",\"extra_content\":{\"google\":{\"thought\":true}}}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"<thought>x</thought>y\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"text": "  Hi"}])
+        );
+        // 已经 past：后面未标块里的 <thought> 不再解析，整句当正文。
+        assert_eq!(
+            events[1]["candidates"][0]["content"]["parts"],
+            json!([{"text": "<thought>x</thought>y"}])
+        );
+        assert_eq!(events[2]["candidates"][0]["finishReason"], "STOP");
+
+        // 被标普通文字直接发思考帧，但 past 仍为 false：下一块未标文字仍会解析思考标签。
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"plain\",\"extra_content\":{\"google\":{\"thought\":true}}}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"<thought>x</thought>Hi\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 4, "{events:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "plain"}])
+        );
+        assert_eq!(
+            events[1]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "x"}])
+        );
+        assert_eq!(
+            events[2]["candidates"][0]["content"]["parts"],
+            json!([{"text": "Hi"}])
+        );
+        assert_eq!(events[3]["candidates"][0]["finishReason"], "STOP");
+
+        // 被标开标签后，未标块的闭标签生效，其后 CR/LF 被 trim 掉；块内再来的被标
+        // 文字因为 thought 仍为真继续走 text_as 发成思考帧。
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let events = stream_payloads(
+            &mut enc,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"<thinking>\",\"extra_content\":{\"google\":{\"thought\":true}}}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"abc\",\"extra_content\":{\"google\":{\"thought\":true}}}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"</thinking>\\r\\n\\r\\ntail\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        );
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert_eq!(
+            events[0]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "abc"}])
+        );
+        assert_eq!(
+            events[1]["candidates"][0]["content"]["parts"],
+            json!([{"text": "tail"}])
+        );
+        assert_eq!(events[2]["candidates"][0]["finishReason"], "STOP");
+
+        // 思考块里末尾反引号被 MdCode hold 进 lead；流结束时 end() 因为 thought 为真
+        // 把 lead 发成思考帧，随后 finish() 补 final 帧。
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let (events, end) = frames(
+            &mut enc,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"<thought>`\",\"extra_content\":{\"google\":{\"thought\":true}}}}]}\n\n",
+        );
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(end.len(), 2, "{end:?}");
+        assert_eq!(
+            end[0]["candidates"][0]["content"]["parts"],
+            json!([{"thought": true, "text": "`"}])
+        );
+        assert_eq!(end[1]["candidates"][0]["finishReason"], "STOP");
+        assert_eq!(end[1]["candidates"][0]["content"]["parts"], json!([]));
+
+        // 纯空白未标块同样被 hold 在 lead 里；finish() 时原样发成 text 再补 final 帧。
+        let mut enc = GeminiStreamEncoder::new("gemini-2.5-flash");
+        let (events, end) = frames(
+            &mut enc,
+            "data: {\"choices\":[{\"delta\":{\"content\":\" \\t\"}}]}\n\n",
+        );
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(end.len(), 2, "{end:?}");
+        assert_eq!(
+            end[0]["candidates"][0]["content"]["parts"],
+            json!([{"text": " \t"}])
+        );
+        assert_eq!(end[1]["candidates"][0]["finishReason"], "STOP");
+    }
 }
