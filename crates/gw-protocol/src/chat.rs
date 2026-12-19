@@ -13824,4 +13824,385 @@ mod tests {
         assert!(ps.get("anyOf").is_none());
         assert!(ps.get("required").is_none());
     }
+
+    // ---- §4.397：chat.rs 三个纯测试：percent_decode 单遍解码/整体非法 UTF-8 回落/大小写 hex；ref_target 根引用、~01 顺序、%2F/%7E0 不再切分、数组下标、空 token、非本地引用拒绝；ref_chain_end 17 跳上限（17 个中间 $ref 成功、18 个放弃）；kimi_schema_type 的 keyword 盖 enum、const 数值类型、未知 type、分支递归深度与回环 ----
+
+    #[test]
+    fn percent_decode_ref_target_and_chain_limit_edges() {
+        // percent_decode：合法 %XX 大小写都认，单遍不再解，非法转义与不完整序列原样留。
+        assert_eq!(percent_decode("%41%42"), "AB");
+        assert_eq!(percent_decode("%e4%b8%ad"), "中");
+        assert_eq!(percent_decode("%2f"), "/");
+        assert_eq!(percent_decode("%25"), "%");
+        assert_eq!(percent_decode("%25%32%35"), "%25");
+        assert_eq!(percent_decode("a%zzb"), "a%zzb");
+        assert_eq!(percent_decode("%2"), "%2");
+        assert_eq!(percent_decode("%"), "%");
+        assert_eq!(percent_decode("tail%4"), "tail%4");
+        assert_eq!(percent_decode("plain"), "plain");
+        // 解出的字节不是合法 UTF-8：整串回落原样，连前面合法的 %41 也不解。
+        assert_eq!(percent_decode("a%FFb"), "a%FFb");
+        assert_eq!(percent_decode("%41%FF"), "%41%FF");
+
+        let root = json!({
+            "a": {"type": "string"},
+            "a/b": {"type": "integer"},
+            "a b": {"type": "boolean"},
+            "a~b": {"type": "null"},
+            "a~1b": {"type": "number"},
+            "a%FFb": {"type": "string"},
+            "arr": [{"type": "string"}, {"type": "integer"}],
+            "": {"type": "boolean"}
+        });
+        // 根引用返回整个根与空路径。
+        let (t, p) = ref_target(&root, "#").unwrap();
+        assert_eq!(t, root);
+        assert!(p.is_empty());
+        // ~1 → /，~0 → ~；~01 先 ~1 后 ~0 得 ~1（不会被二次折成 /）。
+        let (t, p) = ref_target(&root, "#/a~1b").unwrap();
+        assert_eq!(t["type"], json!("integer"));
+        assert_eq!(p, vec!["a/b".to_string()]);
+        let (t, p) = ref_target(&root, "#/a~0b").unwrap();
+        assert_eq!(t["type"], json!("null"));
+        assert_eq!(p, vec!["a~b".to_string()]);
+        let (t, p) = ref_target(&root, "#/a~01b").unwrap();
+        assert_eq!(t["type"], json!("number"));
+        assert_eq!(p, vec!["a~1b".to_string()]);
+        // %20 → 空格；%2F 解成 / 但不切 token：整个 token 变成 "a/b"，命中的是字面键 a/b。
+        let (t, p) = ref_target(&root, "#/a%20b").unwrap();
+        assert_eq!(t["type"], json!("boolean"));
+        assert_eq!(p, vec!["a b".to_string()]);
+        let (t, p) = ref_target(&root, "#/a%2Fb").unwrap();
+        assert_eq!(t["type"], json!("integer"));
+        assert_eq!(p, vec!["a/b".to_string()]);
+        // %7E0 先 replace 再 decode：得 "~0" 字面，不是 "~"。
+        let root2 = json!({"~0": {"type": "string"}, "~": {"type": "integer"}});
+        let (t, p) = ref_target(&root2, "#/%7E0").unwrap();
+        assert_eq!(t["type"], json!("string"));
+        assert_eq!(p, vec!["~0".to_string()]);
+        // %FF 非法 UTF-8：整串回落原样，命中字面的 "a%FFb"。
+        let (t, p) = ref_target(&root, "#/a%FFb").unwrap();
+        assert_eq!(t["type"], json!("string"));
+        assert_eq!(p, vec!["a%FFb".to_string()]);
+        // 数组下标与空 token。
+        let (t, p) = ref_target(&root, "#/arr/1").unwrap();
+        assert_eq!(t["type"], json!("integer"));
+        assert_eq!(p, vec!["arr".to_string(), "1".to_string()]);
+        let (t, p) = ref_target(&root, "#/").unwrap();
+        assert_eq!(t["type"], json!("boolean"));
+        assert_eq!(p, vec![String::new()]);
+        // 非本地引用、数组下标非数字、越过末端、缺 "/" 都 None。
+        assert!(ref_target(&root, "https://example.com/s.json#/x").is_none());
+        assert!(ref_target(&root, "#/arr/x").is_none());
+        assert!(ref_target(&root, "#/arr/2").is_none());
+        assert!(ref_target(&root, "defs/a").is_none());
+
+        // child / node_at：对象与数组读写，标量回落 None。
+        assert_eq!(child(&root, "arr").unwrap()[0]["type"], json!("string"));
+        assert_eq!(child(&root, "nope"), None);
+        let mut m = json!({"a": {"b": [1, 2]}});
+        assert_eq!(node_at(&m, &[]).unwrap(), &m);
+        assert_eq!(
+            node_at(&m, &["a".to_string(), "b".to_string(), "1".to_string()]),
+            Some(&json!(2))
+        );
+        assert_eq!(
+            node_at(&m, &["a".to_string(), "b".to_string(), "x".to_string()]),
+            None
+        );
+        *node_at_mut(&mut m, &["a".to_string(), "b".to_string(), "0".to_string()]).unwrap() =
+            json!(9);
+        assert_eq!(m["a"]["b"][0], json!(9));
+        assert!(node_at_mut(&mut m, &["a".to_string(), "nope".to_string()]).is_none());
+        assert!(child(&json!(5), "x").is_none());
+        let mut scalar = json!("s");
+        assert!(node_at_mut(&mut scalar, &["x".to_string()]).is_none());
+
+        // ref_chain_end 步数上限：17 个中间 $ref（d0..d16 指 d17）成功写到末端 d17；
+        // 18 个中间 $ref（d0..d17 指 d18）在第 18 跳前放弃，一个字节不写。
+        let mut defs17 = serde_json::Map::new();
+        for i in 0..17 {
+            defs17.insert(
+                format!("d{i}"),
+                json!({"$ref": format!("#/$defs/d{}", i + 1)}),
+            );
+        }
+        defs17.insert(
+            "d17".to_string(),
+            json!({"properties": {"x": {"type": "string"}}}),
+        );
+        let chain17 = json!({
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {
+                "$defs": Value::Object(defs17),
+                "type": "object",
+                "properties": {"a": {"$ref": "#/$defs/d0"}}
+            }}}]
+        });
+        let mut p17 = chain17.clone();
+        assert!(kimi_tool_ref_types(&mut p17));
+        assert_eq!(
+            p17["tools"][0]["function"]["parameters"]["$defs"]["d17"]["type"],
+            json!("object")
+        );
+        assert!(p17["tools"][0]["function"]["parameters"]["$defs"]["d0"]
+            .get("type")
+            .is_none());
+        let end17 =
+            ref_chain_end(&chain17["tools"][0]["function"]["parameters"], "#/$defs/d0").unwrap();
+        assert_eq!(end17.1, vec!["$defs".to_string(), "d17".to_string()]);
+
+        let mut chain = Vec::new();
+        for i in 0..18 {
+            chain.push(json!({"$ref": format!("#/xchain/{}", i + 1)}));
+        }
+        chain.push(json!({"properties": {"x": {"type": "string"}}}));
+        let chain18 = json!({
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {
+                "type": "object",
+                "xchain": chain,
+                "properties": {"a": {"$ref": "#/xchain/0"}}
+            }}}]
+        });
+        let mut p18 = chain18.clone();
+        assert!(!kimi_tool_ref_types(&mut p18));
+        assert_eq!(p18, chain18);
+        assert!(
+            ref_chain_end(&chain18["tools"][0]["function"]["parameters"], "#/xchain/0").is_none()
+        );
+
+        // 链尾是 {} 时 untyped_for_kimi 认为空对象不动；链上 $ref 带注释也算 $ref 继续跟。
+        let mut empty = json!({
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {
+                "$defs": {"d0": {}},
+                "type": "object",
+                "properties": {"a": {"$ref": "#/$defs/d0"}}
+            }}}]
+        });
+        let e0 = empty.clone();
+        assert!(!kimi_tool_ref_types(&mut empty));
+        assert_eq!(empty, e0);
+        let mut noted = json!({
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {
+                "$defs": {"d0": {"$ref": "#/$defs/d1", "description": "note"},
+                          "d1": {"enum": ["ok"]}},
+                "type": "object",
+                "properties": {"a": {"$ref": "#/$defs/d0"}}
+            }}}]
+        });
+        assert!(kimi_tool_ref_types(&mut noted));
+        assert_eq!(
+            noted["tools"][0]["function"]["parameters"]["$defs"]["d1"]["type"],
+            json!("string")
+        );
+        assert!(noted["tools"][0]["function"]["parameters"]["$defs"]["d0"]
+            .get("type")
+            .is_none());
+    }
+
+    #[test]
+    fn kimi_ref_target_root_percent_tokens_and_pointer_escapes() {
+        // 端到端：def 名里有空格、斜杠、~1 字面、非法 %FF、空名，经百分号与指针转义命中。
+        let mut defs = serde_json::Map::new();
+        defs.insert(
+            "a b".to_string(),
+            json!({"properties": {"x": {"type": "string"}}}),
+        );
+        defs.insert("a/b".to_string(), json!({"items": {"type": "string"}}));
+        defs.insert("a~1b".to_string(), json!({"enum": [1]}));
+        defs.insert("a%FFb".to_string(), json!({"enum": [true]}));
+        defs.insert(String::new(), json!({"enum": ["z"]}));
+        let mut p = json!({
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {
+                "$defs": Value::Object(defs),
+                "type": "object",
+                "properties": {
+                    "space": {"$ref": "#/$defs/a%20b"},
+                    "slash": {"$ref": "#/$defs/a%2Fb"},
+                    "tilde": {"$ref": "#/$defs/a~01b"},
+                    "bad": {"$ref": "#/$defs/a%FFb"},
+                    "empty": {"$ref": "#/$defs/"}
+                }
+            }}}]
+        });
+        assert!(kimi_tool_ref_types(&mut p));
+        let d = &p["tools"][0]["function"]["parameters"]["$defs"];
+        assert_eq!(d["a b"]["type"], json!("object"));
+        assert_eq!(d["a/b"]["type"], json!("array"));
+        assert_eq!(d["a~1b"]["type"], json!("integer"));
+        assert_eq!(d["a%FFb"]["type"], json!("boolean"));
+        assert_eq!(d[""]["type"], json!("string"));
+
+        // 根引用 "#"：根 schema 已有 type:object → untyped_for_kimi 拒，一个字节不动。
+        let mut root_ref = json!({
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {
+                "type": "object",
+                "properties": {"self": {"$ref": "#"}, "x": {"type": "string"}}
+            }}}]
+        });
+        let r0 = root_ref.clone();
+        assert!(!kimi_tool_ref_types(&mut root_ref));
+        assert_eq!(root_ref, r0);
+        // 根没 type 但有 properties：根自身成为目标被补 object。
+        let mut root_untyped = json!({
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {
+                "properties": {"self": {"$ref": "#"}}
+            }}}]
+        });
+        assert!(kimi_tool_ref_types(&mut root_untyped));
+        assert_eq!(
+            root_untyped["tools"][0]["function"]["parameters"]["type"],
+            json!("object")
+        );
+        // 非字符串或非 "#/..." 前缀的 $ref 不被收。
+        let mut odd = json!({
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {
+                "$defs": {"d0": {"enum": ["x"]}},
+                "type": "object",
+                "properties": {
+                    "num": {"$ref": 7},
+                    "ext": {"$ref": "#anchor"},
+                    "other": {"$ref": "defs/d0"}
+                }
+            }}}]
+        });
+        let o0 = odd.clone();
+        assert!(!kimi_tool_ref_types(&mut odd));
+        assert_eq!(odd, o0);
+    }
+
+    #[test]
+    fn kimi_schema_type_branches_consts_and_unknown_type_edges() {
+        // keyword 先于 enum：required 让 ["x"] 写 object；minItems 让 ["x"] 写 array。
+        let mut p = json!({
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {
+                "$defs": {
+                    "d0": {"enum": ["x"], "required": []},
+                    "d1": {"enum": ["x"], "minItems": 1},
+                    "d2": {"const": 5},
+                    "d3": {"const": 2.5},
+                    "d4": {"const": true},
+                    "d5": {"const": [1]},
+                    "d6": {"minLength": 2},
+                    "d7": {"minimum": 0}
+                },
+                "type": "object",
+                "properties": {
+                    "a": {"$ref": "#/$defs/d0"},
+                    "b": {"$ref": "#/$defs/d1"},
+                    "c": {"$ref": "#/$defs/d2"},
+                    "e": {"$ref": "#/$defs/d3"},
+                    "f": {"$ref": "#/$defs/d4"},
+                    "g": {"$ref": "#/$defs/d5"},
+                    "h": {"$ref": "#/$defs/d6"},
+                    "i": {"$ref": "#/$defs/d7"}
+                }
+            }}}]
+        });
+        assert!(kimi_tool_ref_types(&mut p));
+        let d = &p["tools"][0]["function"]["parameters"]["$defs"];
+        assert_eq!(d["d0"]["type"], json!("object"));
+        assert_eq!(d["d1"]["type"], json!("array"));
+        // const 走 enum_type 而非 values_type：整数 5 → integer，小数 2.5 → number，数组不给类型。
+        assert_eq!(d["d2"]["type"], json!("integer"));
+        assert_eq!(d["d3"]["type"], json!("number"));
+        assert_eq!(d["d4"]["type"], json!("boolean"));
+        assert!(d["d5"].get("type").is_none());
+        assert_eq!(d["d6"]["type"], json!("string"));
+        assert_eq!(d["d7"]["type"], json!("number"));
+
+        // 分支：oneOf 有空分支 → 全七种；integer+number 吞并成 number；allOf 只要说了的分支；
+        // oneOf 两分支 object/array 写类型数组。
+        let mut q = json!({
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {
+                "$defs": {
+                    "d0": {"oneOf": [{"type": "string"}, {"description": "n"}]},
+                    "d1": {"oneOf": [{"type": "integer"}, {"type": "number"}]},
+                    "d2": {"allOf": [{"type": "boolean"}, {"description": "n"}]},
+                    "d3": {"oneOf": [{"type": "array"}, {"type": "object"}]}
+                },
+                "type": "object",
+                "properties": {
+                    "a": {"$ref": "#/$defs/d0"},
+                    "b": {"$ref": "#/$defs/d1"},
+                    "c": {"$ref": "#/$defs/d2"},
+                    "e": {"$ref": "#/$defs/d3"}
+                }
+            }}}]
+        });
+        assert!(kimi_tool_ref_types(&mut q));
+        let d = &q["tools"][0]["function"]["parameters"]["$defs"];
+        assert_eq!(
+            d["d0"]["type"],
+            json!(["string", "number", "integer", "boolean", "object", "array", "null"])
+        );
+        assert_eq!(d["d1"]["type"], json!("number"));
+        assert_eq!(d["d2"]["type"], json!("boolean"));
+        assert_eq!(d["d3"]["type"], json!(["object", "array"]));
+
+        // known_type 只认七种小写名；未知 type 的节点经 kimi_schema_type 落全七种，
+        // 类型数组里认得的 string 保留；untyped_for_kimi 见 type 键（即使值未知）就拒。
+        assert_eq!(known_type("string"), Some("string"));
+        assert_eq!(known_type("String"), None);
+        assert_eq!(known_type("any"), None);
+        let empty = json!({});
+        assert_eq!(
+            kimi_schema_type(&empty, &json!({"type": "weird"})),
+            Some(json!([
+                "string", "number", "integer", "boolean", "object", "array", "null"
+            ]))
+        );
+        assert_eq!(
+            kimi_schema_type(&empty, &json!({"type": ["string", "weird"]})),
+            Some(json!("string"))
+        );
+        assert!(schema_types(&empty, &json!({"type": "weird"}), 0).is_empty());
+        assert!(!untyped_for_kimi(&json!({"type": "weird"})));
+        assert_eq!(
+            kimi_schema_type(&empty, &json!({"type": ["object", "array"]})),
+            Some(json!(["object", "array"]))
+        );
+        // 混合 enum / 空 enum 直接 None。
+        assert_eq!(kimi_schema_type(&empty, &json!({"enum": ["a", 1]})), None);
+        assert_eq!(kimi_schema_type(&empty, &json!({"enum": []})), None);
+
+        // schema_types 分支递归深度上限 depth>16：16 层 oneOf 套 type:string 仍拿到 string，
+        // 18 层在 depth 17 处截成全空集。
+        let mut shallow = json!({"type": "string"});
+        for _ in 0..16 {
+            shallow = json!({"oneOf": [shallow]});
+        }
+        let got = schema_types(&empty, &shallow, 0);
+        assert_eq!(got.len(), 1);
+        assert!(got.contains("string"));
+        assert_eq!(kimi_schema_type(&empty, &shallow), Some(json!("string")));
+        let mut deep = json!({"type": "string"});
+        for _ in 0..18 {
+            deep = json!({"oneOf": [deep]});
+        }
+        assert!(schema_types(&empty, &deep, 0).is_empty());
+        assert_eq!(
+            kimi_schema_type(&empty, &deep),
+            Some(json!([
+                "string", "number", "integer", "boolean", "object", "array", "null"
+            ]))
+        );
+
+        // 互指的 properties 环：ref_chain_end 追到一端，kimi_schema_type 按 properties 判 object。
+        let cycle = json!({
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {
+                "$defs": {
+                    "d0": {"properties": {"a": {"$ref": "#/$defs/d1"}}},
+                    "d1": {"properties": {"b": {"$ref": "#/$defs/d0"}}}
+                },
+                "type": "object",
+                "properties": {"a": {"$ref": "#/$defs/d0"}}
+            }}}]
+        });
+        let mut cyc = cycle.clone();
+        assert!(kimi_tool_ref_types(&mut cyc));
+        assert_eq!(
+            cyc["tools"][0]["function"]["parameters"]["$defs"]["d0"]["type"],
+            json!("object")
+        );
+    }
 }
