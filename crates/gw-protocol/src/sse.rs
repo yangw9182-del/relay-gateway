@@ -708,4 +708,158 @@ mod tests {
         assert_eq!(b.next_event().unwrap().data, "ok");
         assert!(b.overflowed(), "剩下的大缓冲不会因切事件被清掉");
     }
+
+    // ---- §4.389：sse.rs 三个纯测试（无 event/data 字段的未知字段行落成裸行 data、非法 UTF-8 有损解码；bare_error 对非字符串 type / 非对象数组元素 / 空串与半截 JSON 的拒绝、SseEvent::json 标量与 Unicode 空白 [DONE]；起始分隔符与连续空块、仅 CR 的 take_rest、frame 含 CRLF 的 data 回收） ----
+
+    #[test]
+    fn parse_block_unknown_field_lines_become_bare_data_and_lossy_utf8() {
+        // 只有 id:/retry: 这类未知字段行、没有 event:/data: 时：saw_field 仍为 false，
+        // 首个非空裸行直接当 data（bare_error 拼接失败 → 保留首行旧行为）。
+        let mut b = SseBuffer::new();
+        b.push(b"id: 7\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.event, "");
+        assert_eq!(e.data, "id: 7");
+        assert!(e.json().is_none());
+
+        // 未知字段行后跟裸错误对象：拼接文本不是 JSON，bare_error 拒绝，data 只取首行。
+        let mut b = SseBuffer::new();
+        b.push(b"retry: 5\n{\"error\":{\"code\":1}}\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.data, "retry: 5");
+        assert!(e.json().is_none());
+
+        // 未知字段行与空白裸行：空白裸行不以 ':' 开头被跳过，首个未知字段行仍成 data。
+        let mut b = SseBuffer::new();
+        b.push(b"  \nid: 9\n  \n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.data, "id: 9");
+
+        // data: 行里的非法 UTF-8 字节经 lossy 解码成 U+FFFD，不 panic。
+        let mut b = SseBuffer::new();
+        b.push(b"data: \xff\xfe\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.data, "\u{FFFD}\u{FFFD}");
+        assert!(e.json().is_none());
+
+        // 裸行非法 UTF-8：不是 JSON 错误对象；有损后首行原样当 data。
+        let mut b = SseBuffer::new();
+        b.push(b"\xff{not json}\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.data, "\u{FFFD}{not json}");
+        assert!(e.json().is_none());
+
+        // 裸错误对象字符串值里的非法 UTF-8：lossy 后仍是合法 JSON，压成紧凑一行。
+        let mut b = SseBuffer::new();
+        b.push(b"{\"error\": \"\xff\"}\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.data, "{\"error\":\"\u{FFFD}\"}");
+        assert_eq!(e.json().unwrap()["error"], "\u{FFFD}");
+    }
+
+    #[test]
+    fn bare_error_rejects_non_string_type_and_non_object_elements_and_json_scalars_parse() {
+        // type 不是字符串（数字 / 数组 / 对象 / 布尔）且无 error 字段：不算错误对象。
+        assert_eq!(bare_error("{\"type\": 7}"), None);
+        assert_eq!(bare_error("{\"type\": [\"error\"]}"), None);
+        assert_eq!(bare_error("{\"type\": {\"k\": \"error\"}}"), None);
+        assert_eq!(bare_error("{\"type\": true}"), None);
+        // type 带尾随空格 / 大小写变化：不是精确的小写 "error"。
+        assert_eq!(bare_error("{\"type\": \"error \"}"), None);
+        assert_eq!(bare_error("{\"type\": \" error\"}"), None);
+        // type 非字符串但 error 非 null：仍算 carries_error，紧凑输出。
+        assert_eq!(
+            bare_error("{\"type\": 7, \"error\": 0}"),
+            Some("{\"type\":7,\"error\":0}".to_string())
+        );
+        // 单元素数组里不是对象（布尔 / null / 字符串）或空串 / 半截 JSON：一律 None。
+        assert_eq!(bare_error("[true]"), None);
+        assert_eq!(bare_error("[null]"), None);
+        assert_eq!(bare_error("[\"x\"]"), None);
+        assert_eq!(bare_error("[{]"), None);
+        assert_eq!(bare_error(""), None);
+        assert_eq!(bare_error("   \n\t "), None);
+        assert_eq!(bare_error("{"), None);
+        // 空对象与空数组：既无 error 字段也无 type → None。
+        assert_eq!(bare_error("{}"), None);
+        assert_eq!(bare_error("[]"), None);
+
+        // SseEvent::json：标量、空数组/空对象都是合法 JSON，返回 Some 原值。
+        for raw in ["7", "\"x\"", "true", "false", "null", "[]", "{}"] {
+            let ev = SseEvent {
+                event: String::new(),
+                data: raw.to_string(),
+            };
+            let want: serde_json::Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(ev.json().unwrap(), want, "{raw}");
+            assert!(!ev.is_done(), "{raw}");
+        }
+        // is_done 用 Unicode 空白 trim：NBSP / 全角空格包住的 [DONE] 也算完成标记。
+        for raw in ["\u{a0}[DONE]", "[DONE]\u{3000}", "\u{3000}[DONE]\u{a0}"] {
+            let ev = SseEvent {
+                event: String::new(),
+                data: raw.to_string(),
+            };
+            assert!(ev.is_done(), "{raw}");
+            assert!(ev.json().is_none(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn separator_leading_back_to_back_empty_blocks_and_frame_carriage_return_data() {
+        // 缓冲开头就是 \n\n：立刻交出一个默认空事件，再取为 None。
+        let mut b = SseBuffer::new();
+        b.push(b"\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.event, "");
+        assert_eq!(e.data, "");
+        assert!(b.is_empty());
+        assert!(b.next_event().is_none());
+
+        // 开头就是 \r\n\r\n：同样先出空事件，后面的事件不受影响。
+        let mut b = SseBuffer::new();
+        b.push(b"\r\n\r\ndata: a\n\n");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.event, "");
+        assert_eq!(e.data, "");
+        let e = b.next_event().unwrap();
+        assert_eq!(e.event, "");
+        assert_eq!(e.data, "a");
+        assert!(b.next_event().is_none());
+
+        // 连续四个换行：切成两个空事件，随后缓冲清空。
+        let mut b = SseBuffer::new();
+        b.push(b"\n\n\n\n");
+        assert_eq!(b.next_event().unwrap().data, "");
+        assert_eq!(b.next_event().unwrap().data, "");
+        assert!(b.next_event().is_none());
+        assert!(b.is_empty());
+
+        // 仅 CR / CRLF 空白残留：take_rest 判全 ASCII 空白 → 清空并返回 None。
+        let mut b = SseBuffer::new();
+        b.push(b"\r");
+        assert!(b.take_rest().is_none());
+        assert!(b.is_empty());
+        b.push(b"\r\n");
+        assert!(b.take_rest().is_none());
+        assert!(b.is_empty());
+
+        // frame 只按 \n 切行：data 里的 \r 留在行尾，经缓冲区行尾清理后拼字回 \n。
+        let f = frame(None, "a\r\nb");
+        assert_eq!(&f[..], b"data: a\r\ndata: b\n\n");
+        let mut b = SseBuffer::new();
+        b.push(&f);
+        let e = b.next_event().unwrap();
+        assert_eq!(e.event, "");
+        assert_eq!(e.data, "a\nb");
+
+        // event 为空串的 frame 仍写 event: 行并以空 event 解析回来。
+        let f = frame(Some(""), "x");
+        assert_eq!(&f[..], b"event: \ndata: x\n\n");
+        let mut b = SseBuffer::new();
+        b.push(&f);
+        let e = b.next_event().unwrap();
+        assert_eq!(e.event, "");
+        assert_eq!(e.data, "x");
+    }
 }
