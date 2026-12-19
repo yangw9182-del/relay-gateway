@@ -55246,6 +55246,98 @@ if let Some(desc) = d.get("description") {
 3. **上游巡查**：上游 yetone/magpie 近期提交未触及 `sse_bare.go` / SSE 分词；本轮未发现需要移植的新上游行为。
 4. **接续候选**：(a) `gemini.rs` `push_gemini_segment` 的 `tool_responses` + `seen_parts` 与 `role=="user"` 合并顺序剩余边界、`GeminiStreamEncoder` 的 `marked_thought` / `text_as` 跨块 hold；(b) `responses.rs` `response_from_chat` / `ResponsesStreamEncoder` 剩余分支；(c) `chat.rs` `object_roots` / `schema_branch` / `nested_union` 剩余边界；(d) `sse.rs` 若还有未锁分支（如 `bare_error` 前后空白数组、`frame` 多行 data 首尾空行）可再补；(e) 巡查上游 yetone/magpie 新提交。
 
+### 4.390 gemini.rs 三个纯测试：push_gemini_segment 的 user 段 seen 合并后全 text 拼串与空正文独立 user 消息、全 text 非字符串 part 拼出空串 content 与混合 part 数组边界、连续分段调用状态清零与任意 role 透传
+
+#### 4.390.1 本轮范围与依据
+
+`gemini.rs`（改前 336545 B / 7685 换行 / 0 CR，180 个既有 `#[test]`，blob `a0ba570d…`；生产 L1–1835，`mod tests` 从 L1838 起）是 Gemini 协议转换层。`push_gemini_segment`（L840–912，§4.328 引入，由 `request_to_chat` 在 L372 / L649 调用）把一个 Gemini content 分段（同 role 的连续 part）落成 Chat 消息：先按原顺序把 `tool_responses` 移入 `messages`；再把 `seen_parts` 移出——当 `role == "user" && !content_parts.is_empty()` 时把正文 part 追加到 seen 之后合并成一条（`seen.append(content_parts); *content_parts = seen`），否则单独推一条 `{"role":"user","content":[...]}`；`role == "assistant"` 时若有工具调用或正文则产出一条 assistant 消息（正文空 → `content: null`；正文全 `type=="text"` → 非字符串 `text` 跳过并拼成字符串；否则原样数组；`tool_calls` 非空才写键）；非 assistant 且有正文时（全 text → 拼串并写 `content`，否则数组）推一条 `role` 为传入 role 的消息；最后把 `content_parts / tool_calls / tool_responses / seen_parts` 全部清空。§4.376 的 `push_gemini_segment_tool_responses_seen_images_and_state_reset_edges`（L6797–7005）已覆盖 9 种情形：非 user 段 tool_responses 先落再 seen 独立 user 消息；role=user 且 content_parts 非空但 seen 为图片、正文为 text 时 seen 追加在正文前（混合数组）；assistant 只有工具调用 `content: null`；assistant 全 text 含非字符串 text（`"a"`, `5`, `"b"` → `"ab"`）带工具调用；assistant 混合 part 数组无 tool_calls 键；assistant 全空不产消息；非 assistant 全 text 拼串与空 content_parts 不产消息；非 assistant 混合 part 且 tool_responses 非空、tool_calls 被清；非 assistant 带 tool_calls 被清。但以下边界尚未被直接断言：
+
+- **user 段 seen 合并后的拼串与空正文分支**：seen 与正文全是 text part 时合并后走「全 text」分支拼成一个字符串（`"[From the result of f (tool call c1):]explain"`），不是数组；`role == "user"` 但 `content_parts` 为空时 seen 走独立 `{"role":"user","content":[...]}` 分支（不合并）；`tool_responses` + `seen_parts` + 混合正文三者同时存在时顺序为 tool 消息、再 seen 在前正文在后的数组消息；assistant 正文为空但有工具调用且 seen 非空时先落 seen 的独立 user 消息，再落 `content: null` 的 assistant 工具消息。
+- **「全 text」判定的空串结果与非对象 part**：assistant 的 `type=="text"` part 里 `text` 全不是字符串（数字 `5` / `null` / 缺键）时 `joined` 为空串但仍写 `content: ""`（不是 `null`），有工具调用时还带 `tool_calls` 键、没有工具调用时无该键；assistant 全 text 无工具调用时没有 `tool_calls` 键；assistant 混合 part 且带工具调用时数组与 `tool_calls` 一并保留；非 assistant 全 text 但 `text` 全非字符串时写 `{"role": role, "content": ""}`；非 assistant 与 assistant 的 part 不是对象（数字 / 字符串 / null）时不是全 text，走数组分支原样保留并 `std::mem::take` 清空 `content_parts`。
+- **状态清零、顺序与任意 role**：assistant 无正文无工具调用只有 seen → 只落 seen 的 user 消息；什么都没有时连续两次调用不产消息且四个向量保持空；同一组向量连续调用两段（第一段含 tool_responses / text / tool_calls，第二段 user 含 seen 图片与正文）消息按序累积、每段结束后四个向量全空；user 段正文为空但带 tool_calls 不产消息且 tool_calls 被清；任意 role（如 `system`）原样写入消息的 `role` 字段。
+
+本轮**只加 3 个纯测试**锁定这些既有边界（首跑即过，`gemini.rs` 生产代码 L1–1835 一行不改），无相关输入逐字节等价旧路径。
+
+#### 4.390.2 规则表
+
+**测试 1：`push_gemini_segment_user_seen_merge_and_string_join_edges`（L7689–7798）**
+
+| 输入（role；content_parts；tool_calls；tool_responses；seen_parts） | 输出 `messages` 与状态 |
+|---|---|
+| `user`；`[text "explain"]`；空；空；`[text "[From the result of f (tool call c1):]"]` | 一条 `{"role":"user","content":"[From the result of f (tool call c1):]explain"}`（合并后全 text 拼串）；`content_parts`、`seen_parts` 空 |
+| `user`；空；空；空；`[text "[From the result of f (tool call c2):]", image_url data:image/png;base64,AA]` | 一条 `{"role":"user","content":[text, image_url]}`（空正文 → seen 独立数组消息）；`seen_parts`、`content_parts` 空 |
+| `user`；`[text "c", image_url "u"]`；空；`[tool_call_id r1 content ok]`；`[text "S"]` | 两条：tool 消息（r1 / ok）在前；`{"role":"user","content":[text "S", text "c", image_url "u"]}` 在后 |
+| `assistant`；空；`[{id:"c9"}]`；空；`[image_url data:image/jpeg;base64,BB]` | 两条：`{"role":"user","content":[image_url]}` 在前；`{"role":"assistant","content":null,"tool_calls":[{"id":"c9"}]}` 在后；`tool_calls`、`seen_parts` 空 |
+
+**测试 2：`push_gemini_segment_all_text_nonstring_parts_and_empty_joined_edges`（L7801–7946）**
+
+| 输入（role；content_parts；tool_calls） | 输出 `messages` 与状态 |
+|---|---|
+| `assistant`；`[{"type":"text","text":5}]`；`[{id:"c10"}]` | 一条 `{"role":"assistant","content":"","tool_calls":[{"id":"c10"}]}`（空串 content 不是 null）；`content_parts`、`tool_calls` 空 |
+| `assistant`；`[{"type":"text"}]`；空 | 一条 `{"role":"assistant","content":""}`；无 `tool_calls` 键 |
+| `assistant`；`[text "a", text null, text "b"]`；空 | 一条 `{"role":"assistant","content":"ab"}`；无 `tool_calls` 键 |
+| `assistant`；`[text "look", image_url "u"]`；`[{id:"c11"}]` | 一条 `{"role":"assistant","content":[text "look", image_url "u"],"tool_calls":[{"id":"c11"}]}`；`content_parts`、`tool_calls` 空 |
+| `tool`；`[text 5, text null, {"type":"text"}]`；空 | 一条 `{"role":"tool","content":""}` |
+| `user`；`[7, "x", null]`；`[{id:"gone"}]` | 一条 `{"role":"user","content":[7, "x", null]}`；`tool_calls` 被清 |
+| `assistant`；`[7, text "t"]`；空 | 一条 `{"role":"assistant","content":[7, {"type":"text","text":"t"}]}`；`content_parts` 空 |
+
+**测试 3：`push_gemini_segment_state_reset_sequence_and_arbitrary_roles`（L7949–8066）**
+
+| 输入（role；content_parts；tool_calls；tool_responses；seen_parts） | 输出 `messages` 与状态 |
+|---|---|
+| `assistant`；空；空；空；`[text "seen-only"]` | 仅一条 `{"role":"user","content":[text "seen-only"]}`，不产 assistant 消息；`seen_parts` 空 |
+| `assistant` 再 `user`：全空 | 仍为空 `messages`；四个向量全空 |
+| 连续两段（同一组向量）：① `assistant`；`[text "t"]`；`[{id:"c1"}]`；`[tool_call_id c0 content r]`；空 ② `user`；`[text "u"]`；空；空；`[image_url "w"]` | 三条：tool（c0 / r）、`{"role":"assistant","content":"t","tool_calls":[{"id":"c1"}]}`、`{"role":"user","content":[image_url "w", text "u"]}`；每段后四向量全空 |
+| `user`；空；`[{id:"c2"}]`；空；空 | 不产消息；`tool_calls` 空 |
+| `system`；`[text "s"]`；空；空；空 | 一条 `{"role":"system","content":"s"}`（role 原样透传） |
+
+既有 180 个测试不改仍过；gw-protocol 763 → **766 passed**（gemini::tests:: 180 → 183）。
+
+#### 4.390.3 契约与逐字节等价范围
+
+- **生产代码零改动**：只在 `mod tests` 末尾（旧末 `}` L7685）追加 §4.390 注释（L7686）+ 3 个 `#[test]`（L7688–8066）；`gemini.rs` L1–7685（全部生产代码与既有测试）与 v0.2.286 / §4.389 发布态逐字节一致。
+- **只锁定既有行为**：`add_4390_gemini.py` 自检（无 `\r`、以 `\n}\n` 结尾、不含 `§4.390`、`fn push_gemini_segment(` / `fn request_to_chat(` 各唯一、三个新测试名不存在）通过；`rustfmt` 后 `gemini::tests::` **183 passed**（180 + 3）首跑即过，未改任何断言。
+- **既有测试不重叠**：§4.376 的 `push_gemini_segment_tool_responses_seen_images_and_state_reset_edges` 覆盖非 user 段 seen 独立 user 数组、user 段 seen 图片 + 正文 text 的混合数组、assistant 只有工具调用、assistant `"a"`/`5`/`"b"` 拼 `"ab"`、混合数组无 tool_calls 键、assistant 全空、非 assistant 全 text 拼串与空 content_parts、非 assistant 混合 + tool_responses、非 assistant 带 tool_calls 被清；本轮补的是 user 段合并后全 text 拼串与空正文 seen 独立分支、assistant 有 seen 时的消息顺序、全 text 但全非字符串 text 的空串 content（带/不带 tool_calls）、非对象 part 的数组分支、连续分段调用与任意 role。另 §4.384 的 `request_to_chat_contents_parts_shapes_thought_flag_and_inline_file_edges`（L7598 起）覆盖的是 `request_to_chat` 端到端 parts 形状（thought / inlineData / fileData），不直测 `push_gemini_segment`。
+
+#### 4.390.4 与上游的差异 / 说明
+
+- **user 段 seen 合并后仍走全 text 拼串**：L853–855 把正文追加到 seen 后面重新赋回 `content_parts`，随后非 assistant 分支（L891–906）判断 `all(type == "text")`——全 text 时 `joined` 把 seen 的引导文本与正文直接连接成一个字符串（无分隔符），否则 `Value::Array(std::mem::take(content_parts))`。测试 1 第 1、2 例分别固化拼串与数组两条路径。
+- **`content_parts.is_empty()` 时 seen 永远独立成 user 消息**：L853 的条件是 `role == "user" && !content_parts.is_empty()`；user 段没有正文 part 时即使 `role == "user"` 也走 `else` 分支（L856–858），推 `{"role":"user","content":Array(seen)}`，不合并。测试 1 第 2 例与测试 3 第 3 例第二段固化。
+- **assistant 全 text 拼空的边界**：L866–875 先判 `all(|x| x.get("type").and_then(Value::as_str) == Some("text"))`，再 `filter_map(|x| x.get("text").and_then(Value::as_str))` 拼串；所以 `text` 缺失 / 为数字 / 为 null 的 text part 会被跳过，但 `joined` 仍是 `Value::String("")` 而非 `Value::Null`（`null` 只在 `content_parts.is_empty()` 时出现，L864–865）；无工具调用时不写 `tool_calls` 键，有则写（L882–887）。测试 2 第 1–4 例与测试 3 第 3 例固化。
+- **非对象 part 使 `all(type=="text")` 为假**：`x.get("type")` 对数字 / 字符串 / null 返回 None，`!= Some("text")`，全 text 判定失败，走数组分支 `std::mem::take(content_parts)`（L879 / L904），原样保留非对象元素；assistant 分支只要有 `tool_calls` 非空或 `content_parts` 非空就产消息（L861）。测试 2 第 6、7 例固化。
+- **seen 在 assistant 工具消息之前落**：`if !seen_parts.is_empty()`（L851–859）位于 `if role == "assistant"`（L860）之前，所以 assistant 只有 seen 时只推一条 user 消息；assistant 既有 seen 又有工具调用时先 user 后 assistant。测试 1 第 4 例、测试 3 第 1 例固化。
+- **末尾四个向量无条件清空**：L908–911 `content_parts.clear(); tool_calls.clear(); tool_responses.clear(); seen_parts.clear();`——非 assistant 带 tool_calls（未写入消息）也在末尾清掉；两段连续调用之间不残留状态。测试 2 第 6 例、测试 3 第 3、4 例固化。
+- **任意 role 原样透传**：非 assistant 分支的 `json!({"role": role, ...})`（L900 / L902–905）不做白名单校验，`system` 等照写。测试 3 第 5 例固化。
+- **未移植**：无新增（本轮纯测试）。
+
+#### 4.390.5 新增测试（3 个，`mod tests` 末尾 L7686–8066，末 `}` L8067）
+
+| 测试（L） | 覆盖 |
+|---|---|
+| `push_gemini_segment_user_seen_merge_and_string_join_edges`（L7689–7798） | user 段 seen+正文全 text 合并拼串；user 空正文 seen 独立 user 数组消息；tool_responses+seen+混合正文顺序；assistant 空正文有工具调用与 seen 时的 user→assistant 顺序 |
+| `push_gemini_segment_all_text_nonstring_parts_and_empty_joined_edges`（L7801–7946） | assistant 全 text 非字符串 text → `content:""`（带/不带 tool_calls）；全 text 跳过 null → `"ab"`；混合+tool_calls 数组；非 assistant 全 text 非字符串 → `content:""`；非对象 part 数组分支（user 与 assistant）与 tool_calls 清空 |
+| `push_gemini_segment_state_reset_sequence_and_arbitrary_roles`（L7949–8066） | assistant 只有 seen；全空两次调用；同组向量连续两段调用与状态清零顺序；user 空正文带 tool_calls 被清；`system` role 透传 |
+
+既有测试全部不改仍过；gw-protocol 763 → **766 passed**（gemini::tests:: 180 → 183）。
+
+#### 4.390.6 变更文件、门禁与提交
+
+- `crates/gw-protocol/src/gemini.rs`：§4.390 前 336545 B / 7685 换行 / 0 CR blob `a0ba570d454eb0d2bed2361d29ed182785a2b001` → **351844 B / 8067 换行（split 8068 末空串）/ 0 CR**，blob `7aaabd6d7f8f78a05ba5bb3cce6fbf0454f09b39`。
+- 改动：仅 `mod tests` 末尾（§4.390 注释 L7686、`#[test]` L7688 / fn L7689–7798 测试 1、`#[test]` L7800 / fn L7801–7946 测试 2、`#[test]` L7948 / fn L7949–8066 测试 3、末 `}` L8067）；生产代码 L1–1835 零改动。
+- 提交：`test(gemini): pin push_gemini_segment text join and state reset edges (§4.390)`，父 `db25e84f4729137725c2c94ba1c40d33ff8bf7a8`（bump 0.2.286），commit `83ce62b17e6758a851a2267d77e03ed41ee73f60`，tree `0d21c9f2a96e956759cedde436794d7b04d39f36`。
+- 门禁（`CARGO_INCREMENTAL=0`）：`rustfmt --edition 2021 crates/gw-protocol/src/gemini.rs` RC=0；`rustfmt --check` RC=0；`cargo test -p gw-protocol gemini::tests::` 183 passed；`cargo test -p gw-protocol` **766 passed**（763 + 3）RC=0；`cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-api 99 / gw-cli 4 / gw-core 34 / relay_gateway 0 / gw-protocol 766 / gw-runtime 146 / Doc-tests 0）；`cargo clippy -p gw-protocol --all-targets` RC=0（5 条既有 warning 全在 `chat.rs` L1648 / L1868 / L3737 / L3773 / L3815，本轮新增零条）。
+
+#### 4.390.7 行号对照（`gemini.rs` §4.390 后：351844 B / 8067 换行 / 0 CR）
+
+- 生产（未动）：`request_to_chat`（L…–835，L372 / L649 调用 `push_gemini_segment`）；**`push_gemini_segment` L840–912**；`json_mime` L918；`thinking_effort` 等后续助手；`GeminiStreamEncoder` 结束于 L1835；L1837 `#[cfg(test)]`；L1838 `mod tests`；L1842–7684 既有 180 个测试（§4.376 `push_gemini_segment_tool_responses_seen_images_and_state_reset_edges` L6796–7005；§4.384 `request_to_chat_contents_parts_shapes_thought_flag_and_inline_file_edges` L7598–7684）；**§4.390 注释 L7686、测试 1 L7688–7798、测试 2 L7800–7946、测试 3 L7948–8066、末 `}` L8067**。
+
+#### 4.390.8 已知取舍与接续
+
+1. **纯测试、零生产改动**：3 个测试首跑即过；未改生产一行，未改任何断言。
+2. **易误读行为被固化**：`push_gemini_segment` 的 user 段「seen 合并」只是把 seen 拼在正文前面重新赋回 `content_parts`，全 text 时最终仍是单个字符串（无分隔符直接连接）；`role == "user"` 但 `content_parts` 为空时 seen 仍独立成 user 数组消息；assistant 的全 text 判定先于 `text` 值检查，全非字符串 text 时得到 `""` 而不是 `null`；非对象 part 使全 text 判定失败走数组分支；assistant 只有 seen 时不产 assistant 消息；末尾四个向量无条件清空。日后若改实现需同步改本测试。
+3. **上游巡查**：上游 yetone/magpie 近期提交未触及 `parseGemini` 分段逻辑；本轮未发现需要移植的新上游行为。
+4. **接续候选**：(a) `gemini.rs` `GeminiStreamEncoder` 的 `marked_thought` / `text_as` 跨块 hold 剩余边界；(b) `responses.rs` `response_from_chat` / `ResponsesStreamEncoder` 剩余分支；(c) `chat.rs` `object_roots` / `schema_branch` / `nested_union` 剩余边界（如 `schema_branch` 的 `$ref` 指向 `$defs` 内非对象时的 None 已有、`object_root_in` 直测 9/10 层深度与 allOf `or_insert` 属性不覆盖）；(d) `sse.rs` / `completions.rs` 若还有未锁分支可再补；(e) 巡查上游 yetone/magpie 新提交。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
