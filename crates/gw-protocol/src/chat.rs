@@ -11891,4 +11891,254 @@ mod tests {
             assert!(!id.contains("0x") && !id.contains('-'));
         }
     }
+
+    // ---- §4.375：silent_assistant 与 silent_assistants_out / joined_user_content 的边界；shape_tools 的 null strict/description 搬运、type:null 与 inputSchema/input_schema 竞争 ----
+
+    #[test]
+    fn silent_assistant_flag_value_and_content_shape_edges() {
+        fn sa(v: Value) -> bool {
+            silent_assistant(v.as_object().expect("object"))
+        }
+        // refusal: 只有非空字符串才算拒答；空串 / null / 非字符串都不算。
+        assert!(sa(
+            json!({"role": "assistant", "content": "", "refusal": ""})
+        ));
+        assert!(sa(
+            json!({"role": "assistant", "content": "", "refusal": null})
+        ));
+        assert!(sa(
+            json!({"role": "assistant", "content": "", "refusal": 5})
+        ));
+        assert!(!sa(
+            json!({"role": "assistant", "content": "", "refusal": " "})
+        ));
+        // prefix / partial: 只有布尔 true 才保留；false 与字符串 "true" 仍算空轮。
+        assert!(sa(
+            json!({"role": "assistant", "content": "", "prefix": false, "partial": false})
+        ));
+        assert!(sa(
+            json!({"role": "assistant", "content": "", "prefix": "true", "partial": "yes"})
+        ));
+        // function_call / audio: null 视同没有；非 null 才算说话。
+        assert!(sa(
+            json!({"role": "assistant", "content": "", "function_call": null, "audio": null})
+        ));
+        assert!(!sa(
+            json!({"role": "assistant", "content": "", "audio": {}})
+        ));
+        // tool_calls: null / 空数组通过；字符串、对象、数字都算说了工具调用。
+        assert!(sa(
+            json!({"role": "assistant", "content": "", "tool_calls": null})
+        ));
+        assert!(!sa(
+            json!({"role": "assistant", "content": "", "tool_calls": "x"})
+        ));
+        assert!(!sa(
+            json!({"role": "assistant", "content": "", "tool_calls": {}})
+        ));
+        assert!(!sa(
+            json!({"role": "assistant", "content": "", "tool_calls": 7})
+        ));
+        // content 数组：null text 键 / 非字符串 text / 只有 type 都当空白；非对象元素、图片 part、有字文本都保留。
+        assert!(sa(json!({"role": "assistant", "content": []})));
+        assert!(sa(
+            json!({"role": "assistant", "content": [{"type": "text"}]})
+        ));
+        assert!(sa(
+            json!({"role": "assistant", "content": [{"type": "text", "text": 7}]})
+        ));
+        assert!(sa(
+            json!({"role": "assistant", "content": [{"type": "text", "text": null}, {"type": "text", "text": "  "}]})
+        ));
+        assert!(!sa(json!({"role": "assistant", "content": ["   "]})));
+        assert!(!sa(
+            json!({"role": "assistant", "content": [{"type": "image"}]})
+        ));
+        assert!(!sa(
+            json!({"role": "assistant", "content": [{"type": "text", "text": "  "}, {"type": "text", "text": "word"}]})
+        ));
+        // content 缺失视同 null；只有 reasoning_content 也算空；数字 / 布尔不是空。
+        assert!(sa(json!({"role": "assistant"})));
+        assert!(sa(
+            json!({"role": "assistant", "reasoning_content": "thinking only"})
+        ));
+        assert!(!sa(json!({"role": "assistant", "content": 7})));
+        assert!(!sa(json!({"role": "assistant", "content": true})));
+        // role 大小写敏感 / 缺失 / 非字符串都不是 assistant。
+        assert!(!sa(json!({"role": "ASSISTANT", "content": ""})));
+        assert!(!sa(json!({"content": ""})));
+        assert!(!sa(json!({"role": 7, "content": ""})));
+    }
+
+    #[test]
+    fn silent_assistants_out_consecutive_chains_and_non_mergeable_fallbacks() {
+        // 连续空轮 + 合并后 dropped 保持：跨空轮的 user 链式合并成一条。
+        let mut q = json!({"messages": [
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": ""},
+            {"role": "assistant", "content": null},
+            {"role": "user", "content": "b"},
+            {"role": "assistant", "content": []},
+            {"role": "user", "content": "c"}
+        ]});
+        assert!(silent_assistants_out(&mut q));
+        let msgs = q["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["content"], json!("a\n\nb\n\nc"));
+        let again = q.clone();
+        assert!(!silent_assistants_out(&mut q));
+        assert_eq!(q, again);
+        // 首条就是空轮：out 为空时不合并，后面的两条 user 不并（dropped 被 push 重置）。
+        let mut lead = json!({"messages": [
+            {"role": "assistant", "content": ""},
+            {"role": "user", "content": "x"},
+            {"role": "user", "content": "y"}
+        ]});
+        assert!(silent_assistants_out(&mut lead));
+        let msgs = lead["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["content"], json!("x"));
+        assert_eq!(msgs[1]["content"], json!("y"));
+        // 两边 content 形状无法合并（数字 / 缺失）：不并，dropped 重置，后续 user 也不并。
+        let mut bad = json!({"messages": [
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": ""},
+            {"role": "user", "content": 7},
+            {"role": "user", "content": "b"}
+        ]});
+        assert!(silent_assistants_out(&mut bad));
+        let msgs = bad["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[1]["content"], json!(7));
+        assert_eq!(msgs[2]["content"], json!("b"));
+        let mut missing = json!({"messages": [
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": ""},
+            {"role": "user"}
+        ]});
+        assert!(silent_assistants_out(&mut missing));
+        let msgs = missing["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert!(msgs[1].get("content").is_none());
+        // 空轮后不是 user（带正文的 assistant）：不合并，原样保留。
+        let mut spoken = json!({"messages": [
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": ""},
+            {"role": "assistant", "content": "hi"},
+            {"role": "user", "content": "b"}
+        ]});
+        assert!(silent_assistants_out(&mut spoken));
+        let msgs = spoken["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[1]["content"], json!("hi"));
+        assert_eq!(msgs[2]["content"], json!("b"));
+        // 空白字符串 + part 列表：空白串不产生 part，只剩后一条的 part。
+        let mut ws = json!({"messages": [
+            {"role": "user", "content": "   "},
+            {"role": "assistant", "content": ""},
+            {"role": "user", "content": [{"type": "text", "text": "b"}]}
+        ]});
+        assert!(silent_assistants_out(&mut ws));
+        let msgs = ws["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["content"], json!([{"type": "text", "text": "b"}]));
+        // 两条 user 都是字符串（哪怕空白）：走字符串分支，之间空一行，不做 part 化。
+        let mut blank = json!({"messages": [
+            {"role": "user", "content": "  "},
+            {"role": "assistant", "content": ""},
+            {"role": "user", "content": ""}
+        ]});
+        assert!(silent_assistants_out(&mut blank));
+        let msgs = blank["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["content"], json!("  \n\n"));
+        // 空轮在末尾且前一条是 assistant：直接丢掉，不合并。
+        let mut tail = json!({"messages": [
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": "ok"},
+            {"role": "assistant", "content": ""}
+        ]});
+        assert!(silent_assistants_out(&mut tail));
+        assert_eq!(tail["messages"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn joined_user_content_pairs_and_shape_tools_null_strict_type_and_schema_tiebreak() {
+        // 直接单测 joined_user_content 的组合。
+        assert_eq!(
+            joined_user_content(&json!("a"), &json!("b")),
+            Some(json!("a\n\nb"))
+        );
+        assert_eq!(
+            joined_user_content(&json!(""), &json!("")),
+            Some(json!("\n\n"))
+        );
+        assert_eq!(
+            joined_user_content(&json!("a"), &json!([{"type": "text", "text": "b"}])),
+            Some(json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]))
+        );
+        assert_eq!(
+            joined_user_content(&json!([{"type": "text", "text": "a"}]), &json!("b")),
+            Some(json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]))
+        );
+        assert_eq!(
+            joined_user_content(
+                &json!([{"type": "text", "text": "a"}]),
+                &json!([{"type": "image_url", "image_url": {"url": "u"}}])
+            ),
+            Some(json!([
+                {"type": "text", "text": "a"},
+                {"type": "image_url", "image_url": {"url": "u"}}
+            ]))
+        );
+        assert_eq!(
+            joined_user_content(&json!([{"type": "text", "text": "a"}]), &json!("")),
+            Some(json!([{"type": "text", "text": "a"}]))
+        );
+        assert_eq!(
+            joined_user_content(&json!("  "), &json!([{"type": "text", "text": "b"}])),
+            Some(json!([{"type": "text", "text": "b"}]))
+        );
+        assert_eq!(
+            joined_user_content(&json!([{"type": "text", "text": "a"}]), &json!("  \n")),
+            Some(json!([{"type": "text", "text": "a"}]))
+        );
+        assert_eq!(joined_user_content(&json!([]), &json!([])), Some(json!([])));
+        assert_eq!(joined_user_content(&json!(7), &json!("b")), None);
+        assert_eq!(joined_user_content(&json!("a"), &json!(null)), None);
+        assert_eq!(joined_user_content(&json!(null), &json!(null)), None);
+        assert_eq!(joined_user_content(&json!({}), &json!([])), None);
+        // shape_tools：type:null 也算裸形状；strict/description 为 null 也照搬进 function。
+        let mut p = json!({"tools": [
+            {"type": null, "name": "f", "description": null, "strict": null, "parameters": {"a": 1}}
+        ]});
+        assert!(shape_tools(&mut p));
+        assert_eq!(
+            p["tools"][0],
+            json!({"type": "function", "function": {"name": "f", "description": null, "strict": null, "parameters": {"a": 1}}})
+        );
+        assert!(p["tools"][0].get("description").is_none());
+        assert!(p["tools"][0].get("strict").is_none());
+        // 没有 parameters 时 inputSchema 先占位，input_schema 被删但丢弃。
+        let mut q =
+            json!({"tools": [{"name": "g", "inputSchema": {"i": 2}, "input_schema": {"s": 3}}]});
+        assert!(shape_tools(&mut q));
+        assert_eq!(
+            q["tools"][0]["function"],
+            json!({"name": "g", "parameters": {"i": 2}})
+        );
+        assert!(q["tools"][0].get("inputSchema").is_none());
+        assert!(q["tools"][0].get("input_schema").is_none());
+        assert!(q["tools"][0]["function"].get("input_schema").is_none());
+        // type:null 但嵌套 function 已存在：unshaped_tool false，整条不动。
+        let mut r = json!({"tools": [{"type": null, "name": "h", "function": null}]});
+        let r0 = r.clone();
+        assert!(!shape_tools(&mut r));
+        assert_eq!(r, r0);
+        // type 是大小写不对的 "Function" 不是裸形状。
+        let mut u = json!({"tools": [{"type": "Function", "name": "h"}]});
+        let u0 = u.clone();
+        assert!(!shape_tools(&mut u));
+        assert_eq!(u, u0);
+    }
 }
