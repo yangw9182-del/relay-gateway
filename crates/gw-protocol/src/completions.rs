@@ -2387,4 +2387,335 @@ mod tests {
         assert_eq!(msgs[1]["tool_call_id"], "nope");
         assert_eq!(msgs[2]["tool_call_id"], "call_0_0");
     }
+    // ---- §4.402：completions.rs 三个纯测试：直接调用 ollama_response_format 的 trim/JSON 串/对象/非对象错误分支、ollama_messages 的角色大小写/工具配对/失败兜底/图片与错误下标、ollama_call_args 的空白/标量/数组/对象序列化 ----
+
+    #[test]
+    fn ollama_response_format_direct_value_and_trim_edges() {
+        assert_eq!(ollama_response_format(&Value::Null), Ok(None));
+        for blank in ["", "   ", "\t\n ", "\r\n"] {
+            assert_eq!(ollama_response_format(&json!(blank)), Ok(None), "{blank:?}");
+        }
+        for ok_json in ["json", " json ", "\njson\t", "\t json \r"] {
+            assert_eq!(
+                ollama_response_format(&json!(ok_json)),
+                Ok(Some(json!({"type": "json_object"}))),
+                "{ok_json:?}"
+            );
+        }
+        // 以 { 开头（trim 后）才当 schema 串解析；首尾空白去掉，内部原样。
+        assert_eq!(
+            ollama_response_format(&json!(
+                "  {\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}}}  "
+            )),
+            Ok(Some(json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "response",
+                    "schema": {"type": "object", "properties": {"a": {"type": "string"}}}
+                }
+            })))
+        );
+        assert_eq!(
+            ollama_response_format(&json!("{}")),
+            Ok(Some(json!({
+                "type": "json_schema",
+                "json_schema": {"name": "response", "schema": {}}
+            })))
+        );
+        assert_eq!(
+            ollama_response_format(&json!(" { } ")),
+            Ok(Some(json!({
+                "type": "json_schema",
+                "json_schema": {"name": "response", "schema": {}}
+            })))
+        );
+        // 以 { 开头但不是合法 JSON：错误里带 trim 后的原文。
+        for (bad_json, shown) in [
+            ("{bad", "{bad"),
+            ("  {\"a\":1}  extra  ", "{\"a\":1}  extra"),
+        ] {
+            assert_eq!(
+                ollama_response_format(&json!(bad_json)),
+                Err(format!("invalid format: {shown}")),
+                "{bad_json:?}"
+            );
+        }
+        // 不以 { 开头的串：大小写敏感，带首尾空白的报错去空白。
+        for (bad_str, shown) in [
+            ("xml", "xml"),
+            (" xml ", "xml"),
+            ("JSON", "JSON"),
+            ("[1]", "[1]"),
+            (" [1] ", "[1]"),
+            ("null", "null"),
+            ("\"json\"", "\"json\""),
+        ] {
+            assert_eq!(
+                ollama_response_format(&json!(bad_str)),
+                Err(format!("invalid format: {shown}")),
+                "{bad_str:?}"
+            );
+        }
+        // 对象直接包成 json_schema（深拷贝），空对象也收。
+        let obj = json!({"type": "array", "items": {"type": "integer"}});
+        assert_eq!(
+            ollama_response_format(&obj),
+            Ok(Some(json!({
+                "type": "json_schema",
+                "json_schema": {"name": "response", "schema": obj}
+            })))
+        );
+        assert_eq!(
+            ollama_response_format(&json!({})),
+            Ok(Some(json!({
+                "type": "json_schema",
+                "json_schema": {"name": "response", "schema": {}}
+            })))
+        );
+        // 其余类型（数字/布尔/数组）报 invalid format，错误里是值的 JSON 文本。
+        for (bad, shown) in [
+            (json!(7), "7"),
+            (json!(-1.5), "-1.5"),
+            (json!(true), "true"),
+            (json!(false), "false"),
+            (json!([]), "[]"),
+            (json!([1, 2]), "[1,2]"),
+        ] {
+            assert_eq!(
+                ollama_response_format(&bad),
+                Err(format!("invalid format: {shown}")),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn ollama_messages_direct_role_case_tool_matching_and_image_edges() {
+        // 空列表成空数组；角色统一小写，system/developer 保持自己的角色名，内容非串成空串。
+        assert_eq!(ollama_messages(&[]), Ok(vec![]));
+        let out = ollama_messages(&[
+            json!({"role": "SYSTEM", "content": "be"}),
+            json!({"role": "DeVeLoPeR", "content": "dev"}),
+            json!({"role": "User", "content": "hi", "images": []}),
+            json!({"role": "user", "content": 5, "images": [7, "Qk0e", null, "aGk="]}),
+            json!({"role": "ASSISTANT", "content": ""}),
+            json!({"role": "Assistant", "content": "said", "thinking": "  "}),
+        ])
+        .unwrap();
+        assert_eq!(out.len(), 6, "{out:?}");
+        assert_eq!(out[0], json!({"role": "system", "content": "be"}));
+        assert_eq!(out[1], json!({"role": "developer", "content": "dev"}));
+        assert_eq!(out[2], json!({"role": "user", "content": "hi"}));
+        assert_eq!(
+            out[3],
+            json!({"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/bmp;base64,Qk0e"}},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGk="}}
+            ]})
+        );
+        assert_eq!(out[4], json!({"role": "assistant", "content": ""}));
+        // 仅空白 thinking 也算非空串，照写 reasoning_content；无 tool_calls 不写键。
+        assert_eq!(
+            out[5],
+            json!({"role": "assistant", "content": "said", "reasoning_content": "  "})
+        );
+
+        // 一条 assistant 调用里混非对象项：先清 open，再跳坏项；补的 id 用原数组下标 j，i 是消息下标。
+        let calls = ollama_messages(&[
+            json!({"role": "user", "content": "q"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [
+                "junk",
+                {"id": "", "function": {"name": "a", "arguments": "  "}},
+                null,
+                {"id": 9, "function": {"name": "b", "arguments": " {\"k\": 1} "}},
+                {"function": {"arguments": [1, 2]}},
+                {"id": "keep", "function": "notobj"}
+            ]}),
+            json!({"role": "tool", "tool_call_id": "", "tool_name": "b", "content": "rb"}),
+            json!({"role": "TOOL", "tool_call_id": "", "content": "ra"}),
+            json!({"role": "tool", "tool_call_id": "keep", "content": 7, "images": ["/9j/AA", 3]}),
+        ])
+        .unwrap();
+        assert_eq!(calls.len(), 6, "{calls:?}");
+        let ac = calls[1]["tool_calls"].as_array().unwrap();
+        assert_eq!(ac.len(), 4, "{calls:?}");
+        assert_eq!(
+            ac[0],
+            json!({"id": "call_1_1", "type": "function", "function": {"name": "a", "arguments": "{}"}})
+        );
+        assert_eq!(
+            ac[1],
+            json!({"id": "call_1_3", "type": "function", "function": {"name": "b", "arguments": "{\"k\": 1}"}})
+        );
+        assert_eq!(
+            ac[2],
+            json!({"id": "call_1_4", "type": "function", "function": {"name": "", "arguments": "[1,2]"}})
+        );
+        assert_eq!(
+            ac[3],
+            json!({"id": "keep", "type": "function", "function": {"name": "", "arguments": "{}"}})
+        );
+        assert!(calls[1]["content"].is_null(), "{}", calls[1]);
+        assert_eq!(
+            calls[2],
+            json!({"role": "tool", "tool_call_id": "call_1_3", "content": "rb"})
+        );
+        // 空 id 空 tool_name：取 open 第一个未认领的调用（call_1_1）。
+        assert_eq!(
+            calls[3],
+            json!({"role": "tool", "tool_call_id": "call_1_1", "content": "ra"})
+        );
+        // 显式未知 id 不消耗 open；content 非串成空串；tool 带图另起 user 消息（非串图过滤）。
+        assert_eq!(
+            calls[4],
+            json!({"role": "tool", "tool_call_id": "keep", "content": ""})
+        );
+        assert_eq!(
+            calls[5],
+            json!({"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/AA"}}
+            ]})
+        );
+        // tool 图片全是非串：不追加 user 消息。
+        let no_img = ollama_messages(&[
+            json!({"role": "tool", "tool_call_id": "only", "content": "r", "images": [1, null, "ok"]}),
+        ])
+        .unwrap();
+        assert_eq!(no_img.len(), 2, "{no_img:?}");
+        assert_eq!(
+            no_img[0],
+            json!({"role": "tool", "tool_call_id": "only", "content": "r"})
+        );
+        assert_eq!(
+            no_img[1],
+            json!({"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,ok"}}
+            ]})
+        );
+        let no_img = ollama_messages(&[
+            json!({"role": "tool", "tool_call_id": "only", "content": "r", "images": [1, null]}),
+        ])
+        .unwrap();
+        assert_eq!(no_img.len(), 1, "{no_img:?}");
+
+        // tool_name 显式不匹配但 open 非空 → 兜底取 open[0]；显式 id 优先于 tool_name。
+        let out = ollama_messages(&[
+            json!({"role": "assistant", "tool_calls": [
+                {"function": {"name": "a"}},
+                {"function": {"name": "b"}}
+            ]}),
+            json!({"role": "tool", "tool_name": "nope", "content": "fb"}),
+            json!({"role": "tool", "tool_call_id": "call_0_1", "tool_name": "a", "content": "byid"}),
+        ])
+        .unwrap();
+        assert_eq!(out[1]["tool_call_id"], "call_0_0");
+        assert_eq!(out[2]["tool_call_id"], "call_0_1");
+
+        // 同一次 assistant 里两个调用 id 相同：逐个按出现顺序认领。
+        let out = ollama_messages(&[
+            json!({"role": "assistant", "tool_calls": [
+                {"id": "same", "function": {"name": "a"}},
+                {"id": "same", "function": {"name": "b"}}
+            ]}),
+            json!({"role": "tool", "tool_call_id": "same", "content": "1"}),
+            json!({"role": "tool", "tool_call_id": "same", "content": "2"}),
+        ])
+        .unwrap();
+        assert_eq!(out[1]["tool_call_id"], "same");
+        assert_eq!(out[2]["tool_call_id"], "same");
+
+        // 新 assistant 的非空 tool_calls 清空 open；空数组 / 非数组保留 open；全坏项也清空且写空 tool_calls。
+        let out = ollama_messages(&[
+            json!({"role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "a"}}]}),
+            json!({"role": "assistant", "tool_calls": []}),
+            json!({"role": "assistant", "tool_calls": "x"}),
+            json!({"role": "assistant", "content": 7, "tool_calls": ["bad", 1]}),
+        ])
+        .unwrap();
+        assert_eq!(out[1], json!({"role": "assistant", "content": ""}));
+        assert_eq!(out[2], json!({"role": "assistant", "content": ""}));
+        assert_eq!(out[3].get("tool_calls"), Some(&json!([])), "{:?}", out[3]);
+        assert!(out[3]["content"].is_null());
+
+        // 错误：未知角色（大小写归一后报小写）；tool 无前序调用且无 id；下标是原消息下标。
+        let err = ollama_messages(&[
+            json!({"role": "user", "content": "hi"}),
+            json!({"role": "Wizard", "content": "x"}),
+        ])
+        .unwrap_err();
+        assert_eq!(err, "messages[1]: unknown role \"wizard\"");
+        let err = ollama_messages(&[
+            json!({"role": "assistant", "tool_calls": ["bad"]}),
+            json!({"role": "user", "content": "q"}),
+            json!({"role": "tool", "content": "r"}),
+        ])
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "messages[2]: a tool result with no tool call before it"
+        );
+        let err = ollama_messages(&[json!({"role": 5, "content": "x"})]).unwrap_err();
+        assert_eq!(err, "messages[0]: unknown role \"\"");
+    }
+
+    #[test]
+    fn ollama_call_args_direct_trim_scalar_and_serialization_edges() {
+        // 缺失 / null / 空串 / 纯空白 → "{}"。
+        for v in [
+            None,
+            Some(json!(null)),
+            Some(json!("")),
+            Some(json!("   ")),
+            Some(json!("\t\n \r")),
+        ] {
+            assert_eq!(ollama_call_args(v.as_ref()), "{}", "{v:?}");
+        }
+        // 非空字符串只 trim 两端，不校验不改写内部。
+        for (raw, want) in [
+            ("{}", "{}"),
+            ("  {\"a\":1}  ", "{\"a\":1}"),
+            ("\n{\"a\": 1, \"b\": [2]} \t", "{\"a\": 1, \"b\": [2]}"),
+            ("  not json  ", "not json"),
+            ("  [1, 2]  ", "[1, 2]"),
+            (" 12 ", "12"),
+            (" x ", "x"),
+        ] {
+            assert_eq!(ollama_call_args(Some(&json!(raw))), want, "{raw:?}");
+        }
+        // 非字符串值原样序列化成紧凑 JSON 文本。
+        for (val, want) in [
+            (json!(3), "3"),
+            (json!(-1.5), "-1.5"),
+            (json!(true), "true"),
+            (json!(false), "false"),
+            (json!([1, 2, "x", null]), "[1,2,\"x\",null]"),
+            (json!({"a": 1}), "{\"a\":1}"),
+            (
+                json!({"k": [true, {"z": null}]}),
+                "{\"k\":[true,{\"z\":null}]}",
+            ),
+        ] {
+            assert_eq!(ollama_call_args(Some(&val)), want, "{val}");
+        }
+        // 对象/数组输入在 Assistant 的 tool_calls 里经 ollama_messages 原样落到 arguments 串。
+        let out = ollama_messages(&[json!({"role": "assistant", "tool_calls": [
+            {"function": {"name": "obj", "arguments": {"a": 1}}},
+            {"function": {"name": "arr", "arguments": [1, 2]}},
+            {"function": {"name": "num", "arguments": 3}},
+            {"function": {"name": "ws", "arguments": "   "}},
+            {"function": {"name": "str", "arguments": "  {}  "}},
+            {"function": {"name": "nil", "arguments": null}},
+            {"function": {"name": "miss"}}
+        ]})])
+        .unwrap();
+        let tc = out[0]["tool_calls"].as_array().unwrap();
+        assert_eq!(tc.len(), 7);
+        assert_eq!(tc[0]["function"]["arguments"], "{\"a\":1}");
+        assert_eq!(tc[1]["function"]["arguments"], "[1,2]");
+        assert_eq!(tc[2]["function"]["arguments"], "3");
+        assert_eq!(tc[3]["function"]["arguments"], "{}");
+        assert_eq!(tc[4]["function"]["arguments"], "{}");
+        assert_eq!(tc[5]["function"]["arguments"], "{}");
+        assert_eq!(tc[6]["function"]["arguments"], "{}");
+    }
 }
