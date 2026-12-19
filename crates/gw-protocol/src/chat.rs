@@ -12909,4 +12909,413 @@ mod tests {
             assert!(!mistral_model(m), "{m}");
         }
     }
+
+    // ---- §4.382：schema_branch / nested_union / append_distinct 直测，object_roots 的 $ref 分支/非数组 required/allOf 非数组/深度上限，fill_required 的 type 列表/子 schema 关键字与 required 非数组边界 ----
+
+    #[test]
+    fn schema_branch_nested_union_and_append_distinct_edges() {
+        let root = json!({
+            "$defs": {
+                "a": {"type": "object", "properties": {"v": {"type": "string"}}},
+                "s": "oops"
+            },
+            "definitions": {"b": {"type": "object", "properties": {"w": {"type": "integer"}}}}
+        });
+        let rm = root.as_object().unwrap();
+        let plain = json!({"type": "string"});
+        assert_eq!(schema_branch(rm, &plain), plain.as_object());
+        assert!(schema_branch(rm, &json!(null)).is_none());
+        assert!(schema_branch(rm, &json!([1])).is_none());
+        assert!(schema_branch(rm, &json!("x")).is_none());
+        // 空串 $ref 与非字符串 $ref 都当没有引用：原样返回分支自己。
+        let emptyref = json!({"$ref": "", "type": "object"});
+        assert_eq!(schema_branch(rm, &emptyref), emptyref.as_object());
+        let nonstrref = json!({"$ref": 7, "type": "object"});
+        assert_eq!(schema_branch(rm, &nonstrref), nonstrref.as_object());
+        let defs_ref = json!({"$ref": "#/$defs/a"});
+        assert_eq!(schema_branch(rm, &defs_ref), root["$defs"]["a"].as_object());
+        let defs_alt = json!({"$ref": "#/definitions/b"});
+        assert_eq!(
+            schema_branch(rm, &defs_alt),
+            root["definitions"]["b"].as_object()
+        );
+        // 指到非对象 / 缺名字 / 深路径 / 别的文档前缀 / 无前缀：整个分支丢掉。
+        for bad in [
+            "#/$defs/s",
+            "#/$defs/missing",
+            "#/definitions/missing",
+            "#/$defs/a/properties/v",
+            "#/components/schemas/a",
+            "a",
+            "#a",
+        ] {
+            let b = json!({"$ref": bad});
+            assert!(schema_branch(rm, &b).is_none(), "{bad}");
+        }
+        // 根里没有对应段、或段不是对象：同样 None。
+        let empty = json!({});
+        let empty_root = empty.as_object().unwrap();
+        let r = json!({"$ref": "#/$defs/a"});
+        assert!(schema_branch(empty_root, &r).is_none());
+        let bad_defs_v = json!({"$defs": "x"});
+        let bad_defs = bad_defs_v.as_object().unwrap();
+        assert!(schema_branch(bad_defs, &r).is_none());
+
+        // nested_union：三个键只要存在就算（哪怕值是 null）；别的键不算。
+        for k in ["anyOf", "oneOf", "allOf"] {
+            let b = json!({k: null});
+            assert!(nested_union(b.as_object().unwrap()), "{k}");
+        }
+        assert!(!nested_union(json!({}).as_object().unwrap()));
+        assert!(!nested_union(
+            json!({"properties": {}, "$defs": {}, "type": "object"})
+                .as_object()
+                .unwrap()
+        ));
+
+        // append_distinct：相同值只留第一份，不同值按加入顺序追加。
+        let mut vs: Vec<Value> = Vec::new();
+        append_distinct(&mut vs, json!({"a": 1}));
+        append_distinct(&mut vs, json!({"a": 1}));
+        append_distinct(&mut vs, json!({"b": 2}));
+        append_distinct(&mut vs, json!({"a": 1}));
+        append_distinct(&mut vs, json!({"b": 2}));
+        assert_eq!(vs, vec![json!({"a": 1}), json!({"b": 2})]);
+    }
+
+    #[test]
+    fn object_roots_ref_union_required_and_depth_limit_edges() {
+        // $ref 分支解析到定义；无 type 但有 properties 的分支、类型列表含 object 的分支都收；
+        // 解析不到 / 非对象 / 既非 object 类型又无 properties 的分支丢掉；根自己的属性优先。
+        let mut p = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {
+                "type": "object",
+                "properties": {"shared": {"type": "string"}},
+                "required": ["root"],
+                "anyOf": [
+                    {"properties": {"a": {"type": "string"}, "shared": {"type": "integer"}}},
+                    {"type": "object", "required": ["b"], "properties": {"b": {"type": "boolean"}}},
+                    {"$ref": "#/$defs/refobj"},
+                    {"$ref": "#/$defs/missing"},
+                    {"type": ["object", "null"], "properties": {"arr": {"type": "number"}}},
+                    {"type": ["object", "null"]},
+                    {"type": "string"},
+                    7,
+                    null
+                ],
+                "$defs": {"refobj": {
+                    "type": "object",
+                    "properties": {"r": {"type": "string"}},
+                    "required": ["r"]
+                }}
+            }
+        }}]});
+        assert!(object_roots(&mut p));
+        let ps = &p["tools"][0]["function"]["parameters"];
+        assert_eq!(ps["type"], json!("object"));
+        assert!(ps.get("anyOf").is_none());
+        assert_eq!(
+            ps["properties"],
+            json!({
+                "shared": {"type": "string"},
+                "a": {"type": "string"},
+                "b": {"type": "boolean"},
+                "r": {"type": "string"},
+                "arr": {"type": "number"}
+            })
+        );
+        // 第一个分支没有 required → 共同必填为空；根的 required 保留。
+        assert_eq!(ps["required"], json!(["root"]));
+        assert_eq!(ps["$defs"]["refobj"]["required"], json!(["r"]));
+        let again = p.clone();
+        assert!(!object_roots(&mut p));
+        assert_eq!(p, again);
+
+        // 同名属性：两个分支给同一 schema 只留一份（不是 anyOf）；不同则 anyOf 按分支顺序去重。
+        let mut same = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"anyOf": [
+                {"type": "object", "properties": {"x": {"type": "string"}}},
+                {"type": "object", "properties": {"x": {"type": "string"}}}
+            ]}
+        }}]});
+        assert!(object_roots(&mut same));
+        assert_eq!(
+            same["tools"][0]["function"]["parameters"]["properties"]["x"],
+            json!({"type": "string"})
+        );
+        let mut diff = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"anyOf": [
+                {"type": "object", "properties": {"v": {"type": "string"}}},
+                {"type": "object", "properties": {"v": {"type": "integer"}}},
+                {"type": "object", "properties": {"v": {"type": "integer"}}}
+            ]}
+        }}]});
+        assert!(object_roots(&mut diff));
+        assert_eq!(
+            diff["tools"][0]["function"]["parameters"]["properties"]["v"],
+            json!({"anyOf": [{"type": "string"}, {"type": "integer"}]})
+        );
+
+        // required 不是数组：根的旧值被丢掉，按分支共同必填重建；共同必填去重且跟在根后面。
+        let mut bad_req = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {
+                "type": "object",
+                "required": "oops",
+                "oneOf": [
+                    {"type": "object", "properties": {"x": {"type": "string"}}},
+                    {"type": "object", "properties": {"y": {"type": "string"}}}
+                ]
+            }
+        }}]});
+        assert!(object_roots(&mut bad_req));
+        assert!(bad_req["tools"][0]["function"]["parameters"]
+            .get("required")
+            .is_none());
+        let mut common = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {
+                "required": [7, 7, "k"],
+                "anyOf": [
+                    {"type": "object", "required": ["k", "x"], "properties": {"x": {"type": "string"}}},
+                    {"type": "object", "required": ["k", "x"], "properties": {"y": {"type": "string"}}}
+                ]
+            }
+        }}]});
+        assert!(object_roots(&mut common));
+        assert_eq!(
+            common["tools"][0]["function"]["parameters"]["required"],
+            json!([7, 7, "k", "x"])
+        );
+        // required 为 null 且无共同必填：最终直接删掉；根 type 不是 object 也会被折成 object。
+        let mut null_req = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {
+                "type": "string",
+                "required": null,
+                "anyOf": [
+                    {"type": "object", "properties": {"a": {"type": "string"}}},
+                    {"type": "object", "properties": {"b": {"type": "string"}}}
+                ]
+            }
+        }}]});
+        assert!(object_roots(&mut null_req));
+        assert_eq!(
+            null_req["tools"][0]["function"]["parameters"]["type"],
+            json!("object")
+        );
+        assert!(null_req["tools"][0]["function"]["parameters"]
+            .get("required")
+            .is_none());
+
+        // allOf 分支经 $ref 解析；allOf 不是数组也照样删掉并补 type/properties。
+        let mut all = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {
+                "allOf": [
+                    {"$ref": "#/definitions/base"},
+                    {"type": "object", "properties": {"extra": {"type": "string"}}, "required": ["extra"]},
+                    null
+                ],
+                "definitions": {"base": {
+                    "properties": {"base": {"type": "integer"}},
+                    "required": ["bp"]
+                }}
+            }
+        }}]});
+        assert!(object_roots(&mut all));
+        let ps = &all["tools"][0]["function"]["parameters"];
+        assert_eq!(
+            ps["properties"],
+            json!({"base": {"type": "integer"}, "extra": {"type": "string"}})
+        );
+        assert_eq!(ps["required"], json!(["bp", "extra"]));
+        assert!(ps.get("allOf").is_none());
+        let mut weird = json!({"tools": [{"type": "function", "function": {
+            "name": "f",
+            "parameters": {"allOf": {"type": "object"}}
+        }}]});
+        assert!(object_roots(&mut weird));
+        let ps = &weird["tools"][0]["function"]["parameters"];
+        assert_eq!(ps["type"], json!("object"));
+        assert_eq!(ps["properties"], json!({}));
+        assert!(ps.get("allOf").is_none());
+        assert!(ps.get("required").is_none());
+
+        // 嵌套 union 最多 8 层：9 层包装仍把叶子折进来，10 层时第 10 层分支不再递归而被丢掉。
+        let mut nine = json!({"type": "object", "properties": {"leaf": {"type": "string"}}});
+        for _ in 0..9 {
+            nine = json!({"anyOf": [nine]});
+        }
+        let mut p9 =
+            json!({"tools": [{"type": "function", "function": {"name": "d", "parameters": nine}}]});
+        assert!(object_roots(&mut p9));
+        assert_eq!(
+            p9["tools"][0]["function"]["parameters"]["properties"]["leaf"],
+            json!({"type": "string"})
+        );
+        let mut ten = json!({"type": "object", "properties": {"leaf": {"type": "string"}}});
+        for _ in 0..10 {
+            ten = json!({"anyOf": [ten]});
+        }
+        let mut p10 =
+            json!({"tools": [{"type": "function", "function": {"name": "d", "parameters": ten}}]});
+        assert!(object_roots(&mut p10));
+        let ps = &p10["tools"][0]["function"]["parameters"];
+        assert_eq!(ps["type"], json!("object"));
+        assert_eq!(ps["properties"], json!({}));
+        assert!(ps.get("anyOf").is_none());
+    }
+
+    #[test]
+    fn fill_required_type_list_subschema_walk_and_required_shape_edges() {
+        // of_type_object：只认小写 "object" 或类型列表里含 "object"。
+        for ok in [
+            json!({"type": "object"}),
+            json!({"type": ["string", "object"]}),
+            json!({"type": ["object", null]}),
+        ] {
+            assert!(of_type_object(ok.as_object().unwrap()), "{ok}");
+        }
+        for no in [
+            json!({}),
+            json!({"type": "OBJECT"}),
+            json!({"type": "Object"}),
+            json!({"type": ["string", "null"]}),
+            json!({"type": []}),
+            json!({"type": 7}),
+            json!({"type": null}),
+            json!({"type": {"object": true}}),
+            json!({"properties": {}}),
+        ] {
+            assert!(!of_type_object(no.as_object().unwrap()), "{no}");
+        }
+
+        // 非对象 schema 原样 false。
+        for bad in [json!(null), json!("x"), json!(7), json!([]), json!(true)] {
+            let mut v = bad.clone();
+            assert!(!fill_required(&mut v), "{bad}");
+            assert_eq!(v, bad);
+        }
+
+        // required 不是 null 也不是缺失：一律不动（字符串/对象/数字/布尔/空数组）。
+        for odd in [
+            json!({"type": "object", "required": "x"}),
+            json!({"type": "object", "required": {}}),
+            json!({"type": "object", "required": 7}),
+            json!({"type": "object", "required": false}),
+            json!({"type": "object", "required": []}),
+        ] {
+            let mut v = odd.clone();
+            assert!(!fill_required(&mut v), "{odd}");
+            assert_eq!(v, odd);
+        }
+        let mut obj_null = json!({"type": "object", "required": null});
+        assert!(fill_required(&mut obj_null));
+        assert_eq!(obj_null, json!({"type": "object", "required": []}));
+        let mut str_null = json!({"type": "string", "required": null});
+        assert!(fill_required(&mut str_null));
+        assert_eq!(str_null, json!({"type": "string"}));
+        let mut bare_null = json!({"required": null});
+        assert!(fill_required(&mut bare_null));
+        assert_eq!(bare_null, json!({}));
+        // 大小写不对的 "Object" 不是 object：null 被删；缺省时不补。
+        let mut cap = json!({"type": "Object", "required": null});
+        assert!(fill_required(&mut cap));
+        assert_eq!(cap, json!({"type": "Object"}));
+        let mut cap2 = json!({"type": "Object"});
+        let cap2_before = cap2.clone();
+        assert!(!fill_required(&mut cap2));
+        assert_eq!(cap2, cap2_before);
+        // 类型列表含 object 也算：null 换空数组、缺失补空数组。
+        let mut list_null = json!({"type": ["object", "null"], "required": null});
+        assert!(fill_required(&mut list_null));
+        assert_eq!(
+            list_null,
+            json!({"type": ["object", "null"], "required": []})
+        );
+        let mut list_missing = json!({"type": ["null", "object", 7]});
+        assert!(fill_required(&mut list_missing));
+        assert_eq!(
+            list_missing,
+            json!({"type": ["null", "object", 7], "required": []})
+        );
+        let mut nonobj = json!({"type": "string"});
+        let nonobj_before = nonobj.clone();
+        assert!(!fill_required(&mut nonobj));
+        assert_eq!(nonobj, nonobj_before);
+
+        // 值本身是 schema 的 16 个关键字：对象形式与数组形式都递归（数组里非对象跳过）。
+        for k in SUBSCHEMA_KEYS {
+            let mut one = json!({"type": "object", k: {"type": "object"}});
+            assert!(fill_required(&mut one), "{k}");
+            assert_eq!(one[k]["required"], json!([]), "{k}");
+            assert_eq!(one["required"], json!([]), "{k}");
+            let mut arr = json!({"type": "object", k: [
+                {"type": "object"},
+                {"type": "string"},
+                7,
+                null,
+                {"type": ["number", "object"]}
+            ]});
+            assert!(fill_required(&mut arr), "{k} array");
+            assert_eq!(arr[k][0]["required"], json!([]), "{k} array 0");
+            assert_eq!(arr[k][1], json!({"type": "string"}), "{k} array 1");
+            assert_eq!(arr[k][3], Value::Null, "{k} array 3");
+            assert_eq!(arr[k][4]["required"], json!([]), "{k} array 4");
+            // 布尔值与 null 不是 schema，跳过（额外的 false 不算改动）。
+            let mut skip = json!({k: false});
+            let skip0 = skip.clone();
+            assert!(!fill_required(&mut skip), "{k} false");
+            assert_eq!(skip, skip0, "{k} false");
+            let mut skip_null = json!({k: null});
+            let skip_null0 = skip_null.clone();
+            assert!(!fill_required(&mut skip_null), "{k} null");
+            assert_eq!(skip_null, skip_null0, "{k} null");
+        }
+
+        // 值映射到 schema 的 5 个关键字：对象里的每个值递归；非对象值不报改动。
+        for k in SUBSCHEMA_MAP_KEYS {
+            let mut m = json!({k: {
+                "name": {"type": "object"},
+                "list": {"type": ["object", "null"]},
+                "plain": {"type": "string"},
+                "junk": 7
+            }});
+            assert!(fill_required(&mut m), "{k}");
+            assert_eq!(m[k]["name"]["required"], json!([]), "{k}");
+            assert_eq!(m[k]["list"]["required"], json!([]), "{k}");
+            assert_eq!(m[k]["plain"], json!({"type": "string"}), "{k}");
+            assert_eq!(m[k]["junk"], json!(7), "{k}");
+            // 根本身不是 object 时只改子节点，不在根上补 required。
+            assert!(m.get("required").is_none(), "{k}");
+            let mut non_map = json!({k: []});
+            let non_map0 = non_map.clone();
+            assert!(!fill_required(&mut non_map), "{k} list");
+            assert_eq!(non_map, non_map0, "{k} list");
+        }
+        // 只改子节点也返回 true 并保持幂等。
+        let mut deep = json!({"type": "object", "properties": {
+            "inner": {"type": "object", "properties": {"leaf": {"type": "object"}}},
+            "arr": {"type": "array", "items": [{"type": "object"}, {"prefixItems": [{"type": ["object"]}]}]}
+        }});
+        assert!(fill_required(&mut deep));
+        assert_eq!(deep["required"], json!([]));
+        assert_eq!(deep["properties"]["inner"]["required"], json!([]));
+        assert_eq!(
+            deep["properties"]["inner"]["properties"]["leaf"]["required"],
+            json!([])
+        );
+        assert_eq!(deep["properties"]["arr"]["items"][0]["required"], json!([]));
+        assert_eq!(
+            deep["properties"]["arr"]["items"][1]["prefixItems"][0]["required"],
+            json!([])
+        );
+        let deep_again = deep.clone();
+        assert!(!fill_required(&mut deep));
+        assert_eq!(deep, deep_again);
+    }
 }
