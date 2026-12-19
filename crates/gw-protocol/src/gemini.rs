@@ -7682,4 +7682,386 @@ mod tests {
             "{chat}"
         );
     }
+
+    // ---- §4.390：gemini.rs 三个纯测试：push_gemini_segment 的 user 段 seen 合并后全 text 拼成字符串、user 空正文时 seen 独立成 user 数组消息、assistant 同时有 tool_calls 与 seen 的顺序；全 text 但非字符串 text 拼出空串 content / 混合 part 仍带 tool_calls / 非对象 part 进数组；连续分段调用状态清零、任意 role 透传、只有 seen 或什么都没有时的消息落点 ----
+
+    #[test]
+    fn push_gemini_segment_user_seen_merge_and_string_join_edges() {
+        // 1) user 段：seen 与正文全是 text part，合并后拼成一个字符串（不是数组）。
+        let mut messages: Vec<Value> = Vec::new();
+        let mut content_parts = vec![json!({"type": "text", "text": "explain"})];
+        let mut seen_parts =
+            vec![json!({"type": "text", "text": "[From the result of f (tool call c1):]"})];
+        let (mut tool_calls, mut tool_responses) = (Vec::new(), Vec::new());
+        push_gemini_segment(
+            &mut messages,
+            "user",
+            &mut content_parts,
+            &mut tool_calls,
+            &mut tool_responses,
+            &mut seen_parts,
+        );
+        assert_eq!(
+            messages,
+            vec![
+                json!({"role": "user", "content": "[From the result of f (tool call c1):]explain"})
+            ]
+        );
+        assert!(content_parts.is_empty() && seen_parts.is_empty());
+
+        // 2) user 段正文为空、seen 非空：seen 独立成一条 user 数组消息，不合并。
+        let mut messages: Vec<Value> = Vec::new();
+        let mut content_parts: Vec<Value> = Vec::new();
+        let mut seen_parts = vec![
+            json!({"type": "text", "text": "[From the result of f (tool call c2):]"}),
+            json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}),
+        ];
+        let (mut tool_calls, mut tool_responses) = (Vec::new(), Vec::new());
+        push_gemini_segment(
+            &mut messages,
+            "user",
+            &mut content_parts,
+            &mut tool_calls,
+            &mut tool_responses,
+            &mut seen_parts,
+        );
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            messages[0],
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "[From the result of f (tool call c2):]"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}
+            ]})
+        );
+        assert!(seen_parts.is_empty() && content_parts.is_empty());
+
+        // 3) 工具返回 + seen + 混合正文：顺序是 tool 消息、再 seen 在前正文在后的数组消息。
+        let mut messages: Vec<Value> = Vec::new();
+        let mut content_parts = vec![
+            json!({"type": "text", "text": "c"}),
+            json!({"type": "image_url", "image_url": {"url": "u"}}),
+        ];
+        let mut seen_parts = vec![json!({"type": "text", "text": "S"})];
+        let mut tool_calls: Vec<Value> = Vec::new();
+        let mut tool_responses =
+            vec![json!({"role": "tool", "tool_call_id": "r1", "content": "ok"})];
+        push_gemini_segment(
+            &mut messages,
+            "user",
+            &mut content_parts,
+            &mut tool_calls,
+            &mut tool_responses,
+            &mut seen_parts,
+        );
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            messages[0],
+            json!({"role": "tool", "tool_call_id": "r1", "content": "ok"})
+        );
+        assert_eq!(
+            messages[1],
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "S"},
+                {"type": "text", "text": "c"},
+                {"type": "image_url", "image_url": {"url": "u"}}
+            ]})
+        );
+
+        // 4) assistant：正文为空、有工具调用、seen 非空 → 先落 seen 独立 user 消息，
+        // 再落 content=null 的 assistant 工具消息。
+        let mut messages: Vec<Value> = Vec::new();
+        let mut content_parts: Vec<Value> = Vec::new();
+        let mut tool_calls = vec![json!({"id": "c9"})];
+        let mut tool_responses: Vec<Value> = Vec::new();
+        let mut seen_parts =
+            vec![json!({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,BB"}})];
+        push_gemini_segment(
+            &mut messages,
+            "assistant",
+            &mut content_parts,
+            &mut tool_calls,
+            &mut tool_responses,
+            &mut seen_parts,
+        );
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            messages[0],
+            json!({"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,BB"}}
+            ]})
+        );
+        assert_eq!(
+            messages[1],
+            json!({"role": "assistant", "content": null, "tool_calls": [{"id": "c9"}]})
+        );
+        assert!(tool_calls.is_empty() && seen_parts.is_empty());
+    }
+
+    #[test]
+    fn push_gemini_segment_all_text_nonstring_parts_and_empty_joined_edges() {
+        // 1) assistant 的 text part 全不是字符串 text：拼出空串 content（不是 null），保留工具调用。
+        let mut messages: Vec<Value> = Vec::new();
+        let mut content_parts = vec![json!({"type": "text", "text": 5})];
+        let mut tool_calls = vec![json!({"id": "c10"})];
+        let (mut tool_responses, mut seen_parts) = (Vec::new(), Vec::new());
+        push_gemini_segment(
+            &mut messages,
+            "assistant",
+            &mut content_parts,
+            &mut tool_calls,
+            &mut tool_responses,
+            &mut seen_parts,
+        );
+        assert_eq!(
+            messages,
+            vec![json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c10"}]})]
+        );
+        assert!(content_parts.is_empty() && tool_calls.is_empty());
+
+        // 2) assistant 缺少 text 键的 text part：同样拼成空串；没有工具调用时没有 tool_calls 键。
+        let mut messages: Vec<Value> = Vec::new();
+        let mut content_parts = vec![json!({"type": "text"})];
+        let (mut tool_calls, mut tool_responses, mut seen_parts) =
+            (Vec::new(), Vec::new(), Vec::new());
+        push_gemini_segment(
+            &mut messages,
+            "assistant",
+            &mut content_parts,
+            &mut tool_calls,
+            &mut tool_responses,
+            &mut seen_parts,
+        );
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0], json!({"role": "assistant", "content": ""}));
+        assert!(messages[0].get("tool_calls").is_none());
+
+        // 3) assistant 全 text 且无工具调用：content 为拼接字符串，同样没有 tool_calls 键。
+        let mut messages: Vec<Value> = Vec::new();
+        let mut content_parts = vec![
+            json!({"type": "text", "text": "a"}),
+            json!({"type": "text", "text": null}),
+            json!({"type": "text", "text": "b"}),
+        ];
+        let (mut tool_calls, mut tool_responses, mut seen_parts) =
+            (Vec::new(), Vec::new(), Vec::new());
+        push_gemini_segment(
+            &mut messages,
+            "assistant",
+            &mut content_parts,
+            &mut tool_calls,
+            &mut tool_responses,
+            &mut seen_parts,
+        );
+        assert_eq!(
+            messages,
+            vec![json!({"role": "assistant", "content": "ab"})]
+        );
+        assert!(messages[0].get("tool_calls").is_none());
+
+        // 4) assistant 混合 part（text + 图片）且带工具调用：content 为数组，tool_calls 一并保留。
+        let mut messages: Vec<Value> = Vec::new();
+        let mut content_parts = vec![
+            json!({"type": "text", "text": "look"}),
+            json!({"type": "image_url", "image_url": {"url": "u"}}),
+        ];
+        let mut tool_calls = vec![json!({"id": "c11"})];
+        let (mut tool_responses, mut seen_parts) = (Vec::new(), Vec::new());
+        push_gemini_segment(
+            &mut messages,
+            "assistant",
+            &mut content_parts,
+            &mut tool_calls,
+            &mut tool_responses,
+            &mut seen_parts,
+        );
+        assert_eq!(
+            messages,
+            vec![json!({
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "look"},
+                    {"type": "image_url", "image_url": {"url": "u"}}
+                ],
+                "tool_calls": [{"id": "c11"}]
+            })]
+        );
+        assert!(content_parts.is_empty() && tool_calls.is_empty());
+
+        // 5) 非 assistant 全 text 但 text 全不是字符串：content 为空串，role 原样透传。
+        let mut messages: Vec<Value> = Vec::new();
+        let mut content_parts = vec![
+            json!({"type": "text", "text": 5}),
+            json!({"type": "text", "text": null}),
+            json!({"type": "text"}),
+        ];
+        let (mut tool_calls, mut tool_responses, mut seen_parts) =
+            (Vec::new(), Vec::new(), Vec::new());
+        push_gemini_segment(
+            &mut messages,
+            "tool",
+            &mut content_parts,
+            &mut tool_calls,
+            &mut tool_responses,
+            &mut seen_parts,
+        );
+        assert_eq!(messages, vec![json!({"role": "tool", "content": ""})]);
+
+        // 6) 非 assistant 且 part 不是对象（数字/字符串/null）：不是全 text，走数组分支原样保留。
+        let mut messages: Vec<Value> = Vec::new();
+        let mut content_parts = vec![json!(7), json!("x"), json!(null)];
+        let mut tool_calls = vec![json!({"id": "gone"})];
+        let (mut tool_responses, mut seen_parts) = (Vec::new(), Vec::new());
+        push_gemini_segment(
+            &mut messages,
+            "user",
+            &mut content_parts,
+            &mut tool_calls,
+            &mut tool_responses,
+            &mut seen_parts,
+        );
+        assert_eq!(
+            messages,
+            vec![json!({"role": "user", "content": [7, "x", null]})]
+        );
+        assert!(content_parts.is_empty() && tool_calls.is_empty());
+
+        // 7) assistant 的 part 不是对象：同样不是全 text，content 为数组且 content_parts 被取空。
+        let mut messages: Vec<Value> = Vec::new();
+        let mut content_parts = vec![json!(7), json!({"type": "text", "text": "t"})];
+        let (mut tool_calls, mut tool_responses, mut seen_parts) =
+            (Vec::new(), Vec::new(), Vec::new());
+        push_gemini_segment(
+            &mut messages,
+            "assistant",
+            &mut content_parts,
+            &mut tool_calls,
+            &mut tool_responses,
+            &mut seen_parts,
+        );
+        assert_eq!(
+            messages,
+            vec![json!({"role": "assistant", "content": [7, {"type": "text", "text": "t"}]})]
+        );
+        assert!(content_parts.is_empty());
+    }
+
+    #[test]
+    fn push_gemini_segment_state_reset_sequence_and_arbitrary_roles() {
+        // 1) assistant 没有正文与工具调用、只有 seen：只落 seen 的 user 消息，不产 assistant 消息。
+        let mut messages: Vec<Value> = Vec::new();
+        let (mut content_parts, mut tool_calls, mut tool_responses): (
+            Vec<Value>,
+            Vec<Value>,
+            Vec<Value>,
+        ) = (Vec::new(), Vec::new(), Vec::new());
+        let mut seen_parts = vec![json!({"type": "text", "text": "seen-only"})];
+        push_gemini_segment(
+            &mut messages,
+            "assistant",
+            &mut content_parts,
+            &mut tool_calls,
+            &mut tool_responses,
+            &mut seen_parts,
+        );
+        assert_eq!(
+            messages,
+            vec![json!({"role": "user", "content": [{"type": "text", "text": "seen-only"}]})]
+        );
+        assert!(seen_parts.is_empty());
+
+        // 2) 什么都没有：不产生消息，所有向量保持空。
+        let mut messages: Vec<Value> = Vec::new();
+        push_gemini_segment(
+            &mut messages,
+            "assistant",
+            &mut content_parts,
+            &mut tool_calls,
+            &mut tool_responses,
+            &mut seen_parts,
+        );
+        push_gemini_segment(
+            &mut messages,
+            "user",
+            &mut content_parts,
+            &mut tool_calls,
+            &mut tool_responses,
+            &mut seen_parts,
+        );
+        assert!(messages.is_empty());
+        assert!(
+            content_parts.is_empty()
+                && tool_calls.is_empty()
+                && tool_responses.is_empty()
+                && seen_parts.is_empty()
+        );
+
+        // 3) 同一组向量连续调用：每段结束后状态清零，两段消息按顺序累积。
+        let mut content_parts = vec![json!({"type": "text", "text": "t"})];
+        let mut tool_calls = vec![json!({"id": "c1"})];
+        let mut tool_responses =
+            vec![json!({"role": "tool", "tool_call_id": "c0", "content": "r"})];
+        push_gemini_segment(
+            &mut messages,
+            "assistant",
+            &mut content_parts,
+            &mut tool_calls,
+            &mut tool_responses,
+            &mut seen_parts,
+        );
+        assert!(
+            content_parts.is_empty()
+                && tool_calls.is_empty()
+                && tool_responses.is_empty()
+                && seen_parts.is_empty()
+        );
+        content_parts.push(json!({"type": "text", "text": "u"}));
+        seen_parts.push(json!({"type": "image_url", "image_url": {"url": "w"}}));
+        push_gemini_segment(
+            &mut messages,
+            "user",
+            &mut content_parts,
+            &mut tool_calls,
+            &mut tool_responses,
+            &mut seen_parts,
+        );
+        assert_eq!(
+            messages,
+            vec![
+                json!({"role": "tool", "tool_call_id": "c0", "content": "r"}),
+                json!({"role": "assistant", "content": "t", "tool_calls": [{"id": "c1"}]}),
+                json!({"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": "w"}},
+                    {"type": "text", "text": "u"}
+                ]})
+            ]
+        );
+        assert!(content_parts.is_empty() && seen_parts.is_empty());
+
+        // 4) user 段正文为空但带 tool_calls：不产生消息，tool_calls 被清掉。
+        let mut messages: Vec<Value> = Vec::new();
+        let mut tool_calls = vec![json!({"id": "c2"})];
+        push_gemini_segment(
+            &mut messages,
+            "user",
+            &mut content_parts,
+            &mut tool_calls,
+            &mut tool_responses,
+            &mut seen_parts,
+        );
+        assert!(messages.is_empty());
+        assert!(tool_calls.is_empty());
+
+        // 5) 任意 role（如 system）原样写进消息的 role 字段。
+        let mut messages: Vec<Value> = Vec::new();
+        let mut content_parts = vec![json!({"type": "text", "text": "s"})];
+        push_gemini_segment(
+            &mut messages,
+            "system",
+            &mut content_parts,
+            &mut tool_calls,
+            &mut tool_responses,
+            &mut seen_parts,
+        );
+        assert_eq!(messages, vec![json!({"role": "system", "content": "s"})]);
+    }
 }
