@@ -5122,4 +5122,425 @@ mod tests {
         assert!(request_to_chat(&json!([1, 2])).is_err());
         assert!(request_to_chat(&json!("hi")).is_err());
     }
+
+    // ---- §4.369：ResponsesStreamEncoder 的工具名/参数到达顺序、完成后静默、usage/choice 类型门槛、finish 收尾 ----
+
+    #[test]
+    fn tool_call_added_from_arguments_only_then_named_and_empty_arguments_close() {
+        fn run(events: &str) -> (Vec<(String, Value)>, String) {
+            let mut enc = ResponsesStreamEncoder::new("gpt-5");
+            let mut buf = SseBuffer::new();
+            buf.push(events.as_bytes());
+            let mut all = String::new();
+            while let Some(ev) = buf.next_event() {
+                for b in enc.on_event(ev) {
+                    all.push_str(&String::from_utf8_lossy(&b));
+                }
+            }
+            (collect_sse_events(&all), all)
+        }
+        // A：只有名字、没有 arguments 分片：added 发出，关闭时 arguments 为 ""，全程没有 delta。
+        let (evs, all) = run(concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_n\",\"function\":{\"name\":\"calc\"}}]}}]}\n\n",
+            "data: [DONE]\n\n"
+        ));
+        let names: Vec<&str> = evs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "response.created",
+                "response.output_item.added",
+                "response.function_call_arguments.done",
+                "response.output_item.done",
+                "response.completed",
+            ],
+            "{all}"
+        );
+        assert_eq!(evs[1].1["item"]["name"], "calc");
+        assert_eq!(evs[1].1["item"]["call_id"], "call_n");
+        assert_eq!(evs[1].1["item"]["arguments"], "");
+        assert_eq!(evs[1].1["item"]["status"], "in_progress");
+        assert_eq!(evs[2].1["arguments"], "");
+        assert_eq!(evs[2].1["item_id"], evs[1].1["item"]["id"]);
+        assert_eq!(evs[3].1["item"]["arguments"], "");
+        assert_eq!(evs[3].1["item"]["status"], "completed");
+        let out = evs[4].1["response"]["output"].as_array().unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["name"], "calc");
+        assert_eq!(out[0]["arguments"], "");
+
+        // B：参数分片先到、名字后到、再来一个空 id/空名分片：added 在名字为空时就发，
+        // 空 id / 空名不覆盖已有的 call_id / name，参数三段拼接，输出用最后的名字。
+        let e1 = json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "function": {"arguments": "{\"a\""}}
+        ]}}]})
+        .to_string();
+        let e2 = json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "function": {"name": "calc", "arguments": ":1"}}
+        ]}}]})
+        .to_string();
+        let e3 = json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "", "function": {"name": "", "arguments": "}"}}
+        ]}}]})
+        .to_string();
+        let (evs, all) = run(&format!(
+            "data: {e1}\n\ndata: {e2}\n\ndata: {e3}\n\ndata: [DONE]\n\n"
+        ));
+        let names: Vec<&str> = evs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "response.created",
+                "response.output_item.added",
+                "response.function_call_arguments.delta",
+                "response.function_call_arguments.delta",
+                "response.function_call_arguments.delta",
+                "response.function_call_arguments.done",
+                "response.output_item.done",
+                "response.completed",
+            ],
+            "{all}"
+        );
+        let added = &evs[1].1["item"];
+        assert_eq!(added["name"], "");
+        assert_eq!(added["arguments"], "");
+        assert!(added["call_id"].as_str().unwrap().starts_with("call_"));
+        assert!(added["id"].as_str().unwrap().starts_with("fc_"));
+        let deltas: Vec<&str> = evs[2..5]
+            .iter()
+            .map(|(_, v)| v["delta"].as_str().unwrap())
+            .collect();
+        assert_eq!(deltas, vec!["{\"a\"", ":1", "}"]);
+        for (_, v) in &evs[2..5] {
+            assert_eq!(v["item_id"], added["id"]);
+            assert_eq!(v["output_index"], 0);
+        }
+        let done = &evs[6].1["item"];
+        assert_eq!(done["name"], "calc");
+        assert_eq!(done["call_id"], added["call_id"]);
+        let out = evs[7].1["response"]["output"].as_array().unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["name"], "calc");
+        assert_eq!(out[0]["arguments"], "{\"a\":1}");
+        assert_eq!(out[0]["id"], added["id"]);
+
+        // C：带名字的空 arguments 字符串：args_opt 是 Some("") → added 发出，但没有 delta。
+        let (evs, all) = run(concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_e\",\"function\":{\"name\":\"calc\",\"arguments\":\"\"}}]}}]}\n\n",
+            "data: [DONE]\n\n"
+        ));
+        let names: Vec<&str> = evs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "response.created",
+                "response.output_item.added",
+                "response.function_call_arguments.done",
+                "response.output_item.done",
+                "response.completed",
+            ],
+            "{all}"
+        );
+        assert_eq!(evs[1].1["item"]["name"], "calc");
+        assert_eq!(evs[2].1["arguments"], "");
+
+        // D：空 id、空名、空 arguments 分片：args_opt 是 Some("") 所以 added 仍发（名字为空、
+        // call_id 用默认值），关闭后输出项名字为空、参数为空。
+        let (evs, all) = run(concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"\",\"function\":{\"name\":\"\",\"arguments\":\"\"}}]}}]}\n\n",
+            "data: [DONE]\n\n"
+        ));
+        let added = &evs[1].1["item"];
+        assert_eq!(evs[1].0, "response.output_item.added", "{all}");
+        assert_eq!(added["name"], "");
+        assert!(added["call_id"].as_str().unwrap().starts_with("call_"));
+        let out = evs.last().unwrap().1["response"]["output"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["name"], "");
+        assert_eq!(out[0]["arguments"], "");
+    }
+
+    #[test]
+    fn events_after_completion_and_error_before_any_created_are_framed_once() {
+        // 一上来就是 error（还没发 created）：emit_failed 先补 created 再发 failed，之后
+        // finish / 后续事件 / [DONE] 全部静默。
+        let mut enc = ResponsesStreamEncoder::new("gpt-5");
+        let mut buf = SseBuffer::new();
+        buf.push(b"data: {\"error\":{\"status\":529,\"message\":\"busy\"}}\n\n");
+        let mut all = String::new();
+        while let Some(ev) = buf.next_event() {
+            for b in enc.on_event(ev) {
+                all.push_str(&String::from_utf8_lossy(&b));
+            }
+        }
+        let evs = collect_sse_events(&all);
+        let names: Vec<&str> = evs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["response.created", "response.failed"], "{all}");
+        let failed = &evs[1].1["response"];
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(
+            failed["error"],
+            json!({"code": "server_is_overloaded", "message": "busy"})
+        );
+        assert!(failed["output"].as_array().unwrap().is_empty());
+        assert!(failed.get("usage").is_none());
+        assert!(enc.finish().is_empty());
+        buf.push(b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\ndata: [DONE]\n\n");
+        while let Some(ev) = buf.next_event() {
+            assert!(enc.on_event(ev).is_empty());
+        }
+
+        // error 本身是字符串：message 就是那个字符串，状态回落 502 → server_error。
+        let mut enc = ResponsesStreamEncoder::new("gpt-5");
+        let mut buf = SseBuffer::new();
+        buf.push(b"data: {\"error\":\"plain\"}\n\n");
+        let mut all = String::new();
+        while let Some(ev) = buf.next_event() {
+            for b in enc.on_event(ev) {
+                all.push_str(&String::from_utf8_lossy(&b));
+            }
+        }
+        let evs = collect_sse_events(&all);
+        assert_eq!(evs.len(), 2, "{all}");
+        assert_eq!(
+            evs[1].1["response"]["error"],
+            json!({"code": "server_error", "message": "plain"})
+        );
+
+        // 正常 [DONE] 收尾之后：error 事件、正文分片、第二个 [DONE]、finish 都不再产出任何字节。
+        let mut enc = ResponsesStreamEncoder::new("gpt-5");
+        let mut buf = SseBuffer::new();
+        buf.push(
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .as_bytes(),
+        );
+        let mut all = String::new();
+        while let Some(ev) = buf.next_event() {
+            for b in enc.on_event(ev) {
+                all.push_str(&String::from_utf8_lossy(&b));
+            }
+        }
+        let evs = collect_sse_events(&all);
+        assert_eq!(evs.last().unwrap().0, "response.completed", "{all}");
+        assert!(enc.finish().is_empty());
+        buf.push(
+            concat!(
+                "data: {\"error\":{\"status\":500,\"message\":\"late\"}}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"more\"}}]}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .as_bytes(),
+        );
+        let mut tail = 0usize;
+        while let Some(ev) = buf.next_event() {
+            tail += enc.on_event(ev).len();
+        }
+        assert_eq!(tail, 0);
+        assert!(enc.finish().is_empty());
+    }
+
+    #[test]
+    fn usage_choice_and_delta_type_gates_on_responses_stream() {
+        fn feed(enc: &mut ResponsesStreamEncoder, buf: &mut SseBuffer, chunk: &[u8]) -> String {
+            buf.push(chunk);
+            let mut all = String::new();
+            while let Some(ev) = buf.next_event() {
+                for b in enc.on_event(ev) {
+                    all.push_str(&String::from_utf8_lossy(&b));
+                }
+            }
+            all
+        }
+        let mut enc = ResponsesStreamEncoder::new("gpt-5");
+        let mut buf = SseBuffer::new();
+        // 纯 usage / 空 choices / 非字符串 content / 空串 content / 非数字下标但 tool_calls 为对象 /
+        // 非字符串 reasoning / 非 JSON 数据：都不发 created，一个字节都不产出。
+        for chunk in [
+            "data: {\"usage\":{\"prompt_tokens\":1}}\n\n",
+            "data: {\"choices\":[]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":7}}]}\n\n",
+            "data: not-json\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":{\"index\":0}}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":7}}]}\n\n",
+        ] {
+            let out = feed(&mut enc, &mut buf, chunk.as_bytes());
+            assert!(out.is_empty(), "{chunk} -> {out}");
+        }
+        // 两个 choices：只取第一个的 delta。
+        let out = feed(
+            &mut enc,
+            &mut buf,
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"A\"}},{\"delta\":{\"content\":\"B\"}}]}\n\n",
+        );
+        let evs = collect_sse_events(&out);
+        let names: Vec<&str> = evs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "response.created",
+                "response.output_item.added",
+                "response.content_part.added",
+                "response.output_text.delta",
+            ],
+            "{out}"
+        );
+        assert_eq!(evs[3].1["delta"], "A");
+        assert!(!out.contains("\"B\""));
+        // 没有 choices 的 usage 事件只更新用量、不产出；带 choices 的 usage 事件同时更新用量。
+        let out = feed(
+            &mut enc,
+            &mut buf,
+            b"data: {\"usage\":{\"prompt_tokens\":2,\"total_tokens\":4}}\n\n",
+        );
+        assert!(out.is_empty(), "{out}");
+        let out = feed(
+            &mut enc,
+            &mut buf,
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"C\"}}],\"usage\":{\"prompt_tokens\":9,\"total_tokens\":9}}\n\n",
+        );
+        assert_eq!(collect_sse_events(&out).len(), 1);
+        let mut all = String::new();
+        for b in enc.finish() {
+            all.push_str(&String::from_utf8_lossy(&b));
+        }
+        let evs = collect_sse_events(&all);
+        let names: Vec<&str> = evs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "response.output_text.done",
+                "response.content_part.done",
+                "response.output_item.done",
+                "response.completed",
+            ],
+            "{all}"
+        );
+        assert_eq!(evs[0].1["text"], "AC");
+        assert_eq!(
+            evs[3].1["response"]["usage"],
+            json!({"prompt_tokens":9,"total_tokens":9})
+        );
+        assert_eq!(
+            evs[3].1["response"]["output"][0]["content"][0]["text"],
+            "AC"
+        );
+
+        // 非数字 index（字符串 "zero"）当作 0：added / done 的 output_index 都是 0，缺 id 用默认 call_ 前缀。
+        let mut enc = ResponsesStreamEncoder::new("gpt-5");
+        let mut buf = SseBuffer::new();
+        let out = feed(
+            &mut enc,
+            &mut buf,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":\"zero\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]}}]}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .as_bytes(),
+        );
+        let evs = collect_sse_events(&out);
+        let added = evs
+            .iter()
+            .find(|(n, _)| n == "response.output_item.added")
+            .unwrap();
+        assert_eq!(added.1["output_index"], 0);
+        assert!(added.1["item"]["call_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("call_"));
+        let done = evs
+            .iter()
+            .find(|(n, _)| n == "response.output_item.done")
+            .unwrap();
+        assert_eq!(done.1["output_index"], 0);
+        assert_eq!(done.1["item"]["name"], "f");
+        let comp = evs.last().unwrap();
+        assert_eq!(comp.0, "response.completed", "{out}");
+        assert_eq!(comp.1["response"]["output"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn finish_after_partial_stream_closes_items_and_completes_once() {
+        // 没有 [DONE]：正文分片之后直接 finish() 补 done 帧与 completed；再调 finish() 或喂
+        // [DONE] 都为空。
+        let mut enc = ResponsesStreamEncoder::new("gpt-5");
+        let mut buf = SseBuffer::new();
+        buf.push(b"data: {\"choices\":[{\"delta\":{\"content\":\"He\"}}]}\n\n");
+        let mut head = String::new();
+        while let Some(ev) = buf.next_event() {
+            for b in enc.on_event(ev) {
+                head.push_str(&String::from_utf8_lossy(&b));
+            }
+        }
+        assert_eq!(collect_sse_events(&head).len(), 4, "{head}");
+        let mut all = String::new();
+        for b in enc.finish() {
+            all.push_str(&String::from_utf8_lossy(&b));
+        }
+        let evs = collect_sse_events(&all);
+        let names: Vec<&str> = evs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "response.output_text.done",
+                "response.content_part.done",
+                "response.output_item.done",
+                "response.completed",
+            ],
+            "{all}"
+        );
+        assert_eq!(evs[0].1["text"], "He");
+        assert_eq!(evs[3].1["response"]["status"], "completed");
+        assert_eq!(
+            evs[3].1["response"]["output"][0]["content"][0]["text"],
+            "He"
+        );
+        assert!(enc.finish().is_empty());
+        buf.push(b"data: [DONE]\n\n");
+        while let Some(ev) = buf.next_event() {
+            assert!(enc.on_event(ev).is_empty());
+        }
+
+        // 工具调用只到一半（arguments 分片到了、没有 [DONE]）：finish() 补 arguments.done、
+        // output_item.done 与带完整参数的 completed。
+        let mut enc = ResponsesStreamEncoder::new("gpt-5");
+        let mut buf = SseBuffer::new();
+        buf.push(b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_p\",\"function\":{\"name\":\"run\",\"arguments\":\"{\\\"x\\\":1}\"}}]}}]}\n\n");
+        let mut head = String::new();
+        while let Some(ev) = buf.next_event() {
+            for b in enc.on_event(ev) {
+                head.push_str(&String::from_utf8_lossy(&b));
+            }
+        }
+        assert_eq!(collect_sse_events(&head).len(), 3, "{head}");
+        let mut all = String::new();
+        for b in enc.finish() {
+            all.push_str(&String::from_utf8_lossy(&b));
+        }
+        let evs = collect_sse_events(&all);
+        let names: Vec<&str> = evs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "response.function_call_arguments.done",
+                "response.output_item.done",
+                "response.completed",
+            ],
+            "{all}"
+        );
+        assert_eq!(evs[0].1["arguments"], "{\"x\":1}");
+        assert_eq!(evs[1].1["item"]["call_id"], "call_p");
+        assert_eq!(evs[1].1["item"]["name"], "run");
+        let out = evs[2].1["response"]["output"].as_array().unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["arguments"], "{\"x\":1}");
+        assert_eq!(out[0]["call_id"], "call_p");
+        assert!(enc.finish().is_empty());
+    }
 }
