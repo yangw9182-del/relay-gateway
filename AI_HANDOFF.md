@@ -56025,6 +56025,120 @@ if let Some(desc) = d.get("description") {
 3. **上游巡查**：上游 yetone/magpie 的 `kimi_schema.go`（`refTarget` / `percentDecode` / `kimiSchemaType`）近期无新增规则；本轮未发现需要移植的新上游行为。
 4. **接续候选**：(a) `chat.rs` `whole_calls_repaired` / `reply_call_args` 剩余窄边角；(b) `responses.rs` `response_from_chat` 剩余分支（`call_output` / `additional_tools` / `instructions` 等）与 `push_assistant`/`push_unique_tool`；(c) `completions.rs` `ollama_messages` / `ollama_call_args` 极小边角；(d) `gemini.rs` `response_from_chat` 周边剩余；(e) 巡查上游 yetone/magpie 新提交。
 
+### 4.398 chat.rs 三个纯测试：直测 Gemini 辅助链内部边角（gemini_schema_type / gemini_collect、gemini_needs_shape / gemini_shape_schema / gemini_fix_root、free_object / gemini_free_walk / gemini_free_visit / replace_free_object）
+
+#### 4.398.1 本轮范围与依据
+
+`chat.rs`（改前 594396 B / 14208 换行 / 0 CR，395 个既有 `#[test]`，blob `1bf89fcd…`；改前 `mod tests` 末 `}` 在 L14208）里 Gemini 的整形/补类型/free object 链（生产代码 L3105–3590）虽经 `gemini_tool_types`/`gemini_free_objects` 端到端有 23 个既有测试（L8489–8958），但内部辅助函数在测试文本里 **0 次直接出现**：
+
+- **`gemini_schema_type`（L3380–3433）与 `gemini_collect`（L3332–3374）**：`gemini_schema_type(root, s, is_root)` 优先级为 关键字 `object`/`array`（`keyword_type_of`，且 object 压过 array）→ 有数组 `enum` 或任何 `const` 键时走 `const`（`std::slice::from_ref`) 否则 `enum_values`，`null` 滤掉后 `values_type`（同型才写；`[]`/全 null/混合/对象数组 → `None`；非数组 `enum` 且无 `const` 落到 `schema_types`，`minLength` 等关键字兜底）→ `schema_types` 去掉 `null`、`integer` 让位 `number`，唯一写它、多于类型 `None` → `is_root` 写 `object` → 有 `$ref`/`anyOf`/`oneOf`/`allOf` 任一键 `None` → `default` 非 null 时按对象/数组/同型值写 → 兜底 `string`。`gemini_collect` 父节点先于子节点，`GEMINI_SHAPE_MAPS` 按 properties/patternProperties/$defs/definitions/dependentSchemas 顺序，`GEMINI_WALK_ONES` 按表顺序（其中数组如 `allOf`/`oneOf`/`anyOf`/`prefixItems` 按下标展开），`not`/`if`/`x-*` 不跟踪；有 `type` 键（包括 `type:null` 这种值）的节点不收集。既有端到端测试只覆盖 default 数字、`items`+string enum、properties、`oneOf` 单型/多型、`allOf`、`$ref` 的 def 补 string，未锁根兜底先于 `$ref` 检查、`default` 对象/数组/布尔、`type` 数组过滤、`oneOf`/`anyOf` 空分支整支 `None` 与 `collect` 的完整顺序。
+- **`gemini_needs_shape`（L3234–3269）与 `gemini_shape_schema`（L3276–3327）与 `gemini_fix_root`（L3208–3230）**：`gemini_needs_shape(v, is_schema)` 非 schema 位置直接 `false`；布尔 `true`/`false` 算要整形；含任意 `x-` 前缀键算；只沿 `GEMINI_SHAPE_MAPS`/`GEMINI_SHAPE_ONES`（含 `not`/`if`）/`GEMINI_SHAPE_LISTS` 找，不跟踪 `additionalProperties`/`unevaluatedProperties`/`unevaluatedItems` 的布尔 `false`（保留），`properties` 里名字以 `x-` 开头的**属性名**不是关键字。`gemini_shape_schema`：`true`→`{}`、`false`→返回 `false` 引入移除；对象删所有 `x-` 键、maps 删除 `false` 子项、ones 删除 `false` 键、lists 删 `false` 元素且保序；非对象非布尔（标量/数组）原样返回 `true`；`additionalProperties`/`unevaluated*` 的 `false` 不碰。`gemini_fix_root` 先整形再统一收集写入，`type` 键已存在（哪怕 `null`）不动；布尔 `true` 根整形后补 `object`；已全有 type 再跑返回 `false` 且字节不变。既有测试经 `gemini_tool_types` 覆盖到 `true`/`false` 属性、`not` 子节点、`x-mcp-header`、`x-real` 属性、`additionalProperties:false`、三条路径，但未直测 `needs_shape` 的 `is_schema=false`、`x-` 空名、`x-` 下的布尔/默认值、`shape_schema` 对数组/标量的返回、根 `type:null` 与 `true` 根。
+- **`free_object`（L3447–3479）与 `gemini_free_walk`/`gemini_free_visit`（L3538–3565）与 `replace_free_object`（L3568–3590）**：`free_object` 必须对象且 `type` 字符串 `"object"`；`properties` 若在必须空对象；`additionalProperties == false` 拒绝（`true` 或 schema 对象放行）；九个承重键 `patternProperties`/`anyOf`/`oneOf`/`allOf`/`$ref`/`enum`/`const`/`not`/`if` 只要出现即拒绝（值无关，句首 `false`/`[]`/`null`/空串一样拒）；`default`/`description`/`title`/`examples`/`$comment`/`propertyNames` 不拦。`replace_free_object` 描述 trim 后非空写 `"<d> (A JSON object, written as JSON text.)"`，空或非字符串用提示原文；`title` 仅字符串保留；其余键全丢；非对象不动。`gemini_free_walk` 不看根自己，只沿 `properties` 值（非对象子项原样留下）和对象形 `items` 走，`items` 为数组/布尔不走；深度 `> 32` 返回：根下 33 层包装内的 free object 仍被换、34 层够不着；`depth=33` 直接不进。`gemini_free_visit` 是 free object 就当场换并停，否则 `gemini_free_walk(s, depth+1)`。`gemini_free_objects` 三条路径的根不是对象（`true`/字符串/数组）跳过。既有测试未锁 `properties` 为空数组/null、`additionalProperties` 为 true/对象、`title` 非字符串、`description` 为数字/空白、`walk` 的 depth 上限与 `items` 非对象、根自指不换。
+
+本轮**只加 3 个纯测试**锁定这些既有内部边角（chat.rs 生产代码一行不改），无相关输入逐字节等价旧路径。
+
+#### 4.398.2 规则表
+
+**测试 1：`gemini_schema_type_and_collect_direct_branch_edges`（L14212–14541）**
+
+| 输入（`gemini_schema_type(root, s, is_root)`） | 结果 |
+|---|---|
+| `enum:["a"]` + `properties:{}` / + `minItems:1`；`items`+`properties` | `object` / `array` / `object` |
+| `required:[]` / `uniqueItems:false` / `minLength:1` / `format` / `minimum:0` | `object` / `array` / `string` / `string` / `number` |
+| `enum:["a","b"]` / `[1,2]` / `[1,2.5]` / `[true,false]` / `[null,"a"]` | `string` / `integer` / `number` / `boolean` / `string` |
+| `enum:[null]` / `[]` / `[1,"a"]` / `[[1]]` | `None` ×4 |
+| `enum:"not-an-array"` + `minLength:1` | `string`（enum 不是数组时落到关键字） |
+| `const:"x"` / `5` / `2.5` / `true` / `null` / `{}` / `[1]` | `string` / `integer` / `number` / `boolean` / `None` ×3 |
+| `enum:["a"], const:1` | `integer`（const 压过 enum） |
+| `type:["string","null"]` / `["integer","number"]` / `["integer","number","null"]` / `["string","number"]` / `["boolean","object"]` | `string` / `number` / `number` / `None` / `None` |
+| `type:"null"` / `"weird"` / `["string","weird","null"]` / `["weird"]` | `string` ×4（去 null/未知后空集兜底 string） |
+| `oneOf:[string, {description}]` / `anyOf:[string, {description}]` | `None`（空分支 + 分支键） |
+| `allOf:[number, {description}]` / `allOf:[{description}]` | `number` / `None`（空 allOf 闭合并带 allOf 键） |
+| `oneOf:[string,string]` / `anyOf:[string,integer]` / `allOf:[integer,number]` | `string` / `None` / `number` |
+| 空对象 `is_root=true` / 指向缺失 def 的 `$ref` `is_root=true` | `object`（根兜底先于 `$ref`/分支键检查） |
+| `$ref:"#/$defs/missing"`（非根） / `$defs/name`→string / `num`→`[1,2.5]` / `obj`→`["object","null"]` | `None` / `string` / `number` / `object` |
+| `$ref` 缺失 + `default:{}` | `None`（先撞 `$ref` 键） |
+| `default:{}` / `[]` / `7` / `2.5` / `true` / `null` / `"x"`+`minimum:0` | `object` / `array` / `integer` / `number` / `boolean` / `string` / `number` |
+| `gemini_collect` 完整顺序（maps、WALK_ONES、数组下标、不跟踪 `not`/`if`/`x-extra`） | 15 项精确序列（根 object → properties 的 a(默 description→string)/b.oneOf.0/c(array)+prefixItems.0(`string`)/patternProperties ^x(array)/$defs D/definitions E/dependentSchemas d(object)+d.properties.x/items 0/additionalProperties(5→integer)/then(true→boolean)/contentSchema(allOf 1)，无 not/if/x-extra） |
+
+**测试 2：`gemini_needs_shape_shape_schema_and_fix_root_direct_edges`（L14544–14722）**
+
+| 场景 | 输出与断言 |
+|---|---|
+| `gemini_needs_shape(true/false, is_schema=false)`、`{"x-a":1}` 非 schema | 全 false |
+| `is_schema=true`：`true`/`false`/`{"x-a":1}`/`{"x-":1}` | true |
+| 同上：`null`/`1`/`"s"`/`[]`/`[true]`/`{"type":"string"}` | false |
+| 5 个 maps 键内 `{"a":{"x-z":1}}` / `{"a":false}`；8 个 ones 键（含 `not`/`if`）布尔 false / 非布尔对象；4 个 lists 含布尔 / 不含布尔 | 前者 true、后者 false（lists 第二个 false） |
+| 不跟踪：`additionalProperties:false/true/{"x-a":1}`、`unevaluatedProperties:false`、`unevaluatedItems:false`、`default`/`examples` 里带 x-/false、`properties.{"x-attr":...}`、`properties:"not-a-map"`、`anyOf:true`、`items:[...]` | 全 false |
+| `gemini_shape_schema(true)` / `false` / `"s"` / `[false]` / `{"type":"string"}` | `{}`+true / false+返回值 false / 原样+true / 原样+true / 原样+true |
+| 综合对象（`x-top` 删、`X-keep` 留；properties a=false 删/b=true→{}/c 去 x-n/d 标量/e 空数组留；maps 删 false 子项与 x-；ones 删 `false` 键（items/if/else）、`true`→{}、`not` 内 properties 删 false 但 additionalProperties:false 留；lists `anyOf` 删 false/去 x-、`oneOf` 删空、`allOf` true→{}、`prefixItems` 删 false；`additionalProperties`/`unevaluated*` false 保留） | 与预期 JSON 全等 |
+| `gemini_fix_root({"properties":{"a":true,"b":false,"c":{"x-note":1}}})` | `{"properties":{"a":{"type":"string"},"c":{"type":"string"}},"type":"object"}`，再跑 false 且字节不变 |
+| `{"type":null,"description":"x"}` / `{"type":"string"}` | 均 false 且不变 |
+| `gemini_fix_root(&mut json!(true))` | `{"type":"object"}`（true→{} 再根补 object） |
+
+**测试 3：`gemini_free_walk_visit_and_replace_direct_edges`（L14725–14967）**
+
+| 场景 | 输出与断言 |
+|---|---|
+| `free_object`：`{"type":"object"}`；`{"type":"object","properties":{},"additionalProperties":true,"default":{},"description":"d","title":"t","examples":[{}],"$comment":"c"}`；`additionalProperties` 为 schema 对象；`propertyNames` 对象 | 全 true |
+| `free_object` 拒绝：非对象 6 种（`true`/`false`/`null`/`"object"`/`[]`/`{"type":"Object"}`）、`type:["object"]`、`properties:{"a":{}}`/`[]`/`null`、`additionalProperties:false`、9 个承重键各带 `{}`/`[]`/`""`/`null`/`false` | 全 false |
+| `replace_free_object`：`description:"  the args  "` + `title:"Args"` + default/examples/additionalProperties/properties | `{"type":"string","description":"the args (A JSON object, written as JSON text.)","title":"Args"}`，其余键丢 |
+| `description:"\n hi \t"` / `"   "`+`title:7` / 数字 5+`title:"Keep"` / 非对象 `"not an object"` | trim 后拼接 / 提示原文且 title 丢 / 提示原文且 title 留 / 不动 |
+| `gemini_free_walk` 根自己 `{"type":"object"}` / `"text"` / `properties:[]` | 均 false 且不变 |
+| walk 根对象 properties a free/`b` items free(description 带空白)/`c` items 数组/`d` items true/`e` true/`f` 字符串/`g` null | a 换 string+提示；b.items 描述 `"item (A JSON object…)"`；c/d/e/f/g 原样 |
+| `gemini_free_visit` 直接 free / 带一个 free 子项的普通对象 / `{"type":"string"}` 且 `changed` 初值 true | 当场换并停 / 往下换子项 / 不变且 flag 仍 true |
+| walk depth：根下 33 层包装内的 free object；根下 34 层包装；`depth=33` 的含 free 子项对象；`depth=32` 同对象 | 33 层被换；34 层不动；depth 33 不动；depth 32 被换 |
+| `gemini_free_objects` 三条路径根分别 `true`/`"s"`/`[{...}]` | false 且字节不变 |
+
+既有 395 个测试不改仍过；gw-protocol 787 → **790 passed**（chat::tests:: 395 → 398）。
+
+#### 4.398.3 契约与逐字节等价范围
+
+- **生产代码零改动**：只在 `mod tests` 末尾（旧末 `}` L14208）追加 §4.398 注释（L14209）+ 3 个 `#[test]`（L14211–14967），`chat.rs` L1–14208（生产代码 L1–4419 与既有 395 个测试）与 v0.2.294 / §4.397 发布态逐字节一致。
+- **只锁定既有行为**：`add_4398_chat.py` 自检（无 `\r`、以 `\n}\n` 结尾、不含 `§4.398`、单个既有 `§4.397`、`fn gemini_schema_type(` / `fn gemini_collect(` / `fn gemini_needs_shape(` / `fn gemini_shape_schema(` / `fn gemini_fix_root(` / `fn free_object(` / `fn gemini_free_walk(` / `fn gemini_free_visit(` / `fn replace_free_object(` / `fn gemini_free_objects(` 各唯一、三个新测试名不存在）通过；首跑一次全过，无测试侧修正、未改生产一行。
+- **既有测试不重叠**：L8489–8958 的 23 个 gemini 测试均经 `gemini_tool_types`/`gemini_free_objects` 端到端断言，未直接调用内部辅助函数；本轮 10 个辅助函数在既有测试里出现 0 次。
+
+#### 4.398.4 与上游的差异 / 说明
+
+- **`gemini_schema_type` 的 `const` 优先于 `enum`、根兜底先于分支键检查**：节点同时有 `enum` 和 `const` 时按 `const` 算；`is_root=true` 时 `schema_types` 为空直接写 `object`（哪怕节点带 `$ref` 或 `oneOf`）；非根才检查 `$ref`/`anyOf`/`oneOf`/`allOf` 键。测试 1 固化。
+- **`enum` 非数组不当作 enum**：`has_enum = m.get("enum").is_some_and(Value::is_array)`，非数组 enum 落到 `schema_types` 的关键字分支。测试 1 固化。
+- **`oneOf`/`anyOf` 遇空分支整支 `None`（哪怕另一支有类型）**，而 `allOf` 忽略空分支；节点随后因带分支键返回 `None`。`type` 数组里 `integer`+`number` 只留 `number`，`null` 永远去掉，空集兜底 `string`（根则 `object`）。测试 1 固化。
+- **`gemini_needs_shape` 与 `gemini_shape_schema` 跟踪的键集不同**：needs 的 ones 含 `not`/`if`，shape 的 ones 同样含；两者都不碰 `additionalProperties`/`unevaluated*` 的布尔 `false`（那是常见语义要保留）；`x-` 只按**键名**纵向判定，属性名 `x-*` 不是关键字。测试 2 固化。
+- **`gemini_fix_root` 把「有 `type` 键」都视为已有类型**：`{"type":null}` 不再补；`true` 根经整形变 `{}` 后按根兜底补 `object`。测试 2 固化。
+- **free object 的九个承重键语义是「出现即拒」**（不看值），`additionalProperties:false` 单独拒、`true` 放行；`replace_free_object` 描述 trim 后为空则用纯提示，`title` 只收字符串。测试 3 固化。
+- **`gemini_free_walk` 的深度计数**：根 `depth=0` 只看其 `properties`/`items` 的每一项，子项 `visit` 后非 free 才 `walk(depth+1)`，`walk` 入口 `depth > 32` 停；所以根下 33 层包装内的 free object 可达、34 层不可达；直接调 `walk(s, 33)` 不进。测试 3 固化。
+- **未移植**：无新增（本轮纯测试）。
+
+#### 4.398.5 新增测试（3 个，`mod tests` 末尾 L14209–14967，末 `}` L14968）
+
+| 测试（L） | 覆盖 |
+|---|---|
+| `gemini_schema_type_and_collect_direct_branch_edges`（L14212–14541） | `gemini_schema_type` 关键字优先级、enum/const 全部形状与互压、默认兜底类型（对象/数组/同型/null 回落/关键字覆盖 default）、根兜底先于 `$ref`、`$ref` 指向与缺失、分支空分支/吞并/过滤、`gemini_collect` 15 项精确收集顺序与不跟踪 `not`/`if`/`x-extra` |
+| `gemini_needs_shape_shape_schema_and_fix_root_direct_edges`（L14544–14722） | `gemini_needs_shape` 的全部 maps/ones/lists 键、`is_schema=false`、x- 前缀键、不跟踪的 `additionalProperties`/`unevaluated*`/default/examples/属性名；`gemini_shape_schema` 的 true→{}/false→删/x- 删/嵌套递归/标量数组原样；`gemini_fix_root` 的 shape→补类型、`type:null`、`true` 根 |
+| `gemini_free_walk_visit_and_replace_direct_edges`（L14725–14967） | `free_object` 正反形状与九键；`replace_free_object` 描述 trim/拼接/非字符串/title；`gemini_free_walk` 根不看、properties/items 限定、非对象子项留；`gemini_free_visit` 命中即停/递归/flag；33/34 层与 depth=32/33 边界；`gemini_free_objects` 非对象根跳过 |
+
+既有测试全部不改仍过；gw-protocol 787 → **790 passed**（chat::tests:: 395 → 398）。
+
+#### 4.398.6 变更文件、门禁与提交
+
+- `crates/gw-protocol/src/chat.rs`：§4.398 前 594396 B / 14208 换行 / 0 CR blob `1bf89fcdf0852551be9901fdeaf8c9d0e04f2ffd` → **623020 B / 14968 换行（split 14969 末空串）/ 0 CR**，blob `f0ab186935281ddec33be023ca5d887c768c7613`。
+- 改动：仅 `mod tests` 末尾（§4.398 注释 L14209、`#[test]` L14211 / fn L14212–14541 测试 1、`#[test]` L14543 / fn L14544–14722 测试 2、`#[test]` L14724 / fn L14725–14967 测试 3、末 `}` L14968）；生产代码 L1–4419 与既有 395 个测试至 L14208 零改动。
+- 提交：`test(chat): pin Gemini schema type, shape and free-object helper edges (§4.398)`，父 `ac0a8e404900f940194738c2e117752a0971949e`（bump 0.2.294），commit `8530a4943f2c1d6ec42e607b1abd71fedcf1f227`，tree `67200232742b3e0d36b9bc5b07184293c3847f8c`。
+- 门禁（`CARGO_INCREMENTAL=0`）：`rustfmt --edition 2021 crates/gw-protocol/src/chat.rs` RC=0；`rustfmt --check` RC=0；`cargo test -p gw-protocol chat::tests::` 398 passed；`cargo test -p gw-protocol` **790 passed**（787 + 3）RC=0；`cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-api 99 / gw-cli 4 / gw-core 34 / relay_gateway 0 / gw-protocol 790 / gw-runtime 146 / Doc-tests 0）；`cargo clippy -p gw-protocol --all-targets` RC=0（5 条既有 warning 全在 `chat.rs` L1648 / L1868 / L3737 / L3773 / L3815，本轮新增零条）。
+
+#### 4.398.7 行号对照（`chat.rs` §4.398 后：623020 B / 14968 换行 / 0 CR）
+
+- 生产（未动）：`gemini_model` L3097；`GEMINI_SHAPE_MAPS` L3107；`GEMINI_SHAPE_ONES` L3117；`GEMINI_SHAPE_LISTS` L3129；`GEMINI_WALK_ONES` L3134；`gemini_tool_types` L3179；`gemini_fix_root` L3208；`gemini_needs_shape` L3234；`gemini_shape_schema` L3276；`gemini_collect` L3332；`gemini_schema_type` L3380；`FREE_OBJECT_HINT` L3436；`free_object` L3447；`gemini_free_objects` L3506；`gemini_free_walk` L3538；`gemini_free_visit` L3558；`replace_free_object` L3568。
+- 测试（未动）：`mod tests` L4420 起，既有 395 个测试至 L14208。
+- 新增：**§4.398 注释 L14209、测试 1 L14211–14541、测试 2 L14543–14722、测试 3 L14724–14967、末 `}` L14968**。
+
+#### 4.398.8 已知取舍与接续
+
+1. **纯测试、零生产改动**：3 个测试直测 10 个在既有测试里 0 次出现的 Gemini 辅助函数，只锁既有行为，未改生产一行。
+2. **易误读行为被固化**：`const` 压过 `enum`；非数组 `enum` 不算 enum；根兜底先于 `$ref` 检查；`oneOf`/`anyOf` 空分支整支 `None` 而 `allOf` 忽略空分支；`type:null` 被视为已有 type；`gemini_needs_shape` 不跟踪 `additionalProperties`/`unevaluated*` 的布尔；free object 九键「出现即拒」；walk 深度 `>32` 且根下 33 层可达。日后若收紧实现需同步改这些测试。
+3. **上游巡查**：上游 yetone/magpie 的 `gemini_schema.go` / `gemini_free_objects.go` 近期无新增规则；本轮未发现需要移植的新上游行为。
+4. **接续候选**：(a) `chat.rs` `whole_calls_repaired` / `reply_call_args` / `reply_call_name` / `stop_instead_of_tools` / `repair_message_calls` 直测边角；(b) `responses.rs` `response_from_chat` 剩余分支与 `push_assistant`/`push_unique_tool`；(c) `completions.rs` `ollama_messages` / `ollama_call_args` 极小边角；(d) `gemini.rs` `response_from_chat` 周边剩余；(e) 巡查上游 yetone/magpie 新提交。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
