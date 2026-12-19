@@ -53146,6 +53146,102 @@ if let Some(desc) = d.get("description") {
 4. **未移植**：无新项。
 5. **接续候选**：(a) `ResponsesStreamEncoder` 剩余细边界（只有参数分片没有名字时 `output_item.added` 带空 name；只给 id 不给 name/args 不发 added 也不进 output；args 空串触发 added 但无 delta；`emit_completed` 后事件与 `finish` 为空；`custom_tool_call_output` 之外未知 `type` 值的默认臂）；(b) `sse.rs` 未直达边界（多次 `event:` 后者覆盖、空块 `\n\n`、`data:` 空行后接非空行的拼接、`bare_error` 对嵌套数组、`frame(None, …)`、`\r\n\n` 分隔）；(c) `gemini.rs` `gemini_json_schema` 剩余（`nullable:"true"` 非布尔、`type:"null"` 不重复追加、`type:null` + `anyOf`、`properties` 为非对象/null）；(d) 继续巡查上游 yetone/magpie 新提交。
 
+### 4.369 responses.rs 四个纯测试：ResponsesStreamEncoder 的工具 added 触发条件与参数/名字到达顺序、完成后与先错后到的静默、usage/choice/delta 类型门槛与 finish 收尾
+
+#### 4.369.1 本轮范围与依据
+
+§4.351（L3741–3872）与 §4.354（L3874–4022）已给 `ResponsesStreamEncoder`（生产 L1412–1899）铺了文本流、思考流、工具流的主路径；§4.367 给助手铺了 `delta_thinking` 等纯函数；§4.369 包了 `request_to_chat` 的请求侧。但流编码器还有四组**读代码才能确认、没被断言锁住**的顺序/静默/门槛边界：
+
+- **工具项 `output_item.added` 的触发条件**（L1856）：`!t.name.is_empty() || args_opt.is_some()`——只有名字没有参数会发 added；只有参数分片（名字还没到）也会发 added（带空 `name`）；只给 `id` 不给 name/args 不发；`arguments` 是空串 `""` 时 `args_opt.is_some()` 为真 → 发 added 但 `part.is_empty()` 所以不发 delta。
+- **空 id / 空名不覆盖已有值**（L1850–1855）：先来的参数分片带空 `id` 与空 `name` 时仍会生成默认 `call_` 前缀与 `fc_` 前缀；后来到的 `name:"calc"` 与后续空 id/空名分片不覆盖；三段 delta 拼接后 `done` 与 `completed` 的 item 拿到完整 arguments 与名字。
+- **完成后静默 / 先错后到**（L1892–1898 finish 条件 `!completed && created_sent`；`emit_completed`/`emit_failed` 置 `completed`）：没发过任何 `response.created` 就直接收到 `error` 时先补 `created` 再发 `failed`；此后 `finish` 与 content / `[DONE]` 全为空。正常 content + `[DONE]` 收尾后再喂 error / content / `[DONE]` / `finish` 全部 0 字节；error 是字符串时按 502 → `server_error`，message 原样。
+- **usage / choice / delta 类型门槛**（L1777 usage 捕获；L1780 `first_choice`；L1820 `tool_calls` 必须是数组；L1825 非数字 index 当 0）：纯 usage chunk、`choices:[]`、`content:7`、`content:""`、`tool_calls` 为对象、`reasoning_content:7`、`data: not-json` 都不触发 `created`；无 choices 的 usage 事件只记用量；带 choices 的 usage 覆盖旧用量；多个 choices 只取第一个；finish 时补 `output_text.done` / `content_part.done` / `output_item.done` / `completed`。
+- **半途 finish**：流到一半（有 content 或工具调用只来了名字+参数）还没见 `[DONE]` 就 `finish` → 补齐未闭合的文本项 / 工具项的 `.done` 帧与 `completed`，第二次 `finish` 与后来的 `[DONE]` 全空。
+
+本轮**只加 4 个纯测试**锁定这些边界，`responses.rs` 生产代码一行不改（L1–1901 与 §4.369 逐字节一致），无相关输入逐字节等价旧路径。
+
+#### 4.369.2 规则表
+
+**测试 1：`tool_call_added_from_arguments_only_then_named_and_empty_arguments_close`（L5129–5264）**
+
+| 组 | 流 chunk | 断言 |
+|---|---|---|
+| A 只有名字 | `tool_calls:[{index:0,id:"call_n",type:"function",function:{name:"calc",arguments:""}}]` + `[DONE]` | 5 帧：`response.created` / `response.output_item.added`（item.name `calc`、call_id `call_n`、arguments `""`、status `in_progress`）/ `response.function_call_arguments.done`（arguments `""`）/ `response.output_item.done`（item.arguments `""`）/ `response.completed`；无任何 `arguments.delta` |
+| B 参数先到 | 第 1 片 `tool_calls:[{index:0,function:{arguments:"{\"a\""}}]`（无 id 无名）；第 2 片 `id:""`、`name:"calc"`、`arguments:":1"`；第 3 片空 id 空名 `arguments:"}"`；然后 `[DONE]` | added 在第 1 片即发（name `""`、arguments `""`、call_id 带 `call_` 前缀、id 带 `fc_` 前缀）；三段 `arguments.delta` 依次 `{"a"`、`:1`、`}`；done / completed 的 item name `calc`、arguments `{"a":1}`、call_id 与 added 相同 |
+| C 有名 + 空 arguments 串 | `id:"call_e"`、`function:{name:"calc",arguments:""}` + `[DONE]` | 同 A：added 发（`args_opt.is_some()` 为真），无 delta，done arguments `""` |
+| D 空串分片 | `tool_calls:[{index:0,id:"",function:{name:"",arguments:""}}]` + `[DONE]` | `args_opt` 是 `Some("")` → added 仍发（name `""`、call_id 用默认 `call_` 前缀）；关闭后输出项 1 个：name `""`、arguments `""` |
+
+**测试 2：`events_after_completion_and_error_before_any_created_are_framed_once`（L5267–5346）**
+
+| 输入 | 断言 |
+|---|---|
+| 首个事件即 error `{status:529,message:"busy"}`（前面没 content） | 输出先 `response.created` 再 `response.failed`；failed.response.error.code `server_is_overloaded`、message `busy`、output `[]`、无 usage |
+| 上述之后调用 `finish()` | 空（已 `completed`） |
+| 上述之后再喂 content chunk 与 `[DONE]` | 全空 |
+| 新编码器首个事件 error 为字符串 `"plain"` | HTTP 状态回落 502 → `server_error`、message `plain` |
+| 正常 content 流 + `[DONE]` 后再喂 error / content / `[DONE]` 与 `finish()` | 全部 0 字节 |
+
+**测试 3：`usage_choice_and_delta_type_gates_on_responses_stream`（L5349–5466）**
+
+| chunk | 断言 |
+|---|---|
+| 纯 `usage`（无 choices）/ `choices:[]` / `choices:[{delta:{content:7}}]` / `content:""` / `tool_calls` 为对象 / `reasoning_content:7` / `data: not-json` | 均 0 字节，且不触发 `response.created` |
+| `choices:[]` 的 usage 事件 `{prompt_tokens:2,total_tokens:4}` | 只记用量、0 字节；随后带 choices 的 usage `{prompt_tokens:9,total_tokens:9}` 覆盖旧值 |
+| 同 chunk 两个 choices（delta.content 分别 `"A"`、`"B"`） | 只取第一个：输出只有 `"A"`，不含 `"B"` |
+| finish 后 | `output_text.done` text `"AC"`、`content_part.done`、`output_item.done`、`completed`（usage 9、output 文本 `"AC"`） |
+| 工具调用 `index:"zero"`（非数字） | 当 0：added/done `output_index` 0、默认 `call_` 前缀、name `f`、completed output 1 项 |
+
+**测试 4：`finish_after_partial_stream_closes_items_and_completes_once`（L5469–5545）**
+
+| 场景 | 断言 |
+|---|---|
+| 只来了 content `"He"`（无 `[DONE]`）就 `finish()` | 之前 4 帧（created / output_item.added / content_part.added / output_text.delta）；finish 补 `output_text.done` text `He`、`content_part.done`、`output_item.done`、`completed`（status `completed`、output 文本 `He`）；再 `finish()` 空、再喂 `[DONE]` 空 |
+| 工具调用只到一半（id `call_p` name `run` arguments `{"x":1}`，无 `[DONE]`）就 `finish()` | 之前 **3 帧**（created / output_item.added / `function_call_arguments.delta`）；finish 补 `function_call_arguments.done` arguments `{"x":1}`、`output_item.done`（call_id `call_p` name `run`）、`completed`（output[0] arguments `{"x":1}` call_id `call_p`）；再 `finish()` 空 |
+
+#### 4.369.3 契约与逐字节等价范围
+
+- **生产代码零改动**：只在 `mod tests` 末尾追加 §4.369 注释 + 4 个 `#[test]`；`responses.rs` L1–5125（含全部生产代码与既有测试）与 §4.369 发布版本逐字节一致。
+- **只锁定既有行为**：测试 4 首跑工具半途场景断言 4 帧失败（实际 3 帧：第 1 帧只有 created，added 之后第一个 `arguments.delta` 就已发出），核对 L1872–1886 后把测试内的期望从 4 改为 3，全绿；没有迁就实现改断言。
+- **既有测试不重叠**：§4.351 / §4.354 覆盖文本/思考/工具的正常路径与顺序输出；§4.369 补的是「只有参数没名字先 added」「空 id/空名不覆盖」「完成后静默」「先错后到」「非数字 index 当 0」「半途 finish 补 done」——均为既有测试没断言的。
+
+#### 4.369.4 与上游的差异 / 说明
+
+- **口径来源**：移植上游 `internal/gateway/responses.go` 的 `responsesEncoder`（openItem / closeItem / emitCompleted / emitFailed / `tool_calls` index 默认 0 / `!name.is_empty() || args_opt.is_some()` 的 added 条件 / `!created_sent` 时 finish 不补 completed / `completed` 幂等）。上游近期提交（53fb3613d3 provider 代理、669efbea75 relayed Responses 事件就地取 type、7ace573e5d kept turn spool）不属本地协议翻译范围，本轮无上游对照变更。
+- **`output_item.added` 带空 name**：本地按上游规则在参数分片先到时先发带空 name 的 added，后到名字只更新项而不重发 added——与上游 `openItem` 一致；这是既有行为，本轮只做锁定。
+- **先错后到**：未发过 `response.created` 直接 error 时本地先补 created 再发 failed（`ensure_created`），与上游一致。
+- **多 choices**：取第一个 delta；上游也是 `choices[0]` 口径，本地用 `first_choice` 助手。
+- **未移植**：无新增（本轮纯测试）。
+
+#### 4.369.5 新增测试（4 个，`mod tests` L5126–5545）
+
+| 测试（L） | 覆盖 |
+|---|---|
+| `tool_call_added_from_arguments_only_then_named_and_empty_arguments_close`（L5129–5264，含内部助手 `run` L5130） | 四组工具流 A/B/C/D |
+| `events_after_completion_and_error_before_any_created_are_framed_once`（L5267–5346） | 先错后到、字符串 error 502、完成后静默 |
+| `usage_choice_and_delta_type_gates_on_responses_stream`（L5349–5466，含内部助手 `feed` L5350） | 七类空/错类型 chunk、usage 覆盖、多 choice 取首、非数字 index |
+| `finish_after_partial_stream_closes_items_and_completes_once`（L5469–5545） | 半途 finish 文本与工具两例 |
+
+既有测试全部不改仍过；gw-protocol 697 → **701 passed**。
+
+#### 4.369.6 变更文件、门禁与提交
+
+- `crates/gw-protocol/src/responses.rs`：§4.369 前 215178 B / 5125 换行 → **233050 B / 5546 换行（split 5547 末空串）/ 0 CR**，blob `fed6f84e415137dcf8dd81930d034f024939a4ef`。
+- 改动：仅 `mod tests` 末尾（§4.369 注释 L5126、测试 1 L5129–5264、测试 2 L5267–5346、测试 3 L5349–5466、测试 4 L5469–5545、末 `}` L5546）；生产代码零改动。
+- 提交：`test(responses): pin ResponsesStreamEncoder tool-name/args order, post-completion silence, gates and finish edges (§4.369)`，父 `f2044c61f0f29eac1ff2c66df0870f0e43778b6a`（bump 0.2.265），commit `8f87590b2268a57ca58e23c547393c0822bf86fd`，tree `cca1b017a496ed9b4d5718453117a761c4906db3`（base_tree `e542a0ea08e97e2a02b36894fec5000ecbb128b3`）。
+- 门禁（`CARGO_INCREMENTAL=0`）：`rustfmt --edition 2021 crates/gw-protocol/src/responses.rs` RC=0；`rustfmt --check` RC=0；`cargo test -p gw-protocol responses::tests::` 106 passed；`cargo test -p gw-protocol` **701 passed**（697 + 4）RC=0；`cargo check --workspace` RC=0（Finished 1m07s）；`cargo test --workspace` RC=0（gw-api 99 / gw-cli 4 / gw-core 34 / gw-protocol 701 / gw-runtime 146 / Doc-tests 0）；`cargo clippy -p gw-protocol --all-targets` RC=0（5 条既有 warning 全在 `chat.rs` L1648 / L1868 / L3737 / L3773 / L3815，本轮新增零条）。
+
+#### 4.369.7 行号对照（`responses.rs` §4.369 后：233050 B / 5546 换行 / 0 CR）
+
+- L1159–1168 `delta_thinking`；L1412 `struct ResponsesStreamEncoder`；L1433 `impl ResponsesStreamEncoder`；L1455–1471 `ensure_created`；L1473–1517 `ensure_msg_started`；L1519–1560 `ensure_think_started`；L1562–1609 `close_think_if_open`；L1611–1657 `close_msg_if_open`；L1662–1701 `close_open_items`；L1703–1722 `emit_completed`；L1728–1747 `emit_failed`；L1750–1899 `impl StreamEncoder`（L1769 error 分支；L1777 usage 捕获；L1780 `first_choice`；L1820 `tool_calls`；L1825 `index.as_u64().unwrap_or(0)`；L1832–1835 `cid` 默认 `make_id("call", "fc{idx}")`；L1850–1855 空 id / 空名不覆盖；L1856 added 条件 `!t.name.is_empty() || args_opt.is_some()`；L1872–1886 `!part.is_empty()` 才发 delta；L1892–1898 finish 条件 `!completed && created_sent`）；L1902 `mod tests`；L3741–3872 §4.351；L3874–4022 §4.354；L4024–4749 §4.367；L4750–5125 §4.369；**§4.369 注释 L5126、测试至 L5545、末 `}` L5546**。
+
+#### 4.369.8 已知取舍与接续
+
+1. **纯测试、零生产改动**：4 个测试在旧代码上只有测试 4 的帧数自测写错（4 vs 3），改对后全绿。
+2. **半途 finish 的工具帧数**：created 紧接 added、随后第一个参数分片才发 `arguments.delta`——半途（只一片参数）共 3 帧；测试已锁定。
+3. **非数字 index**：`"zero"` 当 0 处理（`unwrap_or(0)`），输出按 0 号项；测试已锁定。
+4. **未移植**：无新项。
+5. **接续候选**：(a) `sse.rs` 未直达边界（多次 `event:` 后者覆盖、空块 `\n\n`、`data:` 空行后接非空行、`bare_error` 嵌套数组、`frame(None, …)`、`\r\n\n` 分隔）；(b) `gemini.rs` `gemini_json_schema` 剩余（`nullable:"true"` 非布尔、`type:"null"` 不重复追加、`type:null` + `anyOf`、`properties` 非对象/null）；(c) `responses.rs` `response_from_chat` 细边界 / `request_to_chat` 其余输入项 kind；(d) 巡查上游 yetone/magpie 新提交。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
