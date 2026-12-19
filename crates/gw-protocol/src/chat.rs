@@ -11619,4 +11619,276 @@ mod tests {
         assert_eq!(msgs[1], json!(7));
         assert_eq!(msgs[2], json!(null));
     }
+
+    // ---- §4.372：读值/配对助手直接单测（role_of / chat_calls / call_id / tool_msg_id / content_text / reasoning_text / tools_paired / empty_assistant / as_obj_mut / make_id） ----
+
+    #[test]
+    fn reading_helpers_default_non_string_values_and_join_text_parts() {
+        // role_of：非字符串或缺失的 role 当空串；非对象消息也当空串。
+        assert_eq!(role_of(&json!({"role": "user"})), "user");
+        assert_eq!(role_of(&json!({"role": 7})), "");
+        assert_eq!(role_of(&json!({"role": null})), "");
+        assert_eq!(role_of(&json!({"role": ["user"]})), "");
+        assert_eq!(role_of(&json!({})), "");
+        assert_eq!(role_of(&json!("junk")), "");
+        assert_eq!(role_of(&Value::Null), "");
+        // chat_calls：tool_calls 不是数组（对象/字符串/null/缺失）或消息不是对象时当空切片。
+        assert_eq!(chat_calls(&json!({"tool_calls": {"id": "c"}})).len(), 0);
+        assert_eq!(chat_calls(&json!({"tool_calls": "c"})).len(), 0);
+        assert_eq!(chat_calls(&json!({"tool_calls": null})).len(), 0);
+        assert_eq!(chat_calls(&json!({})).len(), 0);
+        assert_eq!(chat_calls(&json!(7)).len(), 0);
+        let one = json!({"tool_calls": [{"id": "c1"}, 7]});
+        assert_eq!(chat_calls(&one).len(), 2);
+        // call_id：缺失或非字符串 id 当空串。
+        assert_eq!(call_id(&json!({"id": "call_1"})), "call_1");
+        assert_eq!(call_id(&json!({"id": 7})), "");
+        assert_eq!(call_id(&json!({"id": null})), "");
+        assert_eq!(call_id(&json!({})), "");
+        assert_eq!(call_id(&json!(7)), "");
+        // tool_msg_id：同上，读 tool_call_id。
+        assert_eq!(tool_msg_id(&json!({"tool_call_id": "t1"})), "t1");
+        assert_eq!(tool_msg_id(&json!({"tool_call_id": 7})), "");
+        assert_eq!(tool_msg_id(&json!({"tool_call_id": null})), "");
+        assert_eq!(tool_msg_id(&json!({"id": "t1"})), "");
+        assert_eq!(tool_msg_id(&json!("junk")), "");
+        // content_text：字符串原样；数组只收「对象的 text 非空字符串」并换行拼接；
+        // 空 text / 非字符串 text / 非对象项跳过；None 与非字符串非数组当空串。
+        assert_eq!(content_text(Some(&json!("hi"))), "hi");
+        assert_eq!(content_text(Some(&json!(""))), "");
+        assert_eq!(
+            content_text(Some(&json!([
+                {"type": "text", "text": "a"},
+                {"text": ""},
+                {"text": 7},
+                "plain",
+                null,
+                {"type": "image"},
+                {"text": "b"}
+            ]))),
+            "a\nb"
+        );
+        assert_eq!(content_text(Some(&json!([]))), "");
+        assert_eq!(content_text(Some(&json!(null))), "");
+        assert_eq!(content_text(Some(&json!(7))), "");
+        assert_eq!(content_text(Some(&json!({"text": "x"}))), "");
+        assert_eq!(content_text(None), "");
+    }
+
+    #[test]
+    fn reasoning_text_prefers_top_fields_and_folds_details_with_text_or_summary() {
+        // 三个顶层字段按 reasoning_content → reasoning → reasoning_text 取第一个非空字符串。
+        assert_eq!(
+            reasoning_text(
+                json!({"reasoning_content": "c", "reasoning": "r", "reasoning_text": "t"})
+                    .as_object()
+                    .unwrap()
+            )
+            .as_deref(),
+            Some("c")
+        );
+        assert_eq!(
+            reasoning_text(
+                json!({"reasoning_content": "", "reasoning": "r"})
+                    .as_object()
+                    .unwrap()
+            )
+            .as_deref(),
+            Some("r")
+        );
+        assert_eq!(
+            reasoning_text(
+                json!({"reasoning_content": "", "reasoning": "", "reasoning_text": "t"})
+                    .as_object()
+                    .unwrap()
+            )
+            .as_deref(),
+            Some("t")
+        );
+        // 非字符串（数字/null/数组）跳过；空白串算非空。
+        assert_eq!(
+            reasoning_text(
+                json!({"reasoning_content": 7, "reasoning": null, "reasoning_text": "t"})
+                    .as_object()
+                    .unwrap()
+            )
+            .as_deref(),
+            Some("t")
+        );
+        assert_eq!(
+            reasoning_text(json!({"reasoning": " "}).as_object().unwrap()).as_deref(),
+            Some(" ")
+        );
+        // 顶层有值时 details 被忽略。
+        assert_eq!(
+            reasoning_text(
+                json!({"reasoning": "top", "reasoning_details": [{"text": "d"}]})
+                    .as_object()
+                    .unwrap()
+            )
+            .as_deref(),
+            Some("top")
+        );
+        // 没有顶层值时读 reasoning_details：必须是数组；非数组/缺失/空数组都是 None。
+        assert!(reasoning_text(json!({}).as_object().unwrap()).is_none());
+        assert!(reasoning_text(
+            json!({"reasoning_details": {"text": "x"}})
+                .as_object()
+                .unwrap()
+        )
+        .is_none());
+        assert!(reasoning_text(json!({"reasoning_details": "x"}).as_object().unwrap()).is_none());
+        assert!(reasoning_text(json!({"reasoning_details": []}).as_object().unwrap()).is_none());
+        // 每项仅对象有效：text 非空字符串就用 text；否则（没有 text / 空 text / 非字符串）用 summary；
+        // 非对象项跳过；结果为空则 None。各段直接首尾相接、不插分隔符。
+        assert_eq!(
+            reasoning_text(
+                json!({"reasoning_details": [
+                    {"text": "a"},
+                    {"text": "", "summary": "s"},
+                    {"text": 7, "summary": "q"},
+                    {"summary": "r"},
+                    {"text": "b", "summary": "ignored"},
+                    "junk",
+                    7,
+                    null,
+                    {"text": null, "summary": null}
+                ]})
+                .as_object()
+                .unwrap()
+            )
+            .as_deref(),
+            Some("asqrb")
+        );
+        assert!(reasoning_text(
+            json!({"reasoning_details": [{"summary": ""}, {"text": ""}, {}, "x"]})
+                .as_object()
+                .unwrap()
+        )
+        .is_none());
+        // 顶层空串会退到 details。
+        assert_eq!(
+            reasoning_text(
+                json!({"reasoning_content": "", "reasoning_details": [{"summary": "sum"}]})
+                    .as_object()
+                    .unwrap()
+            )
+            .as_deref(),
+            Some("sum")
+        );
+    }
+
+    #[test]
+    fn tools_paired_rules_empty_assistant_as_obj_mut_and_make_id_shape() {
+        // tools_paired：空列表、非对象项都算已配对。
+        assert!(tools_paired(&[]));
+        assert!(tools_paired(&[json!("junk"), json!(7), json!(null)]));
+        // 调用被各回答一次：已配对；同一 id 的工具消息重复回答不报错。
+        let ok = json!([
+            {"role": "assistant", "tool_calls": [{"id": "c1"}, {"id": "c2"}]},
+            {"role": "tool", "tool_call_id": "c1"},
+            {"role": "tool", "tool_call_id": "c2"}
+        ]);
+        assert!(tools_paired(ok.as_array().unwrap()));
+        let twice = json!([
+            {"role": "assistant", "tool_calls": [{"id": "c1"}]},
+            {"role": "tool", "tool_call_id": "c1"},
+            {"role": "tool", "tool_call_id": "c1"}
+        ]);
+        assert!(tools_paired(twice.as_array().unwrap()));
+        // 工具消息回答着不存在的 id（或非字符串 id 得空串）→ 不配对。
+        let stray = json!([{"role": "tool", "tool_call_id": "c9"}]);
+        assert!(!tools_paired(stray.as_array().unwrap()));
+        let num = json!([
+            {"role": "assistant", "tool_calls": [{"id": "c1"}]},
+            {"role": "tool", "tool_call_id": 7}
+        ]);
+        assert!(!tools_paired(num.as_array().unwrap()));
+        // 有未回答的调用时遇到非工具消息（含普通 assistant 或另一轮调用）→ 不配对。
+        let interrupted = json!([
+            {"role": "assistant", "tool_calls": [{"id": "c1"}, {"id": "c2"}]},
+            {"role": "tool", "tool_call_id": "c1"},
+            {"role": "user", "content": "hi"}
+        ]);
+        assert!(!tools_paired(interrupted.as_array().unwrap()));
+        let partial = json!([
+            {"role": "assistant", "tool_calls": [{"id": "c1"}, {"id": "c2"}]},
+            {"role": "tool", "tool_call_id": "c1"},
+            {"role": "assistant", "tool_calls": [{"id": "c3"}]},
+            {"role": "tool", "tool_call_id": "c3"}
+        ]);
+        assert!(!tools_paired(partial.as_array().unwrap()));
+        // 全部回答后再遇到非工具消息：清空后重新计数 → 已配对。
+        let after = json!([
+            {"role": "assistant", "tool_calls": [{"id": "c1"}]},
+            {"role": "tool", "tool_call_id": "c1"},
+            {"role": "assistant", "content": "done"}
+        ]);
+        assert!(tools_paired(after.as_array().unwrap()));
+        // 同一轮里重复的调用 id → 不配对。
+        let dup = json!([
+            {"role": "assistant", "tool_calls": [{"id": "c1"}, {"id": "c1"}]},
+            {"role": "tool", "tool_call_id": "c1"}
+        ]);
+        assert!(!tools_paired(dup.as_array().unwrap()));
+        // 结束时仍有未回答的调用 → 不配对。
+        let open = json!([{"role": "assistant", "tool_calls": [{"id": "c1"}]}]);
+        assert!(!tools_paired(open.as_array().unwrap()));
+        // assistant 的 tool_calls 不是数组时当没有调用（不开启 pending）。
+        let not_array = json!([{"role": "assistant", "tool_calls": {"id": "c1"}}]);
+        assert!(tools_paired(not_array.as_array().unwrap()));
+        // empty_assistant：有 tool_calls → 不空；reasoning_content 非空白 → 不空（reasoning 不算）；
+        // content 只有字符串才按 trim 判空，数组/null/缺失一律算空。
+        assert!(!empty_assistant(
+            &json!({"tool_calls": [{}], "content": ""})
+        ));
+        assert!(!empty_assistant(
+            &json!({"content": "", "reasoning_content": " think "})
+        ));
+        assert!(empty_assistant(
+            &json!({"content": "", "reasoning_content": "  "})
+        ));
+        assert!(empty_assistant(
+            &json!({"content": "", "reasoning": "think"})
+        ));
+        assert!(empty_assistant(&json!({"content": ""})));
+        assert!(empty_assistant(&json!({"content": "   \n\t"})));
+        assert!(!empty_assistant(&json!({"content": "hi"})));
+        assert!(empty_assistant(
+            &json!({"content": [{"type": "text", "text": "hi"}]})
+        ));
+        assert!(empty_assistant(&json!({"content": null})));
+        assert!(empty_assistant(&json!({})));
+        assert!(empty_assistant(&json!({"tool_calls": [], "content": ""})));
+        assert!(empty_assistant(
+            &json!({"tool_calls": {"x": 1}, "content": ""})
+        ));
+        // as_obj_mut：对象保留原键并可写；非对象先替换成空对象再写。
+        let mut obj = json!({"a": 1});
+        as_obj_mut(&mut obj).insert("b".to_string(), json!(2));
+        assert_eq!(obj["a"], json!(1));
+        assert_eq!(obj["b"], json!(2));
+        for bad in [json!(null), json!(7), json!("x"), json!([1, 2])] {
+            let mut v = bad;
+            as_obj_mut(&mut v).insert("k".to_string(), json!(true));
+            assert_eq!(v, json!({"k": true}));
+        }
+        // make_id：prefix 后接下划线，余下全小写十六进制（无 0x、无大写）。
+        for (prefix, seed) in [("call", "s1"), ("resp", ""), ("", "x")] {
+            let id = make_id(prefix, seed);
+            let want = format!("{prefix}_");
+            assert!(id.starts_with(&want), "{id:?}");
+            let rest = &id[want.len()..];
+            assert!(
+                !rest.is_empty() && rest.len() <= 12,
+                "suffix {rest:?} of {id:?}"
+            );
+            assert!(
+                rest.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "{id:?}"
+            );
+            assert!(!id.contains("0x") && !id.contains('-'));
+        }
+    }
 }
