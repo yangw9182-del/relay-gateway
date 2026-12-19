@@ -5543,4 +5543,297 @@ mod tests {
         assert_eq!(out[0]["call_id"], "call_p");
         assert!(enc.finish().is_empty());
     }
+
+    // ---- §4.377：response_from_chat 的 tool_calls 分支与字段回退、thinking_of/delta_thinking 优先级，request_to_chat 的 role/kind 门控与 reasoning_effort 去空白 ----
+
+    #[test]
+    fn response_from_chat_tool_calls_and_field_fallbacks() {
+        // 有 tool_calls 且文本为空时不出 message；function_call 的 id 缺失/非串回落 call_1，
+        // function 不是对象、name/arguments 缺失或非串分别回落 "" / "{}"。只取第一条 choice。
+        let reply = json!({
+            "id": "resp_keep",
+            "created": 123,
+            "model": "gpt-x",
+            "usage": {"total_tokens": 3},
+            "choices": [
+                {"index": 0, "message": {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "call_a", "type": "function", "function": {"name": "f", "arguments": "{\"a\":1}"}},
+                    {"id": 7, "function": "bad"},
+                    {"function": {"name": 5, "arguments": 5}},
+                    {"id": "call_b", "function": {"name": "g"}}
+                ]}},
+                {"index": 1, "message": {"content": "second choice ignored"}}
+            ]
+        });
+        let out = response_from_chat(&reply).unwrap();
+        assert_eq!(out["id"], json!("resp_keep"));
+        assert_eq!(out["object"], json!("response"));
+        assert_eq!(out["created_at"], json!(123));
+        assert_eq!(out["model"], json!("gpt-x"));
+        assert_eq!(out["status"], json!("completed"));
+        assert_eq!(out["usage"], json!({"total_tokens": 3}));
+        assert_eq!(
+            out["output"],
+            json!([
+                {"type": "function_call", "id": "call_a", "call_id": "call_a",
+                 "name": "f", "arguments": "{\"a\":1}", "status": "completed"},
+                {"type": "function_call", "id": "call_1", "call_id": "call_1",
+                 "name": "", "arguments": "{}", "status": "completed"},
+                {"type": "function_call", "id": "call_1", "call_id": "call_1",
+                 "name": "", "arguments": "{}", "status": "completed"},
+                {"type": "function_call", "id": "call_b", "call_id": "call_b",
+                 "name": "g", "arguments": "{}", "status": "completed"}
+            ])
+        );
+
+        // 文本非空且有 tool_calls：先 message（msg_ 前缀）再 function_call；缺省字段回落。
+        let both = response_from_chat(&json!({
+            "choices": [{"message": {"content": "hi", "tool_calls": [
+                {"id": "c", "function": {"name": "f", "arguments": "{}"}}
+            ]}}]
+        }))
+        .unwrap();
+        assert_eq!(both["output"].as_array().unwrap().len(), 2);
+        assert_eq!(both["output"][0]["type"], json!("message"));
+        assert!(both["output"][0]["id"]
+            .as_str()
+            .unwrap()
+            .starts_with("msg_"));
+        assert_eq!(both["output"][0]["content"][0]["text"], json!("hi"));
+        assert_eq!(both["output"][1]["type"], json!("function_call"));
+        assert_eq!(both["output"][1]["call_id"], json!("c"));
+        assert!(both["id"].as_str().unwrap().starts_with("resp_"));
+        assert_eq!(both["created_at"], json!(0));
+        assert_eq!(both["model"], json!(""));
+        assert_eq!(both["usage"], json!({}));
+
+        // tool_calls 存在但为空数组 / null / 字符串 / 对象：不补 message，也不产出 function_call。
+        for tcs in [json!([]), json!(null), json!("x"), json!({})] {
+            let empty = response_from_chat(
+                &json!({"choices": [{"message": {"content": "", "tool_calls": tcs}}]}),
+            )
+            .unwrap();
+            assert_eq!(empty["output"], json!([]), "for {tcs}");
+        }
+
+        // 文本 content 数组：text_of 只拼文本类部件；数字 content 按 JSON 文本写出。
+        let parts = response_from_chat(&json!({
+            "choices": [{"message": {"content": [
+                {"type": "output_text", "text": "Hi "},
+                {"type": "refusal", "text": "no"},
+                {"type": "text", "text": "there"}
+            ]}}]
+        }))
+        .unwrap();
+        assert_eq!(parts["output"][0]["content"][0]["text"], json!("Hi there"));
+        let num = response_from_chat(&json!({"choices": [{"message": {"content": 5}}]})).unwrap();
+        assert_eq!(num["output"][0]["content"][0]["text"], json!("5"));
+
+        // 没有 choices / choices 为空 / 第一条没有 message：None。
+        assert!(response_from_chat(&json!({})).is_none());
+        assert!(response_from_chat(&json!({"choices": []})).is_none());
+        assert!(response_from_chat(&json!({"choices": [{}]})).is_none());
+        assert!(response_from_chat(&json!({"choices": [7]})).is_none());
+    }
+
+    #[test]
+    fn response_from_chat_thinking_precedence_and_delta_thinking_edges() {
+        // thinking_of 经 text_of 取第一个非空：reasoning_content → reasoning → thinking。
+        let second = response_from_chat(&json!({
+            "choices": [{"message": {
+                "content": "hi",
+                "reasoning_content": "",
+                "reasoning": "second",
+                "thinking": "third"
+            }}]
+        }))
+        .unwrap();
+        assert_eq!(
+            second["output"][0],
+            json!({
+                "type": "reasoning",
+                "id": second["output"][0]["id"],
+                "status": "completed",
+                "summary": [{"type": "summary_text", "text": "second"}]
+            })
+        );
+        assert!(second["output"][0]["id"]
+            .as_str()
+            .unwrap()
+            .starts_with("rs_"));
+        assert_eq!(second["output"][1]["type"], json!("message"));
+
+        // reasoning 为空串时退到 thinking；非字符串的值经 text_of 变成 JSON 文本；
+        // 数组按 text_of 拼接（无 type 的对象部件也算文本）。
+        let third = response_from_chat(&json!({
+            "choices": [{"message": {"content": "hi", "reasoning": "", "thinking": "t3"}}]
+        }))
+        .unwrap();
+        assert_eq!(third["output"][0]["summary"][0]["text"], json!("t3"));
+        let num = response_from_chat(&json!({
+            "choices": [{"message": {"content": "hi", "reasoning_content": 7}}]
+        }))
+        .unwrap();
+        assert_eq!(num["output"][0]["summary"][0]["text"], json!("7"));
+        let array = response_from_chat(&json!({
+            "choices": [{"message": {"content": "hi",
+                "reasoning_content": ["a", {"text": "b"}, 7]}}]
+        }))
+        .unwrap();
+        assert_eq!(array["output"][0]["summary"][0]["text"], json!("ab"));
+
+        // 只有空串 / null 才算没有思考：纯空白字符串仍照原样出 reasoning 项（不 trim）。
+        let blank = response_from_chat(&json!({
+            "choices": [{"message": {"content": "hi",
+                "reasoning_content": "", "reasoning": null, "thinking": "  "}}]
+        }))
+        .unwrap();
+        assert_eq!(blank["output"].as_array().unwrap().len(), 2);
+        assert_eq!(blank["output"][0]["type"], json!("reasoning"));
+        assert_eq!(blank["output"][0]["summary"][0]["text"], json!("  "));
+        assert_eq!(blank["output"][1]["type"], json!("message"));
+
+        // 空串 / null 都不是思考：不出 reasoning 项，只剩一条 message。
+        let none = response_from_chat(&json!({
+            "choices": [{"message": {"content": "hi",
+                "reasoning_content": "", "reasoning": null, "thinking": null}}]
+        }))
+        .unwrap();
+        assert_eq!(none["output"].as_array().unwrap().len(), 1);
+        assert_eq!(none["output"][0]["type"], json!("message"));
+
+        // delta_thinking：字符串且非空才取；空串 / null / 非串跳到下一个键。
+        assert_eq!(
+            delta_thinking(
+                &json!({"reasoning_content": "c", "reasoning": "r", "reasoning_text": "t"})
+            ),
+            "c"
+        );
+        assert_eq!(
+            delta_thinking(&json!({"reasoning_content": "", "reasoning": "r"})),
+            "r"
+        );
+        assert_eq!(
+            delta_thinking(&json!({"reasoning_content": 5, "reasoning": "r"})),
+            "r"
+        );
+        assert_eq!(
+            delta_thinking(&json!({"reasoning": "", "reasoning_text": "t"})),
+            "t"
+        );
+        assert_eq!(
+            delta_thinking(
+                &json!({"reasoning_content": null, "reasoning": null, "reasoning_text": "t"})
+            ),
+            "t"
+        );
+        assert_eq!(delta_thinking(&json!({"reasoning_content": "  "})), "  ");
+        assert_eq!(delta_thinking(&json!({})), "");
+        assert_eq!(delta_thinking(&json!(7)), "");
+    }
+
+    #[test]
+    fn request_to_chat_role_kind_gates_and_reasoning_effort_trim_edges() {
+        // 角色/种类门控：developer 早于回答仍是 system；空 assistant 被丢，纯空白保留；
+        // 未知 type 即使带 role/content 也忽略；无 type 但有 role 或 content 当用户消息。
+        let (chat, _) = request_to_chat(&json!({"input": [
+            {"type": "message", "role": "developer", "content": "early"},
+            {"type": "message", "role": "user", "content": "hi"},
+            {"type": "message", "role": "assistant", "content": ""},
+            {"type": "message", "role": "assistant", "content": "   "},
+            {"type": "local_shell_call", "role": "user", "content": "x"},
+            {"role": "user", "content": "no type"},
+            {"content": "content only"},
+            {"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}"},
+            {"type": "message", "role": "developer", "content": "late"}
+        ]}))
+        .unwrap();
+        assert_eq!(
+            chat["messages"],
+            json!([
+                {"role": "system", "content": "early"},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "   "},
+                {"role": "user", "content": "no type"},
+                {"role": "user", "content": "content only"},
+                {"role": "assistant", "content": null, "tool_calls": [{
+                    "id": "c1", "type": "function",
+                    "function": {"name": "f", "arguments": "{}"}
+                }]},
+                {"role": "user", "content": "<system-reminder>\nlate\n</system-reminder>"}
+            ])
+        );
+
+        // 非字符串 / 缺失的 role 当 user；tool 角色原样透传；缺 content 是空串；
+        // assistant 缺 content 或 parts 拼出空串都丢掉，非空 parts 拼成字符串。
+        let (roles, _) = request_to_chat(&json!({"input": [
+            {"type": "message", "role": 7, "content": "n"},
+            {"type": "message", "content": "m"},
+            {"type": "message", "role": "tool", "content": "t"},
+            {"role": "user"},
+            {"type": "message", "role": "assistant"},
+            {"type": "message", "role": "assistant", "content": [{"type": "input_text", "text": ""}]},
+            {"type": "message", "role": "assistant", "content": [{"type": "input_text", "text": "hi"}]}
+        ]}))
+        .unwrap();
+        assert_eq!(
+            roles["messages"],
+            json!([
+                {"role": "user", "content": "n"},
+                {"role": "user", "content": "m"},
+                {"role": "tool", "content": "t"},
+                {"role": "user", "content": ""},
+                {"role": "assistant", "content": "hi"}
+            ])
+        );
+
+        // custom_tool_call / tool_search_call 都算回答过：之后 developer 变 system-reminder。
+        let (after_custom, _) = request_to_chat(&json!({"input": [
+            {"type": "custom_tool_call", "call_id": "k1", "name": "exec", "input": "ls"},
+            {"type": "message", "role": "developer", "content": "next"}
+        ]}))
+        .unwrap();
+        assert_eq!(after_custom["messages"][1]["role"], json!("user"));
+        assert_eq!(
+            after_custom["messages"][1]["content"],
+            json!("<system-reminder>\nnext\n</system-reminder>")
+        );
+
+        // 顶层 reasoning.effort：前后空白去掉；全空白 / 非字符串 effort / 非对象 reasoning 都不写出。
+        let trim =
+            request_to_chat(&json!({"reasoning": {"effort": " high "}, "input": "hi"})).unwrap();
+        assert_eq!(trim.0["reasoning_effort"], json!("high"));
+        for req in [
+            json!({"reasoning": {"effort": "  "}, "input": "hi"}),
+            json!({"reasoning": "high", "input": "hi"}),
+            json!({"reasoning": {"effort": 7}, "input": "hi"}),
+            json!({"reasoning": {"effort": null}, "input": "hi"}),
+            json!({"reasoning": [1], "input": "hi"}),
+        ] {
+            let (c, _) = request_to_chat(&req).unwrap();
+            assert!(c.get("reasoning_effort").is_none(), "for {req}: {c}");
+        }
+
+        // configuration_update 的 effort 同样去空白；顶层 reasoning 不是对象时它无效；
+        // 非字符串 effort 不覆盖已有档位。
+        let (upd, _) = request_to_chat(&json!({
+            "reasoning": {"effort": "low"},
+            "input": [{"type": "configuration_update", "reasoning": {"effort": "  xhigh  "}}]
+        }))
+        .unwrap();
+        assert_eq!(upd["reasoning_effort"], json!("xhigh"));
+        assert_eq!(upd["messages"], json!([]));
+        let (arr, _) = request_to_chat(&json!({
+            "reasoning": [1],
+            "input": [{"type": "configuration_update", "reasoning": {"effort": "high"}}]
+        }))
+        .unwrap();
+        assert!(arr.get("reasoning_effort").is_none());
+        let (ign, _) = request_to_chat(&json!({
+            "reasoning": {"effort": "low"},
+            "input": [{"type": "configuration_update", "reasoning": {"effort": 7}}]
+        }))
+        .unwrap();
+        assert_eq!(ign["reasoning_effort"], json!("low"));
+    }
 }
