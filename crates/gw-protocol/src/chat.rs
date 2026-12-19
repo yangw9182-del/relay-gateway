@@ -14965,4 +14965,584 @@ mod tests {
         assert!(!gemini_free_objects(&mut p));
         assert_eq!(p, before);
     }
+
+    // ---- §4.399：collect_untyped_enums / fix_patterns / reply_call 辅助函数的直接单测边界 ----
+
+    #[test]
+    fn collect_untyped_enums_enum_keyword_and_direct_schema_edges() {
+        // enum_values：enum 数组优先于 const；enum 不是数组时退到 const；都没有就是空。
+        let v = json!({"enum": ["a", "b"], "const": 5});
+        assert_eq!(
+            enum_values(v.as_object().unwrap()),
+            vec![json!("a"), json!("b")]
+        );
+        let v = json!({"enum": "oops", "const": 5});
+        assert_eq!(enum_values(v.as_object().unwrap()), vec![json!(5)]);
+        let v = json!({"const": true});
+        assert_eq!(enum_values(v.as_object().unwrap()), vec![json!(true)]);
+        let v = json!({"enum": null, "const": "x"});
+        assert_eq!(enum_values(v.as_object().unwrap()), vec![json!("x")]);
+        let v = json!({});
+        assert!(enum_values(v.as_object().unwrap()).is_empty());
+
+        // values_type / enum_type：整数与小数混着是 number；含 null 写类型数组；全 null / 空 / 混型是 None。
+        assert_eq!(values_type(&[]), None);
+        assert_eq!(values_type(&[&json!(1), &json!(2)]), Some("integer"));
+        assert_eq!(values_type(&[&json!(1), &json!(2.5)]), Some("number"));
+        assert_eq!(values_type(&[&json!(2.5), &json!(1)]), Some("number"));
+        assert_eq!(values_type(&[&json!(true)]), Some("boolean"));
+        assert_eq!(values_type(&[&json!(true), &json!(false)]), Some("boolean"));
+        assert_eq!(values_type(&[&json!("x"), &json!(1)]), None);
+        assert_eq!(values_type(&[&json!([])]), None);
+        assert_eq!(values_type(&[&json!({})]), None);
+        assert_eq!(enum_type(&[]), None);
+        assert_eq!(enum_type(&[json!(null)]), None);
+        assert_eq!(enum_type(&[json!(null), json!(null)]), None);
+        assert_eq!(
+            enum_type(&[json!(null), json!("x")]),
+            Some(json!(["string", "null"]))
+        );
+        assert_eq!(
+            enum_type(&[json!(null), json!(1), json!(2.5)]),
+            Some(json!(["number", "null"]))
+        );
+        assert_eq!(enum_type(&[json!(1), json!("a")]), None);
+        assert_eq!(enum_type(&[json!(null), json!(1), json!({"a": 1})]), None);
+
+        // 关键字 precedence 与 keyword_type 的四个表。
+        let v = json!({"minimum": 0, "minLength": 1});
+        assert_eq!(keyword_type(v.as_object().unwrap()), Some("string"));
+        let v = json!({"minLength": 1, "items": {}});
+        assert_eq!(keyword_type(v.as_object().unwrap()), Some("array"));
+        let v = json!({"items": {}, "required": []});
+        assert_eq!(keyword_type(v.as_object().unwrap()), Some("object"));
+        let v = json!({"x-unknown": 1});
+        assert_eq!(keyword_type(v.as_object().unwrap()), None);
+        assert_eq!(keyword_type(json!({}).as_object().unwrap()), None);
+        let one = |k: &str, val: Value| {
+            let mut m = serde_json::Map::new();
+            m.insert(k.to_string(), val);
+            Value::Object(m)
+        };
+        for k in [
+            "properties",
+            "required",
+            "additionalProperties",
+            "patternProperties",
+            "minProperties",
+            "maxProperties",
+            "propertyNames",
+            "dependentRequired",
+            "dependentSchemas",
+            "unevaluatedProperties",
+        ] {
+            let v = one(k, json!({}));
+            assert_eq!(keyword_type(v.as_object().unwrap()), Some("object"), "{k}");
+        }
+        for k in [
+            "items",
+            "prefixItems",
+            "minItems",
+            "maxItems",
+            "uniqueItems",
+            "contains",
+            "unevaluatedItems",
+        ] {
+            let v = one(k, json!({}));
+            assert_eq!(keyword_type(v.as_object().unwrap()), Some("array"), "{k}");
+        }
+        for k in [
+            "minLength",
+            "maxLength",
+            "pattern",
+            "format",
+            "contentEncoding",
+            "contentMediaType",
+        ] {
+            let v = one(k, json!("x"));
+            assert_eq!(keyword_type(v.as_object().unwrap()), Some("string"), "{k}");
+        }
+        for k in [
+            "minimum",
+            "maximum",
+            "exclusiveMinimum",
+            "exclusiveMaximum",
+            "multipleOf",
+        ] {
+            let v = one(k, json!(0));
+            assert_eq!(keyword_type(v.as_object().unwrap()), Some("number"), "{k}");
+        }
+
+        // in_schema=false（工具层）：只有 parameters / input_schema 下的直接 schema 会被改，
+        // function 下面是又一个工具对象；工具层的 enum 与未知键一概不碰。
+        let mut t = json!({"enum": ["x"], "parameters": {"enum": ["y"]}});
+        assert!(collect_untyped_enums(&mut t, false));
+        assert_eq!(t["type"], json!(null));
+        assert_eq!(t["parameters"]["type"], json!("string"));
+
+        let mut t =
+            json!({"input_schema": {"const": true}, "function": {"parameters": {"const": 2}}});
+        assert!(collect_untyped_enums(&mut t, false));
+        assert_eq!(t["input_schema"]["type"], json!("boolean"));
+        assert_eq!(t["function"]["parameters"]["type"], json!("integer"));
+
+        let mut t = json!({"function": {"enum": ["ignored"]}});
+        let before = t.clone();
+        assert!(!collect_untyped_enums(&mut t, false));
+        assert_eq!(t, before);
+
+        let mut t =
+            json!({"function": {"parameters": {"enum": ["x"]}, "menu": {"enum": ["ignored"]}}});
+        assert!(collect_untyped_enums(&mut t, false));
+        assert_eq!(t["function"]["parameters"]["type"], json!("string"));
+        assert!(t["function"]["menu"].get("type").is_none());
+
+        let mut t = json!({"schema": {"enum": ["x"]}, "other": {"enum": ["y"]}});
+        let before = t.clone();
+        assert!(!collect_untyped_enums(&mut t, false));
+        assert_eq!(t, before);
+
+        // 工具层数组：逐项保留工具层语义。
+        let mut ts =
+            json!([{"parameters": {"enum": ["a"]}}, 7, {"function": {"parameters": {"const": 2}}}]);
+        assert!(collect_untyped_enums(&mut ts, false));
+        assert_eq!(ts[0]["parameters"]["type"], json!("string"));
+        assert_eq!(ts[2]["function"]["parameters"]["type"], json!("integer"));
+        assert_eq!(ts[1], json!(7));
+
+        // in_schema=true：关键字先说话——object / array 盖掉 enum 自身类型，string / number 不盖。
+        let mut s = json!({"enum": ["a"], "properties": {}});
+        assert!(collect_untyped_enums(&mut s, true));
+        assert_eq!(s["type"], json!("object"));
+        let mut s = json!({"enum": ["a"], "items": {}});
+        assert!(collect_untyped_enums(&mut s, true));
+        assert_eq!(s["type"], json!("array"));
+        let mut s = json!({"enum": ["a"], "required": []});
+        assert!(collect_untyped_enums(&mut s, true));
+        assert_eq!(s["type"], json!("object"));
+        let mut s = json!({"enum": ["a"], "minItems": 1});
+        assert!(collect_untyped_enums(&mut s, true));
+        assert_eq!(s["type"], json!("array"));
+        let mut s = json!({"enum": ["a"], "minLength": 1});
+        assert!(collect_untyped_enums(&mut s, true));
+        assert_eq!(s["type"], json!("string"));
+        let mut s = json!({"const": 2, "minimum": 0});
+        assert!(collect_untyped_enums(&mut s, true));
+        assert_eq!(s["type"], json!("integer"));
+        let mut s = json!({"const": 2.5, "minimum": 0});
+        assert!(collect_untyped_enums(&mut s, true));
+        assert_eq!(s["type"], json!("number"));
+
+        // 已有 type 的节点不动；enum 值算出不来（null / 混型 / 空 / 对象）也不动。
+        for bad in [
+            json!({"type": "integer", "enum": ["x"]}),
+            json!({"const": null}),
+            json!({"enum": [null]}),
+            json!({"enum": [1, "a"]}),
+            json!({"enum": []}),
+            json!({"enum": [{"a": 1}]}),
+            json!({"x-extra": {"enum": ["ignored"]}}),
+        ] {
+            let mut s = bad.clone();
+            assert!(!collect_untyped_enums(&mut s, true), "{bad}");
+            assert_eq!(s, bad);
+        }
+
+        // 子 schema 关键字与 map 关键字往下走：not / if / then / else / dependentSchemas / definitions。
+        let mut s = json!({
+            "not": {"enum": ["a"]},
+            "if": {"const": 1},
+            "then": {"enum": [true]},
+            "else": {"enum": [null, "z"]},
+            "dependentSchemas": {"k": {"enum": ["d"]}},
+            "definitions": {"d": {"const": false}}
+        });
+        assert!(collect_untyped_enums(&mut s, true));
+        assert_eq!(s["not"]["type"], json!("string"));
+        assert_eq!(s["if"]["type"], json!("integer"));
+        assert_eq!(s["then"]["type"], json!("boolean"));
+        assert_eq!(s["else"]["type"], json!(["string", "null"]));
+        assert_eq!(s["dependentSchemas"]["k"]["type"], json!("string"));
+        assert_eq!(s["definitions"]["d"]["type"], json!("boolean"));
+
+        // in_schema=true 下数组逐项递归。
+        let mut a = json!([{"enum": ["a"]}, 7, {"const": 2}]);
+        assert!(collect_untyped_enums(&mut a, true));
+        assert_eq!(a[0]["type"], json!("string"));
+        assert_eq!(a[2]["type"], json!("integer"));
+        assert_eq!(a[1], json!(7));
+    }
+
+    #[test]
+    fn fix_patterns_regex_rewriters_and_full_subschema_key_edges() {
+        // unicode_null_escape 直接边界。
+        assert_eq!(unicode_null_escape(r"\0"), r"\u0000");
+        assert_eq!(unicode_null_escape(r"a\0b"), r"a\u0000b");
+        assert_eq!(unicode_null_escape(r"end\0"), r"end\u0000");
+        assert_eq!(unicode_null_escape(r"\09"), r"\09");
+        assert_eq!(unicode_null_escape(r"\012"), r"\012");
+        assert_eq!(unicode_null_escape(r"abc\"), r"abc\");
+        assert_eq!(unicode_null_escape(r"\"), r"\");
+        assert_eq!(unicode_null_escape(r"\\0"), r"\\0");
+        assert_eq!(unicode_null_escape(r"\\0a"), r"\\0a");
+        assert_eq!(unicode_null_escape(r"\\\0"), r"\\\u0000");
+        assert_eq!(unicode_null_escape(r"plain"), r"plain");
+
+        // ecma_class_for_rust 直接边界。
+        assert_eq!(ecma_class_for_rust(r"^[^\s[\]]+$"), r"^[^\s\[\]]+$");
+        assert_eq!(ecma_class_for_rust(r"[a[b]"), r"[a\[b]");
+        assert_eq!(ecma_class_for_rust(r"[a&&b]"), r"[a&\&b]");
+        assert_eq!(ecma_class_for_rust(r"[a--b]"), r"[a-\-b]");
+        assert_eq!(ecma_class_for_rust(r"[a~~b]"), r"[a~\~b]");
+        assert_eq!(ecma_class_for_rust(r"[a&b-c~d]"), r"[a&b-c~d]");
+        assert_eq!(ecma_class_for_rust(r"a&&b--c~~d"), r"a&&b--c~~d");
+        assert_eq!(ecma_class_for_rust(r"[\]]"), r"[\]]");
+        assert_eq!(ecma_class_for_rust(r"[a\]b[c]"), r"[a\]b\[c]");
+        assert_eq!(ecma_class_for_rust(r"a\[b]"), r"a\[b]");
+        assert_eq!(ecma_class_for_rust(r"^[a[b"), r"^[a\[b");
+        assert_eq!(ecma_class_for_rust(r"[a]b["), r"[a]b[");
+        assert_eq!(ecma_class_for_rust(r"abc\"), r"abc\");
+        assert_eq!(ecma_class_for_rust(r"[\\]"), r"[\\]");
+        assert_eq!(ecma_class_for_rust(r"[a&"), r"[a&");
+        assert_eq!(ecma_class_for_rust(r"[]"), r"[]");
+
+        // fix_patterns：根是标量 / null / 数组；非字符串 pattern 不动但继续往下；
+        // 没有可改 pattern 时返回 false 且一个字节不写。
+        for mut v in [json!(null), json!(5), json!(true), json!("x")] {
+            assert!(!fix_patterns(&mut v, unicode_null_escape));
+        }
+        let mut arr = json!([{"pattern": "a\\0b"}, "x", [{"pattern": "[a&&b]"}]]);
+        assert!(fix_patterns(&mut arr, unicode_null_escape));
+        assert_eq!(arr[0]["pattern"], json!("a\\u0000b"));
+        assert_eq!(arr[2][0]["pattern"], json!("[a&&b]"));
+        assert!(fix_patterns(&mut arr, ecma_class_for_rust));
+        assert_eq!(arr[2][0]["pattern"], json!("[a&\\&b]"));
+
+        let mut v = json!({"pattern": 7, "items": {"pattern": "\\0"}});
+        assert!(fix_patterns(&mut v, unicode_null_escape));
+        assert_eq!(v["pattern"], json!(7));
+        assert_eq!(v["items"]["pattern"], json!("\\u0000"));
+
+        let mut clean = json!({"pattern": "abc", "items": {"pattern": "def"}});
+        let before = clean.clone();
+        assert!(!fix_patterns(&mut clean, unicode_null_escape));
+        assert_eq!(clean, before);
+
+        let mut unknown = json!({"x-extra": {"pattern": "\\0"}, "pattern": "abc"});
+        let before = unknown.clone();
+        assert!(!fix_patterns(&mut unknown, unicode_null_escape));
+        assert_eq!(unknown, before);
+
+        // 全部 16 个 SUBSCHEMA_KEYS 与 5 个 SUBSCHEMA_MAP_KEYS 都走到。
+        let mut schema = serde_json::Map::new();
+        schema.insert("pattern".to_string(), json!("\\0"));
+        for k in ["prefixItems", "anyOf", "oneOf", "allOf"] {
+            schema.insert(k.to_string(), json!([{"pattern": "\\0"}]));
+        }
+        for k in [
+            "items",
+            "additionalItems",
+            "additionalProperties",
+            "contentSchema",
+            "unevaluatedItems",
+            "unevaluatedProperties",
+            "contains",
+            "propertyNames",
+            "not",
+            "if",
+            "then",
+            "else",
+        ] {
+            schema.insert(k.to_string(), json!({"pattern": "\\0"}));
+        }
+        for k in [
+            "properties",
+            "patternProperties",
+            "$defs",
+            "definitions",
+            "dependentSchemas",
+        ] {
+            schema.insert(k.to_string(), json!({"inner": {"pattern": "\\0"}}));
+        }
+        let mut v = Value::Object(schema);
+        assert!(fix_patterns(&mut v, unicode_null_escape));
+        assert_eq!(v["pattern"], json!("\\u0000"));
+        for k in ["prefixItems", "anyOf", "oneOf", "allOf"] {
+            assert_eq!(v[k][0]["pattern"], json!("\\u0000"), "{k}");
+        }
+        for k in [
+            "items",
+            "additionalItems",
+            "additionalProperties",
+            "contentSchema",
+            "unevaluatedItems",
+            "unevaluatedProperties",
+            "contains",
+            "propertyNames",
+            "not",
+            "if",
+            "then",
+            "else",
+        ] {
+            assert_eq!(v[k]["pattern"], json!("\\u0000"), "{k}");
+        }
+        for k in [
+            "properties",
+            "patternProperties",
+            "$defs",
+            "definitions",
+            "dependentSchemas",
+        ] {
+            assert_eq!(v[k]["inner"]["pattern"], json!("\\u0000"), "{k}");
+        }
+        // 再跑一遍已是 \u0000 形状：不动。
+        let before = v.clone();
+        assert!(!fix_patterns(&mut v, unicode_null_escape));
+        assert_eq!(v, before);
+
+        // 同一张表配 ecma_class_for_rust：字符类里嵌套的 [ 与 && 被转义。
+        let mut v = json!({
+            "anyOf": [{"pattern": "[a&&b]"}],
+            "properties": {"p": {"pattern": "[a[b]"}},
+            "not": {"pattern": r"a\[b]"}
+        });
+        assert!(fix_patterns(&mut v, ecma_class_for_rust));
+        assert_eq!(v["anyOf"][0]["pattern"], json!("[a&\\&b]"));
+        assert_eq!(v["properties"]["p"]["pattern"], json!("[a\\[b]"));
+        assert_eq!(v["not"]["pattern"], json!(r"a\[b]"));
+    }
+
+    #[test]
+    fn reply_call_helpers_name_nothing_stub_and_base64_class_edges() {
+        // reply_call_name：只认 function.name 的字符串（空串也算 Some）。
+        assert_eq!(reply_call_name(&json!(null)), None);
+        assert_eq!(reply_call_name(&json!("x")), None);
+        assert_eq!(reply_call_name(&json!({"name": "top"})), None);
+        assert_eq!(reply_call_name(&json!({"function": "x"})), None);
+        assert_eq!(reply_call_name(&json!({"function": {"name": 7}})), None);
+        assert_eq!(reply_call_name(&json!({"function": {"name": null}})), None);
+        assert_eq!(
+            reply_call_name(&json!({"function": {"name": ""}})),
+            Some("")
+        );
+        assert_eq!(
+            reply_call_name(&json!({"function": {"name": "f"}})),
+            Some("f")
+        );
+
+        // reply_call_args：字符串原样；null/缺失是 "{}"；其余用 JSON 文本。
+        assert_eq!(
+            reply_call_args(&json!({"function": {"arguments": "{\"a\":1}"}})),
+            "{\"a\":1}"
+        );
+        assert_eq!(reply_call_args(&json!({"function": {"arguments": ""}})), "");
+        assert_eq!(reply_call_args(&json!({"function": {}})), "{}");
+        assert_eq!(
+            reply_call_args(&json!({"function": {"arguments": null}})),
+            "{}"
+        );
+        assert_eq!(reply_call_args(&json!(7)), "{}");
+        assert_eq!(
+            reply_call_args(&json!({"function": {"arguments": {"z": 1, "a": 2}}})),
+            json!({"z": 1, "a": 2}).to_string()
+        );
+        assert_eq!(reply_call_args(&json!({"function": {"arguments": 7}})), "7");
+        assert_eq!(
+            reply_call_args(&json!({"function": {"arguments": true}})),
+            "true"
+        );
+        assert_eq!(
+            reply_call_args(&json!({"function": {"arguments": [1, "x"]}})),
+            "[1,\"x\"]"
+        );
+
+        // repair_message_calls：非对象消息、非数组 tool_calls 不动。
+        let mut m = json!("x");
+        assert!(!repair_message_calls(&mut m));
+        let mut m = json!({"role": "assistant", "tool_calls": {"a": 1}});
+        let before = m.clone();
+        assert!(!repair_message_calls(&mut m));
+        assert_eq!(m, before);
+
+        // 非对象调用按无名丢弃；空串 / 非字符串 id 补 id；已存在的任意非空字符串 id（含空格）保留。
+        let mut m = json!({"role": "assistant", "tool_calls": [
+            7,
+            {"id": "keep", "type": "function", "function": {"name": "b", "arguments": "{\"b\":1}"}},
+            {"type": "function", "function": {"name": "a"}},
+            {"id": "", "function": {"name": "c", "arguments": 7}},
+            {"id": null, "function": {"name": "d", "arguments": null}},
+            {"id": 5, "function": {"name": "e", "arguments": "x"}},
+            {"function": {"name": " "}},
+            {"function": {"name": 7}},
+            {"function": {"name": ""}},
+            {"id": "gone", "function": {"name": "b"}}
+        ]});
+        assert!(repair_message_calls(&mut m));
+        let calls = m["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 7);
+        assert_eq!(calls[0]["id"], "keep");
+        assert_eq!(calls[1]["id"], placed_call_id(0, 1, "a", "{}"));
+        assert_eq!(calls[2]["id"], placed_call_id(0, 2, "c", "7"));
+        assert_eq!(calls[3]["id"], placed_call_id(0, 3, "d", "{}"));
+        assert_eq!(calls[4]["id"], placed_call_id(0, 4, "e", "x"));
+        assert_eq!(calls[5]["id"], placed_call_id(0, 5, " ", "{}"));
+        assert_eq!(calls[6]["id"], "gone");
+        let before = m.clone();
+        assert!(!repair_message_calls(&mut m));
+        assert_eq!(m, before);
+
+        // 调用全丢：删掉 tool_calls 键并返回 true；别的字段保留。
+        let mut m = json!({"role": "assistant", "content": "x", "tool_calls": [
+            {"function": {"name": ""}}, 5, {"function": {"name": 7}}
+        ]});
+        assert!(repair_message_calls(&mut m));
+        assert!(m.get("tool_calls").is_none());
+        assert_eq!(m, json!({"role": "assistant", "content": "x"}));
+
+        let mut m = json!({"tool_calls": [5]});
+        assert!(repair_message_calls(&mut m));
+        assert_eq!(m, json!({}));
+
+        // 具名且有 id：不动。
+        let mut m = json!({"tool_calls": [
+            {"id": "x", "function": {"name": "f", "arguments": 9}},
+            {"id": " ", "function": {"name": "g"}}
+        ]});
+        let before = m.clone();
+        assert!(!repair_message_calls(&mut m));
+        assert_eq!(m, before);
+
+        // stop_instead_of_tools：只把 tool_calls / function_call 改成 stop。
+        for r in ["tool_calls", "function_call"] {
+            let mut ch = json!({"finish_reason": r, "x": 1});
+            assert!(stop_instead_of_tools(&mut ch));
+            assert_eq!(ch["finish_reason"], json!("stop"));
+            assert_eq!(ch["x"], json!(1));
+        }
+        for r in [json!("stop"), json!("length"), json!(null), json!(7)] {
+            let mut ch = json!({"finish_reason": r.clone()});
+            let before = ch.clone();
+            assert!(!stop_instead_of_tools(&mut ch), "{r}");
+            assert_eq!(ch, before);
+        }
+        let mut ch = json!({"message": {}});
+        let before = ch.clone();
+        assert!(!stop_instead_of_tools(&mut ch));
+        assert_eq!(ch, before);
+        let mut s = json!("tool_calls");
+        assert!(!stop_instead_of_tools(&mut s));
+
+        // name_nothing：缺失 / null / 非字符串 / 空串都算无名。
+        for c in [
+            json!(null),
+            json!({}),
+            json!({"function": null}),
+            json!({"function": {}}),
+            json!({"function": {"name": null}}),
+            json!({"function": {"name": ""}}),
+            json!({"function": {"name": 7}}),
+            json!({"function": {"name": {}}}),
+        ] {
+            assert!(name_nothing(&c), "{c}");
+        }
+        for c in [
+            json!({"function": {"name": "a"}}),
+            json!({"function": {"name": " "}}),
+        ] {
+            assert!(!name_nothing(&c), "{c}");
+        }
+
+        // call_id_of：非字符串 / null / 缺失都是空串。
+        assert_eq!(call_id_of(None), "");
+        for v in [json!(null), json!(7), json!(true), json!({}), json!(["x"])] {
+            assert_eq!(call_id_of(Some(&v)), "", "{v}");
+        }
+        assert_eq!(call_id_of(Some(&json!(""))), "");
+        assert_eq!(call_id_of(Some(&json!(" "))), " ");
+        assert_eq!(call_id_of(Some(&json!("abc"))), "abc");
+
+        // b64_class：标准字母与 = 是 1，URL 安全独有的 - / _ 是 2，其余 0。
+        for &b in b"AZaz09+/=" {
+            assert_eq!(b64_class(b), 1, "{}", b as char);
+        }
+        for &b in b"-_" {
+            assert_eq!(b64_class(b), 2, "{}", b as char);
+        }
+        for b in [b' ', b'.', b'*', b':', b'[', b'`', b'{', b'\n', 0xff] {
+            assert_eq!(b64_class(b), 0, "{}", b as char);
+        }
+
+        // child_mut：对象键、数组下标；缺键 / 非数字 / 越界 / 标量都是 None。
+        let mut root = json!({"a": {"b": 1}});
+        assert_eq!(*child_mut(&mut root, "a").unwrap(), json!({"b": 1}));
+        *child_mut(&mut root, "a").unwrap() = json!({"b": 2});
+        assert_eq!(root["a"]["b"], json!(2));
+        assert!(child_mut(&mut root, "missing").is_none());
+        let mut arr = json!([{"x": 1}, 2]);
+        assert_eq!(*child_mut(&mut arr, "0").unwrap(), json!({"x": 1}));
+        *child_mut(&mut arr, "0").unwrap() = json!({"x": 9});
+        assert_eq!(arr[0]["x"], json!(9));
+        assert!(child_mut(&mut arr, "2").is_none());
+        assert!(child_mut(&mut arr, "x").is_none());
+        assert!(child_mut(&mut arr, "-1").is_none());
+        let mut scalar = json!(5);
+        assert!(child_mut(&mut scalar, "a").is_none());
+
+        // declare_tool_names：顶层 name 与 function / custom 里的 name 都收，空串与非字符串不收。
+        let mut set: HashSet<String> = HashSet::new();
+        declare_tool_names(&json!("x"), &mut set);
+        declare_tool_names(&json!({"name": {"nested": "no"}}), &mut set);
+        assert!(set.is_empty());
+        declare_tool_names(
+            &json!({"name": "top", "function": {"name": "fn"}, "custom": {"name": "cu"}}),
+            &mut set,
+        );
+        assert_eq!(set.len(), 3);
+        for n in ["top", "fn", "cu"] {
+            assert!(set.contains(n), "{n}");
+        }
+        declare_tool_names(
+            &json!({"name": "", "function": {"name": ""}, "custom": {"name": 7}}),
+            &mut set,
+        );
+        assert_eq!(set.len(), 3);
+        declare_tool_names(
+            &json!({"name": "t2", "other": {"name": "no"}, "function": "notobj"}),
+            &mut set,
+        );
+        assert!(set.contains("t2"));
+        assert!(!set.contains("no"));
+        assert_eq!(set.len(), 4);
+        declare_tool_names(&json!({"custom": {"name": "cu2"}, "name": 7}), &mut set);
+        assert!(set.contains("cu2"));
+        assert_eq!(set.len(), 5);
+
+        // stub_tool：精确形状，描述就是常量。
+        assert_eq!(
+            STUB_TOOL_DESCRIPTION,
+            "Called earlier in this conversation; not available now."
+        );
+        assert_eq!(
+            stub_tool("lookup"),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "description": STUB_TOOL_DESCRIPTION,
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            })
+        );
+        assert_eq!(
+            stub_tool(""),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "",
+                    "description": STUB_TOOL_DESCRIPTION,
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            })
+        );
+    }
 }
