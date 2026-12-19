@@ -6527,4 +6527,161 @@ mod tests {
         assert_eq!(synth.next(), "call_g_4");
         assert_eq!(synth.next(), "call_g_6");
     }
+
+    // ---- §4.371：gemini_json_schema 的 nullable 非布尔 / type 为 null 与 "null" / 非对象 properties；camel_keys 的两种 snake 拼法撞车、own 键按 camel 名判断与仅值时不改写 ----
+
+    #[test]
+    fn gemini_json_schema_nullable_forms_null_types_and_non_object_maps() {
+        // nullable 不是布尔 true（字符串 "true" / 数字 1 / false）都不算可空，键仍被丢。
+        assert_eq!(
+            gemini_json_schema(&json!({"nullable": "true", "type": "STRING"})),
+            json!({"type": "string"})
+        );
+        assert_eq!(
+            gemini_json_schema(&json!({"nullable": 1, "type": "STRING"})),
+            json!({"type": "string"})
+        );
+        assert_eq!(
+            gemini_json_schema(&json!({"nullable": false, "type": "STRING"})),
+            json!({"type": "string"})
+        );
+        // type 本来就是 "null"（大写归一后）：不追加第二个 "null"。
+        assert_eq!(
+            gemini_json_schema(&json!({"nullable": true, "type": "null"})),
+            json!({"type": "null"})
+        );
+        assert_eq!(
+            gemini_json_schema(&json!({"nullable": true, "type": "NULL"})),
+            json!({"type": "null"})
+        );
+        // type 为 null + nullable:true + 数组 anyOf：走 anyOf 追加 null 分支，type 仍是 null。
+        assert_eq!(
+            gemini_json_schema(&json!({
+                "nullable": true,
+                "type": null,
+                "anyOf": [{"type": "STRING"}]
+            })),
+            json!({"type": null, "anyOf": [{"type": "string"}, {"type": "null"}]})
+        );
+        // type 为 null 但 anyOf 不是数组：不追加。
+        assert_eq!(
+            gemini_json_schema(
+                &json!({"nullable": true, "type": null, "anyOf": {"type": "STRING"}})
+            ),
+            json!({"type": null, "anyOf": {"type": "string"}})
+        );
+        // type 是数字 + nullable:true：既非字符串也非缺失/null → 不追加。
+        assert_eq!(
+            gemini_json_schema(&json!({"nullable": true, "type": 7})),
+            json!({"type": 7})
+        );
+        // 数组 type 里的非字符串元素原样：字符串小写、数字/null 保留，nullable 后处理不生效。
+        assert_eq!(
+            gemini_json_schema(&json!({"nullable": true, "type": ["STRING", 7, null]})),
+            json!({"type": ["string", 7, null]})
+        );
+        // 数组 type 已含 "NULL"：归一后数组照旧，不重复追加。
+        assert_eq!(
+            gemini_json_schema(&json!({"nullable": true, "type": ["STRING", "NULL"]})),
+            json!({"type": ["string", "null"]})
+        );
+        // properties / $defs / patternProperties / definitions 非对象（null / 字符串）：原样 clone 不递归。
+        for key in ["properties", "patternProperties", "$defs", "definitions"] {
+            assert_eq!(
+                gemini_json_schema(&json!({key: null})),
+                json!({key: null}),
+                "{key}"
+            );
+            assert_eq!(
+                gemini_json_schema(&json!({key: "oops"})),
+                json!({key: "oops"}),
+                "{key}"
+            );
+        }
+        // 普通键递归：items / additionalProperties 内的 schema 被归一。
+        assert_eq!(
+            gemini_json_schema(&json!({
+                "type": "ARRAY",
+                "items": {"type": "STRING", "nullable": true},
+                "additionalProperties": {"type": "INTEGER"}
+            })),
+            json!({
+                "type": "array",
+                "items": {"type": ["string", "null"]},
+                "additionalProperties": {"type": "integer"}
+            })
+        );
+        // 外层 nullable:true 但没有 type 也没有 anyOf：什么也不加；属性里的 nullable:false 被丢。
+        assert_eq!(
+            gemini_json_schema(&json!({
+                "nullable": true,
+                "properties": {"a": {"type": "STRING", "nullable": false}}
+            })),
+            json!({"properties": {"a": {"type": "string"}}})
+        );
+        // 顶层数组逐项递归，标量原样。
+        assert_eq!(
+            gemini_json_schema(&json!([{"type": "STRING", "nullable": true}, "x", 7])),
+            json!([{"type": ["string", "null"]}, "x", 7])
+        );
+        assert_eq!(gemini_json_schema(&json!("x")), json!("x"));
+        assert_eq!(gemini_json_schema(&json!(7)), json!(7));
+    }
+
+    #[test]
+    fn camel_keys_colliding_snake_spellings_own_scope_and_value_only_noop() {
+        // 两种 snake 拼法都撞到同一个 camel 键：按遍历顺序先到者胜，后来的被丢。
+        assert_eq!(
+            gemini_camel(&json!({"a_b": 1, "a__b": 2})).unwrap(),
+            json!({"aB": 1})
+        );
+        assert_eq!(
+            gemini_camel(&json!({"user_name": "x", "user__name": "y"})).unwrap(),
+            json!({"userName": "x"})
+        );
+        // snake 键与已有 camel 键撞车：无论 snake 在前还是后，camel 那份的值胜出。
+        assert_eq!(
+            gemini_camel(&json!({"user_name": 1, "userName": 2})).unwrap(),
+            json!({"userName": 2})
+        );
+        assert_eq!(
+            gemini_camel(&json!({"userName": 2, "user_name": 1})).unwrap(),
+            json!({"userName": 2})
+        );
+        // 尾随下划线掉、Unicode 首字母大写（ß → SS 多字符）。
+        assert_eq!(
+            gemini_camel(&json!({"trailing_": 1, "x_ß": 2})).unwrap(),
+            json!({"trailing": 1, "xSS": 2})
+        );
+        assert_eq!(snake_to_camel_key("x_ß"), "xSS");
+        // own 键判断用的是 camel 后的名字：snake 拼法的 response_schema 改名后 own → 值不递归。
+        assert_eq!(
+            gemini_camel(&json!({"response_schema": {"user_id": 1}})).unwrap(),
+            json!({"responseSchema": {"user_id": 1}})
+        );
+        // 非 own 键的值递归。
+        assert_eq!(
+            gemini_camel(&json!({"metadata": {"a_b": 1}})).unwrap(),
+            json!({"metadata": {"aB": 1}})
+        );
+        // 近似但不是 own（args_list → argsList）：值里的 snake 键照常转。
+        assert_eq!(
+            gemini_camel(&json!({"args_list": {"user_id": 1}})).unwrap(),
+            json!({"argsList": {"userId": 1}})
+        );
+        // 只在 own 键的值里带下划线、没有任何键被改名：changed 保持 false → None。
+        assert!(gemini_camel(&json!({"args": {"user_id": 1, "a_b": 2}})).is_none());
+        assert!(gemini_camel(&json!({"labels": {"team_name": "x"}})).is_none());
+        assert!(gemini_camel(&json!({"parameters": {"a_b": 1}})).is_none());
+        assert!(gemini_camel(&json!({"parametersJsonSchema": {"a_b": 1}})).is_none());
+        assert!(gemini_camel(&json!({"response": {"a_b": 1}})).is_none());
+        // 顶层数组 / 标量入参：数组逐项找下划线键，标量原样 → None。
+        assert_eq!(
+            gemini_camel(&json!([{"a_b": 1}, "x_y", 7])).unwrap(),
+            json!([{"aB": 1}, "x_y", 7])
+        );
+        assert!(gemini_camel(&json!([1, "a_b", null])).is_none());
+        assert!(gemini_camel(&json!("a_b")).is_none());
+        assert!(gemini_camel(&json!(null)).is_none());
+    }
 }
