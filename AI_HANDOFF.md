@@ -54842,7 +54842,7 @@ if let Some(desc) = d.get("description") {
 
 - `crates/gw-protocol/src/gemini.rs`：§4.385 前 318495 B / 7338 换行 / 0 CR blob `da65b032…` → **336545 B / 7685 换行（split 7686 末空串）/ 0 CR**，blob `a0ba570d454eb0d2bed2361d29ed182785a2b001`。
 - 改动：仅 `mod tests` 末尾（§4.385 注释 L7339、`#[test]` L7341 / fn L7342–7459 测试 1、`#[test]` L7461 / fn L7462–7595 测试 2、`#[test]` L7597 / fn L7598–7684 测试 3、末 `}` L7685）；生产代码 L1–1836 零改动。
-- 提交：`test(gemini): pin request_to_chat body/config/tools/contents shape edges (§4.385)`，父 `23951d8b108a1daf8a8af39e10ad43c922e37d8b`（bump 0.2.281），commit `PLACEHOLDER_CODE`，tree `PLACEHOLDER_TREE`。
+- 提交：`test(gemini): pin request_to_chat body/config/tools/contents shape edges (§4.385)`，父 `23951d8b108a1daf8a8af39e10ad43c922e37d8b`（bump 0.2.281），commit `6e5287ed8fa9c353e7bb3259e2f1b8a4619ec1fa`，tree `24b7e084e33a36422e991a8fec64ef93fc8edda0`。
 - 门禁（`CARGO_INCREMENTAL=0`）：`rustfmt --edition 2021 crates/gw-protocol/src/gemini.rs` RC=0；`rustfmt --check` RC=0；`cargo test -p gw-protocol gemini::tests::` 180 passed；`cargo test -p gw-protocol` **751 passed**（748 + 3）RC=0；`cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-api 99 / gw-cli 4 / gw-core 34 / gw-protocol 751 / gw-runtime 146 / Doc-tests 0）；`cargo clippy -p gw-protocol --all-targets` RC=0（5 条既有 warning 全在 `chat.rs` L1648 / L1868 / L3737 / L3773 / L3815，本轮新增零条）。
 
 #### 4.385.7 行号对照（`gemini.rs` §4.385 后：336545 B / 7685 换行 / 0 CR）
