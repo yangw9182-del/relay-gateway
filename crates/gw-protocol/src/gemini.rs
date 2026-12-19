@@ -6112,4 +6112,419 @@ mod tests {
         assert_eq!(end[1]["candidates"][0]["finishReason"], "STOP");
         assert_eq!(end[1]["candidates"][0]["content"]["parts"], json!([]));
     }
+
+    // ---- §4.366：gemini.rs 私有助手的直接单测（码表 / MIME / 思考档位 / 读值 / 用量拆分 / 合成 id） ----
+
+    #[test]
+    fn gemini_status_name_maps_every_code_and_stream_error_fallbacks() {
+        for (code, want) in [
+            (400, "INVALID_ARGUMENT"),
+            (413, "INVALID_ARGUMENT"),
+            (422, "INVALID_ARGUMENT"),
+            (401, "UNAUTHENTICATED"),
+            (403, "PERMISSION_DENIED"),
+            (404, "NOT_FOUND"),
+            (408, "DEADLINE_EXCEEDED"),
+            (504, "DEADLINE_EXCEEDED"),
+            (409, "ABORTED"),
+            (429, "RESOURCE_EXHAUSTED"),
+            (499, "CANCELLED"),
+            (500, "INTERNAL"),
+            (501, "UNIMPLEMENTED"),
+            (502, "UNAVAILABLE"),
+            (503, "UNAVAILABLE"),
+            (529, "UNAVAILABLE"),
+            (418, "UNKNOWN"),
+            (200, "UNKNOWN"),
+            (0, "UNKNOWN"),
+            (600, "UNKNOWN"),
+            (999, "UNKNOWN"),
+        ] {
+            assert_eq!(gemini_status_name(code), want, "code {code}");
+        }
+        // status 先于 code，但只认 400..600 的裸无符号整数；不合格继续看 code，都不合格 502。
+        assert_eq!(
+            stream_error_status(&json!({"status": 500.0, "code": 429})),
+            429
+        );
+        assert_eq!(
+            stream_error_status(&json!({"status": "500", "code": 401})),
+            401
+        );
+        assert_eq!(
+            stream_error_status(&json!({"status": 399, "code": 400})),
+            400
+        );
+        assert_eq!(
+            stream_error_status(&json!({"status": 600, "code": 599})),
+            599
+        );
+        assert_eq!(stream_error_status(&json!({"status": 600})), 502);
+        assert_eq!(stream_error_status(&json!({"code": -5})), 502);
+        assert_eq!(stream_error_status(&json!({})), 502);
+        // 文字：message 非空串优先；空 message 落到字符串形态/整对象文本。
+        assert_eq!(
+            stream_error_message(&json!({"message": "m", "code": 1})),
+            "m"
+        );
+        assert_eq!(
+            stream_error_message(&json!({"message": ""})),
+            r#"{"message":""}"#
+        );
+        assert_eq!(
+            stream_error_message(&json!({"message": 5})),
+            r#"{"message":5}"#
+        );
+        assert_eq!(stream_error_message(&json!("plain")), "plain");
+        assert_eq!(stream_error_message(&json!(7)), "7");
+    }
+
+    #[test]
+    fn json_mime_and_thinking_effort_edge_forms() {
+        assert!(json_mime("application/json"));
+        assert!(json_mime("APPLICATION/JSON; charset=utf-8"));
+        assert!(json_mime("  application/json  "));
+        assert!(json_mime("application/json;"));
+        assert!(!json_mime(""));
+        assert!(!json_mime("application/jsonp"));
+        assert!(!json_mime("text/json"));
+        assert!(!json_mime(";application/json"));
+
+        // includeThoughts 只认布尔 false：字符串 "false" / 0 / null 都不屏蔽。
+        for it in [json!("false"), json!(0), json!(null), json!(true)] {
+            let gc = json!({"thinkingConfig": {"includeThoughts": it, "thinkingLevel": "high"}});
+            assert_eq!(thinking_effort(&gc), Some("high"), "includeThoughts {it}");
+        }
+        let off = json!({"thinkingConfig": {"includeThoughts": false, "thinkingLevel": "high"}});
+        assert_eq!(thinking_effort(&off), None);
+        // 档位 trim + 忽略大小写；非字符串档位继续看预算；未知档位继续看预算。
+        for (tc, want) in [
+            (json!({"thinkingLevel": " MAX "}), Some("high")),
+            (json!({"thinkingLevel": "MEDIUM"}), Some("medium")),
+            (json!({"thinkingLevel": "None"}), Some("low")),
+            (
+                json!({"thinkingLevel": 7, "thinkingBudget": 5000}),
+                Some("medium"),
+            ),
+            (
+                json!({"thinkingLevel": null, "thinkingBudget": 1}),
+                Some("low"),
+            ),
+            (
+                json!({"thinkingLevel": "Shigh", "thinkingBudget": 25000}),
+                Some("high"),
+            ),
+            (json!({"thinkingLevel": "Shigh"}), None),
+            // 预算边界：1 / 3999 → low，4000 / 15999 → medium，16000 → high。
+            (json!({"thinkingBudget": 1}), Some("low")),
+            (json!({"thinkingBudget": 3999}), Some("low")),
+            (json!({"thinkingBudget": 4000}), Some("medium")),
+            (json!({"thinkingBudget": 15999}), Some("medium")),
+            (json!({"thinkingBudget": 16000}), Some("high")),
+            (json!({"thinkingBudget": -1}), Some("medium")),
+            (json!({"thinkingBudget": 0}), None),
+            // 浮点 / 字符串预算既不是 u64 也不是 i64 → None。
+            (json!({"thinkingBudget": 4000.0}), None),
+            (json!({"thinkingBudget": "5000"}), None),
+        ] {
+            let gc = json!({"thinkingConfig": tc});
+            assert_eq!(thinking_effort(&gc), want, "tc {tc}");
+        }
+        assert_eq!(thinking_effort(&json!({"thinkingConfig": ["high"]})), None);
+        assert_eq!(thinking_effort(&json!({})), None);
+    }
+
+    #[test]
+    fn delta_thinking_parts_text_and_trim_lead_space_edges() {
+        // 空串 / 非字符串都落到下一个键。
+        assert_eq!(
+            delta_thinking(&json!({"reasoning_content": "", "reasoning": "r"})),
+            "r"
+        );
+        assert_eq!(
+            delta_thinking(
+                &json!({"reasoning_content": 7, "reasoning": null, "reasoning_text": "t"})
+            ),
+            "t"
+        );
+        assert_eq!(
+            delta_thinking(&json!({"reasoning_content": "a", "reasoning": "b"})),
+            "a"
+        );
+        assert_eq!(delta_thinking(&json!({})), "");
+
+        // 非数组 → None。
+        assert_eq!(parts_text(&json!("str")), None);
+        assert_eq!(parts_text(&json!(null)), None);
+        // 空数组 → Some(("",""))；null 元素跳过。
+        assert_eq!(parts_text(&json!([])), Some((String::new(), String::new())));
+        assert_eq!(
+            parts_text(&json!([null, {"type": "text", "text": "a"}, null])),
+            Some(("a".to_string(), String::new()))
+        );
+        // 非对象元素立即整体 None（前面的 text 也丢掉）。
+        assert_eq!(
+            parts_text(&json!([{"type": "text", "text": "a"}, "x"])),
+            None
+        );
+        assert_eq!(parts_text(&json!([{"type": "text", "text": "a"}, 5])), None);
+        // thinking 数组内非对象/非字符串 text 跳过；非字符串 thinking / 未知 type / 非字符串 text 忽略。
+        assert_eq!(
+            parts_text(&json!([
+                {"type": "thinking", "thinking": [{"text": "k1"}, {"text": 7}, "str", {"text": "k2"}]},
+                {"type": "thinking", "thinking": 5},
+                {"type": "text", "text": 7},
+                {"type": "image", "text": "no"},
+                {"type": "text", "text": "b"}
+            ])),
+            Some(("b".to_string(), "k1k2".to_string()))
+        );
+
+        // 前导只去空格 / 制表 / CR / LF，尾随保留；NBSP 不是 ASCII 空白不动。
+        assert_eq!(trim_lead_space(" \t\r\nx "), "x ");
+        assert_eq!(trim_lead_space("\u{00a0}x"), "\u{00a0}x");
+        assert_eq!(trim_lead_space(""), "");
+    }
+
+    #[test]
+    fn chat_choice_index_strings_floats_and_bounds() {
+        assert_eq!(chat_choice_index(None), None);
+        let s = |v: &str| chat_choice_index(Some(&json!(v)));
+        let n = |v: Value| chat_choice_index(Some(&v));
+        assert_eq!(s("0"), Some("0".to_string()));
+        assert_eq!(s(" 1 "), Some("1".to_string()));
+        assert_eq!(s("1.0"), Some("1".to_string()));
+        assert_eq!(s("1e2"), Some("100".to_string()));
+        assert_eq!(s("abc"), None);
+        assert_eq!(s("01"), None);
+        assert_eq!(s("true"), None);
+        assert_eq!(s("\"1\""), None);
+        assert_eq!(s("-1"), None);
+        assert_eq!(s("1.5"), None);
+        assert_eq!(s("1e20"), None);
+        assert_eq!(n(json!(0)), Some("0".to_string()));
+        assert_eq!(n(json!(2.0)), Some("2".to_string()));
+        assert_eq!(n(json!(-0.0)), Some("0".to_string()));
+        assert_eq!(n(json!(-1)), None);
+        assert_eq!(n(json!(1.5)), None);
+        assert_eq!(n(json!(1e30)), None);
+        assert_eq!(n(json!(i64::MAX)), Some(i64::MAX.to_string()));
+        assert_eq!(n(json!(u64::MAX)), None);
+        assert_eq!(n(json!(true)), None);
+        assert_eq!(n(json!([0])), None);
+        assert_eq!(n(json!({"0": 0})), None);
+    }
+
+    #[test]
+    fn unwrap_function_response_extract_system_and_own_key_edges() {
+        assert_eq!(
+            unwrap_function_response(&json!({"output": ["a", 1]})),
+            r#"["a",1]"#
+        );
+        assert_eq!(unwrap_function_response(&json!({"error": 7})), "7");
+        assert_eq!(unwrap_function_response(&json!({"output": true})), "true");
+        assert_eq!(unwrap_function_response(&json!({"output": null})), "");
+        assert_eq!(unwrap_function_response(&json!({"error": null})), "");
+        assert_eq!(unwrap_function_response(&json!({})), "{}");
+        assert_eq!(unwrap_function_response(&json!(null)), "");
+        assert_eq!(unwrap_function_response(&json!(5)), "5");
+        assert_eq!(unwrap_function_response(&json!(true)), "true");
+        // 单键但不是 output/error：整对象文本。
+        assert_eq!(unwrap_function_response(&json!({"a": 1})), r#"{"a":1}"#);
+        // 两个键不拆包：文本同时带 output 与 extra。
+        let two = unwrap_function_response(&json!({"output": "x", "extra": 1}));
+        assert!(two.contains("\"output\":\"x\""), "{two}");
+        assert!(two.contains("\"extra\":1"), "{two}");
+
+        assert_eq!(extract_gemini_system(&json!("hi")), Some("hi".to_string()));
+        assert_eq!(extract_gemini_system(&json!("  ")), Some("  ".to_string()));
+        assert_eq!(extract_gemini_system(&json!("")), None);
+        assert_eq!(extract_gemini_system(&json!(["a"])), None);
+        assert_eq!(extract_gemini_system(&json!({"parts": "oops"})), None);
+        assert_eq!(extract_gemini_system(&json!({"contents": []})), None);
+        assert_eq!(extract_gemini_system(&json!(42)), None);
+        // thought 只认布尔 true；字符串 "true" 不算。
+        assert_eq!(
+            extract_gemini_system(&json!({"parts": [
+                {"text": "a"},
+                {"thought": true, "text": "skip"},
+                {"thought": "true", "text": "b"},
+                {"text": 5},
+                {"text": ""},
+                {"text": "c"}
+            ]})),
+            Some("a\n\nb\n\nc".to_string())
+        );
+
+        for k in [
+            "args",
+            "response",
+            "parameters",
+            "parametersJsonSchema",
+            "responseSchema",
+            "responseJsonSchema",
+            "labels",
+        ] {
+            assert!(gemini_own_key(k), "own {k}");
+        }
+        for k in [
+            "Args",
+            "arg",
+            "parametersJSONSchema",
+            "description",
+            "",
+            "responses",
+        ] {
+            assert!(!gemini_own_key(k), "not own {k}");
+        }
+    }
+
+    #[test]
+    fn usage_cache_split_reasoning_and_nested_num_edges() {
+        assert_eq!(usage_nested_num(&json!({"a": {"b": 5}}), "a", "b"), 5);
+        assert_eq!(usage_nested_num(&json!({"a": 5}), "a", "b"), 0);
+        assert_eq!(usage_nested_num(&json!({"a": {"b": -1}}), "a", "b"), 0);
+        assert_eq!(usage_nested_num(&json!({"a": {"b": 5.0}}), "a", "b"), 0);
+        assert_eq!(usage_nested_num(&json!({"a": {"b": "5"}}), "a", "b"), 0);
+        assert_eq!(usage_nested_num(&json!(null), "a", "b"), 0);
+
+        assert_eq!(usage_cache_split(&json!({})), (0, 0, true));
+        assert_eq!(
+            usage_cache_split(&json!({
+                "prompt_tokens_details": {"cached_tokens": 10, "cache_write_tokens": 3},
+                "prompt_tokens": 20
+            })),
+            (10, 3, true)
+        );
+        // details 只有写、没有读：别名循环仍补读；缓存读非零就不看 Anthropic 名字。
+        assert_eq!(
+            usage_cache_split(&json!({
+                "prompt_tokens_details": {"cache_write_tokens": 3},
+                "prompt_cache_hit_tokens": 7
+            })),
+            (7, 3, true)
+        );
+        // 别名优先级：prompt_cache_hit_tokens 为 0 时落到 cached_tokens。
+        assert_eq!(
+            usage_cache_split(&json!({"prompt_cache_hit_tokens": 0, "cached_tokens": 30})),
+            (30, 0, true)
+        );
+        // Anthropic 名字只在读写都为 0 时看；whole 门槛：base >= read + write。
+        assert_eq!(
+            usage_cache_split(&json!({
+                "prompt_tokens": 5,
+                "cache_read_input_tokens": 100,
+                "cache_creation_input_tokens": 20
+            })),
+            (100, 20, false)
+        );
+        assert_eq!(
+            usage_cache_split(&json!({
+                "prompt_tokens": 120,
+                "cache_read_input_tokens": 100,
+                "cache_creation_input_tokens": 20
+            })),
+            (100, 20, true)
+        );
+        assert_eq!(
+            usage_cache_split(&json!({"cache_creation_input_tokens": 5})),
+            (0, 5, false)
+        );
+        assert_eq!(
+            usage_cache_split(&json!({"prompt_tokens": 5})),
+            (0, 0, true)
+        );
+        assert_eq!(
+            usage_cache_split(&json!({
+                "prompt_tokens_details": {"cached_tokens": 10},
+                "cache_read_input_tokens": 100
+            })),
+            (10, 0, true)
+        );
+        // 非法的嵌套读值当 0，别名继续补。
+        assert_eq!(
+            usage_cache_split(&json!({
+                "prompt_tokens_details": {"cached_tokens": 1.5},
+                "num_cached_tokens": 9
+            })),
+            (9, 0, true)
+        );
+
+        assert_eq!(
+            usage_reasoning(&json!({
+                "completion_tokens_details": {"reasoning_tokens": 0},
+                "reasoning_tokens": 4
+            })),
+            4
+        );
+        assert_eq!(
+            usage_reasoning(&json!({
+                "completion_tokens_details": {"reasoning_tokens": 12},
+                "reasoning_tokens": 4
+            })),
+            12
+        );
+        assert_eq!(
+            usage_reasoning(&json!({
+                "completion_tokens_details": {"reasoning_tokens": "5"},
+                "reasoning_tokens": 4
+            })),
+            4
+        );
+        assert_eq!(
+            usage_reasoning(&json!({"completion_tokens_details": {"reasoning_tokens": 2.5}})),
+            0
+        );
+        assert_eq!(usage_reasoning(&json!({})), 0);
+    }
+
+    #[test]
+    fn gemini_call_args_and_synth_id_edges() {
+        assert_eq!(gemini_call_args(&json!({})), "{}");
+        assert_eq!(gemini_call_args(&json!({"args": {}})), "{}");
+        assert_eq!(gemini_call_args(&json!({"args": {"a": 1}})), r#"{"a":1}"#);
+        assert_eq!(
+            gemini_call_args(&json!({"args": null})),
+            r#"{"input":"null"}"#
+        );
+        assert_eq!(
+            gemini_call_args(&json!({"args": "x"})),
+            r#"{"input":"\"x\""}"#
+        );
+        assert_eq!(
+            gemini_call_args(&json!({"args": [1]})),
+            r#"{"input":"[1]"}"#
+        );
+        assert_eq!(gemini_call_args(&json!({"args": 0})), r#"{"input":"0"}"#);
+        assert_eq!(
+            gemini_call_args(&json!({"args": false})),
+            r#"{"input":"false"}"#
+        );
+
+        // 空历史：从 call_g_1 起。
+        let mut fresh = GeminiSynthId::new(&[]);
+        assert_eq!(fresh.next(), "call_g_1");
+        assert_eq!(fresh.next(), "call_g_2");
+
+        // 显式 id 从 camel 与 snake 两种 functionCall / functionResponse 形状里收集；
+        // 空串 / 非字符串 / 缺 id 不算；非数组 parts 不算。
+        let contents = vec![
+            json!({"parts": [
+                {"functionCall": {"id": "call_g_1"}},
+                {"functionResponse": {"id": "call_g_3"}},
+                {"functionCall": {"id": ""}},
+                {"functionCall": {"id": 5}},
+                {"functionCall": {"name": "f"}}
+            ]}),
+            json!({"parts": [
+                {"function_call": {"id": "call_g_2"}},
+                {"function_response": {"id": "call_g_5"}}
+            ]}),
+            json!({"parts": "oops"}),
+            json!({"role": "user"}),
+        ];
+        let mut synth = GeminiSynthId::new(&contents);
+        assert_eq!(synth.next(), "call_g_4");
+        assert_eq!(synth.next(), "call_g_6");
+    }
 }
