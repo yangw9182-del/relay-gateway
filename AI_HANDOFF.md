@@ -55338,6 +55338,100 @@ if let Some(desc) = d.get("description") {
 3. **上游巡查**：上游 yetone/magpie 近期提交未触及 `parseGemini` 分段逻辑；本轮未发现需要移植的新上游行为。
 4. **接续候选**：(a) `gemini.rs` `GeminiStreamEncoder` 的 `marked_thought` / `text_as` 跨块 hold 剩余边界；(b) `responses.rs` `response_from_chat` / `ResponsesStreamEncoder` 剩余分支；(c) `chat.rs` `object_roots` / `schema_branch` / `nested_union` 剩余边界（如 `schema_branch` 的 `$ref` 指向 `$defs` 内非对象时的 None 已有、`object_root_in` 直测 9/10 层深度与 allOf `or_insert` 属性不覆盖）；(d) `sse.rs` / `completions.rs` 若还有未锁分支可再补；(e) 巡查上游 yetone/magpie 新提交。
 
+### 4.391 responses.rs 三个纯测试：response_from_chat 显式 null 顶层字段与非数组 tool_calls/空数组落点、responses_error_too_long 剩余 PACE/LONG 词表条目与大小写/子串边界、tool_calls 数组非对象元素与空串 id/arguments 保留
+
+#### 4.391.1 本轮范围与依据
+
+`responses.rs`（改前 304702 B / 7105 换行 / 0 CR，118 个既有 `#[test]`，blob `566ac381…`；生产 L1–1899，`mod tests` 从 L1901 起）是 OpenAI Responses API 与 Chat Completions 的双向转换层。本轮聚焦其中两个纯函数：
+
+- **`response_from_chat`（L1097–1155，§4.304 起带 reasoning 项）**：`first_choice(val)?` → 取 `choice.message`（缺失返回 `None`）；`text = msg.get("content").map(text_of).unwrap_or_default()`；`think = thinking_of(msg)` 非空则在最前 push `{"type":"reasoning","id":make_id("rs","resp"),"status":"completed","summary":[{"type":"summary_text","text":think}]}`；`if !text.is_empty() || msg.get("tool_calls").is_none()` 才 push `{"type":"message","id":make_id("msg","resp"),"role":"assistant","status":"completed","content":[text_part(&text)]}`（`text_part` L1092：`{"type":"output_text","text":text,"annotations":[]}`）；若 `msg.get("tool_calls")` 是 `Value::Array(tcs)` 则逐个 push `{"type":"function_call","id":cid,"call_id":cid,"name":name,"arguments":args,"status":"completed"}`，其中 `cid = tc["id"].as_str() 或 "call_1"`、`name = tc["function"]["name"].as_str() 或 ""`、`args = tc["function"]["arguments"].as_str() 或 "{}"`；顶层输出 `id` 取 `val.get("id").cloned()` 缺省 `make_id("resp","r")`、`created_at` 取 `val.get("created").cloned()` 缺省 `0`、`model` 取 `val.get("model").cloned()` 缺省 `""`、`usage` 取 `val.get("usage").cloned()` 缺省 `{}`、`object:"response"`、`status:"completed"`。§4.305 的 `response_from_chat_tool_calls_and_field_fallbacks`（L5550–5637）已覆盖：有 tool_calls 且文本为空不出 message；`id` 数字/`function` 非对象/`name` 与 `arguments` 非串的回落；文本与 tool_calls 并存时 message 在前；空数组 / null / 字符串 / 对象 `tool_calls` 且 content 为空串时 `output:[]`；content 数组与数字 content 经 `text_of`；缺 choices / 空 choices / 缺 message / 非对象 choice 返回 `None`。§4.304 的 `response_from_chat_thinking_precedence_and_delta_thinking_edges`（L5640–5733）已覆盖 reasoning 优先级与 `delta_thinking`。
+
+  本轮补锁的未覆盖边界：**(a) 顶层字段显式为 `null`（`"id": null` / `"created": null` / `"model": null` / `"usage": null`）时 `val.get(...).cloned()` 是 `Some(Null)`，原样透传 `null` 而不是走缺省值；非字符串非 null 的 `id:""` / `created:"2000"` / `model:{"name":"m"}` / `usage:[1,2]` 同样原样透传。** **(b) `tool_calls` 是非数组对象 / 布尔 / 数字时：`is_none()` 为假不补 message，`if let Some(Value::Array(..))` 不进入不产 function_call，文本非空时只产一条 message。** **(c) 文本为空（content `null` 或缺 content）且 `tool_calls` 为空数组 `[]`：`!text.is_empty() || tool_calls.is_none()` 为假，不产 message，也不产 function_call，`output:[]`，但 `id/created_at/model/usage` 仍照常补齐。** **(d) 缺 content 但 `tool_calls` 数组里 arguments 为空串时保留 `""`（不是 `"{}"`）。**
+
+- **`responses_error_too_long(status, msg)`（L1214–1391，§4.332 引入）**：`!(400..500).contains(&status) || status == 429` 直接 `false`；`m = msg.to_lowercase()`；含 `max_tokens` / `max_output_tokens` / `max_completion_tokens` 直接 `false`；20 条 `PACE` 词表（`rate limit`、`rate_limit`、`rate-limit`、`ratelimit`、`per minute`、`per hour`、`per day`、`please wait`、`try again later`、`throttl`、`速率`、`频繁`、`频率`、`限流`、`并发`、`稍后`、`每秒`、`每分钟`、`每小时`、`每天`、`每日`）任一 `contains` 直接 `false`；按非 ASCII 字母数字分词后有整词 `tpm` / `tpd` 直接 `false`；34 条 `LONG` 词表任一 `contains` 直接 `true`；再依次判 3 条复合规则（`input token count` + `exceeds the maximum`；`input token limit is ` + `(inferhub.`；`prompt token count of ` + `exceeds the limit`）、含 `input token` 时的 12 个 limit 短语、`prompt length` + `input length` + 程度词、5 个动词（`exceeds` / `exceed` / `exceeded` / `over` / `beyond`）循环找后续可选修饰 `" the"` / `" model's"` / `" models"` / `" model"` / `" maximum"`（按序各剥一次）后 `starts_with(" context")`、以及中文规则（`上下文` + `超`/`过长`；8 个主语 + `太长`/`过长`/`超长`；`字数太多`/`字数过多`；主语 + `超` + 4 个量词；`输入`/`提示词`/`prompt` + `超过`/`超出` + 4 个量词）。§4.332 的 `responses_error_too_long_status_guards_tpm_and_chinese_edges`（L5843–6119）、`responses_error_too_long_verb_context_prefix_edges`（L6122–6178）、§4.332 的 `responses_error_overloaded_wording_and_code_priority_edges`（L6181–6280）已覆盖大部分词表，但逐条比对生产词表后仍有未在测试文本里出现过的条目：**PACE 里的 `频繁`、`每小时`、`每日`**，以及 **LONG 里的 `context_window_exceeded`、`context length exceeded`、`context limit exceeded`、`context window exceeded`、`context window is exceeded`**。
+
+  本轮补锁：**(a) 这三条 PACE 词与一条真实中文组合句（`请求频繁，prompt too long`）即使同时含 LONG 词组也一票否决（PACE 检查先于 LONG）。** **(b) 这五条 LONG 词组直接命中。** **(c) 小写合并：全大写/混合大小写的 LONG 词组与动词前缀（`CONTEXT_WINDOW_EXCEEDED`、`Context Length Exceeded`、`PROMPT IS TOO LONG`、`EXCEEDS CONTEXT`、`BEYOND THE CONTEXT`）均命中。** **(d) 子串匹配精确边界：下划线/连字符/多一个 `_` 的分隔不命中空格短语（`context_length exceeded`、`context-window-exceeded`、`prompt_is_too_long`、`context lengths exceeded`）；`context window exceeded` 后接字母仍命中（`context window exceededx`）；只含单词不构成短语不命中（`context window`、`context length`、`window exceeded`、`limit exceeded`）。**
+
+本轮**只加 3 个纯测试**锁定这些既有边界（首跑即过，`responses.rs` 生产代码 L1–1899 一行不改），无相关输入逐字节等价旧路径。
+
+#### 4.391.2 规则表
+
+**测试 1：`response_from_chat_output_item_shape_and_null_field_edges`（L7109–7207）**
+
+| 输入（顶层 / message） | 输出 `response_from_chat` |
+|---|---|
+| `id:null`、`created:null`、`model:null`、`usage:null`、`message.content:"ok"` | 顶层四键原样为 `null`；`output` 一条 `message`（`id` 为 `msg_` 前缀，`content:[{"type":"output_text","text":"ok","annotations":[]}]`）；`object:"response"`、`status:"completed"` |
+| `id:""`、`created:"2000"`、`model:{"name":"m"}`、`usage:[1,2]`、`content:"ok"` | 顶层四键原样透传（空串 / 字符串 / 对象 / 数组） |
+| `content:"hi"`、`tool_calls` 分别为 `{"0":{"id":"c"}}` / `true` / `7` / `0` | 每种都只产一条 `message`（text `"hi"`），无 `function_call` |
+| `id:"keep"`、`created:9`、`model:"m"`、`usage:{"k":1}`、`content:null`、`tool_calls` 分别为 `[]` / `{}` / `null` / `"x"` | 顶层字段补齐，`output:[]`（无 message 也无 function_call） |
+| 缺 `content`、`tool_calls:[{"id":"c1","function":{"name":"f","arguments":""}}]` | 只一条 `function_call`：`id/call_id:"c1"`、`name:"f"`、`arguments:""`、`status:"completed"` |
+
+**测试 2：`responses_error_too_long_remaining_wordlist_entries_and_guards`（L7210–7246）**
+
+| 输入（status=400） | 结果与理由 |
+|---|---|
+| `频繁 context_length_exceeded` / `每小时 prompt is too long` / `每日 context window full` / `请求频繁，prompt too long` | `false`（PACE 词优先于 LONG 词组） |
+| `context_window_exceeded` / `context length exceeded` / `context limit exceeded` / `context window exceeded` / `context window is exceeded` | `true`（LONG 词表条目） |
+| `CONTEXT_WINDOW_EXCEEDED` / `Context Length Exceeded` / `PROMPT IS TOO LONG` / `EXCEEDS CONTEXT` / `BEYOND THE CONTEXT` | `true`（先 `to_lowercase`） |
+| `context_length exceeded` / `context-window-exceeded` / `prompt_is_too_long` / `context lengths exceeded` | `false`（分隔符/复数不命中） |
+| `context window exceededx` | `true`（`contains` 子串命中，无后缀边界） |
+| `context window` / `context length` / `window exceeded` / `limit exceeded` | `false`（单词不构成短语） |
+
+**测试 3：`response_from_chat_tool_call_array_gate_and_field_values`（L7249–7330）**
+
+| 输入（`tool_calls` 数组元素） | 输出 `function_call` 项 |
+|---|---|
+| `7` / `"junk"` / `null` / `[]`（`content:""`） | 每个都是 `id/call_id:"call_1"`、`name:""`、`arguments:"{}"` |
+| `{"id":"ok"}`（缺 `function`） | `id/call_id:"ok"`、`name:""`、`arguments:"{}"` |
+| `{"id":"","function":{"name":"","arguments":""}}`、`{"id":"c2","function":{"name":"n","arguments":"  "}}` | `id` 空串保留为 `""`（`call_id` 同）、`name:""`、`arguments:""`；第二项 `arguments:"  "` 原样保留（不 trim、不换 `"{}"`） |
+| `{"id":"a","function":{"name":null,"arguments":null}}`、`{"id":"b","function":{"name":"keep","arguments":false}}`、`{"id":"c","function":{"name":"keep2","arguments":["x"]}}` | `name`/`arguments` 非字符串回落 `""` / `"{}"`；`name` 为串则保留 `"keep"` / `"keep2"` |
+| `content` 为混合数组 `[{"type":"text","text":"hello"},{"type":"image_url","text":"x"}]`、`reasoning_content:"think"`、`tool_calls:[7,{"id":"k","function":{"name":"f","arguments":"{}"}}]` | `output` 四项顺序：`reasoning`（summary text `"think"`）→ `message`（text `"hello"`）→ `function_call`（`call_1`）→ `function_call`（`k`） |
+
+既有 118 个测试不改仍过；gw-protocol 766 → **769 passed**（responses::tests:: 118 → 121）。
+
+#### 4.391.3 契约与逐字节等价范围
+
+- **生产代码零改动**：只在 `mod tests` 末尾（旧末 `}` L7105）追加 §4.391 注释（L7106）+ 3 个 `#[test]`（L7108–7330）；`responses.rs` L1–7105（全部生产代码与既有测试）与 v0.2.287 / §4.390 发布态逐字节一致。
+- **只锁定既有行为**：`add_4391_responses.py` 自检（无 `\r`、以 `\n}\n` 结尾、不含 `§4.391`、`fn response_from_chat(` / `fn responses_error_too_long(` 各唯一、三个新测试名不存在）通过；`rustfmt` 后 `responses::tests::` **121 passed**（118 + 3）首跑即过，未改任何断言。
+- **既有测试不重叠**：§4.305 的 `response_from_chat_tool_calls_and_field_fallbacks` 只断言了缺省字段（无 id/created/model/usage 时回退 `resp_` 前缀 / `0` / `""` / `{}`），未断言显式 `null` 与非字符串非 null 原样透传；它对非数组 `tool_calls` 只测了 `content:""` 的空输出，未测文本非空时仍产 message；对空数组 `tool_calls` 也只测了 `content:""`，未测顶层字段补齐。测试 2 补齐的 3 个 PACE 词与 5 个 LONG 词组通过逐条比对生产 L1225–1294 与既有测试源码确认此前未出现。测试 3 的数组内非对象元素、空串 id/arguments（含纯空白 `"  "`）与 reasoning/message/tool 混合顺序为此前未锁。
+
+#### 4.391.4 与上游的差异 / 说明
+
+- **顶层字段用 `get(...).cloned().unwrap_or(...)` 而非 `as_str`**：L1147–1153 直接克隆 `id` / `created` / `model` / `usage` 的任意 JSON 值，所以显式 `null` 不会回落缺省值（与 `unwrap_or_else` / `unwrap_or` 只在键缺失时生效一致）；`id:""`、`created:"2000"`、`model` 对象、`usage` 数组都原样写出。测试 1 第 1、2 例固化。日后若改为 `as_str` 类型收紧需同步改这两个断言。
+- **`tool_calls` 门控的两处判断独立**：L1115 `msg.get("tool_calls").is_none()` 只决定是否补 message（有键且非字符串 text 为空时就不补，无论值是不是数组）；L1124 `if let Some(Value::Array(tcs))` 只决定是否产 function_call（非数组不产）。所以 `tool_calls:{}`/`true`/`7`/`0` 配非空文本 → 一条 message；配空文本 → `output:[]`。测试 1 第 3、4 例固化。
+- **`Value::get` 对非对象返回 `None`**：`tc.get("id")`、`tc.get("function")`、`f.get("name")`、`f.get("arguments")` 在 `tc` 不是对象或 `function` 不是对象时都是 `None`，统一走 `unwrap_or("call_1")` / `""` / `"{}"`；没有按 `tc.get("type") == "function"` 过滤，因此非对象元素和 `{"id":"ok"}` 这种缺 `function` 的对象都会产出一条 `function_call`。测试 3 第 1 例固化。
+- **空串与纯空白不回落**：`and_then(Value::as_str)` 对 `""` 返回 `Some("")`，所以 `id:""` 保留空串（不会变成 `"call_1"`），`arguments:""` / `"  "` 保留原样（不会变成 `"{}"`，也不 trim）。测试 1 第 5 例、测试 3 第 2 例固化。
+- **`responses_error_too_long` 的判定顺序**：状态门槛 → `max_*_tokens` → `PACE` → `tpm`/`tpd` → `LONG` → 复合规则 → 动词前缀 → 中文。`PACE` 在 `LONG` 之前，所以同时含 `频繁` / `每小时` / `每日` 与 `prompt is too long` 的句子返回 `false`；`m` 先 `to_lowercase()`，全大写英文照样命中；词表全部用 `contains` 子串匹配，因此 `context window exceededx` 也命中，而下划线/连字符写法不命中带空格的短语。测试 2 固化。
+- **未移植**：无新增（本轮纯测试）。
+
+#### 4.391.5 新增测试（3 个，`mod tests` 末尾 L7106–7330，末 `}` L7331）
+
+| 测试（L） | 覆盖 |
+|---|---|
+| `response_from_chat_output_item_shape_and_null_field_edges`（L7109–7207） | 顶层 `id/created/model/usage` 显式 null 原样透传；非字符串非 null 值透传；`tool_calls` 对象/布尔/数字配非空文本 → 仅 message；`content:null` 配 `[]`/`{}`/`null`/`"x"` → `output:[]` 且顶层补齐；缺 content + 单工具调用 arguments `""` → 仅 function_call |
+| `responses_error_too_long_remaining_wordlist_entries_and_guards`（L7210–7246） | PACE `频繁`/`每小时`/`每日` 否决 LONG 词组（含中文组合句）；LONG `context_window_exceeded` 等 5 条命中；全大写/混合大小写命中；下划线/连字符/复数不命中；后缀字母仍命中；单词不命中 |
+| `response_from_chat_tool_call_array_gate_and_field_values`（L7249–7330） | `tool_calls` 数组非对象元素（7/"junk"/null/[]）回落 `call_1`/`""`/`"{}"`；缺 function 仅 id → name `""` args `"{}"`；空串 id/name/arguments 与纯空白 arguments 保留；function 字段 null/false/数组回落；reasoning → message → function_call 混合顺序 |
+
+既有测试全部不改仍过；gw-protocol 766 → **769 passed**（responses::tests:: 118 → 121）。
+
+#### 4.391.6 变更文件、门禁与提交
+
+- `crates/gw-protocol/src/responses.rs`：§4.391 前 304702 B / 7105 换行 / 0 CR blob `566ac381f4fab263483d10d6cc6109f7611753cd` → **315247 B / 7331 换行（split 7332 末空串）/ 0 CR**，blob `6ebc04ba2365aab7b24f46bae7773fba9a81b5b3`。
+- 改动：仅 `mod tests` 末尾（§4.391 注释 L7106、`#[test]` L7108 / fn L7109–7207 测试 1、`#[test]` L7209 / fn L7210–7246 测试 2、`#[test]` L7248 / fn L7249–7330 测试 3、末 `}` L7331）；生产代码 L1–1899 与既有 118 个测试 L1901–7105 零改动。
+- 提交：`test(responses): pin response_from_chat null fields and too_long wordlist edges (§4.391)`，父 `ec92948f1ef36b79d8e2b9e089dbbdb614bacdc7`（bump 0.2.287），commit `8e2822f4d10f79e4235a5511a92e53e666631134`，tree `c94d0204926285f56ae868d9247dc609d7594558`。
+- 门禁（`CARGO_INCREMENTAL=0`）：`rustfmt --edition 2021 crates/gw-protocol/src/responses.rs` RC=0；`rustfmt --check` RC=0；`cargo test -p gw-protocol responses::tests::` 121 passed；`cargo test -p gw-protocol` **769 passed**（766 + 3）RC=0；`cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-api 99 / gw-cli 4 / gw-core 34 / relay_gateway 0 / gw-protocol 769 / gw-runtime 146 / Doc-tests 0）；`cargo clippy -p gw-protocol --all-targets` RC=0（5 条既有 warning 全在 `chat.rs` L1648 / L1868 / L3737 / L3773 / L3815，本轮新增零条）。
+
+#### 4.391.7 行号对照（`responses.rs` §4.391 后：315247 B / 7331 换行 / 0 CR）
+
+- 生产（未动）：`file_media_type` L15 … `request_to_chat` L622–1091；`text_part` L1092；**`response_from_chat` L1097–1155**；`delta_thinking` L1159；`RspToolAcc` L1171；`stream_error_vendor_code` L1184；`responses_error_overloaded` L1206；**`responses_error_too_long` L1214–1391**；`responses_error_code` L1397；`ResponsesStreamEncoder` L1412–1899；L1901 `#[cfg(test)]`；L1902 `mod tests`；L1904–7105 既有 118 个测试（`response_from_chat_tool_calls_and_field_fallbacks` L5549–5637；`response_from_chat_thinking_precedence_and_delta_thinking_edges` L5639–5733；`responses_error_too_long_status_guards_tpm_and_chinese_edges` L5842–6119；`responses_error_too_long_verb_context_prefix_edges` L6121–6178；`responses_error_overloaded_wording_and_code_priority_edges` L6180–6280；§4.384 流式测试 L6282–6676；§4.385 `request_to_chat` 测试 L6677–7105）；**§4.391 注释 L7106、测试 1 L7108–7207、测试 2 L7209–7246、测试 3 L7248–7330、末 `}` L7331**。
+
+#### 4.391.8 已知取舍与接续
+
+1. **纯测试、零生产改动**：3 个测试首跑即过；未改生产一行，未改任何断言。
+2. **易误读行为被固化**：`response_from_chat` 对顶层 `id/created/model/usage` 是「键存在就克隆」而非类型校验——显式 `null` 与任意 JSON 类型都会原样出现在 Responses 响应的对应键上；`tool_calls` 的存在性（`is_none()`）与数组性（`Value::Array`）分两处独立判断；数组元素不做对象/类型过滤，空串 `id` 与空串/空白 `arguments` 不会回落缺省值；`responses_error_too_long` 的 `PACE` 否决先于 `LONG` 命中、全词表 `contains` 子串匹配、先 `to_lowercase`。日后若收紧实现需同步改这些测试。
+3. **上游巡查**：上游 yetone/magpie 近期提交未触及 `responsesCodeFor` / `tooLong` 判定；本轮未发现需要移植的新上游行为。
+4. **接续候选**：(a) `responses.rs` `ResponsesStreamEncoder`（§4.384 已覆盖身份切换/空数组/多调用，仍有 `finish()` 在仅 thinking 或未 created 时、`on_event` 非对象 delta、usage 额外字段等边角可查）；(b) `gemini.rs` `GeminiStreamEncoder` 的 `marked_thought` / `text_as` 跨块 hold 剩余边界；(c) `chat.rs` `object_roots` / `schema_branch` / `nested_union` 直测剩余边界；(d) 巡查上游 yetone/magpie 新提交。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
