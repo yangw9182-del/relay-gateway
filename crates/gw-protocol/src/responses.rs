@@ -4746,4 +4746,380 @@ mod tests {
         assert_eq!(responses_error_code(500, "boom"), "server_error");
         assert_eq!(responses_error_code(400, "bad"), "server_error");
     }
+
+    // ---- §4.368：request_to_chat 的 instructions / 顶层直透字段 / 回退链 / stream 取值细边界 ----
+
+    #[test]
+    fn instructions_string_array_other_and_null_shapes_for_responses() {
+        let with_instructions = |inst: Value| -> Value {
+            let req = json!({"model": "gpt-5", "instructions": inst, "input": "hi"});
+            let (chat, _) = request_to_chat(&req).unwrap();
+            chat["messages"].clone()
+        };
+        // 守卫没命中的字符串 / 空数组会落到下面 `Some(other)` 兜底臂：整个值按 JSON
+        // 文本写出（带引号与转义、数组写成 "[]"），于是仍然生成 system 消息。
+        assert_eq!(
+            with_instructions(json!("  \t ")),
+            json!([
+                {"role": "system", "content": "\"  \\t \""},
+                {"role": "user", "content": "hi"}
+            ])
+        );
+        assert_eq!(
+            with_instructions(json!("")),
+            json!([
+                {"role": "system", "content": "\"\""},
+                {"role": "user", "content": "hi"}
+            ])
+        );
+        assert_eq!(
+            with_instructions(json!([])),
+            json!([
+                {"role": "system", "content": "[]"},
+                {"role": "user", "content": "hi"}
+            ])
+        );
+        // null 被兜底臂的 !is_null 挡住：不生成 system 消息。
+        assert_eq!(
+            with_instructions(json!(null)),
+            json!([{"role": "user", "content": "hi"}])
+        );
+        // 非空数组但拼出来全是空白（或没有可读文字）：第二臂命中后不生成。
+        assert_eq!(
+            with_instructions(json!([7, null, {"text": 5}])),
+            json!([{"role": "user", "content": "hi"}])
+        );
+        // 字符串原样保留（不 trim）。
+        assert_eq!(
+            with_instructions(json!(" be brief ")),
+            json!([
+                {"role": "system", "content": " be brief "},
+                {"role": "user", "content": "hi"}
+            ])
+        );
+        // 数组：每项先读 text，再读 content，再退到自身字符串；text 键存在但不是字符串时
+        // 这条整体跳过（不再看 content），其它非字符串项也跳过；join 用单个换行。
+        assert_eq!(
+            with_instructions(json!([
+                "a",
+                {"text": "b"},
+                {"content": "c"},
+                {"text": 5, "content": "d"},
+                {"text": 7},
+                7,
+                null,
+                {"content": 9}
+            ])),
+            json!([
+                {"role": "system", "content": "a\nb\nc"},
+                {"role": "user", "content": "hi"}
+            ])
+        );
+        // 数组拼出来全是空白：不生成。
+        assert_eq!(
+            with_instructions(json!(["  ", "\t", {"text": " "}])),
+            json!([{"role": "user", "content": "hi"}])
+        );
+        // 其它非 null 值：to_string 后非空白就当 system 内容。
+        assert_eq!(
+            with_instructions(json!(7)),
+            json!([
+                {"role": "system", "content": "7"},
+                {"role": "user", "content": "hi"}
+            ])
+        );
+        assert_eq!(
+            with_instructions(json!({"a": 1})),
+            json!([
+                {"role": "system", "content": "{\"a\":1}"},
+                {"role": "user", "content": "hi"}
+            ])
+        );
+        assert_eq!(
+            with_instructions(json!(true)),
+            json!([
+                {"role": "system", "content": "true"},
+                {"role": "user", "content": "hi"}
+            ])
+        );
+        // 缺 instructions 键：没有 system 消息。
+        let (chat, _) = request_to_chat(&json!({"model": "gpt-5", "input": "hi"})).unwrap();
+        assert_eq!(chat["messages"], json!([{"role": "user", "content": "hi"}]));
+    }
+
+    #[test]
+    fn top_level_passthrough_fields_and_max_tokens_precedence() {
+        let req = json!({
+            "model": "gpt-5",
+            "input": "hi",
+            "prompt_cache_key": "pk",
+            "temperature": 0.5,
+            "top_p": 0.9,
+            "presence_penalty": 0.1,
+            "frequency_penalty": 0.2,
+            "seed": 42,
+            "user": "u1",
+            "stop": ["a", "b"],
+            "max_output_tokens": 99,
+            "max_tokens": 50,
+            "parallel_tool_calls": true,
+            "tool_choice": "auto",
+            "unknown_field": "drop me"
+        });
+        let (chat, was_stream) = request_to_chat(&req).unwrap();
+        assert!(!was_stream);
+        for (k, v) in [
+            ("prompt_cache_key", json!("pk")),
+            ("temperature", json!(0.5)),
+            ("top_p", json!(0.9)),
+            ("presence_penalty", json!(0.1)),
+            ("frequency_penalty", json!(0.2)),
+            ("seed", json!(42)),
+            ("user", json!("u1")),
+            ("stop", json!(["a", "b"])),
+            ("max_tokens", json!(99)),
+        ] {
+            assert_eq!(chat[k], v, "field {k}");
+        }
+        // 没有工具时 parallel_tool_calls / tool_choice 不写出；未知字段也不透传。
+        assert!(chat.get("parallel_tool_calls").is_none());
+        assert!(chat.get("tool_choice").is_none());
+        assert!(chat.get("unknown_field").is_none());
+        assert!(chat.get("max_output_tokens").is_none());
+        assert_eq!(chat["stream"], json!(false));
+
+        // 只有 max_tokens 时也搬到 max_tokens。
+        let (only_old, _) = request_to_chat(&json!({"input": "hi", "max_tokens": 50})).unwrap();
+        assert_eq!(only_old["max_tokens"], json!(50));
+        // max_output_tokens 存在但为 null：仍先取它，max_tokens 不回落。
+        let (null_new, _) =
+            request_to_chat(&json!({"input": "hi", "max_output_tokens": null, "max_tokens": 50}))
+                .unwrap();
+        assert!(null_new.as_object().unwrap().contains_key("max_tokens"));
+        assert_eq!(null_new["max_tokens"], Value::Null);
+        // 两者都没有：没有 max_tokens 键。
+        let (none, _) = request_to_chat(&json!({"input": "hi"})).unwrap();
+        assert!(none.get("max_tokens").is_none());
+
+        // 存在即 clone：null 也照抄。
+        let (nulls, _) = request_to_chat(&json!({
+            "input": "hi",
+            "temperature": null,
+            "top_p": null,
+            "stop": null,
+            "user": null
+        }))
+        .unwrap();
+        for k in ["temperature", "top_p", "stop", "user"] {
+            assert!(nulls.as_object().unwrap().contains_key(k), "missing {k}");
+            assert_eq!(nulls[k], Value::Null, "field {k}");
+        }
+        assert!(nulls.get("prompt_cache_key").is_none());
+        assert!(nulls.get("seed").is_none());
+    }
+
+    #[test]
+    fn input_non_string_non_array_and_item_fallback_shapes() {
+        // input 不是字符串也不是数组（或缺失）：一条消息都没有。
+        for req in [
+            json!({"model": "gpt-5"}),
+            json!({"model": "gpt-5", "input": null}),
+            json!({"model": "gpt-5", "input": 7}),
+            json!({"model": "gpt-5", "input": {"role": "user", "content": "x"}}),
+            json!({"model": "gpt-5", "input": true}),
+        ] {
+            let (chat, _) = request_to_chat(&req).unwrap();
+            assert_eq!(chat["messages"], json!([]), "for {req}");
+        }
+        // 空字符串照样是一条空 content 的 user 消息。
+        let (empty, _) = request_to_chat(&json!({"input": ""})).unwrap();
+        assert_eq!(empty["messages"], json!([{"role": "user", "content": ""}]));
+        // 数组里的非对象项：字符串变成 user 消息，数字 / 布尔 / null 跳过。
+        let (mixed, _) = request_to_chat(&json!({"input": [
+            7,
+            "plain",
+            true,
+            null,
+            {"role": "user", "content": "x"},
+            ["nested"]
+        ]}))
+        .unwrap();
+        assert_eq!(
+            mixed["messages"],
+            json!([
+                {"role": "user", "content": "plain"},
+                {"role": "user", "content": "x"}
+            ])
+        );
+    }
+
+    #[test]
+    fn call_output_and_call_identifier_fallback_chains() {
+        // function_call：call_id 缺失回落 id；两者都缺（或 call_id 不是字符串）→ call_1；
+        // name / arguments 非字符串或缺失时回落 "" / "{}"。
+        let (chat, _) = request_to_chat(&json!({"input": [
+            {"type": "function_call", "id": "fc_1", "name": "lookup"},
+            {"type": "function_call", "call_id": 7, "id": "fc_ignored", "name": 5, "arguments": 7},
+            {"type": "function_call"}
+        ]}))
+        .unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0]["tool_calls"][0]["id"], json!("fc_1"));
+        assert_eq!(
+            msgs[0]["tool_calls"][0]["function"]["arguments"],
+            json!("{}")
+        );
+        assert_eq!(msgs[0]["content"], Value::Null);
+        assert_eq!(msgs[1]["tool_calls"][0]["id"], json!("call_1"));
+        assert_eq!(msgs[1]["tool_calls"][0]["function"]["name"], json!(""));
+        assert_eq!(
+            msgs[1]["tool_calls"][0]["function"]["arguments"],
+            json!("{}")
+        );
+        assert_eq!(msgs[2]["tool_calls"][0]["id"], json!("call_1"));
+        assert_eq!(msgs[2]["tool_calls"][0]["function"]["name"], json!(""));
+
+        // custom_tool_call：input 缺失 → {"input":""}；call_id 回退链同上。
+        let (cc, _) = request_to_chat(&json!({"input": [
+            {"type": "custom_tool_call", "id": "ct_1", "name": "apply_patch"},
+            {"type": "custom_tool_call", "call_id": 9, "id": "ct_ignored", "name": 5, "input": 5}
+        ]}))
+        .unwrap();
+        let cmsgs = cc["messages"].as_array().unwrap();
+        assert_eq!(cmsgs[0]["tool_calls"][0]["id"], json!("ct_1"));
+        assert_eq!(
+            cmsgs[0]["tool_calls"][0]["function"]["name"],
+            json!("apply_patch")
+        );
+        assert_eq!(
+            cmsgs[0]["tool_calls"][0]["function"]["arguments"],
+            json!("{\"input\":\"\"}")
+        );
+        assert_eq!(cmsgs[1]["tool_calls"][0]["id"], json!("call_1"));
+        assert_eq!(cmsgs[1]["tool_calls"][0]["function"]["name"], json!(""));
+        assert_eq!(
+            cmsgs[1]["tool_calls"][0]["function"]["arguments"],
+            json!("{\"input\":\"\"}")
+        );
+
+        // tool_search_call：arguments 缺失 → "{}"，非字符串 → to_string；id 回退链同上。
+        let (ts, _) = request_to_chat(&json!({"input": [
+            {"type": "tool_search_call", "id": "ts_1"},
+            {"type": "tool_search_call", "arguments": 7},
+            {"type": "tool_search_call", "arguments": null},
+            {"type": "tool_search_call", "arguments": "raw"}
+        ]}))
+        .unwrap();
+        let tmsgs = ts["messages"].as_array().unwrap();
+        assert_eq!(tmsgs[0]["tool_calls"][0]["id"], json!("ts_1"));
+        assert_eq!(
+            tmsgs[0]["tool_calls"][0]["function"]["name"],
+            json!("tool_search")
+        );
+        assert_eq!(
+            tmsgs[0]["tool_calls"][0]["function"]["arguments"],
+            json!("{}")
+        );
+        assert_eq!(tmsgs[1]["tool_calls"][0]["id"], json!("call_1"));
+        assert_eq!(
+            tmsgs[1]["tool_calls"][0]["function"]["arguments"],
+            json!("7")
+        );
+        assert_eq!(
+            tmsgs[2]["tool_calls"][0]["function"]["arguments"],
+            json!("null")
+        );
+        assert_eq!(
+            tmsgs[3]["tool_calls"][0]["function"]["arguments"],
+            json!("raw")
+        );
+
+        // 结果项：call_id 缺失（或非字符串）→ ""，不回落 id；output 缺失 → ""，
+        // 字符串原样，其它（含 null / 数字 / 对象 / 数组）→ to_string。
+        let (out, _) = request_to_chat(&json!({"input": [
+            {"type": "function_call_output", "output": "ok"},
+            {"type": "function_call_output", "call_id": "c1"},
+            {"type": "function_call_output", "call_id": "c2", "output": 7},
+            {"type": "function_call_output", "call_id": "c3", "output": null},
+            {"type": "function_call_output", "call_id": "c4", "output": {"a": 1}},
+            {"type": "function_call_output", "id": "ignored_id", "call_id": 5, "output": [1, 2]},
+            {"type": "custom_tool_call_output", "output": "done"},
+            {"type": "custom_tool_call_output", "call_id": "c5", "output": 7},
+            {"type": "custom_tool_call_output", "call_id": "c6", "output": null},
+            {"type": "custom_tool_call_output", "call_id": "c7"}
+        ]}))
+        .unwrap();
+        let omsgs = out["messages"].as_array().unwrap();
+        let got: Vec<(Value, Value)> = omsgs
+            .iter()
+            .map(|m| (m["tool_call_id"].clone(), m["content"].clone()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (json!(""), json!("ok")),
+                (json!("c1"), json!("")),
+                (json!("c2"), json!("7")),
+                (json!("c3"), json!("null")),
+                (json!("c4"), json!("{\"a\":1}")),
+                (json!(""), json!("[1,2]")),
+                (json!(""), json!("done")),
+                (json!("c5"), json!("7")),
+                (json!("c6"), json!("null")),
+                (json!("c7"), json!("")),
+            ]
+        );
+    }
+
+    #[test]
+    fn additional_tools_non_array_stream_flag_and_model_edges() {
+        // additional_tools 的 tools 不是数组（字符串 / 对象 / 缺失）：什么都不加。
+        let (chat, _) = request_to_chat(&json!({
+            "model": "gpt-5",
+            "input": [
+                {"type": "additional_tools", "tools": "oops"},
+                {"type": "additional_tools", "tools": {"name": "x"}},
+                {"type": "additional_tools"}
+            ]
+        }))
+        .unwrap();
+        assert!(chat.get("tools").is_none());
+        assert_eq!(chat["messages"], json!([]));
+        // 数组时有工具照常并进去。
+        let (with_tools, _) = request_to_chat(&json!({
+            "model": "gpt-5",
+            "input": [
+                {"type": "additional_tools", "tools": [{"type": "function", "name": "f"}]}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(with_tools["tools"][0]["function"]["name"], json!("f"));
+
+        // stream 只认布尔真值；字符串 "true" / 数字 1 / null / 缺失都是 false。
+        for (stream, expected) in [
+            (json!(true), true),
+            (json!(false), false),
+            (json!("true"), false),
+            (json!(1), false),
+            (json!(null), false),
+        ] {
+            let (c, flag) =
+                request_to_chat(&json!({"model": "m", "input": "hi", "stream": stream})).unwrap();
+            assert_eq!(c["stream"], json!(expected), "stream {stream}");
+            assert_eq!(flag, expected, "flag {stream}");
+        }
+        let (no_stream, flag) = request_to_chat(&json!({"model": "m", "input": "hi"})).unwrap();
+        assert_eq!(no_stream["stream"], json!(false));
+        assert!(!flag);
+
+        // 顶层 model 原样 clone：非字符串也照抄。
+        let (num_model, _) = request_to_chat(&json!({"model": 7, "input": "hi"})).unwrap();
+        assert_eq!(num_model["model"], json!(7));
+        let (no_model, _) = request_to_chat(&json!({"input": "hi"})).unwrap();
+        assert!(no_model.get("model").is_none());
+        // 非对象请求体：报错。
+        assert!(request_to_chat(&json!([1, 2])).is_err());
+        assert!(request_to_chat(&json!("hi")).is_err());
+    }
 }
