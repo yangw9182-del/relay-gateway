@@ -7637,4 +7637,308 @@ mod tests {
             json!("z")
         );
     }
+
+    // ---- §4.394：responses.rs 三个纯测试：content_parts_to_chat 的 input_file data URL 边界与 input_image url 形态；custom_description 的 grammar/syntax 回落与 file_media_type 完整后缀表、input_file_fields 空白串；allowed_tool_names 空白 namespace、chat_response_format 嵌套覆盖与空白名、namespace_encoded 空名与 split_namespaced 连续下划线 ----
+
+    #[test]
+    fn content_parts_input_file_data_url_and_image_url_shape_edges() {
+        // 非数组原样返回（含 null / 数字 / 布尔）。
+        for raw in [json!(null), json!(7), json!(true)] {
+            assert_eq!(content_parts_to_chat(&raw), raw);
+        }
+        // data: URL 的边界：空 meta 退 octet-stream；无逗号正文时看 file_id 与文件名后缀。
+        assert_eq!(
+            content_parts_to_chat(&json!([{"type": "input_file", "file_data": "data:,"}])),
+            json!("")
+        );
+        assert_eq!(
+            content_parts_to_chat(
+                &json!([{"type": "input_file", "file_data": "data:image/png;base64,AAAA", "filename": "x.jpg"}])
+            ),
+            json!("[attachment image/png]")
+        );
+        assert_eq!(
+            content_parts_to_chat(
+                &json!([{"type": "input_file", "file_data": "data:image/png;base64", "file_id": "f1", "filename": "a.pdf"}])
+            ),
+            json!("[attachment application/pdf: f1]")
+        );
+        assert_eq!(
+            content_parts_to_chat(
+                &json!([{"type": "input_file", "file_data": "data:text/plain;charset=utf-8;base64,QQ=="}])
+            ),
+            json!("[attachment text/plain;charset=utf-8]")
+        );
+        assert_eq!(
+            content_parts_to_chat(
+                &json!([{"type": "input_file", "file_data": "data:image/png, "}])
+            ),
+            json!("[attachment image/png]")
+        );
+        // 扁平 file_data 空串退到嵌套 file.file_data；嵌套文件名推 MIME。
+        assert_eq!(
+            content_parts_to_chat(
+                &json!([{"type": "input_file", "file_data": "", "file_id": "id1", "file": {"file_data": "QUJD", "filename": "N.PNG"}}])
+            ),
+            json!("[attachment image/png]")
+        );
+        assert_eq!(
+            content_parts_to_chat(
+                &json!([{"type": "input_file", "file_data": "data:,x", "file_id": "f"}])
+            ),
+            json!("[attachment application/octet-stream]")
+        );
+        // 嵌套 file_data 非字符串视为缺；无 id 无数据整条丢；未知 kind 原样留。
+        assert_eq!(
+            content_parts_to_chat(
+                &json!([{"type": "input_file", "file": {"file_data": 5}}, {"type": "input_file", "file_id": ""}])
+            ),
+            json!("")
+        );
+        assert_eq!(
+            content_parts_to_chat(
+                &json!([{"type": "input_file"}, {"type": "input_audio", "data": "q"}])
+            ),
+            json!([{"type": "input_audio", "data": "q"}])
+        );
+        // input_image：image_url 对象里 url 为空串仍算字符串；url 非字符串整条丢。
+        assert_eq!(
+            content_parts_to_chat(&json!([{"type": "input_image", "image_url": {"url": ""}}])),
+            json!([{"type": "image_url", "image_url": {"url": ""}}])
+        );
+        assert_eq!(
+            content_parts_to_chat(
+                &json!([{"type": "input_image", "image_url": {"url": 5}}, {"type": "input_image", "image_url": 7}])
+            ),
+            json!("")
+        );
+        // text kind 的 text 为 null 当空串；只有 text part 时拼成字符串。
+        assert_eq!(
+            content_parts_to_chat(&json!([{"type": "text", "text": null}, "z"])),
+            json!("z")
+        );
+    }
+
+    #[test]
+    fn custom_description_grammar_and_media_type_table_edges() {
+        // description 非字符串当无描述；只有 note。
+        assert_eq!(
+            custom_description(&json!({"description": 7})),
+            CUSTOM_INPUT_NOTE
+        );
+        assert_eq!(
+            custom_description(&json!({"description": " \n\t "})),
+            CUSTOM_INPUT_NOTE
+        );
+        // format.definition 非字符串/空白都不追加语法段；syntax 纯空白退 "the"。
+        assert_eq!(
+            custom_description(&json!({"format": {"type": "grammar", "definition": 7}})),
+            CUSTOM_INPUT_NOTE
+        );
+        assert_eq!(
+            custom_description(
+                &json!({"format": {"type": "grammar", "syntax": "  ", "definition": "g"}})
+            ),
+            format!("{CUSTOM_INPUT_NOTE}\n\nThe input follows this the grammar:\ng")
+        );
+        // 描述 trim + grammar 语法段组合。
+        assert_eq!(
+            custom_description(
+                &json!({"description": "  hi \n", "format": {"type": "grammar", "syntax": " regex ", "definition": " d "}})
+            ),
+            format!("hi\n\n{CUSTOM_INPUT_NOTE}\n\nThe input follows this regex grammar:\nd")
+        );
+        // file_media_type：完整后缀表逐项（大小写不敏感，取最后一段）。
+        for (ext, mime) in [
+            ("avif", "image/avif"),
+            ("bmp", "image/bmp"),
+            ("css", "text/css"),
+            ("csv", "text/csv"),
+            ("doc", "application/msword"),
+            (
+                "docx",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ),
+            ("gif", "image/gif"),
+            ("gz", "application/gzip"),
+            ("htm", "text/html"),
+            ("html", "text/html"),
+            ("ico", "image/vnd.microsoft.icon"),
+            ("jpeg", "image/jpeg"),
+            ("jpg", "image/jpeg"),
+            ("js", "text/javascript"),
+            ("mjs", "text/javascript"),
+            ("json", "application/json"),
+            ("md", "text/markdown"),
+            ("mp3", "audio/mpeg"),
+            ("mp4", "video/mp4"),
+            ("pdf", "application/pdf"),
+            ("png", "image/png"),
+            ("ppt", "application/vnd.ms-powerpoint"),
+            (
+                "pptx",
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            ),
+            ("svg", "image/svg+xml"),
+            ("tar", "application/x-tar"),
+            ("tif", "image/tiff"),
+            ("tiff", "image/tiff"),
+            ("txt", "text/plain"),
+            ("wasm", "application/wasm"),
+            ("wav", "audio/wav"),
+            ("webp", "image/webp"),
+            ("xls", "application/vnd.ms-excel"),
+            (
+                "xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ),
+            ("xml", "text/xml"),
+            ("zip", "application/zip"),
+        ] {
+            assert_eq!(
+                file_media_type(&format!("dir/a.b.{ext}")),
+                Some(mime),
+                "{ext}"
+            );
+            assert_eq!(
+                file_media_type(&format!("A.{}", ext.to_uppercase())),
+                Some(mime),
+                "{ext}"
+            );
+        }
+        for bad in ["a", "a.", "a.unknown", "a.png.zzz"] {
+            assert_eq!(file_media_type(bad), None, "{bad}");
+        }
+        // input_file_fields：空白串算非空（不 trim）；扁平 file_url 不压过嵌套 file_data；file_url 非字符串当空。
+        let m = |v: Value| v.as_object().unwrap().clone();
+        assert_eq!(
+            input_file_fields(
+                &m(json!({"file_data": " ", "file_id": " ", "filename": " "})),
+                false
+            ),
+            (" ".to_string(), " ".to_string(), " ".to_string())
+        );
+        assert_eq!(
+            input_file_fields(
+                &m(json!({"file_url": "https://flat", "file": {"file_data": "B"}})),
+                true
+            ),
+            ("B".to_string(), String::new(), String::new())
+        );
+        assert_eq!(
+            input_file_fields(&m(json!({"file_url": 5})), true),
+            (String::new(), String::new(), String::new())
+        );
+        assert_eq!(
+            input_file_fields(&m(json!({"file": {}})), false),
+            (String::new(), String::new(), String::new())
+        );
+    }
+
+    #[test]
+    fn allowed_tool_names_response_format_and_namespace_edges() {
+        // allowed_tools：namespace 为 null/数字当没写；空白串算非空会拼前缀；tools 缺失得空集；重名去重。
+        let (mode, names) =
+            allowed_tool_names(&json!({"type": "allowed_tools", "mode": "auto", "tools": [
+                {"type": "function", "name": "a", "namespace": null},
+                {"type": "function", "name": "b", "namespace": 5},
+                {"type": "custom", "name": "c", "namespace": " "},
+                {"type": "function", "name": "d", "namespace": "ns"},
+                {"type": "function", "name": "d", "namespace": "ns"},
+                {"type": "function", "name": "", "namespace": "ns"},
+                {"type": "function", "namespace": "ns"},
+                {"type": "custom", "namespace": "ns"},
+                {"type": 7, "name": "skip"},
+                null,
+                [],
+            ]}))
+            .unwrap();
+        assert_eq!(mode, "auto");
+        let mut v: Vec<String> = names.into_iter().collect();
+        v.sort();
+        assert_eq!(v, vec![" __c", "a", "b", "ns__d"]);
+        let (mode, names) = allowed_tool_names(
+            &json!({"type": "allowed_tools", "mode": "required", "tools": null}),
+        )
+        .unwrap();
+        assert_eq!(mode, "required");
+        assert!(names.is_empty());
+        let (mode, names) =
+            allowed_tool_names(&json!({"type": "allowed_tools", "mode": "required"})).unwrap();
+        assert_eq!(mode, "required");
+        assert!(names.is_empty());
+        // chat_response_format：空白 name 不算空；schema 假值保留；嵌套存在时平铺字段不看。
+        assert_eq!(
+            chat_response_format(Some(
+                &json!({"type": "json_schema", "name": " ", "schema": false})
+            )),
+            Some(json!({"type": "json_schema", "json_schema": {"name": " ", "schema": false}}))
+        );
+        assert_eq!(
+            chat_response_format(Some(
+                &json!({"type": "json_schema", "name": 5, "description": 5, "strict": "x", "schema": [], "json_schema": {"name": "in", "description": "d", "strict": true, "schema": 0}})
+            )),
+            Some(
+                json!({"type": "json_schema", "json_schema": {"name": "in", "description": "d", "strict": true, "schema": 0}})
+            )
+        );
+        assert_eq!(
+            chat_response_format(Some(&json!({"type": "json_schema", "json_schema": {}}))),
+            Some(json!({"type": "json_object"}))
+        );
+        assert_eq!(
+            chat_response_format(Some(
+                &json!({"type": "json_schema", "schema": {}, "json_schema": false})
+            )),
+            None
+        );
+        assert_eq!(
+            chat_response_format(Some(&json!({"type": "json_object", "json_schema": "x"}))),
+            Some(json!({"type": "json_object"}))
+        );
+        assert_eq!(
+            chat_response_format(Some(&json!({"json_schema": {"schema": {}}}))),
+            None
+        );
+        // namespace_encoded：内层 name 为空串仍产出 ns__；内层非对象/无名跳过；不递归嵌套 namespace。
+        let tools = vec![
+            json!({"type": "namespace", "name": "ns", "tools": [{"name": ""}, {"name": 5}, 7, {"type": "namespace", "name": "inner", "tools": [{"name": "deep"}]}]}),
+            json!({"type": "namespace", "name": 7, "tools": [{"name": "x"}]}),
+        ];
+        let pairs = namespace_encoded(&tools);
+        assert_eq!(
+            pairs.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            vec!["ns__", "ns__inner"]
+        );
+        assert_eq!(pairs[0].1, json!({"name": ""}));
+        // 嵌套 namespace 不递归展平，只按自身 name 产出一条 ns__inner。
+        assert_eq!(pairs[1].1["type"], json!("namespace"));
+        let set = encoded_tool_names(&json!({"tools": tools}));
+        assert!(set.contains("ns__") && set.contains("ns__inner") && set.len() == 2);
+        assert!(encoded_tool_names(&json!({"tools": null})).is_empty());
+        assert!(encoded_tool_names(&json!([])).is_empty());
+        // split_namespaced：连续下划线与只有 "__" 的边界。
+        assert_eq!(split_namespaced("__"), None);
+        assert_eq!(
+            split_namespaced("a____b"),
+            Some(("a__".to_string(), "b".to_string()))
+        );
+        assert_eq!(split_namespaced("ns__x__"), None);
+        assert_eq!(split_namespaced("___"), None);
+        // found_names：非字符串名跳过、嵌套 namespace 跳过、自定义类型名保留。
+        let found = found_names(&[
+            json!({"type": "function", "name": 5}),
+            json!({"type": "custom", "name": "c1"}),
+            json!({"type": "namespace", "name": "ns", "tools": [{"type": "namespace", "name": "in"}, {"type": "custom", "name": ""}, {"type": "function"}]}),
+            json!({"type": "namespace", "name": "empty", "tools": []}),
+            json!({"type": "function"}),
+        ]);
+        assert_eq!(found, vec!["c1", "ns__"]);
+        assert_eq!(
+            search_found(&[
+                json!({"type": "namespace", "name": "ns", "tools": [{"type": "function"}]})
+            ]),
+            "No tools matched the search."
+        );
+    }
 }
