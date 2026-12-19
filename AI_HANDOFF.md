@@ -55519,6 +55519,105 @@ if let Some(desc) = d.get("description") {
 3. **上游巡查**：上游 yetone/magpie 近期提交未触及 `responsesEncoder` 的这几条边角；本轮未发现需要移植的新上游行为。
 4. **接续候选**：(a) `gemini.rs` `GeminiStreamEncoder` 的 `marked_thought` / `text_as` 跨块 hold 剩余边界（生产 L1352–1835）；(b) `chat.rs` `object_roots` / `schema_branch` / `nested_union` 直测剩余边界（L1597–1660 起）；(c) `responses.rs` `request_to_chat` 辅助函数（`content_parts_to_chat` / `input_file_fields` / `custom_description`）剩余边角；(d) 巡查上游 yetone/magpie 新提交。
 
+### 4.393 chat.rs 三个纯测试：object_roots 非对象 payload 与畸形 tools 整包不动、$defs / definitions 定义段查找边界、跨分支同名属性 anyOf 聚合与共同 required 交集及嵌套 union 深度边界
+
+#### 4.393.1 本轮范围与依据
+
+`chat.rs`（改前 563300 B / 13547 换行 / 0 CR，389 个既有 `#[test]`，blob `c7a57447…`；生产代码至 L1766，`mod tests` 末尾在 L13547）里的 `object_roots`（L1597–1621）把 Chat 工具 `parameters` 根上的 union（`anyOf` / `oneOf` / `allOf`）折成 `type:"object"`，服务于 xAI / Anthropic / 严格 OpenAI 校验的上游（#1271 / #646 / #1493）。它依赖三个辅助函数：`schema_branch`（L1625–1639，分支 `$ref` 解析）、`nested_union`（L1642–1644，分支是否自身也是 union）、`append_distinct`（L1647–1652，属性候选去重）与递归主体 `object_root_in`（L1655–1766，深度上限 8）。§4.382 的 `schema_branch_nested_union_and_append_distinct_edges`（L12915–12984）与 `object_roots_ref_union_required_and_depth_limit_edges`（L12986–13171）已覆盖 `$ref` 成功解析 / 非对象定义 / 空串与非字符串 `$ref`、分支属性合并、required 非数组 / null、allOf 经 `$ref` / 非数组、9 层与 10 层嵌套；但还有三组边界未被锁定：
+
+- **`object_roots` 入口与畸形工具项（L1597–1621）**：非对象 payload（`null` / 数字 / 字符串 / 数组 / 布尔）与 `tools` 非数组或缺失时整包不动返回 `false`；`tools` 里的非对象项、缺 `function`、`function` 非对象、缺 `parameters`、`parameters` 非对象全部 `continue` 跳过且不算改动；合法工具之后的项照折；无 union 但 `type` 非 `"object"` 也会被折；`type:"object"` 但带 union 时仍会处理分支。§4.382 只测了合法工具内部的分支形状，未测这些入口与工具外层形状。
+- **`schema_branch` 定义段查找边界（L1625–1639）**：`$defs` / `definitions` 里指向空对象定义算有效对象、指向数字 / 数组 / 字符串定义返回 `None`；`#/$defs/` 与 `#/definitions/` 空名、带子路径 `.../extra`、大小写不匹配 `#/Definitions/d`、带片段 `#/definitions/d#x`、前置空格或缺少 `#` 全部 `None`；分支带 `$ref` 时定义里的内容优先于分支自己的其它键；`$ref` 为 `null` / 布尔 / 数组 / 对象时按“没有引用”原样返回分支本身；根里只有 `definitions` 而无 `$defs` 时 `$defs` 引用失败、`definitions` 引用成功；`definitions` 段不是对象时同样 `None`。
+- **`object_root_in` 跨分支聚合与深度、分支内 allOf（L1655–1766）**：根没有声明 `properties` 时分支同名属性按首次出现顺序聚合，相同 schema 去重、不同 schema 包成 `{"anyOf":[...]}`；根已有同名属性时不收分支值；`required` 取所有分支的交集且按字符串去重、跟在根的 `required` 之后；各分支必填互不相同时交集为空、最终删除 `required` 键；分支 `required` 非数组（字符串 / 数字）当空；分支自身带 `allOf` 且位于 union 内部时先递归把 `allOf` 折进分支（同名属性不覆盖分支自己、`required` 累加去重）；8 层 `anyOf` 包装仍能取到叶子属性与必需字段；嵌套分支全部是非对象时上层分支为空只留 `type:"object"` 与空 `properties`。
+
+本轮**只加 3 个纯测试**锁定这些既有边界（首跑即过，`chat.rs` 生产代码一行不改），无相关输入逐字节等价旧路径。
+
+#### 4.393.2 规则表
+
+**测试 1：`object_roots_non_object_payload_and_malformed_tools_noop`（L13551–13633）**
+
+| 输入 | 返回与结果 |
+|---|---|
+| payload 为 `null` / `7` / `"x"` / `[]` / `true` | `false`，值原样不变 |
+| `tools` 为 `null` / `7` / `"x"` / `{}` / `true`，或整个 `tools` 键缺失 | `false`，整个对象原样不变 |
+| `tools` 数组混入 `"junk"` / `7` / `null` / `[]` / 缺 `function` / `function` 非对象 / 缺 `parameters` / `parameters` 为字符串 / 数字 / `null` / 数组 | 全部跳过，`false`，数组逐字节不变 |
+| 无效项后跟：已合规的 `type:"object"` 工具 + `anyOf` 两个分支的工具 | `true`；无效项不变，合规项不变，union 工具折成 `type:"object"` 并把两分支属性 `x` / `y` 合并进 `properties` |
+| `{"type":"string","properties":{"k":...}}` 无 union | `true`，变成 `type:"object"` 保留 `properties.k` |
+| `{"type":"object","oneOf":[a, a+b]}`（根已是 object 但带 union） | `true`，`oneOf` 移除，同名属性 `a` 相同去重、`b` 并入 |
+
+**测试 2：`schema_branch_definition_section_lookup_edges`（L13636–13692）**
+
+| `$ref` 或分支 | 结果 |
+|---|---|
+| `#/$defs/obj` / `#/$defs/empty`（空对象定义） | 指向定义本身（空对象也是对象） |
+| `#/$defs/num` / `#/$defs/arr` / `#/definitions/bad`（定义非对象） | `None` |
+| `#/$defs/` / `#/definitions/` / `#/$defs/obj/extra` / `#/Definitions/d` / `#/definitions/d#x` / `" #/$defs/obj"` / `/$defs/obj` | `None` |
+| 分支 `{"$ref":"#/$defs/obj","type":"string","properties":{"z":1}}` | 只看定义（返回 `obj` 对象） |
+| 分支 `$ref` 为 `null` / `true` / 数组 / 对象 | 按没有引用，原样返回分支自身的对象 |
+| 根只有 `definitions` 没有 `$defs` | `#/$defs/x` → `None`；`#/definitions/x` → 成功 |
+| 根的 `definitions` 是数组 | `#/definitions/x` → `None` |
+
+**测试 3：`object_roots_cross_branch_properties_common_required_and_depth_edges`（L13695–13826）**
+
+| 场景 | 输出与断言 |
+|---|---|
+| 根 `properties:{"keep":string}`、`required:["root"]`，三分支共享 `v`（string / number / string）、各有 `keep` / `new` 与不同 `required` | `type:"object"`；`properties.keep` 保留根值不入分支值，`v` 聚合为 `{"anyOf":[{"type":"string"},{"type":"number"}]}`（相同 string 只留一份），`new:boolean`；`required` 为 `["root","b"]`（共同必填只有 `b`，根项在前） |
+| 根 `required:["x"]`，两分支 `required:["x","y"]` | `required` 为 `["x","y"]`，字符串按名去重只留一份 |
+| 三分支必填互不相同（含一个无 `properties` 的 object 分支、一个 `properties:"oops"` 的分支） | 分支照收，`properties` 只并入 `a`，交集为空所以 `required` 键被删除 |
+| 根 `required:"oops"`，两分支 `required` 分别为字符串和数字 | `required` 键被删除，两分支属性 `a` / `b` 合并 |
+| 分支自带 `allOf`（两个子分支共享 `self` 与 `from_all`，且与分支自己 `self` 重名） | 分支内先折：`self` 保留分支自己的 `string`，`from_all` 保留首个 `boolean` 不去重成 anyOf，子分支 `required` 累加去重；外层两分支交集为 `["self"]`，输出无 `allOf` 残留 |
+| 8 层 `anyOf` 包装（叶子 `{"type":"object","properties":{"leaf":string},"required":["leaf"]}`） | 仍取到 `properties.leaf` 与 `required:["leaf"]` |
+| 顶层 `anyOf` 第一分支是嵌套 union 且子分支全是非对象，第二分支为 `{"type":"object","properties":{"ok":string}}` | 嵌套分支折成空 object 被接收但无属性；最终 `type:"object"`、`properties:{"ok":string}`、无 `anyOf`、无 `required` |
+
+既有 389 个测试不改仍过；gw-protocol 772 → **775 passed**（chat::tests:: 389 → 392）。
+
+#### 4.393.3 契约与逐字节等价范围
+
+- **生产代码零改动**：只在 `mod tests` 末尾（旧末 `}` L13547）追加 §4.393 注释（L13548）+ 3 个 `#[test]`（L13550–13826）；`chat.rs` L1–13547（生产代码与既有 389 个测试）与 v0.2.289 / §4.392 发布态逐字节一致。
+- **只锁定既有行为**：`add_4393_chat.py` 自检（无 `\r`、以 `\n}\n` 结尾、不含 `§4.393`、`fn object_roots(` / `fn schema_branch<'a>(` / `fn object_root_in(` 各唯一、三个新测试名不存在）通过；`rustfmt` 后 `chat::tests::` **392 passed**（389 + 3）首跑即过，未改任何断言。
+- **既有测试不重叠**：§4.382 测试只覆盖了合法工具内的 `$ref` 分支解析、属性合并、required 非数组与 9/10 层深度；本轮补的是 `object_roots` 入口的非对象 payload / 畸形 tools、`$ref` 定义段查找与 `$ref` 值的各种非字符串形态、跨分支同名属性 anyOf 聚合与共同必填交集、分支内 `allOf` 与 8 层边界。
+
+#### 4.393.4 与上游的差异 / 说明
+
+- **入口直接解构四层**：`payload.as_object_mut()` → `obj.get_mut("tools")` 必须为数组 → 工具项必须为对象且 `function` 为对象 → `parameters` 为对象；任何一层不符直接 `continue`（payload 不符直接 `return false`），不算改动。测试 1 第 1–3 行固化。
+- **非对象 payload 直接返回 false**：`let Some(obj) = payload.as_object_mut() else { return false; }`，不尝试修复。测试 1 第 1 行固化。
+- **`schema_branch` 的 `$ref` 只认非空字符串**：`$ref` 缺失、`null`、数字、布尔、数组、对象都走 `and_then(Value::as_str) → None` 分支返回分支自身；空串 `$ref` 也返回分支自身（L1630）。只有以 `#/$defs/` 或 `#/definitions/` 开头的字符串才会去 `root.get(k)?.as_object()?.get(name)?.as_object()` 三层查找，任何一层缺失或非对象返回 `None`。测试 2 全部行固化。
+- **`$ref` 分支忽略自身其它键**：`schema_branch` 选中 `$ref` 后直接返回定义对象，分支自己的 `type` / `properties` / `required` 不参与合并；但 `nested_union` 与后续属性/必填逻辑只看返回的定义对象。测试 2 第 4 行固化。
+- **跨分支同名属性的 `anyOf` 聚合**：`object_root_in` 对每个分支的 `properties` 按 key 排序遍历（`keys.sort()`），跳过 `props` 已有键；相同值经 `append_distinct` 去重，最终 `vs.len()==1` 用单值否则包成 `{"anyOf": vs}`；因此聚合顺序是分支顺序而非字母序之外的顺序，且根已有同名属性优先。测试 3 第 1 行固化。
+- **共同必填只按分支 `properties` 之外独立做交集**：`common` 先取第一个分支的 `required`，之后每个分支 `common.retain(|r| br.contains(r))`；非字符串元素（数字等）不去重（`seen` 只对 `as_str()` 的字符串生效）。测试 3 第 1–4 行固化。
+- **分支内 `allOf` 的合并顺序**：`allOf` 分支先并入 `props`（`entry(...).or_insert_with` 不覆盖已有），`required` 直接 `extend` 再经 `seen` 去重；`allOf` 键在处理前就被移除。测试 3 第 5 行固化。
+- **嵌套 union 深度上限为 8**：`if nested_union(&bm) && depth < 8 { object_root_in(root, &mut bm, depth + 1); }`，8 层包装时最内层叶子在 depth 7 时作为非 union 分支被接收，9 层/10 层时停止递归。测试 3 第 6 行固化。
+- **未移植**：无新增（本轮纯测试）。
+
+#### 4.393.5 新增测试（3 个，`mod tests` 末尾 L13548–13826，末 `}` L13827）
+
+| 测试（L） | 覆盖 |
+|---|---|
+| `object_roots_non_object_payload_and_malformed_tools_noop`（L13551–13633） | 非对象 payload 与 `tools` 非数组 / 缺失原样 `false`；12 种畸形工具项全部跳过不报改动；混合无效项后合法工具照折；无 union 但非 object 类型折成 object；带 union 的 object 根仍处理分支 |
+| `schema_branch_definition_section_lookup_edges`（L13636–13692） | `$defs` / `definitions` 查找成功与空对象定义；非对象定义、空名、子路径、大小写、片段、前置空格、缺 `#` 全 `None`；`$ref` 分支忽略自身其它键；`$ref` 非字符串当无引用；只有 `definitions` 或 `definitions` 非对象时的结果 |
+| `object_roots_cross_branch_properties_common_required_and_depth_edges`（L13695–13826） | 跨分支同名属性聚合 `anyOf` 去重、根属性优先；共同 required 交集与字符串去重；无 `properties` / `properties` 非对象的分支照收但必填交集空；非数组 required；分支内 `allOf` 折入与属性不覆盖；8 层 `anyOf` 叶子可取；嵌套全非对象分支被丢弃 |
+
+既有测试全部不改仍过；gw-protocol 772 → **775 passed**（chat::tests:: 389 → 392）。
+
+#### 4.393.6 变更文件、门禁与提交
+
+- `crates/gw-protocol/src/chat.rs`：§4.393 前 563300 B / 13547 换行 / 0 CR blob `c7a5744740e5b4fe2537a241cd1e0a717e2eeba5` → **576668 B / 13827 换行（split 13828 末空串）/ 0 CR**，blob `2ef9c2ef13045ed9cc018deb1d87f70be6982c17`。
+- 改动：仅 `mod tests` 末尾（§4.393 注释 L13548、`#[test]` L13550 / fn L13551–13633 测试 1、`#[test]` L13635 / fn L13636–13692 测试 2、`#[test]` L13694 / fn L13695–13826 测试 3、末 `}` L13827）；生产代码 L1–1766 与既有 389 个测试 L13547 之前零改动。
+- 提交：`test(chat): pin object_roots entry and schema_branch definition lookup edges (§4.393)`，父 `0b74990eca6a7dad6f0018c60a08f05125740b39`（bump 0.2.289），commit 4d83e6f58162aafb05352d1c1edb0a8856090721，tree a411ac0066ab11ae98a5debaa6808771fce74233。
+- 门禁（`CARGO_INCREMENTAL=0`）：`rustfmt --edition 2021 crates/gw-protocol/src/chat.rs` RC=0；`rustfmt --check` RC=0；`cargo test -p gw-protocol chat::tests::` 392 passed；`cargo test -p gw-protocol` **775 passed**（772 + 3）RC=0；`cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-api 99 / gw-cli 4 / gw-core 34 / relay_gateway 0 / gw-protocol 775 / gw-runtime 146 / Doc-tests 0）；`cargo clippy -p gw-protocol --all-targets` RC=0（5 条既有 warning 全在 `chat.rs` L1648 / L1868 / L3737 / L3773 / L3815，本轮新增零条）。
+
+#### 4.393.7 行号对照（`chat.rs` §4.393 后：576668 B / 13827 换行 / 0 CR）
+
+- 生产（未动）：`object_roots` L1597–1621；`schema_branch` L1625–1639；`nested_union` L1642–1644；`append_distinct` L1647–1652；`object_root_in` L1655–1766；`fill_required` L1768 起；`with_history_tools` L1493–1544、`declare_tool_names` L1547–1567、`stub_tool` L1570–1579。
+- 测试（未动）：既有 389 个测试至 L13546；§4.388 注释 L13322、测试 L13324–13546；§4.382 注释 L12913、测试 L12915–13171。
+- 新增：**§4.393 注释 L13548、测试 1 L13550–13633、测试 2 L13635–13692、测试 3 L13694–13826、末 `}` L13827**。
+
+#### 4.393.8 已知取舍与接续
+
+1. **纯测试、零生产改动**：3 个测试首跑即过；未改生产一行，未改任何断言。
+2. **易误读行为被固化**：`object_roots` 只认对象 payload 与数组 `tools`；`schema_branch` 对 `$ref` 只认非空字符串且只认 `#/$defs/` 与 `#/definitions/` 两个前缀，定义段任一层非对象即丢弃分支；跨分支同名属性不同值合成 `anyOf` 且根属性优先；共同必填仅按字符串去重；分支内 `allOf` 先折再参与外层交集；嵌套 union 递归上限 8；嵌套分支全非对象会留下空 properties 的 object 分支。日后若收紧实现需同步改这些测试。
+3. **上游巡查**：上游 yetone/magpie 的 `xai_body.go` 仅做同类 object 根折叠，近期无新增相关规则；本轮未发现需要移植的新上游行为。
+4. **接续候选**：(a) `gemini.rs` `GeminiStreamEncoder` 的 `marked_thought` / `text_as` 跨块 hold 剩余边界（生产 L1352–1835）；(b) `responses.rs` `request_to_chat` 辅助函数（`content_parts_to_chat` / `input_file_fields` / `custom_description`）剩余边角；(c) `chat.rs` `fill_required` / `SUBSCHEMA_KEYS` / `SUBSCHEMA_MAP_KEYS` 与 `with_history_tools` 周边剩余分支；(d) 巡查上游 yetone/magpie 新提交。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
