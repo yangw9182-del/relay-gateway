@@ -55152,6 +55152,100 @@ if let Some(desc) = d.get("description") {
 3. **上游巡查**：上游 yetone/magpie 近期提交未触及 `undeclared_tools.go`；本轮未发现需要移植的新上游行为。
 4. **接续候选**：(a) `sse.rs` 剩余未锁边界（20 个既有测试，生产 L16–182）；(b) `gemini.rs` `push_gemini_segment` / `GeminiStreamEncoder` 的跨块 hold / `tool_responses` 边界；(c) `responses.rs` `response_from_chat` / `ResponsesStreamEncoder` 剩余分支；(d) `chat.rs` `object_roots` / `schema_branch` / `nested_union` 剩余边界；(e) 巡查上游 yetone/magpie 新提交。
 
+### 4.389 sse.rs 三个纯测试：未知字段行落成裸行 data 与非法 UTF-8 有损解码、bare_error 拒绝非字符串 type/非对象数组元素与 SseEvent::json 标量/Unicode 空白 [DONE]、起始分隔符/连续空块与 frame 含 CR 的 data 回收
+
+#### 4.389.1 本轮范围与依据
+
+`sse.rs`（改前 28470 B / 711 换行 / 0 CR，20 个既有 `#[test]`，blob `df954d7a…`；生产 L1–185，`mod tests` 从 L187 起）是 SSE 增量分词层：`SseEvent`（L9–27，`is_done` L16 / `json` L21）、`SseBuffer`（L30–80，`new` L38 / `push` L45 / `is_empty` L49 / `next_event` L54 / `take_rest` L62 / `overflowed` L77）、私有助手 `find_separator`（L83）、`parse_block`（L104）、`bare_error`（L144，上游 `sse_bare.go` 的 `bareError`，§4.348 移植）与 `frame`（L171）。§4.348 / §4.350 / §4.357 / §4.370 的 20 个测试已覆盖：跨块切分、CRLF 与 event 名、无空行尾 `take_rest`、`frame_roundtrip`、裸错误对象（单行 / 美化多行 / 单元素数组 / 非错误不改写 / 严格 SSE 不碰 / 任意非 null error 值 / type 大小写）、字段去空白与多行 data、分隔符与混合换行、`take_rest` 清理与空事件字段、`overflowed` 的 1 MiB 精确边界、`is_done`/`json` 的 ASCII 空白与大小写、parse_block 的重复 event 与 data 顺序、空块与仅注释块与仅 event 块、bare_error 嵌套数组/标量与多行非错误、无 event / 空 data / 尾随换行的 frame、空 chunk 与脏 CR 与一次多事件。但以下边界尚未被直接断言：
+
+- **未知字段行与非法 UTF-8**：只有 `id: 7` / `retry: 5` 这类非 `event:` / `data:` 行的块——`saw_field` 保持 `false`，首行非空裸行直接当 data（`bare_error` 拼接文本不是 JSON 时返回 None，保留旧行为首行）；未知字段行后跟裸错误对象时 `bare` 拼成两行仍不是合法 JSON，data 只取首行；空白裸行被 `!line.trim().is_empty()` 跳过；`data:` / 裸行 / 裸错误对象里的非法 UTF-8 字节经 `String::from_utf8_lossy` 变成 U+FFFD，不 panic，且 lossy 后的错误对象仍压成紧凑一行。
+- **`bare_error` 的 type / 数组元素 / JSON 标量**：`type` 为非字符串（`7` / 数组 / 对象 / 布尔）且无 `error` 键 → 不算错误对象；`type` 带前导/尾随空格或大小写变化不算（精确小写 `"error"`）；`type` 非字符串但 `error` 非 null 仍算 `carries_error`；单元素数组里的元素不是对象（`true` / `null` / `"x"`）或串本身坏 JSON（`"[ {]"` 之类）→ None；空串 / 纯空白 / `{` / `{}` / `[]` → None。`SseEvent::json` 对标量 `7`/`"x"`/`true`/`false`/`null` 与 `[]`/`{}` 返回 Some 原值且 `is_done` 为假；`is_done` 用 `str::trim` 的 Unicode 空白（NBSP U+00A0、全角空格 U+3000）包住 `[DONE]` 仍算完成标记且 `json()` 为 None。
+- **起始分隔符、连续空块、仅 CR 的 `take_rest`、含 CR 的 frame**：缓冲开头就是 `\n\n` 或 `\r\n\r\n` → 立刻交出默认空事件（非 None）；连续 `\n\n\n\n` 切成两个空事件；仅 `\r` / `\r\n` 的残留满足 `is_ascii_whitespace` → `take_rest` 清空缓冲并返回 None；`frame(None, "a\r\nb")` 只按 `\n` 分行，把 `\r` 留在行尾原样输出 `data: a\r\ndata: b\n\n`，经 `SseBuffer` 行尾 `trim_end_matches('\r')` 清理后拼回 `"a\nb"`；`frame(Some(""), "x")` 仍写 `event: ` 行。
+
+本轮**只加 3 个纯测试**锁定这些既有边界（首跑即过，`sse.rs` 生产代码 L1–185 一行不改），无相关输入逐字节等价旧路径。
+
+#### 4.389.2 规则表
+
+**测试 1：`parse_block_unknown_field_lines_become_bare_data_and_lossy_utf8`（L715–758）**
+
+| 输入（整块后接 `\n\n` 走 `next_event`） | 结果 |
+|---|---|
+| `id: 7` | `event==""`；`data=="id: 7"`；`json().is_none()` |
+| `retry: 5\n{"error":{"code":1}}` | `data=="retry: 5"`；`json().is_none()`（拼接不是 JSON，bare_error 拒绝） |
+| `"  \nid: 9\n  "`（未知字段行两侧空白裸行） | `data=="id: 9"`（空白裸行跳过） |
+| `data: \xff\xfe` | `data=="\u{FFFD}\u{FFFD}"`；`json().is_none()` |
+| `\xff{not json}`（裸行非法 UTF-8） | `data=="\u{FFFD}{not json}"`；`json().is_none()` |
+| `{"error": "\xff"}`（裸错误对象值含非法 UTF-8） | `data=="{\"error\":\"\u{FFFD}\"}"`；`json().unwrap()["error"]=="\u{FFFD}"` |
+
+**测试 2：`bare_error_rejects_non_string_type_and_non_object_elements_and_json_scalars_parse`（L761–806）**
+
+| 输入 | 结果 |
+|---|---|
+| `bare_error("{\"type\": 7}")` / `{\"type\": [\"error\"]}` / `{\"type\": {\"k\": \"error\"}}` / `{\"type\": true}` | `None`（type 非字符串且无 error） |
+| `bare_error("{\"type\": \"error \"}")` / `{\"type\": \" error\"}` | `None` |
+| `bare_error("{\"type\": 7, \"error\": 0}")` | `Some("{\"type\":7,\"error\":0}")` |
+| `bare_error("[true]")` / `[null]` / `["x"]` / `[{]` / `""` / 纯空白 / `{` / `{}` / `[]` | 全部 `None` |
+| `SseEvent::json` 对 `7` / `"x"` / `true` / `false` / `null` / `[]` / `{}` | 每个返回 Some 且等于 `serde_json::from_str(raw)`；`is_done` 全为 false |
+| `data` 为 `"\u{a0}[DONE]"` / `"[DONE]\u{3000}"` / `"\u{3000}[DONE]\u{a0}"` | `is_done` 为 true；`json()` 为 None |
+
+**测试 3：`separator_leading_back_to_back_empty_blocks_and_frame_carriage_return_data`（L809–864）**
+
+| 输入 | 结果 |
+|---|---|
+| 缓冲 `\n\n` | `next_event` 交 `event==""` / `data==""`；缓冲清空；再取 None |
+| 缓冲 `\r\n\r\ndata: a\n\n` | 第 1 个空事件；第 2 个 `data=="a"`；再取 None |
+| 缓冲 `\n\n\n\n` | 切出两个空事件；再取 None；`is_empty()` |
+| `take_rest`：缓冲 `\r`；缓冲 `\r\n` | 均返回 None 且缓冲清空 |
+| `frame(None, "a\r\nb")` | 字节为 `data: a\r\ndata: b\n\n`；经缓冲解析 `event==""`、`data=="a\nb"` |
+| `frame(Some(""), "x")` | 字节为 `event: \ndata: x\n\n`；解析 `event==""`、`data=="x"` |
+
+既有 20 个测试不改仍过；gw-protocol 760 → **763 passed**（sse::tests:: 20 → 23）。
+
+#### 4.389.3 契约与逐字节等价范围
+
+- **生产代码零改动**：只在 `mod tests` 末尾（旧末 `}` L711）追加 §4.389 注释（L712）+ 3 个 `#[test]`（L714–864）；`sse.rs` L1–711（全部生产代码与既有测试）与 v0.2.285 / §4.388 发布态逐字节一致。
+- **只锁定既有行为**：`add_4389_sse.py` 自检（无 `\r`、以 `\n}\n` 结尾、不含 `§4.389`、`fn find_separator(` / `fn bare_error(` / `fn frame(` / `fn parse_block(` 各唯一）通过；`rustfmt` 后 `sse::tests::` **23 passed**（20 + 3）首跑即过，未改任何断言。
+- **既有测试不重叠**：§4.348 的 5 测覆盖 `data:` 形与数组裸错误与严格 SSE 不改写；§4.350 的 2 测覆盖任意非 null error 值与成员顺序与 tail；§4.357 的 5 测覆盖字段去空白/多行 data/分隔符混合换行/take_rest 清理/overflowed 边界/is_done+json 的 ASCII 空白与大小写；§4.370 的 4 测覆盖重复 event/data 顺序/空块与仅注释与仅 event/bare_error 嵌套数组与多行非错误/frame 无 event 与空 data 与尾随换行/空 chunk 与脏 CR。本轮未触碰这些形状，只补未知字段裸行、lossy UTF-8、bare_error 的 type 类型与数组元素类型、json 标量与 Unicode 空白 `[DONE]`、起始/连续空块、仅 CR 尾与含 CR 的 frame。
+
+#### 4.389.4 与上游的差异 / 说明
+
+- **`parse_block` 只认小写 `event:` / `data:` 前缀**：`line.strip_prefix("event:")` / `line.strip_prefix("data:")`（L114 / L117），`id:` / `retry:` 等未知字段行落入「非空且不以 `:` 开头」分支作为裸行，`saw_field` 保持 `false`，块尾会尝试 `bare_error(&bare.join("\n"))`——拼接文本通常不是合法 JSON，于是保留旧行为：首行写进 `data`（`if ev.data.is_empty()` L125），其余行忽略。测试 1 前两例固化了这一点。
+- **未知字段行与 `bare_error` 的交互**：若块里只有一行未知字段行（`id: 7`），`bare` 为其本身，`bare_error` 因不以 `{` 开头直接 None；若未知字段行后跟裸错误对象，`bare.join("\n")` 以 `id:` / `retry:` 开头同样被 `starts_with('{')` 拒绝，data 只保留首行未知字段行而非错误对象。
+- **`String::from_utf8_lossy`（L105）**：`parse_block` 在按行切分前就对整块做有损转换，非法字节一律变 U+FFFD；因此 `data:` 值、裸行、以及裸错误对象字符串值里的非法字节都会带 U+FFFD 参与后续 `serde_json::from_str`，错误对象仍可被判为错误并 `to_string()` 成紧凑一行。测试 1 后三例固化。
+- **`bare_error` 的 type 判定**：`obj.get("type").and_then(Value::as_str) == Some("error")`（L162）——只认 JSON 字符串且精确等于小写 `"error"`；数字 / 数组 / 对象 / 布尔 / 带空白 / 大小写变体都不算 `is_error_type`。`carries_error` 只看 `error` 键存在且非 `null`（L163），故 `{"type":7,"error":0}` 仍算错误。单元素数组先 `serde_json::from_str::<Vec<Value>>` 再对元素 `to_string()` 后重新 `from_str::<Value>` 并要求 `as_object()`（L148–161），元素为标量 / null / 字符串 / 嵌套数组都返回 None；`"[]"` 长度 0、空串与半截 `{`、纯空白都 None。
+- **`SseEvent::is_done` 用 `trim()`**：L17 `self.data.trim() == "[DONE]"`，`str::trim` 按 Unicode `White_Space` 去除，所以 NBSP（U+00A0）与全角空格（U+3000）也会被去掉；`json()` 先 `is_done()` 再 `serde_json::from_str(self.data.trim())`（L25），因此任何 JSON 标量（数字 / 字符串 / 布尔 / null）与空数组 / 空对象都返回 `Some(原值)`，[DONE] 无论包哪种空白都返回 None。
+- **`frame` 只按 `\n` 切行且不转义 `\r`**：L178 `data.split('\n')`，`data` 内 `\r\n` 的 `\r` 留在行尾原样写进帧字节（`data: a\r\n...`）；由于 `find_separator` 只认 `\n\n` 与 `\r\n\r\n`，单行后接 `\n` 不构成空行，协议仍可解析，`text.lines()` 按 `\n` 切分后每行 `trim_end_matches('\r')`（L113）把行尾 `\r` 去掉，多行 data 以 `\n` 拼回。`frame(Some(""), "x")` 走 `if let Some(e)`，空字符串仍写 `event: ` 行，解析回空 event。
+- **`find_separator` 从偏移 0 扫描**：块开头就是分隔符时返回 `(0, 2)` 或 `(0, 4)`，`next_event` drain 后 `parse_block(&[])` 得默认事件（空 event、空 data）并 `Some(默认事件)`，与「没有事件返回 None」不同；连续四个 `\n` 切出两个空事件。`take_rest` 先判 `buf.iter().all(|b| b.is_ascii_whitespace())`（L63），仅 `\r` 或 `\r\n` 残留会被清空返回 None，不进 `parse_block`。
+- **未移植**：无新增（本轮纯测试）。
+
+#### 4.389.5 新增测试（3 个，`mod tests` 末尾 L712–864，末 `}` L865）
+
+| 测试（L） | 覆盖 |
+|---|---|
+| `parse_block_unknown_field_lines_become_bare_data_and_lossy_utf8`（L715–758） | 仅 `id:` / `retry:` 行成首行 data；未知字段行 + 裸错误对象不压紧；空白裸行跳过；`data:` 非法 UTF-8、裸行非法 UTF-8、裸错误对象字符串值非法 UTF-8 的 lossy 结果 |
+| `bare_error_rejects_non_string_type_and_non_object_elements_and_json_scalars_parse`（L761–806） | type 非字符串 4 种 / 带空白 2 种 / 非串 type + 非 null error 仍算；数组元素 true/null/字符串/坏 JSON；空串、空白、半截、`{}`、`[]`；`json()` 7 种 JSON 标量/空容器；NBSP/全角空格的 `[DONE]` |
+| `separator_leading_back_to_back_empty_blocks_and_frame_carriage_return_data`（L809–864） | 开头 `\n\n` 与 `\r\n\r\n` 的空事件；连续四换行两个空事件；仅 `\r` / `\r\n` 的 `take_rest`；`frame` 含 `\r\n` 的 data 字节与解析回收；空 event 的 frame |
+
+既有测试全部不改仍过；gw-protocol 760 → **763 passed**（sse::tests:: 20 → 23）。
+
+#### 4.389.6 变更文件、门禁与提交
+
+- `crates/gw-protocol/src/sse.rs`：§4.389 前 28470 B / 711 换行 / 0 CR blob `df954d7a8ad129124b6c4f3eb6f74ab01d23a794` → **35568 B / 865 换行（split 866 末空串）/ 0 CR**，blob `bc877fce676e670469e5205da380aaf1e23bc65d`。
+- 改动：仅 `mod tests` 末尾（§4.389 注释 L712、`#[test]` L714 / fn L715–758 测试 1、`#[test]` L760 / fn L761–806 测试 2、`#[test]` L808 / fn L809–864 测试 3、末 `}` L865）；生产代码 L1–185 零改动。
+- 提交：`test(sse): pin SseBuffer/bare_error/frame parse and separator edges (§4.389)`，父 `ac6b50ed88dee0966acb8c1da2b29905fba53534`（bump 0.2.285），commit `7f921f6cbb0204a898012a320f40dfa0a1243403`，tree `0e15435176e090f3eb6329ee015c2f9731da5e3e`。
+- 门禁（`CARGO_INCREMENTAL=0`）：`rustfmt --edition 2021 crates/gw-protocol/src/sse.rs` RC=0；`rustfmt --check` RC=0；`cargo test -p gw-protocol sse::tests::` 23 passed；`cargo test -p gw-protocol` **763 passed**（760 + 3）RC=0；`cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-api 99 / gw-cli 4 / gw-core 34 / relay_gateway 0 / gw-protocol 763 / gw-runtime 146 / Doc-tests 0）；`cargo clippy -p gw-protocol --all-targets` RC=0（5 条既有 warning 全在 `chat.rs` L1648 / L1868 / L3737 / L3773 / L3815，本轮新增零条）。
+
+#### 4.389.7 行号对照（`sse.rs` §4.389 后：35568 B / 865 换行 / 0 CR）
+
+- 生产（未动）：L1–4 模块注释；L6 `use bytes::Bytes;`；L9–13 `SseEvent`；L16 `is_done`；L21 `json`；L30 `SseBuffer`；L38 `new`；L45 `push`；L49 `is_empty`；L54 `next_event`；L62 `take_rest`；L77 `overflowed`；L83 `find_separator`；L104 `parse_block`；L144 `bare_error`；L171 `frame`；L187 `#[cfg(test)]`；L188 `mod tests`；L191–710 既有 20 个测试；**§4.389 注释 L712、测试 1 L714–758、测试 2 L760–806、测试 3 L808–864、末 `}` L865**。
+
+#### 4.389.8 已知取舍与接续
+
+1. **纯测试、零生产改动**：3 个测试首跑即过；未改生产一行，未改任何断言。
+2. **易误读行为被固化**：未知字段行（`id:` / `retry:`）在 `parse_block` 里按裸行处理且 `saw_field` 仍为 `false`，因此块尾会尝试 `bare_error` 但通常被拒绝；`bare_error` 的 `type` 严格等于字符串 `"error"`，但 `error` 键存在且非 null 不看 `type`；单元素数组先 `Vec<Value>` 再逐个 `to_string()` 重解析，元素必须是对象才可能成错误；`is_done` / `json` 用 Unicode `trim()`；`next_event` 对开头就是分隔符的缓冲交默认空事件而非 None；`frame` 不转义 `\r`、空 event 仍写 `event:` 行。日后若改实现需同步改本测试。
+3. **上游巡查**：上游 yetone/magpie 近期提交未触及 `sse_bare.go` / SSE 分词；本轮未发现需要移植的新上游行为。
+4. **接续候选**：(a) `gemini.rs` `push_gemini_segment` 的 `tool_responses` + `seen_parts` 与 `role=="user"` 合并顺序剩余边界、`GeminiStreamEncoder` 的 `marked_thought` / `text_as` 跨块 hold；(b) `responses.rs` `response_from_chat` / `ResponsesStreamEncoder` 剩余分支；(c) `chat.rs` `object_roots` / `schema_branch` / `nested_union` 剩余边界；(d) `sse.rs` 若还有未锁分支（如 `bare_error` 前后空白数组、`frame` 多行 data 首尾空行）可再补；(e) 巡查上游 yetone/magpie 新提交。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
