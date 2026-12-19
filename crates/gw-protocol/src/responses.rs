@@ -5836,4 +5836,446 @@ mod tests {
         .unwrap();
         assert_eq!(ign["reasoning_effort"], json!("low"));
     }
+
+    // ---- §4.379：Responses 错误归类 responses_error_too_long / responses_error_overloaded / responses_error_code 的状态门槛、否决词、动词前缀与中文规则边界 ----
+
+    #[test]
+    fn responses_error_too_long_status_guards_tpm_and_chinese_edges() {
+        // 状态码门槛：4xx 且非 429 才可能算太长；500 / 2xx / 3xx / 429 一律假。
+        assert!(responses_error_too_long(418, "prompt is too long"));
+        assert!(responses_error_too_long(450, "context window full"));
+        assert!(responses_error_too_long(499, "input is too long"));
+        assert!(!responses_error_too_long(500, "prompt is too long"));
+        assert!(!responses_error_too_long(200, "prompt is too long"));
+        assert!(!responses_error_too_long(302, "prompt is too long"));
+        // max_*_tokens 一票否决，哪怕同一句里有上下文太长词组。
+        assert!(!responses_error_too_long(
+            400,
+            "max_tokens and context window full"
+        ));
+        assert!(!responses_error_too_long(
+            400,
+            "max_output_tokens: context_length_exceeded"
+        ));
+        assert!(!responses_error_too_long(
+            400,
+            "MAX_COMPLETION_TOKENS prompt too long"
+        ));
+        assert!(!responses_error_too_long(
+            400,
+            "max_tokens exceeded maximum context"
+        ));
+        // 速率词一票否决（含中文与子串式 throttl / ratelimit）。
+        assert!(!responses_error_too_long(
+            400,
+            "rate limit: context_length_exceeded"
+        ));
+        assert!(!responses_error_too_long(
+            400,
+            "rate_limit context window full"
+        ));
+        assert!(!responses_error_too_long(
+            400,
+            "rate-limit prompt is too long"
+        ));
+        assert!(!responses_error_too_long(
+            400,
+            "ratelimiter prompt too long"
+        ));
+        assert!(!responses_error_too_long(
+            400,
+            "throttling context window full"
+        ));
+        assert!(!responses_error_too_long(
+            400,
+            "unthrottled token limit exceeded"
+        ));
+        assert!(!responses_error_too_long(
+            400,
+            "try again later: prompt is too long"
+        ));
+        assert!(!responses_error_too_long(
+            400,
+            "please wait prompt too long"
+        ));
+        assert!(!responses_error_too_long(
+            400,
+            "per minute context window full"
+        ));
+        assert!(!responses_error_too_long(
+            400,
+            "per hour prompt is too long"
+        ));
+        assert!(!responses_error_too_long(
+            400,
+            "per day context_length_exceeded"
+        ));
+        assert!(!responses_error_too_long(
+            400,
+            "并发过高 context_length_exceeded"
+        ));
+        assert!(!responses_error_too_long(400, "每天 token limit exceeded"));
+        assert!(!responses_error_too_long(400, "每分钟 prompt too long"));
+        assert!(!responses_error_too_long(400, "每秒 速率 上下文太长"));
+        // tpm / tpd 只认完整 ASCII 字母数字词（小写后分词）。
+        assert!(!responses_error_too_long(400, "tpm: context window full"));
+        assert!(!responses_error_too_long(400, "context window full (tpm)"));
+        assert!(!responses_error_too_long(
+            400,
+            "TPD-exceeded maximum context length"
+        ));
+        assert!(!responses_error_too_long(
+            400,
+            "tpm限流 context window full"
+        ));
+        assert!(responses_error_too_long(400, "xtpm context window full"));
+        assert!(responses_error_too_long(400, "tpm2 context window full"));
+        assert!(responses_error_too_long(400, "tpd1 prompt too long"));
+        // LONG 词表里此前没锁过的条目。
+        assert!(responses_error_too_long(413, "input is too long"));
+        assert!(responses_error_too_long(400, "too many input tokens"));
+        assert!(responses_error_too_long(400, "too many prompt tokens"));
+        assert!(responses_error_too_long(
+            400,
+            "maximum prompt length is 4096"
+        ));
+        assert!(responses_error_too_long(
+            400,
+            "maximum allowed input length"
+        ));
+        assert!(responses_error_too_long(
+            400,
+            "reduce the length of the messages"
+        ));
+        assert!(responses_error_too_long(
+            400,
+            "longer than the model's context length"
+        ));
+        assert!(responses_error_too_long(
+            400,
+            "longer than the models context length"
+        ));
+        assert!(responses_error_too_long(
+            400,
+            "longer than the model context length"
+        ));
+        assert!(responses_error_too_long(400, "configured context size"));
+        assert!(responses_error_too_long(
+            400,
+            "range of input length should be 1-10"
+        ));
+        assert!(responses_error_too_long(400, "prompt exceeds max length"));
+        assert!(responses_error_too_long(400, "available context size"));
+        assert!(responses_error_too_long(
+            400,
+            "greater than the context length"
+        ));
+        assert!(responses_error_too_long(400, "exceeded context length"));
+        assert!(responses_error_too_long(400, "exceeded max context length"));
+        assert!(responses_error_too_long(
+            400,
+            "exceeded maximum context length"
+        ));
+        assert!(responses_error_too_long(400, "context length is exceeded"));
+        assert!(responses_error_too_long(400, "context limit is exceeded"));
+        assert!(responses_error_too_long(
+            400,
+            "context window exceeds limit"
+        ));
+        assert!(responses_error_too_long(400, "context window is full"));
+        assert!(responses_error_too_long(400, "context is full"));
+        assert!(responses_error_too_long(400, "too many tokens"));
+        assert!(responses_error_too_long(400, "token limit exceeded"));
+        assert!(responses_error_too_long(400, "exceeded model token limit"));
+        assert!(!responses_error_too_long(400, "token limit is exceeded"));
+        // 三条复合规则与 input token 词组。
+        assert!(responses_error_too_long(
+            400,
+            "input token count exceeds the maximum"
+        ));
+        assert!(!responses_error_too_long(
+            400,
+            "input token count exceeds maximum"
+        ));
+        assert!(responses_error_too_long(
+            400,
+            "prompt token count of 3 exceeds the limit"
+        ));
+        assert!(!responses_error_too_long(
+            400,
+            "prompt token count of 3 exceeds limit"
+        ));
+        assert!(responses_error_too_long(
+            400,
+            "input token limit is 100 (inferhub.com)"
+        ));
+        assert!(!responses_error_too_long(
+            400,
+            "input token limit is 100 (inferhub)"
+        ));
+        assert!(responses_error_too_long(400, "input token exceeds limit"));
+        assert!(responses_error_too_long(400, "input token exceed limit"));
+        assert!(responses_error_too_long(400, "input token exceeded limit"));
+        assert!(responses_error_too_long(
+            400,
+            "input token exceeds the limit"
+        ));
+        assert!(responses_error_too_long(
+            400,
+            "input token exceed the limit"
+        ));
+        assert!(responses_error_too_long(
+            400,
+            "input token exceeded the limit"
+        ));
+        assert!(responses_error_too_long(
+            400,
+            "input token exceeds max limit"
+        ));
+        assert!(responses_error_too_long(
+            400,
+            "input token exceed max limit"
+        ));
+        assert!(responses_error_too_long(
+            400,
+            "input token exceeded max limit"
+        ));
+        assert!(responses_error_too_long(
+            400,
+            "input token exceeds maximum limit"
+        ));
+        assert!(responses_error_too_long(
+            400,
+            "input token exceed maximum limit"
+        ));
+        assert!(responses_error_too_long(
+            400,
+            "input token exceeded maximum limit"
+        ));
+        assert!(!responses_error_too_long(400, "prompt token exceeds limit"));
+        assert!(!responses_error_too_long(400, "token exceeds limit"));
+        // prompt length + input length 的复合门槛。
+        assert!(responses_error_too_long(
+            400,
+            "prompt length and input length are larger"
+        ));
+        assert!(!responses_error_too_long(
+            400,
+            "prompt length and input length are smaller"
+        ));
+        assert!(responses_error_too_long(
+            400,
+            "prompt length and input length less than"
+        ));
+        assert!(responses_error_too_long(
+            400,
+            "prompt length and input length greater"
+        ));
+        assert!(responses_error_too_long(
+            400,
+            "prompt length and input length more"
+        ));
+        assert!(responses_error_too_long(
+            400,
+            "prompt length and input length max"
+        ));
+        assert!(responses_error_too_long(
+            400,
+            "prompt length and input length exceed"
+        ));
+        assert!(!responses_error_too_long(
+            400,
+            "prompt length only exceeds max"
+        ));
+        assert!(!responses_error_too_long(
+            400,
+            "input length only exceeds max"
+        ));
+        // 中文规则：主语 + 太长/过长/超长；上下文 + 超/过长；字数太多/过多；主语 + 超 + 长度/token/令牌/字数；输入/提示词/prompt + 超过/超出 + 长度/token/令牌/字数。
+        assert!(responses_error_too_long(400, "文本超长"));
+        assert!(responses_error_too_long(400, "对话过长"));
+        assert!(responses_error_too_long(400, "消息太长了"));
+        assert!(responses_error_too_long(400, "问题超长"));
+        assert!(responses_error_too_long(400, "内容超长"));
+        assert!(responses_error_too_long(400, "prompt 超长"));
+        assert!(responses_error_too_long(400, "上下文超出限制"));
+        assert!(responses_error_too_long(400, "上下文过长"));
+        assert!(responses_error_too_long(400, "字数太多"));
+        assert!(responses_error_too_long(400, "字数过多"));
+        assert!(responses_error_too_long(400, "内容超长度"));
+        assert!(responses_error_too_long(400, "输入超字数"));
+        assert!(responses_error_too_long(400, "消息超令牌"));
+        assert!(responses_error_too_long(400, "提示词超 token"));
+        assert!(responses_error_too_long(400, "提示词超出长度"));
+        assert!(responses_error_too_long(400, "prompt 超过 token 数"));
+        assert!(!responses_error_too_long(400, "字数太少"));
+        assert!(!responses_error_too_long(400, "字数超了"));
+        assert!(!responses_error_too_long(400, "令牌超了"));
+        assert!(!responses_error_too_long(400, "上下文出问题"));
+        assert!(!responses_error_too_long(400, "文本超过限制"));
+        assert!(!responses_error_too_long(400, "提示词超出限制"));
+        assert!(!responses_error_too_long(400, "输入超过限制"));
+        assert!(!responses_error_too_long(400, "内容超出范围"));
+    }
+
+    #[test]
+    fn responses_error_too_long_verb_context_prefix_edges() {
+        // 英文动词 + 可选修饰（the / model's / models / model / maximum，按序各剥一次）+ " context"。
+        assert!(responses_error_too_long(400, "exceeds context"));
+        assert!(responses_error_too_long(400, "exceed context"));
+        assert!(responses_error_too_long(400, "exceeded context"));
+        assert!(responses_error_too_long(400, "over context"));
+        assert!(responses_error_too_long(400, "beyond context"));
+        assert!(responses_error_too_long(400, "EXCEEDS THE CONTEXT"));
+        assert!(responses_error_too_long(400, "exceeds the context"));
+        assert!(responses_error_too_long(400, "exceeds model's context"));
+        assert!(responses_error_too_long(400, "exceeds models context"));
+        assert!(responses_error_too_long(400, "exceeds model context"));
+        assert!(responses_error_too_long(400, "exceeds maximum context"));
+        assert!(responses_error_too_long(400, "exceeds the model's context"));
+        assert!(responses_error_too_long(400, "exceeds the model context"));
+        assert!(responses_error_too_long(400, "exceeds the maximum context"));
+        assert!(responses_error_too_long(400, "over the context"));
+        assert!(responses_error_too_long(400, "over the maximum context"));
+        assert!(responses_error_too_long(400, "over the model's context"));
+        assert!(responses_error_too_long(
+            400,
+            "beyond the model's maximum context"
+        ));
+        assert!(responses_error_too_long(
+            400,
+            "value exceeds the model's maximum context size"
+        ));
+        assert!(responses_error_too_long(400, "exceeded context"));
+        // 多个动词出现时继续往后找；无关的第一次出现不挡路。
+        assert!(responses_error_too_long(400, "over x over context"));
+        assert!(responses_error_too_long(
+            400,
+            "exceeds then exceeds context"
+        ));
+        // 前缀只按 the → model's → models → model → maximum 顺序各剥一次。
+        assert!(!responses_error_too_long(
+            400,
+            "exceeds model's the context"
+        ));
+        assert!(!responses_error_too_long(400, "exceeds model the context"));
+        assert!(!responses_error_too_long(400, "over maximum the context"));
+        assert!(!responses_error_too_long(400, "exceeds models' context"));
+        assert!(!responses_error_too_long(400, "exceeds the top context"));
+        assert!(!responses_error_too_long(400, "exceeds maximums context"));
+        assert!(!responses_error_too_long(
+            400,
+            "exceeds maximum models context"
+        ));
+        assert!(!responses_error_too_long(400, "exceeds conference"));
+        assert!(!responses_error_too_long(400, "exceedscontext"));
+        assert!(!responses_error_too_long(400, "context exceeds"));
+        assert!(!responses_error_too_long(400, "over contex"));
+        assert!(!responses_error_too_long(400, "over  context"));
+        // " context" 是前缀匹配："contextual" / "contexts" 也算。
+        assert!(responses_error_too_long(400, "over contextual"));
+        assert!(responses_error_too_long(400, "over contexts"));
+    }
+
+    #[test]
+    fn responses_error_overloaded_wording_and_code_priority_edges() {
+        // overloaded：529 无条件；其它 5xx 只看是否含子串 "overloaded"（忽略大小写）。
+        assert!(responses_error_overloaded(529, "anything"));
+        assert!(responses_error_overloaded(530, "overloaded"));
+        assert!(responses_error_overloaded(500, "OVERLOADED"));
+        assert!(responses_error_overloaded(500, "xoverloadedy"));
+        assert!(responses_error_overloaded(
+            503,
+            "the model is Overloaded, retry"
+        ));
+        assert!(!responses_error_overloaded(500, "over-load"));
+        assert!(!responses_error_overloaded(500, "overload"));
+        assert!(!responses_error_overloaded(499, "overloaded"));
+        assert!(!responses_error_overloaded(200, "overloaded"));
+        // code 归类优先级：太长 > 过载 > 429 > 402 > server_error。
+        assert_eq!(
+            responses_error_code(499, "context window full"),
+            "context_length_exceeded"
+        );
+        assert_eq!(
+            responses_error_code(403, "prompt is too long"),
+            "context_length_exceeded"
+        );
+        assert_eq!(
+            responses_error_code(402, "prompt is too long"),
+            "context_length_exceeded"
+        );
+        assert_eq!(
+            responses_error_code(418, "token limit exceeded"),
+            "context_length_exceeded"
+        );
+        assert_eq!(
+            responses_error_code(503, "context window full"),
+            "server_error"
+        );
+        assert_eq!(
+            responses_error_code(500, "context_length_exceeded"),
+            "server_error"
+        );
+        assert_eq!(
+            responses_error_code(529, "context window full"),
+            "server_is_overloaded"
+        );
+        assert_eq!(
+            responses_error_code(500, "overloaded"),
+            "server_is_overloaded"
+        );
+        assert_eq!(
+            responses_error_code(503, "Overloaded"),
+            "server_is_overloaded"
+        );
+        assert_eq!(
+            responses_error_code(402, "overloaded"),
+            "insufficient_quota"
+        );
+        assert_eq!(
+            responses_error_code(429, "context window full"),
+            "rate_limit_exceeded"
+        );
+        assert_eq!(
+            responses_error_code(429, "overloaded"),
+            "rate_limit_exceeded"
+        );
+        assert_eq!(responses_error_code(429, "anything"), "rate_limit_exceeded");
+        assert_eq!(responses_error_code(402, "no credit"), "insufficient_quota");
+        assert_eq!(responses_error_code(402, "any"), "insufficient_quota");
+        assert_eq!(responses_error_code(499, "overloaded"), "server_error");
+        assert_eq!(responses_error_code(400, "overloaded"), "server_error");
+        assert_eq!(
+            responses_error_code(200, "context window full"),
+            "server_error"
+        );
+        assert_eq!(
+            responses_error_code(302, "prompt is too long"),
+            "server_error"
+        );
+        assert_eq!(responses_error_code(401, "bad"), "server_error");
+        assert_eq!(responses_error_code(400, "bad"), "server_error");
+        assert_eq!(
+            responses_error_code(400, "max_tokens context window full"),
+            "server_error"
+        );
+        assert_eq!(
+            responses_error_code(400, "rate limit prompt is too long"),
+            "server_error"
+        );
+        assert_eq!(
+            responses_error_code(400, "请稍后重试 prompt too long"),
+            "server_error"
+        );
+        assert_eq!(
+            responses_error_code(400, "prompt is too long"),
+            "context_length_exceeded"
+        );
+        assert_eq!(
+            responses_error_code(400, "内容太长了"),
+            "context_length_exceeded"
+        );
+        assert_eq!(responses_error_code(500, "max_tokens"), "server_error");
+    }
 }
