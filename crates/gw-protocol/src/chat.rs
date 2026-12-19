@@ -12639,4 +12639,274 @@ mod tests {
         assert!(!with_reasoning_on_tool_turns(&mut other));
         assert_eq!(other, o0);
     }
+
+    // ---- §4.381：developer_as_system / reasoning_details_as_content / mistral_thinking 的非对象体、null 字段、非字符串思考与多字段优先级；kimi_model / mistral_model 大小写与子串边界 ----
+
+    #[test]
+    fn developer_and_reasoning_details_non_object_and_null_messages_edges() {
+        // developer_as_system：非对象体、非数组 messages（含 null / 数字 / 字符串）逐字节不动。
+        for body in [json!(null), json!(true), json!(7), json!("x"), json!([])] {
+            let mut a = body.clone();
+            assert!(!developer_as_system(&mut a), "{body}");
+            assert_eq!(a, body);
+        }
+        for msgs in [
+            json!(null),
+            json!("x"),
+            json!(7),
+            json!({"role": "developer"}),
+        ] {
+            let mut b = json!({"model": "m", "messages": msgs});
+            let b0 = b.clone();
+            assert!(!developer_as_system(&mut b));
+            assert_eq!(b, b0);
+        }
+        // 混合消息：null / 数字 / 数组被跳过，developer 轮其余字段（缺 content 也算）原样保留。
+        let mut mix = json!({"messages": [
+            null,
+            7,
+            ["junk"],
+            {"role": "developer", "name": "dev"},
+            {"role": "user", "content": "hi"}
+        ]});
+        assert!(developer_as_system(&mut mix));
+        assert_eq!(mix["messages"][0], json!(null));
+        assert_eq!(mix["messages"][1], json!(7));
+        assert_eq!(mix["messages"][2], json!(["junk"]));
+        assert_eq!(mix["messages"][3], json!({"role": "system", "name": "dev"}));
+        assert_eq!(mix["messages"][4], json!({"role": "user", "content": "hi"}));
+
+        // reasoning_details_as_content：非对象体与非数组 messages 不动。
+        for body in [json!(null), json!(true), json!(7), json!("x"), json!([])] {
+            let mut a = body.clone();
+            assert!(!reasoning_details_as_content(&mut a), "{body}");
+            assert_eq!(a, body);
+        }
+        for msgs in [json!(null), json!("x"), json!(7)] {
+            let mut b = json!({"model": "m", "messages": msgs});
+            let b0 = b.clone();
+            assert!(!reasoning_details_as_content(&mut b));
+            assert_eq!(b, b0);
+        }
+        // reasoning_details: null 也算键存在：删键返回 true；顶层 reasoning 有值仍会搬进 reasoning_content。
+        let mut dnull = json!({"messages": [
+            {"role": "assistant", "content": "x", "reasoning_details": null, "reasoning": "old"}
+        ]});
+        assert!(reasoning_details_as_content(&mut dnull));
+        assert!(dnull["messages"][0].get("reasoning_details").is_none());
+        assert_eq!(dnull["messages"][0]["reasoning_content"], json!("old"));
+        assert!(dnull["messages"][0].get("reasoning").is_none());
+        // reasoning_details: null 且无其它思考字段：只删键返回 true，不写 reasoning_content。
+        let mut dnull2 = json!({"messages": [
+            {"role": "assistant", "content": "x", "reasoning_details": null}
+        ]});
+        assert!(reasoning_details_as_content(&mut dnull2));
+        assert!(dnull2["messages"][0].get("reasoning_details").is_none());
+        assert!(dnull2["messages"][0].get("reasoning_content").is_none());
+        assert_eq!(dnull2["messages"][0]["content"], json!("x"));
+        // 非对象消息跳过，后面的 assistant 照常改。
+        let mut mixed = json!({"messages": [
+            "junk",
+            7,
+            null,
+            {"role": "assistant", "reasoning_details": [{"text": "t"}]}
+        ]});
+        assert!(reasoning_details_as_content(&mut mixed));
+        assert_eq!(mixed["messages"][0], json!("junk"));
+        assert_eq!(mixed["messages"][1], json!(7));
+        assert_eq!(mixed["messages"][2], json!(null));
+        assert_eq!(mixed["messages"][3]["reasoning_content"], json!("t"));
+        // 非字符串 reasoning_content 视同缺失：从 details 填，并删掉 reasoning。
+        let mut num = json!({"messages": [
+            {"role": "assistant", "reasoning_content": 7, "reasoning": 9,
+             "reasoning_details": [{"text": "from details"}]}
+        ]});
+        assert!(reasoning_details_as_content(&mut num));
+        assert_eq!(
+            num["messages"][0]["reasoning_content"],
+            json!("from details")
+        );
+        assert!(num["messages"][0].get("reasoning").is_none());
+        assert!(num["messages"][0].get("reasoning_details").is_none());
+        // 空白串是非空字符串：保留原值，不搬思考，reasoning 也不删。
+        let mut ws = json!({"messages": [
+            {"role": "assistant", "reasoning_content": "   ", "reasoning": "r",
+             "reasoning_details": [{"text": "x"}]}
+        ]});
+        assert!(reasoning_details_as_content(&mut ws));
+        assert_eq!(ws["messages"][0]["reasoning_content"], json!("   "));
+        assert_eq!(ws["messages"][0]["reasoning"], json!("r"));
+        assert!(ws["messages"][0].get("reasoning_details").is_none());
+        // 顶层 reasoning_text 优先于 details 且写入后不被删除（只删 reasoning）。
+        let mut rt = json!({"messages": [
+            {"role": "assistant", "reasoning_content": null, "reasoning_text": "top",
+             "reasoning_details": [{"text": "d"}]}
+        ]});
+        assert!(reasoning_details_as_content(&mut rt));
+        assert_eq!(rt["messages"][0]["reasoning_content"], json!("top"));
+        assert_eq!(rt["messages"][0]["reasoning_text"], json!("top"));
+        assert!(rt["messages"][0].get("reasoning_details").is_none());
+        // 空串 reasoning_content + 空 details：只删键，空串原样留下。
+        let mut empty = json!({"messages": [
+            {"role": "assistant", "reasoning_content": "", "reasoning_details": []}
+        ]});
+        assert!(reasoning_details_as_content(&mut empty));
+        assert_eq!(empty["messages"][0]["reasoning_content"], json!(""));
+        assert!(empty["messages"][0].get("reasoning_details").is_none());
+    }
+
+    #[test]
+    fn mistral_thinking_content_shapes_and_all_fields_edges() {
+        // 非对象体 / 非数组 messages 不动。
+        for body in [json!(null), json!(true), json!(7), json!("x"), json!([])] {
+            let mut a = body.clone();
+            assert!(!mistral_thinking(&mut a), "{body}");
+            assert_eq!(a, body);
+        }
+        for msgs in [json!(null), json!("x"), json!(7)] {
+            let mut b = json!({"model": "m", "messages": msgs});
+            let b0 = b.clone();
+            assert!(!mistral_thinking(&mut b));
+            assert_eq!(b, b0);
+        }
+        // 数字 content：不算列表也不算非空字符串，content 只剩思考 part。
+        let mut num = json!({"messages": [
+            {"role": "assistant", "content": 7, "reasoning_content": "w"}
+        ]});
+        assert!(mistral_thinking(&mut num));
+        assert_eq!(
+            num["messages"][0]["content"],
+            json!([{"type": "thinking", "thinking": [{"type": "text", "text": "w"}]}])
+        );
+        assert!(num["messages"][0].get("reasoning_content").is_none());
+        // 空数组 content：只剩思考 part；空串 content 同理。
+        let mut arr = json!({"messages": [
+            {"role": "assistant", "content": [], "reasoning": "w"}
+        ]});
+        assert!(mistral_thinking(&mut arr));
+        assert_eq!(
+            arr["messages"][0]["content"],
+            json!([{"type": "thinking", "thinking": [{"type": "text", "text": "w"}]}])
+        );
+        let mut es = json!({"messages": [
+            {"role": "assistant", "content": "", "reasoning_text": "w"}
+        ]});
+        assert!(mistral_thinking(&mut es));
+        assert_eq!(
+            es["messages"][0]["content"],
+            json!([{"type": "thinking", "thinking": [{"type": "text", "text": "w"}]}])
+        );
+        assert!(es["messages"][0].get("reasoning_text").is_none());
+        // 四个字段同时存在：reasoning_content 优先，四个全删。
+        let mut all = json!({"messages": [
+            {"role": "assistant", "content": "ans", "name": "a1",
+             "reasoning_content": "c", "reasoning": "r",
+             "reasoning_text": "t", "reasoning_details": [{"text": "d"}]}
+        ]});
+        assert!(mistral_thinking(&mut all));
+        let m = &all["messages"][0];
+        assert_eq!(
+            m["content"],
+            json!([
+                {"type": "thinking", "thinking": [{"type": "text", "text": "c"}]},
+                {"type": "text", "text": "ans"}
+            ])
+        );
+        assert_eq!(m["name"], json!("a1"));
+        for k in [
+            "reasoning_content",
+            "reasoning",
+            "reasoning_text",
+            "reasoning_details",
+        ] {
+            assert!(m.get(k).is_none(), "{k}");
+        }
+        // 空白 reasoning_content 先被取到即算空白：后面的 reasoning 被删但不搬，content 不动。
+        let mut ws = json!({"messages": [
+            {"role": "assistant", "content": "keep", "reasoning_content": "   ", "reasoning": "real"}
+        ]});
+        assert!(mistral_thinking(&mut ws));
+        assert_eq!(ws["messages"][0]["content"], json!("keep"));
+        for k in ["reasoning_content", "reasoning"] {
+            assert!(ws["messages"][0].get(k).is_none(), "{k}");
+        }
+        // 非字符串字段跳过：reasoning_content: 7 + reasoning: "r" 取 "r"。
+        let mut odd = json!({"messages": [
+            {"role": "assistant", "content": null, "reasoning_content": 7, "reasoning": "r"}
+        ]});
+        assert!(mistral_thinking(&mut odd));
+        assert_eq!(
+            odd["messages"][0]["content"],
+            json!([{"type": "thinking", "thinking": [{"type": "text", "text": "r"}]}])
+        );
+        assert!(odd["messages"][0].get("reasoning_content").is_none());
+        // 只有 reasoning_details: null：删字段返回 true，内容不变。
+        let mut dn = json!({"messages": [
+            {"role": "assistant", "content": "keep", "reasoning_details": null}
+        ]});
+        assert!(mistral_thinking(&mut dn));
+        assert_eq!(dn["messages"][0]["content"], json!("keep"));
+        assert!(dn["messages"][0].get("reasoning_details").is_none());
+        // 缺 role / 非字符串 role：只删字段，不写 content。
+        for odd_role in [json!(null), json!(7)] {
+            let mut nr = json!({"messages": [
+                {"role": odd_role, "content": "stray", "reasoning_content": "x"}
+            ]});
+            assert!(mistral_thinking(&mut nr));
+            assert_eq!(nr["messages"][0]["content"], json!("stray"));
+            assert!(nr["messages"][0].get("reasoning_content").is_none());
+        }
+        let mut miss = json!({"messages": [
+            {"content": "stray", "reasoning": "x"}
+        ]});
+        assert!(mistral_thinking(&mut miss));
+        assert_eq!(miss["messages"][0], json!({"content": "stray"}));
+        // 非对象消息跳过，后面的 assistant 照常改。
+        let mut mixed = json!({"messages": [
+            "junk",
+            7,
+            null,
+            {"role": "assistant", "reasoning_content": "z"}
+        ]});
+        assert!(mistral_thinking(&mut mixed));
+        assert_eq!(mixed["messages"][0], json!("junk"));
+        assert_eq!(mixed["messages"][1], json!(7));
+        assert_eq!(mixed["messages"][2], json!(null));
+        assert_eq!(
+            mixed["messages"][3]["content"],
+            json!([{"type": "thinking", "thinking": [{"type": "text", "text": "z"}]}])
+        );
+    }
+
+    #[test]
+    fn kimi_and_mistral_model_name_case_and_substring_edges() {
+        for m in [
+            "KIMI",
+            "Moonshot",
+            "vendor/Moonshot-V1",
+            "openrouter/moonshotai/kimi-k2-thinking",
+            "akimi-embed",
+        ] {
+            assert!(kimi_model(m), "{m}");
+        }
+        for m in ["kim", "moonsh", "gemma", "qwen", "k1mi", "moon-shot"] {
+            assert!(!kimi_model(m), "{m}");
+        }
+        for m in [
+            "MISTRAL",
+            "Mistral-Large",
+            "openrouter/mistralai/ministral-3b",
+            "PIXTRAL-12B",
+            "MAGISTRAL",
+            "CODEstrAL",
+            "x-mistral-y",
+        ] {
+            assert!(mistral_model(m), "{m}");
+        }
+        for m in [
+            "mistr", "ministr", "pixtra", "magistra", "codestra", "llama", "qwen",
+        ] {
+            assert!(!mistral_model(m), "{m}");
+        }
+    }
 }
