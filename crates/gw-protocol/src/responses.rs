@@ -8245,4 +8245,403 @@ mod tests {
         assert_eq!(enc.think_output_idx, Some(4));
         assert_eq!(out.len(), 2);
     }
+    // ---- §4.403：responses.rs 三个纯测试：直接调用 close_open_items 的关项顺序/工具按 index 键序/未 added 与已 closed 跳过/取走 finished；emit_completed 的幂等、created 先补与 usage 透传；emit_failed 的 created/failed 帧、错误对象、output 与终态保护 ----
+
+    #[test]
+    fn close_open_items_direct_order_unadded_closed_and_idempotence_edges() {
+        let ev = |v: Value| SseEvent {
+            event: String::new(),
+            data: v.to_string(),
+        };
+        let mut enc = ResponsesStreamEncoder::new("m403");
+        let mut out: Vec<Bytes> = Vec::new();
+        assert!(enc.close_open_items(&mut out).is_empty());
+        assert!(out.is_empty());
+
+        // 工具到达顺序 index 3 -> 1 -> 0（无名无参、永不 added）；index 3 再补参数。
+        out.extend(
+            enc.on_event(ev(json!({"choices": [{"delta": {"tool_calls": [
+                {"index": 3, "id": "call_b", "function": {"name": "beta", "arguments": "{\"b\":"}}
+            ]}}]}))),
+        );
+        out.extend(
+            enc.on_event(ev(json!({"choices": [{"delta": {"tool_calls": [
+                {"index": 1, "id": "call_a", "function": {"name": "alpha", "arguments": "{}"}}
+            ]}}]}))),
+        );
+        out.extend(
+            enc.on_event(ev(json!({"choices": [{"delta": {"tool_calls": [
+                {"index": 0}
+            ]}}]}))),
+        );
+        out.extend(
+            enc.on_event(ev(json!({"choices": [{"delta": {"tool_calls": [
+                {"index": 3, "function": {"arguments": "2}"}}
+            ]}}]}))),
+        );
+        assert_eq!(enc.tools.len(), 3);
+        assert_eq!(enc.tools[&3].output_index, 0);
+        assert_eq!(enc.tools[&1].output_index, 1);
+        assert_eq!(enc.tools[&0].output_index, 2);
+        assert!(!enc.tools[&0].added);
+        assert_eq!(enc.next_output_index, 3);
+
+        // 直接开正文项与思考项，让两者同时处于打开状态（on_event 会互相关掉）。
+        let msg_idx = enc.ensure_msg_started(&mut out);
+        enc.text_acc.push_str("hello");
+        let think_idx = enc.ensure_think_started(&mut out);
+        enc.think_acc.push_str("hmm");
+        assert_eq!((msg_idx, think_idx), (3, 4));
+        assert!(enc.finished.is_empty());
+        out.clear();
+
+        let final_output = enc.close_open_items(&mut out);
+        let f = frames_of(&out);
+        let names: Vec<&str> = f.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "response.output_text.done",
+                "response.content_part.done",
+                "response.output_item.done",
+                "response.reasoning_summary_text.done",
+                "response.reasoning_summary_part.done",
+                "response.output_item.done",
+                "response.function_call_arguments.done",
+                "response.output_item.done",
+                "response.function_call_arguments.done",
+                "response.output_item.done",
+            ]
+        );
+        assert_eq!(f[0].1["text"], "hello");
+        assert_eq!(f[0].1["output_index"], 3);
+        assert_eq!(f[0].1["item_id"], json!(enc.msg_item_id));
+        assert_eq!(f[2].1["item"]["type"], "message");
+        assert_eq!(f[2].1["item"]["content"][0]["text"], "hello");
+        assert_eq!(f[3].1["text"], "hmm");
+        assert_eq!(f[3].1["output_index"], 4);
+        assert_eq!(f[3].1["item_id"], json!(enc.think_item_id));
+        assert_eq!(f[5].1["item"]["type"], "reasoning");
+        assert_eq!(f[5].1["item"]["summary"][0]["text"], "hmm");
+
+        // 工具按 BTreeMap 的 index 键升序关闭：index 1 先于 index 3（即使 index 3 的 output_index 更小）。
+        assert_eq!(f[6].1["item_id"], json!(enc.tools[&1].item_id));
+        assert_eq!(f[6].1["output_index"], 1);
+        assert_eq!(f[6].1["arguments"], "{}");
+        assert_eq!(f[7].1["item"]["call_id"], "call_a");
+        assert_eq!(f[7].1["item"]["name"], "alpha");
+        assert_eq!(f[7].1["item"]["status"], "completed");
+        assert_eq!(f[8].1["item_id"], json!(enc.tools[&3].item_id));
+        assert_eq!(f[8].1["output_index"], 0);
+        assert_eq!(f[8].1["arguments"], "{\"b\":2}");
+        assert_eq!(f[9].1["item"]["call_id"], "call_b");
+        assert_eq!(f[9].1["item"]["name"], "beta");
+        assert!(!out
+            .iter()
+            .any(|b| String::from_utf8_lossy(b).contains("fc_")
+                && String::from_utf8_lossy(b).contains(&enc.tools[&0].item_id)));
+
+        // 返回值 = 刚关闭的正文、思考、工具（未 added 与 index 0 不出现）。
+        let types: Vec<&str> = final_output
+            .iter()
+            .map(|v| v["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            types,
+            vec!["message", "reasoning", "function_call", "function_call"]
+        );
+        assert_eq!(final_output[0]["id"], json!(enc.msg_item_id));
+        assert_eq!(final_output[1]["id"], json!(enc.think_item_id));
+        assert_eq!(final_output[2]["name"], "alpha");
+        assert_eq!(final_output[3]["name"], "beta");
+        assert_eq!(final_output[3]["arguments"], "{\"b\":2}");
+        assert!(enc.finished.is_empty());
+        assert!(enc.msg_closed);
+        assert!(enc.think_closed);
+        assert!(enc.tools[&1].closed);
+        assert!(enc.tools[&3].closed);
+        assert!(!enc.tools[&0].closed);
+
+        // 幂等：第二次不再出帧也不改 tools 的 closed 标记。
+        out.clear();
+        assert!(enc.close_open_items(&mut out).is_empty());
+        assert!(out.is_empty());
+        assert_eq!(enc.close_open_items(&mut out), Vec::<Value>::new());
+    }
+
+    #[test]
+    fn emit_completed_direct_created_usage_close_and_idempotence_edges() {
+        let ev = |v: Value| SseEvent {
+            event: String::new(),
+            data: v.to_string(),
+        };
+        // 1) 全新编码器直接 emit_completed：先补 created，再发 completed，output 为空。
+        let mut enc = ResponsesStreamEncoder::new("m2");
+        let mut out: Vec<Bytes> = Vec::new();
+        enc.emit_completed(&mut out);
+        let f = frames_of(&out);
+        let names: Vec<&str> = f.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["response.created", "response.completed"]);
+        assert_eq!(f[0].1["response"]["status"], "in_progress");
+        assert_eq!(f[0].1["response"]["output"], json!([]));
+        assert_eq!(
+            f[1].1["response"],
+            json!({
+                "id": enc.resp_id,
+                "object": "response",
+                "model": "m2",
+                "status": "completed",
+                "output": [],
+                "usage": {}
+            })
+        );
+        // 幂等：重复 emit_completed / finish / on_event 都不再出帧。
+        out.clear();
+        enc.emit_completed(&mut out);
+        assert!(out.is_empty());
+        assert!(enc.finish().is_empty());
+        assert!(enc
+            .on_event(ev(json!({"choices": [{"delta": {"content": "late"}}]})))
+            .is_empty());
+
+        // 2) created 已发、已有 finished 项 + 同时开着的正文/思考/工具：usage 透传，不重复 created。
+        let mut enc2 = ResponsesStreamEncoder::new("m2b");
+        let mut out2: Vec<Bytes> = Vec::new();
+        out2.extend(enc2.on_event(ev(
+            json!({"choices": [{"delta": {"reasoning_content": "why"}}]}),
+        )));
+        out2.extend(enc2.on_event(ev(json!({"choices": [{"delta": {"content": "hi"}}]}))));
+        out2.extend(
+            enc2.on_event(ev(json!({"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "id": "call_f", "function": {"name": "f", "arguments": "{}"}}
+            ]}}]}))),
+        );
+        out2.extend(enc2.on_event(ev(json!({"usage": {"total_tokens": 9}}))));
+        assert_eq!(enc2.usage, json!({"total_tokens": 9}));
+        assert_eq!(enc2.finished.len(), 2);
+        let think_idx = enc2.ensure_think_started(&mut out2);
+        enc2.think_acc.push_str("later");
+        let msg_idx = enc2.ensure_msg_started(&mut out2);
+        enc2.text_acc.push_str("tail");
+        assert_eq!((think_idx, msg_idx), (3, 4));
+        out2.clear();
+        enc2.emit_completed(&mut out2);
+        let f2 = frames_of(&out2);
+        let names2: Vec<&str> = f2.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names2,
+            vec![
+                "response.output_text.done",
+                "response.content_part.done",
+                "response.output_item.done",
+                "response.reasoning_summary_text.done",
+                "response.reasoning_summary_part.done",
+                "response.output_item.done",
+                "response.function_call_arguments.done",
+                "response.output_item.done",
+                "response.completed",
+            ]
+        );
+        assert_eq!(f2[0].1["text"], "tail");
+        assert_eq!(f2[0].1["output_index"], 4);
+        assert_eq!(f2[3].1["text"], "later");
+        assert_eq!(f2[3].1["output_index"], 3);
+        assert_eq!(f2[7].1["item"]["name"], "f");
+        let done = &f2[8].1;
+        assert_eq!(done["type"], "response.completed");
+        let resp = &done["response"];
+        assert_eq!(resp["id"], json!(enc2.resp_id));
+        assert_eq!(resp["object"], "response");
+        assert_eq!(resp["model"], "m2b");
+        assert_eq!(resp["status"], "completed");
+        assert_eq!(resp["usage"], json!({"total_tokens": 9}));
+        let output = resp["output"].as_array().unwrap();
+        let otypes: Vec<&str> = output.iter().map(|v| v["type"].as_str().unwrap()).collect();
+        assert_eq!(
+            otypes,
+            vec![
+                "reasoning",
+                "message",
+                "message",
+                "reasoning",
+                "function_call"
+            ]
+        );
+        assert_eq!(output[0]["summary"][0]["text"], "why");
+        assert_eq!(output[1]["content"][0]["text"], "hi");
+        assert_eq!(output[2]["content"][0]["text"], "tail");
+        assert_eq!(output[3]["summary"][0]["text"], "later");
+        assert_eq!(output[4]["call_id"], "call_f");
+        assert!(enc2.finished.is_empty());
+        assert!(out2
+            .iter()
+            .all(|b| !String::from_utf8_lossy(b).contains("response.created")));
+        // 完成后再调用 emit_completed / on_event 无输出。
+        out2.clear();
+        enc2.emit_completed(&mut out2);
+        assert!(out2.is_empty());
+        assert!(enc2.on_event(ev(json!({}))).is_empty());
+
+        // 3) 未 created 的 finish 不出帧；created 后 finish 只补一帧 completed。
+        let mut enc3 = ResponsesStreamEncoder::new("m3");
+        assert!(enc3.finish().is_empty());
+        let _ = enc3.on_event(ev(json!({"choices": [{"delta": {"content": "x"}}]})));
+        let fin = enc3.finish();
+        let f3 = frames_of(&fin);
+        let names3: Vec<&str> = f3.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names3,
+            vec![
+                "response.output_text.done",
+                "response.content_part.done",
+                "response.output_item.done",
+                "response.completed",
+            ]
+        );
+        assert_eq!(f3[3].1["response"]["output"][0]["content"][0]["text"], "x");
+        assert_eq!(f3[3].1["response"]["usage"], json!({}));
+        assert!(enc3.finish().is_empty());
+    }
+
+    #[test]
+    fn emit_failed_direct_created_error_output_and_terminal_guards_edges() {
+        let ev = |v: Value| SseEvent {
+            event: String::new(),
+            data: v.to_string(),
+        };
+        // 1) 全新编码器 emit_failed：created + failed，无 usage。
+        let mut enc = ResponsesStreamEncoder::new("m3");
+        let mut out: Vec<Bytes> = Vec::new();
+        enc.emit_failed(&mut out, "bad_code", "something broke");
+        let f = frames_of(&out);
+        let names: Vec<&str> = f.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["response.created", "response.failed"]);
+        assert_eq!(f[0].1["response"]["status"], "in_progress");
+        let failed = &f[1].1;
+        assert_eq!(failed["type"], "response.failed");
+        let resp = &failed["response"];
+        assert_eq!(resp["id"], json!(enc.resp_id));
+        assert_eq!(resp["object"], "response");
+        assert_eq!(resp["model"], "m3");
+        assert_eq!(resp["status"], "failed");
+        assert_eq!(resp["output"], json!([]));
+        assert_eq!(
+            resp["error"],
+            json!({"code": "bad_code", "message": "something broke"})
+        );
+        assert!(resp.get("usage").is_none());
+        assert!(enc.completed);
+        assert!(enc.created_sent);
+
+        // 失败是终态：后续 emit_failed / emit_completed / finish / on_event 都静默。
+        out.clear();
+        enc.emit_failed(&mut out, "again", "again");
+        assert!(out.is_empty());
+        enc.emit_completed(&mut out);
+        assert!(out.is_empty());
+        assert!(enc.finish().is_empty());
+        assert!(enc
+            .on_event(ev(json!({"choices": [{"delta": {"content": "late"}}]})))
+            .is_empty());
+        assert!(enc
+            .on_event(ev(json!({"error": {"message": "late", "status": 500}})))
+            .is_empty());
+
+        // 2) 已发 created、已有 finished 项与同时开着的正文/思考/工具：先关项，再发 failed，output 带全部项。
+        let mut enc2 = ResponsesStreamEncoder::new("m3b");
+        let mut out2: Vec<Bytes> = Vec::new();
+        out2.extend(enc2.on_event(ev(
+            json!({"choices": [{"delta": {"reasoning_content": "t"}}]}),
+        )));
+        out2.extend(enc2.on_event(ev(json!({"choices": [{"delta": {"content": "a"}}]}))));
+        out2.extend(
+            enc2.on_event(ev(json!({"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "id": "call_k", "function": {"name": "fn", "arguments": "{\"k\":1}"}}
+            ]}}]}))),
+        );
+        let think_idx = enc2.ensure_think_started(&mut out2);
+        enc2.think_acc.push('b');
+        let msg_idx = enc2.ensure_msg_started(&mut out2);
+        enc2.text_acc.push('c');
+        assert_eq!((think_idx, msg_idx), (3, 4));
+        out2.clear();
+        enc2.emit_failed(&mut out2, "rate_limit_exceeded", "slow down");
+        let f2 = frames_of(&out2);
+        let names2: Vec<&str> = f2.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names2,
+            vec![
+                "response.output_text.done",
+                "response.content_part.done",
+                "response.output_item.done",
+                "response.reasoning_summary_text.done",
+                "response.reasoning_summary_part.done",
+                "response.output_item.done",
+                "response.function_call_arguments.done",
+                "response.output_item.done",
+                "response.failed",
+            ]
+        );
+        assert_eq!(f2[0].1["text"], "c");
+        assert_eq!(f2[0].1["output_index"], 4);
+        assert_eq!(f2[3].1["text"], "b");
+        assert_eq!(f2[3].1["output_index"], 3);
+        assert_eq!(f2[7].1["item"]["call_id"], "call_k");
+        assert_eq!(f2[7].1["item"]["arguments"], "{\"k\":1}");
+        let failed2 = &f2[8].1;
+        assert_eq!(failed2["type"], "response.failed");
+        let resp2 = &failed2["response"];
+        assert_eq!(resp2["status"], "failed");
+        assert_eq!(
+            resp2["error"],
+            json!({"code": "rate_limit_exceeded", "message": "slow down"})
+        );
+        assert!(resp2.get("usage").is_none());
+        let output = resp2["output"].as_array().unwrap();
+        let otypes: Vec<&str> = output.iter().map(|v| v["type"].as_str().unwrap()).collect();
+        assert_eq!(
+            otypes,
+            vec![
+                "reasoning",
+                "message",
+                "message",
+                "reasoning",
+                "function_call"
+            ]
+        );
+        assert_eq!(output[0]["summary"][0]["text"], "t");
+        assert_eq!(output[1]["content"][0]["text"], "a");
+        assert_eq!(output[2]["content"][0]["text"], "c");
+        assert_eq!(output[3]["summary"][0]["text"], "b");
+        assert_eq!(output[4]["name"], "fn");
+        assert!(enc2.completed);
+        assert!(out2
+            .iter()
+            .all(|b| !String::from_utf8_lossy(b).contains("response.created")));
+        out2.clear();
+        enc2.emit_completed(&mut out2);
+        assert!(out2.is_empty());
+        assert!(enc2.finish().is_empty());
+
+        // 3) 空 code / 空 message 与空 model 原样保留。
+        let mut enc3 = ResponsesStreamEncoder::new("");
+        let mut out3: Vec<Bytes> = Vec::new();
+        enc3.emit_failed(&mut out3, "", "");
+        let f3 = frames_of(&out3);
+        assert_eq!(f3.len(), 2);
+        assert_eq!(f3[0].1["response"]["model"], "");
+        let failed3 = &f3[1].1["response"];
+        assert_eq!(failed3["model"], "");
+        assert_eq!(failed3["error"], json!({"code": "", "message": ""}));
+        assert!(failed3["id"].as_str().unwrap().starts_with("resp_"));
+
+        // 4) 已 completed 后再 emit_failed 无输出。
+        let mut enc4 = ResponsesStreamEncoder::new("m4");
+        let mut out4: Vec<Bytes> = Vec::new();
+        enc4.emit_completed(&mut out4);
+        assert_eq!(frames_of(&out4).len(), 2);
+        out4.clear();
+        enc4.emit_failed(&mut out4, "x", "y");
+        assert!(out4.is_empty());
+    }
 }
