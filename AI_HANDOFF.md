@@ -52935,6 +52935,96 @@ if let Some(desc) = d.get("description") {
 4. **未移植**：无新项。
 5. **接续候选**：(a) `responses.rs` 请求侧边界（`input` 数组/字符串、`instructions`、`previous_response_id`、`tools` 各型）；(b) `completions.rs` `CompletionsStreamEncoder` 剩余 finish/error 边界；(c) `chat.rs` 剩余 `chat_delta`/`text_of`/`role_of`/`first_choice`/`resp_model` 直接单测；(d) 继续巡查上游 yetone/magpie 新提交。
 
+### 4.367 responses.rs 十一个私有助手直接单测：文件类型与附件、input_file 字段、parts 转 Chat、reminder/reasoning/attach、命名空间与搜到的工具、工具升格去重、custom 工具形状、response_format、allowed_tools、流错误厂商码与过载 / 超长归类
+
+#### 4.367.1 本轮范围与依据
+
+§4.351 / §4.354 只碰了 `responses.rs` 流式回复侧的收口；请求侧（Responses → Chat）与错误归类里有一批**私有助手**只被 `request_to_chat` / `responses_error_code` 间接带到，或者引用了但没锁住边界（`file_media_type` / `chat_attachment` / `input_file_fields` / `agent_message_content` / `reminder_text` / `reasoning_item_text` / `attach_reasoning_content` / `push_assistant` / `namespace_encoded` / `push_lifted_tool` / `push_unique_tool` / `found_names` / `custom_schema` / `custom_description` / `chat_function_from_responses` / `allowed_tool_names` / `stream_error_vendor_code` / `responses_error_overloaded` / `responses_error_too_long` 此前零直接测试引用；`split_namespaced` / `search_found` / `chat_response_format` / `encoded_tool_names` 各只有 1 处先行覆盖）。本轮把它们各自的**查表、优先级、空值、类型错与顺序**边界逐一写成直接单测，生产代码一行不改。
+
+- `file_media_type`（L15–51）：按最后一个 `.` 后小写后缀查 33 个 MIME；无点 / 未知 → `None`。
+- `chat_attachment`（L61–84）：`data:` URL 取媒体类型（去 `;base64`，空→`application/octet-stream`）、body 为空不算 data；裸 data 用文件名后缀推类型；只有 `file_id` 时 `[attachment <类型>: <id>]`；data 与 id 都空 → `None`（哪怕有文件名）。
+- `input_file_fields`（L91–114）：扁平字段优先、空串回落嵌套 `file` 对象；`file_url` 只在 `allow_file_url=true` 且 `file_data` 都空时读，且只读顶层。
+- `content_parts_to_chat`（L116–168）/ `agent_message_content`（L178–193）：已知 kind → text / image_url / input_file（或整串）；未知 kind 原样；非对象项丢；空 → `""`；全 text 拼串；`agent_message_content` 对数组先滤白名单 kind。
+- `reminder_text`（L197–213）/ `reasoning_item_text`（L218–239）/ `attach_reasoning_content`（L243–258）/ `push_assistant`（L263–269）。
+- `namespace_encoded`（L271–293）/ `encoded_tool_names`（L296–306）/ `split_namespaced`（L309–318）/ `push_lifted_tool`（L332–359）/ `push_unique_tool`（L361–374）/ `found_names`（L385–417）/ `search_found`（L420–430）。
+- `custom_schema`（L445–452）/ `custom_description`（L454–480）/ `chat_function_from_responses`（L482–505）。
+- `chat_response_format`（L523–573）/ `allowed_tool_names`（L581–619）。
+- `stream_error_vendor_code`（L1184–1201）/ `responses_error_overloaded`（L1206–1208）/ `responses_error_too_long`（L1214–1391）/ `responses_error_code`（L1397–1409）。
+
+本轮**只加 11 个纯测试**（`mod tests` 末尾 L4024–4748），`responses.rs` 生产代码 L1–1901 与 §4.354 发布版本逐字节一致，无相关输入逐字节等价旧路径。
+
+#### 4.367.2 规则表
+
+**文件类型与附件（测试 1–2）**：`file_media_type`：`a.png`→image/png、`dir/a.JPG`→image/jpeg、`x.tar.gz`→application/gzip（取最后一段）、`a.htm`→text/html、`a.mjs`→text/javascript、`a.tif`→image/tiff、`a.xlsx`→OOXML sheet；`""` / `noext` / `a.` / `trailingpng` / `a.unknownext`→`None`；`a.png.txt`→text/plain；`.png`→image/png、`.hidden`→None。`chat_attachment`：`("data:image/png;base64,AAAA","","")`→`[attachment image/png]`；`("data:;base64,AAAA","","")`→`[attachment application/octet-stream]`；`("data:text/plain,hi","","x.png")`→`[attachment text/plain]`（data 优先）；`("data:image/png;base64,","f1","")`→`[attachment application/octet-stream: f1]`（空 body 走 id 分支）；`("data:image/png","","")`/`("data:image/png;base64,","","")`→`None`；`("QUJD","","a.pdf")`→`[attachment application/pdf]`；`("QUJD","","")`→octet-stream；`("QUJD","","a.??")`→octet-stream；`("","","a.pdf")`→`None`；`("","file-9","a.pdf")`→`[attachment application/pdf: file-9]`；`("","file-9","")`→octet-stream + id；`("","","")`→`None`。
+
+**input_file_fields（测试 3）**：扁平三字段齐全 → 原样；只有嵌套 → 嵌套三值；`file_id:""` + `filename:"flat.txt"` + 嵌套 `{file_id:"inner", filename:"inner.txt", file_data:"CCC"}` → `("CCC","inner","flat.txt")`（逐字段扁平优先、空串回落）；`file_url` 顶层 `https://x/a` + 嵌套 `https://x/nested`：allow=true → `https://x/a`、allow=false → `""`；`file_data:"D"` + `file_url` allow=true → `"D"`；非字符串字段 + `file:"oops"` → 三空；`{}` → 三空。
+
+**content_parts_to_chat / agent_message_content（测试 4）**：非数组原样（`"plain"`、`{"a":1}`）；`[]`→`""`；`["a", input_text b, output_text c, text d, input_text text:5]`→`"abcd"`；`input_image` 字符串 url 与 `{"url"}` 保留为 `{type:"image_url", image_url:{url}}`，`{"nope":1}` 与缺失丢；混合 `input_text a` + `input_audio` + `7` + `true` + `null` → 数组 `[{type:"text",text:"a"}, {type:"input_audio",data:"x"}]`；`[{"foo":1}]` 原样；`input_file` id+filename png 与空 input_file → `"[attachment image/png: f1]"`；`input_file` 仅 `file_url` → `"[attachment application/octet-stream]"`；`agent_message_content`：数组 `input_text hi` + `encrypted_content` + `reasoning` + `input_text !` → `"hi!"`；`input_text hi` + `input_image u` + `encrypted_content` → 数组两 part；`"raw"`→`"raw"`；仅 `[{"type":"encrypted_content"}]` 与 `[{"type":"encrypted_content"},"str"]` → `""`（数组里的字符串项被滤掉）。
+
+**reminder / reasoning / attach / push_assistant（测试 5）**：`reminder_text`：`"hi"`→`"hi"`；数组 `text a` + `image` + `text:5` + `text b`→`"ab"`；`[]`/`5`/单对象→`""`。`reasoning_item_text`：`content` 里两条 `reasoning_text` 拼 `"ab"`（忽略 `text` 类型、有 summary 也不用）；`content` 只有空 `reasoning_text` 时 `summary:[{text:s1},{text:s2},{text:7}]`→`"s1s2"`；`content:"oops", summary:"oops"` → `""`；`{}` → `""`。`attach_reasoning_content`：已有 `"a"` + `"b"`→`"ab"`；`null`→`"x"`；缺失→`"y"`；数字 `7` 保持不动；非对象 `"str"` 不动。`push_assistant`：pending 空 → 消息原样进、pending 仍空；pending `"think"` → 消息带 `reasoning_content:"think"` 且 pending 清空。
+
+**命名空间与搜到的工具（测试 6）**：`namespace_encoded` 只收 `type:"namespace"`、name 非空、tools 是数组、内层 name 为串（不查内层 type）→ `["fs__read","fs__write"]`（`{name:"write",type:"custom"}` 也收；无 name / name:5 丢）；name 空 / tools 非数组 / 顶层 function 都不收；`encoded_tool_names` 对 `{tools:` 集合 2 个，非数组 tools 与无 tools → 空集。`split_namespaced`：`a__b`→`("a","b")`；`a__b__c`→`("a__b","c")`（按最后一个 `__`）；`a__`/`__b`/`plain`→`None`；`a___b`→`("a_","b")`。`found_names`：`[function f, custom c, namespace ns(内层 g/h/web_search/name:7/name:"") , namespace ""(内层 bare), namespace noarr, web_search skip2]` → `["f","c","ns__g","ns__h","ns__","bare"]`（空串内层名在非空 ns 下产出 `ns__`，按出现顺序排在 `bare` 前）。`search_found(&[])` 与仅 web_search → `"No tools matched the search."`；`[function a, custom b]` → `"These tools are now available to call: a, b"`。
+
+**工具升格（测试 7）**：`push_lifted_tool`：namespace `functions` 内层 function a（description da）→ `["a"]` 且 description 保留；namespace `ns` 内层 `{type:"function",name:"b"}` 与 `{name:"c",type:"c"}` → `["a","ns__b","ns__c"]`（内层不查 type）；重复推同名 a/b 跳过；顶层 function d 两次只进一次；空名 function / 空 ns namespace（内层 `{name:"x"}` 无 type）/ tools 非数组 / 缺 tools 的 namespace → 都不产出；`push_unique_tool` 追加 `e`（带 description/parameters/strict:true/defer_loading:true）→ function 带 `strict:true`、不带 `defer_loading`。
+
+**custom 工具（测试 8）**：`custom_schema()` 的 `required:["input"]`、`additionalProperties:false`、`properties.input.type:"string"`；`custom_description`：`{}`→`CUSTOM_INPUT_NOTE`；`description:"  run it  "`→`"run it\n\n" + NOTE`；空白描述、grammar 空白 definition、`format.type:"text"`、非对象 `"oops"` → 只有 NOTE；grammar 无 syntax → `"...this the grammar:\nexpr := 1"`（definition 已 trim）；grammar syntax lark → `"...this lark grammar:\nstart: \"a\""`。`chat_function_from_responses`：custom（带 `parameters` 与 `strict:true`）→ `type:"function"`、name exec、parameters 为 custom_schema（无 `strict`）；普通 function 无参数 → 默认 `{"type":"object","properties":{}}`；`parameters:null, description:null` → 两键均为 `null`（存在即带）；`strict:false, description:""` → 保留；非对象 `"oops"` → 默认 parameters。
+
+**chat_response_format / allowed_tool_names（测试 9–10）**：`None` / `"x"` / `{}` / `{type:"text"}` → `None`；`{type:"json_object", name:"ignored"}` → `{type:"json_object"}`；平铺 `name/description/schema/strict` → 嵌套四键；`schema` 缺失或 `null`（无论 name）→ `{type:"json_object"}`；`name` 缺失 / `null` / `""` → `"response"`；`description:null, strict:null` → 不写；嵌套对象 `json_schema:{name:"inner",schema:{x:2}}` 覆盖外层 `name:"outer"` → 只留内层；类型错（嵌套不是对象、name 5、description 5、strict "yes"）→ `None`；`name:"",description:"",schema:{},strict:false` → 四键全保留。`allowed_tool_names`：非对象 / 其他 type / mode 缺失 / `"AUTO"` / `"any"` → `None`；`required` 收 function a、custom b、带 namespace `"ns"` 的 c → `ns__c`、namespace `""` 的 d → `d`，丢空名 / name 5 / web_search / 缺 name / 非对象 `"junk"` → 排序后 `["a","b","d","ns__c"]`；`mode:"auto", tools:"oops"` → `("auto", 空集)`。
+
+**流错误与归类（测试 11）**：`stream_error_vendor_code`：err.code `"vendor_x"`（v 无 type）→ Some；err.code `"err"` 优先于顶层 `type:"error", code:"top"`；err.code `""` 或 `5` → 回落顶层 top；v `type:"other"` → None；两者都没有 → None；含空格 / 制表符 / 换行 → None；128 个 `x` → Some，129 个 → None；`ok_code` → Some。`responses_error_overloaded`：529 无论文字 → true；500 `"OVERLOADED now"`、599 `"overloaded"` → true；500 `"busy"`、429 带 overloaded、503 空 → false。`responses_error_too_long`：400 的 `"This model's maximum context length is 8192"`、`"context_length_exceeded"`、422 `"prompt is too long"`、`"Prompt exceeds the maximum context"`、`"input token count exceeds the maximum"`、`"input token limit is 100 (inferhub.com)"`、`"prompt token count of 9 exceeds the limit"`、`"input token exceeds the limit"`、`"prompt length and input length exceed max"`、中文 `"内容太长了"` / `"上下文字符超了"` / `"输入超长度"` → 全 true；429 与 500 的 `"context_length_exceeded"`、400 的 `"max_tokens is too large"` / `"max_output_tokens too big"` / `"rate limit exceeded"` / `"Too many tokens, please wait"` / `"throttled"` / `"TPM quota"` / `"tpd limit"` / `"频率过快"` / `"请稍后重试"` / `"bad request"` / `"prompt length and input length are ok"` → 全 false。`responses_error_code`：400 `"context window full"`→context_length_exceeded；529 / 503 overloaded→server_is_overloaded；429→rate_limit_exceeded；402→insufficient_quota；500 与 400 普通文字→server_error。
+
+#### 4.367.3 契约与逐字节等价范围
+
+- **生产代码零改动**：只在 `mod tests` 末尾（L4024 起）追加 §4.367 注释 + 11 个 `#[test]` + 内部辅助 `fn names(ct)`；`responses.rs` L1–1901（生产代码与既有测试）与 §4.354 发布版本逐字节一致。
+- **只锁定既有行为，两处初版断言写错后按生产代码修正测试**：
+  1. `chat_attachment("", "", "a.pdf")` 初版期望 `[attachment application/pdf: a.pdf]`，实际 `None`——只有 `file_id` 非空才走 id 分支（文件名单独不算）；改为断言 `None` 并补 `chat_attachment("", "file-9", "a.pdf")` → `[attachment application/pdf: file-9]` 锁住「id 配文件名时类型取名字后缀」。
+  2. `found_names` 初版顺序写成 `..., "bare", "ns__"]`，实际 `ns` 命名空间在 `bare` 之前，空串内层名产出 `ns__` 紧跟 `ns__h` → 改断言为 `["f","c","ns__g","ns__h","ns__","bare"]`。
+  两处都是测试断言向既有行为对齐，生产代码未改。
+
+#### 4.367.4 与上游的差异 / 说明
+
+- **口径来源**：`chatFile` / `fileMediaType`（`chat_attachment` / `file_media_type`，附件占位 `[attachment <mime>]` / `[attachment <mime>: <id>]`）、`responsesParts` / `rItem` / `input_file_fields`（`allow_file_url` 区分部件与独立项）、`responsesTools` / `namespace` 升格（`functions` 命名空间按原名、其它 `ns__name`、`push_unique_tool` 按 `function.name` 去重）、`searchFound`、`customTool` grammar 描述、`responseFormat`、`allowed_tools`、`vendorCode` / `overloaded` / `tooLong` / `errorCode`。上游近期提交（d90ba57e19 live Responses 计数、c027ec755f kept Responses spool、d422a7e09b canned refusal、2cdd48b07e / 56be849508 effort、77f9a1f0b8 Anthropic message_delta restart、6cdb542403 Gemini 首帧前 error HTTP 状态、16d72913a4 sse 缓冲复用、60335d0341 参数分片就地读）已判不属本地协议翻译范围，本轮无上游对照变更。
+- **视频面**：上游 `chatFile` 对视频的单独处理本地没有、不移植（§4.3xx 已记）；`chat_attachment` 只按图片 / 文档 / 通用 MIME 表。
+- **`responses_error_too_long` 的中文判据**：不依赖分词，按 `上下文` + 超/过长，或 SUBJECT（内容/输入/文本/提示词/prompt/问题/对话/消息）+ 太长/过长/超长 / 字数太多 / 字数过多等少数短语命中；带 `max_tokens` 族或速率词（频率过快 / 稍后 / throttl / tpm / tpd）先被一票否决。
+- **未移植**：无新增（本轮纯测试）。
+
+#### 4.367.5 新增测试（11 个，`mod tests` L4024–4748）
+
+| 测试（L） | 覆盖 |
+|---|---|
+| `file_media_type_covers_extensions_case_and_unknown_suffixes`（L4027–4055） | 后缀查表、大小写、最后一段、`.` 开头、未知/无点 → None |
+| `chat_attachment_data_url_colon_body_and_id_only`（L4058–4102） | data: 去 `;base64`、空 meta、空 body 回落 id、裸 data 按文件名、`("","","a.pdf")` → None、id + 文件名类型 |
+| `input_file_fields_prefer_flat_and_only_read_file_url_when_allowed`（L4105–4148） | 扁平优先 / 空串回落、file_url 开关与顶层限定、非字符串忽略 |
+| `content_parts_to_chat_and_agent_message_keep_only_known_parts`（L4151–4216） | 非数组原样、``[]``→`""`、text 拼串、input_image 两形、未知 kind 留、杂项丢、input_file 两路、agent_message 白名单过滤 |
+| `reminder_text_reasoning_item_and_attach_content_edges`（L4219–4284） | reminder_text 三形、reasoning_item_text content/summary 回落、attach 串/null/缺失/其他类型、push_assistant 带/不带 pending |
+| `namespace_split_found_names_and_search_found_edges`（L4287–4344） | namespace_encoded 过滤、encoded_tool_names、split_namespaced rfind、found_names 顺序与 `ns__`、search_found 空与非空 |
+| `push_lifted_tool_opens_lite_and_other_namespaces_and_dedups`（L4347–4399） | functions/ns 前缀、去重、顶层直收、空名/非数组/空 ns 不产出、push_unique_tool strict 保留 defer_loading 丢弃 |
+| `custom_tool_schema_description_and_function_shape`（L4402–4474） | custom_schema、custom_description note/trim/grammar/空 definition、chat_function_from_responses custom 与 function 各形 |
+| `chat_response_format_types_names_and_errors`（L4477–4561） | 各 type、平铺/嵌套、null 值、类型错 → None、空串名/描述保留 |
+| `allowed_tool_names_modes_namespaces_and_filters`（L4564–4606） | 非法 mode/type → None、namespace 拼接、过滤项、非数组 tools |
+| `stream_error_vendor_code_overloaded_and_too_long_edges`（L4609–4748） | vendor code 优先级/长度 128/空白、overloaded 条件、too_long 正反例（英/中）、responses_error_code 分类顺序 |
+
+既有 90 个测试全部不改仍过；gw-protocol 681 → **692 passed**。
+
+#### 4.367.6 变更文件、门禁与提交
+
+- `crates/gw-protocol/src/responses.rs`：§4.367 前 166970 B / 4023 行（blob aba876e9）→ **199419 B / 4749 换行（split 4750，末空串）/ 0 CR**，blob `3ddde36cb478156cd52e9c3413c505b6f28b5c86`。
+- 改动：仅 `mod tests` 末尾（§4.367 注释 L4024、测试 L4027–4748、末 `}` L4749）；生产代码 L1–1901 零改动。
+- 提交：`test(responses): pin private helper edges for attachments/parts/namespaces/tools/error codes (§4.367)`，父 `9bb238c4f3a3f1b132fa50fc8c6a0c1ce92e9a25`（bump 0.2.263），commit `a312843fce063b31fbc109a3aa3906e4f7925928`，tree `49b34d2be32b4c0d56c895588e98495bf75646f6`（base_tree `218e033c777afb91495f3b6cd2cabf694c96e589`）。
+- 门禁（`CARGO_INCREMENTAL=0`）：`rustfmt --edition 2021 crates/gw-protocol/src/responses.rs` RC=0；`rustfmt --check` RC=0；LastWriteTime 已设；`cargo test -p gw-protocol responses::tests::` 97 passed（86 + 11）；`cargo test -p gw-protocol` **692 passed**（681 + 11）；`cargo check --workspace` RC=0（50.95s）；`cargo test --workspace` RC=0（gw-api 99 / gw-cli 4 / gw-core 34 / gw-protocol 692 / gw-runtime 146 / Doc 0）；`cargo clippy -p gw-protocol --all-targets` RC=0（5 条既有 warning 全在 `chat.rs` L1648 / L1868 / L3737 / L3773 / L3815，本轮新增零条）。
+
+#### 4.367.7 行号对照（`responses.rs` §4.367 后：199419 B / 4749 换行 / 0 CR）
+
+- 生产：L15–51 `file_media_type`；L61–84 `chat_attachment`；L91–114 `input_file_fields`；L116–168 `content_parts_to_chat`；L178–193 `agent_message_content`；L197–213 `reminder_text`；L218–239 `reasoning_item_text`；L243–258 `attach_reasoning_content`；L263–269 `push_assistant`；L271–293 `namespace_encoded`；L296–306 `encoded_tool_names`；L309–318 `split_namespaced`；L332–359 `push_lifted_tool`；L361–374 `push_unique_tool`；L385–417 `found_names`；L420–430 `search_found`；L437 `CUSTOM_TOOL`；L442–443 `CUSTOM_INPUT_NOTE`；L445–452 `custom_schema`；L454–480 `custom_description`；L482–505 `chat_function_from_responses`；L523–573 `chat_response_format`；L581–619 `allowed_tool_names`；L622 `request_to_chat`；L1092 `text_part`；L1097 `response_from_chat`；L1159–1168 `delta_thinking`；L1184–1201 `stream_error_vendor_code`；L1206–1208 `responses_error_overloaded`；L1214–1391 `responses_error_too_long`；L1397–1409 `responses_error_code`；L1902 `mod tests`（既有 90 测试至 L4023）；L3520–3740 既有 stream error 测试；§4.351 L3741–3873；§4.354 L3874–4023；**§4.367 注释 L4024、11 测试 L4027–4748、末 `}` L4749**。
+
+#### 4.367.8 已知取舍与接续
+
+1. **纯测试、零生产改动**：11 个测试首跑有两处断言写错（`chat_attachment("","","a.pdf")` 实为 None；`found_names` 里 `ns__` 在 `bare` 之前），按生产代码改正测试后再跑 97 passed。
+2. **`chat_attachment("", "", "a.pdf")` 为 None**：文件名只在有 data 时用于推类型、只在有 id 时用于 `[attachment <mime>: <id>]`；三者全空才整项丢（上游 `chatFile` 同）。
+3. **`found_names` 收空串内层名**：namespace 非空时 `{type:"function", name:""}` 产出 `ns__`（与上游同名拼接一致）；`push_lifted_tool` 走 `push_unique_tool` 则会因空名跳过。
+4. **未移植**：无新项。
+5. **接续候选**：(a) `responses.rs` 其余私有助手（`delta_thinking` 与 `chat_response_format` 已覆盖，可补 `request_to_chat` 的 `tools` 升格/命名空间整链边界或 `response_from_chat` 细边界）；(b) `gemini.rs` `gemini_json_schema` / `camel_keys` 剩余边界；(c) `sse.rs` 剩余；(d) 上游 yetone/magpie 新提交巡查。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
