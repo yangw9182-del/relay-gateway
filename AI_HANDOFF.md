@@ -53785,6 +53785,113 @@ if let Some(desc) = d.get("description") {
 4. **未移植**：无新项。
 5. **接续候选**：(a) `responses.rs` `request_to_chat`（L622–1091）里尚未被断言锁住的分支（重读后挑空档）；(b) `chat.rs` `Pairer`（L1091–1195）/ `silent_assistants_out`（L810 起）/ `unshaped_tool`（L269–282）/ `join_split_chat_calls`（L1049–1087）剩余分支；(c) `gemini.rs` `request_to_chat` / `response_from_chat` 剩余非字符串字段；(d) 巡查上游 yetone/magpie 新提交。
 
+### 4.375 chat.rs 三个纯测试：silent_assistant 的拒答/前填/吞音/工具调用/part 形状判定，silent_assistants_out 的连续空轮链式合并与不可合并回退，joined_user_content 组合与 shape_tools 的 null 字段搬运/schema 竞争
+
+#### 4.375.1 本轮范围与依据
+
+`chat.rs`（改前 483703 B / 11894 行；生产 L1–4418，`mod tests` 从 L4420 起）里有三块与「空轮清理 / 工具整形」相关的纯函数：`unshaped_tool`（L269–282）与 `shape_tools`（L299–333）、`silent_assistant`（L861–903）与 `silent_assistants_out`（L810–857）以及它的辅助 `joined_user_content`（L908–923）。§4.242 建文件时给了 `shape_tools` 8 个测试与 `silent_assistants_out` 9 个测试，§4.361 又补了 `shape_tools` 的 null 参数占位、`function` 键存在、丢无名后下标重排等；但下列分支仍未被断言锁住：
+
+- **`silent_assistant` 的逐字段判定**（L861–903）：`refusal` 只有**非空字符串**才算拒答（`""`、`null`、数字 5 都不算，`" "` 算）；`prefix` / `partial` 只认布尔 `true`（`false` 与字符串 `"true"`/`"yes"` 仍算空轮）；`function_call` / `audio` 只有**非 null** 才保留（`null` 视同没有，`audio:{}` 保留）；`tool_calls` 仅 `None`/`Null`/空数组通过，字符串、对象、数字都算说话；`content` 数组里每个 part 必须是对象且 `type` 为 `"text"` 且 `text` 非字符串或 `trim` 为空（缺 `text`、`text:7`、`text:null` 都当空白，非对象元素、`type:"image"`、有字文本都保留）；`content` 缺失等同 `null`，只带 `reasoning_content` 仍为空轮，数字/布尔内容不是空；`role` 大小写敏感、缺失或非字符串都不是 assistant。
+- **`silent_assistants_out` 的合并语义**（L810–857）：连续多个空轮之后 `dropped` 保持 `true`，`user a → 空 → 空 → user b → 空 → user c` 链式合并为 `"a\n\nb\n\nc"` 一条，且二次调用无改动；首条就是空轮时 `out` 为空不合并，后面的两条 `user` 不并（`dropped` 被 push 重置）；两边 `content` 形状不可合并（数字 7 / 缺 `content`）时不并、`dropped` 重置、后续 `user` 也不并；空轮后接带正文的 `assistant` 不合并；空白字符串 + part 列表时空白串不产生 part（只剩后一条的 part）；两条都是字符串（哪怕空白 `"  "` 与 `""`）走字符串分支得 `"  \n\n"`；末尾空轮且前一条是 assistant 时直接丢掉。
+- **`joined_user_content` 的直接组合**（L908–923）：`str+str` → `"a\n\nb"`（含 `""+""` → `"\n\n"`）；`str+array` / `array+str` → 字符串变成 `{"type":"text","text":…}` part 后拼接；`array+array` 保留图片 part；空串/空白串那侧不产生 part；`[]+[]` → `Some([])`；任一侧不是字符串或列表（数字 7、`null`、对象）→ `None`。
+- **`shape_tools` 的搬运与竞争**（L269–333）：`type:null` 也算裸形状；`description:null`、`strict:null` 与 `name` 一样被搬进 `function`（外层键被移除）；没有 `parameters` 时 `inputSchema` 先占位，`input_schema` 也被删但丢弃；`type:null` 但外层已有 `function` 键（`function:null`）时 `unshaped_tool` 为假，整条不动；`type:"Function"`（大小写不对）也不是裸形状。
+
+本轮**只加 3 个纯测试**锁定这些边界，`chat.rs` 生产代码一行不改（L1–4418 与 §4.375 发布版本逐字节一致），无相关输入逐字节等价旧路径（`shape_tools` 与 `silent_assistants_out` 在无匹配项时原样返回 `false`，不触碰任何字节）。
+
+#### 4.375.2 规则表
+
+**测试 1：`silent_assistant_flag_value_and_content_shape_edges`（L11898–11971）**
+
+| `{"role":"assistant", …}` 附加字段 | `silent_assistant` |
+|---|---|
+| `"content":"","refusal":""` / `"refusal":null` / `"refusal":5` | `true` |
+| `"content":"","refusal":" "` | `false` |
+| `"content":"","prefix":false,"partial":false` / `"prefix":"true","partial":"yes"` | `true` |
+| `"content":"","function_call":null,"audio":null` | `true` |
+| `"content":"","audio":{}` | `false` |
+| `"content":"","tool_calls":null` | `true` |
+| `"content":"","tool_calls":"x"` / `{}` / `7` | `false` |
+| `"content":[]` / `[{"type":"text"}]` / `[{"type":"text","text":7}]` / `[{"type":"text","text":null},{"type":"text","text":"  "}]` | `true` |
+| `"content":["   "]` / `[{"type":"image"}]` / `[{"type":"text","text":"  "},{"type":"text","text":"word"}]` | `false` |
+| 无 `content` / `"reasoning_content":"thinking only"` | `true` |
+| `"content":7` / `"content":true` | `false` |
+| `"role":"ASSISTANT","content":""` / 无 `role` / `"role":7` | `false`（非空轮） |
+
+**测试 2：`silent_assistants_out_consecutive_chains_and_non_mergeable_fallbacks`（L11974–12063）**
+
+| 消息序列（`user`/`assistant`） | 结果 |
+|---|---|
+| `user "a"` + 空 + 空 + `user "b"` + 空 + `user "c"` | 1 条，content `"a\n\nb\n\nc"`；再调 `false` 且不变 |
+| 空 + `user "x"` + `user "y"` | 2 条，`"x"`、`"y"`（不并） |
+| `user "a"` + 空 + `user 7` + `user "b"` | 3 条，content 依次 `"a"`、`7`、`"b"` |
+| `user "a"` + 空 + 无 `content` 的 `user` | 2 条，第二条无 `content` 键 |
+| `user "a"` + 空 + `assistant "hi"` + `user "b"` | 3 条，`"a"`、`"hi"`、`"b"` |
+| `user "   "` + 空 + `user [{"type":"text","text":"b"}]` | 1 条，content 是 `[{"type":"text","text":"b"}]` |
+| `user "  "` + 空 + `user ""` | 1 条，`"  \n\n"` |
+| `user "a"` + `assistant "ok"` + 空 | 2 条 |
+
+**测试 3：`joined_user_content_pairs_and_shape_tools_null_strict_type_and_schema_tiebreak`（L12066–12143）**
+
+| 调用 | 结果 |
+|---|---|
+| `joined_user_content("a","b")` / `("","")` | `Some("a\n\nb")` / `Some("\n\n")` |
+| `("a", [{"type":"text","text":"b"}])` / `([{"type":"text","text":"a"}], "b")` | 两边各成 text part 的数组 |
+| `([text a], [image_url u])` | 原样拼接，保留 `image_url` part |
+| `([text a], "")` / `("  ", [text b])` / `([text a], "  \n")` | 空/空白那侧不产生 part |
+| `([] , [])` | `Some([])` |
+| `(7,"b")` / `("a",null)` / `(null,null)` / `({},[])` | `None` |
+| `shape_tools`：`{"type":null,"name":"f","description":null,"strict":null,"parameters":{"a":1}}` | 变为 `{"type":"function","function":{"name":"f","description":null,"strict":null,"parameters":{"a":1}}}`，外层 `description`/`strict` 移除 |
+| `shape_tools`：`{"name":"g","inputSchema":{"i":2},"input_schema":{"s":3}}` | `function` 为 `{"name":"g","parameters":{"i":2}}`，外层两键均移除，`function` 内无 `input_schema` |
+| `shape_tools`：`{"type":null,"name":"h","function":null}` | `false`，整条不变 |
+| `shape_tools`：`{"type":"Function","name":"h"}` | `false`，整条不变 |
+
+#### 4.375.3 契约与逐字节等价范围
+
+- **生产代码零改动**：只在 `mod tests` 末尾追加 §4.375 注释 + 3 个 `#[test]`；`chat.rs` L1–11893 与发布版本逐字节一致。
+- **只锁定既有行为**：3 个测试首跑 `cargo test -p gw-protocol chat::tests::` 即 373 passed（原有 370 + 新 3），`cargo test -p gw-protocol` 720 passed（717 + 3），没有任何断言修正。
+- **既有测试不重叠**：`shape_tools` 已有 8 + §4.361 细边界测试覆盖 MCP/Anthropic/裸工具整形、无 `name` 跳过、非对象 `tools`、`parameters` 优先于 `input_schema`、已整形与 hosted 工具不动、`function:null`/`function:{}`、`type` 自定义、`name:12` 等；`silent_assistants_out` 已有 9 个测试覆盖单空轮、只带 thinking、空 part 与有字 part、空 `tool_calls`、拒答/前填/audio、非 assistant、不可并 user 与无 `messages`；本轮补的是 `refusal`/`prefix`/`partial`/`function_call`/`audio`/`tool_calls`/`content` 各类型值的恒等判定、连续空轮链式合并与 `dropped` 重置、`joined_user_content` 全组合、`type:null` 与 null `strict`/`description` 搬运以及 `inputSchema`/`input_schema` 竞争。
+
+#### 4.375.4 与上游的差异 / 说明
+
+- **口径来源**：`silent_assistant` / `silent_assistants_out` / `joined_user_content` 移植 magpie `internal/gateway/chat.go` 的 `silentAssistantsOut` / `withoutSilentAssistants` / `silentAssistant` / `joinedUserContent`（pin `7eb2342`）；`shape_tools` 对应上游把外来工具形状迁成 Chat 形状的规则（§4.242）。
+- **上游近期提交**：本轮巡查 yetone/magpie 最新 15 条提交（`45ce9bcf98` Copilot `/interactions` 路由、`bd07177ee6`/`add63ed9fd`/`6b3eeb7abd` 插件与设置、`bbdf28aa1c` DeepSeek 峰谷提示、`a8185c36dd`/`2c09d3cd0a`/`fc57da1799` 插件流式信用、`e6dbb9ba64` GUI 限额提示等）——都是 provider 账号能力探测、GUI/插件/设置线，不属本地 gw-protocol 的 Chat/Responses/Gemini 翻译范围；本地也没有 Interactions 路由，无对照变更。
+- **`dropped` 在成功合并后保持 `true`**：这是既有实现（L845–849 `continue` 不重置），使同一段空轮间的多条 `user` 能继续并到同一条上；已用测试锁定，不改。
+- **`text` part 只认字符串**：`o.get("text").and_then(Value::as_str).unwrap_or("")` 使非字符串 `text` 当空白（与上游 `gjson` 取字符串口径一致）；已锁定。
+- **未移植**：无新增（本轮纯测试）。
+
+#### 4.375.5 新增测试（3 个，`mod tests` L11895–12143，末 `}` L12144）
+
+| 测试（L） | 覆盖 |
+|---|---|
+| `silent_assistant_flag_value_and_content_shape_edges`（L11898–11971） | refusal/prefix/partial/function_call/audio/tool_calls/content 各类型值；缺 content、reasoning_content、数字/布尔内容；role 大小写/缺失/非串 |
+| `silent_assistants_out_consecutive_chains_and_non_mergeable_fallbacks`（L11974–12063） | 连续空轮链式合并与幂等、首条空轮、不可合并回退、空轮后非 user、空白串 + part 列表、纯字符串空行、末尾空轮 |
+| `joined_user_content_pairs_and_shape_tools_null_strict_type_and_schema_tiebreak`（L12066–12143） | `joined_user_content` 12 组组合；`shape_tools` 的 `type:null`、null strict/description 搬运、`inputSchema`/`input_schema` 竞争、`function:null` 与大小写 `type` 不动 |
+
+既有测试全部不改仍过；gw-protocol 717 → **720 passed**。
+
+#### 4.375.6 变更文件、门禁与提交
+
+- `crates/gw-protocol/src/chat.rs`：§4.375 前 483703 B / 11894 换行 → **495569 B / 12144 换行（split 12145 末空串 ['    }', '}', '']）/ 0 CR**，blob `64c1671c252383e05fa05b09611d3b5219e51aac`。
+- 改动：仅 `mod tests` 末尾（§4.375 注释 L11895、`#[test]` L11897 / fn L11898–11971 测试 1、`#[test]` L11973 / fn L11974–12063 测试 2、`#[test]` L12065 / fn L12066–12143 测试 3、末 `}` L12144）；生产代码 L1–4418 零改动。
+- 提交：`test(chat): pin silent assistant shape, consecutive-chain joining and shape_tools null/schema edges (§4.375)`，父 `3fbf20e0aa6fe327e6f4d3155dc165c84bdd99fd`（bump 0.2.271），commit `24de825c40e385af35e107eab61c45dba22b5495`，tree `e47a94ede29c6f8bd43e181bf8c7577eed8d041c`（base_tree `d64a6ffe67a7773f9ffca454344902c8f5b46fc7`）。
+- 门禁（`CARGO_INCREMENTAL=0`）：`rustfmt --edition 2021 crates/gw-protocol/src/chat.rs` RC=0；`rustfmt --check` RC=0；`cargo test -p gw-protocol chat::tests::` 373 passed（370 + 3）；`cargo test -p gw-protocol` **720 passed** RC=0；`cargo check --workspace` RC=0（Finished 1m 44s）；`cargo test --workspace` RC=0（gw-api 99 / gw-cli 4 / gw-core 34 / gw-protocol 720 / gw-runtime 146 / Doc-tests 0）；`cargo clippy -p gw-protocol --all-targets` RC=0（5 条既有 warning 全在 `chat.rs` L1648 / L1868 / L3737 / L3773 / L3815，本轮新增在 L11895 之后零条）。
+
+#### 4.375.7 行号对照（`chat.rs` §4.375 后：495569 B / 12144 换行 / 0 CR）
+
+- `unshaped_tool` L269–282（L270 非对象 false；L273 `function` 键存在 false；L276–280 `type` None|Null|`"function"`；L281 `name` 非空串）；`shape_tools` L299–333（L300–307 非对象/`tools` 非数组/无裸工具 false；L311–329 逐个搬 `name`/`description`/`strict` 与首个可用 schema；L330–331 写 `type`/`function`）。
+- `silent_assistant` L861–903（L862 role；L865–868 prefix/partial；L870–873 function_call/audio；L875–877 refusal；L878–886 tool_calls；L887–902 content 字符串/数组/其它）。
+- `silent_assistants_out` L810–857（L811–824 非对象/非数组/无空轮 false；L825 取走 `messages`；L830–834 遇空轮置 `dropped` 并跳过；L835–851 `dropped && !out.is_empty()` 时两条 `user` 合并写回并 `continue`；L852–853 否则重置 `dropped` 并 push；L855–856 写回并 `true`）。
+- `joined_user_content` L908–923（L909–911 两个字符串 `\n\n` 合并；L912–919 `parts` 空白串 → 空、非空串 → text part、数组 clone、其它 None；L920–922 拼接）。
+- `mod tests` 从 L4420 起；`shape_tools` 既有测试 L4488–4602；`silent_assistant(s)` 既有测试 L5234–5372；§4.361 细边界 L10884–10958；**§4.375 注释 L11895、测试 1 L11897–11971、测试 2 L11973–12063、测试 3 L12065–12143、末 `}` L12144**。
+
+#### 4.375.8 已知取舍与接续
+
+1. **纯测试、零生产改动**：3 个测试在旧代码上首跑即过（chat::tests 373 passed）。
+2. **`dropped` 保持**：成功合并后不重置 `dropped` 是既有行为，本轮只锁定不改。
+3. **`content` 数组里的非对象元素**：`None => false` 即 `["   "]` 不算空轮；已锁定。
+4. **未移植**：无新项（上游最新提交是 Interactions 路由/provider/GUI 线）。
+5. **接续候选**：(a) `responses.rs` `request_to_chat`（L622–1091）里尚未被断言锁住的分支（重读后挑空档）；(b) `chat.rs` `Pairer`（L1091–1195）/ `join_split_chat_calls`（L1049–1087）/ `with_history_tools`（L1493–1545）剩余分支；(c) `gemini.rs` `request_to_chat` / `response_from_chat` 剩余非字符串字段；(d) 巡查上游 yetone/magpie 新提交。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
