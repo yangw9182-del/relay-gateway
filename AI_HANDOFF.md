@@ -52699,6 +52699,106 @@ if let Some(desc) = d.get("description") {
 5. **未移植**：无新项。
 6. **接续候选**：(a) `chat.rs` `without_ollama_options` / `without_empty_tools` / `without_tool_strict` / `with_history_tools` 剩余边界（`tools` 非数组、消息里的 `tools` 键、空 `tool_choice`、`tools:null`）；(b) `chat.rs` `chat_delta` / `text_of` / `role_of` / `first_choice` / `resp_model` 等读值助手直接单测；(c) `gemini.rs` / `responses.rs` 请求侧边界（多 system、工具配对、schema 分支）；(d) 继续巡查上游 yetone/magpie 新提交。
 
+### 4.365 chat.rs 四个工具请求归一助手的剩余细边界纯测试：`without_ollama_options` 假值 options、`without_empty_tools` 缺键与非数组假值、`without_tool_strict` 双层清理与 parameters 隔离、`with_history_tools` 的 null tools 插入顺序/占位精确形状/声明名各层收集与 null tool_choice
+
+#### 4.365.1 本轮范围与依据
+
+§4.36x 之后 `chat.rs` 的四个公开助手 `without_ollama_options`（L1388–1393）、`without_empty_tools`（L1408–1428）、`without_tool_strict`（L1444–1470）、`with_history_tools`（L1493–1544）已有 33 个既有测试（ollama 7 / empty 8 / strict 8 / history 10，L5957–6658），主路径都在。但读代码仍有几处**没有被任何断言锁住**的分支：
+
+- **`without_ollama_options`**：`obj.remove("options").is_some()` —— 值为任何假值（`false` / `0` / `""` / `[]`）也照删照返回 `true`；既有测试只锁了对象与 `null`。
+- **`without_empty_tools`**：`match obj.get("tools")` 的 `Some(_)` 分支把**所有非数组**都当形状不认识返回 `false`，不只是既有测试里的对象/字符串，还包括 `false` / `0` / `""`；`tools` 缺失时即使只有 `tools`+`parallel_tool_calls` 也两个都删、`tools`+`parallel_tool_calls` 返回空对象；非空数组 `[null]` 也算声明了工具不动。此外 `bodies_that_are_not_objects_are_left_alone_for_empty_tools` 只测了数组，`null`/`true`/`7`/`"x"` 未测。
+- **`without_tool_strict`**：顶层 `strict:false` 与 `function.strict:false` **同时**存在时两层都删，但 `function.parameters` 里长得像 `strict` 的键（参数 schema 的 `strict` 属性 / 名为 `strict` 的 property）绝不动；顶层 `strict` 为 `true` / 字符串 / 数字 / `null` / 数组都不动（既有测试只测了 `function` 层的非布尔值）；`function` 值不是对象时跳过内层但顶层 `strict:false` 照删；`custom.strict:true` 保留；`tools:null` 不动。
+- **`with_history_tools`**：`tools: null` 与缺失同走 `_ => obj.insert("tools", …)` 分支（不只是缺失）；占位按历史里**第一次出现**的名字顺序追加、重复名只补一次，形状精确为 `{"type":"function","function":{"name", "description": STUB_TOOL_DESCRIPTION, "parameters":{"type":"object","properties":{}}}}`；`function.name` 非字符串（`7`/`null`/`{}`/`[]`）以及非对象 call / `function` 非对象 / 缺 `name` 都跳过；已有 `tool_choice: null` 时 `contains_key` 为真所以**不覆写**（既有测试只测了 `"auto"`）；`messages` 里的非对象项（字符串、数字、`null`）原样保留；`declare_tool_names` 只收非空字符串名字：顶层 `name:""` 不收但同一工具的 `function.name` / `custom.name` 照收，`function`/`custom` 非对象、名字非字符串、名空串都跳过。
+
+本轮**只加 7 个纯测试**锁定这些边界，`chat.rs` 生产代码一行不改（L1–11386 与 §4.363 后版本逐字节一致），无相关输入逐字节等价旧路径。
+
+#### 4.365.2 规则表
+
+**非对象体与 `without_ollama_options`**（测试 1–2）：
+
+| 输入 | 断言 |
+|---|---|
+| `null` / `true` / `7` 作为 `payload` 分别喂四个助手 | 四个都返回 `false` 且字节不变 |
+| `"x"` / `[]` 作为 `payload` 喂 `without_empty_tools` / `without_tool_strict` / `with_history_tools` | 都返回 `false` 且字节不变 |
+| `{"model":"m","options": v}`，`v` 为 `false` / `0` / `""` / `[]` | `without_ollama_options` 返回 `true`，结果 `{"model":"m"}` |
+
+**`without_empty_tools`**（测试 3）：
+
+| 输入 | 断言 |
+|---|---|
+| `{"model":"m","tools":[],"parallel_tool_calls":false}`（无 `tool_choice`） | `true` → `{"model":"m"}` |
+| `{"tools":null,"parallel_tool_calls":true}` | `true` → `{}` |
+| `tools` 为 `false` / `0` / `""` 且带 `tool_choice:"auto"` | 都 `false` 字节不变 |
+| `{"tools":[null],"tool_choice":"auto"}` | `false` 字节不变（非空数组算已声明） |
+
+**`without_tool_strict`**（测试 4）：
+
+| 输入 | 断言 |
+|---|---|
+| 工具顶层 `strict:false` + `function.strict:false` + `parameters.strict:false` + `parameters.properties.strict` | `true`；两层工具 `strict` 键删，`name` 保留；`parameters.strict` 与 `properties.strict` 原样 |
+| 工具顶层 `strict` 为 `true` / `"no"` / `7` / `null` / `[]` | 都 `false` 字节不变 |
+| `{"type":"function","function":"oops","strict":false}` | `true`；顶层 `strict` 删，`function:"oops"` 保留 |
+| `custom:{"name":"c","strict":true}` | `false` 字节不变 |
+| `{"tools":null,"tool_choice":"auto"}` | `false` 字节不变 |
+
+**`with_history_tools`**（测试 5–7）：
+
+| 输入 | 断言 |
+|---|---|
+| `tools:null`；调用历史依次 `b,a` 然后 `b,c`（每次 `{"function":{"name":…}}`） | `true`；`tools` 为 `[stub(b), stub(a), stub(c)]`（精确等于含 `STUB_TOOL_DESCRIPTION` 与 `{"type":"object","properties":{}}` 的对象数组），`tool_choice:"none"`；再跑一次 `false` 字节不变 |
+| `tools:[]`；历史 call 的 `function.name` 为 `7`/`null`/`{}`/`[]`、`function` 为 `"oops"`、缺 `function`、无 `name`、call 是 `"nope"`/`7`/`[1]`；另有消息项 `"plain"`/`7`/`null` | `false` 字节不变 |
+| `tools` 含 `{"name":"","function":{"name":"f"},"custom":{"name":"c"}}`、`"nope"`、`null`、`{"function":"x"}`、`{"function":{"name":""}}`、`{"custom":{"name":7}}`、`{"name":7}`；历史调用 `f`、`c` | `false` 字节不变（空串/非串名不收，但同工具的嵌套名收） |
+| `tools:null`、`tool_choice:null`；`messages` 为 `["plain", 7, null, {assistant 调用 x}]` | `true`；`tools=[stub(x)]`；`tool_choice` 键仍在且值仍为 `null`；三条非对象消息项保留、长度 4 |
+
+#### 4.365.3 契约与逐字节等价范围
+
+- **生产代码零改动**：只在 `mod tests` 末尾追加 §4.365 注释 + 7 个 `#[test]`；`chat.rs` L1–11386（含全部生产代码与 §4.362/§4.363 测试）与发布版本逐字节一致。
+- **首跑即全绿**：7 个测试在旧代码上一次通过，没有迁就实现改断言。
+- **既有测试不重叠**：既有 `an_options_value_of_any_shape_is_dropped` 只测对象与 `null`；既有 strict 非布尔只测 `function` 层；既有 history 测试测了 `"auto"` tool_choice、顶层 `name` 声明与空串名，本轮补的是 `null` tool_choice、falsy options、非数组假值 tools、双层 strict 与 `parameters` 隔离以及 stub 精确定序。
+
+#### 4.365.4 与上游的差异 / 说明
+
+- **口径来源**：四个函数分别移植上游 `internal/gateway/` 的 Ollama `options` 剥离、`opendesign_tools.go` 的 `withoutEmptyTools`（#292）、`strict_refused.go` 的 `dropToolStrict` 与 `undeclared_tools.go` 的 `withHistoryTools`（`declaredNames` / `stubTool`）。本地 `declare_tool_names` / `stub_tool` 是私有助手，此前无直接引用测试，本轮通过 `with_history_tools` 间接钉住其精确形状。
+- **`with_history_tools` 的 `tool_choice` 判定**：用 `contains_key` 而不是判值，所以客户端显式发 `"tool_choice": null` 时也不会被 `"none"` 覆盖——测试已锁定。
+- **`without_empty_tools` 的非数组分支**：任何非数组（含 `false`/`0`/`""`）都返回 `false`，不是只拒对象/字符串。
+- **上游近期提交**（d90ba57e19 live Responses 计数、c027ec755f kept Responses spool、d422a7e09b canned refusal、2cdd48b07e / 56be849508 effort、77f9a1f0b8 Anthropic message_delta restart、6cdb542403 Gemini 首帧前 error HTTP 状态、16d72913a4 sse 缓冲复用、60335d0341 参数分片就地读）已逐一判断不属本地协议翻译范围，本轮无上游对照变更。
+- **未移植**：无新增（本轮纯测试）。
+
+#### 4.365.5 新增测试（7 个，`mod tests` L11387–11621）
+
+| 测试（L） | 输入 | 断言 |
+|---|---|---|
+| `non_object_bodies_of_every_kind_are_left_alone_for_tool_helpers`（L11390–11417） | `null`/`true`/`7` 喂四个助手；`"x"`/`[]` 喂三个 | 全 `false` 字节不变 |
+| `ollama_options_of_falsy_values_is_still_removed`（L11420–11426） | `options` 为 `false`/`0`/`""`/`[]` | 都删、返回 `true` |
+| `without_empty_tools_removes_each_present_key_and_keeps_unknown_tool_shapes`（L11429–11450） | 无 tool_choice 的 tools+parallel；tools:null+parallel；tools 为 false/0/""；`[null]` | 前两者删空（`{}`）；后两者 `false` 不变 |
+| `without_tool_strict_cleans_both_layers_and_leaves_parameters_and_non_booleans`（L11453–11503） | 双层 false + parameters 内 strict；顶层非布尔五种；function 非对象；custom true；tools null | 见 4.365.2 |
+| `with_history_tools_null_tools_stub_order_exact_shape_and_idempotence`（L11506–11547） | tools:null + 历史 b,a,b,c | 精确 `[stub(b),stub(a),stub(c)]` + `tool_choice:"none"`，幂等 |
+| `with_history_tools_skips_non_string_names_and_non_object_calls`（L11550–11574） | 各种非字符串名/非对象 call/非对象消息 | `false` 字节不变 |
+| `with_history_tools_reads_declared_names_from_all_layers_and_keeps_null_choice`（L11577–11621） | 声明名各层 + 工具非对象 + 名非串；tool_choice:null + 非对象消息项 | 前者 `false`；后者补 stub(x) 且保留 `tool_choice:null` 与原消息项 |
+
+既有测试全部不改仍过；gw-protocol 667 → **674 passed**。
+
+#### 4.365.6 变更文件、门禁与提交
+
+- `crates/gw-protocol/src/chat.rs`：§4.365 前 461617 B / 11386 换行 → **471377 B / 11622 换行（split 11623 末空串）/ 0 CR**，blob `9f3d2474a887bce2fd892b4f264aeecd120d630e`。
+- 改动：仅 `mod tests` 末尾（§4.365 注释 L11387、测试 1 L11390–11417、测试 2 L11420–11426、测试 3 L11429–11450、测试 4 L11453–11503、测试 5 L11506–11547、测试 6 L11550–11574、测试 7 L11577–11621、末 `}` L11622）；生产代码零改动。
+- 提交：`test(chat): pin tool-helper edges for without_ollama_options/without_empty_tools/without_tool_strict/with_history_tools (§4.365)`，父 `7074a409c458a02014c805d17ff3458895db30ff`（bump 0.2.261），commit `275aa88d32472a7ddc9f92dff7c1057b526d9cc7`，tree `47df1b5f56ce97407471089a059aa741c2598fcb`（base_tree `37452b9a51353ebf6da6e0ccd656b98972d83fa1`）。
+- 门禁（`CARGO_INCREMENTAL=0`）：`rustfmt --edition 2021 crates/gw-protocol/src/chat.rs` RC=0；`rustfmt --check` RC=0；`cargo test -p gw-protocol` **674 passed**（667 + 7）RC=0；`cargo check --workspace` RC=0（51.78s）；`cargo test --workspace` RC=0（gw-api 99 / gw-cli 4 / gw-core 34 / gw-protocol 674 / gw-runtime 146 / Doc-tests 0）；`cargo clippy -p gw-protocol --all-targets` RC=0（5 条既有 warning 全在 `chat.rs` L1648 / L1868 / L3737 / L3773 / L3815，本轮新增零条）。
+
+#### 4.365.7 行号对照（`chat.rs` §4.365 后：471377 B / 11622 换行 / 0 CR）
+
+- L1388–1393 `without_ollama_options`（L1392 `obj.remove("options").is_some()`）；L1408–1428 `without_empty_tools`（L1412–1420 match；L1422 三键删除）；L1444–1470 `without_tool_strict`（L1456 顶层；L1460–1466 `function`/`custom` 两层）；L1473 `STUB_TOOL_DESCRIPTION`；L1493–1544 `with_history_tools`（L1497–1501 `toolless`/非数组 return；L1502–1507 收集声明名；L1510–1529 收集历史调用名；L1533–1539 追加/插入 stubs；L1540–1542 `toolless && !contains_key("tool_choice")`）；L1547–1567 `declare_tool_names`；L1570–1579 `stub_tool`。
+- 既有测试：ollama 7 个 L5957–6065；empty 8 个 L6068–6162；strict 8 个 L6370–6489；history 10 个 L6492–6658。
+- L11386 §4.363 末 `}`；**§4.365 注释 L11387、7 个测试至 L11621、末 `}` L11622**。
+
+#### 4.365.8 已知取舍与接续
+
+1. **纯测试、零生产改动**：7 个测试首跑即全绿。
+2. **`with_history_tools` 对 `tool_choice:null` 不覆写**：按 `contains_key` 判定，行为已锁定；若将来要改成覆写属行为变更，另议。
+3. **`without_tool_strict` 不碰 `parameters`**：只在工具对象顶层与 `function`/`custom` 两层删 `strict:false`，schema 内部的同名键保留。
+4. **未移植**：无新项。
+5. **接续候选**：(a) `chat.rs` 读值助手 `chat_delta` / `text_of` / `role_of` / `first_choice` / `resp_model` / `thinking_of` 直接单测；(b) `lift_message_tools` 剩余边界（非数组 tools 键、消息 `tools:[]`、无名托管工具冲突）；(c) `gemini.rs` / `responses.rs` 请求侧边界（多 system、非对象消息、角色映射）；(d) 继续巡查上游 yetone/magpie 新提交。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
