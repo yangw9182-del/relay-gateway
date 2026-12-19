@@ -13318,4 +13318,230 @@ mod tests {
         assert!(!fill_required(&mut deep));
         assert_eq!(deep, deep_again);
     }
+
+    // ---- §4.388：with_history_tools 剩余边界（非对象 payload / tools 非数组整包不动；tools 键缺失补 tools 与 tool_choice:"none"；messages 缺失或非数组、tool_calls 非数组与坏调用项跳过、空名跳过、空白名照收；已有 tool_choice 任意值不覆盖；tools 非空数组追加 stub 但不补 tool_choice；声明名取顶层 name / function.name / custom.name 任一层；历史扫描不按 role 过滤；二次调用幂等） ----
+
+    #[test]
+    fn with_history_tools_non_object_payload_and_non_array_tools_noop() {
+        // 非对象 payload：直接 false，值不变。
+        for bad in [json!("x"), json!([]), json!(7), json!(null), json!(true)] {
+            let mut p = bad.clone();
+            assert!(!with_history_tools(&mut p), "{bad}");
+            assert_eq!(p, bad, "{bad}");
+        }
+        // tools 存在但不是数组（字符串 / 数字 / 对象 / 布尔 / 浮点）：直接 false，整包一个字节不动，
+        // 即使历史里有未声明调用也不补工具、不补 tool_choice。
+        for tools in [json!("x"), json!(7), json!({}), json!(true), json!(1.5)] {
+            let mut p = json!({
+                "tools": tools,
+                "messages": [{"role": "assistant", "tool_calls": [{"function": {"name": "need"}}]}]
+            });
+            let before = p.clone();
+            assert!(!with_history_tools(&mut p), "{tools}");
+            assert_eq!(p, before, "{tools}");
+            assert!(p.get("tool_choice").is_none(), "{tools}");
+        }
+        // tools 键完全缺失（不是 null）：同样算无声明 → 补工具数组并写 tool_choice:"none"。
+        let mut missing = json!({
+            "model": "m",
+            "messages": [{"role": "assistant", "tool_calls": [{"function": {"name": "x"}}]}]
+        });
+        assert!(with_history_tools(&mut missing));
+        assert_eq!(
+            missing["tools"],
+            json!([{"type": "function", "function": {
+                "name": "x",
+                "description": STUB_TOOL_DESCRIPTION,
+                "parameters": {"type": "object", "properties": {}}
+            }}])
+        );
+        assert_eq!(missing["tool_choice"], "none");
+        assert_eq!(missing["model"], "m");
+        // tools: [] 但 messages 缺失 / 非数组 / 空数组：没有可补的名字 → false，不改也不加 tool_choice。
+        for (label, msgs) in [
+            ("missing", None),
+            ("str", Some(json!("x"))),
+            ("obj", Some(json!({}))),
+            ("null", Some(json!(null))),
+            ("num", Some(json!(7))),
+            ("empty", Some(json!([]))),
+        ] {
+            let mut p = json!({"tools": []});
+            if let Some(m) = msgs {
+                p["messages"] = m;
+            }
+            let before = p.clone();
+            assert!(!with_history_tools(&mut p), "{label}");
+            assert_eq!(p, before, "{label}");
+            assert!(p.get("tool_choice").is_none(), "{label}");
+        }
+        // tools: null 但 messages 缺失 / 非数组：同样 false，不改。
+        for m in [json!("x"), json!(7), json!({}), json!(null), json!([])] {
+            let mut p = json!({"tools": null, "messages": m});
+            let before = p.clone();
+            assert!(!with_history_tools(&mut p), "{m}");
+            assert_eq!(p, before, "{m}");
+        }
+    }
+
+    #[test]
+    fn with_history_tools_bad_calls_blank_names_and_existing_tool_choice_edges() {
+        // tool_calls 非数组（对象 / 字符串 / 数字 / null）整条消息跳过；非对象消息项跳过；
+        // 调用项与 function / name 形状不对的全跳过；空串名跳过；只有空白的名不是空串 → 照收。
+        let mut p = json!({
+            "messages": [
+                {"role": "assistant", "tool_calls": {"function": {"name": "bad_obj"}}},
+                {"role": "assistant", "tool_calls": "x"},
+                {"role": "assistant", "tool_calls": 7},
+                {"role": "assistant", "tool_calls": null},
+                "plain",
+                7,
+                null,
+                [1],
+                {"role": "assistant", "tool_calls": [
+                    "str", 7, null, [1], true,
+                    {"function": "oops"}, {"function": 7}, {"function": null},
+                    {"function": {}}, {"id": "x"},
+                    {"function": {"name": 7}}, {"function": {"name": null}}, {"function": {"name": {}}}, {"function": {"name": []}},
+                    {"function": {"name": ""}},
+                    {"function": {"name": "  "}},
+                    {"function": "outer", "custom": {"name": "ignored_not_read_from_calls"}},
+                    {"function": {"name": "ok"}},
+                    {"function": {"name": "ok"}}
+                ]}
+            ]
+        });
+        assert!(with_history_tools(&mut p));
+        let names: Vec<&str> = p["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["  ", "ok"], "{p}");
+        assert_eq!(p["tool_choice"], "none");
+        // 二次调用：stub 里的 function.name 已经算声明 → false 不变。
+        let again = p.clone();
+        assert!(!with_history_tools(&mut p));
+        assert_eq!(p, again);
+
+        // 已声明名可以来自顶层 name（非空串），历史里同名调用不再补。
+        let mut top_declared = json!({
+            "tools": [{"name": "top"}, {"name": ""}, {"name": 7}],
+            "messages": [{"role": "assistant", "tool_calls": [
+                {"function": {"name": "top"}}, {"function": {"name": "new"}}
+            ]}]
+        });
+        assert!(with_history_tools(&mut top_declared));
+        let tools = top_declared["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 4, "{top_declared}");
+        assert_eq!(tools[0], json!({"name": "top"}));
+        assert_eq!(tools[1], json!({"name": ""}));
+        assert_eq!(tools[2], json!({"name": 7}));
+        assert_eq!(tools[3]["function"]["name"], "new");
+        // tools 数组非空（toolless=false）：不写 tool_choice 键。
+        assert!(top_declared.get("tool_choice").is_none(), "{top_declared}");
+
+        // 已有 tool_choice 键（字符串 / 对象 / 数字 / 布尔 / null）且 tools 为空：不覆盖。
+        for tc in [
+            json!("auto"),
+            json!({"type": "function", "function": {"name": "x"}}),
+            json!(7),
+            json!(false),
+            json!(null),
+        ] {
+            let mut p = json!({
+                "tools": [],
+                "tool_choice": tc,
+                "messages": [{"role": "assistant", "tool_calls": [{"function": {"name": "x"}}]}]
+            });
+            assert!(with_history_tools(&mut p), "{tc}");
+            assert_eq!(p["tool_choice"], tc, "{tc}");
+            assert_eq!(p["tools"].as_array().unwrap().len(), 1, "{tc}");
+        }
+    }
+
+    #[test]
+    fn with_history_tools_nonempty_tools_append_order_role_agnostic_and_declared_layers() {
+        // tools 非空（toolless=false）：保留原数组逐项（含非对象与坏项），只在尾部按历史首次
+        // 出现顺序追加 stub，且不补 tool_choice。历史扫描不按 role 过滤（user/system/tool 消息上
+        // 的 tool_calls 也收）；声明名来自 function.name / custom.name / 顶层 name 任一层。
+        let mut p = json!({
+            "tools": [
+                {"type": "function", "function": {"name": "f"}},
+                {"type": "custom", "custom": {"name": "c"}},
+                {"name": "top"},
+                {"name": 7, "function": {"name": ""}},
+                {"custom": {"name": 7}},
+                "junk",
+                7,
+                null
+            ],
+            "messages": [
+                {"role": "user", "tool_calls": [{"function": {"name": "from_user"}}]},
+                {"role": "system", "tool_calls": [{"function": {"name": "f"}}]},
+                {"role": "tool", "content": "r"},
+                {"role": "assistant", "tool_calls": [
+                    {"function": {"name": "f"}},
+                    {"function": {"name": "c"}},
+                    {"function": {"name": "top"}},
+                    {"function": {"name": "n1"}},
+                    {"function": {"name": "n2"}}
+                ]},
+                {"role": "assistant", "tool_calls": [{"function": {"name": "n1"}}, {"function": {"name": "n3"}}]}
+            ]
+        });
+        assert!(with_history_tools(&mut p));
+        let tools = p["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 12, "{p}");
+        assert_eq!(
+            tools[0],
+            json!({"type": "function", "function": {"name": "f"}})
+        );
+        assert_eq!(tools[1], json!({"type": "custom", "custom": {"name": "c"}}));
+        assert_eq!(tools[2], json!({"name": "top"}));
+        assert_eq!(tools[3], json!({"name": 7, "function": {"name": ""}}));
+        assert_eq!(tools[4], json!({"custom": {"name": 7}}));
+        assert_eq!(tools[5], json!("junk"));
+        assert_eq!(tools[6], json!(7));
+        assert_eq!(tools[7], json!(null));
+        let added: Vec<&str> = tools[8..]
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(added, vec!["from_user", "n1", "n2", "n3"], "{p}");
+        for t in &tools[8..] {
+            assert_eq!(
+                t,
+                &json!({"type": "function", "function": {
+                    "name": t["function"]["name"],
+                    "description": STUB_TOOL_DESCRIPTION,
+                    "parameters": {"type": "object", "properties": {}}
+                }})
+            );
+        }
+        assert!(p.get("tool_choice").is_none(), "{p}");
+        let again = p.clone();
+        assert!(!with_history_tools(&mut p));
+        assert_eq!(p, again);
+        // 已有 tool_choice:"auto" 且 tools 非空：追加 stub 后 tool_choice 原样。
+        let mut with_choice = json!({
+            "tools": [{"type": "function", "function": {"name": "f"}}],
+            "tool_choice": "auto",
+            "messages": [{"role": "assistant", "tool_calls": [{"function": {"name": "g"}}]}]
+        });
+        assert!(with_history_tools(&mut with_choice));
+        assert_eq!(with_choice["tool_choice"], "auto");
+        assert_eq!(with_choice["tools"].as_array().unwrap().len(), 2);
+        // tools 只有一个非对象占位（数组非空）也走追加分支、不写 tool_choice。
+        let mut junk_only = json!({
+            "tools": ["junk"],
+            "messages": [{"role": "assistant", "tool_calls": [{"function": {"name": "h"}}]}]
+        });
+        assert!(with_history_tools(&mut junk_only));
+        assert_eq!(junk_only["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(junk_only["tools"][0], "junk");
+        assert_eq!(junk_only["tools"][1]["function"]["name"], "h");
+        assert!(junk_only.get("tool_choice").is_none());
+    }
 }
