@@ -11383,4 +11383,240 @@ mod tests {
         assert!(!empty_content(Some(&json!({}))));
         assert!(!empty_content(Some(&json!(false))));
     }
+
+    // ---- §4.365：without_ollama_options / without_empty_tools / without_tool_strict / with_history_tools 的剩余细边界 ----
+
+    #[test]
+    fn non_object_bodies_of_every_kind_are_left_alone_for_tool_helpers() {
+        for body in [json!(null), json!(true), json!(7)] {
+            let mut a = body.clone();
+            assert!(!without_ollama_options(&mut a), "{body}");
+            assert_eq!(a, body);
+            let mut b = body.clone();
+            assert!(!without_empty_tools(&mut b), "{body}");
+            assert_eq!(b, body);
+            let mut c = body.clone();
+            assert!(!without_tool_strict(&mut c), "{body}");
+            assert_eq!(c, body);
+            let mut d = body.clone();
+            assert!(!with_history_tools(&mut d), "{body}");
+            assert_eq!(d, body);
+        }
+        // 字符串与数组（既有测试只测了其中一部分组合）。
+        for body in [json!("x"), json!([])] {
+            let mut b = body.clone();
+            assert!(!without_empty_tools(&mut b), "{body}");
+            assert_eq!(b, body);
+            let mut c = body.clone();
+            assert!(!without_tool_strict(&mut c), "{body}");
+            assert_eq!(c, body);
+            let mut d = body.clone();
+            assert!(!with_history_tools(&mut d), "{body}");
+            assert_eq!(d, body);
+        }
+    }
+
+    #[test]
+    fn ollama_options_of_falsy_values_is_still_removed() {
+        for v in [json!(false), json!(0), json!(""), json!([])] {
+            let mut p = json!({"model": "m", "options": v});
+            assert!(without_ollama_options(&mut p), "{v}");
+            assert_eq!(p, json!({"model": "m"}), "{v}");
+        }
+    }
+
+    #[test]
+    fn without_empty_tools_removes_each_present_key_and_keeps_unknown_tool_shapes() {
+        // 只有 tools + parallel_tool_calls（没有 tool_choice）：两个都删。
+        let mut p = json!({"model": "m", "tools": [], "parallel_tool_calls": false});
+        assert!(without_empty_tools(&mut p));
+        assert_eq!(p, json!({"model": "m"}));
+        // tools: null + parallel_tool_calls：两个都删，返回空对象。
+        let mut q = json!({"tools": null, "parallel_tool_calls": true});
+        assert!(without_empty_tools(&mut q));
+        assert_eq!(q, json!({}));
+        // 非数组的假值形状：不动。
+        for odd in [json!(false), json!(0), json!("")] {
+            let mut s = json!({"model": "m", "tools": odd, "tool_choice": "auto"});
+            let before = s.clone();
+            assert!(!without_empty_tools(&mut s), "{odd}");
+            assert_eq!(s, before, "{odd}");
+        }
+        // 非空数组里是 null 也算声明了工具：不动。
+        let mut one = json!({"tools": [null], "tool_choice": "auto"});
+        let one0 = one.clone();
+        assert!(!without_empty_tools(&mut one));
+        assert_eq!(one, one0);
+    }
+
+    #[test]
+    fn without_tool_strict_cleans_both_layers_and_leaves_parameters_and_non_booleans() {
+        // 顶层与 function 两层同时 strict:false：都删；parameters 里的 strict 不动。
+        let mut both = json!({"tools": [{
+            "type": "function",
+            "strict": false,
+            "function": {
+                "name": "f",
+                "strict": false,
+                "parameters": {
+                    "type": "object",
+                    "strict": false,
+                    "properties": {"strict": {"type": "boolean"}}
+                }
+            }
+        }]});
+        assert!(without_tool_strict(&mut both));
+        assert_eq!(both["tools"][0].get("strict"), None);
+        assert_eq!(both["tools"][0]["function"].get("strict"), None);
+        assert_eq!(both["tools"][0]["function"]["name"], json!("f"));
+        assert_eq!(
+            both["tools"][0]["function"]["parameters"]["strict"],
+            json!(false)
+        );
+        assert_eq!(
+            both["tools"][0]["function"]["parameters"]["properties"]["strict"],
+            json!({"type": "boolean"})
+        );
+        // 顶层 strict 的非 false 值（含 true）：不动。
+        for odd in [json!(true), json!("no"), json!(7), json!(null), json!([])] {
+            let mut p = json!({"tools": [{"type": "function", "strict": odd}]});
+            let before = p.clone();
+            assert!(!without_tool_strict(&mut p), "{odd}");
+            assert_eq!(p, before, "{odd}");
+        }
+        // function 不是对象：跳过内层，顶层 strict:false 照删。
+        let mut fstr =
+            json!({"tools": [{"type": "function", "function": "oops", "strict": false}]});
+        assert!(without_tool_strict(&mut fstr));
+        assert_eq!(fstr["tools"][0].get("strict"), None);
+        assert_eq!(fstr["tools"][0]["function"], json!("oops"));
+        // custom 的 strict:true 保留；tools:null 不是数组：不动。
+        let mut ctrue =
+            json!({"tools": [{"type": "custom", "custom": {"name": "c", "strict": true}}]});
+        let c0 = ctrue.clone();
+        assert!(!without_tool_strict(&mut ctrue));
+        assert_eq!(ctrue, c0);
+        let mut tnull = json!({"tools": null, "tool_choice": "auto"});
+        let t0 = tnull.clone();
+        assert!(!without_tool_strict(&mut tnull));
+        assert_eq!(tnull, t0);
+    }
+
+    #[test]
+    fn with_history_tools_null_tools_stub_order_exact_shape_and_idempotence() {
+        // tools: null 算无声明：直接插入占位数组，并补 tool_choice:"none"；
+        // 占位顺序按历史里第一次出现的顺序，重复名字只补一次。
+        let mut p = json!({
+            "tools": null,
+            "messages": [
+                {"role": "assistant", "tool_calls": [
+                    {"function": {"name": "b"}},
+                    {"function": {"name": "a"}}
+                ]},
+                {"role": "assistant", "tool_calls": [
+                    {"function": {"name": "b"}},
+                    {"function": {"name": "c"}}
+                ]}
+            ]
+        });
+        assert!(with_history_tools(&mut p));
+        assert_eq!(
+            p["tools"],
+            json!([
+                {"type": "function", "function": {
+                    "name": "b",
+                    "description": STUB_TOOL_DESCRIPTION,
+                    "parameters": {"type": "object", "properties": {}}
+                }},
+                {"type": "function", "function": {
+                    "name": "a",
+                    "description": STUB_TOOL_DESCRIPTION,
+                    "parameters": {"type": "object", "properties": {}}
+                }},
+                {"type": "function", "function": {
+                    "name": "c",
+                    "description": STUB_TOOL_DESCRIPTION,
+                    "parameters": {"type": "object", "properties": {}}
+                }}
+            ])
+        );
+        assert_eq!(p["tool_choice"], json!("none"));
+        let again = p.clone();
+        assert!(!with_history_tools(&mut p));
+        assert_eq!(p, again);
+    }
+
+    #[test]
+    fn with_history_tools_skips_non_string_names_and_non_object_calls() {
+        let mut p = json!({
+            "tools": [],
+            "messages": [
+                {"role": "assistant", "tool_calls": [
+                    {"function": {"name": 7}},
+                    {"function": {"name": null}},
+                    {"function": {"name": {}}},
+                    {"function": {"name": []}},
+                    {"function": "oops"},
+                    {"id": "x"},
+                    {"function": {"arguments": "{}"}},
+                    "nope",
+                    7,
+                    [1]
+                ]},
+                "plain",
+                7,
+                null
+            ]
+        });
+        let before = p.clone();
+        assert!(!with_history_tools(&mut p));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn with_history_tools_reads_declared_names_from_all_layers_and_keeps_null_choice() {
+        // 声明名只认非空字符串：顶层 "" 不声明但同一工具里的 function.name / custom.name 照收；
+        // 非对象工具、非对象 function/custom、非字符串 name 都被跳过。
+        let mut declared = json!({
+            "tools": [
+                {"name": "", "function": {"name": "f"}, "custom": {"name": "c"}},
+                "nope",
+                null,
+                {"function": "x"},
+                {"function": {"name": ""}},
+                {"custom": {"name": 7}},
+                {"name": 7}
+            ],
+            "messages": [
+                {"role": "assistant", "tool_calls": [
+                    {"function": {"name": "f"}},
+                    {"function": {"name": "c"}}
+                ]}
+            ]
+        });
+        let d0 = declared.clone();
+        assert!(!with_history_tools(&mut declared));
+        assert_eq!(declared, d0);
+        // 已有 tool_choice 键（值就是 null）时不覆盖；messages 里的非对象项原样保留。
+        let mut p = json!({
+            "tools": null,
+            "tool_choice": null,
+            "messages": [
+                "plain",
+                7,
+                null,
+                {"role": "assistant", "tool_calls": [{"function": {"name": "x"}}]}
+            ]
+        });
+        assert!(with_history_tools(&mut p));
+        assert_eq!(p["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(p["tools"][0]["function"]["name"], json!("x"));
+        assert!(p.as_object().unwrap().contains_key("tool_choice"));
+        assert_eq!(p["tool_choice"], Value::Null);
+        let msgs = p["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[0], json!("plain"));
+        assert_eq!(msgs[1], json!(7));
+        assert_eq!(msgs[2], json!(null));
+    }
 }
