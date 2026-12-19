@@ -14205,4 +14205,764 @@ mod tests {
             json!("object")
         );
     }
+
+    // ---- §4.398：chat.rs 三个纯测试直测 Gemini 辅助链内部边角：gemini_schema_type 的关键字/const/默认/根引用顺序与 gemini_collect 的收集顺序；gemini_needs_shape 的 not/if/列表/不跟踪键、gemini_shape_schema 的布尔与 x- 清理、gemini_fix_root 的 shape→补类型；free_object / gemini_free_walk 深度上限 / gemini_free_visit / replace_free_object ----
+
+    #[test]
+    fn gemini_schema_type_and_collect_direct_branch_edges() {
+        let empty = json!({});
+        let root = json!({
+            "$defs": {
+                "name": {"type": "string"},
+                "num": {"enum": [1, 2.5]},
+                "obj": {"type": ["object", "null"]},
+                "missing": {}
+            }
+        });
+        // 关键字 object / array 最优先，且 object 压过 array；其余关键字让位给 enum/const。
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"enum": ["a"], "properties": {}}), false),
+            Some(json!("object"))
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"enum": ["a"], "minItems": 1}), false),
+            Some(json!("array"))
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"items": {}, "properties": {}}), false),
+            Some(json!("object"))
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"required": []}), false),
+            Some(json!("object"))
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"uniqueItems": false}), false),
+            Some(json!("array"))
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"minLength": 1}), false),
+            Some(json!("string"))
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"format": "date"}), false),
+            Some(json!("string"))
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"minimum": 0}), false),
+            Some(json!("number"))
+        );
+
+        // enum / const：非 null 值同型才写；const 压过 enum；非数组 enum 忽略后回落关键字。
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"enum": ["a", "b"]}), false),
+            Some(json!("string"))
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"enum": [1, 2]}), false),
+            Some(json!("integer"))
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"enum": [1, 2.5]}), false),
+            Some(json!("number"))
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"enum": [true, false]}), false),
+            Some(json!("boolean"))
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"enum": [null, "a"]}), false),
+            Some(json!("string"))
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"enum": [null]}), false),
+            None
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"enum": []}), false),
+            None
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"enum": [1, "a"]}), false),
+            None
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"enum": [[1]]}), false),
+            None
+        );
+        assert_eq!(
+            gemini_schema_type(
+                &empty,
+                &json!({"enum": "not-an-array", "minLength": 1}),
+                false
+            ),
+            Some(json!("string"))
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"const": "x"}), false),
+            Some(json!("string"))
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"const": 5}), false),
+            Some(json!("integer"))
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"const": 2.5}), false),
+            Some(json!("number"))
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"const": true}), false),
+            Some(json!("boolean"))
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"const": null}), false),
+            None
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"const": {}}), false),
+            None
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"const": [1]}), false),
+            None
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"enum": ["a"], "const": 1}), false),
+            Some(json!("integer"))
+        );
+
+        // 类型数组：null 一律去掉、integer 让位 number、未知类型名忽略；去掉后空/多型分别回落/留白。
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"type": ["string", "null"]}), false),
+            Some(json!("string"))
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"type": ["integer", "number"]}), false),
+            Some(json!("number"))
+        );
+        assert_eq!(
+            gemini_schema_type(
+                &empty,
+                &json!({"type": ["integer", "number", "null"]}),
+                false
+            ),
+            Some(json!("number"))
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"type": ["string", "number"]}), false),
+            None
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"type": ["boolean", "object"]}), false),
+            None
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"type": "null"}), false),
+            Some(json!("string"))
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"type": "weird"}), false),
+            Some(json!("string"))
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"type": ["string", "weird", "null"]}), false),
+            Some(json!("string"))
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"type": ["weird"]}), false),
+            Some(json!("string"))
+        );
+
+        // 分支：oneOf / anyOf 遇空分支整支说不出来且节点带分支键 → None；allOf 忽略空分支。
+        assert_eq!(
+            gemini_schema_type(
+                &empty,
+                &json!({"oneOf": [{"type": "string"}, {"description": "empty"}]}),
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            gemini_schema_type(
+                &empty,
+                &json!({"anyOf": [{"type": "string"}, {"description": "empty"}]}),
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            gemini_schema_type(
+                &empty,
+                &json!({"allOf": [{"type": "number"}, {"description": "empty"}]}),
+                false
+            ),
+            Some(json!("number"))
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"allOf": [{"description": "empty"}]}), false),
+            None
+        );
+        assert_eq!(
+            gemini_schema_type(
+                &empty,
+                &json!({"oneOf": [{"type": "string"}, {"type": "string"}]}),
+                false
+            ),
+            Some(json!("string"))
+        );
+        assert_eq!(
+            gemini_schema_type(
+                &empty,
+                &json!({"anyOf": [{"type": "string"}, {"type": "integer"}]}),
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            gemini_schema_type(
+                &empty,
+                &json!({"allOf": [{"type": "integer"}, {"type": "number"}]}),
+                false
+            ),
+            Some(json!("number"))
+        );
+
+        // 根节点兜底 object 先于 $ref/分支键检查；非根 $ref 指不到就 None，指得到按目标类型。
+        assert_eq!(
+            gemini_schema_type(&empty, &empty, true),
+            Some(json!("object"))
+        );
+        assert_eq!(
+            gemini_schema_type(&root, &json!({"$ref": "#/$defs/missing"}), true),
+            Some(json!("object"))
+        );
+        assert_eq!(
+            gemini_schema_type(&root, &json!({"$ref": "#/$defs/missing"}), false),
+            None
+        );
+        assert_eq!(
+            gemini_schema_type(&root, &json!({"$ref": "#/$defs/name"}), false),
+            Some(json!("string"))
+        );
+        assert_eq!(
+            gemini_schema_type(&root, &json!({"$ref": "#/$defs/num"}), false),
+            Some(json!("number"))
+        );
+        assert_eq!(
+            gemini_schema_type(&root, &json!({"$ref": "#/$defs/obj"}), false),
+            Some(json!("object"))
+        );
+        assert_eq!(
+            gemini_schema_type(
+                &root,
+                &json!({"$ref": "#/$defs/missing", "default": {}}),
+                false
+            ),
+            None
+        );
+
+        // default 兜底：对象/数组/同型值与 null 回落；schema_types 已说出类型时 default 不参与。
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"default": {}}), false),
+            Some(json!("object"))
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"default": []}), false),
+            Some(json!("array"))
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"default": 7}), false),
+            Some(json!("integer"))
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"default": 2.5}), false),
+            Some(json!("number"))
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"default": true}), false),
+            Some(json!("boolean"))
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"default": null}), false),
+            Some(json!("string"))
+        );
+        assert_eq!(
+            gemini_schema_type(&empty, &json!({"default": "x", "minimum": 0}), false),
+            Some(json!("number"))
+        );
+
+        // gemini_collect：父先于子，maps 按 properties/patternProperties/$defs/definitions/dependentSchemas 遍历，
+        // WALK_ONES 按表顺序走（含把 allOf/oneOf/anyOf/prefixItems 数组按下标展开），不跟踪 not / if / x-* 键。
+        let root = json!({
+            "properties": {
+                "a": {"description": "no type"},
+                "b": {"type": "string", "oneOf": [{"description": "branch0"}, {"type": "integer"}]},
+                "c": {"prefixItems": [{"description": "p0"}, {"type": "string"}]}
+            },
+            "patternProperties": {"^x": {"minItems": 1}},
+            "$defs": {"D": {}},
+            "definitions": {"E": {"default": "z"}},
+            "dependentSchemas": {"d": {"properties": {"x": {}}}},
+            "items": [{"description": "tuple"}],
+            "additionalProperties": {"default": 5},
+            "then": {"const": true},
+            "not": {"description": "skipped"},
+            "if": {"description": "skipped"},
+            "unevaluatedProperties": false,
+            "contentSchema": {"allOf": [{"type": "string"}, {"description": "empty"}]},
+            "x-extra": {"description": "never"}
+        });
+        let mut out: Vec<(Vec<String>, Value)> = Vec::new();
+        gemini_collect(&root, &root, &mut Vec::new(), true, &mut out);
+        let p = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        assert_eq!(
+            out,
+            vec![
+                (p(&[]), json!("object")),
+                (p(&["properties", "a"]), json!("string")),
+                (p(&["properties", "b", "oneOf", "0"]), json!("string")),
+                (p(&["properties", "c"]), json!("array")),
+                (p(&["properties", "c", "prefixItems", "0"]), json!("string")),
+                (p(&["patternProperties", "^x"]), json!("array")),
+                (p(&["$defs", "D"]), json!("string")),
+                (p(&["definitions", "E"]), json!("string")),
+                (p(&["dependentSchemas", "d"]), json!("object")),
+                (
+                    p(&["dependentSchemas", "d", "properties", "x"]),
+                    json!("string")
+                ),
+                (p(&["items", "0"]), json!("string")),
+                (p(&["additionalProperties"]), json!("integer")),
+                (p(&["then"]), json!("boolean")),
+                (p(&["contentSchema"]), json!("string")),
+                (p(&["contentSchema", "allOf", "1"]), json!("string")),
+            ]
+        );
+    }
+
+    #[test]
+    fn gemini_needs_shape_shape_schema_and_fix_root_direct_edges() {
+        // gemini_needs_shape：非 schema 位置永远 false；布尔 schema 与 x- 关键字算要整形。
+        assert!(!gemini_needs_shape(&json!(true), false));
+        assert!(!gemini_needs_shape(&json!({"x-a": 1}), false));
+        let needs = |v: &Value| gemini_needs_shape(v, true);
+        assert!(needs(&json!(true)));
+        assert!(needs(&json!(false)));
+        for v in [
+            json!(null),
+            json!(1),
+            json!("s"),
+            json!([]),
+            json!([true]),
+            json!({"type": "string"}),
+        ] {
+            assert!(!needs(&v), "{v}");
+        }
+        assert!(needs(&json!({"x-a": 1})));
+        assert!(needs(&json!({"x-": 1})));
+        for k in [
+            "properties",
+            "patternProperties",
+            "$defs",
+            "definitions",
+            "dependentSchemas",
+        ] {
+            let mut o = Map::new();
+            o.insert(k.into(), json!({"a": {"x-z": 1}}));
+            assert!(needs(&Value::Object(o)), "{k}");
+            let mut o = Map::new();
+            o.insert(k.into(), json!({"a": false}));
+            assert!(needs(&Value::Object(o)), "{k}");
+        }
+        for k in [
+            "items",
+            "contains",
+            "propertyNames",
+            "not",
+            "if",
+            "then",
+            "else",
+            "contentSchema",
+        ] {
+            let mut o = Map::new();
+            o.insert(k.into(), json!(false));
+            assert!(needs(&Value::Object(o)), "{k}");
+            let mut o = Map::new();
+            o.insert(k.into(), json!({"type": "string"}));
+            assert!(!needs(&Value::Object(o)), "{k}");
+        }
+        for k in ["anyOf", "oneOf", "allOf", "prefixItems"] {
+            let mut o = Map::new();
+            o.insert(k.into(), json!([{"type": "string"}, true]));
+            assert!(needs(&Value::Object(o)), "{k}");
+            let mut o = Map::new();
+            o.insert(k.into(), json!([{"type": "string"}]));
+            assert!(!needs(&Value::Object(o)), "{k}");
+        }
+        // 不跟踪的键：additionalProperties 的布尔 false（保留）、default/examples 等非 schema 数据、
+        // 属性名 x-*、非映射/非数组形状。
+        for v in [
+            json!({"additionalProperties": false}),
+            json!({"additionalProperties": true}),
+            json!({"additionalProperties": {"x-a": 1}}),
+            json!({"unevaluatedProperties": false}),
+            json!({"unevaluatedItems": false}),
+            json!({"default": {"x-a": 1}}),
+            json!({"examples": [false]}),
+            json!({"properties": {"x-attr": {"type": "string"}}}),
+            json!({"properties": "not-a-map"}),
+            json!({"anyOf": true}),
+            json!({"items": [{"type": "string"}]}),
+        ] {
+            assert!(!needs(&v), "{v}");
+        }
+
+        // gemini_shape_schema：true → {}、false → 返回 false 交调用方删、x- 键删、maps/ones/lists 就地递归；
+        // additionalProperties / unevaluated* 的 false 保留；非对象非布尔原样返回 true。
+        let mut t = json!(true);
+        assert!(gemini_shape_schema(&mut t));
+        assert_eq!(t, json!({}));
+        let mut f = json!(false);
+        assert!(!gemini_shape_schema(&mut f));
+        assert_eq!(f, json!(false));
+        let mut prim = json!("s");
+        assert!(gemini_shape_schema(&mut prim));
+        assert_eq!(prim, json!("s"));
+        let mut arr = json!([false]);
+        assert!(gemini_shape_schema(&mut arr));
+        assert_eq!(arr, json!([false]));
+        assert!(gemini_shape_schema(&mut json!({"type": "string"})));
+
+        let mut shaped = json!({
+            "type": "object",
+            "x-top": 1,
+            "X-keep": 2,
+            "properties": {
+                "a": false,
+                "b": true,
+                "c": {"x-n": 1, "type": "string"},
+                "d": "primitive",
+                "e": []
+            },
+            "patternProperties": {"^p": false, "^q": {"x-p": 1}},
+            "$defs": {"D": false},
+            "definitions": {"E": true},
+            "dependentSchemas": {"dep": false},
+            "items": false,
+            "contains": true,
+            "propertyNames": false,
+            "not": {"x-n": 1, "properties": {"p": false}, "additionalProperties": false},
+            "if": false,
+            "then": true,
+            "else": false,
+            "contentSchema": {"x-c": 1, "type": "string"},
+            "anyOf": [true, false, {"x-a": 1, "type": "string"}],
+            "oneOf": [false],
+            "allOf": [true],
+            "prefixItems": [false, {"x-b": 1}],
+            "additionalProperties": false,
+            "unevaluatedProperties": false,
+            "unevaluatedItems": false
+        });
+        assert!(gemini_shape_schema(&mut shaped));
+        assert_eq!(
+            shaped,
+            json!({
+                "type": "object",
+                "X-keep": 2,
+                "properties": {
+                    "b": {},
+                    "c": {"type": "string"},
+                    "d": "primitive",
+                    "e": []
+                },
+                "patternProperties": {"^q": {}},
+                "$defs": {},
+                "definitions": {"E": {}},
+                "dependentSchemas": {},
+                "contains": {},
+                "not": {"properties": {}, "additionalProperties": false},
+                "then": {},
+                "contentSchema": {"type": "string"},
+                "anyOf": [{}, {"type": "string"}],
+                "oneOf": [],
+                "allOf": [{}],
+                "prefixItems": [{}],
+                "additionalProperties": false,
+                "unevaluatedProperties": false,
+                "unevaluatedItems": false
+            })
+        );
+
+        // gemini_fix_root：先整形再统一补类型；已全有 type（含 type:null 也算有键）不动；true 根整形后补 object。
+        let mut r = json!({"properties": {"a": true, "b": false, "c": {"x-note": 1}}});
+        assert!(gemini_fix_root(&mut r));
+        assert_eq!(
+            r,
+            json!({
+                "properties": {"a": {"type": "string"}, "c": {"type": "string"}},
+                "type": "object"
+            })
+        );
+        let before = r.clone();
+        assert!(!gemini_fix_root(&mut r));
+        assert_eq!(r, before);
+
+        let mut typed_null = json!({"type": null, "description": "x"});
+        assert!(!gemini_fix_root(&mut typed_null));
+        assert_eq!(typed_null, json!({"type": null, "description": "x"}));
+
+        let mut already = json!({"type": "string"});
+        assert!(!gemini_fix_root(&mut already));
+        assert_eq!(already, json!({"type": "string"}));
+
+        let mut b = json!(true);
+        assert!(gemini_fix_root(&mut b));
+        assert_eq!(b, json!({"type": "object"}));
+    }
+
+    #[test]
+    fn gemini_free_walk_visit_and_replace_direct_edges() {
+        // free_object：必须 type 字符串 "object"；空/对象 properties；additionalProperties 仅布尔 false 排除；
+        // 九个承重键出现即不是（值是什么不管），其余键不拦。
+        assert!(free_object(&json!({"type": "object"})));
+        assert!(free_object(&json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": true,
+            "default": {},
+            "description": "d",
+            "title": "t",
+            "examples": [{}],
+            "$comment": "c"
+        })));
+        for v in [
+            json!(true),
+            json!(false),
+            json!(null),
+            json!("object"),
+            json!([]),
+            json!({"type": "Object"}),
+            json!({"type": ["object"]}),
+            json!({"type": "object", "properties": {"a": {}}}),
+            json!({"type": "object", "properties": []}),
+            json!({"type": "object", "properties": null}),
+            json!({"type": "object", "additionalProperties": false}),
+        ] {
+            assert!(!free_object(&v), "{v}");
+        }
+        for (k, val) in [
+            ("patternProperties", json!({})),
+            ("anyOf", json!([])),
+            ("oneOf", json!([])),
+            ("allOf", json!([])),
+            ("$ref", json!("")),
+            ("enum", json!([])),
+            ("const", json!(null)),
+            ("not", json!(false)),
+            ("if", json!(false)),
+        ] {
+            let mut m = Map::new();
+            m.insert("type".into(), json!("object"));
+            m.insert(k.into(), val);
+            assert!(!free_object(&Value::Object(m)), "{k}");
+        }
+        assert!(free_object(
+            &json!({"type": "object", "additionalProperties": {"type": "string"}})
+        ));
+        assert!(free_object(
+            &json!({"type": "object", "propertyNames": {"type": "string"}})
+        ));
+
+        // replace_free_object：description trim 后非空追加提示；title 仅字符串保留；别的键全丢；非对象不动。
+        let mut v = json!({
+            "type": "object",
+            "description": "  the args  ",
+            "title": "Args",
+            "default": {},
+            "examples": [{"a": 1}],
+            "additionalProperties": true,
+            "properties": {}
+        });
+        replace_free_object(&mut v);
+        assert_eq!(
+            v,
+            json!({
+                "type": "string",
+                "description": "the args (A JSON object, written as JSON text.)",
+                "title": "Args"
+            })
+        );
+        let mut v = json!({"type": "object", "description": "\n hi \t"});
+        replace_free_object(&mut v);
+        assert_eq!(
+            v,
+            json!({
+                "type": "string",
+                "description": "hi (A JSON object, written as JSON text.)"
+            })
+        );
+        let mut v = json!({"type": "object", "description": "   ", "title": 7});
+        replace_free_object(&mut v);
+        assert_eq!(
+            v,
+            json!({
+                "type": "string",
+                "description": "A JSON object, written as JSON text."
+            })
+        );
+        let mut v = json!({"type": "object", "description": 5, "title": "Keep"});
+        replace_free_object(&mut v);
+        assert_eq!(
+            v,
+            json!({
+                "type": "string",
+                "description": "A JSON object, written as JSON text.",
+                "title": "Keep"
+            })
+        );
+        let mut v = json!("not an object");
+        replace_free_object(&mut v);
+        assert_eq!(v, json!("not an object"));
+
+        // gemini_free_walk 不看根自己；properties 非对象不遍历；items 只在对象时走；
+        // properties 里非对象子项原样留下。
+        let mut self_free = json!({"type": "object"});
+        let mut changed = false;
+        gemini_free_walk(&mut self_free, 0, &mut changed);
+        assert!(!changed);
+        assert_eq!(self_free, json!({"type": "object"}));
+
+        let mut root = json!({
+            "type": "object",
+            "properties": {
+                "a": {"type": "object"},
+                "b": {"type": "array", "items": {"type": "object", "description": " item "}},
+                "c": {"type": "array", "items": [{"type": "object"}]},
+                "d": {"type": "array", "items": true},
+                "e": true,
+                "f": "text",
+                "g": null
+            }
+        });
+        let mut changed = false;
+        gemini_free_walk(&mut root, 0, &mut changed);
+        assert!(changed);
+        assert_eq!(
+            root["properties"]["a"],
+            json!({"type": "string", "description": FREE_OBJECT_HINT})
+        );
+        assert_eq!(
+            root["properties"]["b"]["items"],
+            json!({
+                "type": "string",
+                "description": "item (A JSON object, written as JSON text.)"
+            })
+        );
+        assert_eq!(
+            root["properties"]["c"],
+            json!({"type": "array", "items": [{"type": "object"}]})
+        );
+        assert_eq!(
+            root["properties"]["d"],
+            json!({"type": "array", "items": true})
+        );
+        assert_eq!(root["properties"]["e"], json!(true));
+        assert_eq!(root["properties"]["f"], json!("text"));
+        assert_eq!(root["properties"]["g"], json!(null));
+
+        let mut non_obj = json!("text");
+        let mut changed = false;
+        gemini_free_walk(&mut non_obj, 0, &mut changed);
+        assert!(!changed);
+        let mut props_not_map = json!({"type": "object", "properties": []});
+        let mut changed = false;
+        gemini_free_walk(&mut props_not_map, 0, &mut changed);
+        assert!(!changed);
+        assert_eq!(props_not_map, json!({"type": "object", "properties": []}));
+
+        // gemini_free_visit：自己就是 free object 立即换掉；否则往下走一层；已有 changed=true 保持 true。
+        let mut leaf = json!({"type": "object"});
+        let mut changed = false;
+        gemini_free_visit(&mut leaf, 0, &mut changed);
+        assert!(changed);
+        assert_eq!(
+            leaf,
+            json!({"type": "string", "description": FREE_OBJECT_HINT})
+        );
+        let mut node = json!({
+            "type": "object",
+            "properties": {"x": {"type": "object"}, "keep": {"type": "string"}}
+        });
+        let mut changed = false;
+        gemini_free_visit(&mut node, 0, &mut changed);
+        assert!(changed);
+        assert_eq!(
+            node,
+            json!({
+                "type": "object",
+                "properties": {
+                    "x": {"type": "string", "description": FREE_OBJECT_HINT},
+                    "keep": {"type": "string"}
+                }
+            })
+        );
+        let mut plain = json!({"type": "string"});
+        let mut flag = true;
+        gemini_free_visit(&mut plain, 0, &mut flag);
+        assert!(flag);
+        assert_eq!(plain, json!({"type": "string"}));
+
+        // 深度上限：根下 33 层包装内的 free object 仍被换；34 层就够不着。
+        fn wrap(n: usize, leaf: Value) -> Value {
+            let mut cur = leaf;
+            for _ in 0..n {
+                cur = json!({"type": "object", "properties": {"n": cur}});
+            }
+            cur
+        }
+        let mut deep_ok = wrap(33, json!({"type": "object"}));
+        let mut changed = false;
+        gemini_free_walk(&mut deep_ok, 0, &mut changed);
+        assert!(changed);
+        let mut cur = &deep_ok;
+        for _ in 0..33 {
+            cur = &cur["properties"]["n"];
+        }
+        assert_eq!(
+            cur,
+            &json!({"type": "string", "description": FREE_OBJECT_HINT})
+        );
+
+        let leaf = json!({"type": "object"});
+        let mut too_deep = wrap(34, leaf.clone());
+        let mut changed = false;
+        gemini_free_walk(&mut too_deep, 0, &mut changed);
+        assert!(!changed);
+        assert_eq!(too_deep, wrap(34, leaf));
+
+        let mut s = json!({"type": "object", "properties": {"a": {"type": "object"}}});
+        let mut changed = false;
+        gemini_free_walk(&mut s, 33, &mut changed);
+        assert!(!changed);
+        assert_eq!(
+            s,
+            json!({"type": "object", "properties": {"a": {"type": "object"}}})
+        );
+        gemini_free_walk(&mut s, 32, &mut changed);
+        assert!(changed);
+        assert_eq!(
+            s["properties"]["a"],
+            json!({"type": "string", "description": FREE_OBJECT_HINT})
+        );
+
+        // gemini_free_objects：三条路径的根不是对象（true/字符串/数组）都跳过，不动字节。
+        let mut p = json!({"tools": [
+            {"name": "flat", "parameters": true, "input_schema": "s"},
+            {"type": "function", "function": {"name": "f", "parameters": [{"type": "object"}]}}
+        ]});
+        let before = p.clone();
+        assert!(!gemini_free_objects(&mut p));
+        assert_eq!(p, before);
+    }
 }
