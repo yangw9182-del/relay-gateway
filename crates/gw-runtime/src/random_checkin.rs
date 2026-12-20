@@ -485,4 +485,416 @@ mod tests {
         };
         assert!(!failed_recently(&bad));
     }
+
+
+    // ---- §4.419：random_checkin.rs 三个纯测试直测 FNV/hhmm/排期窗口与风控/永久失败词表、配置默认值与存储读写裁剪、record_outcome/should_skip_now/due_relay_sites 的直接边角 ----
+    #[test]
+    fn fnv1a_hhmm_plan_windows_and_detector_edges() {
+        assert_eq!(fnv1a_64(&[]), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a_64(&["a"]), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a_64(&["a", "b"]), 0xe5d2_9919_0426_66b2);
+        assert_eq!(fnv1a_64(&["", ""]), 0xaf63_bd4c_8601_b7df);
+        assert_ne!(fnv1a_64(&["ab"]), fnv1a_64(&["a", "b"]));
+        assert_ne!(fnv1a_64(&["a", ""]), fnv1a_64(&["a"]));
+        assert_eq!(
+            fnv1a_64(&["qoder", "u1", "2026-12-08"]),
+            0xd3b2_47d6_1636_bc67
+        );
+        assert_eq!(
+            fnv1a_64(&["relay", "s1", "2026-12-08"]),
+            0xe27a_8a62_4744_870b
+        );
+
+        assert_eq!(hhmm_from_minutes(0), "00:00");
+        assert_eq!(hhmm_from_minutes(1), "00:01");
+        assert_eq!(hhmm_from_minutes(59), "00:59");
+        assert_eq!(hhmm_from_minutes(60), "01:00");
+        assert_eq!(hhmm_from_minutes(509), "08:29");
+        assert_eq!(hhmm_from_minutes(510), "08:30");
+        assert_eq!(hhmm_from_minutes(1080), "18:00");
+        assert_eq!(hhmm_from_minutes(1140), "19:00");
+        assert_eq!(hhmm_from_minutes(1350), "22:30");
+        assert_eq!(hhmm_from_minutes(1439), "23:59");
+        assert_eq!(hhmm_from_minutes(1440), "24:00");
+
+        assert!(plan_today_minutes("qoder", &[], "2026-12-08").is_empty());
+        let uids: Vec<String> = ["u1", "u2", "u3", "u4", "u5", "u6"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let plan = plan_today_minutes("qoder", &uids, "2026-12-08");
+        assert_eq!(
+            plan,
+            vec![
+                ("u5".to_string(), 1039),
+                ("u4".to_string(), 1044),
+                ("u3".to_string(), 1049),
+                ("u6".to_string(), 1054),
+                ("u2".to_string(), 1059),
+                ("u1".to_string(), 1327),
+            ]
+        );
+        let map = plan_today_map("qoder", &uids, "2026-12-08");
+        assert_eq!(map.get("u5").map(String::as_str), Some("17:19"));
+        assert_eq!(map.get("u1").map(String::as_str), Some("22:07"));
+        let one = plan_today_minutes("qoder", &["u1".to_string()], "2026-12-08");
+        assert_eq!(one, vec![("u1".to_string(), 1057)]);
+        let four: Vec<String> = ["u1", "u2", "u3", "u4"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let p4 = plan_today_minutes("qoder", &four, "2026-12-08");
+        assert_eq!(
+            p4,
+            vec![
+                ("u4".to_string(), 790),
+                ("u3".to_string(), 795),
+                ("u2".to_string(), 990),
+                ("u1".to_string(), 1057),
+            ]
+        );
+        for (_, m) in &p4 {
+            assert!((DAY_START_MIN..DAY_END_MIN).contains(m), "{m}");
+        }
+        for (_u, m) in plan_today_minutes("qoder", &uids, "2026-12-08") {
+            let evening = m >= EVE_START_MIN;
+            if evening {
+                assert!(m < EVE_END_MIN, "{m}");
+            } else {
+                assert!((DAY_START_MIN..DAY_END_MIN).contains(&m), "{m}");
+            }
+        }
+        let other_date = plan_today_minutes("qoder", &uids, "2026-12-09");
+        assert_eq!(other_date.len(), 6);
+        let other_platform = plan_today_minutes("relay", &uids, "2026-12-08");
+        assert_ne!(other_platform, plan);
+        let mut sorted = plan.clone();
+        sorted.sort_by_key(|(_, m)| *m);
+        for w in sorted.windows(2) {
+            assert!(
+                w[1].1 - w[0].1 >= MIN_SPREAD_MIN || w[0].1 >= EVE_START_MIN,
+                "{:?}",
+                w
+            );
+        }
+
+        for s in [
+            "风控",
+            "需要验证码 验证",
+            "账号异常",
+            "绑定的账户数量已达上限",
+            "RISK detected",
+            "Captcha required",
+            "BLOCKED",
+            "Not able to authenticate",
+            "http 403 forbidden",
+            "code 11128",
+            "cf_chl",
+        ] {
+            assert!(looks_like_risk_control(s), "{s}");
+        }
+        for s in [
+            "",
+            "network reset",
+            "HTTP 429 too many requests",
+            "invalid token",
+        ] {
+            assert!(!looks_like_risk_control(s), "{s}");
+        }
+
+        for s in [
+            "登录态失效",
+            "会话已过期",
+            "鉴权失败",
+            "需重新登录",
+            "无可用凭证",
+        ] {
+            assert!(looks_like_permanent_auth_failure(s), "{s}");
+        }
+        for s in [
+            "",
+            "network reset",
+            "HTTP 429 too many requests",
+            "503 风控前置拦截",
+            "HTTP 500",
+        ] {
+            assert!(!looks_like_permanent_auth_failure(s), "{s}");
+        }
+
+        let _ = default_true;
+    }
+
+    #[test]
+    fn default_config_serde_and_store_file_edges() {
+        assert!(default_true());
+        let d = RandomCheckinConfig::default();
+        assert!(!d.enabled);
+        assert!(!d.skip_on_risk_control);
+        assert!(!d.apply_to_relay_sites);
+        assert!(d.wb_travel && d.wb_lottery && d.wb_tasks && d.include_activities);
+        assert!(d.records.is_empty());
+
+        let from_empty: RandomCheckinConfig = serde_json::from_str("{}").unwrap();
+        assert!(!from_empty.enabled);
+        assert!(from_empty.wb_travel && from_empty.wb_lottery && from_empty.wb_tasks);
+        assert!(from_empty.include_activities);
+        assert!(from_empty.records.is_empty());
+        let partial: RandomCheckinConfig = serde_json::from_str(
+            r#"{"enabled":true,"wb_travel":false,"skip_on_risk_control":true}"#,
+        )
+        .unwrap();
+        assert!(partial.enabled && partial.skip_on_risk_control && !partial.wb_travel);
+        assert!(partial.wb_lottery && partial.wb_tasks && partial.include_activities);
+
+        assert!(serde_json::from_str::<RandomCheckinDayRecord>("{}").is_err());
+        let rec: RandomCheckinDayRecord =
+            serde_json::from_str(r#"{"status":"failed","message":"m","hhmm":"09:00"}"#).unwrap();
+        assert_eq!(rec.status, "failed");
+        assert!(rec.at.is_empty() && rec.fail_kind.is_empty());
+        let rec2 = RandomCheckinDayRecord {
+            status: "ok".into(),
+            message: "fine".into(),
+            hhmm: "09:01".into(),
+            at: String::new(),
+            fail_kind: String::new(),
+        };
+        let js = serde_json::to_string(&rec2).unwrap();
+        assert!(!js.contains("\"at\""), "{js}");
+        assert!(!js.contains("fail_kind"), "{js}");
+        let back: RandomCheckinDayRecord = serde_json::from_str(&js).unwrap();
+        assert_eq!(back.status, "ok");
+        assert!(back.at.is_empty() && back.fail_kind.is_empty());
+
+        let dir = std::env::temp_dir().join("gw_rc_4419_a");
+        let _ = std::fs::remove_dir_all(&dir);
+        let host = RandomCheckinStore::open_lazy(&dir);
+        assert!(!host.is_enabled());
+        assert!(!host.get().enabled);
+
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("random_checkin.json");
+        std::fs::write(
+            &p,
+            r#"{"enabled":true,"skip_on_risk_control":true,"wb_travel":false,"records":{}}"#,
+        )
+        .unwrap();
+        let h2 = RandomCheckinStore::open_lazy(&dir);
+        assert!(h2.is_enabled());
+        let g2 = h2.get();
+        assert!(g2.enabled && g2.skip_on_risk_control && !g2.wb_travel);
+        assert!(g2.wb_lottery && g2.wb_tasks && g2.include_activities);
+
+        std::fs::write(
+            &p,
+            r#"{"enabled":false,"records":{"d1":{"qoder:u1":{"status":"ok","message":"","hhmm":"08:30"}}}}"#,
+        )
+        .unwrap();
+        let h3 = RandomCheckinStore::open_lazy(&dir);
+        assert!(!h3.is_enabled());
+        let g3 = h3.get();
+        assert!(!g3.enabled);
+        assert_eq!(
+            g3.records
+                .get("d1")
+                .unwrap()
+                .get("qoder:u1")
+                .unwrap()
+                .status,
+            "ok"
+        );
+
+        std::fs::write(&p, r#"{}"#).unwrap();
+        let h4 = RandomCheckinStore::open_lazy(&dir);
+        assert!(!h4.is_enabled());
+        assert!(!h4.get().enabled);
+
+        let h5 = RandomCheckinStore::open_lazy(&dir);
+        h5.save(RandomCheckinConfig::default()).unwrap();
+        assert!(!p.exists(), "disabled empty config removes file");
+        assert!(!h5.is_enabled());
+
+        let mut with_records = RandomCheckinConfig::default();
+        let mut day = HashMap::new();
+        day.insert(
+            "qoder:u1".to_string(),
+            RandomCheckinDayRecord {
+                status: "ok".into(),
+                message: "done".into(),
+                hhmm: "08:30".into(),
+                at: String::new(),
+                fail_kind: String::new(),
+            },
+        );
+        with_records.records.insert("2026-12-08".to_string(), day);
+        h5.save(with_records).unwrap();
+        assert!(p.is_file());
+        assert!(
+            !h5.is_enabled(),
+            "enabled=false stays disabled even with records"
+        );
+        let got = h5.get();
+        assert_eq!(got.records.len(), 1);
+        assert_eq!(got.records["2026-12-08"]["qoder:u1"].hhmm, "08:30");
+
+        let mut many = RandomCheckinConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        for i in 1..=9 {
+            let mut m = HashMap::new();
+            m.insert(
+                format!("qoder:u{i}"),
+                RandomCheckinDayRecord {
+                    status: "ok".into(),
+                    message: String::new(),
+                    hhmm: "09:00".into(),
+                    at: String::new(),
+                    fail_kind: String::new(),
+                },
+            );
+            many.records.insert(format!("2026-12-0{i}"), m);
+        }
+        let h6 = RandomCheckinStore::open_lazy(&dir);
+        h6.save(many).unwrap();
+        assert!(h6.is_enabled());
+        let kept = h6.get();
+        assert_eq!(kept.records.len(), 7);
+        assert!(!kept.records.contains_key("2026-12-01"));
+        assert!(!kept.records.contains_key("2026-12-02"));
+        assert!(kept.records.contains_key("2026-12-03"));
+        assert!(kept.records.contains_key("2026-12-09"));
+
+        let relay_only = RandomCheckinConfig {
+            apply_to_relay_sites: true,
+            ..Default::default()
+        };
+        h6.save(relay_only).unwrap();
+        assert!(p.is_file(), "relay flag keeps file when disabled");
+        assert!(!h6.is_enabled());
+        assert!(h6.get().apply_to_relay_sites);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_outcome_should_skip_and_due_relay_sites_direct_edges() {
+        let dir = std::env::temp_dir().join("gw_rc_4419_b");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let store = RandomCheckinStore::open_lazy(&dir);
+        store.record_outcome("qoder", "u1", true, "should not write");
+        assert!(
+            !dir.join("random_checkin.json").exists(),
+            "disabled store is no-op"
+        );
+        assert!(store.should_skip_now("qoder", "u1", &[], false).is_none());
+
+        let cfg = RandomCheckinConfig {
+            enabled: true,
+            skip_on_risk_control: true,
+            ..Default::default()
+        };
+        store.save(cfg.clone()).unwrap();
+
+        store.record_outcome("qoder", "u1", true, "ok");
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        let g = store.get();
+        let r = &g.records[&today]["qoder:u1"];
+        assert_eq!(r.status, "ok");
+        assert_eq!(r.message, "ok");
+        assert_eq!(r.hhmm.len(), 5);
+        assert_eq!(r.at.len(), 19);
+        assert!(r.fail_kind.is_empty());
+        assert!(store
+            .should_skip_now("qoder", "u1", &[], false)
+            .unwrap()
+            .starts_with("今日已签 ("));
+
+        store.record_outcome("qoder", "u1", false, "HTTP 403 风控");
+        assert_eq!(
+            store.get().records[&today]["qoder:u1"].status,
+            "ok",
+            "ok is sticky"
+        );
+
+        store.record_outcome("qoder", "u2", false, "网络超时");
+        let g = store.get();
+        let r2 = &g.records[&today]["qoder:u2"];
+        assert_eq!(r2.status, "failed");
+        assert!(r2.fail_kind.is_empty());
+        assert!(store
+            .should_skip_now("qoder", "u2", &[], false)
+            .unwrap()
+            .starts_with("失败冷却中"));
+
+        let long = "错".repeat(300);
+        store.record_outcome("qoder", "u3", true, &long);
+        let g = store.get();
+        let r3 = &g.records[&today]["qoder:u3"];
+        assert_eq!(r3.message.chars().count(), 240);
+
+        store.record_outcome("qoder", "u4", false, "Qoder 登录态失效 (401)");
+        let g = store.get();
+        let r4 = &g.records[&today]["qoder:u4"];
+        assert_eq!(r4.status, "failed");
+        assert_eq!(r4.fail_kind, "permanent_auth");
+        assert!(store
+            .should_skip_now("qoder", "u4", &[], false)
+            .unwrap()
+            .starts_with("凭证失效"));
+
+        store.record_outcome("qoder", "u5", false, "账号异常 风控");
+        let g = store.get();
+        let r5 = &g.records[&today]["qoder:u5"];
+        assert_eq!(r5.status, "risk_skip");
+        assert!(r5.fail_kind.is_empty());
+        assert!(store
+            .should_skip_now("qoder", "u5", &[], false)
+            .unwrap()
+            .starts_with("今日已触发风控"));
+
+        let mut off_risk = store.get();
+        off_risk.skip_on_risk_control = false;
+        store.save(off_risk.clone()).unwrap();
+        assert!(store.should_skip_now("qoder", "u5", &[], false).is_none());
+        assert!(!store
+            .should_skip_now("qoder", "missing", &[], false)
+            .is_some());
+
+        store.record_outcome("qoder", "u2", false, "仍然失败");
+        let g = store.get();
+        assert_eq!(g.records[&today]["qoder:u2"].message, "仍然失败");
+
+        store.record_outcome("relay", "s1", true, "ok");
+        store.record_outcome("relay", "s2", false, "登录态失效");
+        store.record_outcome("relay", "s3", false, "HTTP 403 风控");
+        store.record_outcome("relay", "s4", false, "timeout");
+        let ids: Vec<String> = ["s1", "s2", "s3", "s4", "s5"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let due = store.due_relay_sites(&ids, false);
+        assert!(!due.contains("s1"), "ok excluded");
+        assert!(!due.contains("s2"), "permanent_auth excluded");
+        assert!(
+            due.contains("s3"),
+            "risk_skip kept when skip_on_risk_control=false"
+        );
+        assert!(due.contains("s4"), "failed kept without window");
+        assert!(due.contains("s5"), "unseen kept");
+        let mut on_risk = store.get();
+        on_risk.skip_on_risk_control = true;
+        store.save(on_risk).unwrap();
+        let due = store.due_relay_sites(&ids, false);
+        assert!(!due.contains("s3"), "risk_skip excluded when switch on");
+        assert!(due.contains("s4") && due.contains("s5"));
+
+        let off = RandomCheckinStore::open_lazy(&std::env::temp_dir().join("gw_rc_4419_none"));
+        let all = off.due_relay_sites(&ids, false);
+        assert_eq!(all.len(), 5);
+
+        store.record_outcome("relay", "s4", true, "now ok");
+        let due = store.due_relay_sites(&ids, false);
+        assert!(!due.contains("s4"), "relay ok excludes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
