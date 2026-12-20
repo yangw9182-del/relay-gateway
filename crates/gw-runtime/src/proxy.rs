@@ -902,4 +902,1099 @@ mod tests {
         e.fail_streak = 5;
         assert!(!e.usable(100));
     }
+
+    // ---- §4.422：proxy.rs 三个纯测试直测 SOURCES/GEO 常量与 host/port 解析、ProxyEntry 序列化与 usable 边界、ProxyPool 统计/快照/标记/拉黑/绑定、pick_for/bind_for 排序与避让、SQLite 落盘重载/旧表补列/Python 库导入 ----
+    use serde_json::Value;
+
+    #[allow(clippy::too_many_arguments)]
+    fn proxy_entry(
+        url: &str,
+        host: &str,
+        region: &str,
+        country: &str,
+        latency_ms: u32,
+        last_ok_ts: u64,
+        fail_streak: u32,
+        bad_until: u64,
+    ) -> ProxyEntry {
+        ProxyEntry {
+            url: url.to_string(),
+            scheme: "http".to_string(),
+            host: host.to_string(),
+            port: 80,
+            region: region.to_string(),
+            country: country.to_string(),
+            latency_ms,
+            ok: 1,
+            fail_streak,
+            bad_until,
+            last_ok_ts,
+            source: "t".to_string(),
+        }
+    }
+
+    #[test]
+    fn proxy_entry_sources_host_parsing_and_usable_edges() {
+        let names: Vec<&str> = SOURCES.iter().map(|(n, _)| *n).collect();
+        assert_eq!(
+            names,
+            vec![
+                "proxyscrape-http",
+                "proxyscrape-socks5",
+                "proxyscrape-cn-http",
+                "proxyspace-http",
+                "proxyspace-socks5",
+                "kangproxy-cn",
+                "openproxylist-http",
+                "zevtyardt-socks5",
+                "roosterkid-https",
+                "mmpx12-http",
+                "thespeedx-http",
+                "thespeedx-socks5",
+                "monosans-http",
+                "monosans-socks5",
+                "proxifly-http",
+                "proxifly-socks5",
+                "jetkai-http",
+            ]
+        );
+        assert_eq!(SOURCES.len(), 17);
+        let mut uniq = std::collections::HashSet::new();
+        for (name, url) in SOURCES {
+            assert!(uniq.insert(*name), "duplicate source name {name}");
+            assert!(url.starts_with("https://"), "{name} url");
+        }
+        assert_eq!(
+            SOURCES.iter().filter(|(n, _)| n.ends_with("-cn")).count(),
+            1
+        );
+        assert_eq!(
+            GEO_HTTPS_APIS,
+            [
+                ("ipwho.is", "/"),
+                ("ipinfo.io", "/json"),
+                ("ipapi.co", "/json"),
+            ]
+            .as_slice()
+        );
+
+        let parsed: ProxyEntry = serde_json::from_value(serde_json::json!({
+            "url": "http://1.2.3.4:80",
+            "scheme": "http",
+            "host": "1.2.3.4",
+            "port": 80,
+            "region": "cn",
+            "latency_ms": 12,
+            "ok": 3,
+            "fail_streak": 1,
+            "bad_until": 0,
+            "last_ok_ts": 99,
+            "source": "s"
+        }))
+        .unwrap();
+        assert_eq!(parsed.country, "");
+        assert_eq!(parsed.url, "http://1.2.3.4:80");
+        assert_eq!(parsed.port, 80);
+        assert_eq!(parsed.ok, 3);
+        let back: Value = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(back["country"], "");
+        assert_eq!(back["source"], "s");
+        assert_eq!(back["port"], 80);
+        assert_eq!(back["last_ok_ts"], 99);
+
+        let mut e = proxy_entry("http://1.1.1.1:1", "1.1.1.1", "cn", "CN", 1, 0, 0, 0);
+        assert!(e.usable(0));
+        e.bad_until = 100;
+        assert!(e.usable(100), "bad_until == now still usable");
+        assert!(!e.usable(99), "bad_until in future blocks");
+        e.bad_until = 0;
+        e.fail_streak = 4;
+        assert!(e.usable(0));
+        e.fail_streak = 5;
+        assert!(!e.usable(0));
+        e.fail_streak = u32::MAX;
+        assert!(!e.usable(u64::MAX));
+
+        assert_eq!(host_of("http://1.2.3.4:8080"), "1.2.3.4");
+        assert_eq!(host_of("https://1.2.3.4:443/abc?x=1"), "1.2.3.4");
+        assert_eq!(host_of("socks5://1.2.3.4:1080"), "1.2.3.4");
+        assert_eq!(host_of("1.2.3.4:8080"), "1.2.3.4");
+        assert_eq!(host_of("http://example.com:abc"), "example.com:abc");
+        assert_eq!(host_of("http://example.com"), "example.com");
+        assert_eq!(host_of("http://[::1]:80"), "[::1]");
+        assert_eq!(host_of("http://1.2.3.4:80/x/y"), "1.2.3.4");
+        assert_eq!(host_of("http://1.2.3.4?x=1"), "1.2.3.4");
+        assert_eq!(host_of("a:b:80"), "a:b");
+        assert_eq!(host_of("plain-host"), "plain-host");
+
+        assert_eq!(
+            parse_hostport("1.2.3.4:8080"),
+            Some(("1.2.3.4".to_string(), 8080))
+        );
+        assert_eq!(
+            parse_hostport("https://1.2.3.4:443"),
+            Some(("1.2.3.4".to_string(), 443))
+        );
+        assert_eq!(
+            parse_hostport("  http://1.2.3.4:80  "),
+            Some(("1.2.3.4".to_string(), 80))
+        );
+        assert_eq!(
+            parse_hostport("1.2.3.4: 80"),
+            Some(("1.2.3.4".to_string(), 80))
+        );
+        assert_eq!(
+            parse_hostport("103.1.1.1:8080"),
+            Some(("103.1.1.1".to_string(), 8080))
+        );
+        assert_eq!(
+            parse_hostport("172.16.0.1:80"),
+            Some(("172.16.0.1".to_string(), 80))
+        );
+        assert_eq!(
+            parse_hostport("[2001:db8::1]:8080"),
+            Some(("2001:db8::1".to_string(), 8080))
+        );
+        assert_eq!(
+            parse_hostport("example1.com:80"),
+            Some(("example1.com".to_string(), 80))
+        );
+        assert_eq!(
+            parse_hostport("1.2.3.4:8080:90"),
+            Some(("1.2.3.4:8080".to_string(), 90))
+        );
+        assert_eq!(parse_hostport("1.2.3.4:0"), None);
+        assert_eq!(parse_hostport("1.2.3.4:65536"), None);
+        assert_eq!(parse_hostport("1.2.3.4:-1"), None);
+        assert_eq!(parse_hostport("1.2.3.4"), None);
+        assert_eq!(parse_hostport(":80"), None);
+        assert_eq!(parse_hostport("http://example.com:80"), None);
+        assert_eq!(parse_hostport("127.0.0.1:80"), None);
+        assert_eq!(parse_hostport("10.0.0.1:80"), None);
+        assert_eq!(parse_hostport("192.168.1.1:80"), None);
+    }
+
+    #[test]
+    fn proxy_pool_stats_snapshot_mark_blacklist_and_binds_edges() {
+        let base = now_secs();
+        let dir =
+            std::env::temp_dir().join(format!("gw_proxy_4422a_{}_{}", std::process::id(), base));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = dir.join("nested").join("pool.db");
+        let pool = ProxyPool::open(&db).unwrap();
+        assert!(db.exists());
+        assert_eq!(pool.scope(), "cn");
+        for v in ["cn", "foreign", "all", "off"] {
+            pool.set_scope(v);
+            assert_eq!(pool.scope(), v);
+        }
+        pool.set_scope("bogus");
+        assert_eq!(pool.scope(), "cn");
+
+        let s0 = pool.stats();
+        assert_eq!(s0["total"], 0);
+        assert_eq!(s0["alive"], 0);
+        assert_eq!(s0["cn"], 0);
+        assert_eq!(s0["foreign"], 0);
+        assert_eq!(s0["unknown_region"], 0);
+        assert_eq!(s0["countries"], serde_json::json!([]));
+        assert_eq!(s0["scope"], "cn");
+        assert_eq!(s0["last_refresh"], 0);
+        assert_eq!(s0["last_verify"], 0);
+        assert!(pool.snapshot(10).is_empty());
+        assert!(pool.blocked(10).is_empty());
+        assert!(pool.bindings().is_empty());
+
+        {
+            let mut g = pool.entries.write();
+            let mut ins = |host: &str,
+                           region: &str,
+                           country: &str,
+                           lat: u32,
+                           last_ok: u64,
+                           fail: u32,
+                           bad: u64| {
+                g.insert(
+                    format!("http://{host}:1"),
+                    proxy_entry(
+                        &format!("http://{host}:1"),
+                        host,
+                        region,
+                        country,
+                        lat,
+                        last_ok,
+                        fail,
+                        bad,
+                    ),
+                );
+            };
+            ins("1.1.1.1", "cn", "CN", 5, base, 0, 0);
+            ins("1.1.1.2", "cn", "CN", 6, base, 0, 0);
+            ins("2.2.2.1", "foreign", "US", 10, base, 0, 0);
+            ins("2.2.2.2", "foreign", "US", 11, base, 0, 0);
+            ins("2.2.2.3", "foreign", "US", 12, base, 0, 0);
+            ins("3.3.3.1", "unknown", "", 7, base, 0, 0);
+            ins("4.4.4.1", "foreign", "DE", 13, base, 0, 0);
+            ins("4.4.4.2", "foreign", "FR", 14, base, 0, 0);
+            ins("4.4.4.3", "foreign", "JP", 15, base, 0, 0);
+            ins("4.4.4.4", "foreign", "KR", 16, base, 0, 0);
+            ins("4.4.4.5", "foreign", "SG", 17, base, 0, 0);
+            ins("4.4.4.6", "foreign", "HK", 18, base, 0, 0);
+            ins("4.4.4.7", "foreign", "GB", 19, base, 0, 0);
+            ins("4.4.4.8", "foreign", "CA", 20, base, 0, 0);
+            ins("4.4.4.9", "foreign", "AU", 21, base, 0, 0);
+            ins("4.4.4.10", "foreign", "BR", 22, base, 0, 0);
+            ins("4.4.4.11", "foreign", "IN", 23, base, 0, 0);
+            ins("4.4.4.12", "foreign", "NL", 24, base, 0, 0);
+            ins("5.5.5.1", "cn", "CN", 9, base, 0, base + 1000);
+            ins("5.5.5.2", "cn", "CN", 9, base, 5, 0);
+            ins("5.5.5.3", "foreign", "CN", 0, base, 0, 0);
+        }
+        pool.last_refresh.store(111, Ordering::Relaxed);
+        pool.last_verify.store(222, Ordering::Relaxed);
+        let s = pool.stats();
+        assert_eq!(s["total"], 21);
+        assert_eq!(s["alive"], 18);
+        assert_eq!(s["cn"], 2);
+        assert_eq!(s["foreign"], 15);
+        assert_eq!(s["unknown_region"], 1);
+        assert_eq!(s["last_refresh"], 111);
+        assert_eq!(s["last_verify"], 222);
+        assert_eq!(
+            s["countries"],
+            serde_json::json!([
+                {"code": "US", "n": 3},
+                {"code": "CN", "n": 2},
+                {"code": "??", "n": 1},
+                {"code": "AU", "n": 1},
+                {"code": "BR", "n": 1},
+                {"code": "CA", "n": 1},
+                {"code": "DE", "n": 1},
+                {"code": "FR", "n": 1},
+                {"code": "GB", "n": 1},
+                {"code": "HK", "n": 1},
+                {"code": "IN", "n": 1},
+                {"code": "JP", "n": 1},
+            ])
+        );
+
+        assert!(pool.snapshot(0).is_empty());
+        let snap3: Vec<String> = pool.snapshot(3).into_iter().map(|e| e.url).collect();
+        assert_eq!(
+            snap3,
+            vec![
+                "http://1.1.1.1:1".to_string(),
+                "http://1.1.1.2:1".to_string(),
+                "http://3.3.3.1:1".to_string()
+            ]
+        );
+        let all = pool.snapshot(1000);
+        assert_eq!(all.len(), 19);
+        assert_eq!(
+            all.first().map(|e| e.url.as_str()),
+            Some("http://1.1.1.1:1")
+        );
+        assert_eq!(all.get(3).map(|e| e.url.as_str()), Some("http://2.2.2.1:1"));
+        assert_eq!(
+            all.get(17).map(|e| e.url.as_str()),
+            Some("http://4.4.4.12:1")
+        );
+        assert_eq!(all.last().map(|e| e.url.as_str()), Some("http://5.5.5.3:1"));
+
+        let t0 = now_secs();
+        pool.mark_ok("http://1.1.1.1:1", 42, Some("foreign"));
+        let t1 = now_secs();
+        {
+            let g = pool.entries.read();
+            let e = g.get("http://1.1.1.1:1").unwrap();
+            assert_eq!(e.latency_ms, 42);
+            assert_eq!(e.ok, 2);
+            assert_eq!(e.fail_streak, 0);
+            assert_eq!(e.bad_until, 0);
+            assert!(e.last_ok_ts >= t0 && e.last_ok_ts <= t1);
+            assert_eq!(e.region, "foreign");
+        }
+        pool.mark_ok("http://1.1.1.1:1", 43, None);
+        assert_eq!(
+            pool.entries.read().get("http://1.1.1.1:1").unwrap().region,
+            "foreign"
+        );
+        pool.mark_ok("http://9.9.9.9:9", 1, Some("cn"));
+        assert!(!pool.entries.read().contains_key("http://9.9.9.9:9"));
+
+        for round in 0..4 {
+            let a = now_secs();
+            pool.mark_bad("http://2.2.2.1:1");
+            let b = now_secs();
+            let e = pool.entries.read();
+            let cur = e.get("http://2.2.2.1:1").unwrap();
+            assert_eq!(cur.fail_streak, round + 1);
+            assert!(
+                cur.bad_until >= a + 180 && cur.bad_until <= b + 180,
+                "round {round}"
+            );
+        }
+        let a5 = now_secs();
+        pool.mark_bad("http://2.2.2.1:1");
+        let b5 = now_secs();
+        {
+            let g = pool.entries.read();
+            let e = g.get("http://2.2.2.1:1").unwrap();
+            assert_eq!(e.fail_streak, 5);
+            assert!(e.bad_until >= a5 + 6 * 3600 && e.bad_until <= b5 + 6 * 3600);
+            assert!(!e.usable(b5));
+        }
+        pool.mark_bad("http://2.2.2.1:1");
+        assert_eq!(
+            pool.entries
+                .read()
+                .get("http://2.2.2.1:1")
+                .unwrap()
+                .fail_streak,
+            6
+        );
+        pool.mark_bad("http://9.9.9.9:9");
+
+        pool.mark_geo("http://3.3.3.1:1", "us", "foreign");
+        {
+            let g = pool.entries.read();
+            let e = g.get("http://3.3.3.1:1").unwrap();
+            assert_eq!(e.country, "US");
+            assert_eq!(e.region, "foreign");
+        }
+        pool.mark_geo("http://3.3.3.1:1", "", "");
+        {
+            let g = pool.entries.read();
+            let e = g.get("http://3.3.3.1:1").unwrap();
+            assert_eq!(e.country, "US");
+            assert_eq!(e.region, "foreign");
+        }
+        pool.mark_geo("http://9.9.9.9:9", "cn", "cn");
+
+        assert!(!pool.blacklist("http://9.9.9.9:9", 1));
+        assert!(!pool.blacklist("http://9.9.9.9:9", 0));
+        {
+            let mut g = pool.entries.write();
+            g.get_mut("http://5.5.5.2:1").unwrap().fail_streak = 5;
+        }
+        assert!(pool.blacklist("http://5.5.5.2:1", 0));
+        {
+            let g = pool.entries.read();
+            let e = g.get("http://5.5.5.2:1").unwrap();
+            assert_eq!(e.fail_streak, 0);
+            assert_eq!(e.bad_until, 0);
+        }
+        let ta = now_secs();
+        assert!(pool.blacklist("http://1.1.1.2:1", 2));
+        let tb = now_secs();
+        {
+            let g = pool.entries.read();
+            let e = g.get("http://1.1.1.2:1").unwrap();
+            assert!(e.bad_until >= ta + 2 * 3600 && e.bad_until <= tb + 2 * 3600);
+            assert_eq!(e.fail_streak, 5);
+            assert!(!e.usable(tb));
+        }
+        {
+            let mut g = pool.entries.write();
+            g.insert(
+                "http://6.6.6.1:1".to_string(),
+                proxy_entry(
+                    "http://6.6.6.1:1",
+                    "6.6.6.1",
+                    "foreign",
+                    "XX",
+                    1,
+                    base,
+                    0,
+                    base + 100,
+                ),
+            );
+            g.insert(
+                "http://6.6.6.2:1".to_string(),
+                proxy_entry(
+                    "http://6.6.6.2:1",
+                    "6.6.6.2",
+                    "foreign",
+                    "XX",
+                    1,
+                    base,
+                    0,
+                    base + 300,
+                ),
+            );
+            g.insert(
+                "http://6.6.6.3:1".to_string(),
+                proxy_entry(
+                    "http://6.6.6.3:1",
+                    "6.6.6.3",
+                    "foreign",
+                    "XX",
+                    1,
+                    base,
+                    0,
+                    base + 200,
+                ),
+            );
+        }
+        let bl = pool.blocked(100);
+        let bl_urls: Vec<&str> = bl.iter().map(|e| e.url.as_str()).collect();
+        assert_eq!(
+            bl_urls,
+            vec![
+                "http://2.2.2.1:1",
+                "http://1.1.1.2:1",
+                "http://5.5.5.1:1",
+                "http://6.6.6.2:1",
+                "http://6.6.6.3:1",
+                "http://6.6.6.1:1",
+            ]
+        );
+        let bl2 = pool.blocked(2);
+        assert_eq!(bl2.len(), 2);
+        assert_eq!(bl2[0].url, "http://2.2.2.1:1");
+        assert_eq!(bl2[1].url, "http://1.1.1.2:1");
+        assert!(pool.blocked(0).is_empty());
+
+        let bn = now_secs();
+        {
+            let mut b = pool.binds.lock();
+            b.insert(
+                "alice".to_string(),
+                ("http://9.1.1.1:1".to_string(), bn + 500),
+            );
+            b.insert(
+                "bob".to_string(),
+                ("http://9.1.1.2:1".to_string(), bn.saturating_sub(5)),
+            );
+            b.insert(
+                "carol".to_string(),
+                ("http://9.1.1.3:1".to_string(), bn + 50),
+            );
+        }
+        let mut bd = pool.bindings();
+        bd.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(bd.len(), 2);
+        assert_eq!(bd[0].0, "alice");
+        assert_eq!(bd[0].1, "http://9.1.1.1:1");
+        assert!(bd[0].2 > 0 && bd[0].2 <= 500);
+        assert_eq!(bd[1].0, "carol");
+        assert!(bd[1].2 > 0 && bd[1].2 <= 50);
+        assert!(pool.rebind("alice"));
+        assert!(!pool.rebind("alice"));
+        assert_eq!(pool.rebind_all(), 2);
+        assert_eq!(pool.rebind_all(), 0);
+        assert!(pool.bindings().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proxy_pool_pick_bind_sqlite_reload_and_import_python_db_edges() {
+        let base = now_secs();
+        let dir =
+            std::env::temp_dir().join(format!("gw_proxy_4422b_{}_{}", std::process::id(), base));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dbfile = dir.join("pool.db");
+        let pool = ProxyPool::open(&dbfile).unwrap();
+        {
+            let mut g = pool.entries.write();
+            let mut put = |e: ProxyEntry| {
+                g.insert(e.url.clone(), e);
+            };
+            put(proxy_entry(
+                "http://1.0.0.1:80",
+                "1.0.0.1",
+                "cn",
+                "CN",
+                50,
+                100,
+                0,
+                0,
+            ));
+            put(proxy_entry(
+                "http://1.0.0.2:80",
+                "1.0.0.2",
+                "cn",
+                "CN",
+                90,
+                200,
+                0,
+                0,
+            ));
+            put(proxy_entry(
+                "http://1.0.0.3:80",
+                "1.0.0.3",
+                "cn",
+                "CN",
+                80,
+                200,
+                0,
+                0,
+            ));
+            put(proxy_entry(
+                "http://1.0.0.4:80",
+                "1.0.0.4",
+                "cn",
+                "CN",
+                70,
+                200,
+                3,
+                0,
+            ));
+            put(proxy_entry(
+                "http://1.0.0.5:80",
+                "1.0.0.5",
+                "cn",
+                "CN",
+                70,
+                200,
+                0,
+                0,
+            ));
+            put(proxy_entry(
+                "http://2.0.0.1:80",
+                "2.0.0.1",
+                "foreign",
+                "US",
+                10,
+                50,
+                0,
+                0,
+            ));
+            put(proxy_entry(
+                "http://3.0.0.1:80",
+                "3.0.0.1",
+                "unknown",
+                "",
+                5,
+                10,
+                0,
+                0,
+            ));
+            put(proxy_entry(
+                "http://4.0.0.1:80",
+                "4.0.0.1",
+                "cn",
+                "CN",
+                0,
+                999,
+                0,
+                0,
+            ));
+            put(proxy_entry(
+                "http://5.0.0.1:80",
+                "5.0.0.1",
+                "cn",
+                "CN",
+                1,
+                999,
+                5,
+                0,
+            ));
+        }
+        assert_eq!(pool.pick_for("acct", "off"), None);
+        assert_eq!(
+            pool.pick_for("acct", "cn").as_deref(),
+            Some("http://1.0.0.5:80")
+        );
+        assert_eq!(
+            pool.pick_for("acct", "foreign").as_deref(),
+            Some("http://2.0.0.1:80")
+        );
+        assert_eq!(
+            pool.pick_for("acct", "all").as_deref(),
+            Some("http://1.0.0.5:80")
+        );
+        assert_eq!(
+            pool.pick_for("acct", "zzz").as_deref(),
+            Some("http://1.0.0.5:80")
+        );
+        assert_eq!(pool.pick("cn").as_deref(), Some("http://1.0.0.5:80"));
+
+        {
+            let mut b = pool.binds.lock();
+            b.insert(
+                "other".to_string(),
+                ("http://1.0.0.5:9999".to_string(), base + 500),
+            );
+        }
+        assert_eq!(
+            pool.pick_for("acct", "cn").as_deref(),
+            Some("http://1.0.0.4:80")
+        );
+        {
+            let mut b = pool.binds.lock();
+            b.insert(
+                "acct".to_string(),
+                ("http://1.0.0.4:1234".to_string(), base + 500),
+            );
+        }
+        assert_eq!(
+            pool.pick_for("acct", "cn").as_deref(),
+            Some("http://1.0.0.4:80")
+        );
+        assert_eq!(
+            pool.pick_for("other", "cn").as_deref(),
+            Some("http://1.0.0.5:80")
+        );
+        {
+            let mut b = pool.binds.lock();
+            b.get_mut("other").unwrap().1 = base.saturating_sub(5);
+        }
+        assert_eq!(
+            pool.pick_for("acct", "cn").as_deref(),
+            Some("http://1.0.0.5:80")
+        );
+        {
+            let mut b = pool.binds.lock();
+            b.clear();
+            for (i, host) in ["1.0.0.5", "1.0.0.4", "1.0.0.3", "1.0.0.2", "1.0.0.1"]
+                .iter()
+                .enumerate()
+            {
+                b.insert(format!("o{i}"), (format!("http://{host}:4321"), base + 500));
+            }
+        }
+        assert_eq!(
+            pool.pick_for("acct", "cn").as_deref(),
+            Some("http://1.0.0.5:80")
+        );
+        pool.binds.lock().clear();
+
+        let fb = ProxyPool::open(dir.join("fb.db")).unwrap();
+        fb.entries.write().insert(
+            "http://2.0.0.1:80".to_string(),
+            proxy_entry(
+                "http://2.0.0.1:80",
+                "2.0.0.1",
+                "foreign",
+                "US",
+                10,
+                50,
+                0,
+                0,
+            ),
+        );
+        assert_eq!(fb.pick_for("a", "cn").as_deref(), Some("http://2.0.0.1:80"));
+        assert_eq!(
+            fb.pick_for("a", "foreign").as_deref(),
+            Some("http://2.0.0.1:80")
+        );
+        assert_eq!(fb.pick_for("a", "off"), None);
+
+        let t0 = now_secs();
+        assert_eq!(
+            fb.bind_for("alice", None).as_deref(),
+            Some("http://2.0.0.1:80")
+        );
+        let t1 = now_secs();
+        {
+            let b = fb.binds.lock();
+            let (url, until) = b.get("alice").unwrap();
+            assert_eq!(url, "http://2.0.0.1:80");
+            assert!(*until >= t0 + 1800 && *until <= t1 + 1800);
+        }
+        assert_eq!(
+            fb.bind_for("alice", None).as_deref(),
+            Some("http://2.0.0.1:80")
+        );
+        {
+            let mut g = fb.entries.write();
+            g.insert(
+                "http://2.0.0.2:80".to_string(),
+                proxy_entry(
+                    "http://2.0.0.2:80",
+                    "2.0.0.2",
+                    "foreign",
+                    "US",
+                    60,
+                    40,
+                    0,
+                    0,
+                ),
+            );
+        }
+        assert_eq!(
+            fb.bind_for("bob", None).as_deref(),
+            Some("http://2.0.0.2:80")
+        );
+        // 已有未过期绑定直接复用（即使 prefer_region=off 也不重挑）。
+        assert_eq!(
+            fb.bind_for("bob", Some("off")).as_deref(),
+            Some("http://2.0.0.2:80")
+        );
+        assert_eq!(fb.bind_for("newbie", Some("off")), None);
+        assert_eq!(
+            fb.bind_for("carol", Some("foreign")).as_deref(),
+            Some("http://2.0.0.1:80")
+        );
+        fb.set_scope("foreign");
+        assert_eq!(
+            fb.bind_for("dave", None).as_deref(),
+            Some("http://2.0.0.1:80")
+        );
+        {
+            let mut b = fb.binds.lock();
+            b.get_mut("alice").unwrap().1 = t1.saturating_sub(10);
+        }
+        assert_eq!(
+            fb.bind_for("alice", None).as_deref(),
+            Some("http://2.0.0.1:80")
+        );
+        for _ in 0..5 {
+            fb.mark_bad("http://2.0.0.1:80");
+        }
+        assert_eq!(
+            fb.bind_for("alice", None).as_deref(),
+            Some("http://2.0.0.2:80")
+        );
+        for _ in 0..5 {
+            fb.mark_bad("http://2.0.0.2:80");
+        }
+        assert_eq!(fb.bind_for("alice", None), None);
+        fb.set_scope("cn");
+
+        let pt0 = now_secs();
+        fb.persist_seen(&[
+            ("s1".to_string(), 5, String::new()),
+            ("s2".to_string(), 0, "boom".to_string()),
+        ])
+        .unwrap();
+        let pt1 = now_secs();
+        {
+            let conn = rusqlite::Connection::open(dir.join("fb.db")).unwrap();
+            let n: i64 = conn
+                .query_row("SELECT COUNT(*) FROM source_health", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 2);
+            let (ts, cnt, err): (i64, i64, String) = conn
+                .query_row(
+                    "SELECT last_ok_ts,last_count,last_error FROM source_health WHERE source='s1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert!(ts >= pt0 as i64 && ts <= pt1 as i64);
+            assert_eq!(cnt, 5);
+            assert_eq!(err, "");
+            let err2: String = conn
+                .query_row(
+                    "SELECT last_error FROM source_health WHERE source='s2'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(err2, "boom");
+        }
+        fb.persist_seen(&[("s1".to_string(), 7, "err2".to_string())])
+            .unwrap();
+        {
+            let conn = rusqlite::Connection::open(dir.join("fb.db")).unwrap();
+            let (cnt, err): (i64, String) = conn
+                .query_row(
+                    "SELECT last_count,last_error FROM source_health WHERE source='s1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(cnt, 7);
+            assert_eq!(err, "err2");
+            let n: i64 = conn
+                .query_row("SELECT COUNT(*) FROM source_health", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 2);
+        }
+        let fb_re = ProxyPool::open(dir.join("fb.db")).unwrap();
+        {
+            let g = fb.entries.read();
+            let r = fb_re.entries.read();
+            assert_eq!(g.len(), 2);
+            assert_eq!(r.len(), 2);
+            let e1 = g.get("http://2.0.0.1:80").unwrap();
+            let r1 = r.get("http://2.0.0.1:80").unwrap();
+            assert_eq!(r1.region, e1.region);
+            assert_eq!(r1.country, e1.country);
+            assert_eq!(r1.latency_ms, e1.latency_ms);
+            assert_eq!(r1.ok, e1.ok);
+            assert_eq!(r1.fail_streak, e1.fail_streak);
+            assert_eq!(r1.bad_until, e1.bad_until);
+            assert_eq!(r1.last_ok_ts, e1.last_ok_ts);
+            assert_eq!(r1.source, e1.source);
+            assert_eq!(r1.port, e1.port);
+            let r2 = r.get("http://2.0.0.2:80").unwrap();
+            assert_eq!(r2.fail_streak, 5);
+            assert_eq!(r2.region, "foreign");
+            assert_eq!(r2.country, "US");
+        }
+
+        {
+            let conn = rusqlite::Connection::open(dir.join("old.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE proxies (
+                    url TEXT PRIMARY KEY, scheme TEXT NOT NULL, host TEXT NOT NULL, port INTEGER NOT NULL,
+                    region TEXT NOT NULL DEFAULT 'unknown', latency_ms INTEGER NOT NULL DEFAULT 0,
+                    ok INTEGER NOT NULL DEFAULT 0, fail_streak INTEGER NOT NULL DEFAULT 0,
+                    bad_until INTEGER NOT NULL DEFAULT 0, last_ok_ts INTEGER NOT NULL DEFAULT 0,
+                    source TEXT NOT NULL DEFAULT '');
+                 INSERT INTO proxies(url,scheme,host,port,region,latency_ms,ok,fail_streak,bad_until,last_ok_ts,source)
+                 VALUES('http://6.6.6.1:8080','http','6.6.6.1',8080,'cn',33,2,1,0,123,'oldsrc');",
+            )
+            .unwrap();
+        }
+        let old_pool = ProxyPool::open(dir.join("old.db")).unwrap();
+        {
+            let g = old_pool.entries.read();
+            assert_eq!(g.len(), 1);
+            let e = g.get("http://6.6.6.1:8080").unwrap();
+            assert_eq!(e.scheme, "http");
+            assert_eq!(e.host, "6.6.6.1");
+            assert_eq!(e.port, 8080);
+            assert_eq!(e.region, "cn");
+            assert_eq!(e.country, "");
+            assert_eq!(e.latency_ms, 33);
+            assert_eq!(e.ok, 2);
+            assert_eq!(e.fail_streak, 1);
+            assert_eq!(e.last_ok_ts, 123);
+            assert_eq!(e.source, "oldsrc");
+        }
+        let os = old_pool.stats();
+        assert_eq!(os["total"], 1);
+        assert_eq!(os["alive"], 1);
+        assert_eq!(os["cn"], 1);
+        assert_eq!(os["countries"], serde_json::json!([{"code": "??", "n": 1}]));
+
+        let imp = ProxyPool::open(dir.join("import.db")).unwrap();
+        assert_eq!(imp.import_python_db(dir.join("missing.db")).unwrap(), 0);
+        imp.entries.write().insert(
+            "http://7.7.7.7:9999".to_string(),
+            proxy_entry("http://7.7.7.7:9999", "7.7.7.7", "cn", "CN", 5, 42, 0, 0),
+        );
+        let pydb = dir.join("proxy.db");
+        {
+            let py = rusqlite::Connection::open(&pydb).unwrap();
+            py.execute_batch(
+                "CREATE TABLE proxies (
+                    proxy TEXT, country TEXT, latency REAL, confirmed_at REAL,
+                    updated REAL, protocol TEXT, ok INTEGER, bad_until INTEGER);",
+            )
+            .unwrap();
+            let ins = |proxy: &str,
+                       country: &str,
+                       latency: f64,
+                       confirmed: Option<f64>,
+                       updated: Option<f64>,
+                       proto: &str,
+                       ok: i64,
+                       bad: Option<i64>| {
+                py.execute(
+                    "INSERT INTO proxies VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                    rusqlite::params![proxy, country, latency, confirmed, updated, proto, ok, bad],
+                )
+                .unwrap();
+            };
+            ins(
+                "1.2.3.4:8080",
+                "cn",
+                0.25,
+                Some((base - 100) as f64),
+                None,
+                "HTTP",
+                1,
+                None,
+            );
+            ins(
+                "5.6.7.8:1080",
+                "US",
+                0.5,
+                None,
+                Some((base - 50) as f64),
+                "socks5",
+                1,
+                Some(0),
+            );
+            ins(
+                "9.9.9.9:1081",
+                "",
+                0.0,
+                Some((base - 10) as f64),
+                None,
+                "socks",
+                1,
+                None,
+            );
+            ins(
+                "8.8.8.8:1082",
+                "jp",
+                0.125,
+                Some((base - 20) as f64),
+                None,
+                "socks4",
+                1,
+                None,
+            );
+            ins(
+                "4.4.4.4:80",
+                "CN",
+                0.1,
+                Some((base - 5) as f64),
+                None,
+                "http",
+                1,
+                Some((base + 1000) as i64),
+            );
+            ins(
+                "4.4.4.5:80",
+                "CN",
+                0.1,
+                Some((base - 31 * 86400) as f64),
+                None,
+                "http",
+                1,
+                None,
+            );
+            ins(
+                "4.4.4.6:80",
+                "CN",
+                0.1,
+                Some((base - 5) as f64),
+                None,
+                "http",
+                0,
+                None,
+            );
+            ins(
+                "garbage",
+                "CN",
+                0.1,
+                Some((base - 5) as f64),
+                None,
+                "http",
+                1,
+                None,
+            );
+            ins(
+                "7.7.7.7:9999",
+                "CN",
+                0.1,
+                Some((base - 5) as f64),
+                None,
+                "http",
+                1,
+                None,
+            );
+            ins(
+                "3.3.3.3:3128",
+                "de",
+                0.0625,
+                Some((base - 30) as f64),
+                None,
+                "unknownproto",
+                1,
+                None,
+            );
+        }
+        let n = imp.import_python_db(&pydb).unwrap();
+        assert_eq!(n, 5);
+        {
+            let g = imp.entries.read();
+            assert_eq!(g.len(), 6);
+            let e1 = g.get("http://1.2.3.4:8080").unwrap();
+            assert_eq!(
+                (
+                    e1.scheme.as_str(),
+                    e1.host.as_str(),
+                    e1.port,
+                    e1.region.as_str(),
+                    e1.country.as_str(),
+                    e1.latency_ms,
+                    e1.last_ok_ts,
+                    e1.source.as_str(),
+                    e1.ok,
+                    e1.fail_streak,
+                    e1.bad_until
+                ),
+                (
+                    "http",
+                    "1.2.3.4",
+                    8080,
+                    "cn",
+                    "CN",
+                    250,
+                    base - 100,
+                    "import:proxy.db",
+                    1,
+                    0,
+                    0
+                )
+            );
+            let e2 = g.get("socks5://5.6.7.8:1080").unwrap();
+            assert_eq!(
+                (
+                    e2.scheme.as_str(),
+                    e2.region.as_str(),
+                    e2.country.as_str(),
+                    e2.latency_ms,
+                    e2.last_ok_ts
+                ),
+                ("socks5", "foreign", "US", 500, base - 50)
+            );
+            let e3 = g.get("socks5://9.9.9.9:1081").unwrap();
+            assert_eq!(
+                (
+                    e3.scheme.as_str(),
+                    e3.region.as_str(),
+                    e3.country.as_str(),
+                    e3.latency_ms,
+                    e3.last_ok_ts
+                ),
+                ("socks5", "unknown", "", 0, base - 10)
+            );
+            let e4 = g.get("socks4://8.8.8.8:1082").unwrap();
+            assert_eq!(
+                (
+                    e4.scheme.as_str(),
+                    e4.region.as_str(),
+                    e4.country.as_str(),
+                    e4.latency_ms,
+                    e4.last_ok_ts
+                ),
+                ("socks4", "foreign", "JP", 125, base - 20)
+            );
+            let e5 = g.get("http://3.3.3.3:3128").unwrap();
+            assert_eq!(
+                (
+                    e5.scheme.as_str(),
+                    e5.region.as_str(),
+                    e5.country.as_str(),
+                    e5.latency_ms,
+                    e5.last_ok_ts
+                ),
+                ("http", "foreign", "DE", 63, base - 30)
+            );
+            let pre = g.get("http://7.7.7.7:9999").unwrap();
+            assert_eq!(pre.source, "t");
+            assert_eq!(pre.latency_ms, 5);
+            for miss in [
+                "http://4.4.4.4:80",
+                "http://4.4.4.5:80",
+                "http://4.4.4.6:80",
+            ] {
+                assert!(!g.contains_key(miss), "{miss}");
+            }
+        }
+        let imp_re = ProxyPool::open(dir.join("import.db")).unwrap();
+        {
+            let g = imp_re.entries.read();
+            assert_eq!(g.len(), 6);
+            let e4 = g.get("socks4://8.8.8.8:1082").unwrap();
+            assert_eq!(e4.source, "import:proxy.db");
+            assert_eq!(e4.scheme, "socks4");
+            assert_eq!(e4.country, "JP");
+            assert_eq!(e4.latency_ms, 125);
+            assert_eq!(e4.last_ok_ts, base - 20);
+            let pre = g.get("http://7.7.7.7:9999").unwrap();
+            assert_eq!(pre.source, "t");
+            assert_eq!(pre.last_ok_ts, 42);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
