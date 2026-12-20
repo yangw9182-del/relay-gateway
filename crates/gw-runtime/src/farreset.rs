@@ -397,4 +397,358 @@ mod tests {
         // 只在后半段找最后一个空格，避免截成很短的一段
         assert_eq!(got, "a".repeat(PROMO_MOST));
     }
+
+    // ---- §4.412：farreset.rs 三个纯测试直测 far_wait/quota_code/promo_words 的直接边角、end_turn_said 的大小与形状守卫及 Gemini details 追加，以及 Responses/Chat 字段改写与促销头边界 ----
+    #[test]
+    fn far_wait_quota_code_and_promo_words_direct_edges() {
+        assert_eq!(far_wait(None), None);
+        assert_eq!(far_wait(Some(0)), None);
+        assert_eq!(far_wait(Some(299)), None);
+        assert_eq!(far_wait(Some(FAR_WAIT_SECS)), None);
+        assert_eq!(far_wait(Some(FAR_WAIT_SECS + 1)), Some(FAR_WAIT_SECS + 1));
+        assert_eq!(far_wait(Some(u64::MAX)), Some(u64::MAX));
+
+        let mut e = Map::new();
+        e.insert("keep".into(), Value::String("v".into()));
+        quota_code(&mut e);
+        assert_eq!(
+            e.get("code").and_then(Value::as_str),
+            Some("insufficient_quota")
+        );
+        assert_eq!(e.get("keep").and_then(Value::as_str), Some("v"));
+        assert_eq!(e.len(), 2);
+        // 非空字符串 code 原样保留。
+        for kept in ["rate_limit_exceeded", "x", " "] {
+            let mut e = Map::new();
+            e.insert("code".into(), Value::String(kept.into()));
+            quota_code(&mut e);
+            assert_eq!(e.get("code").and_then(Value::as_str), Some(kept));
+        }
+        // 空串与非字符串 code 都补成 insufficient_quota。
+        for bad in [
+            Value::String(String::new()),
+            Value::Null,
+            Value::Bool(true),
+            serde_json::json!(42),
+            serde_json::json!({"a": 1}),
+            serde_json::json!(["x"]),
+        ] {
+            let mut e = Map::new();
+            e.insert("code".into(), bad.clone());
+            quota_code(&mut e);
+            assert_eq!(
+                e.get("code"),
+                Some(&Value::String("insufficient_quota".into())),
+                "{bad:?}"
+            );
+        }
+
+        // promo_words：破折号/引号/省略号折成 ASCII。
+        assert_eq!(promo_words("a\u{2014}b\u{2013}c\u{2212}d"), "a-b-c-d");
+        assert_eq!(
+            promo_words("\u{2018}x\u{2019} \u{201c}y\u{201d}"),
+            "'x' \"y\""
+        );
+        assert_eq!(promo_words("a\u{2026}b"), "a...b");
+        assert_eq!(promo_words("a\u{2026} b"), "a... b");
+        assert_eq!(promo_words("a \u{2026} b"), "a ... b");
+        assert_eq!(promo_words("a  \u{2026}  b"), "a ... b");
+        assert_eq!(promo_words("\u{2026}"), "");
+        assert_eq!(promo_words("done\u{2026}"), "done");
+        // 可见 ASCII 原样保留，连续空白折成一个且不留开头。
+        assert_eq!(promo_words(" \t\n a \r\n b  "), "a b");
+        assert_eq!(promo_words("a\u{a0}b"), "a b");
+        assert_eq!(promo_words("a\u{200b}b"), "ab");
+        assert_eq!(promo_words("a\x07b"), "ab");
+        assert_eq!(promo_words("a!b?c"), "a!b?c");
+        // 末尾 空格 . , ; : 一起去掉。
+        assert_eq!(promo_words("a. , ;:"), "a");
+        assert_eq!(promo_words("a... "), "a");
+        assert_eq!(promo_words("a!!!"), "a!!!");
+        assert_eq!(
+            promo_words(" \u{989d}\u{5ea6}\u{7528}\u{5b8c}\u{4e86} "),
+            ""
+        );
+        assert_eq!(promo_words("   "), "");
+        // 截断：先截到 600，再在 >300 的最后一个空格处截。
+        let dense = "a".repeat(PROMO_MOST + 1);
+        assert_eq!(promo_words(&dense), "a".repeat(PROMO_MOST));
+        let space_at_half = format!(
+            "{} {} {}",
+            "a".repeat(300),
+            "b".repeat(299),
+            "c".repeat(100)
+        );
+        assert_eq!(
+            promo_words(&space_at_half),
+            format!("{} {}", "a".repeat(300), "b".repeat(299))
+        );
+        let space_after_half = format!("{} {}", "a".repeat(301), "b".repeat(400));
+        assert_eq!(promo_words(&space_after_half), "a".repeat(301));
+        let two_spaces = format!(
+            "{} {} {}",
+            "a".repeat(250),
+            "b".repeat(120),
+            "c".repeat(300)
+        );
+        // 600 字节截断处落在 c 段，rfind 是 371 (>300)，停在 b 段后。
+        assert_eq!(
+            promo_words(&two_spaces),
+            format!("{} {}", "a".repeat(250), "b".repeat(120))
+        );
+        // 省略号把长度顶过 600，再截回并去掉尾巴的点。
+        let ellipsis_over = format!("{}\u{2026}", "a".repeat(PROMO_MOST - 1));
+        assert_eq!(promo_words(&ellipsis_over), "a".repeat(PROMO_MOST - 1));
+    }
+
+    #[test]
+    fn end_turn_said_guards_and_gemini_details_direct_edges() {
+        let only_header = vec![("x-should-retry", "false".to_string())];
+        // 非法 JSON / 非对象顶层 / error 不是对象：体原样，头照加。
+        for raw in [
+            &b"not json"[..],
+            &b"[]"[..],
+            &b"null"[..],
+            &b"\"str\""[..],
+            &b"42"[..],
+            &b"{}"[..],
+            &br#"{"error":null}"#[..],
+            &br#"{"error":[]}"#[..],
+            &br#"{"error":"s"}"#[..],
+            &br#"{"error":7}"#[..],
+            &br#"{"message":"no error"}"#[..],
+            &b""[..],
+        ] {
+            for shape in [
+                Shape::Chat,
+                Shape::Responses,
+                Shape::Anthropic,
+                Shape::Gemini,
+            ] {
+                let said = end_turn_said(shape, raw, 3600, 1_700_000_000, false);
+                assert_eq!(said.body, raw.to_vec(), "{shape:?} {raw:?}");
+                assert_eq!(said.headers, only_header, "{shape:?} {raw:?}");
+            }
+        }
+        // Anthropic：合法 error 对象也不改体。
+        let raw = br#"{"error":{"message":"cap","type":"rate_limit_error"}}"#;
+        let said = end_turn_said(Shape::Anthropic, raw, 7200, 1_700_000_000, false);
+        assert_eq!(said.body, raw.to_vec());
+        assert_eq!(said.headers, only_header);
+
+        // 恰好 FAR_BODY_MOST 字节：仍可解析，会被改写并补换行。
+        let prefix = br#"{"error":{"pad":""#;
+        let suffix = br#""}}"#;
+        let pad = FAR_BODY_MOST - prefix.len() - suffix.len();
+        let mut exact = Vec::new();
+        exact.extend_from_slice(prefix);
+        exact.extend_from_slice("x".repeat(pad).as_bytes());
+        exact.extend_from_slice(suffix);
+        assert_eq!(exact.len(), FAR_BODY_MOST);
+        let said = end_turn_said(Shape::Chat, &exact, 3600, 1_700_000_000, false);
+        assert_ne!(said.body, exact);
+        assert_eq!(said.body.last(), Some(&b'\n'));
+        let v: Value = serde_json::from_slice(&said.body).unwrap();
+        assert_eq!(v["error"]["code"], "insufficient_quota");
+        assert_eq!(v["error"]["pad"].as_str().unwrap().len(), pad);
+        // 多 1 字节：整包原样。
+        let mut over = exact.clone();
+        over.push(b' ');
+        assert_eq!(over.len(), FAR_BODY_MOST + 1);
+        let said = end_turn_said(Shape::Chat, &over, 3600, 1_700_000_000, false);
+        assert_eq!(said.body, over);
+        assert_eq!(said.headers, only_header);
+        // 顶层多余字段保留（改写后重新序列化）。
+        let raw = br#"{"id":"req","error":{"message":"m"}}"#;
+        let said = end_turn_said(Shape::Chat, raw, 3600, 1_700_000_000, false);
+        let v: Value = serde_json::from_slice(&said.body).unwrap();
+        assert_eq!(v["id"], "req");
+        assert_eq!(v["error"]["message"], "m");
+
+        // Gemini：缺 details 时新建数组；retryDelay 用传入秒数。
+        let raw = br#"{"error":{"message":"quota","status":"RESOURCE_EXHAUSTED"}}"#;
+        let said = end_turn_said(Shape::Gemini, raw, 0, 1_700_000_000, false);
+        assert_eq!(said.headers, only_header);
+        assert_eq!(said.body.last(), Some(&b'\n'));
+        let v: Value = serde_json::from_slice(&said.body).unwrap();
+        assert_eq!(v["error"]["status"], "RESOURCE_EXHAUSTED");
+        assert_eq!(
+            v["error"]["details"],
+            serde_json::json!([{"@type": GEMINI_RETRY_INFO, "retryDelay": "0s"}])
+        );
+        // 已有其他 details 项：追加在尾部，原项不动。
+        let raw = br#"{"error":{"message":"q","details":[{"@type":"other","x":1}]}}"#;
+        let said = end_turn_said(Shape::Gemini, raw, 301, 1_700_000_000, false);
+        let v: Value = serde_json::from_slice(&said.body).unwrap();
+        let details = v["error"]["details"].as_array().unwrap();
+        assert_eq!(details.len(), 2);
+        assert_eq!(details[0]["@type"], "other");
+        assert_eq!(details[1]["@type"], GEMINI_RETRY_INFO);
+        assert_eq!(details[1]["retryDelay"], "301s");
+        // 已有 RetryInfo（不在第一位也算）：不重复追加。
+        let raw = br#"{"error":{"details":[{"@type":"other"},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"9s"}]}}"#;
+        let said = end_turn_said(Shape::Gemini, raw, 999, 1_700_000_000, false);
+        let v: Value = serde_json::from_slice(&said.body).unwrap();
+        let details = v["error"]["details"].as_array().unwrap();
+        assert_eq!(details.len(), 2);
+        assert_eq!(details[1]["retryDelay"], "9s");
+        // @type 不是该值（含非字符串）时仍会追加。
+        let raw = br#"{"error":{"details":[{"@type":42},{"type":"type.googleapis.com/google.rpc.RetryInfo"}]}}"#;
+        let said = end_turn_said(Shape::Gemini, raw, 5, 1_700_000_000, false);
+        let v: Value = serde_json::from_slice(&said.body).unwrap();
+        assert_eq!(v["error"]["details"].as_array().unwrap().len(), 3);
+        // details 不是数组：原样不动，也不 panic，体仍重新序列化补换行。
+        for raw in [
+            &br#"{"error":{"details":"x"}}"#[..],
+            &br#"{"error":{"details":null}}"#[..],
+            &br#"{"error":{"details":{"@type":"type.googleapis.com/google.rpc.RetryInfo"}}}"#[..],
+            &br#"{"error":{"details":7}}"#[..],
+        ] {
+            let said = end_turn_said(Shape::Gemini, raw, 600, 1_700_000_000, false);
+            assert_eq!(said.headers, only_header);
+            let before: Value = serde_json::from_slice(raw).unwrap();
+            let after: Value = serde_json::from_slice(&said.body).unwrap();
+            assert_eq!(after, before, "{raw:?}");
+            assert_eq!(said.body.last(), Some(&b'\n'));
+        }
+    }
+
+    #[test]
+    fn end_turn_said_responses_chat_and_promo_header_direct_edges() {
+        let only_header = vec![("x-should-retry", "false".to_string())];
+        // Responses：两种 Codex 自带类型都整包原样。
+        for t in CODEX_OUT_TYPES {
+            let body = format!(r#"{{"error":{{"type":"{t}","message":"weekly"}}}}"#);
+            let said = end_turn_said(
+                Shape::Responses,
+                body.as_bytes(),
+                3600,
+                1_700_000_000,
+                false,
+            );
+            assert_eq!(said.body, body.as_bytes(), "{t}");
+            assert_eq!(said.headers, only_header, "{t}");
+        }
+        // 其他 string type / 非字符串 type 都被改写。
+        for t in [r#""rate_limit_exceeded""#, "42", "null", "true"] {
+            let body = format!(r#"{{"error":{{"type":{t},"message":"hi"}}}}"#);
+            let said = end_turn_said(
+                Shape::Responses,
+                body.as_bytes(),
+                3600,
+                1_700_000_000,
+                false,
+            );
+            let v: Value = serde_json::from_slice(&said.body).unwrap();
+            assert_eq!(v["error"]["type"], "usage_limit_reached", "{t}");
+        }
+        // 字段改写：type 覆盖旧值，resets_at/resets_in_seconds 按传入时间与等待算，
+        // plan_type 字符串保留，code 非空保留。
+        let body = br#"{"error":{"type":"x","resets_at":1,"resets_in_seconds":2,"plan_type":"pro","code":"kept","message":"weekly limit","extra":true}}"#;
+        let said = end_turn_said(Shape::Responses, body, 3600, 1_700_000_000, false);
+        let v: Value = serde_json::from_slice(&said.body).unwrap();
+        assert_eq!(v["error"]["type"], "usage_limit_reached");
+        assert_eq!(v["error"]["resets_at"], 1_700_003_600i64);
+        assert_eq!(v["error"]["resets_in_seconds"], 3600);
+        assert_eq!(v["error"]["plan_type"], "pro");
+        assert_eq!(v["error"]["code"], "kept");
+        assert_eq!(v["error"]["extra"], true);
+        assert_eq!(v["error"]["message"], "weekly limit");
+        assert_eq!(
+            said.headers,
+            vec![
+                ("x-should-retry", "false".to_string()),
+                ("x-codex-promo-message", "weekly limit".to_string()),
+            ]
+        );
+        // plan_type 空串算字符串保留；非字符串被删除。
+        for (pt, kept) in [
+            ("\"\"", true),
+            ("42", false),
+            ("null", false),
+            ("true", false),
+            ("[]", false),
+        ] {
+            let body = format!(r#"{{"error":{{"message":"m","plan_type":{pt}}}}}"#);
+            let said = end_turn_said(Shape::Responses, body.as_bytes(), 301, 1_700_000_000, true);
+            let v: Value = serde_json::from_slice(&said.body).unwrap();
+            assert_eq!(v["error"].get("plan_type").is_some(), kept, "{pt}");
+            assert_eq!(v["error"]["resets_at"], 1_700_000_301i64);
+            assert_eq!(v["error"]["resets_in_seconds"], 301);
+            assert_eq!(said.headers, only_header, "codex_header=true");
+        }
+        // 缺 plan_type 也没有；空串/非字符串 code 都补 insufficient_quota。
+        let body = br#"{"error":{"message":"m"}}"#;
+        let said = end_turn_said(Shape::Responses, body, 0, -5, false);
+        let v: Value = serde_json::from_slice(&said.body).unwrap();
+        assert!(v["error"].get("plan_type").is_none());
+        assert_eq!(v["error"]["code"], "insufficient_quota");
+        assert_eq!(v["error"]["resets_at"], -5);
+        assert_eq!(v["error"]["resets_in_seconds"], 0);
+        assert_eq!(
+            said.headers,
+            vec![
+                ("x-should-retry", "false".to_string()),
+                ("x-codex-promo-message", "m".to_string()),
+            ]
+        );
+        let body = br#"{"error":{"code":42,"message":"m"}}"#;
+        let said = end_turn_said(Shape::Responses, body, 3600, 1_700_000_000, false);
+        let v: Value = serde_json::from_slice(&said.body).unwrap();
+        assert_eq!(v["error"]["code"], "insufficient_quota");
+        let body = br#"{"error":{"code":"","message":"m"}}"#;
+        let said = end_turn_said(Shape::Responses, body, 3600, 1_700_000_000, false);
+        let v: Value = serde_json::from_slice(&said.body).unwrap();
+        assert_eq!(v["error"]["code"], "insufficient_quota");
+        // 文案为空/全空白/纯中文/非字符串/缺失：不产生促销头。
+        for body in [
+            &br#"{"error":{"message":""}}"#[..],
+            &br#"{"error":{"message":"   \t\n"}}"#[..],
+            &br#"{"error":{"message":"\u989d\u5ea6\u7528\u5b8c\u4e86"}}"#[..],
+            &br#"{"error":{"message":42}}"#[..],
+            &br#"{"error":{"other":"m"}}"#[..],
+        ] {
+            let said = end_turn_said(Shape::Responses, body, 3600, 1_700_000_000, false);
+            assert_eq!(said.headers, only_header, "{body:?}");
+        }
+        // 文案被折成可见 ASCII 后非空才加头，正文原样保留。
+        let body = br#"{"error":{"message":"You\u2019ve hit \u201cyour\u201d limit\u2026"}}"#;
+        let said = end_turn_said(Shape::Responses, body, 3600, 1_700_000_000, false);
+        assert_eq!(
+            said.headers,
+            vec![
+                ("x-should-retry", "false".to_string()),
+                (
+                    "x-codex-promo-message",
+                    "You've hit \"your\" limit".to_string()
+                ),
+            ]
+        );
+        let v: Value = serde_json::from_slice(&said.body).unwrap();
+        assert_eq!(
+            v["error"]["message"],
+            "You\u{2019}ve hit \u{201c}your\u{201d} limit\u{2026}"
+        );
+
+        // Chat：只补 code，其余字段保留；不给促销头；输出带换行。
+        let body = br#"{"id":"r1","error":{"message":"quota gone","code":"","other":7}}"#;
+        let said = end_turn_said(Shape::Chat, body, 3600, 1_700_000_000, false);
+        assert_eq!(said.headers, only_header);
+        assert_eq!(said.body.last(), Some(&b'\n'));
+        let v: Value = serde_json::from_slice(&said.body).unwrap();
+        assert_eq!(v["id"], "r1");
+        assert_eq!(v["error"]["code"], "insufficient_quota");
+        assert_eq!(v["error"]["message"], "quota gone");
+        assert_eq!(v["error"]["other"], 7);
+        // Chat 已有 code 保留、无 code 补上。
+        let body = br#"{"error":{"code":"limit","message":"m"}}"#;
+        let said = end_turn_said(Shape::Chat, body, 3600, 1_700_000_000, false);
+        let v: Value = serde_json::from_slice(&said.body).unwrap();
+        assert_eq!(v["error"]["code"], "limit");
+        let body = br#"{"error":{"message":"m"}}"#;
+        let said = end_turn_said(Shape::Chat, body, 3600, 1_700_000_000, false);
+        let v: Value = serde_json::from_slice(&said.body).unwrap();
+        assert_eq!(v["error"]["code"], "insufficient_quota");
+        assert_eq!(said.headers, only_header);
+    }
 }
