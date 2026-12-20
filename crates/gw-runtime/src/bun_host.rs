@@ -310,4 +310,395 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // ---- §4.424：bun_host.rs 三个纯测试直测配置/插件 serde、open_lazy 磁盘加载与状态快照、save_config 原子落盘/清理/重载，以及 invoke_hook 各道守卫与 RUNNER_JS 常量 ----
+    fn tmp_bun_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("gw_bun_4424_{tag}_{}_{nanos}", std::process::id()))
+    }
+
+    fn spec(id: &str, enabled: bool) -> BunPluginSpec {
+        BunPluginSpec {
+            id: id.to_string(),
+            name: format!("plug-{id}"),
+            enabled,
+            code: "exports.onRequest = (d) => d;".to_string(),
+        }
+    }
+
+    fn cfgv(c: &BunHostConfig) -> Value {
+        serde_json::to_value(c).unwrap()
+    }
+
+    #[test]
+    fn bun_host_config_serde_and_open_lazy_state_edges() {
+        let p = spec("p1", true);
+        let pv = serde_json::to_value(&p).unwrap();
+        assert_eq!(pv["id"], "p1");
+        assert_eq!(pv["name"], "plug-p1");
+        assert_eq!(pv["enabled"], true);
+        assert_eq!(pv["code"], "exports.onRequest = (d) => d;");
+        let back: BunPluginSpec = serde_json::from_value(pv).unwrap();
+        assert_eq!(back.id, "p1");
+        assert_eq!(back.name, "plug-p1");
+        assert!(back.enabled);
+        assert_eq!(back.code, p.code);
+        let clone = p.clone();
+        assert_eq!(clone.id, p.id);
+        assert!(serde_json::from_str::<BunPluginSpec>(
+            "{\"id\":\"x\",\"name\":\"n\",\"enabled\":true}"
+        )
+        .is_err());
+
+        let def = BunHostConfig::default();
+        assert!(!def.enabled);
+        assert_eq!(def.bun_bin, "");
+        assert!(def.plugins.is_empty());
+        let empty: BunHostConfig = serde_json::from_str("{}").unwrap();
+        assert!(!empty.enabled);
+        assert_eq!(empty.bun_bin, "");
+        assert!(empty.plugins.is_empty());
+        let extra: BunHostConfig =
+            serde_json::from_str("{\"enabled\":true,\"bun_bin\":\"b\",\"plugins\":[],\"extra\":1}")
+                .unwrap();
+        assert!(extra.enabled);
+        assert_eq!(extra.bun_bin, "b");
+
+        let dir = tmp_bun_dir("a");
+        let _ = std::fs::remove_dir_all(&dir);
+        let host = BunPluginHost::open_lazy(&dir);
+        assert!(!host.is_enabled());
+        assert_eq!(cfgv(&host.config()), cfgv(&def));
+        let payload = json!({"model": "gpt-4o", "n": 1});
+        assert_eq!(host.invoke_hook("onRequest", &payload), payload);
+        assert!(host.worker.lock().is_none());
+        assert!(host.last_error.lock().is_none());
+        let st = host.status();
+        assert_eq!(st["enabled"], false);
+        assert_eq!(st["worker_alive"], false);
+        assert_eq!(st["plugin_count"], 0);
+        assert_eq!(st["active_plugins"], 0);
+        assert_eq!(st["last_error"], Value::Null);
+        assert_eq!(st["config"]["enabled"], false);
+        assert_eq!(st["config"]["bun_bin"], "");
+        assert_eq!(st["config"]["plugins"], json!([]));
+
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("bun_plugins.json");
+        std::fs::write(&file, "").unwrap();
+        let h_empty = BunPluginHost::open_lazy(&dir);
+        assert!(!h_empty.is_enabled());
+        assert_eq!(cfgv(&h_empty.config()), cfgv(&def));
+        std::fs::write(&file, "  \n\t \r\n").unwrap();
+        let h_ws = BunPluginHost::open_lazy(&dir);
+        assert!(!h_ws.is_enabled());
+        assert_eq!(cfgv(&h_ws.config()), cfgv(&def));
+
+        let cfg_off = BunHostConfig {
+            enabled: false,
+            bun_bin: "bun".to_string(),
+            plugins: vec![p.clone()],
+        };
+        std::fs::write(&file, serde_json::to_string(&cfg_off).unwrap()).unwrap();
+        let h_off = BunPluginHost::open_lazy(&dir);
+        assert!(!h_off.is_enabled());
+        assert!(h_off.cfg.lock().is_none());
+        assert_eq!(cfgv(&h_off.config()), cfgv(&cfg_off));
+        let st_off = h_off.status();
+        assert_eq!(st_off["enabled"], false);
+        assert_eq!(st_off["plugin_count"], 1);
+        assert_eq!(st_off["active_plugins"], 1);
+        assert_eq!(st_off["config"]["enabled"], false);
+
+        let cfg_on_empty = BunHostConfig {
+            enabled: true,
+            bun_bin: String::new(),
+            plugins: vec![],
+        };
+        std::fs::write(&file, serde_json::to_string(&cfg_on_empty).unwrap()).unwrap();
+        let h_on_empty = BunPluginHost::open_lazy(&dir);
+        assert!(!h_on_empty.is_enabled());
+        assert!(h_on_empty.cfg.lock().is_none());
+        assert_eq!(cfgv(&h_on_empty.config()), cfgv(&cfg_on_empty));
+        assert_eq!(h_on_empty.status()["active_plugins"], 0);
+
+        let cfg_no_active = BunHostConfig {
+            enabled: true,
+            bun_bin: "b".to_string(),
+            plugins: vec![spec("dis", false)],
+        };
+        std::fs::write(&file, serde_json::to_string(&cfg_no_active).unwrap()).unwrap();
+        let h_no_active = BunPluginHost::open_lazy(&dir);
+        assert!(!h_no_active.is_enabled());
+        assert!(h_no_active.cfg.lock().is_none());
+        assert_eq!(cfgv(&h_no_active.config()), cfgv(&cfg_no_active));
+
+        let cfg_live = BunHostConfig {
+            enabled: true,
+            bun_bin: "bun".to_string(),
+            plugins: vec![spec("a1", true), spec("a2", false)],
+        };
+        std::fs::write(&file, serde_json::to_string(&cfg_live).unwrap()).unwrap();
+        let h_live = BunPluginHost::open_lazy(&dir);
+        assert!(h_live.is_enabled());
+        assert!(h_live.worker.lock().is_none());
+        assert_eq!(cfgv(&h_live.config()), cfgv(&cfg_live));
+        let st_live = h_live.status();
+        assert_eq!(st_live["enabled"], true);
+        assert_eq!(st_live["worker_alive"], false);
+        assert_eq!(st_live["plugin_count"], 2);
+        assert_eq!(st_live["active_plugins"], 1);
+        assert_eq!(st_live["last_error"], Value::Null);
+        assert_eq!(st_live["config"], serde_json::to_value(&cfg_live).unwrap());
+        *h_live.last_error.lock() = Some("boom".to_string());
+        assert_eq!(h_live.status()["last_error"], "boom");
+        *h_live.last_error.lock() = None;
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bun_host_save_config_persists_prunes_and_reloads_edges() {
+        let dir = tmp_bun_dir("b");
+        let _ = std::fs::remove_dir_all(&dir);
+        let host = BunPluginHost::open_lazy(&dir);
+        assert!(!dir.exists());
+        assert!(host.save_config(BunHostConfig::default()).is_ok());
+        assert!(!dir.exists(), "disabled empty save must not create dir");
+        assert!(!host.is_enabled());
+        assert!(host.cfg.lock().is_none());
+
+        let cfg1 = BunHostConfig {
+            enabled: true,
+            bun_bin: "bun".to_string(),
+            plugins: vec![spec("p1", true)],
+        };
+        host.save_config(cfg1.clone()).unwrap();
+        let file = dir.join("bun_plugins.json");
+        assert!(file.is_file());
+        let raw1 = std::fs::read_to_string(&file).unwrap();
+        assert!(raw1.contains("\n"), "pretty JSON expected");
+        assert_eq!(
+            cfgv(&serde_json::from_str::<BunHostConfig>(&raw1).unwrap()),
+            cfgv(&cfg1)
+        );
+        assert!(host.is_enabled());
+        assert_eq!(cfgv(&host.config()), cfgv(&cfg1));
+        assert!(host.worker.lock().is_none());
+        assert!(host.last_error.lock().is_none());
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["bun_plugins.json".to_string()]);
+
+        let cfg2 = BunHostConfig {
+            enabled: false,
+            bun_bin: String::new(),
+            plugins: vec![spec("p1", true)],
+        };
+        host.save_config(cfg2.clone()).unwrap();
+        assert!(!host.is_enabled());
+        assert!(
+            host.cfg.lock().is_none(),
+            "inactive config not cached in memory"
+        );
+        assert_eq!(
+            cfgv(&host.config()),
+            cfgv(&cfg2),
+            "falls back to disk when not cached"
+        );
+        assert_eq!(
+            cfgv(
+                &serde_json::from_str::<BunHostConfig>(&std::fs::read_to_string(&file).unwrap())
+                    .unwrap()
+            ),
+            cfgv(&cfg2)
+        );
+        assert!(
+            file.is_file(),
+            "non-empty plugin list keeps file even when disabled"
+        );
+
+        let cfg3 = BunHostConfig {
+            enabled: true,
+            bun_bin: "node".to_string(),
+            plugins: vec![spec("dis", false)],
+        };
+        host.save_config(cfg3.clone()).unwrap();
+        assert!(!host.is_enabled());
+        assert!(host.cfg.lock().is_none());
+        assert_eq!(cfgv(&host.config()), cfgv(&cfg3));
+        assert_eq!(host.status()["active_plugins"], 0);
+        assert_eq!(host.status()["plugin_count"], 1);
+
+        let cfg4 = BunHostConfig {
+            enabled: true,
+            bun_bin: "bun".to_string(),
+            plugins: vec![spec("p4", true)],
+        };
+        host.save_config(cfg4.clone()).unwrap();
+        assert!(host.is_enabled());
+        assert_eq!(cfgv(&host.config()), cfgv(&cfg4));
+        assert!(host.worker.lock().is_none());
+        let cfg5 = BunHostConfig {
+            enabled: true,
+            bun_bin: "node".to_string(),
+            plugins: vec![spec("p5", true), spec("p6", true)],
+        };
+        host.save_config(cfg5.clone()).unwrap();
+        assert!(host.is_enabled());
+        assert_eq!(cfgv(&host.config()), cfgv(&cfg5));
+        assert_eq!(host.status()["plugin_count"], 2);
+        assert_eq!(host.status()["active_plugins"], 2);
+        let names2: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            names2,
+            vec!["bun_plugins.json".to_string()],
+            "no tmp leftovers"
+        );
+        assert_eq!(
+            cfgv(
+                &serde_json::from_str::<BunHostConfig>(&std::fs::read_to_string(&file).unwrap())
+                    .unwrap()
+            ),
+            cfgv(&cfg5)
+        );
+
+        let fresh = BunPluginHost::open_lazy(&dir);
+        assert!(fresh.is_enabled());
+        assert_eq!(cfgv(&fresh.config()), cfgv(&cfg5));
+
+        let cfg_disk = BunHostConfig {
+            enabled: true,
+            bun_bin: "bun".to_string(),
+            plugins: vec![spec("disk", true)],
+        };
+        std::fs::write(&file, serde_json::to_string(&cfg_disk).unwrap()).unwrap();
+        assert_eq!(
+            cfgv(&fresh.config()),
+            cfgv(&cfg5),
+            "cached config wins over disk"
+        );
+        let fresh2 = BunPluginHost::open_lazy(&dir);
+        assert!(fresh2.is_enabled());
+        assert_eq!(
+            cfgv(&fresh2.config()),
+            cfgv(&cfg_disk),
+            "new host loads latest disk config"
+        );
+
+        fresh2.save_config(BunHostConfig::default()).unwrap();
+        assert!(!fresh2.is_enabled());
+        assert!(fresh2.cfg.lock().is_none());
+        assert!(!file.exists(), "disabled empty save removes file");
+        assert_eq!(cfgv(&fresh2.config()), cfgv(&BunHostConfig::default()));
+
+        let fresh3 = BunPluginHost::open_lazy(&dir);
+        assert!(!fresh3.is_enabled());
+        assert_eq!(cfgv(&fresh3.config()), cfgv(&BunHostConfig::default()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bun_host_invoke_hook_guards_runner_script_and_detect_edges() {
+        let dir = tmp_bun_dir("c");
+        let _ = std::fs::remove_dir_all(&dir);
+        let host = BunPluginHost::open_lazy(&dir);
+        let obj = json!({"a": [1, 2, {"b": true}]});
+        assert_eq!(host.invoke_hook("onRequest", &obj), obj);
+        assert_eq!(host.invoke_hook("onResponse", &obj), obj);
+        assert_eq!(host.invoke_hook("", &Value::Null), Value::Null);
+        assert_eq!(
+            host.invoke_hook("onRequest", &json!([1, 2, 3])),
+            json!([1, 2, 3])
+        );
+        assert!(host.worker.lock().is_none());
+        assert!(host.last_error.lock().is_none());
+
+        host.enabled.store(true, Ordering::Release);
+        assert!(host.is_enabled());
+        assert_eq!(
+            host.invoke_hook("onRequest", &obj),
+            obj,
+            "missing cfg defaults disabled"
+        );
+        assert!(host.worker.lock().is_none());
+        assert!(host.last_error.lock().is_none());
+
+        let no_active = BunHostConfig {
+            enabled: true,
+            bun_bin: "missing-bun-4424".to_string(),
+            plugins: vec![spec("off", false)],
+        };
+        *host.cfg.lock() = Some(no_active.clone());
+        assert_eq!(
+            host.invoke_hook("onRequest", &obj),
+            obj,
+            "no enabled plugin guard"
+        );
+        assert!(host.worker.lock().is_none());
+        assert!(host.last_error.lock().is_none());
+        assert_eq!(cfgv(&host.config()), cfgv(&no_active));
+
+        let enabled_no_plugins = BunHostConfig {
+            enabled: true,
+            bun_bin: String::new(),
+            plugins: vec![],
+        };
+        *host.cfg.lock() = Some(enabled_no_plugins);
+        assert_eq!(host.invoke_hook("onResponse", &obj), obj);
+        assert!(host.worker.lock().is_none());
+
+        *host.last_error.lock() = Some("previous".to_string());
+        assert_eq!(host.status()["last_error"], "previous");
+        assert_eq!(host.status()["worker_alive"], false);
+        *host.last_error.lock() = None;
+        host.enabled.store(false, Ordering::Release);
+
+        let r_empty = host.detect_bun_binary("");
+        assert_eq!(r_empty, host.detect_bun_binary("   \t "));
+        assert_eq!(
+            r_empty,
+            host.detect_bun_binary("definitely-no-such-bun-4424-xyz")
+        );
+        if let Some(bin) = &r_empty {
+            assert!(!bin.is_empty());
+            let low = bin.to_lowercase();
+            assert!(
+                low == "bun"
+                    || low == "node"
+                    || low.ends_with("bun.exe")
+                    || low.ends_with(".bun/bin/bun"),
+                "unexpected detected runtime: {bin}"
+            );
+        }
+        assert!(host.worker.lock().is_none(), "detect must not spawn worker");
+
+        assert!(RUNNER_JS.contains("import readline from \"node:readline\";"));
+        assert!(RUNNER_JS.contains("RG_PLUGINS_JSON"));
+        assert!(RUNNER_JS.contains("enabled"));
+        assert!(RUNNER_JS.contains("new Function(\"exports\", s.code + \"\\nreturn exports;\")"));
+        assert!(
+            RUNNER_JS.contains("createInterface({ input: process.stdin, crlfDelay: Infinity })")
+        );
+        assert!(
+            RUNNER_JS.contains("msg.hook === \"onResponse\" ? p.exp.onResponse : p.exp.onRequest")
+        );
+        assert!(RUNNER_JS.contains("typeof hook === \"function\""));
+        assert!(RUNNER_JS.contains("if (next !== undefined) data = next;"));
+        assert!(RUNNER_JS.contains("JSON.stringify({ ok: true, payload: data })"));
+        assert!(RUNNER_JS.contains("JSON.stringify({ ok: false, error: String(e) })"));
+        assert!(RUNNER_JS.trim_end().ends_with("main();"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
