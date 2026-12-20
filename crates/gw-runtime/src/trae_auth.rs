@@ -1157,4 +1157,849 @@ mod tests {
         assert_eq!(full["choices"][0]["message"]["content"], "Hello Trae!");
         assert_eq!(full["choices"][0]["finish_reason"], "stop");
     }
+
+    // ---- §4.420：trae_auth.rs 三个纯测试直测 tc 信封向量/derive_keys/random_hex/PKCE、url 编解码与 OAuth URL/host 白名单、exchange/model config、prepare 请求 ID/头/SSE 解码器边角 ----
+    #[test]
+    fn tc_decrypt_vectors_derive_keys_random_hex_and_pkce_edges() {
+        let pub_vec = "dGMFEAAAERERERERERERERERERERERERERERERERERERERERERHVvtzyuNVIw5eqXsiQycCxiubQR+CITZAEjctPGrdzYmUi1maIMGxPwn+rlyhh/m3JCQXsGFr3VZuuUNFNsWCN5/GqmrWMFv3gocxYMNFQiA==";
+        let prv_vec = "dGMFEAAAERERERERERERERERERERERERERERERERERERERERERFK4mYeesJ8tE5sNa1fh7Rd8ThZhSA6U43cbmtETj5rLPRc9rLDVI9PKT4ZxWs14cj1CndbVpKAKzy4XWwUVVORfXdmj0gaMav9uWoHbua4tQ==";
+        assert_eq!(
+            tc_decrypt(&format!("  {pub_vec}\n"), false).unwrap(),
+            "{\"token\":\"abc\"}"
+        );
+        assert_eq!(tc_decrypt(prv_vec, true).unwrap(), "hello 世界");
+        assert!(tc_decrypt(pub_vec, true).is_err(), "wrong mode must fail");
+        assert!(tc_decrypt(prv_vec, false).is_err(), "wrong mode must fail");
+
+        let bad_tag = "dGMFEAAAERERERERERERERERERERERERERERERERERERERERERHPEOOSvavqJMKkDzeItELerLEiB2b1vCZW7AOaiS1n0XoLTHd0xwWMc0TA53Ve12CACdIVAbBGv7FAjRw9WSloGHQ8SP5jj0/+GOrgZaxPFA==";
+        assert!(tc_decrypt(bad_tag, false)
+            .unwrap_err()
+            .contains("完整性校验失败"));
+
+        let short = "dGMFEAAAAAAAAAAAAAAAAA==";
+        assert!(tc_decrypt(short, false)
+            .unwrap_err()
+            .starts_with("tc 信封长度异常"));
+
+        let wrong_magic =
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        assert!(tc_decrypt(wrong_magic, false)
+            .unwrap_err()
+            .contains("magic 不匹配"));
+        assert!(tc_decrypt("!!!notbase64", false)
+            .unwrap_err()
+            .contains("base64 解码失败"));
+
+        let short_plain = "dGMFEAAAERERERERERERERERERERERERERERERERERERERERERF2YZ2tlPra7/qx/DPjL2WGMdubaac9CtN0C4GxLffPYwuwZHZ8aVOR+T9NCwG8P43xu9Lm4n5GO7ZUtlBs088Bq0hen+ckxncnAOPjRi7xEQ==";
+        assert_eq!(
+            tc_decrypt(short_plain, false).unwrap_err(),
+            "tc 解密后明文过短"
+        );
+
+        let bad_pad = "dGMFEAAAEREREREREREREREREREREREREREREREREREREREREREAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        assert!(tc_decrypt(bad_pad, false)
+            .unwrap_err()
+            .contains("AES-128-CBC 解密失败"));
+
+        let pub_pepper: [u8; 64] = std::array::from_fn(|i| WOE_T[i] ^ VOE_T[i]);
+        let prv_pepper: [u8; 64] = std::array::from_fn(|i| JOE_T[i] ^ HOE_T[i]);
+        assert_eq!(&pub_pepper[..6], &[77u8, 212, 194, 230, 184, 49]);
+        assert_eq!(&prv_pepper[..6], &[73u8, 12, 194, 18, 146, 176]);
+        assert_eq!(TC_HEADER, [116u8, 99, 5, 16, 0, 0], "tc header constant");
+        assert_eq!(RANDOM_LEN, 32);
+        assert_eq!(HEADER_LEN, 6);
+        assert_eq!(SHA512_LEN, 64);
+
+        let hex = |b: &[u8]| -> String { b.iter().map(|x| format!("{x:02x}")).collect() };
+        assert_eq!(
+            hex(&sha512_bytes(b"abc")),
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+        );
+        assert_eq!(
+            hex(&sha512_bytes(b"")),
+            "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+        );
+        let rnd = [0x11u8; 32];
+        let (pk, piv) = derive_keys(&rnd, &pub_pepper);
+        assert_eq!(hex(&pk), "e9dbd977a2078717b9595926097e8a40");
+        assert_eq!(hex(&piv), "97a7204c49eaf2345ec8417c49c991de");
+        let (sk, siv) = derive_keys(&rnd, &prv_pepper);
+        assert_eq!(hex(&sk), "3724dbaff5a5aac6f83eb9323d9f04da");
+        assert_eq!(hex(&siv), "7d9bba5bb1544740f057da23e2335efb");
+        assert_ne!(pk, sk);
+
+        assert_eq!(random_hex(0), "");
+        for n in [1usize, 2, 7, 16, 32, 33, 64] {
+            let h = random_hex(n);
+            assert_eq!(h.len(), n, "len {n}");
+            assert!(h
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        }
+        assert_ne!(random_hex(32), random_hex(32));
+
+        assert_eq!(
+            build_pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+        assert_eq!(
+            build_pkce_challenge("abc"),
+            "ungWv48Bz-pBQUDeXa4iI7ADYaOWF3qctBD_YfIAFa0"
+        );
+        assert_eq!(
+            build_pkce_challenge(""),
+            "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU"
+        );
+    }
+
+    #[test]
+    fn url_helpers_oauth_url_host_exchange_and_model_edges() {
+        assert_eq!(url_encode("AZaz09-_.~"), "AZaz09-_.~");
+        assert_eq!(url_encode("a/b?c=d&e f+g"), "a%2Fb%3Fc%3Dd%26e%20f%2Bg");
+        assert_eq!(url_encode("中"), "%E4%B8%AD");
+        assert_eq!(url_encode(""), "");
+
+        assert_eq!(url_decode("a%20b+c"), "a b c");
+        assert_eq!(url_decode("%ZZ"), "%ZZ");
+        assert_eq!(url_decode("100%"), "100%");
+        assert_eq!(url_decode("a%2"), "a%2");
+        assert_eq!(url_decode("x%2By"), "x+y");
+        assert_eq!(url_decode("%E4%B8%AD"), "中");
+        assert_eq!(url_decode("%2b"), "+");
+        assert_eq!(url_decode("+%2B"), " +");
+        assert_eq!(url_decode("%25"), "%");
+        assert_eq!(url_decode("%41%42"), "AB");
+        assert_eq!(url_decode(""), "");
+        assert_eq!(url_decode("%"), "%");
+
+        let q = parse_query_params(
+            "http://127.0.0.1:17388/cb?code=ab%20c&state=xyz&flag&empty=&a=1&a=2#frag=9",
+        );
+        assert_eq!(q.get("code").map(String::as_str), Some("ab c"));
+        assert_eq!(q.get("state").map(String::as_str), Some("xyz"));
+        assert_eq!(q.get("flag").map(String::as_str), Some(""));
+        assert_eq!(q.get("empty").map(String::as_str), Some(""));
+        assert_eq!(q.get("a").map(String::as_str), Some("2"));
+        assert!(!q.contains_key("frag"));
+        assert_eq!(q.len(), 5);
+
+        let bare = parse_query_params("x=1&x=2&+k+=+v+&=skip&noval&nk=%E4%B8%AD");
+        assert_eq!(bare.get("x").map(String::as_str), Some("2"));
+        assert_eq!(bare.get(" k ").map(String::as_str), Some(" v "));
+        assert_eq!(bare.get("nk").map(String::as_str), Some("中"));
+        assert_eq!(bare.get("noval").map(String::as_str), Some(""));
+        assert!(!bare.contains_key(""));
+        assert_eq!(bare.len(), 4);
+        let lead = parse_query_params("?k=v&z=1");
+        assert_eq!(lead.get("k").map(String::as_str), Some("v"));
+        assert_eq!(lead.get("z").map(String::as_str), Some("1"));
+        assert!(parse_query_params("").is_empty());
+        assert!(
+            parse_query_params("??a=1").is_empty(),
+            "second ? is content before first ?"
+        );
+        let frag_only = parse_query_params("a=1#b=2");
+        assert_eq!(frag_only.len(), 1);
+        assert_eq!(frag_only.get("a").map(String::as_str), Some("1"));
+
+        let cred = DeviceCredential {
+            device_id: "123456789012345".to_string(),
+            private_key_pem: String::new(),
+            machine_id: "mach-abc".to_string(),
+            app_version: "0.1.50".to_string(),
+            source_app: "test".to_string(),
+        };
+        let (url, state, verifier, redirect) = build_trae_oauth_url(&cred, 9999);
+        assert_eq!(redirect, "http://127.0.0.1:9999/authorize");
+        assert_eq!(state.len(), 32);
+        assert!(state
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert_eq!(verifier.len(), 64);
+        assert!(verifier
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert!(url.starts_with("https://www.trae.cn/authorization?login_version=1&auth_from=trae&login_channel=native_ide&plugin_version=1.0.32049&auth_type=local&client_id=ono9krqynydwx5&redirect=0&login_trace_id="));
+        let up = parse_query_params(&url);
+        assert_eq!(
+            up.get("login_trace_id").map(String::as_str),
+            Some(state.as_str())
+        );
+        assert_eq!(
+            up.get("auth_callback_url").map(String::as_str),
+            Some("http://127.0.0.1:9999/authorize")
+        );
+        assert_eq!(up.get("machine_id").map(String::as_str), Some("mach-abc"));
+        assert_eq!(
+            up.get("device_id").map(String::as_str),
+            Some("123456789012345")
+        );
+        assert_eq!(
+            up.get("x_device_id").map(String::as_str),
+            Some("123456789012345")
+        );
+        assert_eq!(up.get("x_machine_id").map(String::as_str), Some("mach-abc"));
+        assert_eq!(up.get("x_device_brand").map(String::as_str), Some("PC"));
+        assert_eq!(up.get("x_device_type").map(String::as_str), Some("windows"));
+        assert_eq!(up.get("x_os_version").map(String::as_str), Some("Windows"));
+        assert_eq!(up.get("x_env").map(String::as_str), Some(""));
+        assert_eq!(
+            up.get("x_app_version").map(String::as_str),
+            Some("1.0.29684")
+        );
+        assert_eq!(up.get("x_app_type").map(String::as_str), Some("stable"));
+        let challenge = build_pkce_challenge(&verifier);
+        assert_eq!(
+            up.get("code_challenge").map(String::as_str),
+            Some(challenge.as_str())
+        );
+        assert_eq!(
+            up.get("code_challenge_method").map(String::as_str),
+            Some("S256")
+        );
+        assert_eq!(up.get("channel_name").map(String::as_str), Some("common"));
+        assert!(url.contains("auth_callback_url=http%3A%2F%2F127.0.0.1%3A9999%2Fauthorize"));
+        let (url2, state2, verifier2, _) = build_trae_oauth_url(&cred, 9999);
+        assert_ne!(url, url2);
+        assert_ne!(state, state2);
+        assert_ne!(verifier, verifier2);
+
+        assert_eq!(
+            validate_exchange_host("api.trae.com.cn").unwrap(),
+            "https://api.trae.com.cn"
+        );
+        assert_eq!(
+            validate_exchange_host("https://api.trae.cn/").unwrap(),
+            "https://api.trae.cn"
+        );
+        assert_eq!(
+            validate_exchange_host("HTTPS://API.TRAE.COM/path?q=1").unwrap(),
+            "https://api.trae.com"
+        );
+        assert_eq!(
+            validate_exchange_host("https://user:pass@api.trae.cn:443/x").unwrap(),
+            "https://api.trae.cn"
+        );
+        assert_eq!(
+            validate_exchange_host("api.trae.com:8443").unwrap(),
+            "https://api.trae.com"
+        );
+        assert_eq!(
+            validate_exchange_host("evil.com").unwrap_err(),
+            "回调 host 不在 Trae 官方白名单内: evil.com"
+        );
+        assert!(validate_exchange_host("api.trae.com.evil.com")
+            .unwrap_err()
+            .contains("api.trae.com.evil.com"));
+        assert!(validate_exchange_host("")
+            .unwrap_err()
+            .contains("不在 Trae 官方白名单内: "));
+        assert_eq!(
+            EXCHANGE_HOST_ALLOWLIST,
+            ["api.trae.com.cn", "api.trae.cn", "api.trae.com"]
+        );
+        assert_eq!(TRAE_OAUTH_CLIENT_ID, "ono9krqynydwx5");
+        assert_eq!(TRAE_APP_ID, "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8");
+        assert_eq!(TRAE_OAUTH_LOOPBACK_PORT, 17388);
+        assert_eq!(TRAE_AGENT_HOST, "https://trae-api-cn.mchost.guru");
+        assert_eq!(TRAE_EP_LLM_CHAT, "/api/agent/v3/llm_utils_chat");
+        assert_eq!(TRAE_IDE_VERSION, "0.1.50");
+        assert_eq!(TRAE_IDE_VERSION_CODE, "20260811");
+        assert_eq!(
+            TRAE_EXCHANGE_COM_URL,
+            "https://api.trae.com.cn/cloudide/api/v3/trae/oauth/ExchangeToken"
+        );
+        assert_eq!(
+            TRAE_EXCHANGE_NEW_URL,
+            "https://api.trae.com.cn/trae/api/v3/oauth/ExchangeToken"
+        );
+        assert_eq!(TRAE_PLATFORM_CODE, 10);
+
+        assert_eq!(
+            find_string_ci(&json!({"TOKEN": " t "}), &["token"]),
+            Some("t".to_string())
+        );
+        assert_eq!(
+            find_string_ci(
+                &json!({"token": "  ", "nested": {"accessToken": " a "}}),
+                &["token", "accessToken"]
+            ),
+            Some("a".to_string())
+        );
+        assert_eq!(
+            find_string_ci(&json!([1, {"x": " v "}]), &["X"]),
+            Some("v".to_string())
+        );
+        assert_eq!(
+            find_string_ci(
+                &json!({"access_token": "a", "Token": "t", "AccessToken": "b"}),
+                &["Token", "AccessToken", "access_token"]
+            ),
+            Some("t".to_string())
+        );
+        assert_eq!(
+            find_string_ci(
+                &json!({"Token": 7, "accessToken": "b"}),
+                &["Token", "accessToken"]
+            ),
+            Some("b".to_string())
+        );
+        assert_eq!(
+            find_string_ci(
+                &json!({"nested": {"Token": "n"}, "accessToken": "b"}),
+                &["Token", "accessToken"]
+            ),
+            Some("b".to_string())
+        );
+        assert_eq!(find_string_ci(&json!("s"), &["a"]), None);
+        assert_eq!(find_string_ci(&json!(null), &["a"]), None);
+        assert_eq!(find_string_ci(&json!([]), &["a"]), None);
+        assert_eq!(find_string_ci(&json!({"a": "x"}), &[]), None);
+
+        let r1 = extract_exchange_result(&json!({
+            "Result": {"Token": "tok", "RefreshToken": "rt", "UserID": "u9", "UserName": "Nick"}
+        }))
+        .unwrap();
+        assert_eq!(
+            r1,
+            (
+                "Cloud-IDE-JWT tok".to_string(),
+                Some("rt".to_string()),
+                Some("u9".to_string()),
+                "Nick".to_string()
+            )
+        );
+        let r2 =
+            extract_exchange_result(&json!({"Result": {"Token": "Cloud-IDE-JWT abc"}})).unwrap();
+        assert_eq!(r2.0, "Cloud-IDE-JWT abc");
+        assert_eq!(r2.1, None);
+        assert_eq!(r2.2, None);
+        assert_eq!(r2.3, "Trae SOLO");
+        let r3 = extract_exchange_result(&json!({
+            "access_token": " a ", "refresh_token": "r", "user_id": "u", "Name": "N"
+        }))
+        .unwrap();
+        assert_eq!(
+            r3,
+            (
+                "Cloud-IDE-JWT a".to_string(),
+                Some("r".to_string()),
+                Some("u".to_string()),
+                "N".to_string()
+            )
+        );
+        let r4 = extract_exchange_result(
+            &json!({"Result": {"Token": "t", "userId": "u7", "UserName": "  "}}),
+        )
+        .unwrap();
+        assert_eq!(r4.2.as_deref(), Some("u7"));
+        assert_eq!(r4.3, "u7");
+        let r5 = extract_exchange_result(&json!({"Result": {"Data": {"Token": "deep"}}})).unwrap();
+        assert_eq!(r5.0, "Cloud-IDE-JWT deep");
+        let r6 = extract_exchange_result(&json!({"Result": {"Token": 7, "UserName": "x"}}));
+        assert!(r6.unwrap_err().contains("Trae 响应未包含 Token"));
+        let r7 = extract_exchange_result(&json!({"Result": {"uid": "u", "Token": "t"}})).unwrap();
+        assert_eq!(r7.2, None);
+        assert_eq!(r7.3, "Trae SOLO");
+
+        let model_cases: &[(&str, &str, &str, &str)] = &[
+            (
+                "doubao-seed-evolving",
+                "Doubao-Seed-Evolving",
+                "Doubao-Seed-Evolving__dev",
+                "solo_work_lite",
+            ),
+            (
+                "doubao-seed-2.1-pro",
+                "Doubao-Seed-2.1-Pro",
+                "Doubao-Seed-2.1-Pro__dev",
+                "solo_work_lite",
+            ),
+            (
+                "seed-code-pro-0430",
+                "Doubao-Seed-2.1-Pro",
+                "Doubao-Seed-2.1-Pro__dev",
+                "solo_work_lite",
+            ),
+            (
+                "doubao-seed-2.1-turbo",
+                "Doubao-Seed-2.1-Turbo",
+                "Doubao-Seed-2.1-Turbo__dev",
+                "solo_work_lite",
+            ),
+            (
+                "doubao-seed-code",
+                "Doubao-Seed-Code",
+                "Doubao-Seed-Code__dev",
+                "solo_work_lite",
+            ),
+            (
+                "glm-5.3-flash",
+                "glm-5.3-flash",
+                "glm-5.3-flash__dev",
+                "solo_work_lite",
+            ),
+            (
+                "qwen3.8-flash",
+                "qwen3.8-flash",
+                "qwen3.8-flash__dev",
+                "solo_work_lite",
+            ),
+            ("glm-5.2", "glm-5.2", "glm-5.2__dev", "solo_work_lite"),
+            ("glm-5.3", "glm-5.3", "glm-5.3__dev", "solo_work_lite"),
+            ("glm-5", "glm-5", "glm-5__dev", "solo_work_lite"),
+            (
+                "glm-5-turbo",
+                "glm-5-turbo",
+                "glm-5-turbo__dev",
+                "solo_work_lite",
+            ),
+            (
+                "deepseek-v4.1-flash",
+                "deepseek-v4.1-flash",
+                "deepseek-v4.1-flash__dev",
+                "solo_agent",
+            ),
+            (
+                "deepseek-v4-flash",
+                "DeepSeek-V4-Flash",
+                "deepseek_v4_flash__dev",
+                "solo_work_lite",
+            ),
+            (
+                "deepseek-v4-flash-official",
+                "DeepSeek-V4-Flash-Official",
+                "DeepSeek-V4-Flash-Official__dev",
+                "solo_work_lite",
+            ),
+            (
+                "deepseek-v4-pro",
+                "DeepSeek-V4-Pro",
+                "deepseek_v4_pro__dev",
+                "solo_work_lite",
+            ),
+            (
+                "deepseek-v4-pro-official",
+                "DeepSeek-V4-Pro-Official",
+                "DeepSeek-V4-Pro-Official__dev",
+                "solo_work_lite",
+            ),
+            ("kimi-k2.6", "kimi-k2.6", "kimi-k2.6__dev", "solo_work_lite"),
+            (
+                "kimi-k2.7-code",
+                "kimi-k2.7-code",
+                "kimi-k2.7-code__dev",
+                "solo_work_lite",
+            ),
+            (
+                "kimi-k2.8-preview",
+                "kimi-k2.8-preview",
+                "kimi-k2.8-preview__dev",
+                "solo_work_lite",
+            ),
+            ("kimi-k3", "kimi-k3", "kimi-k3__dev", "solo_work_lite"),
+            (
+                "minimax-m3",
+                "minimax-m3",
+                "minimax-m3__dev",
+                "solo_work_lite",
+            ),
+            ("qwen3.8-max", "qwen3.8", "qwen3.8__dev", "solo_work_lite"),
+            (
+                "qwen-3.7-plus",
+                "qwen-3.7-plus",
+                "qwen-3.7-plus__dev",
+                "solo_work_lite",
+            ),
+            (
+                "trae/DeepSeek-V4-Pro-max",
+                "DeepSeek-V4-Pro",
+                "deepseek_v4_pro__dev",
+                "solo_work_lite",
+            ),
+            (
+                "  glm-5.3-max ",
+                "glm-5.3",
+                "glm-5.3__dev",
+                "solo_work_lite",
+            ),
+            (
+                "  GLM-5.3-MAX ",
+                "GLM-5.3-MAX",
+                "GLM-5.3-MAX__dev",
+                "solo_work_lite",
+            ),
+            (
+                "Unknown-Model",
+                "Unknown-Model",
+                "Unknown-Model__dev",
+                "solo_work_lite",
+            ),
+            ("trae/Foo-max", "Foo", "Foo__dev", "solo_work_lite"),
+            ("", "", "__dev", "solo_work_lite"),
+        ];
+        for (input, want_disp, want_name, want_fn) in model_cases {
+            assert_eq!(
+                trae_model_config(input),
+                (want_disp.to_string(), want_name.to_string(), *want_fn),
+                "{input}"
+            );
+        }
+        assert_eq!(
+            trae_builtin_models(),
+            &[
+                "deepseek-v4-flash",
+                "deepseek-v4.1-flash",
+                "deepseek-v4-pro",
+                "doubao-seed-2.1-pro",
+                "doubao-seed-2.1-turbo",
+                "doubao-seed-code",
+                "glm-5.3",
+                "glm-5.3-flash",
+                "kimi-k2.7-code",
+                "kimi-k3",
+                "minimax-m3",
+                "qwen3.8-max",
+                "qwen3.8-flash",
+            ]
+        );
+    }
+
+    #[test]
+    fn prepare_trae_request_ids_headers_and_sse_decoder_edges() {
+        let cred = DeviceCredential {
+            device_id: "dev123".to_string(),
+            private_key_pem: String::new(),
+            machine_id: "mach456".to_string(),
+            app_version: "0.1.50".to_string(),
+            source_app: "test".to_string(),
+        };
+
+        let body = json!({
+            "model": "trae/DeepSeek-V4-Pro-max",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": false,
+            "max_tokens": 0,
+            "max_completion_tokens": 321,
+            "tools": [{"type": "function", "function": {"name": "get_weather", "description": "d", "parameters": {"type": "object"}}}],
+            "tool_choice": "auto"
+        });
+        let body_before = body.clone();
+        let (headers, out, rev) =
+            prepare_trae_chat_request_ext(&body, "jwt-xyz", "u1", &cred, 0, false, false);
+        assert_eq!(body, body_before, "input must not be mutated");
+        assert!(rev.is_empty());
+        assert_eq!(
+            headers.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+            vec![
+                "content-type",
+                "user-agent",
+                "x-ide-token",
+                "x-app-id",
+                "x-app-version",
+                "x-app-version-code",
+                "x-ide-version",
+                "x-ide-version-code",
+                "x-ide-version-type",
+                "x-device-type",
+                "x-device-id",
+                "x-machine-id",
+                "request-traffic-type",
+                "package-type",
+                "x-lgw-req-sdk-type",
+                "x-lscbd-aid",
+                "x-lscbd-platform",
+                "x-ss-dp",
+                "referer"
+            ]
+        );
+        let hm: std::collections::HashMap<&str, &str> =
+            headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        assert_eq!(hm["content-type"], "application/json");
+        assert_eq!(hm["user-agent"], "TraeClient/TTNet");
+        assert_eq!(hm["x-ide-token"], "jwt-xyz");
+        assert_eq!(hm["x-app-id"], "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8");
+        assert_eq!(hm["x-app-version"], "default");
+        assert_eq!(hm["x-app-version-code"], "20260811");
+        assert_eq!(hm["x-ide-version"], "0.1.50");
+        assert_eq!(hm["x-ide-version-code"], "20260811");
+        assert_eq!(hm["x-ide-version-type"], "stable");
+        assert_eq!(hm["x-device-type"], "windows");
+        assert_eq!(hm["x-device-id"], "dev123");
+        assert_eq!(hm["x-machine-id"], "mach456");
+        assert_eq!(hm["request-traffic-type"], "prod");
+        assert_eq!(hm["package-type"], "stable_cn");
+        assert_eq!(hm["x-lgw-req-sdk-type"], "3");
+        assert_eq!(hm["x-lscbd-aid"], "787976");
+        assert_eq!(hm["x-lscbd-platform"], "windows");
+        assert_eq!(hm["x-ss-dp"], "787976");
+        assert_eq!(hm["referer"], "https://trae-api-cn.mchost.guru/");
+        assert_eq!(headers.len(), 19);
+
+        assert_eq!(out["model"], "DeepSeek-V4-Pro-max");
+        assert_eq!(out["config_name"], "DeepSeek-V4-Pro");
+        assert_eq!(out["model_name"], "deepseek_v4_pro__dev");
+        assert_eq!(out["function"], "solo_work_lite");
+        assert_eq!(out["stream"].as_bool(), Some(true));
+        assert_eq!(out["max_tokens"], 4096);
+        assert_eq!(
+            out["conversation_id"],
+            "42e836a7-7e21-b617-b752-7b60d0a7d254"
+        );
+        assert_eq!(out["user_id"], "u1");
+        assert_eq!(out["session_id"], "53ab46b0-ee88-b9b4-fb5c-b23936ca1b73");
+        assert_eq!(out["device_id"], "dev123");
+        assert_eq!(out["machine_id"], "mach456");
+        assert_eq!(out["project_id"], "88627e72-ee9a-eace-5072-94c140a03eef");
+        assert_eq!(out["workspace_id"], "e04cdd");
+        assert_eq!(out["prompt_max_tokens"], 168000);
+        assert_eq!(out["mode"], "FunctionCall");
+        assert_eq!(out["ide_version"], "0.1.50");
+        assert_eq!(out["ide_version_code"], "20260811");
+        assert_eq!(out["app_id"], "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8");
+        assert_eq!(out["package_type"], "stable_cn");
+        assert_eq!(out["is_max_mode"].as_bool(), Some(true));
+        assert_eq!(
+            out["messages"][0]["content"],
+            json!([{"type": "text", "text": "hi"}])
+        );
+
+        let body2 = json!({
+            "messages": [{"role": "system", "content": "sys"}, {"role": "user", "content": "yo"}],
+            "max_completion_tokens": 321,
+            "session_id": "sess-1",
+            "user": "ignored"
+        });
+        let (_, out2) = prepare_trae_chat_request(&body2, "j", "u1", &cred);
+        assert_eq!(out2["model"], "deepseek-v4-flash");
+        assert_eq!(out2["config_name"], "DeepSeek-V4-Flash");
+        assert_eq!(out2["model_name"], "deepseek_v4_flash__dev");
+        assert_eq!(out2["max_tokens"], 321);
+        assert_eq!(out2["conversation_id"], "sess-1");
+        assert_eq!(out2["session_id"], "b15c7891-a919-e9ab-c089-dfe96d0e09e7");
+        assert_eq!(out2["project_id"], "59504a62-7bc5-4140-f253-d0f70afac9a4");
+        assert!(out2.get("is_max_mode").is_none());
+        assert_eq!(
+            out2["messages"][0]["content"],
+            json!([{"type": "text", "text": "sys"}])
+        );
+
+        let (_, out3) = prepare_trae_chat_request(&json!([1, 2, 3]), "j", "u1", &cred);
+        assert_eq!(out3["model"], "deepseek-v4-flash");
+        assert_eq!(
+            out3["conversation_id"],
+            "62e98d5e-305d-eff6-7018-d28507557968"
+        );
+        assert_eq!(out3["session_id"], "6d19a58c-66a7-d274-3509-2291a6e81670");
+        assert_eq!(out3["project_id"], "fe9134bf-3213-6185-f693-662c6fc1f4bb");
+        assert!(out3.get("messages").is_none());
+        assert_eq!(out3["max_tokens"], 4096);
+
+        let body4 = json!({
+            "model": "deepseek-v4-flash",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "ok", "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]}
+            ],
+            "max_tokens": 7
+        });
+        let (_, out4) = prepare_trae_chat_request(&body4, "j", "u1", &cred);
+        assert_eq!(out4["max_tokens"], 7);
+        assert_eq!(
+            out4["messages"][1]["content"],
+            json!([{"type": "text", "text": "ok"}])
+        );
+        assert!(out4["messages"][1]["tool_calls"][0]
+            .get("function")
+            .is_none());
+        assert_eq!(
+            out4["messages"][1]["tool_calls"][0]["function_call"]["name"],
+            "f"
+        );
+        assert_eq!(
+            out4["messages"][1]["tool_calls"][0]["function_call"]["arguments"],
+            "{}"
+        );
+
+        let dec0 = TraeSseDecoder::new("m1");
+        let full0 = dec0.into_completion_json();
+        assert_eq!(full0["object"], "chat.completion");
+        assert_eq!(full0["model"], "m1");
+        assert_eq!(full0["choices"][0]["message"]["role"], "assistant");
+        assert_eq!(full0["choices"][0]["message"]["content"], "");
+        assert!(full0["choices"][0]["message"]
+            .get("reasoning_content")
+            .is_none());
+        assert!(full0["choices"][0]["message"].get("tool_calls").is_none());
+        assert_eq!(full0["choices"][0]["finish_reason"], "stop");
+        assert!(full0.get("usage").is_none());
+        let id0 = full0["id"].as_str().unwrap();
+        assert!(id0.starts_with("chatcmpl-trae-"));
+        assert_eq!(id0.len(), "chatcmpl-trae-".len() + 16);
+
+        let parse = |s: &str| -> Value {
+            let t = s
+                .strip_prefix("data: ")
+                .unwrap()
+                .strip_suffix("\n\n")
+                .unwrap();
+            serde_json::from_str(t).unwrap()
+        };
+
+        let mut dec = TraeSseDecoder::new("m2");
+        let raw = "event: output\r\ndata: {\"response\":\"A\"}\r\n\r\nevent: thought\ndata: {\"thought\":\"T\",\"reasoning_content\":\"R\"}\n\nevent: token_usage\ndata: {\"prompt_tokens\":3,\"completion_tokens\":4}\n\nevent: weird\ndata: {\"x\":1}\n\nevent: output\ndata: not-json\n\n";
+        let chunks = dec.feed_lines(raw).unwrap();
+        assert_eq!(chunks.len(), 2);
+        let c0 = parse(&chunks[0]);
+        assert_eq!(c0["object"], "chat.completion.chunk");
+        assert_eq!(c0["choices"][0]["index"], 0);
+        assert_eq!(c0["choices"][0]["delta"]["content"], "A");
+        assert!(c0["choices"][0]["delta"].get("reasoning_content").is_none());
+        assert_eq!(c0["choices"][0]["finish_reason"], Value::Null);
+        let c1 = parse(&chunks[1]);
+        assert_eq!(c1["choices"][0]["delta"]["content"], "T");
+        assert_eq!(c1["choices"][0]["delta"]["reasoning_content"], "R");
+        assert!(dec.usage.is_some());
+
+        let tc_chunks = dec
+            .feed_lines(
+                "event: output\ndata: {\"response\":\"\",\"tool_calls\":[{\"index\":1,\"id\":\"call_b\",\"function_call\":{\"name\":\"fb\",\"arguments\":\"{\\\"x\\\":\"}}]}\n\nevent: output\ndata: {\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"function_call\":{\"name\":\"fa\",\"arguments\":\"{}\"}},{\"index\":1,\"function_call\":{\"arguments\":\"1}\"}}]}\n\nevent: done\ndata: {}\n\n",
+            )
+            .unwrap();
+        assert_eq!(tc_chunks.len(), 4);
+        let t0 = parse(&tc_chunks[0]);
+        let t0_tc = &t0["choices"][0]["delta"]["tool_calls"][0];
+        assert_eq!(t0_tc["index"], 1);
+        assert_eq!(t0_tc["id"], "call_b");
+        assert_eq!(t0_tc["function"]["name"], "fb");
+        assert_eq!(t0_tc["function"]["arguments"], "{\"x\":");
+        assert!(t0_tc.get("function_call").is_none());
+        assert!(t0["choices"][0]["delta"].get("content").is_none());
+        let t1 = parse(&tc_chunks[1]);
+        let t1_tcs = t1["choices"][0]["delta"]["tool_calls"].as_array().unwrap();
+        assert_eq!(t1_tcs.len(), 2);
+        assert_eq!(t1_tcs[0]["index"], 0);
+        assert_eq!(t1_tcs[0]["function"]["name"], "fa");
+        assert_eq!(t1_tcs[1]["index"], 1);
+        assert!(t1_tcs[1].get("id").is_none());
+        let t_done = parse(&tc_chunks[2]);
+        assert_eq!(t_done["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(
+            t_done["usage"],
+            json!({"prompt_tokens": 3, "completion_tokens": 4})
+        );
+        assert_eq!(tc_chunks[3], "data: [DONE]\n\n");
+        assert!(dec.finish_if_open().is_none(), "already done");
+        let full = dec.into_completion_json();
+        assert_eq!(full["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(
+            full["usage"],
+            json!({"prompt_tokens": 3, "completion_tokens": 4})
+        );
+        assert_eq!(full["choices"][0]["message"]["content"], "AT");
+        assert_eq!(full["choices"][0]["message"]["reasoning_content"], "R");
+        let ftc = full["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .unwrap();
+        assert_eq!(ftc.len(), 2);
+        assert_eq!(ftc[0]["id"], "call_a");
+        assert_eq!(ftc[0]["function"]["name"], "fa");
+        assert_eq!(ftc[0]["function"]["arguments"], "{}");
+        assert_eq!(ftc[1]["id"], "call_b");
+        assert_eq!(ftc[1]["function"]["name"], "fb");
+        assert_eq!(ftc[1]["function"]["arguments"], "{\"x\":1}");
+        assert_eq!(ftc[1]["type"], "function");
+
+        let mut dec_len = TraeSseDecoder::new("m3");
+        let cs = dec_len
+            .feed_lines("event: done\ndata: {\"finish_reason\":\"length\"}\n\n")
+            .unwrap();
+        assert_eq!(cs.len(), 2);
+        assert_eq!(parse(&cs[0])["choices"][0]["finish_reason"], "length");
+        assert!(parse(&cs[0]).get("usage").is_none());
+        assert_eq!(cs[1], "data: [DONE]\n\n");
+
+        let mut dec_bad = TraeSseDecoder::new("m4");
+        let cs2 = dec_bad
+            .feed_lines("event: turn_completion\ndata: {\"finish_reason\":\"weird\"}\n\n")
+            .unwrap();
+        assert_eq!(parse(&cs2[0])["choices"][0]["finish_reason"], "stop");
+
+        let mut dec_tc = TraeSseDecoder::new("m4b");
+        let cs_tc = dec_tc
+            .feed_lines("event: done\ndata: {\"finish_reason\":\"function_call\"}\n\n")
+            .unwrap();
+        assert_eq!(
+            parse(&cs_tc[0])["choices"][0]["finish_reason"],
+            "function_call"
+        );
+
+        let mut dec_err = TraeSseDecoder::new("m5");
+        assert_eq!(
+            dec_err
+                .feed_lines("event: error\ndata: {\"code\":429,\"message\":\"rate\"}\n\n")
+                .unwrap_err(),
+            (429, "rate".to_string())
+        );
+        assert_eq!(
+            dec_err
+                .feed_lines("event: error\ndata: {}\n\n")
+                .unwrap_err(),
+            (502, "Trae 上游返回错误".to_string())
+        );
+        assert_eq!(
+            dec_err
+                .feed_lines("event: error\ndata: {\"code\":\"500\",\"message\":7}\n\n")
+                .unwrap_err(),
+            (502, "Trae 上游返回错误".to_string())
+        );
+        assert!(dec_err
+            .feed_lines("data: {\"response\":\"x\"}\n\n")
+            .unwrap()
+            .is_empty());
+        assert!(dec_err
+            .feed_lines("event: output\ndata: [1,2]\n\n")
+            .unwrap()
+            .is_empty());
+        assert!(dec_err
+            .feed_lines("event: output\ndata: {\"response\":5,\"tool_calls\":[]}\n\n")
+            .unwrap()
+            .is_empty());
+
+        let mut dec_open = TraeSseDecoder::new("m6");
+        assert_eq!(
+            dec_open
+                .feed_lines("event: output\ndata: {\"response\":\"hi\"}\n\n")
+                .unwrap()
+                .len(),
+            1
+        );
+        let fin = dec_open.finish_if_open().unwrap();
+        assert_eq!(fin.len(), 2);
+        assert_eq!(parse(&fin[0])["choices"][0]["finish_reason"], "stop");
+        assert_eq!(fin[1], "data: [DONE]\n\n");
+        assert!(dec_open.finish_if_open().is_none());
+
+        let mut dec_open_tc = TraeSseDecoder::new("m7");
+        dec_open_tc
+            .feed_lines(
+                "event: output\ndata: {\"tool_calls\":[{\"id\":\"c\",\"function_call\":{\"name\":\"n\",\"arguments\":\"{}\"}}]}\n\n",
+            )
+            .unwrap();
+        let fin2 = dec_open_tc.finish_if_open().unwrap();
+        assert_eq!(parse(&fin2[0])["choices"][0]["finish_reason"], "tool_calls");
+        let full7 = dec_open_tc.into_completion_json();
+        assert_eq!(
+            full7["choices"][0]["finish_reason"], "stop",
+            "finish_if_open 只发分片，不写入 finish_reason 字段"
+        );
+        assert_eq!(full7["choices"][0]["message"]["content"], Value::Null);
+        let tc7 = full7["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .unwrap();
+        assert_eq!(tc7.len(), 1);
+        assert_eq!(tc7[0]["id"], "c");
+        assert_eq!(tc7[0]["function"]["name"], "n");
+        assert_eq!(tc7[0]["function"]["arguments"], "{}");
+    }
 }
