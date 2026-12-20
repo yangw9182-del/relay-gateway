@@ -64,7 +64,15 @@ impl CapsKind {
         let e = err.to_ascii_lowercase();
         let has = |ns: &[&str]| ns.iter().any(|n| e.contains(n));
         const BAL: &[&str] = &[
-            "balance", "quota", "insufficient", "credit", "余额", "额度", "充值", "预扣费", "欠费",
+            "balance",
+            "quota",
+            "insufficient",
+            "credit",
+            "余额",
+            "额度",
+            "充值",
+            "预扣费",
+            "欠费",
         ];
         const AUT: &[&str] = &[
             "auth",
@@ -168,7 +176,10 @@ impl Caps {
         self.groups.get(gid).map(|e| e.lat).unwrap_or(0.0)
     }
     pub fn is_ok(&self, gid: &str) -> bool {
-        self.groups.get(gid).map(|e| e.kind.is_ok()).unwrap_or(false)
+        self.groups
+            .get(gid)
+            .map(|e| e.kind.is_ok())
+            .unwrap_or(false)
     }
 }
 
@@ -317,5 +328,304 @@ mod tests {
     fn missing_file_is_none() {
         let db = CapsDb::new(std::env::temp_dir().join("caps_none_xyz"));
         assert!(db.for_model("whatever").is_none());
+    }
+
+    // ---- §4.415：caps.rs 三个纯测试直测 CapsKind 六档 penalty/is_ok/is_negative、classify 文本优先与状态码兜底的优先级链，以及 Caps::all_down 样本门槛/unknown 过半边界与缺失组的默认读数 ----
+    #[test]
+    fn caps_kind_penalty_is_ok_is_negative_and_classify_text_edges() {
+        let all = [
+            (CapsKind::Ok, 1.0, true, false),
+            (CapsKind::Quota, 0.55, false, false),
+            (CapsKind::NoModel, 0.40, false, true),
+            (CapsKind::Auth, 0.40, false, true),
+            (CapsKind::Proto, 0.40, false, true),
+            (CapsKind::Unknown, 1.0, false, false),
+        ];
+        for (k, pen, ok, neg) in all {
+            assert_eq!(k.penalty(), pen, "{k:?}");
+            assert_eq!(k.is_ok(), ok, "{k:?}");
+            assert_eq!(k.is_negative(), neg, "{k:?}");
+            assert_eq!(k, k, "{k:?}");
+        }
+        assert_eq!(CapsKind::classify(500, "anything", true), CapsKind::Ok);
+        assert_eq!(CapsKind::classify(0, "", true), CapsKind::Ok);
+        assert_eq!(CapsKind::classify(402, "", false), CapsKind::Quota);
+        assert_eq!(
+            CapsKind::classify(0, "insufficient balance", false),
+            CapsKind::Quota
+        );
+        assert_eq!(
+            CapsKind::classify(500, "QUOTA exceeded", false),
+            CapsKind::Quota
+        );
+        assert_eq!(CapsKind::classify(400, "credit", false), CapsKind::Quota);
+        assert_eq!(CapsKind::classify(500, "余额不足", false), CapsKind::Quota);
+        assert_eq!(CapsKind::classify(500, "额度用完", false), CapsKind::Quota);
+        assert_eq!(CapsKind::classify(500, "请充值", false), CapsKind::Quota);
+        assert_eq!(CapsKind::classify(500, "有预扣费", false), CapsKind::Quota);
+        assert_eq!(CapsKind::classify(500, "已经欠费", false), CapsKind::Quota);
+        assert_eq!(CapsKind::classify(405, "", false), CapsKind::Proto);
+        assert_eq!(
+            CapsKind::classify(500, "Invalid URL host", false),
+            CapsKind::Proto
+        );
+        assert_eq!(
+            CapsKind::classify(500, "missing X-OpenCode-Session", false),
+            CapsKind::Proto
+        );
+        assert_eq!(
+            CapsKind::classify(0, "model does not exist", false),
+            CapsKind::NoModel
+        );
+        assert_eq!(CapsKind::classify(0, "not_found", false), CapsKind::NoModel);
+        assert_eq!(CapsKind::classify(0, "Not Found", false), CapsKind::NoModel);
+        assert_eq!(
+            CapsKind::classify(0, "unsupported", false),
+            CapsKind::NoModel
+        );
+        assert_eq!(
+            CapsKind::classify(0, "no available channel", false),
+            CapsKind::NoModel
+        );
+        assert_eq!(
+            CapsKind::classify(0, "channel busy", false),
+            CapsKind::NoModel
+        );
+        assert_eq!(
+            CapsKind::classify(0, "该模型不支持", false),
+            CapsKind::NoModel
+        );
+        assert_eq!(
+            CapsKind::classify(0, "无可用渠道", false),
+            CapsKind::NoModel
+        );
+        assert_eq!(CapsKind::classify(401, "", false), CapsKind::Auth);
+        assert_eq!(CapsKind::classify(403, "", false), CapsKind::Auth);
+        assert_eq!(CapsKind::classify(0, "Unauthorized", false), CapsKind::Auth);
+        assert_eq!(CapsKind::classify(0, "apikey bad", false), CapsKind::Auth);
+        assert_eq!(
+            CapsKind::classify(0, "api key missing", false),
+            CapsKind::Auth
+        );
+        assert_eq!(CapsKind::classify(0, "令牌失效", false), CapsKind::Auth);
+        assert_eq!(CapsKind::classify(0, "密钥错误", false), CapsKind::Auth);
+        assert_eq!(CapsKind::classify(0, "无权访问", false), CapsKind::Auth);
+        assert_eq!(CapsKind::classify(0, "已过期", false), CapsKind::Auth);
+        assert_eq!(CapsKind::classify(0, "invalid_ap", false), CapsKind::Auth);
+        assert_eq!(CapsKind::classify(404, "", false), CapsKind::NoModel);
+        assert_eq!(CapsKind::classify(400, "", false), CapsKind::Proto);
+        assert_eq!(CapsKind::classify(500, "", false), CapsKind::Unknown);
+        assert_eq!(
+            CapsKind::classify(429, "too many requests", false),
+            CapsKind::Unknown
+        );
+        assert_eq!(CapsKind::classify(0, "timeout", false), CapsKind::Unknown);
+        assert_eq!(CapsKind::classify(0, "", false), CapsKind::Unknown);
+        assert_eq!(
+            CapsKind::classify(400, "unsupported_model", false),
+            CapsKind::NoModel
+        );
+        assert_eq!(
+            CapsKind::classify(400, "model not found", false),
+            CapsKind::NoModel
+        );
+        assert_eq!(
+            CapsKind::classify(401, "model not found", false),
+            CapsKind::NoModel
+        );
+        assert_eq!(
+            CapsKind::classify(404, "unauthorized", false),
+            CapsKind::Auth
+        );
+    }
+
+    #[test]
+    fn classify_precedence_quota_negative_and_case_folding_edges() {
+        assert_eq!(
+            CapsKind::classify(402, "model not found", false),
+            CapsKind::Quota
+        );
+        assert_eq!(
+            CapsKind::classify(402, "invalid url", false),
+            CapsKind::Quota
+        );
+        assert_eq!(
+            CapsKind::classify(500, "invalid url balance", false),
+            CapsKind::Quota
+        );
+        assert_eq!(
+            CapsKind::classify(405, "unauthorized", false),
+            CapsKind::Proto
+        );
+        assert_eq!(
+            CapsKind::classify(405, "模型不存在", false),
+            CapsKind::Proto
+        );
+        assert_eq!(
+            CapsKind::classify(0, "does not exist", false),
+            CapsKind::NoModel
+        );
+        assert_eq!(
+            CapsKind::classify(0, "x-opencode-session unsupported", false),
+            CapsKind::Proto
+        );
+        assert_eq!(
+            CapsKind::classify(0, "model // does not exist", false),
+            CapsKind::NoModel
+        );
+        assert_eq!(CapsKind::classify(0, "APIKEY", false), CapsKind::Auth);
+        assert_eq!(CapsKind::classify(0, "API KEY", false), CapsKind::Auth);
+        assert_eq!(
+            CapsKind::classify(500, "InSuFfIcIeNt QuOtA", false),
+            CapsKind::Quota
+        );
+        assert_eq!(
+            CapsKind::classify(500, "NOT_FOUND", false),
+            CapsKind::NoModel
+        );
+        assert_eq!(
+            CapsKind::classify(500, "UNAUTHORIZED", false),
+            CapsKind::Auth
+        );
+        assert_eq!(
+            CapsKind::classify(403, "model not found", false),
+            CapsKind::NoModel
+        );
+        assert_eq!(
+            CapsKind::classify(403, "unsupported", false),
+            CapsKind::NoModel
+        );
+        assert_eq!(
+            CapsKind::classify(403, "invalid url", false),
+            CapsKind::Proto
+        );
+        assert_eq!(
+            CapsKind::classify(400, "unauthorized", false),
+            CapsKind::Auth
+        );
+        assert_eq!(
+            CapsKind::classify(400, "invalid url", false),
+            CapsKind::Proto
+        );
+        assert_eq!(CapsKind::classify(400, "has quota", false), CapsKind::Quota);
+        assert_eq!(CapsKind::classify(500, "model", false), CapsKind::NoModel);
+        assert_eq!(CapsKind::classify(500, "channel", false), CapsKind::NoModel);
+        assert_eq!(CapsKind::classify(500, "不支持", false), CapsKind::NoModel);
+        assert_eq!(
+            CapsKind::classify(200, "ok but ok false", false),
+            CapsKind::Unknown
+        );
+        assert_eq!(CapsKind::classify(0, "balance ", false), CapsKind::Quota);
+        assert_eq!(CapsKind::classify(0, " quota", false), CapsKind::Quota);
+    }
+
+    #[test]
+    fn caps_all_down_and_group_getters_direct_edges() {
+        fn entry(kind: CapsKind, lat: f64) -> CapsEntry {
+            CapsEntry {
+                kind,
+                lat,
+                code: 0,
+                err: String::new(),
+            }
+        }
+        fn caps(entries: &[(&str, CapsKind, f64)]) -> Caps {
+            let mut c = Caps::default();
+            for (gid, kind, lat) in entries {
+                c.groups.insert((*gid).to_string(), entry(*kind, *lat));
+            }
+            c
+        }
+        let less = caps(&[
+            ("a", CapsKind::NoModel, 1.0),
+            ("b", CapsKind::NoModel, 1.0),
+            ("c", CapsKind::Auth, 1.0),
+            ("d", CapsKind::Proto, 1.0),
+        ]);
+        assert_eq!(less.total(), 4);
+        assert_eq!(less.ok_count(), 0);
+        assert!(!less.all_down());
+
+        let five = caps(&[
+            ("a", CapsKind::NoModel, 1.0),
+            ("b", CapsKind::NoModel, 1.0),
+            ("c", CapsKind::Auth, 1.0),
+            ("d", CapsKind::Proto, 1.0),
+            ("e", CapsKind::Quota, 1.0),
+        ]);
+        assert!(five.all_down());
+        assert_eq!(five.total(), 5);
+
+        let five_unk_3 = caps(&[
+            ("a", CapsKind::Unknown, 1.0),
+            ("b", CapsKind::Unknown, 1.0),
+            ("c", CapsKind::Unknown, 1.0),
+            ("d", CapsKind::NoModel, 1.0),
+            ("e", CapsKind::NoModel, 1.0),
+        ]);
+        assert!(!five_unk_3.all_down());
+        let five_unk_2 = caps(&[
+            ("a", CapsKind::Unknown, 1.0),
+            ("b", CapsKind::Unknown, 1.0),
+            ("c", CapsKind::NoModel, 1.0),
+            ("d", CapsKind::NoModel, 1.0),
+            ("e", CapsKind::NoModel, 1.0),
+        ]);
+        assert!(five_unk_2.all_down());
+
+        let six_unk_3 = caps(&[
+            ("a", CapsKind::Unknown, 1.0),
+            ("b", CapsKind::Unknown, 1.0),
+            ("c", CapsKind::Unknown, 1.0),
+            ("d", CapsKind::NoModel, 1.0),
+            ("e", CapsKind::NoModel, 1.0),
+            ("f", CapsKind::NoModel, 1.0),
+        ]);
+        assert!(six_unk_3.all_down(), "unk/n == 0.5 is not > 0.5");
+        let six_unk_4 = caps(&[
+            ("a", CapsKind::Unknown, 1.0),
+            ("b", CapsKind::Unknown, 1.0),
+            ("c", CapsKind::Unknown, 1.0),
+            ("d", CapsKind::Unknown, 1.0),
+            ("e", CapsKind::NoModel, 1.0),
+            ("f", CapsKind::NoModel, 1.0),
+        ]);
+        assert!(!six_unk_4.all_down());
+
+        let mut with_ok = caps(&[
+            ("a", CapsKind::NoModel, 1.0),
+            ("b", CapsKind::NoModel, 1.0),
+            ("c", CapsKind::NoModel, 1.0),
+            ("d", CapsKind::NoModel, 1.0),
+            ("e", CapsKind::NoModel, 1.0),
+        ]);
+        with_ok.ok_sorted.push("z".to_string());
+        assert_eq!(with_ok.ok_count(), 1);
+        assert!(!with_ok.all_down());
+
+        assert_eq!(with_ok.kind("a"), Some(CapsKind::NoModel));
+        assert_eq!(with_ok.kind("missing"), None);
+        assert_eq!(with_ok.penalty("a"), 0.40);
+        assert_eq!(with_ok.penalty("missing"), 1.0);
+        assert_eq!(with_ok.latency("a"), 1.0);
+        assert_eq!(with_ok.latency("missing"), 0.0);
+        assert!(!with_ok.is_ok("a"));
+        assert!(!with_ok.is_ok("missing"));
+        assert_eq!(with_ok.penalty("e"), 0.40);
+
+        let mut ok_entry = caps(&[("g", CapsKind::Ok, 2.5), ("u", CapsKind::Unknown, 0.0)]);
+        assert_eq!(ok_entry.kind("g"), Some(CapsKind::Ok));
+        assert!(ok_entry.is_ok("g"));
+        assert_eq!(ok_entry.latency("g"), 2.5);
+        assert_eq!(ok_entry.penalty("g"), 1.0);
+        assert_eq!(ok_entry.penalty("u"), 1.0);
+        assert!(!ok_entry.is_ok("u"));
+        assert_eq!(ok_entry.latency("u"), 0.0);
+        assert_eq!(ok_entry.ok_count(), 0);
+        assert!(!ok_entry.all_down());
+        ok_entry.ok_sorted.push("g".to_string());
+        assert_eq!(ok_entry.ok_count(), 1);
+        assert!(ok_entry.is_ok("g"));
+        assert!(!ok_entry.all_down());
     }
 }
