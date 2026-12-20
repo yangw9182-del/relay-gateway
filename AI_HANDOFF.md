@@ -57503,6 +57503,98 @@ if let Some(desc) = d.get("description") {
 3. **上游巡查**：上游 yetone/magpie 的 `farreset` 相关逻辑（pin `7eb2342`）近期无新增规则；本轮未发现需要移植的新上游行为。
 4. **接续候选**：(a) gw-runtime `pace.rs`（gate_ok/gate_wait/note_ok/note_pick/prune_pace）、`bodyhas.rs`（plain 0 直测）、`caps.rs`（classify/load_caps 等 0 直测）；(b) `completions.rs` `ollama_image_type` 直接前缀边角与 `ollama_images`；(c) `gemini.rs` `emit_text`/`emit_thought`/`trim_lead_space` 直测边角；(d) 巡查上游 yetone/magpie 新提交。
 
+### 4.413 pace.rs 三个纯测试：flag/inflight_caps/prune_pace、账号级节流 max/assign/指数退避与 n 饱和、共享池 reserve 槽宽/空闲重置与 gate_ok/gate_wait
+
+#### 4.413.1 本轮范围与依据
+
+`gw-runtime/src/pace.rs`（改前 10600 B / 288 换行 / 0 CR，5 个既有 `#[test]`；生产代码至 L210，`mod tests` 自 L212 起，末 `}` L288）实现账号级节流（`next_ok_at`）与共享池发车槽。既有 5 个测试只走高层顺序断言，下面这些私有辅助与边界的直接调用稀疏或为零：
+
+- **`flag` / `inflight_caps` / `prune_pace`（L88、L191–210）**：`flag` 只认 `Value::Bool`，缺省与数字/字符串/null/对象/数组都是 false；`inflight_caps` 缺省 `(0,0)`，只认 `u64`（`3.5`、`3.0`、`-1`、字符串、null、bool、数组全是 0），账号级封顶 64、组级封顶 4096（`u64::MAX` 也封顶），只给一个键时另一个仍为 0；`prune_pace` 仅在 `len > MAX_ENTRIES`（20000）时清理，保留 `next_ok_ms > now`，等于 `now` 的也清掉，`len == MAX_ENTRIES` 不清任何条目。
+- **账号级节流 `note_pick` / `note_rate` / `note_ok` / `acct_wait`（L95–137）**：`acct_wait` 缺条目为 0，`saturating_sub` 到点后为 0；`note_pick` 取 `max`（更早的 pick 不缩短，已排更晚的不缩短）；`note_rate` 用 `=` 赋值覆盖更晚的 `note_pick` 期限，非池级按 `1.6^(min(n-1,3))` 得 15000 → 24000 → 30000 封顶，池级 429 只 400ms 但仍累加 `n`，`n = u32::MAX` 时 `saturating_add` 不溢出且退避封顶 30000；`note_ok` 清零 `n` 并把下次可发设为 `now + 3000`（可缩短更长退避），会新建条目。
+- **共享池 `reserve` / `gate_wait` / `gate_ok`（L140–188）**：空池第一辆 wait 0，积压 1~3 辆槽宽 80，`n >= 4` 槽宽 300；`wait > 300` 时封顶 300 并立刻放行（`until = now + 300`）；`gate_wait` 的 `saturating_sub` 边界；`gate_ok` 缺条目什么都不做，有条目 `n` 减一、`until = max(until, now + 250)`、`last = now`，`n` 不会下溢；空闲重置 `now - last > 8000` 才清零 `n`，恰好 8000ms 不重置。
+
+本轮**只加 3 个纯测试**锁定这些既有边界（pace.rs 生产代码一行不改），无相关输入逐字节等价旧路径。
+
+#### 4.413.2 规则表
+
+**测试 1：`flag_inflight_caps_and_prune_pace_direct_edges`（L285–405）**
+
+| 输入 | 结果 |
+|---|---|
+| `flag`：空 map、bool true/false、`1`/`0`/`"true"`/null/对象/数组、缺失键 | 仅 bool 值按原值返回，其余与缺失均为 false |
+| `inflight_caps`：空 map；`(1,1)`；`(64,4096)`；`(65,4097)`；`(u64::MAX,u64::MAX)` | `(0,0)` / `(1,1)` / `(64,4096)` / `(64,4096)` / `(64,4096)` |
+| `inflight_caps`：`3.5`、`3.0`、`-1`、`"3"`、null、`true`、`[3]`；仅 `max_group_inflight: 7` | 七类非 u64 均 `(0,0)`；只给组键得 `(0,7)` |
+| `prune_pace`：`len == MAX_ENTRIES`（含 `expired`/`at_now`/`future`）；追加 1 条后 `len == MAX_ENTRIES+1` 在 `now` 清理 | 等于上限时不清（`expired` 仍在）；超限后 `expired`、`at_now` 被清，剩 `future`/`extra` 共 `MAX_ENTRIES-1` |
+| 再补 2 条后 `len == MAX_ENTRIES+1`，在 `now+10` 清理（含 `next_ok_ms == now+10`） | 0 条（等于清理时刻的也清） |
+
+**测试 2：`acct_pace_note_rate_backoff_assign_and_saturating_edges`（L408–488）**
+
+| 场景 | 输出与断言 |
+|---|---|
+| `acct_wait` 缺条目；`note_pick(g,"a",now)` 后在 `now`/`now+1`/`now+2999`/`now+3000`/`now+3099` | 0；3000 / 2999 / 1 / 0 / 0 |
+| `note_pick` 在 `now+1000` 后再在 `now+100` | 从 `now` 看仍是 4000（max 更晚、更早不缩短）；其他 acct/gid 为 0 |
+| `note_rate(g2,"a",now,false)` 连续 5 次 | 15000 / 24000 / 30000 / 30000 / 30000 |
+| `note_ok` 后再 `note_rate`；`note_ok(g2,"a",now+500)` 从 `now`/`now+500` 看；`note_ok` 新键 `fresh` | 3000；成功后回 15000；从 `now` 看 3500、从 `now+500` 看 3000；新键 3000 |
+| `note_pick(g3,"a",now)` 后 `note_rate(g3,"a",now+2000,true)`；从 `now+2000`/`now+2400` 看；再 `note_rate(...,false)` | 先 3000；池级 400 覆盖更晚期；400 / 0；累加 n 后第二档 24000 |
+| 手插 `PaceEntry { next_ok_ms: 0, n: u32::MAX }`：`note_rate`；`note_pick(now+30000+10000)` 后从 `now` 看；`note_ok`；再 `note_rate` | 30000；43000（`ACCT_PACE_MAX_MS + 10_000 + ACCT_PACE_GAP_MS`）；3000；15000 |
+
+**测试 3：`reserve_gate_ok_and_gate_wait_direct_edges`（L491–562）**
+
+| 场景 | 输出与断言 |
+|---|---|
+| 同一组同一时刻连续 `reserve` 6 次与 `gate_wait` | 0 / 80 / 160 / 240 / 300（wait 320 > 300 封顶）/ 300；`gate_wait` 依次 80 / 320 / 300 / 600；别的组 `reserve` 为 0 |
+| `gate_wait` 空组、`reserve` 后在 `now`/`now+79`/`now+80`/`now+5000` | 0 / 80 / 1 / 0 / 0 |
+| `gate_ok` 缺条目（前后）；对 `until=now+600` 的组在 `now`、`now+500` 调 `gate_ok` | 缺条目不变仍 0；`now` 看 600（max 保留更晚）；`now+500` 看 250（`until = now+750`），`now+750` 看 0 |
+| 新组 `reserve` 后 `gate_ok(now)`；再 `gate_ok(now+1000)` | 250；仍 250（`n` 不下溢） |
+| `for _ in 0..4 { reserve(g8k, now) }` 后 `reserve(now+8000)`；`reserve(now+8001)` | 0（恰好 8000 不重置，`n` 已是 5）；299（槽宽 300、until=now+8300） |
+| `for _ in 0..4 { reserve(g_reset, now) }` 后 `reserve` 三次在 `now+8001` | 0 / 80 / 160（空闲超 8000 清零 `n`，槽宽回 80） |
+
+既有 5 个测试不改仍过；gw-runtime 164 → **167 passed**（pace::tests:: 5 → 8）。
+
+#### 4.413.3 契约与逐字节等价范围
+
+- **生产代码零改动**：只在 `mod tests` 末尾（旧末 `}` L281）追加 §4.413 注释（L283）+ 3 个 `#[test]`（L284–562），`pace.rs` L1–281（生产代码 L1–210 与既有 5 个测试）与 v0.2.309 / §4.412 发布态逐字节一致。
+- **只锁定既有行为**：新块不含 `\r`、以 `\n}\n` 结尾、不含 `§4.413`，测试名不存在；首跑暴露的偏差均按既有实现修正测试侧：`reserve` 调用多传了一个组参数、`prune_pace` 二次清理后需补 2 条未来条目才能再次超过上限、`note_ok` 在 `now+500` 后从旧时间点 `now` 看仍是 3500、空闲 8001ms 后 `reserve` 为 299 而不是 298、`note_pick` 饱和后的等待是 `30000 + 10_000 + 3000` 而不是 `30000 + 10_000`。生产代码一行未动。
+- **既有测试不重叠**：5 个既有测试只在 `note_rate_backs_off_then_resets_on_ok` 等高层断言里用范围式判断，未直接锁定 `flag` 的 six 类非 bool、`inflight_caps` 全部非 u64 类型与 `u64::MAX` 封顶、`prune_pace` 的 `MAX_ENTRIES`/`MAX_ENTRIES+1` 与 `== now` 清理、`note_rate` 的 `=` 覆盖与池级累加 n、`n=u32::MAX` 饱和，以及 `reserve` 的 320→300 封顶、8000/8001 空闲边界与 `gate_ok` 的 max 语义。
+
+#### 4.413.4 与上游的差异 / 说明
+
+- **`prune_pace` 仅在超限时清理**：`len <= MAX_ENTRIES` 即使有大量过期条目也不清；`== now` 的条目在触发清理时被清掉（`next_ok_ms > now` 才保留）。测试 1 第 4 行固化。
+- **`note_rate` 用 `=` 赋值**：池级 429 的 400ms 会覆盖之前排到更晚的 `note_pick` 期限，且池级 429 同样累加 `n`，随后非池级 429 落在第二档 24000。测试 2 第 5 行固化。
+- **`note_ok` 不清 `prune_pace`**：它直接 `entry().or_default()` 并写 `next_ok_ms = now + 3000`，所以能缩短更长的退避（与 `note_pick` 的 `max` 不同）。测试 2 第 3 行固化。
+- **`reserve` 空闲判定是严格大于**：`now - last > POOL_IDLE_RESET_MS`，恰 8000ms 仍沿用旧 `n`；`wait > POOL_SLOT_MAX_MS` 时返回 300 并把 `until` 设为 `now + 300` 而不是继续累积。测试 3 后两行固化。
+- **未移植**：无新增（本轮纯测试）。
+
+#### 4.413.5 新增测试（3 个，`mod tests` 末尾 L283–562，末 `}` L563）
+
+| 测试（L） | 覆盖 |
+|---|---|
+| `flag_inflight_caps_and_prune_pace_direct_edges`（L285–405） | `flag` bool/六类非 bool/缺失；`inflight_caps` 缺省/封顶 64·4096/七类非 u64/单键；`prune_pace` `MAX_ENTRIES` 与 `MAX_ENTRIES+1`、`next_ok_ms == now` 清理、`now+10` 全清 |
+| `acct_pace_note_rate_backoff_assign_and_saturating_edges`（L408–488） | `acct_wait` 缺省与 saturating；`note_pick` max 双向；`note_rate` 指数退避 15000/24000/30000、`=` 覆盖、池级 400ms 与累加 n、`n=u32::MAX` 饱和；`note_ok` 重置与新建 |
+| `reserve_gate_ok_and_gate_wait_direct_edges`（L491–562） | `reserve` 80ms 槽宽与 320→300 封顶、组隔离；`gate_wait` saturating；`gate_ok` 缺条目/max 250/`n` 不下溢；8000 与 8001 空闲重置边界 |
+
+既有测试全部不改仍过；gw-runtime 164 → **167 passed**（pace::tests:: 5 → 8）。
+
+#### 4.413.6 变更文件、门禁与提交
+
+- `crates/gw-runtime/src/pace.rs`：§4.413 前 10600 B / 288 换行 / 0 CR blob `6261fb2ca2cd378d80876d656b3d391d1ce74663` → **22326 B / 563 换行（split 564 末空串）/ 0 CR**，blob `ba7d7dc4b7d0c0daa7e3a2f059ddfa42e8bfbae2`。
+- 改动：仅 `mod tests` 末尾（§4.413 注释 L283、`#[test]` L284 / fn L285–405 测试 1、`#[test]` L407 / fn L408–488 测试 2、`#[test]` L490 / fn L491–562 测试 3、末 `}` L563）；生产代码 L1–210 与既有 5 个测试至 L281 零改动。
+- 提交：`test(pace): pin flag/inflight_caps/prune_pace, account pace backoff and reserve/gate edges (§4.413)`，父 `c6d92dda57a7b06555861a34a73f07caf5ca8036`（bump 0.2.309），commit `6b103edf0fa55a72606c509e3699876bf738ae71`，tree `ae9891c7ba313e6a48eee7cd328f02b3789a9f80`。
+- 门禁（`CARGO_INCREMENTAL=0`）：`rustfmt --edition 2021 crates/gw-runtime/src/pace.rs` RC=0；`rustfmt --check` RC=0；`cargo test -p gw-runtime pace::tests::` 8 passed；`cargo test -p gw-runtime` **167 passed** RC=0；`cargo check --workspace` RC=0；`cargo clippy -p gw-runtime --all-targets` RC=0（19 条既有 warning，无 pace.rs 新增，唯一 pace.rs 行是既有 L233 `manual_range_contains`）；`cargo test --workspace` RC=0（gw-api 99 / gw-cli 4 / gw-core 34 / relay_gateway 0 / gw-protocol 814 / gw-runtime 167 / Doc-tests 0）。注：首次 workspace 测试因 D 盘满（target 194 GB，0 字节空闲）链接失败 LNK1318 / LLVM no space；`cargo clean` 释放 180.8 GiB 后重跑全过。
+
+#### 4.413.7 行号对照（`pace.rs` §4.413 后：22326 B / 563 换行 / 0 CR）
+
+- 生产（未动）：常量 L37–55；`PaceEntry`/`GateEntry` L57–71；静态 `PACE`/`GATE` L73–74；`with_pace` L76；`with_gate` L82；`prune_pace` L88；`acct_wait` L95；`note_pick` L104；`note_rate` L113；`note_ok` L131；`gate_wait` L140；`reserve` L152；`gate_ok` L180；`flag` L191；`inflight_caps` L198。
+- 测试（未动）：`mod tests` L212 起，既有 5 个测试至 L281。
+- 新增：**§4.413 注释 L283、测试 1 L284–405、测试 2 L407–488、测试 3 L490–562、末 `}` L563**。
+
+#### 4.413.8 已知取舍与接续
+
+1. **纯测试、零生产改动**：3 个测试只锁既有行为，未改生产一行；首跑 5 处测试侧偏差均按既有实现修正（多传参、补尾条目、旧时间点 3500、299 非 298、饱和后期限 43000）。
+2. **易误读行为被固化**：`prune_pace` 仅超 `MAX_ENTRIES` 才清且 `== now` 清；`note_rate` 用 `=` 覆盖且池级 429 累加 `n`；`note_ok` 可缩短更晚期限；`reserve` 空闲判定 `> 8000` 且 `wait > 300` 封顶；`inflight_caps` 只认 `u64` 并分别封顶 64/4096。
+3. **上游巡查**：本轮只做本地纯测试，未做上游 yetone/magpie 新提交巡查；上游没有对应「账号级节流 + 共享池发车槽」的独立移植点可对照。
+4. **接续候选**：(a) gw-runtime `bodyhas.rs`（9527 B / 12 tests，`plain` 0 直接引用）或 `caps.rs`（10292 B / 2 tests，classify/load_caps/all_down 等 0 引用）；(b) `harness_sanitize.rs`（26908 B / 3 tests，多个规则表与映射助手 0 引用）；(c) gw-protocol `completions.rs` `ollama_image_type` 直接前缀边角与 `ollama_images`；(d) `gemini.rs` `emit_text`/`emit_thought`/`trim_lead_space` 细边角；(e) 巡查上游 yetone/magpie 新提交。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
