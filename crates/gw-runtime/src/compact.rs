@@ -466,4 +466,279 @@ mod tests {
         let lead2 = "中".repeat(682);
         assert!(leads(&format!("{lead2}ab"), "b"));
     }
+
+    // ---- §4.411：compact.rs 三个纯测试直测 leads 字节窗口与 ask_in_user_text 的 opens 分支、user_content_is_compact 与 system_text 的 part/嵌套形态，以及 compacting 的 system 消息折叠、非对象/非数组回落与最新 user 缺 content 即停 ----
+    #[test]
+    fn leads_and_ask_in_user_text_direct_boundaries() {
+        assert!(leads("abc", "a"));
+        assert!(leads("abc", "abc"));
+        assert!(leads("abc", ""));
+        assert!(!leads("abc", "abcd"));
+        assert!(!leads("", "x"));
+        let at_edge = format!("{}NEEDLE", "x".repeat(COMPACT_LEAD));
+        assert!(leads(&at_edge, "NEEDLE"));
+        let over1 = format!("{}NEEDLE", "x".repeat(COMPACT_LEAD + 1));
+        assert!(!leads(&over1, "NEEDLE"));
+        // 首次出现超窗时不看后面的第二次出现。
+        let twice = format!("{}NEEDLE_NEEDLE", "x".repeat(COMPACT_LEAD + 1));
+        assert!(!leads(&twice, "NEEDLE"));
+        // 首次出现恰在窗内、第二次在窗外仍算命中首次。
+        let first_ok = format!("NEEDLE{}NEEDLE", "x".repeat(COMPACT_LEAD));
+        assert!(leads(&first_ok, "NEEDLE"));
+        // 字节偏移不是字符偏移：683 个汉字 2049 字节超窗，682 个 2046 字节 + "ab" 时 b 在 2047。
+        let han683 = "中".repeat(683);
+        assert_eq!(han683.len(), 2049);
+        assert!(!leads(&format!("{han683}X"), "X"));
+        let han682 = "中".repeat(682);
+        assert_eq!(han682.len(), 2046);
+        assert!(leads(&format!("{han682}ab"), "b"));
+        assert!(leads(&format!("{han682}a"), "a"));
+        assert!(leads(&format!("{han682}abc"), "c"));
+        assert!(!leads(&format!("{han682}abcd"), "d"));
+        // 首个出现恰在 2047（含多字节前导）算，2048 算，2049 不算。
+        assert!(leads(&format!("{}a", "x".repeat(COMPACT_LEAD + 1)), "x"));
+        assert!(leads(&format!("{}x", "y".repeat(COMPACT_LEAD)), "x"));
+        assert!(!leads(&format!("{}x", "y".repeat(COMPACT_LEAD + 1)), "x"));
+
+        // ask_in_user_text：opens 为空时只看 leads 窗口。
+        for a in COMPACT_ASKS {
+            if a.opens.is_empty() {
+                assert!(ask_in_user_text(a.ask), "{}", a.ask);
+                assert!(
+                    ask_in_user_text(&format!("{}{}", "p".repeat(COMPACT_LEAD), a.ask)),
+                    "{}",
+                    a.ask
+                );
+                assert!(
+                    !ask_in_user_text(&format!("{} {}x", "p".repeat(COMPACT_LEAD + 1), a.ask)),
+                    "{}",
+                    a.ask
+                );
+            }
+        }
+        let minis = COMPACT_ASKS[3];
+        assert!(!minis.opens.is_empty());
+        // opens 分支：trim_start 后以 opens 开头且正文任意位置含 ask（不受 2048 字节限制）。
+        assert!(ask_in_user_text(&format!("{}\n{}", minis.opens, minis.ask)));
+        assert!(!ask_in_user_text(&format!(" \t\n\r {}", minis.opens)));
+        let long_body = format!(
+            "{}\n{}\n{}",
+            minis.opens,
+            "z".repeat(COMPACT_LEAD + 100),
+            minis.ask
+        );
+        assert!(ask_in_user_text(&long_body));
+        // 先 ask 后 opens 不算（opens 必须在开头）。
+        assert!(!ask_in_user_text(&format!(
+            "{}\n{}",
+            minis.ask, minis.opens
+        )));
+        // 只有 opens 没 ask、只有 ask 没 opens 都不算。
+        assert!(!ask_in_user_text(minis.opens));
+        assert!(!ask_in_user_text(minis.ask));
+        // opens 前有任何非空白字符都不算。
+        assert!(!ask_in_user_text(&format!(
+            "hi {}\n{}",
+            minis.opens, minis.ask
+        )));
+        assert!(!ask_in_user_text(""));
+        assert!(!ask_in_user_text("   "));
+        // opens 为空那条若把 ask 放在 2048 窗内任意位置也命中。
+        let claude = COMPACT_ASKS[0];
+        assert!(ask_in_user_text(&format!("前缀 {}", claude.ask)));
+        assert!(!ask_in_user_text(&format!(
+            "{} {}",
+            "q".repeat(COMPACT_LEAD + 1),
+            claude.ask
+        )));
+    }
+
+    #[test]
+    fn user_content_is_compact_and_system_text_direct_edges() {
+        use serde_json::json;
+        let ask = COMPACT_ASKS[0].ask;
+        // 字符串直通。
+        assert!(user_content_is_compact(&json!(ask)));
+        assert!(user_content_is_compact(&json!(format!("前言 {ask}"))));
+        assert!(!user_content_is_compact(&json!("普通问题")));
+        // 非字符串/数组直接假。
+        assert!(!user_content_is_compact(&Value::Null));
+        assert!(!user_content_is_compact(&json!(123)));
+        assert!(!user_content_is_compact(&json!(true)));
+        assert!(!user_content_is_compact(&json!({"text": ask})));
+        // 数组：缺 type 视为 text；type 为 null/数字/非字符串也走默认 text。
+        assert!(user_content_is_compact(&json!([{"text": ask}])));
+        assert!(user_content_is_compact(
+            &json!([{"type": null, "text": ask}])
+        ));
+        assert!(user_content_is_compact(&json!([{"type": 7, "text": ask}])));
+        // 第一个元素不匹配时继续往后看。
+        assert!(user_content_is_compact(&json!([
+            {"type": "image_url", "image_url": {"url": "x"}},
+            {"type": "text", "text": "no"},
+            {"type": "text", "text": ask}
+        ])));
+        // 非 text 类型（tool_result/image/未知）跳过，即便 text 字段里带 ask。
+        assert!(!user_content_is_compact(&json!([
+            {"type": "tool_result", "text": ask, "content": ask},
+            {"type": "image", "text": ask}
+        ])));
+        // text 不是字符串的 part 跳过。
+        assert!(!user_content_is_compact(&json!([
+            {"type": "text", "text": 42},
+            {"type": "text", "text": null},
+            {"type": "text"}
+        ])));
+        // 数组里混入非对象项不 panic。
+        assert!(!user_content_is_compact(&json!([1, "x", null, [ask]])));
+        assert!(user_content_is_compact(
+            &json!([7, {"type": "text", "text": ask}])
+        ));
+        assert!(!user_content_is_compact(&json!([])));
+
+        // system_text：字符串、数组、对象、嵌套数组、非文本项。
+        assert_eq!(system_text(&json!("hello")), "hello\n");
+        assert_eq!(system_text(&json!("")), "\n");
+        assert_eq!(system_text(&json!(null)), "");
+        assert_eq!(system_text(&json!(7)), "");
+        assert_eq!(system_text(&json!("a")), "a\n");
+        assert_eq!(system_text(&json!(["a", "b"])), "a\nb\n");
+        assert_eq!(
+            system_text(&json!([{"type": "text", "text": "t1"}, {"text": "t2"}])),
+            "t1\nt2\n"
+        );
+        assert_eq!(system_text(&json!({"type": "x", "text": "only"})), "only\n");
+        assert_eq!(system_text(&json!({"type": "x", "text": 9})), "");
+        assert_eq!(system_text(&json!({"no_text": "x"})), "");
+        assert_eq!(
+            system_text(&json!(["a", ["b", [{"text": "c"}]], {"text": "d"}, 1, null])),
+            "a\nb\nc\nd\n"
+        );
+        assert_eq!(system_text(&json!(["{not object}"])), "{not object}\n");
+        // 递归数组里的字符串同样每个后面都拼换行。
+        assert_eq!(system_text(&json!([[], ["x"], []])), "x\n");
+        assert_eq!(system_text(&json!([])), "");
+    }
+
+    #[test]
+    fn compacting_system_messages_roles_and_user_fallback_direct_edges() {
+        use serde_json::json;
+        let p = COMPACT_SYSTEMS[2];
+        let ask = COMPACT_ASKS[1].ask;
+        // 非对象全部假。
+        assert!(!compacting(&Value::Null));
+        assert!(!compacting(&json!(true)));
+        assert!(!compacting(&json!("str")));
+        assert!(!compacting(&json!(42)));
+        assert!(!compacting(&json!([])));
+        assert!(!compacting(&json!([{"system": p}])));
+        // 无 messages 字段：只查 system 字段。
+        assert!(compacting(&json!({"system": p})));
+        assert!(compacting(&json!({"system": ["身份", p]})));
+        assert!(!compacting(&json!({"system": "普通"})));
+        assert!(!compacting(&json!({})));
+        // messages 不是数组（字符串/对象/null）：也走同一分支，只查 system。
+        assert!(compacting(&json!({"system": p, "messages": "bad"})));
+        assert!(!compacting(&json!({"messages": "user" })));
+        assert!(!compacting(&json!({"messages": null})));
+        assert!(!compacting(
+            &json!({"messages": {"role": "user", "content": ask}})
+        ));
+        // system 字段非命中，但 role=system 的消息（可多条、可不在开头）折叠后命中。
+        assert!(compacting(&json!({
+            "system": "普通",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "ok"},
+                {"role": "system", "content": p}
+            ]
+        })));
+        assert!(compacting(&json!({
+            "system": ["a", [{"text": "b"}]],
+            "messages": [
+                {"role": "system", "content": [{"type": "text", "text": "c"}, {"text": p}]},
+                {"role": "user", "content": "hi"}
+            ]
+        })));
+        // 拼出来的文本命中位置 > 2048 时不算。
+        assert!(!compacting(&json!({
+            "system": "s".repeat(COMPACT_LEAD),
+            "messages": [
+                {"role": "system", "content": "t"},
+                {"role": "system", "content": format!("{}x", p)}
+            ]
+        })));
+        // role=system 但无 content/非对象消息被跳过不崩溃；后续 user 仍照常查 ask。
+        assert!(compacting(&json!({
+            "messages": [
+                {"role": "system"},
+                7,
+                {"role": "system", "content": null},
+                {"role": "user", "content": ask}
+            ]
+        })));
+        // 查找 role 缺失/非字符串的消息被跳过；最新 user 之前的 system 里带 ask 不算（ask 只看 user）。
+        assert!(!compacting(&json!({
+            "messages": [
+                {"role": "system", "content": ask},
+                {"user": 1},
+                {"role": 9, "content": ask},
+                {"role": "assistant", "content": "ok"}
+            ]
+        })));
+        // 最新 user 无 content：立即返回 false，不看更早的 user。
+        assert!(!compacting(&json!({
+            "messages": [
+                {"role": "user", "content": ask},
+                {"role": "user"}
+            ]
+        })));
+        // 最新 user 的 content 为 null / 数字：false，即便上一条 user 带 ask。
+        assert!(!compacting(&json!({
+            "messages": [
+                {"role": "user", "content": ask},
+                {"role": "user", "content": null}
+            ]
+        })));
+        assert!(!compacting(&json!({
+            "messages": [
+                {"role": "user", "content": ask},
+                {"role": "user", "content": 5}
+            ]
+        })));
+        // 最新 user 是 part 数组：text part 命中算，仅 tool_result 算 false。
+        assert!(compacting(&json!({
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": format!("hi {ask}")}]}
+            ]
+        })));
+        assert!(!compacting(&json!({
+            "messages": [
+                {"role": "user", "content": [{"type": "tool_result", "content": ask}]}
+            ]
+        })));
+        // 最新 user 命中 opens 分支（Minis）在 messages 形状下也生效。
+        let minis = COMPACT_ASKS[3];
+        assert!(compacting(&json!({
+            "messages": [
+                {"role": "assistant", "content": "空闲"},
+                {"role": "user", "content": format!("{}\n{}", minis.opens, minis.ask)}
+            ]
+        })));
+        // 空 messages 数组且 system 未命中：false。
+        assert!(!compacting(&json!({"system": "普通", "messages": []})));
+        // system 数组 + messages 一同折叠：system 字段后追加 role=system 的正文。
+        assert!(compacting(&json!({
+            "system": "x".repeat(COMPACT_LEAD - 1),
+            "messages": [
+                {"role": "system", "content": p}
+            ]
+        })));
+        assert!(!compacting(&json!({
+            "system": "x".repeat(COMPACT_LEAD),
+            "messages": [
+                {"role": "system", "content": p}
+            ]
+        })));
+    }
 }
