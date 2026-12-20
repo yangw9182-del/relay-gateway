@@ -15974,4 +15974,351 @@ mod tests {
             assert_eq!(std_base64_data_url(&url), None, "{url}");
         }
     }
+
+    // ---- §4.406：chat.rs 三个纯测试：unshaped_tool / call_ids_set / call_id_of 直接边角、tool_as_user 直调回退与合并、object_root_in 直调与 append_note 各种 content 形状 ----
+
+    #[test]
+    fn unshaped_tool_call_ids_set_and_call_id_of_direct_edges() {
+        // unshaped_tool：必须对象、无 function 键、type 缺失/null/"function"、顶层 name 非空字符串。
+        for bad in [
+            json!("x"),
+            json!(7),
+            json!(null),
+            json!([{"name": "x"}]),
+            json!({"function": {"name": "x"}, "name": "x"}),
+            json!({"type": "custom", "name": "x"}),
+            json!({"type": 7, "name": "x"}),
+            json!({"type": "function", "name": ""}),
+            json!({"type": "function", "name": 7}),
+            json!({"type": "function"}),
+            json!({"type": null}),
+            json!({"name": null}),
+        ] {
+            assert!(!unshaped_tool(&bad), "{bad}");
+        }
+        for good in [
+            json!({"type": "function", "name": "x"}),
+            json!({"type": null, "name": "x"}),
+            json!({"name": "x"}),
+            json!({"type": "function", "name": "lookup", "inputSchema": {"type": "object"}}),
+        ] {
+            assert!(unshaped_tool(&good), "{good}");
+        }
+        // shape_tools：全部已是 Chat 形状或 tools 非数组时一个字节都不改。
+        for unchanged in [
+            json!({"tools": [{"type": "function", "function": {"name": "ok"}}]}),
+            json!({"tools": [{"type": "custom", "name": "c"}]}),
+            json!({"tools": null}),
+            json!({"tools": "x"}),
+            json!({}),
+        ] {
+            let mut v = unchanged.clone();
+            assert!(!shape_tools(&mut v), "{unchanged}");
+            assert_eq!(v, unchanged);
+        }
+        for bad in [json!(null), json!(7), json!("x"), json!([])] {
+            let mut v = bad.clone();
+            assert!(!shape_tools(&mut v), "{bad}");
+            assert_eq!(v, bad);
+        }
+        // 混合列表：只有形状不合法的被改，input_schema 在三个参数键里优先级最低。
+        let mut mixed = json!({"tools": [
+            {"type": "function", "function": {"name": "ok"}},
+            {"type": "custom", "name": "c"},
+            {"name": "a", "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}}, "strict": true},
+            {"type": "function", "name": "b", "description": "d", "parameters": {"type": "object"}}
+        ]});
+        assert!(shape_tools(&mut mixed));
+        assert_eq!(
+            mixed["tools"][0],
+            json!({"type": "function", "function": {"name": "ok"}})
+        );
+        assert_eq!(mixed["tools"][1], json!({"type": "custom", "name": "c"}));
+        assert_eq!(
+            mixed["tools"][2],
+            json!({"type": "function", "function": {
+                "name": "a",
+                "strict": true,
+                "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}
+            }})
+        );
+        assert_eq!(
+            mixed["tools"][3],
+            json!({"type": "function", "function": {
+                "name": "b",
+                "description": "d",
+                "parameters": {"type": "object"}
+            }})
+        );
+
+        // call_id_of：非字符串 / null / 缺失都当空串。
+        assert_eq!(call_id_of(Some(&json!("x"))), "x");
+        assert_eq!(call_id_of(Some(&json!(""))), "");
+        assert_eq!(call_id_of(Some(&json!(7))), "");
+        assert_eq!(call_id_of(Some(&Value::Null)), "");
+        assert_eq!(call_id_of(None), "");
+
+        // call_ids_set：空列表为真；tool_calls 缺失 / null / 空数组为真；其余畸形都要补。
+        assert!(call_ids_set(&[]));
+        assert!(call_ids_set(&[json!({"role": "user"})]));
+        assert!(call_ids_set(&[json!({"tool_calls": null})]));
+        assert!(call_ids_set(&[json!({"tool_calls": []})]));
+        assert!(call_ids_set(&[
+            json!({"tool_calls": [{"id": "a"}, {"id": "b"}]})
+        ]));
+        for bad in [
+            json!([{"role": "user"}, "not-object"]),
+            json!([{"tool_calls": "x"}]),
+            json!([{"tool_calls": 7}]),
+            json!([{"tool_calls": {}}]),
+            json!([{"tool_calls": ["call"]}]),
+            json!([{"tool_calls": [7]}]),
+            json!([{"tool_calls": [null]}]),
+            json!([{"tool_calls": [{}]}]),
+            json!([{"tool_calls": [{"id": ""}]}]),
+            json!([{"tool_calls": [{"id": 7}]}]),
+            json!([{"tool_calls": [{"id": null}]}]),
+            json!([{"tool_calls": [{"id": "a"}, {"id": ""}]}]),
+        ] {
+            assert!(!call_ids_set(bad.as_array().unwrap()), "{bad}");
+        }
+    }
+
+    #[test]
+    fn tool_as_user_direct_fallback_merge_and_content_text_edges() {
+        // 空 Pairer：直接调用 tool_as_user，普通字符串搬成 user。
+        let mut p = Pairer::default();
+        p.tool_as_user(&json!({"role": "tool", "content": "abc"}));
+        assert_eq!(p.out, vec![json!({"role": "user", "content": "abc"})]);
+
+        // 空白 / 缺失 / 非字符串 content：回退固定说明。
+        for m in [
+            json!({"role": "tool", "content": "   "}),
+            json!({"role": "tool"}),
+            json!({"role": "tool", "content": null}),
+            json!({"role": "tool", "content": 7}),
+            json!({"role": "tool", "content": []}),
+            json!({"role": "tool", "content": [{"type": "image_url", "image_url": {"url": "u"}}]}),
+        ] {
+            let mut p = Pairer::default();
+            p.tool_as_user(&m);
+            assert_eq!(
+                p.out,
+                vec![json!({"role": "user", "content": "Tool result received."})],
+                "{m}"
+            );
+        }
+
+        // content 数组：content_text 只拼非空 text 部件并用换行连接。
+        let mut p = Pairer::default();
+        p.tool_as_user(&json!({"role": "tool", "content": [
+            {"type": "text", "text": "a"},
+            {"type": "text", "text": ""},
+            {"type": "text", "text": "b"},
+            {"type": "image_url", "image_url": {"url": "u"}}
+        ]}));
+        assert_eq!(p.out, vec![json!({"role": "user", "content": "a\nb"})]);
+
+        // 上一条是字符串 content 的 user：合并成一条，空行分隔；空串也是字符串照样合并。
+        let mut p = Pairer {
+            out: vec![json!({"role": "user", "content": "was"})],
+            ..Pairer::default()
+        };
+        p.tool_as_user(&json!({"role": "tool", "content": "now"}));
+        assert_eq!(
+            p.out,
+            vec![json!({"role": "user", "content": "was\n\nnow"})]
+        );
+        let mut p = Pairer {
+            out: vec![json!({"role": "user", "content": ""})],
+            ..Pairer::default()
+        };
+        p.tool_as_user(&json!({"role": "tool", "content": "now"}));
+        assert_eq!(p.out, vec![json!({"role": "user", "content": "\n\nnow"})]);
+
+        // 上一条 user 的 content 不是字符串：不合并，另起一条 user。
+        let mut p = Pairer {
+            out: vec![json!({"role": "user", "content": [{"type": "text", "text": "hi"}]})],
+            ..Pairer::default()
+        };
+        p.tool_as_user(&json!({"role": "tool", "content": "now"}));
+        assert_eq!(p.out.len(), 2, "{:?}", p.out);
+        assert_eq!(
+            p.out[0],
+            json!({"role": "user", "content": [{"type": "text", "text": "hi"}]})
+        );
+        assert_eq!(p.out[1], json!({"role": "user", "content": "now"}));
+
+        // 上一条是 assistant 的字符串 content：role 不是 user，不合并。
+        let mut p = Pairer {
+            out: vec![json!({"role": "assistant", "content": "x"})],
+            ..Pairer::default()
+        };
+        p.tool_as_user(&json!({"role": "tool", "content": "now"}));
+        assert_eq!(p.out.len(), 2, "{:?}", p.out);
+        assert_eq!(p.out[1], json!({"role": "user", "content": "now"}));
+
+        // 上一条 user 缺 content：content 不是字符串，不合并。
+        let mut p = Pairer {
+            out: vec![json!({"role": "user"})],
+            ..Pairer::default()
+        };
+        p.tool_as_user(&json!({"role": "tool", "content": "now"}));
+        assert_eq!(p.out.len(), 2, "{:?}", p.out);
+
+        // content_text 直测：空 text 被跳过，非 text 部件只要有 text 字符串也收（不看 type）。
+        assert_eq!(content_text(None), "");
+        assert_eq!(content_text(Some(&json!(""))), "");
+        assert_eq!(
+            content_text(Some(&json!([{"text": "a"}, {"text": ""}, {"text": "b"}]))),
+            "a\nb"
+        );
+        assert_eq!(content_text(Some(&json!([{"text": 7}, {}]))), "");
+    }
+
+    #[test]
+    fn object_root_in_and_append_note_direct_edges() {
+        // object_root_in：已是 object 且无 union 时直接返回 false 且一个字节不动。
+        let orig =
+            json!({"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]});
+        let root = Map::new();
+        let mut map = orig.as_object().unwrap().clone();
+        assert!(!object_root_in(&root, &mut map, 0));
+        assert_eq!(Value::Object(map), orig);
+
+        // 非对象根无 union 带 properties：折成 object，required 空则删掉。
+        let mut ps = json!({"type": "string", "properties": {"k": {"type": "integer"}}});
+        let mut map = ps.as_object().unwrap().clone();
+        assert!(object_root_in(&Map::new(), &mut map, 0));
+        ps = Value::Object(map);
+        assert_eq!(
+            ps,
+            json!({"type": "object", "properties": {"k": {"type": "integer"}}})
+        );
+
+        // allOf：合并属性（已有不覆盖）与 required，然后删掉 allOf 键。
+        let root = json!({"$defs": {"d": {"type": "object", "properties": {"from_def": {"type": "boolean"}}, "required": ["from_def"]}}});
+        let root_map = root.as_object().unwrap();
+        let mut map = json!({
+            "properties": {"a": {"type": "string"}},
+            "required": ["a"],
+            "allOf": [
+                {"properties": {"a": {"type": "integer"}, "b": {"type": "number"}}, "required": ["b"]},
+                {"$ref": "#/$defs/d"},
+                "not-an-object"
+            ]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(object_root_in(root_map, &mut map, 0));
+        let got = Value::Object(map);
+        assert!(got.get("allOf").is_none(), "{got}");
+        assert_eq!(got["type"], json!("object"));
+        assert_eq!(got["properties"]["a"], json!({"type": "string"}));
+        assert_eq!(got["properties"]["b"], json!({"type": "number"}));
+        assert_eq!(got["properties"]["from_def"], json!({"type": "boolean"}));
+        assert_eq!(got["required"], json!(["a", "b", "from_def"]));
+
+        // anyOf：只留 type object 或有 properties 的分支；同名属性不同 schema 汇成 anyOf，相同去重；
+        // 所有分支都要求的字段进 common，非字符串 required 原样并列去重。
+        let mut map = json!({
+            "anyOf": [
+                {"type": "string"},
+                {"properties": {"x": {"type": "string"}, "shared": {"type": "integer"}}, "required": ["x", "shared"]},
+                {"type": "object", "properties": {"x": {"type": "number"}, "shared": {"type": "integer"}}, "required": ["x"]},
+                {"$ref": "#/$defs/missing"}
+            ]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(object_root_in(&Map::new(), &mut map, 0));
+        let got = Value::Object(map);
+        assert!(got.get("anyOf").is_none(), "{got}");
+        assert_eq!(got["type"], json!("object"));
+        assert_eq!(
+            got["properties"]["x"],
+            json!({"anyOf": [{"type": "string"}, {"type": "number"}]})
+        );
+        assert_eq!(got["properties"]["shared"], json!({"type": "integer"}));
+        assert_eq!(got["required"], json!(["x"]));
+
+        // 嵌套 union 分支在 depth < 8 时递归折平；分支自己全是空壳时被丢掉。
+        let mut map = json!({
+            "oneOf": [
+                {"oneOf": [
+                    {"properties": {"deep": {"type": "string"}}}
+                ]},
+                {"type": "string"}
+            ]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(object_root_in(&Map::new(), &mut map, 0));
+        let got = Value::Object(map);
+        assert_eq!(got["properties"]["deep"], json!({"type": "string"}));
+        assert!(got.get("required").is_none(), "{got}");
+
+        // depth 到 8 时不再递归：内层 union 保持原样，但外层仍折成 object。
+        let mut map = json!({
+            "oneOf": [
+                {"oneOf": [{"properties": {"deep": {"type": "string"}}}]},
+                {"properties": {"other": {"type": "boolean"}}}
+            ]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(object_root_in(&Map::new(), &mut map, 8));
+        let got = Value::Object(map);
+        assert_eq!(got["type"], json!("object"));
+        assert!(got.get("oneOf").is_none(), "{got}");
+        assert_eq!(got["properties"]["other"], json!({"type": "boolean"}));
+        // depth 8 的内层分支没被折成 object 也没 properties，被整体丢掉。
+        assert!(got["properties"].get("deep").is_none(), "{got}");
+
+        // append_note：字符串空则直接替换、非空空行追加。空 note 也按同一规则走。
+        let mut m = json!({"role": "system", "content": ""});
+        assert!(append_note(&mut m, "note"));
+        assert_eq!(m["content"], json!("note"));
+        let mut m = json!({"role": "system", "content": "hi"});
+        assert!(append_note(&mut m, "note"));
+        assert_eq!(m["content"], json!("hi\n\nnote"));
+        let mut m = json!({"role": "system", "content": "hi"});
+        assert!(append_note(&mut m, ""));
+        assert_eq!(m["content"], json!("hi\n\n"));
+        let mut m = json!({"role": "system", "content": ""});
+        assert!(append_note(&mut m, ""));
+        assert_eq!(m["content"], json!(""));
+
+        // 数组 content：追加一个 text 部件（前缀空行）；原部件顺序不变。
+        let mut m = json!({"role": "system", "content": [{"type": "text", "text": "a"}]});
+        assert!(append_note(&mut m, "note"));
+        assert_eq!(
+            m["content"],
+            json!([{"type": "text", "text": "a"}, {"type": "text", "text": "\n\nnote"}])
+        );
+        let mut m = json!({"role": "system", "content": []});
+        assert!(append_note(&mut m, "note"));
+        assert_eq!(m["content"], json!([{"type": "text", "text": "\n\nnote"}]));
+
+        // null content 直接放说明。
+        let mut m = json!({"role": "system", "content": null});
+        assert!(append_note(&mut m, "note"));
+        assert_eq!(m["content"], json!("note"));
+
+        // 缺失 content 或形状不认识：返回 false，消息一个字节不动。
+        for orig in [
+            json!({"role": "system"}),
+            json!({"role": "system", "content": 7}),
+            json!({"role": "system", "content": true}),
+            json!({"role": "system", "content": {"type": "text", "text": "a"}}),
+        ] {
+            let mut m = orig.clone();
+            assert!(!append_note(&mut m, "note"), "{orig}");
+            assert_eq!(m, orig);
+        }
+    }
 }
