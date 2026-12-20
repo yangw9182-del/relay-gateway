@@ -451,4 +451,305 @@ mod tests {
         body.push('}');
         assert_eq!(std_base64_body(body.as_bytes()), None);
     }
+
+    // ---- §4.407：base64fix 三个纯测试：base64_class / std_base64 / data_url_fix / is_inline_object 直测；apply / skip_ws / scan_string 的区间校验与转义；walk 的结构/深度/内联与 data URL 编辑边界 ----
+
+    #[test]
+    fn base64_class_std_base64_and_data_url_fix_direct_edges() {
+        for b in 0u8..=255 {
+            let want = if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=') {
+                1
+            } else if matches!(b, b'-' | b'_') {
+                2
+            } else {
+                0
+            };
+            assert_eq!(base64_class(b), want, "{b}");
+        }
+        assert_eq!(std_base64("++8").as_deref(), Some("++8="));
+        assert_eq!(std_base64("--8").as_deref(), Some("++8="));
+        assert_eq!(std_base64("--8=").as_deref(), Some("++8="));
+        assert_eq!(std_base64("abc").as_deref(), Some("abc="));
+        assert_eq!(std_base64("YQ").as_deref(), Some("YQ=="));
+        assert_eq!(std_base64("").as_deref(), None);
+        assert_eq!(std_base64("++8=").as_deref(), None);
+        assert_eq!(std_base64("+/8-_w").as_deref(), None);
+        assert_eq!(std_base64("--8+").as_deref(), None);
+        assert_eq!(std_base64("-").as_deref(), None);
+        assert_eq!(std_base64("--8!!!").as_deref(), None);
+        let padded = std_base64("----").expect("url-safe 4 字符可解");
+        assert!(!padded.contains('-'));
+        assert!(!padded.contains('_'));
+        assert_eq!(padded.len(), 4);
+
+        let inner = "data:image/png;base64,--8";
+        assert_eq!(
+            data_url_fix(Some(&b"url"[..]), inner),
+            Some((22, "++8=".to_string()))
+        );
+        assert_eq!(
+            data_url_fix(Some(&b"image_url"[..]), inner),
+            Some((22, "++8=".to_string()))
+        );
+        assert_eq!(&inner[22..], "--8");
+        for key in [
+            None,
+            Some(&b"data"[..]),
+            Some(&b"src"[..]),
+            Some(&b"URL"[..]),
+        ] {
+            assert_eq!(data_url_fix(key, inner), None, "{key:?}");
+        }
+        assert_eq!(
+            data_url_fix(Some(&b"url"[..]), "data:image/png;base64,"),
+            None
+        );
+        assert_eq!(data_url_fix(Some(&b"url"[..]), "https://x/--8"), None);
+        assert_eq!(data_url_fix(Some(&b"url"[..]), "data:image/png,--8"), None);
+        assert_eq!(
+            data_url_fix(Some(&b"url"[..]), "data:image/png;base64,--8+"),
+            None
+        );
+        assert_eq!(
+            data_url_fix(Some(&b"url"[..]), "DATA:image/png;base64,--8"),
+            None
+        );
+
+        for p in [
+            Some(&b"source"[..]),
+            Some(&b"inlineData"[..]),
+            Some(&b"inline_data"[..]),
+        ] {
+            assert!(is_inline_object(p), "{p:?}");
+        }
+        for p in [
+            None,
+            Some(&b"meta"[..]),
+            Some(&b""[..]),
+            Some(&b"Source"[..]),
+            Some(&b"inline_DATA"[..]),
+        ] {
+            assert!(!is_inline_object(p), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn apply_skip_ws_and_scan_string_direct_edges() {
+        assert_eq!(apply(b"abc", &[]), Some(b"abc".to_vec()));
+        let one = [Edit {
+            at: 1,
+            end: 2,
+            with: "XY".to_string(),
+        }];
+        assert_eq!(apply(b"abc", &one), Some(b"aXYc".to_vec()));
+        let two = [
+            Edit {
+                at: 0,
+                end: 1,
+                with: "Z".to_string(),
+            },
+            Edit {
+                at: 1,
+                end: 3,
+                with: "Q".to_string(),
+            },
+        ];
+        assert_eq!(apply(b"abc", &two), Some(b"ZQ".to_vec()));
+        let beyond = [Edit {
+            at: 0,
+            end: 4,
+            with: "Q".to_string(),
+        }];
+        assert_eq!(apply(b"abc", &beyond), None);
+        let empty_range = [Edit {
+            at: 2,
+            end: 2,
+            with: "Q".to_string(),
+        }];
+        assert_eq!(apply(b"abc", &empty_range), None);
+        let reversed = [Edit {
+            at: 2,
+            end: 1,
+            with: "Q".to_string(),
+        }];
+        assert_eq!(apply(b"abc", &reversed), None);
+        let overlap = [
+            Edit {
+                at: 0,
+                end: 2,
+                with: "Z".to_string(),
+            },
+            Edit {
+                at: 1,
+                end: 3,
+                with: "Q".to_string(),
+            },
+        ];
+        assert_eq!(apply(b"abc", &overlap), None);
+        let after_end = [Edit {
+            at: 3,
+            end: 4,
+            with: "Q".to_string(),
+        }];
+        assert_eq!(apply(b"abc", &after_end), None);
+
+        assert_eq!(skip_ws(b" \t\n\rx", 0), 4);
+        assert_eq!(skip_ws(b" \t\n\rx", 4), 4);
+        assert_eq!(skip_ws(b"", 0), 0);
+        assert_eq!(skip_ws(b" \t\n\r", 0), 4);
+        assert_eq!(skip_ws(b"a \tb", 1), 3);
+        assert_eq!(skip_ws(b"\x0bx", 0), 0);
+        assert_eq!(skip_ws(b"x  ", 0), 0);
+
+        assert_eq!(scan_string(br#""abc""#, 0), Some(5));
+        assert_eq!(scan_string(br#""""#, 0), Some(2));
+        assert_eq!(scan_string(br#"x"abc" tail"#, 1), Some(6));
+        assert_eq!(scan_string(br#""a\"b""#, 0), Some(6));
+        assert_eq!(scan_string(br#""a\\""#, 0), Some(5));
+        assert_eq!(scan_string(br#""abc"#, 0), None);
+        assert_eq!(scan_string(b"abc", 0), None);
+        assert_eq!(scan_string(b"\"", 0), None);
+        assert_eq!(scan_string(br#""\"#, 0), None);
+        assert_eq!(scan_string(b"", 0), None);
+    }
+
+    #[test]
+    fn walk_direct_structure_depth_data_and_data_url_edits_edges() {
+        let mut edits: Vec<Edit> = Vec::new();
+        assert_eq!(walk(b"  123 ,", 0, None, None, 0, &mut edits), Some(5));
+        assert!(edits.is_empty());
+        assert_eq!(walk(b"true", 0, None, None, 0, &mut edits), Some(4));
+        assert_eq!(walk(b"null]", 0, None, None, 0, &mut edits), Some(4));
+        assert_eq!(walk(b"  -1.5}", 0, None, None, 0, &mut edits), Some(6));
+        assert_eq!(walk(b",", 0, None, None, 0, &mut edits), None);
+        assert_eq!(walk(b"}", 0, None, None, 0, &mut edits), None);
+        assert_eq!(
+            walk(b"  \"hi\" rest", 0, Some(&b"meta"[..]), None, 0, &mut edits),
+            Some(6)
+        );
+        assert_eq!(walk(b"{}", 0, None, None, 0, &mut edits), Some(2));
+        assert_eq!(walk(b"{ }", 0, None, None, 0, &mut edits), Some(3));
+        assert_eq!(walk(b"[ ]", 0, None, None, 0, &mut edits), Some(3));
+        assert_eq!(walk(br#"{"a":1}"#, 0, None, None, 0, &mut edits), Some(7));
+        assert_eq!(walk(b"[1, 2]", 0, None, None, 0, &mut edits), Some(6));
+        assert_eq!(walk(br#"{"a" 1}"#, 0, None, None, 0, &mut edits), None);
+        assert_eq!(
+            walk(br#"{"a":1 "b":2}"#, 0, None, None, 0, &mut edits),
+            None
+        );
+        assert_eq!(walk(br#"{"a":1"#, 0, None, None, 0, &mut edits), None);
+        assert_eq!(walk(br#"{"a":1]"#, 0, None, None, 0, &mut edits), None);
+        assert_eq!(walk(br#"{"a":}"#, 0, None, None, 0, &mut edits), None);
+        assert_eq!(walk(b"[1 2]", 0, None, None, 0, &mut edits), None);
+        assert_eq!(walk(b"[1,2", 0, None, None, 0, &mut edits), None);
+        assert_eq!(walk(br#"{"a":"#, 0, None, None, 0, &mut edits), None);
+        let raw = b"{\"a\":\"\xff\"}";
+        assert_eq!(walk(raw, 0, None, None, 0, &mut edits), Some(raw.len()));
+        assert!(edits.is_empty());
+
+        let meta = br#"{"meta":{"data":"--8"}}"#;
+        assert_eq!(walk(meta, 0, None, None, 0, &mut edits), Some(meta.len()));
+        let top_data = br#"{"data":"--8"}"#;
+        assert_eq!(
+            walk(top_data, 0, None, None, 0, &mut edits),
+            Some(top_data.len())
+        );
+        assert!(edits.is_empty());
+
+        let cases: [(&str, &[u8], usize); 3] = [
+            ("source", br#"{"source":{"data":"--8"}}"#, 25),
+            ("inlineData", br#"{"inlineData":{"data":"--8"}}"#, 29),
+            ("inline_data", br#"{"inline_data":{"data":"--8"}}"#, 30),
+        ];
+        for (parent, body, len) in cases {
+            edits.clear();
+            assert_eq!(
+                walk(body, 0, None, None, 0, &mut edits),
+                Some(len),
+                "{parent}"
+            );
+            assert_eq!(body.len(), len, "{parent}");
+            assert_eq!(edits.len(), 1, "{parent}");
+            assert_eq!(&body[edits[0].at..edits[0].end], b"--8", "{parent}");
+            assert_eq!(edits[0].with, "++8=", "{parent}");
+        }
+
+        edits.clear();
+        assert_eq!(
+            walk(
+                b"\"--8\"",
+                0,
+                Some(&b"data"[..]),
+                Some(&b"inline_data"[..]),
+                0,
+                &mut edits
+            ),
+            Some(5)
+        );
+        assert_eq!(edits.len(), 1);
+        assert_eq!(
+            (edits[0].at, edits[0].end, edits[0].with.as_str()),
+            (1, 4, "++8=")
+        );
+        edits.clear();
+        assert_eq!(
+            walk(
+                b"\"--8\"",
+                0,
+                Some(&b"data"[..]),
+                Some(&b"meta"[..]),
+                0,
+                &mut edits
+            ),
+            Some(5)
+        );
+        assert!(edits.is_empty());
+
+        edits.clear();
+        let url = br#"{"url":"data:image/png;base64,--8"}"#;
+        assert_eq!(walk(url, 0, None, None, 0, &mut edits), Some(url.len()));
+        assert_eq!(edits.len(), 1);
+        assert_eq!(&url[edits[0].at..edits[0].end], b"--8");
+        assert_eq!(edits[0].with, "++8=");
+        edits.clear();
+        let image = br#"{"x":[{"image_url":"data:a;base64,--8"}]}"#;
+        assert_eq!(walk(image, 0, None, None, 0, &mut edits), Some(image.len()));
+        assert_eq!(edits.len(), 1);
+        assert_eq!(&image[edits[0].at..edits[0].end], b"--8");
+        assert_eq!(edits[0].with, "++8=");
+        edits.clear();
+        let text_url = br#"{"text":"data:image/png;base64,--8"}"#;
+        assert_eq!(
+            walk(text_url, 0, None, None, 0, &mut edits),
+            Some(text_url.len())
+        );
+        assert!(edits.is_empty());
+
+        edits.clear();
+        assert_eq!(
+            walk(
+                b"\"--8\"",
+                0,
+                Some(&b"data"[..]),
+                Some(&b"source"[..]),
+                MAX_DEPTH,
+                &mut edits
+            ),
+            Some(5)
+        );
+        assert_eq!(edits.len(), 1);
+        edits.clear();
+        assert_eq!(
+            walk(
+                b"\"--8\"",
+                0,
+                Some(&b"data"[..]),
+                Some(&b"source"[..]),
+                MAX_DEPTH + 1,
+                &mut edits
+            ),
+            None
+        );
+        assert!(edits.is_empty());
+    }
 }
