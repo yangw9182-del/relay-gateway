@@ -156,12 +156,7 @@ fn pick_str(v: &Value, keys: &[&str]) -> Option<String> {
     match v {
         Value::Object(m) => {
             for want in keys {
-                if let Some(s) = m
-                    .get(*want)
-                    .and_then(|x| x.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
+                if let Some(s) = m.get(*want).and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
                     return Some(s.to_string());
                 }
             }
@@ -182,11 +177,7 @@ pub async fn start_workbuddy_oauth(
     http: &reqwest::Client,
     region: WorkBuddyRegion,
 ) -> Result<(String, String), String> {
-    let url = format!(
-        "{}/v2/plugin/auth/state?platform={}",
-        region.api_base(),
-        region.platform()
-    );
+    let url = format!("{}/v2/plugin/auth/state?platform={}", region.api_base(), region.platform());
     let resp = http
         .post(&url)
         .header("content-type", "application/json")
@@ -202,13 +193,8 @@ pub async fn start_workbuddy_oauth(
         .map_err(|e| format!("WorkBuddy auth/state 响应解析失败 ({status}): {e}"))?;
     let data = v.get("data").unwrap_or(&v);
     let state = pick_str(data, &["state"]).ok_or_else(|| format!("缺少 state: {v}"))?;
-    let auth_url = pick_str(data, &["authUrl", "url", "loginUrl"]).unwrap_or_else(|| {
-        format!(
-            "{}/login?state={state}&platform={}",
-            region.origin(),
-            region.platform()
-        )
-    });
+    let auth_url = pick_str(data, &["authUrl", "url", "loginUrl"])
+        .unwrap_or_else(|| format!("{}/login?state={state}&platform={}", region.origin(), region.platform()));
     Ok((state, auth_url))
 }
 
@@ -228,10 +214,7 @@ pub async fn poll_workbuddy_oauth_once(
     if !resp.status().is_success() {
         return Ok(None);
     }
-    let v: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("解析 token 失败: {e}"))?;
+    let v: Value = resp.json().await.map_err(|e| format!("解析 token 失败: {e}"))?;
     let data = v.get("data").unwrap_or(&v);
     let Some(at) = pick_str(data, &["accessToken", "access_token", "token"]) else {
         return Ok(None);
@@ -245,10 +228,7 @@ pub async fn poll_workbuddy_oauth_once(
         .unwrap_or_else(|| "WorkBuddy OAuth".into());
 
     // 补充查询 account 昵称/企业域
-    let acc_url = format!(
-        "{}/v2/plugin/login/account?state={state}",
-        region.api_base()
-    );
+    let acc_url = format!("{}/v2/plugin/login/account?state={state}", region.api_base());
     if let Ok(r) = http
         .get(&acc_url)
         .header("authorization", format!("Bearer {at}"))
@@ -347,12 +327,7 @@ pub fn prepare_wb_chat_body_ext(
     rename_tools: bool,
 ) -> (Value, crate::harness_sanitize::ToolAliasReverse) {
     let mut out = openai_body.clone();
-    let rev = crate::harness_sanitize::sanitize_openai_payload(
-        &mut out,
-        account_seed,
-        aggressive,
-        rename_tools,
-    );
+    let rev = crate::harness_sanitize::sanitize_openai_payload(&mut out, account_seed, aggressive, rename_tools);
     let is_max = out
         .get("model")
         .and_then(Value::as_str)
@@ -361,11 +336,7 @@ pub fn prepare_wb_chat_body_ext(
         crate::harness_sanitize::trim_context_window(&mut out, 480_000);
     }
     if let Some(obj) = out.as_object_mut() {
-        if let Some(m) = obj
-            .get("model")
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-        {
+        if let Some(m) = obj.get("model").and_then(|v| v.as_str()).map(str::to_string) {
             let clean = m
                 .trim()
                 .strip_prefix("wb-intl/")
@@ -403,8 +374,7 @@ pub fn aggregate_openai_sse(raw_sse: &str, model_hint: &str) -> Value {
     let mut reasoning = String::new();
     let mut finish_reason = String::from("stop");
     let mut usage: Option<Value> = None;
-    let mut tool_calls: std::collections::BTreeMap<usize, Value> =
-        std::collections::BTreeMap::new();
+    let mut tool_calls: std::collections::BTreeMap<usize, Value> = std::collections::BTreeMap::new();
 
     for line in raw_sse.lines() {
         let l = line.trim();
@@ -417,18 +387,10 @@ pub fn aggregate_openai_sse(raw_sse: &str, model_hint: &str) -> Value {
         let Ok(v) = serde_json::from_str::<Value>(data) else {
             continue;
         };
-        if let Some(s) = v
-            .get("id")
-            .and_then(|x| x.as_str())
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(s) = v.get("id").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
             id = s.to_string();
         }
-        if let Some(s) = v
-            .get("model")
-            .and_then(|x| x.as_str())
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(s) = v.get("model").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
             model = s.to_string();
         }
         if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
@@ -437,11 +399,7 @@ pub fn aggregate_openai_sse(raw_sse: &str, model_hint: &str) -> Value {
         let Some(choice) = v.pointer("/choices/0") else {
             continue;
         };
-        if let Some(fr) = choice
-            .get("finish_reason")
-            .and_then(|x| x.as_str())
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(fr) = choice.get("finish_reason").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
             finish_reason = fr.to_string();
         }
         let delta = choice.get("delta").unwrap_or(&Value::Null);
@@ -453,10 +411,7 @@ pub fn aggregate_openai_sse(raw_sse: &str, model_hint: &str) -> Value {
         }
         if let Some(Value::Array(tcs)) = delta.get("tool_calls") {
             for (fallback_i, tc) in tcs.iter().enumerate() {
-                let idx = tc
-                    .get("index")
-                    .and_then(|x| x.as_u64())
-                    .unwrap_or(fallback_i as u64) as usize;
+                let idx = tc.get("index").and_then(|x| x.as_u64()).unwrap_or(fallback_i as u64) as usize;
                 let entry = tool_calls.entry(idx).or_insert_with(|| {
                     json!({
                         "id": "",
@@ -464,18 +419,10 @@ pub fn aggregate_openai_sse(raw_sse: &str, model_hint: &str) -> Value {
                         "function": {"name": "", "arguments": ""}
                     })
                 });
-                if let Some(tid) = tc
-                    .get("id")
-                    .and_then(|x| x.as_str())
-                    .filter(|s| !s.is_empty())
-                {
+                if let Some(tid) = tc.get("id").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
                     entry["id"] = json!(tid);
                 }
-                if let Some(name) = tc
-                    .pointer("/function/name")
-                    .and_then(|x| x.as_str())
-                    .filter(|s| !s.is_empty())
-                {
+                if let Some(name) = tc.pointer("/function/name").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
                     entry["function"]["name"] = json!(name);
                 }
                 if let Some(args) = tc.pointer("/function/arguments").and_then(|x| x.as_str()) {
@@ -522,17 +469,10 @@ mod tests {
 
     #[test]
     fn three_iron_headers_omit_refresh_token_and_fill_absent_markers() {
-        let headers =
-            build_wb_chat_headers(WorkBuddyRegion::Cn, "tok_abc", None, Some("ent_1"), None);
-        assert!(headers
-            .iter()
-            .any(|(k, v)| *k == "x-no-user-id" && v == "1"));
-        assert!(headers
-            .iter()
-            .any(|(k, v)| *k == "x-enterprise-id" && v == "ent_1"));
-        assert!(headers
-            .iter()
-            .any(|(k, v)| *k == "x-no-department-info" && v == "1"));
+        let headers = build_wb_chat_headers(WorkBuddyRegion::Cn, "tok_abc", None, Some("ent_1"), None);
+        assert!(headers.iter().any(|(k, v)| *k == "x-no-user-id" && v == "1"));
+        assert!(headers.iter().any(|(k, v)| *k == "x-enterprise-id" && v == "ent_1"));
+        assert!(headers.iter().any(|(k, v)| *k == "x-no-department-info" && v == "1"));
         assert!(!headers.iter().any(|(k, _)| k.contains("refresh")));
     }
 
