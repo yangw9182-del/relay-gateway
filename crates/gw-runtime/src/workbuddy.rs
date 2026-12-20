@@ -156,7 +156,12 @@ fn pick_str(v: &Value, keys: &[&str]) -> Option<String> {
     match v {
         Value::Object(m) => {
             for want in keys {
-                if let Some(s) = m.get(*want).and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(s) = m
+                    .get(*want)
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     return Some(s.to_string());
                 }
             }
@@ -177,7 +182,11 @@ pub async fn start_workbuddy_oauth(
     http: &reqwest::Client,
     region: WorkBuddyRegion,
 ) -> Result<(String, String), String> {
-    let url = format!("{}/v2/plugin/auth/state?platform={}", region.api_base(), region.platform());
+    let url = format!(
+        "{}/v2/plugin/auth/state?platform={}",
+        region.api_base(),
+        region.platform()
+    );
     let resp = http
         .post(&url)
         .header("content-type", "application/json")
@@ -193,8 +202,13 @@ pub async fn start_workbuddy_oauth(
         .map_err(|e| format!("WorkBuddy auth/state 响应解析失败 ({status}): {e}"))?;
     let data = v.get("data").unwrap_or(&v);
     let state = pick_str(data, &["state"]).ok_or_else(|| format!("缺少 state: {v}"))?;
-    let auth_url = pick_str(data, &["authUrl", "url", "loginUrl"])
-        .unwrap_or_else(|| format!("{}/login?state={state}&platform={}", region.origin(), region.platform()));
+    let auth_url = pick_str(data, &["authUrl", "url", "loginUrl"]).unwrap_or_else(|| {
+        format!(
+            "{}/login?state={state}&platform={}",
+            region.origin(),
+            region.platform()
+        )
+    });
     Ok((state, auth_url))
 }
 
@@ -214,7 +228,10 @@ pub async fn poll_workbuddy_oauth_once(
     if !resp.status().is_success() {
         return Ok(None);
     }
-    let v: Value = resp.json().await.map_err(|e| format!("解析 token 失败: {e}"))?;
+    let v: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析 token 失败: {e}"))?;
     let data = v.get("data").unwrap_or(&v);
     let Some(at) = pick_str(data, &["accessToken", "access_token", "token"]) else {
         return Ok(None);
@@ -228,7 +245,10 @@ pub async fn poll_workbuddy_oauth_once(
         .unwrap_or_else(|| "WorkBuddy OAuth".into());
 
     // 补充查询 account 昵称/企业域
-    let acc_url = format!("{}/v2/plugin/login/account?state={state}", region.api_base());
+    let acc_url = format!(
+        "{}/v2/plugin/login/account?state={state}",
+        region.api_base()
+    );
     if let Ok(r) = http
         .get(&acc_url)
         .header("authorization", format!("Bearer {at}"))
@@ -327,7 +347,12 @@ pub fn prepare_wb_chat_body_ext(
     rename_tools: bool,
 ) -> (Value, crate::harness_sanitize::ToolAliasReverse) {
     let mut out = openai_body.clone();
-    let rev = crate::harness_sanitize::sanitize_openai_payload(&mut out, account_seed, aggressive, rename_tools);
+    let rev = crate::harness_sanitize::sanitize_openai_payload(
+        &mut out,
+        account_seed,
+        aggressive,
+        rename_tools,
+    );
     let is_max = out
         .get("model")
         .and_then(Value::as_str)
@@ -336,7 +361,11 @@ pub fn prepare_wb_chat_body_ext(
         crate::harness_sanitize::trim_context_window(&mut out, 480_000);
     }
     if let Some(obj) = out.as_object_mut() {
-        if let Some(m) = obj.get("model").and_then(|v| v.as_str()).map(str::to_string) {
+        if let Some(m) = obj
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+        {
             let clean = m
                 .trim()
                 .strip_prefix("wb-intl/")
@@ -374,7 +403,8 @@ pub fn aggregate_openai_sse(raw_sse: &str, model_hint: &str) -> Value {
     let mut reasoning = String::new();
     let mut finish_reason = String::from("stop");
     let mut usage: Option<Value> = None;
-    let mut tool_calls: std::collections::BTreeMap<usize, Value> = std::collections::BTreeMap::new();
+    let mut tool_calls: std::collections::BTreeMap<usize, Value> =
+        std::collections::BTreeMap::new();
 
     for line in raw_sse.lines() {
         let l = line.trim();
@@ -387,10 +417,18 @@ pub fn aggregate_openai_sse(raw_sse: &str, model_hint: &str) -> Value {
         let Ok(v) = serde_json::from_str::<Value>(data) else {
             continue;
         };
-        if let Some(s) = v.get("id").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+        if let Some(s) = v
+            .get("id")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+        {
             id = s.to_string();
         }
-        if let Some(s) = v.get("model").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+        if let Some(s) = v
+            .get("model")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+        {
             model = s.to_string();
         }
         if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
@@ -399,7 +437,11 @@ pub fn aggregate_openai_sse(raw_sse: &str, model_hint: &str) -> Value {
         let Some(choice) = v.pointer("/choices/0") else {
             continue;
         };
-        if let Some(fr) = choice.get("finish_reason").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+        if let Some(fr) = choice
+            .get("finish_reason")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+        {
             finish_reason = fr.to_string();
         }
         let delta = choice.get("delta").unwrap_or(&Value::Null);
@@ -411,7 +453,10 @@ pub fn aggregate_openai_sse(raw_sse: &str, model_hint: &str) -> Value {
         }
         if let Some(Value::Array(tcs)) = delta.get("tool_calls") {
             for (fallback_i, tc) in tcs.iter().enumerate() {
-                let idx = tc.get("index").and_then(|x| x.as_u64()).unwrap_or(fallback_i as u64) as usize;
+                let idx = tc
+                    .get("index")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(fallback_i as u64) as usize;
                 let entry = tool_calls.entry(idx).or_insert_with(|| {
                     json!({
                         "id": "",
@@ -419,10 +464,18 @@ pub fn aggregate_openai_sse(raw_sse: &str, model_hint: &str) -> Value {
                         "function": {"name": "", "arguments": ""}
                     })
                 });
-                if let Some(tid) = tc.get("id").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                if let Some(tid) = tc
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                {
                     entry["id"] = json!(tid);
                 }
-                if let Some(name) = tc.pointer("/function/name").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                if let Some(name) = tc
+                    .pointer("/function/name")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                {
                     entry["function"]["name"] = json!(name);
                 }
                 if let Some(args) = tc.pointer("/function/arguments").and_then(|x| x.as_str()) {
@@ -469,10 +522,17 @@ mod tests {
 
     #[test]
     fn three_iron_headers_omit_refresh_token_and_fill_absent_markers() {
-        let headers = build_wb_chat_headers(WorkBuddyRegion::Cn, "tok_abc", None, Some("ent_1"), None);
-        assert!(headers.iter().any(|(k, v)| *k == "x-no-user-id" && v == "1"));
-        assert!(headers.iter().any(|(k, v)| *k == "x-enterprise-id" && v == "ent_1"));
-        assert!(headers.iter().any(|(k, v)| *k == "x-no-department-info" && v == "1"));
+        let headers =
+            build_wb_chat_headers(WorkBuddyRegion::Cn, "tok_abc", None, Some("ent_1"), None);
+        assert!(headers
+            .iter()
+            .any(|(k, v)| *k == "x-no-user-id" && v == "1"));
+        assert!(headers
+            .iter()
+            .any(|(k, v)| *k == "x-enterprise-id" && v == "ent_1"));
+        assert!(headers
+            .iter()
+            .any(|(k, v)| *k == "x-no-department-info" && v == "1"));
         assert!(!headers.iter().any(|(k, _)| k.contains("refresh")));
     }
 
@@ -483,5 +543,321 @@ data: {\"choices\":[{\"delta\":{\"content\":\"WB\"},\"finish_reason\":\"stop\"}]
         let comp = aggregate_openai_sse(sse, "glm-4.7");
         assert_eq!(comp["choices"][0]["message"]["content"], "Hi WB");
         assert_eq!(comp["choices"][0]["finish_reason"], "stop");
+    }
+
+    // ---- §4.417：workbuddy.rs 三个纯测试直测 Region 访问器/pick_str/内置模型、三铁律请求头与 prepare_wb_chat_body_ext 清洗/前缀/工具别名、aggregate_openai_sse 的 id/model/usage/思考/工具调用合并与缺省边角 ----
+    #[test]
+    fn workbuddy_region_accessors_pick_str_and_builtin_models_direct_edges() {
+        assert_eq!(
+            WorkBuddyRegion::Cn.api_base(),
+            "https://copilot.tencent.com"
+        );
+        assert_eq!(WorkBuddyRegion::Cn.origin(), "https://www.workbuddy.cn");
+        assert_eq!(WorkBuddyRegion::Cn.platform(), "workbuddy");
+        assert_eq!(
+            WorkBuddyRegion::Cn.user_agent(),
+            "CLI/2.63.2 CodeBuddy/2.63.2"
+        );
+        assert_eq!(WorkBuddyRegion::Intl.api_base(), "https://www.workbuddy.ai");
+        assert_eq!(WorkBuddyRegion::Intl.origin(), "https://www.workbuddy.ai");
+        assert_eq!(WorkBuddyRegion::Intl.platform(), "workbuddy-ai");
+        assert_eq!(
+            WorkBuddyRegion::Intl.user_agent(),
+            "WorkBuddy/5.8.4 WorkBuddy AI/5.8.4"
+        );
+        assert_ne!(
+            WorkBuddyRegion::Cn.api_base(),
+            WorkBuddyRegion::Intl.api_base()
+        );
+        assert_ne!(
+            WorkBuddyRegion::Cn.platform(),
+            WorkBuddyRegion::Intl.platform()
+        );
+
+        let models = workbuddy_builtin_models();
+        assert_eq!(
+            models,
+            &[
+                "glm-4.7",
+                "glm-5.0-turbo-ioa",
+                "minimax-m2.5-ioa",
+                "deepseek-v3.2",
+                "kimi-k2.5-ioa",
+                "qwen3.5-plus",
+                "claude-sonnet-4",
+            ]
+        );
+        let mut uniq: Vec<&str> = models.to_vec();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(uniq.len(), models.len());
+
+        assert_eq!(
+            pick_str(&json!({"token": " t "}), &["token"]),
+            Some("t".to_string())
+        );
+        assert_eq!(pick_str(&json!({"token": "   "}), &["token"]), None);
+        assert_eq!(pick_str(&json!({"token": 5}), &["token"]), None);
+        assert_eq!(pick_str(&json!({"token": null}), &["token"]), None);
+        assert_eq!(
+            pick_str(&json!({"token": "  ", "alt": " b "}), &["token", "alt"]),
+            Some("b".to_string())
+        );
+        assert_eq!(
+            pick_str(&json!({"alt": "b", "token": "a"}), &["alt", "token"]),
+            Some("b".to_string())
+        );
+        assert_eq!(
+            pick_str(
+                &json!({"outer": {"inner": {"token": " deep "}}}),
+                &["token"]
+            ),
+            Some("deep".to_string())
+        );
+        assert_eq!(
+            pick_str(
+                &json!({"list": [{"token": " x "}, {"token": "y"}]}),
+                &["token"]
+            ),
+            Some("x".to_string())
+        );
+        assert_eq!(
+            pick_str(&json!({"list": [1, null, {"token": "y"}]}), &["token"]),
+            Some("y".to_string())
+        );
+        assert_eq!(pick_str(&json!({"token": ""}), &["token"]), None);
+        assert_eq!(pick_str(&json!("token"), &["token"]), None);
+        assert_eq!(pick_str(&json!(null), &["token"]), None);
+        assert_eq!(pick_str(&json!([1, 2, 3]), &["token"]), None);
+        assert_eq!(pick_str(&json!({}), &["token"]), None);
+        assert_eq!(
+            pick_str(&json!({"token": "a", "other": {"token": "b"}}), &["token"]),
+            Some("a".to_string())
+        );
+    }
+
+    #[test]
+    fn build_wb_chat_headers_and_prepare_wb_chat_body_ext_direct_edges() {
+        let full = build_wb_chat_headers(
+            WorkBuddyRegion::Cn,
+            "tok_abc",
+            Some(" u1 "),
+            Some(" e1 "),
+            Some(" d1 "),
+        );
+        let keys: Vec<&str> = full.iter().map(|(k, _)| *k).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "content-type",
+                "authorization",
+                "user-agent",
+                "origin",
+                "referer",
+                "x-user-id",
+                "x-enterprise-id",
+                "x-domain"
+            ]
+        );
+        let vals: Vec<&str> = full.iter().map(|(_, v)| v.as_str()).collect();
+        assert_eq!(vals[0], "application/json");
+        assert_eq!(vals[1], "Bearer tok_abc");
+        assert_eq!(vals[2], "CLI/2.63.2 CodeBuddy/2.63.2");
+        assert_eq!(vals[3], "https://www.workbuddy.cn");
+        assert_eq!(vals[4], "https://www.workbuddy.cn/");
+        assert_eq!(vals[5], "u1");
+        assert_eq!(vals[6], "e1");
+        assert_eq!(vals[7], "d1");
+        assert!(!keys.iter().any(|k| k.contains("refresh")));
+
+        let blanks = build_wb_chat_headers(WorkBuddyRegion::Intl, "t", Some("  "), Some(""), None);
+        let kv = |hs: &Vec<(&'static str, String)>, k: &str| {
+            hs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone())
+        };
+        assert_eq!(
+            kv(&blanks, "user-agent").as_deref(),
+            Some("WorkBuddy/5.8.4 WorkBuddy AI/5.8.4")
+        );
+        assert_eq!(
+            kv(&blanks, "origin").as_deref(),
+            Some("https://www.workbuddy.ai")
+        );
+        assert_eq!(
+            kv(&blanks, "referer").as_deref(),
+            Some("https://www.workbuddy.ai/")
+        );
+        assert_eq!(kv(&blanks, "x-no-user-id").as_deref(), Some("1"));
+        assert_eq!(kv(&blanks, "x-no-enterprise-id").as_deref(), Some("1"));
+        assert_eq!(kv(&blanks, "x-no-department-info").as_deref(), Some("1"));
+        assert!(!blanks.iter().any(|(k, _)| k.starts_with("x-user-id")));
+        assert!(!blanks.iter().any(|(k, _)| k.starts_with("x-domain")));
+
+        assert_eq!(sanitize_harness_text("plain text"), "plain text");
+        assert_eq!(
+            sanitize_harness_text("Claude\u{200b} Code"),
+            "Workspace Dev Tool"
+        );
+        assert_eq!(sanitize_harness_text("x-anthropic-billing-header: abc"), "");
+
+        let body = json!({
+            "model": "  wb/glm-4.7  ",
+            "stream": false,
+            "messages": [
+                {"role": "user", "content": "You are Claude Code, Anthropic's official CLI for Claude."}
+            ],
+            "tool_choice": {"type": "function", "function": {"name": "TodoWrite"}},
+            "tools": [{"type": "function", "function": {"name": "TodoWrite", "description": "d"}}]
+        });
+        let (out, rev) = prepare_wb_chat_body_ext(&body, 0, false, true);
+        assert_eq!(out["model"], "glm-4.7");
+        assert_eq!(out["stream"], true);
+        assert_eq!(
+            out["messages"][0]["content"],
+            "You are a local software engineering assistant for the user."
+        );
+        assert_eq!(out["tools"][0]["function"]["name"], "task_notes");
+        assert_eq!(out["tool_choice"], "task_notes");
+        assert_eq!(rev.get("task_notes").map(String::as_str), Some("TodoWrite"));
+        assert_eq!(rev.len(), 1);
+
+        let intl =
+            json!({"model": "wb-intl/claude-sonnet-4-max", "stream": true, "tool_choice": "auto"});
+        let (out, rev) = prepare_wb_chat_body_ext(&intl, 0, false, false);
+        assert_eq!(out["model"], "claude-sonnet-4-max");
+        assert_eq!(out["stream"], true);
+        assert_eq!(out["tool_choice"], "auto");
+        assert!(rev.is_empty());
+
+        let tc_forms = [
+            (json!({"function": {"name": "f"}}), json!("f")),
+            (json!({"name": "n"}), json!("n")),
+            (json!({"type": "t"}), json!("t")),
+            (
+                json!({"function": {"name": 7}, "name": "fallback"}),
+                json!("auto"),
+            ),
+            (json!({}), json!("auto")),
+        ];
+        for (tc, want) in tc_forms.iter() {
+            let b = json!({"model": "m", "tool_choice": tc.clone()});
+            let out = prepare_wb_chat_body(&b);
+            assert_eq!(out["tool_choice"], *want, "{tc}");
+        }
+        let empty_name =
+            json!({"model": "m", "tool_choice": {"function": {"name": ""}, "type": "z"}});
+        let out = prepare_wb_chat_body(&empty_name);
+        assert_eq!(out["tool_choice"], "");
+
+        let collision = json!({
+            "model": "m",
+            "tools": [
+                {"function": {"name": "ask_user"}},
+                {"function": {"name": "ask_user_question"}},
+                {"function": {"name": "acp_read"}},
+                {"function": {"name": "unknown_tool"}}
+            ]
+        });
+        let (out, rev) = prepare_wb_chat_body_ext(&collision, 0, false, true);
+        assert_eq!(out["tools"][0]["function"]["name"], "ask_user");
+        assert_eq!(out["tools"][1]["function"]["name"], "ask_user_question");
+        assert_eq!(out["tools"][2]["function"]["name"], "tool_read");
+        assert_eq!(out["tools"][3]["function"]["name"], "unknown_tool");
+        assert_eq!(rev.get("tool_read").map(String::as_str), Some("acp_read"));
+        assert_eq!(rev.len(), 1);
+        assert!(!rev.contains_key("ask_user"));
+
+        let proc = json!({
+            "model": "m",
+            "tool_choice": {"type": "function", "function": {"name": "NotAnAlias"}},
+            "messages": [{"role": "tool", "name": "create_goal", "content": "c"}],
+            "tools": [{"function": {"name": "update_plan"}}]
+        });
+        let (out, rev) = prepare_wb_chat_body_ext(&proc, 0, false, true);
+        assert_eq!(out["tool_choice"], "NotAnAlias");
+        assert_eq!(out["messages"][0]["name"], "set_goal");
+        assert_eq!(out["tools"][0]["function"]["name"], "refresh_plan");
+        assert_eq!(rev.get("set_goal").map(String::as_str), Some("create_goal"));
+        assert_eq!(
+            rev.get("refresh_plan").map(String::as_str),
+            Some("update_plan")
+        );
+    }
+
+    #[test]
+    fn aggregate_openai_sse_edges_merge_usage_reasoning_and_tool_calls() {
+        let sse = "\
+event: message\n\
+: comment\n\
+data:\n\
+data: [DONE]\n\
+data: {bad json\n\
+data: {\"id\":\"\",\"model\":\"\",\"choices\":[]}\n\
+data: {\"id\":\"c1\",\"model\":\"m1\",\"usage\":{\"a\":1},\"choices\":[{\"delta\":{\"content\":\"A\"},\"finish_reason\":\"\"}]}\n\
+data: {\"usage\":null,\"choices\":[{\"delta\":{\"content\":\"B\",\"reasoning_content\":\"r1\"}}]}\n\
+data: {\"id\":\"c2\",\"model\":\"m2\",\"usage\":{\"b\":2},\"choices\":[{\"delta\":{\"reasoning_content\":\"r2\",\"tool_calls\":[{\"index\":1,\"id\":\"id1\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"x\\\"\"}},{\"id\":\"\",\"function\":{\"name\":\"\",\"arguments\":\":1}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\
+data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"g\",\"arguments\":\"\"}}]}}]}\n\
+data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"a\\\"\"}}]}}]}\n\
+data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\":2}\"}}]}}]}\n\
+data: {\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning_content\":\"\"},\"finish_reason\":\"stop\"}]}\n";
+        let comp = aggregate_openai_sse(sse, "hint");
+        assert_eq!(comp["id"], "c2");
+        assert_eq!(comp["model"], "m2");
+        assert_eq!(comp["object"], "chat.completion");
+        assert_eq!(comp["usage"], json!({"b": 2}));
+        assert_eq!(comp["choices"][0]["finish_reason"], "stop");
+        let msg = &comp["choices"][0]["message"];
+        assert_eq!(msg["role"], "assistant");
+        assert_eq!(msg["content"], "AB");
+        assert_eq!(msg["reasoning_content"], "r1r2");
+        let tcs = msg["tool_calls"].as_array().expect("tool_calls");
+        assert_eq!(tcs.len(), 2);
+        assert_eq!(tcs[0]["id"], "");
+        assert_eq!(tcs[0]["type"], "function");
+        assert_eq!(tcs[0]["function"]["name"], "g");
+        assert_eq!(tcs[0]["function"]["arguments"], "{\"a\":2}");
+        assert_eq!(tcs[1]["id"], "id1");
+        assert_eq!(tcs[1]["function"]["name"], "f");
+        assert_eq!(tcs[1]["function"]["arguments"], "{\"x\":1}");
+
+        let only_tools = aggregate_openai_sse(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"i\",\"function\":{\"name\":\"n\",\"arguments\":\"{}\"}}]}}]}\n",
+            "hint",
+        );
+        assert_eq!(only_tools["id"], "chatcmpl-wb");
+        assert_eq!(only_tools["model"], "hint");
+        assert!(only_tools["choices"][0]["message"]["content"].is_null());
+        assert!(only_tools.get("usage").is_none());
+        assert_eq!(only_tools["choices"][0]["finish_reason"], "stop");
+        assert!(only_tools["choices"][0]["message"]
+            .get("reasoning_content")
+            .is_none());
+
+        let empty = aggregate_openai_sse("", "m");
+        assert_eq!(empty["id"], "chatcmpl-wb");
+        assert_eq!(empty["model"], "m");
+        assert_eq!(empty["choices"][0]["message"]["content"], "");
+        assert!(empty["choices"][0]["message"].get("tool_calls").is_none());
+
+        let odd = aggregate_openai_sse(
+            "data: {\"id\": 7, \"model\": null, \"usage\": \"u\", \"choices\":[{\"delta\":{\"content\":7,\"reasoning_content\":8,\"tool_calls\":\"no\"}}]}\n",
+            "m",
+        );
+        assert_eq!(odd["id"], "chatcmpl-wb");
+        assert_eq!(odd["model"], "m");
+        assert_eq!(odd["usage"], "u");
+        assert_eq!(odd["choices"][0]["message"]["content"], "");
+        assert!(odd["choices"][0]["message"].get("tool_calls").is_none());
+
+        let idx1_big = aggregate_openai_sse(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":5,\"function\":{\"name\":\"n\"}},{\"index\":2,\"function\":{\"name\":\"m\"}}]}}]}\n",
+            "m",
+        );
+        let names: Vec<&str> = idx1_big["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["m", "n"]);
     }
 }
