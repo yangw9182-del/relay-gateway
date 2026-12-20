@@ -140,4 +140,204 @@ mod tests {
         assert!(mgr.list_sessions().is_empty());
         assert!(mgr.run_prompt_blocking("claude", "hi", None, "http://127.0.0.1:8788", "").is_err());
     }
+
+    // ---- §4.426：cli_bridge.rs 三个纯测试：默认关闭/set_enabled 会话表与 Serde 边角、关闭态 run_prompt_blocking 全工具拒绝、启用态不支持工具守卫与会话表保留 ----
+    fn summary(
+        id: &str,
+        tool: &str,
+        workdir: &str,
+        created: u64,
+        preview: &str,
+        running: bool,
+    ) -> CliSessionSummary {
+        CliSessionSummary {
+            id: id.to_string(),
+            tool: tool.to_string(),
+            workdir: workdir.to_string(),
+            created_at: created,
+            last_output_preview: preview.to_string(),
+            running,
+        }
+    }
+
+    #[test]
+    fn cli_bridge_disabled_state_toggle_and_summary_serde_edges() {
+        let mgr = CliBridgeManager::new_disabled();
+        assert!(!mgr.is_enabled());
+        assert!(mgr.list_sessions().is_empty());
+        assert!(mgr.sessions.lock().is_none());
+
+        mgr.set_enabled(true);
+        assert!(mgr.is_enabled());
+        assert!(mgr.list_sessions().is_empty());
+        assert!(mgr.sessions.lock().is_some());
+
+        {
+            let mut g = mgr.sessions.lock();
+            let map = g.as_mut().unwrap();
+            map.insert(
+                "a".into(),
+                summary("a", "claude", "/w1", 111, "preview-a", true),
+            );
+            map.insert(
+                "b".into(),
+                summary("b", "codex", ".", 222, "preview-b", false),
+            );
+        }
+        mgr.set_enabled(true);
+        let mut list = mgr.list_sessions();
+        list.sort_by(|x, y| x.id.cmp(&y.id));
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, "a");
+        assert_eq!(list[0].tool, "claude");
+        assert_eq!(list[0].workdir, "/w1");
+        assert_eq!(list[0].created_at, 111);
+        assert_eq!(list[0].last_output_preview, "preview-a");
+        assert!(list[0].running);
+        assert_eq!(list[1].id, "b");
+        assert_eq!(list[1].tool, "codex");
+        assert_eq!(list[1].workdir, ".");
+        assert_eq!(list[1].created_at, 222);
+        assert_eq!(list[1].last_output_preview, "preview-b");
+        assert!(!list[1].running);
+
+        let shared = Arc::clone(&mgr);
+        shared.set_enabled(false);
+        assert!(!mgr.is_enabled());
+        assert!(mgr.sessions.lock().is_none());
+        assert!(mgr.list_sessions().is_empty());
+        shared.set_enabled(true);
+        assert!(mgr.is_enabled());
+        assert!(mgr.list_sessions().is_empty());
+
+        {
+            let mut g = mgr.sessions.lock();
+            let map = g.as_mut().unwrap();
+            for i in 0..33 {
+                let id = format!("s{i:02}");
+                map.insert(id.clone(), summary(&id, "claude", ".", i, "", false));
+            }
+        }
+        assert_eq!(mgr.list_sessions().len(), 33);
+        {
+            let mut g = mgr.sessions.lock();
+            g.as_mut().unwrap().insert(
+                "s00".into(),
+                summary("s00", "codex", "/new", 999, "x", true),
+            );
+        }
+        let s0 = mgr
+            .list_sessions()
+            .into_iter()
+            .find(|s| s.id == "s00")
+            .unwrap();
+        assert_eq!(s0.tool, "codex");
+        assert_eq!(s0.workdir, "/new");
+        assert_eq!(s0.created_at, 999);
+        assert_eq!(s0.last_output_preview, "x");
+        assert!(s0.running);
+
+        let v = serde_json::to_value(summary("id-1", "codex", "D:/w", 42, "hello", true)).unwrap();
+        assert_eq!(
+            v,
+            json!({
+                "id": "id-1",
+                "tool": "codex",
+                "workdir": "D:/w",
+                "created_at": 42,
+                "last_output_preview": "hello",
+                "running": true
+            })
+        );
+        let back: CliSessionSummary = serde_json::from_value(v).unwrap();
+        assert_eq!(back.id, "id-1");
+        assert_eq!(back.tool, "codex");
+        assert_eq!(back.workdir, "D:/w");
+        assert_eq!(back.created_at, 42);
+        assert_eq!(back.last_output_preview, "hello");
+        assert!(back.running);
+        let cloned = back.clone();
+        assert_eq!(cloned.id, back.id);
+        assert!(!format!("{back:?}").is_empty());
+        let missing = serde_json::from_value::<CliSessionSummary>(json!({"id": "x"}));
+        assert!(missing.is_err());
+    }
+
+    #[test]
+    fn cli_bridge_disabled_run_prompt_blocking_rejects_every_tool() {
+        let mgr = CliBridgeManager::new_disabled();
+        let want = "CLI Bridge / TuiDrive 当前未开启，请先启用开关（开启前零内存占用）";
+        for (tool, prompt, wd) in [
+            ("claude", "hi", None),
+            ("codex", "hi", Some(".")),
+            ("bogus", "hi", None),
+            ("", "", None),
+            ("Claude", "x", Some("  ")),
+        ] {
+            let err = mgr
+                .run_prompt_blocking(tool, prompt, wd, "http://127.0.0.1:8788", "key")
+                .unwrap_err();
+            assert_eq!(err, want, "tool={tool}");
+        }
+        assert!(!mgr.is_enabled());
+        assert!(mgr.sessions.lock().is_none());
+        assert!(mgr.list_sessions().is_empty());
+
+        mgr.set_enabled(false);
+        assert!(mgr.sessions.lock().is_none());
+        assert_eq!(
+            mgr.run_prompt_blocking("claude", "p", None, "", "")
+                .unwrap_err(),
+            want
+        );
+    }
+
+    #[test]
+    fn cli_bridge_enabled_unsupported_tool_guard_preserves_sessions() {
+        let mgr = CliBridgeManager::new_disabled();
+        mgr.set_enabled(true);
+        assert!(mgr.is_enabled());
+        assert!(mgr.list_sessions().is_empty());
+        let want = "仅支持 claude / codex CLI";
+        for tool in [
+            "",
+            "bogus",
+            "Claude",
+            "CODEX",
+            " claude",
+            "claude ",
+            "shell",
+            "codex-cli",
+        ] {
+            let err = mgr
+                .run_prompt_blocking(tool, "prompt", Some("/tmp"), "http://127.0.0.1:8788", "k")
+                .unwrap_err();
+            assert_eq!(err, want, "tool={tool:?}");
+        }
+        assert!(mgr.list_sessions().is_empty());
+        assert!(mgr.sessions.lock().as_ref().unwrap().is_empty());
+
+        {
+            let mut g = mgr.sessions.lock();
+            g.as_mut().unwrap().insert(
+                "keep".into(),
+                summary("keep", "claude", "/w", 7, "p", false),
+            );
+        }
+        assert_eq!(
+            mgr.run_prompt_blocking("Bogus", "p", None, "http://127.0.0.1:8788", "k")
+                .unwrap_err(),
+            want
+        );
+        let list = mgr.list_sessions();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "keep");
+        assert_eq!(list[0].workdir, "/w");
+        assert!(!list[0].running);
+
+        mgr.set_enabled(false);
+        assert!(!mgr.is_enabled());
+        assert!(mgr.sessions.lock().is_none());
+        assert!(mgr.list_sessions().is_empty());
+    }
 }
