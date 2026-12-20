@@ -57788,6 +57788,96 @@ if let Some(desc) = d.get("description") {
 3. **上游巡查**：本轮未发现需要移植的新上游行为。
 4. **接续候选**：(a) gw-runtime `harness_sanitize.rs`（26908 B / 610 行 / 仅 3 测试）、`affinity.rs`、`bun_host.rs`、`cli_bridge.rs`、`local_proxy.rs`；(b) gw-protocol `completions.rs` `ollama_image_type` L349–365 前缀直接边角、`gemini.rs` `emit_text`/`emit_thought`；(c) 巡查上游 yetone/magpie 新提交。
 
+### 4.416 harness_sanitize.rs 三个纯测试：pick_variant/别名表/规则表、零宽与 cc 指纹剥离及大小写不敏感替换、sanitize_openai_payload/unalias/trim_context_window
+
+#### 4.416.1 本轮范围与依据
+
+`gw-runtime/src/harness_sanitize.rs`（改前 26908 B / 610 换行 / 0 CR，3 个既有 `#[test]`，生产代码至 L532，`#[cfg(test)] mod tests` 自 L534 起，末 `}` L610）是账号防风控与客户端指纹深度清洗引擎：零宽字符剥离、`cc_xxx`/`x-anthropic-*` 残余标记剥离、54 条默认指纹改写规则（支持 `|` 多候选轮换）、6 条激进规则、55 条工具名别名双向映射与长上下文裁剪。既有 3 个测试只从 `sanitize_openai_payload`/`unalias_tools_in_openai_json`/`trim_context_window` 少数高层入口走，下面这些私有/公开辅助的直接边角没有任何调用：
+
+- **`pick_variant` / `map_tool_name` / `default_tool_aliases` / `aggressive_rules` / `default_fingerprint_rules`（L48–230、L232–241、L292–366）**：`pick_variant` 无 `|` 返回整串（哪怕 seed 很大）、`a|b` 与 `x|y|z` 按 `seed % len` 轮换（`u64::MAX` 分别落 `b`/`x`）、`|b` 第 0 项为空串、`a|` 第 1 项为空串；`map_tool_name` 先精确查 55 条别名表（`ask_user_question`→`ask_user`、`TodoWrite`→`task_notes`、`execute_command`→`run_command`、`pwsh`→`run_shell`、`apply_patch`→`patch_source`、末条 `update_plan`→`refresh_plan`），再把 `acp_` 前缀映射成 `tool_{rest}`（`acp_foo`→`tool_foo`、`acp_`→`tool_`、`acp_a_b`→`tool_a_b`），大小写敏感（`ACP_x`/`todowrite`/`Update_Plan` 为 None），已是目标名 `ask_user` 不反向映射；别名表 55 条、from/to 各自唯一且互不相交、含 `acp_cache`/`acp_read_original_image`；激进表恰 6 条且顺序固定；默认规则表恰 54 条，多候选恰在 0/1/4/9/12/21/53（分别 3/2/2/2/2/2/2 项），第 52 条 `("x-anthropic-billing-header:","")`、第 53 条 `("Claude Code","Local Coding Assistant|Workspace Dev Tool")`。
+- **`strip_zero_width` / `strip_cc_fingerprints` / `re_cc_kv` / `replace_case_insensitive_once_all`（L21–45、L243–269）**：`strip_zero_width` 只去 U+200B/200C/200D/2060/FEFF，保留 Tab/LF/U+00A0/U+200E；`strip_cc_fingerprints` 仅在含 `cc_`/`x-anthropic-`/`X-Anthropic-` 时跑 `re_cc_kv().replace_all`，裸 `cc_`/`x-anthropic-`/`cc_x: y`/`anthropic-cc_x: y` 不动，`cc_a: 1` 不匹配但若同串出现 `x-anthropic-b: 2` 则因进入替换而仍保留（`cc_a` 前有空格故 `\b__?cc_` 不命中）；`re_cc_kv` 正则 `(?i)\b(?:x-anthropic-[a-z0-9_-]+|__?cc_[a-z0-9_]+)\s*[:=]\s*[^\s,;]+`，`_cc_x=y`/`__cc_x=y` 命中，`cc_x: y` 不命中，`x-anthropic-a=b,c` 在逗号处截断；`replace_case_insensitive_once_all` 空 needle 原样返回、无匹配原样、**替换全部**出现（混合大小写、重叠 `aaaa`/`aa`→`bb`、奇数 `aaa`/`aa`→`ba`、中文边界 `中文中文`/`中文`→`ZZ`、多字节前后 `中文Claude Code中文`→`中文Y中文`）。
+- **`sanitize_text_seeded` / `sanitize_openai_payload` / `unalias_tools_in_openai_json` / `trim_context_window`（L271–532）**：`sanitize_text_seeded` 按 `seed.wrapping_add(idx)` 选多候选（规则 0 三候选 seed0/1/2/3；规则 1 两候选 seed0/1 相反；规则 53 `Claude Code` seed0→`Workspace Dev Tool`、seed1→`Local Coding Assistant`），精确命中走 `replace` 全替换，大小写不同走 `replace_case_insensitive_once_all`；`aggressive=false` 保留 `Anthropic's API`/`OpenCode`，`true` 依次改 6 条激进规则；`sanitize_openai_payload` 非对象或 messages 非数组返回空，content 块数组只改字符串 `text`（数字/缺失跳过），`rename_tools=false` 不改名但清洗 arguments，`tools` 已有目标名 `run_command` 时 `execute_command` 不重命名（`rev.len()` 少一项，tools[0] 仍是 `execute_command`）而 messages 里的 `tool_calls` 与 `role=tool` 名字仍映射，`tool_choice` 只有别名在 rev 里才改；`unalias_tools_in_openai_json` 同时还原 `/message/tool_calls` 与 `/delta/tool_calls`，未知别名/非字符串/空 rev/非数组或非对象 choices 均不动；`trim_context_window` 保留 system/developer、先丢最旧 conv 再丢紧随其后的 role=tool（成对残留）、`conv.len()>6` 且仍超预算才继续、`msgs.len()<=8` 或总长 ≤ 预算返回 0、掉到只剩 system 但 conv=6 时不丢、总长恰好等于预算返回 0。
+
+本轮**只加 3 个纯测试**锁定这些既有边界（harness_sanitize.rs 生产代码一行不改），无相关输入逐字节等价旧路径。
+
+#### 4.416.2 规则表
+
+**测试 1：`pick_variant_map_tool_name_and_rule_tables_direct_edges`（L651–742）**
+
+| 输入 | 结果 |
+|---|---|
+| `pick_variant`：`"plain"` seed 0/12345；`"a|b"` seed 0/1/2/3/`u64::MAX`；`"x|y|z"` seed 0/1/2/3/4/`u64::MAX`；`"|b"` seed 0/1；`"a|"` seed 1 | 原串；`a`/`b`/`a`/`b`/`b`；`x`/`y`/`z`/`x`/`y`/`x`；``/`b`；`` |
+| `map_tool_name`：`ask_user_question`/`TodoWrite`/`execute_command`/`pwsh`/`apply_patch`/`update_plan`/`acp_cache`/`acp_status`/`acp_read_original_image`/`acp_foo`/`acp_`/`acp_a_b`/`ACP_x`/`todowrite`/`ask_user`/`Update_Plan`/空/`unknown_tool` | `ask_user`/`task_notes`/`run_command`/`run_shell`/`patch_source`/`refresh_plan`/`tool_cache`/`runtime_status`/`read_source_image`/`tool_foo`/`tool_`/`tool_a_b`/None/None/None/None/None/None |
+| `default_tool_aliases`：长度、from/to 集合大小、交集、含 `acp_cache`/`acp_read_original_image` | 55 / 55 / 55 / 空交集 / 均含 |
+| `aggressive_rules`：长度 6 与逐条内容 | 与 `Anthropic's→the provider's` … `running inside the VS Code extension→running inside the IDE extension` 全等 |
+| `default_fingerprint_rules`：长度 54、7 条多候选各自 `|` 段数 3/2/2/2/2/2/2、规则 52/53 | 全部成立 |
+
+**测试 2：`strip_zero_width_strip_cc_fingerprints_and_case_insensitive_replace_edges`（L745–829）**
+
+| 场景 | 输出与断言 |
+|---|---|
+| `strip_zero_width`：五零宽连串、`a\u{200B}b\u{2060}c`、普通空串/空、`中文\u{FEFF}ok`、`a\u{00A0}b\u{200E}c` | `""` / `abc` / 原样（含 tab LF 与空串）/ `中文ok` / 保留 NBSP 与 U+200E |
+| `strip_cc_fingerprints`：plain/空/裸 `cc_`/`x-anthropic-`/`cc_x: y`/`cc_a: 1`/`anthropic-cc_x: y`；`_cc_x: y`/`__cc_foo=bar`/`x-anthropic-foo=bar`；`X-Anthropic-Foo = bar, next`；`pre x-anthropic-billing-header: abc123 post`；`x-anthropic-\u{200B}billing: z`；`cc_a: 1 and x-anthropic-b: 2 end` | 前 7 项原样；中间 3 项清空；`, next`；`pre  post`；空（先剥零宽再匹配）；`cc_a: 1 and  end`（`\b` 前有空格不匹配 `cc_a`） |
+| `re_cc_kv`：`x-anthropic-a: b`/`x-anthropic-1_2: z`/`_cc_x=y`/`__cc_x=y` 命中；`cc_x: y`/`plain` 不命中；`x-anthropic-a=b,c` 的 `find_iter` | 真/真/真/真/假/假；仅 `x-anthropic-a=b` |
+| `replace_case_insensitive_once_all`：空 needle、无匹配、精确、`ABC` 清空、混合大小写三连、`中文…中文`、`aaaa`/`aa`、`aaa`/`aa`、`中文中文`/`中文`、needle 更长、`ANTHROPIC anthropic`/`Anthropic`、`x-anthropic-a: b`/`X-Anthropic-A: B` | 原样、原样、`X`、``、三处 `X`、`中文Y中文`、`bb`、`ba`、`ZZ`、原样、`P P`、`` |
+
+**测试 3：`sanitize_text_openai_payload_unalias_and_trim_context_direct_edges`（L832–1159）**
+
+| 场景 | 输出与断言 |
+|---|---|
+| `sanitize_text_seeded` seed 轮换：规则 0 三候选 seed0/1/2/3、规则 1 两候选 seed0/1、`Claude Code` seed0/1、`CLAUDE CODE and claude code` seed0、`Cla\u{200B}ude Code` seed1、billing header 剥离、全小写 `you are zcode…`/`you are hermes agent` | 各候选精确串；规则 1 两项互换；`Workspace Dev Tool`/`Local Coding Assistant`；两次同候选；`Local Coding Assistant`；`hi  there`；`You are an interactive coding agent`；`You're a coding assistant` |
+| `aggressive` 开关：`Anthropic's API` false/true、`Anthropic API` true、`OpenCode` false/true、`CodeBuddy`/`Claude Agent SDK`/`running inside the VS Code extension` true | 原样 / `the provider's API`；`the platform API`；`OpenCode` / `local coding tool`；`coding workspace`/`local agent SDK`/`running inside the IDE extension` |
+| `sanitize_openai_payload` 非对象（数组、null）、messages 非数组（对象）、块数组 text 混合（字符串/数字/keep/缺 text）、非对象消息、content 数字、`rename_tools=false` 但 aggressive 清洗 arguments 与正文 | rev 空、原值不动；块 text 改 `Local Coding Assistant`、数字/keep 保留；正文 `the provider's tool`、arguments `the provider's arg`、`TodoWrite` 数组里不改名 |
+| `sanitize_openai_payload` 冲突与 tool_choice：tools 含 `execute_command` + 既有 `run_command` + `TodoWrite`，messages 含 tool_calls `execute_command` 与 role=tool `ask_user_question`，tool_choice `execute_command`；另一请求 tool_choice `ask_user_question` 但无声明 | rev 长 3（`run_command`→`execute_command`、`ask_user`→`ask_user_question`、`task_notes`→`TodoWrite`）；tools[0] 保持 `execute_command`、tools[1] 保持 `run_command`、tools[2]→`task_notes`；messages/role 改名；desc→`Run Workspace Dev Tool`；tool_choice→`run_command`；第二个请求 tool_choice 不改名（rev 空） |
+| `unalias_tools_in_openai_json`：message 与 delta 两路径、未知别名/数字名/无 calls choice；空 rev；choices 为字符串；顶层数组 | 别名还原为原名、未知与数字不动、无 calls 不动；空 rev 不动；字符串与数组原值不动 |
+| `trim_context_window`：9 条含 2 条超长（1500 字符）预算 500；9 条含 developer + user 超长 + 2 条 tool 预算 400；全 system 8 条 + user 首位预算 10；9 条短 user 预算 1；总长恰等于预算；8 条超长预算 10/0；无 messages / 非数组 messages | dropped 2、msgs 7、首 system、次 `u3`、末 `a8`；dropped 3（丢 user 后连续 2 条 tool）、msgs 6、首 developer、次 `a1`、末 `a4`；dropped 0（剩 1 user + 6 conv? 实际 conv=1 不满足 >6）、首 s1、末 u；dropped 3、msgs 6、`4`…`9`；0 且长度 9；0 且长度 8；0、原值 |
+
+既有 3 个测试不改仍过；gw-runtime 173 → **176 passed**（harness_sanitize::tests:: 3 → 6）。
+
+#### 4.416.3 契约与逐字节等价范围
+
+- **生产代码零改动**：只在 `mod tests` 末尾（旧末 `}` L610）追加 §4.416 注释（L649）+ 3 个 `#[test]`（L650–1159），`harness_sanitize.rs` L1–610（生产代码 L1–532 与既有 3 个测试至 L610）与 v0.2.312 / §4.415 发布态逐字节一致。
+- **只锁定既有行为**：新块不含 `\r`、以 `\n}\n` 结尾、不含 `§4.416`，测试名不存在；首跑前按既有正则修正一处测试侧期望（`cc_a: 1 and x-anthropic-b: 2 end` 中 `cc_a` 前有空格不满足 `\b`，真实输出 `cc_a: 1 and  end` 而非 ` and  end`），未改生产一行；首跑 6 passed。
+- **既有测试不重叠**：3 个既有测试只在 `sanitize_openai_payload` 少数字段、`unalias` 单条与 `trim_context_window` 单场景断言，未直接调用 `pick_variant`/`map_tool_name`/`default_tool_aliases`/`aggressive_rules`/`default_fingerprint_rules`/`strip_zero_width`/`strip_cc_fingerprints`/`re_cc_kv`/`replace_case_insensitive_once_all`/`sanitize_text_seeded`。
+
+#### 4.416.4 与上游的差异 / 说明
+
+- **`\b__?cc_` 词边界**：`cc_a: 1` 单独出现不匹配（`\b` 要求前面非词字符，`cc_` 前面没有下划线所以正则的 `__?` 只能匹配 `_cc_` 或 `__cc_`）；但若同串已有 `x-anthropic-` 或 `cc_` 触发替换，`cc_a` 仍不被删。测试 2 固化。
+- **`replace_case_insensitive_once_all` 实为全替换**：函数名带 once 但循环到 `idx >= len`，替换全部大小写不敏感命中；`to_ascii_lowercase` 逐字节保持多字节长度一致，偏移用 `needle.len()` 并检查 char boundary。测试 2 固化混合大小写、重叠、多字节边界。
+- **`pick_variant` 空段**：`|b`/`a|` 分割出空候选，seed 命中空段时返回空串；`parts.is_empty()` 分支不可达但保留。测试 1 固化。
+- **工具名冲突保护只在 `tools` 声明层**：`tools` 已有目标名时声明不改名（避免重名），但 `tool_calls`/`role=tool`/`tool_choice` 里相同原名仍走 `map_tool_name` 并写入 rev；`tool_choice` 还要求别名已在 rev 中。测试 3 固化。
+- **未移植**：无新增（本轮纯测试）。
+
+#### 4.416.5 新增测试（3 个，`mod tests` 末尾 L649–1159，末 `}` L1160）
+
+| 测试（L） | 覆盖 |
+|---|---|
+| `pick_variant_map_tool_name_and_rule_tables_direct_edges`（L651–742） | `pick_variant` 无管道/多候选/空段/`u64::MAX`、`map_tool_name` 精确别名/`acp_` 前缀/大小写敏感、别名表与激进表与默认规则表不变量 |
+| `strip_zero_width_strip_cc_fingerprints_and_case_insensitive_replace_edges`（L745–829） | `strip_zero_width` 五零宽与保留字符、`strip_cc_fingerprints` 词边界与组合、`re_cc_kv` 命中与截断、`replace_case_insensitive_once_all` 全替换/重叠/多字节 |
+| `sanitize_text_openai_payload_unalias_and_trim_context_direct_edges`（L832–1159） | `sanitize_text_seeded` seed 轮换/精确与大小写不敏感/aggressive 开关、`sanitize_openai_payload` 非对象/块数组/`rename_tools=false`/冲突保护/tool_choice、`unalias` message 与 delta/空 rev/坏 shape、`trim_context_window` 预算/成对 tool/system 保留/最小 6 条/`msgs.len()<=8`/恰好预算 |
+
+既有测试全部不改仍过；gw-runtime 173 → **176 passed**（harness_sanitize::tests:: 3 → 6）。
+
+#### 4.416.6 变更文件、门禁与提交
+
+- `crates/gw-runtime/src/harness_sanitize.rs`：§4.416 前 26908 B / 610 换行 / 0 CR / 3 tests blob `3a72d4f8b7404a7da6b5d013ec5f1e4ca0e3ce17`→ **48968 B / 1160 换行（split 1161 末空串）/ 0 CR / 6 tests**，blob `d58ca1657156bccb265fdf3d056ad3323ad1e2b4`。
+- 改动：仅 `mod tests` 末尾（§4.416 注释 L649、`#[test]` L650 / fn L651–742 测试 1、`#[test]` L744 / fn L745–829 测试 2、`#[test]` L831 / fn L832–1159 测试 3、末 `}` L1160）；生产代码 L1–532 与既有 3 个测试至 L610 零改动。
+- 提交：`test(harness_sanitize): pin pick_variant/alias tables, zero-width strip and payload/trim edges (§4.416)`，父 `a3dbff0461124c59a754740fd5cd9b54148877ba`（bump 0.2.312），commit `bc09396d435599dc3ac2aa5643f021f0c652889c`，tree `24a44e9525356d05c26e5ed85922183c4b82e7ed`。
+- 门禁（`CARGO_INCREMENTAL=0`）：`rustfmt --edition 2021 crates/gw-runtime/src/harness_sanitize.rs` RC=0；`rustfmt --check` RC=0；`cargo test -p gw-runtime harness_sanitize::tests::` 6 passed；`cargo test -p gw-runtime` **176 passed** RC=0；`cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-api 99 / gw-cli 4 / gw-core 34 / relay_gateway 0 / gw-protocol 814 / gw-runtime 176 / Doc-tests 0）；`cargo clippy -p gw-runtime --all-targets` RC=0（19 个既有 warning，无 `harness_sanitize.rs` 行）。
+
+#### 4.416.7 行号对照（`harness_sanitize.rs` §4.416 后：48968 B / 1160 换行 / 0 CR）
+
+- 生产（未动）：`re_cc_kv` L21；`strip_zero_width` L29；`strip_cc_fingerprints` L38；`default_fingerprint_rules` L48；`aggressive_rules` L221；`pick_variant` L232；`replace_case_insensitive_once_all` L243；`sanitize_text_seeded` L271；`default_tool_aliases` L292；`map_tool_name` L356；`sanitize_openai_payload` L369；`unalias_tools_in_openai_json` L469；`trim_context_window` L494。
+- 测试（未动）：`#[cfg(test)]` L560、`mod tests` L561 起，既有 3 个测试至 L649 前（`zero_width_…` L565、`sanitize_covers…` L595、`context_window_trimmer…` L625）。
+- 新增：**§4.416 注释 L649、测试 1 L650–742、测试 2 L744–829、测试 3 L831–1159、末 `}` L1160**。
+
+#### 4.416.8 已知取舍与接续
+
+1. **纯测试、零生产改动**：3 个测试只锁既有行为，未改生产一行；首跑前修正一处测试侧 `\b` 期望后一次通过。
+2. **易误读行为被固化**：`replace_case_insensitive_once_all` 全替换而非单次；`cc_a` 因 `\b` 前需非词字符不匹配；`pick_variant` 空段可返回空串；`tools` 冲突保护不覆盖 messages/tool_choice；`trim_context_window` 保留 system/developer 且 `msgs.len()<=8` 直接返回 0。日后若收紧实现需同步改这些测试。
+3. **上游巡查**：上游 TraeWorkAssistant `wb_payload.rs` / Magpie `codeassist.go` 近期无新增规则；本轮未发现需要移植的新上游行为。
+4. **接续候选**：(a) gw-runtime `affinity.rs`（27527 B/8 tests）、`bun_host.rs`（11614 B/2 tests）、`local_proxy.rs`（17154 B/1 test）、`workbuddy.rs`（17628 B/2 tests）、`cli_bridge.rs`（4604 B/1 test）；(b) gw-protocol `completions.rs` `ollama_image_type` 前缀边角与 `ollama_images`、`gemini.rs` `emit_text`/`emit_thought`/`trim_lead_space`；(c) 巡查上游 yetone/magpie 新提交。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
