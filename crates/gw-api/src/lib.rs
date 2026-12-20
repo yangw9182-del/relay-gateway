@@ -169,6 +169,12 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/cli/run", post(admin::cli_run))
         .route("/plugins/bun", get(admin::bun_status).post(admin::bun_save))
         .route("/plugins/bun/test", post(admin::bun_test))
+        .route("/plugins/market", get(admin::market_list))
+        .route("/plugins/market/install", post(admin::market_install))
+        .route("/plugins/market/uninstall", post(admin::market_uninstall))
+        .route("/plugins/market/toggle", post(admin::market_toggle))
+        .route("/plugins/market/options", post(admin::market_options))
+        .route("/plugins/market/test", post(admin::market_test))
         // C3 Ollama 本地兼容协议
         .route("/tags", get(protocols_ext::ollama_tags))
         .route("/chat", post(protocols_ext::ollama_chat_or_generate))

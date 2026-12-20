@@ -5500,6 +5500,153 @@ pub async fn bun_test(
     Json(json!({"ok": true, "output": out, "status": ctx.bun_host.status()})).into_response()
 }
 
+// ---------------------------------------------------------------------------
+// §4.431 喜鹊（magpie）插件市场：列表 / 安装 / 卸载 / 启停 / 选项 / 调试
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct MarketPackageBody {
+    pub package: String,
+}
+
+#[derive(Deserialize)]
+pub struct MarketToggleBody {
+    pub package: String,
+    pub enabled: bool,
+}
+
+#[derive(Deserialize)]
+pub struct MarketOptionsBody {
+    pub package: String,
+    #[serde(default)]
+    pub options: Value,
+}
+
+/// `GET /api/plugins/market[?refresh=1]` —— 返回市场索引（带缓存）、已安装插件与运行状态。
+pub async fn market_list(
+    State(ctx): State<Ctx>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let refresh = q
+        .get("refresh")
+        .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    let market = ctx.plugin_market.clone();
+    let view = market.market_view(refresh).await;
+    Json(view).into_response()
+}
+
+/// `POST /api/plugins/market/install` —— 从 magpie-community/plugins 拉取并安装一个中间件插件。
+pub async fn market_install(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(body): Json<MarketPackageBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let market = ctx.plugin_market.clone();
+    match market.install(&body.package).await {
+        Ok(rec) => Json(json!({
+            "ok": true,
+            "plugin": rec,
+            "status": market.status(),
+            "installed": market.installed(),
+        }))
+        .into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "plugin_market", e),
+    }
+}
+
+/// `POST /api/plugins/market/uninstall` —— 卸载插件并删除其包文件。
+pub async fn market_uninstall(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(body): Json<MarketPackageBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match ctx.plugin_market.uninstall(&body.package) {
+        Ok(rec) => {
+            if !ctx.plugin_market.has_enabled() {
+                crate::app::trim_working_set();
+            }
+            Json(json!({
+                "ok": true,
+                "removed": rec,
+                "status": ctx.plugin_market.status(),
+                "installed": ctx.plugin_market.installed(),
+            }))
+            .into_response()
+        }
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "plugin_market", e),
+    }
+}
+
+/// `POST /api/plugins/market/toggle` —— 启用/停用已安装插件（停用时立即回收子进程）。
+pub async fn market_toggle(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(body): Json<MarketToggleBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match ctx.plugin_market.set_enabled(&body.package, body.enabled) {
+        Ok(rec) => {
+            if !ctx.plugin_market.has_enabled() {
+                crate::app::trim_working_set();
+            }
+            Json(json!({
+                "ok": true,
+                "plugin": rec,
+                "status": ctx.plugin_market.status(),
+                "installed": ctx.plugin_market.installed(),
+            }))
+            .into_response()
+        }
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "plugin_market", e),
+    }
+}
+
+/// `POST /api/plugins/market/options` —— 保存插件选项（JSON 对象，对应 magpie 的 `ctx.options`）。
+pub async fn market_options(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(body): Json<MarketOptionsBody>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    match ctx.plugin_market.set_options(&body.package, body.options) {
+        Ok(rec) => Json(json!({
+            "ok": true,
+            "plugin": rec,
+            "status": ctx.plugin_market.status(),
+            "installed": ctx.plugin_market.installed(),
+        }))
+        .into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "plugin_market", e),
+    }
+}
+
+/// `POST /api/plugins/market/test` —— 用一段示例 Chat 请求体试跑已启用插件并返回动作。
+pub async fn market_test(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(sample): Json<Value>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let market = ctx.plugin_market.clone();
+    let out = tokio::task::spawn_blocking(move || market.run_test(&sample))
+        .await
+        .unwrap_or_else(|_| json!({"action": "error", "message": "plugin_market_join_error"}));
+    Json(json!({"ok": true, "result": out, "status": ctx.plugin_market.status()})).into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{contains_ascii_ci, parse_local_secs};

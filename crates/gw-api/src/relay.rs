@@ -417,6 +417,118 @@ fn wrap_encoded_stream_inner(
     }))
 }
 
+/// §4.431：把上游 Chat SSE 字节流逐事件交给喜鹊中间件链的 `onEvent`。
+///
+/// - `data: [DONE]` 原样放行；
+/// - `data:` 是 JSON 对象时交给 `plugin_market.on_event`：返回 Keep 原样重帧、
+///   Drop 则丢弃该事件、Changed 则用新 JSON 重新组帧；
+/// - 非 JSON 事件、解析失败、插件报错都原样透传（fail-open）；
+/// - 上游结束/出错时通知插件运行时释放该会话的 `ctx.state`。
+fn wrap_mw_sse_stream(
+    head: Bytes,
+    rest: Pin<Box<dyn Stream<Item = Result<Bytes, String>> + Send>>,
+    market: Arc<gw_runtime::plugin_market::PluginMarket>,
+    session: String,
+) -> Pin<Box<dyn Stream<Item = Result<Bytes, String>> + Send>> {
+    struct St {
+        head: Option<Bytes>,
+        rest: Pin<Box<dyn Stream<Item = Result<Bytes, String>> + Send>>,
+        sse: SseBuffer,
+        pending: VecDeque<Bytes>,
+        done: bool,
+        market: Arc<gw_runtime::plugin_market::PluginMarket>,
+        session: String,
+    }
+    let st = St {
+        head: Some(head),
+        rest,
+        sse: SseBuffer::new(),
+        pending: VecDeque::new(),
+        done: false,
+        market,
+        session,
+    };
+    Box::pin(futures_util::stream::unfold(st, |mut s| async move {
+        loop {
+            if let Some(chunk) = s.pending.pop_front() {
+                return Some((Ok(chunk), s));
+            }
+            if s.done {
+                return None;
+            }
+            let next = if let Some(h) = s.head.take() {
+                Some(Ok(h))
+            } else {
+                s.rest.next().await
+            };
+            match next {
+                Some(Ok(bytes)) => {
+                    if !bytes.is_empty() {
+                        s.sse.push(&bytes);
+                        while let Some(ev) = s.sse.next_event() {
+                            let is_done = ev.is_done();
+                            let event_label = if !ev.event.is_empty() {
+                                ev.event.clone()
+                            } else {
+                                ev.json()
+                                    .and_then(|v| {
+                                        v.get("type")
+                                            .and_then(Value::as_str)
+                                            .map(str::to_string)
+                                    })
+                                    .unwrap_or_default()
+                            };
+                            let mut out_ev = ev.clone();
+                            let mut drop_ev = false;
+                            if !is_done {
+                                if let Some(val) = ev.json() {
+                                    let m = s.market.clone();
+                                    let sess = s.session.clone();
+                                    let name = event_label.clone();
+                                    let cur = val.clone();
+                                    let outcome = tokio::task::spawn_blocking(move || {
+                                        m.on_event(&sess, "chat", &name, &cur)
+                                    })
+                                    .await
+                                    .unwrap_or(
+                                        gw_runtime::plugin_market::EventOutcome::Keep,
+                                    );
+                                    match outcome {
+                                        gw_runtime::plugin_market::EventOutcome::Keep => {}
+                                        gw_runtime::plugin_market::EventOutcome::Drop => {
+                                            drop_ev = true;
+                                        }
+                                        gw_runtime::plugin_market::EventOutcome::Changed(v) => {
+                                            out_ev.data = v.to_string();
+                                        }
+                                    }
+                                }
+                            }
+                            if drop_ev {
+                                continue;
+                            }
+                            let ev_ref = if out_ev.event.is_empty() {
+                                None
+                            } else {
+                                Some(out_ev.event.as_str())
+                            };
+                            s.pending
+                                .push_back(frame(ev_ref, out_ev.data.trim_end_matches('\n')));
+                        }
+                        if s.sse.overflowed() {
+                            let _ = s.sse.take_rest();
+                        }
+                    }
+                }
+                Some(Err(_)) | None => {
+                    s.done = true;
+                    s.market.end_session(&s.session);
+                }
+            }
+        }
+    }))
+}
+
 fn has_live(
     snap: &gw_runtime::registry::Snapshot,
     state: &gw_runtime::State,
@@ -1113,6 +1225,34 @@ pub async fn relay_any(
         payload = tokio::task::spawn_blocking(move || host.invoke_hook("onRequest", &req_val))
             .await
             .unwrap_or(payload);
+    }
+    // §4.431 喜鹊（magpie）插件市场：已启用的中间件在请求归一化为 Chat 形状后按序执行
+    // onRequest（可改写 body，也可用 ctx.reject 直接拦下本次请求）。
+    let mut mw_session: Option<String> = None;
+    if ctx.plugin_market.has_enabled() {
+        let sess = ctx.plugin_market.new_session();
+        let market = ctx.plugin_market.clone();
+        let req_val = payload.clone();
+        let sess_arg = sess.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            market.on_request(&sess_arg, "chat", &req_val)
+        })
+        .await
+        .unwrap_or(gw_runtime::plugin_market::ReqOutcome::Unchanged);
+        match outcome {
+            gw_runtime::plugin_market::ReqOutcome::Changed(v) => {
+                payload = v;
+                mw_session = Some(sess);
+            }
+            gw_runtime::plugin_market::ReqOutcome::Unchanged => {
+                mw_session = Some(sess);
+            }
+            gw_runtime::plugin_market::ReqOutcome::Rejected { status, message } => {
+                ctx.plugin_market.end_session(&sess);
+                let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
+                return wire_error(wire, code, "middleware", message);
+            }
+        }
     }
     // §4.238 会话粘滞键：按亲和模式取会话标识（header / 会话 id / history 哈希），
     // 子代理自动分键；Off 模式退化为只认 prompt_cache_key（与旧行为一致）。
@@ -2201,6 +2341,32 @@ pub async fn relay_any(
                         bun_modified = true;
                     }
                 }
+                // §4.431 喜鹊中间件 onResponse：在重新编码回原协议与脱敏还原之前执行，
+                // 插件改动过的 Chat 形状回复必须走重新编码路径（回写 bun_modified）。
+                if let Some(sess) = mw_session.as_deref() {
+                    if ctx.plugin_market.has_enabled() {
+                        if let Some(chat_val) = normalized_opt.take() {
+                            let market = ctx.plugin_market.clone();
+                            let sess_owned = sess.to_string();
+                            let resp_val = chat_val.clone();
+                            let status_u16 = status;
+                            let next_opt = tokio::task::spawn_blocking(move || {
+                                market.on_response(&sess_owned, "chat", status_u16, &resp_val)
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            match next_opt {
+                                Some(next_val) if next_val != chat_val => {
+                                    normalized_opt = Some(next_val);
+                                    bun_modified = true;
+                                }
+                                _ => normalized_opt = Some(chat_val),
+                            }
+                        }
+                    }
+                    ctx.plugin_market.end_session(sess);
+                }
 
                 if stream {
                     let chat_val = normalized_opt.unwrap_or_else(|| json!({}));
@@ -2353,16 +2519,38 @@ pub async fn relay_any(
                     gid: picked.gid.clone(),
                     acct: picked.acct_name.clone(),
                 };
+                // §4.431 喜鹊中间件 onEvent：Chat 上游 SSE 事件先逐条交给插件（可改写/丢弃），
+                // 再交给原有编码器或原样透传；没启用插件时完全不进入这条路径。
+                let mw_stream_session = mw_session
+                    .clone()
+                    .filter(|_| ctx.plugin_market.has_enabled());
+                let (stream_head, stream_rest) = if let Some(sess) = mw_stream_session {
+                    let transformed = wrap_mw_sse_stream(
+                        head,
+                        rest,
+                        ctx.plugin_market.clone(),
+                        sess,
+                    );
+                    (Bytes::new(), transformed)
+                } else {
+                    (head, rest)
+                };
                 let body_stream: Body = if let Some((enc, rem_mask)) =
                     make_encoder(wire, &model, mask_map.take())
                 {
-                    Body::from_stream(wrap_encoded_stream(head, rest, enc, rem_mask, guard))
+                    Body::from_stream(wrap_encoded_stream(
+                        stream_head,
+                        stream_rest,
+                        enc,
+                        rem_mask,
+                        guard,
+                    ))
                 } else {
                     // Wire::Chat + 无脱敏：保持原始零拷贝透传 + Drop 守卫
                     let wrapped = futures_util::stream::once(async move {
-                        Ok::<Bytes, std::io::Error>(head)
+                        Ok::<Bytes, std::io::Error>(stream_head)
                     })
-                    .chain(rest.map(|r| r.map_err(std::io::Error::other)))
+                    .chain(stream_rest.map(|r| r.map_err(std::io::Error::other)))
                     .inspect(move |_| {
                         let _keep = &guard;
                     });

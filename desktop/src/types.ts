@@ -10,6 +10,7 @@ export type ViewKey =
   | 'pool'
   | 'checkin'
   | 'ecosystem'
+  | 'plugins'
   | 'settings';
 
 export interface GatewayInfo {

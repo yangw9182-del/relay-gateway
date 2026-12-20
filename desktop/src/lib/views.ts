@@ -29,6 +29,7 @@ export const VIEW_TITLE: Record<ViewKey, string> = {
   checkin: '签到中心',
   pool: '代理出口池',
   ecosystem: '生态与账本',
+  plugins: '插件市场',
   settings: '设置与调试',
 };
 

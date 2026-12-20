@@ -37,6 +37,7 @@ import { CallHistoryPage } from './pages/CallHistory';
 import { PoolPage } from './pages/Pool';
 import { CheckinPage } from './pages/Checkin';
 import { EcosystemPage } from './pages/Ecosystem';
+import { PluginsPage } from './pages/Plugins';
 import { SettingsPage } from './pages/Settings';
 
 export default function App() {
@@ -434,6 +435,7 @@ export default function App() {
          代理出口池后），让「输关键词 → 看到的东西」和「看侧栏 → 看到的东西」同序。 */
       { title: '调用历史', tag: 'View', run: () => selectView('callhistory') },
       { title: '生态与账本', tag: 'View', run: () => selectView('ecosystem') },
+      { title: '插件市场（喜鹊 magpie 插件）', tag: 'View', run: () => selectView('plugins') },
       { title: '设置与调试', tag: 'View', run: () => selectView('settings') },
       { title: miniMode ? '还原主界面窗口' : '进入置顶悬浮窗模式', tag: 'Window', run: () => void switchMiniMode(!miniMode) },
       { title: '重新加载配置', tag: 'Run', run: () => void runAction('reload') },
@@ -592,6 +594,7 @@ export default function App() {
               )}
               {view === 'checkin' && <CheckinPage onToast={toast} onAskKey={askKey} />}
               {view === 'ecosystem' && <EcosystemPage onToast={toast} onAskKey={askKey} />}
+              {view === 'plugins' && <PluginsPage onToast={toast} onAskKey={askKey} />}
               {view === 'settings' && (
                 <SettingsPage
                   stats={stats}

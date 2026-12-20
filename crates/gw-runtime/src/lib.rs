@@ -21,6 +21,7 @@ pub mod local_proxy;
 pub mod memprof;
 pub mod pace;
 pub mod picker;
+pub mod plugin_market;
 pub mod probe;
 pub mod proxy;
 pub mod random_checkin;

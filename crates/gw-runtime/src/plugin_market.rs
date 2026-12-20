@@ -1,0 +1,1662 @@
+//! 喜鹊（magpie）插件市场与网关中间件运行时。
+//!
+//! - 市场索引来自 GitHub `magpie-community/plugins` 的 `registry.json`，带本地缓存；
+//! - 安装时只抓取中间件插件包（`package.json` 的 `magpie.middleware` / `magpie.gateway`，
+//!   或 `*.middleware.js` / `*.gateway.js`）及其相对 import 的本地文件，落盘到
+//!   `<cfg_dir>/plugin_market/packages/<dir>/`；
+//! - 运行宿主按需启动 `node`/`bun`，用 ESM `import()` 加载插件，按 magpie 契约调用
+//!   `onRequest` / `onResponse` / `onEvent`，支持 `ctx.options`、`ctx.state`、`ctx.reject`；
+//! - 未安装或未启用任何插件时热路径只读一次 `AtomicBool`，零子进程、零分配。
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+pub const REGISTRY_URL: &str =
+    "https://raw.githubusercontent.com/magpie-community/plugins/main/registry.json";
+pub const RAW_BASE: &str = "https://raw.githubusercontent.com/magpie-community/plugins/main/packages";
+
+/// 内置的开源社区插件索引快照（`magpie-community/plugins` registry.json 打包时随程序分发），
+/// 首次启动或离线时也能直接看到全部插件，联网刷新后用最新索引覆盖缓存。
+pub const BUNDLED_REGISTRY: &str = include_str!("../assets/magpie_registry.json");
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MarketPlugin {
+    pub package: String,
+    pub name: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub summary_zh: String,
+    #[serde(default)]
+    pub summary_en: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub providers: Vec<String>,
+    #[serde(default)]
+    pub dir: String,
+    #[serde(default)]
+    pub community: bool,
+}
+
+impl MarketPlugin {
+    pub fn installable(&self) -> bool {
+        self.kind == "middleware"
+    }
+
+    pub fn to_view(&self) -> Value {
+        json!({
+            "package": self.package,
+            "name": self.name,
+            "kind": self.kind,
+            "summary_zh": self.summary_zh,
+            "summary_en": self.summary_en,
+            "icon": self.icon,
+            "providers": self.providers,
+            "dir": self.dir,
+            "community": self.community,
+            "installable": self.installable(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InstalledPlugin {
+    pub package: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub dir: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub entry: String,
+    #[serde(default)]
+    pub options: Value,
+    #[serde(default)]
+    pub default_options: Value,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub installed_at: u64,
+    #[serde(default)]
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReqOutcome {
+    Unchanged,
+    Changed(Value),
+    Rejected { status: u16, message: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum EventOutcome {
+    Keep,
+    Changed(Value),
+    Drop,
+}
+
+type PendingMap = Arc<Mutex<HashMap<u64, Sender<Result<String, String>>>>>;
+
+struct MwWorker {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    pending: PendingMap,
+    reader: Option<JoinHandle<()>>,
+    next_id: u64,
+}
+
+impl Drop for MwWorker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.stdin.take();
+        if let Some(h) = self.reader.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+struct StoreState {
+    installed: Vec<InstalledPlugin>,
+}
+
+pub struct PluginMarket {
+    root: PathBuf,
+    enabled: AtomicBool,
+    state: Mutex<StoreState>,
+    worker: Mutex<Option<MwWorker>>,
+    last_error: Mutex<Option<String>>,
+    session_seq: AtomicU64,
+}
+
+const RUNNER_MJS: &str = r#"
+import readline from "node:readline";
+import { pathToFileURL } from "node:url";
+import { statSync } from "node:fs";
+
+console.log = (...a) => console.error(...a);
+console.info = (...a) => console.error(...a);
+console.warn = (...a) => console.error(...a);
+console.debug = (...a) => console.error(...a);
+
+const specs = JSON.parse(process.env.RG_MW_SPECS || "[]");
+const plugins = [];
+const loadErrors = [];
+for (const s of specs) {
+  try {
+    const mtime = statSync(s.file).mtimeMs;
+    const mod = await import(pathToFileURL(s.file).href + "?t=" + mtime);
+    plugins.push({ id: s.id, options: s.options || {}, mod });
+  } catch (e) {
+    loadErrors.push({ id: s.id, error: String((e && e.stack) || e) });
+    console.error("[rg-mw] load " + s.id + ": " + String(e));
+  }
+}
+
+const sessions = new Map();
+function getSession(id) {
+  let sess = sessions.get(id);
+  if (sess) {
+    sessions.delete(id);
+    sessions.set(id, sess);
+    return sess;
+  }
+  if (sessions.size >= 256) {
+    const oldest = sessions.keys().next().value;
+    if (oldest !== undefined) sessions.delete(oldest);
+  }
+  sess = { states: new Map() };
+  sessions.set(id, sess);
+  return sess;
+}
+
+function clone(v) {
+  return v === undefined ? undefined : JSON.parse(JSON.stringify(v));
+}
+
+async function runHook(msg) {
+  const sess = getSession(String(msg.session || "default"));
+  const info = msg.info || {};
+  let data = msg.payload;
+  let dropped = false;
+  let rejected = null;
+  for (const p of plugins) {
+    const hook = p.mod[msg.hook];
+    if (typeof hook !== "function") continue;
+    if (
+      msg.hook === "onEvent" &&
+      Array.isArray(p.mod.events) &&
+      p.mod.events.length &&
+      !p.mod.events.includes(info.eventName || "")
+    ) {
+      continue;
+    }
+    let state = sess.states.get(p.id);
+    if (!state) {
+      state = {};
+      sess.states.set(p.id, state);
+    }
+    let rejectedHere = null;
+    const ctx = {
+      options: p.options,
+      state,
+      protocol: info.protocol || "chat",
+      status: info.status || 0,
+      eventName: info.eventName || "",
+      agent: info.agent || "",
+      provider: info.provider || "",
+      account: info.account || "",
+      reject(status, message) {
+        rejectedHere = {
+          status: Number(status) || 400,
+          message: String(message || "rejected by plugin"),
+        };
+      },
+    };
+    try {
+      const next = await hook(data, ctx);
+      if (rejectedHere) {
+        rejected = rejectedHere;
+        break;
+      }
+      if (msg.hook === "onEvent") {
+        if (next === null) {
+          dropped = true;
+          break;
+        }
+        if (next !== undefined) data = next;
+      } else if (next !== undefined && next !== null) {
+        data = next;
+      }
+    } catch (e) {
+      console.error("[rg-mw] hook " + msg.hook + " " + p.id + ": " + String((e && e.stack) || e));
+    }
+  }
+  return { payload: clone(data), rejected, dropped };
+}
+
+process.stdout.write(
+  JSON.stringify({
+    id: 0,
+    op: "ready",
+    plugins: plugins.map((p) => p.id),
+    load_errors: loadErrors,
+  }) + "\n"
+);
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+for await (const line of rl) {
+  if (!line.trim()) continue;
+  let msg;
+  try {
+    msg = JSON.parse(line);
+  } catch (e) {
+    continue;
+  }
+  try {
+    if (msg.op === "hook") {
+      const r = await runHook(msg);
+      process.stdout.write(JSON.stringify({ id: msg.id, ok: true, ...r }) + "\n");
+    } else if (msg.op === "end") {
+      sessions.delete(String(msg.session || "default"));
+      process.stdout.write(JSON.stringify({ id: msg.id, ok: true }) + "\n");
+    } else {
+      process.stdout.write(JSON.stringify({ id: msg.id, ok: true }) + "\n");
+    }
+  } catch (e) {
+    process.stdout.write(
+      JSON.stringify({ id: msg.id, ok: false, error: String((e && e.stack) || e) }) + "\n"
+    );
+  }
+}
+"#;
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn safe_component(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// 把 `@scope/name` 或 `name` 展开成仓库 `packages/` 下可能的目录名（去前缀名在前）。
+pub fn package_dir_candidates(package: &str) -> Vec<String> {
+    let short = package.trim().rsplit('/').next().unwrap_or("").trim();
+    let mut out: Vec<String> = Vec::new();
+    if short.is_empty() {
+        return out;
+    }
+    let mut push = |s: &str| {
+        let s = s.trim();
+        if !s.is_empty() && safe_component(s) && !out.iter().any(|x| x == s) {
+            out.push(s.to_string());
+        }
+    };
+    push(short);
+    for prefix in [
+        "middleware-",
+        "gateway-",
+        "hooks-",
+        "tools-",
+        "page-",
+        "agent-",
+        "provider-",
+    ] {
+        if let Some(rest) = short.strip_prefix(prefix) {
+            push(rest);
+        }
+    }
+    out
+}
+
+/// 规整包内相对路径为 `/` 分隔、无 `./` 前缀、无 `..` 的形式。
+pub fn normalize_rel(path: &str) -> Option<String> {
+    let p = path.trim().replace('\\', "/");
+    if p.is_empty() || p.starts_with('/') || p.contains(':') {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in p.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return None;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn parent_dir(rel: &str) -> String {
+    match rel.rfind('/') {
+        Some(i) => rel[..i].to_string(),
+        None => String::new(),
+    }
+}
+
+/// 解析 `from "./lib/x.mjs"`、`import "./a.js"`、`import("./b.mjs")` 这类相对引用。
+pub fn scan_relative_imports(text: &str) -> Vec<String> {
+    let re = match regex::Regex::new(
+        r#"(?:from\s*|import\s*\(\s*|import\s+)["'](\.\.?/[^"']+)["']"#,
+    ) {
+        Ok(r) => r,
+        Err(_) => return Vec::new(),
+    };
+    let mut out: Vec<String> = Vec::new();
+    for cap in re.captures_iter(text) {
+        if let Some(m) = cap.get(1) {
+            let s = m.as_str().to_string();
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+/// 把相对引用解析为包内候选路径（无扩展名时补 `.js` / `.mjs` / `.json` / `index.*`）。
+pub fn resolve_dep_candidates(from_rel: &str, dep: &str) -> Vec<String> {
+    let base = parent_dir(from_rel);
+    let raw = if base.is_empty() {
+        dep.replace('\\', "/")
+    } else {
+        format!("{base}/{dep}").replace('\\', "/")
+    };
+    // 允许 `./a/../b` 这类同包内回溯，但最终不可逃出包根
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Vec::new();
+                }
+            }
+            s => parts.push(s),
+        }
+    }
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    let norm = parts.join("/");
+    let last = parts.last().copied().unwrap_or("");
+    let has_ext = last.contains('.');
+    let mut out = Vec::new();
+    if has_ext {
+        out.push(norm);
+    } else {
+        for ext in [".js", ".mjs", ".json", ".cjs"] {
+            out.push(format!("{norm}{ext}"));
+        }
+        for ext in [".js", ".mjs"] {
+            out.push(format!("{norm}/index{ext}"));
+        }
+    }
+    out
+}
+
+pub fn parse_registry(text: &str) -> Result<Vec<MarketPlugin>, String> {
+    let v: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("registry.json 不是合法 JSON：{e}"))?;
+    let arr = v
+        .get("plugins")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "registry.json 缺少 plugins 数组".to_string())?;
+    let mut out: Vec<MarketPlugin> = Vec::new();
+    for item in arr {
+        let Some(pkg) = item
+            .get("package")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(pkg)
+            .to_string();
+        let kind = item
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let summary = item.get("summary");
+        let summary_en = summary
+            .and_then(|s| s.get("en"))
+            .and_then(Value::as_str)
+            .or_else(|| summary.and_then(Value::as_str))
+            .unwrap_or("")
+            .to_string();
+        let summary_zh = summary
+            .and_then(|s| s.get("zh"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let icon = item
+            .get("icon")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let providers = item
+            .get("providers")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let dir = package_dir_candidates(pkg).into_iter().next().unwrap_or_default();
+        out.push(MarketPlugin {
+            package: pkg.to_string(),
+            name,
+            kind,
+            summary_zh,
+            summary_en,
+            icon,
+            providers,
+            dir,
+            community: item.get("community").and_then(Value::as_bool).unwrap_or(false),
+        });
+    }
+    out.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.package.cmp(&b.package))
+    });
+    Ok(out)
+}
+
+pub fn detect_runtime() -> Option<String> {
+    for c in ["bun", "node"] {
+        if Command::new(c)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return Some(c.to_string());
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        let bun_exe = home
+            .join(".bun")
+            .join("bin")
+            .join(if cfg!(windows) { "bun.exe" } else { "bun" });
+        if bun_exe.is_file() {
+            return Some(bun_exe.display().to_string());
+        }
+    }
+    None
+}
+
+fn http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .user_agent("relay-gateway-plugin-market/1.0")
+        .build()
+        .map_err(|e| format!("创建 HTTP 客户端失败：{e}"))
+}
+
+async fn fetch_text(client: &reqwest::Client, url: &str) -> Result<String, String> {
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("请求 {url} 失败：{e}"))?;
+    let st = resp.status();
+    if !st.is_success() {
+        return Err(format!("HTTP {} {url}", st.as_u16()));
+    }
+    resp.text().await.map_err(|e| format!("读取 {url} 失败：{e}"))
+}
+
+fn any_enabled(list: &[InstalledPlugin]) -> bool {
+    list.iter().any(|p| p.enabled)
+}
+
+impl PluginMarket {
+    pub fn open_lazy(cfg_dir: &Path) -> Arc<Self> {
+        let root = cfg_dir.join("plugin_market");
+        let p = root.join("installed.json");
+        let mut installed: Vec<InstalledPlugin> = Vec::new();
+        if p.is_file() {
+            match std::fs::read_to_string(&p) {
+                Ok(raw) if raw.trim().is_empty() => {}
+                Ok(raw) => match serde_json::from_str::<Vec<InstalledPlugin>>(
+                    raw.trim_start_matches('\u{feff}'),
+                ) {
+                    Ok(mut list) => {
+                        list.retain(|x| !x.package.trim().is_empty());
+                        installed = list;
+                    }
+                    Err(e) => {
+                        let _ = crate::registry::stash_corrupt(&p, raw.as_bytes());
+                        eprintln!("[plugin_market] installed.json 解析失败，按空清单启动：{e}");
+                    }
+                },
+                Err(e) => eprintln!("[plugin_market] 读取 {} 失败：{e}", p.display()),
+            }
+        }
+        let on = any_enabled(&installed);
+        Arc::new(Self {
+            root,
+            enabled: AtomicBool::new(on),
+            state: Mutex::new(StoreState { installed }),
+            worker: Mutex::new(None),
+            last_error: Mutex::new(None),
+            session_seq: AtomicU64::new(1),
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn has_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn installed(&self) -> Vec<InstalledPlugin> {
+        self.state.lock().installed.clone()
+    }
+
+    pub fn status(&self) -> Value {
+        let list = self.installed();
+        let enabled_count = list.iter().filter(|p| p.enabled).count();
+        let worker_alive = self.worker.lock().is_some();
+        json!({
+            "enabled": self.has_enabled(),
+            "worker_alive": worker_alive,
+            "installed_count": list.len(),
+            "enabled_count": enabled_count,
+            "runtime": detect_runtime(),
+            "last_error": self.last_error.lock().clone(),
+            "root": self.root.display().to_string(),
+        })
+    }
+
+    pub fn new_session(&self) -> String {
+        let n = self.session_seq.fetch_add(1, Ordering::Relaxed);
+        format!("s{}-{n}", crate::state::now_millis())
+    }
+
+    fn persist(&self, list: &[InstalledPlugin]) -> Result<(), String> {
+        std::fs::create_dir_all(&self.root).map_err(|e| format!("创建插件目录失败：{e}"))?;
+        let text = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
+        crate::registry::atomic_write(&self.root.join("installed.json"), text.as_bytes())
+            .map_err(|e| format!("写入 installed.json 失败：{e}"))
+    }
+
+    fn reset_worker(&self) {
+        *self.worker.lock() = None;
+    }
+
+    fn set_flag(&self, list: &[InstalledPlugin]) -> bool {
+        let on = any_enabled(list);
+        self.enabled.store(on, Ordering::Release);
+        on
+    }
+
+    pub fn set_enabled(&self, package: &str, enabled: bool) -> Result<InstalledPlugin, String> {
+        let pkg = package.trim();
+        let mut st = self.state.lock();
+        let pos = st
+            .installed
+            .iter()
+            .position(|p| p.package == pkg)
+            .ok_or_else(|| format!("插件未安装：{pkg}"))?;
+        st.installed[pos].enabled = enabled;
+        let rec = st.installed[pos].clone();
+        let list = st.installed.clone();
+        drop(st);
+        self.reset_worker();
+        self.persist(&list)?;
+        self.set_flag(&list);
+        Ok(rec)
+    }
+
+    pub fn set_options(&self, package: &str, options: Value) -> Result<InstalledPlugin, String> {
+        let pkg = package.trim();
+        if !options.is_object() {
+            return Err("插件选项必须是 JSON 对象".into());
+        }
+        let mut st = self.state.lock();
+        let pos = st
+            .installed
+            .iter()
+            .position(|p| p.package == pkg)
+            .ok_or_else(|| format!("插件未安装：{pkg}"))?;
+        st.installed[pos].options = options;
+        let rec = st.installed[pos].clone();
+        let list = st.installed.clone();
+        drop(st);
+        self.reset_worker();
+        self.persist(&list)?;
+        Ok(rec)
+    }
+
+    pub fn uninstall(&self, package: &str) -> Result<InstalledPlugin, String> {
+        let pkg = package.trim();
+        let mut st = self.state.lock();
+        let pos = st
+            .installed
+            .iter()
+            .position(|p| p.package == pkg)
+            .ok_or_else(|| format!("插件未安装：{pkg}"))?;
+        let rec = st.installed.remove(pos);
+        let list = st.installed.clone();
+        drop(st);
+        self.reset_worker();
+        self.persist(&list)?;
+        self.set_flag(&list);
+        let dir_name = if safe_component(&rec.dir) {
+            rec.dir.clone()
+        } else {
+            package_dir_candidates(pkg).into_iter().next().unwrap_or_default()
+        };
+        if safe_component(&dir_name) {
+            let dir = self.root.join("packages").join(&dir_name);
+            if dir.is_dir() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+        Ok(rec)
+    }
+
+    async fn fetch_registry(&self) -> Result<String, String> {
+        let client = http_client()?;
+        fetch_text(&client, REGISTRY_URL).await
+    }
+
+    fn load_registry_cache(&self) -> Option<(Vec<MarketPlugin>, u64)> {
+        let raw = std::fs::read_to_string(self.root.join("registry_cache.json")).ok()?;
+        let v: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+        let fetched_at = v.get("fetched_at").and_then(Value::as_u64).unwrap_or(0);
+        let plugins: Vec<MarketPlugin> = serde_json::from_value(v.get("plugins")?.clone()).ok()?;
+        Some((plugins, fetched_at))
+    }
+
+    /// 市场列表视图：`plugins` + `installed` + `status` + 数据来源与错误信息。
+    pub async fn market_view(&self, refresh: bool) -> Value {
+        let cache_path = self.root.join("registry_cache.json");
+        let mut plugins: Vec<MarketPlugin> = Vec::new();
+        let mut source = "cache";
+        let mut fetched_at = 0u64;
+        let mut error: Option<String> = None;
+        // 磁盘缓存 → 内置快照：保证哪怕从没联网也能把社区插件全量列出来。
+        if !cache_path.is_file() {
+            if let Ok(ps) = parse_registry(BUNDLED_REGISTRY) {
+                plugins = ps;
+                source = "bundled";
+            }
+        }
+        let want_net = refresh;
+        let mut net_ok = false;
+        if want_net {
+            match self.fetch_registry().await {
+                Ok(text) => match parse_registry(&text) {
+                    Ok(ps) => {
+                        let now = now_unix();
+                        let cache = json!({ "fetched_at": now, "plugins": ps });
+                        let _ = std::fs::create_dir_all(&self.root);
+                        let _ = crate::registry::atomic_write(&cache_path, cache.to_string().as_bytes());
+                        plugins = ps;
+                        fetched_at = now;
+                        source = "live";
+                        net_ok = true;
+                    }
+                    Err(e) => error = Some(format!("解析插件市场索引失败：{e}")),
+                },
+                Err(e) => error = Some(format!("拉取插件市场失败：{e}")),
+            }
+        }
+        if !net_ok && !plugins.is_empty() && error.is_none() {
+            error = None;
+        }
+        if !net_ok {
+            if let Some((ps, ts)) = self.load_registry_cache() {
+                plugins = ps;
+                fetched_at = ts;
+                if want_net && error.is_some() {
+                    source = "cache-fallback";
+                }
+            } else if plugins.is_empty() {
+                if error.is_none() {
+                    error = Some("插件市场缓存不存在，请联网后点击刷新".to_string());
+                }
+            } else if want_net && error.is_some() {
+                source = "bundled-fallback";
+            }
+        }
+        let views: Vec<Value> = plugins.iter().map(|p| p.to_view()).collect();
+        json!({
+            "plugins": views,
+            "installed": self.installed(),
+            "status": self.status(),
+            "source": source,
+            "fetched_at": fetched_at,
+            "error": error,
+        })
+    }
+
+    fn spawn_worker(&self) -> Result<MwWorker, String> {
+        let runtime = detect_runtime().ok_or_else(|| {
+            "未找到 `bun` 或 `node` 运行时，无法运行插件（请安装 Node.js 20+ 或 Bun）".to_string()
+        })?;
+        let list = self.installed();
+        let mut specs: Vec<Value> = Vec::new();
+        for p in list.iter().filter(|p| p.enabled) {
+            let dir_name = if safe_component(&p.dir) {
+                p.dir.clone()
+            } else {
+                package_dir_candidates(&p.package)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default()
+            };
+            if !safe_component(&dir_name) {
+                continue;
+            }
+            let entry = match normalize_rel(&p.entry) {
+                Some(e) => e,
+                None => continue,
+            };
+            let abs = self
+                .root
+                .join("packages")
+                .join(&dir_name)
+                .join(entry.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if abs.is_file() {
+                specs.push(json!({
+                    "id": p.package,
+                    "file": abs.display().to_string(),
+                    "options": p.options,
+                }));
+            }
+        }
+        if specs.is_empty() {
+            return Err("没有可运行的已启用中间件插件（插件文件缺失或未启用）".into());
+        }
+        std::fs::create_dir_all(&self.root).map_err(|e| e.to_string())?;
+        let runner = self.root.join("mw_runner.mjs");
+        crate::registry::atomic_write(&runner, RUNNER_MJS.as_bytes())
+            .map_err(|e| format!("写入 mw_runner.mjs 失败：{e}"))?;
+        let specs_json = serde_json::to_string(&specs).map_err(|e| e.to_string())?;
+        let mut child = Command::new(&runtime)
+            .arg(&runner)
+            .env("RG_MW_SPECS", specs_json)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("启动插件运行时 {runtime} 失败：{e}"))?;
+        let stdin = child.stdin.take();
+        let stdout: ChildStdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "插件运行时 stdout 不可用".to_string())?;
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending_reader = pending.clone();
+        let handle = std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines() {
+                let Ok(line) = line else { break };
+                let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let Some(id) = v.get("id").and_then(Value::as_u64) else {
+                    continue;
+                };
+                if let Some(tx) = pending_reader.lock().remove(&id) {
+                    let _ = tx.send(Ok(line));
+                }
+            }
+            let mut map = pending_reader.lock();
+            for (_, tx) in map.drain() {
+                let _ = tx.send(Err("插件运行时已退出".to_string()));
+            }
+        });
+        Ok(MwWorker {
+            child,
+            stdin,
+            pending,
+            reader: Some(handle),
+            next_id: 1,
+        })
+    }
+
+    fn call_worker(&self, msg: &Value, timeout: Duration) -> Result<Value, String> {
+        let mut wg = self.worker.lock();
+        if wg.is_none() {
+            match self.spawn_worker() {
+                Ok(w) => {
+                    *wg = Some(w);
+                    *self.last_error.lock() = None;
+                }
+                Err(e) => {
+                    *self.last_error.lock() = Some(e.clone());
+                    return Err(e);
+                }
+            }
+        }
+        let w = wg.as_mut().expect("worker must exist");
+        let id = w.next_id;
+        w.next_id = w.next_id.wrapping_add(1);
+        let mut out = msg.clone();
+        if let Some(o) = out.as_object_mut() {
+            o.insert("id".to_string(), json!(id));
+        }
+        let line = format!("{out}\n");
+        if let Some(si) = w.stdin.as_mut() {
+            if let Err(e) = si.write_all(line.as_bytes()).and_then(|_| si.flush()) {
+                *wg = None;
+                let m = format!("写入插件运行时失败：{e}");
+                *self.last_error.lock() = Some(m.clone());
+                return Err(m);
+            }
+        } else {
+            *wg = None;
+            return Err("插件运行时 stdin 不可用".into());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        w.pending.lock().insert(id, tx);
+        match rx.recv_timeout(timeout) {
+            Ok(Ok(line)) => {
+                let v: Value = serde_json::from_str(&line)
+                    .map_err(|e| format!("插件运行时返回非法 JSON：{e}"))?;
+                if v.get("ok").and_then(Value::as_bool) == Some(true) {
+                    Ok(v)
+                } else {
+                    let e = v
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("插件执行失败")
+                        .to_string();
+                    *self.last_error.lock() = Some(e.clone());
+                    Err(e)
+                }
+            }
+            Ok(Err(e)) => {
+                *wg = None;
+                *self.last_error.lock() = Some(e.clone());
+                Err(e)
+            }
+            Err(_) => {
+                *wg = None;
+                let m = format!(
+                    "插件执行超时（{} ms），已重启运行时",
+                    timeout.as_millis()
+                );
+                *self.last_error.lock() = Some(m.clone());
+                Err(m)
+            }
+        }
+    }
+
+    pub fn on_request(&self, session: &str, protocol: &str, payload: &Value) -> ReqOutcome {
+        if !self.has_enabled() {
+            return ReqOutcome::Unchanged;
+        }
+        let msg = json!({
+            "op": "hook",
+            "session": session,
+            "hook": "onRequest",
+            "payload": payload,
+            "info": { "protocol": protocol },
+        });
+        match self.call_worker(&msg, Duration::from_millis(8000)) {
+            Ok(v) => {
+                if let Some(rej) = v.get("rejected").filter(|r| !r.is_null()) {
+                    let status = rej
+                        .get("status")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(400)
+                        .clamp(400, 599) as u16;
+                    let message = rej
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("请求被中间件插件拒绝")
+                        .to_string();
+                    return ReqOutcome::Rejected { status, message };
+                }
+                match v.get("payload") {
+                    Some(next) if next != payload => ReqOutcome::Changed(next.clone()),
+                    _ => ReqOutcome::Unchanged,
+                }
+            }
+            Err(_) => ReqOutcome::Unchanged,
+        }
+    }
+
+    pub fn on_response(
+        &self,
+        session: &str,
+        protocol: &str,
+        status: u16,
+        payload: &Value,
+    ) -> Option<Value> {
+        if !self.has_enabled() {
+            return None;
+        }
+        let msg = json!({
+            "op": "hook",
+            "session": session,
+            "hook": "onResponse",
+            "payload": payload,
+            "info": { "protocol": protocol, "status": status },
+        });
+        match self.call_worker(&msg, Duration::from_millis(8000)) {
+            Ok(v) => match v.get("payload") {
+                Some(next) if next != payload => Some(next.clone()),
+                _ => None,
+            },
+            Err(_) => None,
+        }
+    }
+
+    pub fn on_event(
+        &self,
+        session: &str,
+        protocol: &str,
+        event_name: &str,
+        ev: &Value,
+    ) -> EventOutcome {
+        if !self.has_enabled() {
+            return EventOutcome::Keep;
+        }
+        let msg = json!({
+            "op": "hook",
+            "session": session,
+            "hook": "onEvent",
+            "payload": ev,
+            "info": { "protocol": protocol, "eventName": event_name },
+        });
+        match self.call_worker(&msg, Duration::from_millis(1500)) {
+            Ok(v) => {
+                if v.get("dropped").and_then(Value::as_bool) == Some(true) {
+                    return EventOutcome::Drop;
+                }
+                match v.get("payload") {
+                    Some(next) if next != ev => EventOutcome::Changed(next.clone()),
+                    _ => EventOutcome::Keep,
+                }
+            }
+            Err(_) => EventOutcome::Keep,
+        }
+    }
+
+    pub fn end_session(&self, session: &str) {
+        if !self.has_enabled() {
+            return;
+        }
+        let msg = json!({ "op": "end", "session": session });
+        let _ = self.call_worker(&msg, Duration::from_millis(500));
+    }
+
+    /// 调试用：对一段 Chat 形状请求跑 onRequest 并返回动作（不写回任何请求）。
+    pub fn run_test(&self, payload: &Value) -> Value {
+        let sess = self.new_session();
+        let out = match self.on_request(&sess, "chat", payload) {
+            ReqOutcome::Changed(v) => json!({ "action": "changed", "payload": v }),
+            ReqOutcome::Unchanged => json!({ "action": "unchanged", "payload": payload }),
+            ReqOutcome::Rejected { status, message } => {
+                json!({ "action": "rejected", "status": status, "message": message })
+            }
+        };
+        self.end_session(&sess);
+        out
+    }
+
+    /// 安装/更新一个喜鹊社区中间件插件（从 GitHub 拉取包文件到本地）。
+    pub async fn install(&self, package: &str) -> Result<InstalledPlugin, String> {
+        self.install_from(RAW_BASE, package).await
+    }
+
+    async fn install_from(&self, raw_base: &str, package: &str) -> Result<InstalledPlugin, String> {
+        let pkg = package.trim();
+        if pkg.is_empty()
+            || !pkg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '@' | '/' | '-' | '_' | '.'))
+        {
+            return Err("非法插件包名".into());
+        }
+        let client = http_client()?;
+        let mut found: Option<(String, Value)> = None;
+        let mut last_err = String::new();
+        for cand in package_dir_candidates(pkg) {
+            let url = format!("{raw_base}/{cand}/package.json");
+            match fetch_text(&client, &url).await {
+                Ok(text) => match serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
+                    Ok(v) if v.is_object() => {
+                        found = Some((cand, v));
+                        break;
+                    }
+                    Ok(_) => last_err = format!("{cand}/package.json 不是 JSON 对象"),
+                    Err(e) => last_err = format!("{cand}/package.json 解析失败：{e}"),
+                },
+                Err(e) => last_err = e,
+            }
+        }
+        let Some((dir, pkg_json)) = found else {
+            return Err(format!(
+                "在 magpie-community/plugins 找不到包目录（{last_err}）"
+            ));
+        };
+        let magpie = pkg_json.get("magpie").cloned().unwrap_or(Value::Null);
+        let mut entry = magpie
+            .get("middleware")
+            .or_else(|| magpie.get("gateway"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        if entry.is_none() {
+            if let Some(files) = pkg_json.get("files").and_then(Value::as_array) {
+                for f in files.iter().filter_map(Value::as_str) {
+                    let lf = f.to_ascii_lowercase();
+                    if lf.ends_with(".middleware.js")
+                        || lf.ends_with(".gateway.js")
+                        || lf.ends_with(".middleware.mjs")
+                        || lf.ends_with(".gateway.mjs")
+                    {
+                        entry = Some(f.trim_start_matches("./").to_string());
+                        break;
+                    }
+                }
+            }
+        }
+        let Some(entry_raw) = entry else {
+            return Err(
+                "这个插件没有网关中间件入口（package.json 缺 magpie.middleware / *.middleware.js），当前版本只运行中间件插件"
+                    .to_string(),
+            );
+        };
+        let entry = normalize_rel(&entry_raw).ok_or_else(|| "插件入口路径非法".to_string())?;
+        let default_options = magpie
+            .get("options")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+
+        let pkg_text = serde_json::to_string_pretty(&pkg_json).unwrap_or_else(|_| "{}".into());
+        let mut files: HashMap<String, Vec<u8>> = HashMap::new();
+        files.insert("package.json".to_string(), pkg_text.into_bytes());
+        let mut total_bytes: usize = files["package.json"].len();
+        let mut fetched: HashSet<String> = HashSet::new();
+        fetched.insert("package.json".to_string());
+        let mut queue: VecDeque<String> = VecDeque::new();
+        queue.push_back(entry.clone());
+        let mut queued: HashSet<String> = HashSet::new();
+        queued.insert(entry.clone());
+        while let Some(rel) = queue.pop_front() {
+            if files.len() >= 80 || total_bytes > 4 * 1024 * 1024 {
+                return Err("插件文件过多或过大，已中止安装".into());
+            }
+            if fetched.contains(&rel) {
+                continue;
+            }
+            let url = format!("{raw_base}/{dir}/{rel}");
+            let text = match fetch_text(&client, &url).await {
+                Ok(t) => t,
+                Err(e) => {
+                    if rel == entry {
+                        return Err(format!("下载入口 {rel} 失败：{e}"));
+                    }
+                    continue;
+                }
+            };
+            total_bytes += text.len();
+            fetched.insert(rel.clone());
+            for dep in scan_relative_imports(&text) {
+                for cand in resolve_dep_candidates(&rel, &dep) {
+                    if !fetched.contains(&cand) && queued.insert(cand.clone()) && queued.len() < 160 {
+                        queue.push_back(cand);
+                    }
+                }
+            }
+            files.insert(rel, text.into_bytes());
+        }
+
+        let pkg_root = self.root.join("packages").join(&dir);
+        if pkg_root.is_dir() {
+            std::fs::remove_dir_all(&pkg_root)
+                .map_err(|e| format!("清理旧插件目录失败：{e}"))?;
+        }
+        for (rel, bytes) in &files {
+            let safe_rel = normalize_rel(rel).ok_or_else(|| "插件文件路径非法".to_string())?;
+            let mut out_path = pkg_root.clone();
+            for comp in Path::new(&safe_rel.replace('/', std::path::MAIN_SEPARATOR_STR)).components() {
+                if let Component::Normal(part) = comp {
+                    out_path.push(part);
+                }
+            }
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("创建插件目录失败：{e}"))?;
+            }
+            std::fs::write(&out_path, bytes).map_err(|e| format!("写入插件文件失败：{e}"))?;
+        }
+
+        let mut file_list: Vec<String> = files.keys().cloned().collect();
+        file_list.sort();
+        let mut st = self.state.lock();
+        let existing = st.installed.iter().find(|p| p.package == pkg).cloned();
+        let rec = InstalledPlugin {
+            package: pkg.to_string(),
+            name: pkg_json
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| pkg.to_string()),
+            kind: "middleware".to_string(),
+            dir: dir.clone(),
+            version: pkg_json
+                .get("version")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            description: pkg_json
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            enabled: existing.as_ref().map(|p| p.enabled).unwrap_or(true),
+            entry: entry.clone(),
+            options: existing
+                .as_ref()
+                .map(|p| p.options.clone())
+                .unwrap_or_else(|| default_options.clone()),
+            default_options,
+            files: file_list,
+            installed_at: now_unix(),
+            source: "magpie-community/plugins".to_string(),
+        };
+        if let Some(pos) = st.installed.iter().position(|p| p.package == pkg) {
+            st.installed[pos] = rec.clone();
+        } else {
+            st.installed.push(rec.clone());
+        }
+        let list = st.installed.clone();
+        drop(st);
+        self.persist(&list)?;
+        self.reset_worker();
+        self.set_flag(&list);
+        Ok(rec)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "gw_mw_{tag}_{}_{}",
+            std::process::id(),
+            crate::state::now_millis()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn cleanup(dir: &Path) {
+        for _ in 0..20 {
+            if std::fs::remove_dir_all(dir).is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bundled_registry_snapshot_parses_with_middleware_entries() {
+        let ps = parse_registry(BUNDLED_REGISTRY).expect("bundled registry should parse");
+        assert!(ps.len() >= 100, "bundled snapshot too small: {}", ps.len());
+        let mw = ps.iter().filter(|p| p.kind == "middleware").count();
+        assert!(mw >= 20, "bundled middleware count too small: {mw}");
+        let mm = ps
+            .iter()
+            .find(|p| p.package == "@magpie-community/middleware-model-map")
+            .expect("model-map should be in bundled snapshot");
+        assert_eq!(mm.name, "Model Map");
+        assert!(mm.installable());
+        assert!(!mm.summary_zh.is_empty() || !mm.summary_en.is_empty());
+    }
+
+    #[test]
+    fn parse_registry_reads_kinds_summaries_and_dirs() {
+        let sample = r#"{
+          "plugins": [
+            {"package":"@magpie-community/middleware-model-map","name":"Model Map","kind":"middleware","community":true,
+             "summary":{"en":"Map models","zh":"模型重定向"}},
+            {"package":"@magpie-community/gateway-hindsight","name":"Hindsight Memory","kind":"middleware","community":true,
+             "summary":{"en":"Memory","zh":"长期记忆"},"providers":["hindsight"]},
+            {"package":"@magpie-community/grok","name":"Grok","kind":"","summary":"plain summary"},
+            {"package":"@magpie-community/middleware-empty","name":"","kind":"Middleware","icon":"x"}
+          ]
+        }"#;
+        let ps = parse_registry(sample).expect("parse");
+        assert_eq!(ps.len(), 4);
+        let mm = ps.iter().find(|p| p.package.ends_with("model-map")).unwrap();
+        assert_eq!(mm.name, "Model Map");
+        assert_eq!(mm.kind, "middleware");
+        assert_eq!(mm.summary_zh, "模型重定向");
+        assert_eq!(mm.summary_en, "Map models");
+        assert_eq!(mm.dir, "middleware-model-map");
+        assert!(mm.installable());
+        assert!(mm.to_view()["installable"].as_bool().unwrap());
+        let hs = ps.iter().find(|p| p.package.ends_with("hindsight")).unwrap();
+        assert_eq!(hs.dir, "gateway-hindsight");
+        assert_eq!(hs.providers, vec!["hindsight".to_string()]);
+        let grok = ps.iter().find(|p| p.package.ends_with("grok")).unwrap();
+        assert_eq!(grok.kind, "");
+        assert_eq!(grok.summary_en, "plain summary");
+        assert!(!grok.installable());
+        let empty = ps.iter().find(|p| p.package.ends_with("middleware-empty")).unwrap();
+        assert_eq!(empty.name, "@magpie-community/middleware-empty");
+        assert_eq!(empty.kind, "middleware");
+        assert_eq!(empty.icon.as_deref(), Some("x"));
+        // 排序按名称不区分大小写
+        let names: Vec<&str> = ps.iter().map(|p| p.name.as_str()).collect();
+        let mut sorted = names.clone();
+        sorted.sort_by_key(|s| s.to_lowercase());
+        assert_eq!(names, sorted);
+        assert!(parse_registry("not json").is_err());
+        assert!(parse_registry("{}").is_err());
+        let bom = format!("\u{feff}{sample}");
+        assert_eq!(parse_registry(&bom).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn dir_candidates_paths_and_import_scanning_edges() {
+        assert_eq!(
+            package_dir_candidates("@magpie-community/middleware-model-map"),
+            vec!["middleware-model-map".to_string(), "model-map".to_string()]
+        );
+        assert_eq!(
+            package_dir_candidates("@magpie-community/gateway-hindsight"),
+            vec!["gateway-hindsight".to_string(), "hindsight".to_string()]
+        );
+        assert_eq!(
+            package_dir_candidates("@magpie-community/hooks-mail-watch"),
+            vec!["hooks-mail-watch".to_string(), "mail-watch".to_string()]
+        );
+        assert_eq!(package_dir_candidates("plain"), vec!["plain".to_string()]);
+        assert!(package_dir_candidates("").is_empty());
+        assert_eq!(package_dir_candidates("../evil"), vec!["evil".to_string()]);
+        assert!(package_dir_candidates("@magpie-community/").is_empty());
+        assert!(package_dir_candidates("@magpie-community/..").is_empty());
+
+        assert_eq!(normalize_rel("./a/b.js").as_deref(), Some("a/b.js"));
+        assert_eq!(normalize_rel("a\\b.js").as_deref(), Some("a/b.js"));
+        assert!(normalize_rel("../x.js").is_none());
+        assert!(normalize_rel("/etc/passwd").is_none());
+        assert!(normalize_rel("C:foo.js").is_none());
+        assert!(normalize_rel(".").is_none());
+
+        let src = r#"
+            import { a } from "./lib/a.mjs";
+            import "./side.js";
+            export { b } from './lib/b.js';
+            const c = await import("./c.mjs");
+            import fs from "node:fs";
+        "#;
+        let imps = scan_relative_imports(src);
+        assert_eq!(
+            imps,
+            vec!["./lib/a.mjs", "./side.js", "./lib/b.js", "./c.mjs"]
+        );
+        assert!(scan_relative_imports("import x from 'pkg/name'").is_empty());
+
+        let cands = resolve_dep_candidates("src/entry.mjs", "./lib/util");
+        assert_eq!(cands[0], "src/lib/util.js");
+        assert!(cands.contains(&"src/lib/util.mjs".to_string()));
+        assert!(cands.contains(&"src/lib/util/index.js".to_string()));
+        let exact = resolve_dep_candidates("entry.mjs", "./x.json");
+        assert_eq!(exact, vec!["x.json".to_string()]);
+        // 同包内向上回溯允许，逃出包根拒绝
+        assert_eq!(
+            resolve_dep_candidates("a/b/c.js", "../d.js"),
+            vec!["a/d.js".to_string()]
+        );
+        assert!(resolve_dep_candidates("a.js", "../../escape.js").is_empty());
+        let _ = parent_dir("a/b/c.js");
+        assert_eq!(parent_dir("a/b/c.js"), "a/b");
+        assert_eq!(parent_dir("c.js"), "");
+        assert!(safe_component("model-map"));
+        assert!(!safe_component("../x"));
+        assert!(!safe_component(""));
+    }
+
+    #[test]
+    fn installed_store_toggle_options_uninstall_and_corrupt_stash() {
+        let dir = temp_root("store");
+        let cfg = dir.join("cfg");
+        std::fs::create_dir_all(cfg.join("plugin_market").join("packages").join("model-map"))
+            .unwrap();
+        let mw = cfg
+            .join("plugin_market")
+            .join("packages")
+            .join("model-map")
+            .join("model-map.middleware.js");
+        std::fs::write(&mw, "export function onRequest(body){ return body; }\n").unwrap();
+        let seed = json!([{
+            "package": "@magpie-community/middleware-model-map",
+            "name": "@magpie-community/middleware-model-map",
+            "kind": "middleware",
+            "dir": "model-map",
+            "version": "0.1.2",
+            "description": "model mapping",
+            "enabled": false,
+            "entry": "model-map.middleware.js",
+            "options": {"mapping": {"fast": "deepseek-chat"}},
+            "default_options": {"mapping": {}},
+            "files": ["package.json", "model-map.middleware.js"],
+            "installed_at": 1,
+            "source": "magpie-community/plugins"
+        }]);
+        std::fs::write(
+            cfg.join("plugin_market").join("installed.json"),
+            serde_json::to_string_pretty(&seed).unwrap(),
+        )
+        .unwrap();
+
+        let market = PluginMarket::open_lazy(&cfg);
+        assert!(!market.has_enabled());
+        let list = market.installed();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].options["mapping"]["fast"], "deepseek-chat");
+        assert!(market.status()["enabled_count"].as_u64().unwrap() == 0);
+
+        // 启用/停用
+        let rec = market
+            .set_enabled("@magpie-community/middleware-model-map", true)
+            .unwrap();
+        assert!(rec.enabled);
+        assert!(market.has_enabled());
+        assert_eq!(market.status()["enabled_count"].as_u64(), Some(1));
+        // 落盘后再读一致
+        let market2 = PluginMarket::open_lazy(&cfg);
+        assert!(market2.has_enabled());
+        assert!(market2.installed()[0].enabled);
+        // 未安装包报错
+        assert!(market.set_enabled("nope", true).is_err());
+        assert!(market.set_options("nope", json!({})).is_err());
+        assert!(market.uninstall("nope").is_err());
+        // 选项必须为对象
+        assert!(market
+            .set_options("@magpie-community/middleware-model-map", json!([1, 2]))
+            .is_err());
+        let rec = market
+            .set_options(
+                "@magpie-community/middleware-model-map",
+                json!({"mapping": {"fast": "glm-4"}, "keep_upstream_name": true}),
+            )
+            .unwrap();
+        assert_eq!(rec.options["mapping"]["fast"], "glm-4");
+        assert_eq!(market.installed()[0].options["keep_upstream_name"], json!(true));
+
+        // 卸载：记录与包目录都清掉
+        let removed = market
+            .uninstall("@magpie-community/middleware-model-map")
+            .unwrap();
+        assert_eq!(removed.dir, "model-map");
+        assert!(market.installed().is_empty());
+        assert!(!market.has_enabled());
+        assert!(!cfg
+            .join("plugin_market")
+            .join("packages")
+            .join("model-map")
+            .exists());
+
+        // 损坏的 installed.json 会被留证并视为空清单
+        std::fs::write(cfg.join("plugin_market").join("installed.json"), b"{broken").unwrap();
+        let market3 = PluginMarket::open_lazy(&cfg);
+        assert!(market3.installed().is_empty());
+        let has_stash = std::fs::read_dir(cfg.join("plugin_market"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| {
+                let n = e.file_name().to_string_lossy().to_string();
+                n.starts_with("installed.corrupt.")
+            });
+        assert!(has_stash, "损坏的 installed.json 应落一份 *.corrupt.* 备份");
+
+        drop(market);
+        drop(market2);
+        drop(market3);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn esm_runner_maps_restores_rejects_and_reports_missing_runtime_gently() {
+        let dir = temp_root("runner");
+        let cfg = dir.join("cfg");
+        let pkg_dir = cfg.join("plugin_market").join("packages").join("demo");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        let plugin_js = r#"
+export function onRequest(body, ctx) {
+  if (body.model === "blocked") { ctx.reject(451, "blocked by demo"); return; }
+  if (typeof body.model === "string") { ctx.state.asked = body.model; body.model = "mapped-" + body.model; return body; }
+}
+export function onResponse(body, ctx) {
+  if (ctx.state.asked && typeof body.model === "string") { body.model = ctx.state.asked; return body; }
+}
+"#;
+        std::fs::write(pkg_dir.join("demo.middleware.js"), plugin_js).unwrap();
+        let seed = json!([{
+            "package": "@magpie-community/middleware-demo",
+            "name": "@magpie-community/middleware-demo",
+            "kind": "middleware",
+            "dir": "demo",
+            "version": "1.0.0",
+            "description": "demo",
+            "enabled": true,
+            "entry": "demo.middleware.js",
+            "options": {},
+            "default_options": {},
+            "files": ["demo.middleware.js"],
+            "installed_at": 1,
+            "source": "magpie-community/plugins"
+        }]);
+        std::fs::write(
+            cfg.join("plugin_market").join("installed.json"),
+            serde_json::to_string_pretty(&seed).unwrap(),
+        )
+        .unwrap();
+        let market = PluginMarket::open_lazy(&cfg);
+        assert!(market.has_enabled());
+        if detect_runtime().is_none() {
+            // 没有 node/bun 时：请求透传（fail-open），并把错误记到 last_error
+            let payload = json!({"model": "fast", "messages": []});
+            assert_eq!(market.on_request("s1", "chat", &payload), ReqOutcome::Unchanged);
+            assert!(market.status()["last_error"].is_string());
+        } else {
+            let payload = json!({"model": "fast", "messages": []});
+            let out = market.on_request("s1", "chat", &payload);
+            match out {
+                ReqOutcome::Changed(v) => assert_eq!(v["model"], "mapped-fast"),
+                other => panic!("unexpected onRequest outcome: {other:?}"),
+            }
+            let resp = json!({"id": "x", "model": "mapped-fast", "choices": []});
+            let mapped = market
+                .on_response("s1", "chat", 200, &resp)
+                .expect("onResponse should rewrite model");
+            assert_eq!(mapped["model"], "fast");
+            // 同一会话第二次拒绝：ctx.reject 触发 451
+            let blocked = json!({"model": "blocked", "messages": []});
+            match market.on_request("s2", "chat", &blocked) {
+                ReqOutcome::Rejected { status, message } => {
+                    assert_eq!(status, 451);
+                    assert!(message.contains("blocked by demo"), "{message}");
+                }
+                other => panic!("unexpected reject outcome: {other:?}"),
+            }
+            // 未导出 onEvent 的插件保持原事件
+            assert_eq!(
+                market.on_event("s1", "chat", "delta", &json!({"a": 1})),
+                EventOutcome::Keep
+            );
+            // 调试入口：动作与真实链路一致
+            let t = market.run_test(&payload);
+            assert_eq!(t["action"], "changed");
+            assert_eq!(t["payload"]["model"], "mapped-fast");
+            assert_eq!(market.on_request("s1", "chat", &payload), ReqOutcome::Changed(json!({"model": "mapped-fast", "messages": []})));
+            market.end_session("s1");
+            market.end_session("s2");
+        }
+        // 停用后热路径直接短路
+        market
+            .set_enabled("@magpie-community/middleware-demo", false)
+            .unwrap();
+        assert!(!market.has_enabled());
+        assert_eq!(
+            market.on_request("s3", "chat", &json!({"model": "fast"})),
+            ReqOutcome::Unchanged
+        );
+        drop(market);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn install_from_mock_raw_serves_package_entry_and_relative_imports() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicBool;
+
+        let dir = temp_root("install");
+        let cfg = dir.join("cfg");
+        let files: HashMap<&'static str, &'static str> = HashMap::from([
+            (
+                "/raw/demo/package.json",
+                r#"{"name":"@magpie-community/middleware-demo","version":"2.1.0","description":"mock demo","type":"module","magpie":{"middleware":"./demo.middleware.js","options":{"flag":true}}}"#,
+            ),
+            (
+                "/raw/demo/demo.middleware.js",
+                "import { helper } from \"./lib/helper.mjs\";\nexport function onRequest(body){ body.model = helper(body.model); return body; }\n",
+            ),
+            (
+                "/raw/demo/lib/helper.mjs",
+                "import { suffix } from './util';\nexport function helper(m){ return String(m) + suffix; }\n",
+            ),
+            ("/raw/demo/lib/util.js", "export const suffix = '-imported';\n"),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = stop.clone();
+        let srv = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            loop {
+                if stop_srv.load(Ordering::Relaxed) {
+                    break;
+                }
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 2048];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let path = req
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("/")
+                            .split('?')
+                            .next()
+                            .unwrap_or("/");
+                        let (status, body) = match files.get(path) {
+                            Some(b) => ("200 OK", b.to_string()),
+                            None => ("404 Not Found", "not found".to_string()),
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let base = format!("http://127.0.0.1:{port}/raw");
+        let market = PluginMarket::open_lazy(&cfg);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let rec = rt
+            .block_on(market.install_from(&base, "@magpie-community/middleware-demo"))
+            .expect("mock install should succeed");
+        assert_eq!(rec.dir, "demo");
+        assert_eq!(rec.version, "2.1.0");
+        assert_eq!(rec.entry, "demo.middleware.js");
+        assert!(rec.enabled);
+        assert_eq!(rec.default_options["flag"], json!(true));
+        assert_eq!(rec.options["flag"], json!(true));
+        assert!(rec.files.iter().any(|f| f == "lib/helper.mjs"), "{:?}", rec.files);
+        assert!(rec.files.iter().any(|f| f == "lib/util.js"), "{:?}", rec.files);
+        assert!(!rec.files.iter().any(|f| f == "lib/helper.js"));
+        let on_disk = cfg
+            .join("plugin_market")
+            .join("packages")
+            .join("demo")
+            .join("lib")
+            .join("util.js");
+        assert!(on_disk.is_file(), "transitive relative import should be saved");
+        assert!(market.has_enabled());
+        // 找不到包 → 明确报错，不落半截状态
+        let err = rt
+            .block_on(market.install_from(&base, "@magpie-community/middleware-missing"))
+            .expect_err("missing package must error");
+        assert!(err.contains("找不到包目录"), "{err}");
+        // 入口未声明且 files 里也没有中间件 → 说明只支持中间件
+        drop(rt);
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        drop(market);
+        cleanup(&dir);
+    }
+}

@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
+  Blocks,
   CalendarCheck,
   Cpu,
   ExternalLink,
@@ -63,6 +64,7 @@ const GROUPS: {
       },
       { key: 'pool', icon: Globe, badge: (s) => fmtCompact(s.pool?.alive || 0) },
       { key: 'ecosystem', icon: Layers },
+      { key: 'plugins', icon: Blocks },
     ],
   },
   {

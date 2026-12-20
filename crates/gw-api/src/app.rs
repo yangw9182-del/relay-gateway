@@ -74,6 +74,8 @@ pub struct App {
     pub ops_ext: Arc<crate::ops_ext::OpsExtStore>,
     pub cli_bridge: Arc<gw_runtime::cli_bridge::CliBridgeManager>,
     pub bun_host: Arc<gw_runtime::bun_host::BunPluginHost>,
+    /// 喜鹊（magpie）插件市场：已安装中间件清单、配置与按需 node/bun 运行时
+    pub plugin_market: Arc<gw_runtime::plugin_market::PluginMarket>,
     pub privacy_masking: AtomicBool,
     pub mask_stats: Arc<MaskStats>,
     /// 进程内的「上游单请求字节上限」记忆（§4.239 请求体拟合与拒绝后重发用）。
@@ -191,6 +193,7 @@ impl App {
         let ops_ext = crate::ops_ext::OpsExtStore::open_lazy(cfg_dir);
         let cli_bridge = gw_runtime::cli_bridge::CliBridgeManager::new_disabled();
         let bun_host = gw_runtime::bun_host::BunPluginHost::open_lazy(cfg_dir);
+        let plugin_market = gw_runtime::plugin_market::PluginMarket::open_lazy(cfg_dir);
         let masking_on = registry
             .snapshot()
             .cfg
@@ -220,6 +223,7 @@ impl App {
             ops_ext,
             cli_bridge,
             bun_host,
+            plugin_market,
             privacy_masking: AtomicBool::new(masking_on),
             mask_stats: Arc::new(MaskStats::default()),
             body_caps: Arc::new(gw_runtime::bodycap::BodyCaps::default()),
