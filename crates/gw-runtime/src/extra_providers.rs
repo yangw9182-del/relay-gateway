@@ -1213,4 +1213,650 @@ mod tests {
         assert_eq!(res.email.as_deref(), Some("a@b.c"));
         assert!(!res.expired);
     }
+    // ---- §4.418：extra_providers.rs 三个纯测试直测 Qoder 模型名归一/三段编码/签名路径/SSE 信封拆包、CodeArts RFC3986/query/凭据解析/签名向量与指纹、find_first_str/JWT 解码边角 ----
+    #[test]
+    fn resolve_qoder_model_encode_signature_path_and_uuid_edges() {
+        let cases: &[(&str, &str, &str, bool)] = &[
+            ("qwen4max", "Qwen4-Max", "qmodel_latest", true),
+            ("qmodel-latest", "Qwen4-Max", "qmodel_latest", true),
+            (" Qwen 4-Max ", "Qwen4-Max", "qmodel_latest", true),
+            ("qwen3.8max", "Qwen3.8-Max", "qmodel_38max", true),
+            ("qmodel-38-max", "Qwen3.8-Max", "qmodel_38max", true),
+            ("qwen3.8flash", "Qwen3.8-Flash", "qfmodel", true),
+            ("QFModel", "Qwen3.8-Flash", "qfmodel", true),
+            ("deepseek-v4-pro", "DeepSeek-V4-Pro", "dmodel", true),
+            ("dmodel", "DeepSeek-V4-Pro", "dmodel", true),
+            ("deepseekflash", "DeepSeek-Flash", "dfmodel", false),
+            ("deepseek-4.1-flash", "DeepSeek-Flash", "dfmodel", false),
+            ("dfmodel", "DeepSeek-Flash", "dfmodel", false),
+            ("kimi-k3.1-pro", "Kimi-K3.1-Pro", "kmodel_latest", false),
+            ("Kimi K3", "Kimi-K3.1-Pro", "kmodel_latest", false),
+            ("kmodel-late", "Kimi-K3.1-Pro", "kmodel_latest", false),
+            ("kmodel-full", "Kimi-K3.1-Pro", "kmodel_latest", false),
+            ("kmodel-flash", "Kimi-K3.1-Pro", "kmodel_latest", false),
+            ("kmodel-latest", "Kimi-K3.1-Pro", "kmodel_latest", false),
+            ("glm5.4", "GLM-5.4", "gmodel_latest", true),
+            ("glm-5.3", "GLM-5.4", "gmodel_latest", true),
+            ("gmodel-latest", "GLM-5.4", "gmodel_latest", true),
+            ("gmodel", "GLM-5.4", "gmodel_latest", true),
+            ("step-5-preview", "Step-5-Preview", "jmodel", true),
+            ("jmodel", "Step-5-Preview", "jmodel", true),
+            ("minimax-m3.1-flash", "MiniMax-M3.1-Flash", "mmodel", true),
+            ("minimax-m2.7", "MiniMax-M3.1-Flash", "mmodel", true),
+            ("mmodel", "MiniMax-M3.1-Flash", "mmodel", true),
+            ("hunger-g", "HungerG", "hmodel", true),
+            ("hmodel", "HungerG", "hmodel", true),
+        ];
+        for (input, disp, key, reasoning) in cases {
+            assert_eq!(
+                resolve_qoder_model_key(input),
+                (disp.to_string(), key.to_string(), *reasoning),
+                "{input}"
+            );
+        }
+        for builtin in QODER_BUILTIN_MODELS {
+            let (disp, _key, _r) = resolve_qoder_model_key(builtin);
+            assert_eq!(&disp, builtin, "{builtin}");
+        }
+        assert_eq!(
+            resolve_qoder_model_key(" Custom-Model "),
+            (
+                " Custom-Model ".to_string(),
+                " Custom-Model ".to_string(),
+                false
+            )
+        );
+        assert_eq!(
+            resolve_qoder_model_key("glm-5.2"),
+            ("glm-5.2".to_string(), "glm-5.2".to_string(), false)
+        );
+        assert_eq!(
+            resolve_qoder_model_key(""),
+            (String::new(), String::new(), false)
+        );
+
+        let vectors: &[(&[u8], &[u8])] = &[
+            (b"hi", b"$HzP"),
+            (b"abc", b"MSK#"),
+            (b"abcd", b"$$KMD_#S"),
+            (b"a", b"$p$#"),
+            (b"ab", b"$SB#"),
+            (b"hello world", b"YuHp$Hq&J(WPHFru"),
+            (b"\x00\xff\x01", b"dvq_"),
+            (b"", b""),
+        ];
+        for (plain, want) in vectors {
+            let got = encode_qoder_body(plain);
+            assert_eq!(&got[..], *want, "{plain:?}");
+            for &b in &got {
+                assert!(b == b'$' || QODER_CUSTOM_ALPHABET.contains(&b), "{b}");
+            }
+        }
+        let same = encode_qoder_body(b"hello world");
+        assert_eq!(same, encode_qoder_body(b"hello world"));
+        assert_eq!(encode_qoder_body(b"hi").len(), 4);
+        for n in 1..=40usize {
+            let src = vec![b'x'; n];
+            let enc = encode_qoder_body(&src);
+            let expect_len = base64::engine::general_purpose::STANDARD.encode(&src).len();
+            assert_eq!(enc.len(), expect_len, "n={n}");
+        }
+
+        assert_eq!(
+            qoder_signature_path("https://gateway.qoder.com.cn/algo/api/v2/x?Encode=1").unwrap(),
+            "/api/v2/x"
+        );
+        assert_eq!(
+            qoder_signature_path("https://h.example.com/algo").unwrap(),
+            ""
+        );
+        assert_eq!(
+            qoder_signature_path("https://h.example.com/foo/algo/bar").unwrap(),
+            "/foo/algo/bar"
+        );
+        assert_eq!(
+            qoder_signature_path("https://h.example.com/algorithm/x").unwrap(),
+            "rithm/x"
+        );
+        assert_eq!(qoder_signature_path("https://h.example.com").unwrap(), "/");
+        assert!(qoder_signature_path("not a url")
+            .unwrap_err()
+            .contains("请求地址无效"));
+
+        let os = qoder_machine_os();
+        assert!(
+            [
+                "x86_64_windows",
+                "aarch64_windows",
+                "x86_64_darwin",
+                "aarch64_darwin",
+                "x86_64_linux",
+                "aarch64_linux"
+            ]
+            .contains(&os.as_str()),
+            "{os}"
+        );
+
+        let simple = uuid_v4_simple();
+        assert_eq!(simple.len(), 32);
+        assert!(simple
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert_eq!(&simple[12..13], "4");
+        assert!(matches!(&simple[16..17], "8" | "9" | "a" | "b"));
+        let hyphen = uuid_v4_hyphenated();
+        assert_eq!(hyphen.len(), 36);
+        let parts: Vec<&str> = hyphen.split('-').collect();
+        assert_eq!(
+            parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+            vec![8, 4, 4, 4, 12]
+        );
+        assert_eq!(&parts[2][..1], "4");
+        assert!(matches!(&parts[3][..1], "8" | "9" | "a" | "b"));
+        assert!(hyphen
+            .bytes()
+            .filter(|b| *b != b'-')
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert_ne!(hyphen, uuid_v4_hyphenated());
+        assert_ne!(simple, uuid_v4_simple());
+        let rh = random_hex(4);
+        assert_eq!(rh.len(), 8);
+        assert!(rh
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert_ne!(rh, random_hex(4));
+        assert_eq!(random_hex(0), "");
+        assert_eq!(hex_lower(&[0x00, 0x0f, 0xff, 0xa5]), "000fffa5");
+        assert_eq!(hex_lower(&[]), "");
+    }
+
+    #[test]
+    fn qoder_unwrap_sse_rfc3986_query_and_codearts_parse_creds_edges() {
+        assert!(matches!(qoder_unwrap_sse_data(""), QoderSseUnwrapped::Skip));
+        assert!(matches!(
+            qoder_unwrap_sse_data("   \n\t "),
+            QoderSseUnwrapped::Skip
+        ));
+        assert!(matches!(
+            qoder_unwrap_sse_data("[DONE]"),
+            QoderSseUnwrapped::Done
+        ));
+        assert!(matches!(
+            qoder_unwrap_sse_data("  [DONE] \n"),
+            QoderSseUnwrapped::Done
+        ));
+        assert!(matches!(
+            qoder_unwrap_sse_data("not json"),
+            QoderSseUnwrapped::Skip
+        ));
+        assert!(matches!(
+            qoder_unwrap_sse_data("{\"statusCodeValue\":200}"),
+            QoderSseUnwrapped::Skip
+        ));
+        assert!(matches!(
+            qoder_unwrap_sse_data("{}"),
+            QoderSseUnwrapped::Skip
+        ));
+        assert!(matches!(
+            qoder_unwrap_sse_data("{\"body\":null}"),
+            QoderSseUnwrapped::Skip
+        ));
+        assert!(matches!(
+            qoder_unwrap_sse_data("{\"body\":\"[DONE]\"}"),
+            QoderSseUnwrapped::Done
+        ));
+        assert!(matches!(
+            qoder_unwrap_sse_data("{\"body\":\"plain text\"}"),
+            QoderSseUnwrapped::Skip
+        ));
+        assert!(matches!(
+            qoder_unwrap_sse_data("{\"body\":\"\"}"),
+            QoderSseUnwrapped::Skip
+        ));
+        match qoder_unwrap_sse_data("{\"statusCodeValue\":200,\"body\":\"{\\\"a\\\":1}\"}") {
+            QoderSseUnwrapped::Chunk(v) => assert_eq!(v, json!({"a": 1})),
+            _ => panic!("expected chunk"),
+        }
+        match qoder_unwrap_sse_data("{\"statusCodeValue\":200,\"body\":[1,2,{\"k\":true}]}") {
+            QoderSseUnwrapped::Chunk(v) => assert_eq!(v, json!([1, 2, {"k": true}])),
+            _ => panic!("expected chunk"),
+        }
+        match qoder_unwrap_sse_data("{\"body\":42}") {
+            QoderSseUnwrapped::Chunk(v) => assert_eq!(v, json!(42)),
+            _ => panic!("expected chunk"),
+        }
+        match qoder_unwrap_sse_data("{\"statusCodeValue\":\"200\",\"body\":{\"ok\":1}}") {
+            QoderSseUnwrapped::Chunk(v) => assert_eq!(v, json!({"ok": 1})),
+            _ => panic!("expected chunk"),
+        }
+        match qoder_unwrap_sse_data("{\"statusCodeValue\":429,\"body\":\"busy\"}") {
+            QoderSseUnwrapped::Err(code, msg) => {
+                assert_eq!(code, 429);
+                assert_eq!(msg, "busy");
+            }
+            _ => panic!("expected err"),
+        }
+        match qoder_unwrap_sse_data("{\"statusCodeValue\":401,\"body\":{\"error\":\"bad\"}}") {
+            QoderSseUnwrapped::Err(code, msg) => {
+                assert_eq!(code, 401);
+                assert_eq!(msg, "{\"error\":\"bad\"}");
+            }
+            _ => panic!("expected err"),
+        }
+        match qoder_unwrap_sse_data("{\"statusCodeValue\":500}") {
+            QoderSseUnwrapped::Err(code, msg) => {
+                assert_eq!(code, 500);
+                assert_eq!(msg, "");
+            }
+            _ => panic!("expected err"),
+        }
+        match qoder_unwrap_sse_data("{\"statusCodeValue\":999,\"body\":\"x\"}") {
+            QoderSseUnwrapped::Err(code, msg) => {
+                assert_eq!(code, 502);
+                assert_eq!(msg, "x");
+            }
+            _ => panic!("expected err"),
+        }
+        match qoder_unwrap_sse_data("{\"statusCodeValue\":42,\"body\":\"x\"}") {
+            QoderSseUnwrapped::Err(code, _) => assert_eq!(code, 502),
+            _ => panic!("expected err"),
+        }
+        match qoder_unwrap_sse_data("{\"statusCodeValue\":599,\"body\":null}") {
+            QoderSseUnwrapped::Err(code, msg) => {
+                assert_eq!(code, 599);
+                assert_eq!(msg, "null");
+            }
+            _ => panic!("expected err"),
+        }
+        match qoder_unwrap_sse_data("{\"statusCodeValue\":100,\"body\":\"[DONE]\"}") {
+            QoderSseUnwrapped::Err(code, msg) => {
+                assert_eq!(code, 100);
+                assert_eq!(msg, "[DONE]");
+            }
+            _ => panic!("expected err"),
+        }
+
+        assert_eq!(rfc3986_encode(""), "");
+        assert_eq!(rfc3986_encode("AZaz09-_.~"), "AZaz09-_.~");
+        assert_eq!(
+            rfc3986_encode("A-Z a_z.~0/9?&=#中"),
+            "A-Z%20a_z.~0%2F9%3F%26%3D%23%E4%B8%AD"
+        );
+        assert_eq!(rfc3986_encode("%20"), "%2520");
+        assert_eq!(rfc3986_encode("a+b"), "a%2Bb");
+        assert_eq!(rfc3986_encode(" x"), "%20x");
+
+        let u = url::Url::parse("https://h.example.com/p?b=2&a=1&a=0&c=x%20y&d=%2F&e").unwrap();
+        assert_eq!(canonical_query_str(&u), "a=0&a=1&b=2&c=x%20y&d=%2F&e=");
+        let u2 = url::Url::parse("https://h.example.com/p?b%20k=1&a=2&a=1").unwrap();
+        assert_eq!(canonical_query_str(&u2), "a=1&a=2&b%20k=1");
+        let u3 = url::Url::parse("https://h.example.com/p").unwrap();
+        assert_eq!(canonical_query_str(&u3), "");
+
+        assert_eq!(
+            codearts_parse_creds("  AK1 : SK1  "),
+            Ok(("AK1".into(), "SK1".into(), None))
+        );
+        assert_eq!(
+            codearts_parse_creds("a:b:c"),
+            Ok(("a".into(), "b:c".into(), None))
+        );
+        assert_eq!(
+            codearts_parse_creds("{\"ak\":\" A \",\"sk\":\" S \",\"security_token\":\" T \"}"),
+            Ok(("A".into(), "S".into(), Some("T".into())))
+        );
+        assert_eq!(
+            codearts_parse_creds(
+                "{\"nested\":{\"access_key\":\"x\",\"secretKey\":\"y\"},\"securityToken\":\"z\"}"
+            ),
+            Ok(("x".into(), "y".into(), Some("z".into())))
+        );
+        assert_eq!(
+            codearts_parse_creds(
+                "{\"access_key_id\":\"  \",\"accessKey\":\"k\",\"secret_access_key\":\"s\"}"
+            ),
+            Ok(("k".into(), "s".into(), None))
+        );
+        assert_eq!(
+            codearts_parse_creds("{\"ak\":7,\"sk\":\"s\"}").unwrap_err(),
+            "CodeArts JSON 缺少 ak"
+        );
+        assert_eq!(
+            codearts_parse_creds("{\"ak\":\"k\",\"sk\":\"  \"}").unwrap_err(),
+            "CodeArts JSON 缺少 sk"
+        );
+        assert!(codearts_parse_creds("{bad json")
+            .unwrap_err()
+            .contains("CodeArts JSON 凭证无效"));
+        for bad in [
+            ":sk", "ak:", " : ", "plain", "", "  ", "[1,2]", "a:b", " ak :  ",
+        ] {
+            let got = codearts_parse_creds(bad);
+            if bad == "a:b" {
+                assert_eq!(got, Ok(("a".into(), "b".into(), None)));
+            } else if bad == " ak :  " {
+                assert!(got.is_err(), "{bad}");
+            } else {
+                assert!(got.is_err(), "{bad}");
+                if !bad.starts_with('{') {
+                    assert!(got.unwrap_err().contains("AK:SK"), "{bad}");
+                }
+            }
+        }
+
+        let v = json!({"x": 1, "k2": "  ", "k1": 5, "nested": {"k1": " hit "}});
+        assert_eq!(find_first_str(&v, &["k1", "k2"]), Some("hit".to_string()));
+        assert_eq!(
+            find_first_str(&json!({"k2": " v2 ", "k1": " v1 "}), &["k1", "k2"]),
+            Some("v1".to_string())
+        );
+        assert_eq!(
+            find_first_str(&json!([{"a": 1}, {"deep": {"a": " arr "}}]), &["a"]),
+            Some("arr".to_string())
+        );
+        assert_eq!(
+            find_first_str(&json!({"arr": [1, {"b": " in "}], "a": ""}), &["a", "b"]),
+            Some("in".to_string())
+        );
+        assert_eq!(find_first_str(&json!("str"), &["a"]), None);
+        assert_eq!(find_first_str(&json!(null), &["a"]), None);
+        assert_eq!(find_first_str(&json!([]), &["a"]), None);
+        assert_eq!(find_first_str(&json!({"a": "x"}), &[]), None);
+        assert_eq!(
+            find_first_str(&json!({"a": "\u{3000} x \n"}), &["a"]),
+            Some("x".to_string())
+        );
+    }
+
+    #[test]
+    fn sign_codearts_vectors_fingerprint_and_decode_jwt_edges() {
+        let h1 = sign_codearts_request(
+            "AK",
+            "SK",
+            None,
+            "acc",
+            "GET",
+            "https://h.example.com:8443/p/a?z=1&a=%20x",
+            b"",
+            &[
+                ("X-Custom", " v "),
+                ("Authorization", "Bearer z"),
+                ("X-SDK-Date", "old"),
+                ("content-type", "text/plain"),
+            ],
+            Some("20260102T030405Z"),
+        )
+        .unwrap();
+        assert_eq!(
+            h1[0].1,
+            "SDK-HMAC-SHA256 Access=AK, SignedHeaders=content-type;host;x-custom;x-sdk-date, Signature=f4af08490bc19b9e77a210ce375db7f6679b47a35840f1d40f1a4913b4fa1bbc"
+        );
+        assert_eq!(
+            h1.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            vec![
+                "authorization",
+                "content-type",
+                "x-custom",
+                "x-sdk-date",
+                "ide-name",
+                "ide-version",
+                "plugin-name",
+                "plugin-version",
+                "user-agent",
+                "x-snap-traceid"
+            ]
+        );
+        let d1: std::collections::HashMap<&str, &str> =
+            h1.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(d1["content-type"], "text/plain");
+        assert_eq!(d1["x-custom"], "v");
+        assert_eq!(d1["x-sdk-date"], "20260102T030405Z");
+        assert_eq!(d1["ide-name"], "CodeArts Agent");
+        assert_eq!(d1["ide-version"], "1.109.5");
+        assert_eq!(d1["plugin-name"], "snap_vscode");
+        assert_eq!(d1["plugin-version"], "26.11.200");
+        assert_eq!(
+            d1["user-agent"],
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) CodeArts Agent/1.109.5 Chrome/126.0.6478.234 Electron/31.7.7 Safari/537.36 device/414322309db5c06d"
+        );
+        let trace = d1["x-snap-traceid"];
+        assert_eq!(trace.len(), 32);
+        assert!(trace
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert!(!h1.iter().any(|(k, _)| k == "host"));
+
+        let h2 = sign_codearts_request(
+            " ak ",
+            " sk ",
+            Some(" tok "),
+            "acc",
+            "POST",
+            "https://snap.example.com/v1/x",
+            b"hello",
+            &[
+                ("X-Session", " s1 "),
+                ("x-security-token", "old"),
+                ("User-Agent", "UA/1"),
+            ],
+            Some("20260102T030405Z"),
+        )
+        .unwrap();
+        assert_eq!(
+            h2[0].1,
+            "SDK-HMAC-SHA256 Access=ak, SignedHeaders=content-type;host;user-agent;x-sdk-content-sha256;x-sdk-date;x-security-token;x-session, Signature=34ddaac54029eb23d77de8bd8bc4ca6be96ca1ab7ab441177963b2411a1d3e0c"
+        );
+        let d2: std::collections::HashMap<&str, &str> =
+            h2.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(d2["content-type"], "application/json");
+        assert!(h2.iter().any(|(k, v)| k == "user-agent" && v == "UA/1"));
+        assert_eq!(
+            d2["user-agent"],
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) CodeArts Agent/1.109.5 Chrome/126.0.6478.234 Electron/31.7.7 Safari/537.36 device/414322309db5c06d"
+        );
+        assert_eq!(
+            d2["x-sdk-content-sha256"],
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
+        assert_eq!(d2["x-security-token"], "tok");
+        assert_eq!(d2["x-session"], "s1");
+        assert!(!h2.iter().any(|(k, _)| k == "x-security-token-old"));
+
+        let h3 = sign_codearts_request(
+            "AK",
+            "SK",
+            Some("  "),
+            "acc",
+            "PUT",
+            "https://snap.example.com/v1/x/",
+            b"",
+            &[
+                (" ", "x"),
+                ("Authorization", "keep"),
+                ("Content-Type", " app/json "),
+                ("x-sdk-date", "old"),
+                ("x-security-token", "drop"),
+                ("x-sdk-content-sha256", "drop"),
+            ],
+            Some("20260102T030405Z"),
+        )
+        .unwrap();
+        assert_eq!(
+            h3[0].1,
+            "SDK-HMAC-SHA256 Access=AK, SignedHeaders=content-type;host;x-sdk-content-sha256;x-sdk-date;x-security-token, Signature=d1725c0c1bffcc64836ba5d41b86b84fc0e1dc2bb24e42d197d72ca1c5d5cd8f"
+        );
+        assert_eq!(
+            h3.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            vec![
+                "authorization",
+                "content-type",
+                "x-sdk-content-sha256",
+                "x-sdk-date",
+                "x-security-token",
+                "ide-name",
+                "ide-version",
+                "plugin-name",
+                "plugin-version",
+                "user-agent",
+                "x-snap-traceid"
+            ]
+        );
+        let d3: std::collections::HashMap<&str, &str> =
+            h3.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(d3["content-type"], "app/json");
+        assert_eq!(d3["x-security-token"], "drop");
+        assert_eq!(d3["x-sdk-content-sha256"], "drop");
+
+        assert_eq!(
+            sign_codearts_request(
+                " ",
+                "SK",
+                None,
+                "a",
+                "GET",
+                "https://h.example.com/",
+                b"",
+                &[],
+                None
+            )
+            .unwrap_err(),
+            "CodeArts 凭据缺少 AK 或 SK"
+        );
+        assert_eq!(
+            sign_codearts_request(
+                "AK",
+                "",
+                None,
+                "a",
+                "GET",
+                "https://h.example.com/",
+                b"",
+                &[],
+                None
+            )
+            .unwrap_err(),
+            "CodeArts 凭据缺少 AK 或 SK"
+        );
+        assert!(
+            sign_codearts_request("AK", "SK", None, "a", "GET", "not a url", b"", &[], None)
+                .unwrap_err()
+                .starts_with("CodeArts URL 无效")
+        );
+        let auto = sign_codearts_request(
+            "AK",
+            "SK",
+            None,
+            "acc",
+            "GET",
+            "https://h.example.com/",
+            b"",
+            &[],
+            None,
+        )
+        .unwrap();
+        let auto_date = &auto.iter().find(|(k, _)| k == "x-sdk-date").unwrap().1;
+        assert_eq!(auto_date.len(), 16);
+        assert!(
+            auto_date.ends_with('Z') && auto_date.contains('T'),
+            "{auto_date}"
+        );
+        assert!(auto[0].1.starts_with(
+            "SDK-HMAC-SHA256 Access=AK, SignedHeaders=content-type;host;x-sdk-date, Signature="
+        ));
+
+        let fp = CodeartsFingerprint::derive("acc");
+        assert_eq!(fp.seed, "414322309db5c06d");
+        assert!(fp.user_agent.ends_with("device/414322309db5c06d"));
+        assert_eq!(
+            CodeartsFingerprint::derive("ca-test-123").seed,
+            "bd57a91386e15b19"
+        );
+        assert_eq!(CodeartsFingerprint::derive("").seed, "e3b0c44298fc1c14");
+        assert_ne!(
+            CodeartsFingerprint::derive("a").seed,
+            CodeartsFingerprint::derive("b").seed
+        );
+
+        let b64u = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s.as_bytes());
+        let hdr = b64u("{\"alg\":\"HS256\",\"typ\":\"JWT\"}");
+        let pay = b64u(
+            "{\"sub\":\" u1 \",\"email\":\"e@x\",\"iss\":\"iss1\",\"iat\":100,\"exp\":4102444800}",
+        );
+        let r = decode_jwt_claims(&format!("Bearer {hdr}.{pay}.sig")).unwrap();
+        assert!(r.valid_format);
+        assert_eq!(r.header, json!({"alg": "HS256", "typ": "JWT"}));
+        assert_eq!(r.subject.as_deref(), Some(" u1 "));
+        assert_eq!(r.email.as_deref(), Some("e@x"));
+        assert_eq!(r.issuer.as_deref(), Some("iss1"));
+        assert_eq!(r.exp, Some(4102444800));
+        assert_eq!(r.iat, Some(100));
+        assert!(!r.expired);
+        let ttl = r.ttl_secs.expect("ttl");
+        let expect = 4102444800i64 - chrono::Utc::now().timestamp();
+        assert!(ttl <= expect + 1 && ttl >= expect - 1, "{ttl} vs {expect}");
+
+        let padded_hdr = base64::engine::general_purpose::STANDARD.encode(br#"{"alg":"RS256"}"#);
+        let r2 = decode_jwt_claims(&format!("  {padded_hdr}.{pay}  ")).unwrap();
+        assert!(!r2.valid_format);
+        assert_eq!(r2.header, json!({"alg": "RS256"}));
+        assert_eq!(r2.subject.as_deref(), Some(" u1 "));
+
+        let old_pay = b64u("{\"exp\":1,\"iat\":2}");
+        let r3 = decode_jwt_claims(&format!("{hdr}.{old_pay}.x")).unwrap();
+        assert!(r3.expired);
+        assert!(r3.ttl_secs.unwrap() < 0);
+        assert_eq!(r3.iat, Some(2));
+        assert_eq!(r3.subject, None);
+        assert_eq!(r3.email, None);
+        assert_eq!(r3.issuer, None);
+
+        let bare = b64u("{\"sub\":7,\"email\":null,\"iss\":\"\",\"exp\":\"soon\"}");
+        let r4 = decode_jwt_claims(&format!("{hdr}.{bare}.x.y")).unwrap();
+        assert!(!r4.valid_format);
+        assert_eq!(r4.subject, None);
+        assert_eq!(r4.email, None);
+        assert_eq!(r4.issuer, Some(String::new()));
+        assert_eq!(r4.exp, None);
+        assert_eq!(r4.ttl_secs, None);
+        assert!(!r4.expired);
+
+        let arr_pay = b64u("[1,2]");
+        let r5 = decode_jwt_claims(&format!("{hdr}.{arr_pay}.x")).unwrap();
+        assert_eq!(r5.payload, json!([1, 2]));
+        assert_eq!(r5.subject, None);
+        assert_eq!(r5.exp, None);
+        assert!(!r5.expired);
+
+        assert!(decode_jwt_claims("abc")
+            .unwrap_err()
+            .contains("不是标准 JWT 三段格式"));
+        assert!(decode_jwt_claims("")
+            .unwrap_err()
+            .contains("不是标准 JWT 三段格式"));
+        assert!(decode_jwt_claims("!!!.###.x")
+            .unwrap_err()
+            .contains("JWT Base64 解码失败"));
+        assert!(decode_jwt_claims(&format!("{hdr}.!!!.x"))
+            .unwrap_err()
+            .contains("JWT Base64 解码失败"));
+        assert!(decode_jwt_claims(&format!("{hdr}.{}.x", b64u("not json")))
+            .unwrap_err()
+            .contains("JWT JSON 解析失败"));
+        assert_eq!(
+            decode_jwt_claims(&format!("{}.{pay}.x", b64u("[1]")))
+                .unwrap()
+                .header,
+            json!([1])
+        );
+
+        let _ = default_user_config_dir();
+        assert_eq!(QODER_CUSTOM_ALPHABET.len(), 64);
+        assert_eq!(QODER_STD_ALPHABET.len(), 64);
+        assert_eq!(QODER_MAX_OUTPUT_TOKENS, 32_768);
+        assert_eq!(CODEARTS_BUILTIN_MODELS.len(), 6);
+        assert_eq!(
+            DOUBAO_BUILTIN_MODELS,
+            ["doubao-seed-1.6", "doubao-pro-256k", "doubao-1.5-pro"].as_slice()
+        );
+    }
 }
