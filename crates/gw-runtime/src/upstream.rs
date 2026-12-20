@@ -700,4 +700,852 @@ mod tests {
         let got = parse_retry_after(&future).unwrap();
         assert!((590..=600).contains(&got), "got {got}");
     }
+    // ---- §4.430：upstream.rs 三个纯测试直测请求默认值/两套请求头/头注入与截断、Retry-After/SSE/JSON 错误壳/空壳判定，以及本地 mock 下的非 2xx/流式/非流式 call/read_limited 异步路径 ----
+    fn up_header(h: &HeaderMap, name: &str) -> Option<String> {
+        h.get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string())
+    }
+
+    #[test]
+    fn upstream_request_defaults_headers_and_truncate_edges() {
+        let url = "http://127.0.0.1:1/v1/chat/completions";
+        let stream_req = UpstreamRequest::new(url, "sk-1", Bytes::from_static(b"{}"), true);
+        assert_eq!(stream_req.url, url);
+        assert_eq!(stream_req.api_key, "sk-1");
+        assert_eq!(&stream_req.body[..], b"{}");
+        assert!(stream_req.stream);
+        assert!(stream_req.proxy.is_none());
+        assert_eq!(stream_req.first_byte_timeout, Duration::from_secs(20));
+        assert_eq!(stream_req.total_timeout, Duration::from_secs(300));
+        assert!(!stream_req.browser_headers);
+        assert_eq!(
+            stream_req.sdk_version,
+            (
+                gw_core::fingerprint::CLIENT_PROFILES[0].0.to_string(),
+                gw_core::fingerprint::CLIENT_PROFILES[0].1.to_string()
+            )
+        );
+        assert!(stream_req.has_body);
+        assert!(stream_req.extra_headers.is_empty());
+
+        let plain_req = UpstreamRequest::new(url, "sk-1", Bytes::new(), false);
+        assert_eq!(plain_req.first_byte_timeout, Duration::from_secs(150));
+        assert_eq!(plain_req.total_timeout, Duration::from_secs(150));
+        assert!(BROWSER_UA.contains("Windows NT 10.0"));
+        assert!(BROWSER_UA.contains("Chrome/131.0.0.0"));
+        assert!(FINGERPRINT_CAPS
+            .iter()
+            .any(|(k, v)| *k == "tls_ja3" && v.contains("不支持")));
+
+        // SDK 指纹：流式带 helper-method，非流式不带；无鉴权头（call 里才插）
+        let mut sdk = UpstreamRequest::new(url, "sk-1", Bytes::new(), true);
+        sdk.sdk_version = ("2.54.0".into(), "3.12.7".into());
+        let h = build_headers(&sdk);
+        assert_eq!(
+            up_header(&h, "accept").as_deref(),
+            Some("text/event-stream")
+        );
+        assert_eq!(
+            up_header(&h, "user-agent").as_deref(),
+            Some("OpenAI/Python 2.54.0")
+        );
+        assert_eq!(
+            up_header(&h, "accept-encoding").as_deref(),
+            Some("gzip, deflate")
+        );
+        assert_eq!(up_header(&h, "connection").as_deref(), Some("keep-alive"));
+        assert_eq!(up_header(&h, "x-stainless-lang").as_deref(), Some("python"));
+        assert_eq!(
+            up_header(&h, "x-stainless-package-version").as_deref(),
+            Some("2.54.0")
+        );
+        assert_eq!(up_header(&h, "x-stainless-os").as_deref(), Some("Windows"));
+        assert_eq!(up_header(&h, "x-stainless-arch").as_deref(), Some("x64"));
+        assert_eq!(
+            up_header(&h, "x-stainless-runtime").as_deref(),
+            Some("CPython")
+        );
+        assert_eq!(
+            up_header(&h, "x-stainless-runtime-version").as_deref(),
+            Some("3.12.7")
+        );
+        assert_eq!(up_header(&h, "x-stainless-async").as_deref(), Some("false"));
+        assert_eq!(
+            up_header(&h, "x-stainless-retry-count").as_deref(),
+            Some("0")
+        );
+        assert_eq!(up_header(&h, "x-stainless-timeout").as_deref(), Some("600"));
+        assert_eq!(
+            up_header(&h, "x-stainless-helper-method").as_deref(),
+            Some("stream")
+        );
+        assert_eq!(
+            up_header(&h, "content-type").as_deref(),
+            Some("application/json")
+        );
+        assert!(up_header(&h, "authorization").is_none());
+
+        let mut sdk_plain = UpstreamRequest::new(url, "sk-1", Bytes::new(), false);
+        sdk_plain.sdk_version = ("2.54.0".into(), "3.12.7".into());
+        sdk_plain.has_body = false;
+        let h = build_headers(&sdk_plain);
+        assert_eq!(up_header(&h, "accept").as_deref(), Some("application/json"));
+        assert_eq!(
+            up_header(&h, "user-agent").as_deref(),
+            Some("OpenAI/Python 2.54.0")
+        );
+        assert!(up_header(&h, "x-stainless-helper-method").is_none());
+        assert!(up_header(&h, "content-type").is_none());
+        assert!(up_header(&h, "sec-ch-ua").is_none());
+
+        // 浏览器头：UA/sec-ch-ua 与种子一致；extra 覆盖已有头、非法名/值静默丢弃
+        let mut br = UpstreamRequest::new(url, "sk-1", Bytes::new(), true);
+        br.browser_headers = true;
+        br.sdk_version = ("2.54.0".into(), "3.12.7".into());
+        br.has_body = false;
+        br.extra_headers = vec![
+            ("bad name".into(), "v".into()),
+            ("x-bad-value".into(), "a\nb".into()),
+            ("X-Extra".into(), "v1".into()),
+            ("accept-language".into(), "en-US".into()),
+        ];
+        let seed = "2.54.0/3.12.7";
+        let h = build_headers(&br);
+        assert_eq!(
+            up_header(&h, "accept").as_deref(),
+            Some("application/json, text/plain, */*")
+        );
+        assert_eq!(
+            up_header(&h, "accept-encoding").as_deref(),
+            Some("gzip, deflate, br")
+        );
+        assert_eq!(up_header(&h, "accept-language").as_deref(), Some("en-US"));
+        assert_eq!(
+            up_header(&h, "user-agent").as_deref(),
+            Some(gw_core::fingerprint::browser_user_agent(seed).as_str())
+        );
+        assert_eq!(
+            up_header(&h, "sec-ch-ua").as_deref(),
+            Some(gw_core::fingerprint::sec_ch_ua(seed).as_str())
+        );
+        assert_eq!(up_header(&h, "sec-ch-ua-mobile").as_deref(), Some("?0"));
+        assert_eq!(
+            up_header(&h, "sec-ch-ua-platform").as_deref(),
+            Some("\"Windows\"")
+        );
+        assert_eq!(
+            up_header(&h, "sec-fetch-site").as_deref(),
+            Some("same-origin")
+        );
+        assert_eq!(up_header(&h, "sec-fetch-mode").as_deref(), Some("cors"));
+        assert_eq!(up_header(&h, "sec-fetch-dest").as_deref(), Some("empty"));
+        assert_eq!(up_header(&h, "priority").as_deref(), Some("u=1, i"));
+        assert_eq!(up_header(&h, "x-extra").as_deref(), Some("v1"));
+        assert!(up_header(&h, "x-bad-value").is_none());
+        assert!(h.keys().all(|k| k.as_str() != "bad name"));
+        assert!(up_header(&h, "content-type").is_none());
+        assert!(up_header(&h, "connection").is_none());
+        assert!(up_header(&h, "x-stainless-lang").is_none());
+        assert!(up_header(&h, "x-stainless-helper-method").is_none());
+        br.has_body = true;
+        let h = build_headers(&br);
+        assert_eq!(
+            up_header(&h, "content-type").as_deref(),
+            Some("application/json")
+        );
+
+        // put：同名（大小写不敏感）覆盖只留一个值
+        let mut hm = HeaderMap::new();
+        put(&mut hm, "x-a", "1");
+        put(&mut hm, "X-A", "2");
+        put(&mut hm, "bad name", "3");
+        put(&mut hm, "x-b", "line\nbreak");
+        assert_eq!(up_header(&hm, "x-a").as_deref(), Some("2"));
+        assert_eq!(hm.get_all("x-a").iter().count(), 1);
+        assert!(up_header(&hm, "x-b").is_none());
+
+        // truncate_chars：n 为保留字符数，超长才补一个省略号
+        assert_eq!(truncate_chars("", 0), "");
+        assert_eq!(truncate_chars("abc", 3), "abc");
+        assert_eq!(truncate_chars("abc", 10), "abc");
+        assert_eq!(truncate_chars("abcd", 3), "abc…");
+        assert_eq!(truncate_chars("a", 0), "…");
+        assert_eq!(truncate_chars("中文测试", 2), "中文…");
+        assert_eq!(truncate_chars("😀😀", 1), "😀…");
+
+        // UpstreamOutcome::is_ok
+        let ok = UpstreamOutcome::Json {
+            body: Bytes::from_static(b"{}"),
+            content_type: "application/json".into(),
+            status: 200,
+            ms: 1,
+        };
+        assert!(ok.is_ok());
+        let bad = UpstreamOutcome::Fail {
+            kind: ErrKind::Net,
+            status: 0,
+            detail: "x".into(),
+            ms: 0,
+            retry_after: None,
+            raw: None,
+        };
+        assert!(!bad.is_ok());
+    }
+
+    #[test]
+    fn upstream_retry_after_error_shell_and_empty_content_edges() {
+        // Retry-After：秒数/前后空白/0/上界/负数/小数/非法/过去与未来日期
+        assert_eq!(parse_retry_after("0"), Some(0));
+        assert_eq!(parse_retry_after("  7  "), Some(7));
+        assert_eq!(parse_retry_after("18446744073709551615"), Some(u64::MAX));
+        assert_eq!(parse_retry_after("-5"), None);
+        assert_eq!(parse_retry_after("1.5"), None);
+        assert_eq!(parse_retry_after("   "), None);
+        assert_eq!(parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT"), None);
+        let past = (chrono::Utc::now() - chrono::Duration::seconds(120)).to_rfc2822();
+        assert_eq!(parse_retry_after(&past), None);
+        let future2822 = (chrono::Utc::now() + chrono::Duration::seconds(600)).to_rfc2822();
+        let got = parse_retry_after(&future2822).expect("rfc2822 未来时间");
+        assert!((590..=600).contains(&got), "got {got}");
+        let future3339 = (chrono::Utc::now() + chrono::Duration::seconds(300)).to_rfc3339();
+        let got = parse_retry_after(&future3339).expect("rfc3339 未来时间");
+        assert!((290..=300).contains(&got), "got {got}");
+
+        // sse_error_kind：只认 data: 行里可解析且命中错误壳的 JSON
+        let sse: &[(&str, Option<ErrKind>)] = &[
+            ("", None),
+            ("event: message\ndata: {}\n\n", None),
+            ("data: [DONE]\n\n", None),
+            ("data: \n\n", None),
+            ("data: not-json\n\n", None),
+            (
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+                None,
+            ),
+            ("data: {\"success\":true}\n\n", None),
+            (
+                "data: {\"error\":{\"message\":\"余额不足\"}}\r\n\r\n",
+                Some(ErrKind::NoBalance),
+            ),
+            (
+                "data: {\"error\":\"quota exceeded\"}\n\n",
+                Some(ErrKind::NoBalance),
+            ),
+            (
+                "  data: {\"error\":{\"message\":\"模型不存在\"}}\n\n",
+                Some(ErrKind::Model),
+            ),
+            (
+                "data: {\"error\":{\"code\":\"content_filter\",\"message\":\"blocked\"}}\n\n",
+                Some(ErrKind::Refusal),
+            ),
+            (
+                "data: {\"success\":false,\"message\":\"生成失败\"}\n\n",
+                Some(ErrKind::Upstream),
+            ),
+            (
+                "data: {\"success\":false,\"message\":\"模型不存在\"}\n\n",
+                Some(ErrKind::Model),
+            ),
+            ("data: {\"error\":null}\n\n", Some(ErrKind::Upstream)),
+            (
+                "data: {}\ndata: {\"error\":{\"message\":\"余额不足\"}}\n\n",
+                Some(ErrKind::NoBalance),
+            ),
+        ];
+        for (text, want) in sse {
+            assert_eq!(sse_error_kind(text), *want, "sse={text:?}");
+        }
+
+        let v = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+        // json_error_kind：无 error 且 success 非 false → None；有 error 时优先于 success
+        assert_eq!(json_error_kind(&v("{}")), None);
+        assert_eq!(json_error_kind(&v("{\"choices\":[]}")), None);
+        assert_eq!(
+            json_error_kind(&v("{\"success\":true,\"message\":\"余额不足\"}")),
+            None
+        );
+        assert_eq!(
+            json_error_kind(&v("{\"success\":\"false\",\"message\":\"余额不足\"}")),
+            None
+        );
+        assert_eq!(
+            json_error_kind(&v("{\"success\":false,\"message\":\"余额不足\"}")),
+            Some(ErrKind::NoBalance)
+        );
+        assert_eq!(
+            json_error_kind(&v("{\"success\":false,\"message\":\"模型不存在\"}")),
+            Some(ErrKind::Model)
+        );
+        assert_eq!(
+            json_error_kind(&v("{\"success\":false,\"message\":\"生成失败\"}")),
+            Some(ErrKind::Upstream)
+        );
+        assert_eq!(
+            json_error_kind(&v("{\"error\":{\"message\":\"invalid api key\"}}")),
+            Some(ErrKind::Upstream)
+        );
+
+        // empty_content_reason：只看 choices[0].message，content/reasoning_content/reasoning 任一非空白即放行
+        let empty_detail = "上游返回 200 但正文为空（choices[0].message.content 为空）";
+        for s in [
+            "{}",
+            "{\"choices\":{}}",
+            "{\"choices\":[]}",
+            "{\"choices\":[{\"message\":{\"content\":\"hi\"}}]}",
+            "{\"choices\":[{\"message\":{\"content\":\"  x \",\"reasoning_content\":\"\"}}]}",
+            "{\"choices\":[{\"message\":{\"content\":\"\",\"reasoning_content\":\"想\"}}]}",
+            "{\"choices\":[{\"message\":{\"content\":\"\",\"reasoning\":\"思考\"}}]}",
+        ] {
+            assert_eq!(empty_content_reason(&v(s)), None, "should pass: {s}");
+        }
+        for s in [
+            "{\"choices\":[{}]}",
+            "{\"choices\":[{\"message\":{}}]}",
+            "{\"choices\":[{\"message\":{\"content\":\"   \\t\\n \"}}]}",
+            "{\"choices\":[{\"message\":{\"content\":\"\",\"reasoning_content\":\"  \",\"reasoning\":\"\\t\"}}]}",
+            "{\"choices\":[{\"message\":{\"content\":123}}]}",
+            "{\"choices\":[{\"message\":{\"content\":null}}]}",
+            "{\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}",
+            "{\"choices\":[{\"message\":{\"content\":\"\"}},{\"message\":{\"content\":\"second\"}}]}",
+        ] {
+            assert_eq!(empty_content_reason(&v(s)).as_deref(), Some(empty_detail), "should fail: {s}");
+        }
+    }
+
+    struct UpReply {
+        status: u16,
+        ct: &'static str,
+        body: Vec<u8>,
+        extra: Vec<(&'static str, String)>,
+        split_at: Option<usize>,
+        gap_ms: u64,
+    }
+
+    fn up_reply(status: u16, ct: &'static str, body: &str) -> UpReply {
+        UpReply {
+            status,
+            ct,
+            body: body.as_bytes().to_vec(),
+            extra: Vec::new(),
+            split_at: None,
+            gap_ms: 0,
+        }
+    }
+
+    struct UpMock {
+        url: String,
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    async fn up_mock(replies: Vec<UpReply>) -> UpMock {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        let handle = tokio::spawn(async move {
+            for rep in replies {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf: Vec<u8> = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut hend: Option<usize> = None;
+                loop {
+                    if hend.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            hend = Some(pos + 4);
+                        }
+                    }
+                    if let Some(h) = hend {
+                        let head_txt = String::from_utf8_lossy(&buf[..h]).to_string();
+                        let cl = head_txt
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= h + cl {
+                            break;
+                        }
+                    }
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                seen2
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf).to_string());
+                let reason = match rep.status {
+                    200 => "OK",
+                    401 => "Unauthorized",
+                    402 => "Payment Required",
+                    403 => "Forbidden",
+                    404 => "Not Found",
+                    429 => "Too Many Requests",
+                    500 => "Internal Server Error",
+                    503 => "Service Unavailable",
+                    _ => "Status",
+                };
+                let mut head = format!(
+                    "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    rep.status,
+                    rep.ct,
+                    rep.body.len()
+                );
+                for (k, v) in &rep.extra {
+                    head.push_str(&format!("{k}: {v}\r\n"));
+                }
+                head.push_str("\r\n");
+                let cut = rep
+                    .split_at
+                    .filter(|p| *p < rep.body.len())
+                    .unwrap_or(rep.body.len());
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&rep.body[..cut]).await;
+                let _ = sock.flush().await;
+                if cut < rep.body.len() {
+                    tokio::time::sleep(Duration::from_millis(rep.gap_ms.max(1))).await;
+                    let _ = sock.write_all(&rep.body[cut..]).await;
+                    let _ = sock.flush().await;
+                }
+                let _ = sock.shutdown().await;
+            }
+        });
+        UpMock {
+            url: format!("http://{addr}/v1/chat/completions"),
+            seen,
+            handle,
+        }
+    }
+
+    fn fail_parts(out: UpstreamOutcome) -> (ErrKind, u16, String, Option<u64>, Option<Bytes>) {
+        match out {
+            UpstreamOutcome::Fail {
+                kind,
+                status,
+                detail,
+                retry_after,
+                raw,
+                ..
+            } => (kind, status, detail, retry_after, raw),
+            _ => panic!("expected UpstreamOutcome::Fail"),
+        }
+    }
+
+    fn up_req<'a>(url: &'a str, key: &'a str, stream: bool) -> UpstreamRequest<'a> {
+        let mut r =
+            UpstreamRequest::new(url, key, Bytes::from_static(b"{\"messages\":[]}"), stream);
+        r.first_byte_timeout = Duration::from_secs(2);
+        r.total_timeout = Duration::from_secs(2);
+        r.sdk_version = ("2.54.0".into(), "3.12.7".into());
+        r
+    }
+
+    #[tokio::test]
+    async fn upstream_call_mock_and_read_limited_async_edges() {
+        let pool = HttpPool::new().expect("direct client");
+
+        // (a) 非法密钥：本地拦截，不发请求
+        let req = UpstreamRequest::new(
+            "http://127.0.0.1:1/v1/chat/completions",
+            "bad\nkey",
+            Bytes::from_static(b"{}"),
+            false,
+        );
+        let (kind, status, detail, retry_after, raw) = fail_parts(call(&pool, &req).await);
+        assert_eq!(kind, ErrKind::Client);
+        assert_eq!(status, 0);
+        assert_eq!(detail, "密钥含非法字符，无法放进请求头");
+        assert_eq!(retry_after, None);
+        assert!(raw.is_none());
+
+        // (b) 无法连通（本机无监听端口）：Net/0，要么立即「连接上游失败：…」，要么等首字节超时
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+        let dead_url = format!("http://{dead_addr}/v1/chat/completions");
+        let req = up_req(&dead_url, "sk-1", false);
+        let (kind, status, detail, retry_after, raw) = fail_parts(call(&pool, &req).await);
+        assert_eq!(kind, ErrKind::Net);
+        assert_eq!(status, 0);
+        assert!(
+            detail.starts_with("连接上游失败：") || detail == "上游 2 秒内无响应（首字节超时）",
+            "detail={detail}"
+        );
+        assert_eq!(retry_after, None);
+        assert!(raw.is_none());
+
+        // (c) 本地监听但永不回包：首字节超时（120ms 的 as_secs 为 0）
+        let hang = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hang_addr = hang.local_addr().unwrap();
+        let hang_task = tokio::spawn(async move {
+            let mut socks = Vec::new();
+            while let Ok((sock, _)) = hang.accept().await {
+                socks.push(sock);
+            }
+        });
+        let hang_url = format!("http://{hang_addr}/v1/chat/completions");
+        let mut req = up_req(&hang_url, "sk-1", false);
+        req.first_byte_timeout = Duration::from_millis(120);
+        let (kind, status, detail, retry_after, raw) = fail_parts(call(&pool, &req).await);
+        assert_eq!(kind, ErrKind::Net);
+        assert_eq!(status, 0);
+        assert_eq!(detail, "上游 0 秒内无响应（首字节超时）");
+        assert_eq!(retry_after, None);
+        assert!(raw.is_none());
+        hang_task.abort();
+
+        // (d) 非 2xx：错误分类、Retry-After、detail 截断换行、raw 限长 64 KiB
+        let fut2822 = (chrono::Utc::now() + chrono::Duration::seconds(600)).to_rfc2822();
+        let huge = "x".repeat(70000);
+        let mut r1 = up_reply(
+            401,
+            "application/json",
+            "{\"error\":{\"message\":\"invalid api key\"}}",
+        );
+        r1.extra.push(("Retry-After", "120".to_string()));
+        let mut r2 = up_reply(429, "text/plain", "rate limit");
+        r2.extra.push(("Retry-After", "120".to_string()));
+        let mut r3 = up_reply(503, "application/json", "模型不存在");
+        r3.extra.push(("Retry-After", fut2822.clone()));
+        let mock = up_mock(vec![
+            r1,
+            r2,
+            r3,
+            up_reply(429, "application/json", "余额不足"),
+            up_reply(404, "application/json", "模型不存在"),
+            up_reply(402, "application/json", "余额不足"),
+            up_reply(500, "text/plain", "line1\nline2"),
+            up_reply(500, "text/plain", &huge),
+        ])
+        .await;
+
+        let req = up_req(&mock.url, "sk-1", false);
+        let (kind, status, detail, retry_after, raw) = fail_parts(call(&pool, &req).await);
+        assert_eq!(kind, ErrKind::Auth);
+        assert_eq!(status, 401);
+        assert_eq!(
+            detail,
+            "HTTP 401：{\"error\":{\"message\":\"invalid api key\"}}"
+        );
+        assert_eq!(retry_after, Some(120));
+        assert_eq!(
+            raw.as_deref(),
+            Some(&b"{\"error\":{\"message\":\"invalid api key\"}}"[..])
+        );
+
+        let (kind, status, detail, retry_after, raw) = fail_parts(call(&pool, &req).await);
+        assert_eq!(kind, ErrKind::Rate);
+        assert_eq!(status, 429);
+        assert_eq!(detail, "HTTP 429：rate limit");
+        assert_eq!(retry_after, Some(120));
+        assert_eq!(raw.as_deref(), Some(&b"rate limit"[..]));
+
+        let (kind, status, _, retry_after, raw) = fail_parts(call(&pool, &req).await);
+        assert_eq!(kind, ErrKind::Upstream);
+        assert_eq!(status, 503);
+        let ra = retry_after.expect("rfc2822 future Retry-After");
+        assert!((590..=600).contains(&ra), "got {ra}");
+        assert_eq!(raw.as_deref(), Some("模型不存在".as_bytes()));
+
+        let (kind, status, detail, retry_after, _) = fail_parts(call(&pool, &req).await);
+        assert_eq!(kind, ErrKind::NoBalance);
+        assert_eq!(status, 429);
+        assert_eq!(detail, "HTTP 429：余额不足");
+        assert_eq!(retry_after, None);
+
+        let (kind, status, _, _, _) = fail_parts(call(&pool, &req).await);
+        assert_eq!(kind, ErrKind::Model);
+        assert_eq!(status, 404);
+
+        let (kind, status, _, _, _) = fail_parts(call(&pool, &req).await);
+        assert_eq!(kind, ErrKind::NoBalance);
+        assert_eq!(status, 402);
+
+        let (kind, status, detail, _, raw) = fail_parts(call(&pool, &req).await);
+        assert_eq!(kind, ErrKind::Upstream);
+        assert_eq!(status, 500);
+        assert_eq!(detail, "HTTP 500：line1 line2");
+        assert_eq!(raw.as_deref(), Some(&b"line1\nline2"[..]));
+
+        let (kind, status, detail, _, raw) = fail_parts(call(&pool, &req).await);
+        assert_eq!(kind, ErrKind::Upstream);
+        assert_eq!(status, 500);
+        assert!(detail.ends_with('…'));
+        assert_eq!(detail.chars().count(), "HTTP 500：".chars().count() + 301);
+        let raw = raw.expect("raw body");
+        assert_eq!(raw.len(), 64 * 1024);
+        assert!(raw.iter().all(|b| *b == b'x'));
+        assert_eq!(mock.seen.lock().unwrap().len(), 8);
+        // 请求侧：鉴权为 Bearer + trim 后 key，SDK 头齐全
+        let first_req = mock.seen.lock().unwrap()[0].to_lowercase();
+        assert!(first_req.contains("authorization: bearer sk-1"));
+        assert!(first_req.contains("user-agent: openai/python 2.54.0"));
+        assert!(first_req.contains("content-type: application/json"));
+        mock.handle.abort();
+
+        // (e) 流式 2xx：正常首事件 / 跨包剩余流 / 空流 / 非 SSE / HTML / 流中错误
+        let ev1 = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n";
+        let ev2 = "data: [DONE]\n\n";
+        let split_body = format!("{ev1}{ev2}");
+        let mut split = up_reply(200, "text/event-stream", &split_body);
+        split.split_at = Some(ev1.len());
+        split.gap_ms = 350;
+        let mock = up_mock(vec![
+            up_reply(200, "text/event-stream", ev1),
+            split,
+            up_reply(200, "text/event-stream", ""),
+            up_reply(200, "application/json", "{\"choices\":[]}"),
+            up_reply(200, "text/html", "<html>login</html>"),
+            up_reply(200, "text/html", "plain"),
+            up_reply(
+                200,
+                "text/event-stream",
+                "data: {\"error\":{\"message\":\"余额不足\"}}\n\n",
+            ),
+            up_reply(
+                200,
+                "text/event-stream",
+                "data: {\"error\":{\"message\":\"模型不存在\"}}\n\n",
+            ),
+        ])
+        .await;
+        let mut req = up_req(&mock.url, "sk-1", true);
+        req.sdk_version = ("2.54.0".into(), "3.12.7".into());
+        match call(&pool, &req).await {
+            UpstreamOutcome::Stream {
+                head,
+                mut rest,
+                content_type,
+                ..
+            } => {
+                assert_eq!(&head[..], ev1.as_bytes());
+                assert_eq!(content_type, "text/event-stream");
+                assert!(rest.next().await.is_none());
+            }
+            _ => panic!("expected Stream"),
+        }
+        match call(&pool, &req).await {
+            UpstreamOutcome::Stream { head, mut rest, .. } => {
+                assert_eq!(&head[..], ev1.as_bytes());
+                let mut got = Vec::new();
+                while got.len() < ev2.len() {
+                    let part = tokio::time::timeout(Duration::from_secs(3), rest.next())
+                        .await
+                        .expect("rest chunk timeout")
+                        .expect("rest chunk")
+                        .expect("rest ok");
+                    got.extend_from_slice(&part);
+                }
+                assert_eq!(&got[..], ev2.as_bytes());
+            }
+            _ => panic!("expected Stream"),
+        }
+        let (kind, status, detail, retry_after, raw) = fail_parts(call(&pool, &req).await);
+        assert_eq!(kind, ErrKind::FakeSuccess);
+        assert_eq!(status, 200);
+        assert_eq!(detail, "上游返回空流（200 但没有任何 SSE 事件）");
+        assert_eq!(retry_after, None);
+        assert!(raw.is_none());
+        let (kind, status, detail, _, _) = fail_parts(call(&pool, &req).await);
+        assert_eq!(kind, ErrKind::FakeSuccess);
+        assert_eq!(status, 200);
+        assert_eq!(
+            detail,
+            "假成功：流式请求但上游返回的是普通 JSON，客户端会一直等不到数据"
+        );
+        let (kind, status, detail, _, _) = fail_parts(call(&pool, &req).await);
+        assert_eq!(kind, ErrKind::FakeSuccess);
+        assert_eq!(status, 200);
+        assert_eq!(
+            detail,
+            "假成功：上游返回 HTML 页面（多半是登录页/网关页），不是 API 响应"
+        );
+        let (kind, status, detail, _, _) = fail_parts(call(&pool, &req).await);
+        assert_eq!(kind, ErrKind::FakeSuccess);
+        assert_eq!(status, 200);
+        assert_eq!(
+            detail,
+            "假成功：上游 Content-Type 为 text/html，不是 API 响应"
+        );
+        let (kind, status, detail, retry_after, raw) = fail_parts(call(&pool, &req).await);
+        assert_eq!(kind, ErrKind::NoBalance);
+        assert_eq!(status, 200);
+        assert!(
+            detail.starts_with("上游在流中返回错误："),
+            "detail={detail}"
+        );
+        assert!(detail.contains("余额不足"));
+        assert_eq!(retry_after, None);
+        assert!(raw.is_none());
+        let (kind, status, _, _, _) = fail_parts(call(&pool, &req).await);
+        assert_eq!(kind, ErrKind::Model);
+        assert_eq!(status, 200);
+        assert_eq!(mock.seen.lock().unwrap().len(), 8);
+        // 流式请求：accept 为 text/event-stream，带 helper-method，无 Sec-Fetch
+        let stream_req0 = mock.seen.lock().unwrap()[0].to_lowercase();
+        assert!(stream_req0.contains("accept: text/event-stream"));
+        assert!(stream_req0.contains("x-stainless-helper-method: stream"));
+        assert!(!stream_req0.contains("sec-fetch-site"));
+        mock.handle.abort();
+
+        // (f) 非流式 2xx：合法 JSON / 思考字段放行 / 无 choices 放行 / 空正文 / 错误壳 / 非 JSON / 空响应 / HTML
+        let valid = "{\"choices\":[{\"message\":{\"content\":\"hi\"}}]}";
+        let mock = up_mock(vec![
+            up_reply(200, "Application/JSON; Charset=UTF-8", valid),
+            up_reply(
+                200,
+                "application/json",
+                "{\"choices\":[{\"message\":{\"content\":\"\",\"reasoning\":\"思考\"}}]}",
+            ),
+            up_reply(
+                200,
+                "application/json",
+                "{\"choices\":[{\"message\":{\"content\":\"\",\"reasoning_content\":\"想\"}}]}",
+            ),
+            up_reply(200, "application/json", "{\"foo\":1}"),
+            up_reply(200, "application/json", "{\"choices\":[]}"),
+            up_reply(
+                200,
+                "application/json",
+                "{\"choices\":[{\"message\":{\"content\":\"   \"}}]}",
+            ),
+            up_reply(
+                200,
+                "application/json",
+                "{\"error\":{\"message\":\"余额不足\"}}",
+            ),
+            up_reply(
+                200,
+                "application/json",
+                "{\"success\":false,\"message\":\"quota exceeded\"}",
+            ),
+            up_reply(200, "application/json", "oops"),
+            up_reply(200, "application/json", ""),
+            up_reply(200, "text/html", "x"),
+            up_reply(200, "application/json", "<!doctype html><html></html>"),
+            up_reply(200, "application/json", valid),
+        ])
+        .await;
+        let mut req = up_req(&mock.url, "  sk-trim  ", false);
+        req.extra_headers.push(("x-extra".into(), "v1".into()));
+        match call(&pool, &req).await {
+            UpstreamOutcome::Json {
+                body,
+                content_type,
+                status,
+                ..
+            } => {
+                assert_eq!(&body[..], valid.as_bytes());
+                assert_eq!(content_type, "application/json; charset=utf-8");
+                assert_eq!(status, 200);
+            }
+            _ => panic!("expected Json"),
+        }
+        for _ in 0..4 {
+            match call(&pool, &req).await {
+                UpstreamOutcome::Json { status, .. } => assert_eq!(status, 200),
+                _ => panic!("expected Json for thinking/unknown-shape"),
+            }
+        }
+        let (kind, status, detail, retry_after, raw) = fail_parts(call(&pool, &req).await);
+        assert_eq!(kind, ErrKind::FakeSuccess);
+        assert_eq!(status, 200);
+        assert_eq!(
+            detail,
+            "上游返回 200 但正文为空（choices[0].message.content 为空）"
+        );
+        assert_eq!(retry_after, None);
+        assert!(raw.is_none());
+        let (kind, status, detail, _, _) = fail_parts(call(&pool, &req).await);
+        assert_eq!(kind, ErrKind::NoBalance);
+        assert_eq!(status, 200);
+        assert_eq!(
+            detail,
+            "上游以 200 返回错误体：{\"error\":{\"message\":\"余额不足\"}}"
+        );
+        let (kind, status, detail, _, _) = fail_parts(call(&pool, &req).await);
+        assert_eq!(kind, ErrKind::NoBalance);
+        assert_eq!(status, 200);
+        assert_eq!(
+            detail,
+            "上游以 200 返回错误体：{\"success\":false,\"message\":\"quota exceeded\"}"
+        );
+        let (kind, status, detail, _, _) = fail_parts(call(&pool, &req).await);
+        assert_eq!(kind, ErrKind::FakeSuccess);
+        assert_eq!(status, 200);
+        assert_eq!(detail, "上游返回的不是合法 JSON：oops");
+        let (kind, status, detail, _, _) = fail_parts(call(&pool, &req).await);
+        assert_eq!(kind, ErrKind::FakeSuccess);
+        assert_eq!(status, 200);
+        assert_eq!(detail, "假成功：上游空响应");
+        let (kind, status, detail, _, _) = fail_parts(call(&pool, &req).await);
+        assert_eq!(kind, ErrKind::FakeSuccess);
+        assert_eq!(status, 200);
+        assert_eq!(
+            detail,
+            "假成功：上游 Content-Type 为 text/html，不是 API 响应"
+        );
+        let (kind, status, detail, _, _) = fail_parts(call(&pool, &req).await);
+        assert_eq!(kind, ErrKind::FakeSuccess);
+        assert_eq!(status, 200);
+        assert_eq!(
+            detail,
+            "假成功：上游返回 HTML 页面（多半是登录页/网关页），不是 API 响应"
+        );
+        assert_eq!(mock.seen.lock().unwrap().len(), 12);
+        let req0 = mock.seen.lock().unwrap()[0].to_lowercase();
+        assert!(req0.contains("authorization: bearer sk-trim"));
+        assert!(req0.contains("x-extra: v1"));
+        assert!(req0.contains("openai/python 2.54.0"));
+        assert!(req0.contains("{\"messages\":[]}"));
+        // 浏览器头真实发出：带 sec-fetch-* 与 sec-ch-ua，不带 x-stainless-*
+        let mut breq = up_req(&mock.url, "sk-b", false);
+        breq.browser_headers = true;
+        match call(&pool, &breq).await {
+            UpstreamOutcome::Json { status, .. } => assert_eq!(status, 200),
+            _ => panic!("expected Json for browser headers"),
+        }
+        let breq_txt = mock.seen.lock().unwrap()[12].to_lowercase();
+        assert!(breq_txt.contains("sec-ch-ua:"));
+        assert!(breq_txt.contains("sec-fetch-site: same-origin"));
+        assert!(breq_txt.contains("priority: u=1, i"));
+        assert!(breq_txt.contains("accept-language: zh-cn,zh;q=0.9,en;q=0.8"));
+        assert!(breq_txt.contains("authorization: bearer sk-b"));
+        assert!(!breq_txt.contains("x-stainless"));
+        assert_eq!(mock.seen.lock().unwrap().len(), 13);
+        mock.handle.abort();
+
+        // (g) read_limited：按 limit 截断（大于/等于/小于 0 边界）
+        let mock = up_mock(vec![
+            up_reply(200, "text/plain", "0123456789"),
+            up_reply(200, "text/plain", "0123456789"),
+            up_reply(200, "text/plain", "0123456789"),
+            up_reply(200, "text/plain", "0123456789"),
+        ])
+        .await;
+        let resp = pool.client(None).get(&mock.url).send().await.expect("get");
+        assert_eq!(&read_limited(resp, 4).await[..], b"0123");
+        let resp = pool.client(None).get(&mock.url).send().await.expect("get");
+        assert_eq!(&read_limited(resp, 100).await[..], b"0123456789");
+        let resp = pool.client(None).get(&mock.url).send().await.expect("get");
+        assert_eq!(&read_limited(resp, 10).await[..], b"0123456789");
+        let resp = pool.client(None).get(&mock.url).send().await.expect("get");
+        assert!(read_limited(resp, 0).await.is_empty());
+        assert_eq!(mock.seen.lock().unwrap().len(), 4);
+        assert!(mock.seen.lock().unwrap()[0].starts_with("GET /v1/chat/completions "));
+        mock.handle.abort();
+    }
 }
