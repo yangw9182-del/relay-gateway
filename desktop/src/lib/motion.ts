@@ -206,15 +206,77 @@ const EVENT = 'rg:motion';
 /**
  * 页面隐藏时给 <html> 打 `data-hidden='1'`，让 CSS 侧把常驻循环动画 pause 掉。
  * 最小化到托盘时 Chromium 仍会调度合成帧，pause 比让它空转省一截电。
+ *
+ * §4.434：WebView2 在窗口最小化/隐藏到托盘时不一定派发 visibilitychange
+ * （启动参数里关掉了 CalculateNativeWinOcclusion），实测最小化后 document.hidden
+ * 仍为 false、data-hidden 永远是 '0'，动画照跑把 GPU 顶到满核。
+ * 因此这里额外结合三条信号，任一为「不可见」即置 data-hidden='1'：
+ *   1. document.hidden（普通浏览器标签页切换/最小化）；
+ *   2. 窗口失焦/重新获焦（window blur/focus）—— 切到别的应用时也停，省电；
+ *   3. Tauri 桌面端 Rust 侧在窗口 hide/minimize/restore/focus 时 emit 的
+ *      `rg-window-active`（payload: boolean）—— 唯一能在最小化到托盘时可靠触发的信号。
+ * 另外，WebView2 在某些情况下 document.hasFocus() 为 false 且 blur 事件已错过，
+ * 初始化时以 document.hasFocus() 作为失焦兜底（仅在页面可见时可信）。
  */
 export function watchPageVisibility(): () => void {
   if (typeof document === 'undefined') return () => {};
+  let nativeActive = true;
+  // 初始焦点以 document.hasFocus() 为准（窗口在后台打开时先不跑动画/模糊）
+  let focused = typeof document.hasFocus === 'function' ? document.hasFocus() : true;
+  let disposed = false;
   const sync = () => {
-    document.documentElement.dataset.hidden = document.hidden ? '1' : '0';
+    if (disposed) return;
+    const hidden = document.hidden || !focused || !nativeActive;
+    document.documentElement.dataset.hidden = hidden ? '1' : '0';
   };
+  const onFocus = () => {
+    focused = true;
+    sync();
+  };
+  const onBlur = () => {
+    focused = false;
+    sync();
+  };
+  const onVis = () => sync();
   sync();
-  document.addEventListener('visibilitychange', sync);
-  return () => document.removeEventListener('visibilitychange', sync);
+  document.addEventListener('visibilitychange', onVis);
+  window.addEventListener('focus', onFocus);
+  window.addEventListener('blur', onBlur);
+  // 桌面端（Tauri）：监听 Rust 侧窗口可见性事件；动态导入避免浏览器预览报错。
+  let unlisten: (() => void) | null = null;
+  if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+    import('@tauri-apps/api/core')
+      .then(({ invoke }) =>
+        invoke<boolean>('get_window_active').then((active) => {
+          nativeActive = active !== false;
+          sync();
+        })
+      )
+      .catch(() => {
+        /* 旧版桌面端没有该命令时退回默认 true */
+      });
+    import('@tauri-apps/api/event')
+      .then(({ listen }) =>
+        listen<boolean>('rg-window-active', (e) => {
+          nativeActive = e.payload !== false;
+          sync();
+        })
+      )
+      .then((off) => {
+        if (disposed) off();
+        else unlisten = off;
+      })
+      .catch(() => {
+        /* 非 Tauri 或事件不可用时忽略 */
+      });
+  }
+  return () => {
+    disposed = true;
+    document.removeEventListener('visibilitychange', onVis);
+    window.removeEventListener('focus', onFocus);
+    window.removeEventListener('blur', onBlur);
+    if (unlisten) unlisten();
+  };
 }
 
 let cache: MotionConfig | null = null;

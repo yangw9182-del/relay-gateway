@@ -252,7 +252,7 @@ export default function App() {
     const tick = () => {
       // 隐藏期间调度器根本不回调，这里再做一次兜底判断，
       // 防止「隐藏的瞬间回调已经在队列里」这种情况。
-      if (document.hidden) return;
+      if (document.hidden || document.documentElement.dataset.hidden === '1') return;
       void loadStats();
       if (view === 'overview' && !miniMode) void loadSeries(seriesWin);
     };

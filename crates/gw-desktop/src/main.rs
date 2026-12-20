@@ -30,6 +30,21 @@ const DEFAULT_PORT: u16 = 8788;
 /// 窗口可见时前端每 10s 会拉一次 stats，回收收益低、反而增加页面抖动，故不动。
 static WINDOW_VISIBLE: AtomicBool = AtomicBool::new(true);
 
+/// 是否处于「置顶悬浮小窗」模式。该模式窗口几何（350x186）是临时的，
+/// 不能写进 window.json（§4.434：旧版把 145x20 @ -25600 存了进去）。
+static MINI_MODE: AtomicBool = AtomicBool::new(false);
+
+/// 通知前端窗口当前是否活跃（可见且未最小化）。前端据此写 `data-hidden`，
+/// 让 WebView2 在最小化到托盘/隐藏时彻底停掉所有动画与 backdrop 模糊（§4.434）。
+fn emit_window_active(app: &tauri::AppHandle, active: bool) {
+    WINDOW_VISIBLE.store(active, Ordering::Relaxed);
+    // 去重：拖动/缩放窗口时 Resized 每帧触发，状态没变就不必再发事件。
+    static LAST_ACTIVE: AtomicBool = AtomicBool::new(true);
+    if LAST_ACTIVE.swap(active, Ordering::Relaxed) != active {
+        let _ = app.emit("rg-window-active", active);
+    }
+}
+
 /// 桌面端同样用 mimalloc：Tauri 前端 + 后台内核同进程，堆更省更稳。
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -196,16 +211,36 @@ fn geom_path() -> PathBuf {
 /// 不做太频繁的落盘：只在隐藏、关闭、退出时写一次，避免拖动窗口时反复写盘。
 fn save_window_geom(app: &tauri::AppHandle) {
     let Some(w) = app.get_webview_window("main") else { return };
+    // §4.434：最小化 / 悬浮小窗 / 被系统挪到屏外时的几何是临时态，绝不落盘。
+    // 之前把 mini 模式的 350x186（乃至 145x20 @ -25600）写进 window.json，
+    // 下次启动 restore 只能硬夹回 960x620，位置还可能落到看不见的地方。
+    if MINI_MODE.load(Ordering::Relaxed) || w.is_minimized().unwrap_or(false) {
+        return;
+    }
     let maximized = w.is_maximized().unwrap_or(false);
     let scale = w.scale_factor().unwrap_or(1.0);
     let (sw, sh) = w
         .inner_size()
         .map(|s| (s.width as f64 / scale, s.height as f64 / scale))
         .unwrap_or((1340.0, 860.0));
+    let (sw, sh) = (sw.max(960.0), sh.max(620.0));
     let pos = w
         .outer_position()
         .ok()
         .map(|p| (p.x as f64 / scale, p.y as f64 / scale));
+    // 位置落在所有显示器之外（最小化时 Windows 常报告 -32000/-25600）则不写坐标。
+    let pos = pos.filter(|&(x, y)| {
+        w.available_monitors()
+            .map(|ms| {
+                ms.iter().any(|m| {
+                    let p = m.position();
+                    let sz = m.size();
+                    let (sx, sy) = (sz.width as f64 / m.scale_factor(), sz.height as f64 / m.scale_factor());
+                    x >= p.x as f64 && y >= p.y as f64 && x < p.x as f64 + sx && y < p.y as f64 + sy
+                })
+            })
+            .unwrap_or(false)
+    });
     let v = serde_json::json!({
         "w": sw.round(),
         "h": sh.round(),
@@ -354,7 +389,7 @@ fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
-        WINDOW_VISIBLE.store(true, Ordering::Relaxed);
+        emit_window_active(app, true);
         if let Some(st) = app.try_state::<DesktopState>() {
             if st.maximized_before_hide.swap(false, Ordering::Relaxed) {
                 let _ = window.unmaximize();
@@ -373,7 +408,7 @@ fn hide_main_window(app: &tauri::AppHandle) {
             st.maximized_before_hide.store(max, Ordering::Relaxed);
         }
         let _ = window.hide();
-        WINDOW_VISIBLE.store(false, Ordering::Relaxed);
+        emit_window_active(app, false);
         gw_api::app::trim_working_set();
     }
 }
@@ -411,6 +446,15 @@ fn attach_config(app: tauri::AppHandle, path: String) -> Result<(), String> {
     remember_config_path(&p);
     // 重启走 Tauri 自带流程：退出当前事件循环后原地拉起同目录 exe。
     app.restart();
+}
+
+/// §4.434：前端启动时查询当前窗口是否活跃（可见且未最小化），
+/// 避免 `--hidden` 启动时事件早于页面加载而丢失、动画在托盘里空转。
+#[tauri::command]
+fn get_window_active(app: tauri::AppHandle) -> bool {
+    app.get_webview_window("main")
+        .map(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false))
+        .unwrap_or(false)
 }
 
 #[tauri::command]
@@ -477,6 +521,7 @@ fn set_mini_mode(app: tauri::AppHandle, mini: bool) -> Result<(), String> {
         .get_webview_window("main")
         .ok_or_else(|| "主窗口不存在".to_string())?;
     if mini {
+        MINI_MODE.store(true, Ordering::Relaxed);
         if window.is_maximized().unwrap_or(false) {
             let _ = window.unmaximize();
         }
@@ -488,7 +533,9 @@ fn set_mini_mode(app: tauri::AppHandle, mini: bool) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         window.set_always_on_top(true).map_err(|e| e.to_string())?;
         window.set_resizable(false).map_err(|e| e.to_string())?;
+        emit_window_active(&app, true);
     } else {
+        MINI_MODE.store(false, Ordering::Relaxed);
         window.set_always_on_top(false).map_err(|e| e.to_string())?;
         window.set_resizable(true).map_err(|e| e.to_string())?;
         window
@@ -498,6 +545,7 @@ fn set_mini_mode(app: tauri::AppHandle, mini: bool) -> Result<(), String> {
             .set_size(tauri::LogicalSize::new(1340.0, 860.0))
             .map_err(|e| e.to_string())?;
         let _ = window.center();
+        emit_window_active(&app, true);
     }
     Ok(())
 }
@@ -695,6 +743,7 @@ fn main() -> anyhow::Result<()> {
         }))
         .manage(desktop_state)
         .invoke_handler(tauri::generate_handler![
+            get_window_active,
             get_gateway_info,
             minimize_to_tray,
             quit_app,
@@ -796,17 +845,38 @@ fn main() -> anyhow::Result<()> {
             if hidden {
                 if let Some(w) = app.get_webview_window("main") {
                     let _ = w.hide();
-                    WINDOW_VISIBLE.store(false, Ordering::Relaxed);
+                    emit_window_active(app.handle(), false);
                     gw_api::app::trim_working_set();
                 }
             }
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                // 默认关闭按钮收进托盘，不直接杀死网关进程（用户可通过弹窗或托盘退出）
-                api.prevent_close();
-                hide_main_window(window.app_handle());
+            match event {
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    // 默认关闭按钮收进托盘，不直接杀死网关进程（用户可通过弹窗或托盘退出）
+                    api.prevent_close();
+                    hide_main_window(window.app_handle());
+                }
+                // §4.434：窗口被系统最小化（任务栏/快捷键）时也要通知前端停动画，
+                // 否则最小化后 WebView2 仍在跑合成帧把 GPU 占满一核。
+                tauri::WindowEvent::Resized(_) => {
+                    if window.label() == "main" {
+                        let minimized = window.is_minimized().unwrap_or(false);
+                        let visible = window.is_visible().unwrap_or(false);
+                        let active = visible && !minimized;
+                        emit_window_active(window.app_handle(), active);
+                    }
+                }
+                tauri::WindowEvent::Focused(focused) => {
+                    if window.label() == "main" {
+                        let active = *focused
+                            && window.is_visible().unwrap_or(false)
+                            && !window.is_minimized().unwrap_or(false);
+                        emit_window_active(window.app_handle(), active);
+                    }
+                }
+                _ => {}
             }
         })
         .run(tauri::generate_context!())?;
