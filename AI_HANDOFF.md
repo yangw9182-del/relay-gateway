@@ -57690,6 +57690,104 @@ if let Some(desc) = d.get("description") {
 3. **上游巡查**：上游 yetone/magpie `body_has.go` 近期无新增规则；本轮未发现需要移植的新上游行为。
 4. **接续候选**：(a) gw-runtime `caps.rs`（2 tests，classify/load_caps/all_down 0 引用）或 `harness_sanitize.rs`（3 tests，大量 0 引用助手）；(b) gw-protocol `completions.rs` `ollama_image_type` 前缀边角；(c) `gemini.rs` `emit_text`/`emit_thought`/`trim_lead_space`；(d) 巡查上游 yetone/magpie 新提交。
 
+### 4.415 caps.rs 三个纯测试：CapsKind 六档惩罚/判定、classify 文本优先与状态码兜底、Caps::all_down 与缺失组默认读数
+
+#### 4.415.1 本轮范围与依据
+
+`gw-runtime/src/caps.rs`（改前 10292 B / 321 换行 / 0 CR，2 个既有 `#[test]`，blob `a00565ea3a45b0f8c3e8420545d0626d19a64b37`；生产代码 L1–291，`mod tests` 自 L293 起，末 `}` L321）承载「站方能力探测快照」：六档结论、选号乘性权重、错误文本/状态码分类，以及从 `chat_caps.d/<model_key>.json` 加载快照并按 `all_down` 快速 503。既有 2 个测试只覆盖 `load_caps` 的排序与缺失文件，下面三类纯逻辑没有直接断言：
+
+- **`CapsKind` 六档与 `classify` 优先级（L29–111）**：`penalty` 为 Ok=1.0、Quota=0.55、NoModel/Auth/Proto=0.40、Unknown=1.0；`is_ok` 仅 Ok；`is_negative` 仅 NoModel/Auth/Proto。`classify(code, err, ok)` 在 `ok=true` 时直接 Ok；否则先把 `err` 做 ASCII 小写折叠，再按固定顺序判定：`code==402 || 含余额类词` → Quota；含 `invalid url` / `x-opencode-session` 或 `code==405` → Proto；含模型类词 → NoModel；`code==401||403 || 含鉴权类词` → Auth；`code==404` → NoModel；`code==400` → Proto；否则 Unknown。注意余额类词里含 `credit`（所以 `credit` 在 `400` 也先撞 Quota），模型类词里 `model` 是子串（`unsupported_model`、`model // does not exist` 都算），`not found` 在 ASCII 小写后匹配 `Not Found`/`NOT_FOUND`，但 `not_found` 也在列表内；`405` 无条件 Proto（压过中文「模型不存在」因为代码分支在 MOD 之前）。
+- **文本优先于状态码的组合边角**：`402` 即使文本是 `model not found` / `invalid url` 也归 Quota；`500 invalid url balance` 先撞余额词归 Quota（余额检查在 `invalid url` 之前）；`405 unauthorized` 归 Proto（405 在 Auth 之前）；`403 model not found` / `403 unsupported` 归 NoModel（MOD 在 Auth 之前）；`403 invalid url` 归 Proto；`400 unauthorized` 先撞 AUT 归 Auth；`400 invalid url` 先撞 Proto 文本；`400 has quota` 先撞余额词归 Quota；`401 model not found` 归 NoModel；`404 unauthorized` 先撞 AUT 归 Auth 而非 NoModel；`200 "ok but ok false"` 归 Unknown；大小写混合 `InSuFfIcIeNt QuOtA`/`APIKEY`/`API KEY`/`NOT_FOUND`/`UNAUTHORIZED` 均命中；`"balance "` 与 `" quota"` 含空格也命中。
+- **`Caps` 读数与 `all_down`（L121–170）**：`total` = 组数；`ok_count` = `ok_sorted.len()`；`all_down` 在 `n < 5` 或 `ok_sorted` 非空时为假，否则统计 `Unknown` 个数，`unk as f64 / n as f64 > 0.5` 时为假，其余为真（所以 5 组 2 个 Unknown → 0.4 → 真，5 组 3 个 Unknown → 0.6 → 假；6 组 3 个 Unknown → 0.5 不满足 `>` → 真，6 组 4 个 → 0.667 → 假）。四个 getter（`kind`/`penalty`/`latency`/`is_ok`）对缺失组分别返回 `None`/`1.0`/`0.0`/`false`；`penalty` 对存在的组取 `kind.penalty()`（NoModel 0.40、Ok 1.0、Unknown 1.0）；`latency` 原样返回（含 0.0）；`is_ok` 仅 `CapsKind::Ok` 为真（Unknown 为假）。
+
+本轮**只加 3 个纯测试**锁定这些既有边界（caps.rs 生产代码一行不改），无相关输入逐字节等价旧路径。
+
+#### 4.415.2 规则表
+
+**测试 1：`caps_kind_penalty_is_ok_is_negative_and_classify_text_edges`（L335–440）**
+
+| 输入 | 结果 |
+|---|---|
+| 六档 `(Ok,1.0,true,false)` / `(Quota,0.55,false,false)` / `(NoModel,0.40,false,true)` / `(Auth,0.40,false,true)` / `(Proto,0.40,false,true)` / `(Unknown,1.0,false,false)` | `penalty`/`is_ok`/`is_negative` 全等 |
+| `classify(500,"anything",true)` / `classify(0,"",true)` | Ok / Ok（`ok=true` 直接短路） |
+| `402 ""`、`0 "insufficient balance"`、`500 "QUOTA exceeded"`、`400 "credit"`、`500 余额不足/额度用完/请充值/有预扣费/已经欠费` | 全部 Quota |
+| `405 ""`、`500 "Invalid URL host"`、`500 "missing X-OpenCode-Session"` | 全部 Proto |
+| `0` 带 `model does not exist` / `not_found` / `Not Found` / `unsupported` / `no available channel` / `channel busy` / `该模型不支持` / `无可用渠道` | 全部 NoModel |
+| `401 ""`、`403 ""`、`0` 带 `Unauthorized`/`apikey bad`/`api key missing`/`令牌失效`/`密钥错误`/`无权访问`/`已过期`/`invalid_ap` | 全部 Auth |
+| `404 ""` → NoModel；`400 ""` → Proto；`500 ""`/`429 "too many requests"`/`0 "timeout"`/`0 ""` → Unknown | 各归其档 |
+| 优先级：`400 unsupported_model`→NoModel、`400 "model not found"`→NoModel、`401 "model not found"`→NoModel、`404 "unauthorized"`→Auth | 文本 MOD/AUT 压过 401/404 码 |
+
+**测试 2：`classify_precedence_quota_negative_and_case_folding_edges`（L443–520）**
+
+| 输入 | 结果 |
+|---|---|
+| `402 "model not found"` / `402 "invalid url"` / `500 "invalid url balance"` | Quota |
+| `405 "unauthorized"` / `405 "模型不存在"` / `0 "x-opencode-session unsupported"` | Proto |
+| `0 "does not exist"` / `0 "model // does not exist"` / `0 "NOT_FOUND"` / `500 "model"` / `500 "channel"` / `500 "不支持"` | NoModel |
+| `0 "APIKEY"` / `0 "API KEY"` / `500 "UNAUTHORIZED"` | Auth |
+| `500 "InSuFfIcIeNt QuOtA"` / `400 "has quota"` / `0 "balance "` / `0 " quota"` | Quota |
+| `403 "model not found"` / `403 "unsupported"` | NoModel（MOD 先于 403/Auth） |
+| `403 "invalid url"` / `400 "invalid url"` | Proto |
+| `400 "unauthorized"` | Auth（AUT 检查先于 `400→Proto`） |
+| `200 "ok but ok false"` | Unknown（200 不是 400/401/402/403/404/405） |
+
+**测试 3：`caps_all_down_and_group_getters_direct_edges`（L523–630）**
+
+| 场景 | 输出与断言 |
+|---|---|
+| 4 组全负（NoModel×2、Auth、Proto） | `total()=4`、`ok_count()=0`、`!all_down()`（n<5） |
+| 5 组全负（含 1 个 Quota） | `all_down()=true`、`total()=5` |
+| 5 组：3 Unknown + 2 NoModel / 2 Unknown + 3 NoModel | 前者 `!all_down()`（0.6>0.5）、后者 `all_down()`（0.4） |
+| 6 组：3 Unknown + 3 NoModel / 4 Unknown + 2 NoModel | 前者 `all_down()`（恰 0.5 不算过半）、后者 `!all_down()` |
+| 5 组全负但 `ok_sorted` 推入 1 项 | `ok_count()=1`、`!all_down()` |
+| `with_ok` 5 组全 NoModel：`kind("a")=Some(NoModel)`、`kind("missing")=None`、`penalty("a")=0.40`、`penalty("missing")=1.0`、`penalty("e")=0.40`、`latency("a")=1.0`、`latency("missing")=0.0`、`is_ok("a")=false`、`is_ok("missing")=false` | 全部相等 |
+| `ok_entry`（g=Ok lat 2.5、u=Unknown lat 0.0）：`kind("g")=Ok`、`is_ok("g")`、`latency("g")=2.5`、`penalty("g")=1.0`、`penalty("u")=1.0`、`!is_ok("u")`、`latency("u")=0.0`、`ok_count()=0`、`!all_down()`；推入 `ok_sorted` 后 `ok_count()=1` 且仍 `!all_down()` | 全部相等 |
+
+既有 2 个测试不改仍过；gw-runtime 170 → **173 passed**（caps::tests:: 2 → 5）。
+
+#### 4.415.3 契约与逐字节等价范围
+
+- **生产代码零改动**：只在 `mod tests` 末尾（旧末 `}` L321）追加 §4.415 注释（L333）+ 3 个 `#[test]`（L334–630），`caps.rs` L1–321（生产代码 L1–291 与既有 2 个测试）与 v0.2.310 / §4.414 发布态逐字节一致。
+- **只锁定既有行为**：新块中 405 中文模型不存在一行在注入前按既有实现顺序修正为 `CapsKind::Proto`（最先写的 `Unknown` 是测试侧误判，因为 `code==405` 分支在 MOD 文本之前）；其余断言首跑全绿，未改生产一行。
+- **既有测试不重叠**：既有 `loads_and_sorts` 与 `missing_file_is_none` 只覆盖 `load_caps` 文件读写与按延迟排序，未直接断言 `CapsKind::classify`、`penalty`/`is_ok`/`is_negative`、`all_down` 与四 getter 的缺失默认值。
+
+#### 4.415.4 与上游的差异 / 说明
+
+- **文本优先于状态码**：分类先查错误文本再兜底状态码，`402` 与 `405` 之外，`400` 可因文本落到 Quota/Auth/Proto/NoModel 任一档，`403` 可因 `invalid url` 落 Proto、因模型词落 NoModel，`404` 可因 `unauthorized` 落 Auth。测试 1 末 4 行与测试 2 前半固化。
+- **`credit` 归余额类**：`400 "credit"` 命中 BAL → Quota 而非 400→Proto；`has quota` 对 400 同理。测试 1/2 固化。
+- **`405` 无条件 Proto**：`classify(405, "模型不存在", false)` 是 Proto，即使文本 MOD 可匹配（Proto 分支先执行）。测试 2 第 5 行固化。
+- **`all_down` 的 0.5 边界**：要求 `unk/n > 0.5` 严格大于，6 组恰 3 个 Unknown 仍算全灭；`n<5` 永不 all_down；`ok_sorted` 非空永不 all_down。测试 3 固化。
+- **未移植**：无新增（本轮纯测试）。
+
+#### 4.415.5 新增测试（3 个，`mod tests` 末尾 L333–630，末 `}` L631）
+
+| 测试（L） | 覆盖 |
+|---|---|
+| `caps_kind_penalty_is_ok_is_negative_and_classify_text_edges`（L335–440） | 六档 penalty/is_ok/is_negative、`classify` 短路 Ok、BAL/PROTO/MOD/AUT 全部关键词与中文词、401/403/404/400/405 兜底、文本压过状态码的 4 组优先级 |
+| `classify_precedence_quota_negative_and_case_folding_edges`（L443–520） | 402/405/403/400/500/200 的交叉优先级、ASCII 大小写折叠、`credit`/`quota`/`channel`/`model` 子串、前后空格 |
+| `caps_all_down_and_group_getters_direct_edges`（L523–630） | `all_down` 样本门槛 4/5/6 与 Unknown 过半边界（含恰 0.5）、`ok_sorted` 影响、`kind`/`penalty`/`latency`/`is_ok` 存在与缺失默认、Ok/Unknown 组合与 `ok_count` 变化 |
+
+既有测试全部不改仍过；gw-runtime 170 → **173 passed**（caps::tests:: 2 → 5）。
+
+#### 4.415.6 变更文件、门禁与提交
+
+- `crates/gw-runtime/src/caps.rs`：§4.415 前 10292 B / 321 换行 / 0 CR blob `a00565ea3a45b0f8c3e8420545d0626d19a64b37` → **22163 B / 631 换行（split 632 末空串）/ 0 CR**，blob `bdc76235b6a232e55da68b99f70c15e6ddeebc96`。
+- 改动：仅 `mod tests` 末尾（§4.415 注释 L333、`#[test]` L334 / fn L335–440 测试 1、`#[test]` L442 / fn L443–520 测试 2、`#[test]` L522 / fn L523–630 测试 3、末 `}` L631）；生产代码 L1–291 与既有 2 个测试至 L321 零改动。
+- 提交：`test(caps): pin CapsKind penalty/classify precedence and Caps::all_down/getter edges (§4.415)`，父 `1a3cee3f4d53bb16e80e7c594c7ad13c925acb81`（bump 0.2.311），commit `9e2b596b09ac06b7aa5ae05e0f6203f8ea29f6a9`，tree `6ea671aeb9c2e26345b09d485e72a499dbcbd42c`。
+- 门禁（`CARGO_INCREMENTAL=0`）：`rustfmt --edition 2021 crates/gw-runtime/src/caps.rs` RC=0；`rustfmt --check` RC=0；`cargo test -p gw-runtime caps::tests::` 5 passed；`cargo test -p gw-runtime` **173 passed** RC=0；`cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-api 99 / gw-cli 4 / gw-core 34 / relay_gateway 0 / gw-protocol 814 / gw-runtime 173 / Doc-tests 0）；`cargo clippy -p gw-runtime --all-targets` RC=0（19 既有 warning，无 `caps.rs` 行）。
+
+#### 4.415.7 行号对照（`caps.rs` §4.415 后：22163 B / 631 换行 / 0 CR）
+
+- 生产（未动）：`CAPS_TTL` L25；`CapsKind` L30–37；`penalty` L41；`is_ok` L51；`is_negative` L55；`classify` L60；`CapsEntry` L114；`Caps` L121；`ok_count` L131；`total` L134；`all_down` L142；`kind` L157；`penalty` L161；`latency` L167；`is_ok` L170；`CapsDb` L182；`load_caps` L245。既有测试 `mod tests` L293 起，`loads_and_sorts` L298、`missing_file_is_none` L317。
+- 新增：**§4.415 注释 L333、测试 1 L334–440、测试 2 L442–520、测试 3 L522–630、末 `}` L631**。
+
+#### 4.415.8 已知取舍与接续
+
+1. **纯测试、零生产改动**：3 个测试只锁既有行为，未改生产一行。
+2. **易误读行为被固化**：`405` 无条件 Proto 压过中文模型词；`400 "credit"` 归 Quota；`403 invalid url` 归 Proto；`404 unauthorized` 归 Auth；`all_down` 对恰 0.5 仍算全灭，且 `n<5` 或 `ok_sorted` 非空永不 all_down。日后若调整关键词表或顺序需同步改这些测试。
+3. **上游巡查**：本轮未发现需要移植的新上游行为。
+4. **接续候选**：(a) gw-runtime `harness_sanitize.rs`（26908 B / 610 行 / 仅 3 测试）、`affinity.rs`、`bun_host.rs`、`cli_bridge.rs`、`local_proxy.rs`；(b) gw-protocol `completions.rs` `ollama_image_type` L349–365 前缀直接边角、`gemini.rs` `emit_text`/`emit_thought`；(c) 巡查上游 yetone/magpie 新提交。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
