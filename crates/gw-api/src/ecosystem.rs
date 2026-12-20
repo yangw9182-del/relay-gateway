@@ -393,6 +393,23 @@ pub async fn handle_mcp_rpc(ctx: &Ctx, req: Value) -> Value {
                     }));
                 }
             }
+            // §4.432 喜鹊工具类插件：经同一个 MCP 路由暴露（命名 <短名>_<工具名>）
+            for t in ctx.plugin_market.mcp_tools() {
+                let Some(tname) = t.get("name").and_then(Value::as_str) else { continue };
+                if tools.iter().any(|x| x.get("name").and_then(Value::as_str) == Some(tname)) {
+                    continue;
+                }
+                let desc = t.get("description").and_then(Value::as_str).unwrap_or("");
+                let input_schema = t
+                    .get("inputSchema")
+                    .cloned()
+                    .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+                tools.push(json!({
+                    "name": tname,
+                    "description": if desc.is_empty() { format!("喜鹊插件工具: {tname}") } else { format!("喜鹊插件工具: {desc}") },
+                    "inputSchema": input_schema,
+                }));
+            }
             json!({ "tools": tools })
         }
         "tools/call" => {
@@ -455,6 +472,16 @@ pub async fn handle_mcp_rpc(ctx: &Ctx, req: Value) -> Value {
                         .and_then(|v| v.into_iter().find(|i| i.id == sid).map(|i| i.content))
                         .unwrap_or_else(|| "未找到该 Skill".into());
                     json!({"content": [{"type": "text", "text": text}]})
+                }
+                other if ctx.plugin_market.mcp_has_tool(other) => {
+                    let market = ctx.plugin_market.clone();
+                    let nm = other.to_string();
+                    let a = args.clone();
+                    match tokio::task::spawn_blocking(move || market.mcp_call(&nm, &a)).await {
+                        Ok(Ok(text)) => json!({"content": [{"type": "text", "text": text}]}),
+                        Ok(Err(e)) => json!({"isError": true, "content": [{"type": "text", "text": e}]}),
+                        Err(e) => json!({"isError": true, "content": [{"type": "text", "text": format!("插件工具执行被中断: {e}")}]}),
+                    }
                 }
                 _ => json!({"isError": true, "content": [{"type": "text", "text": format!("未知 MCP 工具: {name}")}]}),
             }

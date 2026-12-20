@@ -1,12 +1,17 @@
-//! 喜鹊（magpie）插件市场与网关中间件运行时。
+//! 喜鹊（magpie）插件市场与插件运行时。
 //!
 //! - 市场索引来自 GitHub `magpie-community/plugins` 的 `registry.json`，带本地缓存；
-//! - 安装时只抓取中间件插件包（`package.json` 的 `magpie.middleware` / `magpie.gateway`，
-//!   或 `*.middleware.js` / `*.gateway.js`）及其相对 import 的本地文件，落盘到
-//!   `<cfg_dir>/plugin_market/packages/<dir>/`；
-//! - 运行宿主按需启动 `node`/`bun`，用 ESM `import()` 加载插件，按 magpie 契约调用
-//!   `onRequest` / `onResponse` / `onEvent`，支持 `ctx.options`、`ctx.state`、`ctx.reject`；
-//! - 未安装或未启用任何插件时热路径只读一次 `AtomicBool`，零子进程、零分配。
+//! - 支持安装社区全部种类插件：网关中间件（`middleware`，含 `magpie.middleware` / `magpie.gateway` /
+//!   `magpie.hooks` 与 `*.hooks.mjs`）、MCP 工具（`tools`，`main` 入口导出 `{tool:{...}}`）、
+//!   沙盒页面（`page`，`magpie.page.file`）、Agent 接入（`agent`，`magpie.agent`）与
+//!   Provider 接入（`provider`，OpenCode 风格插件 `main`/`exports`）。包文件落盘到
+//!   `<cfg_dir>/plugin_market/packages/<dir>/`，联网时按仓库 tree 列表整包抓取，离线/测试时按入口与
+//!   相对 import/HTML 引用逐层抓取；
+//! - 运行宿主按需启动 `node`/`bun`，用 ESM `import()` 加载中间件与工具插件：中间件按 magpie 契约调用
+//!   `onRequest` / `onResponse` / `onEvent`（支持 `ctx.options`、`ctx.state`、`ctx.reject`，fail-open）；
+//!   工具插件把导出的工具函数注册为 MCP 工具（`<plugin>_<tool>`），经 `/api/mcp` 的 `tools/list` /
+//!   `tools/call` 调用；
+//! - 未安装或未启用任何网关中间件时转发热路径只读一次 `AtomicBool`，零子进程、零分配。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
@@ -18,6 +23,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use futures_util::stream::{self, StreamExt};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -25,6 +31,11 @@ use serde_json::{json, Value};
 pub const REGISTRY_URL: &str =
     "https://raw.githubusercontent.com/magpie-community/plugins/main/registry.json";
 pub const RAW_BASE: &str = "https://raw.githubusercontent.com/magpie-community/plugins/main/packages";
+/// 仓库文件树（整包下载时按目录列出全部文件，一次请求拿到页面/插件包的全部资源清单）。
+pub const REPO_TREE_URL: &str =
+    "https://api.github.com/repos/magpie-community/plugins/git/trees/main?recursive=1";
+const MAX_TREE_FILES: usize = 700;
+const MAX_TREE_BYTES: usize = 24 * 1024 * 1024;
 
 /// 内置的开源社区插件索引快照（`magpie-community/plugins` registry.json 打包时随程序分发），
 /// 首次启动或离线时也能直接看到全部插件，联网刷新后用最新索引覆盖缓存。
@@ -52,7 +63,7 @@ pub struct MarketPlugin {
 
 impl MarketPlugin {
     pub fn installable(&self) -> bool {
-        self.kind == "middleware"
+        true
     }
 
     pub fn to_view(&self) -> Value {
@@ -98,6 +109,9 @@ pub struct InstalledPlugin {
     pub installed_at: u64,
     #[serde(default)]
     pub source: String,
+    /// 插件清单里提取的种类相关元信息（页面标题/图标、Agent 入口、工具主文件等）。
+    #[serde(default)]
+    pub meta: Value,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -148,8 +162,7 @@ pub struct PluginMarket {
     session_seq: AtomicU64,
 }
 
-const RUNNER_MJS: &str = r#"
-import readline from "node:readline";
+const RUNNER_MJS: &str = r#"import readline from "node:readline";
 import { pathToFileURL } from "node:url";
 import { statSync } from "node:fs";
 
@@ -160,12 +173,43 @@ console.debug = (...a) => console.error(...a);
 
 const specs = JSON.parse(process.env.RG_MW_SPECS || "[]");
 const plugins = [];
+const tools = new Map();
 const loadErrors = [];
 for (const s of specs) {
   try {
     const mtime = statSync(s.file).mtimeMs;
     const mod = await import(pathToFileURL(s.file).href + "?t=" + mtime);
-    plugins.push({ id: s.id, options: s.options || {}, mod });
+    if (s.kind === "tools") {
+      for (const [fnName, fn] of Object.entries(mod)) {
+        if (typeof fn !== "function") continue;
+        try {
+          const reg = await fn(undefined, s.options || {});
+          if (reg && reg.tool && typeof reg.tool === "object") {
+            for (const [toolName, def] of Object.entries(reg.tool)) {
+              if (!def || typeof def !== "object") continue;
+              const name = s.short + "_" + toolName;
+              tools.set(name, {
+                name,
+                plugin: s.id,
+                tool: toolName,
+                description: String(def.description || ""),
+                inputSchema:
+                  def.args && typeof def.args === "object" && !Array.isArray(def.args)
+                    ? def.args
+                    : { type: "object", properties: {} },
+                execute: typeof def.execute === "function" ? def.execute : null,
+                options: s.options || {},
+              });
+            }
+          }
+        } catch (e) {
+          loadErrors.push({ id: s.id, fn: fnName, error: String((e && e.stack) || e) });
+          console.error("[rg-mw] tool " + s.id + "." + fnName + ": " + String(e));
+        }
+      }
+    } else if (s.kind === "middleware" || !s.kind) {
+      plugins.push({ id: s.id, options: s.options || {}, mod });
+    }
   } catch (e) {
     loadErrors.push({ id: s.id, error: String((e && e.stack) || e) });
     console.error("[rg-mw] load " + s.id + ": " + String(e));
@@ -254,11 +298,32 @@ async function runHook(msg) {
   return { payload: clone(data), rejected, dropped };
 }
 
+function listTools() {
+  return [...tools.values()].map((t) => ({
+    name: t.name,
+    plugin: t.plugin,
+    tool: t.tool,
+    description: t.description,
+    inputSchema: t.inputSchema,
+  }));
+}
+
+async function callTool(msg) {
+  const t = tools.get(String(msg.name || ""));
+  if (!t) return { id: msg.id, ok: false, error: "未找到 MCP 工具: " + String(msg.name || "") };
+  if (!t.execute) return { id: msg.id, ok: false, error: "工具 " + t.name + " 没有 execute 实现" };
+  const ac = new AbortController();
+  const out = await t.execute(msg.args || {}, { options: t.options, abort: ac.signal });
+  const text = typeof out === "string" ? out : JSON.stringify(out === undefined ? null : out);
+  return { id: msg.id, ok: true, text };
+}
+
 process.stdout.write(
   JSON.stringify({
     id: 0,
     op: "ready",
     plugins: plugins.map((p) => p.id),
+    tools: [...tools.keys()],
     load_errors: loadErrors,
   }) + "\n"
 );
@@ -279,6 +344,11 @@ for await (const line of rl) {
     } else if (msg.op === "end") {
       sessions.delete(String(msg.session || "default"));
       process.stdout.write(JSON.stringify({ id: msg.id, ok: true }) + "\n");
+    } else if (msg.op === "tools_list") {
+      process.stdout.write(JSON.stringify({ id: msg.id, ok: true, tools: listTools() }) + "\n");
+    } else if (msg.op === "tool_call") {
+      const r = await callTool(msg);
+      process.stdout.write(JSON.stringify(r) + "\n");
     } else {
       process.stdout.write(JSON.stringify({ id: msg.id, ok: true }) + "\n");
     }
@@ -331,6 +401,19 @@ pub fn package_dir_candidates(package: &str) -> Vec<String> {
         if let Some(rest) = short.strip_prefix(prefix) {
             push(rest);
         }
+    }
+    // OpenCode 接入类插件：`opencode-<core>-auth` 在仓库里目录名是 `<core>` 或 `<core>-opencode`
+    // （如 gemini-acp → gemini-acp-opencode，minimax-design → minimax-design-auth）。
+    if let Some(core) = short
+        .strip_prefix("opencode-")
+        .and_then(|s| s.strip_suffix("-auth"))
+    {
+        push(core);
+        push(&format!("{core}-opencode"));
+        push(&format!("{core}-auth"));
+    }
+    if let Some(rest) = short.strip_prefix("magpie-") {
+        push(rest);
     }
     out
 }
@@ -416,10 +499,10 @@ pub fn resolve_dep_candidates(from_rel: &str, dep: &str) -> Vec<String> {
     if has_ext {
         out.push(norm);
     } else {
-        for ext in [".js", ".mjs", ".json", ".cjs"] {
+        for ext in [".js", ".mjs", ".json", ".cjs", ".ts", ".mts", ".tsx", ".jsx"] {
             out.push(format!("{norm}{ext}"));
         }
-        for ext in [".js", ".mjs"] {
+        for ext in [".js", ".mjs", ".ts", ".tsx"] {
             out.push(format!("{norm}/index{ext}"));
         }
     }
@@ -450,12 +533,18 @@ pub fn parse_registry(text: &str) -> Result<Vec<MarketPlugin>, String> {
             .filter(|s| !s.is_empty())
             .unwrap_or(pkg)
             .to_string();
-        let kind = item
+        let kind_raw = item
             .get("kind")
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
+        // 注册表里 66 个 OpenCode 接入类插件没有 kind 字段，统一归一为 provider。
+        let kind = if kind_raw.is_empty() {
+            "provider".to_string()
+        } else {
+            kind_raw
+        };
         let summary = item.get("summary");
         let summary_en = summary
             .and_then(|s| s.get("en"))
@@ -548,8 +637,198 @@ async fn fetch_text(client: &reqwest::Client, url: &str) -> Result<String, Strin
     resp.text().await.map_err(|e| format!("读取 {url} 失败：{e}"))
 }
 
+async fn fetch_bytes(client: &reqwest::Client, url: &str) -> Result<Option<Vec<u8>>, String> {
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("请求 {url} 失败：{e}"))?;
+    let st = resp.status();
+    if st.as_u16() == 404 {
+        return Ok(None);
+    }
+    if !st.is_success() {
+        return Err(format!("HTTP {} {url}", st.as_u16()));
+    }
+    resp.bytes()
+        .await
+        .map(|b| Some(b.to_vec()))
+        .map_err(|e| format!("读取 {url} 失败：{e}"))
+}
+
+/// 工具型插件在 MCP 工具名里的短前缀：`@magpie-community/tools-calc` → `calc`。
+pub fn plugin_short_name(package: &str) -> String {
+    let short = package.trim().rsplit('/').next().unwrap_or("").trim();
+    let mut s = short.to_string();
+    for prefix in [
+        "middleware-",
+        "gateway-",
+        "hooks-",
+        "tools-",
+        "page-",
+        "agent-",
+        "provider-",
+        "opencode-",
+        "magpie-",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.to_string();
+            break;
+        }
+    }
+    if let Some(rest) = s.strip_suffix("-auth") {
+        s = rest.to_string();
+    }
+    if s.is_empty() {
+        short.to_string()
+    } else {
+        s
+    }
+}
+
+/// 网关中间件（含 hooks）才走转发链路；工具 / 页面 / Agent / 接入类不碰热路径。
+fn is_hook_kind(kind: &str) -> bool {
+    kind == "middleware"
+}
+
 fn any_enabled(list: &[InstalledPlugin]) -> bool {
-    list.iter().any(|p| p.enabled)
+    list.iter().any(|p| p.enabled && is_hook_kind(&p.kind))
+}
+
+fn any_tools_enabled(list: &[InstalledPlugin]) -> bool {
+    list.iter().any(|p| p.enabled && p.kind == "tools")
+}
+
+fn name_matches_package(pkg: &str, name: &str) -> bool {
+    let name = name.trim();
+    if name.is_empty() || name == pkg {
+        return true;
+    }
+    let short = pkg.rsplit('/').next().unwrap_or(pkg);
+    if name == short {
+        return true;
+    }
+    !name.contains('/') && pkg.ends_with(&format!("/{name}"))
+}
+
+/// 整包抓取时过滤掉测试、文档、sourcemap 等运行不需要的文件。
+fn tree_keep(rel: &str) -> bool {
+    let low = rel.to_ascii_lowercase();
+    let base = low.rsplit('/').next().unwrap_or("");
+    if low.starts_with("test/")
+        || low.starts_with("tests/")
+        || low.starts_with("docs/")
+        || low.contains("/test/")
+        || low.contains("/tests/")
+        || low.contains("/__tests__/")
+    {
+        return false;
+    }
+    if base.contains(".test.") || base.contains(".spec.") {
+        return false;
+    }
+    if low.ends_with(".md") || low.ends_with(".map") {
+        return false;
+    }
+    !matches!(
+        base,
+        "license"
+            | "license.txt"
+            | "changelog"
+            | ".gitignore"
+            | ".npmignore"
+            | ".editorconfig"
+            | "tsconfig.json"
+    )
+}
+
+fn mime_for(rel: &str) -> &'static str {
+    let low = rel.to_ascii_lowercase();
+    let ext = low.rsplit('.').next().unwrap_or("");
+    match ext {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" | "cjs" => "text/javascript; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "wasm" => "application/wasm",
+        "txt" | "md" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+fn looks_text(rel: &str) -> bool {
+    let low = rel.to_ascii_lowercase();
+    [".js", ".mjs", ".cjs", ".ts", ".mts", ".jsx", ".tsx", ".html", ".htm", ".css", ".svg"]
+        .iter()
+        .any(|ext| low.ends_with(ext))
+}
+
+/// 页面 HTML/CSS 里引用的相对资源（`src=` / `href=` / `url(...)`），跳过外链与 `_magpie/` 虚拟桥。
+fn scan_asset_refs(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_ref = |raw: &str| {
+        let s = raw.trim();
+        if s.is_empty()
+            || s.starts_with("http://")
+            || s.starts_with("https://")
+            || s.starts_with("//")
+            || s.starts_with("data:")
+            || s.starts_with("blob:")
+            || s.starts_with('#')
+            || s.starts_with('/')
+            || s.starts_with("_magpie/")
+            || s.contains("${")
+        {
+            return;
+        }
+        let s = s.split(['#', '?']).next().unwrap_or(s);
+        if s.is_empty() || out.iter().any(|x| x == s) {
+            return;
+        }
+        out.push(s.to_string());
+    };
+    if let Ok(re) = regex::Regex::new(r#"(?:src|href)\s*=\s*["']([^"']+)["']"#) {
+        for cap in re.captures_iter(text) {
+            if let Some(m) = cap.get(1) {
+                push_ref(m.as_str());
+            }
+        }
+    }
+    if let Ok(re) = regex::Regex::new(r#"url\(\s*["']?([^"')]+)["']?\s*\)"#) {
+        for cap in re.captures_iter(text) {
+            if let Some(m) = cap.get(1) {
+                push_ref(m.as_str());
+            }
+        }
+    }
+    out
+}
+
+async fn fetch_repo_tree(client: &reqwest::Client) -> Option<Vec<(String, u64)>> {
+    let text = fetch_text(client, REPO_TREE_URL).await.ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    let arr = v.get("tree")?.as_array()?;
+    let mut out: Vec<(String, u64)> = Vec::new();
+    for it in arr {
+        if it.get("type").and_then(Value::as_str) != Some("blob") {
+            continue;
+        }
+        let Some(path) = it.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let size = it.get("size").and_then(Value::as_u64).unwrap_or(0);
+        out.push((path.to_string(), size));
+    }
+    Some(out)
 }
 
 impl PluginMarket {
@@ -602,11 +881,21 @@ impl PluginMarket {
         let list = self.installed();
         let enabled_count = list.iter().filter(|p| p.enabled).count();
         let worker_alive = self.worker.lock().is_some();
+        let tools_enabled = list
+            .iter()
+            .filter(|p| p.enabled && p.kind == "tools")
+            .count();
+        let pages = list
+            .iter()
+            .filter(|p| p.enabled && p.kind == "page")
+            .count();
         json!({
             "enabled": self.has_enabled(),
             "worker_alive": worker_alive,
             "installed_count": list.len(),
             "enabled_count": enabled_count,
+            "tools_enabled": tools_enabled,
+            "pages_enabled": pages,
             "runtime": detect_runtime(),
             "last_error": self.last_error.lock().clone(),
             "root": self.root.display().to_string(),
@@ -784,6 +1073,14 @@ impl PluginMarket {
         let list = self.installed();
         let mut specs: Vec<Value> = Vec::new();
         for p in list.iter().filter(|p| p.enabled) {
+            let kind = if p.kind.is_empty() {
+                "middleware"
+            } else {
+                p.kind.as_str()
+            };
+            if kind != "middleware" && kind != "tools" {
+                continue;
+            }
             let dir_name = if safe_component(&p.dir) {
                 p.dir.clone()
             } else {
@@ -807,13 +1104,15 @@ impl PluginMarket {
             if abs.is_file() {
                 specs.push(json!({
                     "id": p.package,
+                    "kind": kind,
+                    "short": plugin_short_name(&p.package),
                     "file": abs.display().to_string(),
                     "options": p.options,
                 }));
             }
         }
         if specs.is_empty() {
-            return Err("没有可运行的已启用中间件插件（插件文件缺失或未启用）".into());
+            return Err("没有可运行的已启用插件（插件文件缺失或未启用）".into());
         }
         std::fs::create_dir_all(&self.root).map_err(|e| e.to_string())?;
         let runner = self.root.join("mw_runner.mjs");
@@ -1031,6 +1330,105 @@ impl PluginMarket {
         let _ = self.call_worker(&msg, Duration::from_millis(500));
     }
 
+    /// 是否有已启用的工具（tools）类插件（可经 MCP 调用）。
+    pub fn has_enabled_tools(&self) -> bool {
+        any_tools_enabled(&self.installed())
+    }
+
+    /// 列出已启用工具插件注册的 MCP 工具（`[{name, plugin, tool, description, inputSchema}]`）。
+    pub fn mcp_tools(&self) -> Vec<Value> {
+        if !self.has_enabled_tools() {
+            return Vec::new();
+        }
+        let msg = json!({ "op": "tools_list" });
+        match self.call_worker(&msg, Duration::from_millis(12000)) {
+            Ok(v) => v
+                .get("tools")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn mcp_has_tool(&self, name: &str) -> bool {
+        self.mcp_tools()
+            .iter()
+            .any(|t| t.get("name").and_then(Value::as_str) == Some(name))
+    }
+
+    /// 调用一个已启用工具插件注册的 MCP 工具，返回文本结果。
+    pub fn mcp_call(&self, name: &str, args: &Value) -> Result<String, String> {
+        if !self.has_enabled_tools() {
+            return Err(format!("未知 MCP 工具: {name}"));
+        }
+        let msg = json!({ "op": "tool_call", "name": name, "args": args });
+        match self.call_worker(&msg, Duration::from_millis(30000)) {
+            Ok(v) => Ok(v
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 已安装页面类插件的 `(package, 入口相对路径)` 列表（供页面资源通配路由匹配前缀）。
+    pub fn installed_pages(&self) -> Vec<(String, String)> {
+        self.installed()
+            .into_iter()
+            .filter(|p| p.kind == "page")
+            .filter_map(|p| normalize_rel(&p.entry).map(|e| (p.package, e)))
+            .collect()
+    }
+
+    fn installed_page(&self, package: &str) -> Option<InstalledPlugin> {
+        let pkg = package.trim();
+        self.installed()
+            .into_iter()
+            .find(|p| p.package == pkg && p.kind == "page")
+    }
+
+    /// 已安装页面插件的入口相对路径（如 `page/index.html`）。
+    pub fn page_entry(&self, package: &str) -> Option<String> {
+        let rec = self.installed_page(package)?;
+        normalize_rel(&rec.entry)
+    }
+
+    /// 读取已安装页面插件包内的一个文件（`rel` 为空时返回页面入口文件），返回字节与 MIME。
+    pub fn page_file(&self, package: &str, rel: &str) -> Option<(Vec<u8>, String)> {
+        let rec = self.installed_page(package)?;
+        let raw_rel = if rel.trim().is_empty() {
+            rec.entry.clone()
+        } else {
+            rel.to_string()
+        };
+        let rel = normalize_rel(&raw_rel)?;
+        let dir_name = if safe_component(&rec.dir) {
+            rec.dir.clone()
+        } else {
+            package_dir_candidates(&rec.package)
+                .into_iter()
+                .next()
+                .unwrap_or_default()
+        };
+        if !safe_component(&dir_name) {
+            return None;
+        }
+        let base = self.root.join("packages").join(&dir_name);
+        let mut path = base.clone();
+        for comp in Path::new(&rel.replace('/', std::path::MAIN_SEPARATOR_STR)).components() {
+            if let Component::Normal(part) = comp {
+                path.push(part);
+            }
+        }
+        if !path.starts_with(&base) {
+            return None;
+        }
+        let bytes = std::fs::read(&path).ok()?;
+        Some((bytes, mime_for(&rel).to_string()))
+    }
+
     /// 调试用：对一段 Chat 形状请求跑 onRequest 并返回动作（不写回任何请求）。
     pub fn run_test(&self, payload: &Value) -> Value {
         let sess = self.new_session();
@@ -1045,7 +1443,7 @@ impl PluginMarket {
         out
     }
 
-    /// 安装/更新一个喜鹊社区中间件插件（从 GitHub 拉取包文件到本地）。
+    /// 安装/更新一个喜鹊社区插件（从 GitHub 拉取包文件到本地）。
     pub async fn install(&self, package: &str) -> Result<InstalledPlugin, String> {
         self.install_from(RAW_BASE, package).await
     }
@@ -1067,8 +1465,12 @@ impl PluginMarket {
             match fetch_text(&client, &url).await {
                 Ok(text) => match serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
                     Ok(v) if v.is_object() => {
-                        found = Some((cand, v));
-                        break;
+                        let name = v.get("name").and_then(Value::as_str).unwrap_or("");
+                        if name_matches_package(pkg, name) {
+                            found = Some((cand, v));
+                            break;
+                        }
+                        last_err = format!("目录 {cand} 的包名是 {name}，与 {pkg} 不匹配");
                     }
                     Ok(_) => last_err = format!("{cand}/package.json 不是 JSON 对象"),
                     Err(e) => last_err = format!("{cand}/package.json 解析失败：{e}"),
@@ -1082,33 +1484,136 @@ impl PluginMarket {
             ));
         };
         let magpie = pkg_json.get("magpie").cloned().unwrap_or(Value::Null);
-        let mut entry = magpie
-            .get("middleware")
-            .or_else(|| magpie.get("gateway"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string());
-        if entry.is_none() {
-            if let Some(files) = pkg_json.get("files").and_then(Value::as_array) {
-                for f in files.iter().filter_map(Value::as_str) {
-                    let lf = f.to_ascii_lowercase();
-                    if lf.ends_with(".middleware.js")
-                        || lf.ends_with(".gateway.js")
-                        || lf.ends_with(".middleware.mjs")
-                        || lf.ends_with(".gateway.mjs")
-                    {
-                        entry = Some(f.trim_start_matches("./").to_string());
-                        break;
-                    }
+        let magpie = if magpie.is_object() {
+            magpie
+        } else {
+            json!({})
+        };
+        let pick_str = |v: Option<&Value>| -> Option<String> {
+            v.and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let files_arr: Vec<String> = pkg_json
+            .get("files")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let short = pkg
+            .rsplit('/')
+            .next()
+            .unwrap_or(pkg)
+            .to_ascii_lowercase();
+        let main_entry = pick_str(pkg_json.get("main"));
+        let exports_entry = match pkg_json.get("exports") {
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(Value::Object(m)) => m.get(".").and_then(|d| match d {
+                Value::String(s) => Some(s.clone()),
+                Value::Object(o) => pick_str(o.get("import")).or_else(|| pick_str(o.get("default"))),
+                _ => None,
+            }),
+            _ => None,
+        };
+        let scan_files = |suffixes: &[&str]| -> Option<String> {
+            files_arr.iter().find_map(|f| {
+                let lf = f.to_ascii_lowercase();
+                if suffixes.iter().any(|s| lf.ends_with(s)) {
+                    Some(f.clone())
+                } else {
+                    None
                 }
-            }
-        }
-        let Some(entry_raw) = entry else {
-            return Err(
-                "这个插件没有网关中间件入口（package.json 缺 magpie.middleware / *.middleware.js），当前版本只运行中间件插件"
-                    .to_string(),
-            );
+            })
+        };
+        let explicit_mw =
+            pick_str(magpie.get("middleware")).or_else(|| pick_str(magpie.get("gateway")));
+        let hooks_def = pick_str(magpie.get("hooks"));
+        let agent_def = pick_str(magpie.get("agent"));
+        let page_def = magpie.get("page").filter(|v| v.is_object());
+        let page_file = page_def
+            .and_then(|p| pick_str(p.get("file")))
+            .or_else(|| scan_files(&["page/index.html", "index.html"]));
+
+        let (kind, entry_raw): (&str, Option<String>) = if let Some(e) = explicit_mw.clone() {
+            ("middleware", Some(e))
+        } else if short.starts_with("tools-") {
+            (
+                "tools",
+                main_entry
+                    .clone()
+                    .or(exports_entry.clone())
+                    .or_else(|| scan_files(&["index.mjs", "index.js"])),
+            )
+        } else if short.starts_with("page-") {
+            (
+                "page",
+                page_file.or_else(|| Some("page/index.html".to_string())),
+            )
+        } else if short.starts_with("agent-") {
+            (
+                "agent",
+                agent_def.or_else(|| scan_files(&[".agent.js", ".agent.mjs"])),
+            )
+        } else if short.starts_with("opencode-")
+            || short.starts_with("magpie-")
+            || exports_entry.is_some()
+            || main_entry
+                .as_deref()
+                .map(|m| m.contains("opencode"))
+                .unwrap_or(false)
+        {
+            (
+                "provider",
+                exports_entry
+                    .clone()
+                    .or(main_entry.clone())
+                    .or_else(|| scan_files(&["opencode.mjs", "opencode.js", "index.mjs"])),
+            )
+        } else if let Some(e) = hooks_def.clone() {
+            ("middleware", Some(e))
+        } else if page_def.is_some() {
+            (
+                "page",
+                page_file.or_else(|| Some("page/index.html".to_string())),
+            )
+        } else if let Some(e) = agent_def.clone() {
+            ("agent", Some(e))
+        } else if let Some(m) = main_entry.clone() {
+            (
+                "middleware",
+                Some(m).or_else(|| {
+                    scan_files(&[
+                        ".middleware.js",
+                        ".gateway.js",
+                        ".middleware.mjs",
+                        ".gateway.mjs",
+                        ".hooks.mjs",
+                        ".hooks.js",
+                    ])
+                }),
+            )
+        } else {
+            (
+                "middleware",
+                scan_files(&[
+                    ".middleware.js",
+                    ".gateway.js",
+                    ".middleware.mjs",
+                    ".gateway.mjs",
+                    ".hooks.mjs",
+                    ".hooks.js",
+                ]),
+            )
+        };
+        let Some(entry_raw) = entry_raw else {
+            return Err(format!(
+                "这个插件没有可识别的入口（package.json 缺 main / magpie.page / magpie.agent / magpie.hooks / magpie.middleware）"
+            ));
         };
         let entry = normalize_rel(&entry_raw).ok_or_else(|| "插件入口路径非法".to_string())?;
         let default_options = magpie
@@ -1123,38 +1628,162 @@ impl PluginMarket {
         let mut total_bytes: usize = files["package.json"].len();
         let mut fetched: HashSet<String> = HashSet::new();
         fetched.insert("package.json".to_string());
-        let mut queue: VecDeque<String> = VecDeque::new();
-        queue.push_back(entry.clone());
-        let mut queued: HashSet<String> = HashSet::new();
-        queued.insert(entry.clone());
-        while let Some(rel) = queue.pop_front() {
-            if files.len() >= 80 || total_bytes > 4 * 1024 * 1024 {
-                return Err("插件文件过多或过大，已中止安装".into());
-            }
-            if fetched.contains(&rel) {
-                continue;
-            }
-            let url = format!("{raw_base}/{dir}/{rel}");
-            let text = match fetch_text(&client, &url).await {
-                Ok(t) => t,
-                Err(e) => {
-                    if rel == entry {
-                        return Err(format!("下载入口 {rel} 失败：{e}"));
+
+        // 首选：联网拉 GitHub 仓库 tree，把该包目录下运行需要的全部文件一次抓全（页面/接入类必需）。
+        let mut done_by_tree = false;
+        let tree_allowed = raw_base == RAW_BASE;
+        if tree_allowed {
+            if let Some(tree) = fetch_repo_tree(&client).await {
+                let prefix = format!("packages/{dir}/");
+                let mut wanted: Vec<String> = Vec::new();
+                let mut planned_bytes: usize = total_bytes;
+                for (path, size) in &tree {
+                    let Some(rel) = path.strip_prefix(&prefix) else {
+                        continue;
+                    };
+                    if rel.is_empty() || !tree_keep(rel) {
+                        continue;
                     }
+                    let Some(norm) = normalize_rel(rel) else {
+                        continue;
+                    };
+                    wanted.push(norm);
+                    planned_bytes = planned_bytes.saturating_add(*size as usize);
+                }
+                if !wanted.is_empty()
+                    && wanted.len() <= MAX_TREE_FILES
+                    && planned_bytes <= MAX_TREE_BYTES
+                {
+                    let results: Vec<(String, Result<Option<Vec<u8>>, String>)> =
+                        stream::iter(wanted.into_iter().map(|rel| {
+                            let client = client.clone();
+                            let url = format!("{raw_base}/{dir}/{rel}");
+                            async move {
+                                let res = fetch_bytes(&client, &url).await;
+                                (rel, res)
+                            }
+                        }))
+                        .buffer_unordered(8)
+                        .collect()
+                        .await;
+                    for (rel, res) in results {
+                        match res {
+                            Ok(Some(bytes)) => {
+                                total_bytes += bytes.len();
+                                if total_bytes > MAX_TREE_BYTES {
+                                    return Err("插件文件过多或过大，已中止安装".into());
+                                }
+                                files.insert(rel, bytes);
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                if rel == entry {
+                                    return Err(format!("下载入口 {rel} 失败：{e}"));
+                                }
+                            }
+                        }
+                    }
+                    done_by_tree = files.contains_key(&entry);
+                }
+            }
+        }
+
+        // 兜底：按入口 + 相对 import / 页面资源引用逐层抓取（离线 mock、tree 不可用时）。
+        if !done_by_tree {
+            let max_files = if kind == "middleware" { 80 } else { 260 };
+            let max_bytes = if kind == "middleware" {
+                4 * 1024 * 1024
+            } else {
+                16 * 1024 * 1024
+            };
+            let mut queue: VecDeque<String> = VecDeque::new();
+            let mut queued: HashSet<String> = HashSet::new();
+            queue.push_back(entry.clone());
+            queued.insert(entry.clone());
+            if kind == "page" {
+                // magpie.page.icon 是相对包根的路径（如 page/icon.svg）
+                if let Some(icon) = page_def.and_then(|p| pick_str(p.get("icon"))) {
+                    if let Some(norm) = normalize_rel(&icon) {
+                        if queued.insert(norm.clone()) {
+                            queue.push_back(norm);
+                        }
+                    }
+                }
+            }
+            while let Some(rel) = queue.pop_front() {
+                if files.len() >= max_files || total_bytes > max_bytes {
+                    return Err("插件文件过多或过大，已中止安装".into());
+                }
+                if fetched.contains(&rel) {
                     continue;
                 }
-            };
-            total_bytes += text.len();
-            fetched.insert(rel.clone());
-            for dep in scan_relative_imports(&text) {
-                for cand in resolve_dep_candidates(&rel, &dep) {
-                    if !fetched.contains(&cand) && queued.insert(cand.clone()) && queued.len() < 160 {
-                        queue.push_back(cand);
+                let url = format!("{raw_base}/{dir}/{rel}");
+                let bytes = match fetch_bytes(&client, &url).await {
+                    Ok(Some(b)) => b,
+                    Ok(None) => {
+                        if rel == entry {
+                            return Err(format!("下载入口 {rel} 失败：HTTP 404"));
+                        }
+                        continue;
+                    }
+                    Err(e) => {
+                        if rel == entry {
+                            return Err(format!("下载入口 {rel} 失败：{e}"));
+                        }
+                        continue;
+                    }
+                };
+                total_bytes += bytes.len();
+                fetched.insert(rel.clone());
+                if looks_text(&rel) {
+                    let text = String::from_utf8_lossy(&bytes);
+                    let refs: Vec<String> = if rel.to_ascii_lowercase().ends_with(".html")
+                        || rel.to_ascii_lowercase().ends_with(".htm")
+                        || rel.to_ascii_lowercase().ends_with(".css")
+                    {
+                        scan_asset_refs(&text)
+                    } else {
+                        Vec::new()
+                    };
+                    for dep in scan_relative_imports(&text)
+                        .into_iter()
+                        .chain(refs.into_iter().map(|r| format!("./{r}")))
+                    {
+                        for cand in resolve_dep_candidates(&rel, &dep) {
+                            if !fetched.contains(&cand)
+                                && queued.insert(cand.clone())
+                                && queued.len() < max_files * 3
+                            {
+                                queue.push_back(cand);
+                            }
+                        }
                     }
                 }
+                files.insert(rel, bytes);
             }
-            files.insert(rel, text.into_bytes());
+            if !files.contains_key(&entry) {
+                return Err(format!("下载入口 {entry} 失败"));
+            }
         }
+
+        let meta = match kind {
+            "page" => {
+                let p = page_def.cloned().unwrap_or_else(|| json!({}));
+                json!({
+                    "page": {
+                        "title": p.get("title").cloned().unwrap_or(Value::Null),
+                        "titles": p.get("titles").cloned().unwrap_or(Value::Null),
+                        "icon": p.get("icon").cloned().unwrap_or(Value::Null),
+                        "file": entry,
+                    },
+                    "permissions": magpie.get("permissions").cloned().unwrap_or_else(|| json!([])),
+                })
+            }
+            "agent" => json!({ "agent": entry, "main": main_entry }),
+            "tools" => json!({ "main": entry, "short": plugin_short_name(pkg) }),
+            "provider" => json!({ "main": entry, "exports": exports_entry }),
+            _ => json!({ "hooks": hooks_def, "main": main_entry, "middleware": explicit_mw }),
+        };
 
         let pkg_root = self.root.join("packages").join(&dir);
         if pkg_root.is_dir() {
@@ -1187,7 +1816,7 @@ impl PluginMarket {
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .unwrap_or_else(|| pkg.to_string()),
-            kind: "middleware".to_string(),
+            kind: kind.to_string(),
             dir: dir.clone(),
             version: pkg_json
                 .get("version")
@@ -1209,6 +1838,7 @@ impl PluginMarket {
             files: file_list,
             installed_at: now_unix(),
             source: "magpie-community/plugins".to_string(),
+            meta,
         };
         if let Some(pos) = st.installed.iter().position(|p| p.package == pkg) {
             st.installed[pos] = rec.clone();
@@ -1255,6 +1885,11 @@ mod tests {
         assert!(ps.len() >= 100, "bundled snapshot too small: {}", ps.len());
         let mw = ps.iter().filter(|p| p.kind == "middleware").count();
         assert!(mw >= 20, "bundled middleware count too small: {mw}");
+        assert!(ps.iter().all(|p| p.installable()));
+        assert_eq!(ps.iter().filter(|p| p.kind == "provider").count(), 66);
+        assert_eq!(ps.iter().filter(|p| p.kind == "tools").count(), 11);
+        assert_eq!(ps.iter().filter(|p| p.kind == "page").count(), 22);
+        assert_eq!(ps.iter().filter(|p| p.kind == "agent").count(), 33);
         let mm = ps
             .iter()
             .find(|p| p.package == "@magpie-community/middleware-model-map")
@@ -1290,9 +1925,9 @@ mod tests {
         assert_eq!(hs.dir, "gateway-hindsight");
         assert_eq!(hs.providers, vec!["hindsight".to_string()]);
         let grok = ps.iter().find(|p| p.package.ends_with("grok")).unwrap();
-        assert_eq!(grok.kind, "");
+        assert_eq!(grok.kind, "provider");
         assert_eq!(grok.summary_en, "plain summary");
-        assert!(!grok.installable());
+        assert!(grok.installable());
         let empty = ps.iter().find(|p| p.package.ends_with("middleware-empty")).unwrap();
         assert_eq!(empty.name, "@magpie-community/middleware-empty");
         assert_eq!(empty.kind, "middleware");
@@ -1306,6 +1941,18 @@ mod tests {
         assert!(parse_registry("{}").is_err());
         let bom = format!("\u{feff}{sample}");
         assert_eq!(parse_registry(&bom).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn scan_asset_refs_edges() {
+        let html = r#"<!doctype html><html><head><link rel="stylesheet" href="style.css"><script src="app.js"></script><a href="https://x.test/y">x</a><img src="_magpie/bridge.js"></head></html>"#;
+        assert_eq!(
+            scan_asset_refs(html),
+            vec!["style.css".to_string(), "app.js".to_string()]
+        );
+        let css = r#"body{background:url(./img/bg.png)} @import "./a.css";"#;
+        let refs = scan_asset_refs(css);
+        assert_eq!(refs, vec!["./img/bg.png".to_string()]);
     }
 
     #[test]
@@ -1327,6 +1974,38 @@ mod tests {
         assert_eq!(package_dir_candidates("../evil"), vec!["evil".to_string()]);
         assert!(package_dir_candidates("@magpie-community/").is_empty());
         assert!(package_dir_candidates("@magpie-community/..").is_empty());
+        // OpenCode 接入类：去 opencode- 前缀与 -auth 后缀，另补 -opencode / -auth 目录
+        assert_eq!(
+            package_dir_candidates("@magpie-community/opencode-copilot-auth"),
+            vec![
+                "opencode-copilot-auth".to_string(),
+                "copilot".to_string(),
+                "copilot-opencode".to_string(),
+                "copilot-auth".to_string()
+            ]
+        );
+        assert_eq!(
+            package_dir_candidates("@magpie-community/opencode-gemini-acp-auth"),
+            vec![
+                "opencode-gemini-acp-auth".to_string(),
+                "gemini-acp".to_string(),
+                "gemini-acp-opencode".to_string(),
+                "gemini-acp-auth".to_string()
+            ]
+        );
+        assert_eq!(
+            package_dir_candidates("@magpie-community/magpie-magnific-api"),
+            vec![
+                "magpie-magnific-api".to_string(),
+                "magnific-api".to_string()
+            ]
+        );
+        assert_eq!(plugin_short_name("@magpie-community/tools-calc"), "calc");
+        assert_eq!(plugin_short_name("@magpie-community/opencode-copilot-auth"), "copilot");
+        // 相对依赖补全支持 TypeScript 源码（如 search1api 的 index.mjs 再导出 ./src/index.ts）
+        let ts = resolve_dep_candidates("index.mjs", "./src/index");
+        assert!(ts.contains(&"src/index.ts".to_string()), "{ts:?}");
+        assert!(ts.contains(&"src/index.mjs".to_string()), "{ts:?}");
 
         assert_eq!(normalize_rel("./a/b.js").as_deref(), Some("a/b.js"));
         assert_eq!(normalize_rel("a\\b.js").as_deref(), Some("a/b.js"));
@@ -1581,6 +2260,49 @@ export function onResponse(body, ctx) {
                 "import { suffix } from './util';\nexport function helper(m){ return String(m) + suffix; }\n",
             ),
             ("/raw/demo/lib/util.js", "export const suffix = '-imported';\n"),
+            (
+                "/raw/calc/package.json",
+                r#"{"name":"@magpie-community/tools-calc","version":"0.3.0","type":"module","main":"./index.mjs","files":["index.mjs","calc.mjs"]}"#,
+            ),
+            (
+                "/raw/calc/index.mjs",
+                "import { add } from './calc.mjs';\nexport const CalcTools = async () => ({ tool: { add: { description: '加法', args: { type: 'object', properties: { a: { type: 'number' }, b: { type: 'number' } }, required: ['a', 'b'] }, async execute(args) { return String(add(args.a, args.b)); } } } });\n",
+            ),
+            ("/raw/calc/calc.mjs", "export function add(a, b) { return a + b; }\n"),
+            (
+                "/raw/usage/package.json",
+                r#"{"name":"@magpie-community/page-usage","version":"0.1.2","files":["page"],"magpie":{"page":{"title":"Usage glance","titles":{"zh":"用量速览"},"file":"page/index.html","icon":"page/icon.svg"},"permissions":["usage:summary"],"options":{"period":"today"}}}"#,
+            ),
+            (
+                "/raw/usage/page/index.html",
+                "<!doctype html><html><head><link rel=\"stylesheet\" href=\"style.css\"><script src=\"app.js\"></script></head><body><h1>Usage</h1></body></html>\n",
+            ),
+            ("/raw/usage/page/style.css", "body{color:red}\n"),
+            ("/raw/usage/page/app.js", "console.log('usage');\n"),
+            (
+                "/raw/usage/page/icon.svg",
+                "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>\n",
+            ),
+            (
+                "/raw/copilot/package.json",
+                r#"{"name":"@magpie-community/opencode-copilot-auth","version":"1.0.0","type":"module","main":"./opencode.mjs","exports":{".":"./opencode2.mjs"},"files":["opencode.mjs","opencode2.mjs","index.mjs"]}"#,
+            ),
+            ("/raw/copilot/opencode.mjs", "export { CopilotAuthPlugin } from './index.mjs';\n"),
+            ("/raw/copilot/opencode2.mjs", "export { CopilotAuthPlugin } from './index.mjs';\n"),
+            ("/raw/copilot/index.mjs", "export async function CopilotAuthPlugin() { return {}; }\n"),
+            (
+                "/raw/minimax-design/package.json",
+                r#"{"name":"@magpie-community/agent-minimax-design","version":"1.0.0","magpie":{"agent":"./minimax.agent.js"}}"#,
+            ),
+            (
+                "/raw/minimax-design/minimax.agent.js",
+                "export const agent = { id: 'minimax', name: 'MiniMax' };\n",
+            ),
+            (
+                "/raw/minimax-design-auth/package.json",
+                r#"{"name":"@magpie-community/opencode-minimax-design-auth","version":"1.0.0","type":"module","main":"./opencode.mjs"}"#,
+            ),
+            ("/raw/minimax-design-auth/opencode.mjs", "export default async function plugin() { return {}; }\n"),
         ]);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1595,7 +2317,20 @@ export function onResponse(body, ctx) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let mut buf = [0u8; 2048];
-                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let mut n = 0usize;
+                        for _ in 0..500 {
+                            match stream.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(k) => {
+                                    n = k;
+                                    break;
+                                }
+                                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                    std::thread::sleep(Duration::from_millis(1));
+                                }
+                                Err(_) => break,
+                            }
+                        }
                         let req = String::from_utf8_lossy(&buf[..n]).to_string();
                         let path = req
                             .split_whitespace()
@@ -1652,7 +2387,62 @@ export function onResponse(body, ctx) {
             .block_on(market.install_from(&base, "@magpie-community/middleware-missing"))
             .expect_err("missing package must error");
         assert!(err.contains("找不到包目录"), "{err}");
-        // 入口未声明且 files 里也没有中间件 → 说明只支持中间件
+        // 工具类：main 入口 + 相对 import，安装后经运行时注册为 MCP 工具并可调用
+        let calc = rt
+            .block_on(market.install_from(&base, "@magpie-community/tools-calc"))
+            .expect("tools install should succeed");
+        assert_eq!(calc.kind, "tools");
+        assert_eq!(calc.entry, "index.mjs");
+        assert!(calc.files.iter().any(|f| f == "calc.mjs"), "{:?}", calc.files);
+        // 页面类：magpie.page.file 入口 + HTML/CSS 引用的资源全部抓到
+        let page = rt
+            .block_on(market.install_from(&base, "@magpie-community/page-usage"))
+            .expect("page install should succeed");
+        assert_eq!(page.kind, "page");
+        assert_eq!(page.entry, "page/index.html");
+        assert_eq!(page.meta["page"]["titles"]["zh"], "用量速览");
+        for f in ["page/index.html", "page/style.css", "page/app.js", "page/icon.svg"] {
+            assert!(page.files.iter().any(|x| x == f), "missing {f}: {:?}", page.files);
+        }
+        let (html, mime) = market.page_file("@magpie-community/page-usage", "").expect("page entry");
+        assert!(mime.starts_with("text/html"), "{mime}");
+        assert!(String::from_utf8_lossy(&html).contains("Usage"));
+        assert!(market.page_file("@magpie-community/page-usage", "../package.json").is_none());
+        let (css, mime) = market
+            .page_file("@magpie-community/page-usage", "page/style.css")
+            .expect("css asset");
+        assert!(mime.starts_with("text/css"), "{mime}");
+        assert!(String::from_utf8_lossy(&css).contains("color:red"));
+        // 接入类（注册表里是空 kind）：opencode-<core>-auth 剥前缀找目录，exports["."] 作为入口
+        let cop = rt
+            .block_on(market.install_from(&base, "@magpie-community/opencode-copilot-auth"))
+            .expect("provider install should succeed");
+        assert_eq!(cop.kind, "provider");
+        assert_eq!(cop.dir, "copilot");
+        assert_eq!(cop.entry, "opencode2.mjs");
+        assert!(cop.files.iter().any(|f| f == "index.mjs"), "{:?}", cop.files);
+        // 同名候选先命中别的包（agent-minimax-design）时不误装，按包名匹配继续找真实目录
+        let mm = rt
+            .block_on(market.install_from(&base, "@magpie-community/opencode-minimax-design-auth"))
+            .expect("provider install should pick the matching dir");
+        assert_eq!(mm.dir, "minimax-design-auth");
+        assert_eq!(mm.kind, "provider");
+        // 工具运行时（只有工具插件启用时，has_enabled() 仍为 false 不碰转发链）
+        assert!(market.has_enabled()); // 仅 demo 中间件计入转发链，工具插件不触发
+        assert!(market.has_enabled_tools());
+        if detect_runtime().is_some() {
+            let tools = market.mcp_tools();
+            let add = tools
+                .iter()
+                .find(|t| t["name"] == "calc_add")
+                .unwrap_or_else(|| panic!("calc_add should be registered: {tools:?}"));
+            assert_eq!(add["plugin"], "@magpie-community/tools-calc");
+            assert_eq!(add["inputSchema"]["required"][0], "a");
+            let out = market.mcp_call("calc_add", &json!({"a": 2, "b": 3.5})).unwrap();
+            assert_eq!(out, "5.5");
+            let err = market.mcp_call("calc_nope", &json!({})).unwrap_err();
+            assert!(err.contains("未找到 MCP 工具"), "{err}");
+        }
         drop(rt);
         stop.store(true, Ordering::Relaxed);
         let _ = srv.join();

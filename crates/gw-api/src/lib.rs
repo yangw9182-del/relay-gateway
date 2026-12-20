@@ -175,6 +175,14 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/plugins/market/toggle", post(admin::market_toggle))
         .route("/plugins/market/options", post(admin::market_options))
         .route("/plugins/market/test", post(admin::market_test))
+        .route("/plugins/market/page", get(admin::market_page))
+        .route(
+            "/plugins/market/page/options",
+            get(admin::market_page_options).post(admin::market_page_options_set),
+        )
+        .route("/plugins/market/page/usage", get(admin::market_page_usage))
+        .route("/plugins/market/bridge.js", get(admin::market_bridge_js))
+        .route("/plugins/market/page/{*rest}", get(admin::market_page_asset))
         // C3 Ollama 本地兼容协议
         .route("/tags", get(protocols_ext::ollama_tags))
         .route("/chat", post(protocols_ext::ollama_chat_or_generate))

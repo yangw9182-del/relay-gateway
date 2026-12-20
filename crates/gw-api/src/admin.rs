@@ -5647,6 +5647,358 @@ pub async fn market_test(
     Json(json!({"ok": true, "result": out, "status": ctx.plugin_market.status()})).into_response()
 }
 
+
+// ---------------------------------------------------------------------------
+// §4.432 页面类喜鹊插件本地托管（免鉴权、只读已安装页面包）+ MCP 用量数据源
+// ---------------------------------------------------------------------------
+
+/// 把页面 HTML 里的虚拟桥 `_magpie/bridge.js` 改指向网关自带的桥脚本，并注入
+/// `<base href="/api/plugins/market/page/<package>/">`，让 `style.css`、`view.js`
+/// 这类相对资源落到通配路由 `market_page_asset` 上。已有 `<base` 时不动。
+fn inject_page_base(package: &str, html: &str) -> String {
+    let mut out = html
+        .replace("src=\"_magpie/bridge.js\"", "src=\"/api/plugins/market/bridge.js\"")
+        .replace("src='_magpie/bridge.js'", "src='/api/plugins/market/bridge.js'");
+    let lower = out.to_ascii_lowercase();
+    if lower.contains("<base ") {
+        return out;
+    }
+    let base_tag = format!("\n<base href=\"/api/plugins/market/page/{package}/\">");
+    if let Some(h) = lower.find("<head") {
+        if let Some(gt) = lower[h..].find('>') {
+            let at = h + gt + 1;
+            out.insert_str(at, &base_tag);
+            return out;
+        }
+    }
+    format!("{base_tag}{out}")
+}
+
+fn bytes_response(mime: &str, body: Vec<u8>) -> Response {
+    let mut r = Response::new(axum::body::Body::from(body));
+    r.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_str(mime)
+            .unwrap_or_else(|_| axum::http::HeaderValue::from_static("application/octet-stream")),
+    );
+    r.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    r
+}
+
+fn market_page_serve(ctx: &Ctx, package: &str, rel: &str) -> Response {
+    let Some((bytes, mime)) = ctx.plugin_market.page_file(package, rel) else {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "plugin_market",
+            "未找到页面插件或文件（检查是否已安装并启用）",
+        );
+    };
+    if mime.starts_with("text/html") {
+        let html = String::from_utf8_lossy(&bytes);
+        let fixed = inject_page_base(package, &html);
+        return bytes_response(&mime, fixed.into_bytes());
+    }
+    bytes_response(&mime, bytes)
+}
+
+/// `GET /api/plugins/market/page?package=<包名>[&path=<相对路径>]` —— 返回已安装页面
+/// 插件的入口 HTML（或指定文件）。免鉴权：只暴露本机已安装的静态页面文件。
+pub async fn market_page(
+    State(ctx): State<Ctx>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let package = q.get("package").map(String::as_str).unwrap_or("").trim();
+    if package.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "plugin_market", "缺少 package 参数");
+    }
+    let rel = q.get("path").map(String::as_str).unwrap_or("");
+    let rel = if rel == "index.html" { "" } else { rel };
+    market_page_serve(&ctx, package, rel)
+}
+
+/// `GET /api/plugins/market/page/{*rest}` —— 页面插件包的静态资源（`<包名>/<相对路径>`），
+/// 以及页面里引用的 `_magpie/bridge.js` 虚拟路径。
+pub async fn market_page_asset(State(ctx): State<Ctx>, Path(rest): Path<String>) -> Response {
+    let rest = rest.trim_start_matches('/');
+    let mut found: Option<(String, String)> = None;
+    for p in ctx.plugin_market.installed() {
+        if p.kind != "page" || !p.enabled {
+            continue;
+        }
+        let pkg = p.package.as_str();
+        if rest == pkg {
+            if found.as_ref().map(|(n, _)| pkg.len() > n.len()).unwrap_or(true) {
+                found = Some((pkg.to_string(), String::new()));
+            }
+        } else if let Some(r) = rest.strip_prefix(pkg).and_then(|t| t.strip_prefix('/')) {
+            if found.as_ref().map(|(n, _)| pkg.len() > n.len()).unwrap_or(true) {
+                found = Some((pkg.to_string(), r.to_string()));
+            }
+        }
+    }
+    let Some((pkg, rel)) = found else {
+        return api_error(StatusCode::NOT_FOUND, "plugin_market", "未找到页面插件资源");
+    };
+    if rel.starts_with("_magpie/") && rel.ends_with("bridge.js") {
+        return market_bridge_js().await;
+    }
+    market_page_serve(&ctx, &pkg, &rel)
+}
+
+/// `GET /api/plugins/market/bridge.js` —— 网关自带的 `window.magpie` 桥（与官方
+/// postMessage 桥不同，直接调网关 HTTP 接口，单独打开页面也能工作）。
+pub async fn market_bridge_js() -> Response {
+    bytes_response(
+        "text/javascript; charset=utf-8",
+        MARKET_BRIDGE_JS.as_bytes().to_vec(),
+    )
+}
+
+/// `GET /api/plugins/market/page/options?package=<包名>` —— 读取页面插件的持久化选项。
+pub async fn market_page_options(
+    State(ctx): State<Ctx>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let package = q.get("package").map(String::as_str).unwrap_or("").trim();
+    match ctx
+        .plugin_market
+        .installed()
+        .into_iter()
+        .find(|p| p.kind == "page" && p.package == package)
+    {
+        Some(p) => Json(json!({"ok": true, "options": p.options})).into_response(),
+        None => api_error(StatusCode::NOT_FOUND, "plugin_market", "未找到页面插件"),
+    }
+}
+
+/// `POST /api/plugins/market/page/options` —— 保存页面插件选项（只允许已安装的页面插件）。
+pub async fn market_page_options_set(
+    State(ctx): State<Ctx>,
+    Json(body): Json<MarketOptionsBody>,
+) -> Response {
+    let exists = ctx
+        .plugin_market
+        .installed()
+        .into_iter()
+        .any(|p| p.kind == "page" && p.package == body.package);
+    if !exists {
+        return api_error(StatusCode::NOT_FOUND, "plugin_market", "未找到页面插件");
+    }
+    match ctx.plugin_market.set_options(&body.package, body.options) {
+        Ok(rec) => Json(json!({"ok": true, "options": rec.options})).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "plugin_market", e),
+    }
+}
+
+fn sqlite_usage_summary(path: &std::path::Path, ts_min: i64, ts_is_ms: bool) -> Option<Value> {
+    let conn = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let tcol = if ts_is_ms { "ts" } else { "ts * 1000" };
+    let totals: (i64, i64, i64, i64, i64, f64) = conn
+        .query_row(
+            &format!(
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN ok=0 THEN 1 ELSE 0 END),0), \
+                 COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0), \
+                 COALESCE(SUM(cached_tokens),0), COALESCE(SUM(cost_usd),0) \
+                 FROM (SELECT * FROM {} WHERE {tcol} >= ?1)",
+                if ts_is_ms { "call_history" } else { "usage_ledger" }
+            ),
+            [ts_min],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .ok()?;
+    let mut models: Vec<Value> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(&format!(
+        "SELECT COALESCE(NULLIF(model,''),'unknown'), COUNT(*), \
+         COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0), COALESCE(SUM(cost_usd),0) \
+         FROM {} WHERE {tcol} >= ?1 GROUP BY 1 ORDER BY 3 DESC LIMIT 60",
+        if ts_is_ms { "call_history" } else { "usage_ledger" }
+    )) {
+        if let Ok(rows) = stmt.query_map([ts_min], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, f64>(4)?,
+            ))
+        }) {
+            for row in rows.flatten() {
+                models.push(json!({
+                    "model": row.0,
+                    "calls": row.1,
+                    "input": row.2,
+                    "output": row.3,
+                    "cost": row.4,
+                }));
+            }
+        }
+    }
+    Some(json!({
+        "calls": totals.0,
+        "errors": totals.1,
+        "input": totals.2,
+        "output": totals.3,
+        "cacheRead": totals.4,
+        "cost": totals.5,
+        "models": models,
+    }))
+}
+
+/// `GET /api/plugins/market/page/usage?period=today|7d|30d` —— 页面插件 `usage:summary`
+/// 读权限的数据源：从调用历史 / 用量账本 SQLite 只读汇总。
+pub async fn market_page_usage(
+    State(ctx): State<Ctx>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let period = q.get("period").map(String::as_str).unwrap_or("today");
+    let now = chrono::Local::now();
+    let since_dt = match period {
+        "7d" => now - chrono::Duration::days(7),
+        "30d" => now - chrono::Duration::days(30),
+        _ => now
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .and_then(|n| n.and_local_timezone(chrono::Local).single())
+            .unwrap_or(now),
+    };
+    let since_ms = since_dt.timestamp().max(0) * 1000;
+    let dir = ctx.config_dir();
+    let ch_db = dir.join("call_history.db");
+    let lg_db = dir.join("usage_ledger.db");
+    let mut summary: Option<Value> = None;
+    if ctx.callhist.is_enabled() && ch_db.is_file() {
+        summary = sqlite_usage_summary(&ch_db, since_ms, true);
+    }
+    if summary.is_none() && ctx.ledger.is_enabled() && lg_db.is_file() {
+        summary = sqlite_usage_summary(&lg_db, since_ms, false);
+    }
+    let mut out = summary.unwrap_or_else(|| {
+        json!({
+            "calls": 0, "errors": 0, "input": 0, "output": 0, "cacheRead": 0, "cost": 0.0,
+            "models": [],
+        })
+    });
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("since".to_string(), json!(since_ms));
+        obj.insert("period".to_string(), json!(period));
+    }
+    Json(out).into_response()
+}
+
+const MARKET_BRIDGE_JS: &str = r##"(function () {
+  "use strict";
+  var BASE = "/api/plugins/market";
+  function resolvePackage() {
+    try {
+      var b = document.querySelector("base");
+      if (b && b.href) {
+        var i = b.href.indexOf("/market/page/");
+        if (i >= 0) {
+          var rest = b.href.slice(i + "/market/page/".length).replace(/\/+$/, "");
+          if (rest) return decodeURIComponent(rest);
+        }
+      }
+    } catch (e) {}
+    try {
+      return new URLSearchParams(location.search).get("package") || "";
+    } catch (e) {}
+    return "";
+  }
+  var pkg = resolvePackage();
+  var LIGHT = { bg: "#ffffff", card: "#f6f6f7", pane: "#f6f6f7", fg: "#1d1d1f", muted: "#6e6e73", line: "#e5e5ea", accent: "#4f46e5", "accent-soft": "rgba(79,70,229,.14)", red: "#d70015", font: '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif', code: 'ui-monospace, SFMono-Regular, Consolas, monospace' };
+  var DARK = { bg: "#141416", card: "#1c1c1f", pane: "#1c1c1f", fg: "#f0f0f3", muted: "#9a9aa3", line: "#2e2e33", accent: "#8b87ff", "accent-soft": "rgba(139,135,255,.18)", red: "#ff5a5f", font: LIGHT.font, code: LIGHT.code };
+  var listeners = [];
+  var mql = null;
+  function makeTheme() {
+    var dark = !!(mql && mql.matches);
+    var tokens = dark ? DARK : LIGHT;
+    var lang = (navigator.language || "zh-CN");
+    return { dark: dark, lang: lang, tokens: tokens };
+  }
+  function paint(theme) {
+    var el = document.documentElement;
+    el.dataset.theme = theme.dark ? "dark" : "light";
+    el.style.colorScheme = theme.dark ? "dark" : "light";
+    el.lang = theme.lang;
+    for (var k in theme.tokens) {
+      if (Object.prototype.hasOwnProperty.call(theme.tokens, k)) {
+        el.style.setProperty("--magpie-" + k, theme.tokens[k]);
+      }
+    }
+  }
+  mql = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+  var theme = makeTheme();
+  paint(theme);
+  if (mql) {
+    var onChange = function () {
+      theme = makeTheme();
+      paint(theme);
+      listeners.slice().forEach(function (fn) { try { fn(theme); } catch (e) {} });
+    };
+    if (mql.addEventListener) mql.addEventListener("change", onChange);
+    else if (mql.addListener) mql.addListener(onChange);
+  }
+  function getJSON(url) {
+    return fetch(url, { headers: { accept: "application/json" } }).then(function (r) {
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return r.json();
+    });
+  }
+  function postJSON(url, body) {
+    return fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then(function (r) {
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return r.json();
+    });
+  }
+  var magpie = {
+    ready: Promise.resolve(theme),
+    get theme() { return theme; },
+    context: {},
+    service: "",
+    onTheme: function (fn) {
+      if (typeof fn === "function") listeners.push(fn);
+      return function () {
+        var i = listeners.indexOf(fn);
+        if (i >= 0) listeners.splice(i, 1);
+      };
+    },
+    onAction: function () {},
+    options: {
+      get: function () {
+        if (!pkg) return Promise.resolve({});
+        return getJSON(BASE + "/page/options?package=" + encodeURIComponent(pkg))
+          .then(function (r) { return r.options || {}; })
+          .catch(function () { return {}; });
+      },
+      set: function (opts) {
+        if (!pkg) return Promise.resolve(opts || {});
+        return postJSON(BASE + "/page/options", { package: pkg, options: opts || {} })
+          .then(function (r) { return r.options || opts || {}; })
+          .catch(function () { return opts || {}; });
+      }
+    },
+    read: function (name, params) {
+      if (name === "usage:summary") {
+        var period = (params && params.period) || "today";
+        return getJSON(BASE + "/page/usage?package=" + encodeURIComponent(pkg) + "&period=" + encodeURIComponent(period));
+      }
+      return Promise.reject(new Error("未授权的读取: " + name));
+    },
+    action: function () { return Promise.reject(new Error("页面动作未实现")); },
+    resize: function () {},
+    close: function () {}
+  };
+  window.magpie = magpie;
+})();
+"##;
+
 #[cfg(test)]
 mod tests {
     use super::{contains_ascii_ci, parse_local_secs};

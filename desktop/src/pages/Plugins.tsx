@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Blocks,
   Download,
+  ExternalLink,
   Plug,
   Power,
   RefreshCw,
@@ -9,6 +10,7 @@ import {
   Settings2,
   Trash2,
   Wrench,
+  X,
 } from 'lucide-react';
 import { api, getEntryKey, post } from '../lib/api';
 import { fmtClock } from '../lib/format';
@@ -41,6 +43,7 @@ type InstalledPlugin = {
   files: string[];
   installed_at: number;
   source: string;
+  meta?: unknown;
 };
 
 type MarketStatus = {
@@ -68,7 +71,7 @@ const KIND_LABEL: Record<string, string> = {
   tools: '工具',
   agent: 'Agent',
   page: '页面',
-  provider: 'Provider',
+  provider: '接入认证',
 };
 
 const KIND_TONE: Record<string, 'ok' | 'info' | 'warn' | 'purple' | 'neutral'> = {
@@ -81,11 +84,42 @@ const KIND_TONE: Record<string, 'ok' | 'info' | 'warn' | 'purple' | 'neutral'> =
 
 const KINDS = [
   { value: '', label: '全部' },
-  { value: 'middleware', label: '中间件（可运行）' },
+  { value: 'middleware', label: '中间件' },
   { value: 'tools', label: '工具' },
-  { value: 'agent', label: 'Agent' },
   { value: 'page', label: '页面' },
+  { value: 'agent', label: 'Agent' },
+  { value: 'provider', label: '接入认证' },
 ];
+
+function kindHint(kind: string): string {
+  switch (kind) {
+    case 'tools':
+      return '已作为 MCP 工具注册到 /api/mcp（名称为 插件短名_工具名），启用后即可调用。';
+    case 'page':
+      return '页面插件资源由网关本地托管，可点「打开页面」直接查看。';
+    case 'agent':
+      return 'Agent 插件提供 OpenCode 代理定义（入口与配置已保存），供 OpenCode 兼容客户端读取。';
+    case 'provider':
+      return '接入认证插件（OpenCode 兼容 provider），导出在入口文件中，供 OpenCode / MCP 客户端接入。';
+    case 'middleware':
+      return '启用后在请求转发时依次执行 onRequest / onResponse / onEvent。';
+    default:
+      return '';
+  }
+}
+
+type PageMeta = { page?: { title?: unknown; titles?: Record<string, unknown>; icon?: unknown; file?: unknown } };
+
+function pageTitle(it: InstalledPlugin): string {
+  const pm = (it.meta ?? {}) as PageMeta;
+  const titles = pm.page?.titles;
+  const lang = (typeof navigator !== 'undefined' && navigator.language) || 'zh';
+  const zh = lang.toLowerCase().startsWith('zh');
+  const t = zh
+    ? (titles?.zh ?? titles?.['zh-TW'] ?? titles?.en)
+    : (titles?.en ?? titles?.zh);
+  return String(t || pm.page?.title || it.name || it.package);
+}
 
 function kindLabel(kind: string): string {
   return KIND_LABEL[kind] ?? (kind || '其他');
@@ -112,6 +146,16 @@ export function PluginsPage({
   const [refreshing, setRefreshing] = useState(false);
   const [editPkg, setEditPkg] = useState<string | null>(null);
   const [editText, setEditText] = useState('');
+  const [openPage, setOpenPage] = useState<{ pkg: string; title: string } | null>(null);
+
+  useEffect(() => {
+    if (!openPage) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpenPage(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [openPage]);
 
   const requireKey = useCallback((): boolean => {
     if (!getEntryKey()) {
@@ -200,7 +244,8 @@ export function PluginsPage({
         { package: p.package }
       );
       applyResult(r);
-      onToast(`已安装 ${p.name}，已默认启用`, 'ok');
+      const kindWord = p.kind === 'provider' ? '接入认证' : kindLabel(p.kind);
+      onToast(`已安装 ${p.name}（${kindWord}），已默认启用`, 'ok');
     } catch (e: any) {
       onToast(e?.message || `安装 ${p.name} 失败`, 'bad');
     } finally {
@@ -387,7 +432,7 @@ export function PluginsPage({
                             <span className="text-[13px] font-semibold text-ink">
                               {meta?.name || it.name || it.package}
                             </span>
-                            <Pill tone="ok">{it.kind === 'middleware' ? '中间件' : it.kind}</Pill>
+                            <Pill tone={KIND_TONE[it.kind] || 'neutral'}>{kindLabel(it.kind)}</Pill>
                             {it.version && (
                               <span className="font-mono text-[11px] text-muted">v{it.version}</span>
                             )}
@@ -401,6 +446,22 @@ export function PluginsPage({
                               disabled={isBusy}
                               onChange={(next) => void doToggle(it, next)}
                             />
+                            {it.kind === 'page' && (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  setOpenPage({
+                                    pkg: it.package,
+                                    title: pageTitle(it),
+                                  })
+                                }
+                                className="btn-apple-primary inline-flex items-center gap-1 px-2 py-1 text-[11.5px]"
+                              >
+                                <ExternalLink size={12} />
+                                打开页面
+                              </button>
+                            )}
                             <button
                               type="button"
                               disabled={isBusy}
@@ -430,6 +491,20 @@ export function PluginsPage({
                           <div className="mt-1 font-mono text-[10.5px] text-muted">
                             {it.package} · 入口 {it.entry} · {it.files.length} 个文件
                           </div>
+                          {kindHint(it.kind) && (
+                            <div className="mt-1 flex items-start gap-1 text-[11.5px] leading-relaxed text-muted">
+                              <Wrench size={11} className="mt-[3px] shrink-0" />
+                              <span>
+                                {kindHint(it.kind)}
+                                {it.kind === 'tools' && ' 工具前缀：'}
+                                {it.kind === 'tools' && (
+                                  <span className="font-mono">
+                                    {String(it.package.split('/').pop() || '').replace(/^tools-/, '')}_
+                                  </span>
+                                )}
+                              </span>
+                            </div>
+                          )}
                           {editing && (
                             <div className="mt-2 space-y-1.5">
                               <textarea
@@ -483,7 +558,6 @@ export function PluginsPage({
                   <div className="grid grid-cols-1 gap-2 xl:grid-cols-2">
                     {filtered.map((p) => {
                       const it = installedMap.get(p.package);
-                      const installable = p.installable ?? p.kind === 'middleware';
                       const installing = busy === `install:${p.package}`;
                       return (
                         <div
@@ -503,9 +577,17 @@ export function PluginsPage({
                             <div className="flex-1" />
                             {it ? (
                               <span className="text-[11px] text-muted">
-                                {it.enabled ? '正在代理请求' : '已停用'}
+                                {!it.enabled
+                                  ? '已停用'
+                                  : p.kind === 'middleware'
+                                    ? '正在代理请求'
+                                    : p.kind === 'tools'
+                                      ? 'MCP 工具已启用'
+                                      : p.kind === 'page'
+                                        ? '页面可用'
+                                        : '已启用'}
                               </span>
-                            ) : installable ? (
+                            ) : (
                               <button
                                 type="button"
                                 disabled={installing || busy !== null}
@@ -515,16 +597,6 @@ export function PluginsPage({
                                 <Download size={12} />
                                 {installing ? '安装中…' : '安装'}
                               </button>
-                            ) : (
-                              <span
-                                className="inline-flex items-center gap-1 text-[11px] text-muted"
-                                title="当前版本只运行网关中间件（middleware）插件；这类插件需要 magpie 宿主环境"
-                              >
-                                <Wrench size={11} />
-                                {p.kind === 'tools' || p.kind === 'agent' || p.kind === 'page'
-                                  ? '非中间件 · 仅展示'
-                                  : '暂不支持安装'}
-                              </span>
                             )}
                           </div>
                           <div className="text-[12px] leading-relaxed text-muted">{summarize(p)}</div>
@@ -538,15 +610,51 @@ export function PluginsPage({
 
               <div className="pb-1 text-[11px] leading-relaxed text-muted">
                 插件索引来自 GitHub <span className="font-mono">magpie-community/plugins</span> 的{' '}
-                <span className="font-mono">registry.json</span>；中间件插件安装后会落到本机数据目录的{' '}
-                <span className="font-mono">plugin_market/packages/</span>。启用后在请求转发时依次执行{' '}
+                <span className="font-mono">registry.json</span>，全部类型都可安装并落到本机数据目录的{' '}
+                <span className="font-mono">plugin_market/packages/</span>：中间件在请求转发时依次执行{' '}
                 <span className="font-mono">onRequest</span> / <span className="font-mono">onResponse</span> /{' '}
-                <span className="font-mono">onEvent</span>（需要本机有 Node.js 或 Bun，关闭或未安装时零开销）。
+                <span className="font-mono">onEvent</span>；工具插件把注册的工具并入网关 MCP（
+                <span className="font-mono">/api/mcp</span>）；页面插件由 <span className="font-mono">/api/plugins/market/page</span>{' '}
+                本地托管并可直接打开；Agent 与接入认证插件保存其清单与入口，供 OpenCode 兼容客户端使用（运行 JS 需要本机有
+                Node.js 或 Bun，关闭或未安装时零开销）。
               </div>
             </div>
           )}
         </div>
       </div>
+      {openPage && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={openPage.title}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setOpenPage(null);
+          }}
+        >
+          <div className="flex h-[86vh] w-[min(1180px,94vw)] flex-col overflow-hidden rounded-[14px] border border-hairline bg-surface shadow-2xl">
+            <div className="flex items-center gap-2 border-b border-hairline px-3 py-2">
+              <ExternalLink size={14} className="text-sky-500" />
+              <span className="truncate text-[13px] font-semibold text-ink">{openPage.title}</span>
+              <span className="truncate font-mono text-[10.5px] text-muted">{openPage.pkg}</span>
+              <div className="flex-1" />
+              <button
+                type="button"
+                onClick={() => setOpenPage(null)}
+                className="btn-apple-ghost inline-flex items-center gap-1 px-2 py-1 text-[11.5px] text-muted hover:text-ink"
+              >
+                <X size={13} />
+                关闭
+              </button>
+            </div>
+            <iframe
+              title={openPage.title}
+              src={`/api/plugins/market/page?package=${encodeURIComponent(openPage.pkg)}`}
+              className="min-h-0 flex-1 border-0 bg-white"
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 }
