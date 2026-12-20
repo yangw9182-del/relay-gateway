@@ -58477,6 +58477,115 @@ if let Some(desc) = d.get("description") {
 3. **上游巡查**：magpie pin `7eb2342` 的 proxy 池语义本轮无新增需移植项；未发现新上游行为。
 4. **接续候选**：(a) gw-runtime `sub_checkin.rs`/`subscriptions.rs`/`bun_host.rs`/`local_proxy.rs`/`cli_bridge.rs`；(b) gw-protocol `completions.rs` `ollama_images`/`ollama_content` 边角与 `gemini.rs` `stream_error_status`/`emit_text`/`emit_thought`；(c) gw-runtime `caps.rs`/`bodyhas.rs` 已做，可看 `proxy.rs` 剩余 `refresh`/`verify_all` 纯分支；(d) 巡查上游 yetone/magpie 新提交。
 
+### 4.423 sub_checkin.rs 三个纯测试：配置/结果 serde、dig/val/deep_find/sha256_hex_16/truncate_str 帮手、WB/Trae/Qoder 请求头与 Travel 分类、插件清单及未知 provider 跳过
+
+#### 4.423.1 本轮范围与依据
+
+`gw-runtime/src/sub_checkin.rs`（改前 55589 B / 1519 换行 / 0 CR，4 个既有 `#[test]`，blob `12f61b0aa0a2947603ce330457e71434b49dfdbe`；生产代码至 L1465，`#[cfg(test)]` 自 L1467 起（`mod tests` L1468），既有 4 个测试至 L1519，旧文件末行 `}` L1519）是订阅反代池的签到与活动引擎：WorkBuddy CN/Intl（签到 + 旅行/盲盒/任务三活动）、Trae CN/SOLO（status 预检 + claim + 设备指纹）、Qoder Campaigns、CodeArts Ops、Doubao。既有 4 个测试只覆盖 `wb_billing_headers` 三行主路径、Qoder 四头数量、`is_safe_campaign_id` 四个样例与 `classify_wb_travel` 三态，以下直接边角无任何单测调用：
+
+- **配置与结果 serde（L47–90）**：`CheckinActivitiesConfig` 带 `#[serde(default)]` + 自定义 `Default` 四个开关全 `true`，JSON `{}` 反序列化不回落成 `false`，部分字段覆盖与序列化往返；`ActivityItemResult`/`AccountCheckinResult` 的 `reward: None` 与 `needs_refresh` 的 `skip_serializing`/`skip_serializing_if`。
+- **纯解析帮手（L92–157）**：`dig` 仅按 key 顺序取首个命中、遇 `data` 递归、不穿数组；`val_str` trim 非字符串得空；`val_num` 拒绝 bool，数字/字符串均可解析；`val_truthy` bool/数字非零/字符串 `1|true|yes|ok`（trim+小写）；`deep_find` 深度上限 6（depth>6 返回 None）、对象先查显式 key 再递归值、数组穿透；`sha256_hex_16` 取摘要前 16 字节小写 hex；`truncate_str` 按字符截断（中文/emoji 不切半）。
+- **常量子模块（L23–39）**：`WB_BASE_CN`/`WB_BASE_INTL`/`WB_DESKTOP_UA`/`WB_LOTTERY_MAX_DRAWS`/`TRAE_STATUS_URL`/`TRAE_CLAIM_URL`/`QODER_OPEN_API_BASE`/`MAX_CHECKIN_BODY`；`IntoStatusBody::into_01` 对三元组丢弃第三项。
+- **请求头（L172–190、L718–753、L905–916）**：`wb_billing_headers` 顺序固定、无 `refresh` 泄漏、`user_id` 空白走 `x-no-user-id:1` 且不产 `x-machine-id`/`x-session-id`、`machine`/`session` 指纹为 `wb-fingerprint:machine:{uid}` → sha256 前 16B、`domain` trim 空不写；`trae_checkin_headers` 17 项固定顺序、`authorization` 缺 `Cloud-IDE-JWT ` 前缀自动补且 trim、`x-market-user-id` 为 `trae-market:{uid}` 哈希、`machine_id` 空时 `vscode-sessionid` 回落 `trae-sess:{uid}` 哈希、每调用随机 `x-request-id`（32 hex）与 `x-tt-trace-id`（`00-<32hex>-01`）、常量值 `VSCode 1.107.1 (TRAE SOLO CN)`/`0.1.45`/`787976`/`stable_cn`/`3`；`qoder_minimal_headers` trim 后 `Bearer` 四件套完整相等；`is_safe_campaign_id` 空串/路径穿越/空格/问号/斜杠/点/中文/换行/冒号全拒绝。
+- **Travel 分类（L230–259）**：`arrived`/`is_arrived`/`has_arrived` 任意 truthy 优先判 Arrived（即使 `trip_status=idle`）；`record_id`/`recordId`/`destination` 非 null 或 `status` 在 `traveling|in_transit|running|ongoing` 判 InTransit；非空 `trip_status`/`travel_status` 为 `idle|none|finished|completed|ended` 时强制 Idle（覆盖 `record_id`/`destination`/`status=traveling`），非空但未知的 `trip_status` 会遮蔽内层 `status`；空串视为未设置回落 `status`；`arrived:"false"` 非 truthy 继续走后续判断；非对象/null 返回 Idle。
+- **插件清单（L1335–1402）**：6 个插件顺序、标签、`supports_activities`/`needs_device`/`note` 精确值，id 唯一，`plugin_for` 大小写/空白敏感，`plugin_ids` 顺序一致。
+- **未知 provider 跳过（L1404–1465）**：`run_account_checkin_and_activities` 的 `_` 分支不触网，返回 `skip` 与消息「订阅池 {provider} 无官方每日签到/活动接口」，`account_id`/`account` 取自账号，`reward=None`/`activities=[]`/`risk_control=false`/`needs_refresh=false`，序列化省略 `needs_refresh` 与 `reward`。
+
+本轮**只加 3 个纯测试**（2 个 `#[test]` + 1 个仅走 `_` 分支不触网的 `#[tokio::test]`）锁定这些既有边界（sub_checkin.rs 生产代码一行不改）。
+
+#### 4.423.2 规则表
+
+**测试 1：`checkin_config_results_dig_val_deep_find_hash_and_truncate_edges`（L1522–1707）**
+
+| 输入 | 结果 |
+|---|---|
+| `CheckinActivitiesConfig::default()`；`{}` 反序列化；`{"wb_travel":false,"wb_tasks":false}`；clone 后序列化 | 四开关 `wb_travel/wb_lottery/wb_tasks/include_activities` 全 true；`{}` 仍全 true（`#[serde(default)]` 走 Default 而非 bool 默认 false）；部分覆盖后另两个保持 true；clone JSON 相等、往返一致 |
+| `ActivityItemResult` reward `Some(3.5)` / `None` | 序列化含 `reward:3.5`；`None` 时省略 `reward` 键 |
+| `AccountCheckinResult` reward `Some(1.0)`、activities 一项、needs_refresh `true` / reward `None` | 序列化保留 `reward`/`risk_control`/`activities`，`needs_refresh` 永远被跳过；`None` 时省略 `reward` |
+| `dig`：`{"k":17}`、`{"x":null}`、`{"data":{"k":2}}`、多层 `data`、对象无命中、数组 `[ {\"k\":1} ]`、`null`/标量 | 命中返回引用；`null` 值也视为命中返回 `Some(null)`；仅沿 `data` 递归不穿数组；无命中 `None` |
+| `val_str`：`"  a "`、`5`、`None`、`"   "` | `"a"`、`""`、`""`、`""` |
+| `val_num`：`true`/`false`、`3`、`2.5`、`" 4.25 "`、`"bad"`、`"  "`、`null`、`[1]`、`{}`、`None` | 布尔一律 `None`；`3.0`/`2.5`/`4.25`；非法与空串 `None` |
+| `val_truthy` 16 组：`true`/`false`、`1`/`0`、`-1`、`"1"`/`"  TRUE "`/`"yes"`/`"OK"`/`"yes "`、`"0"`/`"no"`/`"false"`/`"off"`/`""`、`null`/`None`/`[1]`/`{}` | 真值仅 `true`、非零数字（含 -1）、字符串 trim 小写后 `1|true|yes|ok`；其余全部假 |
+| `deep_find` 深度：7 层嵌套键（depth 7）与 6 层嵌套键（depth 6）；对象先查显式 key 再递归值，`{"k":1,"data":{"k":2}}` 用 `["data","k"]` 与 `["k","data"]`；数组穿透 `{"a":[{"k":9}]}`；`null`/标量 | depth>6 返回 `None`，depth==6 命中 `Some`；`["data","k"]` 得 `{"k":2}`，`["k","data"]` 得 `1`（显式 key 优先于递归）；数组穿透得 `9`；标量 `None` |
+| `sha256_hex_16("abc")` / `("")` / 长度 / `"中文"` | `ba7816bf8f01cfea414140de5dae2223`；`e3b0c44298fc1c149afbf4c8996fb924`；恒 32 字符；UTF-8 字节哈希为合法 32 hex |
+| `truncate_str` 截断、0、超长、中文、emoji | 按 `chars()` 计，不切多字节；0 得 `""`；超长原样；中文/emoji 整字符保留 |
+| 常量 `WB_BASE_CN`/`WB_BASE_INTL`/`WB_DESKTOP_UA`/`WB_LOTTERY_MAX_DRAWS`/`TRAE_STATUS_URL`/`TRAE_CLAIM_URL`/`QODER_OPEN_API_BASE`/`MAX_CHECKIN_BODY` | 精确值 `https://www.codebuddy.cn`、`https://www.workbuddy.ai`、`WorkBuddy/5.8.4`、`20`、Trae status/claim URL、`https://openapi.qoder.com.cn`、`1024*1024` |
+| `(418u16, Some(json!({"a":1})), "ignored".to_string()).into_01()` | `(418, Some({"a":1}))`，第三项丢弃 |
+
+**测试 2：`wb_trae_qoder_headers_travel_state_plugins_and_ids_edges`（L1710–2022）**
+
+| 场景 | 输出与断言 |
+|---|---|
+| `wb_billing_headers` user_id `" u-100 "`、domain `" workbuddy.cn "` | 7 键固定顺序 `authorization/user-agent/content-type/x-user-id/x-machine-id/x-session-id/x-domain`；`Bearer tok_abc`、`WorkBuddy/5.8.4`、`application/json`、`u-100`、machine `a7eed0caa2afdae2ed92ff86545a7cbe`、session `02c636cff40c6931c5c82fe36d93d75d`、domain `workbuddy.cn`；全表无 `refresh` 字样 |
+| user_id 空白 `"  "` 或 None、domain Some | 仅 4 键：前三件 + `x-no-user-id:1`，无 `x-machine-id`/`x-session-id`/`x-domain`/`x-user-id` |
+| user_id `"u2"`、domain `None` | 6 键，无 `x-domain`，machine 为 `u2` 哈希（与 u1 不同） |
+| `trae_checkin_headers` jwt `"abc"`、uid `"u1"`、`machine_id="mach1"` | 17 键固定顺序 `accept/accept-language/authorization/content-type/user-agent/x-market-client-id/x-market-user-id/x-user-region/x-device-id/x-lgw-req-sdk-type/package-type/x-request-id/x-lscbd-aid/x-lscbd-platform/app-version/x-tt-trace-id/vscode-sessionid`；值 `*/*`、`zh-CN`、`Cloud-IDE-JWT abc`、`application/json`、`VSCode 1.107.1 (TRAE SOLO CN)`、`VSCode 1.107.1`、market uid `2eb8d5c758a7a8d5420db357a4010d91`、`CN`、`mach1`、`3`、`stable_cn`、随机 32 位小写 hex、`787976`、`windows`、`0.1.45`、`00-<32hex>-01` 共 22 字符、`mach1` |
+| jwt `"  Cloud-IDE-JWT xyz  "`；两次调用 | authorization 得 `Cloud-IDE-JWT xyz`（trim 且不双前缀）；`x-request-id`、`x-tt-trace-id`、`x-market-user-id` 见下：两次调用 request/trace 随机不同 |
+| 空 `machine_id`，uid `"u1"` / `"u2"` | `vscode-sessionid` 回落 `sha256("trae-sess:u1")=87863e0977276805c4e7d63e8507e527`，u2 不同；uid 空白时 market hash 固定 `trae-market:` 结果 |
+| `qoder_minimal_headers("  tok  ")` | 4 键顺序 `authorization/cosy-clienttype/user-agent/content-type`，值 `Bearer tok`、`10`、`Qoder`、`application/json` |
+| `is_safe_campaign_id` 4 个好样例（大小写/数字/`_`/`-`）与 9 个坏样例（空串、`../x`、空格、`?`、`/`、`.`、中文、换行、冒号） | 仅 `[A-Za-z0-9_-]+` 为 true，其余 false |
+| `classify_wb_travel` arrived：`arrived:true` 覆盖 `trip_status:"idle"`；`is_arrived:"yes"`；`has_arrived:1`；`arrived:"false"` 不短路；`arrived:false` 无其他 → Idle | Arrived 优先；false 字符串非 truthy |
+| InTransit：`record_id:0`、`recordId:"r"`、`destination:"x"`（非 null 即算）；`trip_status`/`status` 在 `traveling|in_transit|running|ongoing`；空串 `trip_status` 回落 `status:"running"` | InTransit；`record_id:0` 非 null 仍算；空串视为未设置回落 status |
+| Idle 覆盖：`trip_status`/`travel_status` 为 `idle|none|finished|completed|ended` 覆盖 `record_id`/`destination`/`status:"traveling"`；非对象 `{}`/`null`/缺字段 | Idle |
+| `trip_status:"weird"` + `status:"traveling"`；`arrived:"false"` + `record_id:0`；`record:null` + `destination:null` | 非空未知 `trip_status` 遮蔽内层 status → Idle；`arrived:"false"` 不短路 + record_id 0 → InTransit；全 null → Idle |
+| `plugin_ids()`；`CHECKIN_PLUGINS`；`plugin_for` | 6 个 id 顺序 `workbuddy, workbuddy_intl, trae, qoder, codearts, doubao`；6 条元数据精确（label/supports_activities/needs_device/note 全表）；id 唯一；`plugin_for` 六个命中，`"WorkBuddy"`/`" trae "`/`""`/`"unknown"` 全 None |
+
+**测试 3：`run_account_checkin_unknown_provider_skips_without_network`（L2025–2061，`#[tokio::test]`）**
+
+| 输入 | 结果 |
+|---|---|
+| `run_account_checkin_and_activities(&Client::new(), "unknown-provider", &acct, None, &CheckinActivitiesConfig::default())` 与 provider `""` | `status=="skip"`；`message=="订阅池 {provider} 无官方每日签到/活动接口"`；`provider` 原样；`account_id=="acc-1"`、`account=="测试账号"`；`reward==None`、`activities.is_empty()`、`risk_control==false`、`needs_refresh==false`；序列化 JSON 无 `needs_refresh`/`reward` 键、`activities==[]`、`risk_control==false`；全程不触网 |
+
+既有 4 个测试不改仍过；gw-runtime 194 → **197 passed**（sub_checkin::tests:: 4 → 7）。
+
+#### 4.423.3 契约与逐字节等价范围
+
+- **生产代码零改动**：只在 `mod tests` 末尾（旧末 `}` L1519）追加 §4.423 注释（L1520）、3 个测试（L1521–2061）与末 `}` L2062，`sub_checkin.rs` L1–1519（生产代码 L1–1465 与既有 4 个测试 L1466–1519）与 v0.2.319 / §4.422 发布态逐字节一致。
+- **只锁定既有行为**：新块不含 `\r`、以 `\n}\n` 结尾；原文件本身非 rustfmt-clean，仅把新块用 `#[cfg(test)] mod tests { … }` 临时包装为 `blk4423_wrap.rs` 跑 `rustfmt --edition 2021 --check` RC=0 后拼接回原末 `}` 前，前缀逐字节校验未动，整文件旧代码不重排。
+- **既有测试不重叠**：4 个既有测试只覆盖 `wb_billing_headers` 三行主路径、Qoder 四头数量、`is_safe_campaign_id` 四样例与 `classify_wb_travel` 三态；新测试覆盖配置/结果 serde、全部纯帮手边界、三元组 into_01、WB 7 键/空白 uid/无 domain 分支、Trae 17 键全值/前缀 trim/空 machine_id 回落/随机字段、Qoder 四头全值、campaign id 13 样例、Travel 全分支与遮蔽顺序、插件元数据全表与查找、未知 provider 跳过结果与序列化。
+
+#### 4.423.4 与上游的差异 / 说明
+
+- **`{}` 反序列化全 true**：`CheckinActivitiesConfig` 同时有 `#[serde(default)]` 与自定义 `Default`（四开关 true），缺省 JSON 不会落到 bool 默认 false，测试 1 固化。
+- **`needs_refresh` 永不序列化**：`#[serde(skip_serializing)]` 只影响输出不影响结构体值，测试 1/3 固化。
+- **`dig` 与 `deep_find` 键顺序语义不同**：`dig` 按传入 `keys` 顺序首个命中、且只沿 `"data"` 递归；`deep_find` 先按 `keys` 顺序查当前对象，再递归所有子值（含任意嵌套对象/数组），深度上限 6；测试 1 固化两者优先级差异。
+- **`val_num` 拒绝 bool 但接受数字字符串**：`true` 不当作 1，`" 4.25 "` 可解析，`NaN`/空串走 `None`，测试 1 固化。
+- **`val_truthy` 判定集合固定**：仅小写 `1|true|yes|ok`，`on`/`y` 不算；数字非零即真（含负数），测试 1 固化。
+- **`wb_billing_headers` 空白 uid 走 `x-no-user-id:1`**：不产 `x-user-id`/`x-machine-id`/`x-session-id`，`x-domain` 也仅在有 uid 分支之外单独追加（空 domain 不写），测试 2 固化。
+- **`trae_checkin_headers` 随机字段**：`x-request-id` 32 hex、`x-tt-trace-id` 为 `00-{16字节hex}-01`（22 字符），每次调用独立；`Cloud-IDE-JWT ` 前缀自动补齐且 trim，测试 2 固化。
+- **Travel 分类的遮蔽顺序**：`arrived` truthy 最先；非空 `trip_status`/`travel_status` 一旦为 idle 族直接覆盖 record/destination/status；非空未知 `trip_status` 也会遮蔽内层 `status`（因 `status_low` 优先取 travel_status），测试 2 固化。
+- **未移植**：无新增（本轮纯测试）。
+
+#### 4.423.5 新增测试（3 个，`mod tests` 末尾 L1520–2061，末 `}` L2062）
+
+| 测试（L） | 覆盖 |
+|---|---|
+| `checkin_config_results_dig_val_deep_find_hash_and_truncate_edges`（L1522–1707） | Config 默认/serde/覆盖/往返、Activity 与 Account 结果 serde 省略规则、dig 顺序与 data 递归、val_str/val_num/val_truthy、deep_find 深度/顺序/数组、sha256_hex_16、truncate_str、常量与 into_01 |
+| `wb_trae_qoder_headers_travel_state_plugins_and_ids_edges`（L1710–2022） | wb_billing_headers 三态与全值哈希、trae_checkin_headers 17 键全值/前缀/空 machine_id/随机字段、qoder_minimal_headers、is_safe_campaign_id 13 例、classify_wb_travel 全分支、CHECKIN_PLUGINS/plugin_ids/plugin_for |
+| `run_account_checkin_unknown_provider_skips_without_network`（L2025–2061，tokio） | 未知 provider 与空串走 `_` 分支：skip 消息、字段透传、reward/activities/risk_control/needs_refresh 与序列化省略，不触网 |
+
+既有测试全部不改仍过；gw-runtime 194 → **197 passed**（sub_checkin::tests:: 4 → 7）。
+
+#### 4.423.6 变更文件、门禁与提交
+
+- `crates/gw-runtime/src/sub_checkin.rs`：§4.423 前 55589 B / 1519 换行 / 0 CR blob `12f61b0aa0a2947603ce330457e71434b49dfdbe` → **76436 B / 2062 换行（split 2063 末空串）/ 0 CR**，blob `550245745881f0c74b5279a24f2fcb6e2d852364`。
+- 改动：仅 `mod tests` 末尾（§4.423 注释 L1520、`#[test]` L1521 / fn L1522–1707 测试 1、`#[test]` L1709 / fn L1710–2022 测试 2、`#[tokio::test]` L2024 / async fn L2025–2061 测试 3、末 `}` L2062）；生产代码 L1–1465 与既有 4 个测试 L1466–1519 零改动。
+- 提交：`test(sub_checkin): pin config/serde, dig/val/deep_find helpers, WB/Trae/Qoder headers, travel/plugins and unknown-provider skip (§4.423)`，父 `672ac790bea3dbf1d25cb87d2ca48b19866d83ba`（bump 0.2.319），commit `debadbb6dd2a64a9decd8b3ec2567b2062459b58`，tree `7d69c53abb23583bcd856d2049fd80720de6de03`。
+- 门禁（`CARGO_INCREMENTAL=0`）：新块 `rustfmt --edition 2021 --check` RC=0；`cargo test -p gw-runtime sub_checkin::tests::` 7 passed；`cargo test -p gw-runtime` **197 passed** RC=0；`cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-api 99、gw-cli 4、gw-core 34、relay_gateway 0、gw-protocol 814、gw-runtime 197、Doc-tests 0）；`cargo clippy -p gw-runtime --all-targets` RC=0（仅既有 19 条 warning，`sub_checkin.rs` 0 行）。
+
+#### 4.423.7 行号对照（`sub_checkin.rs` §4.423 后：76436 B / 2062 换行 / 0 CR）
+
+- 生产（未动）：常量 L23–39；`read_checkin_text` L42；`CheckinActivitiesConfig` L49 / `impl Default` L56；`ActivityItemResult` L68；`AccountCheckinResult` L77；`dig` L92；`val_str` L106；`val_num` L110；`val_truthy` L120；`deep_find` L132；`sha256_hex_16` L150；`truncate_str` L155；`polite_jitter_ms` L159；`wb_billing_headers` L172；`wb_http_json` L192；`WbTravelState` L224；`classify_wb_travel` L230；`wb_growth_travel` L261 / `wb_growth_lottery` L377 / `wb_growth_tasks` L446；`run_workbuddy` L523；`IntoStatusBody` L705 / `impl for (u16,Option<Value>,String)` L708 / `into_01` L709；`trae_checkin_headers` L718；`run_trae` L755；`qoder_minimal_headers` L905；`is_safe_campaign_id` L914；`run_qoder` L918；`run_codearts` L1135；`CheckinPlugin` L1335；`CHECKIN_PLUGINS` L1349；`plugin_for` L1395；`plugin_ids` L1400；`run_account_checkin_and_activities` L1404。
+- 测试（未动）：`#[cfg(test)]` L1467（`mod tests` L1468），既有 4 个测试 L1471–1519。
+- 新增：**§4.423 注释 L1520、测试 1 L1521–1707、测试 2 L1709–2022、测试 3 L2024–2061、末 `}` L2062**。
+
+#### 4.423.8 已知取舍与接续
+
+1. **纯测试、零生产改动**：3 个测试只锁既有行为，未改生产一行；测试侧只修正 `dig`/`deep_find` 键顺序断言，全部绿。
+2. **易误读行为被固化**：`{}` 反序列化四开关全 true、`needs_refresh` 跳过序列化、`deep_find` depth 6 边界与显式 key 先于递归、`val_num` 拒 bool、`val_truthy` 仅四词、`wb_billing_headers` 空白 uid 走 `x-no-user-id`、Trae 随机 `x-request-id`/`x-tt-trace-id` 与 `Cloud-IDE-JWT ` 前缀补齐、Travel `trip_status` 遮蔽 `status`、未知 provider 不触网直接 skip。
+3. **上游巡查**：magpie pin `7eb2342` 的签到语义本轮无新增需移植项；未发现新上游行为。
+4. **接续候选**：(a) gw-runtime `subscriptions.rs`/`bun_host.rs`/`local_proxy.rs`/`cli_bridge.rs`；(b) gw-protocol `completions.rs` `ollama_images`/`ollama_content` 边角与 `gemini.rs` `stream_error_status`/`emit_text`/`emit_thought`；(c) gw-runtime `extra_providers.rs` 剩余纯解析分支；(d) 巡查上游 yetone/magpie 新提交。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
