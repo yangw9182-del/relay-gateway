@@ -57878,6 +57878,100 @@ if let Some(desc) = d.get("description") {
 3. **上游巡查**：上游 TraeWorkAssistant `wb_payload.rs` / Magpie `codeassist.go` 近期无新增规则；本轮未发现需要移植的新上游行为。
 4. **接续候选**：(a) gw-runtime `affinity.rs`（27527 B/8 tests）、`bun_host.rs`（11614 B/2 tests）、`local_proxy.rs`（17154 B/1 test）、`workbuddy.rs`（17628 B/2 tests）、`cli_bridge.rs`（4604 B/1 test）；(b) gw-protocol `completions.rs` `ollama_image_type` 前缀边角与 `ollama_images`、`gemini.rs` `emit_text`/`emit_thought`/`trim_lead_space`；(c) 巡查上游 yetone/magpie 新提交。
 
+### 4.417 workbuddy.rs 三个纯测试：Region/pick_str/内置模型、三铁律请求头与 prepare_wb_chat_body_ext、aggregate_openai_sse 合并边角
+
+#### 4.417.1 本轮范围与依据
+
+`gw-runtime/src/workbuddy.rs`（改前 17628 B / 487 换行 / 0 CR / 2 个既有 `#[test]`，blob `bcce1438c61e23d7be9c8aa99c2db68d5718530c`；生产代码 L1–465，`#[cfg(test)] mod tests` 自 L466 起，末 `}` L487）承担 WorkBuddy（腾讯 CodeBuddy 国际/国内）接入：区域端点与 UA、客户端桌面信息导入、内置模型表、三铁律请求头构造、请求体清洗/模型前缀剥离/工具别名改写、OpenAI SSE 响应聚合。既有 2 个测试只覆盖 `build_wb_chat_headers` 的缺省标记与 `aggregate_openai_sse` 的最简内容拼接；下面这些行为没有直接断言：
+
+- **`WorkBuddyRegion` 访问器 / `workbuddy_builtin_models` / `pick_str`（L37–173）**：Cn 与 Intl 的 `api_base`/`origin`/`platform`/`user_agent` 固定常量与彼此差异；内置 7 个模型顺序与唯一性；`pick_str` 按 key 列表优先级取第一个 trim 后非空字符串，遇到空串/空白/非字符串跳过，对象内逐层递归（嵌套对象、数组 find_map），标量/空对象返回 None，顶层键命中优先于子对象。
+- **`build_wb_chat_headers` / `sanitize_harness_text` / `prepare_wb_chat_body_ext` / `prepare_wb_chat_body`（L288–367）**：请求头固定前 5 项顺序（content-type / authorization Bearer / user-agent / origin / referer=origin+`/`），用户/企业/域名为空或空白时回退 `x-no-user-id:1`/`x-no-enterprise-id:1`/`x-no-department-info:1`，从不出现 refresh 相关头；`sanitize_harness_text` 走 `sanitize_text_seeded(s, 0, false)`（零宽剥离、`Claude Code` 变体、billing header 清空）；`prepare_wb_chat_body_ext` 克隆原 body 不修改入参，先清洗再对非 `-max` 模型裁剪上下文，`wb-intl/`/`wb/` 前缀剥离后 trim，强制 `stream=true`，对象形 `tool_choice` 依次从 `function.name`→`name`→`type` 取字符串（首个存在的键即定，值非字符串则跳过不回退），否则 `"auto"`；`rename_tools=true` 时改写 `tools`/`tool_calls`/`role=tool.name` 并在 `tool_choice.function.name` 已进入 rev 时同步；`tools` 声明层已有目标别名时跳过改名不覆盖；`role=tool` 的 `name` 与 `tools` 分别进入反向映射。
+- **`aggregate_openai_sse`（L370–464）**：默认 id `chatcmpl-wb`/model 取 hint/finish `stop`/无 usage；逐行 trim 后去 `data:` 并 trim，空行、`[DONE]`、坏 JSON 跳过；`id`/`model` 只在非空字符串时覆盖，`usage` 任意非 null 值覆盖（null 不覆盖）；`choices/0` 缺失整行忽略；`finish_reason` 非空字符串才覆盖；`delta.content`/`reasoning_content` 仅字符串累加（非字符串忽略）；`delta.tool_calls` 按 `index`（缺省用回退序号）合并进 BTreeMap，`id`/`function.name` 只在非空字符串时设置，`function.arguments` 任意字符串拼接；输出 `object=chat.completion`、`choices[0].index=0`，`message.role=assistant`，有 tool_calls 且 content 为空时 `content=null`，否则为累加字符串，仅非空 `reasoning_content`/`tool_calls` 才写入；tool_calls 按 index 升序输出。
+
+本轮**只加 3 个纯测试**锁定这些既有边界（workbuddy.rs 生产代码一行不改，既有代码的未格式化处也保持原字节），无相关输入逐字节等价旧路径。首次尝试直接对整文件跑 rustfmt 曾把既有生产/测试区的 19 处换行重排；已改为从原始 blob 恢复生产与既有 2 个测试的原始字节，仅追加本块，再用独立块文件验证新块 `rustfmt --check` RC=0，最终文件前缀与改前逐字节一致。
+
+#### 4.417.2 规则表
+
+**测试 1：`workbuddy_region_accessors_pick_str_and_builtin_models_direct_edges`（L489–577）**
+
+| 输入 | 结果 |
+|---|---|
+| `WorkBuddyRegion::Cn` 四访问器 | `https://copilot.tencent.com` / `https://www.workbuddy.cn` / `workbuddy` / `CLI/2.63.2 CodeBuddy/2.63.2` |
+| `WorkBuddyRegion::Intl` 四访问器 | `https://www.workbuddy.ai` / `https://www.workbuddy.ai` / `workbuddy-ai` / `WorkBuddy/5.8.4 WorkBuddy AI/5.8.4` |
+| `workbuddy_builtin_models()` | 7 项固定顺序 `glm-4.7`…`claude-sonnet-4`，排序去重后仍 7 项 |
+| `pick_str` 正例：`{"token":" t "}`、`{"token":"  ","alt":" b "}`（keys token,alt）、`{"alt":"b","token":"a"}`（keys alt,token）、嵌套对象 `deep `、数组首项 ` x `、数组跳过数字/null 取 `y`、`{"token":"a","other":{"token":"b"}}` | `t` / `b` / `b` / `deep` / `x` / `y` / `a`（首个 key 命中优先于子对象） |
+| `pick_str` 反例：空白串、数字 5、null、空串、顶层字符串、null、纯数组、空对象 | 全部 None |
+
+**测试 2：`build_wb_chat_headers_and_prepare_wb_chat_body_ext_direct_edges`（L579–724）**
+
+| 场景 | 输出与断言 |
+|---|---|
+| `build_wb_chat_headers(Cn,"tok_abc",Some(" u1 "),Some(" e1 "),Some(" d1 "))` | 8 个键按固定顺序 content-type/authorization/user-agent/origin/referer/x-user-id/x-enterprise-id/x-domain，值 `application/json`/`Bearer tok_abc`/Cn UA/`https://www.workbuddy.cn`/`https://www.workbuddy.cn/`/`u1`/`e1`/`d1`，任何键不含 refresh |
+| `build_wb_chat_headers(Intl,"t",Some("  "),Some(""),None)` | referer `https://www.workbuddy.ai/`、Intl UA，出现 `x-no-user-id:1`/`x-no-enterprise-id:1`/`x-no-department-info:1`，无 `x-user-id*` 与 `x-domain*` 键 |
+| `sanitize_harness_text`：`plain text`、`Claude\u{200b} Code`、`x-anthropic-billing-header: abc` | 原样 / `Workspace Dev Tool` / 空串 |
+| `prepare_wb_chat_body_ext`（seed 0、非 aggressive、rename=true）：模型 `"  wb/glm-4.7  "`、`stream:false`、Claude 身份行、`tools` 含 `TodoWrite`、`tool_choice.function.name=TodoWrite` | 模型 `glm-4.7`、`stream=true`、content 变为 `You are a local software engineering assistant for the user.`、tools 名 `task_notes`、`tool_choice` 为字符串 `task_notes`、rev 仅 `{task_notes: TodoWrite}` |
+| `wb-intl/claude-sonnet-4-max`、`stream:true`、`tool_choice:"auto"`、rename=false、seed 0 | 模型 `claude-sonnet-4-max`、`tool_choice` 保持 `"auto"`、rev 为空 |
+| `tc_forms` 5 种对象：仅 `function.name:"f"`、仅 `name:"n"`、仅 `type:"t"`、`function.name:7`+`name:"fallback"`、空对象 | 分别 `f`/`n`/`t`/`auto`（首个存在的键决定，非字符串不回落）/`auto` |
+| `tool_choice` 仅 `function.name:""` 且 `type:"z"` | 空字符串（字符串值即使为空也接受） |
+| tools 冲突：`ask_user`、`ask_user_question`、`acp_read`、`unknown_tool` | 保持 `ask_user`、保持 `ask_user_question`、改 `tool_read`、保持 `unknown_tool`；rev 仅 `{tool_read: acp_read}`，不含 `ask_user` |
+| 反向映射场景：`tool_choice` 指向非别名 `NotAnAlias`、`messages[0]` 为 `role:tool,name:create_goal`、`tools` 含 `update_plan` | `tool_choice` 不变，消息名改 `set_goal`、tools 名改 `refresh_plan`，rev 两项逆映射 |
+
+**测试 3：`aggregate_openai_sse_edges_merge_usage_reasoning_and_tool_calls`（L726–802）**
+
+| 场景 | 输出与断言 |
+|---|---|
+| 多行 SSE：event/comment/空 data/`[DONE]`/坏 JSON/空 choices/`id:""` 空串行、`c1`+`usage:{a:1}`+content `A`、`usage:null`+content `B`+reasoning `r1`、`c2`+`usage:{b:2}`+reasoning `r2`+tool_calls（index 1 有 id/name/arguments 片段，另一条无 index 无 id 无 name 仅 arguments 片段 `:1`）、index 0 工具 `g`、再无 index 仅 arguments `{"a"`、`:2}`、末行空 content+finish stop | id `c2`、model `m2`、usage `{"b":2}`、finish `stop`、content `AB`、reasoning `r1r2`；tool_calls 长度 2：index 0 为 `{id:"",type:"function",function:{name:"g",arguments:"{\"a\":2}"}}`，index 1 为 `{id:"id1",function:{name:"f",arguments:"{\"x\":1}"}}` |
+| 只有 tool_calls 的行 + hint `hint` | id `chatcmpl-wb`、model `hint`、message.content 为 null、无 usage、finish `stop`、无 reasoning_content |
+| 空输入 + hint `m` | id `chatcmpl-wb`、model `m`、content `""`、无 tool_calls |
+| 杂型行：`id:7`、`model:null`、`usage:"u"`、content 7/reasoning 8/tool_calls `"no"` | id/model 回落、usage 保留 `"u"`（任意非 null 值覆盖）、content `""`、无 tool_calls |
+| 两个工具 index 5 与 2（无 arguments） | tool_calls 按 index 升序名 `["m","n"]` |
+
+既有 2 个测试不改仍过；gw-runtime 176 → **179 passed**（workbuddy::tests:: 2 → 5）。
+
+#### 4.417.3 契约与逐字节等价范围
+
+- **生产代码零改动**：只在 `mod tests` 末尾（旧末 `}` L487）追加 §4.417 注释（L488）+ 3 个 `#[test]`（L489–802），`workbuddy.rs` L1–487（生产代码 L1–465 与既有 2 个测试 L470–486）与 v0.2.313 / §4.416 发布态逐字节一致。
+- **只锁定既有行为**：新块不含 `\r`、随原始文件以 `\n}\n` 结尾、不含 `§4.417`，测试名不存在；测试侧修正仅 1 处期望：`tool_choice` 为 `{"function":{"name":7},"name":"fallback"}` 时因 `function.name` 键存在但非字符串，`or_else` 不回落，真实输出 `"auto"` 而非 `"fallback"`；同时删去一条与 `type` 回退矛盾的冗余用例。未改生产一行。
+- **格式处理**：既有文件本身未经过 rustfmt（原文件 `rustfmt --check` RC=1）；为满足「逐字节等价」不改旧字节，只把新块放进独立文件验证 `rustfmt --check` 通过，并删去新块中一处因 rustfmt 换行导致的冗余 6 项数组。
+- **既有测试不重叠**：2 个既有测试只断言请求头缺省标记和单行 SSE 内容；未直接断言 `WorkBuddyRegion` 访问器、`pick_str`、`workbuddy_builtin_models`、`sanitize_harness_text`、`prepare_wb_chat_body_ext` 的前缀/别名/冲突行为、`aggregate_openai_sse` 的 usage/reasoning/tool_calls 合并。
+
+#### 4.417.4 与上游的差异 / 说明
+
+- **`tool_choice` 首个键存在即定**：`function` 对象存在时取 `function.name`；该键值非字符串直接得 `"auto"`，不再看外层 `name` 或 `type`。测试 2 固化。
+- **`tools` 冲突保护不阻止 `tool_calls`/`role=tool` 改写**：`tools` 已有 `ask_user` 时，声明里的 `ask_user_question` 保持原名且不写入 rev；但若 `tool_calls` 或 `role=tool` 出现 `ask_user_question`，仍会改名为 `ask_user` 并覆盖 rev。测试 2 分别固化。
+- **`aggregate_openai_sse` 的 `usage` 任意非 null**：非对象如字符串也原样保留；`id`/`model` 空字符串不算覆盖；`content` 仅在空且无 tools 时给 `""`，有 tools 时为 null。测试 3 固化。
+- **未移植**：无新增（本轮纯测试）。
+
+#### 4.417.5 新增测试（3 个，`mod tests` 末尾 L488–802，末 `}` L803）
+
+| 测试（L） | 覆盖 |
+|---|---|
+| `workbuddy_region_accessors_pick_str_and_builtin_models_direct_edges`（L490–577） | Region 四访问器、内置模型 7 项、`pick_str` 正反例与递归顺序 |
+| `build_wb_chat_headers_and_prepare_wb_chat_body_ext_direct_edges`（L580–724） | 8 头顺序与缺省标记、`sanitize_harness_text`、前缀剥离与 stream 强制、`tool_choice` 5 形态、tools 冲突保护、消息/声明反向映射 |
+| `aggregate_openai_sse_edges_merge_usage_reasoning_and_tool_calls`（L727–802） | 多行合并、usage 覆盖/null、空 id/model 回落、reasoning 与 tool_calls 累加、BTreeMap 排序、空/杂型输入 |
+
+既有测试全部不改仍过；gw-runtime 176 → **179 passed**（workbuddy::tests:: 2 → 5）。
+
+#### 4.417.6 变更文件、门禁与提交
+
+- `crates/gw-runtime/src/workbuddy.rs`：§4.417 前 17628 B / 487 换行 / 0 CR / 2 tests blob `bcce1438c61e23d7be9c8aa99c2db68d5718530c` → **31486 B / 803 换行（split 804 末空串）/ 0 CR / 5 tests**，blob `d1c518e708f55bae0f4f9dd2b6091a54e8a0320c`。
+- 改动：仅 `mod tests` 末尾（§4.417 注释 L488、`#[test]` L489 / fn L490–577 测试 1、`#[test]` L579 / fn L580–724 测试 2、`#[test]` L726 / fn L727–802 测试 3、末 `}` L803）；生产代码 L1–465 与既有 2 个测试至 L487 零改动（前缀 `new.startswith(orig[:-2]+'\n')` 为真）。
+- 提交：`test(workbuddy): pin region/pick_str/headers, prepare body ext and SSE aggregate edges (§4.417)`，父 `10b3d85075aad60ae14a0771248f5d3fd8c588cf`（bump 0.2.313），commit `dc7593c90e152c11e2aa5f93bf6cfa6c4110bce2`，tree `8fa86e65f0e940271870bfe2be7950bc6806af6f`。
+- 门禁（`CARGO_INCREMENTAL=0`）：新块独立文件 `rustfmt --edition 2021 --check blk4417.rs` RC=0；`cargo test -p gw-runtime workbuddy::tests::` 5 passed；`cargo test -p gw-runtime` **179 passed** RC=0；`cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-api 99 / gw-cli 4 / gw-core 34 / relay_gateway 0 / gw-protocol 814 / gw-runtime 179 / Doc-tests 0）；`cargo clippy -p gw-runtime --all-targets` RC=0（19 个既有 warning，`workbuddy.rs` 仅有生产区 L377/378 的既有 `collapsible_match`，与既有代码一致）。
+
+#### 4.417.7 行号对照（`workbuddy.rs` §4.417 后：31486 B / 803 换行 / 0 CR）
+
+- 生产（未动）：`WorkBuddyRegion` L37–55；`workbuddy_builtin_models` L59–69；`import_*` L81–153；`pick_str` L155–173；`build_wb_chat_headers` L288–315（未格式化原始字节）；`sanitize_harness_text` L318–320；`prepare_wb_chat_body_ext` L323–362；`prepare_wb_chat_body` L365–367；`aggregate_openai_sse` L370–464。
+- 测试（未动）：`#[cfg(test)]` L466、`mod tests` L467 起，既有 2 个测试 `three_iron_headers_omit_refresh_token_and_fill_absent_markers` L471、`aggregate_openai_sse_works` L480–486。
+- 新增：**§4.417 注释 L488、测试 1 L489–577、测试 2 L579–724、测试 3 L726–802、末 `}` L803**。
+
+#### 4.417.8 已知取舍与接续
+
+1. **纯测试、零生产改动**：3 个测试只锁既有行为，生产文件保持原字节（未对整文件跑 rustfmt）；1 处测试侧期望按既有 `tool_choice` 回退语义修正。
+2. **易误读行为被固化**：`tool_choice` 首个存在的键即定不回落；`tools` 冲突保护只限声明层；`aggregate_openai_sse` 任意非 null `usage` 覆盖与 BTreeMap 排序；`pick_str` 顶层键优先于子对象。日后若收紧实现需同步改这些测试。
+3. **上游巡查**：上游 yetone/magpie / CodeBuddy 接入近期无新增规则；本轮未发现需要移植的新上游行为。
+4. **接续候选**：(a) gw-runtime `bun_host.rs`（11614 B/2 tests）、`local_proxy.rs`（17154 B/1 test）、`cli_bridge.rs`（4604 B/1 test）、`affinity.rs`（27527 B/8 tests）、`proxy.rs`（34697 B/2 tests）；(b) gw-protocol `completions.rs` `ollama_response_format`/`ollama_images` 边角、`gemini.rs` `stream_error_status`/`emit_text`/`emit_thought`；(c) 巡查上游 yetone/magpie 新提交。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
