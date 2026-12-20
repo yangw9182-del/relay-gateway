@@ -407,4 +407,572 @@ mod tests {
         assert!(!p.is_running());
         assert_eq!(p.status().bind, "127.0.0.1:8890");
     }
+
+    // ---- §4.425：local_proxy.rs 三个纯测试直测配置/状态/stop/launch_with_proxy 边角、start/stop 生命周期与空池错误计数、connect_target_via 伪上游协议及 handle_socks5/handle_http 边角 ----
+    use serde_json::{json, Value};
+
+    fn tmp_lp_path(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "gw_localproxy_4425_{tag}_{}_{nanos}",
+            std::process::id()
+        ))
+    }
+
+    async fn tcp_pair() -> (TcpStream, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let cli = tokio::spawn(async move { TcpStream::connect(addr).await.unwrap() });
+        let (srv, _) = l.accept().await.unwrap();
+        (cli.await.unwrap(), srv)
+    }
+
+    async fn read_hdr(s: &mut TcpStream) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 256];
+        loop {
+            let n = s.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn local_forward_config_status_stop_and_launch_edges() {
+        let def = LocalForwardConfig::default();
+        assert!(!def.enabled);
+        assert_eq!(def.bind, "127.0.0.1:8890");
+        assert!(def.allow_direct_fallback);
+        let jv = serde_json::to_value(&def).unwrap();
+        assert_eq!(
+            jv,
+            json!({"enabled": false, "bind": "127.0.0.1:8890", "allow_direct_fallback": true})
+        );
+        let back: LocalForwardConfig = serde_json::from_value(jv).unwrap();
+        assert!(!back.enabled);
+        assert_eq!(back.bind, "127.0.0.1:8890");
+        assert!(back.allow_direct_fallback);
+        let custom: LocalForwardConfig = serde_json::from_str(
+            "{\"enabled\":true,\"bind\":\"127.0.0.1:9999\",\"allow_direct_fallback\":false}",
+        )
+        .unwrap();
+        assert!(custom.enabled);
+        assert_eq!(custom.bind, "127.0.0.1:9999");
+        assert!(!custom.allow_direct_fallback);
+        let cl = custom.clone();
+        assert_eq!(cl.bind, custom.bind);
+        assert!(serde_json::from_str::<LocalForwardConfig>("{}").is_err());
+        assert!(serde_json::from_str::<LocalForwardConfig>("{\"enabled\":true}").is_err());
+
+        let p = LocalForwardProxy::new_stopped();
+        assert!(!p.is_running());
+        let st = p.status();
+        assert!(!st.running);
+        assert_eq!(st.bind, "127.0.0.1:8890");
+        assert!(st.allow_direct_fallback);
+        assert_eq!(st.total_conns, 0);
+        assert_eq!(st.active_conns, 0);
+        assert!(st.last_exit.is_none());
+        assert!(st.last_error.is_none());
+        let sj = serde_json::to_value(&st).unwrap();
+        assert_eq!(sj["running"], false);
+        assert_eq!(sj["bind"], "127.0.0.1:8890");
+        assert_eq!(sj["allow_direct_fallback"], true);
+        assert_eq!(sj["total_conns"], 0);
+        assert_eq!(sj["active_conns"], 0);
+        assert_eq!(sj["last_exit"], Value::Null);
+        assert_eq!(sj["last_error"], Value::Null);
+
+        p.running.store(true, Ordering::Release);
+        p.allow_direct.store(false, Ordering::Relaxed);
+        *p.bind.lock() = "127.0.0.1:12345".to_string();
+        p.total_conns.store(7, Ordering::Relaxed);
+        p.active_conns.store(3, Ordering::Relaxed);
+        *p.last_exit.lock() = Some("direct".to_string());
+        *p.last_error.lock() = Some("err-x".to_string());
+        assert!(p.is_running());
+        let st2 = p.status();
+        assert!(st2.running);
+        assert_eq!(st2.bind, "127.0.0.1:12345");
+        assert!(!st2.allow_direct_fallback);
+        assert_eq!(st2.total_conns, 7);
+        assert_eq!(st2.active_conns, 3);
+        assert_eq!(st2.last_exit.as_deref(), Some("direct"));
+        assert_eq!(st2.last_error.as_deref(), Some("err-x"));
+        p.stop();
+        assert!(!p.is_running());
+        assert!(p.shutdown.lock().is_none());
+        let st3 = p.status();
+        assert!(!st3.running);
+        assert_eq!(st3.bind, "127.0.0.1:12345");
+        assert_eq!(st3.last_exit.as_deref(), Some("direct"));
+        p.stop();
+        assert!(!p.is_running());
+
+        let (tx, rx) = watch::channel(false);
+        *p.shutdown.lock() = Some(tx);
+        p.running.store(true, Ordering::Release);
+        p.stop();
+        assert!(*rx.borrow());
+        assert!(p.shutdown.lock().is_none());
+        assert!(!p.is_running());
+        p.stop();
+        assert!(!p.is_running());
+
+        let e1 = launch_with_proxy("", &[], "http://127.0.0.1:8890").unwrap_err();
+        assert_eq!(e1, "程序路径不能为空");
+        let e2 =
+            launch_with_proxy("   \t ", &["a".to_string()], "http://127.0.0.1:8890").unwrap_err();
+        assert_eq!(e2, "程序路径不能为空");
+        let e3 = launch_with_proxy(
+            "definitely-no-such-exe-4425-xyz",
+            &[],
+            "http://127.0.0.1:8890",
+        )
+        .unwrap_err();
+        assert!(e3.starts_with("启动带代理进程失败:"), "{e3}");
+        if cfg!(windows) {
+            let args = vec!["/C".to_string(), "exit".to_string(), "0".to_string()];
+            let pid = launch_with_proxy("  cmd  ", &args, "http://127.0.0.1:8890").unwrap();
+            assert!(pid > 0);
+        } else {
+            let args = vec!["-c".to_string(), "exit 0".to_string()];
+            let pid = launch_with_proxy("  sh  ", &args, "http://127.0.0.1:8890").unwrap();
+            assert!(pid > 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn local_forward_start_stop_and_empty_pool_edges() {
+        let db = tmp_lp_path("a").join("pool.db");
+        let pool = Arc::new(ProxyPool::open(&db).unwrap());
+        let state = Arc::new(LocalForwardProxy::new_stopped());
+
+        let e = state
+            .start("  not-an-addr ", false, pool.clone())
+            .await
+            .unwrap_err();
+        assert!(e.starts_with("代理监听地址无效 `  not-an-addr `:"), "{e}");
+        assert!(!state.is_running());
+        let e2 = state
+            .start("127.0.0.1:99999", false, pool.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            e2.starts_with("代理监听地址无效 `127.0.0.1:99999`:"),
+            "{e2}"
+        );
+        let e3 = state.start("", true, pool.clone()).await.unwrap_err();
+        assert!(e3.starts_with("代理监听地址无效 ``:"), "{e3}");
+        assert!(!state.is_running());
+
+        *state.last_error.lock() = Some("old".to_string());
+        let st = state
+            .start(" 127.0.0.1:0 ", false, pool.clone())
+            .await
+            .unwrap();
+        assert!(st.running);
+        assert!(st.bind.starts_with("127.0.0.1:"));
+        assert_ne!(st.bind, "127.0.0.1:8890");
+        assert!(!st.allow_direct_fallback);
+        assert_eq!(st.total_conns, 0);
+        assert_eq!(st.active_conns, 0);
+        assert!(st.last_exit.is_none());
+        assert!(st.last_error.is_none(), "start clears previous last_error");
+        assert!(state.is_running());
+        assert!(state.shutdown.lock().is_some());
+
+        let mut conn = TcpStream::connect(&st.bind).await.unwrap();
+        conn.write_all(b"GET http://example.invalid/ HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut tmp = [0u8; 8];
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), conn.read(&mut tmp)).await;
+        let mut found = None;
+        for _ in 0..200 {
+            if let Some(e) = state.last_error.lock().clone() {
+                if state.active_conns.load(Ordering::Relaxed) == 0 {
+                    found = Some(e);
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(found.as_deref(), Some("代理池暂无可用活节点且禁止直连兜底"));
+        let st_err = state.status();
+        assert_eq!(st_err.total_conns, 1);
+        assert_eq!(st_err.active_conns, 0);
+        assert!(st_err.last_exit.is_none());
+        drop(conn);
+
+        state.stop();
+        assert!(!state.is_running());
+        assert!(state.shutdown.lock().is_none());
+        state.stop();
+        assert!(!state.is_running());
+
+        let st_restart = state
+            .start("127.0.0.1:0", true, pool.clone())
+            .await
+            .unwrap();
+        assert!(st_restart.running);
+        assert!(st_restart.allow_direct_fallback);
+        assert!(st_restart.last_error.is_none());
+        state.stop();
+
+        let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let baddr = blocker.local_addr().unwrap().to_string();
+        let state2 = Arc::new(LocalForwardProxy::new_stopped());
+        let eb = state2.start(&baddr, true, pool.clone()).await.unwrap_err();
+        assert!(
+            eb.starts_with(&format!("绑定本地代理端口 {baddr} 失败:")),
+            "{eb}"
+        );
+        assert!(!state2.is_running());
+        assert_eq!(*state2.bind.lock(), "127.0.0.1:8890");
+        drop(blocker);
+
+        drop(pool);
+        let _ = std::fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn local_forward_connect_via_and_protocol_errors_edges() {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let e = connect_target_via("127.0.0.1", 9, None, false)
+                .await
+                .unwrap_err();
+            assert_eq!(e, "上游代理无法抵达 127.0.0.1:9");
+            let e = connect_target_via("example.invalid", 443, Some("not a url"), false)
+                .await
+                .unwrap_err();
+            assert_eq!(e, "上游代理无法抵达 example.invalid:443");
+            let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let dead_addr = dead.local_addr().unwrap();
+            drop(dead);
+            let dp = dead_addr.port();
+            let e =
+                connect_target_via("127.0.0.1", dp, Some(&format!("http://{dead_addr}")), false)
+                    .await
+                    .unwrap_err();
+            assert_eq!(e, format!("上游代理无法抵达 127.0.0.1:{dp}"));
+            let e = connect_target_via(
+                "127.0.0.1",
+                dp,
+                Some(&format!("socks5://{dead_addr}")),
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(e, format!("上游代理无法抵达 127.0.0.1:{dp}"));
+            let e = connect_target_via("127.0.0.1", dp, None, true)
+                .await
+                .unwrap_err();
+            assert!(e.starts_with(&format!("直连 127.0.0.1:{dp} 失败:")), "{e}");
+
+            let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let up_addr = up.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (mut s, _) = up.accept().await.unwrap();
+                let req = String::from_utf8_lossy(&read_hdr(&mut s).await).to_string();
+                s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await
+                    .unwrap();
+                let mut b = [0u8; 4];
+                s.read_exact(&mut b).await.unwrap();
+                s.write_all(b"PONG").await.unwrap();
+                req
+            });
+            let mut stream = connect_target_via(
+                "example.com",
+                8443,
+                Some(&format!("http://user:pass@{up_addr}")),
+                false,
+            )
+            .await
+            .unwrap();
+            stream.write_all(b"ping").await.unwrap();
+            let mut b = [0u8; 4];
+            stream.read_exact(&mut b).await.unwrap();
+            assert_eq!(&b, b"PONG");
+            let req = srv.await.unwrap();
+            assert!(
+                req.starts_with("CONNECT example.com:8443 HTTP/1.1\r\n"),
+                "{req}"
+            );
+            assert!(req.contains("Host: example.com:8443\r\n"));
+            assert!(req.contains("Proxy-Connection: keep-alive\r\n"));
+            assert!(
+                req.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"),
+                "{req}"
+            );
+            assert!(req.ends_with("\r\n\r\n"));
+
+            let noauth_up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let na_addr = noauth_up.local_addr().unwrap();
+            let na_srv = tokio::spawn(async move {
+                let (mut s, _) = noauth_up.accept().await.unwrap();
+                let req = String::from_utf8_lossy(&read_hdr(&mut s).await).to_string();
+                s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                req
+            });
+            let mut stream =
+                connect_target_via("127.0.0.1", 80, Some(&format!("http://{na_addr}/")), false)
+                    .await
+                    .unwrap();
+            let req = na_srv.await.unwrap();
+            assert!(
+                req.starts_with("CONNECT 127.0.0.1:80 HTTP/1.1\r\n"),
+                "{req}"
+            );
+            assert!(req.contains("Host: 127.0.0.1:80\r\n"));
+            assert!(!req.contains("Proxy-Authorization"), "{req}");
+            let _ = stream.write_all(b"x").await;
+
+            let bad_up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let bad_addr = bad_up.local_addr().unwrap();
+            let bad_srv = tokio::spawn(async move {
+                let (mut s, _) = bad_up.accept().await.unwrap();
+                let _ = read_hdr(&mut s).await;
+                s.write_all(b"HTTP/1.1 407 Proxy Auth Required\r\n\r\n")
+                    .await
+                    .unwrap();
+            });
+            let e = connect_target_via(
+                "example.com",
+                443,
+                Some(&format!("http://{bad_addr}")),
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(e, "上游代理无法抵达 example.com:443");
+            bad_srv.await.unwrap();
+
+            let sl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let sl_addr = sl.local_addr().unwrap();
+            let sl_srv = tokio::spawn(async move {
+                let (mut s, _) = sl.accept().await.unwrap();
+                let mut g = [0u8; 3];
+                s.read_exact(&mut g).await.unwrap();
+                s.write_all(&[5, 0]).await.unwrap();
+                let mut hdr = [0u8; 5];
+                s.read_exact(&mut hdr).await.unwrap();
+                let mut rest = vec![0u8; hdr[4] as usize + 2];
+                s.read_exact(&mut rest).await.unwrap();
+                let host = String::from_utf8_lossy(&rest[..rest.len() - 2]).to_string();
+                let port = u16::from_be_bytes([rest[rest.len() - 2], rest[rest.len() - 1]]);
+                s.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80])
+                    .await
+                    .unwrap();
+                let mut b = [0u8; 4];
+                s.read_exact(&mut b).await.unwrap();
+                s.write_all(b"PONG").await.unwrap();
+                (g.to_vec(), hdr.to_vec(), host, port)
+            });
+            let mut stream = connect_target_via(
+                "example.com",
+                443,
+                Some(&format!("socks5://{sl_addr}")),
+                false,
+            )
+            .await
+            .unwrap();
+            stream.write_all(b"ping").await.unwrap();
+            let mut b = [0u8; 4];
+            stream.read_exact(&mut b).await.unwrap();
+            assert_eq!(&b, b"PONG");
+            let (g, hdr, host, port) = sl_srv.await.unwrap();
+            assert_eq!(g, vec![5, 1, 0]);
+            assert_eq!(hdr, vec![5, 1, 0, 3, 11]);
+            assert_eq!(host, "example.com");
+            assert_eq!(port, 443);
+
+            let al = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let al_addr = al.local_addr().unwrap();
+            let al_srv = tokio::spawn(async move {
+                let (mut s, _) = al.accept().await.unwrap();
+                let mut g = [0u8; 4];
+                s.read_exact(&mut g).await.unwrap();
+                s.write_all(&[5, 2]).await.unwrap();
+                let mut a = [0u8; 5];
+                s.read_exact(&mut a).await.unwrap();
+                s.write_all(&[1, 0]).await.unwrap();
+                let mut r = [0u8; 5];
+                s.read_exact(&mut r).await.unwrap();
+                let mut tail = [0u8; 13];
+                s.read_exact(&mut tail).await.unwrap();
+                s.write_all(&[5, 0, 0, 3, 2, b'x', b'y', 0, 80])
+                    .await
+                    .unwrap();
+                let mut b = [0u8; 4];
+                s.read_exact(&mut b).await.unwrap();
+                s.write_all(b"PONG").await.unwrap();
+                (g.to_vec(), a.to_vec(), r.to_vec())
+            });
+            let mut stream = connect_target_via(
+                "example.com",
+                443,
+                Some(&format!("socks5h://u:p@{al_addr}")),
+                false,
+            )
+            .await
+            .unwrap();
+            stream.write_all(b"ping").await.unwrap();
+            let mut b = [0u8; 4];
+            stream.read_exact(&mut b).await.unwrap();
+            assert_eq!(&b, b"PONG");
+            let (g, a, r) = al_srv.await.unwrap();
+            assert_eq!(g, vec![5, 2, 0, 2]);
+            assert_eq!(a, vec![1, 1, b'u', 1, b'p']);
+            assert_eq!(r, vec![5, 1, 0, 3, 11]);
+
+            let rl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let rl_addr = rl.local_addr().unwrap();
+            let rl_srv = tokio::spawn(async move {
+                let (mut s, _) = rl.accept().await.unwrap();
+                let mut g = [0u8; 3];
+                s.read_exact(&mut g).await.unwrap();
+                s.write_all(&[5, 5]).await.unwrap();
+            });
+            let e = connect_target_via(
+                "example.com",
+                443,
+                Some(&format!("socks5://{rl_addr}")),
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(e, "上游代理无法抵达 example.com:443");
+            rl_srv.await.unwrap();
+
+            let (mut cli, srv) = tcp_pair().await;
+            let hs = tokio::spawn(handle_socks5(srv, None, false));
+            cli.write_all(&[5, 1, 0]).await.unwrap();
+            let mut m = [0u8; 2];
+            cli.read_exact(&mut m).await.unwrap();
+            assert_eq!(m, [5, 0]);
+            cli.write_all(&[5, 1, 0, 5]).await.unwrap();
+            assert_eq!(hs.await.unwrap().unwrap_err(), "未知 SOCKS5 地址类型");
+
+            let (mut cli, srv) = tcp_pair().await;
+            let hs2 = tokio::spawn(handle_socks5(srv, None, false));
+            cli.write_all(&[5, 2, 0, 2, 0x05, 0x01, 0, 1, 127, 0, 0, 1, 0, 9])
+                .await
+                .unwrap();
+            let mut m = [0u8; 2];
+            cli.read_exact(&mut m).await.unwrap();
+            assert_eq!(
+                hs2.await.unwrap().unwrap_err(),
+                "上游代理无法抵达 127.0.0.1:9"
+            );
+
+            let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let echo_addr = echo.local_addr().unwrap();
+            let echo_t = tokio::spawn(async move {
+                let (mut s, _) = echo.accept().await.unwrap();
+                let mut b = [0u8; 4];
+                s.read_exact(&mut b).await.unwrap();
+                s.write_all(b"PONG").await.unwrap();
+            });
+            let (mut cli, srv) = tcp_pair().await;
+            let hs3 = tokio::spawn(handle_socks5(srv, None, true));
+            cli.write_all(&[5, 1, 0]).await.unwrap();
+            let mut m = [0u8; 2];
+            cli.read_exact(&mut m).await.unwrap();
+            assert_eq!(m, [5, 0]);
+            let ep = echo_addr.port().to_be_bytes();
+            cli.write_all(&[5, 1, 0, 1, 127, 0, 0, 1, ep[0], ep[1]])
+                .await
+                .unwrap();
+            let mut rep = [0u8; 10];
+            cli.read_exact(&mut rep).await.unwrap();
+            assert_eq!(rep, [5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+            cli.write_all(b"ping").await.unwrap();
+            let mut b = [0u8; 4];
+            cli.read_exact(&mut b).await.unwrap();
+            assert_eq!(&b, b"PONG");
+            echo_t.await.unwrap();
+            hs3.abort();
+
+            let (cli, srv) = tcp_pair().await;
+            let he = tokio::spawn(handle_http(srv, None, false));
+            drop(cli);
+            assert!(he.await.unwrap().is_ok());
+
+            let (mut cli, srv) = tcp_pair().await;
+            let he2 = tokio::spawn(handle_http(srv, None, false));
+            cli.write_all(b"GET /x HTTP/1.1\r\nHost: a\r\n\r\n")
+                .await
+                .unwrap();
+            assert_eq!(he2.await.unwrap().unwrap_err(), "HTTP 代理需要完整 URL");
+
+            let (mut cli, srv) = tcp_pair().await;
+            let he3 = tokio::spawn(handle_http(srv, None, false));
+            cli.write_all(b"CONNECT example.com HTTP/1.1\r\n\r\n")
+                .await
+                .unwrap();
+            assert_eq!(
+                he3.await.unwrap().unwrap_err(),
+                "上游代理无法抵达 example.com:443"
+            );
+
+            let (mut cli, srv) = tcp_pair().await;
+            let he4 = tokio::spawn(handle_http(srv, None, false));
+            cli.write_all(&vec![b'A'; 17000]).await.unwrap();
+            assert_eq!(he4.await.unwrap().unwrap_err(), "HTTP 代理请求头过长");
+
+            let echo1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let e1_addr = echo1.local_addr().unwrap();
+            let e1 = tokio::spawn(async move {
+                let (mut s, _) = echo1.accept().await.unwrap();
+                let mut b = [0u8; 4];
+                s.read_exact(&mut b).await.unwrap();
+                s.write_all(b"PONG").await.unwrap();
+            });
+            let (mut cli, srv) = tcp_pair().await;
+            let hc = tokio::spawn(handle_http(srv, None, true));
+            let req = format!("CONNECT {e1_addr} HTTP/1.1\r\nHost: {e1_addr}\r\n\r\n");
+            cli.write_all(req.as_bytes()).await.unwrap();
+            let resp = read_hdr(&mut cli).await;
+            assert_eq!(
+                String::from_utf8_lossy(&resp),
+                "HTTP/1.1 200 Connection Established\r\n\r\n"
+            );
+            cli.write_all(b"ping").await.unwrap();
+            let mut b = [0u8; 4];
+            cli.read_exact(&mut b).await.unwrap();
+            assert_eq!(&b, b"PONG");
+            e1.await.unwrap();
+            hc.abort();
+
+            let echo2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let e2_addr = echo2.local_addr().unwrap();
+            let e2 = tokio::spawn(async move {
+                let (mut s, _) = echo2.accept().await.unwrap();
+                let mut b = vec![0u8; 2048];
+                let n = s.read(&mut b).await.unwrap();
+                s.write_all(&b[..n]).await.unwrap();
+            });
+            let (mut cli, srv) = tcp_pair().await;
+            let hg = tokio::spawn(handle_http(srv, None, true));
+            let req = format!("GET http://{e2_addr}/x HTTP/1.1\r\nHost: h\r\n\r\n");
+            cli.write_all(req.as_bytes()).await.unwrap();
+            let resp = read_hdr(&mut cli).await;
+            assert_eq!(&resp, req.as_bytes());
+            e2.await.unwrap();
+            hg.abort();
+        })
+        .await
+        .unwrap();
+    }
 }
