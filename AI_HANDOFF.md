@@ -58378,6 +58378,105 @@ if let Some(desc) = d.get("description") {
 3. **上游巡查**：magpie pin `7eb2342` 的 affinity 语义本轮无新增需移植项；未发现新上游行为。
 4. **接续候选**：(a) gw-runtime `proxy.rs` 纯助手（`host_of`/`scope`/移位/blacklist 等，905 行 / 2 测试）；(b) gw-runtime `sub_checkin.rs`/`subscriptions.rs`/`bun_host.rs`/`local_proxy.rs`/`cli_bridge.rs`；(c) gw-protocol `completions.rs` `ollama_images`/`ollama_content` 边角与 `gemini.rs` `stream_error_status`/`emit_text`/`emit_thought`；(d) 巡查上游 yetone/magpie 新提交。
 
+### 4.422 proxy.rs 三个纯测试：SOURCES/GEO 常量与 host/port 解析、ProxyEntry 序列化与 usable 边界、ProxyPool 统计/快照/标记/拉黑/绑定、pick_for/bind_for 与 sqlite 重载/导入
+
+#### 4.422.1 本轮范围与依据
+
+`gw-runtime/src/proxy.rs`（改前 34697 B / 905 换行 / 0 CR，2 个既有 `#[test]`，blob `70f3b08ad374401bf90d1ef35382fb822f76eded`；生产代码至 L865，`#[cfg(test)] mod tests` 自 L866 起，既有 2 个测试至 L905，旧文件末行 `}` L905）是代理池模块的纯 Rust 实现：17 个代理源清单、地理探测 API 列表、`host_of`/`parse_hostport` 解析、`ProxyEntry` 可用性判断、SQLite 持久化代理池（统计、快照、成功/失败标记、拉黑、账号绑定、pick/bind 调度、Python 旧库导入）。既有 2 个测试只覆盖 `parse_hostport` 两行主路径与「拉黑后不可用」基本路径，以下直接边角无任何单测调用：
+
+- **常量与解析（L23–94、L760–864）**：`SOURCES` 17 条名称与 https URL；`GEO_HTTPS_APIS` 3 条 `(host, path)`；`host_of` 去 scheme、去路径/query、去端口（端口非全数字则保留整段）、`[...]` IPv6 保留方括号；`parse_hostport` 去 scheme、trim、端口 trim 空格、`r:split` 多冒号、端口 0/65536/负数拒绝、缺端口/空 host/无数字 host 拒绝、私网 127./10./192.168. 拒绝而 172.16 允许、IPv6 方括号去除。
+- **ProxyEntry（L96–124）**：`country` 有 `#[serde(default)]`（缺失得 `""`），序列化往返字段齐全；`usable(now) = bad_until <= now && fail_streak < 5`（`bad_until == now` 仍可用，`fail_streak == 5` 不可用，`u32::MAX` 不可用）。
+- **ProxyPool 统计与绑定（L126–312、L425–576、L649–759）**：`open` 建库建表（旧库缺 `country` 列自动 ALTER）；`scope` 仅允许 `cn`/`foreign`/`all`/`off`，非法回 `cn`；`stats` 按 region 计 `total/alive/cn/foreign/unknown_region`，`countries` 按国家计数（空国家记 `??`）取前 12 按数量降序再按代码升序，附 `scope/last_refresh/last_verify`；`snapshot(limit)` 只取存活按延迟升序、同延迟按 `last_ok_ts` 降序取前 limit；`mark_ok` 增 ok、清 fail/bad、更新延迟与 `last_ok_ts`、`region=Some` 才覆盖、缺失 URL 忽略；`mark_bad` 前 4 次 `bad_until=now+180`，第 5 次起 `now+6*3600`，fail_streak 累加；`mark_geo` country 转大写、空串不覆盖、缺失忽略；`blacklist(url,hours)` 缺失返回 false，`hours=0` 清 `fail_streak` 与 `bad_until`，否则 `bad_until=now+hours*3600` 且 `fail_streak` 至少 5；`blocked(limit)` 按 `bad_until` 降序取前 limit（0 返回空）；`bindings` 过滤 `until > now` 返回 `(account,url,ttl)`；`rebind`/`rebind_all` 清绑定并返回清除条数（过期绑定不计入/批量返回存活数）；`pick_for` `off` 返回 None，按 region 过滤（未知 region 当 `all`），排除其他账号生效绑定占用的 host（自己的绑定不排除），无可用时回退 `pool.first()`；`pick` 等价 `pick_for` 的全局版本；`bind_for` 已有未过期绑定直接复用（即使 `prefer_region=Some("off")`），否则优先选未被其他账号占用且存活的最低延迟节点，再按 `prefer_region` 回退；TTL 1800s。
+- **SQLite 与导入（L138–211、L313–424、L666–759）**：`persist_seen` upsert `source_health`（last_ok_ts/last_count/last_error）；`reopen` 重载全部字段；旧库 `proxies` 缺 `country` 列时自动加列并读入；`import_python_db` 缺文件返回 0，读 `proxy.db` 的 `proxies` 表（proxy/country/latency REAL/confirmed_at/updated/protocol/ok/bad_until），按 scheme 前缀成 key，`source="import:proxy.db"`，过滤 `bad_until > now`、确认时间超过 30 天、`ok=0` 的行，已存在 key 跳过，country 归一化（CN→cn、US→foreign、jp→JP、未知→unknown 且国家空），延迟秒转毫秒，也写入 SQLite 持久表。
+
+本轮**只加 3 个纯测试**锁定这些既有边界（proxy.rs 生产代码一行不改）。
+
+#### 4.422.2 规则表
+
+**测试 1：`proxy_entry_sources_host_parsing_and_usable_edges`（L937–1075）**
+
+| 输入 | 结果 |
+|---|---|
+| `SOURCES` 名称序列 / 长度 / `https://` 前缀 / 唯一性 / `-cn` 数量 | 17 条固定顺序（proxyscrape-http, proxyscrape-socks5, proxyscrape-cn-http, proxyspace-http, proxyspace-socks5, kangproxy-cn, openproxylist-http, zevtyardt-socks5, roosterkid-https, mmpx12-http, thespeedx-http, thespeedx-socks5, monosans-http, monosans-socks5, proxifly-http, proxifly-socks5, jetkai-http）；17；全部 https；无重复；恰 1 条 `-cn` |
+| `GEO_HTTPS_APIS` | `[("ipwho.is","/"),("ipinfo.io","/json"),("ipapi.co","/json")]` |
+| `ProxyEntry` 缺 `country` 的 JSON 反序列化 + 序列化往返 | `country==""`；url/port/ok/source/last_ok_ts 往返相等 |
+| `usable(now)`：`bad_until=100`、`fail_streak=4/5/u32::MAX` | `usable(100)` 真、`usable(99)` 假；4 真、5 假、`u32::MAX` 在 `u64::MAX` 假 |
+| `host_of` 11 组：http/https/socks5、http 大写、带路径/query、无 scheme、非数字端口、无端口、`[::1]`、多冒号、纯主机 | `1.2.3.4`、`example.com:abc` 保留、`[::1]`、`a:b`、`plain-host` 等 |
+| `parse_hostport` 20 组：正常、带 scheme、前后空白、端口前空格、公网/172.16、IPv6 方括号、主机含数字、多冒号 rsplit、端口 0/65536/-1、缺端口、空 host、`http://example.com:80`、私网 127/10/192.168 | 合法返回 `Some((host,port))`（IPv6 去方括号、多冒号保留 `1.2.3.4:8080` 取末段 90）；非法全 `None` |
+
+**测试 2：`proxy_pool_stats_snapshot_mark_blacklist_and_binds_edges`（L1078–1388）**
+
+| 场景 | 输出与断言 |
+|---|---|
+| `ProxyPool::open` 嵌套不存在目录 `nested/pool.db`；scope 默认与 `set_scope` | 文件创建；默认 `cn`；`cn/foreign/all/off` 原样；`bogus` 回 `cn` |
+| 空池 `stats` / `snapshot(10)` / `blocked(10)` / `bindings()` | total/alive/cn/foreign/unknown_region 全 0；countries `[]`；scope cn；last_refresh 0；last_verify 0；三者空 |
+| 直接写入 21 条（20 存活 + 1 未来 bad_until + 1 fail_streak 5 + 1 延迟 0） | total 21、alive 18、cn 2、foreign 15、unknown_region 1；countries 前 12 精确 `[US:3,CN:2,??:1,AU,BR,CA,DE,FR,GB,HK,IN,JP]`；last_refresh 111、last_verify 222 |
+| `snapshot(0)` / `snapshot(3)` / `snapshot(1000)` | 空；`[1.1.1.1,1.1.1.2,3.3.3.1]`；19 条，首 1.1.1.1、idx3 2.2.2.1、idx17 4.4.4.12、末 5.5.5.3 |
+| `mark_ok("http://1.1.1.1:1",42,Some("foreign"))`、再 `(43,None)`、不存在 URL | 延迟 42、ok=2、fail_streak=0、bad_until=0、last_ok_ts 在 `[t0,t1]`、region foreign；None 保持 foreign；缺失不插入 |
+| `mark_bad` 4 轮 → 第 5/6 次；缺失 URL | 前 4 次 fail_streak 1..4 且 `bad_until∈[a+180,b+180]`；第 5 次 streak 5、`bad_until∈[a+6h,b+6h]`、不可用；第 6 次 streak 6；缺失无操作 |
+| `mark_geo("us","foreign")`、再 `("","")`、缺失 | 大写 US、region foreign；空串保持；缺失无操作 |
+| `blacklist` 缺失 (hours=1/0)；`5.5.5.2` 先置 streak 5 再 `hours=0`；`1.1.1.2` `hours=2` | 缺失 false；hours 0 后 streak 0、bad_until 0；hours 2 后 `bad_until∈[ta+2h,tb+2h]`、streak 5、不可用 |
+| 追加 6.6.6.1/2/3（bad_until=base+100/+300/+200）；`blocked(100)`、`blocked(2)`、`blocked(0)` | 6 条按 `bad_until` 降序精确 `[2.2.2.1,1.1.1.2,5.5.5.1,6.6.6.2,6.6.6.3,6.6.6.1]`；前 2 条；空 |
+| 绑定 alice(+500)/bob(已过期)/carol(+50) → `bindings`；`rebind("alice")` 两次；`rebind_all()` 两次 | 仅 alice/carol，TTL 分别在 (0,500]/(0,50]；alice true 后 false；rebind_all 2 后 0；最终空 |
+
+**测试 3：`proxy_pool_pick_bind_sqlite_reload_and_import_python_db_edges`（L1391–1999）**
+
+| 场景 | 输出与断言 |
+|---|---|
+| 9 条池：1.0.0.1–5（cn，延迟/最近成功/失败不同）、2.0.0.1（foreign）、3.0.0.1（unknown）、4.0.0.1（延迟 0）、5.0.0.1（fail 5） | `pick_for("acct","off")=None`；`cn→1.0.0.5`（延迟 70 同者最近成功最新）；`foreign→2.0.0.1`；`all/zzz→1.0.0.5`；`pick("cn")→1.0.0.5` |
+| 绑定排除：other 绑 `1.0.0.5:9999`；再加 acct 绑 `1.0.0.4:1234`；other 查；other 过期；5 个 host 全被 o0..o4 占用 | acct→1.0.0.4；acct 自己绑定不排除自己→1.0.0.4；other 排除 acct 的 1.0.0.4 而选 1.0.0.5；过期不排除→1.0.0.5；全占用回退 pool.first→1.0.0.5 |
+| `fb` 仅 foreign 2.0.0.1：`pick_for cn/foreign/off`；`bind_for("alice",None)` 两次与 TTL；插入 2.0.0.2（延迟 60、last_ok 40）后 bob；bob 再 `Some("off")`；newbie `Some("off")`；carol `Some("foreign")`；scope=foreign dave；alice 绑定过期后重绑；mark_bad×5 两节点轮换 | cn/foreign 均回退 2.0.0.1，off None；alice→2.0.0.1，`until∈[t0+1800,t1+1800]`，重复同值；bob→2.0.0.2；bob 复用 2.0.0.2；newbie None；carol→2.0.0.1；dave→2.0.0.1；过期重绑→2.0.0.1；2.0.0.1 拉黑后→2.0.0.2；两节点均拉黑后 None |
+| `persist_seen` s1(5,"")/s2(0,"boom")；再 upsert s1(7,"err2") | source_health 2 行；s1 ts∈[pt0,pt1]、cnt 5、err ""；s2 err "boom"；upsert 后 s1 cnt7 err "err2"、仍 2 行 |
+| 重开 `fb.db`；旧库 `old.db` 无 country 列；`import.db` 导入 | 重开 2 条，10 字段一致，r2 fail_streak 5/foreign/US；old.db 自动加列 country=""、ok=2/fail=1、last_ok_ts=123、stats total1 alive1 cn1 countries [??:1]；import：缺文件 0；proxy.db 10 行导入 5 条，entries len 6（保留预插 7.7.7.7:9999 source "t"），1.2.3.4→http/cn/CN/250/base-100；5.6.7.8→socks5/foreign/US/500；9.9.9.9→socks5/unknown/""/0；8.8.8.8→socks4/foreign/JP/125；3.3.3.3→http/foreign/DE/63；排除 4.4.4.4/4.4.4.5/4.4.4.6；重开 import.db 保留 
+
+既有 2 个测试不改仍过；gw-runtime 191 → **194 passed**（proxy::tests:: 2 → 5）。
+
+#### 4.422.3 契约与逐字节等价范围
+
+- **生产代码零改动**：只在 `mod tests` 末尾（旧末 `}` L905）追加 §4.422 注释（L906）、辅助 `proxy_entry`（L910–934）与 3 个 `#[test]`（L936–1999），`proxy.rs` L1–905（生产代码 L1–865 与既有 2 个测试 L866–905）与 v0.2.318 / §4.421 发布态逐字节一致。
+- **只锁定既有行为**：新块不含 `\r`、以 `\n}\n` 结尾；原文件本身非 rustfmt-clean，仅把新块用 `#[cfg(test)] mod tests { … }` 临时包装为 `blk4422_chk2.rs` 跑 `rustfmt --edition 2021 --check` RC=0 后拼接回原末 `}` 前，前缀逐字节校验未动，整文件旧代码不重排。
+- **既有测试不重叠**：2 个既有测试只覆盖 `parse_hostport` 两行与拉黑不可用；新测试覆盖 17 源清单、地理 API、`host_of` 全分支、`parse_hostport` 私网/端口范围/IPv6/多冒号、ProxyEntry 序列化默认与 usable 边界、`stats` 排序与国家截断、`snapshot` 排序截断、`mark_ok`/`mark_bad` 退避与 `mark_geo`、`blacklist` hours=0/2、`blocked` 排序限流、`bindings`/`rebind`/`rebind_all`、`pick_for`/`bind_for` 的占用排除/回退/复用/scope、`persist_seen` upsert、SQLite 重开/旧库 ALTER 与 Python 库导入过滤。
+
+#### 4.422.4 与上游的差异 / 说明
+
+- **`bad_until == now` 仍可用**：`usable` 用 `bad_until <= now`，到期边界时刻可用；`fail_streak < 5` 硬阈值，第 5 次失败立即不可用，测试 1 与测试 2 固化。
+- **`mark_bad` 第 5 次跳变为 6 小时**：前 4 次仅 180 秒，第 5 次起 6 小时；第 6 次仍累加 `fail_streak`，测试 2 固化。
+- **`blacklist(hours=0)` 是解封**：清 `bad_until` 与 `fail_streak`；`hours>0` 时 `fail_streak` 取 `max(5)`，测试 2 固化。
+- **`bind_for` 已绑定即复用**：未过期绑定优先返回原节点，即使 `prefer_region=Some("off")` 也不重挑；只有绑定过期才重新调度，测试 3 固化（bob）。
+- **`pick_for` 占用排除与回退**：排除其他账号仍生效绑定的 host（按 host 比较，忽略端口）；自身绑定不排除自身；所有候选被占时回退 `pool.first()` 而不是 None；`pick_for` 未知 region 当 `all`，测试 3 固化。
+- **导入过滤与归一化**：`import_python_db` 过滤 `bad_until>now`、`confirmed_at` 超 30 天、`ok=0` 与已存在 key；`protocol=socks4/socks5` 保留 socks 前缀/https 之外未识别协议归 `http`；country CN→cn、US→foreign、两位代码大写且 `jp`→`JP`、空/未知→`unknown` 且国家 `""`；延迟秒×1000 取整，测试 3 固化。
+- **未移植**：无新增（本轮纯测试）。
+
+#### 4.422.5 新增测试（3 个，`mod tests` 末尾 L906–1999，末 `}` L2000）
+
+| 测试（L） | 覆盖 |
+|---|---|
+| `proxy_entry_sources_host_parsing_and_usable_edges`（L937–1075） | SOURCES 17 条顺序/唯一/https/单 cn、GEO_HTTPS_APIS、ProxyEntry 缺省 country 与往返、usable 边界、host_of 11 组、parse_hostport 20 组（私网/端口/IPv6/多冒号） |
+| `proxy_pool_stats_snapshot_mark_blacklist_and_binds_edges`（L1078–1388） | open 建嵌套库与 scope 校验、空池统计、21 条统计/国家 top12、snapshot 排序截断、mark_ok/mark_bad 退避/mark_geo、blacklist 0/2 小时、blocked 排序与 limit、bindings/rebind/rebind_all |
+| `proxy_pool_pick_bind_sqlite_reload_and_import_python_db_edges`（L1391–1999） | pick_for 各 region/占用排除/自身不排除/全占用回退、bind_for 复用/TTL/调度/拉黑轮换、persist_seen upsert、SQLite 重开、旧库 ALTER、import_python_db 过滤与归一化/持久化 |
+
+既有测试全部不改仍过；gw-runtime 191 → **194 passed**（proxy::tests:: 2 → 5）。
+
+#### 4.422.6 变更文件、门禁与提交
+
+- `crates/gw-runtime/src/proxy.rs`：§4.422 前 34697 B / 905 换行 / 0 CR blob `70f3b08ad374401bf90d1ef35382fb822f76eded` → **71720 B / 2000 换行（split 2001 末空串）/ 0 CR**，blob `6b08ffce53898e328b96ad35f394f05f652ccb4a`。
+- 改动：仅 `mod tests` 末尾（§4.422 注释 L906、辅助 `proxy_entry` L910–934、`#[test]` L936 / fn L937–1075 测试 1、`#[test]` L1077 / fn L1078–1388 测试 2、`#[test]` L1390 / fn L1391–1999 测试 3、末 `}` L2000）；生产代码 L1–865 与既有 2 个测试 L866–905 零改动。
+- 提交：`test(proxy): pin source/geo/host parsing, pool stats/mark/blacklist/binds, pick/bind and sqlite reload/import edges (§4.422)`，父 `f42823cb4eb504b00b8ccc390fcdf57df38e7dbf`（bump 0.2.318），commit `7317f3dbb8483e1551ef55dcee50eba668811525`，tree `76d2e1d6c95bae262669fa752cf5d73264c5da7c`。
+- 门禁（`CARGO_INCREMENTAL=0`）：新块 `rustfmt --edition 2021 --check` RC=0；`cargo test -p gw-runtime proxy::tests::` 6 passed（含过滤命中 local_proxy 1 个）；`cargo test -p gw-runtime` **194 passed** RC=0；`cargo check --workspace` RC=0；`cargo test --workspace` RC=0（各 crate 全过含 Doc-tests）；`cargo clippy -p gw-runtime --all-targets` RC=0（仅既有 19 条 warning，`proxy.rs` 唯一行是既有 L285）。
+
+#### 4.422.7 行号对照（`proxy.rs` §4.422 后：71720 B / 2000 换行 / 0 CR）
+
+- 生产（未动）：`SOURCES` L23；`ProxyEntry` L96、`impl` L119（`usable` L120）；`ProxyPool` L126、`impl` L137（`open` L138、`scope` L212、`set_scope` L216、`rebind_all` L229、`rebind` L237、`bindings` L242、`stats` L252、`snapshot` L303、`refresh` L313、`persist_seen` L381、`bind_for` L425、`pick_for` L458、`pick` L511、`mark_ok` L515、`mark_bad` L530、`blocked` L540、`blacklist` L557、`verify_all` L577、`mark_geo` L649、`import_python_db` L666）；`quick_get` L760；`GEO_HTTPS_APIS` L784；`probe_geo` L794；`host_of` L829；`parse_hostport` L841；`now_secs` L859。
+- 测试（未动）：`#[cfg(test)]` L866（`mod tests` L867），既有 2 个测试 L870–905。
+- 新增：**§4.422 注释 L906、辅助 `proxy_entry` L910–934、测试 1 L936–1075、测试 2 L1077–1388、测试 3 L1390–1999、末 `}` L2000**。
+
+#### 4.422.8 已知取舍与接续
+
+1. **纯测试、零生产改动**：3 个测试只锁既有行为，未改生产一行；测试侧只做断言修正（`let mut ins` 去 mut、`bind_for` 复用语义补 newbie 断言、导入 key 带 scheme 前缀），全部绿。
+2. **易误读行为被固化**：`usable` 到期边界含等号、`mark_bad` 第 5 次跳 6 小时、`blacklist(0)` 解封、`bind_for` 复用忽略 prefer_region、`pick_for` 全占用回退 `pool.first()`、导入按 scheme 前缀作 key 且 `socks4://` 保留、旧库自动 ALTER 加列。
+3. **上游巡查**：magpie pin `7eb2342` 的 proxy 池语义本轮无新增需移植项；未发现新上游行为。
+4. **接续候选**：(a) gw-runtime `sub_checkin.rs`/`subscriptions.rs`/`bun_host.rs`/`local_proxy.rs`/`cli_bridge.rs`；(b) gw-protocol `completions.rs` `ollama_images`/`ollama_content` 边角与 `gemini.rs` `stream_error_status`/`emit_text`/`emit_thought`；(c) gw-runtime `caps.rs`/`bodyhas.rs` 已做，可看 `proxy.rs` 剩余 `refresh`/`verify_all` 纯分支；(d) 巡查上游 yetone/magpie 新提交。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
