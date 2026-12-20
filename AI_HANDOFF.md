@@ -58068,6 +58068,98 @@ if let Some(desc) = d.get("description") {
 3. **上游巡查**：上游 yetone/magpie 的 CodeArts/Qoder 接入近期无新增规则；本轮未发现需要移植的新上游行为。
 4. **接续候选**：(a) gw-runtime `bun_host.rs`（11614 B/2 tests）、`local_proxy.rs`（17154 B/1 test）、`cli_bridge.rs`（4604 B/1 test）、`affinity.rs`（27527 B/8 tests）、`proxy.rs`（34697 B/2 tests）；(b) gw-protocol `completions.rs` `ollama_images`/`ollama_content` 边角、`gemini.rs` `stream_error_status`/`emit_text`/`emit_thought`；(c) 巡查上游 yetone/magpie 新提交。
 
+### 4.419 random_checkin.rs 三个纯测试：FNV/hhmm/排期窗口与词表、配置默认值与存储读写裁剪、record_outcome/should_skip_now/due_relay_sites 边角
+
+#### 4.419.1 本轮范围与依据
+
+`gw-runtime/src/random_checkin.rs`（改前 19948 B / 488 换行 / 0 CR，4 个既有 `#[test]`，blob `f71f1709029c8ccd081314f117fd030f16098d0b`；生产代码至 L410，`mod tests` 自 L413 起，既有 4 个测试至 L487，末 `}` L488）里是「确定性防风控随机签到调度」：FNV-1a 哈希、白/晚双窗口错峰排期、风控与凭证永久失败词表、配置默认值/落盘裁剪、以及 `record_outcome`/`should_skip_now`/`due_relay_sites`。既有 4 个测试只覆盖 6 账号排期的晚间槽确定性、3 条风控样例、几条永久失败文案与 `failed_recently` 的节流窗口，以下直接边角无任何单测调用：
+
+- **`fnv1a_64` / `hhmm_from_minutes` / `plan_today_minutes` / `plan_today_map`（L90–148）**：`fnv1a_64(&[])` 是偏移基址 `0xcbf29ce484222325`；**每多一个 part 前会先喂一个 0 字节**（`h ^= 0; h *= prime`），所以 `fnv1a_64(&["a","b"]) != fnv1a_64(&["ab"])` 且 `["a",""] != ["a"]`；`hhmm_from_minutes` 两位补零且不截断（`1440` 打印 `24:00`）；`n >= 5` 时按哈希序取最后 1 个进晚间窗 `[19:00, 22:30)`，白天窗 `[08:30, 18:00)` 相邻至少 5 分钟、越过 18:00 后 `510 + (m-1080) % 570` 回卷。`fnv1a_64(&["qoder","u1","2026-12-08"]) = 0xd3b247d61636bc67`、`relay/s1` 为 `0xe27a8a624744870b`；6 账号排期精确为 u5=1039, u4=1044, u3=1049, u6=1054, u2=1059, u1=1327；1 账号 u1=1057；4 账号无晚间槽 u4=790, u3=795, u2=990, u1=1057。
+- **`looks_like_risk_control` / `looks_like_permanent_auth_failure`（L150–180）**：风控词表含中文「风控/验证/异常/绑定的账户数量已达上限」和大小写不敏感 `risk/captcha/blocked/not able to authenticate/403/11128/cf_`；永久失败只认「登录态失效/会话已过期/鉴权失败/需重新登录/无可用凭证」5 个中文串。`429 too many requests` 两边都不算。
+- **配置默认值/Save（L44–82、L181–287）**：`RandomCheckinConfig::default()` 与 `{}` 反序列化一致（enabled/skip/apply=false，wb_travel/wb_lottery/wb_tasks/include_activities=true）；`RandomCheckinDayRecord` 的 `status/message/hhmm` 无 `#[serde(default)]` 所以 `{}` 反序列化报 `missing field`，而 `at`/`fail_kind` 默认空串且序列化时空串被跳过；`save` 默认空配置删除文件、`enabled=false` 但带 records 或 `apply_to_relay_sites=true` 仍落盘但 `is_enabled()` 保持 false、records 超过 7 天按日期键排序删最旧的、`get()` 在 enabled=false 时读盘/读内存分支；`open_lazy` 对损坏 JSON 另存 `random_checkin.corrupt.<ts>`。
+- **`record_outcome` / `should_skip_now` / `due_relay_sites`（L289–409）**：disabled 时 `record_outcome` 直接返回、`should_skip_now` 返回 None；`ok` 记录粘住不被后续失败覆盖；失败 `message` 截到 240 个**字符**；`failed` 且消息含永久失败文案时 `fail_kind="permanent_auth"`；`risk_skip` 只在 `skip_on_risk_control=true` 时跳过；`should_skip_now` 对已签/风控/永久失败/失败冷却给出不同中文前缀；`due_relay_sites` 在 `enforce_window=false` 时排除 ok/永久失败、按开关决定是否排除 risk_skip，未见过的站点保留；enforce_window 还要比较当前分钟与排期。
+
+本轮**只加 3 个纯测试**锁定这些既有边界（random_checkin.rs 生产代码一行不改）。
+
+#### 4.419.2 规则表
+
+**测试 1：`fnv1a_hhmm_plan_windows_and_detector_edges`（L492–626）**
+
+| 输入 | 结果 |
+|---|---|
+| `fnv1a_64(&[])` / `["a"]` / `["a","b"]` / `["",""]` / `["ab"]` / `["a",""]` / `["qoder","u1","2026-12-08"]` / `["relay","s1","2026-12-08"]` | 基址 / `0xaf63dc4c8601ec8c` / `0xe5d29919042666b2` / `0xaf63bd4c8601b7df`；`["ab"] != ["a","b"]`、`["a",""] != ["a"]`；`0xd3b247d61636bc67`；`0xe27a8a624744870b` |
+| `hhmm_from_minutes` 0/1/59/60/509/510/1080/1140/1350/1439/1440 | `00:00`/`00:01`/`00:59`/`01:00`/`08:29`/`08:30`/`18:00`/`19:00`/`22:30`/`23:59`/`24:00` |
+| `plan_today_minutes` 空 uids；6 账号 qoder 2026-12-08；`plan_today_map` | 空；精确 6 项 u5=1039…u1=1327（u5→17:19, u1→22:07）；同值 map |
+| 1 账号 u1；4 账号 `u1..u4`；窗口不变量（4 账号全白天；6 账号晚间 1 个 `< 22:30` 其余 `[510,1080)`） | 1057 / 790,795,990,1057；重算排期与换日期/换平台结果 |
+| `looks_like_risk_control` 11 正例（风险中文/英文大小写/403/11128/cf_ 等）+ 4 反例（空/network reset/429/invalid token） | 全真 / 全假 |
+| `looks_like_permanent_auth_failure` 5 正例 + 5 反例（含 `503 风控前置拦截`、429、500） | 全真 / 全假 |
+
+**测试 2：`default_config_serde_and_store_file_edges`（L628–776）**
+
+| 场景 | 输出与断言 |
+|---|---|
+| `default_true()`；`RandomCheckinConfig::default()`；`{}` 反序列化；部分字段 JSON | 默认值一致；4 个 wb/activity 开关为 true；部分字段覆盖其余仍默认 |
+| `RandomCheckinDayRecord` `{}` 反序列化；带 `at`/`fail_kind` 空串序列化再反序列化 | 报错（missing field `status`）；序列化结果不含 `"at"` 与 `fail_kind`，回读仍空 |
+| `open_lazy` 目录不存在 / enabled=true 文件 / enabled=false 带一条完整记录 `{status,message,hhmm}` 的文件 / `{}` 文件 | 全按文件内容；enabled=false 时 `is_enabled()` 为 false 但 `get()` 仍读出 records |
+| `save(default())`；`save(disabled+records)`；`save(9 天 records + enabled)`；`save(disabled + apply_to_relay_sites)` | 默认删文件；带记录落盘且 disabled；9 天裁到 7 天（删 12-01/12-02，留 12-03..12-09）；relay 标志也保留文件且 enabled=false |
+
+**测试 3：`record_outcome_should_skip_and_due_relay_sites_direct_edges`（L779–899）**
+
+| 场景 | 输出与断言 |
+|---|---|
+| disabled store：`record_outcome` / `should_skip_now` / `due_relay_sites` | 不写盘；should_skip None；due 全部 5 个 |
+| 启用后 `record_outcome` ok→风控失败 | ok 粘住不被覆盖；`should_skip_now` 以 `今日已签 (` 开头，记录 `at` 长 19、`hhmm` 长 5、`fail_kind` 空 |
+| 普通失败网络超时 → `failed_recently` 冷却；300 字中文消息 | 状态 failed/`fail_kind` 空，skip 以 `失败冷却中` 开头；message 截 240 字符 |
+| 401 登录态失效 → `permanent_auth`；`账号异常 风控` → `risk_skip`；关闭 `skip_on_risk_control` | skip 分别以 `凭证失效`/`今日已触发风控` 开头；关闭后 risk_skip 可放过，缺失账号 None |
+| 重复失败更新 message；relay 站点 ok/永久失败/risk_skip/failed/未见 | due 排除 s1/s2，s3 在开关关时保留、开时排除；window=false 时 s4/s5 保留；s4 变 ok 后排除 |
+
+既有 4 个测试不改仍过；gw-runtime 182 → **185 passed**（random_checkin::tests:: 4 → 7）。
+
+#### 4.419.3 契约与逐字节等价范围
+
+- **生产代码零改动**：只在 `mod tests` 末尾（旧末 `}` L488）追加 §4.419 注释（L490）+ 3 个 `#[test]`（L491–899），`random_checkin.rs` L1–488（生产代码 L1–410 与既有 4 个测试）与 v0.2.315 / §4.418 发布态逐字节一致。
+- **只锁定既有行为**：新块不含 `\r`、以 `\n}\n` 结尾；首跑暴露 4 处测试侧问题并只在测试侧修正——`open_lazy` 传 `&Path` 需要借用、`save(cfg)` 会 move 所以先 `clone()` 或从 `store.get()` 取、`RandomCheckinDayRecord` 出 JSON 必须带 `status/message/hhmm`、`skip_on_risk_control` 关闭/开启的两次 `save` 不能复用已 move 的 cfg；另把 3 处 `Default::default()` 后再逐字段赋值改成结构体更新写法消除测试自身 clippy `field_reassign_with_default`，未改生产一行。
+- **既有测试不重叠**：4 个既有测试未调 `fnv1a_64`/`hhmm_from_minutes`/`plan_today_minutes` 直接、未覆盖配置默认值/serde/save 裁剪、未调 `record_outcome`/`should_skip_now`/`due_relay_sites`。
+
+#### 4.419.4 与上游的差异 / 说明
+
+- **FNV-1a 多 part 分隔方式**：不是用分隔符拼接，而是在每个后续 part 前额外吸收一个 `0` 字节（`h ^= 0; h *= prime`）；空串 part 仍算一个 part，因此 `["a",""] != ["a"]`，而 `["",""]` 与单独两个 0 字节等价。测试 1 第 1 行固化。
+- **白天窗回卷公式**：`m >= 18:00` 时 `510 + (m - 1080) % 570`，不保证与前一账号仍差 5 分钟；`hhmm_from_minutes` 不做 `% 1440`。测试 1 第 2/3 行固化。
+- **`RandomCheckinDayRecord` 必填字段**：`status/message/hhmm` 无 `serde(default)`，缺任一字段整份配置解析失败并触发 `corrupt.<ts>` 副本；旧盘记录兼容只保证 `at`/`fail_kind`。测试 2 第 2/3 行固化。
+- **`get()` 在 disabled 且无文件时返回默认；disabled 但有文件时仍读盘**；`save` 在 `enabled=false` 且 `records` 非空或 `apply_to_relay_sites=true` 时落盘却保持 `enabled=false`（`data=None`，后续走读盘）。测试 2 第 4 行固化。
+- **管道窗口与 `enforce_window`**：`should_skip_now` 在 `enforce_window=true` 时对未到排期账号返回 `等待随机排期 HH:MM`；`due_relay_sites` 在 `enforce_window=true` 时未到点站点也排除且只对失败记录加 30 分钟冷却。测试 3 覆盖 `enforce_window=false` 分支。
+- **未移植**：无新增（本轮纯测试）。
+
+#### 4.419.5 新增测试（3 个，`mod tests` 末尾 L491–899，末 `}` L900）
+
+| 测试（L） | 覆盖 |
+|---|---|
+| `fnv1a_hhmm_plan_windows_and_detector_edges`（L491–626） | FNV 多 part/空串/固定向量、hhmm 边界、plan 空/1/4/6 账号精确排期与窗口不变量、风控 11 正 4 反与永久失败 5 正 5 反 |
+| `default_config_serde_and_store_file_edges`（L627–776） | default_true/Config 默认值与 `{}`/部分 JSON、DayRecord 必填与 at/fail_kind 跳过、open_lazy 4 种文件、save 删文件/带记录/9 天裁 7 天/relay 标志保留 |
+| `record_outcome_should_skip_and_due_relay_sites_direct_edges`（L778–899） | disabled 无操作、ok 粘住、失败冷却、240 字符截断、permanent_auth、risk_skip 开关、should_skip_now 前缀、due_relay_sites 5 站点与窗口关 |
+
+既有测试全部不改仍过；gw-runtime 182 → **185 passed**（random_checkin::tests:: 4 → 7）。
+
+#### 4.419.6 变更文件、门禁与提交
+
+- `crates/gw-runtime/src/random_checkin.rs`：§4.419 前 19948 B / 488 换行 / 0 CR blob `f71f1709029c8ccd081314f117fd030f16098d0b` → **35709 B / 900 换行（split 901 末空串）/ 0 CR**，blob `80fe455e5b2d40d342916e8d113c5cce56e7cbba`。
+- 改动：仅 `mod tests` 末尾（§4.419 注释 L490、`#[test]` L491 / fn L492–626 测试 1、`#[test]` L627 / fn L628–776 测试 2、`#[test]` L778 / fn L779–899 测试 3、末 `}` L900）；生产代码 L1–410 与既有 4 个测试至 L488 零改动（原文件整体不是 rustfmt-clean，保留原始字节，仅新块经 rustfmt 校验）。
+- 提交：`test(random_checkin): pin fnv1a/hhmm/plan windows, config/store edges and outcome/skip/due tests (§4.419)`，父 `d1adf4b33bd6625937220b8fdfa965d3d0d4b3c0`（bump 0.2.315），commit `aa47c989d952153e0714b42013d639ecbfed4640`，tree `004bc84d715cbd54962d54249ed0dd7c759b338e`。
+- 门禁（`CARGO_INCREMENTAL=0`）：新块 `rustfmt --edition 2021 --check` RC=0；`cargo test -p gw-runtime random_checkin::tests::` 7 passed；`cargo test -p gw-runtime` **185 passed** RC=0；`cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-api 99 / gw-cli 4 / gw-core 34 / relay_gateway 0 / gw-protocol 814 / gw-runtime 185 / Doc-tests 0）；`cargo clippy -p gw-runtime --all-targets` RC=0（只有既有 19 条 warning，无 `random_checkin.rs` 行）。
+
+#### 4.419.7 行号对照（`random_checkin.rs` §4.419 后：35709 B / 900 换行 / 0 CR）
+
+- 生产（未动）：常量 L17–26；`RandomCheckinDayRecord` L28–42；`default_true` L44；`RandomCheckinConfig` L48–67；`Default` L69–82；`fnv1a_64` L90；`hhmm_from_minutes` L105；`plan_today_minutes` L110；`plan_today_map` L143；`looks_like_risk_control` L150；`looks_like_permanent_auth_failure` L174；`failed_recently` L186；`RandomCheckinStore` L84、`open_lazy` L198、`is_enabled` L244、`get` L248、`save` L261、`record_outcome` L289、`should_skip_now` L333、`due_relay_sites` L375。
+- 测试（未动）：`#[cfg(test)]` L412，`mod tests` L413，既有 4 个测试 L416–487。
+- 新增：**§4.419 注释 L490、测试 1 L491–626、测试 2 L627–776、测试 3 L778–899、末 `}` L900**。
+
+#### 4.419.8 已知取舍与接续
+
+1. **纯测试、零生产改动**：3 个测试只锁既有行为，未改生产一行；4 处测试侧编译/语义问题与 3 处 clippy 警告都只修测试。
+2. **易误读行为被固化**：FNV 多 part 先吸收 0 字节；`hhmm_from_minutes(1440)="24:00"`；`RandomCheckinDayRecord` 必填 3 字段；disabled+records 不删文件但 `enabled` 保持 false；`ok` 记录粘住；message 截 240 字符；`skip_on_risk_control` 只影响 risk_skip 不影响 permanent_auth。日后若收紧实现需同步改这些测试。
+3. **上游巡查**：上游 TraeWorkAssistant / Magpie 的签到防风控规则本轮无新增需移植项；本轮未发现需要跟进的新上游行为。
+4. **接续候选**：(a) gw-runtime `trae_auth.rs` 纯助手（`build_pkce_challenge`/`build_trae_oauth_url`/`parse_query_params`/`extract_exchange_result`/`merge_tool_call`/`find_string_ci` 等多处 0 直接引用）；(b) `affinity.rs` 直接助手（`fnv`/`parse`/`entry_text`/`trim_forks`/`sub_of` 等）；(c) `proxy.rs` 纯助手（`host_of`/`scope`/移位/blacklist 等）；(d) gw-protocol `completions.rs` `ollama_images`/`ollama_content` 边角与 `gemini.rs` `stream_error_status`/`emit_text`/`emit_thought`；(e) 巡查上游 yetone/magpie 新提交。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
