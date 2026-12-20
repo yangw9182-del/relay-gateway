@@ -1301,4 +1301,929 @@ mod tests {
         // 转义引号不破坏状态机
         assert_eq!(count_sites(br#"{"s":"a\"b","base_url":"u"}"#), 1);
     }
+
+    // ---- §4.428：checkin.rs 三个纯测试直测 site_kind/Text/SiteState/CheckinState 序列化与 should_skip_site、StateStore 打开/汇总/apply/落盘护栏、分类器/count_sites/config 缓存与无网络早退路径 ----
+    fn ck_tmp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "gwck4428_{}_{}_{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn ck_res(name: &str, ok: bool, message: &str, ms: u64) -> (String, CheckinResult) {
+        (
+            name.to_string(),
+            CheckinResult {
+                name: name.to_string(),
+                ok,
+                message: message.to_string(),
+                kind: "newapi".into(),
+                ms,
+            },
+        )
+    }
+
+    #[test]
+    fn checkin_site_state_serde_and_should_skip_edges() {
+        assert_eq!(site_kind("newapi"), "newapi");
+        assert_eq!(site_kind(""), "newapi");
+        assert_eq!(site_kind("  NewAPI-JWT  "), "newapi-jwt");
+        assert_eq!(site_kind("XINGYA-CHECKIN"), "xingya-checkin");
+        assert_eq!(site_kind("newapi-jwt-extra"), "newapi");
+        assert_eq!(site_kind("newapi2"), "newapi");
+
+        let none = Text::default();
+        assert!(none.is_none());
+        assert_eq!(none.as_str(), "");
+        assert_eq!(serde_json::to_value(&none).unwrap(), Value::Null);
+        let some = Text(Some("x".into()));
+        assert!(!some.is_none());
+        assert_eq!(some.as_str(), "x");
+        assert_eq!(serde_json::to_value(&some).unwrap(), "x");
+        let mut set_me = Text::default();
+        set_me.set("v");
+        assert_eq!(set_me, Text(Some("v".into())));
+
+        let t: Text = serde_json::from_value(serde_json::json!("2026-12-20 08:00:00")).unwrap();
+        assert_eq!(t.as_str(), "2026-12-20 08:00:00");
+        let t: Text = serde_json::from_value(Value::Null).unwrap();
+        assert!(t.is_none());
+        let t: Text = serde_json::from_value(serde_json::json!(1795615137.9)).unwrap();
+        assert_eq!(t, Text(Some(epoch_text(1795615137.9))));
+        assert_eq!(t.as_str().len(), 19);
+        let t: Text = serde_json::from_value(serde_json::json!(1795615137u64)).unwrap();
+        assert_eq!(t, Text(Some(epoch_text(1795615137.0))));
+        let t: Text = serde_json::from_value(serde_json::json!(-5)).unwrap();
+        assert_eq!(t, Text(Some(epoch_text(-5.0))));
+        assert_eq!(t.as_str().len(), 19);
+        let t: Text = serde_json::from_value(serde_json::json!(1e30)).unwrap();
+        assert!(t.0.is_some());
+        assert_eq!(t.as_str(), "");
+        assert_eq!(epoch_text(0.0), epoch_text(0.9));
+        assert_eq!(epoch_text(0.9).len(), 19);
+        assert!(serde_json::from_value::<Text>(serde_json::json!(true)).is_err());
+
+        let cfg: CheckinConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(cfg.sites.is_empty());
+        let cfg: CheckinConfig = serde_json::from_value(serde_json::json!({
+            "sites": [
+                {"name": "s", "base_url": "https://x", "type": "newapi-jwt", "ts_checkin": true},
+                {}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(cfg.sites.len(), 2);
+        assert_eq!(cfg.sites[0].name, "s");
+        assert_eq!(cfg.sites[0].r#type, "newapi-jwt");
+        assert!(cfg.sites[0].ts_checkin);
+        assert!(!cfg.sites[1].ts_checkin);
+        assert!(!cfg.sites[1].gateway_skip);
+        assert!(cfg.sites[1].checkin_enabled.is_none());
+        let acc: SiteAccount = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(acc.username.is_empty());
+        assert!(acc.password.is_empty());
+        assert!(acc.user_id.is_none());
+        assert!(acc.header.is_none());
+        let acc: SiteAccount = serde_json::from_value(serde_json::json!({
+            "username": "u", "password": "p", "user_id": 7, "header": {"New-Api-User": "7"}
+        }))
+        .unwrap();
+        assert_eq!(acc.user_id.as_deref(), Some(&serde_json::json!(7)));
+        assert_eq!(acc.header.as_deref().unwrap()["New-Api-User"], "7");
+
+        let d = SiteState::default();
+        assert_eq!(
+            serde_json::to_value(&d).unwrap(),
+            serde_json::json!({"ok": false})
+        );
+        let mut full = SiteState {
+            last_run: Text(Some("2026-12-20 08:00:00".into())),
+            ok: true,
+            msg: "m".into(),
+            ms: 5,
+            day: Text(Some("2026-12-20".into())),
+            fail_day: Text(Some("2026-12-19".into())),
+            fail_n: 2,
+            today_in: 1.5,
+            bal_base: Some(1.0),
+            balance: Some(2.0),
+            cooldown_until: 100.0,
+            cred_day: Text(Some("2026-12-18".into())),
+            cred_n: 3,
+            trans_day: Text(Some("2026-12-17".into())),
+            hum_day: Text(Some("2026-12-16".into())),
+            session_mode: Some("cookie".into()),
+            accounts: vec![AccState {
+                name: "n".into(),
+                idx: Some(1),
+                ok: true,
+                day: "d".into(),
+                msg: "mm".into(),
+                balance: Some(3.5),
+                session_mode: Some("m".into()),
+            }],
+            ..SiteState::default()
+        };
+        full.empty = true;
+        let v = serde_json::to_value(&full).unwrap();
+        assert_eq!(v["last_run"], "2026-12-20 08:00:00");
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["msg"], "m");
+        assert_eq!(v["ms"], 5);
+        assert_eq!(v["day"], "2026-12-20");
+        assert_eq!(v["fail_day"], "2026-12-19");
+        assert_eq!(v["fail_n"], 2);
+        assert_eq!(v["today_in"], 1.5);
+        assert_eq!(v["bal_base"], 1.0);
+        assert_eq!(v["balance"], 2.0);
+        assert_eq!(v["cooldown_until"], 100.0);
+        assert_eq!(v["cred_day"], "2026-12-18");
+        assert_eq!(v["cred_n"], 3);
+        assert_eq!(v["trans_day"], "2026-12-17");
+        assert_eq!(v["hum_day"], "2026-12-16");
+        assert_eq!(v["session_mode"], "cookie");
+        assert_eq!(v["accounts"][0]["name"], "n");
+        assert_eq!(v["accounts"][0]["idx"], 1);
+        assert_eq!(v["accounts"][0]["balance"], 3.5);
+        assert!(v.get("empty").is_none());
+        let acc_default = serde_json::to_value(AccState::default()).unwrap();
+        assert_eq!(acc_default, serde_json::json!({"name": "", "ok": false}));
+
+        let empty_st: SiteState = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(empty_st.empty);
+        assert!(!empty_st.ok);
+        let unk: SiteState =
+            serde_json::from_value(serde_json::json!({"ok": true, "zzz": [1, 2, {"a": 3}]}))
+                .unwrap();
+        assert!(!unk.empty);
+        assert!(unk.ok);
+        assert_eq!(unk.msg, "");
+        let back: SiteState = serde_json::from_value(serde_json::json!({
+            "last_run": 1795615137.9,
+            "ok": true,
+            "msg": "hi",
+            "ms": 9,
+            "day": "2026-12-20",
+            "fail_day": "2026-12-19",
+            "fail_n": 4,
+            "today_in": 12.5,
+            "bal_base": 1.5,
+            "balance": 13.0,
+            "cooldown_until": 200.0,
+            "cred_day": "2026-12-18",
+            "cred_n": 2,
+            "trans_day": "2026-12-17",
+            "hum_day": "2026-12-16",
+            "session_mode": "token",
+            "accounts": [{"name": "n", "idx": 2, "ok": true, "day": "d", "msg": "x", "balance": 1.0, "session_mode": "s"}]
+        }))
+        .unwrap();
+        assert!(!back.empty);
+        assert_eq!(back.last_run, Text(Some(epoch_text(1795615137.9))));
+        assert_eq!(back.msg, "hi");
+        assert_eq!(back.ms, 9);
+        assert_eq!(back.fail_n, 4);
+        assert_eq!(back.today_in, 12.5);
+        assert_eq!(back.bal_base, Some(1.5));
+        assert_eq!(back.balance, Some(13.0));
+        assert_eq!(back.cooldown_until, 200.0);
+        assert_eq!(back.cred_n, 2);
+        assert_eq!(back.session_mode.as_deref(), Some("token"));
+        assert_eq!(back.accounts.len(), 1);
+        assert_eq!(back.accounts[0].idx, Some(2));
+        assert!(serde_json::from_value::<SiteState>(serde_json::json!([])).is_err());
+        assert!(serde_json::from_value::<SiteState>(serde_json::json!("x")).is_err());
+        assert!(serde_json::from_value::<SiteState>(Value::Null).is_err());
+
+        let mut done = SiteState {
+            ok: true,
+            day: Text(Some("2026-12-20".into())),
+            ..SiteState::default()
+        };
+        assert!(done.done_on("2026-12-20"));
+        assert!(!done.done_on("2026-12-21"));
+        done.ok = false;
+        assert!(!done.done_on("2026-12-20"));
+        let mut cool = SiteState {
+            cooldown_until: 100.9,
+            ..SiteState::default()
+        };
+        assert_eq!(cool.cool_left(100), 0);
+        assert_eq!(cool.cool_left(50), 50);
+        assert_eq!(cool.cool_left(0), 100);
+        cool.cooldown_until = -5.0;
+        assert_eq!(cool.cool_left(0), 0);
+
+        let mut state = CheckinState::default();
+        assert_eq!(state.total(), 0);
+        assert_eq!(
+            serde_json::to_value(&state).unwrap(),
+            serde_json::json!({"sites": {}})
+        );
+        assert!(!should_skip_site(&state, "missing", 0, "2026-12-20"));
+        state.sites.insert(
+            "cool".into(),
+            SiteState {
+                cooldown_until: 500.0,
+                ..SiteState::default()
+            },
+        );
+        assert!(should_skip_site(&state, "cool", 499, "2026-12-20"));
+        assert!(!should_skip_site(&state, "cool", 500, "2026-12-20"));
+        state.sites.insert(
+            "done".into(),
+            SiteState {
+                ok: true,
+                day: Text(Some("2026-12-20".into())),
+                ..SiteState::default()
+            },
+        );
+        assert!(should_skip_site(&state, "done", 999, "2026-12-20"));
+        assert!(!should_skip_site(&state, "done", 999, "2026-12-21"));
+        state.sites.insert(
+            "cred".into(),
+            SiteState {
+                cred_n: 3,
+                msg: "登录失败".into(),
+                ..SiteState::default()
+            },
+        );
+        assert!(should_skip_site(&state, "cred", 0, "2026-12-20"));
+        state.sites.insert(
+            "cred2".into(),
+            SiteState {
+                cred_n: 2,
+                msg: "登录失败".into(),
+                ..SiteState::default()
+            },
+        );
+        assert!(!should_skip_site(&state, "cred2", 0, "2026-12-20"));
+        state.sites.insert(
+            "fails".into(),
+            SiteState {
+                last_run: Text(Some("2026-12-20 09:00:00".into())),
+                fail_n: 3,
+                ..SiteState::default()
+            },
+        );
+        assert!(should_skip_site(&state, "fails", 0, "2026-12-20"));
+        assert!(!should_skip_site(&state, "fails", 0, "2026-12-21"));
+        state.sites.insert(
+            "fails2".into(),
+            SiteState {
+                last_run: Text(Some("2026-12-20 09:00:00".into())),
+                fail_n: 2,
+                ..SiteState::default()
+            },
+        );
+        assert!(!should_skip_site(&state, "fails2", 0, "2026-12-20"));
+        state.sites.insert(
+            "nodate".into(),
+            SiteState {
+                fail_n: 9,
+                ..SiteState::default()
+            },
+        );
+        assert!(!should_skip_site(&state, "nodate", 0, "2026-12-20"));
+        state.sites.insert(
+            "hopeless".into(),
+            SiteState {
+                msg: "签到功能未启用".into(),
+                ..SiteState::default()
+            },
+        );
+        assert!(should_skip_site(&state, "hopeless", 0, "2026-12-20"));
+        state.sites.insert(
+            "404".into(),
+            SiteState {
+                msg: "HTTP 404 Not Found".into(),
+                ..SiteState::default()
+            },
+        );
+        assert!(should_skip_site(&state, "404", 0, "2026-12-20"));
+        state.sites.insert(
+            "normal".into(),
+            SiteState {
+                msg: "网络抖动".into(),
+                ..SiteState::default()
+            },
+        );
+        assert!(!should_skip_site(&state, "normal", 0, "2026-12-20"));
+        assert!(state.total() >= 10);
+
+        let mut order = CheckinState::default();
+        order.sites.insert(
+            "z".into(),
+            SiteState {
+                ok: true,
+                day: Text(Some("d".into())),
+                ..SiteState::default()
+            },
+        );
+        order.empty.insert("a".into());
+        assert_eq!(
+            serde_json::to_string(&order).unwrap(),
+            r#"{"sites":{"z":{"ok":true,"day":"d"},"a":{}}}"#
+        );
+        let mut dup = CheckinState::default();
+        dup.sites.insert("same".into(), SiteState::default());
+        dup.empty.insert("same".into());
+        assert_eq!(dup.total(), 2);
+        assert_eq!(
+            serde_json::to_string(&dup)
+                .unwrap()
+                .matches("\"same\"")
+                .count(),
+            2
+        );
+        let parsed: CheckinState = serde_json::from_value(serde_json::json!({
+            "sites": {"a": {}, "b": {"ok": true}, "c": {"msg": "hi", "extra": 123}},
+            "other": 1
+        }))
+        .unwrap();
+        assert_eq!(parsed.total(), 3);
+        assert!(parsed.empty.contains("a"));
+        assert!(!parsed.sites.contains_key("a"));
+        assert!(parsed.sites["b"].ok);
+        assert!(!parsed.sites["b"].empty);
+        assert_eq!(parsed.sites["c"].msg, "hi");
+        let parsed: CheckinState = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(parsed.total(), 0);
+        let parsed: CheckinState =
+            serde_json::from_value(serde_json::json!({"sites": {}})).unwrap();
+        assert_eq!(parsed.total(), 0);
+        assert!(serde_json::from_value::<CheckinState>(serde_json::json!({"sites": []})).is_err());
+    }
+
+    #[test]
+    fn statestore_open_apply_summary_and_guard_edges() {
+        let dir = ck_tmp("open");
+        let missing = dir.join("missing.json");
+        let store = StateStore::open(&missing);
+        assert_eq!(store.count(), 0);
+        assert!(store.get("a").is_none());
+        assert_eq!(store.snapshot().total(), 0);
+        assert_eq!(store.all().total(), 0);
+        let empty_sum = store.summary();
+        assert_eq!(empty_sum.ok_today, 0);
+        assert_eq!(empty_sum.failing, 0);
+        assert_eq!(empty_sum.today_in, 0.0);
+        assert_eq!(empty_sum.ran_today, 0);
+        assert_eq!(store.degraded.load(Ordering::Relaxed), 0);
+        assert!(!store.should_skip("a", 0, "2026-12-20"));
+
+        let bom_path = dir.join("bom.json");
+        let state_json = serde_json::json!({
+            "sites": {
+                "a": {},
+                "b": {"ok": true, "day": "2026-12-20", "msg": "m"},
+                "c": {"ok": false, "fail_n": 3}
+            }
+        });
+        let mut raw = vec![0xEF, 0xBB, 0xBF];
+        raw.extend_from_slice(state_json.to_string().as_bytes());
+        std::fs::write(&bom_path, raw).unwrap();
+        let store = StateStore::open(&bom_path);
+        assert_eq!(store.count(), 3);
+        assert!(store.snapshot().empty.contains("a"));
+        let b = store.get("b").unwrap();
+        assert!(b.ok);
+        assert_eq!(b.day.as_str(), "2026-12-20");
+        assert_eq!(b.msg, "m");
+        assert!(store.get("a").is_none());
+        assert!(store.should_skip("b", 0, "2026-12-20"));
+        let snap1 = store.snapshot();
+        let snap2 = store.all();
+        assert!(Arc::ptr_eq(&snap1, &snap2));
+
+        let bad_dir = ck_tmp("corrupt");
+        let bad_path = bad_dir.join("state.json");
+        std::fs::write(&bad_path, "{not-json").unwrap();
+        let bad = StateStore::open(&bad_path);
+        assert_eq!(bad.count(), 0);
+        assert!(!bad_path.exists());
+        let names: Vec<String> = std::fs::read_dir(&bad_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(names.iter().any(|n| n.starts_with("state.corrupt.")));
+        assert_eq!(names.len(), 1);
+
+        let today = today_str();
+        let mut st = CheckinState::default();
+        st.sites.insert(
+            "a".into(),
+            SiteState {
+                ok: true,
+                day: Text(Some(today.clone())),
+                today_in: 0.1,
+                ..SiteState::default()
+            },
+        );
+        st.sites.insert(
+            "b".into(),
+            SiteState {
+                ok: true,
+                day: Text(Some(today.clone())),
+                today_in: 0.2,
+                ..SiteState::default()
+            },
+        );
+        st.sites.insert(
+            "c".into(),
+            SiteState {
+                ok: false,
+                day: Text(Some(today.clone())),
+                fail_day: Text(Some(today.clone())),
+                fail_n: 3,
+                today_in: 5.0,
+                ..SiteState::default()
+            },
+        );
+        st.sites.insert(
+            "d".into(),
+            SiteState {
+                ok: false,
+                day: Text(Some(today.clone())),
+                fail_day: Text(Some(today.clone())),
+                fail_n: 2,
+                ..SiteState::default()
+            },
+        );
+        st.sites.insert(
+            "e".into(),
+            SiteState {
+                ok: false,
+                day: Text(Some("1999-01-01".into())),
+                fail_day: Text(Some(today.clone())),
+                fail_n: 4,
+                today_in: 99.0,
+                ..SiteState::default()
+            },
+        );
+        st.empty.insert("hollow".into());
+        let sum_path = dir.join("sum.json");
+        let sum_store = StateStore::open(&sum_path);
+        *sum_store.state.lock() = Arc::new(st);
+        let sum = sum_store.summary();
+        assert_eq!(sum.ran_today, 4);
+        assert_eq!(sum.ok_today, 2);
+        assert_eq!(sum.failing, 2);
+        assert_eq!(sum.today_in, 5.3);
+        *sum_store.summary.lock() = Some((
+            now_secs(),
+            TodaySummary {
+                ok_today: 99,
+                failing: 7,
+                today_in: 1.0,
+                ran_today: 8,
+            },
+        ));
+        let cached = sum_store.summary();
+        assert_eq!(cached.ok_today, 99);
+        assert_eq!(cached.failing, 7);
+        *sum_store.summary.lock() = Some((
+            now_secs().saturating_sub(10),
+            TodaySummary {
+                ok_today: 98,
+                failing: 6,
+                today_in: 2.0,
+                ran_today: 5,
+            },
+        ));
+        let fresh = sum_store.summary();
+        assert_eq!(fresh.ok_today, 2);
+        assert_eq!(fresh.failing, 2);
+        assert_eq!(fresh.today_in, 5.3);
+
+        let apply_path = dir.join("apply.json");
+        let ap = StateStore::open(&apply_path);
+        *ap.state.lock() = Arc::new({
+            let mut s0 = CheckinState::default();
+            s0.empty.insert("hollow".into());
+            s0
+        });
+        let t0 = now_secs();
+        let res = vec![
+            ck_res("hollow", true, "签到成功，入账+12.34", 11),
+            ck_res("p2", false, "Too Many Requests", 22),
+            ck_res("p3", false, "请完成人机验证", 33),
+            ck_res("p4", false, "上游异常", 44),
+            ck_res("p5", false, "登录失败", 55),
+            ck_res("p6", true, "什么都没给", 66),
+        ];
+        ap.apply(&res).unwrap();
+        let t1 = now_secs();
+        let snap = ap.snapshot();
+        assert!(!snap.empty.contains("hollow"));
+        let h = snap.sites.get("hollow").unwrap();
+        assert!(h.ok);
+        assert_eq!(h.ms, 11);
+        assert_eq!(h.last_run.as_str().len(), 19);
+        assert_eq!(h.day.as_str(), today.as_str());
+        assert_eq!(h.today_in, 12.34);
+        assert_eq!(h.fail_n, 0);
+        assert_eq!(h.cred_n, 0);
+        assert_eq!(h.cooldown_until, 0.0);
+        assert!(h.hum_day.is_none());
+        assert_eq!(h.fail_day.as_str(), today.as_str());
+        let p2 = snap.sites.get("p2").unwrap();
+        assert!(!p2.ok);
+        assert_eq!(p2.fail_n, 1);
+        assert_eq!(p2.trans_day.as_str(), today.as_str());
+        assert_eq!(p2.cred_n, 0);
+        assert!(p2.cooldown_until >= (t0 + 1800) as f64);
+        assert!(p2.cooldown_until <= (t1 + 1800) as f64);
+        let p3 = snap.sites.get("p3").unwrap();
+        assert_eq!(p3.hum_day.as_str(), today.as_str());
+        assert_eq!(p3.cred_n, 0);
+        assert!(p3.trans_day.is_none());
+        assert!(p3.cooldown_until >= (t0 + 21600) as f64);
+        assert!(p3.cooldown_until <= (t1 + 21600) as f64);
+        let p4 = snap.sites.get("p4").unwrap();
+        assert_eq!(p4.cred_day.as_str(), today.as_str());
+        assert_eq!(p4.cred_n, 0);
+        assert!(p4.trans_day.is_none());
+        assert!(p4.cooldown_until >= (t0 + 21600) as f64);
+        let p5 = snap.sites.get("p5").unwrap();
+        assert_eq!(p5.trans_day.as_str(), today.as_str());
+        assert_eq!(p5.cred_n, 0);
+        assert!(p5.cooldown_until <= (t1 + 1800) as f64);
+        let p6 = snap.sites.get("p6").unwrap();
+        assert!(p6.ok);
+        assert_eq!(p6.today_in, 0.0);
+        assert!(apply_path.exists());
+        let on_disk = std::fs::read_to_string(&apply_path).unwrap();
+        assert!(on_disk.contains("\n  \"sites\""));
+
+        ap.apply(&[ck_res("p5", false, "登录失败", 1)]).unwrap();
+        assert_eq!(ap.snapshot().sites["p5"].fail_n, 2);
+        ap.apply(&[ck_res("p3", true, "入账+1", 2)]).unwrap();
+        let p3b = ap.snapshot();
+        let p3 = p3b.sites.get("p3").unwrap();
+        assert!(p3.ok);
+        assert_eq!(p3.fail_n, 0);
+        assert!(p3.hum_day.is_none());
+        assert_eq!(p3.today_in, 1.0);
+        ap.apply(&[ck_res("p3", true, "入账+0.5", 3)]).unwrap();
+        assert_eq!(ap.snapshot().sites["p3"].today_in, 1.0);
+
+        let cross_dir = ck_tmp("cross");
+        let cross_path = cross_dir.join("state.json");
+        let mut cross_st = CheckinState::default();
+        cross_st.sites.insert(
+            "x".into(),
+            SiteState {
+                ok: false,
+                day: Text(Some("1999-01-01".into())),
+                today_in: 77.0,
+                balance: Some(12.5),
+                ..SiteState::default()
+            },
+        );
+        std::fs::write(&cross_path, serde_json::to_vec(&cross_st).unwrap()).unwrap();
+        let cross = StateStore::open(&cross_path);
+        cross
+            .apply(&[ck_res("x", true, "签到成功，入账+3", 1)])
+            .unwrap();
+        let cx = cross.get("x").unwrap();
+        assert_eq!(cx.day.as_str(), today.as_str());
+        assert_eq!(cx.today_in, 3.0);
+        assert_eq!(cx.bal_base, Some(12.5));
+        assert!(!cx.empty);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&bad_dir);
+
+        let g_dir = ck_tmp("guard");
+        let gp = g_dir.join("state.json");
+        let mut big = CheckinState::default();
+        for i in 0..201 {
+            big.empty.insert(format!("s{i}"));
+        }
+        std::fs::write(&gp, serde_json::to_vec(&big).unwrap()).unwrap();
+        let gs = StateStore::open(&gp);
+        assert_eq!(gs.count(), 201);
+        let mut n120 = CheckinState::default();
+        for i in 0..120 {
+            n120.empty.insert(format!("n{i}"));
+        }
+        *gs.state.lock() = Arc::new(n120);
+        let err = gs.save().unwrap_err().to_string();
+        assert!(err.contains("拒绝写入签到状态"), "{err}");
+        assert!(err.contains("旧 201 站 → 新 120 站"), "{err}");
+        assert!(gs.degraded.load(Ordering::Relaxed) > 0);
+        let gnames: Vec<String> = std::fs::read_dir(&g_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(gnames.iter().any(|n| n.starts_with("state.rejected.")));
+        assert!(gnames.iter().any(|n| n.starts_with("state.new.")));
+        let kept: CheckinState = serde_json::from_slice(&std::fs::read(&gp).unwrap()).unwrap();
+        assert_eq!(kept.total(), 201);
+        let mut n121 = CheckinState::default();
+        for i in 0..121 {
+            n121.empty.insert(format!("m{i}"));
+        }
+        *gs.state.lock() = Arc::new(n121);
+        gs.degraded.store(0, Ordering::Relaxed);
+        gs.save().unwrap();
+        let saved: CheckinState = serde_json::from_slice(&std::fs::read(&gp).unwrap()).unwrap();
+        assert_eq!(saved.total(), 121);
+        assert_eq!(gs.degraded.load(Ordering::Relaxed), 0);
+
+        let h_dir = ck_tmp("old200");
+        let hp = h_dir.join("state.json");
+        let mut old200 = CheckinState::default();
+        for i in 0..200 {
+            old200.empty.insert(format!("o{i}"));
+        }
+        std::fs::write(&hp, serde_json::to_vec(&old200).unwrap()).unwrap();
+        let hs = StateStore::open(&hp);
+        let mut tiny = CheckinState::default();
+        tiny.empty.insert("only".into());
+        *hs.state.lock() = Arc::new(tiny);
+        hs.save().unwrap();
+        let saved200: CheckinState = serde_json::from_slice(&std::fs::read(&hp).unwrap()).unwrap();
+        assert_eq!(saved200.total(), 1);
+
+        let c_dir = ck_tmp("badold");
+        let cp = c_dir.join("state.json");
+        let mut small = CheckinState::default();
+        small.sites.insert("a".into(), SiteState::default());
+        std::fs::write(&cp, serde_json::to_vec(&small).unwrap()).unwrap();
+        let cs = StateStore::open(&cp);
+        let junk = "x".repeat(1100);
+        std::fs::write(&cp, &junk).unwrap();
+        cs.save().unwrap();
+        let cnames: Vec<String> = std::fs::read_dir(&c_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        let backup = cnames
+            .iter()
+            .find(|n| n.starts_with("state.corrupt."))
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(c_dir.join(backup)).unwrap(), junk);
+        let now_state: CheckinState = serde_json::from_slice(&std::fs::read(&cp).unwrap()).unwrap();
+        assert_eq!(now_state.total(), 1);
+        let _ = std::fs::remove_dir_all(&g_dir);
+        let _ = std::fs::remove_dir_all(&h_dir);
+        let _ = std::fs::remove_dir_all(&c_dir);
+    }
+
+    #[tokio::test]
+    async fn checkin_helpers_config_cache_and_pure_async_edges() {
+        assert_eq!(header_name(Some(&serde_json::json!("  X-Key  "))), "X-Key");
+        assert_eq!(header_name(Some(&serde_json::json!("   "))), "New-Api-User");
+        assert_eq!(
+            header_name(Some(&serde_json::json!(["", "  Arr-Key  ", "Other"]))),
+            "Arr-Key"
+        );
+        assert_eq!(
+            header_name(Some(&serde_json::json!([1, true, null]))),
+            "New-Api-User"
+        );
+        assert_eq!(header_name(Some(&serde_json::json!([]))), "New-Api-User");
+        assert_eq!(
+            header_name(Some(&serde_json::json!({"  ": "", " Map-Key ": "v"}))),
+            "Map-Key"
+        );
+        assert_eq!(header_name(Some(&serde_json::json!(7))), "New-Api-User");
+        assert_eq!(header_name(Some(&Value::Bool(true))), "New-Api-User");
+        assert_eq!(header_name(Some(&Value::Null)), "New-Api-User");
+        assert_eq!(
+            header_literal(Some(&serde_json::json!({"a": 1, "b": "  vv  "}))).as_deref(),
+            Some("vv")
+        );
+        assert_eq!(
+            header_literal(Some(&serde_json::json!({"a": "", "b": "vv"}))),
+            None
+        );
+        assert_eq!(header_literal(Some(&serde_json::json!(["x"]))), None);
+        assert_eq!(header_literal(Some(&serde_json::json!("x"))), None);
+        assert_eq!(header_literal(None), None);
+        assert_eq!(
+            account_uid(Some(&serde_json::json!(" 7 "))).as_deref(),
+            Some("7")
+        );
+        assert_eq!(
+            account_uid(Some(&serde_json::json!(1.5))).as_deref(),
+            Some("1.5")
+        );
+        assert_eq!(account_uid(Some(&serde_json::json!(true))), None);
+        assert_eq!(account_uid(Some(&serde_json::json!({"a": 1}))), None);
+
+        assert_eq!(count_sites(b""), 0);
+        assert_eq!(count_sites(br#"{"base_url" : "x"}"#), 1);
+        assert_eq!(count_sites(br#"{"base_url""#), 0);
+        assert_eq!(count_sites(br#"{"base_url"}"#), 0);
+        assert_eq!(count_sites(b"{\"base_url\"\t\r\n:\"x\"}"), 1);
+        assert_eq!(count_sites(br#"{"s":"a\\","base_url":"u"}"#), 1);
+        assert_eq!(count_sites(br#"{"xbase_url":"u"}"#), 0);
+        assert_eq!(count_sites(br#"{"base_url2":"u"}"#), 0);
+        assert_eq!(count_sites(br#"{"s":"\"base_url\": 1"}"#), 0);
+        assert_eq!(count_sites(br#"[{"base_url":"a"},{"base_url":"b"}]"#), 2);
+
+        assert!(is_transient("AUTH_SESSION_LIMIT"));
+        assert!(is_transient("Too Many Requests"));
+        assert!(is_transient("HTTP 429"));
+        assert!(is_transient("网络错误"));
+        assert!(is_transient("稍后重试"));
+        assert!(is_transient("登录失败"));
+        assert!(!is_transient("too many"));
+        assert!(!is_transient("正常结果"));
+        assert!(!is_transient(""));
+        assert!(is_captcha("Turnstile 需要验证"));
+        assert!(is_captcha("JUST A MOMENT"));
+        assert!(is_captcha("滑块验证"));
+        assert!(is_captcha("CAPTCHA required"));
+        assert!(is_captcha("验证码无效"));
+        assert!(is_captcha("请完成人机验证"));
+        assert!(!is_captcha("签到成功"));
+        assert!(is_hopeless("HTTP 404 Not Found"));
+        assert!(is_hopeless("站点停服"));
+        assert!(is_hopeless("活动已暂停"));
+        assert!(is_hopeless("pw:WAF 拦截"));
+        assert!(is_hopeless("not_found"));
+        assert!(!is_hopeless("NOT_FOUND"));
+        assert!(!is_hopeless("登录失败"));
+
+        assert_eq!(parse_reward("签到成功，入账+500000"), 500000.0);
+        assert_eq!(parse_reward("入账 + 12.5"), 12.5);
+        assert_eq!(parse_reward("入账+1 和 入账+2"), 3.0);
+        assert_eq!(parse_reward("入账+.5"), 0.5);
+        assert_eq!(parse_reward("奖励 +1.5"), 0.0);
+        assert_eq!(parse_reward("入账+abc"), 0.0);
+        assert_eq!(parse_reward("入账123 元"), 123.0);
+        assert_eq!(parse_reward(""), 0.0);
+
+        let dir = ck_tmp("runner");
+        let http = Arc::new(crate::upstream::HttpPool::new().unwrap());
+        let missing_cfg = dir.join("none.json");
+        assert_eq!(file_mtime(&missing_cfg), 0);
+        let empty_runner = Checkiner::new(missing_cfg.clone(), http.clone());
+        assert!(!empty_runner.running.load(Ordering::Relaxed));
+        assert_eq!(empty_runner.site_count(), 0);
+        assert!(empty_runner.load_config().is_err());
+        empty_runner.tick_idle();
+
+        let cfg_path = dir.join("checkin_config.json");
+        let raw = "\u{feff}{\"sites\":[{\"name\":\"a\",\"base_url\":\"https://a\",\"type\":\"newapi-jwt\"},{\"name\":\"b\",\"base_url\":\"https://b\"}]}";
+        std::fs::write(&cfg_path, raw).unwrap();
+        assert!(file_mtime(&cfg_path) > 1_000_000_000);
+        let runner = Checkiner::new(cfg_path.clone(), http.clone());
+        assert_eq!(runner.site_count(), 2);
+        assert_eq!(runner.site_count(), 2);
+        let cfg1 = runner.load_config().unwrap();
+        let cfg2 = runner.load_config().unwrap();
+        assert!(Arc::ptr_eq(&cfg1, &cfg2));
+        assert_eq!(cfg1.sites.len(), 2);
+        assert_eq!(cfg1.sites[0].name, "a");
+        assert_eq!(cfg1.sites[0].r#type, "newapi-jwt");
+        assert_eq!(cfg1.sites[1].base_url, "https://b");
+        assert_eq!(cfg1.sites[1].r#type, "");
+        let mtime = file_mtime(&cfg_path);
+        assert!(matches!(*runner.cache.lock(), Some((at, _, _)) if at == mtime));
+        let stale_used = now_secs().saturating_sub(CONFIG_IDLE_RELEASE + 1);
+        *runner.cache.lock() = Some((mtime, stale_used, cfg1.clone()));
+        runner.tick_idle();
+        assert!(runner.cache.lock().is_none());
+        let cfg3 = runner.load_config().unwrap();
+        *runner.cache.lock() = Some((mtime, stale_used, cfg3));
+        assert_eq!(runner.site_count(), 2);
+        assert!(runner.cache.lock().is_none());
+        let recent_used = now_secs();
+        let cfg4 = runner.load_config().unwrap();
+        *runner.cache.lock() = Some((mtime, recent_used, cfg4));
+        runner.tick_idle();
+        assert!(runner.cache.lock().is_some());
+        assert_eq!(runner.count.lock().map(|(_, n)| n), Some(2));
+
+        let bad_cfg = dir.join("bad.json");
+        std::fs::write(&bad_cfg, "not-json").unwrap();
+        let bad_runner = Checkiner::new(bad_cfg, http.clone());
+        assert!(bad_runner.load_config().is_err());
+        assert_eq!(bad_runner.site_count(), 0);
+
+        let sites = vec![
+            CheckinSite {
+                name: "a".into(),
+                base_url: "https://a".into(),
+                r#type: "NewAPI-JWT".into(),
+                ..CheckinSite::default()
+            },
+            CheckinSite {
+                name: "b".into(),
+                base_url: "https://b".into(),
+                r#type: "xingya-checkin".into(),
+                ..CheckinSite::default()
+            },
+            CheckinSite {
+                name: "c".into(),
+                base_url: "https://c".into(),
+                ..CheckinSite::default()
+            },
+        ];
+        let dry = runner.run(&sites, true, 0).await;
+        assert_eq!(dry.len(), 3);
+        assert_eq!(dry[0].0, "a");
+        assert_eq!(dry[0].1.name, "a");
+        assert!(!dry[0].1.ok);
+        assert_eq!(dry[0].1.message, "dry-run：未发请求");
+        assert_eq!(dry[0].1.kind, "newapi-jwt");
+        assert_eq!(dry[0].1.ms, 0);
+        assert_eq!(dry[1].1.kind, "xingya-checkin");
+        assert_eq!(dry[2].1.kind, "newapi");
+        assert!(runner.run(&[], false, 4).await.is_empty());
+        assert!(runner.run(&[], true, 4).await.is_empty());
+
+        let pool = crate::upstream::HttpPool::new().unwrap();
+        let r0 = do_checkin(
+            &pool,
+            &CheckinSite {
+                name: "s0".into(),
+                base_url: "   ".into(),
+                r#type: "newapi-jwt".into(),
+                ..CheckinSite::default()
+            },
+        )
+        .await;
+        assert_eq!(r0.name, "s0");
+        assert!(!r0.ok);
+        assert_eq!(r0.message, "缺少 base_url");
+        assert_eq!(r0.kind, "newapi-jwt");
+        assert_eq!(r0.ms, 0);
+        let r1 = do_checkin(
+            &pool,
+            &CheckinSite {
+                name: "s1".into(),
+                base_url: "https://x.example/".into(),
+                account: "  ".into(),
+                ..CheckinSite::default()
+            },
+        )
+        .await;
+        assert!(!r1.ok);
+        assert_eq!(r1.message, "缺少访问令牌（account 为空）");
+        assert_eq!(r1.kind, "newapi");
+        let r2 = do_checkin(
+            &pool,
+            &CheckinSite {
+                name: "s2".into(),
+                base_url: "https://x.example".into(),
+                r#type: "newapi-jwt".into(),
+                ..CheckinSite::default()
+            },
+        )
+        .await;
+        assert!(!r2.ok);
+        assert_eq!(r2.message, "该站未配置账号");
+        assert_eq!(r2.kind, "newapi-jwt");
+        let r3 = do_checkin(
+            &pool,
+            &CheckinSite {
+                name: "s3".into(),
+                base_url: "https://x.example".into(),
+                r#type: "newapi-jwt".into(),
+                accounts: vec![SiteAccount {
+                    username: "   ".into(),
+                    password: "p".into(),
+                    ..SiteAccount::default()
+                }],
+                ..CheckinSite::default()
+            },
+        )
+        .await;
+        assert!(!r3.ok);
+        assert_eq!(r3.message, "该站账号或密码为空");
+        let r4 = do_checkin(
+            &pool,
+            &CheckinSite {
+                name: "s4".into(),
+                base_url: "https://x.example".into(),
+                r#type: "newapi-jwt".into(),
+                accounts: vec![SiteAccount {
+                    username: "user".into(),
+                    password: String::new(),
+                    ..SiteAccount::default()
+                }],
+                ..CheckinSite::default()
+            },
+        )
+        .await;
+        assert!(!r4.ok);
+        assert_eq!(r4.message, "该站账号或密码为空");
+        assert!(r0.ms <= r4.ms);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
