@@ -59133,6 +59133,114 @@ if let Some(desc) = d.get("description") {
 3. **既有语义固化**：空壳 `{}` 判定与写回形状、`apply` 冷却 1800/21600 与凭据失败日期累计口径、护栏阈值（>200 站且 <60%）、`site_count` 数 `"base_url"`、配置缓存 180 秒滑动过期由 `tick_idle`/`site_count` 双线回收。
 4. **接续候选**：(a) gw-protocol `completions.rs` `ollama_images`/`ollama_content` 边角与 `gemini.rs` `stream_error_status`/`emit_text`/`emit_thought`；(b) gw-runtime `probe.rs`（23546 B/3 tests）/ `upstream.rs`（29148 B/5 tests）或其他模块；(c) 巡查上游 yetone/magpie 新提交。
 
+### 4.429 probe.rs 三个纯测试：detect_stub/name_canon/name_equiv/head 边角、快照读写/needs_probe/count_snapshots、本地 mock 下的 probe_one/probe_model 异步路径
+
+#### 4.429.1 本轮范围与依据
+
+`gw-runtime/src/probe.rs`（§4.429 前 23546 B / 652 换行 / 0 CR、3 个既有 `#[test]`，blob `39b1bf4141202642fe06402a9eb68dc501849e4a`，`#[cfg(test)]` L617 / `mod tests` L618，既有 `stub_detection_matches_python_scope` L621–631、`model_name_equivalence_tolerates_versions` L633–643、`needs_probe_true_when_missing` L645–651，文件末尾 `}` L652）是「逐模型能力探测」模块：给每个被真实用到的模型生成/刷新 `chat_caps.d/<model_key>.json`。`detect_stub` 识别站点空壳话术（18 条 `STUBS`，trim 并剥离标点后大小写不敏感精确匹配）；`name_canon`/`name_equiv` 做模型名规范化与等价判断；`probe_one` 用两套请求头（`browser_headers` 与取反）调本地 `upstream::call` 并按回包结构/空壳/偷换模型/状态码分类；`probe_model` 按清单候选 + 上轮 `ok:true` 复核 + `opts.all` 兜底筛选组，并发探测后**合并**写盘；`save_caps`/`load_existing`/`needs_probe`/`count_snapshots` 负责快照 IO 与新鲜度。既有 3 个测试只覆盖 `detect_stub` 6 例、`name_equiv` 6 例与 `needs_probe` 缺文件 2 例；本轮补齐 18 条 `STUBS` 全量、`name_canon` 表、`name_equiv` 真值表、`head` 截断、快照读写/原子写/新鲜度/目录计数，以及 `probe_one` 12 种响应与 `probe_model` 候选/兜底/limit/合并的真实本地 mock 路径。
+
+- **常量与纯函数（L35–205）**：`STUBS` L35（18 条）；`detect_stub` L56；`name_canon` L76；`name_equiv` L160；`ProbeOpts` L174（`limit`/`concurrency`/`all`/`timeout`，`Default` L186 = 0/24/false/12s）；`ProbeReport` L197（`Debug, Clone, Default`：model/model_key/probed/ok/ms/path）。
+- **探测（L208–572）**：`probe_one` L208（返回 `(CapsKind, f64, i64, String)`，内部循环 `for (pass, browser) in [(0u8, browser_headers), (1u8, !browser_headers)]`，`pass==1 && !matches!(last.0, Unknown)` 即停，仅状态 403/429/500/502/503/0 才换头重试）；`head` L344（把 `\n`/`\r` 换成空格后按字符截断）；`load_existing` L354；`probe_model` L373（候选三步 + `opts.limit` 截断 + `concurrency.max(1)` + `FuturesUnordered` + 每 100 个保存 + 结束 `save_caps`）。
+- **快照 IO（L575–615）**：`save_caps` L575（`json!{model, model_key, at: chrono::Local "%Y-%m-%d %H:%M:%S", groups}`，建父目录，`crate::registry::atomic_write`）；`needs_probe` L591（`model_key` 空→false；缺文件/mtime 错→true；`now_secs().saturating_sub(mtime) >= ttl`）；`count_snapshots` L608（只数扩展名恰为 `json` 的直接子项）。
+
+本轮 **只加 3 个纯测试**（2 个 `#[test]` + 1 个 `#[tokio::test]`），`probe.rs` 生产一行未动；测试只在 `temp_dir` 下 `gw_probe_4429_{tag}_{pid}_{nanos}` 临时目录落盘并用本地 `tokio::net::TcpListener`（`127.0.0.1:0`）mock 上游，不访问外网；`HttpPool::new()` 只构建本地 reqwest client，不发请求。
+
+#### 4.429.2 规则表
+
+**测试 1：`probe_stub_canon_equiv_and_head_edges`（L747–821）**
+
+| 场景 | 结果 |
+|---|---|
+| `STUBS` 全量 | 长度 18；每条原样与 `to_uppercase()` 都 `detect_stub == Some(s)` |
+| `detect_stub` 标点/空白 | `  余额不足。`→`余额不足`；`，生成失败！`→`生成失败`；`。。:：!!  `→None；` \t\r\n `→None |
+| `detect_stub` 非精确 | `error happened`/`生成失败 了`/`not-found`/`ok` 均 None（只认整串） |
+| `name_canon` 表（30 例） | `command-r-08-2024`→`[command,08]`；`glm-v4-flash-0731-fast`→`[glm,v4,flash,fast]`；`glm-v4-flash-20241120`→`[glm,v4,flash]`；`model-2024.11.20`→`[model,11,20]`；`x-2024_11_20`→`[11,20]`；`OpenAI/gpt-5-2024-11-20`→`[gpt,5,11,20]`；`[中文标签]GPT-5`→`[gpt,5]`；`[a]b[c]d`→`[bd]`；`[unclosed`→`[unclosed]`；`close]only`→`[close,only]`；`Ali/GLM-4.7`→`[glm,4,7]`；`foo_bar/Model-X`→`[model]`；`/model`→`[model]`；`a b/model`→`[model]`；`x/y/z`→`[]`；`abc:free`/`abc-free`/`abc-free:free`→`[abc]`；`abc_free`→`[abc,free]`；`中文模型`→`[]`；`gpt-5`→`[gpt,5]`；`a1-b2`→`[a1,b2]`；`gpt5.4`→`[gpt5,4]`；6 位数字→`[]`、7 位→保留、4 位年份→`[]`；空串→`[]` |
+| `name_equiv` 真值表 | 任一方法空规范（`""`、`中文`、`x`）→true；同名/日期尾/`gpt-5.4` vs `GPT-5-4`/共享 ≥2 词（`glm-v4-flash` vs `glm-v4-other`）→true；共享 1 词（`glm-v4-flash` vs `glm-r1`）→false；`a1` vs `b2`、`other-model` vs `gpt-5.4`、`glm-4.7` vs `other-m2`/`other-model`→false |
+| `head` | 短串原样、空串；截断按字符；` \n`/`\r` 各变一个空格；`a\r\nb` 取 3 → `"a  "`；中文 3 字、emoji 2 个 |
+
+**测试 2：`probe_snapshot_io_and_needs_probe_edges`（L824–923）**
+
+| 场景 | 结果 |
+|---|---|
+| `ProbeOpts::default` | limit 0、concurrency 24、all false、timeout 12s |
+| `ProbeReport::default` | model/model_key/path 空串，probed/ok/ms 0 |
+| `count_snapshots` | 不存在目录 0、空目录 0；放入 `a.json`/`b.JSON`/`c.json`/`notes.txt`/`d.json.bak` → 2（只认小写 `json`） |
+| `load_existing` | 缺文件/`not-json`/`{}`/`groups` 为数组/null → 空；带 `model` 与 `groups` 两键 → 2 条且值相等 |
+| `needs_probe` | `""`/`gpt-*`/`a|b`（`model_key` 空）→false；未写盘 `gpt-5.4`→true；`save_caps` 后小写/`GPT-5.4` 均 false；`ttl=0`→true；其他模型→true |
+| `save_caps` | 写 `dir/<mk>.json`：model/model_key/groups 正确；`at` 字符数 19 且第 5/8 位 `-`、第 11 位空格、第 14/17 位 `:`；目录无 `.tmp` 残留；嵌套目录自动创建；覆盖写空 groups → `{}` 且 `load_existing` 为空 |
+
+**测试 3：`probe_one_and_probe_model_mock_async_edges`（L926–1449，`#[tokio::test]`）**
+
+| 场景 | 结果 |
+|---|---|
+| (a) 非法密钥 `bad\nkey` | 本地拦截不发请求：`(Auth, lat>=0, 0, "密钥含非法字符，无法放进请求头")` |
+| (b) 本地监听但永不回包（timeout 200ms） | 两套头各超时一次（accept 计数 2）：`(Unknown, lat>=0, 0, "上游 0 秒内无响应（首字节超时）")` |
+| (c1) 200 正常出字 | `(Ok, lat>=0, 200, "")`；仅 1 次请求；请求体含 `"model":"gpt-5.4"`、`"max_tokens":8`、`"stream":false`、`reply with: ok`；头部含 `Bearer sk-test-key` |
+| (c2) 200 空壳话术 `生成失败。` | `(NoModel, 0.0, 200, "200-but-stub:生成失败:…")`，err 含正文；1 次请求 |
+| (c3) 回包 model `other-model` | `(NoModel, 0.0, 200, "model-substituted:other-model:…")`；1 次请求 |
+| (c4) 回包 model `GPT-5-4`（别名） | `(Ok, lat, 200, "")` |
+| (c5) 仅 `reasoning_content` 出字（model `totally-other`） | 先于 stub/偷换判定 → `(Ok, lat, 200, "")`；1 次请求 |
+| (c6) 200 但无 choices/message（`{"foo":1}`） | `(Proto, 0.0, 200, "200-but-no-choices:{\"foo\":1}")` |
+| (c7) 200 空正文 | `upstream::call` 空壳拦截为 Fail(200) → `(Unknown, lat, 200, "上游返回 200 但正文为空（choices[0].message.content 为空）")`；1 次请求 |
+| (c8) 403 JSON | `(Auth, lat, 403, "HTTP 403：…")` 含 `forbidden`；1 次请求 |
+| (c9) 401 但正文含 `模型不支持` | 模型关键词优先于状态码 → `(NoModel, lat, 401, "HTTP 401：…")` |
+| (c10) 429 纯文本 `rate limited` | `(Unknown, lat, 429, "HTTP 429：rate limited")`；属可重试集合 → 换头重试共 2 次请求 |
+| (c11) 500 纯文本 `boom` | `(Unknown, lat, 500, "HTTP 500：boom")`；2 次请求 |
+| (c12) 200 非 JSON `not-json` | `(Unknown, lat, 200, "上游返回的不是合法 JSON：not-json")`；1 次请求 |
+| (d) `probe_model` 伪模型 `""`/`gpt-*`/`a|b` | 返回 `model_key==""`、`probed/ok/ms 0`、`path==""`，输出目录不创建 |
+| (e1) `probe_model` 候选（limit 0、concurrency 2、all false） | 5 组配置：`g_ok`（base=mock_ok，`upstream_models:["gpt-5.4"]`）、`g_bad`（base=mock_bad，`models:["gpt-5.4"]`，`browser_headers:true`）、`g_disabled`、`g_nokey`（key `"   "`）、`g_wild`（无清单）；`probed 2`/`ok 1`/`path==out_dir/gpt-5.4.json`；doc 的 groups 恰 2 条：`g_ok` `{ok:true,hdr:"sdk",code:200,err:"",lat:number}`、`g_bad` `{ok:false,hdr:"",code:401,err:"HTTP 401：…",lat:number}`；mock_ok 1 次、mock_bad 1 次 |
+| (e2) all true + concurrency 0 | 按 1 处理；兜底 `g_wild` → `probed 3`/`ok 2`；累计 mock_ok 3、mock_bad 2；doc groups 3 条，`g_wild` `{ok:true,hdr:"sdk",code:200,err:""}` |
+| (e3) limit 1 + concurrency 1 | 只探首个候选 → `probed 1`/`ok 1`；mock_ok 4、mock_bad 2；doc groups 仍 3 条（`g_wild` true、`g_bad` false 保留合并） |
+| (e4) all false 复查 | 清单命中 + 上轮 `ok:true` 的 `g_wild` 复核 → `probed 3`/`ok 2`；mock_ok 6、mock_bad 3；doc groups 3 条 `g_ok`/`g_wild` true、`g_bad` false，不含 `g_disabled`/`g_nokey` |
+
+三组共新增 3 个测试，挂载后 `probe::tests::` 3 → 6 条，gw-runtime 全量 212 → **215 passed**。
+
+#### 4.429.3 契约与逐字节等价范围
+
+- **生产零改动**：只在 `mod tests` 末（原末 `}` L652）之前追加 `use std::path::PathBuf;`（L653）、§4.429 注释（L655）、辅助 `probe_tmp`（L656–667）/`ProbeMock`（L669–674）/`probe_mock`（L676–744）、测试 1（L746–821）、测试 2（L823–923）、测试 3（L925–1449），原末 `}` 顺延至 L1450；`probe.rs` L1–651（含既有 3 个测试）与 v0.2.325 / §4.428 发布态逐字节一致。
+- **只做测试侧构造**：新块不含 `\r`、以 `\n}\n` 收尾；因原文件整体非 rustfmt-clean，新块经 `#[cfg(test)] mod tests { … }` 临时包装 `blk4429_wrap.rs` 用 `rustfmt --edition 2021 --check` RC=0，拼接回原末 `}` 前并校验前缀字节（去掉尾 `}\n`）不变，未重排原文件。
+- **零外网**：mock 只绑定 `127.0.0.1:0`；非法密钥与首字节超时用例不依赖任何外部地址；落盘只在 `gw_probe_4429_*` 临时目录，末尾 `remove_dir_all` 并 `abort()` mock 任务。
+- **既有测试未动**：`stub_detection_matches_python_scope`（L621–631）、`model_name_equivalence_tolerates_versions`（L633–643）、`needs_probe_true_when_missing`（L645–651）保持原样。
+
+#### 4.429.4 本轮发现 / 说明
+
+- **`count_snapshots` 只数直接子项**：`tests` 中 `snap`（`dir/<mk>.json`）与嵌套文件 `dir/nested/deep/m.json` 只算顶层的 1 个，加 `cnt/` 目录下 2 个 `*.json` 后顶层期望为 **2**（初稿误写 3），嵌套目录不算。
+- **非 JSON 错误串不带 `假成功：` 前缀**：`upstream::call` 对 JSON 解析失败直接返回 `Fail{detail: "上游返回的不是合法 JSON：…"}`，只有 `detect_bad_upstream` 分支才有 `假成功：` 前缀，故测试 3 断言精确等于 `上游返回的不是合法 JSON：not-json`。
+- **`upstream::call` 会先拦截空正文**：`{"choices":[{"message":{"content":""}}]}` 被 `empty_content_reason` 转成 Fail(200) 且 detail 为纯文案，`probe_one` 再 `CapsKind::classify(200, detail)` 得 Unknown；只有 reasoning 字段有内容时才以 `Json` 形态到达 `probe_one` 并被判 Ok。
+- **重试只看「上次分类是否 Unknown」且仅限 5 个状态码 + 0**：403 虽在可重试集合但分类为 Auth，pass 1 顶部直接 break；429 纯文本分类 Unknown，因而会换头重试一次共 2 次请求；非法密钥 detail 含「密钥」分类 Auth，也一次即停。
+- **`probe_model` 只写 `ok:true` 组会被下一轮复查**：步骤 2 遍历上轮快照中 `ok==true` 的组（即使其不在模型清单里），`g_wild` 无清单时 `match_model` 返回 `Some(model)`，因此 all=false 下第二/四轮都复核它；limit 截断不改写其余旧条目（合并而非覆盖）。
+- **未移植**：无（纯测试）。`Stream`（SSE）分支与 `browser_headers=true` 的真实换头请求体未单独断言，留待后续如需可扩展 `probe_mock`。
+
+#### 4.429.5 新增测试（3 个，`mod tests` 末尾 L653–1449，末 `}` L1450）
+
+| 测试（行） | 内容 |
+|---|---|
+| `probe_stub_canon_equiv_and_head_edges`（L747–821） | `STUBS` 18 条原样/大写、`detect_stub` 标点/非精确、`name_canon` 30 例表、`name_equiv` 真值表、`head` 截断与换行 |
+| `probe_snapshot_io_and_needs_probe_edges`（L824–923） | `ProbeOpts`/`ProbeReport` 默认、`count_snapshots`、`load_existing` 各类非法输入、`needs_probe` 伪模型/缺文件/新鲜/大小写/ttl 0、`save_caps` 字段/时间串/原子写无 tmp/嵌套/覆盖 |
+| `probe_one_and_probe_model_mock_async_edges`（L926–1449） | 非法密钥、挂起超时 2 次、mock 12 种响应（Ok/stub/偷换/别名/思考/无结构/空正文/403/401 关键词/429 重试/500 重试/非 JSON）、`probe_model` 伪模型早退与 5 组配置下候选/兜底/limit/合并四轮 |
+
+三组共新增 3 个测试（2 `#[test]` + 1 `#[tokio::test]`），挂载后 `probe::tests::` 3 → 6 条，gw-runtime 212 → **215 passed**。
+
+#### 4.429.6 变更文件、门禁与提交
+
+- `crates/gw-runtime/src/probe.rs`：§4.429 前 23546 B / 652 换行 / 0 CR、3 个测试、blob `39b1bf4141202642fe06402a9eb68dc501849e4a` → **54091 B / 1450 换行（split 1451 末空串）/ 0 CR、6 个测试（5 `#[test]` + 1 `#[tokio::test]`）**，blob `3b34709bfe8422d9471c455bd89c3e59b728d13d`。
+- 改动：仅 `mod tests` 末尾（`use std::path::PathBuf;` L653、§4.429 注释 L655、辅助 `probe_tmp` L656–667 / `ProbeMock` L669–674 / `probe_mock` L676–744、`#[test]` L746 / fn L747–821 测试 1、`#[test]` L823 / fn L824–923 测试 2、`#[tokio::test]` L925 / async fn L926–1449 测试 3、末 `}` L1450）；生产代码 L1–616 与既有测试 L617–651 零改动。
+- 提交：`test(probe): pin stub/canon/equiv/head, snapshot IO/needs_probe and mock-server probe_one/probe_model paths (§4.429)`，父 `fb7bf37729402f05be6cc87c324cc906e4af259a`（bump 0.2.325），commit `040b590e7b7a8d90ef8e1648b54047d1046ede47`，tree `170ed2fad4039feec71a05bac4bdba2f757367b0`。
+- 门禁（`CARGO_INCREMENTAL=0`）：新块 `rustfmt --edition 2021 --check` RC=0；`cargo test -p gw-runtime probe::tests::` 6 passed；`cargo test -p gw-runtime` **215 passed** RC=0；`cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-api 99、gw-cli 4、gw-core 34、relay_gateway 0、gw-protocol 814、gw-runtime 215、Doc-tests 0）；`cargo clippy -p gw-runtime --all-targets` RC=0（既有 19 条总 warning / 16 条非汇总，lib test 13 条 12 duplicates，`probe.rs` 仅命中既有的 L62/L208/L345/L395/L560 五处，新增测试行 0 条）。
+
+#### 4.429.7 行号对照（`probe.rs` §4.429 后：54091 B / 1450 换行 / 0 CR）
+
+- 生产（未动）：`STUBS` L35；`detect_stub` L56；`name_canon` L76；`name_equiv` L160；`ProbeOpts` L174（`Default` L186）；`ProbeReport` L197；`probe_one` L208；`head` L344；`load_existing` L354；`probe_model` L373；`save_caps` L575；`needs_probe` L591；`count_snapshots` L608。
+- 测试（未动）：`#[cfg(test)]` L617（`mod tests` L618，`use super::*;` L619），`stub_detection_matches_python_scope` L621–631、`model_name_equivalence_tolerates_versions` L633–643、`needs_probe_true_when_missing` L645–651。
+- 新增：**`use std::path::PathBuf;` L653、§4.429 注释 L655、辅助 `probe_tmp` L656–667 / `ProbeMock` L669–674 / `probe_mock` L676–744、测试 1 L746–821、测试 2 L823–923、测试 3 L925–1449、末 `}` L1450**。
+
+#### 4.429.8 已知取舍与接续
+
+1. **纯测试、零生产改动**：3 个测试只锁既有行为；`probe.rs` L1–651 与前版逐字节一致。
+2. **本地 mock 而非真站**：`probe_mock` 按响应列表逐连接 accept，读出完整 HTTP 请求（含 Content-Length 正文）后回包并记录原始请求文本；不覆盖流式 SSE、`browser_headers=true` 的换头请求体差异与站方 5xx 后的真实重试次数上限（`probe_one` 最多两轮）。
+3. **既有语义固化**：`detect_stub` 18 条精确口径、`name_canon` 日期/前后缀/括号剥离、`name_equiv` 空规范视为等价、`probe_one` 分类优先级（结构 → reasoning → 空壳 → 偷换 → Ok）与重试条件、`probe_model` 合并写盘与上轮 ok 复核、`needs_probe` 的 `>= ttl` 边界。
+4. **接续候选**：(a) gw-protocol `completions.rs` `ollama_images`/`ollama_content` 边角与 `gemini.rs` `stream_error_status`/`emit_text`/`emit_thought`；(b) gw-runtime `upstream.rs`（29148 B/5 tests）或其他模块；(c) 巡查上游 yetone/magpie 新提交。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
