@@ -57595,6 +57595,101 @@ if let Some(desc) = d.get("description") {
 3. **上游巡查**：本轮只做本地纯测试，未做上游 yetone/magpie 新提交巡查；上游没有对应「账号级节流 + 共享池发车槽」的独立移植点可对照。
 4. **接续候选**：(a) gw-runtime `bodyhas.rs`（9527 B / 12 tests，`plain` 0 直接引用）或 `caps.rs`（10292 B / 2 tests，classify/load_caps/all_down 等 0 引用）；(b) `harness_sanitize.rs`（26908 B / 3 tests，多个规则表与映射助手 0 引用）；(c) gw-protocol `completions.rs` `ollama_image_type` 直接前缀边角与 `ollama_images`；(d) `gemini.rs` `emit_text`/`emit_thought`/`trim_lead_space` 细边角；(e) 巡查上游 yetone/magpie 新提交。
 
+### 4.414 bodyhas.rs 三个纯测试：plain 普通搜索边角、COMMON_BYTES 排名表与 rarest_byte 并列取最后、find 快路径阈值与 64 次 miss 退路
+
+#### 4.414.1 本轮范围与依据
+
+`gw-runtime/src/bodyhas.rs`（改前 9527 B / 275 换行 / 0 CR，12 个既有 `#[test]`，blob `5e87faca72baec0950b8a4d88118d73186764f61`；生产代码至 L106，`mod tests` 自 L109 起，末 `}` L275）是「这个字节串在不在请求体里」的稀有字节查找器（移植 magpie `internal/gateway/body_has.go`）。既有 12 个测试主要走 `find`/`has` 的大体对照，下面这些私有/辅助的直接边角没有覆盖：
+
+- **`plain`（L55–63）**：空 needle 返回 `Some(0)`（哪怕 hay 为空）；hay 比 needle 短返回 None；首个匹配位置；重叠模式 `aaab` 找 `aab` → 1、`ababab` 找 `abab` → 0；全同字节 `zzzz` 找 `zzz` → 0；含 NUL/0xFF 的二进制 needle；单字节 needle 命中和未命中。
+- **`COMMON_BYTES` / `rank_table` / `byte_rank` / `rarest_byte`（L18–52）**：表内第 i 个字节 rank = 表长 - i（表头空格最大 44，表尾反斜杠 1），表内无重复；表外所有字节 rank 为 0；代表性顺序 `' ' > '"' > 'e' > 't' > '0' > 'T' > '\\'`；`rarest_byte` 空 needle 返回 0、单字节 0、并列取最后一个（`xx` → 1、`[0,1,2]` → 2、`"a"` → 1、`tet` → 2、`image` → 3、`inline_data` → 6）。既有 2 个测试只测了约 6 个样本，未覆盖全表 256 字节与这些并列。
+- **`find`（L69–101）**：needle 空返回 `Some(0)`；needle 长度 <2 或 hay <1024 直接走 `plain`（hay 恰好 1023 与 1024 边界，needle 落在尾部）；hay 短于 needle 返回 None；hay 尾部不够装整段直接 None（`[q;1024]` 末位 `Z` 找 `Zq`）；全常见字节（`' '`）在 5000 字节 hay 中触发 `misses > 64 && misses * 64 > i` 退路并把偏移交接正确（`"eta "` 命中 5000、`"ate "` None）；单稀有字节大间隔（`[ ' ';5000]` 中 `3000` 位 `Z`）；密集重复 Z 与普通字节混合（每 64 位一个 Z 的 1024 字节）逐 needle 与 `naive` 对照；`has` 与 `find` 一致性。
+
+本轮**只加 3 个纯测试**锁定这些既有边界（bodyhas.rs 生产代码一行不改），无相关输入逐字节等价旧路径。
+
+#### 4.414.2 规则表
+
+**测试 1：`plain_direct_empty_missing_and_overlap_edges`（L278–295）**
+
+| 输入 | 结果 |
+|---|---|
+| `plain(b"anything", b"")` / `plain(b"", b"")` | `Some(0)` / `Some(0)` |
+| `plain(b"", b"a")` / `plain(b"abc", b"abcd")` | None / None |
+| `plain(b"abc", b"abc")` / `plain(b"xxabc", b"abc")` / `plain(b"abcabc", b"abc")` | 0 / 2 / 0 |
+| `plain(b"aaab", b"aab")` / `plain(b"ababab", b"abab")` | 1 / 0 |
+| `plain(b"zzzz", b"zzz")` / `plain(b"zzz", b"zzzz")` | 0 / None |
+| `plain(&[0,1,2,0,1,2], &[2,0])` / `plain(&[0,255,0,255], &[255,0])` / `(&[0,255,0,255], &[0,255])` | 2 / 1 / 0 |
+| `plain(b"abc", b"c")` / `plain(b"abc", b"d")` | 2 / None |
+
+**测试 2：`rarest_byte_and_byte_rank_direct_table_edges`（L298–335）**
+
+| 场景 | 输出与断言 |
+|---|---|
+| `byte_rank(b' ')` / `byte_rank(b'\\')` | 44（表长）/ 1 |
+| 遍历 `COMMON_BYTES` 每个下标 i | rank == 表长 - i；无重复字节（`seen` 数组） |
+| 遍历 0..=255 未出现在表里的字节 | rank 全为 0（含 0x80 / 0xFF） |
+| 顺序断言 `' ' > '"' > 'e' > 't' > '0' > 'T' > '\\'` | 全部成立 |
+| `rarest_byte(b"")` / `b"x"` / `b"xx"` / `&[0,1,2]` / `&[1,0,2]` / `&[0,1,0]` | 0 / 0 / 1 / 2 / 2 / 2 |
+| `"\"a\""` / `"tet"` / `"image"` / `"   "` / `"eta "` / `"inline_data"` | 1 / 2 / 3 / 2 / 2 / 6（并列取最后） |
+
+**测试 3：`find_fast_path_thresholds_and_fallback_edges`（L338–399）**
+
+| 输入 | 结果 |
+|---|---|
+| `hay = [x;1023] + inlineData`, `find(hay, b"inlineData")` | `Some(1023)` 且等于 `naive` |
+| `big = [x;1024] + inlineData`, `find(big, b"inlineData")` | `Some(1024)` 且等于 `naive` |
+| `flat = vec![b'q';1024]`：`inlineData` / `qq` / `qqq` / `zq` / `q` / `z` / `""` | `None` / `Some(0)` / `Some(0)` / `None` / `Some(0)` / `None` / `Some(0)` |
+| `late = [q;1024]` 末位 `Z`：`find(late, b"Zq")` / `b"qZ"` / `Zq` 等于 `naive` | `None` / `Some(1022)` / 同 `naive(None)` |
+| `tail = [q;1024] + abc`：`find(tail, b"abc")` / `b"cba"` | `Some(1024)` / `None` |
+| `dense = [ ' ';5000] + "eta " + [ ' ';5000]`：`find(dense, b"eta ")` / 等于 `naive` / `b"ate "` / 等于 `naive` | `Some(5000)` / 相同 / `None` / 相同 |
+| `one_rare = [ ' ';5000]` `3000` 位 `Z`：` Z ` / `Z` / `ZZ` / 与 `naive` | `Some(2999)` / `Some(3000)` / `None` / 相同 |
+| `repeated = [a;1024]` 每 64 位 `Z`：`Za` / `aa` / `ZZ` / `aZ` / 5 个 needle 与 `naive` | `Some(0)` / `Some(1)` / `None` / `Some(63)` / 全相同 |
+
+既有 12 个测试不改仍过；gw-runtime 167 → **170 passed**（bodyhas::tests:: 12 → 15）。
+
+#### 4.414.3 契约与逐字节等价范围
+
+- **生产代码零改动**：只在 `mod tests` 末尾（旧末 `}` L275）追加 §4.414 注释（L276）+ 3 个 `#[test]`（L277–399），`bodyhas.rs` L1–275（生产代码 L1–106 与既有 12 个测试）与 v0.2.310 / §4.413 发布态逐字节一致。
+- **只锁定既有行为**：首跑暴露三处测试侧期望写错，均按既有实现修正测试表达式、未改生产一行：(1) 表顺序把 `e` 写在 `"` 之前，实际表是 ` \"eta...` 中 `"` 排第 2、`e` 排第 3 → 改为 `' ' > '"' > 'e' > 't' > '0' > 'T' > '\\'`；(2) `rarest_byte(b"eta ")` 实际为 2（`t` rank 低于 `e`/`a`/空格两两比较后取最后最小者，`t` 下标 2）而非 3；(3) `rarest_byte(b"inline_data")` 实际为 6（`_` 与 `a` 等并列，取最后出现的 `_` 在 index 6）而非 9。
+- **既有测试不重叠**：12 个既有测试未直接调用 `plain`，也未逐字节扫 `COMMON_BYTES` 全表、未断言 `rarest_byte` 的 `eta `/`inline_data` 等并列样本；`find` 退路已有 1 条 `eta ` 覆盖，新测试补上 hay 1023/1024 边界、`flat` 单字节与双字节分支、`late` 尾部装不下、`one_rare` 单稀有字节与 `repeated` 混排对照。
+
+#### 4.414.4 与上游的差异 / 说明
+
+- **`plain` 空 needle 返回 `Some(0)`**：与 `find` 顶部空 needle 守卫一致；测试 1 前两行固化。
+- **`rarest_byte` 并列取最后一个**：比较条件 `<=`（对齐 Go 的 `<=`），因此 `"xx"` 取 1、`"   "` 取 2、`"eta "` 取 2、`"inline_data"` 取 6；测试 2 后两行固化。
+- **`find` 退路交接**：`misses > 64 && misses * 64 > i` 时用 `plain(&hay[at + 1..], needle).map(|n| at + 1 + n)`；`dense` 的 `"eta "` 在 5000 偏移命中、`"ate "` 为 None，`repeated` 五个 needle 与 `naive` 相等；测试 3 后半固化。
+- **未移植**：无新增（本轮纯测试）。
+
+#### 4.414.5 新增测试（3 个，`mod tests` 末尾 L276–399，末 `}` L400）
+
+| 测试（L） | 覆盖 |
+|---|---|
+| `plain_direct_empty_missing_and_overlap_edges`（L278–295） | `plain` 空 needle/hay、hay 短于 needle、重叠、全同字节、NUL/0xFF、单字节 |
+| `rarest_byte_and_byte_rank_direct_table_edges`（L298–335） | `byte_rank` 全表 256 字节、无重复、顺序链；`rarest_byte` 空/单/并列取最后 12 样本 |
+| `find_fast_path_thresholds_and_fallback_edges`（L338–399） | `find` 1023/1024 阈值、空 needle、单/双字节、尾部装不下、全常见字节退路、单稀有字节间隔、密集混排与 `naive` 对照 |
+
+既有测试全部不改仍过；gw-runtime 167 → **170 passed**（bodyhas::tests:: 12 → 15）。
+
+#### 4.414.6 变更文件、门禁与提交
+
+- `crates/gw-runtime/src/bodyhas.rs`：§4.414 前 9527 B / 275 换行 / 0 CR blob `5e87faca72baec0950b8a4d88118d73186764f61` → **14966 B / 400 换行（split 401 末空串）/ 0 CR**，blob `ed5a1761861eb23526919a8270d8b4cc58ffecdc`。
+- 改动：仅 `mod tests` 末尾（§4.414 注释 L276、`#[test]` L277 / fn L278–295 测试 1、`#[test]` L297 / fn L298–335 测试 2、`#[test]` L337 / fn L338–399 测试 3、末 `}` L400）；生产代码 L1–106 与既有 12 个测试至 L275 零改动。
+- 提交：`test(bodyhas): pin plain search, rank table/rarest_byte ties and find fallback edges (§4.414)`，父 `45ae52cb9a243dbb80054b20b302ef7fcc2937bc`（bump 0.2.310），commit `9c45f1c0385695c7f31be93ea618ac1d228a4ee3`，tree `bbf7c13e641f6c31b2c46c113c96f642d1b8e561`。
+- 门禁（`CARGO_INCREMENTAL=0`）：`rustfmt --edition 2021 crates/gw-runtime/src/bodyhas.rs` RC=0；`rustfmt --check` RC=0；`cargo test -p gw-runtime bodyhas::tests::` 15 passed（测试侧修正后）；`cargo test -p gw-runtime` **170 passed** RC=0；`cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-api 99 / gw-cli 4 / gw-core 34 / relay_gateway 0 / gw-protocol 814 / gw-runtime 170 / Doc-tests 0）；`cargo clippy -p gw-runtime --all-targets` RC=0（19 条既有 warning，无 `bodyhas.rs` 行）。
+
+#### 4.414.7 行号对照（`bodyhas.rs` §4.414 后：14966 B / 400 换行 / 0 CR）
+
+- 生产（未动）：`COMMON_BYTES` L18；`rank_table` L21；`RANK` L31；`byte_rank` L34；`rarest_byte` L42；`plain` L55；`find` L69；`has` L104。
+- 测试（未动）：`mod tests` L109 起，`naive` L113、`Lcg` L124，既有 12 个测试至 L275。
+- 新增：**§4.414 注释 L276、测试 1 L277–295、测试 2 L297–335、测试 3 L337–399、末 `}` L400**。
+
+#### 4.414.8 已知取舍与接续
+
+1. **纯测试、零生产改动**：3 个测试只锁既有行为，未改生产一行；首跑三处期望笔误全部改测试侧（顺序链、`eta `→2、`inline_data`→6）。
+2. **易误读行为被固化**：`plain` 空 needle 为 `Some(0)`；`rarest_byte` 并列取最后（`<=`）；`byte_rank` 表外为 0；`find` 1023/1024 阈值与 64 次 miss 后退回 `plain` 的偏移交接。日后收紧实现需同步改这些测试。
+3. **上游巡查**：上游 yetone/magpie `body_has.go` 近期无新增规则；本轮未发现需要移植的新上游行为。
+4. **接续候选**：(a) gw-runtime `caps.rs`（2 tests，classify/load_caps/all_down 0 引用）或 `harness_sanitize.rs`（3 tests，大量 0 引用助手）；(b) gw-protocol `completions.rs` `ollama_image_type` 前缀边角；(c) `gemini.rs` `emit_text`/`emit_thought`/`trim_lead_space`；(d) 巡查上游 yetone/magpie 新提交。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
