@@ -1,3 +1,3 @@
-fn main() {
-    tauri_build::build();
-}
+// §4.435：自绘 UI 重写后不再依赖 Tauri 的编译期代码生成（tauri-build 已移除）。
+// 保留空 main 仅用于兼容旧分支/CI 缓存里的构建脚本钩子，便于后续从远端彻底删除。
+fn main() {}

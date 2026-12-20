@@ -1,51 +1,35 @@
-//! 桌面端正式入口（Tauri 2 原生窗口 + 系统托盘 + 进程内网关内核）。
+//! §4.435：桌面端原生自绘入口（egui/eframe + OpenGL + 系统托盘 + 进程内网关内核）。
 //!
-//! 双击 `relay-gateway.exe` 直接启动独立桌面应用：
-//! - 无边框自绘 Apple 风格标题栏（可拖拽、最小化到托盘、最大化/还原、关闭确认）；
-//! - Windows 系统托盘常驻与右键菜单（打开面板、一键签到、全部换新出口、退出）；
-//! - 单实例防多开：重复双击直接唤醒已有主窗口；
-//! - 网关核心（`gw-api` + `gw-runtime`）运行在同进程后台 Tokio 运行时中。
+//! 相比旧 Tauri/WebView2 版本：
+//! - 界面由 Rust 直接绘制（egui 即时模式 + glow/OpenGL），不再拉起 msedgewebview2 子进程；
+//! - 空闲时 egui 不重绘，窗口最小化/隐藏到托盘后零轮询、零渲染；
+//! - 业务内核（gw-api + gw-runtime）仍运行在同进程后台 Tokio 线程，Web 面板 / API 全保留。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod api;
+mod theme;
+mod ui;
 
 use std::net::TcpListener as StdTcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use gw_api::app::{
     cli_arg as arg, discover_config_path, remember_config_path, resolve_sibling,
 };
+use eframe::egui;
 use gw_api::{App, AppConfig, Ctx};
-use serde::Serialize;
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use tauri::{Emitter, Manager};
 
-const APP_TITLE: &str = "Relay Gateway";
+pub(crate) const APP_TITLE: &str = "Relay Gateway";
 const DEFAULT_PORT: u16 = 8788;
 
-/// 主窗口当前是否可见。隐藏到托盘后，后台线程才会周期性回收空闲工作集；
-/// 窗口可见时前端每 10s 会拉一次 stats，回收收益低、反而增加页面抖动，故不动。
-static WINDOW_VISIBLE: AtomicBool = AtomicBool::new(true);
+/// 主窗口当前是否可见。隐藏到托盘后，后台线程才会周期性回收空闲工作集。
+pub(crate) static WINDOW_VISIBLE: AtomicBool = AtomicBool::new(true);
 
-/// 是否处于「置顶悬浮小窗」模式。该模式窗口几何（350x186）是临时的，
-/// 不能写进 window.json（§4.434：旧版把 145x20 @ -25600 存了进去）。
-static MINI_MODE: AtomicBool = AtomicBool::new(false);
-
-/// 通知前端窗口当前是否活跃（可见且未最小化）。前端据此写 `data-hidden`，
-/// 让 WebView2 在最小化到托盘/隐藏时彻底停掉所有动画与 backdrop 模糊（§4.434）。
-fn emit_window_active(app: &tauri::AppHandle, active: bool) {
-    WINDOW_VISIBLE.store(active, Ordering::Relaxed);
-    // 去重：拖动/缩放窗口时 Resized 每帧触发，状态没变就不必再发事件。
-    static LAST_ACTIVE: AtomicBool = AtomicBool::new(true);
-    if LAST_ACTIVE.swap(active, Ordering::Relaxed) != active {
-        let _ = app.emit("rg-window-active", active);
-    }
-}
-
-/// 桌面端同样用 mimalloc：Tauri 前端 + 后台内核同进程，堆更省更稳。
+/// 桌面端同样用 mimalloc：内核与界面同进程，堆更省更稳。
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -58,46 +42,19 @@ fn worker_threads(fallback: usize) -> usize {
         .unwrap_or(fallback)
 }
 
-/// mimalloc 常驻内存调优（必须在首次分配之前设置，C 库在初始化时读取）。
-///
-/// 桌面端与内核同进程，Tauri 的 WebView 也会占一大块，堆水位更要压住：
-/// - `PURGE_DELAY=0`：空闲页立即归还操作系统，隐藏到托盘后常驻更快回落
-/// - `ARENA_EAGER_COMMIT=0`：arena 按需提交，避免一次性占满物理页
-///
-/// 只在本进程内设置，且不覆盖用户已显式指定的值（`var_os` 已存在则跳过）。
+/// mimalloc 常驻内存调优（必须在首次分配之前设置）。
 fn tune_mimalloc() {
     for (k, v) in [
         ("MIMALLOC_PURGE_DELAY", "0"),
         ("MIMALLOC_ARENA_EAGER_COMMIT", "0"),
     ] {
         if std::env::var_os(k).is_none() {
-            // edition 2021 下 `set_var` 是安全函数；此处仍在单线程、尚未有任何分配。
             std::env::set_var(k, v);
         }
     }
 }
 
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct GatewayInfo {
-    base_url: String,
-    entry_key: String,
-    version: String,
-    listen: String,
-    config_path: String,
-}
-
-struct DesktopState {
-    ctx: Ctx,
-    listen: String,
-    config_path: PathBuf,
-    tray: Mutex<Option<TrayIcon>>,
-    maximized_before_hide: AtomicBool,
-    /// 由 `--hidden` 指定：开机自启时静默进托盘，不弹主窗口。
-    start_hidden: bool,
-}
-
-fn base_dir() -> PathBuf {
+pub(crate) fn base_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
@@ -105,7 +62,7 @@ fn base_dir() -> PathBuf {
 }
 
 /// 当所有自动发现路径都找不到 `gateway_config.json` 时，弹窗让用户挑选一次并记忆路径。
-fn pick_config_file_dialog() -> Option<PathBuf> {
+pub(crate) fn pick_config_file_dialog() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         #[repr(C)]
@@ -179,9 +136,8 @@ fn pick_config_file_dialog() -> Option<PathBuf> {
     None
 }
 
-/// 发行版装到 `%LOCALAPPDATA%\Relay Gateway`（安装目录随时会被升级覆盖、卸载删除），
-/// 所以用户数据一律落在旁边的 `%LOCALAPPDATA%\RelayGateway`，升级/重装都不丢。
-fn default_data_dir() -> PathBuf {
+/// 用户数据目录：`%LOCALAPPDATA%\RelayGateway`。
+pub(crate) fn default_data_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(base_dir)
@@ -189,102 +145,28 @@ fn default_data_dir() -> PathBuf {
 }
 
 /// 全新安装、且自动发现不到任何配置时，生成一份最小可用配置。
-///
-/// 只写 `{"groups":{}}`：`entry_key` 为空即不校验，面板能直接进，
-/// 站点/账号由用户自己在面板里加。绝不能写死任何密钥——这是要发给别人的包。
 fn create_first_run_config(dir: &Path) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let path = dir.join("gateway_config.json");
     if !path.is_file() {
-        // 原子写：首次运行配置模板若写成半截，用户第一次启动就闸死
         gw_runtime::registry::atomic_write(&path, b"{\n  \"groups\": {}\n}\n")?;
     }
     Ok(path)
 }
 
-fn geom_path() -> PathBuf {
+pub(crate) fn geom_path() -> PathBuf {
     default_data_dir().join("window.json")
 }
 
-/// 记住窗口大小/位置/最大化状态，下次启动原样恢复。
-///
-/// 不做太频繁的落盘：只在隐藏、关闭、退出时写一次，避免拖动窗口时反复写盘。
-fn save_window_geom(app: &tauri::AppHandle) {
-    let Some(w) = app.get_webview_window("main") else { return };
-    // §4.434：最小化 / 悬浮小窗 / 被系统挪到屏外时的几何是临时态，绝不落盘。
-    // 之前把 mini 模式的 350x186（乃至 145x20 @ -25600）写进 window.json，
-    // 下次启动 restore 只能硬夹回 960x620，位置还可能落到看不见的地方。
-    if MINI_MODE.load(Ordering::Relaxed) || w.is_minimized().unwrap_or(false) {
-        return;
-    }
-    let maximized = w.is_maximized().unwrap_or(false);
-    let scale = w.scale_factor().unwrap_or(1.0);
-    let (sw, sh) = w
-        .inner_size()
-        .map(|s| (s.width as f64 / scale, s.height as f64 / scale))
-        .unwrap_or((1340.0, 860.0));
-    let (sw, sh) = (sw.max(960.0), sh.max(620.0));
-    let pos = w
-        .outer_position()
-        .ok()
-        .map(|p| (p.x as f64 / scale, p.y as f64 / scale));
-    // 位置落在所有显示器之外（最小化时 Windows 常报告 -32000/-25600）则不写坐标。
-    let pos = pos.filter(|&(x, y)| {
-        w.available_monitors()
-            .map(|ms| {
-                ms.iter().any(|m| {
-                    let p = m.position();
-                    let sz = m.size();
-                    let (sx, sy) = (sz.width as f64 / m.scale_factor(), sz.height as f64 / m.scale_factor());
-                    x >= p.x as f64 && y >= p.y as f64 && x < p.x as f64 + sx && y < p.y as f64 + sy
-                })
-            })
-            .unwrap_or(false)
-    });
-    let v = serde_json::json!({
-        "w": sw.round(),
-        "h": sh.round(),
-        "x": pos.map(|p| p.0.round()),
-        "y": pos.map(|p| p.1.round()),
-        "max": maximized,
-    });
-    if std::fs::create_dir_all(default_data_dir()).is_ok() {
-        // 原子写：半截 JSON 会让下次启动的 restore 读不到几何（虽不致命，但统一口径）
-        let _ = gw_runtime::registry::atomic_write(&geom_path(), v.to_string().as_bytes());
-    }
-}
-
-/// 恢复上次的窗口几何。位置落在任何显示器之外（换了显示器/拔了外接屏）就只恢复大小。
-fn restore_window_geom(app: &tauri::AppHandle) {
-    let Ok(raw) = std::fs::read_to_string(geom_path()) else { return };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else { return };
-    let Some(w) = app.get_webview_window("main") else { return };
-    let width = v.get("w").and_then(|x| x.as_f64()).unwrap_or(1340.0).max(960.0);
-    let height = v.get("h").and_then(|x| x.as_f64()).unwrap_or(860.0).max(620.0);
-    let _ = w.set_size(tauri::LogicalSize::new(width, height));
-    if let (Some(x), Some(y)) = (
-        v.get("x").and_then(|x| x.as_f64()),
-        v.get("y").and_then(|x| x.as_f64()),
-    ) {
-        // 只认「落在一块真实屏幕内」的坐标，双屏拔掉后旧坐标会跑到看不见的地方。
-        let on_screen = w
-            .available_monitors()
-            .map(|ms| {
-                ms.iter().any(|m| {
-                    let p = m.position();
-                    let s = m.size();
-                    let (sx, sy) = (s.width as f64 / m.scale_factor(), s.height as f64 / m.scale_factor());
-                    x >= p.x as f64 && y >= p.y as f64 && x < p.x as f64 + sx && y < p.y as f64 + sy
-                })
-            })
-            .unwrap_or(false);
-        if on_screen {
-            let _ = w.set_position(tauri::LogicalPosition::new(x, y));
-        }
-    }
-    if v.get("max").and_then(|x| x.as_bool()).unwrap_or(false) {
-        let _ = w.maximize();
-    }
+/// 把用户挑选的配置文件记为「一次性待生效路径」，重启后优先加载（读完即删）。
+pub(crate) fn write_pending_config(p: &Path) {
+    let dir = default_data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = gw_runtime::registry::atomic_write(
+        &dir.join("pending_config.txt"),
+        p.display().to_string().as_bytes(),
+    );
+    remember_config_path(p);
 }
 
 fn free_port(preferred: u16) -> u16 {
@@ -328,10 +210,6 @@ fn init_logging(config_path: &Path) {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "info,hyper=warn,reqwest=warn".into());
     if let Some(f) = file {
-        // 旧实现用 `with_writer(move || f.try_clone().expect(...))`：
-        // 每写一条日志就复制一次句柄，`try_clone` 失败（句柄耗尽 / 磁盘异常）会 panic，
-        // 而且在日志写入路径上 panic —— 二次崩溃，连日志都留不下。
-        // 这里改成「共享同一句柄」：克隆只在初始化阶段做一次，失败就退回 stdout。
         match f.try_clone() {
             Ok(fallback_file) => {
                 let writer = Mutex::new(FileOrConsole {
@@ -353,13 +231,9 @@ fn init_logging(config_path: &Path) {
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 }
 
-/// 日志落盘器：正常写文件；锁中毒或写失败时不 panic，退回同一句柄写标准输出侧。
-///
-/// 关键点：`MakeWriter` 的实现直接落在 `Mutex<FileOrConsole>` 上（`tracing-subscriber`
-/// 内置支持 `Mutex<W>`），因此每条日志只是加锁写一次，**不再 clone 文件句柄**。
+/// 日志落盘器：正常写文件；写失败时退回同源备用句柄，不 panic。
 struct FileOrConsole {
     file: Option<std::fs::File>,
-    /// 与 `file` 同源的句柄；文件写不进去时用它兜底（避免一条日志都丢）。
     fallback: std::fs::File,
 }
 
@@ -368,15 +242,11 @@ impl std::io::Write for FileOrConsole {
         match self.file.as_mut() {
             Some(f) => match f.write(buf) {
                 Ok(n) => Ok(n),
-                Err(_) => {
-                    // 磁盘满 / 句柄被关：降级到备用句柄，日志不丢，进程不崩
-                    self.fallback.write(buf)
-                }
+                Err(_) => self.fallback.write(buf),
             },
             None => self.fallback.write(buf),
         }
     }
-
     fn flush(&mut self) -> std::io::Result<()> {
         if let Some(f) = self.file.as_mut() {
             let _ = f.flush();
@@ -385,106 +255,7 @@ impl std::io::Write for FileOrConsole {
     }
 }
 
-fn show_main_window(app: &tauri::AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        emit_window_active(app, true);
-        if let Some(st) = app.try_state::<DesktopState>() {
-            if st.maximized_before_hide.swap(false, Ordering::Relaxed) {
-                let _ = window.unmaximize();
-                let _ = window.maximize();
-            }
-        }
-        let _ = window.set_focus();
-    }
-}
-
-fn hide_main_window(app: &tauri::AppHandle) {
-    save_window_geom(app);
-    if let Some(window) = app.get_webview_window("main") {
-        let max = window.is_maximized().unwrap_or(false);
-        if let Some(st) = app.try_state::<DesktopState>() {
-            st.maximized_before_hide.store(max, Ordering::Relaxed);
-        }
-        let _ = window.hide();
-        emit_window_active(app, false);
-        gw_api::app::trim_working_set();
-    }
-}
-
-/// 弹出系统文件选择框，返回用户挑中的配置文件路径（取消则 `None`）。
-#[tauri::command]
-fn pick_config_file() -> Option<String> {
-    pick_config_file_dialog().map(|p| p.display().to_string())
-}
-
-/// 把桌面端切到「用户已有的那份 gateway_config.json」。
-///
-/// 不复制文件：配置动辄几 MB 且会持续被面板写回，复制一份立刻产生两份互相打架的数据。
-/// 做法是写一条一次性「待生效路径」再重启进程——重启后新配置路径优先于
-/// `--config` 与自动发现，读完即删除，避免以后手动换配置被陈旧记录劫持。
-#[tauri::command]
-fn attach_config(app: tauri::AppHandle, path: String) -> Result<(), String> {
-    let p = PathBuf::from(path.trim());
-    if !p.is_file() {
-        return Err("配置文件不存在".into());
-    }
-    let data = std::fs::read(&p).map_err(|e| format!("读取失败：{e}"))?;
-    let v: serde_json::Value = serde_json::from_slice(&data)
-        .map_err(|e| format!("不是合法 JSON，可能选错了文件：{e}"))?;
-    if v.get("groups").is_none() {
-        return Err("文件里没有 groups 字段，看起来不是 gateway_config.json".into());
-    }
-    let dir = default_data_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建数据目录：{e}"))?;
-    gw_runtime::registry::atomic_write(
-        &dir.join("pending_config.txt"),
-        p.display().to_string().as_bytes(),
-    )
-    .map_err(|e| format!("写入待生效路径失败：{e}"))?;
-    remember_config_path(&p);
-    // 重启走 Tauri 自带流程：退出当前事件循环后原地拉起同目录 exe。
-    app.restart();
-}
-
-/// §4.434：前端启动时查询当前窗口是否活跃（可见且未最小化），
-/// 避免 `--hidden` 启动时事件早于页面加载而丢失、动画在托盘里空转。
-#[tauri::command]
-fn get_window_active(app: tauri::AppHandle) -> bool {
-    app.get_webview_window("main")
-        .map(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false))
-        .unwrap_or(false)
-}
-
-#[tauri::command]
-fn get_gateway_info(state: tauri::State<'_, DesktopState>) -> GatewayInfo {
-    let snap = state.ctx.registry.snapshot();
-    GatewayInfo {
-        base_url: format!("http://{}", state.listen),
-        entry_key: snap.cfg.entry_key.clone().unwrap_or_default(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        listen: state.listen.clone(),
-        config_path: state.config_path.display().to_string(),
-    }
-}
-
-#[tauri::command]
-fn minimize_to_tray(app: tauri::AppHandle) {
-    hide_main_window(&app);
-}
-
-#[tauri::command]
-fn quit_app(app: tauri::AppHandle) {
-    save_window_geom(&app);
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.hide();
-    }
-    app.exit(0);
-}
-
-#[tauri::command]
-fn open_external(url: String) -> Result<(), String> {
+pub(crate) fn open_external(url: &str) -> Result<(), String> {
     let u = url.trim();
     if !(u.starts_with("http://") || u.starts_with("https://")) {
         return Err("仅支持 http/https 链接".into());
@@ -506,94 +277,30 @@ fn open_external(url: String) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
-fn update_tray_tooltip(state: tauri::State<'_, DesktopState>, text: String) {
-    if let Ok(guard) = state.tray.lock() {
-        if let Some(tray) = guard.as_ref() {
-            let _ = tray.set_tooltip(Some(&text));
-        }
-    }
-}
-
-#[tauri::command]
-fn set_mini_mode(app: tauri::AppHandle, mini: bool) -> Result<(), String> {
-    let window = app
-        .get_webview_window("main")
-        .ok_or_else(|| "主窗口不存在".to_string())?;
-    if mini {
-        MINI_MODE.store(true, Ordering::Relaxed);
-        if window.is_maximized().unwrap_or(false) {
-            let _ = window.unmaximize();
-        }
-        window
-            .set_min_size(Some(tauri::LogicalSize::new(300.0, 140.0)))
-            .map_err(|e| e.to_string())?;
-        window
-            .set_size(tauri::LogicalSize::new(350.0, 186.0))
-            .map_err(|e| e.to_string())?;
-        window.set_always_on_top(true).map_err(|e| e.to_string())?;
-        window.set_resizable(false).map_err(|e| e.to_string())?;
-        emit_window_active(&app, true);
-    } else {
-        MINI_MODE.store(false, Ordering::Relaxed);
-        window.set_always_on_top(false).map_err(|e| e.to_string())?;
-        window.set_resizable(true).map_err(|e| e.to_string())?;
-        window
-            .set_min_size(Some(tauri::LogicalSize::new(960.0, 620.0)))
-            .map_err(|e| e.to_string())?;
-        window
-            .set_size(tauri::LogicalSize::new(1340.0, 860.0))
-            .map_err(|e| e.to_string())?;
-        let _ = window.center();
-        emit_window_active(&app, true);
-    }
-    Ok(())
-}
-
-#[tauri::command]
-fn open_config_dir(state: tauri::State<'_, DesktopState>) -> Result<(), String> {
-    let dir = state
-        .config_path
+pub(crate) fn open_config_dir(config_path: &Path) {
+    let dir = config_path
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
     #[cfg(windows)]
     {
-        std::process::Command::new("explorer.exe")
-            .arg(&dir)
-            .spawn()
-            .map_err(|e| e.to_string())?;
+        let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
     }
     #[cfg(not(windows))]
     {
-        std::process::Command::new("xdg-open")
-            .arg(&dir)
-            .spawn()
-            .map_err(|e| e.to_string())?;
+        let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
     }
-    Ok(())
 }
 
 fn main() -> anyhow::Result<()> {
     tune_mimalloc();
-    // 限制 WebView2 V8 堆上限与非必要后台特性，降低桌面端常驻内存与后台 CPU。
-    //  - max-old-space-size：老生代上限（本项目前端只有几百 KB 代码，96MB 足够）
-    //  - max-semi-space-size：新生代减半，减少保留的年轻代页面
-    //  - disk-cache-size：HTTP 磁盘缓存压到 32MB（面板本身不走网络资源）
-    //  - CalculateNativeWinOcclusion 关掉：省一次窗口遮挡计算
-    if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
-        std::env::set_var(
-            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-            "--js-flags=--max-old-space-size=96 --max-semi-space-size=6 \
-             --disk-cache-size=33554432 \
-             --disable-features=msSmartScreenProtection,Translate,CalculateNativeWinOcclusion",
-        );
+    // 单实例：已有实例在跑就直接唤醒它并退出本进程。
+    if !api::claim_single_instance() {
+        return Ok(());
     }
     let exe_dir = base_dir();
     let data_dir = default_data_dir();
-    // 顺序：一次性待生效路径 → 命令行 --config → 自动发现（exe 同级 / 记忆路径 / 桌面）→ 数据目录 → 老用户弹窗手选 → 全新安装自动生成
-    // 「待生效路径」只在用户在面板里换了配置来源后出现一次，读完即删，
-    // 防止以后在命令行指定别的配置时被这条陈旧记录劫持。
+    // 顺序：一次性待生效路径 → 命令行 --config → 自动发现 → 数据目录 → 老用户弹窗手选 → 全新安装自动生成
     let pending_path = data_dir.join("pending_config.txt");
     let mut config_path = match std::fs::read_to_string(&pending_path) {
         Ok(s) if !s.trim().is_empty() => {
@@ -609,8 +316,6 @@ fn main() -> anyhow::Result<()> {
         }
     }
     if !config_path.is_file() {
-        // 只有「以前用过、配置被挪走」的老用户才值得弹一次选文件框；
-        // 全新安装没有 marker，直接自动生成，别拿系统对话框拦人。
         let returning_user = data_dir.join("last_config_path.txt").is_file();
         if returning_user {
             if let Some(picked) = pick_config_file_dialog() {
@@ -619,7 +324,6 @@ fn main() -> anyhow::Result<()> {
         }
     }
     if !config_path.is_file() {
-        // 装完第一次打开：自动建一份空配置进数据目录，双击即用，不再弹「文件不存在」。
         match create_first_run_config(&data_dir) {
             Ok(p) => {
                 tracing::info!(path = %p.display(), "首次启动：已生成空配置");
@@ -716,9 +420,6 @@ fn main() -> anyhow::Result<()> {
     };
 
     let start_hidden = std::env::args().any(|a| a.eq_ignore_ascii_case("--hidden"));
-    // 隐藏到托盘时定时通知系统回收空闲页：Trim 只打可回收标记、代价近乎为零，
-    // 但能让「后台挂机」时任务管理器里的常驻内存持续走低。
-    // 窗口可见时不打扰（前端每秒级轮询会让页面刚被裁掉又立刻重入，反而抖动）。
     WINDOW_VISIBLE.store(!start_hidden, Ordering::Relaxed);
     #[cfg(windows)]
     std::thread::spawn(|| loop {
@@ -727,159 +428,71 @@ fn main() -> anyhow::Result<()> {
             gw_api::app::trim_working_set();
         }
     });
-    let desktop_state = DesktopState {
-        ctx,
-        listen,
-        config_path,
-        tray: Mutex::new(None),
-        maximized_before_hide: AtomicBool::new(false),
-        start_hidden,
+
+    let base_url = format!("http://{listen}");
+    let entry_key = ctx
+        .registry
+        .snapshot()
+        .cfg
+        .entry_key
+        .clone()
+        .unwrap_or_default();
+
+    // —— 原生 egui 窗口 ——
+    let mut builder = egui::ViewportBuilder::default()
+        .with_title(APP_TITLE)
+        .with_inner_size(egui::vec2(1340.0, 860.0))
+        .with_min_inner_size(egui::vec2(960.0, 620.0))
+        .with_app_id("RelayGateway");
+    if let Some(g) = ui::load_geom() {
+        builder = builder.with_inner_size(egui::vec2(g.w, g.h));
+        if g.has_pos {
+            builder = builder.with_position(egui::pos2(g.x, g.y));
+        }
+        if g.max {
+            builder = builder.with_maximized(true);
+        }
+    }
+    if let Some(icon) = api::decode_icon(include_bytes!("../icons/icon.png")) {
+        builder = builder.with_icon(Arc::new(icon));
+    }
+    let mut native = eframe::NativeOptions {
+        viewport: builder,
+        renderer: eframe::Renderer::Glow,
+        centered: true,
+        persist_window: false,
+        system_font_fallback: false,
+        ..Default::default()
     };
-
-    tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            show_main_window(app);
-        }))
-        .manage(desktop_state)
-        .invoke_handler(tauri::generate_handler![
-            get_window_active,
-            get_gateway_info,
-            minimize_to_tray,
-            quit_app,
-            open_external,
-            open_config_dir,
-            set_mini_mode,
-            update_tray_tooltip,
-            pick_config_file,
-            attach_config,
-        ])
-        .setup(|app| {
-            let toggle_item = MenuItem::with_id(app, "toggle", "显示 / 隐藏窗口", true, None::<&str>)?;
-            let checkin_item = MenuItem::with_id(app, "checkin", "打开签到面板", true, None::<&str>)?;
-            let rebind_item = MenuItem::with_id(app, "rebind", "全部换新出口", true, None::<&str>)?;
-            let reload_item = MenuItem::with_id(app, "reload", "重载配置", true, None::<&str>)?;
-            let sep = PredefinedMenuItem::separator(app)?;
-            let quit_item = MenuItem::with_id(app, "quit", "退出 Relay Gateway", true, None::<&str>)?;
-
-            let menu = Menu::with_items(
-                app,
-                &[
-                    &toggle_item,
-                    &sep,
-                    &checkin_item,
-                    &rebind_item,
-                    &reload_item,
-                    &sep,
-                    &quit_item,
-                ],
-            )?;
-
-            if let Some(icon) = app.default_window_icon().cloned() {
-                if let Ok(tray) = TrayIconBuilder::new()
-                    .icon(icon)
-                    .tooltip(APP_TITLE)
-                    .menu(&menu)
-                    .on_tray_icon_event(|tray, event| {
-                        if let TrayIconEvent::Click {
-                            button: MouseButton::Left,
-                            button_state: MouseButtonState::Up,
-                            ..
-                        } = event
-                        {
-                            let app = tray.app_handle();
-                            if let Some(w) = app.get_webview_window("main") {
-                                if w.is_visible().unwrap_or(false) {
-                                    hide_main_window(app);
-                                } else {
-                                    show_main_window(app);
-                                }
-                            }
-                        }
-                    })
-                    .on_menu_event(|app, event| match event.id.as_ref() {
-                        "toggle" => {
-                            if let Some(w) = app.get_webview_window("main") {
-                                if w.is_visible().unwrap_or(false) {
-                                    hide_main_window(app);
-                                } else {
-                                    show_main_window(app);
-                                }
-                            }
-                        }
-                        "checkin" => {
-                            show_main_window(app);
-                            let _ = app.emit("tray-nav", "checkin");
-                        }
-                        "rebind" => {
-                            let _ = app.emit("tray-action", "rebind");
-                        }
-                        "reload" => {
-                            let _ = app.emit("tray-action", "reload");
-                        }
-                        "quit" => {
-                            save_window_geom(app);
-                            if let Some(w) = app.get_webview_window("main") {
-                                let _ = w.hide();
-                            }
-                            app.exit(0);
-                        }
-                        _ => {}
-                    })
-                    .build(app)
-                {
-                    if let Some(st) = app.try_state::<DesktopState>() {
-                        if let Ok(mut g) = st.tray.lock() {
-                            *g = Some(tray);
-                        }
-                    }
-                }
-            }
-            // 恢复上次的窗口大小/位置；全新安装时文件不存在，什么都不做。
-            restore_window_geom(app.handle());
-            // 开机自启（--hidden）时直接藏进托盘，避免每次开机弹面板。
-            let hidden = app
-                .try_state::<DesktopState>()
-                .map(|s| s.start_hidden)
-                .unwrap_or(false);
-            if hidden {
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.hide();
-                    emit_window_active(app.handle(), false);
-                    gw_api::app::trim_working_set();
-                }
-            }
-            Ok(())
-        })
-        .on_window_event(|window, event| {
-            match event {
-                tauri::WindowEvent::CloseRequested { api, .. } => {
-                    // 默认关闭按钮收进托盘，不直接杀死网关进程（用户可通过弹窗或托盘退出）
-                    api.prevent_close();
-                    hide_main_window(window.app_handle());
-                }
-                // §4.434：窗口被系统最小化（任务栏/快捷键）时也要通知前端停动画，
-                // 否则最小化后 WebView2 仍在跑合成帧把 GPU 占满一核。
-                tauri::WindowEvent::Resized(_) => {
-                    if window.label() == "main" {
-                        let minimized = window.is_minimized().unwrap_or(false);
-                        let visible = window.is_visible().unwrap_or(false);
-                        let active = visible && !minimized;
-                        emit_window_active(window.app_handle(), active);
-                    }
-                }
-                tauri::WindowEvent::Focused(focused) => {
-                    if window.label() == "main" {
-                        let active = *focused
-                            && window.is_visible().unwrap_or(false)
-                            && !window.is_minimized().unwrap_or(false);
-                        emit_window_active(window.app_handle(), active);
-                    }
-                }
-                _ => {}
-            }
-        })
-        .run(tauri::generate_context!())?;
-
+    if ui::load_geom().map(|g| g.has_pos).unwrap_or(false) {
+        native.centered = false;
+    }
+    let restart = Arc::new(Mutex::new(false));
+    let boot = ui::Boot {
+        base_url: base_url.clone(),
+        listen,
+        entry_key,
+        config_path: config_path.clone(),
+        start_hidden,
+        prefs: ui::load_prefs(),
+        restart: restart.clone(),
+    };
+    let run = eframe::run_native(
+        APP_TITLE,
+        native,
+        Box::new(move |cc| Ok(Box::new(ui::NativeApp::new(cc, boot)))),
+    );
+    if let Err(e) = run {
+        tracing::error!("桌面窗口运行失败：{e}");
+        show_fatal(&format!("桌面窗口初始化失败：{e}\n\n可改用 Web 面板访问：{base_url}"));
+        return Ok(());
+    }
+    if *restart.lock().unwrap() {
+        // 切换配置文件后原地重启：重新拉起同参数的新进程，本进程退出。
+        let _ = std::process::Command::new(std::env::current_exe()?)
+            .args(std::env::args_os().skip(1))
+            .spawn();
+        std::process::exit(0);
+    }
     Ok(())
 }
