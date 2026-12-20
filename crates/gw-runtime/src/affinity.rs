@@ -761,4 +761,704 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // ---- §4.421：affinity.rs 三个纯测试直测模式/Stick 生命周期/SticksFile 默认、history_id 前缀与文本优先级、stick_key/fork 解析、表上限/trim/落盘重载 ----
+    #[test]
+    fn affinity_mode_stick_lifecycle_sticksfile_and_history_id_edges() {
+        assert_eq!(AffinityMode::default(), AffinityMode::Off);
+        assert_eq!(AffinityMode::Off.as_str(), "off");
+        assert_eq!(AffinityMode::Session.as_str(), "session");
+        assert_eq!(AffinityMode::Strict.as_str(), "strict");
+        assert_eq!(AffinityMode::parse(" session "), AffinityMode::Session);
+        assert_eq!(AffinityMode::parse("STRICT"), AffinityMode::Strict);
+        assert_eq!(AffinityMode::parse(""), AffinityMode::Off);
+        assert_eq!(AffinityMode::parse("bogus"), AffinityMode::Off);
+        assert_eq!(AffinityMode::parse(" off "), AffinityMode::Off);
+
+        assert_eq!(STICK_KEEP_MS, 30 * 24 * 3600 * 1000);
+        assert_eq!(STICKS_KEPT, 4096);
+        assert_eq!(FORKS_KEPT, 4096);
+
+        let s = Stick::new("g1", "acct", "m1", 100);
+        assert_eq!(s.gid, "g1");
+        assert_eq!(s.who, "acct");
+        assert_eq!(s.model, "m1");
+        assert_eq!(s.at, 100);
+        assert!(s.alive(100));
+        assert!(s.alive(100 + STICK_KEEP_MS));
+        assert!(!s.alive(100 + STICK_KEEP_MS + 1));
+        assert!(!s.alive(99), "future timestamp is not alive");
+        let zero = Stick::new("g", "w", "", 0);
+        assert!(zero.alive(0));
+        assert!(zero.alive(STICK_KEEP_MS));
+        assert!(!zero.alive(STICK_KEEP_MS + 1));
+
+        assert_eq!(default_version(), 1);
+        let file: SticksFile = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(file.v, 1);
+        assert!(file.sticks.is_empty());
+        assert!(file.forks.is_empty());
+        let file2: SticksFile = serde_json::from_value(json!({
+            "sticks": {"k": {"who": "w"}},
+            "forks": {"f": "k"}
+        }))
+        .unwrap();
+        assert_eq!(file2.v, 1);
+        let st2 = &file2.sticks["k"];
+        assert_eq!(st2.who, "w");
+        assert_eq!(st2.gid, "");
+        assert_eq!(st2.model, "");
+        assert_eq!(st2.at, 0);
+        assert_eq!(file2.forks["f"], "k");
+        let file3 = SticksFile {
+            v: 7,
+            sticks: HashMap::from([("k".to_string(), s.clone())]),
+            forks: HashMap::from([("f".to_string(), "k".to_string())]),
+        };
+        let back: SticksFile =
+            serde_json::from_str(&serde_json::to_string(&file3).unwrap()).unwrap();
+        assert_eq!(back.v, 7);
+        assert_eq!(back.sticks["k"], s);
+        assert_eq!(back.forks["f"], "k");
+        assert_eq!(SticksFile::default().v, 0, "Default derive leaves v=0");
+
+        let hid = |texts: &[&str]| -> String {
+            let mut h = Sha256::new();
+            for (i, t) in texts.iter().enumerate() {
+                if i > 0 {
+                    h.update(b"\n");
+                }
+                h.update(t.as_bytes());
+            }
+            let d = h.finalize();
+            let mut hex = String::new();
+            for b in &d[..12] {
+                hex.push_str(&format!("{b:02x}"));
+            }
+            format!("magpie-history-{hex}")
+        };
+        let simple = json!({
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "developer", "content": "dev"},
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": "a"},
+                {"role": "user", "content": "later"}
+            ]
+        });
+        let id = history_id_value(&simple).unwrap();
+        assert_eq!(id, "magpie-history-27d2d5c8276a1f606af38834");
+        assert_eq!(id, hid(&["q", "a"]));
+        assert_eq!(id.len(), "magpie-history-".len() + 24);
+
+        let text_prec = json!({"messages": [
+            {"role": "user", "text": "t", "content": "ignored"},
+            {"role": "assistant", "content": "a"}
+        ]});
+        assert_eq!(
+            history_id_value(&text_prec).unwrap(),
+            "magpie-history-d4413b90a405df66da44d04c"
+        );
+        let nonstring_text = json!({"messages": [
+            {"role": "user", "text": 5, "content": "c"},
+            {"role": "assistant", "content": "a"}
+        ]});
+        assert_eq!(history_id_value(&nonstring_text).unwrap(), hid(&["c", "a"]));
+        let arr_text = json!({"messages": [
+            {"role": "user", "content": [{"type": "image"}, {"text": "p1"}, {"text": "p2"}]},
+            {"role": "assistant", "content": [{"text": "p3"}]}
+        ]});
+        assert_eq!(history_id_value(&arr_text).unwrap(), hid(&["p1", "p3"]));
+        let arr_no_text = json!({"messages": [
+            {"role": "user", "content": [{"type": "image", "text": 7}]},
+            {"role": "assistant", "content": "a"}
+        ]});
+        assert_eq!(
+            history_id_value(&arr_no_text).unwrap(),
+            "magpie-history-7361a6f4b374745deaf896ac",
+            "missing entry text hashes as empty string"
+        );
+        let no_content = json!({"messages": [
+            {"role": "user", "content": "u"},
+            {"content": "x"}
+        ]});
+        assert_eq!(
+            history_id_value(&no_content).unwrap(),
+            "magpie-history-694858b2ce598e53378e9002",
+            "second entry with missing role terminates hashing"
+        );
+        let unicode = json!({"messages": [
+            {"role": "user", "content": "你好"},
+            {"role": "assistant", "content": "世界"}
+        ]});
+        assert_eq!(history_id_value(&unicode).unwrap(), hid(&["你好", "世界"]));
+
+        for b in [
+            json!({"messages": [{"role": "assistant", "content": "a"}, {"role": "user", "content": "u"}]}),
+            json!({"messages": [{"role": "user", "content": "only"}]}),
+            json!({"messages": [{"role": "system", "content": "s"}]}),
+            json!({"messages": []}),
+            json!({"messages": [], "input": []}),
+            json!({"messages": "bad", "input": 5}),
+            json!({}),
+            json!([1, 2, 3]),
+            json!({"messages": ["not-an-object", {"role": "assistant", "content": "a"}]}),
+        ] {
+            assert_eq!(history_id_value(&b), None, "{b}");
+        }
+
+        let inp = json!({"input": [
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": [{"type": "input_text", "text": "q1"}]},
+            {"role": "assistant", "content": [{"type": "output_text", "text": "a1"}]},
+            {"role": "user", "content": "tail"}
+        ]});
+        assert_eq!(
+            history_id_value(&inp).unwrap(),
+            "magpie-history-6e3534d972589d325a7b97ca"
+        );
+        let both = json!({
+            "messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}],
+            "input": [{"role": "user", "content": "q1"}, {"role": "assistant", "content": "a1"}]
+        });
+        assert_eq!(
+            history_id_value(&both).unwrap(),
+            "magpie-history-27d2d5c8276a1f606af38834",
+            "messages wins over input"
+        );
+        let msg_empty_input_good = json!({
+            "messages": [],
+            "input": [{"role": "user", "content": "q1"}, {"role": "assistant", "content": "a1"}]
+        });
+        assert_eq!(
+            history_id_value(&msg_empty_input_good).unwrap(),
+            "magpie-history-6e3534d972589d325a7b97ca"
+        );
+        assert_eq!(history_id(b"not json"), None);
+        assert_eq!(
+            history_id(br#"{"messages":[{"role":"user","content":"q"},{"role":"assistant","content":"a"}]}"#),
+            Some("magpie-history-27d2d5c8276a1f606af38834".to_string())
+        );
+    }
+
+    #[test]
+    fn stick_key_off_session_subagent_fork_note_and_resolve_edges() {
+        let qa = json!({"messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]});
+        let only_user = json!({"messages": [{"role": "user", "content": "q"}]});
+        let hh = headers(&[
+            ("X-CLAUDE-CODE-SESSION-ID", "  S1  "),
+            ("x-session-id", "S2"),
+        ]);
+
+        assert_eq!(
+            stick_key("g", &hh, &qa, AffinityMode::Off),
+            "",
+            "Off ignores session headers and history"
+        );
+        assert_eq!(
+            stick_key(
+                "g",
+                &hh,
+                &json!({"prompt_cache_key": "  ck  "}),
+                AffinityMode::Off
+            ),
+            "g|ck"
+        );
+        assert_eq!(
+            stick_key(
+                "g",
+                &hh,
+                &json!({"prompt_cache_key": "  "}),
+                AffinityMode::Off
+            ),
+            ""
+        );
+        assert_eq!(
+            stick_key("g", &hh, &json!({"prompt_cache_key": 7}), AffinityMode::Off),
+            ""
+        );
+        assert_eq!(
+            stick_key(
+                "g",
+                &headers(&[("x-claude-code-agent-id", "ag")]),
+                &json!({"prompt_cache_key": "ck"}),
+                AffinityMode::Off
+            ),
+            "g|ck",
+            "Off never appends agent suffix"
+        );
+        assert_eq!(stick_key("g", &[], &only_user, AffinityMode::Off), "");
+
+        assert_eq!(stick_key("g", &hh, &qa, AffinityMode::Session), "g|S1");
+        assert_eq!(
+            stick_key(
+                "g",
+                &headers(&[("x-session-id", " S2 "), ("x-claude-code-session-id", "S1")]),
+                &qa,
+                AffinityMode::Session
+            ),
+            "g|S2",
+            "first matching header in header order wins"
+        );
+        for key in [
+            "x-claude-code-session-id",
+            "x-magpie-session",
+            "x-session-id",
+            "session-id",
+            "x-codex-session-id",
+        ] {
+            let hs = headers(&[(key, " sid ")]);
+            assert_eq!(
+                stick_key("g", &hs, &qa, AffinityMode::Session),
+                "g|sid",
+                "{key}"
+            );
+            assert_eq!(
+                stick_key("g", &hs, &qa, AffinityMode::Strict),
+                "g|sid",
+                "{key}"
+            );
+        }
+        assert_eq!(
+            stick_key(
+                "g",
+                &headers(&[
+                    ("x-session-id", "   "),
+                    ("x-claude-code-session-id", "S1"),
+                    ("x-custom", "ignored")
+                ]),
+                &qa,
+                AffinityMode::Session
+            ),
+            "g|S1"
+        );
+        assert_eq!(
+            stick_key(
+                "g",
+                &headers(&[("x-session-id", "  ")]),
+                &json!({"prompt_cache_key": " pck "}),
+                AffinityMode::Session
+            ),
+            "g|pck"
+        );
+        assert_eq!(
+            stick_key(
+                "g",
+                &headers(&[("x-session-id", " ")]),
+                &json!({"prompt_cache_key": "  ", "session_id": " body "}),
+                AffinityMode::Session
+            ),
+            "g|body"
+        );
+        assert_eq!(
+            stick_key("g", &[], &only_user, AffinityMode::Session),
+            "",
+            "no session and no history yields empty"
+        );
+        assert_eq!(
+            stick_key("g", &[], &qa, AffinityMode::Session),
+            "g|magpie-history-27d2d5c8276a1f606af38834"
+        );
+        assert_eq!(
+            stick_key("g", &[], &qa, AffinityMode::Strict),
+            "g|magpie-history-27d2d5c8276a1f606af38834"
+        );
+
+        for key in ["x-claude-code-agent-id", "x-agent-id", "x-subagent-id"] {
+            let hs = headers(&[("x-session-id", "S1"), (key, " ag ")]);
+            assert_eq!(
+                stick_key("g", &hs, &qa, AffinityMode::Session),
+                "g|S1|agent:ag",
+                "{key}"
+            );
+            assert_eq!(
+                stick_key("g", &hs, &qa, AffinityMode::Strict),
+                "g|S1|agent:ag",
+                "{key}"
+            );
+        }
+        assert_eq!(
+            stick_key(
+                "g",
+                &headers(&[("x-claude-code-agent-id", "  "), ("x-agent-id", "ag2")]),
+                &qa,
+                AffinityMode::Session
+            ),
+            "g|magpie-history-27d2d5c8276a1f606af38834|agent:ag2",
+            "agent header is not a session key but still suffixes history key"
+        );
+        assert_eq!(
+            stick_key(
+                "g",
+                &headers(&[("x-subagent-id", "  ")]),
+                &json!({"session_id": "sid"}),
+                AffinityMode::Session
+            ),
+            "g|sid"
+        );
+
+        assert!(!session_named(&headers(&[("x-session-id", "  ")]), &qa));
+        assert!(session_named(&hh, &qa));
+        assert!(session_named(&[], &json!({"prompt_cache_key": "k"})));
+        assert_eq!(
+            sub_of(&headers(&[
+                ("x-claude-code-agent-id", " "),
+                ("x-agent-id", " a ")
+            ])),
+            "a"
+        );
+        assert_eq!(sub_of(&headers(&[("x-session-id", "S1")])), "");
+        assert_eq!(fork_key("g", "magpie-history-abc"), "g|magpie-history-abc");
+        assert_eq!(entry_text(&json!({"text": "t", "content": "c"})), "t");
+        assert_eq!(entry_text(&json!({"content": "c"})), "c");
+        assert_eq!(entry_text(&json!({"text": 1, "content": "c"})), "c");
+        assert_eq!(
+            entry_text(&json!({"content": [{"text": 7}, {"text": "ok"}]})),
+            "ok"
+        );
+        assert_eq!(entry_text(&json!({})), "");
+        assert_eq!(entry_text(&json!({"text": 1})), "");
+
+        let table = StickyTable::memory();
+        let now = 1_000_000u64;
+        let h1 = headers(&[("x-claude-code-session-id", "S1")]);
+        let k1 = stick_key("g1", &h1, &qa, AffinityMode::Strict);
+        assert_eq!(
+            resolve_strict(&table, "g1", &h1, &qa, &k1, now),
+            (None, false)
+        );
+        table.fork_note("", "k1", now);
+        table.fork_note("at", "", now);
+        assert_eq!(table.len(now), (0, 0));
+        let agent_literal = "g1|S9|agent:x";
+        assert_eq!(
+            resolve_strict(&table, "g1", &h1, &qa, agent_literal, now),
+            (None, false)
+        );
+        assert_eq!(table.len(now).1, 0);
+        let h_empty: &[(String, String)] = &[];
+        assert_eq!(
+            resolve_strict(&table, "g1", h_empty, &only_user, &k1, now),
+            (None, false)
+        );
+        assert_eq!(
+            resolve_strict(&table, "g1", &h1, &only_user, &k1, now),
+            (None, false)
+        );
+        table.put(&k1, Stick::new("g1", "acct-A", "m", now));
+        let (d, f) = resolve_strict(&table, "g1", &h1, &qa, &k1, now);
+        assert_eq!(d.as_ref().map(|s| s.who.as_str()), Some("acct-A"));
+        assert!(!f);
+        let at = fork_key("g1", &history_id_value(&qa).unwrap());
+        assert_eq!(table.fork_get(&at, now).as_deref(), Some(k1.as_str()));
+
+        let base2 = json!({"messages": [
+            {"role": "system", "content": "prefix"},
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": "a"},
+            {"role": "user", "content": "tail"}
+        ]});
+        let h2 = headers(&[("x-claude-code-session-id", "S2")]);
+        let k2 = stick_key("g1", &h2, &base2, AffinityMode::Strict);
+        assert_ne!(k2, k1);
+        let (d2, f2) = resolve_strict(&table, "g1", &h2, &base2, &k2, now + 1);
+        assert_eq!(d2.as_ref().map(|s| s.who.as_str()), Some("acct-A"));
+        assert!(f2);
+        assert_eq!(
+            resolve_strict(&table, "g2", &h2, &base2, &k2, now + 1),
+            (None, false),
+            "fork lookup is scoped"
+        );
+
+        let h3 = headers(&[("x-claude-code-session-id", "S3")]);
+        let k3 = stick_key("g1", &h3, &base2, AffinityMode::Strict);
+        table.put(&k3, Stick::new("g1", "acct-C", "m", now + 2));
+        let (d4, f4) = resolve_strict(&table, "g1", &h3, &base2, &k3, now + 3);
+        assert_eq!(d4.as_ref().map(|s| s.who.as_str()), Some("acct-C"));
+        assert!(!f4);
+        assert_eq!(
+            table.fork_get(&at, now + 3).as_deref(),
+            Some(k1.as_str()),
+            "existing fork source kept while alive"
+        );
+        table.fork_note(&at, &k1, now + 4);
+        assert_eq!(table.fork_get(&at, now + 4).as_deref(), Some(k1.as_str()));
+        let at_other = "g1|magpie-history-000000000000000000000000";
+        table.put("other", Stick::new("g1", "acct-O", "m", now));
+        table.fork_note(at_other, "other", now);
+        table.fork_note(at_other, &k1, now + 5);
+        assert_eq!(
+            table.fork_get(at_other, now + 5).as_deref(),
+            Some("other"),
+            "alive source keeps old fork mapping"
+        );
+        let late = now + STICK_KEEP_MS + 100;
+        table.fork_note(at_other, &k1, late);
+        assert_eq!(table.fork_get(at_other, late).as_deref(), Some(k1.as_str()));
+
+        let h4 = headers(&[("x-session-id", "S4")]);
+        let k4 = stick_key("g1", &h4, &base2, AffinityMode::Strict);
+        let (d5, f5) = resolve_strict(&table, "g1", &h4, &base2, &k4, late + STICK_KEEP_MS + 1);
+        assert_eq!((d5, f5), (None, false), "expired fork source gives no hit");
+
+        let ha = headers(&[("x-session-id", "magpie-history-27d2d5c8276a1f606af38834")]);
+        let ka = stick_key("g1", &ha, &qa, AffinityMode::Strict);
+        let at_qa = fork_key("g1", &history_id_value(&qa).unwrap());
+        assert_eq!(ka, at_qa);
+        let ta = StickyTable::memory();
+        ta.fork_note(&at_qa, &ka, now);
+        assert_eq!(
+            resolve_strict(&ta, "g1", &ha, &qa, &ka, now),
+            (None, false),
+            "fork pointing to the same key gives no hit"
+        );
+    }
+
+    #[test]
+    fn sticky_table_caps_trim_fork_and_disk_reload_edges() {
+        let now = 1_000_000u64;
+        let table = StickyTable::memory();
+        assert_eq!(table.len(now), (0, 0));
+        assert!(table.get("", now).is_none());
+        assert!(table.get("missing", now).is_none());
+        table.put("", Stick::new("g", "w", "m", now));
+        table.put("k", Stick::new("g", "", "m", now));
+        assert_eq!(table.len(now), (0, 0), "empty key or who is ignored");
+        table.put("k", Stick::new("g", "w1", "m", now));
+        table.put("k", Stick::new("g", "w2", "m2", now + 1));
+        assert_eq!(
+            table.get("k", now + 1).map(|s| (s.who, s.model)),
+            Some(("w2".to_string(), "m2".to_string()))
+        );
+        assert!(table.get("k", now + STICK_KEEP_MS + 2).is_none());
+        assert!(table.save().is_ok(), "memory table save is a no-op Ok");
+        let expired = now + STICK_KEEP_MS + 5;
+        table.put("old", Stick::new("g", "wold", "m", now));
+        assert_eq!(table.len(expired), (0, 0), "len counts only alive sticks");
+        assert!(table.get("old", expired).is_none());
+        table.put("fresh", Stick::new("g", "wfresh", "m", expired));
+        assert!(table.get("old", expired).is_none());
+        assert_eq!(
+            table.len(expired),
+            (1, 0),
+            "put below cap does not trim expired entries"
+        );
+
+        let mut sticks: HashMap<String, Stick> = HashMap::new();
+        for i in 0..(STICKS_KEPT + 3) {
+            sticks.insert(format!("k{i}"), Stick::new("g", "w", "m", now + i as u64));
+        }
+        sticks.insert("dead".to_string(), Stick::new("g", "w", "m", 0));
+        trim_sticks(&mut sticks, now + 10_000);
+        assert_eq!(sticks.len(), STICKS_KEPT);
+        assert!(!sticks.contains_key("dead"));
+        assert!(!sticks.contains_key("k0"));
+        assert!(!sticks.contains_key("k1"));
+        assert!(!sticks.contains_key("k2"));
+        assert!(sticks.contains_key("k3"));
+        assert!(sticks.contains_key(&format!("k{}", STICKS_KEPT + 2)));
+        let mut under: HashMap<String, Stick> = HashMap::new();
+        under.insert("dead".to_string(), Stick::new("g", "w", "m", 0));
+        trim_sticks(&mut under, now);
+        assert_eq!(under.len(), 1, "under cap keeps even expired entries");
+
+        let mut live: HashMap<String, Stick> = HashMap::new();
+        live.insert("src-live".to_string(), Stick::new("g", "w", "m", now));
+        live.insert("src-dead".to_string(), Stick::new("g", "w", "m", now + 100));
+        let mut forks: HashMap<String, String> = HashMap::new();
+        for i in 0..FORKS_KEPT {
+            forks.insert(format!("f{i}"), "missing".to_string());
+        }
+        trim_forks(&mut forks, &live, now);
+        assert_eq!(forks.len(), FORKS_KEPT, "at cap no trimming");
+        forks.insert("keep-live".to_string(), "src-live".to_string());
+        forks.insert("keep-dead".to_string(), "src-dead".to_string());
+        trim_forks(&mut forks, &live, now);
+        assert_eq!(forks.len(), 1);
+        assert_eq!(forks.get("keep-live").map(String::as_str), Some("src-live"));
+
+        let t = StickyTable::memory();
+        assert!(t.fork_get("at", now).is_none());
+        t.fork_note("", "k", now);
+        t.fork_note("at", "", now);
+        assert_eq!(t.len(now).1, 0);
+        t.fork_note("at", "k1", now);
+        assert_eq!(t.fork_get("at", now).as_deref(), Some("k1"));
+        t.fork_note("at", "k1", now);
+        assert_eq!(t.len(now).1, 1);
+        let big = StickyTable::memory();
+        big.put("alive", Stick::new("g", "w", "m", now));
+        for i in 0..=FORKS_KEPT {
+            big.fork_note(
+                &format!("at{i}"),
+                if i == 0 { "alive" } else { "ghost" },
+                now,
+            );
+        }
+        let (_, fcnt) = big.len(now);
+        assert_eq!(fcnt, 1);
+        assert_eq!(big.fork_get("at0", now).as_deref(), Some("alive"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "gw_affinity_4421_{}_{}",
+            std::process::id(),
+            crate::state::now_ms()
+        ));
+        let path = dir.join("nested").join("affinity.json");
+        let missing = StickyTable::with_path(path.clone());
+        assert_eq!(missing.get("k", now), None);
+        assert_eq!(missing.fork_get("f", now), None);
+        missing.save().unwrap();
+        assert!(path.is_file(), "save creates missing parent directories");
+
+        let path2 = dir.join("aff2.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        let t_sec = 1_700_000_000u64;
+        let base_ms = t_sec * 1000;
+        let write_file = |content: &serde_json::Value, secs: u64| {
+            std::fs::write(&path2, serde_json::to_vec(content).unwrap()).unwrap();
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path2)
+                .unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+                .unwrap();
+        };
+        write_file(
+            &json!({
+                "v": 1,
+                "sticks": {
+                    "k1": {"who": "A", "at": base_ms},
+                    "kX": {"who": "X", "at": 0},
+                    "kEmpty": {"who": "", "at": base_ms},
+                    "kFuture": {"who": "F", "at": base_ms + 1}
+                },
+                "forks": {"f_old": "k1"}
+            }),
+            t_sec,
+        );
+        let b = StickyTable::with_path(path2.clone());
+        assert_eq!(b.get("k1", base_ms).map(|s| s.who), Some("A".into()));
+        assert!(b.get("kX", base_ms).is_none());
+        assert!(b.get("kEmpty", base_ms).is_none());
+        assert!(b.get("kFuture", base_ms).is_none());
+        assert_eq!(b.fork_get("f_old", base_ms).as_deref(), Some("k1"));
+        assert_eq!(b.len(base_ms), (1, 1));
+
+        write_file(
+            &json!({
+                "v": 1,
+                "sticks": {"k2": {"who": "B", "at": base_ms}},
+                "forks": {"f_old": "k2", "f2": "k2"}
+            }),
+            t_sec,
+        );
+        assert!(
+            b.get("k2", base_ms).is_none(),
+            "same mtime as last reload does not re-read"
+        );
+        write_file(
+            &json!({
+                "v": 1,
+                "sticks": {"k2": {"who": "B", "at": base_ms}},
+                "forks": {"f_old": "k2", "f2": "k2"}
+            }),
+            t_sec + 10,
+        );
+        assert_eq!(b.get("k2", base_ms).map(|s| s.who), Some("B".into()));
+        assert_eq!(
+            b.fork_get("f_old", base_ms).as_deref(),
+            Some("k1"),
+            "reload keeps existing fork mapping"
+        );
+        assert_eq!(b.fork_get("f2", base_ms).as_deref(), Some("k2"));
+        assert_eq!(b.len(base_ms), (2, 2));
+
+        write_file(
+            &json!({
+                "v": 1,
+                "sticks": {
+                    "k1": {"who": "OLD", "at": base_ms / 2},
+                    "k2": {"who": "NEW", "at": base_ms + 100}
+                },
+                "forks": {"f_old": "k1", "f2": "k1"}
+            }),
+            t_sec + 20,
+        );
+        assert_eq!(
+            b.fork_get("f_old", base_ms + 200).as_deref(),
+            Some("k1"),
+            "fork_get triggers reload and keeps fork source"
+        );
+        assert_eq!(
+            b.get("k2", base_ms + 200).map(|s| s.who),
+            Some("NEW".into()),
+            "newer disk record replaces older in-memory record"
+        );
+        assert_eq!(
+            b.get("k1", base_ms + 200).map(|s| s.who),
+            Some("A".into()),
+            "older disk record does not replace newer in-memory record"
+        );
+
+        std::fs::write(&path2, b"{broken").unwrap();
+        {
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path2)
+                .unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(t_sec + 30))
+                .unwrap();
+        }
+        assert!(
+            b.get("zzz", base_ms + 200).is_none(),
+            "invalid disk json is ignored"
+        );
+        assert_eq!(b.get("k1", base_ms + 200).map(|s| s.who), Some("A".into()));
+        write_file(
+            &json!({
+                "v": 1,
+                "sticks": {"k3": {"who": "C", "at": base_ms}},
+                "forks": {"f3": "k3"}
+            }),
+            t_sec + 40,
+        );
+        assert_eq!(b.get("k3", base_ms + 200).map(|s| s.who), Some("C".into()));
+        assert_eq!(b.fork_get("f3", base_ms + 200).as_deref(), Some("k3"));
+
+        let path3 = dir.join("save.json");
+        let t_save = StickyTable::with_path(path3.clone());
+        let rnow = crate::state::now_ms();
+        t_save.put("live1", Stick::new("g", "w1", "m", rnow));
+        t_save.put("live2", Stick::new("g", "w2", "m", rnow));
+        t_save.put("expired", Stick::new("g", "we", "m", 1));
+        t_save.fork_note("f_live", "live1", rnow);
+        t_save.fork_note("f_dead", "expired", rnow);
+        t_save.save().unwrap();
+        let raw: SticksFile = serde_json::from_slice(&std::fs::read(&path3).unwrap()).unwrap();
+        assert_eq!(raw.v, 1);
+        assert!(raw.sticks.contains_key("live1"));
+        assert!(raw.sticks.contains_key("live2"));
+        assert!(
+            !raw.sticks.contains_key("expired"),
+            "save drops expired sticks"
+        );
+        assert_eq!(
+            raw.forks.get("f_dead").map(String::as_str),
+            Some("expired"),
+            "forks under cap are written as-is"
+        );
+        assert_eq!(
+            t_save.inner.lock().mod_mtime,
+            StickyTable::file_mtime(&path3)
+        );
+
+        let g1 = global();
+        let g2 = global_with(None);
+        assert!(Arc::ptr_eq(&g1, &g2));
+        let g3 = global_with(Some(std::env::temp_dir().join("never_used_4421.json")));
+        assert!(Arc::ptr_eq(&g1, &g3));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
