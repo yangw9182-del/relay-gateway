@@ -580,4 +580,249 @@ mod tests {
         assert_eq!(dur(12_000), "12s");
         assert_eq!(dur(100_000), "1m40s");
     }
+    // ---- §4.405：bodyroom.rs 三个纯测试：BodyFull 文案与 dur 各档位、room_size 非整 MiB 取整与下限；默认 wait_ms/常量、BodyRoomGuard Debug、直接 let_in 的超大独占与队列阻塞顺序、give 未知 id 与已释放 id 不扣减不下溢；take 同 id 补差额/更小不缩、wait_ms=0 即时超时移除队列且不占房、首次测量只由大体积触发 ----
+
+    #[test]
+    fn body_full_display_dur_boundaries_and_room_size_rounding_edges() {
+        assert_eq!(dur(0), "0ms");
+        assert_eq!(dur(950), "950ms");
+        assert_eq!(dur(999), "999ms");
+        assert_eq!(dur(1000), "1s");
+        assert_eq!(dur(1999), "1s");
+        assert_eq!(dur(59_999), "59s");
+        assert_eq!(dur(60_000), "1m0s");
+        assert_eq!(dur(61_500), "1m1s");
+        assert_eq!(dur(100_000), "1m40s");
+        assert_eq!(dur(3_600_000), "60m0s");
+        assert_eq!(BODY_ROOM_FREE, MIB);
+        assert_eq!(BODY_ROOM_WAIT_MS, 100_000);
+        assert_eq!(BODY_ROOM_FLOOR, 64 * MIB);
+
+        let e = BodyFull {
+            n: 200 * MIB,
+            held: 60 * MIB,
+            room: 64 * MIB,
+            why: "test".into(),
+            waited_ms: 100_000,
+        };
+        assert_eq!(e.clone(), e);
+        let _: &dyn std::error::Error = &e;
+        assert_eq!(
+            e.to_string(),
+            "magpie is serving 60 MiB of request bodies at once, as much as it holds (64 MiB, test), and none of them ended within 1m40s to make room for this 200 MiB one; the provider was not asked"
+        );
+        // MiB 截断向下取整：不足 1 MiB 的请求与占用于文案里都显示 0 MiB；空 why 保留括号里的空位。
+        let e0 = BodyFull {
+            n: MIB - 1,
+            held: 0,
+            room: 0,
+            why: String::new(),
+            waited_ms: 0,
+        };
+        assert_eq!(
+            e0.to_string(),
+            "magpie is serving 0 MiB of request bodies at once, as much as it holds (0 MiB, ), and none of them ended within 0ms to make room for this 0 MiB one; the provider was not asked"
+        );
+
+        // room_size：下限 64 MiB 永远生效；why 用 total >> 20 的整 MiB。
+        assert_eq!(room_size(Some(1)).0, BODY_ROOM_FLOOR);
+        assert_eq!(
+            room_size(Some(1)).1,
+            "a thirty-second of 0 MiB (the computer's memory)"
+        );
+        assert_eq!(room_size(Some(96 * MIB)).0, BODY_ROOM_FLOOR);
+        assert_eq!(
+            room_size(Some(96 * MIB)).1,
+            "a thirty-second of 96 MiB (the computer's memory)"
+        );
+        // 恰好 32 * 64 MiB：total/32 就是下限；少 1 字节仍被下限托住。
+        let base = 32 * BODY_ROOM_FLOOR;
+        assert_eq!(room_size(Some(base)).0, BODY_ROOM_FLOOR);
+        assert_eq!(room_size(Some(base - 1)).0, BODY_ROOM_FLOOR);
+        // 16 GiB + 1 MiB - 1：除法向下取整多出 32767 字节，why 的 MiB 仍为 16384。
+        let total = 16 * (1 << 30) + MIB - 1;
+        assert_eq!(room_size(Some(total)).0, 512 * MIB + (MIB - 1) / 32);
+        assert_eq!(
+            room_size(Some(total)).1,
+            "a thirty-second of 16384 MiB (the computer's memory)"
+        );
+        // 0 与 None 都表示未知，不带上限说明。
+        assert_eq!(room_size(Some(0)), (0, String::new()));
+        assert_eq!(room_size(None), (0, String::new()));
+    }
+
+    #[test]
+    fn body_room_defaults_helpers_and_let_in_direct_edges() {
+        // Default 走 new()：等房上限等于常量；with_wait_ms 原样保存。新房间尚未测量，占用与队列为空。
+        let d = BodyRoom::default();
+        assert_eq!(d.wait_ms, BODY_ROOM_WAIT_MS);
+        assert_eq!(BodyRoom::with_wait_ms(7).wait_ms, 7);
+        assert_eq!(BodyRoom::with_wait_ms(0).wait_ms, 0);
+        assert!(!d.sized());
+        assert_eq!(d.held(), 0);
+        assert_eq!(d.queued(), 0);
+
+        // 直接灌队列让 let_in 一次放行多人：两人合起来正好等于房间，按 FIFO 全部放行并记账。
+        let b = Arc::new(BodyRoom::with_wait_ms(1));
+        {
+            let mut g = b.inner.lock();
+            g.room = 100 * MIB;
+            let (tx1, mut rx1) = oneshot::channel();
+            let a1 = Arc::new(AtomicBool::new(false));
+            g.queue.push_back(Waiter {
+                id: 1,
+                n: 60 * MIB,
+                tx: tx1,
+                admitted: a1.clone(),
+            });
+            let (tx2, mut rx2) = oneshot::channel();
+            let a2 = Arc::new(AtomicBool::new(false));
+            g.queue.push_back(Waiter {
+                id: 2,
+                n: 40 * MIB,
+                tx: tx2,
+                admitted: a2.clone(),
+            });
+            let (tx3, mut rx3) = oneshot::channel();
+            let a3 = Arc::new(AtomicBool::new(false));
+            g.queue.push_back(Waiter {
+                id: 3,
+                n: MIB,
+                tx: tx3,
+                admitted: a3.clone(),
+            });
+            let_in(&mut g);
+            assert_eq!(g.held, 100 * MIB);
+            assert_eq!(g.by.len(), 2);
+            assert_eq!(g.by.get(&1), Some(&(60 * MIB)));
+            assert_eq!(g.by.get(&2), Some(&(40 * MIB)));
+            assert!(a1.load(Ordering::SeqCst) && a2.load(Ordering::SeqCst));
+            assert!(!a3.load(Ordering::SeqCst));
+            assert_eq!(g.queue.len(), 1);
+            assert_eq!(g.queue.front().map(|w| w.id), Some(3));
+            assert!(rx1.try_recv().is_ok());
+            assert!(rx2.try_recv().is_ok());
+            assert!(rx3.try_recv().is_err());
+        }
+
+        // 比整个房间还大的体在没人占房时独占放行；它占着时后面连小体也进不来。
+        let b2 = Arc::new(BodyRoom::with_wait_ms(1));
+        let a2;
+        let mut rx2;
+        {
+            let mut g = b2.inner.lock();
+            g.room = 64 * MIB;
+            let (tx1, mut rx1) = oneshot::channel();
+            let a1 = Arc::new(AtomicBool::new(false));
+            g.queue.push_back(Waiter {
+                id: 10,
+                n: 200 * MIB,
+                tx: tx1,
+                admitted: a1.clone(),
+            });
+            let (tx2, rx2b) = oneshot::channel();
+            a2 = Arc::new(AtomicBool::new(false));
+            g.queue.push_back(Waiter {
+                id: 11,
+                n: MIB,
+                tx: tx2,
+                admitted: a2.clone(),
+            });
+            rx2 = rx2b;
+            let_in(&mut g);
+            assert_eq!(g.held, 200 * MIB);
+            assert_eq!(g.by.len(), 1);
+            assert_eq!(g.by.get(&10), Some(&(200 * MIB)));
+            assert!(a1.load(Ordering::SeqCst) && !a2.load(Ordering::SeqCst));
+            assert_eq!(g.queue.len(), 1);
+            assert!(rx1.try_recv().is_ok());
+            assert!(rx2.try_recv().is_err());
+        }
+        // give 未知 id 不动账，也不会把进不来的队列成员放进去；give 已释放 id 只清 map 不动 held。
+        b2.give(999);
+        assert_eq!(b2.held(), 200 * MIB);
+        assert_eq!(b2.queued(), 1);
+        b2.give(10);
+        assert_eq!(b2.held(), MIB);
+        assert_eq!(b2.queued(), 0);
+        assert!(a2.load(Ordering::SeqCst));
+        assert!(rx2.try_recv().is_ok());
+        b2.give(10);
+        assert_eq!(b2.held(), MIB);
+        b2.give(11);
+        assert_eq!(b2.held(), 0);
+
+        // BodyRoomGuard 的 Debug 只写 id。
+        let other = Arc::new(BodyRoom::with_wait_ms(3));
+        let guard = BodyRoomGuard {
+            room: other.clone(),
+            id: 42,
+        };
+        assert_eq!(format!("{guard:?}"), "BodyRoomGuard { id: 42 }");
+        drop(guard);
+        assert_eq!(other.held(), 0);
+        assert_eq!(other.queued(), 0);
+    }
+
+    #[test]
+    fn body_room_take_zero_wait_timeout_same_id_and_first_measure_edges() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // 同一 id 已占 40 MiB：小于 FREE 的第二次读直接早退；更小或相等的重读不缩账；更大只补差额。
+            let b = room_of(64 * MIB);
+            let g = b.take(1, 40 * MIB).await.unwrap().unwrap();
+            assert!(b.take(1, BODY_ROOM_FREE - 1).await.unwrap().is_none());
+            assert_eq!(b.held(), 40 * MIB);
+            assert!(b.take(1, 20 * MIB).await.unwrap().is_none());
+            assert_eq!(b.held(), 40 * MIB);
+            assert!(b.take(1, 40 * MIB).await.unwrap().is_none());
+            assert_eq!(b.held(), 40 * MIB);
+            assert!(b.take(1, 55 * MIB).await.unwrap().is_none());
+            assert_eq!(b.held(), 55 * MIB);
+            drop(g);
+            assert_eq!(b.held(), 0);
+            // 重复归还同一个 id：map 里已经没有，不扣减不上溢/下溢。
+            b.give(1);
+            assert_eq!(b.held(), 0);
+            b.give(2);
+            assert_eq!(b.held(), 0);
+
+            // wait_ms = 0：被挡住的 take 立即超时，队列清掉自己、不占房，现状写进 BodyFull。
+            let z = room_waiting(64 * MIB, 0);
+            let hold = z.take(2, 60 * MIB).await.unwrap().unwrap();
+            let err = z.take(3, 30 * MIB).await.unwrap_err();
+            assert_eq!(err.n, 30 * MIB);
+            assert_eq!(err.held, 60 * MIB);
+            assert_eq!(err.room, 64 * MIB);
+            assert_eq!(err.why, "test");
+            assert_eq!(err.waited_ms, 0);
+            assert_eq!(z.queued(), 0);
+            assert_eq!(z.held(), 60 * MIB);
+            drop(hold);
+            assert_eq!(z.held(), 0);
+
+            // 全新房间：小体不触发测量；第一个 >= FREE 的体才测量一次（结果取决于本机内存，可能不设上限）。
+            let n = Arc::new(BodyRoom::new());
+            assert!(!n.sized());
+            assert!(n.take(1, 0).await.unwrap().is_none());
+            assert!(n.take(1, BODY_ROOM_FREE - 1).await.unwrap().is_none());
+            assert!(!n.sized());
+            assert_eq!(n.held(), 0);
+            let g = n.take(2, BODY_ROOM_FREE).await.unwrap();
+            assert!(n.sized());
+            assert_eq!(n.queued(), 0);
+            let want = if g.is_some() { BODY_ROOM_FREE } else { 0 };
+            assert_eq!(n.held(), want);
+            drop(g);
+            assert_eq!(n.held(), 0);
+            // 测过一次后 room 固定：之后无论多少请求都不再改 sized。
+            let again = n.take(3, 2 * MIB).await.unwrap();
+            assert!(n.sized());
+            drop(again);
+            assert_eq!(n.held(), 0);
+        });
+    }
 }
