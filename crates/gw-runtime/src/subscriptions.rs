@@ -2500,4 +2500,1084 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // ---- §4.427：subscriptions.rs 三个纯测试直测 provider 常量/meta/token_tail/SubAccount serde、SubStore 懒加载/落盘/账号维护、exposed_models/resolve/pick/record_outcome 与 JWT/Codex/CodeAssist 构造 ----
+    fn sub_tmp_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "gw_sub_4427_{}_{}_{}",
+            tag,
+            std::process::id(),
+            random_hex(8)
+        ))
+    }
+
+    fn sub_full(id: &str, label: &str, token: &str) -> SubAccount {
+        SubAccount {
+            id: id.to_string(),
+            label: label.to_string(),
+            access_token: token.to_string(),
+            ..SubAccount::default()
+        }
+    }
+
+    fn sub_jwt(claims: &Value) -> String {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
+        format!(
+            "{}.{}.sig",
+            URL_SAFE_NO_PAD.encode(b"{\"alg\":\"none\"}"),
+            URL_SAFE_NO_PAD.encode(claims.to_string().as_bytes())
+        )
+    }
+
+    #[test]
+    fn provider_constants_meta_token_tail_and_subaccount_serde_edges() {
+        assert_eq!(CODEX_CLIENT_ID, "app_EMoamEEZ73f0CkXaXp7hrann");
+        assert_eq!(
+            CODEX_AUTHORIZE_URL,
+            "https://auth.openai.com/oauth/authorize"
+        );
+        assert_eq!(CODEX_TOKEN_URL, "https://auth.openai.com/oauth/token");
+        assert_eq!(
+            CODEX_DEVICE_USERCODE_URL,
+            "https://auth.openai.com/api/accounts/deviceauth/usercode"
+        );
+        assert_eq!(
+            CODEX_DEVICE_TOKEN_URL,
+            "https://auth.openai.com/api/accounts/deviceauth/token"
+        );
+        assert_eq!(CODEX_BASE_URL, "https://chatgpt.com/backend-api/codex");
+        assert_eq!(
+            CODEX_SCOPES,
+            "openid profile email offline_access api.connectors.read api.connectors.invoke"
+        );
+        assert_eq!(COPILOT_CLIENT_ID, "Iv1.b507a08c87ecfe98");
+        assert_eq!(
+            COPILOT_DEVICE_CODE_URL,
+            "https://github.com/login/device/code"
+        );
+        assert_eq!(
+            COPILOT_ACCESS_TOKEN_URL,
+            "https://github.com/login/oauth/access_token"
+        );
+        assert_eq!(
+            COPILOT_SESSION_URL,
+            "https://api.github.com/copilot_internal/v2/token"
+        );
+        assert_eq!(COPILOT_BASE_URL, "https://api.githubcopilot.com");
+        assert_eq!(
+            GOOGLE_AUTHORIZE_URL,
+            "https://accounts.google.com/o/oauth2/v2/auth"
+        );
+        assert_eq!(GOOGLE_TOKEN_URL, "https://oauth2.googleapis.com/token");
+        assert_eq!(
+            GOOGLE_USERINFO_URL,
+            "https://www.googleapis.com/oauth2/v2/userinfo?alt=json"
+        );
+        assert_eq!(CODEASSIST_PROD, "https://cloudcode-pa.googleapis.com");
+        assert_eq!(
+            GEMINI_CLIENT_ID,
+            "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com"
+        );
+        assert_eq!(GEMINI_CLIENT_SECRET, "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");
+        assert_eq!(CLAUDE_BASE_URL, "https://api.anthropic.com");
+
+        assert_eq!(
+            ALL_PROVIDERS,
+            [
+                "workbuddy",
+                "workbuddy_intl",
+                "trae",
+                "codex",
+                "copilot",
+                "gemini",
+                "claude",
+                "qoder",
+                "codearts",
+                "doubao"
+            ]
+        );
+        for (i, name) in ALL_PROVIDERS.iter().enumerate() {
+            for other in ALL_PROVIDERS.iter().skip(i + 1) {
+                assert_ne!(name, other);
+            }
+        }
+
+        let expected: [(&str, &str, &str, bool, bool, bool); 10] = [
+            (
+                "workbuddy",
+                "WorkBuddy CN（腾讯 CodeBuddy）",
+                "wb/",
+                true,
+                false,
+                true,
+            ),
+            (
+                "workbuddy_intl",
+                "WorkBuddy Intl（海外版）",
+                "wb-intl/",
+                true,
+                false,
+                true,
+            ),
+            ("trae", "Trae CN / SOLO", "trae/", true, false, true),
+            ("codex", "ChatGPT / Codex OAuth", "codex/", true, true, true),
+            ("copilot", "GitHub Copilot", "copilot/", false, true, true),
+            (
+                "gemini",
+                "Google Gemini CLI / Antigravity",
+                "gemini/",
+                true,
+                false,
+                true,
+            ),
+            (
+                "claude",
+                "Claude Code Subscription",
+                "claude/",
+                false,
+                false,
+                true,
+            ),
+            (
+                "qoder",
+                "Qoder（COSY 加密网关）",
+                "qoder/",
+                true,
+                true,
+                true,
+            ),
+            (
+                "codearts",
+                "华为云码道 CodeArts",
+                "codearts/",
+                true,
+                false,
+                true,
+            ),
+            (
+                "doubao",
+                "豆包 Doubao（Cookie / 签到）",
+                "doubao/",
+                false,
+                false,
+                true,
+            ),
+        ];
+        for (id, name, prefix, browser, device, local) in expected {
+            let m = provider_meta(id).unwrap();
+            assert_eq!(m.id, id);
+            assert_eq!(m.name, name, "{id}");
+            assert_eq!(m.prefix, prefix, "{id}");
+            assert_eq!(m.supports_browser_oauth, browser, "{id}");
+            assert_eq!(m.supports_device_code, device, "{id}");
+            assert_eq!(m.supports_local_import, local, "{id}");
+            assert!(!m.description.is_empty(), "{id}");
+            assert!(!m.models.is_empty(), "{id}");
+            let v = serde_json::to_value(&m).unwrap();
+            assert_eq!(v["id"], id);
+            assert_eq!(v["name"], name);
+            assert_eq!(v["prefix"], prefix);
+            assert_eq!(v["supports_browser_oauth"], browser);
+            assert_eq!(v["supports_device_code"], device);
+            assert_eq!(v["supports_local_import"], local);
+            assert_eq!(v["models"].as_array().unwrap().len(), m.models.len());
+        }
+        assert_eq!(
+            provider_meta("workbuddy").unwrap().models,
+            workbuddy::workbuddy_builtin_models()
+        );
+        assert_eq!(
+            provider_meta("workbuddy_intl").unwrap().models,
+            workbuddy::workbuddy_builtin_models()
+        );
+        assert_eq!(
+            provider_meta("trae").unwrap().models,
+            trae_auth::trae_builtin_models()
+        );
+        assert_eq!(
+            provider_meta("codex").unwrap().models,
+            &[
+                "gpt-5.4",
+                "gpt-5.3-codex",
+                "gpt-5.2-codex",
+                "gpt-5.1-codex-mini",
+                "gpt-5"
+            ]
+        );
+        assert_eq!(
+            provider_meta("copilot").unwrap().models,
+            &[
+                "claude-sonnet-4",
+                "gpt-4.1",
+                "gpt-5",
+                "gemini-2.5-pro",
+                "o4-mini"
+            ]
+        );
+        assert_eq!(
+            provider_meta("gemini").unwrap().models,
+            &[
+                "gemini-2.5-pro",
+                "gemini-2.5-flash",
+                "gemini-3-flash",
+                "claude-sonnet-4-6"
+            ]
+        );
+        assert_eq!(
+            provider_meta("claude").unwrap().models,
+            &[
+                "claude-sonnet-4-6",
+                "claude-opus-4-6",
+                "claude-haiku-4-5-20251001",
+                "claude-sonnet-4-20250514"
+            ]
+        );
+        assert_eq!(provider_meta("qoder").unwrap().models, QODER_BUILTIN_MODELS);
+        assert_eq!(
+            provider_meta("codearts").unwrap().models,
+            CODEARTS_BUILTIN_MODELS
+        );
+        assert_eq!(
+            provider_meta("doubao").unwrap().models,
+            DOUBAO_BUILTIN_MODELS
+        );
+        assert!(provider_meta("unknown").is_none());
+        assert!(provider_meta("WorkBuddy").is_none());
+        assert!(provider_meta("").is_none());
+
+        assert_eq!(token_tail(""), "***");
+        assert_eq!(token_tail("123456"), "***");
+        assert_eq!(token_tail("1234567"), "...4567");
+        assert_eq!(token_tail("abcdefghij"), "...ghij");
+        assert_eq!(token_tail("一二三四五六"), "***");
+        assert_eq!(token_tail("一二三四五六七"), "...四五六七");
+        assert!(!token_tail("sk-secret-987654321").contains("secret"));
+
+        let empty = SubStoreFile::default();
+        assert!(empty.providers.is_empty());
+        assert!(!compute_any_enabled(&empty));
+        let mut f = SubStoreFile::default();
+        f.providers.insert(
+            "workbuddy".into(),
+            SubProviderConfig {
+                enabled: true,
+                base_url_override: None,
+                accounts: vec![SubAccount::default()],
+            },
+        );
+        assert!(!compute_any_enabled(&f), "empty token is not active");
+        f.providers.get_mut("workbuddy").unwrap().accounts[0].access_token = "t".into();
+        assert!(compute_any_enabled(&f));
+        f.providers.get_mut("workbuddy").unwrap().accounts[0].enabled = false;
+        assert!(!compute_any_enabled(&f), "disabled account is not active");
+        f.providers.get_mut("workbuddy").unwrap().accounts[0].enabled = true;
+        f.providers.get_mut("workbuddy").unwrap().enabled = false;
+        assert!(!compute_any_enabled(&f), "disabled provider is not active");
+        f.providers.insert(
+            "codex".into(),
+            SubProviderConfig {
+                enabled: true,
+                base_url_override: Some("https://x".into()),
+                accounts: vec![SubAccount::default()],
+            },
+        );
+        assert!(!compute_any_enabled(&f));
+        f.providers.get_mut("codex").unwrap().accounts[0].access_token = "tok".into();
+        assert!(compute_any_enabled(&f));
+
+        let d = SubAccount::default();
+        assert_eq!(d.id, "");
+        assert_eq!(d.label, "");
+        assert!(d.enabled);
+        assert_eq!(d.access_token, "");
+        assert!(d.refresh_token.is_none());
+        assert!(d.expires_at.is_none());
+        assert!(d.user_id.is_none());
+        assert!(d.account_id.is_none());
+        assert!(d.enterprise_id.is_none());
+        assert!(d.domain.is_none());
+        assert!(d.project_id.is_none());
+        assert!(d.device.is_none());
+        assert!(d.proxy.is_none());
+        assert!(d.base_url_override.is_none());
+        assert_eq!(d.ok_count, 0);
+        assert_eq!(d.fail_count, 0);
+        assert_eq!(d.cooldown_until, 0);
+        assert!(d.last_error.is_none());
+        assert!(d.tags.is_empty());
+        let dv = serde_json::to_value(&d).unwrap();
+        assert_eq!(dv["enabled"], true);
+        assert_eq!(dv["id"], "");
+        assert!(dv["refresh_token"].is_null());
+        assert_eq!(dv["tags"], json!([]));
+        let minimal: SubAccount =
+            serde_json::from_value(json!({"id": "a", "label": "l", "access_token": "t"})).unwrap();
+        assert!(minimal.enabled);
+        assert!(minimal.refresh_token.is_none());
+        assert_eq!(minimal.ok_count, 0);
+        let off: SubAccount = serde_json::from_value(
+            json!({"id": "a", "label": "l", "access_token": "t", "enabled": false}),
+        )
+        .unwrap();
+        assert!(!off.enabled);
+        assert!(serde_json::from_value::<SubAccount>(json!({})).is_err());
+        assert!(serde_json::from_value::<SubAccount>(json!({"id": "a"})).is_err());
+        let full = SubAccount {
+            id: "id".into(),
+            label: "lb".into(),
+            enabled: false,
+            access_token: "tok".into(),
+            refresh_token: Some("rt".into()),
+            expires_at: Some(77),
+            user_id: Some("u".into()),
+            account_id: Some("ac".into()),
+            enterprise_id: Some("en".into()),
+            domain: Some("d".into()),
+            project_id: Some("p".into()),
+            device: None,
+            proxy: Some("http://p".into()),
+            base_url_override: Some("https://b".into()),
+            ok_count: 3,
+            fail_count: 2,
+            cooldown_until: 99,
+            last_error: Some("err".into()),
+            tags: vec!["x".into(), "y".into()],
+        };
+        let back: SubAccount =
+            serde_json::from_str(&serde_json::to_string(&full).unwrap()).unwrap();
+        assert_eq!(back.id, "id");
+        assert_eq!(back.label, "lb");
+        assert!(!back.enabled);
+        assert_eq!(back.access_token, "tok");
+        assert_eq!(back.refresh_token.as_deref(), Some("rt"));
+        assert_eq!(back.expires_at, Some(77));
+        assert_eq!(back.user_id.as_deref(), Some("u"));
+        assert_eq!(back.account_id.as_deref(), Some("ac"));
+        assert_eq!(back.enterprise_id.as_deref(), Some("en"));
+        assert_eq!(back.domain.as_deref(), Some("d"));
+        assert_eq!(back.project_id.as_deref(), Some("p"));
+        assert!(back.device.is_none());
+        assert_eq!(back.proxy.as_deref(), Some("http://p"));
+        assert_eq!(back.base_url_override.as_deref(), Some("https://b"));
+        assert_eq!(back.ok_count, 3);
+        assert_eq!(back.fail_count, 2);
+        assert_eq!(back.cooldown_until, 99);
+        assert_eq!(back.last_error.as_deref(), Some("err"));
+        assert_eq!(back.tags, vec!["x".to_string(), "y".to_string()]);
+
+        let cfg: SubProviderConfig = serde_json::from_value(json!({})).unwrap();
+        assert!(!cfg.enabled);
+        assert!(cfg.base_url_override.is_none());
+        assert!(cfg.accounts.is_empty());
+        let sf: SubStoreFile = serde_json::from_value(json!({})).unwrap();
+        assert!(sf.providers.is_empty());
+        let sf2: SubStoreFile = serde_json::from_value(json!({
+            "providers": {
+                "workbuddy": {
+                    "enabled": true,
+                    "accounts": [{"id": "a", "label": "l", "access_token": "t"}]
+                }
+            }
+        }))
+        .unwrap();
+        assert!(sf2.providers["workbuddy"].enabled);
+        assert_eq!(sf2.providers["workbuddy"].accounts.len(), 1);
+        assert!(sf2.providers["workbuddy"].accounts[0].enabled);
+    }
+
+    #[test]
+    fn substore_open_save_views_upsert_delete_tags_and_import_edges() {
+        let dir = sub_tmp_dir("store");
+        let store = SubStore::open_lazy(&dir);
+        let file = dir.join("subscriptions.json");
+        assert_eq!(store.path(), file.as_path());
+        assert!(!store.any_enabled());
+        assert!(store.state.read().is_none());
+        assert!(!file.exists());
+        assert!(store.export_snapshot().providers.is_empty());
+
+        let views = store.list_views();
+        assert_eq!(views.len(), 10);
+        for (v, want_id) in views.iter().zip(ALL_PROVIDERS.iter()) {
+            assert_eq!(v.id, *want_id);
+            assert!(!v.enabled);
+            assert_eq!(v.account_count, 0);
+            assert_eq!(v.active_count, 0);
+            assert!(v.base_url_override.is_none());
+            assert!(v.accounts.is_empty());
+            let meta = provider_meta(want_id).unwrap();
+            assert_eq!(v.name, meta.name);
+            assert_eq!(v.prefix, meta.prefix);
+            assert_eq!(v.description, meta.description);
+            assert_eq!(v.supports_browser_oauth, meta.supports_browser_oauth);
+            assert_eq!(v.supports_device_code, meta.supports_device_code);
+            assert_eq!(v.supports_local_import, meta.supports_local_import);
+            assert_eq!(v.models.len(), meta.models.len());
+            for (m, raw) in v.models.iter().zip(meta.models.iter()) {
+                assert_eq!(*m, format!("{}{raw}", meta.prefix));
+            }
+        }
+
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&file, "not-json").unwrap();
+        let s_bad = SubStore::open_lazy(&dir);
+        assert!(!s_bad.any_enabled());
+        assert!(s_bad.state.read().is_none());
+        std::fs::write(
+            &file,
+            r#"{"providers":{"workbuddy":{"enabled":true,"accounts":[]}}}"#,
+        )
+        .unwrap();
+        let s_none = SubStore::open_lazy(&dir);
+        assert!(!s_none.any_enabled());
+        assert!(s_none.state.read().is_none());
+        std::fs::write(
+            &file,
+            r#"{"providers":{"workbuddy":{"enabled":true,"accounts":[{"id":"a","label":"l","access_token":""}]}}}"#,
+        )
+        .unwrap();
+        let s_blank = SubStore::open_lazy(&dir);
+        assert!(!s_blank.any_enabled());
+        assert!(s_blank.state.read().is_none());
+        assert_eq!(s_blank.list_views()[0].account_count, 1);
+        assert_eq!(s_blank.list_views()[0].active_count, 0);
+        std::fs::write(
+            &file,
+            r#"{"providers":{"codex":{"enabled":true,"accounts":[{"id":"c","label":"l","access_token":"tok1234567"}]}}}"#,
+        )
+        .unwrap();
+        let s_live = SubStore::open_lazy(&dir);
+        assert!(s_live.any_enabled());
+        assert!(s_live.state.read().is_some());
+        let lv = s_live.list_views();
+        let cx = lv.iter().find(|v| v.id == "codex").unwrap();
+        assert!(cx.enabled);
+        assert_eq!(cx.account_count, 1);
+        assert_eq!(cx.active_count, 1);
+        assert_eq!(cx.accounts[0].id, "c");
+        assert_eq!(cx.accounts[0].token_tail, "...4567");
+        std::fs::remove_file(&file).unwrap();
+
+        assert_eq!(
+            store.toggle_provider("nope", true).unwrap_err(),
+            "未知订阅反代池: nope"
+        );
+        assert_eq!(
+            store
+                .set_base_url_override("nope", Some("x".into()))
+                .unwrap_err(),
+            "未知订阅反代池: nope"
+        );
+        store.toggle_provider("workbuddy", true).unwrap();
+        assert!(!store.any_enabled());
+        assert!(
+            store.state.read().is_none(),
+            "enabled pool without accounts keeps zero memory"
+        );
+        assert!(file.exists());
+        let disk: SubStoreFile =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert!(disk.providers["workbuddy"].enabled);
+        assert!(store.list_views()[0].enabled);
+        store.toggle_provider("workbuddy", false).unwrap();
+        assert!(!file.exists());
+        assert!(store.state.read().is_none());
+
+        assert_eq!(
+            store
+                .upsert_account("nope", SubAccount::default(), true)
+                .unwrap_err(),
+            "未知订阅反代池: nope"
+        );
+        let a1 = store
+            .upsert_account("workbuddy", acct("wb_a", "tok_a_1234567890"), true)
+            .unwrap();
+        assert!(a1.id.starts_with("workbuddy_"));
+        assert_eq!(a1.id.len(), "workbuddy_".len() + 10);
+        assert!(a1.id["workbuddy_".len()..]
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit()));
+        assert!(store.any_enabled());
+        assert!(store.state.read().is_some());
+        assert!(file.exists());
+        let disk_text = std::fs::read_to_string(&file).unwrap();
+        assert!(disk_text.contains("\n  \"providers\""));
+        assert!(!dir.join("subscriptions.json.tmp").exists());
+
+        let views = store.list_views();
+        let wb = views.iter().find(|v| v.id == "workbuddy").unwrap();
+        assert!(wb.enabled);
+        assert_eq!(wb.account_count, 1);
+        assert_eq!(wb.active_count, 1);
+        assert_eq!(wb.accounts.len(), 1);
+        let av = &wb.accounts[0];
+        assert_eq!(av.id, a1.id);
+        assert_eq!(av.label, "wb_a");
+        assert!(av.enabled);
+        assert_eq!(av.token_tail, "...7890");
+        assert!(!av.has_refresh);
+        assert_eq!(av.ok_count, 0);
+        assert_eq!(av.fail_count, 0);
+        assert_eq!(av.cooldown_until, 0);
+        assert!(av.last_error.is_none());
+        assert!(av.tags.is_empty());
+        assert!(av.expires_at.is_none());
+        assert!(av.user_id.is_none());
+        assert!(av.project_id.is_none());
+
+        store.record_outcome("workbuddy", &a1.id, true, Some("should-clear".into()));
+        let st = store.state.read().clone().unwrap();
+        let acc = &st.providers["workbuddy"].accounts[0];
+        assert_eq!(acc.ok_count, 1);
+        assert_eq!(acc.fail_count, 0);
+        assert!(acc.last_error.is_none());
+        assert_eq!(acc.cooldown_until, 0);
+        let t0 = now_epoch_secs();
+        store.record_outcome("workbuddy", &a1.id, false, Some("boom".into()));
+        let t1 = now_epoch_secs();
+        let st = store.state.read().clone().unwrap();
+        let acc = &st.providers["workbuddy"].accounts[0];
+        assert_eq!(acc.ok_count, 1);
+        assert_eq!(acc.fail_count, 1);
+        assert_eq!(acc.last_error.as_deref(), Some("boom"));
+        assert!(acc.cooldown_until >= t0 + 45 && acc.cooldown_until <= t1 + 45);
+        let before = serde_json::to_value(store.state.read().clone().unwrap()).unwrap();
+        store.record_outcome("workbuddy", "missing", false, Some("x".into()));
+        store.record_outcome("nope", &a1.id, false, Some("x".into()));
+        let after = serde_json::to_value(store.state.read().clone().unwrap()).unwrap();
+        assert_eq!(before, after);
+
+        let mut repl = acct("wb_a", "tok_a_new_000000");
+        repl.id = "ignored".into();
+        repl.ok_count = 9;
+        repl.fail_count = 9;
+        repl.cooldown_until = 12345;
+        repl.last_error = Some("old".into());
+        let saved = store.upsert_account("workbuddy", repl, false).unwrap();
+        assert_eq!(saved.id, a1.id);
+        assert_eq!(saved.ok_count, 1);
+        assert_eq!(saved.fail_count, 1);
+        assert_eq!(saved.access_token, "tok_a_new_000000");
+        assert_eq!(saved.cooldown_until, 12345);
+        assert_eq!(saved.last_error.as_deref(), Some("old"));
+        assert_eq!(store.list_views()[0].account_count, 1);
+
+        let mut u1 = acct("wb_u1", "tok_u1_1234567");
+        u1.id = "uid-one".into();
+        u1.user_id = Some("u-9".into());
+        let su1 = store.upsert_account("workbuddy", u1, false).unwrap();
+        assert_eq!(su1.id, "uid-one");
+        let mut u2 = acct("wb_u2", "tok_u2_1234567");
+        u2.user_id = Some("u-9".into());
+        let su2 = store.upsert_account("workbuddy", u2, false).unwrap();
+        assert_eq!(su2.id, "uid-one");
+        assert_eq!(su2.label, "wb_u2");
+        assert_eq!(store.list_views()[0].account_count, 2);
+
+        assert!(!store.set_account_tags("nope", "x", vec![]).unwrap());
+        assert!(!store
+            .set_account_tags("workbuddy", "missing", vec![])
+            .unwrap());
+        assert!(store
+            .set_account_tags(
+                "workbuddy",
+                "uid-one",
+                vec!["  a ".into(), "".into(), "   ".into(), "b".into()],
+            )
+            .unwrap());
+        let views = store.list_views();
+        let tags = views[0]
+            .accounts
+            .iter()
+            .find(|a| a.id == "uid-one")
+            .unwrap()
+            .tags
+            .clone();
+        assert_eq!(tags, vec!["a".to_string(), "b".to_string()]);
+
+        assert!(!store.toggle_account("nope", "x", false).unwrap());
+        assert!(!store.toggle_account("workbuddy", "missing", false).unwrap());
+        assert!(store.toggle_account("workbuddy", "uid-one", false).unwrap());
+        let views = store.list_views();
+        assert!(
+            !views[0]
+                .accounts
+                .iter()
+                .find(|a| a.id == "uid-one")
+                .unwrap()
+                .enabled
+        );
+        assert!(
+            views[0]
+                .accounts
+                .iter()
+                .find(|a| a.id == a1.id)
+                .unwrap()
+                .enabled
+        );
+        assert_eq!(views[0].active_count, 1);
+        assert!(store.toggle_account("workbuddy", &a1.id, false).unwrap());
+        assert!(!store.any_enabled());
+        assert!(store.state.read().is_none());
+        assert!(file.exists(), "accounts kept on disk while all disabled");
+        let views = store.list_views();
+        assert!(views[0].enabled);
+        assert_eq!(views[0].account_count, 2);
+        assert_eq!(views[0].active_count, 0);
+        assert!(store.toggle_account("workbuddy", &a1.id, true).unwrap());
+        assert!(store.any_enabled());
+        assert!(store.state.read().is_some());
+        assert_eq!(store.list_views()[0].active_count, 1);
+
+        store
+            .set_base_url_override("workbuddy", Some("  https://ov.example///  ".into()))
+            .unwrap();
+        assert_eq!(
+            store.list_views()[0].base_url_override.as_deref(),
+            Some("https://ov.example")
+        );
+        store
+            .set_base_url_override("workbuddy", Some("   ".into()))
+            .unwrap();
+        assert!(store.list_views()[0].base_url_override.is_none());
+        store
+            .set_base_url_override("workbuddy", Some("http://a/b/".into()))
+            .unwrap();
+        assert_eq!(
+            store.list_views()[0].base_url_override.as_deref(),
+            Some("http://a/b")
+        );
+        store.set_base_url_override("workbuddy", None).unwrap();
+        assert!(store.list_views()[0].base_url_override.is_none());
+
+        store.toggle_provider("workbuddy", false).unwrap();
+        assert!(!store.any_enabled());
+        assert!(store.state.read().is_none());
+        assert!(file.exists(), "accounts still kept on disk");
+        let views = store.list_views();
+        assert!(!views[0].enabled);
+        assert_eq!(views[0].account_count, 2);
+        assert_eq!(views[0].active_count, 1);
+        store.toggle_provider("workbuddy", true).unwrap();
+        assert!(store.any_enabled());
+        assert!(store.state.read().is_some());
+
+        assert!(!store.delete_account("nope", "x").unwrap());
+        assert!(!store.delete_account("workbuddy", "missing").unwrap());
+        assert!(store.delete_account("workbuddy", "uid-one").unwrap());
+        assert_eq!(store.list_views()[0].account_count, 1);
+        assert!(store.delete_account("workbuddy", a1.id.as_str()).unwrap());
+        assert!(!store.any_enabled());
+        assert!(store.state.read().is_none());
+        assert!(file.exists(), "enabled provider keeps empty shell");
+        assert_eq!(store.list_views()[0].account_count, 0);
+        store.toggle_provider("workbuddy", false).unwrap();
+        assert!(!file.exists(), "nothing left => file removed");
+
+        let mut only_bad = SubStoreFile::default();
+        only_bad
+            .providers
+            .entry("nope".into())
+            .or_default()
+            .accounts
+            .push(acct("x", "tok_x_1234567"));
+        assert_eq!(store.import_batch(only_bad, true).unwrap(), 0);
+        assert!(!file.exists());
+        let mut only_blank = SubStoreFile::default();
+        only_blank
+            .providers
+            .entry("codex".into())
+            .or_default()
+            .accounts
+            .push(acct("blank", "   "));
+        assert_eq!(store.import_batch(only_blank, true).unwrap(), 0);
+        assert!(!file.exists());
+
+        let mut batch = SubStoreFile::default();
+        batch.providers.insert(
+            "codex".into(),
+            SubProviderConfig {
+                enabled: false,
+                base_url_override: None,
+                accounts: vec![
+                    acct("c1", "tok_c1_1234567"),
+                    acct("c2", "tok_c2_1234567"),
+                    acct("c3", ""),
+                ],
+            },
+        );
+        batch.providers.insert(
+            "ghost".into(),
+            SubProviderConfig {
+                enabled: true,
+                base_url_override: None,
+                accounts: vec![acct("g", "tok_g_1234567")],
+            },
+        );
+        let n = store.import_batch(batch, false).unwrap();
+        assert_eq!(n, 2);
+        assert!(!store.any_enabled());
+        assert!(file.exists());
+        let lv = store.list_views();
+        let cxv = lv.iter().find(|v| v.id == "codex").unwrap();
+        assert!(!cxv.enabled);
+        assert_eq!(cxv.account_count, 2);
+        assert_eq!(cxv.active_count, 2);
+        assert!(!lv.iter().any(|v| v.id == "ghost"));
+        let mut en = SubStoreFile::default();
+        en.providers
+            .entry("codex".into())
+            .or_default()
+            .accounts
+            .push(acct("c1", "tok_c1_new_0000"));
+        assert_eq!(store.import_batch(en, true).unwrap(), 1);
+        assert!(store.any_enabled());
+        let lv = store.list_views();
+        let cxv = lv.iter().find(|v| v.id == "codex").unwrap();
+        assert!(cxv.enabled);
+        assert_eq!(cxv.account_count, 2);
+        assert_eq!(
+            cxv.accounts
+                .iter()
+                .find(|a| a.label == "c1")
+                .unwrap()
+                .token_tail,
+            "...0000"
+        );
+
+        let reopened = SubStore::open_lazy(&dir);
+        assert!(reopened.any_enabled());
+        assert!(reopened.state.read().is_some());
+        assert_eq!(
+            reopened.export_snapshot().providers["codex"].accounts.len(),
+            2
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn substore_resolve_exposed_pick_outcome_and_jwt_codex_codeassist_edges() {
+        let dir = sub_tmp_dir("ops");
+        let store = SubStore::open_lazy(&dir);
+        let file = dir.join("subscriptions.json");
+        assert!(store.exposed_models().is_empty());
+        assert!(store.resolve_provider_for_model("wb/glm-4.7").is_none());
+        assert!(store.pick_account("workbuddy").is_none());
+        store.record_outcome("workbuddy", "a1", true, None);
+        assert!(!file.exists());
+
+        let mut a1 = sub_full("a1", "wb1", "tok_wb1_123456");
+        a1.refresh_token = Some("rt1".into());
+        let mut a2 = sub_full("a2", "wb2", "tok_wb2_123456");
+        a2.refresh_token = Some(String::new());
+        store.upsert_account("workbuddy", a1, true).unwrap();
+        store.upsert_account("workbuddy", a2, false).unwrap();
+        store
+            .upsert_account("codex", sub_full("c1", "cx1", "tok_codex_12345"), true)
+            .unwrap();
+        let cp = sub_full("cp1", "cp", "tok_cp_1234567");
+        store.upsert_account("copilot", cp, false).unwrap();
+        store.toggle_provider("gemini", true).unwrap();
+
+        let lv = store.list_views();
+        let wb = lv.iter().find(|v| v.id == "workbuddy").unwrap();
+        assert!(wb.enabled);
+        assert_eq!(wb.account_count, 2);
+        assert_eq!(wb.active_count, 2);
+        let va1 = wb.accounts.iter().find(|a| a.id == "a1").unwrap();
+        assert!(va1.has_refresh);
+        assert_eq!(va1.token_tail, "...3456");
+        let va2 = wb.accounts.iter().find(|a| a.id == "a2").unwrap();
+        assert!(!va2.has_refresh);
+        let cpv = lv.iter().find(|v| v.id == "copilot").unwrap();
+        assert!(!cpv.enabled);
+        assert_eq!(cpv.account_count, 1);
+        assert_eq!(cpv.active_count, 1);
+        assert!(lv.iter().find(|v| v.id == "gemini").unwrap().enabled);
+
+        let exposed = store.exposed_models();
+        assert_eq!(exposed.len(), 24);
+        assert_eq!(exposed[0], ("wb/glm-4.7".to_string(), "workbuddy"));
+        assert_eq!(exposed[1], ("glm-4.7".to_string(), "workbuddy"));
+        assert_eq!(
+            exposed[2],
+            ("wb/glm-5.0-turbo-ioa".to_string(), "workbuddy")
+        );
+        assert_eq!(exposed[3], ("glm-5.0-turbo-ioa".to_string(), "workbuddy"));
+        assert_eq!(exposed[12], ("wb/claude-sonnet-4".to_string(), "workbuddy"));
+        assert_eq!(exposed[13], ("claude-sonnet-4".to_string(), "workbuddy"));
+        assert_eq!(exposed[14], ("codex/gpt-5.4".to_string(), "codex"));
+        assert_eq!(exposed[15], ("gpt-5.4".to_string(), "codex"));
+        assert_eq!(exposed[22], ("codex/gpt-5".to_string(), "codex"));
+        assert_eq!(exposed[23], ("gpt-5".to_string(), "codex"));
+        assert!(!exposed
+            .iter()
+            .any(|(_, pid)| *pid == "copilot" || *pid == "gemini"));
+
+        assert_eq!(
+            store.resolve_provider_for_model("wb/glm-4.7"),
+            Some(("workbuddy", "glm-4.7".to_string()))
+        );
+        assert_eq!(
+            store.resolve_provider_for_model("  wb/glm-4.7  "),
+            Some(("workbuddy", "glm-4.7".to_string()))
+        );
+        assert_eq!(
+            store.resolve_provider_for_model("WB/GLM-4.7"),
+            Some(("workbuddy", "GLM-4.7".to_string()))
+        );
+        assert_eq!(store.resolve_provider_for_model("wb-intl/glm-4.7"), None);
+        assert_eq!(store.resolve_provider_for_model("trae/foo"), None);
+        assert_eq!(
+            store.resolve_provider_for_model("codex/gpt-5.4"),
+            Some(("codex", "gpt-5.4".to_string()))
+        );
+        assert_eq!(
+            store.resolve_provider_for_model("codex/"),
+            Some(("codex", String::new()))
+        );
+        assert_eq!(store.resolve_provider_for_model("copilot/gpt-4.1"), None);
+        assert_eq!(
+            store.resolve_provider_for_model("gemini/gemini-2.5-pro"),
+            None
+        );
+        assert_eq!(
+            store.resolve_provider_for_model("claude/claude-sonnet-4"),
+            None
+        );
+        assert_eq!(
+            store.resolve_provider_for_model("gpt-5.4"),
+            Some(("codex", "gpt-5.4".to_string()))
+        );
+        assert_eq!(
+            store.resolve_provider_for_model("GPT-5"),
+            Some(("codex", "GPT-5".to_string()))
+        );
+        assert_eq!(
+            store.resolve_provider_for_model("glm-4.7"),
+            Some(("workbuddy", "glm-4.7".to_string()))
+        );
+        assert_eq!(
+            store.resolve_provider_for_model("claude-sonnet-4"),
+            Some(("workbuddy", "claude-sonnet-4".to_string()))
+        );
+        assert_eq!(store.resolve_provider_for_model("no-such-model"), None);
+
+        let p1 = store.pick_account("workbuddy").unwrap();
+        assert_eq!(p1.0.id, "a1");
+        assert!(p1.1.is_none());
+        let p2 = store.pick_account("workbuddy").unwrap();
+        assert_eq!(p2.0.id, "a2");
+        let p3 = store.pick_account("workbuddy").unwrap();
+        assert_eq!(p3.0.id, "a1");
+        assert!(store.pick_account("nope").is_none());
+        assert!(store.pick_account("copilot").is_none());
+        assert!(store.pick_account("gemini").is_none());
+
+        store
+            .set_base_url_override("workbuddy", Some("https://ov.example/".into()))
+            .unwrap();
+        let p4 = store.pick_account("workbuddy").unwrap();
+        assert_eq!(p4.0.id, "a2");
+        assert_eq!(p4.1.as_deref(), Some("https://ov.example"));
+
+        let now0 = now_epoch_secs();
+        let mut cool1 = sub_full("a1", "wb1", "tok_wb1_123456");
+        cool1.cooldown_until = now0 + 3600;
+        store.upsert_account("workbuddy", cool1, false).unwrap();
+        for _ in 0..2 {
+            let p = store.pick_account("workbuddy").unwrap();
+            assert_eq!(p.0.id, "a2");
+        }
+        let mut cool2 = sub_full("a2", "wb2", "tok_wb2_123456");
+        cool2.cooldown_until = now0 + 3600;
+        store.upsert_account("workbuddy", cool2, false).unwrap();
+        let fallback = store.pick_account("workbuddy").unwrap();
+        assert!(fallback.0.id == "a1" || fallback.0.id == "a2");
+        assert!(fallback.0.cooldown_until > now0);
+        let mut off2 = sub_full("a2", "wb2", "tok_wb2_123456");
+        off2.enabled = false;
+        off2.cooldown_until = now0 + 3600;
+        store.upsert_account("workbuddy", off2, false).unwrap();
+        let only1 = store.pick_account("workbuddy").unwrap();
+        assert_eq!(only1.0.id, "a1");
+
+        store.record_outcome("workbuddy", "a1", true, Some("ignored".into()));
+        let snap = store.state.read().clone().unwrap();
+        let acc1 = snap.providers["workbuddy"]
+            .accounts
+            .iter()
+            .find(|a| a.id == "a1")
+            .unwrap();
+        assert_eq!(acc1.ok_count, 1);
+        assert_eq!(acc1.cooldown_until, 0);
+        assert!(acc1.last_error.is_none());
+        let t0 = now_epoch_secs();
+        store.record_outcome("workbuddy", "a1", false, Some("down".into()));
+        let t1 = now_epoch_secs();
+        let snap = store.state.read().clone().unwrap();
+        let acc1 = snap.providers["workbuddy"]
+            .accounts
+            .iter()
+            .find(|a| a.id == "a1")
+            .unwrap();
+        assert_eq!(acc1.ok_count, 1);
+        assert_eq!(acc1.fail_count, 1);
+        assert_eq!(acc1.last_error.as_deref(), Some("down"));
+        assert!(acc1.cooldown_until >= t0 + 45 && acc1.cooldown_until <= t1 + 45);
+
+        let reopened = SubStore::open_lazy(&dir);
+        let snap2 = reopened.export_snapshot();
+        let acc1b = snap2.providers["workbuddy"]
+            .accounts
+            .iter()
+            .find(|a| a.id == "a1")
+            .unwrap();
+        assert_eq!(acc1b.ok_count, 1);
+        assert_eq!(acc1b.fail_count, 1);
+        assert_eq!(acc1b.last_error.as_deref(), Some("down"));
+
+        store.toggle_provider("workbuddy", false).unwrap();
+        assert!(store.any_enabled());
+        assert!(store.pick_account("workbuddy").is_none());
+        store.toggle_provider("codex", false).unwrap();
+        assert!(!store.any_enabled());
+        assert!(store.exposed_models().is_empty());
+        assert!(store.resolve_provider_for_model("codex/gpt-5.4").is_none());
+
+        let b0 = build_codex_responses_body(&json!({}), "gpt-5.4");
+        assert_eq!(b0["model"], "gpt-5.4");
+        assert_eq!(b0["instructions"], "You are a helpful coding assistant.");
+        assert_eq!(b0["input"], json!([]));
+        assert_eq!(b0["stream"], true);
+        assert_eq!(b0["store"], false);
+        assert_eq!(b0.as_object().unwrap().len(), 5);
+
+        let inb = json!({
+            "messages": [
+                {"role": "system", "content": "S1"},
+                {"role": "developer", "content": [{"type": "text", "text": "S2a"}, {"type": "text", "text": "S2b"}]},
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "hi"},
+                {"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "image_url"}, {"type": "text", "text": "b"}]},
+                {"content": "no-role"},
+                {"role": 7, "content": 5}
+            ],
+            "max_tokens": 9
+        });
+        let b1 = build_codex_responses_body(&inb, "codex-m");
+        assert_eq!(b1["model"], "codex-m");
+        assert_eq!(b1["instructions"], "S1\nS2a\nS2b");
+        assert_eq!(
+            b1["input"],
+            json!([
+                {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+                {"role": "assistant", "content": [{"type": "output_text", "text": "hi"}]},
+                {"role": "user", "content": [{"type": "input_text", "text": "a\nb"}]},
+                {"role": "user", "content": [{"type": "input_text", "text": "no-role"}]},
+                {"role": "user", "content": [{"type": "input_text", "text": ""}]}
+            ])
+        );
+        assert_eq!(b1["stream"], true);
+        assert_eq!(b1["store"], false);
+        assert_eq!(b1.as_object().unwrap().len(), 5);
+
+        let e0 = build_codeassist_envelope(&json!({}), "gem-model", "proj-1");
+        assert_eq!(e0["model"], "gem-model");
+        assert_eq!(e0["project"], "proj-1");
+        assert_eq!(e0["request"], json!({"contents": []}));
+        assert_eq!(e0.as_object().unwrap().len(), 3);
+        assert!(e0["request"].get("systemInstruction").is_none());
+        assert!(e0["request"].get("generationConfig").is_none());
+
+        let e1 = build_codeassist_envelope(&inb, "gemini-2.5-pro", "proj-2");
+        assert_eq!(e1["model"], "gemini-2.5-pro");
+        assert_eq!(e1["project"], "proj-2");
+        let req = &e1["request"];
+        assert_eq!(req["contents"].as_array().unwrap().len(), 5);
+        assert_eq!(
+            req["contents"][0],
+            json!({"role": "user", "parts": [{"text": "hello"}]})
+        );
+        assert_eq!(
+            req["contents"][1],
+            json!({"role": "model", "parts": [{"text": "hi"}]})
+        );
+        assert_eq!(
+            req["contents"][2],
+            json!({"role": "user", "parts": [{"text": "a\nb"}]})
+        );
+        assert_eq!(
+            req["contents"][3],
+            json!({"role": "user", "parts": [{"text": "no-role"}]})
+        );
+        assert_eq!(
+            req["contents"][4],
+            json!({"role": "user", "parts": [{"text": ""}]})
+        );
+        assert_eq!(
+            req["systemInstruction"],
+            json!({"role": "user", "parts": [{"text": "S1"}, {"text": "S2a\nS2b"}]})
+        );
+        assert_eq!(req["generationConfig"], json!({"maxOutputTokens": 9}));
+        let e_str =
+            build_codeassist_envelope(&json!({"messages": [], "max_tokens": "10"}), "m", "p");
+        assert!(e_str["request"].get("generationConfig").is_none());
+        let e_zero = build_codeassist_envelope(&json!({"max_tokens": 0}), "m", "p");
+        assert_eq!(
+            e_zero["request"]["generationConfig"],
+            json!({"maxOutputTokens": 0})
+        );
+        let e_multi_sys = build_codeassist_envelope(
+            &json!({"messages": [{"role": "system", "content": "A"}, {"role": "developer", "content": "B"}]}),
+            "m",
+            "p",
+        );
+        assert_eq!(
+            e_multi_sys["request"]["systemInstruction"],
+            json!({"role": "user", "parts": [{"text": "A"}, {"text": "B"}]})
+        );
+
+        let tok = sub_jwt(&json!({
+            "email": "user@example.com",
+            "name": "Nick",
+            "https://api.openai.com/auth": {"chatgpt_account_id": "acct-123"}
+        }));
+        let claims = decode_jwt_claims(&tok).unwrap();
+        assert_eq!(claims["email"], "user@example.com");
+        assert_eq!(
+            extract_chatgpt_account_id_from_jwt(&tok).as_deref(),
+            Some("acct-123")
+        );
+        assert_eq!(
+            extract_email_from_jwt(&tok).as_deref(),
+            Some("user@example.com")
+        );
+        let tok2 = sub_jwt(&json!({"name": "OnlyName"}));
+        assert_eq!(extract_email_from_jwt(&tok2).as_deref(), Some("OnlyName"));
+        assert!(extract_chatgpt_account_id_from_jwt(&tok2).is_none());
+        let tok3 = sub_jwt(&json!({"email": 5, "name": "N"}));
+        assert!(extract_email_from_jwt(&tok3).is_none());
+        let tok4 = sub_jwt(&json!({"https://api.openai.com/auth": {"chatgpt_account_id": 7}}));
+        assert!(extract_chatgpt_account_id_from_jwt(&tok4).is_none());
+        let tok5 = sub_jwt(&json!({"email": "", "name": "N"}));
+        assert_eq!(extract_email_from_jwt(&tok5).as_deref(), Some(""));
+        assert!(decode_jwt_claims("nodots").is_none());
+        assert!(decode_jwt_claims("a.!!!.c").is_none());
+        let not_json = {
+            use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+            use base64::Engine as _;
+            format!("a.{}.c", URL_SAFE_NO_PAD.encode(b"not json"))
+        };
+        assert!(decode_jwt_claims(&not_json).is_none());
+        let padded_tok = {
+            use base64::engine::general_purpose::URL_SAFE;
+            use base64::Engine as _;
+            format!("a.{}.c", URL_SAFE.encode(br#"{"name":"Pad"}"#))
+        };
+        assert_eq!(decode_jwt_claims(&padded_tok).unwrap()["name"], "Pad");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
