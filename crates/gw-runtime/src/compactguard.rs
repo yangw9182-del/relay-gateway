@@ -289,4 +289,186 @@ mod tests {
         // 上一次失败已在窗口之外，旧的条目在这一次写入时被清掉。
         assert_eq!(g.tracked(), 1);
     }
+
+    // ---- §4.410：compactguard.rs 三个纯测试直测 why_cut 字节截断与多字节边界、go_dur 的 Go 风格时长，以及 CompactGuard 的计数/窗口/取整/时钟回拨/清理边角 ----
+    #[test]
+    fn why_cut_and_go_dur_direct_byte_boundary_and_duration_edges() {
+        assert_eq!(why_cut(""), "");
+        assert_eq!(why_cut("boom"), "boom");
+        let exact300 = format!("a{}bc", "错".repeat(99));
+        assert_eq!(exact300.len(), WHY_MOST);
+        assert_eq!(why_cut(&exact300), exact300);
+
+        let over = "x".repeat(WHY_MOST + 1);
+        let got = why_cut(&over);
+        assert_eq!(got, format!("{}…", "x".repeat(WHY_MOST)));
+        assert_eq!(got.len(), WHY_MOST + '…'.len_utf8());
+
+        // 3 字节汉字：300 正好落在第 100 个字边界，留下 100 个字 + 省略号。
+        let han = "错".repeat(101);
+        let got = why_cut(&han);
+        assert_eq!(got, format!("{}…", "错".repeat(100)));
+        assert_eq!(got.chars().count(), 101);
+
+        // 先 1 个 ASCII 再汉字：300 落在字中间，回退到 298 字节（1 + 99 字）。
+        let shifted = format!("a{}", "错".repeat(100));
+        assert_eq!(shifted.len(), 301);
+        let got = why_cut(&shifted);
+        assert_eq!(got, format!("a{}…", "错".repeat(99)));
+        assert_eq!(got.len(), 1 + 99 * 3 + '…'.len_utf8());
+
+        // 4 字节 emoji：76 个共 304 字节，300 是 75 个 emoji 的边界。
+        let emo = "😀".repeat(76);
+        assert_eq!(emo.len(), 304);
+        assert_eq!(why_cut(&emo), format!("{}…", "😀".repeat(75)));
+        // 1 个 ASCII 再 emoji：回退到 297 字节（1 + 74 个 emoji）。
+        let shifted_emo = format!("a{}", "😀".repeat(76));
+        assert_eq!(shifted_emo.len(), 305);
+        assert_eq!(why_cut(&shifted_emo), format!("a{}…", "😀".repeat(74)));
+
+        // 2 字节字符：300 是 150 个的边界；多 1 个字节后退到 299（1 + 149 个）。
+        let two = "é".repeat(151);
+        assert_eq!(two.len(), 302);
+        assert_eq!(why_cut(&two), format!("{}…", "é".repeat(150)));
+        let shifted_two = format!("a{}", "é".repeat(150));
+        assert_eq!(shifted_two.len(), 301);
+        assert_eq!(why_cut(&shifted_two), format!("a{}…", "é".repeat(149)));
+
+        assert_eq!(go_dur(0), "0s");
+        assert_eq!(go_dur(1), "1s");
+        assert_eq!(go_dur(59), "59s");
+        assert_eq!(go_dur(60), "1m0s");
+        assert_eq!(go_dur(61), "1m1s");
+        assert_eq!(go_dur(119), "1m59s");
+        assert_eq!(go_dur(120), "2m0s");
+        assert_eq!(go_dur(299), "4m59s");
+        assert_eq!(go_dur(300), "5m0s");
+        assert_eq!(go_dur(3599), "59m59s");
+        assert_eq!(go_dur(3600), "60m0s");
+        assert_eq!(go_dur(3661), "61m1s");
+    }
+
+    #[test]
+    fn held_rounds_left_seconds_and_window_edges_use_saturating_sub() {
+        let g = CompactGuard::new();
+        let key = compact_key("m", "k");
+        let last = T0 + 2000;
+        for i in 0u64..3 {
+            g.failed(&key, 500, "boom", T0 + i * 1000);
+        }
+        // (left_ms + 500) / 1000 四舍五入到秒。
+        let at = |now: u64| g.held(&key, "m", now).expect("held");
+        assert!(at(last + COMPACT_HELD_FOR_MS - 500).contains("magpie waits 1s before"));
+        assert!(at(last + COMPACT_HELD_FOR_MS - 499).contains("magpie waits 0s before"));
+        assert!(at(last + COMPACT_HELD_FOR_MS - 1500).contains("magpie waits 2s before"));
+        assert!(at(last + COMPACT_HELD_FOR_MS - 1499).contains("magpie waits 1s before"));
+        assert!(at(last + COMPACT_HELD_FOR_MS - 1).contains("magpie waits 0s before"));
+        assert!(g.held(&key, "m", last + COMPACT_HELD_FOR_MS).is_none());
+        // 时钟回拨：saturating_sub 得 0，仍按满额 5m0s 熔断。
+        let back = at(last - 123_456);
+        assert!(back.contains("magpie waits 5m0s before"));
+        assert!(
+            back.contains("m failed 3 times in a row (last: boom)"),
+            "{back}"
+        );
+        // 失败超过 3 次时展示实际次数。
+        g.failed(&key, 500, "later", last + 1);
+        let four = at(last + 2);
+        assert!(
+            four.contains("m failed 4 times in a row (last: later)"),
+            "{four}"
+        );
+        assert!(four.contains("magpie waits 5m0s before"), "{four}");
+        // 同 key 换 model 文案换名字，别的 key 不受影响。
+        let msg = g.held(&key, "other-model", last + 2).expect("held");
+        assert!(msg.contains("other-model failed 4 times in a row"), "{msg}");
+        let other = compact_key("m", "k2");
+        assert!(g.held(&other, "m", last + 2).is_none());
+    }
+
+    #[test]
+    fn failed_status_window_boundaries_done_and_sweep_direct_edges() {
+        let g = CompactGuard::new();
+        // 空 key 任何入口都无效果。
+        g.failed("", 500, "boom", T0);
+        g.done("");
+        assert_eq!(g.tracked(), 0);
+        assert!(g.held("", "m", T0).is_none());
+
+        // 401/403 不计数；其余状态（含 0、400、404、429、500、502）都计数。
+        let key = compact_key("m", "k");
+        for st in [401u16, 403] {
+            g.failed(&key, st, "auth", T0);
+        }
+        assert_eq!(g.tracked(), 0);
+        for (i, st) in [0u16, 400, 404, 429, 500, 502].into_iter().enumerate() {
+            g.failed(&key, st, &format!("s{st}"), T0 + 10_000 + i as u64);
+        }
+        assert_eq!(g.tracked(), 1);
+        let last = T0 + 10_000 + 5;
+        let msg = g.held(&key, "m", last).expect("held");
+        assert!(
+            msg.contains("failed 6 times in a row (last: s502)"),
+            "{msg}"
+        );
+        // 距离最后一次失败恰好一个窗口：放行；少 1 毫秒仍熔断。
+        assert!(g.held(&key, "m", last + COMPACT_HELD_FOR_MS).is_none());
+        assert!(g.held(&key, "m", last + COMPACT_HELD_FOR_MS - 1).is_some());
+        // 窗口边界处再失败：saturating_sub >= 窗口，计数回到 1。
+        g.failed(&key, 500, "again", last + COMPACT_HELD_FOR_MS);
+        assert!(g.held(&key, "m", last + COMPACT_HELD_FOR_MS).is_none());
+        assert_eq!(g.tracked(), 1);
+        g.failed(&key, 500, "again2", last + COMPACT_HELD_FOR_MS + 1);
+        g.failed(&key, 500, "again3", last + COMPACT_HELD_FOR_MS + 2);
+        assert!(g.held(&key, "m", last + COMPACT_HELD_FOR_MS + 2).is_some());
+
+        // 时钟回拨时 failed 不清零（saturating_sub 得 0）。
+        let k2 = compact_key("m", "k2");
+        g.failed(&k2, 500, "a", T0 + 100_000);
+        g.failed(&k2, 500, "b", T0 + 99_000);
+        g.failed(&k2, 500, "c", T0 + 98_000);
+        let msg = g.held(&k2, "m", T0 + 98_000).expect("held");
+        assert!(msg.contains("failed 3 times in a row (last: c)"), "{msg}");
+        assert!(msg.contains("magpie waits 5m0s before"), "{msg}");
+
+        // 清理：写一条新失败时，超过窗口的旧条目被 retain 掉（严格小于保留），
+        // 刚写入的与窗口内 1 毫秒的条目留下。
+        let g2 = CompactGuard::new();
+        let a = compact_key("m", "a");
+        let b = compact_key("m", "b");
+        let c = compact_key("m", "c");
+        g2.failed(&a, 500, "old", T0);
+        g2.failed(&b, 500, "edge", T0 + 1);
+        g2.failed(&c, 500, "new", T0 + COMPACT_HELD_FOR_MS);
+        assert_eq!(g2.tracked(), 2);
+        assert!(g2.held(&a, "m", T0 + COMPACT_HELD_FOR_MS).is_none());
+        // 被清理后 a 的计数丢失，即使时钟回到它「看起来还在窗口内」也不熔断。
+        assert!(g2.held(&a, "m", T0 + COMPACT_HELD_FOR_MS - 1).is_none());
+
+        // done 只清指定 key，其余保留；重复 done 幂等。
+        g2.done(&c);
+        assert_eq!(g2.tracked(), 1);
+        g2.done(&c);
+        assert_eq!(g2.tracked(), 1);
+        assert!(g2.held(&b, "m", T0 + COMPACT_HELD_FOR_MS).is_none());
+        g2.failed(&b, 500, "x", T0 + COMPACT_HELD_FOR_MS);
+        g2.failed(&b, 500, "y", T0 + COMPACT_HELD_FOR_MS + 1);
+        g2.failed(&b, 500, "z", T0 + COMPACT_HELD_FOR_MS + 2);
+        assert!(g2.held(&b, "m", T0 + COMPACT_HELD_FOR_MS + 2).is_some());
+        g2.done(&b);
+        assert_eq!(g2.tracked(), 0);
+        assert!(g2.held(&b, "m", T0 + COMPACT_HELD_FOR_MS + 2).is_none());
+
+        // 超长原因进熔断文案前已按 WHY_MOST 截断并带省略号。
+        let g3 = CompactGuard::new();
+        let k3 = compact_key("m", "k3");
+        let long = "错".repeat(200);
+        for i in 0u64..3 {
+            g3.failed(&k3, 500, &long, T0 + i);
+        }
+        let msg = g3.held(&k3, "m", T0 + 2).expect("held");
+        let cut = why_cut(&long);
+        assert!(msg.contains(&format!("(last: {cut})")), "{msg}");
+        assert!(!msg.contains(&long), "raw long reason must be cut");
+    }
 }
