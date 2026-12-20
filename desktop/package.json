@@ -1,7 +1,7 @@
 {
   "name": "relay-gateway-desktop",
   "private": true,
-  "version": "0.2.318",
+  "version": "0.2.319",
   "type": "module",
   "scripts": {
     "dev": "vite",
