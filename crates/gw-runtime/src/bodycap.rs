@@ -860,4 +860,463 @@ mod tests {
         .expect("序列化");
         assert_eq!(count_images(Shape::Responses, &resp), 1);
     }
+
+    // ---- §4.409：bodycap.rs 三个纯测试直测上限文本/size 正则/报错读数的直接边角、极简 JSON 扫描器（skip_ws / scan_string / scan_value / arr_items / obj_members / history_region）的直接边角，以及网页嗅探、图像对象预筛、walk_images 深度与命中即停 ----
+    #[test]
+    fn mb_byte_cap_words_stated_cap_and_image_replacement_escape_edges() {
+        assert_eq!(mb(0), "0.0 MB");
+        assert_eq!(mb(1023), "0.0 MB");
+        assert_eq!(mb(1 << 20), "1.0 MB");
+        assert_eq!(mb((10 << 20) - 1), "10.0 MB");
+        assert_eq!(mb(10 << 20), "10 MB");
+        assert_eq!(mb((32 << 20) + (512 << 10)), "32 MB");
+        assert_eq!(mb(1536 << 20), "1536 MB");
+
+        let words = body_cap_words();
+        for s in [
+            "request body is too large",
+            "Request entity too large",
+            "request body is 12.5 mb",
+            "request body was over",
+            "request payload exceeds the limit",
+            "payload too large",
+            "request_too_large",
+            "body size exceeds the max",
+            "request size is over limit",
+            "length limit exceeded",
+            "maximum allowed number of bytes",
+            "limit for one request",
+            "max request size exceeded",
+            "maximum body size limit of 32 MB",
+            "maximum size exceeded",
+        ] {
+            assert!(words.is_match(s), "{s}");
+        }
+        for s in [
+            "context length exceeded",
+            "rate limit exceeded",
+            "too many requests",
+            "max tokens exceeded",
+            "invalid request",
+            "body is too big",
+            "request body is big",
+            "",
+        ] {
+            assert!(!words.is_match(s), "{s}");
+        }
+
+        assert!(byte_cap_refusal(413, b"", false));
+        assert!(byte_cap_refusal(500, b"Request body is too large", false));
+        assert!(byte_cap_refusal(502, b"maximum size exceeded", false));
+        assert!(!byte_cap_refusal(413, b"", true));
+        assert!(!byte_cap_refusal(400, b"Request body is too large", true));
+        assert!(!byte_cap_refusal(404, b"not found", false));
+        assert!(!byte_cap_refusal(503, b"upstream unavailable", false));
+
+        let units: Vec<usize> = cap_sizes()
+            .captures_iter("12.5 MiB, 3 kb, 64GB, 7b, 1 bytes, 9 mib")
+            .map(|c| {
+                let n = c.get(1).unwrap().as_str().parse::<f64>().unwrap();
+                let u = c.get(2).unwrap().as_str().to_ascii_lowercase();
+                let mul = match u.as_str() {
+                    "bytes" | "b" => 1usize,
+                    "kb" | "kib" => 1 << 10,
+                    "mb" | "mib" => 1 << 20,
+                    _ => 1 << 30,
+                };
+                (n * mul as f64) as usize
+            })
+            .collect();
+        assert_eq!(
+            units,
+            vec![
+                (12.5 * (1u64 << 20) as f64) as usize,
+                3 << 10,
+                64usize << 30,
+                7,
+                1,
+                9 << 20
+            ]
+        );
+        assert_eq!(cap_sizes().captures_iter("10 mbs and 1 tb").count(), 0);
+        assert_eq!(cap_sizes().captures_iter("no digits here").count(), 0);
+        assert_eq!(
+            cap_sizes()
+                .captures_iter("1.5.5 mb")
+                .map(|c| c.get(0).unwrap().as_str().to_string())
+                .collect::<Vec<_>>(),
+            vec!["5.5 mb".to_string()]
+        );
+
+        assert_eq!(stated_cap(b"limit is 512 kb", 8 << 20), 512 << 10);
+        assert_eq!(stated_cap(b"at most 2 gib", 8 << 30), 2 << 30);
+        assert_eq!(stated_cap(b"100000 bytes", 1 << 20), 100000);
+        assert_eq!(stated_cap(b"0.5 mb", 1 << 20), 512 << 10);
+        assert_eq!(stated_cap(b"10 mib and 8 mb", 16 << 20), 8 << 20);
+        assert_eq!(stated_cap(b"1023 bytes", 4 << 20), 0);
+        assert_eq!(stated_cap(b"1024 bytes", 2048), 1024);
+        assert_eq!(stated_cap(b"1 kb", 1024), 0);
+        assert_eq!(stated_cap(b"10 mbs and 1 tb", 8 << 20), 0);
+        assert_eq!(stated_cap(b"", 8 << 20), 0);
+
+        let said = "a\"b\nc";
+        let part = json!({"type": "input_image"});
+        assert_eq!(
+            image_replacement(Shape::Responses, &part, said).as_deref(),
+            Some("{\"type\":\"input_text\",\"text\":\"a\\\"b\\nc\"}")
+        );
+        let snake = json!({"inline_data": {"mime_type": "image/webp", "data": "x"}});
+        assert_eq!(
+            image_replacement(Shape::Gemini, &snake, said).as_deref(),
+            Some("{\"text\":\"a\\\"b\\nc\"}")
+        );
+        let cap_upper = json!({"inlineData": {"mimeType": "IMAGE/PNG", "data": "x"}});
+        assert!(image_replacement(Shape::Gemini, &cap_upper, said).is_none());
+    }
+
+    #[test]
+    fn shape_keys_skip_ws_scan_string_value_and_region_direct_edges() {
+        assert_eq!(Shape::Chat.history_key(), "messages");
+        assert_eq!(Shape::Responses.history_key(), "input");
+        assert_eq!(Shape::Anthropic.history_key(), "messages");
+        assert_eq!(Shape::Gemini.history_key(), "contents");
+        assert_eq!(Shape::Chat.content_key(), "content");
+        assert_eq!(Shape::Responses.content_key(), "content");
+        assert_eq!(Shape::Anthropic.content_key(), "content");
+        assert_eq!(Shape::Gemini.content_key(), "parts");
+
+        let ws = b" \t\n\r  x";
+        assert_eq!(skip_ws(ws, 0), 6);
+        assert_eq!(skip_ws(ws, 6), 6);
+        assert_eq!(skip_ws(ws, ws.len()), ws.len());
+        assert_eq!(skip_ws(b" \t\n\r ", 0), 5);
+        assert_eq!(skip_ws(b"x", 0), 0);
+        assert_eq!(skip_ws(b"\x0bx", 0), 0);
+        assert_eq!(skip_ws(b"", 0), 0);
+
+        assert_eq!(scan_string(b"\"abc\"", 0), Some(5));
+        assert_eq!(scan_string(b"\"a\\\"b\"", 0), Some(6));
+        assert_eq!(scan_string(b"\"a\\\\\"", 0), Some(5));
+        assert_eq!(scan_string(b"\"abc", 0), None);
+        assert_eq!(scan_string(b"abc", 0), None);
+        assert_eq!(scan_string(b"", 0), None);
+        assert_eq!(scan_string(b"\"\"", 0), Some(2));
+        assert_eq!(scan_string(b"\"a\\", 0), None);
+        assert_eq!(scan_string(b" \"a\"", 0), None);
+        assert_eq!(scan_string(b" \"a\"", 1), Some(4));
+
+        assert_eq!(scan_value(b"  {\"a\":1}  ", 0), Some(9));
+        assert_eq!(scan_value(b"\"hi\"", 0), Some(4));
+        assert_eq!(scan_value(b"{\"a\":[1,2]}", 0), Some(11));
+        assert_eq!(scan_value(b"{\"a\":\"}\"}", 0), Some(9));
+        assert_eq!(scan_value(b"{\"a\":1]", 0), None);
+        assert_eq!(scan_value(b"[1}", 0), None);
+        assert_eq!(scan_value(b"{}", 0), Some(2));
+        assert_eq!(scan_value(b"[]", 0), Some(2));
+        assert_eq!(scan_value(b"[1,2]", 0), Some(5));
+        assert_eq!(scan_value(b"123,456", 0), Some(3));
+        assert_eq!(scan_value(b"  -1.5 rest", 0), Some(6));
+        assert_eq!(scan_value(b"null", 0), Some(4));
+        assert_eq!(scan_value(b"true]", 0), Some(4));
+        assert_eq!(scan_value(b",x", 0), None);
+        assert_eq!(scan_value(b"}", 0), None);
+        assert_eq!(scan_value(b"]", 0), None);
+        assert_eq!(scan_value(b"", 0), None);
+        assert_eq!(scan_value(b"   ", 0), None);
+        assert_eq!(scan_value(b"\"unterminated", 0), None);
+
+        let b = b"[1, \"a,b\", {\"k\":[2]}, true]";
+        let spans = arr_items(b, 0, b.len());
+        let got: Vec<&[u8]> = spans.iter().map(|s| &b[s.start..s.end]).collect();
+        let want: Vec<&[u8]> = vec![b"1", b"\"a,b\"", b"{\"k\":[2]}", b"true"];
+        assert_eq!(got, want);
+        assert!(arr_items(b"[]", 0, 2).is_empty());
+        assert!(arr_items(b"[ ]", 0, 3).is_empty());
+        assert!(arr_items(b"[,]", 0, 3).is_empty());
+        let one = arr_items(b"[1,]", 0, 4);
+        assert_eq!(one.len(), 1);
+        assert_eq!(&b"[1,]"[one[0].start..one[0].end], b"1");
+        let nocomma = arr_items(b"[1 2]", 0, 5);
+        assert_eq!(nocomma.len(), 1);
+        let spaced = arr_items(b"[ 1 , 2 ]", 0, 9);
+        let got: Vec<&[u8]> = spaced
+            .iter()
+            .map(|s| &b"[ 1 , 2 ]"[s.start..s.end])
+            .collect();
+        assert_eq!(got, vec![&b"1"[..], &b"2"[..]]);
+
+        let ob = b"{\"a\": 1, \"b\": [2, 3], \"c\": \"x\"}";
+        let ms = obj_members(ob, 0, ob.len());
+        let keys: Vec<&str> = ms.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, vec!["a", "b", "c"]);
+        let vals: Vec<&[u8]> = ms.iter().map(|(_, s)| &ob[s.start..s.end]).collect();
+        let want: Vec<&[u8]> = vec![b"1", b"[2, 3]", b"\"x\""];
+        assert_eq!(vals, want);
+        let esc = b"{\"a\\\"b\":1}";
+        let ms = obj_members(esc, 0, esc.len());
+        assert_eq!(ms.len(), 1);
+        assert_eq!(ms[0].0, "a\"b");
+        assert_eq!(&esc[ms[0].1.start..ms[0].1.end], b"1");
+        assert!(obj_members(b"{\"a\" 1}", 0, 7).is_empty());
+        assert!(obj_members(b"{1:2}", 0, 5).is_empty());
+        assert!(obj_members(b"{}", 0, 2).is_empty());
+        assert!(obj_members(b"{ }", 0, 3).is_empty());
+        assert!(obj_members(b"{\"a\":}", 0, 6).is_empty());
+        let comma = obj_members(b"{\"a\":1,}", 0, 8);
+        assert_eq!(comma.len(), 1);
+        assert_eq!(comma[0].0, "a");
+
+        let hb = b"  {\"model\":\"m\",\"messages\":[{\"a\":1}],\"other\":[2]}";
+        let (open, end) = history_region(Shape::Chat, hb).expect("messages");
+        assert_eq!(&hb[open..end], b"[{\"a\":1}]");
+        assert_eq!(open, hb.iter().position(|&c| c == b'[').unwrap());
+        let r = b"{\"input\":[1,2]}";
+        assert_eq!(
+            history_region(Shape::Responses, r).map(|(a, c)| &r[a..c]),
+            Some(&b"[1,2]"[..])
+        );
+        let g = b"{\"contents\":[{\"parts\":[]}]}";
+        assert_eq!(
+            history_region(Shape::Gemini, g).map(|(a, c)| &g[a..c]),
+            Some(&b"[{\"parts\":[]}]"[..])
+        );
+        let a = b"{\"messages\":[]}";
+        assert_eq!(
+            history_region(Shape::Anthropic, a).map(|(x, y)| &a[x..y]),
+            Some(&b"[]"[..])
+        );
+        let spaced = b"{ \"messages\" : [ 1 ] }";
+        assert_eq!(
+            history_region(Shape::Chat, spaced).map(|(x, y)| &spaced[x..y]),
+            Some(&b"[ 1 ]"[..])
+        );
+        let dup = b"{\"messages\":1,\"messages\":[2]}";
+        assert_eq!(
+            history_region(Shape::Chat, dup).map(|(x, y)| &dup[x..y]),
+            Some(&b"[2]"[..])
+        );
+        assert!(history_region(Shape::Chat, b"{\"messages\":\"x\"}").is_none());
+        assert!(history_region(Shape::Chat, b"{\"x\":{\"messages\":[1]}}").is_none());
+        assert!(history_region(Shape::Chat, b"[{\"messages\":[]}]").is_none());
+        assert!(history_region(Shape::Chat, b"{\"other\":[]}").is_none());
+        assert!(history_region(Shape::Chat, b"").is_none());
+        assert!(history_region(Shape::Chat, b"{\"messages\":[1]").is_none());
+    }
+
+    #[test]
+    fn looks_like_web_page_image_object_walk_images_and_without_images_direct_edges() {
+        assert!(!looks_like_web_page(b""));
+        assert!(looks_like_web_page(b"<!DOCTYPE html><html></html>"));
+        assert!(looks_like_web_page(b"<html><body>502</body></html>"));
+        assert!(looks_like_web_page(b"  \n\t<HTML><body>bad</body></HTML>"));
+        assert!(looks_like_web_page(b"upstream: <html><body>oops"));
+        assert!(looks_like_web_page(b"<!doctypex"));
+        assert!(!looks_like_web_page(b"{\"error\":\"bad gateway\"}"));
+        assert!(!looks_like_web_page(b"plain gateway text"));
+        assert!(!looks_like_web_page(b"<d octype html>"));
+
+        assert!(looks_like_image_object(b"{\"type\":\"image_url\"}"));
+        assert!(looks_like_image_object(b"inlineData"));
+        assert!(looks_like_image_object(b"inline_data"));
+        assert!(!looks_like_image_object(
+            b"{\"type\":\"text\",\"text\":\"hi\"}"
+        ));
+        assert!(!looks_like_image_object(b"IMAGE"));
+        assert!(!looks_like_image_object(b""));
+
+        let img = format!(
+            "{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"{}\"}}}}",
+            "u".repeat(1100)
+        );
+        let body = format!("{{\"pad\":\"{}\",\"img\":{img}}}", "p".repeat(8));
+        let start = body.find(&img).unwrap();
+        let span = Span {
+            start,
+            end: start + img.len(),
+        };
+        let mut out = Vec::new();
+        walk_images(
+            Shape::Chat,
+            body.as_bytes(),
+            span,
+            0,
+            "left",
+            IMAGE_LEAST,
+            &mut out,
+        );
+        let want = CapImage {
+            at: start,
+            end: start + img.len(),
+            with: "{\"type\":\"text\",\"text\":\"left\"}".to_string(),
+        };
+        assert_eq!(out, vec![want]);
+
+        let mut out = Vec::new();
+        walk_images(
+            Shape::Chat,
+            body.as_bytes(),
+            span,
+            0,
+            "left",
+            1 << 20,
+            &mut out,
+        );
+        assert!(out.is_empty(), "raw.len() < least");
+        let mut out = Vec::new();
+        walk_images(
+            Shape::Chat,
+            body.as_bytes(),
+            span,
+            MAX_DEPTH,
+            "left",
+            IMAGE_LEAST,
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        let mut out = Vec::new();
+        walk_images(
+            Shape::Chat,
+            body.as_bytes(),
+            span,
+            MAX_DEPTH + 1,
+            "left",
+            IMAGE_LEAST,
+            &mut out,
+        );
+        assert!(out.is_empty(), "depth > MAX_DEPTH");
+        let mut out = Vec::new();
+        walk_images(
+            Shape::Chat,
+            body.as_bytes(),
+            Span { start: 5, end: 5 },
+            0,
+            "left",
+            IMAGE_LEAST,
+            &mut out,
+        );
+        assert!(out.is_empty());
+        let mut out = Vec::new();
+        walk_images(
+            Shape::Chat,
+            body.as_bytes(),
+            Span {
+                start: 1,
+                end: body.len() + 1,
+            },
+            0,
+            "left",
+            IMAGE_LEAST,
+            &mut out,
+        );
+        assert!(out.is_empty());
+        let mut out = Vec::new();
+        let s = b"\"abc\"";
+        walk_images(
+            Shape::Chat,
+            s,
+            Span {
+                start: 0,
+                end: s.len(),
+            },
+            0,
+            "left",
+            IMAGE_LEAST,
+            &mut out,
+        );
+        assert!(out.is_empty());
+        let mut out = Vec::new();
+        let tiny_body = b"x{\"type\":\"image_url\"}";
+        walk_images(
+            Shape::Chat,
+            tiny_body,
+            Span {
+                start: 1,
+                end: tiny_body.len(),
+            },
+            0,
+            "left",
+            IMAGE_LEAST,
+            &mut out,
+        );
+        assert!(out.is_empty());
+
+        let root_img = format!(
+            "{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"{}\"}}}}",
+            "r".repeat(1100)
+        );
+        assert!(root_img.len() >= IMAGE_LEAST);
+        let mut out = Vec::new();
+        walk_images(
+            Shape::Chat,
+            root_img.as_bytes(),
+            Span {
+                start: 0,
+                end: root_img.len(),
+            },
+            0,
+            "left",
+            IMAGE_LEAST,
+            &mut out,
+        );
+        assert!(out.is_empty(), "start 0 is never replaced");
+
+        let inner = format!(
+            "{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"{}\"}}}}",
+            "a".repeat(1100)
+        );
+        let arr = format!(
+            "[{{\"type\":\"text\",\"text\":\"hi\"}},{inner},{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"{}\"}}}}]",
+            "b".repeat(1100)
+        );
+        let body2 = format!("{{\"arr\":{arr}}}");
+        let a0 = body2.find('[').unwrap();
+        let a1 = body2.rfind(']').unwrap() + 1;
+        let mut out = Vec::new();
+        walk_images(
+            Shape::Chat,
+            body2.as_bytes(),
+            Span { start: a0, end: a1 },
+            0,
+            "left",
+            IMAGE_LEAST,
+            &mut out,
+        );
+        assert_eq!(out.len(), 2);
+        assert_eq!(&body2.as_bytes()[out[0].at..out[0].end], inner.as_bytes());
+        assert_eq!(out[0].with, "{\"type\":\"text\",\"text\":\"left\"}");
+        assert_eq!(out[1].with, "{\"type\":\"text\",\"text\":\"left\"}");
+        assert!(out[0].at < out[1].at);
+
+        let nested = format!(
+            "{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"{}\"}},\"extra\":{inner}}}",
+            "c".repeat(1100)
+        );
+        let body3 = format!("{{\"pad\":0,\"img\":{nested}}}");
+        let n0 = body3.find(&nested).unwrap();
+        let mut out = Vec::new();
+        walk_images(
+            Shape::Chat,
+            body3.as_bytes(),
+            Span {
+                start: n0,
+                end: n0 + nested.len(),
+            },
+            0,
+            "left",
+            IMAGE_LEAST,
+            &mut out,
+        );
+        assert_eq!(out.len(), 1, "outer image hit must stop descent");
+        assert_eq!(out[0].at, n0);
+
+        let small = b"{\"messages\":[1]}";
+        let (out, n, ok) = without_images(Shape::Chat, small, small.len(), false);
+        assert!(ok);
+        assert_eq!(n, 0);
+        assert_eq!(out, small);
+        let (out, n, ok) = without_images(Shape::Gemini, small, small.len() - 1, false);
+        assert!(!ok);
+        assert_eq!(n, 0);
+        assert_eq!(out, small);
+    }
 }
