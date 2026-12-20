@@ -59339,6 +59339,116 @@ if let Some(desc) = d.get("description") {
 3. **既有语义固化**：`UpstreamRequest::new` 两档默认超时、SDK 指纹头全集（含 `x-stainless-timeout: 600` 与仅流式带 helper-method）、浏览器头与种子自洽、`put` 覆盖语义、非 2xx 分类优先级（模型 > 余额 > 拒答 > 状态码）、流式/非流式假成功判定顺序与文案、`Retry-After` 两种日期格式、`read_limited` 精确上限。
 4. **接续候选**：(a) gw-protocol `completions.rs` `ollama_images`/`ollama_content` 边角与 `gemini.rs` `stream_error_status`/`emit_text`/`emit_thought`；(b) gw-core `error.rs` 的 `detect_refusal`/`classify` 补充（18994 B / 已有 9+ 测试）；(c) 巡查上游 yetone/magpie 新提交。
 
+### 4.431 喜鹊（magpie）插件市场：gw-runtime 插件索引/安装/ESM 中间件运行时 + gw-api 管理接口与转发链路 onRequest/onResponse/onEvent + 桌面端「插件市场」页
+
+#### 4.431.1 本轮范围与依据
+
+用户反馈「看不到喜鹊的插件，要有插件市场，而且得可以正常安装使用」。此前仓库只有设置页高级面板里的 C2 Bun 内联脚本宿主（`bun_host.rs`，只能贴一段 CJS 代码，没有市场、没有安装、没有喜鹊插件包），桌面端侧栏与命令面板也没有任何插件市场入口。本轮以 `magpie-community/plugins` 仓库（`registry.json` 161 个条目，29 个 `kind: middleware`）为市场数据源，新做一套「可看、可装、可配、可真正在转发链路中生效」的插件市场：
+
+- **`gw-runtime/src/plugin_market.rs`（新文件，1663 行 LF，61120+ B，6 个测试）**：内置 `include_str!("../assets/magpie_registry.json")` 离线快照（随包分发，161 个插件开箱可见）；联网刷新走 `https://raw.githubusercontent.com/magpie-community/plugins/main/registry.json`，磁盘缓存 `plugin_market/registry_cache.json`，失败时依次回退磁盘缓存/内置快照并在 `error` 里说明。安装时从 `raw.githubusercontent.com/.../packages/<dir>/` 拉 `package.json`、入口（`magpie.middleware` / `magpie.gateway` 或 `files[]` 里的 `*.middleware.js`/`*.gateway.js`/`.mjs`）并 BFS 抓取所有相对 `import` 依赖（上限 80 个文件 / 4 MB），落盘到 `<cfg_dir>/plugin_market/packages/<dir>/`，清单写 `<cfg_dir>/plugin_market/installed.json`（损坏时 `registry::stash_corrupt` 留证）。
+- **ESM 中间件运行时**：`node`/`bun` 按需懒启动，运行 `mw_runner.mjs`（经 `RG_MW_SPECS` 传已启用插件列表），`await import(pathToFileURL(file).href + "?t=" + mtime)` 加载，按 magpie 契约调用 `onRequest(body, ctx)` / `onResponse(body, ctx)` / `onEvent(ev, ctx)`，支持 `ctx.options`、`ctx.state`（按会话分桶，最多 256 个会话）、`ctx.protocol`、`ctx.status`、`ctx.eventName`、`ctx.reject(status, message)`、`export const events` 过滤；插件抛错/超时 fail-open（`last_error` 记录），超时后杀掉并重启 worker。未安装或未启用任何插件时热路径只读一次 `AtomicBool`，零子进程、零分配。
+- **`gw-api` 接入**：`App` 新增 `plugin_market: Arc<PluginMarket>`（`open_lazy(cfg_dir)`）；路由 `GET /api/plugins/market`、`POST /api/plugins/market/{install,uninstall,toggle,options,test}`；`relay.rs` 在 `bun_host` 之后依次接入请求 `onRequest`（可改写 Chat 归一化后的 body，或用 `ctx.reject` 按原协议错误壳直接拒绝，状态码 400–599）、非流式/伪流式回复 `onResponse`（改写后强制重新编码回客户端协议）、流式 SSE `onEvent`（逐事件改写或丢弃，`[DONE]` 原样放行）。
+- **桌面端**：新增 `pages/Plugins.tsx`「插件市场」页，侧栏「资源与签到」组增加入口（`Blocks` 图标），命令面板增加「插件市场（喜鹊 magpie 插件）」，`ViewKey`/`VIEW_TITLE`/`App.tsx` 渲染同步；页面展示全部 161 个社区插件（名称/类型徽标/中文简介/包名），中间件插件可一键安装（默认启用）、启停、编辑 `ctx.options` JSON、卸载，非中间件（tools/agent/page 等）明确标注「仅展示 / 暂不支持安装」。
+
+基线：v0.2.327 / §4.430 发布态（remote MAIN `3256a8c1dd50aa9fce39da51d9292b8269e0beb7`）。本轮是功能发布，改动以 v0.2.327 / §4.430 发布态为基线，生产代码在 `relay.rs`/`admin.rs`/`app.rs`/`lib.rs`/`gw-runtime/src/lib.rs` 增量修改并新增上述文件。
+
+#### 4.431.2 规则表
+
+**注册表解析（`parse_registry`）**
+
+| 输入 | 结果 |
+|---|---|
+| `{"plugins":[{package,name,kind,community,summary:{en,zh}}]}` | 每条生成 `MarketPlugin`；`dir` 取 `package_dir_candidates(package)` 首项（`middleware-model-map` → `middleware-model-map`） |
+| `summary` 为字符串 | `summary_en` 取该字符串，`summary_zh` 为空 |
+| `name` 为空/缺失 | 回退为 `package` |
+| `kind` 大写（`Middleware`） | 转小写 `middleware` |
+| 顶层非 JSON / 缺 `plugins` 数组 | `Err`（含中文错误文案） |
+| 带 UTF-8 BOM | 先剥 BOM 再解析成功 |
+| 排序 | 按 `name` 不区分大小写，再按 `package` |
+
+**目录名候选 `package_dir_candidates`**：取 `@scope/` 后的短名，先原样，再依次剥离前缀 `middleware-`/`gateway-`/`hooks-`/`tools-`/`page-`/`agent-`/`provider-`；空名/`..`/含非法字符的段被 `safe_component` 拒绝。
+
+**相对路径与 import 扫描**：`normalize_rel` 把 `\` 统一为 `/`、去掉 `./`，拒绝空、绝对路径、盘符、`..`；`scan_relative_imports` 匹配 `from "./x"`、`import "./x"`、`import("./x")`，忽略裸包名；`resolve_dep_candidates` 按来源文件目录解析 `./`/`../`（允许同包内回溯、逃出包根返回空），无扩展名依次补 `.js`/`.mjs`/`.json`/`.cjs` 与 `/index.js`/`/index.mjs`。
+
+**市场视图（`market_view(refresh)`）**
+
+| 状态 | `source` | 说明 |
+|---|---|---|
+| 无磁盘缓存、无刷新 | `bundled` | 直接从内置 `magpie_registry.json` 列出 161 个插件，无需联网 |
+| `refresh=true` 且拉取/解析成功 | `live` | 写 `registry_cache.json` `{fetched_at, plugins}` |
+| 联网失败但有磁盘缓存 | `cache-fallback` | `error` 带上失败原因 |
+| 联网失败、无磁盘缓存、有内置快照 | `bundled-fallback` | 仍能列出插件并提示联网刷新失败 |
+| 任何来源都没有 | `cache` 空列表 + `error` | UI 用 `ErrorState` 呈现 |
+
+**安装（`install(package)` → `install_from(raw_base, package)`）**
+
+| 场景 | 结果 |
+|---|---|
+| 包名含非法字符 / 空 | `Err("非法插件包名")` |
+| 目录候选逐个探测 `{raw_base}/{cand}/package.json` | 首个合法 JSON 对象的目录胜出；全失败 → `Err("在 magpie-community/plugins 找不到包目录（…）")` |
+| 入口取自 `magpie.middleware` 或 `magpie.gateway`，否则 `files[]` 中 `*.middleware.js`/`*.gateway.js`/`*.middleware.mjs`/`.gateway.mjs` | 均无 → `Err`（说明当前版本只运行中间件插件） |
+| 入口下载失败 | 安装失败，不落半截记录 |
+| 非入口相对依赖 404 | 跳过（允许候选扩展名探测） |
+| 超过 80 个文件或 4 MB | `Err("插件文件过多或过大，已中止安装")` |
+| 重装已安装插件 | 保留原有 `enabled` 与用户 `options`，替换包文件与版本 |
+| 默认选项 | `package.json` 的 `magpie.options`（仅对象）→ `default_options`，首次安装时同时作为 `options` |
+| 成功后 | 写 `installed.json`、`reset_worker`、`enabled` 原子标志按「是否有已启用插件」刷新 |
+
+**运行时钩子语义（`mw_runner.mjs`）**
+
+| 钩子 | 返回值处理 | `ctx.reject` |
+|---|---|---|
+| `onRequest` | 返回对象则替换 body，`undefined`/`null` 保持 | 立即终止链并回 `{rejected:{status,message}}`，Rust 侧 `wire_error` 按原协议形状回复（状态码 clamp 400–599） |
+| `onResponse` | 返回对象则替换 body；仅在值变化时让 Rust 走重新编码/脱敏还原路径 | 同左（不替换时保持原样） |
+| `onEvent` | `null` → 丢弃该 SSE 事件；对象 → 替换 `data` 重新 `frame()`；`undefined` → 原样；`export const events = [...]` 非空时仅处理列出的 `eventName`（事件自带 `event:` 名或 payload 的 `type` 字段） | 同左 |
+| 插件抛异常 | 该钩子 fail-open（保持当前数据继续下一个插件），错误写 stderr | — |
+| 超时 | `onRequest`/`onResponse` 8 s、`onEvent` 1.5 s、`end` 0.5 s；超时杀掉 worker 并记 `last_error` | — |
+
+#### 4.431.3 契约与逐字节等价范围
+
+本轮为功能发布：在 v0.2.327 / §4.430 发布态之上增量修改，不改动 §4.429/§4.430 所锁定的 `probe.rs`/`upstream.rs` 测试与语义；`relay.rs` 原有 `bun_host` 钩子、脱敏、多协议编码、伪流式、重试与选号逻辑全部保留，新增钩子只在 `plugin_market.has_enabled()`（存在已启用中间件插件）时生效；无已启用插件时 `onRequest`/`onResponse`/`onEvent` 全部短路，转发路径与原版逐字节一致（零额外进程、零分配）。既有 `/api/plugins/bun` 与设置页 C2 卡片保持不变。v0.2.327 / §4.430 发布态为本次改动基线（v0.2.328 / §4.431 为功能版本）。
+
+#### 4.431.4 本轮发现 / 说明
+
+1. 此前桌面端只有 C2 内联 Bun 宿主（隐藏于设置→高级），没有市场数据源、没有包安装落盘、没有 ESM `export function onRequest` 支持，所以用户「看不到喜鹊的插件」且无法正常安装使用——本轮补齐三块：内置离线索引 + GitHub 在线刷新、真实包下载入库、ESM 运行时与转发链路三钩子接入。
+2. 喜鹊社区 `registry.json` 161 条里 29 个是 `middleware`（可运行），其余 tools/agent/page/blank 需要 magpie 自身宿主（OpenCode provider host 等），当前版本在 UI 上明确标注「非中间件 · 仅展示」「暂不支持安装」，API 层若强行安装也会被 `install_from` 拒绝并给出原因。
+3. 网关所有协议都会先归一化为 OpenAI Chat 形状（`normalize_wire_payload`），因此中间件统一以 `protocol="chat"` 调用；实测样例 `model-map`、`word-guard`、`think-tags` 均原生支持 Chat 形状的 `messages`/`choices`，无需协议适配层。
+4. 本机与 CI 均自带 Node.js（CI `setup-node 20`，本机 node v26），未安装 Bun 时自动用 `node` 跑 `mw_runner.mjs`；两者都缺时安装/列表仍可用，请求透传并在 `last_error` 提示安装运行时。
+
+#### 4.431.5 新增测试（6 个，`plugin_market.rs` `#[cfg(test)] mod tests`）
+
+- `bundled_registry_snapshot_parses_with_middleware_entries`：内置快照可解析、≥100 条、中间件 ≥20、含 `@magpie-community/middleware-model-map`（Model Map）。
+- `parse_registry_reads_kinds_summaries_and_dirs`：summary 双语/纯字符串、空 name 回退、kind 小写化、icon、providers、排序、非法 JSON、BOM。
+- `dir_candidates_paths_and_import_scanning_edges`：目录候选与前缀剥离、`normalize_rel` 各类拒绝、import 扫描四类语法、依赖候选扩展名补全与越界拒绝、`safe_component`。
+- `installed_store_toggle_options_uninstall_and_corrupt_stash`：`installed.json` 读取、启用/停用落盘重读、未安装报错、选项必须对象、卸载清目录、损坏留证 `*.corrupt.*`。
+- `esm_runner_maps_restores_rejects_and_reports_missing_runtime_gently`：真实 node 跑 ESM 插件，验证 `onRequest` 改写与 `ctx.state` 跨钩子传值、`onResponse` 还原、`ctx.reject(451)`、`onEvent` 无导出保持原样、`run_test`、停用后短路。
+- `install_from_mock_raw_serves_package_entry_and_relative_imports`：本地 `TcpListener` 模拟 raw 目录，验证 package.json/入口/两层相对 import（含无扩展名 `./util` 补全）抓取落盘、版本/默认选项/文件清单、缺包明确报错。
+
+#### 4.431.6 变更文件、门禁与提交
+
+- 新增：`crates/gw-runtime/src/plugin_market.rs`（1663 行 LF）、`crates/gw-runtime/assets/magpie_registry.json`（137448 B，161 插件离线快照）、`desktop/src/pages/Plugins.tsx`（552 行）。
+- 修改：`crates/gw-runtime/src/lib.rs`（加 `pub mod plugin_market;`，CRLF 保持）、`crates/gw-api/src/app.rs`（字段 + `open_lazy` 初始化，CRLF 保持）、`crates/gw-api/src/admin.rs`（6 个 handler）、`crates/gw-api/src/lib.rs`（6 条路由）、`crates/gw-api/src/relay.rs`（请求/响应/流式三处接入 + `wrap_mw_sse_stream`）、`desktop/src/types.ts`、`desktop/src/lib/views.ts`、`desktop/src/components/Sidebar.tsx`、`desktop/src/App.tsx`。
+- 门禁：`cargo test -p gw-runtime plugin_market` 6 passed；`cargo test --workspace`（gw-protocol 814、gw-runtime 224=218+6、gw-api/gw-cli/gw-core 既有全过）；`cargo check --workspace --all-targets` OK；`cargo clippy` 仅既有警告；`cd desktop && npm run build`（tsc + vite build）成功；`chk_4431.py` FAILS: 0。
+- 版本：v0.2.327 → v0.2.328（5 个版本文件同步）。
+
+#### 4.431.7 行号对照
+
+- `crates/gw-runtime/src/plugin_market.rs`（1663 行）：常量 L25–31；`MarketPlugin` L34；`InstalledPlugin` L75；`ReqOutcome` L104；`EventOutcome` L111；`MwWorker` L119 / Drop L127；`StoreState` L138；`PluginMarket` L142；`RUNNER_MJS` L151–291；`package_dir_candidates` L309；`normalize_rel` L339；`scan_relative_imports` L369；`resolve_dep_candidates` L389；`parse_registry` L429；`detect_runtime` L508；`impl PluginMarket` L555（`open_lazy` L556、`status` L601、`set_enabled` L638、`set_options` L656、`uninstall` L676、`market_view` L718、`spawn_worker` L780、`call_worker` L866、`on_request` L934、`on_response` L969、`on_event` L995、`end_session` L1026、`run_test` L1035、`install` L1049、`install_from` L1053）；`mod tests` L1229 起。
+- `crates/gw-api/src/relay.rs`（3935 行）：`wrap_mw_sse_stream` L427（含文档注释 L420）；`relay_any` L1146；请求 `onRequest` 接入 L1229–1256；非流式 `onResponse` 接入 L2344–2370；流式 `onEvent` 接入 L2522–2550。
+- `crates/gw-api/src/admin.rs`（5680 行）：§4.431 注释 L5504；`MarketPackageBody` L5508；`MarketToggleBody` L5513；`MarketOptionsBody` L5519；`market_list` L5526；`market_install` L5540；`market_uninstall` L5562；`market_toggle` L5588；`market_options` L5614；`market_test` L5635。
+- `crates/gw-api/src/app.rs`（568 行 CRLF）：`plugin_market` 字段 L78；初始化 L196；结构体初始化 L226。
+- `crates/gw-api/src/lib.rs`（478 行）：路由 L172–177。
+- `crates/gw-runtime/src/lib.rs`（37 行 CRLF）：`pub mod plugin_market;` L23。
+- 桌面端：`App.tsx` 673 行（import `PluginsPage` L40、命令面板项、渲染 `view === 'plugins'` L597）；`types.ts` 458 行（`'plugins'`）；`lib/views.ts` 43 行（`plugins: '插件市场'`）；`components/Sidebar.tsx` 364 行（`Blocks` 图标 + `{ key: 'plugins', icon: Blocks }`）。
+
+#### 4.431.8 已知取舍与接续
+
+1. **只运行中间件（middleware）类插件**：tools/agent/page/blank 类需要 magpie 自身的 OpenCode 插件宿主（`internal/plugin/host.js` 222 KB），不在本版本范围；UI 明示「仅展示 / 暂不支持安装」，市场仍完整列出全部 161 个插件便于用户发现。
+2. **不做插件自带可视化配置页**：`package.json` 里 `page/` 目录的可视化设置页不抓取不渲染，统一用 JSON 文本框编辑 `ctx.options`（对应 magpie 中间件选项对象，如 `model-map` 的 `{"mapping": {...}}`）。
+3. **在线索引依赖 raw.githubusercontent.com**：首次无缓存时用随包内置快照兜底，离线也能看到全部插件；安装包文件必须联网（失败会明确报错），后续可考虑把常用中间件包也做镜像/缓存。
+4. **`onProvider`/`onAccount`/`onResponse` 流式逐块处理未接**：`onRequest`/`onResponse`/`onEvent` 三钩子已真实生效；`ctx.provider`/`ctx.account` 目前传入空串（上游选号在中间件之后）。
+5. **接续候选**：(a) 为已安装中间件增加「测试」按钮调用 `POST /api/plugins/market/test` 在 UI 上呈现动作；(b) 市场索引分页/按 kind 预筛（当前 161 条一次返回）；(c) 把 §4.431 之前顺延的 `registry.rs` 测试补上。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
