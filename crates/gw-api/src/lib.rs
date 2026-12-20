@@ -183,6 +183,8 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/plugins/market/page/usage", get(admin::market_page_usage))
         .route("/plugins/market/bridge.js", get(admin::market_bridge_js))
         .route("/plugins/market/page/{*rest}", get(admin::market_page_asset))
+        // §4.433：同一 MCP 聚合路由器同时挂在 `/api/mcp`（根路由 `/mcp` 保留）
+        .route("/mcp", post(admin::mcp_rpc_endpoint))
         // C3 Ollama 本地兼容协议
         .route("/tags", get(protocols_ext::ollama_tags))
         .route("/chat", post(protocols_ext::ollama_chat_or_generate))

@@ -5653,9 +5653,11 @@ pub async fn market_test(
 // ---------------------------------------------------------------------------
 
 /// 把页面 HTML 里的虚拟桥 `_magpie/bridge.js` 改指向网关自带的桥脚本，并注入
-/// `<base href="/api/plugins/market/page/<package>/">`，让 `style.css`、`view.js`
-/// 这类相对资源落到通配路由 `market_page_asset` 上。已有 `<base` 时不动。
-fn inject_page_base(package: &str, html: &str) -> String {
+/// `<base href="/api/plugins/market/page/<package>/<入口目录>/">`，让 `style.css`、
+/// `view.js` 这类相对资源落到通配路由 `market_page_asset` 上。`base_dir` 必须是
+/// **入口 HTML 所在目录**（如 `page/index.html` → `page/`），因为页面里的相对引用
+/// 是相对 HTML 文件本身解析的，而不是相对包根（§4.433 修复）。已有 `<base` 时不动。
+fn inject_page_base(package: &str, base_dir: &str, html: &str) -> String {
     let mut out = html
         .replace("src=\"_magpie/bridge.js\"", "src=\"/api/plugins/market/bridge.js\"")
         .replace("src='_magpie/bridge.js'", "src='/api/plugins/market/bridge.js'");
@@ -5663,7 +5665,7 @@ fn inject_page_base(package: &str, html: &str) -> String {
     if lower.contains("<base ") {
         return out;
     }
-    let base_tag = format!("\n<base href=\"/api/plugins/market/page/{package}/\">");
+    let base_tag = format!("\n<base href=\"/api/plugins/market/page/{package}/{base_dir}\">");
     if let Some(h) = lower.find("<head") {
         if let Some(gt) = lower[h..].find('>') {
             let at = h + gt + 1;
@@ -5698,10 +5700,40 @@ fn market_page_serve(ctx: &Ctx, package: &str, rel: &str) -> Response {
     };
     if mime.starts_with("text/html") {
         let html = String::from_utf8_lossy(&bytes);
-        let fixed = inject_page_base(package, &html);
+        let entry = ctx.plugin_market.page_entry(package).unwrap_or_default();
+        let base_dir = match entry.rsplit_once('/') {
+            Some((dir, _)) if !dir.is_empty() => format!("{dir}/"),
+            _ => String::new(),
+        };
+        let fixed = inject_page_base(package, &base_dir, &html);
         return bytes_response(&mime, fixed.into_bytes());
     }
     bytes_response(&mime, bytes)
+}
+
+#[cfg(test)]
+mod page_base_tests {
+    use super::inject_page_base;
+
+    #[test]
+    fn page_base_href_points_at_entry_dir_and_rewrites_bridge() {
+        let html = r#"<html><head><script src="_magpie/bridge.js"></script><link rel="stylesheet" href="style.css"></head></html>"#;
+        let out = inject_page_base("@magpie-community/page-usage", "page/", html);
+        assert!(out.contains("<base href=\"/api/plugins/market/page/@magpie-community/page-usage/page/\">"));
+        assert!(out.contains("src=\"/api/plugins/market/bridge.js\""));
+        assert!(!out.contains("_magpie/bridge.js"));
+        // 入口在包根：不带目录
+        let out2 = inject_page_base("@x/page-y", "", html);
+        assert!(out2.contains("<base href=\"/api/plugins/market/page/@x/page-y/\">"));
+        // 已有 base 时不再插入
+        let with_base = r#"<html><head><base href="/x/"><script src="_magpie/bridge.js"></script></head></html>"#;
+        let out3 = inject_page_base("@x/page-y", "page/", with_base);
+        assert_eq!(out3.matches("<base ").count(), 1);
+        assert!(out3.contains("src=\"/api/plugins/market/bridge.js\""));
+        // 没有 head 时前置 base
+        let out4 = inject_page_base("@x/page-y", "page/", "<body>hi</body>");
+        assert!(out4.starts_with("\n<base href="));
+    }
 }
 
 /// `GET /api/plugins/market/page?package=<包名>[&path=<相对路径>]` —— 返回已安装页面
