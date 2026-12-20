@@ -1516,4 +1516,547 @@ mod tests {
             WbTravelState::Idle
         );
     }
+
+    // ---- §4.423：sub_checkin.rs 三个纯测试直测配置/serde、dig/val/deep_find/hash/truncate 帮手、WB/Trae/Qoder 请求头与 Travel 分类、插件清单及未知 provider 跳过 ----
+    #[test]
+    fn checkin_config_results_dig_val_deep_find_hash_and_truncate_edges() {
+        let cfg = CheckinActivitiesConfig::default();
+        assert!(cfg.wb_travel && cfg.wb_lottery && cfg.wb_tasks && cfg.include_activities);
+        let cfg_empty: CheckinActivitiesConfig = serde_json::from_str("{}").unwrap();
+        assert!(
+            cfg_empty.wb_travel
+                && cfg_empty.wb_lottery
+                && cfg_empty.wb_tasks
+                && cfg_empty.include_activities
+        );
+        let cfg_part: CheckinActivitiesConfig = serde_json::from_str(
+            "{\"wb_travel\":false,\"wb_lottery\":true,\"wb_tasks\":false,\"include_activities\":false}",
+        )
+        .unwrap();
+        assert!(
+            !cfg_part.wb_travel
+                && cfg_part.wb_lottery
+                && !cfg_part.wb_tasks
+                && !cfg_part.include_activities
+        );
+        let cfg_clone = cfg.clone();
+        assert_eq!(json!(cfg_clone), json!(cfg));
+        let round: CheckinActivitiesConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg_part).unwrap()).unwrap();
+        assert_eq!(json!(round), json!(cfg_part));
+
+        let item_some = ActivityItemResult {
+            kind: "travel".into(),
+            status: "success".into(),
+            message: "ok".into(),
+            reward: Some(1.5),
+        };
+        assert_eq!(
+            serde_json::to_value(&item_some).unwrap(),
+            json!({"kind": "travel", "status": "success", "message": "ok", "reward": 1.5})
+        );
+        let item_none = ActivityItemResult {
+            kind: "lottery".into(),
+            status: "already".into(),
+            message: "done".into(),
+            reward: None,
+        };
+        let v_none = serde_json::to_value(&item_none).unwrap();
+        assert!(
+            v_none.get("reward").is_none(),
+            "reward None must be omitted"
+        );
+
+        let res = AccountCheckinResult {
+            provider: "workbuddy".into(),
+            account_id: "a1".into(),
+            account: "A".into(),
+            status: "fail".into(),
+            message: "m".into(),
+            reward: Some(2.0),
+            activities: vec![item_some.clone()],
+            risk_control: true,
+            needs_refresh: true,
+        };
+        let rv = serde_json::to_value(&res).unwrap();
+        assert_eq!(rv["provider"], "workbuddy");
+        assert_eq!(rv["reward"], 2.0);
+        assert_eq!(rv["risk_control"], true);
+        assert_eq!(rv["activities"].as_array().unwrap().len(), 1);
+        assert!(
+            rv.get("needs_refresh").is_none(),
+            "needs_refresh must be skipped"
+        );
+        let res2 = AccountCheckinResult {
+            reward: None,
+            needs_refresh: false,
+            ..res.clone()
+        };
+        assert!(serde_json::to_value(&res2).unwrap().get("reward").is_none());
+
+        let root = json!({"k1": null, "k2": 7, "data": {"k3": "v3", "data": {"k4": "v4"}}});
+        assert_eq!(dig(&root, &["k1"]), Some(&Value::Null));
+        assert_eq!(dig(&root, &["k2"]), Some(&json!(7)));
+        assert_eq!(dig(&root, &["k3"]), Some(&json!("v3")));
+        assert_eq!(dig(&root, &["k4"]), Some(&json!("v4")));
+        assert_eq!(dig(&root, &["k2", "k3"]), Some(&json!(7)));
+        assert_eq!(dig(&root, &["missing"]), None);
+        assert_eq!(
+            dig(&json!({"data": [{"k": 1}]}), &["k"]),
+            None,
+            "dig only walks data objects"
+        );
+        assert_eq!(dig(&json!({"data": {"data": {"x": 1}}}), &["y"]), None);
+        assert_eq!(dig(&json!([1, 2]), &["k"]), None);
+        assert_eq!(dig(&json!("s"), &["k"]), None);
+
+        assert_eq!(val_str(None), "");
+        assert_eq!(val_str(Some(&json!("  hi  "))), "hi");
+        assert_eq!(val_str(Some(&json!(7))), "");
+        assert_eq!(val_str(Some(&Value::Null)), "");
+
+        assert_eq!(val_num(None), None);
+        assert_eq!(val_num(Some(&json!(true))), None);
+        assert_eq!(val_num(Some(&json!(false))), None);
+        assert_eq!(val_num(Some(&json!(2))), Some(2.0));
+        assert_eq!(val_num(Some(&json!(2.5))), Some(2.5));
+        assert_eq!(val_num(Some(&json!(" 3.25 "))), Some(3.25));
+        assert_eq!(val_num(Some(&json!("bad"))), None);
+        assert_eq!(val_num(Some(&json!(""))), None);
+        assert_eq!(val_num(Some(&json!(null))), None);
+        assert_eq!(val_num(Some(&json!([1]))), None);
+
+        for (v, want) in [
+            (json!(true), true),
+            (json!(false), false),
+            (json!(1), true),
+            (json!(-1), true),
+            (json!(0), false),
+            (json!(0.0), false),
+            (json!("1"), true),
+            (json!(" true "), true),
+            (json!("YES"), true),
+            (json!("ok"), true),
+            (json!("on"), false),
+            (json!("0"), false),
+            (json!(""), false),
+            (json!(null), false),
+            (json!([1]), false),
+            (json!({"a": 1}), false),
+        ] {
+            assert_eq!(val_truthy(Some(&v)), want, "{v}");
+        }
+        assert!(!val_truthy(None));
+
+        let deep = json!({"a": {"a": {"a": {"a": {"a": {"a": {"a": {"k": "too-deep"}}}}}}}});
+        assert_eq!(deep_find(&deep, &["k"], 0), None, "depth 7 key is cut off");
+        let mut cur = json!({"k": "at-depth-6"});
+        for _ in 0..6 {
+            cur = json!({"wrap": cur});
+        }
+        assert_eq!(deep_find(&cur, &["k"], 0), Some(&json!("at-depth-6")));
+        let arr = json!({"x": [{"y": [{"k": 9}]}]});
+        assert_eq!(deep_find(&arr, &["k"], 0), Some(&json!(9)));
+        assert_eq!(
+            deep_find(&json!({"k": 1, "data": {"k": 2}}), &["data", "k"], 0),
+            Some(&json!({"k": 2})),
+            "explicit key order wins over recursion"
+        );
+        assert_eq!(
+            deep_find(&json!({"k": 1, "data": {"k": 2}}), &["k", "data"], 0),
+            Some(&json!(1))
+        );
+        assert_eq!(deep_find(&json!([1, "s", null]), &["k"], 0), None);
+        assert_eq!(deep_find(&json!(7), &["k"], 0), None);
+
+        assert_eq!(sha256_hex_16("abc"), "ba7816bf8f01cfea414140de5dae2223");
+        assert_eq!(sha256_hex_16(""), "e3b0c44298fc1c149afbf4c8996fb924");
+        assert_eq!(sha256_hex_16("中文"), sha256_hex_16("中文"));
+        assert_ne!(sha256_hex_16("a"), sha256_hex_16("b"));
+        assert_eq!(sha256_hex_16("a").len(), 32);
+
+        assert_eq!(truncate_str("abcdef", 3), "abc");
+        assert_eq!(truncate_str("abcdef", 0), "");
+        assert_eq!(truncate_str("abcdef", 99), "abcdef");
+        assert_eq!(truncate_str("中文abc", 2), "中文");
+        assert_eq!(truncate_str("中文abc", 4), "中文ab");
+        assert_eq!(truncate_str("😀x", 1), "😀");
+        assert_eq!(truncate_str("", 5), "");
+
+        assert_eq!(WB_BASE_CN, "https://www.codebuddy.cn");
+        assert_eq!(WB_BASE_INTL, "https://www.workbuddy.ai");
+        assert_eq!(WB_DESKTOP_UA, "WorkBuddy/5.8.4");
+        assert_eq!(WB_LOTTERY_MAX_DRAWS, 20);
+        assert_eq!(
+            TRAE_STATUS_URL,
+            "https://api.trae.cn/trae/api/v2/ug/checkin_credits/status"
+        );
+        assert_eq!(
+            TRAE_CLAIM_URL,
+            "https://api.trae.cn/trae/api/v2/ug/checkin_credits/claim"
+        );
+        assert_eq!(QODER_OPEN_API_BASE, "https://openapi.qoder.com.cn");
+        assert_eq!(MAX_CHECKIN_BODY, 1024 * 1024);
+
+        let (st, body) = (201u16, Some(json!({"ok": true})), "raw".to_string()).into_01();
+        assert_eq!(st, 201);
+        assert_eq!(body, Some(json!({"ok": true})));
+        let (st2, body2) = (500u16, None, "err".to_string()).into_01();
+        assert_eq!(st2, 500);
+        assert!(body2.is_none());
+    }
+
+    #[test]
+    fn wb_trae_qoder_headers_travel_state_plugins_and_ids_edges() {
+        let acct = SubAccount {
+            id: "wb1".into(),
+            label: "W1".into(),
+            access_token: "tok_abc".into(),
+            refresh_token: Some("rt_secret".into()),
+            user_id: Some("u-100".into()),
+            domain: Some("  workbuddy.cn  ".into()),
+            ..Default::default()
+        };
+        let h = wb_billing_headers(&acct);
+        assert_eq!(
+            h.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+            vec![
+                "authorization",
+                "user-agent",
+                "content-type",
+                "x-user-id",
+                "x-machine-id",
+                "x-session-id",
+                "x-domain"
+            ]
+        );
+        assert_eq!(h[0].1, "Bearer tok_abc");
+        assert_eq!(h[1].1, "WorkBuddy/5.8.4");
+        assert_eq!(h[2].1, "application/json");
+        assert_eq!(h[3].1, "u-100");
+        assert_eq!(h[4].1, "a7eed0caa2afdae2ed92ff86545a7cbe");
+        assert_eq!(h[5].1, "02c636cff40c6931c5c82fe36d93d75d");
+        assert_eq!(h[6].1, "workbuddy.cn");
+        assert!(h
+            .iter()
+            .all(|(k, v)| !k.contains("refresh") && !v.contains("rt_secret")));
+
+        let acct_no_uid = SubAccount {
+            access_token: "t".into(),
+            user_id: Some("   ".into()),
+            domain: Some("".into()),
+            ..Default::default()
+        };
+        let h2 = wb_billing_headers(&acct_no_uid);
+        assert_eq!(h2.len(), 4);
+        assert_eq!(h2[3], ("x-no-user-id", "1".to_string()));
+        assert!(!h2.iter().any(|(k, _)| *k == "x-user-id"
+            || *k == "x-machine-id"
+            || *k == "x-session-id"
+            || *k == "x-domain"));
+
+        let acct_no_domain = SubAccount {
+            access_token: "t".into(),
+            user_id: Some("u2".into()),
+            domain: None,
+            ..Default::default()
+        };
+        let h3 = wb_billing_headers(&acct_no_domain);
+        assert_eq!(h3.len(), 6);
+        assert!(h3.iter().all(|(k, _)| *k != "x-domain"));
+        assert_eq!(h3[4].1, sha256_hex_16("wb-fingerprint:machine:u2"));
+
+        let dev = DeviceCredential {
+            device_id: "devX".into(),
+            private_key_pem: String::new(),
+            machine_id: "mach1".into(),
+            app_version: "0.1.50".into(),
+            source_app: "test".into(),
+        };
+        let th = trae_checkin_headers("abc", "u1", &dev);
+        assert_eq!(
+            th.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+            vec![
+                "accept",
+                "accept-language",
+                "authorization",
+                "content-type",
+                "user-agent",
+                "x-market-client-id",
+                "x-market-user-id",
+                "x-user-region",
+                "x-device-id",
+                "x-lgw-req-sdk-type",
+                "package-type",
+                "x-request-id",
+                "x-lscbd-aid",
+                "x-lscbd-platform",
+                "app-version",
+                "x-tt-trace-id",
+                "vscode-sessionid"
+            ]
+        );
+        assert_eq!(th[0].1, "*/*");
+        assert_eq!(th[1].1, "zh-CN");
+        assert_eq!(th[2].1, "Cloud-IDE-JWT abc");
+        assert_eq!(th[3].1, "application/json");
+        assert_eq!(th[4].1, "VSCode 1.107.1 (TRAE SOLO CN)");
+        assert_eq!(th[5].1, "VSCode 1.107.1");
+        assert_eq!(th[6].1, "2eb8d5c758a7a8d5420db357a4010d91");
+        assert_eq!(th[7].1, "CN");
+        assert_eq!(th[8].1, "devX");
+        assert_eq!(th[9].1, "3");
+        assert_eq!(th[10].1, "stable_cn");
+        assert_eq!(th[11].1.len(), 32);
+        assert!(th[11]
+            .1
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert_eq!(th[12].1, "787976");
+        assert_eq!(th[13].1, "windows");
+        assert_eq!(th[14].1, "0.1.45");
+        assert!(th[15].1.starts_with("00-"));
+        assert!(th[15].1.ends_with("-01"));
+        assert_eq!(th[15].1.len(), 22);
+        assert_eq!(th[16].1, "mach1");
+
+        let th_pref = trae_checkin_headers("  Cloud-IDE-JWT xyz  ", "u1", &dev);
+        assert_eq!(th_pref[2].1, "Cloud-IDE-JWT xyz");
+        let th_again = trae_checkin_headers("abc", "u1", &dev);
+        assert_ne!(th[11].1, th_again[11].1);
+        assert_ne!(th[15].1, th_again[15].1);
+
+        let dev_empty_machine = DeviceCredential {
+            machine_id: String::new(),
+            ..dev.clone()
+        };
+        let th2 = trae_checkin_headers("abc", "u1", &dev_empty_machine);
+        assert_eq!(th2[16].1, "87863e0977276805c4e7d63e8507e527");
+        let th_other = trae_checkin_headers("abc", "u2", &dev_empty_machine);
+        assert_eq!(th_other[6].1, sha256_hex_16("trae-market:u2"));
+        assert_ne!(th2[16].1, th_other[16].1);
+        let th_blank_uid = trae_checkin_headers("abc", "", &dev);
+        assert_eq!(th_blank_uid[6].1, sha256_hex_16("trae-market:"));
+
+        let qh = qoder_minimal_headers("  pt-secret  ");
+        assert_eq!(
+            qh,
+            vec![
+                ("authorization", "Bearer pt-secret".to_string()),
+                ("cosy-clienttype", "10".to_string()),
+                ("user-agent", "Qoder".to_string()),
+                ("content-type", "application/json".to_string()),
+            ]
+        );
+
+        for good in [
+            "a",
+            "Z9_-",
+            "01a130ea-7c31-71b3-a22b-cbe019571350",
+            "x-y_z09",
+        ] {
+            assert!(is_safe_campaign_id(good), "{good}");
+        }
+        for bad in [
+            "", "../admin", "a b", "a?b", "a/b", "a.b", "中文", "a\nb", "a:b",
+        ] {
+            assert!(!is_safe_campaign_id(bad), "{bad:?}");
+        }
+
+        assert_eq!(
+            classify_wb_travel(&json!({"arrived": true})),
+            WbTravelState::Arrived
+        );
+        assert_eq!(
+            classify_wb_travel(&json!({"is_arrived": " YES "})),
+            WbTravelState::Arrived
+        );
+        assert_eq!(
+            classify_wb_travel(&json!({"data": {"has_arrived": 1}})),
+            WbTravelState::Arrived
+        );
+        assert_eq!(
+            classify_wb_travel(&json!({"arrived": true, "record_id": null, "trip_status": "idle"})),
+            WbTravelState::Arrived,
+            "arrived wins even with idle trip status"
+        );
+        assert_eq!(
+            classify_wb_travel(&json!({"record_id": "r"})),
+            WbTravelState::InTransit
+        );
+        assert_eq!(
+            classify_wb_travel(&json!({"data": {"recordId": "r"}})),
+            WbTravelState::InTransit
+        );
+        assert_eq!(
+            classify_wb_travel(&json!({"destination": "beach"})),
+            WbTravelState::InTransit
+        );
+        for st in ["traveling", "IN_TRANSIT", "running", " ongoing "] {
+            assert_eq!(
+                classify_wb_travel(&json!({"trip_status": st})),
+                WbTravelState::InTransit,
+                "{st}"
+            );
+            assert_eq!(
+                classify_wb_travel(&json!({"status": st})),
+                WbTravelState::InTransit,
+                "{st}"
+            );
+        }
+        for st in ["idle", "none", "finished", "completed", "ended"] {
+            assert_eq!(
+                classify_wb_travel(
+                    &json!({"record_id": "r", "destination": "d", "trip_status": st})
+                ),
+                WbTravelState::Idle,
+                "{st}"
+            );
+        }
+        assert_eq!(
+            classify_wb_travel(
+                &json!({"record_id": "r", "status": "traveling", "travel_status": "idle"})
+            ),
+            WbTravelState::Idle,
+            "travel_status idle overrides nested status traveling"
+        );
+        assert_eq!(
+            classify_wb_travel(
+                &json!({"record_id": null, "destination": null, "trip_status": "idle"})
+            ),
+            WbTravelState::Idle
+        );
+        assert_eq!(
+            classify_wb_travel(&json!({"trip_status": "weird", "status": "running"})),
+            WbTravelState::Idle,
+            "non-empty travel_status shadows status"
+        );
+        assert_eq!(
+            classify_wb_travel(&json!({"trip_status": "", "status": "running"})),
+            WbTravelState::InTransit
+        );
+        assert_eq!(
+            classify_wb_travel(&json!({"arrived": "false", "record_id": 0})),
+            WbTravelState::InTransit
+        );
+        assert_eq!(
+            classify_wb_travel(&json!({"arrived": false})),
+            WbTravelState::Idle
+        );
+        assert_eq!(classify_wb_travel(&json!({})), WbTravelState::Idle);
+        assert_eq!(classify_wb_travel(&json!(null)), WbTravelState::Idle);
+
+        assert_eq!(
+            plugin_ids(),
+            vec![
+                "workbuddy",
+                "workbuddy_intl",
+                "trae",
+                "qoder",
+                "codearts",
+                "doubao"
+            ]
+        );
+        assert_eq!(CHECKIN_PLUGINS.len(), 6);
+        let meta: Vec<(&str, &str, bool, bool, &str)> = CHECKIN_PLUGINS
+            .iter()
+            .map(|p| (p.id, p.label, p.supports_activities, p.needs_device, p.note))
+            .collect();
+        assert_eq!(
+            meta,
+            vec![
+                (
+                    "workbuddy",
+                    "WorkBuddy",
+                    true,
+                    false,
+                    "国内版 WorkBuddy，支持旅行/抽奖/任务活动"
+                ),
+                (
+                    "workbuddy_intl",
+                    "WorkBuddy 国际版",
+                    true,
+                    false,
+                    "国际版接口，与国内版共用活动开关"
+                ),
+                (
+                    "trae",
+                    "Trae",
+                    false,
+                    true,
+                    "需要设备凭证；缺失时自动生成合成凭证"
+                ),
+                ("qoder", "Qoder", true, false, "UA 固定为 Qoder"),
+                (
+                    "codearts",
+                    "CodeArts",
+                    true,
+                    false,
+                    "华为云码道，支持活动奖励"
+                ),
+                (
+                    "doubao",
+                    "豆包",
+                    false,
+                    false,
+                    "仅签到，结果按风控关键词判定"
+                ),
+            ]
+        );
+        let mut ids: Vec<&str> = CHECKIN_PLUGINS.iter().map(|p| p.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 6, "plugin ids must be unique");
+        for p in CHECKIN_PLUGINS {
+            let got = plugin_for(p.id).expect("known plugin");
+            assert_eq!(got.id, p.id);
+            assert_eq!(got.label, p.label);
+            assert_eq!(got.supports_activities, p.supports_activities);
+            assert_eq!(got.needs_device, p.needs_device);
+            assert_eq!(got.note, p.note);
+        }
+        assert!(plugin_for("Trae").is_none());
+        assert!(plugin_for(" trae ").is_none());
+        assert!(plugin_for("").is_none());
+        assert!(plugin_for("unknown").is_none());
+    }
+
+    #[tokio::test]
+    async fn run_account_checkin_unknown_provider_skips_without_network() {
+        let acct = SubAccount {
+            id: "acct-9".into(),
+            label: "Pool Nine".into(),
+            access_token: "tok".into(),
+            ..Default::default()
+        };
+        let cfg = CheckinActivitiesConfig::default();
+        let client = Client::new();
+        let unknown =
+            run_account_checkin_and_activities(&client, "unknown-provider", &acct, None, &cfg)
+                .await;
+        assert_eq!(unknown.provider, "unknown-provider");
+        assert_eq!(unknown.account_id, "acct-9");
+        assert_eq!(unknown.account, "Pool Nine");
+        assert_eq!(unknown.status, "skip");
+        assert_eq!(
+            unknown.message,
+            "订阅池 unknown-provider 无官方每日签到/活动接口"
+        );
+        assert!(unknown.reward.is_none());
+        assert!(unknown.activities.is_empty());
+        assert!(!unknown.risk_control);
+        assert!(!unknown.needs_refresh);
+
+        let empty_provider =
+            run_account_checkin_and_activities(&client, "", &acct, None, &cfg).await;
+        assert_eq!(empty_provider.provider, "");
+        assert_eq!(empty_provider.status, "skip");
+        assert_eq!(empty_provider.message, "订阅池  无官方每日签到/活动接口");
+
+        let serialized = serde_json::to_value(&unknown).unwrap();
+        assert!(serialized.get("needs_refresh").is_none());
+        assert!(serialized.get("reward").is_none());
+        assert_eq!(serialized["activities"], json!([]));
+        assert_eq!(serialized["risk_control"], false);
+    }
 }
