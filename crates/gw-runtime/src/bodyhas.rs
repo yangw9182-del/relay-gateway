@@ -272,4 +272,129 @@ mod tests {
             );
         }
     }
+
+    // ---- §4.414：bodyhas.rs 三个纯测试直测 plain 普通搜索的空/重叠/越界边角、COMMON_BYTES 排名表与 rarest_byte 并列取最后，以及 find 快路径阈值（needle<2 / hay<1024）、候选越界与 64 次 miss 后退回 plain 的偏移交接 ----
+    #[test]
+    fn plain_direct_empty_missing_and_overlap_edges() {
+        assert_eq!(plain(b"anything", b""), Some(0));
+        assert_eq!(plain(b"", b""), Some(0));
+        assert_eq!(plain(b"", b"a"), None);
+        assert_eq!(plain(b"abc", b"abcd"), None);
+        assert_eq!(plain(b"abc", b"abc"), Some(0));
+        assert_eq!(plain(b"xxabc", b"abc"), Some(2));
+        assert_eq!(plain(b"abcabc", b"abc"), Some(0));
+        assert_eq!(plain(b"aaab", b"aab"), Some(1));
+        assert_eq!(plain(b"ababab", b"abab"), Some(0));
+        assert_eq!(plain(b"zzzz", b"zzz"), Some(0));
+        assert_eq!(plain(b"zzz", b"zzzz"), None);
+        assert_eq!(plain(&[0u8, 1, 2, 0, 1, 2], &[2, 0]), Some(2));
+        assert_eq!(plain(&[0u8, 255, 0, 255], &[255, 0]), Some(1));
+        assert_eq!(plain(&[0u8, 255, 0, 255], &[0, 255]), Some(0));
+        assert_eq!(plain(b"abc", b"c"), Some(2));
+        assert_eq!(plain(b"abc", b"d"), None);
+    }
+
+    #[test]
+    fn rarest_byte_and_byte_rank_direct_table_edges() {
+        assert_eq!(byte_rank(b' '), COMMON_BYTES.len() as u8);
+        assert_eq!(byte_rank(b'\\'), 1);
+        let mut seen = [false; 256];
+        for (i, &b) in COMMON_BYTES.iter().enumerate() {
+            let want = (COMMON_BYTES.len() - i) as u8;
+            assert_eq!(byte_rank(b), want, "byte {} at {}", b, i);
+            assert!(!seen[b as usize], "duplicate common byte {}", b);
+            seen[b as usize] = true;
+        }
+        for b in 0u16..=255 {
+            let b = b as u8;
+            if !seen[b as usize] {
+                assert_eq!(byte_rank(b), 0, "unlisted byte {}", b);
+            }
+        }
+        assert!(byte_rank(b' ') > byte_rank(b'"'));
+        assert!(byte_rank(b'"') > byte_rank(b'e'));
+        assert!(byte_rank(b'e') > byte_rank(b't'));
+        assert!(byte_rank(b't') > byte_rank(b'0'));
+        assert!(byte_rank(b'0') > byte_rank(b'T'));
+        assert!(byte_rank(b'T') > byte_rank(b'\\'));
+        assert_eq!(byte_rank(0x80), 0);
+        assert_eq!(byte_rank(0xff), 0);
+
+        assert_eq!(rarest_byte(b""), 0);
+        assert_eq!(rarest_byte(b"x"), 0);
+        assert_eq!(rarest_byte(b"xx"), 1);
+        assert_eq!(rarest_byte(&[0u8, 1, 2]), 2);
+        assert_eq!(rarest_byte(&[1u8, 0, 2]), 2);
+        assert_eq!(rarest_byte(&[0u8, 1, 0]), 2);
+        assert_eq!(rarest_byte(b"\"a\""), 1);
+        assert_eq!(rarest_byte(b"tet"), 2);
+        assert_eq!(rarest_byte(b"image"), 3);
+        assert_eq!(rarest_byte(b"   "), 2);
+        assert_eq!(rarest_byte(b"eta "), 2);
+        assert_eq!(rarest_byte(b"inline_data"), 6);
+    }
+
+    #[test]
+    fn find_fast_path_thresholds_and_fallback_edges() {
+        let mut hay = vec![b'x'; 1023];
+        hay.extend_from_slice(b"inlineData");
+        assert_eq!(find(&hay, b"inlineData"), Some(1023));
+        assert_eq!(find(&hay, b"inlineData"), naive(&hay, b"inlineData"));
+        let mut big = vec![b'x'; 1024];
+        big.extend_from_slice(b"inlineData");
+        assert_eq!(find(&big, b"inlineData"), Some(1024));
+        assert_eq!(find(&big, b"inlineData"), naive(&big, b"inlineData"));
+
+        let flat = vec![b'q'; 1024];
+        assert_eq!(find(&flat, b"inlineData"), None);
+        assert_eq!(find(&flat, b"qq"), Some(0));
+        assert_eq!(find(&flat, b"qqq"), Some(0));
+        assert_eq!(find(&flat, b"zq"), None);
+        assert_eq!(find(&flat, b"q"), Some(0));
+        assert_eq!(find(&flat, b"z"), None);
+        assert_eq!(find(&flat, b""), Some(0));
+
+        let mut late = vec![b'q'; 1024];
+        late[1023] = b'Z';
+        assert_eq!(find(&late, b"Zq"), None);
+        assert_eq!(find(&late, b"qZ"), Some(1022));
+        assert_eq!(find(&late, b"Zq"), naive(&late, b"Zq"));
+        let mut tail = vec![b'q'; 1024];
+        tail.extend_from_slice(b"abc");
+        assert_eq!(find(&tail, b"abc"), Some(1024));
+        assert_eq!(find(&tail, b"cba"), None);
+
+        let mut dense = vec![b' '; 5000];
+        dense.extend_from_slice(b"eta ");
+        dense.extend_from_slice(&vec![b' '; 5000]);
+        assert_eq!(find(&dense, b"eta "), Some(5000));
+        assert_eq!(find(&dense, b"eta "), naive(&dense, b"eta "));
+        assert_eq!(find(&dense, b"ate "), None);
+        assert_eq!(find(&dense, b"ate "), naive(&dense, b"ate "));
+
+        let mut one_rare = vec![b' '; 5000];
+        one_rare[3000] = b'Z';
+        assert_eq!(find(&one_rare, b" Z "), Some(2999));
+        assert_eq!(find(&one_rare, b"Z"), Some(3000));
+        assert_eq!(find(&one_rare, b"ZZ"), None);
+        assert_eq!(find(&one_rare, b" Z "), naive(&one_rare, b" Z "));
+
+        let mut repeated = vec![b'a'; 1024];
+        for p in (0..1024).step_by(64) {
+            repeated[p] = b'Z';
+        }
+        assert_eq!(find(&repeated, b"Za"), Some(0));
+        assert_eq!(find(&repeated, b"aa"), Some(1));
+        assert_eq!(find(&repeated, b"ZZ"), None);
+        assert_eq!(find(&repeated, b"aZ"), Some(63));
+        for n in [
+            &b"Za"[..],
+            &b"aZ"[..],
+            &b"aZa"[..],
+            &b"ZZ"[..],
+            &b"ZaaZ"[..],
+        ] {
+            assert_eq!(find(&repeated, n), naive(&repeated, n), "needle {:?}", n);
+        }
+    }
 }
