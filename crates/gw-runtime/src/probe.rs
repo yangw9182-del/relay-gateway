@@ -649,4 +649,802 @@ mod tests {
         assert!(needs_probe(&dir, "no-such-model", 60));
         assert!(!needs_probe(&dir, "", 60));
     }
+
+    use std::path::PathBuf;
+
+    // ---- §4.429：probe.rs 三个纯测试直测 detect_stub/name_canon/name_equiv/head、快照读写/needs_probe/count_snapshots，以及本地 mock 服务器下的 probe_one/probe_model 异步路径 ----
+    fn probe_tmp(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "gw_probe_4429_{}_{}_{}",
+            tag,
+            std::process::id(),
+            nanos
+        ))
+    }
+
+    struct ProbeMock {
+        base: String,
+        url: String,
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    async fn probe_mock(responses: Vec<(u16, &'static str, String)>) -> ProbeMock {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        let handle = tokio::spawn(async move {
+            for (status, ct, body) in responses {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf: Vec<u8> = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut hend: Option<usize> = None;
+                loop {
+                    if hend.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            hend = Some(pos + 4);
+                        }
+                    }
+                    if let Some(h) = hend {
+                        let head_txt = String::from_utf8_lossy(&buf[..h]).to_string();
+                        let cl = head_txt
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= h + cl {
+                            break;
+                        }
+                    }
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                seen2
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf).to_string());
+                let reason = match status {
+                    200 => "OK",
+                    401 => "Unauthorized",
+                    403 => "Forbidden",
+                    429 => "Too Many Requests",
+                    _ => "Status",
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        ProbeMock {
+            base: format!("http://{addr}/v1"),
+            url: format!("http://{addr}/v1/chat/completions"),
+            seen,
+            handle,
+        }
+    }
+
+    #[test]
+    fn probe_stub_canon_equiv_and_head_edges() {
+        assert_eq!(STUBS.len(), 18);
+        for &s in STUBS {
+            assert_eq!(detect_stub(s), Some(s), "{s}");
+            let up = s.to_uppercase();
+            assert_eq!(detect_stub(&up), Some(s), "{up}");
+        }
+        assert_eq!(detect_stub("  余额不足。"), Some("余额不足"));
+        assert_eq!(detect_stub("，生成失败！"), Some("生成失败"));
+        assert_eq!(detect_stub("。。:：!!  "), None);
+        assert_eq!(detect_stub(" \t\r\n "), None);
+        assert_eq!(detect_stub("error happened"), None);
+        assert_eq!(detect_stub("生成失败 了"), None);
+        assert_eq!(detect_stub("not-found"), None);
+        assert_eq!(detect_stub("ok"), None);
+
+        let cases: &[(&str, &[&str])] = &[
+            ("command-r-08-2024", &["command", "08"]),
+            ("glm-v4-flash-0731-fast", &["glm", "v4", "flash", "fast"]),
+            ("glm-v4-flash-20241120", &["glm", "v4", "flash"]),
+            ("glm-v4-flash-0731", &["glm", "v4", "flash"]),
+            ("model-2024.11.20", &["model", "11", "20"]),
+            ("model-2024-11-20", &["model", "11", "20"]),
+            ("x-2024_11_20", &["11", "20"]),
+            ("OpenAI/gpt-5-2024-11-20", &["gpt", "5", "11", "20"]),
+            ("[中文标签]GPT-5", &["gpt", "5"]),
+            ("[a]b[c]d", &["bd"]),
+            ("[unclosed", &["unclosed"]),
+            ("close]only", &["close", "only"]),
+            ("Ali/GLM-4.7", &["glm", "4", "7"]),
+            ("foo_bar/Model-X", &["model"]),
+            ("/model", &["model"]),
+            ("a b/model", &["model"]),
+            ("x/y/z", &[]),
+            ("abc:free", &["abc"]),
+            ("abc-free", &["abc"]),
+            ("abc-free:free", &["abc"]),
+            ("abc_free", &["abc", "free"]),
+            ("中文模型", &[]),
+            ("gpt-5", &["gpt", "5"]),
+            ("a1-b2", &["a1", "b2"]),
+            ("gpt5.4", &["gpt5", "4"]),
+            ("123456", &[]),
+            ("1234567", &["1234567"]),
+            ("2024", &[]),
+            ("", &[]),
+        ];
+        for (raw, want) in cases {
+            let got = name_canon(raw);
+            assert_eq!(got, *want, "{raw}");
+        }
+
+        assert!(name_equiv("", "gpt-5"));
+        assert!(name_equiv("gpt-5", ""));
+        assert!(name_equiv("中文", "x"));
+        assert!(name_equiv("x", "y"));
+        assert!(name_equiv("gpt-5", "gpt-5"));
+        assert!(name_equiv("gpt-5", "gpt-5-2024"));
+        assert!(name_equiv("gpt-5.4", "GPT-5-4"));
+        assert!(name_equiv("glm-v4-flash", "glm-v4-other"));
+        assert!(!name_equiv("glm-v4-flash", "glm-r1"));
+        assert!(!name_equiv("a1", "b2"));
+        assert!(!name_equiv("other-model", "gpt-5.4"));
+        assert!(!name_equiv("glm-4.7", "other-m2"));
+        assert!(!name_equiv("glm-4.7", "other-model"));
+
+        assert_eq!(head("abc", 5), "abc");
+        assert_eq!(head("", 5), "");
+        assert_eq!(head("abcdef", 3), "abc");
+        assert_eq!(head("abc", 0), "");
+        assert_eq!(head("a\nb\rc", 10), "a b c");
+        assert_eq!(head("a\r\nb", 3), "a  ");
+        assert_eq!(head("一二三四五", 3), "一二三");
+        assert_eq!(head("😀😀😀", 2), "😀😀");
+    }
+
+    #[test]
+    fn probe_snapshot_io_and_needs_probe_edges() {
+        let opts = ProbeOpts::default();
+        assert_eq!(opts.limit, 0);
+        assert_eq!(opts.concurrency, 24);
+        assert!(!opts.all);
+        assert_eq!(opts.timeout, Duration::from_secs(12));
+        let rep = ProbeReport::default();
+        assert_eq!(rep.model, "");
+        assert_eq!(rep.model_key, "");
+        assert_eq!(rep.probed, 0);
+        assert_eq!(rep.ok, 0);
+        assert_eq!(rep.ms, 0);
+        assert_eq!(rep.path, "");
+
+        let dir = probe_tmp("io");
+        assert!(!dir.exists());
+        assert_eq!(count_snapshots(&dir), 0);
+        assert!(load_existing(&dir.join("missing.json")).is_empty());
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(count_snapshots(&dir), 0);
+
+        let bad = dir.join("bad.json");
+        std::fs::write(&bad, "not-json").unwrap();
+        assert!(load_existing(&bad).is_empty());
+        std::fs::write(&bad, "{}").unwrap();
+        assert!(load_existing(&bad).is_empty());
+        std::fs::write(&bad, r#"{"groups":[1,2,3]}"#).unwrap();
+        assert!(load_existing(&bad).is_empty());
+        std::fs::write(&bad, r#"{"groups":null}"#).unwrap();
+        assert!(load_existing(&bad).is_empty());
+        std::fs::write(
+            &bad,
+            r#"{"model":"x","groups":{"g1":{"ok":true},"g2":{"ok":false,"code":401}}}"#,
+        )
+        .unwrap();
+        let loaded = load_existing(&bad);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded["g1"], json!({"ok": true}));
+        assert_eq!(loaded["g2"], json!({"ok": false, "code": 401}));
+
+        assert!(!needs_probe(&dir, "", 3600));
+        assert!(!needs_probe(&dir, "gpt-*", 3600));
+        assert!(!needs_probe(&dir, "a|b", 3600));
+        let mk = model_key("gpt-5.4");
+        assert!(!mk.is_empty());
+        assert!(needs_probe(&dir, "gpt-5.4", 3600));
+
+        let snap = dir.join(format!("{mk}.json"));
+        let mut groups: HashMap<String, Value> = HashMap::new();
+        groups.insert("g1".into(), json!({"ok": true, "hdr": "sdk"}));
+        groups.insert("g2".into(), json!({"ok": false, "err": "boom"}));
+        save_caps(&snap, "gpt-5.4", &mk, &groups);
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&snap).unwrap()).unwrap();
+        assert_eq!(doc["model"], "gpt-5.4");
+        assert_eq!(doc["model_key"], mk);
+        assert_eq!(doc["groups"], json!(groups));
+        let at = doc["at"].as_str().unwrap();
+        assert_eq!(at.chars().count(), 19);
+        let ab = at.as_bytes();
+        assert_eq!(ab[4], b'-');
+        assert_eq!(ab[7], b'-');
+        assert_eq!(ab[10], b' ');
+        assert_eq!(ab[13], b':');
+        assert_eq!(ab[16], b':');
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(!names.iter().any(|n| n.contains(".tmp")));
+        assert!(names.contains(&format!("{mk}.json")));
+
+        assert!(!needs_probe(&dir, "gpt-5.4", 3600));
+        assert!(!needs_probe(&dir, "GPT-5.4", 3600));
+        assert!(needs_probe(&dir, "gpt-5.4", 0));
+        assert!(needs_probe(&dir, "other-model", 3600));
+
+        let nested = dir.join("nested").join("deep").join("m.json");
+        let mut g2: HashMap<String, Value> = HashMap::new();
+        g2.insert("gx".into(), json!({"ok": true}));
+        save_caps(&nested, "Model-M", "modelm", &g2);
+        assert!(nested.exists());
+        let nd: Value = serde_json::from_str(&std::fs::read_to_string(&nested).unwrap()).unwrap();
+        assert_eq!(nd["model"], "Model-M");
+        assert_eq!(nd["model_key"], "modelm");
+        assert_eq!(nd["groups"], json!({"gx": {"ok": true}}));
+        assert_eq!(load_existing(&nested).len(), 1);
+        save_caps(&nested, "Model-M", "modelm", &HashMap::new());
+        let nd2: Value = serde_json::from_str(&std::fs::read_to_string(&nested).unwrap()).unwrap();
+        assert_eq!(nd2["groups"], json!({}));
+        assert!(load_existing(&nested).is_empty());
+
+        let count_dir = dir.join("cnt");
+        std::fs::create_dir_all(&count_dir).unwrap();
+        for f in ["a.json", "b.JSON", "c.json", "notes.txt", "d.json.bak"] {
+            std::fs::write(count_dir.join(f), "{}").unwrap();
+        }
+        assert_eq!(count_snapshots(&count_dir), 2);
+        assert_eq!(count_snapshots(&dir), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn probe_one_and_probe_model_mock_async_edges() {
+        let pool = HttpPool::new().expect("direct client");
+        let sdk = ("probe-sdk".to_string(), "1.2.3".to_string());
+
+        // (a) 非法密钥在发请求之前就被本地拦截：classify(0, "密钥…") → Auth，且不会再换头重试
+        let r = probe_one(
+            "g_invalid",
+            "http://127.0.0.1:1/v1/chat/completions",
+            "bad\nkey",
+            sdk.clone(),
+            false,
+            "gpt-5.4",
+            &pool,
+            Duration::from_millis(800),
+        )
+        .await;
+        assert_eq!(r.0, CapsKind::Auth);
+        assert_eq!(r.2, 0);
+        assert_eq!(r.3, "密钥含非法字符，无法放进请求头");
+        assert!(r.1 >= 0.0);
+
+        // (b) 本地监听但永不回包：两套头各自超时一次，返回 Unknown/0
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let holds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let holds2 = holds.clone();
+        let hold_task = tokio::spawn(async move {
+            let mut socks = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                holds2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                socks.push(sock);
+                if socks.len() >= 2 {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    break;
+                }
+            }
+        });
+        let r = probe_one(
+            "g_timeout",
+            &format!("http://{addr}/v1/chat/completions"),
+            "sk-ok",
+            sdk.clone(),
+            false,
+            "gpt-5.4",
+            &pool,
+            Duration::from_millis(200),
+        )
+        .await;
+        for _ in 0..100 {
+            if holds.load(std::sync::atomic::Ordering::SeqCst) >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(holds.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(r.0, CapsKind::Unknown);
+        assert_eq!(r.2, 0);
+        assert_eq!(r.3, "上游 0 秒内无响应（首字节超时）");
+        assert!(r.1 >= 0.0);
+        hold_task.abort();
+
+        // (c1) 200 正常出字：Ok，且请求体/鉴权头形状正确，只打一次
+        let mock = probe_mock(vec![(
+            200,
+            "application/json",
+            r#"{"model":"gpt-5.4","choices":[{"message":{"content":"ok"}}]}"#.to_string(),
+        )])
+        .await;
+        let r = probe_one(
+            "g_ok",
+            &mock.url,
+            "sk-test-key",
+            sdk.clone(),
+            false,
+            "gpt-5.4",
+            &pool,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(r.0, CapsKind::Ok);
+        assert_eq!(r.2, 200);
+        assert_eq!(r.3, "");
+        assert!(r.1 >= 0.0);
+        {
+            let seen = mock.seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            let req = &seen[0];
+            assert!(req.contains("\"model\":\"gpt-5.4\""));
+            assert!(req.contains("\"max_tokens\":8"));
+            assert!(req.contains("\"stream\":false"));
+            assert!(req.contains("reply with: ok"));
+            assert!(req.to_lowercase().contains("bearer sk-test-key"));
+        }
+        mock.handle.abort();
+
+        // (c2) 200 空壳话术 → NoModel（err 带 200-but-stub 前缀与正文）
+        let mock = probe_mock(vec![(
+            200,
+            "application/json",
+            r#"{"model":"gpt-5.4","choices":[{"message":{"content":"生成失败。"}}]}"#.to_string(),
+        )])
+        .await;
+        let r = probe_one(
+            "g_stub",
+            &mock.url,
+            "sk-1",
+            sdk.clone(),
+            false,
+            "gpt-5.4",
+            &pool,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(r.0, CapsKind::NoModel);
+        assert_eq!(r.1, 0.0);
+        assert_eq!(r.2, 200);
+        assert!(r.3.starts_with("200-but-stub:生成失败:"), "{}", r.3);
+        assert!(r.3.contains("生成失败。"));
+        assert_eq!(mock.seen.lock().unwrap().len(), 1);
+        mock.handle.abort();
+
+        // (c3) 回包 model 被换成别的族 → NoModel（model-substituted）
+        let mock = probe_mock(vec![(
+            200,
+            "application/json",
+            r#"{"model":"other-model","choices":[{"message":{"content":"ok"}}]}"#.to_string(),
+        )])
+        .await;
+        let r = probe_one(
+            "g_sub",
+            &mock.url,
+            "sk-1",
+            sdk.clone(),
+            false,
+            "gpt-5.4",
+            &pool,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(r.0, CapsKind::NoModel);
+        assert_eq!(r.1, 0.0);
+        assert_eq!(r.2, 200);
+        assert!(r.3.starts_with("model-substituted:other-model:"), "{}", r.3);
+        assert_eq!(mock.seen.lock().unwrap().len(), 1);
+        mock.handle.abort();
+
+        // (c4) 回包 model 只是别名/版本写法差异 → 仍判 Ok
+        let mock = probe_mock(vec![(
+            200,
+            "application/json",
+            r#"{"model":"GPT-5-4","choices":[{"message":{"content":"ok"}}]}"#.to_string(),
+        )])
+        .await;
+        let r = probe_one(
+            "g_alias",
+            &mock.url,
+            "sk-1",
+            sdk.clone(),
+            false,
+            "gpt-5.4",
+            &pool,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(r.0, CapsKind::Ok);
+        assert_eq!(r.2, 200);
+        assert_eq!(r.3, "");
+        mock.handle.abort();
+
+        // (c5) 只有 reasoning_content 出字：先于 stub/改名判定，直接 Ok
+        let mock = probe_mock(vec![(
+            200,
+            "application/json",
+            r#"{"model":"totally-other","choices":[{"message":{"content":"","reasoning_content":"思考中"}}]}"#
+                .to_string(),
+        )])
+        .await;
+        let r = probe_one(
+            "g_think",
+            &mock.url,
+            "sk-1",
+            sdk.clone(),
+            false,
+            "gpt-5.4",
+            &pool,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(r.0, CapsKind::Ok);
+        assert_eq!(r.2, 200);
+        assert_eq!(r.3, "");
+        assert_eq!(mock.seen.lock().unwrap().len(), 1);
+        mock.handle.abort();
+
+        // (c6) 200 但结构没有 choices/message → Proto（200-but-no-choices）
+        let mock = probe_mock(vec![(200, "application/json", r#"{"foo":1}"#.to_string())]).await;
+        let r = probe_one(
+            "g_shape",
+            &mock.url,
+            "sk-1",
+            sdk.clone(),
+            false,
+            "gpt-5.4",
+            &pool,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(r.0, CapsKind::Proto);
+        assert_eq!(r.1, 0.0);
+        assert_eq!(r.2, 200);
+        assert_eq!(r.3, "200-but-no-choices:{\"foo\":1}");
+        mock.handle.abort();
+
+        // (c7) 200 空正文：被 upstream 的空壳拦截转成 Fail(200)，probe_one 归 Unknown
+        let empty_detail = "上游返回 200 但正文为空（choices[0].message.content 为空）";
+        let mock = probe_mock(vec![(
+            200,
+            "application/json",
+            r#"{"choices":[{"message":{"content":""}}]}"#.to_string(),
+        )])
+        .await;
+        let r = probe_one(
+            "g_empty",
+            &mock.url,
+            "sk-1",
+            sdk.clone(),
+            false,
+            "gpt-5.4",
+            &pool,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(r.0, CapsKind::Unknown);
+        assert_eq!(r.2, 200);
+        assert_eq!(r.3, empty_detail);
+        assert_eq!(mock.seen.lock().unwrap().len(), 1);
+        mock.handle.abort();
+
+        // (c8) 403：Auth，只打一次（结论已明确，不再换头）
+        let mock = probe_mock(vec![(
+            403,
+            "application/json",
+            r#"{"error":{"message":"forbidden"}}"#.to_string(),
+        )])
+        .await;
+        let r = probe_one(
+            "g_403",
+            &mock.url,
+            "sk-1",
+            sdk.clone(),
+            false,
+            "gpt-5.4",
+            &pool,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(r.0, CapsKind::Auth);
+        assert_eq!(r.2, 403);
+        assert!(r.3.starts_with("HTTP 403："), "{}", r.3);
+        assert!(r.3.contains("forbidden"));
+        assert_eq!(mock.seen.lock().unwrap().len(), 1);
+        mock.handle.abort();
+
+        // (c9) 401 但正文含"不支持"：模型关键词优先于状态码 → NoModel
+        let mock = probe_mock(vec![(
+            401,
+            "application/json",
+            r#"{"error":{"message":"模型不支持"}}"#.to_string(),
+        )])
+        .await;
+        let r = probe_one(
+            "g_401m",
+            &mock.url,
+            "sk-1",
+            sdk.clone(),
+            false,
+            "gpt-5.4",
+            &pool,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(r.0, CapsKind::NoModel);
+        assert_eq!(r.2, 401);
+        assert!(r.3.starts_with("HTTP 401："), "{}", r.3);
+        assert!(r.3.contains("模型不支持"));
+        mock.handle.abort();
+
+        // (c10) 429 纯文本：归 Unknown 且属可重试集合 → 换头重试一次，共 2 次请求
+        let mock = probe_mock(vec![
+            (429, "text/plain", "rate limited".to_string()),
+            (429, "text/plain", "rate limited".to_string()),
+        ])
+        .await;
+        let r = probe_one(
+            "g_429",
+            &mock.url,
+            "sk-1",
+            sdk.clone(),
+            false,
+            "gpt-5.4",
+            &pool,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(r.0, CapsKind::Unknown);
+        assert_eq!(r.2, 429);
+        assert_eq!(r.3, "HTTP 429：rate limited");
+        assert_eq!(mock.seen.lock().unwrap().len(), 2);
+        mock.handle.abort();
+
+        // (c11) 500 纯文本：同样重试一次，最终返回最后一次结果
+        let mock = probe_mock(vec![
+            (500, "text/plain", "boom".to_string()),
+            (500, "text/plain", "boom".to_string()),
+        ])
+        .await;
+        let r = probe_one(
+            "g_500",
+            &mock.url,
+            "sk-1",
+            sdk.clone(),
+            false,
+            "gpt-5.4",
+            &pool,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(r.0, CapsKind::Unknown);
+        assert_eq!(r.2, 500);
+        assert_eq!(r.3, "HTTP 500：boom");
+        assert_eq!(mock.seen.lock().unwrap().len(), 2);
+        mock.handle.abort();
+
+        // (c12) 200 非 JSON：upstream 转 Fail(FakeSuccess)，非重试代码 → 一次定性
+        let mock = probe_mock(vec![(200, "application/json", "not-json".to_string())]).await;
+        let r = probe_one(
+            "g_notjson",
+            &mock.url,
+            "sk-1",
+            sdk.clone(),
+            false,
+            "gpt-5.4",
+            &pool,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(r.0, CapsKind::Unknown);
+        assert_eq!(r.2, 200);
+        assert_eq!(r.3, "上游返回的不是合法 JSON：not-json");
+        assert_eq!(mock.seen.lock().unwrap().len(), 1);
+        mock.handle.abort();
+
+        // (d) probe_model：model_key 为空的伪模型直接返回默认报告，不写任何文件
+        let dir = probe_tmp("model");
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty_cfg = dir.join("empty.json");
+        std::fs::write(&empty_cfg, r#"{"groups":{}}"#).unwrap();
+        let empty_snap = Arc::new(Snapshot::load(&empty_cfg).unwrap());
+        let out_dir = dir.join("caps_out");
+        let opts = ProbeOpts::default();
+        for bad_model in ["", "gpt-*", "a|b"] {
+            let rep = probe_model(&empty_snap, &pool, bad_model, &opts, &out_dir).await;
+            assert_eq!(rep.model, bad_model);
+            assert_eq!(rep.model_key, "");
+            assert_eq!(rep.probed, 0);
+            assert_eq!(rep.ok, 0);
+            assert_eq!(rep.ms, 0);
+            assert_eq!(rep.path, "");
+        }
+        assert!(!out_dir.exists());
+
+        // (e) probe_model：候选筛选、并发、全池兜底、limit 截断与旧快照合并保留
+        let ok_body = r#"{"model":"gpt-5.4","choices":[{"message":{"content":"ok"}}]}"#.to_string();
+        let ok_resps: Vec<(u16, &'static str, String)> = (0..6)
+            .map(|_| (200, "application/json", ok_body.clone()))
+            .collect();
+        let mock_ok = probe_mock(ok_resps).await;
+        let bad_body = r#"{"error":{"message":"bad key"}}"#.to_string();
+        let bad_resps: Vec<(u16, &'static str, String)> = (0..3)
+            .map(|_| (401, "application/json", bad_body.clone()))
+            .collect();
+        let mock_bad = probe_mock(bad_resps).await;
+        let cfg_path = dir.join("gateway.json");
+        let cfg = json!({
+            "exposed_models": ["gpt-5.4"],
+            "groups": {
+                "g_ok": {
+                    "name": "ok-group",
+                    "base_url": mock_ok.base.clone(),
+                    "upstream_models": ["gpt-5.4"],
+                    "accounts": [{"name": "acc-ok", "key": "sk-ok"}]
+                },
+                "g_bad": {
+                    "name": "bad-group",
+                    "base_url": mock_bad.base.clone(),
+                    "models": ["gpt-5.4"],
+                    "browser_headers": true,
+                    "accounts": [{"name": "acc-bad", "key": "sk-bad"}]
+                },
+                "g_disabled": {
+                    "enabled": false,
+                    "base_url": mock_ok.base.clone(),
+                    "models": ["gpt-5.4"],
+                    "accounts": [{"name": "acc-off", "key": "sk-off"}]
+                },
+                "g_nokey": {
+                    "base_url": mock_ok.base.clone(),
+                    "models": ["gpt-5.4"],
+                    "accounts": [{"name": "acc-blank", "key": "   "}]
+                },
+                "g_wild": {
+                    "name": "wild-group",
+                    "base_url": mock_ok.base.clone(),
+                    "accounts": [{"name": "acc-wild", "key": "sk-wild"}]
+                }
+            }
+        });
+        std::fs::write(&cfg_path, cfg.to_string()).unwrap();
+        let snap = Arc::new(Snapshot::load(&cfg_path).unwrap());
+        let mk = model_key("gpt-5.4");
+        let cap_path = out_dir.join(format!("{mk}.json"));
+
+        let opts1 = ProbeOpts {
+            limit: 0,
+            concurrency: 2,
+            all: false,
+            timeout: Duration::from_secs(2),
+        };
+        let rep1 = probe_model(&snap, &pool, "gpt-5.4", &opts1, &out_dir).await;
+        assert_eq!(rep1.model, "gpt-5.4");
+        assert_eq!(rep1.model_key, mk);
+        assert_eq!(rep1.probed, 2);
+        assert_eq!(rep1.ok, 1);
+        assert_eq!(rep1.path, cap_path.to_string_lossy().to_string());
+        assert!(cap_path.exists());
+        let doc1: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cap_path).unwrap()).unwrap();
+        assert_eq!(doc1["model"], "gpt-5.4");
+        assert_eq!(doc1["model_key"], mk);
+        assert_eq!(doc1["at"].as_str().unwrap().len(), 19);
+        let g1 = doc1["groups"].as_object().unwrap();
+        assert_eq!(g1.len(), 2);
+        assert_eq!(g1["g_ok"]["ok"], true);
+        assert_eq!(g1["g_ok"]["hdr"], "sdk");
+        assert_eq!(g1["g_ok"]["code"], 200);
+        assert_eq!(g1["g_ok"]["err"], "");
+        assert!(g1["g_ok"]["lat"].is_number());
+        assert_eq!(g1["g_bad"]["ok"], false);
+        assert_eq!(g1["g_bad"]["hdr"], "");
+        assert_eq!(g1["g_bad"]["code"], 401);
+        assert!(g1["g_bad"]["err"]
+            .as_str()
+            .unwrap()
+            .starts_with("HTTP 401："));
+        assert!(g1["g_bad"]["lat"].is_number());
+        assert_eq!(mock_ok.seen.lock().unwrap().len(), 1);
+        assert_eq!(mock_bad.seen.lock().unwrap().len(), 1);
+
+        // all=true + concurrency=0（按 1 处理）：额外兜底 g_wild（无清单组认识任意模型）
+        let opts2 = ProbeOpts {
+            limit: 0,
+            concurrency: 0,
+            all: true,
+            timeout: Duration::from_secs(2),
+        };
+        let rep2 = probe_model(&snap, &pool, "gpt-5.4", &opts2, &out_dir).await;
+        assert_eq!(rep2.probed, 3);
+        assert_eq!(rep2.ok, 2);
+        assert_eq!(mock_ok.seen.lock().unwrap().len(), 3);
+        assert_eq!(mock_bad.seen.lock().unwrap().len(), 2);
+        let doc2: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cap_path).unwrap()).unwrap();
+        let g2 = doc2["groups"].as_object().unwrap();
+        assert_eq!(g2.len(), 3);
+        assert_eq!(g2["g_wild"]["ok"], true);
+        assert_eq!(g2["g_wild"]["hdr"], "sdk");
+        assert_eq!(g2["g_wild"]["code"], 200);
+        assert_eq!(g2["g_wild"]["err"], "");
+
+        // limit=1：只探第一个候选，其余旧条目原样保留（合并而非覆盖）
+        let opts3 = ProbeOpts {
+            limit: 1,
+            concurrency: 1,
+            all: false,
+            timeout: Duration::from_secs(2),
+        };
+        let rep3 = probe_model(&snap, &pool, "gpt-5.4", &opts3, &out_dir).await;
+        assert_eq!(rep3.probed, 1);
+        assert_eq!(rep3.ok, 1);
+        assert_eq!(mock_ok.seen.lock().unwrap().len(), 4);
+        assert_eq!(mock_bad.seen.lock().unwrap().len(), 2);
+        let doc3: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cap_path).unwrap()).unwrap();
+        let g3 = doc3["groups"].as_object().unwrap();
+        assert_eq!(g3.len(), 3);
+        assert_eq!(g3["g_wild"]["ok"], true);
+        assert_eq!(g3["g_bad"]["ok"], false);
+
+        // all=false：清单命中 + 上一轮 ok 的 g_wild 复核，共 3 组
+        let opts4 = ProbeOpts {
+            limit: 0,
+            concurrency: 1,
+            all: false,
+            timeout: Duration::from_secs(2),
+        };
+        let rep4 = probe_model(&snap, &pool, "gpt-5.4", &opts4, &out_dir).await;
+        assert_eq!(rep4.probed, 3);
+        assert_eq!(rep4.ok, 2);
+        assert_eq!(mock_ok.seen.lock().unwrap().len(), 6);
+        assert_eq!(mock_bad.seen.lock().unwrap().len(), 3);
+        let doc4: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cap_path).unwrap()).unwrap();
+        let g4 = doc4["groups"].as_object().unwrap();
+        assert_eq!(g4.len(), 3);
+        assert_eq!(g4["g_ok"]["ok"], true);
+        assert_eq!(g4["g_wild"]["ok"], true);
+        assert_eq!(g4["g_bad"]["ok"], false);
+        assert!(!g4.contains_key("g_disabled"));
+        assert!(!g4.contains_key("g_nokey"));
+
+        mock_ok.handle.abort();
+        mock_bad.handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
