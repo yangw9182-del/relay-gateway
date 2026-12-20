@@ -1055,4 +1055,142 @@ mod tests {
         assert!(wrapped.is_done());
         assert!(wrapped.json().is_none());
     }
+
+    // ---- §4.408：sse.rs 三个纯测试：find_separator 直接返回偏移与 \n/\r\n 交叠优先；parse_block 直接字段/CR 行尾/裸行/有损 UTF-8 与 BOM；parse_block 裸错误压缩的 saw_field 门与 error 非空判定 ----
+
+    #[test]
+    fn find_separator_direct_offsets_and_overlap_precedence_edges() {
+        for buf in [
+            &b""[..],
+            b"a",
+            b"\n",
+            b"\r",
+            b"\r\n",
+            b"a\r\nb",
+            b"a\nb",
+            b"\n\r",
+            b"\r\r\n\r",
+            b"\r\n\rx",
+            b"a\r\n\r",
+        ] {
+            assert_eq!(find_separator(buf), None, "{buf:?}");
+        }
+        assert_eq!(find_separator(b"\n\n"), Some((0, 2)));
+        assert_eq!(find_separator(b"a\n\nb"), Some((1, 3)));
+        assert_eq!(find_separator(b"\n\n\n"), Some((0, 2)));
+        assert_eq!(find_separator(b"abc\n\n"), Some((3, 5)));
+        assert_eq!(find_separator(b"a\r\n\nb"), Some((2, 4)));
+
+        assert_eq!(find_separator(b"\r\n\r\n"), Some((0, 4)));
+        assert_eq!(find_separator(b"x\r\n\r\ny"), Some((1, 5)));
+        assert_eq!(find_separator(b"\r\r\n\r\n"), Some((1, 5)));
+
+        assert_eq!(find_separator(b"\n\n\r\n\r\n"), Some((0, 2)));
+        assert_eq!(find_separator(b"a\n\r\n\r\n"), Some((2, 6)));
+        assert_eq!(find_separator(b"\r\n\r\n\n\n"), Some((0, 4)));
+        assert_eq!(find_separator(&vec![b'z'; 4096]), None);
+        let mut big = vec![b'a'; 4095];
+        big.extend_from_slice(b"\n\nrest");
+        assert_eq!(find_separator(&big), Some((4095, 4097)));
+    }
+
+    #[test]
+    fn parse_block_direct_fields_cr_bare_lines_and_utf8_edges() {
+        let empty = parse_block(b"");
+        assert_eq!((empty.event.as_str(), empty.data.as_str()), ("", ""));
+        assert!(empty.json().is_none());
+        assert!(!empty.is_done());
+
+        assert_eq!(parse_block(b"data: hello").data, "hello");
+        assert_eq!(parse_block(b"data: a\ndata: b").data, "a\nb");
+        assert_eq!(parse_block(b"data:  x").data, " x");
+        assert_eq!(parse_block(b"data:\tx").data, "\tx");
+        assert_eq!(parse_block(b"data:x").data, "x");
+        assert_eq!(parse_block(b"data:").data, "");
+        assert_eq!(parse_block(b"data: a\ndata:\ndata: b").data, "a\n\nb");
+        assert_eq!(parse_block(b"data: a\n\ndata: b").data, "a\nb");
+
+        assert_eq!(parse_block(b"event: ping ").event, "ping");
+        assert_eq!(parse_block(b"event:\tping\t").event, "ping");
+        assert_eq!(parse_block(b"event:").event, "");
+        assert_eq!(parse_block(b"event:   ").event, "");
+        assert_eq!(parse_block(b"event: a b ").event, "a b");
+        let both = parse_block(b"event: first\nevent: second\ndata: y");
+        assert_eq!((both.event.as_str(), both.data.as_str()), ("second", "y"));
+
+        let crlf = parse_block(b"event: e\r\ndata: a\r\ndata: b\r\n");
+        assert_eq!((crlf.event.as_str(), crlf.data.as_str()), ("e", "a\nb"));
+        assert_eq!(parse_block(b"data: a\r\r\n").data, "a");
+        assert_eq!(parse_block(b"data: a\rb").data, "a\rb");
+        assert_eq!(parse_block(b"data: a\r").data, "a");
+
+        assert_eq!(parse_block(b": c").data, "");
+        assert_eq!(parse_block(b":c\n: d").data, "");
+        assert_eq!(parse_block(b": c\ndata: x").data, "x");
+
+        assert_eq!(parse_block(b"hello").data, "hello");
+        assert_eq!(parse_block(b"  hello  ").data, "  hello  ");
+        assert_eq!(parse_block(b"{\"a\":1}").data, "{\"a\":1}");
+        assert_eq!(parse_block(b"  : x").data, "  : x");
+        assert_eq!(parse_block(b"abc\ndef").data, "abc");
+        assert_eq!(parse_block(b"abc\n: comment\ndata: d").data, "abc\nd");
+
+        assert_eq!(parse_block("data: 中".as_bytes()).data, "中");
+        assert_eq!(parse_block(b"data: \xff\xfe").data, "\u{FFFD}\u{FFFD}");
+        assert_eq!(parse_block(b"\xff{not json}").data, "\u{FFFD}{not json}");
+        assert_eq!(
+            parse_block("\u{feff}data: x".as_bytes()).data,
+            "\u{feff}data: x"
+        );
+
+        let ev_bare = parse_block(b"event: ping\nhello");
+        assert_eq!(
+            (ev_bare.event.as_str(), ev_bare.data.as_str()),
+            ("ping", "hello")
+        );
+    }
+
+    #[test]
+    fn parse_block_direct_bare_error_collapse_guards_and_saw_field_edges() {
+        assert_eq!(
+            parse_block(b"{\"error\":{\"code\":1}}").data,
+            "{\"error\":{\"code\":1}}"
+        );
+        assert_eq!(
+            parse_block(b"{\n  \"error\": {\n    \"code\": 1\n  }\n}").data,
+            "{\"error\":{\"code\":1}}"
+        );
+        assert_eq!(
+            parse_block(b"[\n {\"type\": \"error\"}\n]").data,
+            "{\"type\":\"error\"}"
+        );
+        assert_eq!(
+            parse_block(b"{\"type\":\"error\",\"error\":null}").data,
+            "{\"type\":\"error\",\"error\":null}"
+        );
+        assert_eq!(parse_block(b"{\"error\":0}").data, "{\"error\":0}");
+        assert_eq!(parse_block(b"{\"error\":\"\"}").data, "{\"error\":\"\"}");
+
+        assert_eq!(parse_block(b"{\"a\":1}").data, "{\"a\":1}");
+        assert_eq!(parse_block(b"{\n \"a\": 1\n}").data, "{");
+        assert_eq!(parse_block(b"[1]").data, "[1]");
+        assert_eq!(
+            parse_block(b"[{\"error\":1},{\"error\":2}]").data,
+            "[{\"error\":1},{\"error\":2}]"
+        );
+        assert_eq!(parse_block(b"{\n \"error\": null\n}").data, "{");
+
+        let with_event = parse_block(b"event: x\n{ \"error\" : 1 }");
+        assert_eq!(with_event.event, "x");
+        assert_eq!(with_event.data, "{ \"error\" : 1 }");
+        assert_eq!(parse_block(b"data: y\n{\"error\":1}").data, "y");
+        assert_eq!(
+            parse_block(b"{\"error\":1}\ndata: y").data,
+            "{\"error\":1}\ny"
+        );
+        let err_then_event = parse_block(b"{\"error\":1}\nevent: x");
+        assert_eq!(err_then_event.event, "x");
+        assert_eq!(err_then_event.data, "{\"error\":1}");
+        assert_eq!(parse_block(b"line1\nline2").data, "line1");
+    }
 }
