@@ -58689,6 +58689,123 @@ if let Some(desc) = d.get("description") {
 3. **上游巡查**：magpie pin `7eb2342` 的 Bun 插件宿主语义本轮无新增需移植项；未发现新上游行为。
 4. **接续候选**：(a) gw-runtime `subscriptions.rs`/`local_proxy.rs`/`cli_bridge.rs`；(b) gw-protocol `completions.rs` `ollama_images`/`ollama_content` 边角与 `gemini.rs` `stream_error_status`/`emit_text`/`emit_thought`；(c) gw-runtime `extra_providers.rs` 剩余纯解析分支；(d) 巡查上游 yetone/magpie 新提交。
 
+### 4.425 local_proxy.rs 三个纯测试：配置/状态/stop/launch 边角、start/stop 生命周期与空池报错、connect_target_via 与 SOCKS5/HTTP 协议分支
+
+#### 4.425.1 本轮范围与依据
+
+`gw-runtime/src/local_proxy.rs`（当前 17154 B / 410 换行 / 0 CR、1 个既有 `#[test]`，blob `d51ec334141787c9c793497afd7a8ed2ccb1e8b4`，`#[cfg(test)]` L400 / `mod tests` L401，既有 `stopped_by_default` L405–409，文件末尾 `}` L410）是 P1「本地统一混合转发代理口」：关闭态零监听零后台任务；开启时绑定本地端口（默认 `127.0.0.1:8890`），按首字节 `0x05` 分派 SOCKS5，其余走 HTTP CONNECT/绝对 URL 转发，上游取自活代理池 `ProxyPool::pick_for("local-forward","all")`，无活节点且 `allow_direct=false` 时报错，`allow_direct=true` 时直连兜底；`launch_with_proxy` 注入六个代理环境变量启动外部程序。既有 1 个测试只断言 `new_stopped()` 的初始 `running=false` 与默认 bind；配置 serde、`status()` 全字段、`stop()` 语义、`launch_with_proxy` 错误串、`start` 非法地址/绑定冲突/连接计数、`connect_target_via` 各种上游协议与 `handle_socks5`/`handle_http` 的报文边界均未直接断言。
+
+- **配置与状态类型（L18–85）**：`LocalForwardConfig{enabled:false, bind:"127.0.0.1:8890", allow_direct_fallback:true}` 派生 Clone/Debug/Serialize/Deserialize 与自定义 `Default`；`LocalForwardStatus{running, bind, allow_direct_fallback, total_conns, active_conns, last_exit: Option<String>, last_error: Option<String>}` 派生 Clone/Debug/Serialize；`LocalForwardProxy` 用 `AtomicBool running/allow_direct`、`AtomicU64 total_conns/active_conns`、`Mutex<String> bind`、`Mutex<Option<watch::Sender<bool>>> shutdown`、`Mutex<Option<String>> last_exit/last_error`。
+- **`new_stopped` / `is_running` / `status` / `stop`（L58–85、L141–146）**：构造为 stopped（running=false、allow_direct=true、bind 默认、shutdown None、计数 0、last_exit/last_error None）；`status()` 逐字段读原子与互斥量；`stop()` 取出 shutdown 发送者并 `send(true)`（接收端已丢弃时忽略错误），无条件 `running=false`，可重复调用。
+- **`start`（L87–139）**：先 `stop()`；`bind_addr.trim().parse::<SocketAddr>()` 失败报「代理监听地址无效 `{bind_addr}`: {e}」；`TcpListener::bind` 失败报「绑定本地代理端口 {addr} 失败: {e}」（此时先前的 `running/bind` 不被改动）；成功后把真实本地地址写回 `bind`、写入 `allow_direct`、清空 `last_error`、建 `watch::channel(false)` 并把发送者存入 `shutdown`、`running=true`，spawn 接受循环（`tokio::select!` 监听 `rx.changed()` 且 `*rx.borrow()==true` 退出；每次 accept 后 `total_conns+1`/`active_conns+1`，调用 `handle_client` 出错写 `last_error`，结束 `active_conns-1`；循环退出时 `running=false`）。
+- **`launch_with_proxy`（L150–165）**：`exe_path.trim()` 为空报「程序路径不能为空」；`Command::new(clean).args(args)` 注入 `HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/http_proxy/https_proxy/all_proxy` 均为 `proxy_url`；`spawn` 失败报「启动带代理进程失败: {e}」，成功返回子进程 pid。
+- **`handle_client`（L167–188）**：`peek` 首字节；`pool.pick_for("local-forward","all")` 有活节点则 `last_exit=Some(url)`，否则 `allow_direct=true` 记 `"direct"`，否则报「代理池暂无可用活节点且禁止直连兜底」；首字节 `0x05` 走 `handle_socks5`，其余走 `handle_http`。
+- **`connect_target_via`（L190–306）**：`upstream` 为 `Some` 时解析 URL：`http/https` 连上游后写 `CONNECT host:port HTTP/1.1` + `Host` + `Proxy-Connection: keep-alive`（有凭据时追加 `Proxy-Authorization: Basic base64(user:pass)`）+ 空行，读 512 字节要求首行含 `" 200 "`；`socks5/socks5h` 且域名长度 ≤255 时做无认证 `[5,1,0]` 或用户名密码 `[5,2,0,2]` 握手、子协商 `[1,ulen,user,plen,pass]` 回 `[_,0]`、请求 `[5,1,0,3,len,host,port_be]`、应答 4 字节 `h[1]==0` 后按 `h[3]` 跳过 1→6、4→18、3→1+len+2 字节；上游失败或解析失败时若 `allow_direct` 则 `TcpStream::connect((host,port))`（失败报「直连 {host}:{port} 失败: {e}」），否则报「上游代理无法抵达 {host}:{port}」。
+- **`handle_socks5`（L308–348）**：读 `[5, nmethods]` 与方法列表，回 `[5,0]`（无认证）；读请求 4 字节按 atyp 1/3/4 解析主机（其他报「未知 SOCKS5 地址类型」）与大端端口；`connect_target_via` 成功后回 `[5,0,0,1,0,0,0,0,0,0]` 并 `copy_bidirectional`。
+- **`handle_http`（L350–398）**：读到 `\r\n\r\n`（累计超 16384 报「HTTP 代理请求头过长」，EOF 直接 Ok）；首行取方法与目标；`CONNECT` 按 `rsplit_once(':')` 取端口（缺省 443），`connect_target_via` 成功后回 `HTTP/1.1 200 Connection Established\r\n\r\n`，写入缓冲区剩余字节并双向复制；其余按 `url::Url::parse(target)`（失败报「HTTP 代理需要完整 URL」）取 `host_str`（缺失报「URL 缺少主机名」）与端口（缺省 80），连接后透传 `buf` 并双向复制。
+
+本轮 **只加 3 个纯测试**（1 个 `#[test]` + 2 个 `#[tokio::test]`，不访问外网：对端全部在 `127.0.0.1` 回环自建；临时目录 `gw_lp_4425_{pid}_{nanos}` 用后删除），`local_proxy.rs` 生产一行未动：
+
+#### 4.425.2 规则表
+
+**测试 1：`local_forward_config_status_stop_and_launch_edges`（L450–552）**
+
+| 场景 | 结果 |
+|---|---|
+| `LocalForwardConfig::default()` | `enabled=false`、`bind="127.0.0.1:8890"`、`allow_direct_fallback=true` |
+| `serde_json::to_value(default)` / 反序列化往返 | JSON 与三字段完全一致，往返等于原值 |
+| 自定义配置（`enabled=true`、`bind="127.0.0.1:0"`、`allow_direct_fallback=false`）解析、克隆 | 字段逐一相等，`clone` 相等 |
+| `{}` 与仅 `{"enabled":true}` 反序列化 | 均 `Err`（缺 `bind`/`allow_direct_fallback`） |
+| `LocalForwardProxy::new_stopped()` 初始态 | `!is_running()`；`status()`：`running=false`、`bind="127.0.0.1:8890"`、`allow_direct_fallback=true`、`total_conns=0`、`active_conns=0`、`last_exit=None`、`last_error=None`；序列化值中 `last_exit/last_error` 为 `null` |
+| 手动改写运行中标志、`allow_direct`、`bind`、`last_exit`、`last_error` 后 `status()` | 全部字段原样反映 |
+| `stop()` 后 | `running=false`；`shutdown=None`；`bind` 与 `last_exit` 保留不变；重复 `stop()` 安全 |
+| 预先放入 `watch::channel(false)` 发送者再 `stop()` | 接收端 `*rx.borrow()==true`（已发送退出信号）；`shutdown` 被取空 |
+| `launch_with_proxy("", …)` / `"   "` | `Err("程序路径不能为空")` |
+| `launch_with_proxy("definitely-missing-exe-4425", …)` | `Err` 以「启动带代理进程失败: 」开头 |
+| `launch_with_proxy("  cmd  ", ["/C","exit 0"], "http://127.0.0.1:1")`（Windows；非 Windows 用 `sh -c exit 0`） | `Ok(pid)` 且 `pid > 0`（路径 trim 后启动） |
+
+**测试 2：`local_forward_start_stop_and_empty_pool_edges`（L555–646，`#[tokio::test]`）**
+
+| 场景 | 结果 |
+|---|---|
+| `start("  not-an-addr ", …)` / `start("127.0.0.1:99999", …)` / `start("", …)` | 均 `Err` 且以「代理监听地址无效 `」开头（含原始入参） |
+| 预置 `last_error="old"` 后 `start("127.0.0.1:0", false, empty_pool)` | `Ok(status)`：`last_error=None`、`running=true`、`bind` 变为实际本地 addr（非 `127.0.0.1:0`）、`shutdown=Some` |
+| 向实际监听地址连入并发送任意坏报文（空 `ProxyPool`、`allow_direct=false`） | 服务端 `last_error` 最终为「代理池暂无可用活节点且禁止直连兜底」，`total_conns=1`、`active_conns=0`、`last_exit=None` |
+| 连续 `stop()` 两次 | 均安全，`running=false` |
+| 以 `allow_direct=true` 重启同一实例 | `running=true`、`allow_direct_fallback=true` |
+| 预先用 `std::net::TcpListener` 占住 `127.0.0.1:0` 的 addr 再 `start(baddr, …)` | `Err` 以「绑定本地代理端口 {baddr} 失败: 」开头；`bind` 仍为之前的 `127.0.0.1:8890`（默认值） |
+| 临时 db `gw_lp_4425_{pid}_{nanos}` | 用后递归删除 |
+
+**测试 3：`local_forward_connect_via_and_protocol_errors_edges`（L649–977，`#[tokio::test]`，整体 30s 超时）**
+
+| 场景 | 结果 |
+|---|---|
+| `connect_target_via("127.0.0.1", 9, None, false)` | `Err("上游代理无法抵达 127.0.0.1:9")` |
+| 上游 URL 非法 / 死端口 HTTP / 死端口 SOCKS5（均 `allow_direct=false`） | 同报「上游代理无法抵达 127.0.0.1:9」 |
+| 同上但 `allow_direct=true` 且目标端口不可达 | `Err` 以「直连 127.0.0.1:{dp} 失败: 」开头 |
+| 假 HTTP 代理（带 Basic 账号密码）| 收到请求首行 `CONNECT example.com:8443 HTTP/1.1`、`Host: example.com:8443`、`Proxy-Connection: keep-alive`、`Proxy-Authorization: Basic dXNlcjpwYXNz`，以 `\r\n\r\n` 结束；回 200 后隧道双向转发 `PING`/`PONG` |
+| 假 HTTP 代理（无凭据） | 收到 `CONNECT 127.0.0.1:80 HTTP/1.1` 且不含 `Proxy-Authorization` |
+| 假 HTTP 代理回 `407` | `Err("上游代理无法抵达 example.com:443")` |
+| 假 SOCKS5（无认证） | 握手 `[5,1,0]`；请求 `[5,1,0,3,11]+"example.com"+443`；回 `[5,0,0,1,127,0,0,1,0,80]` 后隧道转发 PING/PONG |
+| 假 SOCKS5（用户名密码 `u`/`p`） | 握手 `[5,2,0,2]`、子协商 `[1,1,'u',1,'p']`、请求同前；应答绑定域 `atyp=3 len=2 "xy" port=80`（跳过 1+2+2=5 字节）后隧道成功 |
+| 假 SOCKS5 应答 `rep=5`（拒绝） | `Err`（上游无法抵达） |
+| `handle_socks5` 收到未知 `atyp=5` | `Err("未知 SOCKS5 地址类型")` |
+| `handle_socks5` 目标 `127.0.0.1:9`、`allow_direct=false` | `Err("上游代理无法抵达 127.0.0.1:9")` |
+| `handle_socks5` + `allow_direct=true` 到回显监听 | 回 `[5,0,0,1,0,0,0,0,0,0]`，随后双向回显 PING/PONG |
+| `handle_http` 客户端直接断开（EOF） | 返回 `Ok(())` |
+| `handle_http` 首行目标为相对路径 | `Err("HTTP 代理需要完整 URL")` |
+| `handle_http` `CONNECT example.com` 无端口、`allow_direct=false` | `Err("上游代理无法抵达 example.com:443")` |
+| `handle_http` 发 17000 字节请求头 | `Err("HTTP 代理请求头过长")` |
+| `handle_http` `CONNECT` + `allow_direct=true` 到回显监听 | 回 `HTTP/1.1 200 Connection Established\r\n\r\n`，隧道回显 `PING`/`PONG` |
+| `handle_http` 普通 `GET http://host/x`（`allow_direct=true`，回显监听） | 请求字节被完整转发并回显 |
+
+三组共新增 3 个测试，挂载后 `local_proxy::tests::` 由 1 条增至 **4 条**，gw-runtime 全量由 200 条增至 **203 passed**。
+
+#### 4.425.3 契约与逐字节等价范围
+
+- **生产零改动**：只在 `mod tests` 末（原末 `}` L410）之前追加 §4.425 注释（L411）、3 个辅助（`tmp_lp_path` L414、`tcp_pair` L425、`read_hdr` L433）与 3 个测试（L449–977），原末 `}` 顺延至 L978；`local_proxy.rs` L1–409 与原 1 个既有测试 L400–409 与 v0.2.321 / §4.424 发布态逐字节一致。
+- **只做测试侧构造**：新块不含 `\r`、以 `\n}\n` 收尾；因原文件整体非 rustfmt-clean，新块经 `#[cfg(test)] mod tests { … }` 临时包装 `blk4425_wrap.rs` 用 `rustfmt --edition 2021 --check` RC=0，拼接回原末 `}` 前并校验前缀字节（去掉尾 `}\n`）不变，未重排原文件。
+- **不触外网**：所有 `connect_target_via` 与 `handle_*` 断言的对端均为 `127.0.0.1` 回环自建 `TcpListener`/`TcpStream` 或直接 `tokio::io::duplex`/本地 socket 对；`start` 使用端口 0 由系统分配，绑定冲突测试只用本地占用端口。
+- **既有测试未动**：`stopped_by_default`（L405–409）保持原样。
+
+#### 4.425.4 本轮发现 / 说明
+
+- **`max_tokens`-类边界不适用；协议细节被固化**：HTTP CONNECT 首行格式、`Proxy-Connection: keep-alive`、Basic 头 `Proxy-Authorization: Basic dXNlcjpwYXNz`、SOCKS5 握手字节与 `atyp=3` 跳过长度均逐字节锁定，便于后续改协议时即时察觉。
+- **`start` 失败不改状态**：非法地址与端口占用均不污染已有 `bind`/`running`；成功启动才清空 `last_error`。
+- **`launch_with_proxy` 只验证错误串与无害子进程**：空路径精确报错、缺 exe 报「启动带代理进程失败:」，Windows 上仅 spawn `cmd /C exit 0` 验证返回 pid，不注入真实代理环境。
+- **`handle_socks5` 地址类型错误与兜底失败文案**：未知 `atyp` 与无活节点直连被禁两条错误路径均单独覆盖。
+- **未移植**：无（纯测试）。
+
+#### 4.425.5 新增测试（3 个，`mod tests` 末尾 L411–977，末 `}` L978）
+
+| 测试（行） | 内容 |
+|---|---|
+| `local_forward_config_status_stop_and_launch_edges`（L450–552） | `LocalForwardConfig` 默认/serde/缺字段、`new_stopped` 与 `status` 全字段、手动改字段反映、`stop` 清 shutdown 并通知 watch、`launch_with_proxy` 空路径/缺 exe/无害 spawn |
+| `local_forward_start_stop_and_empty_pool_edges`（L555–646） | `start` 非法地址三类报错、`127.0.0.1:0` 启动清 `last_error`、空池禁直连客户端错误串与计数、`stop` 幂等、重启、端口占用报错且保留旧 `bind` |
+| `local_forward_connect_via_and_protocol_errors_edges`（L649–977） | `connect_target_via` 无上游/死上游/直连失败文案、HTTP CONNECT（带与不带 Basic 认证、407）、SOCKS5 无认证与账号密码（含域 atyp3 应答跳过）、`handle_socks5` 未知 atyp/兜底/直连、`handle_http` EOF/相对 URL/CONNECT 缺端口/超长头/隧道与普通转发 |
+
+三组共新增 1 个 `#[test]` + 2 个 `#[tokio::test]`，挂载后 `local_proxy::tests::` 1 → 4 条，gw-runtime 200 → **203 passed**。
+
+#### 4.425.6 变更文件、门禁与提交
+
+- `crates/gw-runtime/src/local_proxy.rs`：§4.425 前 17154 B / 410 换行 / 0 CR、1 个测试、blob `d51ec334141787c9c793497afd7a8ed2ccb1e8b4` → **40874 B / 978 换行（split 979 末空串）/ 0 CR、4 个测试**，blob `8a950c55c76f4d89c036dbf26bd8021513212a7e`。
+- 改动：仅 `mod tests` 末尾（§4.425 注释 L411、辅助 L414–447、`#[test]` L449 / fn L450–552 测试 1、`#[tokio::test]` L554 / async fn L555–646 测试 2、`#[tokio::test]` L648 / async fn L649–977 测试 3、末 `}` L978）；生产代码 L1–399 与既有测试 L400–409 零改动。
+- 提交：`test(local_proxy): pin config/status/launch edges, start/stop lifecycle and connect_via/socks5/http protocol edges (§4.425)`，父 `a185500a51821a87fc9c68630e60f4c5e2e24238`（bump 0.2.321），commit `6b4fbcb036d6b0ab94392c2172e933c9f2bca60c`，tree `ef34c68c3c0a975f392665a3fd4c67a96aa47449`。
+- 门禁（`CARGO_INCREMENTAL=0`）：新块 `rustfmt --edition 2021 --check` RC=0；`cargo test -p gw-runtime local_proxy::tests::` 4 passed；`cargo test -p gw-runtime` **203 passed** RC=0；`cargo check --workspace` RC=0；`cargo test --workspace` RC=0（gw-api 99、gw-cli 4、gw-core 34、relay_gateway 0、gw-protocol 814、gw-runtime 203、Doc-tests 0）；`cargo clippy -p gw-runtime --all-targets` RC=0（既有 16 条非汇总 warning，lib test 仍 13 条 12 duplicates，`local_proxy.rs` 0 行）。
+
+#### 4.425.7 行号对照（`local_proxy.rs` §4.425 后：40874 B / 978 换行 / 0 CR）
+
+- 生产（未动）：`LocalForwardConfig` L18；`LocalForwardStatus` L40；`LocalForwardProxy` L52；`new_stopped` L58；`is_running` L72；`status` L76；`start` L87；`stop` L141；`launch_with_proxy` L150；`handle_client` L167；`connect_target_via` L190；`handle_socks5` L308；`handle_http` L350。
+- 测试（未动）：`#[cfg(test)]` L400（`mod tests` L401），既有 `stopped_by_default` L404–409。
+- 新增：**§4.425 注释 L411、辅助 `tmp_lp_path` L414 / `tcp_pair` L425 / `read_hdr` L433、测试 1 L449–552、测试 2 L554–646、测试 3 L648–977、末 `}` L978**。
+
+#### 4.425.8 已知取舍与接续
+
+1. **纯测试、零生产改动**：3 个测试只锁既有行为，未改生产一行；`local_proxy.rs` L1–409 与前版逐字节一致。
+2. **回环内协议对拍**：HTTP CONNECT、Basic 认证、SOCKS5 无认证/账号密码、域 atyp 应答跳过、连接兜底失败文案均以本机回环假服务器逐字节验证，无外网依赖，整体 30s 超时兜底。
+3. **既有语义固化**：`start` 非法/端口冲突不污染旧状态；`stop` 幂等且发退出信号；空池禁直连返回固定文案并记 `last_error`；`launch_with_proxy` 空白路径精确报错。
+4. **接续候选**：(a) gw-runtime `subscriptions.rs`（103003 B / 2503 换行 / 2 测试）/ `cli_bridge.rs`（4604 B / 143 换行 / 1 测试）；(b) gw-protocol `completions.rs` `ollama_images`/`ollama_content` 边角与 `gemini.rs` `stream_error_status`/`emit_text`/`emit_thought`；(c) gw-runtime `extra_providers.rs` 剩余纯解析分支；(d) 巡查上游 yetone/magpie 新提交。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
