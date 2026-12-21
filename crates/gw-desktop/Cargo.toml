@@ -7,6 +7,9 @@ edition.workspace = true
 name = "relay-gateway"
 path = "src/main.rs"
 
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
 [dependencies]
 gw-api = { path = "../gw-api" }
 gw-runtime = { path = "../gw-runtime" }
@@ -18,25 +21,14 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2"
 mimalloc = { workspace = true }
-reqwest = { workspace = true, features = ["blocking"] }
-# §4.435：桌面端自绘 UI（纯 Rust，无 WebView2/Chromium）：
-# - eframe/egui：即时模式 GUI，只有输入/定时器触发时才重绘，空闲时 GPU/CPU 都接近 0；
-# - tray-icon + muda：系统托盘与原生右键菜单；
-# - png：解码托盘/窗口图标。
-eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
-tray-icon = "0.28"
-muda = "0.22"
-png = "0.18"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
-    "Win32_Foundation",
-    "Win32_UI_WindowsAndMessaging",
-    "Win32_UI_Shell",
-    "Win32_System_Threading",
-    "Win32_Graphics_Gdi",
-] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [features]
-default = []
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]

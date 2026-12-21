@@ -59836,6 +59836,61 @@ v0.2.331 修好了 WebView2 GPU 子进程的空闲占用（~80-100% 单核 → 0
 3. 自绘功能补齐优先级：子代理/插件选项编辑 → 反代登录（浏览器 OAuth/设备码入口）→ 备份导出导入 → 生态库/记忆/工件操作 → 调用历史导出。
 4. 性能复核：安装后用任务管理器/API 对比 v0.2.331（6 个 WebView2 子进程 ~560 MB，空闲 GPU 0-2%）与 v0.2.332 单进程工作集、句柄数、空闲 CPU；并验证最小化与托盘隐藏 30 分钟后工作集是否被 `trim_working_set` 回收。
 
+### 4.436 回退自绘 UI，恢复 Tauri/WebView2 原版界面外观（保留 §4.434 空闲 CPU 修复）：v0.2.333
+
+#### 4.436.1 本轮范围与依据
+
+v0.2.332（§4.435）把桌面壳从 Tauri/WebView2 改成纯 Rust 自绘 UI（egui/eframe + glow），常驻内存从 6 个 `msedgewebview2.exe` 子进程约 560 MB 降到单进程工作集约 3~90 MB、空闲 CPU ~0.3%。但用户实测后明确反馈：「太丑了，界面还是要像以前一样」——自绘界面虽然省资源，但视觉与交互（13 个精简视图、无前端动画/卡片布局/玻璃质感）远不如 v0.2.331 的 React Web 面板。本轮按用户要求**整体回退桌面壳到 v0.2.331 的 Tauri 2 + WebView2 方案**，保留前端 `desktop/`（含 §4.434 的空闲 CPU 修复：隐藏/最小化时暂停 JS 动效与玻璃模糊、WebView2 附加参数限制堆/缓存、`emit_window_active` 与 `trim_working_set`），只把版本推进到 v0.2.333。
+
+- 回退对象：`crates/gw-desktop/`（依赖、build.rs、capabilities、main.rs、tauri.conf.json）与 `Cargo.lock` 恢复到 v0.2.331 发布提交 `569203ac17a3e0c8e17e7eacbaefde9a6ce7a223` 的内容，删除 v0.2.332 新增的 `src/api.rs`、`src/theme.rs`、`src/ui.rs`。
+- 保留不变：`gw-server` 内核与全部 `gw-api` 路由、`desktop/` React 前端与 rust-embed、`docs/handoff_pending/sections/4.435.md`（§4.435 记录保留，状态改为被本轮取代）。
+- 基线：v0.2.332 / §4.435 发布态（remote MAIN `41a6e22720937f5f1676b2081c5080586afe68c1`，tag `v0.2.332`）。
+
+#### 4.436.2 改动清单
+
+| 文件 | 处理 | 说明 |
+|---|---|---|
+| `crates/gw-desktop/Cargo.toml` | 恢复 v0.2.331 原文 | 回到 `tauri 2` / `tauri-build` / `tauri-plugin-dialog` / `tauri-plugin-single-instance` 等；移除 eframe / tray-icon / muda / png / windows-sys 与 `reqwest blocking` |
+| `crates/gw-desktop/build.rs` | 恢复 v0.2.331 原文 | `fn main() { tauri_build::build(); }`（v0.2.332 曾改为空 main） |
+| `crates/gw-desktop/capabilities/default.json` | 恢复 | v0.2.332 删除过，本轮重新加回（窗口拖动/最小化/最大化/隐藏/显示/对话框权限） |
+| `crates/gw-desktop/src/main.rs` | 恢复 v0.2.331 原文（886 行） | Tauri Builder + WebView2 附加参数（`--js-flags=--max-old-space-size=96 --max-semi-space-size=6 --disk-cache-size=33554432 --disable-features=msSmartScreenProtection,Translate,CalculateNativeWinOcclusion`）+ 托盘 + 关闭到托盘 + 单实例 + 窗口几何 `window.json` + `emit_window_active` + `trim_working_set` |
+| `crates/gw-desktop/src/{api.rs,theme.rs,ui.rs}` | **删除** | 仅 v0.2.332 自绘 UI 使用 |
+| `crates/gw-desktop/tauri.conf.json` | 恢复 v0.2.331 并改版本号 | `decorations: false`（自绘标题栏）、`webviewInstallMode: embedBootstrapper / silent: true`；版本 0.2.333 |
+| `Cargo.toml` | 版本 0.2.332 → 0.2.333 | 工作区版本（其余内容与 v0.2.331 相同） |
+| `Cargo.lock` | 恢复 v0.2.331 并改 6 个 `gw-*` 版本 | 版本 0.2.333；tauri 系依赖树回来，eframe/tray-icon/muda 移除 |
+| `desktop/package.json`、`desktop/package-lock.json` | 版本 0.2.332 → 0.2.333 | 前端源码本身未改 |
+
+#### 4.436.3 为何是整体回退而不是给 egui 换皮
+
+用户要的「像以前一样」不仅是配色，而是整套 v0.2.331 的 React 界面：`TitleBar` 自绘标题栏（橙/主题色渐变）、`Sidebar` 分组、玻璃/卡片/动效、完整 30+ 视图与中文排版（系统 WebView2 渲染 CJK 与图标）。egui 即时模式 0.38 无 HTML/CSS、无内嵌网页视图，复刻成本高且字形/布局细节难一致；而 §4.434 已把 WebView2 空闲 CPU 从 80~100% 单核降到 0~2%，本轮用户明确选择**要外观**，因此回退到 Tauri UI 是代价最小、最符合期望的方案。资源体量（~560 MB 工作集）作为已知取舍记录在案；后续如需再降内存，可考虑 Tauri + 轻量 WebView 方案或仅隐藏/最小化时释放 WebView2 进程，但不要在没有用户确认时再换自绘 UI。
+
+#### 4.436.4 版本与依赖校验
+
+- `cargo check -p gw-desktop`（恢复 Tauri 依赖后）通过；`Cargo.lock` 中 `gw-*` 6 个包版本均为 `0.2.333`，不含 eframe/tray-icon/muda，含 tauri/tauri-build/wry。
+- `crates/gw-desktop/tauri.conf.json` 可被 JSON 解析，`version=0.2.333`、`decorations=false`、`webviewInstallMode.type=embedBootstrapper`。
+- `desktop/package.json` / `desktop/package-lock.json` 版本 `0.2.333`（package-lock 中 2 处 `relay-gateway-desktop` 均为 0.2.333）。
+
+#### 4.436.5 发布与验收步骤
+
+1. 推送恢复后的文件并删除 `crates/gw-desktop/src/api.rs`、`theme.rs`、`ui.rs`（Git Data API：`tree` 中对已存在路径传 `sha: null` 即可删除；注意与新增 blob 混在同一次树请求时可能遇 422 `GitRPC::BadObjectState`，稳妥做法是先上传所有新 blob，再单独提交一次只含删除项的 tree 完成删除）。
+2. 打 tag `v0.2.333` → CI `build.yml`：前端 `npm run build`、`cargo test`、`cargo build --release --workspace`、`tauri.cmd bundle -b nsis`（恢复 Tauri 后由 Tauri 自身打包，带 PE 版本信息与安装包）、Release 上传 zip 与 `RelayGateway-v0.2.333-Setup.exe`。
+3. 下载安装后验证：`relay-gateway.exe` FileVersion = 0.2.333；主窗口标题 `Relay Gateway`；进程树含 `msedgewebview2.exe`（挂 `com.relaygateway.desktop` 数据目录）；截图为 v0.2.331 原版 React 界面（自绘标题栏 + 侧栏 + 卡片）；`verify_0331.py` API/页面/MCP/插件回归全通过；可见/最小化/恢复 3 段 10 秒 CPU 采样应保持在 ~0~2% 单核（§4.434 修复仍在），确认 WebView2 GPU 子进程空闲不再 80~100%。
+
+#### 4.436.6 前端与内核未变声明
+
+- `desktop/src/**`、`gw-api`、`gw-runtime`、`gw-core`、`gw-protocol`、`gw-cli` 本轮零改动；`docs/handoff_pending/sections/4.435.md` 保留为历史记录。
+- 浏览器 Web 面板（`http://127.0.0.1:<port>/`）与桌面窗口内嵌 WebView 是同一前端产物，回归重点在桌面壳恢复后 API 端口、鉴权、单实例、托盘、窗口几何、`--hidden` 是否与 v0.2.331 一致。
+
+#### 4.436.7 验收结果（发布后填写）
+
+- 待 v0.2.333 CI 完成并安装实测后补：exe 版本、窗口子系统进程与内存、可见/最小化/恢复 CPU%、`verify_0331.py` 输出摘要。
+
+#### 4.436.8 接续候选
+
+1. 资源优化（可选、用户驱动）：若用户仍嫌 WebView2 常驻 ~560 MB，可做「隐藏到托盘 N 分钟后关闭 WebView2 子进程、显示时重建」或评估更轻量框架，但**先确认外观优先**，不要默认回退到自绘 UI。
+2. 保留 §4.435 的 egui 源码备份在本地 `Temp\opencode\backup_v331\egui_332\`（未入库），如未来需要可再取用。
+3. 若发现 §4.434 的空闲修复在 v0.2.333 安装包下回归（WebView2 GPU 子进程再次 80%+），检查 `main.rs` 的 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` 与前端 `data-hidden` 可见性脚本是否随构建产物生效。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
