@@ -32,9 +32,9 @@ pub struct Tpl {
 /// 14 个模块模板，坐标 / 最小尺寸与旧 React `lib/dashboard.ts::MODULES` 一致。
 pub const TEMPLATES: [Tpl; 14] = [
     Tpl { id: "hero", title: "控制总览", desc: "接入地址 · 密钥 · 快捷操作", x: 0, y: 0, w: 12, h: 10, min_w: 6, min_h: 8, modes: &[] },
-    Tpl { id: "kpi", title: "核心指标", desc: "活跃站点 · 账号 · 模型 · 出口 · 签到", x: 0, y: 10, w: 12, h: 10, min_w: 6, min_h: 8, modes: &[] },
-    Tpl { id: "traffic", title: "请求吞吐趋势", desc: "成功 / 失败请求按分钟统计", x: 0, y: 20, w: 7, h: 14, min_w: 4, min_h: 10, modes: &["line", "column", "bar", "donut", "detail"] },
-    Tpl { id: "health", title: "健康度与出口分布", desc: "实时成功率与代理地域", x: 7, y: 20, w: 5, h: 14, min_w: 4, min_h: 10, modes: &["ring", "bar", "detail"] },
+    Tpl { id: "kpi", title: "核心指标", desc: "五项关键计数", x: 0, y: 10, w: 12, h: 10, min_w: 6, min_h: 8, modes: &[] },
+    Tpl { id: "traffic", title: "请求吞吐趋势", desc: "按分钟统计成功 / 失败请求数", x: 0, y: 20, w: 7, h: 14, min_w: 4, min_h: 10, modes: &["line", "column", "bar", "donut", "detail"] },
+    Tpl { id: "health", title: "健康度与出口分布", desc: "基于站池存活与出口地域", x: 7, y: 20, w: 5, h: 14, min_w: 4, min_h: 10, modes: &["ring", "bar", "detail"] },
     Tpl { id: "tiers", title: "站点分级", desc: "按响应等级汇总站点与活号", x: 0, y: 34, w: 6, h: 12, min_w: 4, min_h: 9, modes: &["column", "bar", "donut", "detail"] },
     Tpl { id: "hot", title: "热门调度", desc: "最近窗口调度最多的模型 / 站点", x: 6, y: 34, w: 6, h: 12, min_w: 4, min_h: 9, modes: &["bar", "column", "donut", "line", "detail"] },
     Tpl { id: "calls", title: "最近调用", desc: "最新 60 条调用流水", x: 0, y: 46, w: 7, h: 10, min_w: 4, min_h: 8, modes: &["detail", "bar"] },
@@ -42,7 +42,7 @@ pub const TEMPLATES: [Tpl; 14] = [
     Tpl { id: "checkinCal", title: "签到概览", desc: "今日自动签到进度", x: 0, y: 56, w: 4, h: 10, min_w: 3, min_h: 8, modes: &["donut", "bar", "detail"] },
     Tpl { id: "modelRank", title: "模型热度", desc: "按调用量排序", x: 4, y: 56, w: 4, h: 10, min_w: 3, min_h: 8, modes: &["bar", "column", "donut", "line", "detail"] },
     Tpl { id: "failRank", title: "失败诊断", desc: "失败次数最多的站点与模型", x: 8, y: 56, w: 4, h: 10, min_w: 3, min_h: 8, modes: &["bar", "column", "donut", "detail"] },
-    Tpl { id: "ops", title: "常用运维", desc: "Ctrl+K 打开完整命令板", x: 0, y: 66, w: 12, h: 8, min_w: 6, min_h: 7, modes: &[] },
+    Tpl { id: "ops", title: "常用运维", desc: "一键签到、测速出口与热重载，都不必离开总览", x: 0, y: 66, w: 12, h: 8, min_w: 6, min_h: 7, modes: &[] },
     Tpl { id: "freeQuota", title: "免费模型", desc: "声明免费的模型与活号", x: 0, y: 74, w: 6, h: 10, min_w: 4, min_h: 8, modes: &["bar", "column", "donut", "detail"] },
     Tpl { id: "cost", title: "成本估算", desc: "基于用量账本与内置价目表", x: 6, y: 74, w: 6, h: 10, min_w: 4, min_h: 8, modes: &["column", "bar", "donut", "detail"] },
 ];

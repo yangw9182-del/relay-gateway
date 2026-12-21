@@ -99,68 +99,38 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     let muted = col.muted;
     let stats = &d.stats;
     let settings = stats.get("settings").cloned().unwrap_or(Value::Null);
-    let balance_pool = jbool(&settings, "balance_pool");
+    let balance_pool = {
+        let s = jstr(&settings, "balance_pool").to_string();
+        if s.is_empty() { "round-robin".to_string() } else { s }
+    };
     let selftest = stats.get("selftest").cloned().unwrap_or(Value::Null);
     let w = r.width();
-    let compact = w < 760.0;
-    // 角标 + 握点
+    let compact = w < 700.0;
+    // 四角角标
     for (dx, dy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
-        let cx = if dx == 0.0 { r.min.x + 14.0 } else { r.max.x - 14.0 };
-        let cy = if dy == 0.0 { r.min.y + 14.0 } else { r.max.y - 14.0 };
+        let cx = if dx == 0.0 { r.min.x + 9.0 } else { r.max.x - 9.0 };
+        let cy = if dy == 0.0 { r.min.y + 9.0 } else { r.max.y - 9.0 };
         let sx = if dx == 0.0 { 1.0 } else { -1.0 };
         let sy = if dy == 0.0 { 1.0 } else { -1.0 };
-        let st = Stroke::new(1.3, pt::a(muted, 0.6));
-        p.line_segment([Pos2::new(cx, cy), Pos2::new(cx + sx * 6.0, cy)], st);
-        p.line_segment([Pos2::new(cx, cy), Pos2::new(cx, cy + sy * 6.0)], st);
+        let st = Stroke::new(1.2, pt::a(muted, 0.45));
+        p.line_segment([Pos2::new(cx, cy), Pos2::new(cx + sx * 7.0, cy)], st);
+        p.line_segment([Pos2::new(cx, cy), Pos2::new(cx, cy + sy * 7.0)], st);
     }
-    for i in 0..2 {
-        for j in 0..3 {
-            p.circle_filled(Pos2::new(r.max.x - 26.0 - i as f32 * 6.0, r.min.y + 44.0 + j as f32 * 6.0), 1.3, pt::a(muted, 0.45));
-        }
-    }
-    let lx = r.min.x + 21.0;
-    let mut y = r.min.y + 20.0;
-    p.rect_filled(Rect::from_min_size(Pos2::new(lx, y), Vec2::new(3.0, 18.0)), CornerRadius::same(2), col.accent);
-    pt::tl(p, "控制总览", lx + 10.0, y + 9.0, 20.0, true, col.ink);
-    pt::tl(p, format!("入口地址与密钥 · 本机服务运行状态{}", if compact { "" } else { " · 一键运维" }).as_str(), lx + 10.0 + pt::tw(p, "控制总览", &pt::bold_font(20.0)) + 14.0, y + 10.0, 11.5, false, muted);
-    y += 34.0;
-    // 状态胶囊
-    let mut x = lx;
-    let pill_h = 21.0;
-    {
-        let label = "服务运行中";
-        let tw = pt::tw(p, label, &pt::bold_font(11.0));
-        let pr = Rect::from_min_size(Pos2::new(x, y), Vec2::new(tw + 24.0, pill_h));
-        pt::boxed(p, pr, 11, pt::a(Tone::Green.c500(), if dark { 0.22 } else { 0.16 }), Stroke::new(1.0, pt::a(Tone::Green.c500(), 0.28)));
-        p.circle_filled(Pos2::new(pr.min.x + 12.0, pr.center().y), 3.0, Tone::Green.c500());
-        pt::tl(p, label, pr.min.x + 19.0, pr.center().y, 11.0, true, if dark { Color32::from_rgb(110, 231, 183) } else { Color32::from_rgb(6, 95, 70) });
-        x = pr.max.x + 6.0;
-    }
-    {
-        let label = if balance_pool { "号池：均衡轮换" } else { "号池：首号优先" };
-        let tw = pt::tw(p, label, &pt::ui_font(11.0));
-        let pr = Rect::from_min_size(Pos2::new(x, y), Vec2::new(tw + 18.0, pill_h));
-        pt::boxed(p, pr, 11, pt::a(pt::sky500(), if dark { 0.22 } else { 0.17 }), Stroke::new(1.0, pt::a(pt::sky400(), 0.3)));
-        pt::tl(p, label, pr.min.x + 9.0, pr.center().y, 11.0, false, if dark { pt::sky400() } else { Color32::from_rgb(19, 99, 141) });
-        x = pr.max.x + 6.0;
-    }
-    if !selftest.is_null() {
-        let ok = jbool(&selftest, "ok");
-        let ms = jint(&selftest, "ms");
-        let status = jint(&selftest, "status");
-        let label = if ok { format!("自检正常 · {ms}ms") } else { format!("自检异常 HTTP {status}") };
-        let tone = if ok { Tone::Green } else { Tone::Rose };
-        let tw = pt::tw(p, &label, &pt::ui_font(11.0));
-        if x + tw + 18.0 < r.max.x - 10.0 {
-            let pr = Rect::from_min_size(Pos2::new(x, y), Vec2::new(tw + 18.0, pill_h));
-            pt::boxed(p, pr, 11, pt::a(tone.c500(), if dark { 0.22 } else { 0.16 }), Stroke::new(1.0, pt::a(tone.c500(), 0.28)));
-            pt::tl(p, &label, pr.min.x + 9.0, pr.center().y, 11.0, false, if dark { tone.c500() } else { tone.c600() });
-        }
-    }
-    y += pill_h + 12.0;
-    // 接入地址 + 入口密钥
+    let lx = r.min.x + 20.0;
+    let ct = r.min.y + 24.0; // 顶部控件条之下
+    let bot = r.max.y - 10.0;
+    // 右侧动作面板：宽 clamp(220, 38cqi, 430)，两行按钮
+    let panel_w = ((w * 0.38).clamp(220.0, 430.0)).min((w - 120.0).max(200.0));
+    let gap = 8.0;
+    let btn_h = 36.0f32;
+    let panel_h = btn_h * 2.0 + gap;
+    let bx2 = r.max.x - 20.0;
+    let bx1 = bx2 - panel_w;
+    let bw = ((panel_w - gap) * 0.5).floor();
+    let left_max = if compact { r.max.x - 20.0 } else { bx1 - 12.0 };
+
+    // —— 左块：标题 + 状态胶囊 + 地址 / 密钥
     let ep = format!("{}/v1", app.base_url.trim_end_matches('/'));
-    let row2 = y + 11.0;
     let raw_key = app.entry_key.clone();
     let key_txt = if raw_key.is_empty() {
         "无密码直连（免 Bearer）".to_string()
@@ -170,50 +140,102 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         let tail: String = raw_key.chars().skip(n.saturating_sub(4)).collect();
         if n > 10 {
             format!("{head}••••{tail}")
-        } else if n > 0 {
-            format!("{}{tail}", raw_key.chars().take(2).collect::<String>())
         } else {
-            String::new()
+            format!("{}{tail}", raw_key.chars().take(2).collect::<String>())
         }
     };
-    let colw = if compact { w - 42.0 } else { ((w - 42.0) * 0.5).floor().max(240.0) };
-    let mut cx = lx;
-    // 接入地址
-    pt::tl(p, "接入地址", cx, row2, 12.0, false, muted);
-    let pill_x = cx + 58.0;
-    let pill_w = (colw - 62.0).max(120.0);
-    let pr = Rect::from_min_size(Pos2::new(pill_x, row2 - 11.0), Vec2::new(pill_w, 22.0));
-    pt::boxed(p, pr, 11, Color32::from_rgba_unmultiplied(255, 255, 255, if dark { 18 } else { 190 }), Stroke::new(1.0, pt::a(Color32::WHITE, if dark { 0.08 } else { 0.55 })));
     let mf = FontId::monospace(11.5);
-    let ep_show = fit_text(p, &ep, pill_w - 46.0, &mf);
-    p.text(Pos2::new(pr.min.x + 13.0, row2), Align2::LEFT_CENTER, &ep_show, mf.clone(), if dark { col.ink } else { Color32::from_rgb(64, 66, 69) });
-    pt::icon(p, Rect::from_center_size(Pos2::new(pr.max.x - 17.0, row2), Vec2::splat(12.0)), Icon::Copy, muted, 1.25);
-    let resp = ui.interact(pr, egui::Id::new(("ovm", key, "ep")), Sense::click());
+    let lf = pt::ui_font(12.0);
+    let pill_h = 21.0;
+    let st_label = "服务运行中";
+    let st_w = pt::tw(p, st_label, &pt::bold_font(11.0)) + 24.0;
+    let bp_w = pt::tw(p, &balance_pool, &pt::ui_font(11.0)) + 18.0;
+    let st_pill: Option<(String, bool)> = if !selftest.is_null() {
+        let ok = jbool(&selftest, "ok");
+        let ms = jint(&selftest, "ms");
+        let status = jint(&selftest, "status");
+        Some((if ok { format!("自检正常 · {ms}ms") } else { format!("自检异常 HTTP {status}") }, ok))
+    } else {
+        None
+    };
+    let lab1 = "接入地址";
+    let lab2 = "入口密钥";
+    let l1w = pt::tw(p, lab1, &lf);
+    let l2w = pt::tw(p, lab2, &lf);
+    let ep_w = (pt::tw(p, &ep, &mf) + 42.0).min((left_max - lx - l1w - 16.0).max(80.0));
+    let kf = if raw_key.is_empty() { pt::ui_font(11.5) } else { mf.clone() };
+    let key_w = (pt::tw(p, &key_txt, &kf) + 42.0).min((left_max - lx - l2w - 16.0).max(80.0));
+    let chip1_x = lx + l1w + 8.0;
+    let gap_chips = 14.0;
+    let chips_total = l1w + 8.0 + ep_w + gap_chips + l2w + 8.0 + key_w;
+    let chip_rows = if chips_total > left_max - lx { 2usize } else { 1usize };
+    let chips_h = if chip_rows == 1 { 22.0 } else { 22.0 + 8.0 + 22.0 };
+    let block_h = 26.0 + 6.0 + pill_h + 6.0 + chips_h;
+    let btn_area = if compact { 30.0 + 14.0 } else { 0.0 };
+    let top = ct + ((bot - btn_area - ct - block_h) * 0.5).max(0.0);
+
+    // 标题
+    let ty = top + 13.0;
+    p.rect_filled(Rect::from_min_size(Pos2::new(lx, ty - 10.0), Vec2::new(3.0, 20.0)), CornerRadius::same(2), col.accent);
+    pt::tl(p, "控制总览", lx + 11.0, ty, 20.0, true, col.ink);
+
+    // 状态胶囊行
+    let py = top + 26.0 + 6.0;
+    let mut x = lx;
+    {
+        let pr = Rect::from_min_size(Pos2::new(x, py), Vec2::new(st_w, pill_h));
+        pt::boxed(p, pr, 11, pt::a(Tone::Green.c500(), if dark { 0.22 } else { 0.16 }), Stroke::new(1.0, pt::a(Tone::Green.c500(), 0.28)));
+        p.circle_filled(Pos2::new(pr.min.x + 12.0, pr.center().y), 3.2, Tone::Green.c500());
+        pt::tl(p, st_label, pr.min.x + 19.0, pr.center().y, 11.0, true, if dark { Color32::from_rgb(110, 231, 183) } else { Color32::from_rgb(6, 95, 70) });
+        x = pr.max.x + 6.0;
+    }
+    {
+        let pr = Rect::from_min_size(Pos2::new(x, py), Vec2::new(bp_w, pill_h));
+        pt::boxed(p, pr, 11, pt::a(pt::sky500(), if dark { 0.22 } else { 0.17 }), Stroke::new(1.0, pt::a(pt::sky400(), 0.3)));
+        pt::tl(p, &balance_pool, pr.min.x + 9.0, pr.center().y, 11.0, false, if dark { pt::sky400() } else { Color32::from_rgb(19, 99, 141) });
+        x = pr.max.x + 6.0;
+    }
+    if let Some((label, ok)) = &st_pill {
+        let tw = pt::tw(p, label, &pt::ui_font(11.0));
+        if x + tw + 18.0 <= left_max {
+            let tone = if *ok { Tone::Green } else { Tone::Rose };
+            let pr = Rect::from_min_size(Pos2::new(x, py), Vec2::new(tw + 18.0, pill_h));
+            pt::boxed(p, pr, 11, pt::a(tone.c500(), if dark { 0.22 } else { 0.16 }), Stroke::new(1.0, pt::a(tone.c500(), 0.28)));
+            pt::tl(p, label, pr.min.x + 9.0, pr.center().y, 11.0, false, if dark { tone.c500() } else { tone.c600() });
+        }
+    }
+
+    // 地址 / 密钥 chips
+    let cy = py + pill_h + 6.0 + 11.0;
+    let chip_bg = Color32::from_rgba_unmultiplied(255, 255, 255, if dark { 30 } else { 185 });
+    let chip_bd = pt::a(Color32::WHITE, if dark { 0.10 } else { 0.72 });
+    let chip_fg = if dark { col.ink } else { Color32::from_rgb(52, 55, 60) };
+    pt::tl(p, lab1, lx, cy, 12.0, false, muted);
+    let cp = Rect::from_min_size(Pos2::new(chip1_x, cy - 11.0), Vec2::new(ep_w, 22.0));
+    pt::boxed(p, cp, 11, chip_bg, Stroke::new(1.0, chip_bd));
+    let ep_show = fit_text(p, &ep, ep_w - 40.0, &mf);
+    p.text(Pos2::new(cp.min.x + 13.0, cy), Align2::LEFT_CENTER, &ep_show, mf.clone(), chip_fg);
+    pt::icon(p, Rect::from_center_size(Pos2::new(cp.max.x - 16.0, cy), Vec2::splat(12.0)), Icon::Copy, muted, 1.25);
+    let resp = ui.interact(cp, egui::Id::new(("ovm", key, "ep")), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        p.rect(pr, CornerRadius::same(11), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(pt::sky400(), 0.6)), StrokeKind::Inside);
+        p.rect(cp, CornerRadius::same(11), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(pt::sky400(), 0.6)), StrokeKind::Inside);
     }
     if resp.clicked() {
         out.copy = Some(ep.clone());
         out.toast = Some(format!("已复制接入地址 {ep}"));
     }
-    if compact {
-        cx = lx;
-        y += 34.0;
+    let (k_lab_x, k_chip_x, k_cy) = if chip_rows == 1 {
+        (cp.max.x + gap_chips, cp.max.x + gap_chips + l2w + 8.0, cy)
     } else {
-        cx = lx + colw + 8.0;
-    }
-    let key_row = if compact { y + 11.0 } else { row2 };
-    pt::tl(p, "入口密钥", cx, key_row, 12.0, false, muted);
-    let kf = if raw_key.is_empty() { pt::ui_font(11.0) } else { mf.clone() };
-    let kw = pt::tw(p, &key_txt, &kf);
-    let pill_w2 = (colw - 62.0).max(120.0);
-    let kw = kw.min(pill_w2 - 54.0);
-    let kr = Rect::from_min_size(Pos2::new(cx + 58.0, key_row - 11.0), Vec2::new(kw + 54.0, 22.0));
-    pt::boxed(p, kr, 11, Color32::from_rgba_unmultiplied(255, 255, 255, if dark { 18 } else { 190 }), Stroke::new(1.0, pt::a(Color32::WHITE, if dark { 0.08 } else { 0.55 })));
-    pt::icon(p, Rect::from_center_size(Pos2::new(kr.min.x + 18.0, key_row), Vec2::splat(12.0)), Icon::Key, muted, 1.3);
-    let kshow = fit_text(p, &key_txt, pill_w2 - 54.0, &kf);
-    p.text(Pos2::new(kr.min.x + 30.0, key_row), Align2::LEFT_CENTER, &kshow, kf, if dark { col.ink } else { Color32::from_rgb(64, 66, 69) });
+        (lx, lx + l2w + 8.0, cy + 30.0)
+    };
+    pt::tl(p, lab2, k_lab_x, k_cy, 12.0, false, muted);
+    let kr = Rect::from_min_size(Pos2::new(k_chip_x, k_cy - 11.0), Vec2::new(key_w, 22.0));
+    pt::boxed(p, kr, 11, chip_bg, Stroke::new(1.0, chip_bd));
+    pt::icon(p, Rect::from_center_size(Pos2::new(kr.min.x + 17.0, k_cy), Vec2::splat(12.0)), Icon::Key, muted, 1.3);
+    let kshow = fit_text(p, &key_txt, key_w - 40.0, &kf);
+    p.text(Pos2::new(kr.min.x + 29.0, k_cy), Align2::LEFT_CENTER, &kshow, kf, chip_fg);
     let kresp = ui.interact(kr, egui::Id::new(("ovm", key, "key")), Sense::click());
     if kresp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -227,36 +249,30 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             out.toast = Some("已复制入口密钥".into());
         }
     }
-    // 快捷操作按钮
+
+    // —— 快捷操作按钮
     let actions: [(&str, Icon, Tone, bool); 4] = [
         ("快速自检", Icon::Zap, Tone::Blue, false),
         ("测速出口", Icon::Target, Tone::Amber, false),
         ("热重载", Icon::Refresh, Tone::Blue, false),
         ("签到中心", Icon::CalendarCheck, Tone::Blue, true),
     ];
-    let by0 = if compact { y + 34.0 } else { r.min.y + 74.0 };
-    let btn_bottom = r.max.y - 14.0;
     let mut btn_rects = [Rect::NOTHING; 4];
     if compact {
-        let gap = 8.0;
-        let bw = ((w - 42.0 - gap * 3.0) / 4.0).max(70.0);
-        let bh = 30.0f32.min((btn_bottom - by0).max(22.0));
+        let gap4 = 8.0;
+        let bw4 = ((w - 40.0 - gap4 * 3.0) / 4.0).max(70.0);
+        let by = bot - 30.0;
         for (i, _) in actions.iter().enumerate() {
-            btn_rects[i] = Rect::from_min_size(Pos2::new(lx + i as f32 * (bw + gap), by0), Vec2::new(bw, bh));
+            btn_rects[i] = Rect::from_min_size(Pos2::new(lx + i as f32 * (bw4 + gap4), by), Vec2::new(bw4, 30.0));
         }
     } else {
-        let bw = 209.0f32.min(((w - 43.0 - 10.0) * 0.5).floor()).max(120.0);
-        let bh = 30.4f32;
-        let gap = 10.0;
-        let bx2 = r.max.x - 22.0 - bw;
-        let bx1 = bx2 - gap - bw;
-        let gapy = 10.4f32.min((btn_bottom - 2.0 * bh - by0 - 2.0).max(4.0));
-        btn_rects[0] = Rect::from_min_size(Pos2::new(bx1, by0), Vec2::new(bw, bh));
-        btn_rects[1] = Rect::from_min_size(Pos2::new(bx2, by0), Vec2::new(bw, bh));
-        btn_rects[2] = Rect::from_min_size(Pos2::new(bx1, by0 + bh + gapy), Vec2::new(bw, bh));
-        btn_rects[3] = Rect::from_min_size(Pos2::new(bx2, by0 + bh + gapy), Vec2::new(bw, bh));
+        let p_top = ct + ((bot - ct - panel_h) * 0.5).max(0.0);
+        btn_rects[0] = Rect::from_min_size(Pos2::new(bx1, p_top), Vec2::new(bw, btn_h));
+        btn_rects[1] = Rect::from_min_size(Pos2::new(bx1 + bw + gap, p_top), Vec2::new(bw, btn_h));
+        btn_rects[2] = Rect::from_min_size(Pos2::new(bx1, p_top + btn_h + gap), Vec2::new(bw, btn_h));
+        btn_rects[3] = Rect::from_min_size(Pos2::new(bx1 + bw + gap, p_top + btn_h + gap), Vec2::new(bw, btn_h));
     }
-    for (i, (label, icon, _tone, primary)) in actions.iter().enumerate() {
+    for (i, (label, icon, tone, primary)) in actions.iter().enumerate() {
         let br = btn_rects[i];
         if br.max.y > r.max.y - 2.0 {
             continue;
@@ -281,11 +297,11 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
             pt::icon(p, Rect::from_center_size(Pos2::new(gx + 7.0, draw_r.center().y), Vec2::splat(14.0)), *icon, fg, 1.5);
             pt::tl(p, label, gx + 20.0, draw_r.center().y, 12.5, true, fg);
         } else {
-            let base = if dark { Color32::from_rgba_unmultiplied(col.elevated.r(), col.elevated.g(), col.elevated.b(), 200) } else { Color32::from_rgba_unmultiplied(248, 250, 252, 235) };
+            let base = if dark { Color32::from_rgba_unmultiplied(col.elevated.r(), col.elevated.g(), col.elevated.b(), 200) } else { Color32::from_rgba_unmultiplied(248, 250, 252, 238) };
             let fill = if hov { if dark { col.hover() } else { Color32::from_rgb(241, 245, 249) } } else { base };
             pt::boxed(p, draw_r, 10, fill, Stroke::new(1.0, if hov { pt::a(col.accent, 0.5) } else { pt::a(col.border, 0.9) }));
-            let fg = if hov { col.ink } else { col.muted };
-            let ic = if hov { col.ink } else { col.muted };
+            let fg = if hov { col.ink } else if dark { Color32::from_rgb(212, 212, 216) } else { Color32::from_rgb(63, 63, 70) };
+            let ic = if i == 2 { if hov { col.ink } else { muted } } else if i == 0 { Tone::Blue.c500() } else { tone.c500() };
             let gx = draw_r.center().x - (14.0 + 6.0 + txt_w) / 2.0;
             pt::icon(p, Rect::from_center_size(Pos2::new(gx + 7.0, draw_r.center().y), Vec2::splat(14.0)), *icon, ic, 1.5);
             pt::tl(p, label, gx + 20.0, draw_r.center().y, 12.5, true, fg);
@@ -322,14 +338,16 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
     let ok_today = jf(&ck, "ok_today");
     let sites = jf(&ck, "sites");
     let running = jbool(&ck, "running");
-    let normal_tokens = jf(ckst, "normal_tokens").max(jf(&ck, "today_in"));
+    let failing = jint(&ck, "failing");
+    let today_in = jf(&ck, "today_in");
+    let normal_tokens = jf(ckst, "normal_tokens").max(today_in);
     let site_ratio = if groups > 0.0 { (groups_alive / groups * 100.0).clamp(0.0, 100.0) } else { 0.0 };
     let items: [(&str, Icon, Tone, f64, String, String, View); 5] = [
         ("活跃站点", Icon::Server, Tone::Green, groups_alive, format!("/ {}", fmt_compact(groups)), format!("启用 {} 站 · 存活率 {:.0}%", fmt_compact(groups_enabled), site_ratio), View::Groups),
         ("托管账号", Icon::Users, Tone::Blue, accounts, String::new(), "跨全部分组池自动轮换".into(), View::Accounts),
         ("可用模型", Icon::Cpu, Tone::Violet, models as f64, String::new(), "支持多站点模糊别名路由".into(), View::Models),
         ("代理出口", Icon::Globe, if pool_alive > 0.0 { Tone::Green } else { Tone::Rose }, pool_alive, String::new(), format!("库存 {} · 国内 {} 节点", fmt_compact(pool_total), fmt_compact(pool_cn)), View::Pool),
-        ("今日签到", Icon::CalendarCheck, Tone::Amber, ok_today, format!("/ {}", fmt_compact(sites)), if running { "正在后台分批执行签到…".into() } else if normal_tokens > 0.0 { format!("普通约 {} tok", fmt_compact(normal_tokens)) } else { format!("今日入账 {} · 异常 {}", fmt_compact(jf(&ck, "today_in")), jint(&ck, "failing")) }, View::Checkin),
+        ("今日签到", Icon::CalendarCheck, if failing > 0 { Tone::Amber } else { Tone::Violet }, ok_today, format!("/ {}", fmt_compact(sites)), if running { "正在后台分批执行签到…".into() } else if normal_tokens > 0.0 { format!("普通约 {} tok · 今日 +{}", fmt_compact(normal_tokens), fmt_compact(today_in)) } else { format!("今日入账 {} · 异常 {}", fmt_compact(today_in), failing) }, View::Checkin),
     ];
     let n_cols = if r.width() >= 760.0 { 5 } else if r.width() >= 470.0 { 3 } else { 2 };
     let gap = 10.0;
@@ -413,16 +431,8 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     let sum_fail: f64 = buckets.iter().map(|b| b.2).sum();
     let total = sum_ok + sum_fail;
     let has_data = !buckets.is_empty() && total > 0.0;
-    // 标题行
-    let head_h = if r.height() < 160.0 { 40.0 } else { 44.0 };
-    pt::tl(p, "请求吞吐趋势", r.min.x + 2.0, r.min.y + 11.0, 13.0, true, col.ink);
-    let sub = if has_data { format!("累计成功 {} · 失败 {}", fmt_int(sum_ok as i64), fmt_int(sum_fail as i64)) } else { "按分钟统计成功 / 失败请求数".to_string() };
-    let tf = pt::ui_font(11.5);
-    let tw = pt::tw(p, "请求吞吐趋势", &pt::bold_font(13.0));
-    let subw = r.width() - tw - 130.0;
-    if subw > 60.0 {
-        p.text(Pos2::new(r.min.x + 14.0 + tw, r.min.y + 11.0), Align2::LEFT_CENTER, fit_text(p, &sub, subw, &tf), tf, col.muted);
-    }
+    // 标题已由通用卡片头绘制；内容区顶部只放模式切换与时间窗口
+    let head_h = 30.0;
     // 视图模式图例（可点）
     let modes: [(&str, &str); 5] = [("line", "折线"), ("column", "柱状"), ("bar", "条形"), ("donut", "环形"), ("detail", "明细")];
     let mut mx = r.max.x;
@@ -450,7 +460,7 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         }
     }
     // 时间窗口
-    let segr = Rect::from_min_size(Pos2::new(r.min.x + 2.0, r.min.y + 24.0), Vec2::new(150.0, 22.0));
+    let segr = Rect::from_min_size(Pos2::new(r.min.x + 2.0, r.min.y + 2.0), Vec2::new(150.0, 22.0));
     let labels = ["15 分钟", "30 分钟", "60 分钟"];
     let active = match app.series_min { 15 => 0, 60 => 2, _ => 1 };
     if let Some(i) = seg(ui, col, segr, &labels, active) {
@@ -554,9 +564,25 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
     let failing = jint(&ck, "failing");
     let wildcard = jbool(&settings, "wildcard_fallback");
     let scope = jstr(&settings, "proxy_scope").to_string();
-    pt::tl(p, "健康度与出口分布", r.min.x + 2.0, r.min.y + 11.0, 13.0, true, col.ink);
-    head_pill(p, col, r.max.x - 2.0, r.min.y + 2.0, &format!("成功率 {site_ratio:.0}%"), Tone::Green.c600());
-    let mut mx = r.max.x - 110.0;
+    // 请求成功率优先；没有请求数据时回退到站点存活率
+    let req = stats.get("req").cloned().unwrap_or(Value::Null);
+    let req_ok = jf(&req, "ok");
+    let req_fail = jf(&req, "fail");
+    let req_total = req_ok + req_fail;
+    let rate = if req_total > 0.0 { (req_ok / req_total * 100.0).clamp(0.0, 100.0) } else { 0.0 };
+    let score = if req_total > 0.0 { rate } else { site_ratio };
+    let (ring_col, pill_fg) = if score >= 85.0 {
+        (Tone::Green.c500(), Tone::Green.c600())
+    } else if score >= 55.0 {
+        (Tone::Amber.c500(), Tone::Amber.c600())
+    } else {
+        (Tone::Rose.c500(), Tone::Rose.c600())
+    };
+    let pill_txt = if req_total > 0.0 { format!("成功 {rate:.1}%") } else { format!("站点 {site_ratio:.0}%") };
+    let pf = pt::ui_font(11.0);
+    let pill_w = pt::tw(p, &pill_txt, &pf) + 18.0;
+    head_pill(p, col, r.max.x - 2.0, r.min.y + 2.0, &pill_txt, pill_fg);
+    let mut mx = r.max.x - 2.0 - pill_w - 10.0;
     for (mid, label) in [("ring", "环形"), ("bar", "条形"), ("detail", "明细")].iter().rev() {
         let active = mode == *mid;
         let f = pt::ui_font(11.0);
@@ -578,7 +604,7 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             }
         }
     }
-    let body = Rect::from_min_max(Pos2::new(r.min.x + 2.0, r.min.y + 28.0), Pos2::new(r.max.x - 2.0, r.max.y - 2.0));
+    let body = Rect::from_min_max(Pos2::new(r.min.x + 2.0, r.min.y + 30.0), Pos2::new(r.max.x - 2.0, r.max.y - 2.0));
     if body.height() < 40.0 {
         return;
     }
@@ -614,43 +640,52 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             }
         }
         _ => {
-            let dc = Pos2::new(body.min.x + 52.0, body.min.y + 48.0);
-            let rad = 30.0f32.min((body.height() - 20.0) * 0.3).max(18.0);
-            let c = Pos2::new(body.min.x + 12.0 + rad, body.min.y + 10.0 + rad);
-            let _ = dc;
-            ch::donut(p, c, rad, 6.4, &[(site_ratio, Tone::Green.c500()), ((100.0 - site_ratio).max(0.0), pt::a(col.muted, 0.18))], &format!("{site_ratio:.0}%"), "活站率", col);
-            let lx = c.x + rad + 14.0;
+            let score_txt = format!("{score:.0}%");
+            let score_sub = if req_total > 0.0 { "成功率" } else { "活站率" };
+            let rad = ((body.height() - 24.0) * 0.30).clamp(22.0, 38.0);
+            let c = Pos2::new(body.min.x + 14.0 + rad, body.min.y + 14.0 + rad);
+            ch::donut(p, c, rad, 7.0, &[(score, ring_col), ((100.0 - score).max(0.0), pt::a(col.muted, 0.16))], &score_txt, score_sub, col);
+            let lx = c.x + rad + 16.0;
             let mut yy = body.min.y + 12.0;
-            for (k, v, tone) in [
-                ("通配兜底", if wildcard { "已启用" } else { "已关闭" }, if wildcard { Tone::Green } else { Tone::Amber }),
-                ("代理作用域", if scope.is_empty() { "—" } else { scope.as_str() }, Tone::Blue),
-                ("签到异常", if failing > 0 { "有异常" } else { "无异常" }, if failing > 0 { Tone::Rose } else { Tone::Green }),
+            for (k, v, tone, ink) in [
+                ("通配兜底", if wildcard { "已启用".to_string() } else { "已关闭".to_string() }, if wildcard { Tone::Green } else { Tone::Amber }, true),
+                ("代理作用域", if scope.is_empty() { "—".to_string() } else { scope.clone() }, Tone::Blue, true),
+                ("签到异常", if failing > 0 { format!("{failing} 站") } else { "无异常".to_string() }, if failing > 0 { Tone::Rose } else { Tone::Green }, false),
             ] {
                 if yy + 16.0 > body.max.y {
                     break;
                 }
                 p.circle_filled(Pos2::new(lx + 3.0, yy), 3.0, tone.c500());
-                p.text(Pos2::new(lx + 12.0, yy), Align2::LEFT_CENTER, k, pt::ui_font(11.0), col.muted);
-                p.text(Pos2::new(body.max.x - 2.0, yy), Align2::RIGHT_CENTER, v, pt::ui_font(11.0), tone_ink(col, tone));
+                p.text(Pos2::new(lx + 12.0, yy), Align2::LEFT_CENTER, k, pt::ui_font(11.5), col.muted);
+                p.text(Pos2::new(body.max.x - 2.0, yy), Align2::RIGHT_CENTER, v, pt::ui_font(11.5), if ink { col.ink } else { tone_ink(col, tone) });
                 yy += 19.0;
             }
-            // 国家分布
-            let cy0 = yy + 4.0;
+            // 分隔线
+            let div_y = yy + 3.0;
+            if div_y + 34.0 < body.max.y {
+                p.hline(egui::Rangef::new(body.min.x + 2.0, body.max.x - 2.0), div_y, Stroke::new(1.0, pt::a(col.border, 0.7)));
+            }
+            let cy0 = div_y + 14.0;
             if cy0 + 12.0 < body.max.y {
                 p.text(Pos2::new(body.min.x + 2.0, cy0), Align2::LEFT_CENTER, "活跃代理地区 Top 5", pt::bold_font(11.0), col.muted);
-                let lr = Rect::from_min_size(Pos2::new(body.max.x - 68.0, cy0 - 8.0), Vec2::new(66.0, 16.0));
+                let lrf = pt::ui_font(10.5);
+                let lrw = pt::tw(p, "管理出口 →", &lrf) + 4.0;
+                let lr = Rect::from_min_size(Pos2::new(body.max.x - lrw - 2.0, cy0 - 8.0), Vec2::new(lrw, 16.0));
                 let resp = ui.interact(lr, egui::Id::new(("ovm", key, "pool")), Sense::click());
                 if resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
-                p.text(lr.center(), Align2::CENTER_CENTER, "管理出口 →", pt::ui_font(10.5), if resp.hovered() { col.ink } else { pt::sky600() });
+                p.text(Pos2::new(lr.max.x, cy0), Align2::RIGHT_CENTER, "管理出口 →", lrf, if resp.hovered() { col.ink } else { pt::sky600() });
                 if resp.clicked() {
                     out.go_view = Some(View::Pool);
+                }
+                if countries.is_empty() {
+                    p.text(Pos2::new(body.min.x + 2.0, cy0 + 18.0), Align2::LEFT_CENTER, "暂无出口地域数据", pt::ui_font(11.0), col.muted);
                 }
                 let mx_n = countries.iter().map(|c| jf(c, "n")).fold(0.0f64, f64::max).max(1.0);
                 let mut by = cy0 + 16.0;
                 for c in countries.iter().take(5) {
-                    if by + 8.0 > body.max.y {
+                    if by + 6.0 > body.max.y {
                         break;
                     }
                     let n = jf(c, "n");
@@ -663,7 +698,7 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                         pt::paint_tex_cr(p, &app.grads.region, Rect::from_min_max(Pos2::new(tx0, by - 3.0), Pos2::new(tx0 + wfill, by + 3.0)), CornerRadius::same(3), Stroke::NONE);
                     }
                     pt::tmono_r(p, &fmt_int(n as i64), body.max.x - 2.0, by, 10.5, col.muted);
-                    by += 15.0;
+                    by += 15.5;
                 }
             }
         }
@@ -684,7 +719,6 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
     };
     let boot_ts = jint(stats, "boot_ts");
     let uptime = jint(stats, "uptime_ms");
-    pt::tl(p, "客户端接入凭证", r.min.x + 2.0, r.min.y + 11.0, 13.0, true, col.ink);
     head_pill(p, col, r.max.x - 2.0, r.min.y + 2.0, "OpenAI 兼容", Tone::Blue.c600());
     let api = format!("http://{listen}/v1");
     let rows: [(&str, String, &str); 3] = [
@@ -692,7 +726,7 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         ("内核架构", "Rust · axum + reqwest".to_string(), "engine"),
         ("启动时间", if boot_ts > 0 { format!("{} · 已运行 {}", fmt_hm(boot_ts / 1000), fmt_dur(uptime)) } else { "—".to_string() }, "boot"),
     ];
-    let mut y = r.min.y + 30.0;
+    let mut y = r.min.y + 14.0;
     for (label, val, tag) in rows.iter() {
         if y + 22.0 > r.max.y - 34.0 {
             break;
@@ -751,13 +785,6 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
 #[allow(clippy::too_many_arguments)]
 fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect, p: &Painter) {
     let dark = col.dark;
-    pt::tl(p, "常用运维", r.min.x + 2.0, r.min.y + 11.0, 13.0, true, col.ink);
-    let tw = pt::tw(p, "常用运维", &pt::bold_font(13.0));
-    let sub = "一键签到、测速出口与热重载，都不必离开总览";
-    let sf = pt::ui_font(11.5);
-    if r.width() - tw - 40.0 > 140.0 {
-        p.text(Pos2::new(r.min.x + 14.0 + tw, r.min.y + 11.0), Align2::LEFT_CENTER, fit_text(p, sub, r.width() - tw - 46.0, &sf), sf, col.muted);
-    }
     let armed = app.ov_arm_rebind.map(|t| t.elapsed() < Duration::from_millis(3200)).unwrap_or(false);
     let items: [(&str, Icon, Tone, bool); 6] = [
         ("一键签到", Icon::CalendarCheck, Tone::Green, false),
@@ -768,7 +795,7 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
         ("全部换绑", Icon::Pip, Tone::Rose, armed),
     ];
     let gx0 = r.min.x;
-    let gy0 = r.min.y + 26.0;
+    let gy0 = r.min.y + 4.0;
     let avail_w = r.width();
     let avail_h = r.max.y - gy0;
     let cols = if avail_w >= 880.0 { 6 } else if avail_w >= 560.0 { 3 } else { 2 };

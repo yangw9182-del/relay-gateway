@@ -14,23 +14,22 @@ pub(super) fn head(
     p: &Painter,
     r: Rect,
     key: &str,
-    title: &str,
+    _title: &str,
     sub: &str,
     modes: &[&str],
     mode: &str,
     out: &mut OvOut,
 ) -> f32 {
     let dark = col.dark;
-    pt::tl(p, title, r.min.x + 2.0, r.min.y + 11.0, 13.0, true, col.ink);
-    let tw = pt::tw(p, title, &pt::bold_font(13.0));
     let sf = pt::ui_font(11.0);
+    // 标题已由通用卡片头绘制；这里只画模式切换（右）与动态说明（左）
     let mut mx = r.max.x - 2.0;
     for m in modes.iter().rev() {
         let active = mode == *m;
         let label = dash::mode_label(m);
         let f = pt::ui_font(10.5);
         let w = pt::tw(p, label, &f) + 12.0;
-        if mx - w < r.min.x + tw + 20.0 {
+        if mx - w < r.min.x + 60.0 {
             break;
         }
         let mr = Rect::from_min_size(Pos2::new(mx - w, r.min.y + 2.0), Vec2::new(w, 19.0));
@@ -52,12 +51,14 @@ pub(super) fn head(
             }
         }
     }
-    let sub_max = mx - (r.min.x + tw + 14.0);
-    if sub_max > 48.0 && !sub.is_empty() {
-        let ts = fit_text(p, sub, sub_max, &sf);
-        p.text(Pos2::new(r.min.x + 14.0 + tw, r.min.y + 11.0), Align2::LEFT_CENTER, ts, sf, col.muted);
+    if !sub.is_empty() {
+        let sub_max = mx - (r.min.x + 2.0) - 10.0;
+        if sub_max > 40.0 {
+            let ts = fit_text(p, sub, sub_max, &sf);
+            p.text(Pos2::new(r.min.x + 2.0, r.min.y + 11.0), Align2::LEFT_CENTER, ts, sf, col.muted);
+        }
     }
-    r.min.y + 26.0
+    r.min.y + 24.0
 }
 
 fn link(ui: &mut Ui, col: &Colors, p: &Painter, r: Rect, id: egui::Id, label: &str) -> bool {
@@ -261,15 +262,14 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     } else {
         jf(&summary, "avg_ms")
     };
-    pt::tl(p, "最近调用", r.min.x + 2.0, r.min.y + 11.0, 13.0, true, col.ink);
-    // 胶囊
+    // 胶囊（标题已由通用卡片头绘制）
     let mut bx = r.max.x - 2.0;
     let items: [(&str, Tone); 3] = [(&format!("均 {:.0}ms", avg_ms), Tone::Blue), (&format!("失败 {fail_n}"), Tone::Rose), (&format!("成功 {ok_n}"), Tone::Green)];
     let f = pt::ui_font(10.5);
     for (label, tone) in items.iter() {
         let tw = pt::tw(p, label, &f);
         let pr = Rect::from_min_size(Pos2::new(bx - tw - 14.0, r.min.y + 2.0), Vec2::new(tw + 14.0, 19.0));
-        if pr.min.x < r.min.x + 76.0 {
+        if pr.min.x < r.min.x + 8.0 {
             break;
         }
         bx -= tw + 18.0;

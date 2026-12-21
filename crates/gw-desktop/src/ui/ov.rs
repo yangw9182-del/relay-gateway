@@ -298,7 +298,7 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
         app.ov_menu = None;
         app.ov_anchor = Some(chip);
     }
-    let hint = if app.dash.locked { "布局已锁定 · 解锁后可拖拽标题栏重排、四边四角缩放、双击标题改名" } else { "拖拽标题栏重排 · 四边四角缩放 · 双击标题改名 · 右上角切换图表 / 动效 / 复制 / 隐藏" };
+    let hint = if app.dash.locked { "布局已锁定 · 解锁后可拖拽标题栏重排、四边四角缩放、双击标题改名" } else { "拖拽标题栏重排 · 四边四角缩放 · 双击标题改名" };
     let hint_x = chip.max.x + 12.0;
     let clip = p.with_clip_rect(Rect::from_min_max(Pos2::new(hint_x, hy), Pos2::new(r.max.x, r.max.y)));
     clip.text(Pos2::new(hint_x, cy2), Align2::LEFT_CENTER, hint, pt::ui_font(11.0), muted);
@@ -440,15 +440,20 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
                 pt::shadow(&p, r, 14, [0, 2], 10, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 16 }));
             }
             // 卡面
-            let fill = if glass {
-                let base = if dark { col.elevated } else { col.surface };
-                Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), if dark { 205 } else { 215 })
-            } else {
-                pt::card_bg(col)
-            };
             let bd = if hovered && hover_edge { pt::a(pt::sky400(), if dark { 0.55 } else { 0.6 }) } else { pt::a(col.border, if dark { 0.9 } else { 0.85 }) };
-            p.rect_filled(r, CornerRadius::same(14), fill);
-            p.rect(r, CornerRadius::same(14), Color32::TRANSPARENT, Stroke::new(1.0, bd), StrokeKind::Inside);
+            if tpl.id == "hero" {
+                // Hero 卡：极光渐变贴图（天空蓝 → 靛紫 → 薄荷绿 + 顶部白色高光）
+                pt::paint_tex_cr(&p, &app.grads.hero, r, CornerRadius::same(14), Stroke::new(1.0, bd));
+            } else {
+                let fill = if glass {
+                    let base = if dark { col.elevated } else { col.surface };
+                    Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), if dark { 205 } else { 215 })
+                } else {
+                    pt::card_bg(col)
+                };
+                p.rect_filled(r, CornerRadius::same(14), fill);
+                p.rect(r, CornerRadius::same(14), Color32::TRANSPARENT, Stroke::new(1.0, bd), StrokeKind::Inside);
+            }
             if glass {
                 // 顶部玻璃高光
                 let sheen = Rect::from_min_max(r.min, Pos2::new(r.max.x, r.min.y + (r.height() * 0.38).min(64.0)));
@@ -468,6 +473,7 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
         }
 
         // —— 标题栏
+        let is_hero = tpl.id == "hero";
         let title_txt = inst0.display_title();
         let controls: Vec<(&str, Icon)> = {
             let mut v: Vec<(&str, Icon)> = Vec::new();
@@ -501,7 +507,9 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
             let mut p = ui.painter().clone();
             p.multiply_opacity(opacity);
             let tcy = rect.min.y + TITLE_H * 0.5 - 1.0;
-            if is_renaming {
+            if is_hero {
+                // Hero 卡自带标题区（由 ovmods::hero 绘制），这里只保留右上角控件
+            } else if is_renaming {
                 let er = Rect::from_min_size(Pos2::new(rect.min.x + 10.0, tcy - 12.0), Vec2::new(title_area_w.min(rect.width() - 40.0), 24.0));
                 let te_id = egui::Id::new(("ovren", key.as_str()));
                 let te_rect = er;
@@ -549,15 +557,26 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
                     }
                 }
                 pt::tl(&p, &shown, rect.min.x + 16.0 + tdx, tcy + tdy, 12.5, true, col.ink);
+                // 标题旁副标题（模块说明）
+                if !tpl.desc.is_empty() {
+                    let sf = pt::ui_font(11.0);
+                    let stw = pt::tw(&p, &shown, &tfont);
+                    let sub_max = title_area_w - stw - 12.0;
+                    if sub_max > 30.0 {
+                        let sd = fit_text(&p, tpl.desc, sub_max, &sf);
+                        p.text(Pos2::new(rect.min.x + 16.0 + stw + 10.0 + tdx, tcy + tdy), Align2::LEFT_CENTER, sd, sf, col.muted);
+                    }
+                }
                 if motion.glass {
                     // 标题下方细分隔线
                     p.hline(egui::Rangef::new(rect.min.x + 12.0, rect.max.x - 12.0), rect.min.y + TITLE_H - 2.0, Stroke::new(1.0, pt::a(col.border, 0.6)));
                 }
             }
             // 标题栏右侧控件
+            let ctl_y = if is_hero { rect.min.y + 3.0 } else { rect.min.y + (TITLE_H - 24.0) * 0.5 - 1.0 };
             let mut bx = rect.max.x - 6.0;
             for (tag, icon) in controls.iter().rev() {
-                let br = Rect::from_min_size(Pos2::new(bx - 24.0, rect.min.y + (TITLE_H - 24.0) * 0.5 - 1.0), Vec2::splat(24.0));
+                let br = Rect::from_min_size(Pos2::new(bx - 24.0, ctl_y), Vec2::splat(24.0));
                 bx -= 24.0;
                 let id = egui::Id::new(("ovctl", key.as_str(), *tag));
                 let resp = ui.interact(br, id, Sense::click());
@@ -609,24 +628,29 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
         }
 
         // —— 内容区（按卡片裁剪）
-        let body = Rect::from_min_max(Pos2::new(rect.min.x + 12.0, rect.min.y + TITLE_H + 2.0), Pos2::new(rect.max.x - 12.0, rect.max.y - 10.0));
+        let body = if is_hero {
+            rect
+        } else {
+            Rect::from_min_max(Pos2::new(rect.min.x + 12.0, rect.min.y + TITLE_H + 2.0), Pos2::new(rect.max.x - 12.0, rect.max.y - 10.0))
+        };
         {
-            let mut bp = ui.painter().with_clip_rect(body.expand(1.0).intersect(area));
+            let clip_r = if is_hero { rect.shrink(1.0) } else { body.expand(1.0).intersect(area) };
+            let mut bp = ui.painter().with_clip_rect(clip_r);
             bp.multiply_opacity(opacity);
             let mode = inst0.eff_mode();
-            if inst0.tpl != "hero" {
-                // 通用标题（非 hero 模块在各自 draw_body 里画自己的标题行）
-                let _ = &mode;
-            }
             ovmods::draw_body(app, ui, col, &data, &mut out, key.as_str(), inst0.tpl.as_str(), mode.as_str(), body, &bp);
         }
 
         // —— 标题栏拖拽重排 / 双击改名
         if !is_renaming {
-            let tz = Rect::from_min_size(Pos2::new(rect.min.x + 4.0, rect.min.y + 2.0), Vec2::new((rect.width() - ctl_w - 12.0).max(10.0), TITLE_H - 6.0));
+            let tz = if is_hero {
+                Rect::from_min_size(Pos2::new(rect.min.x + 4.0, rect.min.y + 1.0), Vec2::new((rect.width() - ctl_w - 12.0).max(10.0), 23.0))
+            } else {
+                Rect::from_min_size(Pos2::new(rect.min.x + 4.0, rect.min.y + 2.0), Vec2::new((rect.width() - ctl_w - 12.0).max(10.0), TITLE_H - 6.0))
+            };
             let locked = app.dash.locked;
             let tre = ui.interact(tz, egui::Id::new(("ovtitle", key.as_str())), if locked { Sense::click() } else { Sense::click_and_drag() });
-            if tre.double_clicked() && !locked {
+            if tre.double_clicked() && !locked && !is_hero {
                 app.rename_key = Some(key.clone());
                 let cur = app.dash.inst.iter().find(|x| x.key == key).and_then(|x| x.title.clone()).unwrap_or_default();
                 app.rename_text = cur;

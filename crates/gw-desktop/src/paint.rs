@@ -193,7 +193,7 @@ impl Grads {
         });
         // KPI 五联卡注色（绿 / 蓝 / 紫 / 绿 / 琥珀），按目标截图逐卡拟合
         let tones = [Tone::Green, Tone::Blue, Tone::Violet, Tone::Green, Tone::Amber];
-        let tone_alphas = [0.202f32, 0.158, 0.131, 0.165, 0.137];
+        let tone_alphas = [0.246f32, 0.193, 0.160, 0.201, 0.167];
         let tone_base = if dark { crgb(col.elevated) } else { [254.12, 254.12, 254.12] };
         let tone = std::array::from_fn(|i| {
             let rgb = crgb(tones[i].c500());
@@ -213,8 +213,8 @@ impl Grads {
                 tex(ctx, &nm, 96, 48, move |x, y| {
                     let mut c = base;
                     linear_v(&mut c, y, [255.0, 255.0, 255.0], 1.0, 1.29);
-                    radial(&mut c, x, y, -0.219, -0.283, 2.326, 6.634, rgb, 0.202, 0.817);
-                    radial(&mut c, x, y, 0.814, 0.212, 0.35, 0.66, [105.6, 105.0, 255.0], 0.269, 0.753);
+                    radial(&mut c, x, y, -0.219, -0.283, 2.326, 6.634, rgb, 0.246, 0.817);
+                    radial(&mut c, x, y, 0.814, 0.212, 0.35, 0.66, [105.6, 105.0, 255.0], 0.300, 0.753);
                     c
                 })
             } else {
