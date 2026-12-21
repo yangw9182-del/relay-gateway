@@ -3785,6 +3785,10 @@ pub async fn subs_import_token(
         cooldown_until: 0,
         last_error: None,
         tags: Vec::new(),
+        needs_relogin: false,
+        relogin_reason: None,
+        refresh_fails: 0,
+        renewed_at: None,
     };
     match ctx.subs.upsert_account(&provider, acct, true) {
         Ok(saved) => Json(json!({"ok": true, "id": saved.id, "label": saved.label})).into_response(),
@@ -3834,27 +3838,12 @@ pub async fn subs_refresh_account(
     if let Some(r) = need_auth(&ctx, &headers) {
         return r;
     }
-    let views = ctx.subs.list_views();
-    let exists = views
-        .iter()
-        .find(|p| p.id == provider)
-        .and_then(|p| p.accounts.iter().find(|a| a.id == id))
-        .is_some();
-    if !exists {
-        return api_error(StatusCode::NOT_FOUND, "subs", "未找到该账号");
+    // 精确定位该账号（不再走 pick_account 轮询，也避免找不到时误触发全量刷新）。
+    match ctx.subs.refresh_account(&ctx.http, &provider, &id, true).await {
+        Ok(Some((expires_at, _token))) => Json(json!({"ok": true, "expires_at": expires_at})).into_response(),
+        Ok(None) => api_error(StatusCode::NOT_FOUND, "subs", "未找到该账号"),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "subs_refresh", e),
     }
-    // 从 pick/存储取出完整记录执行一次强刷
-    let data_views = ctx.subs.pick_account(&provider);
-    if let Some((mut acct, _)) = data_views {
-        if acct.id == id {
-            if let Err(e) = ctx.subs.ensure_valid_token(&ctx.http, &provider, &mut acct, true).await {
-                return api_error(StatusCode::BAD_REQUEST, "subs_refresh", e);
-            }
-            return Json(json!({"ok": true, "expires_at": acct.expires_at})).into_response();
-        }
-    }
-    ctx.subs.refresh_due_accounts(&ctx.http).await;
-    Json(json!({"ok": true})).into_response()
 }
 
 // ---------------- 接入客户端（Client Wiring） ----------------

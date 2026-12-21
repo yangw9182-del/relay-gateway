@@ -44,6 +44,8 @@ pub enum Event {
         err: Option<String>,
         toast: Option<String>,
         after: Vec<Key>,
+        /// §4.438：写操作成功时的响应 JSON（登录流程 / 导入结果等需要在 UI 里解析）。
+        body: Option<Value>,
     },
 }
 
@@ -95,9 +97,9 @@ impl Worker {
                     let _ = events.send(Event::Res(job.key, result));
                 }
                 _ => {
-                    let (ok, err) = match result {
-                        Ok(_) => (true, None),
-                        Err(e) => (false, Some(e)),
+                    let (ok, err, body) = match result {
+                        Ok(v) => (true, None, Some(v)),
+                        Err(e) => (false, Some(e), None),
                     };
                     let _ = events.send(Event::Done {
                         key: job.key,
@@ -105,6 +107,7 @@ impl Worker {
                         err,
                         toast: job.toast,
                         after: job.after,
+                        body,
                     });
                 }
             }

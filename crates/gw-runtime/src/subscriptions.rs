@@ -235,6 +235,18 @@ pub struct SubAccount {
     pub last_error: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// 刷新链已判定为不可恢复（refresh_token 失效/缺失等），后台扫描跳过，需重新登录或重新导入。
+    #[serde(default)]
+    pub needs_relogin: bool,
+    /// 需要重新登录的简短原因，供控制台直接展示。
+    #[serde(default)]
+    pub relogin_reason: Option<String>,
+    /// 连续刷新失败次数；刷新成功即清零。
+    #[serde(default)]
+    pub refresh_fails: u32,
+    /// 上次成功续期（或兑换会话令牌）的时间戳（秒）。
+    #[serde(default)]
+    pub renewed_at: Option<u64>,
 }
 
 impl Default for SubAccount {
@@ -259,6 +271,10 @@ impl Default for SubAccount {
             cooldown_until: 0,
             last_error: None,
             tags: Vec::new(),
+            needs_relogin: false,
+            relogin_reason: None,
+            refresh_fails: 0,
+            renewed_at: None,
         }
     }
 }
@@ -299,6 +315,10 @@ pub struct SubAccountView {
     pub token_tail: String,
     #[serde(default)]
     pub tags: Vec<String>,
+    pub needs_relogin: bool,
+    pub relogin_reason: Option<String>,
+    pub refresh_fails: u32,
+    pub renewed_at: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -383,6 +403,8 @@ pub struct SubStore {
     rr: Mutex<HashMap<String, usize>>,
     flows: Mutex<HashMap<String, PendingFlow>>,
     copilot_sessions: Mutex<HashMap<String, (String, u64, String)>>, // gh_token -> (session_tok, exp, api_base)
+    /// 后台续期轮次互斥：上一轮还没跑完（网络慢）时，新 tick 直接跳过，避免重叠把上游打爆。
+    refresh_guard: AtomicBool,
 }
 
 fn token_tail(tok: &str) -> String {
@@ -423,6 +445,7 @@ impl SubStore {
             rr: Mutex::new(HashMap::new()),
             flows: Mutex::new(HashMap::new()),
             copilot_sessions: Mutex::new(HashMap::new()),
+            refresh_guard: AtomicBool::new(false),
         }
     }
 
@@ -514,6 +537,10 @@ impl SubStore {
                         last_error: a.last_error.clone(),
                         token_tail: token_tail(&a.access_token),
                         tags: a.tags.clone(),
+                        needs_relogin: a.needs_relogin,
+                        relogin_reason: a.relogin_reason.clone(),
+                        refresh_fails: a.refresh_fails,
+                        renewed_at: a.renewed_at,
                     })
                     .collect();
                 SubProviderView {
@@ -866,6 +893,10 @@ impl SubStore {
                         fail_count: 0,
                         cooldown_until: 0,
                         last_error: None, tags: Vec::new(),
+                        needs_relogin: false,
+                        relogin_reason: None,
+                        refresh_fails: 0,
+                        renewed_at: None,
                     },
                     true,
                 )?;
@@ -895,6 +926,10 @@ impl SubStore {
                             fail_count: 0,
                             cooldown_until: 0,
                             last_error: None, tags: Vec::new(),
+                            needs_relogin: false,
+                            relogin_reason: None,
+                            refresh_fails: 0,
+                            renewed_at: None,
                         },
                         true,
                     )?;
@@ -944,6 +979,10 @@ impl SubStore {
                         fail_count: 0,
                         cooldown_until: 0,
                         last_error: None, tags: Vec::new(),
+                        needs_relogin: false,
+                        relogin_reason: None,
+                        refresh_fails: 0,
+                        renewed_at: None,
                     },
                     true,
                 )?;
@@ -1000,6 +1039,10 @@ impl SubStore {
                                 fail_count: 0,
                                 cooldown_until: 0,
                                 last_error: None, tags: Vec::new(),
+                                needs_relogin: false,
+                                relogin_reason: None,
+                                refresh_fails: 0,
+                                renewed_at: None,
                             },
                             true,
                         )?;
@@ -1044,6 +1087,10 @@ impl SubStore {
                         fail_count: 0,
                         cooldown_until: 0,
                         last_error: None, tags: Vec::new(),
+                        needs_relogin: false,
+                        relogin_reason: None,
+                        refresh_fails: 0,
+                        renewed_at: None,
                     },
                     true,
                 )?;
@@ -1090,6 +1137,10 @@ impl SubStore {
                         fail_count: 0,
                         cooldown_until: 0,
                         last_error: None, tags: Vec::new(),
+                        needs_relogin: false,
+                        relogin_reason: None,
+                        refresh_fails: 0,
+                        renewed_at: None,
                     },
                     true,
                 )?;
@@ -1485,6 +1536,10 @@ impl SubStore {
                         fail_count: 0,
                         cooldown_until: 0,
                         last_error: None, tags: Vec::new(),
+                        needs_relogin: false,
+                        relogin_reason: None,
+                        refresh_fails: 0,
+                        renewed_at: None,
                     },
                     true,
                 )?
@@ -1554,6 +1609,10 @@ impl SubStore {
                         fail_count: 0,
                         cooldown_until: 0,
                         last_error: None, tags: Vec::new(),
+                        needs_relogin: false,
+                        relogin_reason: None,
+                        refresh_fails: 0,
+                        renewed_at: None,
                     },
                     true,
                 )?
@@ -1608,6 +1667,10 @@ impl SubStore {
                         fail_count: 0,
                         cooldown_until: 0,
                         last_error: None, tags: Vec::new(),
+                        needs_relogin: false,
+                        relogin_reason: None,
+                        refresh_fails: 0,
+                        renewed_at: None,
                     },
                     true,
                 )?
@@ -1769,6 +1832,10 @@ impl SubStore {
                                 fail_count: 0,
                                 cooldown_until: 0,
                                 last_error: None, tags: Vec::new(),
+                                needs_relogin: false,
+                                relogin_reason: None,
+                                refresh_fails: 0,
+                                renewed_at: None,
                             },
                             true,
                         ) {
@@ -1841,6 +1908,10 @@ impl SubStore {
                             fail_count: 0,
                             cooldown_until: 0,
                             last_error: None, tags: Vec::new(),
+                            needs_relogin: false,
+                            relogin_reason: None,
+                            refresh_fails: 0,
+                            renewed_at: None,
                         },
                         true,
                     ) {
@@ -1960,6 +2031,10 @@ impl SubStore {
                         fail_count: 0,
                         cooldown_until: 0,
                         last_error: None, tags: Vec::new(),
+                        needs_relogin: false,
+                        relogin_reason: None,
+                        refresh_fails: 0,
+                        renewed_at: None,
                     },
                     true,
                 ) {
@@ -2038,35 +2113,51 @@ impl SubStore {
                         .map(|host| format!("https://api.{host}/copilot_internal/v2/token"))
                 })
                 .unwrap_or_else(|| COPILOT_SESSION_URL.to_string());
-            let resp = client
-                .get(&session_url)
-                .header("authorization", format!("token {}", acct.access_token))
-                .header("user-agent", "GitHubCopilotChat/0.68.0")
-                .header("accept", "application/json")
-                .send()
-                .await
-                .map_err(|e| format!("兑换 Copilot 会话令牌失败: {e}"))?;
-            let status = resp.status();
-            let v: Value = resp
-                .json()
-                .await
-                .map_err(|e| format!("解析 Copilot 会话响应失败 ({status}): {e}"))?;
-            let tok = v
-                .get("token")
-                .and_then(Value::as_str)
-                .ok_or_else(|| format!("Copilot 未返回 session token ({status}): {v}"))?
-                .to_string();
-            let exp = v.get("expires_at").and_then(Value::as_u64).unwrap_or(now + 1200);
-            let api_base = v
-                .pointer("/endpoints/api")
-                .and_then(Value::as_str)
-                .unwrap_or(COPILOT_BASE_URL)
-                .to_string();
+            let exchange: Result<(String, u64, String), String> = async {
+                let resp = client
+                    .get(&session_url)
+                    .header("authorization", format!("token {}", acct.access_token))
+                    .header("user-agent", "GitHubCopilotChat/0.68.0")
+                    .header("accept", "application/json")
+                    .send()
+                    .await
+                    .map_err(|e| format!("兑换 Copilot 会话令牌失败: {e}"))?;
+                let status = resp.status();
+                let v: Value = resp
+                    .json()
+                    .await
+                    .map_err(|e| format!("解析 Copilot 会话响应失败 ({status}): {e}"))?;
+                if !status.is_success() {
+                    return Err(format!("Copilot 会话兑换失败 ({status}): {v}"));
+                }
+                let tok = v
+                    .get("token")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("Copilot 未返回 session token ({status}): {v}"))?
+                    .to_string();
+                let exp = v.get("expires_at").and_then(Value::as_u64).unwrap_or(now + 1200);
+                let api_base = v
+                    .pointer("/endpoints/api")
+                    .and_then(Value::as_str)
+                    .unwrap_or(COPILOT_BASE_URL)
+                    .to_string();
+                Ok((tok, exp, api_base))
+            }
+            .await;
+            let (tok, exp, api_base) = match exchange {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = self.record_refresh_failure(provider, acct, &e);
+                    return Err(e);
+                }
+            };
             self.copilot_sessions
                 .lock()
                 .insert(acct.access_token.clone(), (tok.clone(), exp, api_base.clone()));
             acct.account_id = Some(tok);
             acct.domain = Some(api_base);
+            self.mark_refreshed(provider, acct, now);
             return Ok(());
         }
 
@@ -2081,121 +2172,194 @@ impl SubStore {
         }
 
         let Some(rt) = acct.refresh_token.clone().filter(|s| !s.is_empty()) else {
-            return if force {
-                Err("该账号未携带 refresh_token，请重新登录或导入".into())
-            } else {
-                Ok(())
-            };
+            if force {
+                acct.needs_relogin = true;
+                acct.relogin_reason = Some("缺少 refresh_token，需重新登录或粘贴 Token 导入".into());
+                acct.refresh_fails = acct.refresh_fails.saturating_add(1);
+                let msg = "该账号未携带 refresh_token，请重新登录或导入".to_string();
+                acct.last_error = Some(msg.clone());
+                let _ = self.upsert_account(provider, acct.clone(), false);
+                return Err(msg);
+            }
+            // 非强刷：不标红（可能只是导入的纯 access_token，不一定需要重新登录）。
+            return Ok(());
         };
 
-        match provider {
+        let refreshed: Result<(), String> = match provider {
             "workbuddy" | "workbuddy_intl" => {
                 let region = if provider == "workbuddy_intl" {
                     WorkBuddyRegion::Intl
                 } else {
                     WorkBuddyRegion::Cn
                 };
-                let (at, new_rt) = workbuddy::refresh_workbuddy_token(&client, region, &rt).await?;
-                acct.access_token = at;
-                if let Some(r) = new_rt {
-                    acct.refresh_token = Some(r);
+                match workbuddy::refresh_workbuddy_token(&client, region, &rt).await {
+                    Ok((at, new_rt)) => {
+                        acct.access_token = at;
+                        if let Some(r) = new_rt {
+                            acct.refresh_token = Some(r);
+                        }
+                        acct.expires_at = Some(now + 3600);
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
                 }
-                acct.expires_at = Some(now + 3600);
             }
             "trae" => {
-                // 生成设备凭据可能因熵源/PEM 失败：本函数返回 Result，用 ? 上抛即可，
-                // 不能 expect —— token 刷新是后台常驻任务，panic 会连带打掉整个 runtime 线程。
-                let dev = match acct.device.clone() {
-                    Some(d) => d,
-                    None => trae_auth::generate_synthetic_device_credential(TRAE_IDE_VERSION)?,
+                // 生成设备凭据可能因熵源/PEM 失败：返回 Err 由下面统一记账，不能 expect
+                // —— token 刷新是后台常驻任务，panic 会连带打掉整个 runtime 线程。
+                let dev_res = match acct.device.clone() {
+                    Some(d) => Ok(d),
+                    None => trae_auth::generate_synthetic_device_credential(TRAE_IDE_VERSION),
                 };
-                let (at, new_rt, uid) = trae_auth::refresh_trae_token(&client, &rt, &dev).await?;
-                acct.access_token = at;
-                if let Some(r) = new_rt {
-                    acct.refresh_token = Some(r);
-                }
-                if uid.is_some() {
-                    acct.user_id = uid;
-                }
-                acct.device = Some(dev);
-                acct.expires_at = Some(now + 6 * 3600);
-            }
-            "codex" => {
-                let resp = client
-                    .post(CODEX_TOKEN_URL)
-                    .header("originator", "codex_cli_rs")
-                    .json(&json!({
-                        "client_id": CODEX_CLIENT_ID,
-                        "grant_type": "refresh_token",
-                        "refresh_token": rt,
-                        "scope": "openid profile email",
-                    }))
-                    .send()
-                    .await
-                    .map_err(|e| format!("Codex refresh 失败: {e}"))?;
-                let v: Value = resp.json().await.map_err(|e| format!("Codex refresh 非 JSON: {e}"))?;
-                acct.access_token = v
-                    .get("access_token")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| format!("Codex refresh 未返回 access_token: {v}"))?
-                    .to_string();
-                if let Some(nr) = v.get("refresh_token").and_then(Value::as_str) {
-                    acct.refresh_token = Some(nr.to_string());
-                }
-                acct.expires_at = Some(now + v.get("expires_in").and_then(Value::as_u64).unwrap_or(3600));
-            }
-            "gemini" => {
-                let resp = client
-                    .post(GOOGLE_TOKEN_URL)
-                    .form(&[
-                        ("client_id", GEMINI_CLIENT_ID),
-                        ("client_secret", GEMINI_CLIENT_SECRET),
-                        ("grant_type", "refresh_token"),
-                        ("refresh_token", rt.as_str()),
-                    ])
-                    .send()
-                    .await
-                    .map_err(|e| format!("Google refresh 失败: {e}"))?;
-                let v: Value = resp.json().await.map_err(|e| format!("Google refresh 非 JSON: {e}"))?;
-                acct.access_token = v
-                    .get("access_token")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| format!("Google refresh 未返回 access_token: {v}"))?
-                    .to_string();
-                acct.expires_at = Some(now + v.get("expires_in").and_then(Value::as_u64).unwrap_or(3600));
-                if acct.project_id.is_none() {
-                    acct.project_id = fetch_codeassist_project(&client, &acct.access_token).await;
+                match dev_res {
+                    Ok(dev) => match trae_auth::refresh_trae_token(&client, &rt, &dev).await {
+                        Ok((at, new_rt, uid)) => {
+                            acct.access_token = at;
+                            if let Some(r) = new_rt {
+                                acct.refresh_token = Some(r);
+                            }
+                            if uid.is_some() {
+                                acct.user_id = uid;
+                            }
+                            acct.device = Some(dev);
+                            acct.expires_at = Some(now + 6 * 3600);
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    },
+                    Err(e) => Err(e),
                 }
             }
+            "codex" => refresh_codex_token(&client, acct, &rt, now).await,
+            "gemini" => refresh_google_token(&client, acct, &rt, now).await,
             "qoder" => {
                 let mid = acct.account_id.clone().unwrap_or_else(extra_providers::uuid_v4_hyphenated);
-                let (at, new_rt, exp) = extra_providers::qoder_refresh_with_rt(&client, &rt, &mid).await?;
-                acct.access_token = at;
-                if let Some(r) = new_rt {
-                    acct.refresh_token = Some(r);
-                }
-                if let Some(e) = exp {
-                    acct.expires_at = Some(e);
+                match extra_providers::qoder_refresh_with_rt(&client, &rt, &mid).await {
+                    Ok((at, new_rt, exp)) => {
+                        acct.access_token = at;
+                        if let Some(r) = new_rt {
+                            acct.refresh_token = Some(r);
+                        }
+                        if let Some(e) = exp {
+                            acct.expires_at = Some(e);
+                        }
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
                 }
             }
-            _ => {}
+            _ => {
+                // claude / codearts / doubao 等暂未接入自动刷新：强刷明确报错并标记需重新登录；
+                // 后台扫描遇到临期只记原因、返回 Ok 避免每轮空转。
+                let reason = format!("提供商 {provider} 暂不支持自动刷新，请重新登录或导入新 Token");
+                if force {
+                    acct.needs_relogin = true;
+                    acct.relogin_reason = Some(reason.clone());
+                    acct.refresh_fails = acct.refresh_fails.saturating_add(1);
+                    acct.last_error = Some(reason.clone());
+                    let _ = self.upsert_account(provider, acct.clone(), false);
+                    return Err(reason);
+                }
+                if near_exp {
+                    acct.relogin_reason = Some("token 临期且不支持自动刷新".into());
+                    let _ = self.upsert_account(provider, acct.clone(), false);
+                }
+                return Ok(());
+            }
+        };
+
+        if let Err(e) = refreshed {
+            let _ = self.record_refresh_failure(provider, acct, &e);
+            return Err(e);
         }
 
-        acct.last_error = None;
-        acct.cooldown_until = 0;
-        let _ = self.upsert_account(provider, acct.clone(), false);
+        self.mark_refreshed(provider, acct, now);
         Ok(())
     }
 
+    /// 刷新失败统一记账（纯状态修改 + 落盘）：`refresh_fails += 1`；错误属于
+    /// `invalid_grant` / `refresh_token` 失效 / 401 / 403 等不可恢复类时标记 `needs_relogin`。
+    fn record_refresh_failure(&self, provider: &str, acct: &mut SubAccount, err: &str) -> String {
+        apply_refresh_failure(acct, err);
+        let _ = self.upsert_account(provider, acct.clone(), false);
+        err.to_string()
+    }
+
+    /// 刷新成功统一收尾：清错误/冷却/失败计数，记录续期时间并落盘。
+    fn mark_refreshed(&self, provider: &str, acct: &mut SubAccount, now: u64) {
+        acct.renewed_at = Some(now);
+        acct.refresh_fails = 0;
+        acct.needs_relogin = false;
+        acct.relogin_reason = None;
+        acct.last_error = None;
+        acct.cooldown_until = 0;
+        let _ = self.upsert_account(provider, acct.clone(), false);
+    }
+
+    /// 对指定账号执行一次（强）刷新，供管理接口按 id 精确刷新。
+    ///
+    /// 返回 `Ok(None)` 表示未找到账号（供应商不存在或 id 不匹配）；
+    /// `Ok(Some((expires_at, access_token)))` 表示刷新成功后的最新凭据；
+    /// `Err(e)` 为上游/配置的真实错误信息。
+    pub async fn refresh_account(
+        &self,
+        http: &HttpPool,
+        provider: &str,
+        id: &str,
+        force: bool,
+    ) -> Result<Option<(Option<u64>, String)>, String> {
+        let data = self.load_or_read();
+        let Some(mut acct) = data
+            .providers
+            .get(provider)
+            .and_then(|p| p.accounts.iter().find(|a| a.id == id))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        self.ensure_valid_token(http, provider, &mut acct, force).await?;
+        Ok(Some((acct.expires_at, acct.access_token.clone())))
+    }
+
     /// 后台维护仅在 `any_enabled() == true` 时刷新临期 token，关闭状态零成本跳过。
+    ///
+    /// 目标账号：
+    /// - 供应商与账号均已启用，`access_token` 非空，且未标记 `needs_relogin`
+    /// - `expires_at` 已临近（<= now + 300s），或者「带 refresh_token 且从未续期 / 距上次续期 >= 6h」
+    ///
+    /// 并发保护：通过 `refresh_guard` 原子抢占，上一轮未结束时本轮直接跳过。
     pub async fn refresh_due_accounts(&self, http: &HttpPool) {
         if !self.any_enabled() {
             return;
         }
+        if self
+            .refresh_guard
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            tracing::debug!("subscription refresh: previous round still running, skip this tick");
+            return;
+        }
+        // 用内部 async 块保证任何返回路径都会释放守卫（不依赖 panic/unwind）。
+        let summary = self.refresh_due_accounts_inner(http).await;
+        self.refresh_guard.store(false, Ordering::Release);
+        if let Some((checked, refreshed, failed)) = summary {
+            if checked > 0 {
+                tracing::info!(
+                    checked,
+                    refreshed,
+                    failed,
+                    "subscription refresh round finished"
+                );
+            }
+        }
+    }
+
+    async fn refresh_due_accounts_inner(&self, http: &HttpPool) -> Option<(usize, usize, usize)> {
         let targets: Vec<(String, SubAccount)> = {
             let guard = self.state.read();
             let Some(data) = guard.as_ref() else {
-                return;
+                return None;
             };
             let now = now_epoch_secs();
             let mut out = Vec::new();
@@ -2204,17 +2368,196 @@ impl SubStore {
                     continue;
                 }
                 for a in &p.accounts {
-                    if a.enabled && a.expires_at.is_some_and(|exp| exp <= now + 300) {
+                    if account_due_for_refresh(a, now) {
                         out.push((pid.clone(), a.clone()));
                     }
                 }
             }
             out
         };
+        let (mut checked, mut refreshed, mut failed) = (0usize, 0usize, 0usize);
         for (pid, mut acct) in targets {
-            let _ = self.ensure_valid_token(http, &pid, &mut acct, false).await;
+            checked += 1;
+            let before_renewed = acct.renewed_at;
+            let before_reason = acct.relogin_reason.clone();
+            let before_fails = acct.refresh_fails;
+            match self.ensure_valid_token(http, &pid, &mut acct, false).await {
+                Ok(()) => {
+                    // 只有续期时间真的被推进才算 refreshed（不支持自动刷新的 provider 非强刷会原样返回 Ok）。
+                    if acct.renewed_at != before_renewed {
+                        refreshed += 1;
+                        tracing::info!(
+                            provider = %pid,
+                            account = %acct.id,
+                            expires_at = ?acct.expires_at,
+                            "subscription token refreshed"
+                        );
+                    } else if acct.relogin_reason != before_reason || acct.refresh_fails != before_fails {
+                        failed += 1;
+                        tracing::warn!(
+                            provider = %pid,
+                            account = %acct.id,
+                            reason = ?acct.relogin_reason,
+                            "subscription token not refreshed"
+                        );
+                    } else {
+                        tracing::debug!(
+                            provider = %pid,
+                            account = %acct.id,
+                            "subscription token refresh skipped"
+                        );
+                    }
+                }
+                Err(e) => {
+                    failed += 1;
+                    tracing::warn!(
+                        provider = %pid,
+                        account = %acct.id,
+                        error = %e,
+                        "subscription token refresh failed"
+                    );
+                }
+            }
         }
+        Some((checked, refreshed, failed))
     }
+}
+
+/// 后台续期目标判定（纯函数，便于单测）：
+/// 已启用、access_token 非空、未标记 needs_relogin，并且满足以下之一：
+/// - `expires_at` 已进入 300s 窗口；
+/// - 带 `refresh_token` 且从未续期（`renewed_at == None`）或距上次续期已满 6 小时。
+pub(crate) fn account_due_for_refresh(a: &SubAccount, now: u64) -> bool {
+    if !a.enabled || a.access_token.is_empty() || a.needs_relogin {
+        return false;
+    }
+    if a.expires_at.is_some_and(|exp| exp <= now.saturating_add(300)) {
+        return true;
+    }
+    let has_rt = a.refresh_token.as_ref().is_some_and(|s| !s.is_empty());
+    if has_rt && a.renewed_at.is_none_or(|t| now.saturating_sub(t) >= 6 * 3600) {
+        return true;
+    }
+    false
+}
+
+/// 刷新失败是否属于「refresh_token 已失效、必须重新登录」类不可恢复错误（纯函数）。
+pub(crate) fn refresh_error_is_fatal(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    const NEEDLES: [&str; 8] = [
+        "invalid_grant",
+        "invalid_token",
+        "refresh_token",
+        "refresh token",
+        "expired",
+        "unauthorized",
+        "401",
+        "403",
+    ];
+    NEEDLES.iter().any(|n| lower.contains(n))
+}
+
+/// 从上游错误文本提炼一条简短、可直接展示给用户的重新登录原因（纯函数）。
+pub(crate) fn short_relogin_reason(err: &str) -> String {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("invalid_grant") {
+        return "refresh_token 已失效（invalid_grant），请重新登录".into();
+    }
+    if lower.contains("401") || lower.contains("unauthorized") {
+        return "refresh_token 未授权（401），请重新登录".into();
+    }
+    if lower.contains("403") {
+        return "refresh_token 被拒绝（403），请重新登录".into();
+    }
+    if lower.contains("refresh_token") || lower.contains("refresh token") {
+        return "refresh_token 已失效，请重新登录".into();
+    }
+    let clipped: String = err.chars().take(120).collect();
+    format!("刷新失败，请重新登录：{clipped}")
+}
+
+/// 刷新失败统一记账（纯状态修改）：累加 `refresh_fails`、记录 `last_error`，
+/// 错误属于不可恢复类时置 `needs_relogin` + `relogin_reason`。不触碰 IO，绝不 panic。
+pub(crate) fn apply_refresh_failure(acct: &mut SubAccount, err: &str) {
+    acct.refresh_fails = acct.refresh_fails.saturating_add(1);
+    acct.last_error = Some(err.to_string());
+    if refresh_error_is_fatal(err) {
+        acct.needs_relogin = true;
+        acct.relogin_reason = Some(short_relogin_reason(err));
+    }
+}
+
+/// Codex OAuth refresh_token 换新 access_token。
+async fn refresh_codex_token(
+    client: &reqwest::Client,
+    acct: &mut SubAccount,
+    rt: &str,
+    now: u64,
+) -> Result<(), String> {
+    let resp = client
+        .post(CODEX_TOKEN_URL)
+        .header("originator", "codex_cli_rs")
+        .json(&json!({
+            "client_id": CODEX_CLIENT_ID,
+            "grant_type": "refresh_token",
+            "refresh_token": rt,
+            "scope": "openid profile email",
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("Codex refresh 失败: {e}"))?;
+    let status = resp.status();
+    let v: Value = resp.json().await.map_err(|e| format!("Codex refresh 非 JSON: {e}"))?;
+    if !status.is_success() {
+        return Err(format!("Codex refresh 被拒绝 ({status}): {v}"));
+    }
+    acct.access_token = v
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("Codex refresh 未返回 access_token: {v}"))?
+        .to_string();
+    if let Some(nr) = v.get("refresh_token").and_then(Value::as_str) {
+        acct.refresh_token = Some(nr.to_string());
+    }
+    acct.expires_at = Some(now + v.get("expires_in").and_then(Value::as_u64).unwrap_or(3600));
+    Ok(())
+}
+
+/// Google OAuth refresh_token 换新 access_token（Gemini CLI 订阅）。
+async fn refresh_google_token(
+    client: &reqwest::Client,
+    acct: &mut SubAccount,
+    rt: &str,
+    now: u64,
+) -> Result<(), String> {
+    let resp = client
+        .post(GOOGLE_TOKEN_URL)
+        .form(&[
+            ("client_id", GEMINI_CLIENT_ID),
+            ("client_secret", GEMINI_CLIENT_SECRET),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", rt),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("Google refresh 失败: {e}"))?;
+    let status = resp.status();
+    let v: Value = resp.json().await.map_err(|e| format!("Google refresh 非 JSON: {e}"))?;
+    if !status.is_success() {
+        return Err(format!("Google refresh 被拒绝 ({status}): {v}"));
+    }
+    acct.access_token = v
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("Google refresh 未返回 access_token: {v}"))?
+        .to_string();
+    acct.expires_at = Some(now + v.get("expires_in").and_then(Value::as_u64).unwrap_or(3600));
+    if acct.project_id.is_none() {
+        acct.project_id = fetch_codeassist_project(client, &acct.access_token).await;
+    }
+    Ok(())
 }
 
 async fn bind_loopback_with_preferred(preferred: u16) -> Result<(tokio::net::TcpListener, u16), String> {
@@ -2419,6 +2762,10 @@ mod tests {
                     fail_count: 0,
                     cooldown_until: 0,
                     last_error: None, tags: Vec::new(),
+                    needs_relogin: false,
+                    relogin_reason: None,
+                    refresh_fails: 0,
+                    renewed_at: None,
                 },
                 true,
             )
@@ -2843,6 +3190,10 @@ mod tests {
             cooldown_until: 99,
             last_error: Some("err".into()),
             tags: vec!["x".into(), "y".into()],
+            needs_relogin: false,
+            relogin_reason: None,
+            refresh_fails: 0,
+            renewed_at: None,
         };
         let back: SubAccount =
             serde_json::from_str(&serde_json::to_string(&full).unwrap()).unwrap();
@@ -3578,6 +3929,299 @@ mod tests {
         };
         assert_eq!(decode_jwt_claims(&padded_tok).unwrap()["name"], "Pad");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp_sub_store(tag: &str) -> (SubStore, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("gw_sub_refresh_{tag}_{}", random_hex(8)));
+        let _ = std::fs::create_dir_all(&dir);
+        (SubStore::open_lazy(&dir), dir)
+    }
+
+    #[tokio::test]
+    async fn ensure_valid_token_missing_refresh_force_flags_relogin_and_persists() {
+        let (store, dir) = temp_sub_store("nort");
+        let saved = store
+            .upsert_account(
+                "claude",
+                SubAccount {
+                    label: "claude no refresh".into(),
+                    access_token: "sk-ant-oat-123456".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        let http = HttpPool::new().unwrap();
+
+        // 非强刷：保持成功且不打标
+        let mut acct = saved.clone();
+        assert!(store.ensure_valid_token(&http, "claude", &mut acct, false).await.is_ok());
+        assert!(!acct.needs_relogin);
+        assert!(acct.relogin_reason.is_none());
+
+        // 强刷：缺少 refresh_token → Err + needs_relogin + 落盘
+        let mut acct = saved.clone();
+        let err = store
+            .ensure_valid_token(&http, "claude", &mut acct, true)
+            .await
+            .expect_err("force refresh without refresh_token must fail");
+        assert!(err.contains("refresh_token"), "unexpected err: {err}");
+        assert!(acct.needs_relogin);
+        assert!(acct
+            .relogin_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("缺少 refresh_token")));
+        assert_eq!(acct.refresh_fails, 1);
+
+        // 重新读盘：标记已持久化，视图也能看到
+        let reopened = SubStore::open_lazy(&dir);
+        let view = reopened.list_views();
+        let acc_view = view
+            .iter()
+            .find(|p| p.id == "claude")
+            .and_then(|p| p.accounts.iter().find(|a| a.id == saved.id))
+            .expect("account view must exist");
+        assert!(acc_view.needs_relogin);
+        assert!(acc_view.relogin_reason.as_deref().is_some_and(|r| r.contains("refresh_token")));
+        assert_eq!(acc_view.refresh_fails, 1);
+        assert!(acc_view.renewed_at.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ensure_valid_token_unsupported_provider_force_errors_and_marks() {
+        let (store, dir) = temp_sub_store("unsup");
+        let saved = store
+            .upsert_account(
+                "doubao",
+                SubAccount {
+                    label: "doubao acct".into(),
+                    access_token: "tok-doubao-123456".into(),
+                    refresh_token: Some("rt-doubao".into()),
+                    expires_at: Some(now_epoch_secs() + 10),
+                    enabled: true,
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        let http = HttpPool::new().unwrap();
+
+        // 非强刷且临期：不报错，只记原因（后台循环不空转）
+        let mut acct = saved.clone();
+        store.ensure_valid_token(&http, "doubao", &mut acct, false).await.unwrap();
+        assert!(!acct.needs_relogin);
+        assert_eq!(acct.relogin_reason.as_deref(), Some("token 临期且不支持自动刷新"));
+
+        // 强刷：必须 Err 并标记需要重新登录
+        let mut acct = saved.clone();
+        let err = store
+            .ensure_valid_token(&http, "doubao", &mut acct, true)
+            .await
+            .expect_err("force refresh on unsupported provider must fail");
+        assert!(err.contains("暂不支持自动刷新"), "unexpected err: {err}");
+        assert!(acct.needs_relogin);
+        assert!(acct.relogin_reason.as_deref().is_some_and(|r| r.contains("暂不支持自动刷新")));
+        assert_eq!(acct.refresh_fails, 1);
+        let reopened = SubStore::open_lazy(&dir);
+        let acc_view = reopened
+            .list_views()
+            .into_iter()
+            .find(|p| p.id == "doubao")
+            .and_then(|p| p.accounts.into_iter().find(|a| a.id == saved.id))
+            .unwrap();
+        assert!(acc_view.needs_relogin);
+        assert_eq!(acc_view.refresh_fails, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_refresh_failure_increments_and_flags_fatal_only() {
+        let mut acct = SubAccount::default();
+        apply_refresh_failure(&mut acct, "temporary network timeout");
+        assert_eq!(acct.refresh_fails, 1);
+        assert!(!acct.needs_relogin);
+        assert!(acct.relogin_reason.is_none());
+        assert_eq!(acct.last_error.as_deref(), Some("temporary network timeout"));
+
+        // 一次致命错误（invalid_grant）→ needs_relogin + 简短原因
+        apply_refresh_failure(&mut acct, "Google refresh 被拒绝 (400): {\"error\":\"invalid_grant\"}");
+        assert_eq!(acct.refresh_fails, 2);
+        assert!(acct.needs_relogin);
+        let reason = acct.relogin_reason.clone().unwrap();
+        assert!(reason.contains("invalid_grant"), "reason: {reason}");
+        assert!(reason.chars().count() <= 120);
+
+        // 其他不可恢复类：401 / 403 / invalid_token / unauthorized
+        for msg in [
+            "Google refresh 被拒绝 (401): unauthorized",
+            "Codex refresh 被拒绝 (403 Forbidden)",
+            "refresh_token invalid_token",
+        ] {
+            let mut a = SubAccount::default();
+            apply_refresh_failure(&mut a, msg);
+            assert!(a.needs_relogin, "should flag relogin for: {msg}");
+            assert_eq!(a.refresh_fails, 1);
+        }
+        assert!(!refresh_error_is_fatal("connection reset by peer"));
+        assert!(!refresh_error_is_fatal("operating system timed out"));
+    }
+
+    #[test]
+    fn refresh_success_fields_and_due_predicate() {
+        let (store, dir) = temp_sub_store("due");
+        let now = now_epoch_secs();
+        let mut acct = SubAccount {
+            id: "a1".into(),
+            label: "L".into(),
+            access_token: "tok".into(),
+            refresh_token: Some("rt".into()),
+            enabled: true,
+            needs_relogin: true,
+            relogin_reason: Some("old".into()),
+            refresh_fails: 3,
+            last_error: Some("boom".into()),
+            cooldown_until: 999,
+            ..Default::default()
+        };
+        store.mark_refreshed("workbuddy", &mut acct, now);
+        assert_eq!(acct.renewed_at, Some(now));
+        assert_eq!(acct.refresh_fails, 0);
+        assert!(!acct.needs_relogin);
+        assert!(acct.relogin_reason.is_none());
+        assert!(acct.last_error.is_none());
+        assert_eq!(acct.cooldown_until, 0);
+
+        let base = SubAccount {
+            access_token: "tok".into(),
+            refresh_token: Some("rt".into()),
+            enabled: true,
+            ..Default::default()
+        };
+        // 有 refresh_token 且从未续期 → 到期（即使没有 expires_at）
+        assert!(account_due_for_refresh(&base, now));
+        // 刚续期过且未临期 → 不重复刷
+        let recent = SubAccount {
+            renewed_at: Some(now - 60),
+            expires_at: Some(now + 3600),
+            ..base.clone()
+        };
+        assert!(!account_due_for_refresh(&recent, now));
+        // 续期已满 6 小时 → 到期
+        let stale = SubAccount {
+            renewed_at: Some(now - 6 * 3600),
+            expires_at: Some(now + 3600),
+            ..base.clone()
+        };
+        assert!(account_due_for_refresh(&stale, now));
+        // 临期窗口（<= now + 300）→ 到期
+        let near = SubAccount {
+            renewed_at: Some(now - 60),
+            expires_at: Some(now + 200),
+            ..base.clone()
+        };
+        assert!(account_due_for_refresh(&near, now));
+        // needs_relogin / 空 token / 停用 → 跳过
+        assert!(!account_due_for_refresh(
+            &SubAccount { needs_relogin: true, ..base.clone() },
+            now
+        ));
+        assert!(!account_due_for_refresh(
+            &SubAccount { access_token: String::new(), ..base.clone() },
+            now
+        ));
+        assert!(!account_due_for_refresh(
+            &SubAccount { enabled: false, ..base.clone() },
+            now
+        ));
+        // 无 refresh_token 且无 expires_at → 不需要后台刷
+        assert!(!account_due_for_refresh(
+            &SubAccount { refresh_token: None, ..base.clone() },
+            now
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn refresh_account_by_id_returns_none_when_missing_and_err_for_unrefreshable() {
+        let (store, dir) = temp_sub_store("byid");
+        let saved = store
+            .upsert_account(
+                "codearts",
+                SubAccount {
+                    label: "codearts acct".into(),
+                    access_token: "tok-codearts-123456".into(),
+                    refresh_token: Some("rt-x".into()),
+                    enabled: true,
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        let http = HttpPool::new().unwrap();
+        assert!(store
+            .refresh_account(&http, "codearts", "does-not-exist", true)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .refresh_account(&http, "no_such_provider", &saved.id, true)
+            .await
+            .unwrap()
+            .is_none());
+
+        let err = store
+            .refresh_account(&http, "codearts", &saved.id, true)
+            .await
+            .expect_err("unsupported provider force refresh must Err");
+        assert!(err.contains("暂不支持自动刷新"), "unexpected err: {err}");
+        let view = store
+            .list_views()
+            .into_iter()
+            .find(|p| p.id == "codearts")
+            .and_then(|p| p.accounts.into_iter().find(|a| a.id == saved.id))
+            .unwrap();
+        assert!(view.needs_relogin);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn refresh_due_accounts_skips_relogin_and_releases_guard() {
+        let (store, dir) = temp_sub_store("guard");
+        let http = HttpPool::new().unwrap();
+        store
+            .upsert_account(
+                "claude",
+                SubAccount {
+                    label: "flagged".into(),
+                    access_token: "tok-flagged".into(),
+                    needs_relogin: true,
+                    relogin_reason: Some("old".into()),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        // 不应命中任何网络：needs_relogin 账号直接跳过，且守卫用完释放
+        store.refresh_due_accounts(&http).await;
+        assert!(!store.refresh_guard.load(Ordering::SeqCst));
+
+        // 手工占住守卫 → 本轮直接跳过并立即返回，不改变守卫状态
+        store.refresh_guard.store(true, Ordering::SeqCst);
+        store.refresh_due_accounts(&http).await;
+        assert!(store.refresh_guard.load(Ordering::SeqCst));
+        store.refresh_guard.store(false, Ordering::SeqCst);
+
+        let view = store
+            .list_views()
+            .into_iter()
+            .find(|p| p.id == "claude")
+            .and_then(|p| p.accounts.into_iter().next())
+            .unwrap();
+        assert!(view.needs_relogin);
+        assert_eq!(view.relogin_reason.as_deref(), Some("old"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

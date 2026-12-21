@@ -188,6 +188,35 @@ fn save_prefs(theme: &str, view: &str) {
     let _ = gw_runtime::registry::atomic_write(&dir.join("ui_prefs.json"), body.as_bytes());
 }
 
+/// §4.438：进行中的反代登录流程（OAuth 浏览器 / 设备码）。
+#[derive(Clone, Default)]
+struct SubFlow {
+    flow_id: String,
+    provider: String,
+    provider_name: String,
+    mode: String,
+    status: String,
+    auth_url: String,
+    user_code: String,
+    verification_uri: String,
+    error: String,
+    account_label: String,
+    callback_in: String,
+}
+
+/// §4.438：手动粘贴 Token 导入表单。
+#[derive(Clone, Default)]
+struct SubTokenForm {
+    access_token: String,
+    refresh_token: String,
+    label: String,
+    user_id: String,
+    enterprise_id: String,
+    domain: String,
+    project_id: String,
+    base_url_override: String,
+}
+
 pub struct NativeApp {
     ctx: egui::Context,
     base_url: String,
@@ -242,6 +271,15 @@ pub struct NativeApp {
     top_search: String,
     top_search_id: egui::Id,
     grads: Grads,
+    // —— §4.438 登录反代 / 插件选项 ——
+    sub_flow: Option<SubFlow>,
+    sub_flow_poll: Instant,
+    sub_token_pkg: Option<(String, String)>,
+    sub_token: SubTokenForm,
+    sub_confirm: Option<(String, String)>,
+    opt_pkg: Option<String>,
+    opt_text: String,
+    opt_err: Option<String>,
     _tray: Option<tray_icon::TrayIcon>,
     _menu: Option<muda::Menu>,
     _items: Vec<muda::MenuItem>,
@@ -374,6 +412,14 @@ impl NativeApp {
             top_search: String::new(),
             top_search_id,
             grads,
+            sub_flow: None,
+            sub_flow_poll: now,
+            sub_token_pkg: None,
+            sub_token: SubTokenForm::default(),
+            sub_confirm: None,
+            opt_pkg: None,
+            opt_text: String::new(),
+            opt_err: None,
             _tray: tray,
             _menu: menu,
             _items: items,
@@ -519,6 +565,13 @@ impl NativeApp {
         for ev in events {
             match ev {
                 Event::Res(key, Ok(v)) => {
+                    if key == "sub_flow" {
+                        // §4.438：登录流程轮询结果（不写入缓存，直接驱动流程状态）
+                        if let Some(fl) = v.get("flow") {
+                            self.update_sub_flow(fl);
+                        }
+                        continue;
+                    }
                     self.cache.insert(key.clone(), v);
                     self.at.insert(key.clone(), now);
                     self.fail_at.remove(&key);
@@ -535,10 +588,39 @@ impl NativeApp {
                     err,
                     toast,
                     after,
+                    body,
                 } => {
                     if ok {
-                        if let Some(t) = toast {
-                            self.toast = Some((t, now));
+                        let mut shown = toast;
+                        if let Some(b) = &body {
+                            if key.starts_with("POST /api/subs/") && key.ends_with("/login") {
+                                if let Some(fl) = b.get("flow") {
+                                    self.start_sub_flow(fl);
+                                }
+                                shown = None;
+                            } else if key.starts_with("POST /api/subs/login/") {
+                                if let Some(fl) = b.get("flow") {
+                                    self.update_sub_flow(fl);
+                                }
+                                shown = None;
+                            } else if key.ends_with("/import-local") {
+                                let n = jint(b, "imported");
+                                shown = Some(format!("从本机导入 {n} 个账号并自动启用"));
+                            } else if key.starts_with("POST /api/subs/") && key.ends_with("/checkin") {
+                                if let Some(sm) = b.get("summary") {
+                                    shown = Some(format!(
+                                        "签到完成：成功 {} · 已签 {} · 失败 {}",
+                                        jint(sm, "success"),
+                                        jint(sm, "already"),
+                                        jint(sm, "fail")
+                                    ));
+                                }
+                            }
+                        }
+                        if let Some(t) = shown {
+                            if !t.is_empty() {
+                                self.toast = Some((t, now));
+                            }
                         }
                         for k in after {
                             match k.as_str() {
@@ -563,15 +645,103 @@ impl NativeApp {
                             }
                         }
                     } else {
+                        // 登录流程启动失败：清理等待状态并提示后端返回的具体原因
+                        if key.starts_with("POST /api/subs/") && key.ends_with("/login") {
+                            self.sub_flow = None;
+                        }
                         self.toast = Some((
                             format!("操作失败：{}", err.unwrap_or_else(|| "未知错误".into())),
                             now,
                         ));
                     }
-                    let _ = key;
                 }
             }
         }
+    }
+
+    /// §4.438：把后端返回的 flow JSON 写入进行中流程，必要时打开浏览器。
+    fn start_sub_flow(&mut self, fl: &Value) {
+        let pid = jstr(fl, "provider").to_string();
+        let f = SubFlow {
+            flow_id: jstr(fl, "flow_id").to_string(),
+            provider_name: self.sub_provider_name(&pid),
+            provider: pid,
+            mode: jstr(fl, "mode").to_string(),
+            status: jstr(fl, "status").to_string(),
+            auth_url: jstr(fl, "auth_url").to_string(),
+            user_code: jstr(fl, "user_code").to_string(),
+            verification_uri: jstr(fl, "verification_uri").to_string(),
+            error: jstr(fl, "error").to_string(),
+            account_label: jstr(fl, "account_label").to_string(),
+            callback_in: String::new(),
+        };
+        if !f.auth_url.is_empty() {
+            let _ = crate::open_external(&f.auth_url);
+        }
+        if f.status == "done" {
+            self.update_sub_flow(fl);
+            return;
+        }
+        self.sub_flow_poll = Instant::now() - Duration::from_secs(5);
+        self.sub_flow = Some(f);
+    }
+
+    /// §4.438：更新进行中流程；done 自动关闭并刷新视图，error 保留卡片展示原因。
+    fn update_sub_flow(&mut self, fl: &Value) {
+        let status = jstr(fl, "status").to_string();
+        let mut provider_name = String::new();
+        let mut mode = String::new();
+        if let Some(cur) = self.sub_flow.as_mut() {
+            let fid = jstr(fl, "flow_id");
+            if !fid.is_empty() && !cur.flow_id.is_empty() && cur.flow_id != fid {
+                return;
+            }
+            if !status.is_empty() {
+                cur.status = status.clone();
+            }
+            if !jstr(fl, "error").is_empty() {
+                cur.error = jstr(fl, "error").to_string();
+            }
+            if !jstr(fl, "account_label").is_empty() {
+                cur.account_label = jstr(fl, "account_label").to_string();
+            }
+            if !jstr(fl, "auth_url").is_empty() {
+                cur.auth_url = jstr(fl, "auth_url").to_string();
+            }
+            if !jstr(fl, "user_code").is_empty() {
+                cur.user_code = jstr(fl, "user_code").to_string();
+            }
+            provider_name = cur.provider_name.clone();
+            mode = cur.mode.clone();
+        }
+        let now = Instant::now();
+        if status == "done" {
+            let label = jstr(fl, "account_label").to_string();
+            let who = if label.is_empty() { provider_name } else { label };
+            self.toast = Some((format!("已登录并启用：{who}"), now));
+            self.sub_flow = None;
+            self.fail_at.remove("subscriptions");
+            self.api.get_force("subscriptions", "/api/subs");
+            self.api.get_force("stats", "/api/stats?lite=1");
+        } else if status == "error" {
+            let e = jstr(fl, "error").to_string();
+            let msg = if e.is_empty() { "未知错误".to_string() } else { e };
+            let _ = mode;
+            self.toast = Some((format!("登录失败：{msg}"), now));
+        }
+    }
+
+    /// §4.438：从已缓存的 /api/subs 里找 provider 显示名。
+    fn sub_provider_name(&self, id: &str) -> String {
+        if let Some(d) = self.cache.get("subscriptions") {
+            if let Some(p) = jarr(d, "providers").iter().find(|p| jstr(p, "id") == id) {
+                let n = jstr(p, "name");
+                if !n.is_empty() {
+                    return n.to_string();
+                }
+            }
+        }
+        id.to_string()
     }
 
     fn handle_actions(&mut self) {
@@ -733,7 +903,7 @@ impl NativeApp {
         let mut close_win = false;
         let mut toggle_max = false;
         // ---- 左：Logo + 标题 + 接口地址胶囊 ----
-        let logo = Rect::from_min_size(Pos2::new(rect.min.x + 16.0, cy - 12.0), Vec2::splat(24.0));
+        let logo = Rect::from_min_size(Pos2::new(rect.min.x + 19.0, cy - 12.0), Vec2::splat(24.0));
         pt::shadow(&p, logo, 8, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, 60));
         pt::paint_tex(&p, &self.grads.logo, logo, 8, Stroke::NONE);
         pt::icon(&p, Rect::from_center_size(logo.center(), Vec2::splat(15.0)), Icon::Activity, Color32::WHITE, 1.7);
@@ -857,8 +1027,8 @@ impl NativeApp {
         }
         x -= 10.0;
         // 搜索框
-        let sw = 190.0;
-        let sr = Rect::from_min_size(Pos2::new(x - sw, cy - 13.0), Vec2::new(sw, 26.0));
+        let sw = 224.0;
+        let sr = Rect::from_min_size(Pos2::new(x - sw, cy - 14.5), Vec2::new(sw, 29.0));
         let search_fill = if dark { col.elevated } else { Color32::from_rgb(247, 249, 251) };
         let focused = ui.ctx().memory(|m| m.has_focus(self.top_search_id));
         let search_stroke = if focused { pt::a(pt::sky400(), 0.8) } else { pt::a(col.border, 0.85) };
@@ -1204,6 +1374,19 @@ impl eframe::App for NativeApp {
             self.show_window();
         }
         let active = !self.hidden && self.last_ui_frame.elapsed() < Duration::from_secs(2);
+        // §4.438：登录流程（OAuth / 设备码）进行中时每 2 秒轮询一次状态；窗口隐藏时暂停
+        if active {
+            if let Some(f) = &self.sub_flow {
+                if f.status == "pending" && !f.flow_id.is_empty() {
+                    if self.sub_flow_poll.elapsed() >= Duration::from_secs(2) {
+                        self.sub_flow_poll = Instant::now();
+                        let path = format!("/api/subs/login/{}", enc(&f.flow_id));
+                        self.api.get_force("sub_flow", &path);
+                    }
+                    ctx.request_repaint_after(Duration::from_millis(500));
+                }
+            }
+        }
         if active {
             // 只在窗口真正绘制期间轮询；最小化/隐藏后 last_ui_frame 不再更新 → 自动停止
             if self.last_poll.elapsed() >= Duration::from_secs(POLL_SECS) {
@@ -1273,7 +1456,7 @@ impl eframe::App for NativeApp {
             .show(ui, |ui| self.top_bar(ui, &col));
         // 侧栏（自绘，224pt）
         egui::Panel::left("sidebar")
-            .exact_size(230.0)
+            .exact_size(224.0)
             .resizable(false)
             .show_separator_line(false)
             .frame(egui::Frame::new().fill(pt::side_bg(&col)).inner_margin(Margin::same(0)))
@@ -1929,8 +2112,8 @@ impl NativeApp {
             pt::card_shadow(&p, r, 16);
             pt::boxed(&p, r, 16, pt::card_bg(col), Stroke::new(1.0, pt::a(col.border, if dark { 1.0 } else { 0.78 })));
             // 表头
-            pt::tl(&p, "核心指标", r.min.x + 22.0, r.min.y + 17.0, 15.0, true, ink);
-            let tw = pt::tw(&p, "核心指标", &pt::bold_font(15.0));
+            pt::tl(&p, "核心指标", r.min.x + 22.0, r.min.y + 17.0, 14.0, true, ink);
+            let tw = pt::tw(&p, "核心指标", &pt::bold_font(14.0));
             pt::tl(&p, "五项关键计数", r.min.x + 22.0 + tw + 12.0, r.min.y + 17.5, 11.5, false, muted);
             // 右侧装饰图标组
             let dec = [Icon::Server, Icon::Users, Icon::BarChart, Icon::Gauge];
@@ -2053,7 +2236,7 @@ impl NativeApp {
         let row_y = kpi_y + kpi_h + 13.0;
         let row_h = 252.0;
         let rgap = 14.0;
-        let lw = ((w - rgap) * 0.585).floor();
+        let lw = ((w - rgap) * 0.598).floor();
         let rw = w - rgap - lw;
         // ----- 左：请求吞吐趋势 -----
         {
@@ -2071,8 +2254,8 @@ impl NativeApp {
                 sum_fail += jint(b, "fail");
             }
             let has_data = !ser.is_empty() && (sum_ok + sum_fail) > 0;
-            pt::tl(&p, "请求吞吐趋势", r.min.x + 22.0, r.min.y + 15.0, 15.0, true, ink);
-            let ttw = pt::tw(&p, "请求吞吐趋势", &pt::bold_font(15.0));
+            pt::tl(&p, "请求吞吐趋势", r.min.x + 22.0, r.min.y + 15.0, 13.0, true, ink);
+            let ttw = pt::tw(&p, "请求吞吐趋势", &pt::bold_font(13.0));
             let sub = if has_data { format!("累计成功 {} · 失败 {}", group_num(sum_ok), group_num(sum_fail)) } else { "按分钟统计成功 / 失败请求数".to_string() };
             pt::tl(&p, &sub, r.min.x + 22.0 + ttw + 12.0, r.min.y + 15.0, 11.5, false, muted);
             // 第二行：迷你图表类型图标 + 分段 15m/30m/60m + ×
@@ -2124,14 +2307,14 @@ impl NativeApp {
             let bx0 = r.min.x + 22.0;
             let bx1 = r.max.x - 22.0;
             if !has_data {
-                for gy in [body_top + 16.0, body_top + 100.0, body_top + 186.0] {
+                for gy in [body_top + 18.0, body_top + 84.0, body_top + 160.0] {
                     let shapes = egui::Shape::dashed_line(&[Pos2::new(bx0, gy), Pos2::new(bx1, gy)], Stroke::new(1.0, pt::a(muted, 0.28)), 4.0, 4.0);
                     p.extend(shapes);
                 }
                 let label = "等待第一批请求";
                 let f = pt::ui_font(11.5);
                 let cw = pt::tw(&p, label, &f) + 24.0;
-                let c = Rect::from_min_size(Pos2::new(r.center().x - cw / 2.0, body_top + 140.0), Vec2::new(cw, 24.0));
+                let c = Rect::from_min_size(Pos2::new(r.center().x - cw / 2.0, body_top + 172.0), Vec2::new(cw, 24.0));
                 pt::shadow(&p, c, 12, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, 16));
                 pt::boxed(&p, c, 12, col.surface, Stroke::new(1.0, pt::a(col.border, 0.85)));
                 pt::tm(&p, label, c.center().x, c.center().y, 11.5, false, muted);
@@ -2183,8 +2366,8 @@ impl NativeApp {
             let head_h = 58.0;
             pt::paint_tex_cr(&p, &self.grads.band, Rect::from_min_size(r.min, Vec2::new(r.width(), head_h)), CornerRadius { nw: 16, ne: 16, sw: 0, se: 0 }, Stroke::NONE);
             p.hline(r.x_range(), r.min.y + head_h, Stroke::new(1.0, pt::mix(col.border, col.accent, if dark { 0.25 } else { 0.22 })));
-            pt::tl(&p, "健康度与出口分布", r.min.x + 22.0, r.min.y + 15.0, 15.0, true, ink);
-            let ttw = pt::tw(&p, "健康度与出口分布", &pt::bold_font(15.0));
+            pt::tl(&p, "健康度与出口分布", r.min.x + 22.0, r.min.y + 15.0, 13.0, true, ink);
+            let ttw = pt::tw(&p, "健康度与出口分布", &pt::bold_font(13.0));
             let use_req = total_req > 0;
             let sub = if use_req { "基于实时调用成功率" } else { "基于站池存活与出口地域" };
             pt::tl(&p, sub, r.min.x + 22.0 + ttw + 12.0, r.min.y + 15.0, 11.5, false, muted);
@@ -2259,7 +2442,7 @@ impl NativeApp {
             }
             // 分隔线 + 活跃代理地区 Top 5
             p.hline((r.min.x + 20.0)..=(r.max.x - 20.0), r.min.y + 176.0, Stroke::new(1.0, pt::a(col.border, 0.85)));
-            pt::tl(&p, "活跃代理地区 Top 5", r.min.x + 22.0, r.min.y + 194.0, 12.0, true, muted);
+            pt::tl(&p, "活跃代理地区 Top 5", r.min.x + 22.0, r.min.y + 194.0, 11.5, false, muted);
             let link = "管理出口 →";
             let lf = pt::bold_font(11.5);
             let lw_ = pt::tw(&p, link, &lf);
@@ -2483,36 +2666,275 @@ impl NativeApp {
 
     // ---------- 登录反代 ----------
     fn view_subs(&mut self, ui: &mut Ui, col: &Colors) {
-        page_header(ui, col, "登录反代", "订阅凭证与反代登录会话");
+        page_header(
+            ui,
+            col,
+            "登录反代",
+            "订阅凭证与反代登录会话 · WorkBuddy / Trae SOLO / Codex / Gemini / Qoder / CodeArts 等 · 默认关闭零开销",
+        );
         let data = self.cached(self.view.id()).unwrap_or(Value::Null);
         if data.is_null() {
             empty_hint(ui, col, true, "暂无数据");
             return;
         }
+        let base_url = self.base_url.clone();
         let mut ops: Vec<(String, Option<Value>, String)> = Vec::new();
-        ui.label(
-            RichText::new(format!(
-                "已启用：{} · 活跃池 {} · 账号总数 {}",
-                if jbool(&data, "any_enabled") { "是" } else { "否" },
-                jint(&data, "active_pools"),
-                jint(&data, "total_accounts")
-            ))
-            .size(12.0)
-            .color(col.muted),
-        );
+        let mut dels: Vec<(String, String)> = Vec::new();
+        let mut logins: Vec<(String, String)> = Vec::new();
+        let mut refresh_view = false;
+        let mut open_panel = false;
+        let mut token_sel: Option<(String, String)> = None;
+        let any_on = jbool(&data, "any_enabled");
+        ui.horizontal_wrapped(|ui| {
+            if any_on {
+                pill(ui, col, &format!("已激活 {} 个反代池", jint(&data, "active_pools")), col.ok());
+            } else {
+                pill(ui, col, "全部关闭（零内存占用）", col.muted);
+            }
+            ui.label(
+                RichText::new(format!(
+                    "账号总数 {} · 用浏览器 OAuth / 设备码授权，或一键导入本机凭证、手动粘贴 Token",
+                    jint(&data, "total_accounts")
+                ))
+                .size(11.8)
+                .color(col.muted),
+            );
+            if ui.button("刷新状态").clicked() {
+                refresh_view = true;
+            }
+            if ui.button("打开 Web 面板").clicked() {
+                open_panel = true;
+            }
+        });
         ui.add_space(8.0);
+
+        // ---------- §4.438 登录流程卡片（OAuth 浏览器回调 / 设备码） ----------
+        if let Some(mut fl) = self.sub_flow.clone() {
+            let mut cancel_flow = false;
+            let mut reopen = false;
+            let mut copy_code = false;
+            let mut submit_cb = false;
+            card(ui, col, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("授权登录：{}（{}）", fl.provider_name, fl.mode))
+                            .size(13.5)
+                            .strong()
+                            .color(col.ink),
+                    );
+                    match fl.status.as_str() {
+                        "pending" => pill(ui, col, "等待授权…", col.warn()),
+                        "done" => pill(ui, col, "登录成功", col.ok()),
+                        _ => pill(ui, col, "失败", col.bad()),
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("取消").clicked() {
+                            cancel_flow = true;
+                        }
+                    });
+                });
+                if fl.status == "error" || !fl.error.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(format!("登录失败：{}", fl.error)).size(12.0).color(col.bad()));
+                } else if fl.status == "done" {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(format!("登录成功：{}", fl.account_label)).size(12.0).color(col.ok()));
+                } else {
+                    if !fl.user_code.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("在打开的网页中输入以下一次性授权码：").size(12.0).color(col.muted));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&fl.user_code).size(18.0).strong().monospace().color(col.ink));
+                            if ui.button("复制授权码").clicked() {
+                                copy_code = true;
+                            }
+                            if !fl.verification_uri.is_empty() && ui.button("打开验证页").clicked() {
+                                let _ = crate::open_external(&fl.verification_uri);
+                            }
+                        });
+                    }
+                    if !fl.auth_url.is_empty() {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(format!("授权地址：{}", trunc(&fl.auth_url, 96))).size(11.4).color(col.muted));
+                            if ui.button("重新打开浏览器").clicked() {
+                                reopen = true;
+                            }
+                        });
+                    }
+                    if fl.mode == "browser" {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("等待浏览器本地回环回调中… 若浏览器跳回无法访问的端口，可将地址栏完整 URL 粘贴到此处手动完成：")
+                                .size(11.8)
+                                .color(col.muted),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut fl.callback_in)
+                                    .desired_width(520.0)
+                                    .hint_text("http://127.0.0.1:.../authorize?code=...")
+                                    .font(pt::ui_font(12.0)),
+                            );
+                            let ok_btn = ui.add_enabled(!fl.callback_in.trim().is_empty(), egui::Button::new("提交回调"));
+                            if ok_btn.clicked() {
+                                submit_cb = true;
+                            }
+                        });
+                    } else {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("已自动轮询授权状态（每 2 秒），请在新的浏览器标签页完成授权…").size(11.8).color(col.muted));
+                    }
+                }
+            });
+            if copy_code {
+                ui.ctx().copy_text(fl.user_code.clone());
+                self.toast = Some((format!("已复制授权码 {}", fl.user_code), Instant::now()));
+            }
+            if reopen && !fl.auth_url.is_empty() {
+                let _ = crate::open_external(&fl.auth_url);
+            }
+            if submit_cb {
+                let url = fl.callback_in.trim().to_string();
+                if !url.is_empty() {
+                    ops.push((
+                        format!("/api/subs/login/{}", enc(&fl.flow_id)),
+                        Some(json!({"callback_url": url})),
+                        String::new(),
+                    ));
+                }
+            }
+            if cancel_flow {
+                self.sub_flow = None;
+            } else if let Some(cur) = self.sub_flow.as_mut() {
+                cur.callback_in = fl.callback_in.clone();
+            }
+            ui.add_space(8.0);
+        }
+
+        // ---------- §4.438 手动粘贴 Token 导入表单 ----------
+        if let Some((pid, pname)) = self.sub_token_pkg.clone() {
+            let mut form = self.sub_token.clone();
+            let mut save = false;
+            let mut cancel = false;
+            card(ui, col, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("导入 {pname} 凭证（手动粘贴 Token）")).size(13.5).strong().color(col.ink));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                egui::Grid::new("sub_token_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                    ui.label(RichText::new("账号备注名").size(12.0).color(col.muted));
+                    ui.add(egui::TextEdit::singleline(&mut form.label).desired_width(340.0).hint_text("账号备注名（如 主号 / 团队号）").font(pt::ui_font(12.0)));
+                    ui.end_row();
+                    ui.label(RichText::new("user_id").size(12.0).color(col.muted));
+                    ui.add(egui::TextEdit::singleline(&mut form.user_id).desired_width(340.0).hint_text("可选").font(pt::ui_font(12.0)));
+                    ui.end_row();
+                    ui.label(RichText::new("enterprise_id").size(12.0).color(col.muted));
+                    ui.add(egui::TextEdit::singleline(&mut form.enterprise_id).desired_width(340.0).hint_text("可选（企业号）").font(pt::ui_font(12.0)));
+                    ui.end_row();
+                    ui.label(RichText::new("domain").size(12.0).color(col.muted));
+                    ui.add(egui::TextEdit::singleline(&mut form.domain).desired_width(340.0).hint_text("可选（私有化域名）").font(pt::ui_font(12.0)));
+                    ui.end_row();
+                    ui.label(RichText::new("project_id").size(12.0).color(col.muted));
+                    ui.add(egui::TextEdit::singleline(&mut form.project_id).desired_width(340.0).hint_text("可选").font(pt::ui_font(12.0)));
+                    ui.end_row();
+                    ui.label(RichText::new("base_url_override").size(12.0).color(col.muted));
+                    ui.add(egui::TextEdit::singleline(&mut form.base_url_override).desired_width(340.0).hint_text("可选（自定义 API 基址）").font(pt::ui_font(12.0)));
+                    ui.end_row();
+                });
+                ui.add_space(4.0);
+                ui.label(RichText::new("access_token（必填）").size(12.0).color(col.muted));
+                ui.add(
+                    egui::TextEdit::multiline(&mut form.access_token)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(3)
+                        .hint_text("access_token / Cloud-IDE-JWT / sk-ant-oat...")
+                        .font(pt::mono_font(11.5)),
+                );
+                ui.add_space(4.0);
+                ui.label(RichText::new("refresh_token（可选，用于自动续期）").size(12.0).color(col.muted));
+                ui.add(
+                    egui::TextEdit::singleline(&mut form.refresh_token)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("refresh_token（可选）")
+                        .font(pt::mono_font(11.5)),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let can = !form.access_token.trim().is_empty();
+                    if ui.add_enabled(can, egui::Button::new("保存并导入")).clicked() {
+                        save = true;
+                    }
+                    if !can {
+                        ui.label(RichText::new("请先填写 access_token").size(11.4).color(col.muted));
+                    }
+                });
+            });
+            self.sub_token = form;
+            if cancel {
+                self.sub_token_pkg = None;
+                self.sub_token = SubTokenForm::default();
+            } else if save {
+                let f = &self.sub_token;
+                let mut body = serde_json::Map::new();
+                for (k, v) in [
+                    ("access_token", &f.access_token),
+                    ("refresh_token", &f.refresh_token),
+                    ("label", &f.label),
+                    ("user_id", &f.user_id),
+                    ("enterprise_id", &f.enterprise_id),
+                    ("domain", &f.domain),
+                    ("project_id", &f.project_id),
+                    ("base_url_override", &f.base_url_override),
+                ] {
+                    let t = v.trim();
+                    if !t.is_empty() {
+                        body.insert(k.to_string(), Value::String(t.to_string()));
+                    }
+                }
+                ops.push((
+                    format!("/api/subs/{}/import-token", enc(&pid)),
+                    Some(Value::Object(body)),
+                    format!("已导入并启用 {pname} 账号"),
+                ));
+                self.sub_token_pkg = None;
+                self.sub_token = SubTokenForm::default();
+            }
+            ui.add_space(8.0);
+        }
+
+        // ---------- 提供商卡片 ----------
         let providers = jarr(&data, "providers").to_vec();
         for (i, p) in providers.iter().enumerate() {
             let id = jstr(p, "id").to_string();
+            let name = jstr(p, "name").to_string();
             let on = jbool(p, "enabled");
+            let mob = jbool(p, "supports_browser_oauth");
+            let mdev = jbool(p, "supports_device_code");
+            let mloc = jbool(p, "supports_local_import");
             card(ui, col, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(jstr(p, "name")).size(14.0).strong().color(col.ink));
-                    ui.label(RichText::new(format!("前缀 {}", jstr(p, "prefix"))).size(11.5).color(col.muted).monospace());
+                    ui.label(RichText::new(&name).size(14.0).strong().color(col.ink));
+                    ui.label(
+                        RichText::new(format!("{}*", jstr(p, "prefix")))
+                            .size(11.5)
+                            .color(col.muted)
+                            .monospace(),
+                    );
                     if on {
-                        pill(ui, col, "已启用", col.ok());
+                        pill(
+                            ui,
+                            col,
+                            &format!("已启用 · {}/{} 可用", jint(p, "active_count"), jint(p, "account_count")),
+                            col.ok(),
+                        );
                     } else {
-                        pill(ui, col, "未启用", col.muted);
+                        pill(ui, col, "未启用（零开销）", col.muted);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button(if on { "停用" } else { "启用" }).clicked() {
@@ -2522,51 +2944,217 @@ impl NativeApp {
                                 if on { "反代已停用".into() } else { "反代已启用".into() },
                             ));
                         }
-                        if jbool(p, "supports_local_import") && ui.button("导入本地凭证").clicked() {
-                            ops.push((
-                                format!("/api/subs/{}/import-local", enc(&id)),
-                                None,
-                                "已导入本地凭证".into(),
-                            ));
-                        }
                     });
                 });
                 ui.add_space(2.0);
                 ui.label(RichText::new(jstr(p, "description")).size(12.2).color(col.muted));
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    kv(ui, col, "账号", &format!("{}/{} 活跃", jint(p, "active_count"), jint(p, "account_count")));
-                    ui.add_space(10.0);
-                    kv(ui, col, "模型", &format!("{} 个", jarr(p, "models").len()));
-                    ui.add_space(10.0);
-                    kv(ui, col, "能力", &format!(
-                        "{}{}{}",
-                        if jbool(p, "supports_browser_oauth") { "浏览器OAuth " } else { "" },
-                        if jbool(p, "supports_device_code") { "设备码 " } else { "" },
-                        if jbool(p, "supports_local_import") { "本地导入" } else { "" }
-                    ));
-                });
-                let accts = jarr(p, "accounts");
-                if !accts.is_empty() {
+                let models = jarr(p, "models");
+                if !models.is_empty() {
                     ui.add_space(4.0);
-                    egui::Grid::new(format!("sub_acc_{i}")).num_columns(3).striped(true).spacing([12.0, 4.0]).show(ui, |ui| {
-                        for a in accts.iter().take(8) {
-                            let label = a.get("label").and_then(|x| x.as_str()).or_else(|| a.get("name").and_then(|x| x.as_str())).unwrap_or("-");
-                            ui.label(RichText::new(trunc(label, 26)).size(12.0).color(col.ink));
-                            ui.label(RichText::new(jstr(a, "id")).size(11.5).color(col.muted));
-                            let active = a.get("active").and_then(|x| x.as_bool()).or_else(|| a.get("enabled").and_then(|x| x.as_bool())).unwrap_or(true);
-                            pill(ui, col, if active { "活跃" } else { "停用" }, if active { col.ok() } else { col.muted });
-                            ui.end_row();
+                    ui.horizontal_wrapped(|ui| {
+                        for m in models.iter().take(8) {
+                            if let Some(ms) = m.as_str() {
+                                ui.label(
+                                    RichText::new(format!(" {ms} "))
+                                        .size(10.8)
+                                        .color(col.info())
+                                        .background_color(pt::a(col.info(), 0.10)),
+                                );
+                            }
+                        }
+                        if models.len() > 8 {
+                            ui.label(RichText::new(format!("+{}", models.len() - 8)).size(10.8).color(col.muted));
                         }
                     });
                 }
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if mloc && ui.button("一键本机导入").clicked() {
+                        ops.push((
+                            format!("/api/subs/{}/import-local", enc(&id)),
+                            Some(json!({})),
+                            String::new(),
+                        ));
+                    }
+                    if mob && ui.button("浏览器 OAuth 登录").clicked() {
+                        logins.push((id.clone(), "browser".to_string()));
+                    }
+                    if mdev && ui.button("Device Code 授权").clicked() {
+                        logins.push((id.clone(), "device".to_string()));
+                    }
+                    if ui.button("手动导入 Token").clicked() {
+                        token_sel = Some((id.clone(), name.clone()));
+                    }
+                    let can_checkin = matches!(
+                        id.as_str(),
+                        "workbuddy" | "workbuddy_intl" | "trae" | "qoder" | "codearts" | "doubao"
+                    );
+                    if can_checkin && jint(p, "account_count") > 0 {
+                        if ui.button("签到 & 领活动").clicked() {
+                            ops.push((
+                                format!("/api/subs/{}/checkin", enc(&id)),
+                                Some(json!({})),
+                                "签到完成".into(),
+                            ));
+                        }
+                    }
+                });
+                let accts = jarr(p, "accounts");
+                if !accts.is_empty() {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    for (ai, a) in accts.iter().enumerate() {
+                        let aid = jstr(a, "id").to_string();
+                        let a_on = jbool(a, "enabled");
+                        let has_ref = jbool(a, "has_refresh");
+                        let relog = jbool(a, "needs_relogin");
+                        let label = a
+                            .get("label")
+                            .and_then(|x| x.as_str())
+                            .or_else(|| a.get("name").and_then(|x| x.as_str()))
+                            .unwrap_or("-")
+                            .to_string();
+                        let armed = self
+                            .sub_confirm
+                            .as_ref()
+                            .map(|(cp, ca)| cp == &id && ca == &aid)
+                            .unwrap_or(false);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(trunc(&label, 30)).size(12.2).strong().color(col.ink));
+                            let tail = jstr(a, "token_tail");
+                            if !tail.is_empty() {
+                                ui.label(RichText::new(format!("…{tail}")).size(10.8).color(col.muted).monospace());
+                            }
+                            if relog {
+                                pill(ui, col, "需重新登录", col.bad());
+                            } else if !a_on {
+                                pill(ui, col, "已停用", col.muted);
+                            } else if has_ref {
+                                pill(ui, col, "自动续期", col.ok());
+                            } else {
+                                pill(ui, col, "静态 Token", col.info());
+                            }
+                            if jint(a, "ok_count") > 0 {
+                                ui.label(RichText::new(format!("成功 {}", jint(a, "ok_count"))).size(11.0).color(col.ok()));
+                            }
+                            if jint(a, "fail_count") > 0 {
+                                ui.label(RichText::new(format!("失败 {}", jint(a, "fail_count"))).size(11.0).color(col.bad()));
+                            }
+                            let exp = jint(a, "expires_at") as u64;
+                            if exp > 1000 {
+                                let nowu = now_secs() as u64;
+                                let rem = exp.saturating_sub(nowu);
+                                let txt = if rem == 0 {
+                                    "已过期".to_string()
+                                } else if rem >= 3600 {
+                                    format!("剩余 {}h{}m", rem / 3600, (rem % 3600) / 60)
+                                } else {
+                                    format!("剩余 {}m", rem / 60)
+                                };
+                                ui.label(RichText::new(txt).size(10.8).color(if rem == 0 { col.bad() } else { col.muted }));
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if armed {
+                                    if ui.button("确认删除").clicked() {
+                                        dels.push((
+                                            format!("/api/subs/{}/accounts/{}", enc(&id), enc(&aid)),
+                                            "账号已删除".into(),
+                                        ));
+                                        self.sub_confirm = None;
+                                    }
+                                    if ui.button("取消").clicked() {
+                                        self.sub_confirm = None;
+                                    }
+                                } else {
+                                    if ui.button("删除").clicked() {
+                                        self.sub_confirm = Some((id.clone(), aid.clone()));
+                                    }
+                                    if ui.button(if a_on { "停用" } else { "启用" }).clicked() {
+                                        ops.push((
+                                            format!("/api/subs/{}/accounts/{}", enc(&id), enc(&aid)),
+                                            Some(json!({"enabled": !a_on})),
+                                            if a_on { "账号已停用".into() } else { "账号已启用".into() },
+                                        ));
+                                    }
+                                    if ui.button("刷新").clicked() {
+                                        ops.push((
+                                            format!("/api/subs/{}/accounts/{}/refresh", enc(&id), enc(&aid)),
+                                            Some(json!({})),
+                                            "令牌已刷新".into(),
+                                        ));
+                                    }
+                                }
+                            });
+                        });
+                        let mut notes: Vec<(String, Color32)> = Vec::new();
+                        if relog {
+                            let r = jstr(a, "relogin_reason");
+                            notes.push((if r.is_empty() { "该账号的刷新凭证已失效，请重新登录或重新导入".to_string() } else { r.to_string() }, col.bad()));
+                        }
+                        let le = jstr(a, "last_error");
+                        if !le.is_empty() {
+                            notes.push((format!("最近错误：{}", trunc(le, 120)), col.bad()));
+                        }
+                        let uid = jstr(a, "user_id");
+                        if !uid.is_empty() {
+                            notes.push((format!("user_id {uid}"), col.muted));
+                        }
+                        let tags: Vec<String> = jarr(a, "tags").iter().filter_map(|t| t.as_str().map(|x| x.to_string())).collect();
+                        if !tags.is_empty() {
+                            notes.push((format!("标签 {}", tags.join(" · ")), col.muted));
+                        }
+                        if !notes.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add_space(2.0);
+                                for (t, c) in notes {
+                                    ui.label(RichText::new(t).size(11.0).color(c));
+                                }
+                            });
+                        }
+                        if ai + 1 < accts.len() {
+                            ui.add_space(2.0);
+                            ui.separator();
+                        }
+                    }
+                    if accts.len() > 0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "共 {} 个账号 · 每 3 分钟自动为到期/临期账号续期（改进了失败标记与需重新登录提示）",
+                                accts.len()
+                            ))
+                            .size(10.8)
+                            .color(col.muted),
+                        );
+                    }
+                }
             });
             ui.add_space(8.0);
+            let _ = i;
+        }
+
+        if let Some(sel) = token_sel {
+            self.sub_token_pkg = Some(sel);
+            self.sub_token = SubTokenForm::default();
+        }
+        for (pid, mode) in logins {
+            let path = format!("/api/subs/{}/login", enc(&pid));
+            self.api.post(&path, Some(json!({"mode": mode})), None, vec!["stats", "series", "view"]);
+        }
+        for (path, toast) in dels {
+            self.api.delete(&path, Some(toast), vec!["stats", "series", "view"]);
+        }
+        if refresh_view {
+            self.fail_at.remove("subscriptions");
+            self.api.get_force("subscriptions", "/api/subs");
+            self.api.get_force("stats", "/api/stats?lite=1");
+        }
+        if open_panel {
+            let _ = crate::open_external(&base_url);
         }
         apply_ops(self, &ops);
     }
 
-    // ---------- 接入客户端 ----------
     fn view_clients(&mut self, ui: &mut Ui, col: &Colors) {
         page_header(ui, col, "接入客户端", "已接入的客户端与调用配额");
         let data = self.cached(self.view.id()).unwrap_or(Value::Null);
@@ -3094,6 +3682,14 @@ impl NativeApp {
         }
         let needle = self.q_market.trim().to_lowercase();
         let mut show_more = false;
+        // §4.438：插件选项编辑器状态（已安装插件每个都有「选项」入口）
+        let opt_pkg_cur = self.opt_pkg.clone();
+        let mut opt_text = self.opt_text.clone();
+        let mut opt_err = self.opt_err.clone();
+        let mut opt_open: Option<(String, String)> = None;
+        let mut opt_close = false;
+        let mut opt_save = false;
+        let mut opt_saved_msg: Option<String> = None;
         card(ui, col, |ui| {
             if data.is_null() {
                 empty_hint(ui, col, true, "暂无数据");
@@ -3110,9 +3706,11 @@ impl NativeApp {
                 for p in list {
                     let pkg = jstr(p, "package").to_string();
                     let on = jbool(p, "enabled");
+                    let kind = jstr(p, "kind").to_string();
+                    let editing = opt_pkg_cur.as_deref() == Some(pkg.as_str());
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(jstr(p, "name")).size(12.8).strong().color(col.ink));
-                        ui.label(RichText::new(format!("{} · v{}", jstr(p, "kind"), jstr(p, "version"))).size(11.4).color(col.muted));
+                        ui.label(RichText::new(format!("{} · v{}", kind, jstr(p, "version"))).size(11.4).color(col.muted));
                         if on {
                             pill(ui, col, "已启用", col.ok());
                         } else {
@@ -3126,13 +3724,90 @@ impl NativeApp {
                                 ops.push(("/api/plugins/market/toggle".into(), Some(json!({"package": pkg, "enabled": !on})), if on { "插件已停用".into() } else { "插件已启用".into() }));
                             }
                             // 只有 kind == "page" 的插件会提供独立页面；其它类型（middleware / tools / agent / provider）不产生界面入口
-                            if on && jstr(p, "kind") == "page" && ui.button("打开页面").clicked() {
+                            if on && kind == "page" && ui.button("打开页面").clicked() {
                                 let url = format!("{}/api/plugins/market/page?package={}", self.base_url, enc(jstr(p, "package")));
                                 let _ = crate::open_external(&url);
+                            }
+                            // §4.438：每个已安装插件都有「选项」配置入口（zcode 的 free_first 等）
+                            if ui.button(if editing { "关闭选项" } else { "选项" }).clicked() {
+                                if editing {
+                                    opt_close = true;
+                                } else {
+                                    let cur = p.get("options").cloned().unwrap_or_else(|| json!({}));
+                                    let txt = serde_json::to_string_pretty(&cur).unwrap_or_else(|_| "{}".into());
+                                    opt_open = Some((pkg.clone(), txt));
+                                }
                             }
                         });
                     });
                     ui.label(RichText::new(trunc(jstr(p, "description"), 140)).size(11.6).color(col.muted));
+                    if editing {
+                        ui.add_space(6.0);
+                        egui::Frame::new()
+                            .fill(pt::mix(col.surface, col.ink, 0.025))
+                            .stroke(Stroke::new(1.0, col.border))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(format!("编辑 {} 的 JSON 选项", jstr(p, "name")))
+                                        .size(12.0)
+                                        .strong()
+                                        .color(col.ink),
+                                );
+                                if kind == "provider" {
+                                    ui.label(
+                                        RichText::new("provider 插件选项随插件加载：例如 zcode 的 free_first 控制是否优先使用免费额度（true = 优先免费额度）")
+                                            .size(11.2)
+                                            .color(col.muted),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new("对应 magpie 中间件的 ctx.options，例如 model-map 的 {\"mapping\": {...}}")
+                                            .size(11.2)
+                                            .color(col.muted),
+                                    );
+                                }
+                                // zcode：给 free_first 一个显式开关，避免手写 JSON
+                                if pkg.contains("zcode") {
+                                    let parsed: Value = serde_json::from_str(if opt_text.trim().is_empty() { "{}" } else { opt_text.trim() }).unwrap_or_else(|_| json!({}));
+                                    let mut ff = parsed.get("free_first").and_then(|v| v.as_bool()).unwrap_or(true);
+                                    if ui.checkbox(&mut ff, RichText::new("优先用免费额度（free_first）").size(12.0).color(col.ink)).changed() {
+                                        let mut m = match serde_json::from_str::<Value>(if opt_text.trim().is_empty() { "{}" } else { opt_text.trim() }) {
+                                            Ok(Value::Object(m)) => m,
+                                            _ => serde_json::Map::new(),
+                                        };
+                                        m.insert("free_first".into(), Value::Bool(ff));
+                                        opt_text = serde_json::to_string_pretty(&Value::Object(m)).unwrap_or_else(|_| "{}".into());
+                                    }
+                                }
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut opt_text)
+                                        .code_editor()
+                                        .font(pt::mono_font(11.5))
+                                        .desired_rows(6)
+                                        .desired_width(f32::INFINITY),
+                                );
+                                if let Some(e) = &opt_err {
+                                    ui.label(RichText::new(e).size(11.4).color(col.bad()));
+                                }
+                                ui.horizontal(|ui| {
+                                    if ui.button("保存选项").clicked() {
+                                        opt_save = true;
+                                    }
+                                    if ui.button("取消").clicked() {
+                                        opt_close = true;
+                                    }
+                                    let defs = p.get("default_options").cloned().unwrap_or(Value::Null);
+                                    if defs.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
+                                        ui.label(RichText::new(format!("默认选项 {}", defs)).size(10.8).color(col.muted));
+                                    }
+                                });
+                            });
+                        ui.add_space(4.0);
+                    }
                     ui.add_space(4.0);
                     ui.separator();
                 }
@@ -3170,7 +3845,7 @@ impl NativeApp {
                                 pill(ui, col, "已安装", col.ok());
                                 if page_ready && ui.button("打开页面").clicked() {
                                     let url = format!("{}/api/plugins/market/page?package={}", self.base_url, enc(jstr(p, "package")));
-                                let _ = crate::open_external(&url);
+                                    let _ = crate::open_external(&url);
                                 }
                             } else if jbool(p, "installable") && ui.button("安装").clicked() {
                                 ops.push(("/api/plugins/market/install".into(), Some(json!({"package": pkg})), format!("已安装 {}", pkg)));
@@ -3194,10 +3869,48 @@ impl NativeApp {
         if show_more {
             self.market_show += 80;
         }
+        // ---------- §4.438 选项编辑器状态落盘 ----------
+        if let Some((pkg, txt)) = opt_open {
+            self.opt_pkg = Some(pkg.clone());
+            opt_text = txt;
+            opt_err = None;
+        }
+        if opt_close {
+            self.opt_pkg = None;
+            self.opt_text.clear();
+            self.opt_err = None;
+        } else {
+            self.opt_text = opt_text.clone();
+            self.opt_err = opt_err.clone();
+        }
+        if opt_save {
+            if let Some(pkg) = self.opt_pkg.clone() {
+                let raw = if opt_text.trim().is_empty() { "{}" } else { opt_text.trim() };
+                match serde_json::from_str::<Value>(raw) {
+                    Ok(v) if v.is_object() => {
+                        self.opt_err = None;
+                        opt_saved_msg = Some(format!("已保存 {} 的选项", pkg));
+                        ops.push((
+                            "/api/plugins/market/options".into(),
+                            Some(json!({"package": pkg, "options": v})),
+                            "已保存插件选项".into(),
+                        ));
+                    }
+                    Ok(_) => {
+                        self.opt_err = Some("插件选项必须是 JSON 对象（{...}）".into());
+                    }
+                    Err(e) => {
+                        self.opt_err = Some(format!("选项不是合法 JSON：{e}"));
+                    }
+                }
+            }
+        }
+        if let Some(m) = opt_saved_msg {
+            self.toast = Some((m, Instant::now()));
+        }
         apply_ops(self, &ops);
     }
 
-    // ---------- 设置与调试 ----------
     fn view_settings(&mut self, ui: &mut Ui, col: &Colors) {
         page_header(ui, col, "设置与调试", "入口配置、主题与系统调试");
         let stats = self.cached("stats").unwrap_or(Value::Null);

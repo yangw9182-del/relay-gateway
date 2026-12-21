@@ -169,28 +169,28 @@ fn tex(
 impl Grads {
     pub fn build(ctx: &egui::Context, col: &Colors) -> Self {
         let dark = col.dark;
-        // Hero：天蓝 / 紫 / 薄荷三团径向光 + 顶部白色高光
+        // Hero 渐变（按目标截图 v0.2.333 拟合）：左上天空蓝 → 右上靛紫 → 底部薄荷绿 + 顶部白色高光
         let hero_base = if dark {
             crgb(col.surface)
         } else {
-            [251.0, 252.0, 253.0]
+            [250.0, 251.0, 252.0]
         };
         let (sa, va, ea, wa, we) = if dark {
-            (0.20, 0.11, 0.075, 0.05, 0.46)
+            (0.26, 0.19, 0.16, 0.10, 0.72)
         } else {
-            (0.13, 0.065, 0.05, 0.42, 0.44)
+            (0.351, 0.266, 0.260, 0.60, 0.98)
         };
         let hero = tex(ctx, "rg_hero", 160, 80, move |x, y| {
             let mut c = hero_base;
             linear_v(&mut c, y, [255.0, 255.0, 255.0], wa, we);
-            radial(&mut c, x, y, 0.5, 1.18, 0.70, 1.20, [16.0, 185.0, 129.0], ea, 0.66);
-            radial(&mut c, x, y, 1.0, 0.0, 0.80, 1.28, [139.0, 92.0, 246.0], va, 0.62);
-            radial(&mut c, x, y, 0.0, -0.08, 0.88, 1.40, [56.0, 189.0, 248.0], sa, 0.58);
+            radial(&mut c, x, y, 0.555, 1.052, 0.319, 1.10, [14.0, 186.0, 141.0], ea, 0.764);
+            radial(&mut c, x, y, 0.855, 0.21, 0.392, 3.48, [123.0, 134.0, 252.0], va, 0.676);
+            radial(&mut c, x, y, 0.158, 0.225, 0.427, 3.10, [57.0, 189.0, 250.0], sa, 0.656);
             c
         });
-        // KPI 五联卡注色（绿 / 蓝 / 紫 / 琥珀）
-        let alphas = [0.165f32, 0.160, 0.132, 0.136, 0.136];
-        let tones = [Tone::Green, Tone::Blue, Tone::Violet, Tone::Rose, Tone::Amber];
+        // KPI 五联卡注色（绿 / 蓝 / 紫 / 绿 / 琥珀）
+        let alphas = [0.30f32, 0.28, 0.26, 0.27, 0.26];
+        let tones = [Tone::Green, Tone::Blue, Tone::Violet, Tone::Green, Tone::Amber];
         let tone_base = if dark {
             crgb(col.elevated)
         } else {
@@ -203,8 +203,8 @@ impl Grads {
             let nm = format!("rg_tone_{}", i);
             tex(ctx, &nm, 96, 48, move |x, y| {
                 let mut c = tone_base;
-                linear_v(&mut c, y, [255.0, 255.0, 255.0], w0, 0.40);
-                radial(&mut c, x, y, -0.10, -0.22, 2.50, 3.20, rgb, a0, 1.0);
+                linear_v(&mut c, y, [255.0, 255.0, 255.0], w0, 0.46);
+                radial(&mut c, x, y, -0.06, -0.10, 1.90, 2.30, rgb, a0, 1.0);
                 c
             })
         });

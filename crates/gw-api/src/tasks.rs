@@ -227,9 +227,12 @@ fn spawn_proxy(ctx: Ctx) {
         refresh_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut verify_tick = tokio::time::interval(Duration::from_secs(10 * 60));
         verify_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut flush_tick = tokio::time::interval(Duration::from_secs(60));
+        flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // 两个 interval 第一次都会立刻返回，这里先消费掉一个，让首轮从 30/10 分钟后开始
         refresh_tick.tick().await;
         verify_tick.tick().await;
+        flush_tick.tick().await;
 
         loop {
             tokio::select! {
@@ -238,6 +241,11 @@ fn spawn_proxy(ctx: Ctx) {
                     match ctx.pool.refresh(&client).await {
                         Ok(n) => tracing::info!(count = n, "代理池已刷新"),
                         Err(e) => tracing::warn!(error = %e, "代理池刷新失败"),
+                    }
+                }
+                _ = flush_tick.tick() => {
+                    if let Err(e) = ctx.pool.flush_pending().await {
+                        tracing::warn!(error = %e, "代理池脏条目落库失败");
                     }
                 }
                 _ = verify_tick.tick() => {

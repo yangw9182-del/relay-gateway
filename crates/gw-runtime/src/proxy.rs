@@ -6,7 +6,7 @@
 //! - **打标**：按出口 IP 归属判断 cn / foreign（免费源里国内代理是少数，得单独捞）
 //! - **淘汰**：连续失败 5 次长拉黑 6 小时，避免每次选到死代理白等 10 秒
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -124,7 +124,13 @@ impl ProxyEntry {
 
 /// 代理池。数据落 SQLite，索引常驻内存。
 pub struct ProxyPool {
+    #[allow(dead_code)]
     db_path: PathBuf,
+    /// 持久连接（WAL），所有写都只在 dirty 集合上做增量 upsert，
+    /// 不再每次把 22 万条整表重写一遍（那会把 tokio worker 卡死数分钟）。
+    db: Mutex<Connection>,
+    /// 内存里被改过、还没落库的 url
+    dirty: Mutex<HashSet<String>>,
     entries: RwLock<HashMap<String, ProxyEntry>>,
     /// 账号名 → (代理 url, 绑定截止)
     binds: Mutex<HashMap<String, (String, u64)>>,
@@ -141,6 +147,9 @@ impl ProxyPool {
             let _ = std::fs::create_dir_all(dir);
         }
         let conn = Connection::open(&db_path)?;
+        let _ = conn.busy_timeout(Duration::from_secs(5));
+        let _ = conn.pragma_update(None, "journal_mode", "WAL");
+        let _ = conn.pragma_update(None, "synchronous", "NORMAL");
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS proxies (
@@ -201,6 +210,8 @@ impl ProxyPool {
         }
         Ok(Self {
             db_path,
+            db: Mutex::new(conn),
+            dirty: Mutex::new(HashSet::new()),
             entries: RwLock::new(entries),
             binds: Mutex::new(HashMap::new()),
             scope: RwLock::new("cn".to_string()),
@@ -356,7 +367,11 @@ impl ProxyPool {
         let now = now_secs();
         {
             let mut g = self.entries.write();
+            let mut d = self.dirty.lock();
             for (url, (scheme, host, source, port, hint)) in seen {
+                if !g.contains_key(&url) {
+                    d.insert(url.clone());
+                }
                 g.entry(url.clone()).or_insert(ProxyEntry {
                     url,
                     scheme,
@@ -374,12 +389,57 @@ impl ProxyPool {
             }
         }
         self.last_refresh.store(now, Ordering::Relaxed);
-        self.persist_seen(&health)?;
+        let h = health;
+        let res = tokio::task::block_in_place(|| self.flush_dirty(&h));
+        res?;
         Ok(fetched)
     }
 
+    /// 定时把脏条目落库（在阻塞线程池里执行，绝不占用 tokio worker）。
+    pub async fn flush_pending(&self) -> anyhow::Result<()> {
+        tokio::task::block_in_place(|| self.flush_dirty(&[]))
+    }
+
+    /// 标记某条代理已变更，等待下次 flush_dirty 落库。
+    fn touch(&self, url: &str) {
+        self.dirty.lock().insert(url.to_string());
+    }
+
+    /// 只把 health 行与 dirty 集合里的代理 upsert 进库（小事务、毫秒级）。
+    fn flush_dirty(&self, health: &[(String, usize, String)]) -> anyhow::Result<()> {
+        let urls: Vec<String> = {
+            let mut d = self.dirty.lock();
+            if d.is_empty() && health.is_empty() {
+                return Ok(());
+            }
+            d.drain().collect()
+        };
+        let rows: Vec<ProxyEntry> = {
+            let g = self.entries.read();
+            urls.iter().filter_map(|u| g.get(u).cloned()).collect()
+        };
+        let conn = self.db.lock();
+        let now = now_secs();
+        let tx = conn.unchecked_transaction()?;
+        for (src, n, err) in health {
+            tx.execute(
+                "INSERT INTO source_health(source,last_ok_ts,last_count,last_error) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(source) DO UPDATE SET last_ok_ts=excluded.last_ok_ts,last_count=excluded.last_count,last_error=excluded.last_error",
+                params![src, now as i64, *n as i64, err],
+            )?;
+        }
+        {
+            let mut stmt = tx.prepare(UPSERT_PROXY_SQL)?;
+            for e in &rows {
+                upsert_proxy_row(&mut stmt, e)?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     fn persist_seen(&self, health: &[(String, usize, String)]) -> anyhow::Result<()> {
-        let conn = Connection::open(&self.db_path)?;
+        let conn = self.db.lock();
         let now = now_secs();
         let tx = conn.unchecked_transaction()?;
         for (src, n, err) in health {
@@ -391,31 +451,13 @@ impl ProxyPool {
         }
         {
             let g = self.entries.read();
-            let mut stmt = tx.prepare(
-                "INSERT INTO proxies(url,scheme,host,port,region,latency_ms,ok,fail_streak,bad_until,last_ok_ts,source,country)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
-                 ON CONFLICT(url) DO UPDATE SET region=excluded.region, latency_ms=excluded.latency_ms,
-                   ok=excluded.ok, fail_streak=excluded.fail_streak, bad_until=excluded.bad_until,
-                   last_ok_ts=excluded.last_ok_ts, country=excluded.country",
-            )?;
+            let mut stmt = tx.prepare(UPSERT_PROXY_SQL)?;
             for e in g.values() {
-                stmt.execute(params![
-                    e.url,
-                    e.scheme,
-                    e.host,
-                    e.port as i64,
-                    e.region,
-                    e.latency_ms as i64,
-                    e.ok as i64,
-                    e.fail_streak as i64,
-                    e.bad_until as i64,
-                    e.last_ok_ts as i64,
-                    e.source,
-                    e.country
-                ])?;
+                upsert_proxy_row(&mut stmt, e)?;
             }
         }
         tx.commit()?;
+        self.dirty.lock().clear();
         Ok(())
     }
 
@@ -524,6 +566,8 @@ impl ProxyPool {
             if let Some(r) = region {
                 e.region = r.to_string();
             }
+            drop(g);
+            self.touch(url);
         }
     }
 
@@ -533,6 +577,8 @@ impl ProxyPool {
         if let Some(e) = g.get_mut(url) {
             e.fail_streak += 1;
             e.bad_until = now + if e.fail_streak >= 5 { 6 * 3600 } else { 180 };
+            drop(g);
+            self.touch(url);
         }
     }
 
@@ -556,20 +602,26 @@ impl ProxyPool {
     /// 但有些出口是"能连、能出字、就是回的内容不对"，只有人眼看得出来。
     pub fn blacklist(&self, url: &str, hours: u64) -> bool {
         let now = now_secs();
-        let mut g = self.entries.write();
-        match g.get_mut(url) {
-            None => false,
-            Some(e) => {
-                if hours == 0 {
-                    e.bad_until = 0;
-                    e.fail_streak = 0;
-                } else {
-                    e.bad_until = now + hours * 3600;
-                    e.fail_streak = e.fail_streak.max(5);
+        let hit = {
+            let mut g = self.entries.write();
+            match g.get_mut(url) {
+                None => false,
+                Some(e) => {
+                    if hours == 0 {
+                        e.bad_until = 0;
+                        e.fail_streak = 0;
+                    } else {
+                        e.bad_until = now + hours * 3600;
+                        e.fail_streak = e.fail_streak.max(5);
+                    }
+                    true
                 }
-                true
             }
+        };
+        if hit {
+            self.touch(url);
         }
+        hit
     }
 
     /// 全池测速：并发验证，只保留能真出字的。
@@ -641,7 +693,7 @@ impl ProxyPool {
         }
         let _ = bad;
         self.last_verify.store(now_secs(), Ordering::Relaxed);
-        let _ = self.persist_seen(&[]);
+        let _ = tokio::task::block_in_place(|| self.flush_dirty(&[]));
         good
     }
 
@@ -655,6 +707,8 @@ impl ProxyPool {
             if !region.is_empty() {
                 e.region = region.to_string();
             }
+            drop(g);
+            self.touch(url);
         }
     }
 
@@ -754,6 +808,31 @@ impl ProxyPool {
         }
         Ok(n)
     }
+}
+
+const UPSERT_PROXY_SQL: &str =
+    "INSERT INTO proxies(url,scheme,host,port,region,latency_ms,ok,fail_streak,bad_until,last_ok_ts,source,country)
+     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+     ON CONFLICT(url) DO UPDATE SET region=excluded.region, latency_ms=excluded.latency_ms,
+       ok=excluded.ok, fail_streak=excluded.fail_streak, bad_until=excluded.bad_until,
+       last_ok_ts=excluded.last_ok_ts, country=excluded.country";
+
+fn upsert_proxy_row(stmt: &mut rusqlite::Statement<'_>, e: &ProxyEntry) -> anyhow::Result<()> {
+    stmt.execute(params![
+        e.url,
+        e.scheme,
+        e.host,
+        e.port as i64,
+        e.region,
+        e.latency_ms as i64,
+        e.ok as i64,
+        e.fail_streak as i64,
+        e.bad_until as i64,
+        e.last_ok_ts as i64,
+        e.source,
+        e.country
+    ])?;
+    Ok(())
 }
 
 /// 轻量 GET：只要拿到 2xx 就算这个代理活着。
