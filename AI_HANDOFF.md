@@ -60118,7 +60118,10 @@ v0.2.337 发布后截图验收发现三处细节缺陷：
 
 #### 4.441.4 发布与验收
 
-（待 CI 完成后回填）
+- **提交与 CI**：REST 推送 11 个文件 → MAIN `f6626bde7aa993e8135a3f6f46ae227f362bf5c5`；tag `v0.2.338`（tag 对象 `b5a5da4b00c01d3f3ce26c830de6be8280dba1e7`）；tag 触发 CI run `50925608499` **SUCCESS**（main 同时触发 `50925536911`），Release 附件 `RelayGateway-v0.2.338-Setup.exe`（14,167,524 B）与 `relay-gateway-v0.2.338-windows-x64.zip`（33,084,305 B）。
+- **安装与运行**：覆盖安装前把 `ui_prefs.json` 重置为默认 `{"theme":"porcelain","view":"overview"}`，`--port 8790` 启动 pid 16520，`/api/health` 返回 `{"ok":true,"engine":"rust","version":"0.2.338",...}`。
+- **界面核对（截图 `v338_overview.png` / `v338_fx.png` / `v338_scrolled.png`）**：健康度环形落在上半区（56% 活站率），图例三行（通配兜底 已启用 / 代理作用域 cn / 签到异常 3 站）完整可见，分隔线与「活跃代理地区 Top 5」+「管理出口 →」不再被环遮挡；动效面板提示「全局开关 · 卡片右上角的动效按钮可逐块微调」无方块字，16 项默认动效开关正常；「最近调用」底部「只看失败」复选框在左下、「全部流水 →」链接在右下，互不重叠；滚动到底部核对其余模块（客户端接入 / 签到概览 / 模型热度 / 失败诊断 / 常用运维 / 免费模型 / 成本估算）正常。
+- **交互与性能**：预设切换（极简视图 2 块 → 全部模块 14 块）生效并写入 `ui_prefs.json`（含 `dash` + `motion`），最终恢复 `full` 默认布局；空闲 6 秒 CPU 增量 0（连续两次采样均 0.000），总览页无空转重绘；`verify_0331.py` 全部通过（最终 installed_count=10 / pages_enabled=1 / 插件桥与 MCP 检查 OK）；`rust_gateway.log` 无 panic/ERROR（仅历史 hyper WARN）。
 
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
