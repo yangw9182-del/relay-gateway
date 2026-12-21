@@ -97,6 +97,9 @@ pub struct Grads {
     pub active: TextureHandle,
     pub tele: TextureHandle,
     pub band: TextureHandle,
+    pub kpi_band: TextureHandle,
+    pub kpi_pill: TextureHandle,
+    pub pct_pill: TextureHandle,
     pub canvas: TextureHandle,
 }
 
@@ -176,7 +179,7 @@ impl Grads {
             [250.0, 251.0, 252.0]
         };
         let (sa, va, ea, wa, we) = if dark {
-            (0.26, 0.19, 0.16, 0.10, 0.72)
+            (0.22, 0.17, 0.16, 0.10, 0.72)
         } else {
             (0.351, 0.266, 0.260, 0.60, 0.98)
         };
@@ -184,29 +187,46 @@ impl Grads {
             let mut c = hero_base;
             linear_v(&mut c, y, [255.0, 255.0, 255.0], wa, we);
             radial(&mut c, x, y, 0.555, 1.052, 0.319, 1.10, [14.0, 186.0, 141.0], ea, 0.764);
-            radial(&mut c, x, y, 0.855, 0.21, 0.392, 3.48, [123.0, 134.0, 252.0], va, 0.676);
             radial(&mut c, x, y, 0.158, 0.225, 0.427, 3.10, [57.0, 189.0, 250.0], sa, 0.656);
+            radial(&mut c, x, y, 0.855, 0.21, 0.392, 3.48, [123.0, 134.0, 252.0], va, 0.676);
             c
         });
-        // KPI 五联卡注色（绿 / 蓝 / 紫 / 绿 / 琥珀）
-        let alphas = [0.30f32, 0.28, 0.26, 0.27, 0.26];
+        // KPI 五联卡注色（绿 / 蓝 / 紫 / 绿 / 琥珀），按目标截图逐卡拟合
         let tones = [Tone::Green, Tone::Blue, Tone::Violet, Tone::Green, Tone::Amber];
-        let tone_base = if dark {
-            crgb(col.elevated)
-        } else {
-            [251.0, 252.0, 253.0]
-        };
+        let tone_alphas = [0.202f32, 0.158, 0.131, 0.165, 0.137];
+        let tone_base = if dark { crgb(col.elevated) } else { [254.12, 254.12, 254.12] };
         let tone = std::array::from_fn(|i| {
             let rgb = crgb(tones[i].c500());
-            let a0 = if dark { alphas[i] * 0.55 } else { alphas[i] };
-            let w0 = if dark { 0.06 } else { 0.42 };
             let nm = format!("rg_tone_{}", i);
-            tex(ctx, &nm, 96, 48, move |x, y| {
-                let mut c = tone_base;
-                linear_v(&mut c, y, [255.0, 255.0, 255.0], w0, 0.46);
-                radial(&mut c, x, y, -0.06, -0.10, 1.90, 2.30, rgb, a0, 1.0);
-                c
-            })
+            if dark {
+                let a0 = tone_alphas[i] * 0.55;
+                let base = crgb(col.elevated);
+                tex(ctx, &nm, 96, 48, move |x, y| {
+                    let mut c = base;
+                    linear_v(&mut c, y, [255.0, 255.0, 255.0], 0.06, 0.46);
+                    radial(&mut c, x, y, -0.06, -0.10, 1.90, 2.30, rgb, a0, 1.0);
+                    c
+                })
+            } else if i == 0 {
+                // 卡 0（绿）：独立的左上绿色径向 + 右上蓝紫高光
+                let base = [253.793, 253.793, 253.793];
+                tex(ctx, &nm, 96, 48, move |x, y| {
+                    let mut c = base;
+                    linear_v(&mut c, y, [255.0, 255.0, 255.0], 1.0, 1.29);
+                    radial(&mut c, x, y, -0.219, -0.283, 2.326, 6.634, rgb, 0.202, 0.817);
+                    radial(&mut c, x, y, 0.814, 0.212, 0.35, 0.66, [105.6, 105.0, 255.0], 0.269, 0.753);
+                    c
+                })
+            } else {
+                // 卡 1..4：共享形状（左上角柔和色晕，向底部淡出）
+                let a0 = tone_alphas[i];
+                tex(ctx, &nm, 96, 48, move |x, y| {
+                    let mut c = tone_base;
+                    linear_v(&mut c, y, [255.0, 255.0, 255.0], 1.0, 1.188);
+                    radial(&mut c, x, y, -0.40, -0.351, 4.355, 2.337, rgb, a0, 1.056);
+                    c
+                })
+            }
         });
         // 地域条：sky → indigo
         let (r0, r1) = (crgb(sky500()), crgb(indigo500()));
@@ -254,7 +274,7 @@ impl Grads {
         // 侧栏遥测卡：accent 由上向下淡出
         let tele_base = if dark { crgb(col.elevated) } else { [249.0, 251.0, 253.0] };
         let acc = crgb(col.accent);
-        let (ta, tm) = if dark { (0.16f32, 0.04f32) } else { (0.10f32, 0.02f32) };
+        let (ta, tm) = if dark { (0.16f32, 0.04f32) } else { (0.16f32, 0.02f32) };
         let tele = tex(ctx, "rg_tele", 8, 64, move |_, y| {
             let mut c = tele_base;
             let al = if y < 0.42 {
@@ -282,6 +302,65 @@ impl Grads {
                     top[0] + (bot[0] - top[0]) * y,
                     top[1] + (bot[1] - top[1]) * y,
                     top[2] + (bot[2] - top[2]) * y,
+                ]
+            })
+        };
+        // KPI 表头天蓝渐隐带（目标：#d7e9f2 → #fafcfd，上缘略深）
+        let kpi_band = if dark {
+            let base = crgb(col.surface);
+            let acc = crgb(col.accent);
+            tex(ctx, "rg_kpi_band", 8, 64, move |_, y| {
+                let mut c = base;
+                over(&mut c, acc, 0.14 * (1.0 - y));
+                c
+            })
+        } else {
+            let top = [213.0, 232.0, 242.0];
+            let bot = [250.0, 252.0, 253.0];
+            tex(ctx, "rg_kpi_band", 8, 64, move |_, y| {
+                let t = (y / 0.86).min(1.0);
+                [
+                    top[0] + (bot[0] - top[0]) * t,
+                    top[1] + (bot[1] - top[1]) * t,
+                    top[2] + (bot[2] - top[2]) * t,
+                ]
+            })
+        };
+        // KPI 表头图标胶囊底色（#e7f0f6 → #f4f7fa 纵向渐变）
+        let kpi_pill = if dark {
+            tex(ctx, "rg_kpi_pill", 8, 16, move |_, y| {
+                let mut c = crgb(col.elevated);
+                over(&mut c, crgb(sky500()), 0.10 - 0.05 * y);
+                c
+            })
+        } else {
+            tex(ctx, "rg_kpi_pill", 8, 16, move |_, y| {
+                let t0 = [231.0, 240.0, 246.0];
+                let t1 = [244.0, 247.0, 250.0];
+                [
+                    t0[0] + (t1[0] - t0[0]) * y,
+                    t0[1] + (t1[1] - t0[1]) * y,
+                    t0[2] + (t1[2] - t0[2]) * y,
+                ]
+            })
+        };
+        // 右卡百分比胶囊底色（琥珀淡染：#eedcc2 顶缘 → #f9eedb 主体）
+        let pct_pill = if dark {
+            tex(ctx, "rg_pct_pill", 8, 16, move |_, y| {
+                let mut c = crgb(col.elevated);
+                over(&mut c, crgb(Tone::Amber.c500()), 0.22 - 0.04 * y);
+                c
+            })
+        } else {
+            tex(ctx, "rg_pct_pill", 8, 16, move |_, y| {
+                let edge = [233.0, 213.0, 185.0];
+                let body = [249.0, 238.0, 219.0];
+                // 顶部约 28% 为较深的暖色边带，随后快速过渡到浅色主体（目标 y715..721 深、y722 起浅）
+                let t = ((y - 0.26) / 0.08).clamp(0.0, 1.0);
+                [
+                    edge[0] + (body[0] - edge[0]) * t,
+                    edge[1] + (body[1] - edge[1]) * t,
+                    edge[2] + (body[2] - edge[2]) * t,
                 ]
             })
         };
@@ -323,6 +402,9 @@ impl Grads {
             active,
             tele,
             band,
+            kpi_band,
+            kpi_pill,
+            pct_pill,
             canvas,
         }
     }
@@ -491,6 +573,7 @@ pub enum Icon {
     Zap,
     Gauge,
     Grid,
+    Rows,
     BarChart,
     PieChart,
     LineChart,
@@ -553,10 +636,10 @@ pub fn icon(p: &Painter, rect: Rect, kind: Icon, color: Color32, sw: f32) {
             i.poly(&[(0.04, 0.54), (0.28, 0.54), (0.40, 0.18), (0.60, 0.84), (0.73, 0.46), (0.96, 0.46)], false);
         }
         Icon::Dashboard => {
-            i.rect(0.10, 0.10, 0.44, 0.44, 2);
-            i.rect(0.56, 0.10, 0.90, 0.44, 2);
-            i.rect(0.10, 0.56, 0.44, 0.90, 2);
-            i.rect(0.56, 0.56, 0.90, 0.90, 2);
+            // 布局网格：外圆角框 + 偏左通高竖线 + 偏上通宽横线（上排左格窄、下排左列窄）
+            i.rect(0.09, 0.11, 0.91, 0.89, 2);
+            i.ln(0.36, 0.11, 0.36, 0.89);
+            i.ln(0.09, 0.34, 0.91, 0.34);
         }
         Icon::Server => {
             i.rect(0.10, 0.12, 0.90, 0.46, 2);
@@ -718,19 +801,32 @@ pub fn icon(p: &Painter, rect: Rect, kind: Icon, color: Color32, sw: f32) {
             i.rect(0.10, 0.56, 0.44, 0.90, 2);
             i.rect(0.56, 0.56, 0.90, 0.90, 2);
         }
+        Icon::Rows => {
+            // 三行堆叠（无圆点）：外框 + 两条通宽横线（右卡/图标胶囊首项）
+            i.rect(0.10, 0.11, 0.90, 0.89, 2);
+            i.ln(0.10, 0.37, 0.90, 0.37);
+            i.ln(0.10, 0.61, 0.90, 0.61);
+        }
         Icon::BarChart => {
-            i.ln(0.14, 0.88, 0.14, 0.44);
-            i.ln(0.50, 0.88, 0.50, 0.14);
-            i.ln(0.86, 0.88, 0.86, 0.56);
+            // L 形坐标轴 + 三根竖柱（短 / 高 / 中）
+            i.ln(0.15, 0.10, 0.15, 0.87);
+            i.ln(0.15, 0.87, 0.92, 0.87);
+            i.ln(0.375, 0.55, 0.375, 0.87);
+            i.ln(0.58, 0.22, 0.58, 0.87);
+            i.ln(0.81, 0.34, 0.81, 0.87);
         }
         Icon::PieChart => {
-            i.circle(0.5, 0.5, 0.38);
-            i.ln(0.50, 0.50, 0.50, 0.14);
-            i.ln(0.50, 0.50, 0.84, 0.62);
+            // 圆环在右上留缺口 + 右上 1/4 扇形切片（圆心 (0.50,0.50)，半径 0.40）
+            i.arc(0.50, 0.50, 0.40, 15.0, 255.0);
+            i.ln(0.50, 0.50, 0.50, 0.10);
+            i.ln(0.50, 0.50, 0.90, 0.50);
+            i.arc(0.50, 0.50, 0.40, -90.0, 0.0);
         }
         Icon::LineChart => {
-            i.poly(&[(0.10, 0.80), (0.38, 0.46), (0.58, 0.62), (0.88, 0.20)], false);
-            i.ln(0.10, 0.90, 0.90, 0.90);
+            // L 形坐标轴 + 上部锯齿折线
+            i.ln(0.14, 0.10, 0.14, 0.87);
+            i.ln(0.14, 0.87, 0.90, 0.87);
+            i.poly(&[(0.24, 0.58), (0.37, 0.42), (0.50, 0.55), (0.63, 0.40), (0.80, 0.56)], false);
         }
     }
 }
