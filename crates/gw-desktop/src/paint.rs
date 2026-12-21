@@ -91,7 +91,7 @@ pub fn primary_fg(col: &Colors) -> Color32 {
 
 pub struct Grads {
     pub hero: TextureHandle,
-    pub tone: [TextureHandle; 4],
+    pub tone: [TextureHandle; 5],
     pub region: TextureHandle,
     pub logo: TextureHandle,
     pub active: TextureHandle,
@@ -189,14 +189,15 @@ impl Grads {
             c
         });
         // KPI 五联卡注色（绿 / 蓝 / 紫 / 琥珀）
-        let alphas = [0.165f32, 0.160, 0.132, 0.136];
+        let alphas = [0.165f32, 0.160, 0.132, 0.136, 0.136];
+        let tones = [Tone::Green, Tone::Blue, Tone::Violet, Tone::Rose, Tone::Amber];
         let tone_base = if dark {
             crgb(col.elevated)
         } else {
             [251.0, 252.0, 253.0]
         };
         let tone = std::array::from_fn(|i| {
-            let rgb = crgb(Tone::ALL[i].c500());
+            let rgb = crgb(tones[i].c500());
             let a0 = if dark { alphas[i] * 0.55 } else { alphas[i] };
             let w0 = if dark { 0.06 } else { 0.42 };
             let nm = format!("rg_tone_{}", i);
