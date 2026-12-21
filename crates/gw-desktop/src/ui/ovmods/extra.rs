@@ -1,0 +1,563 @@
+//! 总览积木内容（续）：分级 / 热门 / 调用 / 签到 / 模型热度 / 失败诊断 / 免费模型 / 成本。
+
+use super::super::ov::{fit_text, tone_ink, OvData, OvOut};
+use super::super::ovcharts as ch;
+use super::*;
+use crate::paint::{fmt_compact, fmt_hm, fmt_int};
+
+/// 卡片内标题 + 模式切换（可点）；返回 (标题行底部 y, 当前模式)。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn head(
+    app: &mut NativeApp,
+    ui: &mut Ui,
+    col: &Colors,
+    p: &Painter,
+    r: Rect,
+    key: &str,
+    title: &str,
+    sub: &str,
+    modes: &[&str],
+    mode: &str,
+    out: &mut OvOut,
+) -> f32 {
+    let dark = col.dark;
+    pt::tl(p, title, r.min.x + 2.0, r.min.y + 11.0, 13.0, true, col.ink);
+    let tw = pt::tw(p, title, &pt::bold_font(13.0));
+    let sf = pt::ui_font(11.0);
+    let mut mx = r.max.x - 2.0;
+    for m in modes.iter().rev() {
+        let active = mode == *m;
+        let label = dash::mode_label(m);
+        let f = pt::ui_font(10.5);
+        let w = pt::tw(p, label, &f) + 12.0;
+        if mx - w < r.min.x + tw + 20.0 {
+            break;
+        }
+        let mr = Rect::from_min_size(Pos2::new(mx - w, r.min.y + 2.0), Vec2::new(w, 19.0));
+        mx -= w + 2.0;
+        let resp = ui.interact(mr, egui::Id::new(("ovm", key, "mode", *m)), Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if active {
+            pt::boxed(p, mr, 6, pt::a(pt::sky500(), if dark { 0.24 } else { 0.13 }), Stroke::new(1.0, pt::a(pt::sky400(), 0.55)));
+        } else if resp.hovered() {
+            pt::boxed(p, mr, 6, col.soft(60), Stroke::NONE);
+        }
+        p.text(mr.center(), Align2::CENTER_CENTER, label, f, if active { if dark { pt::sky400() } else { pt::sky700() } } else { col.muted });
+        if resp.clicked() {
+            if let Some(inst) = app.dash.inst.iter_mut().find(|i| i.key == key) {
+                inst.mode = m.to_string();
+                out.dirty = true;
+            }
+        }
+    }
+    let sub_max = mx - (r.min.x + tw + 14.0);
+    if sub_max > 48.0 && !sub.is_empty() {
+        let ts = fit_text(p, sub, sub_max, &sf);
+        p.text(Pos2::new(r.min.x + 14.0 + tw, r.min.y + 11.0), Align2::LEFT_CENTER, ts, sf, col.muted);
+    }
+    r.min.y + 26.0
+}
+
+fn link(ui: &mut Ui, col: &Colors, p: &Painter, r: Rect, id: egui::Id, label: &str) -> bool {
+    let f = pt::ui_font(10.5);
+    let w = pt::tw(p, label, &f);
+    let lr = Rect::from_min_size(Pos2::new(r.max.x - w - 4.0, r.max.y - 18.0), Vec2::new(w + 4.0, 16.0));
+    let resp = ui.interact(lr, id, Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    p.text(lr.center(), Align2::CENTER_CENTER, label, f, if resp.hovered() { col.ink } else { pt::sky600() });
+    resp.clicked()
+}
+
+fn mode_chart(p: &Painter, col: &Colors, mode: &str, body: Rect, rows: &[ch::Row], center_main: &str, center_sub: &str) {
+    match mode {
+        "column" => {
+            ch::vbar(p, body, rows, col);
+        }
+        "donut" => {
+            let segs: Vec<(f64, Color32)> = rows.iter().map(|r| (r.value, r.color)).collect();
+            let c = Pos2::new(body.center().x, body.center().y);
+            let rad = (body.width().min(body.height()) * 0.34).clamp(20.0, 56.0);
+            ch::donut(p, c, rad, 9.0, &segs, center_main, center_sub, col);
+            // 图例（左上）
+            let f = pt::ui_font(10.5);
+            let mut y = body.min.y + 8.0;
+            for r in rows.iter().take(5) {
+                if y + 10.0 > body.max.y {
+                    break;
+                }
+                p.circle_filled(Pos2::new(c.x + rad + 18.0, y), 3.0, r.color);
+                let label = fit_text(p, &r.label, (body.max.x - (c.x + rad + 26.0)).max(10.0), &f);
+                p.text(Pos2::new(c.x + rad + 26.0, y), Align2::LEFT_CENTER, label, f.clone(), col.muted);
+                y += 17.0;
+            }
+        }
+        "line" => {
+            let pts: Vec<f64> = rows.iter().map(|r| r.value).collect();
+            ch::line_chart(p, body, &pts, rows.first().map(|r| r.color).unwrap_or(col.accent), Some(pt::a(col.accent, 0.10)), col, true);
+        }
+        "detail" => {
+            let f = pt::ui_font(11.0);
+            let fh = pt::bold_font(11.0);
+            let mut yy = body.min.y + 4.0;
+            p.text(Pos2::new(body.min.x + 4.0, yy), Align2::LEFT_CENTER, "#", fh.clone(), col.muted);
+            p.text(Pos2::new(body.min.x + 26.0, yy), Align2::LEFT_CENTER, "名称", fh.clone(), col.muted);
+            p.text(Pos2::new(body.max.x - 4.0, yy), Align2::RIGHT_CENTER, "数值", fh.clone(), col.muted);
+            yy += 9.0;
+            p.hline(body.x_range(), yy, Stroke::new(1.0, pt::a(col.border, 0.7)));
+            yy += 10.0;
+            for (i, r) in rows.iter().enumerate() {
+                if yy + 4.0 > body.max.y {
+                    break;
+                }
+                p.text(Pos2::new(body.min.x + 4.0, yy), Align2::LEFT_CENTER, format!("{}", i + 1), f.clone(), col.muted);
+                p.circle_filled(Pos2::new(body.min.x + 28.0, yy), 3.0, r.color);
+                let nm = fit_text(p, &r.label, body.width() - 120.0, &f);
+                p.text(Pos2::new(body.min.x + 36.0, yy), Align2::LEFT_CENTER, nm, f.clone(), col.ink);
+                p.text(Pos2::new(body.max.x - 4.0, yy), Align2::RIGHT_CENTER, &r.text, f.clone(), tone_ink(col, Tone::Blue));
+                yy += 19.0;
+            }
+        }
+        _ => {
+            ch::hbar(p, body, rows, col, 24.0);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 站点分级与活号分布（tiers）
+
+#[allow(clippy::too_many_arguments)]
+fn tiers(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvOut, key: &str, mode: &str, r: Rect, p: &Painter) {
+    let mut buckets: [(&str, f64, f64); 5] = [("fast 极速", 0.0, 0.0), ("normal 正常", 0.0, 0.0), ("slow 慢速", 0.0, 0.0), ("未分级", 0.0, 0.0), ("其他", 0.0, 0.0)];
+    for g in &d.groups {
+        let t = jstr(g, "tier").to_ascii_lowercase();
+        let idx = match t.as_str() {
+            "fast" => 0,
+            "normal" => 1,
+            "slow" => 2,
+            "" => 3,
+            _ => 4,
+        };
+        buckets[idx].1 += 1.0;
+        buckets[idx].2 += jf(g, "alive");
+    }
+    let show_alive = true;
+    let total_sites: f64 = buckets.iter().map(|b| b.1).sum();
+    let total_alive: f64 = buckets.iter().map(|b| b.2).sum();
+    let sub = if d.groups.is_empty() { "正在采样站点…".to_string() } else { format!("已采样 {} 个启用站点 · 活号合计 {}", fmt_int(d.groups.len() as i64), fmt_int(total_alive as i64)) };
+    let body_top = head(app, ui, col, p, r, key, "站点分级与活号分布", &sub, &["column", "bar", "donut", "detail"], mode, out);
+    let body = Rect::from_min_max(Pos2::new(body_top + 2.0 - 2.0, body_top + 2.0), Pos2::new(r.max.x - 2.0, r.max.y - (if r.height() > 120.0 { 20.0 } else { 2.0 })));
+    if body.height() < 24.0 {
+        return;
+    }
+    if d.groups.is_empty() {
+        ch::empty_state(p, body, col, "正在采样站点…");
+        return;
+    }
+    let rows: Vec<ch::Row> = buckets
+        .iter()
+        .filter(|b| b.1 > 0.0)
+        .enumerate()
+        .map(|(i, b)| {
+            let v = if show_alive { b.2 } else { b.1 };
+            let txt = if mode == "detail" { format!("{} 站 · {} 活号", fmt_int(b.1 as i64), fmt_int(b.2 as i64)) } else { format!("{} 站 · {} 活", fmt_int(b.1 as i64), fmt_int(b.2 as i64)) };
+            let _ = i;
+            ch::Row::new(b.0, v, txt, ch::hue(idx_of(b.0)), )
+        })
+        .collect();
+    let _ = total_sites;
+    let main = fmt_int(total_alive as i64);
+    mode_chart(p, col, mode, body, &rows, &main, "活号");
+    if link(ui, col, p, r, egui::Id::new(("ovm", key, "lnk")), "查看站点 →") {
+        out.go_view = Some(View::Groups);
+    }
+}
+
+fn idx_of(name: &str) -> usize {
+    match name.chars().next() {
+        Some('f') => 0,
+        Some('n') => 1,
+        Some('s') => 2,
+        Some('未') => 3,
+        _ => 4,
+    }
+}
+
+// ---------------------------------------------------------------- 热门调度模型（hot）
+
+#[allow(clippy::too_many_arguments)]
+fn hot(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvOut, key: &str, mode: &str, r: Rect, p: &Painter) {
+    let routes = jarr(&d.stats, "routes").to_vec();
+    let mut entries: Vec<(String, f64, String)> = Vec::new();
+    if !routes.is_empty() {
+        let mut rs = routes.clone();
+        rs.sort_by(|a, b| jf(b, "attempts").partial_cmp(&jf(a, "attempts")).unwrap_or(std::cmp::Ordering::Equal));
+        for x in rs.iter().take(6) {
+            let name = {
+                let m = jstr(x, "model");
+                if !m.is_empty() { m.to_string() } else { jstr(x, "req_model").to_string() }
+            };
+            let att = jf(x, "attempts");
+            let ok = jf(x, "ok");
+            entries.push((name, att, format!("{} 次 · 成功 {}", fmt_compact(att), fmt_compact(ok))));
+        }
+    } else {
+        let mut gs: Vec<&Value> = d.groups.iter().filter(|g| jbool(g, "enabled") && jf(g, "alive") > 0.0).collect();
+        gs.sort_by(|a, b| {
+            let rank = |g: &Value| match jstr(g, "tier") {
+                "fast" => 3,
+                "normal" => 2,
+                "slow" => 1,
+                _ => 0,
+            };
+            rank(b).cmp(&rank(a)).then(jf(b, "alive").partial_cmp(&jf(a, "alive")).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        for g in gs.iter().take(6) {
+            let name = jstr(g, "name").to_string();
+            let alive = jf(g, "alive");
+            let accts = jf(g, "accounts");
+            let tier = jstr(g, "tier");
+            let tl = if tier.is_empty() { "未分级".to_string() } else { tier.to_string() };
+            entries.push((name, alive, format!("{} / {} 活号 · {tl}", fmt_int(alive as i64), fmt_int(accts as i64))));
+        }
+    }
+    let sub = if !routes.is_empty() { "按调度尝试次数排序".to_string() } else { "调度统计尚未启用，暂按站点活号排序".to_string() };
+    let body_top = head(app, ui, col, p, r, key, "热门调度模型", &sub, &["bar", "column", "donut", "line", "detail"], mode, out);
+    let body = Rect::from_min_max(Pos2::new(r.min.x + 2.0, body_top + 2.0), Pos2::new(r.max.x - 2.0, r.max.y - (if r.height() > 120.0 { 20.0 } else { 2.0 })));
+    if body.height() < 24.0 {
+        return;
+    }
+    if entries.is_empty() {
+        ch::empty_state(p, body, col, "暂无调度数据");
+        return;
+    }
+    let rows: Vec<ch::Row> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, (name, v, txt))| ch::Row::new(name.clone(), *v, txt.clone(), ch::hue(i)))
+        .collect();
+    let total: f64 = entries.iter().map(|e| e.1).sum();
+    mode_chart(p, col, mode, body, &rows, &fmt_compact(total), "合计");
+    if link(ui, col, p, r, egui::Id::new(("ovm", key, "lnk")), "查看站点 →") {
+        out.go_view = Some(View::Groups);
+    }
+}
+
+// ---------------------------------------------------------------- 最近调用（calls）
+
+#[allow(clippy::too_many_arguments)]
+fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvOut, key: &str, r: Rect, p: &Painter) {
+    let dark = col.dark;
+    let summary = d.stats.get("summary").cloned().unwrap_or(Value::Null);
+    let arr: &[Value] = if !d.calls.is_empty() { &d.calls } else { jarr(&d.stats, "calls") };
+    let total = arr.len();
+    let ok_n = arr.iter().filter(|c| jbool(c, "ok")).count();
+    let fail_n = total - ok_n;
+    let avg_ms = if total > 0 {
+        arr.iter().map(|c| jf(c, "ms")).sum::<f64>() / total as f64
+    } else {
+        jf(&summary, "avg_ms")
+    };
+    pt::tl(p, "最近调用", r.min.x + 2.0, r.min.y + 11.0, 13.0, true, col.ink);
+    // 胶囊
+    let mut bx = r.max.x - 2.0;
+    let items: [(&str, Tone); 3] = [(&format!("均 {:.0}ms", avg_ms), Tone::Blue), (&format!("失败 {fail_n}"), Tone::Rose), (&format!("成功 {ok_n}"), Tone::Green)];
+    let f = pt::ui_font(10.5);
+    for (label, tone) in items.iter() {
+        let tw = pt::tw(p, label, &f);
+        let pr = Rect::from_min_size(Pos2::new(bx - tw - 14.0, r.min.y + 2.0), Vec2::new(tw + 14.0, 19.0));
+        if pr.min.x < r.min.x + 76.0 {
+            break;
+        }
+        bx -= tw + 18.0;
+        pt::boxed(p, pr, 9, pt::a(tone.c500(), if dark { 0.18 } else { 0.11 }), Stroke::new(1.0, pt::a(tone.c500(), 0.25)));
+        p.text(pr.center(), Align2::CENTER_CENTER, *label, f.clone(), if dark { tone.c500() } else { tone.c600() });
+    }
+    // 只看失败开关
+    let tr = Rect::from_min_size(Pos2::new(r.max.x - 84.0, r.max.y - 18.0), Vec2::new(82.0, 16.0));
+    let resp = ui.interact(tr, egui::Id::new(("ovm", key, "failonly")), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let on = app.ov_fail_only;
+    let box_r = Rect::from_center_size(Pos2::new(tr.min.x + 6.0, tr.center().y), Vec2::splat(11.0));
+    pt::boxed(p, box_r, 3, if on { Tone::Rose.c500() } else { Color32::TRANSPARENT }, Stroke::new(1.0, if on { Tone::Rose.c500() } else { col.muted }));
+    if on {
+        p.line_segment([Pos2::new(box_r.min.x + 2.5, box_r.center().y), Pos2::new(box_r.min.x + 5.0, box_r.center().y + 2.5)], Stroke::new(1.5, Color32::WHITE));
+        p.line_segment([Pos2::new(box_r.min.x + 5.0, box_r.center().y + 2.5), Pos2::new(box_r.max.x - 2.0, box_r.min.y + 3.0)], Stroke::new(1.5, Color32::WHITE));
+    }
+    p.text(Pos2::new(box_r.max.x + 5.0, tr.center().y), Align2::LEFT_CENTER, "只看失败", pt::ui_font(10.5), if on { col.ink } else { col.muted });
+    if resp.clicked() {
+        app.ov_fail_only = !on;
+    }
+    if link(ui, col, p, r, egui::Id::new(("ovm", key, "lnk")), "全部流水 →") {
+        out.go_view = Some(View::Logs);
+    }
+    let body = Rect::from_min_max(Pos2::new(r.min.x + 2.0, r.min.y + 26.0), Pos2::new(r.max.x - 2.0, r.max.y - 20.0));
+    if body.height() < 16.0 {
+        return;
+    }
+    let rows: Vec<&Value> = arr.iter().filter(|c| !app.ov_fail_only || !jbool(c, "ok")).collect();
+    if rows.is_empty() {
+        ch::empty_state(p, body, col, if app.ov_fail_only { "暂无失败调用" } else { "暂无调用记录" });
+        return;
+    }
+    let f = pt::ui_font(11.0);
+    let mf = pt::mono_font(10.5);
+    let mut yy = body.min.y + 8.0;
+    let rh = 20.0;
+    for c in rows {
+        if yy + 4.0 > body.max.y {
+            break;
+        }
+        let ok = jbool(c, "ok");
+        let ts = jint(c, "ts");
+        let ms = jint(c, "ms");
+        p.circle_filled(Pos2::new(body.min.x + 5.0, yy), 3.0, if ok { Tone::Green.c500() } else { Tone::Rose.c500() });
+        p.text(Pos2::new(body.min.x + 14.0, yy), Align2::LEFT_CENTER, fmt_hm(ts), mf.clone(), col.muted);
+        let model = jstr(c, "model");
+        let model = if model.is_empty() { jstr(c, "req_model") } else { model };
+        let status = jint(c, "status");
+        let right_txt = if ok { format!("{ms} ms") } else { format!("HTTP {status} · {ms} ms") };
+        let rw = pt::tw(p, &right_txt, &mf);
+        let name_max = body.width() - 64.0 - rw - 8.0;
+        let name = fit_text(p, if model.is_empty() { "（未知模型）" } else { model }, name_max.max(20.0), &f);
+        p.text(Pos2::new(body.min.x + 50.0, yy), Align2::LEFT_CENTER, name, f.clone(), col.ink);
+        p.text(Pos2::new(body.max.x - 2.0, yy), Align2::RIGHT_CENTER, right_txt, mf.clone(), if ok { col.muted } else { Tone::Rose.c600() });
+        yy += rh;
+    }
+}
+
+// ---------------------------------------------------------------- 签到概览（checkinCal）
+
+#[allow(clippy::too_many_arguments)]
+fn checkin(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvOut, key: &str, mode: &str, r: Rect, p: &Painter) {
+    let ck = &d.ck;
+    let ok_today = jf(ck, "ok_today");
+    let sites = jf(ck, "sites");
+    let failing = jf(ck, "failing");
+    let running = jbool(ck, "running");
+    let today_in = jf(ck, "today_in");
+    let normal_tokens = jf(ck, "normal_tokens");
+    let degraded = jf(ck, "degraded");
+    let rate = if sites > 0.0 { (ok_today / sites * 100.0).clamp(0.0, 100.0) } else { 0.0 };
+    let sub = format!("成功 {} · 失败 {} · 今日入账 {}", fmt_int(ok_today as i64), fmt_int(failing as i64), fmt_compact(today_in));
+    let body_top = head(app, ui, col, p, r, key, "签到概览", &sub, &["donut", "bar", "detail"], mode, out);
+    let body = Rect::from_min_max(Pos2::new(r.min.x + 2.0, body_top + 2.0), Pos2::new(r.max.x - 2.0, r.max.y - (if r.height() > 120.0 { 20.0 } else { 2.0 })));
+    if body.height() < 24.0 {
+        return;
+    }
+    let rows = vec![
+        ch::Row::new("今日成功", ok_today, fmt_int(ok_today as i64), Tone::Green.c500()),
+        ch::Row::new("今日失败", failing, fmt_int(failing as i64), Tone::Rose.c500()),
+        ch::Row::new("尚未签到", (sites - ok_today - failing).max(0.0), fmt_int((sites - ok_today - failing).max(0.0) as i64), pt::a(col.muted, 0.3)),
+    ];
+    mode_chart(p, col, mode, body, &rows, &format!("{rate:.0}%"), "签到率");
+    // 状态脚注
+    let mut nx = r.min.x + 2.0;
+    let fy = r.max.y - 8.0;
+    if running {
+        ch::badge(p, nx, fy, "正在后台分批执行签到…", Tone::Blue.c600(), pt::a(Tone::Blue.c500(), 0.14));
+        nx += 140.0;
+    }
+    if degraded > 0.0 {
+        let w = ch::badge(p, nx, fy, &format!("降级 {degraded:.0} 站"), Tone::Amber.c600(), pt::a(Tone::Amber.c500(), 0.14));
+        nx += w + 6.0;
+    }
+    if normal_tokens > 0.0 && nx + 120.0 < r.max.x {
+        ch::badge(p, nx, fy, &format!("普通约 {} tok", fmt_compact(normal_tokens)), Tone::Violet.c600(), pt::a(Tone::Violet.c500(), 0.12));
+    }
+}
+
+// ---------------------------------------------------------------- 模型热度（modelRank）
+
+#[allow(clippy::too_many_arguments)]
+fn model_rank(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvOut, key: &str, mode: &str, r: Rect, p: &Painter) {
+    let ledger = &d.ledger;
+    let enabled = jbool(ledger, "enabled");
+    let enabled_flag = jbool(&d.stats, "ledger_enabled");
+    let by = jarr(ledger, "by_model");
+    let mut rows_v: Vec<&Value> = by.iter().collect();
+    rows_v.sort_by(|a, b| jf(b, "requests").partial_cmp(&jf(a, "requests")).unwrap_or(std::cmp::Ordering::Equal));
+    let sub = if by.is_empty() {
+        if enabled || enabled_flag { "暂无用量记录".to_string() } else { "启用用量账本后可看按模型统计".to_string() }
+    } else {
+        format!("{} 个模型 · 按请求数排序", by.len())
+    };
+    let body_top = head(app, ui, col, p, r, key, "模型热度", &sub, &["bar", "column", "donut", "line", "detail"], mode, out);
+    let body = Rect::from_min_max(Pos2::new(r.min.x + 2.0, body_top + 2.0), Pos2::new(r.max.x - 2.0, r.max.y - (if r.height() > 120.0 { 20.0 } else { 2.0 })));
+    if body.height() < 24.0 {
+        return;
+    }
+    if rows_v.is_empty() {
+        ch::empty_state(p, body, col, "暂无账本数据");
+        return;
+    }
+    let lim = if mode == "detail" { 8 } else { 6 };
+    let taken: Vec<&Value> = rows_v.into_iter().take(lim).collect();
+    let rows: Vec<ch::Row> = taken
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let name = jstr(m, "model").to_string();
+            let req = jf(m, "requests");
+            let ms = jf(m, "avg_ms");
+            let txt = format!("{} 次 · {:.0}ms", fmt_compact(req), ms);
+            ch::Row::new(name, req, txt, ch::hue(i))
+        })
+        .collect();
+    let total: f64 = taken.iter().map(|m| jf(m, "requests")).sum();
+    mode_chart(p, col, mode, body, &rows, &fmt_compact(total), "请求");
+    if link(ui, col, p, r, egui::Id::new(("ovm", key, "lnk")), "查看账本 →") {
+        out.go_view = Some(View::Ecosystem);
+    }
+}
+
+// ---------------------------------------------------------------- 失败诊断（failRank）
+
+#[allow(clippy::too_many_arguments)]
+fn fail_rank(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvOut, key: &str, mode: &str, r: Rect, p: &Painter) {
+    let arr: &[Value] = if !d.calls.is_empty() { &d.calls } else { jarr(&d.stats, "calls") };
+    let mut map: Vec<(String, f64)> = Vec::new();
+    let mut total_fail = 0.0f64;
+    for c in arr.iter().filter(|c| !jbool(c, "ok")) {
+        total_fail += 1.0;
+        let kind = jstr(c, "err_kind");
+        let status = jint(c, "status");
+        let key_s = if !kind.is_empty() {
+            kind.to_string()
+        } else if status > 0 {
+            format!("HTTP {status}")
+        } else {
+            "未知".to_string()
+        };
+        if let Some(e) = map.iter_mut().find(|e| e.0 == key_s) {
+            e.1 += 1.0;
+        } else {
+            map.push((key_s, 1.0));
+        }
+    }
+    map.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let sub = if total_fail > 0.0 { format!("最近 {} 次失败 · 按原因归类", fmt_int(total_fail as i64)) } else { "最近调用中暂无失败".to_string() };
+    let body_top = head(app, ui, col, p, r, key, "失败诊断", &sub, &["bar", "column", "donut", "detail"], mode, out);
+    let body = Rect::from_min_max(Pos2::new(r.min.x + 2.0, body_top + 2.0), Pos2::new(r.max.x - 2.0, r.max.y - (if r.height() > 120.0 { 20.0 } else { 2.0 })));
+    if body.height() < 24.0 {
+        return;
+    }
+    if map.is_empty() {
+        ch::empty_state(p, body, col, "暂无失败记录");
+        return;
+    }
+    let rows: Vec<ch::Row> = map.iter().take(6).enumerate().map(|(i, (k, v))| ch::Row::new(k.clone(), *v, format!("{} 次", fmt_int(*v as i64)), ch::hue(i))).collect();
+    mode_chart(p, col, mode, body, &rows, &fmt_int(total_fail as i64), "失败");
+    if link(ui, col, p, r, egui::Id::new(("ovm", key, "lnk")), "查看流水 →") {
+        out.go_view = Some(View::Logs);
+    }
+}
+
+// ---------------------------------------------------------------- 免费模型（freeQuota）
+
+#[allow(clippy::too_many_arguments)]
+fn free_quota(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvOut, key: &str, mode: &str, r: Rect, p: &Painter) {
+    let mut free: Vec<&Value> = d.models.iter().filter(|m| jbool(m, "free")).collect();
+    free.sort_by(|a, b| jf(b, "accounts_alive").partial_cmp(&jf(a, "accounts_alive")).unwrap_or(std::cmp::Ordering::Equal));
+    let total_alive: f64 = free.iter().map(|m| jf(m, "accounts_alive")).sum();
+    let sub = format!("{} 个免费模型 · {} 个活号可用", free.len(), fmt_int(total_alive as i64));
+    let body_top = head(app, ui, col, p, r, key, "免费模型", &sub, &["bar", "column", "donut", "detail"], mode, out);
+    let body = Rect::from_min_max(Pos2::new(r.min.x + 2.0, body_top + 2.0), Pos2::new(r.max.x - 2.0, r.max.y - (if r.height() > 120.0 { 20.0 } else { 2.0 })));
+    if body.height() < 24.0 {
+        return;
+    }
+    if free.is_empty() {
+        ch::empty_state(p, body, col, if d.models.is_empty() { "正在采样模型列表…" } else { "暂无免费模型" });
+        return;
+    }
+    let lim = if mode == "detail" { 9 } else { 6 };
+    let taken: Vec<&Value> = free.iter().cloned().take(lim).collect();
+    let rows: Vec<ch::Row> = taken
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let name = {
+                let md = jstr(m, "model");
+                if md.is_empty() { jstr(m, "key") } else { md }
+            };
+            let alive = jf(m, "accounts_alive");
+            ch::Row::new(name.to_string(), alive, format!("{} 活号", fmt_int(alive as i64)), ch::hue(i))
+        })
+        .collect();
+    mode_chart(p, col, mode, body, &rows, &fmt_int(total_alive as i64), "活号");
+    if link(ui, col, p, r, egui::Id::new(("ovm", key, "lnk")), "查看模型 →") {
+        out.go_view = Some(View::Models);
+    }
+}
+
+// ---------------------------------------------------------------- 成本估算（cost）
+
+#[allow(clippy::too_many_arguments)]
+fn cost(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvOut, key: &str, mode: &str, r: Rect, p: &Painter) {
+    let ledger = &d.ledger;
+    let enabled = jbool(ledger, "enabled");
+    let ov = ledger.get("overview").cloned().unwrap_or(Value::Null);
+    let cost_cny = jf(&ov, "cost_cny");
+    let cost_usd = jf(&ov, "cost_usd");
+    let requests = jf(&ov, "requests");
+    let rate = jf(ledger, "usd_cny_rate");
+    let mut models: Vec<&Value> = jarr(ledger, "by_model").iter().filter(|m| jf(m, "cost_cny") > 0.0).collect();
+    models.sort_by(|a, b| jf(b, "cost_cny").partial_cmp(&jf(a, "cost_cny")).unwrap_or(std::cmp::Ordering::Equal));
+    let sub = format!("¥{cost_cny:.2} ≈ ${cost_usd:.2} · {} 次 · 汇率 {rate:.2}", fmt_int(requests as i64));
+    let body_top = head(app, ui, col, p, r, key, "成本估算", &sub, &["column", "bar", "donut", "line", "detail"], mode, out);
+    let body = Rect::from_min_max(Pos2::new(r.min.x + 2.0, body_top + 2.0), Pos2::new(r.max.x - 2.0, r.max.y - (if r.height() > 120.0 { 20.0 } else { 2.0 })));
+    if body.height() < 24.0 {
+        return;
+    }
+    if models.is_empty() {
+        ch::empty_state(p, body, col, if enabled { "暂无花费记录" } else { "账本未启用，仅为估算" });
+        return;
+    }
+    let lim = if mode == "detail" { 8 } else { 6 };
+    let taken: Vec<&Value> = models.into_iter().take(lim).collect();
+    let rows: Vec<ch::Row> = taken
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let name = jstr(m, "model").to_string();
+            let cny = jf(m, "cost_cny");
+            ch::Row::new(name, cny, format!("¥{cny:.2}"), ch::hue(i))
+        })
+        .collect();
+    mode_chart(p, col, mode, body, &rows, &format!("¥{cost_cny:.2}"), "合计");
+    if link(ui, col, p, r, egui::Id::new(("ovm", key, "lnk")), "查看账本 →") {
+        out.go_view = Some(View::Ecosystem);
+    }
+}
+
+/// 分发到各模块。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw(
+    app: &mut NativeApp,
+    ui: &mut Ui,
+    col: &Colors,
+    d: &OvData,
+    out: &mut OvOut,
+    key: &str,
+    tpl_id: &str,
+    mode: &str,
+    body: Rect,
+    p: &Painter,
+) {
+    match tpl_id {
+        "tiers" => tiers(app, ui, col, d, out, key, mode, body, p),
+        "hot" => hot(app, ui, col, d, out, key, mode, body, p),
+        "calls" => calls(app, ui, col, d, out, key, body, p),
+        "checkinCal" => checkin(app, ui, col, d, out, key, mode, body, p),
+        "modelRank" => model_rank(app, ui, col, d, out, key, mode, body, p),
+        "failRank" => fail_rank(app, ui, col, d, out, key, mode, body, p),
+        "freeQuota" => free_quota(app, ui, col, d, out, key, mode, body, p),
+        "cost" => cost(app, ui, col, d, out, key, mode, body, p),
+        _ => {}
+    }
+}

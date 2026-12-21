@@ -18,9 +18,17 @@ use eframe::egui::{
 use serde_json::{json, Value};
 
 use crate::api::{decode_icon, Api, Event};
-use crate::paint::{self as pt, fmt_compact, fmt_dur, fmt_hm, fmt_int, Grads, Icon};
+use crate::paint::{self as pt, fmt_compact, fmt_dur, fmt_int, Grads, Icon};
 use crate::theme::{self, Colors, Tone};
 use crate::WINDOW_VISIBLE;
+
+mod ov;
+mod ovcharts;
+mod ovcmd;
+mod ovmods;
+mod ovpanels;
+use ov::OvDrag;
+use crate::dash;
 
 const POLL_SECS: u64 = 5;
 
@@ -167,6 +175,10 @@ pub struct Boot {
 pub struct Prefs {
     pub theme: String,
     pub view: String,
+    /// §4.439：总览积木布局（模块实例、锁定、预设）。
+    pub dash: dash::Dash,
+    /// §4.439：动效配置（开关、省电、玻璃拟态、默认动效列表）。
+    pub motion: dash::Motion,
 }
 
 pub fn load_prefs() -> Prefs {
@@ -178,14 +190,9 @@ pub fn load_prefs() -> Prefs {
     Prefs {
         theme: v.get("theme").and_then(|x| x.as_str()).unwrap_or("porcelain").to_string(),
         view: v.get("view").and_then(|x| x.as_str()).unwrap_or("overview").to_string(),
+        dash: v.get("dash").cloned().and_then(|d| serde_json::from_value(d).ok()).unwrap_or_default(),
+        motion: v.get("motion").cloned().and_then(|d| serde_json::from_value(d).ok()).unwrap_or_default(),
     }
-}
-
-fn save_prefs(theme: &str, view: &str) {
-    let dir = crate::default_data_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let body = json!({"theme": theme, "view": view}).to_string();
-    let _ = gw_runtime::registry::atomic_write(&dir.join("ui_prefs.json"), body.as_bytes());
 }
 
 /// §4.438：进行中的反代登录流程（OAuth 浏览器 / 设备码）。
@@ -271,6 +278,24 @@ pub struct NativeApp {
     top_search: String,
     top_search_id: egui::Id,
     grads: Grads,
+    // —— §4.439 积木总览 / 动效 / 命令面板 ——
+    dash: dash::Dash,
+    motion: dash::Motion,
+    cmd_open: bool,
+    cmd_query: String,
+    cmd_sel: usize,
+    cmd_focus: bool,
+    fx_panel: bool,
+    mod_panel: bool,
+    ov_menu: Option<(String, String)>,
+    ov_drag: Option<OvDrag>,
+    rename_key: Option<String>,
+    rename_text: String,
+    rename_focus: bool,
+    ov_epoch: u32,
+    ov_fail_only: bool,
+    ov_arm_rebind: Option<Instant>,
+    ov_anchor: Option<Rect>,
     // —— §4.438 登录反代 / 插件选项 ——
     sub_flow: Option<SubFlow>,
     sub_flow_poll: Instant,
@@ -293,6 +318,8 @@ impl NativeApp {
         let theme_idx = theme::theme_index(&boot.prefs.theme);
         theme::apply(&ctx, theme_idx);
         let view = View::from_id(&boot.prefs.view);
+        let dash0 = boot.prefs.dash.clone();
+        let motion0 = boot.prefs.motion.clone();
         let wake_ctx = ctx.clone();
         let api = Api::start(boot.base_url.clone(), boot.entry_key.clone(), move || {
             wake_ctx.request_repaint();
@@ -412,6 +439,23 @@ impl NativeApp {
             top_search: String::new(),
             top_search_id,
             grads,
+            dash: dash0,
+            motion: motion0,
+            cmd_open: false,
+            cmd_query: String::new(),
+            cmd_sel: 0,
+            cmd_focus: false,
+            fx_panel: false,
+            mod_panel: false,
+            ov_menu: None,
+            ov_drag: None,
+            rename_key: None,
+            rename_text: String::new(),
+            rename_focus: false,
+            ov_epoch: 1,
+            ov_fail_only: false,
+            ov_arm_rebind: None,
+            ov_anchor: None,
             sub_flow: None,
             sub_flow_poll: now,
             sub_token_pkg: None,
@@ -429,6 +473,20 @@ impl NativeApp {
 
     fn col(&self) -> Colors {
         Colors::from(&theme::THEMES[self.theme_idx % theme::THEMES.len()])
+    }
+
+    /// §4.439：把主题 / 当前视图 / 积木布局 / 动效配置完整写回 ui_prefs.json。
+    fn save_prefs(&self) {
+        let dir = crate::default_data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let body = json!({
+            "theme": theme::THEMES[self.theme_idx % theme::THEMES.len()].id,
+            "view": self.view.id(),
+            "dash": self.dash,
+            "motion": self.motion,
+        })
+        .to_string();
+        let _ = gw_runtime::registry::atomic_write(&dir.join("ui_prefs.json"), body.as_bytes());
     }
 
     // ---------- 数据请求调度 ----------
@@ -522,6 +580,19 @@ impl NativeApp {
         match self.view {
             View::Overview => {
                 v.push(("checkin_status".into(), "/api/checkin/status".into(), 10.0));
+                let d = &self.dash;
+                if d.has("tiers") || d.has("hot") {
+                    v.push(("groups_full".into(), "/api/groups?offset=0&limit=2000&enabled=1".into(), 15.0));
+                }
+                if d.has("freeQuota") {
+                    v.push(("models_list".into(), "/api/models".into(), 60.0));
+                }
+                if d.has("modelRank") || d.has("cost") {
+                    v.push(("ledger".into(), "/api/usage/ledger".into(), 30.0));
+                }
+                if d.has("calls") || d.has("failRank") {
+                    v.push(("calls".into(), "/api/calls?limit=60".into(), 5.0));
+                }
             }
             View::Logs => {
                 v.push(("calls".into(), p, 4.0));
@@ -861,14 +932,18 @@ impl NativeApp {
         self.theme_idx = (self.theme_idx + 1) % theme::THEMES.len();
         theme::apply(&self.ctx, self.theme_idx);
         self.grads = Grads::build(&self.ctx, &self.col());
-        save_prefs(theme::THEMES[self.theme_idx].id, self.view.id());
+        self.save_prefs();
         self.ctx.request_repaint();
     }
 
     fn set_view(&mut self, v: View) {
         if self.view != v {
             self.view = v;
-            save_prefs(theme::THEMES[self.theme_idx].id, self.view.id());
+            if v == View::Overview {
+                self.ov_epoch = self.ov_epoch.wrapping_add(1);
+            }
+            self.ov_menu = None;
+            self.save_prefs();
             self.ctx.request_repaint();
         }
     }
@@ -976,7 +1051,7 @@ impl NativeApp {
         }
         x -= ctrl_w + 6.0;
         p.vline(x - 4.0, (cy - 9.0)..=(cy + 9.0), Stroke::new(1.0, hl));
-        x -= 12.0;
+        x -= 6.0;
         // 工具按钮（从右到左：置顶、密钥、主题、刷新、命令面板）
         macro_rules! icon_tool {
             ($x:expr, $id:expr, $ic:expr) => {{
@@ -995,11 +1070,11 @@ impl NativeApp {
         if icon_tool!(x, "rg_tb_pip", Icon::Pip) {
             toggle_top = true;
         }
-        x -= 2.0;
+        x -= 4.0;
         if icon_tool!(x, "rg_tb_key", Icon::Key) {
             goto = Some(View::Settings);
         }
-        x -= 2.0;
+        x -= 4.0;
         // 主题按钮：Palette + 当前主题名
         let label = theme::THEMES[self.theme_idx % theme::THEMES.len()].label;
         let lf = pt::ui_font(11.5);
@@ -1017,19 +1092,23 @@ impl NativeApp {
         if rt.clicked() {
             cycle_theme = true;
         }
-        x -= tw_w + 2.0;
+        x -= tw_w + 4.0;
         if icon_tool!(x, "rg_tb_refresh", Icon::Refresh) {
             force_refresh = true;
         }
-        x -= 2.0;
+        x -= 4.0;
         if icon_tool!(x, "rg_tb_cmd", Icon::Command) {
-            toast = Some("命令面板：在左侧导航或搜索框快速定位站点 / 模型".into());
+            self.cmd_open = true;
+            self.cmd_focus = true;
+            self.cmd_query.clear();
+            self.cmd_sel = 0;
+            self.ov_menu = None;
         }
-        x -= 10.0;
+        x -= 2.0;
         // 搜索框
         let sw = 224.0;
         let sr = Rect::from_min_size(Pos2::new(x - sw, cy - 14.5), Vec2::new(sw, 29.0));
-        let search_fill = if dark { col.elevated } else { Color32::from_rgb(247, 249, 251) };
+        let search_fill = if dark { col.elevated } else { Color32::from_rgb(250, 252, 253) };
         let focused = ui.ctx().memory(|m| m.has_focus(self.top_search_id));
         let search_stroke = if focused { pt::a(pt::sky400(), 0.8) } else { pt::a(col.border, 0.85) };
         pt::boxed(&p, sr, 10, search_fill, Stroke::new(1.0, search_stroke));
@@ -1037,8 +1116,8 @@ impl NativeApp {
         let kbd = "Ctrl+K";
         let kf = FontId::monospace(10.0);
         let kw = pt::tw(&p, kbd, &kf) + 12.0;
-        let kr = Rect::from_min_size(Pos2::new(sr.max.x - kw - 6.0, cy - 9.0), Vec2::new(kw, 18.0));
-        pt::boxed(&p, kr, 5, col.surface, Stroke::new(1.0, pt::a(col.border, 0.9)));
+        let kr = Rect::from_min_size(Pos2::new(sr.max.x - kw - 6.0, cy - 10.0), Vec2::new(kw, 20.0));
+        pt::boxed(&p, kr, 5, if dark { col.surface } else { Color32::WHITE }, Stroke::new(1.0, pt::a(col.border, 0.9)));
         pt::tm(&p, kbd, kr.center().x, cy, 10.0, false, col.muted);
         let te_x = sr.min.x + 28.0;
         let te_w = kr.min.x - 6.0 - te_x;
@@ -1055,12 +1134,22 @@ impl NativeApp {
         );
         let ctrl_k = ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::K));
         if ctrl_k {
-            te.request_focus();
+            self.cmd_open = true;
+            self.cmd_focus = true;
+            self.cmd_query.clear();
+            self.cmd_sel = 0;
+            self.ov_menu = None;
         }
         if te.lost_focus() && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter)) {
-            let target = top_search_target(&self.top_search);
-            if let Some(v) = target {
-                goto = Some(v);
+            let q = self.top_search.trim().to_string();
+            if q.is_empty() {
+                if let Some(v) = top_search_target("") { goto = Some(v); }
+            } else {
+                self.cmd_open = true;
+                self.cmd_focus = true;
+                self.cmd_query = q;
+                self.cmd_sel = 0;
+                self.ov_menu = None;
             }
             self.top_search.clear();
         }
@@ -1107,7 +1196,7 @@ impl NativeApp {
         let hl = pt::hairline(col);
         p.vline(rect.max.x - 0.5, rect.y_range(), Stroke::new(1.0, hl));
         // 底部状态区的高度（固定贴底）
-        let bottom_h = 194.0;
+        let bottom_h = 138.4;
         let stats = self.cache.get("stats").cloned().unwrap_or(Value::Null);
         let totals = stats.get("totals").cloned().unwrap_or(Value::Null);
         let pool = stats.get("pool").cloned().unwrap_or(Value::Null);
@@ -1128,17 +1217,17 @@ impl NativeApp {
         }
         let muted_fg = if dark { col.muted } else { Color32::from_rgb(102, 102, 110) };
         let row_x = rect.min.x + 12.0;
-        let row_w = rect.width() - 24.0;
+        let row_w = rect.width() - 34.0;
         let row_h = ((rect.height() - bottom_h - 16.0 - 20.0 * 3.0 - 10.0 * 3.0) / 13.0 - 4.0).clamp(30.0, 36.0);
         let mut clicked: Option<View> = None;
-        let y = rect.min.y + 14.0;
+        let y = rect.min.y + 16.0;
         let nav_bottom = rect.max.y - bottom_h;
         if y < nav_bottom {
             let nid = egui::Id::new("rg_nav_area");
             let area = Rect::from_min_max(rect.min, Pos2::new(rect.max.x, nav_bottom));
             let mut off = ui.ctx().data(|d| d.get_temp::<f32>(nid)).unwrap_or(0.0);
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-            let content_h = 14.0 + 20.0 * 3.0 + 10.0 * 3.0 + (row_h + 4.0) * 13.0 + 8.0;
+            let content_h = 16.0 + 22.0 * 3.0 + 10.0 * 3.0 + (row_h + 4.0) * 13.0 + 8.0;
             let min_off = -(content_h - area.height()).max(0.0);
             if ui.rect_contains_pointer(area) && scroll.abs() > 0.0 {
                 off = (off + scroll).clamp(min_off, 0.0);
@@ -1149,7 +1238,7 @@ impl NativeApp {
             for (gi, (group, views)) in SIDEBAR.iter().enumerate() {
                 clip.rect_filled(Rect::from_min_size(Pos2::new(row_x + 4.0, yy + 1.5), Vec2::new(2.0, 9.0)), CornerRadius::same(1), pt::a(pt::sky500(), 0.38));
                 pt::tl(&clip, group, row_x + 12.0, yy + 6.0, 10.5, true, muted_fg);
-                yy += 20.0;
+                yy += 22.0;
                 for v in *views {
                     let sel = self.view == *v;
                     let row = Rect::from_min_size(Pos2::new(row_x, yy), Vec2::new(row_w, row_h));
@@ -1201,7 +1290,7 @@ impl NativeApp {
         // ---- 底部：遥测卡 + 两个按钮 ----
         let sep_y = rect.max.y - bottom_h;
         p.hline(rect.x_range(), sep_y, Stroke::new(1.0, if dark { col.border } else { Color32::from_rgb(233, 237, 243) }));
-        let card = Rect::from_min_size(Pos2::new(rect.min.x + 12.0, sep_y + 10.0), Vec2::new(rect.width() - 24.0, 100.0));
+        let card = Rect::from_min_size(Pos2::new(rect.min.x + 12.0, sep_y + 0.8), Vec2::new(rect.width() - 24.0, 86.0));
         pt::paint_tex(&p, &self.grads.tele, card, 12, Stroke::new(1.0, if dark { col.border } else { Color32::from_rgb(227, 234, 241) }));
         if !dark {
             let segs = 24;
@@ -1217,23 +1306,23 @@ impl NativeApp {
         }
         let cl = card.min.x + 14.0;
         let crr = card.max.x - 14.0;
-        let c1 = card.min.y + 21.0;
+        let c1 = card.min.y + 18.5;
         p.circle_filled(Pos2::new(cl + 4.0, c1), 5.5, pt::a(Tone::Green.c500(), 0.2));
         p.circle_filled(Pos2::new(cl + 4.0, c1), 3.2, Tone::Green.c500());
         pt::tl(&p, "Rust 引擎在线", cl + 13.0, c1, 12.0, true, col.ink);
         pt::tmono_r(&p, &format!("v{}", self.version), crr, c1, 10.5, muted_fg);
-        let c2 = card.min.y + 48.0;
+        let c2 = card.min.y + 42.8;
         pt::tl(&p, "监听地址", cl, c2, 11.5, false, muted_fg);
         pt::tmono_r(&p, &self.listen, crr, c2, 11.0, col.ink);
-        let c3 = card.min.y + 73.0;
+        let c3 = card.min.y + 65.0;
         let uptime = jint(&stats, "uptime_ms");
         pt::tl(&p, "连续运行", cl, c3, 11.5, false, muted_fg);
         pt::tr(&p, &fmt_dur(uptime), crr, c3, 11.5, false, col.ink);
-        let btn_y = card.max.y + 10.0;
-        let gap = 8.0;
+        let btn_y = card.max.y + 9.0;
+        let gap = 7.0;
         let bw = (rect.width() - 24.0 - gap) / 2.0;
-        let br1 = Rect::from_min_size(Pos2::new(rect.min.x + 12.0, btn_y), Vec2::new(bw, 28.0));
-        let br2 = Rect::from_min_size(Pos2::new(br1.max.x + gap, btn_y), Vec2::new(bw, 28.0));
+        let br1 = Rect::from_min_size(Pos2::new(rect.min.x + 12.0, btn_y), Vec2::new(bw, 22.5));
+        let br2 = Rect::from_min_size(Pos2::new(br1.max.x + gap, btn_y), Vec2::new(bw, 22.5));
         let btn_stroke = Stroke::new(1.0, if dark { col.border } else { Color32::from_rgb(234, 238, 244) });
         let r1 = ui.interact(br1, egui::Id::new("rg_sb_theme"), Sense::click());
         let r2 = ui.interact(br2, egui::Id::new("rg_sb_cfg"), Sense::click());
@@ -1501,6 +1590,9 @@ impl eframe::App for NativeApp {
                     });
             });
         self.toast_overlay(&ctx, &col);
+        if self.cmd_open {
+            self.cmd_overlay(&ctx, &col);
+        }
         // 首帧穿透修正：eframe 在首帧渲染后无条件 set_visible(true)，隐藏启动时再压回托盘
         if self.hidden && !self.rehide_done {
             self.rehide_done = true;
@@ -1746,767 +1838,6 @@ impl NativeApp {
     }
 
     // ---------- 运行概览（§4.437 复刻旧版 React 布局，纯自绘） ----------
-    fn view_overview(&mut self, ui: &mut Ui, col: &Colors) {
-        let dark = col.dark;
-        let stats = self.cached("stats").unwrap_or(Value::Null);
-        let series = self.cached("series").unwrap_or(Value::Null);
-        let ck_status = self.cached("checkin_status").unwrap_or(Value::Null);
-        let totals = stats.get("totals").cloned().unwrap_or(Value::Null);
-        let pool = stats.get("pool").cloned().unwrap_or(Value::Null);
-        let ck = stats.get("checkin").cloned().unwrap_or(Value::Null);
-        let req = stats.get("req").cloned().unwrap_or(Value::Null);
-        let settings = stats.get("settings").cloned().unwrap_or(Value::Null);
-        let groups = jf(&totals, "groups");
-        let groups_enabled = jf(&totals, "groups_enabled");
-        let groups_alive = jf(&totals, "groups_alive");
-        let accounts = jf(&totals, "accounts");
-        let models = jint(&totals, "models");
-        let site_ratio = if groups > 0.0 { (groups_alive / groups * 100.0).clamp(0.0, 100.0) } else { 0.0 };
-        let req_ok = jint(&req, "ok");
-        let req_fail = jint(&req, "fail");
-        let total_req = req_ok + req_fail;
-        let health = if total_req > 0 {
-            (req_ok as f64 / total_req as f64 * 100.0).clamp(0.0, 100.0)
-        } else {
-            site_ratio
-        };
-        let ok_today = jint(&ck, "ok_today");
-        let failing = jint(&ck, "failing");
-        let sites = jf(&ck, "sites");
-        let today_in = jf(&ck, "today_in");
-        let running = jbool(&ck, "running");
-        let normal_tokens = jf(&ck_status, "normal_tokens");
-        let pool_alive = jint(&pool, "alive");
-        let pool_total = jint(&pool, "total");
-        let pool_cn = jint(&pool, "cn");
-        let balance_pool = jstr(&settings, "balance_pool").to_string();
-        let wildcard = jbool(&settings, "wildcard_fallback");
-        let scope = jstr(&settings, "proxy_scope").to_string();
-
-        let w = ui.available_width();
-        let (area, _) = ui.allocate_exact_size(Vec2::new(w, 744.0), Sense::hover());
-        let x = area.min.x;
-        let y0 = area.min.y;
-        let p = ui.painter().clone();
-        let muted = col.muted;
-        let ink = col.ink;
-        let base_fill = if dark { col.elevated } else { Color32::from_rgb(246, 247, 250) };
-        let input_border = if dark { col.border } else { Color32::from_rgb(228, 235, 242) };
-
-        let mut go_view: Option<View> = None;
-        let mut copy_text: Option<String> = None;
-        let mut toast_msg: Option<String> = None;
-        let mut new_min: Option<u64> = None;
-        let mut post_test = false;
-        let mut post_speed = false;
-        let mut post_reload = false;
-
-        // ================= 区块 A：页头 + 模块管理行 =================
-        let header_h = 97.0;
-        {
-            let hx = x;
-            let hy = y0;
-            // 标题左侧强调竖条
-            let tick = Rect::from_min_size(Pos2::new(hx, hy + 4.0), Vec2::new(3.0, 22.0));
-            p.rect_filled(tick, CornerRadius::same(2), col.accent);
-            pt::tl(&p, "运行概览", hx + 12.0, hy + 14.0, 22.0, true, ink);
-            pt::tl(&p, "站点、账号与流量的实时总览 · 布局与动效都按块定制", hx + 12.0, hy + 38.0, 12.5, false, muted);
-            // 右侧胶囊按钮（从右向左：两个图标按钮、动效、全部模块、极简视图、成本视图、运维视图）
-            let mut rx = hx + w;
-            let pcy = hy + 22.0;
-            // 刷新图标按钮
-            let r_btn = Rect::from_min_size(Pos2::new(rx - 32.0, pcy - 16.0), Vec2::splat(32.0));
-            let rr = ui.interact(r_btn, egui::Id::new("ov_refresh"), Sense::click());
-            if rr.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            pt::boxed(&p, r_btn, 10, if rr.hovered() { col.hover() } else { base_fill }, Stroke::new(1.0, rr.hovered().then(|| pt::a(col.accent, 0.5)).unwrap_or(pt::a(input_border, 0.9))));
-            pt::icon(&p, Rect::from_center_size(r_btn.center(), Vec2::splat(15.0)), Icon::Refresh, if rr.hovered() { ink } else { muted }, 1.5);
-            if rr.clicked() {
-                post_reload = false;
-                // 刷新全部数据
-                self.force_all();
-                toast_msg = Some("已刷新全部数据".into());
-            }
-            rx -= 32.0 + 6.0;
-            // 锁定图标按钮
-            let l_btn = Rect::from_min_size(Pos2::new(rx - 32.0, pcy - 16.0), Vec2::splat(32.0));
-            let lr = ui.interact(l_btn, egui::Id::new("ov_lock"), Sense::click());
-            if lr.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            pt::boxed(&p, l_btn, 10, if lr.hovered() { col.hover() } else { base_fill }, Stroke::new(1.0, pt::a(input_border, 0.9)));
-            pt::icon(&p, Rect::from_center_size(l_btn.center(), Vec2::splat(15.0)), Icon::Lock, if lr.hovered() { ink } else { muted }, 1.5);
-            if lr.clicked() {
-                toast_msg = Some("布局已锁定，拖拽与缩放保持当前位置".into());
-            }
-            rx -= 32.0 + 8.0;
-            // 视图模式胶囊：动效 / 全部模块 / 极简视图 / 成本视图 / 运维视图
-            let mk_pill = |p: &Painter, ui: &mut Ui, right: &mut f32, id: &str, label: &str, active: bool, icon: Option<Icon>| -> bool {
-                let f = pt::ui_font(12.0);
-                let tw = pt::tw(p, label, &f);
-                let iw = if icon.is_some() { 15.0 } else { 0.0 };
-                let pw = 10.0 + iw + tw + 10.0;
-                let r = Rect::from_min_size(Pos2::new(*right - pw, pcy - 14.5), Vec2::new(pw, 29.0));
-                let resp = ui.interact(r, egui::Id::new(id), Sense::click());
-                let hov = resp.hovered();
-                if hov {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                let (bg, bd, fg) = if active {
-                    (
-                        pt::a(pt::sky500(), if dark { 0.22 } else { 0.13 }),
-                        pt::a(pt::sky400(), if dark { 0.6 } else { 0.62 }),
-                        if dark { pt::sky400() } else { pt::sky700() },
-                    )
-                } else {
-                    (
-                        if hov { col.hover() } else { base_fill },
-                        pt::a(input_border, 0.9),
-                        if hov { ink } else { muted },
-                    )
-                };
-                pt::boxed(p, r, 10, bg, Stroke::new(1.0, bd));
-                let mut tx = r.min.x + 10.0;
-                if let Some(ic) = icon {
-                    pt::icon(p, Rect::from_center_size(Pos2::new(tx + 7.0, pcy), Vec2::splat(14.0)), ic, fg, 1.4);
-                    tx += iw;
-                }
-                pt::tl(p, label, tx, pcy, 12.0, active, fg);
-                *right -= pw + 6.0;
-                resp.clicked()
-            };
-            if mk_pill(&p, ui, &mut rx, "ov_mode_fx", "动效", false, Some(Icon::Sparkles)) {
-                toast_msg = Some("动效已关闭，静态渲染更省电".into());
-            }
-            if mk_pill(&p, ui, &mut rx, "ov_mode_all", "全部模块", true, None) {
-                self.force_all();
-            }
-            if mk_pill(&p, ui, &mut rx, "ov_mode_min", "极简视图", false, None) {
-                toast_msg = Some("当前已是完整视图".into());
-            }
-            if mk_pill(&p, ui, &mut rx, "ov_mode_cost", "成本视图", false, None) {
-                toast_msg = Some("切换至生态与账本可查看成本".into());
-            }
-            if mk_pill(&p, ui, &mut rx, "ov_mode_ops", "运维视图", false, None) {
-                toast_msg = Some("切换至账号运维可查看运维细节".into());
-            }
-            // 第二行：模块管理胶囊 + 操作提示
-            let cy2 = hy + 74.0;
-            let chip_lbl = "模块管理";
-            let chip_cnt = "14 块";
-            let f = pt::ui_font(12.0);
-            let cw = 10.0 + 14.0 + 6.0 + pt::tw(&p, chip_lbl, &f) + 8.0 + pt::tw(&p, chip_cnt, &pt::ui_font(11.0)) + 10.0;
-            let chip = Rect::from_min_size(Pos2::new(hx, cy2 - 13.0), Vec2::new(cw, 26.0));
-            let cr = ui.interact(chip, egui::Id::new("ov_chip_modules"), Sense::click());
-            if cr.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            pt::boxed(&p, chip, 10, if cr.hovered() { col.surface } else { pt::a(col.surface, 0.78) }, Stroke::new(1.0, pt::a(input_border, 0.9)));
-            pt::icon(&p, Rect::from_center_size(Pos2::new(chip.min.x + 17.0, cy2), Vec2::splat(14.0)), Icon::Grid, ink, 1.4);
-            pt::tl(&p, chip_lbl, chip.min.x + 30.0, cy2, 12.0, false, ink);
-            pt::tl(&p, chip_cnt, chip.min.x + 30.0 + pt::tw(&p, chip_lbl, &f) + 8.0, cy2, 11.0, false, muted);
-            pt::tl(&p, "拖拽标题栏重排 · 四边四角缩放 · 双击标题改名", chip.max.x + 12.0, cy2, 11.0, false, muted);
-        }
-
-        // ================= 区块 B：Hero 控制总览 =================
-        let hero_y = y0 + header_h;
-        let hero_h = 178.0;
-        {
-            let r = Rect::from_min_size(Pos2::new(x, hero_y), Vec2::new(w, hero_h));
-            // 强调色柔影 + 近影
-            pt::shadow(&p, r, 16, [0, 14], 34, pt::a(col.accent, if dark { 0.30 } else { 0.20 }));
-            pt::shadow(&p, r, 16, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, 20));
-            pt::paint_tex(&p, &self.grads.hero, r, 16, Stroke::new(1.0, pt::a(col.accent, if dark { 0.30 } else { 0.24 })));
-            // 内侧强调细环
-            let inner = r.shrink(1.4);
-            p.rect(inner, CornerRadius::same(15), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, if dark { 0.10 } else { 0.13 })), StrokeKind::Inside);
-            // 四角 L 形角标（灰色）
-            let bc = pt::a(muted, 0.75);
-            let bs = Stroke::new(1.3, bc);
-            let arm = 6.0;
-            let inset = 5.0;
-            for (cx, cy, sx, sy) in [
-                (r.min.x + inset, r.min.y + inset, 1.0f32, 1.0f32),
-                (r.max.x - inset, r.min.y + inset, -1.0f32, 1.0f32),
-                (r.min.x + inset, r.max.y - inset, 1.0f32, -1.0f32),
-                (r.max.x - inset, r.max.y - inset, -1.0f32, -1.0f32),
-            ] {
-                p.line_segment([Pos2::new(cx, cy), Pos2::new(cx + sx * arm, cy)], bs);
-                p.line_segment([Pos2::new(cx, cy), Pos2::new(cx, cy + sy * arm)], bs);
-            }
-            // 拖拽握把 2x3 点
-            for row in 0..3 {
-                for colm in 0..2 {
-                    p.circle_filled(Pos2::new(r.min.x + 16.0 + colm as f32 * 4.5, r.min.y + 12.0 + row as f32 * 4.5), 1.25, pt::a(muted, 0.5));
-                }
-            }
-            // 右上角 ×（装饰）
-            pt::icon(&p, Rect::from_center_size(Pos2::new(r.max.x - 20.0, r.min.y + 20.0), Vec2::splat(13.0)), Icon::X, pt::a(muted, 0.8), 1.5);
-            // 标题：竖条 + 控制总览
-            let tx = r.min.x + 21.0;
-            p.rect_filled(Rect::from_min_size(Pos2::new(tx, r.min.y + 55.0), Vec2::new(3.0, 18.0)), CornerRadius::same(2), col.accent);
-            pt::tl(&p, "控制总览", tx + 10.0, r.min.y + 64.0, 22.0, true, ink);
-            // 状态胶囊行
-            let mut px = tx;
-            let py = r.min.y + 95.5;
-            let pill_h = 21.0;
-            {
-                let label = "服务运行中";
-                let f = pt::ui_font(11.0);
-                let pw = 9.0 + 6.0 + 5.0 + pt::tw(&p, label, &f) + 10.0;
-                let pr = Rect::from_min_size(Pos2::new(px, py - pill_h / 2.0), Vec2::new(pw, pill_h));
-                p.rect_filled(pr, CornerRadius::same(11), pt::a(Tone::Green.c500(), if dark { 0.22 } else { 0.16 }));
-                p.circle_filled(Pos2::new(pr.min.x + 12.0, py), 3.0, Tone::Green.c500());
-                pt::tl(&p, label, pr.min.x + 20.0, py, 11.0, true, if dark { Color32::from_rgb(110, 231, 183) } else { Color32::from_rgb(6, 95, 70) });
-                px = pr.max.x + 7.0;
-            }
-            if !balance_pool.is_empty() {
-                let f = pt::ui_font(11.0);
-                let pw = 10.0 + pt::tw(&p, &balance_pool, &f) + 10.0;
-                let pr = Rect::from_min_size(Pos2::new(px, py - pill_h / 2.0), Vec2::new(pw, pill_h));
-                p.rect_filled(pr, CornerRadius::same(11), pt::a(pt::sky500(), if dark { 0.22 } else { 0.17 }));
-                pt::tl(&p, &balance_pool, pr.min.x + 10.0, py, 11.0, true, if dark { pt::sky400() } else { Color32::from_rgb(19, 99, 141) });
-                px = pr.max.x + 7.0;
-            }
-            if let Some(st) = stats.get("selftest").filter(|v| !v.is_null()) {
-                let ok = jbool(st, "ok");
-                let ms = jint(st, "ms");
-                let code = jint(st, "status");
-                let label = if ok { format!("自检正常 · {}ms", ms) } else { format!("自检异常 HTTP {}", code) };
-                let f = pt::ui_font(11.0);
-                let pw = 10.0 + pt::tw(&p, &label, &f) + 10.0;
-                let pr = Rect::from_min_size(Pos2::new(px, py - pill_h / 2.0), Vec2::new(pw, pill_h));
-                let tone = if ok { Tone::Green } else { Tone::Rose };
-                p.rect_filled(pr, CornerRadius::same(11), pt::a(tone.c500(), if dark { 0.22 } else { 0.16 }));
-                pt::tl(&p, &label, pr.min.x + 10.0, py, 11.0, true, if dark { tone.c500() } else { tone.c600() });
-            }
-            // 地址 / 密钥 复制行
-            let cy = r.min.y + 124.8;
-            let ep = format!("{}/v1", self.base_url);
-            let mono = |_s: &str| -> FontId { FontId::monospace(11.5) };
-            let mut cx = tx;
-            pt::tl(&p, "接入地址", cx, cy, 12.0, false, muted);
-            cx += 58.0;
-            {
-                let f = mono(&ep);
-                let tw = pt::tw(&p, &ep, &f);
-                let cw = 13.0 + tw + 7.0 + 12.0 + 11.0;
-                let cr = Rect::from_min_size(Pos2::new(cx, cy - 11.0), Vec2::new(cw, 22.0));
-                pt::boxed(&p, cr, 11, Color32::from_rgba_unmultiplied(255, 255, 255, if dark { 18 } else { 190 }), Stroke::new(1.0, pt::a(Color32::WHITE, if dark { 0.08 } else { 0.55 })));
-                p.text(Pos2::new(cr.min.x + 13.0, cy), Align2::LEFT_CENTER, &ep, f, if dark { ink } else { Color32::from_rgb(64, 66, 69) });
-                pt::icon(&p, Rect::from_center_size(Pos2::new(cr.max.x - 17.0, cy), Vec2::splat(12.0)), Icon::Copy, muted, 1.25);
-                let resp = ui.interact(cr, egui::Id::new("ov_copy_ep"), Sense::click());
-                if resp.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    p.rect(cr, CornerRadius::same(11), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(pt::sky400(), 0.6)), StrokeKind::Inside);
-                }
-                if resp.clicked() {
-                    copy_text = Some(ep.clone());
-                    toast_msg = Some(format!("已复制接入地址 {ep}"));
-                }
-                cx = cr.max.x + 14.0;
-            }
-            pt::tl(&p, "入口密钥", cx, cy, 12.0, false, muted);
-            cx += 58.0;
-            {
-                let raw = self.entry_key.clone();
-                let (label, empty_key) = if raw.is_empty() {
-                    ("无密码直连（免 Bearer）".to_string(), true)
-                } else {
-                    let n = raw.chars().count();
-                    let masked = if n > 10 {
-                        let head: String = raw.chars().take(6).collect();
-                        let tail: String = raw.chars().skip(n - 4).collect();
-                        format!("{head}••••{tail}")
-                    } else if n > 0 {
-                        let head: String = raw.chars().take(2).collect();
-                        format!("{head}•••")
-                    } else {
-                        String::new()
-                    };
-                    (masked, false)
-                };
-                let f = if empty_key { pt::ui_font(11.0) } else { mono(&label) };
-                let tw = pt::tw(&p, &label, &f);
-                let cw = 12.0 + 13.0 + 5.0 + tw + 7.0 + 12.0 + 11.0;
-                let cr = Rect::from_min_size(Pos2::new(cx, cy - 11.0), Vec2::new(cw, 22.0));
-                pt::boxed(&p, cr, 11, Color32::from_rgba_unmultiplied(255, 255, 255, if dark { 18 } else { 190 }), Stroke::new(1.0, pt::a(Color32::WHITE, if dark { 0.08 } else { 0.55 })));
-                let ic_c = if empty_key { muted } else if dark { pt::sky400() } else { pt::sky600() };
-                pt::icon(&p, Rect::from_center_size(Pos2::new(cr.min.x + 18.0, cy), Vec2::splat(12.0)), Icon::Key, ic_c, 1.3);
-                p.text(Pos2::new(cr.min.x + 30.0, cy), Align2::LEFT_CENTER, &label, f, if empty_key { muted } else if dark { ink } else { Color32::from_rgb(64, 66, 69) });
-                pt::icon(&p, Rect::from_center_size(Pos2::new(cr.max.x - 17.0, cy), Vec2::splat(12.0)), Icon::Copy, muted, 1.25);
-                let resp = ui.interact(cr, egui::Id::new("ov_copy_key"), Sense::click());
-                if resp.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    p.rect(cr, CornerRadius::same(11), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(pt::sky400(), 0.6)), StrokeKind::Inside);
-                }
-                if resp.clicked() {
-                    if raw.is_empty() {
-                        toast_msg = Some("当前未设置入口密钥（免 Bearer 直连）".into());
-                    } else {
-                        copy_text = Some(raw.clone());
-                        toast_msg = Some("已复制入口密钥".into());
-                    }
-                }
-            }
-            // 右侧 2x2 操作按钮
-            let bw = 209.0;
-            let bh = 30.4;
-            let gap = 10.0;
-            let bx2 = r.max.x - 22.0 - bw;
-            let bx1 = bx2 - gap - bw;
-            let by1 = r.min.y + 55.0;
-            let by2 = by1 + bh + 10.4;
-            let act_btn = |ui: &mut Ui, p: &Painter, rect: Rect, id: &str, icon: Icon, icon_c: Color32, label: &str, primary: bool| -> bool {
-                let resp = ui.interact(rect, egui::Id::new(id), Sense::click());
-                let hov = resp.hovered();
-                if hov {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                if primary {
-                    let bg = if dark { pt::sky400() } else { pt::zinc900() };
-                    let bg = if hov { pt::mix(bg, Color32::from_rgb(64, 64, 70), if dark { 0.0 } else { 0.18 }) } else { bg };
-                    pt::shadow(p, rect, 10, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, 30));
-                    p.rect_filled(rect, CornerRadius::same(10), bg);
-                    let fg = pt::primary_fg(col);
-                    let f = pt::bold_font(12.5);
-                    let tw = pt::tw(p, label, &f);
-                    let gx = rect.center().x - (14.0 + 6.0 + tw) / 2.0;
-                    pt::icon(p, Rect::from_center_size(Pos2::new(gx + 7.0, rect.center().y), Vec2::splat(14.0)), icon, fg, 1.6);
-                    p.text(Pos2::new(gx + 20.0, rect.center().y), Align2::LEFT_CENTER, label, f, fg);
-                } else {
-                    let base = if dark { Color32::from_rgba_unmultiplied(col.elevated.r(), col.elevated.g(), col.elevated.b(), 200) } else { Color32::from_rgba_unmultiplied(248, 250, 252, 235) };
-                    let base = if hov { pt::mix(base, Color32::WHITE, if dark { 0.06 } else { 0.5 }) } else { base };
-                    pt::shadow(p, rect, 10, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, 14));
-                    pt::boxed(p, rect, 10, base, Stroke::new(1.0, if hov { pt::a(col.accent, 0.5) } else { pt::a(col.border, 0.9) }));
-                    let f = pt::bold_font(12.5);
-                    let tw = pt::tw(p, label, &f);
-                    let gx = rect.center().x - (14.0 + 6.0 + tw) / 2.0;
-                    pt::icon(p, Rect::from_center_size(Pos2::new(gx + 7.0, rect.center().y), Vec2::splat(14.0)), icon, icon_c, 1.6);
-                    p.text(Pos2::new(gx + 20.0, rect.center().y), Align2::LEFT_CENTER, label, f, ink);
-                }
-                resp.clicked()
-            };
-            if w >= 880.0 {
-            if act_btn(ui, &p, Rect::from_min_size(Pos2::new(bx1, by1), Vec2::new(bw, bh)), "ov_act_test", Icon::Zap, if dark { pt::sky400() } else { pt::sky500() }, "快速自检", false) {
-                post_test = true;
-            }
-            if act_btn(ui, &p, Rect::from_min_size(Pos2::new(bx2, by1), Vec2::new(bw, bh)), "ov_act_speed", Icon::Target, Tone::Amber.c500(), "测速出口", false) {
-                post_speed = true;
-            }
-            if act_btn(ui, &p, Rect::from_min_size(Pos2::new(bx1, by2), Vec2::new(bw, bh)), "ov_act_reload", Icon::Refresh, muted, "热重载", false) {
-                post_reload = true;
-            }
-            if act_btn(ui, &p, Rect::from_min_size(Pos2::new(bx2, by2), Vec2::new(bw, bh)), "ov_act_checkin", Icon::CalendarCheck, Color32::WHITE, "签到中心", true) {
-                go_view = Some(View::Checkin);
-            }
-            }
-        }
-
-        // ================= 区块 C：核心指标五联卡 =================
-        let kpi_y = hero_y + hero_h + 13.0;
-        let kpi_h = 180.0;
-        {
-            let r = Rect::from_min_size(Pos2::new(x, kpi_y), Vec2::new(w, kpi_h));
-            pt::card_shadow(&p, r, 16);
-            pt::boxed(&p, r, 16, pt::card_bg(col), Stroke::new(1.0, pt::a(col.border, if dark { 1.0 } else { 0.78 })));
-            // 表头
-            pt::tl(&p, "核心指标", r.min.x + 22.0, r.min.y + 17.0, 14.0, true, ink);
-            let tw = pt::tw(&p, "核心指标", &pt::bold_font(14.0));
-            pt::tl(&p, "五项关键计数", r.min.x + 22.0 + tw + 12.0, r.min.y + 17.5, 11.5, false, muted);
-            // 右侧装饰图标组
-            let dec = [Icon::Server, Icon::Users, Icon::BarChart, Icon::Gauge];
-            for (i, ic) in dec.iter().enumerate() {
-                let ix = r.max.x - 176.0 + i as f32 * 24.0;
-                pt::icon(&p, Rect::from_center_size(Pos2::new(ix, r.min.y + 17.0), Vec2::splat(13.0)), *ic, pt::a(muted, 0.75), 1.3);
-            }
-            pt::icon(&p, Rect::from_center_size(Pos2::new(r.max.x - 24.0, r.min.y + 17.0), Vec2::splat(12.0)), Icon::X, pt::a(muted, 0.8), 1.4);
-            let hl = pt::mix(col.border, col.accent, if dark { 0.2 } else { 0.12 });
-            p.hline(r.x_range(), r.min.y + 33.0, Stroke::new(1.0, hl));
-            // 五张注色卡
-            let pad = 13.0;
-            let cg = 10.0;
-            let cw = (r.width() - pad * 2.0 - cg * 4.0) / 5.0;
-            let cy0 = r.min.y + 45.6;
-            let ch = 121.6;
-            #[derive(Clone)]
-            struct KItem {
-                tone: Tone,
-                icon: Icon,
-                label: &'static str,
-                value: String,
-                total: String,
-                hint: String,
-                view: View,
-            }
-            let hint4 = format!("库存 {} · 国内 {} 节点", fmt_compact(pool_total as f64), fmt_compact(pool_cn as f64));
-            let hint5 = if running {
-                "正在后台分批执行签到…".to_string()
-            } else if normal_tokens > 0.0 {
-                format!("普通约 {} tok · 今日 +{}", fmt_compact(normal_tokens), fmt_compact(today_in))
-            } else {
-                format!("今日入账 {} · 异常 {}", fmt_compact(today_in), group_num(failing))
-            };
-            let items = [
-                KItem {
-                    tone: Tone::Green,
-                    icon: Icon::Server,
-                    label: "活跃站点",
-                    value: fmt_compact(groups_alive),
-                    total: if groups > 0.0 { format!("/ {}", fmt_compact(groups)) } else { String::new() },
-                    hint: format!("启用 {} 站 · 存活率 {:.0}%", fmt_compact(groups_enabled), site_ratio),
-                    view: View::Groups,
-                },
-                KItem {
-                    tone: Tone::Blue,
-                    icon: Icon::Users,
-                    label: "托管账号",
-                    value: fmt_compact(accounts),
-                    total: String::new(),
-                    hint: "跨全部分组池自动轮换".into(),
-                    view: View::Accounts,
-                },
-                KItem {
-                    tone: Tone::Violet,
-                    icon: Icon::Cpu,
-                    label: "可用模型",
-                    value: group_num(models),
-                    total: String::new(),
-                    hint: "支持多站点模糊别名路由".into(),
-                    view: View::Models,
-                },
-                KItem {
-                    tone: if pool_alive > 0 { Tone::Green } else { Tone::Rose },
-                    icon: Icon::Globe,
-                    label: "代理出口",
-                    value: group_num(pool_alive),
-                    total: String::new(),
-                    hint: hint4,
-                    view: View::Pool,
-                },
-                KItem {
-                    tone: if failing > 0 { Tone::Amber } else { Tone::Violet },
-                    icon: Icon::CalendarCheck,
-                    label: "今日签到",
-                    value: group_num(ok_today),
-                    total: if sites > 0.0 { format!("/ {}", fmt_compact(sites)) } else { String::new() },
-                    hint: hint5,
-                    view: View::Checkin,
-                },
-            ];
-            for (i, it) in items.iter().enumerate() {
-                let cr = Rect::from_min_size(Pos2::new(r.min.x + pad + i as f32 * (cw + cg), cy0), Vec2::new(cw, ch));
-                let resp = ui.interact(cr, egui::Id::new(("ov_kpi", i)), Sense::click());
-                let hov = resp.hovered();
-                if hov {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                pt::paint_tex(&p, &self.grads.tone[i], cr, 16, Stroke::new(1.0, pt::a(col.border, if dark { 1.0 } else { 0.8 })));
-                if hov {
-                    p.rect(cr, CornerRadius::same(16), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(it.tone.c500(), 0.55)), StrokeKind::Inside);
-                }
-                // 左侧 3px 色条
-                let bar = Rect::from_min_size(Pos2::new(cr.min.x, cr.min.y + 10.0), Vec2::new(3.0, cr.height() - 20.0));
-                p.rect_filled(bar, CornerRadius { nw: 0, sw: 0, ne: 2, se: 2 }, it.tone.c500());
-                // 标签 + 右上图标盒
-                let tcx = it.tone.c600();
-                pt::tl(&p, it.label, cr.min.x + 14.0, cr.min.y + 19.0, 11.5, true, muted);
-                let ib = Rect::from_min_size(Pos2::new(cr.max.x - 14.0 - 28.0, cr.min.y + 11.0), Vec2::splat(28.0));
-                p.rect_filled(ib, CornerRadius::same(8), pt::a(it.tone.c500(), if dark { 0.18 } else { 0.13 }));
-                pt::icon(&p, Rect::from_center_size(ib.center(), Vec2::splat(15.0)), it.icon, if dark { it.tone.c500() } else { tcx }, 1.55);
-                // 主数值 + / total
-                let bigf = pt::bold_font(27.0);
-                let vx = cr.min.x + 14.0;
-                let vy = cr.min.y + 50.0;
-                let brect = p.text(Pos2::new(vx, vy), Align2::LEFT_CENTER, &it.value, bigf, tcx);
-                if !it.total.is_empty() {
-                    p.text(Pos2::new(brect.max.x + 6.0, vy + 4.0), Align2::LEFT_CENTER, &it.total, pt::ui_font(13.0), muted);
-                }
-                // 提示文字（底部，超宽裁切）
-                let clip = p.with_clip_rect(Rect::from_min_max(Pos2::new(cr.min.x + 10.0, cr.min.y), Pos2::new(cr.max.x - 8.0, cr.max.y - 1.0)));
-                clip.text(Pos2::new(vx, cr.max.y - 18.0), Align2::LEFT_CENTER, &it.hint, pt::ui_font(11.0), muted);
-                if resp.clicked() {
-                    go_view = Some(it.view);
-                }
-            }
-        }
-
-        // ================= 区块 D：请求吞吐趋势 + 健康度与出口分布 =================
-        let row_y = kpi_y + kpi_h + 13.0;
-        let row_h = 252.0;
-        let rgap = 14.0;
-        let lw = ((w - rgap) * 0.598).floor();
-        let rw = w - rgap - lw;
-        // ----- 左：请求吞吐趋势 -----
-        {
-            let r = Rect::from_min_size(Pos2::new(x, row_y), Vec2::new(lw, row_h));
-            pt::card_shadow(&p, r, 16);
-            pt::boxed(&p, r, 16, pt::card_bg(col), Stroke::new(1.0, pt::a(col.border, if dark { 1.0 } else { 0.78 })));
-            let head_h = 58.0;
-            pt::paint_tex_cr(&p, &self.grads.band, Rect::from_min_size(r.min, Vec2::new(r.width(), head_h)), CornerRadius { nw: 16, ne: 16, sw: 0, se: 0 }, Stroke::NONE);
-            p.hline(r.x_range(), r.min.y + head_h, Stroke::new(1.0, pt::mix(col.border, col.accent, if dark { 0.25 } else { 0.22 })));
-            let ser = jarr(&series, "series");
-            let mut sum_ok = 0i64;
-            let mut sum_fail = 0i64;
-            for b in ser.iter() {
-                sum_ok += jint(b, "ok");
-                sum_fail += jint(b, "fail");
-            }
-            let has_data = !ser.is_empty() && (sum_ok + sum_fail) > 0;
-            pt::tl(&p, "请求吞吐趋势", r.min.x + 22.0, r.min.y + 15.0, 13.0, true, ink);
-            let ttw = pt::tw(&p, "请求吞吐趋势", &pt::bold_font(13.0));
-            let sub = if has_data { format!("累计成功 {} · 失败 {}", group_num(sum_ok), group_num(sum_fail)) } else { "按分钟统计成功 / 失败请求数".to_string() };
-            pt::tl(&p, &sub, r.min.x + 22.0 + ttw + 12.0, r.min.y + 15.0, 11.5, false, muted);
-            // 第二行：迷你图表类型图标 + 分段 15m/30m/60m + ×
-            let row2 = r.min.y + 39.0;
-            let mut ix = r.min.x + 18.0;
-            for (k, ic) in [Icon::BarChart, Icon::PieChart, Icon::LineChart].iter().enumerate() {
-                let active = k == 2;
-                let ir = Rect::from_min_size(Pos2::new(ix, row2 - 11.0), Vec2::new(22.0, 22.0));
-                if active {
-                    pt::shadow(&p, ir, 6, [0, 1], 2, Color32::from_rgba_unmultiplied(15, 23, 42, 26));
-                    pt::boxed(&p, ir, 6, col.surface, Stroke::new(1.0, pt::a(col.border, 0.8)));
-                }
-                pt::icon(&p, Rect::from_center_size(ir.center(), Vec2::splat(13.0)), *ic, if active { ink } else { pt::a(muted, 0.85) }, 1.4);
-                ix += 26.0;
-            }
-            // 分段控件
-            let seg_x = ix + 11.0;
-            let seg_h = 28.0;
-            let seg_items = [("15m", 15u64), ("30m", 30u64), ("60m", 60u64)];
-            let sf = pt::ui_font(12.0);
-            let mut widths = [0.0f32; 3];
-            for (i, (lab, _)) in seg_items.iter().enumerate() {
-                widths[i] = pt::tw(&p, lab, &sf) + 20.0;
-            }
-            let seg_w: f32 = 6.0 + widths.iter().sum::<f32>();
-            let seg = Rect::from_min_size(Pos2::new(seg_x, row2 - seg_h / 2.0), Vec2::new(seg_w, seg_h));
-            pt::boxed(&p, seg, 10, if dark { col.elevated } else { Color32::from_rgb(247, 249, 251) }, Stroke::new(1.0, pt::a(col.border, 0.7)));
-            let mut sx = seg.min.x + 3.0;
-            for (i, (lab, mins)) in seg_items.iter().enumerate() {
-                let active = self.series_min == *mins;
-                let sr = Rect::from_min_size(Pos2::new(sx, seg.min.y + 3.0), Vec2::new(widths[i], seg_h - 6.0));
-                let resp = ui.interact(sr, egui::Id::new(("ov_seg", i)), Sense::click());
-                if resp.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                if active {
-                    pt::shadow(&p, sr, 7, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, 34));
-                    pt::boxed(&p, sr, 7, col.surface, Stroke::new(1.0, pt::a(col.border, 0.6)));
-                }
-                pt::tm(&p, lab, sr.center().x, sr.center().y, 12.0, active, if active { ink } else if resp.hovered() { ink } else { muted });
-                if resp.clicked() && self.series_min != *mins {
-                    new_min = Some(*mins);
-                }
-                sx += widths[i];
-            }
-            pt::icon(&p, Rect::from_center_size(Pos2::new(r.max.x - 28.0, row2), Vec2::splat(12.0)), Icon::X, pt::a(muted, 0.8), 1.4);
-            // 主体
-            let body_top = r.min.y + head_h;
-            let bx0 = r.min.x + 22.0;
-            let bx1 = r.max.x - 22.0;
-            if !has_data {
-                for gy in [body_top + 18.0, body_top + 84.0, body_top + 160.0] {
-                    let shapes = egui::Shape::dashed_line(&[Pos2::new(bx0, gy), Pos2::new(bx1, gy)], Stroke::new(1.0, pt::a(muted, 0.28)), 4.0, 4.0);
-                    p.extend(shapes);
-                }
-                let label = "等待第一批请求";
-                let f = pt::ui_font(11.5);
-                let cw = pt::tw(&p, label, &f) + 24.0;
-                let c = Rect::from_min_size(Pos2::new(r.center().x - cw / 2.0, body_top + 172.0), Vec2::new(cw, 24.0));
-                pt::shadow(&p, c, 12, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, 16));
-                pt::boxed(&p, c, 12, col.surface, Stroke::new(1.0, pt::a(col.border, 0.85)));
-                pt::tm(&p, label, c.center().x, c.center().y, 11.5, false, muted);
-            } else {
-                // 折线图
-                let top = body_top + 16.0;
-                let bottom = r.max.y - 34.0;
-                for gy in [top, (top + bottom) / 2.0, bottom] {
-                    let shapes = egui::Shape::dashed_line(&[Pos2::new(bx0, gy), Pos2::new(bx1, gy)], Stroke::new(1.0, pt::a(muted, 0.22)), 4.0, 4.0);
-                    p.extend(shapes);
-                }
-                let n = ser.len();
-                let maxv = ser.iter().map(|b| (jint(b, "ok") + jint(b, "fail")) as f64).fold(1.0f64, f64::max);
-                let px = |i: usize| -> f32 {
-                    if n <= 1 {
-                        r.center().x
-                    } else {
-                        bx0 + (i as f32 / (n - 1) as f32) * (bx1 - bx0)
-                    }
-                };
-                let py = |v: f64| -> f32 { bottom - (v / maxv).clamp(0.0, 1.0) as f32 * (bottom - top) };
-                let ok_pts: Vec<Pos2> = ser.iter().enumerate().map(|(i, b)| Pos2::new(px(i), py(jint(b, "ok") as f64))).collect();
-                let fail_pts: Vec<Pos2> = ser.iter().enumerate().map(|(i, b)| Pos2::new(px(i), py(jint(b, "fail") as f64))).collect();
-                if ok_pts.len() >= 2 {
-                    // 面积
-                    let mut area = ok_pts.clone();
-                    area.push(Pos2::new(ok_pts.last().unwrap().x, bottom));
-                    area.push(Pos2::new(ok_pts[0].x, bottom));
-                    p.add(egui::Shape::convex_polygon(area, pt::a(Tone::Green.c500(), 0.12), Stroke::NONE));
-                    p.add(egui::Shape::line(ok_pts.clone(), Stroke::new(2.0, Tone::Green.c500())));
-                    p.add(egui::Shape::line(fail_pts.clone(), Stroke::new(1.6, Tone::Rose.c500())));
-                } else if let Some(pt0) = ok_pts.first() {
-                    p.circle_filled(*pt0, 2.5, Tone::Green.c500());
-                }
-                let rate = if sum_ok + sum_fail > 0 { sum_ok as f64 / (sum_ok + sum_fail) as f64 * 100.0 } else { 0.0 };
-                let foot_l = format!("成功率 {:.1}% · 总 {} 次", rate, group_num(sum_ok + sum_fail));
-                pt::tmono_l(&p, &foot_l, bx0, r.max.y - 18.0, 10.5, muted);
-                if let Some(last) = ser.last() {
-                    let foot_r = format!("最新点 {}", fmt_hm(jint(last, "ts")));
-                    pt::tmono_r(&p, &foot_r, bx1, r.max.y - 18.0, 10.5, muted);
-                }
-            }
-        }
-        // ----- 右：健康度与出口分布 -----
-        {
-            let r = Rect::from_min_size(Pos2::new(x + lw + rgap, row_y), Vec2::new(rw, row_h));
-            pt::card_shadow(&p, r, 16);
-            pt::boxed(&p, r, 16, pt::card_bg(col), Stroke::new(1.0, pt::a(col.border, if dark { 1.0 } else { 0.78 })));
-            let head_h = 58.0;
-            pt::paint_tex_cr(&p, &self.grads.band, Rect::from_min_size(r.min, Vec2::new(r.width(), head_h)), CornerRadius { nw: 16, ne: 16, sw: 0, se: 0 }, Stroke::NONE);
-            p.hline(r.x_range(), r.min.y + head_h, Stroke::new(1.0, pt::mix(col.border, col.accent, if dark { 0.25 } else { 0.22 })));
-            pt::tl(&p, "健康度与出口分布", r.min.x + 22.0, r.min.y + 15.0, 13.0, true, ink);
-            let ttw = pt::tw(&p, "健康度与出口分布", &pt::bold_font(13.0));
-            let use_req = total_req > 0;
-            let sub = if use_req { "基于实时调用成功率" } else { "基于站池存活与出口地域" };
-            pt::tl(&p, sub, r.min.x + 22.0 + ttw + 12.0, r.min.y + 15.0, 11.5, false, muted);
-            // 第二行：图标组 + 百分比胶囊 + ×
-            let row2 = r.min.y + 39.0;
-            let mut ix = r.min.x + 18.0;
-            for (k, ic) in [Icon::Gauge, Icon::BarChart, Icon::PieChart].iter().enumerate() {
-                let active = k == 0;
-                let ir = Rect::from_min_size(Pos2::new(ix, row2 - 11.0), Vec2::new(22.0, 22.0));
-                if active {
-                    pt::shadow(&p, ir, 6, [0, 1], 2, Color32::from_rgba_unmultiplied(15, 23, 42, 26));
-                    pt::boxed(&p, ir, 6, col.surface, Stroke::new(1.0, pt::a(col.border, 0.8)));
-                }
-                pt::icon(&p, Rect::from_center_size(ir.center(), Vec2::splat(13.0)), *ic, if active { ink } else { pt::a(muted, 0.85) }, 1.4);
-                ix += 26.0;
-            }
-            let h_tone = if health >= 85.0 {
-                Tone::Green
-            } else if health >= 55.0 {
-                Tone::Amber
-            } else {
-                Tone::Rose
-            };
-            let pill_lbl = if use_req { format!("成功率 {:.0}%", health) } else { format!("站点 {:.0}%", site_ratio) };
-            {
-                let f = pt::bold_font(11.5);
-                let pw = pt::tw(&p, &pill_lbl, &f) + 20.0;
-                let pr = Rect::from_min_size(Pos2::new(ix + 11.0, row2 - 10.5), Vec2::new(pw, 21.0));
-                p.rect_filled(pr, CornerRadius::same(11), pt::a(h_tone.c500(), if dark { 0.22 } else { 0.17 }));
-                pt::tm(&p, &pill_lbl, pr.center().x, pr.center().y, 11.5, true, if dark { h_tone.c500() } else { h_tone.c600() });
-            }
-            pt::icon(&p, Rect::from_center_size(Pos2::new(r.max.x - 26.0, row2), Vec2::splat(12.0)), Icon::X, pt::a(muted, 0.8), 1.4);
-            // 环形图
-            let dc = Pos2::new(r.min.x + 62.4, r.min.y + 128.8);
-            let ring_r: f32 = 30.0;
-            let stroke_w: f32 = 6.4;
-            let track_c = if dark { Color32::from_rgba_unmultiplied(255, 255, 255, 20) } else { Color32::from_rgba_unmultiplied(128, 128, 145, 42) };
-            p.circle_stroke(dc, ring_r, Stroke::new(stroke_w, track_c));
-            let frac = (health / 100.0).clamp(0.0, 1.0) as f32;
-            let arc_c = h_tone.c500();
-            if frac > 0.0 {
-                let total_deg: f32 = frac * 360.0;
-                let steps = ((total_deg / 3.0).ceil() as usize).max(2);
-                let mut pts = Vec::with_capacity(steps + 1);
-                for i in 0..=steps {
-                    let ang = (-90.0 + total_deg * i as f32 / steps as f32).to_radians();
-                    pts.push(Pos2::new(dc.x + ring_r * ang.cos(), dc.y + ring_r * ang.sin()));
-                }
-                p.add(egui::Shape::line(pts.clone(), Stroke::new(stroke_w, arc_c)));
-                // 圆角端帽
-                p.circle_filled(pts[0], stroke_w / 2.0, arc_c);
-                p.circle_filled(*pts.last().unwrap(), stroke_w / 2.0, arc_c);
-            }
-            pt::tm(&p, &format!("{:.0}%", health), dc.x, dc.y - 4.0, 16.0, true, ink);
-            pt::tm(&p, if use_req { "成功率" } else { "活站率" }, dc.x, dc.y + 10.5, 10.0, false, muted);
-            // 右侧三行状态
-            let lx = r.min.x + 112.0;
-            let vx = r.max.x - 16.0;
-            let rows = [
-                ("通配兜底", if wildcard { "已启用".to_string() } else { "已关闭".to_string() }, if wildcard { ink } else { muted }, false),
-                ("代理作用域", if scope.is_empty() { "-".to_string() } else { scope.clone() }, ink, true),
-                ("签到异常", if failing > 0 { format!("{} 站", group_num(failing)) } else { "无异常".to_string() }, if failing > 0 { Tone::Rose.c500() } else { Tone::Green.c600() }, false),
-            ];
-            for (i, (lab, val, vc, mono_flag)) in rows.iter().enumerate() {
-                let ry = r.min.y + 104.0 + i as f32 * 23.0;
-                pt::tl(&p, lab, lx, ry, 11.5, false, muted);
-                if *mono_flag {
-                    pt::tmono_r(&p, val, vx, ry, 11.5, *vc);
-                } else {
-                    pt::tr(&p, val, vx, ry, 11.5, failing > 0 && i == 2, *vc);
-                }
-            }
-            // 分隔线 + 活跃代理地区 Top 5
-            p.hline((r.min.x + 20.0)..=(r.max.x - 20.0), r.min.y + 176.0, Stroke::new(1.0, pt::a(col.border, 0.85)));
-            pt::tl(&p, "活跃代理地区 Top 5", r.min.x + 22.0, r.min.y + 194.0, 11.5, false, muted);
-            let link = "管理出口 →";
-            let lf = pt::bold_font(11.5);
-            let lw_ = pt::tw(&p, link, &lf);
-            let lrect = Rect::from_min_size(Pos2::new(r.max.x - 22.0 - lw_ - 4.0, r.min.y + 183.0), Vec2::new(lw_ + 8.0, 22.0));
-            let lr = ui.interact(lrect, egui::Id::new("ov_manage_pool"), Sense::click());
-            let lc = if lr.hovered() { if dark { pt::sky400() } else { pt::sky500() } } else if dark { pt::sky400() } else { pt::sky600() };
-            if lr.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            p.text(Pos2::new(r.max.x - 22.0, r.min.y + 194.0), Align2::RIGHT_CENTER, link, lf, lc);
-            if lr.clicked() {
-                go_view = Some(View::Pool);
-            }
-            // 地域条（超出卡片底部则裁切，和旧版 overflow-hidden 一致）
-            let countries = jarr(&pool, "countries");
-            let max_n = countries.iter().map(|c| jf(c, "n")).fold(1.0f64, f64::max);
-            let clip = p.with_clip_rect(Rect::from_min_max(Pos2::new(r.min.x, r.min.y + head_h), Pos2::new(r.max.x, r.max.y - 1.0)));
-            let bar_x0 = r.min.x + 54.0;
-            let bar_x1 = r.max.x - 62.0;
-            for (i, c) in countries.iter().take(5).enumerate() {
-                let ry = r.min.y + 217.0 + i as f32 * 21.0;
-                let code = jstr(c, "code");
-                let code = if code.is_empty() { "??" } else { code };
-                let code_str = if code == "??" { "??".to_string() } else { code.to_uppercase() };
-                let n = jf(c, "n");
-                clip.text(Pos2::new(r.min.x + 22.0, ry), Align2::LEFT_CENTER, &code_str, FontId::monospace(11.5), ink);
-                let track = Rect::from_min_size(Pos2::new(bar_x0, ry - 3.0), Vec2::new(bar_x1 - bar_x0, 6.0));
-                clip.rect_filled(track, CornerRadius::same(3), if dark { Color32::from_rgba_unmultiplied(255, 255, 255, 16) } else { Color32::from_rgb(236, 240, 244) });
-                let frac_w = ((n / max_n).max(0.04) as f32 * track.width()).max(6.0);
-                let fill = Rect::from_min_size(track.min, Vec2::new(frac_w.min(track.width()), 6.0));
-                let mut rs = egui::epaint::RectShape::new(fill, CornerRadius::same(3), Color32::WHITE, Stroke::NONE, StrokeKind::Inside);
-                rs = rs.with_texture(self.grads.region.id(), Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)));
-                clip.add(egui::Shape::Rect(rs));
-                clip.text(Pos2::new(r.max.x - 16.0, ry), Align2::RIGHT_CENTER, fmt_int(n.round() as i64), FontId::monospace(10.5), muted);
-            }
-        }
-
-        // ================= 交互结果落地 =================
-        if let Some(t) = copy_text {
-            ui.ctx().copy_text(t);
-        }
-        if post_test {
-            self.api.post("/api/test", Some(json!({"model": "glm-flash", "prompt": "ping"})), Some("自检完成".into()), vec!["stats", "series", "view"]);
-        }
-        if post_speed {
-            self.api.post("/api/proxy/refresh", Some(json!({"verify": true, "limit": 0})), Some("已触发出口测速".into()), vec!["stats", "series", "view"]);
-        }
-        if post_reload {
-            self.api.post("/api/reload", None, Some("配置已重载".into()), vec!["stats", "series", "view"]);
-        }
-        if let Some(m) = new_min {
-            self.series_min = m;
-            let path = format!("/api/series?minutes={}", self.series_min);
-            self.fail_at.remove("series");
-            self.api.get_force("series", &path);
-        }
-        if let Some(v) = go_view {
-            self.set_view(v);
-        }
-        if let Some(t) = toast_msg {
-            self.toast = Some((t, Instant::now()));
-        }
-    }
-
     // ---------- 接入站点 ----------
     fn view_groups(&mut self, ui: &mut Ui, col: &Colors) {
         page_header(ui, col, "接入站点", "站点、分组、可用性与测速的统一运维入口");
@@ -3934,7 +3265,7 @@ impl NativeApp {
                         self.theme_idx = i;
                         theme::apply(&self.ctx, i);
                         self.grads = Grads::build(&self.ctx, &self.col());
-                        save_prefs(t.id, self.view.id());
+                        self.save_prefs();
                         self.ctx.request_repaint();
                     }
                 }

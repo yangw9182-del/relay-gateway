@@ -60018,6 +60018,46 @@ v0.2.334（§4.437）的纯 Rust egui 界面已经落地，但实测与用户反
 2. 旧 React Web 面板 `Subscriptions.tsx`/`Plugins.tsx` 与原生界面功能已对齐；如需完全一致可继续补「标签」编辑与 provider `base_url` 覆盖 UI。
 3. 卡死修复后若仍出现长时间阻塞，优先检查 `spawn_caps` 的 `probe_model` 与 `spawn_reload` 的 `Snapshot::load` 是否也在热路径上做同步 IO。
 
+### 4.439 模块化总览仪表盘 + 16 动效 / 玻璃拟态 + 命令面板 + 图表视图切换：v0.2.336
+
+#### 4.439.1 本轮范围与依据
+
+用户再次要求「再优化，再优化，把之前说的拿出来再看看、再对比一下，到底有什么不足」。本轮把此前提出的全部「体验类」需求一次性落进纯 Rust egui 原生界面，逐条对照旧 React/WebView2 总览页（`desktop/src/pages/Overview.tsx`、`components/overview/*`、`lib/dashboard.ts`、`lib/motion.ts`）：
+
+- **总览 = 可自由拖拽/缩放的模块化仪表盘**：旧 React 版每个模块有独立卡片、可增删、可切换图表类型、可拖拽重排；纯 Rust 版 v0.2.335 还是固定顺序的纵向堆叠，不能动。
+- **图表类型可切换**：折线 / 柱状 / 条形 / 环形 / 明细，每个模块独立记忆。
+- **16 种可选动效**：Spotlight、Scroll Reveal、Border Beam、Magnetic、Scrolltelling、3D Tilt、Text Scramble、Shimmer、Parallax、Count Up、Hover Lift、Typewriter、Stagger、Marquee、Spring、Easing，按模块开关；全局有「界面动效 / 省电模式 / 玻璃拟态 / 减少动效」。
+- **微交互 100–200ms、浮层 200–300ms、只做 transform/opacity、尊重系统「减少动态效果」、CPU 空闲零重绘**。
+- **玻璃拟态**：半透明卡面 + 顶部高光。
+- **真实命令面板 Ctrl+K**：旧 React 有 `CommandPalette.tsx`，纯 Rust 版此前只能点顶栏搜索框跳转。
+- **预设布局**：运维视图 / 成本视图 / 极简视图 / 全部模块。
+
+#### 4.439.2 改动清单
+
+| 文件 | 处理 | 说明 |
+|---|---|---|
+| `crates/gw-desktop/src/dash.rs` | 新增（~19 KB） | 布局模型：`COLS=12`、`ROW_PITCH=19.0`；14 个模块模板 `TEMPLATES`（hero / kpi / traffic / health / tiers / hot / calls / connect / checkinCal / modelRank / failRank / ops / freeQuota / cost，各带默认 x/y/w/h、min_w/min_h、可选图表模式 modes）；4 个预设 `PRESETS`（ops 运维视图 / cost 成本视图 / minimal 极简视图 / full 全部模块）；`Inst{key,tpl,x,y,w,h,title,fx,mode}` 含 `display_title/eff_mode/fx_on/toggle_fx`；`Dash{inst,locked,preset,seq}` 含 `has/apply_preset/toggle_tpl/add_instance/duplicate/remove/reset_layout/resolve_overlaps/pack`；`FX[16]`（id,名称,说明,开销 1–3）、`DEFAULT_FX=[hoverLift,easing,countUp,scrollReveal]`、`Motion{enabled,power_saver,glass,reduce_motion,defaults}`；`fx_on` 规则：默认开的动效除非显式排除否则开，非默认除非显式加入否则关；`!motion.enabled||reduce_motion` 全关；`power_saver` 时自动停用开销 ≥3 的重动效 |
+| `crates/gw-desktop/src/ui.rs` | 扩展 | `mod ov; mod ovcharts; mod ovcmd; mod ovmods; mod ovpanels;`；`Prefs` 新增 `dash`、`motion`，`load_prefs` 读取、`save_prefs` 原子写回 `ui_prefs.json` 的 `dash/motion`；`NativeApp` 新增 `cmd_open/cmd_query/cmd_sel/cmd_focus/fx_panel/mod_panel/ov_menu/ov_drag/rename_key/rename_text/rename_focus/ov_epoch/ov_fail_only/ov_arm_rebind/ov_anchor`；`wants()` 总览新增数据源：`groups_full`（`/api/groups?offset=0&limit=2000&enabled=1`，15s，tiers/hot 用）、`models_list`（`/api/models`，60s，freeQuota 用）、`ledger`（`/api/usage/ledger`，30s，modelRank/cost 用）、`calls`（`/api/calls?limit=60`，5s，calls/failRank 用）；顶栏 Ctrl+K 或搜索框回车打开命令面板；`ui()` 在 toast 层后调用 `cmd_overlay`；移除旧的纵向 `view_overview`，改调 `view_overview`（`ov::overview`） |
+| `crates/gw-desktop/src/main.rs` | 扩展 | `mod dash;` |
+| `crates/gw-desktop/src/ui/ovcharts.rs` | 新增（~9 KB） | 自绘图表库：`hue(i)` 调色板、`Row{label,value,text,color}`、水平条形 `hbar`、垂直柱状 `vbar`、环形 `donut`（环心主/副文案）、折线 `line_chart` / 双色 `line_chart2`（面积渐变 + 网格）、空态 `empty_state`、徽章 `badge` |
+| `crates/gw-desktop/src/ui/ov.rs` | 新增（~40 KB） | 总览网格与卡片外壳：`OvDrag` / `OvData` / `OvOut`；`draw_header`（刷新 / 锁定 / 动效面板 / 4 预设 / 模块管理 / `{n} 块`）；`overview()`：12 栏网格，卡片 `x0+gx*(colw+10), y0+gy*19, w=gw*colw+(gw-1)*10, h=gh*19-10`；入场动画 `anim01`（0.28s，stagger 延迟 (i%8)*35ms，spring/easing 曲线）仅在开启 scrollReveal/stagger/easing/spring/scrolltelling 时运行；悬停抬升 `animate_bool_with_time(0.15s)`；玻璃拟态卡面（半透明 + 顶部 sheen 网格）；`draw_card_fx`（Spotlight 径向柔光网格、3D Tilt 偏移增强、Border Beam 沿边 1.1s 高光游走、Shimmer 斜向光带 0.9s、Marquee 底部跑马条 1s，全部只在悬停时触发且最多驱动 1 秒重绘）；标题栏：左键拖拽（网格吸附 + 边界夹取 + 松手 `resolve_overlaps`）、双击内联改名（Enter/失焦提交、Esc 取消）、右侧 4 个控件（图表模式 / 该块动效 / 复制副本 / 隐藏）；8 向缩放热区（L/R/T/B + 4 角，带对应鼠标指针）按 `min_w/min_h` 夹取；内容区 `with_clip_rect` 裁剪 + `multiply_opacity`；副作用统一回放（复制文本、POST 操作、时间窗切换、强制刷新、保存偏好、切视图、toast）；最后调用 `ovpanels::draw` |
+| `crates/gw-desktop/src/ui/ovmods.rs` | 新增（~34 KB） | 模块内容绘制（内联 6 个 + `draw_body` 分发）：`hero` 接入地址/入口密钥复制、一键自检/测速/热重载/去签到 4 按钮、窄卡自适应；`kpi` 5 张注色卡片（站点/账号/模型/出口/签到）数字滚动 Count Up、点击跳转对应视图；`traffic` 流量（15/30/60m 切换、折线/柱状/条形/环形/明细 5 模式）；`health` 健康度（环形/条形/明细 + 国家/地区条形 + 管理出口）；`connect` 接入信息（API 地址复制、内核架构、启动时间、重置冷却、复制 cURL）；`ops` 6 格快捷运维（一键签到 / 测速出口 / 热重载 / 在线试调 / 拉取新出口 / 全部换绑二次确认 3.2s） |
+| `crates/gw-desktop/src/ui/ovmods/extra.rs` | 新增（~26 KB） | 其余 8 个模块：`tiers` 出口分级、`hot` 热门站点、`calls` 调用流水（只看失败开关）、`checkinCal` 签到概览、`modelRank` 模型热度（账本）、`failRank` 失败诊断（按 err_kind/HTTP 状态归类）、`freeQuota` 免费模型、`cost` 成本估算（¥/$、汇率、by_model）；统一 `head()` 标题行 + 模式小胶囊（`mode` 直接写回 `inst.mode`）+ `link()` 跳转 + `mode_chart()` 按模式渲染 |
+| `crates/gw-desktop/src/ui/ovpanels.rs` | 新增（~14 KB） | 浮层：动效与性能面板（4 个开关 + 16 动效胶囊 + 开销圆点 + 省电自动停用 ●●●）；模块管理面板（4 预设、14 模板勾选、每模板「＋」加副本、重置布局、锁定、说明）；单块弹出菜单（`mode` 图表模式单选、`fx` 16 动效开关）；点击外部 / Esc 关闭 |
+| `crates/gw-desktop/src/ui/ovcmd.rs` | 新增（~16 KB） | Ctrl+K 命令面板：居中 580px 浮层 + 半透明遮罩，输入框自动聚焦，↑↓ 选择 / Enter 执行 / Esc 关闭 / 鼠标悬停与点击；条目分区：13 个视图（含中英文关键词）、9 个操作（刷新全部/自检/测速/热重载/签到/重置冷却/切换主题/置顶/打开 Web 面板）、8 套主题、已缓存站点直达（≤5）、已缓存模型直达（≤5）、兜底「在接入站点中搜索」 |
+| `Cargo.toml` / `Cargo.lock` / `desktop/package.json` / `desktop/package-lock.json` / `crates/gw-desktop/tauri.conf.json` | 版本 | 0.2.335 → 0.2.336 |
+
+#### 4.439.3 关键设计
+
+- **布局持久化**：`ui_prefs.json` 从 `{theme,view}` 扩展为 `{theme,view,dash,motion}`；首次启动无 `dash` 时 `Dash::default()` = `full` 预设（14 块全开）；任何拖拽/缩放/改名/增删/模式切换/动效开关完成时立即 `save_prefs()`，重启后原样恢复。
+- **网格与防重叠**：12 栏 · 行高 19px · 间距 10px；拖拽按整格吸附；缩放受模板 `min_w/min_h` 与 12 栏宽度约束；松手与增删后调用 `resolve_overlaps()`（最多 80 轮把被压住的卡片向下推），保留用户手动间隙。
+- **动效预算与零空转**：所有动效只由交互或入场触发，使用 egui 的 `animate_*_with_time` / 自管临时时间；动画跑完即停止请求重绘。默认 16 个动效里只开 4 个轻量的（Hover Lift / Easing / Count Up / Scroll Reveal）；省电模式自动停用开销 ●●● 的 Shimmer / Marquee / Border Beam；「减少动效」与全局关闭立即让所有卡片走 `a=1.0` 静态分支；Spotlight/Border Beam/Shimmer/Marquee 等只在指针悬停该卡片时绘制；拖拽只在按住期间 `request_repaint`；命令面板只做 0.2s 淡入。
+- **对照旧 React 的差距**：旧 React 的布局用拖拽手柄 + `dashboard.ts` 的同类模型；本轮 Rust 版在此基础上增加了双击改名、复制副本、8 向缩放、单块 16 动效与 `power_saver` 预算，且完全没有 WebView2 进程。
+
+#### 4.439.4 发布与验收
+
+（待 CI 完成后回填）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

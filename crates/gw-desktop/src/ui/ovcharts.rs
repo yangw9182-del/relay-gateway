@@ -1,0 +1,217 @@
+//! §4.439：总览积木用到的轻量自绘图表（条形 / 柱状 / 环形 / 折线），零外部依赖。
+
+use super::*;
+
+/// 统一色板（与核心指标五联卡一致）。
+pub(super) fn hue(i: usize) -> Color32 {
+    match i % 5 {
+        0 => Tone::Blue.c500(),
+        1 => Tone::Green.c500(),
+        2 => Tone::Violet.c500(),
+        3 => Tone::Amber.c500(),
+        _ => Tone::Rose.c500(),
+    }
+}
+
+/// 图表行：标签、数值、右侧展示文本、颜色。
+pub(super) struct Row {
+    pub label: String,
+    pub value: f64,
+    pub text: String,
+    pub color: Color32,
+}
+
+impl Row {
+    pub(super) fn new(label: impl Into<String>, value: f64, text: impl Into<String>, color: Color32) -> Self {
+        Row { label: label.into(), value, text: text.into(), color }
+    }
+}
+
+/// 横向条形图：标签 | 轨道 + 填充 | 右对齐数值。
+pub(super) fn hbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors, row_h: f32) -> usize {
+    if rows.is_empty() || rect.height() < 12.0 || rect.width() < 80.0 {
+        return 0;
+    }
+    let dark = col.dark;
+    let maxv = rows.iter().map(|r| r.value).fold(0.0f64, f64::max).max(1e-9);
+    let mut tw_max = 0.0f32;
+    let f_lab = pt::ui_font(11.5);
+    let f_val = pt::mono_font(10.5);
+    for r in rows {
+        tw_max = tw_max.max(pt::tw(p, &r.label, &f_lab));
+    }
+    let lw = tw_max.clamp(36.0, (rect.width() * 0.42).max(36.0));
+    let vw = 64.0f32.min(rect.width() * 0.22);
+    let track_x0 = rect.min.x + lw + 9.0;
+    let track_x1 = (rect.max.x - vw - 8.0).max(track_x0 + 12.0);
+    let mut n = 0usize;
+    for (i, r) in rows.iter().enumerate() {
+        let cy = rect.min.y + row_h * (i as f32 + 0.5);
+        if cy > rect.max.y - row_h * 0.3 {
+            break;
+        }
+        let fg = col.ink;
+        let lp = p.with_clip_rect(Rect::from_min_max(rect.min, Pos2::new(track_x0 - 4.0, rect.max.y)));
+        lp.text(Pos2::new(rect.min.x, cy), Align2::LEFT_CENTER, &r.label, f_lab.clone(), fg);
+        let track = Rect::from_min_max(Pos2::new(track_x0, cy - 3.5), Pos2::new(track_x1, cy + 3.5));
+        let tc = if dark { Color32::from_rgba_unmultiplied(255, 255, 255, 16) } else { Color32::from_rgb(236, 240, 244) };
+        p.rect_filled(track, CornerRadius::same(4), tc);
+        let frac = (r.value / maxv).clamp(0.0, 1.0) as f32;
+        let w = (frac * track.width()).max(if r.value > 0.0 { 6.0 } else { 0.0 }).min(track.width());
+        if w > 0.0 {
+            p.rect_filled(Rect::from_min_size(track.min, Vec2::new(w, 7.0)), CornerRadius::same(4), r.color);
+        }
+        p.text(Pos2::new(rect.max.x, cy), Align2::RIGHT_CENTER, &r.text, f_val.clone(), col.muted);
+        n += 1;
+    }
+    n
+}
+
+/// 纵向柱状图：底部基线，柱顶圆角，柱宽自适应；标签在柱子下方。
+pub(super) fn vbar(p: &Painter, rect: Rect, rows: &[Row], col: &Colors) -> usize {
+    if rows.is_empty() || rect.height() < 40.0 || rect.width() < 60.0 {
+        return 0;
+    }
+    let dark = col.dark;
+    let lab_h = 18.0f32;
+    let val_h = 14.0f32;
+    let base_y = rect.max.y - lab_h;
+    let top_y = rect.min.y + val_h;
+    let maxv = rows.iter().map(|r| r.value).fold(0.0f64, f64::max).max(1e-9);
+    let n = rows.len();
+    let slot = rect.width() / n as f32;
+    let bw = (slot * 0.56).clamp(4.0, 30.0);
+    // 基线
+    let line_c = if dark { Color32::from_rgba_unmultiplied(255, 255, 255, 26) } else { Color32::from_rgb(226, 232, 240) };
+    p.hline(rect.x_range(), base_y, Stroke::new(1.0, line_c));
+    let f_val = pt::mono_font(9.5);
+    for (i, r) in rows.iter().enumerate() {
+        let cx = rect.min.x + slot * (i as f32 + 0.5);
+        let frac = (r.value / maxv).clamp(0.0, 1.0) as f32;
+        let h = ((base_y - top_y) * frac).max(if r.value > 0.0 { 2.0 } else { 0.0 });
+        if h > 0.0 {
+            let br = Rect::from_min_max(Pos2::new(cx - bw / 2.0, base_y - h), Pos2::new(cx + bw / 2.0, base_y));
+            let cr = CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 };
+            p.rect_filled(br, cr, r.color);
+            p.text(Pos2::new(cx, base_y - h - 7.0), Align2::CENTER_CENTER, &r.text, f_val.clone(), col.muted);
+        }
+        let lab = trunc(&r.label, (slot / 9.5).max(2.0) as usize);
+        let lr = Rect::from_min_max(Pos2::new(rect.min.x + slot * i as f32, base_y + 2.0), Pos2::new(rect.min.x + slot * (i + 1) as f32, rect.max.y));
+        let lp = p.with_clip_rect(lr);
+        lp.text(Pos2::new(cx, base_y + 10.0), Align2::CENTER_CENTER, &lab, pt::ui_font(10.0), col.muted);
+    }
+    n
+}
+
+/// 环形图：`segs` 为 (数值, 颜色)，自适应半径，中心两行文字。
+pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f64, Color32)], center_main: &str, center_sub: &str, col: &Colors) {
+    let dark = col.dark;
+    let track_c = if dark { Color32::from_rgba_unmultiplied(255, 255, 255, 20) } else { Color32::from_rgba_unmultiplied(128, 128, 145, 42) };
+    p.circle_stroke(center, radius, Stroke::new(sw, track_c));
+    let total: f64 = segs.iter().map(|s| s.0.max(0.0)).sum();
+    if total > 0.0 {
+        let mut start = -90.0f32;
+        for (v, c) in segs {
+            let frac = (v.max(0.0) / total) as f32;
+            if frac <= 0.0005 {
+                continue;
+            }
+            let deg = frac * 360.0;
+            let steps = ((deg / 3.0).ceil() as usize).max(2);
+            let mut pts = Vec::with_capacity(steps + 1);
+            for i in 0..=steps {
+                let ang = (start + deg * i as f32 / steps as f32).to_radians();
+                pts.push(Pos2::new(center.x + radius * ang.cos(), center.y + radius * ang.sin()));
+            }
+            p.add(egui::Shape::line(pts.clone(), Stroke::new(sw, *c)));
+            p.circle_filled(pts[0], sw / 2.0, *c);
+            p.circle_filled(*pts.last().unwrap(), sw / 2.0, *c);
+            start += deg;
+        }
+    }
+    if !center_main.is_empty() {
+        p.text(Pos2::new(center.x, center.y - 3.0), Align2::CENTER_CENTER, center_main, pt::bold_font(15.0), col.ink);
+    }
+    if !center_sub.is_empty() {
+        p.text(Pos2::new(center.x, center.y + 12.0), Align2::CENTER_CENTER, center_sub, pt::ui_font(9.5), col.muted);
+    }
+}
+
+/// 折线图：`pts` 为 (数值)，可带面积填充；底部画横轴刻度（`labels`：下标 → 文本）。
+pub(super) fn line_chart(p: &Painter, rect: Rect, pts: &[f64], color: Color32, fill: Option<Color32>, col: &Colors, grid: bool) {
+    if pts.len() < 2 || rect.height() < 16.0 || rect.width() < 24.0 {
+        return;
+    }
+    let maxv = pts.iter().cloned().fold(0.0f64, f64::max).max(1e-9);
+    let n = pts.len();
+    let x_of = |i: usize| -> f32 { rect.min.x + (i as f32 / (n - 1) as f32) * rect.width() };
+    let y_of = |v: f64| -> f32 { rect.max.y - (v / maxv).clamp(0.0, 1.0) as f32 * rect.height() };
+    if grid {
+        for k in 0..3 {
+            let gy = rect.min.y + rect.height() * k as f32 / 2.0;
+            let shapes = egui::Shape::dashed_line(&[Pos2::new(rect.min.x, gy), Pos2::new(rect.max.x, gy)], Stroke::new(1.0, pt::a(col.muted, 0.22)), 4.0, 4.0);
+            p.extend(shapes);
+        }
+    }
+    let line: Vec<Pos2> = pts.iter().enumerate().map(|(i, v)| Pos2::new(x_of(i), y_of(*v))).collect();
+    if let Some(fc) = fill {
+        let mut area = line.clone();
+        area.push(Pos2::new(rect.max.x, rect.max.y));
+        area.push(Pos2::new(rect.min.x, rect.max.y));
+        p.add(egui::Shape::convex_polygon(area, fc, Stroke::NONE));
+    }
+    p.add(egui::Shape::line(line, Stroke::new(1.8, color)));
+}
+
+/// 多折线（成功 / 失败两条）。
+pub(super) fn line_chart2(p: &Painter, rect: Rect, ok: &[f64], fail: &[f64], col: &Colors) {
+    if ok.len() < 2 || rect.height() < 16.0 || rect.width() < 24.0 {
+        return;
+    }
+    let maxv = ok.iter().chain(fail.iter()).cloned().fold(0.0f64, f64::max).max(1e-9);
+    let n = ok.len().min(fail.len());
+    let x_of = |i: usize| -> f32 { rect.min.x + (i as f32 / (n - 1) as f32) * rect.width() };
+    let y_of = |v: f64| -> f32 { rect.max.y - (v / maxv).clamp(0.0, 1.0) as f32 * rect.height() };
+    for k in 0..3 {
+        let gy = rect.min.y + rect.height() * k as f32 / 2.0;
+        let shapes = egui::Shape::dashed_line(&[Pos2::new(rect.min.x, gy), Pos2::new(rect.max.x, gy)], Stroke::new(1.0, pt::a(col.muted, 0.22)), 4.0, 4.0);
+        p.extend(shapes);
+    }
+    let okp: Vec<Pos2> = (0..n).map(|i| Pos2::new(x_of(i), y_of(ok[i]))).collect();
+    let flp: Vec<Pos2> = (0..n).map(|i| Pos2::new(x_of(i), y_of(fail[i]))).collect();
+    let mut area = okp.clone();
+    area.push(Pos2::new(okp[n - 1].x, rect.max.y));
+    area.push(Pos2::new(okp[0].x, rect.max.y));
+    p.add(egui::Shape::convex_polygon(area, pt::a(Tone::Green.c500(), 0.12), Stroke::NONE));
+    p.add(egui::Shape::line(okp, Stroke::new(2.0, Tone::Green.c500())));
+    p.add(egui::Shape::line(flp, Stroke::new(1.6, Tone::Rose.c500())));
+}
+
+/// 极简空态：虚线底 + 居中胶囊提示。
+pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
+    let muted = col.muted;
+    let dark = col.dark;
+    if rect.height() > 70.0 && rect.width() > 80.0 {
+        for k in 0..3 {
+            let gy = rect.min.y + 14.0 + (rect.height() - 28.0) * k as f32 / 2.0;
+            let shapes = egui::Shape::dashed_line(&[Pos2::new(rect.min.x + 4.0, gy), Pos2::new(rect.max.x - 4.0, gy)], Stroke::new(1.0, pt::a(muted, 0.26)), 4.0, 4.0);
+            p.extend(shapes);
+        }
+    }
+    let f = pt::ui_font(11.5);
+    let cw = (pt::tw(p, label, &f) + 24.0).min(rect.width() - 8.0);
+    let c = Rect::from_center_size(rect.center(), Vec2::new(cw, 24.0));
+    pt::shadow(p, c, 12, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, 16));
+    pt::boxed(p, c, 12, col.surface, Stroke::new(1.0, pt::a(col.border, if dark { 0.9 } else { 0.85 })));
+    pt::tm(p, label, c.center().x, c.center().y, 11.5, false, muted);
+}
+
+/// 小胶囊（数值徽标），返回宽度。
+pub(super) fn badge(p: &Painter, x: f32, cy: f32, text: &str, fg: Color32, bg: Color32) -> f32 {
+    let f = pt::bold_font(10.5);
+    let w = pt::tw(p, text, &f) + 14.0;
+    let r = Rect::from_min_size(Pos2::new(x, cy - 9.0), Vec2::new(w, 18.0));
+    p.rect_filled(r, CornerRadius::same(9), bg);
+    pt::tm(p, text, r.center().x, cy, 10.5, true, fg);
+    w
+}
