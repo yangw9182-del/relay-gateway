@@ -1,0 +1,405 @@
+//! §4.435：自绘 UI 的 8 套主题（与旧 Web 面板 `desktop/src/lib/themes.ts` 色板一一对应）
+//! 以及 egui 样式/字体注入。纯 Rust 绘制，不依赖任何 WebView。
+
+use eframe::egui::{
+    self, Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle, ThemePreference, Visuals,
+};
+
+/// 一套主题的 9 个语义色（RGB 0-255）。
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub dark: bool,
+    pub canvas: [u8; 3],
+    pub sidebar: [u8; 3],
+    pub surface: [u8; 3],
+    pub elevated: [u8; 3],
+    pub ink: [u8; 3],
+    pub muted: [u8; 3],
+    pub border: [u8; 3],
+    pub accent: [u8; 3],
+}
+
+pub const THEMES: [Palette; 8] = [
+    Palette {
+        id: "porcelain",
+        label: "雅白云母",
+        dark: false,
+        canvas: [240, 242, 246],
+        sidebar: [255, 255, 255],
+        surface: [255, 255, 255],
+        elevated: [248, 250, 252],
+        ink: [24, 24, 27],
+        muted: [102, 102, 110],
+        border: [226, 232, 240],
+        accent: [1, 112, 172],
+    },
+    Palette {
+        id: "graphite",
+        label: "石墨轻雾",
+        dark: false,
+        canvas: [232, 234, 239],
+        sidebar: [228, 231, 237],
+        surface: [249, 250, 251],
+        elevated: [241, 243, 247],
+        ink: [24, 24, 27],
+        muted: [82, 96, 116],
+        border: [209, 213, 219],
+        accent: [2, 132, 199],
+    },
+    Palette {
+        id: "obsidian",
+        label: "深邃炭黑",
+        dark: true,
+        canvas: [9, 9, 11],
+        sidebar: [16, 16, 20],
+        surface: [22, 22, 26],
+        elevated: [32, 32, 38],
+        ink: [244, 244, 245],
+        muted: [161, 161, 170],
+        border: [42, 42, 49],
+        accent: [56, 189, 248],
+    },
+    Palette {
+        id: "midnight",
+        label: "暗夜极光",
+        dark: true,
+        canvas: [6, 11, 23],
+        sidebar: [11, 18, 34],
+        surface: [16, 26, 48],
+        elevated: [24, 38, 68],
+        ink: [226, 238, 252],
+        muted: [148, 163, 184],
+        border: [30, 48, 82],
+        accent: [56, 189, 248],
+    },
+    Palette {
+        id: "forest",
+        label: "墨韵松林",
+        dark: true,
+        canvas: [6, 17, 13],
+        sidebar: [10, 26, 20],
+        surface: [15, 36, 28],
+        elevated: [22, 51, 40],
+        ink: [226, 245, 236],
+        muted: [141, 175, 159],
+        border: [28, 62, 49],
+        accent: [52, 211, 153],
+    },
+    Palette {
+        id: "sakura",
+        label: "樱雾晨光",
+        dark: false,
+        canvas: [247, 238, 241],
+        sidebar: [255, 247, 249],
+        surface: [255, 255, 255],
+        elevated: [253, 244, 246],
+        ink: [39, 26, 32],
+        muted: [114, 91, 100],
+        border: [240, 222, 228],
+        accent: [219, 39, 119],
+    },
+    Palette {
+        id: "sand",
+        label: "戈壁暖沙",
+        dark: false,
+        canvas: [241, 235, 224],
+        sidebar: [251, 247, 239],
+        surface: [255, 253, 248],
+        elevated: [249, 244, 235],
+        ink: [40, 33, 24],
+        muted: [108, 96, 81],
+        border: [232, 222, 205],
+        accent: [180, 83, 9],
+    },
+    Palette {
+        id: "nord",
+        label: "北境冷杉",
+        dark: true,
+        canvas: [46, 52, 64],
+        sidebar: [51, 58, 71],
+        surface: [59, 66, 82],
+        elevated: [67, 76, 94],
+        ink: [236, 239, 244],
+        muted: [196, 205, 219],
+        border: [76, 86, 106],
+        accent: [136, 192, 208],
+    },
+];
+
+pub fn theme_index(id: &str) -> usize {
+    THEMES.iter().position(|p| p.id == id).unwrap_or(0)
+}
+
+/// §4.437：语义色调（与旧 Web 面板 tailwind 的 tone-500 / tone-600 对应）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Green,
+    Blue,
+    Violet,
+    Amber,
+    Rose,
+}
+
+impl Tone {
+    pub const ALL: [Tone; 4] = [Tone::Green, Tone::Blue, Tone::Violet, Tone::Amber];
+    /// tailwind *-500（用于圆点、描边、图标、进度条）。
+    pub fn c500(self) -> Color32 {
+        match self {
+            Tone::Green => Color32::from_rgb(16, 185, 129),
+            Tone::Blue => Color32::from_rgb(14, 165, 233),
+            Tone::Violet => Color32::from_rgb(139, 92, 246),
+            Tone::Amber => Color32::from_rgb(245, 158, 11),
+            Tone::Rose => Color32::from_rgb(244, 63, 94),
+        }
+    }
+    /// tailwind *-600（用于大号数字文本）。
+    pub fn c600(self) -> Color32 {
+        match self {
+            Tone::Green => Color32::from_rgb(5, 150, 105),
+            Tone::Blue => Color32::from_rgb(2, 132, 199),
+            Tone::Violet => Color32::from_rgb(124, 58, 237),
+            Tone::Amber => Color32::from_rgb(217, 119, 6),
+            Tone::Rose => Color32::from_rgb(225, 29, 72),
+        }
+    }
+}
+
+/// 粗体字体族（微软雅黑 Bold；缺失时退回系统常规字体）。
+pub fn bold_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("bold".into()))
+}
+
+/// 等宽字体族。
+pub fn mono_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Monospace)
+}
+
+/// 常规字体族。
+pub fn ui_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Proportional)
+}
+
+fn c(rgb: [u8; 3]) -> Color32 {
+    Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+}
+
+/// 当前主题的语义色视图（每次取用很便宜）。
+#[derive(Clone, Copy)]
+pub struct Colors {
+    pub canvas: Color32,
+    pub sidebar: Color32,
+    pub surface: Color32,
+    pub elevated: Color32,
+    pub ink: Color32,
+    pub muted: Color32,
+    pub border: Color32,
+    pub accent: Color32,
+    pub dark: bool,
+}
+
+impl Colors {
+    pub fn from(p: &Palette) -> Self {
+        Self {
+            canvas: c(p.canvas),
+            sidebar: c(p.sidebar),
+            surface: c(p.surface),
+            elevated: c(p.elevated),
+            ink: c(p.ink),
+            muted: c(p.muted),
+            border: c(p.border),
+            accent: c(p.accent),
+            dark: p.dark,
+        }
+    }
+    /// 语义色（成功绿 / 警告黄 / 失败红），按深浅色微调保证对比度。
+    pub fn ok(&self) -> Color32 {
+        if self.dark {
+            Color32::from_rgb(52, 211, 153)
+        } else {
+            Color32::from_rgb(5, 150, 105)
+        }
+    }
+    pub fn warn(&self) -> Color32 {
+        if self.dark {
+            Color32::from_rgb(251, 191, 36)
+        } else {
+            Color32::from_rgb(180, 83, 9)
+        }
+    }
+    pub fn bad(&self) -> Color32 {
+        if self.dark {
+            Color32::from_rgb(248, 113, 113)
+        } else {
+            Color32::from_rgb(220, 38, 38)
+        }
+    }
+    pub fn info(&self) -> Color32 {
+        self.accent
+    }
+    /// 强调色半透明底（选中行、徽标底）。
+    pub fn accent_soft(&self, alpha: u8) -> Color32 {
+        Color32::from_rgba_unmultiplied(
+            self.accent.r(),
+            self.accent.g(),
+            self.accent.b(),
+            alpha,
+        )
+    }
+    pub fn soft(&self, alpha: u8) -> Color32 {
+        Color32::from_rgba_unmultiplied(self.ink.r(), self.ink.g(), self.ink.b(), alpha)
+    }
+    /// 悬停/按下时的浅色渐变（浅色主题压暗、深色主题提亮）。
+    pub fn hover(&self) -> Color32 {
+        if self.dark {
+            Color32::from_rgb(
+                self.elevated.r().saturating_add(14),
+                self.elevated.g().saturating_add(14),
+                self.elevated.b().saturating_add(14),
+            )
+        } else {
+            Color32::from_rgb(
+                self.elevated.r().saturating_sub(10),
+                self.elevated.g().saturating_sub(10),
+                self.elevated.b().saturating_sub(10),
+            )
+        }
+    }
+}
+
+/// 把主题落到 egui 的视觉样式上。
+pub fn apply(ctx: &egui::Context, idx: usize) {
+    let p = &THEMES[idx % THEMES.len()];
+    let col = Colors::from(p);
+    ctx.set_theme(if p.dark {
+        ThemePreference::Dark
+    } else {
+        ThemePreference::Light
+    });
+    let mut v = if p.dark {
+        Visuals::dark()
+    } else {
+        Visuals::light()
+    };
+    v.dark_mode = p.dark;
+    v.panel_fill = col.canvas;
+    v.window_fill = col.surface;
+    v.extreme_bg_color = col.elevated;
+    v.faint_bg_color = col.elevated;
+    v.override_text_color = Some(col.ink);
+    v.window_stroke = Stroke::new(1.0, col.border);
+    v.window_corner_radius = CornerRadius::same(10);
+    v.menu_corner_radius = CornerRadius::same(8);
+    v.hyperlink_color = col.accent;
+    v.selection.bg_fill = col.accent_soft(60);
+    v.selection.stroke = Stroke::new(1.0, col.accent);
+    v.error_fg_color = col.bad();
+    v.warn_fg_color = col.warn();
+    // 控件：输入框/按钮用 elevated 底 + border 描边
+    v.widgets.noninteractive.bg_fill = col.surface;
+    v.widgets.noninteractive.weak_bg_fill = col.surface;
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, col.border);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, col.ink);
+    v.widgets.noninteractive.corner_radius = CornerRadius::same(8);
+    v.widgets.inactive.bg_fill = col.elevated;
+    v.widgets.inactive.weak_bg_fill = col.elevated;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, col.border);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0, col.ink);
+    v.widgets.inactive.corner_radius = CornerRadius::same(6);
+    v.widgets.hovered.bg_fill = col.hover();
+    v.widgets.hovered.weak_bg_fill = col.hover();
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, col.accent);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0, col.ink);
+    v.widgets.hovered.corner_radius = CornerRadius::same(6);
+    v.widgets.active.bg_fill = col.accent_soft(70);
+    v.widgets.active.weak_bg_fill = col.accent_soft(70);
+    v.widgets.active.bg_stroke = Stroke::new(1.0, col.accent);
+    v.widgets.active.fg_stroke = Stroke::new(1.0, col.ink);
+    v.widgets.active.corner_radius = CornerRadius::same(6);
+    v.widgets.open.bg_fill = col.elevated;
+    v.widgets.open.weak_bg_fill = col.elevated;
+    v.widgets.open.bg_stroke = Stroke::new(1.0, col.accent);
+    v.widgets.open.fg_stroke = Stroke::new(1.0, col.ink);
+    v.widgets.open.corner_radius = CornerRadius::same(6);
+    v.text_edit_bg_color = Some(col.elevated);
+    ctx.set_visuals_of(if p.dark { egui::Theme::Dark } else { egui::Theme::Light }, v);
+    ctx.all_styles_mut(|s| {
+        s.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        s.spacing.button_padding = egui::vec2(10.0, 5.0);
+        s.spacing.window_margin = egui::Margin::same(12);
+        s.spacing.scroll.bar_width = 8.0;
+        s.text_styles.insert(TextStyle::Small, FontId::new(11.5, FontFamily::Proportional));
+        s.text_styles.insert(TextStyle::Body, FontId::new(13.5, FontFamily::Proportional));
+        s.text_styles.insert(TextStyle::Button, FontId::new(13.0, FontFamily::Proportional));
+        s.text_styles.insert(TextStyle::Heading, FontId::new(18.0, FontFamily::Proportional));
+        s.text_styles.insert(TextStyle::Monospace, FontId::new(12.5, FontFamily::Monospace));
+        s.text_styles.insert(TextStyle::Name("title".into()), FontId::new(19.0, FontFamily::Proportional));
+        s.text_styles.insert(TextStyle::Name("kpi".into()), FontId::new(26.0, FontFamily::Proportional));
+        s.text_styles.insert(TextStyle::Name("h2".into()), FontId::new(15.0, FontFamily::Proportional));
+    });
+}
+
+/// 加载系统 CJK 字体（不内嵌 17MB 字体，从 Windows 字体目录按需读取），
+/// 作为 Proportional/Monospace 的首选字体；缺失时退回 egui 内置字体。
+pub fn install_fonts(ctx: &egui::Context) {
+    let candidates = [
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\Deng.ttf",
+        r"C:\Windows\Fonts\simhei.ttf",
+        r"C:\Windows\Fonts\msyh.ttf",
+        r"C:\Windows\Fonts\simsun.ttc",
+    ];
+    let mut regular: Option<Vec<u8>> = None;
+    for path in candidates {
+        let Ok(bytes) = std::fs::read(path) else { continue };
+        if bytes.len() < 1024 {
+            continue;
+        }
+        let families = vec![
+            egui::epaint::text::InsertFontFamily {
+                family: FontFamily::Proportional,
+                priority: egui::epaint::text::FontPriority::Highest,
+            },
+            egui::epaint::text::InsertFontFamily {
+                family: FontFamily::Monospace,
+                priority: egui::epaint::text::FontPriority::Highest,
+            },
+        ];
+        ctx.add_font(egui::epaint::text::FontInsert::new(
+            "cjk-system",
+            egui::FontData::from_owned(bytes.clone()),
+            families,
+        ));
+        tracing::info!(path, "已加载系统 CJK 字体");
+        regular = Some(bytes);
+        break;
+    }
+    if regular.is_none() {
+        tracing::warn!("未找到系统 CJK 字体，界面中文可能显示为方块");
+    }
+    // 粗体族：优先微软雅黑 Bold，缺失时退回常规字体（显式注册，避免 Name("bold") 不存在）。
+    let bold_candidates = [r"C:\Windows\Fonts\msyhbd.ttc", r"C:\Windows\Fonts\msyhbd.ttf"];
+    let mut bold: Option<Vec<u8>> = None;
+    for path in bold_candidates {
+        let Ok(bytes) = std::fs::read(path) else { continue };
+        if bytes.len() < 1024 {
+            continue;
+        }
+        tracing::info!(path, "已加载系统粗体字体");
+        bold = Some(bytes);
+        break;
+    }
+    let bold_bytes = bold.or(regular);
+    if let Some(bytes) = bold_bytes {
+        let bold_families = vec![egui::epaint::text::InsertFontFamily {
+            family: FontFamily::Name("bold".into()),
+            priority: egui::epaint::text::FontPriority::Highest,
+        }];
+        ctx.add_font(egui::epaint::text::FontInsert::new(
+            "cjk-bold",
+            egui::FontData::from_owned(bytes),
+            bold_families,
+        ));
+    }
+}
