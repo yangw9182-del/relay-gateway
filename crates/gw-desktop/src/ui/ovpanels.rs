@@ -94,7 +94,7 @@ fn fx_panel(app: &mut NativeApp, ctx: &egui::Context, col: &Colors, pos: Pos2, a
                 let p = ui.painter().clone();
                 let (hr, _) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::hover());
                 pt::tl(&p, "动效与性能", hr.min.x, hr.min.y + 10.0, 14.0, true, col.ink);
-                pt::tl(&p, "全局开关 · 单块可在卡片右上角 ✦ 再微调", hr.min.x, hr.min.y + 27.0, 10.5, false, col.muted);
+                pt::tl(&p, "全局开关 · 卡片右上角的动效按钮可逐块微调", hr.min.x, hr.min.y + 27.0, 10.5, false, col.muted);
                 let xr = Rect::from_min_size(Pos2::new(hr.max.x - 20.0, hr.min.y + 2.0), Vec2::splat(20.0));
                 let xresp = ui.interact(xr, egui::Id::new("rg_fx_close"), Sense::click());
                 if xresp.hovered() {

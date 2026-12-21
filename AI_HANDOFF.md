@@ -60092,6 +60092,34 @@ v0.2.336 安装后验证时，把纯 Rust 总览与旧 React 参考截图（旧�
 
 （待 CI 完成后回填）
 
+### 4.441 v0.2.338：总览三处布局修复
+
+#### 4.441.1 背景
+
+v0.2.337 发布后截图验收发现三处细节缺陷：
+1. 健康度模块「环形」模式下，圆环半径由整块内容区高度推导（`(body.height()-24)*0.30`），在默认卡片高度下圆环下沿压到分隔线/「活跃代理地区 Top 5」标题；
+2. 动效面板提示文案含「✦」(U+2726)，系统字体 msyh 无此字形，显示为方块；
+3. 「最近调用」底部「只看失败」复选框与右下角「全部链接 →」链接同处 `r.max.y-18` 右侧，互相重叠。
+
+#### 4.441.2 改动清单
+
+| 文件 | 类型 | 说明 |
+|---|---|---|
+| `crates/gw-desktop/src/ui/ovmods.rs` | 修改 | `health()` 环形模式改为固定上半区高度 `top_h = 63.0`：分隔线 `div_y = body.min.y + top_h`，国家行起点 `cy0 = div_y + 14`；半径 `rad = ((top_h - 4.0)*0.5 - 3.5).clamp(18, 34)`，圆心 `(body.min.x + 14 + rad + 3.5, body.min.y + top_h*0.5)`；图例起点 `c.x + rad + 3.5 + 16` |
+| `crates/gw-desktop/src/ui/ovpanels.rs` | 修改 | 文案改为「全局开关 · 卡片右上角的动效按钮可逐块微调」，去掉缺字「✦」 |
+| `crates/gw-desktop/src/ui/ovmods/extra.rs` | 修改 | `calls()` 中「只看失败」复选框移到左下 `(r.min.x + 2.0, r.max.y - 18.0)`，不再与右下链接重叠 |
+| `Cargo.toml` / `Cargo.lock` / `desktop/package.json` / `desktop/package-lock.json` / `crates/gw-desktop/tauri.conf.json` | 版本 | 0.2.337 → 0.2.338 |
+
+#### 4.441.3 验证要点
+
+- 健康度环形：圆环 + 图例完整落在上半区，分隔线与「活跃代理地区 Top 5」不再被遮挡；
+- 动效面板提示无方块字；
+- 「最近调用」底部复选框在左、链接在右，互不重叠。
+
+#### 4.441.4 发布与验收
+
+（待 CI 完成后回填）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

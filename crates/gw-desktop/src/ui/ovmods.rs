@@ -642,30 +642,31 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
         _ => {
             let score_txt = format!("{score:.0}%");
             let score_sub = if req_total > 0.0 { "成功率" } else { "活站率" };
-            let rad = ((body.height() - 24.0) * 0.30).clamp(22.0, 38.0);
-            let c = Pos2::new(body.min.x + 14.0 + rad, body.min.y + 14.0 + rad);
+            // 上半区 = 环形 + 图例（固定高度）；下半区 = 分隔线 + 活跃代理地区
+            let top_h = 63.0f32;
+            let div_y = body.min.y + top_h;
+            let cy0 = div_y + 14.0;
+            let rad = ((top_h - 4.0) * 0.5 - 3.5).clamp(18.0, 34.0);
+            let c = Pos2::new(body.min.x + 14.0 + rad + 3.5, body.min.y + top_h * 0.5);
             ch::donut(p, c, rad, 7.0, &[(score, ring_col), ((100.0 - score).max(0.0), pt::a(col.muted, 0.16))], &score_txt, score_sub, col);
-            let lx = c.x + rad + 16.0;
+            let lx = c.x + rad + 3.5 + 16.0;
             let mut yy = body.min.y + 12.0;
             for (k, v, tone, ink) in [
                 ("通配兜底", if wildcard { "已启用".to_string() } else { "已关闭".to_string() }, if wildcard { Tone::Green } else { Tone::Amber }, true),
                 ("代理作用域", if scope.is_empty() { "—".to_string() } else { scope.clone() }, Tone::Blue, true),
                 ("签到异常", if failing > 0 { format!("{failing} 站") } else { "无异常".to_string() }, if failing > 0 { Tone::Rose } else { Tone::Green }, false),
             ] {
-                if yy + 16.0 > body.max.y {
+                if yy + 8.0 > body.max.y {
                     break;
                 }
-                p.circle_filled(Pos2::new(lx + 3.0, yy), 3.0, tone.c500());
-                p.text(Pos2::new(lx + 12.0, yy), Align2::LEFT_CENTER, k, pt::ui_font(11.5), col.muted);
+                p.text(Pos2::new(lx, yy), Align2::LEFT_CENTER, k, pt::ui_font(11.5), col.muted);
                 p.text(Pos2::new(body.max.x - 2.0, yy), Align2::RIGHT_CENTER, v, pt::ui_font(11.5), if ink { col.ink } else { tone_ink(col, tone) });
                 yy += 19.0;
             }
             // 分隔线
-            let div_y = yy + 3.0;
             if div_y + 34.0 < body.max.y {
                 p.hline(egui::Rangef::new(body.min.x + 2.0, body.max.x - 2.0), div_y, Stroke::new(1.0, pt::a(col.border, 0.7)));
             }
-            let cy0 = div_y + 14.0;
             if cy0 + 12.0 < body.max.y {
                 p.text(Pos2::new(body.min.x + 2.0, cy0), Align2::LEFT_CENTER, "活跃代理地区 Top 5", pt::bold_font(11.0), col.muted);
                 let lrf = pt::ui_font(10.5);
@@ -683,7 +684,7 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                     p.text(Pos2::new(body.min.x + 2.0, cy0 + 18.0), Align2::LEFT_CENTER, "暂无出口地域数据", pt::ui_font(11.0), col.muted);
                 }
                 let mx_n = countries.iter().map(|c| jf(c, "n")).fold(0.0f64, f64::max).max(1.0);
-                let mut by = cy0 + 16.0;
+                let mut by = cy0 + 15.0;
                 for c in countries.iter().take(5) {
                     if by + 6.0 > body.max.y {
                         break;

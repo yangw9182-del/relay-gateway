@@ -277,7 +277,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         p.text(pr.center(), Align2::CENTER_CENTER, *label, f.clone(), if dark { tone.c500() } else { tone.c600() });
     }
     // 只看失败开关
-    let tr = Rect::from_min_size(Pos2::new(r.max.x - 84.0, r.max.y - 18.0), Vec2::new(82.0, 16.0));
+    let tr = Rect::from_min_size(Pos2::new(r.min.x + 2.0, r.max.y - 18.0), Vec2::new(82.0, 16.0));
     let resp = ui.interact(tr, egui::Id::new(("ovm", key, "failonly")), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
