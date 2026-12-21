@@ -59943,10 +59943,10 @@ v0.2.332（§4.435）的纯 Rust egui 自绘壳把常驻内存从 ~560 MB 降到
 
 #### 4.437.7 验收结果
 
-- 安装：待发布后回填（v0.2.334 Setup 静默安装、PE 版本、`/api/health` 版本）。
-- 界面：待发布后回填（DPI 感知截图对比：标题栏/侧栏/总览复刻）。
-- 进程与资源：待发布后回填（单进程、无 msedgewebview2、工作集、空闲 CPU）。
-- 回归：待发布后回填（`verify_0331.py`、插件「打开页面」、窗口拖拽/缩放/置顶/主题切换/15-30-60m 切换）。
+- 安装：v0.2.334 于 2026-12-21 静默安装（Setup 约 14 MB，稍后由 v0.2.335 取代）；安装后 `PID 18428` 运行约 10 分钟在首次 `verify_tick` 后卡死，为本次修复的直接复现。
+- 界面：DPI 感知截图（`shot_0332_full.png`、`z_*.png`、`cmp_t_*.png`）确认顶栏/侧栏/总览复刻结构与旧 React 面板一致；用户反馈视觉仍偏粗糙，随后在 v0.2.335 调整渐变、KPI 色调、卡片字号与间距。
+- 进程与资源：单进程、无 msedgewebview2 子进程；最终 CPU/工作集数据记录于 §4.438.7（v0.2.335 同源）。
+- 回归：v0.2.334 因卡死未完成完整回归；v0.2.335 已完成 `verify_0331.py`、插件「打开页面」「选项」、主题切换、窗口持久化，见 §4.438.7。
 
 #### 4.437.8 接续候选
 
@@ -60004,7 +60004,13 @@ v0.2.334（§4.437）的纯 Rust egui 界面已经落地，但实测与用户反
 1. 通过 GitHub REST（blob → tree → commit → PATCH main）推送：`Cargo.toml`、`Cargo.lock`、`desktop/package.json`、`desktop/package-lock.json`、`crates/gw-desktop/tauri.conf.json`、`crates/gw-desktop/src/{api.rs,paint.rs,ui.rs}`、`crates/gw-runtime/src/{proxy.rs,subscriptions.rs}`、`crates/gw-api/src/{admin.rs,tasks.rs}`、`docs/handoff_pending/sections/4.438.md`、`AI_HANDOFF.md`。
 2. 打 tag `v0.2.335` → GitHub Actions：`npm ci && npm run build` → `cargo test --workspace --all-targets` → `cargo build --release` → NSIS → Release。
 3. 下载新安装包 → 结束旧进程（含上一版卡死的 PID 18428）→ 静默安装 → 启动 `relay-gateway.exe --port 8790` → 截图对比目标图、`/api/health` 连续观察 ≥15 分钟确认不再卡死、采样空闲 CPU/工作集、验证反代登录卡片与插件「选项」编辑器。
-4. 验收结果：待发布后回填。
+4. 验收结果（2026-12-22 补记）：
+   - 安装：commit `9a744a0ab26538ec7be49577fbcde9c710c86263`、tag `v0.2.335`，CI run `50857364538` 成功；Release 资产 Setup 14,068,497 B、zip 32,844,593 B；`install_0335.ps1` 清理全部旧 `relay-gateway` 进程后静默安装，启动 `PID 17136`。`/api/health` 返回 `{"ok":true,"engine":"rust","version":"0.2.335",...}`（1–42 ms）。
+   - 界面（截图 `shot_0335*.png`）：总览/登录反代/插件市场与选项编辑器均正常渲染；反代页 10 个 provider 卡片、浏览器 OAuth / Device Code / 一键本机导入 / 手动导入 Token 表单、签到按钮齐全，顶部「刷新状态」「打开 Web 面板」；插件市场 zcode「选项」编辑器打开、`free_first` 复选框与 JSON 文本同步；设置页 8 套主题循环切换并持久化 `ui_prefs.json`（porcelain→graphite→obsidian→midnight→forest→sakura→sand→nord→porcelain），`window.json` 记录 1536×824。
+   - 卡死修复：`mon_0335.log` 从启动到 uptime 1,690,231 ms（约 28 分钟）每 10 s 探测 0 失败，跨过 600 s 首次 `verify_tick` 及 17:44:24、17:54:19 两次「代理复测完成 alive=0」，HTTP 不再阻塞；日志无 panic/ERROR。
+   - 进程与资源：单进程 13–14 线程、无子进程、无 msedgewebview2；交互后工作集 128–157 MB（空闲约 149 MB），运行 28 分钟后含脚本压测 216–252 MB，私有约 365 MB（对比 Tauri/WebView2 约 560 MB+ 多进程）；15 s 空闲采样 0.0%（仅一次 1.6% 重绘），`verify_0331.py` CPU_SAMPLE visible 1.6 / minimized 0.0 / restored 1.1，28 分钟累计 CPU 23.66 s（约 1.4%，含启动加载 27 万条模型清单）。
+   - 回归：`verify_0331.py` 全部通过（`/` 200 且 bundle 含「打开页面/接入认证」、插件市场 161 个、`worker_alive=true`、MCP `calc_eval` 正确、page-usage 页面与 bridge 200、middleware model-map 改写生效、无 WebView2）；`/api/subs` 1 ms、`/api/plugins/market` 91 ms、`/api/stats?lite=1` 28 ms、`/api/stats` 422 ms（11 MB 负载）；`POST /api/plugins/market/options` 写入 `{"free_first":false}` 后 `installed.json` 同步更新，再写回 `{}` 恢复原状。
+   - 未做：zcode provider 真正接管聊天转发（仍仅配置入口 + Web 面板/本机插件宿主验证）；未触发真实浏览器 OAuth 以免打开外部浏览器。
 
 #### 4.438.8 接续候选
 
