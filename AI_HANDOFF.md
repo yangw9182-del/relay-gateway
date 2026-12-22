@@ -60178,7 +60178,11 @@ v0.2.339 截图验收登录反代页发现两处「第三方 Provider 插件」�
 
 #### 4.443.4 发布与验收
 
-（待 CI 完成后回填）
+- **提交与 CI**：REST 推送 9 个文件 → MAIN `ef32965cc911ad26d1c5b19f0052215026022b1f`；tag `v0.2.340`（tag 对象 `eeead54ec92967dbcd81cb27c41b737343306289`）；tag 触发 CI run `50970168422` **SUCCESS**，Release 附件 `RelayGateway-v0.2.340-Setup.exe`（14,327,765 B）与 `relay-gateway-v0.2.340-windows-x64.zip`（33,484,463 B）。
+- **安装与运行**：覆盖安装（`ui_prefs.json` 重置为默认），`--port 8790` 启动 pid 16616（WS 120.2 MB），`/api/health` 版本 `0.2.340`。
+- **界面核对（截图 `v340_subs.png`）**：GitHub Copilot 行仅在 `GitHub.com` 下显示「Select GitHub deployment type」下拉框（不再出现企业 URL 输入框）；MiniMax Design / Global 的 `API Key · 粘贴 accessToken` 行显示 260pt 密钥输入框 + 「导入 API Key」按钮（空值禁用）；ZCode 团队套餐行显示「Where is the team's plan?」下拉框（默认 Z.ai）；其余 OAuth 行、模型 chips、签到 pill 正常。
+- **回归**：`verify_0331.py` 全部检查通过（插件市场 161 插件 / 已装 10 / provider worker 与 middleware worker 均在线 / MCP 与 page 桥接 OK）；`node` 两个常驻 worker 6 秒 CPU 增量 0；`rust_gateway.log` 12-22 无 panic/ERROR；空闲时每 5 秒一次轮询绘制脉冲（约 0.05–0.15 s CPU / 5 s），无持续空转重绘。
+- **遗留**：`opencode-gemini-acp-auth` 不是独立 auth provider 工厂，仍无法在本页登录；插件 options 仍是 JSON 编辑；其余 12 个非总览页面仍比旧 React 简洁。
 
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
