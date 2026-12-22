@@ -792,6 +792,18 @@ async fn call_wb_or_copilot(
     Ok(SubOutcome::Json(val))
 }
 
+/// Trae 业务错误码 → HTTP 状态码：4011 为上游限流（Rate limit exceeded），
+/// 原样映射 4xx/5xx，其余统一 502。之前 4011 落到 502，客户端看到的是网关错误。
+fn trae_err_status(code: i64) -> u16 {
+    if code == 4011 || code == 429 {
+        429
+    } else if (100..=599).contains(&code) {
+        code as u16
+    } else {
+        502
+    }
+}
+
 async fn call_trae(
     client: &reqwest::Client,
     url: &str,
@@ -808,18 +820,81 @@ async fn call_trae(
             .map_err(|e| (502, e))?;
         let mut dec = TraeSseDecoder::new(model);
         if let Err((code, msg)) = dec.feed_lines(&raw) {
-            let st = if (100..=599).contains(&code) { code as u16 } else { 502 };
-            return Err((st, msg));
+            return Err((trae_err_status(code), msg));
         }
         let mut comp = dec.into_completion_json();
         unalias_tools_in_openai_json(&mut comp, &rev);
         return Ok(SubOutcome::Json(comp));
     }
 
-    let dec = TraeSseDecoder::new(model);
-    let byte_stream = resp.bytes_stream();
+    // 流式：Trae 会在 HTTP 200 之后用 `event: error` 下发限流/鉴权错误
+    // （例如 4011 Rate limit exceeded）。原先直接把字节流转成 OpenAI SSE，
+    // 首帧就是错误 → 流 yield Err → 路由层已发 200 头，hyper 直接断开连接
+    // （客户端只看到 RemoteDisconnected）。这里先窥探到第一个完整事件块：
+    // 若解码即报错，返回 Err(429/…) 让外层写正确状态码；否则把首个改写好的块
+    // 与剩余流拼接后返回。
+    let mut dec = TraeSseDecoder::new(model);
+    let mut byte_stream = resp.bytes_stream();
+    let mut buf = String::new();
+    let mut first_out: Vec<u8> = Vec::new();
+    let mut ended = false;
+    let mut early_err: Option<(u16, String)> = None;
+    loop {
+        if let Some(pos) = buf.find("\n\n") {
+            let block = buf[..pos + 2].to_string();
+            buf.drain(..pos + 2);
+            match dec.feed_lines(&block) {
+                Ok(chunks) if !chunks.is_empty() => {
+                    first_out = rewrite_sse_chunks(chunks, &rev).into_bytes();
+                    break;
+                }
+                Ok(_) => continue,
+                Err((code, msg)) => {
+                    early_err = Some((trae_err_status(code), msg));
+                    break;
+                }
+            }
+        }
+        match byte_stream.next().await {
+            Some(Ok(bytes)) => {
+                buf.push_str(&String::from_utf8_lossy(&bytes));
+                trim_sse_buf(&mut buf);
+            }
+            Some(Err(e)) => {
+                early_err = Some((502, e.to_string()));
+                break;
+            }
+            None => {
+                if !buf.is_empty() {
+                    buf.push_str("\n\n");
+                    let rem = std::mem::take(&mut buf);
+                    match dec.feed_lines(&rem) {
+                        Ok(mut chunks) => {
+                            if let Some(tail) = dec.finish_if_open() {
+                                chunks.extend(tail);
+                            }
+                            if !chunks.is_empty() {
+                                first_out = rewrite_sse_chunks(chunks, &rev).into_bytes();
+                            }
+                        }
+                        Err((code, msg)) => early_err = Some((trae_err_status(code), msg)),
+                    }
+                } else if let Some(tail) = dec.finish_if_open() {
+                    first_out = tail.concat().into_bytes();
+                }
+                ended = true;
+                break;
+            }
+        }
+    }
+    if let Some((st, msg)) = early_err {
+        return Err((st, msg));
+    }
+    if first_out.is_empty() && ended {
+        return Err((502, "Trae 上游返回空流".into()));
+    }
     let s = futures_util::stream::unfold(
-        (byte_stream, dec, String::new(), false, rev),
+        (byte_stream, dec, buf, ended, rev),
         |(mut bs, mut dec, mut buf, done, rev)| async move {
             loop {
                 if done {
@@ -867,7 +942,12 @@ async fn call_trae(
             }
         },
     );
-    Ok(SubOutcome::OpenAiSseStream(Box::pin(s)))
+    if first_out.is_empty() {
+        Ok(SubOutcome::OpenAiSseStream(Box::pin(s)))
+    } else {
+        let chained = futures_util::stream::once(async move { Ok::<Bytes, String>(Bytes::from(first_out)) }).chain(s);
+        Ok(SubOutcome::OpenAiSseStream(Box::pin(chained)))
+    }
 }
 
 fn rewrite_sse_chunks(chunks: Vec<String>, rev: &ToolAliasReverse) -> String {
@@ -1950,5 +2030,15 @@ mod tests {
         b.push_str(&"y".repeat(MAX_SSE_BLOCK));
         trim_sse_buf(&mut b);
         assert!(b.is_empty());
+    }
+
+    #[test]
+    fn trae_err_status_maps_rate_limit_to_429() {
+        assert_eq!(trae_err_status(4011), 429);
+        assert_eq!(trae_err_status(429), 429);
+        assert_eq!(trae_err_status(400), 400);
+        assert_eq!(trae_err_status(500), 500);
+        assert_eq!(trae_err_status(1001), 502);
+        assert_eq!(trae_err_status(0), 502);
     }
 }

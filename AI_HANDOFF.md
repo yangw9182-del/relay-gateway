@@ -60383,11 +60383,48 @@ v0.2.346 部署后实测 `qoder/DeepSeek-Flash` 仍返回 403 且 `error.message
 
 #### 4.450.4 发布与验收
 
-（待 CI 完成后回填）
+- 首次发布 `v0.2.347`（源码版本 0.2.347，commit `50feac657a39002ceabc0691bf85103875787ca7`，tag 对象 `b8893dfae240b412723628b793cde58d354fdbd5`）：CI run `51072423095` 在 `gw-runtime` 单测 `qoder_unwrap_sse_rfc3986_query_and_codearts_parse_creds_edges` 失败（见 4.451），未产出可安装产物。
+- 修正后重发 `v0.2.347.1`（commit `a97acab7a5dbe8e45aead6aa5d1d98bc43d8de5f`，tag 对象 `c86d1d2a28a16276b96961cb4ff7f80fab7ccbc2`）：CI run `51074047547` 全部成功，Release 产物 Setup `14,344,789 B`、zip `33,523,567 B`。源码版本号未再 bump，`/api/health` 显示 `0.2.347`。
+- 本地 `cargo test -p gw-runtime --offline` 235 通过、`cargo test -p gw-api --offline` 100 通过。
+- 安装脚本 `dl_03471.ps1` / `install_03471.ps1` 静默覆盖安装到 `%LOCALAPPDATA%\Programs\RelayGateway`，新进程 pid 4132，端口 8790，WS ~120 MB。
+- 线上验收（`audit_feat.py`，127.0.0.1:8790）：
+  - `qoder/DeepSeek-Flash` 非流式 0.79s、流式 0.6s 均返回 HTTP 429 `Qoder 上游资源排队/限流 (RESOURCE_LIMIT / code 10605)`；`qoder/GLM-5.3` 同为 429。不再出现 200 空内容或 500 空体。
+  - `trae/deepseek-v4.1-flash`、`trae/deepseek-v4-flash` 非流式 0.6–0.9s 返回 502 上游限流文案（上游 4011，账号被限流）。
+  - `wb/deepseek-v4.1-flash` 非流式/流式 200 PONG；`qoder_6bdb2fe1ae` ok 30 / fail 12、`needs_relogin=false`。
+  - `verify_0331.py` 全过；`rust_gateway.log` 无 panic/ERROR，仅有例行订阅刷新与代理复测日志。
+- 遗留：Trae 流式请求遇 4011 时上游先回 200 再下发 `event: error`，网关直接透传字节流会导致连接被中继层中断（客户端只看到 RemoteDisconnected）；已在 v0.2.348 修复（见 4.452）。
 
 ### 4.451 v0.2.347 修复补充：statusCodeValue 非 200 分支保持原消息格式
 
 CI run `51072423095` 在 `gw-runtime` 单测 `qoder_unwrap_sse_rfc3986_query_and_codearts_parse_creds_edges` 失败：`qoder_unwrap_sse_data("{\"statusCodeValue\":429,\"body\":\"busy\"}")` 原本断言 `msg == "busy"`，而 v0.2.347 把非 200 信封统一改走 `qoder_parse_upstream_error` 后消息变成了 `"Qoder 上游错误: busy"`。修复：仅当 `qoder_parse_upstream_error` 判定为 10605/RESOURCE_LIMIT 排队（返回 429 语义）时改写为 429 + 排队文案；其余非 200 信封恢复原行为（状态码取外层、消息取 body 原文）。/api 100 项测试与 gw-runtime 235 项测试本地全过。
+
+### 4.452 v0.2.348：Trae 流式首帧错误前置识别（4011 限流不再断流）
+
+#### 4.452.1 背景
+
+v0.2.347.1 实测 `trae/deepseek-v4-flash` 流式（`stream:true`）在 0.16–0.22s 被客户端报 `RemoteDisconnected: Remote end closed connection without response`，而非像非流式那样返回 502 错误体。原因：
+
+1. Trae 上游在 HTTP 200 之后才通过 SSE `event: error` 下发业务错误（`{"code":4011,"message":"...exceeded the rate limit..."}`）；
+2. `sub_relay.rs::call_trae` 流式分支直接把上游字节流包成 `SubOutcome::OpenAiSseStream` 返回，`try_dispatch_subscription` 随即记录成功并写出 200 响应头；
+3. 真正开始消费流时 `TraeSseDecoder::feed_lines` 对首块返回 `Err((4011, msg))`，流 yield `Err` → hyper 在已发送 200 头后中断连接；
+4. 非流式路径也把 4011 归到 502（`(100..=599)` 之外的固定回退），语义不一致。
+
+#### 4.452.2 改动清单
+
+| 文件 | 类型 | 说明 |
+|---|---|---|
+| `crates/gw-api/src/sub_relay.rs` | 修改 | 新增 `trae_err_status(code)`：`4011`/`429` → 429，4xx/5xx 原样透出，其余 → 502。`call_trae` 非流式错误码改走 `trae_err_status`。流式分支改为先缓冲到第一个完整 SSE 块（`\n\n`）再决定：解码即错 → 返回 `Err((429/…, msg))` 走外层标准错误响应并 `record_outcome(false)`；否则把首块改写结果 `rewrite_sse_chunks` 通过 `once(first).chain(remainder)` 拼回流，后续块沿用原 `unfold` 解码。提前 EOF 且有残留数据时也会先 `feed_lines` + `finish_if_open`；首块为空且流已结束 → `Err((502, "Trae 上游返回空流"))`。新增单测 `trae_err_status_maps_rate_limit_to_429`。 |
+| `Cargo.toml` / `Cargo.lock` / `desktop/package.json` / `desktop/package-lock.json` / `crates/gw-desktop/tauri.conf.json` | 版本 | 0.2.347 → 0.2.348 |
+
+#### 4.452.3 关键设计
+
+- 与 `call_qoder` 的首帧窥探同构：在返回 `OpenAiSseStream`（此时路由层尚未写 200 头）之前，先同步读到第一个完整事件块并喂给 `TraeSseDecoder`；只有首块是正常 `output/thought/…` 才提交 200 SSE。
+- 首帧窥探只影响错误路径的语义：正常流只是把首块预先放到 `once(first)`，随后无缝衔接剩余字节流，不改变事件顺序和内容。
+- `4011` 统一映射为 HTTP 429（限流），`is_fingerprint_or_transient` 对 `status==429` 本来就判为可重试（`aggressive=true` 换下一个账号，最多 3 次），全部账号都被限流时最终返回最后一次错误体而非空 502。
+
+#### 4.452.4 发布与验收
+
+（待 CI 完成后回填）
 
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
