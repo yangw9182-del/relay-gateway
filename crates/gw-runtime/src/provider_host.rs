@@ -513,14 +513,20 @@ impl ProviderHost {
     /// 已安装但没跑起来的 provider 插件（含加载失败原因，UI 用来解释空白）。
     fn installed_view(&self) -> Value {
         let store = self.load_store();
+        let cat = self.catalog().unwrap_or(json!([]));
+        let cat_arr = cat.as_array().cloned().unwrap_or_default();
         let mut out = Vec::new();
         for (package, dir, ver, options, desc) in self.installed_providers() {
-            let keys: Vec<String> = store
-                .providers
+            let mut keys: Vec<String> = cat_arr
                 .iter()
-                .filter(|(_, v)| v.package == package)
-                .map(|(k, _)| k.clone())
+                .filter(|p| p.get("package").and_then(Value::as_str) == Some(package.as_str()))
+                .filter_map(|p| p.get("key").and_then(Value::as_str).map(|s| s.to_string()))
                 .collect();
+            for (k, v) in store.providers.iter() {
+                if v.package == package && !keys.contains(k) {
+                    keys.push(k.clone());
+                }
+            }
             out.push(json!({
                 "package": package,
                 "dir": dir,
@@ -653,7 +659,23 @@ impl ProviderHost {
             return Err("选项必须是 JSON 对象".into());
         }
         let mut store = self.load_store();
+        // §4.445：首次保存选项时补齐 package / provider_id / label（选项合并按 package 匹配）
+        let (pkg, pid, label) = key
+            .split_once('|')
+            .map(|(a, b)| (a.to_string(), b.to_string(), String::new()))
+            .unwrap_or_default();
         let e = store.providers.entry(key.to_string()).or_default();
+        if e.package.is_empty() {
+            // §4.445：新建条目默认启用（derive(Default) 的 enabled=false 只代表「未显式停用」）
+            e.enabled = true;
+            e.package = pkg;
+        }
+        if e.provider_id.is_empty() {
+            e.provider_id = pid;
+        }
+        if e.label.is_empty() {
+            e.label = label;
+        }
         e.options = options;
         e.updated_at = now_secs();
         self.save_store(&store)?;

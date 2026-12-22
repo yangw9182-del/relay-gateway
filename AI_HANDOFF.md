@@ -60211,6 +60211,35 @@ v0.2.340 之后「第三方 Provider 插件」卡片仍有三个缺口：
 
 #### 4.444.4 发布与验收
 
+- **提交与 CI**：REST 推送 10 个文件 → MAIN `69739cbd7f20420bed02af87844000a71070de71`；tag `v0.2.341`（tag 对象 `3cdadab94a94e4e485bac5431da7a1f804f5602b`）；tag 触发 CI run `50979029817` **SUCCESS**，Release 附件 `RelayGateway-v0.2.341-Setup.exe`（14,332,382 B）与 `relay-gateway-v0.2.341-windows-x64.zip`（33,492,339 B）。
+- **安装与运行**：覆盖安装（`ui_prefs.json` 重置为默认），`--port 8790` 启动 pid 1332（WS 119.2 MB），`/api/health` 版本 `0.2.341`。
+- **API 核对**：`GET /api/providers` 现返回 5 个 provider，`load_errors:[]`：`github-copilot`、**`google-ai-plan`（Google AI Ultra (OpenCode)，5 个兜底模型 gemini-4-hydrogen / gemini-4-neon / gemini-4-carbon / gemini-3.5-flash-lite / gemini-flash-lite-latest，2 个 OAuth 方法且标签已中文化：使用 Google 登录（优先复用本地 OpenCode）/ 浏览器登录添加 Google AI 订阅账号）**、`minimax-design`（标签「读取 MiniMax Design 桌面端登录态 / 粘贴 accessToken」）、`minimax-design-global`、`zcode`（`optionSchema` 含 `free_first`，`optionValues:{}`）。
+- **选项链路**：`POST /api/providers/options {key:zcode, options:{free_first:false}}` → 视图 `optionValues:{free_first:false}` 且 worker 仍存活；恢复 `{}` 后回到 `optionValues:{}`；重启 worker 时选项按包名合并进 spec。
+- **界面核对（截图 `v341_subs.png`）**：登录反代页依次显示 github-copilot、Google AI Ultra (OpenCode)（5 个模型 chips + 两个中文登录按钮）、MiniMax Design、MiniMax Design (Global)、ZCode（含模型 chips / 支持签到）。
+- **遗留**：本机未安装 `opencode` CLI，gemini 插件在点击登录时由插件自身尝试下载安装（`lib/install.mjs`，npm 拉取 `@opencode/cli-win32-x64` 2.6.4，最长 90 秒超时）；超时/失败会在登录卡片显示插件返回的具体原因。其余 12 个非总览页面仍比旧 React 简洁。
+
+### 4.445 v0.2.342：`/api/providers` installed.keys 误报与首次保存选项产生空条目
+
+#### 4.445.1 背景
+
+v0.2.341 截图与 API 核对发现两处数据层问题：
+1. `GET /api/providers` 的 `installed[].keys` 恒为 `[]`——它只从 `provider_auth.json` 的存储条目里找 key，而存储条目只有登录/保存选项之后才会产生；于是登录反代页底部把所有已安装、已加载成功的 provider 插件（zcode / copilot / minimax-design / gemini-acp）都误标为「未加载（不是独立的 auth provider 工厂）」；
+2. `POST /api/providers/options` 第一次给某 provider 保存选项（如 zcode 的 `free_first`）时，`store.providers.entry(key).or_default()` 生成的条目 `package`/`provider_id` 为空、`enabled=false`（derive(Default) 的 false 不代表「显式停用」），导致：① 之后 worker 重启时按 package 合并已保存选项匹配不上；② `view()` 里 `enabled` 变为 false，界面显示「已停用」并让 `auth_of` 失效。
+
+#### 4.445.2 改动清单
+
+| 文件 | 类型 | 说明 |
+|---|---|---|
+| `crates/gw-runtime/src/provider_host.rs` | 修改 | `installed_view()`：`keys` = 当前 worker 目录中 `package == package` 的 provider key ∪ 存储中属于该 package 的 key（首次打开目录即可正确显示「已加载」）；`set_options()`：条目为新建（`package` 为空）时补齐 `package`/`provider_id`/`label` 并置 `enabled = true`，之后写入 `options`、保存并 `reset_worker()` 让新选项在下次调用时生效 |
+| `Cargo.toml` / `Cargo.lock` / `desktop/package.json` / `desktop/package-lock.json` / `crates/gw-desktop/tauri.conf.json` | 版本 | 0.2.341 → 0.2.342 |
+
+#### 4.445.3 关键设计
+
+- 「是否已加载」以 worker 返回的实时插件目录（`catalog`）为准，存储条目只作补充；避免把「未登录 = 无存储条目」等同于「插件未加载」。
+- 「保存选项」与「登录」共享同一 `StoredProvider` 条目：首次保存选项即视为已启用，`auth` 仍为 `None`（不影响 `has_login` 热路径），下次登录成功后仅补写 `auth`；`options` 按 package 合并进 worker 启动参数（`RG_PROVIDER_SPECS[].options`），zcode `free_first` 等字段随插件工厂 `fn(env, options)` 传入。
+
+#### 4.445.4 发布与验收
+
 （待 CI 完成后回填）
 
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
