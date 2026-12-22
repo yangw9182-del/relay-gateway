@@ -60510,7 +60510,14 @@ v0.2.347.1 实测 `trae/deepseek-v4-flash` 流式（`stream:true`）在 0.16–0
 
 #### 4.454.4 发布与验收
 
-（待回填）
+- 本地测试：`cargo test -p gw-runtime --offline` 239 通过（含新增 `statestore_reloads_external_writes_and_keeps_them_on_apply`）；`cargo test -p gw-api --offline` 102 通过。
+- 主线 commit `5b404e92cca8aa2d7047c44d50f2a0af5fcfafa7`，tag `v0.2.351`（tag 对象 `9634e521…`），CI run `51130631163` 全绿；Release v0.2.351 产物 Setup `14,426,550 B`、zip `33,727,685 B`（`dl_asset.py` 下载）。
+- `install_0351.ps1` 静默覆盖安装：旧进程 pid 12312（子进程 7644/19272）已停，新进程 pid 17568，WS ~120.4 MB，`/api/health` → `version=0.2.351`（boot 2026-12-23 02:13:18 UTC+8）。
+- 线上验收（127.0.0.1:8790，Python `_checkin_round.py` pid 17512 仍在跑）：
+  - 重启瞬间（02:14:15）`/api/checkin/status`：`ok_today=1365, ran_today=2391, today_in=925916915.0, sites=28809, state_sites=27742, degraded=0, recent=300`，与盘上完全一致（此前 v0.2.350 开机快照卡在 1311/1807）。
+  - 等待 40s 后（02:15:23 盘 2411/1368 → 02:16:03 盘 2421/1369）：接口返回 `ok_today=1369, ran_today=2421`，随后重复轮询继续跟随盘上前进 —— 面板不再冻结。
+  - `verify_0331.py` 全过（静态资源/虚拟桥/越权 404/选项/用量/中间件/插件市场 10 个插件启用/最小化 CPU 0.0）；`rust_gateway.log` 自重启后只有例行日志，无 ERROR/panic。
+- 签到轮现状备注：`checkin_daily_last.txt` / `checkin_startup_last.txt` 仍是 `2026-12-22`（当日整轮 7,267 站按 260/片还需数小时，跑完后 `_daily_checkin` 才会写当日标记）；`checkin_busy.lock`=17512 仍活跃。
 
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
