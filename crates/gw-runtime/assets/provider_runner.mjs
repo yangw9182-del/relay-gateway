@@ -36,6 +36,11 @@ function pickFactories(mod) {
   }
   if (out.length) return out;
   if (typeof mod.default === "function") return [["default", mod.default]];
+  if (mod.default && typeof mod.default === "object") {
+    const d = mod.default;
+    const hook = typeof d.server === "function" ? d.server : typeof d.setup === "function" ? d.setup : null;
+    if (hook) return [["default", hook]];
+  }
   const first = Object.entries(mod).find(([, v]) => typeof v === "function");
   return first ? [first] : [];
 }
@@ -126,11 +131,22 @@ for (const s of specs) {
         if (inst.provider && typeof inst.provider === "object" && inst.provider.id) {
           if (label === pid && inst.provider.name) label = String(inst.provider.name);
         }
+        if (!models.length && inst.provider && typeof inst.provider.models === "function") {
+          try {
+            const got = await Promise.race([
+              Promise.resolve(inst.provider.models(undefined, { auth: null })),
+              new Promise((r) => setTimeout(() => r(null), 4000)),
+            ]);
+            if (got && typeof got === "object") models = Object.keys(got).filter((k) => !k.startsWith("__"));
+          } catch (e) {
+            console.error("[rg-pw] models " + pid + ": " + String(e));
+          }
+        }
         const methods = Array.isArray(auth.methods)
           ? auth.methods.map((m, i) => ({
               index: i,
               type: m.type === "api" ? "api" : "oauth",
-              label: String(m.label || (m.type === "api" ? "API Key" : "OAuth")),
+              label: String((m.labels && (m.labels.zh || m.labels["zh-CN"])) || m.label || (m.type === "api" ? "API Key" : "OAuth")),
               prompts: normPrompts(m.prompts),
             }))
           : [];
@@ -200,7 +216,7 @@ function authOf(v, p) {
   for (const k of ["access", "refresh", "expires", "accountId", "uid", "enterpriseUrl", "label"]) {
     if (v[k] !== undefined && v[k] !== null) out[k] = v[k];
   }
-  if (out.type === "api" && (v.key !== undefined && v.key !== null)) out.key = v.key;
+  if (v.key !== undefined && v.key !== null) out.key = v.key;
   if (v.plan) out.plan = v.plan;
   if (v.metadata && typeof v.metadata === "object") out.metadata = v.metadata;
   if (out.type === "oauth" && out.access === undefined) out.access = "";

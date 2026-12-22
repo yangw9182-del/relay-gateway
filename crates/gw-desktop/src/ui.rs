@@ -1070,6 +1070,54 @@ impl NativeApp {
                         }
                     });
                 }
+                // §4.444：插件选项（bool 开关，如 zcode free_first）→ 勾选即保存
+                let oschema = jarr(p, "options");
+                let oval = p.get("optionValues").cloned().unwrap_or(Value::Null);
+                if !oschema.is_empty() {
+                    let mut oval_new = if oval.is_object() {
+                        oval.as_object().cloned().unwrap_or_default()
+                    } else {
+                        serde_json::Map::new()
+                    };
+                    let has_val = oval.as_object().map(|m| !m.is_empty()).unwrap_or(false);
+                    let mut changed = false;
+                    ui.add_space(2.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("插件选项").size(11.0).color(col.muted));
+                        for o in oschema.iter() {
+                            let okey = jstr(o, "key").to_string();
+                            if okey.is_empty() {
+                                continue;
+                            }
+                            let cur = if has_val && oval_new.contains_key(&okey) {
+                                oval_new.get(&okey).and_then(Value::as_bool).unwrap_or(true)
+                            } else {
+                                jbool(o, "default")
+                            };
+                            let mut b = cur;
+                            let ol = jstr(o, "label");
+                            let resp = ui.checkbox(
+                                &mut b,
+                                RichText::new(if ol.is_empty() { okey.as_str() } else { ol }).size(11.5).color(col.ink),
+                            );
+                            if resp.changed() {
+                                oval_new.insert(okey.clone(), Value::Bool(b));
+                                changed = true;
+                            }
+                            let d = jstr(o, "description");
+                            if !d.is_empty() {
+                                resp.on_hover_text(d);
+                            }
+                        }
+                    });
+                    if changed {
+                        acts.push((
+                            "/api/providers/options",
+                            json!({"key": key, "options": Value::Object(oval_new)}),
+                            "已保存插件选项",
+                        ));
+                    }
+                }
                 ui.add_space(4.0);
                 let methods = jarr(p, "methods");
                 for m in methods.iter() {

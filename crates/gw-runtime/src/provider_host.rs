@@ -249,8 +249,22 @@ impl ProviderHost {
         if list.is_empty() {
             return Err("没有已启用的 provider 插件".to_string());
         }
+        let store = self.load_store();
         let mut specs: Vec<Value> = Vec::new();
         for (package, _dir, _ver, options, _desc) in list.iter() {
+            // 用户保存的选项覆盖 installed.json 的默认选项（§4.444）
+            let mut merged = options.clone();
+            if let Some(m) = merged.as_object_mut() {
+                for st in store.providers.values() {
+                    if &st.package == package {
+                        if let Some(o) = st.options.as_object() {
+                            for (k, v) in o {
+                                m.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
+                }
+            }
             let root = self
                 .root
                 .join("packages")
@@ -274,7 +288,7 @@ impl ProviderHost {
             specs.push(json!({
                 "id": package,
                 "root": root.display().to_string(),
-                "options": options,
+                "options": merged,
             }));
         }
         std::fs::create_dir_all(&self.root).map_err(|e| e.to_string())?;
@@ -468,6 +482,8 @@ impl ProviderHost {
                 "models": p.get("models"),
                 "methods": p.get("methods"),
                 "options": p.get("options"),
+                "optionSchema": p.get("options"),
+                "optionValues": st.map(|s| s.options.clone()).unwrap_or(json!({})),
                 "hasUsage": p.get("hasUsage"),
                 "hasCheckin": p.get("hasCheckin"),
                 "enabled": st.map(|s| s.enabled).unwrap_or(true),
