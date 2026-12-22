@@ -60240,7 +60240,12 @@ v0.2.341 截图与 API 核对发现两处数据层问题：
 
 #### 4.445.4 发布与验收
 
-（待 CI 完成后回填）
+- **提交与 CI**：REST 推送 8 个文件 → MAIN `86600746ae3249d80a68030bd1ac39f3efae2b46`；tag `v0.2.342`（tag 对象 `7966102dd08a825a421324725dadb4d5a04b4dc9`）；tag 触发 CI run `50982883941` **SUCCESS**，Release 附件 `RelayGateway-v0.2.342-Setup.exe`（14,332,322 B）与 `relay-gateway-v0.2.342-windows-x64.zip`（33,493,831 B）。
+- **安装与运行**：覆盖安装前 `ui_prefs.json` 重置为默认、`provider_auth.json` 清为 `{"providers":{}}`，`--port 8790` 启动 pid 6516（WS 119.3 MB），`/api/health` 返回 `{"ok":true,"engine":"rust","version":"0.2.342",...}`。
+- **API 核对**（`check_0342.py`）：`GET /api/providers` → 5 个 provider（github-copilot / google-ai-plan / minimax-design / minimax-design-global / zcode），`worker_alive:true`、`load_errors:[]`；`installed[].keys` 全部非空（copilot→`…|github-copilot`、gemini→`…|google-ai-plan`、minimax→两个 key、zcode→`…|zcode`）；`POST /api/providers/options {key:"…|zcode", options:{free_first:false}}` → `ok:true`、该 provider `enabled:true`、`optionValues:{free_first:false}`、`signed_in:false`；`provider_auth.json` 条目 `{package:"@magpie-community/opencode-zcode-auth", provider_id:"zcode", enabled:true, auth:null, options:{free_first:false}}`；恢复清空存储后 5 个 provider 仍 `enabled:true` 且均未登录。
+- **界面核对（截图 `v342_subs.png` / `v342_subs_bottom.png`）**：登录反代页顶部 5 个 provider 顺序显示——github-copilot（部署类型下拉 GitHub.com）、Google AI Ultra (OpenCode)（5 个 fallback 模型 chips、两条中文浏览器登录方法）、MiniMax Design / Global（模型 chips + 桌面端登录 + accessToken 输入框）、ZCode（GLM 模型 + 「插件选项 ☑ Free quota first」+ 5 个 OAuth 方法中文标签 + API Key 站点下拉与密钥输入框）；已加载插件底部不再出现「未加载」误报；下方内置订阅提供商卡片（WorkBuddy CN / Intl 等）正常。
+- **回归**：`verify_0331.py` 通过（GET / 200、bundle 含新构建、market 161 插件 / installed 10 / provider 与 middleware worker 均在线、MCP 8 工具、page 桥接与资产 OK、middleware test 200）；切回运行概览后空闲 8 秒 CPU 增量 0.000；`rust_gateway.log` 12-22 无 panic/ERROR。
+- **遗留**：`opencode` CLI 本机未安装，Google AI Ultra 登录会触发插件自身从 npm 自动下载 `@opencode/cli-win32-x64`（provider 登录超时 90 秒，失败会在登录卡片显示原因）；插件选项目前只渲染布尔复选框（字符串/数字项未做控件）；其余 12 个非总览页面仍比旧 React 简洁。
 
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
