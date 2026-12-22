@@ -44,6 +44,16 @@ pub const TRAE_OAUTH_LOOPBACK_PORT: u16 = 17388;
 pub const TRAE_AGENT_HOST: &str = "https://trae-api-cn.mchost.guru";
 pub const TRAE_EP_LLM_CHAT: &str = "/api/agent/v3/llm_utils_chat";
 pub const TRAE_IDE_VERSION: &str = "0.1.50";
+/// Trae CN 的 SOLO agent-v3 任务通道（喜鹊 magpie `agentv3.mjs`）：当
+/// `llm_utils_chat` 对所有模型都回 4011 时，同一账号/设备换走这个端点仍能拿到回复。
+pub const TRAE_V3_BILLING_HOST: &str = "https://api5-normal.mchost.guru";
+pub const TRAE_V3_PATH: &str = "/api/agent/v3/create_agent_task";
+pub const TRAE_V3_CLIENT_VERSION: &str = "3.4.38";
+pub const TRAE_V3_CLIENT_CODE: &str = "20261124";
+/// Trae CN 客户端内置的 body 密封密钥（32 字节，hex）。
+const TRAE_V3_BASE_KEY: &str = "6195f24ca4d430f8a4833de7db8dac37d148a084e7464a351ffa68585c16b955";
+const TRAE_V3_OLD_IMAGE: &str = "[历史图片（早前轮次已发过，本轮未重新附上）]";
+
 pub const TRAE_IDE_VERSION_CODE: &str = "20260811";
 pub const TRAE_EXCHANGE_COM_URL: &str = "https://api.trae.com.cn/cloudide/api/v3/trae/oauth/ExchangeToken";
 pub const TRAE_EXCHANGE_NEW_URL: &str = "https://api.trae.com.cn/trae/api/v3/oauth/ExchangeToken";
@@ -870,6 +880,1050 @@ pub fn prepare_trae_chat_request(
 ) -> (Vec<(&'static str, String)>, Value) {
     let (h, b, _) = prepare_trae_chat_request_ext(openai_body, jwt_token, user_id, cred, 0, false, false);
     (h, b)
+}
+
+
+// ============================================================================
+// Trae CN SOLO agent-v3 任务通道（移植自喜鹊 magpie `agentv3.mjs`）
+//
+// 2026-12-21 起 Trae CN 对部分账号的 `llm_utils_chat` 全模型回 4011，但同一
+// token/设备走 `POST https://api5-normal.mchost.guru/api/agent/v3/create_agent_task`
+// 能拿到 200 与模型回复。请求 body 用 Trae 客户端内置密钥 AES-256-GCM 密封：
+//   key   = BASE_KEY 前 8 字节 XOR 随机 salt（hex 作为 x-request-pin）
+//   nonce = 12 字节随机；AAD = ASCII 十进制 unix 秒（x-requested-at）
+//   body  = base64(nonce ‖ ciphertext ‖ tag)
+// 会话压成单条 prompt（user_input），system 走 raw_rules，工具作为一个名为
+// "client" 的 MCP server（mcp_tool_name 必须是 map，列表会 400）；模型调用以
+// `run_mcp {server_name, tool_name, args}` 回来，需要解包成普通 tool_calls。
+// ============================================================================
+
+/// 密封后的 v3 请求体与配套头值。
+#[derive(Clone, Debug)]
+pub struct TraeSealedV3 {
+    pub body: String,
+    pub pin: String,
+    pub at: String,
+    pub at_ms: u128,
+}
+
+fn v3_random_bytes(n: usize) -> Vec<u8> {
+    use p256::elliptic_curve::rand_core::{OsRng, RngCore as _};
+    let mut out = vec![0u8; n];
+    OsRng.fill_bytes(&mut out);
+    out
+}
+
+fn hex_of(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+fn unhex_of(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim();
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let hi = (b[i] as char).to_digit(16)?;
+        let lo = (b[i + 1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+        i += 2;
+    }
+    Some(out)
+}
+
+fn v3_key_from_salt(salt: &[u8]) -> Option<[u8; 32]> {
+    let mut key = unhex_of(TRAE_V3_BASE_KEY)?;
+    if key.len() != 32 {
+        return None;
+    }
+    for i in 0..8 {
+        key[i] ^= *salt.get(i).unwrap_or(&0);
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&key);
+    Some(out)
+}
+
+/// 用给定 salt/nonce/at 密封（确定性入口，便于单测；生产走 `seal_trae_v3`）。
+pub fn seal_trae_v3_with(plain: &str, salt: &[u8; 8], nonce: &[u8; 12], at: u64) -> Result<TraeSealedV3, String> {
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
+    use aes_gcm::{Aes256Gcm, Nonce};
+    let key = v3_key_from_salt(salt).ok_or_else(|| "Trae v3 密钥非法".to_string())?;
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| format!("Trae v3 初始化密钥失败: {e}"))?;
+    let aad = at.to_string();
+    let ct = cipher
+        .encrypt(Nonce::from_slice(nonce), Payload { msg: plain.as_bytes(), aad: aad.as_bytes() })
+        .map_err(|e| format!("Trae v3 密封失败: {e}"))?;
+    // aes-gcm 的 encrypt 输出是 ciphertext ‖ tag(16)。
+    let mut all = Vec::with_capacity(12 + ct.len());
+    all.extend_from_slice(nonce);
+    all.extend_from_slice(&ct);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    Ok(TraeSealedV3 {
+        body: B64.encode(&all),
+        pin: hex_of(salt),
+        at: aad,
+        at_ms: now_ms,
+    })
+}
+
+/// 生产密封入口：随机 salt/nonce，当前 unix 秒。
+pub fn seal_trae_v3(plain: &str) -> Result<TraeSealedV3, String> {
+    let salt_v = v3_random_bytes(8);
+    let nonce_v = v3_random_bytes(12);
+    let mut salt = [0u8; 8];
+    salt.copy_from_slice(&salt_v);
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&nonce_v);
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    seal_trae_v3_with(plain, &salt, &nonce, at)
+}
+
+/// seal 的逆操作（单测/排障）。
+pub fn unseal_trae_v3(body: &str, pin: &str, at: &str) -> Result<String, String> {
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
+    use aes_gcm::{Aes256Gcm, Nonce};
+    let salt = unhex_of(pin).ok_or_else(|| "pin 非法".to_string())?;
+    let key = v3_key_from_salt(&salt).ok_or_else(|| "Trae v3 密钥非法".to_string())?;
+    let all = B64.decode(body.trim()).map_err(|e| format!("body base64 非法: {e}"))?;
+    if all.len() < 12 + 16 {
+        return Err("body 太短".into());
+    }
+    let (nonce, rest) = all.split_at(12);
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| format!("Trae v3 初始化密钥失败: {e}"))?;
+    let pt = cipher
+        .decrypt(Nonce::from_slice(nonce), Payload { msg: rest, aad: at.as_bytes() })
+        .map_err(|e| format!("Trae v3 解密失败: {e}"))?;
+    String::from_utf8(pt).map_err(|e| format!("Trae v3 明文非 UTF-8: {e}"))
+}
+
+fn v3_is_image(p: &Value) -> bool {
+    p.is_object()
+        && (matches!(p.get("type").and_then(Value::as_str), Some("image_url" | "image" | "input_image"))
+            || p.get("image_url").is_some())
+}
+
+fn v3_text_of(p: &Value) -> String {
+    match p {
+        Value::String(s) => s.clone(),
+        Value::Object(o) => match o.get("type").and_then(Value::as_str) {
+            Some("text" | "input_text" | "output_text") => o
+                .get("text")
+                .or_else(|| o.get("content"))
+                .map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))
+                .unwrap_or_default(),
+            _ if o.get("type").is_none() && o.contains_key("text") => o
+                .get("text")
+                .or_else(|| o.get("content"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            _ => String::new(),
+        },
+        _ => String::new(),
+    }
+}
+
+fn v3_parts(c: Option<&Value>) -> Vec<&Value> {
+    match c {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(_)) => vec![c.unwrap()],
+        Some(Value::Array(a)) => a.iter().collect(),
+        Some(v) => vec![v],
+    }
+}
+
+fn v3_said(c: Option<&Value>) -> String {
+    v3_parts(c)
+        .into_iter()
+        .map(|p| if v3_is_image(p) { TRAE_V3_OLD_IMAGE.to_string() } else { v3_text_of(p) })
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+/// 把 OpenAI messages 压成 v3 任务接受的一条 prompt 与独立的 system 文本。
+/// 最后一轮 user 带图片时返回 None（v3 通道不解图片，回退 llm_utils_chat）。
+pub fn trae_v3_flatten(messages: &Value) -> Option<(String, String)> {
+    let arr = messages.as_array()?;
+    let mut turn = arr.len();
+    while turn > 0 && arr[turn - 1].get("role").and_then(Value::as_str) == Some("user") {
+        turn -= 1;
+    }
+    for m in &arr[turn..] {
+        if v3_parts(m.get("content")).into_iter().any(v3_is_image) {
+            return None;
+        }
+    }
+    let mut names: HashMap<String, String> = HashMap::new();
+    for m in arr {
+        if let Some(Value::Array(tcs)) = m.get("tool_calls") {
+            for c in tcs {
+                let id = c.get("id").and_then(Value::as_str).unwrap_or("");
+                let name = c.pointer("/function/name").and_then(Value::as_str).unwrap_or("");
+                if !id.is_empty() && !name.is_empty() {
+                    names.insert(id.to_string(), name.to_string());
+                }
+            }
+        }
+    }
+    let mut blocks: Vec<String> = Vec::new();
+    let mut system: Vec<String> = Vec::new();
+    for m in arr {
+        if !m.is_object() {
+            continue;
+        }
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("user").to_ascii_lowercase();
+        let said = v3_said(m.get("content"));
+        if role == "system" || role == "developer" {
+            if !said.is_empty() {
+                system.push(said);
+            }
+            continue;
+        }
+        if role == "user" {
+            blocks.push(format!("User: {said}"));
+        } else if role == "assistant" {
+            let mut out = if said.is_empty() { "Assistant:".to_string() } else { format!("Assistant: {said}") };
+            if let Some(Value::Array(tcs)) = m.get("tool_calls") {
+                for c in tcs {
+                    let name = c
+                        .pointer("/function/name")
+                        .and_then(Value::as_str)
+                        .or_else(|| c.get("name").and_then(Value::as_str))
+                        .unwrap_or("")
+                        .trim();
+                    let args = match c.pointer("/function/arguments") {
+                        Some(Value::String(a)) => a.clone(),
+                        Some(Value::Null) | None => String::new(),
+                        Some(other) => other.to_string(),
+                    };
+                    let id = c.get("id").and_then(Value::as_str).unwrap_or("");
+                    out.push_str(&format!(
+                        "\n[Assistant called tool {name} (call_id={id}) with arguments: {args}]"
+                    ));
+                }
+            }
+            blocks.push(out);
+        } else if role == "tool" || role == "function" {
+            let id = m.get("tool_call_id").and_then(Value::as_str).unwrap_or("");
+            let name = m
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| names.get(id).cloned())
+                .unwrap_or_default();
+            let name = name.trim();
+            let head = if name.is_empty() {
+                format!("Tool result (call_id={id}):\n")
+            } else {
+                format!("Tool result (call_id={id}, name={name}):\n")
+            };
+            blocks.push(format!("{head}{said}"));
+        } else {
+            blocks.push(format!("{role}: {said}"));
+        }
+    }
+    if blocks.is_empty() {
+        return None;
+    }
+    Some((blocks.join("\n\n"), system.join("\n\n")))
+}
+
+/// tools → v3 的 MCP server `client`：返回 (mcp_tool_list, mcp_tool_name)。
+fn trae_v3_tools(req: &Value) -> (Value, Value) {
+    let empty = (json!([]), json!({}));
+    if req.get("tool_choice").and_then(Value::as_str) == Some("none") {
+        return empty;
+    }
+    let Some(tools) = req.get("tools").and_then(Value::as_array) else {
+        return empty;
+    };
+    let only = match req.get("tool_choice") {
+        Some(Value::Object(o)) => o
+            .get("function")
+            .and_then(|f| f.get("name"))
+            .or_else(|| o.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        Some(Value::String(s)) if !matches!(s.as_str(), "auto" | "required" | "any" | "") => s.clone(),
+        _ => String::new(),
+    };
+    let mut seen: Vec<String> = Vec::new();
+    let mut list: Vec<Value> = Vec::new();
+    for t in tools {
+        let fnv = t.get("function").filter(|f| f.is_object()).unwrap_or(t);
+        let name = fnv.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        if name.is_empty() || seen.contains(&name) || (!only.is_empty() && name != only) {
+            continue;
+        }
+        seen.push(name.clone());
+        let schema = match fnv.get("parameters") {
+            Some(Value::String(s)) => s.clone(),
+            Some(v) if !v.is_null() => v.to_string(),
+            _ => json!({"type": "object", "properties": {}}).to_string(),
+        };
+        list.push(json!({
+            "name": name,
+            "full_label": format!("client_{name}"),
+            "description": fnv.get("description").and_then(Value::as_str).unwrap_or(""),
+            "input_schema": schema,
+        }));
+    }
+    if list.is_empty() {
+        return empty;
+    }
+    let names: Vec<String> = seen.clone();
+    (
+        json!([{ "server_name": "client", "defer_loading_server_name": "client", "tools": list }]),
+        json!({ "client": names }),
+    )
+}
+
+fn trae_v3_variables(cred_uid: &str, model: &str, prompt: &str, system: &str) -> Value {
+    use chrono::{Datelike, Timelike, Utc};
+    // 北京时间（UTC+8），与喜鹊 dayOf 的 Asia/Shanghai 一致。
+    let bj = Utc::now() + chrono::Duration::hours(8);
+    let date = format!("{:04}-{:02}-{:02}", bj.year(), bj.month(), bj.day());
+    let weekday = match bj.weekday().num_days_from_monday() {
+        0 => "Monday",
+        1 => "Tuesday",
+        2 => "Wednesday",
+        3 => "Thursday",
+        4 => "Friday",
+        5 => "Saturday",
+        _ => "Sunday",
+    };
+    let stamp = format!(
+        "{:04}{:02}{:02} {:02}:{:02}:{:02}, {weekday}",
+        bj.year(),
+        bj.month(),
+        bj.day(),
+        bj.hour(),
+        bj.minute(),
+        bj.second()
+    );
+    let mut m = serde_json::Map::new();
+    m.insert("agent_name".into(), json!("Agent"));
+    m.insert("agent_type".into(), json!("solo_agent"));
+    m.insert("is_solo_mode".into(), json!(true));
+    m.insert("is_in_chat_mode".into(), json!(false));
+    m.insert("is_in_plan_v2".into(), json!(true));
+    m.insert("finish_tool_name".into(), json!("finish"));
+    m.insert("response_can_be_text".into(), json!(true));
+    m.insert("native_function_call".into(), json!(true));
+    m.insert("is_auto_mode".into(), json!(false));
+    m.insert("powered_by".into(), json!(model));
+    m.insert("date".into(), json!(date));
+    m.insert("current_time".into(), json!(stamp));
+    m.insert("user_timezone".into(), json!("Asia/Shanghai"));
+    m.insert("workspace_folder".into(), json!(""));
+    m.insert("workspace_folders".into(), json!(""));
+    m.insert("workspace_rule".into(), json!(""));
+    m.insert("global_rule".into(), json!(""));
+    m.insert("left_turns".into(), json!(null));
+    m.insert("enable_multi_agent_reader".into(), json!(false));
+    m.insert("sub_agents".into(), json!(null));
+    m.insert("parent_agent_instruction".into(), json!(null));
+    m.insert("user_auto_run_prompt".into(), json!(null));
+    m.insert("custom_agent_prompt".into(), json!(if system.is_empty() { Value::Null } else { Value::String(system.to_string()) }));
+    m.insert("system_type".into(), json!("Windows"));
+    m.insert("locale".into(), json!("zh-cn"));
+    m.insert("language_settings".into(), json!("zh-cn"));
+    m.insert("environment_context".into(), json!(""));
+    m.insert("os_version".into(), json!("Windows 11 Pro"));
+    m.insert("available_commands".into(), json!(null));
+    m.insert("actived_environments".into(), json!(""));
+    m.insert("supported_environments".into(), json!(""));
+    m.insert("init_env_enabled".into(), json!("true"));
+    m.insert("has_terminal_info".into(), json!(true));
+    m.insert("max_terminals_count".into(), json!(5));
+    m.insert("available_terminals_count".into(), json!(0));
+    m.insert("available_terminals".into(), json!("<available_terminal>\nNo available terminals. Running command will automatically create a new terminal.\n</available_terminal>"));
+    m.insert("terminal_shell_type".into(), json!("powershell7+"));
+    m.insert("memory_info".into(), json!(null));
+    m.insert("project_chat_memory_folder".into(), json!(""));
+    m.insert("chat_memory_folder".into(), json!(""));
+    m.insert("project_id_for_chat_memory".into(), json!(""));
+    m.insert("enable_chat_memory_with_history".into(), json!(false));
+    m.insert("enable_todo_list".into(), json!(true));
+    m.insert("empty_todo_list".into(), json!(true));
+    m.insert("current_filename".into(), json!(""));
+    m.insert("brand".into(), json!("Trae"));
+    m.insert("hash_workspace".into(), json!(false));
+    m.insert("hash_code".into(), json!(0));
+    m.insert("hash_file".into(), json!(0));
+    m.insert("hash_folder".into(), json!(0));
+    m.insert("is_command".into(), json!(false));
+    m.insert("identifier".into(), json!(""));
+    m.insert("is_inline_chat".into(), json!(false));
+    m.insert("badge_clickable".into(), json!(true));
+    m.insert("workspace_path".into(), json!(""));
+    m.insert("file_path".into(), json!(null));
+    m.insert("is_workspace_folder_changed".into(), json!(false));
+    m.insert("is_worktree".into(), json!(false));
+    m.insert("home_dir".into(), json!(""));
+    m.insert("unique_user_id".into(), json!(cred_uid));
+    m.insert("workspace_id".into(), json!(""));
+    m.insert("user_data_dir".into(), json!(""));
+    m.insert("skills_dir".into(), json!(null));
+    m.insert("vm_session_base_dir".into(), json!(null));
+    m.insert("work_dir".into(), json!(null));
+    m.insert("upload_dir".into(), json!(null));
+    m.insert("design_libraries_dir".into(), json!(null));
+    m.insert("enable_terminal_tool".into(), json!(null));
+    m.insert("enable_plan_mode".into(), json!(null));
+    m.insert("language".into(), json!(""));
+    m.insert("raw_input".into(), json!(prompt));
+    m.insert("input".into(), json!(prompt));
+    m.insert("doc_type".into(), json!(""));
+    m.insert("sandbox_mode_enabled".into(), json!("true"));
+    m.insert("sandbox_filesystem_config".into(), json!(""));
+    m.insert("sandbox_network_config".into(), json!(null));
+    Value::Object(m)
+
+}
+
+/// v3 任务模型名：llm_utils_chat 用的 `-max` 后缀要剥掉，但自身名字就以 `-max`
+/// 结尾的内置模型（如 `qwen3.8-max`）保持原样，否则 Trae 不认（4001）。
+pub fn trae_v3_base_model(model_raw: &str) -> String {
+    let raw = model_raw.trim().strip_prefix("trae/").unwrap_or(model_raw.trim());
+    if let Some(base) = raw.strip_suffix("-max") {
+        if !trae_builtin_models().contains(&raw) {
+            return base.to_string();
+        }
+    }
+    raw.to_string()
+}
+
+/// 构建 v3 任务 JSON（未密封）。最后一轮 user 带图片 / 没有可用内容时返回 None。
+pub fn build_trae_v3_body(
+    openai_body: &Value,
+    token_raw: &str,
+    uid: &str,
+    device_id: &str,
+    model: &str,
+    conv: &str,
+) -> Option<Value> {
+    let messages = openai_body.get("messages")?;
+    let (prompt, system) = trae_v3_flatten(messages)?;
+    let (mcp_tool_list, mcp_tool_name) = trae_v3_tools(openai_body);
+    let query = json!([{ "type": "text", "data": { "content": prompt } }]).to_string();
+    let uid_s = uid.to_string();
+    let bearer_key = if device_id.is_empty() { uid_s.clone() } else { device_id.to_string() };
+    let vars = trae_v3_variables(&bearer_key, model, &prompt, &system).to_string();
+    let conversation_id = if conv.is_empty() { crate::extra_providers::uuid_v4_hyphenated() } else { conv.to_string() };
+    let mut bm = serde_json::Map::new();
+    bm.insert("agent_id".into(), Value::Null);
+    bm.insert("tunnel_id".into(), Value::Null);
+    bm.insert("is_custom_model".into(), json!(false));
+    bm.insert("provider".into(), json!(""));
+    bm.insert("conversation_id".into(), json!(conversation_id));
+    bm.insert("session_id".into(), json!(random_hex(24)));
+    bm.insert("user_id".into(), json!(uid_s));
+    bm.insert("device_id".into(), json!(device_id));
+    bm.insert("ide_version".into(), json!(TRAE_V3_CLIENT_VERSION));
+    bm.insert("plugin_channel".into(), json!("stable_cn"));
+    bm.insert("agent_type".into(), json!("solo_agent"));
+    bm.insert("function".into(), json!("solo_agent"));
+    bm.insert("config_name".into(), json!(model));
+    bm.insert("model_name".into(), json!(model));
+    bm.insert("config_source".into(), json!(1));
+    bm.insert("agent_version".into(), json!("v3"));
+    bm.insert("mode_type".into(), json!(2));
+    bm.insert("is_solo_mode".into(), json!(true));
+    bm.insert("session_type".into(), json!("side_chat"));
+    bm.insert("permission_profile_id".into(), json!("auto_approval"));
+    bm.insert("extra".into(), json!({ "auth_token": token_raw, "user_scope": "marscode" }));
+    bm.insert("query".into(), json!(query));
+    bm.insert("user_input".into(), json!({
+        "id": random_hex(24),
+        "messages": [{ "type": "text", "text_content": prompt }],
+        "query": query,
+    }));
+    bm.insert("history_id_list".into(), json!([]));
+    bm.insert("missing_history".into(), Value::Null);
+    bm.insert("available_tool_list".into(), json!([]));
+    bm.insert("mcp_tool_list".into(), mcp_tool_list);
+    bm.insert("mcp_tool_name".into(), mcp_tool_name);
+    bm.insert("render_context".into(), json!({ "variables": vars, "references": {} }));
+    bm.insert("request_seq".into(), json!(1));
+    bm.insert("queue_id".into(), Value::Null);
+    bm.insert("custom_agent_list".into(), json!([]));
+    bm.insert("custom_subagent_info".into(), json!({}));
+    bm.insert("extra_config".into(), json!({
+        "disable_parallel_agent": true, "enable_todo_list": true, "enable_core_memory": false,
+        "enable_ask_user_question_tool_user_config": true, "enable_init_command_user_config": false,
+        "enable_chat_memory_user_config": false, "enable_cloud_memory_client_config": false,
+        "disable_exit_plan_mode_tool": true, "visible_session_ids": null, "hooks_configured": false,
+    }));
+    bm.insert("skill_list".into(), json!([]));
+    bm.insert("skill_list_changed".into(), json!(false));
+    bm.insert("access_type".into(), json!(0));
+    bm.insert("is_remote_req".into(), json!(false));
+    bm.insert("mcp_folder_base_path".into(), json!(""));
+    bm.insert("enable_decouple_model_extra_config".into(), json!(true));
+    bm.insert("history_message_limit".into(), json!(600));
+    bm.insert(
+        "raw_rules".into(),
+        if system.is_empty() {
+            json!([])
+        } else {
+            json!([{ "file_path": "SYSTEM_INSTRUCTIONS.md", "content": system, "rule_type": "always_apply" }])
+        },
+    );
+    let mut body = Value::Object(bm);
+    if let Some(eff) = openai_body
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        body["reasoning_effort_level"] = json!(eff);
+    }
+    Some(body)
+}
+
+/// v3 请求头（与 `agentv3.mjs` 的 `v3Headers` 对齐）。返回的请求体是密封后的原始
+/// base64 字符串，用 `send_post_raw_json` 发。
+pub fn build_trae_v3_headers(
+    token_with_prefix: &str,
+    uid: &str,
+    device_id: &str,
+    machine_id: &str,
+    sealed: &TraeSealedV3,
+) -> Vec<(&'static str, String)> {
+    let token = token_with_prefix.trim().strip_prefix("Cloud-IDE-JWT ").unwrap_or(token_with_prefix.trim());
+    let trace = random_hex(32);
+    let span = random_hex(16);
+    vec![
+        ("Content-Type", "application/json".to_string()),
+        ("Accept", "text/event-stream".to_string()),
+        ("User-Agent", "TraeClient/TTNet".to_string()),
+        ("Authorization", format!("Cloud-IDE-JWT {token}")),
+        ("X-Cloudide-Token", token.to_string()),
+        ("X-Ide-Token", token.to_string()),
+        ("X-Uid", uid.to_string()),
+        ("X-App-Id", TRAE_APP_ID.to_string()),
+        ("App-Version", TRAE_V3_CLIENT_VERSION.to_string()),
+        ("X-App-Version", TRAE_V3_CLIENT_VERSION.to_string()),
+        ("X-Ide-Version", TRAE_V3_CLIENT_VERSION.to_string()),
+        ("X-Ide-Version-Code", TRAE_V3_CLIENT_CODE.to_string()),
+        ("X-App-Version-Code", TRAE_V3_CLIENT_CODE.to_string()),
+        ("X-Ide-Version-Type", "stable".to_string()),
+        ("X-Plugin-Channel", "stable_cn".to_string()),
+        ("Package-Type", "stable_cn".to_string()),
+        ("X-Device-Id", device_id.to_string()),
+        ("X-Machine-Id", machine_id.to_string()),
+        ("X-Device-Type", "windows".to_string()),
+        ("X-Device-Cpu", "Intel".to_string()),
+        ("X-OS-Version", "Windows 11 Pro".to_string()),
+        ("X-Device-Brand", "All%20Series".to_string()),
+        ("Request-Traffic-Type", "prod".to_string()),
+        ("X-User-Region", "CN".to_string()),
+        ("X-Harness", "1".to_string()),
+        ("X-Bridge-Transport", "aha".to_string()),
+        ("X-Agent-Host-Type", "0".to_string()),
+        ("X-Lgw-Req-Sdk-Type", "3".to_string()),
+        ("X-Custom-Trace-Id", trace.clone()),
+        ("Traceparent", format!("00-{trace}-{span}-01")),
+        ("X-Flow-Traceparent", format!("04-{trace}-{span}-01")),
+        ("X-Request-Id", format!("req_{}", crate::extra_providers::uuid_v4_hyphenated())),
+        ("X-Trae-Request-Id", crate::extra_providers::uuid_v4_hyphenated()),
+        ("X-Request-Pin", sealed.pin.clone()),
+        ("X-Requested-At", sealed.at.clone()),
+        ("X-Requested-At-Ms", sealed.at_ms.to_string()),
+    ]
+}
+
+/// v3 事件流解码器：把 `{event,data}` SSE 转成 OpenAI 分片 / 聚合 JSON。
+/// 与 `TraeSseDecoder` 同形，额外处理 `tool_call` 碎片合并与 `run_mcp` 解包，
+/// 并在流末尾统一落盘 tool_calls（喜鹊 `v3Parts` 是等 turn_completion 才吐调用）。
+pub struct TraeV3Decoder {
+    chat_id: String,
+    model: String,
+    cur_event: String,
+    cur_data: String,
+    text_acc: String,
+    reasoning_acc: String,
+    declared_tools: Vec<String>,
+    calls: Vec<TraeV3Call>,
+    usage: Option<Value>,
+    finish_reason: Option<String>,
+    done: bool,
+    task_completed: Option<bool>,
+    said_text: bool,
+    sent_done: bool,
+}
+
+struct TraeV3Call {
+    id: String,
+    name: String,
+    pieces: Vec<Value>,
+}
+
+impl TraeV3Decoder {
+    pub fn new(model: &str, declared_tools: Vec<String>) -> Self {
+        Self {
+            chat_id: format!("chatcmpl-trae-{}", random_hex(16)),
+            model: model.to_string(),
+            cur_event: String::new(),
+            cur_data: String::new(),
+            text_acc: String::new(),
+            reasoning_acc: String::new(),
+            declared_tools,
+            calls: Vec::new(),
+            usage: None,
+            finish_reason: None,
+            done: false,
+            task_completed: None,
+            said_text: false,
+            sent_done: false,
+        }
+    }
+
+    /// 是否已收到 turn_completion / done / chat_done 收尾事件。
+    pub fn is_finished(&self) -> bool {
+        self.done
+    }
+
+    /// 已收到收尾事件但还没吐出合并后的 tool_calls/finish/[DONE]。
+    pub fn needs_finish(&self) -> bool {
+        self.done && !self.sent_done
+    }
+
+    pub fn feed_lines(&mut self, text: &str) -> Result<Vec<String>, (i64, String)> {
+        let mut out = Vec::new();
+        for raw in text.lines() {
+            let line = raw.trim_end_matches('\r');
+            if line.is_empty() {
+                if !self.cur_event.is_empty() || !self.cur_data.is_empty() {
+                    let ev = std::mem::take(&mut self.cur_event);
+                    let da = std::mem::take(&mut self.cur_data);
+                    if let Some(chunks) = self.handle_event(&ev, &da)? {
+                        out.extend(chunks);
+                    }
+                }
+                self.cur_event.clear();
+                self.cur_data.clear();
+            } else if let Some(rest) = line.strip_prefix("event:") {
+                self.cur_event = rest.trim().to_string();
+            } else if let Some(rest) = line.strip_prefix("data:") {
+                self.cur_data.push_str(rest.trim_start());
+            }
+        }
+        Ok(out)
+    }
+
+    fn handle_event(&mut self, event: &str, data: &str) -> Result<Option<Vec<String>>, (i64, String)> {
+        let parsed: Value = match serde_json::from_str(data.trim()) {
+            Ok(v) => v,
+            Err(_) => return Ok(None),
+        };
+        let d = parsed.as_object();
+        if event == "error"
+            || (event.is_empty()
+                && d.is_some_and(|o| (o.contains_key("code") || o.contains_key("error")) && !o.get("thought").is_some_and(|v| !v.is_null() && v.as_str() != Some("")) && !o.get("content").is_some_and(|v| !v.is_null() && v.as_str() != Some(""))))
+        {
+            let o = d;
+            let err_obj = o.and_then(|o| o.get("error")).filter(|e| e.is_object());
+            let code = o
+                .and_then(|o| o.get("code"))
+                .or_else(|| err_obj.and_then(|e| e.get("code")))
+                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .unwrap_or(502);
+            let msg = o
+                .and_then(|o| o.get("message").or_else(|| o.get("msg")))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or_else(|| err_obj.and_then(|e| e.get("message")).and_then(|v| v.as_str()).map(str::to_string))
+                .or_else(|| if parsed.is_string() { parsed.as_str().map(str::to_string) } else { None })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Trae's agent task returned an error".to_string());
+            return Err((code, msg));
+        }
+        match event {
+            "thought" | "output" | "message" => {
+                let o = match d {
+                    Some(o) => o,
+                    None => return Ok(None),
+                };
+                let reasoning = o.get("reasoning_content").and_then(Value::as_str).unwrap_or("");
+                let text = if event == "thought" {
+                    o.get("thought").and_then(Value::as_str).unwrap_or("")
+                } else {
+                    o.get("response").or_else(|| o.get("content")).and_then(Value::as_str).unwrap_or("")
+                };
+                let mut delta = serde_json::Map::new();
+                if !text.is_empty() {
+                    self.said_text = true;
+                    self.text_acc.push_str(text);
+                    delta.insert("content".into(), json!(text));
+                }
+                if !reasoning.is_empty() {
+                    self.reasoning_acc.push_str(reasoning);
+                    delta.insert("reasoning_content".into(), json!(reasoning));
+                }
+                let chunks = self.delta_chunks(delta);
+                Ok(if chunks.is_empty() { None } else { Some(chunks) })
+            }
+            "tool_call" => {
+                let o = match d {
+                    Some(o) => o,
+                    None => return Ok(None),
+                };
+                let id = str_field(o, &["toolcall_id", "tool_call_id", "toolCallId"]);
+                let name = str_field(o, &["tool_name", "name"]);
+                if id.is_empty() && name.is_empty() {
+                    return Ok(None);
+                }
+                let key = if id.is_empty() { format!("name:{name}") } else { id.clone() };
+                let idx = match self.calls.iter().position(|c| c.id == key) {
+                    Some(i) => i,
+                    None => {
+                        self.calls.push(TraeV3Call {
+                            id: if id.is_empty() { format!("call_{}", random_hex(12)) } else { id.clone() },
+                            name: name.clone(),
+                            pieces: Vec::new(),
+                        });
+                        self.calls.len() - 1
+                    }
+                };
+                if !name.is_empty() {
+                    self.calls[idx].name = name;
+                }
+                if let Some(args) = o.get("arguments").or_else(|| o.get("args")) {
+                    if !args.is_null() && args.as_str() != Some("") {
+                        self.calls[idx].pieces.push(args.clone());
+                    }
+                }
+                Ok(None)
+            }
+            "token_usage" => {
+                if let Some(o) = d {
+                    let raw = o.get("usage").filter(|u| u.is_object()).cloned().unwrap_or(parsed.clone());
+                    if let Some(u) = trae_v3_tokens_of(&raw) {
+                        self.usage = Some(u);
+                    }
+                }
+                Ok(None)
+            }
+            "turn_completion" | "done" | "chat_done" => {
+                self.done = true;
+                if let Some(o) = d {
+                    if let Some(tc) = o.get("task_completion") {
+                        self.task_completed = Some(tc.as_bool().unwrap_or(false));
+                    }
+                    let fr_raw = o
+                        .get("finish_reason")
+                        .or_else(|| o.get("stop_reason"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    let mapped = match fr_raw.as_str() {
+                        "end_turn" | "stop" => Some("stop"),
+                        "tool_use" | "tool_calls" => Some("tool_calls"),
+                        "max_tokens" | "length" => Some("length"),
+                        "content_filter" => Some("content_filter"),
+                        _ => None,
+                    };
+                    if let Some(m) = mapped {
+                        self.finish_reason = Some(m.to_string());
+                    }
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn delta_chunks(&self, delta: serde_json::Map<String, Value>) -> Vec<String> {
+        if delta.is_empty() {
+            return Vec::new();
+        }
+        let chunk = json!({
+            "id": self.chat_id,
+            "object": "chat.completion.chunk",
+            "model": self.model,
+            "choices": [{
+                "index": 0,
+                "delta": Value::Object(delta),
+                "finish_reason": Value::Null,
+            }]
+        });
+        vec![format!("data: {chunk}\n\n")]
+    }
+
+    /// 结束当前流：校验 done / 有输出，吐出合并后的 tool_calls、usage、finish 与 [DONE]。
+    pub fn finish_stream(&mut self) -> Result<Vec<String>, (i64, String)> {
+        if !self.done {
+            return Err((502, "Trae's agent task ended before its turn did".to_string()));
+        }
+        let out_calls = self.resolved_calls();
+        if out_calls.is_empty() && !self.said_text {
+            let msg = if self.task_completed == Some(false) {
+                "Trae's agent task ended its turn unfinished, with nothing said"
+            } else {
+                "Trae's agent task answered nothing"
+            };
+            return Err((502, msg.to_string()));
+        }
+        self.sent_done = true;
+        let mut chunks = Vec::new();
+        if !out_calls.is_empty() {
+            let mut delta_calls = Vec::new();
+            for (i, c) in out_calls.iter().enumerate() {
+                delta_calls.push(json!({
+                    "index": i,
+                    "id": c["id"],
+                    "type": "function",
+                    "function": { "name": c["function"]["name"], "arguments": c["function"]["arguments"] }
+                }));
+            }
+            chunks.extend(self.delta_chunks({
+                let mut m = serde_json::Map::new();
+                m.insert("tool_calls".into(), Value::Array(delta_calls));
+                m
+            }));
+        }
+        let fr = if !out_calls.is_empty() && self.finish_reason.as_deref() != Some("length") {
+            "tool_calls".to_string()
+        } else {
+            self.finish_reason.clone().unwrap_or_else(|| "stop".to_string())
+        };
+        let mut chunk = json!({
+            "id": self.chat_id,
+            "object": "chat.completion.chunk",
+            "model": self.model,
+            "choices": [{ "index": 0, "delta": {}, "finish_reason": fr }]
+        });
+        if let Some(u) = self.usage.as_ref() {
+            chunk["usage"] = u.clone();
+        }
+        chunks.push(format!("data: {chunk}\n\n"));
+        chunks.push("data: [DONE]\n\n".to_string());
+        Ok(chunks)
+    }
+
+    fn resolved_calls(&self) -> Vec<Value> {
+        let mut out = Vec::new();
+        for c in &self.calls {
+            let merged = merge_v3_args(&c.pieces);
+            let (name, args) = unwrap_v3_call(&c.name, merged, &self.declared_tools);
+            if name.is_empty() {
+                continue;
+            }
+            let args_s = args.to_string();
+            out.push(json!({
+                "id": c.id,
+                "type": "function",
+                "function": { "name": name, "arguments": args_s }
+            }));
+        }
+        out
+    }
+
+    pub fn into_completion_json(self) -> Result<Value, (i64, String)> {
+        if !self.done {
+            return Err((502, "Trae's agent task ended before its turn did".to_string()));
+        }
+        let out_calls = self.resolved_calls();
+        if out_calls.is_empty() && !self.said_text {
+            let msg = if self.task_completed == Some(false) {
+                "Trae's agent task ended its turn unfinished, with nothing said"
+            } else {
+                "Trae's agent task answered nothing"
+            };
+            return Err((502, msg.to_string()));
+        }
+        let mut msg = json!({
+            "role": "assistant",
+            "content": if self.text_acc.is_empty() && !out_calls.is_empty() { Value::Null } else { Value::String(self.text_acc.clone()) }
+        });
+        if !self.reasoning_acc.is_empty() {
+            msg["reasoning_content"] = json!(self.reasoning_acc);
+        }
+        if !out_calls.is_empty() {
+            msg["tool_calls"] = Value::Array(out_calls.clone());
+        }
+        let fr = if !out_calls.is_empty() && self.finish_reason.as_deref() != Some("length") {
+            "tool_calls".to_string()
+        } else {
+            self.finish_reason.unwrap_or_else(|| "stop".to_string())
+        };
+        let mut out = json!({
+            "id": self.chat_id,
+            "object": "chat.completion",
+            "model": self.model,
+            "choices": [{ "index": 0, "message": msg, "finish_reason": fr }],
+        });
+        if let Some(u) = self.usage {
+            out["usage"] = u;
+        }
+        Ok(out)
+    }
+}
+
+fn str_field(o: &serde_json::Map<String, Value>, keys: &[&str]) -> String {
+    for k in keys {
+        if let Some(v) = o.get(*k) {
+            if v.is_string() {
+                return v.as_str().unwrap_or("").trim().to_string();
+            }
+            if v.is_number() {
+                return v.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn num_field(o: &serde_json::Map<String, Value>, keys: &[&str]) -> u64 {
+    for k in keys {
+        if let Some(v) = o.get(*k) {
+            if let Some(n) = v.as_u64() {
+                return n;
+            }
+            if let Some(n) = v.as_f64() {
+                if n.is_finite() && n > 0.0 {
+                    return n as u64;
+                }
+            }
+        }
+    }
+    0
+}
+
+/// Trae v3 的 token_usage → OpenAI usage（prompt/completion/total + 缓存命中详情）。
+fn trae_v3_tokens_of(u: &Value) -> Option<Value> {
+    let o = u.as_object()?;
+    let p = num_field(o, &["prompt_tokens", "input_tokens", "promptTokens", "inputTokens"]);
+    let c = num_field(o, &["completion_tokens", "output_tokens", "completionTokens", "outputTokens"]);
+    if p == 0 && c == 0 {
+        return None;
+    }
+    let total = num_field(o, &["total_tokens", "totalTokens"]);
+    let mut out = json!({
+        "prompt_tokens": p,
+        "completion_tokens": c,
+        "total_tokens": if total > 0 { total } else { p + c },
+    });
+    let details = o.get("prompt_tokens_details").and_then(Value::as_object);
+    let read = [
+        details.and_then(|d| d.get("cached_tokens")).and_then(Value::as_u64).unwrap_or(0),
+        o.get("prompt_cache_hit_tokens").and_then(Value::as_u64).unwrap_or(0),
+        o.get("cached_tokens").and_then(Value::as_u64).unwrap_or(0),
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0);
+    let write = details.and_then(|d| d.get("cache_write_tokens")).and_then(Value::as_u64).unwrap_or(0);
+    if read > 0 || write > 0 {
+        let mut pd = serde_json::Map::new();
+        pd.insert("cached_tokens".into(), json!(read));
+        if write > 0 {
+            pd.insert("cache_write_tokens".into(), json!(write));
+        }
+        out["prompt_tokens_details"] = Value::Object(pd);
+    }
+    Some(out)
+}
+
+/// tool_call 参数碎片合并：字符串键取“完整前缀或续片”，非字符串键整值覆盖。
+fn merge_v3_args(pieces: &[Value]) -> Value {
+    let mut order: Vec<String> = Vec::new();
+    let mut strs: HashMap<String, String> = HashMap::new();
+    let mut raws: HashMap<String, Value> = HashMap::new();
+    let visit = |o: &serde_json::Map<String, Value>, order: &mut Vec<String>, strs: &mut HashMap<String, String>, raws: &mut HashMap<String, Value>| {
+        for (k, v) in o {
+            if !order.contains(k) {
+                order.push(k.clone());
+            }
+            if let Some(s) = v.as_str() {
+                if s.is_empty() {
+                    continue;
+                }
+                let cur = strs.get(k).cloned().unwrap_or_default();
+                let merged = if !cur.is_empty() && s.starts_with(cur.as_str()) { s.to_string() } else { format!("{cur}{s}") };
+                strs.insert(k.clone(), merged);
+            } else {
+                raws.insert(k.clone(), v.clone());
+            }
+        }
+    };
+    for p in pieces {
+        let parsed;
+        let o = match p {
+            Value::String(s) => match serde_json::from_str::<Value>(s) {
+                Ok(Value::Object(o)) => { parsed = Value::Object(o.clone()); parsed.as_object().unwrap() }
+                _ => continue,
+            },
+            Value::Object(o) => o,
+            _ => continue,
+        };
+        visit(o, &mut order, &mut strs, &mut raws);
+    }
+    let mut out = serde_json::Map::new();
+    for k in order {
+        if let Some(s) = strs.get(&k) {
+            out.insert(k, Value::String(s.clone()));
+        } else if let Some(v) = raws.get(&k) {
+            out.insert(k, v.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+/// `run_mcp {server_name, tool_name, args}` → 内层真实工具名（去掉 `client_` 前缀）
+/// 与参数对象。
+fn unwrap_v3_call(name: &str, args: Value, declared: &[String]) -> (String, Value) {
+    let empty_args = if args.is_object() { args.clone() } else { json!({}) };
+    if name != "run_mcp" || !args.is_object() {
+        return (name.to_string(), empty_args);
+    }
+    let mut inner = args
+        .get("tool_name")
+        .or_else(|| args.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if inner.is_empty() {
+        return (name.to_string(), args);
+    }
+    if !declared.iter().any(|d| d == &inner) && inner.starts_with("client_") {
+        let stripped = inner.trim_start_matches("client_").to_string();
+        if declared.iter().any(|d| d == &stripped) {
+            inner = stripped;
+        }
+    }
+    let mut a = args.get("args").or_else(|| args.get("arguments")).cloned().unwrap_or_else(|| json!({}));
+    if let Value::String(s) = &a {
+        a = match serde_json::from_str::<Value>(s) {
+            Ok(v @ Value::Object(_)) => v,
+            _ => json!({ "arguments": s }),
+        };
+    }
+    if !a.is_object() {
+        a = json!({});
+    }
+    (inner, a)
 }
 
 /// 将 Trae SOLO SSE 事件流（`event:output` / `thought` / `token_usage` / `done` / `error`）转换为标准 OpenAI SSE 分片及聚合 JSON。
@@ -2005,4 +3059,120 @@ mod tests {
         assert_eq!(tc7[0]["function"]["name"], "n");
         assert_eq!(tc7[0]["function"]["arguments"], "{}");
     }
+
+    #[test]
+    fn trae_v3_seal_roundtrip_and_wire_shape() {
+        let plain = r#"{"hello":"世界"}"#;
+        let salt = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let nonce = [9u8; 12];
+        let sealed = seal_trae_v3_with(plain, &salt, &nonce, 1_700_000_000).unwrap();
+        assert_eq!(sealed.pin, "0102030405060708");
+        assert_eq!(sealed.at, "1700000000");
+        let raw = base64::engine::general_purpose::STANDARD.decode(&sealed.body).unwrap();
+        // nonce(12) + ciphertext(len) + tag(16)
+        assert_eq!(raw.len(), 12 + plain.len() + 16);
+        assert_eq!(&raw[..12], &nonce);
+        let back = unseal_trae_v3(&sealed.body, &sealed.pin, &sealed.at).unwrap();
+        assert_eq!(back, plain);
+        // AAD 不匹配（at 改一位）必须解密失败
+        assert!(unseal_trae_v3(&sealed.body, &sealed.pin, "1700000001").is_err());
+        // 生产入口：pin 是 16 位 hex、body 是合法 base64
+        let live = seal_trae_v3(plain).unwrap();
+        assert_eq!(live.pin.len(), 16);
+        assert!(unseal_trae_v3(&live.body, &live.pin, &live.at).is_ok());
+    }
+
+    #[test]
+    fn trae_v3_flatten_messages_and_tools() {
+        let body = json!({
+            "model": "deepseek-v4.1-flash",
+            "messages": [
+                {"role": "system", "content": "You are a helper."},
+                {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"SZ\"}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c1", "content": "sunny"},
+                {"role": "user", "content": "again"}
+            ],
+            "tools": [{"type": "function", "function": {"name": "get_weather", "description": "d", "parameters": {"type": "object"}}}]
+        });
+        let (prompt, system) = trae_v3_flatten(&body["messages"]).unwrap();
+        assert_eq!(system, "You are a helper.");
+        assert!(prompt.contains("User: hi"));
+        assert!(prompt.contains("[Assistant called tool get_weather (call_id=c1) with arguments: {\"city\":\"SZ\"}]"));
+        assert!(prompt.contains("Tool result (call_id=c1, name=get_weather):\nsunny"));
+        assert!(prompt.ends_with("User: again"));
+        let built = build_trae_v3_body(&body, "tok", "u1", "dev-1", "deepseek-v4.1-flash", "").unwrap();
+        assert_eq!(built["mcp_tool_list"][0]["server_name"], "client");
+        assert_eq!(built["mcp_tool_name"]["client"][0], "get_weather");
+        assert_eq!(built["raw_rules"][0]["file_path"], "SYSTEM_INSTRUCTIONS.md");
+        assert_eq!(built["config_name"], "deepseek-v4.1-flash");
+        assert_eq!(built["agent_version"], "v3");
+        assert_eq!(built["extra"]["auth_token"], "tok");
+        // 最后一轮 user 带图 → v3 不支持
+        let with_img = json!({"messages": [
+            {"role": "user", "content": [{"type": "text", "text": "look"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,xx"}}]}
+        ]});
+        assert!(build_trae_v3_body(&with_img, "tok", "u1", "dev-1", "m", "").is_none());
+        // 早前轮次带图 → 占位符
+        let old_img = json!({"messages": [
+            {"role": "user", "content": [{"type": "text", "text": "look"}, {"type": "image_url", "image_url": {"url": "x"}}]},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "next"}
+        ]});
+        let (p2, _) = trae_v3_flatten(&old_img["messages"]).unwrap();
+        assert!(p2.contains("历史图片"));
+        // -max 后缀剥离规则
+        assert_eq!(trae_v3_base_model("trae/deepseek-v4.1-flash-max"), "deepseek-v4.1-flash");
+        assert_eq!(trae_v3_base_model("qwen3.8-max"), "qwen3.8-max");
+    }
+
+    #[test]
+    fn trae_v3_decoder_stream_and_completion() {
+        let sse = concat!(
+            "event: thought\ndata: {\"thought\":\"想一想\",\"reasoning_content\":\"r\"}\n\n",
+            "event: output\ndata: {\"response\":\"你好\"}\n\n",
+            "event: tool_call\ndata: {\"toolcall_id\":\"t1\",\"tool_name\":\"run_mcp\",\"arguments\":{\"tool_name\":\"client_get_weather\",\"args\":\"{\\\"city\\\":\"}}\n\n",
+            "event: tool_call\ndata: {\"toolcall_id\":\"t1\",\"arguments\":{\"args\":\"\\\"SZ\\\"}\"}}\n\n",
+            "event: token_usage\ndata: {\"usage\":{\"input_tokens\":5,\"output_tokens\":7,\"total_tokens\":12}}\n\n",
+            "event: turn_completion\ndata: {\"finish_reason\":\"tool_use\"}\n\n",
+        );
+        let mut dec = TraeV3Decoder::new("deepseek-v4.1-flash", vec!["get_weather".into()]);
+        let chunks = dec.feed_lines(sse).unwrap();
+        let joined = chunks.concat();
+        assert!(joined.contains("想一想"));
+        assert!(joined.contains("你好"));
+        assert!(!joined.contains("[DONE]"));
+        let comp = dec.into_completion_json().unwrap();
+        assert_eq!(comp["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(comp["choices"][0]["message"]["content"], "想一想你好");
+        assert_eq!(comp["choices"][0]["message"]["reasoning_content"], "r");
+        let tc = &comp["choices"][0]["message"]["tool_calls"][0];
+        assert_eq!(tc["id"], "t1");
+        assert_eq!(tc["function"]["name"], "get_weather");
+        let args: Value = serde_json::from_str(tc["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["city"], "SZ");
+        assert_eq!(comp["usage"]["prompt_tokens"], 5);
+        assert_eq!(comp["usage"]["completion_tokens"], 7);
+        assert_eq!(comp["usage"]["total_tokens"], 12);
+
+        // 流式：finish_stream 输出 tool_calls 分片 + finish + [DONE]
+        let mut dec2 = TraeV3Decoder::new("m", vec!["get_weather".into()]);
+        let _ = dec2.feed_lines(sse).unwrap();
+        let tail = dec2.finish_stream().unwrap().concat();
+        assert!(tail.contains("\"tool_calls\""));
+        assert!(tail.contains("data: [DONE]"));
+
+        // 没等到 turn_completion 就断流 → 报错
+        let mut dec3 = TraeV3Decoder::new("m", vec![]);
+        let _ = dec3.feed_lines("event: output\ndata: {\"response\":\"x\"}\n\n").unwrap();
+        assert!(dec3.finish_stream().is_err());
+
+        // error 事件
+        let mut dec4 = TraeV3Decoder::new("m", vec![]);
+        let e = dec4.feed_lines("event: error\ndata: {\"code\":4011,\"message\":\"rate\"}\n\n").unwrap_err();
+        assert_eq!(e.0, 4011);
+    }
+
 }

@@ -31,8 +31,9 @@ use gw_runtime::subscriptions::{
     CODEX_BASE_URL, COPILOT_BASE_URL,
 };
 use gw_runtime::trae_auth::{
-    generate_synthetic_device_credential, prepare_trae_chat_request_ext, TraeSseDecoder, TRAE_AGENT_HOST,
-    TRAE_EP_LLM_CHAT, TRAE_IDE_VERSION,
+    build_trae_v3_body, build_trae_v3_headers, generate_synthetic_device_credential,
+    prepare_trae_chat_request_ext, seal_trae_v3, trae_v3_base_model, TraeSseDecoder, TraeV3Decoder,
+    TRAE_AGENT_HOST, TRAE_EP_LLM_CHAT, TRAE_IDE_VERSION, TRAE_V3_BILLING_HOST, TRAE_V3_PATH,
 };
 use gw_runtime::workbuddy::{
     aggregate_openai_sse, build_wb_chat_headers, prepare_wb_chat_body_ext, WorkBuddyRegion, WB_CN_BASE, WB_INTL_BASE,
@@ -263,6 +264,7 @@ pub(crate) async fn try_dispatch_subscription(
                 call_wb_or_copilot(&client, &url, req_headers, cbody, &real_model, upstream_stream, false, rev_alias.clone()).await
             }
             "trae" => {
+                let trae_custom = base_override.is_some();
                 let base = base_override.unwrap_or_else(|| TRAE_AGENT_HOST.into());
                 let url = format!("{}{TRAE_EP_LLM_CHAT}", base.trim_end_matches('/'));
                 // 设备凭据要现场生成时会走 OsRng + PKCS#8 编码，受限沙箱/熵源不足时可能失败。
@@ -278,26 +280,109 @@ pub(crate) async fn try_dispatch_subscription(
                 match dev {
                     Ok(dev) => {
                         let uid = acct.user_id.as_deref().unwrap_or("");
-                        let (req_headers, trae_body, rev) = prepare_trae_chat_request_ext(
-                            &clean_body,
-                            &acct.access_token,
-                            uid,
-                            &dev,
-                            seed,
-                            aggressive,
-                            true,
-                        );
-                        rev_alias = rev;
-                        call_trae(
-                            &client,
-                            &url,
-                            req_headers,
-                            trae_body,
-                            &real_model,
-                            upstream_stream,
-                            rev_alias.clone(),
-                        )
-                        .await
+                        // 喜鹊 magpie：Trae CN 自 2026-12-21 对部分账号的 llm_utils_chat 全模型
+                        // 回 4011，但同一 token/设备走 SOLO agent-v3 任务（create_agent_task）
+                        // 仍回 200。这里：曾成功过 v3 的账号 1 小时内优先 v3；否则先走
+                        // llm_utils_chat，遇 4011/限流再用同账号回退 v3。
+                        if !trae_custom && trae_v3_preferred(&acct.id) {
+                            match call_trae_v3_attempt(
+                                &client,
+                                &acct.access_token,
+                                uid,
+                                &dev,
+                                &clean_body,
+                                &real_model,
+                                seed,
+                                aggressive,
+                                upstream_stream,
+                                &ToolAliasReverse::new(),
+                            )
+                            .await
+                            {
+                                Ok(o) => Ok(o),
+                                Err(_) => {
+                                    // v3 优先期失效：清掉标记，退回 llm_utils_chat，不让请求两面挨打。
+                                    clear_trae_v3_preferred(&acct.id);
+                                    let (req_headers, trae_body, rev) = prepare_trae_chat_request_ext(
+                                        &clean_body,
+                                        &acct.access_token,
+                                        uid,
+                                        &dev,
+                                        seed,
+                                        aggressive,
+                                        true,
+                                    );
+                                    rev_alias = rev;
+                                    call_trae(
+                                        &client,
+                                        &url,
+                                        req_headers,
+                                        trae_body,
+                                        &real_model,
+                                        upstream_stream,
+                                        rev_alias.clone(),
+                                    )
+                                    .await
+                                }
+                            }
+                        } else {
+                            let (req_headers, trae_body, rev) = prepare_trae_chat_request_ext(
+                                &clean_body,
+                                &acct.access_token,
+                                uid,
+                                &dev,
+                                seed,
+                                aggressive,
+                                true,
+                            );
+                            rev_alias = rev;
+                            let first = call_trae(
+                                &client,
+                                &url,
+                                req_headers,
+                                trae_body,
+                                &real_model,
+                                upstream_stream,
+                                rev_alias.clone(),
+                            )
+                            .await;
+                            let need_fallback = !trae_custom
+                                && match &first {
+                                    Err((st, msg)) => {
+                                        *st == 429
+                                            && (msg.contains("exceeded the rate limit")
+                                                || msg.contains("4011")
+                                                || msg.contains("rate limit"))
+                                    }
+                                    Ok(_) => false,
+                                };
+                            if need_fallback {
+                                match call_trae_v3_attempt(
+                                    &client,
+                                    &acct.access_token,
+                                    uid,
+                                    &dev,
+                                    &clean_body,
+                                    &real_model,
+                                    seed,
+                                    aggressive,
+                                    upstream_stream,
+                                    &rev_alias,
+                                )
+                                .await
+                                {
+                                    Ok(o) => {
+                                        mark_trae_v3_preferred(&acct.id);
+                                        Ok(o)
+                                    }
+                                    // v3 也失败：请求级拒绝（4xx 非 429）优先展示；否则保留原 429。
+                                    Err(v3e) if v3e.0 != 429 && v3e.0 < 500 => Err(v3e),
+                                    Err(_) => first,
+                                }
+                            } else {
+                                first
+                            }
+                        }
                     }
                     Err(e) => Err((500, format!("生成设备凭据失败: {e}"))),
                 }
@@ -935,6 +1020,275 @@ async fn call_trae(
                         }
                         if let Some(tail) = dec.finish_if_open() {
                             return Some((Ok(Bytes::from(tail.concat())), (bs, dec, buf, true, rev)));
+                        }
+                        return None;
+                    }
+                }
+            }
+        },
+    );
+    if first_out.is_empty() {
+        Ok(SubOutcome::OpenAiSseStream(Box::pin(s)))
+    } else {
+        let chained = futures_util::stream::once(async move { Ok::<Bytes, String>(Bytes::from(first_out)) }).chain(s);
+        Ok(SubOutcome::OpenAiSseStream(Box::pin(chained)))
+    }
+}
+
+// ---- Trae CN agent-v3 任务通道（回退/优先） ----------------------------------
+
+fn trae_v3_pref_map() -> &'static parking_lot::Mutex<std::collections::HashMap<String, Instant>> {
+    static M: std::sync::OnceLock<parking_lot::Mutex<std::collections::HashMap<String, Instant>>> = std::sync::OnceLock::new();
+    M.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 与喜鹊 `V3_HOLD` 一致：v3 成功后 1 小时内优先走 v3，不再白挨一次 4011。
+fn trae_v3_preferred(account_id: &str) -> bool {
+    const V3_HOLD: Duration = Duration::from_secs(3600);
+    let m = trae_v3_pref_map().lock();
+    m.get(account_id).is_some_and(|t| t.elapsed() < V3_HOLD)
+}
+
+fn mark_trae_v3_preferred(account_id: &str) {
+    trae_v3_pref_map().lock().insert(account_id.to_string(), Instant::now());
+}
+
+fn clear_trae_v3_preferred(account_id: &str) {
+    trae_v3_pref_map().lock().remove(account_id);
+}
+
+async fn send_post_raw_json(
+    client: &reqwest::Client,
+    url: &str,
+    headers: Vec<(&'static str, String)>,
+    body: String,
+) -> Result<reqwest::Response, (u16, String)> {
+    let mut rb = client.post(url).timeout(Duration::from_secs(120));
+    for (k, v) in headers {
+        rb = rb.header(k, v);
+    }
+    let resp = rb
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| (502, format!("请求 {url} 网络错误: {e}")))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let code = status.as_u16();
+        let text = read_body_limited(resp, 64 * 1024).await.unwrap_or_default();
+        return Err((code, format!("上游返回 HTTP {code}: {}", truncate(&text, 400))));
+    }
+    Ok(resp)
+}
+
+/// 构造 v3 任务（清洗 → flatten → seal → headers）并发起一次调用。
+#[allow(clippy::too_many_arguments)]
+async fn call_trae_v3_attempt(
+    client: &reqwest::Client,
+    access_token: &str,
+    uid: &str,
+    dev: &gw_runtime::trae_auth::DeviceCredential,
+    clean_body: &Value,
+    model_raw: &str,
+    seed: u64,
+    aggressive: bool,
+    client_wants_stream: bool,
+    rev: &ToolAliasReverse,
+) -> Result<SubOutcome, (u16, String)> {
+    let mut body = clean_body.clone();
+    let _ = sanitize_openai_payload(&mut body, seed, aggressive, false);
+    let token_raw = access_token.trim().strip_prefix("Cloud-IDE-JWT ").unwrap_or(access_token.trim());
+    let conv = body
+        .get("session_id")
+        .or_else(|| body.get("user"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let v3_model = trae_v3_base_model(model_raw);
+    let task = build_trae_v3_body(&body, token_raw, uid, &dev.device_id, &v3_model, conv)
+        .ok_or_else(|| (400, "Trae v3 任务无法承载该请求（最后一轮含图片或内容为空）".to_string()))?;
+    let plain = task.to_string();
+    let sealed = seal_trae_v3(&plain).map_err(|e| (502, e))?;
+    let headers = build_trae_v3_headers(access_token, uid, &dev.device_id, &dev.machine_id, &sealed);
+    let url = format!("{TRAE_V3_BILLING_HOST}{TRAE_V3_PATH}");
+    let declared: Vec<String> = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| {
+                    let fnv = t.get("function").filter(|f| f.is_object()).unwrap_or(t);
+                    fnv.get("name").and_then(Value::as_str).map(|s| s.trim().to_string())
+                })
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    call_trae_v3(client, &url, headers, sealed.body, &v3_model, &declared, client_wants_stream, rev.clone()).await
+}
+
+/// 把解码器积累的收尾分片（tool_calls / usage / finish / [DONE]）取出并映射错误码。
+fn trae_v3_take_tail(dec: &mut TraeV3Decoder) -> Result<Vec<String>, (u16, String)> {
+    if !dec.needs_finish() {
+        return Ok(Vec::new());
+    }
+    dec.finish_stream().map_err(|(c, m)| (trae_err_status(c), m))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn call_trae_v3(
+    client: &reqwest::Client,
+    url: &str,
+    headers: Vec<(&'static str, String)>,
+    sealed_body: String,
+    model: &str,
+    declared: &[String],
+    client_wants_stream: bool,
+    rev: ToolAliasReverse,
+) -> Result<SubOutcome, (u16, String)> {
+    let resp = send_post_raw_json(client, url, headers, sealed_body).await?;
+    if !client_wants_stream {
+        let raw = read_body_limited(resp, MAX_UPSTREAM_TEXT).await.map_err(|e| (502, e))?;
+        let mut dec = TraeV3Decoder::new(model, declared.to_vec());
+        if let Err((c, m)) = dec.feed_lines(&format!("{raw}\n\n")) {
+            return Err((trae_err_status(c), m));
+        }
+        if !dec.is_finished() {
+            return Err((502, "Trae's agent task ended before its turn did".to_string()));
+        }
+        let mut comp = dec.into_completion_json().map_err(|(c, m)| (trae_err_status(c), m))?;
+        unalias_tools_in_openai_json(&mut comp, &rev);
+        return Ok(SubOutcome::Json(comp));
+    }
+
+    // 流式：与 call_trae 相同，先窥探到第一个可下发分片或错误，避免已发 200 再断流。
+    // v3 的 tool_calls 要到 turn_completion 才落盘，因此收尾分片由 trae_v3_take_tail 取出。
+    let mut dec = TraeV3Decoder::new(model, declared.to_vec());
+    let mut byte_stream = resp.bytes_stream();
+    let mut buf = String::new();
+    let mut first_out: Vec<u8> = Vec::new();
+    let mut ended = false;
+    let mut early_err: Option<(u16, String)> = None;
+    loop {
+        if let Some(pos) = buf.find("\n\n") {
+            let block = buf[..pos + 2].to_string();
+            buf.drain(..pos + 2);
+            let mut chunks = match dec.feed_lines(&block) {
+                Ok(c) => c,
+                Err((c, m)) => {
+                    early_err = Some((trae_err_status(c), m));
+                    break;
+                }
+            };
+            match trae_v3_take_tail(&mut dec) {
+                Ok(t) => chunks.extend(t),
+                Err(e) => {
+                    early_err = Some(e);
+                    break;
+                }
+            }
+            if !chunks.is_empty() {
+                first_out = rewrite_sse_chunks(chunks, &rev).into_bytes();
+                break;
+            }
+        }
+        match byte_stream.next().await {
+            Some(Ok(bytes)) => {
+                buf.push_str(&String::from_utf8_lossy(&bytes));
+                trim_sse_buf(&mut buf);
+            }
+            Some(Err(e)) => {
+                early_err = Some((502, e.to_string()));
+                break;
+            }
+            None => {
+                let mut chunks = Vec::new();
+                if !buf.is_empty() {
+                    buf.push_str("\n\n");
+                    let rem = std::mem::take(&mut buf);
+                    match dec.feed_lines(&rem) {
+                        Ok(c) => chunks.extend(c),
+                        Err((c, m)) => early_err = Some((trae_err_status(c), m)),
+                    }
+                }
+                if early_err.is_none() {
+                    if !dec.is_finished() {
+                        early_err = Some((502, "Trae's agent task ended before its turn did".to_string()));
+                    } else {
+                        match trae_v3_take_tail(&mut dec) {
+                            Ok(t) => {
+                                chunks.extend(t);
+                                if !chunks.is_empty() {
+                                    first_out = rewrite_sse_chunks(chunks, &rev).into_bytes();
+                                }
+                            }
+                            Err(e) => early_err = Some(e),
+                        }
+                    }
+                }
+                ended = true;
+                break;
+            }
+        }
+    }
+    if let Some((st, msg)) = early_err {
+        return Err((st, msg));
+    }
+    if first_out.is_empty() && ended {
+        return Err((502, "Trae v3 上游返回空流".into()));
+    }
+    let s = futures_util::stream::unfold(
+        (byte_stream, dec, buf, ended, rev),
+        |(mut bs, mut dec, mut buf, done, rev)| async move {
+            loop {
+                if done {
+                    return None;
+                }
+                if let Some(pos) = buf.find("\n\n") {
+                    let block = buf[..pos + 2].to_string();
+                    buf.drain(..pos + 2);
+                    let mut chunks = match dec.feed_lines(&block) {
+                        Ok(c) => c,
+                        Err((_, msg)) => return Some((Err(msg), (bs, dec, buf, true, rev))),
+                    };
+                    match trae_v3_take_tail(&mut dec) {
+                        Ok(t) => chunks.extend(t),
+                        Err((_, msg)) => return Some((Err(msg), (bs, dec, buf, true, rev))),
+                    }
+                    if !chunks.is_empty() {
+                        let rewritten = rewrite_sse_chunks(chunks, &rev);
+                        return Some((Ok(Bytes::from(rewritten)), (bs, dec, buf, false, rev)));
+                    }
+                    continue;
+                }
+                match bs.next().await {
+                    Some(Ok(bytes)) => {
+                        buf.push_str(&String::from_utf8_lossy(&bytes));
+                        trim_sse_buf(&mut buf);
+                    }
+                    Some(Err(e)) => return Some((Err(e.to_string()), (bs, dec, buf, true, rev))),
+                    None => {
+                        let mut chunks = Vec::new();
+                        if !buf.is_empty() {
+                            buf.push_str("\n\n");
+                            let rem = std::mem::take(&mut buf);
+                            match dec.feed_lines(&rem) {
+                                Ok(c) => chunks.extend(c),
+                                Err((_, msg)) => return Some((Err(msg), (bs, dec, buf, true, rev))),
+                            }
+                        }
+                        if !dec.is_finished() {
+                            return Some((
+                                Err("Trae's agent task ended before its turn did".to_string()),
+                                (bs, dec, buf, true, rev),
+                            ));
+                        }
+                        match trae_v3_take_tail(&mut dec) {
+                            Ok(t) => chunks.extend(t),
+                            Err((_, msg)) => return Some((Err(msg), (bs, dec, buf, true, rev))),
+                        }
+                        if !chunks.is_empty() {
+                            let rewritten = rewrite_sse_chunks(chunks, &rev);
+                            return Some((Ok(Bytes::from(rewritten)), (bs, dec, buf, true, rev)));
                         }
                         return None;
                     }
