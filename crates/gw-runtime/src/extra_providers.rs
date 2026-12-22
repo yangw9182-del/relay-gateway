@@ -422,7 +422,84 @@ pub enum QoderSseUnwrapped {
     Err(u16, String),
 }
 
-/// 拆解 Qoder `{statusCodeValue, body}` 外层信封。
+/// 解析 Qoder 上游顶层错误 `{"error":{"code":403,"message":"<嵌套 JSON 字符串>"}}`。
+/// 上游把 10605 RESOURCE_LIMIT / 排队信息包在三层嵌套的 JSON 字符串里，这里逐层拆开，
+/// 返回 (建议 HTTP 状态码, 可读消息)。403/10605 排队 → 429（可切换账号重试）；其他 → 502。
+pub fn qoder_parse_upstream_error(msg: &str) -> (u16, String) {
+    let mut cur = msg.trim().to_string();
+    let mut top_code: Option<String> = None;
+    let mut inner_code: Option<String> = None;
+    let mut fields: Option<serde_json::Value> = None;
+    for _ in 0..4 {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&cur) else { break };
+        let Some(obj) = v.as_object() else { break };
+        if let Some(c) = obj.get("code").or_else(|| obj.get("errorCode")) {
+            let cs = c.as_str().map(str::to_string).unwrap_or_else(|| c.to_string());
+            if !cs.is_empty() {
+                if top_code.is_none() {
+                    top_code = Some(cs);
+                } else if inner_code.is_none() && top_code.as_deref() != Some(cs.as_str()) {
+                    inner_code = Some(cs);
+                }
+            }
+        }
+        if obj.contains_key("isQueued") || obj.contains_key("subCode") || obj.contains_key("retryAfterSeconds") {
+            fields = Some(v.clone());
+            break;
+        }
+        let Some(next) = obj.get("message").and_then(|m| m.as_str()) else { break };
+        let nt = next.trim();
+        if nt.is_empty() || nt == cur { break; }
+        cur = nt.to_string();
+    }
+    let sub_code = fields
+        .as_ref()
+        .and_then(|v| v.get("subCode"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let queued = fields
+        .as_ref()
+        .and_then(|v| v.get("isQueued"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let retry = fields
+        .as_ref()
+        .and_then(|v| v.get("retryAfterSeconds").or_else(|| v.get("waitTime")))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let codes = [top_code.clone().unwrap_or_default(), inner_code.clone().unwrap_or_default()];
+    let is_resource = codes.iter().any(|c| c == "10605") || sub_code == "RESOURCE_LIMIT" || queued;
+    if is_resource {
+        let mut parts: Vec<String> = Vec::new();
+        if sub_code == "RESOURCE_LIMIT" {
+            parts.push("RESOURCE_LIMIT".into());
+        }
+        if codes.iter().any(|c| c == "10605") {
+            parts.push("code 10605".into());
+        }
+        if queued {
+            parts.push("排队中".into());
+        }
+        let mut detail = format!("Qoder 上游资源排队/限流 ({})", parts.join(" / "));
+        if retry > 0 {
+            detail.push_str(&format!("，约 {retry} 秒后可重试"));
+        }
+        return (429, detail);
+    }
+    let mut detail = String::from("Qoder 上游错误");
+    if let Some(c) = top_code {
+        detail.push_str(&format!(" (code {c})"));
+    }
+    let shown = cur.chars().take(240).collect::<String>();
+    if !shown.is_empty() {
+        detail.push_str(": ");
+        detail.push_str(&shown);
+    }
+    (502, detail)
+}
+
+/// 拆解 Qoder `{statusCodeValue, body}` 外层信封。顶层 `{error:{code,message}}` 归为 `Err`
+/// （修复 10605 RESOURCE_LIMIT 排队帧被跳过导致空内容 200 的问题）。
 pub fn qoder_unwrap_sse_data(data: &str) -> QoderSseUnwrapped {
     let trimmed = data.trim();
     if trimmed.is_empty() {
@@ -434,6 +511,18 @@ pub fn qoder_unwrap_sse_data(data: &str) -> QoderSseUnwrapped {
     let Ok(env) = serde_json::from_str::<Value>(trimmed) else {
         return QoderSseUnwrapped::Skip;
     };
+    if let Some(err) = env.get("error") {
+        let msg = match err {
+            Value::String(s) => s.clone(),
+            other => other
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| other.to_string()),
+        };
+        let (code, detail) = qoder_parse_upstream_error(&msg);
+        return QoderSseUnwrapped::Err(code, detail);
+    }
     if let Some(st) = env.get("statusCodeValue").and_then(Value::as_i64) {
         if st != 200 {
             let msg = env
@@ -1880,5 +1969,37 @@ mod tests {
             DOUBAO_BUILTIN_MODELS,
             ["doubao-seed-1.6", "doubao-pro-256k", "doubao-1.5-pro"].as_slice()
         );
+    }
+}
+
+#[cfg(test)]
+mod qoder_err_tests {
+    use super::*;
+
+    const RESOURCE_LIMIT_FRAME: &str = r#"{"error":{"code":403,"message":"{\"code\":\"403\",\"message\":\"{\\\"code\\\":\\\"10605\\\",\\\"message\\\":\\\"{\\\\\\\"errorCode\\\\\\\":0,\\\\\\\"isQueued\\\\\\\":true,\\\\\\\"modelKey\\\\\\\":\\\\\\\"dfmodel\\\\\\\",\\\\\\\"queueCount\\\\\\\":1,\\\\\\\"queueType\\\\\\\":\\\\\\\"p4\\\\\\\",\\\\\\\"retryAfterSeconds\\\\\\\":60,\\\\\\\"serviceAvailable\\\\\\\":true,\\\\\\\"subCode\\\\\\\":\\\\\\\"RESOURCE_LIMIT\\\\\\\",\\\\\\\"waitTime\\\\\\\":60}\\\",\\\"subCode\\\":\\\"RESOURCE_LIMIT\\\"}\"}"}}"#;
+
+    #[test]
+    fn resource_limit_frame_is_429_with_retry_hint() {
+        match qoder_unwrap_sse_data(RESOURCE_LIMIT_FRAME) {
+            QoderSseUnwrapped::Err(code, msg) => {
+                assert_eq!(code, 429, "msg={msg}");
+                assert!(msg.contains("RESOURCE_LIMIT"), "msg={msg}");
+                assert!(msg.contains("60"), "msg={msg}");
+            }
+            _ => panic!("expected Err for resource-limit frame"),
+        }
+    }
+
+    #[test]
+    fn plain_error_frame_is_502_with_message() {
+        match qoder_unwrap_sse_data(r#"{"error":{"code":403,"message":"{\"code\":\"40001\",\"message\":\"bad request\"}"}}"#) {
+            QoderSseUnwrapped::Err(code, msg) => {
+                assert_eq!(code, 502, "msg={msg}");
+                assert!(msg.contains("40001"), "msg={msg}");
+                assert!(msg.contains("bad request"), "msg={msg}");
+            }
+            _ => panic!("expected Err for plain error frame"),
+        }
+        assert_eq!(qoder_parse_upstream_error("upstream boom").0, 502);
     }
 }

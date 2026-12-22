@@ -555,10 +555,12 @@ pub(crate) async fn try_dispatch_subscription(
                     ..Default::default()
                 });
                 last_err = (status, detail.clone());
-                let is_fingerprint_or_transient = detail.contains("11128")
+                // Qoder 资源排队（10605 RESOURCE_LIMIT）切账号也无用，直接返回 429 让客户端稍后重试
+                let is_fingerprint_or_transient = (detail.contains("11128")
                     || detail.contains("4054")
                     || status == 429
-                    || status >= 500;
+                    || status >= 500)
+                    && !detail.contains("Qoder 上游资源排队");
                 if is_fingerprint_or_transient {
                     aggressive = true;
                     continue;
@@ -1759,6 +1761,40 @@ async fn call_qoder(
     } else {
         let text = collect_stream_text(Box::pin(translated)).await?;
         let agg = aggregate_openai_sse(&text, model);
+        // 上游 10605 RESOURCE_LIMIT / 业务错误会被翻成流内 `data: {"error":{...}}` 帧；
+        // 原先直接聚合 → 空 content 的 200（还被记成成功）。这里把错误帧还原成 Err。
+        let has_text = agg
+            .pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
+        let has_tools = agg
+            .pointer("/choices/0/message/tool_calls")
+            .and_then(Value::as_array)
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
+        if !has_text && !has_tools {
+            for line in text.lines() {
+                let Some(rest) = line.trim().strip_prefix("data:") else { continue };
+                let Ok(v) = serde_json::from_str::<Value>(rest.trim()) else { continue };
+                let Some(code) = v.pointer("/error/code").and_then(Value::as_u64) else { continue };
+                let msg = v.pointer("/error/message").and_then(Value::as_str).unwrap_or("").to_string();
+                let code = if (400..=599).contains(&code) { code as u16 } else { 502 };
+                let detail = if msg.contains("Qoder") {
+                    msg
+                } else if msg.is_empty() {
+                    format!("Qoder 上游错误 (code {code})")
+                } else {
+                    format!("Qoder 上游错误: {}", msg.chars().take(240).collect::<String>())
+                };
+                return Err((code, detail));
+            }
+            let fr = agg
+                .pointer("/choices/0/finish_reason")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            return Err((502, format!("Qoder 上游返回空内容 (finish_reason={fr})")));
+        }
         Ok(SubOutcome::Json(agg))
     }
 }
