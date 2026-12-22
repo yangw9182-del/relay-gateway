@@ -1757,7 +1757,27 @@ async fn call_qoder(
         },
     );
     if want_stream {
-        Ok(SubOutcome::OpenAiSseStream(Box::pin(translated)))
+        // 先窥探第一帧：上游 10605 RESOURCE_LIMIT 等在 HTTP 200 后才以 SSE error 帧下发，
+        // 若第一帧就是错误，直接返回 Err(429/…) 让路由层写正确的 HTTP 状态码并记失败，
+        // 而不是先回 200 + 错误帧还把账号记成一次成功。
+        let mut st = Box::pin(translated);
+        if let Some(first) = st.next().await {
+            let first = first.map_err(|e| (502, e))?;
+            let txt = String::from_utf8_lossy(&first);
+            if let Some(rest) = txt.trim().strip_prefix("data:") {
+                if let Ok(v) = serde_json::from_str::<Value>(rest.trim()) {
+                    if let Some(err) = v.get("error") {
+                        let code = err.get("code").and_then(Value::as_u64).map(|c| c as u16).unwrap_or(502);
+                        let msg = err.get("message").and_then(Value::as_str).unwrap_or("Qoder 上游错误").to_string();
+                        let code = if (400..=599).contains(&code) { code } else { 502 };
+                        return Err((code, msg));
+                    }
+                }
+            }
+            let chained = futures_util::stream::once(async move { Ok::<Bytes, String>(first) }).chain(st);
+            return Ok(SubOutcome::OpenAiSseStream(Box::pin(chained)));
+        }
+        return Err((502, "Qoder 上游返回空流".into()));
     } else {
         let text = collect_stream_text(Box::pin(translated)).await?;
         let agg = aggregate_openai_sse(&text, model);

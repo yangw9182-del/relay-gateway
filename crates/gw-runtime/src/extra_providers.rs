@@ -433,6 +433,21 @@ pub fn qoder_parse_upstream_error(msg: &str) -> (u16, String) {
     for _ in 0..4 {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&cur) else { break };
         let Some(obj) = v.as_object() else { break };
+        // `{"error":{code,message}}` 外层：直接钻进 error 对象
+        if let Some(err) = obj.get("error") {
+            let nxt = match err {
+                Value::String(s) => s.trim().to_string(),
+                other => other
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| other.to_string()),
+            };
+            if !nxt.is_empty() && nxt != cur {
+                cur = nxt;
+                continue;
+            }
+        }
         if let Some(c) = obj.get("code").or_else(|| obj.get("errorCode")) {
             let cs = c.as_str().map(str::to_string).unwrap_or_else(|| c.to_string());
             if !cs.is_empty() {
@@ -512,16 +527,7 @@ pub fn qoder_unwrap_sse_data(data: &str) -> QoderSseUnwrapped {
         return QoderSseUnwrapped::Skip;
     };
     if let Some(err) = env.get("error") {
-        let msg = match err {
-            Value::String(s) => s.clone(),
-            other => other
-                .get("message")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| other.to_string()),
-        };
-        let (code, detail) = qoder_parse_upstream_error(&msg);
-        return QoderSseUnwrapped::Err(code, detail);
+        return qoder_err_from_value(err);
     }
     if let Some(st) = env.get("statusCodeValue").and_then(Value::as_i64) {
         if st != 200 {
@@ -529,8 +535,11 @@ pub fn qoder_unwrap_sse_data(data: &str) -> QoderSseUnwrapped {
                 .get("body")
                 .map(|b| b.as_str().map(str::to_string).unwrap_or_else(|| b.to_string()))
                 .unwrap_or_default();
+            let (pcode, detail) = qoder_parse_upstream_error(&msg);
             let code = if (100..=599).contains(&st) { st as u16 } else { 502 };
-            return QoderSseUnwrapped::Err(code, msg);
+            // 外层状态码可能是 403/500，但内层是 10605 RESOURCE_LIMIT 排队 → 统一按 429 暴露
+            let out_code = if pcode == 429 { 429 } else { code };
+            return QoderSseUnwrapped::Err(out_code, detail);
         }
     }
     let Some(inner) = env.get("body") else {
@@ -544,11 +553,42 @@ pub fn qoder_unwrap_sse_data(data: &str) -> QoderSseUnwrapped {
     }
     match inner {
         Value::String(s) => match serde_json::from_str::<Value>(s) {
-            Ok(v) => QoderSseUnwrapped::Chunk(v),
+            // 信封 body 本身也可能是 `{"error":{...}}`（10605 RESOURCE_LIMIT 实际就走这层）
+            Ok(v) => qoder_finalize_chunk(v),
             Err(_) => QoderSseUnwrapped::Skip,
         },
-        other => QoderSseUnwrapped::Chunk(other.clone()),
+        other => qoder_finalize_chunk(other.clone()),
     }
+}
+
+/// 把 `error` 字段（字符串或 `{code,message}` 对象）归一为 `QoderSseUnwrapped::Err`。
+fn qoder_err_from_value(err: &Value) -> QoderSseUnwrapped {
+    let msg = match err {
+        Value::String(s) => s.clone(),
+        other => other
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| other.to_string()),
+    };
+    let (code, detail) = qoder_parse_upstream_error(&msg);
+    QoderSseUnwrapped::Err(code, detail)
+}
+
+/// 解包后的 chunk 若自带 `error` 字段（如 `{statusCodeValue:200, body:"{\"error\":...}"}`），
+/// 同样转为错误而不是作为普通 chunk 下发。
+fn qoder_finalize_chunk(v: Value) -> QoderSseUnwrapped {
+    if let Some(err) = v.get("error") {
+        return qoder_err_from_value(err);
+    }
+    // 有些错误帧没有 `error` 外壳，直接是嵌套的 `{code:"403",message:"{...10605...}"}`
+    if v.get("code").is_some() && v.get("message").is_some() {
+        let (code, detail) = qoder_parse_upstream_error(&v.to_string());
+        if code == 429 {
+            return QoderSseUnwrapped::Err(code, detail);
+        }
+    }
+    QoderSseUnwrapped::Chunk(v)
 }
 
 pub struct QoderDeviceFlowInfo {
@@ -2002,4 +2042,27 @@ mod qoder_err_tests {
         }
         assert_eq!(qoder_parse_upstream_error("upstream boom").0, 502);
     }
+
+    #[test]
+    fn envelope_body_error_frame_is_429() {
+        // 真实上游形态：{statusCodeValue:200, body:"{\"error\":{...}}"}; 较多层嵌套 10605
+        let body = RESOURCE_LIMIT_FRAME.replace('\\', "\\\\").replace('"', "\\\"");
+        let env = format!(r#"{{"statusCodeValue":200,"body":"{}"}}"#, body);
+        match qoder_unwrap_sse_data(&env) {
+            QoderSseUnwrapped::Err(code, msg) => {
+                assert_eq!(code, 429, "msg={msg}");
+                assert!(msg.contains("60"), "msg={msg}");
+            }
+            _ => panic!("expected Err for envelope body error"),
+        }
+        // 外层 403 + 内层 10605 排队 → 仍按 429 暴露
+        let env2 = format!(r#"{{"statusCodeValue":403,"body":"{}"}}"#, body.replace("\\n", ""));
+        match qoder_unwrap_sse_data(&env2) {
+            QoderSseUnwrapped::Err(code, msg) => {
+                assert_eq!(code, 429, "msg={msg}");
+            }
+            _ => panic!("expected Err for 403 envelope"),
+        }
+    }
+
 }
