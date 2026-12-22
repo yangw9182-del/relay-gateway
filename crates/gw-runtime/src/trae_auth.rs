@@ -835,10 +835,13 @@ pub fn prepare_trae_chat_request_ext(
         obj.insert("is_max_mode".into(), json!(true));
     }
 
+    // 实测（2026-12-22）：聊天端点只认裸 JWT，带 "Cloud-IDE-JWT " 前缀会直接 401；
+    // 刷新/签到端点头部仍保留前缀，所以只在聊天请求里去前缀。
+    let ide_token = jwt_token.trim().strip_prefix("Cloud-IDE-JWT ").unwrap_or(jwt_token.trim()).to_string();
     let headers = vec![
         ("content-type", "application/json".to_string()),
         ("user-agent", "TraeClient/TTNet".to_string()),
-        ("x-ide-token", jwt_token.to_string()),
+        ("x-ide-token", ide_token),
         ("x-app-id", TRAE_APP_ID.to_string()),
         ("x-app-version", "default".to_string()),
         ("x-app-version-code", TRAE_IDE_VERSION_CODE.to_string()),

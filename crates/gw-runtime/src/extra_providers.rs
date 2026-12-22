@@ -561,10 +561,12 @@ pub async fn qoder_refresh_with_rt(
         let tok = v
             .get("token")
             .or_else(|| v.get("access_token"))
+            .or_else(|| v.get("device_token"))
             .and_then(Value::as_str)
             .ok_or_else(|| format!("Qoder PAT 换票失败 ({st}): {v}"))?
             .to_string();
-        return Ok((tok, Some(refresh_or_pat.to_string()), Some(Utc::now().timestamp() as u64 + 86_000)));
+        let exp = qoder_exp_from(&v).unwrap_or(Utc::now().timestamp() as u64 + 86_000);
+        return Ok((tok, Some(refresh_or_pat.to_string()), Some(exp)));
     }
     let url = format!("{QODER_OPENAPI_BASE}/api/v1/deviceToken/refresh");
     let resp = client
@@ -577,18 +579,38 @@ pub async fn qoder_refresh_with_rt(
         .map_err(|e| format!("Qoder 刷新失败: {e}"))?;
     let st = resp.status();
     let v: Value = resp.json().await.map_err(|e| format!("Qoder 刷新解析失败 ({st}): {e}"))?;
+    // 真实响应：{device_token, refresh_token, token_type, expires_at(RFC3339), ...}
     let tok = v
         .get("token")
         .or_else(|| v.get("access_token"))
+        .or_else(|| v.get("device_token"))
         .and_then(Value::as_str)
         .ok_or_else(|| format!("Qoder 刷新失败 ({st}): {v}"))?
         .to_string();
     let rt = v.get("refresh_token").and_then(Value::as_str).map(str::to_string);
-    let exp = v.get("expires_in").and_then(Value::as_u64).map(|x| {
+    let exp = qoder_exp_from(&v);
+    Ok((tok, rt, exp))
+}
+
+/// 从 Qoder 令牌响应里解析过期时间（expires_at RFC3339 / 毫秒时间戳 / expires_in 秒）。
+fn qoder_exp_from(v: &Value) -> Option<u64> {
+    if let Some(e) = v.get("expires_at") {
+        if let Some(s) = e.as_str() {
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+                return Some(dt.timestamp() as u64);
+            }
+            if let Ok(n) = s.trim().parse::<u64>() {
+                return Some(if n > 10_000_000_000 { n / 1000 } else { n });
+            }
+        }
+        if let Some(n) = e.as_u64() {
+            return Some(if n > 10_000_000_000 { n / 1000 } else { n });
+        }
+    }
+    v.get("expires_in").and_then(Value::as_u64).map(|x| {
         let s = if x > 10_000_000 { x / 1000 } else { x };
         Utc::now().timestamp() as u64 + s
-    });
-    Ok((tok, rt, exp))
+    })
 }
 
 #[derive(Clone, Debug)]

@@ -122,6 +122,14 @@ fn stable_seed(s: &str) -> u64 {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// HTTP 响应头的值只能是可见 ASCII；账号 label 常带中文/emoji（如「Qoder 体验版 01a1」），
+/// 直接塞进 header 会让 `Response::builder()` 失败返回空 500。这里把非 ASCII / 控制字符替换成 `?`。
+fn header_safe(s: &str) -> String {
+    s.chars()
+        .map(|c| if (' '..='~').contains(&c) { c } else { '?' })
+        .collect()
+}
+
 pub(crate) async fn try_dispatch_subscription(
     ctx: &Ctx,
     gate: &GateCtx,
@@ -436,7 +444,7 @@ pub(crate) async fn try_dispatch_subscription(
                             .header("content-type", "text/event-stream")
                             .header("cache-control", "no-cache")
                             .header("x-gateway-group", provider)
-                            .header("x-gateway-account", &acct.label)
+                            .header("x-gateway-account", header_safe(&acct.label))
                             .header("x-gateway-pseudo-stream", "1")
                             .body(body)
                             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
@@ -448,7 +456,7 @@ pub(crate) async fn try_dispatch_subscription(
                         .status(StatusCode::OK)
                         .header("content-type", "application/json")
                         .header("x-gateway-group", provider)
-                        .header("x-gateway-account", &acct.label)
+                        .header("x-gateway-account", header_safe(&acct.label))
                         .body(Body::from(encoded.to_string()))
                         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
                 );
@@ -510,7 +518,7 @@ pub(crate) async fn try_dispatch_subscription(
                         .header("cache-control", "no-cache")
                         .header("x-accel-buffering", "no")
                         .header("x-gateway-group", provider)
-                        .header("x-gateway-account", &acct.label)
+                        .header("x-gateway-account", header_safe(&acct.label))
                         .body(body)
                         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
                 );
