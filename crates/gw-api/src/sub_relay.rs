@@ -313,7 +313,7 @@ pub(crate) async fn try_dispatch_subscription(
                                         true,
                                     );
                                     rev_alias = rev;
-                                    call_trae(
+                                    match call_trae(
                                         &client,
                                         &url,
                                         req_headers,
@@ -323,6 +323,10 @@ pub(crate) async fn try_dispatch_subscription(
                                         rev_alias.clone(),
                                     )
                                     .await
+                                    {
+                                        Err((st, msg)) if trae_is_refusal(st, &msg) => Err((429, msg)),
+                                        other => other,
+                                    }
                                 }
                             }
                         } else {
@@ -346,16 +350,15 @@ pub(crate) async fn try_dispatch_subscription(
                                 rev_alias.clone(),
                             )
                             .await;
+                            // 上游限流可能以 HTTP 429 或 HTTP 403 + 正文 code 4011
+                            // （`access_rejected [U002]`）两种形状出现，都按 4011 处理：
+                            // 统一成 429 语义并触发 v3 回退。
+                            let first = match first {
+                                Err((st, msg)) if trae_is_refusal(st, &msg) => Err((429, msg)),
+                                other => other,
+                            };
                             let need_fallback = !trae_custom
-                                && match &first {
-                                    Err((st, msg)) => {
-                                        *st == 429
-                                            && (msg.contains("exceeded the rate limit")
-                                                || msg.contains("4011")
-                                                || msg.contains("rate limit"))
-                                    }
-                                    Ok(_) => false,
-                                };
+                                && matches!(&first, Err((st, msg)) if trae_is_refusal(*st, msg));
                             if need_fallback {
                                 match call_trae_v3_attempt(
                                     &client,
@@ -887,6 +890,12 @@ fn trae_err_status(code: i64) -> u16 {
     } else {
         502
     }
+}
+
+/// Trae 的限流拒绝：429，或 HTTP 403 但正文带 4011（`access_rejected [U002]`）。
+fn trae_is_refusal(status: u16, msg: &str) -> bool {
+    (status == 429 || status == 403)
+        && (msg.contains("4011") || msg.contains("exceeded the rate limit") || msg.contains("rate limit"))
 }
 
 async fn call_trae(
@@ -2387,6 +2396,15 @@ mod tests {
     }
 
     #[test]
+fn trae_refusal_covers_403_u002_and_429() {
+    assert!(trae_is_refusal(429, "exceeded the rate limit"));
+    assert!(trae_is_refusal(403, "上游返回 HTTP 403: {\"code\":4011,\"message\":\"access_rejected [U002]\"}"));
+    assert!(!trae_is_refusal(403, "forbidden"));
+    assert!(!trae_is_refusal(500, "4011"));
+    assert!(!trae_is_refusal(429, "too many"));
+}
+
+#[test]
     fn trae_err_status_maps_rate_limit_to_429() {
         assert_eq!(trae_err_status(4011), 429);
         assert_eq!(trae_err_status(429), 429);
