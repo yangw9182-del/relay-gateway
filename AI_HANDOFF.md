@@ -60155,6 +60155,31 @@ v0.2.337 发布后截图验收发现三处细节缺陷：
 
 （待 CI 完成后回填）
 
+### 4.443 v0.2.340：Provider 插件表单细节修复（条件输入 / 下拉提示 / 无提示 API Key）
+
+#### 4.443.1 背景
+
+v0.2.339 截图验收登录反代页发现两处「第三方 Provider 插件」表单细节：
+1. GitHub Copilot 登录方法含 `deploymentType`（select）与 `enterpriseUrl`（text）两个提示，旧实现把 text 提示无条件渲染，选择 `github.com` 时仍出现「公司 GHE 域名」输入框；
+2. `api` 类型方法若插件未在提示中声明 `key` 字段（MiniMax Design / Global 的 `粘贴 accessToken` 方法），旧逻辑只有在 prompts 非空时才渲染密钥输入框，导致用户无处粘贴 accessToken；
+3. select 下拉框缺少选项 hint（如 `z.ai` / `zchat.z.ai` / `bigmodel.cn`）显示，且每个方法行没有展示提示标签。
+
+#### 4.443.2 改动清单
+
+| 文件 | 类型 | 说明 |
+|---|---|---|
+| `crates/gw-desktop/src/ui.rs` | 修改 | `view_providers_section` 重排方法行：先渲染全部 select 提示（带 label 与 ComboBox，选项文本 `label · hint`），解析出 `sel_vals`；再渲染 text 提示——`enterpriseUrl` 仅当 `deploymentType == enterprise` 时渲染；`api` 类型统一把输入框绑定到 `__api_key__` 槽（有 prompts 时不再重复）；所有 text 输入框 placeholder 为空时回退到 `标签 / 粘贴 API Key / accessToken` 提示 |
+| `Cargo.toml` / `Cargo.lock` / `desktop/package.json` / `desktop/package-lock.json` / `crates/gw-desktop/tauri.conf.json` | 版本 | 0.2.339 → 0.2.340 |
+
+#### 4.443.3 关键设计
+
+- 条件渲染：`deploymentType` 属于插件 prompts 的 select 值，企业 URL 仅在该值为 `enterprise` 时参与表单与提交 `inputs`；切回 `github.com` 后该字段不再提交（后端不会看到脏字段）。
+- `api` 方法统一键：`inputs.key` 始终取自 `__api_key__` 槽，其余 prompts（如 zcode 站点 `site`）按原键提交；`prompts.is_empty()` 的 API 方法仍渲染 260pt 宽密钥输入框，「导入 API Key」按钮在密钥非空时才启用。
+
+#### 4.443.4 发布与验收
+
+（待 CI 完成后回填）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

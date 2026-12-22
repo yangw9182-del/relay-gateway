@@ -1086,58 +1086,95 @@ impl NativeApp {
                                 .background_color(pt::a(tone, 0.12)),
                         );
                         ui.label(RichText::new(&mlabel).size(12.0).color(col.ink));
+                        // §4.442：select 提示（部署类型 / 站点）→ 小型下拉框；其值决定后续 text 提示是否显示
+                        let mut sel_vals: Vec<(String, String)> = Vec::new();
                         for pr in prompts.iter() {
                             let pk = jstr(pr, "key").to_string();
-                            if pk.is_empty() {
+                            if pk.is_empty() || jstr(pr, "type") != "select" {
                                 continue;
                             }
-                            let ptype = jstr(pr, "type").to_string();
+                            let opts = jarr(pr, "options");
+                            let first = opts.first().map(|o| jstr(o, "value").to_string()).unwrap_or_default();
                             let ik = format!("{key}#{idx}#{pk}");
-                            if ptype == "select" {
-                                let opts = jarr(pr, "options");
-                                let first = opts.first().map(|o| jstr(o, "value").to_string()).unwrap_or_default();
-                                let cur = prov_input_get(&mut inputs, &ik);
-                                if cur.is_empty() {
-                                    *cur = first;
-                                }
-                                let sel_text = opts
-                                    .iter()
-                                    .find(|o| jstr(o, "value") == cur.as_str())
-                                    .map(|o| {
+                            let cur = prov_input_get(&mut inputs, &ik);
+                            if cur.is_empty() {
+                                *cur = first;
+                            }
+                            let plabel = jstr(pr, "label");
+                            if !plabel.is_empty() {
+                                ui.label(RichText::new(plabel).size(11.0).color(col.muted));
+                            }
+                            let sel_text = opts
+                                .iter()
+                                .find(|o| jstr(o, "value") == cur.as_str())
+                                .map(|o| {
+                                    let l = jstr(o, "label");
+                                    if l.is_empty() { jstr(o, "value").to_string() } else { l.to_string() }
+                                })
+                                .unwrap_or_else(|| cur.clone());
+                            egui::ComboBox::from_id_salt(("prov_sel", key.as_str(), idx, pk.as_str()))
+                                .selected_text(sel_text)
+                                .width(150.0)
+                                .show_ui(ui, |ui| {
+                                    for o in opts.iter() {
+                                        let v = jstr(o, "value").to_string();
                                         let l = jstr(o, "label");
-                                        if l.is_empty() { jstr(o, "value").to_string() } else { l.to_string() }
-                                    })
-                                    .unwrap_or_else(|| cur.clone());
-                                egui::ComboBox::from_id_salt(("prov_sel", key.as_str(), idx, pk.as_str()))
-                                    .selected_text(sel_text)
-                                    .width(150.0)
-                                    .show_ui(ui, |ui| {
-                                        for o in opts.iter() {
-                                            let v = jstr(o, "value").to_string();
-                                            let l = jstr(o, "label");
-                                            let txt = if l.is_empty() { v.clone() } else { l.to_string() };
-                                            if ui.selectable_value(cur, v, txt).changed() {
-                                                // 选择变化已写回 cur
-                                            }
-                                        }
-                                    });
-                            } else if mtype == "api" {
+                                        let hint = jstr(o, "hint");
+                                        let txt = if hint.is_empty() {
+                                            if l.is_empty() { v.clone() } else { l.to_string() }
+                                        } else {
+                                            format!("{} · {}", if l.is_empty() { &v } else { l }, hint)
+                                        };
+                                        ui.selectable_value(cur, v, txt);
+                                    }
+                                });
+                            sel_vals.push((pk.clone(), cur.clone()));
+                        }
+                        // §4.442：text 提示（企业域名 / API Key / accessToken）
+                        let mut api_text_done = false;
+                        for pr in prompts.iter() {
+                            let pk = jstr(pr, "key").to_string();
+                            if pk.is_empty() || jstr(pr, "type") == "select" {
+                                continue;
+                            }
+                            // 仅当对应 select（deploymentType）选 enterprise 时才需要企业 URL
+                            if pk == "enterpriseUrl" {
+                                let is_ent = sel_vals
+                                    .iter()
+                                    .any(|(k, v)| k == "deploymentType" && v == "enterprise");
+                                if !is_ent {
+                                    continue;
+                                }
+                            }
+                            let ik = format!("{key}#{idx}#{pk}");
+                            if mtype == "api" {
+                                api_text_done = true;
                                 let cur = prov_input_get(&mut inputs, &format!("{key}#{idx}#__api_key__"));
                                 ui.add(
                                     egui::TextEdit::singleline(cur)
                                         .desired_width(260.0)
-                                        .hint_text(jstr(pr, "placeholder"))
+                                        .hint_text(if jstr(pr, "placeholder").is_empty() { "粘贴 API Key / accessToken" } else { jstr(pr, "placeholder") })
                                         .font(pt::mono_font(11.5)),
                                 );
                             } else {
                                 let cur = prov_input_get(&mut inputs, &ik);
                                 ui.add(
                                     egui::TextEdit::singleline(cur)
-                                        .desired_width(200.0)
-                                        .hint_text(jstr(pr, "placeholder"))
+                                        .desired_width(240.0)
+                                        .hint_text(if jstr(pr, "placeholder").is_empty() { jstr(pr, "label") } else { jstr(pr, "placeholder") })
                                         .font(pt::ui_font(12.0)),
                                 );
                             }
+                        }
+                        if mtype == "api" && !api_text_done {
+                            // 无 prompts 的 API 方法（MiniMax Design accessToken）：仍提供密钥输入框
+                            let cur = prov_input_get(&mut inputs, &format!("{key}#{idx}#__api_key__"));
+                            ui.add(
+                                egui::TextEdit::singleline(cur)
+                                    .desired_width(260.0)
+                                    .hint_text("粘贴 API Key / accessToken")
+                                    .font(pt::mono_font(11.5)),
+                            );
                         }
                         if mtype == "api" {
                             let ak_key = format!("{key}#{idx}#__api_key__");
