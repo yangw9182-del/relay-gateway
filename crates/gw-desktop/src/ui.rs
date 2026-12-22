@@ -2303,24 +2303,30 @@ fn chip(ui: &mut Ui, col: &Colors, selected: bool, text: &str) -> bool {
     .clicked()
 }
 
-/// 自绘开关（替代默认 egui checkbox，尺寸 38×20）
+/// 自绘开关（替代默认 egui checkbox，轨道 38×20 + 右侧文字一起命中）
 fn toggle(ui: &mut Ui, col: &Colors, on: &mut bool, label: &str) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(38.0, 20.0), Sense::click());
+    let font = FontId::proportional(12.6);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, col.ink);
+    let w = 38.0 + 10.0 + galley.size().x;
+    let h = 22.0_f32.max(galley.size().y + 4.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
     let changed = resp.clicked();
     if changed {
         *on = !*on;
     }
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let p = ui.painter();
-    let off = pt::mix(col.border, col.ink, if col.dark { 0.18 } else { 0.12 });
+    let track = Rect::from_min_size(Pos2::new(rect.min.x, rect.center().y - 10.0), Vec2::new(38.0, 20.0));
+    let off = pt::mix(col.surface, col.ink, if col.dark { 0.24 } else { 0.17 });
     let base = if *on { col.accent } else { off };
-    let track = if resp.hovered() { pt::mix(base, col.accent, 0.25) } else { base };
-    p.rect_filled(rect, CornerRadius::same(10), track);
-    let cx = if *on { rect.max.x - 10.0 } else { rect.min.x + 10.0 };
-    let c = Pos2::new(cx, rect.center().y);
+    let fill = if resp.hovered() { pt::mix(base, col.accent, if *on { 0.22 } else { 0.30 }) } else { base };
+    p.rect_filled(track, CornerRadius::same(10), fill);
+    let cx = if *on { track.max.x - 10.0 } else { track.min.x + 10.0 };
+    let c = Pos2::new(cx, track.center().y);
     p.circle_filled(c + Vec2::new(0.0, 1.0), 7.5, Color32::from_rgba_unmultiplied(0, 0, 0, 30));
     p.circle_filled(c, 7.0, Color32::WHITE);
-    ui.label(RichText::new(label).size(12.6).color(col.ink));
+    let ty = rect.center().y - galley.size().y / 2.0;
+    p.galley(Pos2::new(rect.min.x + 48.0, ty), galley, col.ink);
     changed
 }
 

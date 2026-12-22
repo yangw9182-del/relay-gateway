@@ -60273,6 +60273,28 @@ v0.2.341 截图与 API 核对发现两处数据层问题：
 
 （待 CI 完成后回填）
 
+### 4.447 v0.2.344：自绘开关细节修正（文字与轨道同行可点、关态对比度）
+
+#### 4.447.1 背景
+
+v0.2.343 首版自绘开关把轨道 `allocate_exact_size(38×20)` 与文字 `ui.label` 分开布局，在纵向布局中文字被挤到下一行、且只有轨道 38×20 区域可点击；关态轨道在深色主题下与卡片底色几乎融为一体。用户截图复核时可见四个开关（通配模型回退 / 隐私伪装 / 开机自启 / 防休眠）标签均换行显示。
+
+#### 4.447.2 改动清单
+
+| 文件 | 类型 | 说明 |
+|---|---|---|
+| `crates/gw-desktop/src/ui.rs` | 修改 | `toggle` 改为整行分配：先用 `layout_no_wrap` 量出标签宽度，`allocate_exact_size((38+10+标签宽, max(22, 行高)), Sense::click())`，在同一矩形内绘制轨道（左 38×20）+ 白色滑块 + 文字（x+48 垂直居中），整行可点且文字与轨道同行；关态轨道底色改为 `mix(surface, ink, dark?0.24:0.17)` 提高与卡片对比；hover 关态向强调色混 30% |
+| `Cargo.toml` / `Cargo.lock` / `desktop/package.json` / `desktop/package-lock.json` / `crates/gw-desktop/tauri.conf.json` | 版本 | 0.2.343 → 0.2.344 |
+
+#### 4.447.3 关键设计
+
+- 光栅化文字宽度依赖 `Painter::layout_no_wrap`，与 `FontId::proportional(12.6)` 一致，保证不同 DPI 下点击命中区与文字精确贴合。
+- 仍为纯自绘零动画，空闲 CPU 增量保持 0。
+
+#### 4.447.4 发布与验收
+
+（待 CI 完成后回填）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
