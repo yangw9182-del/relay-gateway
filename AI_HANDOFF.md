@@ -60385,6 +60385,10 @@ v0.2.346 部署后实测 `qoder/DeepSeek-Flash` 仍返回 403 且 `error.message
 
 （待 CI 完成后回填）
 
+### 4.451 v0.2.347 修复补充：statusCodeValue 非 200 分支保持原消息格式
+
+CI run `51072423095` 在 `gw-runtime` 单测 `qoder_unwrap_sse_rfc3986_query_and_codearts_parse_creds_edges` 失败：`qoder_unwrap_sse_data("{\"statusCodeValue\":429,\"body\":\"busy\"}")` 原本断言 `msg == "busy"`，而 v0.2.347 把非 200 信封统一改走 `qoder_parse_upstream_error` 后消息变成了 `"Qoder 上游错误: busy"`。修复：仅当 `qoder_parse_upstream_error` 判定为 10605/RESOURCE_LIMIT 排队（返回 429 语义）时改写为 429 + 排队文案；其余非 200 信封恢复原行为（状态码取外层、消息取 body 原文）。/api 100 项测试与 gw-runtime 235 项测试本地全过。
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

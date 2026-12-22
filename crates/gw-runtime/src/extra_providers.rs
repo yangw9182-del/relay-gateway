@@ -535,11 +535,14 @@ pub fn qoder_unwrap_sse_data(data: &str) -> QoderSseUnwrapped {
                 .get("body")
                 .map(|b| b.as_str().map(str::to_string).unwrap_or_else(|| b.to_string()))
                 .unwrap_or_default();
-            let (pcode, detail) = qoder_parse_upstream_error(&msg);
             let code = if (100..=599).contains(&st) { st as u16 } else { 502 };
-            // 外层状态码可能是 403/500，但内层是 10605 RESOURCE_LIMIT 排队 → 统一按 429 暴露
-            let out_code = if pcode == 429 { 429 } else { code };
-            return QoderSseUnwrapped::Err(out_code, detail);
+            // 外层状态码可能是 403/500，但内层是 10605 RESOURCE_LIMIT 排队 → 统一按 429 暴露；
+            // 其余保持原有行为：状态码取外层，消息取 body 原文（既有单测依赖）。
+            let (pcode, detail) = qoder_parse_upstream_error(&msg);
+            if pcode == 429 {
+                return QoderSseUnwrapped::Err(429, detail);
+            }
+            return QoderSseUnwrapped::Err(code, msg);
         }
     }
     let Some(inner) = env.get("body") else {
