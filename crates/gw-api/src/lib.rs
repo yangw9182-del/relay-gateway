@@ -13,6 +13,7 @@ pub mod ledger;
 pub mod mask;
 pub mod ops_ext;
 pub mod protocols_ext;
+pub mod providers_ext;
 pub mod relay;
 pub mod rescue;
 pub mod routing_policy;
@@ -183,6 +184,18 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/plugins/market/page/usage", get(admin::market_page_usage))
         .route("/plugins/market/bridge.js", get(admin::market_bridge_js))
         .route("/plugins/market/page/{*rest}", get(admin::market_page_asset))
+        // §4.442：第三方 provider 插件（zcode 等）登录 / 配置 / 额度
+        .route("/providers", get(providers_ext::providers_list))
+        .route("/providers/status", get(providers_ext::providers_status))
+        .route("/providers/toggle", post(providers_ext::providers_toggle))
+        .route("/providers/options", post(providers_ext::providers_options))
+        .route("/providers/login", post(providers_ext::providers_login))
+        .route("/providers/login/cancel", post(providers_ext::providers_login_cancel))
+        .route("/providers/login/{flow}", get(providers_ext::providers_flow))
+        .route("/providers/token", post(providers_ext::providers_token))
+        .route("/providers/logout", post(providers_ext::providers_logout))
+        .route("/providers/usage", post(providers_ext::providers_usage))
+        .route("/providers/checkin", post(providers_ext::providers_checkin))
         // §4.433：同一 MCP 聚合路由器同时挂在 `/api/mcp`（根路由 `/mcp` 保留）
         .route("/mcp", post(admin::mcp_rpc_endpoint))
         // C3 Ollama 本地兼容协议

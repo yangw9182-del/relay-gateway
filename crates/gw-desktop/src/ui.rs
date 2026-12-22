@@ -224,6 +224,20 @@ struct SubTokenForm {
     base_url_override: String,
 }
 
+/// §4.442：第三方 provider 插件（zcode / copilot / minimax-design …）的登录流程状态。
+#[derive(Clone, Default)]
+struct ProvFlow {
+    flow_id: String,
+    key: String,
+    label: String,
+    url: String,
+    instructions: String,
+    user_code: String,
+    verification_uri: String,
+    status: String,
+    error: String,
+}
+
 pub struct NativeApp {
     ctx: egui::Context,
     base_url: String,
@@ -305,6 +319,10 @@ pub struct NativeApp {
     opt_pkg: Option<String>,
     opt_text: String,
     opt_err: Option<String>,
+    // —— §4.442 provider 插件 ——
+    prov_flow: Option<ProvFlow>,
+    prov_flow_poll: Instant,
+    prov_inputs: Vec<(String, String)>,
     _tray: Option<tray_icon::TrayIcon>,
     _menu: Option<muda::Menu>,
     _items: Vec<muda::MenuItem>,
@@ -464,6 +482,9 @@ impl NativeApp {
             opt_pkg: None,
             opt_text: String::new(),
             opt_err: None,
+            prov_flow: None,
+            prov_flow_poll: now,
+            prov_inputs: Vec::new(),
             _tray: tray,
             _menu: menu,
             _items: items,
@@ -612,6 +633,9 @@ impl NativeApp {
             }
             _ => {}
         }
+        if matches!(self.view, View::Subscriptions | View::Plugins) {
+            v.push(("providers".into(), "/api/providers".into(), 10.0));
+        }
         v
     }
 
@@ -641,6 +665,10 @@ impl NativeApp {
                         if let Some(fl) = v.get("flow") {
                             self.update_sub_flow(fl);
                         }
+                        continue;
+                    }
+                    if key == "prov_flow" {
+                        self.update_prov_flow(&v);
                         continue;
                     }
                     self.cache.insert(key.clone(), v);
@@ -686,6 +714,30 @@ impl NativeApp {
                                         jint(sm, "fail")
                                     ));
                                 }
+                            } else if key == "POST /api/providers/login" {
+                                if let Some(fl) = b.get("flow") {
+                                    self.start_prov_flow(fl);
+                                }
+                                shown = None;
+                            } else if key == "POST /api/providers/token" {
+                                shown = Some("已导入 provider 凭证".into());
+                            } else if key == "POST /api/providers/usage" {
+                                if let Some(c) = b.get("card") {
+                                    shown = Some(format_prov_usage(c));
+                                } else {
+                                    shown = Some("额度已刷新".into());
+                                }
+                            } else if key == "POST /api/providers/checkin" {
+                                if let Some(r) = b.get("result") {
+                                    let msg = jstr(r, "message");
+                                    shown = Some(if msg.is_empty() {
+                                        "签到完成".into()
+                                    } else {
+                                        format!("签到：{msg}")
+                                    });
+                                } else {
+                                    shown = Some("签到完成".into());
+                                }
                             }
                         }
                         if let Some(t) = shown {
@@ -719,6 +771,9 @@ impl NativeApp {
                         // 登录流程启动失败：清理等待状态并提示后端返回的具体原因
                         if key.starts_with("POST /api/subs/") && key.ends_with("/login") {
                             self.sub_flow = None;
+                        }
+                        if key == "POST /api/providers/login" {
+                            self.prov_flow = None;
                         }
                         self.toast = Some((
                             format!("操作失败：{}", err.unwrap_or_else(|| "未知错误".into())),
@@ -813,6 +868,428 @@ impl NativeApp {
             }
         }
         id.to_string()
+    }
+
+    // ---------- §4.442：第三方 provider 插件登录流程 ----------
+    fn prov_label(&self, key: &str) -> String {
+        if let Some(pv) = self.cache.get("providers") {
+            if let Some(p) = jarr(pv, "providers").iter().find(|p| jstr(p, "key") == key) {
+                let l = jstr(p, "label");
+                if !l.is_empty() {
+                    let pid = jstr(p, "providerID");
+                    return if pid.is_empty() { l.to_string() } else { format!("{l} ({pid})") };
+                }
+            }
+        }
+        key.rsplit('|').next().unwrap_or(key).to_string()
+    }
+
+    fn start_prov_flow(&mut self, fl: &Value) {
+        let key = jstr(fl, "provider").to_string();
+        let f = ProvFlow {
+            flow_id: jstr(fl, "flow_id").to_string(),
+            label: self.prov_label(&key),
+            key,
+            url: jstr(fl, "url").to_string(),
+            instructions: jstr(fl, "instructions").to_string(),
+            user_code: jstr(fl, "user_code").to_string(),
+            verification_uri: jstr(fl, "verification_uri").to_string(),
+            status: "pending".into(),
+            error: String::new(),
+        };
+        if !f.url.is_empty() {
+            let _ = crate::open_external(&f.url);
+        } else if !f.verification_uri.is_empty() {
+            let _ = crate::open_external(&f.verification_uri);
+        }
+        self.prov_flow_poll = Instant::now() - Duration::from_secs(5);
+        self.prov_flow = Some(f);
+    }
+
+    fn update_prov_flow(&mut self, v: &Value) {
+        let status = jstr(v, "status").to_string();
+        if status.is_empty() || status == "pending" {
+            return;
+        }
+        let flow = v.get("flow").cloned().unwrap_or(Value::Null);
+        let mut label = String::new();
+        let mut key = String::new();
+        if let Some(cur) = self.prov_flow.as_mut() {
+            label = cur.label.clone();
+            key = cur.key.clone();
+            cur.status = status.clone();
+            let e = jstr(&flow, "error");
+            if !e.is_empty() {
+                cur.error = e.to_string();
+            }
+        }
+        let now = Instant::now();
+        if status == "done" {
+            let who = if label.is_empty() { key } else { label };
+            self.toast = Some((format!("已登录 provider：{who}"), now));
+            self.prov_flow = None;
+            self.fail_at.remove("providers");
+            self.api.get_force("providers", "/api/providers");
+            let vp = self.view_path();
+            let vid = self.view.id().to_string();
+            self.api.get_force(&vid, &vp);
+            self.api.get_force("stats", "/api/stats?lite=1");
+        } else {
+            let e = jstr(&flow, "error").to_string();
+            let msg = if !e.is_empty() {
+                e
+            } else if status == "missing" {
+                "登录会话不存在或已过期".to_string()
+            } else {
+                "未知错误".to_string()
+            };
+            self.toast = Some((format!("登录失败：{msg}"), now));
+        }
+    }
+
+    /// §4.442：登录反代页顶部「第三方 Provider 插件」配置区。
+    /// 列出已安装的 provider 类插件：登录状态、模型、登录方式（浏览器 OAuth / API Key）、额度与签到。
+    fn view_providers_section(&mut self, ui: &mut Ui, col: &Colors) {
+        let pv = self.cached("providers").unwrap_or(Value::Null);
+        let provs = jarr(&pv, "providers").to_vec();
+        let installed = jarr(&pv, "installed").to_vec();
+        let mut acts: Vec<(&'static str, Value, &'static str)> = Vec::new();
+        let mut inputs = self.prov_inputs.clone();
+        card(ui, col, |ui| {
+            card_title(
+                ui,
+                col,
+                "第三方 Provider 插件",
+                "zcode / GitHub Copilot / MiniMax Design 等 · 浏览器 OAuth 或 API Key 登录后自动参与反代，模型自动出现在 /v1/models",
+            );
+            if pv.is_null() {
+                ui.label(RichText::new("Provider 插件目录加载中…").size(12.0).color(col.muted));
+                return;
+            }
+            let le = jstr(&pv, "last_error").to_string();
+            if !le.is_empty() {
+                ui.label(RichText::new(format!("运行时提示：{le}")).size(11.5).color(col.warn()));
+            }
+            if provs.is_empty() {
+                ui.label(
+                    RichText::new("未发现可用的 provider 插件（需要已安装且启用的 provider 类插件）")
+                        .size(12.0)
+                        .color(col.muted),
+                );
+            }
+            for p in provs.iter() {
+                let key = jstr(p, "key").to_string();
+                let pid = jstr(p, "providerID").to_string();
+                let label = {
+                    let l = jstr(p, "label");
+                    if l.is_empty() {
+                        pid.clone()
+                    } else {
+                        l.to_string()
+                    }
+                };
+                let signed_in = jbool(p, "signed_in");
+                let enabled = p.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                let models = jarr(p, "models");
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&label).size(13.5).strong().color(col.ink));
+                    ui.label(
+                        RichText::new(format!("{pid}*"))
+                            .size(11.0)
+                            .color(col.muted)
+                            .monospace(),
+                    );
+                    if signed_in {
+                        pill(ui, col, "已登录", col.ok());
+                    } else {
+                        pill(ui, col, "未登录", col.muted);
+                    }
+                    if !enabled {
+                        pill(ui, col, "已停用", col.warn());
+                    }
+                    if jbool(p, "hasCheckin") {
+                        pill(ui, col, "支持签到", col.info());
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button(if enabled { "停用" } else { "启用" }).clicked() {
+                            acts.push((
+                                "/api/providers/toggle",
+                                json!({"key": key, "enabled": !enabled}),
+                                if enabled { "已停用 provider" } else { "已启用 provider" },
+                            ));
+                        }
+                        if signed_in {
+                            if jbool(p, "hasCheckin") && ui.button("签到").clicked() {
+                                acts.push(("/api/providers/checkin", json!({"key": key}), "已提交签到"));
+                            }
+                            if jbool(p, "hasUsage") && ui.button("查询额度").clicked() {
+                                acts.push(("/api/providers/usage", json!({"key": key}), "已查询额度"));
+                            }
+                            if ui.button("退出登录").clicked() {
+                                acts.push(("/api/providers/logout", json!({"key": key}), "已退出登录"));
+                            }
+                        }
+                    });
+                });
+                if let Some(acc) = p.get("account").filter(|a| !a.is_null()) {
+                    let mut bits: Vec<String> = Vec::new();
+                    for (k, pre) in [("label", ""), ("account", ""), ("key_tail", "密钥 "), ("site", "站点 "), ("plan", "套餐 ")] {
+                        let t = jstr(acc, k);
+                        if !t.is_empty() {
+                            bits.push(format!("{pre}{t}"));
+                        }
+                    }
+                    let exp = jint(acc, "expires");
+                    if exp > 0 {
+                        let d = exp - now_secs();
+                        if d > 0 {
+                            bits.push(format!("{} 小时后到期", (d / 3600).max(1)));
+                        } else {
+                            bits.push("已过期".into());
+                        }
+                    }
+                    if !bits.is_empty() {
+                        ui.label(RichText::new(bits.join(" · ")).size(11.5).color(col.muted));
+                    }
+                }
+                if !models.is_empty() {
+                    ui.add_space(2.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for m in models.iter().take(10) {
+                            if let Some(ms) = m.as_str() {
+                                ui.label(
+                                    RichText::new(format!(" {ms} "))
+                                        .size(10.8)
+                                        .color(col.info())
+                                        .background_color(pt::a(col.info(), 0.10)),
+                                );
+                            }
+                        }
+                        if models.len() > 10 {
+                            ui.label(RichText::new(format!("+{}", models.len() - 10)).size(10.8).color(col.muted));
+                        }
+                    });
+                }
+                ui.add_space(4.0);
+                let methods = jarr(p, "methods");
+                for m in methods.iter() {
+                    let idx = jint(m, "index");
+                    let mtype = jstr(m, "type").to_string();
+                    let mlabel = jstr(m, "label").to_string();
+                    let prompts = jarr(m, "prompts");
+                    ui.horizontal_wrapped(|ui| {
+                        let tone = if mtype == "api" { col.warn() } else { col.info() };
+                        ui.label(
+                            RichText::new(if mtype == "api" { " API Key " } else { " 浏览器登录 " })
+                                .size(10.5)
+                                .color(tone)
+                                .background_color(pt::a(tone, 0.12)),
+                        );
+                        ui.label(RichText::new(&mlabel).size(12.0).color(col.ink));
+                        for pr in prompts.iter() {
+                            let pk = jstr(pr, "key").to_string();
+                            if pk.is_empty() {
+                                continue;
+                            }
+                            let ptype = jstr(pr, "type").to_string();
+                            let ik = format!("{key}#{idx}#{pk}");
+                            if ptype == "select" {
+                                let opts = jarr(pr, "options");
+                                let first = opts.first().map(|o| jstr(o, "value").to_string()).unwrap_or_default();
+                                let cur = prov_input_get(&mut inputs, &ik);
+                                if cur.is_empty() {
+                                    *cur = first;
+                                }
+                                let sel_text = opts
+                                    .iter()
+                                    .find(|o| jstr(o, "value") == cur.as_str())
+                                    .map(|o| {
+                                        let l = jstr(o, "label");
+                                        if l.is_empty() { jstr(o, "value").to_string() } else { l.to_string() }
+                                    })
+                                    .unwrap_or_else(|| cur.clone());
+                                egui::ComboBox::from_id_salt(("prov_sel", key.as_str(), idx, pk.as_str()))
+                                    .selected_text(sel_text)
+                                    .width(150.0)
+                                    .show_ui(ui, |ui| {
+                                        for o in opts.iter() {
+                                            let v = jstr(o, "value").to_string();
+                                            let l = jstr(o, "label");
+                                            let txt = if l.is_empty() { v.clone() } else { l.to_string() };
+                                            if ui.selectable_value(cur, v, txt).changed() {
+                                                // 选择变化已写回 cur
+                                            }
+                                        }
+                                    });
+                            } else if mtype == "api" {
+                                let cur = prov_input_get(&mut inputs, &format!("{key}#{idx}#__api_key__"));
+                                ui.add(
+                                    egui::TextEdit::singleline(cur)
+                                        .desired_width(260.0)
+                                        .hint_text(jstr(pr, "placeholder"))
+                                        .font(pt::mono_font(11.5)),
+                                );
+                            } else {
+                                let cur = prov_input_get(&mut inputs, &ik);
+                                ui.add(
+                                    egui::TextEdit::singleline(cur)
+                                        .desired_width(200.0)
+                                        .hint_text(jstr(pr, "placeholder"))
+                                        .font(pt::ui_font(12.0)),
+                                );
+                            }
+                        }
+                        if mtype == "api" {
+                            let ak_key = format!("{key}#{idx}#__api_key__");
+                            let has_key = inputs
+                                .iter()
+                                .find(|(a, _)| a == &ak_key)
+                                .map(|(_, b)| !b.trim().is_empty())
+                                .unwrap_or(false);
+                            if ui.add_enabled(has_key, egui::Button::new("导入 API Key")).clicked() {
+                                let mut im = serde_json::Map::new();
+                                let k = inputs
+                                    .iter()
+                                    .find(|(a, _)| a == &ak_key)
+                                    .map(|(_, b)| b.trim().to_string())
+                                    .unwrap_or_default();
+                                im.insert("key".into(), Value::String(k));
+                                for pr in prompts.iter() {
+                                    let pk = jstr(pr, "key");
+                                    if pk.is_empty() {
+                                        continue;
+                                    }
+                                    let ik = format!("{key}#{idx}#{pk}");
+                                    let v = inputs.iter().find(|(a, _)| a == &ik).map(|(_, b)| b.clone()).unwrap_or_default();
+                                    if !v.is_empty() {
+                                        im.insert(pk.to_string(), Value::String(v));
+                                    }
+                                }
+                                acts.push((
+                                    "/api/providers/token",
+                                    json!({"key": key, "method": idx, "inputs": Value::Object(im)}),
+                                    "已导入 provider 凭证",
+                                ));
+                            }
+                        } else if ui.button("登录").clicked() {
+                            let mut im = serde_json::Map::new();
+                            for pr in prompts.iter() {
+                                let pk = jstr(pr, "key");
+                                if pk.is_empty() {
+                                    continue;
+                                }
+                                let ik = format!("{key}#{idx}#{pk}");
+                                let v = inputs.iter().find(|(a, _)| a == &ik).map(|(_, b)| b.clone()).unwrap_or_default();
+                                if !v.is_empty() {
+                                    im.insert(pk.to_string(), Value::String(v));
+                                }
+                            }
+                            acts.push((
+                                "/api/providers/login",
+                                json!({"key": key, "method": idx, "inputs": Value::Object(im)}),
+                                "已发起登录，请在弹出的浏览器中完成授权",
+                            ));
+                        }
+                    });
+                }
+                ui.add_space(6.0);
+                ui.separator();
+            }
+            for it in installed.iter() {
+                let keys = jarr(it, "keys");
+                if keys.is_empty() {
+                    ui.label(
+                        RichText::new(format!("未加载（不是独立的 auth provider 工厂）：{}", jstr(it, "package")))
+                            .size(11.2)
+                            .color(col.muted),
+                    );
+                }
+            }
+        });
+        self.prov_inputs = inputs;
+
+        // §4.442：provider 登录流程进行中/失败卡片（浏览器 OAuth / 设备码 / 本地凭证）
+        if let Some(fl) = self.prov_flow.clone() {
+            let mut cancel = false;
+            let mut copy_code = false;
+            let mut reopen = false;
+            card(ui, col, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Provider 登录：{}", fl.label))
+                            .size(13.5)
+                            .strong()
+                            .color(col.ink),
+                    );
+                    match fl.status.as_str() {
+                        "pending" => pill(ui, col, "等待授权…", col.warn()),
+                        "done" => pill(ui, col, "登录成功", col.ok()),
+                        _ => pill(ui, col, "失败", col.bad()),
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+                if !fl.error.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(format!("登录失败：{}", fl.error)).size(12.0).color(col.bad()));
+                } else if fl.status == "pending" {
+                    if !fl.instructions.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(&fl.instructions).size(12.0).color(col.ink));
+                    }
+                    if !fl.user_code.is_empty() {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("一次性授权码：").size(12.0).color(col.muted));
+                            ui.label(RichText::new(&fl.user_code).size(17.0).strong().monospace().color(col.ink));
+                            if ui.button("复制授权码").clicked() {
+                                copy_code = true;
+                            }
+                        });
+                    }
+                    if !fl.url.is_empty() || !fl.verification_uri.is_empty() {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let show = if fl.url.is_empty() { &fl.verification_uri } else { &fl.url };
+                            ui.label(RichText::new(format!("授权地址：{}", trunc(show, 110))).size(11.4).color(col.muted));
+                            if ui.button("重新打开浏览器").clicked() {
+                                reopen = true;
+                            }
+                        });
+                    }
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("已每 2 秒自动轮询授权状态，请在浏览器中完成登录后返回，本页会自动刷新…")
+                            .size(11.6)
+                            .color(col.muted),
+                    );
+                }
+            });
+            if copy_code {
+                ui.ctx().copy_text(fl.user_code.clone());
+                self.toast = Some((format!("已复制授权码 {}", fl.user_code), Instant::now()));
+            }
+            if reopen {
+                let u = if fl.url.is_empty() { &fl.verification_uri } else { &fl.url };
+                let _ = crate::open_external(u);
+            }
+            if cancel {
+                self.prov_flow = None;
+                self.api.post(
+                    "/api/providers/login/cancel",
+                    Some(json!({"flow": fl.flow_id})),
+                    Some("已取消登录".into()),
+                    vec![],
+                );
+            }
+        }
+
+        for (path, body, toast) in acts {
+            self.api.post(path, Some(body), Some(toast.to_string()), vec!["providers", "view"]);
+        }
     }
 
     fn handle_actions(&mut self) {
@@ -1476,6 +1953,19 @@ impl eframe::App for NativeApp {
                 }
             }
         }
+        // §4.442：provider 插件登录流程（浏览器 OAuth / 本地凭证）每 2 秒轮询一次
+        if active {
+            if let Some(f) = &self.prov_flow {
+                if f.status == "pending" && !f.flow_id.is_empty() {
+                    if self.prov_flow_poll.elapsed() >= Duration::from_secs(2) {
+                        self.prov_flow_poll = Instant::now();
+                        let path = format!("/api/providers/login/{}", enc(&f.flow_id));
+                        self.api.get_force("prov_flow", &path);
+                    }
+                    ctx.request_repaint_after(Duration::from_millis(500));
+                }
+            }
+        }
         if active {
             // 只在窗口真正绘制期间轮询；最小化/隐藏后 last_ui_frame 不再更新 → 自动停止
             if self.last_poll.elapsed() >= Duration::from_secs(POLL_SECS) {
@@ -1722,6 +2212,52 @@ fn search_box(ui: &mut Ui, col: &Colors, hint: &str, q: &mut String, changed: &m
     if resp.changed() {
         *q = buf;
         *changed = true;
+    }
+}
+
+/// §4.442：provider 表单输入（按 `key#method#prompt` 取/建字段）。
+fn prov_input_get<'a>(inputs: &'a mut Vec<(String, String)>, k: &str) -> &'a mut String {
+    if let Some(i) = inputs.iter().position(|(a, _)| a == k) {
+        return &mut inputs[i].1;
+    }
+    inputs.push((k.to_string(), String::new()));
+    &mut inputs.last_mut().unwrap().1
+}
+
+/// §4.442：provider usage 卡片 → 一行提示文案。
+fn format_prov_usage(c: &Value) -> String {
+    if c.is_null() {
+        return "该插件没有提供额度查询".into();
+    }
+    let err = jstr(c, "error");
+    if !err.is_empty() {
+        return format!("额度查询失败：{err}");
+    }
+    let mut bits: Vec<String> = Vec::new();
+    let plan = jstr(c, "plan");
+    if !plan.is_empty() {
+        bits.push(plan.to_string());
+    }
+    for w in jarr(c, "windows").iter().take(3) {
+        let name = jstr(w, "name");
+        let disp = jstr(w, "display");
+        if !disp.is_empty() {
+            bits.push(format!("{name} {disp}"));
+            continue;
+        }
+        let amount = jf(w, "amount");
+        let limit = jf(w, "limit");
+        let used = jf(w, "used");
+        if limit > 0.0 {
+            bits.push(format!("{name} {amount:.0}/{limit:.0}"));
+        } else {
+            bits.push(format!("{name} {used:.0}%"));
+        }
+    }
+    if bits.is_empty() {
+        "额度已刷新".into()
+    } else {
+        format!("额度：{}", bits.join(" · "))
     }
 }
 
@@ -2238,6 +2774,9 @@ impl NativeApp {
             }
             ui.add_space(8.0);
         }
+
+        // ---------- §4.442 第三方 Provider 插件（zcode / copilot / minimax-design） ----------
+        self.view_providers_section(ui, col);
 
         // ---------- 提供商卡片 ----------
         let providers = jarr(&data, "providers").to_vec();

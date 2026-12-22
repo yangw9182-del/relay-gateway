@@ -60123,6 +60123,38 @@ v0.2.337 发布后截图验收发现三处细节缺陷：
 - **界面核对（截图 `v338_overview.png` / `v338_fx.png` / `v338_scrolled.png`）**：健康度环形落在上半区（56% 活站率），图例三行（通配兜底 已启用 / 代理作用域 cn / 签到异常 3 站）完整可见，分隔线与「活跃代理地区 Top 5」+「管理出口 →」不再被环遮挡；动效面板提示「全局开关 · 卡片右上角的动效按钮可逐块微调」无方块字，16 项默认动效开关正常；「最近调用」底部「只看失败」复选框在左下、「全部流水 →」链接在右下，互不重叠；滚动到底部核对其余模块（客户端接入 / 签到概览 / 模型热度 / 失败诊断 / 常用运维 / 免费模型 / 成本估算）正常。
 - **交互与性能**：预设切换（极简视图 2 块 → 全部模块 14 块）生效并写入 `ui_prefs.json`（含 `dash` + `motion`），最终恢复 `full` 默认布局；空闲 6 秒 CPU 增量 0（连续两次采样均 0.000），总览页无空转重绘；`verify_0331.py` 全部通过（最终 installed_count=10 / pages_enabled=1 / 插件桥与 MCP 检查 OK）；`rust_gateway.log` 无 panic/ERROR（仅历史 hyper WARN）。
 
+### 4.442 v0.2.339：第三方 Provider 插件运行时（zcode / GitHub Copilot / MiniMax Design）
+
+#### 4.442.1 背景
+
+用户反馈：① 插件市场装了 zcode 但没有配置/登录入口；② 登录反代页只有内置订阅 provider（WorkBuddy / Trae / Codex …），第三方 auth 插件（zcode、GitHub Copilot、MiniMax Design）无法在网关里完成浏览器登录与凭证保存，也不能参与反代。根因是旧实现只支持 `subscriptions::ALL_PROVIDERS` 的内置 10 家，没有通用的「provider 类插件宿主」：既不会调用插件 `auth.loader(getAuth).fetch` 走签名请求，也不会把插件模型暴露给 `/v1/models` 或在 `/v1/chat/completions` 中转发。
+
+#### 4.442.2 改动清单
+
+| 文件 | 类型 | 说明 |
+|---|---|---|
+| `crates/gw-runtime/assets/provider_runner.mjs`（源同步件 `plugin_market/provider_runner.mjs`） | 新增 | Node JSON-lines worker：扫描已启用的 `kind=="provider"` 插件，发现工厂导出（`*AuthPlugin` / default / 首个函数）；op 支持 `list` / `login_start` / `login_poll` / `login_cancel` / `token` / `usage` / `checkin` / `request`（经 `loader(getAuth).fetch` 发请求，流式按 `head/chunk(b64)/end` 事件回传） |
+| `crates/gw-runtime/src/provider_host.rs` | 新增 | `ProviderHost`：懒启动 node worker（`include_str!` 内嵌 runner 写入 `cfg_dir/plugin_market/provider_runner.mjs`）；凭证持久化在 `cfg_dir/provider_auth.json`（`{providers:{<package>|<providerID>:{package,provider_id,enabled,label,auth,options,updated_at}}}`）；方法 `view/catalog/status/login_start/login_poll/login_cancel/token_import/logout/set_enabled/set_options/usage/checkin/resolve_model/exposed_models/request_json/request_stream` |
+| `crates/gw-runtime/src/lib.rs` | 修改 | 注册 `pub mod provider_host;` |
+| `crates/gw-api/src/providers_ext.rs` | 新增 | REST 处理器：`providers_list` / `status` / `toggle` / `options` / `login` / `flow` / `login_cancel` / `token` / `logout` / `usage` / `checkin`（仅根密钥可访问） |
+| `crates/gw-api/src/app.rs` / `lib.rs` | 修改 | `Ctx.provider_host` 字段与初始化；路由 `GET /api/providers`、`/api/providers/status`、`/api/providers/login/{flow}`，`POST /api/providers/{toggle,options,login,login/cancel,token,logout,usage,checkin}` |
+| `crates/gw-api/src/relay.rs` | 修改 | `/v1/chat/completions` 在订阅分发前先尝试 `sub_relay::try_dispatch_provider`（按 `providerID/` 前缀或裸模型名解析）；`/v1/models` 追加 provider 模型 |
+| `crates/gw-api/src/sub_relay.rs` | 修改 | `build_anthropic_body`（OpenAI chat 请求 → Anthropic Messages）、`transform_sse_parts` / `translate_claude_sse_block`（Anthropic SSE → OpenAI SSE）、`provider_record_fail`、`try_dispatch_provider`（调用插件 `fetch`，响应转换回 OpenAI 格式，并记录 usage / ledger / callhist） |
+| `crates/gw-desktop/src/ui.rs` | 修改 | 登录反代页顶部新增「第三方 Provider 插件」卡片（`view_providers_section`）：每个 provider 显示登录状态/账号/模型 chips/方法列表（浏览器 OAuth/设备码按表单 prompts 填写并「登录」；API Key 输入并「导入 API Key」）、退出登录、查询额度、签到、启停；新增 `ProvFlow` 登录流程卡片（授权码复制、重新打开浏览器、取消、每 2 秒轮询 `GET /api/providers/login/{flow}`，ready 后自动刷新页面并 toast） |
+| `Cargo.toml` / `Cargo.lock` / `desktop/package.json` / `desktop/package-lock.json` / `crates/gw-desktop/tauri.conf.json` | 版本 | 0.2.338 → 0.2.339 |
+
+#### 4.442.3 关键设计
+
+- **不扩展 `subscriptions::ALL_PROVIDERS`**：测试硬编码 10 家内置 provider；第三方 auth 插件作为独立子系统（`provider_host` → gw-api `/api/providers*` → relay 分发）。
+- **凭证键格式**：`"<npm 包名>|<providerID>"`，例如 `@magpie-community/opencode-zcode-auth|zcode`、`@magpie-community/opencode-copilot-auth|github-copilot`、`@magpie-community/opencode-minimax-design-auth|minimax-design`、`|minimax-design-global`。
+- **不重复实现签名**：宿主一律调用插件自身的 `auth.loader(getAuth).fetch`，请求/响应格式转换（Anthropic Messages）由 Rust 侧 `sub_relay` 完成；SSE 逐块翻译回 OpenAI `data:` 事件。
+- **数据流**：UI 表单 → `POST /api/providers/login` 返回 `{flow:{flow_id,url,instructions,user_code,verification_uri,provider}}` → 桌面端 `open_external(url)` 打开浏览器 → 每 2 秒轮询 `GET /api/providers/login/{flow}`，`done` 后 worker 返回 `auth` 并落盘 `provider_auth.json` → 自动禁用/启用设置由 `toggle` 控制；`/v1/models` 会列出如 `zcode/GLM-5.3`、`zcode/GLM-5.3-Flash`、`zcode/GLM-5.2`、`zcode/GLM-5-Turbo`。
+- **额度与签到**：`hasUsage` / `hasCheckin` 由插件导出决定；zcode 支持额度查询（plan + windows），签到视插件实现。
+
+#### 4.442.4 发布与验收
+
+（待 CI 完成后回填）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

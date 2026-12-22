@@ -24,6 +24,7 @@ pub mod picker;
 pub mod plugin_market;
 pub mod probe;
 pub mod proxy;
+pub mod provider_host;
 pub mod random_checkin;
 pub mod registry;
 pub mod state;

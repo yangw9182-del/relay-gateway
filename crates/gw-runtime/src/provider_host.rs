@@ -1,0 +1,939 @@
+//! §4.442 Provider 插件运行时宿主（zcode / copilot / minimax-design …）。
+//!
+//! 与 `plugin_market` 的中间件宿主同构，但只服务 `kind == "provider"` 的
+//! OpenCode 风格 provider/auth 插件：
+//!
+//! - 按需拉起 `node provider_runner.mjs`（只加载已启用且**已登录**的插件包），
+//!   关闭全部 provider 时零子进程、零分配（热路径只读一个 `AtomicBool`）；
+//! - 登录（浏览器 OAuth / 设备码 / 本地凭据 / API Key）由插件自己的
+//!   `auth.methods[*].authorize()` 完成，宿主只负责转交 URL/验证码并轮询结果；
+//! - 登录结果（`{type, access, refresh, expires, …}`）落在 `provider_auth.json`，
+//!   插件自己刷新出来的凭证（`client.auth.set`）也会被回写；
+//! - 真正转发时调用插件的 `auth.loader(getAuth)` 拿回 `fetch`，签名 / 免费额度 /
+//!   团队席位 / 试用模型全部交给插件处理，宿主不复刻这些逻辑。
+//!
+//! stdout 协议与 `mw_runner` 一致：一行一个 JSON，带 `id` 与 `ok`。
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use futures_util::stream::{self, Stream};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+/// 运行时脚本随程序分发，启动时写到 `<cfg_dir>/plugin_market/provider_runner.mjs`。
+use base64::Engine as _;
+
+fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
+    base64::engine::general_purpose::STANDARD
+        .decode(s.as_bytes())
+        .map_err(|e| e.to_string())
+}
+
+const RUNNER_MJS: &str = include_str!("../assets/provider_runner.mjs");
+
+const CALL_TIMEOUT: Duration = Duration::from_secs(45);
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(90);
+
+type RpcMap = Arc<Mutex<HashMap<u64, Sender<Value>>>>;
+type StreamMap = Arc<Mutex<HashMap<u64, tokio::sync::mpsc::Sender<Value>>>>;
+
+/// 单个 provider 的持久化状态（`provider_auth.json`）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct StoredProvider {
+    #[serde(default)]
+    pub package: String,
+    #[serde(default)]
+    pub provider_id: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub auth: Option<Value>,
+    #[serde(default)]
+    pub options: Value,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct StoreFile {
+    #[serde(default)]
+    providers: HashMap<String, StoredProvider>,
+}
+
+struct PwWorker {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    rpc: RpcMap,
+    streams: StreamMap,
+    reader: Option<JoinHandle<()>>,
+    next_id: u64,
+}
+
+impl Drop for PwWorker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(si) = self.stdin.take() {
+            drop(si);
+        }
+        if let Some(h) = self.reader.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+pub struct ProviderHost {
+    cfg_dir: PathBuf,
+    root: PathBuf,
+    has_login: AtomicBool,
+    worker: Mutex<Option<PwWorker>>,
+    last_error: Mutex<Option<String>>,
+    catalog: Mutex<Option<Value>>,
+    load_errors: Mutex<Value>,
+    seq: AtomicU64,
+}
+
+impl ProviderHost {
+    /// 打开（不拉起子进程）。登录态直接读盘，未登录时整条路径不触发任何进程。
+    pub fn open_lazy(cfg_dir: &Path) -> Arc<Self> {
+        let path = cfg_dir.join("provider_auth.json");
+        let mut store = StoreFile::default();
+        if path.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                match serde_json::from_str::<StoreFile>(raw.trim_start_matches('\u{feff}')) {
+                    Ok(s) => store = s,
+                    Err(e) => eprintln!("[provider_host] provider_auth.json 解析失败：{e}"),
+                }
+            }
+        }
+        let on = store
+            .providers
+            .values()
+            .any(|p| p.enabled && p.auth.is_some());
+        Arc::new(Self {
+            cfg_dir: cfg_dir.to_path_buf(),
+            root: cfg_dir.join("plugin_market"),
+            has_login: AtomicBool::new(on),
+            worker: Mutex::new(None),
+            last_error: Mutex::new(None),
+            catalog: Mutex::new(None),
+            load_errors: Mutex::new(json!([])),
+            seq: AtomicU64::new(1),
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// 热路径：是否有「已启用且已登录」的 provider（没有就完全不看插件）。
+    pub fn has_login(&self) -> bool {
+        self.has_login.load(Ordering::Relaxed)
+    }
+
+    fn store_path(&self) -> PathBuf {
+        self.cfg_dir.join("provider_auth.json")
+    }
+
+    fn load_store(&self) -> StoreFile {
+        let p = self.store_path();
+        if !p.is_file() {
+            return StoreFile::default();
+        }
+        std::fs::read_to_string(&p)
+            .ok()
+            .and_then(|s| {
+                serde_json::from_str::<StoreFile>(s.trim_start_matches('\u{feff}')).ok()
+            })
+            .unwrap_or_default()
+    }
+
+    fn save_store(&self, store: &StoreFile) -> Result<(), String> {
+        let body = serde_json::to_string_pretty(store).map_err(|e| e.to_string())?;
+        crate::registry::atomic_write(&self.store_path(), body.as_bytes())
+            .map_err(|e| format!("写入 provider_auth.json 失败：{e}"))
+    }
+
+    fn refresh_flag(&self, store: &StoreFile) {
+        let on = store
+            .providers
+            .values()
+            .any(|p| p.enabled && p.auth.is_some());
+        self.has_login.store(on, Ordering::Relaxed);
+    }
+
+    fn reset_worker(&self) {
+        *self.worker.lock() = None;
+        *self.catalog.lock() = None;
+    }
+
+    /// 已安装的 provider 插件清单（来自 `plugin_market/installed.json`）。
+    fn installed_providers(&self) -> Vec<(String, String, String, Value, String)> {
+        let p = self.root.join("installed.json");
+        let Ok(raw) = std::fs::read_to_string(&p) else {
+            return Vec::new();
+        };
+        let Ok(list) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) else {
+            return Vec::new();
+        };
+        let Some(arr) = list.as_array() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for it in arr {
+            if it.get("kind").and_then(Value::as_str) != Some("provider") {
+                continue;
+            }
+            if it.get("enabled").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
+            let package = it
+                .get("package")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if package.is_empty() {
+                continue;
+            }
+            let dir = it.get("dir").and_then(Value::as_str).unwrap_or("").to_string();
+            let dir_name = if dir.is_empty() {
+                crate::plugin_market::package_dir_candidates(&package)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default()
+            } else {
+                dir
+            };
+            if dir_name.is_empty() {
+                continue;
+            }
+            let abs = self.root.join("packages").join(&dir_name);
+            if !abs.is_dir() {
+                continue;
+            }
+            let options = it.get("options").cloned().unwrap_or(json!({}));
+            out.push((
+                package,
+                dir_name,
+                it.get("version").and_then(Value::as_str).unwrap_or("").to_string(),
+                options,
+                it.get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            ));
+        }
+        out
+    }
+
+    fn spawn_worker(&self) -> Result<PwWorker, String> {
+        let runtime = crate::plugin_market::detect_runtime().ok_or_else(|| {
+            "未找到 `node` 或 `bun` 运行时，无法运行 provider 插件（请安装 Node.js 20+）".to_string()
+        })?;
+        let list = self.installed_providers();
+        if list.is_empty() {
+            return Err("没有已启用的 provider 插件".to_string());
+        }
+        let mut specs: Vec<Value> = Vec::new();
+        for (package, _dir, _ver, options, _desc) in list.iter() {
+            let root = self
+                .root
+                .join("packages")
+                .join(
+                    crate::plugin_market::package_dir_candidates(package)
+                        .into_iter()
+                        .next()
+                        .unwrap_or_default(),
+                );
+            let root = if root.is_dir() {
+                root
+            } else {
+                self.root.join("packages").join(
+                    self.installed_providers()
+                        .into_iter()
+                        .find(|(p, ..)| p == package)
+                        .map(|(_, d, ..)| d)
+                        .unwrap_or_default(),
+                )
+            };
+            specs.push(json!({
+                "id": package,
+                "root": root.display().to_string(),
+                "options": options,
+            }));
+        }
+        std::fs::create_dir_all(&self.root).map_err(|e| e.to_string())?;
+        let runner = self.root.join("provider_runner.mjs");
+        crate::registry::atomic_write(&runner, RUNNER_MJS.as_bytes())
+            .map_err(|e| format!("写入 provider_runner.mjs 失败：{e}"))?;
+        let specs_json = serde_json::to_string(&specs).map_err(|e| e.to_string())?;
+        let mut child = Command::new(&runtime)
+            .arg(&runner)
+            .env("RG_PROVIDER_SPECS", specs_json)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("启动 provider 运行时 {runtime} 失败：{e}"))?;
+        let stdin = child.stdin.take();
+        let stdout: ChildStdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "provider 运行时 stdout 不可用".to_string())?;
+        let rpc: RpcMap = Arc::new(Mutex::new(HashMap::new()));
+        let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let rpc_reader = rpc.clone();
+        let streams_reader = streams.clone();
+        // 目录与加载错误回传给宿主（ready 横幅只在启动时出现一次）。
+        let cat_slot = self as *const Self as usize;
+        let _ = cat_slot;
+        let cat = Mutex::new(());
+        drop(cat);
+        let handle = std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines() {
+                let Ok(line) = line else { break };
+                let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let Some(id) = v.get("id").and_then(Value::as_u64) else {
+                    continue;
+                };
+                let is_event = v.get("event").is_some();
+                let done = v.get("event").and_then(Value::as_str) == Some("end")
+                    || v.get("ok").and_then(Value::as_bool) == Some(false);
+                if is_event || done {
+                    let mut map = streams_reader.lock();
+                    if let Some(tx) = map.get(&id) {
+                        let _ = tx.try_send(v.clone());
+                    }
+                    if done {
+                        map.remove(&id);
+                    }
+                }
+                if !is_event {
+                    if let Some(tx) = rpc_reader.lock().remove(&id) {
+                        let _ = tx.send(v);
+                    }
+                }
+            }
+            for (_, tx) in rpc_reader.lock().drain() {
+                let _ = tx.send(json!({"ok": false, "error": "provider 运行时已退出"}));
+            }
+            streams_reader.lock().clear();
+        });
+        Ok(PwWorker {
+            child,
+            stdin,
+            rpc,
+            streams,
+            reader: Some(handle),
+            next_id: 1,
+        })
+    }
+
+    fn ensure_worker(&self) -> Result<(), String> {
+        let mut wg = self.worker.lock();
+        if wg.is_some() {
+            return Ok(());
+        }
+        match self.spawn_worker() {
+            Ok(w) => {
+                *wg = Some(w);
+                *self.last_error.lock() = None;
+                Ok(())
+            }
+            Err(e) => {
+                *self.last_error.lock() = Some(e.clone());
+                Err(e)
+            }
+        }
+    }
+
+    fn write_msg(&self, id: u64, msg: &Value) -> Result<(), String> {
+        let mut wg = self.worker.lock();
+        let Some(w) = wg.as_mut() else {
+            return Err("provider 运行时未启动".into());
+        };
+        let mut out = msg.clone();
+        if let Some(o) = out.as_object_mut() {
+            o.insert("id".to_string(), json!(id));
+        }
+        let line = format!("{out}\n");
+        match w.stdin.as_mut() {
+            Some(si) => si
+                .write_all(line.as_bytes())
+                .and_then(|_| si.flush())
+                .map_err(|e| format!("写入 provider 运行时失败：{e}")),
+            None => Err("provider 运行时 stdin 不可用".into()),
+        }
+    }
+
+    /// 请求-响应式调用（登录、取目录、导入 Token、用量、签到…）。
+    pub fn call(&self, msg: Value, timeout: Duration) -> Result<Value, String> {
+        self.ensure_worker()?;
+        let (id, tx) = {
+            let mut wg = self.worker.lock();
+            let Some(w) = wg.as_mut() else {
+                return Err("provider 运行时未启动".into());
+            };
+            let id = w.next_id;
+            w.next_id = w.next_id.wrapping_add(1);
+            let (tx, rx) = std::sync::mpsc::channel();
+            w.rpc.lock().insert(id, tx.clone());
+            (id, (tx, rx))
+        };
+        let (tx, rx) = tx;
+        let _ = tx;
+        if let Err(e) = self.write_msg(id, &msg) {
+            self.worker.lock().as_mut().and_then(|w| w.rpc.lock().remove(&id));
+            self.reset_worker();
+            *self.last_error.lock() = Some(e.clone());
+            return Err(e);
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(v) => {
+                if v.get("ok").and_then(Value::as_bool) == Some(true) {
+                    if v.get("op").and_then(Value::as_str) == Some("ready") {
+                        if let Some(list) = v.get("providers").cloned() {
+                            *self.catalog.lock() = Some(list);
+                        }
+                        *self.load_errors.lock() = v.get("load_errors").cloned().unwrap_or(json!([]));
+                    }
+                    Ok(v)
+                } else {
+                    let e = v
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("插件返回失败")
+                        .to_string();
+                    *self.last_error.lock() = Some(e.clone());
+                    Err(e)
+                }
+            }
+            Err(_) => {
+                self.worker
+                    .lock()
+                    .as_mut()
+                    .and_then(|w| w.rpc.lock().remove(&id));
+                Err("等待 provider 插件响应超时".into())
+            }
+        }
+    }
+
+    /// 插件目录（含 ready 横幅里的方法 / 模型表）。启动时会顺带拿到 ready。
+    pub fn catalog(&self) -> Result<Value, String> {
+        if let Some(c) = self.catalog.lock().clone() {
+            return Ok(c);
+        }
+        let v = self.call(json!({"op": "list"}), CALL_TIMEOUT)?;
+        let list = v.get("providers").cloned().unwrap_or(json!([]));
+        *self.catalog.lock() = Some(list.clone());
+        Ok(list)
+    }
+
+    /// 合并「插件目录 + 本地登录态」后的视图（桌面端与 API 都直接用它）。
+    pub fn view(&self) -> Value {
+        let store = self.load_store();
+        let cat = self.catalog().unwrap_or_else(|e| {
+            self.catalog_probe(&store, &e);
+            json!([])
+        });
+        let arr = cat.as_array().cloned().unwrap_or_default();
+        let mut out = Vec::new();
+        for p in arr.iter() {
+            let key = p.get("key").and_then(Value::as_str).unwrap_or("");
+            let st = store.providers.get(key);
+            let auth = st.and_then(|s| s.auth.clone());
+            out.push(json!({
+                "key": key,
+                "package": p.get("package"),
+                "providerID": p.get("providerID"),
+                "label": p.get("label"),
+                "models": p.get("models"),
+                "methods": p.get("methods"),
+                "options": p.get("options"),
+                "hasUsage": p.get("hasUsage"),
+                "hasCheckin": p.get("hasCheckin"),
+                "enabled": st.map(|s| s.enabled).unwrap_or(true),
+                "signed_in": auth.is_some(),
+                "account": auth_view(auth.as_ref()),
+                "auth": auth,
+            }));
+        }
+        json!({
+            "ok": true,
+            "runtime": crate::plugin_market::detect_runtime(),
+            "worker_alive": self.worker.lock().is_some(),
+            "has_login": self.has_login(),
+            "last_error": self.last_error.lock().clone(),
+            "load_errors": self.load_errors.lock().clone(),
+            "providers": out,
+            "installed": self.installed_view(),
+        })
+    }
+
+    fn catalog_probe(&self, store: &StoreFile, err: &str) {
+        if store.providers.is_empty() {
+            let _ = err;
+        }
+    }
+
+    /// 已安装但没跑起来的 provider 插件（含加载失败原因，UI 用来解释空白）。
+    fn installed_view(&self) -> Value {
+        let store = self.load_store();
+        let mut out = Vec::new();
+        for (package, dir, ver, options, desc) in self.installed_providers() {
+            let keys: Vec<String> = store
+                .providers
+                .iter()
+                .filter(|(_, v)| v.package == package)
+                .map(|(k, _)| k.clone())
+                .collect();
+            out.push(json!({
+                "package": package,
+                "dir": dir,
+                "version": ver,
+                "description": desc,
+                "options": options,
+                "keys": keys,
+            }));
+        }
+        json!(out)
+    }
+
+    pub fn status(&self) -> Value {
+        json!({
+            "runtime": crate::plugin_market::detect_runtime(),
+            "worker_alive": self.worker.lock().is_some(),
+            "has_login": self.has_login(),
+            "last_error": self.last_error.lock().clone(),
+            "root": self.root.display().to_string(),
+        })
+    }
+
+    pub fn login_start(&self, key: &str, method: i64, inputs: Value) -> Result<Value, String> {
+        let v = self.call(
+            json!({"op": "login_start", "provider": key, "method": method, "inputs": inputs}),
+            LOGIN_TIMEOUT,
+        )?;
+        Ok(json!({
+            "flow_id": v.get("flowID"),
+            "url": v.get("url"),
+            "instructions": v.get("instructions"),
+            "method": v.get("method"),
+            "user_code": v.get("userCode"),
+            "verification_uri": v.get("verificationUri"),
+            "provider": key,
+        }))
+    }
+
+    /// 轮询登录结果；一旦拿到 `done` 就落盘（此后热路径生效）。
+    pub fn login_poll(&self, flow: &str) -> Result<Value, String> {
+        let v = self.call(json!({"op": "login_poll", "flow": flow}), CALL_TIMEOUT)?;
+        let status = v.get("status").and_then(Value::as_str).unwrap_or("pending");
+        if status == "done" {
+            let key = v.get("provider").and_then(Value::as_str).unwrap_or("");
+            let auth = v.get("auth").cloned().unwrap_or(Value::Null);
+            if !key.is_empty() && !auth.is_null() {
+                let _ = self.store_auth(key, auth.clone());
+            }
+        }
+        Ok(json!({
+            "status": status,
+            "auth": v.get("auth"),
+            "error": v.get("error"),
+            "provider": v.get("provider"),
+        }))
+    }
+
+    pub fn login_cancel(&self, flow: &str) -> Result<(), String> {
+        self.call(json!({"op": "login_cancel", "flow": flow}), CALL_TIMEOUT)
+            .map(|_| ())
+    }
+
+    fn store_auth(&self, key: &str, auth: Value) -> Result<(), String> {
+        let mut store = self.load_store();
+        let (package, provider_id) = key
+            .split_once('|')
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .unwrap_or((key.to_string(), String::new()));
+        let label = auth
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let e = store.providers.entry(key.to_string()).or_default();
+        e.package = package;
+        e.provider_id = provider_id;
+        e.enabled = true;
+        if !label.is_empty() {
+            e.label = label;
+        }
+        e.auth = Some(auth);
+        e.updated_at = now_secs();
+        self.save_store(&store)?;
+        self.refresh_flag(&store);
+        self.reset_worker();
+        Ok(())
+    }
+
+    pub fn token_import(&self, key: &str, method: i64, inputs: Value) -> Result<Value, String> {
+        let v = self.call(
+            json!({"op": "token", "provider": key, "method": method, "inputs": inputs}),
+            CALL_TIMEOUT,
+        )?;
+        let auth = v.get("auth").cloned().unwrap_or(Value::Null);
+        if auth.is_null() {
+            return Err("插件没有返回凭证".into());
+        }
+        self.store_auth(key, auth.clone())?;
+        Ok(json!({"ok": true, "auth": auth, "view": self.view()}))
+    }
+
+    pub fn logout(&self, key: &str) -> Result<Value, String> {
+        let mut store = self.load_store();
+        store.providers.remove(key);
+        self.save_store(&store)?;
+        self.refresh_flag(&store);
+        self.reset_worker();
+        Ok(self.view())
+    }
+
+    pub fn set_enabled(&self, key: &str, enabled: bool) -> Result<Value, String> {
+        let mut store = self.load_store();
+        let (package, provider_id) = key
+            .split_once('|')
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .unwrap_or((key.to_string(), String::new()));
+        let e = store.providers.entry(key.to_string()).or_default();
+        e.package = package;
+        e.provider_id = provider_id;
+        e.enabled = enabled;
+        e.updated_at = now_secs();
+        self.save_store(&store)?;
+        self.refresh_flag(&store);
+        self.reset_worker();
+        Ok(self.view())
+    }
+
+    pub fn set_options(&self, key: &str, options: Value) -> Result<Value, String> {
+        if !options.is_object() {
+            return Err("选项必须是 JSON 对象".into());
+        }
+        let mut store = self.load_store();
+        let e = store.providers.entry(key.to_string()).or_default();
+        e.options = options;
+        e.updated_at = now_secs();
+        self.save_store(&store)?;
+        self.reset_worker();
+        Ok(self.view())
+    }
+
+    pub fn usage(&self, key: &str) -> Result<Value, String> {
+        let auth = self.auth_of(key).ok_or_else(|| "该 provider 尚未登录".to_string())?;
+        let v = self.call(
+            json!({"op": "usage", "provider": key, "auth": auth}),
+            Duration::from_secs(30),
+        )?;
+        Ok(v.get("card").cloned().unwrap_or(Value::Null))
+    }
+
+    pub fn checkin(&self, key: &str) -> Result<Value, String> {
+        let auth = self.auth_of(key).ok_or_else(|| "该 provider 尚未登录".to_string())?;
+        let v = self.call(
+            json!({"op": "checkin", "provider": key, "auth": auth}),
+            Duration::from_secs(60),
+        )?;
+        Ok(v.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    fn auth_of(&self, key: &str) -> Option<Value> {
+        let store = self.load_store();
+        let p = store.providers.get(key)?;
+        if !p.enabled {
+            return None;
+        }
+        p.auth.clone()
+    }
+
+    /// 命中：`(provider key, 插件里的真实模型名)`。
+    pub fn resolve_model(&self, model: &str) -> Option<(String, String)> {
+        if !self.has_login() {
+            return None;
+        }
+        let store = self.load_store();
+        let cat = self.catalog.lock().clone().or_else(|| {
+            // 未启动时按需拉一次目录（插件目录是静态的）。
+            self.catalog().ok()
+        })?;
+        let arr = cat.as_array()?;
+        let lower = model.to_ascii_lowercase();
+        for p in arr {
+            let key = p.get("key").and_then(Value::as_str)?;
+            let Some(st) = store.providers.get(key) else {
+                continue;
+            };
+            if !st.enabled || st.auth.is_none() {
+                continue;
+            }
+            let pid = p.get("providerID").and_then(Value::as_str).unwrap_or("");
+            let models = p.get("models").and_then(Value::as_array).cloned().unwrap_or_default();
+            for m in &models {
+                let Some(name) = m.as_str() else { continue };
+                let nl = name.to_ascii_lowercase();
+                let pref = format!("{}/{}", pid.to_ascii_lowercase(), nl);
+                if lower == pref {
+                    return Some((key.to_string(), name.to_string()));
+                }
+            }
+            for m in &models {
+                let Some(name) = m.as_str() else { continue };
+                if lower == name.to_ascii_lowercase() {
+                    return Some((key.to_string(), name.to_string()));
+                }
+            }
+        }
+        None
+    }
+
+    /// 暴露给 `/v1/models` 的名字（前缀名 + 裸名）。
+    pub fn exposed_models(&self) -> Vec<(String, String)> {
+        if !self.has_login() {
+            return Vec::new();
+        }
+        let store = self.load_store();
+        let Some(cat) = self.catalog.lock().clone() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let arr = cat.as_array().cloned().unwrap_or_default();
+        for p in arr.iter() {
+            let key = p.get("key").and_then(Value::as_str).unwrap_or("");
+            let Some(st) = store.providers.get(key) else {
+                continue;
+            };
+            if !st.enabled || st.auth.is_none() {
+                continue;
+            }
+            let pid = p.get("providerID").and_then(Value::as_str).unwrap_or("");
+            for m in p.get("models").and_then(Value::as_array).cloned().unwrap_or_default() {
+                let Some(name) = m.as_str() else { continue };
+                out.push((format!("{}/{}", pid, name), pid.to_string()));
+                out.push((name.to_string(), pid.to_string()));
+            }
+        }
+        out
+    }
+
+    /// 非流式请求：返回 `(status, body_text)`。
+    pub fn request_json(
+        &self,
+        key: &str,
+        model: &str,
+        body: Value,
+    ) -> Result<(u16, String), String> {
+        let auth = self.auth_of(key).ok_or_else(|| "该 provider 尚未登录".to_string())?;
+        let v = self.call(
+            json!({"op": "request", "provider": key, "auth": auth, "model": model, "body": body, "stream": false}),
+            Duration::from_secs(300),
+        )?;
+        let status = v.get("status").and_then(Value::as_u64).unwrap_or(200) as u16;
+        let text = v.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+        Ok((status, text))
+    }
+
+    /// 流式请求：返回 `(head_status, 分块流)`；分块为上游原始字节（Anthropic SSE）。
+    pub fn request_stream(
+        &self,
+        key: &str,
+        model: &str,
+        body: Value,
+        timeout: Duration,
+    ) -> Result<(u16, Pin<Box<dyn Stream<Item = Result<bytes::Bytes, String>> + Send>>), String> {
+        let auth = self.auth_of(key).ok_or_else(|| "该 provider 尚未登录".to_string())?;
+        self.ensure_worker()?;
+        let (id, mut rx) = {
+            let mut wg = self.worker.lock();
+            let Some(w) = wg.as_mut() else {
+                return Err("provider 运行时未启动".into());
+            };
+            let id = w.next_id;
+            w.next_id = w.next_id.wrapping_add(1);
+            let (tx, rx) = tokio::sync::mpsc::channel::<Value>(64);
+            w.streams.lock().insert(id, tx);
+            (id, rx)
+        };
+        let msg = json!({"op": "request", "provider": key, "auth": auth, "model": model, "body": body, "stream": true});
+        if let Err(e) = self.write_msg(id, &msg) {
+            self.reset_worker();
+            return Err(e);
+        }
+        // 等第一帧（head 或错误），失败直接返回。
+        let (status, first_chunk) = self.await_head(&mut rx, timeout)?;
+        let s = stream::unfold((rx, first_chunk), |(mut rx, pending)| async move {
+            if let Some(b) = pending {
+                return Some((Ok(b), (rx, None)));
+            }
+            loop {
+                match rx.recv().await {
+                    None => return None,
+                    Some(v) => {
+                        if let Some(ev) = v.get("event").and_then(Value::as_str) {
+                            match ev {
+                                "chunk" => {
+                                    let b64 = v.get("b64").and_then(Value::as_str).unwrap_or("");
+                                    if let Ok(b) = b64_decode(b64) {
+                                        if !b.is_empty() {
+                                            return Some((Ok(bytes::Bytes::from(b)), (rx, None)));
+                                        }
+                                    }
+                                    continue;
+                                }
+                                "end" => return None,
+                                _ => continue,
+                            }
+                        }
+                        if v.get("ok").and_then(Value::as_bool) == Some(false) {
+                            let e = v
+                                .get("error")
+                                .and_then(Value::as_str)
+                                .unwrap_or("上游请求失败")
+                                .to_string();
+                            return Some((Err(e), (rx, None)));
+                        }
+                        continue;
+                    }
+                }
+            }
+        });
+        Ok((status, Box::pin(s)))
+    }
+
+    fn await_head(
+        &self,
+        rx: &mut tokio::sync::mpsc::Receiver<Value>,
+        timeout: Duration,
+    ) -> Result<(u16, Option<bytes::Bytes>), String> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err("等待 provider 插件首个响应超时".into());
+            }
+            let v = match rx.blocking_recv() {
+                Some(v) => v,
+                None => return Err("provider 运行时已退出".into()),
+            };
+            if let Some(ev) = v.get("event").and_then(Value::as_str) {
+                if ev == "head" {
+                    let st = v.get("status").and_then(Value::as_u64).unwrap_or(200) as u16;
+                    return Ok((st, None));
+                }
+                if ev == "end" {
+                    return Ok((200, None));
+                }
+                if ev == "chunk" {
+                    let b64 = v.get("b64").and_then(Value::as_str).unwrap_or("");
+                    let b = b64_decode(b64).unwrap_or_default();
+                    return Ok((200, Some(bytes::Bytes::from(b))));
+                }
+                continue;
+            }
+            if v.get("ok").and_then(Value::as_bool) == Some(false) {
+                let e = v
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("上游请求失败")
+                    .to_string();
+                return Err(e);
+            }
+        }
+    }
+
+    /// 后台线程里同步版的流（`sub_relay` 里换成 `tokio::task::spawn_blocking` 不划算，
+    /// 所以只暴露 `await_head` + `stream::unfold` 组合用法）。
+    pub fn seq(&self) -> u64 {
+        self.seq.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+use std::pin::Pin;
+
+fn auth_view(auth: Option<&Value>) -> Value {
+    let Some(a) = auth else {
+        return Value::Null;
+    };
+    let kind = a.get("type").and_then(Value::as_str).unwrap_or("oauth");
+    let tail = |s: &str| -> String {
+        if s.chars().count() <= 6 {
+            s.to_string()
+        } else {
+            let t: String = s.chars().rev().take(6).collect();
+            format!("…{}", t.chars().rev().collect::<String>())
+        }
+    };
+    let label = a.get("label").and_then(Value::as_str).unwrap_or("");
+    let account = a.get("accountId").and_then(Value::as_str).unwrap_or("");
+    let expires = a.get("expires").and_then(Value::as_i64).unwrap_or(0);
+    let key = if kind == "api" {
+        a.get("key").and_then(Value::as_str).unwrap_or("")
+    } else {
+        a.get("access").and_then(Value::as_str).unwrap_or("")
+    };
+    json!({
+        "type": kind,
+        "label": label,
+        "account": account,
+        "expires": expires,
+        "key_tail": tail(key),
+        "site": a.get("metadata").and_then(|m| m.get("site")).and_then(Value::as_str),
+        "plan": a.get("plan"),
+    })
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_roundtrip_and_flag() {
+        let dir = std::env::temp_dir().join(format!("rg-pw-test-{}", now_secs()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = ProviderHost::open_lazy(&dir);
+        assert!(!host.has_login());
+        host.store_auth("@x/y|zcode", json!({"type": "oauth", "access": "abc", "refresh": "{}"}))
+            .unwrap();
+        assert!(host.has_login());
+        let v = auth_view(Some(&json!({"type": "api", "key": "sk-123456789"})));
+        assert_eq!(v.get("key_tail").and_then(Value::as_str), Some("…456789"));
+        let mut store = host.load_store();
+        store.providers.clear();
+        host.save_store(&store).unwrap();
+        host.refresh_flag(&store);
+        assert!(!host.has_login());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

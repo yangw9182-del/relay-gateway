@@ -1384,6 +1384,29 @@ pub async fn relay_any(
         tracing::info!("已把占位符说明放进指令区（§4.292）");
     }
 
+    // §4.442：第三方 provider 插件（zcode / copilot / minimax-design …）直通。
+    // 未登录任何 provider 插件时 has_login() 为 false，仅一次原子读即跳过。
+    if gid.is_none() && ctx.provider_host.has_login() {
+        if let Some((pkey, real_model)) = ctx.provider_host.resolve_model(&model) {
+            if let Some(resp) = crate::sub_relay::try_dispatch_provider(
+                ctx,
+                &gate,
+                headers,
+                obj,
+                &model,
+                &pkey,
+                &real_model,
+                stream,
+                wire,
+                mask_map.take(),
+            )
+            .await
+            {
+                return resp;
+            }
+        }
+    }
+
     // 订阅反向代理池直通（WorkBuddy / Trae / Codex / Copilot / Gemini / Claude）：
     // 关闭时 any_enabled() 为 false，仅一次 AtomicBool 读即跳过，零锁零分配。
     if gid.is_none() && ctx.subs.resolve_provider_for_model(&model).is_some() {
@@ -2980,6 +3003,20 @@ pub async fn models(State(ctx): State<Ctx>) -> Response {
                 "object": "model",
                 "created": snap.loaded_at,
                 "owned_by": g.id,
+            }));
+        }
+    }
+    if ctx.provider_host.has_login() {
+        for (pm, pkey) in ctx.provider_host.exposed_models() {
+            let k = model_key(&pm);
+            if k.is_empty() || !seen.insert(k) {
+                continue;
+            }
+            data.push(json!({
+                "id": pm,
+                "object": "model",
+                "created": snap.loaded_at,
+                "owned_by": pkey.rsplit('|').next().unwrap_or(&pkey),
             }));
         }
     }

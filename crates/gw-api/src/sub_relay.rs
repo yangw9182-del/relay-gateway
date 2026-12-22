@@ -932,6 +932,427 @@ async fn call_codeassist(
     Ok(SubOutcome::Json(aggregate_openai_sse(&raw, model)))
 }
 
+/// §4.442：OpenAI Chat 请求 → Anthropic Messages 请求体（provider 插件统一走 Messages 协议）。
+fn build_anthropic_body(openai_body: &Value, model: &str, stream: bool) -> Value {
+    let mut sys_parts: Vec<String> = Vec::new();
+    let mut msgs_out: Vec<Value> = Vec::new();
+    if let Some(Value::Array(msgs)) = openai_body.get("messages") {
+        for m in msgs {
+            let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
+            let text = match m.get("content") {
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|b| b.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                _ => String::new(),
+            };
+            if role == "system" || role == "developer" {
+                sys_parts.push(text);
+            } else {
+                msgs_out.push(json!({
+                    "role": if role == "assistant" { "assistant" } else { "user" },
+                    "content": text
+                }));
+            }
+        }
+    }
+    let max_tokens = openai_body
+        .get("max_tokens")
+        .or_else(|| openai_body.get("max_completion_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(4096);
+    let mut req = json!({
+        "model": model,
+        "messages": msgs_out,
+        "max_tokens": max_tokens,
+        "stream": stream,
+    });
+    if !sys_parts.is_empty() {
+        req["system"] = json!(sys_parts.join("\n\n"));
+    }
+    req
+}
+
+/// 与 `transform_sse_blocks` 相同，但直接吃已解码的字节流（provider 插件 worker 的 stdout 分片）。
+fn transform_sse_parts<F>(bs: UpstreamByteStream, handler: F) -> UpstreamByteStream
+where
+    F: FnMut(&str) -> Vec<Bytes> + Send + 'static,
+{
+    let s = futures_util::stream::unfold(
+        (bs, String::new(), false, VecDeque::new(), handler),
+        |(mut bs, mut buf, mut done, mut q, mut handler)| async move {
+            loop {
+                if let Some(item) = q.pop_front() {
+                    return Some((Ok(item), (bs, buf, done, q, handler)));
+                }
+                if done {
+                    return None;
+                }
+                if let Some(pos) = buf.find("\n\n") {
+                    let block = buf[..pos].to_string();
+                    buf.drain(..pos + 2);
+                    for b in handler(&block) {
+                        q.push_back(b);
+                    }
+                    continue;
+                }
+                match bs.next().await {
+                    Some(Ok(bytes)) => {
+                        buf.push_str(&String::from_utf8_lossy(&bytes));
+                        trim_sse_buf(&mut buf);
+                    }
+                    Some(Err(e)) => return Some((Err(e.to_string()), (bs, buf, true, q, handler))),
+                    None => {
+                        done = true;
+                        if !buf.trim().is_empty() {
+                            let rem = std::mem::take(&mut buf);
+                            for b in handler(&rem) {
+                                q.push_back(b);
+                            }
+                        }
+                        q.push_back(frame(None, "[DONE]"));
+                    }
+                }
+            }
+        },
+    );
+    Box::pin(s)
+}
+
+/// 记录一次失败的 provider 调用（统计 + 流水）。
+#[allow(clippy::too_many_arguments)]
+fn provider_record_fail(
+    ctx: &Ctx,
+    key: &str,
+    account: &str,
+    model: &str,
+    real_model: &str,
+    stream: bool,
+    wire: Wire,
+    status: u16,
+    detail: &str,
+    client_key: &str,
+    ms: u64,
+) {
+    ctx.state.req_fail.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ctx.state.bump_series(false);
+    let ek = if status == 429 {
+        "rate"
+    } else if status == 401 || status == 403 {
+        "auth"
+    } else {
+        "upstream"
+    };
+    crate::callhist::push(
+        ctx,
+        gw_runtime::state::CallRecord {
+            ts: gw_runtime::state::now_millis(),
+            gid: key.to_string(),
+            model: model.to_string(),
+            account: account.to_string(),
+            stream,
+            ms,
+            ok: false,
+            note: detail.chars().take(160).collect(),
+            protocol: wire.as_str().into(),
+            req_model: model.to_string(),
+            real_model: real_model.to_string(),
+            status,
+            ttft_ms: ms,
+            client_key: client_key.to_string(),
+            proxy: "direct".into(),
+            attempt: 1,
+            err_kind: ek.into(),
+            ..Default::default()
+        },
+    );
+}
+
+/// §4.442：第三方 provider 插件（zcode 等）直通。请求体按 Anthropic Messages 组装，
+/// 由插件 `auth.loader(getAuth).fetch` 发出（签名 / 免费额度 / 团队密钥都在插件内完成），
+/// 响应翻译回 OpenAI Chat（流式复用 `translate_claude_sse_block`）。
+pub async fn try_dispatch_provider(
+    ctx: &Ctx,
+    gate: &GateCtx,
+    _headers: &HeaderMap,
+    obj: &Map<String, Value>,
+    model: &str,
+    key: &str,
+    real_model: &str,
+    stream: bool,
+    wire: Wire,
+    mut mask_map: Option<MaskMap>,
+) -> Option<Response> {
+    if !gate.scoped_models.is_empty()
+        && !gate.scoped_models.iter().any(|p| gw_core::model::glob_match(p, model))
+    {
+        return Some(wire_error(
+            wire,
+            StatusCode::FORBIDDEN,
+            "model_not_allowed",
+            format!("当前子密钥未授权访问模型 {model}"),
+        ));
+    }
+    let policy = if ctx.routing_policy.has_custom() {
+        Some(ctx.routing_policy.get())
+    } else {
+        None
+    };
+    let use_pseudo_stream = stream && policy.as_ref().is_some_and(|p| p.pseudo_stream);
+    let upstream_stream = if use_pseudo_stream { false } else { stream };
+    let account = key.rsplit('|').next().unwrap_or(key).to_string();
+    let client_key_label = gate.scoped_id.clone().unwrap_or_else(|| "root".into());
+    let t0 = Instant::now();
+
+    let mut clean_body = Value::Object(obj.clone());
+    if let Some(m) = clean_body.as_object_mut() {
+        m.insert("model".into(), json!(real_model));
+    }
+    let anth = build_anthropic_body(&clean_body, real_model, upstream_stream);
+
+    if !upstream_stream {
+        let ph = ctx.provider_host.clone();
+        let k = key.to_string();
+        let rm = real_model.to_string();
+        let body = anth.clone();
+        let res = match tokio::task::spawn_blocking(move || ph.request_json(&k, &rm, body)).await {
+            Ok(r) => r,
+            Err(e) => Err(format!("provider 任务失败: {e}")),
+        };
+        let (status, text) = match res {
+            Ok(v) => v,
+            Err(e) => {
+                let ms = t0.elapsed().as_millis() as u64;
+                provider_record_fail(ctx, key, &account, model, real_model, stream, wire, 502, &e, &client_key_label, ms);
+                return Some(wire_error(wire, StatusCode::BAD_GATEWAY, "provider_error", e));
+            }
+        };
+        if !(200..300).contains(&status) {
+            let detail = format!(
+                "provider {account} HTTP {status}: {}",
+                text.chars().take(300).collect::<String>()
+            );
+            let ms = t0.elapsed().as_millis() as u64;
+            provider_record_fail(ctx, key, &account, model, real_model, stream, wire, status, &detail, &client_key_label, ms);
+            return Some(wire_error(
+                wire,
+                StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+                "provider_error",
+                detail,
+            ));
+        }
+        let v: Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(e) => {
+                let detail = format!("provider {account} 响应不是合法 JSON: {e}");
+                let ms = t0.elapsed().as_millis() as u64;
+                provider_record_fail(ctx, key, &account, model, real_model, stream, wire, 502, &detail, &client_key_label, ms);
+                return Some(wire_error(wire, StatusCode::BAD_GATEWAY, "provider_error", detail));
+            }
+        };
+        let content_text = v
+            .get("content")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|b| b.get("text").and_then(Value::as_str))
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        let pt = v.pointer("/usage/input_tokens").and_then(Value::as_u64).unwrap_or(0);
+        let ct = v.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0);
+        let cached_t = v
+            .pointer("/usage/cache_read_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let finish = match v.get("stop_reason").and_then(Value::as_str) {
+            Some("max_tokens") => "length",
+            _ => "stop",
+        };
+        let mut chat_val = json!({
+            "id": v.get("id").cloned().unwrap_or_else(|| json!(format!("chatcmpl-{account}"))),
+            "object": "chat.completion",
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": content_text},
+                "finish_reason": finish,
+            }],
+            "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct},
+        });
+        let ms = t0.elapsed().as_millis() as u64;
+        ctx.state.req_ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ctx.state.bump_series(true);
+        crate::callhist::push(
+            ctx,
+            gw_runtime::state::CallRecord {
+                ts: gw_runtime::state::now_millis(),
+                gid: key.to_string(),
+                model: model.to_string(),
+                account: account.clone(),
+                stream,
+                ms,
+                ok: true,
+                note: if use_pseudo_stream { "provider(pseudo)".into() } else { "provider".into() },
+                protocol: wire.as_str().into(),
+                req_model: model.to_string(),
+                real_model: real_model.to_string(),
+                status: 200,
+                ttft_ms: ms,
+                prompt_tokens: pt,
+                completion_tokens: ct,
+                cached_tokens: cached_t,
+                client_key: client_key_label.clone(),
+                proxy: "direct".into(),
+                attempt: 1,
+                ..Default::default()
+            },
+        );
+        ctx.ledger.record(crate::ledger::UsageEntry {
+            ts: 0,
+            provider: key.to_string(),
+            account: account.clone(),
+            model: model.to_string(),
+            protocol: wire.as_str().into(),
+            prompt_tokens: pt,
+            completion_tokens: ct,
+            cached_tokens: cached_t,
+            ttft_ms: ms,
+            total_ms: ms,
+            ok: true,
+            cost_usd: 0.0,
+            extra: Some(serde_json::json!({
+                "req_model": model,
+                "real_model": real_model,
+                "client_key": client_key_label,
+                "attempt": 1,
+                "stream": use_pseudo_stream,
+                "source": "provider_plugin",
+            })),
+        });
+        if let Some(m) = mask_map.as_ref() {
+            m.unmask_value(&mut chat_val);
+        }
+        if use_pseudo_stream {
+            let s = json_to_openai_sse_stream(&chat_val, model);
+            let body = if let Some((enc, rem_mask)) = make_encoder(wire, model, mask_map.take()) {
+                Body::from_stream(wrap_encoded_stream_detached(Bytes::new(), s, enc, rem_mask))
+            } else {
+                Body::from_stream(s.map(|r| r.map_err(std::io::Error::other)))
+            };
+            return Some(
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "text/event-stream")
+                    .header("cache-control", "no-cache")
+                    .header("x-gateway-group", account.as_str())
+                    .header("x-gateway-account", account.as_str())
+                    .header("x-gateway-pseudo-stream", "1")
+                    .body(body)
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+            );
+        }
+        let encoded = encode_nonstream_response(wire, &chat_val, model);
+        return Some(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .header("x-gateway-group", account.as_str())
+                .header("x-gateway-account", account.as_str())
+                .body(Body::from(encoded.to_string()))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        );
+    }
+
+    let ph = ctx.provider_host.clone();
+    let k = key.to_string();
+    let rm = real_model.to_string();
+    let body = anth;
+    let res = match tokio::task::spawn_blocking(move || {
+        ph.request_stream(&k, &rm, body, std::time::Duration::from_secs(300))
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => Err(format!("provider 任务失败: {e}")),
+    };
+    let (_status, bs) = match res {
+        Ok(v) => v,
+        Err(e) => {
+            let ms = t0.elapsed().as_millis() as u64;
+            provider_record_fail(ctx, key, &account, model, real_model, stream, wire, 502, &e, &client_key_label, ms);
+            return Some(wire_error(wire, StatusCode::BAD_GATEWAY, "provider_error", e));
+        }
+    };
+    let model_s = model.to_string();
+    let s = transform_sse_parts(bs, move |block| translate_claude_sse_block(block, &model_s));
+    let ms = t0.elapsed().as_millis() as u64;
+    ctx.state.req_ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ctx.state.bump_series(true);
+    crate::callhist::push(
+        ctx,
+        gw_runtime::state::CallRecord {
+            ts: gw_runtime::state::now_millis(),
+            gid: key.to_string(),
+            model: model.to_string(),
+            account: account.clone(),
+            stream: true,
+            ms,
+            ok: true,
+            note: "provider".into(),
+            protocol: wire.as_str().into(),
+            req_model: model.to_string(),
+            real_model: real_model.to_string(),
+            status: 200,
+            ttft_ms: ms,
+            client_key: client_key_label.clone(),
+            proxy: "direct".into(),
+            attempt: 1,
+            ..Default::default()
+        },
+    );
+    ctx.ledger.record(crate::ledger::UsageEntry {
+        ts: 0,
+        provider: key.to_string(),
+        account: account.clone(),
+        model: model.to_string(),
+        protocol: wire.as_str().into(),
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        cached_tokens: 0,
+        ttft_ms: ms,
+        total_ms: ms,
+        ok: true,
+        cost_usd: 0.0,
+        extra: Some(serde_json::json!({
+            "req_model": model,
+            "real_model": real_model,
+            "client_key": client_key_label,
+            "attempt": 1,
+            "stream": true,
+            "source": "provider_plugin",
+        })),
+    });
+    let body = if let Some((enc, rem_mask)) = make_encoder(wire, model, mask_map.take()) {
+        Body::from_stream(wrap_encoded_stream_detached(Bytes::new(), s, enc, rem_mask))
+    } else {
+        Body::from_stream(s.map(|r| r.map_err(std::io::Error::other)))
+    };
+    Some(
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/event-stream")
+            .header("cache-control", "no-cache")
+            .header("x-accel-buffering", "no")
+            .header("x-gateway-group", account.as_str())
+            .header("x-gateway-account", account.as_str())
+            .body(body)
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+    )
+}
+
 async fn call_claude(
     client: &reqwest::Client,
     url: &str,
