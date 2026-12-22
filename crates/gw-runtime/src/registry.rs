@@ -1087,18 +1087,44 @@ pub fn stash_corrupt(path: &Path, raw: &[u8]) -> Option<PathBuf> {
 }
 
 /// 原子写：先写临时文件再 rename，避免 Python 侧读到半截 JSON。
+///
+/// Windows 上 `std::fs::rename` 走 `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`，
+/// 目标是已存在文件也能直接替换；只有目标正被别的进程占用（Python 签到轮
+/// 恰好在读 `checkin_state.json`、杀软扫描等）才会失败。以前失败就立刻
+/// `remove_file(path)` 再 rename —— 那一瞬间文件不存在，并发读会看到「没有
+/// 状态」；现在改为短暂重试，实在替换不了才退回先删后改名。
 pub fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension(format!(
         "tmp{}",
         std::process::id()
     ));
     std::fs::write(&tmp, data)?;
-    // Windows 上 rename 到已存在文件需要先删；用 replace 语义
+    let mut last_err = match std::fs::rename(&tmp, path) {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    // 目标被占用的典型窗口是毫秒级（并发读/替换），指数退避重试几次。
+    for delay_ms in [10u64, 20, 40, 80, 160, 320] {
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = e,
+        }
+    }
+    // 兜底：保留旧行为（先删再改名），让调用方拿到真正的错误信息。
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
     match std::fs::rename(&tmp, path) {
         Ok(()) => Ok(()),
-        Err(_) => {
-            let _ = std::fs::remove_file(path);
-            std::fs::rename(&tmp, path)
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(if e.kind() == std::io::ErrorKind::NotFound { last_err } else { e })
         }
     }
 }

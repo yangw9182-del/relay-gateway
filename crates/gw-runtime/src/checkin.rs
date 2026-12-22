@@ -459,6 +459,20 @@ pub struct StateStore {
     pub degraded: AtomicU64,
     /// 概览统计缓存：`(缓存时刻, 汇总)`。2.8 万站每次 5 秒轮询都重算太浪费。
     summary: Mutex<Option<(u64, TodaySummary)>>,
+    /// 上次读/写磁盘时文件的 `(mtime_nanos, len)`。Python 签到轮在另一个进程里
+    /// 不断写同一个文件，靠它判断内存快照是否过期。
+    stamp: Mutex<Option<(u64, u64)>>,
+}
+
+/// 文件戳：`(mtime 纳秒, 字节数)`；文件不存在/取不到时间 → `None`。
+fn disk_stamp(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mt = meta.modified().ok()?;
+    let ns = mt
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    Some((ns, meta.len()))
 }
 
 /// 今日签到汇总，供概览卡片使用。
@@ -489,16 +503,65 @@ impl StateStore {
             }
             Err(_) => CheckinState::default(),
         };
+        let stamp = disk_stamp(&path);
         Self {
             path,
             state: Mutex::new(Arc::new(state)),
             degraded: AtomicU64::new(0),
             summary: Mutex::new(None),
+            stamp: Mutex::new(stamp),
+        }
+    }
+
+    /// 文件被外部（Python `_checkin_round.py`）改写后按 `(mtime, len)` 重新载入。
+    ///
+    /// 历史事故：`StateStore` 只在网关启动时读一次 `checkin_state.json`，于是
+    /// `/api/checkin/status` 永远停在开机快照（实测 01:17 开机后盘上已跑到
+    /// 2036 站/1346 成功，接口仍报 1807/1311），而且任何一次 Rust 侧 `apply()`
+    /// 都会把这棵旧树整份写回，覆盖 Python 刚写进去的进度 —— 12-21 的
+    /// `checkin_state.json.corrupt.*` 零字节文件就是两个写者互相踩的痕迹。
+    ///
+    /// 解析/读取失败时保留内存副本，只推进文件戳等下次变更再试。
+    pub fn maybe_reload(&self) -> bool {
+        let cur = disk_stamp(&self.path);
+        if *self.stamp.lock() == cur {
+            return false;
+        }
+        let Some(_) = cur else {
+            // 文件暂时被挪走/不存在：保留内存副本，等它重新出现必然 stamp 不等
+            *self.stamp.lock() = None;
+            return false;
+        };
+        let reloaded = match std::fs::read(&self.path) {
+            Ok(raw) => {
+                let raw = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+                match serde_json::from_slice::<CheckinState>(raw) {
+                    Ok(st) => Some(st),
+                    Err(e) => {
+                        tracing::warn!(error = %e, path = %self.path.display(), "签到状态外部更新解析失败，保留内存副本");
+                        None
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, path = %self.path.display(), "签到状态外部更新读取失败，保留内存副本");
+                None
+            }
+        };
+        *self.stamp.lock() = cur;
+        match reloaded {
+            Some(st) => {
+                *self.state.lock() = Arc::new(st);
+                self.invalidate_summary();
+                true
+            }
+            None => false,
         }
     }
 
     /// 今日汇总（带 5 秒缓存）。
     pub fn summary(&self) -> TodaySummary {
+        self.maybe_reload();
         let now = now_secs();
         {
             let g = self.summary.lock();
@@ -536,11 +599,13 @@ impl StateStore {
     }
 
     pub fn get(&self, name: &str) -> Option<SiteState> {
+        self.maybe_reload();
         self.state.lock().sites.get(name).cloned()
     }
 
     /// 站点总数（有内容的 + 空壳），与 Python 的 `len(_state["sites"])` 同义。
     pub fn count(&self) -> usize {
+        self.maybe_reload();
         self.state.lock().total()
     }
 
@@ -549,6 +614,7 @@ impl StateStore {
     /// 调用方拿到 `Arc` 后可以在锁外慢慢遍历（2.8 万站的页面扫描、逐站
     /// `should_skip` 判定），不会再阻塞 `apply()` 的写锁，也不会复制 Value 树。
     pub fn snapshot(&self) -> Arc<CheckinState> {
+        self.maybe_reload();
         self.state.lock().clone()
     }
 
@@ -564,6 +630,21 @@ impl StateStore {
     /// `last_run` 是 `"%Y-%m-%d %H:%M:%S"` 字符串、`msg` 而不是 `message`、
     /// `day` 是 `"%Y-%m-%d"`、失败要写 `fail_n/fail_day/cred_n/cred_day/cooldown_until`。
     pub fn apply(&self, results: &[(String, CheckinResult)]) -> anyhow::Result<()> {
+        // 先吸收外部（Python 轮）刚落盘的进度再叠加本次结果，绝不能拿开机时的
+        // 旧快照整份写回把 2000+ 站进度抹掉。
+        self.maybe_reload();
+        self.apply_in_memory(results);
+        // 写前再核对一次：若外部刚好在我们改内存期间落盘，重载磁盘版本并重放
+        // 本次结果，避免把外部刚写的进度盖回去。
+        if self.maybe_reload() {
+            self.apply_in_memory(results);
+        }
+        self.persist()
+    }
+
+    /// 把一批结果叠加到内存快照（不碰磁盘、不重载）。字段口径必须与 Python
+    /// `relay_checkin.py::_apply_result` 一致。
+    fn apply_in_memory(&self, results: &[(String, CheckinResult)]) {
         {
             let mut guard = self.state.lock();
             // 写时复制：没有读者持有快照时原地改，有读者（面板正在遍历）时
@@ -631,15 +712,20 @@ impl StateStore {
             }
         }
         self.invalidate_summary();
-        self.save()
     }
 
     /// 是否应在自动轮里跳过该站（内部拿一次锁）。
     pub fn should_skip(&self, name: &str, now: u64, today: &str) -> bool {
+        self.maybe_reload();
         should_skip_site(&self.state.lock(), name, now, today)
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
+        self.persist()
+    }
+
+    /// 落盘当前快照：带骤减护栏，写成功后更新文件戳。
+    fn persist(&self) -> anyhow::Result<()> {
         let snapshot = self.snapshot();
         let new_count = snapshot.total();
         // 护栏：旧文件很大而新状态骤减 → 拒绝写（宁可不写，也不能把历史战绩抹掉）
@@ -680,6 +766,7 @@ impl StateStore {
         }
         let text = serde_json::to_vec_pretty(&*snapshot)?;
         crate::registry::atomic_write(&self.path, &text)?;
+        *self.stamp.lock() = disk_stamp(&self.path);
         Ok(())
     }
 }
@@ -2224,6 +2311,47 @@ mod tests {
         assert!(!r4.ok);
         assert_eq!(r4.message, "该站账号或密码为空");
         assert!(r0.ms <= r4.ms);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn statestore_reloads_external_writes_and_keeps_them_on_apply() {
+        let dir = ck_tmp("reload");
+        let p = dir.join("state.json");
+        let mut s0 = CheckinState::default();
+        s0.sites.insert(
+            "a".into(),
+            SiteState { ok: true, day: Text(Some(today_str())), ..SiteState::default() },
+        );
+        std::fs::write(&p, serde_json::to_vec(&s0).unwrap()).unwrap();
+        let store = StateStore::open(&p);
+        assert_eq!(store.count(), 1);
+        assert_eq!(store.summary().ok_today, 1);
+
+        // 模拟 Python 签到轮在另一个进程里写盘：新增 b（今日成功）与 c
+        let mut s1 = s0.clone();
+        s1.sites.insert(
+            "b".into(),
+            SiteState { ok: true, day: Text(Some(today_str())), ..SiteState::default() },
+        );
+        s1.sites.insert("c".into(), SiteState { ok: false, msg: "Too Many Requests".into(), ..SiteState::default() });
+        std::fs::write(&p, serde_json::to_vec(&s1).unwrap()).unwrap();
+        // 文件戳精度足够的文件系统上 mtime/len 都会变；len 变了一定能触发
+        assert!(store.maybe_reload(), "外部写入必须被重新载入");
+        assert_eq!(store.count(), 3);
+        assert_eq!(store.summary().ok_today, 2);
+        assert!(store.get("b").is_some());
+
+        // Rust 侧再 apply 一个新结果：写回后不能丢掉外部写入的 b/c
+        let res = vec![ck_res("d", true, "签到成功，入账+1", 5)];
+        store.apply(&res).unwrap();
+        let on_disk: CheckinState = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        assert_eq!(on_disk.total(), 4);
+        assert!(on_disk.sites.contains_key("a"));
+        assert!(on_disk.sites.contains_key("b"));
+        assert!(on_disk.sites.contains_key("c"));
+        assert!(on_disk.sites.contains_key("d"));
+        assert!(!store.maybe_reload(), "自己刚写完不应误判为外部更新");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

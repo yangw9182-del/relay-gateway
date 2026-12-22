@@ -60480,6 +60480,38 @@ v0.2.347.1 实测 `trae/deepseek-v4-flash` 流式（`stream:true`）在 0.16–0
   - `wb/deepseek-v4.1-flash` 非流式 200 `PONG`（1.73s）。
   - `/api/subs`：any_enabled=true，total_accounts=8，active_pools=4；`verify_0331.py` 全过（中间件/工具/页面/虚拟桥/越权 404/选项接口/日志）。日志仅有例行订阅刷新（Trae/WorkBuddy token 续期）与代理复测，无 ERROR/panic。
 
+### 4.454 v0.2.351：修复 `/api/checkin/status` 冻结在开机快照（StateStore 不重载外部写入）
+
+#### 4.454.1 背景
+
+用户问「还有签到都正常吗」。2026-12-23 凌晨排查：
+
+- **站点签到本身在正常跑**：`_checkin_round.py`（pid 17512，00:02 启动，`checkin_busy.lock`=17512）调用 `relay_checkin.run_all`；`checkin_config.json` 里 28,809 站，活跃（`checkin_enabled!=false` 且非 `gateway_skip`）**7,267 站**；按 260 站/片、24 并发、分片预算 12,000s 持续跑，盘上 `checkin_state.json` 持续前进（01:34 ran 2036/ok 1346 → 02:00 ran 2281/ok 1357/fail 924）。失败大多是瞬时类（429/Too Many、TLS/断连、网络不可达），30 分钟冷却后重试；`/api/checkin/manual` 4 个站点需要真人过码。
+- **订阅池签到未启用**：`/api/checkin/random` → `enabled:false`，无当日记录（WorkBuddy/Trae/Qoder 8 账号仅在 `plans` 里有时间点）。
+- **发现的 bug**：Rust 网关 `/api/checkin/status` 永远返回网关启动（01:17:49）时的快照——`ok_today=1311, ran_today=1807` 反复不变，而盘上已到 2036/1346。原因：
+  1. `crates/gw-runtime/src/checkin.rs::StateStore` 只在 `open()` 读一次 `checkin_state.json`，之后没有任何 mtime 重载；Python 签到轮是另一个进程，每 10 站 `_save_state()` 写盘，Rust 完全看不见；
+  2. 更危险的是 Rust 侧 `apply()` 会把这棵**开机旧树**整份 `save()` 写回，覆盖 Python 刚写入的进度；谁在网关里点一次「立即签到」就会丢掉当天已跑的所有站点；
+  3. 两个写者的原子替换竞态：`relay_checkin._save_state` 写 `.tmp` 后 `os.replace`；Rust `registry::atomic_write` 在 Windows 上 `rename` 到已存在目标失败时**先 `remove_file` 再 rename**，留下文件不存在的窗口，并发读可能看到「没有状态」——历史 `checkin_state.json.corrupt.*`（11-24、12-21 多份 0 字节/重复副本）就是这类互相踩踏的痕迹。
+
+#### 4.454.2 改动清单
+
+| 文件 | 类型 | 说明 |
+|---|---|---|
+| `crates/gw-runtime/src/checkin.rs` | 修改 | `StateStore` 新增 `stamp: Mutex<Option<(u64,u64)>>`（磁盘 `(mtime_ns, len)`）与 `disk_stamp()`；新增 `maybe_reload()`：文件戳变化即重读并按 `(mtime, len)` 判定，解析/读取失败保留内存副本只推进戳；`summary()`/`get()`/`count()`/`snapshot()`/`all()`/`should_skip()` 读前调用 `maybe_reload()`。`apply()` 拆为 `maybe_reload()` → `apply_in_memory()` → 写前再 `maybe_reload()`（若外部刚写盘则重载后重放本轮结果）→ `persist()`；`save()` 保留为 `persist()` 别名，`persist()` 写成功后刷新文件戳。新增单测 `statestore_reloads_external_writes_and_keeps_them_on_apply`（模拟外部写入新增站点 → 可见 → Rust apply 后盘上同时保留外部站与新站 → 自己写完不误判外部更新）。 |
+| `crates/gw-runtime/src/registry.rs` | 修改 | `atomic_write`：rename 失败不再立即删目标，先按 10/20/40/80/160/320ms 退避重试 6 次（Windows `std::fs::rename` 本身即 `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`，只有目标恰好被并发读占用时失败），仍失败才退回「先删再 rename」，且失败时清理 `.tmp` 并返回真实错误。全仓库共享的原子写都受益。 |
+| `Cargo.toml` / `Cargo.lock` / `desktop/package.json` / `desktop/package-lock.json` / `crates/gw-desktop/tauri.conf.json` | 版本 | 0.2.350 → 0.2.351 |
+
+#### 4.454.3 关键设计
+
+- `StateStore::snapshot()` 的写时复制（`Arc`）语义保持不变；重载只换 `Arc` 指针并清汇总缓存，面板持有旧快照时遍历不受影响。
+- 用 `(mtime_ns, len)` 而非单 mtime：同一秒内两次写（Python 每 10 站落盘一次）在 mtime 分辨率粗的文件系统上数量变化也能触发；写完由 Rust 自己记下新的 `disk_stamp`，因此不会把自己刚写的文件当成外部更新来回重载。
+- `apply()` 的「写前再核一次」把竞态窗口压到一次 `persist()` 的耗时；真正的并发写入在两个进程间仍无文件锁，但即便撞上也是外部进度被本次结果覆盖（下次 `maybe_reload` 重新对齐），不会再出现「旧树覆盖新树」。
+- 不改变任何字段口径（`apply_in_memory` 是原 `apply` 的逐字搬移），Python/Rust 两边交替写同一个 `checkin_state.json` 时统计一致。
+
+#### 4.454.4 发布与验收
+
+（待回填）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
