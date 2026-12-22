@@ -60470,7 +60470,15 @@ v0.2.347.1 实测 `trae/deepseek-v4-flash` 流式（`stream:true`）在 0.16–0
 
 #### 4.453.4 发布与验收
 
-（待回填）
+- 主线 commit `9182ce18b7df038953b23891a45e99b116f57d9d`，tag `v0.2.349` / `v0.2.350`（tag 对象 `ec85144c…` / `bc5edd36…`），CI run `51109232204`（v0.2.349）、`51114317561`（v0.2.350）均全绿；Release v0.2.350 产物 Setup `14,423,472 B`、zip `33,720,777 B`。
+- 本地测试：`cargo test -p gw-runtime --offline` 238 通过；`cargo test -p gw-api --offline` 102 通过（v0.2.349 为 101 + v0.2.350 新增 `trae_refusal_covers_403_u002_and_429`）。
+- `dl_0350.ps1` 直连 github.com 超时，改由 `dl_asset.py`（REST + DoH `--resolve` 绕黑洞）下载，`install_0350.ps1` 静默覆盖安装：旧进程 pid 14700（子进程 11900/19204）已停，新进程 pid 12312，WS ~117.8 MB，`/api/health` → `version=0.2.350`。
+- 线上验收（127.0.0.1:8790）：
+  - `trae/deepseek-v4.1-flash`：非流式 200 `PONG`（1.32s，走 agent-v3）；流式 200 SSE（1.15s，events=4，`[DONE]`，text=`PONG`）——v0.2.349 时该模型流式曾因上游 **403 + `access_rejected [U002]`**（正文 4011）直接 403，v0.2.350 归一为限流后成功回退 v3。
+  - `trae/deepseek-v4-flash`：非流式 200 `PONG`（2.19s，含 reasoning_content）；流式 200 SSE（1.76s，events=5，`[DONE]`）。
+  - `qoder/DeepSeek-Flash` 非流式 → 429 `Qoder 上游资源排队/限流 (RESOURCE_LIMIT / code 10605)`，行为不变。
+  - `wb/deepseek-v4.1-flash` 非流式 200 `PONG`（1.73s）。
+  - `/api/subs`：any_enabled=true，total_accounts=8，active_pools=4；`verify_0331.py` 全过（中间件/工具/页面/虚拟桥/越权 404/选项接口/日志）。日志仅有例行订阅刷新（Trae/WorkBuddy token 续期）与代理复测，无 ERROR/panic。
 
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
