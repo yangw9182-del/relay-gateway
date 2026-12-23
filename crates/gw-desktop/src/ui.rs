@@ -4659,12 +4659,21 @@ impl NativeApp {
                             .inner_margin(Margin::same(10))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.label(
-                                    RichText::new(format!("编辑 {} 的 JSON 选项", jstr(p, "name")))
-                                        .size(12.0)
-                                        .strong()
-                                        .color(col.ink),
-                                );
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let (tr, _) = ui.allocate_exact_size(Vec2::new(3.0, 11.0), Sense::hover());
+                                    ui.painter().rect_filled(tr, CornerRadius::same(1), col.accent);
+                                    ui.label(RichText::new(format!("编辑 {} 的 JSON 选项", jstr(p, "name"))).size(12.0).strong().color(col.ink));
+                                    pill(ui, col, "options", col.info());
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if btn_ghost(ui, col, "格式化 JSON").clicked() {
+                                            let raw = if opt_text.trim().is_empty() { "{}" } else { opt_text.trim() };
+                                            if let Ok(v) = serde_json::from_str::<Value>(raw) {
+                                                opt_text = serde_json::to_string_pretty(&v).unwrap_or_else(|_| opt_text.clone());
+                                            }
+                                        }
+                                    });
+                                });
                                 if kind == "provider" {
                                     ui.label(
                                         RichText::new("provider 插件选项随插件加载：例如 zcode 的 free_first 控制是否优先使用免费额度（true = 优先免费额度）")
@@ -4694,7 +4703,21 @@ impl NativeApp {
                                 ui.add_space(4.0);
                                 text_area(ui, col, &mut opt_text, "{}", 6, true, 11.5, true);
                                 if let Some(e) = &opt_err {
-                                    ui.label(RichText::new(e).size(11.4).color(col.bad()));
+                                    egui::Frame::new()
+                                        .fill(pt::a(col.bad(), 0.10))
+                                        .stroke(Stroke::new(1.0, pt::a(col.bad(), 0.38)))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .inner_margin(Margin::symmetric(9, 5))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                let (ir, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                                                ui.painter().circle_filled(ir.center(), 7.0, pt::a(col.bad(), 0.18));
+                                                ui.painter().text(ir.center(), Align2::CENTER_CENTER, "!", FontId::proportional(10.0), col.bad());
+                                                ui.label(RichText::new(e).size(11.4).color(col.bad()));
+                                            });
+                                        });
                                 }
                                 ui.horizontal(|ui| {
                                     if btn_primary(ui, col, "保存选项").clicked() {
@@ -4705,7 +4728,9 @@ impl NativeApp {
                                     }
                                     let defs = p.get("default_options").cloned().unwrap_or(Value::Null);
                                     if defs.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
-                                        ui.label(RichText::new(format!("默认选项 {}", defs)).size(10.8).color(col.muted));
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui.label(RichText::new(format!("默认选项 {}", defs)).size(10.8).color(pt::a(col.muted, 0.92)).monospace());
+                                        });
                                     }
                                 });
                             });
