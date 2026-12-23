@@ -130,10 +130,10 @@ pub(super) fn donut(p: &Painter, center: Pos2, radius: f32, sw: f32, segs: &[(f6
         }
     }
     if !center_main.is_empty() {
-        p.text(Pos2::new(center.x, center.y - 3.0), Align2::CENTER_CENTER, center_main, pt::bold_font(15.0), col.ink);
+        p.text(Pos2::new(center.x, center.y - 4.0), Align2::CENTER_CENTER, center_main, pt::bold_font(16.5), col.ink);
     }
     if !center_sub.is_empty() {
-        p.text(Pos2::new(center.x, center.y + 12.0), Align2::CENTER_CENTER, center_sub, pt::ui_font(9.5), col.muted);
+        p.text(Pos2::new(center.x, center.y + 13.0), Align2::CENTER_CENTER, center_sub, pt::ui_font(9.8), col.muted);
     }
 }
 
@@ -204,6 +204,31 @@ pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
     pt::shadow(p, c, 12, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, 16));
     pt::boxed(p, c, 12, col.surface, Stroke::new(1.0, pt::a(col.border, if dark { 0.9 } else { 0.85 })));
     pt::tm(p, label, c.center().x, c.center().y, 11.5, false, muted);
+}
+
+/// 富空态（v0.2.363）：淡虚线底 + 强调色图标圆盘 + 标题 + 说明。
+pub(super) fn empty_state_rich(p: &Painter, rect: Rect, col: &Colors, icon: crate::paint::Icon, title: &str, sub: &str) {
+    let muted = col.muted;
+    let dark = col.dark;
+    if rect.height() > 70.0 && rect.width() > 80.0 {
+        for k in 0..3 {
+            let gy = rect.min.y + 14.0 + (rect.height() - 28.0) * k as f32 / 2.0;
+            let shapes = egui::Shape::dashed_line(&[Pos2::new(rect.min.x + 4.0, gy), Pos2::new(rect.max.x - 4.0, gy)], Stroke::new(1.0, pt::a(muted, 0.18)), 4.0, 4.0);
+            p.extend(shapes);
+        }
+    }
+    let cx = rect.center().x;
+    let sub_h = if sub.is_empty() { 0.0 } else { 20.0 };
+    let tot_h = 44.0 + 10.0 + 18.0 + sub_h;
+    let top = (rect.center().y - tot_h * 0.5).max(rect.min.y + 4.0);
+    let c = Pos2::new(cx, top + 22.0);
+    p.circle_filled(c, 22.0, pt::a(col.accent, if dark { 0.11 } else { 0.07 }));
+    p.circle_stroke(c, 22.0, Stroke::new(1.0, pt::a(col.accent, if dark { 0.28 } else { 0.18 })));
+    pt::icon(p, Rect::from_center_size(c, Vec2::splat(18.0)), icon, col.accent, 1.5);
+    pt::tm(p, title, cx, top + 44.0 + 10.0, 13.0, true, col.ink);
+    if !sub.is_empty() {
+        pt::tm(p, sub, cx, top + 44.0 + 10.0 + 18.0, 11.0, false, muted);
+    }
 }
 
 /// 小胶囊（数值徽标），返回宽度。

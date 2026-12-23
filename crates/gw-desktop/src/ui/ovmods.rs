@@ -160,17 +160,18 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     let chips_total = l1w + 8.0 + ep_w + gap_chips + l2w + 8.0 + key_w;
     let chip_rows = if chips_total > left_max - lx { 2usize } else { 1usize };
     let chips_h = if chip_rows == 1 { 22.0 } else { 22.0 + 8.0 + 22.0 };
-    let block_h = 26.0 + 6.0 + pill_h + 6.0 + chips_h;
+    let block_h = 42.0 + 6.0 + pill_h + 6.0 + chips_h;
     let btn_area = if compact { 30.0 + 14.0 } else { 0.0 };
     let top = ct + ((bot - btn_area - ct - block_h) * 0.5).max(0.0);
 
-    // 标题
-    let ty = top + 13.0;
+    // 标题（v0.2.363：上方加一行等宽眉题，标题/状态区层次更清晰）
+    let ty = top + 29.0;
+    pt::tmono_l(p, "LOCAL GATEWAY · CONTROL", lx, top + 7.0, 9.5, pt::a(muted, 0.85));
     p.rect_filled(Rect::from_min_size(Pos2::new(lx, ty - 10.0), Vec2::new(3.0, 20.0)), CornerRadius::same(2), col.accent);
     pt::tl(p, "控制总览", lx + 11.0, ty, 20.0, true, col.ink);
 
     // 状态胶囊行
-    let py = top + 26.0 + 6.0;
+    let py = top + 42.0 + 6.0;
     let mut x = lx;
     {
         let pr = Rect::from_min_size(Pos2::new(x, py), Vec2::new(st_w, pill_h));
@@ -206,12 +207,13 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     pt::boxed(p, cp, 11, chip_bg, Stroke::new(1.0, chip_bd));
     let ep_show = fit_text(p, &ep, ep_w - 40.0, &mf);
     p.text(Pos2::new(cp.min.x + 13.0, cy), Align2::LEFT_CENTER, &ep_show, mf.clone(), chip_fg);
-    pt::icon(p, Rect::from_center_size(Pos2::new(cp.max.x - 16.0, cy), Vec2::splat(12.0)), Icon::Copy, muted, 1.25);
     let resp = ui.interact(cp, egui::Id::new(("ovm", key, "ep")), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        p.rect_filled(cp, CornerRadius::same(11), col.accent_soft(if dark { 26 } else { 16 }));
         p.rect(cp, CornerRadius::same(11), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, 0.55)), StrokeKind::Inside);
     }
+    pt::icon(p, Rect::from_center_size(Pos2::new(cp.max.x - 16.0, cy), Vec2::splat(12.0)), Icon::Copy, if resp.hovered() { col.accent } else { muted }, 1.25);
     if resp.clicked() {
         out.copy = Some(ep.clone());
         out.toast = Some(format!("已复制接入地址 {ep}"));
@@ -224,14 +226,15 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
     pt::tl(p, lab2, k_lab_x, k_cy, 12.0, false, muted);
     let kr = Rect::from_min_size(Pos2::new(k_chip_x, k_cy - 11.0), Vec2::new(key_w, 22.0));
     pt::boxed(p, kr, 11, chip_bg, Stroke::new(1.0, chip_bd));
-    pt::icon(p, Rect::from_center_size(Pos2::new(kr.min.x + 17.0, k_cy), Vec2::splat(12.0)), Icon::Key, muted, 1.3);
-    let kshow = fit_text(p, &key_txt, key_w - 40.0, &kf);
-    p.text(Pos2::new(kr.min.x + 29.0, k_cy), Align2::LEFT_CENTER, &kshow, kf, chip_fg);
     let kresp = ui.interact(kr, egui::Id::new(("ovm", key, "key")), Sense::click());
     if kresp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        p.rect_filled(kr, CornerRadius::same(11), col.accent_soft(if dark { 26 } else { 16 }));
         p.rect(kr, CornerRadius::same(11), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, 0.55)), StrokeKind::Inside);
     }
+    pt::icon(p, Rect::from_center_size(Pos2::new(kr.min.x + 17.0, k_cy), Vec2::splat(12.0)), Icon::Key, if kresp.hovered() { col.accent } else { muted }, 1.3);
+    let kshow = fit_text(p, &key_txt, key_w - 40.0, &kf);
+    p.text(Pos2::new(kr.min.x + 29.0, k_cy), Align2::LEFT_CENTER, &kshow, kf, chip_fg);
     if kresp.clicked() {
         if raw_key.is_empty() {
             out.toast = Some("当前未设置入口密钥（免 Bearer 直连）".into());
@@ -262,6 +265,9 @@ fn hero(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut Ov
         btn_rects[1] = Rect::from_min_size(Pos2::new(bx1 + bw + gap, p_top), Vec2::new(bw, btn_h));
         btn_rects[2] = Rect::from_min_size(Pos2::new(bx1, p_top + btn_h + gap), Vec2::new(bw, btn_h));
         btn_rects[3] = Rect::from_min_size(Pos2::new(bx1 + bw + gap, p_top + btn_h + gap), Vec2::new(bw, btn_h));
+    }
+    if !compact {
+        p.vline(bx1 - 10.0, egui::Rangef::new(ct + 8.0, bot - 8.0), Stroke::new(1.0, pt::a(col.border, 0.55)));
     }
     for (i, (label, icon, tone, primary)) in actions.iter().enumerate() {
         let br = btn_rects[i];
@@ -372,11 +378,11 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
         // 左侧细色条（语义色仅此一处点缀）
         p.rect_filled(Rect::from_min_size(Pos2::new(draw.min.x + 15.0, draw.min.y + 13.0), Vec2::new(3.0, 10.0)), CornerRadius::same(1), tone.c500());
         pt::tl(p, label, draw.min.x + 24.0, draw.min.y + 18.0, 11.5, true, col.muted);
-        // 图标胶囊：中性表面 + 语义色图标（不再给整块胶囊染色）
-        let ib = Rect::from_min_size(Pos2::new(draw.max.x - 40.0, draw.min.y + 11.0), Vec2::splat(26.0));
-        p.rect_filled(ib, CornerRadius::same(7), if dark { col.surface } else { col.elevated });
-        p.rect_stroke(ib, CornerRadius::same(7), Stroke::new(1.0, pt::a(col.border, if dark { 0.9 } else { 0.8 })), StrokeKind::Inside);
-        pt::icon(p, Rect::from_center_size(ib.center(), Vec2::splat(14.0)), *icon, if dark { tone.c500() } else { tone.c600() }, 1.5);
+        // 图标胶囊：语义色淡底 + 同色细边（v0.2.363：给卡片一点色彩锚点，不染整张卡）
+        let ib = Rect::from_min_size(Pos2::new(draw.max.x - 42.0, draw.min.y + 10.0), Vec2::splat(28.0));
+        p.rect_filled(ib, CornerRadius::same(8), pt::a(tone.c500(), if dark { 0.15 } else { 0.10 }));
+        p.rect_stroke(ib, CornerRadius::same(8), Stroke::new(1.0, pt::a(tone.c500(), if dark { 0.30 } else { 0.22 })), StrokeKind::Inside);
+        pt::icon(p, Rect::from_center_size(ib.center(), Vec2::splat(15.0)), *icon, if dark { tone.c500() } else { tone.c600() }, 1.5);
         let v = if do_count {
             ui.ctx().animate_value_with_time(id.with("num"), *val as f32, 0.6) as f64
         } else {
@@ -385,7 +391,7 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
         let vtxt = if *val >= 10000.0 || label == &"活跃站点" { fmt_compact(v) } else { group_num(v.round() as i64) };
         let tone_c = col.ink;
         let vy = draw.min.y + 49.0;
-        let vfont = pt::bold_font(if cw < 150.0 { 22.0 } else { 26.0 });
+        let vfont = pt::bold_font(if cw < 150.0 { 22.0 } else { 27.0 });
         let vw = pt::tw(p, &vtxt, &vfont);
         p.text(Pos2::new(draw.min.x + 15.0, vy), Align2::LEFT_CENTER, &vtxt, vfont, tone_c);
         if !total.is_empty() {
@@ -396,8 +402,11 @@ fn kpi(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
             }
         }
         let hf = pt::ui_font(11.0);
-        let hint_show = fit_text(p, hint, cw - 24.0, &hf);
+        let hint_show = fit_text(p, hint, cw - 40.0, &hf);
         p.text(Pos2::new(draw.min.x + 15.0, draw.max.y - 17.0), Align2::LEFT_CENTER, clean_inline(&hint_show), hf, col.muted);
+        if hov {
+            p.text(Pos2::new(draw.max.x - 14.0, draw.max.y - 17.0), Align2::RIGHT_CENTER, "→", pt::ui_font(12.0), if dark { tone.c500() } else { tone.c600() });
+        }
         if resp.clicked() {
             out.go_view = Some(*dest);
         }
@@ -467,7 +476,7 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         return;
     }
     if !has_data {
-        ch::empty_state(p, body, col, "等待第一批请求");
+        ch::empty_state_rich(p, body, col, Icon::Activity, "等待第一批请求", "发起模型调用后，这里会实时绘制吞吐曲线与成功率");
         return;
     }
     match mode {
@@ -587,6 +596,8 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
         }
         if active {
             pt::boxed(p, mr, 6, col.accent_soft(if dark { 52 } else { 34 }), Stroke::new(1.0, pt::a(col.accent, 0.55)));
+        } else if resp.hovered() {
+            pt::boxed(p, mr, 6, col.soft(60), Stroke::NONE);
         }
         p.text(mr.center(), Align2::CENTER_CENTER, *label, f, if active { col.accent } else { col.muted });
         if resp.clicked() {
@@ -640,7 +651,7 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             let cy0 = div_y + 14.0;
             let rad = ((top_h - 4.0) * 0.5 - 3.5).clamp(18.0, 34.0);
             let c = Pos2::new(body.min.x + 14.0 + rad + 3.5, body.min.y + top_h * 0.5);
-            ch::donut(p, c, rad, 7.0, &[(score, ring_col), ((100.0 - score).max(0.0), pt::a(col.muted, 0.16))], &score_txt, score_sub, col);
+            ch::donut(p, c, rad, 8.0, &[(score, ring_col), ((100.0 - score).max(0.0), pt::a(col.muted, 0.16))], &score_txt, score_sub, col);
             let lx = c.x + rad + 3.5 + 16.0;
             let mut yy = body.min.y + 12.0;
             for (k, v, tone, ink) in [
@@ -651,7 +662,8 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 if yy + 8.0 > body.max.y {
                     break;
                 }
-                p.text(Pos2::new(lx, yy), Align2::LEFT_CENTER, k, pt::ui_font(11.5), col.muted);
+                p.circle_filled(Pos2::new(lx + 3.0, yy), 2.6, tone.c500());
+                p.text(Pos2::new(lx + 12.0, yy), Align2::LEFT_CENTER, k, pt::ui_font(11.5), col.muted);
                 p.text(Pos2::new(body.max.x - 2.0, yy), Align2::RIGHT_CENTER, v, pt::ui_font(11.5), if ink { col.ink } else { tone_ink(col, tone) });
                 yy += 19.0;
             }
