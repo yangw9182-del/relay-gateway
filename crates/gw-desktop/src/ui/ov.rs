@@ -162,8 +162,14 @@ fn ov_pill(p: &Painter, ui: &mut Ui, col: &Colors, pcy: f32, right: &mut f32, id
             pt::a(col.accent, 0.55),
             col.accent,
         )
+    } else if hov {
+        (
+            pt::mix(base_fill, col.accent, if dark { 0.14 } else { 0.09 }),
+            pt::a(col.accent, 0.45),
+            col.ink,
+        )
     } else {
-        (if hov { col.hover() } else { base_fill }, pt::a(input_border, 0.95), if hov { col.ink } else { col.muted })
+        (base_fill, pt::a(input_border, 0.95), col.muted)
     };
     pt::boxed(p, r, 10, bg, Stroke::new(1.0, bd));
     let mut tx = r.min.x + 10.0;
@@ -197,8 +203,12 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
     if hov {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    pt::boxed(&p, rr, 10, if hov { col.hover() } else { base_fill }, Stroke::new(1.0, pt::a(input_border, 0.9)));
-    pt::icon(&p, Rect::from_center_size(rr.center(), Vec2::splat(15.0)), Icon::Refresh, if hov { ink } else { muted }, 1.5);
+    if hov {
+        pt::boxed(&p, rr, 10, pt::mix(base_fill, col.accent, if dark { 0.14 } else { 0.09 }), Stroke::new(1.0, pt::a(col.accent, 0.50)));
+    } else {
+        pt::boxed(&p, rr, 10, base_fill, Stroke::new(1.0, pt::a(input_border, 0.9)));
+    }
+    pt::icon(&p, Rect::from_center_size(rr.center(), Vec2::splat(15.0)), Icon::Refresh, if hov { col.accent } else { muted }, 1.5);
     if resp.clicked() {
         out.force = true;
         out.toast = Some("已刷新全部数据".into());
@@ -214,13 +224,13 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
     let locked = app.dash.locked;
     if locked {
         pt::boxed(&p, lr, 10, col.accent_soft(if dark { 52 } else { 34 }), Stroke::new(1.0, pt::a(col.accent, 0.55)));
-    } else {
-        pt::boxed(&p, lr, 10, if lhov { col.hover() } else { base_fill }, Stroke::new(1.0, pt::a(input_border, 0.95)));
-    }
-    let lic = if locked {
-        col.accent
     } else if lhov {
-        ink
+        pt::boxed(&p, lr, 10, pt::mix(base_fill, col.accent, if dark { 0.14 } else { 0.09 }), Stroke::new(1.0, pt::a(col.accent, 0.50)));
+    } else {
+        pt::boxed(&p, lr, 10, base_fill, Stroke::new(1.0, pt::a(input_border, 0.95)));
+    }
+    let lic = if locked || lhov {
+        col.accent
     } else {
         muted
     };
