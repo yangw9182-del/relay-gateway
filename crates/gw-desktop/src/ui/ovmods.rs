@@ -63,11 +63,14 @@ fn seg<'a>(ui: &mut Ui, col: &Colors, rect: Rect, labels: &[&'a str], active: us
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         let on = i == active;
+        let hov = resp.hovered();
         if on {
             pt::shadow(ui.painter(), r.shrink(2.0), 7, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, 28));
-            pt::boxed(ui.painter(), r.shrink(2.0), 7, col.surface, Stroke::new(1.0, col.border));
+            pt::boxed(ui.painter(), r.shrink(2.0), 7, col.surface, Stroke::new(1.0, pt::a(col.accent, 0.55)));
+        } else if hov {
+            pt::boxed(ui.painter(), r.shrink(2.0), 7, col.soft(if col.dark { 26 } else { 16 }), Stroke::new(1.0, pt::a(col.border, 0.75)));
         }
-        p_text(ui.painter(), l, r.center(), 11.0, on, if on { col.ink } else { col.muted });
+        p_text(ui.painter(), l, r.center(), 11.0, on || hov, if on { col.accent } else if hov { col.ink } else { col.muted });
         if resp.clicked() {
             hit = Some(i);
         }

@@ -61537,6 +61537,28 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen27.png`（`shot.py 9796 screen27.png`，1891×1010），窗口已收回托盘。
 - 本版内容：总览浮层打磨 —— `panel_frame` 新增 `[0,8]` 26 模糊投影（深色 alpha 110 / 浅色 46）；`toggle_row` 开关改为 0.14s 缓动（底色由弱化色向绿色过渡、滑块按缓动插值移动）；`fx_panel` / `mod_panel` 标题行增加 3×12 强调色竖标并把标题与副标右移 10pt。
 
+## 4.483 v0.2.380：总览模块分段控件打磨 — 悬停反馈、激活片强调描边（视觉重做第二十一批）
+
+### 4.483.1 背景
+
+- 总览页各模块顶部的分段控件（`ovmods.rs` `seg()`）仅对当前激活项绘制浮片，未激活项悬停没有任何视觉反馈，且激活片为中性描边，与全站强调色语言不统一。
+
+### 4.483.2 改动
+
+- `crates/gw-desktop/src/ui/ovmods.rs` `seg()`：
+  - 激活片描边由中性 `border` 改为强调色 0.55 透明描边，保留原有轻投影与 `surface` 填充。
+  - 未激活项悬停时绘制 `shrink(2.0)` 圆角 7 淡底片（深 26 / 浅 16 软化色）+ `border` 0.75 描边，文字转为 `ink` 并加粗，悬停光标保持手型。
+
+### 4.483.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.483.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
