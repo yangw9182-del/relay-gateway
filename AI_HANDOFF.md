@@ -60825,6 +60825,40 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 界面：`shot.py 10776 screen5.png` 截图确认——按钮 hover/active 三态、总览面板芯片/复选框/拖拽锁/命令面板选中行均跟随主题 accent、标题分隔线、细滚动条、版本号 `v0.2.357` 显示正常。
 - 共存：Python 进程（smart_gateway 1472、watchdog 14068、proxy_app 17928、codearts_bridge 6720、2716）全程存活；Rust `GW_CHECKIN_AUTO` 未设。
 
+## 4.461 自绘桌面端视觉重做第三批：表格系统打磨（表头带 + 整行斑马纹铺满卡片）（v0.2.358）
+
+### 4.461.1 背景
+
+第二批（4.460 / v0.2.357）后对 13 个视图逐一截图审计（`a6_*` / `b6_*`），发现表格是主要短板：
+
+- **斑马纹只铺到单元格**：`egui::Grid::striped(true)` 的底色来自 `GridLayout::paint_row`，宽度取「各列实际内容宽度之和」，在宽卡片里只在左半截露出一块灰色矩形（例如账号表 461..1029px，而卡片宽 1544px），右侧大片留白，显得脏且不整齐；
+- **表头没有层级**：表头就是 11.5pt 加粗 `col.muted` 的普通文本，和第一行数据之间没有底色带或分隔线，读表时容易串行；
+- **无表头小表**（国家分布、按来源统计）与主表斑马纹密度不一致。
+
+### 4.461.2 改动清单
+
+- `crates/gw-desktop/src/ui.rs`
+  - 新增 **`tbl_rows(col)`**：`with_row_color` 回调 —— 第 0 行返回表头带底色 `mix(surface, ink, dark ? 0.060 : 0.042)`；偶数行返回极淡斑马纹 `mix(surface, ink, dark ? 0.026 : 0.015)`；奇数行透明。
+  - 新增 **`tbl_rows_data(col)`**：无表头小表用的斑马纹（奇数行淡底，不含表头带）。
+  - 新增 **`row_end(ui)`**：先 `allocate_space(Vec2::new(ui.available_width(), 0.0))` 让最后一列（或空单元格）吃掉剩余宽度，再 `ui.end_row()` —— 使表头带与斑马纹横向铺满整张卡片，取代旧版只在单元格下方露出的灰块。
+  - 新增 **`th(ui, col, h)`**：统一表头单元格，11.4pt 加粗、颜色为 `mix(muted, ink, dark ? 0.22 : 0.30)`（比 muted 略深，提升表头对比）。
+  - 12 张有表头的表格（`tbl_groups`、`tbl_accounts`、`tbl_models`、`tbl_calls`、`tbl_ck_recent`、`tbl_callhist`、`tbl_sites`、`tbl_samples`、`tbl_pricing`、`tbl_keys` 等）：
+    - `.striped(true)` → `.with_row_color(tbl_rows(col))`；
+    - 表头循环内 `ui.label(RichText::new(h)...)` → `th(ui, col, h)`；
+    - 行尾 `ui.end_row()` → `row_end(ui)`。
+  - `tbl_countries`、`tbl_byp` 两张无表头小表改为 `.with_row_color(tbl_rows_data(col))` + `row_end(ui)`。
+  - 4 张非斑马纹键值表（`sub_token_grid`、`eco_https`、`eco_sys`、`set_sys`）保持原样（键值表不需要斑马纹）。
+- 未改动 `theme.rs` / `paint.rs` / 总览模块 / React `desktop/`；8 套主题保持不变。
+
+### 4.461.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline` 通过（警告 76 条，与 v0.2.357 持平，无新增）；`cargo test -p gw-desktop --offline` 0 tests。
+- 表格逻辑仅在 `ui.rs` 内：12 处 `with_row_color(tbl_rows(col))`、2 处 `with_row_color(tbl_rows_data(col))`、22 处 `row_end(ui)`、10 处 `th(ui, col, h)`；无 `striped(true)` 残留。
+
+### 4.461.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

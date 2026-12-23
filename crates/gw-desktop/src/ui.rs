@@ -2759,6 +2759,51 @@ fn trunc(s: &str, n: usize) -> String {
     }
 }
 
+/// v0.2.358：表格整行底色 —— 第 0 行为表头带，偶数行为极淡斑马纹（配合 `row_end` 铺满卡片宽度）。
+fn tbl_rows(col: &Colors) -> impl Fn(usize, &egui::Style) -> Option<Color32> + Send + Sync + 'static {
+    let dark = col.dark;
+    let surf = col.surface;
+    let ink = col.ink;
+    move |row: usize, _style: &egui::Style| -> Option<Color32> {
+        if row == 0 {
+            Some(pt::mix(surf, ink, if dark { 0.060 } else { 0.042 }))
+        } else if row % 2 == 0 {
+            Some(pt::mix(surf, ink, if dark { 0.026 } else { 0.015 }))
+        } else {
+            None
+        }
+    }
+}
+
+/// v0.2.358：无表头小表的斑马纹（不含表头带）。
+fn tbl_rows_data(col: &Colors) -> impl Fn(usize, &egui::Style) -> Option<Color32> + Send + Sync + 'static {
+    let dark = col.dark;
+    let surf = col.surface;
+    let ink = col.ink;
+    move |row: usize, _style: &egui::Style| -> Option<Color32> {
+        if row % 2 == 1 {
+            Some(pt::mix(surf, ink, if dark { 0.026 } else { 0.015 }))
+        } else {
+            None
+        }
+    }
+}
+
+/// v0.2.358：Grid 最后一列吃掉剩余宽度，让表头带/斑马纹横向铺满卡片（旧版只在单元格下露出灰块）。
+fn row_end(ui: &mut Ui) {
+    let w = ui.available_width();
+    if w.is_finite() && w > 0.0 {
+        let _ = ui.allocate_space(Vec2::new(w, 0.0));
+    }
+    ui.end_row();
+}
+
+/// v0.2.358：统一表头单元格（略深于 muted，小号加粗，表头带底色由 `tbl_rows` 提供）。
+fn th(ui: &mut Ui, col: &Colors, h: &str) {
+    let c = pt::mix(col.muted, col.ink, if col.dark { 0.22 } else { 0.30 });
+    ui.label(RichText::new(h).size(11.4).strong().color(c));
+}
+
 // =====================================================================
 // 13 个视图
 // =====================================================================
@@ -2809,11 +2854,11 @@ impl NativeApp {
             if rows.is_empty() {
                 empty_hint(ui, col, data.is_null(), "没有匹配的站点");
             } else {
-                egui::Grid::new("tbl_groups").num_columns(8).striped(true).spacing([12.0, 7.0]).show(ui, |ui| {
+                egui::Grid::new("tbl_groups").num_columns(8).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
                     for h in ["站点", "路径", "账号", "存活", "模型", "成功/失败", "状态", "操作"] {
-                        ui.label(RichText::new(h).size(11.5).strong().color(col.muted));
+                        th(ui, col, h);
                     }
-                    ui.end_row();
+                    row_end(ui);
                     for g in rows {
                         let id = jstr(g, "id").to_string();
                         let on = jbool(g, "enabled");
@@ -2835,7 +2880,7 @@ impl NativeApp {
                                 if on { "站点已停用".into() } else { "站点已启用".into() },
                             ));
                         }
-                        ui.end_row();
+                        row_end(ui);
                     }
                 });
             }
@@ -2898,11 +2943,11 @@ impl NativeApp {
             if rows.is_empty() {
                 empty_hint(ui, col, data.is_null(), "没有匹配的账号");
             } else {
-                egui::Grid::new("tbl_accounts").num_columns(9).striped(true).spacing([12.0, 7.0]).show(ui, |ui| {
+                egui::Grid::new("tbl_accounts").num_columns(9).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
                     for h in ["站点", "账号", "层级", "模型", "健康", "成功/失败", "延迟", "代理", "操作"] {
-                        ui.label(RichText::new(h).size(11.5).strong().color(col.muted));
+                        th(ui, col, h);
                     }
-                    ui.end_row();
+                    row_end(ui);
                     for a in rows {
                         let gid = jstr(a, "gid").to_string();
                         let name = jstr(a, "name").to_string();
@@ -2923,7 +2968,7 @@ impl NativeApp {
                                 if on { "账号已停用".into() } else { "账号已启用".into() },
                             ));
                         }
-                        ui.end_row();
+                        row_end(ui);
                     }
                 });
             }
@@ -3509,11 +3554,11 @@ impl NativeApp {
                 })
                 .collect();
             let shown = filtered.len().min(self.models_show);
-            egui::Grid::new("tbl_models").num_columns(5).striped(true).spacing([14.0, 7.0]).show(ui, |ui| {
+            egui::Grid::new("tbl_models").num_columns(5).with_row_color(tbl_rows(col)).spacing([14.0, 7.0]).show(ui, |ui| {
                 for h in ["模型键", "模型名", "拼写数", "存活账号", "状态"] {
-                    ui.label(RichText::new(h).size(11.5).strong().color(col.muted));
+                    th(ui, col, h);
                 }
-                ui.end_row();
+                row_end(ui);
                 for m in filtered.iter().take(shown) {
                     ui.label(RichText::new(trunc(jstr(m, "key"), 52)).size(12.2).color(col.ink).monospace());
                     ui.label(RichText::new(trunc(jstr(m, "model"), 34)).size(12.0).color(col.muted));
@@ -3526,7 +3571,7 @@ impl NativeApp {
                     } else {
                         pill(ui, col, "可用", col.muted);
                     }
-                    ui.end_row();
+                    row_end(ui);
                 }
             });
             if shown < filtered.len() {
@@ -3560,11 +3605,11 @@ impl NativeApp {
             if rows.is_empty() {
                 empty_hint(ui, col, calls_doc.is_null(), "暂无调用记录");
             } else {
-                egui::Grid::new("tbl_calls").num_columns(6).striped(true).spacing([12.0, 7.0]).show(ui, |ui| {
+                egui::Grid::new("tbl_calls").num_columns(6).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
                     for h in ["模型", "账号", "耗时", "首字", "Token", "状态"] {
-                        ui.label(RichText::new(h).size(11.5).strong().color(col.muted));
+                        th(ui, col, h);
                     }
-                    ui.end_row();
+                    row_end(ui);
                     for c in rows {
                         ui.label(RichText::new(trunc(jstr(c, "model"), 36)).size(12.0).color(col.ink).monospace());
                         ui.label(RichText::new(trunc(jstr(c, "account"), 20)).size(12.0).color(col.muted));
@@ -3573,7 +3618,7 @@ impl NativeApp {
                         ui.label(RichText::new(format!("{} / {}", jint(c, "prompt_tokens"), jint(c, "completion_tokens"))).size(12.0).color(col.muted));
                         let ok = c.get("ok").and_then(|x| x.as_bool()).unwrap_or(jint(c, "ok") > 0);
                         pill(ui, col, if ok { "成功" } else { "失败" }, if ok { col.ok() } else { col.bad() });
-                        ui.end_row();
+                        row_end(ui);
                     }
                 });
             }
@@ -3585,11 +3630,11 @@ impl NativeApp {
             if recent.is_empty() {
                 empty_hint(ui, col, ck.is_null(), "暂无签到流水");
             } else {
-                egui::Grid::new("tbl_ck_recent").num_columns(5).striped(true).spacing([12.0, 7.0]).show(ui, |ui| {
+                egui::Grid::new("tbl_ck_recent").num_columns(5).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
                     for h in ["站点", "结果", "入账", "余额", "时间"] {
-                        ui.label(RichText::new(h).size(11.5).strong().color(col.muted));
+                        th(ui, col, h);
                     }
-                    ui.end_row();
+                    row_end(ui);
                     for r in recent.iter().take(80) {
                         let ok = jbool(r, "ok");
                         ui.label(RichText::new(trunc(jstr(r, "name"), 34)).size(12.0).color(col.ink)).on_hover_text(jstr(r, "message"));
@@ -3597,7 +3642,7 @@ impl NativeApp {
                         ui.label(RichText::new(format!("{:+.2}", jf(r, "today_in"))).size(12.0).color(if jf(r, "today_in") >= 0.0 { col.ok() } else { col.bad() }));
                         ui.label(RichText::new(format!("{:.2}", jf(r, "balance"))).size(12.0).color(col.muted));
                         ui.label(RichText::new(ago(jint(r, "ts"))).size(11.8).color(col.muted));
-                        ui.end_row();
+                        row_end(ui);
                     }
                 });
             }
@@ -3632,11 +3677,11 @@ impl NativeApp {
             if rows.is_empty() {
                 empty_hint(ui, col, data.is_null(), "暂无调用历史");
             } else {
-                egui::Grid::new("tbl_callhist").num_columns(8).striped(true).spacing([12.0, 7.0]).show(ui, |ui| {
+                egui::Grid::new("tbl_callhist").num_columns(8).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
                     for h in ["时间", "模型", "账号", "耗时", "Token", "费用($)", "状态", "备注"] {
-                        ui.label(RichText::new(h).size(11.5).strong().color(col.muted));
+                        th(ui, col, h);
                     }
-                    ui.end_row();
+                    row_end(ui);
                     for r in rows {
                         let ok = jbool(r, "ok");
                         ui.label(RichText::new(ago(jint(r, "ts"))).size(11.8).color(col.muted));
@@ -3647,7 +3692,7 @@ impl NativeApp {
                         ui.label(RichText::new(format!("{:.4}", jf(r, "cost_usd"))).size(11.8).color(col.muted));
                         pill(ui, col, if ok { "成功" } else { "失败" }, if ok { col.ok() } else { col.bad() });
                         ui.label(RichText::new(trunc(jstr(r, "note"), 24)).size(11.5).color(col.muted)).on_hover_text(jstr(r, "note"));
-                        ui.end_row();
+                        row_end(ui);
                     }
                 });
             }
@@ -3711,11 +3756,11 @@ impl NativeApp {
             if rows.is_empty() {
                 empty_hint(ui, col, data.is_null(), "没有匹配的签到站点");
             } else {
-                egui::Grid::new("tbl_sites").num_columns(8).striped(true).spacing([12.0, 7.0]).show(ui, |ui| {
+                egui::Grid::new("tbl_sites").num_columns(8).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
                     for h in ["站点", "类型", "账号", "今日", "余额", "估算Token", "最近运行", "状态"] {
-                        ui.label(RichText::new(h).size(11.5).strong().color(col.muted));
+                        th(ui, col, h);
                     }
-                    ui.end_row();
+                    row_end(ui);
                     for s in rows {
                         ui.label(RichText::new(trunc(jstr(s, "name"), 34)).size(12.2).color(col.ink)).on_hover_text(format!("{}\n{}", jstr(s, "name"), jstr(s, "msg")));
                         ui.label(RichText::new(jstr(s, "type")).size(11.8).color(col.muted));
@@ -3735,7 +3780,7 @@ impl NativeApp {
                         } else {
                             pill(ui, col, "待签", col.warn());
                         }
-                        ui.end_row();
+                        row_end(ui);
                     }
                 });
             }
@@ -3793,14 +3838,14 @@ impl NativeApp {
                     empty_hint(ui, col, false, "暂无国家分布");
                 } else {
                     let maxn = countries.iter().map(|x| jint(x, "n")).max().unwrap_or(1).max(1) as f32;
-                    egui::Grid::new("tbl_countries").num_columns(3).striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
+                    egui::Grid::new("tbl_countries").num_columns(3).with_row_color(tbl_rows_data(col)).spacing([14.0, 4.0]).show(ui, |ui| {
                         for c in countries.iter().take(24) {
                             ui.label(RichText::new(jstr(c, "code")).size(12.2).strong().color(col.ink).monospace());
                             ui.label(RichText::new(group_num(jint(c, "n"))).size(12.0).color(col.ink));
                             let w = (jint(c, "n") as f32 / maxn * 140.0).max(2.0);
                             let (rect, _) = ui.allocate_exact_size(Vec2::new(150.0, 10.0), Sense::hover());
                             ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, Vec2::new(w, rect.height())), CornerRadius::same(2), col.accent);
-                            ui.end_row();
+                            row_end(ui);
                         }
                     });
                 }
@@ -3811,11 +3856,11 @@ impl NativeApp {
                 if samples.is_empty() {
                     empty_hint(ui, col, false, "暂无样本");
                 } else {
-                    egui::Grid::new("tbl_samples").num_columns(5).striped(true).spacing([10.0, 6.0]).show(ui, |ui| {
+                    egui::Grid::new("tbl_samples").num_columns(5).with_row_color(tbl_rows(col)).spacing([10.0, 6.0]).show(ui, |ui| {
                         for h in ["出口", "地区", "国家", "延迟", "状态"] {
-                            ui.label(RichText::new(h).size(11.6).strong().color(col.muted));
+                            th(ui, col, h);
                         }
-                        ui.end_row();
+                        row_end(ui);
                         for s in samples.iter().take(30) {
                             ui.label(RichText::new(trunc(jstr(s, "url"), 36)).size(11.5).color(col.ink).monospace());
                             ui.label(RichText::new(jstr(s, "region")).size(11.6).color(col.muted));
@@ -3826,7 +3871,7 @@ impl NativeApp {
                             } else {
                                 pill(ui, col, "异常", col.bad());
                             }
-                            ui.end_row();
+                            row_end(ui);
                         }
                     });
                 }
@@ -3857,17 +3902,17 @@ impl NativeApp {
                 if pricing.is_empty() {
                     empty_hint(ui, col, ledger.is_null(), "暂无价格数据");
                 } else {
-                    egui::Grid::new("tbl_pricing").num_columns(4).striped(true).spacing([10.0, 6.0]).show(ui, |ui| {
+                    egui::Grid::new("tbl_pricing").num_columns(4).with_row_color(tbl_rows(col)).spacing([10.0, 6.0]).show(ui, |ui| {
                         for h in ["模型", "输入/1M", "输出/1M", "缓存读/1M"] {
-                            ui.label(RichText::new(h).size(11.6).strong().color(col.muted));
+                            th(ui, col, h);
                         }
-                        ui.end_row();
+                        row_end(ui);
                         for p in pricing.iter().take(40) {
                             ui.label(RichText::new(trunc(jstr(p, "id"), 38)).size(11.8).color(col.ink).monospace());
                             ui.label(RichText::new(format!("${:.3}", jf(p, "input_per_1m"))).size(11.8).color(col.muted));
                             ui.label(RichText::new(format!("${:.3}", jf(p, "output_per_1m"))).size(11.8).color(col.muted));
                             ui.label(RichText::new(format!("${:.3}", jf(p, "cache_read_per_1m"))).size(11.8).color(col.muted));
-                            ui.end_row();
+                            row_end(ui);
                         }
                     });
                 }
@@ -3913,12 +3958,12 @@ impl NativeApp {
                 if byp.is_empty() {
                     empty_hint(ui, col, false, "暂无用量");
                 } else {
-                    egui::Grid::new("tbl_byp").num_columns(3).striped(true).spacing([10.0, 6.0]).show(ui, |ui| {
+                    egui::Grid::new("tbl_byp").num_columns(3).with_row_color(tbl_rows_data(col)).spacing([10.0, 6.0]).show(ui, |ui| {
                         for p in byp.iter().take(16) {
                             ui.label(RichText::new(trunc(jstr(p, "provider"), 24)).size(12.0).color(col.ink));
                             ui.label(RichText::new(format!("{} 次", jint(p, "requests"))).size(11.8).color(col.muted));
                             ui.label(RichText::new(format!("${:.4}", jf(p, "cost_usd"))).size(11.8).color(col.muted));
-                            ui.end_row();
+                            row_end(ui);
                         }
                     });
                 }
@@ -4367,11 +4412,11 @@ impl NativeApp {
             if rows.is_empty() {
                 empty_hint(ui, col, keys.is_null(), "还没有子密钥");
             } else {
-                egui::Grid::new("tbl_keys").num_columns(6).striped(true).spacing([12.0, 7.0]).show(ui, |ui| {
+                egui::Grid::new("tbl_keys").num_columns(6).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
                     for h in ["名称", "密钥", "今日/总请求", "限额", "状态", "操作"] {
-                        ui.label(RichText::new(h).size(11.5).strong().color(col.muted));
+                        th(ui, col, h);
                     }
-                    ui.end_row();
+                    row_end(ui);
                     for k in rows {
                         let id = jstr(k, "id").to_string();
                         let on = jbool(k, "enabled");
@@ -4392,7 +4437,7 @@ impl NativeApp {
                                 self.api.delete(&format!("/api/keys/{}", enc(&id)), Some("子密钥已删除".into()), vec!["stats", "series", "view"]);
                             }
                         });
-                        ui.end_row();
+                        row_end(ui);
                     }
                 });
             }
