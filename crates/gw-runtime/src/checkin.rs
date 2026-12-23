@@ -66,6 +66,56 @@ pub struct CheckinSite {
     /// 站方登录页，缺省按 `{base_url}/sign-in` 推
     #[serde(default)]
     pub login_page: Option<String>,
+    /// 额度换算比（1 美元 = 多少 quota，缺省 500000）
+    #[serde(default)]
+    pub rate: Option<f64>,
+    /// 站级代理
+    #[serde(default)]
+    pub proxy: Option<String>,
+    /// 复用会话缓存（缺省 true）
+    #[serde(default)]
+    pub session_reuse: Option<bool>,
+    /// 登录后是否撤销其它会话（缺省 true）
+    #[serde(default)]
+    pub session_revoke: Option<bool>,
+    /// 站级鉴权头（旧配置里也有 `auth_header` 写法）
+    #[serde(default)]
+    pub header: Option<Box<Value>>,
+    #[serde(default)]
+    pub auth_header: Option<Box<Value>>,
+    /// 刷新 cookie 时必需的 Origin
+    #[serde(default)]
+    pub web_origin: Option<String>,
+    /// 站级 UA
+    #[serde(default)]
+    pub ua: Option<String>,
+    /// 登录前是否先 GET 首页/登录页暖 cookie
+    #[serde(default)]
+    pub pre_login_get: bool,
+    /// 是否允许走代理池
+    #[serde(default)]
+    pub use_proxy_pool: bool,
+    /// 签到前先调 N 次 chat/completions 解锁签到资格
+    #[serde(default)]
+    pub pre_checkin_calls: Option<u64>,
+    #[serde(default)]
+    pub pre_checkin_key: Option<String>,
+    #[serde(default)]
+    pub pre_checkin_base: Option<String>,
+    #[serde(default)]
+    pub pre_checkin_model: Option<String>,
+    /// 自定义站点的接口路径
+    #[serde(default)]
+    pub login_api: Option<String>,
+    #[serde(default)]
+    pub auth_me_api: Option<String>,
+    #[serde(default)]
+    pub signin_api: Option<String>,
+    #[serde(default)]
+    pub draws: Option<u32>,
+    /// 打码方式（`ddddocr` 等；Rust 侧一律按无打码处理）
+    #[serde(default)]
+    pub captcha: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -79,10 +129,18 @@ pub struct SiteAccount {
     pub user_id: Option<Box<Value>>,
     #[serde(default)]
     pub header: Option<Box<Value>>,
+    #[serde(default)]
+    pub proxy: Option<String>,
+    #[serde(default)]
+    pub ua: Option<String>,
+    #[serde(default)]
+    pub auth: Option<Box<Value>>,
+    #[serde(default)]
+    pub email: Option<String>,
 }
 
 /// 单站签到结果。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct CheckinResult {
     pub name: String,
     pub ok: bool,
@@ -90,6 +148,18 @@ pub struct CheckinResult {
     pub message: String,
     pub kind: String,
     pub ms: u64,
+    /// 登录用的会话类型：`token` / `newapi-user` / `cookie` / `reuse-cookie` / `jwt`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_mode: Option<String>,
+    /// 余额（美元，quota / 500000）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance: Option<f64>,
+    /// 多账号站的逐账号结果行（`name#N` 合并进 state）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<Value>,
+    /// 额度换算比（仅内部用于当日入账统计，不序列化）
+    #[serde(skip)]
+    pub rate: Option<f64>,
 }
 
 /// 日期/时间字段。
@@ -445,6 +515,430 @@ pub fn should_skip_site(state: &CheckinState, name: &str, now: u64, today: &str)
     is_hopeless(&v.msg)
 }
 
+/// 把 `"YYYY-MM-DD"`（或 `"YYYY-MM-DD HH:MM:SS"`）解析成本地零点 epoch 秒。
+pub fn parse_day_secs(s: &str) -> Option<i64> {
+    let d = s.trim();
+    if d.len() < 10 {
+        return None;
+    }
+    let date = chrono::NaiveDate::parse_from_str(&d[..10], "%Y-%m-%d").ok()?;
+    let dt = date.and_hms_opt(0, 0, 0)?;
+    let local = dt.and_local_timezone(chrono::Local).single()?;
+    Some(local.timestamp())
+}
+
+/// `_ck_*.json` 里缺日期的条目的年龄（秒）：8 天 / 31 天 = 视为过期该复查。
+fn aux_age_secs(entry: &Value, now: i64, default_age: i64) -> i64 {
+    let day = entry.get("day").and_then(Value::as_str).unwrap_or("");
+    match parse_day_secs(day) {
+        Some(t) => now - t,
+        None => default_age,
+    }
+}
+
+pub(crate) fn read_json_loose(path: &Path) -> Option<Value> {
+    let raw = std::fs::read(path).ok()?;
+    let raw = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+    serde_json::from_slice::<Value>(raw).ok()
+}
+
+/// 把 `dict` 或 `list[{name:...}]` 形态的 aux 文件统一成 `name -> Value`。
+fn aux_entries(v: &Value) -> Vec<(String, Value)> {
+    match v {
+        Value::Object(m) => m.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        Value::Array(a) => a
+            .iter()
+            .filter_map(|x| {
+                let obj = x.as_object()?;
+                let name = obj.get("name")?.as_str()?.to_string();
+                Some((name, x.clone()))
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// 某站是否命中 `_ck_login_why.json` 的 7 天人机验证跳过窗口。
+fn login_why_human(v: &Value) -> bool {
+    const HUMAN: &[&str] = &[
+        "人机验证",
+        "Just a moment",
+        "Security check failed",
+        "pow_failed",
+        "Turnstile token",
+        "图形验证码",
+        "验证码参数为空",
+        "验证码无效",
+        "验证码不能为空",
+        "aliyun captcha",
+        "请完成验证",
+        "滑块",
+    ];
+    let kind = v.get("kind").and_then(Value::as_str).unwrap_or("");
+    let msg = v.get("msg").and_then(Value::as_str).unwrap_or("");
+    kind == "human" || kind == "turnstile" || HUMAN.iter().any(|k| msg.contains(k))
+}
+
+/// Python `run_one` 的类型归一：去掉首尾空白并转小写。
+pub fn site_type_lower(t: &str) -> String {
+    t.trim().to_ascii_lowercase()
+}
+
+const BAD_SKIP: &[&str] = &[
+    "pw:网络不可达",
+    "pw:凭据错",
+    "pw:WAF",
+    "签到功能未启用",
+    "Check-in feature is not enabled",
+    "非NewAPI系",
+    "not_found",
+    "404 Not Found",
+    "停服",
+    "已暂停",
+    "累计实付满",
+    "daily check-in has moved",
+    "仅首次签到",
+    "昨日用量不足",
+    "Please review and accept",
+];
+
+const RETRY_MSG: &[&str] = &[
+    "登录失败",
+    "pw:验证码",
+    "pw:其它",
+    "AUTH_SESSION_LIMIT",
+    "Too Many",
+    "429",
+];
+
+/// 预加载的 aux 跳过表（每轮读一次，避免 7000 站 × 6 个文件重复读盘）。
+#[derive(Debug, Clone, Default)]
+pub struct SkipAux {
+    session_locked: Option<Value>,
+    cred_bad: Option<Value>,
+    band: Option<Value>,
+    login_why: Option<Value>,
+    net_dead: Option<Value>,
+    nontarget: Option<Value>,
+}
+
+impl SkipAux {
+    pub fn load(root_dir: &Path) -> Self {
+        Self {
+            session_locked: read_json_loose(&root_dir.join("_ck_session_locked.json")),
+            cred_bad: read_json_loose(&root_dir.join("_ck_cred_bad.json")),
+            band: read_json_loose(&root_dir.join("_ck_band.json")),
+            login_why: read_json_loose(&root_dir.join("_ck_login_why.json")),
+            net_dead: read_json_loose(&root_dir.join("_ck_net_dead.json")),
+            nontarget: read_json_loose(&root_dir.join("_ck_nontarget.json")),
+        }
+    }
+
+    /// 会话槽锁死：`_ck_session_locked.json` 的 hard 7 天 / soft 1 天窗口（force 轮也生效）。
+    pub fn session_locked(&self, name: &str, now: u64) -> bool {
+        let now_i = now as i64;
+        let Some(v) = &self.session_locked else {
+            return false;
+        };
+        for (kind, win) in [("hard", 7 * 86400i64), ("soft", 86400i64)] {
+            if let Some(sv) = v.get(kind).and_then(Value::as_object).and_then(|m| m.get(name)) {
+                if sv.is_object() {
+                    let perm = sv
+                        .get("perm")
+                        .map(|p| p.as_bool().unwrap_or(false) || p.as_i64().unwrap_or(0) != 0)
+                        .unwrap_or(false);
+                    let age = aux_age_secs(sv, now_i, 8 * 86400);
+                    if perm {
+                        if age < 7 * 86400 {
+                            return true;
+                        }
+                    } else if age < win {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub fn should_skip(&self, state: &CheckinState, name: &str, now: u64, today: &str) -> bool {
+        if self.session_locked(name, now) {
+            return true;
+        }
+        let now_i = now as i64;
+        const D7: i64 = 7 * 86400;
+        const D30: i64 = 30 * 86400;
+        let Some(v) = state.sites.get(name) else {
+            return false;
+        };
+        if v.cool_left(now) > 0 {
+            return true;
+        }
+        if v.done_on(today) {
+            return true;
+        }
+        let msg = v.msg.as_str();
+        let last_run = v.last_run.as_str();
+        let last_day = &last_run[..last_run.len().min(10)];
+        let last_ts = parse_day_secs(last_day);
+        // 7 天内确认站点本身不支持签到的
+        if ["签到功能未启用", "Check-in feature is not enabled", "非NewAPI系"]
+            .iter()
+            .any(|k| msg.contains(k))
+        {
+            if let Some(t) = last_ts {
+                let age = now_i - t;
+                if (0..D7).contains(&age) {
+                    return true;
+                }
+            }
+        }
+        if last_day == today && BAD_SKIP.iter().any(|k| msg.contains(k)) {
+            return true;
+        }
+        if v.cred_n >= 3 && msg.contains("登录失败") {
+            let age = match parse_day_secs(v.cred_day.as_str()) {
+                Some(t) => now_i - t,
+                None => 8 * 86400,
+            };
+            if age < D7 {
+                return true;
+            }
+        }
+        if last_day == today && v.fail_n >= 3 && RETRY_MSG.iter().any(|k| msg.contains(k)) {
+            return true;
+        }
+        // _ck_cred_bad.json
+        if let Some(obj) = self.cred_bad.as_ref().and_then(Value::as_object) {
+            if let Some(cv) = obj.get(name) {
+                if aux_age_secs(cv, now_i, 8 * 86400) < D7 {
+                    return true;
+                }
+            }
+        }
+        // _ck_band.json
+        if let Some(bv) = self.band.as_ref().and_then(|b| b.get(name)) {
+            if bv.is_object() {
+                let verdict = bv.get("verdict").and_then(Value::as_str).unwrap_or("");
+                if (verdict == "above_max" || verdict == "below_min")
+                    && aux_age_secs(bv, now_i, 8 * 86400) < D7
+                {
+                    return true;
+                }
+            }
+        }
+        // _ck_login_why.json
+        if let Some(wv) = self.login_why.as_ref().and_then(|w| w.get(name)) {
+            if wv.is_object() && login_why_human(wv) && aux_age_secs(wv, now_i, 8 * 86400) < D7 {
+                return true;
+            }
+        }
+        // _ck_net_dead.json（dict 或 list）
+        if let Some(j) = &self.net_dead {
+            for (n, nv) in aux_entries(j) {
+                if n == name && nv.is_object() && aux_age_secs(&nv, now_i, 8 * 86400) < D7 {
+                    return true;
+                }
+            }
+        }
+        // _ck_nontarget.json（dict 或 list，30 天）
+        if let Some(j) = &self.nontarget {
+            for (n, nv) in aux_entries(j) {
+                if n == name && nv.is_object() && aux_age_secs(&nv, now_i, 31 * 86400) < D30 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// 扩展版自动轮跳过判定（单站场景现读 aux 文件；批量请先 `SkipAux::load`）。
+pub fn should_skip_site_ext(
+    root_dir: &Path,
+    state: &CheckinState,
+    name: &str,
+    now: u64,
+    today: &str,
+) -> bool {
+    SkipAux::load(root_dir).should_skip(state, name, now, today)
+}
+
+/// 读 `_ck_pending.json`（上一轮超时没跑完的站名列表）。
+pub fn load_pending(root_dir: &Path) -> Vec<String> {
+    read_json_loose(&root_dir.join("_ck_pending.json"))
+        .and_then(|v| v.as_array().cloned())
+        .map(|a| {
+            a.into_iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 写 `_ck_pending.json`。
+pub fn save_pending(root_dir: &Path, names: &[String]) {
+    let mut sorted: Vec<String> = names.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    let text = serde_json::to_vec(&sorted).unwrap_or_else(|_| b"[]".to_vec());
+    let _ = crate::registry::atomic_write(&root_dir.join("_ck_pending.json"), &text);
+}
+
+/// 回写 `_ck_login_why.json`：今天成功签到的站摘掉；今天打验证码未成功的站补记
+/// `{day, kind:"turnstile", msg[:120]}`（已有今天记录的不重复写）。
+pub fn write_login_why(root_dir: &Path, state: &CheckinState, today: &str) {
+    let mut hum: Vec<(String, String)> = Vec::new();
+    let mut ok_names: Vec<String> = Vec::new();
+    for (n, s) in &state.sites {
+        if s.hum_day.as_str() == today {
+            hum.push((n.clone(), s.msg.chars().take(120).collect()));
+        }
+        if s.ok && s.day.as_str() == today {
+            ok_names.push(n.clone());
+        }
+    }
+    if hum.is_empty() && ok_names.is_empty() {
+        return;
+    }
+    let path = root_dir.join("_ck_login_why.json");
+    let mut wy = read_json_loose(&path)
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    let mut add = 0usize;
+    let mut rm = 0usize;
+    for n in &ok_names {
+        if wy.remove(n).is_some() {
+            rm += 1;
+        }
+    }
+    for (n, m) in &hum {
+        if ok_names.iter().any(|x| x == n) {
+            continue;
+        }
+        if let Some(old) = wy.get(n) {
+            if old.is_object() && old.get("day").and_then(Value::as_str) == Some(today) {
+                continue;
+            }
+        }
+        let mut obj = serde_json::Map::new();
+        obj.insert("day".into(), Value::String(today.to_string()));
+        obj.insert("kind".into(), Value::String("turnstile".into()));
+        obj.insert("msg".into(), Value::String(m.clone()));
+        wy.insert(n.clone(), Value::Object(obj));
+        add += 1;
+    }
+    if add > 0 || rm > 0 {
+        let text = serde_json::to_vec_pretty(&Value::Object(wy)).unwrap_or_else(|_| b"{}".to_vec());
+        let _ = crate::registry::atomic_write(&path, &text);
+    }
+}
+
+/// 忙碌锁文件路径。
+pub fn busy_lock_path(root_dir: &Path) -> PathBuf {
+    root_dir.join("checkin_busy.lock")
+}
+
+/// 忙碌标记是否被**其它存活进程**持有（与 Python `busy_lock_live` 同口径）。
+/// 持锁进程已死 / 超过 40 分钟视为残留并清理。
+pub fn busy_lock_live(root_dir: &Path) -> bool {
+    let path = busy_lock_path(root_dir);
+    let meta = match std::fs::metadata(&path) {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    let age = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .map(|mt| now_secs().saturating_sub(mt))
+        .unwrap_or(0);
+    if age >= 2400 {
+        let _ = std::fs::remove_file(&path);
+        return false;
+    }
+    let pid = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    if pid > 0 && pid != std::process::id() && pid_alive(pid) {
+        return true;
+    }
+    let _ = std::fs::remove_file(&path);
+    false
+}
+
+/// 进程是否存活（Windows：OpenProcess + GetExitCodeProcess==259；其它平台保守返回 true）。
+#[cfg(windows)]
+pub fn pid_alive(pid: u32) -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
+        fn GetExitCodeProcess(h: *mut core::ffi::c_void, code: *mut u32) -> i32;
+        fn CloseHandle(h: *mut core::ffi::c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let h = OpenProcess(0x1000, 0, pid);
+        if h.is_null() {
+            // ACCESS_DENIED(5)：进程存在但无权查询
+            return GetLastError() == 5;
+        }
+        let mut code: u32 = 0;
+        let ok = GetExitCodeProcess(h, &mut code);
+        CloseHandle(h);
+        if ok != 0 {
+            code == 259
+        } else {
+            true
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn pid_alive(pid: u32) -> bool {
+    pid > 0
+}
+
+/// 取得忙碌锁：已有其它存活进程持锁时返回 `None`；成功写入自身 pid 返回守卫，
+/// 守卫析构时删锁。绝不覆盖/干扰正在签到的 Python 进程（它写着自己的 pid）。
+pub struct BusyGuard {
+    path: PathBuf,
+    own: bool,
+}
+
+impl BusyGuard {
+    pub fn acquire(root_dir: &Path) -> Option<Self> {
+        if busy_lock_live(root_dir) {
+            return None;
+        }
+        let path = busy_lock_path(root_dir);
+        let _ = std::fs::write(&path, format!("{}", std::process::id()));
+        Some(Self { path, own: true })
+    }
+    /// 放弃所有权（不删锁），异常路径下用不到。
+    pub fn disarm(&mut self) {
+        self.own = false;
+    }
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        if self.own {
+            // 只删自己写的锁：若已被别的进程接管则不动
+            if let Ok(s) = std::fs::read_to_string(&self.path) {
+                if s.trim() == std::process::id().to_string() {
+                    let _ = std::fs::remove_file(&self.path);
+                }
+            }
+        }
+    }
+}
+
 /// 状态仓库：读失败不覆盖，写入前做体积护栏。
 pub struct StateStore {
     path: PathBuf,
@@ -665,7 +1159,6 @@ impl StateStore {
                     st.fail_n = 0;
                     st.cred_day.set(&day);
                     st.cred_n = 0;
-                    st.cooldown_until = 0.0;
                     // 成功后必须清掉验证码标记，否则会继续被 7 天窗口挡在门外
                     st.hum_day = Text(None);
                 } else {
@@ -692,10 +1185,6 @@ impl StateStore {
                     } else {
                         st.cred_day.set(&day);
                     }
-                    // 冷却口径（r638 定稿）：瞬态一律 30 分钟，只有真·永久失败才 6 小时。
-                    // 旧的"一律 6h"实测把 1000+ 个可跑站锁死在一天之外。
-                    let cool = if is_transient(msg) { 30 * 60 } else { 6 * 3600 };
-                    st.cooldown_until = (cur + cool) as f64;
                 }
                 // 跨日重置（Python：`if st.get("day") != _day`）：当日入账归零，
                 // 当日基线取昨天的收尾余额。少了这一步昨天的入账会一直算到今天头上。
@@ -704,10 +1193,113 @@ impl StateStore {
                     st.day = Text(Some(day.clone()));
                     st.bal_base = st.balance;
                 }
-                // 当日入账：与 Python 同口径 —— 只认 msg 里的「入账+N」，单调取大
-                let gain = parse_reward(&r.message);
-                if gain > st.today_in {
-                    st.today_in = gain;
+                // 当日入账（Python r639 新口径）：msg 里的「入账+N」累加 与
+                // 余额增量×rate 二者取大（单调取大，多轮不虚增）。
+                let rate = r.rate.filter(|v| *v != 0.0).unwrap_or(500_000.0);
+                let msg_in = parse_msg_in(&r.message);
+                if let Some(bal) = r.balance {
+                    let prev = st.balance;
+                    if st.bal_base.is_none() {
+                        st.bal_base = Some(prev.unwrap_or(bal));
+                    }
+                    st.balance = Some(bal);
+                    if r.ok {
+                        if let Some(base) = st.bal_base {
+                            let gain = (bal - base) * rate;
+                            if gain > st.today_in {
+                                st.today_in = round4(gain);
+                            }
+                        }
+                    }
+                }
+                if r.ok && msg_in > st.today_in {
+                    st.today_in = round4(msg_in);
+                }
+                if let Some(m) = r.session_mode.as_deref() {
+                    if !m.is_empty() {
+                        st.session_mode = Some(m.to_string());
+                    }
+                }
+                if !r.accounts.is_empty() {
+                    // 多账号站：按账号序号 `#N` 合并，不能用本轮结果整体覆盖 ——
+                    // 只跑部分账号时覆盖会把没跑的账号历史抹掉。
+                    let mut new_rows: Vec<AccState> = Vec::new();
+                    for a in &r.accounts {
+                        let Some(obj) = a.as_object() else {
+                            continue;
+                        };
+                        let raw = match obj.get("name") {
+                            Some(Value::String(s)) => s.clone(),
+                            Some(Value::Null) | None => String::new(),
+                            Some(other) => other.to_string(),
+                        };
+                        let idx = match raw.rsplit_once('#') {
+                            Some((_, tail)) => tail.parse::<i64>().ok().map(|n| n - 1),
+                            None => None,
+                        };
+                        let row_name = raw.split('#').next().unwrap_or("").to_string();
+                        let ok = obj.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                        let msg: String = obj
+                            .get("msg")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .chars()
+                            .take(120)
+                            .collect();
+                        let balance = obj.get("balance").and_then(Value::as_f64);
+                        let session_mode = obj
+                            .get("session_mode")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        new_rows.push(AccState {
+                            name: row_name,
+                            idx,
+                            ok,
+                            day: day.clone(),
+                            msg,
+                            balance,
+                            session_mode,
+                        });
+                    }
+                    if new_rows.iter().any(|x| x.idx.is_some()) {
+                        let mut merged = st.accounts.clone();
+                        for row in new_rows {
+                            let Some(i) = row.idx else {
+                                continue;
+                            };
+                            if i < 0 {
+                                continue;
+                            }
+                            let i = i as usize;
+                            while merged.len() <= i {
+                                merged.push(AccState::default());
+                            }
+                            merged[i] = row;
+                        }
+                        st.accounts = merged
+                            .into_iter()
+                            .filter(|x| {
+                                !(x.name.is_empty()
+                                    && x.idx.is_none()
+                                    && !x.ok
+                                    && x.day.is_empty()
+                                    && x.msg.is_empty()
+                                    && x.balance.is_none()
+                                    && x.session_mode.is_none())
+                            })
+                            .collect();
+                    } else {
+                        st.accounts = new_rows;
+                    }
+                }
+                if r.ok {
+                    st.cooldown_until = 0.0;
+                } else {
+                    // 冷却口径（r638 定稿）：瞬态一律 30 分钟，只有真·永久失败才 6 小时。
+                    // 旧的"一律 6h"实测把 1000+ 个可跑站锁死在一天之外。
+                    let cool = if is_transient(&r.message) { 30 * 60 } else { 6 * 3600 };
+                    st.cooldown_until = (cur + cool) as f64;
                 }
             }
         }
@@ -897,6 +1489,7 @@ impl Checkiner {
                             message: "dry-run：未发请求".into(),
                             kind: site_kind(&s.r#type).to_string(),
                             ms: 0,
+                            ..Default::default()
                         },
                     )
                 })
@@ -910,14 +1503,28 @@ impl Checkiner {
         // 整整一轮（约 5 分钟）。改成每批 `concurrency` 个：只有真正在跑的
         // 站存在，批与批之间内存平滑复用。
         let width = concurrency.clamp(1, 32);
+        // 全量引擎（`relay_checkin.py` 的 Rust 移植）：登录四会话 / 路由记忆 /
+        // 代理池 / refresh / altcha / 多账号合并等都在 `checkin_engine` 里。
+        let cfg_sites = self
+            .load_config()
+            .map(|c| c.sites.clone())
+            .unwrap_or_default();
+        let root = self
+            .config_path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let eng = crate::checkin_engine::EngineCtx::new(root, self.http.clone(), &cfg_sites);
         let mut out: Vec<(String, CheckinResult)> = Vec::with_capacity(sites.len());
         for chunk in sites.chunks(width.max(1)) {
             let mut batch = Vec::with_capacity(chunk.len());
             for site in chunk {
-                let http = self.http.clone();
+                let eng = eng.clone();
                 let site = site.clone();
                 batch.push(tokio::spawn(async move {
-                    let r = do_checkin(&http, &site).await;
+                    let uname = site.username.clone().unwrap_or_default();
+                    let pass = site.password.clone().unwrap_or_default();
+                    let r = eng.run_one(&site, &uname, &pass, true).await;
                     (site.name.clone(), r)
                 }));
             }
@@ -945,6 +1552,7 @@ pub async fn do_checkin(
         message: String::new(),
         kind: kind.to_string(),
         ms: 0,
+        ..Default::default()
     };
     if base.is_empty() {
         result.message = "缺少 base_url".into();
@@ -1307,6 +1915,36 @@ pub fn parse_reward(msg: &str) -> f64 {
     total
 }
 
+/// Python `re.findall(r'入账\+([0-9.]+)', msg)` 的求和。
+pub fn parse_msg_in(msg: &str) -> f64 {
+    let mut total = 0.0;
+    let bytes = msg.as_bytes();
+    let pat = "入账+".as_bytes();
+    let mut i = 0usize;
+    while i + pat.len() <= bytes.len() {
+        if &bytes[i..i + pat.len()] == pat {
+            let mut j = i + pat.len();
+            let start = j;
+            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'.') {
+                j += 1;
+            }
+            if j > start {
+                if let Ok(v) = msg[start..j].parse::<f64>() {
+                    total += v;
+                }
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    total
+}
+
+pub fn round4(v: f64) -> f64 {
+    (v * 10000.0).round() / 10000.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1413,6 +2051,7 @@ mod tests {
                 message: message.to_string(),
                 kind: "newapi".into(),
                 ms,
+                ..Default::default()
             },
         )
     }

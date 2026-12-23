@@ -2393,7 +2393,14 @@ pub async fn checkin_run(
     }
 }
 
-/// 实际执行一轮：并发发请求，串行落状态。
+/// 实际执行一轮：并发发请求，边跑边落状态（每 10 站 checkpoint）。
+///
+/// 与 Python `relay_checkin.py::_run_all_impl` 对齐：
+/// - 跨进程忙碌锁 `checkin_busy.lock`：Python 轮在跑时直接返回 `busy_skip`
+/// - 扩展跳过表（`_ck_session_locked` / `_ck_cred_bad` / `_ck_band` / `_ck_login_why` …）
+/// - `_ck_pending.json` 上一轮超时未跑完的站排到队尾
+/// - 整轮 1500s 兜底超时：到点未完成的站写入 `_ck_pending.json` 留给下一轮
+/// - 结束后回写 `_ck_login_why.json`（今天成功签到的摘掉、今天打验证码的补记）
 pub async fn run_checkin(
     ctx: &Ctx,
     dry: bool,
@@ -2401,36 +2408,65 @@ pub async fn run_checkin(
     only: &[String],
     concurrency: usize,
 ) -> anyhow::Result<Value> {
+    const ROUND_TIMEOUT_SECS: u64 = 1500;
     let cfg = ctx.checkin.load_config()?;
+    let root = ctx
+        .checkin
+        .config_path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
     let now_s = now_millis() / 1000;
     let today = gw_runtime::checkin::today_str();
-    let mut targets = Vec::new();
+    // 跨进程互斥：Python 签到轮/子进程持锁时绝不并发跑（会互相覆盖 checkin_state.json）。
+    let _busy = if dry {
+        None
+    } else {
+        gw_runtime::checkin::BusyGuard::acquire(&root)
+    };
+    if !dry && _busy.is_none() {
+        return Ok(json!({
+            "ok": true,
+            "busy_skip": true,
+            "attempted": 0,
+            "skipped": 0,
+            "success": 0,
+            "failed": 0,
+            "retried": 0,
+            "truncated": false,
+            "dry": dry,
+            "state_error": Value::Null,
+            "results": [],
+        }));
+    }
+    let aux = gw_runtime::checkin::SkipAux::load(&root);
+    let state_snap = ctx.checkin_state.snapshot();
+    let mut targets: Vec<gw_runtime::checkin::CheckinSite> = Vec::new();
     let mut skipped = 0usize;
     for site in &cfg.sites {
         if site.base_url.trim().is_empty() {
             continue;
         }
-        if site.checkin_enabled == Some(false) {
+        if site.checkin_enabled == Some(false) || site.gateway_skip {
             continue;
         }
         if !only.is_empty() && !only.iter().any(|n| n == &site.name) {
             continue;
         }
-        // 逐站跳过判定（与 Python 的 run_all 同口径）：
-        // 冷却中 / 今日已成功 / 连续 3 天登录失败 / 今日失败 3 次 / 站本身不支持签到。
-        // force 只解除"今日已成功"这一条，其余仍然跳过。
-        if !force && ctx.checkin_state.should_skip(&site.name, now_s, &today) {
+        // 会话槽锁死（`_ck_session_locked.json`）：force 轮也生效。
+        if aux.session_locked(&site.name, now_s) {
             skipped += 1;
             continue;
         }
-        // 人机验证 7 天窗口。
-        //
-        // checkin.rs 的 should_skip_site 并不读 hum_day（属禁改区），所以之前
-        // 打过验证码的站点每天都会被重新打一遍，等于白送给站方一次风控样本。
-        // 这里在调用侧补判：hum_day 起 7 天内自动跳过，force 可强制穿透
-        // （人工过码之后想立刻验证是否恢复时用）。
         if !force {
-            if let Some(v) = ctx.checkin_state.get(&site.name) {
+            // 逐站跳过判定（与 Python 的 run_all 同口径）：冷却中 / 今日已成功 /
+            // 7 天不支持 / 连续 3 天登录失败 / 今日失败 3 次 / 各类 aux 表。
+            if aux.should_skip(&state_snap, &site.name, now_s, &today) {
+                skipped += 1;
+                continue;
+            }
+            // 人机验证 7 天窗口（state.hum_day；`_ck_login_why.json` 尚未写入时的兜底）。
+            if let Some(v) = state_snap.sites.get(&site.name) {
                 if !v.done_on(&today) {
                     let hd = v.hum_day.as_str();
                     if !hd.is_empty() {
@@ -2445,30 +2481,93 @@ pub async fn run_checkin(
                     }
                 }
             }
-        }
-        if force {
-            if let Some(v) = ctx.checkin_state.get(&site.name) {
-                if v.done_on(&today) && !only.iter().any(|n| n == &site.name) {
-                    skipped += 1;
-                    continue;
-                }
+        } else if let Some(v) = state_snap.sites.get(&site.name) {
+            if v.done_on(&today) && !only.iter().any(|n| n == &site.name) {
+                skipped += 1;
+                continue;
             }
         }
         targets.push(site.clone());
     }
+    // 上一轮超时没跑完的站排到队尾：其中可能混有会卡死并发的坏站，让正常站先跑。
+    let pend = gw_runtime::checkin::load_pending(&root);
+    if !pend.is_empty() {
+        let (tail, head): (Vec<_>, Vec<_>) = targets
+            .into_iter()
+            .partition(|s| !pend.iter().any(|n| n == &s.name));
+        targets = tail;
+        targets.extend(head);
+    }
     let total = targets.len();
-    let mut results = ctx.checkin.run(&targets, dry, concurrency).await;
-    // 单站点失败重试（带退避）。
-    //
-    // 之前一次 20s 超时就记失败，直接吃 30min 冷却：网络抖一下、站点慢一拍
-    // 就等于当天白签一次，误杀率很高。这里只对"瞬态失败"补两次重试：
-    // - 验证码失败 / 永久拒绝（is_captcha / is_hopeless）不重试，重打只会
-    //   让站点更不高兴；
-    // - 其余瞬态（超时、连接重置、5xx、429）退避 1.2s / 3s 后重试；
-    // - 重试并发砍到 min(4, concurrency)，避免补刀阶段又形成一波突发；
-    // - 每站最多 3 次机会，且只在 dry=false 时进行。
+    let mut results: Vec<(String, gw_runtime::checkin::CheckinResult)> = Vec::with_capacity(total);
+    let mut truncated = false;
+    let mut state_err: Option<String> = None;
+    if dry {
+        results = ctx.checkin.run(&targets, true, concurrency).await;
+    } else {
+        use futures_util::StreamExt;
+        let eng = gw_runtime::checkin_engine::EngineCtx::new(
+            root.clone(),
+            ctx.checkin.http.clone(),
+            &cfg.sites,
+        );
+        let width = concurrency.clamp(1, 32);
+        let save_each = total <= 12;
+        // 惰性流：同时最多只构造/驱动 width 个站任务，避免 7000 个 future 一起占内存。
+        let eng_for_map = eng.clone();
+        let mut stream = futures_util::stream::iter(targets.clone().into_iter().map(move |site| {
+            let eng = eng_for_map.clone();
+            async move {
+                let uname = site.username.clone().unwrap_or_default();
+                let pass = site.password.clone().unwrap_or_default();
+                let r = eng.run_one(&site, &uname, &pass, true).await;
+                (site.name.clone(), r)
+            }
+        }))
+        .buffer_unordered(width);
+        let deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_secs(ROUND_TIMEOUT_SECS);
+        let mut buf: Vec<(String, gw_runtime::checkin::CheckinResult)> = Vec::new();
+        let mut done: std::collections::HashSet<String> = std::collections::HashSet::new();
+        loop {
+            let next = tokio::select! {
+                v = stream.next() => v,
+                _ = tokio::time::sleep_until(deadline) => {
+                    truncated = true;
+                    None
+                }
+            };
+            let Some(item) = next else {
+                break;
+            };
+            done.insert(item.0.clone());
+            buf.push(item.clone());
+            results.push(item);
+            if results.len() % 10 == 0 || save_each {
+                if let Err(e) = ctx.checkin_state.apply(&buf) {
+                    state_err = Some(format!("{e}"));
+                }
+                buf.clear();
+            }
+        }
+        drop(stream);
+        if truncated {
+            let left: Vec<String> = targets
+                .iter()
+                .filter(|s| !done.contains(&s.name))
+                .map(|s| s.name.clone())
+                .collect();
+            gw_runtime::checkin::save_pending(&root, &left);
+        }
+        if !buf.is_empty() {
+            if let Err(e) = ctx.checkin_state.apply(&buf) {
+                state_err = Some(format!("{e}"));
+            }
+        }
+    }
+    // 单站点失败重试（带退避）：只对瞬态失败补两次，验证码 / 永久拒绝 / 凭据错不重试。
     let mut retried = 0usize;
-    if !dry {
+    if !dry && !truncated {
         for round in 0..2usize {
             let retry_names: Vec<String> = results
                 .iter()
@@ -2476,8 +2575,6 @@ pub async fn run_checkin(
                 .filter(|(_, r)| {
                     !gw_runtime::checkin::is_captcha(&r.message)
                         && !gw_runtime::checkin::is_hopeless(&r.message)
-                        // 凭据类失败（密码错/账号失效）重试无意义，
-                        // 重打反而会把 cred_n 推到 3 次死标记
                         && !r.message.contains("登录失败")
                         && gw_runtime::checkin::is_transient(&r.message)
                 })
@@ -2505,10 +2602,16 @@ pub async fn run_checkin(
                 .checkin
                 .run(&retry_sites, false, concurrency.min(4).max(1))
                 .await;
-            // 用重试结果覆盖原结果（成功了就翻成 ok，仍然失败保留最新原因）
+            let mut applied: Vec<(String, gw_runtime::checkin::CheckinResult)> = Vec::new();
             for (name, r) in again {
                 if let Some(slot) = results.iter_mut().find(|(n, _)| *n == name) {
-                    slot.1 = r;
+                    slot.1 = r.clone();
+                }
+                applied.push((name, r));
+            }
+            if !applied.is_empty() {
+                if let Err(e) = ctx.checkin_state.apply(&applied) {
+                    state_err = Some(format!("{e}"));
                 }
             }
             if results.iter().all(|(_, r)| r.ok) {
@@ -2516,12 +2619,12 @@ pub async fn run_checkin(
             }
         }
     }
+    // 回写 `_ck_login_why.json`：今天成功签到的摘掉，今天打验证码未成功的补记。
+    if !dry {
+        let snap = ctx.checkin_state.snapshot();
+        gw_runtime::checkin::write_login_why(&root, &snap, &today);
+    }
     let ok = results.iter().filter(|(_, r)| r.ok).count();
-    let save_err = ctx
-        .checkin_state
-        .apply(&results)
-        .err()
-        .map(|e| format!("{e}"));
     Ok(json!({
         "ok": true,
         "attempted": total,
@@ -2529,10 +2632,12 @@ pub async fn run_checkin(
         "success": ok,
         "failed": total.saturating_sub(ok),
         "retried": retried,
+        "truncated": truncated,
         "dry": dry,
-        "state_error": save_err,
+        "state_error": state_err,
         "results": results.into_iter().map(|(n, r)| json!({
-            "name": n, "ok": r.ok, "message": r.message, "kind": r.kind, "ms": r.ms
+            "name": n, "ok": r.ok, "message": r.message, "kind": r.kind, "ms": r.ms,
+            "session_mode": r.session_mode, "balance": r.balance, "accounts": r.accounts,
         })).collect::<Vec<_>>(),
     }))
 }

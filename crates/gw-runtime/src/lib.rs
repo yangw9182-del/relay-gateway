@@ -11,6 +11,7 @@ pub mod bodyroom;
 pub mod bun_host;
 pub mod caps;
 pub mod checkin;
+pub mod checkin_engine;
 pub mod cli_bridge;
 pub mod compact;
 pub mod compactguard;
