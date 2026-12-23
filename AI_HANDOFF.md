@@ -61332,6 +61332,31 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen20.png`（`shot.py 5044 screen20.png`，1891×1010），窗口已收回托盘。
 - 本版内容：新增自绘 `text_input()` / `text_area()` 统一表单控件 —— `text_input` 为 28/30pt 圆角输入框（深 elevated / 浅 surface，聚焦强调色描边 0.75 + 外扩 1.5pt 2.0 宽强调色光晕，支持等宽字体与占位提示）；`text_area` 为圆角多行编辑框（可选代码编辑器样式，聚焦同样叠加强调描边与光晕）。替换 12 处默认 `TextEdit`：provider API Key / 字段输入、无 prompts 表单 API Key、OAuth 回调 URL、订阅 token 表单 6 项字段、访问令牌多行框、refresh_token、插件选项 JSON 编辑器、设置「国内出口目标数」、子密钥名称与每日限额。剩余 `TextEdit` 仅顶栏全局搜索、`search_box` 内部与两个新 helper。
 
+## 4.476 v0.2.373：Toast 提示条重做 — 语义类型图标、滑入淡入动画与倒计时进度条（视觉重做第十四批）
+
+### 4.476.1 背景
+
+- 全局提示条（`toast_overlay`）此前只有一条 36pt 深色胶囊：绿色小圆点 + 单行文字，没有成功/警告/失败区分，也没有入场动画与剩余时间反馈；操作失败与操作成功看起来完全一样。
+
+### 4.476.2 改动
+
+- `crates/gw-desktop/src/ui.rs` 重写 `toast_overlay`：
+  - 语义判定：文案含「失败 / 错误 / 无效 / 请填写 / 异常」→ 失败（Rose）；含「取消 / 未 / 请先 / 不存在」→ 警告（Amber）；其余 → 成功（Green）。
+  - 结构：40pt 高圆角 12 深色底（深色主题 `elevated`，浅色主题 `rgb(24,24,27)`），左侧 3pt 语义色竖条 + 20pt 淡染圆形图标（成功对勾 / 警告感叹号 / 失败叉号），文字左移对齐到 x+44，宽度按文案自适应（260–540pt）。
+  - 动画：出现后 0.18s 三次缓动淡入（`ui.set_opacity`）并从右侧滑入 14pt；动画结束后按 50ms 节流刷新（原为 400ms）。
+  - 底部倒计时进度条：2pt 高、左右内缩 14pt，按剩余时间（4.5s）线性收缩，语义色 0.85 透明度。
+  - 阴影加深为 `[0,8]` 20 模糊；深/浅主题边框分别使用主题 border 与 `rgb(60,60,66)`。
+
+### 4.476.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.476.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

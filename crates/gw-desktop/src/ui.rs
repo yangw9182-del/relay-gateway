@@ -1930,29 +1930,81 @@ impl NativeApp {
 
     fn toast_overlay(&mut self, ctx: &egui::Context, col: &Colors) {
         let Some((msg, at)) = self.toast.clone() else { return };
-        if at.elapsed().as_secs_f64() > 4.5 {
+        let t = at.elapsed().as_secs_f32();
+        const LIFE: f32 = 4.5;
+        if t > LIFE {
             self.toast = None;
             return;
         }
-        ctx.request_repaint_after(Duration::from_millis(400));
+        // 动画：0.18s 淡入 + 右侧 14pt 滑入；结束后按 50ms 刷新底部进度条
+        let anim = (t / 0.18).clamp(0.0, 1.0);
+        let ease = 1.0 - (1.0 - anim) * (1.0 - anim) * (1.0 - anim);
+        if anim < 1.0 {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
         let dark = col.dark;
+        // 语义判定：失败/错误类关键词 → 危险；取消/未开启/提示类 → 警告；其余 → 成功
+        let low = msg.as_str();
+        let is_fail = low.contains("失败") || low.contains("错误") || low.contains("无效") || low.contains("请填写") || low.contains("异常");
+        let is_warn = !is_fail && (low.contains("取消") || low.contains("未") || low.contains("请先") || low.contains("不存在"));
+        let (tint, glyph) = if is_fail {
+            (Tone::Rose.c500(), 2u8)
+        } else if is_warn {
+            (Tone::Amber.c500(), 1u8)
+        } else {
+            (Tone::Green.c500(), 0u8)
+        };
         let bg = if dark { col.elevated } else { Color32::from_rgb(24, 24, 27) };
+        let bd = if dark { pt::a(col.border, 0.9) } else { pt::a(Color32::from_rgb(60, 60, 66), 0.9) };
         let fg = if dark { col.ink } else { Color32::from_rgb(250, 250, 250) };
+        let sub = if dark { col.muted } else { Color32::from_rgb(161, 161, 170) };
         #[allow(deprecated)]
         egui::Area::new(egui::Id::new("rg_toast_area"))
-            .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-22.0, -22.0))
+            .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-22.0 + (1.0 - ease) * 14.0, -22.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
+                ui.set_opacity(ease);
                 let font = pt::ui_font(12.8);
                 let p = ui.painter().clone();
-                let w = (pt::tw(&p, &msg, &font) + 36.0).min(520.0);
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 36.0), Sense::hover());
-                pt::shadow(&p, rect, 12, [0, 6], 18, Color32::from_rgba_unmultiplied(0, 0, 0, if dark { 80 } else { 60 }));
+                let w = (pt::tw(&p, &msg, &font) + 62.0).clamp(260.0, 540.0);
+                let h = 40.0;
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+                pt::shadow(&p, rect, 12, [0, 8], 20, Color32::from_rgba_unmultiplied(0, 0, 0, if dark { 90 } else { 70 }));
                 p.rect_filled(rect, CornerRadius::same(12), bg);
-                p.rect(rect, CornerRadius::same(12), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(if dark { col.border } else { Color32::from_rgb(60, 60, 66) }, 0.9)), StrokeKind::Inside);
-                p.circle_filled(Pos2::new(rect.min.x + 15.0, rect.center().y), 3.0, Tone::Green.c500());
-                let clipped = ui.painter().with_clip_rect(Rect::from_min_max(Pos2::new(rect.min.x + 24.0, rect.min.y), Pos2::new(rect.max.x - 6.0, rect.max.y)));
-                clipped.text(Pos2::new(rect.min.x + 25.0, rect.center().y), Align2::LEFT_CENTER, msg, font, fg);
+                p.rect(rect, CornerRadius::same(12), Color32::TRANSPARENT, Stroke::new(1.0, bd), StrokeKind::Inside);
+                // 左侧 3pt 语义色条（跟随圆角裁切）
+                let bar = Rect::from_min_size(Pos2::new(rect.min.x + 0.0, rect.min.y + 5.0), Vec2::new(3.0, h - 10.0));
+                p.rect_filled(bar, CornerRadius::same(2), tint);
+                // 语义图标：成功=对勾，警告=感叹号，失败=叉
+                let c = Pos2::new(rect.min.x + 26.0, rect.center().y - 1.0);
+                let tinted = pt::mix(bg, tint, if dark { 0.26 } else { 0.22 });
+                p.circle_filled(c, 10.0, tinted);
+                match glyph {
+                    0 => {
+                        p.line_segment([Pos2::new(c.x - 4.2, c.y + 0.3), Pos2::new(c.x - 1.2, c.y + 3.3)], Stroke::new(1.7, tint));
+                        p.line_segment([Pos2::new(c.x - 1.2, c.y + 3.3), Pos2::new(c.x + 4.4, c.y - 3.2)], Stroke::new(1.7, tint));
+                    }
+                    1 => {
+                        p.line_segment([Pos2::new(c.x, c.y - 4.6), Pos2::new(c.x, c.y + 1.0)], Stroke::new(1.8, tint));
+                        p.circle_filled(Pos2::new(c.x, c.y + 3.8), 1.15, tint);
+                    }
+                    _ => {
+                        p.line_segment([Pos2::new(c.x - 3.6, c.y - 3.6), Pos2::new(c.x + 3.6, c.y + 3.6)], Stroke::new(1.7, tint));
+                        p.line_segment([Pos2::new(c.x + 3.6, c.y - 3.6), Pos2::new(c.x - 3.6, c.y + 3.6)], Stroke::new(1.7, tint));
+                    }
+                }
+                let clipped = ui.painter().with_clip_rect(Rect::from_min_max(Pos2::new(rect.min.x + 44.0, rect.min.y), Pos2::new(rect.max.x - 10.0, rect.max.y)));
+                clipped.text(Pos2::new(rect.min.x + 44.0, rect.center().y - 1.0), Align2::LEFT_CENTER, &msg, font, fg);
+                // 底部倒计时进度条（5pt 内缩，2pt 高，按剩余时间收缩）
+                let remain = (1.0 - t / LIFE).clamp(0.0, 1.0);
+                let track = Rect::from_min_size(Pos2::new(rect.min.x + 14.0, rect.max.y - 7.0), Vec2::new(w - 28.0, 2.0));
+                p.rect_filled(track, CornerRadius::same(1), pt::a(sub, 0.22));
+                if remain > 0.004 {
+                    let fill = Rect::from_min_size(track.min, Vec2::new(track.width() * remain, 2.0));
+                    p.rect_filled(fill, CornerRadius::same(1), pt::a(tint, 0.85));
+                }
             });
     }
 }
