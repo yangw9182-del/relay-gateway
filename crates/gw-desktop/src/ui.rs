@@ -1011,7 +1011,7 @@ impl NativeApp {
                         pill(ui, col, "支持签到", col.info());
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button(if enabled { "停用" } else { "启用" }).clicked() {
+                        if btn_small(ui, col, if enabled { "停用" } else { "启用" }).clicked() {
                             acts.push((
                                 "/api/providers/toggle",
                                 json!({"key": key, "enabled": !enabled}),
@@ -1019,13 +1019,13 @@ impl NativeApp {
                             ));
                         }
                         if signed_in {
-                            if jbool(p, "hasCheckin") && ui.button("签到").clicked() {
+                            if jbool(p, "hasCheckin") && btn_small(ui, col, "签到").clicked() {
                                 acts.push(("/api/providers/checkin", json!({"key": key}), "已提交签到"));
                             }
-                            if jbool(p, "hasUsage") && ui.button("查询额度").clicked() {
+                            if jbool(p, "hasUsage") && btn_small(ui, col, "查询额度").clicked() {
                                 acts.push(("/api/providers/usage", json!({"key": key}), "已查询额度"));
                             }
-                            if ui.button("退出登录").clicked() {
+                            if btn_ghost(ui, col, "退出登录").clicked() {
                                 acts.push(("/api/providers/logout", json!({"key": key}), "已退出登录"));
                             }
                         }
@@ -1096,11 +1096,9 @@ impl NativeApp {
                             };
                             let mut b = cur;
                             let ol = jstr(o, "label");
-                            let resp = ui.checkbox(
-                                &mut b,
-                                RichText::new(if ol.is_empty() { okey.as_str() } else { ol }).size(11.5).color(col.ink),
-                            );
-                            if resp.changed() {
+                            let ol_label = if ol.is_empty() { okey.clone() } else { ol.to_string() };
+                            let (ch, resp) = toggle_r(ui, col, &mut b, &ol_label);
+                            if ch {
                                 oval_new.insert(okey.clone(), Value::Bool(b));
                                 changed = true;
                             }
@@ -1161,7 +1159,7 @@ impl NativeApp {
                                 })
                                 .unwrap_or_else(|| cur.clone());
                             egui::ComboBox::from_id_salt(("prov_sel", key.as_str(), idx, pk.as_str()))
-                                .selected_text(sel_text)
+                                .selected_text(RichText::new(sel_text).size(12.0).color(col.ink))
                                 .width(150.0)
                                 .show_ui(ui, |ui| {
                                     for o in opts.iter() {
@@ -1231,7 +1229,7 @@ impl NativeApp {
                                 .find(|(a, _)| a == &ak_key)
                                 .map(|(_, b)| !b.trim().is_empty())
                                 .unwrap_or(false);
-                            if ui.add_enabled(has_key, egui::Button::new("导入 API Key")).clicked() {
+                            if btn_small_enabled(ui, col, has_key, "导入 API Key") {
                                 let mut im = serde_json::Map::new();
                                 let k = inputs
                                     .iter()
@@ -1312,7 +1310,7 @@ impl NativeApp {
                         _ => pill(ui, col, "失败", col.bad()),
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("取消").clicked() {
+                        if btn_ghost(ui, col, "取消").clicked() {
                             cancel = true;
                         }
                     });
@@ -1330,7 +1328,7 @@ impl NativeApp {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("一次性授权码：").size(12.0).color(col.muted));
                             ui.label(RichText::new(&fl.user_code).size(17.0).strong().monospace().color(col.ink));
-                            if ui.button("复制授权码").clicked() {
+                            if btn_small(ui, col, "复制授权码").clicked() {
                                 copy_code = true;
                             }
                         });
@@ -1340,7 +1338,7 @@ impl NativeApp {
                         ui.horizontal_wrapped(|ui| {
                             let show = if fl.url.is_empty() { &fl.verification_uri } else { &fl.url };
                             ui.label(RichText::new(format!("授权地址：{}", trunc(show, 110))).size(11.4).color(col.muted));
-                            if ui.button("重新打开浏览器").clicked() {
+                            if btn_small(ui, col, "重新打开浏览器").clicked() {
                                 reopen = true;
                             }
                         });
@@ -1574,9 +1572,10 @@ impl NativeApp {
         let mut x = rect.max.x;
         let ctrl_w = 36.0;
         let ctrl_h = 30.0;
+        let maxed = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
         // 关闭
         let xr = Rect::from_min_size(Pos2::new(x - ctrl_w, cy - ctrl_h / 2.0), Vec2::new(ctrl_w, ctrl_h));
-        let rx = ui.interact(xr, egui::Id::new("rg_win_close"), Sense::click());
+        let rx = ui.interact(xr, egui::Id::new("rg_win_close"), Sense::click()).on_hover_text("隐藏到托盘");
         if rx.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             p.rect_filled(xr, CornerRadius::same(7), Tone::Rose.c500());
@@ -1590,24 +1589,40 @@ impl NativeApp {
         x -= ctrl_w;
         // 最大化
         let xmr = Rect::from_min_size(Pos2::new(x - ctrl_w, cy - ctrl_h / 2.0), Vec2::new(ctrl_w, ctrl_h));
-        let rxm = ui.interact(xmr, egui::Id::new("rg_win_max"), Sense::click());
+        let rxm = ui
+            .interact(xmr, egui::Id::new("rg_win_max"), Sense::click())
+            .on_hover_text(if maxed { "还原" } else { "最大化" });
         if rxm.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             p.rect_filled(xmr, CornerRadius::same(7), col.soft(16));
         }
-        pt::icon(&p, Rect::from_center_size(xmr.center(), Vec2::splat(12.0)), Icon::Square, col.muted, 1.4);
+        pt::icon(
+            &p,
+            Rect::from_center_size(xmr.center(), Vec2::splat(12.0)),
+            if maxed { Icon::Restore } else { Icon::Square },
+            if rxm.hovered() { col.ink } else { col.muted },
+            1.4,
+        );
         if rxm.clicked() {
             toggle_max = true;
         }
         x -= ctrl_w;
         // 最小化到托盘
         let xnr = Rect::from_min_size(Pos2::new(x - ctrl_w, cy - ctrl_h / 2.0), Vec2::new(ctrl_w, ctrl_h));
-        let rxn = ui.interact(xnr, egui::Id::new("rg_win_min"), Sense::click());
+        let rxn = ui
+            .interact(xnr, egui::Id::new("rg_win_min"), Sense::click())
+            .on_hover_text("最小化到托盘");
         if rxn.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             p.rect_filled(xnr, CornerRadius::same(7), col.soft(16));
         }
-        pt::icon(&p, Rect::from_center_size(xnr.center(), Vec2::splat(13.0)), Icon::Minus, col.muted, 1.5);
+        pt::icon(
+            &p,
+            Rect::from_center_size(xnr.center(), Vec2::splat(13.0)),
+            Icon::Minus,
+            if rxn.hovered() { col.ink } else { col.muted },
+            1.5,
+        );
         if rxn.clicked() {
             close_win = true;
         }
@@ -1616,9 +1631,11 @@ impl NativeApp {
         x -= 6.0;
         // 工具按钮（从右到左：置顶、密钥、主题、刷新、命令面板）
         macro_rules! icon_tool {
-            ($x:expr, $id:expr, $ic:expr) => {{
+            ($x:expr, $id:expr, $ic:expr, $tip:expr) => {{
                 let r = Rect::from_min_size(Pos2::new($x - 29.0, cy - 14.5), Vec2::new(29.0, 29.0));
-                let resp = ui.interact(r, egui::Id::new($id), Sense::click());
+                let resp = ui
+                    .interact(r, egui::Id::new($id), Sense::click())
+                    .on_hover_text($tip);
                 let hov = resp.hovered();
                 if hov {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1629,11 +1646,11 @@ impl NativeApp {
                 resp.clicked()
             }};
         }
-        if icon_tool!(x, "rg_tb_pip", Icon::Pip) {
+        if icon_tool!(x, "rg_tb_pip", Icon::Pip, "窗口置顶") {
             toggle_top = true;
         }
         x -= 4.0;
-        if icon_tool!(x, "rg_tb_key", Icon::Key) {
+        if icon_tool!(x, "rg_tb_key", Icon::Key, "打开设置") {
             goto = Some(View::Settings);
         }
         x -= 4.0;
@@ -1643,7 +1660,9 @@ impl NativeApp {
         let lw = pt::tw(&p, label, &lf);
         let tw_w = 8.0 + 15.0 + 5.0 + lw + 9.0;
         let tr = Rect::from_min_size(Pos2::new(x - tw_w, cy - 14.5), Vec2::new(tw_w, 29.0));
-        let rt = ui.interact(tr, egui::Id::new("rg_tb_theme"), Sense::click());
+        let rt = ui
+            .interact(tr, egui::Id::new("rg_tb_theme"), Sense::click())
+            .on_hover_text("切换主题");
         let hov = rt.hovered();
         if hov {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1655,11 +1674,11 @@ impl NativeApp {
             cycle_theme = true;
         }
         x -= tw_w + 4.0;
-        if icon_tool!(x, "rg_tb_refresh", Icon::Refresh) {
+        if icon_tool!(x, "rg_tb_refresh", Icon::Refresh, "刷新全部数据") {
             force_refresh = true;
         }
         x -= 4.0;
-        if icon_tool!(x, "rg_tb_cmd", Icon::Command) {
+        if icon_tool!(x, "rg_tb_cmd", Icon::Command, "命令面板 (Ctrl+K)") {
             self.cmd_open = true;
             self.cmd_focus = true;
             self.cmd_query.clear();
@@ -1720,8 +1739,7 @@ impl NativeApp {
             self.hide_window();
         }
         if toggle_max {
-            let max = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!maxed));
         }
         if toggle_top {
             self.always_on_top = !self.always_on_top;
@@ -1759,24 +1777,32 @@ impl NativeApp {
         p.vline(rect.max.x - 0.5, rect.y_range(), Stroke::new(1.0, hl));
         // 底部状态区的高度（固定贴底）
         let bottom_h = 138.4;
-        let stats = self.cache.get("stats").cloned().unwrap_or(Value::Null);
-        let totals = stats.get("totals").cloned().unwrap_or(Value::Null);
-        let pool = stats.get("pool").cloned().unwrap_or(Value::Null);
-        let ck = stats.get("checkin").cloned().unwrap_or(Value::Null);
-        let req = stats.get("req").cloned().unwrap_or(Value::Null);
-        let mut badges: [Option<String>; 13] = Default::default();
-        if !stats.is_null() {
-            badges[view_bid(View::Groups)] = Some(fmt_compact(jf(&totals, "groups_alive")));
-            badges[view_bid(View::Accounts)] = Some(fmt_compact(jf(&totals, "accounts")));
-            badges[view_bid(View::Models)] = Some(group_num(jint(&totals, "models")));
-            badges[view_bid(View::Logs)] = Some(group_num(jint(&req, "ok") + jint(&req, "fail")));
-            badges[view_bid(View::Checkin)] = Some(if jbool(&ck, "running") {
-                "执行中".into()
-            } else {
-                group_num(jint(&ck, "ok_today"))
-            });
-            badges[view_bid(View::Pool)] = Some(group_num(jint(&pool, "alive")));
-        }
+        // 侧栏每帧只借用缓存读取需要的标量，不再把 stats 及其 5 个子树整份深拷贝。
+        let (badges, uptime): ([Option<String>; 13], i64) = {
+            let mut badges: [Option<String>; 13] = Default::default();
+            let mut uptime = 0i64;
+            if let Some(stats) = self.cache.get("stats") {
+                if !stats.is_null() {
+                    let null = Value::Null;
+                    let totals = stats.get("totals").unwrap_or(&null);
+                    let pool = stats.get("pool").unwrap_or(&null);
+                    let ck = stats.get("checkin").unwrap_or(&null);
+                    let req = stats.get("req").unwrap_or(&null);
+                    badges[view_bid(View::Groups)] = Some(fmt_compact(jf(totals, "groups_alive")));
+                    badges[view_bid(View::Accounts)] = Some(fmt_compact(jf(totals, "accounts")));
+                    badges[view_bid(View::Models)] = Some(group_num(jint(totals, "models")));
+                    badges[view_bid(View::Logs)] = Some(group_num(jint(req, "ok") + jint(req, "fail")));
+                    badges[view_bid(View::Checkin)] = Some(if jbool(ck, "running") {
+                        "执行中".into()
+                    } else {
+                        group_num(jint(ck, "ok_today"))
+                    });
+                    badges[view_bid(View::Pool)] = Some(group_num(jint(pool, "alive")));
+                    uptime = jint(stats, "uptime_ms");
+                }
+            }
+            (badges, uptime)
+        };
         let muted_fg = if dark { col.muted } else { Color32::from_rgb(102, 102, 110) };
         let row_x = rect.min.x + 12.0;
         let row_w = rect.width() - 34.0;
@@ -1877,7 +1903,6 @@ impl NativeApp {
         pt::tl(&p, "监听地址", cl, c2, 11.5, false, muted_fg);
         pt::tmono_r(&p, &self.listen, crr, c2, 11.0, col.ink);
         let c3 = card.min.y + 65.0;
-        let uptime = jint(&stats, "uptime_ms");
         pt::tl(&p, "连续运行", cl, c3, 11.5, false, muted_fg);
         pt::tr(&p, &fmt_dur(uptime), crr, c3, 11.5, false, col.ink);
         let btn_y = card.max.y + 9.0;
@@ -2283,6 +2308,104 @@ fn btn_soft(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
     )
 }
 
+/// 小号次级按钮（表格行/工具条：浅强调底 + 紧凑内边距）
+fn btn_small(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = egui::vec2(9.0, 4.0);
+        ui.add(
+            egui::Button::new(RichText::new(text).size(12.0).color(col.accent))
+                .fill(col.accent_soft(if col.dark { 34 } else { 24 }))
+                .stroke(Stroke::new(1.0, col.accent_soft(90)))
+                .corner_radius(CornerRadius::same(7)),
+        )
+    })
+    .inner
+}
+
+/// 小号次级按钮（带禁用态：禁用时中性底 + 淡字，且不可点击）
+fn btn_small_enabled(ui: &mut Ui, col: &Colors, enabled: bool, text: &str) -> bool {
+    let clicked = ui
+        .scope(|ui| {
+            ui.spacing_mut().button_padding = egui::vec2(9.0, 4.0);
+            let (fill, stroke, fg) = if enabled {
+                (
+                    col.accent_soft(if col.dark { 34 } else { 24 }),
+                    Stroke::new(1.0, col.accent_soft(90)),
+                    col.accent,
+                )
+            } else {
+                (
+                    pt::mix(col.surface, col.ink, if col.dark { 0.03 } else { 0.02 }),
+                    Stroke::new(1.0, col.border),
+                    pt::a(col.muted, 0.55),
+                )
+            };
+            ui.add(
+                egui::Button::new(RichText::new(text).size(12.0).color(fg))
+                    .fill(fill)
+                    .stroke(stroke)
+                    .corner_radius(CornerRadius::same(7)),
+            )
+            .clicked()
+        })
+        .inner;
+    enabled && clicked
+}
+
+/// 主操作按钮（带禁用态）
+fn btn_primary_enabled(ui: &mut Ui, col: &Colors, enabled: bool, text: &str) -> bool {
+    let clicked = ui
+        .scope(|ui| {
+            ui.spacing_mut().button_padding = egui::vec2(11.0, 5.0);
+            let (fill, fg) = if enabled {
+                (col.accent, pt::primary_fg(col))
+            } else {
+                (
+                    pt::mix(col.surface, col.ink, if col.dark { 0.07 } else { 0.05 }),
+                    pt::a(col.muted, 0.6),
+                )
+            };
+            ui.add(
+                egui::Button::new(RichText::new(text).size(12.4).strong().color(fg))
+                    .fill(fill)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(8)),
+            )
+            .clicked()
+        })
+        .inner;
+    enabled && clicked
+}
+
+/// 中性小按钮（取消 / 关闭选项 / 次要动作）
+fn btn_ghost(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = egui::vec2(9.0, 4.0);
+        ui.add(
+            egui::Button::new(RichText::new(text).size(12.0).color(col.ink))
+                .fill(pt::mix(col.surface, col.ink, if col.dark { 0.05 } else { 0.03 }))
+                .stroke(Stroke::new(1.0, col.border))
+                .corner_radius(CornerRadius::same(7)),
+        )
+    })
+    .inner
+}
+
+/// 危险操作小按钮（删除 / 卸载 / 断开 / 清空）
+fn btn_danger(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = egui::vec2(9.0, 4.0);
+        let bad = col.bad();
+        ui.add(
+            egui::Button::new(RichText::new(text).size(12.0).color(bad))
+                .fill(pt::a(bad, if col.dark { 0.11 } else { 0.08 }))
+                .stroke(Stroke::new(1.0, pt::a(bad, 0.36)))
+                .corner_radius(CornerRadius::same(7)),
+        )
+    })
+    .inner
+}
+
 /// 筛选胶囊（单选切换）
 fn chip(ui: &mut Ui, col: &Colors, selected: bool, text: &str) -> bool {
     let (fill, stroke, fg) = if selected {
@@ -2305,6 +2428,11 @@ fn chip(ui: &mut Ui, col: &Colors, selected: bool, text: &str) -> bool {
 
 /// 自绘开关（替代默认 egui checkbox，轨道 38×20 + 右侧文字一起命中）
 fn toggle(ui: &mut Ui, col: &Colors, on: &mut bool, label: &str) -> bool {
+    toggle_r(ui, col, on, label).0
+}
+
+/// 同 `toggle`，额外返回可挂提示/悬停的 `Response`。
+fn toggle_r(ui: &mut Ui, col: &Colors, on: &mut bool, label: &str) -> (bool, egui::Response) {
     let font = FontId::proportional(12.6);
     let galley = ui.painter().layout_no_wrap(label.to_string(), font, col.ink);
     let w = 38.0 + 10.0 + galley.size().x;
@@ -2327,7 +2455,7 @@ fn toggle(ui: &mut Ui, col: &Colors, on: &mut bool, label: &str) -> bool {
     p.circle_filled(c, 7.0, Color32::WHITE);
     let ty = rect.center().y - galley.size().y / 2.0;
     p.galley(Pos2::new(rect.min.x + 48.0, ty), galley, col.ink);
-    changed
+    (changed, resp)
 }
 
 /// 金额千分位格式化（保留 2 位小数）
@@ -2352,10 +2480,10 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
         let start = if total == 0 { 0 } else { offset.saturating_add(1) };
         let end = offset.saturating_add(limit).min(total);
         ui.label(RichText::new(format!("第 {} - {} 条 / 共 {} 条", start, end, total)).size(12.0).color(col.muted));
-        if ui.add_enabled(offset > 0, egui::Button::new("上一页")).clicked() {
+        if btn_small_enabled(ui, col, offset > 0, "上一页") {
             new_off = Some(offset.saturating_sub(limit));
         }
-        if ui.add_enabled(end < total, egui::Button::new("下一页")).clicked() {
+        if btn_small_enabled(ui, col, end < total, "下一页") {
             new_off = Some(offset.saturating_add(limit));
         }
     });
@@ -2609,7 +2737,7 @@ impl NativeApp {
                         } else {
                             pill(ui, col, "停用", col.muted);
                         }
-                        if ui.button(if on { "停用" } else { "启用" }).clicked() {
+                        if btn_small(ui, col, if on { "停用" } else { "启用" }).clicked() {
                             ops.push((
                                 format!("/api/groups/{}", enc(&id)),
                                 Some(json!({"enabled": !on})),
@@ -2640,7 +2768,7 @@ impl NativeApp {
         ui.horizontal(|ui| {
             search_box(ui, col, "搜索账号 / 站点…", &mut q, &mut q_changed);
             egui::ComboBox::from_id_salt("acc_status")
-                .selected_text(ST[status.min(4)])
+                .selected_text(RichText::new(ST[status.min(4)]).size(12.0).color(col.ink))
                 .width(110.0)
                 .show_ui(ui, |ui| {
                     for (i, s) in ST.iter().enumerate() {
@@ -2697,7 +2825,7 @@ impl NativeApp {
                         ui.label(RichText::new(format!("{} / {}", jint(a, "ok"), jint(a, "fail"))).size(12.0).color(col.muted));
                         ui.label(RichText::new(format!("{} ms", jint(a, "last_ms"))).size(12.0).color(col.muted));
                         ui.label(RichText::new(if jbool(a, "direct") { "直连".into() } else if jstr(a, "bound_proxy").is_empty() { "-".into() } else { trunc(jstr(a, "bound_proxy"), 18) }).size(11.5).color(col.muted));
-                        if ui.button(if on { "停用" } else { "启用" }).clicked() {
+                        if btn_small(ui, col, if on { "停用" } else { "启用" }).clicked() {
                             ops.push((
                                 format!("/api/groups/{}/account", enc(&gid)),
                                 Some(json!({"name": name, "enabled": !on})),
@@ -2750,10 +2878,10 @@ impl NativeApp {
                 .size(11.8)
                 .color(col.muted),
             );
-            if ui.button("刷新状态").clicked() {
+            if btn_small(ui, col, "刷新状态").clicked() {
                 refresh_view = true;
             }
-            if ui.button("打开 Web 面板").clicked() {
+            if btn_small(ui, col, "打开 Web 面板").clicked() {
                 open_panel = true;
             }
         });
@@ -2779,7 +2907,7 @@ impl NativeApp {
                         _ => pill(ui, col, "失败", col.bad()),
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("取消").clicked() {
+                        if btn_ghost(ui, col, "取消").clicked() {
                             cancel_flow = true;
                         }
                     });
@@ -2796,10 +2924,10 @@ impl NativeApp {
                         ui.label(RichText::new("在打开的网页中输入以下一次性授权码：").size(12.0).color(col.muted));
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&fl.user_code).size(18.0).strong().monospace().color(col.ink));
-                            if ui.button("复制授权码").clicked() {
+                            if btn_small(ui, col, "复制授权码").clicked() {
                                 copy_code = true;
                             }
-                            if !fl.verification_uri.is_empty() && ui.button("打开验证页").clicked() {
+                            if !fl.verification_uri.is_empty() && btn_small(ui, col, "打开验证页").clicked() {
                                 let _ = crate::open_external(&fl.verification_uri);
                             }
                         });
@@ -2808,7 +2936,7 @@ impl NativeApp {
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new(format!("授权地址：{}", trunc(&fl.auth_url, 96))).size(11.4).color(col.muted));
-                            if ui.button("重新打开浏览器").clicked() {
+                            if btn_small(ui, col, "重新打开浏览器").clicked() {
                                 reopen = true;
                             }
                         });
@@ -2827,8 +2955,7 @@ impl NativeApp {
                                     .hint_text("http://127.0.0.1:.../authorize?code=...")
                                     .font(pt::ui_font(12.0)),
                             );
-                            let ok_btn = ui.add_enabled(!fl.callback_in.trim().is_empty(), egui::Button::new("提交回调"));
-                            if ok_btn.clicked() {
+                            if btn_primary_enabled(ui, col, !fl.callback_in.trim().is_empty(), "提交回调") {
                                 submit_cb = true;
                             }
                         });
@@ -2872,7 +2999,7 @@ impl NativeApp {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("导入 {pname} 凭证（手动粘贴 Token）")).size(13.5).strong().color(col.ink));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("取消").clicked() {
+                        if btn_ghost(ui, col, "取消").clicked() {
                             cancel = true;
                         }
                     });
@@ -2918,7 +3045,7 @@ impl NativeApp {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     let can = !form.access_token.trim().is_empty();
-                    if ui.add_enabled(can, egui::Button::new("保存并导入")).clicked() {
+                    if btn_primary_enabled(ui, col, can, "保存并导入") {
                         save = true;
                     }
                     if !can {
@@ -2991,7 +3118,7 @@ impl NativeApp {
                         pill(ui, col, "未启用（零开销）", col.muted);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button(if on { "停用" } else { "启用" }).clicked() {
+                        if btn_small(ui, col, if on { "停用" } else { "启用" }).clicked() {
                             ops.push((
                                 format!("/api/subs/{}/toggle", enc(&id)),
                                 Some(json!({"enabled": !on})),
@@ -3023,20 +3150,20 @@ impl NativeApp {
                 }
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    if mloc && ui.button("一键本机导入").clicked() {
+                    if mloc && btn_small(ui, col, "一键本机导入").clicked() {
                         ops.push((
                             format!("/api/subs/{}/import-local", enc(&id)),
                             Some(json!({})),
                             String::new(),
                         ));
                     }
-                    if mob && ui.button("浏览器 OAuth 登录").clicked() {
+                    if mob && btn_small(ui, col, "浏览器 OAuth 登录").clicked() {
                         logins.push((id.clone(), "browser".to_string()));
                     }
-                    if mdev && ui.button("Device Code 授权").clicked() {
+                    if mdev && btn_small(ui, col, "Device Code 授权").clicked() {
                         logins.push((id.clone(), "device".to_string()));
                     }
-                    if ui.button("手动导入 Token").clicked() {
+                    if btn_small(ui, col, "手动导入 Token").clicked() {
                         token_sel = Some((id.clone(), name.clone()));
                     }
                     let can_checkin = matches!(
@@ -3044,7 +3171,7 @@ impl NativeApp {
                         "workbuddy" | "workbuddy_intl" | "trae" | "qoder" | "codearts" | "doubao"
                     );
                     if can_checkin && jint(p, "account_count") > 0 {
-                        if ui.button("签到 & 领活动").clicked() {
+                        if btn_small(ui, col, "签到 & 领活动").clicked() {
                             ops.push((
                                 format!("/api/subs/{}/checkin", enc(&id)),
                                 Some(json!({})),
@@ -3110,28 +3237,28 @@ impl NativeApp {
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if armed {
-                                    if ui.button("确认删除").clicked() {
+                                    if btn_danger(ui, col, "确认删除").clicked() {
                                         dels.push((
                                             format!("/api/subs/{}/accounts/{}", enc(&id), enc(&aid)),
                                             "账号已删除".into(),
                                         ));
                                         self.sub_confirm = None;
                                     }
-                                    if ui.button("取消").clicked() {
+                                    if btn_ghost(ui, col, "取消").clicked() {
                                         self.sub_confirm = None;
                                     }
                                 } else {
-                                    if ui.button("删除").clicked() {
+                                    if btn_danger(ui, col, "删除").clicked() {
                                         self.sub_confirm = Some((id.clone(), aid.clone()));
                                     }
-                                    if ui.button(if a_on { "停用" } else { "启用" }).clicked() {
+                                    if btn_small(ui, col, if a_on { "停用" } else { "启用" }).clicked() {
                                         ops.push((
                                             format!("/api/subs/{}/accounts/{}", enc(&id), enc(&aid)),
                                             Some(json!({"enabled": !a_on})),
                                             if a_on { "账号已停用".into() } else { "账号已启用".into() },
                                         ));
                                     }
-                                    if ui.button("刷新").clicked() {
+                                    if btn_small(ui, col, "刷新").clicked() {
                                         ops.push((
                                             format!("/api/subs/{}/accounts/{}/refresh", enc(&id), enc(&aid)),
                                             Some(json!({})),
@@ -3238,10 +3365,10 @@ impl NativeApp {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if connected {
-                            if ui.button("断开").clicked() {
+                            if btn_danger(ui, col, "断开").clicked() {
                                 ops.push((format!("/api/clients/{}/disconnect", enc(&id)), None, "已断开".into()));
                             }
-                        } else if ui.button("接入").clicked() {
+                        } else if btn_small(ui, col, "接入").clicked() {
                             ops.push((format!("/api/clients/{}/connect", enc(&id)), None, "已接入".into()));
                         }
                     });
@@ -3313,7 +3440,7 @@ impl NativeApp {
             });
             if shown < filtered.len() {
                 ui.add_space(6.0);
-                if ui.button(format!("显示更多（还有 {} 个）", filtered.len() - shown)).clicked() {
+                if btn_ghost(ui, col, &format!("显示更多（还有 {} 个）", filtered.len() - shown)).clicked() {
                     show_more = true;
                 }
             }
@@ -3326,15 +3453,13 @@ impl NativeApp {
     // ---------- 监控与流水 ----------
     fn view_logs(&mut self, ui: &mut Ui, col: &Colors) {
         page_header(ui, col, "监控与流水", "实时请求日志与调用流水");
-        let calls = self.cached(self.view.id()).unwrap_or(Value::Null).get("calls").cloned().map(|c| Value::Array(c.as_array().cloned().unwrap_or_default())).unwrap_or(Value::Null);
         let calls_doc = self.cached(self.view.id()).unwrap_or(Value::Null);
-        let _ = calls;
         let ck = self.cached("checkin_status").unwrap_or(Value::Null);
-        let summary = calls_doc.get("summary").cloned().unwrap_or(Value::Null);
+        let summary = calls_doc.get("summary").unwrap_or(&Value::Null);
         ui.columns(4, |cols| {
-            kpi(&mut cols[0], col, "近期调用", &group_num(jint(&summary, "total")), &format!("成功 {} · 失败 {}", jint(&summary, "ok"), jint(&summary, "fail")), col.accent);
-            kpi(&mut cols[1], col, "平均延迟", &format!("{} ms", jint(&summary, "avg_ms")), &format!("首字 {} ms", jint(&summary, "ttft_avg_ms")), col.ink);
-            kpi(&mut cols[2], col, "Token", &group_num(jint(&summary, "prompt_tokens") + jint(&summary, "completion_tokens")), &format!("输入 {} · 输出 {}", group_num(jint(&summary, "prompt_tokens")), group_num(jint(&summary, "completion_tokens"))), col.info());
+            kpi(&mut cols[0], col, "近期调用", &group_num(jint(summary, "total")), &format!("成功 {} · 失败 {}", jint(summary, "ok"), jint(summary, "fail")), col.accent);
+            kpi(&mut cols[1], col, "平均延迟", &format!("{} ms", jint(summary, "avg_ms")), &format!("首字 {} ms", jint(summary, "ttft_avg_ms")), col.ink);
+            kpi(&mut cols[2], col, "Token", &group_num(jint(summary, "prompt_tokens") + jint(summary, "completion_tokens")), &format!("输入 {} · 输出 {}", group_num(jint(summary, "prompt_tokens")), group_num(jint(summary, "completion_tokens"))), col.info());
             kpi(&mut cols[3], col, "签到状态", &format!("{} / {}", jint(&ck, "ok_today"), jint(&ck, "sites")), &format!("失败 {} · 运行中 {}", jint(&ck, "failing"), if jbool(&ck, "running") { "是" } else { "否" }), col.ok());
         });
         ui.add_space(10.0);
@@ -3395,7 +3520,7 @@ impl NativeApp {
         let mut fail_only = self.hist_only_fail;
         let mut ops: Vec<(String, Option<Value>, String)> = Vec::new();
         ui.horizontal(|ui| {
-            if ui.checkbox(&mut fail_only, "仅看失败").changed() {
+            if toggle(ui, col, &mut fail_only, "仅看失败") {
                 self.hist_only_fail = fail_only;
                 self.hist_offset = 0;
             }
@@ -3405,7 +3530,7 @@ impl NativeApp {
             if !enabled && btn_primary(ui, col, "开启历史记录").clicked() {
                 ops.push(("/api/calls/history/config".into(), Some(json!({"enabled": true, "max_rows": 50000})), "已开启调用历史".into()));
             }
-            if enabled && ui.button("清空历史").clicked() {
+            if enabled && btn_danger(ui, col, "清空历史").clicked() {
                 self.api.delete("/api/calls/history", Some("已清空调用历史".into()), vec!["stats", "series", "view"]);
             }
         });
@@ -3462,7 +3587,7 @@ impl NativeApp {
         const FL: [&str; 6] = ["全部", "待签到", "跳过", "失败", "走网关", "大额"];
         ui.horizontal(|ui| {
             search_box(ui, col, "搜索站点名 / 域名…", &mut q, &mut q_changed);
-            egui::ComboBox::from_id_salt("site_filter").selected_text(FL[filter.min(5)]).width(100.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("site_filter").selected_text(RichText::new(FL[filter.min(5)]).size(12.0).color(col.ink)).width(100.0).show_ui(ui, |ui| {
                 for (i, f) in FL.iter().enumerate() {
                     if ui.selectable_value(&mut filter, i, *f).changed() {
                         filter_changed = true;
@@ -3558,13 +3683,13 @@ impl NativeApp {
                 }
             }
             ui.add_space(12.0);
-            if ui.button("刷新代理池").clicked() {
+            if btn_small(ui, col, "刷新代理池").clicked() {
                 ops.push(("/api/proxy/refresh".into(), Some(json!({"verify": false, "limit": 0})), "已触发代理池刷新".into()));
             }
-            if ui.button("验证存活").clicked() {
+            if btn_small(ui, col, "验证存活").clicked() {
                 ops.push(("/api/proxy/refresh".into(), Some(json!({"verify": true, "limit": 0})), "已触发存活验证".into()));
             }
-            if ui.button("全部换新出口").clicked() {
+            if btn_small(ui, col, "全部换新出口").clicked() {
                 ops.push(("/api/proxy/rebind".into(), Some(json!({"account": null})), "已触发全部换新出口".into()));
             }
         });
@@ -3576,11 +3701,11 @@ impl NativeApp {
                 if countries.is_empty() {
                     empty_hint(ui, col, false, "暂无国家分布");
                 } else {
+                    let maxn = countries.iter().map(|x| jint(x, "n")).max().unwrap_or(1).max(1) as f32;
                     egui::Grid::new("tbl_countries").num_columns(3).striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
                         for c in countries.iter().take(24) {
                             ui.label(RichText::new(jstr(c, "code")).size(12.2).strong().color(col.ink).monospace());
                             ui.label(RichText::new(group_num(jint(c, "n"))).size(12.0).color(col.ink));
-                            let maxn = countries.iter().map(|x| jint(x, "n")).max().unwrap_or(1).max(1) as f32;
                             let w = (jint(c, "n") as f32 / maxn * 140.0).max(2.0);
                             let (rect, _) = ui.allocate_exact_size(Vec2::new(150.0, 10.0), Sense::hover());
                             ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, Vec2::new(w, rect.height())), CornerRadius::same(2), col.accent);
@@ -3663,7 +3788,12 @@ impl NativeApp {
                 ui.horizontal(|ui| {
                     pill(ui, col, if running { "运行中" } else { "未启动" }, if running { col.ok() } else { col.muted });
                     ui.label(RichText::new(format!("监听 {}", jstr(&st, "bind"))).size(12.0).color(col.ink).monospace());
-                    if ui.button(if running { "停止" } else { "启动" }).clicked() {
+                    let toggled = if running {
+                        btn_danger(ui, col, "停止").clicked()
+                    } else {
+                        btn_small(ui, col, "启动").clicked()
+                    };
+                    if toggled {
                         ops.push(("/api/https".into(), Some(json!({"enabled": !running, "bind": null})), if running { "HTTPS 已停止".into() } else { "HTTPS 已启动".into() }));
                     }
                 });
@@ -3694,7 +3824,7 @@ impl NativeApp {
                 } else {
                     egui::Grid::new("tbl_byp").num_columns(3).striped(true).spacing([10.0, 6.0]).show(ui, |ui| {
                         for p in byp.iter().take(16) {
-                            ui.label(RichText::new(trunc(jstr(p, "provider").to_string().as_str(), 24)).size(12.0).color(col.ink));
+                            ui.label(RichText::new(trunc(jstr(p, "provider"), 24)).size(12.0).color(col.ink));
                             ui.label(RichText::new(format!("{} 次", jint(p, "requests"))).size(11.8).color(col.muted));
                             ui.label(RichText::new(format!("${:.4}", jf(p, "cost_usd"))).size(11.8).color(col.muted));
                             ui.end_row();
@@ -3771,19 +3901,19 @@ impl NativeApp {
                             pill(ui, col, "已停用", col.muted);
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("卸载").clicked() {
+                            if btn_danger(ui, col, "卸载").clicked() {
                                 ops.push(("/api/plugins/market/uninstall".into(), Some(json!({"package": pkg})), format!("已卸载 {}", pkg)));
                             }
-                            if ui.button(if on { "停用" } else { "启用" }).clicked() {
+                            if btn_small(ui, col, if on { "停用" } else { "启用" }).clicked() {
                                 ops.push(("/api/plugins/market/toggle".into(), Some(json!({"package": pkg, "enabled": !on})), if on { "插件已停用".into() } else { "插件已启用".into() }));
                             }
                             // 只有 kind == "page" 的插件会提供独立页面；其它类型（middleware / tools / agent / provider）不产生界面入口
-                            if on && kind == "page" && ui.button("打开页面").clicked() {
+                            if on && kind == "page" && btn_small(ui, col, "打开页面").clicked() {
                                 let url = format!("{}/api/plugins/market/page?package={}", self.base_url, enc(jstr(p, "package")));
                                 let _ = crate::open_external(&url);
                             }
                             // §4.438：每个已安装插件都有「选项」配置入口（zcode 的 free_first 等）
-                            if ui.button(if editing { "关闭选项" } else { "选项" }).clicked() {
+                            if btn_ghost(ui, col, if editing { "关闭选项" } else { "选项" }).clicked() {
                                 if editing {
                                     opt_close = true;
                                 } else {
@@ -3827,7 +3957,7 @@ impl NativeApp {
                                 if pkg.contains("zcode") {
                                     let parsed: Value = serde_json::from_str(if opt_text.trim().is_empty() { "{}" } else { opt_text.trim() }).unwrap_or_else(|_| json!({}));
                                     let mut ff = parsed.get("free_first").and_then(|v| v.as_bool()).unwrap_or(true);
-                                    if ui.checkbox(&mut ff, RichText::new("优先用免费额度（free_first）").size(12.0).color(col.ink)).changed() {
+                                    if toggle(ui, col, &mut ff, "优先用免费额度（free_first）") {
                                         let mut m = match serde_json::from_str::<Value>(if opt_text.trim().is_empty() { "{}" } else { opt_text.trim() }) {
                                             Ok(Value::Object(m)) => m,
                                             _ => serde_json::Map::new(),
@@ -3848,10 +3978,10 @@ impl NativeApp {
                                     ui.label(RichText::new(e).size(11.4).color(col.bad()));
                                 }
                                 ui.horizontal(|ui| {
-                                    if ui.button("保存选项").clicked() {
+                                    if btn_primary(ui, col, "保存选项").clicked() {
                                         opt_save = true;
                                     }
-                                    if ui.button("取消").clicked() {
+                                    if btn_ghost(ui, col, "取消").clicked() {
                                         opt_close = true;
                                     }
                                     let defs = p.get("default_options").cloned().unwrap_or(Value::Null);
@@ -3897,11 +4027,11 @@ impl NativeApp {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if has {
                                 pill(ui, col, "已安装", col.ok());
-                                if page_ready && ui.button("打开页面").clicked() {
+                                if page_ready && btn_small(ui, col, "打开页面").clicked() {
                                     let url = format!("{}/api/plugins/market/page?package={}", self.base_url, enc(jstr(p, "package")));
                                     let _ = crate::open_external(&url);
                                 }
-                            } else if jbool(p, "installable") && ui.button("安装").clicked() {
+                            } else if jbool(p, "installable") && btn_primary(ui, col, "安装").clicked() {
                                 ops.push(("/api/plugins/market/install".into(), Some(json!({"package": pkg})), format!("已安装 {}", pkg)));
                             }
                         });
@@ -4099,13 +4229,13 @@ impl NativeApp {
                     ops.push(("/api/sys/awake".into(), Some(json!({"enabled": awake})), if awake { "已开启防休眠".into() } else { "已关闭防休眠".into() }));
                 }
                 ui.horizontal(|ui| {
-                    if ui.button("重载配置").clicked() {
+                    if btn_small(ui, col, "重载配置").clicked() {
                         ops.push(("/api/reload".into(), None, "配置已重载".into()));
                     }
-                    if ui.button("打开配置目录").clicked() {
+                    if btn_small(ui, col, "打开配置目录").clicked() {
                         crate::open_config_dir(&self.config_path);
                     }
-                    if ui.button("切换配置文件…").clicked() {
+                    if btn_small(ui, col, "切换配置文件…").clicked() {
                         // 文件选择 + 写 pending_config.txt，退出后重启进程加载新配置
                         if let Some(p) = crate::pick_config_file_dialog() {
                             match validate_config(&p) {
@@ -4164,10 +4294,10 @@ impl NativeApp {
                             pill(ui, col, "停用", col.muted);
                         }
                         ui.horizontal(|ui| {
-                            if ui.button(if on { "停用" } else { "启用" }).clicked() {
+                            if btn_small(ui, col, if on { "停用" } else { "启用" }).clicked() {
                                 ops.push((format!("/api/keys/{}/toggle", enc(&id)), Some(json!({"enabled": !on})), if on { "子密钥已停用".into() } else { "子密钥已启用".into() }));
                             }
-                            if ui.button("删除").clicked() {
+                            if btn_danger(ui, col, "删除").clicked() {
                                 self.api.delete(&format!("/api/keys/{}", enc(&id)), Some("子密钥已删除".into()), vec!["stats", "series", "view"]);
                             }
                         });

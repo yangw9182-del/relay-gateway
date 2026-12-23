@@ -567,6 +567,7 @@ pub enum Icon {
     Pip,
     Minus,
     Square,
+    Restore,
     X,
     Lock,
     Sparkles,
@@ -768,6 +769,11 @@ pub fn icon(p: &Painter, rect: Rect, kind: Icon, color: Color32, sw: f32) {
         }
         Icon::Minus => i.ln(0.2, 0.5, 0.8, 0.5),
         Icon::Square => i.rect(0.22, 0.22, 0.78, 0.78, 1),
+        Icon::Restore => {
+            // 叠放的两个圆角方框（最大化后还原）
+            i.rect(0.30, 0.16, 0.86, 0.72, 1);
+            i.poly(&[(0.24, 0.30), (0.14, 0.30), (0.14, 0.86), (0.70, 0.86), (0.70, 0.76)], false);
+        }
         Icon::X => {
             i.ln(0.2, 0.2, 0.8, 0.8);
             i.ln(0.8, 0.2, 0.2, 0.8);
