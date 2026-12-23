@@ -3605,12 +3605,11 @@ impl NativeApp {
             let mut submit_cb = false;
             card(ui, col, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("授权登录：{}（{}）", fl.provider_name, fl.mode))
-                            .size(13.5)
-                            .strong()
-                            .color(col.ink),
-                    );
+                    ui.spacing_mut().item_spacing.x = 7.0;
+                    let (tr, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
+                    ui.painter().rect_filled(tr, CornerRadius::same(1), col.accent);
+                    ui.label(RichText::new(format!("授权登录：{}", fl.provider_name)).size(13.5).strong().color(col.ink));
+                    pill(ui, col, &fl.mode, col.info());
                     match fl.status.as_str() {
                         "pending" => pill(ui, col, "等待授权…", col.warn()),
                         "done" => pill(ui, col, "登录成功", col.ok()),
@@ -3633,7 +3632,14 @@ impl NativeApp {
                         ui.add_space(4.0);
                         ui.label(RichText::new("在打开的网页中输入以下一次性授权码：").size(12.0).color(col.muted));
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(&fl.user_code).size(18.0).strong().monospace().color(col.ink));
+                            egui::Frame::new()
+                                .fill(pt::mix(col.surface, col.accent, if col.dark { 0.10 } else { 0.06 }))
+                                .stroke(Stroke::new(1.0, pt::a(col.accent, 0.35)))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(12, 4))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(&fl.user_code).size(18.0).strong().monospace().color(col.accent));
+                                });
                             if btn_small(ui, col, "复制授权码").clicked() {
                                 copy_code = true;
                             }
@@ -3706,39 +3712,48 @@ impl NativeApp {
             let mut cancel = false;
             card(ui, col, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("导入 {pname} 凭证（手动粘贴 Token）")).size(13.5).strong().color(col.ink));
+                    // v0.2.392：标题刻度 + Token 胶囊，与提供商卡片同一视觉语言
+                    ui.spacing_mut().item_spacing.x = 7.0;
+                    let (tk, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
+                    ui.painter().rect_filled(tk, CornerRadius::same(1), col.accent);
+                    ui.label(RichText::new(format!("导入 {pname} 凭证")).size(13.5).strong().color(col.ink));
+                    pill(ui, col, "手动 Token", col.info());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if btn_ghost(ui, col, "取消").clicked() {
                             cancel = true;
                         }
                     });
                 });
-                ui.add_space(4.0);
-                egui::Grid::new("sub_token_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                    ui.label(RichText::new("账号备注名").size(12.0).color(col.muted));
+                ui.add_space(6.0);
+                egui::Grid::new("sub_token_grid").num_columns(2).spacing([10.0, 7.0]).show(ui, |ui| {
+                    let fl = |ui: &mut Ui, t: &str| {
+                        ui.label(RichText::new(t).size(11.6).strong().color(col.muted));
+                    };
+                    fl(ui, "账号备注名");
                     text_input(ui, col, &mut form.label, "账号备注名（如 主号 / 团队号）", 340.0, 28.0, false, 12.0);
                     ui.end_row();
-                    ui.label(RichText::new("user_id").size(12.0).color(col.muted));
+                    fl(ui, "user_id");
                     text_input(ui, col, &mut form.user_id, "可选", 340.0, 28.0, false, 12.0);
                     ui.end_row();
-                    ui.label(RichText::new("enterprise_id").size(12.0).color(col.muted));
+                    fl(ui, "enterprise_id");
                     text_input(ui, col, &mut form.enterprise_id, "可选（企业号）", 340.0, 28.0, false, 12.0);
                     ui.end_row();
-                    ui.label(RichText::new("domain").size(12.0).color(col.muted));
+                    fl(ui, "domain");
                     text_input(ui, col, &mut form.domain, "可选（私有化域名）", 340.0, 28.0, false, 12.0);
                     ui.end_row();
-                    ui.label(RichText::new("project_id").size(12.0).color(col.muted));
+                    fl(ui, "project_id");
                     text_input(ui, col, &mut form.project_id, "可选", 340.0, 28.0, false, 12.0);
                     ui.end_row();
-                    ui.label(RichText::new("base_url_override").size(12.0).color(col.muted));
+                    fl(ui, "base_url_override");
                     text_input(ui, col, &mut form.base_url_override, "可选（自定义 API 基址）", 340.0, 28.0, false, 12.0);
                     ui.end_row();
                 });
-                ui.add_space(4.0);
-                ui.label(RichText::new("access_token（必填）").size(12.0).color(col.muted));
+                ui.add_space(6.0);
+                ui.label(RichText::new("access_token").size(11.6).strong().color(col.ink));
+                ui.label(RichText::new("必填").size(10.8).color(col.bad()));
                 text_area(ui, col, &mut form.access_token, "access_token / Cloud-IDE-JWT / sk-ant-oat...", 3, true, 11.5, false);
                 ui.add_space(4.0);
-                ui.label(RichText::new("refresh_token（可选，用于自动续期）").size(12.0).color(col.muted));
+                ui.label(RichText::new("refresh_token（可选，用于自动续期）").size(11.6).strong().color(col.muted));
                 text_input(ui, col, &mut form.refresh_token, "refresh_token（可选）", ui.available_width().max(300.0), 30.0, true, 11.5);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -4267,9 +4282,12 @@ impl NativeApp {
                     for c in rows {
                         ui.label(RichText::new(trunc(jstr(c, "model"), 36)).size(12.0).color(col.ink).monospace());
                         ui.label(RichText::new(trunc(jstr(c, "account"), 20)).size(12.0).color(col.muted));
-                        ui.label(RichText::new(format!("{} ms", jint(c, "ms"))).size(12.0).color(col.ink));
-                        ui.label(RichText::new(format!("{} ms", jint(c, "ttft_ms"))).size(12.0).color(col.muted));
-                        ui.label(RichText::new(format!("{} / {}", jint(c, "prompt_tokens"), jint(c, "completion_tokens"))).size(12.0).color(col.muted));
+                        let ms = jint(c, "ms");
+                        let ms_col = if ms <= 1500 { col.ok() } else if ms <= 6000 { col.ink } else { col.warn() };
+                        ui.label(RichText::new(format!("{} ms", ms)).size(12.0).color(ms_col).monospace());
+                        let ttft = jint(c, "ttft_ms");
+                        ui.label(RichText::new(format!("{} ms", ttft)).size(12.0).color(if ttft > 0 { col.ink } else { col.muted }).monospace());
+                        ui.label(RichText::new(format!("{} / {}", jint(c, "prompt_tokens"), jint(c, "completion_tokens"))).size(12.0).color(col.muted).monospace());
                         let ok = c.get("ok").and_then(|x| x.as_bool()).unwrap_or(jint(c, "ok") > 0);
                         pill(ui, col, if ok { "成功" } else { "失败" }, if ok { col.ok() } else { col.bad() });
                         row_end(ui);
@@ -4527,13 +4545,13 @@ impl NativeApp {
                         for c in countries.iter().take(24) {
                             ui.label(RichText::new(jstr(c, "code")).size(12.2).strong().color(col.ink).monospace());
                             let n = jint(c, "n");
-                            ui.label(RichText::new(group_num(n)).size(12.0).color(col.ink));
+                            ui.label(RichText::new(group_num(n)).size(12.0).strong().color(col.ink).monospace());
                             let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 10.0), Sense::hover());
                             let track = Rect::from_min_size(Pos2::new(rect.min.x, rect.min.y + 3.0), Vec2::new(bar_w, 4.0));
-                            ui.painter().rect_filled(track, CornerRadius::same(3), pt::a(col.muted, 0.14));
+                            ui.painter().rect_filled(track, CornerRadius::same(3), pt::mix(col.surface, col.accent, if col.dark { 0.10 } else { 0.07 }));
                             let w = (n as f32 / maxn * bar_w).max(3.0);
                             pt::paint_tex_cr(ui.painter(), &self.grads.region, Rect::from_min_size(track.min, Vec2::new(w, 4.0)), CornerRadius::same(3), Stroke::NONE);
-                            ui.label(RichText::new(format!("{:.1}%", n as f32 / sumn * 100.0)).size(11.5).color(col.muted));
+                            ui.label(RichText::new(format!("{:.1}%", n as f32 / sumn * 100.0)).size(11.5).color(col.muted).monospace());
                             row_end(ui);
                         }
                     });
@@ -4552,9 +4570,11 @@ impl NativeApp {
                         row_end(ui);
                         for s in samples.iter().take(30) {
                             ui.label(RichText::new(trunc(jstr(s, "url"), 36)).size(11.5).color(col.ink).monospace());
-                            ui.label(RichText::new(jstr(s, "region")).size(11.6).color(col.muted));
-                            ui.label(RichText::new(jstr(s, "country")).size(11.6).color(col.muted));
-                            ui.label(RichText::new(format!("{} ms", jint(s, "latency_ms"))).size(11.6).color(col.ink));
+                            ui.label(RichText::new(jstr(s, "region")).size(11.4).color(col.muted).monospace());
+                            ui.label(RichText::new(jstr(s, "country")).size(11.4).color(col.muted).monospace());
+                            let lat = jint(s, "latency_ms");
+                            let lat_col = if jint(s, "ok") <= 0 { col.bad() } else if lat <= 1500 { col.ok() } else if lat <= 6000 { col.ink } else { col.warn() };
+                            ui.label(RichText::new(format!("{} ms", lat)).size(11.6).color(lat_col).monospace());
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
                                 let (dr, _) = ui.allocate_exact_size(Vec2::new(6.0, 12.0), Sense::hover());
@@ -4605,9 +4625,9 @@ impl NativeApp {
                         row_end(ui);
                         for p in pricing.iter().take(40) {
                             ui.label(RichText::new(trunc(jstr(p, "id"), 38)).size(11.8).color(col.ink).monospace());
-                            ui.label(RichText::new(format!("${:.3}", jf(p, "input_per_1m"))).size(11.8).color(col.muted));
-                            ui.label(RichText::new(format!("${:.3}", jf(p, "output_per_1m"))).size(11.8).color(col.muted));
-                            ui.label(RichText::new(format!("${:.3}", jf(p, "cache_read_per_1m"))).size(11.8).color(col.muted));
+                            ui.label(RichText::new(format!("${:.3}", jf(p, "input_per_1m"))).size(11.8).color(col.ink).monospace());
+                            ui.label(RichText::new(format!("${:.3}", jf(p, "output_per_1m"))).size(11.8).color(col.ink).monospace());
+                            ui.label(RichText::new(format!("${:.3}", jf(p, "cache_read_per_1m"))).size(11.8).color(if jf(p, "cache_read_per_1m") > 0.0 { col.ok() } else { col.muted }).monospace());
                             row_end(ui);
                         }
                     });
@@ -4665,9 +4685,14 @@ impl NativeApp {
                         p.text(Pos2::new(rr.max.x - 30.0, rr.min.y + 9.0), Align2::RIGHT_CENTER, &meta, pt::ui_font(11.5), col.muted);
                         p.text(Pos2::new(rr.max.x - 1.0, rr.min.y + 9.0), Align2::RIGHT_CENTER, &format!("${:.4}", jf(pt_entry, "cost_usd")), pt::mono_font(11.2), col.ink);
                         let track = Rect::from_min_max(Pos2::new(rr.min.x + 1.0, rr.max.y - 7.0), Pos2::new(rr.max.x - 1.0, rr.max.y - 3.0));
-                        p.rect_filled(track, CornerRadius::same(2), pt::a(col.muted, 0.12));
+                        p.rect_filled(track, CornerRadius::same(2), pt::mix(col.surface, col.accent, if col.dark { 0.10 } else { 0.07 }));
                         let w = ((track.width()) * (rq as f32 / max_req).clamp(0.0, 1.0)).max(3.0);
-                        p.rect_filled(Rect::from_min_size(track.min, Vec2::new(w, 4.0)), CornerRadius::same(2), pt::a(col.accent, if col.dark { 0.85 } else { 0.78 }));
+                        let bar = Rect::from_min_size(track.min, Vec2::new(w, 4.0));
+                        p.rect_filled(bar, CornerRadius::same(2), pt::a(col.accent, if col.dark { 0.85 } else { 0.78 }));
+                        if w > 6.0 {
+                            let cap = Rect::from_min_size(Pos2::new(bar.max.x - 2.0, bar.min.y), Vec2::new(2.0, 4.0));
+                            p.rect_filled(cap, CornerRadius::same(1), pt::a(col.ink, 0.55));
+                        }
                     }
                 }
             });

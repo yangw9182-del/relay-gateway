@@ -61711,6 +61711,32 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen33.png`（`shot.py 14160 screen33.png`，1891×1010），窗口已收回托盘。
 - 本版内容：图表空态打磨 —— `ovcharts.rs` `empty_state_rich` 新增光晕圆 r34（深 0.045 / 浅 0.032）与 r27（深 0.065 / 浅 0.045）、圆盘填充（深 0.12 / 浅 0.075）与描边（深 0.30 / 浅 0.20）、外环 r28（深 0.16 / 浅 0.10）、右上角强调圆点 r2.2；极简 `empty_state` 胶囊左侧新增强调圆点 r2.4（alpha 0.85），文字中心右移 5pt。
 
+## 4.489 v0.2.386：账号运维页 KPI 概览条（视觉重做第二十七批）
+
+### 4.489.1 背景
+
+- 调用历史、监控与流水、签到中心、代理池、生态账本、可用模型等列表页均已配备顶部 KPI 概览条；账号运维页在页头下直接进入工具条，总览信息只以一行小字「全部 N · 可用 N · 冷却 N · 停用 N」呈现，层级偏弱，页面首屏缺少视觉重心。
+
+### 4.489.2 改动
+
+- `crates/gw-desktop/src/ui.rs` `view_accounts`：
+  - 页头之后新增 4 列 KPI 概览条（复用统一 `kpi()` 卡片样式，数据取自 `/api/groups` 的 `summary`）：
+    - 账号总数（强调色）：`all`，副标「存活 N · 可用率 xx.x%」；
+    - 冷却中（警告色）：`cooled`，副标「占比 xx.x%」；
+    - 已停用（信息色）：`disabled`，副标「占比 xx.x%」；
+    - 异常账号（成功色）：`max(all - alive - cooled - disabled, 0)`，副标「待检查 / 失败」。
+  - KPI 概览条与下方工具条之间留 6pt 间距；原工具条的汇总文字保留。
+
+### 4.489.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.489.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
