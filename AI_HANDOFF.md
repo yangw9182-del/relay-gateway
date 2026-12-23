@@ -60897,6 +60897,32 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 验收：`/api/health` 返回 `{"ok":true,"engine":"rust","version":"0.2.359",...}`；`/api/checkin/status` sites=28809，state_sites=27742，ok_today=1498，failing=0，ran_today=2531，running=false，degraded=0；`verify_0331.py` 全部通过（middleware 10 个插件/worker_alive true、CPU 采样正常、HWND 12388860）；`rust_gateway.log` 无新增 ERROR/panic。
 - 截图：`screen7.png`（`shot.py 376 screen7.png`，1891×1010）确认实时版本 v0.2.359，代理出口池 KPI 中性卡、表头带 + 整行斑马纹、状态胶囊与描边按钮均生效；抓完已收回托盘。
 
+## 4.463 自绘桌面端视觉重做第五批：表格满宽修复 + KPI 卡片统一（v0.2.360）
+
+### 4.463.1 背景
+
+第四批（4.462 / v0.2.359）之后对 13 个视图做了一轮截图审计，发现两处影响「完成度」的细节：
+
+- **表格表头带 / 斑马纹没有铺满卡片**：v0.2.358 用 `row_end()` 在每行末尾 `allocate_space(available_width)` 填充剩余宽度来撑满 `Grid::paint_row` 的绘制区域，但 `Grid::num_columns(n)` 与实际单元格数量一致时，`row_end()` 落在第 n 个（并非最后一列）位置，`ui.available_width()` 返回的是该列宽度而非剩余宽度，于是填充只有 ~8px，表头灰带和斑马纹只覆盖到最后一列数据右侧一点（例如账号表 1544 宽卡片里只到 x≈1288），卡片右侧留下大片空白。
+- **KPI 卡片与总览瓦片视觉不统一**：带 KPI 的 4 个视图（监控与流水、签到中心、代理出口池、生态与账本）里，`kpi()` 数值整段使用语义色（绿/蓝/琥珀/灰），与运行概览 KPI 瓦片的「墨色数值 + 左侧细色标」语言不一致；而且语义色多样时整页显得花，对比度也不如墨色稳定。
+
+### 4.463.2 改动清单
+
+- `crates/gw-desktop/src/ui.rs`
+  - **12 张数据表 `num_columns` 各 +1（增加一列隐形填充列）**：`tbl_groups` 8→9、`tbl_accounts` 9→10、`tbl_models` 5→6、`tbl_calls` 6→7、`tbl_ck_recent` 5→6、`tbl_callhist` 8→9、`tbl_sites` 8→9、`tbl_countries` 3→4、`tbl_samples` 5→6、`tbl_pricing` 4→5、`tbl_byp` 3→4、`tbl_keys` 6→7。`row_end(ui)` 现在处于真正的最后一列，`ui.available_width()` 返回「到网格右缘的剩余宽度」，`allocate_space` 让最后一列吃满剩余空间，`Grid` 的 `outer_width` 因此等于整卡可用宽度，表头带与斑马纹铺满整张卡片。
+  - **`kpi()` 统一为中性卡面 + 语义色细色标**：首行改为「3px 语义色竖标 + 11.8pt 半粗 muted 标签」（`item_spacing.x = 6`），数值改为 23.5pt 加粗 `col.ink`（不再整段彩色），副标题保持 11.2pt muted；卡面仍为 `card_bg`，边框混合语义色比例从 0.16/0.12 降到 0.14/0.10。
+  - `row_end()` 注释同步更新说明填充列机制。
+- 未改动 `theme.rs` / `paint.rs` / 总览模块 / 其它视图 / React `desktop/`；8 套主题保持不变。
+
+### 4.463.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline` 通过（76 warnings 与 v0.2.359 持平，无新增）；`cargo test -p gw-desktop --offline` 0 tests。
+- 改动仅在 `ui.rs` 的 12 个 `Grid::new(...).num_columns(...)` 行、`row_end()` 注释与 `kpi()` 函数体。
+
+### 4.463.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

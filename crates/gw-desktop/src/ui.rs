@@ -2246,9 +2246,9 @@ fn card_title(ui: &mut Ui, col: &Colors, title: &str, sub: &str) {
 }
 
 fn kpi(ui: &mut Ui, col: &Colors, label: &str, value: &str, sub: &str, tint: Color32) {
-    // v0.2.356：统一中性卡面（不再按语义色大面积染色），语义色只留给数值与细边。
+    // v0.2.360：与运行概览的 KPI 瓦片统一 —— 中性卡面 + 语义色细色标，数值用墨色保证对比度。
     let bg = pt::card_bg(col);
-    let stroke = pt::mix(col.border, tint, if col.dark { 0.16 } else { 0.12 });
+    let stroke = pt::mix(col.border, tint, if col.dark { 0.14 } else { 0.10 });
     egui::Frame::new()
         .fill(bg)
         .stroke(Stroke::new(1.0, stroke))
@@ -2258,8 +2258,13 @@ fn kpi(ui: &mut Ui, col: &Colors, label: &str, value: &str, sub: &str, tint: Col
             ui.set_width(ui.available_width());
             ui.set_min_height(74.0);
             ui.vertical(|ui| {
-                ui.label(RichText::new(label).size(12.0).color(col.muted));
-                ui.label(RichText::new(value).size(24.0).strong().color(tint));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (tr, _) = ui.allocate_exact_size(Vec2::new(3.0, 10.0), Sense::hover());
+                    ui.painter().rect_filled(tr, CornerRadius::same(1), tint);
+                    ui.label(RichText::new(label).size(11.8).strong().color(col.muted));
+                });
+                ui.label(RichText::new(value).size(23.5).strong().color(col.ink));
                 if !sub.is_empty() {
                     ui.label(RichText::new(sub).size(11.2).color(col.muted));
                 }
@@ -2791,6 +2796,8 @@ fn tbl_rows_data(col: &Colors) -> impl Fn(usize, &egui::Style) -> Option<Color32
 
 /// v0.2.358：Grid 最后一列吃掉剩余宽度，让表头带/斑马纹横向铺满卡片（旧版只在单元格下露出灰块）。
 fn row_end(ui: &mut Ui) {
+    // v0.2.360：每张数据表的 num_columns 已额外 +1，此处位于真正的最后一列（填充列），
+    // egui 对最后一列返回“到网格右缘的剩余宽度”，因此表头带/斑马纹可铺满整张卡片。
     let w = ui.available_width();
     if w.is_finite() && w > 0.0 {
         let _ = ui.allocate_space(Vec2::new(w, 0.0));
@@ -2854,7 +2861,7 @@ impl NativeApp {
             if rows.is_empty() {
                 empty_hint(ui, col, data.is_null(), "没有匹配的站点");
             } else {
-                egui::Grid::new("tbl_groups").num_columns(8).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
+                egui::Grid::new("tbl_groups").num_columns(9).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
                     for h in ["站点", "路径", "账号", "存活", "模型", "成功/失败", "状态", "操作"] {
                         th(ui, col, h);
                     }
@@ -2943,7 +2950,7 @@ impl NativeApp {
             if rows.is_empty() {
                 empty_hint(ui, col, data.is_null(), "没有匹配的账号");
             } else {
-                egui::Grid::new("tbl_accounts").num_columns(9).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
+                egui::Grid::new("tbl_accounts").num_columns(10).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
                     for h in ["站点", "账号", "层级", "模型", "健康", "成功/失败", "延迟", "代理", "操作"] {
                         th(ui, col, h);
                     }
@@ -3554,7 +3561,7 @@ impl NativeApp {
                 })
                 .collect();
             let shown = filtered.len().min(self.models_show);
-            egui::Grid::new("tbl_models").num_columns(5).with_row_color(tbl_rows(col)).spacing([14.0, 7.0]).show(ui, |ui| {
+            egui::Grid::new("tbl_models").num_columns(6).with_row_color(tbl_rows(col)).spacing([14.0, 7.0]).show(ui, |ui| {
                 for h in ["模型键", "模型名", "拼写数", "存活账号", "状态"] {
                     th(ui, col, h);
                 }
@@ -3605,7 +3612,7 @@ impl NativeApp {
             if rows.is_empty() {
                 empty_hint(ui, col, calls_doc.is_null(), "暂无调用记录");
             } else {
-                egui::Grid::new("tbl_calls").num_columns(6).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
+                egui::Grid::new("tbl_calls").num_columns(7).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
                     for h in ["模型", "账号", "耗时", "首字", "Token", "状态"] {
                         th(ui, col, h);
                     }
@@ -3630,7 +3637,7 @@ impl NativeApp {
             if recent.is_empty() {
                 empty_hint(ui, col, ck.is_null(), "暂无签到流水");
             } else {
-                egui::Grid::new("tbl_ck_recent").num_columns(5).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
+                egui::Grid::new("tbl_ck_recent").num_columns(6).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
                     for h in ["站点", "结果", "入账", "余额", "时间"] {
                         th(ui, col, h);
                     }
@@ -3677,7 +3684,7 @@ impl NativeApp {
             if rows.is_empty() {
                 empty_hint(ui, col, data.is_null(), "暂无调用历史");
             } else {
-                egui::Grid::new("tbl_callhist").num_columns(8).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
+                egui::Grid::new("tbl_callhist").num_columns(9).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
                     for h in ["时间", "模型", "账号", "耗时", "Token", "费用($)", "状态", "备注"] {
                         th(ui, col, h);
                     }
@@ -3756,7 +3763,7 @@ impl NativeApp {
             if rows.is_empty() {
                 empty_hint(ui, col, data.is_null(), "没有匹配的签到站点");
             } else {
-                egui::Grid::new("tbl_sites").num_columns(8).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
+                egui::Grid::new("tbl_sites").num_columns(9).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
                     for h in ["站点", "类型", "账号", "今日", "余额", "估算Token", "最近运行", "状态"] {
                         th(ui, col, h);
                     }
@@ -3838,7 +3845,7 @@ impl NativeApp {
                     empty_hint(ui, col, false, "暂无国家分布");
                 } else {
                     let maxn = countries.iter().map(|x| jint(x, "n")).max().unwrap_or(1).max(1) as f32;
-                    egui::Grid::new("tbl_countries").num_columns(3).with_row_color(tbl_rows_data(col)).spacing([14.0, 4.0]).show(ui, |ui| {
+                    egui::Grid::new("tbl_countries").num_columns(4).with_row_color(tbl_rows_data(col)).spacing([14.0, 4.0]).show(ui, |ui| {
                         for c in countries.iter().take(24) {
                             ui.label(RichText::new(jstr(c, "code")).size(12.2).strong().color(col.ink).monospace());
                             ui.label(RichText::new(group_num(jint(c, "n"))).size(12.0).color(col.ink));
@@ -3856,7 +3863,7 @@ impl NativeApp {
                 if samples.is_empty() {
                     empty_hint(ui, col, false, "暂无样本");
                 } else {
-                    egui::Grid::new("tbl_samples").num_columns(5).with_row_color(tbl_rows(col)).spacing([10.0, 6.0]).show(ui, |ui| {
+                    egui::Grid::new("tbl_samples").num_columns(6).with_row_color(tbl_rows(col)).spacing([10.0, 6.0]).show(ui, |ui| {
                         for h in ["出口", "地区", "国家", "延迟", "状态"] {
                             th(ui, col, h);
                         }
@@ -3902,7 +3909,7 @@ impl NativeApp {
                 if pricing.is_empty() {
                     empty_hint(ui, col, ledger.is_null(), "暂无价格数据");
                 } else {
-                    egui::Grid::new("tbl_pricing").num_columns(4).with_row_color(tbl_rows(col)).spacing([10.0, 6.0]).show(ui, |ui| {
+                    egui::Grid::new("tbl_pricing").num_columns(5).with_row_color(tbl_rows(col)).spacing([10.0, 6.0]).show(ui, |ui| {
                         for h in ["模型", "输入/1M", "输出/1M", "缓存读/1M"] {
                             th(ui, col, h);
                         }
@@ -3958,7 +3965,7 @@ impl NativeApp {
                 if byp.is_empty() {
                     empty_hint(ui, col, false, "暂无用量");
                 } else {
-                    egui::Grid::new("tbl_byp").num_columns(3).with_row_color(tbl_rows_data(col)).spacing([10.0, 6.0]).show(ui, |ui| {
+                    egui::Grid::new("tbl_byp").num_columns(4).with_row_color(tbl_rows_data(col)).spacing([10.0, 6.0]).show(ui, |ui| {
                         for p in byp.iter().take(16) {
                             ui.label(RichText::new(trunc(jstr(p, "provider"), 24)).size(12.0).color(col.ink));
                             ui.label(RichText::new(format!("{} 次", jint(p, "requests"))).size(11.8).color(col.muted));
@@ -4513,7 +4520,7 @@ impl NativeApp {
             if rows.is_empty() {
                 empty_hint(ui, col, keys.is_null(), "还没有子密钥");
             } else {
-                egui::Grid::new("tbl_keys").num_columns(6).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
+                egui::Grid::new("tbl_keys").num_columns(7).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
                     for h in ["名称", "密钥", "今日/总请求", "限额", "状态", "操作"] {
                         th(ui, col, h);
                     }
