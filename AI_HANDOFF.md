@@ -61090,7 +61090,13 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.468.4 发布与验收
 
-- （待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`cac50e9778628a8cf7fd3a68e6da370a5b05bcf2`（tag `v0.2.365`，annotated tag obj `437c6a211740d13d8a3a4d3eb04abac2acdf8edd`）。
+- CI：GitHub Actions run `51422473938` 成功（windows-latest：桌面前端构建、`cargo test --workspace --all-targets`、`cargo build --release --workspace`、NSIS 打包，31 步 completed/success）。
+- 资产：Release id `495146342`；`RelayGateway-v0.2.365-Setup.exe` 14,671,218 B（asset id 930107203）；`relay-gateway-v0.2.365-windows-x64.zip` 34,319,890 B（asset id 930107205），由 `dl_asset.py v0.2.365` 取回。
+- 安装：`install_0365.ps1`（`mk_install_365.py` 生成，UTF-8 无 BOM CRLF）静默安装，结束旧 Rust 进程 pid 19444（及子进程 9108,18252）→ **pid 13232**，端口 8790，WS 90.1 MB；Python 进程（smart_gateway 1472 / watchdog 14068 / proxy_app 17928 / codearts_bridge 6720）未受影响（2716 为巡检进程，已自然结束）。
+- 验收：`/api/health` 返回 version `0.2.365`；`/api/checkin/status` sites=28809，state_sites=27742，ok_today=1522，failing=0，ran_today=3030，running=false，degraded=0；`verify_0331.py` 全部通过（插件 worker_alive true、MCP 工具正常、CPU 采样正常、HWND 8324406）；`rust_gateway.log` 无新增 ERROR/panic（最近 400 行 0 条）。
+- 截图：`screen13.png`（`shot.py 13232 screen13.png`，1891×1010），窗口已收回托盘。
+- 本版内容：工具栏重做 —— `pager` 改为整行自绘（左侧「第 a - b 条　共 n 条」分段文案，右侧胶囊式上一页/下一页 + 页数强调色 chip）；`search_box` 改为自绘圆角搜索框（聚焦强调色描边 + 光晕、左侧放大镜、有内容时显示清除按钮）。
 
 ## 4.469 v0.2.366：代理池页细节打磨（视觉重做第十一批）
 
