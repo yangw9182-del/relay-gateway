@@ -61192,6 +61192,31 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen16.png`（`shot.py 1756 screen16.png`，1891×1010），窗口已收回托盘。
 - 本版内容：生态与账本页信息区统一为自绘规格行 —— 新增 `fit_text_right` 与 `spec_rows`；「HTTPS 抓包与信任」「系统状态」改为 24pt 规格行（键左值右、0.45 alpha 细线、版本/证书等宽）；「按来源统计」改为自绘行（提供商名、次数与占比、费用等宽、底部 4px 强调色进度条）。
 
+## 4.472 v0.2.369：插件市场卡片化打磨（视觉重做第十批）
+
+### 4.472.1 背景
+
+- 前几批打磨了概览仪表盘、空态/加载态、工具栏/分页、代理池、设置与生态页。
+- 本批聚焦「插件市场」页：已安装与社区市场两类卡片此前只是「名称 + 灰字 kind · package + 描述」，缺少类型图标徽章与语义色锚点，与客户端卡片、供应商卡片的视觉语言不一致。
+
+### 4.472.2 改动
+
+- `crates/gw-desktop/src/ui.rs`：
+  - 新增 `plugin_kind_meta(kind) -> (Icon, Tone, &'static str)`：page→Rows/Blue/页面，middleware→Layers/Violet/中间件，tools→Zap/Amber/工具，agent→Cpu/Green/代理，provider→Key/Green/供应商，其余 Plug/Blue/插件。
+  - 新增 `plugin_badge(ui, col, kind) -> (Color32, &'static str)`：28×28 圆角 8 类型徽章，语义色淡底（深色 0.15 / 浅色 0.10）+ 同色细边（0.30 / 0.22）+ 15pt 图标，返回语义色与中文标签。
+  - 已安装卡片：标题行左侧改为「类型徽章 + 名称 + 类型胶囊 + `v版本` 等宽字 + 启用/停用胶囊」，描述文字缩进 34pt 与名称对齐。
+  - 插件市场卡片：标题行改为「类型徽章 + 名称 + 类型胶囊 + 社区胶囊 + 包名单色灰」，已安装/打开页面/安装按钮仍靠右；摘要缩进 34pt 对齐。
+
+### 4.472.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.472.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

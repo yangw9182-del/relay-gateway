@@ -2501,6 +2501,35 @@ fn btn_danger(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
 }
 
 /// 筛选胶囊（单选切换）
+/// v0.2.369：插件类型 → (图标, 语义色, 中文标签)，让插件卡片有统一的视觉锚点。
+fn plugin_kind_meta(kind: &str) -> (Icon, Tone, &'static str) {
+    match kind {
+        "page" => (Icon::Rows, Tone::Blue, "页面"),
+        "middleware" => (Icon::Layers, Tone::Violet, "中间件"),
+        "tools" => (Icon::Zap, Tone::Amber, "工具"),
+        "agent" => (Icon::Cpu, Tone::Green, "代理"),
+        "provider" => (Icon::Key, Tone::Green, "供应商"),
+        _ => (Icon::Plug, Tone::Blue, "插件"),
+    }
+}
+
+/// 插件卡片左侧 28×28 类型徽章（语义色淡底 + 同色细边 + 图标）。
+fn plugin_badge(ui: &mut Ui, col: &Colors, kind: &str) -> (Color32, &'static str) {
+    let (kic, ktone, klabel) = plugin_kind_meta(kind);
+    let tone = if col.dark { ktone.c500() } else { ktone.c600() };
+    let (br, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(br, CornerRadius::same(8), pt::a(ktone.c500(), if col.dark { 0.15 } else { 0.10 }));
+    p.rect_stroke(
+        br,
+        CornerRadius::same(8),
+        Stroke::new(1.0, pt::a(ktone.c500(), if col.dark { 0.30 } else { 0.22 })),
+        StrokeKind::Inside,
+    );
+    pt::icon(p, Rect::from_center_size(br.center(), Vec2::splat(15.0)), kic, tone, 1.5);
+    (tone, klabel)
+}
+
 fn chip(ui: &mut Ui, col: &Colors, selected: bool, text: &str) -> bool {
     let (fill, stroke, fg) = if selected {
         (col.accent_soft(if col.dark { 46 } else { 30 }), Stroke::new(1.0, col.accent), col.accent)
@@ -4316,8 +4345,11 @@ impl NativeApp {
                         .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0;
+                        let (ktone, klabel) = plugin_badge(ui, col, &kind);
                         ui.label(RichText::new(jstr(p, "name")).size(12.8).strong().color(col.ink));
-                        ui.label(RichText::new(format!("{} · v{}", kind, jstr(p, "version"))).size(11.4).color(col.muted));
+                        pill(ui, col, klabel, ktone);
+                        ui.label(RichText::new(format!("v{}", jstr(p, "version"))).size(11.2).color(col.muted).monospace());
                         if on {
                             pill(ui, col, "已启用", col.ok());
                         } else {
@@ -4347,7 +4379,10 @@ impl NativeApp {
                             }
                         });
                     });
-                    ui.label(RichText::new(trunc(jstr(p, "description"), 140)).size(11.6).color(col.muted));
+                    ui.horizontal(|ui| {
+                        ui.add_space(34.0);
+                        ui.label(RichText::new(trunc(jstr(p, "description"), 140)).size(11.6).color(col.muted));
+                    });
                     if editing {
                         ui.add_space(6.0);
                         egui::Frame::new()
@@ -4448,12 +4483,16 @@ impl NativeApp {
                         .inner_margin(Margin::symmetric(12, 10))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
+                            let pkind = jstr(p, "kind").to_string();
                             ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 7.0;
+                                let (ktone, klabel) = plugin_badge(ui, col, &pkind);
                                 ui.label(RichText::new(jstr(p, "name")).size(12.8).strong().color(col.ink));
-                                ui.label(RichText::new(format!("{} · {}", jstr(p, "kind"), pkg)).size(11.4).color(col.muted).monospace());
+                                pill(ui, col, klabel, ktone);
                                 if jbool(p, "community") {
                                     pill(ui, col, "社区", col.info());
                                 }
+                                ui.label(RichText::new(&pkg).size(11.0).color(pt::a(col.muted, 0.92)).monospace());
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if has {
                                         pill(ui, col, "已安装", col.ok());
@@ -4467,7 +4506,10 @@ impl NativeApp {
                                 });
                             });
                             let sum = if jstr(p, "summary_zh").is_empty() { jstr(p, "summary_en") } else { jstr(p, "summary_zh") };
-                            ui.label(RichText::new(trunc(sum, 150)).size(11.6).color(col.muted));
+                            ui.horizontal(|ui| {
+                                ui.add_space(34.0);
+                                ui.label(RichText::new(trunc(sum, 150)).size(11.6).color(col.muted));
+                            });
                         });
                     ui.add_space(8.0);
                 }
