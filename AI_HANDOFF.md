@@ -60704,7 +60704,12 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.458.4 发布与验收
 
-- （发布后回填：CI / 资产 / 安装 pid / 验收）
+- 本地：`cargo check -p gw-desktop --offline`、`cargo check --workspace --offline` 通过；`cargo test -p gw-desktop --offline` 0 tests（该 crate 无单测）；未触碰 React `desktop/`，无需 `npm run build`。
+- 发布：main commit `ccdd5ea3aa2c669e85c71e490b6ce4a34c56bedd`，annotated tag `v0.2.355`（tag obj `48a17021ee402f6dc7941277fcafbdd439cb364f`），CI run `51385454219` success。
+- 资产：`RelayGateway-v0.2.355-Setup.exe` 14,653,924 B；`relay-gateway-v0.2.355-windows-x64.zip` 34,278,278 B。
+- 安装：`install_0355.ps1` 仅停旧 Rust `relay-gateway.exe` pid 16376 + 子进程 19492/13620/14556/18188，新 pid 10680，port 8790，WS 124.8 MB。
+- 验收：`/api/health` → `version=0.2.355`；`/api/checkin/status` → `sites=28809, state_sites=27742, ok_today=1078, failing=0, ran_today=1289, running=false, degraded=0`；`verify_0331.py` 全过（10 插件启用、middleware ok、CPU 采样 minimized 0.2%）；`rust_gateway.log` 无 ERROR/panic。
+- 共存：Python 进程（smart_gateway 1472、watchdog 14068、proxy_app 17928、codearts_bridge 6720）全程未动；Rust `GW_CHECKIN_AUTO` 未设。
 
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
