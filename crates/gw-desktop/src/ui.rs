@@ -1556,19 +1556,26 @@ impl NativeApp {
         let pill_h = 22.0;
         let pill_w = 10.0 + 6.0 + 6.0 + ep_w + 6.0 + 12.0 + 10.0;
         let pill = Rect::from_min_size(Pos2::new(pill_x, cy - pill_h / 2.0), Vec2::new(pill_w, pill_h));
-        let pill_fill = if dark { col.elevated } else { col.surface };
-        pt::boxed(&p, pill, 11, pill_fill, Stroke::new(1.0, pt::a(col.border, 0.85)));
         let r = ui.interact(pill, egui::Id::new("rg_top_endpoint"), Sense::click());
-        if r.hovered() {
+        let pill_hov = r.hovered();
+        let pill_fill = if pill_hov {
+            pt::mix(if dark { col.elevated } else { col.surface }, col.accent, if dark { 0.16 } else { 0.10 })
+        } else if dark {
+            col.elevated
+        } else {
+            col.surface
+        };
+        let pill_bd = if pill_hov { pt::a(col.accent, 0.55) } else { pt::a(col.border, 0.85) };
+        pt::boxed(&p, pill, 11, pill_fill, Stroke::new(1.0, pill_bd));
+        if pill_hov {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            p.rect(pill, CornerRadius::same(11), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, 0.45)), StrokeKind::Inside);
         }
         let dot_c = Pos2::new(pill.min.x + 13.0, cy);
         p.circle_filled(dot_c, 5.5, pt::a(Tone::Green.c500(), 0.18));
         p.circle_filled(dot_c, 3.0, Tone::Green.c500());
         pt::tmono_l(&p, &self.listen, dot_c.x + 9.0, cy, 11.0, col.ink);
         let copy_x = pill.max.x - 16.0;
-        pt::icon(&p, Rect::from_center_size(Pos2::new(copy_x, cy), Vec2::splat(12.0)), Icon::Copy, col.muted, 1.2);
+        pt::icon(&p, Rect::from_center_size(Pos2::new(copy_x, cy), Vec2::splat(12.0)), Icon::Copy, if pill_hov { col.ink } else { col.muted }, 1.2);
         if r.clicked() {
             ui.ctx().copy_text(ep.clone());
             toast = Some(format!("已复制接口地址 {ep}"));
@@ -1636,7 +1643,7 @@ impl NativeApp {
         x -= 6.0;
         // 工具按钮（从右到左：置顶、密钥、主题、刷新、命令面板）
         macro_rules! icon_tool {
-            ($x:expr, $id:expr, $ic:expr, $tip:expr) => {{
+            ($x:expr, $id:expr, $ic:expr, $tip:expr, $on:expr) => {{
                 let r = Rect::from_min_size(Pos2::new($x - 29.0, cy - 14.5), Vec2::new(29.0, 29.0));
                 let resp = ui
                     .interact(r, egui::Id::new($id), Sense::click())
@@ -1644,18 +1651,25 @@ impl NativeApp {
                 let hov = resp.hovered();
                 if hov {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    p.rect_filled(r, CornerRadius::same(8), col.soft(16));
                 }
-                pt::icon(&p, Rect::from_center_size(r.center(), Vec2::splat(15.0)), $ic, if hov { col.ink } else { col.muted }, 1.5);
+                if $on {
+                    p.rect_filled(r, CornerRadius::same(8), col.accent_soft(if dark { 42 } else { 28 }));
+                    p.rect(r, CornerRadius::same(8), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, 0.42)), StrokeKind::Inside);
+                    p.circle_filled(Pos2::new(r.max.x - 6.0, r.min.y + 6.0), 2.0, col.accent);
+                } else if hov {
+                    p.rect_filled(r, CornerRadius::same(8), col.soft(if dark { 22 } else { 16 }));
+                }
+                let ic = if $on { col.accent } else if hov { col.ink } else { col.muted };
+                pt::icon(&p, Rect::from_center_size(r.center(), Vec2::splat(15.0)), $ic, ic, 1.5);
                 $x -= 29.0;
                 resp.clicked()
             }};
         }
-        if icon_tool!(x, "rg_tb_pip", Icon::Pip, "窗口置顶") {
+        if icon_tool!(x, "rg_tb_pip", Icon::Pip, "窗口置顶", self.always_on_top) {
             toggle_top = true;
         }
         x -= 4.0;
-        if icon_tool!(x, "rg_tb_key", Icon::Key, "打开设置") {
+        if icon_tool!(x, "rg_tb_key", Icon::Key, "打开设置", false) {
             goto = Some(View::Settings);
         }
         x -= 4.0;
@@ -1671,19 +1685,27 @@ impl NativeApp {
         let hov = rt.hovered();
         if hov {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            p.rect_filled(tr, CornerRadius::same(8), col.soft(16));
         }
-        pt::icon(&p, Rect::from_center_size(Pos2::new(tr.min.x + 15.5, cy), Vec2::splat(15.0)), Icon::Palette, if hov { col.ink } else { col.muted }, 1.5);
+        let tr_fill = if hov {
+            pt::mix(if dark { col.elevated } else { col.surface }, col.accent, if dark { 0.14 } else { 0.09 })
+        } else if dark {
+            col.elevated
+        } else {
+            col.surface
+        };
+        let tr_bd = if hov { pt::a(col.accent, 0.55) } else { pt::a(col.border, 0.85) };
+        pt::boxed(&p, tr, 11, tr_fill, Stroke::new(1.0, tr_bd));
+        pt::icon(&p, Rect::from_center_size(Pos2::new(tr.min.x + 15.5, cy), Vec2::splat(15.0)), Icon::Palette, if hov { col.accent } else { col.muted }, 1.5);
         pt::tl(&p, label, tr.min.x + 28.0, cy, 11.5, false, if hov { col.ink } else { col.muted });
         if rt.clicked() {
             cycle_theme = true;
         }
         x -= tw_w + 4.0;
-        if icon_tool!(x, "rg_tb_refresh", Icon::Refresh, "刷新全部数据") {
+        if icon_tool!(x, "rg_tb_refresh", Icon::Refresh, "刷新全部数据", false) {
             force_refresh = true;
         }
         x -= 4.0;
-        if icon_tool!(x, "rg_tb_cmd", Icon::Command, "命令面板 (Ctrl+K)") {
+        if icon_tool!(x, "rg_tb_cmd", Icon::Command, "命令面板 (Ctrl+K)", false) {
             self.cmd_open = true;
             self.cmd_focus = true;
             self.cmd_query.clear();
@@ -1694,10 +1716,26 @@ impl NativeApp {
         // 搜索框
         let sw = 224.0;
         let sr = Rect::from_min_size(Pos2::new(x - sw, cy - 14.5), Vec2::new(sw, 29.0));
-        let search_fill = if dark { col.elevated } else { col.surface };
         let focused = ui.ctx().memory(|m| m.has_focus(self.top_search_id));
-        let search_stroke = if focused { pt::a(col.accent, 0.75) } else { pt::a(col.border, 0.85) };
+        let search_hov = ui.rect_contains_pointer(sr);
+        let search_fill = if focused || search_hov {
+            pt::mix(if dark { col.elevated } else { col.surface }, col.accent, if dark { 0.10 } else { 0.06 })
+        } else if dark {
+            col.elevated
+        } else {
+            col.surface
+        };
+        let search_stroke = if focused {
+            pt::a(col.accent, 0.80)
+        } else if search_hov {
+            pt::a(col.accent, 0.42)
+        } else {
+            pt::a(col.border, 0.85)
+        };
         pt::boxed(&p, sr, 10, search_fill, Stroke::new(1.0, search_stroke));
+        if focused {
+            p.rect_stroke(sr.expand(1.5), CornerRadius::same(10), Stroke::new(2.0, pt::a(col.accent, if dark { 0.16 } else { 0.11 })), StrokeKind::Inside);
+        }
         pt::icon(&p, Rect::from_center_size(Pos2::new(sr.min.x + 15.0, cy), Vec2::splat(13.0)), Icon::Search, col.muted, 1.4);
         let kbd = "Ctrl+K";
         let kf = FontId::monospace(10.0);

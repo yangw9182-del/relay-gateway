@@ -61357,6 +61357,31 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 - （待回填：CI / 资产 / 安装 pid / 验收）
 
+## 4.477 v0.2.374：顶栏打磨 — 工具按钮激活态、主题/地址胶囊与搜索框反馈（视觉重做第十五批）
+
+### 4.477.1 背景
+
+- 顶栏（`top_bar`）此前工具按钮悬停只是淡灰底，置顶开关没有激活态提示；接口地址胶囊与主题按钮为静态描边，搜索框聚焦只有单层描边，缺少与整体设计语言一致的强调色反馈。
+
+### 4.477.2 改动
+
+- `crates/gw-desktop/src/ui.rs` `top_bar`：
+  - 接口地址胶囊：悬停时底色向强调色混合（深 0.16 / 浅 0.10）、描边转为强调色 0.55、复制图标提亮为 `ink`。
+  - 工具按钮宏 `icon_tool!` 新增 `$on` 激活态参数：激活时强调色淡底（深 42 / 浅 28）+ 强调色描边 0.42 + 右上 2pt 强调圆点 + 图标强调色；悬停底色加深（深 22 / 浅 16）。
+  - 置顶按钮绑定 `self.always_on_top` 激活态；密钥 / 刷新 / 命令面板传入 `false`。
+  - 主题胶囊按钮：改为带底色的 11 圆角胶囊（深 `elevated` / 浅 `surface`），悬停底色向强调色混合（深 0.14 / 浅 0.09）+ 强调描边 + Palette 图标转强调色。
+  - 搜索框：悬停时微亮混合底色 + 强调描边 0.42；聚焦时强调描边 0.80 并叠加外扩 1.5pt、2pt 宽的强调色光晕（深 0.16 / 浅 0.11），与 `search_box` / `text_input` 一致。
+
+### 4.477.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.477.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
