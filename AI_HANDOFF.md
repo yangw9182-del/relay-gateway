@@ -61026,6 +61026,33 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 - （待回填：CI / 资产 / 安装 pid / 验收）
 
+## 4.467 v0.2.364：全站空态图标化 + 骨架加载 + 反代细节统一（视觉重做第九批）
+
+### 4.467.1 背景
+
+- 前一批（v0.2.363）打磨了运行概览仪表盘；本批处理跨视图的「空态 / 加载态」通用语言，以及登录反代页里残留的默认控件分隔线。
+- 旧版 `empty_hint` 只有一行灰色居中文字（20 处调用），缺少语义图标与层次；加载态同样是一行「加载中…」。
+
+### 4.467.2 改动
+
+- `crates/gw-desktop/src/ui.rs`：
+  - 新增 `empty_icon(text) -> Icon`：按空态文案挑选语义图标（调用/流水→Activity，历史→History，国家/出口→Globe，价格→Layers 等，兜底 Search）。
+  - 重写 `empty_hint`：
+    - 非加载态：34pt 圆形强调色淡底徽章（深色 0.11 / 浅色 0.07）+ 同色细描边（0.26 / 0.18）+ 15pt 图标；下方 12.8pt 半加粗文案（墨色与弱文本混合 0.35）；卡片底色更接近表面（0.025 / 0.014），圆角 10→12，内边距 22→24。
+    - 加载态：三条宽度 180/280/220、高 8 的轻呼吸骨架条（按 `ui.input().time` 正弦脉动，`request_repaint()` 保持动画），下方 11.8pt「加载中…」。
+  - 登录反代页：provider 登录流程后的 `ui.separator()` 改为与其它卡片一致的 1px 0.70 alpha 细线；provider 账号行之间的分隔线改为 0.60 alpha 细线并调整上下留白（5/5）。
+  - 手动导入 Token 表单底部按钮区上间距 6→8。
+
+### 4.467.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（76 条既有警告，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.467.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

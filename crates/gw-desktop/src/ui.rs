@@ -1278,8 +1278,10 @@ impl NativeApp {
                         }
                     });
                 }
-                ui.add_space(6.0);
-                ui.separator();
+                ui.add_space(7.0);
+                let (lr0, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                ui.painter().rect_filled(lr0, CornerRadius::ZERO, pt::a(col.border, 0.70));
+                ui.add_space(1.0);
             }
             for it in installed.iter() {
                 let keys = jarr(it, "keys");
@@ -2597,17 +2599,65 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
     new_off
 }
 
+/// v0.2.364：按空态文案挑选语义图标，让空态不再只是「一行灰字 + 空盒子」。
+fn empty_icon(text: &str) -> Icon {
+    let t = text;
+    if t.contains("调用") || t.contains("流水") {
+        Icon::Activity
+    } else if t.contains("历史") {
+        Icon::History
+    } else if t.contains("国家") || t.contains("出口") {
+        Icon::Globe
+    } else if t.contains("价格") {
+        Icon::Layers
+    } else if t.contains("系统") {
+        Icon::Gauge
+    } else if t.contains("已安装") || t.contains("过滤") {
+        Icon::Blocks
+    } else if t.contains("密钥") || t.contains("令牌") {
+        Icon::Key
+    } else if t.contains("站点") || t.contains("账号") {
+        Icon::Server
+    } else if t.contains("模型") {
+        Icon::Cpu
+    } else if t.contains("签到") {
+        Icon::CalendarCheck
+    } else {
+        Icon::Search
+    }
+}
+
 fn empty_hint(ui: &mut Ui, col: &Colors, loading: bool, text: &str) {
     ui.add_space(8.0);
     egui::Frame::new()
-        .fill(pt::mix(col.surface, col.ink, if col.dark { 0.035 } else { 0.02 }))
+        .fill(pt::mix(col.surface, col.ink, if col.dark { 0.025 } else { 0.014 }))
         .stroke(Stroke::new(1.0, pt::a(col.border, 0.85)))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(16, 22))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(16, 24))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new(if loading { "加载中…" } else { text }).size(12.5).color(col.muted));
+                if loading {
+                    // 骨架屏：三条宽度递减的轻呼吸占位条
+                    let pulse = 0.5 + 0.5 * (ui.input(|i| i.time) as f32 * 3.0).sin();
+                    let al = if col.dark { 0.05 } else { 0.035 } + (if col.dark { 0.045 } else { 0.035 }) * pulse;
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    for w in [180.0_f32, 280.0, 220.0] {
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(w, 8.0), Sense::hover());
+                        ui.painter().rect_filled(r, CornerRadius::same(4), pt::a(pt::mix(col.muted, col.surface, 0.35), al * 2.2));
+                    }
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("加载中…").size(11.8).color(pt::a(col.muted, 0.85)));
+                    ui.ctx().request_repaint();
+                } else {
+                    // 圆形图标徽章
+                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
+                    ui.painter().circle_filled(ir.center(), 17.0, pt::a(col.accent, if col.dark { 0.11 } else { 0.07 }));
+                    ui.painter().circle_stroke(ir.center(), 17.0, Stroke::new(1.0, pt::a(col.accent, if col.dark { 0.26 } else { 0.18 })));
+                    pt::icon(ui.painter(), Rect::from_center_size(ir.center(), Vec2::splat(15.0)), empty_icon(text), col.accent, 1.4);
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(text).size(12.8).strong().color(pt::mix(col.ink, col.muted, 0.35)));
+                }
             });
         });
     ui.add_space(8.0);
@@ -3197,7 +3247,7 @@ impl NativeApp {
                         .hint_text("refresh_token（可选）")
                         .font(pt::mono_font(11.5)),
                 );
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let can = !form.access_token.trim().is_empty();
                     if btn_primary_enabled(ui, col, can, "保存并导入") {
@@ -3463,8 +3513,10 @@ impl NativeApp {
                             });
                         }
                         if ai + 1 < accts.len() {
-                            ui.add_space(2.0);
-                            ui.separator();
+                            ui.add_space(5.0);
+                            let (lr1, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                            ui.painter().rect_filled(lr1, CornerRadius::ZERO, pt::a(col.border, 0.60));
+                            ui.add_space(5.0);
                         }
                     }
                     if accts.len() > 0 {

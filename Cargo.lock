@@ -1642,7 +1642,7 @@ dependencies = [
 
 [[package]]
 name = "gw-api"
-version = "0.2.363"
+version = "0.2.364"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1678,7 +1678,7 @@ dependencies = [
 
 [[package]]
 name = "gw-cli"
-version = "0.2.363"
+version = "0.2.364"
 dependencies = [
  "anyhow",
  "axum",
@@ -1696,7 +1696,7 @@ dependencies = [
 
 [[package]]
 name = "gw-core"
-version = "0.2.363"
+version = "0.2.364"
 dependencies = [
  "regex",
  "serde",
@@ -1706,7 +1706,7 @@ dependencies = [
 
 [[package]]
 name = "gw-desktop"
-version = "0.2.363"
+version = "0.2.364"
 dependencies = [
  "anyhow",
  "axum",
@@ -1729,7 +1729,7 @@ dependencies = [
 
 [[package]]
 name = "gw-protocol"
-version = "0.2.363"
+version = "0.2.364"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1739,7 +1739,7 @@ dependencies = [
 
 [[package]]
 name = "gw-runtime"
-version = "0.2.363"
+version = "0.2.364"
 dependencies = [
  "aes",
  "aes-gcm",
