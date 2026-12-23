@@ -2582,20 +2582,80 @@ fn kv(ui: &mut Ui, col: &Colors, k: &str, v: &str) {
     ui.label(RichText::new(v).size(12.5).color(col.ink));
 }
 
+/// v0.2.365：分页条重做 —— 左侧「第 a-b 条 / 共 n 条」（区间加粗墨色），右侧自绘胶囊按钮（上一页 / 页码 / 下一页）。
 fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -> Option<usize> {
     let mut new_off = None;
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        let start = if total == 0 { 0 } else { offset.saturating_add(1) };
-        let end = offset.saturating_add(limit).min(total);
-        ui.label(RichText::new(format!("第 {} - {} 条 / 共 {} 条", start, end, total)).size(12.0).color(col.muted));
-        if btn_small_enabled(ui, col, offset > 0, "上一页") {
-            new_off = Some(offset.saturating_sub(limit));
+    let dark = col.dark;
+    ui.add_space(8.0);
+    let page = if limit == 0 { 1 } else { offset / limit + 1 };
+    let pages = if limit == 0 { 1 } else { total.div_ceil(limit).max(1) };
+    let start = if total == 0 { 0 } else { offset.saturating_add(1) };
+    let end = offset.saturating_add(limit).min(total);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
+    let p = ui.painter().clone();
+    // 左侧文案：弱化「第 / 条 / 共」+ 加粗区间与总数
+    let f = pt::ui_font(12.0);
+    let fb = pt::bold_font(12.0);
+    let mut x = rect.min.x + 2.0;
+    let cy = rect.center().y;
+    let segs: [(&str, bool, Color32); 5] = [
+        ("第 ", false, col.muted),
+        (&format!("{} - {}", start, end), true, col.ink),
+        (" 条　共 ", false, col.muted),
+        (&group_num(total as i64), true, col.ink),
+        (" 条", false, col.muted),
+    ];
+    for (txt, bold, fg) in segs.iter() {
+        let font = if *bold { fb.clone() } else { f.clone() };
+        p.text(Pos2::new(x, cy), Align2::LEFT_CENTER, *txt, font, *fg);
+        x += pt::tw(&p, txt, &if *bold { fb.clone() } else { f.clone() });
+    }
+    // 右侧：下一页 / 页码 / 上一页，右对齐
+    let bh = 26.0;
+    let draw_btn = |ui: &mut Ui, x: f32, w: f32, label: &str, enable: bool, id: egui::Id, tip: &str| -> bool {
+        let br = Rect::from_min_size(Pos2::new(x, cy - bh * 0.5), Vec2::new(w, bh));
+        let (hov, held) = if enable {
+            let r = ui.interact(br, id, Sense::click());
+            (r.hovered(), r.is_pointer_button_down_on())
+        } else {
+            (false, false)
+        };
+        if hov && enable {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        if btn_small_enabled(ui, col, end < total, "下一页") {
-            new_off = Some(offset.saturating_add(limit));
+        let bg = if !enable { pt::a(col.muted, if dark { 0.06 } else { 0.04 }) } else if held { col.hover() } else if hov { col.hover() } else { if dark { col.elevated } else { col.surface } };
+        let bd = if hov && enable { pt::a(col.accent, 0.55) } else { pt::a(col.border, if enable { 0.95 } else { 0.55 }) };
+        p.rect_filled(br, CornerRadius::same(8), bg);
+        p.rect_stroke(br, CornerRadius::same(8), Stroke::new(1.0, bd), StrokeKind::Inside);
+        p.text(br.center(), Align2::CENTER_CENTER, label, pt::ui_font(11.8), if !enable { pt::a(col.muted, 0.55) } else if hov { col.accent } else { col.ink });
+        if hov && !tip.is_empty() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-    });
+        if enable { ui.interact(br, id, Sense::click()).clicked() } else { false }
+    };
+    let pw = 64.0;
+    let gap = 6.0;
+    let next_x = rect.max.x - pw;
+    let prev_x = next_x - gap - pw;
+    // 页码胶囊（上一页/下一页 中间）
+    let chip_w = 72.0;
+    let chip_x = prev_x - gap - chip_w;
+    let cr = Rect::from_min_size(Pos2::new(chip_x, cy - bh * 0.5), Vec2::new(chip_w, bh));
+    p.rect_filled(cr, CornerRadius::same(8), pt::a(col.accent, if dark { 0.10 } else { 0.07 }));
+    p.text(Pos2::new(cr.min.x + 12.0, cy), Align2::LEFT_CENTER, &format!("{}", page), pt::bold_font(12.5), col.accent);
+    let pg_s = format!("{}", page);
+    let pw1 = pt::tw(&p, &pg_s, &pt::bold_font(12.5));
+    p.text(Pos2::new(cr.min.x + 12.0 + pw1 + 4.0, cy), Align2::LEFT_CENTER, &format!("/ {} 页", pages), pt::ui_font(11.5), col.muted);
+    if chip_x - 12.0 > x {
+        // 中间留白处画一条淡竖线（表尾与分页视觉收束）
+        let _ = p.vline(rect.min.x, egui::Rangef::new(cy, cy), Stroke::NONE);
+    }
+    if draw_btn(ui, prev_x, pw, "上一页", offset > 0, egui::Id::new(("rg_pager", "prev", offset, total)), "") {
+        new_off = Some(offset.saturating_sub(limit));
+    }
+    if draw_btn(ui, next_x, pw, "下一页", end < total, egui::Id::new(("rg_pager", "next", offset, total)), "") {
+        new_off = Some(offset.saturating_add(limit));
+    }
     new_off
 }
 
@@ -2663,17 +2723,57 @@ fn empty_hint(ui: &mut Ui, col: &Colors, loading: bool, text: &str) {
     ui.add_space(8.0);
 }
 
+/// v0.2.365：搜索框重做 —— 自绘圆角底 + 放大镜图标 + 聚焦强调色描边 + 一键清空（×）。
 fn search_box(ui: &mut Ui, col: &Colors, hint: &str, q: &mut String, changed: &mut bool) {
+    let dark = col.dark;
+    let w = 252.0;
+    let h = 30.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let id = ui.next_auto_id();
+    let focused = ui.memory(|m| m.has_focus(id));
+    let p = ui.painter().clone();
+    let bg = if dark { col.elevated } else { col.surface };
+    let bd = if focused { pt::a(col.accent, 0.75) } else { pt::a(col.border, 0.85) };
+    p.rect_filled(rect, CornerRadius::same(10), bg);
+    p.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, bd), StrokeKind::Inside);
+    if focused {
+        p.rect_stroke(rect.expand(1.5), CornerRadius::same(11), Stroke::new(2.0, pt::a(col.accent, if dark { 0.16 } else { 0.11 })), StrokeKind::Inside);
+    }
+    pt::icon(&p, Rect::from_center_size(Pos2::new(rect.min.x + 15.0, rect.center().y), Vec2::splat(13.0)), Icon::Search, if focused { col.accent } else { col.muted }, 1.3);
+    let has_text = !q.is_empty();
+    let clear_w = if has_text { 22.0 } else { 0.0 };
     let mut buf = q.clone();
-    let resp = ui.add(
-        egui::TextEdit::singleline(&mut buf)
-            .hint_text(RichText::new(hint).color(col.muted))
-            .margin(Margin::symmetric(9, 6))
-            .desired_width(240.0),
-    );
+    let edit_rect = Rect::from_min_max(Pos2::new(rect.min.x + 28.0, rect.min.y + 1.0), Pos2::new(rect.max.x - 8.0 - clear_w, rect.max.y - 1.0));
+    let resp = ui.scope_builder(egui::UiBuilder::new().max_rect(edit_rect), |ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut buf)
+                .id(id)
+                .frame(egui::Frame::NONE)
+                .margin(Margin::symmetric(0, 5))
+                .font(pt::ui_font(12.0))
+                .hint_text(RichText::new(hint).color(pt::a(col.muted, 0.9)))
+                .desired_width(edit_rect.width()),
+        )
+    }).inner;
     if resp.changed() {
         *q = buf;
         *changed = true;
+    }
+    if has_text {
+        let cr = Rect::from_center_size(Pos2::new(rect.max.x - 15.0, rect.center().y), Vec2::splat(16.0));
+        let cresp = ui.interact(cr, egui::Id::new(("rg_search_clear", id)), Sense::click());
+        if cresp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            p.circle_filled(cr.center(), 8.0, col.soft(90));
+        }
+        let xc = if cresp.hovered() { col.ink } else { col.muted };
+        let s = 5.5;
+        p.line_segment([Pos2::new(cr.center().x - s * 0.5, cr.center().y - s * 0.5), Pos2::new(cr.center().x + s * 0.5, cr.center().y + s * 0.5)], Stroke::new(1.4, xc));
+        p.line_segment([Pos2::new(cr.center().x + s * 0.5, cr.center().y - s * 0.5), Pos2::new(cr.center().x - s * 0.5, cr.center().y + s * 0.5)], Stroke::new(1.4, xc));
+        if cresp.clicked() {
+            q.clear();
+            *changed = true;
+        }
     }
 }
 

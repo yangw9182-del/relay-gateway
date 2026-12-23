@@ -61064,6 +61064,34 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen12.png`（`shot.py 19444 screen12.png`，1891×1010），窗口已收回托盘。
 - 本版内容：`empty_hint` 重做 —— 空态显示语义图标圆徽（`empty_icon` 按文案匹配 Activity/History/Globe/Layers/Gauge/Blocks/Key/Server/Cpu/CalendarCheck/Search），加载态显示呼吸骨架条；登录反代页 provider 登录流与账号行分隔线统一为细线。
 
+## 4.468 v0.2.365：工具栏与分页重做（视觉重做第十批）
+
+### 4.468.1 背景
+
+- 前几批统一了外壳、表格、空态与总览仪表盘；但列表页顶部的搜索框仍是 egui 默认 `TextEdit`（灰底压缩边距），分页条是「灰色小字 + 默认小按钮」，跟新卡片语言不搭。
+- 本批重做两个跨视图复用的控件：`search_box`（站点 / 账号 / 模型 / 签到 / 日志等 8 处调用）与 `pager`（接入站点 / 账号运维 / 调用历史 / 签到中心 4 处调用）。
+
+### 4.468.2 改动
+
+- `crates/gw-desktop/src/ui.rs` `search_box`：
+  - 自绘 252×30 圆角 10 输入框：深色用 `elevated` / 浅色用 `surface` 底，描边 border 0.85；聚焦时描边切强调色 0.75 并外扩 1.5px 的 2px 强调色光环。
+  - 左侧 13pt 放大镜图标（聚焦变强调色）；输入区无边框 12pt 字体，`desired_width` 自适应；提示文案 muted 0.9。
+  - 有内容时右侧出现 16pt 圆形「×」清空按钮：悬停淡底 + 图标变墨色，点击立即清空并触发 `changed`（列表回到第 1 页）。
+- `crates/gw-desktop/src/ui.rs` `pager`：
+  - 改为整宽 30pt 自绘行：左侧分段排版「第 **a - b** 条　共 **n** 条」（区间与总数用 12pt 加粗墨色，其余 12pt 弱文本），数字用 `group_num` 千分位。
+  - 右侧自绘胶囊按钮「上一页 / 下一页」（64×26，圆角 8）：可用态深色 elevated / 浅色 surface，悬停切 `col.hover()` 底 + 强调色 0.55 描边 + 强调色文字，按下态同 hover；禁用态 0.55 alpha 弱描边 + 弱文字，不响应点击。
+  - 两按钮中间新增页码胶囊（72×26，强调色淡底 0.10/0.07）：加粗强调色当前页码 + 「/ N 页」弱文本，长列表一眼可见所在页。
+
+### 4.468.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.468.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
