@@ -61836,6 +61836,29 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen37.png`（`shot.py 11760 screen37.png`，1891×1010），窗口已收回托盘。
 - 本版内容：插件市场页新增 4 列 KPI 概览条 —— `view_plugins` 顶部在工具条之前加入 `ui.columns(4)` 概览：已安装（已启用 / 本机）、插件市场（社区市场可安装插件）、工具 / 页面（已启用的工具与页面）、运行时 Worker（存活 / 未启动，附 runtime · 运行时是否启用），与调用历史、可用模型、接入客户端等列表页统一。
 
+## 4.493 v0.2.390：调用历史表格行打磨 — 耗时三档分色与数值等宽对齐（视觉重做第三十一批）
+
+### 4.493.1 背景
+
+- 调用历史表格里「耗时 / Token / 费用」三列全部使用比例字体且颜色平淡：耗时无论 300 ms 还是 12 秒都显示为墨色，费用无论是否为 0 都用弱化色，数字列参差不齐，难以快速扫读慢请求与有费用的调用。
+
+### 4.493.2 改动
+
+- `crates/gw-desktop/src/ui.rs` `view_callhist` 表格行：
+  - 耗时列按三档分色：`≤1500 ms` 成功色、`≤6000 ms` 墨色、`>6000 ms` 警告色，并改用等宽字体。
+  - Token 列（`输入 / 输出`）与费用列改为等宽字体，费用列非零用墨色强调、0 保持弱化色，数字列纵向对齐。
+  - 模型、时间、状态胶囊与备注列维持原样。
+
+### 4.493.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.493.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
