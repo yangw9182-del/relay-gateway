@@ -345,15 +345,20 @@ fn menu(app: &mut NativeApp, ctx: &egui::Context, col: &Colors, pos: Pos2, ancho
                     let modes: Vec<&'static str> = app.dash.inst.iter().find(|i| i.key == key).and_then(|i| dash::tpl(&i.tpl)).map(|t| t.modes.to_vec()).unwrap_or_default();
                     let cur = app.dash.inst.iter().find(|i| i.key == key).map(|i| i.eff_mode()).unwrap_or_default();
                     let (hr, _) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::hover());
-                    pt::tl(ui.painter(), "图表 / 内容视图", hr.min.x, hr.center().y, 11.5, true, col.ink);
+                    ui.painter().rect_filled(Rect::from_min_size(Pos2::new(hr.min.x, hr.center().y - 5.5), Vec2::new(3.0, 11.0)), CornerRadius::same(1), col.accent);
+                    pt::tl(ui.painter(), "图表 / 内容视图", hr.min.x + 10.0, hr.center().y, 11.5, true, col.ink);
                     for m in modes {
                         let on = cur == m;
                         let (r, resp) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
                         if resp.hovered() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
-                        if on || resp.hovered() {
-                            ui.painter().rect_filled(r, CornerRadius::same(8), if on { col.accent_soft(if col.dark { 52 } else { 34 }) } else { col.soft(60) });
+                        if on {
+                            ui.painter().rect_filled(r, CornerRadius::same(8), col.accent_soft(if col.dark { 52 } else { 34 }));
+                            ui.painter().rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0, pt::a(col.accent, 0.35)), StrokeKind::Inside);
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(r, CornerRadius::same(8), pt::mix(col.surface, col.accent, if col.dark { 0.12 } else { 0.08 }));
+                            ui.painter().rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0, pt::a(col.accent, 0.30)), StrokeKind::Inside);
                         }
                         pt::tl(ui.painter(), dash::mode_label(m), r.min.x + 10.0, r.center().y, 12.0, on, if on { col.accent } else { col.ink });
                         if let Some(t) = dash::tpl(&app.dash.inst.iter().find(|i| i.key == key).map(|i| i.tpl.clone()).unwrap_or_default()) {
@@ -374,7 +379,8 @@ fn menu(app: &mut NativeApp, ctx: &egui::Context, col: &Colors, pos: Pos2, ancho
                     }
                 } else {
                     let (hr, _) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::hover());
-                    pt::tl(ui.painter(), "此模块的动效", hr.min.x, hr.center().y, 11.5, true, col.ink);
+                    ui.painter().rect_filled(Rect::from_min_size(Pos2::new(hr.min.x, hr.center().y - 5.5), Vec2::new(3.0, 11.0)), CornerRadius::same(1), col.accent);
+                    pt::tl(ui.painter(), "此模块的动效", hr.min.x + 10.0, hr.center().y, 11.5, true, col.ink);
                     let Some(inst0) = app.dash.inst.iter().find(|i| i.key == key) else {
                         close = true;
                         return;
@@ -399,7 +405,8 @@ fn menu(app: &mut NativeApp, ctx: &egui::Context, col: &Colors, pos: Pos2, ancho
                     } else {
                         "● 越多的动效开销越大，省电模式下停用 ●●●"
                     };
-                    pt::tl(ui.painter(), note, sr.min.x, sr.center().y + 4.0, 10.0, false, col.muted);
+                    ui.painter().circle_filled(Pos2::new(sr.min.x + 3.0, sr.center().y + 4.0), 2.0, pt::a(col.accent, if disabled { 0.35 } else { 0.70 }));
+                    pt::tl(ui.painter(), note, sr.min.x + 11.0, sr.center().y + 4.0, 10.0, false, col.muted);
                 }
             });
         });
