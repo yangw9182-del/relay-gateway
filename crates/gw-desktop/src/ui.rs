@@ -4043,13 +4043,19 @@ impl NativeApp {
                     empty_hint(ui, col, false, "暂无国家分布");
                 } else {
                     let maxn = countries.iter().map(|x| jint(x, "n")).max().unwrap_or(1).max(1) as f32;
-                    egui::Grid::new("tbl_countries").num_columns(4).with_row_color(tbl_rows_data(col)).spacing([14.0, 4.0]).show(ui, |ui| {
+                    let sumn: f32 = countries.iter().map(|x| jint(x, "n") as f32).sum::<f32>().max(1.0);
+                    egui::Grid::new("tbl_countries").num_columns(5).with_row_color(tbl_rows_data(col)).spacing([12.0, 5.0]).show(ui, |ui| {
+                        let bar_w = 160.0;
                         for c in countries.iter().take(24) {
                             ui.label(RichText::new(jstr(c, "code")).size(12.2).strong().color(col.ink).monospace());
-                            ui.label(RichText::new(group_num(jint(c, "n"))).size(12.0).color(col.ink));
-                            let w = (jint(c, "n") as f32 / maxn * 140.0).max(2.0);
-                            let (rect, _) = ui.allocate_exact_size(Vec2::new(150.0, 10.0), Sense::hover());
-                            ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, Vec2::new(w, rect.height())), CornerRadius::same(2), col.accent);
+                            let n = jint(c, "n");
+                            ui.label(RichText::new(group_num(n)).size(12.0).color(col.ink));
+                            let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 10.0), Sense::hover());
+                            let track = Rect::from_min_size(Pos2::new(rect.min.x, rect.min.y + 3.0), Vec2::new(bar_w, 4.0));
+                            ui.painter().rect_filled(track, CornerRadius::same(3), pt::a(col.muted, 0.14));
+                            let w = (n as f32 / maxn * bar_w).max(3.0);
+                            pt::paint_tex_cr(ui.painter(), &self.grads.region, Rect::from_min_size(track.min, Vec2::new(w, 4.0)), CornerRadius::same(3), Stroke::NONE);
+                            ui.label(RichText::new(format!("{:.1}%", n as f32 / sumn * 100.0)).size(11.5).color(col.muted));
                             row_end(ui);
                         }
                     });
@@ -4071,11 +4077,18 @@ impl NativeApp {
                             ui.label(RichText::new(jstr(s, "region")).size(11.6).color(col.muted));
                             ui.label(RichText::new(jstr(s, "country")).size(11.6).color(col.muted));
                             ui.label(RichText::new(format!("{} ms", jint(s, "latency_ms"))).size(11.6).color(col.ink));
-                            if jint(s, "ok") > 0 {
-                                pill(ui, col, "可用", col.ok());
-                            } else {
-                                pill(ui, col, "异常", col.bad());
-                            }
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                let (dr, _) = ui.allocate_exact_size(Vec2::new(6.0, 12.0), Sense::hover());
+                                let dot = if jint(s, "ok") > 0 { col.ok() } else { col.bad() };
+                                ui.painter().circle_filled(Pos2::new(dr.min.x + 3.0, dr.center().y), 3.0, pt::a(dot, 0.22));
+                                ui.painter().circle_filled(Pos2::new(dr.min.x + 3.0, dr.center().y), 1.6, dot);
+                                if jint(s, "ok") > 0 {
+                                    ui.label(RichText::new("可用").size(11.5).color(col.ok()));
+                                } else {
+                                    ui.label(RichText::new("异常").size(11.5).color(col.bad()));
+                                }
+                            });
                             row_end(ui);
                         }
                     });
