@@ -61152,7 +61152,13 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.470.4 发布与验收
 
-- （待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`016ec14c84efd35d1e909e11b1bd222e81a80760`（tag `v0.2.367`，annotated tag obj `c4a97ad293cf93b45dc713dcec5014a6c8b32ba8`）。
+- CI：GitHub Actions run `51423287937` 成功（windows-latest：桌面前端构建、`cargo test --workspace --all-targets`、`cargo build --release --workspace`、NSIS 打包，37 步 completed/success）。
+- 资产：Release id `495152558`；`RelayGateway-v0.2.367-Setup.exe` 14,674,965 B（asset id 930129785）；`relay-gateway-v0.2.367-windows-x64.zip` 34,325,958 B（asset id 930129780），由 `dl_asset.py v0.2.367` 取回。
+- 安装：`install_0367.ps1`（`mk_install_367.py` 生成，UTF-8 无 BOM CRLF）静默安装，结束旧 Rust 进程 pid 16500（及子进程 11772,15020）→ **pid 12804**，端口 8790，WS 90 MB；Python 进程（smart_gateway 1472 / watchdog 14068 / proxy_app 17928 / codearts_bridge 6720）未受影响。
+- 验收：`/api/health` 返回 version `0.2.367`；`/api/checkin/status` sites=28809，state_sites=27742，ok_today=1524，failing=0，ran_today=3080，running=false，degraded=0；`verify_0331.py` 全部通过（插件 worker_alive true、CPU 采样正常、HWND 8455478）；`rust_gateway.log` 无新增 ERROR/panic（最近 400 行 0 条）。
+- 截图：`screen15.png`（`shot.py 12804 screen15.png`，1891×1010），窗口已收回托盘。
+- 本版内容：设置页「系统与启动」信息区改为 5 行自绘规格行（`fit_right`，24pt 行高、键左值右、行间 0.45 alpha 细线，内核地址与版本等宽），替代原 2 列 Grid。
 
 ## 4.471 v0.2.368：生态与账本页信息区重做（视觉重做第十三批）
 
