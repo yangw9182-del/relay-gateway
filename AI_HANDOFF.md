@@ -61594,6 +61594,28 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen29.png`（`shot.py 12388 screen29.png`，1891×1010），窗口已收回托盘。
 - 本版内容：总览页头打磨 —— `ov_pill` 未激活项悬停改为强调混合底 `mix(base_fill, accent, 深 0.14 / 浅 0.09)` + `a(accent, 0.45)` 描边 + `ink` 文字；刷新按钮悬停同款强调混合底 + `a(accent, 0.50)` 描边并点亮 Refresh 图标；锁定按钮悬停同款反馈并点亮锁图标（解锁悬停亦点亮）。
 
+## 4.485 v0.2.382：加载态统一 — 自绘 loading_pill() 替换默认 egui spinner（视觉重做第二十三批）
+
+### 4.485.1 背景
+
+- 全站控件已基本自绘，仅剩接入站点（`view_groups`）工具条在数据未到达时还会调用默认 `ui.spinner()`——一只灰色 egui 默认转圈，与整体设计语言不一致，且与其它视图的骨架屏（`empty_hint(.., true, ..)`）风格割裂。
+
+### 4.485.2 改动
+
+- `crates/gw-desktop/src/ui.rs`：
+  - 新增自绘 `fn loading_pill(ui, col)`：96×28 圆角 14 胶囊（深色 `a(muted, 0.10)` / 浅色 `a(muted, 0.06)` 底 + 0.85 border 描边），左侧三枚 2.4pt 强调色呼吸圆点（相位 `t*3.2 - i*0.55`，透明度在 0.35–1.0 之间正弦起伏），右侧 11.8pt `muted` 文案「加载中」，并持续 `ctx.request_repaint()` 驱动动画。
+  - `view_groups` 工具条：`if data.is_null() { ui.spinner(); }` 改为 `loading_pill(ui, col);`。
+
+### 4.485.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.485.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

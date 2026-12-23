@@ -2933,6 +2933,25 @@ fn empty_hint(ui: &mut Ui, col: &Colors, loading: bool, text: &str) {
 }
 
 /// v0.2.365：搜索框重做 —— 自绘圆角底 + 放大镜图标 + 聚焦强调色描边 + 一键清空（×）。
+/// v0.2.382：自绘加载胶囊 —— 三枚呼吸圆点 + 「加载中」，替换默认 egui spinner。
+fn loading_pill(ui: &mut Ui, col: &Colors) {
+    let t = ui.input(|i| i.time) as f32;
+    let dark = col.dark;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(96.0, 28.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(14), pt::a(col.muted, if dark { 0.10 } else { 0.06 }));
+    p.rect_stroke(rect, CornerRadius::same(14), Stroke::new(1.0, pt::a(col.border, 0.85)), StrokeKind::Inside);
+    let cy = rect.center().y;
+    for i in 0..3 {
+        let phase = t * 3.2 - i as f32 * 0.55;
+        let al = 0.35 + 0.65 * (0.5 + 0.5 * phase.sin());
+        let cx = rect.min.x + 14.0 + i as f32 * 8.5;
+        p.circle_filled(Pos2::new(cx, cy), 2.4, pt::a(col.accent, al * 0.9));
+    }
+    p.text(Pos2::new(rect.min.x + 45.0, cy), Align2::LEFT_CENTER, "加载中", pt::ui_font(11.8), col.muted);
+    ui.ctx().request_repaint();
+}
+
 fn search_box(ui: &mut Ui, col: &Colors, hint: &str, q: &mut String, changed: &mut bool) {
     let dark = col.dark;
     let w = 252.0;
@@ -3373,7 +3392,7 @@ impl NativeApp {
             alive = a2;
             enabled = e2;
             if data.is_null() {
-                ui.spinner();
+                loading_pill(ui, col);
             } else {
                 pill(ui, col, &format!("共 {} 个站点", group_num(jint(&data, "total"))), col.info());
             }
@@ -3432,6 +3451,21 @@ impl NativeApp {
     fn view_accounts(&mut self, ui: &mut Ui, col: &Colors) {
         page_header(ui, col, "账号运维", "托管账号、状态筛选与批量操作");
         let data = self.cached(self.view.id()).unwrap_or(Value::Null);
+        {
+            let summary = data.get("summary").cloned().unwrap_or(Value::Null);
+            let all = jint(&summary, "all").max(0);
+            let alive = jint(&summary, "alive").max(0);
+            let cooled = jint(&summary, "cooled").max(0);
+            let disabled = jint(&summary, "disabled").max(0);
+            let pct = |n: i64| if all > 0 { n as f64 * 100.0 / all as f64 } else { 0.0 };
+            ui.columns(4, |cols| {
+                kpi(&mut cols[0], col, "账号总数", &group_num(all), &format!("存活 {} · 可用率 {:.1}%", group_num(alive), pct(alive)), col.accent);
+                kpi(&mut cols[1], col, "冷却中", &group_num(cooled), &format!("占比 {:.1}%", pct(cooled)), col.warn());
+                kpi(&mut cols[2], col, "已停用", &group_num(disabled), &format!("占比 {:.1}%", pct(disabled)), col.info());
+                kpi(&mut cols[3], col, "异常账号", &group_num((all - alive - cooled - disabled).max(0)), "待检查 / 失败", col.ok());
+            });
+            ui.add_space(6.0);
+        }
         let mut q = self.q_accounts.clone();
         let mut q_changed = false;
         let mut status = self.accounts_status;
@@ -4017,9 +4051,35 @@ impl NativeApp {
             return;
         }
         let mut ops: Vec<(String, Option<Value>, String)> = Vec::new();
+        // v0.2.387：客户端概览 KPI 条（与调用历史 / 可用模型等列表页统一）
+        let clients = jarr(&data, "clients").to_vec();
+        let total_c = clients.len() as i64;
+        let conn_c = clients
+            .iter()
+            .filter(|c| {
+                let st = jstr(c, "status");
+                st == "connected" || jbool(c, "connected")
+            })
+            .count() as i64;
+        let inst_c = clients.iter().filter(|c| jbool(c, "installed")).count() as i64;
+        let auto_c = clients.iter().filter(|c| jbool(c, "can_auto_wire")).count() as i64;
+        let mut protos: Vec<String> = Vec::new();
+        for c in clients.iter() {
+            let pr = jstr(c, "protocol").trim().to_string();
+            if !pr.is_empty() && !protos.contains(&pr) {
+                protos.push(pr);
+            }
+        }
+        let pct_c = |n: i64| if total_c > 0 { n as f64 * 100.0 / total_c as f64 } else { 0.0 };
+        ui.columns(4, |cols| {
+            kpi(&mut cols[0], col, "接入客户端", &group_num(total_c), &format!("已安装 {}", inst_c), col.accent);
+            kpi(&mut cols[1], col, "已连接", &group_num(conn_c), &format!("连接率 {:.0}%", pct_c(conn_c)), col.ok());
+            kpi(&mut cols[2], col, "待接入", &group_num((total_c - conn_c).max(0)), &format!("支持自动接线 {}", auto_c), col.warn());
+            kpi(&mut cols[3], col, "协议覆盖", &group_num(protos.len() as i64), &format!("{}", protos.join(" · ")), col.info());
+        });
+        ui.add_space(6.0);
         ui.label(RichText::new(format!("网关地址 {} · 已连接 {}", jstr(&data, "gateway_base"), jint(&data, "connected"))).size(12.0).color(col.muted));
         ui.add_space(8.0);
-        let clients = jarr(&data, "clients").to_vec();
         for c in clients.iter() {
             let id = jstr(c, "id").to_string();
             let status = jstr(c, "status");
@@ -4086,6 +4146,36 @@ impl NativeApp {
         let mut q = self.q_models.clone();
         let mut q_changed = false;
         let mut show_more = false;
+        // v0.2.383：模型概览 KPI 条（与调用历史 / 签到中心等列表页统一）
+        let all_rows = jarr(&data, "data");
+        let mut spell_sum: i64 = 0;
+        let mut alive_sum: i64 = 0;
+        let mut alive_models: i64 = 0;
+        let mut free_n: i64 = 0;
+        let mut exposed_n: i64 = 0;
+        for m in all_rows.iter() {
+            spell_sum += jint(m, "spellings_count").max(0);
+            let alive = jint(m, "accounts_alive").max(0);
+            alive_sum += alive;
+            if alive > 0 {
+                alive_models += 1;
+            }
+            if jbool(m, "free") {
+                free_n += 1;
+            }
+            if jbool(m, "exposed") {
+                exposed_n += 1;
+            }
+        }
+        let total_models = all_rows.len() as i64;
+        let avg_spell = if total_models > 0 { spell_sum as f64 / total_models as f64 } else { 0.0 };
+        ui.columns(4, |cols| {
+            kpi(&mut cols[0], col, "模型键", &group_num(total_models), &format!("存活覆盖 {} 个", alive_models), col.accent);
+            kpi(&mut cols[1], col, "拼写别名", &group_num(spell_sum), &format!("平均 {:.1} 个 / 模型", avg_spell), col.ink);
+            kpi(&mut cols[2], col, "存活账号", &group_num(alive_sum), &format!("免费模型 {}", free_n), col.ok());
+            kpi(&mut cols[3], col, "已暴露", &group_num(exposed_n), if exposed_n > 0 { "存在未鉴权暴露，请检查" } else { "无敏感暴露" }, col.info());
+        });
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
             search_box(ui, col, "搜索模型 ID / 名称…", &mut q, &mut q_changed);
             ui.label(RichText::new(format!("共 {} 个模型键", group_num(jint(&data, "count")))).size(12.0).color(col.muted));
@@ -4196,8 +4286,16 @@ impl NativeApp {
                         let ok = jbool(r, "ok");
                         ui.label(RichText::new(trunc(jstr(r, "name"), 34)).size(12.0).color(col.ink)).on_hover_text(jstr(r, "message"));
                         pill(ui, col, if ok { "成功" } else { "失败" }, if ok { col.ok() } else { col.bad() });
-                        ui.label(RichText::new(format!("{:+.2}", jf(r, "today_in"))).size(12.0).color(if jf(r, "today_in") >= 0.0 { col.ok() } else { col.bad() }));
-                        ui.label(RichText::new(format!("{:.2}", jf(r, "balance"))).size(12.0).color(col.muted));
+                        let inc = jf(r, "today_in");
+                        let (inc_txt, inc_col) = if inc > 0.0 {
+                            (format!("+{:.2}", inc), col.ok())
+                        } else if inc < 0.0 {
+                            (format!("{:.2}", inc), col.bad())
+                        } else {
+                            ("0.00".to_string(), col.muted)
+                        };
+                        ui.label(RichText::new(inc_txt).size(12.0).strong().color(inc_col).monospace());
+                        ui.label(RichText::new(format!("{:.2}", jf(r, "balance"))).size(12.0).color(col.ink).monospace());
                         ui.label(RichText::new(ago(jint(r, "ts"))).size(11.8).color(col.muted));
                         row_end(ui);
                     }
@@ -4257,9 +4355,18 @@ impl NativeApp {
                         ui.label(RichText::new(ago(jint(r, "ts"))).size(11.8).color(col.muted));
                         ui.label(RichText::new(trunc(jstr(r, "model"), 30)).size(12.0).color(col.ink).monospace());
                         ui.label(RichText::new(trunc(jstr(r, "account"), 18)).size(12.0).color(col.muted));
-                        ui.label(RichText::new(format!("{} ms", jint(r, "ms"))).size(12.0).color(col.ink));
-                        ui.label(RichText::new(format!("{} / {}", jint(r, "prompt_tokens"), jint(r, "completion_tokens"))).size(11.8).color(col.muted));
-                        ui.label(RichText::new(format!("{:.4}", jf(r, "cost_usd"))).size(11.8).color(col.muted));
+                        let ms = jint(r, "ms");
+                        let ms_col = if ms <= 1500 {
+                            col.ok()
+                        } else if ms <= 6000 {
+                            col.ink
+                        } else {
+                            col.warn()
+                        };
+                        ui.label(RichText::new(format!("{} ms", ms)).size(12.0).color(ms_col).monospace());
+                        ui.label(RichText::new(format!("{} / {}", jint(r, "prompt_tokens"), jint(r, "completion_tokens"))).size(11.8).color(col.muted).monospace());
+                        let cost = jf(r, "cost_usd");
+                        ui.label(RichText::new(format!("{:.4}", cost)).size(11.8).color(if cost > 0.0 { col.ink } else { col.muted }).monospace());
                         pill(ui, col, if ok { "成功" } else { "失败" }, if ok { col.ok() } else { col.bad() });
                         ui.label(RichText::new(trunc(jstr(r, "note"), 24)).size(11.5).color(col.muted)).on_hover_text(jstr(r, "note"));
                         row_end(ui);
@@ -4570,6 +4677,33 @@ impl NativeApp {
         let mut tab = self.market_tab;
         let mut ops: Vec<(String, Option<Value>, String)> = Vec::new();
         let status = data.get("status").cloned().unwrap_or(Value::Null);
+        // v0.2.389：插件市场概览 KPI 条（与调用历史 / 可用模型 / 接入客户端等列表页统一）
+        {
+            let installed_n = jarr(&data, "installed").len() as i64;
+            let market_n = jarr(&data, "plugins").len() as i64;
+            let enabled_n = jint(&status, "enabled_count");
+            let local_n = jint(&status, "installed_count");
+            let tools_n = jint(&status, "tools_enabled");
+            let pages_n = jint(&status, "pages_enabled");
+            let worker_on = jbool(&status, "worker_alive");
+            let runtime_on = jbool(&status, "enabled");
+            let runtime = jstr(&status, "runtime");
+            let runtime_sub = if runtime_on { "运行时已启用" } else { "运行时未启用" };
+            ui.columns(4, |cols| {
+                kpi(&mut cols[0], col, "已安装", &group_num(installed_n), &format!("已启用 {enabled_n} · 本机 {local_n}"), col.accent);
+                kpi(&mut cols[1], col, "插件市场", &group_num(market_n), "社区市场可安装插件", col.info());
+                kpi(&mut cols[2], col, "工具 / 页面", &format!("{} / {}", tools_n, pages_n), "已启用的工具与页面", col.ok());
+                kpi(
+                    &mut cols[3],
+                    col,
+                    "运行时 Worker",
+                    if worker_on { "存活" } else { "未启动" },
+                    &format!("{} · {}", if runtime.is_empty() { "-" } else { runtime }, runtime_sub),
+                    if worker_on { col.ok() } else { col.warn() },
+                );
+            });
+            ui.add_space(6.0);
+        }
         ui.horizontal(|ui| {
             if chip(ui, col, tab == 0, &format!("已安装（{}）", jarr(&data, "installed").len())) {
                 tab = 0;
