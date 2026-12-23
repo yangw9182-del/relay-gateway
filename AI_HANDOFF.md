@@ -60864,6 +60864,34 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 验收：`/api/health` → `{"ok":true,"engine":"rust","version":"0.2.358",...}`；`/api/checkin/status` sites=28809、state_sites=27742、ok_today=1496、failing=0、ran_today=2464、running=false、degraded=0；`verify_0331.py` 全部通过（middleware 10 插件启用/worker_alive true、CPU 采样正常、HWND 4721140）；`rust_gateway.log` 无新增 ERROR/panic。
 - 截图：`screen6.png`（`shot.py 11080 screen6.png`）与 `c7_11_plugins.png` / `c7_12_settings.png`，确认表格表头带 + 整行斑马纹铺满卡片，侧栏版本号 v0.2.358。
 
+## 4.462 自绘桌面端视觉重做第四批：设置页主题选择器网格化 + 插件市场卡片化（v0.2.359）
+
+### 4.462.1 背景
+
+第三批（4.461 / v0.2.358）把表格系统统一后，13 视图审计里还剩两处明显的「半成品」布局：
+
+- **设置页「外观主题」**：旧版用 `ui.horizontal_wrapped` 放 8 张 152×62 的固定宽卡片。在 1544pt 宽的内容区里一行只能排 7 张，第 8 套主题（北境冷杉）单独折到第二行左侧，右侧大片空白，视觉上像少了一张卡；卡片内只是 30×42 的色块 + 文字，缩略预览信息量低。
+- **插件市场列表**：已安装插件与市场列表都是「裸行 + `ui.separator()`」，名称/版本/状态/按钮挤在一行，没有卡片边界；市场页的「显示更多」还是未着色的原生 `ui.button`，与全局按钮体系不一致。
+
+### 4.462.2 改动清单
+
+- `crates/gw-desktop/src/ui.rs`
+  - **主题选择器改为 4 列固定网格**（8 套主题 = 2 行 × 4 列，等宽铺满可用宽度）：每张卡片 64pt 高，宽度 `(available - 3×8px gap) / 4`（下限 150）。
+  - 每张主题卡左侧改为 **迷你界面缩略图**（36×46）：画布底色 + 侧栏色条 + 选中项强调色条 + 标题线 + 卡片块 + 强调色主按钮 + 次级文本线，真实预览该主题的 `canvas/sidebar/surface/ink/muted/border/accent`。
+  - 交互态：选中卡 1.8pt 强调色描边 + 强调色微投影 + 右上角实心圆点角标；悬停卡描边向强调色混合并在外沿加淡光环；未选中卡下一行显示 `accent/ok/warn/bad` 四色点。
+  - **已安装插件改为独立圆角卡片**：`card_bg` 底 + `border` 描边 + 10pt 圆角 + `(12,10)` 内边距，卡片间距 8pt；正在编辑选项的插件卡描边改为强调色淡边，不再用裸 `ui.separator()`。
+  - **市场插件列表同样改为圆角卡片**；「显示更多（还有 N 个）」改用 `btn_soft`，与全局按钮三态一致。
+- 未改动 `theme.rs` / `paint.rs` / 总览模块 / 其它视图 / React `desktop/`；8 套主题保持不变。
+
+### 4.462.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline` 通过（警告数与 v0.2.358 持平，无新增）；`cargo test -p gw-desktop --offline` 0 tests。
+- 改动仅在 `ui.rs` `view_settings` 外观主题块与 `view_plugins` 两个列表块。
+
+### 4.462.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

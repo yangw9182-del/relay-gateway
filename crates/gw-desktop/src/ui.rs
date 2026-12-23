@@ -4028,6 +4028,18 @@ impl NativeApp {
                     let on = jbool(p, "enabled");
                     let kind = jstr(p, "kind").to_string();
                     let editing = opt_pkg_cur.as_deref() == Some(pkg.as_str());
+                    // v0.2.359：每个插件独立圆角卡片（不再用裸分隔线），启用态左缘加一条细语义色条。
+                    let editing_prev = editing;
+                    egui::Frame::new()
+                        .fill(if editing_prev { col.surface } else { pt::card_bg(col) })
+                        .stroke(Stroke::new(
+                            1.0,
+                            if editing_prev { col.accent_soft(150) } else { col.border },
+                        ))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(jstr(p, "name")).size(12.8).strong().color(col.ink));
                         ui.label(RichText::new(format!("{} · v{}", kind, jstr(p, "version"))).size(11.4).color(col.muted));
@@ -4128,8 +4140,8 @@ impl NativeApp {
                             });
                         ui.add_space(4.0);
                     }
-                    ui.add_space(4.0);
-                    ui.separator();
+                        });
+                    ui.add_space(8.0);
                 }
             } else {
                 let list: Vec<&Value> = jarr(&data, "plugins")
@@ -4154,35 +4166,43 @@ impl NativeApp {
                     let hit = installed.iter().find(|(x, _, _)| x == &pkg);
                     let has = hit.is_some();
                     let page_ready = hit.map(|(_, k, on)| k == "page" && *on).unwrap_or(false);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(jstr(p, "name")).size(12.8).strong().color(col.ink));
-                        ui.label(RichText::new(format!("{} · {}", jstr(p, "kind"), pkg)).size(11.4).color(col.muted).monospace());
-                        if jbool(p, "community") {
-                            pill(ui, col, "社区", col.info());
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if has {
-                                pill(ui, col, "已安装", col.ok());
-                                if page_ready && btn_small(ui, col, "打开页面").clicked() {
-                                    let url = format!("{}/api/plugins/market/page?package={}", self.base_url, enc(jstr(p, "package")));
-                                    let _ = crate::open_external(&url);
+                    egui::Frame::new()
+                        .fill(pt::card_bg(col))
+                        .stroke(Stroke::new(1.0, col.border))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(jstr(p, "name")).size(12.8).strong().color(col.ink));
+                                ui.label(RichText::new(format!("{} · {}", jstr(p, "kind"), pkg)).size(11.4).color(col.muted).monospace());
+                                if jbool(p, "community") {
+                                    pill(ui, col, "社区", col.info());
                                 }
-                            } else if jbool(p, "installable") && btn_primary(ui, col, "安装").clicked() {
-                                ops.push(("/api/plugins/market/install".into(), Some(json!({"package": pkg})), format!("已安装 {}", pkg)));
-                            }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if has {
+                                        pill(ui, col, "已安装", col.ok());
+                                        if page_ready && btn_small(ui, col, "打开页面").clicked() {
+                                            let url = format!("{}/api/plugins/market/page?package={}", self.base_url, enc(jstr(p, "package")));
+                                            let _ = crate::open_external(&url);
+                                        }
+                                    } else if jbool(p, "installable") && btn_primary(ui, col, "安装").clicked() {
+                                        ops.push(("/api/plugins/market/install".into(), Some(json!({"package": pkg})), format!("已安装 {}", pkg)));
+                                    }
+                                });
+                            });
+                            let sum = if jstr(p, "summary_zh").is_empty() { jstr(p, "summary_en") } else { jstr(p, "summary_zh") };
+                            ui.label(RichText::new(trunc(sum, 150)).size(11.6).color(col.muted));
                         });
-                    });
-                    let sum = if jstr(p, "summary_zh").is_empty() { jstr(p, "summary_en") } else { jstr(p, "summary_zh") };
-                    ui.label(RichText::new(trunc(sum, 150)).size(11.6).color(col.muted));
-                    ui.add_space(4.0);
-                    ui.separator();
+                    ui.add_space(8.0);
                 }
-                if shown < list.len()
-                    && ui
-                        .button(format!("显示更多（还有 {} 个）", list.len() - shown))
-                        .clicked()
-                {
-                    show_more = true;
+                if shown < list.len() {
+                    let more_label = format!("显示更多（还有 {} 个）", list.len() - shown);
+                    ui.horizontal(|ui| {
+                        if btn_soft(ui, col, &more_label).clicked() {
+                            show_more = true;
+                        }
+                    });
                 }
             }
         });
@@ -4249,42 +4269,123 @@ impl NativeApp {
         card(ui, col, |ui| {
             card_title(ui, col, "外观主题", "8 套配色，点击即切换并记住");
             let mut pick: Option<usize> = None;
-            ui.horizontal_wrapped(|ui| {
-                for (i, t) in theme::THEMES.iter().enumerate() {
-                    let cc = Colors::from(t);
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(152.0, 62.0), Sense::click());
-                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    let selected = self.theme_idx == i;
-                    {
-                        let p = ui.painter();
-                        let border = if selected { cc.accent } else { cc.border };
-                        p.rect(
-                            rect,
-                            CornerRadius::same(11),
-                            cc.surface,
-                            Stroke::new(if selected { 2.0 } else { 1.0 }, border),
-                            egui::StrokeKind::Inside,
-                        );
-                        let prev = Rect::from_min_size(rect.min + Vec2::new(10.0, 10.0), Vec2::new(30.0, 42.0));
-                        p.rect_filled(prev, CornerRadius::same(7), cc.canvas);
-                        p.circle_stroke(prev.center(), 7.0, Stroke::new(1.5, cc.ink));
-                        p.circle_filled(prev.center(), 3.2, cc.accent);
-                        pt::tl(p, t.label, rect.min.x + 50.0, rect.min.y + 21.0, 12.8, true, cc.ink);
-                        if selected {
-                            pt::tl(p, "当前主题", rect.min.x + 50.0, rect.min.y + 40.0, 11.0, false, cc.accent);
-                        } else if resp.hovered() {
-                            pt::tl(p, "点击切换", rect.min.x + 50.0, rect.min.y + 40.0, 11.0, false, cc.muted);
-                        } else {
-                            for (j, c) in [cc.accent, cc.ok(), cc.warn()].iter().enumerate() {
-                                p.circle_filled(Pos2::new(rect.min.x + 54.0 + j as f32 * 12.0, rect.min.y + 40.0), 3.0, *c);
+            // v0.2.359：固定 4 列网格（8 套主题 = 2 行 × 4 列，等宽铺满），旧版 152px 卡片在宽窗下会把第 8 张挤到第二行单独成行。
+            let gap = 8.0_f32;
+            let cols_n = 4usize;
+            let avail_w = ui.available_width();
+            let cw = (((avail_w - gap * (cols_n as f32 - 1.0)) / cols_n as f32).floor()).max(150.0);
+            let ch = 64.0_f32;
+            for row in 0..2 {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for cix in 0..cols_n {
+                        let i = row * cols_n + cix;
+                        let Some(t) = theme::THEMES.get(i) else { continue };
+                        let cc = Colors::from(t);
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(cw, ch), Sense::click());
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let selected = self.theme_idx == i;
+                        {
+                            let p = ui.painter();
+                            let hot = resp.hovered() || selected;
+                            if selected {
+                                pt::shadow(p, rect, 11, [0, 1], 5, pt::a(cc.accent, 0.22));
+                            }
+                            let border = if selected {
+                                cc.accent
+                            } else if resp.hovered() {
+                                pt::mix(cc.border, cc.accent, 0.55)
+                            } else {
+                                cc.border
+                            };
+                            p.rect(
+                                rect,
+                                CornerRadius::same(11),
+                                cc.surface,
+                                Stroke::new(if selected { 1.8 } else { 1.0 }, border),
+                                egui::StrokeKind::Inside,
+                            );
+                            // 左侧迷你界面缩略图：画布底 + 侧栏条 + 强调色主按钮 + 卡片块
+                            let prev = Rect::from_min_size(rect.min + Vec2::new(10.0, 9.0), Vec2::new(36.0, 46.0));
+                            p.rect_filled(prev, CornerRadius::same(7), cc.canvas);
+                            let side = Rect::from_min_size(prev.min, Vec2::new(8.0, prev.height()));
+                            p.rect_filled(
+                                side,
+                                CornerRadius { nw: 7, sw: 7, ne: 0, se: 0 },
+                                cc.sidebar,
+                            );
+                            p.rect_filled(
+                                Rect::from_min_size(Pos2::new(side.min.x + 2.0, side.min.y + 6.0), Vec2::new(4.0, 10.0)),
+                                CornerRadius::same(1),
+                                cc.accent,
+                            );
+                            let bx = prev.min.x + 12.0;
+                            let bw = prev.width() - 16.0;
+                            p.rect_filled(
+                                Rect::from_min_size(Pos2::new(bx, prev.min.y + 6.0), Vec2::new(bw * 0.72, 3.0)),
+                                CornerRadius::same(1),
+                                pt::mix(cc.ink, cc.canvas, 0.25),
+                            );
+                            p.rect_filled(
+                                Rect::from_min_size(Pos2::new(bx, prev.min.y + 12.0), Vec2::new(bw, 14.0)),
+                                CornerRadius::same(3),
+                                cc.surface,
+                            );
+                            p.rect_filled(
+                                Rect::from_min_size(Pos2::new(bx + 3.0, prev.min.y + 15.0), Vec2::new(bw * 0.5, 3.0)),
+                                CornerRadius::same(1),
+                                cc.accent,
+                            );
+                            p.rect_filled(
+                                Rect::from_min_size(Pos2::new(bx + 3.0, prev.min.y + 21.0), Vec2::new(bw * 0.7, 2.5)),
+                                CornerRadius::same(1),
+                                cc.border,
+                            );
+                            p.rect_filled(
+                                Rect::from_min_size(Pos2::new(bx, prev.min.y + 30.0), Vec2::new(bw * 0.82, 3.0)),
+                                CornerRadius::same(1),
+                                pt::mix(cc.muted, cc.canvas, 0.45),
+                            );
+                            p.rect_filled(
+                                Rect::from_min_size(Pos2::new(bx + 2.0, prev.min.y + 37.0), Vec2::new(bw * 0.55, 5.0)),
+                                CornerRadius::same(2),
+                                cc.accent,
+                            );
+                            // 文本：主题名 + 状态行
+                            pt::tl(p, t.label, rect.min.x + 56.0, rect.min.y + 22.0, 13.0, true, cc.ink);
+                            if selected {
+                                pt::tl(p, "当前主题", rect.min.x + 56.0, rect.min.y + 42.0, 11.0, false, cc.accent);
+                            } else if resp.hovered() {
+                                pt::tl(p, "点击切换", rect.min.x + 56.0, rect.min.y + 42.0, 11.0, false, cc.muted);
+                            } else {
+                                for (j, c) in [cc.accent, cc.ok(), cc.warn(), cc.bad()].iter().enumerate() {
+                                    p.circle_filled(Pos2::new(rect.min.x + 60.0 + j as f32 * 11.0, rect.min.y + 42.0), 3.0, *c);
+                                }
+                            }
+                            // 选中角标：右上角实心圆点 + 内白点
+                            if selected {
+                                let cpos = Pos2::new(rect.max.x - 15.0, rect.min.y + 15.0);
+                                p.circle_filled(cpos, 6.5, cc.accent);
+                                p.circle_filled(cpos, 2.4, pt::primary_fg(&cc));
+                            } else if hot {
+                                p.rect(
+                                    rect,
+                                    CornerRadius::same(11),
+                                    Color32::TRANSPARENT,
+                                    Stroke::new(1.0, pt::a(cc.accent, 0.18)),
+                                    egui::StrokeKind::Outside,
+                                );
                             }
                         }
+                        if resp.clicked() && !selected {
+                            pick = Some(i);
+                        }
                     }
-                    if resp.clicked() && !selected {
-                        pick = Some(i);
-                    }
+                });
+                if row == 0 {
+                    ui.add_space(gap);
                 }
-            });
+            }
             if let Some(i) = pick {
                 if i != self.theme_idx {
                     self.theme_idx = i;
