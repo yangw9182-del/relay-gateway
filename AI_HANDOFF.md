@@ -61284,7 +61284,13 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.474.4 发布与验收
 
-- （待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`79be39110d919f144e15ef126ff733928d84f6dd`（tag `v0.2.371`，annotated tag obj `955bcef08a30a058d04cff5772e1f5aa422222de`）。
+- CI：GitHub Actions run `51431739366` 成功（windows-latest：桌面前端构建、`cargo test --workspace --all-targets`、`cargo build --release --workspace`、NSIS 打包与附到 Release，33 步 completed/success）。
+- 资产：Release id `495202395`；`RelayGateway-v0.2.371-Setup.exe` 14,677,444 B（asset id 930333204）；`relay-gateway-v0.2.371-windows-x64.zip` 34,331,246 B（asset id 930333199），由 `dl_asset.py v0.2.371` 取回。
+- 安装：`install_0371.ps1`（`mk_install_371.py` 生成，UTF-8 无 BOM CRLF）静默安装，结束旧 Rust 进程 pid 2236（及子进程 11588,16684）→ **pid 18324**，端口 8790，WS 144.3 MB，HWND 2360650；Python 进程（smart_gateway 1472 / watchdog 14068 / proxy_app 17928 / codearts_bridge 6720）未受影响。
+- 验收：`/api/health` 返回 version `0.2.371`；`/api/checkin/status` sites=28809，state_sites=27742，ok_today=1537，failing=0，ran_today=3536，running=false，degraded=0；`verify_0331.py` 全部通过（插件 worker_alive true、10 个已安装、MCP 工具正常、HWND 2360650）；`rust_gateway.log` 无新增 ERROR/panic（最近 400 行 0 条）。
+- 截图：`screen19.png`（`shot.py 18324 screen19.png`，1891×1010），窗口已收回托盘。
+- 本版内容：新增自绘下拉选择器 `dropdown()` —— 30pt 圆角触发按钮（深 elevated / 浅 surface，悬停 hover，展开强调色淡底，手绘箭头收起朝下/展开朝上）；`egui::Popup::menu` 自定义弹层（surface 底、border 描边、圆角 10、`[0,4]` 16 模糊阴影、宽 360 上限），选项行 28pt（选中强调色淡底 + 对勾，悬停 soft 60）；替换 provider 登录流下拉（宽 150）、账号运维状态筛选（宽 110）、签到中心筛选（宽 100）三处默认 egui `ComboBox`，保留 changed 语义与分页偏移重置。
 
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
