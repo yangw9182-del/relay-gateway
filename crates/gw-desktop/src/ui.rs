@@ -1153,30 +1153,26 @@ impl NativeApp {
                             if !plabel.is_empty() {
                                 ui.label(RichText::new(plabel).size(11.0).color(col.muted));
                             }
-                            let sel_text = opts
+                            let labels: Vec<String> = opts
                                 .iter()
-                                .find(|o| jstr(o, "value") == cur.as_str())
                                 .map(|o| {
+                                    let v = jstr(o, "value");
                                     let l = jstr(o, "label");
-                                    if l.is_empty() { jstr(o, "value").to_string() } else { l.to_string() }
-                                })
-                                .unwrap_or_else(|| cur.clone());
-                            egui::ComboBox::from_id_salt(("prov_sel", key.as_str(), idx, pk.as_str()))
-                                .selected_text(RichText::new(sel_text).size(12.0).color(col.ink))
-                                .width(150.0)
-                                .show_ui(ui, |ui| {
-                                    for o in opts.iter() {
-                                        let v = jstr(o, "value").to_string();
-                                        let l = jstr(o, "label");
-                                        let hint = jstr(o, "hint");
-                                        let txt = if hint.is_empty() {
-                                            if l.is_empty() { v.clone() } else { l.to_string() }
-                                        } else {
-                                            format!("{} · {}", if l.is_empty() { &v } else { l }, hint)
-                                        };
-                                        ui.selectable_value(cur, v, txt);
+                                    let hint = jstr(o, "hint");
+                                    if hint.is_empty() {
+                                        if l.is_empty() { v.to_string() } else { l.to_string() }
+                                    } else {
+                                        format!("{} · {}", if l.is_empty() { v } else { l }, hint)
                                     }
-                                });
+                                })
+                                .collect();
+                            let label_refs: Vec<&str> = labels.iter().map(|x| x.as_str()).collect();
+                            let sel_idx = opts.iter().position(|o| jstr(o, "value") == cur.as_str()).unwrap_or(0);
+                            if let Some(i) = dropdown(ui, col, ("prov_sel", key.as_str(), idx, pk.as_str()), 150.0, &label_refs, sel_idx) {
+                                if let Some(o) = opts.get(i) {
+                                    *cur = jstr(o, "value").to_string();
+                                }
+                            }
                             sel_vals.push((pk.clone(), cur.clone()));
                         }
                         // §4.442：text 提示（企业域名 / API Key / accessToken）
@@ -2860,6 +2856,101 @@ fn search_box(ui: &mut Ui, col: &Colors, hint: &str, q: &mut String, changed: &m
     }
 }
 
+/// v0.2.371：自绘下拉选择器 —— 圆角按钮（强调色描边/悬停态）+ 自定义弹出面板。
+/// 返回本次点选的行下标（未操作返回 None）。
+fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt::Debug, width: f32, options: &[&str], selected: usize) -> Option<usize> {
+    let dark = col.dark;
+    let h = 30.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, h), Sense::hover());
+    let id = ui.make_persistent_id(id_salt);
+    let resp = ui.interact(rect, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let p = ui.painter().clone();
+    let popup_id = resp.id.with("popup");
+    let open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+    let hov = resp.hovered();
+    let f = pt::ui_font(12.0);
+    let fill = if open {
+        col.accent_soft(if dark { 40 } else { 26 })
+    } else if hov {
+        col.hover()
+    } else if dark {
+        col.elevated
+    } else {
+        col.surface
+    };
+    p.rect_filled(rect, CornerRadius::same(9), fill);
+    let bd = if open || hov { pt::a(col.accent, 0.62) } else { pt::a(col.border, 0.90) };
+    p.rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.0, bd), StrokeKind::Inside);
+    let cur = selected.min(options.len().saturating_sub(1));
+    let label = options.get(cur).copied().unwrap_or("");
+    let show = ov::fit_text(&p, label, width - 12.0 - 20.0, &f);
+    p.text(Pos2::new(rect.min.x + 10.0, rect.center().y), Align2::LEFT_CENTER, show, f.clone(), col.ink);
+    // 右侧箭头：展开时朝上，收起时朝下
+    let cx = rect.max.x - 14.0;
+    let cy = rect.center().y;
+    let ac = if open { col.accent } else if hov { pt::mix(col.muted, col.ink, 0.5) } else { col.muted };
+    if open {
+        p.line_segment([Pos2::new(cx - 4.0, cy + 2.0), Pos2::new(cx, cy - 2.4)], Stroke::new(1.5, ac));
+        p.line_segment([Pos2::new(cx, cy - 2.4), Pos2::new(cx + 4.0, cy + 2.0)], Stroke::new(1.5, ac));
+    } else {
+        p.line_segment([Pos2::new(cx - 4.0, cy - 2.0), Pos2::new(cx, cy + 2.4)], Stroke::new(1.5, ac));
+        p.line_segment([Pos2::new(cx, cy + 2.4), Pos2::new(cx + 4.0, cy - 2.0)], Stroke::new(1.5, ac));
+    }
+    // 弹层最小宽度：按钮宽度与最长选项取大，上限 360
+    let mut pop_w = width;
+    for o in options {
+        pop_w = pop_w.max(pt::tw(&p, o, &f) + 42.0);
+    }
+    let pop_w = pop_w.min(360.0);
+    let frame = egui::Frame::new()
+        .fill(col.surface)
+        .stroke(Stroke::new(1.0, pt::a(col.border, 1.0)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(4, 4))
+        .shadow(egui::Shadow {
+            offset: [0, 4],
+            blur: 16,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, if dark { 96 } else { 42 }),
+        });
+    let mut picked: Option<usize> = None;
+    egui::Popup::menu(&resp)
+        .id(popup_id)
+        .width(pop_w)
+        .gap(4.0)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+        .frame(frame)
+        .show(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for (i, opt) in options.iter().enumerate() {
+                let on = i == cur;
+                let (rr, rresp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
+                let rh = rresp.hovered();
+                let pp = ui.painter();
+                if on {
+                    pp.rect_filled(rr, CornerRadius::same(7), col.accent_soft(if dark { 52 } else { 34 }));
+                } else if rh {
+                    pp.rect_filled(rr, CornerRadius::same(7), col.soft(60));
+                }
+                let otxt = ov::fit_text(pp, opt, rr.width() - 30.0, &f);
+                pp.text(Pos2::new(rr.min.x + 9.0, rr.center().y), Align2::LEFT_CENTER, otxt, f.clone(), if on { col.accent } else { col.ink });
+                if on {
+                    let c = Pos2::new(rr.max.x - 13.0, rr.center().y);
+                    pp.line_segment([Pos2::new(c.x - 4.0, c.y + 0.2), Pos2::new(c.x - 1.0, c.y + 3.2)], Stroke::new(1.6, col.accent));
+                    pp.line_segment([Pos2::new(c.x - 1.0, c.y + 3.2), Pos2::new(c.x + 4.2, c.y - 3.4)], Stroke::new(1.6, col.accent));
+                }
+                if rresp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if rresp.clicked() {
+                    picked = Some(i);
+                    egui::Popup::close_id(ui.ctx(), popup_id);
+                }
+            }
+        });
+    picked
+}
+
 /// §4.442：provider 表单输入（按 `key#method#prompt` 取/建字段）。
 fn prov_input_get<'a>(inputs: &'a mut Vec<(String, String)>, k: &str) -> &'a mut String {
     if let Some(i) = inputs.iter().position(|(a, _)| a == k) {
@@ -3155,16 +3246,12 @@ impl NativeApp {
         const ST: [&str; 5] = ["全部状态", "可用", "冷却中", "已停用", "失败"];
         ui.horizontal(|ui| {
             search_box(ui, col, "搜索账号 / 站点…", &mut q, &mut q_changed);
-            egui::ComboBox::from_id_salt("acc_status")
-                .selected_text(RichText::new(ST[status.min(4)]).size(12.0).color(col.ink))
-                .width(110.0)
-                .show_ui(ui, |ui| {
-                    for (i, s) in ST.iter().enumerate() {
-                        if ui.selectable_value(&mut status, i, *s).changed() {
-                            status_changed = true;
-                        }
-                    }
-                });
+            if let Some(i) = dropdown(ui, col, "acc_status", 110.0, &ST, status) {
+                if i != status {
+                    status = i;
+                    status_changed = true;
+                }
+            }
             let summary = data.get("summary").cloned().unwrap_or(Value::Null);
             if !summary.is_null() {
                 ui.label(
@@ -4024,13 +4111,12 @@ impl NativeApp {
         const FL: [&str; 6] = ["全部", "待签到", "跳过", "失败", "走网关", "大额"];
         ui.horizontal(|ui| {
             search_box(ui, col, "搜索站点名 / 域名…", &mut q, &mut q_changed);
-            egui::ComboBox::from_id_salt("site_filter").selected_text(RichText::new(FL[filter.min(5)]).size(12.0).color(col.ink)).width(100.0).show_ui(ui, |ui| {
-                for (i, f) in FL.iter().enumerate() {
-                    if ui.selectable_value(&mut filter, i, *f).changed() {
-                        filter_changed = true;
-                    }
+            if let Some(i) = dropdown(ui, col, "site_filter", 100.0, &FL, filter) {
+                if i != filter {
+                    filter = i;
+                    filter_changed = true;
                 }
-            });
+            }
             if btn_primary(ui, col, "立即签到").clicked() {
                 ops.push(("/api/checkin/run".into(), Some(json!({"dry": false, "force": false, "only_names": [], "concurrency": 4})), "已触发签到任务".into()));
             }

@@ -61257,6 +61257,35 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen18.png`（`shot.py 13672 screen18.png`，1891×1010），窗口已收回托盘。
 - 本版内容：调用历史页新增 4 列 KPI 概览条（历史调用 accent / 平均延迟 ink / Token 总量 info / 累计费用 (USD) ok，取自 `/api/calls/history` 的 `summary`）；`pager()` 在 `total == 0` 时直接返回不渲染分页条，消除空列表的幽灵页码与「第 0 - 0 条 共 0 条」。
 
+## 4.474 v0.2.371：下拉选择器统一 — 自绘 dropdown() 替换默认 ComboBox（视觉重做第十二批）
+
+### 4.474.1 背景
+
+- 前几批已把搜索框、分页条、按钮、表格、卡片全部换成自绘控件；但账号运维的状态筛选、签到中心的筛选、provider 登录流的模型/方式选择仍使用 egui 默认 `ComboBox`，弹层与按钮样式与整体设计语言（中性表面 + 强调色 + 圆角 9/10 + 轻阴影）不一致，且是仅存的三处默认控件。
+
+### 4.474.2 改动
+
+- `crates/gw-desktop/src/ui.rs`：
+  - 新增自绘下拉 `fn dropdown(ui, col, id_salt: impl Hash + Debug, width, options: &[&str], selected: usize) -> Option<usize>`：
+    - 30pt 高触发按钮：深色 `elevated` / 浅色 `surface` 填充，悬停 `col.hover()`，展开时强调色淡底（深 40 / 浅 26）；圆角 9，描边 0.90 border，悬停/展开时强调色 0.62；左侧 12pt 选中项文本（`ov::fit_text` 超宽截断），右侧手绘 1.5px 箭头（收起朝下、展开朝上并变色为强调色）。
+    - 弹层通过 `egui::Popup::menu(&resp)` 挂载：自定义 Frame（surface 底、border 描边、圆角 10、内边距 4、`[0,4]` 16 模糊阴影），宽度取按钮宽与最长选项文本宽 + 42 的较大值（上限 360），与按钮间距 4。
+    - 选项行 28pt 高：选中项强调色淡底（深 52 / 浅 34）圆角 7 + 强调色文字 + 手绘对勾；悬停项 `col.soft(60)` 圆角 7；点击后返回下标并 `Popup::close_id` 关闭弹层。
+  - 替换三处 `egui::ComboBox`：
+    - provider 登录流的下拉选择（`("prov_sel", key, idx, pk)`，宽 150）：选项标签拼装保持原逻辑（`label · hint`），选中的 value 写回 `cur`。
+    - 账号运维状态筛选（`"acc_status"`，宽 110，全部状态/可用/冷却中/已停用/失败）。
+    - 签到中心筛选（`"site_filter"`，宽 100，全部/待签到/跳过/失败/走网关/大额）。
+  - 保留原 changed 语义：返回的下标与当前值不同时置 `status_changed` / `filter_changed`，由外层同步状态并重置分页偏移。
+
+### 4.474.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.474.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
