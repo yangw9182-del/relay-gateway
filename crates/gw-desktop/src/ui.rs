@@ -3420,17 +3420,17 @@ impl NativeApp {
                         let on = jbool(g, "enabled");
                         ui.label(RichText::new(trunc(jstr(g, "name"), 32)).size(12.5).color(col.ink)).on_hover_text(jstr(g, "name"));
                         ui.label(RichText::new(trunc(jstr(g, "path"), 28)).size(12.0).color(col.muted));
-                        ui.label(RichText::new(format!("{}", jint(g, "accounts"))).size(12.2).color(col.ink));
+                        ui.label(RichText::new(format!("{}", jint(g, "accounts"))).size(12.2).color(col.ink).monospace());
                         let g_alive = jint(g, "alive");
                         let g_cooled = jint(g, "cooled");
                         let g_color = if g_alive > 0 { col.ok() } else if g_cooled > 0 { col.warn() } else { col.muted };
-                        ui.label(RichText::new(format!("{}/{}", g_alive, g_cooled)).size(12.2).color(g_color));
+                        ui.label(RichText::new(format!("{}/{}", g_alive, g_cooled)).size(12.2).color(g_color).monospace());
                         let g_models = jint(g, "models");
-                        ui.label(RichText::new(format!("{}", g_models)).size(12.2).color(if g_models > 0 { col.ink } else { col.muted }));
+                        ui.label(RichText::new(format!("{}", g_models)).size(12.2).color(if g_models > 0 { col.ink } else { col.muted }).monospace());
                         let g_ok = jint(g, "ok");
                         let g_fail = jint(g, "fail");
                         let g_sf_color = if g_fail == 0 && g_ok > 0 { col.ok() } else if g_ok == 0 && g_fail > 0 { col.bad() } else { col.muted };
-                        ui.label(RichText::new(format!("{} / {}", g_ok, g_fail)).size(12.0).color(g_sf_color));
+                        ui.label(RichText::new(format!("{} / {}", g_ok, g_fail)).size(12.0).color(g_sf_color).monospace());
                         if on {
                             pill(ui, col, "启用", col.ok());
                         } else {
@@ -3489,17 +3489,15 @@ impl NativeApp {
             }
             let summary = data.get("summary").cloned().unwrap_or(Value::Null);
             if !summary.is_null() {
-                ui.label(
-                    RichText::new(format!(
-                        "全部 {} · 可用 {} · 冷却 {} · 停用 {}",
-                        group_num(jint(&summary, "all")),
-                        group_num(jint(&summary, "alive")),
-                        jint(&summary, "cooled"),
-                        group_num(jint(&summary, "disabled"))
-                    ))
-                    .size(12.0)
-                    .color(col.muted),
-                );
+                // v0.2.405：工具栏汇总改为语义胶囊（与签到中心 / 插件市场工具条统一）
+                let s_alive = jint(&summary, "alive").max(0);
+                let s_cooled = jint(&summary, "cooled").max(0);
+                let s_disabled = jint(&summary, "disabled").max(0);
+                ui.add_space(4.0);
+                ui.spacing_mut().item_spacing.x = 5.0;
+                pill(ui, col, &format!("可用 {}", group_num(s_alive)), if s_alive > 0 { col.ok() } else { col.muted });
+                pill(ui, col, &format!("冷却 {}", group_num(s_cooled)), if s_cooled > 0 { col.warn() } else { col.muted });
+                pill(ui, col, &format!("停用 {}", group_num(s_disabled)), if s_disabled > 0 { col.info() } else { col.muted });
             }
         });
         ui.add_space(8.0);
@@ -3529,12 +3527,27 @@ impl NativeApp {
                         ui.label(RichText::new(trunc(jstr(a, "group_name"), 22)).size(12.2).color(col.ink));
                         ui.label(RichText::new(trunc(&name, 24)).size(12.2).color(col.ink)).on_hover_text(&name);
                         ui.label(RichText::new(if jstr(a, "tier").is_empty() { "-" } else { jstr(a, "tier") }).size(12.0).color(col.muted));
-                        ui.label(RichText::new(format!("{}", jint(a, "models_count"))).size(12.0).color(col.ink));
+                        let a_models = jint(a, "models_count");
+                        ui.label(RichText::new(format!("{}", a_models)).size(12.0).color(if a_models > 0 { col.ink } else { col.muted }).monospace());
+                        let a_ok = jint(a, "ok");
+                        let a_fail = jint(a, "fail");
                         let h = jf(a, "health");
-                        ui.label(RichText::new(format!("{:.2}", h)).size(12.0).color(if h >= 0.6 { col.ok() } else if h >= 0.3 { col.warn() } else { col.bad() }));
-                        ui.label(RichText::new(format!("{} / {}", jint(a, "ok"), jint(a, "fail"))).size(12.0).color(col.muted));
-                        ui.label(RichText::new(format!("{} ms", jint(a, "last_ms"))).size(12.0).color(col.muted));
-                        ui.label(RichText::new(if jbool(a, "direct") { "直连".into() } else if jstr(a, "bound_proxy").is_empty() { "-".into() } else { trunc(jstr(a, "bound_proxy"), 18) }).size(11.5).color(col.muted));
+                        let h_col = if a_ok + a_fail == 0 {
+                            col.muted
+                        } else if h >= 0.6 {
+                            col.ok()
+                        } else if h >= 0.3 {
+                            col.warn()
+                        } else {
+                            col.bad()
+                        };
+                        ui.label(RichText::new(format!("{:.2}", h)).size(12.0).color(h_col).monospace());
+                        let a_sf_col = if a_fail == 0 && a_ok > 0 { col.ok() } else if a_ok == 0 && a_fail > 0 { col.bad() } else { col.muted };
+                        ui.label(RichText::new(format!("{} / {}", a_ok, a_fail)).size(12.0).color(a_sf_col).monospace());
+                        let a_ms = jint(a, "last_ms");
+                        let a_ms_col = if a_ms <= 0 { col.muted } else if a_ms <= 1500 { col.ok() } else if a_ms <= 6000 { col.ink } else { col.warn() };
+                        ui.label(RichText::new(format!("{} ms", a_ms)).size(12.0).color(a_ms_col).monospace());
+                        ui.label(RichText::new(if jbool(a, "direct") { "直连".into() } else if jstr(a, "bound_proxy").is_empty() { "-".into() } else { trunc(jstr(a, "bound_proxy"), 18) }).size(11.5).color(col.muted).monospace());
                         if btn_small(ui, col, if on { "停用" } else { "启用" }).clicked() {
                             ops.push((
                                 format!("/api/groups/{}/account", enc(&gid)),
@@ -3580,14 +3593,19 @@ impl NativeApp {
             } else {
                 pill(ui, col, "全部关闭（零内存占用）", col.muted);
             }
-            ui.label(
-                RichText::new(format!(
-                    "账号总数 {} · 用浏览器 OAuth / 设备码授权，或一键导入本机凭证、手动粘贴 Token",
-                    jint(&data, "total_accounts")
-                ))
-                .size(11.8)
-                .color(col.muted),
+            pill(
+                ui,
+                col,
+                &format!("账号总数 {}", group_num(jint(&data, "total_accounts"))),
+                col.info(),
             );
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(
+                RichText::new("用浏览器 OAuth / 设备码授权，或一键导入本机凭证、手动粘贴 Token")
+                    .size(11.8)
+                    .color(col.muted),
+            );
+            ui.add_space(2.0);
             if btn_small(ui, col, "刷新状态").clicked() {
                 refresh_view = true;
             }
@@ -3622,11 +3640,37 @@ impl NativeApp {
                     });
                 });
                 if fl.status == "error" || !fl.error.is_empty() {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(format!("登录失败：{}", fl.error)).size(12.0).color(col.bad()));
+                    ui.add_space(6.0);
+                    let tone = col.bad();
+                    egui::Frame::new()
+                        .fill(pt::a(tone, if col.dark { 0.10 } else { 0.07 }))
+                        .stroke(Stroke::new(1.0, pt::a(tone, 0.38)))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 7.0;
+                                let (dot, _) = ui.allocate_exact_size(Vec2::new(7.0, 7.0), Sense::hover());
+                                ui.painter().circle_filled(dot.center(), 3.5, tone);
+                                ui.label(RichText::new(format!("登录失败：{}", fl.error)).size(11.8).color(tone));
+                            });
+                        });
                 } else if fl.status == "done" {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(format!("登录成功：{}", fl.account_label)).size(12.0).color(col.ok()));
+                    ui.add_space(6.0);
+                    let tone = col.ok();
+                    egui::Frame::new()
+                        .fill(pt::a(tone, if col.dark { 0.10 } else { 0.07 }))
+                        .stroke(Stroke::new(1.0, pt::a(tone, 0.38)))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 7.0;
+                                let (dot, _) = ui.allocate_exact_size(Vec2::new(7.0, 7.0), Sense::hover());
+                                ui.painter().circle_filled(dot.center(), 3.5, tone);
+                                ui.label(RichText::new(format!("登录成功：{}", fl.account_label)).size(11.8).color(tone));
+                            });
+                        });
                 } else {
                     if !fl.user_code.is_empty() {
                         ui.add_space(4.0);
@@ -3876,6 +3920,10 @@ impl NativeApp {
                 }
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.allocate_ui_with_layout(Vec2::new(72.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
+                        ui.label(RichText::new("登录与凭证").size(11.6).strong().color(col.muted));
+                    });
                     if mloc && btn_small(ui, col, "一键本机导入").clicked() {
                         ops.push((
                             format!("/api/subs/{}/import-local", enc(&id)),
@@ -4355,7 +4403,11 @@ impl NativeApp {
             }
             let enabled = jbool(&data, "enabled");
             pill(ui, col, if enabled { "历史记录已开启" } else { "历史记录未开启" }, if enabled { col.ok() } else { col.warn() });
-            ui.label(RichText::new(format!("已存 {} 条 / 上限 {}", group_num(jint(&data, "rows_stored")), group_num(jint(&data, "config").max(0)))).size(12.0).color(col.muted));
+            let stored_n = jint(&data, "rows_stored");
+            let cap_n = jint(&data, "config").max(0);
+            ui.add_space(2.0);
+            pill(ui, col, &format!("已存 {} 条", group_num(stored_n)), if enabled { col.info() } else { col.warn() });
+            ui.label(RichText::new(format!("上限 {}", group_num(cap_n))).size(11.6).color(col.muted));
             if !enabled && btn_primary(ui, col, "开启历史记录").clicked() {
                 ops.push(("/api/calls/history/config".into(), Some(json!({"enabled": true, "max_rows": 50000})), "已开启调用历史".into()));
             }
@@ -4472,8 +4524,8 @@ impl NativeApp {
                     }
                     row_end(ui);
                     for s in rows {
-                        ui.label(RichText::new(trunc(jstr(s, "name"), 34)).size(12.2).color(col.ink)).on_hover_text(format!("{}\n{}", jstr(s, "name"), jstr(s, "msg")));
-                        ui.label(RichText::new(jstr(s, "type")).size(11.8).color(col.muted));
+                        ui.label(RichText::new(trunc(jstr(s, "name"), 34)).size(12.2).strong().color(col.ink)).on_hover_text(format!("{}\n{}", jstr(s, "name"), jstr(s, "msg")));
+                        pill(ui, col, &jstr(s, "type"), col.info());
                         ui.label(RichText::new(format!("{}", jint(s, "accounts"))).size(12.0).strong().color(col.ink).monospace());
                         let inc = jf(s, "today_in");
                         let inc_col = if inc > 0.0 { col.ok() } else if inc < 0.0 { col.bad() } else { col.muted };
@@ -4481,7 +4533,12 @@ impl NativeApp {
                         ui.label(RichText::new(format!("{:.2}", jf(s, "balance"))).size(12.0).color(col.ink).monospace());
                         let tok = jf(s, "est_tokens") as i64;
                         ui.label(RichText::new(group_num(tok)).size(12.0).color(if tok > 0 { col.ink } else { col.muted }).monospace());
-                        ui.label(RichText::new(trunc(jstr(s, "last_run"), 19)).size(11.5).color(col.muted).monospace());
+                        let lr = jstr(s, "last_run");
+                        if lr.is_empty() {
+                            ui.label(RichText::new("从未").size(11.5).color(col.muted));
+                        } else {
+                            ui.label(RichText::new(trunc(&lr, 19)).size(11.5).color(col.muted).monospace());
+                        }
                         if jbool(s, "done_today") {
                             pill(ui, col, "已签", col.ok());
                         } else if jbool(s, "skip") {
@@ -4525,7 +4582,10 @@ impl NativeApp {
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             let scope = jstr(&data, "scope");
-            ui.label(RichText::new("代理范围").size(12.0).color(col.muted));
+            ui.allocate_ui_with_layout(Vec2::new(64.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
+                ui.label(RichText::new("代理范围").size(12.0).strong().color(col.ink));
+            });
+            ui.spacing_mut().item_spacing.x = 5.0;
             for (id, label) in [("cn", "国内"), ("foreign", "海外"), ("all", "全部"), ("off", "关闭")] {
                 if chip(ui, col, scope == id, label) && scope != id {
                     ops.push(("/api/proxy/scope".into(), Some(json!({"scope": id})), format!("代理范围已切换为 {label}")));
@@ -4809,6 +4869,13 @@ impl NativeApp {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 7.0;
+                        // v0.2.404：启用态标题行左侧语义刻度条（与总览浮层 / 卡片语言统一）
+                        let (tick, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
+                        ui.painter().rect_filled(
+                            tick,
+                            CornerRadius::same(1),
+                            if on { col.accent } else { pt::a(col.muted, 0.55) },
+                        );
                         let (ktone, klabel) = plugin_badge(ui, col, &kind);
                         ui.label(RichText::new(jstr(p, "name")).size(12.8).strong().color(col.ink));
                         pill(ui, col, klabel, ktone);
@@ -4843,7 +4910,7 @@ impl NativeApp {
                         });
                     });
                     ui.horizontal(|ui| {
-                        ui.add_space(34.0);
+                        ui.add_space(44.0);
                         ui.label(RichText::new(trunc(jstr(p, "description"), 140)).size(11.6).color(col.muted));
                     });
                     if editing {
@@ -4968,6 +5035,8 @@ impl NativeApp {
                             let pkind = jstr(p, "kind").to_string();
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 7.0;
+                                let (tick, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
+                                ui.painter().rect_filled(tick, CornerRadius::same(1), if has { col.accent } else { pt::a(col.muted, 0.55) });
                                 let (ktone, klabel) = plugin_badge(ui, col, &pkind);
                                 ui.label(RichText::new(jstr(p, "name")).size(12.8).strong().color(col.ink));
                                 pill(ui, col, klabel, ktone);
@@ -4989,7 +5058,7 @@ impl NativeApp {
                             });
                             let sum = if jstr(p, "summary_zh").is_empty() { jstr(p, "summary_en") } else { jstr(p, "summary_zh") };
                             ui.horizontal(|ui| {
-                                ui.add_space(34.0);
+                                ui.add_space(44.0);
                                 ui.label(RichText::new(trunc(sum, 150)).size(11.6).color(col.muted));
                             });
                         });
