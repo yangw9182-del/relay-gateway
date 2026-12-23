@@ -4439,7 +4439,16 @@ impl NativeApp {
             }
             if !data.is_null() {
                 let dist = data.get("dist").cloned().unwrap_or(Value::Null);
-                ui.label(RichText::new(format!("今日已签 {} · 待签 {} · 跳过 {} · 失败 {}", jint(&dist, "done"), jint(&dist, "todo"), jint(&dist, "skip"), jint(&dist, "fail"))).size(11.8).color(col.muted));
+                ui.add_space(4.0);
+                let done_n = jint(&dist, "done");
+                let todo_n = jint(&dist, "todo");
+                let skip_n = jint(&dist, "skip");
+                let fail_n = jint(&dist, "fail");
+                ui.spacing_mut().item_spacing.x = 5.0;
+                pill(ui, col, &format!("已签 {}", group_num(done_n)), if done_n > 0 { col.ok() } else { col.muted });
+                pill(ui, col, &format!("待签 {}", group_num(todo_n)), if todo_n > 0 { col.warn() } else { col.muted });
+                pill(ui, col, &format!("跳过 {}", group_num(skip_n)), col.muted);
+                pill(ui, col, &format!("失败 {}", group_num(fail_n)), if fail_n > 0 { col.bad() } else { col.muted });
             }
         });
         if q_changed {
@@ -4465,11 +4474,14 @@ impl NativeApp {
                     for s in rows {
                         ui.label(RichText::new(trunc(jstr(s, "name"), 34)).size(12.2).color(col.ink)).on_hover_text(format!("{}\n{}", jstr(s, "name"), jstr(s, "msg")));
                         ui.label(RichText::new(jstr(s, "type")).size(11.8).color(col.muted));
-                        ui.label(RichText::new(format!("{}", jint(s, "accounts"))).size(12.0).color(col.ink));
-                        ui.label(RichText::new(format!("{:+.2}", jf(s, "today_in"))).size(12.0).color(if jf(s, "today_in") > 0.0 { col.ok() } else { col.muted }));
-                        ui.label(RichText::new(format!("{:.2}", jf(s, "balance"))).size(12.0).color(col.ink));
-                        ui.label(RichText::new(group_num(jf(s, "est_tokens") as i64)).size(12.0).color(col.muted));
-                        ui.label(RichText::new(trunc(jstr(s, "last_run"), 19)).size(11.5).color(col.muted));
+                        ui.label(RichText::new(format!("{}", jint(s, "accounts"))).size(12.0).strong().color(col.ink).monospace());
+                        let inc = jf(s, "today_in");
+                        let inc_col = if inc > 0.0 { col.ok() } else if inc < 0.0 { col.bad() } else { col.muted };
+                        ui.label(RichText::new(format!("{:+.2}", inc)).size(12.0).strong().color(inc_col).monospace());
+                        ui.label(RichText::new(format!("{:.2}", jf(s, "balance"))).size(12.0).color(col.ink).monospace());
+                        let tok = jf(s, "est_tokens") as i64;
+                        ui.label(RichText::new(group_num(tok)).size(12.0).color(if tok > 0 { col.ink } else { col.muted }).monospace());
+                        ui.label(RichText::new(trunc(jstr(s, "last_run"), 19)).size(11.5).color(col.muted).monospace());
                         if jbool(s, "done_today") {
                             pill(ui, col, "已签", col.ok());
                         } else if jbool(s, "skip") {
@@ -5190,7 +5202,9 @@ impl NativeApp {
                 card_title(ui, col, "路由与出口", "实时生效");
                 let pool = jstr(&settings, "balance_pool").to_string();
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("号池选择").size(12.5).color(col.ink));
+                    ui.allocate_ui_with_layout(Vec2::new(96.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
+                        ui.label(RichText::new("号池选择").size(12.5).color(col.ink));
+                    });
                     for (id, label) in [("all", "全部"), ("fast", "快速"), ("slow", "慢速")] {
                         if chip(ui, col, pool == id, label) && pool != id {
                             ops.push(("/api/settings/pool".into(), Some(json!({"pool": id})), format!("号池已切换为 {label}")));
@@ -5199,7 +5213,9 @@ impl NativeApp {
                 });
                 let mode = jstr(&settings, "balance_mode").to_string();
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("均衡模式").size(12.5).color(col.ink));
+                    ui.allocate_ui_with_layout(Vec2::new(96.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
+                        ui.label(RichText::new("均衡模式").size(12.5).color(col.ink));
+                    });
                     for (id, label) in [("model", "按模型"), ("global", "全局")] {
                         if chip(ui, col, mode == id, label) && mode != id {
                             ops.push(("/api/settings/balance".into(), Some(json!({"mode": id})), format!("均衡模式已切换为 {label}")));
@@ -5208,7 +5224,9 @@ impl NativeApp {
                 });
                 let scope = jstr(&settings, "proxy_scope").to_string();
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("代理范围").size(12.5).color(col.ink));
+                    ui.allocate_ui_with_layout(Vec2::new(96.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
+                        ui.label(RichText::new("代理范围").size(12.5).color(col.ink));
+                    });
                     for (id, label) in [("cn", "国内"), ("foreign", "海外"), ("all", "全部"), ("off", "关闭")] {
                         if chip(ui, col, scope == id, label) && scope != id {
                             ops.push(("/api/proxy/scope".into(), Some(json!({"scope": id})), format!("代理范围已切换为 {label}")));
@@ -5224,7 +5242,9 @@ impl NativeApp {
                     ops.push(("/api/settings/masking".into(), Some(json!({"on": masking})), if masking { "已开启隐私伪装".into() } else { "已关闭隐私伪装".into() }));
                 }
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("国内出口目标数").size(12.5).color(col.ink));
+                    ui.allocate_ui_with_layout(Vec2::new(96.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
+                        ui.label(RichText::new("国内出口目标数").size(12.5).color(col.ink));
+                    });
                     let mut tin = self.target_in.clone();
                     let mut dirty = false;
                     if text_input(ui, col, &mut tin, "", 70.0, 28.0, false, 12.0).changed() {
@@ -5321,8 +5341,21 @@ impl NativeApp {
                         let on = jbool(k, "enabled");
                         ui.label(RichText::new(jstr(k, "name")).size(12.2).color(col.ink));
                         ui.label(RichText::new(jstr(k, "masked")).size(11.8).color(col.muted).monospace());
-                        ui.label(RichText::new(format!("{} / {}", jint(k, "used_today"), jint(k, "total_reqs"))).size(12.0).color(col.ink));
-                        ui.label(RichText::new(if jint(k, "daily_limit") > 0 { jint(k, "daily_limit").to_string() } else { "不限".into() }).size(12.0).color(col.muted));
+                        let used_today = jint(k, "used_today");
+                        let total_reqs = jint(k, "total_reqs");
+                        ui.label(
+                            RichText::new(format!("{} / {}", group_num(used_today), group_num(total_reqs)))
+                                .size(12.0)
+                                .color(if total_reqs > 0 { col.ink } else { col.muted })
+                                .monospace(),
+                        );
+                        let daily_limit = jint(k, "daily_limit");
+                        ui.label(
+                            RichText::new(if daily_limit > 0 { group_num(daily_limit) } else { "不限".into() })
+                                .size(12.0)
+                                .color(if daily_limit > 0 { col.ink } else { col.muted })
+                                .monospace(),
+                        );
                         if on {
                             pill(ui, col, "启用", col.ok());
                         } else {
@@ -5340,11 +5373,18 @@ impl NativeApp {
                     }
                 });
             }
-            ui.add_space(8.0);
+            ui.add_space(10.0);
+            let (hrk, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+            ui.painter().rect_filled(hrk, CornerRadius::ZERO, pt::a(col.border, 0.55));
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
+                let (tk, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
+                ui.painter().rect_filled(tk, CornerRadius::same(1), col.accent);
+                ui.label(RichText::new("新建子密钥").size(12.5).strong().color(col.ink));
+                ui.add_space(3.0);
                 let mut name = self.new_key_name.clone();
                 let mut limit = self.new_key_limit.clone();
-                ui.label(RichText::new("新建：").size(12.2).color(col.muted));
                 if text_input(ui, col, &mut name, "名称", 130.0, 28.0, false, 12.0).changed() {
                     self.new_key_name = name.clone();
                 }
