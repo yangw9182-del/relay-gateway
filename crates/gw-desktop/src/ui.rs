@@ -2663,6 +2663,10 @@ fn kv(ui: &mut Ui, col: &Colors, k: &str, v: &str) {
 
 /// v0.2.365：分页条重做 —— 左侧「第 a-b 条 / 共 n 条」（区间加粗墨色），右侧自绘胶囊按钮（上一页 / 页码 / 下一页）。
 fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -> Option<usize> {
+    // v0.2.370：无数据时不渲染分页条（避免空列表下方出现“1 / 1 页”幽灵页码）
+    if total == 0 {
+        return None;
+    }
     let mut new_off = None;
     let dark = col.dark;
     ui.add_space(8.0);
@@ -3939,6 +3943,19 @@ impl NativeApp {
         let data = self.cached(self.view.id()).unwrap_or(Value::Null);
         let mut fail_only = self.hist_only_fail;
         let mut ops: Vec<(String, Option<Value>, String)> = Vec::new();
+        // v0.2.370：与监控/签到页一致，顶部补四格 KPI 概览（取自 /api/calls/history 的 summary）
+        let sum = data.get("summary").cloned().unwrap_or(Value::Null);
+        let st = jint(&sum, "total");
+        let sok = jint(&sum, "ok");
+        let sfail = jint(&sum, "fail");
+        let rate = if st > 0 { sok as f64 / st as f64 * 100.0 } else { 0.0 };
+        ui.columns(4, |cols| {
+            kpi(&mut cols[0], col, "历史调用", &group_num(st), &format!("成功率 {:.1}% · 失败 {}", rate, sfail), col.accent);
+            kpi(&mut cols[1], col, "平均延迟", &format!("{} ms", jint(&sum, "avg_ms")), &format!("首字 {} ms", jint(&sum, "ttft_avg_ms")), col.ink);
+            kpi(&mut cols[2], col, "Token 总量", &group_num(jint(&sum, "prompt_tokens") + jint(&sum, "completion_tokens")), &format!("输入 {} · 输出 {}", group_num(jint(&sum, "prompt_tokens")), group_num(jint(&sum, "completion_tokens"))), col.info());
+            kpi(&mut cols[3], col, "累计费用 (USD)", &format!("${:.4}", jf(&sum, "cost_usd")), &format!("缓存读 {} tokens", group_num(jint(&sum, "cached_tokens"))), col.ok());
+        });
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
             if toggle(ui, col, &mut fail_only, "仅看失败") {
                 self.hist_only_fail = fail_only;

@@ -61223,6 +61223,34 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen17.png`（`shot.py 876 screen17.png`，1891×1010），窗口已收回托盘。
 - 本版内容：插件市场 / 已安装插件卡片新增类型徽章 —— `plugin_kind_meta`（页面→Rows/蓝、中间件→Layers/紫、工具→Zap/琥珀、代理→Cpu/绿、供应商→Key/绿、兜底→Plug/蓝）+ `plugin_badge` 28×28 圆角淡染方徽；卡片头依次为徽章 + 名称 + 类型胶囊 + 版本（已安装）/ 社区胶囊 + 包名单色标签（市场），描述/摘要缩进 34 与名称对齐。
 
+## 4.473 v0.2.370：调用历史页 KPI 概览条 + 分页空数据边界修复（视觉重做第十一批）
+
+### 4.473.1 背景
+
+- 调用历史页（`view_callhist`）此前只有一行工具条（仅看失败开关、历史开启胶囊、已存/上限、开启/清空按钮）和一张明细表，缺少一眼可见的汇总信息；其它列表页（监控与流水、签到中心、代理池、生态账本）都有顶部 KPI 卡带。
+- `pager()` 在空列表（`total == 0`）时仍画页码胶囊「1 / 1 页」与「第 0 - 0 条 共 0 条」，属于空数据边界瑕疵。
+
+### 4.473.2 改动
+
+- `crates/gw-desktop/src/ui.rs`：
+  - `pager(ui, col, offset, limit, total)`：函数开头新增 `if total == 0 { return None; }`，空列表不再渲染分页条（一并消除调用历史 / 签到 / 账号 / 代理池样本等所有列表的幽灵页码）。
+  - `view_callhist`：在页头之后新增 4 列 KPI 概览条（复用统一 `kpi()` 卡片样式），数据取自 `/api/calls/history` 的 `summary`：
+    - 历史调用（强调色）：总数 `group_num(total)`，副标「成功率 xx.x% · 失败 N」；
+    - 平均延迟（墨色）：`{avg_ms} ms`，副标「首字 {ttft_avg_ms} ms」；
+    - Token 总量（信息色）：输入+输出，副标「输入 X · 输出 Y」；
+    - 累计费用 (USD)（成功色）：`${cost_usd:.4}`，副标「缓存读 N tokens」。
+  - 概览条与下方工具条之间留 6pt 间距。
+
+### 4.473.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.473.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
