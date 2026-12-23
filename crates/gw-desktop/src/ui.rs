@@ -2764,9 +2764,27 @@ fn spec_rows(ui: &mut Ui, col: &Colors, rows: &[(&str, String, bool)]) {
     }
 }
 
+/// v0.2.377：信息芯片 —— 键（弱化小号）+ 值（等宽/正文）同处一枚浅底圆角芯片，值超宽时截断。
 fn kv(ui: &mut Ui, col: &Colors, k: &str, v: &str) {
-    ui.label(RichText::new(k).size(11.8).color(col.muted));
-    ui.label(RichText::new(v).size(12.5).color(col.ink));
+    let dark = col.dark;
+    let max_v = (ui.available_width() - 64.0).clamp(120.0, 520.0);
+    let vshow = trunc(v, if dark { 96 } else { 96 });
+    egui::Frame::new()
+        .fill(if dark { pt::a(col.elevated, 0.85) } else { pt::a(col.surface, 1.0) })
+        .stroke(Stroke::new(1.0, pt::a(col.border, 0.70)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(9, 5))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 7.0;
+            ui.label(RichText::new(k).size(11.4).color(col.muted));
+            let galley = ui.painter().layout_no_wrap(vshow.clone(), pt::mono_font(11.6), col.ink);
+            if galley.size().x > max_v {
+                let fitted = fit_right(ui.painter(), &vshow, &pt::mono_font(11.6), max_v);
+                ui.label(RichText::new(fitted).size(11.6).color(col.ink).monospace());
+            } else {
+                ui.label(RichText::new(vshow).size(11.6).color(col.ink).monospace());
+            }
+        });
 }
 
 /// v0.2.365：分页条重做 —— 左侧「第 a-b 条 / 共 n 条」（区间加粗墨色），右侧自绘胶囊按钮（上一页 / 页码 / 下一页）。
@@ -4051,8 +4069,8 @@ impl NativeApp {
                 });
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     kv(ui, col, "配置", jstr(c, "config_path"));
-                    ui.add_space(10.0);
                     kv(ui, col, "地址", jstr(c, "base_url"));
                 });
             });
