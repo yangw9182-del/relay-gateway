@@ -2594,6 +2594,39 @@ fn fit_right(p: &egui::Painter, s: &str, font: &FontId, maxw: f32) -> String {
     "…".into()
 }
 
+/// v0.2.368：字符串版右对齐截断（按 char 边界加省略号）。
+fn fit_text_right(p: &egui::Painter, s: &str, maxw: f32, font: &FontId) -> String {
+    if pt::tw(p, s, font) <= maxw {
+        return s.to_string();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let mut n = chars.len();
+    while n > 2 {
+        n -= 1;
+        let cand: String = chars[..n].iter().collect::<String>() + "…";
+        if pt::tw(p, &cand, font) <= maxw {
+            return cand;
+        }
+    }
+    "…".into()
+}
+
+/// v0.2.368：复用 v0.2.367 的「键左 · 值右」规格行（带发丝分隔），供生态/设置等信息区统一使用。
+fn spec_rows(ui: &mut Ui, col: &Colors, rows: &[(&str, String, bool)]) {
+    for (i, (k, v, mono)) in rows.iter().enumerate() {
+        let (rr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
+        let p = ui.painter().clone();
+        let cy = rr.center().y;
+        p.text(Pos2::new(rr.min.x + 1.0, cy), Align2::LEFT_CENTER, *k, pt::ui_font(11.8), col.muted);
+        let vf = if *mono { pt::mono_font(11.8) } else { pt::ui_font(12.2) };
+        let show = fit_right(&p, v, &vf, rr.width() * 0.66);
+        p.text(Pos2::new(rr.max.x - 1.0, cy), Align2::RIGHT_CENTER, &show, vf, col.ink);
+        if i + 1 < rows.len() {
+            p.hline(egui::Rangef::new(rr.min.x + 1.0, rr.max.x - 1.0), rr.max.y - 0.5, Stroke::new(1.0, pt::a(col.border, 0.45)));
+        }
+    }
+}
+
 fn kv(ui: &mut Ui, col: &Colors, k: &str, v: &str) {
     ui.label(RichText::new(k).size(11.8).color(col.muted));
     ui.label(RichText::new(v).size(12.5).color(col.ink));
@@ -4168,39 +4201,46 @@ impl NativeApp {
                         ops.push(("/api/https".into(), Some(json!({"enabled": !running, "bind": null})), if running { "HTTPS 已停止".into() } else { "HTTPS 已启动".into() }));
                     }
                 });
-                ui.add_space(4.0);
-                egui::Grid::new("eco_https").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                    kv(ui, col, "CA 证书", jstr(&st, "ca_cert_path"));
-                    ui.end_row();
-                    kv(ui, col, "CA 已安装", if jbool(&st, "ca_installed") { "是" } else { "否" });
-                    ui.end_row();
-                    kv(ui, col, "抓包", &format!("{} · 已捕获 {}", if jbool(&st, "capture_enabled") { "开" } else { "关" }, jint(&st, "captured_count")));
-                    ui.end_row();
-                });
-                ui.add_space(8.0);
+                ui.add_space(6.0);
+                {
+                    let (hr0, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                    ui.painter().rect_filled(hr0, CornerRadius::ZERO, pt::a(col.border, 0.60));
+                }
+                ui.add_space(6.0);
+                spec_rows(ui, col, &[
+                    ("CA 证书", jstr(&st, "ca_cert_path").to_string(), true),
+                    ("CA 已安装", if jbool(&st, "ca_installed") { "是".into() } else { "否".into() }, false),
+                    ("抓包", format!("{} · 已捕获 {}", if jbool(&st, "capture_enabled") { "开" } else { "关" }, jint(&st, "captured_count")), false),
+                ]);
+                ui.add_space(10.0);
                 card_title(ui, col, "系统状态", "");
-                egui::Grid::new("eco_sys").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                    kv(ui, col, "版本", jstr(&sys, "version"));
-                    ui.end_row();
-                    kv(ui, col, "开机自启", if jbool(&sys, "autostart") { "已开启" } else { "未开启" });
-                    ui.end_row();
-                    kv(ui, col, "防休眠", if jbool(&sys, "awake") { "已开启" } else { "未开启" });
-                    ui.end_row();
-                });
-                ui.add_space(8.0);
+                spec_rows(ui, col, &[
+                    ("版本", jstr(&sys, "version").to_string(), true),
+                    ("开机自启", if jbool(&sys, "autostart") { "已开启".into() } else { "未开启".into() }, false),
+                    ("防休眠", if jbool(&sys, "awake") { "已开启".into() } else { "未开启".into() }, false),
+                ]);
+                ui.add_space(10.0);
                 card_title(ui, col, "按来源统计", "");
                 let byp = jarr(&ledger, "by_provider");
                 if byp.is_empty() {
                     empty_hint(ui, col, false, "暂无用量");
                 } else {
-                    egui::Grid::new("tbl_byp").num_columns(4).with_row_color(tbl_rows_data(col)).spacing([10.0, 6.0]).show(ui, |ui| {
-                        for p in byp.iter().take(16) {
-                            ui.label(RichText::new(trunc(jstr(p, "provider"), 24)).size(12.0).color(col.ink));
-                            ui.label(RichText::new(format!("{} 次", jint(p, "requests"))).size(11.8).color(col.muted));
-                            ui.label(RichText::new(format!("${:.4}", jf(p, "cost_usd"))).size(11.8).color(col.muted));
-                            row_end(ui);
-                        }
-                    });
+                    let total_req: f32 = byp.iter().map(|x| jint(x, "requests") as f32).sum::<f32>().max(1.0);
+                    let max_req: f32 = byp.iter().map(|x| jint(x, "requests") as f32).fold(0.0, f32::max).max(1.0);
+                    for pt_entry in byp.iter().take(16) {
+                        let rq = jint(pt_entry, "requests");
+                        let (rr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
+                        let p = ui.painter().clone();
+                        let name = fit_text_right(&p, jstr(pt_entry, "provider"), rr.width() * 0.42, &pt::ui_font(12.0));
+                        p.text(Pos2::new(rr.min.x + 1.0, rr.min.y + 9.0), Align2::LEFT_CENTER, &name, pt::ui_font(12.0), col.ink);
+                        let meta = format!("{} 次 · {:.1}%", group_num(rq), rq as f32 / total_req * 100.0);
+                        p.text(Pos2::new(rr.max.x - 30.0, rr.min.y + 9.0), Align2::RIGHT_CENTER, &meta, pt::ui_font(11.5), col.muted);
+                        p.text(Pos2::new(rr.max.x - 1.0, rr.min.y + 9.0), Align2::RIGHT_CENTER, &format!("${:.4}", jf(pt_entry, "cost_usd")), pt::mono_font(11.2), col.ink);
+                        let track = Rect::from_min_max(Pos2::new(rr.min.x + 1.0, rr.max.y - 7.0), Pos2::new(rr.max.x - 1.0, rr.max.y - 3.0));
+                        p.rect_filled(track, CornerRadius::same(2), pt::a(col.muted, 0.12));
+                        let w = ((track.width()) * (rq as f32 / max_req).clamp(0.0, 1.0)).max(3.0);
+                        p.rect_filled(Rect::from_min_size(track.min, Vec2::new(w, 4.0)), CornerRadius::same(2), pt::a(col.accent, if col.dark { 0.85 } else { 0.78 }));
+                    }
                 }
             });
         });

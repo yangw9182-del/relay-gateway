@@ -61142,6 +61142,32 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 - （待回填：CI / 资产 / 安装 pid / 验收）
 
+## 4.471 v0.2.368：生态与账本页信息区重做（视觉重做第十三批）
+
+### 4.471.1 背景
+
+- 上一批（v0.2.367）把设置页「系统与启动」底色信息区改为「键左 · 值右」规格行；生态与账本页右列还有两块同类两列 `kv` Grid（HTTPS 抓包与信任 / 系统状态），以及一张没有视觉锚点的「按来源统计」小表。
+- 本批把规格行抽成通用 `spec_rows`，并给来源统计加占比与条形，使整列形成统一节奏。
+
+### 4.471.2 改动
+
+- `crates/gw-desktop/src/ui.rs`：
+  - 新增 `fit_text_right(p, s, maxw, font) -> String`（字符串版右对齐省略截断）与 `spec_rows(ui, col, rows: &[(&str, String, bool)])`（24pt 规格行：键 11.8 弱文本靠左、值 12.2/等宽 11.8 靠右，行间 0.45 alpha 发丝线）。
+  - `view_ecosystem` 右列：
+    - 「HTTPS 抓包与信任」：状态行下加 0.60 alpha 发丝线分隔，原 `eco_https` 2 列 Grid 改为 `spec_rows`（CA 证书等宽 / CA 已安装 / 抓包）。
+    - 「系统状态」：原 `eco_sys` Grid → `spec_rows`（版本等宽 / 开机自启 / 防休眠）。
+    - 「按来源统计」：原 3 列斑马纹 Grid → 自绘行（每行 30pt）：左侧 provider 名（截断至行宽 42%）、右侧「N 次 · 占比%」弱文本与 `$成本` 等宽墨色右对齐；行底部 4px 轨道（`muted` 0.12）+ 强调色实心条（按最大值归一，最小 3px，深色 0.85 / 浅色 0.78）。
+
+### 4.471.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.471.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
