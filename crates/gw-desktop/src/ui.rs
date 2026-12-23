@@ -1884,10 +1884,19 @@ impl NativeApp {
                         let bar = Rect::from_min_size(Pos2::new(row.min.x + 1.0, row.min.y + 8.0), Vec2::new(3.0, row.height() - 16.0));
                         clip.rect_filled(bar, CornerRadius::same(2), col.accent);
                     } else if hov {
-                        clip.rect_filled(row, CornerRadius::same(10), col.soft(if dark { 18 } else { 12 }));
+                        let hf = pt::mix(pt::side_bg(col), col.accent, if dark { 0.10 } else { 0.07 });
+                        clip.rect_filled(row, CornerRadius::same(10), hf);
+                        let hbar = Rect::from_min_size(Pos2::new(row.min.x + 1.0, row.min.y + 10.0), Vec2::new(3.0, row.height() - 20.0));
+                        clip.rect_filled(hbar, CornerRadius::same(2), pt::a(col.accent, 0.42));
                     }
                     let fg = if sel || hov { col.ink } else { muted_fg };
-                    let ic_c = if sel { col.accent } else { muted_fg };
+                    let ic_c = if sel {
+                        col.accent
+                    } else if hov {
+                        pt::mix(muted_fg, col.accent, 0.55)
+                    } else {
+                        muted_fg
+                    };
                     pt::icon(&clip, Rect::from_center_size(Pos2::new(row.min.x + 21.0, row.center().y), Vec2::splat(16.0)), nav_icon(*v), ic_c, 1.55);
                     pt::tl(&clip, v.label(), row.min.x + 38.0, row.center().y, 13.0, sel, fg);
                     if let Some(b) = &badges[view_bid(*v)] {
@@ -1896,11 +1905,17 @@ impl NativeApp {
                         let br = Rect::from_min_size(Pos2::new(row.max.x - bw - 8.0, row.center().y - 9.0), Vec2::new(bw, 18.0));
                         let (bg, fgc) = if sel {
                             (col.accent_soft(if dark { 56 } else { 36 }), col.accent)
+                        } else if hov {
+                            (if dark { col.elevated } else { Color32::from_rgb(241, 243, 247) }, pt::mix(muted_fg, col.ink, 0.45))
                         } else {
                             (if dark { col.elevated } else { Color32::from_rgb(248, 250, 252) }, muted_fg)
                         };
                         clip.rect_filled(br, CornerRadius::same(9), bg);
-                        pt::tm(&clip, b, br.center().x, br.center().y, 10.5, false, fgc);
+                        if !sel {
+                            let bstroke = if hov { pt::a(col.accent, 0.32) } else { pt::a(col.border, 0.55) };
+                            clip.rect_stroke(br, CornerRadius::same(9), Stroke::new(1.0, bstroke), StrokeKind::Inside);
+                        }
+                        pt::tm(&clip, b, br.center().x, br.center().y, 10.5, sel, fgc);
                     }
                     if resp.clicked() {
                         clicked = Some(*v);
@@ -1944,12 +1959,16 @@ impl NativeApp {
         if r1.hovered() || r2.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        pt::boxed(&p, br1, 8, if r1.hovered() { col.elevated } else { col.surface }, btn_stroke);
-        pt::boxed(&p, br2, 8, if r2.hovered() { col.elevated } else { col.surface }, btn_stroke);
+        let hov_fill = pt::mix(col.surface, col.accent, if dark { 0.14 } else { 0.08 });
+        let hov_stroke = Stroke::new(1.0, pt::a(col.accent, 0.48));
+        pt::boxed(&p, br1, 8, if r1.hovered() { hov_fill } else { col.surface }, if r1.hovered() { hov_stroke } else { btn_stroke });
+        pt::boxed(&p, br2, 8, if r2.hovered() { hov_fill } else { col.surface }, if r2.hovered() { hov_stroke } else { btn_stroke });
         let lbl = theme::THEMES[self.theme_idx % theme::THEMES.len()].label;
-        pt::icon(&p, Rect::from_center_size(Pos2::new(br1.min.x + 17.0, br1.center().y), Vec2::splat(13.0)), Icon::Palette, muted_fg, 1.4);
+        let ic1 = if r1.hovered() { col.accent } else { muted_fg };
+        let ic2 = if r2.hovered() { col.accent } else { muted_fg };
+        pt::icon(&p, Rect::from_center_size(Pos2::new(br1.min.x + 17.0, br1.center().y), Vec2::splat(13.0)), Icon::Palette, ic1, 1.4);
         pt::tl(&p, lbl, br1.min.x + 27.0, br1.center().y, 11.5, false, col.ink);
-        pt::icon(&p, Rect::from_center_size(Pos2::new(br2.min.x + 17.0, br2.center().y), Vec2::splat(13.0)), Icon::FolderOpen, muted_fg, 1.4);
+        pt::icon(&p, Rect::from_center_size(Pos2::new(br2.min.x + 17.0, br2.center().y), Vec2::splat(13.0)), Icon::FolderOpen, ic2, 1.4);
         pt::tl(&p, "配置目录", br2.min.x + 27.0, br2.center().y, 11.5, false, col.ink);
         let open_cfg = r2.clicked();
         let theme_clicked = r1.clicked();
