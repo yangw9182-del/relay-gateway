@@ -61355,7 +61355,13 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.476.4 发布与验收
 
-- （待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`efcbb45f806655a342f3552a6a7784ae431107c6`（tag `v0.2.373`，annotated tag obj `e3769ae69d6c395d62eb797404c6fc9e02da898e`）。
+- CI：GitHub Actions run `51435844041` 成功（windows-latest：桌面前端构建、`cargo test --workspace --all-targets`、`cargo build --release --workspace`、NSIS 打包与附到 Release，50 步 completed/success）。
+- 资产：Release id `495229015`；`RelayGateway-v0.2.373-Setup.exe` 14,674,708 B（asset id 930444443）；`relay-gateway-v0.2.373-windows-x64.zip` 34,327,105 B（asset id 930444446），由 `dl_asset.py v0.2.373` 取回。
+- 安装：`install_0373.ps1`（`mk_install_373.py` 生成，UTF-8 无 BOM CRLF）静默安装，结束旧 Rust 进程 pid 5044（及子进程 9456,12736）→ **pid 6740**，端口 8790，WS 114.5 MB，HWND 2491722；Python 进程（smart_gateway 1472 / watchdog 14068 / proxy_app 17928 / codearts_bridge 6720）未受影响。
+- 验收：`/api/health` 返回 version `0.2.373`；`/api/checkin/status` sites=28809，state_sites=27742，ok_today=1541，failing=0，ran_today=3765，running=false，degraded=0；`verify_0331.py` 全部通过（插件 worker_alive true、10 个已安装、MCP 工具正常、HWND 2491722）；`rust_gateway.log` 无新增 ERROR/panic（最近 400 行 0 条）。
+- 截图：`screen21.png`（`shot.py 6740 screen21.png`，1891×1010），窗口已收回托盘。
+- 本版内容：Toast 提示条重做 —— 0.18s 三次缓出从右侧滑入并淡入（`ui.set_opacity(ease)` + 锚点偏移 `-22 → -8`），4.5s 自动消失并每 50ms 驱动倒计时；按文案语义分类（错误/失败/无效/异常 → 玫红色叉号，取消/未/请先/不存在 → 琥珀色感叹号，其余 → 绿色对勾）并给出 3pt 左侧色条、20pt 圆形图标徽章与手绘字形；深色 elevated / 浅色 rgb(24,24,27) 卡面、40pt 高圆角 12、`[0,8]` 20 模糊投影；底部 2pt 倒计时进度条随剩余时间收缩。
 
 ## 4.477 v0.2.374：顶栏打磨 — 工具按钮激活态、主题/地址胶囊与搜索框反馈（视觉重做第十五批）
 
