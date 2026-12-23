@@ -178,52 +178,40 @@ impl Grads {
         } else {
             [250.0, 251.0, 252.0]
         };
-        let (sa, va, ea, wa, we) = if dark {
-            (0.22, 0.17, 0.16, 0.10, 0.72)
+        // v0.2.356：墨守克制的单色倾向 —— 近白底 + 强调色微弱光晕（去彩虹极光）
+        let (sa, va, wa, we) = if dark {
+            (0.20, 0.10, 0.05, 0.55)
         } else {
-            (0.351, 0.266, 0.260, 0.60, 0.98)
+            (0.115, 0.055, 0.55, 1.0)
         };
+        let acc_rgb = crgb(col.accent);
         let hero = tex(ctx, "rg_hero", 160, 80, move |x, y| {
             let mut c = hero_base;
             linear_v(&mut c, y, [255.0, 255.0, 255.0], wa, we);
-            radial(&mut c, x, y, 0.555, 1.052, 0.319, 1.10, [14.0, 186.0, 141.0], ea, 0.764);
-            radial(&mut c, x, y, 0.158, 0.225, 0.427, 3.10, [57.0, 189.0, 250.0], sa, 0.656);
-            radial(&mut c, x, y, 0.855, 0.21, 0.392, 3.48, [123.0, 134.0, 252.0], va, 0.676);
+            radial(&mut c, x, y, 0.14, 0.12, 0.58, 1.85, acc_rgb, sa, 0.62);
+            radial(&mut c, x, y, 0.90, 0.98, 0.46, 1.35, acc_rgb, va, 0.70);
             c
         });
         // KPI 五联卡注色（绿 / 蓝 / 紫 / 绿 / 琥珀），按目标截图逐卡拟合
+        // v0.2.356：KPI 卡底色改为中性表面 + 极淡的色相倾向（只保留左上角 10% 以内），
+        // 让语义色只在图标/数字/色条上出现，卡片本身洁净、对比明确。
         let tones = [Tone::Green, Tone::Blue, Tone::Violet, Tone::Green, Tone::Amber];
-        let tone_alphas = [0.246f32, 0.193, 0.160, 0.201, 0.167];
-        let tone_base = if dark { crgb(col.elevated) } else { [254.12, 254.12, 254.12] };
         let tone = std::array::from_fn(|i| {
             let rgb = crgb(tones[i].c500());
             let nm = format!("rg_tone_{}", i);
             if dark {
-                let a0 = tone_alphas[i] * 0.55;
-                let base = crgb(col.elevated);
+                let base = crgb(card_bg(col));
                 tex(ctx, &nm, 96, 48, move |x, y| {
                     let mut c = base;
-                    linear_v(&mut c, y, [255.0, 255.0, 255.0], 0.06, 0.46);
-                    radial(&mut c, x, y, -0.06, -0.10, 1.90, 2.30, rgb, a0, 1.0);
-                    c
-                })
-            } else if i == 0 {
-                // 卡 0（绿）：独立的左上绿色径向 + 右上蓝紫高光
-                let base = [253.793, 253.793, 253.793];
-                tex(ctx, &nm, 96, 48, move |x, y| {
-                    let mut c = base;
-                    linear_v(&mut c, y, [255.0, 255.0, 255.0], 1.0, 1.29);
-                    radial(&mut c, x, y, -0.219, -0.283, 2.326, 6.634, rgb, 0.246, 0.817);
-                    radial(&mut c, x, y, 0.814, 0.212, 0.35, 0.66, [105.6, 105.0, 255.0], 0.300, 0.753);
+                    over(&mut c, [255.0, 255.0, 255.0], 0.035 * (1.0 - y));
+                    radial(&mut c, x, y, -0.08, -0.12, 1.30, 1.70, rgb, 0.075, 1.0);
                     c
                 })
             } else {
-                // 卡 1..4：共享形状（左上角柔和色晕，向底部淡出）
-                let a0 = tone_alphas[i];
+                let base = crgb(card_bg(col));
                 tex(ctx, &nm, 96, 48, move |x, y| {
-                    let mut c = tone_base;
-                    linear_v(&mut c, y, [255.0, 255.0, 255.0], 1.0, 1.188);
-                    radial(&mut c, x, y, -0.40, -0.351, 4.355, 2.337, rgb, a0, 1.056);
+                    let mut c = base;
+                    radial(&mut c, x, y, -0.05, -0.10, 1.35, 1.75, rgb, 0.085, 1.0);
                     c
                 })
             }
@@ -250,148 +238,85 @@ impl Grads {
                 l0[2] + (l1[2] - l0[2]) * y,
             ]
         });
-        // 侧栏选中胶囊：#e0f2fe → #f0f9ff（深色：sky 低透明度）
+        // 侧栏选中胶囊：中性表面 + 强调色低透明倾向（由主题 accent 驱动，不再写死天蓝）
+        let acc_sb = crgb(col.accent);
         let active = if dark {
-            let base = crgb(col.surface);
-            let acc = crgb(sky500());
-            let s = tex(ctx, "rg_active", 32, 32, move |_, y| {
-                let mut c = base;
-                over(&mut c, acc, 0.26 - 0.12 * y);
-                c
-            });
-            s
-        } else {
+            let base = crgb(col.elevated);
             tex(ctx, "rg_active", 32, 32, move |_, y| {
-                let top = [224.0, 242.0, 254.0];
-                let bot = [240.0, 249.0, 255.0];
-                [
-                    top[0] + (bot[0] - top[0]) * y,
-                    top[1] + (bot[1] - top[1]) * y,
-                    top[2] + (bot[2] - top[2]) * y,
-                ]
+                let mut c = base;
+                over(&mut c, acc_sb, 0.20 - 0.09 * y);
+                c
+            })
+        } else {
+            let base = crgb(col.surface);
+            tex(ctx, "rg_active", 32, 32, move |_, y| {
+                let mut c = base;
+                over(&mut c, acc_sb, 0.115 - 0.045 * y);
+                c
             })
         };
-        // 侧栏遥测卡：accent 由上向下淡出
-        let tele_base = if dark { crgb(col.elevated) } else { [249.0, 251.0, 253.0] };
+        // 侧栏遥测卡：中性底色 + 顶部 6% 强调色细光晕
+        let tele_base = crgb(card_bg(col));
         let acc = crgb(col.accent);
-        let (ta, tm) = if dark { (0.16f32, 0.04f32) } else { (0.16f32, 0.02f32) };
         let tele = tex(ctx, "rg_tele", 8, 64, move |_, y| {
             let mut c = tele_base;
-            let al = if y < 0.42 {
-                ta + (tm - ta) * (y / 0.42)
-            } else {
-                tm * (1.0 - (y - 0.42) / 0.58)
-            };
-            over(&mut c, acc, al.max(0.0));
+            let al = if y < 0.18 { 0.10 * (1.0 - y / 0.18) } else { 0.0 };
+            over(&mut c, acc, al);
             c
         });
-        // 底部卡片表头渐隐带
-        let band = if dark {
+        // 底部卡片表头渐隐带（中性，几乎与卡面同色，仅顶部略深）
+        let band = {
+            let base = crgb(card_bg(col));
+            let shade = if dark { [255.0, 255.0, 255.0] } else { [15.0, 23.0, 42.0] };
+            let a0 = if dark { 0.05 } else { 0.035 };
+            tex(ctx, "rg_band", 8, 32, move |_, y| {
+                let mut c = base;
+                over(&mut c, shade, a0 * (1.0 - y));
+                c
+            })
+        };
+        // KPI 表头渐隐带：中性表面 + 极淡强调色（旧版天蓝渐隐过时，改为中性）
+        let kpi_band = {
             let base = crgb(card_bg(col));
             let acc = crgb(col.accent);
-            tex(ctx, "rg_band", 8, 32, move |_, y| {
-                let mut c = base;
-                over(&mut c, acc, 0.12 * (1.0 - y));
-                c
-            })
-        } else {
-            let top = [234.0, 242.0, 248.0];
-            let bot = [251.0, 252.0, 253.0];
-            tex(ctx, "rg_band", 8, 32, move |_, y| {
-                [
-                    top[0] + (bot[0] - top[0]) * y,
-                    top[1] + (bot[1] - top[1]) * y,
-                    top[2] + (bot[2] - top[2]) * y,
-                ]
-            })
-        };
-        // KPI 表头天蓝渐隐带（目标：#d7e9f2 → #fafcfd，上缘略深）
-        let kpi_band = if dark {
-            let base = crgb(col.surface);
-            let acc = crgb(col.accent);
+            let (ta, tb) = if dark { (0.10, 0.0) } else { (0.085, 0.0) };
             tex(ctx, "rg_kpi_band", 8, 64, move |_, y| {
+                let al = ta + (tb - ta) * (y / 0.86).min(1.0);
                 let mut c = base;
-                over(&mut c, acc, 0.14 * (1.0 - y));
+                over(&mut c, acc, al);
                 c
             })
-        } else {
-            let top = [213.0, 232.0, 242.0];
-            let bot = [250.0, 252.0, 253.0];
-            tex(ctx, "rg_kpi_band", 8, 64, move |_, y| {
-                let t = (y / 0.86).min(1.0);
-                [
-                    top[0] + (bot[0] - top[0]) * t,
-                    top[1] + (bot[1] - top[1]) * t,
-                    top[2] + (bot[2] - top[2]) * t,
-                ]
-            })
         };
-        // KPI 表头图标胶囊底色（#e7f0f6 → #f4f7fa 纵向渐变）
-        let kpi_pill = if dark {
-            tex(ctx, "rg_kpi_pill", 8, 16, move |_, y| {
-                let mut c = crgb(col.elevated);
-                over(&mut c, crgb(sky500()), 0.10 - 0.05 * y);
+        // 图标胶囊底色：中性填充
+        let kpi_pill = {
+            let base = crgb(if dark { col.elevated } else { col.elevated });
+            tex(ctx, "rg_kpi_pill", 8, 16, move |_, _| base)
+        };
+        // 百分比胶囊底色：中性 + 淡琥珀倾向（低饱和）
+        let pct_pill = {
+            let base = crgb(if dark { col.elevated } else { col.elevated });
+            let amb = crgb(Tone::Amber.c500());
+            let a0 = if dark { 0.10 } else { 0.07 };
+            tex(ctx, "rg_pct_pill", 8, 16, move |_, _| {
+                let mut c = base;
+                over(&mut c, amb, a0);
                 c
             })
-        } else {
-            tex(ctx, "rg_kpi_pill", 8, 16, move |_, y| {
-                let t0 = [231.0, 240.0, 246.0];
-                let t1 = [244.0, 247.0, 250.0];
-                [
-                    t0[0] + (t1[0] - t0[0]) * y,
-                    t0[1] + (t1[1] - t0[1]) * y,
-                    t0[2] + (t1[2] - t0[2]) * y,
-                ]
-            })
         };
-        // 右卡百分比胶囊底色（琥珀淡染：#eedcc2 顶缘 → #f9eedb 主体）
-        let pct_pill = if dark {
-            tex(ctx, "rg_pct_pill", 8, 16, move |_, y| {
-                let mut c = crgb(col.elevated);
-                over(&mut c, crgb(Tone::Amber.c500()), 0.22 - 0.04 * y);
-                c
-            })
-        } else {
-            tex(ctx, "rg_pct_pill", 8, 16, move |_, y| {
-                let edge = [233.0, 213.0, 185.0];
-                let body = [249.0, 238.0, 219.0];
-                // 顶部约 28% 为较深的暖色边带，随后快速过渡到浅色主体（目标 y715..721 深、y722 起浅）
-                let t = ((y - 0.26) / 0.08).clamp(0.0, 1.0);
-                [
-                    edge[0] + (body[0] - edge[0]) * t,
-                    edge[1] + (body[1] - edge[1]) * t,
-                    edge[2] + (body[2] - edge[2]) * t,
-                ]
-            })
-        };
-        // 画布环境光：左上角天蓝灰晕染 + 顶部栏下方柔和投影
+        // 画布环境光：洁净的画布色 + 左上角极淡的主题强调色晕（不再大面积蓝灰渐变）
         let base = crgb(col.canvas);
-        let tint = crgb(Color32::from_rgb(219, 228, 237));
         let shadow_c = [15.0, 23.0, 42.0];
         let canvas = tex(ctx, "rg_canvas", 192, 96, move |x, y| {
             let mut c = base;
-            if dark {
-                let dx = x / 0.55;
-                let dy = y / 0.30;
-                let d = (dx * dx + dy * dy).sqrt();
-                if d < 1.0 {
-                    over(&mut c, crgb(col.accent), 0.08 * (1.0 - d));
-                }
-                let sa = 0.35 * (1.0 - (y / 0.012)).max(0.0);
-                over(&mut c, [0.0, 0.0, 0.0], sa);
-            } else {
-                let dx = x / 0.44;
-                let dy = y / 0.22;
-                let d = (dx * dx + dy * dy).sqrt();
-                if d < 1.0 {
-                    let k = (1.0 - d).powf(1.25);
-                    c[0] += (tint[0] - c[0]) * k;
-                    c[1] += (tint[1] - c[1]) * k;
-                    c[2] += (tint[2] - c[2]) * k;
-                }
-                let sa = 0.11 * (1.0 - (y / 0.012)).max(0.0);
-                over(&mut c, shadow_c, sa);
+            let dx = x / 0.42;
+            let dy = y / 0.26;
+            let d = (dx * dx + dy * dy).sqrt();
+            if d < 1.0 {
+                let k = (1.0 - d).powf(1.6) * if dark { 0.10 } else { 0.055 };
+                over(&mut c, crgb(col.accent), k);
             }
+            let sa = if dark { 0.30 } else { 0.06 } * (1.0 - (y / 0.012)).max(0.0);
+            over(&mut c, shadow_c, sa);
             c
         });
         Self {

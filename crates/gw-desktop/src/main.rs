@@ -28,6 +28,31 @@ use gw_api::{App, AppConfig, Ctx};
 pub(crate) const APP_TITLE: &str = "Relay Gateway";
 const DEFAULT_PORT: u16 = 8788;
 
+/// v0.2.356：读取主屏工作区（排除任务栏），并按系统 DPI 换算成 egui 逻辑点。
+/// 失败时返回 None，调用方回退到固定默认尺寸（另有 eframe 的 clamp_size_to_monitor_size 兜底）。
+#[cfg(windows)]
+fn work_area_pt() -> Option<(f32, f32, f32, f32)> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWORKAREA};
+    let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    let ok = unsafe {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut rc as *mut RECT).cast(), 0)
+    };
+    if ok == 0 || rc.right <= rc.left || rc.bottom <= rc.top {
+        return None;
+    }
+    let dpi = unsafe { GetDpiForSystem() }.max(96) as f32;
+    let scale = dpi / 96.0;
+    let (w, h) = ((rc.right - rc.left) as f32, (rc.bottom - rc.top) as f32);
+    Some((rc.left as f32 / scale, rc.top as f32 / scale, w / scale, h / scale))
+}
+
+#[cfg(not(windows))]
+fn work_area_pt() -> Option<(f32, f32, f32, f32)> {
+    None
+}
+
 /// 主窗口当前是否可见。隐藏到托盘后，后台线程才会周期性回收空闲工作集。
 pub(crate) static WINDOW_VISIBLE: AtomicBool = AtomicBool::new(true);
 
@@ -441,13 +466,34 @@ fn main() -> anyhow::Result<()> {
         .unwrap_or_default();
 
     // —— 原生 egui 窗口 ——
+    // v0.2.356：高分屏（如 125% DPI）下默认 1340×860 逻辑点会超出工作区导致窗口被裁切。
+    // 启动前读取系统工作区（换算为 egui 逻辑点），把默认尺寸与恢复的窗口几何都收进可见区域。
+    let wa = work_area_pt();
+    let mut def_w = 1340.0_f32;
+    let mut def_h = 860.0_f32;
+    if let Some((wx, wy, ww, wh)) = wa {
+        def_w = def_w.min((ww - 24.0).max(960.0));
+        def_h = def_h.min((wh - 24.0).max(620.0));
+    }
+    let geom = ui::load_geom().map(|mut g| {
+        if let Some((wx, wy, ww, wh)) = wa {
+            g.w = g.w.min((ww - 16.0).max(960.0)).max(960.0);
+            g.h = g.h.min((wh - 16.0).max(620.0)).max(620.0);
+            if g.has_pos {
+                g.x = g.x.clamp(wx - 60.0, (wx + ww - g.w).max(wx));
+                g.y = g.y.clamp(wy, (wy + wh - g.h).max(wy));
+            }
+        }
+        g
+    });
     let mut builder = egui::ViewportBuilder::default()
         .with_title(APP_TITLE)
-        .with_inner_size(egui::vec2(1340.0, 860.0))
+        .with_inner_size(egui::vec2(def_w, def_h))
         .with_min_inner_size(egui::vec2(960.0, 620.0))
         .with_app_id("RelayGateway")
+        .with_clamp_size_to_monitor_size(true)
         .with_decorations(false);
-    if let Some(g) = ui::load_geom() {
+    if let Some(g) = geom {
         builder = builder.with_inner_size(egui::vec2(g.w, g.h));
         if g.has_pos {
             builder = builder.with_position(egui::pos2(g.x, g.y));
@@ -467,7 +513,7 @@ fn main() -> anyhow::Result<()> {
         system_font_fallback: false,
         ..Default::default()
     };
-    if ui::load_geom().map(|g| g.has_pos).unwrap_or(false) {
+    if geom.map(|g| g.has_pos).unwrap_or(false) {
         native.centered = false;
     }
     let restart = Arc::new(Mutex::new(false));

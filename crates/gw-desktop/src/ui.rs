@@ -1824,7 +1824,7 @@ impl NativeApp {
             let clip = p.with_clip_rect(area);
             let mut yy = y + off;
             for (gi, (group, views)) in SIDEBAR.iter().enumerate() {
-                clip.rect_filled(Rect::from_min_size(Pos2::new(row_x + 4.0, yy + 1.5), Vec2::new(2.0, 9.0)), CornerRadius::same(1), pt::a(pt::sky500(), 0.38));
+                clip.rect_filled(Rect::from_min_size(Pos2::new(row_x + 4.0, yy + 1.5), Vec2::new(2.0, 9.0)), CornerRadius::same(1), pt::a(col.accent, 0.32));
                 pt::tl(&clip, group, row_x + 12.0, yy + 6.0, 10.5, true, muted_fg);
                 yy += 22.0;
                 for v in *views {
@@ -1836,23 +1836,15 @@ impl NativeApp {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
                     if sel {
-                        pt::shadow(&clip, row, 10, [0, 1], 4, pt::a(pt::sky500(), if dark { 0.25 } else { 0.14 }));
-                        pt::paint_tex(&clip, &self.grads.active, row, 10, Stroke::new(1.0, pt::a(pt::sky400(), if dark { 0.35 } else { 0.42 })));
-                        let bar = Rect::from_min_size(Pos2::new(row.min.x, row.min.y + 8.0), Vec2::new(3.0, row.height() - 16.0));
-                        clip.rect_filled(bar, CornerRadius::same(2), pt::sky400());
+                        pt::shadow(&clip, row, 10, [0, 1], 4, pt::a(col.accent, if dark { 0.20 } else { 0.10 }));
+                        pt::paint_tex(&clip, &self.grads.active, row, 10, Stroke::new(1.0, pt::a(col.accent, if dark { 0.45 } else { 0.35 })));
+                        let bar = Rect::from_min_size(Pos2::new(row.min.x + 1.0, row.min.y + 8.0), Vec2::new(3.0, row.height() - 16.0));
+                        clip.rect_filled(bar, CornerRadius::same(2), col.accent);
                     } else if hov {
                         clip.rect_filled(row, CornerRadius::same(10), col.soft(if dark { 18 } else { 12 }));
                     }
                     let fg = if sel || hov { col.ink } else { muted_fg };
-                    let ic_c = if sel {
-                        if dark {
-                            pt::sky400()
-                        } else {
-                            pt::sky700()
-                        }
-                    } else {
-                        muted_fg
-                    };
+                    let ic_c = if sel { col.accent } else { muted_fg };
                     pt::icon(&clip, Rect::from_center_size(Pos2::new(row.min.x + 21.0, row.center().y), Vec2::splat(16.0)), nav_icon(*v), ic_c, 1.55);
                     pt::tl(&clip, v.label(), row.min.x + 38.0, row.center().y, 13.0, sel, fg);
                     if let Some(b) = &badges[view_bid(*v)] {
@@ -1860,7 +1852,7 @@ impl NativeApp {
                         let bw = pt::tw(&clip, b, &bf) + 12.0;
                         let br = Rect::from_min_size(Pos2::new(row.max.x - bw - 8.0, row.center().y - 9.0), Vec2::new(bw, 18.0));
                         let (bg, fgc) = if sel {
-                            (pt::a(pt::sky500(), if dark { 0.22 } else { 0.14 }), if dark { pt::sky400() } else { pt::sky700() })
+                            (col.accent_soft(if dark { 56 } else { 36 }), col.accent)
                         } else {
                             (if dark { col.elevated } else { Color32::from_rgb(248, 250, 252) }, muted_fg)
                         };
@@ -1881,16 +1873,9 @@ impl NativeApp {
         let card = Rect::from_min_size(Pos2::new(rect.min.x + 12.0, sep_y + 0.8), Vec2::new(rect.width() - 24.0, 86.0));
         pt::paint_tex(&p, &self.grads.tele, card, 12, Stroke::new(1.0, if dark { col.border } else { Color32::from_rgb(227, 234, 241) }));
         if !dark {
-            let segs = 24;
-            for k in 0..segs {
-                let t0 = k as f32 / segs as f32;
-                let t1 = (k + 1) as f32 / segs as f32;
-                let tm = (t0 + t1) * 0.5;
-                let alpha = 0.10 + 0.42 * (1.0 - (tm * 2.0 - 1.0).abs());
-                let x0 = card.min.x + 10.0 + t0 * (card.width() - 20.0);
-                let x1 = card.min.x + 10.0 + t1 * (card.width() - 20.0);
-                p.hline(x0..=x1, card.min.y + 0.6, Stroke::new(1.0, pt::a(col.accent, alpha)));
-            }
+            let x0 = card.min.x + 16.0;
+            let x1 = card.max.x - 16.0;
+            p.hline(x0..=x1, card.min.y + 0.6, Stroke::new(1.0, pt::a(col.accent, 0.22)));
         }
         let cl = card.min.x + 14.0;
         let crr = card.max.x - 14.0;
@@ -2222,9 +2207,9 @@ fn page_header(ui: &mut Ui, col: &Colors, title: &str, subtitle: &str) {
     let p = ui.painter().clone();
     // 左侧强调色圆角竖条 + 柔和光晕
     let tick = Rect::from_min_size(Pos2::new(rect.min.x + 1.0, rect.min.y + 3.0), Vec2::new(4.0, 24.0));
-    p.rect_filled(Rect::from_min_size(Pos2::new(rect.min.x - 2.0, rect.min.y + 1.0), Vec2::new(10.0, 28.0)), CornerRadius::same(6), col.accent_soft(26));
+    p.rect_filled(Rect::from_min_size(Pos2::new(rect.min.x - 2.0, rect.min.y + 1.0), Vec2::new(10.0, 28.0)), CornerRadius::same(6), col.accent_soft(18));
     p.rect_filled(tick, CornerRadius::same(3), col.accent);
-    pt::tl(&p, title, rect.min.x + 18.0, rect.min.y + 14.0, 22.0, true, col.ink);
+    pt::tl(&p, title, rect.min.x + 18.0, rect.min.y + 14.0, 21.0, true, col.ink);
     pt::tl(&p, subtitle, rect.min.x + 18.0, rect.min.y + 38.0, 12.0, false, col.muted);
     ui.add_space(8.0);
 }
@@ -2255,8 +2240,9 @@ fn card_title(ui: &mut Ui, col: &Colors, title: &str, sub: &str) {
 }
 
 fn kpi(ui: &mut Ui, col: &Colors, label: &str, value: &str, sub: &str, tint: Color32) {
-    let bg = pt::mix(col.surface, tint, if col.dark { 0.09 } else { 0.045 });
-    let stroke = pt::mix(col.border, tint, 0.22);
+    // v0.2.356：统一中性卡面（不再按语义色大面积染色），语义色只留给数值与细边。
+    let bg = pt::card_bg(col);
+    let stroke = pt::mix(col.border, tint, if col.dark { 0.16 } else { 0.12 });
     egui::Frame::new()
         .fill(bg)
         .stroke(Stroke::new(1.0, stroke))

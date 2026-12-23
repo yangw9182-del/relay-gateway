@@ -154,16 +154,16 @@ fn ov_pill(p: &Painter, ui: &mut Ui, col: &Colors, pcy: f32, right: &mut f32, id
     if hov {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let base_fill = if dark { col.elevated } else { Color32::from_rgb(246, 247, 250) };
-    let input_border = if dark { col.border } else { Color32::from_rgb(228, 235, 242) };
+    let base_fill = if dark { col.elevated } else { col.surface };
+    let input_border = col.border;
     let (bg, bd, fg) = if active {
         (
-            pt::a(pt::sky500(), if dark { 0.22 } else { 0.13 }),
-            pt::a(pt::sky400(), if dark { 0.6 } else { 0.62 }),
-            if dark { pt::sky400() } else { pt::sky700() },
+            col.accent_soft(if dark { 52 } else { 34 }),
+            pt::a(col.accent, 0.55),
+            col.accent,
         )
     } else {
-        (if hov { col.hover() } else { base_fill }, pt::a(input_border, 0.9), if hov { col.ink } else { col.muted })
+        (if hov { col.hover() } else { base_fill }, pt::a(input_border, 0.95), if hov { col.ink } else { col.muted })
     };
     pt::boxed(p, r, 10, bg, Stroke::new(1.0, bd));
     let mut tx = r.min.x + 10.0;
@@ -183,8 +183,8 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
     let hx = r.min.x;
     let hy = r.min.y;
     let pcy = hy + 22.0;
-    let base_fill = if dark { col.elevated } else { Color32::from_rgb(246, 247, 250) };
-    let input_border = if dark { col.border } else { Color32::from_rgb(228, 235, 242) };
+    let base_fill = if dark { col.elevated } else { col.surface };
+    let input_border = col.border;
     // 标题
     p.rect_filled(Rect::from_min_size(Pos2::new(hx, hy + 4.0), Vec2::new(3.0, 22.0)), CornerRadius::same(2), col.accent);
     pt::tl(&p, "运行概览", hx + 12.0, hy + 14.0, 22.0, true, ink);
@@ -213,16 +213,12 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
     }
     let locked = app.dash.locked;
     if locked {
-        pt::boxed(&p, lr, 10, pt::a(pt::sky500(), if dark { 0.24 } else { 0.14 }), Stroke::new(1.0, pt::a(pt::sky400(), 0.62)));
+        pt::boxed(&p, lr, 10, col.accent_soft(if dark { 52 } else { 34 }), Stroke::new(1.0, pt::a(col.accent, 0.55)));
     } else {
-        pt::boxed(&p, lr, 10, if lhov { col.hover() } else { base_fill }, Stroke::new(1.0, pt::a(input_border, 0.9)));
+        pt::boxed(&p, lr, 10, if lhov { col.hover() } else { base_fill }, Stroke::new(1.0, pt::a(input_border, 0.95)));
     }
     let lic = if locked {
-        if dark {
-            pt::sky400()
-        } else {
-            pt::sky700()
-        }
+        col.accent
     } else if lhov {
         ink
     } else {
@@ -281,13 +277,13 @@ fn draw_header(app: &mut NativeApp, ui: &mut Ui, r: Rect, col: &Colors, out: &mu
     }
     let chip_active = app.mod_panel;
     let chip_bg = if chip_active {
-        pt::a(pt::sky500(), if dark { 0.22 } else { 0.13 })
+        col.accent_soft(if dark { 52 } else { 34 })
     } else if cr.hovered() {
-        col.surface
+        col.hover()
     } else {
-        pt::a(col.surface, 0.78)
+        base_fill
     };
-    let chip_bd = if chip_active { pt::a(pt::sky400(), 0.62) } else { pt::a(input_border, 0.9) };
+    let chip_bd = if chip_active { pt::a(col.accent, 0.55) } else { pt::a(input_border, 0.95) };
     pt::boxed(&p, chip, 10, chip_bg, Stroke::new(1.0, chip_bd));
     pt::icon(&p, Rect::from_center_size(Pos2::new(chip.min.x + 17.0, cy2), Vec2::splat(14.0)), Icon::Grid, ink, 1.4);
     pt::tl(&p, chip_lbl, chip.min.x + 30.0, cy2, 12.0, false, ink);
@@ -382,7 +378,7 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        pt::boxed(&p, br, 9, if resp.hovered() { pt::sky400() } else { pt::sky500() }, Stroke::NONE);
+        pt::boxed(&p, br, 9, if resp.hovered() { pt::mix(col.accent, col.surface, 0.12) } else { col.accent }, Stroke::NONE);
         p.text(br.center(), Align2::CENTER_CENTER, "打开模块管理", pt::bold_font(12.0), Color32::WHITE);
         if resp.clicked() {
             app.mod_panel = true;
@@ -440,7 +436,7 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
                 pt::shadow(&p, r, 14, [0, 2], 10, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 16 }));
             }
             // 卡面
-            let bd = if hovered && hover_edge { pt::a(pt::sky400(), if dark { 0.55 } else { 0.6 }) } else { pt::a(col.border, if dark { 0.9 } else { 0.85 }) };
+            let bd = if hovered && hover_edge { pt::a(col.accent, if dark { 0.6 } else { 0.5 }) } else { pt::a(col.border, if dark { 0.95 } else { 0.9 }) };
             if tpl.id == "hero" {
                 // Hero 卡：极光渐变贴图（天空蓝 → 靛紫 → 薄荷绿 + 顶部白色高光）
                 pt::paint_tex_cr(&p, &app.grads.hero, r, CornerRadius::same(14), Stroke::new(1.0, bd));

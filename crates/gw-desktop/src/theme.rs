@@ -185,6 +185,12 @@ fn c(rgb: [u8; 3]) -> Color32 {
     Color32::from_rgb(rgb[0], rgb[1], rgb[2])
 }
 
+fn mix_c(x: Color32, y: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let f = |p: u8, q: u8| (p as f32 * (1.0 - t) + q as f32 * t).round() as u8;
+    Color32::from_rgb(f(x.r(), y.r()), f(x.g(), y.g()), f(x.b(), y.b()))
+}
+
 /// 当前主题的语义色视图（每次取用很便宜）。
 #[derive(Clone, Copy)]
 pub struct Colors {
@@ -296,34 +302,45 @@ pub fn apply(ctx: &egui::Context, idx: usize) {
     v.selection.stroke = Stroke::new(1.0, col.accent);
     v.error_fg_color = col.bad();
     v.warn_fg_color = col.warn();
-    // 控件：输入框/按钮用 elevated 底 + border 描边
+    // v0.2.356：参考 shadcn/elegance 的克制度 —— 中性表面 + 清晰描边 + 柔和悬停。
+    // 占位符/弱文本用 muted 的柔和版本，避免默认 0.6 alpha 的黑字过重。
+    v.weak_text_color = Some(mix_c(col.muted, col.surface, if p.dark { 0.15 } else { 0.25 }));
+    v.weak_text_alpha = 0.78;
+    // 控件：输入框/按钮用 surface 底 + border 描边
     v.widgets.noninteractive.bg_fill = col.surface;
     v.widgets.noninteractive.weak_bg_fill = col.surface;
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, col.border);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, col.ink);
-    v.widgets.noninteractive.corner_radius = CornerRadius::same(10);
-    let btn_fill = crate::paint::mix(col.surface, col.ink, if p.dark { 0.05 } else { 0.035 });
+    v.widgets.noninteractive.corner_radius = CornerRadius::same(8);
+    v.widgets.noninteractive.expansion = 0.0;
+    let btn_fill = crate::paint::mix(col.surface, col.ink, if p.dark { 0.04 } else { 0.028 });
     v.widgets.inactive.bg_fill = btn_fill;
     v.widgets.inactive.weak_bg_fill = btn_fill;
     v.widgets.inactive.bg_stroke = Stroke::new(1.0, col.border);
     v.widgets.inactive.fg_stroke = Stroke::new(1.0, col.ink);
     v.widgets.inactive.corner_radius = CornerRadius::same(7);
-    v.widgets.hovered.bg_fill = col.accent_soft(if p.dark { 38 } else { 26 });
-    v.widgets.hovered.weak_bg_fill = col.accent_soft(if p.dark { 38 } else { 26 });
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, col.accent);
-    v.widgets.hovered.fg_stroke = Stroke::new(1.0, col.ink);
+    v.widgets.inactive.expansion = 0.0;
+    // hover：中性抬升 + 强调色细边（不再整块铺强调色，减少“发光按钮”感）
+    let hov_fill = crate::paint::mix(col.surface, col.ink, if p.dark { 0.09 } else { 0.06 });
+    v.widgets.hovered.bg_fill = hov_fill;
+    v.widgets.hovered.weak_bg_fill = hov_fill;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, col.accent_soft(if p.dark { 170 } else { 150 }));
+    v.widgets.hovered.fg_stroke = Stroke::new(1.5, col.ink);
     v.widgets.hovered.corner_radius = CornerRadius::same(7);
-    v.widgets.active.bg_fill = col.accent_soft(72);
-    v.widgets.active.weak_bg_fill = col.accent_soft(72);
-    v.widgets.active.bg_stroke = Stroke::new(1.0, col.accent);
-    v.widgets.active.fg_stroke = Stroke::new(1.0, col.ink);
+    v.widgets.hovered.expansion = 0.0;
+    v.widgets.active.bg_fill = col.accent_soft(if p.dark { 58 } else { 42 });
+    v.widgets.active.weak_bg_fill = col.accent_soft(if p.dark { 58 } else { 42 });
+    v.widgets.active.bg_stroke = Stroke::new(1.0, col.accent_soft(190));
+    v.widgets.active.fg_stroke = Stroke::new(1.5, col.ink);
     v.widgets.active.corner_radius = CornerRadius::same(7);
-    v.widgets.open.bg_fill = col.elevated;
-    v.widgets.open.weak_bg_fill = col.elevated;
-    v.widgets.open.bg_stroke = Stroke::new(1.0, col.accent);
+    v.widgets.active.expansion = 0.0;
+    v.widgets.open.bg_fill = col.surface;
+    v.widgets.open.weak_bg_fill = col.surface;
+    v.widgets.open.bg_stroke = Stroke::new(1.0, col.accent_soft(180));
     v.widgets.open.fg_stroke = Stroke::new(1.0, col.ink);
     v.widgets.open.corner_radius = CornerRadius::same(7);
-    v.text_edit_bg_color = Some(crate::paint::mix(col.surface, col.elevated, 0.5));
+    v.widgets.open.expansion = 0.0;
+    v.text_edit_bg_color = Some(crate::paint::mix(col.surface, col.elevated, 0.35));
     ctx.set_visuals_of(if p.dark { egui::Theme::Dark } else { egui::Theme::Light }, v);
     ctx.all_styles_mut(|s| {
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);
