@@ -38,7 +38,7 @@ const LOGIN_TIMEOUT: u64 = 8;
 const API_TIMEOUT: u64 = 10;
 const ROUTE_TTL: u64 = 60;
 const DNS_TTL: u64 = 1800;
-const ROUTE_FLUSH_DIRTY: usize = 8;
+const ROUTE_FLUSH_DIRTY: usize = 32;
 const OVS_TTL: u64 = 900;
 
 pub(crate) fn now_secs() -> u64 {
@@ -46,6 +46,17 @@ pub(crate) fn now_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// 文件戳 `(mtime 纳秒, 字节数)`，用于判断 `_ck_route.json` 是否被外部改过。
+fn file_stamp(path: &std::path::Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mt = meta.modified().ok()?;
+    let ns = mt
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    Some((ns, meta.len()))
 }
 
 fn env_is(k: &str) -> bool {
@@ -418,6 +429,7 @@ struct RouteState {
     loaded_at: u64,
     dirty: usize,
     dns: HashMap<String, (bool, u64)>,
+    disk_stamp: Option<(u64, u64)>,
 }
 
 /// 一轮签到共享的引擎上下文（可克隆，内部共享状态）。
@@ -430,11 +442,16 @@ struct EngineInner {
     root: PathBuf,
     http: Arc<HttpPool>,
     route: Mutex<RouteState>,
-    ovs: Mutex<Option<(u64, Vec<String>)>>,
+    /// `_ovs_proxies.json` 缓存：`(时刻, 列表)`；克隆 Arc，不复制 Vec。
+    ovs: Mutex<Option<(u64, Arc<Vec<String>>)>>,
     ovs_cur: AtomicUsize,
     logout_absent: Mutex<HashMap<String, u64>>,
     fanout: HashMap<String, usize>,
     web_origins: HashMap<String, String>,
+    /// `CK_DIRECT_FIRST` 默认值（启动时读一次，避免每站查一次环境变量）。
+    direct_first: bool,
+    /// `sessions_cache/` 是否已建过（避免每次存会话都 mkdir）。
+    sess_dir_ready: std::sync::atomic::AtomicBool,
 }
 
 impl EngineCtx {
@@ -456,6 +473,9 @@ impl EngineCtx {
                 web_origins.entry(b.to_string()).or_insert_with(|| o.to_string());
             }
         }
+        let direct_first = std::env::var("CK_DIRECT_FIRST")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true);
         Self {
             inner: Arc::new(EngineInner {
                 root,
@@ -466,6 +486,8 @@ impl EngineCtx {
                 logout_absent: Mutex::new(HashMap::new()),
                 fanout,
                 web_origins,
+                direct_first,
+                sess_dir_ready: std::sync::atomic::AtomicBool::new(false),
             }),
         }
     }
@@ -474,16 +496,24 @@ impl EngineCtx {
         self.inner.root.join("_ck_route.json")
     }
 
-    /// 读 `_ck_route.json`（60s TTL 缓存）。
-    fn route_all(&self) -> Map<String, Value> {
+    /// 确保路由表已加载（60s TTL；文件戳变了也会重载）。
+    ///
+    /// 不再返回整张表的拷贝：`_ck_route.json` 有 5500+ 条，原先每站 `route_of`
+    /// 都把整张 `Map<String, Value>` 深拷贝一份（7000 站一轮 ≈ 复制 4 万条对象）。
+    fn route_ensure_loaded(&self) {
         let now = now_secs();
+        let path = self.route_path();
+        let disk_now = file_stamp(&path);
         {
             let g = self.inner.route.lock();
-            if g.loaded_at != 0 && now.saturating_sub(g.loaded_at) < ROUTE_TTL {
-                return g.data.clone();
+            if g.loaded_at != 0
+                && now.saturating_sub(g.loaded_at) < ROUTE_TTL
+                && (g.dirty > 0 || g.disk_stamp == disk_now)
+            {
+                return;
             }
         }
-        let disk = std::fs::read(self.route_path())
+        let disk = std::fs::read(&path)
             .ok()
             .and_then(|raw| {
                 let raw = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
@@ -492,17 +522,17 @@ impl EngineCtx {
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default();
         let mut g = self.inner.route.lock();
-        // 内存里还没刷盘的条目优先保留
+        // 内存里还没刷盘的条目优先保留；其余以磁盘为准
         let mut merged = disk;
-        for (k, v) in &g.data {
-            let keep_mem = !merged.contains_key(k) || g.dirty > 0;
+        for (k, v) in g.data.iter() {
+            let keep_mem = g.dirty > 0 || !merged.contains_key(k);
             if keep_mem {
                 merged.insert(k.clone(), v.clone());
             }
         }
-        g.data = merged.clone();
+        g.data = merged;
         g.loaded_at = now;
-        merged
+        g.disk_stamp = disk_now;
     }
 
     fn dns_fakeip(&self, host: &str) -> bool {
@@ -531,39 +561,77 @@ impl EngineCtx {
         is_fake
     }
 
-    /// 该站优先走哪条路：`Some("proxy")` / `Some("direct")` / `None`（无记录）。
-    pub fn route_of(&self, name: &str, base: Option<&str>) -> Option<&'static str> {
-        let all = self.route_all();
-        if let Some(e) = all.get(name).and_then(Value::as_object) {
-            let d_n = e.get("d_n").and_then(secs_f64).unwrap_or(0.0) as i64;
-            let p_n = e.get("p_n").and_then(secs_f64).unwrap_or(0.0) as i64;
-            if d_n != 0 || p_n != 0 {
-                let d_ok = e.get("d_ok").and_then(secs_f64).unwrap_or(0.0) as i64;
-                let p_ok = e.get("p_ok").and_then(secs_f64).unwrap_or(0.0) as i64;
-                if p_ok > 0 && d_ok == 0 {
-                    return Some("proxy");
-                }
-                if d_ok > 0 && p_ok == 0 {
-                    return Some("direct");
-                }
-                if d_ok != 0 || p_ok != 0 {
-                    let pr = p_ok as f64 / p_n.max(1).max(1) as f64;
-                    let dr = d_ok as f64 / d_n.max(1).max(1) as f64;
-                    return Some(if pr > dr { "proxy" } else { "direct" });
-                }
-                if d_n != p_n {
-                    return Some(if p_n < d_n { "proxy" } else { "direct" });
+    /// 异步预热 DNS fake-ip 判定：原实现是同步 `ToSocketAddrs`，在 tokio worker
+    /// 线程上解析 DNS 会卡住整个 runtime（慢 DNS 时同线程上的其它站请求全停）。
+    /// 结果写进同一张 `dns` 缓存，`route_of` 里的同步 `dns_fakeip` 直接命中。
+    async fn prewarm_dns(&self, base: &str) {
+        let host = host_of(base);
+        if host.is_empty() {
+            return;
+        }
+        let now = now_secs();
+        {
+            let g = self.inner.route.lock();
+            if let Some((_, ts)) = g.dns.get(&host) {
+                if now.saturating_sub(*ts) < DNS_TTL {
+                    return;
                 }
             }
-            if let Some(mode) = e.get("mode").and_then(Value::as_str) {
-                if mode == "proxy" || mode == "direct" {
-                    let okn = e.get("ok_n").and_then(secs_f64).unwrap_or(0.0) as i64;
-                    let fn_ = e.get("fail_n").and_then(secs_f64).unwrap_or(0.0) as i64;
-                    let mut mode = mode;
-                    if fn_ > okn {
-                        mode = if mode == "proxy" { "direct" } else { "proxy" };
+        }
+        let is_fake = match tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::lookup_host((host.as_str(), 80u16)),
+        )
+        .await
+        {
+            Ok(Ok(mut it)) => it
+                .next()
+                .map(|a| {
+                    let ip = a.ip().to_string();
+                    ip.starts_with("198.18.") || ip.starts_with("198.19.")
+                })
+                .unwrap_or(false),
+            _ => false,
+        };
+        self.inner.route.lock().dns.insert(host, (is_fake, now));
+    }
+
+    /// 该站优先走哪条路：`Some("proxy")` / `Some("direct")` / `None`（无记录）。
+    pub fn route_of(&self, name: &str, base: Option<&str>) -> Option<&'static str> {
+        self.route_ensure_loaded();
+        {
+            let g = self.inner.route.lock();
+            if let Some(e) = g.data.get(name).and_then(Value::as_object) {
+                let d_n = e.get("d_n").and_then(secs_f64).unwrap_or(0.0) as i64;
+                let p_n = e.get("p_n").and_then(secs_f64).unwrap_or(0.0) as i64;
+                if d_n != 0 || p_n != 0 {
+                    let d_ok = e.get("d_ok").and_then(secs_f64).unwrap_or(0.0) as i64;
+                    let p_ok = e.get("p_ok").and_then(secs_f64).unwrap_or(0.0) as i64;
+                    if p_ok > 0 && d_ok == 0 {
+                        return Some("proxy");
                     }
-                    return Some(if mode == "proxy" { "proxy" } else { "direct" });
+                    if d_ok > 0 && p_ok == 0 {
+                        return Some("direct");
+                    }
+                    if d_ok != 0 || p_ok != 0 {
+                        let pr = p_ok as f64 / p_n.max(1).max(1) as f64;
+                        let dr = d_ok as f64 / d_n.max(1).max(1) as f64;
+                        return Some(if pr > dr { "proxy" } else { "direct" });
+                    }
+                    if d_n != p_n {
+                        return Some(if p_n < d_n { "proxy" } else { "direct" });
+                    }
+                }
+                if let Some(mode) = e.get("mode").and_then(Value::as_str) {
+                    if mode == "proxy" || mode == "direct" {
+                        let okn = e.get("ok_n").and_then(secs_f64).unwrap_or(0.0) as i64;
+                        let fn_ = e.get("fail_n").and_then(secs_f64).unwrap_or(0.0) as i64;
+                        let mut mode = mode;
+                        if fn_ > okn {
+                            mode = if mode == "proxy" { "direct" } else { "proxy" };
+                        }
+                        return Some(if mode == "proxy" { "proxy" } else { "direct" });
+                    }
                 }
             }
         }
@@ -577,14 +645,17 @@ impl EngineCtx {
 
     /// 路由记录里的代理（需在已验证代理表里）。
     fn route_proxy_of(&self, name: &str) -> Option<String> {
-        let all = self.route_all();
-        let e = all.get(name).and_then(Value::as_object)?;
-        let px = e.get("proxy").map(value_text).unwrap_or_default();
-        let px = px.trim().to_string();
+        self.route_ensure_loaded();
+        let px = {
+            let g = self.inner.route.lock();
+            let e = g.data.get(name).and_then(Value::as_object)?;
+            let px = e.get("proxy").map(value_text).unwrap_or_default();
+            px.trim().to_string()
+        };
         if px.is_empty() || !px.contains(':') {
             return None;
         }
-        let live = self.ovs_list();
+        let live = self.ovs_shared();
         if !live.is_empty() && !live.iter().any(|x| x == &px) {
             let alt = if px.contains("://") { px.clone() } else { format!("http://{px}") };
             if !live.iter().any(|x| x == &alt) {
@@ -601,38 +672,33 @@ impl EngineCtx {
             return;
         }
         let now = now_secs();
+        self.route_ensure_loaded();
         let should_flush;
         {
             let mut g = self.inner.route.lock();
-            if g.loaded_at == 0 {
-                drop(g);
-                let _ = self.route_all();
-                g = self.inner.route.lock();
+            if !matches!(g.data.get(name), Some(Value::Object(_))) {
+                g.data.insert(name.to_string(), Value::Object(Map::new()));
             }
-            let mut e = g
-                .data
-                .get(name)
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            let pfx = if mode == "direct" { "d" } else { "p" };
-            let len_key = format!("{pfx}_n");
-            let ok_key = format!("{pfx}_ok");
-            let n = e.get(&len_key).and_then(secs_f64).unwrap_or(0.0) as i64 + 1;
-            e.insert(len_key, json!(n));
+            let Some(e) = g.data.get_mut(name).and_then(Value::as_object_mut) else {
+                return;
+            };
+            let (len_key, ok_key) = if mode == "direct" { ("d_n", "d_ok") } else { ("p_n", "p_ok") };
+            let n = e.get(len_key).and_then(secs_f64).unwrap_or(0.0) as i64 + 1;
+            e.insert(len_key.into(), json!(n));
             if ok {
-                let n_ok = e.get(&ok_key).and_then(secs_f64).unwrap_or(0.0) as i64 + 1;
-                e.insert(ok_key, json!(n_ok));
+                let n_ok = e.get(ok_key).and_then(secs_f64).unwrap_or(0.0) as i64 + 1;
+                e.insert(ok_key.into(), json!(n_ok));
             }
             let prev = e.get("mode").and_then(Value::as_str).unwrap_or("").to_string();
+            let prev_same = prev == mode;
             if ok {
-                e.insert("mode".into(), json!(mode));
-                e.insert("fail_n".into(), json!(0));
-                let ok_n = if prev == mode {
+                let ok_n = if prev_same {
                     e.get("ok_n").and_then(secs_f64).unwrap_or(0.0) as i64 + 1
                 } else {
                     1
                 };
+                e.insert("mode".into(), json!(mode));
+                e.insert("fail_n".into(), json!(0));
                 e.insert("ok_n".into(), json!(ok_n));
             }
             match proxy {
@@ -640,14 +706,13 @@ impl EngineCtx {
                     e.insert("proxy".into(), json!(p));
                 }
                 _ => {
-                    if prev == mode {
+                    if prev_same {
                         let f = e.get("fail_n").and_then(secs_f64).unwrap_or(0.0) as i64 + 1;
                         e.insert("fail_n".into(), json!(f));
                     }
                 }
             }
             e.insert("ts".into(), json!(now));
-            g.data.insert(name.to_string(), Value::Object(e));
             g.dirty += 1;
             should_flush = g.dirty >= ROUTE_FLUSH_DIRTY;
             // 条数太多时也别无限增长
@@ -675,48 +740,49 @@ impl EngineCtx {
     }
 
     fn route_flush(&self) {
-        let (d, dirty) = {
-            let mut g = self.inner.route.lock();
-            let d = g.data.clone();
-            let dirty = g.dirty;
-            g.dirty = 0;
-            (d, dirty)
-        };
-        if dirty == 0 && d.is_empty() {
+        self.route_ensure_loaded();
+        let mut g = self.inner.route.lock();
+        let dirty = g.dirty;
+        g.dirty = 0;
+        if dirty == 0 && g.data.is_empty() {
             return;
         }
-        let disk = std::fs::read(self.route_path())
-            .ok()
-            .and_then(|raw| {
-                let raw = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
-                serde_json::from_slice::<Value>(raw).ok()
-            })
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default();
-        let mut out = Map::new();
-        for (k, v) in disk {
-            out.insert(k, v);
-        }
-        for (k, v) in d {
-            let mut keep_new = true;
-            if let Some(e_old) = out.get(&k).and_then(Value::as_object) {
-                let old_ts = e_old.get("ts").and_then(secs_f64).unwrap_or(0.0) as u64;
-                let new_ts = v.get("ts").and_then(secs_f64).unwrap_or(0.0) as u64;
-                if old_ts > new_ts {
-                    keep_new = false;
+        let path = self.route_path();
+        let disk_now = file_stamp(&path);
+        // 磁盘被外部改过才读盘合并（按 ts 新旧）；没改过时内存表就是最新，
+        // 直接序列化写盘 —— 原来每次刷盘都整份 clone 内存表再读盘解析一遍。
+        if disk_now.is_some() && disk_now != g.disk_stamp {
+            let disk = std::fs::read(&path)
+                .ok()
+                .and_then(|raw| {
+                    let raw = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+                    serde_json::from_slice::<Value>(raw).ok()
+                })
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            for (k, v) in disk {
+                match g.data.get(&k) {
+                    None => {
+                        g.data.insert(k, v);
+                    }
+                    Some(mem) => {
+                        let old_ts = v.get("ts").and_then(secs_f64).unwrap_or(0.0) as u64;
+                        let new_ts = mem.get("ts").and_then(secs_f64).unwrap_or(0.0) as u64;
+                        if old_ts > new_ts {
+                            g.data.insert(k, v);
+                        }
+                    }
                 }
             }
-            if keep_new {
-                out.insert(k, v);
-            }
         }
-        if let Ok(bytes) = serde_json::to_vec(&Value::Object(out)) {
-            let _ = crate::registry::atomic_write(&self.route_path(), &bytes);
+        if let Ok(bytes) = serde_json::to_vec(&g.data) {
+            let _ = crate::registry::atomic_write(&path, &bytes);
+            g.disk_stamp = file_stamp(&path);
         }
     }
 
-    /// 已验证代理表 `_ovs_proxies.json`（900s 缓存）。
-    fn ovs_list(&self) -> Vec<String> {
+    /// 已验证代理表 `_ovs_proxies.json`（900s 缓存，共享 Arc）。
+    fn ovs_shared(&self) -> Arc<Vec<String>> {
         let now = now_secs();
         {
             let g = self.inner.ovs.lock();
@@ -727,58 +793,62 @@ impl EngineCtx {
             }
         }
         let mut out: Vec<String> = Vec::new();
+        let push = |p: &str, out: &mut Vec<String>| {
+            let p = p.trim();
+            if p.is_empty() {
+                return;
+            }
+            let bare = p.split_once("://").map(|x| x.1).unwrap_or(p).trim().to_string();
+            if !bare.is_empty() && !out.contains(&bare) {
+                out.push(bare);
+            }
+        };
         if let Some(raw) = std::fs::read(self.inner.root.join("_ovs_proxies.json")).ok() {
             let raw = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
-            if let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(raw) {
-                for it in items {
-                    let p = match &it {
-                        Value::Object(m) => m.get("proxy").map(value_text).unwrap_or_default(),
-                        Value::String(s) => s.clone(),
-                        _ => String::new(),
-                    };
-                    let p = p.trim();
-                    if p.is_empty() {
-                        continue;
-                    }
-                    let bare = p.split_once("://").map(|x| x.1).unwrap_or(p).trim().to_string();
-                    if !bare.is_empty() && !out.contains(&bare) {
-                        out.push(bare);
-                    }
-                }
-            } else if let Ok(Value::Object(m)) = serde_json::from_slice::<Value>(raw) {
-                if let Some(Value::Array(items)) = m.get("proxies") {
+            match serde_json::from_slice::<Value>(raw) {
+                Ok(Value::Array(items)) => {
                     for it in items {
-                        let p = match it {
-                            Value::Object(mm) => mm.get("proxy").map(value_text).unwrap_or_default(),
+                        let p = match &it {
+                            Value::Object(m) => m.get("proxy").map(value_text).unwrap_or_default(),
                             Value::String(s) => s.clone(),
                             _ => String::new(),
                         };
-                        let p = p.trim();
-                        if p.is_empty() {
-                            continue;
-                        }
-                        let bare = p.split_once("://").map(|x| x.1).unwrap_or(p).trim().to_string();
-                        if !bare.is_empty() && !out.contains(&bare) {
-                            out.push(bare);
+                        push(&p, &mut out);
+                    }
+                }
+                Ok(Value::Object(m)) => {
+                    if let Some(Value::Array(items)) = m.get("proxies") {
+                        for it in items {
+                            let p = match it {
+                                Value::Object(mm) => mm.get("proxy").map(value_text).unwrap_or_default(),
+                                Value::String(s) => s.clone(),
+                                _ => String::new(),
+                            };
+                            push(&p, &mut out);
                         }
                     }
                 }
+                _ => {}
             }
         }
-        *self.inner.ovs.lock() = Some((now, out.clone()));
-        out
+        let arc = Arc::new(out);
+        *self.inner.ovs.lock() = Some((now, arc.clone()));
+        arc
+    }
+
+    /// 兼容旧调用/测试：返回一份列表拷贝。
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn ovs_list(&self) -> Vec<String> {
+        (*self.ovs_shared()).clone()
     }
 
     /// 从已验证代理表轮询选一个；`allow_direct == None` 时按 `CK_DIRECT_FIRST`。
     fn pick_proxy(&self, exclude: &[String], allow_direct: Option<bool>) -> Option<String> {
-        let direct_first = std::env::var("CK_DIRECT_FIRST")
-            .map(|v| v.trim() != "0")
-            .unwrap_or(true);
-        let allow_direct = allow_direct.unwrap_or(direct_first);
+        let allow_direct = allow_direct.unwrap_or(self.inner.direct_first);
         if allow_direct {
             return None;
         }
-        let lst = self.ovs_list();
+        let lst = self.ovs_shared();
         if lst.is_empty() {
             return None;
         }
@@ -818,7 +888,9 @@ impl EngineCtx {
             return;
         }
         let dir = self.sess_dir();
-        let _ = std::fs::create_dir_all(&dir);
+        if !self.inner.sess_dir_ready.swap(true, Ordering::Relaxed) {
+            let _ = std::fs::create_dir_all(&dir);
+        }
         let body = json!({"ck": ck, "uid": uid, "saved": now_secs()});
         let bytes = serde_json::to_vec(&body).unwrap_or_default();
         let _ = crate::registry::atomic_write(&dir.join(format!("{key}.cookie")), &bytes);
@@ -2053,6 +2125,8 @@ impl EngineCtx {
             return result;
         }
         result.rate = site.rate;
+        // 先在独立阻塞池里解析 DNS（fake-ip 判定），别在 work-stealing 线程上同步解析
+        self.prewarm_dns(&base).await;
 
         let fast = env_is("CK_FAST");
         // CK_FAST 下多账号截断（默认 first）。
@@ -2838,16 +2912,16 @@ mod tests {
         assert_eq!(eng.route_of("d", None), Some("proxy"));
         assert_eq!(eng.route_of("e", None), Some("proxy"));
         assert_eq!(eng.route_of("zzz", None), None);
-        // route_note 记一次成功，重复 8 次触发 flush 后写盘
-        for _ in 0..8 {
+        // route_note 记一次成功，重复到刷盘阈值（32 次）触发 flush 后写盘
+        for _ in 0..32 {
             eng.route_note("e", "direct", true, None);
         }
         let disk: Value =
             serde_json::from_slice(&std::fs::read(dir.join("_ck_route.json")).unwrap()).unwrap();
         let e = disk.get("e").unwrap();
         assert_eq!(e.get("mode").and_then(Value::as_str), Some("direct"));
-        assert_eq!(e.get("d_n").and_then(Value::as_u64), Some(8));
-        assert_eq!(e.get("d_ok").and_then(Value::as_u64), Some(8));
+        assert_eq!(e.get("d_n").and_then(Value::as_u64), Some(32));
+        assert_eq!(e.get("d_ok").and_then(Value::as_u64), Some(32));
         // Python 口径：ok 分支先置 fail_n=0，随后没带 proxy 且 prev==mode 再 +1 → 1
         assert_eq!(e.get("fail_n").and_then(Value::as_u64), Some(1));
         // 原文件里的 a/b/c/d 仍在（合并而非覆盖）
@@ -2905,7 +2979,7 @@ mod tests {
     fn refresh_origin_candidates_order_and_dedupe() {
         let dir = tmp_dir("origin");
         let http = Arc::new(HttpPool::new().unwrap());
-        let eng = EngineCtx::new(dir.clone(), http, &[]);
+        let _eng = EngineCtx::new(dir.clone(), http, &[]);
         let c = EngineCtx::refresh_origin_candidates("https://api.foo.example.com/", "https://web.foo.example.com");
         assert_eq!(c[0], "https://web.foo.example.com");
         assert_eq!(c[1], "https://api.foo.example.com");
@@ -2928,6 +3002,45 @@ mod tests {
         assert_eq!(http_proxy(Some("socks5://1.2.3.4:1080")), None);
         assert_eq!(http_proxy(Some("http://1.2.3.4:80")).as_deref(), Some("http://1.2.3.4:80"));
         assert_eq!(http_proxy(Some("1.2.3.4:80")).as_deref(), Some("http://1.2.3.4:80"));
+    }
+
+    #[test]
+    fn route_flush_merges_external_disk_changes() {
+        let dir = tmp_dir("routemerge");
+        let http = Arc::new(HttpPool::new().unwrap());
+        std::fs::write(
+            dir.join("_ck_route.json"),
+            serde_json::to_vec(&json!({"a": {"mode": "direct", "ts": 100}})).unwrap(),
+        )
+        .unwrap();
+        let eng = EngineCtx::new(dir.clone(), http, &[]);
+        assert_eq!(eng.route_of("a", None), Some("direct"));
+        // 外部（Python 轮）改了磁盘：修改 mtime/len 都变，next note 后刷盘要合并
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(
+            dir.join("_ck_route.json"),
+            serde_json::to_vec(&json!({
+                "a": {"mode": "direct", "ts": 100},
+                "ext_new": {"mode": "proxy", "ts": 200},
+                "ext_newer": {"mode": "proxy", "ts": 9999999999u64}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        for i in 0..32 {
+            eng.route_note(&format!("m{i}"), "direct", true, None);
+        }
+        let disk: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("_ck_route.json")).unwrap()).unwrap();
+        assert!(disk.get("a").is_some());
+        assert!(disk.get("ext_new").is_some());
+        // 外部更新的时间戳不会被内存旧记录盖掉
+        assert_eq!(
+            disk.get("ext_newer").and_then(|v| v.get("mode")).and_then(Value::as_str),
+            Some("proxy")
+        );
+        assert!(disk.get("m31").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

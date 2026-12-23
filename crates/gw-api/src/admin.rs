@@ -2534,20 +2534,27 @@ pub async fn run_checkin_limited(
     let mut results: Vec<(String, gw_runtime::checkin::CheckinResult)> = Vec::with_capacity(total);
     let mut truncated = false;
     let mut state_err: Option<String> = None;
-    if dry {
-        results = ctx.checkin.run(&targets, true, concurrency).await;
+    // 引擎只构建一次：重试轮复用同一份（fanout / web_origin / 路由 / 代理缓存），
+    // 不再每轮走 `Checkiner::run` 重建。
+    let eng = if dry {
+        None
     } else {
-        use futures_util::StreamExt;
-        let eng = gw_runtime::checkin_engine::EngineCtx::new(
+        Some(gw_runtime::checkin_engine::EngineCtx::new(
             root.clone(),
             ctx.checkin.http.clone(),
             &cfg.sites,
-        );
+        ))
+    };
+    if dry {
+        results = ctx.checkin.run(&targets, true, concurrency).await;
+    } else if let Some(eng) = eng.as_ref() {
+        use futures_util::StreamExt;
         let width = concurrency.clamp(1, 32);
         let save_each = total <= 12;
-        // 惰性流：同时最多只构造/驱动 width 个站任务，避免 7000 个 future 一起占内存。
+        // 惰性流：同时最多只构造/驱动 width 个站任务，避免 7000 个 future 一起占内存；
+        // 站点在流的 map 里逐个 clone（原来先 `targets.clone()` 整份深拷贝一遍）。
         let eng_for_map = eng.clone();
-        let mut stream = futures_util::stream::iter(targets.clone().into_iter().map(move |site| {
+        let mut stream = futures_util::stream::iter(targets.iter().cloned().map(move |site| {
             let eng = eng_for_map.clone();
             async move {
                 let uname = site.username.clone().unwrap_or_default();
@@ -2559,7 +2566,8 @@ pub async fn run_checkin_limited(
         .buffer_unordered(width);
         let deadline =
             tokio::time::Instant::now() + std::time::Duration::from_secs(ROUND_TIMEOUT_SECS);
-        let mut buf: Vec<(String, gw_runtime::checkin::CheckinResult)> = Vec::new();
+        // 按 results 的已落盘下标切片提交，不再额外 clone 一份待写缓冲。
+        let mut applied_upto = 0usize;
         let mut done: std::collections::HashSet<String> = std::collections::HashSet::new();
         loop {
             let next = tokio::select! {
@@ -2573,13 +2581,12 @@ pub async fn run_checkin_limited(
                 break;
             };
             done.insert(item.0.clone());
-            buf.push(item.clone());
             results.push(item);
             if results.len() % 10 == 0 || save_each {
-                if let Err(e) = ctx.checkin_state.apply(&buf) {
+                if let Err(e) = ctx.checkin_state.apply(&results[applied_upto..]) {
                     state_err = Some(format!("{e}"));
                 }
-                buf.clear();
+                applied_upto = results.len();
             }
         }
         drop(stream);
@@ -2591,8 +2598,8 @@ pub async fn run_checkin_limited(
                 .collect();
             gw_runtime::checkin::save_pending(&root, &left);
         }
-        if !buf.is_empty() {
-            if let Err(e) = ctx.checkin_state.apply(&buf) {
+        if applied_upto < results.len() {
+            if let Err(e) = ctx.checkin_state.apply(&results[applied_upto..]) {
                 state_err = Some(format!("{e}"));
             }
         }
@@ -2630,10 +2637,33 @@ pub async fn run_checkin_limited(
                 3000
             }))
             .await;
-            let again = ctx
-                .checkin
-                .run(&retry_sites, false, concurrency.min(4).max(1))
-                .await;
+            let again = match eng.as_ref() {
+                Some(eng) => {
+                    let width_retry = concurrency.min(4).max(1);
+                    let mut out: Vec<(String, gw_runtime::checkin::CheckinResult)> =
+                        Vec::with_capacity(retry_sites.len());
+                    for chunk in retry_sites.chunks(width_retry) {
+                        let mut batch = Vec::with_capacity(chunk.len());
+                        for site in chunk {
+                            let eng = eng.clone();
+                            let site = site.clone();
+                            batch.push(tokio::spawn(async move {
+                                let uname = site.username.clone().unwrap_or_default();
+                                let pass = site.password.clone().unwrap_or_default();
+                                let r = eng.run_one(&site, &uname, &pass, true).await;
+                                (site.name.clone(), r)
+                            }));
+                        }
+                        for t in batch {
+                            if let Ok(v) = t.await {
+                                out.push(v);
+                            }
+                        }
+                    }
+                    out
+                }
+                None => Vec::new(),
+            };
             let mut applied: Vec<(String, gw_runtime::checkin::CheckinResult)> = Vec::new();
             for (name, r) in again {
                 if let Some(slot) = results.iter_mut().find(|(n, _)| *n == name) {

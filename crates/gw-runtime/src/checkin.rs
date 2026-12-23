@@ -11,7 +11,7 @@
 //! 2. **并发只用来跑请求，落盘必须串行**：每个 worker 只把结果塞队列，
 //!    主线程独占写盘。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -558,6 +558,20 @@ fn aux_entries(v: &Value) -> Vec<(String, Value)> {
     }
 }
 
+/// 把 aux 文件（dict 或 list[{name:...}]）归一成 `name -> object` 表：
+/// 逐站判定从「每次遍历几百条并深拷贝」变成 O(1) 查表。
+fn aux_map(v: Option<Value>) -> HashMap<String, Value> {
+    let mut m = HashMap::new();
+    if let Some(j) = v {
+        for (k, val) in aux_entries(&j) {
+            if val.is_object() {
+                m.insert(k, val);
+            }
+        }
+    }
+    m
+}
+
 /// 某站是否命中 `_ck_login_why.json` 的 7 天人机验证跳过窗口。
 fn login_why_human(v: &Value) -> bool {
     const HUMAN: &[&str] = &[
@@ -618,8 +632,8 @@ pub struct SkipAux {
     cred_bad: Option<Value>,
     band: Option<Value>,
     login_why: Option<Value>,
-    net_dead: Option<Value>,
-    nontarget: Option<Value>,
+    net_dead: HashMap<String, Value>,
+    nontarget: HashMap<String, Value>,
 }
 
 impl SkipAux {
@@ -629,8 +643,8 @@ impl SkipAux {
             cred_bad: read_json_loose(&root_dir.join("_ck_cred_bad.json")),
             band: read_json_loose(&root_dir.join("_ck_band.json")),
             login_why: read_json_loose(&root_dir.join("_ck_login_why.json")),
-            net_dead: read_json_loose(&root_dir.join("_ck_net_dead.json")),
-            nontarget: read_json_loose(&root_dir.join("_ck_nontarget.json")),
+            net_dead: aux_map(read_json_loose(&root_dir.join("_ck_net_dead.json"))),
+            nontarget: aux_map(read_json_loose(&root_dir.join("_ck_nontarget.json"))),
         }
     }
 
@@ -732,12 +746,10 @@ impl SkipAux {
                 return true;
             }
         }
-        // _ck_net_dead.json（dict 或 list）
-        if let Some(j) = &self.net_dead {
-            for (n, nv) in aux_entries(j) {
-                if n == name && nv.is_object() && aux_age_secs(&nv, now_i, 8 * 86400) < D7 {
-                    return true;
-                }
+        // _ck_net_dead.json（dict 或 list，加载时已归一成表）
+        if let Some(nv) = self.net_dead.get(name) {
+            if aux_age_secs(nv, now_i, 8 * 86400) < D7 {
+                return true;
             }
         }
         // _ck_nontarget.json（dict 或 list，30 天）
@@ -750,13 +762,10 @@ impl SkipAux {
     /// `_ck_nontarget.json` 30 天窗口（`/api/status` 返 HTML 或 TLS 族级死站）。
     pub fn nontarget_active(&self, name: &str, now: u64) -> bool {
         const D30: i64 = 30 * 86400;
-        let Some(j) = &self.nontarget else {
-            return false;
-        };
-        let now_i = now as i64;
-        aux_entries(j).into_iter().any(|(n, nv)| {
-            n == name && nv.is_object() && aux_age_secs(&nv, now_i, 31 * 86400) < D30
-        })
+        match self.nontarget.get(name) {
+            Some(nv) => aux_age_secs(nv, now as i64, 31 * 86400) < D30,
+            None => false,
+        }
     }
 }
 
@@ -1031,6 +1040,56 @@ pub struct StateStore {
     /// 上次读/写磁盘时文件的 `(mtime_nanos, len)`。Python 签到轮在另一个进程里
     /// 不断写同一个文件，靠它判断内存快照是否过期。
     stamp: Mutex<Option<(u64, u64)>>,
+    /// `(文件戳, 站点总数)`：与磁盘版本绑定的计数缓存。落盘护栏直接用它比对；
+    /// 只有文件戳对不上（磁盘被外部改过或上次解析失败未知）时才重新读盘解析
+    /// —— 原来每 10 站 checkpoint 都把 5MB 旧状态整份读出来反序列化一遍只为了
+    /// 拿这个数字。
+    last_total: Mutex<Option<((u64, u64), usize)>>,
+}
+
+/// 与 `registry::atomic_write` 同样的临时文件 + rename 重试语义，但把 JSON
+/// 直接以 pretty 格式流式写到临时文件，避免在内存里先攒一份 ~5MB 的 `Vec<u8>`。
+fn atomic_write_pretty<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    let res: std::io::Result<()> = (|| {
+        let f = std::fs::File::create(&tmp)?;
+        let mut w = std::io::BufWriter::with_capacity(64 * 1024, f);
+        serde_json::to_writer_pretty(&mut w, value)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        w.flush()?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let mut last_err = match std::fs::rename(&tmp, path) {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    for delay_ms in [10u64, 20, 40, 80, 160, 320] {
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = e,
+        }
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(if e.kind() == std::io::ErrorKind::NotFound { last_err } else { e })
+        }
+    }
 }
 
 /// 文件戳：`(mtime 纳秒, 字节数)`；文件不存在/取不到时间 → `None`。
@@ -1073,12 +1132,15 @@ impl StateStore {
             Err(_) => CheckinState::default(),
         };
         let stamp = disk_stamp(&path);
+        let total = state.total();
+        let total_info = stamp.map(|s| (s, total));
         Self {
             path,
             state: Mutex::new(Arc::new(state)),
             degraded: AtomicU64::new(0),
             summary: Mutex::new(None),
             stamp: Mutex::new(stamp),
+            last_total: Mutex::new(total_info),
         }
     }
 
@@ -1120,11 +1182,16 @@ impl StateStore {
         *self.stamp.lock() = cur;
         match reloaded {
             Some(st) => {
+                *self.last_total.lock() = cur.map(|s| (s, st.total()));
                 *self.state.lock() = Arc::new(st);
                 self.invalidate_summary();
                 true
             }
-            None => false,
+            None => {
+                // 解析失败：内存副本保留，但磁盘总数未知，下次落盘护栏必须重新读盘
+                *self.last_total.lock() = None;
+                false
+            }
         }
     }
 
@@ -1395,45 +1462,86 @@ impl StateStore {
     fn persist(&self) -> anyhow::Result<()> {
         let snapshot = self.snapshot();
         let new_count = snapshot.total();
+        let cur = disk_stamp(&self.path);
+        let known = {
+            let st = self.stamp.lock();
+            cur.is_some() && *st == cur
+        };
         // 护栏：旧文件很大而新状态骤减 → 拒绝写（宁可不写，也不能把历史战绩抹掉）
-        if let Ok(meta) = std::fs::metadata(&self.path) {
-            // 小文件（几百字节）里不可能是几百个站，读它没意义；其余都要比对。
-            if meta.len() > 1024 {
-                if let Ok(raw) = std::fs::read(&self.path) {
-                    // 旧状态解析不了时无法比对（old_count 只能是 0，护栏等于失效），
-                    // 但更要紧的是不能让它被新状态默默盖掉 —— 先把旧文件另存一份。
-                    let old: Option<CheckinState> = serde_json::from_slice(&raw).ok();
-                    if old.is_none() {
-                        let keep = self
-                            .path
-                            .with_extension(format!("corrupt.{}", now_secs()));
-                        let _ = std::fs::write(&keep, &raw);
-                        eprintln!(
-                            "签到状态解析失败，已另存 {}，本次按空历史继续（护栏不生效）",
-                            keep.display()
-                        );
-                    }
-                    let old_count = old.map(|s| s.total()).unwrap_or(0);
-                    if old_count > 200 && new_count * 10 < old_count * 6 {
-                        let reject = self
-                            .path
-                            .with_extension(format!("rejected.{}", now_secs()));
-                        let _ = std::fs::write(&reject, &raw);
-                        let _ = std::fs::write(
-                            self.path.with_extension(format!("new.{}", now_secs())),
-                            serde_json::to_vec_pretty(&*snapshot)?,
-                        );
-                        self.degraded.store(now_secs(), Ordering::Relaxed);
-                        anyhow::bail!(
-                            "拒绝写入签到状态：旧 {old_count} 站 → 新 {new_count} 站，疑似状态丢失（旧文件已另存）"
-                        );
+        let big = std::fs::metadata(&self.path)
+            .map(|m| m.len() > 1024)
+            .unwrap_or(false);
+        if big {
+            let cached_total = {
+                let lt = self.last_total.lock();
+                match &*lt {
+                    Some((s, n)) if Some(*s) == cur => Some(*n),
+                    _ => None,
+                }
+            };
+            let old_count = if known {
+                // 磁盘自上次读写后没变过：直接用记下的总数，省掉整份读盘+解析；
+                // 总数未知（上次解析失败）时 cached_total 为 None，走下面的读盘分支。
+                match cached_total {
+                    Some(n) => n,
+                    None => {
+                        let raw = std::fs::read(&self.path).unwrap_or_default();
+                        let old: Option<CheckinState> = serde_json::from_slice(&raw).ok();
+                        if old.is_none() && !raw.is_empty() {
+                            let keep = self
+                                .path
+                                .with_extension(format!("corrupt.{}", now_secs()));
+                            let _ = std::fs::write(&keep, &raw);
+                            eprintln!(
+                                "签到状态解析失败，已另存 {}，本次按空历史继续（护栏不生效）",
+                                keep.display()
+                            );
+                        }
+                        old.map(|s| s.total()).unwrap_or(0)
                     }
                 }
+            } else {
+                match std::fs::read(&self.path) {
+                    Ok(raw) => {
+                        // 旧状态解析不了时无法比对（old_count 只能是 0，护栏等于失效），
+                        // 但更要紧的是不能让它被新状态默默盖掉 —— 先把旧文件另存一份。
+                        let old: Option<CheckinState> = serde_json::from_slice(&raw).ok();
+                        if old.is_none() {
+                            let keep = self
+                                .path
+                                .with_extension(format!("corrupt.{}", now_secs()));
+                            let _ = std::fs::write(&keep, &raw);
+                            eprintln!(
+                                "签到状态解析失败，已另存 {}，本次按空历史继续（护栏不生效）",
+                                keep.display()
+                            );
+                        }
+                        old.map(|s| s.total()).unwrap_or(0)
+                    }
+                    Err(_) => 0,
+                }
+            };
+            if old_count > 200 && new_count * 10 < old_count * 6 {
+                if let Ok(raw) = std::fs::read(&self.path) {
+                    let reject = self
+                        .path
+                        .with_extension(format!("rejected.{}", now_secs()));
+                    let _ = std::fs::write(&reject, &raw);
+                }
+                let _ = std::fs::write(
+                    self.path.with_extension(format!("new.{}", now_secs())),
+                    serde_json::to_vec_pretty(&*snapshot)?,
+                );
+                self.degraded.store(now_secs(), Ordering::Relaxed);
+                anyhow::bail!(
+                    "拒绝写入签到状态：旧 {old_count} 站 → 新 {new_count} 站，疑似状态丢失（旧文件已另存）"
+                );
             }
         }
-        let text = serde_json::to_vec_pretty(&*snapshot)?;
-        crate::registry::atomic_write(&self.path, &text)?;
-        *self.stamp.lock() = disk_stamp(&self.path);
+        atomic_write_pretty(&self.path, &*snapshot)?;
+        let new_stamp = disk_stamp(&self.path);
+        *self.stamp.lock() = new_stamp;
+        *self.last_total.lock() = new_stamp.map(|s| (s, new_count));
         Ok(())
     }
 }
@@ -1580,16 +1688,16 @@ impl Checkiner {
         let width = concurrency.clamp(1, 32);
         // 全量引擎（`relay_checkin.py` 的 Rust 移植）：登录四会话 / 路由记忆 /
         // 代理池 / refresh / altcha / 多账号合并等都在 `checkin_engine` 里。
-        let cfg_sites = self
-            .load_config()
-            .map(|c| c.sites.clone())
-            .unwrap_or_default();
+        // 只借配置 Arc 的切片给引擎（EngineCtx::new 只提取 fanout / web_origin 小表，
+        // 不持有切片）；原来 `c.sites.clone()` 每轮把 2.8 万站 / 15MB 配置整份深拷贝。
+        let cfg = self.load_config().ok();
+        let cfg_sites: &[CheckinSite] = cfg.as_ref().map(|c| c.sites.as_slice()).unwrap_or(&[]);
         let root = self
             .config_path
             .parent()
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."));
-        let eng = crate::checkin_engine::EngineCtx::new(root, self.http.clone(), &cfg_sites);
+        let eng = crate::checkin_engine::EngineCtx::new(root, self.http.clone(), cfg_sites);
         let mut out: Vec<(String, CheckinResult)> = Vec::with_capacity(sites.len());
         for chunk in sites.chunks(width.max(1)) {
             let mut batch = Vec::with_capacity(chunk.len());
@@ -3146,6 +3254,53 @@ mod tests {
             .collect();
         let (names, _) = topup_plan(&st, &sites, &aux, &today, now);
         assert_eq!(names, vec!["s_live".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skip_aux_normalizes_dict_and_list_forms() {
+        let dir = ck_tmp("auxmap");
+        let _ = std::fs::create_dir_all(&dir);
+        let today = today_str();
+        let old_day = {
+            let d = chrono::Local::now() - chrono::Duration::days(40);
+            d.format("%Y-%m-%d").to_string()
+        };
+        // net_dead: 一份 list 形态 + 一条 dict 形态；nontarget 同理
+        std::fs::write(
+            dir.join("_ck_net_dead.json"),
+            serde_json::to_vec(&serde_json::json!([
+                {"name": "nd_list", "day": today},
+                {"name": "nd_old", "day": old_day.clone()}
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("_ck_nontarget.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "nt_dict": {"day": today},
+                "nt_old": {"day": old_day}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let aux = SkipAux::load(&dir);
+        let now = now_secs();
+        let mut st = CheckinState::default();
+        // 让站点不因其它规则被跳过：空状态记录不存在也行，但 should_skip 对缺记录
+        // 只查 session_locked → 直接放状态里更贴近真实
+        for n in ["nd_list", "nd_old", "nt_dict", "nt_old", "clean"] {
+            st.sites.insert(n.into(), SiteState::default());
+        }
+        assert!(aux.should_skip(&st, "nd_list", now, &today));
+        assert!(aux.should_skip(&st, "nt_dict", now, &today));
+        assert!(!aux.should_skip(&st, "nd_old", now, &today));
+        assert!(!aux.should_skip(&st, "nt_old", now, &today));
+        assert!(!aux.should_skip(&st, "clean", now, &today));
+        assert!(aux.nontarget_active("nt_dict", now));
+        assert!(!aux.nontarget_active("nt_old", now));
+        assert!(!aux.nontarget_active("missing", now));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
