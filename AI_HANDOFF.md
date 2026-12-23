@@ -60923,6 +60923,37 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 - （待回填：CI / 资产 / 安装 pid / 验收）
 
+## 4.464 v0.2.361：命令面板精修 + 视图切换淡入（视觉重做第六批）
+
+### 4.464.1 背景
+
+- 视觉重做系列（v0.2.356~v0.2.360）已完成主题/表面、控件三态、按钮组件、表格满宽、KPI 统一、设置页主题网格、插件卡片化。
+- 本批聚焦「高频交互面」：Ctrl+K 命令面板（ovcmd.rs）此前的输入框/条目布局较朴素，且缺少按键提示与结果计数；视图切换为瞬切、缺少过渡。
+
+### 4.464.2 变更
+
+- `crates/gw-desktop/src/ui/ovcmd.rs`：
+  - 框架高度按「区块标题 + 条目」实际数量估算（最多展示 9 条），不再固定公式。
+  - 输入框 40pt 高、搜索图标使用主题强调色、强调色描边 0.50；区间内边距 12。
+  - 区块标题前增加 2×10 强调色刻度 + 10.5pt 粗体标题，条目行高 34pt、圆角 9。
+  - 选中项：accent_soft 底 + 左侧 3×16 强调色指示条 + 强调色文字/图标；悬停使用 col.soft(60)。
+  - 底部状态栏（分隔线 + 30pt 高）：Kbd 键帽 `↑↓ 选择`、`Enter 执行`、`Esc 关闭`（等宽 9.8pt，中性底 + 细描边 + 圆角 5），右侧「N 项结果」。
+  - 空结果提示垂直居中于列表区。
+- `crates/gw-desktop/src/ui.rs`：
+  - `NativeApp` 新增 `view_fade: Instant`（初始化 `now - 1s`）。
+  - `set_view()` 切换视图时记录 `view_fade = Instant::now()`。
+  - `eframe::App::ui` 的 CentralPanel 滚动区内：按 160ms ease-out 计算 `fade_t`，未结束时调用 `ui.multiply_opacity(0.25 + 0.75 * e)` 并 `request_repaint()`，实现视图正文交叉淡入（只作用于正文，不影响顶栏/侧栏/浮层）。
+
+### 4.464.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过，76 条既有警告（deprecated Id::new / TextEdit::vertical_align / 未用 row_click），无新增错误。
+- `cargo test -p gw-desktop --offline`：0 测试（维持现状）。
+- 未在本机执行 release 构建；发布由 GitHub Actions `build.yml` 完成。
+
+### 4.464.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

@@ -166,7 +166,29 @@ pub(crate) fn cmd_overlay(app: &mut NativeApp, ctx: &egui::Context, col: &Colors
             if fade < 1.0 {
                 ctx.request_repaint();
             }
-            let frame_rect = Rect::from_min_size(pos, Vec2::new(width, 62.0 + 40.0 + (n.min(9) as f32) * 34.0 + 8.0));
+            // 预估列表高度（最多展示 9 条；区块标题各占 22px）
+            let mut list_h = 0.0f32;
+            let mut last_s0 = "";
+            let mut shown = 0usize;
+            for it in &items {
+                if it.section != last_s0 {
+                    last_s0 = it.section;
+                    list_h += 22.0;
+                }
+                list_h += 36.0;
+                shown += 1;
+                if shown >= 9 {
+                    break;
+                }
+            }
+            if items.is_empty() {
+                list_h = 46.0;
+            }
+            let pad = 12.0f32;
+            let input_h = 40.0f32;
+            let footer_h = 30.0f32;
+            let frame_h = pad + input_h + 8.0 + list_h + 6.0 + footer_h + pad;
+            let frame_rect = Rect::from_min_size(pos, Vec2::new(width, frame_h));
             let p = ui.painter().clone();
             pt::shadow(&p, frame_rect, 16, [0, 18], 48, Color32::from_rgba_unmultiplied(2, 6, 23, (70.0 * fade) as u8));
             p.rect_filled(frame_rect, CornerRadius::same(16), col.surface);
@@ -174,10 +196,10 @@ pub(crate) fn cmd_overlay(app: &mut NativeApp, ctx: &egui::Context, col: &Colors
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(frame_rect.shrink2(Vec2::new(14.0, 12.0))));
             let cw = width - 28.0;
             // 输入框
-            let (ir, _) = child.allocate_exact_size(Vec2::new(cw, 36.0), Sense::hover());
-            pt::boxed(child.painter(), ir, 10, if col.dark { col.elevated } else { col.canvas }, Stroke::new(1.0, pt::a(col.accent, 0.45)));
-            pt::icon(child.painter(), Rect::from_center_size(Pos2::new(ir.min.x + 18.0, ir.center().y), Vec2::splat(15.0)), Icon::Search, col.muted, 1.5);
-            let te_rect = Rect::from_min_max(Pos2::new(ir.min.x + 34.0, ir.min.y + 4.0), Pos2::new(ir.max.x - 54.0, ir.max.y - 4.0));
+            let (ir, _) = child.allocate_exact_size(Vec2::new(cw, input_h), Sense::hover());
+            pt::boxed(child.painter(), ir, 10, if col.dark { col.elevated } else { col.canvas }, Stroke::new(1.0, pt::a(col.accent, 0.50)));
+            pt::icon(child.painter(), Rect::from_center_size(Pos2::new(ir.min.x + 20.0, ir.center().y), Vec2::splat(16.0)), Icon::Search, col.accent, 1.6);
+            let te_rect = Rect::from_min_max(Pos2::new(ir.min.x + 38.0, ir.min.y + 4.0), Pos2::new(ir.max.x - 12.0, ir.max.y - 4.0));
             let te = child.put(
                 te_rect,
                 egui::TextEdit::singleline(&mut app.cmd_query)
@@ -193,7 +215,6 @@ pub(crate) fn cmd_overlay(app: &mut NativeApp, ctx: &egui::Context, col: &Colors
                 app.cmd_focus = false;
             }
             let changed = te.changed();
-            pt::tr(child.painter(), "Esc 关闭 · ↑↓ 选择 · Enter 执行", ir.max.x - 10.0, ir.center().y, 10.0, false, col.muted);
             if changed {
                 app.cmd_sel = 0;
             }
@@ -207,46 +228,65 @@ pub(crate) fn cmd_overlay(app: &mut NativeApp, ctx: &egui::Context, col: &Colors
             let list_clip = child.clip_rect();
             let mut last_section = "";
             let mut y = ir.max.y + 8.0;
-            let max_y = frame_rect.max.y - 12.0;
+            let footer_y = frame_rect.max.y - 12.0 - footer_h;
+            let max_y = footer_y - 4.0;
             for (i, it) in items.iter().enumerate() {
-                if y + 34.0 > max_y {
+                if y + 36.0 > max_y {
                     break;
                 }
                 if it.section != last_section {
                     last_section = it.section;
                     let gp = child.painter().with_clip_rect(list_clip);
-                    gp.text(Pos2::new(pos.x + 16.0, y + 8.0), Align2::LEFT_CENTER, it.section, pt::bold_font(10.0), col.muted);
-                    y += 16.0;
-                    if y + 34.0 > max_y {
+                    gp.rect_filled(Rect::from_min_size(Pos2::new(pos.x + 16.0, y + 5.0), Vec2::new(2.0, 10.0)), CornerRadius::same(1), pt::a(col.accent, 0.70));
+                    gp.text(Pos2::new(pos.x + 24.0, y + 10.0), Align2::LEFT_CENTER, it.section, pt::bold_font(10.5), col.muted);
+                    y += 22.0;
+                    if y + 36.0 > max_y {
                         break;
                     }
                 }
-                let r = Rect::from_min_size(Pos2::new(pos.x + 14.0, y), Vec2::new(width - 28.0, 32.0));
+                let r = Rect::from_min_size(Pos2::new(pos.x + 12.0, y), Vec2::new(width - 24.0, 34.0));
                 let resp = child.interact(r, egui::Id::new(("rg_cmd_item", i)), Sense::click());
                 let sel = i == app.cmd_sel;
                 if sel || resp.hovered() {
-                    child.painter().rect_filled(r, CornerRadius::same(9), if sel { col.accent_soft(if col.dark { 54 } else { 34 }) } else { col.soft(60) });
+                    let bg = if sel { col.accent_soft(if col.dark { 56 } else { 36 }) } else { col.soft(60) };
+                    child.painter().rect_filled(r, CornerRadius::same(9), bg);
+                    if sel {
+                        child.painter().rect_filled(Rect::from_min_size(Pos2::new(r.min.x + 1.0, r.center().y - 8.0), Vec2::new(3.0, 16.0)), CornerRadius::same(2), col.accent);
+                    }
                 }
                 let fg = if sel { col.accent } else { col.ink };
-                pt::icon(child.painter(), Rect::from_center_size(Pos2::new(r.min.x + 18.0, r.center().y), Vec2::splat(14.0)), it.icon, if sel { fg } else { col.muted }, 1.5);
+                pt::icon(child.painter(), Rect::from_center_size(Pos2::new(r.min.x + 24.0, r.center().y), Vec2::splat(14.0)), it.icon, if sel { fg } else { col.muted }, 1.5);
                 let lf = pt::bold_font(12.5);
-                let show = fit_text(child.painter(), &it.label, r.width() - 150.0, &lf);
-                pt::tl(child.painter(), &show, r.min.x + 34.0, r.center().y, 12.5, sel, fg);
-                pt::tr(child.painter(), &it.hint, r.max.x - 8.0, r.center().y, 10.5, false, col.muted);
+                let show = fit_text(child.painter(), &it.label, r.width() - 190.0, &lf);
+                pt::tl(child.painter(), &show, r.min.x + 40.0, r.center().y, 12.5, sel, fg);
+                pt::tr(child.painter(), &it.hint, r.max.x - 10.0, r.center().y, 10.5, false, col.muted);
                 if resp.hovered() && !sel {
                     app.cmd_sel = i;
                 }
                 if resp.clicked() {
                     exec = Some(i);
                 }
-                y += 34.0;
+                y += 36.0;
             }
             if items.is_empty() {
-                let ert = Rect::from_min_size(Pos2::new(pos.x + 14.0, y), Vec2::new(width - 28.0, 38.0));
-                let _ = ert;
                 child.painter().text(Pos2::new(pos.x + width / 2.0, y + 18.0), Align2::CENTER_CENTER, "没有匹配的视图 / 站点 / 模型 / 操作", pt::ui_font(12.0), col.muted);
             }
-            let _ = (cw, ir);
+            // —— 底部状态栏：Kbd 按键提示 + 结果计数 ——
+            let fpy = footer_y + footer_h * 0.5;
+            let p = child.painter().with_clip_rect(frame_rect);
+            p.hline((pos.x + 14.0)..=(pos.x + width - 14.0), footer_y, Stroke::new(1.0, pt::a(col.border, 0.75)));
+            let mut kx = pos.x + 16.0;
+            for (k, lab) in [("↑↓", "选择"), ("Enter", "执行"), ("Esc", "关闭")] {
+                let kf = FontId::monospace(9.8);
+                let kw = pt::tw(&p, k, &kf) + 10.0;
+                let kr = Rect::from_min_size(Pos2::new(kx, fpy - 8.5), Vec2::new(kw, 17.0));
+                pt::boxed(&p, kr, 5, pt::mix(col.surface, col.ink, if col.dark { 0.08 } else { 0.045 }), Stroke::new(1.0, pt::a(col.border, 0.95)));
+                pt::tmono_l(&p, k, kr.min.x + 5.0, fpy, 9.8, col.muted);
+                pt::tl(&p, lab, kr.max.x + 5.0, fpy, 10.5, false, col.muted);
+                kx = kr.max.x + 5.0 + pt::tw(&p, lab, &pt::ui_font(10.5)) + 14.0;
+            }
+            pt::tr(&p, &format!("{} 项结果", n), pos.x + width - 16.0, fpy, 10.5, false, col.muted);
+            let _ = cw;
         });
     // 重建以取最新列表执行（cmd_query 可能在本帧变化）
     if let Some(i) = exec {

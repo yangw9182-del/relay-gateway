@@ -299,6 +299,8 @@ pub struct NativeApp {
     cmd_query: String,
     cmd_sel: usize,
     cmd_focus: bool,
+    /// v0.2.361：视图切换交叉淡入起始时刻（动画长度 160ms）
+    view_fade: Instant,
     fx_panel: bool,
     mod_panel: bool,
     ov_menu: Option<(String, String)>,
@@ -463,6 +465,7 @@ impl NativeApp {
             cmd_query: String::new(),
             cmd_sel: 0,
             cmd_focus: false,
+            view_fade: now - Duration::from_secs(1),
             fx_panel: false,
             mod_panel: false,
             ov_menu: None,
@@ -1499,6 +1502,7 @@ impl NativeApp {
     fn set_view(&mut self, v: View) {
         if self.view != v {
             self.view = v;
+            self.view_fade = Instant::now();
             if v == View::Overview {
                 self.ov_epoch = self.ov_epoch.wrapping_add(1);
             }
@@ -2156,6 +2160,14 @@ impl eframe::App for NativeApp {
                     .id_salt(("view_scroll", self.view.id()))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        // v0.2.361：视图切换交叉淡入（160ms，ease-out）—— 仅对正文区域做透明度过渡，不影响侧栏/顶栏
+                        let fade_t = (self.view_fade.elapsed().as_secs_f32() / 0.16).clamp(0.0, 1.0);
+                        let fading = fade_t < 1.0;
+                        if fading {
+                            let e = 1.0 - (1.0 - fade_t) * (1.0 - fade_t);
+                            ui.multiply_opacity(0.25 + 0.75 * e);
+                            ui.ctx().request_repaint();
+                        }
                         match self.view {
                             View::Overview => self.view_overview(ui, &col),
                             View::Groups => self.view_groups(ui, &col),
