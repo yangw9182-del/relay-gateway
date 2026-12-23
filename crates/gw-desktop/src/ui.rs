@@ -3255,10 +3255,14 @@ impl NativeApp {
             let mloc = jbool(p, "supports_local_import");
             card(ui, col, |ui| {
                 ui.horizontal(|ui| {
+                    // v0.2.362：标题前 3×12 强调色刻度（与卡片标题/card_title 同一视觉语言）
+                    ui.spacing_mut().item_spacing.x = 7.0;
+                    let (tk, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
+                    ui.painter().rect_filled(tk, CornerRadius::same(1), if on { col.accent } else { pt::a(col.muted, 0.55) });
                     ui.label(RichText::new(&name).size(14.0).strong().color(col.ink));
                     ui.label(
                         RichText::new(format!("{}*", jstr(p, "prefix")))
-                            .size(11.5)
+                            .size(11.2)
                             .color(col.muted)
                             .monospace(),
                     );
@@ -3288,18 +3292,27 @@ impl NativeApp {
                 if !models.is_empty() {
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                        let info = col.info();
                         for m in models.iter().take(8) {
                             if let Some(ms) = m.as_str() {
-                                ui.label(
-                                    RichText::new(format!(" {ms} "))
-                                        .size(10.8)
-                                        .color(col.info())
-                                        .background_color(pt::a(col.info(), 0.10)),
-                                );
+                                egui::Frame::new()
+                                    .fill(pt::a(info, if col.dark { 0.15 } else { 0.085 }))
+                                    .stroke(Stroke::new(1.0, pt::a(info, if col.dark { 0.32 } else { 0.26 })))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(6, 2))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(ms)
+                                                .size(10.6)
+                                                .color(if col.dark { info } else { pt::mix(info, col.ink, 0.30) })
+                                                .monospace(),
+                                        );
+                                    });
                             }
                         }
                         if models.len() > 8 {
-                            ui.label(RichText::new(format!("+{}", models.len() - 8)).size(10.8).color(col.muted));
+                            ui.label(RichText::new(format!("+{}", models.len() - 8)).size(10.6).color(col.muted));
                         }
                     });
                 }
@@ -3337,9 +3350,10 @@ impl NativeApp {
                 });
                 let accts = jarr(p, "accounts");
                 if !accts.is_empty() {
+                    ui.add_space(7.0);
+                    let (lr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                    ui.painter().rect_filled(lr, CornerRadius::ZERO, pt::a(col.border, 0.70));
                     ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(4.0);
                     for (ai, a) in accts.iter().enumerate() {
                         let aid = jstr(a, "id").to_string();
                         let a_on = jbool(a, "enabled");
@@ -3507,17 +3521,38 @@ impl NativeApp {
             let status = jstr(c, "status");
             let connected = status == "connected" || jbool(c, "connected");
             card(ui, col, |ui| {
+                // v0.2.362：左侧字母徽标（连接态用 ok 色，未连接用中性）—— 让客户端列表更有识别度
+                let name = jstr(c, "name");
+                let tile_c = if connected { col.ok() } else { col.muted };
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(jstr(c, "name")).size(14.0).strong().color(col.ink));
-                    ui.label(RichText::new(jstr(c, "protocol")).size(11.5).color(col.muted).monospace());
-                    if connected {
-                        pill(ui, col, status, col.ok());
-                    } else {
-                        pill(ui, col, if status.is_empty() { "disconnected" } else { status }, col.muted);
-                    }
-                    if jbool(c, "installed") {
-                        pill(ui, col, "已安装", col.info());
-                    }
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let (tile, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
+                    pt::boxed(
+                        ui.painter(),
+                        tile,
+                        9,
+                        pt::a(tile_c, if connected { if col.dark { 0.20 } else { 0.14 } } else { if col.dark { 0.10 } else { 0.06 } }),
+                        Stroke::new(1.0, pt::a(tile_c, if connected { 0.42 } else { 0.22 })),
+                    );
+                    let initial = name.chars().next().map(|ch| ch.to_ascii_uppercase().to_string()).unwrap_or_else(|| "?".into());
+                    pt::tl(ui.painter(), &initial, tile.min.x + 10.5, tile.center().y, 15.0, true, tile_c);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 7.0;
+                            ui.label(RichText::new(name).size(14.0).strong().color(col.ink));
+                            ui.label(RichText::new(jstr(c, "protocol")).size(11.2).color(col.muted).monospace());
+                            if connected {
+                                pill(ui, col, if status.is_empty() { "connected" } else { status }, col.ok());
+                            } else {
+                                pill(ui, col, if status.is_empty() { "disconnected" } else { status }, col.muted);
+                            }
+                            if jbool(c, "installed") {
+                                pill(ui, col, "已安装", col.info());
+                            }
+                        });
+                        ui.label(RichText::new(jstr(c, "note")).size(12.0).color(col.muted));
+                    });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if connected {
                             if btn_danger(ui, col, "断开").clicked() {
@@ -3528,8 +3563,7 @@ impl NativeApp {
                         }
                     });
                 });
-                ui.add_space(2.0);
-                ui.label(RichText::new(jstr(c, "note")).size(12.0).color(col.muted));
+                ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     kv(ui, col, "配置", jstr(c, "config_path"));
                     ui.add_space(10.0);
