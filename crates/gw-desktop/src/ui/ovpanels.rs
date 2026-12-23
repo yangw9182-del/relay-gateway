@@ -36,9 +36,10 @@ fn toggle_row(ui: &mut Ui, col: &Colors, w: f32, label: &str, sub: &str, on: boo
         pt::tl(p, sub, rect.min.x + 4.0, rect.min.y + 29.0, 10.5, false, col.muted);
     }
     let sw = Rect::from_min_size(Pos2::new(rect.max.x - 38.0, cy - 9.0), Vec2::new(34.0, 18.0));
-    let bg = if on { Tone::Green.c500() } else { pt::a(col.muted, 0.32) };
+    let t = ui.ctx().animate_bool_with_time(resp.id, on, 0.14).clamp(0.0, 1.0);
+    let bg = pt::mix(pt::a(col.muted, 0.32), Tone::Green.c500(), t);
     p.rect_filled(sw, CornerRadius::same(9), bg);
-    let kx = if on { sw.max.x - 9.0 } else { sw.min.x + 9.0 };
+    let kx = sw.min.x + 9.0 + (sw.max.x - sw.min.x - 18.0) * t;
     p.circle_filled(Pos2::new(kx, sw.center().y), 7.0, Color32::WHITE);
     resp.clicked()
 }
@@ -79,6 +80,12 @@ fn panel_frame(col: &Colors) -> egui::Frame {
         .stroke(Stroke::new(1.0, pt::a(col.border, 1.0)))
         .corner_radius(CornerRadius::same(14))
         .inner_margin(Margin::same(14))
+        .shadow(egui::Shadow {
+            offset: [0, 8],
+            blur: 26,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, if col.dark { 110 } else { 46 }),
+        })
 }
 
 fn fx_panel(app: &mut NativeApp, ctx: &egui::Context, col: &Colors, pos: Pos2, anchor: Option<Rect>) {
@@ -93,8 +100,9 @@ fn fx_panel(app: &mut NativeApp, ctx: &egui::Context, col: &Colors, pos: Pos2, a
                 let w = width;
                 let p = ui.painter().clone();
                 let (hr, _) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::hover());
-                pt::tl(&p, "动效与性能", hr.min.x, hr.min.y + 10.0, 14.0, true, col.ink);
-                pt::tl(&p, "全局开关 · 卡片右上角的动效按钮可逐块微调", hr.min.x, hr.min.y + 27.0, 10.5, false, col.muted);
+                p.rect_filled(Rect::from_min_size(Pos2::new(hr.min.x, hr.min.y + 4.0), Vec2::new(3.0, 12.0)), CornerRadius::same(1), col.accent);
+                pt::tl(&p, "动效与性能", hr.min.x + 10.0, hr.min.y + 10.0, 14.0, true, col.ink);
+                pt::tl(&p, "全局开关 · 卡片右上角的动效按钮可逐块微调", hr.min.x + 10.0, hr.min.y + 27.0, 10.5, false, col.muted);
                 let xr = Rect::from_min_size(Pos2::new(hr.max.x - 20.0, hr.min.y + 2.0), Vec2::splat(20.0));
                 let xresp = ui.interact(xr, egui::Id::new("rg_fx_close"), Sense::click());
                 if xresp.hovered() {
@@ -177,8 +185,9 @@ fn mod_panel(app: &mut NativeApp, ctx: &egui::Context, col: &Colors, pos: Pos2, 
                 let w = width;
                 let p = ui.painter().clone();
                 let (hr, _) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::hover());
-                pt::tl(&p, "模块管理", hr.min.x, hr.min.y + 10.0, 14.0, true, col.ink);
-                pt::tl(&p, "勾选显示内置模板；「＋」可添加同一模板的多个副本", hr.min.x, hr.min.y + 27.0, 10.5, false, col.muted);
+                p.rect_filled(Rect::from_min_size(Pos2::new(hr.min.x, hr.min.y + 4.0), Vec2::new(3.0, 12.0)), CornerRadius::same(1), col.accent);
+                pt::tl(&p, "模块管理", hr.min.x + 10.0, hr.min.y + 10.0, 14.0, true, col.ink);
+                pt::tl(&p, "勾选显示内置模板；「＋」可添加同一模板的多个副本", hr.min.x + 10.0, hr.min.y + 27.0, 10.5, false, col.muted);
                 let xr = Rect::from_min_size(Pos2::new(hr.max.x - 20.0, hr.min.y + 2.0), Vec2::splat(20.0));
                 let xresp = ui.interact(xr, egui::Id::new("rg_mod_close"), Sense::click());
                 if xresp.hovered() {

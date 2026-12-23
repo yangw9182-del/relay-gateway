@@ -61508,6 +61508,29 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen26.png`（`shot.py 9152 screen26.png`，1891×1010），窗口已收回托盘。
 - 本版内容：命令面板动效与细节打磨 —— 弹层位置由 `rg_cmd_pop` 驱动自上而下 10pt 滑入并淡入阴影；底部右侧「N 项结果」改为强调色胶囊（`mix(surface, accent, 深 0.16 / 浅 0.10)` 底、`a(accent, 0.35)` 描边、圆角 8、高 17），与左侧 Kbd 键帽同高对齐。
 
+## 4.482 v0.2.379：总览浮层打磨 — 面板投影、开关缓动与标题色标（视觉重做第二十批）
+
+### 4.482.1 背景
+
+- 总览页的动效面板（`fx_panel`）、模块管理面板（`mod_panel`）与单块「视图模式 / 动效」菜单此前是无投影的纯描边浮层，在卡片背景上层次感不足；`toggle_row` 开关为瞬时跳变，缺少与其它自绘开关一致的过渡；面板标题也没有统一的强调色标识。
+
+### 4.482.2 改动
+
+- `crates/gw-desktop/src/ui/ovpanels.rs`：
+  - `panel_frame`：新增 `[0, 8]`、26 模糊投影（深色 110 / 浅色 46 透明度），与下拉弹层/命令面板阴影语言一致。
+  - `toggle_row`：开关轨道颜色与滑块位置改由 `animate_bool_with_time(resp.id, on, 0.14)` 驱动 —— 轨道由 `muted 0.32` 平滑过渡到绿色，滑块在 34pt 轨道内 140ms 缓动。
+  - `fx_panel` / `mod_panel`：标题前新增 3×12 强调色圆角色标，标题与副标题右移 10pt 对齐。
+
+### 4.482.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.482.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
