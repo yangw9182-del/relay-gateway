@@ -3421,9 +3421,16 @@ impl NativeApp {
                         ui.label(RichText::new(trunc(jstr(g, "name"), 32)).size(12.5).color(col.ink)).on_hover_text(jstr(g, "name"));
                         ui.label(RichText::new(trunc(jstr(g, "path"), 28)).size(12.0).color(col.muted));
                         ui.label(RichText::new(format!("{}", jint(g, "accounts"))).size(12.2).color(col.ink));
-                        ui.label(RichText::new(format!("{}/{}", jint(g, "alive"), jint(g, "cooled"))).size(12.2).color(col.ok()));
-                        ui.label(RichText::new(format!("{}", jint(g, "models"))).size(12.2).color(col.ink));
-                        ui.label(RichText::new(format!("{} / {}", jint(g, "ok"), jint(g, "fail"))).size(12.0).color(col.muted));
+                        let g_alive = jint(g, "alive");
+                        let g_cooled = jint(g, "cooled");
+                        let g_color = if g_alive > 0 { col.ok() } else if g_cooled > 0 { col.warn() } else { col.muted };
+                        ui.label(RichText::new(format!("{}/{}", g_alive, g_cooled)).size(12.2).color(g_color));
+                        let g_models = jint(g, "models");
+                        ui.label(RichText::new(format!("{}", g_models)).size(12.2).color(if g_models > 0 { col.ink } else { col.muted }));
+                        let g_ok = jint(g, "ok");
+                        let g_fail = jint(g, "fail");
+                        let g_sf_color = if g_fail == 0 && g_ok > 0 { col.ok() } else if g_ok == 0 && g_fail > 0 { col.bad() } else { col.muted };
+                        ui.label(RichText::new(format!("{} / {}", g_ok, g_fail)).size(12.0).color(g_sf_color));
                         if on {
                             pill(ui, col, "启用", col.ok());
                         } else {

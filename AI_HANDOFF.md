@@ -61622,6 +61622,32 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen30.png`（`shot.py 16788 screen30.png`，1891×1010），窗口已收回托盘。
 - 本版内容：接入站点加载胶囊 —— `view_groups` 顶部工具条中残留的最后一个默认 `ui.spinner()` 替换为统一 `loading_pill()`（淡底圆角胶囊 + 脉冲圆点 + 「加载中…」文字），与全站列表页加载态一致。
 
+## 4.486 v0.2.383：可用模型页 KPI 概览条（视觉重做第二十四批）
+
+### 4.486.1 背景
+
+- 调用历史（v0.2.370）、签到中心、代理池、生态账本、监控与流水都有顶部 KPI 卡带；可用模型页（`view_models`）此前只有一行搜索框 + 「共 N 个模型键」文字，缺少一眼可见的模型规模、别名与暴露状态汇总。
+
+### 4.486.2 改动
+
+- `crates/gw-desktop/src/ui.rs` `view_models`：
+  - 页头之后新增 4 列 KPI 概览条（复用统一 `kpi()` 卡片样式），对当前缓存的模型列表做一次遍历汇总：
+    - 模型键（强调色）：模型总数 `group_num(total_models)`，副标「存活覆盖 N 个」；
+    - 拼写别名（墨色）：拼写合计 `group_num(spell_sum)`，副标「平均 x.x 个 / 模型」；
+    - 存活账号（成功色）：存活账号合计 `group_num(alive_sum)`，副标「免费模型 N」；
+    - 已暴露（信息色）：已暴露模型数 `group_num(exposed_n)`，副标「存在未鉴权暴露，请检查 / 无敏感暴露」。
+  - 概览条与下方工具条（搜索框 + 模型键计数）之间留 6pt 间距。
+
+### 4.486.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.486.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
