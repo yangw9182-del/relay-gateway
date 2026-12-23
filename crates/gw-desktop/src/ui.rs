@@ -2577,6 +2577,23 @@ fn fmt_money(v: f64) -> String {
     format!("{}{}.{:02}", if neg { "-" } else { "" }, group_num(whole), frac)
 }
 
+/// v0.2.367：右对齐长文本截断（超出 maxw 用省略号）。
+fn fit_right(p: &egui::Painter, s: &str, font: &FontId, maxw: f32) -> String {
+    if pt::tw(p, s, font) <= maxw {
+        return s.to_string();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let mut n = chars.len();
+    while n > 2 {
+        n -= 1;
+        let cand: String = chars[..n].iter().collect::<String>() + "…";
+        if pt::tw(p, &cand, font) <= maxw {
+            return cand;
+        }
+    }
+    "…".into()
+}
+
 fn kv(ui: &mut Ui, col: &Colors, k: &str, v: &str) {
     ui.label(RichText::new(k).size(11.8).color(col.muted));
     ui.label(RichText::new(v).size(12.5).color(col.ink));
@@ -4708,19 +4725,30 @@ impl NativeApp {
                         }
                     }
                 });
-                ui.add_space(4.0);
-                egui::Grid::new("set_sys").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                    kv(ui, col, "当前配置", &self.config_path.display().to_string());
-                    ui.end_row();
-                    kv(ui, col, "内核地址", &self.base_url);
-                    ui.end_row();
-                    kv(ui, col, "入口密钥", if self.entry_key.is_empty() { "未设置（不校验）" } else { "已设置（Bearer）" });
-                    ui.end_row();
-                    kv(ui, col, "版本", self.version);
-                    ui.end_row();
-                    kv(ui, col, "隐私伪装统计", &format!("已处理 {} 次 · {} 项", jint(stats.get("masking").unwrap_or(&Value::Null), "masked_requests"), jint(stats.get("masking").unwrap_or(&Value::Null), "masked_items")));
-                    ui.end_row();
-                });
+                ui.add_space(6.0);
+                let (hr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                ui.painter().rect_filled(hr, CornerRadius::ZERO, pt::a(col.border, 0.60));
+                ui.add_space(6.0);
+                // v0.2.367：信息区统一为「键左值右」的规格行（键 11.8 弱文本，值 12.2 右侧墨色等宽/常规），行间 0.45 alpha 发丝线。
+                let rows: [(&str, String, bool); 5] = [
+                    ("当前配置", self.config_path.display().to_string(), false),
+                    ("内核地址", self.base_url.clone(), true),
+                    ("入口密钥", if self.entry_key.is_empty() { "未设置（不校验）".into() } else { "已设置（Bearer）".into() }, false),
+                    ("版本", self.version.to_string(), true),
+                    ("隐私伪装统计", format!("已处理 {} 次 · {} 项", jint(stats.get("masking").unwrap_or(&Value::Null), "masked_requests"), jint(stats.get("masking").unwrap_or(&Value::Null), "masked_items")), false),
+                ];
+                for (i, (k, v, mono)) in rows.iter().enumerate() {
+                    let (rr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
+                    let p = ui.painter().clone();
+                    let cy = rr.center().y;
+                    p.text(Pos2::new(rr.min.x + 1.0, cy), Align2::LEFT_CENTER, *k, pt::ui_font(11.8), col.muted);
+                    let vf = if *mono { pt::mono_font(11.8) } else { pt::ui_font(12.2) };
+                    let show = fit_right(&p, v, &vf, rr.width() * 0.66);
+                    p.text(Pos2::new(rr.max.x - 1.0, cy), Align2::RIGHT_CENTER, &show, vf, col.ink);
+                    if i + 1 < rows.len() {
+                        p.hline(egui::Rangef::new(rr.min.x + 1.0, rr.max.x - 1.0), rr.max.y - 0.5, Stroke::new(1.0, pt::a(col.border, 0.45)));
+                    }
+                }
             });
         });
         ui.add_space(10.0);
