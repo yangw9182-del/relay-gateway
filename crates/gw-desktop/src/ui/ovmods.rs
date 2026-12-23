@@ -439,11 +439,11 @@ fn traffic(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         if active {
-            pt::boxed(p, mr, 6, pt::a(pt::sky500(), if dark { 0.24 } else { 0.13 }), Stroke::new(1.0, pt::a(pt::sky400(), 0.55)));
+            pt::boxed(p, mr, 6, col.accent_soft(if dark { 52 } else { 34 }), Stroke::new(1.0, pt::a(col.accent, 0.55)));
         } else if resp.hovered() {
             pt::boxed(p, mr, 6, col.soft(60), Stroke::NONE);
         }
-        p.text(mr.center(), Align2::CENTER_CENTER, *label, f, if active { if dark { pt::sky400() } else { pt::sky700() } } else { col.muted });
+        p.text(mr.center(), Align2::CENTER_CENTER, *label, f, if active { col.accent } else { col.muted });
         if resp.clicked() {
             if let Some(inst) = app.dash.inst.iter_mut().find(|i| i.key == key) {
                 inst.mode = mid.to_string();
@@ -586,9 +586,9 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         if active {
-            pt::boxed(p, mr, 6, pt::a(pt::sky500(), if dark { 0.24 } else { 0.13 }), Stroke::new(1.0, pt::a(pt::sky400(), 0.55)));
+            pt::boxed(p, mr, 6, col.accent_soft(if dark { 52 } else { 34 }), Stroke::new(1.0, pt::a(col.accent, 0.55)));
         }
-        p.text(mr.center(), Align2::CENTER_CENTER, *label, f, if active { if dark { pt::sky400() } else { pt::sky700() } } else { col.muted });
+        p.text(mr.center(), Align2::CENTER_CENTER, *label, f, if active { col.accent } else { col.muted });
         if resp.clicked() {
             if let Some(inst) = app.dash.inst.iter_mut().find(|i| i.key == key) {
                 inst.mode = mid.to_string();
@@ -668,7 +668,7 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 if resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
-                p.text(Pos2::new(lr.max.x, cy0), Align2::RIGHT_CENTER, "管理出口 →", lrf, if resp.hovered() { col.ink } else { pt::sky600() });
+                p.text(Pos2::new(lr.max.x, cy0), Align2::RIGHT_CENTER, "管理出口 →", lrf, if resp.hovered() { col.ink } else { col.accent });
                 if resp.clicked() {
                     out.go_view = Some(View::Pool);
                 }
@@ -755,7 +755,7 @@ fn connect(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut
         if hov {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        let fill = if hov { col.hover() } else { if dark { col.elevated } else { Color32::from_rgb(248, 250, 252) } };
+        let fill = if hov { col.hover() } else { if dark { col.elevated } else { col.surface } };
         pt::boxed(p, *br, 8, fill, Stroke::new(1.0, if hov { pt::a(col.accent, 0.5) } else { pt::a(col.border, 0.9) }));
         p.text(br.center(), Align2::CENTER_CENTER, *label, pt::bold_font(11.5), if hov { col.ink } else { col.muted });
         if resp.clicked() {
@@ -811,11 +811,11 @@ fn ops(app: &mut NativeApp, ui: &mut Ui, col: &Colors, out: &mut OvOut, r: Rect,
         let fill = if *hot {
             pt::a(Tone::Rose.c500(), if dark { 0.24 } else { 0.12 })
         } else if hov {
-            if dark { col.hover() } else { Color32::from_rgb(241, 245, 249) }
+            col.hover()
         } else if dark {
             col.elevated
         } else {
-            Color32::from_rgb(249, 250, 252)
+            col.surface
         };
         pt::boxed(p, br, 9, fill, Stroke::new(1.0, if *hot { pt::a(Tone::Rose.c500(), 0.5) } else if hov { pt::a(col.accent, 0.4) } else { pt::a(col.border, 0.85) }));
         let ic = if *hot { Tone::Rose.c600() } else { if dark { tone.c500() } else { tone.c600() } };

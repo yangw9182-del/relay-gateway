@@ -1551,7 +1551,7 @@ impl NativeApp {
         let pill_h = 22.0;
         let pill_w = 10.0 + 6.0 + 6.0 + ep_w + 6.0 + 12.0 + 10.0;
         let pill = Rect::from_min_size(Pos2::new(pill_x, cy - pill_h / 2.0), Vec2::new(pill_w, pill_h));
-        let pill_fill = if dark { col.elevated } else { Color32::from_rgb(248, 250, 252) };
+        let pill_fill = if dark { col.elevated } else { col.surface };
         pt::boxed(&p, pill, 11, pill_fill, Stroke::new(1.0, pt::a(col.border, 0.85)));
         let r = ui.interact(pill, egui::Id::new("rg_top_endpoint"), Sense::click());
         if r.hovered() {
@@ -1689,9 +1689,9 @@ impl NativeApp {
         // 搜索框
         let sw = 224.0;
         let sr = Rect::from_min_size(Pos2::new(x - sw, cy - 14.5), Vec2::new(sw, 29.0));
-        let search_fill = if dark { col.elevated } else { Color32::from_rgb(250, 252, 253) };
+        let search_fill = if dark { col.elevated } else { col.surface };
         let focused = ui.ctx().memory(|m| m.has_focus(self.top_search_id));
-        let search_stroke = if focused { pt::a(pt::sky400(), 0.8) } else { pt::a(col.border, 0.85) };
+        let search_stroke = if focused { pt::a(col.accent, 0.75) } else { pt::a(col.border, 0.85) };
         pt::boxed(&p, sr, 10, search_fill, Stroke::new(1.0, search_stroke));
         pt::icon(&p, Rect::from_center_size(Pos2::new(sr.min.x + 15.0, cy), Vec2::splat(13.0)), Icon::Search, col.muted, 1.4);
         let kbd = "Ctrl+K";
@@ -2211,7 +2211,13 @@ fn page_header(ui: &mut Ui, col: &Colors, title: &str, subtitle: &str) {
     p.rect_filled(tick, CornerRadius::same(3), col.accent);
     pt::tl(&p, title, rect.min.x + 18.0, rect.min.y + 14.0, 21.0, true, col.ink);
     pt::tl(&p, subtitle, rect.min.x + 18.0, rect.min.y + 38.0, 12.0, false, col.muted);
-    ui.add_space(8.0);
+    // v0.2.357：标题区底部细分割线，让页头与内容区层次更清晰
+    p.hline(
+        rect.min.x..=rect.max.x,
+        rect.max.y - 0.5,
+        Stroke::new(1.0, pt::a(col.border, 0.75)),
+    );
+    ui.add_space(10.0);
 }
 
 fn card<R>(ui: &mut Ui, col: &Colors, add: impl FnOnce(&mut Ui) -> R) -> R {
@@ -2264,132 +2270,215 @@ fn kpi(ui: &mut Ui, col: &Colors, label: &str, value: &str, sub: &str, tint: Col
 fn pill(ui: &mut Ui, col: &Colors, text: &str, fg: Color32) {
     let _ = col;
     egui::Frame::new()
-        .fill(Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 30))
-        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 64)))
-        .corner_radius(CornerRadius::same(10))
+        .fill(Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 24))
+        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 54)))
+        .corner_radius(CornerRadius::same(9))
         .inner_margin(Margin::symmetric(8, 2))
         .show(ui, |ui| {
             ui.label(RichText::new(text).size(11.2).color(fg));
         });
 }
 
-/// 主操作按钮（强调色实底）
-fn btn_primary(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
-    let fg = pt::primary_fg(col);
-    ui.add(
-        egui::Button::new(RichText::new(text).size(12.8).strong().color(fg))
-            .fill(col.accent)
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(8)),
-    )
-}
-
-/// 次级操作按钮（强调色浅底）
-fn btn_soft(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(RichText::new(text).size(12.6).color(col.accent))
-            .fill(col.accent_soft(if col.dark { 34 } else { 24 }))
-            .stroke(Stroke::new(1.0, col.accent_soft(90)))
-            .corner_radius(CornerRadius::same(8)),
-    )
-}
-
-/// 小号次级按钮（表格行/工具条：浅强调底 + 紧凑内边距）
-fn btn_small(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
+/// 内部：给一次按钮绘制注入 inactive / hovered / active 三态外观。
+/// v0.2.357：旧版直接给 `egui::Button` 设 `fill/stroke` 会覆盖全部状态，悬停毫无反馈；
+/// 这里改为在局部 `Ui` 作用域里改写 `visuals.widgets`，由 egui 0.38 的默认 ButtonStyle
+/// 按交互状态读取，从而获得真实的 hover / pressed 过渡（不改变布局尺寸）。
+fn btn_shell<R>(
+    ui: &mut Ui,
+    pad: Vec2,
+    cr: u8,
+    st: [(Color32, Stroke); 3],
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
     ui.scope(|ui| {
-        ui.spacing_mut().button_padding = egui::vec2(9.0, 4.0);
-        ui.add(
-            egui::Button::new(RichText::new(text).size(12.0).color(col.accent))
-                .fill(col.accent_soft(if col.dark { 34 } else { 24 }))
-                .stroke(Stroke::new(1.0, col.accent_soft(90)))
-                .corner_radius(CornerRadius::same(7)),
-        )
+        ui.spacing_mut().button_padding = pad;
+        {
+            let v = ui.visuals_mut();
+            let (c0, s0) = st[0];
+            v.widgets.inactive.bg_fill = c0;
+            v.widgets.inactive.weak_bg_fill = c0;
+            v.widgets.inactive.bg_stroke = s0;
+            let (c1, s1) = st[1];
+            v.widgets.hovered.bg_fill = c1;
+            v.widgets.hovered.weak_bg_fill = c1;
+            v.widgets.hovered.bg_stroke = s1;
+            let (c2, s2) = st[2];
+            v.widgets.active.bg_fill = c2;
+            v.widgets.active.weak_bg_fill = c2;
+            v.widgets.active.bg_stroke = s2;
+        }
+        ui.scope(|ui| {
+            // corner_radius 由 Button 自身设置；这里仅统一交互态圆角兜底
+            let v = ui.visuals_mut();
+            v.widgets.inactive.corner_radius = CornerRadius::same(cr);
+            v.widgets.hovered.corner_radius = CornerRadius::same(cr);
+            v.widgets.active.corner_radius = CornerRadius::same(cr);
+            add(ui)
+        })
+        .inner
     })
     .inner
+}
+
+/// 主操作按钮（强调色实底 + 悬停加深）
+fn btn_primary(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
+    let fg = pt::primary_fg(col);
+    let base = col.accent;
+    let hov = pt::mix(col.accent, col.ink, if col.dark { 0.12 } else { 0.14 });
+    let act = pt::mix(col.accent, col.ink, if col.dark { 0.22 } else { 0.24 });
+    btn_shell(ui, egui::vec2(12.0, 6.0), 8, [(base, Stroke::NONE), (hov, Stroke::NONE), (act, Stroke::NONE)], |ui| {
+        ui.add(
+            egui::Button::new(RichText::new(text).size(12.8).strong().color(fg))
+                .corner_radius(CornerRadius::same(8)),
+        )
+    })
+}
+
+/// 次级操作按钮（强调色浅底 + 悬停加浓）
+fn btn_soft(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
+    let a = col.accent;
+    btn_shell(
+        ui,
+        egui::vec2(12.0, 6.0),
+        8,
+        [
+            (col.accent_soft(if col.dark { 34 } else { 24 }), Stroke::new(1.0, col.accent_soft(90))),
+            (col.accent_soft(if col.dark { 62 } else { 46 }), Stroke::new(1.0, pt::a(a, 0.55))),
+            (col.accent_soft(if col.dark { 86 } else { 66 }), Stroke::new(1.0, pt::a(a, 0.70))),
+        ],
+        |ui| {
+            ui.add(
+                egui::Button::new(RichText::new(text).size(12.6).color(a))
+                    .corner_radius(CornerRadius::same(8)),
+            )
+        },
+    )
+}
+
+/// 小号次级按钮（表格行/工具条：浅强调底 + 紧凑内边距 + 悬停反馈）
+fn btn_small(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
+    let a = col.accent;
+    btn_shell(
+        ui,
+        egui::vec2(9.0, 4.0),
+        7,
+        [
+            (col.accent_soft(if col.dark { 34 } else { 24 }), Stroke::new(1.0, col.accent_soft(90))),
+            (col.accent_soft(if col.dark { 60 } else { 44 }), Stroke::new(1.0, pt::a(a, 0.50))),
+            (col.accent_soft(if col.dark { 84 } else { 64 }), Stroke::new(1.0, pt::a(a, 0.68))),
+        ],
+        |ui| {
+            ui.add(
+                egui::Button::new(RichText::new(text).size(12.0).color(a))
+                    .corner_radius(CornerRadius::same(7)),
+            )
+        },
+    )
 }
 
 /// 小号次级按钮（带禁用态：禁用时中性底 + 淡字，且不可点击）
 fn btn_small_enabled(ui: &mut Ui, col: &Colors, enabled: bool, text: &str) -> bool {
-    let clicked = ui
-        .scope(|ui| {
-            ui.spacing_mut().button_padding = egui::vec2(9.0, 4.0);
-            let (fill, stroke, fg) = if enabled {
-                (
-                    col.accent_soft(if col.dark { 34 } else { 24 }),
-                    Stroke::new(1.0, col.accent_soft(90)),
-                    col.accent,
+    let clicked = if enabled {
+        btn_small(ui, col, text).clicked()
+    } else {
+        btn_shell(
+            ui,
+            egui::vec2(9.0, 4.0),
+            7,
+            [(
+                pt::mix(col.surface, col.ink, if col.dark { 0.03 } else { 0.02 }),
+                Stroke::new(1.0, col.border),
+            ); 3],
+            |ui| {
+                ui.add(
+                    egui::Button::new(RichText::new(text).size(12.0).color(pt::a(col.muted, 0.55)))
+                        .corner_radius(CornerRadius::same(7)),
                 )
-            } else {
-                (
-                    pt::mix(col.surface, col.ink, if col.dark { 0.03 } else { 0.02 }),
-                    Stroke::new(1.0, col.border),
-                    pt::a(col.muted, 0.55),
-                )
-            };
-            ui.add(
-                egui::Button::new(RichText::new(text).size(12.0).color(fg))
-                    .fill(fill)
-                    .stroke(stroke)
-                    .corner_radius(CornerRadius::same(7)),
-            )
-            .clicked()
-        })
-        .inner;
+            },
+        )
+        .clicked()
+    };
     enabled && clicked
 }
 
-/// 主操作按钮（带禁用态）
+/// 主操作按钮（带禁用态 + 悬停反馈）
 fn btn_primary_enabled(ui: &mut Ui, col: &Colors, enabled: bool, text: &str) -> bool {
-    let clicked = ui
-        .scope(|ui| {
-            ui.spacing_mut().button_padding = egui::vec2(11.0, 5.0);
-            let (fill, fg) = if enabled {
-                (col.accent, pt::primary_fg(col))
-            } else {
-                (
-                    pt::mix(col.surface, col.ink, if col.dark { 0.07 } else { 0.05 }),
-                    pt::a(col.muted, 0.6),
+    if enabled {
+        let resp = btn_shell(
+            ui,
+            egui::vec2(11.0, 5.0),
+            8,
+            [
+                (col.accent, Stroke::NONE),
+                (pt::mix(col.accent, col.ink, if col.dark { 0.12 } else { 0.14 }), Stroke::NONE),
+                (pt::mix(col.accent, col.ink, if col.dark { 0.22 } else { 0.24 }), Stroke::NONE),
+            ],
+            |ui| {
+                ui.add(
+                    egui::Button::new(RichText::new(text).size(12.4).strong().color(pt::primary_fg(col)))
+                        .corner_radius(CornerRadius::same(8)),
                 )
-            };
+            },
+        );
+        return resp.clicked();
+    }
+    btn_shell(
+        ui,
+        egui::vec2(11.0, 5.0),
+        8,
+        [(
+            pt::mix(col.surface, col.ink, if col.dark { 0.07 } else { 0.05 }),
+            Stroke::NONE,
+        ); 3],
+        |ui| {
             ui.add(
-                egui::Button::new(RichText::new(text).size(12.4).strong().color(fg))
-                    .fill(fill)
-                    .stroke(Stroke::NONE)
+                egui::Button::new(RichText::new(text).size(12.4).strong().color(pt::a(col.muted, 0.6)))
                     .corner_radius(CornerRadius::same(8)),
             )
-            .clicked()
-        })
-        .inner;
-    enabled && clicked
+        },
+    );
+    false
 }
 
 /// 中性小按钮（取消 / 关闭选项 / 次要动作）
 fn btn_ghost(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
-    ui.scope(|ui| {
-        ui.spacing_mut().button_padding = egui::vec2(9.0, 4.0);
-        ui.add(
-            egui::Button::new(RichText::new(text).size(12.0).color(col.ink))
-                .fill(pt::mix(col.surface, col.ink, if col.dark { 0.05 } else { 0.03 }))
-                .stroke(Stroke::new(1.0, col.border))
-                .corner_radius(CornerRadius::same(7)),
-        )
-    })
-    .inner
+    btn_shell(
+        ui,
+        egui::vec2(9.0, 4.0),
+        7,
+        [
+            (pt::mix(col.surface, col.ink, if col.dark { 0.05 } else { 0.03 }), Stroke::new(1.0, col.border)),
+            (pt::mix(col.surface, col.ink, if col.dark { 0.11 } else { 0.065 }), Stroke::new(1.0, pt::a(col.accent, 0.45))),
+            (pt::mix(col.surface, col.ink, if col.dark { 0.16 } else { 0.10 }), Stroke::new(1.0, pt::a(col.accent, 0.60))),
+        ],
+        |ui| {
+            ui.add(
+                egui::Button::new(RichText::new(text).size(12.0).color(col.ink))
+                    .corner_radius(CornerRadius::same(7)),
+            )
+        },
+    )
 }
 
 /// 危险操作小按钮（删除 / 卸载 / 断开 / 清空）
 fn btn_danger(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
-    ui.scope(|ui| {
-        ui.spacing_mut().button_padding = egui::vec2(9.0, 4.0);
-        let bad = col.bad();
-        ui.add(
-            egui::Button::new(RichText::new(text).size(12.0).color(bad))
-                .fill(pt::a(bad, if col.dark { 0.11 } else { 0.08 }))
-                .stroke(Stroke::new(1.0, pt::a(bad, 0.36)))
-                .corner_radius(CornerRadius::same(7)),
-        )
-    })
-    .inner
+    let bad = col.bad();
+    btn_shell(
+        ui,
+        egui::vec2(9.0, 4.0),
+        7,
+        [
+            (pt::a(bad, if col.dark { 0.11 } else { 0.08 }), Stroke::new(1.0, pt::a(bad, 0.36))),
+            (pt::a(bad, if col.dark { 0.20 } else { 0.14 }), Stroke::new(1.0, pt::a(bad, 0.58))),
+            (pt::a(bad, if col.dark { 0.28 } else { 0.21 }), Stroke::new(1.0, pt::a(bad, 0.72))),
+        ],
+        |ui| {
+            ui.add(
+                egui::Button::new(RichText::new(text).size(12.0).color(bad))
+                    .corner_radius(CornerRadius::same(7)),
+            )
+        },
+    )
 }
 
 /// 筛选胶囊（单选切换）
@@ -2403,11 +2492,24 @@ fn chip(ui: &mut Ui, col: &Colors, selected: bool, text: &str) -> bool {
             col.muted,
         )
     };
-    ui.add(
-        egui::Button::new(RichText::new(text).size(12.0).color(fg))
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(CornerRadius::same(14)),
+    let hov_fill = if selected {
+        col.accent_soft(if col.dark { 62 } else { 44 })
+    } else {
+        col.hover()
+    };
+    let hov_stroke = if selected { Stroke::new(1.0, pt::a(col.accent, 0.85)) } else { Stroke::new(1.0, pt::a(col.accent, 0.45)) };
+    let act_fill = if selected { col.accent_soft(if col.dark { 84 } else { 62 }) } else { pt::mix(col.surface, col.ink, if col.dark { 0.12 } else { 0.08 }) };
+    btn_shell(
+        ui,
+        egui::vec2(10.0, 4.0),
+        14,
+        [(fill, stroke), (hov_fill, hov_stroke), (act_fill, hov_stroke)],
+        |ui| {
+            ui.add(
+                egui::Button::new(RichText::new(text).size(12.0).color(fg))
+                    .corner_radius(CornerRadius::same(14)),
+            )
+        },
     )
     .clicked()
 }
@@ -2432,10 +2534,12 @@ fn toggle_r(ui: &mut Ui, col: &Colors, on: &mut bool, label: &str) -> (bool, egu
     let p = ui.painter();
     let track = Rect::from_min_size(Pos2::new(rect.min.x, rect.center().y - 10.0), Vec2::new(38.0, 20.0));
     let off = pt::mix(col.surface, col.ink, if col.dark { 0.24 } else { 0.17 });
-    let base = if *on { col.accent } else { off };
+    // v0.2.357：开关滑块与轨道底色做 120ms 缓动，交互更跟手
+    let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.12);
+    let base = pt::mix(off, col.accent, t);
     let fill = if resp.hovered() { pt::mix(base, col.accent, if *on { 0.22 } else { 0.30 }) } else { base };
     p.rect_filled(track, CornerRadius::same(10), fill);
-    let cx = if *on { track.max.x - 10.0 } else { track.min.x + 10.0 };
+    let cx = track.min.x + 10.0 + (38.0 - 20.0) * t;
     let c = Pos2::new(cx, track.center().y);
     p.circle_filled(c + Vec2::new(0.0, 1.0), 7.5, Color32::from_rgba_unmultiplied(0, 0, 0, 30));
     p.circle_filled(c, 7.0, Color32::WHITE);
@@ -2480,6 +2584,7 @@ fn empty_hint(ui: &mut Ui, col: &Colors, loading: bool, text: &str) {
     ui.add_space(8.0);
     egui::Frame::new()
         .fill(pt::mix(col.surface, col.ink, if col.dark { 0.035 } else { 0.02 }))
+        .stroke(Stroke::new(1.0, pt::a(col.border, 0.85)))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(16, 22))
         .show(ui, |ui| {

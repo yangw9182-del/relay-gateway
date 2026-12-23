@@ -523,7 +523,7 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
                     resp.request_focus();
                     app.rename_focus = false;
                 }
-                p.rect(er, CornerRadius::same(6), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(pt::sky400(), 0.7)), StrokeKind::Inside);
+                p.rect(er, CornerRadius::same(6), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, 0.65)), StrokeKind::Inside);
                 let esc = ctx.input(|k| k.key_pressed(egui::Key::Escape));
                 if esc {
                     app.rename_key = None;
@@ -582,7 +582,7 @@ pub(super) fn overview(app: &mut NativeApp, ui: &mut Ui, col: &Colors) {
                 }
                 let is_open = matches!(&app.ov_menu, Some((k, kind)) if k == &key && ((*tag == "mode" && kind == "mode") || (*tag == "fx" && kind == "fx")));
                 if is_open {
-                    p.rect_filled(br, CornerRadius::same(7), pt::a(pt::sky500(), if dark { 0.24 } else { 0.13 }));
+                    p.rect_filled(br, CornerRadius::same(7), col.accent_soft(if dark { 52 } else { 34 }));
                 }
                 let ic_col = if resp.hovered() || is_open { if *tag == "close" && resp.hovered() { Tone::Rose.c600() } else { col.ink } } else { col.muted };
                 pt::icon(&p, Rect::from_center_size(br.center(), Vec2::splat(13.0)), *icon, ic_col, 1.4);
@@ -856,11 +856,11 @@ fn draw_card_fx(ctx: &egui::Context, _ui: &mut Ui, p: &Painter, r: Rect, col: &C
                     let fade = 1.0 - k as f32 / segs as f32;
                     let a = fade * fade * (if dark { 0.95 } else { 0.85 });
                     let pts: Vec<Pos2> = (0..=6).map(|j| at(t0 + (t1 - t0) * j as f32 / 6.0)).collect();
-                    clip.add(egui::Shape::line(pts, Stroke::new(2.2, pt::a(pt::sky400(), a))));
+                    clip.add(egui::Shape::line(pts, Stroke::new(2.2, pt::a(col.accent, a))));
                 }
                 let hp = at(head);
                 clip.circle_filled(hp, 3.2, pt::a(Color32::WHITE, 0.9));
-                clip.circle_filled(hp, 6.0, pt::a(pt::sky400(), 0.35));
+                clip.circle_filled(hp, 6.0, pt::a(col.accent, 0.32));
             }
             if inst.fx_on(motion, "shimmer") && el < 0.9 {
                 let k = (el / 0.9).clamp(0.0, 1.0);

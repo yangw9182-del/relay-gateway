@@ -175,7 +175,7 @@ pub(crate) fn cmd_overlay(app: &mut NativeApp, ctx: &egui::Context, col: &Colors
             let cw = width - 28.0;
             // 输入框
             let (ir, _) = child.allocate_exact_size(Vec2::new(cw, 36.0), Sense::hover());
-            pt::boxed(child.painter(), ir, 10, if col.dark { col.elevated } else { Color32::from_rgb(246, 247, 250) }, Stroke::new(1.0, pt::a(pt::sky400(), 0.5)));
+            pt::boxed(child.painter(), ir, 10, if col.dark { col.elevated } else { col.canvas }, Stroke::new(1.0, pt::a(col.accent, 0.45)));
             pt::icon(child.painter(), Rect::from_center_size(Pos2::new(ir.min.x + 18.0, ir.center().y), Vec2::splat(15.0)), Icon::Search, col.muted, 1.5);
             let te_rect = Rect::from_min_max(Pos2::new(ir.min.x + 34.0, ir.min.y + 4.0), Pos2::new(ir.max.x - 54.0, ir.max.y - 4.0));
             let te = child.put(
@@ -225,9 +225,9 @@ pub(crate) fn cmd_overlay(app: &mut NativeApp, ctx: &egui::Context, col: &Colors
                 let resp = child.interact(r, egui::Id::new(("rg_cmd_item", i)), Sense::click());
                 let sel = i == app.cmd_sel;
                 if sel || resp.hovered() {
-                    child.painter().rect_filled(r, CornerRadius::same(9), if sel { pt::a(pt::sky500(), if col.dark { 0.26 } else { 0.13 }) } else { col.soft(60) });
+                    child.painter().rect_filled(r, CornerRadius::same(9), if sel { col.accent_soft(if col.dark { 54 } else { 34 }) } else { col.soft(60) });
                 }
-                let fg = if sel { if col.dark { pt::sky400() } else { pt::sky700() } } else { col.ink };
+                let fg = if sel { col.accent } else { col.ink };
                 pt::icon(child.painter(), Rect::from_center_size(Pos2::new(r.min.x + 18.0, r.center().y), Vec2::splat(14.0)), it.icon, if sel { fg } else { col.muted }, 1.5);
                 let lf = pt::bold_font(12.5);
                 let show = fit_text(child.painter(), &it.label, r.width() - 150.0, &lf);

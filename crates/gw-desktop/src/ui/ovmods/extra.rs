@@ -39,11 +39,11 @@ pub(super) fn head(
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         if active {
-            pt::boxed(p, mr, 6, pt::a(pt::sky500(), if dark { 0.24 } else { 0.13 }), Stroke::new(1.0, pt::a(pt::sky400(), 0.55)));
+            pt::boxed(p, mr, 6, col.accent_soft(if dark { 52 } else { 34 }), Stroke::new(1.0, pt::a(col.accent, 0.55)));
         } else if resp.hovered() {
             pt::boxed(p, mr, 6, col.soft(60), Stroke::NONE);
         }
-        p.text(mr.center(), Align2::CENTER_CENTER, label, f, if active { if dark { pt::sky400() } else { pt::sky700() } } else { col.muted });
+        p.text(mr.center(), Align2::CENTER_CENTER, label, f, if active { col.accent } else { col.muted });
         if resp.clicked() {
             if let Some(inst) = app.dash.inst.iter_mut().find(|i| i.key == key) {
                 inst.mode = m.to_string();
@@ -69,7 +69,7 @@ fn link(ui: &mut Ui, col: &Colors, p: &Painter, r: Rect, id: egui::Id, label: &s
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    p.text(lr.center(), Align2::CENTER_CENTER, label, f, if resp.hovered() { col.ink } else { pt::sky600() });
+    p.text(lr.center(), Align2::CENTER_CENTER, label, f, if resp.hovered() { col.ink } else { col.accent });
     resp.clicked()
 }
 

@@ -216,8 +216,8 @@ impl Grads {
                 })
             }
         });
-        // 地域条：sky → indigo
-        let (r0, r1) = (crgb(sky500()), crgb(indigo500()));
+        // 地域条：主题强调色 → 向 ink 略混（不再写死 sky→indigo）
+        let (r0, r1) = (crgb(col.accent), crgb(mix(col.accent, col.ink, if dark { 0.0 } else { 0.22 })));
         let region = tex(ctx, "rg_region", 64, 8, move |x, _| {
             [
                 r0[0] + (r1[0] - r0[0]) * x,
@@ -227,7 +227,7 @@ impl Grads {
         });
         // Logo
         let (l0, l1) = if dark {
-            (crgb(sky400()), crgb(indigo500()))
+            (crgb(col.accent), crgb(mix(col.accent, Color32::from_rgb(0, 0, 0), 0.42)))
         } else {
             ([43.0, 43.0, 48.0], [18.0, 18.0, 22.0])
         };

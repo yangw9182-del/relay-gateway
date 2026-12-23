@@ -348,7 +348,17 @@ pub fn apply(ctx: &egui::Context, idx: usize) {
         s.spacing.interact_size = egui::vec2(40.0, 28.0);
         s.spacing.menu_margin = egui::Margin::same(8);
         s.spacing.window_margin = egui::Margin::same(12);
-        s.spacing.scroll.bar_width = 8.0;
+        // v0.2.357：细悬浮滚动条，静止时完全隐去，交互时淡入
+        s.spacing.scroll.bar_width = 6.0;
+        s.spacing.scroll.handle_min_length = 28.0;
+        s.spacing.scroll.bar_inner_margin = 2.0;
+        s.spacing.scroll.bar_outer_margin = 1.0;
+        s.spacing.scroll.dormant_background_opacity = 0.0;
+        s.spacing.scroll.dormant_handle_opacity = 0.0;
+        s.spacing.scroll.interact_background_opacity = 0.06;
+        s.spacing.scroll.active_background_opacity = 0.10;
+        s.spacing.scroll.interact_handle_opacity = 0.55;
+        s.spacing.scroll.active_handle_opacity = 0.85;
         s.text_styles.insert(TextStyle::Small, FontId::new(11.5, FontFamily::Proportional));
         s.text_styles.insert(TextStyle::Body, FontId::new(13.5, FontFamily::Proportional));
         s.text_styles.insert(TextStyle::Button, FontId::new(13.0, FontFamily::Proportional));

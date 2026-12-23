@@ -60765,6 +60765,60 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 验收：`/api/health` → `version=0.2.356`；`/api/checkin/status` → `sites=28809, state_sites=27742, ok_today=1463, failing=0, ran_today=2066, running=false, degraded=0`；`verify_0331.py` 全过（含 middleware / plugin_market 10 个插件 / CPU 采样）；`rust_gateway.log` 无 ERROR/panic；窗口截图 `screen4.png` 确认为 1900×1010 全宽工作区（旧版 1340×860 逻辑点在 125% DPI 下溢出问题已修复）。
 - 共存：Python 进程（smart_gateway 1472、watchdog 14068、proxy_app 17928、codearts_bridge 6720、2716）全程未动；Rust `GW_CHECKIN_AUTO` 未设。
 
+## 4.460 自绘桌面端视觉重做第二批：有状态控件套件 + 全量 accent 驱动 + 细滚动条（v0.2.357）
+
+### 4.460.1 背景
+
+第一批（4.459 / v0.2.356）之后从 `screen4.png` 复盘，仍有 3 类「不专业」观感：
+
+- **按钮悬停死板**：`btn_primary/btn_soft/btn_small/btn_ghost/btn_danger/chip` 用 `Button::fill()/stroke()` 固定配色，egui 文档明确「显式 fill 会覆盖悬停效果」——鼠标移上去毫无反馈；`toggle` 开关滑块切换瞬间跳变；`pill` 边框/底色偏重。
+- **残留硬编码天蓝**：总览面板（字段 chip、布局样式 chip、拖拽锁、checkbox、布局模式芯片）、命令面板（输入框边框、选中行）、顶栏搜索框焦点边框、流程/耗时详情跳转链接、额外模块模式芯 片仍写死 `pt::sky400/500/600/700` 或 `Color32::from_rgb(246,247,250)` 等 —— sakura/sand/nord/forest 主题下这些控件不跟主题走（sakura 是粉色强调色却出现天蓝选中态）。
+- **滚动条粗糙**：`s.spacing.scroll.bar_width = 8` 外其余用 egui 默认（静止时显示悬浮条、边距偏大）；页面标题下方没有分隔线，卡片/空态边界不清晰。
+
+### 4.460.2 改动清单
+
+- `crates/gw-desktop/src/ui.rs`
+  - **有状态按钮套件 `btn_shell`**：统一通过 `ui.visuals_mut().widgets.{inactive,hovered,active}` 作用域注入 3 态配色（背景 / 描边 / 圆角），让 `egui::Button` 自带 hover/active 状态机生效：
+    - `btn_primary`：accent 实心 → hover `mix(accent, ink, 0.12/0.14)` → active `0.22/0.24`；
+    - `btn_soft`：`accent_soft(34/24)` → hover `62/46`，描边 `accent_soft(90)` → `accent@0.55` → `accent@0.70`；
+    - `btn_small`：`accent_soft(34/24)` → `60/44` → `84/64`；
+    - `btn_small_enabled`：启用走 `btn_small`，禁用态 3 态中性 `btn_shell` + `muted@0.55` 文字；
+    - `btn_primary_enabled`：启用走 accent 3 态实心，禁用中性；
+    - `btn_ghost`：中性 `mix(surface,ink,0.05/0.03)` → `0.11/0.065` → `0.16/0.10`，描边 `border` → `accent@0.45` → `accent@0.60`；
+    - `btn_danger`：`bad` alpha `0.11/0.08` → `0.20/0.14` → `0.28/0.21`，描边 `0.36` → `0.58` → `0.72`。
+  - **`chip`**：同样走 `btn_shell`（选中：`accent_soft(46/30)` → `62/44` → `84/62`，描边 `accent` → `0.85`；未选中：中性底 + `border` → hover `col.hover()` + `accent@0.45` → active `mix 0.12/0.08`），圆角 14。
+  - **`toggle_r`**：滑块位置与轨道色改 `ctx.animate_bool_with_time(resp.id, *on, 0.12)` 平滑插值（`cx = track.min.x + 10 + 18*t`，`base = mix(off, accent, t)`）。
+  - **`pill`**：底色 alpha 30→24、描边 64→54、圆角 10→9、内边距 (8,2)。
+  - **`page_header`**：底部加 `pt::a(col.border, 0.75)` 细分隔线（`rect.max.y - 0.5`），下方间距 8→10。
+  - **`empty_hint`**：补 `pt::a(col.border, 0.85)` 细描边。
+  - 顶栏：endpoint 胶囊/搜索框底色改 `col.surface`（浅色），搜索框聚焦边框 `sky400` → `col.accent@0.75`。
+- `crates/gw-desktop/src/ui/ovpanels.rs`
+  - 字段 chip（`chip()`）、布局样式选择（`ps.name`）、checkbox 勾选框、拖拽锁按钮、布局模式芯片（`dash::mode_label`）全部由 `sky*` 改 `col.accent` / `col.accent_soft(52/34)` / `col.hover()`；checkbox 圆角 4→5；拖拽锁「拖拽排序」未锁态底从透明 `col.soft(60)`。
+- `crates/gw-desktop/src/ui/ovcmd.rs`
+  - 输入框边框 `sky400@0.5` → `accent@0.45`、底浅色 `rgb(246,247,250)` → `col.canvas`；选中行 `sky500@0.26/0.13` → `accent_soft(54/34)`，前景 `sky400/sky700` → `col.accent`。
+- `crates/gw-desktop/src/ui/ov.rs`
+  - 重命名输入框边框、标题栏激活菜单底、连接卡流光动画（`border-beam` 光线 + 光点 halo）、锁定/解锁按钮 → `col.accent` / `accent_soft`。
+- `crates/gw-desktop/src/ui/ovmods.rs` + `ovmods/extra.rs`
+  - 4 处图表/额外模块模式芯片统一走 `col.accent_soft(52/34)` + `accent@0.55` + 激活文字 `col.accent`；
+  - 连接卡按钮底 `rgb(248,250,252)` → `col.surface`；运维快捷按钮 hover 底 `rgb(241,245,249)` → `col.hover()`、默认底 `rgb(249,250,252)` → `col.surface`；「活跃出口池 Top 5 → 更多」链接 `sky600` → `col.accent`。
+- `crates/gw-desktop/src/paint.rs`
+  - `region` 进度条渐变由写死 `sky500→indigo500` 改为 `mix(col.accent, col.ink, 0)` → `mix(col.accent, col.ink, dark?0.0:0.22)`；深色 `logo` 由 `col.accent → indigo500` 改为 `col.accent → mix(accent, black, 0.42)`（不再出现蓝色 logo 配粉色主题的违和）。
+- `crates/gw-desktop/src/theme.rs`
+  - 滚动条改细悬浮样式：`bar_width 6`、`handle_min_length 28`、`bar_inner_margin 2`、`bar_outer_margin 1`、静止态背景/滑块透明度 0、交互态背景 0.06/滑块 0.55、激活态 0.10/0.85。
+- `crates/gw-desktop/src/main.rs`
+  - 清理 `geom` 闭包中未使用的 `wx`/`wy` 绑定（改 `_wx/_wy`），消除 v0.2.356 引入的 2 条编译警告。（`Cargo.toml` 的 `Win32_UI_HiDpi` feature 已在 4.459 加入。）
+- 版本 `0.2.356 → 0.2.357`（`Cargo.toml`、`Cargo.lock`(6)、`desktop/package.json`、`desktop/package-lock.json`(2)、`crates/gw-desktop/tauri.conf.json`）。
+
+### 4.460.3 关键设计
+
+- **走 egui 状态机而不是自绘悬停**：`DefaultStyle for ButtonStyle` 每个状态（inactive/hovered/active）读 `style.visuals.widgets.state(*state)`，所以在 `btn_shell` 里写作用域 `visuals_mut().widgets.*` 后，`ui.add(egui::Button::new(...))` 会自动按 hover/active 切换 3 套配色，且与 `enabled=false` 的自动淡出完全兼容，无需手写 `Response::hovered()` 判断。
+- **强调色全量归一**：所有原先写死天蓝的选中/激活态全部改 `col.accent` 系（`accent_soft` 带 alpha，亮/暗主题分别用 34/52 档位）；8 个主题下选中态、进度条、logo 渐变均与主题 accent 同色系。
+- **动效克制**：仅保留开关 0.12s 滑块插值；其余 hover 变色是瞬时的（避免刷新率波动与渲染负担）。
+
+### 4.460.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

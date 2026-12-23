@@ -471,7 +471,7 @@ fn main() -> anyhow::Result<()> {
     let wa = work_area_pt();
     let mut def_w = 1340.0_f32;
     let mut def_h = 860.0_f32;
-    if let Some((wx, wy, ww, wh)) = wa {
+    if let Some((_wx, _wy, ww, wh)) = wa {
         def_w = def_w.min((ww - 24.0).max(960.0));
         def_h = def_h.min((wh - 24.0).max(620.0));
     }

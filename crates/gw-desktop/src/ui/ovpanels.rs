@@ -55,14 +55,14 @@ fn chip(ui: &mut Ui, col: &Colors, label: &str, cost: u8, on: bool, dim: bool) -
     if hov {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let bg = if on { pt::a(pt::sky500(), if col.dark { 0.24 } else { 0.13 }) } else if hov { col.hover() } else { pt::a(col.muted, if col.dark { 0.10 } else { 0.06 }) };
-    let bd = if on { pt::a(pt::sky400(), 0.6) } else { pt::a(col.border, 0.9) };
+    let bg = if on { col.accent_soft(if col.dark { 52 } else { 34 }) } else if hov { col.hover() } else { pt::a(col.muted, if col.dark { 0.10 } else { 0.06 }) };
+    let bd = if on { pt::a(col.accent, 0.55) } else { pt::a(col.border, 0.9) };
     let p = ui.painter();
     pt::boxed(p, rect, 8, bg, Stroke::new(1.0, bd));
     let fg = if dim {
         pt::a(col.muted, 0.5)
     } else if on {
-        if col.dark { pt::sky400() } else { pt::sky700() }
+        col.accent
     } else if hov {
         col.ink
     } else {
@@ -203,10 +203,10 @@ fn mod_panel(app: &mut NativeApp, ctx: &egui::Context, col: &Colors, pos: Pos2, 
                         if resp.hovered() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
-                        let bg = if on { pt::a(pt::sky500(), if col.dark { 0.24 } else { 0.13 }) } else if resp.hovered() { col.hover() } else { pt::a(col.muted, 0.08) };
-                        let bd = if on { pt::a(pt::sky400(), 0.6) } else { pt::a(col.border, 0.9) };
+                        let bg = if on { col.accent_soft(if col.dark { 52 } else { 34 }) } else if resp.hovered() { col.hover() } else { pt::a(col.muted, 0.08) };
+                        let bd = if on { pt::a(col.accent, 0.55) } else { pt::a(col.border, 0.9) };
                         pt::boxed(ui.painter(), rect, 8, bg, Stroke::new(1.0, bd));
-                        p2.text(rect.center(), Align2::CENTER_CENTER, ps.name, f, if on { if col.dark { pt::sky400() } else { pt::sky700() } } else { col.ink });
+                        p2.text(rect.center(), Align2::CENTER_CENTER, ps.name, f, if on { col.accent } else { col.ink });
                         if resp.on_hover_text(ps.desc).clicked() {
                             if app.dash.preset != ps.id {
                                 app.dash.apply_preset(ps.id);
@@ -234,8 +234,8 @@ fn mod_panel(app: &mut NativeApp, ctx: &egui::Context, col: &Colors, pos: Pos2, 
                     if cr.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
-                    let bg = if on { pt::sky500() } else { Color32::TRANSPARENT };
-                    pt::boxed(ui.painter(), cb, 4, bg, Stroke::new(1.2, if on { pt::sky500() } else { pt::a(col.muted, 0.7) }));
+                    let bg = if on { col.accent } else { Color32::TRANSPARENT };
+                    pt::boxed(ui.painter(), cb, 5, bg, Stroke::new(1.2, if on { col.accent } else { pt::a(col.muted, 0.7) }));
                     if on {
                         ui.painter().line_segment([Pos2::new(cb.min.x + 3.5, cb.center().y), Pos2::new(cb.min.x + 6.5, cb.center().y + 3.0)], Stroke::new(1.8, Color32::WHITE));
                         ui.painter().line_segment([Pos2::new(cb.min.x + 6.5, cb.center().y + 3.0), Pos2::new(cb.max.x - 3.0, cb.min.y + 4.0)], Stroke::new(1.8, Color32::WHITE));
@@ -298,8 +298,8 @@ fn mod_panel(app: &mut NativeApp, ctx: &egui::Context, col: &Colors, pos: Pos2, 
                     }
                     let locked = app.dash.locked;
                     let hov2 = r2.hovered();
-                    pt::boxed(ui.painter(), b2, 8, if locked { pt::a(pt::sky500(), if col.dark { 0.24 } else { 0.13 }) } else if hov2 { col.hover() } else { pt::a(col.muted, 0.06) }, Stroke::new(1.0, if locked { pt::a(pt::sky400(), 0.6) } else { pt::a(col.border, 0.9) }));
-                    p_text_c(ui.painter(), if locked { "解锁拖拽与缩放" } else { "锁定拖拽与缩放" }, b2.center(), 11.5, locked || hov2, if locked { if col.dark { pt::sky400() } else { pt::sky700() } } else if hov2 { col.ink } else { col.muted });
+                    pt::boxed(ui.painter(), b2, 8, if locked { col.accent_soft(if col.dark { 52 } else { 34 }) } else if hov2 { col.hover() } else { pt::a(col.muted, 0.06) }, Stroke::new(1.0, if locked { pt::a(col.accent, 0.55) } else { pt::a(col.border, 0.9) }));
+                    p_text_c(ui.painter(), if locked { "解锁拖拽与缩放" } else { "锁定拖拽与缩放" }, b2.center(), 11.5, locked || hov2, if locked { col.accent } else if hov2 { col.ink } else { col.muted });
                     if r2.clicked() {
                         app.dash.locked = !locked;
                         app.ov_drag = None;
@@ -344,9 +344,9 @@ fn menu(app: &mut NativeApp, ctx: &egui::Context, col: &Colors, pos: Pos2, ancho
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
                         if on || resp.hovered() {
-                            ui.painter().rect_filled(r, CornerRadius::same(8), if on { pt::a(pt::sky500(), if col.dark { 0.22 } else { 0.12 }) } else { col.soft(60) });
+                            ui.painter().rect_filled(r, CornerRadius::same(8), if on { col.accent_soft(if col.dark { 52 } else { 34 }) } else { col.soft(60) });
                         }
-                        pt::tl(ui.painter(), dash::mode_label(m), r.min.x + 10.0, r.center().y, 12.0, on, if on { if col.dark { pt::sky400() } else { pt::sky700() } } else { col.ink });
+                        pt::tl(ui.painter(), dash::mode_label(m), r.min.x + 10.0, r.center().y, 12.0, on, if on { col.accent } else { col.ink });
                         if let Some(t) = dash::tpl(&app.dash.inst.iter().find(|i| i.key == key).map(|i| i.tpl.clone()).unwrap_or_default()) {
                             let _ = t;
                         }
