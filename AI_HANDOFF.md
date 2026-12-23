@@ -61683,6 +61683,28 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen32.png`（`shot.py 3412 screen32.png`，1891×1010），窗口已收回托盘。
 - 本版内容：总览单块菜单打磨 —— `ovpanels.rs` `menu()` 两个标题（图表 / 内容视图、此模块的动效）左侧新增 3×11 强调色圆角色标，标题右移 10pt，与 `fx_panel` / `mod_panel` 对齐；视图模式行选中态加 1.0pt 强调色 0.35 描边，悬停态改为向强调色混合底（深 0.12 / 浅 0.08）+ 强调色 0.30 描边；动效菜单底部说明左侧新增 2pt 状态圆点（禁用 0.35 / 启用 0.70），文字右移 11pt。
 
+## 4.488 v0.2.385：图表空态打磨 — 富空态图标光晕与外环、极简空态强调圆点（视觉重做第二十六批）
+
+### 4.488.1 背景
+
+- 总览图表卡片的空态由 `ui/ovcharts.rs` 自绘：`empty_state_rich`（图标圆盘 + 标题 + 说明）与 `empty_state`（虚线底 + 居中胶囊）。前者圆盘只有单层淡底与细描边，层次偏平；后者胶囊内只有纯文字，缺少视觉锚点。
+
+### 4.488.2 改动
+
+- `crates/gw-desktop/src/ui/ovcharts.rs`：
+  - `empty_state_rich`：图标圆盘外增加两层柔和强调色光晕（半径 34 / 27，深色 0.045 / 0.065，浅色 0.032 / 0.045）、圆盘底色微提（深 0.12 / 浅 0.075）、描边提亮（深 0.30 / 浅 0.20），并加一圈半径 28 的外环描边与右上角 2.2pt 强调色小圆点，形成「轨道 + 节点」的层次。
+  - `empty_state`：胶囊左侧新增 2.4pt 强调色圆点（0.85 透明度），文字中心右移 5pt 保持视觉居中。
+
+### 4.488.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.488.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

@@ -203,7 +203,8 @@ pub(super) fn empty_state(p: &Painter, rect: Rect, col: &Colors, label: &str) {
     let c = Rect::from_center_size(rect.center(), Vec2::new(cw, 24.0));
     pt::shadow(p, c, 12, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, 16));
     pt::boxed(p, c, 12, col.surface, Stroke::new(1.0, pt::a(col.border, if dark { 0.9 } else { 0.85 })));
-    pt::tm(p, label, c.center().x, c.center().y, 11.5, false, muted);
+    p.circle_filled(Pos2::new(c.min.x + 11.0, c.center().y), 2.4, pt::a(col.accent, 0.85));
+    pt::tm(p, label, c.center().x + 5.0, c.center().y, 11.5, false, muted);
 }
 
 /// 富空态（v0.2.363）：淡虚线底 + 强调色图标圆盘 + 标题 + 说明。
@@ -222,8 +223,15 @@ pub(super) fn empty_state_rich(p: &Painter, rect: Rect, col: &Colors, icon: crat
     let tot_h = 44.0 + 10.0 + 18.0 + sub_h;
     let top = (rect.center().y - tot_h * 0.5).max(rect.min.y + 4.0);
     let c = Pos2::new(cx, top + 22.0);
-    p.circle_filled(c, 22.0, pt::a(col.accent, if dark { 0.11 } else { 0.07 }));
-    p.circle_stroke(c, 22.0, Stroke::new(1.0, pt::a(col.accent, if dark { 0.28 } else { 0.18 })));
+    p.circle_filled(c, 34.0, pt::a(col.accent, if dark { 0.045 } else { 0.032 }));
+    p.circle_filled(c, 27.0, pt::a(col.accent, if dark { 0.065 } else { 0.045 }));
+    p.circle_filled(c, 22.0, pt::a(col.accent, if dark { 0.12 } else { 0.075 }));
+    p.circle_stroke(c, 22.0, Stroke::new(1.0, pt::a(col.accent, if dark { 0.30 } else { 0.20 })));
+    // 外环虚线轨道 + 右上强调小点
+    let ring = egui::Shape::dashed_line(&[Pos2::new(c.x + 29.0, c.y), Pos2::new(c.x + 29.0, c.y + 0.01)], Stroke::new(1.0, Color32::TRANSPARENT), 2.0, 2.0);
+    let _ = ring;
+    p.circle_stroke(c, 28.0, Stroke::new(1.0, pt::a(col.accent, if dark { 0.16 } else { 0.10 })));
+    p.circle_filled(Pos2::new(c.x + 19.8, c.y - 19.8), 2.2, col.accent);
     pt::icon(p, Rect::from_center_size(c, Vec2::splat(18.0)), icon, col.accent, 1.5);
     pt::tm(p, title, cx, top + 44.0 + 10.0, 13.0, true, col.ink);
     if !sub.is_empty() {
