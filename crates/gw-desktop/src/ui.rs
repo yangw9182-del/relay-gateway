@@ -1195,31 +1195,34 @@ impl NativeApp {
                             if mtype == "api" {
                                 api_text_done = true;
                                 let cur = prov_input_get(&mut inputs, &format!("{key}#{idx}#__api_key__"));
-                                ui.add(
-                                    egui::TextEdit::singleline(cur)
-                                        .desired_width(260.0)
-                                        .hint_text(if jstr(pr, "placeholder").is_empty() { "粘贴 API Key / accessToken" } else { jstr(pr, "placeholder") })
-                                        .font(pt::mono_font(11.5)),
+                                text_input(
+                                    ui,
+                                    col,
+                                    cur,
+                                    if jstr(pr, "placeholder").is_empty() { "粘贴 API Key / accessToken" } else { jstr(pr, "placeholder") },
+                                    260.0,
+                                    30.0,
+                                    true,
+                                    11.5,
                                 );
                             } else {
                                 let cur = prov_input_get(&mut inputs, &ik);
-                                ui.add(
-                                    egui::TextEdit::singleline(cur)
-                                        .desired_width(240.0)
-                                        .hint_text(if jstr(pr, "placeholder").is_empty() { jstr(pr, "label") } else { jstr(pr, "placeholder") })
-                                        .font(pt::ui_font(12.0)),
+                                text_input(
+                                    ui,
+                                    col,
+                                    cur,
+                                    if jstr(pr, "placeholder").is_empty() { jstr(pr, "label") } else { jstr(pr, "placeholder") },
+                                    240.0,
+                                    30.0,
+                                    false,
+                                    12.0,
                                 );
                             }
                         }
                         if mtype == "api" && !api_text_done {
                             // 无 prompts 的 API 方法（MiniMax Design accessToken）：仍提供密钥输入框
                             let cur = prov_input_get(&mut inputs, &format!("{key}#{idx}#__api_key__"));
-                            ui.add(
-                                egui::TextEdit::singleline(cur)
-                                    .desired_width(260.0)
-                                    .hint_text("粘贴 API Key / accessToken")
-                                    .font(pt::mono_font(11.5)),
-                            );
+                            text_input(ui, col, cur, "粘贴 API Key / accessToken", 260.0, 30.0, true, 11.5);
                         }
                         if mtype == "api" {
                             let ak_key = format!("{key}#{idx}#__api_key__");
@@ -2856,6 +2859,70 @@ fn search_box(ui: &mut Ui, col: &Colors, hint: &str, q: &mut String, changed: &m
     }
 }
 
+/// v0.2.372：自绘单行文本输入框 —— 与搜索框/下拉选择器同一套外观（圆角 9、中性面、聚焦强调色描边 + 柔和光晕）。
+/// 返回内部 TextEdit 的 Response（含 changed / lost_focus 等）。
+fn text_input(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, width: f32, h: f32, mono: bool, size: f32) -> egui::Response {
+    let dark = col.dark;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, h), Sense::hover());
+    let id = ui.next_auto_id();
+    let focused = ui.memory(|m| m.has_focus(id));
+    let p = ui.painter().clone();
+    let bg = if dark { col.elevated } else { col.surface };
+    let bd = if focused { pt::a(col.accent, 0.75) } else { pt::a(col.border, 0.85) };
+    p.rect_filled(rect, CornerRadius::same(9), bg);
+    p.rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.0, bd), StrokeKind::Inside);
+    if focused {
+        p.rect_stroke(rect.expand(1.5), CornerRadius::same(10), Stroke::new(2.0, pt::a(col.accent, if dark { 0.16 } else { 0.11 })), StrokeKind::Inside);
+    }
+    let pad_y = if h >= 30.0 { 5.0 } else { 3.0 };
+    let edit_rect = Rect::from_min_max(Pos2::new(rect.min.x + 9.0, rect.min.y + 1.0), Pos2::new(rect.max.x - 8.0, rect.max.y - 1.0));
+    let font = if mono { pt::mono_font(size) } else { pt::ui_font(size) };
+    ui.scope_builder(egui::UiBuilder::new().max_rect(edit_rect), |ui| {
+        ui.add(
+            egui::TextEdit::singleline(buf)
+                .id(id)
+                .frame(egui::Frame::NONE)
+                .margin(Margin::symmetric(0, pad_y as i8))
+                .font(font)
+                .text_color(col.ink)
+                .hint_text(RichText::new(hint).color(pt::a(col.muted, 0.9)))
+                .desired_width(edit_rect.width()),
+        )
+    })
+    .inner
+}
+
+/// v0.2.372：自绘多行文本域 —— 圆角 9 Frame + 内嵌无框 TextEdit，聚焦时强调色描边 + 柔和光晕。
+fn text_area(ui: &mut Ui, col: &Colors, buf: &mut String, hint: &str, rows: usize, mono: bool, size: f32, code: bool) -> egui::Response {
+    let dark = col.dark;
+    let bg = if dark { col.elevated } else { col.surface };
+    let out = egui::Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(1.0, pt::a(col.border, 0.85)))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(9, 7))
+        .show(ui, |ui| {
+            let mut te = egui::TextEdit::multiline(buf)
+                .frame(egui::Frame::NONE)
+                .desired_width(f32::INFINITY)
+                .desired_rows(rows)
+                .font(if mono { pt::mono_font(size) } else { pt::ui_font(size) })
+                .text_color(col.ink)
+                .hint_text(RichText::new(hint).color(pt::a(col.muted, 0.9)));
+            if code {
+                te = te.code_editor();
+            }
+            ui.add(te)
+        });
+    let resp = out.inner;
+    let fr = out.response.rect;
+    if resp.has_focus() {
+        ui.painter().rect_stroke(fr, CornerRadius::same(9), Stroke::new(1.0, pt::a(col.accent, 0.75)), StrokeKind::Inside);
+        ui.painter().rect_stroke(fr.expand(1.5), CornerRadius::same(10), Stroke::new(2.0, pt::a(col.accent, if dark { 0.16 } else { 0.11 })), StrokeKind::Inside);
+    }
+    resp
+}
+
 /// v0.2.371：自绘下拉选择器 —— 圆角按钮（强调色描边/悬停态）+ 自定义弹出面板。
 /// 返回本次点选的行下标（未操作返回 None）。
 fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt::Debug, width: f32, options: &[&str], selected: usize) -> Option<usize> {
@@ -3423,13 +3490,12 @@ impl NativeApp {
                                 .size(11.8)
                                 .color(col.muted),
                         );
+                        let mut cb_in = fl.callback_in.clone();
                         ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut fl.callback_in)
-                                    .desired_width(520.0)
-                                    .hint_text("http://127.0.0.1:.../authorize?code=...")
-                                    .font(pt::ui_font(12.0)),
-                            );
+                            let cresp = text_input(ui, col, &mut cb_in, "http://127.0.0.1:.../authorize?code=...", 520.0, 30.0, false, 12.0);
+                            if cresp.changed() {
+                                fl.callback_in = cb_in.clone();
+                            }
                             if btn_primary_enabled(ui, col, !fl.callback_in.trim().is_empty(), "提交回调") {
                                 submit_cb = true;
                             }
@@ -3482,41 +3548,30 @@ impl NativeApp {
                 ui.add_space(4.0);
                 egui::Grid::new("sub_token_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                     ui.label(RichText::new("账号备注名").size(12.0).color(col.muted));
-                    ui.add(egui::TextEdit::singleline(&mut form.label).desired_width(340.0).hint_text("账号备注名（如 主号 / 团队号）").font(pt::ui_font(12.0)));
+                    text_input(ui, col, &mut form.label, "账号备注名（如 主号 / 团队号）", 340.0, 28.0, false, 12.0);
                     ui.end_row();
                     ui.label(RichText::new("user_id").size(12.0).color(col.muted));
-                    ui.add(egui::TextEdit::singleline(&mut form.user_id).desired_width(340.0).hint_text("可选").font(pt::ui_font(12.0)));
+                    text_input(ui, col, &mut form.user_id, "可选", 340.0, 28.0, false, 12.0);
                     ui.end_row();
                     ui.label(RichText::new("enterprise_id").size(12.0).color(col.muted));
-                    ui.add(egui::TextEdit::singleline(&mut form.enterprise_id).desired_width(340.0).hint_text("可选（企业号）").font(pt::ui_font(12.0)));
+                    text_input(ui, col, &mut form.enterprise_id, "可选（企业号）", 340.0, 28.0, false, 12.0);
                     ui.end_row();
                     ui.label(RichText::new("domain").size(12.0).color(col.muted));
-                    ui.add(egui::TextEdit::singleline(&mut form.domain).desired_width(340.0).hint_text("可选（私有化域名）").font(pt::ui_font(12.0)));
+                    text_input(ui, col, &mut form.domain, "可选（私有化域名）", 340.0, 28.0, false, 12.0);
                     ui.end_row();
                     ui.label(RichText::new("project_id").size(12.0).color(col.muted));
-                    ui.add(egui::TextEdit::singleline(&mut form.project_id).desired_width(340.0).hint_text("可选").font(pt::ui_font(12.0)));
+                    text_input(ui, col, &mut form.project_id, "可选", 340.0, 28.0, false, 12.0);
                     ui.end_row();
                     ui.label(RichText::new("base_url_override").size(12.0).color(col.muted));
-                    ui.add(egui::TextEdit::singleline(&mut form.base_url_override).desired_width(340.0).hint_text("可选（自定义 API 基址）").font(pt::ui_font(12.0)));
+                    text_input(ui, col, &mut form.base_url_override, "可选（自定义 API 基址）", 340.0, 28.0, false, 12.0);
                     ui.end_row();
                 });
                 ui.add_space(4.0);
                 ui.label(RichText::new("access_token（必填）").size(12.0).color(col.muted));
-                ui.add(
-                    egui::TextEdit::multiline(&mut form.access_token)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(3)
-                        .hint_text("access_token / Cloud-IDE-JWT / sk-ant-oat...")
-                        .font(pt::mono_font(11.5)),
-                );
+                text_area(ui, col, &mut form.access_token, "access_token / Cloud-IDE-JWT / sk-ant-oat...", 3, true, 11.5, false);
                 ui.add_space(4.0);
                 ui.label(RichText::new("refresh_token（可选，用于自动续期）").size(12.0).color(col.muted));
-                ui.add(
-                    egui::TextEdit::singleline(&mut form.refresh_token)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("refresh_token（可选）")
-                        .font(pt::mono_font(11.5)),
-                );
+                text_input(ui, col, &mut form.refresh_token, "refresh_token（可选）", ui.available_width().max(300.0), 30.0, true, 11.5);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let can = !form.access_token.trim().is_empty();
@@ -4528,13 +4583,7 @@ impl NativeApp {
                                     }
                                 }
                                 ui.add_space(4.0);
-                                ui.add(
-                                    egui::TextEdit::multiline(&mut opt_text)
-                                        .code_editor()
-                                        .font(pt::mono_font(11.5))
-                                        .desired_rows(6)
-                                        .desired_width(f32::INFINITY),
-                                );
+                                text_area(ui, col, &mut opt_text, "{}", 6, true, 11.5, true);
                                 if let Some(e) = &opt_err {
                                     ui.label(RichText::new(e).size(11.4).color(col.bad()));
                                 }
@@ -4860,7 +4909,7 @@ impl NativeApp {
                     ui.label(RichText::new("国内出口目标数").size(12.5).color(col.ink));
                     let mut tin = self.target_in.clone();
                     let mut dirty = false;
-                    if ui.add(egui::TextEdit::singleline(&mut tin).desired_width(70.0)).changed() {
+                    if text_input(ui, col, &mut tin, "", 70.0, 28.0, false, 12.0).changed() {
                         self.target_in = tin.clone();
                         self.target_dirty = true;
                         dirty = true;
@@ -4978,10 +5027,10 @@ impl NativeApp {
                 let mut name = self.new_key_name.clone();
                 let mut limit = self.new_key_limit.clone();
                 ui.label(RichText::new("新建：").size(12.2).color(col.muted));
-                if ui.add(egui::TextEdit::singleline(&mut name).hint_text("名称").desired_width(130.0)).changed() {
+                if text_input(ui, col, &mut name, "名称", 130.0, 28.0, false, 12.0).changed() {
                     self.new_key_name = name.clone();
                 }
-                if ui.add(egui::TextEdit::singleline(&mut limit).hint_text("每日限额(可选)").desired_width(130.0)).changed() {
+                if text_input(ui, col, &mut limit, "每日限额(可选)", 145.0, 28.0, false, 12.0).changed() {
                     self.new_key_limit = limit.clone();
                 }
                 if btn_primary(ui, col, "创建子密钥").clicked() {

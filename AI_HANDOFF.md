@@ -61292,6 +61292,40 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen19.png`（`shot.py 18324 screen19.png`，1891×1010），窗口已收回托盘。
 - 本版内容：新增自绘下拉选择器 `dropdown()` —— 30pt 圆角触发按钮（深 elevated / 浅 surface，悬停 hover，展开强调色淡底，手绘箭头收起朝下/展开朝上）；`egui::Popup::menu` 自定义弹层（surface 底、border 描边、圆角 10、`[0,4]` 16 模糊阴影、宽 360 上限），选项行 28pt（选中强调色淡底 + 对勾，悬停 soft 60）；替换 provider 登录流下拉（宽 150）、账号运维状态筛选（宽 110）、签到中心筛选（宽 100）三处默认 egui `ComboBox`，保留 changed 语义与分页偏移重置。
 
+## 4.475 v0.2.372：表单控件统一 — 自绘 text_input() / text_area() 替换剩余默认 TextEdit（视觉重做第十三批）
+
+### 4.475.1 背景
+
+- 自绘控件已覆盖搜索框、下拉选择器、按钮、分页与表格；但表单里的单行/多行输入仍直接用 egui 默认 `TextEdit`（默认方框与 egui 内置边距），在 provider 登录表单、手动粘贴 Token 导入表单、插件选项 JSON 编辑器、设置里的目标数与子密钥新建行中与整体设计语言不一致。
+- 顶部命令栏的搜索输入（`top_search`）已是 `Frame::NONE` 嵌在自绘条内，无需替换；搜索框（`search_box`）与 select 提前自绘。
+
+### 4.475.2 改动
+
+- `crates/gw-desktop/src/ui.rs`：
+  - 新增自绘单行输入 `fn text_input(ui, col, buf: &mut String, hint: &str, width: f32, h: f32, mono: bool, size: f32) -> egui::Response`：
+    - 外观与 `search_box` / `dropdown` 统一：圆角 9，深色 `elevated` / 浅色 `surface` 底，边框 0.85 border；聚焦时强调色 0.75 描边 + 外扩 1.5pt 的低透明度强调色光晕；
+    - 内部 `TextEdit::singleline` 去框（`Frame::NONE`），左右内边距 9/8，按 `mono`/`size` 选等宽或界面字体，占位文本 muted 0.9；
+    - 返回内部 TextEdit 的 `Response`，保留 `changed()` 语义。
+  - 新增自绘多行输入 `fn text_area(ui, col, buf: &mut String, hint: &str, rows: usize, mono: bool, size: f32, code: bool) -> egui::Response`：
+    - 外层 `Frame`（圆角 9、中性底、border 描边、内边距 9/7）+ 内嵌无框 `TextEdit::multiline`（`code` 为真时启用 `code_editor()`），聚焦时在 Frame 外再画强调色描边与光晕。
+  - 替换 12 处默认 `TextEdit`：
+    - provider 登录流：API Key 输入（260×30 等宽 11.5）与字段输入（240×30 界面字体 12）；
+    - 订阅 OAuth 回调 URL 输入（520×30）；
+    - 手动粘贴 Token 导入表单：6 个单行字段（340×28）+ `access_token` 三行文本域（等宽 11.5）+ `refresh_token` 单行（等宽 11.5）；
+    - 插件选项编辑器的 JSON 多行文本域（6 行、等宽 11.5、code_editor）；
+    - 设置 · 国内出口目标数输入（70×28）；
+    - 子密钥新建：名称（130×28）与每日限额（145×28）。
+
+### 4.475.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.475.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
