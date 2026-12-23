@@ -157,7 +157,11 @@ pub(crate) fn cmd_overlay(app: &mut NativeApp, ctx: &egui::Context, col: &Colors
         exec = Some(app.cmd_sel);
     }
     let x = screen.center().x - width / 2.0;
-    let pos = Pos2::new(x, top);
+    let fade0 = ctx.animate_bool_with_time(egui::Id::new("rg_cmd_pop"), true, 0.2);
+    if fade0 < 1.0 {
+        ctx.request_repaint();
+    }
+    let pos = Pos2::new(x, top + (1.0 - fade0) * 10.0);
     egui::Area::new(egui::Id::new("rg_cmd_palette"))
         .order(egui::Order::Foreground)
         .fixed_pos(pos)
@@ -285,7 +289,12 @@ pub(crate) fn cmd_overlay(app: &mut NativeApp, ctx: &egui::Context, col: &Colors
                 pt::tl(&p, lab, kr.max.x + 5.0, fpy, 10.5, false, col.muted);
                 kx = kr.max.x + 5.0 + pt::tw(&p, lab, &pt::ui_font(10.5)) + 14.0;
             }
-            pt::tr(&p, &format!("{} 项结果", n), pos.x + width - 16.0, fpy, 10.5, false, col.muted);
+            let cnt = format!("{} 项结果", n);
+            let cf = pt::ui_font(10.5);
+            let cw2 = pt::tw(&p, &cnt, &cf) + 14.0;
+            let cr2 = Rect::from_min_size(Pos2::new(pos.x + width - 16.0 - cw2, fpy - 8.5), Vec2::new(cw2, 17.0));
+            pt::boxed(&p, cr2, 8, pt::mix(col.surface, col.accent, if col.dark { 0.16 } else { 0.10 }), Stroke::new(1.0, pt::a(col.accent, 0.35)));
+            p.text(Pos2::new(cr2.center().x, fpy), Align2::CENTER_CENTER, cnt, cf, col.accent);
             let _ = cw;
         });
     // 重建以取最新列表执行（cmd_query 可能在本帧变化）

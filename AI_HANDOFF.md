@@ -61480,6 +61480,28 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen25.png`（`shot.py 9272 screen25.png`，1891×1010），窗口已收回托盘。
 - 本版内容：接入客户端卡片信息芯片 —— `kv()` 重做为信息芯片（圆角 8、内边距 (9,5)、深色淡底 `a(elevated,0.85)` / 浅色 `surface`、`a(border,0.70)` 细描边；键 11.4pt 弱化色、值 11.6pt 等宽墨色，超 96 字符先截断再按可用宽度上限 520 用 `fit_right` 省略号收尾）；客户端卡片信息区取消手动间距，改为 `horizontal_wrapped` 8pt 项间距自动换行。
 
+## 4.481 v0.2.378：命令面板动效与细节打磨 —— 滑入淡入、计数胶囊（视觉重做第十九批）
+
+### 4.481.1 背景
+
+- 命令面板（Ctrl+K）此前定义了 0.2s 的 `rg_cmd_pop` 淡入动画，但弹层位置固定在 `top`，动画值只影响阴影透明度，面板本身没有位移；底部「N 项结果」也只是一行弱化文字，与底部 Kbd 键帽的胶囊语言不统一。
+
+### 4.481.2 改动
+
+- `crates/gw-desktop/src/ui/ovcmd.rs`：
+  - 弹层位置由 `rg_cmd_pop` 驱动下滑入：未完全展开时 `pos.y = top + (1 - fade) * 10`，面板自上而下 10pt 滑入并同时淡入阴影（`request_repaint` 在动画期间保持）。
+  - 底部右侧结果计数改为强调色胶囊：底色 `mix(surface, accent, 深 0.16 / 浅 0.10)`、描边 `a(accent, 0.35)`、圆角 8、高 17，与左侧 Kbd 键帽同高对齐，文字使用强调色。
+
+### 4.481.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.481.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
