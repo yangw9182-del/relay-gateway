@@ -2408,6 +2408,20 @@ pub async fn run_checkin(
     only: &[String],
     concurrency: usize,
 ) -> anyhow::Result<Value> {
+    run_checkin_limited(ctx, dry, force, only, concurrency, None).await
+}
+
+/// 与 [`run_checkin`] 相同，但可选 `limit` 分片上限（与 Python `run_all(limit=...)`
+/// 同口径：按 `(last_run, name)` 最久未跑优先排序，只取前 `limit` 站）。
+/// 每日自动轮用它做"分片推进"，避免整轮 1500s 被截断导致尾巴站永远轮不到。
+pub async fn run_checkin_limited(
+    ctx: &Ctx,
+    dry: bool,
+    force: bool,
+    only: &[String],
+    concurrency: usize,
+    limit: Option<usize>,
+) -> anyhow::Result<Value> {
     const ROUND_TIMEOUT_SECS: u64 = 1500;
     let cfg = ctx.checkin.load_config()?;
     let root = ctx
@@ -2497,6 +2511,24 @@ pub async fn run_checkin(
             .partition(|s| !pend.iter().any(|n| n == &s.name));
         targets = tail;
         targets.extend(head);
+    }
+    if let Some(lim) = limit {
+        if lim > 0 && targets.len() > lim {
+            targets.sort_by(|a, b| {
+                let la = state_snap
+                    .sites
+                    .get(&a.name)
+                    .map(|v| v.last_run.as_str().to_string())
+                    .unwrap_or_default();
+                let lb = state_snap
+                    .sites
+                    .get(&b.name)
+                    .map(|v| v.last_run.as_str().to_string())
+                    .unwrap_or_default();
+                (la, a.name.as_str()).cmp(&(lb, b.name.as_str()))
+            });
+            targets.truncate(lim);
+        }
     }
     let total = targets.len();
     let mut results: Vec<(String, gw_runtime::checkin::CheckinResult)> = Vec::with_capacity(total);

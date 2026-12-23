@@ -667,7 +667,6 @@ impl SkipAux {
         }
         let now_i = now as i64;
         const D7: i64 = 7 * 86400;
-        const D30: i64 = 30 * 86400;
         let Some(v) = state.sites.get(name) else {
             return false;
         };
@@ -742,15 +741,91 @@ impl SkipAux {
             }
         }
         // _ck_nontarget.json（dict 或 list，30 天）
-        if let Some(j) = &self.nontarget {
-            for (n, nv) in aux_entries(j) {
-                if n == name && nv.is_object() && aux_age_secs(&nv, now_i, 31 * 86400) < D30 {
-                    return true;
-                }
-            }
+        if self.nontarget_active(name, now) {
+            return true;
         }
         false
     }
+
+    /// `_ck_nontarget.json` 30 天窗口（`/api/status` 返 HTML 或 TLS 族级死站）。
+    pub fn nontarget_active(&self, name: &str, now: u64) -> bool {
+        const D30: i64 = 30 * 86400;
+        let Some(j) = &self.nontarget else {
+            return false;
+        };
+        let now_i = now as i64;
+        aux_entries(j).into_iter().any(|(n, nv)| {
+            n == name && nv.is_object() && aux_age_secs(&nv, now_i, 31 * 86400) < D30
+        })
+    }
+}
+
+/// 自动补漏计划（与 `_auto_topup.py` 同口径）：
+/// - `names`：昨日成功但今日尚无结果的站（按状态顺序）+ 配置里启用但状态里
+///   还没有记录的新站（按配置顺序）；剔除 `checkin_enabled=false` / `gateway_skip`
+///   / 会话槽锁死 / known-dead(nontarget)。
+/// - `partial`：今日站点级已成功、但个别账号失败（全部是"登录失败"或全部是
+///   "签到奖励配置无效"的除外）的站，最多 8 个，用于账号级补口。
+pub fn topup_plan(
+    state: &CheckinState,
+    sites: &[CheckinSite],
+    aux: &SkipAux,
+    today: &str,
+    now: u64,
+) -> (Vec<String>, Vec<String>) {
+    let cfg_names: BTreeSet<&str> = sites
+        .iter()
+        .filter(|s| !s.name.is_empty())
+        .map(|s| s.name.as_str())
+        .collect();
+    let skip_names: BTreeSet<&str> = sites
+        .iter()
+        .filter(|s| s.checkin_enabled == Some(false) || s.gateway_skip)
+        .map(|s| s.name.as_str())
+        .collect();
+    let blocked = |n: &str| aux.session_locked(n, now) || aux.nontarget_active(n, now);
+    let mut names: Vec<String> = Vec::new();
+    for (n, v) in &state.sites {
+        if v.day.as_str() != today && v.ok && cfg_names.contains(n.as_str()) {
+            if !skip_names.contains(n.as_str()) && !blocked(n) {
+                names.push(n.clone());
+            }
+        }
+    }
+    for s in sites {
+        let n = s.name.as_str();
+        if n.is_empty() || state.sites.contains_key(n) || state.empty.contains(n) {
+            continue;
+        }
+        if skip_names.contains(n) || blocked(n) {
+            continue;
+        }
+        names.push(n.to_string());
+    }
+    let mut partial: Vec<String> = Vec::new();
+    for (n, v) in &state.sites {
+        if v.day.as_str() != today || !v.ok {
+            continue;
+        }
+        if !cfg_names.contains(n.as_str()) || skip_names.contains(n.as_str()) || blocked(n) {
+            continue;
+        }
+        let bad: Vec<&AccState> = v.accounts.iter().filter(|a| !a.ok).collect();
+        if bad.is_empty() {
+            continue;
+        }
+        if bad.iter().all(|a| a.msg.contains("登录失败")) {
+            continue;
+        }
+        if bad.iter().all(|a| a.msg.contains("签到奖励配置无效")) {
+            continue;
+        }
+        partial.push(n.clone());
+        if partial.len() >= 8 {
+            break;
+        }
+    }
+    (names, partial)
 }
 
 /// 扩展版自动轮跳过判定（单站场景现读 aux 文件；批量请先 `SkipAux::load`）。
@@ -1811,7 +1886,7 @@ fn count_sites(raw: &[u8]) -> usize {
     n
 }
 
-fn now_secs() -> u64 {
+pub fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -2991,6 +3066,86 @@ mod tests {
         assert!(on_disk.sites.contains_key("c"));
         assert!(on_disk.sites.contains_key("d"));
         assert!(!store.maybe_reload(), "自己刚写完不应误判为外部更新");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn topup_plan_matches_python_rules() {
+        let today = today_str();
+        let yesterday = {
+            let y = chrono::Local::now() - chrono::Duration::days(1);
+            y.format("%Y-%m-%d").to_string()
+        };
+        let now = now_secs();
+        let mut st = CheckinState::default();
+        // 昨日成功今日没跑 → 补漏；昨日失败 → 不补；今日已成功 → 不补
+        st.sites.insert("ok_y".into(), SiteState { ok: true, day: Text(Some(yesterday.clone())), ..Default::default() });
+        st.sites.insert("fail_y".into(), SiteState { ok: false, day: Text(Some(yesterday.clone())), ..Default::default() });
+        st.sites.insert("ok_t".into(), SiteState { ok: true, day: Text(Some(today.clone())), ..Default::default() });
+        // 禁用 / gateway_skip / 不在配置 → 剔除
+        st.sites.insert("disabled".into(), SiteState { ok: true, day: Text(Some(yesterday.clone())), ..Default::default() });
+        // 账号级部分失败：一条非登录失败 → 入选 partial
+        let mk_acc = |name: &str, ok: bool, msg: &str| AccState {
+            name: name.into(), idx: None, ok, day: today.clone(), msg: msg.into(), balance: None, session_mode: None,
+        };
+        st.sites.insert("part".into(), SiteState {
+            ok: true, day: Text(Some(today.clone())),
+            accounts: vec![mk_acc("part#1", true, ""), mk_acc("part#2", false, "AUTH_SESSION_LIMIT")],
+            ..Default::default()
+        });
+        st.sites.insert("all_login".into(), SiteState {
+            ok: true, day: Text(Some(today.clone())),
+            accounts: vec![mk_acc("all_login#1", false, "登录失败")],
+            ..Default::default()
+        });
+        st.sites.insert("reward_bad".into(), SiteState {
+            ok: true, day: Text(Some(today.clone())),
+            accounts: vec![mk_acc("reward_bad#1", false, "签到奖励配置无效")],
+            ..Default::default()
+        });
+        let sites = vec![
+            CheckinSite { name: "ok_y".into(), base_url: "https://a".into(), ..Default::default() },
+            CheckinSite { name: "fail_y".into(), base_url: "https://a".into(), ..Default::default() },
+            CheckinSite { name: "ok_t".into(), base_url: "https://a".into(), ..Default::default() },
+            CheckinSite { name: "disabled".into(), base_url: "https://a".into(), checkin_enabled: Some(false), ..Default::default() },
+            CheckinSite { name: "part".into(), base_url: "https://a".into(), ..Default::default() },
+            CheckinSite { name: "all_login".into(), base_url: "https://a".into(), ..Default::default() },
+            CheckinSite { name: "reward_bad".into(), base_url: "https://a".into(), ..Default::default() },
+            CheckinSite { name: "new_site".into(), base_url: "https://a".into(), ..Default::default() },
+            CheckinSite { name: "new_disabled".into(), base_url: "https://a".into(), checkin_enabled: Some(false), ..Default::default() },
+        ];
+        let (names, partial) = topup_plan(&st, &sites, &SkipAux::default(), &today, now);
+        assert_eq!(names, vec!["ok_y".to_string(), "new_site".to_string()]);
+        assert_eq!(partial, vec!["part".to_string()]);
+    }
+
+    #[test]
+    fn topup_plan_respects_session_locked_and_nontarget() {
+        let today = today_str();
+        let yesterday = {
+            let y = chrono::Local::now() - chrono::Duration::days(1);
+            y.format("%Y-%m-%d").to_string()
+        };
+        let now = now_secs();
+        let dir = ck_tmp("topplan");
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("_ck_session_locked.json"), serde_json::to_vec(&serde_json::json!({
+            "hard": {"s_lock": {"day": yesterday.clone(), "perm": true}}
+        })).unwrap()).unwrap();
+        std::fs::write(dir.join("_ck_nontarget.json"), serde_json::to_vec(&serde_json::json!({
+            "s_dead": {"day": yesterday.clone()}
+        })).unwrap()).unwrap();
+        let aux = SkipAux::load(&dir);
+        let mut st = CheckinState::default();
+        for n in ["s_lock", "s_dead", "s_live"] {
+            st.sites.insert(n.into(), SiteState { ok: true, day: Text(Some(yesterday.clone())), ..Default::default() });
+        }
+        let sites: Vec<CheckinSite> = ["s_lock", "s_dead", "s_live"]
+            .iter()
+            .map(|n| CheckinSite { name: (*n).into(), base_url: "https://a".into(), ..Default::default() })
+            .collect();
+        let (names, _) = topup_plan(&st, &sites, &aux, &today, now);
+        assert_eq!(names, vec!["s_live".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

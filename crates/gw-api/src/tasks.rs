@@ -21,13 +21,20 @@ use std::time::Duration;
 
 use crate::app::Ctx;
 
-/// 每日签到触发的本地小时（24 小时制）。可用 `GW_CHECKIN_HOUR` 覆盖。
-fn checkin_hour() -> u32 {
+/// 每日签到触发的本地小时下限（24 小时制）。可用 `GW_CHECKIN_HOUR` 覆盖。
+///
+/// 缺省 0 —— 与 Python `_daily_checkin` 一致：跨天后第一轮就签（不再等整点）；
+/// 显式设了小时数才按该时刻之后才触发每日轮（启动补跑不受此限制）。
+fn checkin_min_hour() -> u32 {
     std::env::var("GW_CHECKIN_HOUR")
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
         .filter(|h| *h < 24)
-        .unwrap_or(8)
+        .unwrap_or(0)
+}
+
+fn hour_ok() -> bool {
+    chrono::Local::now().hour() >= checkin_min_hour()
 }
 
 /// 是否启用自动签到轮。**默认关**：生产环境的签到由 Python 版负责，
@@ -38,6 +45,20 @@ fn checkin_auto_on() -> bool {
         std::env::var("GW_CHECKIN_AUTO").as_deref(),
         Ok("1") | Ok("true") | Ok("on")
     )
+}
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(default)
+}
+
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(default)
 }
 
 /// 起全部后台任务。返回的句柄不用管，随 runtime 一起结束。
@@ -288,51 +309,434 @@ fn probe_target(ctx: &Ctx) -> (String, String) {
         .unwrap_or_else(|| ("https://api.openai.com/v1/models".to_string(), String::new()))
 }
 
-/// 每日自动签到：每天 `checkin_hour()` 点后跑一轮；启动时若今天还没跑过也补一轮。
+/// 每日自动签到（与 Python `smart_gateway.py::_daily_checkin` 同口径）。
+///
+/// 调度状态机（全部在 tokio 里跑，不需要子进程）：
+/// - **启动轮**：进程启动 60 秒后，若今日全量完成标记不是今天（Rust 自己的
+///   `checkin_rust_last.txt`，或 Python 已写的 `checkin_daily_last.txt`），
+///   立刻补一轮；否则跳过。
+/// - **每日轮**：跨天后第一轮（`GW_CHECKIN_HOUR` 可设定小时下限，缺省 0 点后
+///   即触发），分片推进：每片 `GW_CHECKIN_SHARD`（缺省 260）站、整轮预算
+///   `GW_CHECKIN_BUDGET`（缺省 12000s）。只有真正覆盖全部可跑站才写完成标记；
+///   被预算/超时截断 → 记为"部分覆盖"，600 秒后继续下一轮，最多 8 轮。
+///   忙碌锁被其它轮次占用 → 600 秒后重试，不计失败。
+///   异常 → 退避 30/60/90 分钟，同日最多 3 次。
+/// - **补漏看门狗**：全量完成后，若今日补漏标记（`checkin_rust_topup_last.txt` /
+///   Python `checkin_topup_last.txt`）不是今天，自动补签"昨日成功、今日尚无
+///   结果"的站 + 新站 + 账号级部分失败站（见 `_auto_topup.py` 口径）；
+///   失败按 30/60 分钟退避，连续 3 次降到 6 小时。
+///
+/// 共存约束：`GW_CHECKIN_AUTO` 缺省仍为 OFF，只有显式打开（并停掉 Python 侧
+/// 签到线程）才会调度；Rust 只读 Python 的完成标记、只写自己的 `checkin_rust_*`
+/// 标记，绝不改 Python 的 marker / 脚本。
 fn spawn_checkin(ctx: Ctx) {
     tokio::spawn(async move {
-        // 启动后 60 秒再跑，等配置和网络就绪（Python 版也是延迟启动）
         tokio::time::sleep(Duration::from_secs(60)).await;
-        let marker = ctx
+        let root = ctx
             .checkin
             .config_path
             .parent()
-            .map(|p| p.join("checkin_rust_last.txt"));
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let mk = root.join("checkin_rust_last.txt");
+        let tpk = root.join("checkin_rust_topup_last.txt");
+        let py_dm = root.join("checkin_daily_last.txt");
+        let py_tp = root.join("checkin_topup_last.txt");
+        let marker_read = |p: &std::path::Path| -> String {
+            std::fs::read_to_string(p)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default()
+        };
+        let day_done = |today: &str| marker_read(&mk) == today || marker_read(&py_dm) == today;
+        let topup_done = |today: &str| marker_read(&tpk) == today || marker_read(&py_tp) == today;
+        let mark = |p: &std::path::Path, today: &str| {
+            // 原子写：半截日期会让「今日已跑」判定错乱，可能重复轮或永不轮
+            let _ = gw_runtime::registry::atomic_write(p, today.as_bytes());
+        };
+
+        // ---- 启动轮 ----
+        let today0 = gw_runtime::checkin::today_str();
+        let mut start_partial = false;
+        if day_done(&today0) {
+            tracing::info!("启动签到今日已跑过，跳过（防每次重启全量重跑）");
+            if marker_read(&mk) != today0 {
+                mark(&mk, &today0);
+            }
+        } else {
+            tracing::info!("启动签到开始（已签站点由 run_all 逐站跳过）");
+            match run_full_round(&ctx).await {
+                Ok(RoundOutcome::Complete) => {
+                    tracing::info!("启动签到完成（今日全覆盖）");
+                    mark(&mk, &today0);
+                }
+                Ok(RoundOutcome::Partial) => {
+                    start_partial = true;
+                    tracing::info!("启动签到仅部分覆盖（仍有待跑站），不落完成标记，待每日轮继续");
+                }
+                Ok(RoundOutcome::Busy) => {
+                    start_partial = true;
+                    tracing::info!("启动签到: 已有签到在跑，稍后重试");
+                }
+                Err(e) => tracing::warn!(error = %e, "启动签到异常（将自动重试）"),
+            }
+        }
+
+        // ---- 主循环状态（与 Python `_daily_checkin` 的循环变量一一对应）----
+        let mut last_day = String::new();
+        let mut daily_try_day = String::new();
+        let mut daily_try_count = 0u32;
+        let mut daily_next_try: tokio::time::Instant = if start_partial {
+            tokio::time::Instant::now() + Duration::from_secs(600)
+        } else {
+            tokio::time::Instant::now()
+        };
+        let mut partial_count = 0u32;
+        let mut tp_try_day = String::new();
+        let mut tp_try = 0u32;
+        let mut tp_next = tokio::time::Instant::now();
         loop {
             let today = gw_runtime::checkin::today_str();
-            let ran_today = marker
-                .as_ref()
-                .and_then(|p| std::fs::read_to_string(p).ok())
-                .map(|s| s.trim() == today)
-                .unwrap_or(false);
-            let hour = chrono::Local::now().hour();
-            let due = !ran_today && hour >= checkin_hour();
-            if due {
-                // 与手动触发共用互斥：抢占失败说明已有轮次在跑，跳过
-                if !ctx.checkin.running.swap(true, Ordering::SeqCst) {
-                    tracing::info!("开始每日自动签到轮");
-                    let out = crate::admin::run_checkin(&ctx, false, false, &[], 16).await;
-                    ctx.checkin.running.store(false, Ordering::SeqCst);
-                    match out {
-                        Ok(v) => {
-                            tracing::info!(
-                                attempted = v["attempted"].as_u64().unwrap_or(0),
-                                success = v["success"].as_u64().unwrap_or(0),
-                                "每日签到轮完成"
-                            );
-                            if let Some(p) = &marker {
-                                // 原子写：半截日期会让「今日已跑」判定错乱，可能重复轮或永不轮
-                                let _ = gw_runtime::registry::atomic_write(p, today.as_bytes());
+            if daily_try_day != today {
+                daily_try_day = today.clone();
+                daily_try_count = 0;
+                daily_next_try = tokio::time::Instant::now();
+            }
+            if tp_try_day != today {
+                tp_try_day = today.clone();
+                tp_try = 0;
+                tp_next = tokio::time::Instant::now();
+            }
+            let now_i = tokio::time::Instant::now();
+            if last_day != today && now_i >= daily_next_try && hour_ok() {
+                if day_done(&today) {
+                    last_day = today.clone();
+                    daily_try_count = 0;
+                    tracing::info!("每日签到今日已完成，跳过（防重启重复全量）");
+                } else {
+                    tracing::info!("每日签到开始（跨日自动）");
+                    match run_full_round(&ctx).await {
+                        Ok(RoundOutcome::Complete) => {
+                            mark(&mk, &today);
+                            last_day = today.clone();
+                            daily_try_count = 0;
+                            partial_count = 0;
+                            tracing::info!("每日签到完成（今日全覆盖）");
+                        }
+                        Ok(RoundOutcome::Partial) => {
+                            partial_count += 1;
+                            daily_next_try =
+                                tokio::time::Instant::now() + Duration::from_secs(600);
+                            if partial_count <= 8 {
+                                tracing::info!(
+                                    partial_count,
+                                    "每日签到仅部分覆盖（仍有待跑站），10 分钟后继续"
+                                );
+                            } else {
+                                last_day = today.clone();
+                                tracing::warn!(
+                                    "每日签到部分覆盖已续跑 8 轮，今日不再补跑（剩余为反复失败站）"
+                                );
                             }
                         }
-                        Err(e) => tracing::warn!(error = %e, "每日签到轮失败"),
+                        Ok(RoundOutcome::Busy) => {
+                            daily_next_try =
+                                tokio::time::Instant::now() + Duration::from_secs(600);
+                            tracing::info!("每日签到: 已有签到在跑，10 分钟后重试");
+                        }
+                        Err(e) => {
+                            daily_try_count += 1;
+                            let wait = (1800 * daily_try_count as u64).min(5400);
+                            daily_next_try =
+                                tokio::time::Instant::now() + Duration::from_secs(wait);
+                            if daily_try_count >= 3 {
+                                last_day = today.clone();
+                                tracing::warn!(error = %e, "每日签到连续失败 3 次，今日停止重试，明天继续");
+                            } else {
+                                tracing::warn!(
+                                    error = %e,
+                                    attempt = daily_try_count,
+                                    wait_secs = wait,
+                                    "每日签到异常，稍后重试"
+                                );
+                            }
+                        }
                     }
                 }
             }
-            // 每 10 分钟检查一次"今天是否到点还没跑"
-            tokio::time::sleep(Duration::from_secs(10 * 60)).await;
+            // 补漏看门狗：全量已完成 / 今日标记已存在但补漏未成功时自动补跑。
+            if last_day == today && tokio::time::Instant::now() >= tp_next {
+                if !topup_done(&today) {
+                    if run_topup(&ctx).await {
+                        tp_try = 0;
+                        tp_next = tokio::time::Instant::now();
+                    } else {
+                        tp_try += 1;
+                        if tp_try >= 3 {
+                            tp_next =
+                                tokio::time::Instant::now() + Duration::from_secs(6 * 3600);
+                            tracing::warn!("自动补漏连续失败 3 次，今日降低重试频率");
+                        } else {
+                            tp_next = tokio::time::Instant::now()
+                                + Duration::from_secs(1800 * tp_try as u64);
+                            tracing::warn!(attempt = tp_try, "自动补漏未完成，稍后重试");
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(300)).await;
         }
     });
+}
+
+/// 全量轮结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoundOutcome {
+    /// 今日所有可跑站都覆盖了（或本轮有结果且已跑空），可以写完成标记。
+    Complete,
+    /// 预算 / 超时耗尽，还有站没跑到 —— 不写完成标记，稍后续跑。
+    Partial,
+    /// 已有别的签到轮 / 进程占着忙碌锁。
+    Busy,
+}
+
+/// 分片推进全量轮（Rust 版 `_checkin_round.py` + `_run_full_round` 的合并）。
+///
+/// 每片 `shard` 站（按最久未跑优先），整轮预算 `budget` 秒；某片被
+/// `_ROUND_TIMEOUT`(1500s) 截断时下一片保持同尺寸继续，只有真正跑空才收尾。
+async fn run_full_round(ctx: &Ctx) -> Result<RoundOutcome, String> {
+    let workers = env_usize("GW_CHECKIN_WORKERS", 24).clamp(1, 32);
+    let shard = env_usize("GW_CHECKIN_SHARD", 260).max(1);
+    let budget = env_u64("GW_CHECKIN_BUDGET", 12000);
+    let t0 = tokio::time::Instant::now();
+    let mut total_checked = 0usize;
+    let mut rounds = 0usize;
+    loop {
+        rounds += 1;
+        if ctx
+            .checkin
+            .running
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(RoundOutcome::Busy);
+        }
+        let out = crate::admin::run_checkin_limited(ctx, false, false, &[], workers, Some(shard))
+            .await;
+        ctx.checkin
+            .running
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let v = match out {
+            Ok(v) => v,
+            Err(e) => return Err(format!("{e}")),
+        };
+        if v["busy_skip"].as_bool() == Some(true) {
+            return Ok(RoundOutcome::Busy);
+        }
+        let attempted = v["attempted"].as_u64().unwrap_or(0) as usize;
+        let completed = v["results"].as_array().map(|a| a.len()).unwrap_or(attempted);
+        let truncated = v["truncated"].as_bool().unwrap_or(false);
+        total_checked += completed;
+        tracing::info!(
+            shard = rounds,
+            shard_size = shard,
+            checked = completed,
+            total = total_checked,
+            truncated,
+            elapsed = t0.elapsed().as_secs(),
+            "签到分片完成"
+        );
+        if attempted == 0 {
+            // 本轮之前已经有站跑完结果，且这轮没有待跑站 → 真的跑空了；
+            // 从头到尾 0 结果 → 不算完成（Python 的 "nothing to do" 硬闸）。
+            return Ok(if total_checked > 0 && !truncated {
+                RoundOutcome::Complete
+            } else {
+                RoundOutcome::Partial
+            });
+        }
+        if completed == 0 {
+            // 有目标但一个都没完成（全被超时截断）→ 不算覆盖，交给下一轮。
+            return Ok(RoundOutcome::Partial);
+        }
+        // 固定分片大小 260（与 Python `CK_SHARD` 一致）：已完成的站下一片会被
+        // "今日已成功" 逐站跳过，队列自然前移；`completed < shard` 且未被截断
+        // 说明整轮真的跑空了。
+        if !truncated && completed < shard {
+            return Ok(RoundOutcome::Complete);
+        }
+        if truncated {
+            tracing::info!("签到分片被超时截断，继续下一片");
+        }
+        if t0.elapsed().as_secs() > budget {
+            tracing::warn!("签到轮预算耗尽（{budget}s），仍有待跑站，稍后继续");
+            return Ok(RoundOutcome::Partial);
+        }
+    }
+}
+
+/// 读今日状态里还没覆盖到的名字（`_auto_topup.py::_remaining`）。
+fn topup_remaining(ctx: &Ctx, names: &[String], today: &str) -> Vec<String> {
+    let st = ctx.checkin_state.snapshot();
+    names
+        .iter()
+        .filter(|n| !matches!(st.sites.get(n.as_str()), Some(v) if v.day.as_str() == today))
+        .cloned()
+        .collect()
+}
+
+/// 逐块 force 签到（`_auto_topup.py::_run_chunks` 的 Rust 版）。
+///
+/// 每块用 `run_checkin(force=true, only=chunk, workers)`，单块硬超时
+/// `chunk_timeout` 秒；到墙钟 `deadline` 就停，剩余站留给下一轮。返回实际
+/// 跑过的块数（仅日志用）。
+async fn run_topup_chunks(
+    ctx: &Ctx,
+    names: &[String],
+    chunk_size: usize,
+    workers: usize,
+    chunk_timeout: u64,
+    deadline: tokio::time::Instant,
+    tag: &str,
+) -> usize {
+    if names.is_empty() || chunk_size == 0 {
+        return 0;
+    }
+    let chunks: Vec<Vec<String>> = names.chunks(chunk_size).map(|c| c.to_vec()).collect();
+    let mut ran = 0usize;
+    for (idx, chunk) in chunks.iter().enumerate() {
+        if tokio::time::Instant::now() >= deadline {
+            tracing::warn!(tag, idx, total = chunks.len(), "自动补漏预算耗尽，剩余块留给下一轮");
+            break;
+        }
+        if ctx
+            .checkin
+            .running
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            tracing::warn!(tag, idx, "自动补漏: 已有签到在跑，结束补漏待重试");
+            break;
+        }
+        tracing::info!(tag, idx = idx + 1, total = chunks.len(), sites = chunk.len(), "补漏块开始");
+        let fut = crate::admin::run_checkin(ctx, false, true, chunk, workers);
+        let r = tokio::time::timeout(Duration::from_secs(chunk_timeout), fut).await;
+        ctx.checkin
+            .running
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        match r {
+            Ok(Ok(v)) => {
+                if v["busy_skip"].as_bool() == Some(true) {
+                    tracing::warn!(tag, idx, "自动补漏: 忙碌锁被占，等待下轮重试");
+                    break;
+                }
+                ran += 1;
+                tracing::info!(
+                    tag,
+                    idx = idx + 1,
+                    ok = v["success"].as_u64().unwrap_or(0),
+                    attempted = v["attempted"].as_u64().unwrap_or(0),
+                    "补漏块完成"
+                );
+            }
+            Ok(Err(e)) => tracing::warn!(tag, idx, error = %e, "补漏块失败"),
+            Err(_) => tracing::warn!(tag, idx, timeout = chunk_timeout, "补漏块超时，继续下一块"),
+        }
+    }
+    ran
+}
+
+/// 自动补漏（`_auto_topup.py` + 网关 `_auto_topup` 的 Rust 版）。
+///
+/// 返回 `true` = 可以写今日补漏标记（全部补完或无事可做 / 有进展）；
+/// `false` = 忙碌等待超时 / 完全没有进展，交给看门狗按 30/60 分钟退避重试。
+async fn run_topup(ctx: &Ctx) -> bool {
+    let root = ctx
+        .checkin
+        .config_path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let today = gw_runtime::checkin::today_str();
+    let cfg = match ctx.checkin.load_config() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "自动补漏读取配置失败");
+            return false;
+        }
+    };
+    let now = gw_runtime::checkin::now_secs();
+    let aux = gw_runtime::checkin::SkipAux::load(&root);
+    let st = ctx.checkin_state.snapshot();
+    let (names, mut partial) = gw_runtime::checkin::topup_plan(&st, &cfg.sites, &aux, &today, now);
+    tracing::info!(
+        targets = names.len(),
+        partial = partial.len(),
+        "自动补漏开始"
+    );
+    if names.is_empty() && partial.is_empty() {
+        return true;
+    }
+    // 忙碌锁等待：Python 最长可持锁 5400s；等待上限可用 CK_TOPUP_LOCK_WAIT 覆盖。
+    if gw_runtime::checkin::busy_lock_live(&root) {
+        let wait = env_u64("GW_CHECKIN_TOPUP_LOCK_WAIT", 1800).max(60);
+        let t0 = tokio::time::Instant::now();
+        tracing::info!(wait_secs = wait, "自动补漏等待忙碌锁释放");
+        while gw_runtime::checkin::busy_lock_live(&root)
+            && t0.elapsed().as_secs() < wait
+        {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        if gw_runtime::checkin::busy_lock_live(&root) {
+            tracing::warn!("自动补漏等待忙碌锁超时，稍后重试");
+            return false;
+        }
+    }
+    let t0 = tokio::time::Instant::now();
+    let budget = env_u64("GW_CHECKIN_TOPUP_BUDGET", 900).max(120);
+    let deadline = t0 + Duration::from_secs(budget);
+    if !names.is_empty() {
+        // 第一遍: 5 站/块，4 并发，单块 300s 硬超时（慢站按块隔离）。
+        run_topup_chunks(ctx, &names, 5, 4, 300, deadline, "chunk").await;
+        // 第二遍: 仍没有今日结果的站，4 站/块、2 并发，最多 20 站。
+        let left = topup_remaining(ctx, &names, &today);
+        if !left.is_empty() {
+            let take = left.len().min(20);
+            tracing::info!(left = left.len(), take, "自动补漏重试");
+            run_topup_chunks(ctx, &left[..take], 4, 2, 150, deadline, "retry").await;
+        }
+        // 第三遍: 只剩 1-3 个硬慢站时单并发顺序跑，300s 硬超时。
+        let left = topup_remaining(ctx, &names, &today);
+        if !left.is_empty() && left.len() <= 3 {
+            tracing::info!(slow = left.len(), "自动补漏慢站单并发");
+            run_topup_chunks(ctx, &left, left.len(), 1, 300, deadline, "slow").await;
+        }
+    }
+    // 账号级补口：站点已成功、个别账号因会话/网络失败；主补漏超过 10 分钟则跳过。
+    if t0.elapsed().as_secs() < 600 {
+        let st_mid = ctx.checkin_state.snapshot();
+        let (_, p2) =
+            gw_runtime::checkin::topup_plan(&st_mid, &cfg.sites, &aux, &today, now);
+        partial = p2;
+        if !partial.is_empty() {
+            tracing::info!(partial = partial.len(), "自动补漏账号级补口");
+            run_topup_chunks(ctx, &partial, 4, 2, 150, deadline, "partial").await;
+        }
+    }
+    let left = topup_remaining(ctx, &names, &today);
+    let st2 = ctx.checkin_state.snapshot();
+    let revived = names
+        .iter()
+        .filter(|n| matches!(st2.sites.get(n.as_str()), Some(v) if v.day.as_str() == today && v.ok))
+        .count();
+    tracing::info!(
+        targets = names.len(),
+        revived,
+        left = left.len(),
+        "自动补漏结束"
+    );
+    if !names.is_empty() && left.len() == names.len() {
+        tracing::warn!("自动补漏无进展（忙碌/超时），稍后重试");
+        return false;
+    }
+    true
 }
 
 /// `chrono::Timelike::hour` 的小包装，避免到处 use。
