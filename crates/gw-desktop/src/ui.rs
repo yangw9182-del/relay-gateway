@@ -995,6 +995,13 @@ impl NativeApp {
                 let enabled = p.get("enabled").and_then(Value::as_bool).unwrap_or(true);
                 let models = jarr(p, "models");
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0;
+                    let (pv_tk, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
+                    ui.painter().rect_filled(
+                        pv_tk,
+                        CornerRadius::same(1),
+                        if signed_in { col.accent } else { pt::a(col.muted, 0.55) },
+                    );
                     ui.label(RichText::new(&label).size(13.5).strong().color(col.ink));
                     ui.label(
                         RichText::new(format!("{pid}*"))
@@ -1058,18 +1065,27 @@ impl NativeApp {
                 if !models.is_empty() {
                     ui.add_space(2.0);
                     ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                        let info = col.info();
                         for m in models.iter().take(10) {
                             if let Some(ms) = m.as_str() {
-                                ui.label(
-                                    RichText::new(format!(" {ms} "))
-                                        .size(10.8)
-                                        .color(col.info())
-                                        .background_color(pt::a(col.info(), 0.10)),
-                                );
+                                egui::Frame::new()
+                                    .fill(pt::a(info, if col.dark { 0.15 } else { 0.085 }))
+                                    .stroke(Stroke::new(1.0, pt::a(info, if col.dark { 0.32 } else { 0.26 })))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(6, 2))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(ms)
+                                                .size(10.6)
+                                                .monospace()
+                                                .color(if col.dark { info } else { pt::mix(info, col.ink, 0.30) }),
+                                        );
+                                    });
                             }
                         }
                         if models.len() > 10 {
-                            ui.label(RichText::new(format!("+{}", models.len() - 10)).size(10.8).color(col.muted));
+                            ui.label(RichText::new(format!("+{}", models.len() - 10)).size(10.6).color(col.muted));
                         }
                     });
                 }
@@ -1128,12 +1144,19 @@ impl NativeApp {
                     let prompts = jarr(m, "prompts");
                     ui.horizontal_wrapped(|ui| {
                         let tone = if mtype == "api" { col.warn() } else { col.info() };
-                        ui.label(
-                            RichText::new(if mtype == "api" { " API Key " } else { " 浏览器登录 " })
-                                .size(10.5)
-                                .color(tone)
-                                .background_color(pt::a(tone, 0.12)),
-                        );
+                        egui::Frame::new()
+                            .fill(pt::a(tone, if col.dark { 0.16 } else { 0.10 }))
+                            .stroke(Stroke::new(1.0, pt::a(tone, 0.32)))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(if mtype == "api" { "API Key" } else { "浏览器登录" })
+                                        .size(10.5)
+                                        .strong()
+                                        .color(tone),
+                                );
+                            });
                         ui.label(RichText::new(&mlabel).size(12.0).color(col.ink));
                         // §4.442：select 提示（部署类型 / 站点）→ 小型下拉框；其值决定后续 text 提示是否显示
                         let mut sel_vals: Vec<(String, String)> = Vec::new();
@@ -1302,6 +1325,14 @@ impl NativeApp {
             let mut reopen = false;
             card(ui, col, |ui| {
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0;
+                    let fl_tk = match fl.status.as_str() {
+                        "pending" => col.warn(),
+                        "done" => col.ok(),
+                        _ => col.bad(),
+                    };
+                    let (ft, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
+                    ui.painter().rect_filled(ft, CornerRadius::same(1), fl_tk);
                     ui.label(
                         RichText::new(format!("Provider 登录：{}", fl.label))
                             .size(13.5)
@@ -1320,18 +1351,39 @@ impl NativeApp {
                     });
                 });
                 if !fl.error.is_empty() {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(format!("登录失败：{}", fl.error)).size(12.0).color(col.bad()));
+                    ui.add_space(6.0);
+                    let tone = col.bad();
+                    egui::Frame::new()
+                        .fill(pt::a(tone, if col.dark { 0.10 } else { 0.07 }))
+                        .stroke(Stroke::new(1.0, pt::a(tone, 0.38)))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 7.0;
+                                let (dot, _) = ui.allocate_exact_size(Vec2::new(7.0, 7.0), Sense::hover());
+                                ui.painter().circle_filled(dot.center(), 3.5, tone);
+                                ui.label(RichText::new(format!("登录失败：{}", fl.error)).size(11.8).color(tone));
+                            });
+                        });
                 } else if fl.status == "pending" {
                     if !fl.instructions.is_empty() {
                         ui.add_space(4.0);
                         ui.label(RichText::new(&fl.instructions).size(12.0).color(col.ink));
                     }
                     if !fl.user_code.is_empty() {
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("一次性授权码：").size(12.0).color(col.muted));
-                            ui.label(RichText::new(&fl.user_code).size(17.0).strong().monospace().color(col.ink));
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            egui::Frame::new()
+                                .fill(pt::mix(col.surface, col.accent, if col.dark { 0.10 } else { 0.06 }))
+                                .stroke(Stroke::new(1.0, pt::a(col.accent, 0.35)))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(12, 4))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(&fl.user_code).size(18.0).strong().monospace().color(col.accent));
+                                });
+                            ui.label(RichText::new("一次性授权码").size(11.6).color(col.muted));
                             if btn_small(ui, col, "复制授权码").clicked() {
                                 copy_code = true;
                             }
@@ -1341,18 +1393,23 @@ impl NativeApp {
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             let show = if fl.url.is_empty() { &fl.verification_uri } else { &fl.url };
-                            ui.label(RichText::new(format!("授权地址：{}", trunc(show, 110))).size(11.4).color(col.muted));
+                            ui.label(RichText::new(format!("授权地址：{}", trunc(show, 110))).size(11.4).color(col.info()).monospace()).on_hover_text(show);
                             if btn_small(ui, col, "重新打开浏览器").clicked() {
                                 reopen = true;
                             }
                         });
                     }
                     ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("已每 2 秒自动轮询授权状态，请在浏览器中完成登录后返回，本页会自动刷新…")
-                            .size(11.6)
-                            .color(col.muted),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (pd, _) = ui.allocate_exact_size(Vec2::new(6.0, 12.0), Sense::hover());
+                        ui.painter().circle_filled(Pos2::new(pd.min.x + 3.0, pd.center().y), 2.2, pt::a(col.accent, 0.70));
+                        ui.label(
+                            RichText::new("已每 2 秒自动轮询授权状态，请在浏览器中完成登录后返回，本页会自动刷新…")
+                                .size(11.6)
+                                .color(col.muted),
+                        );
+                    });
                 }
             });
             if copy_code {
@@ -3418,8 +3475,9 @@ impl NativeApp {
                     for g in rows {
                         let id = jstr(g, "id").to_string();
                         let on = jbool(g, "enabled");
-                        ui.label(RichText::new(trunc(jstr(g, "name"), 32)).size(12.5).color(col.ink)).on_hover_text(jstr(g, "name"));
-                        ui.label(RichText::new(trunc(jstr(g, "path"), 28)).size(12.0).color(col.muted));
+                        ui.label(RichText::new(trunc(jstr(g, "name"), 32)).size(12.5).strong().color(col.ink)).on_hover_text(jstr(g, "name"));
+                        let g_path = jstr(g, "path");
+                        ui.label(RichText::new(trunc(g_path, 28)).size(11.4).monospace().color(col.muted)).on_hover_text(g_path);
                         ui.label(RichText::new(format!("{}", jint(g, "accounts"))).size(12.2).color(col.ink).monospace());
                         let g_alive = jint(g, "alive");
                         let g_cooled = jint(g, "cooled");
@@ -3524,8 +3582,9 @@ impl NativeApp {
                         let gid = jstr(a, "gid").to_string();
                         let name = jstr(a, "name").to_string();
                         let on = jbool(a, "enabled");
-                        ui.label(RichText::new(trunc(jstr(a, "group_name"), 22)).size(12.2).color(col.ink));
-                        ui.label(RichText::new(trunc(&name, 24)).size(12.2).color(col.ink)).on_hover_text(&name);
+                        let gname = jstr(a, "group_name").to_string();
+                        ui.label(RichText::new(trunc(&gname, 22)).size(12.2).strong().color(col.ink)).on_hover_text(&gname);
+                        ui.label(RichText::new(trunc(&name, 24)).size(12.2).strong().color(col.ink)).on_hover_text(&name);
                         ui.label(RichText::new(if jstr(a, "tier").is_empty() { "-" } else { jstr(a, "tier") }).size(12.0).color(col.muted));
                         let a_models = jint(a, "models_count");
                         ui.label(RichText::new(format!("{}", a_models)).size(12.0).color(if a_models > 0 { col.ink } else { col.muted }).monospace());
@@ -4248,7 +4307,9 @@ impl NativeApp {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             search_box(ui, col, "搜索模型 ID / 名称…", &mut q, &mut q_changed);
-            ui.label(RichText::new(format!("共 {} 个模型键", group_num(jint(&data, "count")))).size(12.0).color(col.muted));
+            ui.add_space(4.0);
+            ui.spacing_mut().item_spacing.x = 5.0;
+            pill(ui, col, &format!("共 {} 个模型键", group_num(jint(&data, "count"))), col.info());
         });
         ui.add_space(8.0);
         if q_changed {
@@ -4278,9 +4339,11 @@ impl NativeApp {
                 row_end(ui);
                 for m in filtered.iter().take(shown) {
                     ui.label(RichText::new(trunc(jstr(m, "key"), 52)).size(12.2).color(col.ink).monospace());
-                    ui.label(RichText::new(trunc(jstr(m, "model"), 34)).size(12.0).color(col.muted));
-                    ui.label(RichText::new(format!("{}", jint(m, "spellings_count"))).size(12.0).color(col.ink));
-                    ui.label(RichText::new(format!("{}", jint(m, "accounts_alive"))).size(12.0).color(if jint(m, "accounts_alive") > 0 { col.ok() } else { col.bad() }));
+                    ui.label(RichText::new(trunc(jstr(m, "model"), 34)).size(12.0).color(col.muted).monospace());
+                    let sp = jint(m, "spellings_count");
+                    ui.label(RichText::new(group_num(sp)).size(12.0).color(if sp > 0 { col.ink } else { col.muted }).monospace());
+                    let al = jint(m, "accounts_alive");
+                    ui.label(RichText::new(group_num(al)).size(12.0).color(if al > 0 { col.ok() } else { col.bad() }).monospace());
                     if jbool(m, "free") {
                         pill(ui, col, "免费", col.ok());
                     } else if jbool(m, "exposed") {
@@ -4329,13 +4392,14 @@ impl NativeApp {
                     row_end(ui);
                     for c in rows {
                         ui.label(RichText::new(trunc(jstr(c, "model"), 36)).size(12.0).color(col.ink).monospace());
-                        ui.label(RichText::new(trunc(jstr(c, "account"), 20)).size(12.0).color(col.muted));
+                        ui.label(RichText::new(trunc(jstr(c, "account"), 20)).size(12.0).color(col.muted).monospace());
                         let ms = jint(c, "ms");
                         let ms_col = if ms <= 1500 { col.ok() } else if ms <= 6000 { col.ink } else { col.warn() };
-                        ui.label(RichText::new(format!("{} ms", ms)).size(12.0).color(ms_col).monospace());
+                        ui.label(RichText::new(format!("{} ms", group_num(ms))).size(12.0).color(ms_col).monospace());
                         let ttft = jint(c, "ttft_ms");
-                        ui.label(RichText::new(format!("{} ms", ttft)).size(12.0).color(if ttft > 0 { col.ink } else { col.muted }).monospace());
-                        ui.label(RichText::new(format!("{} / {}", jint(c, "prompt_tokens"), jint(c, "completion_tokens"))).size(12.0).color(col.muted).monospace());
+                        let ttft_txt = if ttft > 0 { format!("{} ms", group_num(ttft)) } else { "-".to_string() };
+                        ui.label(RichText::new(ttft_txt).size(12.0).color(if ttft > 0 { col.ink } else { col.muted }).monospace());
+                        ui.label(RichText::new(format!("{} / {}", group_num(jint(c, "prompt_tokens")), group_num(jint(c, "completion_tokens")))).size(12.0).color(col.muted).monospace());
                         let ok = c.get("ok").and_then(|x| x.as_bool()).unwrap_or(jint(c, "ok") > 0);
                         pill(ui, col, if ok { "成功" } else { "失败" }, if ok { col.ok() } else { col.bad() });
                         row_end(ui);
@@ -4357,7 +4421,10 @@ impl NativeApp {
                     row_end(ui);
                     for r in recent.iter().take(80) {
                         let ok = jbool(r, "ok");
-                        ui.label(RichText::new(trunc(jstr(r, "name"), 34)).size(12.0).color(col.ink)).on_hover_text(jstr(r, "message"));
+                        let rname = jstr(r, "name");
+                        let rmsg = jstr(r, "message");
+                        let rt_txt = if rmsg.is_empty() { rname.to_string() } else { format!("{rname}\n{rmsg}") };
+                        ui.label(RichText::new(trunc(rname, 34)).size(12.0).strong().color(col.ink)).on_hover_text(rt_txt);
                         pill(ui, col, if ok { "成功" } else { "失败" }, if ok { col.ok() } else { col.bad() });
                         let inc = jf(r, "today_in");
                         let (inc_txt, inc_col) = if inc > 0.0 {
@@ -4369,7 +4436,7 @@ impl NativeApp {
                         };
                         ui.label(RichText::new(inc_txt).size(12.0).strong().color(inc_col).monospace());
                         ui.label(RichText::new(format!("{:.2}", jf(r, "balance"))).size(12.0).color(col.ink).monospace());
-                        ui.label(RichText::new(ago(jint(r, "ts"))).size(11.8).color(col.muted));
+                        ui.label(RichText::new(ago(jint(r, "ts"))).size(11.8).color(col.muted).monospace());
                         row_end(ui);
                     }
                 });
@@ -4429,9 +4496,9 @@ impl NativeApp {
                     row_end(ui);
                     for r in rows {
                         let ok = jbool(r, "ok");
-                        ui.label(RichText::new(ago(jint(r, "ts"))).size(11.8).color(col.muted));
+                        ui.label(RichText::new(ago(jint(r, "ts"))).size(11.8).color(col.muted).monospace());
                         ui.label(RichText::new(trunc(jstr(r, "model"), 30)).size(12.0).color(col.ink).monospace());
-                        ui.label(RichText::new(trunc(jstr(r, "account"), 18)).size(12.0).color(col.muted));
+                        ui.label(RichText::new(trunc(jstr(r, "account"), 18)).size(12.0).color(col.muted).monospace());
                         let ms = jint(r, "ms");
                         let ms_col = if ms <= 1500 {
                             col.ok()
@@ -4445,7 +4512,9 @@ impl NativeApp {
                         let cost = jf(r, "cost_usd");
                         ui.label(RichText::new(format!("{:.4}", cost)).size(11.8).color(if cost > 0.0 { col.ink } else { col.muted }).monospace());
                         pill(ui, col, if ok { "成功" } else { "失败" }, if ok { col.ok() } else { col.bad() });
-                        ui.label(RichText::new(trunc(jstr(r, "note"), 24)).size(11.5).color(col.muted)).on_hover_text(jstr(r, "note"));
+                        let note = jstr(r, "note");
+                        let note_col = if !ok && !note.is_empty() { col.bad() } else { col.muted };
+                        ui.label(RichText::new(trunc(note, 24)).size(11.5).color(note_col)).on_hover_text(note);
                         row_end(ui);
                     }
                 });
@@ -4641,12 +4710,13 @@ impl NativeApp {
                         }
                         row_end(ui);
                         for s in samples.iter().take(30) {
-                            ui.label(RichText::new(trunc(jstr(s, "url"), 36)).size(11.5).color(col.ink).monospace());
+                            let url = jstr(s, "url");
+                            ui.label(RichText::new(trunc(&url, 36)).size(11.5).color(col.ink).monospace()).on_hover_text(url);
                             ui.label(RichText::new(jstr(s, "region")).size(11.4).color(col.muted).monospace());
                             ui.label(RichText::new(jstr(s, "country")).size(11.4).color(col.muted).monospace());
                             let lat = jint(s, "latency_ms");
                             let lat_col = if jint(s, "ok") <= 0 { col.bad() } else if lat <= 1500 { col.ok() } else if lat <= 6000 { col.ink } else { col.warn() };
-                            ui.label(RichText::new(format!("{} ms", lat)).size(11.6).color(lat_col).monospace());
+                            ui.label(RichText::new(format!("{} ms", group_num(lat))).size(11.6).color(lat_col).monospace());
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
                                 let (dr, _) = ui.allocate_exact_size(Vec2::new(6.0, 12.0), Sense::hover());
@@ -4654,9 +4724,9 @@ impl NativeApp {
                                 ui.painter().circle_filled(Pos2::new(dr.min.x + 3.0, dr.center().y), 3.0, pt::a(dot, 0.22));
                                 ui.painter().circle_filled(Pos2::new(dr.min.x + 3.0, dr.center().y), 1.6, dot);
                                 if jint(s, "ok") > 0 {
-                                    ui.label(RichText::new("可用").size(11.5).color(col.ok()));
+                                    ui.label(RichText::new("可用").size(11.5).strong().color(col.ok()));
                                 } else {
-                                    ui.label(RichText::new("异常").size(11.5).color(col.bad()));
+                                    ui.label(RichText::new("异常").size(11.5).strong().color(col.bad()));
                                 }
                             });
                             row_end(ui);
@@ -4751,10 +4821,10 @@ impl NativeApp {
                         let rq = jint(pt_entry, "requests");
                         let (rr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
                         let p = ui.painter().clone();
-                        let name = fit_text_right(&p, jstr(pt_entry, "provider"), rr.width() * 0.42, &pt::ui_font(12.0));
-                        p.text(Pos2::new(rr.min.x + 1.0, rr.min.y + 9.0), Align2::LEFT_CENTER, &name, pt::ui_font(12.0), col.ink);
+                        let name = fit_text_right(&p, jstr(pt_entry, "provider"), rr.width() * 0.42, &pt::bold_font(12.0));
+                        p.text(Pos2::new(rr.min.x + 1.0, rr.min.y + 9.0), Align2::LEFT_CENTER, &name, pt::bold_font(12.0), col.ink);
                         let meta = format!("{} 次 · {:.1}%", group_num(rq), rq as f32 / total_req * 100.0);
-                        p.text(Pos2::new(rr.max.x - 30.0, rr.min.y + 9.0), Align2::RIGHT_CENTER, &meta, pt::ui_font(11.5), col.muted);
+                        p.text(Pos2::new(rr.max.x - 30.0, rr.min.y + 9.0), Align2::RIGHT_CENTER, &meta, pt::mono_font(11.4), col.muted);
                         p.text(Pos2::new(rr.max.x - 1.0, rr.min.y + 9.0), Align2::RIGHT_CENTER, &format!("${:.4}", jf(pt_entry, "cost_usd")), pt::mono_font(11.2), col.ink);
                         let track = Rect::from_min_max(Pos2::new(rr.min.x + 1.0, rr.max.y - 7.0), Pos2::new(rr.max.x - 1.0, rr.max.y - 3.0));
                         p.rect_filled(track, CornerRadius::same(2), pt::mix(col.surface, col.accent, if col.dark { 0.10 } else { 0.07 }));
@@ -4817,7 +4887,27 @@ impl NativeApp {
             }
             search_box(ui, col, "搜索插件…", &mut q, &mut q_changed);
             pill(ui, col, if jbool(&status, "enabled") { "运行时已启用" } else { "运行时未启用" }, if jbool(&status, "enabled") { col.ok() } else { col.warn() });
-            ui.label(RichText::new(format!("运行时 {} · worker {}", jstr(&status, "runtime"), if jbool(&status, "worker_alive") { "存活" } else { "未启动" })).size(11.8).color(col.muted));
+            // v0.2.421：运行时/worker 弱化文字改为信息色等宽徽章
+            ui.add_space(2.0);
+            let rt_tone = col.info();
+            egui::Frame::new()
+                .fill(pt::a(rt_tone, if col.dark { 0.16 } else { 0.10 }))
+                .stroke(Stroke::new(1.0, pt::a(rt_tone, 0.32)))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(6, 2))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · worker {}",
+                            if jstr(&status, "runtime").is_empty() { "-" } else { jstr(&status, "runtime") },
+                            if jbool(&status, "worker_alive") { "存活" } else { "未启动" }
+                        ))
+                        .size(10.6)
+                        .strong()
+                        .monospace()
+                        .color(if col.dark { rt_tone } else { pt::mix(rt_tone, col.ink, 0.30) }),
+                    );
+                });
         });
         ui.add_space(8.0);
         if q_changed {
@@ -5408,7 +5498,7 @@ impl NativeApp {
                     for k in rows {
                         let id = jstr(k, "id").to_string();
                         let on = jbool(k, "enabled");
-                        ui.label(RichText::new(jstr(k, "name")).size(12.2).color(col.ink));
+                        ui.label(RichText::new(jstr(k, "name")).size(12.2).strong().color(col.ink));
                         ui.label(RichText::new(jstr(k, "masked")).size(11.8).color(col.muted).monospace());
                         let used_today = jint(k, "used_today");
                         let total_reqs = jint(k, "total_reqs");
@@ -5431,6 +5521,7 @@ impl NativeApp {
                             pill(ui, col, "停用", col.muted);
                         }
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
                             if btn_small(ui, col, if on { "停用" } else { "启用" }).clicked() {
                                 ops.push((format!("/api/keys/{}/toggle", enc(&id)), Some(json!({"enabled": !on})), if on { "子密钥已停用".into() } else { "子密钥已启用".into() }));
                             }

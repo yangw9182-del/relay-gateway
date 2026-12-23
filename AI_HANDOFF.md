@@ -61804,6 +61804,32 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen36.png`（`shot.py 88 screen36.png`，1891×1010），窗口已收回托盘。
 - 本版内容：签到流水页入账列三态着色 —— `view_logs` `tbl_ck_recent` 入账列按数值正负着色：正数 `ok` 带 `+` 号、负数 `bad`、零 `muted`，统一等宽加粗；余额列改为等宽墨色。
 
+## 4.492 v0.2.389：插件市场页 KPI 概览条（视觉重做第三十批）
+
+### 4.492.1 背景
+
+- 插件市场页在页头下直接进入「已安装 / 插件市场」标签与搜索工具条，运行时启用状态、worker 存活与工具 / 页面启用数量挤在同一行小字与胶囊里，与其他列表页顶部统一的 KPI 概览条不一致，首屏缺少概览重心。
+
+### 4.492.2 改动
+
+- `crates/gw-desktop/src/ui.rs` `view_plugins`：
+  - 页头之后新增 4 列 KPI 概览条（复用统一 `kpi()` 卡片样式，数据取自 `/api/plugins` 的 `installed`、`plugins` 与 `status`）：
+    - 已安装（强调色）：`installed.len()`，副标「已启用 N · 本机 N」；
+    - 插件市场（信息色）：`plugins.len()`，副标「社区市场可安装插件」；
+    - 工具 / 页面（成功色）：`tools_enabled / pages_enabled`，副标「已启用的工具与页面」；
+    - 运行时 Worker（存活成功色 / 未启动警告色）：主值「存活 / 未启动」，副标「运行时 {runtime} · 运行时已启用 / 未启用」。
+  - 概览条与标签工具条之间留 6pt 间距，原标签、搜索框、运行时胶囊与小字保留。
+
+### 4.492.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.492.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
