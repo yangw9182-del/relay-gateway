@@ -64760,7 +64760,17 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.582.4 发布与验收
 
-- （待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`60af8a061c09022788608633dfae8eff277b8406`；标签 `v0.2.479`（annotated tag 对象 `2be794ef534aae7950df142be73365dc6f4db960`）。
+- GitHub Actions：CI run `51656855395` — build 成功（success，16 步），产物已发布。
+- Release `496559546`：
+  - `RelayGateway-v0.2.479-Setup.exe`：14,899,189 B（asset id 936511259）。
+  - `relay-gateway-v0.2.479-windows-x64.zip`：34,855,060 B（asset id 936511258）。
+- 本机安装：旧进程 pid 9444（子进程 10536,12520）→ 新进程 pid 13076，WorkingSet 173.3 MB，窗口句柄 10028308，端口 8790 监听；health 版本 `0.2.479`。
+- 签到状态：sites 28809 / state_sites 27742 / ok_today 1229 / failing 0 / ran_today 2815 / running False / degraded 0。
+- `verify_0331.py`：全部通过（worker_alive true、已安装插件 10/10、MCP 8 工具、无鉴权 401、PAGE 与资产 200、目录穿越 404、middleware 测试 ok、CPU 采样正常、HWND 10028308）。
+- 日志最近 400 行：0 条异常。Python 进程 1472 / 6720 / 14068 / 17928 均存活。
+- 截图 `screen127.png`（1891×1010，已收回托盘）：总览页正常渲染（v0.2.479 状态、服务运行中、模块管理 14 块、五格核心指标 1.1 万 / 1.3 万 / 3,230 / 3,818 / 1,229 与请求吞吐趋势、健康度环形图均正常）。
+- 本版内容（§4.582.2）：`crates/gw-desktop/src/ui.rs` 深度打磨设置页「同模型调度」卡片：顶部「当前状态」摘要条（`pill_tip` 语义胶囊汇总预设/已自定义/范围/策略/合并顺序·模式/对冲阈值/分组链项数/反代禁用数/手动规则数）；调度预设按族筛选（全部/反代/8787分组/合并 + 计数，`sched_fam`），当前预设下方显示名称·来源·描述；反代通道新增过滤框 `sched_q_rev` 与「已启用 x/y · 禁用 n 个」计数；8787 分组链新增过滤框 `sched_q_grp`（无过滤显示前 48 个并提示可搜索全部，有过滤最多 80 个并显示匹配数）与按 `group_order` 编号的「已选链」行；手动规则 chip 补充节点数；调度解释结果卡片化（状态胶囊、候选卡片圆角淡底 + 主力/软失败/声明支持/能力待核实胶囊 + 评分数值 + 因子 `name ×mul` 语义着色 + 备注列表）；`/api/settings/schedule` TTL 10s→30s；`pill` 拆为 `pill_core` + 新增 `pill_tip`。
 
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
