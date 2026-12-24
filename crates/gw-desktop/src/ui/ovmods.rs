@@ -802,8 +802,12 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 if yy > body.max.y {
                     break;
                 }
-                p.text(Pos2::new(body.min.x + 2.0, yy), Align2::LEFT_CENTER, k, f.clone(), col.muted);
-                p.text(Pos2::new(body.max.x - 2.0, yy), Align2::RIGHT_CENTER, v, f.clone(), col.ink);
+                p.rect_filled(Rect::from_min_size(Pos2::new(body.min.x + 2.0, yy - 6.0), Vec2::new(3.0, 12.0)), CornerRadius::same(2), pt::a(col.accent, 0.55));
+                p.text(Pos2::new(body.min.x + 11.0, yy), Align2::LEFT_CENTER, k, f.clone(), col.muted);
+                p.text(Pos2::new(body.max.x - 2.0, yy), Align2::RIGHT_CENTER, v.clone(), pt::bold_font(11.2), pt::mix(col.ink, col.accent, 0.18));
+                if yy + 14.0 < body.max.y {
+                    p.hline(egui::Rangef::new(body.min.x + 11.0, body.max.x - 2.0), yy + 10.0, Stroke::new(1.0, pt::a(col.border, 0.35)));
+                }
                 yy += 20.0;
             }
         }
@@ -827,7 +831,10 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                 if yy + 8.0 > body.max.y {
                     break;
                 }
-                p.circle_filled(Pos2::new(lx + 3.0, yy), 2.6, tone.c500());
+                let dc = Pos2::new(lx + 3.0, yy);
+                p.circle_filled(dc, 5.6, pt::a(tone.c500(), if dark { 0.20 } else { 0.14 }));
+                p.circle_filled(dc, 3.0, tone.c500());
+                p.circle_filled(Pos2::new(dc.x - 0.8, dc.y - 0.8), 0.95, Color32::from_white_alpha(if dark { 150 } else { 200 }));
                 let leg_tip = match k {
                     "通配兜底" => format!("通配模型兜底：{}（找不到精确匹配的模型时是否允许按通配规则回退）", v),
                     "代理作用域" => format!("代理作用域：{}（{}，当前出口代理范围）", v, if scope.is_empty() { "未设置".to_string() } else { scope.clone() }),
@@ -845,7 +852,9 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             }
             // 分隔线
             if div_y + 34.0 < body.max.y {
-                p.hline(egui::Rangef::new(body.min.x + 2.0, body.max.x - 2.0), div_y, Stroke::new(1.0, pt::a(col.border, 0.7)));
+                p.hline(egui::Rangef::new(body.min.x + 2.0, body.max.x - 2.0), div_y, Stroke::new(1.0, pt::a(col.border, 0.65)));
+                p.hline(egui::Rangef::new(body.min.x + 2.0, body.max.x - 2.0), div_y + 1.5, Stroke::new(1.0, Color32::from_white_alpha(if dark { 14 } else { 60 })));
+                p.rect_filled(Rect::from_min_size(Pos2::new(body.min.x + 2.0, div_y - 0.5), Vec2::new(22.0, 1.5)), CornerRadius::same(1), pt::a(col.accent, 0.70));
             }
             if cy0 + 12.0 < body.max.y {
                 p.text(Pos2::new(body.min.x + 2.0, cy0), Align2::LEFT_CENTER, "活跃代理地区 Top 5", pt::bold_font(11.0), col.muted);
@@ -892,9 +901,15 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
                     let tx0 = body.min.x + 34.0;
                     let tx1 = body.max.x - 44.0;
                     if tx1 > tx0 {
-                        p.rect_filled(Rect::from_min_max(Pos2::new(tx0, by - 3.0), Pos2::new(tx1, by + 3.0)), CornerRadius::same(3), pt::a(col.muted, 0.14));
+                        let trk = Rect::from_min_max(Pos2::new(tx0, by - 3.0), Pos2::new(tx1, by + 3.0));
+                        p.rect_filled(trk, CornerRadius::same(3), pt::mix(col.surface, col.ink, if dark { 0.10 } else { 0.06 }));
+                        p.rect_stroke(trk, CornerRadius::same(3), Stroke::new(1.0, pt::a(col.border, 0.48)), StrokeKind::Inside);
                         let wfill = ((tx1 - tx0) * (n / mx_n).clamp(0.0, 1.0) as f32).max(3.0);
-                        pt::paint_tex_cr(p, &app.grads.region, Rect::from_min_max(Pos2::new(tx0, by - 3.0), Pos2::new(tx0 + wfill, by + 3.0)), CornerRadius::same(3), Stroke::NONE);
+                        let bar = Rect::from_min_max(Pos2::new(tx0, by - 3.0), Pos2::new(tx0 + wfill, by + 3.0));
+                        pt::paint_tex_cr(p, &app.grads.region, bar, CornerRadius::same(3), Stroke::NONE);
+                        let dc = Pos2::new(bar.max.x - 1.5, by);
+                        p.circle_filled(dc, 3.2, pt::a(col.accent, if dark { 0.30 } else { 0.22 }));
+                        p.circle_filled(dc, 1.5, Color32::from_white_alpha(if dark { 190 } else { 225 }));
                     }
                     pt::tmono_r(p, &fmt_int(n as i64), body.max.x - 2.0, by, 10.5, col.muted);
                     by += 15.5;

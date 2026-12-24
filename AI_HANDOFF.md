@@ -64240,6 +64240,30 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 - （待回填：CI / 资产 / 安装 pid / 验收）
 
+## 4.568 v0.2.465：视觉深化第四十三批 — 总览健康度与出口分布图例光晕点、双色分隔线与地区条形重做（视觉重做第一百零二批）
+
+### 4.568.1 背景
+
+- 总览页「健康度与出口分布」卡片（`crates/gw-desktop/src/ui/ovmods.rs` `health`）中：环形视图的三项图例只有单颗 2.6px 色点，与全局「光晕点」语言不一致；上下半区分隔线与「明细」视图都是单根描边细线；「活跃代理地区 Top 5」的条形轨道是纯淡色无描边、填充条末端无收束点；「明细」视图五行指标只是左右两端纯文本，缺少刻度与行间节奏。
+
+### 4.568.2 改动
+
+- `crates/gw-desktop/src/ui/ovmods.rs` `health`：
+  - 环形视图图例色点升级为三层光晕点：光晕圆 r5.6（语义色淡染 dark 0.20 / light 0.14）+ 芯点 r3.0（语义色）+ 左上 0.95px 白色高光（dark 150 / light 200）。
+  - 上下半区分隔线改为双色发丝线（描边色 + 底部白色高光）并在左端加 22×1.5 强调色短段。
+  - 活跃代理地区条形：轨道改为深一档淡底（mix surface/ink，dark 0.10 / light 0.06）+ 细描边（border 0.48）；渐变填充条末端加 r3.2 强调色光晕点 + r1.5 白芯。
+  - 「明细」视图：每行左侧加 3×12 强调色刻度，键名右移；数值改为 11.2pt 粗体并混入 18% 强调色；行间加 border 0.35 的淡发丝线。
+- 旧版 4.568 微打磨（Hero 接入地址 / 入口密钥芯片悬停提示 `on_hover_text`）已包含在 `hero` 中。
+
+### 4.568.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（91 条既有警告，无新增错误）。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.568.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
