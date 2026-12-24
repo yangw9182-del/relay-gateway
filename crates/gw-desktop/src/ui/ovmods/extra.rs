@@ -299,17 +299,20 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         jf(&summary, "avg_ms")
     };
     // 胶囊（标题已由通用卡片头绘制）
+    // v0.2.433：统计胶囊改为 22 高、圆角 11、带微投影与顶部高光，字号加粗更醒目。
     let mut bx = r.max.x - 2.0;
     let items: [(&str, Tone); 3] = [(&format!("均 {:.0}ms", avg_ms), Tone::Blue), (&format!("失败 {fail_n}"), Tone::Rose), (&format!("成功 {ok_n}"), Tone::Green)];
-    let f = pt::ui_font(10.5);
+    let f = pt::bold_font(10.8);
     for (label, tone) in items.iter() {
         let tw = pt::tw(p, label, &f);
-        let pr = Rect::from_min_size(Pos2::new(bx - tw - 14.0, r.min.y + 2.0), Vec2::new(tw + 14.0, 19.0));
+        let pr = Rect::from_min_size(Pos2::new(bx - tw - 16.0, r.min.y + 3.0), Vec2::new(tw + 16.0, 22.0));
         if pr.min.x < r.min.x + 8.0 {
             break;
         }
-        bx -= tw + 18.0;
-        pt::boxed(p, pr, 9, pt::a(tone.c500(), if dark { 0.18 } else { 0.11 }), Stroke::new(1.0, pt::a(tone.c500(), 0.25)));
+        bx -= tw + 20.0;
+        pt::shadow(p, pr, 11, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 44 } else { 14 }));
+        pt::boxed(p, pr, 11, pt::a(tone.c500(), if dark { 0.18 } else { 0.11 }), Stroke::new(1.0, pt::a(tone.c500(), 0.32)));
+        p.hline(egui::Rangef::new(pr.min.x + 6.0, pr.max.x - 6.0), pr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 20 } else { 70 })));
         p.text(pr.center(), Align2::CENTER_CENTER, *label, f.clone(), if dark { tone.c500() } else { tone.c600() });
     }
     // 只看失败开关
@@ -320,13 +323,16 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let on = app.ov_fail_only;
-    let box_r = Rect::from_center_size(Pos2::new(tr.min.x + 6.0, tr.center().y), Vec2::splat(11.0));
-    pt::boxed(p, box_r, 3, if on { Tone::Rose.c500() } else { Color32::TRANSPARENT }, Stroke::new(1.0, if on { Tone::Rose.c500() } else { col.muted }));
-    if on {
-        p.line_segment([Pos2::new(box_r.min.x + 2.5, box_r.center().y), Pos2::new(box_r.min.x + 5.0, box_r.center().y + 2.5)], Stroke::new(1.5, Color32::WHITE));
-        p.line_segment([Pos2::new(box_r.min.x + 5.0, box_r.center().y + 2.5), Pos2::new(box_r.max.x - 2.0, box_r.min.y + 3.0)], Stroke::new(1.5, Color32::WHITE));
+    if resp.hovered() || on {
+        p.rect_filled(tr, CornerRadius::same(6), if on { pt::a(Tone::Rose.c500(), if dark { 0.14 } else { 0.09 }) } else { col.hover() });
     }
-    p.text(Pos2::new(box_r.max.x + 5.0, tr.center().y), Align2::LEFT_CENTER, "只看失败", pt::ui_font(10.5), if on { col.ink } else { col.muted });
+    let box_r = Rect::from_center_size(Pos2::new(tr.min.x + 9.0, tr.center().y), Vec2::splat(12.0));
+    pt::boxed(p, box_r, 4, if on { Tone::Rose.c500() } else { Color32::TRANSPARENT }, Stroke::new(1.0, if on { Tone::Rose.c500() } else { pt::a(col.muted, 0.85) }));
+    if on {
+        p.line_segment([Pos2::new(box_r.min.x + 2.8, box_r.center().y + 0.2), Pos2::new(box_r.min.x + 5.2, box_r.center().y + 2.6)], Stroke::new(1.5, Color32::WHITE));
+        p.line_segment([Pos2::new(box_r.min.x + 5.2, box_r.center().y + 2.6), Pos2::new(box_r.max.x - 2.4, box_r.min.y + 3.2)], Stroke::new(1.5, Color32::WHITE));
+    }
+    p.text(Pos2::new(box_r.max.x + 6.0, tr.center().y), Align2::LEFT_CENTER, "只看失败", if on { pt::bold_font(11.0) } else { pt::ui_font(11.0) }, if on { col.ink } else if resp.hovered() { col.ink } else { col.muted });
     if resp.clicked() {
         app.ov_fail_only = !on;
     }
@@ -342,36 +348,62 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         ch::empty_state(p, body, col, if app.ov_fail_only { "暂无失败调用" } else { "暂无调用记录" });
         return;
     }
-    let f = pt::ui_font(11.0);
+    // v0.2.433：行距 20 → 24，整行悬停柔底 + 发丝分隔线，状态点加柔光晕，时间与耗时保持等宽。
+    let f = pt::bold_font(11.2);
     let mf = pt::mono_font(10.5);
-    let mut yy = body.min.y + 8.0;
-    let rh = 20.0;
+    let mut yy = body.min.y + 11.0;
+    let rh = 24.0;
+    let nrows = rows.len();
     for (ri, c) in rows.iter().enumerate() {
-        if yy + 4.0 > body.max.y {
+        if yy + 9.0 > body.max.y {
             break;
         }
         let ok = jbool(c, "ok");
         let ts = jint(c, "ts");
         let ms = jint(c, "ms");
-        let row_r = Rect::from_min_max(Pos2::new(body.min.x + 2.0, yy - 9.0), Pos2::new(body.max.x - 2.0, yy + 9.0));
-        p.circle_filled(Pos2::new(body.min.x + 5.0, yy), 3.0, if ok { Tone::Green.c500() } else { Tone::Rose.c500() });
-        p.text(Pos2::new(body.min.x + 14.0, yy), Align2::LEFT_CENTER, fmt_hm(ts), mf.clone(), col.muted);
-        let model = jstr(c, "model");
-        let model = if model.is_empty() { jstr(c, "req_model") } else { model };
+        let tone = if ok { Tone::Green } else { Tone::Rose };
+        let row_r = Rect::from_min_max(Pos2::new(body.min.x + 1.0, yy - 10.5), Pos2::new(body.max.x - 1.0, yy + 10.5));
+        let mfull = {
+            let m = jstr(c, "model");
+            if m.is_empty() { jstr(c, "req_model") } else { m }
+        };
+        let mfull = if mfull.is_empty() { "（未知模型）" } else { mfull };
         let status = jint(c, "status");
-        let right_txt = if ok { format!("{ms} ms") } else { format!("HTTP {status} · {ms} ms") };
-        let rw = pt::tw(p, &right_txt, &mf);
-        let name_max = body.width() - 64.0 - rw - 8.0;
-        let name = fit_text(p, if model.is_empty() { "（未知模型）" } else { model }, name_max.max(20.0), &f);
-        p.text(Pos2::new(body.min.x + 50.0, yy), Align2::LEFT_CENTER, name, f.clone(), col.ink);
-        p.text(Pos2::new(body.max.x - 2.0, yy), Align2::RIGHT_CENTER, right_txt, mf.clone(), if ok { col.muted } else { Tone::Rose.c600() });
-        let mfull = if model.is_empty() { "（未知模型）" } else { model };
+        let status_txt = format!("HTTP {status}");
         let row_hint = if ok {
             format!("{} · {} · 成功 · {} ms", fmt_hm(ts), mfull, ms)
         } else {
             format!("{} · {} · 失败 HTTP {} · {} ms", fmt_hm(ts), mfull, status, ms)
         };
-        ui.interact(row_r, egui::Id::new(("ovm", key, "callrow", ri)), Sense::hover()).on_hover_text(row_hint);
+        let rresp = ui.interact(row_r, egui::Id::new(("ovm", key, "callrow", ri)), Sense::hover()).on_hover_text(row_hint);
+        if rresp.hovered() {
+            p.rect_filled(row_r, CornerRadius::same(7), col.hover());
+            p.rect(row_r, CornerRadius::same(7), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(tone.c500(), if dark { 0.34 } else { 0.26 })), StrokeKind::Inside);
+        }
+        if ri + 1 < nrows && !rresp.hovered() {
+            p.hline(egui::Rangef::new(body.min.x + 8.0, body.max.x - 8.0), yy + 12.0, Stroke::new(1.0, pt::a(col.border, 0.38)));
+        }
+        let dx = body.min.x + 6.0;
+        p.circle_filled(Pos2::new(dx, yy), 5.2, pt::a(tone.c500(), if dark { 0.26 } else { 0.18 }));
+        p.circle_filled(Pos2::new(dx, yy), 3.0, tone.c500());
+        p.text(Pos2::new(dx + 10.0, yy), Align2::LEFT_CENTER, fmt_hm(ts), mf.clone(), col.muted);
+        let right_txt = if ok { format!("{ms} ms") } else { format!("HTTP {status} · {ms} ms") };
+        let rw = pt::tw(p, &right_txt, &mf);
+        let name_max = body.width() - 74.0 - rw - 10.0;
+        let name = fit_text(p, mfull, name_max.max(20.0), &f);
+        p.text(Pos2::new(body.min.x + 54.0, yy), Align2::LEFT_CENTER, name, f.clone(), col.ink);
+        if !ok {
+            // 失败行：HTTP 状态小徽章 + 耗时
+            let sw = pt::tw(p, &status_txt, &mf);
+            let time_txt = format!("{ms} ms");
+            let tw2 = pt::tw(p, &time_txt, &mf);
+            let badge_r = Rect::from_min_size(Pos2::new(body.max.x - 6.0 - tw2 - 8.0 - sw - 12.0, yy - 8.0), Vec2::new(sw + 12.0, 16.0));
+            pt::boxed(p, badge_r, 8, pt::a(Tone::Rose.c500(), if dark { 0.18 } else { 0.11 }), Stroke::new(1.0, pt::a(Tone::Rose.c500(), 0.32)));
+            p.text(badge_r.center(), Align2::CENTER_CENTER, &status_txt, mf.clone(), Tone::Rose.c600());
+            p.text(Pos2::new(body.max.x - 6.0, yy), Align2::RIGHT_CENTER, &time_txt, mf.clone(), Tone::Rose.c600());
+        } else {
+            p.text(Pos2::new(body.max.x - 6.0, yy), Align2::RIGHT_CENTER, right_txt, mf.clone(), col.muted);
+        }
         yy += rh;
     }
 }
