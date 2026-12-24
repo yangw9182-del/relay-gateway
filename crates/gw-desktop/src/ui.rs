@@ -2619,11 +2619,13 @@ fn btn_primary(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
 
 /// 次级操作按钮（强调色浅底 + 悬停加浓）
 fn btn_soft(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
+    // v0.2.434：次级按钮圆角 8 → 10，补充强调色柔和投影（悬停增强、按下减弱）与顶部内高光。
     let a = col.accent;
-    btn_shell(
+    let slot = ui.painter().add(egui::Shape::Noop);
+    let resp = btn_shell(
         ui,
         egui::vec2(12.0, 6.0),
-        8,
+        10,
         [
             (col.accent_soft(if col.dark { 34 } else { 24 }), Stroke::new(1.0, col.accent_soft(90))),
             (col.accent_soft(if col.dark { 62 } else { 46 }), Stroke::new(1.0, pt::a(a, 0.55))),
@@ -2632,19 +2634,35 @@ fn btn_soft(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
         |ui| {
             ui.add(
                 egui::Button::new(RichText::new(text).size(12.6).color(a))
-                    .corner_radius(CornerRadius::same(8)),
+                    .corner_radius(CornerRadius::same(10)),
             )
         },
-    )
+    );
+    let r = resp.rect;
+    let k = if resp.is_pointer_button_down_on() { 0.45 } else if resp.hovered() { 1.0 } else { 0.7 };
+    let sh = egui::Shadow {
+        offset: [0, if resp.hovered() { 2 } else { 1 }],
+        blur: if resp.hovered() { 8 } else { 5 },
+        spread: 0,
+        color: pt::a(a, (if col.dark { 0.30 } else { 0.18 }) * k),
+    };
+    ui.painter().set(slot, egui::Shape::Rect(sh.as_shape(r, 10)));
+    ui.painter().line_segment(
+        [Pos2::new(r.min.x + 8.0, r.min.y + 1.0), Pos2::new(r.max.x - 8.0, r.min.y + 1.0)],
+        Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 22 } else { 60 })),
+    );
+    resp
 }
 
 /// 小号次级按钮（表格行/工具条：浅强调底 + 紧凑内边距 + 悬停反馈）
 fn btn_small(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
+    // v0.2.434：小号次级按钮圆角 7 → 8，补充微投影（悬停浮起、按下收拢）。
     let a = col.accent;
-    btn_shell(
+    let slot = ui.painter().add(egui::Shape::Noop);
+    let resp = btn_shell(
         ui,
         egui::vec2(9.0, 4.0),
-        7,
+        8,
         [
             (col.accent_soft(if col.dark { 34 } else { 24 }), Stroke::new(1.0, col.accent_soft(90))),
             (col.accent_soft(if col.dark { 60 } else { 44 }), Stroke::new(1.0, pt::a(a, 0.50))),
@@ -2653,10 +2671,20 @@ fn btn_small(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
         |ui| {
             ui.add(
                 egui::Button::new(RichText::new(text).size(12.0).color(a))
-                    .corner_radius(CornerRadius::same(7)),
+                    .corner_radius(CornerRadius::same(8)),
             )
         },
-    )
+    );
+    let r = resp.rect;
+    let k = if resp.is_pointer_button_down_on() { 0.4 } else if resp.hovered() { 1.0 } else { 0.65 };
+    let sh = egui::Shadow {
+        offset: [0, if resp.hovered() { 2 } else { 1 }],
+        blur: if resp.hovered() { 6 } else { 3 },
+        spread: 0,
+        color: Color32::from_rgba_unmultiplied(15, 23, 42, ((if col.dark { 44 } else { 14 }) as f32 * k) as u8),
+    };
+    ui.painter().set(slot, egui::Shape::Rect(sh.as_shape(r, 8)));
+    resp
 }
 
 /// 小号次级按钮（带禁用态：禁用时中性底 + 淡字，且不可点击）
@@ -2687,6 +2715,8 @@ fn btn_small_enabled(ui: &mut Ui, col: &Colors, enabled: bool, text: &str, tip: 
 /// 主操作按钮（带禁用态 + 悬停反馈）
 fn btn_primary_enabled(ui: &mut Ui, col: &Colors, enabled: bool, text: &str, tip: &str) -> bool {
     if enabled {
+        // v0.2.434：可用态小号主按钮补充强调色柔和投影与顶部内高光，按下时投影减弱。
+        let slot = ui.painter().add(egui::Shape::Noop);
         let resp = btn_shell(
             ui,
             egui::vec2(11.0, 5.0),
@@ -2702,6 +2732,19 @@ fn btn_primary_enabled(ui: &mut Ui, col: &Colors, enabled: bool, text: &str, tip
                         .corner_radius(CornerRadius::same(8)),
                 )
             },
+        );
+        let r = resp.rect;
+        let lift = if resp.is_pointer_button_down_on() { 0.45 } else { 1.0 };
+        let sh = egui::Shadow {
+            offset: [0, if lift > 0.9 { 2 } else { 1 }],
+            blur: 8,
+            spread: 0,
+            color: pt::a(col.accent, (if col.dark { 0.42 } else { 0.28 }) * lift),
+        };
+        ui.painter().set(slot, egui::Shape::Rect(sh.as_shape(r, 8)));
+        ui.painter().line_segment(
+            [Pos2::new(r.min.x + 7.0, r.min.y + 1.0), Pos2::new(r.max.x - 7.0, r.min.y + 1.0)],
+            Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 26 } else { 42 })),
         );
         return resp.on_hover_text(tip).clicked();
     }
@@ -2726,10 +2769,12 @@ fn btn_primary_enabled(ui: &mut Ui, col: &Colors, enabled: bool, text: &str, tip
 
 /// 中性小按钮（取消 / 关闭选项 / 次要动作）
 fn btn_ghost(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
-    btn_shell(
+    // v0.2.434：中性按钮圆角 7 → 8，补充微投影（悬停浮起）与悬停顶部高光。
+    let slot = ui.painter().add(egui::Shape::Noop);
+    let resp = btn_shell(
         ui,
         egui::vec2(9.0, 4.0),
-        7,
+        8,
         [
             (pt::mix(col.surface, col.ink, if col.dark { 0.05 } else { 0.03 }), Stroke::new(1.0, col.border)),
             (pt::mix(col.surface, col.ink, if col.dark { 0.11 } else { 0.065 }), Stroke::new(1.0, pt::a(col.accent, 0.45))),
@@ -2738,19 +2783,37 @@ fn btn_ghost(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
         |ui| {
             ui.add(
                 egui::Button::new(RichText::new(text).size(12.0).color(col.ink))
-                    .corner_radius(CornerRadius::same(7)),
+                    .corner_radius(CornerRadius::same(8)),
             )
         },
-    )
+    );
+    let r = resp.rect;
+    let k = if resp.is_pointer_button_down_on() { 0.4 } else if resp.hovered() { 1.0 } else { 0.6 };
+    let sh = egui::Shadow {
+        offset: [0, if resp.hovered() { 2 } else { 1 }],
+        blur: if resp.hovered() { 6 } else { 3 },
+        spread: 0,
+        color: Color32::from_rgba_unmultiplied(15, 23, 42, ((if col.dark { 46 } else { 14 }) as f32 * k) as u8),
+    };
+    ui.painter().set(slot, egui::Shape::Rect(sh.as_shape(r, 8)));
+    if resp.hovered() {
+        ui.painter().line_segment(
+            [Pos2::new(r.min.x + 7.0, r.min.y + 1.0), Pos2::new(r.max.x - 7.0, r.min.y + 1.0)],
+            Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 18 } else { 60 })),
+        );
+    }
+    resp
 }
 
 /// 危险操作小按钮（删除 / 卸载 / 断开 / 清空）
 fn btn_danger(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
+    // v0.2.434：危险按钮圆角 7 → 8，补充危险色柔和投影（悬停增强、按下减弱）与顶部内高光。
     let bad = col.bad();
-    btn_shell(
+    let slot = ui.painter().add(egui::Shape::Noop);
+    let resp = btn_shell(
         ui,
         egui::vec2(9.0, 4.0),
-        7,
+        8,
         [
             (pt::a(bad, if col.dark { 0.11 } else { 0.08 }), Stroke::new(1.0, pt::a(bad, 0.36))),
             (pt::a(bad, if col.dark { 0.20 } else { 0.14 }), Stroke::new(1.0, pt::a(bad, 0.58))),
@@ -2759,10 +2822,24 @@ fn btn_danger(ui: &mut Ui, col: &Colors, text: &str) -> egui::Response {
         |ui| {
             ui.add(
                 egui::Button::new(RichText::new(text).size(12.0).color(bad))
-                    .corner_radius(CornerRadius::same(7)),
+                    .corner_radius(CornerRadius::same(8)),
             )
         },
-    )
+    );
+    let r = resp.rect;
+    let k = if resp.is_pointer_button_down_on() { 0.4 } else if resp.hovered() { 1.0 } else { 0.65 };
+    let sh = egui::Shadow {
+        offset: [0, if resp.hovered() { 2 } else { 1 }],
+        blur: if resp.hovered() { 9 } else { 5 },
+        spread: 0,
+        color: pt::a(bad, (if col.dark { 0.34 } else { 0.22 }) * k),
+    };
+    ui.painter().set(slot, egui::Shape::Rect(sh.as_shape(r, 8)));
+    ui.painter().line_segment(
+        [Pos2::new(r.min.x + 7.0, r.min.y + 1.0), Pos2::new(r.max.x - 7.0, r.min.y + 1.0)],
+        Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 16 } else { 44 })),
+    );
+    resp
 }
 
 /// 筛选胶囊（单选切换）

@@ -63124,6 +63124,35 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 - （待回填：CI / 资产 / 安装 pid / 验收）
 
+## 4.537 v0.2.434：视觉深化第十二批 — 按钮体系变体层次重做与签到站点表细节打磨（视觉重做第七十一批）
+
+### 4.537.1 背景
+
+- 前三个批次（v0.2.423–v0.2.425）只重做了主按钮 `btn_primary` 与顶栏/侧栏；次级 `btn_soft`、小号 `btn_small`、小号主按钮 `btn_primary_enabled`、中性 `btn_ghost`、危险 `btn_danger` 仍是平铺色块：圆角 7–8、没有任何投影或顶部高光，悬停只变底色，层次明显弱于主按钮与卡片。
+- 参照 GitHub 上的 egui-elegance（圆角按钮体系 + focus ring）与 egui_sauge（elevation 分级）：按钮应像卡片一样有「贴面 → 悬停浮起 → 按下收拢」的重量变化，且圆角与主按钮统一到 8 / 10 两档。
+- 签到中心站点表的账号数与「从未」两列在上一轮已做加粗/等宽收尾，但补丁未落地时源码已自带千分位与等宽，因此本版只保留按钮体系的深度重做，站点表不再改动。
+
+### 4.537.2 改动
+
+- `crates/gw-desktop/src/ui.rs` 按钮变体统一借助 `Painter::add(Shape::Noop)` + `Painter::set` 在按钮底形之下注入投影（与 `btn_primary` 同法，不改变布局尺寸）：
+  - `btn_soft`（次级操作按钮）：圆角 8 → 10；新增强调色柔和投影 —— 常态 `[0,1]` 模糊 5、悬停 `[0,2]` 模糊 8，透明度 dark 0.30 / light 0.18，按下收拢到 0.45 倍；顶部内高光细线（white alpha dark 22 / light 60）。
+  - `btn_small`（表格行/工具条小号次级）：圆角 7 → 8；新增中性微投影 —— 常态 `[0,1]` 模糊 3、悬停 `[0,2]` 模糊 6，rgba(15,23,42) dark 44 / light 14，按下 0.4 倍。
+  - `btn_primary_enabled`（带禁用态的小号主按钮）：可用态新增强调色投影 `[0,2]`（按下 `[0,1]`）模糊 8、透明度 dark 0.42 / light 0.28，并加顶部内高光（dark 26 / light 42）；禁用态保持中性平面底不做投影。
+  - `btn_ghost`（中性小按钮）：圆角 7 → 8；新增中性微投影（同 `btn_small` 力度，dark 46 / light 14）与悬停时顶部内高光（dark 18 / light 60）。
+  - `btn_danger`（危险操作小按钮）：圆角 7 → 8；新增危险色柔和投影 —— 常态 `[0,1]` 模糊 5、悬停 `[0,2]` 模糊 9，透明度 dark 0.34 / light 0.22，按下 0.4 倍；顶部内高光（dark 16 / light 44）。
+- 全部按钮的文本、尺寸、三态底色/描边、点击与悬停行为保持不变；仅叠加投影与高光并统一圆角档位。
+- 签到中心站点表（`view_checkin` 站点行）经核对源码已有 `group_num` 千分位加粗账号数与「从未」等宽弱化 + 悬停说明，本版不再修改。
+
+### 4.537.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（Finished 19.49s，既有 91 条警告维持，0 错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.537.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
