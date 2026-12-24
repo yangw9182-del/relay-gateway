@@ -3621,9 +3621,13 @@ impl NativeApp {
             let pct = |n: i64| if all > 0 { n as f64 * 100.0 / all as f64 } else { 0.0 };
             ui.columns(4, |cols| {
                 kpi(&mut cols[0], col, "账号总数", &group_num(all), &format!("存活 {} · 可用率 {:.1}%", group_num(alive), pct(alive)), col.accent);
-                kpi(&mut cols[1], col, "冷却中", &group_num(cooled), &format!("占比 {:.1}%", pct(cooled)), col.warn());
+                let cool_tint = if cooled > 0 { col.warn() } else { col.muted };
+                let cool_sub = if cooled > 0 { format!("占比 {:.1}%", pct(cooled)) } else { "当前无账号冷却中".to_string() };
+                kpi(&mut cols[1], col, "冷却中", &group_num(cooled), &cool_sub, cool_tint);
                 kpi(&mut cols[2], col, "已停用", &group_num(disabled), &format!("占比 {:.1}%", pct(disabled)), col.info());
-                kpi(&mut cols[3], col, "异常账号", &group_num((all - alive - cooled - disabled).max(0)), "待检查 / 失败", col.ok());
+                let abnormal = (all - alive - cooled - disabled).max(0);
+                let abn_tint = if abnormal > 0 { col.bad() } else { col.ok() };
+                kpi(&mut cols[3], col, "异常账号", &group_num(abnormal), if abnormal > 0 { "待检查 / 失败，请查看筛选" } else { "待检查 / 失败" }, abn_tint);
             });
             ui.add_space(6.0);
         }
@@ -3798,7 +3802,15 @@ impl NativeApp {
                     let (tr, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
                     ui.painter().rect_filled(tr, CornerRadius::same(1), col.accent);
                     ui.label(RichText::new(format!("授权登录：{}", fl.provider_name)).size(13.5).strong().color(col.ink));
-                    pill(ui, col, &fl.mode, col.info());
+                    let mode_disp = match fl.mode.as_str() {
+                        "browser" => "浏览器回调",
+                        "device" => "设备码",
+                        "manual" | "token" => "手动 Token",
+                        "qrcode" => "扫码登录",
+                        "" => "授权登录",
+                        other => other,
+                    };
+                    pill(ui, col, mode_disp, col.info());
                     match fl.status.as_str() {
                         "pending" => pill(ui, col, "等待授权…", col.warn()),
                         "done" => pill(ui, col, "登录成功", col.ok()),
@@ -4353,7 +4365,10 @@ impl NativeApp {
         ui.columns(4, |cols| {
             kpi(&mut cols[0], col, "接入客户端", &group_num(total_c), &format!("已安装 {}", group_num(inst_c)), col.accent);
             kpi(&mut cols[1], col, "已连接", &group_num(conn_c), &format!("连接率 {:.0}%", pct_c(conn_c)), col.ok());
-            kpi(&mut cols[2], col, "待接入", &group_num((total_c - conn_c).max(0)), &format!("支持自动接线 {}", group_num(auto_c)), col.warn());
+            let pend_c = (total_c - conn_c).max(0);
+            let pend_tint = if pend_c > 0 { col.warn() } else { col.ok() };
+            let pend_sub = if pend_c > 0 { format!("支持自动接线 {}", group_num(auto_c)) } else { "全部客户端已连接".to_string() };
+            kpi(&mut cols[2], col, "待接入", &group_num(pend_c), &pend_sub, pend_tint);
             kpi(&mut cols[3], col, "协议覆盖", &group_num(protos.len() as i64), &format!("{}", protos.join(" · ")), col.info());
         });
         ui.add_space(6.0);
@@ -4402,10 +4417,17 @@ impl NativeApp {
                             ui.label(RichText::new(name).size(14.0).strong().color(col.ink)).on_hover_text(format!("{} ({})", name, id));
                             let cproto = jstr(c, "protocol");
                             ui.label(RichText::new(cproto).size(11.2).color(col.muted).monospace()).on_hover_text(format!("协议：{}", cproto));
-                            if connected {
-                                pill(ui, col, if status.is_empty() { "connected" } else { status }, col.ok());
+                            let st_disp = if connected {
+                                if status.is_empty() || status == "connected" { "已连接" } else { status }
+                            } else if status.is_empty() || status == "disconnected" {
+                                "未连接"
                             } else {
-                                pill(ui, col, if status.is_empty() { "disconnected" } else { status }, col.muted);
+                                status
+                            };
+                            if connected {
+                                pill(ui, col, st_disp, col.ok());
+                            } else {
+                                pill(ui, col, st_disp, col.muted);
                             }
                             if jbool(c, "installed") {
                                 pill(ui, col, "已安装", col.info());
@@ -4741,7 +4763,11 @@ impl NativeApp {
         let mut ops: Vec<(String, Option<Value>, String)> = Vec::new();
         ui.columns(4, |cols| {
             kpi(&mut cols[0], col, "站点 / 今日成功", &format!("{} / {}", group_num(jint(&ck, "sites")), group_num(jint(&ck, "ok_today"))), &format!("状态站点 {}", group_num(jint(&ck, "state_sites"))), col.accent);
-            kpi(&mut cols[1], col, "失败 / 运行中", &format!("{} / {}", group_num(jint(&ck, "failing")), if jbool(&ck, "running") { "是" } else { "否" }), &format!("降级 {}", if jbool(&ck, "degraded") { "是" } else { "否" }), col.warn());
+            let ck_fail = jint(&ck, "failing");
+            let ck_running = jbool(&ck, "running");
+            let ck_deg = jbool(&ck, "degraded");
+            let ck_tint = if ck_fail == 0 && !ck_running && !ck_deg { col.ok() } else { col.warn() };
+            kpi(&mut cols[1], col, "失败 / 运行中", &format!("{} / {}", group_num(ck_fail), if ck_running { "是" } else { "否" }), &format!("降级 {}", if ck_deg { "是" } else { "否" }), ck_tint);
             kpi(&mut cols[2], col, "今日入账", &format!("+{}", fmt_money(jf(&ck, "today_in"))), &format!("普通余额 {} · 大额 {}", fmt_money(jf(&ck, "normal_balance")), fmt_money(jf(&ck, "big_balance"))), col.ok());
             kpi(&mut cols[3], col, "估算 Token", &group_num((jf(&ck, "normal_tokens") + jf(&ck, "big_tokens")) as i64), &format!("大额站点 {}", group_num(jint(&ck, "big_count"))), col.info());
         });
@@ -4857,11 +4883,18 @@ impl NativeApp {
         let stats = data.get("stats").cloned().unwrap_or(Value::Null);
         ui.columns(5, |cols| {
             kpi(&mut cols[0], col, "代理总数", &group_num(jint(&stats, "total")), "全部来源", col.ink);
-            kpi(&mut cols[1], col, "存活", &group_num(jint(&stats, "alive")), "最近验证通过", col.ok());
+            let pool_total = jint(&stats, "total").max(0);
+            let pool_alive = jint(&stats, "alive").max(0);
+            let alive_tint = if pool_total > 0 && pool_alive < pool_total { col.warn() } else { col.ok() };
+            let alive_sub = if pool_total > 0 { format!("存活率 {:.1}%", pool_alive as f64 * 100.0 / pool_total as f64) } else { "最近验证通过".to_string() };
+            kpi(&mut cols[1], col, "存活", &group_num(pool_alive), &alive_sub, alive_tint);
             kpi(&mut cols[2], col, "国内出口", &group_num(jint(&stats, "cn")), "CN", col.accent);
             kpi(&mut cols[3], col, "海外出口", &group_num(jint(&stats, "foreign")), &format!("未知地区 {}", group_num(jint(&stats, "unknown_region"))), col.info());
             let schemes = data.get("schemes").cloned().unwrap_or(Value::Null);
-            kpi(&mut cols[4], col, "协议分布", &format!("{} / {}", group_num(jint(&schemes, "http")), group_num(jint(&schemes, "socks"))), "HTTP / SOCKS", col.muted);
+            let sch_http = jint(&schemes, "http");
+            let sch_socks = jint(&schemes, "socks");
+            let sch_tint = if sch_http + sch_socks > 0 { col.info() } else { col.muted };
+            kpi(&mut cols[4], col, "协议分布", &format!("{} / {}", group_num(sch_http), group_num(sch_socks)), "HTTP / SOCKS", sch_tint);
         });
         ui.add_space(10.0);
         ui.horizontal(|ui| {

@@ -62433,6 +62433,28 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen58.png`（`shot.py 18972 screen58.png`，1891×1010），窗口已收回托盘。
 - 本版内容：接入站点表格数值列等宽化 —— 账号数、存活/冷却、模型数、成功/失败四列改为等宽字体，保留原有字号与语义配色。
 
+## 4.514 v0.2.411：账号运维表格健康度语义修正与代理列等宽（视觉重做第四十八批）
+
+### 4.514.1 背景
+
+- 账号运维表格的健康度列直接按阈值着色：没有任何调用样本的账号（成功 + 失败均为 0、健康度 0.00）也显示为红色，容易被误读为故障账号；代理列（直连 / 绑定代理 / -）也仍使用比例字体，与同表数值列不等宽。
+
+### 4.514.2 改动
+
+- `crates/gw-desktop/src/ui.rs` `view_accounts` 表格行：
+  - 健康度列改为先取成功 / 失败计数再做判定：无样本（`ok + fail == 0`）时显示弱化色 `muted`；有样本时保持 ≥0.6 成功色、≥0.3 警告色、否则失败色。
+  - 代理列（直连 / 截断的绑定代理 / -）改为等宽字体（`.monospace()`），保留 11.5pt 与弱化色。
+
+### 4.514.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.514.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
