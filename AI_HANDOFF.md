@@ -62894,7 +62894,13 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.529.4 发布与验收
 
-- （待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`37080351a83bb586a20a1715a1462980b7a57316`（tag `v0.2.426`，annotated tag obj `b3fb9e6cdf938ec0749d88eae3c7b9933ec02577`）。
+- CI：GitHub Actions run `51540759239` 成功（windows-latest：桌面前端构建、`cargo test --workspace --all-targets`、`cargo build --release --workspace`、NSIS 打包与附到 Release，completed/success，39 步）。
+- 资产：Release id `495804560`；`RelayGateway-v0.2.426-Setup.exe` 14,712,161 B（asset id 933189031）；`relay-gateway-v0.2.426-windows-x64.zip` 34,412,316 B（asset id 933189028），由 `dl_asset.py v0.2.426` 取回。
+- 安装：`install_0426.ps1`（`mk_install_426.py` 生成，UTF-8 无 BOM CRLF）静默安装，结束旧 Rust 进程 pid 5236（及子进程 18468,17160）→ 启动 **pid 9220**，端口 8790，WS 约 143.9 MB（142532608；安装脚本首次采样 120.6 MB），HWND 4916880；Python 进程（smart_gateway 1472 / watchdog 14068 / proxy_app 17928 / codearts_bridge 6720）未受影响。
+- 验收：`/api/health` 返回 version `0.2.426`；`/api/checkin/status` sites=28809，state_sites=27742，ok_today=1933，failing=2461，ran_today=4639，running=false，degraded=0；`verify_0331.py` 全部通过（插件 worker_alive true、10 个已安装、MCP 工具正常、HWND 4916880）；`rust_gateway.log` 无新增 ERROR/panic（最近 400 行 0 条）。
+- 截图：`screen74.png`（`shot.py 9220 screen74.png`，1891×1010），窗口已收回托盘。
+- 本版内容：视觉深化第四批 —— 运行概览主视觉英雄卡层次重做：`ovmods.rs` `hero()` 标题区眉标「LOCAL GATEWAY · CONTROL」改为强调色 80% 透明 9.0 等宽，竖条加长为 3×22 并叠两层柔和光晕，主标题「控制总览」20 → 22 号加粗；状态胶囊高度 21 → 22，在线状态胶囊圆角 12 并给绿点加 5.6pt 柔光晕，号池 / 自检胶囊圆角同步 12；接入地址与入口密钥芯片圆角 11 → 12 并增加 `[0,1]` 模糊 3 微投影，悬停叠加强调色描边；快捷操作按钮区改为「图标徽章 + 左对齐文案」布局（24×24 圆角 7 徽章），主按钮（签到中心）加悬停强调色投影与顶部高光、圆角 9 → 10，次按钮 10 圆角并加微投影与悬停浮起投影；动作面板分隔线加一层强调色细内线；所有 id、POST 调用、跳转与悬停提示不变。
 
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
