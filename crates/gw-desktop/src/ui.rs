@@ -5198,7 +5198,7 @@ impl NativeApp {
                     ui.add_space(8.0);
                 }
                 if shown < list.len() {
-                    let more_label = format!("显示更多（还有 {} 个）", list.len() - shown);
+                    let more_label = format!("显示更多（还有 {} 个）", group_num((list.len() - shown) as i64));
                     ui.horizontal(|ui| {
                         if btn_soft(ui, col, &more_label).clicked() {
                             show_more = true;
@@ -5284,7 +5284,14 @@ impl NativeApp {
                         let Some(t) = theme::THEMES.get(i) else { continue };
                         let cc = Colors::from(t);
                         let (rect, resp) = ui.allocate_exact_size(Vec2::new(cw, ch), Sense::click());
-                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!(
+                            "点击切换到「{}」· {} · 强调色 #{:02X}{:02X}{:02X}",
+                            t.label,
+                            if t.dark { "深色" } else { "浅色" },
+                            t.accent[0],
+                            t.accent[1],
+                            t.accent[2]
+                        ));
                         let selected = self.theme_idx == i;
                         {
                             let p = ui.painter();
@@ -5542,8 +5549,12 @@ impl NativeApp {
                     for k in rows {
                         let id = jstr(k, "id").to_string();
                         let on = jbool(k, "enabled");
-                        ui.label(RichText::new(jstr(k, "name")).size(12.2).strong().color(col.ink));
-                        ui.label(RichText::new(jstr(k, "masked")).size(11.8).color(col.muted).monospace());
+                        let kname = jstr(k, "name");
+                        ui.label(RichText::new(trunc(kname, 28)).size(12.2).strong().color(col.ink))
+                            .on_hover_text(format!("{} ({})", kname, id));
+                        let kmasked = jstr(k, "masked");
+                        ui.label(RichText::new(kmasked).size(11.8).color(col.muted).monospace())
+                            .on_hover_text(format!("密钥：{}", kmasked));
                         let used_today = jint(k, "used_today");
                         let total_reqs = jint(k, "total_reqs");
                         ui.label(
@@ -5551,14 +5562,24 @@ impl NativeApp {
                                 .size(12.0)
                                 .color(if total_reqs > 0 { col.ink } else { col.muted })
                                 .monospace(),
-                        );
+                        )
+                        .on_hover_text(format!(
+                            "今日 {} 次 · 累计 {} 次",
+                            group_num(used_today),
+                            group_num(total_reqs)
+                        ));
                         let daily_limit = jint(k, "daily_limit");
                         ui.label(
                             RichText::new(if daily_limit > 0 { group_num(daily_limit) } else { "不限".into() })
                                 .size(12.0)
                                 .color(if daily_limit > 0 { col.ink } else { col.muted })
                                 .monospace(),
-                        );
+                        )
+                        .on_hover_text(if daily_limit > 0 {
+                            format!("每日限额 {} 次", group_num(daily_limit))
+                        } else {
+                            "未设置每日限额（不限次数）".to_string()
+                        });
                         if on {
                             pill(ui, col, "启用", col.ok());
                         } else {

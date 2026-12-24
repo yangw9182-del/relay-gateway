@@ -61924,6 +61924,28 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen40.png`（`shot.py 17148 screen40.png`，1891×1010），窗口已收回托盘。
 - 本版内容：手动 Token 表单打磨 —— 登录反代「手动添加 Token」表单标题刻度、Token 胶囊与统一字段标签（仅视觉样式，不改变提交字段与接口）。
 
+## 4.496 v0.2.393：授权流程卡片打磨 — 标题强调刻度、模式胶囊与授权码胶囊框（视觉重做第三十批）
+
+### 4.496.1 背景
+
+- 登录反代页的「授权登录」流程卡片（OAuth 浏览器回调 / 设备码）标题把提供方与模式挤在一段普通加粗文字里 `授权登录：X（browser）`，没有统一的标题刻度；一次性授权码也只是裸等宽文字，缺少可复制的视觉容器，与全站胶囊／芯片语言不一致。
+
+### 4.496.2 改动
+
+- `crates/gw-desktop/src/ui.rs` `view_subs` 授权流程卡片：
+  - 标题行：新增 3×12 强调色竖标（项间距 7.0），标题仅保留 `授权登录：{provider}`（13.5 加粗墨色），模式改为信息色胶囊 `pill(mode, col.info())`；状态胶囊与右侧「取消」按钮保持不变。
+  - 一次性授权码：改为强调色淡底（`mix(surface, accent, 深 0.10 / 浅 0.06)`）+ `a(accent, 0.35)` 描边 + 圆角 8、内边距 `(12,4)` 的胶囊框，授权码文字改为强调色加粗等宽；复制授权码 / 打开验证页按钮位置不变。
+
+### 4.496.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.496.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
