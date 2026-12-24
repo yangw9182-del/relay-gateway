@@ -3338,9 +3338,19 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
         }
         let bg = if !enable { pt::a(col.muted, if dark { 0.06 } else { 0.04 }) } else if held { col.hover() } else if hov { col.hover() } else { if dark { col.elevated } else { col.surface } };
         let bd = if hov && enable { pt::a(col.accent, 0.55) } else { pt::a(col.border, if enable { 0.95 } else { 0.55 }) };
+        // v0.2.460：分页按键加三态投影、顶部高光与悬停强调色柔光。
+        if enable {
+            if hov {
+                pt::shadow(&p, br, 8, [0, 2], 6, pt::a(col.accent, if dark { 0.26 } else { 0.16 }));
+            }
+            pt::shadow(&p, br, 8, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 40 } else { 12 }));
+        }
         p.rect_filled(br, CornerRadius::same(8), bg);
         p.rect_stroke(br, CornerRadius::same(8), Stroke::new(1.0, bd), StrokeKind::Inside);
-        p.text(br.center(), Align2::CENTER_CENTER, label, pt::ui_font(11.8), if !enable { pt::a(col.muted, 0.55) } else if hov { col.accent } else { col.ink });
+        if enable {
+            p.hline(egui::Rangef::new(br.min.x + 7.0, br.max.x - 7.0), br.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if hov { if dark { 30 } else { 104 } } else if dark { 16 } else { 62 })));
+        }
+        p.text(br.center(), Align2::CENTER_CENTER, label, if hov && enable { pt::bold_font(11.8) } else { pt::ui_font(11.8) }, if !enable { pt::a(col.muted, 0.55) } else if hov { col.accent } else { col.ink });
         if hov && !tip.is_empty() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -3359,11 +3369,16 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
     let chip_w = 72.0;
     let chip_x = prev_x - gap - chip_w;
     let cr = Rect::from_min_size(Pos2::new(chip_x, cy - bh * 0.5), Vec2::new(chip_w, bh));
-    p.rect_filled(cr, CornerRadius::same(8), pt::a(col.accent, if dark { 0.10 } else { 0.07 }));
-    p.text(Pos2::new(cr.min.x + 12.0, cy), Align2::LEFT_CENTER, &format!("{}", page), pt::bold_font(12.5), col.accent);
+    // v0.2.460：页码胶囊重做——强调色柔光 + 顶部高光 + 细描边 + 左侧刻度条。
+    pt::shadow(&p, cr, 8, [0, 1], 3, pt::a(col.accent, if dark { 0.24 } else { 0.16 }));
+    p.rect_filled(cr, CornerRadius::same(8), pt::mix(col.surface, col.accent, if dark { 0.14 } else { 0.08 }));
+    p.rect_stroke(cr, CornerRadius::same(8), Stroke::new(1.0, pt::a(col.accent, if dark { 0.36 } else { 0.26 })), StrokeKind::Inside);
+    p.hline(egui::Rangef::new(cr.min.x + 7.0, cr.max.x - 7.0), cr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 24 } else { 92 })));
+    p.rect_filled(Rect::from_min_size(Pos2::new(cr.min.x + 6.0, cy - 7.0), Vec2::new(3.0, 14.0)), CornerRadius::same(2), col.accent);
+    p.text(Pos2::new(cr.min.x + 14.0, cy), Align2::LEFT_CENTER, &format!("{}", page), pt::bold_font(12.5), col.accent);
     let pg_s = format!("{}", page);
     let pw1 = pt::tw(&p, &pg_s, &pt::bold_font(12.5));
-    p.text(Pos2::new(cr.min.x + 12.0 + pw1 + 4.0, cy), Align2::LEFT_CENTER, &format!("/ {} 页", pages), pt::ui_font(11.5), col.muted);
+    p.text(Pos2::new(cr.min.x + 14.0 + pw1 + 4.0, cy), Align2::LEFT_CENTER, &format!("/ {} 页", pages), pt::ui_font(11.5), col.muted);
     ui.interact(cr, egui::Id::new(("rg_pager_page", offset, total)), Sense::hover())
         .on_hover_text(format!("第 {} 页，共 {} 页（每页 {} 条）", page, pages, group_num(limit as i64)));
     if chip_x - 12.0 > x {
@@ -3426,17 +3441,23 @@ fn empty_hint(ui: &mut Ui, col: &Colors, loading: bool, text: &str) {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     for w in [180.0_f32, 280.0, 220.0] {
                         let (r, _) = ui.allocate_exact_size(Vec2::new(w, 8.0), Sense::hover());
-                        ui.painter().rect_filled(r, CornerRadius::same(4), pt::a(pt::mix(col.muted, col.surface, 0.35), al * 2.2));
+                        let sp = ui.painter();
+                        sp.rect_filled(r, CornerRadius::same(4), pt::a(pt::mix(col.muted, col.surface, 0.35), al * 2.2));
+                        sp.hline(egui::Rangef::new(r.min.x + 4.0, r.max.x - 4.0), r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 14 } else { 70 })));
                     }
                     ui.add_space(4.0);
                     ui.label(RichText::new("加载中…").size(11.8).color(pt::a(col.muted, 0.85)));
                     ui.ctx().request_repaint();
                 } else {
-                    // 圆形图标徽章
-                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
-                    ui.painter().circle_filled(ir.center(), 17.0, pt::a(col.accent, if col.dark { 0.11 } else { 0.07 }));
-                    ui.painter().circle_stroke(ir.center(), 17.0, Stroke::new(1.0, pt::a(col.accent, if col.dark { 0.26 } else { 0.18 })));
-                    pt::icon(ui.painter(), Rect::from_center_size(ir.center(), Vec2::splat(15.0)), empty_icon(text), col.accent, 1.4);
+                    // v0.2.460：圆形图标徽章改为三层光环（外晕 + 淡染底盘 + 细环），图标线条略加粗。
+                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
+                    let ic_c = ir.center();
+                    let ip = ui.painter();
+                    ip.circle_filled(ic_c, 20.0, pt::a(col.accent, if col.dark { 0.06 } else { 0.04 }));
+                    ip.circle_filled(ic_c, 15.0, pt::a(col.accent, if col.dark { 0.13 } else { 0.085 }));
+                    ip.circle_stroke(ic_c, 15.0, Stroke::new(1.0, pt::a(col.accent, if col.dark { 0.34 } else { 0.24 })));
+                    ip.circle_stroke(ic_c + Vec2::new(-3.0, -3.0), 6.0, Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 16 } else { 70 })));
+                    pt::icon(ip, Rect::from_center_size(ic_c, Vec2::splat(15.0)), empty_icon(text), col.accent, 1.55);
                     ui.add_space(6.0);
                     ui.label(RichText::new(text).size(12.8).strong().color(pt::mix(col.ink, col.muted, 0.35))).on_hover_text(format!("空列表提示：{}", text));
                 }
@@ -3691,9 +3712,18 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
     } else {
         col.surface
     };
+    // v0.2.460：下拉控件三态投影 + 顶部高光 + 打开态强调色柔光。
+    if open {
+        pt::shadow(&p, rect, 9, [0, 2], 8, pt::a(col.accent, if dark { 0.26 } else { 0.16 }));
+    }
+    pt::shadow(&p, rect, 9, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 44 } else { 14 }));
     p.rect_filled(rect, CornerRadius::same(9), fill);
     let bd = if open || hov { pt::a(col.accent, 0.62) } else { pt::a(col.border, 0.90) };
     p.rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.0, bd), StrokeKind::Inside);
+    p.hline(egui::Rangef::new(rect.min.x + 7.0, rect.max.x - 7.0), rect.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if open { if dark { 28 } else { 100 } } else if dark { 14 } else { 56 })));
+    if open {
+        p.hline(egui::Rangef::new(rect.min.x + 9.0, rect.max.x - 9.0), rect.max.y - 1.0, Stroke::new(1.0, pt::a(col.accent, 0.32)));
+    }
     let cur = selected.min(options.len().saturating_sub(1));
     let label = options.get(cur).copied().unwrap_or("");
     let resp = resp.on_hover_text(if open {
@@ -3720,16 +3750,23 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
         pop_w = pop_w.max(pt::tw(&p, o, &f) + 42.0);
     }
     let pop_w = pop_w.min(360.0);
+    // v0.2.460：弹层改用强调色混合描边 + 双层投影（远距柔影 + 近距硬影）。
     let frame = egui::Frame::new()
         .fill(col.surface)
-        .stroke(Stroke::new(1.0, pt::a(col.border, 1.0)))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(4, 4))
+        .stroke(Stroke::new(1.0, pt::mix(col.border, col.accent, if dark { 0.18 } else { 0.10 })))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(5, 5))
         .shadow(egui::Shadow {
-            offset: [0, 4],
-            blur: 16,
+            offset: [0, 10],
+            blur: 30,
             spread: 0,
-            color: Color32::from_rgba_unmultiplied(0, 0, 0, if dark { 96 } else { 42 }),
+            color: Color32::from_rgba_unmultiplied(2, 6, 23, if dark { 88 } else { 30 }),
+        })
+        .shadow(egui::Shadow {
+            offset: [0, 3],
+            blur: 10,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 90 } else { 34 }),
         });
     let mut picked: Option<usize> = None;
     egui::Popup::menu(&resp)
@@ -3750,13 +3787,18 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
                 });
                 let rh = rresp.hovered();
                 let pp = ui.painter();
+                // v0.2.460：选项行圆角 8，选中行淡染底 + 内描边 + 顶部高光 + 左侧强调色刻度条。
                 if on {
-                    pp.rect_filled(rr, CornerRadius::same(7), col.accent_soft(if dark { 52 } else { 34 }));
+                    pp.rect_filled(rr, CornerRadius::same(8), col.accent_soft(if dark { 52 } else { 34 }));
+                    pp.rect(rr, CornerRadius::same(8), Color32::TRANSPARENT, Stroke::new(1.0, pt::a(col.accent, if dark { 0.34 } else { 0.24 })), StrokeKind::Inside);
+                    pp.hline(egui::Rangef::new(rr.min.x + 8.0, rr.max.x - 8.0), rr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 26 } else { 86 })));
+                    pp.rect_filled(Rect::from_min_size(Pos2::new(rr.min.x + 2.0, rr.center().y - 7.0), Vec2::new(3.0, 14.0)), CornerRadius::same(2), col.accent);
                 } else if rh {
-                    pp.rect_filled(rr, CornerRadius::same(7), col.soft(60));
+                    pp.rect_filled(rr, CornerRadius::same(8), col.soft(60));
+                    pp.hline(egui::Rangef::new(rr.min.x + 8.0, rr.max.x - 8.0), rr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 14 } else { 54 })));
                 }
-                let otxt = ov::fit_text(pp, opt, rr.width() - 30.0, &f);
-                pp.text(Pos2::new(rr.min.x + 9.0, rr.center().y), Align2::LEFT_CENTER, otxt, f.clone(), if on { col.accent } else { col.ink });
+                let otxt = ov::fit_text(pp, opt, rr.width() - 34.0, &f);
+                pp.text(Pos2::new(rr.min.x + 12.0, rr.center().y), Align2::LEFT_CENTER, otxt, if on { pt::bold_font(12.0) } else { f.clone() }, if on { col.accent } else { col.ink });
                 if on {
                     let c = Pos2::new(rr.max.x - 13.0, rr.center().y);
                     pp.line_segment([Pos2::new(c.x - 4.0, c.y + 0.2), Pos2::new(c.x - 1.0, c.y + 3.2)], Stroke::new(1.6, col.accent));
