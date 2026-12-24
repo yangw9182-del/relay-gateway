@@ -2675,40 +2675,81 @@ fn card_title(ui: &mut Ui, col: &Colors, title: &str, sub: &str) {
 fn kpi(ui: &mut Ui, col: &Colors, label: &str, value: &str, sub: &str, tint: Color32) {
     // v0.2.360：与运行概览的 KPI 瓦片统一 —— 中性卡面 + 语义色细色标，数值用墨色保证对比度。
     // v0.2.423：KPI 瓦片增加柔和投影、语义色微染卡面与更醒目的大号数值。
-    let bg = pt::mix(pt::card_bg(col), tint, if col.dark { 0.07 } else { 0.03 });
-    let stroke = pt::mix(col.border, tint, if col.dark { 0.20 } else { 0.14 });
-    let shadow = egui::Shadow {
-        offset: [0, 3],
-        blur: 14,
-        spread: 0,
-        color: if col.dark {
-            Color32::from_rgba_unmultiplied(0, 0, 0, 70)
-        } else {
-            Color32::from_rgba_unmultiplied(15, 23, 42, 16)
-        },
-    };
+    // v0.2.474：深度重做 —— 双层投影槽位（常态基底 + 悬停语义色光晕）、顶部白色高光、刻度光晕、
+    // 悬停外圈描边与底部语义色渐隐线；标签向语义色微染。
+    let dark = col.dark;
+    let slot_base = ui.painter().add(egui::Shape::Noop);
+    let slot_glow = ui.painter().add(egui::Shape::Noop);
+    let bg = pt::mix(pt::card_bg(col), tint, if dark { 0.07 } else { 0.03 });
+    let stroke = pt::mix(col.border, tint, if dark { 0.20 } else { 0.14 });
     let resp = egui::Frame::new()
         .fill(bg)
         .stroke(Stroke::new(1.0, stroke))
         .corner_radius(CornerRadius::same(14))
-        .shadow(shadow)
         .inner_margin(Margin::symmetric(17, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.set_min_height(78.0);
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let (tr, _) = ui.allocate_exact_size(Vec2::new(3.0, 11.0), Sense::hover());
+                    ui.spacing_mut().item_spacing.x = 7.0;
+                    let (tr, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(tr.min - Vec2::new(3.0, 3.0), Vec2::new(9.0, 18.0)),
+                        CornerRadius::same(5),
+                        pt::a(tint, if dark { 0.16 } else { 0.11 }),
+                    );
                     ui.painter().rect_filled(tr, CornerRadius::same(2), tint);
-                    ui.label(RichText::new(label).size(11.8).strong().color(col.muted));
+                    ui.label(RichText::new(label).size(11.8).strong().color(pt::mix(col.muted, tint, if dark { 0.22 } else { 0.16 })));
                 });
-                ui.label(RichText::new(value).size(24.5).strong().color(col.ink));
+                ui.label(RichText::new(value).size(25.2).strong().color(col.ink));
                 if !sub.is_empty() {
-                    ui.label(RichText::new(sub).size(11.2).color(col.muted));
+                    ui.label(RichText::new(sub).size(11.2).color(pt::a(col.muted, 0.96)));
                 }
             });
         });
+    let r = resp.response.rect;
+    let hov = ui.ctx().pointer_hover_pos().map(|pp| r.contains(pp)).unwrap_or(false);
+    let base_sh = egui::Shadow {
+        offset: [0, 3],
+        blur: 14,
+        spread: 0,
+        color: if dark {
+            Color32::from_rgba_unmultiplied(0, 0, 0, 72)
+        } else {
+            Color32::from_rgba_unmultiplied(15, 23, 42, 17)
+        },
+    };
+    ui.painter().set(slot_base, egui::Shape::Rect(base_sh.as_shape(r, 14)));
+    if hov {
+        let glow = egui::Shadow {
+            offset: [0, 5],
+            blur: 18,
+            spread: 0,
+            color: pt::a(tint, if dark { 0.26 } else { 0.17 }),
+        };
+        ui.painter().set(slot_glow, egui::Shape::Rect(glow.as_shape(r, 14)));
+    }
+    let p = ui.painter();
+    // 顶部内缩高光
+    p.hline(
+        egui::Rangef::new(r.min.x + 14.0, r.max.x - 14.0),
+        r.min.y + 1.0,
+        Stroke::new(1.0, Color32::from_white_alpha(if dark { 22 } else { 84 })),
+    );
+    if hov {
+        // 悬停：外圈语义色光环 + 底部语义色渐隐线
+        p.rect_stroke(
+            r.expand(1.5),
+            CornerRadius::same(15),
+            Stroke::new(1.0, pt::a(tint, if dark { 0.28 } else { 0.20 })),
+            StrokeKind::Inside,
+        );
+        let y_b = r.max.y - 1.2;
+        p.hline(egui::Rangef::new(r.min.x + 18.0, r.min.x + 68.0), y_b, Stroke::new(1.6, pt::a(tint, 0.60)));
+        p.hline(egui::Rangef::new(r.min.x + 68.0, r.min.x + 98.0), y_b, Stroke::new(1.6, pt::a(tint, 0.32)));
+        p.hline(egui::Rangef::new(r.min.x + 98.0, r.min.x + 116.0), y_b, Stroke::new(1.6, pt::a(tint, 0.12)));
+    }
     let tip = if sub.is_empty() {
         format!("{}：{}", label, value)
     } else {
