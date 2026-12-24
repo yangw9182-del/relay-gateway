@@ -62236,6 +62236,28 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen51.png`（`shot.py 16492 screen51.png`，1891×1010），窗口已收回托盘。
 - 本版内容：签到中心站点表细节打磨 —— 站点名改为加粗主列；类型列改为信息色胶囊；最近运行列为空时显示弱化文字「从未」。
 
+## 4.507 v0.2.404：插件市场已安装插件卡片标题行语义刻度条（视觉重做第四十一批）
+
+### 4.507.1 背景
+
+- 插件市场「已安装」标签页的每个插件卡片标题行由徽章、名称、类型胶囊、版本、状态胶囊组成，没有左侧色标；总览浮层标题、设置页新建子密钥行、KPI 瓦片均已使用 3×12 语义刻度条，插件卡片与之不统一，启用/停用状态只能靠右侧胶囊辨认。
+
+### 4.507.2 改动
+
+- `crates/gw-desktop/src/ui.rs` `view_plugins` 已安装插件卡片：
+  - 标题行最左侧新增 3×12 语义刻度条：启用态为强调色 `col.accent`，停用态为 `pt::a(col.muted, 0.55)`。
+  - 说明行缩进由 34pt 调整为 44pt，与刻度条 + 间距对齐。
+
+### 4.507.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.507.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

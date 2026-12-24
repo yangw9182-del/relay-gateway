@@ -2747,6 +2747,13 @@ fn toggle(ui: &mut Ui, col: &Colors, on: &mut bool, label: &str) -> bool {
     toggle_r(ui, col, on, label).0
 }
 
+/// 同 `toggle`，并附加悬停说明（v0.2.503）。
+fn toggle_tip(ui: &mut Ui, col: &Colors, on: &mut bool, label: &str, tip: &str) -> bool {
+    let (ch, resp) = toggle_r(ui, col, on, label);
+    resp.on_hover_text(tip);
+    ch
+}
+
 /// 同 `toggle`，额外返回可挂提示/悬停的 `Response`。
 fn toggle_r(ui: &mut Ui, col: &Colors, on: &mut bool, label: &str) -> (bool, egui::Response) {
     let font = FontId::proportional(12.6);
@@ -3176,6 +3183,11 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
     p.rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.0, bd), StrokeKind::Inside);
     let cur = selected.min(options.len().saturating_sub(1));
     let label = options.get(cur).copied().unwrap_or("");
+    let resp = resp.on_hover_text(if open {
+        format!("收起下拉选项（当前：{}）", label)
+    } else {
+        format!("展开下拉选项：当前「{}」，共 {} 项可选", label, options.len())
+    });
     let show = ov::fit_text(&p, label, width - 12.0 - 20.0, &f);
     p.text(Pos2::new(rect.min.x + 10.0, rect.center().y), Align2::LEFT_CENTER, show, f.clone(), col.ink);
     // 右侧箭头：展开时朝上，收起时朝下
@@ -3218,6 +3230,11 @@ fn dropdown(ui: &mut Ui, col: &Colors, id_salt: impl std::hash::Hash + std::fmt:
             for (i, opt) in options.iter().enumerate() {
                 let on = i == cur;
                 let (rr, rresp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
+                let rresp = rresp.on_hover_text(if on {
+                    format!("当前选中：{}", opt)
+                } else {
+                    format!("点击选择「{}」", opt)
+                });
                 let rh = rresp.hovered();
                 let pp = ui.painter();
                 if on {
@@ -4583,7 +4600,7 @@ impl NativeApp {
         });
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            if toggle(ui, col, &mut fail_only, "仅看失败") {
+            if toggle_tip(ui, col, &mut fail_only, "仅看失败", "仅看失败：只保留本次调用历史中状态失败的请求记录") {
                 self.hist_only_fail = fail_only;
                 self.hist_offset = 0;
             }
@@ -5217,7 +5234,7 @@ impl NativeApp {
                                 if pkg.contains("zcode") {
                                     let parsed: Value = serde_json::from_str(if opt_text.trim().is_empty() { "{}" } else { opt_text.trim() }).unwrap_or_else(|_| json!({}));
                                     let mut ff = parsed.get("free_first").and_then(|v| v.as_bool()).unwrap_or(true);
-                                    if toggle(ui, col, &mut ff, "优先用免费额度（free_first）") {
+                                    if toggle_tip(ui, col, &mut ff, "优先用免费额度（free_first）", "优先用免费额度：zcode 插件先消耗免费额度、用尽后再走付费渠道") {
                                         let mut m = match serde_json::from_str::<Value>(if opt_text.trim().is_empty() { "{}" } else { opt_text.trim() }) {
                                             Ok(Value::Object(m)) => m,
                                             _ => serde_json::Map::new(),
@@ -5590,11 +5607,11 @@ impl NativeApp {
                     }
                 });
                 let mut wildcard = jbool(&settings, "wildcard_fallback");
-                if toggle(ui, col, &mut wildcard, "通配模型回退") {
+                if toggle_tip(ui, col, &mut wildcard, "通配模型回退", "通配模型回退：找不到精确匹配的模型时，允许按通配规则回退到可用渠道") {
                     ops.push(("/api/settings/wildcard".into(), Some(json!({"on": wildcard})), if wildcard { "已开启通配回退".into() } else { "已关闭通配回退".into() }));
                 }
                 let mut masking = jbool(&settings, "privacy_masking");
-                if toggle(ui, col, &mut masking, "隐私伪装（请求头指纹）") {
+                if toggle_tip(ui, col, &mut masking, "隐私伪装（请求头指纹）", "隐私伪装：改写转发请求的头指纹，降低上游识别为同一客户端的概率") {
                     ops.push(("/api/settings/masking".into(), Some(json!({"on": masking})), if masking { "已开启隐私伪装".into() } else { "已关闭隐私伪装".into() }));
                 }
                 ui.horizontal(|ui| {
@@ -5624,11 +5641,11 @@ impl NativeApp {
             card(&mut cols[1], col, |ui| {
                 card_title(ui, col, "系统与启动", "当前进程");
                 let mut autostart = jbool(&sys, "autostart");
-                if toggle(ui, col, &mut autostart, "开机自启（静默进托盘）") {
+                if toggle_tip(ui, col, &mut autostart, "开机自启（静默进托盘）", "开机自启：登录系统后自动启动网关并静默驻留托盘（自启项写入当前用户）") {
                     ops.push(("/api/sys/autostart".into(), Some(json!({"enabled": autostart})), if autostart { "已开启开机自启".into() } else { "已关闭开机自启".into() }));
                 }
                 let mut awake = jbool(&sys, "awake");
-                if toggle(ui, col, &mut awake, "防止系统休眠") {
+                if toggle_tip(ui, col, &mut awake, "防止系统休眠", "防止系统休眠：网关运行期间阻止系统进入睡眠，保证转发与签到不中断") {
                     ops.push(("/api/sys/awake".into(), Some(json!({"enabled": awake})), if awake { "已开启防休眠".into() } else { "已关闭防休眠".into() }));
                 }
                 ui.horizontal(|ui| {
