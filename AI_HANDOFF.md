@@ -62350,6 +62350,28 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen55.png`（`shot.py 19988 screen55.png`，1891×1010），窗口已收回托盘。
 - 本版内容：账号运维表数值列打磨 —— 模型数、健康度、成功/失败、延迟四列改为等宽并统一三态/语义着色，与接入站点、调用历史等表格数值列风格一致。
 
+## 4.511 v0.2.408：调用历史工具条信息胶囊化（视觉重做第四十五批）
+
+### 4.511.1 背景
+
+- 调用历史页工具条中「已存 N 条 / 上限 M」只是一段弱化小字，与同页「历史记录已开启 / 未开启」的状态胶囊、以及签到中心 / 账号运维工具条的语义胶囊语言不一致，存储量这一关键信息不够醒目。
+
+### 4.511.2 改动
+
+- `crates/gw-desktop/src/ui.rs` `view_callhist` 工具条：
+  - 「已存 N 条」改为语义胶囊：历史记录开启时为信息色，未开启时（不再累积）为警告色；数值千分位格式化。
+  - 「上限 M」保留为 11.6pt 弱化文字跟在胶囊之后，间距 2pt。
+
+### 4.511.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.511.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……

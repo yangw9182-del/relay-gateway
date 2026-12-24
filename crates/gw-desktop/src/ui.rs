@@ -2000,6 +2000,14 @@ impl NativeApp {
         p.hline(rect.x_range(), sep_y, Stroke::new(1.0, if dark { col.border } else { Color32::from_rgb(233, 237, 243) }));
         let card = Rect::from_min_size(Pos2::new(rect.min.x + 12.0, sep_y + 0.8), Vec2::new(rect.width() - 24.0, 86.0));
         pt::paint_tex(&p, &self.grads.tele, card, 12, Stroke::new(1.0, if dark { col.border } else { Color32::from_rgb(227, 234, 241) }));
+        let _ = ui
+            .interact(card, egui::Id::new("rg_sb_tele"), Sense::hover())
+            .on_hover_text(format!(
+                "网关引擎：版本 v{} · 监听地址 {} · 已连续运行 {}",
+                self.version,
+                self.listen,
+                fmt_dur(uptime)
+            ));
         if !dark {
             let x0 = card.min.x + 16.0;
             let x1 = card.max.x - 16.0;
@@ -2905,7 +2913,11 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
     let pages = if limit == 0 { 1 } else { total.div_ceil(limit).max(1) };
     let start = if total == 0 { 0 } else { offset.saturating_add(1) };
     let end = offset.saturating_add(limit).min(total);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
+    let (rect, lresp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
+    lresp.on_hover_text(format!(
+        "当前显示第 {} - {} 条，共 {} 条（每页 {} 条，第 {} / {} 页）",
+        start, end, group_num(total as i64), group_num(limit as i64), page, pages
+    ));
     let p = ui.painter().clone();
     // 左侧文案：弱化「第 / 条 / 共」+ 加粗区间与总数
     let f = pt::ui_font(12.0);
@@ -2965,6 +2977,8 @@ fn pager(ui: &mut Ui, col: &Colors, offset: usize, limit: usize, total: usize) -
     let pg_s = format!("{}", page);
     let pw1 = pt::tw(&p, &pg_s, &pt::bold_font(12.5));
     p.text(Pos2::new(cr.min.x + 12.0 + pw1 + 4.0, cy), Align2::LEFT_CENTER, &format!("/ {} 页", pages), pt::ui_font(11.5), col.muted);
+    ui.interact(cr, egui::Id::new(("rg_pager_page", offset, total)), Sense::hover())
+        .on_hover_text(format!("第 {} 页，共 {} 页（每页 {} 条）", page, pages, group_num(limit as i64)));
     if chip_x - 12.0 > x {
         // 中间留白处画一条淡竖线（表尾与分页视觉收束）
         let _ = p.vline(rect.min.x, egui::Rangef::new(cy, cy), Stroke::NONE);
@@ -3037,7 +3051,7 @@ fn empty_hint(ui: &mut Ui, col: &Colors, loading: bool, text: &str) {
                     ui.painter().circle_stroke(ir.center(), 17.0, Stroke::new(1.0, pt::a(col.accent, if col.dark { 0.26 } else { 0.18 })));
                     pt::icon(ui.painter(), Rect::from_center_size(ir.center(), Vec2::splat(15.0)), empty_icon(text), col.accent, 1.4);
                     ui.add_space(6.0);
-                    ui.label(RichText::new(text).size(12.8).strong().color(pt::mix(col.ink, col.muted, 0.35)));
+                    ui.label(RichText::new(text).size(12.8).strong().color(pt::mix(col.ink, col.muted, 0.35))).on_hover_text(format!("空列表提示：{}", text));
                 }
             });
         });
@@ -3049,7 +3063,8 @@ fn empty_hint(ui: &mut Ui, col: &Colors, loading: bool, text: &str) {
 fn loading_pill(ui: &mut Ui, col: &Colors) {
     let t = ui.input(|i| i.time) as f32;
     let dark = col.dark;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(96.0, 28.0), Sense::hover());
+    let (rect, lresp) = ui.allocate_exact_size(Vec2::new(96.0, 28.0), Sense::hover());
+    lresp.on_hover_text("正在从网关加载数据：完成后自动替换为实际计数与列表");
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(14), pt::a(col.muted, if dark { 0.10 } else { 0.06 }));
     p.rect_stroke(rect, CornerRadius::same(14), Stroke::new(1.0, pt::a(col.border, 0.85)), StrokeKind::Inside);
@@ -3080,6 +3095,12 @@ fn search_box(ui: &mut Ui, col: &Colors, hint: &str, q: &mut String, changed: &m
         p.rect_stroke(rect.expand(1.5), CornerRadius::same(11), Stroke::new(2.0, pt::a(col.accent, if dark { 0.16 } else { 0.11 })), StrokeKind::Inside);
     }
     pt::icon(&p, Rect::from_center_size(Pos2::new(rect.min.x + 15.0, rect.center().y), Vec2::splat(13.0)), Icon::Search, if focused { col.accent } else { col.muted }, 1.3);
+    ui.interact(
+        Rect::from_center_size(Pos2::new(rect.min.x + 15.0, rect.center().y), Vec2::splat(18.0)),
+        egui::Id::new(("rg_search_icon", id)),
+        Sense::hover(),
+    )
+    .on_hover_text(format!("搜索框：输入关键字实时过滤（提示：{}）", hint));
     let has_text = !q.is_empty();
     let clear_w = if has_text { 22.0 } else { 0.0 };
     let mut buf = q.clone();
@@ -3480,7 +3501,8 @@ fn row_end(ui: &mut Ui) {
 /// v0.2.358：统一表头单元格（略深于 muted，小号加粗，表头带底色由 `tbl_rows` 提供）。
 fn th(ui: &mut Ui, col: &Colors, h: &str) {
     let c = pt::mix(col.muted, col.ink, if col.dark { 0.22 } else { 0.30 });
-    ui.label(RichText::new(h).size(11.4).strong().color(c));
+    ui.label(RichText::new(h).size(11.4).strong().color(c))
+        .on_hover_text(format!("列名：{}（行悬停可看完整说明）", h));
 }
 
 // =====================================================================
@@ -4567,7 +4589,13 @@ impl NativeApp {
         ui.add_space(10.0);
         card(ui, col, |ui| {
             let recent = jarr(&ck, "recent");
-            card_title(ui, col, "签到流水", &format!("最近 {} 条", group_num(recent.len().min(300) as i64)));
+            let ck_shown = recent.len().min(80);
+            let ck_sub = if recent.len() <= 80 {
+                format!("最近 {} 条", group_num(ck_shown as i64))
+            } else {
+                format!("显示最近 {} 条 · 共 {} 条（完整流水见签到中心）", group_num(ck_shown as i64), group_num(recent.len() as i64))
+            };
+            card_title(ui, col, "签到流水", &ck_sub);
             if recent.is_empty() {
                 empty_hint(ui, col, ck.is_null(), "暂无签到流水");
             } else {
