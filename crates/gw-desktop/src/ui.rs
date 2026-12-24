@@ -5605,16 +5605,36 @@ impl NativeApp {
                         row_end(ui);
                         for p in pricing.iter().take(40) {
                             let pid = jstr(p, "id");
-                            ui.label(RichText::new(trunc(pid, 38)).size(11.8).strong().color(col.ink).monospace()).on_hover_text(pid);
+                            // v0.2.447：模型名收进等宽芯片，与调用历史/站点表的芯片语言一致。
+                            egui::Frame::new()
+                                .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
+                                .stroke(Stroke::new(1.0, pt::a(col.border, 0.86)))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(6, 1))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(trunc(pid, 34)).size(11.0).color(col.ink).monospace()).on_hover_text(pid);
+                                });
                             let p_in = jf(p, "input_per_1m");
-                            ui.label(RichText::new(format!("${:.3}", p_in)).size(11.8).color(col.ink).monospace())
+                            ui.label(RichText::new(format!("${:.3}", p_in)).size(11.8).strong().color(col.ink).monospace())
                                 .on_hover_text(format!("输入价格：${:.3} / 1M tokens", p_in));
                             let p_out = jf(p, "output_per_1m");
-                            ui.label(RichText::new(format!("${:.3}", p_out)).size(11.8).color(col.ink).monospace())
+                            ui.label(RichText::new(format!("${:.3}", p_out)).size(11.8).strong().color(if col.dark { col.ink } else { col.ink }).monospace())
                                 .on_hover_text(format!("输出价格：${:.3} / 1M tokens", p_out));
                             let p_cache = jf(p, "cache_read_per_1m");
-                            ui.label(RichText::new(format!("${:.3}", p_cache)).size(11.8).color(if p_cache > 0.0 { col.ok() } else { col.muted }).monospace())
-                                .on_hover_text(if p_cache > 0.0 { format!("缓存读价格：${:.3} / 1M tokens", p_cache) } else { "未提供缓存读取价格（按原价计费）".to_string() });
+                            if p_cache > 0.0 {
+                                egui::Frame::new()
+                                    .fill(pt::a(col.ok(), if col.dark { 0.14 } else { 0.085 }))
+                                    .stroke(Stroke::new(1.0, pt::a(col.ok(), if col.dark { 0.32 } else { 0.24 })))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(6, 1))
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new(format!("${:.3}", p_cache)).size(10.8).color(col.ok()).monospace())
+                                            .on_hover_text(format!("缓存读价格：${:.3} / 1M tokens", p_cache));
+                                    });
+                            } else {
+                                ui.label(RichText::new(format!("${:.3}", p_cache)).size(11.8).color(pt::a(col.muted, 0.85)).monospace())
+                                    .on_hover_text("未提供缓存读取价格（按原价计费）".to_string());
+                            }
                             row_end(ui);
                         }
                     });
@@ -5672,6 +5692,19 @@ impl NativeApp {
                         let (rr, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
                         let p = ui.painter().clone();
                         let pfull = jstr(pt_entry, "provider");
+                        // v0.2.447：行悬停强调高亮 + 左侧刻度，弱化长列表的阅读负担。
+                        if resp.hovered() {
+                            p.rect_filled(
+                                Rect::from_min_size(Pos2::new(rr.min.x - 4.0, rr.min.y + 1.0), Vec2::new(rr.width() + 8.0, rr.height() - 2.0)),
+                                CornerRadius::same(6),
+                                pt::a(col.accent, if col.dark { 0.09 } else { 0.055 }),
+                            );
+                            p.rect_filled(
+                                Rect::from_min_size(Pos2::new(rr.min.x - 2.0, rr.center().y - 8.0), Vec2::new(3.0, 16.0)),
+                                CornerRadius::same(2),
+                                col.accent,
+                            );
+                        }
                         let _ = resp.on_hover_text(format!(
                             "{} · {} 次 · {:.1}% · ${:.4}",
                             pfull,
@@ -5685,13 +5718,15 @@ impl NativeApp {
                         p.text(Pos2::new(rr.max.x - 30.0, rr.min.y + 9.0), Align2::RIGHT_CENTER, &meta, pt::mono_font(11.4), col.muted);
                         p.text(Pos2::new(rr.max.x - 1.0, rr.min.y + 9.0), Align2::RIGHT_CENTER, &format!("${:.4}", jf(pt_entry, "cost_usd")), pt::mono_font(11.2), col.ink);
                         let track = Rect::from_min_max(Pos2::new(rr.min.x + 1.0, rr.max.y - 7.0), Pos2::new(rr.max.x - 1.0, rr.max.y - 3.0));
-                        p.rect_filled(track, CornerRadius::same(2), pt::mix(col.surface, col.accent, if col.dark { 0.10 } else { 0.07 }));
-                        let w = ((track.width()) * (rq as f32 / max_req).clamp(0.0, 1.0)).max(3.0);
+                        p.rect_filled(track, CornerRadius::same(3), pt::mix(col.surface, col.ink, if col.dark { 0.10 } else { 0.06 }));
+                        p.rect_stroke(track, CornerRadius::same(3), Stroke::new(1.0, pt::a(col.border, 0.42)), StrokeKind::Inside);
+                        let w = ((track.width()) * (rq as f32 / max_req).clamp(0.0, 1.0)).max(4.0);
                         let bar = Rect::from_min_size(track.min, Vec2::new(w, 4.0));
-                        p.rect_filled(bar, CornerRadius::same(2), pt::a(col.accent, if col.dark { 0.85 } else { 0.78 }));
-                        if w > 6.0 {
-                            let cap = Rect::from_min_size(Pos2::new(bar.max.x - 2.0, bar.min.y), Vec2::new(2.0, 4.0));
-                            p.rect_filled(cap, CornerRadius::same(1), pt::a(col.ink, 0.55));
+                        pt::paint_tex_cr(&p, &self.grads.region, bar, CornerRadius::same(3), Stroke::NONE);
+                        if w > 8.0 {
+                            let dot = Pos2::new(bar.max.x - 2.4, bar.center().y);
+                            p.circle_filled(dot, 3.0, pt::a(col.accent, if col.dark { 0.30 } else { 0.22 }));
+                            p.circle_filled(dot, 1.5, Color32::from_white_alpha(if col.dark { 190 } else { 220 }));
                         }
                     }
                 }
