@@ -2114,20 +2114,28 @@ impl NativeApp {
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 ui.set_opacity(ease);
-                let font = pt::ui_font(12.8);
+                // v0.2.437：Toast 层次重做 —— 44 高 14 圆角、远/近双层投影、语义色混合描边、
+                // 顶部高光线、左侧语义色条加光晕、图标光环与 13.2 号文案。
+                let font = pt::ui_font(13.2);
                 let p = ui.painter().clone();
-                let w = (pt::tw(&p, &msg, &font) + 62.0).clamp(260.0, 540.0);
-                let h = 40.0;
+                let w = (pt::tw(&p, &msg, &font) + 72.0).clamp(280.0, 560.0);
+                let h = 44.0;
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
-                pt::shadow(&p, rect, 12, [0, 8], 20, Color32::from_rgba_unmultiplied(0, 0, 0, if dark { 90 } else { 70 }));
-                p.rect_filled(rect, CornerRadius::same(12), bg);
-                p.rect(rect, CornerRadius::same(12), Color32::TRANSPARENT, Stroke::new(1.0, bd), StrokeKind::Inside);
-                // 左侧 3pt 语义色条（跟随圆角裁切）
-                let bar = Rect::from_min_size(Pos2::new(rect.min.x + 0.0, rect.min.y + 5.0), Vec2::new(3.0, h - 10.0));
+                pt::shadow(&p, rect, 14, [0, 14], 32, Color32::from_rgba_unmultiplied(0, 0, 0, if dark { 120 } else { 70 }));
+                pt::shadow(&p, rect, 14, [0, 3], 10, Color32::from_rgba_unmultiplied(0, 0, 0, if dark { 80 } else { 44 }));
+                p.rect_filled(rect, CornerRadius::same(14), bg);
+                p.rect(rect, CornerRadius::same(14), Color32::TRANSPARENT, Stroke::new(1.0, pt::mix(bd, tint, 0.18)), StrokeKind::Inside);
+                p.hline(egui::Rangef::new(rect.min.x + 14.0, rect.max.x - 14.0), rect.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 18 } else { 34 })));
+                // 左侧语义色条（光晕 + 核心，随高度内缩）
+                let bar_halo = Rect::from_min_size(Pos2::new(rect.min.x + 1.0, rect.min.y + 7.0), Vec2::new(7.0, h - 14.0));
+                p.rect_filled(bar_halo, CornerRadius::same(3), pt::a(tint, 0.20));
+                let bar = Rect::from_min_size(Pos2::new(rect.min.x + 3.0, rect.min.y + 9.0), Vec2::new(3.0, h - 18.0));
                 p.rect_filled(bar, CornerRadius::same(2), tint);
                 // 语义图标：成功=对勾，警告=感叹号，失败=叉
-                let c = Pos2::new(rect.min.x + 26.0, rect.center().y - 1.0);
-                let tinted = pt::mix(bg, tint, if dark { 0.26 } else { 0.22 });
+                let c = Pos2::new(rect.min.x + 30.0, rect.center().y - 1.0);
+                let tinted = pt::mix(bg, tint, if dark { 0.28 } else { 0.24 });
+                p.circle_filled(c, 14.5, pt::a(tint, if dark { 0.14 } else { 0.12 }));
+                p.circle_stroke(c, 11.5, Stroke::new(1.0, pt::a(tint, 0.42)));
                 p.circle_filled(c, 10.0, tinted);
                 match glyph {
                     0 => {
@@ -2143,15 +2151,19 @@ impl NativeApp {
                         p.line_segment([Pos2::new(c.x + 3.6, c.y - 3.6), Pos2::new(c.x - 3.6, c.y + 3.6)], Stroke::new(1.7, tint));
                     }
                 }
-                let clipped = ui.painter().with_clip_rect(Rect::from_min_max(Pos2::new(rect.min.x + 44.0, rect.min.y), Pos2::new(rect.max.x - 10.0, rect.max.y)));
-                clipped.text(Pos2::new(rect.min.x + 44.0, rect.center().y - 1.0), Align2::LEFT_CENTER, &msg, font, fg);
-                // 底部倒计时进度条（5pt 内缩，2pt 高，按剩余时间收缩）
+                let clipped = ui.painter().with_clip_rect(Rect::from_min_max(Pos2::new(rect.min.x + 50.0, rect.min.y), Pos2::new(rect.max.x - 14.0, rect.max.y - 6.0)));
+                clipped.text(Pos2::new(rect.min.x + 50.0, rect.center().y - 1.5), Align2::LEFT_CENTER, &msg, font, fg);
+                // 底部倒计时进度条（3pt 高、2 圆角，填充带光晕与端点高光）
                 let remain = (1.0 - t / LIFE).clamp(0.0, 1.0);
-                let track = Rect::from_min_size(Pos2::new(rect.min.x + 14.0, rect.max.y - 7.0), Vec2::new(w - 28.0, 2.0));
-                p.rect_filled(track, CornerRadius::same(1), pt::a(sub, 0.22));
+                let track = Rect::from_min_size(Pos2::new(rect.min.x + 16.0, rect.max.y - 9.0), Vec2::new(w - 32.0, 3.0));
+                p.rect_filled(track, CornerRadius::same(2), pt::a(sub, 0.26));
                 if remain > 0.004 {
-                    let fill = Rect::from_min_size(track.min, Vec2::new(track.width() * remain, 2.0));
-                    p.rect_filled(fill, CornerRadius::same(1), pt::a(tint, 0.85));
+                    let fw = (track.width() * remain).max(4.0);
+                    let fill = Rect::from_min_size(track.min, Vec2::new(fw, 3.0));
+                    p.rect_filled(track, CornerRadius::same(2), pt::a(tint, 0.16));
+                    p.rect_filled(fill, CornerRadius::same(2), pt::a(tint, 0.92));
+                    p.circle_filled(Pos2::new(fill.max.x - 1.5, fill.center().y), 2.4, tint);
+                    p.circle_filled(Pos2::new(fill.max.x - 1.5, fill.center().y), 1.2, Color32::from_white_alpha(210));
                 }
             });
     }
