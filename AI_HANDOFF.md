@@ -62930,7 +62930,13 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.530.4 发布与验收
 
-- （待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`02aabb6d04464c579e4e5b81f4e3ebbe2133b31e`（tag `v0.2.427`，annotated tag obj `7409ab32fa9b2b557e55698637cbef3c8550faf5`）。
+- CI：GitHub Actions run `51543485705` 成功（windows-latest：桌面前端构建、`cargo test --workspace --all-targets`、`cargo build --release --workspace`、NSIS 打包与附到 Release，completed/success，42 步）。
+- 资产：Release id `495823489`；`RelayGateway-v0.2.427-Setup.exe` 14,710,996 B（asset id 933274476）；`relay-gateway-v0.2.427-windows-x64.zip` 34,414,063 B（asset id 933274477），由 `dl_asset.py v0.2.427` 取回。
+- 安装：`install_0427.ps1`（`mk_install_427.py` 生成，UTF-8 无 BOM CRLF）静默安装，结束旧 Rust 进程 pid 9220（及子进程 18252,9272）→ 启动 **pid 6576**，端口 8790，WS 约 137.0 MB（143708160；安装脚本首次采样 124.4 MB），HWND 8127480；Python 进程（smart_gateway 1472 / watchdog 14068 / proxy_app 17928 / codearts_bridge 6720）未受影响。
+- 验收：`/api/health` 返回 version `0.2.427`；`/api/checkin/status` sites=28809，state_sites=27742，ok_today=1933，failing=2461，ran_today=4639，running=false，degraded=0；`verify_0331.py` 全部通过（插件 worker_alive true、10 个已安装、MCP 工具正常、HWND 8127480）；`rust_gateway.log` 无新增 ERROR/panic（最近 400 行 0 条）。
+- 截图：`screen75.png`（`shot.py 6576 screen75.png`，1891×1010），窗口已收回托盘；可见 KPI 瓦片新样式（16 圆角分层投影、左侧色条光晕、32×32 语义色图标徽章、30 号数值、底部进度轨道）。
+- 本版内容：视觉深化第五批 —— 运行概览 KPI 瓦片层次、语义色晕染与进度轨道重做：`ovmods.rs` `kpi()` 为五张瓦片计算进度比例（活跃站点存活率、代理出口 alive/total、今日签到 ok_today/sites），改为 16 圆角 + 常态淡墨投影 / 悬停语义色光晕叠墨色投影（上浮 2.0pt）与语义色描边、顶部玻璃高光线；左侧色条 3×12 并叠 7×16 语义色光晕；图标胶囊 32×32 圆角 10 带语义色柔光投影与顶部高光，图标 16 号线宽 1.55；数值 30 号（窄列 23 号）；底部新增 4pt 语义色进度轨道与末端高光点；悬停箭头改为 18×18 语义色淡底徽章；所有 id、悬停提示、点击跳转与计数动画不变。同版含设置页 Provider 登录待授权态打磨（授权地址 info 等宽 + 悬停全文、轮询说明前置圆点）。
 
 ## 4.531 v0.2.428：视觉深化第六批 — 运行概览流量卡头部时间窗口与视图模式分段轨道重做（视觉重做第六十五批）
 
