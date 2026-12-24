@@ -3594,7 +3594,7 @@ impl NativeApp {
                         ui.label(RichText::new(trunc(&name, 24)).size(12.2).strong().color(col.ink)).on_hover_text(&name);
                         ui.label(RichText::new(if jstr(a, "tier").is_empty() { "-" } else { jstr(a, "tier") }).size(12.0).color(col.muted));
                         let a_models = jint(a, "models_count");
-                        ui.label(RichText::new(format!("{}", a_models)).size(12.0).color(if a_models > 0 { col.ink } else { col.muted }).monospace());
+                        ui.label(RichText::new(group_num(a_models)).size(12.0).color(if a_models > 0 { col.ink } else { col.muted }).monospace());
                         let a_ok = jint(a, "ok");
                         let a_fail = jint(a, "fail");
                         let h = jf(a, "health");
@@ -3609,10 +3609,10 @@ impl NativeApp {
                         };
                         ui.label(RichText::new(format!("{:.2}", h)).size(12.0).color(h_col).monospace());
                         let a_sf_col = if a_fail == 0 && a_ok > 0 { col.ok() } else if a_ok == 0 && a_fail > 0 { col.bad() } else { col.muted };
-                        ui.label(RichText::new(format!("{} / {}", a_ok, a_fail)).size(12.0).color(a_sf_col).monospace());
+                        ui.label(RichText::new(format!("{} / {}", group_num(a_ok), group_num(a_fail))).size(12.0).color(a_sf_col).monospace());
                         let a_ms = jint(a, "last_ms");
                         let a_ms_col = if a_ms <= 0 { col.muted } else if a_ms <= 1500 { col.ok() } else if a_ms <= 6000 { col.ink } else { col.warn() };
-                        ui.label(RichText::new(format!("{} ms", a_ms)).size(12.0).color(a_ms_col).monospace());
+                        ui.label(RichText::new(if a_ms > 0 { format!("{} ms", group_num(a_ms)) } else { "-".into() }).size(12.0).color(a_ms_col).monospace());
                         ui.label(RichText::new(if jbool(a, "direct") { "直连".into() } else if jstr(a, "bound_proxy").is_empty() { "-".into() } else { trunc(jstr(a, "bound_proxy"), 18) }).size(11.5).color(col.muted).monospace());
                         if btn_small(ui, col, if on { "停用" } else { "启用" }).clicked() {
                             ops.push((
@@ -3928,12 +3928,14 @@ impl NativeApp {
                     let (tk, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
                     ui.painter().rect_filled(tk, CornerRadius::same(1), if on { col.accent } else { pt::a(col.muted, 0.55) });
                     ui.label(RichText::new(&name).size(14.0).strong().color(col.ink));
+                    let pfx = jstr(p, "prefix");
                     ui.label(
-                        RichText::new(format!("{}*", jstr(p, "prefix")))
+                        RichText::new(format!("{}*", pfx))
                             .size(11.2)
                             .color(col.muted)
                             .monospace(),
-                    );
+                    )
+                    .on_hover_text(format!("模型前缀：{}*", pfx));
                     if on {
                         pill(
                             ui,
@@ -3981,7 +3983,9 @@ impl NativeApp {
                             }
                         }
                         if models.len() > 8 {
-                            ui.label(RichText::new(format!("+{}", models.len() - 8)).size(10.6).color(col.muted));
+                            let rest: Vec<&str> = models.iter().skip(8).filter_map(|m| m.as_str()).collect();
+                            ui.label(RichText::new(format!("+{}", models.len() - 8)).size(10.6).color(col.muted))
+                                .on_hover_text(format!("其余 {} 个模型：{}", models.len() - 8, rest.join(" · ")));
                         }
                     });
                 }
@@ -4209,9 +4213,9 @@ impl NativeApp {
         }
         let pct_c = |n: i64| if total_c > 0 { n as f64 * 100.0 / total_c as f64 } else { 0.0 };
         ui.columns(4, |cols| {
-            kpi(&mut cols[0], col, "接入客户端", &group_num(total_c), &format!("已安装 {}", inst_c), col.accent);
+            kpi(&mut cols[0], col, "接入客户端", &group_num(total_c), &format!("已安装 {}", group_num(inst_c)), col.accent);
             kpi(&mut cols[1], col, "已连接", &group_num(conn_c), &format!("连接率 {:.0}%", pct_c(conn_c)), col.ok());
-            kpi(&mut cols[2], col, "待接入", &group_num((total_c - conn_c).max(0)), &format!("支持自动接线 {}", auto_c), col.warn());
+            kpi(&mut cols[2], col, "待接入", &group_num((total_c - conn_c).max(0)), &format!("支持自动接线 {}", group_num(auto_c)), col.warn());
             kpi(&mut cols[3], col, "协议覆盖", &group_num(protos.len() as i64), &format!("{}", protos.join(" · ")), col.info());
         });
         ui.add_space(6.0);
@@ -4256,8 +4260,9 @@ impl NativeApp {
                         ui.spacing_mut().item_spacing.y = 3.0;
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 7.0;
-                            ui.label(RichText::new(name).size(14.0).strong().color(col.ink));
-                            ui.label(RichText::new(jstr(c, "protocol")).size(11.2).color(col.muted).monospace());
+                            ui.label(RichText::new(name).size(14.0).strong().color(col.ink)).on_hover_text(format!("{} ({})", name, id));
+                            let cproto = jstr(c, "protocol");
+                            ui.label(RichText::new(cproto).size(11.2).color(col.muted).monospace()).on_hover_text(format!("协议：{}", cproto));
                             if connected {
                                 pill(ui, col, if status.is_empty() { "connected" } else { status }, col.ok());
                             } else {
@@ -4267,7 +4272,8 @@ impl NativeApp {
                                 pill(ui, col, "已安装", col.info());
                             }
                         });
-                        ui.label(RichText::new(jstr(c, "note")).size(12.0).color(col.muted));
+                        let cnote = jstr(c, "note");
+                        ui.label(RichText::new(cnote).size(12.0).color(col.muted)).on_hover_text(cnote);
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if connected {
@@ -4381,7 +4387,7 @@ impl NativeApp {
             });
             if shown < filtered.len() {
                 ui.add_space(6.0);
-                if btn_ghost(ui, col, &format!("显示更多（还有 {} 个）", filtered.len() - shown)).clicked() {
+                if btn_ghost(ui, col, &format!("显示更多（还有 {} 个）", group_num((filtered.len() - shown) as i64))).clicked() {
                     show_more = true;
                 }
             }
@@ -4398,10 +4404,10 @@ impl NativeApp {
         let ck = self.cached("checkin_status").unwrap_or(Value::Null);
         let summary = calls_doc.get("summary").unwrap_or(&Value::Null);
         ui.columns(4, |cols| {
-            kpi(&mut cols[0], col, "近期调用", &group_num(jint(summary, "total")), &format!("成功 {} · 失败 {}", jint(summary, "ok"), jint(summary, "fail")), col.accent);
-            kpi(&mut cols[1], col, "平均延迟", &format!("{} ms", jint(summary, "avg_ms")), &format!("首字 {} ms", jint(summary, "ttft_avg_ms")), col.ink);
+            kpi(&mut cols[0], col, "近期调用", &group_num(jint(summary, "total")), &format!("成功 {} · 失败 {}", group_num(jint(summary, "ok")), group_num(jint(summary, "fail"))), col.accent);
+            kpi(&mut cols[1], col, "平均延迟", &format!("{} ms", group_num(jint(summary, "avg_ms"))), &format!("首字 {} ms", group_num(jint(summary, "ttft_avg_ms"))), col.ink);
             kpi(&mut cols[2], col, "Token", &group_num(jint(summary, "prompt_tokens") + jint(summary, "completion_tokens")), &format!("输入 {} · 输出 {}", group_num(jint(summary, "prompt_tokens")), group_num(jint(summary, "completion_tokens"))), col.info());
-            kpi(&mut cols[3], col, "签到状态", &format!("{} / {}", jint(&ck, "ok_today"), jint(&ck, "sites")), &format!("失败 {} · 运行中 {}", jint(&ck, "failing"), if jbool(&ck, "running") { "是" } else { "否" }), col.ok());
+            kpi(&mut cols[3], col, "签到状态", &format!("{} / {}", group_num(jint(&ck, "ok_today")), group_num(jint(&ck, "sites"))), &format!("失败 {} · 运行中 {}", group_num(jint(&ck, "failing")), if jbool(&ck, "running") { "是" } else { "否" }), col.ok());
         });
         ui.add_space(10.0);
         card(ui, col, |ui| {
@@ -4784,7 +4790,7 @@ impl NativeApp {
         ui.add_space(10.0);
         ui.columns(2, |cols| {
             card(&mut cols[0], col, |ui| {
-                card_title(ui, col, "价格表", &format!("共 {} 条", jint(&ledger, "pricing_total")));
+                card_title(ui, col, "价格表", &format!("共 {} 条", group_num(jint(&ledger, "pricing_total"))));
                 let pricing = jarr(&ledger, "pricing");
                 if pricing.is_empty() {
                     empty_hint(ui, col, ledger.is_null(), "暂无价格数据");
@@ -4830,7 +4836,7 @@ impl NativeApp {
                 spec_rows(ui, col, &[
                     ("CA 证书", jstr(&st, "ca_cert_path").to_string(), true),
                     ("CA 已安装", if jbool(&st, "ca_installed") { "是".into() } else { "否".into() }, false),
-                    ("抓包", format!("{} · 已捕获 {}", if jbool(&st, "capture_enabled") { "开" } else { "关" }, jint(&st, "captured_count")), false),
+                    ("抓包", format!("{} · 已捕获 {}", if jbool(&st, "capture_enabled") { "开" } else { "关" }, group_num(jint(&st, "captured_count"))), false),
                 ]);
                 ui.add_space(10.0);
                 card_title(ui, col, "系统状态", "");
@@ -4849,9 +4855,17 @@ impl NativeApp {
                     let max_req: f32 = byp.iter().map(|x| jint(x, "requests") as f32).fold(0.0, f32::max).max(1.0);
                     for pt_entry in byp.iter().take(16) {
                         let rq = jint(pt_entry, "requests");
-                        let (rr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
+                        let (rr, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
                         let p = ui.painter().clone();
-                        let name = fit_text_right(&p, jstr(pt_entry, "provider"), rr.width() * 0.42, &pt::bold_font(12.0));
+                        let pfull = jstr(pt_entry, "provider");
+                        let _ = resp.on_hover_text(format!(
+                            "{} · {} 次 · {:.1}% · ${:.4}",
+                            pfull,
+                            group_num(rq),
+                            rq as f32 / total_req * 100.0,
+                            jf(pt_entry, "cost_usd")
+                        ));
+                        let name = fit_text_right(&p, pfull, rr.width() * 0.42, &pt::bold_font(12.0));
                         p.text(Pos2::new(rr.min.x + 1.0, rr.min.y + 9.0), Align2::LEFT_CENTER, &name, pt::bold_font(12.0), col.ink);
                         let meta = format!("{} 次 · {:.1}%", group_num(rq), rq as f32 / total_req * 100.0);
                         p.text(Pos2::new(rr.max.x - 30.0, rr.min.y + 9.0), Align2::RIGHT_CENTER, &meta, pt::mono_font(11.4), col.muted);
@@ -5048,7 +5062,8 @@ impl NativeApp {
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     let (tr, _) = ui.allocate_exact_size(Vec2::new(3.0, 11.0), Sense::hover());
                                     ui.painter().rect_filled(tr, CornerRadius::same(1), col.accent);
-                                    ui.label(RichText::new(format!("编辑 {} 的 JSON 选项", jstr(p, "name"))).size(12.0).strong().color(col.ink));
+                                    let opt_heading = format!("编辑 {} 的 JSON 选项", jstr(p, "name"));
+                                    ui.label(RichText::new(&opt_heading).size(12.0).strong().color(col.ink)).on_hover_text(format!("{} ({})", opt_heading, pkg));
                                     pill(ui, col, "options", col.info());
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if btn_ghost(ui, col, "格式化 JSON").clicked() {
@@ -5060,17 +5075,11 @@ impl NativeApp {
                                     });
                                 });
                                 if kind == "provider" {
-                                    ui.label(
-                                        RichText::new("provider 插件选项随插件加载：例如 zcode 的 free_first 控制是否优先使用免费额度（true = 优先免费额度）")
-                                            .size(11.2)
-                                            .color(col.muted),
-                                    );
+                                    let hint = "provider 插件选项随插件加载：例如 zcode 的 free_first 控制是否优先使用免费额度（true = 优先免费额度）";
+                                    ui.label(RichText::new(hint).size(11.2).color(col.muted)).on_hover_text(hint);
                                 } else {
-                                    ui.label(
-                                        RichText::new("对应 magpie 中间件的 ctx.options，例如 model-map 的 {\"mapping\": {...}}")
-                                            .size(11.2)
-                                            .color(col.muted),
-                                    );
+                                    let hint = "对应 magpie 中间件的 ctx.options，例如 model-map 的 {\"mapping\": {...}}";
+                                    ui.label(RichText::new(hint).size(11.2).color(col.muted)).on_hover_text(hint);
                                 }
                                 // zcode：给 free_first 一个显式开关，避免手写 JSON
                                 if pkg.contains("zcode") {
@@ -5113,8 +5122,9 @@ impl NativeApp {
                                     }
                                     let defs = p.get("default_options").cloned().unwrap_or(Value::Null);
                                     if defs.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
+                                        let dtxt = format!("默认选项 {}", defs);
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            ui.label(RichText::new(format!("默认选项 {}", defs)).size(10.8).color(pt::a(col.muted, 0.92)).monospace());
+                                            ui.label(RichText::new(trunc(&dtxt, 46)).size(10.8).color(pt::a(col.muted, 0.92)).monospace()).on_hover_text(&dtxt);
                                         });
                                     }
                                 });

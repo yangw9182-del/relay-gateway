@@ -61895,6 +61895,29 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 - 截图：`screen39.png`（`shot.py 8748 screen39.png`，1891×1010），窗口已收回托盘。
 - 本版内容：接入站点表格数值列语义配色 —— `view_groups` `tbl_groups` 存活列按存活/冷却/全零三档语义着色，模型数列按有无分色，成功/失败列按全成功/全失败分色，其余列维持不变。
 
+## 4.495 v0.2.392：登录反代页手动 Token 表单打磨 — 标题刻度、Token 胶囊、字段标签统一（视觉重做第二十九批）
+
+### 4.495.1 背景
+
+- 登录反代页（`view_subs`）里的「手动粘贴 Token 导入」表单卡片标题只是普通加粗文字，缺少与提供商卡片一致的强调色刻度；网格字段标签为 12pt 弱化色，与全站 11.6pt 加粗标签不统一；`access_token` 的「必填」提示混在括号里，不够醒目。
+
+### 4.495.2 改动
+
+- `crates/gw-desktop/src/ui.rs` `view_subs` 手动 Token 表单：
+  - 标题行：左侧 3×12 强调色刻度 + 「导入 {provider} 凭证」标题 + `手动 Token` 信息色胶囊，取消按钮沿用右向左幽灵按钮。
+  - Grid 字段标签：统一为 11.6pt 加粗弱化色（账号备注名 / user_id / enterprise_id / domain / project_id / base_url_override），行距由 6pt 调为 7pt。
+  - `access_token` 标签：11.6pt 加粗墨色 + 独立红色「必填」小标；`refresh_token` 标签同步为 11.6pt 加粗弱化色。
+
+### 4.495.3 本地验证
+
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
+- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+
+### 4.495.4 发布与验收
+
+- （待回填：CI / 资产 / 安装 pid / 验收）
+
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
 > 请先阅读 `D:\个人文件\桌面\代理IP工具\rust_gateway\AI_HANDOFF.md`。遵守全部架构约束：禁止本地跑 `cargo build --release`（Release 必须推 `main` 走 GitHub Actions 云编译并下载产物同步至 `target\release\` 和 `AppData\Local\RelayGateway\`）、严禁引入本地大模型或破坏「未开启功能 0 内存 / 0 后台任务」约束、改动后必须验证 `gw-cli check` 与 `gw-cli roundtrip`（0 差异）。现在请先确认你要处理的任务：……
