@@ -2545,15 +2545,37 @@ fn kpi(ui: &mut Ui, col: &Colors, label: &str, value: &str, sub: &str, tint: Col
 }
 
 fn pill(ui: &mut Ui, col: &Colors, text: &str, fg: Color32) {
-    let _ = col;
+    // v0.2.441：全局状态胶囊重做 —— 语义色淡染底 + 同色混合描边 + 顶部白色高光 + 左侧光晕状态圆点。
+    let dark = col.dark;
     let resp = egui::Frame::new()
-        .fill(Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 24))
-        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 54)))
-        .corner_radius(CornerRadius::same(9))
+        .fill(Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), if dark { 30 } else { 20 }))
+        .stroke(Stroke::new(
+            1.0,
+            pt::mix(pt::a(fg, if dark { 0.44 } else { 0.34 }), col.border, if dark { 0.22 } else { 0.34 }),
+        ))
+        .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(8, 2))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.2).color(fg));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let (dot, _) = ui.allocate_exact_size(Vec2::new(7.0, 7.0), Sense::hover());
+                let dp = ui.painter();
+                dp.circle_filled(dot.center(), 3.5, pt::a(fg, if dark { 0.22 } else { 0.16 }));
+                dp.circle_filled(dot.center(), 2.0, fg);
+                dp.circle_filled(
+                    Pos2::new(dot.center().x - 0.5, dot.center().y - 0.55),
+                    0.65,
+                    Color32::from_white_alpha(if dark { 80 } else { 150 }),
+                );
+                ui.label(RichText::new(text).size(11.2).color(fg));
+            });
         });
+    let pr = resp.response.rect;
+    ui.painter().hline(
+        egui::Rangef::new(pr.min.x + 6.0, pr.max.x - 6.0),
+        pr.min.y + 1.0,
+        Stroke::new(1.0, Color32::from_white_alpha(if dark { 18 } else { 72 })),
+    );
     // v0.2.510：状态胶囊悬停显示完整文本（窄列被截断时也能读全）
     resp.response.on_hover_text(format!("状态：{}", text));
 }
@@ -3726,9 +3748,31 @@ impl NativeApp {
                     for g in rows {
                         let id = jstr(g, "id").to_string();
                         let on = jbool(g, "enabled");
-                        ui.label(RichText::new(trunc(jstr(g, "name"), 32)).size(12.5).strong().color(col.ink)).on_hover_text(jstr(g, "name"));
+                        let name_txt = trunc(jstr(g, "name"), 32);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (tk, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
+                            if on {
+                                ui.painter().rect_filled(
+                                    Rect::from_min_size(Pos2::new(tk.min.x - 1.5, tk.min.y - 2.0), Vec2::new(6.0, 16.0)),
+                                    CornerRadius::same(4),
+                                    col.accent_soft(if col.dark { 40 } else { 26 }),
+                                );
+                            }
+                            ui.painter().rect_filled(tk, CornerRadius::same(2), if on { col.accent } else { pt::a(col.muted, 0.55) });
+                            ui.label(RichText::new(name_txt).size(12.5).strong().color(if on { col.ink } else { pt::a(col.ink, 0.72) }))
+                                .on_hover_text(jstr(g, "name"));
+                        });
                         let g_path = jstr(g, "path");
-                        ui.label(RichText::new(trunc(g_path, 28)).size(11.4).monospace().color(col.muted)).on_hover_text(g_path);
+                        egui::Frame::new()
+                            .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
+                            .stroke(Stroke::new(1.0, pt::a(col.border, 0.85)))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(6, 1))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(trunc(g_path, 28)).size(10.8).monospace().color(pt::a(col.muted, 0.96)))
+                                    .on_hover_text(g_path);
+                            });
                         let g_accounts = jint(g, "accounts");
                         ui.label(RichText::new(group_num(g_accounts)).size(12.2).color(col.ink).monospace())
                             .on_hover_text(format!("站点内托管账号数：{} 个", group_num(g_accounts)));
