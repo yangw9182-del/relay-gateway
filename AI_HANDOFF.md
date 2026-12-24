@@ -63732,23 +63732,25 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 - （待回填：CI / 资产 / 安装 pid / 验收）
 
-## 4.554 v0.2.451：生态与账本计数千分位 — 价格表条数与 HTTPS 已捕获次数（视觉重做第八十八批）
+## 4.554 v0.2.451：视觉深化第二十九批 — 可用模型表格模型键芯片与计数语义芯片重做（视觉重做第八十八批）
 
 ### 4.554.1 背景
 
-- 生态与账本页的两处计数没有千分位：价格表卡片副标题「共 N 条」直接输出整数；「HTTPS 抓包与信任」规格行里的「已捕获 N」也直接输出整数，与全站 `group_num` 数值格式不统一。
+- 可用模型表格是模型路由的唯一入口视图：模型键是纯等宽文字、拼写数与存活账号只是带颜色的数字，缺少与账号运维/生态账本一致的芯片层次，扫读「哪些模型没有存活账号」不够直观。
 
 ### 4.554.2 改动
 
-- `crates/gw-desktop/src/ui.rs` `view_ecosystem`：
-  - 价格表 `card_title` 副标题改用 `group_num(jint(&ledger, "pricing_total"))`。
-  - 「抓包」规格行的 `captured_count` 改用 `group_num` 千分位格式化。
+- `crates/gw-desktop/src/ui.rs` `view_models` `tbl_models` 行：
+  - 模型键：改为等宽芯片（圆角 6、内边距 6/1、混墨浅底 + 协描边 + [0,1] blur2 微投影、11.2pt 加粗），悬停完整 ID。
+  - 模型名：弱化为 92% 透明度的 11.6pt 等宽文字，悬停完整名保持。
+  - 拼写数：大于 0 时改为信息色语义芯片（圆角 6、内边距 7/1、10.8pt 等宽加粗），为 0 时显示弱化短横线；悬停说明保持一致。
+  - 存活账号：改为语义芯片（有存活→成功色，无存活→危险色；圆角 6、内边距 7/1、10.8pt 等宽加粗），悬停说明保持一致。
 
 ### 4.554.3 本地验证
 
-- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（既有警告维持，无新增错误）。
+- `$env:CARGO_INCREMENTAL="0"; cargo check -p gw-desktop --offline`：通过（警告数 91，与基线一致）。
 - `cargo test -p gw-desktop --offline`：0 个测试，维持现状。
-- 未在本地执行 release 构建，发布由 GitHub Actions `build.yml` 完成。
+- 未在本地执行 release 构建（发布由 GitHub Actions `build.yml` 完成）。
 
 ### 4.554.4 发布与验收
 
