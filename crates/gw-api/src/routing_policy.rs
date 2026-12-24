@@ -24,6 +24,133 @@ pub enum RouteStrategy {
     Pace,
     Fair,
     SpeedFirst,
+    /// 手动锁定：只按用户指定的目标（pin）或节点链首项，不自动降级。
+    /// 对齐 AI Work `X-Aiwork-Model-Lock` 与 magpie `manual`。
+    Manual,
+    /// 最快首字：按实测首字延迟从低到高尝试（magpie `fastest`）。
+    Fastest,
+    /// 免费优先：含免费模型声明的通道/分组优先（magpie `free`）。
+    Free,
+    /// 权重优先：按通道/分组权重从高到低尝试（magpie `weight`）。
+    Weight,
+}
+
+/// 同模型调度范围（族）：决定这个模型只走反代、只走 8787 分组，还是两边合并。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleScope {
+    /// 自动（旧行为）：先试反代通道，未命中则走 8787 分组。
+    #[default]
+    Auto,
+    /// 仅反代（订阅 provider / 插件 provider_host）。
+    Reverse,
+    /// 仅 8787 分组（group 池，含商汤主力组）。
+    Groups,
+    /// 反代 + 8787 分组合并调度（按 combined_order / combined_mode）。
+    Both,
+}
+
+/// 按模型的手动调度覆盖规则。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelSchedule {
+    /// 覆盖调度范围（None = 跟随全局/预设）。
+    pub scope: Option<ScheduleScope>,
+    /// 覆盖策略（None = 跟随全局/预设）。
+    pub strategy: Option<RouteStrategy>,
+    /// 该模型的 8787 分组节点链（空 = 跟随全局/预设）。
+    pub nodes: Vec<String>,
+    /// 该模型的反代通道顺序（空 = 跟随全局/预设）。
+    pub reverse_order: Vec<String>,
+    /// 该模型的 8787 分组顺序（空 = 跟随全局/预设）。
+    pub group_order: Vec<String>,
+    /// 手动锁定目标：`group:<gid>` 或 `provider:<id>`；空 = 不锁定。
+    pub pin: String,
+    /// 锁定后不跟随自动降级 / 别名改写（对齐 AI Work 模型锁）。
+    pub lock: bool,
+    /// 该模型单独的会话粘滞模式（空 = 跟随全局）。
+    pub affinity: String,
+}
+
+/// 内置调度预设（学习自 喜鹊 magpie / AI Work 7864 / 8787 Python 网关）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SchedulePreset {
+    pub id: String,
+    pub name: String,
+    /// `reverse` | `groups` | `both`
+    pub family: String,
+    /// `magpie` | `aiwork` | `8787` | `hybrid`
+    pub source: String,
+    pub desc: String,
+    pub strategy: RouteStrategy,
+    pub scope: ScheduleScope,
+    pub nodes: Vec<String>,
+    pub reverse_order: Vec<String>,
+    pub group_order: Vec<String>,
+    pub free_first: bool,
+    pub affinity: String,
+    pub combined_order: String,
+    pub hedge_ms: u64,
+}
+
+/// 内置 12 个调度预设目录（前后端共用；`apply_preset` 按 id 套用）。
+pub fn builtin_presets() -> Vec<SchedulePreset> {
+    let mk = |id: &str, name: &str, family: &str, source: &str, desc: &str, strategy: RouteStrategy,
+              scope: ScheduleScope, reverse_order: &[&str], group_order: &[&str], free_first: bool,
+              affinity: &str, combined_order: &str, hedge_ms: u64| SchedulePreset {
+        id: id.to_string(),
+        name: name.to_string(),
+        family: family.to_string(),
+        source: source.to_string(),
+        desc: desc.to_string(),
+        strategy,
+        scope,
+        nodes: Vec::new(),
+        reverse_order: reverse_order.iter().map(|s| s.to_string()).collect(),
+        group_order: group_order.iter().map(|s| s.to_string()).collect(),
+        free_first,
+        affinity: affinity.to_string(),
+        combined_order: combined_order.to_string(),
+        hedge_ms,
+    };
+    vec![
+        mk("order-main", "主备顺序", "reverse", "aiwork",
+           "按通道列表从左到右，第一个健康通道用到底，失败才切下一个（对齐 AI Work 节点链 dispatch.rs）",
+           RouteStrategy::Order, ScheduleScope::Reverse, &["auto"], &[], false, "", "reverse_first", 0),
+        mk("smart-quota", "额度优先", "reverse", "magpie",
+           "在剩余额度/积分最多、最早过期的通道与账号间挑最优（magpie smart + AI Work auto SmartKey）",
+           RouteStrategy::Smart, ScheduleScope::Reverse, &[], &[], true, "", "reverse_first", 0),
+        mk("rotate-turn", "轮流平摊", "reverse", "magpie",
+           "每次请求轮换下一个反代通道，工具调用保持会话，避免单通道过快耗尽（magpie rotate）",
+           RouteStrategy::Rotate, ScheduleScope::Reverse, &[], &[], false, "", "reverse_first", 0),
+        mk("drain-until-empty", "用完再换", "reverse", "magpie",
+           "当前通道用到失败/额度耗尽才切换，不主动回切（magpie drain）",
+           RouteStrategy::Usage, ScheduleScope::Reverse, &[], &[], false, "", "reverse_first", 0),
+        mk("expiring-free", "免费快过期先用", "reverse", "magpie",
+           "优先免费通道，再按最早过期/重置的额度先用（magpie expiring + free）",
+           RouteStrategy::Free, ScheduleScope::Reverse, &[], &[], true, "", "reverse_first", 0),
+        mk("main-aux-order", "商汤主力 + 辅助兜底", "groups", "8787",
+           "复制 8787 网关：sensenova（商汤，fast 组）为主力，存活时只在主力组内选；打满或全故障才溢出到辅助组 auto",
+           RouteStrategy::Order, ScheduleScope::Groups, &[], &["sensenova", "auto"], false, "", "reverse_first", 0),
+        mk("fast-ttft", "最快首字", "groups", "magpie",
+           "按实测首字延迟从低到高排序尝试（magpie fastest / 8787 speed 评分）",
+           RouteStrategy::Fastest, ScheduleScope::Groups, &[], &[], false, "", "reverse_first", 0),
+        mk("fit-small", "小窗口优先", "groups", "magpie",
+           "优先窗口最小/最轻的 8787 分组，把大额度分组留给长上下文（magpie fit）",
+           RouteStrategy::Smart, ScheduleScope::Groups, &[], &[], false, "", "reverse_first", 0),
+        mk("cheap-first", "权重 / 低价优先", "groups", "hybrid",
+           "按 8787 分组权重（价格/额度评分）从高到低尝试（magpie cheap + weight）",
+           RouteStrategy::Weight, ScheduleScope::Groups, &[], &[], false, "", "reverse_first", 0),
+        mk("hybrid-pool", "联合池 · 反代 + 8787", "both", "hybrid",
+           "同模型的反代通道与 8787 分组放进同一池：反代优先，失败或无通道时回退 8787 商汤主力 + 辅助",
+           RouteStrategy::Order, ScheduleScope::Both, &["auto"], &["sensenova", "auto"], false, "", "reverse_first", 0),
+        mk("race-hedge", "竞速对冲", "both", "aiwork",
+           "首字超过阈值（默认 3s）未返回时同时请求另一侧，先成功返回者胜（AI Work hedge_threshold_ms）",
+           RouteStrategy::Smart, ScheduleScope::Both, &[], &["sensenova", "auto"], false, "", "reverse_first", 3000),
+        mk("pin-lock", "手动锁定 / 按模型覆盖", "both", "hybrid",
+           "按模型手动指定 provider 或分组并锁定，不走自动降级（AI Work 模型锁 + magpie manual/manual）",
+           RouteStrategy::Manual, ScheduleScope::Auto, &[], &[], false, "strict", "reverse_first", 0),
+    ]
 }
 
 /// 默认对冲上限：只对冲 128 KiB 以内的小包。
@@ -66,6 +193,30 @@ pub struct RoutingPolicyConfig {
     /// 语义对齐 magpie `affinity.go` 的 `mode`。
     #[serde(default)]
     pub affinity: String,
+    /// 当前启用的预设 id（空 = 自定义 / 默认）。
+    pub preset: String,
+    /// 同模型调度范围：auto / reverse / groups / both。
+    pub scope: ScheduleScope,
+    /// 合并模式下的先后顺序：`reverse_first`（默认，反代优先）或 `groups_first`（8787 优先）。
+    pub combined_order: String,
+    /// 合并模式下的组合方式：`fallback`（默认，一侧失败回退另一侧）或 `race`（竞速对冲）。
+    pub combined_mode: String,
+    /// 反代通道顺序（provider id；`auto` 表示剩余自动补齐）。
+    pub reverse_order: Vec<String>,
+    /// 禁用的反代通道 provider id。
+    pub reverse_disabled: Vec<String>,
+    /// 反代通道权重（仅用于权重类策略排序）。
+    pub reverse_weights: HashMap<String, f64>,
+    /// 8787 分组顺序（group id；`auto` 表示剩余自动补齐；`sensenova` 即商汤主力组）。
+    pub group_order: Vec<String>,
+    /// 禁用的 8787 分组 id。
+    pub group_disabled: Vec<String>,
+    /// 8787 分组权重（仅用于权重类策略排序）。
+    pub group_weights: HashMap<String, f64>,
+    /// 合并竞速对冲阈值（毫秒；0 = 关闭）。
+    pub hedge_threshold_ms: u64,
+    /// 按模型的手动调度覆盖规则（键为模型名，精确优先，其次小写）。
+    pub model_rules: HashMap<String, ModelSchedule>,
 }
 
 impl Default for RoutingPolicyConfig {
@@ -80,7 +231,50 @@ impl Default for RoutingPolicyConfig {
             hedge_delay_ms: 800,
             free_first: true,
             affinity: String::new(),
+            preset: String::new(),
+            scope: ScheduleScope::Auto,
+            combined_order: "reverse_first".to_string(),
+            combined_mode: "fallback".to_string(),
+            reverse_order: Vec::new(),
+            reverse_disabled: Vec::new(),
+            reverse_weights: HashMap::new(),
+            group_order: Vec::new(),
+            group_disabled: Vec::new(),
+            group_weights: HashMap::new(),
+            hedge_threshold_ms: 0,
+            model_rules: HashMap::new(),
         }
+    }
+}
+
+/// 解析后的生效调度（按模型，已合并 按模型规则 > 预设/全局）。
+#[derive(Clone, Debug)]
+pub struct EffectiveSchedule {
+    pub model: String,
+    pub preset: String,
+    pub scope: ScheduleScope,
+    pub strategy: RouteStrategy,
+    pub nodes: Vec<String>,
+    pub reverse_order: Vec<String>,
+    pub reverse_disabled: Vec<String>,
+    pub group_order: Vec<String>,
+    pub group_disabled: Vec<String>,
+    pub reverse_weights: HashMap<String, f64>,
+    pub group_weights: HashMap<String, f64>,
+    pub pin_group: Option<String>,
+    pub pin_provider: Option<String>,
+    pub lock: bool,
+    pub combined_order: String,
+    pub combined_mode: String,
+    pub hedge_threshold_ms: u64,
+    pub free_first: bool,
+    pub affinity: String,
+}
+
+impl EffectiveSchedule {
+    /// 是否手动锁定了某一侧（锁定后不走自动降级/回退）。
+    pub fn locked(&self) -> bool {
+        self.lock && (self.pin_group.is_some() || self.pin_provider.is_some())
     }
 }
 
@@ -101,6 +295,131 @@ impl RoutingPolicyConfig {
             || self.hedge_delay_ms != d.hedge_delay_ms
             || self.free_first != d.free_first
             || self.affinity != d.affinity
+            || self.preset != d.preset
+            || self.scope != d.scope
+            || self.combined_order != d.combined_order
+            || self.combined_mode != d.combined_mode
+            || self.reverse_order != d.reverse_order
+            || self.reverse_disabled != d.reverse_disabled
+            || self.reverse_weights != d.reverse_weights
+            || self.group_order != d.group_order
+            || self.group_disabled != d.group_disabled
+            || self.group_weights != d.group_weights
+            || self.hedge_threshold_ms != d.hedge_threshold_ms
+            || self.model_rules != d.model_rules
+    }
+
+    /// 套用内置预设（空 id = 仅重置调度相关字段，保留伪流式/对冲等传输参数）。
+    pub fn apply_preset(&mut self, id: &str) -> bool {
+        let pid = id.trim();
+        if pid.is_empty() {
+            let d = Self::default();
+            self.preset = d.preset;
+            self.scope = d.scope;
+            self.strategy = d.strategy;
+            self.nodes = d.nodes;
+            self.reverse_order = d.reverse_order;
+            self.group_order = d.group_order;
+            self.free_first = d.free_first;
+            self.affinity = d.affinity;
+            self.combined_order = d.combined_order;
+            self.combined_mode = d.combined_mode;
+            self.hedge_threshold_ms = d.hedge_threshold_ms;
+            return true;
+        }
+        let Some(p) = builtin_presets().into_iter().find(|p| p.id == pid) else {
+            return false;
+        };
+        self.preset = p.id.clone();
+        self.scope = p.scope;
+        self.strategy = p.strategy;
+        self.nodes = p.nodes.clone();
+        self.reverse_order = p.reverse_order.clone();
+        self.group_order = p.group_order.clone();
+        self.free_first = p.free_first;
+        self.affinity = p.affinity.clone();
+        self.combined_order = p.combined_order.clone();
+        self.hedge_threshold_ms = p.hedge_ms;
+        self.combined_mode = if p.hedge_ms > 0 { "race".to_string() } else { "fallback".to_string() };
+        true
+    }
+
+    /// 解析某模型最终生效的调度：按模型规则 > 预设/全局，并展开 `per_model` / `nodes` 回退。
+    pub fn effective_schedule(&self, model: &str) -> EffectiveSchedule {
+        let lower = model.to_ascii_lowercase();
+        let rule = self.model_rules.get(model).or_else(|| self.model_rules.get(&lower));
+        let pin_raw = rule.map(|r| r.pin.trim()).unwrap_or("");
+        let (pin_group, pin_provider) = if let Some(g) = pin_raw.strip_prefix("group:") {
+            let g = g.trim();
+            if g.is_empty() { (None, None) } else { (Some(g.to_string()), None) }
+        } else if let Some(p) = pin_raw.strip_prefix("provider:") {
+            let p = p.trim();
+            if p.is_empty() { (None, None) } else { (None, Some(p.to_string())) }
+        } else if let Some(g) = pin_raw.strip_prefix("gid:") {
+            let g = g.trim();
+            if g.is_empty() { (None, None) } else { (Some(g.to_string()), None) }
+        } else if let Some(p) = pin_raw.strip_prefix("rev:") {
+            let p = p.trim();
+            if p.is_empty() { (None, None) } else { (None, Some(p.to_string())) }
+        } else {
+            (None, None)
+        };
+        let mut nodes = Vec::new();
+        if let Some(r) = rule {
+            if !r.nodes.is_empty() {
+                nodes = r.nodes.clone();
+            }
+        }
+        if nodes.is_empty() {
+            if let Some(chain) = self
+                .per_model
+                .get(model)
+                .or_else(|| self.per_model.get(&lower))
+            {
+                if !chain.is_empty() {
+                    nodes = chain.clone();
+                }
+            }
+        }
+        if nodes.is_empty() {
+            nodes = self.nodes.clone();
+        }
+        let reverse_order = match rule {
+            Some(r) if !r.reverse_order.is_empty() => r.reverse_order.clone(),
+            _ => self.reverse_order.clone(),
+        };
+        let group_order = match rule {
+            Some(r) if !r.group_order.is_empty() => r.group_order.clone(),
+            _ => self.group_order.clone(),
+        };
+        let affinity = match rule {
+            Some(r) if !r.affinity.trim().is_empty() => r.affinity.trim().to_string(),
+            _ => self.affinity.clone(),
+        };
+        if pin_group.is_some() || pin_provider.is_some() {
+            // 兼容旧接口：pin 也写回 nodes 的首项由 relay 单独处理（不污染 nodes）
+        }
+        EffectiveSchedule {
+            model: model.to_string(),
+            preset: self.preset.clone(),
+            scope: rule.and_then(|r| r.scope).unwrap_or(self.scope),
+            strategy: rule.and_then(|r| r.strategy.clone()).unwrap_or_else(|| self.strategy.clone()),
+            nodes,
+            reverse_order,
+            reverse_disabled: self.reverse_disabled.clone(),
+            group_order,
+            group_disabled: self.group_disabled.clone(),
+            reverse_weights: self.reverse_weights.clone(),
+            group_weights: self.group_weights.clone(),
+            pin_group,
+            pin_provider,
+            lock: rule.map(|r| r.lock).unwrap_or(false),
+            combined_order: self.combined_order.clone(),
+            combined_mode: self.combined_mode.clone(),
+            hedge_threshold_ms: self.hedge_threshold_ms,
+            free_first: self.free_first,
+            affinity,
+        }
     }
 }
 

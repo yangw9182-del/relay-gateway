@@ -4075,6 +4075,126 @@ pub async fn set_routing_policy(
     }
 }
 
+/// `GET /api/settings/schedule` — 同模型调度：当前策略 + 内置预设目录 + 可选反代通道 / 8787 分组。
+///
+/// 一次返回面板渲染所需的全部数据：前端据此画预设、通道开关、分组链与按模型覆盖编辑器。
+pub async fn get_schedule(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let policy = ctx.routing_policy.get();
+    let snap = ctx.registry.snapshot();
+    let entry = snap.entry_id().map(|s| s.to_string());
+    let reverse: Vec<Value> = ctx
+        .subs
+        .list_views()
+        .into_iter()
+        .map(|v| {
+            json!({
+                "id": v.id,
+                "name": v.name,
+                "prefix": v.prefix,
+                "description": v.description,
+                "enabled": v.enabled,
+                "active_count": v.active_count,
+                "account_count": v.account_count,
+                "models": v.models,
+            })
+        })
+        .collect();
+    let host_models: Vec<Value> = ctx
+        .provider_host
+        .exposed_models()
+        .into_iter()
+        .map(|(m, p)| json!({"model": m, "provider": p}))
+        .collect();
+    let groups: Vec<Value> = snap
+        .groups
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| g.enabled)
+        .map(|(gi, g)| {
+            let mut models: Vec<String> = g.models.model_names.iter().cloned().collect();
+            models.sort();
+            json!({
+                "id": g.id,
+                "name": g.cfg.name,
+                "tier": g.cfg.tier,
+                "entry": entry.as_deref() == Some(g.id.as_str()),
+                "primary": snap.is_primary(gi),
+                "accounts": g.n_enabled_accounts(),
+                "weight": g.cfg.weight,
+                "speed": g.cfg.speed,
+                "has_free": g.has_free_models,
+                "models_count": models.len(),
+                "sample_models": models.into_iter().take(12).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    Json(json!({
+        "policy": policy,
+        "has_custom": ctx.routing_policy.has_custom(),
+        "presets": crate::routing_policy::builtin_presets(),
+        "reverse": reverse,
+        "provider_host": {
+            "logged_in": ctx.provider_host.has_login(),
+            "models": host_models,
+        },
+        "groups": groups,
+        "entry": entry,
+        "canonical_models_count": snap.canonical_models.len(),
+        "reverse_any": ctx.subs.any_enabled(),
+    }))
+    .into_response()
+}
+
+/// `POST /api/settings/schedule` — 保存同模型调度。
+///
+/// 三种入参均可：
+/// - `{"preset": "<id>"}`：套用内置预设（其余字段保留，传输参数不动）；
+/// - `{"policy": {...}}`：整份策略覆盖；
+/// - 直接一份路由策略 JSON（与 `/api/settings/routing` 相同）。
+pub async fn set_schedule(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(v): Json<Value>,
+) -> Response {
+    if let Some(r) = need_auth(&ctx, &headers) {
+        return r;
+    }
+    let res: Result<crate::routing_policy::RoutingPolicyConfig, String> = if let Some(pv) = v.get("policy") {
+        serde_json::from_value::<crate::routing_policy::RoutingPolicyConfig>(pv.clone())
+            .map_err(|e| format!("解析调度策略失败: {e}"))
+    } else if let Some(pid) = v.get("preset").and_then(Value::as_str) {
+        if v.get("strategy").is_some() || v.get("scope").is_some() || v.get("model_rules").is_some() {
+            serde_json::from_value::<crate::routing_policy::RoutingPolicyConfig>(v.clone())
+                .map_err(|e| format!("解析调度策略失败: {e}"))
+        } else {
+            let mut cfg = ctx.routing_policy.get();
+            if cfg.apply_preset(pid) {
+                Ok(cfg)
+            } else {
+                Err(format!("未知调度预设: {pid}"))
+            }
+        }
+    } else {
+        serde_json::from_value::<crate::routing_policy::RoutingPolicyConfig>(v.clone())
+            .map_err(|e| format!("解析调度策略失败: {e}"))
+    };
+    match res {
+        Ok(cfg) => match ctx.routing_policy.save(cfg.clone()) {
+            Ok(()) => Json(json!({
+                "ok": true,
+                "policy": cfg,
+                "has_custom": ctx.routing_policy.has_custom(),
+            }))
+            .into_response(),
+            Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "schedule", e),
+        },
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "schedule", e),
+    }
+}
+
 /// `GET /api/routing/explain?model=xxx&limit=10` — 只读地解释"这个模型会被派给谁"。
 ///
 /// 复用 `picker::explain` 的评分公式，但不占号、不写调度状态，面板可以随时点。
@@ -4101,12 +4221,46 @@ pub async fn routing_explain(
         .clamp(1, 50);
 
     let snap = ctx.registry.snapshot();
+    let policy = ctx.routing_policy.get();
+    let sched = policy.effective_schedule(&model);
+    let rev_sub = ctx.subs.resolve_provider_for_model(&model).map(|(p, _)| p.to_string());
+    let rev_host = if ctx.provider_host.has_login() {
+        ctx.provider_host.resolve_model(&model).map(|(k, _)| k)
+    } else {
+        None
+    };
+    let sched_json = json!({
+        "preset": sched.preset,
+        "scope": sched.scope,
+        "strategy": sched.strategy,
+        "nodes": sched.nodes,
+        "reverse_order": sched.reverse_order,
+        "reverse_disabled": sched.reverse_disabled,
+        "group_order": sched.group_order,
+        "group_disabled": sched.group_disabled,
+        "pin_group": sched.pin_group,
+        "pin_provider": sched.pin_provider,
+        "lock": sched.lock,
+        "combined_order": sched.combined_order,
+        "combined_mode": sched.combined_mode,
+        "hedge_threshold_ms": sched.hedge_threshold_ms,
+        "free_first": sched.free_first,
+        "affinity": sched.affinity,
+    });
+    let reverse_json = json!({
+        "subscription": rev_sub,
+        "provider_host": rev_host,
+        "has_any": rev_sub.is_some() || rev_host.is_some(),
+    });
     if !snap.any_claims(&model) {
+        let known = rev_sub.is_some() || rev_host.is_some();
         return Json(json!({
             "model": model,
-            "known": false,
+            "known": known,
             "rows": [],
-            "note": "全池没有任何组声明支持该模型",
+            "note": if known { "反代通道可承接该模型（8787 分组无声明）" } else { "全池没有任何组声明支持该模型" },
+            "schedule": sched_json,
+            "reverse": reverse_json,
         }))
         .into_response();
     }
@@ -4116,14 +4270,14 @@ pub async fn routing_explain(
     ctxp.restrict_gid = q
         .get("gid")
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .or_else(|| sched.pin_group.clone());
     if let Some(pool) = q.get("pool").map(|s| s.trim().to_lowercase()) {
         if matches!(pool.as_str(), "fast" | "slow") {
             ctxp.pool = Some(pool);
         }
     }
-    let policy = ctx.routing_policy.get();
-    ctxp.free_first = policy.free_first;
+    ctxp.free_first = policy.free_first || sched.free_first;
     // 节流/共享池在 `PickCtx::new` 里默认放行，真正开关是组配置，
     // 所以 explain 无需额外设置就能在 notes 里看到"等回血/排队槽"的原因。
 
@@ -4151,8 +4305,10 @@ pub async fn routing_explain(
     Json(json!({
         "model": model,
         "known": true,
-        "free_first": policy.free_first,
+        "free_first": policy.free_first || sched.free_first,
         "rows": out,
+        "schedule": sched_json,
+        "reverse": reverse_json,
     }))
     .into_response()
 }

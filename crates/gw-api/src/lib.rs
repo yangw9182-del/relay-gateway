@@ -78,6 +78,7 @@ pub fn router(ctx: Ctx) -> Router {
         .route("/settings/masking", get(admin::get_masking).post(admin::set_masking))
         .route("/settings/routing", get(admin::get_routing_policy).post(admin::set_routing_policy))
         .route("/routing/explain", get(admin::routing_explain))
+        .route("/settings/schedule", get(admin::get_schedule).post(admin::set_schedule))
         .route("/keys", get(admin::keys_list))
         .route("/keys/new", post(admin::create_key))
         .route("/keys/{id}/toggle", post(admin::toggle_key))

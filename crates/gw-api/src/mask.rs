@@ -64,6 +64,7 @@ impl Default for MaskStats {
     }
 }
 
+#[derive(Clone)]
 pub struct MaskMap {
     salt: [u8; 32],
     pub shape_mode: bool,

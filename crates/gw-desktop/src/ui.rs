@@ -275,6 +275,15 @@ pub struct NativeApp {
     new_key_limit: String,
     target_in: String,
     target_dirty: bool,
+    // —— v0.2.478 同模型调度编辑器 ——
+    sched_model_in: String,
+    sched_pin_in: String,
+    sched_nodes_in: String,
+    sched_strategy_in: String,
+    sched_scope_in: String,
+    sched_lock: bool,
+    sched_explain_in: String,
+    sched_explain_asked: bool,
     // —— 运行态 ——
     last_ui_frame: Instant,
     last_poll: Instant,
@@ -444,6 +453,14 @@ impl NativeApp {
             new_key_limit: String::new(),
             target_in: String::new(),
             target_dirty: false,
+            sched_model_in: String::new(),
+            sched_pin_in: String::new(),
+            sched_nodes_in: String::new(),
+            sched_strategy_in: "smart".to_string(),
+            sched_scope_in: "auto".to_string(),
+            sched_lock: false,
+            sched_explain_in: String::new(),
+            sched_explain_asked: false,
             last_ui_frame: now - Duration::from_secs(10),
             last_poll: now - Duration::from_secs(POLL_SECS + 1),
             last_geom_save: None,
@@ -633,6 +650,14 @@ impl NativeApp {
                 v.push(("sys".into(), "/api/sys/status".into(), 10.0));
                 v.push(("keys".into(), "/api/keys".into(), 10.0));
                 v.push(("target".into(), "/api/proxy/target".into(), 60.0));
+                v.push(("schedule".into(), "/api/settings/schedule".into(), 10.0));
+                if self.sched_explain_asked && !self.sched_explain_in.trim().is_empty() {
+                    v.push((
+                        "explain".into(),
+                        format!("/api/routing/explain?model={}", enc(self.sched_explain_in.trim())),
+                        6.0,
+                    ));
+                }
             }
             _ => {}
         }
@@ -3212,6 +3237,16 @@ fn chip(ui: &mut Ui, col: &Colors, selected: bool, text: &str) -> bool {
         format!("点击选择：{}", text)
     })
     .clicked()
+}
+
+/// v0.2.478：带悬停说明的 chip（返回是否点击）。
+fn chip_tip(ui: &mut Ui, col: &Colors, selected: bool, text: &str, tip: &str) -> bool {
+    let mut hit = false;
+    let resp = ui.scope(|ui| {
+        hit = chip(ui, col, selected, text);
+    });
+    let resp = resp.response.on_hover_text(tip);
+    hit || (resp.hovered() && ui.input(|i| i.pointer.primary_clicked()))
 }
 
 /// 自绘开关（替代默认 egui checkbox，轨道 38×20 + 右侧文字一起命中）
@@ -7439,6 +7474,303 @@ impl NativeApp {
                 );
             });
         });
+        ui.add_space(10.0);
+        // ================= v0.2.478 同模型调度 =================
+        // 预设目录来自后端 builtin_presets()（喜鹊 / AI Work / 8787），策略保存在 routing_policy.json。
+        if let Some(sch) = self.cached("schedule") {
+            let policy = sch.get("policy").cloned().unwrap_or(Value::Null);
+            let presets = jarr(&sch, "presets");
+            let groups = jarr(&sch, "groups");
+            let reverse = jarr(&sch, "reverse");
+            let entry = jstr(&sch, "entry").to_string();
+            let cur_preset = jstr(&policy, "preset").to_string();
+            let cur_scope = jstr(&policy, "scope").to_string();
+            let cur_order = jstr(&policy, "combined_order").to_string();
+            let cur_mode = jstr(&policy, "combined_mode").to_string();
+            let cur_hedge = jint(&policy, "hedge_threshold_ms");
+            let rev_dis: Vec<String> = policy
+                .get("reverse_disabled")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            let grp_order: Vec<String> = policy
+                .get("group_order")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            let rules = policy.get("model_rules").and_then(Value::as_object).cloned().unwrap_or_default();
+            card(ui, col, |ui| {
+                card_title(ui, col, "同模型调度", "反代 / 8787 分组 / 合并 · 多预设 · 手动锁定");
+                // —— 调度预设 ——
+                routing_row(ui, col, "调度预设", "学习自喜鹊 magpie / AI Work 7864 / 8787 Python 网关的内置预设，点击即套用并保存", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                        for p in presets {
+                            let id = jstr(p, "id");
+                            let name = jstr(p, "name");
+                            let fam = jstr(p, "family");
+                            let src = jstr(p, "source");
+                            let tip = format!("[{} · {}] {}", fam, src, jstr(p, "desc"));
+                            if chip_tip(ui, col, cur_preset == id, name, &tip) && cur_preset != id {
+                                ops.push((
+                                    "/api/settings/schedule".into(),
+                                    Some(json!({"preset": id})),
+                                    format!("已应用调度预设「{}」", name),
+                                ));
+                            }
+                        }
+                        if chip_tip(ui, col, cur_preset.is_empty(), "自定义 / 默认", "未套用任何预设（按下方手工设置）") && !cur_preset.is_empty() {
+                            ops.push(("/api/settings/schedule".into(), Some(json!({"preset": ""})), "已重置调度预设".into()));
+                        }
+                    });
+                });
+                // —— 调度范围 ——
+                routing_row(ui, col, "调度范围", "自动：先反代后 8787 分组；仅反代：只走订阅/插件 provider；仅 8787：只走分组池；合并：两侧同模型一起调度", |ui| {
+                    seg_track(ui, col, |ui| {
+                        for (id, label) in [("auto", "自动"), ("reverse", "仅反代"), ("groups", "仅8787分组"), ("both", "反代+8787合并")] {
+                            if chip(ui, col, cur_scope == id, label) && cur_scope != id {
+                                let mut p = policy.clone();
+                                p["scope"] = json!(id);
+                                ops.push(("/api/settings/schedule".into(), Some(json!({"policy": p})), format!("调度范围已切换为 {label}")));
+                            }
+                        }
+                    });
+                });
+                // —— 合并顺序 / 合并模式 / 对冲阈值 ——
+                routing_row(ui, col, "合并顺序", "反代优先：先试反代，软失败回退 8787；8787优先：反过来", |ui| {
+                    seg_track(ui, col, |ui| {
+                        for (id, label) in [("reverse_first", "反代优先"), ("groups_first", "8787优先")] {
+                            if chip(ui, col, cur_order == id, label) && cur_order != id {
+                                let mut p = policy.clone();
+                                p["combined_order"] = json!(id);
+                                ops.push(("/api/settings/schedule".into(), Some(json!({"policy": p})), format!("合并顺序已切换为 {label}")));
+                            }
+                        }
+                    });
+                });
+                routing_row(ui, col, "合并模式", "回退 fallback：一侧软失败再试另一侧；竞速对冲 race：反代超时未返回即并行启动 8787，先成功者胜（AI Work hedge_threshold_ms）", |ui| {
+                    seg_track(ui, col, |ui| {
+                        for (id, label) in [("fallback", "回退"), ("race", "竞速对冲")] {
+                            if chip(ui, col, cur_mode == id, label) && cur_mode != id {
+                                let mut p = policy.clone();
+                                p["combined_mode"] = json!(id);
+                                ops.push(("/api/settings/schedule".into(), Some(json!({"policy": p})), format!("合并模式已切换为 {label}")));
+                            }
+                        }
+                    });
+                });
+                routing_row(ui, col, "对冲阈值", "竞速对冲时等待反代首字/响应的毫秒数（0 = 关闭；建议 3000–8000）", |ui| {
+                    let mut h = cur_hedge.to_string();
+                    let resp = text_input(ui, col, &mut h, "毫秒", 92.0, 26.0, true, 12.0);
+                    if resp.lost_focus() {
+                        if let Ok(n) = h.trim().parse::<u64>() {
+                            if n != cur_hedge as u64 {
+                                let mut p = policy.clone();
+                                p["hedge_threshold_ms"] = json!(n);
+                                ops.push(("/api/settings/schedule".into(), Some(json!({"policy": p})), format!("对冲阈值已设为 {n} ms")));
+                            }
+                        }
+                    }
+                });
+                // —— 反代通道开关（单独调动反代）——
+                routing_row(ui, col, "反代通道", "单独控制允许承接的反代通道：点击禁用/启用（写入 reverse_disabled）", |ui| {
+                    if reverse.is_empty() {
+                        ui.label(RichText::new("尚无已启用的反代通道").size(12.0).color(col.muted));
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                            for r in reverse {
+                                let id = jstr(r, "id");
+                                let name = jstr(r, "name");
+                                let en = jbool(r, "enabled");
+                                let on = en && !rev_dis.iter().any(|d| d == id);
+                                let tip = format!("{} · 账号 {}/{} · {}", jstr(r, "description"), jint(r, "active_count"), jint(r, "account_count"), if en { "点击禁用" } else { "未启用" });
+                                if chip_tip(ui, col, on, name, &tip) && en {
+                                    let mut p = policy.clone();
+                                    let mut v: Vec<String> = rev_dis.clone();
+                                    if let Some(pos) = v.iter().position(|d| d == id) {
+                                        v.remove(pos);
+                                    } else {
+                                        v.push(id.to_string());
+                                    }
+                                    p["reverse_disabled"] = json!(v);
+                                    ops.push(("/api/settings/schedule".into(), Some(json!({"policy": p})), format!("反代通道 {name} 已{}", if on { "禁用" } else { "启用" })));
+                                }
+                            }
+                        });
+                    }
+                });
+                // —— 8787 分组顺序链（商汤主力组优先）——
+                routing_row(ui, col, "8787 分组链", "按点击顺序写入 group_order（商汤 sensenova 为主力组）；选 auto 表示其余分组自动补齐；未选时按默认智能评分", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                        for (id, label) in [("sensenova", "商汤 sensenova（主力）"), ("auto", "auto（其余自动补齐）")] {
+                            let sel = grp_order.iter().any(|g| g == id);
+                            if chip_tip(ui, col, sel, label, if sel { "点击移除" } else { "点击加入分组链" }) {
+                                let mut p = policy.clone();
+                                let mut v: Vec<String> = grp_order.clone();
+                                if let Some(pos) = v.iter().position(|g| g == id) {
+                                    v.remove(pos);
+                                } else {
+                                    v.push(id.to_string());
+                                }
+                                p["group_order"] = json!(v);
+                                ops.push(("/api/settings/schedule".into(), Some(json!({"policy": p})), format!("8787 分组链已更新（{} 项）", v.len())));
+                            }
+                        }
+                        let mut shown = 0usize;
+                        for g in groups {
+                            let id = jstr(g, "id");
+                            if id == "sensenova" || id == "auto" || shown >= 28 {
+                                continue;
+                            }
+                            shown += 1;
+                            let sel = grp_order.iter().any(|x| x == id);
+                            let mark = if id == entry { "★" } else { "" };
+                            let tip = format!("{} · tier {} · 账号 {} · 模型 {} · 权重 {:?}", jstr(g, "name"), jstr(g, "tier"), jint(g, "accounts"), jint(g, "models_count"), g.get("weight"));
+                            if chip_tip(ui, col, sel, &format!("{}{}", id, mark), &tip) {
+                                let mut p = policy.clone();
+                                let mut v: Vec<String> = grp_order.clone();
+                                if let Some(pos) = v.iter().position(|x| x == id) {
+                                    v.remove(pos);
+                                } else {
+                                    v.push(id.to_string());
+                                }
+                                p["group_order"] = json!(v);
+                                ops.push(("/api/settings/schedule".into(), Some(json!({"policy": p})), format!("8787 分组链已更新（{} 项）", v.len())));
+                            }
+                        }
+                    });
+                });
+                // —— 按模型手动规则 ——
+                routing_row(ui, col, "手动规则", "为单个模型覆盖策略/范围，或 pin 锁定到某个分组/反代（group:xxx 或 provider:xxx），lock=true 时不自动降级", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                        text_input(ui, col, &mut self.sched_model_in, "模型名，如 gpt-5.3-codex", 190.0, 26.0, true, 12.0);
+                        text_input(ui, col, &mut self.sched_pin_in, "pin: group:<gid> / provider:<id>", 200.0, 26.0, true, 12.0);
+                        text_input(ui, col, &mut self.sched_nodes_in, "节点链（逗号分隔，可含 auto）", 190.0, 26.0, false, 12.0);
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                        ui.label(RichText::new("策略").size(11.5).color(col.muted));
+                        for (id, label) in [("smart", "smart"), ("order", "order"), ("rotate", "rotate"), ("usage", "usage"), ("pace", "pace"), ("fair", "fair"), ("speed_first", "speed_first"), ("fastest", "fastest"), ("free", "free"), ("weight", "weight"), ("manual", "manual")] {
+                            if chip(ui, col, self.sched_strategy_in == id, label) {
+                                self.sched_strategy_in = id.to_string();
+                            }
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                        ui.label(RichText::new("范围").size(11.5).color(col.muted));
+                        for (id, label) in [("auto", "auto"), ("reverse", "reverse"), ("groups", "groups"), ("both", "both")] {
+                            if chip(ui, col, self.sched_scope_in == id, label) {
+                                self.sched_scope_in = id.to_string();
+                            }
+                        }
+                        toggle_tip(ui, col, &mut self.sched_lock, "锁定 lock", "锁定后 pin 目标失败不自动回退（对齐 AI Work X-Aiwork-Model-Lock）");
+                        if btn_primary(ui, col, "保存规则").on_hover_text("写入 model_rules[模型名]").clicked() {
+                            let m = self.sched_model_in.trim().to_string();
+                            if m.is_empty() {
+                                self.toast = Some(("请填写模型名".into(), Instant::now()));
+                            } else {
+                                let nodes: Vec<String> = self.sched_nodes_in.split([',', '，', ' ']).map(|x| x.trim()).filter(|x| !x.is_empty()).map(str::to_string).collect();
+                                let pin = self.sched_pin_in.trim().to_string();
+                                let mut p = policy.clone();
+                                if !p.get("model_rules").map(Value::is_object).unwrap_or(false) {
+                                    p["model_rules"] = json!({});
+                                }
+                                p["model_rules"][&m] = json!({
+                                    "scope": self.sched_scope_in,
+                                    "strategy": self.sched_strategy_in,
+                                    "nodes": nodes,
+                                    "reverse_order": [],
+                                    "group_order": [],
+                                    "pin": pin,
+                                    "lock": self.sched_lock,
+                                    "affinity": "",
+                                });
+                                ops.push(("/api/settings/schedule".into(), Some(json!({"policy": p})), format!("已保存模型 {m} 的手动调度规则")));
+                            }
+                        }
+                    });
+                    if !rules.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                            let keys: Vec<String> = rules.keys().cloned().collect();
+                            for m in keys {
+                                let r = &rules[&m];
+                                let desc = format!(
+                                    "{} · 范围 {} · 策略 {} · pin {} · 锁定 {}",
+                                    m,
+                                    jstr(r, "scope"),
+                                    jstr(r, "strategy"),
+                                    if jstr(r, "pin").is_empty() { "无" } else { jstr(r, "pin") },
+                                    if jbool(r, "lock") { "是" } else { "否" }
+                                );
+                                if chip_tip(ui, col, false, &format!("{} ×", trunc(&desc, 46)), &format!("{}（点击删除该规则）", desc)) {
+                                    let mut p = policy.clone();
+                                    if let Some(obj) = p.get_mut("model_rules").and_then(Value::as_object_mut) {
+                                        obj.remove(&m);
+                                    }
+                                    ops.push(("/api/settings/schedule".into(), Some(json!({"policy": p})), format!("已删除模型 {m} 的手动规则")));
+                                }
+                            }
+                        });
+                    }
+                });
+                // —— 解释路由 ——
+                routing_row(ui, col, "调度解释", "只读地预览某模型会被派给谁：反代通道、生效调度、8787 分组评分明细", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                        text_input(ui, col, &mut self.sched_explain_in, "输入模型名以解释调度", 220.0, 26.0, true, 12.0);
+                        if btn_soft(ui, col, "解释").clicked() && !self.sched_explain_in.trim().is_empty() {
+                            self.sched_explain_asked = true;
+                            let path = format!("/api/routing/explain?model={}", enc(self.sched_explain_in.trim()));
+                            self.api.get("explain", &path);
+                        }
+                        if btn_soft(ui, col, "恢复默认").on_hover_text("清空调度预设与所有调度字段（保留伪流式/对冲传输参数）").clicked() {
+                            ops.push((
+                                "/api/settings/schedule".into(),
+                                Some(json!({"preset": ""})),
+                                "已清空调度预设与调度字段".into(),
+                            ));
+                        }
+                    });
+                    if let Some(ex) = self.cached("explain") {
+                        let known = jbool(&ex, "known");
+                        let note = jstr(&ex, "note");
+                        let model = jstr(&ex, "model");
+                        if model == self.sched_explain_in.trim() {
+                            let rv = ex.get("reverse").cloned().unwrap_or(Value::Null);
+                            let sd = ex.get("schedule").cloned().unwrap_or(Value::Null);
+                            ui.label(RichText::new(format!(
+                                "已知 {} · 反代订阅 {} · provider_host {} · 生效范围 {} / 策略 {} / pin {}",
+                                if known { "是" } else { "否" },
+                                if jstr(&rv, "subscription").is_empty() { "无" } else { jstr(&rv, "subscription") },
+                                if jstr(&rv, "provider_host").is_empty() { "无" } else { jstr(&rv, "provider_host") },
+                                jstr(&sd, "scope"),
+                                jstr(&sd, "strategy"),
+                                if jstr(&sd, "pin_provider").is_empty() { jstr(&sd, "pin_group").to_string() } else { format!("provider:{}", jstr(&sd, "pin_provider")) },
+                            )).size(11.8).color(col.muted));
+                            if !note.is_empty() {
+                                ui.label(RichText::new(note).size(11.8).color(col.muted));
+                            }
+                            for row in jarr(&ex, "rows").iter().take(8) {
+                                ui.label(RichText::new(format!(
+                                    "  {} / {} → {} · 评分 {:.3} · 主力 {} · 声明 {}",
+                                    jstr(row, "gid"),
+                                    jstr(row, "acct"),
+                                    jstr(row, "real_model"),
+                                    row.get("score").and_then(Value::as_f64).unwrap_or(0.0),
+                                    jbool(row, "primary"),
+                                    jbool(row, "declares"),
+                                )).size(11.8).color(col.ink));
+                            }
+                        }
+                    }
+                });
+            });
+        }
         ui.add_space(10.0);
         // API Keys
         card(ui, col, |ui| {

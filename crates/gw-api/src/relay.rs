@@ -1424,330 +1424,1050 @@ pub async fn relay_any(
         );
     }
 
-    // 别名改写（携带 X-Aiwork-Model-Lock 时跳过改写）
-    let mut candidates = vec![model.clone()];
-    if !locked_model {
-        let aliases = snap.alias_targets(&model);
-        let mut alias_choice: Option<String> = None;
-        if !aliases.is_empty() && !aliases.iter().any(|a| a == &model) {
-            if !snap.primary_has_live(&ctx.state, &model) {
-                for a in &aliases {
-                    if has_live(&snap, &ctx.state, a, ctx.caps.for_model(a).as_deref()) {
-                        alias_choice = Some(a.clone());
-                        break;
+    // ================= 同模型调度（v0.2.478）=================
+    // 学习自 喜鹊 magpie / AI Work 7864 / 8787 Python 网关：
+    //   - scope：auto（旧行为：先反代后分组）/ reverse（仅反代）/ groups（仅 8787 分组）/ both（合并）；
+    //   - manual pin：`group:<gid>` 走分组并锁定、`provider:<id>` 走反代并锁定，lock=true 时不回退；
+    //   - 反代侧：按 reverse_order / reverse_disabled 过滤 provider_host 与 subs；
+    //   - 分组侧：group_order / group_disabled / nodes 展开成 node_order，覆盖旧 chain_for_model。
+    let sched = ctx.routing_policy.get().effective_schedule(&model);
+    let eff_scope: crate::routing_policy::ScheduleScope =
+        if gid.is_some() || sched.pin_group.is_some() {
+            crate::routing_policy::ScheduleScope::Groups
+        } else if sched.pin_provider.is_some() {
+            crate::routing_policy::ScheduleScope::Reverse
+        } else {
+            sched.scope
+        };
+    let obj_ref: &Map<String, Value> = &*obj;
+    let mm_rev = mask_map.clone();
+    let mm_grp = mask_map.clone();
+    let rev_allowed = |pid: &str| -> bool {
+        let pl = pid.to_ascii_lowercase();
+        if let Some(p) = sched.pin_provider.as_deref() {
+            let p = p.to_ascii_lowercase();
+            return pl == p || pl.starts_with(&(p.clone() + "/")) || p.starts_with(&(pl.clone() + "/"));
+        }
+        if sched.reverse_order.is_empty() {
+            return !sched
+                .reverse_disabled
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(pid));
+        }
+        // 反代顺序：只有列在 reverse_order 里（或未禁用且内含 auto）的通道可承接
+        let has_auto = sched.reverse_order.iter().any(|n| n.eq_ignore_ascii_case("auto"));
+        let listed = sched
+            .reverse_order
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(pid) || n.to_ascii_lowercase().starts_with(&(pl.clone() + "/")));
+        let disabled = sched.reverse_disabled.iter().any(|d| d.eq_ignore_ascii_case(pid));
+        !disabled && (listed || has_auto)
+    };
+
+    let rev_fut = async {
+        // §4.442：第三方 provider 插件（zcode / copilot / minimax-design …）直通。
+        if ctx.provider_host.has_login() {
+            if let Some((pkey, real_model)) = ctx.provider_host.resolve_model(&model) {
+                let pid = pkey
+                    .rsplit('|')
+                    .next()
+                    .unwrap_or(pkey.as_str())
+                    .split('/')
+                    .next()
+                    .unwrap_or(pkey.as_str())
+                    .to_string();
+                if rev_allowed(&pid) {
+                    if let Some(resp) = crate::sub_relay::try_dispatch_provider(
+                        ctx,
+                        &gate,
+                        headers,
+                        obj_ref,
+                        &model,
+                        &pkey,
+                        &real_model,
+                        stream,
+                        wire,
+                        mm_rev.clone(),
+                    )
+                    .await
+                    {
+                        return Some(resp);
                     }
                 }
-                if alias_choice.is_none() {
+            }
+        }
+        // 订阅反向代理池直通（WorkBuddy / Trae / Codex / Copilot / Gemini / Claude）
+        if let Some((provider, _real)) = ctx.subs.resolve_provider_for_model(&model) {
+            if rev_allowed(provider) {
+                if let Some(sub_resp) = crate::sub_relay::try_dispatch_subscription(
+                    ctx,
+                    &gate,
+                    headers,
+                    obj_ref,
+                    &model,
+                    stream,
+                    wire,
+                    mm_rev,
+                )
+                .await
+                {
+                    return Some(sub_resp);
+                }
+                return Some(wire_error(
+                    wire,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "subscription_unavailable",
+                    format!("订阅模型 {model} 暂无可用账号"),
+                ));
+            }
+            if sched.pin_provider.is_some() {
+                return Some(wire_error(
+                    wire,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "provider_unavailable",
+                    format!("锁定的反代 {} 不匹配模型 {model} 的通道 {provider}", sched.pin_provider.clone().unwrap_or_default()),
+                ));
+            }
+        }
+        if let Some(p) = sched.pin_provider.as_deref() {
+            return Some(wire_error(
+                wire,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "provider_unavailable",
+                format!("锁定的反代 {p} 不支持模型 {model}"),
+            ));
+        }
+        None
+    };
+
+    let grp_fut = async {
+        let mut mask_map = mm_grp;
+        // 别名改写（携带 X-Aiwork-Model-Lock 时跳过改写）
+        let mut candidates = vec![model.clone()];
+        if !locked_model {
+            let aliases = snap.alias_targets(&model);
+            let mut alias_choice: Option<String> = None;
+            if !aliases.is_empty() && !aliases.iter().any(|a| a == &model) {
+                if !snap.primary_has_live(&ctx.state, &model) {
                     for a in &aliases {
-                        if snap.any_claims(a) {
+                        if has_live(&snap, &ctx.state, a, ctx.caps.for_model(a).as_deref()) {
                             alias_choice = Some(a.clone());
                             break;
                         }
                     }
+                    if alias_choice.is_none() {
+                        for a in &aliases {
+                            if snap.any_claims(a) {
+                                alias_choice = Some(a.clone());
+                                break;
+                            }
+                        }
+                    }
+                    if alias_choice.is_none() {
+                        alias_choice = aliases.first().cloned();
+                    }
                 }
-                if alias_choice.is_none() {
-                    alias_choice = aliases.first().cloned();
+                for a in aliases {
+                    if !candidates.contains(&a) {
+                        candidates.push(a);
+                    }
                 }
-            }
-            for a in aliases {
-                if !candidates.contains(&a) {
-                    candidates.push(a);
-                }
-            }
-            if let Some(chosen) = alias_choice {
-                if chosen != model {
-                    tracing::info!(from = %model, to = %chosen, wire = wire_for_group_hint(wire), "模型别名改写");
-                    candidates.retain(|c| c == &chosen || c == &model);
-                    candidates.insert(0, chosen);
-                    candidates.dedup();
+                if let Some(chosen) = alias_choice {
+                    if chosen != model {
+                        tracing::info!(from = %model, to = %chosen, wire = wire_for_group_hint(wire), "模型别名改写");
+                        candidates.retain(|c| c == &chosen || c == &model);
+                        candidates.insert(0, chosen);
+                        candidates.dedup();
+                    }
                 }
             }
         }
-    }
 
-    let any_available = if let Some(g) = group {
-        g.match_model(&model, usize::MAX, true).is_some()
-            || g.models.known_keys.is_empty()
-            || g.models.known_keys.contains(&model_key(&model))
-            || candidates.iter().any(|m| snap.model_known(m))
-    } else {
-        candidates.iter().any(|m| snap.model_known(m))
-    };
-    if !any_available {
-        let suggestions = snap.suggest(&model, 6);
-        let mut body = wire.error_body(
-            &format!("模型 {model} 在全池没有任何可用账号（未部署 / 全部冷却 / 全部被摘除）"),
-            "model_not_found",
-        );
-        if !suggestions.is_empty() && wire == Wire::Chat {
-            body["error"]["suggestions"] = json!(suggestions);
-        }
-        ctx.state.req_fail.fetch_add(1, Ordering::Relaxed);
-        ctx.state.bump_series(false);
-        return (StatusCode::NOT_FOUND, axum::Json(body)).into_response();
-    }
-
-    let caps = ctx.caps.for_model(&model);
-    if let Some(c) = caps.as_ref() {
-        if c.all_down() {
-            ctx.state.req_fail.fetch_add(1, Ordering::Relaxed);
-            return wire_error(
-                wire,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "model_unavailable",
-                format!(
-                    "模型 {model} 已实测全池不可用：{} 个站探测全部失败（{}）。等上游补货或换模型。",
-                    c.total(),
-                    c.at
-                ),
+        let any_available = if let Some(g) = group {
+            g.match_model(&model, usize::MAX, true).is_some()
+                || g.models.known_keys.is_empty()
+                || g.models.known_keys.contains(&model_key(&model))
+                || candidates.iter().any(|m| snap.model_known(m))
+        } else {
+            candidates.iter().any(|m| snap.model_known(m))
+        };
+        if !any_available {
+            let suggestions = snap.suggest(&model, 6);
+            let mut body = wire.error_body(
+                &format!("模型 {model} 在全池没有任何可用账号（未部署 / 全部冷却 / 全部被摘除）"),
+                "model_not_found",
             );
+            if !suggestions.is_empty() && wire == Wire::Chat {
+                body["error"]["suggestions"] = json!(suggestions);
+            }
+            ctx.state.req_fail.fetch_add(1, Ordering::Relaxed);
+            ctx.state.bump_series(false);
+            return (StatusCode::NOT_FOUND, axum::Json(body)).into_response();
         }
-    }
 
-    ctx.state.note_hot_model(&model);
-
-    let model_for_try = candidates.first().cloned().unwrap_or_else(|| model.clone());
-    let mut ctxp = PickCtx::new(model_for_try, sticky_key);
-    ctxp.affinity_hint = strict_affinity_hint.clone();
-    // 亲和 `session` / `strict` 时粘滞优先于主力；`off` 保持旧语义（主力优先）。
-    ctxp.affinity_session = affinity_mode != gw_runtime::affinity::AffinityMode::Off;
-    ctxp.caps = caps.clone();
-    ctxp.restrict_gid = effective_gid.map(str::to_string);
-    if let Some(pool) = snap.cfg.balance_pool.as_deref() {
-        if matches!(pool, "fast" | "slow") {
-            ctxp.pool = Some(pool.to_string());
+        let caps = ctx.caps.for_model(&model);
+        if let Some(c) = caps.as_ref() {
+            if c.all_down() {
+                ctx.state.req_fail.fetch_add(1, Ordering::Relaxed);
+                return wire_error(
+                    wire,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "model_unavailable",
+                    format!(
+                        "模型 {model} 已实测全池不可用：{} 个站探测全部失败（{}）。等上游补货或换模型。",
+                        c.total(),
+                        c.at
+                    ),
+                );
+            }
         }
-    }
 
-    let total_acc: usize = group
-        .map(|g| g.n_enabled_accounts())
-        .unwrap_or_else(|| snap.groups.iter().map(|g| g.n_enabled_accounts()).sum());
-    let limit = max_attempts(group.map(|g| g.n_enabled_accounts()).unwrap_or(8), total_acc);
+        ctx.state.note_hot_model(&model);
 
-    let mut attempts: Vec<String> = Vec::new();
-    let mut last_kind = ErrKind::Upstream;
-    let mut tried_alias = 0usize;
-    let mut pushed_call = false;
-    // §4.239：本请求的身体形状、已经因为「太大」重发过几轮、以及拟合后的字节
-    // （命中上限后要跨 loop 迭代带下去，不能每轮从 obj 重新序列化）。
-    let shape = body_shape(wire);
-    let mut cap_refits = 0usize;
-    let mut cap_body: Option<Bytes> = None;
-    // §4.243：最后一跳的「远 429」等待秒数与该跳上游的原始错误体；None 时最终出口
-    // 走原来的 wire_error，逐字节不变。
-    let mut far: Option<(u64, Vec<u8>)> = None;
-    let client_key_label = gate.scoped_id.clone().unwrap_or_else(|| "root".into());
+        let model_for_try = candidates.first().cloned().unwrap_or_else(|| model.clone());
+        let mut ctxp = PickCtx::new(model_for_try, sticky_key);
+        ctxp.affinity_hint = strict_affinity_hint.clone();
+        // 亲和 `session` / `strict` 时粘滞优先于主力；`off` 保持旧语义（主力优先）。
+        ctxp.affinity_session = affinity_mode != gw_runtime::affinity::AffinityMode::Off;
+        ctxp.caps = caps.clone();
+        ctxp.restrict_gid = effective_gid.map(str::to_string);
+        if let Some(pool) = snap.cfg.balance_pool.as_deref() {
+            if matches!(pool, "fast" | "slow") {
+                ctxp.pool = Some(pool.to_string());
+            }
+        }
 
-    let is_trae = headers
-        .get(axum::http::header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ua| ua.to_ascii_lowercase().contains("hertz"));
-    let wall = Duration::from_secs(if is_trae { 135 } else { 90 });
+        let total_acc: usize = group
+            .map(|g| g.n_enabled_accounts())
+            .unwrap_or_else(|| snap.groups.iter().map(|g| g.n_enabled_accounts()).sum());
+        let limit = max_attempts(group.map(|g| g.n_enabled_accounts()).unwrap_or(8), total_acc);
 
-    // 策略默认值本身就是"可用的默认行为"（免费优先、128 KiB 小包对冲），
-    // 不再要求用户先写一份 `routing_policy.json` 才生效——那样等于默认全关。
-    let rp = Some(ctx.routing_policy.get());
-    let mut use_pseudo_stream = stream && rp.as_ref().is_some_and(|p| p.pseudo_stream);
-    let ttft_fallback_secs = rp.as_ref().map(|p| p.ttft_fallback_secs).unwrap_or(10);
-    if rp.as_ref().is_some_and(|p| p.free_first) {
-        ctxp.free_first = true;
-    }
-    let node_chain = if effective_gid.is_none() {
-        ctx.routing_policy.chain_for_model(&model)
-    } else {
-        Vec::new()
-    };
-    let node_order = if !node_chain.is_empty() {
-        let avail: Vec<String> = snap
-            .candidate_groups(&model)
-            .into_iter()
-            .filter_map(|gi| snap.groups.get(gi).map(|g| g.id.clone()))
-            .collect();
-        crate::routing_policy::expand_node_order(&node_chain, &avail)
-    } else if effective_gid.is_none() {
-        use crate::routing_policy::RouteStrategy;
-        let strategy = rp.as_ref().map(|p| p.strategy.clone()).unwrap_or_default();
-        let mut avail: Vec<String> = if matches!(
-            strategy,
-            RouteStrategy::Order
-                | RouteStrategy::Rotate
-                | RouteStrategy::SpeedFirst
-                | RouteStrategy::Usage
-                | RouteStrategy::Pace
-                | RouteStrategy::Fair
-        ) {
-            snap.candidate_groups(&model)
-                .into_iter()
-                .filter_map(|gi| snap.groups.get(gi).map(|g| g.id.clone()))
-                .collect()
+        let mut attempts: Vec<String> = Vec::new();
+        let mut last_kind = ErrKind::Upstream;
+        let mut tried_alias = 0usize;
+        let mut pushed_call = false;
+        // §4.239：本请求的身体形状、已经因为「太大」重发过几轮、以及拟合后的字节
+        // （命中上限后要跨 loop 迭代带下去，不能每轮从 obj 重新序列化）。
+        let shape = body_shape(wire);
+        let mut cap_refits = 0usize;
+        let mut cap_body: Option<Bytes> = None;
+        // §4.243：最后一跳的「远 429」等待秒数与该跳上游的原始错误体；None 时最终出口
+        // 走原来的 wire_error，逐字节不变。
+        let mut far: Option<(u64, Vec<u8>)> = None;
+        let client_key_label = gate.scoped_id.clone().unwrap_or_else(|| "root".into());
+
+        let is_trae = headers
+            .get(axum::http::header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ua| ua.to_ascii_lowercase().contains("hertz"));
+        let wall = Duration::from_secs(if is_trae { 135 } else { 90 });
+
+        // 策略默认值本身就是"可用的默认行为"（免费优先、128 KiB 小包对冲），
+        // 不再要求用户先写一份 `routing_policy.json` 才生效——那样等于默认全关。
+        let rp = Some(ctx.routing_policy.get());
+        let mut use_pseudo_stream = stream && rp.as_ref().is_some_and(|p| p.pseudo_stream);
+        let ttft_fallback_secs = rp.as_ref().map(|p| p.ttft_fallback_secs).unwrap_or(10);
+        if rp.as_ref().is_some_and(|p| p.free_first) || sched.free_first {
+            ctxp.free_first = true;
+        }
+        // 同模型调度（v0.2.478）：分组链优先取 按模型 rules.nodes / group_order（含 8787 商汤主力组链），
+        // 其次旧 chain_for_model / nodes；pin_group 直接锁定该分组。
+        let node_chain = if effective_gid.is_none() {
+            if !sched.nodes.is_empty() {
+                sched.nodes.clone()
+            } else {
+                ctx.routing_policy.chain_for_model(&model)
+            }
         } else {
             Vec::new()
         };
-        match strategy {
-            RouteStrategy::Order => avail,
-            RouteStrategy::Rotate if !avail.is_empty() => {
-                static ROUTE_ROTATE_SEQ: std::sync::atomic::AtomicUsize =
-                    std::sync::atomic::AtomicUsize::new(0);
-                let shift = ROUTE_ROTATE_SEQ.fetch_add(1, Ordering::Relaxed) % avail.len();
-                avail.rotate_left(shift);
-                avail
+        let mut node_order: Vec<String> = if let Some(pg) = sched.pin_group.as_deref() {
+            vec![pg.to_string()]
+        } else if !sched.group_order.is_empty() && effective_gid.is_none() {
+            let avail: Vec<String> = snap
+                .candidate_groups(&model)
+                .into_iter()
+                .filter_map(|gi| snap.groups.get(gi).map(|g| g.id.clone()))
+                .filter(|id| !sched.group_disabled.iter().any(|d| d == id))
+                .collect();
+            crate::routing_policy::expand_node_order(&sched.group_order, &avail)
+        } else if !node_chain.is_empty() {
+            let avail: Vec<String> = snap
+                .candidate_groups(&model)
+                .into_iter()
+                .filter_map(|gi| snap.groups.get(gi).map(|g| g.id.clone()))
+                .filter(|id| !sched.group_disabled.iter().any(|d| d == id))
+                .collect();
+            crate::routing_policy::expand_node_order(&node_chain, &avail)
+        } else if effective_gid.is_none() {
+            use crate::routing_policy::RouteStrategy;
+            let strategy = sched.strategy.clone();
+            let mut avail: Vec<String> = if matches!(
+                strategy,
+                RouteStrategy::Order
+                    | RouteStrategy::Rotate
+                    | RouteStrategy::SpeedFirst
+                    | RouteStrategy::Fastest
+                    | RouteStrategy::Usage
+                    | RouteStrategy::Pace
+                    | RouteStrategy::Fair
+                    | RouteStrategy::Free
+                    | RouteStrategy::Weight
+                    | RouteStrategy::Manual
+            ) {
+                snap.candidate_groups(&model)
+                    .into_iter()
+                    .filter_map(|gi| snap.groups.get(gi).map(|g| g.id.clone()))
+                    .filter(|id| !sched.group_disabled.iter().any(|d| d == id))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            match strategy {
+                RouteStrategy::Order | RouteStrategy::Manual => avail,
+                RouteStrategy::Rotate if !avail.is_empty() => {
+                    static ROUTE_ROTATE_SEQ: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(0);
+                    let shift = ROUTE_ROTATE_SEQ.fetch_add(1, Ordering::Relaxed) % avail.len();
+                    avail.rotate_left(shift);
+                    avail
+                }
+                RouteStrategy::SpeedFirst | RouteStrategy::Fastest => {
+                    avail.sort_by(|a, b| {
+                        let la = caps.as_ref().map(|c| c.latency(a)).filter(|&v| v > 0.0).unwrap_or(f64::MAX);
+                        let lb = caps.as_ref().map(|c| c.latency(b)).filter(|&v| v > 0.0).unwrap_or(f64::MAX);
+                        la.total_cmp(&lb).then_with(|| a.cmp(b))
+                    });
+                    avail
+                }
+                RouteStrategy::Usage => {
+                    avail.sort_by(|a, b| {
+                        ctx.hist
+                            .day_used(a)
+                            .cmp(&ctx.hist.day_used(b))
+                            .then_with(|| a.cmp(b))
+                    });
+                    avail
+                }
+                RouteStrategy::Pace => {
+                    // 配额均速：按“每账号日均消耗”升序，让大容量站承担更多流量
+                    let per_acct = |gid: &str| -> f64 {
+                        let n = snap
+                            .group(gid)
+                            .map(|g| g.n_enabled_accounts())
+                            .filter(|&n| n > 0)
+                            .unwrap_or(1) as f64;
+                        ctx.hist.day_used(gid) as f64 / n
+                    };
+                    avail.sort_by(|a, b| {
+                        per_acct(a)
+                            .total_cmp(&per_acct(b))
+                            .then_with(|| ctx.hist.day_used(a).cmp(&ctx.hist.day_used(b)))
+                            .then_with(|| a.cmp(b))
+                    });
+                    avail
+                }
+                RouteStrategy::Fair => {
+                    // 公平分摊：在途最少优先，其次健康度（成功率），再按名字稳定排序
+                    let ok_rate = |gid: &str| -> f64 {
+                        let g = ctx.state.group(gid);
+                        let ok = g.ok.load(Ordering::Relaxed) as f64;
+                        let fail = g.fail.load(Ordering::Relaxed) as f64;
+                        if ok + fail <= 0.0 {
+                            0.5
+                        } else {
+                            ok / (ok + fail)
+                        }
+                    };
+                    avail.sort_by(|a, b| {
+                        let ia = ctx.state.group(a).inflight.load(Ordering::Relaxed);
+                        let ib = ctx.state.group(b).inflight.load(Ordering::Relaxed);
+                        ia.cmp(&ib)
+                            .then_with(|| ok_rate(b).total_cmp(&ok_rate(a)))
+                            .then_with(|| a.cmp(b))
+                    });
+                    avail
+                }
+                RouteStrategy::Free => {
+                    // 免费优先（magpie free）：含免费模型声明的分组优先，其次 group_weights
+                    avail.sort_by(|a, b| {
+                        let fa = snap.group(a).map(|g| g.has_free_models).unwrap_or(false);
+                        let fb = snap.group(b).map(|g| g.has_free_models).unwrap_or(false);
+                        fb.cmp(&fa)
+                            .then_with(|| {
+                                let wa = sched.group_weights.get(a).copied().unwrap_or(0.0);
+                                let wb = sched.group_weights.get(b).copied().unwrap_or(0.0);
+                                wb.total_cmp(&wa)
+                            })
+                            .then_with(|| a.cmp(b))
+                    });
+                    avail
+                }
+                RouteStrategy::Weight => {
+                    // 权重优先（magpie weight / cheap）：group_weights > cfg.weight > speed 降序
+                    avail.sort_by(|a, b| {
+                        let wt = |gid: &str| -> f64 {
+                            sched
+                                .group_weights
+                                .get(gid)
+                                .copied()
+                                .or_else(|| snap.group(gid).and_then(|g| g.cfg.weight))
+                                .unwrap_or_else(|| snap.group(gid).and_then(|g| g.cfg.speed).unwrap_or(1.0))
+                        };
+                        wt(b).total_cmp(&wt(a)).then_with(|| a.cmp(b))
+                    });
+                    avail
+                }
+                _ => Vec::new(),
             }
-            RouteStrategy::SpeedFirst => {
-                avail.sort_by(|a, b| {
-                    let la = caps.as_ref().map(|c| c.latency(a)).filter(|&v| v > 0.0).unwrap_or(f64::MAX);
-                    let lb = caps.as_ref().map(|c| c.latency(b)).filter(|&v| v > 0.0).unwrap_or(f64::MAX);
-                    la.total_cmp(&lb).then_with(|| a.cmp(b))
-                });
-                avail
+        } else {
+            Vec::new()
+        };
+        if matches!(sched.strategy, crate::routing_policy::RouteStrategy::Manual) {
+            node_order.truncate(1);
+        }
+
+        for attempt in 0..limit {
+            if t_req.elapsed() > wall {
+                tracing::warn!(attempt, elapsed_ms = t_req.elapsed().as_millis() as u64, "墙钟到期，停止重试");
+                attempts.push(format!("墙钟 {}s 到期，停止重试", wall.as_secs()));
+                break;
             }
-            RouteStrategy::Usage => {
-                avail.sort_by(|a, b| {
-                    ctx.hist
-                        .day_used(a)
-                        .cmp(&ctx.hist.day_used(b))
-                        .then_with(|| a.cmp(b))
-                });
-                avail
+            if !node_order.is_empty() {
+                ctxp.restrict_gid = node_order.get(attempt % node_order.len()).cloned();
             }
-            RouteStrategy::Pace => {
-                // 配额均速：按“每账号日均消耗”升序，让大容量站承担更多流量
-                let per_acct = |gid: &str| -> f64 {
-                    let n = snap
-                        .group(gid)
-                        .map(|g| g.n_enabled_accounts())
-                        .filter(|&n| n > 0)
-                        .unwrap_or(1) as f64;
-                    ctx.hist.day_used(gid) as f64 / n
-                };
-                avail.sort_by(|a, b| {
-                    per_acct(a)
-                        .total_cmp(&per_acct(b))
-                        .then_with(|| ctx.hist.day_used(a).cmp(&ctx.hist.day_used(b)))
-                        .then_with(|| a.cmp(b))
-                });
-                avail
+            if attempt > 0 && attempt % 2 == 0 && candidates.len() > 1 {
+                tried_alias = (tried_alias + 1) % candidates.len();
+                ctxp.model = candidates[tried_alias].clone();
+                ctxp.mkey = model_key(&ctxp.model);
+                ctxp.tried.clear();
             }
-            RouteStrategy::Fair => {
-                // 公平分摊：在途最少优先，其次健康度（成功率），再按名字稳定排序
-                let ok_rate = |gid: &str| -> f64 {
-                    let g = ctx.state.group(gid);
-                    let ok = g.ok.load(Ordering::Relaxed) as f64;
-                    let fail = g.fail.load(Ordering::Relaxed) as f64;
-                    if ok + fail <= 0.0 {
-                        0.5
-                    } else {
-                        ok / (ok + fail)
+
+            let mut picked = match picker::pick(&snap, &ctx.state, &mut ctxp) {
+                Ok(Some(p)) => p,
+                Ok(None) => break,
+                Err(e) => {
+                    attempts.push(e.message.clone());
+                    // 账号级节流：号是好的，只是在"喘气"（商汤每账号独立分钟桶）。
+                    // 这时正确做法是原地等到点再选，而不是换站——实测原地等 3~4 秒
+                    // 的重撞成功率 41~45%，而把整池号刷一遍只有 6%。
+                    if e.wait_ms > 0 {
+                        let wait = e.wait_ms.min(gw_runtime::pace::MAX_WAIT_MS);
+                        if t_req.elapsed() + Duration::from_millis(wait) < wall {
+                            tracing::info!(wait_ms = wait, "选号节流：原地等回血后重试");
+                            tokio::time::sleep(Duration::from_millis(wait)).await;
+                            // 等过一轮之后重开预算：上一轮"撞够 5 个号"的计数是
+                            // 按分钟桶算的，睡过 3 秒后这些号早已回血，不清零会自锁。
+                            ctxp.pace_tries.clear();
+                            ctxp.pace_wait_ms = 0;
+                            continue;
+                        }
                     }
-                };
-                avail.sort_by(|a, b| {
-                    let ia = ctx.state.group(a).inflight.load(Ordering::Relaxed);
-                    let ib = ctx.state.group(b).inflight.load(Ordering::Relaxed);
-                    ia.cmp(&ib)
-                        .then_with(|| ok_rate(b).total_cmp(&ok_rate(a)))
-                        .then_with(|| a.cmp(b))
-                });
-                avail
+                    if attempts.len() >= 3 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+            };
+            // 共享池发车槽：换号/换 IP 都不能扩容，只能错峰发车。
+            if picked.gate_wait_ms > 0 {
+                let wait = picked.gate_wait_ms.min(gw_runtime::pace::MAX_WAIT_MS);
+                if t_req.elapsed() + Duration::from_millis(wait) < wall {
+                    tracing::debug!(gid = %picked.gid, wait_ms = wait, "共享池排队等发车槽");
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                }
             }
-            _ => Vec::new(),
-        }
-    } else {
-        Vec::new()
-    };
 
-    for attempt in 0..limit {
-        if t_req.elapsed() > wall {
-            tracing::warn!(attempt, elapsed_ms = t_req.elapsed().as_millis() as u64, "墙钟到期，停止重试");
-            attempts.push(format!("墙钟 {}s 到期，停止重试", wall.as_secs()));
-            break;
-        }
-        if !node_order.is_empty() {
-            ctxp.restrict_gid = node_order.get(attempt % node_order.len()).cloned();
-        }
-        if attempt > 0 && attempt % 2 == 0 && candidates.len() > 1 {
-            tried_alias = (tried_alias + 1) % candidates.len();
-            ctxp.model = candidates[tried_alias].clone();
-            ctxp.mkey = model_key(&ctxp.model);
-            ctxp.tried.clear();
-        }
+            if !scoped_groups.is_empty() && !scoped_groups.iter().any(|g| g == &picked.gid) {
+                picker::release(&ctx.state, &picked.gid, &picked.acct_name);
+                continue;
+            }
 
-        let mut picked = match picker::pick(&snap, &ctx.state, &mut ctxp) {
-            Ok(Some(p)) => p,
-            Ok(None) => break,
-            Err(e) => {
-                attempts.push(e.message.clone());
-                // 账号级节流：号是好的，只是在"喘气"（商汤每账号独立分钟桶）。
-                // 这时正确做法是原地等到点再选，而不是换站——实测原地等 3~4 秒
-                // 的重撞成功率 41~45%，而把整池号刷一遍只有 6%。
-                if e.wait_ms > 0 {
-                    let wait = e.wait_ms.min(gw_runtime::pace::MAX_WAIT_MS);
-                    if t_req.elapsed() + Duration::from_millis(wait) < wall {
-                        tracing::info!(wait_ms = wait, "选号节流：原地等回血后重试");
-                        tokio::time::sleep(Duration::from_millis(wait)).await;
-                        // 等过一轮之后重开预算：上一轮"撞够 5 个号"的计数是
-                        // 按分钟桶算的，睡过 3 秒后这些号早已回血，不清零会自锁。
-                        ctxp.pace_tries.clear();
-                        ctxp.pace_wait_ms = 0;
+            let Some(g_snap) = snap.group(&picked.gid) else {
+                picker::release(&ctx.state, &picked.gid, &picked.acct_name);
+                break;
+            };
+            let mut g: Arc<gw_runtime::registry::GroupView> = g_snap.clone();
+
+            // 华为云 CodeArts CLI 原生按需桥接（零常驻 Node 进程）
+            let is_codearts_cli = g
+                .cfg
+                .extra
+                .get("driver")
+                .and_then(Value::as_str)
+                .is_some_and(|d| d == "codearts-cli")
+                || g.id == "codearts_cli";
+            if is_codearts_cli {
+                let msgs = obj
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let prompt = bridge::messages_to_prompt(&msgs);
+                let target_m = picked.real_model.clone();
+                let _slot = bridge::acquire_slot().await;
+                let cli_res = tokio::task::spawn_blocking(move || bridge::call_codearts_sync(&target_m, &prompt, 90))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r);
+                match cli_res {
+                    Ok(txt) => {
+                        let mut chat_json = bridge::chat_response_json(&model, &txt);
+                        if let Some(m) = mask_map.as_ref() {
+                            m.unmask_value(&mut chat_json);
+                        }
+                        // §4.289：codearts 这条出口同样是纯文本答案，围栏规则一并适用。
+                        unfence_reply_when_asked(&mut chat_json, wants_json);
+                        let cli_ms = t_req.elapsed().as_millis() as u64;
+                        picker::report_ok(&ctx.state, &ctxp, &picked, cli_ms);
+                        picker::release(&ctx.state, &picked.gid, &picked.acct_name);
+                        ctx.state.req_ok.fetch_add(1, Ordering::Relaxed);
+                        ctx.state.bump_series(true);
+                        crate::callhist::push(ctx, gw_runtime::state::CallRecord {
+                            ts: gw_runtime::state::now_millis(),
+                            gid: picked.gid.clone(),
+                            model: ctxp.model.clone(),
+                            account: picked.acct_name.clone(),
+                            stream,
+                            ms: cli_ms,
+                            ok: true,
+                            note: "codearts-cli".into(),
+                            protocol: wire.as_str().into(),
+                            req_model: model.clone(),
+                            real_model: picked.real_model.clone(),
+                            status: 200,
+                            ttft_ms: cli_ms,
+                            client_key: client_key_label.clone(),
+                            proxy: "cli".into(),
+                            attempt: (attempt + 1) as u8,
+                            ..Default::default()
+                        });
+                        ctx.ledger.record(crate::ledger::UsageEntry {
+                            ts: 0,
+                            provider: picked.gid.clone(),
+                            account: picked.acct_name.clone(),
+                            model: ctxp.model.clone(),
+                            protocol: wire.as_str().into(),
+                            prompt_tokens: 0,
+                            completion_tokens: 0,
+                            cached_tokens: 0,
+                            ttft_ms: cli_ms,
+                            total_ms: cli_ms,
+                            ok: true,
+                            cost_usd: 0.0,
+                            extra: Some(ledger_extra(
+                                &model,
+                                &picked.real_model,
+                                &client_key_label,
+                                Some("cli"),
+                                attempt,
+                                "",
+                                stream,
+                                false,
+                                200,
+                                false,
+                                "",
+                                purpose,
+                            )),
+                        });
+                        if stream {
+                            let out_txt = chat_json
+                                .pointer("/choices/0/message/content")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let ch1 = json!({
+                                "id": chat_json["id"],
+                                "object": "chat.completion.chunk",
+                                "model": &model,
+                                "choices": [{"index": 0, "delta": {"role": "assistant", "content": out_txt}, "finish_reason": Value::Null}]
+                            });
+                            let ch2 = json!({
+                                "id": chat_json["id"],
+                                "object": "chat.completion.chunk",
+                                "model": &model,
+                                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                                "usage": chat_json["usage"]
+                            });
+                            let bytes = if let Some((mut enc, _)) = make_encoder(wire, &model, None) {
+                                let mut buf = Vec::new();
+                                for b in enc.on_event(SseEvent { event: String::new(), data: ch1.to_string() }) {
+                                    buf.extend_from_slice(&b);
+                                }
+                                for b in enc.on_event(SseEvent { event: String::new(), data: ch2.to_string() }) {
+                                    buf.extend_from_slice(&b);
+                                }
+                                for b in enc.on_event(SseEvent { event: String::new(), data: "[DONE]".into() }) {
+                                    buf.extend_from_slice(&b);
+                                }
+                                for b in enc.finish() {
+                                    buf.extend_from_slice(&b);
+                                }
+                                buf
+                            } else {
+                                let mut buf = Vec::new();
+                                buf.extend_from_slice(&frame(None, &ch1.to_string()));
+                                buf.extend_from_slice(&frame(None, &ch2.to_string()));
+                                buf.extend_from_slice(&frame(None, "[DONE]"));
+                                buf
+                            };
+                            return Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "text/event-stream")
+                                .header("cache-control", "no-cache")
+                                .header("x-gateway-group", &picked.gid)
+                                .header("x-gateway-account", &picked.acct_name)
+                                .body(Body::from(bytes))
+                                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                        }
+                        let encoded = encode_nonstream_response(wire, &chat_json, &model);
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .header("x-gateway-group", &picked.gid)
+                            .header("x-gateway-account", &picked.acct_name)
+                            .body(Body::from(encoded.to_string()))
+                            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                    }
+                    Err(err) => {
+                        let cli_ms = t_req.elapsed().as_millis() as u64;
+                        picker::report_fail(&ctx.state, &mut ctxp, &picked, ErrKind::Upstream);
+                        picker::release(&ctx.state, &picked.gid, &picked.acct_name);
+                        pushed_call = true;
+                        crate::callhist::push(ctx, gw_runtime::state::CallRecord {
+                            ts: gw_runtime::state::now_millis(),
+                            gid: picked.gid.clone(),
+                            model: ctxp.model.clone(),
+                            account: picked.acct_name.clone(),
+                            stream,
+                            ms: cli_ms,
+                            ok: false,
+                            note: err.chars().take(120).collect(),
+                            protocol: wire.as_str().into(),
+                            req_model: model.clone(),
+                            real_model: picked.real_model.clone(),
+                            status: 502,
+                            ttft_ms: cli_ms,
+                            client_key: client_key_label.clone(),
+                            proxy: "cli".into(),
+                            attempt: (attempt + 1) as u8,
+                            err_kind: "upstream".into(),
+                            ..Default::default()
+                        });
+                        attempts.push(format!("codearts-cli: {err}"));
                         continue;
                     }
                 }
-                if attempts.len() >= 3 {
-                    break;
+            }
+
+            let mut acct = match g.cfg.accounts.get(picked.acct_idx) {
+                Some(a) => a.clone(),
+                None => {
+                    picker::release(&ctx.state, &picked.gid, &picked.acct_name);
+                    continue;
                 }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                continue;
-            }
-        };
-        // 共享池发车槽：换号/换 IP 都不能扩容，只能错峰发车。
-        if picked.gate_wait_ms > 0 {
-            let wait = picked.gate_wait_ms.min(gw_runtime::pace::MAX_WAIT_MS);
-            if t_req.elapsed() + Duration::from_millis(wait) < wall {
-                tracing::debug!(gid = %picked.gid, wait_ms = wait, "共享池排队等发车槽");
-                tokio::time::sleep(Duration::from_millis(wait)).await;
-            }
-        }
+            };
 
-        if !scoped_groups.is_empty() && !scoped_groups.iter().any(|g| g == &picked.gid) {
-            picker::release(&ctx.state, &picked.gid, &picked.acct_name);
-            continue;
-        }
-
-        let Some(g_snap) = snap.group(&picked.gid) else {
-            picker::release(&ctx.state, &picked.gid, &picked.acct_name);
-            break;
-        };
-        let mut g: Arc<gw_runtime::registry::GroupView> = g_snap.clone();
-
-        // 华为云 CodeArts CLI 原生按需桥接（零常驻 Node 进程）
-        let is_codearts_cli = g
-            .cfg
-            .extra
-            .get("driver")
-            .and_then(Value::as_str)
-            .is_some_and(|d| d == "codearts-cli")
-            || g.id == "codearts_cli";
-        if is_codearts_cli {
-            let msgs = obj
-                .get("messages")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let prompt = bridge::messages_to_prompt(&msgs);
-            let target_m = picked.real_model.clone();
-            let _slot = bridge::acquire_slot().await;
-            let cli_res = tokio::task::spawn_blocking(move || bridge::call_codearts_sync(&target_m, &prompt, 90))
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| r);
-            match cli_res {
-                Ok(txt) => {
-                    let mut chat_json = bridge::chat_response_json(&model, &txt);
-                    if let Some(m) = mask_map.as_ref() {
-                        m.unmask_value(&mut chat_json);
+            let body_bytes = match cap_body.take() {
+                Some(b) => b,
+                None => {
+                    let mut body_obj: Map<String, Value> = obj.clone();
+                    body_obj.insert("model".into(), Value::String(picked.real_model.clone()));
+                    for (k, v) in g.cfg.extra_body_for(&picked.real_model) {
+                        body_obj.insert(k, v);
                     }
-                    // §4.289：codearts 这条出口同样是纯文本答案，围栏规则一并适用。
-                    unfence_reply_when_asked(&mut chat_json, wants_json);
-                    let cli_ms = t_req.elapsed().as_millis() as u64;
-                    picker::report_ok(&ctx.state, &ctxp, &picked, cli_ms);
+                    match serde_json::to_vec(&Value::Object(body_obj)) {
+                        Ok(b) => Bytes::from(b),
+                        Err(e) => {
+                            picker::release(&ctx.state, &picked.gid, &picked.acct_name);
+                            return wire_error(
+                                wire,
+                                StatusCode::BAD_REQUEST,
+                                "invalid_request_error",
+                                format!("请求体无法重新序列化：{e}"),
+                            );
+                        }
+                    }
+                }
+            };
+            let body_bytes = within_cap(ctx, &picked.gid, shape, body_bytes, compact);
+            // 拒绝后要拿同一份字节重新拟合，`Bytes` 克隆是引用计数，不复制正文。
+            let cap_sent_body = body_bytes.clone();
+
+            let mut proxy = if acct.direct.unwrap_or(false) || g.cfg.use_proxy == Some(false) {
+                None
+            } else if g.cfg.use_proxy.unwrap_or(true) {
+                ctx.pool.bind_for(&format!("{}:{}", picked.gid, picked.acct_name), None)
+            } else {
+                None
+            };
+
+            let upstream_stream = stream && !use_pseudo_stream;
+            let timeout = g.cfg.fallback_timeout.unwrap_or(if upstream_stream { 120 } else { 150 });
+            // ---- 首字竞速对冲（P3）：仅首个尝试、纯流式、小包、且能拿到换号备选时生效 ----
+            let hedge_max_bytes = rp.as_ref().map(|p| p.hedge_max_bytes).unwrap_or(0);
+            let hedge_delay_ms = rp
+                .as_ref()
+                .map(|p| p.hedge_delay_ms)
+                .unwrap_or(800)
+                .max(50);
+            let hedge_plan = attempt == 0
+                && upstream_stream
+                && !g.cfg.extra.get("pace_acct").and_then(Value::as_bool).unwrap_or(false)
+                && !g.cfg.extra.get("pool_shared").and_then(Value::as_bool).unwrap_or(false)
+                && hedge_eligible(hedge_max_bytes, body_bytes.len());
+            let body_for_alt = hedge_plan.then(|| body_bytes.clone());
+            let mut hedge_winner: Option<(
+                gw_runtime::picker::Pick,
+                Arc<gw_runtime::registry::GroupView>,
+                Option<String>,
+            )> = None;
+
+            let mut ureq = gw_runtime::upstream::UpstreamRequest::new(
+                &g.chat_url,
+                &acct.key,
+                body_bytes,
+                upstream_stream,
+            );
+            ureq.proxy = proxy.clone();
+            ureq.browser_headers = g
+                .cfg
+                .browser_headers
+                .as_ref()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            ureq.sdk_version = gw_core::fingerprint::account_profile(&g.cfg.accounts, &picked.acct_name);
+            ureq.first_byte_timeout = Duration::from_secs(if upstream_stream {
+                if ttft_fallback_secs > 0 { ttft_fallback_secs.min(20) } else { 20 }
+            } else {
+                timeout
+            });
+            ureq.total_timeout = Duration::from_secs(timeout);
+
+            let out = if let Some(body_alt) = body_for_alt {
+                // 借 ctxp 临时选出另一路的号（换站/换账号），选完立刻还原排除集
+                let saved_tried = std::mem::take(&mut ctxp.tried);
+                let saved_restrict = ctxp.restrict_gid.clone();
+                if node_order.len() > 1 {
+                    ctxp.restrict_gid = node_order.get((attempt + 1) % node_order.len()).cloned();
+                }
+                let mut alt = picker::pick(&snap, &ctx.state, &mut ctxp).ok().flatten();
+                ctxp.tried = saved_tried;
+                ctxp.restrict_gid = saved_restrict;
+                if let Some(a) = alt.as_ref() {
+                    if a.gid == picked.gid && a.acct_idx == picked.acct_idx {
+                        picker::release(&ctx.state, &a.gid, &a.acct_name);
+                        alt = None;
+                    }
+                }
+                match alt {
+                    Some(alt) => {
+                        let alt_g = snap.group(&alt.gid).cloned();
+                        let alt_acct = alt_g
+                            .as_ref()
+                            .and_then(|g2| g2.cfg.accounts.get(alt.acct_idx))
+                            .cloned();
+                        match (alt_g, alt_acct) {
+                            (Some(g2), Some(a2)) => {
+                                let alt_proxy =
+                                    if a2.direct.unwrap_or(false) || g2.cfg.use_proxy == Some(false) {
+                                        None
+                                    } else if g2.cfg.use_proxy.unwrap_or(true) {
+                                        ctx.pool
+                                            .bind_for(&format!("{}:{}", alt.gid, alt.acct_name), None)
+                                    } else {
+                                        None
+                                    };
+                                let mut u2 = gw_runtime::upstream::UpstreamRequest::new(
+                                    &g2.chat_url,
+                                    &a2.key,
+                                    body_alt,
+                                    upstream_stream,
+                                );
+                                u2.proxy = alt_proxy.clone();
+                                u2.browser_headers = g2
+                                    .cfg
+                                    .browser_headers
+                                    .as_ref()
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                                u2.sdk_version = gw_core::fingerprint::account_profile(
+                                    &g2.cfg.accounts,
+                                    &alt.acct_name,
+                                );
+                                u2.first_byte_timeout = ureq.first_byte_timeout;
+                                u2.total_timeout = ureq.total_timeout;
+
+                                let main_fut = gw_runtime::upstream::call(&ctx.http, &ureq);
+                                let alt_fut = async move {
+                                    tokio::time::sleep(Duration::from_millis(hedge_delay_ms)).await;
+                                    gw_runtime::upstream::call(&ctx.http, &u2).await
+                                };
+                                tokio::pin!(main_fut);
+                                tokio::pin!(alt_fut);
+                                let (main_won, o) = tokio::select! {
+                                    o = &mut main_fut => (true, o),
+                                    o = &mut alt_fut => (false, o),
+                                };
+                                drop(main_fut);
+                                drop(alt_fut);
+                                if main_won {
+                                    picker::release(&ctx.state, &alt.gid, &alt.acct_name);
+                                } else {
+                                    picker::release(&ctx.state, &picked.gid, &picked.acct_name);
+                                    tracing::info!(
+                                        gid = %alt.gid, acct = %alt.acct_name, model = %alt.real_model,
+                                        "首字竞速对冲：备选号胜出"
+                                    );
+                                    hedge_winner = Some((alt, g2.clone(), alt_proxy));
+                                }
+                                o
+                            }
+                            _ => {
+                                picker::release(&ctx.state, &alt.gid, &alt.acct_name);
+                                gw_runtime::upstream::call(&ctx.http, &ureq).await
+                            }
+                        }
+                    }
+                    None => gw_runtime::upstream::call(&ctx.http, &ureq).await,
+                }
+            } else {
+                gw_runtime::upstream::call(&ctx.http, &ureq).await
+            };
+            let hedge_used = hedge_winner.is_some();
+            if let Some((alt, g2, alt_proxy)) = hedge_winner {
+                if let Some(a2) = g2.cfg.accounts.get(alt.acct_idx).cloned() {
+                    picked = alt;
+                    acct = a2;
+                    proxy = alt_proxy;
+                    g = g2;
+                }
+            }
+            if matches!(
+                &out,
+                gw_runtime::upstream::UpstreamOutcome::Fail {
+                    kind: ErrKind::Net,
+                    ..
+                }
+            ) && stream
+                && ttft_fallback_secs > 0
+                && !use_pseudo_stream
+            {
+                use_pseudo_stream = true;
+            }
+            let is_primary = snap
+                .group(&picked.gid)
+                .and_then(|g| g.cfg.tier.as_deref())
+                == Some("fast");
+
+            match out {
+                gw_runtime::upstream::UpstreamOutcome::Fail {
+                    kind,
+                    status,
+                    detail,
+                    ms,
+                    retry_after,
+                    raw,
+                } => {
+                    // §4.239：上游拒的是「这一份请求的字节数」时，先拟合重发，不惩罚账号。
+                    // 模型上下文窗口满（ErrKind::Model）不算字节上限，直接走原路径。
+                    if !matches!(kind, ErrKind::Model) {
+                        let sent = cap_sent_body.len();
+                        let err_body = raw.as_deref().unwrap_or(&[]);
+                        let refusal = bodycap::byte_cap_refusal(status, err_body, false);
+                        let page = !refusal && bodycap::page_over_size(status, err_body, sent);
+                        if refusal || page {
+                            let mut cap = bodycap::stated_cap(err_body, sent);
+                            if cap == 0 {
+                                cap = bodycap::cap_room(sent);
+                            }
+                            if page {
+                                // 页面只说「这个请求太大」，没给数字；若已经学到更小的
+                                // 上限，就按小的那个拟合。
+                                let known = ctx.body_caps.of(&picked.gid);
+                                if known > 0 && known < cap {
+                                    cap = known;
+                                }
+                            } else {
+                                cap = ctx.body_caps.learn(&picked.gid, cap);
+                            }
+                            if cap_refits < bodycap::REFIT_ROUNDS {
+                                let (fitted, left, ok) = bodycap::without_old_images(
+                                    shape,
+                                    &cap_sent_body,
+                                    bodycap::cap_room(cap),
+                                );
+                                if ok && left > 0 && fitted.len() < sent {
+                                    cap_refits += 1;
+                                    tracing::warn!(
+                                        gid = %picked.gid, status, sent, fitted = fitted.len(),
+                                        left, cap, page,
+                                        "上游按字节数拒绝了这个请求，剔除最老的历史图像后重发"
+                                    );
+                                    picker::release(&ctx.state, &picked.gid, &picked.acct_name);
+                                    cap_body = Some(Bytes::from(fitted));
+                                    continue;
+                                }
+                            }
+                            tracing::warn!(
+                                gid = %picked.gid, status, sent, cap, page, refits = cap_refits,
+                                "请求体拟合后仍超上限，改为 413 让客户端压缩"
+                            );
+                            picker::release(&ctx.state, &picked.gid, &picked.acct_name);
+                            return body_cap_error(
+                                status,
+                                &picked.gid,
+                                sent,
+                                cap,
+                                shape,
+                                &cap_sent_body,
+                                page,
+                            );
+                        }
+                    }
+                    last_kind = kind;
+                    // §4.244：压缩失败记一次（401/403 由模块内部跳过：那是登录问题，
+                    // 没花钱，换好凭据就该放行）。连续 3 次/5 分钟内就会拦住下一次。
+                    if !compact_key.is_empty() {
+                        ctx.compact_guard.failed(
+                            &compact_key,
+                            status,
+                            &detail,
+                            gw_runtime::state::now_millis(),
+                        );
+                    }
+                    // §4.243：这一跳是 429 且「要等很久」（> 300s）时，记下等待与这一跳
+                    // 的原始错误体，最终失败出口按「额度用完了」的措辞回，避免客户端
+                    // 照着 Retry-After 睡几个小时。非远 429 与其它错误一概不记
+                    // （同一请求里后一跳换了种错误时必须清掉，否则会改错响应体）。
+                    far = if matches!(kind, ErrKind::Rate) {
+                        farreset::far_wait(retry_after)
+                            .map(|w| (w, raw.as_deref().unwrap_or(&[]).to_vec()))
+                    } else {
+                        None
+                    };
+                    let note = match retry_after {
+                        Some(secs) => format!("{}#{}: {detail}（Retry-After {secs}s）", picked.gid, picked.acct_name),
+                        None => format!("{}#{}: {detail}", picked.gid, picked.acct_name),
+                    };
+                    tracing::warn!(
+                        gid = %picked.gid, acct = %picked.acct_name, status, kind = kind.as_str(),
+                        model = %picked.real_model, wire = wire.as_str(), retry_after,
+                        "上游尝试失败"
+                    );
+                    picker::report_fail(&ctx.state, &mut ctxp, &picked, kind);
+                    // 上游显式给了 Retry-After：以它为准延长冷却（上限 1 小时），
+                    // 避免按固定 RATE_COOL(15s) 提前再打一次，白烧配额与 CPU。
+                    if let Some(secs) = retry_after {
+                        if matches!(
+                            kind,
+                            ErrKind::Rate | ErrKind::NoBalance | ErrKind::Upstream | ErrKind::Net
+                        ) {
+                            let st = ctx.state.acct(&picked.gid, &picked.acct_name);
+                            let until =
+                                gw_runtime::state::now_millis() + secs.min(3600) * 1000;
+                            let cur = st.cool_until.load(Ordering::Relaxed);
+                            if until > cur {
+                                st.cool_until.store(until, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    ctx.hist.record(&picked.gid, &ctxp.model, false);
+                    ctx.hist.record_route(&ctxp.model, is_primary, false, ms);
+                    picker::release(&ctx.state, &picked.gid, &picked.acct_name);
+                    if kind == ErrKind::Net {
+                        if let Some(p) = proxy.as_deref() {
+                            ctx.pool.mark_bad(p);
+                        }
+                    }
+                    pushed_call = true;
+                    crate::callhist::push(ctx, gw_runtime::state::CallRecord {
+                        ts: gw_runtime::state::now_millis(),
+                        gid: picked.gid.clone(),
+                        model: ctxp.model.clone(),
+                        account: picked.acct_name.clone(),
+                        stream,
+                        ms,
+                        ok: false,
+                        note: detail,
+                        protocol: wire.as_str().into(),
+                        req_model: model.clone(),
+                        real_model: picked.real_model.clone(),
+                        status,
+                        ttft_ms: ms,
+                        client_key: client_key_label.clone(),
+                        proxy: gw_runtime::state::mask_proxy_label(proxy.as_deref()),
+                        attempt: (attempt + 1) as u8,
+                        err_kind: kind.as_str().into(),
+                        ..Default::default()
+                    });
+                    attempts.push(note);
+                }
+                gw_runtime::upstream::UpstreamOutcome::Json { body, status, ms, .. } => {
+                    // §4.244：摘要真的回来了，清掉这条对话的失败计数。
+                    ctx.compact_guard.done(&compact_key);
+                    picker::report_ok(&ctx.state, &ctxp, &picked, ms);
+                    ctx.hist.record(&picked.gid, &ctxp.model, true);
+                    ctx.hist.record_route(&ctxp.model, is_primary, true, ms);
+                    let mut parsed_opt = serde_json::from_slice::<Value>(&body).ok();
+                    // §4.279：DeepSeek / Moonshot / Mistral / Anthropic 名字报的缓存计数先按 OpenAI
+                    // 的名字说一遍，账本与客户端（只读 prompt_tokens_details.cached_tokens）才看得见。
+                    let mut usage_mended = false;
+                    if chat::may_mend_usage(&body) {
+                        if let Some(v) = parsed_opt.as_mut() {
+                            usage_mended = chat::openai_usage(v);
+                        }
+                    }
+                    let (pt, ct, cached_t) = if let Some(parsed) = parsed_opt.as_ref() {
+                        let pt = parsed.pointer("/usage/prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
+                        let ct = parsed.pointer("/usage/completion_tokens").and_then(Value::as_u64).unwrap_or(0);
+                        let cached = parsed
+                            .pointer("/usage/prompt_tokens_details/cached_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let tk = parsed
+                            .pointer("/usage/total_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or_else(|| pt.saturating_add(ct));
+                        ctx.hist.record_tokens(&picked.gid, &ctxp.model, tk);
+                        (pt, ct, cached)
+                    } else {
+                        (0, 0, 0)
+                    };
+                    let total_ms = t_req.elapsed().as_millis() as u64;
+                    let finish_reason = parsed_opt
+                        .as_ref()
+                        .and_then(|v| v.pointer("/choices/0/finish_reason").and_then(Value::as_str))
+                        .unwrap_or("");
+                    ctx.ledger.record(crate::ledger::UsageEntry {
+                        ts: 0,
+                        provider: picked.gid.clone(),
+                        account: picked.acct_name.clone(),
+                        model: ctxp.model.clone(),
+                        protocol: wire.as_str().into(),
+                        prompt_tokens: pt,
+                        completion_tokens: ct,
+                        cached_tokens: cached_t,
+                        ttft_ms: ms,
+                        total_ms,
+                        ok: true,
+                        cost_usd: 0.0,
+                        extra: Some(ledger_extra(
+                            &model,
+                            &picked.real_model,
+                            &client_key_label,
+                            proxy.as_deref(),
+                            attempt,
+                            "",
+                            stream,
+                            is_primary,
+                            status,
+                            hedge_used,
+                            finish_reason,
+                            purpose,
+                        )),
+                    });
                     picker::release(&ctx.state, &picked.gid, &picked.acct_name);
                     ctx.state.req_ok.fetch_add(1, Ordering::Relaxed);
                     ctx.state.bump_series(true);
@@ -1757,80 +2477,136 @@ pub async fn relay_any(
                         model: ctxp.model.clone(),
                         account: picked.acct_name.clone(),
                         stream,
-                        ms: cli_ms,
+                        ms: total_ms,
                         ok: true,
-                        note: "codearts-cli".into(),
+                        note: if stream {
+                            "pseudo-stream".into()
+                        } else if mask_map.is_some() {
+                            "masked".into()
+                        } else {
+                            String::new()
+                        },
                         protocol: wire.as_str().into(),
                         req_model: model.clone(),
                         real_model: picked.real_model.clone(),
-                        status: 200,
-                        ttft_ms: cli_ms,
+                        status,
+                        ttft_ms: ms,
+                        prompt_tokens: pt,
+                        completion_tokens: ct,
+                        cached_tokens: cached_t,
                         client_key: client_key_label.clone(),
-                        proxy: "cli".into(),
+                        proxy: gw_runtime::state::mask_proxy_label(proxy.as_deref()),
                         attempt: (attempt + 1) as u8,
                         ..Default::default()
                     });
-                    ctx.ledger.record(crate::ledger::UsageEntry {
-                        ts: 0,
-                        provider: picked.gid.clone(),
-                        account: picked.acct_name.clone(),
-                        model: ctxp.model.clone(),
-                        protocol: wire.as_str().into(),
-                        prompt_tokens: 0,
-                        completion_tokens: 0,
-                        cached_tokens: 0,
-                        ttft_ms: cli_ms,
-                        total_ms: cli_ms,
-                        ok: true,
-                        cost_usd: 0.0,
-                        extra: Some(ledger_extra(
-                            &model,
-                            &picked.real_model,
-                            &client_key_label,
-                            Some("cli"),
-                            attempt,
-                            "",
-                            stream,
-                            false,
-                            200,
-                            false,
-                            "",
-                            purpose,
-                        )),
-                    });
+
+                    let mut normalized_opt = parsed_opt;
+                    // §4.289：要求了结构化输出的请求，回复若整段被代码围栏包住，去掉围栏再交给
+                    // 出口编码（移植 magpie `format_fence.go` 的 `unfencedResult`）。没有围栏时
+                    // 不写一个字节，下面的快通道照旧原样透传。
+                    let mut reply_unfenced = false;
+                    if wants_json {
+                        if let Some(v) = normalized_opt.as_mut() {
+                            reply_unfenced = unfence_reply_when_asked(v, wants_json);
+                        }
+                    }
+                    // §4.294：上游偶尔回一个没有 id 的工具调用（OpenCode Zen 的免费 DeepSeek），
+                    // 客户端把那一轮记成 id:""，下一轮发给严格上游（WorkBuddy AI 等）就整轮拒、
+                    // 此后每轮都拒；也有 function.name 为空的调用。移植 magpie `chat_call_ids.go`
+                    // 的 `wholeCallIDs` + `wholeNameless`：无名调用整项丢掉，剩下无 id 的补一个
+                    // 确定性 id（与请求侧 §4.247 `call_ids` 同一套 placed_call_id）。放在下面
+                    // 的 rescue 之前：丢掉无名调用后 tool_calls 被删干净时，rescue 才有机会从
+                    // 正文里把调用救回来。没有这类调用的回复一个字节不动。
+                    let mut reply_calls_fixed = false;
+                    if let Some(v) = normalized_opt.as_mut() {
+                        reply_calls_fixed = chat::whole_calls_repaired(v);
+                    }
+                    let mut rescued_antml = false;
+                    if let Some(ref mut chat_val) = normalized_opt {
+                        rescued_antml = crate::routing_policy::rescue_antml_text_tool_calls(chat_val);
+                    }
+                    let mut bun_modified = false;
+                    if ctx.bun_host.is_enabled() {
+                        if let Some(chat_val) = normalized_opt.take() {
+                            let host = ctx.bun_host.clone();
+                            let resp_val = chat_val.clone();
+                            let next_val = tokio::task::spawn_blocking(move || host.invoke_hook("onResponse", &resp_val))
+                                .await
+                                .unwrap_or(chat_val);
+                            normalized_opt = Some(next_val);
+                            bun_modified = true;
+                        }
+                    }
+                    // §4.431 喜鹊中间件 onResponse：在重新编码回原协议与脱敏还原之前执行，
+                    // 插件改动过的 Chat 形状回复必须走重新编码路径（回写 bun_modified）。
+                    if let Some(sess) = mw_session.as_deref() {
+                        if ctx.plugin_market.has_enabled() {
+                            if let Some(chat_val) = normalized_opt.take() {
+                                let market = ctx.plugin_market.clone();
+                                let sess_owned = sess.to_string();
+                                let resp_val = chat_val.clone();
+                                let status_u16 = status;
+                                let next_opt = tokio::task::spawn_blocking(move || {
+                                    market.on_response(&sess_owned, "chat", status_u16, &resp_val)
+                                })
+                                .await
+                                .ok()
+                                .flatten();
+                                match next_opt {
+                                    Some(next_val) if next_val != chat_val => {
+                                        normalized_opt = Some(next_val);
+                                        bun_modified = true;
+                                    }
+                                    _ => normalized_opt = Some(chat_val),
+                                }
+                            }
+                        }
+                        ctx.plugin_market.end_session(sess);
+                    }
+
                     if stream {
-                        let out_txt = chat_json
+                        let chat_val = normalized_opt.unwrap_or_else(|| json!({}));
+                        let out_txt = chat_val
                             .pointer("/choices/0/message/content")
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_string();
+                        let tcs = chat_val.pointer("/choices/0/message/tool_calls").cloned();
+                        let mut delta1 = Map::new();
+                        delta1.insert("role".into(), json!("assistant"));
+                        if !out_txt.is_empty() {
+                            delta1.insert("content".into(), json!(out_txt));
+                        }
+                        if let Some(Value::Array(arr)) = tcs {
+                            if !arr.is_empty() {
+                                delta1.insert("tool_calls".into(), Value::Array(arr));
+                            }
+                        }
+                        let fr = chat_val
+                            .pointer("/choices/0/finish_reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("stop");
                         let ch1 = json!({
-                            "id": chat_json["id"],
+                            "id": chat_val.get("id").cloned().unwrap_or_else(|| json!("chatcmpl-ps")),
                             "object": "chat.completion.chunk",
                             "model": &model,
-                            "choices": [{"index": 0, "delta": {"role": "assistant", "content": out_txt}, "finish_reason": Value::Null}]
+                            "choices": [{"index": 0, "delta": Value::Object(delta1), "finish_reason": Value::Null}]
                         });
                         let ch2 = json!({
-                            "id": chat_json["id"],
+                            "id": chat_val.get("id").cloned().unwrap_or_else(|| json!("chatcmpl-ps")),
                             "object": "chat.completion.chunk",
                             "model": &model,
-                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                            "usage": chat_json["usage"]
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": fr}],
+                            "usage": chat_val.get("usage").cloned().unwrap_or(Value::Null)
                         });
-                        let bytes = if let Some((mut enc, _)) = make_encoder(wire, &model, None) {
+                        let bytes = if let Some((mut enc, rem_mask)) = make_encoder(wire, &model, mask_map.take()) {
+                            let d1 = rem_mask.as_ref().map(|m| m.unmask_str(&ch1.to_string())).unwrap_or_else(|| ch1.to_string());
+                            let d2 = rem_mask.as_ref().map(|m| m.unmask_str(&ch2.to_string())).unwrap_or_else(|| ch2.to_string());
                             let mut buf = Vec::new();
-                            for b in enc.on_event(SseEvent { event: String::new(), data: ch1.to_string() }) {
-                                buf.extend_from_slice(&b);
-                            }
-                            for b in enc.on_event(SseEvent { event: String::new(), data: ch2.to_string() }) {
-                                buf.extend_from_slice(&b);
-                            }
-                            for b in enc.on_event(SseEvent { event: String::new(), data: "[DONE]".into() }) {
-                                buf.extend_from_slice(&b);
-                            }
-                            for b in enc.finish() {
-                                buf.extend_from_slice(&b);
-                            }
+                            for b in enc.on_event(SseEvent { event: String::new(), data: d1 }) { buf.extend_from_slice(&b); }
+                            for b in enc.on_event(SseEvent { event: String::new(), data: d2 }) { buf.extend_from_slice(&b); }
+                            for b in enc.on_event(SseEvent { event: String::new(), data: "[DONE]".into() }) { buf.extend_from_slice(&b); }
+                            for b in enc.finish() { buf.extend_from_slice(&b); }
                             buf
                         } else {
                             let mut buf = Vec::new();
@@ -1845,836 +2621,355 @@ pub async fn relay_any(
                             .header("cache-control", "no-cache")
                             .header("x-gateway-group", &picked.gid)
                             .header("x-gateway-account", &picked.acct_name)
+                            .header("x-gateway-pseudo-stream", "1")
                             .body(Body::from(bytes))
                             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
                     }
-                    let encoded = encode_nonstream_response(wire, &chat_json, &model);
+
+                    let final_bytes = if wire == Wire::Chat
+                        && mask_map.is_none()
+                        && !rescued_antml
+                        && !bun_modified
+                        && !usage_mended
+                        && !reply_unfenced
+                        && !reply_calls_fixed
+                    {
+                        body
+                    } else if let Some(mut chat_val) = normalized_opt {
+                        if let Some(m) = mask_map.as_ref() {
+                            m.unmask_value(&mut chat_val);
+                        }
+                        let encoded = encode_nonstream_response(wire, &chat_val, &model);
+                        Bytes::from(encoded.to_string())
+                    } else {
+                        body
+                    };
+
                     return Response::builder()
-                        .status(StatusCode::OK)
+                        .status(status)
                         .header("content-type", "application/json")
                         .header("x-gateway-group", &picked.gid)
                         .header("x-gateway-account", &picked.acct_name)
-                        .body(Body::from(encoded.to_string()))
+                        .body(Body::from(final_bytes))
                         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
                 }
-                Err(err) => {
-                    let cli_ms = t_req.elapsed().as_millis() as u64;
-                    picker::report_fail(&ctx.state, &mut ctxp, &picked, ErrKind::Upstream);
-                    picker::release(&ctx.state, &picked.gid, &picked.acct_name);
-                    pushed_call = true;
+                gw_runtime::upstream::UpstreamOutcome::Stream { head, rest, ms, .. } => {
+                    // §4.244：流式摘要同样算成功，清掉失败计数。
+                    ctx.compact_guard.done(&compact_key);
+                    picker::report_ok(&ctx.state, &ctxp, &picked, ms);
+                    ctx.hist.record(&picked.gid, &ctxp.model, true);
+                    ctx.hist.record_route(&ctxp.model, is_primary, true, ms);
+                    ctx.hist.record_tokens(&picked.gid, &ctxp.model, 0);
+                    ctx.ledger.record(crate::ledger::UsageEntry {
+                        ts: 0,
+                        provider: picked.gid.clone(),
+                        account: picked.acct_name.clone(),
+                        model: ctxp.model.clone(),
+                        protocol: wire.as_str().into(),
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        cached_tokens: 0,
+                        ttft_ms: ms,
+                        total_ms: ms,
+                        ok: true,
+                        cost_usd: 0.0,
+                        extra: Some(ledger_extra(
+                            &model,
+                            &picked.real_model,
+                            &client_key_label,
+                            proxy.as_deref(),
+                            attempt,
+                            "",
+                            true,
+                            is_primary,
+                            200,
+                            hedge_used,
+                            "",
+                            purpose,
+                        )),
+                    });
+                    ctx.state.req_ok.fetch_add(1, Ordering::Relaxed);
+                    ctx.state.bump_series(true);
                     crate::callhist::push(ctx, gw_runtime::state::CallRecord {
                         ts: gw_runtime::state::now_millis(),
                         gid: picked.gid.clone(),
                         model: ctxp.model.clone(),
                         account: picked.acct_name.clone(),
-                        stream,
-                        ms: cli_ms,
-                        ok: false,
-                        note: err.chars().take(120).collect(),
+                        stream: true,
+                        ms,
+                        ok: true,
+                        note: if mask_map.is_some() { "masked".into() } else { String::new() },
                         protocol: wire.as_str().into(),
                         req_model: model.clone(),
                         real_model: picked.real_model.clone(),
-                        status: 502,
-                        ttft_ms: cli_ms,
+                        status: 200,
+                        ttft_ms: ms,
                         client_key: client_key_label.clone(),
-                        proxy: "cli".into(),
+                        proxy: gw_runtime::state::mask_proxy_label(proxy.as_deref()),
                         attempt: (attempt + 1) as u8,
-                        err_kind: "upstream".into(),
                         ..Default::default()
                     });
-                    attempts.push(format!("codearts-cli: {err}"));
-                    continue;
-                }
-            }
-        }
 
-        let mut acct = match g.cfg.accounts.get(picked.acct_idx) {
-            Some(a) => a.clone(),
-            None => {
-                picker::release(&ctx.state, &picked.gid, &picked.acct_name);
-                continue;
-            }
-        };
-
-        let body_bytes = match cap_body.take() {
-            Some(b) => b,
-            None => {
-                let mut body_obj: Map<String, Value> = obj.clone();
-                body_obj.insert("model".into(), Value::String(picked.real_model.clone()));
-                for (k, v) in g.cfg.extra_body_for(&picked.real_model) {
-                    body_obj.insert(k, v);
-                }
-                match serde_json::to_vec(&Value::Object(body_obj)) {
-                    Ok(b) => Bytes::from(b),
-                    Err(e) => {
-                        picker::release(&ctx.state, &picked.gid, &picked.acct_name);
-                        return wire_error(
-                            wire,
-                            StatusCode::BAD_REQUEST,
-                            "invalid_request_error",
-                            format!("请求体无法重新序列化：{e}"),
-                        );
-                    }
-                }
-            }
-        };
-        let body_bytes = within_cap(ctx, &picked.gid, shape, body_bytes, compact);
-        // 拒绝后要拿同一份字节重新拟合，`Bytes` 克隆是引用计数，不复制正文。
-        let cap_sent_body = body_bytes.clone();
-
-        let mut proxy = if acct.direct.unwrap_or(false) || g.cfg.use_proxy == Some(false) {
-            None
-        } else if g.cfg.use_proxy.unwrap_or(true) {
-            ctx.pool.bind_for(&format!("{}:{}", picked.gid, picked.acct_name), None)
-        } else {
-            None
-        };
-
-        let upstream_stream = stream && !use_pseudo_stream;
-        let timeout = g.cfg.fallback_timeout.unwrap_or(if upstream_stream { 120 } else { 150 });
-        // ---- 首字竞速对冲（P3）：仅首个尝试、纯流式、小包、且能拿到换号备选时生效 ----
-        let hedge_max_bytes = rp.as_ref().map(|p| p.hedge_max_bytes).unwrap_or(0);
-        let hedge_delay_ms = rp
-            .as_ref()
-            .map(|p| p.hedge_delay_ms)
-            .unwrap_or(800)
-            .max(50);
-        let hedge_plan = attempt == 0
-            && upstream_stream
-            && !g.cfg.extra.get("pace_acct").and_then(Value::as_bool).unwrap_or(false)
-            && !g.cfg.extra.get("pool_shared").and_then(Value::as_bool).unwrap_or(false)
-            && hedge_eligible(hedge_max_bytes, body_bytes.len());
-        let body_for_alt = hedge_plan.then(|| body_bytes.clone());
-        let mut hedge_winner: Option<(
-            gw_runtime::picker::Pick,
-            Arc<gw_runtime::registry::GroupView>,
-            Option<String>,
-        )> = None;
-
-        let mut ureq = gw_runtime::upstream::UpstreamRequest::new(
-            &g.chat_url,
-            &acct.key,
-            body_bytes,
-            upstream_stream,
-        );
-        ureq.proxy = proxy.clone();
-        ureq.browser_headers = g
-            .cfg
-            .browser_headers
-            .as_ref()
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        ureq.sdk_version = gw_core::fingerprint::account_profile(&g.cfg.accounts, &picked.acct_name);
-        ureq.first_byte_timeout = Duration::from_secs(if upstream_stream {
-            if ttft_fallback_secs > 0 { ttft_fallback_secs.min(20) } else { 20 }
-        } else {
-            timeout
-        });
-        ureq.total_timeout = Duration::from_secs(timeout);
-
-        let out = if let Some(body_alt) = body_for_alt {
-            // 借 ctxp 临时选出另一路的号（换站/换账号），选完立刻还原排除集
-            let saved_tried = std::mem::take(&mut ctxp.tried);
-            let saved_restrict = ctxp.restrict_gid.clone();
-            if node_order.len() > 1 {
-                ctxp.restrict_gid = node_order.get((attempt + 1) % node_order.len()).cloned();
-            }
-            let mut alt = picker::pick(&snap, &ctx.state, &mut ctxp).ok().flatten();
-            ctxp.tried = saved_tried;
-            ctxp.restrict_gid = saved_restrict;
-            if let Some(a) = alt.as_ref() {
-                if a.gid == picked.gid && a.acct_idx == picked.acct_idx {
-                    picker::release(&ctx.state, &a.gid, &a.acct_name);
-                    alt = None;
-                }
-            }
-            match alt {
-                Some(alt) => {
-                    let alt_g = snap.group(&alt.gid).cloned();
-                    let alt_acct = alt_g
-                        .as_ref()
-                        .and_then(|g2| g2.cfg.accounts.get(alt.acct_idx))
-                        .cloned();
-                    match (alt_g, alt_acct) {
-                        (Some(g2), Some(a2)) => {
-                            let alt_proxy =
-                                if a2.direct.unwrap_or(false) || g2.cfg.use_proxy == Some(false) {
-                                    None
-                                } else if g2.cfg.use_proxy.unwrap_or(true) {
-                                    ctx.pool
-                                        .bind_for(&format!("{}:{}", alt.gid, alt.acct_name), None)
-                                } else {
-                                    None
-                                };
-                            let mut u2 = gw_runtime::upstream::UpstreamRequest::new(
-                                &g2.chat_url,
-                                &a2.key,
-                                body_alt,
-                                upstream_stream,
-                            );
-                            u2.proxy = alt_proxy.clone();
-                            u2.browser_headers = g2
-                                .cfg
-                                .browser_headers
-                                .as_ref()
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false);
-                            u2.sdk_version = gw_core::fingerprint::account_profile(
-                                &g2.cfg.accounts,
-                                &alt.acct_name,
-                            );
-                            u2.first_byte_timeout = ureq.first_byte_timeout;
-                            u2.total_timeout = ureq.total_timeout;
-
-                            let main_fut = gw_runtime::upstream::call(&ctx.http, &ureq);
-                            let alt_fut = async move {
-                                tokio::time::sleep(Duration::from_millis(hedge_delay_ms)).await;
-                                gw_runtime::upstream::call(&ctx.http, &u2).await
-                            };
-                            tokio::pin!(main_fut);
-                            tokio::pin!(alt_fut);
-                            let (main_won, o) = tokio::select! {
-                                o = &mut main_fut => (true, o),
-                                o = &mut alt_fut => (false, o),
-                            };
-                            drop(main_fut);
-                            drop(alt_fut);
-                            if main_won {
-                                picker::release(&ctx.state, &alt.gid, &alt.acct_name);
-                            } else {
-                                picker::release(&ctx.state, &picked.gid, &picked.acct_name);
-                                tracing::info!(
-                                    gid = %alt.gid, acct = %alt.acct_name, model = %alt.real_model,
-                                    "首字竞速对冲：备选号胜出"
-                                );
-                                hedge_winner = Some((alt, g2.clone(), alt_proxy));
-                            }
-                            o
-                        }
-                        _ => {
-                            picker::release(&ctx.state, &alt.gid, &alt.acct_name);
-                            gw_runtime::upstream::call(&ctx.http, &ureq).await
-                        }
-                    }
-                }
-                None => gw_runtime::upstream::call(&ctx.http, &ureq).await,
-            }
-        } else {
-            gw_runtime::upstream::call(&ctx.http, &ureq).await
-        };
-        let hedge_used = hedge_winner.is_some();
-        if let Some((alt, g2, alt_proxy)) = hedge_winner {
-            if let Some(a2) = g2.cfg.accounts.get(alt.acct_idx).cloned() {
-                picked = alt;
-                acct = a2;
-                proxy = alt_proxy;
-                g = g2;
-            }
-        }
-        if matches!(
-            &out,
-            gw_runtime::upstream::UpstreamOutcome::Fail {
-                kind: ErrKind::Net,
-                ..
-            }
-        ) && stream
-            && ttft_fallback_secs > 0
-            && !use_pseudo_stream
-        {
-            use_pseudo_stream = true;
-        }
-        let is_primary = snap
-            .group(&picked.gid)
-            .and_then(|g| g.cfg.tier.as_deref())
-            == Some("fast");
-
-        match out {
-            gw_runtime::upstream::UpstreamOutcome::Fail {
-                kind,
-                status,
-                detail,
-                ms,
-                retry_after,
-                raw,
-            } => {
-                // §4.239：上游拒的是「这一份请求的字节数」时，先拟合重发，不惩罚账号。
-                // 模型上下文窗口满（ErrKind::Model）不算字节上限，直接走原路径。
-                if !matches!(kind, ErrKind::Model) {
-                    let sent = cap_sent_body.len();
-                    let err_body = raw.as_deref().unwrap_or(&[]);
-                    let refusal = bodycap::byte_cap_refusal(status, err_body, false);
-                    let page = !refusal && bodycap::page_over_size(status, err_body, sent);
-                    if refusal || page {
-                        let mut cap = bodycap::stated_cap(err_body, sent);
-                        if cap == 0 {
-                            cap = bodycap::cap_room(sent);
-                        }
-                        if page {
-                            // 页面只说「这个请求太大」，没给数字；若已经学到更小的
-                            // 上限，就按小的那个拟合。
-                            let known = ctx.body_caps.of(&picked.gid);
-                            if known > 0 && known < cap {
-                                cap = known;
-                            }
-                        } else {
-                            cap = ctx.body_caps.learn(&picked.gid, cap);
-                        }
-                        if cap_refits < bodycap::REFIT_ROUNDS {
-                            let (fitted, left, ok) = bodycap::without_old_images(
-                                shape,
-                                &cap_sent_body,
-                                bodycap::cap_room(cap),
-                            );
-                            if ok && left > 0 && fitted.len() < sent {
-                                cap_refits += 1;
-                                tracing::warn!(
-                                    gid = %picked.gid, status, sent, fitted = fitted.len(),
-                                    left, cap, page,
-                                    "上游按字节数拒绝了这个请求，剔除最老的历史图像后重发"
-                                );
-                                picker::release(&ctx.state, &picked.gid, &picked.acct_name);
-                                cap_body = Some(Bytes::from(fitted));
-                                continue;
-                            }
-                        }
-                        tracing::warn!(
-                            gid = %picked.gid, status, sent, cap, page, refits = cap_refits,
-                            "请求体拟合后仍超上限，改为 413 让客户端压缩"
-                        );
-                        picker::release(&ctx.state, &picked.gid, &picked.acct_name);
-                        return body_cap_error(
-                            status,
-                            &picked.gid,
-                            sent,
-                            cap,
-                            shape,
-                            &cap_sent_body,
-                            page,
-                        );
-                    }
-                }
-                last_kind = kind;
-                // §4.244：压缩失败记一次（401/403 由模块内部跳过：那是登录问题，
-                // 没花钱，换好凭据就该放行）。连续 3 次/5 分钟内就会拦住下一次。
-                if !compact_key.is_empty() {
-                    ctx.compact_guard.failed(
-                        &compact_key,
-                        status,
-                        &detail,
-                        gw_runtime::state::now_millis(),
-                    );
-                }
-                // §4.243：这一跳是 429 且「要等很久」（> 300s）时，记下等待与这一跳
-                // 的原始错误体，最终失败出口按「额度用完了」的措辞回，避免客户端
-                // 照着 Retry-After 睡几个小时。非远 429 与其它错误一概不记
-                // （同一请求里后一跳换了种错误时必须清掉，否则会改错响应体）。
-                far = if matches!(kind, ErrKind::Rate) {
-                    farreset::far_wait(retry_after)
-                        .map(|w| (w, raw.as_deref().unwrap_or(&[]).to_vec()))
-                } else {
-                    None
-                };
-                let note = match retry_after {
-                    Some(secs) => format!("{}#{}: {detail}（Retry-After {secs}s）", picked.gid, picked.acct_name),
-                    None => format!("{}#{}: {detail}", picked.gid, picked.acct_name),
-                };
-                tracing::warn!(
-                    gid = %picked.gid, acct = %picked.acct_name, status, kind = kind.as_str(),
-                    model = %picked.real_model, wire = wire.as_str(), retry_after,
-                    "上游尝试失败"
-                );
-                picker::report_fail(&ctx.state, &mut ctxp, &picked, kind);
-                // 上游显式给了 Retry-After：以它为准延长冷却（上限 1 小时），
-                // 避免按固定 RATE_COOL(15s) 提前再打一次，白烧配额与 CPU。
-                if let Some(secs) = retry_after {
-                    if matches!(
-                        kind,
-                        ErrKind::Rate | ErrKind::NoBalance | ErrKind::Upstream | ErrKind::Net
-                    ) {
-                        let st = ctx.state.acct(&picked.gid, &picked.acct_name);
-                        let until =
-                            gw_runtime::state::now_millis() + secs.min(3600) * 1000;
-                        let cur = st.cool_until.load(Ordering::Relaxed);
-                        if until > cur {
-                            st.cool_until.store(until, Ordering::Relaxed);
-                        }
-                    }
-                }
-                ctx.hist.record(&picked.gid, &ctxp.model, false);
-                ctx.hist.record_route(&ctxp.model, is_primary, false, ms);
-                picker::release(&ctx.state, &picked.gid, &picked.acct_name);
-                if kind == ErrKind::Net {
-                    if let Some(p) = proxy.as_deref() {
-                        ctx.pool.mark_bad(p);
-                    }
-                }
-                pushed_call = true;
-                crate::callhist::push(ctx, gw_runtime::state::CallRecord {
-                    ts: gw_runtime::state::now_millis(),
-                    gid: picked.gid.clone(),
-                    model: ctxp.model.clone(),
-                    account: picked.acct_name.clone(),
-                    stream,
-                    ms,
-                    ok: false,
-                    note: detail,
-                    protocol: wire.as_str().into(),
-                    req_model: model.clone(),
-                    real_model: picked.real_model.clone(),
-                    status,
-                    ttft_ms: ms,
-                    client_key: client_key_label.clone(),
-                    proxy: gw_runtime::state::mask_proxy_label(proxy.as_deref()),
-                    attempt: (attempt + 1) as u8,
-                    err_kind: kind.as_str().into(),
-                    ..Default::default()
-                });
-                attempts.push(note);
-            }
-            gw_runtime::upstream::UpstreamOutcome::Json { body, status, ms, .. } => {
-                // §4.244：摘要真的回来了，清掉这条对话的失败计数。
-                ctx.compact_guard.done(&compact_key);
-                picker::report_ok(&ctx.state, &ctxp, &picked, ms);
-                ctx.hist.record(&picked.gid, &ctxp.model, true);
-                ctx.hist.record_route(&ctxp.model, is_primary, true, ms);
-                let mut parsed_opt = serde_json::from_slice::<Value>(&body).ok();
-                // §4.279：DeepSeek / Moonshot / Mistral / Anthropic 名字报的缓存计数先按 OpenAI
-                // 的名字说一遍，账本与客户端（只读 prompt_tokens_details.cached_tokens）才看得见。
-                let mut usage_mended = false;
-                if chat::may_mend_usage(&body) {
-                    if let Some(v) = parsed_opt.as_mut() {
-                        usage_mended = chat::openai_usage(v);
-                    }
-                }
-                let (pt, ct, cached_t) = if let Some(parsed) = parsed_opt.as_ref() {
-                    let pt = parsed.pointer("/usage/prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
-                    let ct = parsed.pointer("/usage/completion_tokens").and_then(Value::as_u64).unwrap_or(0);
-                    let cached = parsed
-                        .pointer("/usage/prompt_tokens_details/cached_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    let tk = parsed
-                        .pointer("/usage/total_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or_else(|| pt.saturating_add(ct));
-                    ctx.hist.record_tokens(&picked.gid, &ctxp.model, tk);
-                    (pt, ct, cached)
-                } else {
-                    (0, 0, 0)
-                };
-                let total_ms = t_req.elapsed().as_millis() as u64;
-                let finish_reason = parsed_opt
-                    .as_ref()
-                    .and_then(|v| v.pointer("/choices/0/finish_reason").and_then(Value::as_str))
-                    .unwrap_or("");
-                ctx.ledger.record(crate::ledger::UsageEntry {
-                    ts: 0,
-                    provider: picked.gid.clone(),
-                    account: picked.acct_name.clone(),
-                    model: ctxp.model.clone(),
-                    protocol: wire.as_str().into(),
-                    prompt_tokens: pt,
-                    completion_tokens: ct,
-                    cached_tokens: cached_t,
-                    ttft_ms: ms,
-                    total_ms,
-                    ok: true,
-                    cost_usd: 0.0,
-                    extra: Some(ledger_extra(
-                        &model,
-                        &picked.real_model,
-                        &client_key_label,
-                        proxy.as_deref(),
-                        attempt,
-                        "",
-                        stream,
-                        is_primary,
-                        status,
-                        hedge_used,
-                        finish_reason,
-                        purpose,
-                    )),
-                });
-                picker::release(&ctx.state, &picked.gid, &picked.acct_name);
-                ctx.state.req_ok.fetch_add(1, Ordering::Relaxed);
-                ctx.state.bump_series(true);
-                crate::callhist::push(ctx, gw_runtime::state::CallRecord {
-                    ts: gw_runtime::state::now_millis(),
-                    gid: picked.gid.clone(),
-                    model: ctxp.model.clone(),
-                    account: picked.acct_name.clone(),
-                    stream,
-                    ms: total_ms,
-                    ok: true,
-                    note: if stream {
-                        "pseudo-stream".into()
-                    } else if mask_map.is_some() {
-                        "masked".into()
-                    } else {
-                        String::new()
-                    },
-                    protocol: wire.as_str().into(),
-                    req_model: model.clone(),
-                    real_model: picked.real_model.clone(),
-                    status,
-                    ttft_ms: ms,
-                    prompt_tokens: pt,
-                    completion_tokens: ct,
-                    cached_tokens: cached_t,
-                    client_key: client_key_label.clone(),
-                    proxy: gw_runtime::state::mask_proxy_label(proxy.as_deref()),
-                    attempt: (attempt + 1) as u8,
-                    ..Default::default()
-                });
-
-                let mut normalized_opt = parsed_opt;
-                // §4.289：要求了结构化输出的请求，回复若整段被代码围栏包住，去掉围栏再交给
-                // 出口编码（移植 magpie `format_fence.go` 的 `unfencedResult`）。没有围栏时
-                // 不写一个字节，下面的快通道照旧原样透传。
-                let mut reply_unfenced = false;
-                if wants_json {
-                    if let Some(v) = normalized_opt.as_mut() {
-                        reply_unfenced = unfence_reply_when_asked(v, wants_json);
-                    }
-                }
-                // §4.294：上游偶尔回一个没有 id 的工具调用（OpenCode Zen 的免费 DeepSeek），
-                // 客户端把那一轮记成 id:""，下一轮发给严格上游（WorkBuddy AI 等）就整轮拒、
-                // 此后每轮都拒；也有 function.name 为空的调用。移植 magpie `chat_call_ids.go`
-                // 的 `wholeCallIDs` + `wholeNameless`：无名调用整项丢掉，剩下无 id 的补一个
-                // 确定性 id（与请求侧 §4.247 `call_ids` 同一套 placed_call_id）。放在下面
-                // 的 rescue 之前：丢掉无名调用后 tool_calls 被删干净时，rescue 才有机会从
-                // 正文里把调用救回来。没有这类调用的回复一个字节不动。
-                let mut reply_calls_fixed = false;
-                if let Some(v) = normalized_opt.as_mut() {
-                    reply_calls_fixed = chat::whole_calls_repaired(v);
-                }
-                let mut rescued_antml = false;
-                if let Some(ref mut chat_val) = normalized_opt {
-                    rescued_antml = crate::routing_policy::rescue_antml_text_tool_calls(chat_val);
-                }
-                let mut bun_modified = false;
-                if ctx.bun_host.is_enabled() {
-                    if let Some(chat_val) = normalized_opt.take() {
-                        let host = ctx.bun_host.clone();
-                        let resp_val = chat_val.clone();
-                        let next_val = tokio::task::spawn_blocking(move || host.invoke_hook("onResponse", &resp_val))
-                            .await
-                            .unwrap_or(chat_val);
-                        normalized_opt = Some(next_val);
-                        bun_modified = true;
-                    }
-                }
-                // §4.431 喜鹊中间件 onResponse：在重新编码回原协议与脱敏还原之前执行，
-                // 插件改动过的 Chat 形状回复必须走重新编码路径（回写 bun_modified）。
-                if let Some(sess) = mw_session.as_deref() {
-                    if ctx.plugin_market.has_enabled() {
-                        if let Some(chat_val) = normalized_opt.take() {
-                            let market = ctx.plugin_market.clone();
-                            let sess_owned = sess.to_string();
-                            let resp_val = chat_val.clone();
-                            let status_u16 = status;
-                            let next_opt = tokio::task::spawn_blocking(move || {
-                                market.on_response(&sess_owned, "chat", status_u16, &resp_val)
-                            })
-                            .await
-                            .ok()
-                            .flatten();
-                            match next_opt {
-                                Some(next_val) if next_val != chat_val => {
-                                    normalized_opt = Some(next_val);
-                                    bun_modified = true;
-                                }
-                                _ => normalized_opt = Some(chat_val),
-                            }
-                        }
-                    }
-                    ctx.plugin_market.end_session(sess);
-                }
-
-                if stream {
-                    let chat_val = normalized_opt.unwrap_or_else(|| json!({}));
-                    let out_txt = chat_val
-                        .pointer("/choices/0/message/content")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let tcs = chat_val.pointer("/choices/0/message/tool_calls").cloned();
-                    let mut delta1 = Map::new();
-                    delta1.insert("role".into(), json!("assistant"));
-                    if !out_txt.is_empty() {
-                        delta1.insert("content".into(), json!(out_txt));
-                    }
-                    if let Some(Value::Array(arr)) = tcs {
-                        if !arr.is_empty() {
-                            delta1.insert("tool_calls".into(), Value::Array(arr));
-                        }
-                    }
-                    let fr = chat_val
-                        .pointer("/choices/0/finish_reason")
-                        .and_then(Value::as_str)
-                        .unwrap_or("stop");
-                    let ch1 = json!({
-                        "id": chat_val.get("id").cloned().unwrap_or_else(|| json!("chatcmpl-ps")),
-                        "object": "chat.completion.chunk",
-                        "model": &model,
-                        "choices": [{"index": 0, "delta": Value::Object(delta1), "finish_reason": Value::Null}]
-                    });
-                    let ch2 = json!({
-                        "id": chat_val.get("id").cloned().unwrap_or_else(|| json!("chatcmpl-ps")),
-                        "object": "chat.completion.chunk",
-                        "model": &model,
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": fr}],
-                        "usage": chat_val.get("usage").cloned().unwrap_or(Value::Null)
-                    });
-                    let bytes = if let Some((mut enc, rem_mask)) = make_encoder(wire, &model, mask_map.take()) {
-                        let d1 = rem_mask.as_ref().map(|m| m.unmask_str(&ch1.to_string())).unwrap_or_else(|| ch1.to_string());
-                        let d2 = rem_mask.as_ref().map(|m| m.unmask_str(&ch2.to_string())).unwrap_or_else(|| ch2.to_string());
-                        let mut buf = Vec::new();
-                        for b in enc.on_event(SseEvent { event: String::new(), data: d1 }) { buf.extend_from_slice(&b); }
-                        for b in enc.on_event(SseEvent { event: String::new(), data: d2 }) { buf.extend_from_slice(&b); }
-                        for b in enc.on_event(SseEvent { event: String::new(), data: "[DONE]".into() }) { buf.extend_from_slice(&b); }
-                        for b in enc.finish() { buf.extend_from_slice(&b); }
-                        buf
-                    } else {
-                        let mut buf = Vec::new();
-                        buf.extend_from_slice(&frame(None, &ch1.to_string()));
-                        buf.extend_from_slice(&frame(None, &ch2.to_string()));
-                        buf.extend_from_slice(&frame(None, "[DONE]"));
-                        buf
+                    let guard = InflightDropGuard {
+                        state: ctx.state.clone(),
+                        gid: picked.gid.clone(),
+                        acct: picked.acct_name.clone(),
                     };
+                    // §4.431 喜鹊中间件 onEvent：Chat 上游 SSE 事件先逐条交给插件（可改写/丢弃），
+                    // 再交给原有编码器或原样透传；没启用插件时完全不进入这条路径。
+                    let mw_stream_session = mw_session
+                        .clone()
+                        .filter(|_| ctx.plugin_market.has_enabled());
+                    let (stream_head, stream_rest) = if let Some(sess) = mw_stream_session {
+                        let transformed = wrap_mw_sse_stream(
+                            head,
+                            rest,
+                            ctx.plugin_market.clone(),
+                            sess,
+                        );
+                        (Bytes::new(), transformed)
+                    } else {
+                        (head, rest)
+                    };
+                    let body_stream: Body = if let Some((enc, rem_mask)) =
+                        make_encoder(wire, &model, mask_map.take())
+                    {
+                        Body::from_stream(wrap_encoded_stream(
+                            stream_head,
+                            stream_rest,
+                            enc,
+                            rem_mask,
+                            guard,
+                        ))
+                    } else {
+                        // Wire::Chat + 无脱敏：保持原始零拷贝透传 + Drop 守卫
+                        let wrapped = futures_util::stream::once(async move {
+                            Ok::<Bytes, std::io::Error>(stream_head)
+                        })
+                        .chain(stream_rest.map(|r| r.map_err(std::io::Error::other)))
+                        .inspect(move |_| {
+                            let _keep = &guard;
+                        });
+                        Body::from_stream(wrapped)
+                    };
+
                     return Response::builder()
                         .status(StatusCode::OK)
                         .header("content-type", "text/event-stream")
                         .header("cache-control", "no-cache")
+                        .header("x-accel-buffering", "no")
                         .header("x-gateway-group", &picked.gid)
                         .header("x-gateway-account", &picked.acct_name)
-                        .header("x-gateway-pseudo-stream", "1")
-                        .body(Body::from(bytes))
+                        .body(body_stream)
                         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
                 }
-
-                let final_bytes = if wire == Wire::Chat
-                    && mask_map.is_none()
-                    && !rescued_antml
-                    && !bun_modified
-                    && !usage_mended
-                    && !reply_unfenced
-                    && !reply_calls_fixed
-                {
-                    body
-                } else if let Some(mut chat_val) = normalized_opt {
-                    if let Some(m) = mask_map.as_ref() {
-                        m.unmask_value(&mut chat_val);
-                    }
-                    let encoded = encode_nonstream_response(wire, &chat_val, &model);
-                    Bytes::from(encoded.to_string())
-                } else {
-                    body
-                };
-
-                return Response::builder()
-                    .status(status)
-                    .header("content-type", "application/json")
-                    .header("x-gateway-group", &picked.gid)
-                    .header("x-gateway-account", &picked.acct_name)
-                    .body(Body::from(final_bytes))
-                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
             }
-            gw_runtime::upstream::UpstreamOutcome::Stream { head, rest, ms, .. } => {
-                // §4.244：流式摘要同样算成功，清掉失败计数。
-                ctx.compact_guard.done(&compact_key);
-                picker::report_ok(&ctx.state, &ctxp, &picked, ms);
-                ctx.hist.record(&picked.gid, &ctxp.model, true);
-                ctx.hist.record_route(&ctxp.model, is_primary, true, ms);
-                ctx.hist.record_tokens(&picked.gid, &ctxp.model, 0);
-                ctx.ledger.record(crate::ledger::UsageEntry {
-                    ts: 0,
-                    provider: picked.gid.clone(),
-                    account: picked.acct_name.clone(),
-                    model: ctxp.model.clone(),
-                    protocol: wire.as_str().into(),
-                    prompt_tokens: 0,
-                    completion_tokens: 0,
-                    cached_tokens: 0,
-                    ttft_ms: ms,
-                    total_ms: ms,
-                    ok: true,
-                    cost_usd: 0.0,
-                    extra: Some(ledger_extra(
-                        &model,
-                        &picked.real_model,
-                        &client_key_label,
-                        proxy.as_deref(),
-                        attempt,
-                        "",
-                        true,
-                        is_primary,
-                        200,
-                        hedge_used,
-                        "",
-                        purpose,
-                    )),
-                });
-                ctx.state.req_ok.fetch_add(1, Ordering::Relaxed);
-                ctx.state.bump_series(true);
-                crate::callhist::push(ctx, gw_runtime::state::CallRecord {
-                    ts: gw_runtime::state::now_millis(),
-                    gid: picked.gid.clone(),
-                    model: ctxp.model.clone(),
-                    account: picked.acct_name.clone(),
-                    stream: true,
-                    ms,
-                    ok: true,
-                    note: if mask_map.is_some() { "masked".into() } else { String::new() },
-                    protocol: wire.as_str().into(),
-                    req_model: model.clone(),
-                    real_model: picked.real_model.clone(),
-                    status: 200,
-                    ttft_ms: ms,
-                    client_key: client_key_label.clone(),
-                    proxy: gw_runtime::state::mask_proxy_label(proxy.as_deref()),
-                    attempt: (attempt + 1) as u8,
-                    ..Default::default()
-                });
 
-                let guard = InflightDropGuard {
-                    state: ctx.state.clone(),
-                    gid: picked.gid.clone(),
-                    acct: picked.acct_name.clone(),
-                };
-                // §4.431 喜鹊中间件 onEvent：Chat 上游 SSE 事件先逐条交给插件（可改写/丢弃），
-                // 再交给原有编码器或原样透传；没启用插件时完全不进入这条路径。
-                let mw_stream_session = mw_session
-                    .clone()
-                    .filter(|_| ctx.plugin_market.has_enabled());
-                let (stream_head, stream_rest) = if let Some(sess) = mw_stream_session {
-                    let transformed = wrap_mw_sse_stream(
-                        head,
-                        rest,
-                        ctx.plugin_market.clone(),
-                        sess,
-                    );
-                    (Bytes::new(), transformed)
-                } else {
-                    (head, rest)
-                };
-                let body_stream: Body = if let Some((enc, rem_mask)) =
-                    make_encoder(wire, &model, mask_map.take())
-                {
-                    Body::from_stream(wrap_encoded_stream(
-                        stream_head,
-                        stream_rest,
-                        enc,
-                        rem_mask,
-                        guard,
-                    ))
-                } else {
-                    // Wire::Chat + 无脱敏：保持原始零拷贝透传 + Drop 守卫
-                    let wrapped = futures_util::stream::once(async move {
-                        Ok::<Bytes, std::io::Error>(stream_head)
-                    })
-                    .chain(stream_rest.map(|r| r.map_err(std::io::Error::other)))
-                    .inspect(move |_| {
-                        let _keep = &guard;
-                    });
-                    Body::from_stream(wrapped)
-                };
-
-                return Response::builder()
-                    .status(StatusCode::OK)
-                    .header("content-type", "text/event-stream")
-                    .header("cache-control", "no-cache")
-                    .header("x-accel-buffering", "no")
-                    .header("x-gateway-group", &picked.gid)
-                    .header("x-gateway-account", &picked.acct_name)
-                    .body(body_stream)
-                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            if !last_kind.retryable() {
+                break;
+            }
+            // 重试间隔：失败后立刻换号重打，同一站点会在几十毫秒内收到第二个
+            // 请求，很容易在上游眼里变成突发流量。这里做一段带抖动的退避
+            // （基数 80ms 逐次翻倍，120ms 内随机抖动，封顶 600ms）：
+            // 对用户体感几乎无影响，但把重试脉冲摊平，减少同站 429。
+            {
+                let base = 80u64.saturating_mul(1u64 << attempt.min(3) as u32);
+                let jitter = gw_runtime::state::now_millis() % 120;
+                let wait = (base + jitter).min(600);
+                tokio::time::sleep(Duration::from_millis(wait)).await;
             }
         }
 
-        if !last_kind.retryable() {
-            break;
+        let status = match last_kind {
+            ErrKind::Rate => StatusCode::TOO_MANY_REQUESTS,
+            ErrKind::Auth => StatusCode::UNAUTHORIZED,
+            ErrKind::NoBalance => StatusCode::PAYMENT_REQUIRED,
+            // 内容安全拒答：请求本身合法，是内容被站方拦了。回 422 而不是 502，
+            // 免得客户端把它当成"网关挂了"去无脑重试整条链路。
+            ErrKind::Refusal => StatusCode::UNPROCESSABLE_ENTITY,
+            _ => StatusCode::BAD_GATEWAY,
+        };
+        ctx.state.req_fail.fetch_add(1, Ordering::Relaxed);
+        ctx.state.bump_series(false);
+        let detail = attempts.iter().take(6).cloned().collect::<Vec<_>>().join(" | ");
+        if !pushed_call {
+            let total_ms = t_req.elapsed().as_millis() as u64;
+            crate::callhist::push(ctx, gw_runtime::state::CallRecord {
+                ts: gw_runtime::state::now_millis(),
+                gid: effective_gid.unwrap_or("auto").to_string(),
+                model: model.clone(),
+                account: String::new(),
+                stream,
+                ms: total_ms,
+                ok: false,
+                note: if detail.is_empty() { "无可用账号".into() } else { detail.chars().take(160).collect() },
+                protocol: wire.as_str().into(),
+                req_model: model.clone(),
+                real_model: String::new(),
+                status: status.as_u16(),
+                ttft_ms: total_ms,
+                client_key: client_key_label,
+                proxy: String::new(),
+                attempt: attempts.len().max(1) as u8,
+                err_kind: last_kind.as_str().into(),
+                ..Default::default()
+            });
         }
-        // 重试间隔：失败后立刻换号重打，同一站点会在几十毫秒内收到第二个
-        // 请求，很容易在上游眼里变成突发流量。这里做一段带抖动的退避
-        // （基数 80ms 逐次翻倍，120ms 内随机抖动，封顶 600ms）：
-        // 对用户体感几乎无影响，但把重试脉冲摊平，减少同站 429。
-        {
-            let base = 80u64.saturating_mul(1u64 << attempt.min(3) as u32);
-            let jitter = gw_runtime::state::now_millis() % 120;
-            let wait = (base + jitter).min(600);
-            tokio::time::sleep(Duration::from_millis(wait)).await;
+        // §4.243：最后一次失败是「要等几小时」的 429 时，按各客户端会停下的措辞把这个
+        // 拒绝说出来（`x-should-retry: false` + 按线协议改好的错误体），这一轮立刻结束，
+        // 而不是让客户端照着 Retry-After 干等（Codex 真会睡满）。没有这种证据时走原来的
+        // `wire_error`，响应体与头逐字节不变。
+        if let Some((wait, body)) = far {
+            let codex_header = headers
+                .keys()
+                .any(|k| k.as_str().to_ascii_lowercase().starts_with("x-codex-"));
+            let now_unix = (gw_runtime::state::now_millis() / 1000) as i64;
+            let said = farreset::end_turn_said(shape, &body, wait, now_unix, codex_header);
+            tracing::warn!(
+                wait, wire = wire.as_str(), "远 429（额度耗尽）：按结束本轮的说法回，不再让客户端按 Retry-After 干等"
+            );
+            let mut b = Response::builder()
+                .status(status)
+                .header("content-type", "application/json");
+            for (k, v) in &said.headers {
+                b = b.header(*k, v);
+            }
+            return b
+                .body(Body::from(said.body))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
         }
-    }
-
-    let status = match last_kind {
-        ErrKind::Rate => StatusCode::TOO_MANY_REQUESTS,
-        ErrKind::Auth => StatusCode::UNAUTHORIZED,
-        ErrKind::NoBalance => StatusCode::PAYMENT_REQUIRED,
-        // 内容安全拒答：请求本身合法，是内容被站方拦了。回 422 而不是 502，
-        // 免得客户端把它当成"网关挂了"去无脑重试整条链路。
-        ErrKind::Refusal => StatusCode::UNPROCESSABLE_ENTITY,
-        _ => StatusCode::BAD_GATEWAY,
+        wire_error(
+            wire,
+            status,
+            last_kind.as_str(),
+            format!(
+                "全部 {} 次尝试失败（模型 {model}）。最近失败：{}",
+                attempts.len().max(1),
+                if detail.is_empty() { "无可用账号" } else { detail.as_str() }
+            ),
+        )
     };
-    ctx.state.req_fail.fetch_add(1, Ordering::Relaxed);
-    ctx.state.bump_series(false);
-    let detail = attempts.iter().take(6).cloned().collect::<Vec<_>>().join(" | ");
-    if !pushed_call {
-        let total_ms = t_req.elapsed().as_millis() as u64;
-        crate::callhist::push(ctx, gw_runtime::state::CallRecord {
-            ts: gw_runtime::state::now_millis(),
-            gid: effective_gid.unwrap_or("auto").to_string(),
-            model: model.clone(),
-            account: String::new(),
-            stream,
-            ms: total_ms,
-            ok: false,
-            note: if detail.is_empty() { "无可用账号".into() } else { detail.chars().take(160).collect() },
-            protocol: wire.as_str().into(),
-            req_model: model.clone(),
-            real_model: String::new(),
-            status: status.as_u16(),
-            ttft_ms: total_ms,
-            client_key: client_key_label,
-            proxy: String::new(),
-            attempt: attempts.len().max(1) as u8,
-            err_kind: last_kind.as_str().into(),
-            ..Default::default()
-        });
-    }
-    // §4.243：最后一次失败是「要等几小时」的 429 时，按各客户端会停下的措辞把这个
-    // 拒绝说出来（`x-should-retry: false` + 按线协议改好的错误体），这一轮立刻结束，
-    // 而不是让客户端照着 Retry-After 干等（Codex 真会睡满）。没有这种证据时走原来的
-    // `wire_error`，响应体与头逐字节不变。
-    if let Some((wait, body)) = far {
-        let codex_header = headers
-            .keys()
-            .any(|k| k.as_str().to_ascii_lowercase().starts_with("x-codex-"));
-        let now_unix = (gw_runtime::state::now_millis() / 1000) as i64;
-        let said = farreset::end_turn_said(shape, &body, wait, now_unix, codex_header);
-        tracing::warn!(
-            wait, wire = wire.as_str(), "远 429（额度耗尽）：按结束本轮的说法回，不再让客户端按 Retry-After 干等"
-        );
-        let mut b = Response::builder()
-            .status(status)
-            .header("content-type", "application/json");
-        for (k, v) in &said.headers {
-            b = b.header(*k, v);
+
+    let soft_fail = |r: &Response| -> bool {
+        let st = r.status();
+        if st.is_success() {
+            return false;
         }
-        return b
-            .body(Body::from(said.body))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        // 反代返回的 400/403 授权/作用域类错误与 5xx 视为可回退
+        st.is_server_error()
+            || st == StatusCode::SERVICE_UNAVAILABLE
+            || st == StatusCode::BAD_GATEWAY
+            || st == StatusCode::GATEWAY_TIMEOUT
+            || st == StatusCode::FORBIDDEN
+    };
+
+    use crate::routing_policy::ScheduleScope;
+    match eff_scope {
+        ScheduleScope::Groups => return grp_fut.await,
+        ScheduleScope::Reverse => {
+            return rev_fut.await.unwrap_or_else(|| {
+                wire_error(
+                    wire,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "subscription_unavailable",
+                    format!("反代没有可承接模型 {model} 的通道"),
+                )
+            });
+        }
+        ScheduleScope::Auto => {
+            if let Some(r) = rev_fut.await {
+                return r;
+            }
+            return grp_fut.await;
+        }
+        ScheduleScope::Both => {
+            if sched.locked() {
+                return if sched.pin_provider.is_some() {
+                    rev_fut.await.unwrap_or_else(|| {
+                        wire_error(wire, StatusCode::SERVICE_UNAVAILABLE, "provider_unavailable", format!("锁定的反代不支持模型 {model}"))
+                    })
+                } else {
+                    grp_fut.await
+                };
+            }
+            if sched.combined_order.eq_ignore_ascii_case("groups_first") {
+                let g = grp_fut.await;
+                if !soft_fail(&g) {
+                    return g;
+                }
+                if let Some(r) = rev_fut.await {
+                    if !soft_fail(&r) {
+                        return r;
+                    }
+                }
+                return g;
+            }
+            if sched.combined_mode.eq_ignore_ascii_case("race") && sched.hedge_threshold_ms > 0 {
+                // 竞速对冲（AI Work hedge_threshold_ms）：反代先发，超过阈值未返回则并行启动 8787 分组，先成功者胜。
+                tokio::pin!(rev_fut);
+                let mut rev_resp: Option<Response> = None;
+                {
+                    let delay = Duration::from_millis(sched.hedge_threshold_ms.clamp(200, 60_000));
+                    let mut grp_fut = Some(grp_fut);
+                    let sleep = tokio::time::sleep(delay);
+                    tokio::pin!(sleep);
+                    loop {
+                        tokio::select! {
+                            r = &mut rev_fut => {
+                                match r {
+                                    Some(resp) if !soft_fail(&resp) => return resp,
+                                    Some(resp) => { rev_resp = Some(resp); break; }
+                                    None => { break; }
+                                }
+                            }
+                            _ = &mut sleep => {
+                                if let Some(gf) = grp_fut.take() {
+                                    let g = gf.await;
+                                    if !soft_fail(&g) {
+                                        return g;
+                                    }
+                                    if let Some(r) = rev_resp.take() {
+                                        return r;
+                                    }
+                                    return g;
+                                }
+                            }
+                        }
+                    }
+                    let g = match grp_fut.take() {
+                        Some(gf) => gf.await,
+                        None => {
+                            return rev_resp.unwrap_or_else(|| {
+                                wire_error(wire, StatusCode::SERVICE_UNAVAILABLE, "model_unavailable", format!("模型 {model} 两侧均无可用通道"))
+                            });
+                        }
+                    };
+                    if !soft_fail(&g) {
+                        return g;
+                    }
+                    if let Some(r) = rev_resp {
+                        if !soft_fail(&r) {
+                            return r;
+                        }
+                        return r;
+                    }
+                    return g;
+                }
+            }
+            // 默认 fallback：反代优先；反代软失败时回退 8787 分组；分组也失败则返回分组错误
+            if let Some(r) = rev_fut.await {
+                if !soft_fail(&r) {
+                    return r;
+                }
+                let g = grp_fut.await;
+                if !soft_fail(&g) {
+                    return g;
+                }
+                return if sched.combined_order.eq_ignore_ascii_case("groups_first") { g } else { g };
+            }
+            return grp_fut.await;
+        }
     }
-    wire_error(
-        wire,
-        status,
-        last_kind.as_str(),
-        format!(
-            "全部 {} 次尝试失败（模型 {model}）。最近失败：{}",
-            attempts.len().max(1),
-            if detail.is_empty() { "无可用账号" } else { detail.as_str() }
-        ),
-    )
 }
 
 pub async fn chat_completions(
