@@ -178,7 +178,7 @@ impl CallHistStore {
                 let _ = c.execute_batch("BEGIN IMMEDIATE");
                 {
                     let mut stmt = match c.prepare_cached(
-                        "INSERT INTO call_history (ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+                        "INSERT INTO call_history (ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd,total_ms,gen_ms,gen_tps,recovered) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",
                     ) {
                         Ok(s) => s,
                         Err(_) => {
@@ -212,6 +212,10 @@ impl CallHistStore {
                             r.attempt as i64,
                             r.err_kind,
                             row.cost_usd,
+                            r.total_ms as i64,
+                            r.gen_ms as i64,
+                            r.gen_tps as f64,
+                            if r.recovered { 1 } else { 0 },
                         ]);
                         written += 1;
                     }
@@ -258,9 +262,14 @@ impl CallHistStore {
         let summary = {
             let sql = format!(
                 "SELECT COUNT(*), COALESCE(SUM(ok),0), COALESCE(SUM(CASE WHEN ok=0 THEN 1 ELSE 0 END),0),
-                        COALESCE(AVG(ms),0), COALESCE(AVG(CASE WHEN ttft_ms>0 THEN ttft_ms END),0),
+                        COALESCE(AVG(ms),0),
+                        COALESCE(AVG(CASE WHEN ok=1 AND stream=1 AND ttft_ms>0 THEN ttft_ms END),0),
                         COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0),
-                        COALESCE(SUM(cached_tokens),0), COALESCE(SUM(cost_usd),0.0)
+                        COALESCE(SUM(cached_tokens),0), COALESCE(SUM(cost_usd),0.0),
+                        COALESCE(AVG(CASE WHEN ok=1 THEN ms END),0),
+                        COALESCE(AVG(CASE WHEN ok=1 AND gen_tps>0 THEN gen_tps END),0),
+                        COALESCE(SUM(CASE WHEN ok=1 AND recovered=1 THEN 1 ELSE 0 END),0),
+                        COALESCE(AVG(CASE WHEN ok=1 AND stream=1 THEN ttft_ms END),0)
                  FROM call_history {where_sql}"
             );
             conn.query_row(&sql, args.as_slice(), |r| {
@@ -274,16 +283,63 @@ impl CallHistStore {
                     "completion_tokens": r.get::<_, i64>(6)?,
                     "cached_tokens": r.get::<_, i64>(7)?,
                     "cost_usd": r.get::<_, f64>(8)?,
+                    "ok_avg_ms": r.get::<_, f64>(9)?,
+                    "gen_tps_avg": r.get::<_, f64>(10)?,
+                    "recovered": r.get::<_, i64>(11)?,
+                    "ttft_stream_avg_ms": r.get::<_, f64>(12)?,
                 }))
             })
             .unwrap_or_else(|_| empty_summary())
         };
 
+        // v0.2.487：成功耗时（t2s）分位：只统计 ok=1 的请求，按 ms 排序后取 p50/p90/p95/p99。
+        let mut summary = summary;
+        let ok_where = if where_sql.is_empty() {
+            "WHERE ok=1".to_string()
+        } else {
+            format!("{where_sql} AND ok=1")
+        };
+        let mut lats: Vec<u64> = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(&format!(
+            "SELECT ms FROM call_history {ok_where} ORDER BY ms DESC LIMIT 50000"
+        )) {
+            if let Ok(it) = stmt.query_map(args.as_slice(), |r| r.get::<_, i64>(0)) {
+                lats = it.flatten().filter(|v| *v > 0).map(|v| v as u64).collect();
+            }
+        }
+        lats.sort_unstable();
+        let pct_at = |p: f64| -> u64 {
+            if lats.is_empty() {
+                return 0;
+            }
+            let idx = (((lats.len() - 1) as f64) * p).round() as usize;
+            lats[idx.min(lats.len() - 1)]
+        };
+        let ok_n = lats.len() as u64;
+        let t2s_p50 = pct_at(0.50);
+        let t2s_p90 = pct_at(0.90);
+        let t2s_p95 = pct_at(0.95);
+        let recovered = summary.get("recovered").and_then(Value::as_i64).unwrap_or(0);
+        let fail_n = summary.get("fail").and_then(Value::as_i64).unwrap_or(0);
+        let recovery_rate = if recovered + fail_n > 0 {
+            recovered as f64 * 100.0 / (recovered + fail_n) as f64
+        } else {
+            0.0
+        };
+        if let Some(o) = summary.as_object_mut() {
+            o.insert("t2s_p50_ms".into(), json!(t2s_p50));
+            o.insert("t2s_p90_ms".into(), json!(t2s_p90));
+            o.insert("t2s_p95_ms".into(), json!(t2s_p95));
+            o.insert("t2s_p99_ms".into(), json!(pct_at(0.99)));
+            o.insert("ok_n".into(), json!(ok_n));
+            o.insert("recovery_rate_pct".into(), json!((recovery_rate * 10.0).round() / 10.0));
+        }
+
         let limit = p.limit.clamp(1, 500) as i64;
         let offset = p.offset as i64;
         let rows: Vec<Value> = {
             let sql = format!(
-                "SELECT id,ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd
+                "SELECT id,ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd,total_ms,gen_ms,gen_tps,recovered
                  FROM call_history {where_sql} ORDER BY id DESC LIMIT {limit} OFFSET {offset}"
             );
             match conn.prepare(&sql) {
@@ -313,7 +369,7 @@ impl CallHistStore {
     /// 导出 CSV（受 `limit` 限制，默认最多 5 万行）。
     pub fn export_csv(&self, p: &CallHistQuery) -> String {
         let mut out = String::from(
-            "ts,time,gid,provider,model,account,stream,ms,ok,status,protocol,req_model,real_model,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd,note\n",
+            "ts,time,gid,provider,model,account,stream,ms,ok,status,protocol,req_model,real_model,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd,total_ms,gen_ms,gen_tps,recovered,note\n",
         );
         if !self.is_enabled() {
             return out;
@@ -329,7 +385,7 @@ impl CallHistStore {
         let args = bind_refs(&binds);
         let limit = p.limit.clamp(1, 50_000) as i64;
         let sql = format!(
-            "SELECT id,ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd
+            "SELECT id,ts,gid,provider,model,account,stream,ms,ok,note,protocol,req_model,real_model,status,ttft_ms,prompt_tokens,completion_tokens,cached_tokens,client_key,proxy,attempt,err_kind,cost_usd,total_ms,gen_ms,gen_tps,recovered
              FROM call_history {where_sql} ORDER BY id DESC LIMIT {limit}"
         );
         if let Ok(mut stmt) = conn.prepare(&sql) {
@@ -404,6 +460,10 @@ fn row_to_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "attempt": r.get::<_, i64>(20)?,
         "err_kind": r.get::<_, String>(21)?,
         "cost_usd": r.get::<_, f64>(22)?,
+        "total_ms": r.get::<_, i64>(23)?,
+        "gen_ms": r.get::<_, i64>(24)?,
+        "gen_tps": r.get::<_, f64>(25)?,
+        "recovered": r.get::<_, i64>(26)? != 0,
     }))
 }
 
@@ -498,7 +558,10 @@ fn open_ro(db_path: &Path) -> Result<Connection, String> {
 fn empty_summary() -> Value {
     json!({
         "total": 0, "ok": 0, "fail": 0, "avg_ms": 0.0, "ttft_avg_ms": 0.0,
-        "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "cost_usd": 0.0
+        "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "cost_usd": 0.0,
+        "ok_avg_ms": 0.0, "gen_tps_avg": 0.0, "recovered": 0, "ttft_stream_avg_ms": 0.0,
+        "t2s_p50_ms": 0, "t2s_p90_ms": 0, "t2s_p95_ms": 0, "t2s_p99_ms": 0,
+        "ok_n": 0, "recovery_rate_pct": 0.0
     })
 }
 
@@ -559,6 +622,10 @@ fn csv_line(r: &Value) -> String {
         n("attempt"),
         g("err_kind"),
         format!("{:.6}", r.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0)),
+        n("total_ms"),
+        n("gen_ms"),
+        g("gen_tps"),
+        b("recovered").to_string(),
         g("note"),
     ]
     .into_iter()
@@ -624,13 +691,26 @@ fn init_db(db_path: &Path) -> Result<Connection, String> {
              proxy TEXT NOT NULL,
              attempt INTEGER NOT NULL,
              err_kind TEXT NOT NULL,
-             cost_usd REAL NOT NULL
+             cost_usd REAL NOT NULL,
+             total_ms INTEGER NOT NULL DEFAULT 0,
+             gen_ms INTEGER NOT NULL DEFAULT 0,
+             gen_tps REAL NOT NULL DEFAULT 0,
+             recovered INTEGER NOT NULL DEFAULT 0
          );
          CREATE INDEX IF NOT EXISTS idx_callhist_ts ON call_history(ts DESC);
          CREATE INDEX IF NOT EXISTS idx_callhist_provider ON call_history(provider);
          CREATE INDEX IF NOT EXISTS idx_callhist_model ON call_history(model);",
     )
     .map_err(|e| format!("初始化 call_history 表失败: {e}"))?;
+    // v0.2.487：老库补列（已存在时 ALTER 会报错，忽略即可）。
+    for col in [
+        "total_ms INTEGER NOT NULL DEFAULT 0",
+        "gen_ms INTEGER NOT NULL DEFAULT 0",
+        "gen_tps REAL NOT NULL DEFAULT 0",
+        "recovered INTEGER NOT NULL DEFAULT 0",
+    ] {
+        let _ = conn.execute_batch(&format!("ALTER TABLE call_history ADD COLUMN {col};"));
+    }
     Ok(conn)
 }
 

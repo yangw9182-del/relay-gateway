@@ -4,7 +4,8 @@
 //! 会把近 30 天桶载入内存，并在每次转发请求结束时实时累加，
 //! 让 `/api/stats/matrix` 与 `/api/stats/tokentrend` 与 Python 版保持同构。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -22,14 +23,85 @@ fn now_hour() -> u64 {
         .unwrap_or(0)
 }
 
+/// 一次调度尝试的路由样本（v0.2.487：统计口径与成熟网关对齐）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RouteSample {
+    /// 是否属于主力组（入口组 `sensenova` + 所有 `tier=fast` 启用组）。
+    pub primary: bool,
+    pub ok: bool,
+    /// 本次尝试耗时（流式=首字 TTFT，非流式=整包耗时）。
+    pub ms: u64,
+    pub stream: bool,
+    /// 仅流式成功为真首字延迟；非流式与失败一律 0（不再拿整包耗时冒充首字）。
+    pub ttft_ms: u64,
+    /// 请求级总耗时（含之前失败尝试与退避，直到本次成功/最终失败）。
+    pub total_ms: u64,
+    /// 生成阶段耗时：流式 = total_ms - ttft_ms；非流式 = total_ms。
+    pub gen_ms: u64,
+    /// 第几次尝试（1 = 一次成功；>1 记为被抢救回来的请求）。
+    pub attempt: u8,
+    pub completion_tokens: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct RouteMetric {
     pub primary_attempts: u64,
     pub primary_ok: u64,
     pub other_attempts: u64,
     pub other_ok: u64,
+    /// 真首字延迟累计（仅流式成功且 ttft_ms > 0）。
     pub ttft_sum_ms: u64,
     pub ttft_n: u64,
+    pub primary_ttft_sum_ms: u64,
+    pub primary_ttft_n: u64,
+    pub other_ttft_sum_ms: u64,
+    pub other_ttft_n: u64,
+    /// 成功请求的端到端耗时（仅 ok 请求，含重试等待）。
+    pub ok_lat_sum_ms: u64,
+    pub ok_lat_n: u64,
+    /// 最近 256 条成功耗时样本（算 p50 / p90 / p95）。
+    #[serde(skip)]
+    pub ok_lats: VecDeque<u32>,
+    /// attempt > 1 的成功请求数（被前序失败尝试救回来的请求）。
+    pub rec_ok: u64,
+    /// 最终失败的请求数。
+    pub final_fail: u64,
+    /// 生成 token 数（completion_tokens）与生成期耗时累计，用于聚合 TPS = Σtokens / Σgen_ms。
+    pub comp_tokens: u64,
+    pub gen_ms_sum: u64,
+    pub primary_tokens: u64,
+    pub other_tokens: u64,
+}
+
+impl RouteMetric {
+    pub const LAT_RING: usize = 256;
+
+    /// 百分比（0–100，保留 1 位小数）；分母为 0 时返回 0。
+    pub fn pct(num: u64, den: u64) -> f64 {
+        if den == 0 {
+            0.0
+        } else {
+            ((num as f64) * 1000.0 / (den as f64)).round() / 10.0
+        }
+    }
+
+    /// 近邻秩百分位：p ∈ (0,100]。
+    pub fn percentile_sorted(v: &[u32], p: f64) -> u64 {
+        if v.is_empty() {
+            return 0;
+        }
+        let n = v.len();
+        let idx = ((p / 100.0 * n as f64).ceil() as usize)
+            .saturating_sub(1)
+            .min(n - 1);
+        v[idx] as u64
+    }
+
+    pub fn lat_percentile(&self, p: f64) -> u64 {
+        let mut v: Vec<u32> = self.ok_lats.iter().copied().collect();
+        v.sort_unstable();
+        Self::percentile_sorted(&v, p)
+    }
 }
 
 #[derive(Default)]
@@ -172,27 +244,140 @@ impl HistStore {
             .unwrap_or(0)
     }
 
-    pub fn record_route(&self, model: &str, is_primary: bool, ok: bool, ms: u64) {
+    pub fn record_route(&self, model: &str, s: &RouteSample) {
         if model.is_empty() {
             return;
         }
         let mut g = self.inner.lock();
         let rm = g.routes.entry(model.to_string()).or_default();
-        if is_primary {
+        if s.primary {
             rm.primary_attempts += 1;
-            if ok {
+            if s.ok {
                 rm.primary_ok += 1;
             }
         } else {
             rm.other_attempts += 1;
-            if ok {
+            if s.ok {
                 rm.other_ok += 1;
             }
         }
-        if ok && ms > 0 {
-            rm.ttft_sum_ms += ms;
-            rm.ttft_n += 1;
+        if !s.ok {
+            return;
         }
+        if s.ttft_ms > 0 {
+            rm.ttft_sum_ms += s.ttft_ms;
+            rm.ttft_n += 1;
+            if s.primary {
+                rm.primary_ttft_sum_ms += s.ttft_ms;
+                rm.primary_ttft_n += 1;
+            } else {
+                rm.other_ttft_sum_ms += s.ttft_ms;
+                rm.other_ttft_n += 1;
+            }
+        }
+        if s.total_ms > 0 {
+            rm.ok_lat_sum_ms += s.total_ms;
+            rm.ok_lat_n += 1;
+            if rm.ok_lats.len() >= RouteMetric::LAT_RING {
+                rm.ok_lats.pop_front();
+            }
+            rm.ok_lats.push_back(s.total_ms.min(u32::MAX as u64) as u32);
+        }
+        if s.attempt > 1 {
+            rm.rec_ok += 1;
+        }
+        if s.completion_tokens > 0 {
+            rm.comp_tokens += s.completion_tokens;
+            rm.gen_ms_sum += s.gen_ms;
+            if s.primary {
+                rm.primary_tokens += s.completion_tokens;
+            } else {
+                rm.other_tokens += s.completion_tokens;
+            }
+        }
+    }
+
+    /// 请求最终失败（该模型记一次）。
+    pub fn record_final_fail(&self, model: &str) {
+        if model.is_empty() {
+            return;
+        }
+        let mut g = self.inner.lock();
+        g.routes.entry(model.to_string()).or_default().final_fail += 1;
+    }
+
+    /// 全模型聚合 SLA 口径（面板总览用）。
+    pub fn overall(&self) -> Value {
+        let g = self.inner.lock();
+        let mut m = RouteMetric::default();
+        let mut all_lats: Vec<u32> = Vec::new();
+        for rm in g.routes.values() {
+            m.primary_attempts += rm.primary_attempts;
+            m.primary_ok += rm.primary_ok;
+            m.other_attempts += rm.other_attempts;
+            m.other_ok += rm.other_ok;
+            m.ttft_sum_ms += rm.ttft_sum_ms;
+            m.ttft_n += rm.ttft_n;
+            m.primary_ttft_sum_ms += rm.primary_ttft_sum_ms;
+            m.primary_ttft_n += rm.primary_ttft_n;
+            m.other_ttft_sum_ms += rm.other_ttft_sum_ms;
+            m.other_ttft_n += rm.other_ttft_n;
+            m.ok_lat_sum_ms += rm.ok_lat_sum_ms;
+            m.ok_lat_n += rm.ok_lat_n;
+            m.rec_ok += rm.rec_ok;
+            m.final_fail += rm.final_fail;
+            m.comp_tokens += rm.comp_tokens;
+            m.gen_ms_sum += rm.gen_ms_sum;
+            m.primary_tokens += rm.primary_tokens;
+            m.other_tokens += rm.other_tokens;
+            all_lats.extend(rm.ok_lats.iter().copied());
+        }
+        all_lats.sort_unstable();
+        let attempts = m.primary_attempts + m.other_attempts;
+        let ok = m.primary_ok + m.other_ok;
+        let ttft_avg = if m.ttft_n > 0 { m.ttft_sum_ms / m.ttft_n } else { 0 };
+        let p_ttft = if m.primary_ttft_n > 0 { m.primary_ttft_sum_ms / m.primary_ttft_n } else { 0 };
+        let o_ttft = if m.other_ttft_n > 0 { m.other_ttft_sum_ms / m.other_ttft_n } else { 0 };
+        let ok_avg = if m.ok_lat_n > 0 { m.ok_lat_sum_ms / m.ok_lat_n } else { 0 };
+        let gen_tps = if m.gen_ms_sum > 0 && m.comp_tokens > 0 {
+            ((m.comp_tokens as f64) * 1000.0 / (m.gen_ms_sum as f64) * 100.0).round() / 100.0
+        } else {
+            0.0
+        };
+        let e2e_tps = if m.ok_lat_sum_ms > 0 && m.comp_tokens > 0 {
+            ((m.comp_tokens as f64) * 1000.0 / (m.ok_lat_sum_ms as f64) * 100.0).round() / 100.0
+        } else {
+            0.0
+        };
+        let fail_req = m.rec_ok + m.final_fail;
+        json!({
+            "attempts": attempts,
+            "ok": ok,
+            "success_pct": RouteMetric::pct(ok, attempts),
+            "primary_attempts": m.primary_attempts,
+            "primary_ok": m.primary_ok,
+            "other_attempts": m.other_attempts,
+            "other_ok": m.other_ok,
+            "primary_success_pct": RouteMetric::pct(m.primary_ok, m.primary_attempts),
+            "other_success_pct": RouteMetric::pct(m.other_ok, m.other_attempts),
+            "primary_share_pct": RouteMetric::pct(m.primary_ok, ok),
+            "primary_token_share_pct": RouteMetric::pct(m.primary_tokens, m.primary_tokens + m.other_tokens),
+            "ttft_avg_ms": ttft_avg,
+            "ttft_n": m.ttft_n,
+            "primary_ttft_avg_ms": p_ttft,
+            "other_ttft_avg_ms": o_ttft,
+            "ok_avg_ms": ok_avg,
+            "ok_n": m.ok_lat_n,
+            "t2s_p50_ms": RouteMetric::percentile_sorted(&all_lats, 50.0),
+            "t2s_p90_ms": RouteMetric::percentile_sorted(&all_lats, 90.0),
+            "t2s_p95_ms": RouteMetric::percentile_sorted(&all_lats, 95.0),
+            "recovered": m.rec_ok,
+            "final_fail": m.final_fail,
+            "recovery_rate_pct": RouteMetric::pct(m.rec_ok, fail_req),
+            "gen_tps": gen_tps,
+            "e2e_tps": e2e_tps,
+            "completion_tokens": m.comp_tokens,
+        })
     }
 
     pub fn route_detail(&self, model: &str) -> Option<RouteMetric> {

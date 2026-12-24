@@ -287,6 +287,204 @@ impl StreamEncoder for ChatUnmaskEncoder {
     }
 }
 
+/// v0.2.487：流式收尾记账（流真正结束或客户端断开时，按最终 usage 补记口径/账本/调用记录）。
+///
+/// 以前流式路径在「收到首包」那一刻就写账本与调用记录：ttft 当总耗时、token 恒 0，
+/// tps/首字/成功耗时全靠猜。这里改成把记账挂到流对象上：首包时只登记成功计数，
+/// 真正的 token / 总耗时 / 生成速率 / 首字 / 调用记录要等 SSE 结束（或客户端断开）时按
+/// 末尾 `usage` 事件补齐。
+pub(crate) struct StreamMem {
+    started: Instant,
+    ctx: Ctx,
+    gid: String,
+    acct: String,
+    canonical_model: String,
+    req_model: String,
+    real_model: String,
+    protocol: String,
+    client_key: String,
+    proxy: Option<String>,
+    is_primary: bool,
+    attempt: usize,
+    ttft_ms: u64,
+    hedge_used: bool,
+    purpose: String,
+    masked: bool,
+    done: bool,
+    pt: u64,
+    ct: u64,
+    cached: u64,
+    tk: u64,
+}
+
+impl StreamMem {
+    fn finish(&mut self) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        let total_ms = self.started.elapsed().as_millis() as u64;
+        let ttft_ms = self.ttft_ms;
+        let gen_ms = total_ms.saturating_sub(ttft_ms);
+        let (pt, ct, cached, tk) = (self.pt, self.ct, self.cached, self.tk);
+        let gen_tps = if ct > 0 && gen_ms > 0 {
+            (ct as f64 * 1000.0 / gen_ms as f64) as f32
+        } else {
+            0.0
+        };
+        self.ctx.hist.record_tokens(&self.gid, &self.canonical_model, tk);
+        self.ctx.hist.record_route(
+            &self.canonical_model,
+            &crate::history::RouteSample {
+                primary: self.is_primary,
+                ok: true,
+                ms: ttft_ms,
+                stream: true,
+                ttft_ms,
+                total_ms,
+                gen_ms,
+                attempt: (self.attempt + 1) as u8,
+                completion_tokens: ct,
+            },
+        );
+        self.ctx.ledger.record(crate::ledger::UsageEntry {
+            ts: 0,
+            provider: self.gid.clone(),
+            account: self.acct.clone(),
+            model: self.canonical_model.clone(),
+            protocol: self.protocol.clone(),
+            prompt_tokens: pt,
+            completion_tokens: ct,
+            cached_tokens: cached,
+            ttft_ms,
+            total_ms,
+            ok: true,
+            cost_usd: 0.0,
+            extra: Some(ledger_extra(
+                &self.req_model,
+                &self.real_model,
+                &self.client_key,
+                self.proxy.as_deref(),
+                self.attempt,
+                "",
+                true,
+                self.is_primary,
+                200,
+                self.hedge_used,
+                "",
+                &self.purpose,
+            )),
+        });
+        crate::callhist::push(
+            &self.ctx,
+            gw_runtime::state::CallRecord {
+                ts: gw_runtime::state::now_millis(),
+                gid: self.gid.clone(),
+                model: self.canonical_model.clone(),
+                account: self.acct.clone(),
+                stream: true,
+                ms: total_ms,
+                ok: true,
+                note: if self.masked { "masked".into() } else { String::new() },
+                protocol: self.protocol.clone(),
+                req_model: self.req_model.clone(),
+                real_model: self.real_model.clone(),
+                status: 200,
+                ttft_ms,
+                prompt_tokens: pt,
+                completion_tokens: ct,
+                cached_tokens: cached,
+                client_key: self.client_key.clone(),
+                proxy: gw_runtime::state::mask_proxy_label(self.proxy.as_deref()),
+                attempt: (self.attempt + 1) as u8,
+                total_ms,
+                gen_ms,
+                gen_tps,
+                recovered: self.attempt > 0,
+                ..Default::default()
+            },
+        );
+    }
+}
+
+impl Drop for StreamMem {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// 流式 SSE 嗅探器：只认末尾带 `usage` 的 JSON 事件，别的字节一律不碰。
+pub(crate) struct StreamSniffer {
+    sse: SseBuffer,
+    mem: StreamMem,
+}
+
+impl StreamSniffer {
+    pub(crate) fn new(mem: StreamMem) -> Self {
+        Self {
+            sse: SseBuffer::new(),
+            mem,
+        }
+    }
+
+    fn on_event(&mut self, ev: &SseEvent) {
+        if ev.is_done() {
+            return;
+        }
+        let Some(v) = ev.json() else {
+            return;
+        };
+        let Some(u) = v.get("usage").and_then(Value::as_object) else {
+            return;
+        };
+        let g = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+        let pt = g("prompt_tokens");
+        let ct = g("completion_tokens");
+        let ca = u
+            .get("prompt_tokens_details")
+            .and_then(|d| d.get("cached_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let tt = g("total_tokens");
+        if pt > 0 || ct > 0 || tt > 0 {
+            if pt > 0 {
+                self.mem.pt = pt;
+            }
+            if ct > 0 {
+                self.mem.ct = ct;
+            }
+            if ca > 0 {
+                self.mem.cached = ca;
+            }
+            self.mem.tk = if tt > 0 {
+                tt
+            } else {
+                self.mem.pt.saturating_add(self.mem.ct)
+            };
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.sse.push(bytes);
+        while let Some(ev) = self.sse.next_event() {
+            self.on_event(&ev);
+        }
+        if self.sse.overflowed() {
+            let _ = self.sse.take_rest();
+        }
+    }
+
+    fn end(&mut self) {
+        if let Some(ev) = self.sse.take_rest() {
+            self.on_event(&ev);
+        }
+        self.mem.finish();
+    }
+}
+
 struct StreamAdapterState {
     head: Option<Bytes>,
     rest: Pin<Box<dyn Stream<Item = Result<Bytes, String>> + Send>>,
@@ -297,6 +495,7 @@ struct StreamAdapterState {
     pending: VecDeque<Bytes>,
     upstream_done: bool,
     _guard: Option<InflightDropGuard>,
+    sniff: Option<StreamSniffer>,
 }
 
 fn wrap_encoded_stream(
@@ -305,8 +504,9 @@ fn wrap_encoded_stream(
     encoder: Box<dyn StreamEncoder>,
     mask: Option<MaskMap>,
     guard: InflightDropGuard,
+    sniff: Option<StreamSniffer>,
 ) -> Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>> {
-    wrap_encoded_stream_inner(head, rest, encoder, mask, Some(guard))
+    wrap_encoded_stream_inner(head, rest, encoder, mask, Some(guard), sniff)
 }
 
 pub(crate) fn wrap_encoded_stream_detached(
@@ -315,7 +515,7 @@ pub(crate) fn wrap_encoded_stream_detached(
     encoder: Box<dyn StreamEncoder>,
     mask: Option<MaskMap>,
 ) -> Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>> {
-    wrap_encoded_stream_inner(head, rest, encoder, mask, None)
+    wrap_encoded_stream_inner(head, rest, encoder, mask, None, None)
 }
 
 fn wrap_encoded_stream_inner(
@@ -324,6 +524,7 @@ fn wrap_encoded_stream_inner(
     encoder: Box<dyn StreamEncoder>,
     mask: Option<MaskMap>,
     guard: Option<InflightDropGuard>,
+    sniff: Option<StreamSniffer>,
 ) -> Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>> {
     let st = StreamAdapterState {
         head: Some(head),
@@ -335,6 +536,7 @@ fn wrap_encoded_stream_inner(
         pending: VecDeque::new(),
         upstream_done: false,
         _guard: guard,
+        sniff,
     };
 
     Box::pin(futures_util::stream::unfold(st, |mut s| async move {
@@ -374,6 +576,9 @@ fn wrap_encoded_stream_inner(
                                     ev.data = s.delta_unmask.process_chunk(m, &ev.data);
                                 }
                             }
+                            if let Some(sn) = s.sniff.as_mut() {
+                                sn.on_event(&ev);
+                            }
                             for b in s.encoder.on_event(ev) {
                                 s.pending.push_back(b);
                             }
@@ -389,9 +594,15 @@ fn wrap_encoded_stream_inner(
                         if let Some(m) = s.mask.as_ref() {
                             ev.data = s.delta_unmask.process_chunk(m, &ev.data);
                         }
+                        if let Some(sn) = s.sniff.as_mut() {
+                            sn.on_event(&ev);
+                        }
                         for b in s.encoder.on_event(ev) {
                             s.pending.push_back(b);
                         }
+                    }
+                    if let Some(sn) = s.sniff.as_mut() {
+                        sn.end();
                     }
                     if let Some(m) = s.mask.as_ref() {
                         if let Some(tail) = s.delta_unmask.flush(m) {
@@ -415,6 +626,44 @@ fn wrap_encoded_stream_inner(
             }
         }
     }))
+}
+
+type UpStream = Pin<Box<dyn Stream<Item = Result<Bytes, String>> + Send>>;
+
+/// §4.487：原始零拷贝直通流 + Drop 守卫 + SSE usage 嗅探（流结束/断开时补记统计）。
+fn wrap_raw_sniff_stream(
+    head: Bytes,
+    rest: UpStream,
+    sniff: StreamSniffer,
+    guard: InflightDropGuard,
+) -> Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>> {
+    Box::pin(futures_util::stream::unfold(
+        (Some(head), Some(rest), sniff, guard),
+        |(head, mut rest, mut sn, guard)| async move {
+            let next = match head {
+                Some(h) => Some(Ok::<Bytes, String>(h)),
+                None => match rest.as_mut() {
+                    Some(r) => r.next().await,
+                    None => None,
+                },
+            };
+            match next {
+                Some(Ok(b)) => {
+                    sn.push(&b);
+                    Some((Ok(b), (None, rest, sn, guard)))
+                }
+                Some(Err(e)) => {
+                    sn.end();
+                    Some((Err(std::io::Error::other(e)), (None, None, sn, guard)))
+                }
+                None => {
+                    sn.end();
+                    let _keep = &guard;
+                    None
+                }
+            }
+        },
+    ))
 }
 
 /// §4.431：把上游 Chat SSE 字节流逐事件交给喜鹊中间件链的 `onEvent`。
@@ -2256,10 +2505,12 @@ pub async fn relay_any(
             {
                 use_pseudo_stream = true;
             }
-            let is_primary = snap
-                .group(&picked.gid)
-                .and_then(|g| g.cfg.tier.as_deref())
-                == Some("fast");
+            // v0.2.487：与 registry 口径对齐 —— 入口组（sensenova 优先）+ tier=fast 都算主力。
+            let is_primary = snap.index_of(&picked.gid).is_some_and(|gi| snap.is_primary(gi))
+                || snap
+                    .group(&picked.gid)
+                    .and_then(|g| g.cfg.tier.as_deref())
+                    == Some("fast");
 
             match out {
                 gw_runtime::upstream::UpstreamOutcome::Fail {
@@ -2374,7 +2625,16 @@ pub async fn relay_any(
                         }
                     }
                     ctx.hist.record(&picked.gid, &ctxp.model, false);
-                    ctx.hist.record_route(&ctxp.model, is_primary, false, ms);
+                    ctx.hist.record_route(
+                        &ctxp.model,
+                        &crate::history::RouteSample {
+                            primary: is_primary,
+                            ok: false,
+                            ms,
+                            attempt: (attempt + 1) as u8,
+                            ..Default::default()
+                        },
+                    );
                     picker::release(&ctx.state, &picked.gid, &picked.acct_name);
                     if kind == ErrKind::Net {
                         if let Some(p) = proxy.as_deref() {
@@ -2409,7 +2669,6 @@ pub async fn relay_any(
                     ctx.compact_guard.done(&compact_key);
                     picker::report_ok(&ctx.state, &ctxp, &picked, ms);
                     ctx.hist.record(&picked.gid, &ctxp.model, true);
-                    ctx.hist.record_route(&ctxp.model, is_primary, true, ms);
                     let mut parsed_opt = serde_json::from_slice::<Value>(&body).ok();
                     // §4.279：DeepSeek / Moonshot / Mistral / Anthropic 名字报的缓存计数先按 OpenAI
                     // 的名字说一遍，账本与客户端（只读 prompt_tokens_details.cached_tokens）才看得见。
@@ -2436,6 +2695,28 @@ pub async fn relay_any(
                         (0, 0, 0)
                     };
                     let total_ms = t_req.elapsed().as_millis() as u64;
+                    // v0.2.487：非流式/伪流式没有可测的「首字」，ttft 记 0（口径：只有真流式首包算首字），
+                    // 生成耗时取整段总耗时，TPS = 输出 token / 总耗时。
+                    let gen_ms = total_ms;
+                    let gen_tps = if ct > 0 && gen_ms > 0 {
+                        (ct as f64 * 1000.0 / gen_ms as f64) as f32
+                    } else {
+                        0.0
+                    };
+                    ctx.hist.record_route(
+                        &ctxp.model,
+                        &crate::history::RouteSample {
+                            primary: is_primary,
+                            ok: true,
+                            ms,
+                            stream,
+                            ttft_ms: 0,
+                            total_ms,
+                            gen_ms,
+                            attempt: (attempt + 1) as u8,
+                            completion_tokens: ct,
+                        },
+                    );
                     let finish_reason = parsed_opt
                         .as_ref()
                         .and_then(|v| v.pointer("/choices/0/finish_reason").and_then(Value::as_str))
@@ -2449,7 +2730,7 @@ pub async fn relay_any(
                         prompt_tokens: pt,
                         completion_tokens: ct,
                         cached_tokens: cached_t,
-                        ttft_ms: ms,
+                        ttft_ms: 0,
                         total_ms,
                         ok: true,
                         cost_usd: 0.0,
@@ -2490,13 +2771,17 @@ pub async fn relay_any(
                         req_model: model.clone(),
                         real_model: picked.real_model.clone(),
                         status,
-                        ttft_ms: ms,
+                        ttft_ms: 0,
                         prompt_tokens: pt,
                         completion_tokens: ct,
                         cached_tokens: cached_t,
                         client_key: client_key_label.clone(),
                         proxy: gw_runtime::state::mask_proxy_label(proxy.as_deref()),
                         attempt: (attempt + 1) as u8,
+                        total_ms,
+                        gen_ms,
+                        gen_tps,
+                        recovered: attempt > 0,
                         ..Default::default()
                     });
 
@@ -2658,57 +2943,34 @@ pub async fn relay_any(
                     ctx.compact_guard.done(&compact_key);
                     picker::report_ok(&ctx.state, &ctxp, &picked, ms);
                     ctx.hist.record(&picked.gid, &ctxp.model, true);
-                    ctx.hist.record_route(&ctxp.model, is_primary, true, ms);
-                    ctx.hist.record_tokens(&picked.gid, &ctxp.model, 0);
-                    ctx.ledger.record(crate::ledger::UsageEntry {
-                        ts: 0,
-                        provider: picked.gid.clone(),
-                        account: picked.acct_name.clone(),
-                        model: ctxp.model.clone(),
-                        protocol: wire.as_str().into(),
-                        prompt_tokens: 0,
-                        completion_tokens: 0,
-                        cached_tokens: 0,
-                        ttft_ms: ms,
-                        total_ms: ms,
-                        ok: true,
-                        cost_usd: 0.0,
-                        extra: Some(ledger_extra(
-                            &model,
-                            &picked.real_model,
-                            &client_key_label,
-                            proxy.as_deref(),
-                            attempt,
-                            "",
-                            true,
-                            is_primary,
-                            200,
-                            hedge_used,
-                            "",
-                            purpose,
-                        )),
-                    });
-                    ctx.state.req_ok.fetch_add(1, Ordering::Relaxed);
-                    ctx.state.bump_series(true);
-                    crate::callhist::push(ctx, gw_runtime::state::CallRecord {
-                        ts: gw_runtime::state::now_millis(),
+                    // v0.2.487：流式成功的 token/总耗时/生成速率/调用记录改到流结束时补齐（StreamMem），
+                    // 这里只记「首包即成功」的口径计数与客户端首字耗时。
+                    let client_ttft_ms = t_req.elapsed().as_millis() as u64;
+                    let stream_mem = StreamMem {
+                        started: t_req,
+                        ctx: ctx.clone(),
                         gid: picked.gid.clone(),
-                        model: ctxp.model.clone(),
-                        account: picked.acct_name.clone(),
-                        stream: true,
-                        ms,
-                        ok: true,
-                        note: if mask_map.is_some() { "masked".into() } else { String::new() },
-                        protocol: wire.as_str().into(),
+                        acct: picked.acct_name.clone(),
+                        canonical_model: ctxp.model.clone(),
                         req_model: model.clone(),
                         real_model: picked.real_model.clone(),
-                        status: 200,
-                        ttft_ms: ms,
+                        protocol: wire.as_str().into(),
                         client_key: client_key_label.clone(),
-                        proxy: gw_runtime::state::mask_proxy_label(proxy.as_deref()),
-                        attempt: (attempt + 1) as u8,
-                        ..Default::default()
-                    });
+                        proxy: proxy.clone(),
+                        is_primary,
+                        attempt,
+                        ttft_ms: client_ttft_ms,
+                        hedge_used,
+                        purpose: purpose.to_string(),
+                        masked: mask_map.is_some(),
+                        done: false,
+                        pt: 0,
+                        ct: 0,
+                        cached: 0,
+                        tk: 0,
+                    };
+                    ctx.state.req_ok.fetch_add(1, Ordering::Relaxed);
+                    ctx.state.bump_series(true);
 
                     let guard = InflightDropGuard {
                         state: ctx.state.clone(),
@@ -2740,16 +3002,16 @@ pub async fn relay_any(
                             enc,
                             rem_mask,
                             guard,
+                            Some(StreamSniffer::new(stream_mem)),
                         ))
                     } else {
-                        // Wire::Chat + 无脱敏：保持原始零拷贝透传 + Drop 守卫
-                        let wrapped = futures_util::stream::once(async move {
-                            Ok::<Bytes, std::io::Error>(stream_head)
-                        })
-                        .chain(stream_rest.map(|r| r.map_err(std::io::Error::other)))
-                        .inspect(move |_| {
-                            let _keep = &guard;
-                        });
+                        // Wire::Chat + 无脱敏：保持原始零拷贝透传 + Drop 守卫 + 流尾统计
+                        let wrapped = wrap_raw_sniff_stream(
+                            stream_head,
+                            stream_rest,
+                            StreamSniffer::new(stream_mem),
+                            guard,
+                        );
                         Body::from_stream(wrapped)
                     };
 
@@ -2791,6 +3053,7 @@ pub async fn relay_any(
         };
         ctx.state.req_fail.fetch_add(1, Ordering::Relaxed);
         ctx.state.bump_series(false);
+        ctx.hist.record_final_fail(&ctxp.model);
         let detail = attempts.iter().take(6).cloned().collect::<Vec<_>>().join(" | ");
         if !pushed_call {
             let total_ms = t_req.elapsed().as_millis() as u64;
@@ -2812,6 +3075,7 @@ pub async fn relay_any(
                 proxy: String::new(),
                 attempt: attempts.len().max(1) as u8,
                 err_kind: last_kind.as_str().into(),
+                total_ms,
                 ..Default::default()
             });
         }

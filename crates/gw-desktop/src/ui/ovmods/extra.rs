@@ -306,7 +306,20 @@ fn hot(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
             };
             let att = jf(x, "attempts");
             let ok = jf(x, "ok");
-            entries.push((name, att, format!("{} 次 · 成功 {}", fmt_compact(att), fmt_compact(ok))));
+            // v0.2.487：调度明细追加 SLA 口径 —— 尝试级成功率、主力（商汤）承接占比、成功耗时 P50。
+            let mut txt = format!("{} 次 · 成功 {}", fmt_compact(att), fmt_compact(ok));
+            if att > 0.0 {
+                txt.push_str(&format!(" · {:.1}%", jf(x, "success_pct")));
+            }
+            let pshare = jf(x, "primary_share_pct");
+            let p50 = jf(x, "t2s_p50_ms");
+            if ok > 0.0 && pshare > 0.0 {
+                txt.push_str(&format!(" · 承接 {pshare:.0}%"));
+            }
+            if ok > 0.0 && p50 > 0.0 {
+                txt.push_str(&format!(" · P50 {:.2}s", p50 / 1000.0));
+            }
+            entries.push((name, att, txt));
         }
     } else {
         let mut gs: Vec<&Value> = d.groups.iter().filter(|g| jbool(g, "enabled") && jf(g, "alive") > 0.0).collect();
@@ -334,7 +347,11 @@ fn hot(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut OvO
             entries.push((name, alive, format!("{} / {} 活号 · {tl}", fmt_int(alive as i64), fmt_int(accts as i64))));
         }
     }
-    let sub = if !routes.is_empty() { "按调度尝试次数排序".to_string() } else { "调度统计尚未启用，暂按站点活号排序".to_string() };
+    let sub = if !routes.is_empty() {
+        "按调度尝试次数排序 · 成功率 / 商汤承接 / 成功耗时 P50".to_string()
+    } else {
+        "调度统计尚未启用，暂按站点活号排序".to_string()
+    };
     let body_top = head(app, ui, col, p, r, key, "热门调度模型", &sub, &["bar", "column", "donut", "line", "detail"], mode, out);
     let body = Rect::from_min_max(Pos2::new(r.min.x + 2.0, body_top + 2.0), Pos2::new(r.max.x - 2.0, r.max.y - (if r.height() > 120.0 { 20.0 } else { 2.0 })));
     if body.height() < 24.0 {
@@ -374,7 +391,29 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
     // 胶囊（标题已由通用卡片头绘制）
     // v0.2.433：统计胶囊改为 22 高、圆角 11、带微投影与顶部高光，字号加粗更醒目。
     let mut bx = r.max.x - 2.0;
-    let items: [(&str, Tone); 3] = [(&format!("均 {:.0}ms", avg_ms), Tone::Blue), (&format!("失败 {fail_n}"), Tone::Rose), (&format!("成功 {ok_n}"), Tone::Green)];
+    // v0.2.487：除 成功/失败/均耗时 外，追加 SLA 口径胶囊（商汤承接 · 首字（流式成功）· 生成速率），
+    // 从右往左画，卡片太窄时循环自动截断。
+    let sla = d.stats.get("sla").cloned().unwrap_or(Value::Null);
+    let sla_ok = jf(&sla, "ok");
+    let sla_att = jf(&sla, "attempts");
+    let mut items: Vec<(String, Tone)> = vec![
+        (format!("成功 {ok_n}"), Tone::Green),
+        (format!("失败 {fail_n}"), Tone::Rose),
+        (format!("均 {:.0}ms", avg_ms), Tone::Blue),
+    ];
+    let share = jf(&sla, "primary_share_pct");
+    if sla_ok > 0.0 {
+        items.push((format!("商汤 {:.0}%", share), Tone::Violet));
+    }
+    let ttft = jf(&sla, "ttft_avg_ms");
+    if jf(&sla, "ttft_n") > 0.0 && ttft > 0.0 {
+        items.push((format!("首字 {:.0}ms", ttft), Tone::Amber));
+    }
+    let tps = jf(&sla, "gen_tps");
+    if tps > 0.0 {
+        items.push((format!("{tps:.1} tok/s"), Tone::Blue));
+    }
+    let _ = sla_att;
     let f = pt::bold_font(10.8);
     for (label, tone) in items.iter() {
         let tw = pt::tw(p, label, &f);
@@ -399,7 +438,7 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         p.circle_stroke(dc, 3.9, Stroke::new(1.0, pt::a(tone.c500(), 0.42)));
         p.circle_filled(dc, 2.4, tcol);
         p.circle_filled(Pos2::new(dc.x - 0.7, dc.y - 0.7), 0.65, Color32::from_white_alpha(if dark { 110 } else { 170 }));
-        p.text(Pos2::new(pr.min.x + 18.0, pr.center().y), Align2::LEFT_CENTER, *label, f.clone(), tcol);
+        p.text(Pos2::new(pr.min.x + 18.0, pr.center().y), Align2::LEFT_CENTER, label.as_str(), f.clone(), tcol);
     }
     // 只看失败开关
     let tr = Rect::from_min_size(Pos2::new(r.min.x + 2.0, r.max.y - 18.0), Vec2::new(82.0, 16.0));
@@ -484,7 +523,19 @@ fn calls(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut O
         let status = jint(c, "status");
         let status_txt = format!("HTTP {status}");
         let row_hint = if ok {
-            format!("{} · {} · 成功 · {} ms", fmt_hm(ts), mfull, ms)
+            let mut h = format!("{} · {} · 成功 · {} ms", fmt_hm(ts), mfull, ms);
+            let ttft = jf(c, "ttft_ms");
+            if jbool(c, "stream") && ttft > 0.0 {
+                h.push_str(&format!(" · 首字 {:.0}ms", ttft));
+            }
+            let gtps = jf(c, "gen_tps");
+            if gtps > 0.0 {
+                h.push_str(&format!(" · 生成 {gtps:.1} tok/s"));
+            }
+            if jbool(c, "recovered") {
+                h.push_str(&format!(" · 第 {} 次尝试恢复成功", jint(c, "attempt")));
+            }
+            h
         } else {
             format!("{} · {} · 失败 HTTP {} · {} ms", fmt_hm(ts), mfull, status, ms)
         };

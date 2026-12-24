@@ -816,11 +816,27 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
     let countries = jarr(&pool, "countries").to_vec();
     match mode {
         "bar" => {
-            let mut rows = vec![
-                ch::Row::new("站点存活率", site_ratio, format!("{site_ratio:.0}%"), Tone::Green.c500()),
-                ch::Row::new("出口健康度", proxy_health, format!("{proxy_health:.0}%"), Tone::Blue.c500()),
-                ch::Row::new("签到异常", failing as f64, format!("{failing} 站"), if failing > 0 { Tone::Rose.c500() } else { Tone::Green.c500() }),
-            ];
+            // v0.2.487：bar 视图前置 SLA 口径行 —— 整体成功率（请求级）与商汤主力承接占比（成功请求中的主力份额）。
+            let sla_b = stats.get("sla").cloned().unwrap_or(Value::Null);
+            let sla_att_b = jf(&sla_b, "attempts");
+            let sla_ok_b = jf(&sla_b, "ok");
+            let sla_rate_b = jf(&sla_b, "success_pct");
+            let sla_share_b = jf(&sla_b, "primary_share_pct");
+            let mut rows = Vec::new();
+            if sla_att_b > 0.0 {
+                rows.push(ch::Row::new(
+                    "请求成功率",
+                    sla_rate_b,
+                    format!("{sla_rate_b:.1}%（{} / {}）", fmt_compact(sla_ok_b), fmt_compact(sla_att_b)),
+                    if sla_rate_b >= 85.0 { Tone::Green.c500() } else if sla_rate_b >= 55.0 { Tone::Amber.c500() } else { Tone::Rose.c500() },
+                ));
+            }
+            if sla_ok_b > 0.0 {
+                rows.push(ch::Row::new("商汤主力承接", sla_share_b, format!("{sla_share_b:.1}%"), Tone::Violet.c500()));
+            }
+            rows.push(ch::Row::new("站点存活率", site_ratio, format!("{site_ratio:.0}%"), Tone::Green.c500()));
+            rows.push(ch::Row::new("出口健康度", proxy_health, format!("{proxy_health:.0}%"), Tone::Blue.c500()));
+            rows.push(ch::Row::new("签到异常", failing as f64, format!("{failing} 站"), if failing > 0 { Tone::Rose.c500() } else { Tone::Green.c500() }));
             for c in countries.iter().take(4) {
                 let c_code = jstr(c, "code");
                 let c_disp = if c_code.is_empty() || c_code == "??" { "未知".to_string() } else { c_code.to_string() };
@@ -831,12 +847,68 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
         "detail" => {
             let f = pt::ui_font(11.5);
             let mut yy = body.min.y + 8.0;
+            // v0.2.487：读取后端 /api/stats 的 sla 摘要（history.rs overall()），缺失时回退为占位。
+            let sla = stats.get("sla").cloned().unwrap_or(Value::Null);
+            let sla_att = jf(&sla, "attempts");
+            let sla_ok = jf(&sla, "ok");
+            let sla_rate = jf(&sla, "success_pct");
+            let sla_pok = jf(&sla, "primary_ok");
+            let sla_share = jf(&sla, "primary_share_pct");
+            let sla_ttft = jf(&sla, "ttft_avg_ms");
+            let sla_ttft_n = jf(&sla, "ttft_n");
+            let sla_gtps = jf(&sla, "gen_tps");
+            let sla_etps = jf(&sla, "e2e_tps");
+            let sla_ctok = jf(&sla, "completion_tokens");
+            let sla_p50 = jf(&sla, "t2s_p50_ms");
+            let sla_p90 = jf(&sla, "t2s_p90_ms");
+            let sla_p95 = jf(&sla, "t2s_p95_ms");
+            let sla_avg = jf(&sla, "ok_avg_ms");
+            let sla_rec = jf(&sla, "recovered");
+            let sla_ff = jf(&sla, "final_fail");
+            let sla_rrate = jf(&sla, "recovery_rate_pct");
+            let sla_detail_rate = if sla_att > 0.0 {
+                format!("{sla_rate:.1}%（{} / {}）", fmt_compact(sla_ok), fmt_compact(sla_att))
+            } else {
+                "暂无数据".to_string()
+            };
+            let sla_detail_share = if sla_ok > 0.0 {
+                format!("{sla_share:.1}%（主力 {} 次 · 他站 {:.1}%）", fmt_compact(sla_pok), jf(&sla, "other_share_pct"))
+            } else {
+                "暂无数据".to_string()
+            };
+            let sla_detail_ttft = if sla_ttft_n > 0.0 {
+                format!("{sla_ttft:.0} ms（{} 个流式成功样本）", fmt_int(sla_ttft_n as i64))
+            } else {
+                "暂无流式样本".to_string()
+            };
+            let sla_detail_tps = if sla_gtps > 0.0 {
+                format!("{sla_gtps:.1} tok/s（端到端 {sla_etps:.1} · {} tok）", fmt_compact(sla_ctok))
+            } else {
+                "暂无生成样本".to_string()
+            };
+            let sla_detail_t2s = if sla_ok > 0.0 {
+                format!("P50 {sla_p50:.0} / P90 {sla_p90:.0} / P95 {sla_p95:.0} ms · 均值 {sla_avg:.0}")
+            } else {
+                "暂无成功样本".to_string()
+            };
+            let sla_detail_rec = if sla_rec + sla_ff > 0.0 {
+                format!("{sla_rrate:.1}%（恢复 {} 次 / 最终失败 {} 次）", fmt_int(sla_rec as i64), fmt_int(sla_ff as i64))
+            } else {
+                "暂无失败样本".to_string()
+            };
             for (k, v) in [
                 ("站点存活率", format!("{site_ratio:.1}%（{} / {}）", fmt_int(alive as i64), fmt_int(groups as i64))),
                 ("代理作用域", scope_disp.clone()),
                 ("通配模型兜底", if wildcard { "已启用".into() } else { "已关闭".into() }),
                 ("签到异常站点", format!("{failing} 站")),
                 ("出口库存", format!("{} 活 / {} 总", fmt_int(pool_alive as i64), fmt_int(pool_total as i64))),
+                // v0.2.487：以下为 SLA 口径 —— 所有比率按「尝试级 / 请求级」分别统计，耗时只取成功样本。
+                ("整体成功率", sla_detail_rate.clone()),
+                ("商汤主力承接", sla_detail_share.clone()),
+                ("首字均值（流式）", sla_detail_ttft.clone()),
+                ("生成速率", sla_detail_tps.clone()),
+                ("成功耗时", sla_detail_t2s.clone()),
+                ("失败恢复率", sla_detail_rec.clone()),
             ] {
                 if yy > body.max.y {
                     break;

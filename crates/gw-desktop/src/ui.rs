@@ -5882,11 +5882,36 @@ impl NativeApp {
         let summary = calls_doc.get("summary").unwrap_or(&Value::Null);
         ui.columns(4, |cols| {
             let lg_tot = jint(summary, "total");
-            let lg_sub = if lg_tot > 0 { format!("成功 {} · 失败 {}", group_num(jint(summary, "ok")), group_num(jint(summary, "fail"))) } else { "暂无调用记录".to_string() };
+            // v0.2.487：恢复口径 —— 至少失败一次后重试最终成功的次数与恢复率。
+            let lg_rec = jint(summary, "recovered");
+            let lg_rrate = jf(summary, "recovery_rate_pct");
+            let lg_sub = if lg_tot > 0 {
+                let mut t = format!("成功 {} · 失败 {}", group_num(jint(summary, "ok")), group_num(jint(summary, "fail")));
+                if lg_rec > 0 {
+                    t.push_str(&format!(" · 恢复 {}（{:.1}%）", group_num(lg_rec), lg_rrate));
+                }
+                t
+            } else {
+                "暂无调用记录".to_string()
+            };
             kpi(&mut cols[0], col, "近期调用", &group_num(lg_tot), &lg_sub, if lg_tot > 0 { col.accent } else { col.muted });
             let lg_avg = jint(summary, "avg_ms");
             let lg_ttft = jint(summary, "ttft_avg_ms");
-            kpi(&mut cols[1], col, "平均延迟", &if lg_tot > 0 { format!("{} ms", group_num(lg_avg)) } else { "—".to_string() }, &if lg_tot > 0 { format!("首字 {} ms", group_num(lg_ttft)) } else { "暂无延迟样本".to_string() }, if lg_tot > 0 { col.ink } else { col.muted });
+            let lg_ok_avg = jint(summary, "ok_avg_ms");
+            let lg_gtps = jf(summary, "gen_tps_avg");
+            let mut lg_lat_sub = if lg_tot > 0 {
+                if lg_ok_avg > 0 {
+                    format!("成功均值 {} ms · 首字(流式) {} ms", group_num(lg_ok_avg), group_num(lg_ttft))
+                } else {
+                    format!("首字(流式) {} ms", group_num(lg_ttft))
+                }
+            } else {
+                "暂无延迟样本".to_string()
+            };
+            if lg_tot > 0 && lg_gtps > 0.0 {
+                lg_lat_sub.push_str(&format!(" · {lg_gtps:.1} tok/s"));
+            }
+            kpi(&mut cols[1], col, "平均延迟", &if lg_tot > 0 { format!("{} ms", group_num(lg_avg)) } else { "—".to_string() }, &lg_lat_sub, if lg_tot > 0 { col.ink } else { col.muted });
             kpi(&mut cols[2], col, "Token", &group_num(jint(summary, "prompt_tokens") + jint(summary, "completion_tokens")), &format!("输入 {} · 输出 {}", group_num(jint(summary, "prompt_tokens")), group_num(jint(summary, "completion_tokens"))), if lg_tot > 0 { col.info() } else { col.muted });
             let ck_fail_l = jint(&ck, "failing");
             kpi(&mut cols[3], col, "签到状态", &format!("{} / {}", group_num(jint(&ck, "ok_today")), group_num(jint(&ck, "sites"))), &format!("失败 {} · 运行中 {}", group_num(ck_fail_l), if jbool(&ck, "running") { "是" } else { "否" }), if ck_fail_l > 0 { col.warn() } else { col.ok() });
@@ -5959,8 +5984,8 @@ impl NativeApp {
                     empty_hint(ui, col, calls_doc.is_null(), "暂无调用记录");
                 }
             } else {
-                egui::Grid::new("tbl_calls").num_columns(7).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
-                    for h in ["模型", "账号", "耗时", "首字", "Token", "状态"] {
+                egui::Grid::new("tbl_calls").num_columns(8).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
+                    for h in ["模型", "账号", "耗时", "首字", "速率", "Token", "状态"] {
                         th(ui, col, h);
                     }
                     row_end(ui);
@@ -5998,7 +6023,20 @@ impl NativeApp {
                         let ttft = jint(c, "ttft_ms");
                         let ttft_txt = if ttft > 0 { format!("{} ms", group_num(ttft)) } else { "-".to_string() };
                         let ttft_lbl = ui.label(RichText::new(ttft_txt).size(12.0).color(if ttft > 0 { pt::a(col.ink, 0.88) } else { col.muted }).monospace());
-                        ttft_lbl.on_hover_text(if ttft > 0 { format!("首字延迟：{} ms（从请求到第一个 token）", group_num(ttft)) } else { "未记录首字延迟（可能为非流式调用或调用失败）".to_string() });
+                        let c_gtps = jf(c, "gen_tps");
+                        ttft_lbl.on_hover_text(if ttft > 0 { format!("首字延迟（TTFT）：{} ms（仅流式成功请求从发出到首个 token 的时间）", group_num(ttft)) } else { "无首字样本（非流式请求或调用失败不计入首字）".to_string() });
+                        // v0.2.487：单请求生成速率 = completion_tokens / (总耗时 − 首字)。
+                        let gtps_txt = if c_gtps > 0.0 { format!("{:.1} t/s", c_gtps) } else { "-".to_string() };
+                        let gtps_col = if c_gtps > 0.0 { pt::a(col.info(), 0.95) } else { col.muted };
+                        let gtps_lbl = ui.label(RichText::new(gtps_txt).size(11.2).color(gtps_col).monospace());
+                        if c_gtps > 0.0 {
+                            gtps_lbl.on_hover_text(format!(
+                                "生成速率：{:.1} tok/s（输出 {} tokens / 生成阶段 {} ms；总耗时 {} ms，其中首字 {} ms）",
+                                c_gtps, group_num(jint(c, "completion_tokens")), group_num(jint(c, "gen_ms")), group_num(ms), group_num(ttft)
+                            ));
+                        } else {
+                            gtps_lbl.on_hover_text("无生成速率（未返回 usage 输出 token，或非成功请求）");
+                        }
                         let c_in = jint(c, "prompt_tokens");
                         let c_out = jint(c, "completion_tokens");
                         // v0.2.452：Token 用量改淡底等宽芯片。
@@ -6012,7 +6050,13 @@ impl NativeApp {
                                     .on_hover_text(format!("Token 用量：输入 {} · 输出 {}（合计 {}）", group_num(c_in), group_num(c_out), group_num(c_in + c_out)));
                             });
                         let ok = c.get("ok").and_then(|x| x.as_bool()).unwrap_or(jint(c, "ok") > 0);
-                        pill(ui, col, if ok { "成功" } else { "失败" }, if ok { col.ok() } else { col.bad() });
+                        // v0.2.487：重试后成功的请求标注「恢复成功」，悬停给尝试次数。
+                        let c_rec = jbool(c, "recovered");
+                        if ok && c_rec {
+                            pill_tip(ui, col, "恢复成功", col.ok(), &format!("第 {} 次尝试成功（此前已有失败尝试）", jint(c, "attempt")));
+                        } else {
+                            pill(ui, col, if ok { "成功" } else { "失败" }, if ok { col.ok() } else { col.bad() });
+                        }
                         row_end(ui);
                     }
                 });
@@ -6088,16 +6132,45 @@ impl NativeApp {
         let sfail = jint(&sum, "fail");
         let rate = if st > 0 { sok as f64 / st as f64 * 100.0 } else { 0.0 };
         ui.columns(4, |cols| {
+            // v0.2.487：历史调用 KPI 追加 SLA 口径 —— 恢复率 / 成功耗时 P50/P90/P95 / 流式首字 / 生成速率。
+            let hs_rec = jint(&sum, "recovered");
+            let hs_rrate = jf(&sum, "recovery_rate_pct");
             let call_sub = if st > 0 {
-                format!("成功率 {:.1}% · 失败 {}", rate, group_num(sfail))
+                let mut t = format!("成功率 {:.1}% · 失败 {}", rate, group_num(sfail));
+                if hs_rec > 0 {
+                    t.push_str(&format!(" · 恢复 {}（{:.1}%）", group_num(hs_rec), hs_rrate));
+                }
+                t
             } else {
                 "暂无调用记录".to_string()
             };
             kpi(&mut cols[0], col, "历史调用", &group_num(st), &call_sub, col.accent);
             let hs_avg = jint(&sum, "avg_ms");
+            let hs_ok_avg = jint(&sum, "ok_avg_ms");
             let hs_ttft = jint(&sum, "ttft_avg_ms");
-            kpi(&mut cols[1], col, "平均延迟", &if st > 0 { format!("{} ms", group_num(hs_avg)) } else { "—".to_string() }, &if st > 0 { format!("首字 {} ms", group_num(hs_ttft)) } else { "暂无延迟样本".to_string() }, if st > 0 { col.ink } else { col.muted });
-            kpi(&mut cols[2], col, "Token 总量", &group_num(jint(&sum, "prompt_tokens") + jint(&sum, "completion_tokens")), &format!("输入 {} · 输出 {}", group_num(jint(&sum, "prompt_tokens")), group_num(jint(&sum, "completion_tokens"))), if st > 0 { col.info() } else { col.muted });
+            let hs_p50 = jint(&sum, "t2s_p50_ms");
+            let hs_p90 = jint(&sum, "t2s_p90_ms");
+            let hs_p95 = jint(&sum, "t2s_p95_ms");
+            let hs_okn = jint(&sum, "ok_n");
+            let mut hs_lat_sub = if st > 0 {
+                if hs_okn > 0 {
+                    format!("成功均值 {} ms · 首字(流式) {} ms · P50 {} ms", group_num(hs_ok_avg), group_num(hs_ttft), group_num(hs_p50))
+                } else {
+                    format!("首字(流式) {} ms", group_num(hs_ttft))
+                }
+            } else {
+                "暂无延迟样本".to_string()
+            };
+            if st > 0 && hs_okn > 0 {
+                hs_lat_sub.push_str(&format!(" · P90 {} · P95 {}", group_num(hs_p90), group_num(hs_p95)));
+            }
+            kpi(&mut cols[1], col, "平均延迟", &if st > 0 { format!("{} ms", group_num(hs_avg)) } else { "—".to_string() }, &hs_lat_sub, if st > 0 { col.ink } else { col.muted });
+            let hs_gtps = jf(&sum, "gen_tps_avg");
+            let mut hs_tok_sub = format!("输入 {} · 输出 {}", group_num(jint(&sum, "prompt_tokens")), group_num(jint(&sum, "completion_tokens")));
+            if st > 0 && hs_gtps > 0.0 {
+                hs_tok_sub.push_str(&format!(" · {hs_gtps:.1} tok/s"));
+            }
+            kpi(&mut cols[2], col, "Token 总量", &group_num(jint(&sum, "prompt_tokens") + jint(&sum, "completion_tokens")), &hs_tok_sub, if st > 0 { col.info() } else { col.muted });
             let cost_sum = jf(&sum, "cost_usd");
             let cost_tint = if cost_sum > 0.0 { col.ok() } else if st > 0 { col.info() } else { col.muted };
             let cost_sub = if st > 0 { format!("缓存读 {} tokens", group_num(jint(&sum, "cached_tokens"))) } else { "暂无费用记录".to_string() };
@@ -6218,8 +6291,8 @@ impl NativeApp {
                     empty_hint(ui, col, data.is_null(), "暂无调用历史");
                 }
             } else {
-                egui::Grid::new("tbl_callhist").num_columns(9).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
-                    for h in ["时间", "模型", "账号", "耗时", "Token", "费用($)", "状态", "备注"] {
+                egui::Grid::new("tbl_callhist").num_columns(10).with_row_color(tbl_rows(col)).spacing([12.0, 7.0]).show(ui, |ui| {
+                    for h in ["时间", "模型", "账号", "耗时", "速率", "Token", "费用($)", "状态", "备注"] {
                         th(ui, col, h);
                     }
                     row_end(ui);
@@ -6261,7 +6334,20 @@ impl NativeApp {
                             .inner_margin(Margin::symmetric(6, 1))
                             .show(ui, |ui| {
                                 ui.label(RichText::new(format!("{} ms", group_num(ms))).size(10.8).strong().color(ms_col).monospace())
-                                    .on_hover_text(format!("本次调用总耗时：{} ms（≤1500 绿色 · ≤6000 蓝色 · 其余警示色）", group_num(ms)));
+                                    .on_hover_text(format!(
+                                        "本次调用总耗时：{} ms（≤1500 绿色 · ≤6000 蓝色 · 其余警示色）{}",
+                                        group_num(ms),
+                                        if jint(r, "gen_ms") > 0 { format!(" · 生成阶段 {} ms", group_num(jint(r, "gen_ms"))) } else { String::new() }
+                                    ));
+                            });
+                        // v0.2.487：生成速率列（completion_tokens / 生成阶段 ms）。
+                        let r_gtps = jf(r, "gen_tps");
+                        let r_gtps_txt = if r_gtps > 0.0 { format!("{:.1} t/s", r_gtps) } else { "-".to_string() };
+                        ui.label(RichText::new(r_gtps_txt).size(11.2).color(if r_gtps > 0.0 { pt::a(col.info(), 0.95) } else { col.muted }).monospace())
+                            .on_hover_text(if r_gtps > 0.0 {
+                                format!("生成速率：{:.1} tok/s（输出 {} tokens / 生成阶段 {} ms）", r_gtps, group_num(jint(r, "completion_tokens")), group_num(jint(r, "gen_ms")))
+                            } else {
+                                "无生成速率（未返回 usage 输出 token，或非成功请求）".to_string()
                             });
                         egui::Frame::new()
                             .fill(pt::mix(col.surface, col.ink, if col.dark { 0.045 } else { 0.025 }))
@@ -6283,8 +6369,18 @@ impl NativeApp {
                                 ui.label(RichText::new(format!("{:.4}", cost)).size(10.8).strong().color(if cost > 0.0 { col.info() } else { pt::a(col.muted, 0.85) }).monospace())
                                     .on_hover_text(if cost > 0.0 { format!("本次调用费用：${:.4}（美元）", cost) } else { "本次调用费用：$0.0000（未计费或免费模型）".to_string() });
                             });
-                        pill(ui, col, if ok { "成功" } else { "失败" }, if ok { col.ok() } else { col.bad() });
-                        let note = jstr(r, "note");
+                        let r_rec = jbool(r, "recovered");
+                        if ok && r_rec {
+                            pill_tip(ui, col, "恢复成功", col.ok(), &format!("第 {} 次尝试成功（此前已有失败尝试）", jint(r, "attempt")));
+                        } else {
+                            pill(ui, col, if ok { "成功" } else { "失败" }, if ok { col.ok() } else { col.bad() });
+                        }
+                        let r_note_owned;
+                        let mut note = jstr(r, "note");
+                        if ok && r_rec && note.is_empty() {
+                            r_note_owned = format!("重试恢复 · 第 {} 次尝试成功", jint(r, "attempt"));
+                            note = r_note_owned.as_str();
+                        }
                         if !ok && !note.is_empty() {
                             // v0.2.454：失败备注改危险色淡底芯片（截断 + 悬停全文）。
                             egui::Frame::new()

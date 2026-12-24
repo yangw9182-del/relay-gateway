@@ -405,6 +405,14 @@ pub struct CallRecord {
     pub proxy: String,
     pub attempt: u8,
     pub err_kind: String,
+    /// v0.2.487：请求级端到端耗时（含重试与退避）。
+    pub total_ms: u64,
+    /// 生成阶段耗时（流式 = total_ms - ttft_ms，非流式 = total_ms）。
+    pub gen_ms: u64,
+    /// 生成速率（token/s，completion_tokens*1000 / gen_ms）。
+    pub gen_tps: f32,
+    /// 被前序失败尝试救回来的请求（attempt > 1 且最终成功）。
+    pub recovered: bool,
 }
 
 /// 一分钟粒度的时序采样点（面板折线图用）。

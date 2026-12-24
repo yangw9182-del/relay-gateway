@@ -298,6 +298,10 @@ fn call_to_json(c: &gw_runtime::state::CallRecord) -> Value {
         "proxy": c.proxy,
         "attempt": c.attempt,
         "err_kind": c.err_kind,
+        "total_ms": c.total_ms,
+        "gen_ms": c.gen_ms,
+        "gen_tps": c.gen_tps,
+        "recovered": c.recovered,
     })
 }
 
@@ -327,6 +331,14 @@ pub async fn calls_list(
     let mut sum_pt = 0u64;
     let mut sum_ct = 0u64;
     let mut sum_cached = 0u64;
+    // v0.2.487：口径拆分 —— 首字只统计「成功 + 真流式」；成功耗时只统计 ok；TPS 只统计有输出的成功请求。
+    let mut ok_n_for_ms = 0u64;
+    let mut sum_ok_ms = 0u64;
+    let mut stream_ttft_n = 0u64;
+    let mut sum_stream_ttft = 0u64;
+    let mut tps_n = 0u64;
+    let mut sum_tps = 0f64;
+    let mut recovered_n = 0u64;
 
     for c in guard.iter().rev() {
         if only_fail && c.ok {
@@ -360,12 +372,36 @@ pub async fn calls_list(
         sum_pt = sum_pt.saturating_add(c.prompt_tokens);
         sum_ct = sum_ct.saturating_add(c.completion_tokens);
         sum_cached = sum_cached.saturating_add(c.cached_tokens);
+        if c.ok {
+            ok_n_for_ms += 1;
+            sum_ok_ms = sum_ok_ms.saturating_add(c.ms);
+            if c.stream && c.ttft_ms > 0 {
+                stream_ttft_n += 1;
+                sum_stream_ttft = sum_stream_ttft.saturating_add(c.ttft_ms);
+            }
+            if c.gen_tps > 0.0 {
+                tps_n += 1;
+                sum_tps += c.gen_tps as f64;
+            }
+            if c.recovered {
+                recovered_n += 1;
+            }
+        }
         if rows.len() < limit {
             rows.push(call_to_json(c));
         }
     }
     let avg_ms = if total > 0 { sum_ms / total as u64 } else { 0 };
-    let ttft_avg_ms = if total > 0 { sum_ttft / total as u64 } else { 0 };
+    let legacy_ttft = if total > 0 { sum_ttft / total as u64 } else { 0 };
+    let ttft_stream_avg_ms = if stream_ttft_n > 0 { sum_stream_ttft / stream_ttft_n } else { 0 };
+    let ok_avg_ms = if ok_n_for_ms > 0 { sum_ok_ms / ok_n_for_ms } else { 0 };
+    let gen_tps_avg = if tps_n > 0 { (sum_tps / tps_n as f64 * 100.0).round() / 100.0 } else { 0.0 };
+    let fail_n = total.saturating_sub(ok_n) as u64;
+    let recovery_rate_pct = if recovered_n + fail_n > 0 {
+        (recovered_n as f64 * 1000.0 / (recovered_n + fail_n) as f64).round() / 10.0
+    } else {
+        0.0
+    };
     Json(json!({
         "ok": true,
         "calls": rows,
@@ -374,7 +410,13 @@ pub async fn calls_list(
             "ok": ok_n,
             "fail": total.saturating_sub(ok_n),
             "avg_ms": avg_ms,
-            "ttft_avg_ms": ttft_avg_ms,
+            "ttft_avg_ms": ttft_stream_avg_ms,
+            "ttft_stream_avg_ms": ttft_stream_avg_ms,
+            "ttft_legacy_avg_ms": legacy_ttft,
+            "ok_avg_ms": ok_avg_ms,
+            "gen_tps_avg": gen_tps_avg,
+            "recovered": recovered_n,
+            "recovery_rate_pct": recovery_rate_pct,
             "prompt_tokens": sum_pt,
             "completion_tokens": sum_ct,
             "cached_tokens": sum_cached,
@@ -624,7 +666,30 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
         top.into_iter()
             .map(|(attempts, ok, last_ts, last_gid, m)| {
                 let rm = ctx.hist.route_detail(&m).unwrap_or_default();
+                let r1 = |v: f64| (v * 10.0).round() / 10.0;
+                let r2 = |v: f64| (v * 100.0).round() / 100.0;
                 let ttft_avg_ms = if rm.ttft_n > 0 { rm.ttft_sum_ms / rm.ttft_n } else { 0 };
+                let primary_ttft_avg_ms = if rm.primary_ttft_n > 0 {
+                    rm.primary_ttft_sum_ms / rm.primary_ttft_n
+                } else {
+                    0
+                };
+                let other_ttft_avg_ms = if rm.other_ttft_n > 0 {
+                    rm.other_ttft_sum_ms / rm.other_ttft_n
+                } else {
+                    0
+                };
+                let ok_avg_ms = if rm.ok_lat_n > 0 { rm.ok_lat_sum_ms / rm.ok_lat_n } else { 0 };
+                let gen_tps = if rm.gen_ms_sum > 0 {
+                    r2(rm.comp_tokens as f64 * 1000.0 / rm.gen_ms_sum as f64)
+                } else {
+                    0.0
+                };
+                let e2e_tps = if rm.ok_lat_sum_ms > 0 {
+                    r2(rm.comp_tokens as f64 * 1000.0 / rm.ok_lat_sum_ms as f64)
+                } else {
+                    0.0
+                };
                 json!({
                     "model": m,
                     "attempts": attempts,
@@ -636,6 +701,43 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
                     "other_attempts": rm.other_attempts,
                     "other_ok": rm.other_ok,
                     "ttft_avg_ms": ttft_avg_ms,
+                    "ttft_n": rm.ttft_n,
+                    "primary_ttft_avg_ms": primary_ttft_avg_ms,
+                    "other_ttft_avg_ms": other_ttft_avg_ms,
+                    "success_pct": r1(crate::history::RouteMetric::pct(
+                        rm.primary_ok + rm.other_ok,
+                        rm.primary_attempts + rm.other_attempts,
+                    )),
+                    "primary_success_pct": r1(crate::history::RouteMetric::pct(
+                        rm.primary_ok,
+                        rm.primary_attempts,
+                    )),
+                    "other_success_pct": r1(crate::history::RouteMetric::pct(
+                        rm.other_ok,
+                        rm.other_attempts,
+                    )),
+                    "primary_share_pct": r1(crate::history::RouteMetric::pct(
+                        rm.primary_ok,
+                        rm.primary_ok + rm.other_ok,
+                    )),
+                    "other_share_pct": r1(crate::history::RouteMetric::pct(
+                        rm.other_ok,
+                        rm.primary_ok + rm.other_ok,
+                    )),
+                    "primary_token_share_pct": r1(crate::history::RouteMetric::pct(
+                        rm.primary_tokens,
+                        rm.primary_tokens + rm.other_tokens,
+                    )),
+                    "ok_avg_ms": ok_avg_ms,
+                    "ok_n": rm.ok_lat_n,
+                    "t2s_p50_ms": rm.lat_percentile(0.50),
+                    "t2s_p90_ms": rm.lat_percentile(0.90),
+                    "t2s_p95_ms": rm.lat_percentile(0.95),
+                    "gen_tps": gen_tps,
+                    "e2e_tps": e2e_tps,
+                    "completion_tokens": rm.comp_tokens,
+                    "recovered": rm.rec_ok,
+                    "final_fail": rm.final_fail,
                 })
             })
             .collect()
@@ -702,6 +804,7 @@ fn stats_body(ctx: &Ctx, lite: bool, only_gid: Option<String>) -> Value {
             "ran_today": ck_sum.ran_today,
         },
         "routes": routes,
+        "sla": ctx.hist.overall(),
         "calls": calls,
         "selftest": ctx.last_selftest.lock().clone(),
         "masking": {
