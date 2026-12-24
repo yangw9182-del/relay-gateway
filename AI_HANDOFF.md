@@ -63774,7 +63774,17 @@ v0.2.352 把 Python 签到的**单站网络/会话流程**（`relay_checkin.py::
 
 ### 4.554.4 发布与验收
 
-- （待回填：CI / 资产 / 安装 pid / 验收）
+- 发布提交：`802222cfb1c15c650877867febc8fa5d094c79ce`；标签 `v0.2.451`（annotated tag 对象 `182f677019851c4409c7e694d2794223f1e342f6`）。
+- GitHub Actions：CI run `51581062246` — build 成功（success，35 步），产物已发布。
+- Release `496067809`：
+  - `RelayGateway-v0.2.451-Setup.exe`：14,745,942 B（asset id 934318413）。
+  - `relay-gateway-v0.2.451-windows-x64.zip`：34,495,934 B（asset id 934318414）。
+- 本机安装：旧进程 pid 6952（子进程 14316、19328）→ 新进程 pid 14936，WorkingSet 173.9 MB（8 秒后 196,628,480 B），窗口句柄 50201686，端口 8790 监听；health 版本 `0.2.451`。
+- 签到状态：sites 28809 / state_sites 27742 / ok_today 1933 / failing 2461 / ran_today 4639 / running False / degraded 0。
+- `verify_0331.py`：全部通过（worker_alive true、已安装插件 10/10、MCP 8 工具、无鉴权 401、PAGE 与资产 200、目录穿越 404、middleware 测试 ok、CPU 采样正常、HWND 50201686、UI_CSS_HAS_HIDDEN_STOP False）。
+- 日志最近 400 行：0 条异常。Python 进程 1472 / 6720 / 14068 / 17928 均存活。
+- 截图 `screen99.png`（1891×1010，已收回托盘）：总览页与侧栏底部版本号 v0.2.451，KPI 卡片悬停高亮与说明气泡正常显示。
+- 本版内容（§4.554.2）：可用模型表格模型键芯片与计数语义芯片重做——模型键改等宽芯片（圆角 6、内边距 6/1、混墨浅底 + 协描边 + 微投影、11.2pt 加粗，悬停完整 ID）；模型名弱化为 92% 透明度 11.6pt 等宽；拼写数大于 0 改信息色语义芯片，为 0 显示淡灰短横线；存活账号改语义芯片（有存活→成功色 / 无存活→危险色）。
 
 ## 5. 给下一个 AI 的开局提示词（可直接复制）
 
