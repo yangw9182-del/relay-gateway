@@ -309,6 +309,44 @@ fn mod_panel(app: &mut NativeApp, ctx: &egui::Context, col: &Colors, pos: Pos2, 
                 if xresp.clicked() {
                     close = true;
                 }
+                ui.add_space(5.0);
+                // v0.2.480：模板搜索 —— 按名称 / 说明过滤下方列表，实时显示匹配计数与实例总数。
+                let q = app.dash.filter.trim().to_lowercase();
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let qr = text_input(ui, col, &mut app.dash.filter, "搜索模块名称 / 说明（如 趋势 / 签到 / 成本）…", w - 122.0, 28.0, false, 11.6);
+                    if qr.changed() {
+                        app.ov_drag = None;
+                    }
+                    if !app.dash.filter.is_empty() {
+                        let hit = ui
+                            .add(egui::Button::new(RichText::new("×").size(13.0).color(col.muted)).frame(false))
+                            .on_hover_text("清空搜索词");
+                        if hit.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if hit.clicked() {
+                            app.dash.filter.clear();
+                        }
+                    }
+                    let shown = dash::TEMPLATES
+                        .iter()
+                        .filter(|t| q.is_empty() || t.id.to_lowercase().contains(&q) || t.title.to_lowercase().contains(&q) || t.desc.to_lowercase().contains(&q))
+                        .count();
+                    let n_inst = app.dash.inst.len();
+                    let cnt_tip = format!("当前总览共 {} 个模块实例；列表显示 {} / {} 个内置模板", n_inst, shown, dash::TEMPLATES.len());
+                    let cnt_txt = format!("{}/{}", shown, dash::TEMPLATES.len());
+                    let cnt_col = if shown == 0 { col.warn() } else if !q.is_empty() && shown < dash::TEMPLATES.len() { col.accent } else { col.muted };
+                    egui::Frame::new()
+                        .fill(pt::a(cnt_col, if col.dark { 0.13 } else { 0.08 }))
+                        .stroke(Stroke::new(1.0, pt::a(cnt_col, if col.dark { 0.32 } else { 0.22 })))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(7, 1))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(&cnt_txt).size(10.8).strong().color(cnt_col).monospace()).on_hover_text(cnt_tip);
+                        });
+                });
+                ui.add_space(5.0);
                 // 预设
                 let (pr, _) = ui.allocate_exact_size(Vec2::new(w, 16.0), Sense::hover());
                 pt::tl(ui.painter(), "快速预设", pr.min.x, pr.center().y, 11.5, true, col.ink);
@@ -340,7 +378,15 @@ fn mod_panel(app: &mut NativeApp, ctx: &egui::Context, col: &Colors, pos: Pos2, 
                             ui.painter().hline(egui::Rangef::new(rect.min.x + 7.0, rect.max.x - 7.0), rect.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 26 } else { 60 })));
                         }
                         p2.text(rect.center(), Align2::CENTER_CENTER, ps.name, f, if on { col.accent } else { col.ink });
-                        if resp.on_hover_text(ps.desc).clicked() {
+                        // v0.2.480：预设悬停补充模块数与当前态说明。
+                        let ps_tip = format!(
+                            "{}\n{} · 预设包含 {} 个模块{}",
+                            ps.desc,
+                            ps.name,
+                            ps.modules.len(),
+                            if on { "（当前正在使用）" } else { "；点击切换会保留已有实例的标题 / 动效 / 视图模式" }
+                        );
+                        if resp.on_hover_text(ps_tip).clicked() {
                             if app.dash.preset != ps.id {
                                 app.dash.apply_preset(ps.id);
                                 app.ov_drag = None;
@@ -356,11 +402,32 @@ fn mod_panel(app: &mut NativeApp, ctx: &egui::Context, col: &Colors, pos: Pos2, 
                 ui.painter().hline(dr.x_range(), dr.min.y + 1.5, Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 14 } else { 60 })));
                 ui.painter().rect_filled(Rect::from_min_size(Pos2::new(dr.min.x, dr.min.y - 0.5), Vec2::new(22.0, 1.5)), CornerRadius::same(1), pt::a(col.accent, 0.70));
                 ui.add_space(1.0);
-                // 模板列表
+                // 模板列表（v0.2.480：按搜索词过滤；每行右侧显示实例计数徽章）
+                let mut shown_rows = 0usize;
                 for t in dash::TEMPLATES.iter() {
+                    if !q.is_empty()
+                        && !t.id.to_lowercase().contains(&q)
+                        && !t.title.to_lowercase().contains(&q)
+                        && !t.desc.to_lowercase().contains(&q)
+                    {
+                        continue;
+                    }
+                    shown_rows += 1;
                     let on = app.dash.has(t.id);
+                    let cnt = app.dash.inst_count(t.id);
+                    let keys = app.dash.inst_keys(t.id);
+                    let at_cap = cnt >= dash::MAX_INST;
+                    let key_list = if keys.is_empty() { "无".to_string() } else { keys.join("、") };
+                    let row_tip = if on {
+                        format!(
+                            "{} — {}\n实例 {} 个（{}，上限 {}）\n点击隐藏该模板的全部实例；点「＋」可再加一个副本",
+                            t.title, t.desc, cnt, key_list, dash::MAX_INST
+                        )
+                    } else {
+                        format!("{} — {}\n当前未显示；点击显示该模块（默认 1 个实例），或点「＋」直接添加副本", t.title, t.desc)
+                    };
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::hover());
-                    let resp = resp.on_hover_text(format!("{} — {}\n点击{}该模块", t.title, t.desc, if on { "隐藏" } else { "显示" }));
+                    let resp = resp.on_hover_text(row_tip);
                     let hov = resp.hovered();
                     if hov {
                         let rp0 = ui.painter();
@@ -372,7 +439,12 @@ fn mod_panel(app: &mut NativeApp, ctx: &egui::Context, col: &Colors, pos: Pos2, 
                         ui.painter().rect_filled(rect, CornerRadius::same(10), pt::a(col.accent, if col.dark { 0.045 } else { 0.03 }));
                     }
                     let cb = Rect::from_center_size(Pos2::new(rect.min.x + 14.0, rect.center().y), Vec2::splat(15.0));
-                    let cr = ui.interact(cb, egui::Id::new(("rg_mod_cb", t.id)), Sense::click()).on_hover_text(if on { "取消勾选：隐藏该模块" } else { "勾选：显示该模块" });
+                    let cb_tip = if on {
+                        format!("取消勾选：移除「{}」的全部 {} 个实例", t.title, cnt)
+                    } else {
+                        format!("勾选：显示「{}」（默认 1 个实例）", t.title)
+                    };
+                    let cr = ui.interact(cb, egui::Id::new(("rg_mod_cb", t.id)), Sense::click()).on_hover_text(cb_tip);
                     if cr.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
@@ -395,37 +467,92 @@ fn mod_panel(app: &mut NativeApp, ctx: &egui::Context, col: &Colors, pos: Pos2, 
                         ui.painter().line_segment([Pos2::new(cb.min.x + 3.5, cb.center().y), Pos2::new(cb.min.x + 6.5, cb.center().y + 3.0)], Stroke::new(1.8, Color32::WHITE));
                         ui.painter().line_segment([Pos2::new(cb.min.x + 6.5, cb.center().y + 3.0), Pos2::new(cb.max.x - 3.0, cb.min.y + 4.0)], Stroke::new(1.8, Color32::WHITE));
                     }
-                    let tt = Rect::from_min_size(Pos2::new(rect.min.x + 30.0, rect.min.y), Vec2::new(rect.width() - 70.0, 30.0));
-                    let tr = ui.interact(tt, egui::Id::new(("rg_mod_t", t.id)), Sense::click()).on_hover_text(format!("{} — {}\n点击切换显示 / 隐藏", t.title, t.desc));
+                    let badge_w = if cnt > 0 { 34.0 } else { 0.0 };
+                    let tt = Rect::from_min_size(Pos2::new(rect.min.x + 30.0, rect.min.y), Vec2::new(rect.width() - 70.0 - badge_w, 30.0));
+                    let tr = ui.interact(tt, egui::Id::new(("rg_mod_t", t.id)), Sense::click()).on_hover_text(format!(
+                        "{} — {}\n当前实例 {} 个{}；点击切换显示 / 隐藏",
+                        t.title,
+                        t.desc,
+                        cnt,
+                        if on { "" } else { "（未显示）" }
+                    ));
                     if tr.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
                     pt::tl(ui.painter(), t.title, rect.min.x + 30.0, rect.center().y, 12.0, on, col.ink);
                     let tw = pt::tw(ui.painter(), t.title, &pt::bold_font(12.0));
-                    pt::tl(ui.painter(), t.desc, rect.min.x + 30.0 + tw + 8.0, rect.center().y, 10.5, false, col.muted);
+                    let desc_x = rect.min.x + 30.0 + tw + 8.0;
+                    let desc_max = rect.max.x - 30.0 - badge_w - 8.0;
+                    let desc_room = (desc_max - desc_x).max(0.0);
+                    let desc_txt = if desc_room < 24.0 {
+                        String::new()
+                    } else {
+                        let mut d = t.desc.to_string();
+                        let df = pt::ui_font(10.5);
+                        while !d.is_empty() && pt::tw(ui.painter(), &d, &df) > desc_room {
+                            d.pop();
+                        }
+                        d
+                    };
+                    if !desc_txt.is_empty() {
+                        pt::tl(ui.painter(), &desc_txt, desc_x, rect.center().y, 10.5, false, col.muted);
+                    }
+                    // v0.2.480：实例计数徽章（仅在已显示时出现；副本 ≥2 时高亮强调色）。
+                    if cnt > 0 {
+                        let bx = rect.max.x - 30.0 - badge_w;
+                        let brc = Rect::from_min_size(Pos2::new(bx, rect.center().y - 9.0), Vec2::new(badge_w, 18.0));
+                        let multi = cnt > 1;
+                        let bc = if multi { col.accent } else { col.muted };
+                        let btip = format!("已显示 {} 个实例：{}（上限 {}）", cnt, key_list, dash::MAX_INST);
+                        let bresp = ui.interact(brc, egui::Id::new(("rg_mod_cnt", t.id)), Sense::hover()).on_hover_text(btip);
+                        ui.painter().rect_filled(brc, CornerRadius::same(6), pt::a(bc, if multi { if col.dark { 0.20 } else { 0.12 } } else if col.dark { 0.10 } else { 0.06 }));
+                        ui.painter().rect_stroke(brc, CornerRadius::same(6), Stroke::new(1.0, pt::a(bc, if multi { 0.50 } else { 0.28 })), StrokeKind::Inside);
+                        if bresp.hovered() {
+                            ui.painter().rect_stroke(brc.expand(1.5), CornerRadius::same(7), Stroke::new(1.0, pt::a(col.accent, 0.30)), StrokeKind::Inside);
+                        }
+                        let btxt = format!("×{}", cnt);
+                        p_text_c(ui.painter(), &btxt, brc.center(), 10.5, multi, if multi { col.accent } else { col.muted });
+                    }
                     let plus = Rect::from_min_size(Pos2::new(rect.max.x - 26.0, rect.center().y - 11.0), Vec2::new(24.0, 22.0));
-                    let pr = ui.interact(plus, egui::Id::new(("rg_mod_add", t.id)), Sense::click()).on_hover_text(format!("添加一个「{}」的副本实例", t.title));
-                    if pr.hovered() {
+                    // v0.2.480：「＋」带上限说明；达到 MAX_INST 后禁用（变淡、不响应点击）。
+                    let plus_tip = if at_cap {
+                        format!("「{}」已达上限 {} 个实例；如需更多请先隐藏或移除部分副本", t.title, dash::MAX_INST)
+                    } else {
+                        format!("添加一个「{}」的副本实例（当前 {} 个，最多 {} 个）", t.title, cnt, dash::MAX_INST)
+                    };
+                    let pr = ui.interact(plus, egui::Id::new(("rg_mod_add", t.id)), Sense::click()).on_hover_text(plus_tip);
+                    let pr_hot = pr.hovered() && !at_cap;
+                    if pr_hot {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         pt::shadow(ui.painter(), plus, 7, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 36 } else { 12 }));
                         ui.painter().rect_filled(plus, CornerRadius::same(7), pt::mix(col.surface, col.accent, if col.dark { 0.14 } else { 0.09 }));
                         ui.painter().rect_stroke(plus, CornerRadius::same(7), Stroke::new(1.0, pt::a(col.accent, if col.dark { 0.40 } else { 0.28 })), StrokeKind::Inside);
+                    } else if at_cap {
+                        ui.painter().rect_stroke(plus, CornerRadius::same(7), Stroke::new(1.0, pt::a(col.border, 0.70)), StrokeKind::Inside);
                     }
                     let rp = ui.painter();
                     let c = plus.center();
-                    rp.line_segment([Pos2::new(c.x - 4.0, c.y), Pos2::new(c.x + 4.0, c.y)], Stroke::new(1.5, if pr.hovered() { col.ink } else { col.muted }));
-                    rp.line_segment([Pos2::new(c.x, c.y - 4.0), Pos2::new(c.x, c.y + 4.0)], Stroke::new(1.5, if pr.hovered() { col.ink } else { col.muted }));
+                    let plus_col = if at_cap { pt::a(col.muted, 0.45) } else if pr_hot { col.ink } else { col.muted };
+                    rp.line_segment([Pos2::new(c.x - 4.0, c.y), Pos2::new(c.x + 4.0, c.y)], Stroke::new(1.5, plus_col));
+                    rp.line_segment([Pos2::new(c.x, c.y - 4.0), Pos2::new(c.x, c.y + 4.0)], Stroke::new(1.5, plus_col));
                     if cr.clicked() || tr.clicked() {
                         app.dash.toggle_tpl(t.id, !on);
                         app.ov_drag = None;
                         app.rename_key = None;
                         dirty = true;
                     }
-                    if pr.clicked() {
+                    if pr.clicked() && !at_cap {
                         let _ = app.dash.add_instance(t.id);
                         app.ov_drag = None;
                         dirty = true;
                     }
+                }
+                // v0.2.480：搜索无匹配时的空态提示。
+                if shown_rows == 0 {
+                    let (er, _) = ui.allocate_exact_size(Vec2::new(w, 44.0), Sense::hover());
+                    let empty_txt = format!("没有匹配「{}」的模块模板", app.dash.filter.trim());
+                    pt::tl(ui.painter(), &empty_txt, er.min.x + 12.0, er.min.y + 15.0, 11.5, false, col.muted);
+                    pt::tl(ui.painter(), "试试「趋势」「健康」「成本」「签到」等关键词，或点上方 × 清空搜索", er.min.x + 12.0, er.min.y + 31.0, 10.5, false, pt::a(col.muted, 0.8));
                 }
                 ui.add_space(4.0);
                 let (dr2, _) = ui.allocate_exact_size(Vec2::new(w, 3.0), Sense::hover());

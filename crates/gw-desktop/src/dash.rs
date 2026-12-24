@@ -156,7 +156,12 @@ pub struct Dash {
     pub preset: String,
     #[serde(default)]
     pub seq: u32,
+    /// v0.2.480：模板搜索词（仅界面态，不落盘）。
+    #[serde(skip)]
+    pub filter: String,
 }
+/// v0.2.480：同一模板允许的副本实例上限。
+pub const MAX_INST: usize = 6;
 
 fn d_full() -> String {
     "full".into()
@@ -164,7 +169,7 @@ fn d_full() -> String {
 
 impl Default for Dash {
     fn default() -> Self {
-        let mut d = Dash { inst: Vec::new(), locked: false, preset: "full".into(), seq: 0 };
+        let mut d = Dash { inst: Vec::new(), locked: false, preset: "full".into(), seq: 0, filter: String::new() };
         for t in TEMPLATES.iter() {
             d.inst.push(Inst {
                 key: t.id.to_string(),
@@ -261,6 +266,16 @@ pub fn pack(inst: &mut Vec<Inst>) {
 impl Dash {
     pub fn has(&self, tpl_id: &str) -> bool {
         self.inst.iter().any(|i| i.tpl == tpl_id)
+    }
+
+    /// v0.2.480：某模板当前已启用的实例数（含副本）。
+    pub fn inst_count(&self, tpl_id: &str) -> usize {
+        self.inst.iter().filter(|i| i.tpl == tpl_id).count()
+    }
+
+    /// v0.2.480：某模板当前实例的 key 列表（用于悬停说明）。
+    pub fn inst_keys(&self, tpl_id: &str) -> Vec<String> {
+        self.inst.iter().filter(|i| i.tpl == tpl_id).map(|i| i.key.clone()).collect()
     }
 
     fn unique_key(&self, tpl_id: &str) -> String {
