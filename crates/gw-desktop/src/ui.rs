@@ -2874,14 +2874,17 @@ fn plugin_badge(ui: &mut Ui, col: &Colors, kind: &str) -> (Color32, &'static str
     let (br, bresp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
     bresp.on_hover_text(format!("插件类型：{}", klabel));
     let p = ui.painter();
-    p.rect_filled(br, CornerRadius::same(8), pt::a(ktone.c500(), if col.dark { 0.15 } else { 0.10 }));
+    // v0.2.439：类型徽章加微投影、顶部高光与更清晰的同色描边，与总览 KPI 徽章语言统一。
+    pt::shadow(p, br, 9, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 44 } else { 14 }));
+    p.rect_filled(br, CornerRadius::same(9), pt::a(ktone.c500(), if col.dark { 0.17 } else { 0.11 }));
     p.rect_stroke(
         br,
-        CornerRadius::same(8),
-        Stroke::new(1.0, pt::a(ktone.c500(), if col.dark { 0.30 } else { 0.22 })),
+        CornerRadius::same(9),
+        Stroke::new(1.0, pt::a(ktone.c500(), if col.dark { 0.38 } else { 0.28 })),
         StrokeKind::Inside,
     );
-    pt::icon(p, Rect::from_center_size(br.center(), Vec2::splat(15.0)), kic, tone, 1.5);
+    p.hline(egui::Rangef::new(br.min.x + 5.0, br.max.x - 5.0), br.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 22 } else { 70 })));
+    pt::icon(p, Rect::from_center_size(br.center(), Vec2::splat(15.0)), kic, tone, 1.55);
     (tone, klabel)
 }
 
@@ -5446,28 +5449,62 @@ impl NativeApp {
                     let editing = opt_pkg_cur.as_deref() == Some(pkg.as_str());
                     // v0.2.359：每个插件独立圆角卡片（不再用裸分隔线），启用态左缘加一条细语义色条。
                     let editing_prev = editing;
-                    egui::Frame::new()
+                    let card_resp = egui::Frame::new()
                         .fill(if editing_prev { col.surface } else { pt::card_bg(col) })
                         .stroke(Stroke::new(
                             1.0,
-                            if editing_prev { col.accent_soft(150) } else { col.border },
+                            if editing_prev { col.accent_soft(150) } else { pt::a(col.border, 0.92) },
                         ))
-                        .corner_radius(CornerRadius::same(10))
+                        .corner_radius(CornerRadius::same(12))
                         .inner_margin(Margin::symmetric(12, 10))
+                        .shadow(egui::Shadow {
+                            offset: [0, if editing_prev { 4 } else { 2 }],
+                            blur: if editing_prev { 14 } else { 10 },
+                            spread: 0,
+                            color: Color32::from_rgba_unmultiplied(
+                                15,
+                                23,
+                                42,
+                                if col.dark {
+                                    if editing_prev { 78 } else { 54 }
+                                } else if editing_prev {
+                                    26
+                                } else {
+                                    16
+                                },
+                            ),
+                        })
                         .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 7.0;
                         // v0.2.404：启用态标题行左侧语义刻度条（与总览浮层 / 卡片语言统一）
                         let (tick, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
+                        if on {
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(Pos2::new(tick.min.x - 2.0, tick.min.y - 2.0), Vec2::new(7.0, 16.0)),
+                                CornerRadius::same(4),
+                                col.accent_soft(if col.dark { 40 } else { 26 }),
+                            );
+                        }
                         ui.painter().rect_filled(
                             tick,
-                            CornerRadius::same(1),
+                            CornerRadius::same(2),
                             if on { col.accent } else { pt::a(col.muted, 0.55) },
                         );
                         let (ktone, klabel) = plugin_badge(ui, col, &kind);
                         let pname = jstr(p, "name");
                         ui.label(RichText::new(pname).size(12.8).strong().color(col.ink)).on_hover_text(format!("{} ({})", pname, pkg));
+                        if !pkg.is_empty() {
+                            egui::Frame::new()
+                                .fill(pt::mix(col.surface, col.ink, if col.dark { 0.05 } else { 0.03 }))
+                                .stroke(Stroke::new(1.0, pt::a(col.border, 0.88)))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(6, 1))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(trunc(&pkg, 34)).size(10.8).color(pt::a(col.muted, 0.95)).monospace()).on_hover_text(&pkg);
+                                });
+                        }
                         pill(ui, col, klabel, ktone);
                         ui.label(RichText::new(format!("v{}", jstr(p, "version"))).size(11.2).color(col.muted).monospace())
                             .on_hover_text(format!("插件版本：v{}", jstr(p, "version")));
@@ -5518,10 +5555,16 @@ impl NativeApp {
                     if editing {
                         ui.add_space(6.0);
                         egui::Frame::new()
-                            .fill(pt::mix(col.surface, col.ink, 0.025))
-                            .stroke(Stroke::new(1.0, col.border))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::same(10))
+                            .fill(pt::mix(col.surface, col.ink, if col.dark { 0.04 } else { 0.028 }))
+                            .stroke(Stroke::new(1.0, pt::mix(col.border, col.accent, if col.dark { 0.22 } else { 0.14 })))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::same(11))
+                            .shadow(egui::Shadow {
+                                offset: [0, 1],
+                                blur: 4,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 30 } else { 8 }),
+                            })
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
@@ -5564,10 +5607,16 @@ impl NativeApp {
                                 text_area(ui, col, &mut opt_text, "{}", 6, true, 11.5, true);
                                 if let Some(e) = &opt_err {
                                     egui::Frame::new()
-                                        .fill(pt::a(col.bad(), 0.10))
-                                        .stroke(Stroke::new(1.0, pt::a(col.bad(), 0.38)))
-                                        .corner_radius(CornerRadius::same(8))
-                                        .inner_margin(Margin::symmetric(9, 5))
+                                        .fill(pt::a(col.bad(), if col.dark { 0.13 } else { 0.09 }))
+                                        .stroke(Stroke::new(1.0, pt::a(col.bad(), 0.42)))
+                                        .corner_radius(CornerRadius::same(9))
+                                        .inner_margin(Margin::symmetric(10, 5))
+                                        .shadow(egui::Shadow {
+                                            offset: [0, 1],
+                                            blur: 4,
+                                            spread: 0,
+                                            color: pt::a(col.bad(), if col.dark { 0.26 } else { 0.16 }),
+                                        })
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
                                             ui.horizontal(|ui| {
@@ -5602,6 +5651,24 @@ impl NativeApp {
                         ui.add_space(4.0);
                     }
                         });
+                    // v0.2.439：卡片悬停时叠加内描边与顶部高光（轻量反馈，不改变布局）。
+                    let card_r = card_resp.response.rect;
+                    let hov_card = ui.ctx().pointer_hover_pos().map(|pp| card_r.contains(pp)).unwrap_or(false);
+                    if hov_card && !editing_prev {
+                        let hp = ui.painter();
+                        hp.rect(
+                            card_r,
+                            CornerRadius::same(12),
+                            Color32::TRANSPARENT,
+                            Stroke::new(1.0, pt::a(col.accent, 0.42)),
+                            StrokeKind::Inside,
+                        );
+                        hp.hline(
+                            egui::Rangef::new(card_r.min.x + 14.0, card_r.max.x - 14.0),
+                            card_r.min.y + 1.0,
+                            Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 18 } else { 60 })),
+                        );
+                    }
                     ui.add_space(8.0);
                 }
             } else {
@@ -5627,18 +5694,31 @@ impl NativeApp {
                     let hit = installed.iter().find(|(x, _, _)| x == &pkg);
                     let has = hit.is_some();
                     let page_ready = hit.map(|(_, k, on)| k == "page" && *on).unwrap_or(false);
-                    egui::Frame::new()
+                    let card_resp = egui::Frame::new()
                         .fill(pt::card_bg(col))
-                        .stroke(Stroke::new(1.0, col.border))
-                        .corner_radius(CornerRadius::same(10))
+                        .stroke(Stroke::new(1.0, if has { pt::a(col.accent, 0.30) } else { pt::a(col.border, 0.92) }))
+                        .corner_radius(CornerRadius::same(12))
                         .inner_margin(Margin::symmetric(12, 10))
+                        .shadow(egui::Shadow {
+                            offset: [0, if has { 3 } else { 2 }],
+                            blur: if has { 12 } else { 10 },
+                            spread: 0,
+                            color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { if has { 64 } else { 50 } } else { if has { 22 } else { 15 } }),
+                        })
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             let pkind = jstr(p, "kind").to_string();
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 7.0;
                                 let (tick, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), Sense::hover());
-                                ui.painter().rect_filled(tick, CornerRadius::same(1), if has { col.accent } else { pt::a(col.muted, 0.55) });
+                                if has {
+                                    ui.painter().rect_filled(
+                                        Rect::from_min_size(Pos2::new(tick.min.x - 2.0, tick.min.y - 2.0), Vec2::new(7.0, 16.0)),
+                                        CornerRadius::same(4),
+                                        col.accent_soft(if col.dark { 40 } else { 26 }),
+                                    );
+                                }
+                                ui.painter().rect_filled(tick, CornerRadius::same(2), if has { col.accent } else { pt::a(col.muted, 0.55) });
                                 let (ktone, klabel) = plugin_badge(ui, col, &pkind);
                                 let pname = jstr(p, "name");
                                 ui.label(RichText::new(pname).size(12.8).strong().color(col.ink)).on_hover_text(format!("{} ({})", pname, pkg));
@@ -5646,7 +5726,14 @@ impl NativeApp {
                                 if jbool(p, "community") {
                                     pill(ui, col, "社区", col.info());
                                 }
-                                ui.label(RichText::new(trunc(&pkg, 42)).size(11.0).color(pt::a(col.muted, 0.92)).monospace()).on_hover_text(&pkg);
+                                egui::Frame::new()
+                                    .fill(pt::mix(col.surface, col.ink, if col.dark { 0.05 } else { 0.03 }))
+                                    .stroke(Stroke::new(1.0, pt::a(col.border, 0.88)))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(6, 1))
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new(trunc(&pkg, 42)).size(10.8).color(pt::a(col.muted, 0.95)).monospace()).on_hover_text(&pkg);
+                                    });
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if has {
                                         pill(ui, col, "已安装", col.ok());
@@ -5673,6 +5760,24 @@ impl NativeApp {
                                 ui.label(RichText::new(trunc(sum, 150)).size(11.6).color(col.muted)).on_hover_text(sum);
                             });
                         });
+                    // v0.2.439：市场卡片悬停内描边 + 顶部高光。
+                    let card_r = card_resp.response.rect;
+                    let hov_card = ui.ctx().pointer_hover_pos().map(|pp| card_r.contains(pp)).unwrap_or(false);
+                    if hov_card {
+                        let hp = ui.painter();
+                        hp.rect(
+                            card_r,
+                            CornerRadius::same(12),
+                            Color32::TRANSPARENT,
+                            Stroke::new(1.0, pt::a(col.accent, 0.46)),
+                            StrokeKind::Inside,
+                        );
+                        hp.hline(
+                            egui::Rangef::new(card_r.min.x + 14.0, card_r.max.x - 14.0),
+                            card_r.min.y + 1.0,
+                            Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 18 } else { 60 })),
+                        );
+                    }
                     ui.add_space(8.0);
                 }
                 if shown < list.len() {
