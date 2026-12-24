@@ -6202,8 +6202,23 @@ impl NativeApp {
                 let running = jbool(&st, "running");
                 ui.horizontal(|ui| {
                     pill(ui, col, if running { "运行中" } else { "未启动" }, if running { col.ok() } else { col.muted });
-                    ui.label(RichText::new(format!("监听 {}", jstr(&st, "bind"))).size(12.0).color(col.ink).monospace())
-                        .on_hover_text(format!("抓包代理监听地址：{}（仅本机回环，用于 HTTPS 解密抓包）", jstr(&st, "bind")));
+                    let bind = jstr(&st, "bind");
+                    // v0.2.462：监听地址收进等宽芯片，与全局芯片体系统一。
+                    egui::Frame::new()
+                        .fill(pt::mix(col.surface, col.ink, if col.dark { 0.06 } else { 0.035 }))
+                        .stroke(Stroke::new(1.0, pt::a(col.border, 0.86)))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(7, 1))
+                        .shadow(egui::Shadow {
+                            offset: [0, 1],
+                            blur: 2,
+                            spread: 0,
+                            color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 22 } else { 6 }),
+                        })
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(format!("监听 {}", bind)).size(11.0).color(pt::a(col.ink, 0.90)).monospace())
+                                .on_hover_text(format!("抓包代理监听地址：{}（仅本机回环，用于 HTTPS 解密抓包）", bind));
+                        });
                     let toggled = if running {
                         btn_danger(ui, col, "停止")
                             .on_hover_text("停止 HTTPS 抓包代理：关闭本地监听并释放 CA 抓包（POST /api/https enabled=false）")
@@ -6217,24 +6232,71 @@ impl NativeApp {
                         ops.push(("/api/https".into(), Some(json!({"enabled": !running, "bind": null})), if running { "HTTPS 已停止".into() } else { "HTTPS 已启动".into() }));
                     }
                 });
-                ui.add_space(6.0);
+                ui.add_space(7.0);
                 {
-                    let (hr0, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-                    ui.painter().rect_filled(hr0, CornerRadius::ZERO, pt::a(col.border, 0.60));
+                    // v0.2.462：分隔线升级为双色发丝线（上浅下深），中间嵌入强调色短刻度。
+                    let (hr0, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 2.0), Sense::hover());
+                    let hp = ui.painter();
+                    hp.hline(egui::Rangef::new(hr0.min.x, hr0.max.x), hr0.min.y + 0.5, Stroke::new(1.0, pt::a(col.border, 0.55)));
+                    hp.hline(egui::Rangef::new(hr0.min.x, hr0.max.x), hr0.min.y + 1.5, Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 14 } else { 60 })));
+                    hp.rect_filled(Rect::from_min_size(Pos2::new(hr0.min.x, hr0.min.y + 0.5), Vec2::new(22.0, 1.5)), CornerRadius::same(1), pt::a(col.accent, 0.70));
                 }
-                ui.add_space(6.0);
-                spec_rows(ui, col, &[
-                    ("CA 证书", jstr(&st, "ca_cert_path").to_string(), true),
-                    ("CA 已安装", if jbool(&st, "ca_installed") { "是".into() } else { "否".into() }, false),
-                    ("抓包", format!("{} · 已捕获 {}", if jbool(&st, "capture_enabled") { "开" } else { "关" }, group_num(jint(&st, "captured_count"))), false),
-                ]);
+                ui.add_space(7.0);
+                // v0.2.462：CA 信息块收进淡底内嵌面板（与设置页「系统与启动」面板语言一致）。
+                {
+                    let pnl = egui::Frame::new()
+                        .fill(pt::mix(col.surface, col.ink, if col.dark { 0.035 } else { 0.02 }))
+                        .stroke(Stroke::new(1.0, pt::a(col.border, 0.82)))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(11, 7))
+                        .shadow(egui::Shadow {
+                            offset: [0, 1],
+                            blur: 4,
+                            spread: 0,
+                            color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 28 } else { 8 }),
+                        })
+                        .show(ui, |ui| {
+                            spec_rows(ui, col, &[
+                                ("CA 证书", jstr(&st, "ca_cert_path").to_string(), true),
+                                ("CA 已安装", if jbool(&st, "ca_installed") { "是".into() } else { "否".into() }, false),
+                                ("抓包", format!("{} · 已捕获 {}", if jbool(&st, "capture_enabled") { "开" } else { "关" }, group_num(jint(&st, "captured_count"))), false),
+                            ]);
+                        });
+                    let pr = pnl.response.rect;
+                    ui.painter().hline(
+                        egui::Rangef::new(pr.min.x + 12.0, pr.max.x - 12.0),
+                        pr.min.y + 1.0,
+                        Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 16 } else { 60 })),
+                    );
+                }
                 ui.add_space(10.0);
                 card_title(ui, col, "系统状态", "");
-                spec_rows(ui, col, &[
-                    ("版本", jstr(&sys, "version").to_string(), true),
-                    ("开机自启", if jbool(&sys, "autostart") { "已开启".into() } else { "未开启".into() }, false),
-                    ("防休眠", if jbool(&sys, "awake") { "已开启".into() } else { "未开启".into() }, false),
-                ]);
+                {
+                    let pnl = egui::Frame::new()
+                        .fill(pt::mix(col.surface, col.ink, if col.dark { 0.035 } else { 0.02 }))
+                        .stroke(Stroke::new(1.0, pt::a(col.border, 0.82)))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(11, 7))
+                        .shadow(egui::Shadow {
+                            offset: [0, 1],
+                            blur: 4,
+                            spread: 0,
+                            color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 28 } else { 8 }),
+                        })
+                        .show(ui, |ui| {
+                            spec_rows(ui, col, &[
+                                ("版本", jstr(&sys, "version").to_string(), true),
+                                ("开机自启", if jbool(&sys, "autostart") { "已开启".into() } else { "未开启".into() }, false),
+                                ("防休眠", if jbool(&sys, "awake") { "已开启".into() } else { "未开启".into() }, false),
+                            ]);
+                        });
+                    let pr = pnl.response.rect;
+                    ui.painter().hline(
+                        egui::Rangef::new(pr.min.x + 12.0, pr.max.x - 12.0),
+                        pr.min.y + 1.0,
+                        Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 16 } else { 60 })),
+                    );
+                }
                 ui.add_space(10.0);
                 card_title(ui, col, "按来源统计", "");
                 let byp = jarr(&ledger, "by_provider");
