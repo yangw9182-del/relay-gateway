@@ -43,10 +43,13 @@ pub(super) fn draw_body(
 /// 右上角小计数胶囊（如成功率）。
 #[allow(clippy::too_many_arguments)]
 fn head_pill(p: &Painter, col: &Colors, right: f32, y: f32, label: &str, fg: Color32) {
+    // v0.2.429：头部状态胶囊重做 —— 语义色晕染底 + 0.32 描边 + 顶部高光 + 轻投影。
     let f = pt::ui_font(11.0);
     let tw = pt::tw(p, label, &f);
-    let r = Rect::from_min_size(Pos2::new(right - tw - 18.0, y), Vec2::new(tw + 18.0, 20.0));
-    pt::boxed(p, r, 10, pt::a(fg, if col.dark { 0.16 } else { 0.10 }), Stroke::new(1.0, pt::a(fg, 0.25)));
+    let r = Rect::from_min_size(Pos2::new(right - tw - 20.0, y), Vec2::new(tw + 20.0, 22.0));
+    pt::shadow(p, r, 11, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 44 } else { 14 }));
+    pt::boxed(p, r, 11, pt::a(fg, if col.dark { 0.18 } else { 0.11 }), Stroke::new(1.0, pt::a(fg, 0.32)));
+    p.hline(egui::Rangef::new(r.min.x + 5.0, r.max.x - 5.0), r.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 20 } else { 70 })));
     p.text(r.center(), Align2::CENTER_CENTER, label, f, fg);
 }
 
@@ -699,27 +702,44 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
         (Tone::Rose.c500(), Tone::Rose.c600())
     };
     let pill_txt = if req_total > 0.0 { format!("成功 {rate:.1}%") } else { format!("站点 {site_ratio:.0}%") };
+    // v0.2.429：头部重做 —— 语义胶囊居中于 30 高轨道；右侧三种视图模式合并为同风格分段轨道（与流量卡一致）。
     let pf = pt::ui_font(11.0);
-    let pill_w = pt::tw(p, &pill_txt, &pf) + 18.0;
-    head_pill(p, col, r.max.x - 2.0, r.min.y + 2.0, &pill_txt, pill_fg);
-    let mut mx = r.max.x - 2.0 - pill_w - 10.0;
-    for (mid, label) in [("ring", "环形"), ("bar", "条形"), ("detail", "明细")].iter().rev() {
+    let pill_w = pt::tw(p, &pill_txt, &pf) + 20.0;
+    head_pill(p, col, r.max.x - 2.0, r.min.y + 4.0, &pill_txt, pill_fg);
+    let modes: [(&str, &str); 3] = [("ring", "环形"), ("bar", "条形"), ("detail", "明细")];
+    let track_fill = pt::mix(col.surface, col.ink, if dark { 0.07 } else { 0.045 });
+    let m_inset = 3.0;
+    let m_gap = 2.0;
+    let mf = pt::ui_font(11.0);
+    let mut m_total = m_inset * 2.0 + m_gap * (modes.len() as f32 - 1.0);
+    for (_, label) in modes.iter() {
+        m_total += pt::tw(p, label, &mf) + 16.0;
+    }
+    let mtrack = Rect::from_min_size(Pos2::new(r.max.x - 2.0 - pill_w - 10.0 - m_total, r.min.y), Vec2::new(m_total, 30.0));
+    pt::shadow(p, mtrack, 11, [0, 1], 2, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 30 } else { 8 }));
+    pt::boxed(p, mtrack, 11, track_fill, Stroke::new(1.0, pt::a(col.border, 0.92)));
+    let mut mx = mtrack.min.x + m_inset;
+    for (mid, label) in modes.iter() {
         let active = mode == *mid;
-        let f = pt::ui_font(11.0);
-        let w = pt::tw(p, label, &f) + 14.0;
-        let mr = Rect::from_min_size(Pos2::new(mx - w, r.min.y + 2.0), Vec2::new(w, 20.0));
-        mx -= w + 2.0;
+        let w = pt::tw(p, label, &mf) + 16.0;
+        let mr = Rect::from_min_size(Pos2::new(mx, mtrack.min.y + m_inset), Vec2::new(w, mtrack.height() - m_inset * 2.0));
+        mx += w + m_gap;
         let resp = ui.interact(mr, egui::Id::new(("ovm", key, "hmode", mid)), Sense::click())
             .on_hover_text(format!("切换到「{}」视图{}", label, if active { "（当前）" } else { "" }));
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
+        let hov = resp.hovered();
+        let pa = ui.painter();
         if active {
-            pt::boxed(p, mr, 6, col.accent_soft(if dark { 52 } else { 34 }), Stroke::new(1.0, pt::a(col.accent, 0.55)));
-        } else if resp.hovered() {
-            pt::boxed(p, mr, 6, col.soft(60), Stroke::NONE);
+            let thumb = pt::mix(col.surface, col.accent, if dark { 0.20 } else { 0.10 });
+            pt::shadow(pa, mr, 8, [0, 1], 4, Color32::from_rgba_unmultiplied(15, 23, 42, if dark { 70 } else { 24 }));
+            pt::boxed(pa, mr, 8, thumb, Stroke::new(1.0, pt::a(col.accent, 0.55)));
+            pa.hline(egui::Rangef::new(mr.min.x + 5.0, mr.max.x - 5.0), mr.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if dark { 26 } else { 60 })));
+        } else if hov {
+            pt::boxed(pa, mr, 8, pt::mix(track_fill, col.accent, if dark { 0.14 } else { 0.08 }), Stroke::new(1.0, pt::a(col.accent, 0.25)));
         }
-        p.text(mr.center(), Align2::CENTER_CENTER, *label, f, if active { col.accent } else { col.muted });
+        p.text(mr.center(), Align2::CENTER_CENTER, *label, mf.clone(), if active { col.accent } else if hov { col.ink } else { col.muted });
         if resp.clicked() {
             if let Some(inst) = app.dash.inst.iter_mut().find(|i| i.key == key) {
                 inst.mode = mid.to_string();
@@ -727,7 +747,7 @@ fn health(app: &mut NativeApp, ui: &mut Ui, col: &Colors, d: &OvData, out: &mut 
             }
         }
     }
-    let body = Rect::from_min_max(Pos2::new(r.min.x + 2.0, r.min.y + 30.0), Pos2::new(r.max.x - 2.0, r.max.y - 2.0));
+    let body = Rect::from_min_max(Pos2::new(r.min.x + 2.0, r.min.y + 36.0), Pos2::new(r.max.x - 2.0, r.max.y - 2.0));
     if body.height() < 40.0 {
         return;
     }

@@ -4447,13 +4447,15 @@ impl NativeApp {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.label(RichText::new("网关地址").size(11.6).strong().color(col.muted));
             let gw = jstr(&data, "gateway_base");
+            // v0.2.429：地址芯片重做 —— 9 圆角中性表面 + 微投影 + 0.95 细边，等宽 11.6 号。
             egui::Frame::new()
-                .fill(pt::a(col.border, 0.35))
-                .stroke(Stroke::new(1.0, pt::a(col.border, 0.70)))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(7, 2))
+                .fill(pt::mix(if col.dark { col.elevated } else { col.surface }, col.ink, if col.dark { 0.04 } else { 0.025 }))
+                .stroke(Stroke::new(1.0, pt::a(col.border, 0.95)))
+                .corner_radius(CornerRadius::same(9))
+                .inner_margin(Margin::symmetric(9, 3))
+                .shadow(egui::Shadow { offset: [0, 1], blur: 3, spread: 0, color: Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 34 } else { 12 }) })
                 .show(ui, |ui| {
-                    ui.label(RichText::new(gw).size(11.4).monospace().color(col.ink))
+                    ui.label(RichText::new(gw).size(11.6).monospace().color(col.ink))
                         .on_hover_text(format!("网关基础地址：{}（客户端接入时填写的地址）", gw));
                 });
             let conn_n = jint(&data, "connected");
