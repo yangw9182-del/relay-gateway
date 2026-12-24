@@ -2953,13 +2953,26 @@ fn toggle_r(ui: &mut Ui, col: &Colors, on: &mut bool, label: &str) -> (bool, egu
     let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.12);
     let base = pt::mix(off, col.accent, t);
     let fill = if resp.hovered() { pt::mix(base, col.accent, if *on { 0.22 } else { 0.30 }) } else { base };
+    // v0.2.438：开关重做 —— 轨道加 [0,1] 微投影与顶部高光，开启时叠加强调色光环与内描边；
+    // 滑块投影加深并加开启态细环，悬停时标签向强调色淡染。
+    pt::shadow(p, track, 10, [0, 1], 3, Color32::from_rgba_unmultiplied(15, 23, 42, if col.dark { 46 } else { 16 }));
+    if t > 0.04 {
+        pt::shadow(p, track, 10, [0, 2], 8, pt::a(col.accent, 0.26 * t));
+    }
     p.rect_filled(track, CornerRadius::same(10), fill);
+    p.hline(egui::Rangef::new(track.min.x + 5.0, track.max.x - 5.0), track.min.y + 1.0, Stroke::new(1.0, Color32::from_white_alpha(if col.dark { 22 } else { 50 })));
+    p.rect_stroke(track, CornerRadius::same(10), Stroke::new(1.0, pt::a(col.accent, 0.34 * t)), StrokeKind::Inside);
     let cx = track.min.x + 10.0 + (38.0 - 20.0) * t;
     let c = Pos2::new(cx, track.center().y);
-    p.circle_filled(c + Vec2::new(0.0, 1.0), 7.5, Color32::from_rgba_unmultiplied(0, 0, 0, 30));
+    if t > 0.04 {
+        p.circle_filled(c, 9.6, pt::a(col.accent, 0.16 * t));
+    }
+    p.circle_filled(c + Vec2::new(0.0, 1.0), 7.8, Color32::from_rgba_unmultiplied(0, 0, 0, if col.dark { 54 } else { 30 }));
     p.circle_filled(c, 7.0, Color32::WHITE);
+    p.circle_stroke(c, 7.0, Stroke::new(1.0, pt::a(col.accent, 0.30 * t)));
     let ty = rect.center().y - galley.size().y / 2.0;
-    p.galley(Pos2::new(rect.min.x + 48.0, ty), galley, col.ink);
+    let lcol = if resp.hovered() { pt::mix(col.ink, col.accent, 0.35) } else { col.ink };
+    p.galley(Pos2::new(rect.min.x + 48.0, ty), galley, lcol);
     (changed, resp)
 }
 
